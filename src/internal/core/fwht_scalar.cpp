@@ -62,7 +62,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace cheetah {
+namespace serval {
 
 void fwht_mod255_scalar(uint32_t* data, size_t n) noexcept {
     if (!data || n == 0u || !is_pow2_size(n)) {
@@ -436,4 +436,4 @@ void eval_locator_gf16_fwht(const uint8_t* root_mask,
     eval_locator_gf16_fwht_precomputed(root_mask, domain_n, ker_hat, out_vals, f_buf);
 }
 
-}  // namespace cheetah
+}  // namespace serval

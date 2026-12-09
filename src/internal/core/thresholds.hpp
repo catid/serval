@@ -19,7 +19,7 @@
 
 #include "cheetah_rateless/types.hpp"
 
-namespace cheetah::thresholds {
+namespace serval::thresholds {
 
 // ============================================================================
 // 0. Cache-Conflict-Free Row Stride Rule (Discovered in Exp 2 & Exp 3)
@@ -29,8 +29,8 @@ namespace cheetah::thresholds {
 // associativity thrashing across large N (up to 12x slowdown at N=65536, S=64KB).
 // Padding by +64 B (1 cache line) whenever (stride & 1023) == 0 eliminates it.
 
-using ::cheetah::kAliasConflictModulus;
-using ::cheetah::alias_free_row_stride;
+using ::serval::kAliasConflictModulus;
+using ::serval::alias_free_row_stride;
 
 // ============================================================================
 // 1. Mode 2 Parity Anchor Field & Chunk Ring Architecture (Exp 1 & Exp 5)
@@ -360,4 +360,4 @@ static_assert(ccd_thread_cap(6u * 1024u * 1024u, 64u, true) == 8u);
 static_assert(ccd_thread_cap(64u * 1024u * 1024u, 64u, false) == 32u);
 static_assert(ccd_thread_cap(64u * 1024u * 1024u, 64u, true) == 64u);
 
-}  // namespace cheetah::thresholds
+}  // namespace serval::thresholds

@@ -19,7 +19,7 @@
 #include "cheetah_rateless/workspace.hpp"
 #include "kernels/kernels.hpp"
 
-namespace cheetah::poly {
+namespace serval::poly {
 
 // ============================================================================
 // 1. Scalar Novel-Basis Polynomial Primitives (All 3 Tiers)
@@ -670,4 +670,4 @@ bool test_eval_multipoint_bostan_limit_gf32(const uint32_t* poly,
 }  // namespace detail
 #endif
 
-}  // namespace cheetah::poly
+}  // namespace serval::poly

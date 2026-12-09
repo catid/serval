@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <immintrin.h>
 
-namespace cheetah {
+namespace serval {
 
 namespace {
 
@@ -319,6 +319,6 @@ CHEETAH_NOINLINE void mul_mod65535_array_avx2(uint32_t* dst,
     }
 }
 
-}  // namespace cheetah
+}  // namespace serval
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

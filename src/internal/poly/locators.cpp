@@ -90,7 +90,7 @@
 # endif
 #endif
 
-namespace cheetah::poly {
+namespace serval::poly {
 
 namespace {
 
@@ -1843,4 +1843,4 @@ bool compute_cauchy_burst_weights_gf32(const uint32_t* y_erased,
     return compute_cauchy_burst_weights_t<uint32_t>(y_erased, x_repairs, E, out, ws);
 }
 
-}  // namespace cheetah::poly
+}  // namespace serval::poly

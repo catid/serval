@@ -396,8 +396,17 @@ elseif(_cr_multi_arch AND APPLE AND NOT MSVC)
         list(APPEND CHEETAH_RATELESS_BASELINE_TARGET_FLAGS -Wno-unused-command-line-argument)
     endif()
 endif()
-# GNU as's own -msse2avx (forwarded via -Wa, or -Xassembler) VEX-encodes legacy SSE regardless of
-# compiler options (-mno-sse2avx cannot cancel it): reject it for every x86 configuration.
+# GNU as's own -msse2avx (forwarded via -Wa, / -Xassembler / --for-assembler) VEX-encodes legacy
+# SSE regardless of compiler options (-mno-sse2avx cannot cancel it): reject it for every x86
+# configuration. Flags are tokenized like a shell command line (quotes, tabs), and every
+# assembler-bound option is checked individually, so `-Wa,--defsym,sse2avx=1` stays legal while
+# `"-Wa,-msse2avx"`, `-Xassembler --msse2avx` and abbreviations such as `-Wa,-msse2a` are rejected.
+function(_cr_check_assembler_option _cr_var _cr_opt)
+    if(_cr_opt MATCHES "^--?msse2")
+        message(FATAL_ERROR "${_cr_var} forwards '${_cr_opt}' to the assembler, which VEX-encodes the "
+                            "strict-baseline (SSE2-only) cheetah-rateless TUs; remove it")
+    endif()
+endfunction()
 if(NOT MSVC AND (CHEETAH_RATELESS_ARCH_X86_64 OR _cr_x86_other OR _cr_multi_arch))
     set(_cr_asm_cfgs DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
     foreach(_cr_cfg IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
@@ -410,10 +419,21 @@ if(NOT MSVC AND (CHEETAH_RATELESS_ARCH_X86_64 OR _cr_x86_other OR _cr_multi_arch
         list(APPEND _cr_asm_vars "CMAKE_CXX_FLAGS_${_cr_cfg_uc}")
     endforeach()
     foreach(_cr_v IN LISTS _cr_asm_vars)
-        if(" ${${_cr_v}}" MATCHES " -Wa,[^ ]*sse2avx" OR " ${${_cr_v}}" MATCHES " -Xassembler +-msse2avx")
-            message(FATAL_ERROR "${_cr_v} forwards -msse2avx to the assembler, which VEX-encodes the "
-                                "strict-baseline (SSE2-only) cheetah-rateless TUs; remove it")
-        endif()
+        separate_arguments(_cr_toks UNIX_COMMAND "${${_cr_v}}")
+        set(_cr_prev "")
+        foreach(_cr_tok IN LISTS _cr_toks)
+            if(_cr_prev STREQUAL "-Xassembler" OR _cr_prev STREQUAL "--for-assembler")
+                _cr_check_assembler_option(${_cr_v} "${_cr_tok}")
+            elseif(_cr_tok MATCHES "^-Wa,(.*)$")
+                string(REPLACE "," ";" _cr_parts "${CMAKE_MATCH_1}")
+                foreach(_cr_part IN LISTS _cr_parts)
+                    _cr_check_assembler_option(${_cr_v} "${_cr_part}")
+                endforeach()
+            elseif(_cr_tok MATCHES "^--for-assembler=(.*)$")
+                _cr_check_assembler_option(${_cr_v} "${CMAKE_MATCH_1}")
+            endif()
+            set(_cr_prev "${_cr_tok}")
+        endforeach()
     endforeach()
 endif()
 
@@ -632,6 +652,24 @@ if(TARGET test_tower_fwht)
         CHEETAH_RATELESS_CMAKE_VERSION_PATCH=${PROJECT_VERSION_PATCH}
         CHEETAH_RATELESS_CMAKE_VERSION_STR="${PROJECT_VERSION}"
     )
+endif()
+
+# Namespace coexistence (primary `serval`; legacy `cheetah` alias guarded by CHEETAH_RS_H /
+# SERVAL_NO_CHEETAH_ALIAS). The live catid/cheetah check runs only when its include dir is given.
+cheetah_rateless_add_test(test_namespace_coexistence tests/test_namespace_coexistence.cpp)
+set(SERVAL_CHEETAH_INCLUDE_DIR "" CACHE PATH
+    "Optional directory containing catid/cheetah's cheetah.hpp for the live namespace coexistence test")
+if(SERVAL_CHEETAH_INCLUDE_DIR AND EXISTS "${SERVAL_CHEETAH_INCLUDE_DIR}/cheetah.hpp")
+    cheetah_rateless_add_test(test_cheetah_coexistence tests/test_cheetah_coexistence.cpp)
+    if(TARGET test_cheetah_coexistence)
+        target_include_directories(test_cheetah_coexistence SYSTEM PRIVATE "${SERVAL_CHEETAH_INCLUDE_DIR}")
+        # catid/cheetah's C++ header uses exceptions; enable them for this consumer TU only.
+        if(MSVC)
+            target_compile_options(test_cheetah_coexistence PRIVATE /EHsc)
+        else()
+            target_compile_options(test_cheetah_coexistence PRIVATE -fexceptions)
+        endif()
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------

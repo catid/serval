@@ -69,7 +69,7 @@
 # endif
 #endif
 
-namespace cheetah {
+namespace serval {
 
 namespace {
 
@@ -288,4 +288,4 @@ bool has_forced_isa() noexcept {
     return g_forced_isa.load(std::memory_order_acquire) >= 0;
 }
 
-}  // namespace cheetah
+}  // namespace serval

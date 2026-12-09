@@ -26,7 +26,7 @@
 
 #include "cheetah_rateless/types.hpp"
 
-namespace cheetah {
+namespace serval {
 
 enum class AffinityPolicy : uint8_t {
     None = 0,           // No thread pinning (OS scheduler chooses)
@@ -467,4 +467,4 @@ private:
     alignas(kCacheLineBytes) std::atomic<bool> stop_{false};
 };
 
-}  // namespace cheetah
+}  // namespace serval

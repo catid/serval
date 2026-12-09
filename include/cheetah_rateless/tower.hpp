@@ -24,7 +24,7 @@
 
 #include "cheetah_rateless/types.hpp"
 
-namespace cheetah {
+namespace serval {
 
 // ============================================================================
 // 1. Base Field GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x + 1) (0x11B)
@@ -1472,4 +1472,4 @@ void eval_locator_gf16_fwht(const uint8_t* root_mask,
                             uint16_t* out_vals,
                             uint32_t* scratch_2n) noexcept;
 
-}  // namespace cheetah
+}  // namespace serval

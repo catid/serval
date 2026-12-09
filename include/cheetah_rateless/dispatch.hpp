@@ -5,7 +5,7 @@
 
 #include "cheetah_rateless/types.hpp"
 
-namespace cheetah {
+namespace serval {
 
 // ============================================================================
 // Runtime CPUID ISA Detection & Test Override Hooks
@@ -71,4 +71,4 @@ private:
     bool applied_ = false;
 };
 
-}  // namespace cheetah
+}  // namespace serval

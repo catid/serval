@@ -12,7 +12,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace cheetah {
+namespace serval {
 
 // ============================================================================
 // Library Version Constants
@@ -404,7 +404,14 @@ struct ParallelForFn {
     }
 };
 
-}  // namespace cheetah
+}  // namespace serval
 
-namespace cheetah_rateless = ::cheetah;
-namespace serval = ::cheetah;
+// Primary namespace is `serval`. `cheetah_rateless` is a permanent alias. The legacy `cheetah`
+// alias is provided for source compatibility unless it would collide with catid/cheetah's own
+// `namespace cheetah` (its <cheetah.h>/<cheetah.hpp> define CHEETAH_RS_H when included first)
+// or the user opts out with SERVAL_NO_CHEETAH_ALIAS (required when including <cheetah.hpp>
+// AFTER serval headers in the same translation unit).
+namespace cheetah_rateless = ::serval;
+#if !defined(CHEETAH_RS_H) && !defined(SERVAL_NO_CHEETAH_ALIAS)
+namespace cheetah = ::serval;
+#endif

@@ -61,7 +61,7 @@
 #include <functional>
 #include <limits>
 
-namespace cheetah::poly {
+namespace serval::poly {
 
 namespace {
 
@@ -4570,7 +4570,7 @@ bool eval_sparse_rec_gf32(uint32_t u,
 }  // namespace
 
 // ============================================================================
-// Public Function Definitions (namespace cheetah::poly)
+// Public Function Definitions (namespace serval::poly)
 // ============================================================================
 
 void lch_fft_scalar_gf8(uint8_t* buf, uint32_t size, uint8_t shift) noexcept {
@@ -5408,4 +5408,4 @@ bool test_eval_multipoint_bostan_limit_gf32(const uint32_t* poly,
 }  // namespace detail
 #endif
 
-}  // namespace cheetah::poly
+}  // namespace serval::poly

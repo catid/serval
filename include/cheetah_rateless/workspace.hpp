@@ -12,7 +12,7 @@
 
 #include "cheetah_rateless/types.hpp"
 
-namespace cheetah {
+namespace serval {
 
 // ============================================================================
 // Low-Level 64-Byte Aligned Memory Allocation Helpers
@@ -230,4 +230,4 @@ private:
     bool external_ = false;
 };
 
-}  // namespace cheetah
+}  // namespace serval

@@ -63,7 +63,7 @@
 # include <sys/mman.h>
 #endif
 
-namespace cheetah {
+namespace serval {
 
 namespace {
 
@@ -342,4 +342,4 @@ void* Workspace::alloc_bytes(size_t bytes, size_t alignment) noexcept {
     return result;
 }
 
-}  // namespace cheetah
+}  // namespace serval

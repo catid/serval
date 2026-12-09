@@ -4,5 +4,3 @@
 // BSD-3-Clause License — see License.md.
 
 #include "../cheetah_rateless/thread_pool.hpp"
-
-namespace serval = ::cheetah;

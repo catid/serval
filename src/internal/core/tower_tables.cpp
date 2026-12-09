@@ -87,7 +87,7 @@
 # endif
 #endif
 
-namespace cheetah {
+namespace serval {
 
 namespace {
 
@@ -225,4 +225,4 @@ const Gf16LogExpTables& gf16_log_exp_tables() noexcept {
     return g_gf16_tables;
 }
 
-}  // namespace cheetah
+}  // namespace serval
