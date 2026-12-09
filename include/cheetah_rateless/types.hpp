@@ -258,6 +258,15 @@ struct ConstQuarterPlaneView {
 
 // ============================================================================
 // Zero-Allocation, Zero-RTTI, Zero-Exception Parallel-For Callback
+//
+// Custom DispatchFn Contract:
+//   - Must partition [begin, end) into pairwise-disjoint half-open subranges
+//     covering the entire interval [begin, end) exactly once.
+//   - Must supply a unique `worker_id` in [0, num_threads) across concurrently
+//     executing invocations of `task`.
+//   - Must execute synchronously and join all workers (making all memory writes
+//     happens-before visible to the caller) BEFORE returning, because `task_ctx`
+//     points to a stack-local CallableHolder inside `run()`.
 // ============================================================================
 
 using ParallelRangeFn = void (*)(void* task_ctx, uint32_t worker_id, size_t begin, size_t end) noexcept;

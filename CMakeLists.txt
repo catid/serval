@@ -13,6 +13,7 @@ include(CTest)
 
 option(CHEETAH_RATELESS_BUILD_TESTS "Build cheetah-rateless unit and verification tests" ON)
 option(CHEETAH_RATELESS_BUILD_BENCHMARKS "Build cheetah-rateless benchmarks" ON)
+option(CHEETAH_RATELESS_BUILD_EXAMPLES "Build cheetah-rateless usage examples" ON)
 option(CHEETAH_RATELESS_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_RATELESS_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 
@@ -267,6 +268,23 @@ function(cheetah_rateless_add_bench target_name)
     target_link_libraries(${target_name} PRIVATE cheetah_rateless)
 endfunction()
 
+function(cheetah_rateless_add_example target_name)
+    if(NOT CHEETAH_RATELESS_BUILD_EXAMPLES)
+        return()
+    endif()
+    add_executable(${target_name} ${ARGN})
+    set_target_properties(${target_name} PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(${target_name} PRIVATE
+        ${CHEETAH_RATELESS_COMMON_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_FLAGS}
+    )
+    target_link_libraries(${target_name} PRIVATE cheetah_rateless)
+endfunction()
+
 # ----------------------------------------------------------------------------
 # Foundation Sources (arch-tower)
 # ----------------------------------------------------------------------------
@@ -293,6 +311,27 @@ include(cmake/poly_trees.cmake OPTIONAL)
 include(cmake/fountain.cmake OPTIONAL)
 include(cmake/stream.cmake OPTIONAL)
 include(cmake/bench.cmake OPTIONAL)
+
+# ----------------------------------------------------------------------------
+# Optional Usage Examples (public API only)
+# ----------------------------------------------------------------------------
+if(CHEETAH_RATELESS_BUILD_EXAMPLES)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_encoder.cpp" AND
+       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_decoder.cpp")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/fountain_example.cpp")
+            cheetah_rateless_add_example(fountain_example examples/fountain_example.cpp)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/multithreaded_example.cpp")
+            cheetah_rateless_add_example(multithreaded_example examples/multithreaded_example.cpp)
+        endif()
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_encoder.cpp" AND
+       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_decoder.cpp")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/stream_example.cpp")
+            cheetah_rateless_add_example(stream_example examples/stream_example.cpp)
+        endif()
+    endif()
+endif()
 
 # ----------------------------------------------------------------------------
 # Install / Export / pkg-config (mirroring cheetah/CMakeLists.txt)
