@@ -54,31 +54,31 @@ struct TestField;
 
 template <>
 struct TestField<uint8_t> {
-    static constexpr cheetah::Tier kTier = cheetah::Tier::Tier8;
-    static inline uint8_t mul(uint8_t a, uint8_t b) noexcept { return cheetah::gf8_mul(a, b); }
-    static inline uint8_t inv(uint8_t a) noexcept { return cheetah::gf8_inv(a); }
-    static inline uint8_t omega(uint32_t idx) noexcept { return cheetah::omega8(static_cast<uint8_t>(idx)); }
-    static inline uint8_t eval_s(uint32_t j, uint8_t x) noexcept { return cheetah::eval_s_gf8(j, x); }
+    static constexpr serval::Tier kTier = serval::Tier::Tier8;
+    static inline uint8_t mul(uint8_t a, uint8_t b) noexcept { return serval::gf8_mul(a, b); }
+    static inline uint8_t inv(uint8_t a) noexcept { return serval::gf8_inv(a); }
+    static inline uint8_t omega(uint32_t idx) noexcept { return serval::omega8(static_cast<uint8_t>(idx)); }
+    static inline uint8_t eval_s(uint32_t j, uint8_t x) noexcept { return serval::eval_s_gf8(j, x); }
     static inline uint8_t rand_elem(SplitMix64& r) noexcept { return r.next_u8(); }
 };
 
 template <>
 struct TestField<uint16_t> {
-    static constexpr cheetah::Tier kTier = cheetah::Tier::Tier16;
-    static inline uint16_t mul(uint16_t a, uint16_t b) noexcept { return cheetah::gf16_mul_log(a, b); }
-    static inline uint16_t inv(uint16_t a) noexcept { return cheetah::gf16_inv_log(a); }
-    static inline uint16_t omega(uint32_t idx) noexcept { return cheetah::omega16(static_cast<uint16_t>(idx)); }
-    static inline uint16_t eval_s(uint32_t j, uint16_t x) noexcept { return cheetah::eval_s_gf16(j, x); }
+    static constexpr serval::Tier kTier = serval::Tier::Tier16;
+    static inline uint16_t mul(uint16_t a, uint16_t b) noexcept { return serval::gf16_mul_log(a, b); }
+    static inline uint16_t inv(uint16_t a) noexcept { return serval::gf16_inv_log(a); }
+    static inline uint16_t omega(uint32_t idx) noexcept { return serval::omega16(static_cast<uint16_t>(idx)); }
+    static inline uint16_t eval_s(uint32_t j, uint16_t x) noexcept { return serval::eval_s_gf16(j, x); }
     static inline uint16_t rand_elem(SplitMix64& r) noexcept { return r.next_u16(); }
 };
 
 template <>
 struct TestField<uint32_t> {
-    static constexpr cheetah::Tier kTier = cheetah::Tier::Tier32;
-    static inline uint32_t mul(uint32_t a, uint32_t b) noexcept { return cheetah::gf32_mul(a, b); }
-    static inline uint32_t inv(uint32_t a) noexcept { return cheetah::gf32_inv(a); }
-    static inline uint32_t omega(uint32_t idx) noexcept { return cheetah::omega32(idx); }
-    static inline uint32_t eval_s(uint32_t j, uint32_t x) noexcept { return cheetah::eval_s_gf32(j, x); }
+    static constexpr serval::Tier kTier = serval::Tier::Tier32;
+    static inline uint32_t mul(uint32_t a, uint32_t b) noexcept { return serval::gf32_mul(a, b); }
+    static inline uint32_t inv(uint32_t a) noexcept { return serval::gf32_inv(a); }
+    static inline uint32_t omega(uint32_t idx) noexcept { return serval::omega32(idx); }
+    static inline uint32_t eval_s(uint32_t j, uint32_t x) noexcept { return serval::eval_s_gf32(j, x); }
     static inline uint32_t rand_elem(SplitMix64& r) noexcept { return r.next_u32(); }
 };
 
@@ -113,8 +113,8 @@ T eval_novel_bruteforce(const T* c, size_t len, T x) noexcept {
 // ============================================================================
 template <typename T>
 void test_poly_primitives_t(const char* name, uint64_t seed) {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
 
     SplitMix64 rng(seed);
     Workspace ws(4u * 1024u * 1024u);
@@ -312,8 +312,8 @@ void test_poly_primitives_t(const char* name, uint64_t seed) {
 // ============================================================================
 template <typename T>
 void test_subproduct_trees_t(const char* name, const std::vector<uint32_t>& sizes, uint32_t coord_cap, uint64_t seed) {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
 
     SplitMix64 rng(seed);
 
@@ -456,8 +456,8 @@ void verify_swap_ratio_case(uint32_t T_domain,
                             const std::vector<uint32_t>& lost_sys,
                             const std::vector<uint32_t>& repair_coords,
                             bool full_bruteforce = true) {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
 
     const uint32_t e0 = static_cast<uint32_t>(lost_sys.size());
     REQUIRE(repair_coords.size() == e0);
@@ -533,8 +533,8 @@ void verify_swap_ratio_case(uint32_t T_domain,
 }
 
 void test_swap_ratio_locators() {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
     SplitMix64 rng(0x777788889999AAAAull);
 
     // 3a. Tier 1 (GF(2^8)): single-block, 2-block, multi-block, and e0 == K == T == 128!
@@ -951,7 +951,7 @@ void test_swap_ratio_locators() {
 
     // 3d. End-to-end Astra-6.2 Golden Regression Vector (T=2, D0=1, D1=0, erase D0, repair r=4 -> C_b=0xBC)
     {
-        using namespace cheetah::poly;
+        using namespace serval::poly;
         // Encode P(omega_0)=1, P(omega_1)=0 -> IFFT_0([1, 0]) = [1, 1] -> P(x) = 1 ^ x
         uint8_t poly0[2] = {1u, 0u};
         lch_ifft_scalar_gf8(poly0, 2u, 0u);
@@ -986,8 +986,8 @@ void test_swap_ratio_locators() {
 // ============================================================================
 template <typename T>
 void test_sparse_payload_merge_t(const char* name, uint32_t k_s, uint32_t base_coord, uint32_t step_coord, uint64_t seed) {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
 
     SplitMix64 rng(seed);
     constexpr uint32_t kPlanes = (sizeof(T) == 1u) ? 1u : ((sizeof(T) == 2u) ? 2u : 4u);
@@ -1139,8 +1139,8 @@ void test_sparse_payload_merge_t(const char* name, uint32_t k_s, uint32_t base_c
 // ============================================================================
 template <typename T>
 void test_cauchy_burst_weights_t(const char* name, const std::vector<uint32_t>& e_sizes, uint64_t seed) {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
 
     SplitMix64 rng(seed);
     for (uint32_t E : e_sizes) {
@@ -1235,8 +1235,8 @@ void test_cauchy_burst_weights_t(const char* name, const std::vector<uint32_t>& 
 // Test 6: Hardening, Error Handling, OOM Rollback, Concurrency & Edge Cases
 // ============================================================================
 void test_hardening_and_concurrency() {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
 
     // 6a. Empty operand & alias safety in poly_mul_novel / poly_mul_monic_novel / poly_rem_novel
     {
@@ -1667,8 +1667,8 @@ void test_hardening_and_concurrency() {
 // ============================================================================
 
 void test_wave2_multipoint_and_1b() {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
     SplitMix64 rng(0xB057A400ull);
 
     // 7a. Arbitrary roots incl. 0, in-V_q, duplicates, 0xFFFFFFFF, poly_len == n+1 (monic & non-monic),
@@ -1934,7 +1934,7 @@ void test_wave2_multipoint_and_1b() {
             for (uint32_t& v : poly) v = rng.next_u32();
             poly[plen - 1u] = 0xA55A1234u;
             std::vector<uint32_t> got(kN128);
-            REQUIRE(cheetah::poly::detail::test_eval_multipoint_bostan_limit_gf32(
+            REQUIRE(serval::poly::detail::test_eval_multipoint_bostan_limit_gf32(
                 poly.data(), poly.size(), tree128, got.data(), ws128, 64u));
             for (uint32_t i = 0u; i < kN128; ++i) {
                 REQUIRE(got[i] == eval_novel_single_gf32(poly.data(), poly.size(), r128[i]));
@@ -1951,7 +1951,7 @@ void test_wave2_multipoint_and_1b() {
             std::vector<uint32_t> poly(kN128, 0x77777777u);
             std::vector<uint32_t> got(kN128);
             REQUIRE(!eval_multipoint_with_tree_gf32(poly.data(), poly.size(), tree128, got.data(), ws128));
-            REQUIRE(!cheetah::poly::detail::test_eval_multipoint_bostan_limit_gf32(
+            REQUIRE(!serval::poly::detail::test_eval_multipoint_bostan_limit_gf32(
                 poly.data(), poly.size(), tree128, got.data(), ws128, 64u));
             tree128.node_end[lc] = orig_mid;
             tree128.node_begin[rc] = orig_mid;
@@ -2141,8 +2141,8 @@ template <typename T>
 void test_transposed_sparse_eval_tier(const char* label,
                                       const std::vector<uint32_t>& T_list,
                                       uint64_t seed) {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
     SplitMix64 rng(seed);
     const kernels::KernelTable* kts[2] = {nullptr, &kernels::get_kernels()};
     constexpr uint32_t kPlanes = static_cast<uint32_t>(tier_planes(TestField<T>::kTier));
@@ -2350,8 +2350,8 @@ void test_transposed_sparse_eval_tier(const char* label,
 }
 
 void test_transposed_sparse_eval_hardening_and_parallel() {
-    using namespace cheetah;
-    using namespace cheetah::poly;
+    using namespace serval;
+    using namespace serval::poly;
 
     // 8a. Reject in-V_t coordinates, k_s > T_domain, T_domain > max_dom, OOM rollback, mismatched scales
     {

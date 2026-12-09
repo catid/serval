@@ -27,7 +27,7 @@ if(NOT BUILD_TESTING)
     set(CHEETAH_RATELESS_BUILD_TESTS OFF)
 endif()
 
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+if("${CMAKE_BUILD_TYPE}" STREQUAL "" AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
@@ -398,14 +398,48 @@ elseif(_cr_multi_arch AND APPLE AND NOT MSVC)
 endif()
 # GNU as's own -msse2avx (forwarded via -Wa, / -Xassembler / --for-assembler) VEX-encodes legacy
 # SSE regardless of compiler options (-mno-sse2avx cannot cancel it): reject it for every x86
-# configuration. Flags are tokenized like a shell command line (quotes, tabs), and every
-# assembler-bound option is checked individually, so `-Wa,--defsym,sse2avx=1` stays legal while
-# `"-Wa,-msse2avx"`, `-Xassembler --msse2avx` and abbreviations such as `-Wa,-msse2a` are rejected.
+# configuration. The effective command line of each configuration (CMAKE_CXX_FLAGS followed by
+# CMAKE_CXX_FLAGS_<CONFIG>) is tokenized like the host shell would (quotes, tabs; Windows rules on
+# Windows hosts), and every assembler-bound option is checked individually, so
+# `-Wa,--defsym,sse2avx=1` stays legal while `"-Wa,-msse2avx"`, `-Xassembler --msse2avx`,
+# `--for-as -msse2avx` (GCC accepts any unambiguous `--for-assembler` prefix) and abbreviations such
+# as `-Wa,-msse2a` are rejected. Self-contained `-Wa,` / `--for-assembler=` tokens are always
+# checked, even when they follow an option that takes a separate operand. Response files (`@file`)
+# are out of scope (trusted local build).
 function(_cr_check_assembler_option _cr_var _cr_opt)
     if(_cr_opt MATCHES "^--?msse2")
         message(FATAL_ERROR "${_cr_var} forwards '${_cr_opt}' to the assembler, which VEX-encodes the "
                             "strict-baseline (SSE2-only) cheetah-rateless TUs; remove it")
     endif()
+endfunction()
+function(_cr_check_assembler_flags _cr_var _cr_flags)
+    # Brackets would merge CMake list elements during foreach(IN LISTS); neutralize them first.
+    string(REPLACE "[" "_CR_LBR_" _cr_flags "${_cr_flags}")
+    string(REPLACE "]" "_CR_RBR_" _cr_flags "${_cr_flags}")
+    if(CMAKE_HOST_WIN32)
+        separate_arguments(_cr_toks WINDOWS_COMMAND "${_cr_flags}")
+    else()
+        separate_arguments(_cr_toks UNIX_COMMAND "${_cr_flags}")
+    endif()
+    set(_cr_sep_operand FALSE)
+    foreach(_cr_tok IN LISTS _cr_toks)
+        if(_cr_sep_operand)
+            _cr_check_assembler_option(${_cr_var} "${_cr_tok}")
+        endif()
+        if(_cr_tok MATCHES "^-Wa,(.*)$")
+            string(REPLACE "," ";" _cr_parts "${CMAKE_MATCH_1}")
+            foreach(_cr_part IN LISTS _cr_parts)
+                _cr_check_assembler_option(${_cr_var} "${_cr_part}")
+            endforeach()
+        elseif(_cr_tok MATCHES "^--for-a[a-z]*=(.*)$")
+            _cr_check_assembler_option(${_cr_var} "${CMAKE_MATCH_1}")
+        endif()
+        if(_cr_tok STREQUAL "-Xassembler" OR _cr_tok MATCHES "^--for-a(s(s(e(m(b(l(er?)?)?)?)?)?)?)?$")
+            set(_cr_sep_operand TRUE)
+        else()
+            set(_cr_sep_operand FALSE)
+        endif()
+    endforeach()
 endfunction()
 if(NOT MSVC AND (CHEETAH_RATELESS_ARCH_X86_64 OR _cr_x86_other OR _cr_multi_arch))
     set(_cr_asm_cfgs DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
@@ -414,26 +448,10 @@ if(NOT MSVC AND (CHEETAH_RATELESS_ARCH_X86_64 OR _cr_x86_other OR _cr_multi_arch
         list(APPEND _cr_asm_cfgs "${_cr_cfg_uc}")
     endforeach()
     list(REMOVE_DUPLICATES _cr_asm_cfgs)
-    set(_cr_asm_vars CMAKE_CXX_FLAGS)
+    _cr_check_assembler_flags(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     foreach(_cr_cfg_uc IN LISTS _cr_asm_cfgs)
-        list(APPEND _cr_asm_vars "CMAKE_CXX_FLAGS_${_cr_cfg_uc}")
-    endforeach()
-    foreach(_cr_v IN LISTS _cr_asm_vars)
-        separate_arguments(_cr_toks UNIX_COMMAND "${${_cr_v}}")
-        set(_cr_prev "")
-        foreach(_cr_tok IN LISTS _cr_toks)
-            if(_cr_prev STREQUAL "-Xassembler" OR _cr_prev STREQUAL "--for-assembler")
-                _cr_check_assembler_option(${_cr_v} "${_cr_tok}")
-            elseif(_cr_tok MATCHES "^-Wa,(.*)$")
-                string(REPLACE "," ";" _cr_parts "${CMAKE_MATCH_1}")
-                foreach(_cr_part IN LISTS _cr_parts)
-                    _cr_check_assembler_option(${_cr_v} "${_cr_part}")
-                endforeach()
-            elseif(_cr_tok MATCHES "^--for-assembler=(.*)$")
-                _cr_check_assembler_option(${_cr_v} "${CMAKE_MATCH_1}")
-            endif()
-            set(_cr_prev "${_cr_tok}")
-        endforeach()
+        _cr_check_assembler_flags("CMAKE_CXX_FLAGS + CMAKE_CXX_FLAGS_${_cr_cfg_uc}"
+                                  "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_cr_cfg_uc}}")
     endforeach()
 endif()
 

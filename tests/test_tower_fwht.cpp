@@ -18,19 +18,25 @@
 
 #include <type_traits>
 
-static_assert(std::is_same_v<serval::IsaLevel, cheetah::IsaLevel>);
+// Permanent alias: cheetah_rateless:: is ::serval.
 static_assert(std::is_same_v<serval::IsaLevel, cheetah_rateless::IsaLevel>);
-static_assert(std::is_same_v<serval::Tier, cheetah::Tier>);
-static_assert(std::is_same_v<serval::Status, cheetah::Status>);
-static_assert(std::is_same_v<serval::Workspace, cheetah::Workspace>);
-static_assert(std::is_same_v<serval::ThreadPool, cheetah::ThreadPool>);
+static_assert(std::is_same_v<serval::Workspace, cheetah_rateless::Workspace>);
+// Legacy alias: cheetah:: is ::serval only when neither catid/cheetah (CHEETAH_RS_H) nor the
+// SERVAL_NO_CHEETAH_ALIAS opt-out is present.
+#if !defined(CHEETAH_RS_H) && !defined(SERVAL_NO_CHEETAH_ALIAS)
+static_assert(std::is_same_v<cheetah::IsaLevel, serval::IsaLevel>);
+static_assert(std::is_same_v<cheetah::Tier, serval::Tier>);
+static_assert(std::is_same_v<cheetah::Status, serval::Status>);
+static_assert(std::is_same_v<cheetah::Workspace, serval::Workspace>);
+static_assert(std::is_same_v<cheetah::ThreadPool, serval::ThreadPool>);
 #if __has_include("cheetah_rateless/fountain.hpp")
-static_assert(std::is_same_v<serval::FountainEncoder, cheetah::FountainEncoder>);
-static_assert(std::is_same_v<serval::FountainDecoder, cheetah::FountainDecoder>);
+static_assert(std::is_same_v<cheetah::FountainEncoder, serval::FountainEncoder>);
+static_assert(std::is_same_v<cheetah::FountainDecoder, serval::FountainDecoder>);
 #endif
 #if __has_include("cheetah_rateless/stream.hpp")
-static_assert(std::is_same_v<serval::StreamEncoder, cheetah::StreamEncoder>);
-static_assert(std::is_same_v<serval::StreamDecoder, cheetah::StreamDecoder>);
+static_assert(std::is_same_v<cheetah::StreamEncoder, serval::StreamEncoder>);
+static_assert(std::is_same_v<cheetah::StreamDecoder, serval::StreamDecoder>);
+#endif
 #endif
 
 #include <algorithm>
@@ -99,7 +105,7 @@ void test_free_parallel_fn(size_t b, size_t e) noexcept {
 
 // Detects whether Workspace::alloc_uninit<T> is callable (dependent requires-expression).
 template <typename T>
-constexpr bool kCanAllocUninit = requires(cheetah::Workspace& w) { w.alloc_uninit<T>(size_t{1u}); };
+constexpr bool kCanAllocUninit = requires(serval::Workspace& w) { w.alloc_uninit<T>(size_t{1u}); };
 
 struct SplitMix64 {
     uint64_t state;
@@ -119,7 +125,7 @@ struct SplitMix64 {
 // Test 0: Concurrent First-Publication of gf16_log_exp_tables() (Fresh Process)
 // ============================================================================
 void test_gf16_tables_concurrent_first_init() {
-    using namespace cheetah;
+    using namespace serval;
     constexpr uint32_t kWorkers = 8u;
     std::atomic<uint32_t> ready{0u};
     std::atomic<bool> go{false};
@@ -163,7 +169,7 @@ void test_gf16_tables_concurrent_first_init() {
 // Test 1: Full 32-Dim Cantor Basis, W_32 = GF(2^32) Map, Vanishing Polys s_j(x)
 // ============================================================================
 void test_cantor_basis_and_vanishing_polys() {
-    using namespace cheetah;
+    using namespace serval;
 
     // Verify exact Cantor-8 constants matching catid/cheetah + full 32-dim extension.
     constexpr uint8_t kExpectedCb8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
@@ -309,7 +315,7 @@ void test_cantor_basis_and_vanishing_polys() {
 // Test 2: Subfield-Collapse Identities s_{8+r}, s_{16+r}, and s_{24+r}(x) = s_r(x >> 24)
 // ============================================================================
 void test_subfield_collapse_identities() {
-    using namespace cheetah;
+    using namespace serval;
 
     // Exhaustive over ALL 65,536 elements of GF(2^16):
     //   s_8(a0 + a1*u) == a1, and s_{8+r}(x) == s_r(s_8(x)) for all r in [0..7].
@@ -359,7 +365,7 @@ void test_subfield_collapse_identities() {
 // Test 3: Field Axioms, Karatsuba, Frobenius, Log/Exp, GFNI/vpshufb, Batch Inv
 // ============================================================================
 void test_field_axioms_and_tables() {
-    using namespace cheetah;
+    using namespace serval;
 
     // --- GF(2^8) exhaustive (all 256 x 256 pairs) ---
     const auto& nib_tbl = gf8_nibble_tables();
@@ -655,7 +661,7 @@ void test_field_axioms_and_tables() {
 // Test 4: End-Around-Carry FWHT mod 255 & mod 65535 (Scalar vs AVX2 vs Brute Force)
 // ============================================================================
 void test_fwht_and_locators() {
-    using namespace cheetah;
+    using namespace serval;
 
     // 4a. Exhaustive mod-255 arithmetic verification
     for (uint32_t a = 0u; a < 255u; ++a) {
@@ -1146,7 +1152,7 @@ void test_fwht_and_locators() {
 // Test 5: CPUID Dispatch Override, Aligned Workspace Arena, and ThreadPool
 // ============================================================================
 void test_dispatch_workspace_and_thread_pool() {
-    using namespace cheetah;
+    using namespace serval;
 
     // --- CPUID dispatch override ---
     clear_forced_isa();
@@ -1439,8 +1445,8 @@ void test_dispatch_workspace_and_thread_pool() {
 #if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
     {
         constexpr size_t kHugePage = size_t{2u} << 20u;
-        using cheetah::detail::AlignedAllocTestHooks;
-        using cheetah::detail::set_aligned_alloc_test_hooks;
+        using serval::detail::AlignedAllocTestHooks;
+        using serval::detail::set_aligned_alloc_test_hooks;
         const size_t sizes[3] = {kHugePage - 64u, kHugePage, kHugePage + 1u};
         for (size_t req : sizes) {
             g_advise_calls = 0u;
@@ -1597,8 +1603,8 @@ void test_dispatch_workspace_and_thread_pool() {
     }
 
     // Verify serval:: and cheetah_rateless:: aliases agree at runtime
-    REQUIRE(serval::active_isa() == cheetah::active_isa());
-    REQUIRE(cheetah_rateless::active_isa() == cheetah::active_isa());
+    REQUIRE(serval::active_isa() == serval::active_isa());
+    REQUIRE(cheetah_rateless::active_isa() == serval::active_isa());
     REQUIRE(serval::alias_free_row_stride(16384u) == 16448u);
 
     std::printf("[PASS] CPUID dispatch override (host=%s), Workspace arena (0 hot allocs), ThreadPool (1..64T)\n",

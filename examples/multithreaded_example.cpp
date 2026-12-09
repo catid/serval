@@ -2,7 +2,7 @@
 // BSD-3-Clause License — see License.md.
 //
 // Multi-Threaded Example: Scaling Mode 1 Fountain Encode/Emit/Decode across
-// 1..64 cores using cheetah::ThreadPool with physical-core CPU affinity pinning.
+// 1..64 cores using serval::ThreadPool with physical-core CPU affinity pinning.
 
 #include <serval.hpp>
 
