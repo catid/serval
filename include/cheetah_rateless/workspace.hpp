@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <type_traits>
 
 #include "cheetah_rateless/types.hpp"
@@ -31,6 +32,7 @@ class Workspace {
 public:
     struct Mark {
         size_t offset = 0u;
+        uint64_t generation = 0u;
     };
 
     class Scope {
@@ -72,9 +74,9 @@ public:
     // Free any owned backing allocation and reset all pointers to empty.
     void release() noexcept;
 
-    [[nodiscard]] Mark mark() const noexcept { return Mark{used_}; }
+    [[nodiscard]] Mark mark() const noexcept { return Mark{used_, generation_}; }
     void rewind(Mark m) noexcept {
-        if (m.offset <= used_) {
+        if (m.generation == generation_ && m.offset <= used_) {
             used_ = m.offset;
         }
     }
@@ -92,12 +94,13 @@ public:
         return static_cast<uint8_t*>(p);
     }
 
-    // Allocate `count` trivially-destructible elements of type T.
+    // Allocate `count` elements of type T, properly starting their object lifetimes.
     template <typename T>
     [[nodiscard]] T* alloc(size_t count,
                            size_t alignment = (alignof(T) > kWorkspaceAlignment ? alignof(T) : kWorkspaceAlignment)) noexcept {
-        static_assert(std::is_trivially_destructible_v<T>,
-                      "Workspace::alloc<T> requires trivially destructible T");
+        static_assert(std::is_trivially_destructible_v<T> &&
+                          std::is_nothrow_default_constructible_v<T>,
+                      "Workspace::alloc<T> requires trivially destructible, nothrow default-constructible T");
         if (count == 0u) {
             return nullptr;
         }
@@ -105,17 +108,36 @@ public:
             return nullptr;
         }
         const size_t eff_align = (alignment < alignof(T)) ? alignof(T) : alignment;
-        return static_cast<T*>(alloc_bytes(count * sizeof(T), eff_align));
+        void* raw = alloc_bytes(count * sizeof(T), eff_align);
+        if (raw == nullptr) {
+            return nullptr;
+        }
+        return ::new (raw) T[count];
     }
 
     template <typename T>
     [[nodiscard]] T* alloc_zeroed(size_t count,
                                   size_t alignment = (alignof(T) > kWorkspaceAlignment ? alignof(T) : kWorkspaceAlignment)) noexcept {
-        T* p = alloc<T>(count, alignment);
-        if (p != nullptr) {
-            std::memset(p, 0, count * sizeof(T));
+        static_assert(std::is_trivially_destructible_v<T> &&
+                          std::is_nothrow_default_constructible_v<T>,
+                      "Workspace::alloc_zeroed<T> requires trivially destructible, nothrow default-constructible T");
+        if (count == 0u) {
+            return nullptr;
         }
-        return p;
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            return nullptr;
+        }
+        const size_t eff_align = (alignment < alignof(T)) ? alignof(T) : alignment;
+        void* raw = alloc_bytes(count * sizeof(T), eff_align);
+        if (raw == nullptr) {
+            return nullptr;
+        }
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            std::memset(raw, 0, count * sizeof(T));
+            return ::new (raw) T[count];
+        } else {
+            return ::new (raw) T[count]();
+        }
     }
 
     template <typename T>
@@ -145,7 +167,7 @@ public:
     [[nodiscard]] size_t remaining() const noexcept { return capacity_ - used_; }
     [[nodiscard]] size_t high_water_mark() const noexcept { return high_water_; }
     [[nodiscard]] uint64_t heap_allocations() const noexcept { return heap_allocs_; }
-    [[nodiscard]] bool is_external() const noexcept { return !owned_ && base_ != nullptr; }
+    [[nodiscard]] bool is_external() const noexcept { return external_; }
     [[nodiscard]] bool empty() const noexcept { return capacity_ == 0u; }
 
 private:
@@ -154,7 +176,9 @@ private:
     size_t used_ = 0u;
     size_t high_water_ = 0u;
     uint64_t heap_allocs_ = 0u;
+    uint64_t generation_ = 0u;
     bool owned_ = false;
+    bool external_ = false;
 };
 
 }  // namespace cheetah

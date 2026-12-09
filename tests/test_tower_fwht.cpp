@@ -10,7 +10,8 @@
 //      locator L(omega_m) and L'(omega_l), including coset-shifted evaluation)
 //   5. CPUID dispatch override, 64B aligned Workspace arena, and 64-core ThreadPool.
 
-#include "cheetah_rateless.hpp"
+// Compile-test modular umbrella header forwarding (include/cheetah_rateless/cheetah_rateless.hpp -> ../cheetah_rateless.hpp).
+#include "cheetah_rateless/cheetah_rateless.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,20 +20,28 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
 
-uint64_t g_checks = 0u;
+std::atomic<uint64_t> g_checks{0u};
 
 #define REQUIRE(cond)                                                                      \
     do {                                                                                   \
-        ++g_checks;                                                                        \
+        g_checks.fetch_add(1u, std::memory_order_relaxed);                                 \
         if (!(cond)) {                                                                     \
             std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);         \
             std::abort();                                                                  \
         }                                                                                  \
     } while (false)
+
+std::atomic<uint64_t> g_free_fn_acc{0u};
+void test_free_parallel_fn(size_t b, size_t e) noexcept {
+    uint64_t s = 0u;
+    for (size_t i = b; i < e; ++i) s += (i + 1u);
+    g_free_fn_acc.fetch_add(s, std::memory_order_relaxed);
+}
 
 struct SplitMix64 {
     uint64_t state;
@@ -515,7 +524,7 @@ void test_fwht_and_locators() {
         }
     }
 
-    // Worst-case FWHT overflow stress: all-254 (size 256) and all-65534 (size 65536),
+    // Worst-case FWHT overflow stress: all-254 (size 256 & 8192 > 4096 tile) and all-65534 (size 65536),
     // where unreduced sums would exceed INT32_MAX (65534 * 65536 = 4,294,836,224).
     // Exact mathematical FWHT of constant vector [c, c, ..., c] is [N*c mod M, 0, 0, ..., 0].
     {
@@ -528,6 +537,17 @@ void test_fwht_and_locators() {
             REQUIRE(c8_s == c8_v);
         }
 
+        // > 4096 tile test for mod-255 FWHT (size 8192)
+        std::vector<uint32_t> big8_s(8192u), big8_v(8192u);
+        for (size_t i = 0u; i < 8192u; ++i) {
+            big8_s[i] = big8_v[i] = rng.next_u32();
+        }
+        fwht_mod255_scalar(big8_s.data(), 8192u);
+        if (host_has_avx2) {
+            fwht_mod255_avx2(big8_v.data(), 8192u);
+            REQUIRE(big8_s == big8_v);
+        }
+
         std::vector<uint32_t> c16_s(65536u, 65534u), c16_v(65536u, 65534u);
         fwht_mod65535_scalar(c16_s.data(), 65536u);
         REQUIRE(c16_s[0] == 65534u);  // 65536 * 65534 == 1 * 65534 (mod 65535)
@@ -536,6 +556,63 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx2(c16_v.data(), 65536u);
             REQUIRE(c16_s == c16_v);
         }
+    }
+
+    // Aliased mul_mod*_array(p, p, n) & non-pow2 lengths (1, 7, 8, 9, 15, 16, 17)
+    for (size_t len : {size_t{1}, size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17}}) {
+        std::vector<uint32_t> p8_s(len), p8_v(len), p16_s(len), p16_v(len);
+        for (size_t i = 0u; i < len; ++i) {
+            p8_s[i] = p8_v[i] = rng.next_u32();
+            p16_s[i] = p16_v[i] = rng.next_u32();
+        }
+        mul_mod255_array_scalar(p8_s.data(), p8_s.data(), len);
+        mul_mod65535_array_scalar(p16_s.data(), p16_s.data(), len);
+        if (host_has_avx2) {
+            mul_mod255_array_avx2(p8_v.data(), p8_v.data(), len);
+            mul_mod65535_array_avx2(p16_v.data(), p16_v.data(), len);
+            REQUIRE(p8_s == p8_v);
+            REQUIRE(p16_s == p16_v);
+        }
+    }
+
+    // Non-pow2 FWHT safety guard (must be a safe no-op without OOB!)
+    {
+        std::array<uint32_t, 5> guard = {11u, 22u, 33u, 44u, 55u};
+        auto copy = guard;
+        fwht_mod255(copy.data(), 3u);
+        REQUIRE(copy == guard);
+        fwht_mod65535(copy.data(), 3u);
+        REQUIRE(copy == guard);
+        if (host_has_avx2) {
+            fwht_mod255_avx2(copy.data(), 3u);
+            fwht_mod65535_avx2(copy.data(), 3u);
+            REQUIRE(copy == guard);
+        }
+    }
+
+    // Direct fwht_convolve_mod255 & fwht_convolve_mod65535 vs brute-force XOR-convolution
+    for (size_t n : {size_t{1}, size_t{4}, size_t{16}, size_t{64}}) {
+        std::vector<uint32_t> f8(n), g8(n), scr(n), exp8(n, 0u);
+        std::vector<uint32_t> f16(n), g16(n), exp16(n, 0u);
+        for (size_t i = 0u; i < n; ++i) {
+            f8[i] = rng.next_u32() % 255u;
+            g8[i] = rng.next_u32() % 255u;
+            f16[i] = rng.next_u32() % 65535u;
+            g16[i] = rng.next_u32() % 65535u;
+        }
+        for (size_t m = 0u; m < n; ++m) {
+            uint32_t s8 = 0u, s16 = 0u;
+            for (size_t e = 0u; e < n; ++e) {
+                s8 = add_mod255(s8, mul_mod255(f8[e], g8[m ^ e]));
+                s16 = add_mod65535(s16, mul_mod65535(f16[e], g16[m ^ e]));
+            }
+            exp8[m] = s8;
+            exp16[m] = s16;
+        }
+        fwht_convolve_mod255(f8.data(), g8.data(), scr.data(), n);
+        fwht_convolve_mod65535(f16.data(), g16.data(), scr.data(), n);
+        REQUIRE(f8 == exp8);
+        REQUIRE(f16 == exp16);
     }
 
     // 4d. Exact GF(2^8) locator L(x_m) & L'(x_l) vs brute-force product
@@ -770,13 +847,44 @@ void test_dispatch_workspace_and_thread_pool() {
     REQUIRE(ws.reserve(65536u));
     REQUIRE(ws.heap_allocations() == allocs_after_reserve + 1u);
 
-    // External non-owning workspace
+    // External non-owning workspace, over-alignment, overflow, exhausted external & stale mark
     alignas(64) std::array<uint8_t, 4096> stack_buf{};
     Workspace ext = Workspace::from_external(stack_buf.data() + 7u, stack_buf.size() - 7u);
     REQUIRE(ext.is_external());
     REQUIRE(is_aligned(ext.data(), 64u));
-    REQUIRE(ext.alloc_bytes(1024u, 64u) != nullptr);
+    void* over_aligned = ext.alloc_bytes(128u, 256u);
+    REQUIRE(over_aligned != nullptr && is_aligned(over_aligned, 256u));
+    REQUIRE(ext.alloc_bytes(std::numeric_limits<size_t>::max(), 64u) == nullptr);
     REQUIRE(!ext.reserve(8192u));
+
+    // Alignment-exhausted external workspace must stay external and refuse heap fallback!
+    Workspace ext_tiny = Workspace::from_external(stack_buf.data() + 1u, 10u);
+    REQUIRE(ext_tiny.is_external());
+    REQUIRE(ext_tiny.capacity() == 0u);
+    REQUIRE(!ext_tiny.reserve(128u));
+    REQUIRE(ext_tiny.heap_allocations() == 0u);
+
+    // Stale mark safety across release() / reserve()
+    {
+        Workspace st_ws(512u);
+        REQUIRE(st_ws.alloc_bytes(64u) != nullptr);
+        const Workspace::Mark stale = st_ws.mark();
+        st_ws.release();
+        REQUIRE(st_ws.reserve(1024u));
+        REQUIRE(st_ws.alloc_bytes(128u) != nullptr);
+        st_ws.rewind(stale);
+        REQUIRE(st_ws.used() >= 128u);  // stale mark ignored
+    }
+
+    // Overflow & UB boundary guards in types.hpp / tower.hpp
+    REQUIRE(next_pow2(0x80000001u) == 0u);
+    REQUIRE(next_pow2(0xFFFFFFFFu) == 0u);
+    REQUIRE(gf32_byte(0x12345678u, 4u) == 0u);
+    REQUIRE(quarter_plane_bytes(std::numeric_limits<size_t>::max()) ==
+            (std::numeric_limits<size_t>::max() >> 2u) + 1u);
+    REQUIRE(align_up(std::numeric_limits<size_t>::max(), 64u) == 0u);
+    REQUIRE(!is_aligned(stack_buf.data(), 0u));
+    REQUIRE(!is_aligned(stack_buf.data(), 3u));
 
     // --- ThreadPool scaling (including 64 threads & PhysicalFirst pinning) ---
     const std::array<uint32_t, 4> thread_counts = {1u, 4u, 16u, 64u};
@@ -824,6 +932,11 @@ void test_dispatch_workspace_and_thread_pool() {
                 });
             }
             REQUIRE(sum.load(std::memory_order_relaxed) == 500ull * (64ull * 65ull / 2ull));
+
+            // Free-function callback check on ParallelForFn::run
+            g_free_fn_acc.store(0u, std::memory_order_relaxed);
+            pfor.run(size_t{200u}, test_free_parallel_fn);
+            REQUIRE(g_free_fn_acc.load(std::memory_order_relaxed) == (200ull * 201ull / 2ull));
         }
     }
 
@@ -840,6 +953,6 @@ int main() {
     test_fwht_and_locators();
     test_dispatch_workspace_and_thread_pool();
     std::printf("ALL TESTS PASSED (%llu assertions verified).\n",
-                static_cast<unsigned long long>(g_checks));
+                static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));
     return 0;
 }

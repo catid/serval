@@ -25,6 +25,37 @@ namespace cheetah {
 
 namespace {
 
+// Private scalar helpers inside anonymous namespace so ZERO external-linkage
+// COMDAT symbols are ever emitted by this AVX2 TU (even in -O0 / Debug builds).
+inline bool is_pow2_leaf(size_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+inline uint32_t canon_mod255_leaf(uint32_t v) noexcept {
+    v = (v & 0xFFFFu) + (v >> 16u);
+    v = (v & 0xFFu) + (v >> 8u);
+    v = (v & 0xFFu) + (v >> 8u);
+    return (v + ((v + 1u) >> 8u)) & 0xFFu;
+}
+
+inline uint32_t mul_mod255_leaf(uint32_t a, uint32_t b) noexcept {
+    const uint32_t p = a * b;
+    const uint32_t t = (p & 0xFFu) + (p >> 8u);
+    return (t + ((t + 1u) >> 8u)) & 0xFFu;
+}
+
+inline uint32_t canon_mod65535_leaf(uint32_t v) noexcept {
+    v = (v & 0xFFFFu) + (v >> 16u);
+    v = (v & 0xFFFFu) + (v >> 16u);
+    return (v + ((v + 1u) >> 16u)) & 0xFFFFu;
+}
+
+inline uint32_t mul_mod65535_leaf(uint32_t a, uint32_t b) noexcept {
+    const uint32_t p = a * b;
+    const uint32_t t = (p & 0xFFFFu) + (p >> 16u);
+    return (t + ((t + 1u) >> 16u)) & 0xFFFFu;
+}
+
 // ============================================================================
 // Exact End-Around-Carry uint32_t AVX2 Arithmetic (mod 255 & mod 65535)
 //   Inputs are canonicalized to [0, M-1] before butterfly stages.
@@ -160,6 +191,9 @@ inline void fwht_stages_from_16(uint32_t* data,
 }  // namespace
 
 CHEETAH_NOINLINE void fwht_mod255_avx2(uint32_t* data, size_t n) noexcept {
+    if (n == 0u || !is_pow2_leaf(n)) {
+        return;
+    }
     if (n < 16u) {
         fwht_mod255_scalar(data, n);
         return;
@@ -193,6 +227,9 @@ CHEETAH_NOINLINE void fwht_mod255_avx2(uint32_t* data, size_t n) noexcept {
 }
 
 CHEETAH_NOINLINE void fwht_mod65535_avx2(uint32_t* data, size_t n) noexcept {
+    if (n == 0u || !is_pow2_leaf(n)) {
+        return;
+    }
     if (n < 16u) {
         fwht_mod65535_scalar(data, n);
         return;
@@ -224,8 +261,9 @@ CHEETAH_NOINLINE void fwht_mod65535_avx2(uint32_t* data, size_t n) noexcept {
     }
 }
 
-CHEETAH_NOINLINE void mul_mod255_array_avx2(uint32_t* CHEETAH_RESTRICT dst,
-                                            const uint32_t* CHEETAH_RESTRICT rhs,
+// Alias-safe (dst == rhs allowed): no restrict qualifiers.
+CHEETAH_NOINLINE void mul_mod255_array_avx2(uint32_t* dst,
+                                            const uint32_t* rhs,
                                             size_t n) noexcept {
     const __m256i mask_ff = _mm256_set1_epi32(0xFF);
     const __m256i mask_ffff = _mm256_set1_epi32(0xFFFF);
@@ -245,12 +283,13 @@ CHEETAH_NOINLINE void mul_mod255_array_avx2(uint32_t* CHEETAH_RESTRICT dst,
                             _mm256_and_si256(_mm256_add_epi32(t, c), mask_ff));
     }
     for (; i < n; ++i) {
-        dst[i] = mul_mod255(canon_mod255(dst[i]), canon_mod255(rhs[i]));
+        dst[i] = mul_mod255_leaf(canon_mod255_leaf(dst[i]), canon_mod255_leaf(rhs[i]));
     }
 }
 
-CHEETAH_NOINLINE void mul_mod65535_array_avx2(uint32_t* CHEETAH_RESTRICT dst,
-                                              const uint32_t* CHEETAH_RESTRICT rhs,
+// Alias-safe (dst == rhs allowed): no restrict qualifiers.
+CHEETAH_NOINLINE void mul_mod65535_array_avx2(uint32_t* dst,
+                                              const uint32_t* rhs,
                                               size_t n) noexcept {
     const __m256i mask_ffff = _mm256_set1_epi32(0xFFFF);
     const __m256i one = _mm256_set1_epi32(1);
@@ -270,7 +309,7 @@ CHEETAH_NOINLINE void mul_mod65535_array_avx2(uint32_t* CHEETAH_RESTRICT dst,
                             _mm256_and_si256(_mm256_add_epi32(t, c), mask_ffff));
     }
     for (; i < n; ++i) {
-        dst[i] = mul_mod65535(canon_mod65535(dst[i]), canon_mod65535(rhs[i]));
+        dst[i] = mul_mod65535_leaf(canon_mod65535_leaf(dst[i]), canon_mod65535_leaf(rhs[i]));
     }
 }
 

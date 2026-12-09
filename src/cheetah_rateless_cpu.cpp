@@ -70,10 +70,13 @@ uint32_t probe_host_caps() noexcept {
     }
     const bool has_pclmul  = ((ecx >> 1u)  & 1u) != 0u;
     const bool has_ssse3   = ((ecx >> 9u)  & 1u) != 0u;
+    const bool has_sse41   = ((ecx >> 19u) & 1u) != 0u;
+    const bool has_sse42   = ((ecx >> 20u) & 1u) != 0u;
+    const bool has_popcnt  = ((ecx >> 23u) & 1u) != 0u;
     const bool has_osxsave = ((ecx >> 27u) & 1u) != 0u;
     const bool has_avx     = ((ecx >> 28u) & 1u) != 0u;
 
-    if (!has_osxsave || !has_avx || !has_ssse3 || !has_pclmul) {
+    if (!has_osxsave || !has_avx || !has_ssse3 || !has_sse41 || !has_sse42 || !has_popcnt || !has_pclmul) {
         return caps;
     }
 

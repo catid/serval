@@ -25,7 +25,9 @@ namespace cheetah {
 // Currently active ISA level (returns the forced override if set, else supported_isa()).
 [[nodiscard]] IsaLevel active_isa() noexcept;
 
-// Override the active ISA level (e.g. for differential parity testing across Scalar/AVX2/GFNI).
+// Override the active ISA level (single-threaded test/benchmark hook for
+// differential parity testing across Scalar/AVX2/GFNI; do not race concurrently
+// across threads with active codec calls).
 // Returns false and leaves state unchanged if the host does not support `level`.
 bool set_forced_isa(IsaLevel level) noexcept;
 
@@ -35,7 +37,8 @@ void clear_forced_isa() noexcept;
 // Returns true iff a forced ISA override is currently active.
 [[nodiscard]] bool has_forced_isa() noexcept;
 
-// RAII guard for temporarily forcing an ISA level in tests/benchmarks.
+// RAII guard for temporarily forcing an ISA level in single-threaded tests/benchmarks.
+// Nested guards on the same thread restore cleanly in LIFO order.
 class ScopedIsaOverride {
 public:
     explicit ScopedIsaOverride(IsaLevel level) noexcept

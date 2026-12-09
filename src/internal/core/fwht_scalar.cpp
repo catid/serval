@@ -11,6 +11,7 @@
 #include "cheetah_rateless/dispatch.hpp"
 #include "cheetah_rateless/tower.hpp"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -18,7 +19,7 @@
 namespace cheetah {
 
 void fwht_mod255_scalar(uint32_t* data, size_t n) noexcept {
-    if (n == 0u) {
+    if (n == 0u || !is_pow2_size(n)) {
         return;
     }
     for (size_t i = 0u; i < n; ++i) {
@@ -43,7 +44,7 @@ void fwht_mod255_scalar(uint32_t* data, size_t n) noexcept {
 }
 
 void fwht_mod65535_scalar(uint32_t* data, size_t n) noexcept {
-    if (n == 0u) {
+    if (n == 0u || !is_pow2_size(n)) {
         return;
     }
     for (size_t i = 0u; i < n; ++i) {
@@ -98,6 +99,9 @@ void mul_mod65535_array_avx2(uint32_t* dst, const uint32_t* rhs, size_t n) noexc
 #endif
 
 void fwht_mod255(uint32_t* data, size_t n) noexcept {
+    if (n == 0u || !is_pow2_size(n)) {
+        return;
+    }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
     if (active_isa() != IsaLevel::Scalar) {
         fwht_mod255_avx2(data, n);
@@ -108,6 +112,9 @@ void fwht_mod255(uint32_t* data, size_t n) noexcept {
 }
 
 void fwht_mod65535(uint32_t* data, size_t n) noexcept {
+    if (n == 0u || !is_pow2_size(n)) {
+        return;
+    }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
     if (active_isa() != IsaLevel::Scalar) {
         fwht_mod65535_avx2(data, n);
@@ -141,7 +148,7 @@ void fwht_convolve_mod255(uint32_t* f_inout,
                           const uint32_t* g_in,
                           uint32_t* scratch,
                           size_t n) noexcept {
-    if (n == 0u) {
+    if (n == 0u || !is_pow2_size(n)) {
         return;
     }
     if (n == 1u) {
@@ -165,7 +172,7 @@ void fwht_convolve_mod65535(uint32_t* f_inout,
                             const uint32_t* g_in,
                             uint32_t* scratch,
                             size_t n) noexcept {
-    if (n == 0u) {
+    if (n == 0u || !is_pow2_size(n)) {
         return;
     }
     if (n == 1u) {
@@ -188,7 +195,7 @@ void fwht_convolve_mod65535(uint32_t* f_inout,
 void build_locator_fwht_kernel_gf8(size_t domain_n,
                                    uint8_t eval_shift,
                                    uint32_t* out_kernel_hat) noexcept {
-    if (domain_n == 0u) {
+    if (domain_n == 0u || domain_n > 256u || !is_pow2_size(domain_n)) {
         return;
     }
     for (size_t d = 0u; d < domain_n; ++d) {
@@ -207,7 +214,7 @@ void build_locator_fwht_kernel_gf8(size_t domain_n,
 void build_locator_fwht_kernel_gf16(size_t domain_n,
                                     uint16_t eval_shift,
                                     uint32_t* out_kernel_hat) noexcept {
-    if (domain_n == 0u) {
+    if (domain_n == 0u || domain_n > 65536u || !is_pow2_size(domain_n)) {
         return;
     }
     const auto& tbl = gf16_log_exp_tables();
@@ -229,7 +236,7 @@ void eval_locator_gf8_fwht_precomputed(const uint8_t* root_mask,
                                        const uint32_t* kernel_hat,
                                        uint8_t* out_vals,
                                        uint32_t* scratch_n) noexcept {
-    if (domain_n == 0u) {
+    if (domain_n == 0u || domain_n > 256u || !is_pow2_size(domain_n)) {
         return;
     }
     for (size_t i = 0u; i < domain_n; ++i) {
@@ -248,7 +255,7 @@ void eval_locator_gf16_fwht_precomputed(const uint8_t* root_mask,
                                         const uint32_t* kernel_hat,
                                         uint16_t* out_vals,
                                         uint32_t* scratch_n) noexcept {
-    if (domain_n == 0u) {
+    if (domain_n == 0u || domain_n > 65536u || !is_pow2_size(domain_n)) {
         return;
     }
     for (size_t i = 0u; i < domain_n; ++i) {
@@ -268,7 +275,7 @@ void eval_locator_gf8_fwht(const uint8_t* root_mask,
                            uint8_t eval_shift,
                            uint8_t* out_vals,
                            uint32_t* scratch_2n) noexcept {
-    if (domain_n == 0u) {
+    if (domain_n == 0u || domain_n > 256u || !is_pow2_size(domain_n)) {
         return;
     }
     uint32_t* f_buf = scratch_2n;
@@ -282,7 +289,7 @@ void eval_locator_gf16_fwht(const uint8_t* root_mask,
                             uint16_t eval_shift,
                             uint16_t* out_vals,
                             uint32_t* scratch_2n) noexcept {
-    if (domain_n == 0u) {
+    if (domain_n == 0u || domain_n > 65536u || !is_pow2_size(domain_n)) {
         return;
     }
     uint32_t* f_buf = scratch_2n;

@@ -638,6 +638,9 @@ static_assert(gf16_trace_abs(kTower32Beta) == 1u);
 }
 
 [[nodiscard]] constexpr uint8_t gf32_byte(uint32_t a, uint32_t plane) noexcept {
+    if (plane >= 4u) {
+        return 0u;
+    }
     return static_cast<uint8_t>((a >> (plane * 8u)) & 0xFFu);
 }
 
@@ -1292,17 +1295,21 @@ inline void batch_inv_inplace_gf32(uint32_t* data, uint32_t* scratch, size_t n) 
     return (v + ((v + 1u) >> 8u)) & 0xFFu;
 }
 
+// Precondition for add_mod255 / sub_mod255 / mul_mod255: inputs a, b must be canonical (< 255).
 [[nodiscard]] constexpr uint32_t add_mod255(uint32_t a, uint32_t b) noexcept {
+    assert(a < kMod255 && b < kMod255);
     const uint32_t s = a + b;
     return (s + ((s + 1u) >> 8u)) & 0xFFu;
 }
 
 [[nodiscard]] constexpr uint32_t sub_mod255(uint32_t a, uint32_t b) noexcept {
+    assert(a < kMod255 && b < kMod255);
     const uint32_t d = a - b;
     return (d - (d >> 31u)) & 0xFFu;
 }
 
 [[nodiscard]] constexpr uint32_t mul_mod255(uint32_t a, uint32_t b) noexcept {
+    assert(a < kMod255 && b < kMod255);
     const uint32_t p = a * b;
     const uint32_t t = (p & 0xFFu) + (p >> 8u);
     return (t + ((t + 1u) >> 8u)) & 0xFFu;
@@ -1324,17 +1331,21 @@ inline void batch_inv_inplace_gf32(uint32_t* data, uint32_t* scratch, size_t n) 
     return (v + ((v + 1u) >> 16u)) & 0xFFFFu;
 }
 
+// Precondition for add_mod65535 / sub_mod65535 / mul_mod65535: inputs a, b must be canonical (< 65535).
 [[nodiscard]] constexpr uint32_t add_mod65535(uint32_t a, uint32_t b) noexcept {
+    assert(a < kMod65535 && b < kMod65535);
     const uint32_t s = a + b;
     return (s + ((s + 1u) >> 16u)) & 0xFFFFu;
 }
 
 [[nodiscard]] constexpr uint32_t sub_mod65535(uint32_t a, uint32_t b) noexcept {
+    assert(a < kMod65535 && b < kMod65535);
     const uint32_t d = a - b;
     return (d - (d >> 31u)) & 0xFFFFu;
 }
 
 [[nodiscard]] constexpr uint32_t mul_mod65535(uint32_t a, uint32_t b) noexcept {
+    assert(a < kMod65535 && b < kMod65535);
     const uint32_t p = a * b;
     const uint32_t t = (p & 0xFFFFu) + (p >> 16u);
     return (t + ((t + 1u) >> 16u)) & 0xFFFFu;
@@ -1370,7 +1381,8 @@ void mul_mod65535_array_avx2(uint32_t* dst, const uint32_t* rhs, size_t n) noexc
 
 // Exact XOR-convolution over Z/255Z and Z/65535Z:
 //   f_inout[m] = sum_{e=0}^{n-1} f_in[e] * g_in[m ^ e]  (mod M).
-// `scratch` must hold at least `n` uint32_t elements.
+// Preconditions: `n` is a power of two (no-op otherwise); `scratch` holds >= `n`
+// uint32_t elements and must not alias `f_inout` or `g_in`.
 void fwht_convolve_mod255(uint32_t* f_inout,
                           const uint32_t* g_in,
                           uint32_t* scratch,

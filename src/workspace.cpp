@@ -77,7 +77,9 @@ Workspace::Workspace(Workspace&& other) noexcept
       used_(std::exchange(other.used_, 0u)),
       high_water_(std::exchange(other.high_water_, 0u)),
       heap_allocs_(std::exchange(other.heap_allocs_, 0u)),
-      owned_(std::exchange(other.owned_, false)) {}
+      generation_(std::exchange(other.generation_, 0u)),
+      owned_(std::exchange(other.owned_, false)),
+      external_(std::exchange(other.external_, false)) {}
 
 Workspace& Workspace::operator=(Workspace&& other) noexcept {
     if (this != &other) {
@@ -87,18 +89,25 @@ Workspace& Workspace::operator=(Workspace&& other) noexcept {
         used_ = std::exchange(other.used_, 0u);
         high_water_ = std::exchange(other.high_water_, 0u);
         heap_allocs_ = std::exchange(other.heap_allocs_, 0u);
+        generation_ = std::exchange(other.generation_, 0u);
         owned_ = std::exchange(other.owned_, false);
+        external_ = std::exchange(other.external_, false);
     }
     return *this;
 }
 
 Workspace Workspace::from_external(void* buffer, size_t bytes) noexcept {
     Workspace ws;
+    ws.external_ = true;
+    ws.owned_ = false;
     if (!buffer || bytes == 0u) {
         return ws;
     }
     const uintptr_t raw = reinterpret_cast<uintptr_t>(buffer);
     const uintptr_t mask = static_cast<uintptr_t>(kWorkspaceAlignment - 1u);
+    if (raw > std::numeric_limits<uintptr_t>::max() - mask) {
+        return ws;
+    }
     const uintptr_t aligned = (raw + mask) & ~mask;
     const size_t pad = static_cast<size_t>(aligned - raw);
     if (pad >= bytes) {
@@ -109,7 +118,6 @@ Workspace Workspace::from_external(void* buffer, size_t bytes) noexcept {
     ws.used_ = 0u;
     ws.high_water_ = 0u;
     ws.heap_allocs_ = 0u;
-    ws.owned_ = false;
     return ws;
 }
 
@@ -119,7 +127,7 @@ bool Workspace::reserve(size_t capacity_bytes) noexcept {
     }
     // Never relocate while allocations are live (would dangle pointers),
     // and never reallocate a caller-owned external buffer.
-    if (used_ > 0u || is_external()) {
+    if (used_ > 0u || external_) {
         return false;
     }
     if (capacity_bytes > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u)) {
@@ -138,6 +146,7 @@ bool Workspace::reserve(size_t capacity_bytes) noexcept {
     used_ = 0u;
     owned_ = true;
     ++heap_allocs_;
+    ++generation_;
     return true;
 }
 
@@ -150,6 +159,8 @@ void Workspace::release() noexcept {
     used_ = 0u;
     high_water_ = 0u;
     owned_ = false;
+    external_ = false;
+    ++generation_;
 }
 
 void* Workspace::alloc_bytes(size_t bytes, size_t alignment) noexcept {

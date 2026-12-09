@@ -18,6 +18,7 @@
 #include <vector>
 
 #if defined(__linux__)
+# include <cerrno>
 # include <dirent.h>
 # include <pthread.h>
 # include <sched.h>
@@ -38,8 +39,11 @@ public:
     static constexpr uint32_t kMaxThreads = 128u;
     static constexpr uint32_t kSpinIterations = 256u;
 
+    // Note: ThreadPool must outlive any ParallelForFn obtained from it.
+    // Within each parallel_for invocation, `worker_id` is unique in [0, num_threads)
+    // across concurrently executing ranges (worker_id == 0 runs on the caller thread).
     explicit ThreadPool(uint32_t num_threads = 0u,
-                        AffinityPolicy affinity = AffinityPolicy::None) noexcept {
+                        AffinityPolicy affinity = AffinityPolicy::None) {
         if (num_threads == 0u) {
             const unsigned hw = std::thread::hardware_concurrency();
             num_threads = (hw > 0u) ? static_cast<uint32_t>(hw) : 1u;
@@ -109,6 +113,7 @@ private:
         std::atomic<uint32_t> wake_epoch{0u};
         std::atomic<uint32_t> done_epoch{0u};
         std::atomic<uint32_t> sleeping{0u};
+        std::atomic<uint32_t> caller_waiting{0u};
         size_t range_begin = 0u;
         size_t range_end = 0u;
         uint32_t target_epoch = 0u;
@@ -158,21 +163,29 @@ private:
         }
 
 #if defined(__linux__)
-        // Query CPUs allowed by current process affinity mask.
+        // Query CPUs allowed by current process affinity mask, growing buffer on EINVAL.
         std::vector<int> allowed;
-        constexpr size_t kMaxProbeCpus = 1024u;
-        cpu_set_t* mask = CPU_ALLOC(kMaxProbeCpus);
-        if (mask != nullptr) {
-            const size_t sz = CPU_ALLOC_SIZE(kMaxProbeCpus);
+        for (size_t probe_cpus = 1024u; probe_cpus <= 65536u; probe_cpus <<= 1u) {
+            cpu_set_t* mask = CPU_ALLOC(probe_cpus);
+            if (mask == nullptr) {
+                break;
+            }
+            const size_t sz = CPU_ALLOC_SIZE(probe_cpus);
             CPU_ZERO_S(sz, mask);
             if (sched_getaffinity(0, sz, mask) == 0) {
-                for (int c = 0; c < static_cast<int>(kMaxProbeCpus); ++c) {
+                for (int c = 0; c < static_cast<int>(probe_cpus); ++c) {
                     if (CPU_ISSET_S(static_cast<size_t>(c), sz, mask)) {
                         allowed.push_back(c);
                     }
                 }
+                CPU_FREE(mask);
+                break;
             }
+            const int err = errno;
             CPU_FREE(mask);
+            if (err != EINVAL) {
+                break;
+            }
         }
         if (allowed.empty()) {
             for (uint32_t i = 0u; i < count; ++i) {
@@ -332,7 +345,13 @@ private:
                     cpu_pause();
                     ++spins;
                 } else {
+                    slot.caller_waiting.store(1u, std::memory_order_seq_cst);
+                    if (slot.done_epoch.load(std::memory_order_seq_cst) == target) {
+                        slot.caller_waiting.store(0u, std::memory_order_relaxed);
+                        break;
+                    }
                     slot.done_epoch.wait(target - 1u, std::memory_order_acquire);
+                    slot.caller_waiting.store(0u, std::memory_order_relaxed);
                 }
             }
         }
@@ -385,8 +404,10 @@ private:
                 fn(ctx, worker_id, b, e);
             }
 
-            slot.done_epoch.store(seen_epoch, std::memory_order_release);
-            slot.done_epoch.notify_one();
+            slot.done_epoch.store(seen_epoch, std::memory_order_seq_cst);
+            if (slot.caller_waiting.load(std::memory_order_seq_cst) != 0u) {
+                slot.done_epoch.notify_one();
+            }
         }
     }
 

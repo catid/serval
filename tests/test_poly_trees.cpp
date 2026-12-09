@@ -1,0 +1,878 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// Exhaustive verification of novel-basis polynomial arithmetic, binary
+// subproduct trees, O(k log^2 k) multipoint evaluation & derivatives,
+// Mode 1 Swap-Ratio locator synthesis (incl. e0 == K == T & scattered
+// coordinates up to 5,000,000), Regime C frequency-cached payload merges,
+// and Mode 2 Stage 3 closed-form Cauchy burst weights across GF(2^8),
+// GF(2^16), and GF(2^32).
+
+#include "cheetah_rateless.hpp"
+#include "poly/poly_trees.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+uint64_t g_checks = 0u;
+
+#define REQUIRE(cond)                                                                      \
+    do {                                                                                   \
+        ++g_checks;                                                                        \
+        if (!(cond)) {                                                                     \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);         \
+            std::abort();                                                                  \
+        }                                                                                  \
+    } while (false)
+
+struct SplitMix64 {
+    uint64_t state;
+    explicit SplitMix64(uint64_t seed) noexcept : state(seed) {}
+    uint64_t next() noexcept {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31u);
+    }
+    uint32_t next_u32() noexcept { return static_cast<uint32_t>(next()); }
+    uint16_t next_u16() noexcept { return static_cast<uint16_t>(next()); }
+    uint8_t next_u8() noexcept { return static_cast<uint8_t>(next()); }
+};
+
+template <typename T>
+struct TestField;
+
+template <>
+struct TestField<uint8_t> {
+    static constexpr cheetah::Tier kTier = cheetah::Tier::Tier8;
+    static inline uint8_t mul(uint8_t a, uint8_t b) noexcept { return cheetah::gf8_mul(a, b); }
+    static inline uint8_t inv(uint8_t a) noexcept { return cheetah::gf8_inv(a); }
+    static inline uint8_t omega(uint32_t idx) noexcept { return cheetah::omega8(static_cast<uint8_t>(idx)); }
+    static inline uint8_t eval_s(uint32_t j, uint8_t x) noexcept { return cheetah::eval_s_gf8(j, x); }
+    static inline uint8_t rand_elem(SplitMix64& r) noexcept { return r.next_u8(); }
+};
+
+template <>
+struct TestField<uint16_t> {
+    static constexpr cheetah::Tier kTier = cheetah::Tier::Tier16;
+    static inline uint16_t mul(uint16_t a, uint16_t b) noexcept { return cheetah::gf16_mul_log(a, b); }
+    static inline uint16_t inv(uint16_t a) noexcept { return cheetah::gf16_inv_log(a); }
+    static inline uint16_t omega(uint32_t idx) noexcept { return cheetah::omega16(static_cast<uint16_t>(idx)); }
+    static inline uint16_t eval_s(uint32_t j, uint16_t x) noexcept { return cheetah::eval_s_gf16(j, x); }
+    static inline uint16_t rand_elem(SplitMix64& r) noexcept { return r.next_u16(); }
+};
+
+template <>
+struct TestField<uint32_t> {
+    static constexpr cheetah::Tier kTier = cheetah::Tier::Tier32;
+    static inline uint32_t mul(uint32_t a, uint32_t b) noexcept { return cheetah::gf32_mul(a, b); }
+    static inline uint32_t inv(uint32_t a) noexcept { return cheetah::gf32_inv(a); }
+    static inline uint32_t omega(uint32_t idx) noexcept { return cheetah::omega32(idx); }
+    static inline uint32_t eval_s(uint32_t j, uint32_t x) noexcept { return cheetah::eval_s_gf32(j, x); }
+    static inline uint32_t rand_elem(SplitMix64& r) noexcept { return r.next_u32(); }
+};
+
+template <typename T>
+T eval_monomial_horner(const T* m, size_t len, T x) noexcept {
+    T acc = 0u;
+    for (size_t i = len; i-- > 0u;) {
+        acc = static_cast<T>(TestField<T>::mul(acc, x) ^ m[i]);
+    }
+    return acc;
+}
+
+template <typename T>
+T eval_novel_bruteforce(const T* c, size_t len, T x) noexcept {
+    T acc = 0u;
+    for (size_t k = 0u; k < len; ++k) {
+        if (c[k] == 0u) continue;
+        T basis = T{1};
+        size_t bits = k;
+        while (bits != 0u) {
+            const uint32_t j = static_cast<uint32_t>(std::countr_zero(bits));
+            basis = TestField<T>::mul(basis, TestField<T>::eval_s(j, x));
+            bits &= bits - 1u;
+        }
+        acc = static_cast<T>(acc ^ TestField<T>::mul(c[k], basis));
+    }
+    return acc;
+}
+
+// ============================================================================
+// Test 1: Basis Switch, Formal Derivative, Coset Folding, Mul & Remainder
+// ============================================================================
+template <typename T>
+void test_poly_primitives_t(const char* name, uint64_t seed) {
+    using namespace cheetah;
+    using namespace cheetah::poly;
+
+    SplitMix64 rng(seed);
+    Workspace ws(4u * 1024u * 1024u);
+    const uint64_t init_allocs = ws.heap_allocations();
+
+    auto novel_to_mon = [](T* p, size_t n) {
+        if constexpr (std::is_same_v<T, uint8_t>) novel_to_monomial_gf8(p, n);
+        else if constexpr (std::is_same_v<T, uint16_t>) novel_to_monomial_gf16(p, n);
+        else novel_to_monomial_gf32(p, n);
+    };
+    auto mon_to_novel = [](T* p, size_t n) {
+        if constexpr (std::is_same_v<T, uint8_t>) monomial_to_novel_gf8(p, n);
+        else if constexpr (std::is_same_v<T, uint16_t>) monomial_to_novel_gf16(p, n);
+        else monomial_to_novel_gf32(p, n);
+    };
+    auto deriv_novel = [](T* p, size_t len) {
+        if constexpr (std::is_same_v<T, uint8_t>) deriv_novel_scalar_gf8(p, len);
+        else if constexpr (std::is_same_v<T, uint16_t>) deriv_novel_scalar_gf16(p, len);
+        else deriv_novel_scalar_gf32(p, len);
+    };
+    auto eval_single = [](const T* p, size_t len, T x) -> T {
+        if constexpr (std::is_same_v<T, uint8_t>) return eval_novel_single_gf8(p, len, x);
+        else if constexpr (std::is_same_v<T, uint16_t>) return eval_novel_single_gf16(p, len, x);
+        else return eval_novel_single_gf32(p, len, x);
+    };
+    auto fold_coset = [](const T* p, size_t len, uint32_t q, T sh, T* out) {
+        if constexpr (std::is_same_v<T, uint8_t>) fold_poly_to_coset_gf8(p, len, q, sh, out);
+        else if constexpr (std::is_same_v<T, uint16_t>) fold_poly_to_coset_gf16(p, len, q, sh, out);
+        else fold_poly_to_coset_gf32(p, len, q, sh, out);
+    };
+    auto lch_fft = [](T* p, uint32_t n, T sh) {
+        if constexpr (std::is_same_v<T, uint8_t>) lch_fft_scalar_gf8(p, n, sh);
+        else if constexpr (std::is_same_v<T, uint16_t>) lch_fft_scalar_gf16(p, n, sh);
+        else lch_fft_scalar_gf32(p, n, sh);
+    };
+    auto lch_ifft = [](T* p, uint32_t n, T sh) {
+        if constexpr (std::is_same_v<T, uint8_t>) lch_ifft_scalar_gf8(p, n, sh);
+        else if constexpr (std::is_same_v<T, uint16_t>) lch_ifft_scalar_gf16(p, n, sh);
+        else lch_ifft_scalar_gf32(p, n, sh);
+    };
+    auto poly_mul = [&](const T* a, size_t la, const T* b, size_t lb, T* out) -> bool {
+        if constexpr (std::is_same_v<T, uint8_t>) return poly_mul_novel_gf8(a, la, b, lb, out, ws);
+        else if constexpr (std::is_same_v<T, uint16_t>) return poly_mul_novel_gf16(a, la, b, lb, out, ws);
+        else return poly_mul_novel_gf32(a, la, b, lb, out, ws);
+    };
+    auto poly_mul_monic = [&](const T* a, size_t da, const T* b, size_t db, T* out) -> bool {
+        if constexpr (std::is_same_v<T, uint8_t>) return poly_mul_monic_novel_gf8(a, da, b, db, out, ws);
+        else if constexpr (std::is_same_v<T, uint16_t>) return poly_mul_monic_novel_gf16(a, da, b, db, out, ws);
+        else return poly_mul_monic_novel_gf32(a, da, b, db, out, ws);
+    };
+    auto poly_rem = [&](const T* a, size_t la, const T* m, size_t dm, T* out) -> bool {
+        if constexpr (std::is_same_v<T, uint8_t>) return poly_rem_novel_gf8(a, la, m, dm, out, ws);
+        else if constexpr (std::is_same_v<T, uint16_t>) return poly_rem_novel_gf16(a, la, m, dm, out, ws);
+        else return poly_rem_novel_gf32(a, la, m, dm, out, ws);
+    };
+
+    // 1a. novel <-> monomial round-trip & evaluation equivalence
+    for (size_t n : {size_t{1}, size_t{2}, size_t{4}, size_t{8}, size_t{16}, size_t{64}, size_t{256}}) {
+        std::vector<T> orig(n);
+        for (size_t i = 0u; i < n; ++i) orig[i] = TestField<T>::rand_elem(rng);
+        std::vector<T> mon = orig;
+        novel_to_mon(mon.data(), n);
+
+        for (int probe = 0; probe < 8; ++probe) {
+            const T x = TestField<T>::rand_elem(rng);
+            const T v_nov = eval_single(orig.data(), n, x);
+            const T v_mon = eval_monomial_horner(mon.data(), n, x);
+            REQUIRE(v_nov == v_mon);
+            if (n <= 64u && probe < 2) {
+                REQUIRE(v_nov == eval_novel_bruteforce(orig.data(), n, x));
+            }
+        }
+        mon_to_novel(mon.data(), n);
+        REQUIRE(mon == orig);
+    }
+
+    // 1b. Zero-multiply formal derivative across arbitrary non-pow2 lengths (incl. T + 1!)
+    for (size_t len : {size_t{1}, size_t{2}, size_t{3}, size_t{5}, size_t{17}, size_t{65}, size_t{257}}) {
+        std::vector<T> p(len);
+        for (size_t i = 0u; i < len; ++i) p[i] = TestField<T>::rand_elem(rng);
+        std::vector<T> dp = p;
+        deriv_novel(dp.data(), len);
+
+        // Reference via monomial derivative: (sum m_k x^k)' = sum m_{2k+1} x^{2k}
+        const size_t p2 = static_cast<size_t>(next_pow2(static_cast<uint32_t>(len)));
+        std::vector<T> mon(p2, T{0});
+        std::memcpy(mon.data(), p.data(), len * sizeof(T));
+        novel_to_mon(mon.data(), p2);
+        std::vector<T> dmon(p2, T{0});
+        for (size_t k = 1u; k < len; k += 2u) {
+            dmon[k - 1u] = mon[k];
+        }
+        mon_to_novel(dmon.data(), p2);
+        for (size_t i = 0u; i < len; ++i) {
+            REQUIRE(dp[i] == dmon[i]);
+        }
+    }
+
+    // 1c. LCH FFT <-> IFFT round-trip & fold_poly_to_coset for len < N, len == N+1, len > 2N
+    for (uint32_t q : {uint32_t{2}, uint32_t{4}, uint32_t{6}}) {
+        const uint32_t N = uint32_t{1u} << q;
+        const T shift = TestField<T>::rand_elem(rng);
+        for (size_t len : {size_t{N - 1}, size_t{N}, size_t{N + 1}, size_t{3 * N + 5}}) {
+            std::vector<T> p(len);
+            for (size_t i = 0u; i < len; ++i) p[i] = TestField<T>::rand_elem(rng);
+            std::vector<T> coset(N);
+            fold_coset(p.data(), len, q, shift, coset.data());
+            std::vector<T> evals = coset;
+            lch_fft(evals.data(), N, shift);
+            for (uint32_t i = 0u; i < N; ++i) {
+                const T xi = static_cast<T>(shift ^ TestField<T>::omega(i));
+                REQUIRE(evals[i] == eval_single(p.data(), len, xi));
+            }
+            lch_ifft(evals.data(), N, shift);
+            REQUIRE(evals == coset);
+        }
+    }
+
+    // 1d. General & Monic multiplication (incl. power-of-two monic boundary deg_c == 256 in GF8!)
+    const std::array<std::pair<size_t, size_t>, 6> mul_cases = {{
+        {1, 1}, {5, 7}, {17, 33}, {64, 64}, {128, 128}, {95, 113}
+    }};
+    for (auto [da, db] : mul_cases) {
+        std::vector<T> a(da + 1u), b(db + 1u);
+        for (size_t i = 0u; i < da; ++i) a[i] = TestField<T>::rand_elem(rng);
+        for (size_t i = 0u; i < db; ++i) b[i] = TestField<T>::rand_elem(rng);
+        a[da] = T{1};
+        b[db] = T{1};
+
+        std::vector<T> out_monic(da + db + 1u), out_gen(da + db + 1u);
+        REQUIRE(poly_mul_monic(a.data(), da, b.data(), db, out_monic.data()));
+        REQUIRE(poly_mul(a.data(), da + 1u, b.data(), db + 1u, out_gen.data()));
+        REQUIRE(out_monic == out_gen);
+        REQUIRE(out_monic[da + db] == T{1});
+
+        for (int probe = 0; probe < 12; ++probe) {
+            const T x = TestField<T>::rand_elem(rng);
+            const T va = eval_single(a.data(), da + 1u, x);
+            const T vb = eval_single(b.data(), db + 1u, x);
+            const T vc = eval_single(out_monic.data(), da + db + 1u, x);
+            REQUIRE(vc == TestField<T>::mul(va, vb));
+        }
+    }
+
+    // 1e. Exact remainder a(x) mod m(x) (both schoolbook <= 32 and Newton > 32!)
+    const std::array<std::pair<size_t, size_t>, 6> rem_cases = {{
+        {10, 1}, {25, 13}, {80, 32}, {150, 64}, {240, 100}, {320, 128}
+    }};
+    for (auto [len_a, deg_m] : rem_cases) {
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            if (len_a > 256u) continue;
+        }
+        std::vector<T> a(len_a), m(deg_m + 1u), rem(deg_m);
+        for (size_t i = 0u; i < len_a; ++i) a[i] = TestField<T>::rand_elem(rng);
+        for (size_t i = 0u; i < deg_m; ++i) m[i] = TestField<T>::rand_elem(rng);
+        m[deg_m] = T{1};
+
+        REQUIRE(poly_rem(a.data(), len_a, m.data(), deg_m, rem.data()));
+
+        // Verify via monomial division reference: (a - rem) is exact multiple of m!
+        const size_t pa = static_cast<size_t>(next_pow2(static_cast<uint32_t>(len_a)));
+        const size_t pm = static_cast<size_t>(next_pow2(static_cast<uint32_t>(deg_m + 1u)));
+        std::vector<T> am(pa, T{0}), mm(pm, T{0}), rm(pa, T{0});
+        std::memcpy(am.data(), a.data(), len_a * sizeof(T));
+        std::memcpy(mm.data(), m.data(), (deg_m + 1u) * sizeof(T));
+        std::memcpy(rm.data(), rem.data(), deg_m * sizeof(T));
+        novel_to_mon(am.data(), pa);
+        novel_to_mon(mm.data(), pm);
+        novel_to_mon(rm.data(), pa);
+
+        // Subtract rem from a, then synthetic divide by mm: final remainder must be identically 0!
+        for (size_t i = 0u; i < deg_m; ++i) {
+            am[i] = static_cast<T>(am[i] ^ rm[i]);
+        }
+        for (size_t i = len_a; i-- > deg_m;) {
+            const T coeff = am[i];
+            if (coeff == 0u) continue;
+            for (size_t j = 0u; j < deg_m; ++j) {
+                am[i - deg_m + j] = static_cast<T>(am[i - deg_m + j] ^ TestField<T>::mul(coeff, mm[j]));
+            }
+            am[i] = 0u;
+        }
+        for (size_t i = 0u; i < deg_m; ++i) {
+            REQUIRE(am[i] == 0u);
+        }
+    }
+
+    REQUIRE(ws.used() == 0u);
+    REQUIRE(ws.heap_allocations() == init_allocs);
+    std::printf("[PASS] %s novel-basis primitives (basis switch, deriv, fold, mul, Newton rem)\n", name);
+}
+
+// ============================================================================
+// Test 2: Binary Subproduct Trees, Multipoint Eval & Derivative at Roots
+// ============================================================================
+template <typename T>
+void test_subproduct_trees_t(const char* name, const std::vector<uint32_t>& sizes, uint32_t coord_cap, uint64_t seed) {
+    using namespace cheetah;
+    using namespace cheetah::poly;
+
+    SplitMix64 rng(seed);
+
+    for (uint32_t k : sizes) {
+        Workspace ws;
+        const size_t need = subproduct_tree_workspace_bytes(TestField<T>::kTier, k) +
+                            static_cast<size_t>(k + 64u) * sizeof(T) * 4u;
+        REQUIRE(ws.reserve(need));
+        const uint64_t allocs = ws.heap_allocations();
+
+        // Pick k distinct coordinates in [0, coord_cap)
+        std::vector<uint32_t> coords;
+        coords.reserve(k);
+        std::vector<T> elems;
+        elems.reserve(k);
+        if (k == coord_cap) {
+            for (uint32_t i = 0u; i < k; ++i) {
+                coords.push_back(i);
+                elems.push_back(TestField<T>::omega(i));
+            }
+        } else {
+            // Deterministic collision-free stride across [0, coord_cap) (hits up to 5,000,000 in GF32!)
+            const uint32_t step = std::max<uint32_t>(1u, (coord_cap - 1u) / std::max<uint32_t>(1u, k));
+            for (uint32_t i = 0u; i < k; ++i) {
+                const uint32_t c = (i * step + (rng.next_u32() % std::max<uint32_t>(1u, step))) % coord_cap;
+                coords.push_back(c);
+                elems.push_back(TestField<T>::omega(c));
+            }
+            // Ensure strictly unique
+            std::sort(coords.begin(), coords.end());
+            coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
+            uint32_t fill = 0u;
+            while (coords.size() < k) {
+                if (!std::binary_search(coords.begin(), coords.end(), fill)) {
+                    coords.push_back(fill);
+                    std::sort(coords.begin(), coords.end());
+                }
+                ++fill;
+            }
+            elems.resize(k);
+            for (uint32_t i = 0u; i < k; ++i) elems[i] = TestField<T>::omega(coords[i]);
+        }
+
+        Workspace::Scope scope(ws);
+        SubproductTree<T> tree{};
+        bool ok = false;
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            ok = build_subproduct_tree_coords_gf8(coords.data(), k, tree, ws);
+        } else if constexpr (std::is_same_v<T, uint16_t>) {
+            ok = build_subproduct_tree_coords_gf16(coords.data(), k, tree, ws);
+        } else {
+            ok = build_subproduct_tree_coords_gf32(coords.data(), k, tree, ws);
+        }
+        REQUIRE(ok);
+        REQUIRE(tree.num_roots == k);
+        REQUIRE(tree.root_poly()[k] == T{1});
+
+        // Verify root_poly at random points against brute-force product prod(x ^ r_i)
+        for (int probe = 0; probe < 12; ++probe) {
+            const T x = TestField<T>::rand_elem(rng);
+            T expected = T{1};
+            for (uint32_t i = 0u; i < k; ++i) {
+                expected = TestField<T>::mul(expected, static_cast<T>(x ^ elems[i]));
+            }
+            T got = 0u;
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                got = eval_novel_single_gf8(tree.root_poly(), k + 1u, x);
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                got = eval_novel_single_gf16(tree.root_poly(), k + 1u, x);
+            } else {
+                got = eval_novel_single_gf32(tree.root_poly(), k + 1u, x);
+            }
+            REQUIRE(got == expected);
+        }
+
+        // Verify eval_derivative_at_roots against brute-force prod_{j != i} (r_i ^ r_j)
+        std::vector<T> deriv_vals(k);
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            REQUIRE(eval_derivative_at_roots_gf8(tree, deriv_vals.data(), ws));
+        } else if constexpr (std::is_same_v<T, uint16_t>) {
+            REQUIRE(eval_derivative_at_roots_gf16(tree, deriv_vals.data(), ws));
+        } else {
+            REQUIRE(eval_derivative_at_roots_gf32(tree, deriv_vals.data(), ws));
+        }
+        const uint32_t step = (k <= 256u) ? 1u : (k / 64u);
+        for (uint32_t i = 0u; i < k; i += step) {
+            T expected = T{1};
+            for (uint32_t j = 0u; j < k; ++j) {
+                if (j != i) {
+                    expected = TestField<T>::mul(expected, static_cast<T>(elems[i] ^ elems[j]));
+                }
+            }
+            REQUIRE(deriv_vals[i] == expected);
+        }
+
+        // Verify eval_multipoint_with_tree for a random polynomial of degree > k (tests top mod)
+        if (k > 0u) {
+            const size_t plen = static_cast<size_t>(k) + 19u;
+            std::vector<T> poly(plen);
+            for (size_t i = 0u; i < plen; ++i) poly[i] = TestField<T>::rand_elem(rng);
+            std::vector<T> mp_out(k);
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                REQUIRE(eval_multipoint_with_tree_gf8(poly.data(), plen, tree, mp_out.data(), ws));
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                REQUIRE(eval_multipoint_with_tree_gf16(poly.data(), plen, tree, mp_out.data(), ws));
+            } else {
+                REQUIRE(eval_multipoint_with_tree_gf32(poly.data(), plen, tree, mp_out.data(), ws));
+            }
+            for (uint32_t i = 0u; i < k; i += step) {
+                T expected = 0u;
+                if constexpr (std::is_same_v<T, uint8_t>) {
+                    expected = eval_novel_single_gf8(poly.data(), plen, elems[i]);
+                } else if constexpr (std::is_same_v<T, uint16_t>) {
+                    expected = eval_novel_single_gf16(poly.data(), plen, elems[i]);
+                } else {
+                    expected = eval_novel_single_gf32(poly.data(), plen, elems[i]);
+                }
+                REQUIRE(mp_out[i] == expected);
+            }
+        }
+
+        REQUIRE(ws.heap_allocations() == allocs);
+    }
+
+    std::printf("[PASS] %s subproduct trees, O(k log^2 k) multipoint eval & derivative (coord_cap=%u)\n",
+                name, coord_cap);
+}
+
+// ============================================================================
+// Test 3: Mode 1 Swap-Ratio Locator Synthesis (incl. e0 == K == T & 5M coords)
+// ============================================================================
+template <typename T>
+void verify_swap_ratio_case(uint32_t T_domain,
+                            const std::vector<uint32_t>& lost_sys,
+                            const std::vector<uint32_t>& repair_coords,
+                            bool full_bruteforce = true) {
+    using namespace cheetah;
+    using namespace cheetah::poly;
+
+    const uint32_t e0 = static_cast<uint32_t>(lost_sys.size());
+    REQUIRE(repair_coords.size() == e0);
+
+    Workspace ws;
+    const size_t req = swap_ratio_locators_workspace_bytes(TestField<T>::kTier, T_domain, e0);
+    REQUIRE(ws.reserve(req));
+    const uint64_t allocs = ws.heap_allocations();
+
+    SwapRatioLocators<T> loc{};
+    bool ok = false;
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        ok = compute_swap_ratio_locators_gf8(T_domain, lost_sys.data(), repair_coords.data(), e0, loc, ws);
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        ok = compute_swap_ratio_locators_gf16(T_domain, lost_sys.data(), repair_coords.data(), e0, loc, ws);
+    } else {
+        ok = compute_swap_ratio_locators_gf32(T_domain, lost_sys.data(), repair_coords.data(), e0, loc, ws);
+    }
+    REQUIRE(ok);
+    REQUIRE(ws.heap_allocations() == allocs);
+
+    std::vector<T> l_elems(e0), r_elems(e0);
+    for (uint32_t i = 0u; i < e0; ++i) {
+        l_elems[i] = TestField<T>::omega(lost_sys[i]);
+        r_elems[i] = TestField<T>::omega(repair_coords[i]);
+    }
+
+    const uint32_t m_step = full_bruteforce ? 1u : std::max<uint32_t>(1u, T_domain / 64u);
+    for (uint32_t m = 0u; m < T_domain; m += m_step) {
+        const T xm = TestField<T>::omega(m);
+        T exp_l = T{1};
+        T exp_r = T{1};
+        for (uint32_t i = 0u; i < e0; ++i) {
+            const T dl = static_cast<T>(xm ^ l_elems[i]);
+            if (dl != 0u) exp_l = TestField<T>::mul(exp_l, dl);
+            exp_r = TestField<T>::mul(exp_r, static_cast<T>(xm ^ r_elems[i]));
+        }
+        REQUIRE(loc.L_sys[m] == exp_l);
+        REQUIRE(loc.R_sys[m] == exp_r);
+    }
+
+    const uint32_t r_step = full_bruteforce ? 1u : std::max<uint32_t>(1u, e0 / 32u);
+    for (uint32_t j = 0u; j < e0; j += r_step) {
+        const T xj = r_elems[j];
+        T exp_l = T{1};
+        T exp_rd = T{1};
+        for (uint32_t i = 0u; i < e0; ++i) {
+            exp_l = TestField<T>::mul(exp_l, static_cast<T>(xj ^ l_elems[i]));
+            if (i != j) {
+                exp_rd = TestField<T>::mul(exp_rd, static_cast<T>(xj ^ r_elems[i]));
+            }
+        }
+        REQUIRE(loc.L_rep[j] == exp_l);
+        REQUIRE(loc.R_deriv_rep[j] == exp_rd);
+    }
+}
+
+void test_swap_ratio_locators() {
+    using namespace cheetah;
+    SplitMix64 rng(0x777788889999AAAAull);
+
+    // 3a. Tier 1 (GF(2^8)): single-block, 2-block, multi-block, and e0 == K == T == 128!
+    {
+        // e0 = 0
+        verify_swap_ratio_case<uint8_t>(64u, {}, {});
+        // e0 = 1 (golden T=2, erase 0, repair r=4!)
+        verify_swap_ratio_case<uint8_t>(2u, {0u}, {4u});
+        // e0 = 40, T = 64, single block (blk=2)
+        {
+            std::vector<uint32_t> L, R;
+            for (uint32_t i = 0u; i < 40u; ++i) { L.push_back(i); R.push_back(128u + i); }
+            verify_swap_ratio_case<uint8_t>(64u, L, R);
+        }
+        // e0 = 40, T = 64, 2 blocks (blk=1 and blk=3)
+        {
+            std::vector<uint32_t> L, R;
+            for (uint32_t i = 0u; i < 20u; ++i) { L.push_back(i * 2u); R.push_back(64u + i); }
+            for (uint32_t i = 0u; i < 20u; ++i) { L.push_back(i * 2u + 1u); R.push_back(192u + i * 2u); }
+            verify_swap_ratio_case<uint8_t>(64u, L, R);
+        }
+        // e0 = 45, T = 64, 3 blocks (blk=1, 2, 3 -> subproduct tree path)
+        {
+            std::vector<uint32_t> L, R;
+            for (uint32_t i = 0u; i < 45u; ++i) L.push_back(i + 5u);
+            for (uint32_t i = 0u; i < 15u; ++i) R.push_back(64u + i * 3u);
+            for (uint32_t i = 0u; i < 15u; ++i) R.push_back(128u + i * 2u + 1u);
+            for (uint32_t i = 0u; i < 15u; ++i) R.push_back(192u + i * 4u);
+            verify_swap_ratio_case<uint8_t>(64u, L, R);
+        }
+        // e0 == K == T == 128 (100% systematic loss!)
+        {
+            std::vector<uint32_t> L(128u), R(128u);
+            for (uint32_t i = 0u; i < 128u; ++i) { L[i] = i; R[i] = 128u + i; }
+            verify_swap_ratio_case<uint8_t>(128u, L, R);
+        }
+    }
+
+    // 3b. Tier 2 (GF(2^16)): Regime A, single-block FWHT, 2-block FWHT, multi-block tree, e0 == T!
+    {
+        verify_swap_ratio_case<uint16_t>(256u, {}, {});
+        // Single block (T = 256, e0 = 100)
+        {
+            std::vector<uint32_t> L, R;
+            for (uint32_t i = 0u; i < 100u; ++i) { L.push_back((i * 2u) % 256u); R.push_back(256u * 17u + i); }
+            verify_swap_ratio_case<uint16_t>(256u, L, R);
+        }
+        // Two blocks (T = 256, e0 = 100)
+        {
+            std::vector<uint32_t> L, R;
+            for (uint32_t i = 0u; i < 50u; ++i) { L.push_back(i); R.push_back(256u * 5u + i * 3u); }
+            for (uint32_t i = 0u; i < 50u; ++i) { L.push_back(100u + i); R.push_back(256u * 91u + i * 2u + 1u); }
+            verify_swap_ratio_case<uint16_t>(256u, L, R);
+        }
+        // Scattered across 100 distinct blocks (T = 256, e0 = 100)
+        {
+            std::vector<uint32_t> L, R;
+            for (uint32_t i = 0u; i < 100u; ++i) {
+                L.push_back(i * 2u + 1u);
+                R.push_back(256u * (i * 2u + 3u) + (rng.next_u32() & 255u));
+            }
+            verify_swap_ratio_case<uint16_t>(256u, L, R);
+        }
+        // e0 == K == T == 256 across 4 distinct blocks!
+        {
+            std::vector<uint32_t> L(256u), R(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                L[i] = i;
+                R[i] = 256u * (10u + (i & 3u) * 7u) + i;
+            }
+            verify_swap_ratio_case<uint16_t>(256u, L, R);
+        }
+    }
+
+    // 3c. Tier 3 (GF(2^32)): scattered repairs up to coord = 5,000,000, e0 == T, and T = 131072!
+    {
+        // T = 256, e0 = 96, repairs scattered out to coord = 5,000,000
+        {
+            std::vector<uint32_t> L(96u), R(96u);
+            for (uint32_t i = 0u; i < 96u; ++i) {
+                L[i] = i * 2u;
+                R[i] = 100000u + i * 51000u + (rng.next_u32() & 255u);
+            }
+            verify_swap_ratio_case<uint32_t>(256u, L, R);
+        }
+        // T = 256, e0 == K == T == 256 with repairs up to 5,000,000!
+        {
+            std::vector<uint32_t> L(256u), R(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                L[i] = i;
+                R[i] = 70000u + i * 19000u;
+            }
+            verify_swap_ratio_case<uint32_t>(256u, L, R);
+        }
+        // Large Tier 3 domain T = 131072 (> 65536, exercises full GF32 L_tree path!), e0 = 64
+        {
+            std::vector<uint32_t> L(64u), R(64u);
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                L[i] = i * 1777u + 13u;
+                R[i] = 200000u + i * 75000u;
+            }
+            verify_swap_ratio_case<uint32_t>(131072u, L, R, /*full_bruteforce=*/false);
+        }
+    }
+
+    // 3d. End-to-end Astra-6.2 Golden Regression Vector (T=2, D0=1, D1=0, erase D0, repair r=4 -> C_b=0xBC)
+    {
+        using namespace cheetah::poly;
+        // Encode P(omega_0)=1, P(omega_1)=0 -> IFFT_0([1, 0]) = [1, 1] -> P(x) = 1 ^ x
+        uint8_t poly0[2] = {1u, 0u};
+        lch_ifft_scalar_gf8(poly0, 2u, 0u);
+        const uint8_t R_r = eval_novel_single_gf8(poly0, 2u, omega8(4u));  // 1 ^ 0x5C = 0x5D
+        REQUIRE(R_r == 0x5Du);
+        const uint8_t C_b = eval_s_gf8(1u, omega8(4u));  // s_1(0x5C) = 0xBC
+        REQUIRE(C_b == 0xBCu);
+
+        Workspace ws(4096u);
+        uint32_t lost[1] = {0u};
+        uint32_t rep[1] = {4u};
+        SwapRatioLocators<uint8_t> loc{};
+        REQUIRE(compute_swap_ratio_locators_gf8(2u, lost, rep, 1u, loc, ws));
+
+        // Dense-block C_b^-2 absorption: w_tilde = R_r * L(r) / (C_b^2 * R'(r))
+        const uint8_t inv_cb2 = gf8_inv(gf8_mul(C_b, C_b));
+        const uint8_t w_tilde = gf8_mul(gf8_mul(R_r, loc.L_rep[0]),
+                                        gf8_mul(inv_cb2, gf8_inv(loc.R_deriv_rep[0])));
+        uint8_t blk_buf[2] = {w_tilde, 0u};
+        lch_ifft_scalar_gf8(blk_buf, 2u, omega8(4u));
+        // Block 0 survivor z_1 = 0 -> deriv = 0; evaluate blk_buf at omega_0 = 0
+        lch_fft_scalar_gf8(blk_buf, 2u, 0u);
+        const uint8_t D0_rec = gf8_mul(gf8_div(loc.R_sys[0], loc.L_sys[0]), blk_buf[0]);
+        REQUIRE(D0_rec == 1u);
+    }
+
+    std::printf("[PASS] Swap-Ratio locators (GF8/GF16/GF32, FWHT + tree, e0==T, 5M coords, Astra C_b^-2 vector)\n");
+}
+
+// ============================================================================
+// Test 4: Regime C Frequency-Cached Payload Subproduct Merge
+// ============================================================================
+template <typename T>
+void test_sparse_payload_merge_t(const char* name, uint32_t k_s, uint32_t base_coord, uint32_t step_coord, uint64_t seed) {
+    using namespace cheetah;
+    using namespace cheetah::poly;
+
+    SplitMix64 rng(seed);
+    constexpr uint32_t kPlanes = (sizeof(T) == 1u) ? 1u : ((sizeof(T) == 2u) ? 2u : 4u);
+    constexpr size_t kTotalStride = 96u;
+    constexpr size_t kByteBegin = 13u;
+    constexpr size_t kByteEnd = 79u;  // odd unaligned slab width = 66 bytes
+
+    std::vector<uint32_t> coords(k_s);
+    for (uint32_t i = 0u; i < k_s; ++i) {
+        coords[i] = base_coord + i * step_coord;
+    }
+
+    // Generate k_s random weighted payload rows in plane-major storage
+    std::vector<uint8_t> in_buf(static_cast<size_t>(kPlanes) * k_s * kTotalStride, 0xCCu);
+    std::vector<const uint8_t*> in_ptrs[4];
+    for (uint32_t q = 0u; q < kPlanes; ++q) {
+        in_ptrs[q].resize(k_s);
+        for (uint32_t i = 0u; i < k_s; ++i) {
+            uint8_t* row = in_buf.data() + (static_cast<size_t>(q) * k_s + i) * kTotalStride;
+            for (size_t b = 0u; b < kTotalStride; ++b) {
+                row[b] = rng.next_u8();
+            }
+            in_ptrs[q][i] = row;
+        }
+    }
+
+    Workspace tree_ws, scratch_ws;
+    REQUIRE(tree_ws.reserve(sparse_payload_tree_workspace_bytes(TestField<T>::kTier, k_s)));
+    REQUIRE(scratch_ws.reserve(sparse_payload_merge_scratch_bytes(TestField<T>::kTier, k_s, kByteEnd - kByteBegin)));
+    const uint64_t tree_allocs = tree_ws.heap_allocations();
+    const uint64_t scr_allocs = scratch_ws.heap_allocations();
+
+    SparsePayloadTree<T> sp_tree{};
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        REQUIRE(build_sparse_payload_tree_gf8(coords.data(), k_s, sp_tree, tree_ws));
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        REQUIRE(build_sparse_payload_tree_gf16(coords.data(), k_s, sp_tree, tree_ws));
+    } else {
+        REQUIRE(build_sparse_payload_tree_gf32(coords.data(), k_s, sp_tree, tree_ws));
+    }
+    std::vector<uint8_t> out_buf(static_cast<size_t>(kPlanes) * k_s * kTotalStride, 0x55u);
+
+    for (int use_kt = 0; use_kt < 2; ++use_kt) {
+        const kernels::KernelTable* kt = (use_kt == 0) ? nullptr : &kernels::get_kernels();
+        std::fill(out_buf.begin(), out_buf.end(), uint8_t{0x55u});
+
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            REQUIRE(merge_sparse_payload_slab_gf8(
+                sp_tree, in_ptrs[0].data(), out_buf.data(), kTotalStride,
+                kByteBegin, kByteEnd, scratch_ws, kt));
+        } else if constexpr (std::is_same_v<T, uint16_t>) {
+            const kernels::ConstPlaneRows rows = kernels::make_const_plane_rows2(
+                in_ptrs[0].data(), in_ptrs[1].data());
+            const kernels::PlaneSlab out_slab = kernels::make_slab2(
+                out_buf.data(), out_buf.data() + static_cast<size_t>(k_s) * kTotalStride, kTotalStride);
+            REQUIRE(merge_sparse_payload_slab_gf16(
+                sp_tree, rows, out_slab, kByteBegin, kByteEnd, scratch_ws, kt));
+        } else {
+            const kernels::ConstPlaneRows rows = kernels::make_const_plane_rows4(
+                in_ptrs[0].data(), in_ptrs[1].data(), in_ptrs[2].data(), in_ptrs[3].data());
+            const kernels::PlaneSlab out_slab = kernels::make_slab4(
+                out_buf.data(),
+                out_buf.data() + static_cast<size_t>(k_s) * kTotalStride,
+                out_buf.data() + static_cast<size_t>(2u * k_s) * kTotalStride,
+                out_buf.data() + static_cast<size_t>(3u * k_s) * kTotalStride,
+                kTotalStride);
+            REQUIRE(merge_sparse_payload_slab_gf32(
+                sp_tree, rows, out_slab, kByteBegin, kByteEnd, scratch_ws, kt));
+        }
+
+        REQUIRE(scratch_ws.heap_allocations() == scr_allocs);
+        REQUIRE(scratch_ws.used() == 0u);
+
+        // Guard-band preservation check: bytes outside [kByteBegin, kByteEnd) must stay untouched (0x55)!
+        for (uint32_t q = 0u; q < kPlanes; ++q) {
+            for (uint32_t r = 0u; r < k_s; ++r) {
+                const uint8_t* row = out_buf.data() + (static_cast<size_t>(q) * k_s + r) * kTotalStride;
+                for (size_t b = 0u; b < kByteBegin; ++b) REQUIRE(row[b] == 0x55u);
+                for (size_t b = kByteEnd; b < kTotalStride; ++b) REQUIRE(row[b] == 0x55u);
+            }
+        }
+
+        auto pack_sym = [&](const uint8_t* base, uint32_t row_idx, size_t b) -> T {
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                return base[static_cast<size_t>(row_idx) * kTotalStride + b];
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                const uint8_t b0 = base[static_cast<size_t>(row_idx) * kTotalStride + b];
+                const uint8_t b1 = base[(static_cast<size_t>(k_s) + row_idx) * kTotalStride + b];
+                return gf16_pack(b0, b1);
+            } else {
+                const uint8_t b0 = base[static_cast<size_t>(row_idx) * kTotalStride + b];
+                const uint8_t b1 = base[(static_cast<size_t>(k_s) + row_idx) * kTotalStride + b];
+                const uint8_t b2 = base[(static_cast<size_t>(2u * k_s) + row_idx) * kTotalStride + b];
+                const uint8_t b3 = base[(static_cast<size_t>(3u * k_s) + row_idx) * kTotalStride + b];
+                return gf32_pack4(b0, b1, b2, b3);
+            }
+        };
+
+        for (uint32_t l = 0u; l < 8u; ++l) {
+            const T xl = TestField<T>::omega(l);
+            T a_val = 0u;
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                a_val = eval_novel_single_gf8(sp_tree.A_sp_poly(), sp_tree.A_sp_len(), xl);
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                a_val = eval_novel_single_gf16(sp_tree.A_sp_poly(), sp_tree.A_sp_len(), xl);
+            } else {
+                a_val = eval_novel_single_gf32(sp_tree.A_sp_poly(), sp_tree.A_sp_len(), xl);
+            }
+            REQUIRE(a_val != 0u);
+            const T inv_a = TestField<T>::inv(a_val);
+
+            std::vector<T> col_poly(k_s);
+            for (size_t b = kByteBegin; b < kByteEnd; ++b) {
+                for (uint32_t r = 0u; r < k_s; ++r) {
+                    col_poly[r] = pack_sym(out_buf.data(), r, b);
+                }
+                T n_val = 0u;
+                if constexpr (std::is_same_v<T, uint8_t>) {
+                    n_val = eval_novel_single_gf8(col_poly.data(), k_s, xl);
+                } else if constexpr (std::is_same_v<T, uint16_t>) {
+                    n_val = eval_novel_single_gf16(col_poly.data(), k_s, xl);
+                } else {
+                    n_val = eval_novel_single_gf32(col_poly.data(), k_s, xl);
+                }
+                const T got = TestField<T>::mul(n_val, inv_a);
+
+                T expected = 0u;
+                for (uint32_t i = 0u; i < k_s; ++i) {
+                    const T wi = pack_sym(in_buf.data(), i, b);
+                    const T denom = static_cast<T>(xl ^ TestField<T>::omega(coords[i]));
+                    expected = static_cast<T>(expected ^ TestField<T>::mul(wi, TestField<T>::inv(denom)));
+                }
+                REQUIRE(got == expected);
+            }
+        }
+    }
+    REQUIRE(tree_ws.heap_allocations() == tree_allocs);
+
+    std::printf("[PASS] %s Regime C frequency-cached payload merge (k_s=%u, max_coord=%u)\n",
+                name, k_s, coords.back());
+}
+
+// ============================================================================
+// Test 5: Mode 2 Stage 3 Closed-Form Cauchy Burst Weights (C^{-1} * C == I_E)
+// ============================================================================
+template <typename T>
+void test_cauchy_burst_weights_t(const char* name, const std::vector<uint32_t>& e_sizes, uint64_t seed) {
+    using namespace cheetah;
+    using namespace cheetah::poly;
+
+    SplitMix64 rng(seed);
+    for (uint32_t E : e_sizes) {
+        std::vector<T> y(E), x(E);
+        for (uint32_t i = 0u; i < E; ++i) {
+            // Keep y in low half and x in disjoint high half (like Mode 2 V_15 vs v_15 ^ V_15)
+            y[i] = TestField<T>::omega(i);
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                x[i] = TestField<T>::omega(128u + i);
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                x[i] = TestField<T>::omega(32768u + i * 17u);
+            } else {
+                x[i] = TestField<T>::omega(1000000u + i * 7919u);
+            }
+        }
+
+        Workspace ws;
+        REQUIRE(ws.reserve(cauchy_burst_weights_workspace_bytes(TestField<T>::kTier, E)));
+        const uint64_t allocs = ws.heap_allocations();
+
+        CauchyBurstWeights<T> w{};
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            REQUIRE(compute_cauchy_burst_weights_gf8(y.data(), x.data(), E, w, ws));
+        } else if constexpr (std::is_same_v<T, uint16_t>) {
+            REQUIRE(compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, w, ws));
+        } else {
+            REQUIRE(compute_cauchy_burst_weights_gf32(y.data(), x.data(), E, w, ws));
+        }
+        REQUIRE(ws.heap_allocations() == allocs);
+
+        // Verify exact Cauchy inverse C^{-1} * C == I_E on random rows (or all rows for E <= 64)
+        const uint32_t row_step = (E <= 64u) ? 1u : (E / 16u);
+        for (uint32_t b = 0u; b < E; b += row_step) {
+            for (uint32_t c = 0u; c < E; ++c) {
+                T dot = 0u;
+                for (uint32_t a = 0u; a < E; ++a) {
+                    const T c_inv_ba = TestField<T>::mul(
+                        TestField<T>::mul(w.row_scale[b], w.col_scale[a]),
+                        TestField<T>::inv(static_cast<T>(x[a] ^ y[b])));
+                    const T c_ac = TestField<T>::inv(static_cast<T>(x[a] ^ y[c]));
+                    dot = static_cast<T>(dot ^ TestField<T>::mul(c_inv_ba, c_ac));
+                }
+                REQUIRE(dot == ((b == c) ? T{1} : T{0}));
+            }
+        }
+    }
+    std::printf("[PASS] %s Mode 2 Stage 3 Cauchy burst weights (C^-1 * C == I_E verified)\n", name);
+}
+
+}  // namespace
+
+int main() {
+    test_poly_primitives_t<uint8_t>("GF(2^8)", 0x10101010ull);
+    test_poly_primitives_t<uint16_t>("GF(2^16)", 0x20202020ull);
+    test_poly_primitives_t<uint32_t>("GF(2^32)", 0x30303030ull);
+
+    test_subproduct_trees_t<uint8_t>("GF(2^8)", {0u, 1u, 2u, 7u, 16u, 33u, 128u, 255u, 256u}, 256u, 0xA1ull);
+    test_subproduct_trees_t<uint16_t>("GF(2^16)", {0u, 1u, 2u, 17u, 64u, 257u, 1024u}, 65536u, 0xB2ull);
+    test_subproduct_trees_t<uint32_t>("GF(2^32)", {0u, 1u, 2u, 17u, 64u, 257u, 1024u}, 5000000u, 0xC3ull);
+
+    test_swap_ratio_locators();
+
+    test_sparse_payload_merge_t<uint8_t>("GF(2^8)", 1u, 64u, 3u, 0xD1ull);
+    test_sparse_payload_merge_t<uint8_t>("GF(2^8)", 19u, 64u, 5u, 0xD2ull);
+    test_sparse_payload_merge_t<uint16_t>("GF(2^16)", 37u, 1024u, 1103u, 0xD3ull);
+    test_sparse_payload_merge_t<uint32_t>("GF(2^32)", 65u, 80000u, 76000u, 0xD4ull);
+
+    test_cauchy_burst_weights_t<uint8_t>("GF(2^8)", {0u, 1u, 2u, 16u, 32u, 64u, 128u}, 0xE1ull);
+    test_cauchy_burst_weights_t<uint16_t>("GF(2^16)", {0u, 1u, 2u, 16u, 32u, 64u, 128u, 256u}, 0xE2ull);
+    test_cauchy_burst_weights_t<uint32_t>("GF(2^32)", {0u, 1u, 2u, 16u, 32u, 64u, 128u, 256u}, 0xE3ull);
+
+    std::printf("ALL POLY_TREES TESTS PASSED (%llu assertions verified).\n",
+                static_cast<unsigned long long>(g_checks));
+    return 0;
+}

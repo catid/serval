@@ -308,6 +308,10 @@ if(CHEETAH_RATELESS_INSTALL)
         include/cheetah_rateless.hpp
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
+    install(FILES
+        License.md
+        DESTINATION ${CMAKE_INSTALL_DOCDIR}
+    )
     install(DIRECTORY
         include/cheetah_rateless
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
@@ -369,8 +373,13 @@ if(CHEETAH_RATELESS_INSTALL)
         endif()
         if(CMAKE_THREAD_LIBS_INIT)
             list(APPEND _cr_pc_private_list "${CMAKE_THREAD_LIBS_INIT}")
-        elseif(UNIX OR MINGW)
+        elseif(UNIX AND NOT APPLE AND NOT Threads_FOUND)
             list(APPEND _cr_pc_private_list "-lpthread")
+        elseif(UNIX AND NOT APPLE)
+            list(FIND _cr_pc_private_list "-lpthread" _cr_has_pthread)
+            if(_cr_has_pthread LESS 0)
+                list(APPEND _cr_pc_private_list "-lpthread")
+            endif()
         endif()
         if((UNIX AND NOT APPLE) OR MINGW)
             list(APPEND _cr_pc_private_list "-lm")

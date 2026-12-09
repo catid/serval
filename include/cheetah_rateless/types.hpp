@@ -6,6 +6,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -177,24 +179,44 @@ template <typename T>
     return s.subspan(offset, count < avail ? count : avail);
 }
 
+[[nodiscard]] constexpr bool is_pow2(uint32_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr bool is_pow2_size(size_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
 [[nodiscard]] constexpr size_t align_up(size_t value, size_t alignment) noexcept {
-    return (alignment <= 1u) ? value : ((value + (alignment - 1u)) & ~(alignment - 1u));
+    if (alignment <= 1u) {
+        return value;
+    }
+    if (!is_pow2_size(alignment)) {
+        return 0u;
+    }
+    const size_t mask = alignment - 1u;
+    if (value > std::numeric_limits<size_t>::max() - mask) {
+        return 0u;
+    }
+    return (value + mask) & ~mask;
 }
 
 [[nodiscard]] inline bool is_aligned(const void* ptr, size_t alignment) noexcept {
-    if (alignment <= 1u) {
+    if (alignment == 0u || !is_pow2_size(alignment)) {
+        return false;
+    }
+    if (alignment == 1u) {
         return true;
     }
     return (reinterpret_cast<uintptr_t>(ptr) & (alignment - 1u)) == 0u;
 }
 
-[[nodiscard]] constexpr bool is_pow2(uint32_t v) noexcept {
-    return v != 0u && (v & (v - 1u)) == 0u;
-}
-
 [[nodiscard]] constexpr uint32_t next_pow2(uint32_t v) noexcept {
     if (v <= 1u) {
         return 1u;
+    }
+    if (v > (uint32_t{1u} << 31u)) {
+        return 0u;
     }
     return uint32_t{1u} << (32u - static_cast<uint32_t>(std::countl_zero(v - 1u)));
 }
@@ -215,7 +237,7 @@ template <typename T>
 // ============================================================================
 
 [[nodiscard]] constexpr size_t quarter_plane_bytes(size_t packet_bytes) noexcept {
-    return (packet_bytes + 3u) >> 2u;
+    return (packet_bytes >> 2u) + ((packet_bytes & 3u) != 0u ? 1u : 0u);
 }
 
 [[nodiscard]] constexpr size_t quarter_plane_stride(size_t packet_bytes) noexcept {
@@ -283,17 +305,22 @@ struct ParallelForFn {
             return;
         }
 
-        using FnType = std::remove_reference_t<Fn>;
+        // Wrap reference in an object holder so free functions, function pointers,
+        // lambdas, and functors all pass cleanly through a standard-compliant void*.
+        struct CallableHolder {
+            Fn& fn;
+        };
+        CallableHolder holder{fn};
         auto trampoline = [](void* raw, uint32_t worker_id, size_t b, size_t e) noexcept {
+            CallableHolder* h = static_cast<CallableHolder*>(raw);
             if constexpr (kTakesWorkerId) {
-                (*static_cast<FnType*>(raw))(worker_id, b, e);
+                h->fn(worker_id, b, e);
             } else {
                 (void)worker_id;
-                (*static_cast<FnType*>(raw))(b, e);
+                h->fn(b, e);
             }
         };
-        dispatch(user_ctx, begin, end, trampoline,
-                 const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
+        dispatch(user_ctx, begin, end, trampoline, std::addressof(holder));
     }
 
     template <typename Fn>
