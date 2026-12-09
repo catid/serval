@@ -520,6 +520,25 @@ void test_field_axioms_and_tables() {
         batch_inv_inplace_gf16(ip16_null.data(), nullptr, 65536u);
         REQUIRE(ip16_null == out16);
 
+        // Shifted overlap safety (both right-shifted out > in and left-shifted out < in)
+        {
+            uint8_t r8[3] = {1u, 0u, 0u};
+            batch_inv_gf8(r8, r8 + 1, 2u);
+            REQUIRE(r8[1] == 1u && r8[2] == 0u);
+            uint8_t l8[5] = {0x99u, 0u, 1u, 0x57u, 0xA3u};
+            batch_inv_gf8(l8 + 1, l8, 4u);
+            REQUIRE(l8[0] == 0u && l8[1] == 1u && l8[2] == gf8_inv(0x57u) && l8[3] == gf8_inv(0xA3u));
+
+            uint16_t r16[5] = {1u, 0u, 0x1234u, 0xABCDu, 0u};
+            batch_inv_gf16(r16, r16 + 1, 4u);
+            REQUIRE(r16[1] == 1u && r16[2] == 0u &&
+                    r16[3] == gf16_inv(0x1234u) && r16[4] == gf16_inv(0xABCDu));
+            uint16_t l16[5] = {0x9999u, 0u, 1u, 0x1234u, 0xABCDu};
+            batch_inv_gf16(l16 + 1, l16, 4u);
+            REQUIRE(l16[0] == 0u && l16[1] == 1u &&
+                    l16[2] == gf16_inv(0x1234u) && l16[3] == gf16_inv(0xABCDu));
+        }
+
         // Null pointer guards (must be safe no-ops)
         batch_inv_gf8(nullptr, out8.data(), 4u);
         batch_inv_gf8(all8.data(), nullptr, 4u);

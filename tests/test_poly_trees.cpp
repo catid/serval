@@ -1205,6 +1205,28 @@ void test_cauchy_burst_weights_t(const char* name, const std::vector<uint32_t>& 
                 REQUIRE(dot == ((b == c) ? T{1} : T{0}));
             }
         }
+
+        // Also test valid x[0] == 0u by swapping (x, y) on E = 57 (or E = 16)
+        if (E == 57u || E == 16u) {
+            Workspace ws_swap;
+            REQUIRE(ws_swap.reserve(cauchy_burst_weights_workspace_bytes(TestField<T>::kTier, E)));
+            CauchyBurstWeights<T> w_swap{};
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                REQUIRE(compute_cauchy_burst_weights_gf8(x.data(), y.data(), E, w_swap, ws_swap));
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                REQUIRE(compute_cauchy_burst_weights_gf16(x.data(), y.data(), E, w_swap, ws_swap));
+            } else {
+                REQUIRE(compute_cauchy_burst_weights_gf32(x.data(), y.data(), E, w_swap, ws_swap));
+            }
+            for (uint32_t i = 0u; i < E; ++i) {
+                REQUIRE(w_swap.A_at_y[i] == w.B_at_x[i]);
+                REQUIRE(w_swap.B_at_x[i] == w.A_at_y[i]);
+                REQUIRE(w_swap.B_deriv_at_y[i] == w.A_deriv_at_x[i]);
+                REQUIRE(w_swap.A_deriv_at_x[i] == w.B_deriv_at_y[i]);
+                REQUIRE(w_swap.row_scale[i] == w.col_scale[i]);
+                REQUIRE(w_swap.col_scale[i] == w.row_scale[i]);
+            }
+        }
     }
     std::printf("[PASS] %s Mode 2 Stage 3 Cauchy burst weights (C^-1 * C == I_E verified)\n", name);
 }
@@ -1394,14 +1416,24 @@ void test_hardening_and_concurrency() {
 
     // 6d. Singular Cauchy burst weights rejection (duplicate x, duplicate y, x & y overlap, E > 128 in GF8)
     {
-        Workspace ws(1u << 18u);
+        Workspace ws(cauchy_burst_weights_workspace_bytes(Tier::Tier16, 1025u) + 1024u);
         REQUIRE(ws.alloc_bytes(64u) != nullptr);
         const size_t base_used = ws.used();
+        auto require_cw_empty = [](const auto& cw) {
+            REQUIRE(cw.E == 0u);
+            REQUIRE(cw.A_at_y == nullptr);
+            REQUIRE(cw.A_deriv_at_x == nullptr);
+            REQUIRE(cw.B_at_x == nullptr);
+            REQUIRE(cw.B_deriv_at_y == nullptr);
+            REQUIRE(cw.row_scale == nullptr);
+            REQUIRE(cw.col_scale == nullptr);
+        };
 
         CauchyBurstWeights<uint8_t> cw8{};
         std::vector<uint8_t> y129(129u), x129(129u);
         for (uint32_t i = 0u; i < 129u; ++i) { y129[i] = omega8(static_cast<uint8_t>(i)); x129[i] = omega8(static_cast<uint8_t>(i + 127u)); }
         REQUIRE(!compute_cauchy_burst_weights_gf8(y129.data(), x129.data(), 129u, cw8, ws));
+        require_cw_empty(cw8);
         REQUIRE(ws.used() == base_used);
 
         // Test GF8 log-domain singularity rejection (E = 1, 57, 128) + exact ws rollback
@@ -1414,15 +1446,18 @@ void test_hardening_and_concurrency() {
             // Overlap x & y (valid even for E == 1)
             x[0] = y[0];
             REQUIRE(!compute_cauchy_burst_weights_gf8(y.data(), x.data(), E, cw8, ws));
+            require_cw_empty(cw8);
             REQUIRE(ws.used() == base_used);
             if (E >= 2u) {
                 x[0] = omega8(128u);
                 x[E - 1u] = x[0];
                 REQUIRE(!compute_cauchy_burst_weights_gf8(y.data(), x.data(), E, cw8, ws));
+                require_cw_empty(cw8);
                 REQUIRE(ws.used() == base_used);
                 x[E - 1u] = omega8(static_cast<uint8_t>(128u + E - 1u));
                 y[E - 1u] = y[0];
                 REQUIRE(!compute_cauchy_burst_weights_gf8(y.data(), x.data(), E, cw8, ws));
+                require_cw_empty(cw8);
                 REQUIRE(ws.used() == base_used);
             }
         }
@@ -1438,17 +1473,20 @@ void test_hardening_and_concurrency() {
             // Overlap x & y (valid even for E == 1)
             x[0] = y[(E > 3u) ? 3u : 0u];
             REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
+            require_cw_empty(cw16);
             REQUIRE(ws.used() == base_used);
             if (E >= 2u) {
                 // Duplicate x
                 x[0] = omega16(32768u);
                 x[E - 1u] = x[0];
                 REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
+                require_cw_empty(cw16);
                 REQUIRE(ws.used() == base_used);
                 // Duplicate y
                 x[E - 1u] = omega16(static_cast<uint16_t>(32768u + E - 1u));
                 y[E - 1u] = y[1];
                 REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
+                require_cw_empty(cw16);
                 REQUIRE(ws.used() == base_used);
             }
         }
@@ -1539,7 +1577,8 @@ void test_hardening_and_concurrency() {
         REQUIRE(sp256.A_sp_poly()[256] == 1u);
     }
 
-    // 6g. Concurrent 8-thread FWHT kernel cache initialization & lookup race test (T=512, 1024, 2048)
+    // 6g. Concurrent 8-thread FWHT kernel cache initialization & lookup race test (T=2048)
+    //     Verified against an independent direct field-product oracle (NOT the cached FWHT path!).
     {
         constexpr uint32_t kThreads = 8u;
         constexpr uint32_t kT = 2048u;
@@ -1551,14 +1590,14 @@ void test_hardening_and_concurrency() {
             R2[i] = (i < 200u) ? (kT + i * 3u) : (kT * 3u + (i - 200u) * 3u);
         }
 
-        // Single-threaded reference after concurrent burst
         std::vector<Workspace> worker_ws;
         worker_ws.reserve(kThreads);
         const size_t need = swap_ratio_locators_workspace_bytes(Tier::Tier16, kT, kE);
         for (uint32_t w = 0u; w < kThreads; ++w) {
             worker_ws.emplace_back(need);
         }
-        std::vector<std::vector<uint16_t>> got_lsys(kThreads), got_rsys(kThreads);
+        std::vector<std::vector<uint16_t>> got_lsys(kThreads), got_rsys(kThreads),
+                                           got_lrep(kThreads), got_rdrv(kThreads);
         ThreadPool pool(kThreads);
         pool.parallel_for(size_t{kThreads}, [&](uint32_t wid, size_t b, size_t e) noexcept {
             for (size_t idx = b; idx < e; ++idx) {
@@ -1568,18 +1607,55 @@ void test_hardening_and_concurrency() {
                 REQUIRE(compute_swap_ratio_locators_gf16(kT, L.data(), R.data(), kE, loc, worker_ws[wid]));
                 got_lsys[idx].assign(loc.L_sys, loc.L_sys + kT);
                 got_rsys[idx].assign(loc.R_sys, loc.R_sys + kT);
+                got_lrep[idx].assign(loc.L_rep, loc.L_rep + kE);
+                got_rdrv[idx].assign(loc.R_deriv_rep, loc.R_deriv_rep + kE);
             }
         });
-        Workspace ref_ws(need);
-        SwapRatioLocators<uint16_t> ref1{}, ref2{};
-        REQUIRE(compute_swap_ratio_locators_gf16(kT, L.data(), R1.data(), kE, ref1, ref_ws));
-        std::vector<uint16_t> r1_l(ref1.L_sys, ref1.L_sys + kT), r1_r(ref1.R_sys, ref1.R_sys + kT);
-        ref_ws.reset();
-        REQUIRE(compute_swap_ratio_locators_gf16(kT, L.data(), R2.data(), kE, ref2, ref_ws));
-        std::vector<uint16_t> r2_l(ref2.L_sys, ref2.L_sys + kT), r2_r(ref2.R_sys, ref2.R_sys + kT);
+
+        // Build independent brute-force field-product oracle for both R1 and R2 across all 4 outputs!
+        auto compute_direct_oracle = [&](const std::vector<uint32_t>& R,
+                                         std::vector<uint16_t>& ref_lsys,
+                                         std::vector<uint16_t>& ref_rsys,
+                                         std::vector<uint16_t>& ref_lrep,
+                                         std::vector<uint16_t>& ref_rdrv) {
+            ref_lsys.resize(kT);
+            ref_rsys.resize(kT);
+            ref_lrep.resize(kE);
+            ref_rdrv.resize(kE);
+            for (uint32_t m = 0u; m < kT; ++m) {
+                const uint16_t xm = omega16(static_cast<uint16_t>(m));
+                uint16_t pl = 1u, pr = 1u;
+                for (uint32_t i = 0u; i < kE; ++i) {
+                    const uint16_t dl = static_cast<uint16_t>(xm ^ omega16(static_cast<uint16_t>(L[i])));
+                    if (dl != 0u) pl = gf16_mul_log(pl, dl);
+                    pr = gf16_mul_log(pr, static_cast<uint16_t>(xm ^ omega16(static_cast<uint16_t>(R[i]))));
+                }
+                ref_lsys[m] = pl;
+                ref_rsys[m] = pr;
+            }
+            for (uint32_t j = 0u; j < kE; ++j) {
+                const uint16_t xj = omega16(static_cast<uint16_t>(R[j]));
+                uint16_t pl = 1u, prd = 1u;
+                for (uint32_t i = 0u; i < kE; ++i) {
+                    pl = gf16_mul_log(pl, static_cast<uint16_t>(xj ^ omega16(static_cast<uint16_t>(L[i]))));
+                    if (i != j) {
+                        prd = gf16_mul_log(prd, static_cast<uint16_t>(xj ^ omega16(static_cast<uint16_t>(R[i]))));
+                    }
+                }
+                ref_lrep[j] = pl;
+                ref_rdrv[j] = prd;
+            }
+        };
+        std::vector<uint16_t> r1_lsys, r1_rsys, r1_lrep, r1_rdrv;
+        std::vector<uint16_t> r2_lsys, r2_rsys, r2_lrep, r2_rdrv;
+        compute_direct_oracle(R1, r1_lsys, r1_rsys, r1_lrep, r1_rdrv);
+        compute_direct_oracle(R2, r2_lsys, r2_rsys, r2_lrep, r2_rdrv);
         for (uint32_t idx = 0u; idx < kThreads; ++idx) {
-            REQUIRE(got_lsys[idx] == (((idx & 1u) == 0u) ? r1_l : r2_l));
-            REQUIRE(got_rsys[idx] == (((idx & 1u) == 0u) ? r1_r : r2_r));
+            const bool even = ((idx & 1u) == 0u);
+            REQUIRE(got_lsys[idx] == (even ? r1_lsys : r2_lsys));
+            REQUIRE(got_rsys[idx] == (even ? r1_rsys : r2_rsys));
+            REQUIRE(got_lrep[idx] == (even ? r1_lrep : r2_lrep));
+            REQUIRE(got_rdrv[idx] == (even ? r1_rdrv : r2_rdrv));
         }
     }
 

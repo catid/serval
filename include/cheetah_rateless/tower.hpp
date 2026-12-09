@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 #include "cheetah_rateless/types.hpp"
 
@@ -1187,7 +1188,8 @@ static_assert(verify_tower_cantor32_constexpr(),
 // ============================================================================
 // 6. Zero-Safe Batch Inversion (All 3 Tiers)
 //    Computes out[i] = in[i]^{-1} with inv(0) = 0.
-//    - GF(2^8) and GF(2^16): single-pass direct table lookups (alias-safe).
+//    - GF(2^8) and GF(2^16): single-pass direct table lookups (fully overlap-safe:
+//      disjoint, exact alias `out == in`, and left/right shifted overlaps).
 //    - GF(2^32): Montgomery batch inversion (1 inverse + <= 3*n log-domain
 //      multiplications; `out` must not alias `in`).
 // ============================================================================
@@ -1197,6 +1199,13 @@ inline void batch_inv_gf8(const uint8_t* in, uint8_t* out, size_t n) noexcept {
         return;
     }
     const uint8_t* const inv_tbl = kGf8Tables.inv_table;
+    const std::less<const uint8_t*> ptr_lt{};
+    if (ptr_lt(in, out) && ptr_lt(out, in + n)) {
+        for (size_t i = n; i-- > 0u;) {
+            out[i] = inv_tbl[in[i]];
+        }
+        return;
+    }
     for (size_t i = 0u; i < n; ++i) {
         out[i] = inv_tbl[in[i]];
     }
@@ -1209,6 +1218,15 @@ inline void batch_inv_gf16(const uint16_t* in, uint16_t* out, size_t n) noexcept
     const auto& tbl = gf16_log_exp_tables();
     const uint16_t* const log_tbl = tbl.log_table;
     const uint16_t* const exp_tbl = tbl.exp_table;
+    const std::less<const uint16_t*> ptr_lt{};
+    if (ptr_lt(in, out) && ptr_lt(out, in + n)) {
+        for (size_t i = n; i-- > 0u;) {
+            const uint16_t v = in[i];
+            const uint16_t inv_v = exp_tbl[kMod65535 - static_cast<uint32_t>(log_tbl[v])];
+            out[i] = (v == 0u) ? uint16_t{0u} : inv_v;
+        }
+        return;
+    }
     for (size_t i = 0u; i < n; ++i) {
         const uint16_t v = in[i];
         const uint16_t inv_v = exp_tbl[kMod65535 - static_cast<uint32_t>(log_tbl[v])];
