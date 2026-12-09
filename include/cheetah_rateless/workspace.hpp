@@ -144,29 +144,27 @@ public:
         return ::new (raw) T[count]();
     }
 
-    // Allocate `count` uninitialized elements of trivially-copyable type T without
-    // running default member initializers (avoiding multi-MiB zero-fills on large
-    // scratch arrays). Caller must initialize elements before reading them.
+    // Allocate `count` uninitialized elements of trivially default-constructible type T
+    // (zero runtime writes/zero-fill; explicitly starts T[count] object lifetimes via
+    // default-initializing placement new). Caller must initialize elements before reading.
     template <typename T>
     [[nodiscard]] T* alloc_uninit(size_t count,
                                   size_t alignment = (alignof(T) > kWorkspaceAlignment ? alignof(T) : kWorkspaceAlignment)) noexcept {
-        static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>,
-                      "Workspace::alloc_uninit<T> requires trivially copyable, trivially destructible T");
+        static_assert(std::is_trivially_default_constructible_v<T> &&
+                          std::is_trivially_destructible_v<T>,
+                      "Workspace::alloc_uninit<T> requires trivially default-constructible, trivially destructible T");
         if (count == 0u) {
             return nullptr;
         }
         if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
             return nullptr;
         }
-        const size_t bytes = count * sizeof(T);
         const size_t eff_align = (alignment < alignof(T)) ? alignof(T) : alignment;
-        void* raw = alloc_bytes(bytes, eff_align);
+        void* raw = alloc_bytes(count * sizeof(T), eff_align);
         if (raw == nullptr) {
             return nullptr;
         }
-        // Implicitly create T[count] lifetime in reused arena storage (C++20 [intro.object]/13)
-        // with zero runtime writes/initialization.
-        return std::launder(reinterpret_cast<T*>(::new (raw) unsigned char[bytes]));
+        return ::new (raw) T[count];
     }
 
     template <typename T>

@@ -1130,14 +1130,23 @@ void test_dispatch_workspace_and_thread_pool() {
             REQUIRE(arr[i].b == 0u);
         }
 
-        // alloc_uninit<T> must NOT zero-fill or run default member initializers!
+        // alloc_uninit<T> starts T[count] lifetime via trivial default-init with zero runtime writes!
+        struct TrivialPod {
+            uint32_t a;
+            uint32_t b;
+        };
+        static_assert(std::is_trivially_default_constructible_v<TrivialPod> &&
+                      std::is_trivially_destructible_v<TrivialPod>);
         init_ws.reset();
         std::memset(init_ws.data(), 0xA5, init_ws.capacity());
-        NonZeroInitPod* raw_arr = init_ws.alloc_uninit<NonZeroInitPod>(8u);
+        TrivialPod* raw_arr = init_ws.alloc_uninit<TrivialPod>(8u);
         REQUIRE(raw_arr != nullptr);
+        // Inspect backing bytes via unsigned char to confirm zero overwrites before initializing fields.
+        const auto* raw_bytes = reinterpret_cast<const unsigned char*>(raw_arr);
+        for (size_t bi = 0u; bi < 8u * sizeof(TrivialPod); ++bi) {
+            REQUIRE(raw_bytes[bi] == 0xA5u);
+        }
         for (size_t i = 0u; i < 8u; ++i) {
-            REQUIRE(raw_arr[i].a == 0xA5A5A5A5u);
-            REQUIRE(raw_arr[i].b == 0xA5A5A5A5u);
             raw_arr[i].a = static_cast<uint32_t>(i + 1u);
             raw_arr[i].b = static_cast<uint32_t>(i + 100u);
         }
@@ -1145,8 +1154,8 @@ void test_dispatch_workspace_and_thread_pool() {
             REQUIRE(raw_arr[i].a == static_cast<uint32_t>(i + 1u));
             REQUIRE(raw_arr[i].b == static_cast<uint32_t>(i + 100u));
         }
-        REQUIRE(init_ws.alloc_uninit<NonZeroInitPod>(0u) == nullptr);
-        REQUIRE(init_ws.alloc_uninit<NonZeroInitPod>(std::numeric_limits<size_t>::max()) == nullptr);
+        REQUIRE(init_ws.alloc_uninit<TrivialPod>(0u) == nullptr);
+        REQUIRE(init_ws.alloc_uninit<TrivialPod>(std::numeric_limits<size_t>::max()) == nullptr);
     }
 
     // Workspace::ensure() ergonomics (reuse with 0 allocs, grow after live used(), external rejection)
