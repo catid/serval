@@ -5,17 +5,47 @@
 // trees, O(k log^2 k) multipoint evaluation & derivative, and Regime C
 // frequency-cached payload subproduct merge over GF(2^8), GF(2^16), GF(2^32).
 
-// Strict baseline-ISA guard (x86-scoped; ARM64 baseline is enforced via -march=armv8-a / /arch:armv8.0).
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-# if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) ||       \
-     defined(__POPCNT__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(__AES__) ||   \
-     defined(__VAES__) || defined(__SHA__) || defined(__BMI__) || defined(__BMI2__) ||              \
-     defined(__LZCNT__) || defined(__MOVBE__) || defined(__ADX__) || defined(__RDRND__) ||          \
-     defined(__RDSEED__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||            \
-     defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__) || defined(__AVX512VL__) ||     \
-     defined(__AVX512BW__) || defined(__AVX512DQ__)
-#  error "src/internal/poly/poly_trees.cpp must be compiled at strict baseline ISA"
-# endif
+// Strict baseline-ISA guard (x86-scoped, excluding ARM64EC which defines _M_X64; the ARM64
+// baseline is enforced via -march=armv8-a / /arch:armv8.0). Kept in sync with the codec TUs.
+#if !defined(_M_ARM64EC) && \
+    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
+    defined(__SSE4A__) || defined(__3dNOW__) || defined(__3dNOW_A__) || defined(__POPCNT__) || \
+    defined(__ABM__) || defined(__CRC32__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || \
+    defined(__AES__) || defined(__VAES__) || defined(__SHA__) || defined(__SHA512__) || \
+    defined(__SM3__) || defined(__SM4__) || defined(__BMI__) || defined(__BMI2__) || \
+    defined(__LZCNT__) || defined(__TBM__) || defined(__LWP__) || defined(__MOVBE__) || \
+    defined(__ADX__) || defined(__RDRND__) || defined(__RDSEED__) || defined(__RDPRU__) || \
+    defined(__INVPCID__) || defined(__RTM__) || defined(__HLE__) || defined(__CLFLUSHOPT__) || \
+    defined(__CLWB__) || defined(__CLZERO__) || defined(__CLDEMOTE__) || defined(__FSGSBASE__) || \
+    defined(__XSAVE__) || defined(__XSAVEOPT__) || defined(__XSAVEC__) || defined(__XSAVES__) || \
+    defined(__MOVDIRI__) || defined(__MOVDIR64B__) || defined(__MWAITX__) || defined(__PKU__) || \
+    defined(__PRFCHW__) || defined(__PREFETCHWT1__) || defined(__PCONFIG__) || defined(__SGX__) || \
+    defined(__RDPID__) || defined(__WBNOINVD__) || defined(__WAITPKG__) || \
+    defined(__SERIALIZE__) || defined(__TSXLDTRK__) || defined(__UINTR__) || \
+    defined(__HRESET__) || defined(__CMPCCXADD__) || defined(__PREFETCHI__) || \
+    defined(__PTWRITE__) || defined(__ENQCMD__) || defined(__USERMSR__) || defined(__MOVRS__) || \
+    defined(__KL__) || defined(__WIDEKL__) || defined(__AMX_TILE__) || defined(__AMX_AVX512__) || \
+    defined(__AMX_FP8__) || defined(__AMX_MOVRS__) || defined(__AMX_TF32__) || \
+    defined(__AMX_TRANSPOSE__) || defined(__EGPR__) || defined(__PUSH2POP2__) || \
+    defined(__PPX__) || defined(__NDD__) || defined(__CCMP__) || defined(__NF__) || \
+    defined(__ZU__) || defined(__CF__) || defined(__APX_F__) || defined(__FMA__) || defined(__FMA4__) || defined(__XOP__) || \
+    defined(__F16C__) || defined(__AVX__) || defined(__AVX2__) || defined(__AVXVNNI__) || \
+    defined(__AVXIFMA__) || defined(__AVXVNNIINT8__) || defined(__AVXVNNIINT16__) || \
+    defined(__AVXNECONVERT__) || defined(__RAOINT__) || defined(__GFNI__) || \
+    defined(__AVX512F__) || defined(__AVX512VL__) || defined(__AVX512BW__) || \
+    defined(__AVX512DQ__) || defined(__AVX512CD__) || defined(__AVX512ER__) || \
+    defined(__AVX512PF__) || defined(__AVX5124FMAPS__) || defined(__AVX5124VNNIW__) || \
+    defined(__AVX512IFMA__) || defined(__AVX512VBMI__) || defined(__AVX512VBMI2__) || \
+    defined(__AVX512VNNI__) || defined(__AVX512BITALG__) || defined(__AVX512VPOPCNTDQ__) || \
+    defined(__AVX512BF16__) || defined(__AVX512FP16__) || defined(__AVX512VP2INTERSECT__) || \
+    defined(__AVX10_1__) || defined(__AVX10_1_512__) || defined(__AVX10_2__) || \
+    defined(__AVX10_2_512__)
+# error "src/internal/poly/poly_trees.cpp must be compiled at strict baseline ISA"
+#endif
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__LAHF_SAHF__)
+# error "src/internal/poly/poly_trees.cpp must be compiled at baseline x86-64 without LAHF/SAHF extension"
+#endif
 #endif
 
 #include "poly/poly_trees.hpp"
@@ -1048,8 +1078,10 @@ bool poly_mul_monomial_t(const T* a,
 
     // Block-split convolution whenever the full transform exceeds `fft_limit` (F): with block
     // size B = F/2, visits P <= ceil(eff_a/B) * ceil(eff_b/B) contributing block pairs (pairs whose
-    // output starts at or beyond out_len are skipped), each costing two size-F LCH-FFTs plus
-    // O(F log F) basis conversions -> O(P * F log F) total (O(n log n) only when P = O(n / F)).
+    // output starts at or beyond out_len are skipped). Each left block's forward transform is
+    // computed once and amortized across its row of pairs; each pair then costs one size-F
+    // forward + one inverse LCH-FFT plus O(F log F) basis conversions -> O(P * F log F) total
+    // (O(n log n) only when P = O(n / F)).
     // (e.g., valid GF32 n = 2^24 products needing size 2^25, or GF8 deg >= 256).
     if (fft_size == 0u || fft_size > fft_limit) {
         std::memset(out, 0, out_len * sizeof(T));
@@ -2631,6 +2663,7 @@ bool eval_multipoint_with_tree_t(const T* poly,
     if (static_cast<uint64_t>(poly_len) > kFieldCard) {
         poly_len = static_cast<size_t>(kFieldCard);
     }
+    // O(min(poly_len, |GF(2^b)|)) trailing-zero trimming scan (paid even for an L == 1 result).
     while (poly_len > 0u && poly[poly_len - 1u] == 0u) {
         --poly_len;
     }
@@ -4703,6 +4736,26 @@ size_t multipoint_eval_workspace_bytes(Tier tier, uint32_t num_roots, size_t pol
     return sat_align_up_ws(need);
 }
 
+size_t multipoint_eval_one_shot_workspace_bytes(Tier tier, uint32_t num_evals, size_t poly_len) noexcept {
+    const size_t elem_bytes = tier_planes(tier);
+    if (elem_bytes == 0u || num_evals == 0u || poly_len == 0u) {
+        return 0u;
+    }
+    const uint64_t field_card = (tier == Tier::Tier8)
+                                    ? uint64_t{256u}
+                                    : ((tier == Tier::Tier16) ? uint64_t{65536u}
+                                                              : (uint64_t{1u} << 32u));
+    const size_t eff_len = (static_cast<uint64_t>(poly_len) > field_card)
+                               ? static_cast<size_t>(field_card)
+                               : poly_len;
+    // Stack-only one-shot paths: direct evaluation (n <= 24 or L <= 24) and the GF(2^8)
+    // 256-point stack FFT (every GF8 call with n > 24 and L > 24).
+    if (num_evals <= 24u || eff_len <= 24u || tier == Tier::Tier8) {
+        return 0u;
+    }
+    return multipoint_eval_workspace_bytes(tier, num_evals, poly_len);
+}
+
 bool build_subproduct_tree_gf8(const uint8_t* root_elems, uint32_t num_roots,
                                SubproductTree<uint8_t>& out_tree, Workspace& ws) noexcept {
     return build_subproduct_tree_impl(root_elems, num_roots, kDefaultTreeLeafMax, out_tree, ws);
@@ -5317,6 +5370,7 @@ bool eval_sparse_payload_slab_gf32(const SparsePayloadTree<uint32_t>& tree,
                                 out_rows, byte_begin, nbytes, scratch_ws, kt);
 }
 
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
 namespace detail {
 
 bool test_eval_multipoint_bostan_limit_gf32(const uint32_t* poly,
@@ -5349,5 +5403,6 @@ bool test_eval_multipoint_bostan_limit_gf32(const uint32_t* poly,
 }
 
 }  // namespace detail
+#endif
 
 }  // namespace cheetah::poly

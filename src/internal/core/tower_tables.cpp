@@ -6,17 +6,47 @@
 //   - GF(2^8) 64-bit GFNI affine multiplication matrices (vgf2p8affineqb)
 //   - GF(2^16) cached multiplicative log/exp tables (size 65536 / 131072)
 
-// Strict baseline-ISA guard (x86-scoped; ARM64 baseline is enforced via -march=armv8-a / /arch:armv8.0).
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-# if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) ||       \
-     defined(__POPCNT__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(__AES__) ||   \
-     defined(__VAES__) || defined(__SHA__) || defined(__BMI__) || defined(__BMI2__) ||              \
-     defined(__LZCNT__) || defined(__MOVBE__) || defined(__ADX__) || defined(__RDRND__) ||          \
-     defined(__RDSEED__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||            \
-     defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__) || defined(__AVX512VL__) ||     \
-     defined(__AVX512BW__) || defined(__AVX512DQ__)
-#  error "src/internal/core/tower_tables.cpp must be compiled at strict baseline ISA"
-# endif
+// Strict baseline-ISA guard (x86-scoped, excluding ARM64EC which defines _M_X64; the ARM64
+// baseline is enforced via -march=armv8-a / /arch:armv8.0). Kept in sync with the codec TUs.
+#if !defined(_M_ARM64EC) && \
+    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
+    defined(__SSE4A__) || defined(__3dNOW__) || defined(__3dNOW_A__) || defined(__POPCNT__) || \
+    defined(__ABM__) || defined(__CRC32__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || \
+    defined(__AES__) || defined(__VAES__) || defined(__SHA__) || defined(__SHA512__) || \
+    defined(__SM3__) || defined(__SM4__) || defined(__BMI__) || defined(__BMI2__) || \
+    defined(__LZCNT__) || defined(__TBM__) || defined(__LWP__) || defined(__MOVBE__) || \
+    defined(__ADX__) || defined(__RDRND__) || defined(__RDSEED__) || defined(__RDPRU__) || \
+    defined(__INVPCID__) || defined(__RTM__) || defined(__HLE__) || defined(__CLFLUSHOPT__) || \
+    defined(__CLWB__) || defined(__CLZERO__) || defined(__CLDEMOTE__) || defined(__FSGSBASE__) || \
+    defined(__XSAVE__) || defined(__XSAVEOPT__) || defined(__XSAVEC__) || defined(__XSAVES__) || \
+    defined(__MOVDIRI__) || defined(__MOVDIR64B__) || defined(__MWAITX__) || defined(__PKU__) || \
+    defined(__PRFCHW__) || defined(__PREFETCHWT1__) || defined(__PCONFIG__) || defined(__SGX__) || \
+    defined(__RDPID__) || defined(__WBNOINVD__) || defined(__WAITPKG__) || \
+    defined(__SERIALIZE__) || defined(__TSXLDTRK__) || defined(__UINTR__) || \
+    defined(__HRESET__) || defined(__CMPCCXADD__) || defined(__PREFETCHI__) || \
+    defined(__PTWRITE__) || defined(__ENQCMD__) || defined(__USERMSR__) || defined(__MOVRS__) || \
+    defined(__KL__) || defined(__WIDEKL__) || defined(__AMX_TILE__) || defined(__AMX_AVX512__) || \
+    defined(__AMX_FP8__) || defined(__AMX_MOVRS__) || defined(__AMX_TF32__) || \
+    defined(__AMX_TRANSPOSE__) || defined(__EGPR__) || defined(__PUSH2POP2__) || \
+    defined(__PPX__) || defined(__NDD__) || defined(__CCMP__) || defined(__NF__) || \
+    defined(__ZU__) || defined(__CF__) || defined(__APX_F__) || defined(__FMA__) || defined(__FMA4__) || defined(__XOP__) || \
+    defined(__F16C__) || defined(__AVX__) || defined(__AVX2__) || defined(__AVXVNNI__) || \
+    defined(__AVXIFMA__) || defined(__AVXVNNIINT8__) || defined(__AVXVNNIINT16__) || \
+    defined(__AVXNECONVERT__) || defined(__RAOINT__) || defined(__GFNI__) || \
+    defined(__AVX512F__) || defined(__AVX512VL__) || defined(__AVX512BW__) || \
+    defined(__AVX512DQ__) || defined(__AVX512CD__) || defined(__AVX512ER__) || \
+    defined(__AVX512PF__) || defined(__AVX5124FMAPS__) || defined(__AVX5124VNNIW__) || \
+    defined(__AVX512IFMA__) || defined(__AVX512VBMI__) || defined(__AVX512VBMI2__) || \
+    defined(__AVX512VNNI__) || defined(__AVX512BITALG__) || defined(__AVX512VPOPCNTDQ__) || \
+    defined(__AVX512BF16__) || defined(__AVX512FP16__) || defined(__AVX512VP2INTERSECT__) || \
+    defined(__AVX10_1__) || defined(__AVX10_1_512__) || defined(__AVX10_2__) || \
+    defined(__AVX10_2_512__)
+# error "src/internal/core/tower_tables.cpp must be compiled at strict baseline ISA"
+#endif
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__LAHF_SAHF__)
+# error "src/internal/core/tower_tables.cpp must be compiled at baseline x86-64 without LAHF/SAHF extension"
+#endif
 #endif
 
 #include "cheetah_rateless/tower.hpp"
@@ -33,13 +63,25 @@
 #  define NOMINMAX
 # endif
 # include <windows.h>
-#elif defined(__unix__) || defined(__APPLE__) || defined(__Fuchsia__) || \
-    (defined(__has_include) && __has_include(<sched.h>) && __has_include(<time.h>))
-// POSIX-style sched_yield()/nanosleep() selected by availability (covers Fuchsia and other
-// non-__unix__ POSIX-like targets) so the final wait tier blocks instead of spinning.
-# include <sched.h>
-# include <time.h>
-# define CHEETAH_CACHE_WAIT_POSIX 1
+#else
+// POSIX primitives probed independently by availability (covers Fuchsia and other non-__unix__
+// POSIX-like targets): nanosleep() is base POSIX.1-2001; sched_yield() is base POSIX.1-2008 or
+// the Process Scheduling option. The final tier blocks whenever nanosleep() exists.
+# if defined(__has_include)
+#  if __has_include(<unistd.h>)
+#   include <unistd.h>
+#  endif
+# elif defined(__unix__) || defined(__APPLE__)
+#  include <unistd.h>
+# endif
+# if defined(_POSIX_VERSION)
+#  include <time.h>
+#  define CHEETAH_CACHE_WAIT_HAS_NANOSLEEP 1
+#  if (_POSIX_VERSION >= 200809L) || (defined(_POSIX_PRIORITY_SCHEDULING) && (_POSIX_PRIORITY_SCHEDULING > 0))
+#   include <sched.h>
+#   define CHEETAH_CACHE_WAIT_HAS_SCHED_YIELD 1
+#  endif
+# endif
 #endif
 
 namespace cheetah {
@@ -60,15 +102,20 @@ inline void cache_wait_cpu_relax() noexcept {
 inline void cache_wait_os_yield() noexcept {
 #if defined(_WIN32)
     (void)SwitchToThread();
-#elif defined(CHEETAH_CACHE_WAIT_POSIX)
+#elif defined(CHEETAH_CACHE_WAIT_HAS_SCHED_YIELD)
     (void)sched_yield();
+#elif defined(CHEETAH_CACHE_WAIT_HAS_NANOSLEEP)
+    const struct timespec ts{0, 1000L};  // 1 us: surrender the CPU without sched_yield()
+    (void)nanosleep(&ts, nullptr);
+#else
+    cache_wait_cpu_relax();
 #endif
 }
 
 inline void cache_wait_os_sleep() noexcept {
 #if defined(_WIN32)
     Sleep(1u);
-#elif defined(CHEETAH_CACHE_WAIT_POSIX)
+#elif defined(CHEETAH_CACHE_WAIT_HAS_NANOSLEEP)
     const struct timespec ts{0, 100000L};  // 100 us; EINTR simply re-checks the state
     (void)nanosleep(&ts, nullptr);
 #else

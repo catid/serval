@@ -1319,6 +1319,9 @@ void test_dispatch_workspace_and_thread_pool() {
         static_assert(!kCanAllocUninit<NonTrivialDefault>);
         static_assert(!kCanAllocUninit<NonZeroInitPod>);
         static_assert(!kCanAllocUninit<const uint32_t>);  // cannot default-initialize const scalars
+        struct EmptyTag {};
+        static_assert(kCanAllocUninit<EmptyTag>);
+        static_assert(!kCanAllocUninit<const EmptyTag>);  // const element arrays are never writable
         init_ws.reset();
         TrivialPod* raw_arr = init_ws.alloc_uninit<TrivialPod>(8u);
         REQUIRE(raw_arr != nullptr);

@@ -305,7 +305,9 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             list(APPEND CHEETAH_RATELESS_AVX512_GFNI_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
         endif()
         if(MSVC)
-            # clang-cl: forward every GNU-style option through /clang: (no /arch at all).
+            # clang-cl: forward every GNU-style option through /clang: (no /arch at all). Tuning is
+            # skipped for clang-cl (no -mtune probe), so drop the baseline's -mtune=generic too.
+            list(REMOVE_ITEM CHEETAH_RATELESS_BASELINE_FLAGS "-mtune=generic")
             foreach(_cr_isa BASELINE SSSE3 AVX128 AVX2 AVX2_GFNI AVX512 AVX512_GFNI)
                 set(_cr_wrapped "")
                 foreach(_cr_f IN LISTS CHEETAH_RATELESS_${_cr_isa}_FLAGS)
@@ -321,9 +323,20 @@ elseif(CHEETAH_RATELESS_ARCH_ARM64)
     if(MSVC)
         # MSVC combines /feature:<ext> with /arch:armv8.0, so an inherited /feature switch would
         # silently re-enable extensions (e.g. LSE atomics) in baseline TUs: reject it outright.
-        foreach(_cr_flags_var CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE
-                              CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_MINSIZEREL)
-            if("${${_cr_flags_var}}" MATCHES "[-/]feature:")
+        # Check base flags plus every configuration in use (standard, CMAKE_CONFIGURATION_TYPES,
+        # and CMAKE_BUILD_TYPE, e.g. a custom PROFILE config), matching at option start only.
+        set(_cr_cfgs DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+        foreach(_cr_cfg IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+            string(TOUPPER "${_cr_cfg}" _cr_cfg_uc)
+            list(APPEND _cr_cfgs "${_cr_cfg_uc}")
+        endforeach()
+        list(REMOVE_DUPLICATES _cr_cfgs)
+        set(_cr_flags_vars CMAKE_CXX_FLAGS)
+        foreach(_cr_cfg_uc IN LISTS _cr_cfgs)
+            list(APPEND _cr_flags_vars "CMAKE_CXX_FLAGS_${_cr_cfg_uc}")
+        endforeach()
+        foreach(_cr_flags_var IN LISTS _cr_flags_vars)
+            if(" ${${_cr_flags_var}}" MATCHES " [-/]feature:")
                 message(FATAL_ERROR "${_cr_flags_var} contains an ARM64 /feature: switch, which conflicts "
                                     "with the strict ARMv8.0 baseline of cheetah-rateless baseline TUs")
             endif()

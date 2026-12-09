@@ -176,6 +176,14 @@ struct SubproductTree {
                                                      uint32_t num_roots,
                                                      size_t poly_len) noexcept;
 
+// Workspace bound for one-shot `eval_multipoint_gf*` (tree construction included). Returns 0
+// whenever the one-shot entry point evaluates on the stack only: num_evals <= 24, effective
+// poly_len <= 24, or GF(2^8) (256-point stack FFT); otherwise equals
+// `multipoint_eval_workspace_bytes(tier, num_evals, poly_len)`.
+[[nodiscard]] size_t multipoint_eval_one_shot_workspace_bytes(Tier tier,
+                                                              uint32_t num_evals,
+                                                              size_t poly_len) noexcept;
+
 // Build binary subproduct tree for monic P(x) = prod_{i=0}^{num_roots-1} (x ^ root_elems[i]).
 // The returned `out_tree` points into `ws` (stays valid until `ws` is rewound).
 bool build_subproduct_tree_gf8(const uint8_t* root_elems,
@@ -207,7 +215,7 @@ bool build_subproduct_tree_coords_gf32(const uint32_t* coords,
 
 // O(k log^2 k) multipoint evaluation of `poly[0..poly_len-1]` at all `tree.num_roots` points
 // when the effective input length L (poly_len capped at |GF(2^b)|, trailing zeros trimmed) is
-// O(k). Longer inputs first reduce modulo the degree-k root polynomial; products whose transform
+// O(k), plus an O(min(poly_len, |GF(2^b)|)) trailing-zero trimming scan (paid even when L == 1). Longer inputs first reduce modulo the degree-k root polynomial; products whose transform
 // exceeds the field FFT limit F (256 / 65536 / 2^24 for GF8 / GF16 / GF32) are block-split into
 // size-F convolutions visiting up to O((L / F)^2) block pairs, each costing O(F log F).
 // `out_vals` may alias or overlap `poly` (any offset). It must not overlap the tree's backing
@@ -233,7 +241,7 @@ bool eval_multipoint_with_tree_gf32(const uint32_t* poly,
 // One-shot multipoint evaluation of `poly[0..poly_len-1]` at `eval_elems[0..num_evals-1]`.
 // `out_vals` may alias or overlap `poly` and/or `eval_elems` at any offset (points are copied
 // into the workspace-backed tree before any output write on the general path).
-// Size `ws` with `multipoint_eval_workspace_bytes(tier, num_evals, poly_len)`.
+// Size `ws` with `multipoint_eval_one_shot_workspace_bytes(tier, num_evals, poly_len)`.
 bool eval_multipoint_gf8(const uint8_t* poly,
                          size_t poly_len,
                          const uint8_t* eval_elems,
@@ -646,6 +654,7 @@ bool compute_cauchy_burst_weights_gf32(const uint32_t* y_erased,
                                        CauchyBurstWeights<uint32_t>& out,
                                        Workspace& ws) noexcept;
 
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
 namespace detail {
 
 // Internal test hook exercising the exact Bostan-Lecerf-Schost fallback (root reciprocal,
@@ -659,5 +668,6 @@ bool test_eval_multipoint_bostan_limit_gf32(const uint32_t* poly,
                                             size_t fft_limit) noexcept;
 
 }  // namespace detail
+#endif
 
 }  // namespace cheetah::poly

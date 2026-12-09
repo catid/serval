@@ -1919,6 +1919,7 @@ void test_wave2_multipoint_and_1b() {
     //     (iii) multipoint_eval_workspace_bytes for long poly_len (n=64, poly_len=16384)
     //     (iv)  Overlap-safe eval_multipoint* & eval_multipoint_with_tree* (out==poly, out==roots, shifted)
     {
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
         // (i) + (ii): GF32 n = 128 block-split Bostan-LS with fft_limit = 64 (B = 32)
         constexpr uint32_t kN128 = 128u;
         std::vector<uint32_t> r128(kN128);
@@ -1956,6 +1957,7 @@ void test_wave2_multipoint_and_1b() {
             tree128.node_begin[rc] = orig_mid;
         }
 
+#endif
         // GF8 poly_mul_novel_gf8 above 256 (len_a=200, len_b=200 -> out_len=399, block-split size-256 FFT)
         {
             std::vector<uint8_t> a(200u), b(200u), c(399u);
@@ -1990,7 +1992,16 @@ void test_wave2_multipoint_and_1b() {
             std::vector<uint32_t> long_p(kLongLen);
             for (uint32_t& v : long_p) v = rng.next_u32();
             long_p[kLongLen - 1u] = 0x13579BDFu;
-            const size_t est = multipoint_eval_workspace_bytes(Tier::Tier32, kN64, kLongLen);
+            // One-shot sizing: stack-only paths need 0 bytes; general paths match the tree estimate.
+            REQUIRE(multipoint_eval_one_shot_workspace_bytes(Tier::Tier32, 1u << 24, 17u) == 0u);
+            REQUIRE(multipoint_eval_one_shot_workspace_bytes(Tier::Tier32, 24u, 1u << 20) == 0u);
+            REQUIRE(multipoint_eval_one_shot_workspace_bytes(Tier::Tier8, 200u, 200u) == 0u);
+            REQUIRE(multipoint_eval_one_shot_workspace_bytes(Tier::Tier16, 4096u, 40u) ==
+                    multipoint_eval_workspace_bytes(Tier::Tier16, 4096u, 40u));
+            REQUIRE(multipoint_eval_one_shot_workspace_bytes(Tier::Tier32, kN64, kLongLen) ==
+                    multipoint_eval_workspace_bytes(Tier::Tier32, kN64, kLongLen));
+            REQUIRE(multipoint_eval_workspace_bytes(Tier::Tier32, 16u, 1u << 20) == 0u);
+            const size_t est = multipoint_eval_one_shot_workspace_bytes(Tier::Tier32, kN64, kLongLen);
             REQUIRE(est > subproduct_tree_workspace_bytes(Tier::Tier32, kN64));
             std::vector<uint8_t> ext_mem(est + 64u, 0u);
             Workspace exact_ws = Workspace::from_external(ext_mem.data(), ext_mem.size());

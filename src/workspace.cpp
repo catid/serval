@@ -4,17 +4,47 @@
 // 64-byte aligned reusable bump-arena Workspace implementation.
 // Compiled at strict baseline ISA with -fno-exceptions -fno-rtti.
 
-// Strict baseline-ISA guard (x86-scoped; ARM64 baseline is enforced via -march=armv8-a / /arch:armv8.0).
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-# if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) ||       \
-     defined(__POPCNT__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(__AES__) ||   \
-     defined(__VAES__) || defined(__SHA__) || defined(__BMI__) || defined(__BMI2__) ||              \
-     defined(__LZCNT__) || defined(__MOVBE__) || defined(__ADX__) || defined(__RDRND__) ||          \
-     defined(__RDSEED__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||            \
-     defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__) || defined(__AVX512VL__) ||     \
-     defined(__AVX512BW__) || defined(__AVX512DQ__)
-#  error "src/workspace.cpp must be compiled at strict baseline ISA"
-# endif
+// Strict baseline-ISA guard (x86-scoped, excluding ARM64EC which defines _M_X64; the ARM64
+// baseline is enforced via -march=armv8-a / /arch:armv8.0). Kept in sync with the codec TUs.
+#if !defined(_M_ARM64EC) && \
+    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
+    defined(__SSE4A__) || defined(__3dNOW__) || defined(__3dNOW_A__) || defined(__POPCNT__) || \
+    defined(__ABM__) || defined(__CRC32__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || \
+    defined(__AES__) || defined(__VAES__) || defined(__SHA__) || defined(__SHA512__) || \
+    defined(__SM3__) || defined(__SM4__) || defined(__BMI__) || defined(__BMI2__) || \
+    defined(__LZCNT__) || defined(__TBM__) || defined(__LWP__) || defined(__MOVBE__) || \
+    defined(__ADX__) || defined(__RDRND__) || defined(__RDSEED__) || defined(__RDPRU__) || \
+    defined(__INVPCID__) || defined(__RTM__) || defined(__HLE__) || defined(__CLFLUSHOPT__) || \
+    defined(__CLWB__) || defined(__CLZERO__) || defined(__CLDEMOTE__) || defined(__FSGSBASE__) || \
+    defined(__XSAVE__) || defined(__XSAVEOPT__) || defined(__XSAVEC__) || defined(__XSAVES__) || \
+    defined(__MOVDIRI__) || defined(__MOVDIR64B__) || defined(__MWAITX__) || defined(__PKU__) || \
+    defined(__PRFCHW__) || defined(__PREFETCHWT1__) || defined(__PCONFIG__) || defined(__SGX__) || \
+    defined(__RDPID__) || defined(__WBNOINVD__) || defined(__WAITPKG__) || \
+    defined(__SERIALIZE__) || defined(__TSXLDTRK__) || defined(__UINTR__) || \
+    defined(__HRESET__) || defined(__CMPCCXADD__) || defined(__PREFETCHI__) || \
+    defined(__PTWRITE__) || defined(__ENQCMD__) || defined(__USERMSR__) || defined(__MOVRS__) || \
+    defined(__KL__) || defined(__WIDEKL__) || defined(__AMX_TILE__) || defined(__AMX_AVX512__) || \
+    defined(__AMX_FP8__) || defined(__AMX_MOVRS__) || defined(__AMX_TF32__) || \
+    defined(__AMX_TRANSPOSE__) || defined(__EGPR__) || defined(__PUSH2POP2__) || \
+    defined(__PPX__) || defined(__NDD__) || defined(__CCMP__) || defined(__NF__) || \
+    defined(__ZU__) || defined(__CF__) || defined(__APX_F__) || defined(__FMA__) || defined(__FMA4__) || defined(__XOP__) || \
+    defined(__F16C__) || defined(__AVX__) || defined(__AVX2__) || defined(__AVXVNNI__) || \
+    defined(__AVXIFMA__) || defined(__AVXVNNIINT8__) || defined(__AVXVNNIINT16__) || \
+    defined(__AVXNECONVERT__) || defined(__RAOINT__) || defined(__GFNI__) || \
+    defined(__AVX512F__) || defined(__AVX512VL__) || defined(__AVX512BW__) || \
+    defined(__AVX512DQ__) || defined(__AVX512CD__) || defined(__AVX512ER__) || \
+    defined(__AVX512PF__) || defined(__AVX5124FMAPS__) || defined(__AVX5124VNNIW__) || \
+    defined(__AVX512IFMA__) || defined(__AVX512VBMI__) || defined(__AVX512VBMI2__) || \
+    defined(__AVX512VNNI__) || defined(__AVX512BITALG__) || defined(__AVX512VPOPCNTDQ__) || \
+    defined(__AVX512BF16__) || defined(__AVX512FP16__) || defined(__AVX512VP2INTERSECT__) || \
+    defined(__AVX10_1__) || defined(__AVX10_1_512__) || defined(__AVX10_2__) || \
+    defined(__AVX10_2_512__)
+# error "src/workspace.cpp must be compiled at strict baseline ISA"
+#endif
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__LAHF_SAHF__)
+# error "src/workspace.cpp must be compiled at baseline x86-64 without LAHF/SAHF extension"
+#endif
 #endif
 
 #include "cheetah_rateless/workspace.hpp"
@@ -45,17 +75,15 @@ std::atomic<AdviseHook> g_advise_hook{nullptr};
     const AllocFailHook fail = g_alloc_fail_hook.load(std::memory_order_relaxed);
     return fail != nullptr && fail(bytes, alignment);
 }
-#else
-[[nodiscard]] constexpr bool hook_forces_failure(size_t, size_t) noexcept {
-    return false;
-}
 #endif
 
 #if !defined(_WIN32)
 [[nodiscard]] void* try_posix_memalign(size_t alignment, size_t bytes) noexcept {
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
     if (hook_forces_failure(bytes, alignment)) {
         return nullptr;
     }
+#endif
     void* ptr = nullptr;
     if (posix_memalign(&ptr, alignment, bytes) != 0) {
         return nullptr;
@@ -108,9 +136,11 @@ void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
     const size_t rounded = (bytes + (alignment - 1u)) & ~(alignment - 1u);
 
 #if defined(_WIN32)
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
     if (hook_forces_failure(rounded, alignment)) {
         return nullptr;
     }
+#endif
     return _aligned_malloc(rounded, alignment);
 #elif defined(__linux__) && defined(MADV_HUGEPAGE)
     constexpr size_t kHugePageBytes = size_t{2u} << 20u;

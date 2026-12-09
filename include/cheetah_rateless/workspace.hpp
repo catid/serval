@@ -169,8 +169,8 @@ public:
     // default-initializing placement new). Caller must initialize elements before reading.
     // Constrained (not static_assert) so `requires` expressions can detect rejected types.
     template <typename T>
-        requires(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T> &&
-                 requires(void* raw, size_t n) { ::new (raw) T[n]; })
+        requires(!std::is_const_v<T> && std::is_trivially_default_constructible_v<T> &&
+                 std::is_trivially_destructible_v<T> && requires(void* raw, size_t n) { ::new (raw) T[n]; })
     [[nodiscard]] T* alloc_uninit(size_t count,
                                   size_t alignment = (alignof(T) > kWorkspaceAlignment ? alignof(T) : kWorkspaceAlignment)) noexcept {
         if (count == 0u || (alignment != 0u && (alignment & (alignment - 1u)) != 0u)) {
