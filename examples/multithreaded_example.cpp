@@ -4,7 +4,7 @@
 // Multi-Threaded Example: Scaling Mode 1 Fountain Encode/Emit/Decode across
 // 1..64 cores using cheetah::ThreadPool with physical-core CPU affinity pinning.
 
-#include "cheetah_rateless.hpp"
+#include <serval.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -14,7 +14,7 @@
 #include <vector>
 
 int main() {
-    using namespace cheetah;
+    using namespace serval;
 
     const uint32_t K = 4096u;          // Source packets (T = 4096, Tier 2 GF(2^16))
     const uint32_t e0 = 2048u;         // 50% systematic loss recovered from 2048 repairs

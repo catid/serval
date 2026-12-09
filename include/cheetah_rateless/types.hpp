@@ -378,4 +378,5 @@ struct ParallelForFn {
 
 }  // namespace cheetah
 
-namespace cheetah_rateless = cheetah;
+namespace cheetah_rateless = ::cheetah;
+namespace serval = ::cheetah;

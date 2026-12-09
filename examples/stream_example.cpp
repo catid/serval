@@ -8,7 +8,7 @@
 //     3. Pull-based FIFO recovery (`pop_recovered`) & contiguous burst recovery
 //     4. Receiver ACK window advancement (`advance_window`) and bit-exact verification
 
-#include "cheetah_rateless.hpp"
+#include <serval.hpp>
 
 #include <cstdio>
 #include <cstring>
@@ -46,7 +46,7 @@ void on_packet_recovered(void* ctx,
 }  // namespace
 
 int main() {
-    using namespace cheetah;
+    using namespace serval;
 
     StreamConfig cfg{};
     cfg.window_size = 256u;

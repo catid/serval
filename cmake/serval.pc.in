@@ -1,0 +1,12 @@
+prefix=@CHEETAH_RATELESS_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@CHEETAH_RATELESS_PC_LIBDIR@
+includedir=@CHEETAH_RATELESS_PC_INCLUDEDIR@
+
+Name: serval
+Description: Serval (cheetah-rateless): Horizon-Free Artin-Schreier Tower-LCH Rateless Fountain and Sliding-Window Erasure Coding
+Version: @PROJECT_VERSION@
+URL: https://github.com/catid/serval
+Libs: -L${libdir} -lcheetah_rateless
+Libs.private: @CHEETAH_RATELESS_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

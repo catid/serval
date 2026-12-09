@@ -8,14 +8,14 @@
 //     3. Odd payload length S = 1409 bytes wire framing
 //     4. Exact-MDS 0.000% overhead horizon-free decoding from mixed Tier 1/2/3 repairs
 
-#include "cheetah_rateless.hpp"
+#include <serval.hpp>
 
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
 int main() {
-    using namespace cheetah;
+    using namespace serval;
 
     const uint32_t K = 100u;         // Non-power-of-two source block (T = 128)
     const size_t S = 1409u;          // Arbitrary odd payload size in bytes

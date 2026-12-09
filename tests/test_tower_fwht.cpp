@@ -10,8 +10,24 @@
 //      locator L(omega_m) and L'(omega_l), including coset-shifted evaluation)
 //   5. CPUID dispatch override, 64B aligned Workspace arena, and 64-core ThreadPool.
 
-// Compile-test modular umbrella header forwarding (include/cheetah_rateless/cheetah_rateless.hpp -> ../cheetah_rateless.hpp).
+// Compile-test BOTH umbrella header spellings:
+//   - include/cheetah_rateless/cheetah_rateless.hpp -> ../cheetah_rateless.hpp
+//   - include/serval/serval.hpp                     -> ../serval.hpp -> serval/*.hpp
 #include "cheetah_rateless/cheetah_rateless.hpp"
+#include "serval/serval.hpp"
+
+#include <type_traits>
+
+static_assert(std::is_same_v<serval::IsaLevel, cheetah::IsaLevel>);
+static_assert(std::is_same_v<serval::IsaLevel, cheetah_rateless::IsaLevel>);
+static_assert(std::is_same_v<serval::Tier, cheetah::Tier>);
+static_assert(std::is_same_v<serval::Status, cheetah::Status>);
+static_assert(std::is_same_v<serval::Workspace, cheetah::Workspace>);
+static_assert(std::is_same_v<serval::ThreadPool, cheetah::ThreadPool>);
+static_assert(std::is_same_v<serval::FountainEncoder, cheetah::FountainEncoder>);
+static_assert(std::is_same_v<serval::FountainDecoder, cheetah::FountainDecoder>);
+static_assert(std::is_same_v<serval::StreamEncoder, cheetah::StreamEncoder>);
+static_assert(std::is_same_v<serval::StreamDecoder, cheetah::StreamDecoder>);
 
 #include <algorithm>
 #include <array>
@@ -977,6 +993,11 @@ void test_dispatch_workspace_and_thread_pool() {
             REQUIRE(g_free_fn_acc.load(std::memory_order_relaxed) == (200ull * 201ull / 2ull));
         }
     }
+
+    // Verify serval:: and cheetah_rateless:: aliases agree at runtime
+    REQUIRE(serval::active_isa() == cheetah::active_isa());
+    REQUIRE(cheetah_rateless::active_isa() == cheetah::active_isa());
+    REQUIRE(serval::alias_free_row_stride(16384u) == 16448u);
 
     std::printf("[PASS] CPUID dispatch override (host=%s), Workspace arena (0 hot allocs), ThreadPool (1..64T)\n",
                 isa_level_name(host_isa));

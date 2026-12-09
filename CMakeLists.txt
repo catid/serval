@@ -14,6 +14,7 @@ include(CTest)
 option(CHEETAH_RATELESS_BUILD_TESTS "Build cheetah-rateless unit and verification tests" ON)
 option(CHEETAH_RATELESS_BUILD_BENCHMARKS "Build cheetah-rateless benchmarks" ON)
 option(CHEETAH_RATELESS_BUILD_EXAMPLES "Build cheetah-rateless usage examples" ON)
+option(SERVAL_BUILD_COMPETITORS "Build isolated competitor benchmark harness" OFF)
 option(CHEETAH_RATELESS_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_RATELESS_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 
@@ -150,10 +151,14 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
 endif()
 
 # ----------------------------------------------------------------------------
-# Core Library Target: cheetah_rateless
+# Core Library Target: cheetah_rateless (exported as serval::serval & cheetah_rateless::cheetah_rateless)
 # ----------------------------------------------------------------------------
 add_library(cheetah_rateless STATIC)
 add_library(cheetah_rateless::cheetah_rateless ALIAS cheetah_rateless)
+
+add_library(serval INTERFACE)
+add_library(serval::serval ALIAS serval)
+target_link_libraries(serval INTERFACE cheetah_rateless)
 
 target_compile_features(cheetah_rateless PUBLIC cxx_std_20)
 set_target_properties(cheetah_rateless PROPERTIES
@@ -265,7 +270,7 @@ function(cheetah_rateless_add_bench target_name)
         ${CHEETAH_RATELESS_COMMON_FLAGS}
         ${CHEETAH_RATELESS_BASELINE_FLAGS}
     )
-    target_link_libraries(${target_name} PRIVATE cheetah_rateless)
+    target_link_libraries(${target_name} PRIVATE serval::serval)
 endfunction()
 
 function(cheetah_rateless_add_example target_name)
@@ -282,7 +287,7 @@ function(cheetah_rateless_add_example target_name)
         ${CHEETAH_RATELESS_COMMON_FLAGS}
         ${CHEETAH_RATELESS_BASELINE_FLAGS}
     )
-    target_link_libraries(${target_name} PRIVATE cheetah_rateless)
+    target_link_libraries(${target_name} PRIVATE serval::serval)
 endfunction()
 
 # ----------------------------------------------------------------------------
@@ -334,6 +339,14 @@ if(CHEETAH_RATELESS_BUILD_EXAMPLES)
 endif()
 
 # ----------------------------------------------------------------------------
+# Optional Isolated Competitor Benchmark Harness (-DSERVAL_BUILD_COMPETITORS=ON)
+# ----------------------------------------------------------------------------
+if(SERVAL_BUILD_COMPETITORS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/competitors/CMakeLists.txt")
+    enable_language(C)
+    add_subdirectory(bench/competitors)
+endif()
+
+# ----------------------------------------------------------------------------
 # Install / Export / pkg-config (mirroring cheetah/CMakeLists.txt)
 # ----------------------------------------------------------------------------
 if(CHEETAH_RATELESS_INSTALL)
@@ -343,8 +356,15 @@ if(CHEETAH_RATELESS_INSTALL)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
+    install(TARGETS serval cheetah_rateless
+        EXPORT servalTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
     install(FILES
         include/cheetah_rateless.hpp
+        include/serval.hpp
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
     install(FILES
@@ -353,6 +373,7 @@ if(CHEETAH_RATELESS_INSTALL)
     )
     install(DIRECTORY
         include/cheetah_rateless
+        include/serval
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
         FILES_MATCHING PATTERN "*.hpp"
     )
@@ -360,6 +381,11 @@ if(CHEETAH_RATELESS_INSTALL)
         FILE cheetah_ratelessTargets.cmake
         NAMESPACE cheetah_rateless::
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah_rateless
+    )
+    install(EXPORT servalTargets
+        FILE servalTargets.cmake
+        NAMESPACE serval::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/serval
     )
     configure_package_config_file(
         cmake/cheetah_ratelessConfig.cmake.in
@@ -375,6 +401,21 @@ if(CHEETAH_RATELESS_INSTALL)
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfig.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfigVersion.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah_rateless
+    )
+    configure_package_config_file(
+        cmake/servalConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/servalConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/serval
+    )
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/servalConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/servalConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/servalConfigVersion.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/serval
     )
 
     if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
@@ -430,8 +471,14 @@ if(CHEETAH_RATELESS_INSTALL)
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah_rateless.pc
         @ONLY
     )
+    configure_file(
+        cmake/serval.pc.in
+        ${CMAKE_CURRENT_BINARY_DIR}/serval.pc
+        @ONLY
+    )
     install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah_rateless.pc
+        ${CMAKE_CURRENT_BINARY_DIR}/serval.pc
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
     )
 endif()
