@@ -32,6 +32,12 @@
 #include <cstring>
 #include <vector>
 
+namespace serval::detail {
+void fountain_diag_set_enabled(bool enabled) noexcept;
+void fountain_diag_reset() noexcept;
+uint64_t fountain_diag_get(uint32_t id) noexcept;
+}  // namespace serval::detail
+
 namespace {
 
 std::atomic<uint64_t> g_checks{0u};
@@ -1734,6 +1740,571 @@ void test_theorem_1_2_swap_ratio_vs_lagrange_vandermonde() {
             verify_diode_case(1000u, 1409u, {}, reps, mt_cfg,
                               FountainDecodeRegime::RegimeB_Dense,
                               {}, pool.parallel_for_fn(), 0xD10DE1402ull);
+        }
+    }
+
+    // 7. Straddling Decode Upgrade B Verification (runs across ALL 7 supported host ISAs!):
+    //    - T1->T2 (255->256 & Clip-3 mixed Tier-8/16), T2 32K straddle (K=256 & K=1024), T2->T3
+    //      65536 straddle (ep=0 tie-break & ep=1 anchor + ep=0 tail), Mid-Ep 32K @ 4B, 2-Ep 0xFFFF0000
+    //    - Compact B + C1 Direct-Wire Cauchy Fusion across ALL 3 tiers (Tier8, Tier16 Dual-Group,
+    //      Tier32 Dual-Group + Anchor-Epoch) with k_s in {1, 3, 5, 16} (explicitly asserting
+    //      last_stats().sparse_repair_count!), mixed Tier-8/16/32 wire packets, odd S in {1, 13, 1409},
+    //      BOTH full FFT and fft_targets_gf32 with multi-tile width change (S=2053 -> tiles 512, 2/64!)
+    //    - Occupancy-gated anchor selection regression (Astra SB-P1-2 singleton counterexample)
+    //    - 3-Epoch Chained Rebase (Compact Dual-Group, genuine 4T multi-slab dispatch_chunks=4,
+    //      Full-Stride fused dense_masks, AND >16-block 18-blk streaming 4-plane with 2 chained
+    //      rebases + minor tail) guaranteed to trigger >= 2 qualifying non-anchor rebases on ALL
+    //      7 ISAs including AVX2+GFNI & AVX-512+GFNI
+    //    - Tight-workspace verification: multi-slab 4T>1T min-1T budget AND observable Compact->
+    //      Full-Stride workspace fallback (kDiagRegbFullStride == 2, kDiagRegbCompact == 0)
+    //    - Asymmetric T_enc != T_dec (4T->1T, 1T->4T, 4T->4T) with dispatch_chunks > 1 on BOTH
+    //      Tier32 Clip-5 (k_s = 5) AND 3-Epoch Chained Rebase + C1!
+    {
+        constexpr uint32_t kDiagRegbCompact = 2u;
+        constexpr uint32_t kDiagRegbFullStride = 3u;
+        constexpr uint32_t kDiagRegbFftTargets = 0u;
+        static constexpr uint32_t kAnySparseCount = 0xFFFFFFFFu;
+
+        struct ScopedDiagReset {
+            ScopedDiagReset() noexcept {
+                serval::detail::fountain_diag_reset();
+                serval::detail::fountain_diag_set_enabled(true);
+            }
+            ~ScopedDiagReset() noexcept {
+                serval::detail::fountain_diag_set_enabled(false);
+            }
+        };
+
+        auto verify_straddle_case = [](uint32_t K,
+                                       size_t S,
+                                       const std::vector<uint32_t>& keep_sys,
+                                       const std::vector<uint32_t>& rep_coords,
+                                       const FountainConfig& dec_cfg,
+                                       FountainDecodeRegime exp_regime,
+                                       Tier exp_tier,
+                                       ParallelForFn enc_par,
+                                       ParallelForFn dec_par,
+                                       bool expect_compact,
+                                       bool expect_fft_targets,
+                                       uint64_t seed,
+                                       uint32_t exp_sparse = 0xFFFFFFFFu) {
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const uint32_t e0 = static_cast<uint32_t>(rep_coords.size());
+            REQUIRE(keep_sys.size() + rep_coords.size() == K);
+
+            Mode1Block blk;
+            blk.init(K, S, seed);
+
+            const uint32_t enc_threads = enc_par.enabled() ? enc_par.num_threads : 1u;
+            const uint32_t dec_threads = dec_par.enabled() ? dec_par.num_threads : 1u;
+
+            Workspace enc_ws(FountainEncoder::required_workspace_bytes(K, S));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, enc_ws) == Status::Ok);
+            REQUIRE(enc.encode_block(blk.ptrs.data(), enc_par) == Status::Ok);
+
+            std::vector<uint32_t> ridx(e0);
+            for (uint32_t i = 0u; i < e0; ++i) {
+                REQUIRE(rep_coords[i] >= T);
+                ridx[i] = rep_coords[i] - T;
+            }
+            const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+            std::vector<uint8_t> rep_buf(static_cast<size_t>(e0) * max_w, 0xCCu);
+            std::vector<uint8_t*> rptrs(e0);
+            for (uint32_t i = 0u; i < e0; ++i) {
+                rptrs[i] = rep_buf.data() + static_cast<size_t>(i) * max_w;
+            }
+            Workspace emit_ws(FountainEncoder::required_emit_set_scratch_bytes(K, S, e0, enc_threads));
+            REQUIRE(enc.emit_repair_set(ridx.data(), e0, rptrs.data(), emit_ws, enc_par) == Status::Ok);
+
+            std::vector<uint32_t> pids;
+            std::vector<const uint8_t*> pptrs;
+            std::vector<size_t> plens;
+            pids.reserve(K);
+            pptrs.reserve(K);
+            plens.reserve(K);
+            for (uint32_t m : keep_sys) {
+                pids.push_back(m);
+                pptrs.push_back(blk.ptrs[m]);
+                plens.push_back(S);
+            }
+            for (uint32_t i = 0u; i < e0; ++i) {
+                const uint32_t pid = FountainEncoder::repair_packet_id(K, ridx[i]);
+                pids.push_back(pid);
+                pptrs.push_back(rptrs[i]);
+                plens.push_back(FountainEncoder::packet_wire_bytes(S, K, pid));
+            }
+
+            ScopedDiagReset diag_guard;
+
+            // (i) One-shot borrowed decode_block()
+            {
+                std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0xA5u);
+                std::vector<uint8_t*> out_ptrs(K);
+                for (uint32_t i = 0u; i < K; ++i) {
+                    out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+                }
+                Workspace dec_ws(FountainDecoder::required_workspace_bytes(K, S, dec_cfg, dec_threads));
+                FountainDecoder dec;
+                REQUIRE(dec.decode_block(K, S, pids.data(), pptrs.data(), plens.data(), K,
+                                         out_ptrs.data(), dec_ws, dec_par, dec_cfg) == Status::Ok);
+                REQUIRE(dec.last_stats().active_tier == exp_tier);
+                REQUIRE(dec.last_stats().regime == exp_regime);
+                if (exp_sparse != kAnySparseCount) {
+                    REQUIRE(dec.last_stats().sparse_repair_count == exp_sparse);
+                }
+                for (uint32_t i = 0u; i < K; ++i) {
+                    REQUIRE(std::memcmp(out_ptrs[i], blk.ptrs[i], S) == 0);
+                }
+            }
+
+            // (ii) Staged add_packet() + decode()
+            {
+                std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x5Au);
+                std::vector<uint8_t*> out_ptrs(K);
+                for (uint32_t i = 0u; i < K; ++i) {
+                    out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+                }
+                Workspace dec_ws(FountainDecoder::required_workspace_bytes(K, S, dec_cfg, dec_threads));
+                FountainDecoder dec;
+                REQUIRE(dec.reset(K, S, dec_ws, dec_cfg) == Status::Ok);
+                for (uint32_t i = 0u; i < K; ++i) {
+                    REQUIRE(dec.add_packet(pids[i], pptrs[i], plens[i]) == Status::Ok);
+                }
+                REQUIRE(dec.can_decode());
+                REQUIRE(dec.decode(out_ptrs.data(), dec_par) == Status::Ok);
+                REQUIRE(dec.last_stats().active_tier == exp_tier);
+                REQUIRE(dec.last_stats().regime == exp_regime);
+                if (exp_sparse != kAnySparseCount) {
+                    REQUIRE(dec.last_stats().sparse_repair_count == exp_sparse);
+                }
+                for (uint32_t i = 0u; i < K; ++i) {
+                    REQUIRE(std::memcmp(out_ptrs[i], blk.ptrs[i], S) == 0);
+                }
+            }
+
+            if (expect_compact) {
+                REQUIRE(serval::detail::fountain_diag_get(kDiagRegbCompact) == 2u);
+                REQUIRE(serval::detail::fountain_diag_get(kDiagRegbFullStride) == 0u);
+            } else {
+                REQUIRE(serval::detail::fountain_diag_get(kDiagRegbFullStride) == 2u);
+                REQUIRE(serval::detail::fountain_diag_get(kDiagRegbCompact) == 0u);
+            }
+            if (expect_fft_targets) {
+                REQUIRE(serval::detail::fountain_diag_get(kDiagRegbFftTargets) == 2u);
+            }
+        };
+
+        ThreadPool spool(4u);
+
+        // 7a. T1->T2 Straddles (255->256 LJ 50% c=160 & c=251 with 3 mixed Tier-8/16 sparse packets!)
+        for (size_t S : {size_t{1u}, size_t{13u}, size_t{1409u}}) {
+            {
+                std::vector<uint32_t> reps(128u);
+                for (uint32_t i = 0u; i < 128u; ++i) reps[i] = 160u + i * 2u;
+                verify_straddle_case(128u, S, {}, reps, FountainConfig{},
+                                     FountainDecodeRegime::RegimeB_Dense, Tier::Tier16,
+                                     {}, {}, true, false, 0x57A10001ull ^ S, 0u);
+            }
+            {
+                // 3 sparse packets in blk 1 ([251, 253, 255] -> Tier-8 wire len S!), rest in blk 2..3 (Tier-16!)
+                std::vector<uint32_t> reps(128u);
+                for (uint32_t i = 0u; i < 128u; ++i) reps[i] = 251u + i * 2u;
+                verify_straddle_case(128u, S, {}, reps, FountainConfig{},
+                                     FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier16,
+                                     {}, {}, true, false, 0x57A10002ull ^ S, 3u);
+            }
+        }
+
+        // 7b. Tier2 32K Straddle (K = 256 small-domain AND K = 1024 large-domain!)
+        //     + T2->T3 65536 Straddle (ep=0 tie-break & ep=1 anchor + ep=0 tail)
+        {
+            // T2 32K straddle: K=256, 32600 + 2*i crosses 32,768 across 3 blocks
+            std::vector<uint32_t> reps256(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) reps256[i] = 32600u + i * 2u;
+            verify_straddle_case(256u, 1409u, {}, reps256, FountainConfig{},
+                                 FountainDecodeRegime::RegimeB_Dense, Tier::Tier16,
+                                 {}, {}, true, false, 0x57A20001ull, 0u);
+
+            // T2 32K straddle: K=1024, 31900 + 2*i (max coord 33946 < 65536 -> Tier16!)
+            // crosses 32,768 across 3 blocks exercising large-domain mask-cost partition!
+            std::vector<uint32_t> reps1024_32k(1024u);
+            for (uint32_t i = 0u; i < 1024u; ++i) reps1024_32k[i] = 31900u + i * 2u;
+            verify_straddle_case(1024u, 1409u, {}, reps1024_32k, FountainConfig{},
+                                 FountainDecodeRegime::RegimeB_Dense, Tier::Tier16,
+                                 {}, {}, true, false, 0x57A20010ull, 0u);
+
+            // T2->T3 65536 straddle (ep=0 tie-break: 1 blk in ep=0 + 1 blk in ep=1)
+            std::vector<uint32_t> reps_tie(256u);
+            for (uint32_t i = 0u; i < 128u; ++i) reps_tie[i] = 65280u + i * 2u;
+            for (uint32_t i = 0u; i < 128u; ++i) reps_tie[128u + i] = 65536u + i * 2u + 1u;
+            verify_straddle_case(256u, 1409u, {}, reps_tie, FountainConfig{},
+                                 FountainDecodeRegime::RegimeB_Dense, Tier::Tier32,
+                                 {}, {}, true, false, 0x57A20002ull, 0u);
+
+            // T2->T3 65536 straddle (K=1000: 1 blk in ep=0 + 2 blks in ep=1)
+            std::vector<uint32_t> reps_e1(1000u);
+            for (uint32_t i = 0u; i < 1000u; ++i) reps_e1[i] = 64800u + i * 2u;
+            verify_straddle_case(1000u, 1409u, {}, reps_e1, FountainConfig{},
+                                 FountainDecodeRegime::RegimeB_Dense, Tier::Tier32,
+                                 {}, {}, true, false, 0x57A20003ull, 0u);
+        }
+
+        // 7c. Mid-Ep 32K @ 4B (0xFFFF8000 straddle) & 2-Ep 0xFFFF0000 (3-blk)
+        //     + Occupancy-aware singleton anchor regression (Astra SB-P1-2!)
+        {
+            std::vector<uint32_t> reps_mid(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) reps_mid[i] = 0xFFFF7F00u + i * 2u;
+            verify_straddle_case(256u, 1409u, {}, reps_mid, FountainConfig{},
+                                 FountainDecodeRegime::RegimeB_Dense, Tier::Tier32,
+                                 {}, {}, true, false, 0x57A30001ull, 0u);
+
+            std::vector<uint32_t> reps_2ep(1000u);
+            for (uint32_t i = 0u; i < 1000u; ++i) reps_2ep[i] = 0xFFFEF900u + i * 2u;
+            verify_straddle_case(1000u, 1409u, {}, reps_2ep, FountainConfig{},
+                                 FountainDecodeRegime::RegimeB_Dense, Tier::Tier32,
+                                 {}, {}, true, false, 0x57A30002ull, 0u);
+
+            // Astra SB-P1-2 singleton counterexample: K=T=1024, 2 losses, 1022 survivors,
+            // 1 repair each in 0xFFFF0000 and 0xFFFF0400 (occupancy-gated anchor_ep == 0!).
+            std::vector<uint32_t> keep_s;
+            for (uint32_t i = 2u; i < 1024u; ++i) keep_s.push_back(i);
+            std::vector<uint32_t> reps_s = {0xFFFF0000u, 0xFFFF0400u};
+            FountainConfig scfg{};
+            scfg.direct_cauchy_max_erasures = 0u;
+            scfg.residual_fastpath_max_erasures = 0u;
+            scfg.dense_block_min_packets = 1u;
+            verify_straddle_case(1024u, 1409u, keep_s, reps_s, scfg,
+                                 FountainDecodeRegime::RegimeB_Dense, Tier::Tier32,
+                                 {}, {}, true, true, 0x57A30003ull, 0u);
+        }
+
+        // 7d. Compact B + C1 Direct-Wire Cauchy Fusion across ALL 3 tiers (k_s = 1, 3, 5, 16, mixed-tier odd S!)
+        {
+            // (i) Tier 8 Compact B + C1 (K = 60, T = 64, odd S in {1, 13}, k_s = 3)
+            for (size_t S : {size_t{1u}, size_t{13u}}) {
+                std::vector<uint32_t> keep, reps;
+                for (uint32_t i = 20u; i < 60u; ++i) keep.push_back(i);  // e0 = 20
+                for (uint32_t i = 0u; i < 17u; ++i) reps.push_back(128u + i * 3u);  // blk 2 dense
+                reps.push_back(65u);
+                reps.push_back(195u);
+                reps.push_back(250u);  // 3 sparse in blks 1 & 3
+                FountainConfig cfg{};
+                cfg.direct_cauchy_max_erasures = 8u;
+                cfg.residual_fastpath_max_erasures = 0u;
+                cfg.dense_block_min_packets = 8u;
+                verify_straddle_case(60u, S, keep, reps, cfg,
+                                     FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier8,
+                                     {}, {}, true, false, 0x57A40008ull ^ S, 3u);
+            }
+
+            // (ii) Tier 16 Dual-Group Compact B + C1 (K = 256, S = 1409 straddling L inside w_slab, k_s = 16)
+            {
+                std::vector<uint32_t> keep, reps;
+                for (uint32_t i = 116u; i < 256u; ++i) keep.push_back(i);  // e0 = 116
+                for (uint32_t i = 0u; i < 50u; ++i) reps.push_back(512u + i * 5u);
+                for (uint32_t i = 0u; i < 50u; ++i) reps.push_back(768u + i * 5u + 1u);
+                // 16 scattered sparse repairs across distinct blocks
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    reps.push_back((10u + j * 3u) * 256u + ((j * 13u) & 255u));
+                }
+                FountainConfig cfg{};
+                cfg.direct_cauchy_max_erasures = 0u;
+                cfg.residual_fastpath_max_erasures = 0u;
+                cfg.dense_block_min_packets = 16u;
+                verify_straddle_case(256u, 1409u, keep, reps, cfg,
+                                     FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier16,
+                                     {}, {}, true, false, 0x57A40016ull, 16u);
+            }
+
+            // (iii) Tier 32 Dual-Group Clip-1 (k_s = 1), Clip-5 (k_s = 5, plus 4T asymmetric!),
+            //       and Mixed-Tier k_s = 16 (Tier-8 wire len S + Tier-16 + Tier-32 4B!)
+            for (size_t S : {size_t{1u}, size_t{13u}, size_t{1409u}}) {
+                // Clip-1 @ 0xFFFF0000 - 1 (K = 256, k_s = 1)
+                std::vector<uint32_t> reps_c1(256u);
+                reps_c1[0] = 0xFFFEFFFFu;
+                for (uint32_t i = 1u; i < 256u; ++i) reps_c1[i] = 0xFFFF0000u + i * 2u;
+                FountainConfig cfg_c1{};
+                cfg_c1.dense_block_min_packets = 8u;
+                verify_straddle_case(256u, S, {}, reps_c1, cfg_c1,
+                                     FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                     {}, {}, true, false, 0x57A40100ull ^ S, 1u);
+
+                // Real Tier32 Clip-5 (K = 256, exact k_s = 5 in 0xFFFEFF00 + 251 dense in 0xFFFF!)
+                std::vector<uint32_t> reps_c5(256u);
+                for (uint32_t j = 0u; j < 5u; ++j) reps_c5[j] = 0xFFFEFFF7u + j * 2u;
+                for (uint32_t i = 5u; i < 256u; ++i) reps_c5[i] = 0xFFFF0000u + (i - 5u) * 2u;
+                FountainConfig cfg_c5{};
+                cfg_c5.dense_block_min_packets = 8u;
+                verify_straddle_case(256u, S, {}, reps_c5, cfg_c5,
+                                     FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                     {}, {}, true, false, 0x57A40150ull ^ S, 5u);
+                if (S == 1409u) {
+                    // Genuine multi-slab parallel Compact B+C1 (min_slab = 64 -> dispatch_chunks = 4!)
+                    // across asymmetric T_enc != T_dec (4T->1T, 1T->4T, 4T->4T) on Clip-5!
+                    FountainConfig mt_c5 = cfg_c5;
+                    mt_c5.parallel_min_work_bytes = 0u;
+                    mt_c5.parallel_min_slab_bytes = 64u;
+                    verify_straddle_case(256u, S, {}, reps_c5, mt_c5,
+                                         FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                         spool.parallel_for_fn(), {}, true, false,
+                                         0x57A40151ull, 5u);
+                    verify_straddle_case(256u, S, {}, reps_c5, mt_c5,
+                                         FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                         {}, spool.parallel_for_fn(), true, false,
+                                         0x57A40152ull, 5u);
+                    verify_straddle_case(256u, S, {}, reps_c5, mt_c5,
+                                         FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                         spool.parallel_for_fn(), spool.parallel_for_fn(),
+                                         true, false, 0x57A40153ull, 5u);
+                }
+
+                // Mixed-Tier k_s = 16 (K = 120, T = 128: Tier-8 + Tier-16 + Tier-32 sparse + top-epoch dense!)
+                std::vector<uint32_t> keep_m, reps_m;
+                for (uint32_t i = 100u; i < 120u; ++i) keep_m.push_back(i);  // 20 survivors, e0 = 100
+                // 84 dense across 3 blocks in epoch 0xFFFF
+                for (uint32_t b = 0u; b < 3u; ++b) {
+                    for (uint32_t i = 0u; i < 28u; ++i) {
+                        reps_m.push_back(0xFFFF0000u + b * 128u + i * 4u);
+                    }
+                }
+                // 16 sparse: 1 in Tier-8 (< 256, wire len S!), 5 in Tier-16, 10 across Tier-32 epochs!
+                reps_m.push_back(200u);  // blk 1 (< 256 -> Tier-8 wire packet!)
+                for (uint32_t j = 0u; j < 5u; ++j) reps_m.push_back((10u + j * 11u) * 128u + j * 7u);
+                for (uint32_t j = 0u; j < 10u; ++j) {
+                    reps_m.push_back(0x01000000u + j * 0x00110000u + j * 9u);
+                }
+                FountainConfig cfg_m{};
+                cfg_m.direct_cauchy_max_erasures = 0u;
+                cfg_m.residual_fastpath_max_erasures = 0u;
+                cfg_m.dense_block_min_packets = 16u;
+                verify_straddle_case(120u, S, keep_m, reps_m, cfg_m,
+                                     FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                     {}, {}, true, false, 0x57A40200ull ^ S, 16u);
+            }
+
+            // (iv) Pure Regime C1 inside Compact (num_sys > 0, num_dense_blocks == 0, k_s <= tau_c1)
+            {
+                std::vector<uint32_t> keep, reps;
+                for (uint32_t i = 6u; i < 64u; ++i) keep.push_back(i);
+                for (uint32_t j = 0u; j < 6u; ++j) reps.push_back(0xFFFF0000u + j * 256u + j * 5u);
+                FountainConfig cfg{};
+                cfg.direct_cauchy_max_erasures = 2u;
+                cfg.residual_fastpath_max_erasures = 0u;
+                cfg.dense_block_min_packets = 100u;
+                verify_straddle_case(64u, 1409u, keep, reps, cfg,
+                                     FountainDecodeRegime::RegimeC_Sparse, Tier::Tier32,
+                                     {}, {}, true, true, 0x57A40300ull, 6u);
+            }
+        }
+
+        // 7e. Anchor-Epoch != 0 + num_sys > 0 + fft_targets_gf32 WITH genuine multi-tile width change!
+        //     BOTH Pure-B (k_s = 0) AND Compact B + C1 (k_s = 4, mixed-tier!)
+        //     T = 2048, S = 2053 (L = 514, simd = 576, w_slab = 512 -> borrowed tiles [512, 2],
+        //     staged tiles [512, 64] -> exercises out_ptrs[2..3] +w rebinding on shorter 2nd tile!)
+        for (uint32_t extra_sparse : {0u, 4u}) {
+            std::vector<uint32_t> keep, reps;
+            const uint32_t e0 = 504u;
+            for (uint32_t i = e0; i < 2048u; ++i) keep.push_back(i);  // 32 contiguous 16-row leaves
+            const uint32_t per_blk = (e0 - extra_sparse) / 2u;
+            for (uint32_t i = 0u; i < per_blk; ++i) reps.push_back(0xFFFF0000u + i * 8u);
+            for (uint32_t i = 0u; i < (e0 - extra_sparse) - per_blk; ++i) {
+                reps.push_back(0xFFFF0800u + i * 8u + 3u);
+            }
+            for (uint32_t j = 0u; j < extra_sparse; ++j) {
+                // Mix Tier-16 and Tier-32 sparse packets
+                reps.push_back((j == 0u) ? 4097u : (0x02000000u + j * 0x00020000u + j * 13u));
+            }
+            FountainConfig cfg{};
+            cfg.direct_cauchy_max_erasures = 0u;
+            cfg.residual_fastpath_max_erasures = 0u;
+            cfg.dense_block_min_packets = 16u;
+            verify_straddle_case(2048u, 2053u, keep, reps, cfg,
+                                 (extra_sparse == 0u) ? FountainDecodeRegime::RegimeB_Dense
+                                                      : FountainDecodeRegime::RegimeBC_Hybrid,
+                                 Tier::Tier32, {}, {}, true, true, 0x57A50000ull ^ extra_sparse,
+                                 extra_sparse);
+        }
+
+        // 7f. 3-Epoch Chained Rebase (guaranteed >= 2 occupancy-weighted qualifying non-anchor
+        //     rebases on ALL 7 ISAs incl. AVX2+GFNI & AVX-512+GFNI!):
+        //     K = T = 512 (log_t = 9, full_bfly = 2304): GFNI thresh = 126*2304 = 290,304;
+        //     32 pkts/blk -> pruned_bfly = 1760 -> 4 blks/ep = 4*43*1760 = 302,720 > 290,304!
+        //     - Epoch 0x0001 (4 blks, qualifying non-anchor #1) -> Epoch 0x1234 (4 blks, #2)
+        //       -> Epoch 0xFFFF (5 blks, anchor_ep = 378,400 > origin_bonus = 183,481!)
+        //       + Epoch 0x7777 (1 blk, 75,680 <= 149,760 -> non-qualifying minor tail!)
+        //       + 61 survivors + k_s = 3 mixed-tier sparse (14 dense blks <= 16 -> Compact!)
+        {
+            std::vector<uint32_t> keep, reps;
+            // 14 dense blocks x 32 repairs = 448 + 3 sparse = 451 -> 61 survivors!
+            for (uint32_t i = 0u; i < 61u; ++i) keep.push_back(i * 8u);
+            // 4 blocks in epoch 0x0001
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                for (uint32_t i = 0u; i < 32u; ++i) reps.push_back(0x00010000u + b * 512u + i * 15u);
+            }
+            // 4 blocks in epoch 0x1234
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                for (uint32_t i = 0u; i < 32u; ++i) reps.push_back(0x12340000u + b * 512u + i * 15u + 1u);
+            }
+            // 1 minor tail block in epoch 0x7777 (non-qualifying direct ifft_gf32!)
+            for (uint32_t i = 0u; i < 32u; ++i) reps.push_back(0x77770000u + i * 15u + 2u);
+            // 5 blocks in epoch 0xFFFF (dominant anchor_ep -> 0 rebases!)
+            for (uint32_t b = 0u; b < 5u; ++b) {
+                for (uint32_t i = 0u; i < 32u; ++i) reps.push_back(0xFFFF0000u + b * 512u + i * 15u + 3u);
+            }
+            // 3 sparse packets across distinct epochs (including Tier-16 coord!)
+            reps.push_back(20u * 512u + 5u);
+            reps.push_back(0x22220000u + 7u);
+            reps.push_back(0xFFFFFFFFu);
+
+            FountainConfig cfg{};
+            cfg.direct_cauchy_max_erasures = 0u;
+            cfg.residual_fastpath_max_erasures = 0u;
+            cfg.dense_block_min_packets = 16u;
+
+            // (i) 1T Compact (14 dense blocks + 3 sparse + 2 chained rebases + 1 minor tail + survivors!)
+            verify_straddle_case(512u, 1409u, keep, reps, cfg,
+                                 FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                 {}, {}, true, false, 0x57A60001ull, 3u);
+
+            // (ii) Genuine multi-slab parallel Compact (min_slab=64 -> dispatch_chunks=4!) across
+            //      asymmetric T_enc != T_dec (4T->1T, 1T->4T, 4T->4T) on same 3-epoch chained + C1!
+            FountainConfig mt_cfg = cfg;
+            mt_cfg.parallel_min_work_bytes = 0u;
+            mt_cfg.parallel_min_slab_bytes = 64u;
+            verify_straddle_case(512u, 1409u, keep, reps, mt_cfg,
+                                 FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                 spool.parallel_for_fn(), {}, true, false, 0x57A60002ull, 3u);
+            verify_straddle_case(512u, 1409u, keep, reps, mt_cfg,
+                                 FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                 {}, spool.parallel_for_fn(), true, false, 0x57A60003ull, 3u);
+            verify_straddle_case(512u, 1409u, keep, reps, mt_cfg,
+                                 FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                 spool.parallel_for_fn(), spool.parallel_for_fn(), true, false,
+                                 0x57A60004ull, 3u);
+
+            // (iii) Full-Stride fused dense_masks chained 4-plane rebase (k_s = 3 > sparse_direct_max_count = 1!)
+            FountainConfig fs_cfg = cfg;
+            fs_cfg.sparse_direct_max_count = 1u;
+            verify_straddle_case(512u, 19u, keep, reps, fs_cfg,
+                                 FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                 {}, {}, false, false, 0x57A60005ull, 3u);
+        }
+
+        // 7g. > 16 dense blocks streaming 4-plane chained rebase with **2** chained streaming
+        //     rebases + minor tail on ALL 7 ISAs incl. GFNI!
+        //     K = T = 512 (log_t = 9, full_bfly = 2304): 18 dense blks x 24 pkts (pruned_bfly = 1640):
+        //       5 blks in 0x0001 (352,600 > 290,304) -> 5 blks in 0x1234 (352,600 > 290,304)
+        //       -> 7 blks in 0xFFFF (anchor = 493,640) + 1 minor tail in 0x7777 (70,520 <= 149,760)!
+        {
+            std::vector<uint32_t> keep, reps;
+            for (uint32_t i = 0u; i < 80u; ++i) keep.push_back(i * 6u);  // e0 = 432 = 18 * 24
+            for (uint32_t b = 0u; b < 5u; ++b) {
+                for (uint32_t i = 0u; i < 24u; ++i) reps.push_back(0x00010000u + b * 512u + i * 19u);
+            }
+            for (uint32_t b = 0u; b < 5u; ++b) {
+                for (uint32_t i = 0u; i < 24u; ++i) reps.push_back(0x12340000u + b * 512u + i * 19u + 1u);
+            }
+            for (uint32_t i = 0u; i < 24u; ++i) reps.push_back(0x77770000u + i * 19u + 2u);
+            for (uint32_t b = 0u; b < 7u; ++b) {
+                for (uint32_t i = 0u; i < 24u; ++i) reps.push_back(0xFFFF0000u + b * 512u + i * 19u + 3u);
+            }
+            FountainConfig scfg{};
+            scfg.direct_cauchy_max_erasures = 0u;
+            scfg.residual_fastpath_max_erasures = 0u;
+            scfg.dense_block_min_packets = 16u;
+            verify_straddle_case(512u, 19u, keep, reps, scfg,
+                                 FountainDecodeRegime::RegimeB_Dense, Tier::Tier32,
+                                 {}, {}, false, false, 0x57A70018ull, 0u);
+        }
+
+        // 7h. Tight-workspace verification:
+        //     (i)  Genuine multi-slab 4T > 1T budget check: decode 4T (dispatch_chunks = 4) inside
+        //          exact minimum 1T required_workspace_bytes (forces multi-worker shrink/fit check!)
+        //     (ii) Observable Compact -> Full-Stride workspace fallback: K = 2048, S = 13, e0 = 1500,
+        //          k_s = 1400, sparse_direct_max_count = 1400 -> c1_mat (8.4 MiB) exceeds 1T scratch
+        //          budget -> Compact rewinds cleanly and falls back to 2D-tiled Full-Stride
+        //          (explicitly asserted via kDiagRegbFullStride == 2 && kDiagRegbCompact == 0!).
+        {
+            // (i) Multi-slab 4T > 1T exact min-1T budget test
+            const uint32_t K = 512u;
+            const size_t S = 2053u;
+            std::vector<uint32_t> keep, reps;
+            for (uint32_t i = 0u; i < 152u; ++i) keep.push_back(i * 3u);  // e0 = 360
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                for (uint32_t i = 0u; i < 44u; ++i) reps.push_back(0x12340000u + b * 512u + i * 11u);
+            }
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                for (uint32_t i = 0u; i < 44u; ++i) reps.push_back(0xFFFF0000u + b * 512u + i * 11u + 1u);
+            }
+            for (uint32_t j = 0u; j < 8u; ++j) reps.push_back(0x40000000u + j * 0x00020000u + j * 3u);
+
+            FountainConfig par_tight{};
+            par_tight.direct_cauchy_max_erasures = 0u;
+            par_tight.residual_fastpath_max_erasures = 0u;
+            par_tight.dense_block_min_packets = 16u;
+            par_tight.parallel_min_work_bytes = 0u;
+            par_tight.parallel_min_slab_bytes = 64u;
+            const size_t ws_1t = FountainDecoder::required_workspace_bytes(K, S, par_tight, 1u);
+            const size_t ws_4t = FountainDecoder::required_workspace_bytes(K, S, par_tight, 4u);
+            REQUIRE(ws_1t > 0u);
+            REQUIRE(ws_4t > ws_1t);
+
+            Mode1Block blk;
+            blk.init(K, S, 0x57A80001ull);
+            Workspace enc_ws(FountainEncoder::required_workspace_bytes(K, S));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, enc_ws) == Status::Ok);
+            REQUIRE(enc.encode_block(blk.ptrs.data()) == Status::Ok);
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const uint32_t e0 = static_cast<uint32_t>(reps.size());
+            std::vector<uint32_t> ridx(e0);
+            for (uint32_t i = 0u; i < e0; ++i) ridx[i] = reps[i] - T;
+            const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+            std::vector<uint8_t> rep_buf(static_cast<size_t>(e0) * max_w, 0xCCu);
+            std::vector<uint8_t*> rptrs(e0);
+            for (uint32_t i = 0u; i < e0; ++i) rptrs[i] = rep_buf.data() + static_cast<size_t>(i) * max_w;
+            Workspace emit_ws(FountainEncoder::required_emit_set_scratch_bytes(K, S, e0, 1u));
+            REQUIRE(enc.emit_repair_set(ridx.data(), e0, rptrs.data(), emit_ws) == Status::Ok);
+            std::vector<uint32_t> pids;
+            std::vector<const uint8_t*> pptrs;
+            std::vector<size_t> plens;
+            for (uint32_t m : keep) { pids.push_back(m); pptrs.push_back(blk.ptrs[m]); plens.push_back(S); }
+            for (uint32_t i = 0u; i < e0; ++i) {
+                const uint32_t pid = FountainEncoder::repair_packet_id(K, ridx[i]);
+                pids.push_back(pid); pptrs.push_back(rptrs[i]);
+                plens.push_back(FountainEncoder::packet_wire_bytes(S, K, pid));
+            }
+            std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x99u);
+            std::vector<uint8_t*> out_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+            Workspace dec_ws(ws_1t);
+            FountainDecoder dec;
+            REQUIRE(dec.decode_block(K, S, pids.data(), pptrs.data(), plens.data(), K,
+                                     out_ptrs.data(), dec_ws, spool.parallel_for_fn(),
+                                     par_tight) == Status::Ok);
+            REQUIRE(dec.last_stats().sparse_repair_count == 8u);
+            for (uint32_t i = 0u; i < K; ++i) {
+                REQUIRE(std::memcmp(out_ptrs[i], blk.ptrs[i], S) == 0);
+            }
+
+            // (ii) Observable Compact -> Full-Stride workspace fallback via oversized c1_mat:
+            //      K = 2048, S = 13, 100 dense + 1400 sparse, sparse_direct_max_count = 1400 ->
+            //      c1_mat (8.4 MiB) exceeds 1T scratch -> Compact cleanly declines & falls back!
+            std::vector<uint32_t> keep_fb, reps_fb;
+            for (uint32_t i = 1500u; i < 2048u; ++i) keep_fb.push_back(i);  // 548 survivors, e0 = 1500
+            for (uint32_t i = 0u; i < 100u; ++i) reps_fb.push_back(0xFFFF0000u + i * 19u);
+            for (uint32_t j = 0u; j < 1400u; ++j) {
+                reps_fb.push_back(0x01000000u + j * 2048u + ((j * 17u) & 2047u));
+            }
+            FountainConfig fb_cfg{};
+            fb_cfg.direct_cauchy_max_erasures = 0u;
+            fb_cfg.residual_fastpath_max_erasures = 0u;
+            fb_cfg.dense_block_min_packets = 16u;
+            fb_cfg.sparse_direct_max_count = 1400u;
+            verify_straddle_case(2048u, 13u, keep_fb, reps_fb, fb_cfg,
+                                 FountainDecodeRegime::RegimeBC_Hybrid, Tier::Tier32,
+                                 {}, {}, false, false, 0x57A80002ull, 1400u);
         }
     }
 

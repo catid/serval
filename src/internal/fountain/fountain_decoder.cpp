@@ -3298,12 +3298,173 @@ template <typename Traits>
     return saved;
 }
 
-// Analytical ISA-aware break-even threshold (in 1/8 muls/B units) for 1 AdditiveRebasePlan pass:
-//   2 full GF(2^32) diagonal scales (4.5 muls/B = 36 units) + |S| plane-outermost XOR sweeps.
+// Break-even threshold (in 1/8 muls/B units) for 1-block complete_block_fastpath rebase
+// (scored against block_rebase_saved_x8 <= 5 * log_t).
+[[nodiscard]] inline uint32_t complete_block_rebase_threshold_x8(IsaLevel isa,
+                                                                 uint32_t log_t) noexcept {
+    const bool is_gfni = (isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx512Gfni);
+    return is_gfni ? (36u + log_t) : 32u;
+}
+
+// Analytical ISA-aware break-even threshold (in 1/8 muls/B units) for chained multi-epoch
+// non-anchor runs in build_epoch_plan (#725): prevents 1-block minor-epoch tails from
+// paying a rebase sweep while rebasing multi-block runs.
 [[nodiscard]] inline uint32_t epoch_rebase_threshold_x8(IsaLevel isa,
                                                         uint32_t log_t) noexcept {
     const bool is_gfni = (isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx512Gfni);
-    return is_gfni ? (36u + log_t) : 32u;
+    return is_gfni ? (108u + 2u * log_t) : (56u + log_t);
+}
+
+// Exact mask-aware stage-summed butterfly count of an input-pruned size-T IFFT (or target FFT)
+// over sorted coordinates `coords[0..count-1]` masked to `[0, T)`.
+// Runs full transform (`full_bfly = log_t * (T >> 1)`) whenever count * 4 >= T.
+[[nodiscard]] inline uint64_t pruned_ifft_bfly_num(const uint32_t* coords,
+                                                   uint32_t count,
+                                                   uint32_t log_t) noexcept {
+    const uint32_t half_t = uint32_t{1u} << (log_t - 1u);
+    const uint64_t full_bfly =
+        static_cast<uint64_t>(log_t) * static_cast<uint64_t>(half_t);
+    if (count == 0u) {
+        return 0ull;
+    }
+    if (count >= (half_t >> 1u) || log_t <= 2u || coords == nullptr) {
+        return full_bfly;
+    }
+    uint32_t a[25]{};
+    const uint32_t mask_t = (uint32_t{1u} << log_t) - 1u;
+    count_aligned_subtrees(coords, count, mask_t, log_t, a);
+    uint64_t sum = 0ull;
+    for (uint32_t j = 1u; j <= log_t; ++j) {
+        sum += (uint64_t{1u} << (j - 1u)) * static_cast<uint64_t>(a[j]);
+    }
+    return sum;
+}
+
+static constexpr uint32_t kMaxEpochRuns = 16u;
+
+struct EpochRun {
+    uint32_t epoch = 0u;
+    uint32_t d_begin = 0u;
+    uint32_t d_end = 0u;
+    uint64_t saved_x8_num = 0u;  // unrounded sum(blk_s * pruned_ifft_bfly_num(count, log_t))
+    bool qualifies = false;
+    bool is_anchor = false;
+};
+
+struct EpochPlan {
+    EpochRun runs[kMaxEpochRuns]{};
+    uint32_t num_runs = 0u;
+    uint32_t anchor_ep = 0u;
+    uint32_t anchor_shift_omega = 0u;
+    uint32_t num_qual_non_anchor = 0u;
+    uint32_t qual_non_anchor_runs[kMaxEpochRuns]{};
+    bool has_anchor_run = false;
+    bool active = false;
+};
+
+inline void demote_non_anchor_rebases(EpochPlan& plan) noexcept {
+    for (uint32_t r = 0u; r < plan.num_runs; ++r) {
+        if (!plan.runs[r].is_anchor) {
+            plan.runs[r].qualifies = false;
+        }
+    }
+    plan.num_qual_non_anchor = 0u;
+}
+
+[[nodiscard]] inline EpochPlan build_epoch_plan(const BlockRange* dense_blocks,
+                                                uint32_t num_dense_blocks,
+                                                const uint32_t* sel_coords,
+                                                uint32_t log_t,
+                                                uint32_t T,
+                                                const uint32_t* S0,
+                                                uint32_t num_sys,
+                                                const uint32_t* L0,
+                                                uint32_t e0,
+                                                bool use_fft_targets,
+                                                IsaLevel isa) noexcept {
+    EpochPlan plan{};
+    if (log_t == 0u || log_t > 16u || num_dense_blocks == 0u) {
+        return plan;
+    }
+
+    const uint64_t full_bfly =
+        static_cast<uint64_t>(log_t) * static_cast<uint64_t>(T >> 1u);
+
+    uint32_t d = 0u;
+    while (d < num_dense_blocks) {
+        if (plan.num_runs >= kMaxEpochRuns) {
+            return EpochPlan{};
+        }
+        const uint32_t ep = (dense_blocks[d].blk << log_t) >> 16u;
+        uint32_t d_end = d;
+        uint64_t saved_num = 0ull;
+        while (d_end < num_dense_blocks &&
+               ((dense_blocks[d_end].blk << log_t) >> 16u) == ep) {
+            const BlockRange db = dense_blocks[d_end];
+            const uint32_t blk_s =
+                (db.count == T) ? (9u + 3u * log_t) : (16u + 3u * log_t);
+            const uint64_t bfly_w =
+                pruned_ifft_bfly_num(sel_coords + db.start_idx, db.count, log_t);
+            saved_num += static_cast<uint64_t>(blk_s) * bfly_w;
+            ++d_end;
+        }
+        plan.runs[plan.num_runs++] = EpochRun{ep, d, d_end, saved_num, false, false};
+        d = d_end;
+    }
+    plan.active = true;
+
+    // Mask-aware global anchor selection:
+    //   Keeping anchor_ep == 0 keeps Block 0 (b0_bfly) and output evaluation (out_bfly)
+    //   in GF(2^16); moving to anchor_ep = E != 0 trades those for E's dense repair blocks.
+    const uint64_t b0_bfly =
+        (num_sys > 0u) ? pruned_ifft_bfly_num(S0, num_sys, log_t) : 0ull;
+    const uint64_t out_bfly =
+        use_fft_targets ? pruned_ifft_bfly_num(L0, e0, log_t) : full_bfly;
+    const uint64_t origin_bonus_num =
+        static_cast<uint64_t>(16u + 3u * log_t) * (b0_bfly + out_bfly);
+
+    uint32_t anchor_ep = 0u;
+    uint64_t best_score = origin_bonus_num;
+    for (uint32_t r = 0u; r < plan.num_runs; ++r) {
+        const uint64_t sc =
+            (plan.runs[r].epoch == 0u)
+                ? (plan.runs[r].saved_x8_num + origin_bonus_num)
+                : plan.runs[r].saved_x8_num;
+        if (sc > best_score || (sc == best_score && plan.runs[r].epoch == 0u)) {
+            best_score = sc;
+            anchor_ep = plan.runs[r].epoch;
+        }
+    }
+    plan.anchor_ep = anchor_ep;
+    plan.anchor_shift_omega = (anchor_ep == 0u) ? 0u : omega32(anchor_ep << 16u);
+
+    uint32_t anchor_run_idx = plan.num_runs;
+    for (uint32_t r = 0u; r < plan.num_runs; ++r) {
+        if (plan.runs[r].epoch == anchor_ep) {
+            anchor_run_idx = r;
+            break;
+        }
+    }
+    if (anchor_run_idx < plan.num_runs) {
+        const EpochRun anc = plan.runs[anchor_run_idx];
+        for (uint32_t r = anchor_run_idx; r + 1u < plan.num_runs; ++r) {
+            plan.runs[r] = plan.runs[r + 1u];
+        }
+        plan.runs[plan.num_runs - 1u] = anc;
+        plan.runs[plan.num_runs - 1u].is_anchor = true;
+        plan.runs[plan.num_runs - 1u].qualifies = true;
+        plan.has_anchor_run = true;
+    }
+
+    const uint64_t rebase_thresh_num =
+        static_cast<uint64_t>(epoch_rebase_threshold_x8(isa, log_t)) * full_bfly;
+    for (uint32_t r = 0u; r < plan.num_runs; ++r) {
+        if (!plan.runs[r].is_anchor && plan.runs[r].saved_x8_num > rebase_thresh_num) {
+            plan.runs[r].qualifies = true;
+            plan.qual_non_anchor_runs[plan.num_qual_non_anchor++] = r;
+        }
+    }
+    return plan;
 }
 
 struct AdditiveRebasePlan {
@@ -3613,7 +3774,7 @@ template <typename Traits>
                 if (blk_epoch >= 1u) {
                     const uint32_t saved_x8 = block_rebase_saved_x8(log_t, shift_b);
                     want_complete_rebase =
-                        (saved_x8 > epoch_rebase_threshold_x8(ctx.kt->isa, log_t));
+                        (saved_x8 > complete_block_rebase_threshold_x8(ctx.kt->isa, log_t));
                 }
             }
         }
@@ -4110,35 +4271,6 @@ template <typename Traits>
     const bool has_poly_term = (num_sys > 0u) || (ctx.num_dense_blocks > 0u);
     const uint32_t mask_t = T - 1u;
 
-    // Analytical Stage-Collapse Rebase Gate (Tier32, T <= 65536, all dense blocks in 1 epoch >= 1):
-    //   Rebase once after accumulating all intra-epoch dense blocks via pure GF(2^16) IFFTs
-    //   iff total butterfly mul savings exceed ISA-aware break-even threshold.
-    uint32_t dense_common_epoch = 0u;
-    bool want_epoch_rebase = false;
-    if constexpr (Traits::kTier == Tier::Tier32) {
-        if (log_t > 0u && log_t <= 16u && ctx.num_dense_blocks > 0u) {
-            const uint32_t ep0 = (ctx.dense_blocks[0].blk << log_t) >> 16u;
-            const uint32_t ep_last =
-                (ctx.dense_blocks[ctx.num_dense_blocks - 1u].blk << log_t) >> 16u;
-            if (ep0 == ep_last && ep0 >= 1u) {
-                dense_common_epoch = ep0;
-                uint64_t total_saved_x8_num = 0ull;
-                for (uint32_t d = 0u; d < ctx.num_dense_blocks; ++d) {
-                    const BlockRange db = ctx.dense_blocks[d];
-                    const uint32_t shift_full = omega32(db.blk << log_t);
-                    const uint32_t full_s = block_rebase_saved_x8(log_t, shift_full);
-                    const uint64_t occ_num =
-                        static_cast<uint64_t>(std::min<uint32_t>(4u * db.count, T));
-                    total_saved_x8_num += static_cast<uint64_t>(full_s) * occ_num;
-                }
-                want_epoch_rebase =
-                    (total_saved_x8_num >
-                     static_cast<uint64_t>(epoch_rebase_threshold_x8(ctx.kt->isa, log_t)) *
-                         static_cast<uint64_t>(T));
-            }
-        }
-    }
-
     // Gate output-pruned fft_targets on 16-row leaf occupancy (<= 25% of leaves) AND e_0 * 4 < T,
     // eliminating the +60.5 us scattered-L0 regression (e.g. e_0 = 57 random losses at T = 1024).
     bool use_fft_targets_regb = (e0 * 4u < T);
@@ -4148,15 +4280,31 @@ template <typename Traits>
         use_fft_targets_regb = (a_l0[4] * 4u <= (T >> 4u));
     }
 
+    // Anchor-Epoch Basis Shift + Multi-Epoch Chained Rebase Plan (Tier32, T <= 65536):
+    //   Anchoring the novel-basis polynomial accumulator at dominant repair epoch E* runs ALL
+    //   blocks in E* via Dual-Group PhiLCH16 with ZERO rebase sweeps, chains qualifying non-anchor
+    //   runs via cur_ep ^ next_qual_or_anchor_ep on existing (g, y), and evaluates Block 0 + L_0
+    //   at shift anchor_shift_omega = omega32(E* << 16).
+    EpochPlan epoch_plan{};
+    if constexpr (Traits::kTier == Tier::Tier32) {
+        epoch_plan = build_epoch_plan(ctx.dense_blocks, ctx.num_dense_blocks, ctx.sel_coords,
+                                      log_t, T, ctx.S0, num_sys, ctx.L0, e0,
+                                      use_fft_targets_regb, ctx.kt->isa);
+    }
+
     // ------------------------------------------------------------------------
-    // Step 1b (Rank #5b + Tier-2 Dual-Group [P0|P2]/[P1|P3] + Direct-Wire):
-    //   Pure Regime B Compact Per-Worker Column-Slab Fusion
-    //   - For Tier16: concatenates (P0,P1) and (P2,P3) into virtual width 2*L
-    //     (e.g. 704B = 11 full ZMMs at S=1408, zero wire change, zero {k1} tail mask!).
-    //   - Occupancy-gated full fused kt.ifft whenever active count * 4 >= T!
-    //   - Direct-wire borrowed load/store when called via decode_block() (0 src/rep_plane!).
+    // Step 1b (Rank #5b + Tier-2/3 Dual-Group [P0|P2]/[P1|P3] + Anchor-Epoch + Compact B + C1):
+    //   Per-Worker Column-Slab Fusion for Pure Regime B AND Hybrid B + C1 (k_s <= tau_c1):
+    //   - For Tier16: concatenates (P0,P1) and (P2,P3) into virtual width 2*L.
+    //   - For Tier32 (T <= 65536): Anchor-Epoch basis shift + chained 2-slab multi-epoch rebase.
+    //   - For 0 < k_s <= sparse_direct_max_count: fuses C1 direct-wire Cauchy matmul directly
+    //     into each evaluated L_0 tile before post_scale (eliminating materialize_borrowed_planes!).
     // ------------------------------------------------------------------------
-    if (k_s == 0u && has_poly_term && log_t > 0u && ctx.num_dense_blocks <= 16u) {
+    const bool compact_c1_allowed =
+        (k_s == 0u) ||
+        (k_s <= ctx.cfg->sparse_direct_max_count &&
+         detail::g_test_cauchy_matmul_cap_bytes.load(std::memory_order_relaxed) == 0u);
+    if (compact_c1_allowed && has_poly_term && log_t > 0u && ctx.num_dense_blocks <= 16u) {
         Workspace::Scope compact_scope(*ctx.scratch);
 
         const size_t mask_bytes = static_cast<size_t>(ctx.num_dense_blocks) * T;
@@ -4187,6 +4335,8 @@ template <typename Traits>
         const size_t wave_num_slabs = compute_slab_count(total_width, min_slab, wave_target_slabs);
         const size_t wave_group_slabs = static_cast<size_t>(kEffGroups) * wave_num_slabs;
         const bool prefer_block_wave =
+            (k_s == 0u) &&
+            (epoch_plan.num_qual_non_anchor == 0u) &&
             eff_wave_threads > 1u &&
             wave_group_slabs < eff_wave_threads &&
             ctx.num_dense_blocks >= 2u &&
@@ -4213,13 +4363,6 @@ template <typename Traits>
             // Size w_slab against ONE active transform buffer (local_g and local_y are never
             // transformed simultaneously: IFFT_0+deriv touches only local_g, IFFT_1 touches only
             // local_y, xor_buf streams linearly, FFT_0 touches only local_g):
-            //   - 1-worker (incl. per-stream multi_stream):
-            //       T <= 1024 -> Dual-GF16: <= 512 KiB single-buffer (w_slab=256B -> 1.0 MiB pair,
-            //       fits Zen 5 1 MiB L2 & keeps 8-stream CCD < 32 MiB L3 for >110 GB/s at 64T);
-            //       Tier8/32: <= 768 KiB single-buffer (Tier32 T=1024 -> w_slab=192B = 2 tiles vs 6).
-            //       T >= 2048 -> <= 2048 KiB (Dual-GF16) / 1024 KiB (Tier8/32) so T=4096 Dual-GF16
-            //       uses w_slab=256B (3 tiles vs 11, avoiding 11x L2-DTLB wire scatter/gather thrash!).
-            //   - Multi-worker single-stream: <= 512 KiB single-buffer (<= 1 MiB pair/worker -> <= 8 MiB/CCD).
             const size_t single_buf_budget =
                 (dispatch_chunks <= 1u)
                     ? ((T <= 1024u)
@@ -4229,82 +4372,196 @@ template <typename Traits>
                                                         : size_t{4u * 1024u * 1024u})))
                     : size_t{512u * 1024u};
             const size_t single_rows = kPlanesPerGrp * static_cast<size_t>(T);
-            size_t w_slab =
+            size_t init_w_slab =
                 (single_rows > 0u) ? ((single_buf_budget / single_rows) & ~size_t{63u}) : 64u;
-            if (w_slab < kCacheLineBytes) {
-                w_slab = kCacheLineBytes;
-            } else if (w_slab > size_t{512u}) {
-                w_slab = size_t{512u};
+            if (init_w_slab < kCacheLineBytes) {
+                init_w_slab = kCacheLineBytes;
+            } else if (init_w_slab > size_t{512u}) {
+                init_w_slab = size_t{512u};
             }
             const size_t max_worker_w64 =
                 align_up(max_slab_width(total_width, num_slabs), kCacheLineBytes);
-            if (w_slab > max_worker_w64) {
-                w_slab = max_worker_w64;
+            if (init_w_slab > max_worker_w64) {
+                init_w_slab = max_worker_w64;
             }
 
             const bool use_fft_targets = use_fft_targets_regb;
             const bool need_y = (num_sys > 0u && ctx.num_dense_blocks > 0u) ||
                                 (ctx.num_dense_blocks >= 2u) || use_fft_targets;
             const size_t slabs_per_worker = need_y ? size_t{2u} : size_t{1u};
+            const bool need_out_ptrs = use_fft_targets || (k_s > 0u);
+            const bool tier32_dual = (Traits::kTier == Tier::Tier32 && log_t <= 16u);
+            EpochPlan compact_epoch_plan = epoch_plan;
 
             static_assert(kWorkspaceAlignment % sizeof(uint8_t*) == 0u,
                           "Workspace alignment must be a multiple of pointer size");
             constexpr size_t kPtrsPerLine =
                 std::max<size_t>(size_t{1u}, kWorkspaceAlignment / sizeof(uint8_t*));
 
-            size_t one_plane_compact = 0u;
-            size_t worker_slab_bytes = 0u;
-            size_t worker_ptrs_elems = 0u;
-            size_t all_slabs_bytes = 0u;
-            size_t all_ptrs_elems = 0u;
-            size_t all_ptrs_bytes = 0u;
             size_t meta_bytes = 0u;
-            bool meta_ok =
-                aligned_add_checked(meta_bytes, mask_bytes) &&
-                aligned_add_checked(meta_bytes,
-                                    static_cast<size_t>(ctx.num_dense_blocks) *
-                                        (sizeof(uint32_t) + sizeof(Elem)));
-            if (meta_ok && use_fft_targets) {
+            bool meta_ok = true;
+            if (ctx.num_dense_blocks > 0u) {
+                meta_ok =
+                    aligned_add_checked(
+                        meta_bytes, static_cast<size_t>(ctx.num_dense_blocks) * sizeof(uint32_t)) &&
+                    aligned_add_checked(
+                        meta_bytes, static_cast<size_t>(ctx.num_dense_blocks) * sizeof(Elem)) &&
+                    aligned_add_checked(meta_bytes, mask_bytes);
+            }
+
+            size_t c1_mat_elems = 0u;
+            size_t c1_mat_bytes = 0u;
+            size_t sp_omega_bytes = 0u;
+            uint32_t c1_tile_rows = 0u;
+            size_t c1_build_req = 0u;
+            if (meta_ok && k_s > 0u) {
+                meta_ok =
+                    mul_checked(static_cast<size_t>(e0), static_cast<size_t>(k_s), c1_mat_elems) &&
+                    mul_checked(c1_mat_elems, sizeof(Elem), c1_mat_bytes) &&
+                    mul_checked(static_cast<size_t>(k_s), sizeof(Elem), sp_omega_bytes);
+                if (meta_ok) {
+                    c1_tile_rows = std::min<uint32_t>(
+                        e0,
+                        std::max<uint32_t>(1u, static_cast<uint32_t>(kMaxCauchyTileElems / k_s)));
+                    const size_t rem_now = ctx.scratch->remaining();
+                    for (;;) {
+                        size_t tile_elems = 0u;
+                        size_t denom_bytes = 0u;
+                        size_t peak = 0u;
+                        const bool ok_build =
+                            mul_checked(static_cast<size_t>(c1_tile_rows),
+                                        static_cast<size_t>(k_s), tile_elems) &&
+                            mul_checked(tile_elems, sizeof(Elem), denom_bytes) &&
+                            aligned_add_checked(peak, meta_bytes) &&
+                            aligned_add_checked(peak, c1_mat_bytes) &&
+                            aligned_add_checked(peak, sp_omega_bytes) &&
+                            aligned_add_checked(peak, denom_bytes) &&
+                            aligned_add_checked(peak, size_t{1024u}) &&
+                            peak <= rem_now;
+                        if (ok_build) {
+                            c1_build_req = peak;
+                            break;
+                        }
+                        if (c1_tile_rows <= 1u) {
+                            meta_ok = false;
+                            break;
+                        }
+                        c1_tile_rows = std::max<uint32_t>(1u, c1_tile_rows / 2u);
+                    }
+                }
+            }
+
+            size_t worker_out_ptrs_elems = 0u;
+            size_t all_out_ptrs_elems = 0u;
+            size_t all_out_ptrs_bytes = 0u;
+            if (meta_ok && need_out_ptrs) {
                 size_t raw_ptrs_elems = 0u;
                 meta_ok =
                     mul_checked(kPlanesPerGrp, static_cast<size_t>(e0), raw_ptrs_elems) &&
                     raw_ptrs_elems <= std::numeric_limits<size_t>::max() - (kPtrsPerLine - 1u);
                 if (meta_ok) {
-                    worker_ptrs_elems = align_up(raw_ptrs_elems, kPtrsPerLine);
+                    worker_out_ptrs_elems = align_up(raw_ptrs_elems, kPtrsPerLine);
                     meta_ok =
-                        mul_checked(dispatch_chunks, worker_ptrs_elems, all_ptrs_elems) &&
-                        mul_checked(all_ptrs_elems, sizeof(uint8_t*), all_ptrs_bytes);
+                        mul_checked(dispatch_chunks, worker_out_ptrs_elems, all_out_ptrs_elems) &&
+                        mul_checked(all_out_ptrs_elems, sizeof(uint8_t*), all_out_ptrs_bytes);
                 }
             }
 
+            size_t worker_sp_ptrs_elems = 0u;
+            size_t all_sp_ptrs_elems = 0u;
+            size_t all_sp_ptrs_bytes = 0u;
+            if (meta_ok && k_s > 0u) {
+                size_t raw_sp_ptrs = 0u;
+                meta_ok =
+                    mul_checked(kPlanesPerGrp, static_cast<size_t>(k_s), raw_sp_ptrs) &&
+                    raw_sp_ptrs <= std::numeric_limits<size_t>::max() - (kPtrsPerLine - 1u);
+                if (meta_ok) {
+                    worker_sp_ptrs_elems = align_up(raw_sp_ptrs, kPtrsPerLine);
+                    meta_ok =
+                        mul_checked(dispatch_chunks, worker_sp_ptrs_elems, all_sp_ptrs_elems) &&
+                        mul_checked(all_sp_ptrs_elems, sizeof(const uint8_t*), all_sp_ptrs_bytes);
+                }
+            }
+
+            size_t chain_plans_bytes = 0u;
+            if (tier32_dual && compact_epoch_plan.active &&
+                compact_epoch_plan.num_qual_non_anchor > 0u) {
+                if (!mul_checked(static_cast<size_t>(compact_epoch_plan.num_qual_non_anchor),
+                                 additive_rebase_plan_bytes(T), chain_plans_bytes)) {
+                    demote_non_anchor_rebases(compact_epoch_plan);
+                    chain_plans_bytes = 0u;
+                }
+            }
+
+            size_t w_slab = init_w_slab;
+            size_t one_plane_compact = 0u;
+            size_t worker_slab_bytes = 0u;
+            size_t all_slabs_bytes = 0u;
+            size_t one_sp_plane_bytes = 0u;
+            size_t worker_sp_slab_bytes = 0u;
+            size_t all_sp_slabs_bytes = 0u;
+
             bool compact_fits = false;
             if (meta_ok) {
-                for (;;) {
-                    size_t worker_slab_raw = 0u;
-                    size_t req_total = 0u;
-                    bool ok =
-                        mul_checked(static_cast<size_t>(T), w_slab, one_plane_compact) &&
-                        mul_checked(slabs_per_worker * kPlanesPerGrp, one_plane_compact,
-                                    worker_slab_raw) &&
-                        worker_slab_raw <=
-                            std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u);
-                    if (ok) {
-                        worker_slab_bytes = align_up(worker_slab_raw, kWorkspaceAlignment);
-                        ok = mul_checked(dispatch_chunks, worker_slab_bytes, all_slabs_bytes) &&
-                             aligned_add_checked(req_total, meta_bytes) &&
-                             aligned_add_checked(req_total, all_slabs_bytes) &&
-                             aligned_add_checked(req_total, all_ptrs_bytes) &&
-                             aligned_add_checked(req_total, size_t{512u}) &&
-                             req_total <= ctx.scratch->remaining();
+                const size_t rem_avail = ctx.scratch->remaining();
+                for (int pass = 0; pass < 2 && !compact_fits; ++pass) {
+                    if (pass == 1) {
+                        if (chain_plans_bytes == 0u) {
+                            break;
+                        }
+                        demote_non_anchor_rebases(compact_epoch_plan);
+                        chain_plans_bytes = 0u;
+                        w_slab = init_w_slab;
                     }
-                    if (ok) {
-                        compact_fits = true;
-                        break;
+                    for (;;) {
+                        size_t worker_slab_raw = 0u;
+                        size_t req_total = 0u;
+                        bool ok =
+                            mul_checked(static_cast<size_t>(T), w_slab, one_plane_compact) &&
+                            mul_checked(slabs_per_worker * kPlanesPerGrp, one_plane_compact,
+                                        worker_slab_raw) &&
+                            worker_slab_raw <=
+                                std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u);
+                        if (ok && k_s > 0u) {
+                            size_t worker_sp_raw = 0u;
+                            ok = mul_checked(static_cast<size_t>(k_s), w_slab,
+                                             one_sp_plane_bytes) &&
+                                 mul_checked(kPlanesPerGrp, one_sp_plane_bytes, worker_sp_raw) &&
+                                 worker_sp_raw <= std::numeric_limits<size_t>::max() -
+                                                      (kWorkspaceAlignment - 1u);
+                            if (ok) {
+                                worker_sp_slab_bytes = align_up(worker_sp_raw, kWorkspaceAlignment);
+                                ok = mul_checked(dispatch_chunks, worker_sp_slab_bytes,
+                                                 all_sp_slabs_bytes);
+                            }
+                        } else if (ok) {
+                            one_sp_plane_bytes = 0u;
+                            worker_sp_slab_bytes = 0u;
+                            all_sp_slabs_bytes = 0u;
+                        }
+                        if (ok) {
+                            worker_slab_bytes = align_up(worker_slab_raw, kWorkspaceAlignment);
+                            ok = mul_checked(dispatch_chunks, worker_slab_bytes, all_slabs_bytes) &&
+                                 aligned_add_checked(req_total, meta_bytes) &&
+                                 aligned_add_checked(req_total, c1_mat_bytes) &&
+                                 aligned_add_checked(req_total, all_slabs_bytes) &&
+                                 aligned_add_checked(req_total, all_sp_slabs_bytes) &&
+                                 aligned_add_checked(req_total, all_out_ptrs_bytes) &&
+                                 aligned_add_checked(req_total, all_sp_ptrs_bytes) &&
+                                 aligned_add_checked(req_total, chain_plans_bytes) &&
+                                 aligned_add_checked(req_total, size_t{1024u}) &&
+                                 req_total <= rem_avail &&
+                                 c1_build_req <= rem_avail;
+                        }
+                        if (ok) {
+                            compact_fits = true;
+                            break;
+                        }
+                        if (w_slab <= kCacheLineBytes) {
+                            break;
+                        }
+                        w_slab = std::max<size_t>(kCacheLineBytes, (w_slab / 2u) & ~size_t{63u});
                     }
-                    if (w_slab <= kCacheLineBytes) {
-                        break;
-                    }
-                    w_slab = std::max<size_t>(kCacheLineBytes, (w_slab / 2u) & ~size_t{63u});
                 }
             }
 
@@ -4332,21 +4589,90 @@ template <typename Traits>
                     }
                 }
 
+                // Precompute row-major C1 Cauchy matrix [e0 * k_s] once via tiled batch_inv
+                // (transient sp_omega + c1_denom reclaimed before allocating worker slabs).
+                Elem* c1_mat = nullptr;
+                if (k_s > 0u) {
+                    c1_mat = ctx.scratch->alloc<Elem>(c1_mat_elems);
+                    if (!c1_mat) {
+                        return Status::WorkspaceTooSmall;
+                    }
+                    Workspace::Scope c1_build_scope(*ctx.scratch);
+                    Elem* const sp_omega = ctx.scratch->alloc<Elem>(k_s);
+                    Elem* const c1_denom = ctx.scratch->alloc<Elem>(
+                        static_cast<size_t>(c1_tile_rows) * static_cast<size_t>(k_s));
+                    if (!sp_omega || !c1_denom) {
+                        return Status::WorkspaceTooSmall;
+                    }
+                    for (uint32_t j = 0u; j < k_s; ++j) {
+                        sp_omega[j] = Traits::omega(ctx.sel_coords[ctx.sparse_indices[j]]);
+                    }
+                    for (uint32_t r0 = 0u; r0 < e0; r0 += c1_tile_rows) {
+                        const uint32_t cur_r = std::min<uint32_t>(c1_tile_rows, e0 - r0);
+                        const size_t cur_elems =
+                            static_cast<size_t>(cur_r) * static_cast<size_t>(k_s);
+                        for (uint32_t a = 0u; a < cur_r; ++a) {
+                            const Elem la = Traits::omega(ctx.L0[r0 + a]);
+                            Elem* const drow = c1_denom + static_cast<size_t>(a) * k_s;
+                            for (uint32_t j = 0u; j < k_s; ++j) {
+                                drow[j] = static_cast<Elem>(la ^ sp_omega[j]);
+                            }
+                        }
+                        Elem* const mbase = c1_mat + static_cast<size_t>(r0) * k_s;
+                        Traits::batch_inv(c1_denom, mbase, cur_elems);
+                        for (uint32_t a = 0u; a < cur_r; ++a) {
+                            Elem* const mrow = mbase + static_cast<size_t>(a) * k_s;
+                            for (uint32_t j = 0u; j < k_s; ++j) {
+                                mrow[j] = Traits::mul(mrow[j], sparse_rep_scale[j]);
+                            }
+                        }
+                    }
+                }
+
                 uint8_t* const compact_pool = static_cast<uint8_t*>(
                     ctx.scratch->alloc_bytes(all_slabs_bytes, kWorkspaceAlignment));
+                uint8_t* const sp_pool =
+                    (k_s > 0u)
+                        ? static_cast<uint8_t*>(
+                              ctx.scratch->alloc_bytes(all_sp_slabs_bytes, kWorkspaceAlignment))
+                        : nullptr;
                 // Typed alloc<uint8_t*> starts pointer-array object lifetime cleanly (C++20).
                 uint8_t** const ptr_pool =
-                    use_fft_targets ? ctx.scratch->alloc<uint8_t*>(all_ptrs_elems) : nullptr;
-                if (!compact_pool || (use_fft_targets && !ptr_pool)) {
+                    need_out_ptrs ? ctx.scratch->alloc<uint8_t*>(all_out_ptrs_elems) : nullptr;
+                const uint8_t** const sp_ptr_pool =
+                    (k_s > 0u) ? ctx.scratch->alloc<const uint8_t*>(all_sp_ptrs_elems) : nullptr;
+                if (!compact_pool || (k_s > 0u && (!sp_pool || !sp_ptr_pool)) ||
+                    (need_out_ptrs && !ptr_pool)) {
                     return Status::WorkspaceTooSmall;
                 }
 
-                const bool tier32_dual = (Traits::kTier == Tier::Tier32 && log_t <= 16u);
-                AdditiveRebasePlan compact_rebase{};
-                const bool use_compact_rebase =
-                    tier32_dual && want_epoch_rebase &&
-                    build_additive_rebase_plan(log_t, dense_common_epoch, compact_rebase,
-                                               *ctx.scratch);
+                AdditiveRebasePlan compact_chain_plans[kMaxEpochRuns]{};
+                if constexpr (Traits::kTier == Tier::Tier32) {
+                    if (tier32_dual && compact_epoch_plan.active &&
+                        compact_epoch_plan.num_qual_non_anchor > 0u) {
+                        bool plans_ok = true;
+                        for (uint32_t q = 0u; q < compact_epoch_plan.num_qual_non_anchor; ++q) {
+                            const uint32_t cur_ep =
+                                compact_epoch_plan
+                                    .runs[compact_epoch_plan.qual_non_anchor_runs[q]]
+                                    .epoch;
+                            const uint32_t next_ep =
+                                (q + 1u < compact_epoch_plan.num_qual_non_anchor)
+                                    ? compact_epoch_plan
+                                          .runs[compact_epoch_plan.qual_non_anchor_runs[q + 1u]]
+                                          .epoch
+                                    : compact_epoch_plan.anchor_ep;
+                            if (!build_additive_rebase_plan(log_t, cur_ep ^ next_ep,
+                                                            compact_chain_plans[q], *ctx.scratch)) {
+                                plans_ok = false;
+                                break;
+                            }
+                        }
+                        if (!plans_ok) {
+                            demote_non_anchor_rebases(compact_epoch_plan);
+                        }
+                    }
+                }
 
                 auto run_compact_worker_range = [&](size_t worker_id, uint32_t g,
                                                     size_t b0, size_t b1) noexcept {
@@ -4356,23 +4682,55 @@ template <typename Traits>
                     if constexpr (Traits::kTier == Tier::Tier32) {
                         if (tier32_dual) {
                             // Tier-3 Dual-Group [P0|P2]/[P1|P3] (dual_stride = 2*w_slab):
-                            //   - Block 0 & intra-epoch rebased dense blocks run ONE single 2*w PhiLCH16!
-                            //   - Non-rebased Tier-3 blocks run ifft_gf32 on {lo, hi, lo+w, hi+w}.
+                            //   - Qualifying runs + anchor_ep run ONE single 2*w PhiLCH16!
+                            //   - Qualifying non-anchor runs chain-rebase in-place on (g_lo, g_hi).
+                            //   - Non-qualifying tail blocks & Block 0 (when anchor_ep != 0) run
+                            //     ifft_gf32 directly in anchor_ep's basis.
                             const size_t dual_stride = size_t{2u} * w_slab;
                             const size_t dual_plane_bytes = static_cast<size_t>(T) * dual_stride;
+                            const uint32_t anchor_shift = compact_epoch_plan.anchor_shift_omega;
                             uint8_t* const g_lo = wbase;
                             uint8_t* const g_hi = wbase + dual_plane_bytes;
-                            uint8_t* const y_lo = need_y ? (wbase + size_t{2u} * dual_plane_bytes) : nullptr;
-                            uint8_t* const y_hi = need_y ? (wbase + size_t{3u} * dual_plane_bytes) : nullptr;
-                            uint8_t** y_lo_ptrs = nullptr;
-                            uint8_t** y_hi_ptrs = nullptr;
-                            if (use_fft_targets) {
-                                uint8_t** const pbase = ptr_pool + worker_id * worker_ptrs_elems;
-                                y_lo_ptrs = pbase;
-                                y_hi_ptrs = pbase + static_cast<size_t>(e0);
+                            uint8_t* const y_lo =
+                                need_y ? (wbase + size_t{2u} * dual_plane_bytes) : nullptr;
+                            uint8_t* const y_hi =
+                                need_y ? (wbase + size_t{3u} * dual_plane_bytes) : nullptr;
+                            uint8_t* const out_lo = use_fft_targets ? y_lo : g_lo;
+                            uint8_t* const out_hi = use_fft_targets ? y_hi : g_hi;
+
+                            uint8_t** out_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                            if (need_out_ptrs) {
+                                uint8_t** const pbase = ptr_pool + worker_id * worker_out_ptrs_elems;
+                                for (uint32_t q = 0u; q < 4u; ++q) {
+                                    out_ptrs[q] =
+                                        pbase + static_cast<size_t>(q) * static_cast<size_t>(e0);
+                                }
                                 for (uint32_t a = 0u; a < e0; ++a) {
-                                    y_lo_ptrs[a] = y_lo + static_cast<size_t>(a) * dual_stride;
-                                    y_hi_ptrs[a] = y_hi + static_cast<size_t>(a) * dual_stride;
+                                    const uint32_t row = use_fft_targets ? a : ctx.L0[a];
+                                    const size_t roff = static_cast<size_t>(row) * dual_stride;
+                                    out_ptrs[0][a] = out_lo + roff;
+                                    out_ptrs[1][a] = out_hi + roff;
+                                }
+                            }
+                            size_t bound_out_w = 0u;
+                            const bool need_4plane_out_ptrs =
+                                (use_fft_targets && anchor_shift != 0u) || (k_s > 0u);
+
+                            uint8_t* sp_planes[4] = {nullptr, nullptr, nullptr, nullptr};
+                            const uint8_t** sp_src_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                            if (k_s > 0u) {
+                                uint8_t* const sp_base = sp_pool + worker_id * worker_sp_slab_bytes;
+                                const uint8_t** const sp_pbase =
+                                    sp_ptr_pool + worker_id * worker_sp_ptrs_elems;
+                                for (uint32_t q = 0u; q < 4u; ++q) {
+                                    sp_planes[q] =
+                                        sp_base + static_cast<size_t>(q) * one_sp_plane_bytes;
+                                    sp_src_ptrs[q] =
+                                        sp_pbase + static_cast<size_t>(q) * static_cast<size_t>(k_s);
+                                    for (uint32_t j = 0u; j < k_s; ++j) {
+                                        sp_src_ptrs[q][j] =
+                                            sp_planes[q] + static_cast<size_t>(j) * w_slab;
+                                    }
                                 }
                             }
 
@@ -4424,7 +4782,8 @@ template <typename Traits>
                                 const size_t two_w = size_t{2u} * w;
                                 if (block0_full_ifft) {
                                     for (uint32_t a = 0u; a < e0; ++a) {
-                                        const size_t roff = static_cast<size_t>(ctx.L0[a]) * dual_stride;
+                                        const size_t roff =
+                                            static_cast<size_t>(ctx.L0[a]) * dual_stride;
                                         std::memset(t_lo + roff, 0, two_w);
                                         std::memset(t_hi + roff, 0, two_w);
                                     }
@@ -4433,12 +4792,26 @@ template <typename Traits>
                                         std::memset(t_lo + roff, 0, two_w);
                                         std::memset(t_hi + roff, 0, two_w);
                                     }
-                                    ctx.kt->ifft_gf16(make_slab2(t_lo, t_hi, dual_stride),
-                                                      log_t, uint16_t{0u}, 0u, two_w);
+                                    if (anchor_shift == 0u) {
+                                        ctx.kt->ifft_gf16(make_slab2(t_lo, t_hi, dual_stride),
+                                                          log_t, uint16_t{0u}, 0u, two_w);
+                                    } else {
+                                        ctx.kt->ifft_gf32(
+                                            make_slab4(t_lo, t_hi, t_lo + w, t_hi + w, dual_stride),
+                                            log_t, anchor_shift, 0u, w);
+                                    }
                                 } else {
-                                    ctx.kt->ifft_pruned_gf16(make_slab2(t_lo, t_hi, dual_stride),
-                                                             log_t, uint16_t{0u}, K,
-                                                             ctx.st->src_present, 0u, two_w);
+                                    if (anchor_shift == 0u) {
+                                        ctx.kt->ifft_pruned_gf16(
+                                            make_slab2(t_lo, t_hi, dual_stride),
+                                            log_t, uint16_t{0u}, K,
+                                            ctx.st->src_present, 0u, two_w);
+                                    } else {
+                                        ctx.kt->ifft_pruned_gf32(
+                                            make_slab4(t_lo, t_hi, t_lo + w, t_hi + w, dual_stride),
+                                            log_t, anchor_shift, K,
+                                            ctx.st->src_present, 0u, w);
+                                    }
                                 }
                                 deriv_novel_gf16(*ctx.kt, make_slab2(t_lo, t_hi, dual_stride),
                                                  T, 0u, two_w);
@@ -4446,7 +4819,7 @@ template <typename Traits>
 
                             auto run_dual_dense_block = [&](uint32_t d, uint8_t* t_lo, uint8_t* t_hi,
                                                             size_t sb, size_t w,
-                                                            bool force_gf16_local) noexcept {
+                                                            bool run_local_gf16) noexcept {
                                 const BlockRange db = ctx.dense_blocks[d];
                                 const uint8_t* const mptr =
                                     dense_masks + static_cast<size_t>(d) * T;
@@ -4484,36 +4857,40 @@ template <typename Traits>
                                 }
                                 const size_t two_w = size_t{2u} * w;
                                 const uint32_t sh = dense_shifts[d];
-                                const bool run_gf16 = force_gf16_local || ((sh >> 16u) == 0u);
+                                const uint32_t eff_sh =
+                                    run_local_gf16 ? (sh & 0xFFFFu) : (sh ^ anchor_shift);
+                                const bool run_gf16 = run_local_gf16 || ((eff_sh >> 16u) == 0u);
                                 if (db.count * 4u >= T) {
                                     if (db.count < T) {
                                         for (uint32_t r = 0u; r < T; ++r) {
                                             if (mptr[r] == 0u) {
-                                                const size_t roff = static_cast<size_t>(r) * dual_stride;
+                                                const size_t roff =
+                                                    static_cast<size_t>(r) * dual_stride;
                                                 std::memset(t_lo + roff, 0, two_w);
                                                 std::memset(t_hi + roff, 0, two_w);
                                             }
                                         }
                                     }
                                     if (run_gf16) {
-                                        ctx.kt->ifft_gf16(make_slab2(t_lo, t_hi, dual_stride),
-                                                          log_t, static_cast<uint16_t>(sh & 0xFFFFu),
-                                                          0u, two_w);
+                                        ctx.kt->ifft_gf16(
+                                            make_slab2(t_lo, t_hi, dual_stride),
+                                            log_t, static_cast<uint16_t>(eff_sh & 0xFFFFu),
+                                            0u, two_w);
                                     } else {
                                         ctx.kt->ifft_gf32(
                                             make_slab4(t_lo, t_hi, t_lo + w, t_hi + w, dual_stride),
-                                            log_t, sh, 0u, w);
+                                            log_t, eff_sh, 0u, w);
                                     }
                                 } else {
                                     if (run_gf16) {
                                         ctx.kt->ifft_pruned_gf16(
                                             make_slab2(t_lo, t_hi, dual_stride),
-                                            log_t, static_cast<uint16_t>(sh & 0xFFFFu),
+                                            log_t, static_cast<uint16_t>(eff_sh & 0xFFFFu),
                                             dense_valid_counts[d], mptr, 0u, two_w);
                                     } else {
                                         ctx.kt->ifft_pruned_gf32(
                                             make_slab4(t_lo, t_hi, t_lo + w, t_hi + w, dual_stride),
-                                            log_t, sh, dense_valid_counts[d], mptr, 0u, w);
+                                            log_t, eff_sh, dense_valid_counts[d], mptr, 0u, w);
                                     }
                                 }
                             };
@@ -4522,52 +4899,144 @@ template <typename Traits>
                                 const size_t w = std::min<size_t>(w_slab, b1 - sb);
                                 const size_t two_w = size_t{2u} * w;
 
-                                if (use_compact_rebase) {
-                                    // Accumulate ALL intra-epoch dense blocks in epoch-E basis via
-                                    // pure Dual-Group PhiLCH16, rebase ONCE to origin, then add Block 0!
-                                    for (uint32_t d = 0u; d < ctx.num_dense_blocks; ++d) {
-                                        if (d == 0u) {
-                                            run_dual_dense_block(d, g_lo, g_hi, sb, w, true);
+                                bool g_initialized = false;
+                                if (compact_epoch_plan.active) {
+                                    // 1) Qualifying non-anchor runs: Dual-Group PhiLCH16 + chained rebase!
+                                    for (uint32_t q = 0u;
+                                         q < compact_epoch_plan.num_qual_non_anchor; ++q) {
+                                        const EpochRun& run =
+                                            compact_epoch_plan
+                                                .runs[compact_epoch_plan.qual_non_anchor_runs[q]];
+                                        for (uint32_t d = run.d_begin; d < run.d_end; ++d) {
+                                            if (!g_initialized) {
+                                                run_dual_dense_block(d, g_lo, g_hi, sb, w, true);
+                                                g_initialized = true;
+                                            } else {
+                                                run_dual_dense_block(d, y_lo, y_hi, sb, w, true);
+                                                xor_dual_into_g(w);
+                                            }
+                                        }
+                                        apply_additive_rebase_dual(*ctx.kt, compact_chain_plans[q],
+                                                                   g_lo, g_hi, dual_stride, w);
+                                    }
+                                    // 2) Anchor epoch run (placed last): ZERO rebases!
+                                    if (compact_epoch_plan.has_anchor_run) {
+                                        const EpochRun& anc =
+                                            compact_epoch_plan
+                                                .runs[compact_epoch_plan.num_runs - 1u];
+                                        for (uint32_t d = anc.d_begin; d < anc.d_end; ++d) {
+                                            if (!g_initialized) {
+                                                run_dual_dense_block(d, g_lo, g_hi, sb, w, true);
+                                                g_initialized = true;
+                                            } else {
+                                                run_dual_dense_block(d, y_lo, y_hi, sb, w, true);
+                                                xor_dual_into_g(w);
+                                            }
+                                        }
+                                    }
+                                    // 3) Non-qualifying tail runs: direct ifft_gf32(..., sh ^ anchor_shift).
+                                    for (uint32_t r = 0u; r < compact_epoch_plan.num_runs; ++r) {
+                                        const EpochRun& run = compact_epoch_plan.runs[r];
+                                        if (run.qualifies) {
+                                            continue;
+                                        }
+                                        for (uint32_t d = run.d_begin; d < run.d_end; ++d) {
+                                            if (!g_initialized) {
+                                                run_dual_dense_block(d, g_lo, g_hi, sb, w, false);
+                                                g_initialized = true;
+                                            } else {
+                                                run_dual_dense_block(d, y_lo, y_hi, sb, w, false);
+                                                xor_dual_into_g(w);
+                                            }
+                                        }
+                                    }
+                                    // 4) Block 0 survivors shifted into anchor_ep basis.
+                                    if (num_sys > 0u) {
+                                        if (!g_initialized) {
+                                            run_dual_block0(g_lo, g_hi, sb, w);
+                                            g_initialized = true;
                                         } else {
-                                            run_dual_dense_block(d, y_lo, y_hi, sb, w, true);
+                                            run_dual_block0(y_lo, y_hi, sb, w);
                                             xor_dual_into_g(w);
                                         }
                                     }
-                                    apply_additive_rebase_dual(*ctx.kt, compact_rebase,
-                                                               g_lo, g_hi, dual_stride, w);
-                                    if (num_sys > 0u) {
-                                        run_dual_block0(y_lo, y_hi, sb, w);
-                                        xor_dual_into_g(w);
-                                    }
                                 } else {
-                                    bool g_initialized = false;
                                     if (num_sys > 0u) {
                                         run_dual_block0(g_lo, g_hi, sb, w);
                                         g_initialized = true;
                                     }
-                                    for (uint32_t d = 0u; d < ctx.num_dense_blocks; ++d) {
-                                        if (!g_initialized) {
-                                            run_dual_dense_block(d, g_lo, g_hi, sb, w, false);
-                                            g_initialized = true;
-                                        } else {
-                                            run_dual_dense_block(d, y_lo, y_hi, sb, w, false);
-                                            xor_dual_into_g(w);
-                                        }
+                                }
+
+                                // Rebind upper-plane output row tables {lo+w, hi+w} whenever w changes!
+                                if (need_4plane_out_ptrs && w != bound_out_w) {
+                                    for (uint32_t a = 0u; a < e0; ++a) {
+                                        out_ptrs[2][a] = out_ptrs[0][a] + w;
+                                        out_ptrs[3][a] = out_ptrs[1][a] + w;
+                                    }
+                                    bound_out_w = w;
+                                }
+
+                                // Evaluate accumulated polynomial at Block-0 L_0 shifted by anchor_shift!
+                                if (use_fft_targets) {
+                                    if (anchor_shift == 0u) {
+                                        ctx.kt->fft_targets_gf16(
+                                            make_slab2(g_lo, g_hi, dual_stride),
+                                            make_const_slab2(g_lo, g_hi, dual_stride),
+                                            log_t, uint16_t{0u}, ctx.L0, e0,
+                                            make_plane_rows2(out_ptrs[0], out_ptrs[1]), 0u, two_w);
+                                    } else {
+                                        ctx.kt->fft_targets_gf32(
+                                            make_slab4(g_lo, g_hi, g_lo + w, g_hi + w, dual_stride),
+                                            make_const_slab4(g_lo, g_hi, g_lo + w, g_hi + w,
+                                                             dual_stride),
+                                            log_t, anchor_shift, ctx.L0, e0,
+                                            make_plane_rows4(out_ptrs[0], out_ptrs[1],
+                                                             out_ptrs[2], out_ptrs[3]),
+                                            0u, w);
+                                    }
+                                } else {
+                                    if (anchor_shift == 0u) {
+                                        ctx.kt->fft_gf16(make_slab2(g_lo, g_hi, dual_stride),
+                                                         log_t, uint16_t{0u}, 0u, two_w);
+                                    } else {
+                                        ctx.kt->fft_gf32(
+                                            make_slab4(g_lo, g_hi, g_lo + w, g_hi + w, dual_stride),
+                                            log_t, anchor_shift, 0u, w);
                                     }
                                 }
 
-                                // Block-0 output evaluation ALWAYS runs ONE Dual-Group PhiLCH16 call!
-                                const uint8_t* out_lo = use_fft_targets ? y_lo : g_lo;
-                                const uint8_t* out_hi = use_fft_targets ? y_hi : g_hi;
-                                if (use_fft_targets) {
-                                    ctx.kt->fft_targets_gf16(
-                                        make_slab2(g_lo, g_hi, dual_stride),
-                                        make_const_slab2(g_lo, g_hi, dual_stride),
-                                        log_t, uint16_t{0u}, ctx.L0, e0,
-                                        make_plane_rows2(y_lo_ptrs, y_hi_ptrs), 0u, two_w);
-                                } else {
-                                    ctx.kt->fft_gf16(make_slab2(g_lo, g_hi, dual_stride),
-                                                     log_t, uint16_t{0u}, 0u, two_w);
+                                // Fused C1 Direct-Wire Cauchy accumulation into evaluated L_0 tile!
+                                if (k_s > 0u) {
+                                    if (ctx.direct_wire) {
+                                        for (uint32_t j = 0u; j < k_s; ++j) {
+                                            const uint32_t slot = ctx.sel_slots[ctx.sparse_indices[j]];
+                                            const uint8_t* const rptr = ctx.rep_wire_ptrs[slot];
+                                            const size_t rlen = ctx.rep_wire_lens[slot];
+                                            const size_t doff = static_cast<size_t>(j) * w_slab;
+                                            for (uint32_t q = 0u; q < 4u; ++q) {
+                                                copy_wire_plane_slice(sp_planes[q] + doff, rptr,
+                                                                      rlen, L, q, sb, w);
+                                            }
+                                        }
+                                    } else {
+                                        for (uint32_t j = 0u; j < k_s; ++j) {
+                                            const uint32_t slot = ctx.sel_slots[ctx.sparse_indices[j]];
+                                            const size_t soff =
+                                                static_cast<size_t>(slot) * row_stride + sb;
+                                            const size_t doff = static_cast<size_t>(j) * w_slab;
+                                            for (uint32_t q = 0u; q < 4u; ++q) {
+                                                std::memcpy(sp_planes[q] + doff,
+                                                            ctx.st->rep_plane[q] + soff, w);
+                                            }
+                                        }
+                                    }
+                                    ctx.kt->matmul_gf32(
+                                        make_plane_rows4(out_ptrs[0], out_ptrs[1],
+                                                         out_ptrs[2], out_ptrs[3]),
+                                        e0,
+                                        make_const_plane_rows4(sp_src_ptrs[0], sp_src_ptrs[1],
+                                                               sp_src_ptrs[2], sp_src_ptrs[3]),
+                                        k_s, c1_mat, 0u, w, /*accumulate=*/true);
                                 }
 
                                 if (ctx.direct_wire) {
@@ -4609,6 +5078,8 @@ template <typename Traits>
                     uint8_t* local_g[4] = {nullptr, nullptr, nullptr, nullptr};
                     uint8_t* local_y[4] = {nullptr, nullptr, nullptr, nullptr};
                     uint8_t** local_out_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                    uint8_t* local_sp[4] = {nullptr, nullptr, nullptr, nullptr};
+                    const uint8_t** local_sp_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
                     const uint32_t p0 = g * static_cast<uint32_t>(kPlanesPerGrp);
                     for (size_t q = 0u; q < kPlanesPerGrp; ++q) {
                         local_g[p0 + q] = wbase + q * one_plane_compact;
@@ -4616,14 +5087,29 @@ template <typename Traits>
                             local_y[p0 + q] = wbase + (kPlanesPerGrp + q) * one_plane_compact;
                         }
                     }
-                    if (use_fft_targets) {
-                        uint8_t** const pbase = ptr_pool + worker_id * worker_ptrs_elems;
+                    if (need_out_ptrs) {
+                        uint8_t** const pbase = ptr_pool + worker_id * worker_out_ptrs_elems;
+                        uint8_t* const* const out_base_slab = use_fft_targets ? local_y : local_g;
                         for (size_t q = 0u; q < kPlanesPerGrp; ++q) {
                             uint8_t** const qptrs = pbase + q * static_cast<size_t>(e0);
                             local_out_ptrs[p0 + q] = qptrs;
-                            uint8_t* const yplane = local_y[p0 + q];
+                            uint8_t* const oplane = out_base_slab[p0 + q];
                             for (uint32_t a = 0u; a < e0; ++a) {
-                                qptrs[a] = yplane + static_cast<size_t>(a) * w_slab;
+                                const uint32_t row = use_fft_targets ? a : ctx.L0[a];
+                                qptrs[a] = oplane + static_cast<size_t>(row) * w_slab;
+                            }
+                        }
+                    }
+                    if (k_s > 0u) {
+                        uint8_t* const sp_base = sp_pool + worker_id * worker_sp_slab_bytes;
+                        const uint8_t** const sp_pbase =
+                            sp_ptr_pool + worker_id * worker_sp_ptrs_elems;
+                        for (size_t q = 0u; q < kPlanesPerGrp; ++q) {
+                            local_sp[p0 + q] = sp_base + q * one_sp_plane_bytes;
+                            const uint8_t** const sptrs = sp_pbase + q * static_cast<size_t>(k_s);
+                            local_sp_ptrs[p0 + q] = sptrs;
+                            for (uint32_t j = 0u; j < k_s; ++j) {
+                                sptrs[j] = local_sp[p0 + q] + static_cast<size_t>(j) * w_slab;
                             }
                         }
                     }
@@ -4786,14 +5272,61 @@ template <typename Traits>
                             g_initialized = true;
                         }
 
-                        // Output evaluation + FUSED post_scale straight to caller out_src_ptrs[L_0]
-                        // (or src_plane[L_0] in staged decode() mode)!
+                        // Output evaluation + optional fused C1 direct-wire matmul + FUSED post_scale!
                         uint8_t* const* const out_src_slab = use_fft_targets ? local_y : local_g;
                         if (use_fft_targets) {
                             Traits::fft_targets(*ctx.kt, local_g, local_g, w_slab, g, log_t,
                                                 Elem{0u}, ctx.L0, e0, local_out_ptrs, 0u, w);
                         } else {
                             Traits::fft(*ctx.kt, local_g, w_slab, g, log_t, Elem{0u}, 0u, w);
+                        }
+
+                        if (k_s > 0u) {
+                            if constexpr (kDualGf16) {
+                                uint8_t* const sp_lo = local_sp[0];
+                                uint8_t* const sp_hi = local_sp[1];
+                                if (ctx.direct_wire) {
+                                    for (uint32_t j = 0u; j < k_s; ++j) {
+                                        const uint32_t slot = ctx.sel_slots[ctx.sparse_indices[j]];
+                                        const size_t doff = static_cast<size_t>(j) * w_slab;
+                                        copy_dual_wire_gf16(sp_lo + doff, sp_hi + doff,
+                                                            ctx.rep_wire_ptrs[slot],
+                                                            ctx.rep_wire_lens[slot], L, sb, w);
+                                    }
+                                } else {
+                                    for (uint32_t j = 0u; j < k_s; ++j) {
+                                        const uint32_t slot = ctx.sel_slots[ctx.sparse_indices[j]];
+                                        const size_t doff = static_cast<size_t>(j) * w_slab;
+                                        copy_dual_staged_gf16(sp_lo + doff, sp_hi + doff,
+                                                              ctx.st->rep_plane, slot, row_stride,
+                                                              L, sb, w);
+                                    }
+                                }
+                            } else if (ctx.direct_wire) {
+                                for (uint32_t j = 0u; j < k_s; ++j) {
+                                    const uint32_t slot = ctx.sel_slots[ctx.sparse_indices[j]];
+                                    const uint8_t* const rptr = ctx.rep_wire_ptrs[slot];
+                                    const size_t rlen = ctx.rep_wire_lens[slot];
+                                    const size_t doff = static_cast<size_t>(j) * w_slab;
+                                    for (size_t q = 0u; q < kPlanesPerGrp; ++q) {
+                                        copy_wire_plane_slice(
+                                            local_sp[p0 + q] + doff, rptr, rlen, L,
+                                            p0 + static_cast<uint32_t>(q), sb, w);
+                                    }
+                                }
+                            } else {
+                                for (uint32_t j = 0u; j < k_s; ++j) {
+                                    const uint32_t slot = ctx.sel_slots[ctx.sparse_indices[j]];
+                                    const size_t soff = static_cast<size_t>(slot) * row_stride + sb;
+                                    const size_t doff = static_cast<size_t>(j) * w_slab;
+                                    for (size_t q = 0u; q < kPlanesPerGrp; ++q) {
+                                        std::memcpy(local_sp[p0 + q] + doff,
+                                                    ctx.st->rep_plane[p0 + q] + soff, w);
+                                    }
+                                }
+                            }
+                            Traits::matmul(*ctx.kt, local_out_ptrs, e0, local_sp_ptrs, k_s, c1_mat,
+                                           g, 0u, w, /*accumulate=*/true);
                         }
 
                         if constexpr (kDualGf16) {
@@ -4975,19 +5508,48 @@ template <typename Traits>
         const size_t num_slabs = compute_slab_count(simd_bytes, min_slab, target_slabs);
         const size_t num_group_slabs = static_cast<size_t>(kGroups) * num_slabs;
 
-        AdditiveRebasePlan full_rebase{};
-        const bool use_full_rebase =
-            (Traits::kTier == Tier::Tier32) && want_epoch_rebase &&
-            build_additive_rebase_plan(log_t, dense_common_epoch, full_rebase, *ctx.scratch);
+        EpochPlan full_epoch_plan = epoch_plan;
+        AdditiveRebasePlan full_chain_plans[kMaxEpochRuns]{};
+        if constexpr (Traits::kTier == Tier::Tier32) {
+            if (full_epoch_plan.active && full_epoch_plan.num_qual_non_anchor > 0u) {
+                size_t plans_need = 0u;
+                bool ok = mul_checked(static_cast<size_t>(full_epoch_plan.num_qual_non_anchor),
+                                      additive_rebase_plan_bytes(T), plans_need) &&
+                          plans_need + size_t{4096u} <= ctx.scratch->remaining();
+                if (ok) {
+                    for (uint32_t q = 0u; q < full_epoch_plan.num_qual_non_anchor; ++q) {
+                        const uint32_t cur_ep =
+                            full_epoch_plan.runs[full_epoch_plan.qual_non_anchor_runs[q]].epoch;
+                        const uint32_t next_ep =
+                            (q + 1u < full_epoch_plan.num_qual_non_anchor)
+                                ? full_epoch_plan
+                                      .runs[full_epoch_plan.qual_non_anchor_runs[q + 1u]]
+                                      .epoch
+                                : full_epoch_plan.anchor_ep;
+                        if (!build_additive_rebase_plan(log_t, cur_ep ^ next_ep,
+                                                        full_chain_plans[q], *ctx.scratch)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok) {
+                    demote_non_anchor_rebases(full_epoch_plan);
+                }
+            }
+        }
+        const Elem anchor_shift_elem = static_cast<Elem>(full_epoch_plan.anchor_shift_omega);
 
         // Decide whether to parallelize across dense blocks as well (small S, multiple dense blocks).
-        // Capped by Exp 6 coset-block CCD limit (eff_block_threads <= 32T).
+        // Capped by Exp 6 coset-block CCD limit (eff_block_threads <= 32T) and gated to <= 1
+        // qualifying epoch run (no multi-epoch chained rebase).
         const bool can_par_blocks =
             eff_block_threads > 1u &&
             num_group_slabs < eff_block_threads &&
             ctx.num_dense_blocks >= 2u &&
             dense_masks != nullptr &&
             k_s == 0u &&
+            full_epoch_plan.num_qual_non_anchor == 0u &&
             ctx.scratch->remaining() >= one_slab_bytes + size_t{4096u};
 
         auto run_block0_slice = [&](uint8_t* const target_slab[4],
@@ -5007,10 +5569,11 @@ template <typename Traits>
                     for (uint32_t r = K; r < T; ++r) {
                         Traits::zero_row(target_slab, r, row_stride, g, b0, b1);
                     }
-                    Traits::ifft(*ctx.kt, target_slab, row_stride, g, log_t, Elem{0u}, b0, b1);
+                    Traits::ifft(*ctx.kt, target_slab, row_stride, g, log_t, anchor_shift_elem,
+                                 b0, b1);
                 } else {
                     Traits::ifft_pruned(*ctx.kt, target_slab, row_stride, g, log_t,
-                                        Elem{0u}, K, ctx.st->src_present, b0, b1);
+                                        anchor_shift_elem, K, ctx.st->src_present, b0, b1);
                 }
             }
             Traits::deriv_novel(*ctx.kt, target_slab, row_stride, g, T, b0, b1);
@@ -5021,7 +5584,8 @@ template <typename Traits>
                                          uint8_t* const target_slab[4],
                                          uint32_t g,
                                          size_t b0,
-                                         size_t b1) noexcept {
+                                         size_t b1,
+                                         bool run_local_gf16) noexcept {
             const BlockRange db = ctx.dense_blocks[d];
             for (uint32_t i = db.start_idx; i < db.start_idx + db.count; ++i) {
                 const uint32_t off = ctx.sel_coords[i] & mask_t;
@@ -5030,7 +5594,9 @@ template <typename Traits>
             }
             if (log_t > 0u) {
                 const Elem eff_shift =
-                    use_full_rebase ? static_cast<Elem>(dense_shifts[d] & 0xFFFFu) : dense_shifts[d];
+                    run_local_gf16
+                        ? static_cast<Elem>(dense_shifts[d] & 0xFFFFu)
+                        : static_cast<Elem>(dense_shifts[d] ^ anchor_shift_elem);
                 if (db.count * 4u >= T) {
                     if (db.count < T) {
                         for (uint32_t r = 0u; r < T; ++r) {
@@ -5050,9 +5616,9 @@ template <typename Traits>
         auto eval_poly_to_G_slice = [&](uint32_t g, size_t b0, size_t b1) noexcept {
             if (use_fft_targets_regb || log_t == 0u) {
                 Traits::fft_targets(*ctx.kt, g_slab, g_slab, row_stride, g, log_t,
-                                    Elem{0u}, ctx.L0, e0, G_out_ptrs, b0, b1);
+                                    anchor_shift_elem, ctx.L0, e0, G_out_ptrs, b0, b1);
             } else {
-                Traits::fft(*ctx.kt, g_slab, row_stride, g, log_t, Elem{0u}, b0, b1);
+                Traits::fft(*ctx.kt, g_slab, row_stride, g, log_t, anchor_shift_elem, b0, b1);
                 for (uint32_t a = 0u; a < e0; ++a) {
                     const uint32_t l = ctx.L0[a];
                     Traits::copy_row(ctx.st->src_plane, l, g_slab, l, row_stride, g, b0, b1);
@@ -5062,7 +5628,8 @@ template <typename Traits>
 
         if (can_par_blocks) {
             // Parallelize across (dense_block, plane_group, byte_slab) when S is small.
-            if (num_sys > 0u && !use_full_rebase) {
+            // Every block directly transforms into anchor_ep's basis (auto-GF16 for anchor_ep!).
+            if (num_sys > 0u) {
                 dispatch_plane_slabs<Traits>(
                     ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
                         run_block0_slice(g_slab, g, b0, b1);
@@ -5120,7 +5687,7 @@ template <typename Traits>
                         if (b0 < b1) {
                             const uint32_t d = d0 + wi;
                             run_dense_block_slice(d, dense_masks + static_cast<size_t>(d) * T,
-                                                  wave_slabs[wi], g, b0, b1);
+                                                  wave_slabs[wi], g, b0, b1, false);
                         }
                     }
                 });
@@ -5136,54 +5703,91 @@ template <typename Traits>
                     });
             }
 
-            if (use_full_rebase) {
-                dispatch_plane_slabs<Traits>(
-                    ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
-                        apply_additive_rebase_4plane(*ctx.kt, full_rebase, g_slab, row_stride,
-                                                     b0, b1);
-                        if (num_sys > 0u) {
-                            run_block0_slice(y_slab, g, b0, b1);
-                            for (uint32_t r = 0u; r < T; ++r) {
-                                Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
-                                                row_stride, g, b0, b1);
-                            }
-                        }
-                        eval_poly_to_G_slice(g, b0, b1);
-                    });
-            } else {
-                dispatch_plane_slabs<Traits>(
-                    ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
-                        eval_poly_to_G_slice(g, b0, b1);
-                    });
-            }
+            dispatch_plane_slabs<Traits>(
+                ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
+                    eval_poly_to_G_slice(g, b0, b1);
+                });
         } else if (dense_masks != nullptr || ctx.num_dense_blocks == 0u) {
             // Fused L1/L2 cache-resident pipeline: Block 0 + all dense blocks + FFT_0 in ONE parallel dispatch!
             dispatch_plane_slabs<Traits>(
                 ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
-                    if (use_full_rebase) {
-                        for (uint32_t d = 0u; d < ctx.num_dense_blocks; ++d) {
-                            const uint8_t* const mptr = dense_masks + static_cast<size_t>(d) * T;
-                            if (d == 0u) {
-                                run_dense_block_slice(d, mptr, g_slab, g, b0, b1);
-                            } else {
-                                run_dense_block_slice(d, mptr, y_slab, g, b0, b1);
-                                for (uint32_t r = 0u; r < T; ++r) {
-                                    Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
-                                                    row_stride, g, b0, b1);
+                    if constexpr (Traits::kTier == Tier::Tier32) {
+                        if (full_epoch_plan.active && full_epoch_plan.num_qual_non_anchor > 0u) {
+                            bool g_init = false;
+                            for (uint32_t q = 0u; q < full_epoch_plan.num_qual_non_anchor; ++q) {
+                                const EpochRun& run =
+                                    full_epoch_plan
+                                        .runs[full_epoch_plan.qual_non_anchor_runs[q]];
+                                for (uint32_t d = run.d_begin; d < run.d_end; ++d) {
+                                    const uint8_t* const mptr =
+                                        dense_masks + static_cast<size_t>(d) * T;
+                                    if (!g_init) {
+                                        run_dense_block_slice(d, mptr, g_slab, g, b0, b1, true);
+                                        g_init = true;
+                                    } else {
+                                        run_dense_block_slice(d, mptr, y_slab, g, b0, b1, true);
+                                        for (uint32_t r = 0u; r < T; ++r) {
+                                            Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
+                                                            row_stride, g, b0, b1);
+                                        }
+                                    }
+                                }
+                                apply_additive_rebase_4plane(*ctx.kt, full_chain_plans[q], g_slab,
+                                                             row_stride, b0, b1);
+                            }
+                            if (full_epoch_plan.has_anchor_run) {
+                                const EpochRun& anc =
+                                    full_epoch_plan.runs[full_epoch_plan.num_runs - 1u];
+                                for (uint32_t d = anc.d_begin; d < anc.d_end; ++d) {
+                                    const uint8_t* const mptr =
+                                        dense_masks + static_cast<size_t>(d) * T;
+                                    if (!g_init) {
+                                        run_dense_block_slice(d, mptr, g_slab, g, b0, b1, true);
+                                        g_init = true;
+                                    } else {
+                                        run_dense_block_slice(d, mptr, y_slab, g, b0, b1, true);
+                                        for (uint32_t r = 0u; r < T; ++r) {
+                                            Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
+                                                            row_stride, g, b0, b1);
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        apply_additive_rebase_4plane(*ctx.kt, full_rebase, g_slab, row_stride,
-                                                     b0, b1);
-                        if (num_sys > 0u) {
-                            run_block0_slice(y_slab, g, b0, b1);
-                            for (uint32_t r = 0u; r < T; ++r) {
-                                Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
-                                                row_stride, g, b0, b1);
+                            for (uint32_t r = 0u; r < full_epoch_plan.num_runs; ++r) {
+                                const EpochRun& run = full_epoch_plan.runs[r];
+                                if (run.qualifies) {
+                                    continue;
+                                }
+                                for (uint32_t d = run.d_begin; d < run.d_end; ++d) {
+                                    const uint8_t* const mptr =
+                                        dense_masks + static_cast<size_t>(d) * T;
+                                    if (!g_init) {
+                                        run_dense_block_slice(d, mptr, g_slab, g, b0, b1, false);
+                                        g_init = true;
+                                    } else {
+                                        run_dense_block_slice(d, mptr, y_slab, g, b0, b1, false);
+                                        for (uint32_t r2 = 0u; r2 < T; ++r2) {
+                                            Traits::xor_row(*ctx.kt, g_slab, r2, y_slab, r2,
+                                                            row_stride, g, b0, b1);
+                                        }
+                                    }
+                                }
                             }
+                            if (num_sys > 0u) {
+                                if (!g_init) {
+                                    run_block0_slice(g_slab, g, b0, b1);
+                                    g_init = true;
+                                } else {
+                                    run_block0_slice(y_slab, g, b0, b1);
+                                    for (uint32_t r = 0u; r < T; ++r) {
+                                        Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
+                                                        row_stride, g, b0, b1);
+                                    }
+                                }
+                            }
+                            eval_poly_to_G_slice(g, b0, b1);
+                            return;
                         }
-                        eval_poly_to_G_slice(g, b0, b1);
-                        return;
                     }
                     bool g_initialized = false;
                     if (num_sys > 0u) {
@@ -5193,10 +5797,10 @@ template <typename Traits>
                     for (uint32_t d = 0u; d < ctx.num_dense_blocks; ++d) {
                         const uint8_t* const mptr = dense_masks + static_cast<size_t>(d) * T;
                         if (!g_initialized) {
-                            run_dense_block_slice(d, mptr, g_slab, g, b0, b1);
+                            run_dense_block_slice(d, mptr, g_slab, g, b0, b1, false);
                             g_initialized = true;
                         } else {
-                            run_dense_block_slice(d, mptr, y_slab, g, b0, b1);
+                            run_dense_block_slice(d, mptr, y_slab, g, b0, b1, false);
                             for (uint32_t r = 0u; r < T; ++r) {
                                 Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
                                                 row_stride, g, b0, b1);
@@ -5207,50 +5811,103 @@ template <typename Traits>
                 });
         } else {
             // Many dense blocks (> 16): stream masks one block at a time without inflating RAM.
-            bool g_initialized = false;
-            if (num_sys > 0u && !use_full_rebase) {
-                dispatch_plane_slabs<Traits>(
-                    ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
-                        run_block0_slice(g_slab, g, b0, b1);
-                    });
-                g_initialized = true;
-            }
-            for (uint32_t d = 0u; d < ctx.num_dense_blocks; ++d) {
+            auto stream_dense_block = [&](uint32_t d, bool& g_init, bool run_local_gf16) noexcept {
                 const BlockRange db = ctx.dense_blocks[d];
                 std::memset(single_blk_mask, 0, T);
                 for (uint32_t i = db.start_idx; i < db.start_idx + db.count; ++i) {
                     single_blk_mask[ctx.sel_coords[i] & mask_t] = 1u;
                 }
-                const bool write_direct = !g_initialized;
+                const bool write_direct = !g_init;
                 dispatch_plane_slabs<Traits>(
                     ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
                         if (write_direct) {
-                            run_dense_block_slice(d, single_blk_mask, g_slab, g, b0, b1);
+                            run_dense_block_slice(d, single_blk_mask, g_slab, g, b0, b1,
+                                                  run_local_gf16);
                         } else {
-                            run_dense_block_slice(d, single_blk_mask, y_slab, g, b0, b1);
+                            run_dense_block_slice(d, single_blk_mask, y_slab, g, b0, b1,
+                                                  run_local_gf16);
                             for (uint32_t r = 0u; r < T; ++r) {
                                 Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
                                                 row_stride, g, b0, b1);
                             }
                         }
                     });
-                g_initialized = true;
-            }
-            if (use_full_rebase) {
-                dispatch_plane_slabs<Traits>(
-                    ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
-                        apply_additive_rebase_4plane(*ctx.kt, full_rebase, g_slab, row_stride,
-                                                     b0, b1);
-                        if (num_sys > 0u) {
-                            run_block0_slice(y_slab, g, b0, b1);
-                            for (uint32_t r = 0u; r < T; ++r) {
-                                Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
-                                                row_stride, g, b0, b1);
-                            }
+                g_init = true;
+            };
+
+            bool g_initialized = false;
+            if constexpr (Traits::kTier == Tier::Tier32) {
+                if (full_epoch_plan.active && full_epoch_plan.num_qual_non_anchor > 0u) {
+                    for (uint32_t q = 0u; q < full_epoch_plan.num_qual_non_anchor; ++q) {
+                        const EpochRun& run =
+                            full_epoch_plan.runs[full_epoch_plan.qual_non_anchor_runs[q]];
+                        for (uint32_t d = run.d_begin; d < run.d_end; ++d) {
+                            stream_dense_block(d, g_initialized, true);
                         }
-                        eval_poly_to_G_slice(g, b0, b1);
-                    });
+                        dispatch_plane_slabs<Traits>(
+                            ctx, est_work, [&](uint32_t /*g*/, size_t b0, size_t b1) noexcept {
+                                apply_additive_rebase_4plane(*ctx.kt, full_chain_plans[q], g_slab,
+                                                             row_stride, b0, b1);
+                            });
+                    }
+                    if (full_epoch_plan.has_anchor_run) {
+                        const EpochRun& anc =
+                            full_epoch_plan.runs[full_epoch_plan.num_runs - 1u];
+                        for (uint32_t d = anc.d_begin; d < anc.d_end; ++d) {
+                            stream_dense_block(d, g_initialized, true);
+                        }
+                    }
+                    for (uint32_t r = 0u; r < full_epoch_plan.num_runs; ++r) {
+                        const EpochRun& run = full_epoch_plan.runs[r];
+                        if (run.qualifies) {
+                            continue;
+                        }
+                        for (uint32_t d = run.d_begin; d < run.d_end; ++d) {
+                            stream_dense_block(d, g_initialized, false);
+                        }
+                    }
+                    dispatch_plane_slabs<Traits>(
+                        ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
+                            if (num_sys > 0u) {
+                                if (!g_initialized) {
+                                    run_block0_slice(g_slab, g, b0, b1);
+                                } else {
+                                    run_block0_slice(y_slab, g, b0, b1);
+                                    for (uint32_t r = 0u; r < T; ++r) {
+                                        Traits::xor_row(*ctx.kt, g_slab, r, y_slab, r,
+                                                        row_stride, g, b0, b1);
+                                    }
+                                }
+                            }
+                            eval_poly_to_G_slice(g, b0, b1);
+                        });
+                } else {
+                    if (num_sys > 0u) {
+                        dispatch_plane_slabs<Traits>(
+                            ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
+                                run_block0_slice(g_slab, g, b0, b1);
+                            });
+                        g_initialized = true;
+                    }
+                    for (uint32_t d = 0u; d < ctx.num_dense_blocks; ++d) {
+                        stream_dense_block(d, g_initialized, false);
+                    }
+                    dispatch_plane_slabs<Traits>(
+                        ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
+                            eval_poly_to_G_slice(g, b0, b1);
+                        });
+                }
             } else {
+                if (num_sys > 0u) {
+                    dispatch_plane_slabs<Traits>(
+                        ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
+                            run_block0_slice(g_slab, g, b0, b1);
+                        });
+                    g_initialized = true;
+                }
+                for (uint32_t d = 0u; d < ctx.num_dense_blocks; ++d) {
+                    stream_dense_block(d, g_initialized, false);
+                }
                 dispatch_plane_slabs<Traits>(
                     ctx, est_work, [&](uint32_t g, size_t b0, size_t b1) noexcept {
                         eval_poly_to_G_slice(g, b0, b1);

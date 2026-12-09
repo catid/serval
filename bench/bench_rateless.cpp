@@ -8,6 +8,7 @@
 //   4. Mode 1 10,000-Trial Exact-MDS Monte Carlo Audit (0 / 10,000 failure at exact K)
 //   5. Mode 2 Sliding-Window Throughput, p99 Repair Jitter & Burst Recovery vs Direct SIMD Cauchy
 //   6. Streaming & File-Transfer Benchmarks (--suite streaming_file: 6A-6E)
+//   7. Optical-Diode Steady-State Sender & Straddling Receiver (--suite diode: 7A-7B)
 //
 // Mandatory bit-exact memcmp verification is enforced on EVERY timed configuration and MC trial.
 // Optional --competitor-csv-dir emits serval_mode1.csv, serval_mode1_mc.csv, and serval_mode2.csv
@@ -669,7 +670,7 @@ struct BenchCli {
     std::string csv_dir;
     std::string comp_csv_dir;
     bool append_csv = false;
-    std::string suite = "all";  // comma-separated: all | mode1 | ttfr | horizon | mc | mode2 | streaming_file
+    std::string suite = "all";  // comma-separated: all | mode1 | ttfr | horizon | mc | mode2 | streaming_file | diode
     uint32_t mc_trials = 0u;    // 0 -> auto (100 in quick, 10000 in full)
     bool include_262k_64k = true;
 };
@@ -685,7 +686,7 @@ void print_usage(const char* prog) noexcept {
         "  --csv-dir <dir>             Save native benchmark CSVs into <dir>\n"
         "  --competitor-csv-dir <dir>  Emit serval_mode1.csv, serval_mode1_mc.csv, serval_mode2.csv\n"
         "  --append-csv                Append rows to existing CSVs (skipping header when non-empty)\n"
-        "  --suite <csv>               Comma-separated suites: all,mode1,ttfr,horizon,mc,mode2,streaming_file\n"
+        "  --suite <csv>               Comma-separated suites: all,mode1,ttfr,horizon,mc,mode2,streaming_file,diode\n"
         "  --mc-trials <N>             Override Monte Carlo trial count (default: 100 quick / 10000 full)\n"
         "  --help, -h                  Show this help\n",
         prog);
@@ -3792,6 +3793,999 @@ StreamM2ProgressiveResult bench_stream_m2_progressive(IsaLevel isa,
     return res;
 }
 
+// ============================================================================
+// Suite 7: Optical-Diode Steady-State Sender & Late-Join / Straddling Receiver
+// ============================================================================
+
+struct DiodeBenchResult {
+    std::string isa;
+    std::string role;        // "sender" | "receiver"
+    int threads = 1;
+    std::string scale_mode;  // "single_stream" | "multi_stream"
+    uint32_t K = 0u;
+    uint32_t S = 0u;
+    std::string scenario;
+    uint32_t start_coord = 0u;
+    uint32_t batch_or_e0 = 0u;
+    std::string status = "ok";
+    std::string tier;
+    std::string regime;
+    double setup_us = 0.0;
+    double rebase_us = 0.0;
+    double p50_us = 0.0;
+    double p99_us = 0.0;
+    double steady_gbps = 0.0;
+    double sustained_gbps = 0.0;
+    int verified = 0;
+    std::string notes;
+};
+
+void write_diode_csv_row(CsvFile& f, const DiodeBenchResult& r) noexcept {
+    if (!f.is_open()) return;
+    std::fprintf(f.handle(),
+        "%s,%s,%d,%s,%u,%u,%s,%u,%u,%s,%s,%s,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%d,%s\n",
+        r.isa.c_str(), r.role.c_str(), r.threads, r.scale_mode.c_str(),
+        r.K, r.S, r.scenario.c_str(), r.start_coord, r.batch_or_e0,
+        r.status.c_str(), r.tier.c_str(), r.regime.c_str(),
+        r.setup_us, r.rebase_us, r.p50_us, r.p99_us,
+        r.steady_gbps, r.sustained_gbps, r.verified,
+        csv_escape(r.notes).c_str());
+    std::fflush(f.handle());
+}
+
+struct DiodeSenderSpec {
+    std::string name;
+    uint32_t start_coord = 0u;
+    bool is_tier2 = false;
+};
+
+struct DiodeRecvScenario {
+    std::string name;
+    uint32_t start_coord = 0u;
+    uint32_t e0 = 0u;
+    std::vector<uint32_t> received_ids;
+};
+
+void append_diode_bernoulli_repairs(std::vector<uint32_t>& ids,
+                                    uint32_t K,
+                                    uint32_t T,
+                                    uint32_t start_coord,
+                                    uint32_t need,
+                                    double loss_rate,
+                                    uint64_t seed) noexcept {
+    if (need == 0u) return;
+    if (loss_rate <= 0.0) {
+        for (uint32_t i = 0u; i < need; ++i) {
+            const uint64_t c = static_cast<uint64_t>(start_coord) + i;
+            if (c > 0xFFFFFFFFull) std::abort();
+            ids.push_back(K + static_cast<uint32_t>(c - T));
+        }
+        return;
+    }
+    Xoshiro256ss rng(seed);
+    uint64_t c = start_coord;
+    uint32_t got = 0u;
+    while (got < need && c <= 0xFFFFFFFFull) {
+        if (rng.next_unit() >= loss_rate) {
+            ids.push_back(K + static_cast<uint32_t>(c - T));
+            ++got;
+        }
+        ++c;
+    }
+    if (got != need) {
+        std::fprintf(stderr,
+                     "[FATAL] append_diode_bernoulli_repairs exhausted horizon (K=%u start=%u got=%u/%u)\n",
+                     K, start_coord, got, need);
+        std::abort();
+    }
+}
+
+DiodeRecvScenario make_diode_lj_scenario(const char* name,
+                                         uint32_t K,
+                                         uint32_t T,
+                                         uint32_t start_coord,
+                                         double loss_rate,
+                                         uint64_t tag) noexcept {
+    DiodeRecvScenario sc{};
+    sc.name = name;
+    sc.start_coord = start_coord;
+    sc.e0 = K;
+    sc.received_ids.reserve(K);
+    append_diode_bernoulli_repairs(sc.received_ids, K, T, start_coord, K, loss_rate,
+                                   mix_seed(kSeedMode1Base, K, start_coord, tag));
+    return sc;
+}
+
+DiodeRecvScenario make_diode_mixed50_scenario(const char* name,
+                                              uint32_t K,
+                                              uint32_t T,
+                                              uint32_t start_coord,
+                                              uint64_t tag) noexcept {
+    DiodeRecvScenario sc{};
+    sc.name = name;
+    sc.start_coord = start_coord;
+    const uint32_t e0 = K / 2u;
+    const uint32_t keep_sys = K - e0;
+    sc.e0 = e0;
+    sc.received_ids.reserve(K);
+
+    std::vector<uint32_t> perm(K);
+    std::iota(perm.begin(), perm.end(), 0u);
+    Xoshiro256ss rng(mix_seed(kSeedMode1Base, K, start_coord, tag ^ 0xA5A5u));
+    for (uint32_t i = 0u; i < keep_sys; ++i) {
+        const uint32_t j = i + static_cast<uint32_t>(rng.next_bounded(K - i));
+        std::swap(perm[i], perm[j]);
+    }
+    std::sort(perm.begin(), perm.begin() + static_cast<std::ptrdiff_t>(keep_sys));
+    for (uint32_t i = 0u; i < keep_sys; ++i) {
+        sc.received_ids.push_back(perm[i]);
+    }
+    append_diode_bernoulli_repairs(sc.received_ids, K, T, start_coord, e0, 0.50,
+                                   mix_seed(kSeedMode1Base, K, start_coord, tag ^ 0x5A5Au));
+    return sc;
+}
+
+std::vector<DiodeRecvScenario> build_diode_recv_scenarios(uint32_t K, bool full) noexcept {
+    const uint32_t T = next_pow2(K);
+    std::vector<DiodeRecvScenario> out;
+    constexpr uint32_t kEp1M = 0x00100000u;    // 1,048,576 (epoch 16)
+    constexpr uint32_t kEp4B = 0xEE6B0000u;    // ~4,000,000,000 (epoch 0xEE6B, d_hi=31)
+    constexpr uint32_t kMid32K4B = 0xEE6B8000u;
+    constexpr uint32_t kTop2Ep = 0xFFFF0000u;
+
+    if (full) {
+        out.push_back(make_diode_lj_scenario("intra_ep_1m_lj0", K, T, kEp1M, 0.00, 1u));
+        out.push_back(make_diode_lj_scenario("intra_ep_1m_lj5", K, T, kEp1M, 0.05, 2u));
+        out.push_back(make_diode_lj_scenario("intra_ep_1m_lj50", K, T, kEp1M, 0.50, 3u));
+        out.push_back(make_diode_mixed50_scenario("intra_ep_1m_mix50", K, T, kEp1M, 4u));
+        out.push_back(make_diode_lj_scenario("intra_ep_4b_lj0", K, T, kEp4B, 0.00, 5u));
+        out.push_back(make_diode_lj_scenario("intra_ep_4b_lj5", K, T, kEp4B, 0.05, 6u));
+        out.push_back(make_diode_lj_scenario("intra_ep_4b_lj50", K, T, kEp4B, 0.50, 7u));
+        out.push_back(make_diode_mixed50_scenario("intra_ep_4b_mix50", K, T, kEp4B, 8u));
+    } else {
+        out.push_back(make_diode_lj_scenario("intra_ep_1m_lj50", K, T, kEp1M, 0.50, 3u));
+        out.push_back(make_diode_lj_scenario("intra_ep_4b_lj50", K, T, kEp4B, 0.50, 7u));
+        out.push_back(make_diode_mixed50_scenario("intra_ep_4b_mix50", K, T, kEp4B, 8u));
+    }
+
+    if (K == 128u) {
+        out.push_back(make_diode_lj_scenario("t1_t2_255_256", K, T, 128u, 0.50, 9u));
+    }
+    out.push_back(make_diode_lj_scenario("t2_t3_65536", K, T, 65536u - K, 0.50, 10u));
+    out.push_back(make_diode_lj_scenario("mid_ep_32k_4b", K, T, kMid32K4B - K, 0.50, 11u));
+    out.push_back(make_diode_lj_scenario("two_ep_ffff0000", K, T, kTop2Ep - K, 0.50, 12u));
+
+    // Clip-1 2-Ep 4B (k_s = 1 clipped alone at 0xFFFEFFFF + K-1 repairs starting at 0xFFFF0000)
+    {
+        DiodeRecvScenario sc{};
+        sc.name = "clip1_two_ep_4b";
+        sc.start_coord = kTop2Ep - 1u;
+        sc.e0 = K;
+        sc.received_ids.reserve(K);
+        sc.received_ids.push_back(K + ((kTop2Ep - 1u) - T));
+        append_diode_bernoulli_repairs(sc.received_ids, K, T, kTop2Ep, K - 1u, 0.50,
+                                       mix_seed(kSeedMode1Base, K, kTop2Ep, 13u));
+        out.push_back(std::move(sc));
+    }
+    return out;
+}
+
+void verify_diode_sender_sample(uint32_t K,
+                                uint32_t S,
+                                uint32_t T,
+                                const uint8_t* src_buf,
+                                uint32_t e_ver,
+                                uint32_t lo_coord,
+                                uint32_t hi_coord,
+                                const uint8_t* ver_rep_buf,
+                                size_t max_rep_bytes,
+                                uint8_t* rec_buf,
+                                Workspace& dec_ws,
+                                const char* ctx) noexcept {
+    const uint32_t e_lo = e_ver / 2u;
+    const uint32_t e_hi = e_ver - e_lo;
+    std::vector<uint32_t> pids;
+    std::vector<const uint8_t*> pptrs;
+    std::vector<size_t> plens;
+    pids.reserve(K);
+    pptrs.reserve(K);
+    plens.reserve(K);
+    for (uint32_t i = e_ver; i < K; ++i) {
+        pids.push_back(i);
+        pptrs.push_back(src_buf + static_cast<size_t>(i) * S);
+        plens.push_back(S);
+    }
+    for (uint32_t j = 0u; j < e_lo; ++j) {
+        const uint32_t pid = K + ((lo_coord + j) - T);
+        pids.push_back(pid);
+        pptrs.push_back(ver_rep_buf + static_cast<size_t>(j) * max_rep_bytes);
+        plens.push_back(FountainEncoder::packet_wire_bytes(S, K, pid));
+    }
+    for (uint32_t j = 0u; j < e_hi; ++j) {
+        const uint32_t pid = K + ((hi_coord + j) - T);
+        pids.push_back(pid);
+        pptrs.push_back(ver_rep_buf + static_cast<size_t>(e_lo + j) * max_rep_bytes);
+        plens.push_back(FountainEncoder::packet_wire_bytes(S, K, pid));
+    }
+    std::vector<uint8_t*> rec_ptrs(K);
+    const uint64_t msg_bytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(S);
+    std::memset(rec_buf, 0xA5, msg_bytes);
+    for (uint32_t i = 0u; i < K; ++i) {
+        rec_ptrs[i] = rec_buf + static_cast<size_t>(i) * S;
+    }
+    FountainDecoder dec;
+    FountainConfig cfg{};
+    dec_ws.reset();
+    if (!is_ok(dec.decode_block(K, S, pids.data(), pptrs.data(), plens.data(),
+                                K, rec_ptrs.data(), dec_ws, ParallelForFn{}, cfg))) {
+        std::fprintf(stderr, "[FATAL] Diode sender verification decode failed: %s\n", ctx);
+        std::abort();
+    }
+    verify_memcmp_or_abort(src_buf, rec_buf, msg_bytes, ctx);
+}
+
+std::vector<DiodeBenchResult> bench_diode_sender_group(
+    IsaLevel isa,
+    int threads,
+    uint32_t K,
+    uint32_t S,
+    bool full,
+    const std::vector<int>& phys_cpus) noexcept {
+    threads = std::max(1, threads);
+    constexpr uint32_t kBatch = 256u;
+    const uint32_t T = next_pow2(K);
+    const uint64_t msg_bytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(S);
+    const size_t max_rep_bytes = FountainEncoder::max_repair_wire_bytes(S);
+    const uint32_t e_ver = std::min<uint32_t>(K, kBatch);
+    const uint32_t e_lo = e_ver / 2u;
+    const uint32_t e_hi = e_ver - e_lo;
+
+    const std::vector<DiodeSenderSpec> specs = {
+        {"tier2_lt65k", std::max<uint32_t>(T, 256u), true},
+        {"id_1m", 1000000u, false},
+        {"id_4b_333", 4000000333u, false},
+    };
+
+    std::vector<DiodeBenchResult> results(specs.size());
+    for (size_t si = 0u; si < specs.size(); ++si) {
+        DiodeBenchResult& r = results[si];
+        r.isa = isa_slug(isa);
+        r.role = "sender";
+        r.threads = threads;
+        r.scale_mode = (threads == 1) ? "single_stream" : "multi_stream";
+        r.K = K;
+        r.S = S;
+        r.scenario = specs[si].name;
+        r.start_coord = specs[si].start_coord;
+        r.batch_or_e0 = kBatch;
+    }
+
+    auto batches_for_spec = [&](const DiodeSenderSpec& sp) noexcept -> uint32_t {
+        if (sp.is_tier2) {
+            const uint32_t max_t2 = (65536u - sp.start_coord) / kBatch;
+            return full ? max_t2 : std::min<uint32_t>(max_t2, 8u);
+        }
+        return full ? 256u : 8u;
+    };
+
+    FountainConfig cfg{};
+    const size_t enc_ws_req = FountainEncoder::required_workspace_bytes(K, S, cfg);
+    const size_t enc_sc_req = FountainEncoder::required_emit_scratch_bytes(K, S, 1u);
+    const size_t dec_ws_req = FountainDecoder::required_workspace_bytes(K, S, cfg, 1u);
+
+    if (threads == 1) {
+        pin_thread_to_cpu(phys_cpus[0]);
+        struct AffinityRestore {
+            const std::vector<int>& cpus;
+            ~AffinityRestore() noexcept { pin_thread_to_cpus(cpus, cpus.size()); }
+        } restore_guard{phys_cpus};
+
+        AlignedBuf src_buf, rec_buf, batch_buf, ver_rep_buf;
+        Workspace enc_ws, enc_sc, dec_ws;
+        if (!src_buf.allocate(msg_bytes) ||
+            !rec_buf.allocate(msg_bytes) ||
+            !batch_buf.allocate(static_cast<size_t>(kBatch) * max_rep_bytes) ||
+            !ver_rep_buf.allocate(static_cast<size_t>(e_ver) * max_rep_bytes) ||
+            !enc_ws.reserve(enc_ws_req) ||
+            !enc_sc.reserve(enc_sc_req) ||
+            !dec_ws.reserve(dec_ws_req)) {
+            for (auto& r : results) {
+                r.status = "oom";
+                r.notes = "diode_sender_1t_oom";
+            }
+            return results;
+        }
+        fill_deterministic_bytes(src_buf.data(), msg_bytes, kSeedPayloadBase,
+                                 (uint64_t{K} << 20u) ^ S ^ 0xD10DE1u);
+        std::vector<const uint8_t*> src_ptrs(K);
+        for (uint32_t i = 0u; i < K; ++i) {
+            src_ptrs[i] = src_buf.data() + static_cast<size_t>(i) * S;
+        }
+        std::vector<uint8_t*> out_ptrs(kBatch);
+        for (uint32_t j = 0u; j < kBatch; ++j) {
+            out_ptrs[j] = batch_buf.data() + static_cast<size_t>(j) * max_rep_bytes;
+        }
+
+        FountainEncoder enc;
+        enc_ws.reset();
+        if (!is_ok(enc.reset(K, S, enc_ws, cfg))) std::abort();
+
+        // Setup (encode_block) latency
+        TimingBudget setup_b{};
+        setup_b.warmup = 1;
+        setup_b.min_samples = full ? 5 : 3;
+        setup_b.max_samples = full ? 21 : 5;
+        setup_b.target_ms = full ? 80.0 : 10.0;
+        setup_b.max_ms = full ? 500.0 : 50.0;
+        const LatencyStats setup_st = run_timed([&]() noexcept {
+            if (!is_ok(enc.encode_block(src_ptrs.data()))) std::abort();
+        }, setup_b);
+
+        for (size_t si = 0u; si < specs.size(); ++si) {
+            const DiodeSenderSpec& sp = specs[si];
+            DiodeBenchResult& r = results[si];
+            r.setup_us = setup_st.p50_us;
+            const uint32_t num_batches = batches_for_spec(sp);
+            const bool warm_then_epoch = full && !sp.is_tier2;
+            const uint32_t stream_base = warm_then_epoch ? (sp.start_coord + kBatch) : sp.start_coord;
+
+            // Measure cold first-batch latency (includes epoch rebase on Tier 3)
+            std::vector<double> cold_samples;
+            const int cold_reps = full ? 3 : 1;
+            for (int c = 0; c < cold_reps; ++c) {
+                if (!is_ok(enc.encode_block(src_ptrs.data()))) std::abort();
+                enc_sc.reset();
+                const auto t0 = Clock::now();
+                if (!is_ok(enc.emit_repair_batch(sp.start_coord - T, kBatch, out_ptrs.data(),
+                                                 enc_sc))) {
+                    std::abort();
+                }
+                const auto t1 = Clock::now();
+                do_not_optimize_ptr(batch_buf.data());
+                const double us = elapsed_us(t0, t1);
+                cold_samples.push_back(us);
+                if (c == 0) {
+                    std::memcpy(ver_rep_buf.data(), batch_buf.data(),
+                                static_cast<size_t>(e_lo) * max_rep_bytes);
+                }
+                if (us > 25000.0) break;
+            }
+            const LatencyStats cold_st = compute_stats(std::move(cold_samples));
+            r.rebase_us = cold_st.p50_us;
+
+            // Timed sustained stream (full 65,536-pkt epoch crossing exact 1 epoch boundary in full Tier 3)
+            const int stream_reps = full ? 3 : 1;
+            double best_total_us = 0.0;
+            std::vector<double> best_batch_us;
+            std::vector<double> run_totals;
+            std::vector<std::vector<double>> run_batches;
+
+            for (int rep = 0; rep < stream_reps; ++rep) {
+                if (!is_ok(enc.encode_block(src_ptrs.data()))) std::abort();
+                if (warm_then_epoch) {
+                    enc_sc.reset();
+                    if (!is_ok(enc.emit_repair_batch(sp.start_coord - T, kBatch, out_ptrs.data(),
+                                                     enc_sc))) {
+                        std::abort();
+                    }
+                }
+                std::vector<double> b_us(num_batches, 0.0);
+                const auto s0 = Clock::now();
+                for (uint32_t b = 0u; b < num_batches; ++b) {
+                    const uint32_t coord = stream_base + b * kBatch;
+                    enc_sc.reset();
+                    const auto b0 = Clock::now();
+                    if (!is_ok(enc.emit_repair_batch(coord - T, kBatch, out_ptrs.data(), enc_sc))) {
+                        std::abort();
+                    }
+                    const auto b1 = Clock::now();
+                    b_us[b] = elapsed_us(b0, b1);
+                }
+                const auto s1 = Clock::now();
+                do_not_optimize_ptr(batch_buf.data());
+                const double tot_us = elapsed_us(s0, s1);
+                if (rep == 0) {
+                    std::memcpy(ver_rep_buf.data() + static_cast<size_t>(e_lo) * max_rep_bytes,
+                                batch_buf.data(), static_cast<size_t>(e_hi) * max_rep_bytes);
+                }
+                run_totals.push_back(tot_us);
+                run_batches.push_back(std::move(b_us));
+                if (tot_us > 150000.0) break;
+            }
+            // Pick median total-time run
+            std::vector<size_t> order(run_totals.size());
+            std::iota(order.begin(), order.end(), 0u);
+            std::sort(order.begin(), order.end(),
+                      [&](size_t a, size_t b) noexcept { return run_totals[a] < run_totals[b]; });
+            const size_t med_idx = order[order.size() / 2u];
+            best_total_us = run_totals[med_idx];
+            best_batch_us = std::move(run_batches[med_idx]);
+
+            // 100% memcmp == 0 verification across pre-boundary & post-boundary emitted repairs
+            const uint32_t last_coord = stream_base + (num_batches - 1u) * kBatch;
+            char ctx[192];
+            std::snprintf(ctx, sizeof(ctx), "diode_sender_1t_%s K=%u S=%u %s",
+                          r.isa.c_str(), K, S, sp.name.c_str());
+            verify_diode_sender_sample(K, S, T, src_buf.data(), e_ver, sp.start_coord, last_coord,
+                                       ver_rep_buf.data(), max_rep_bytes, rec_buf.data(), dec_ws, ctx);
+
+            const LatencyStats bst = compute_stats(std::move(best_batch_us));
+            const uint64_t total_pkts = static_cast<uint64_t>(num_batches) * kBatch;
+            r.tier = tier_name(enc.active_tier());
+            r.regime = "diode_sender";
+            r.p50_us = bst.p50_us;
+            r.p99_us = bst.p99_us;
+            r.steady_gbps = payload_gbps(static_cast<uint64_t>(kBatch) * S, bst.p50_us);
+            r.sustained_gbps = payload_gbps(total_pkts * S, best_total_us);
+            r.verified = 1;
+            r.notes = "batches=" + std::to_string(num_batches) + ";pkts=" + std::to_string(total_pkts);
+        }
+        return results;
+    }
+
+    // Multi-stream (threads > 1): independent per-core FountainEncoder streams
+    const bool use_shared_src =
+        (static_cast<uint64_t>(threads) * msg_bytes) > (uint64_t{16u} << 30u);
+    AlignedBuf shared_src_buf;
+    if (use_shared_src) {
+        if (!shared_src_buf.allocate(msg_bytes)) {
+            for (auto& r : results) {
+                r.status = "oom";
+                r.notes = "diode_sender_mt_shared_src_oom";
+            }
+            return results;
+        }
+        fill_deterministic_bytes(shared_src_buf.data(), msg_bytes, kSeedPayloadBase,
+                                 (uint64_t{K} << 20u) ^ S ^ 0xD10DE64u);
+    }
+
+    struct WorkerVerData {
+        AlignedBuf ver_rep_buf;
+        const uint8_t* src_ptr = nullptr;
+    };
+    std::vector<WorkerVerData> worker_ver(static_cast<size_t>(threads));
+    std::atomic<int> start_gate{0};
+    std::atomic<bool> oom_flag{false};
+    SpinBarrier barrier(threads);
+
+    double setup_p50_us = 0.0;
+    std::vector<double> spec_rebase_us(specs.size(), 0.0);
+    std::vector<double> spec_wall_us(specs.size(), 0.0);
+    std::vector<double> spec_p50_us(specs.size(), 0.0);
+    std::vector<double> spec_p99_us(specs.size(), 0.0);
+    std::vector<const char*> spec_tier(specs.size(), "");
+
+    auto worker = [&](int tid) noexcept {
+        for (;;) {
+            const int g = start_gate.load(std::memory_order_acquire);
+            if (g < 0) return;
+            if (g > 0) break;
+            std::this_thread::yield();
+        }
+        pin_thread_to_cpu(phys_cpus[static_cast<size_t>(tid) % phys_cpus.size()]);
+
+        AlignedBuf priv_src, batch_buf, rec_buf;
+        Workspace enc_ws, enc_sc, dec_ws;
+        bool ok =
+            (use_shared_src || priv_src.allocate(msg_bytes)) &&
+            batch_buf.allocate(static_cast<size_t>(kBatch) * max_rep_bytes) &&
+            worker_ver[static_cast<size_t>(tid)].ver_rep_buf.allocate(
+                static_cast<size_t>(e_ver) * max_rep_bytes) &&
+            enc_ws.reserve(enc_ws_req) &&
+            enc_sc.reserve(enc_sc_req);
+        if (tid == 0) {
+            ok = ok && rec_buf.allocate(msg_bytes) && dec_ws.reserve(dec_ws_req);
+        }
+        if (!ok) {
+            oom_flag.store(true, std::memory_order_relaxed);
+            barrier.arrive_and_wait();
+            return;
+        }
+
+        const uint8_t* const src_data = use_shared_src ? shared_src_buf.data() : priv_src.data();
+        if (!use_shared_src) {
+            fill_deterministic_bytes(priv_src.data(), msg_bytes, kSeedPayloadBase,
+                                     (uint64_t{K} << 20u) ^ (uint64_t{S} << 4u) ^
+                                     static_cast<uint64_t>(tid) ^ 0xD10DE64u);
+        }
+        worker_ver[static_cast<size_t>(tid)].src_ptr = src_data;
+
+        std::vector<const uint8_t*> src_ptrs(K);
+        for (uint32_t i = 0u; i < K; ++i) {
+            src_ptrs[i] = src_data + static_cast<size_t>(i) * S;
+        }
+        std::vector<uint8_t*> out_ptrs(kBatch);
+        for (uint32_t j = 0u; j < kBatch; ++j) {
+            out_ptrs[j] = batch_buf.data() + static_cast<size_t>(j) * max_rep_bytes;
+        }
+
+        FountainEncoder enc;
+        enc_ws.reset();
+        if (!is_ok(enc.reset(K, S, enc_ws, cfg))) std::abort();
+
+        barrier.arrive_and_wait();
+        if (oom_flag.load(std::memory_order_acquire)) return;
+
+        // 1. Setup latency (encode_block across all workers)
+        const int setup_reps = full ? 3 : 1;
+        std::vector<double> setup_walls;
+        for (int it = 0; it < setup_reps; ++it) {
+            const auto t0 = barrier.arrive_and_wait();
+            if (!is_ok(enc.encode_block(src_ptrs.data()))) std::abort();
+            const auto t1 = barrier.arrive_and_wait();
+            if (tid == 0) setup_walls.push_back(elapsed_us(t0, t1));
+        }
+        if (tid == 0) {
+            setup_p50_us = compute_stats(std::move(setup_walls)).p50_us;
+        }
+
+        // 2. Run each sender scenario reusing per-worker buffers
+        for (size_t si = 0u; si < specs.size(); ++si) {
+            const DiodeSenderSpec& sp = specs[si];
+            const uint32_t num_batches = batches_for_spec(sp);
+            const bool warm_then_epoch = full && !sp.is_tier2;
+            const uint32_t stream_base =
+                warm_then_epoch ? (sp.start_coord + kBatch) : sp.start_coord;
+
+            // Cold batch 0 (rebase_us)
+            if (!is_ok(enc.encode_block(src_ptrs.data()))) std::abort();
+            enc_sc.reset();
+            const auto r0 = barrier.arrive_and_wait();
+            if (!is_ok(enc.emit_repair_batch(sp.start_coord - T, kBatch, out_ptrs.data(), enc_sc))) {
+                std::abort();
+            }
+            const auto r1 = barrier.arrive_and_wait();
+            std::memcpy(worker_ver[static_cast<size_t>(tid)].ver_rep_buf.data(), batch_buf.data(),
+                        static_cast<size_t>(e_lo) * max_rep_bytes);
+            if (tid == 0) {
+                spec_rebase_us[si] = elapsed_us(r0, r1);
+            }
+
+            // Sustained epoch stream
+            if (!warm_then_epoch) {
+                if (!is_ok(enc.encode_block(src_ptrs.data()))) std::abort();
+            }
+            std::vector<double> b_us;
+            if (tid == 0) b_us.resize(num_batches, 0.0);
+
+            const auto s0 = barrier.arrive_and_wait();
+            for (uint32_t b = 0u; b < num_batches; ++b) {
+                const uint32_t coord = stream_base + b * kBatch;
+                enc_sc.reset();
+                if (tid == 0) {
+                    const auto bt0 = Clock::now();
+                    if (!is_ok(enc.emit_repair_batch(coord - T, kBatch, out_ptrs.data(), enc_sc))) {
+                        std::abort();
+                    }
+                    b_us[b] = elapsed_us(bt0, Clock::now());
+                } else {
+                    if (!is_ok(enc.emit_repair_batch(coord - T, kBatch, out_ptrs.data(), enc_sc))) {
+                        std::abort();
+                    }
+                }
+            }
+            const auto s1 = barrier.arrive_and_wait();
+            std::memcpy(worker_ver[static_cast<size_t>(tid)].ver_rep_buf.data() +
+                            static_cast<size_t>(e_lo) * max_rep_bytes,
+                        batch_buf.data(), static_cast<size_t>(e_hi) * max_rep_bytes);
+
+            // Barrier so worker 0 can verify ALL workers' emitted repairs sequentially with 1 dec_ws
+            barrier.arrive_and_wait();
+            if (tid == 0) {
+                spec_wall_us[si] = elapsed_us(s0, s1);
+                const LatencyStats bst = compute_stats(std::move(b_us));
+                spec_p50_us[si] = bst.p50_us;
+                spec_p99_us[si] = bst.p99_us;
+                spec_tier[si] = tier_name(enc.active_tier());
+
+                const uint32_t last_coord = stream_base + (num_batches - 1u) * kBatch;
+                for (int w = 0; w < threads; ++w) {
+                    char ctx[192];
+                    std::snprintf(ctx, sizeof(ctx), "diode_sender_mt_%s t=%d w=%d K=%u S=%u %s",
+                                  isa_slug(isa), threads, w, K, S, sp.name.c_str());
+                    verify_diode_sender_sample(
+                        K, S, T, worker_ver[static_cast<size_t>(w)].src_ptr, e_ver,
+                        sp.start_coord, last_coord,
+                        worker_ver[static_cast<size_t>(w)].ver_rep_buf.data(),
+                        max_rep_bytes, rec_buf.data(), dec_ws, ctx);
+                }
+            }
+            barrier.arrive_and_wait();
+        }
+    };
+
+    std::vector<std::thread> ths;
+    ths.reserve(static_cast<size_t>(threads));
+    for (int t = 0; t < threads; ++t) ths.emplace_back(worker, t);
+    start_gate.store(1, std::memory_order_release);
+    for (auto& th : ths) th.join();
+
+    if (oom_flag.load(std::memory_order_acquire)) {
+        for (auto& r : results) {
+            r.status = "oom";
+            r.notes = "diode_sender_mt_oom";
+        }
+        return results;
+    }
+
+    for (size_t si = 0u; si < specs.size(); ++si) {
+        DiodeBenchResult& r = results[si];
+        const uint32_t num_batches = batches_for_spec(specs[si]);
+        const uint64_t total_pkts = static_cast<uint64_t>(num_batches) * kBatch;
+        r.tier = spec_tier[si];
+        r.regime = "diode_sender";
+        r.setup_us = setup_p50_us;
+        r.rebase_us = spec_rebase_us[si];
+        r.p50_us = spec_p50_us[si];
+        r.p99_us = spec_p99_us[si];
+        r.steady_gbps = payload_gbps(static_cast<uint64_t>(threads) * kBatch * S, spec_p50_us[si]);
+        r.sustained_gbps =
+            payload_gbps(static_cast<uint64_t>(threads) * total_pkts * S, spec_wall_us[si]);
+        r.verified = 1;
+        r.notes = "batches=" + std::to_string(num_batches) +
+                  ";pkts=" + std::to_string(total_pkts) +
+                  (use_shared_src ? ";shared_src" : ";priv_src");
+    }
+    return results;
+}
+
+std::vector<DiodeBenchResult> bench_diode_receiver_group(
+    IsaLevel isa,
+    int threads,
+    uint32_t K,
+    uint32_t S,
+    bool full,
+    const TimingBudget& budget,
+    const std::vector<int>& phys_cpus) noexcept {
+    threads = std::max(1, threads);
+    const std::vector<DiodeRecvScenario> scenarios = build_diode_recv_scenarios(K, full);
+    const uint64_t msg_bytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(S);
+    const size_t max_rep_bytes = FountainEncoder::max_repair_wire_bytes(S);
+
+    std::vector<DiodeBenchResult> results(scenarios.size());
+    for (size_t si = 0u; si < scenarios.size(); ++si) {
+        DiodeBenchResult& r = results[si];
+        r.isa = isa_slug(isa);
+        r.role = "receiver";
+        r.threads = threads;
+        r.scale_mode = (threads == 1) ? "single_stream" : "multi_stream";
+        r.K = K;
+        r.S = S;
+        r.scenario = scenarios[si].name;
+        r.start_coord = scenarios[si].start_coord;
+        r.batch_or_e0 = scenarios[si].e0;
+    }
+
+    FountainConfig cfg{};
+    const size_t enc_ws_req = FountainEncoder::required_workspace_bytes(K, S, cfg);
+    const size_t enc_sc_req = FountainEncoder::required_emit_set_scratch_bytes(K, S, K, 1u);
+    const size_t dec_ws_req = FountainDecoder::required_workspace_bytes(K, S, cfg, 1u);
+    const size_t max_rep_buf_bytes = static_cast<size_t>(K) * max_rep_bytes;
+
+    if (threads == 1) {
+        pin_thread_to_cpu(phys_cpus[0]);
+        struct AffinityRestore {
+            const std::vector<int>& cpus;
+            ~AffinityRestore() noexcept { pin_thread_to_cpus(cpus, cpus.size()); }
+        } restore_guard{phys_cpus};
+
+        AlignedBuf src_buf, rec_buf, rep_buf;
+        Workspace enc_ws, enc_sc, dec_ws;
+        if (!src_buf.allocate(msg_bytes) ||
+            !rec_buf.allocate(msg_bytes) ||
+            !rep_buf.allocate(max_rep_buf_bytes) ||
+            !enc_ws.reserve(enc_ws_req) ||
+            !enc_sc.reserve(enc_sc_req) ||
+            !dec_ws.reserve(dec_ws_req)) {
+            for (auto& r : results) {
+                r.status = "oom";
+                r.notes = "diode_recv_1t_oom";
+            }
+            return results;
+        }
+        fill_deterministic_bytes(src_buf.data(), msg_bytes, kSeedPayloadBase,
+                                 (uint64_t{K} << 20u) ^ S ^ 0xD10DE2u);
+        std::vector<const uint8_t*> src_ptrs(K);
+        std::vector<uint8_t*> rec_ptrs(K);
+        for (uint32_t i = 0u; i < K; ++i) {
+            src_ptrs[i] = src_buf.data() + static_cast<size_t>(i) * S;
+            rec_ptrs[i] = rec_buf.data() + static_cast<size_t>(i) * S;
+        }
+
+        FountainEncoder enc;
+        enc_ws.reset();
+        if (!is_ok(enc.reset(K, S, enc_ws, cfg)) ||
+            !is_ok(enc.encode_block(src_ptrs.data()))) {
+            std::abort();
+        }
+        FountainDecoder dec;
+
+        for (size_t si = 0u; si < scenarios.size(); ++si) {
+            const DiodeRecvScenario& sc = scenarios[si];
+            DiodeBenchResult& r = results[si];
+            std::vector<uint32_t> rep_ids;
+            rep_ids.reserve(sc.e0);
+            for (uint32_t id : sc.received_ids) {
+                if (id >= K) rep_ids.push_back(id);
+            }
+            Mode1TraceEmitter emitter;
+            if (!emitter.init(K, S, cfg, rep_ids, rep_buf.data(), max_rep_bytes, false)) {
+                r.status = "oom";
+                r.notes = "emitter_oom";
+                continue;
+            }
+            enc_sc.reset();
+            emitter.emit(enc, enc_sc, ParallelForFn{});
+            const size_t* rep_lens = emitter.rep_lens();
+
+            std::vector<const uint8_t*> pkt_ptrs(K);
+            std::vector<size_t> pkt_lens(K);
+            size_t rc = 0u;
+            for (uint32_t i = 0u; i < K; ++i) {
+                const uint32_t id = sc.received_ids[i];
+                if (id < K) {
+                    pkt_ptrs[i] = src_ptrs[id];
+                    pkt_lens[i] = S;
+                } else {
+                    pkt_ptrs[i] = rep_buf.data() + rc * max_rep_bytes;
+                    pkt_lens[i] = rep_lens[rc];
+                    ++rc;
+                }
+            }
+
+            char ctx[192];
+            std::snprintf(ctx, sizeof(ctx), "diode_recv_1t_%s K=%u S=%u %s",
+                          r.isa.c_str(), K, S, sc.name.c_str());
+
+            TimingBudget dec_b = budget;
+            if (full) {
+                dec_b.warmup = 2;
+                dec_b.min_samples = 7;
+                dec_b.max_samples = 201;
+                dec_b.target_ms = 120.0;
+                dec_b.max_ms = 1200.0;
+            }
+            const LatencyStats st = run_timed_verified(
+                [&]() noexcept { std::memset(rec_buf.data(), 0xA5, msg_bytes); },
+                [&]() noexcept {
+                    dec_ws.reset();
+                    if (!is_ok(dec.decode_block(K, S, sc.received_ids.data(), pkt_ptrs.data(),
+                                                pkt_lens.data(), K, rec_ptrs.data(), dec_ws,
+                                                ParallelForFn{}, cfg))) {
+                        std::abort();
+                    }
+                    do_not_optimize_ptr(rec_buf.data());
+                },
+                [&]() noexcept {
+                    verify_memcmp_or_abort(src_buf.data(), rec_buf.data(), msg_bytes, ctx);
+                },
+                dec_b);
+
+            const FountainDecodeStats dst = dec.last_stats();
+            r.tier = tier_name(dst.active_tier);
+            r.regime = fountain_regime_name(dst.regime);
+            r.p50_us = st.p50_us;
+            r.p99_us = st.p99_us;
+            r.steady_gbps = payload_gbps(msg_bytes, st.p50_us);
+            r.sustained_gbps = r.steady_gbps;
+            r.verified = 1;
+            const uint32_t max_coord =
+                rep_ids.empty() ? (K - 1u) : (next_pow2(K) + (rep_ids.back() - K));
+            r.notes = "e0=" + std::to_string(sc.e0) + ";max_coord=" + std::to_string(max_coord);
+        }
+        return results;
+    }
+
+    // Multi-stream (threads > 1): independent per-core FountainDecoder streams
+    const bool use_shared_in =
+        (static_cast<uint64_t>(threads) * msg_bytes) > (uint64_t{16u} << 30u);
+    AlignedBuf shared_src_buf, shared_rep_buf;
+    std::vector<size_t> shared_rep_lens;
+    if (use_shared_in) {
+        if (!shared_src_buf.allocate(msg_bytes) || !shared_rep_buf.allocate(max_rep_buf_bytes)) {
+            for (auto& r : results) {
+                r.status = "oom";
+                r.notes = "diode_recv_mt_shared_in_oom";
+            }
+            return results;
+        }
+        fill_deterministic_bytes(shared_src_buf.data(), msg_bytes, kSeedPayloadBase,
+                                 (uint64_t{K} << 20u) ^ S ^ 0xD10DE77u);
+    }
+
+    std::atomic<int> start_gate{0};
+    std::atomic<bool> oom_flag{false};
+    std::atomic<int> dyn_iters{1};
+    SpinBarrier barrier(threads);
+
+    std::vector<double> spec_p50_us(scenarios.size(), 0.0);
+    std::vector<double> spec_p99_us(scenarios.size(), 0.0);
+    std::vector<const char*> spec_tier(scenarios.size(), "");
+    std::vector<const char*> spec_regime(scenarios.size(), "");
+
+    auto worker = [&](int tid) noexcept {
+        for (;;) {
+            const int g = start_gate.load(std::memory_order_acquire);
+            if (g < 0) return;
+            if (g > 0) break;
+            std::this_thread::yield();
+        }
+        pin_thread_to_cpu(phys_cpus[static_cast<size_t>(tid) % phys_cpus.size()]);
+
+        AlignedBuf priv_src, rec_buf, priv_rep;
+        Workspace enc_ws, enc_sc, dec_ws;
+        const bool need_local_enc = (!use_shared_in) || (tid == 0);
+        const bool ok =
+            (use_shared_in || (priv_src.allocate(msg_bytes) && priv_rep.allocate(max_rep_buf_bytes))) &&
+            rec_buf.allocate(msg_bytes) &&
+            dec_ws.reserve(dec_ws_req) &&
+            (!need_local_enc || (enc_ws.reserve(enc_ws_req) && enc_sc.reserve(enc_sc_req)));
+        if (!ok) {
+            oom_flag.store(true, std::memory_order_relaxed);
+            barrier.arrive_and_wait();
+            return;
+        }
+
+        const uint8_t* const src_data = use_shared_in ? shared_src_buf.data() : priv_src.data();
+        if (!use_shared_in) {
+            fill_deterministic_bytes(priv_src.data(), msg_bytes, kSeedPayloadBase,
+                                     (uint64_t{K} << 20u) ^ (uint64_t{S} << 4u) ^
+                                     static_cast<uint64_t>(tid) ^ 0xD10DE77u);
+        }
+        std::vector<const uint8_t*> src_ptrs(K);
+        std::vector<uint8_t*> rec_ptrs(K);
+        for (uint32_t i = 0u; i < K; ++i) {
+            src_ptrs[i] = src_data + static_cast<size_t>(i) * S;
+            rec_ptrs[i] = rec_buf.data() + static_cast<size_t>(i) * S;
+        }
+
+        FountainEncoder enc;
+        if (need_local_enc) {
+            enc_ws.reset();
+            if (!is_ok(enc.reset(K, S, enc_ws, cfg)) ||
+                !is_ok(enc.encode_block(src_ptrs.data()))) {
+                std::abort();
+            }
+        }
+        FountainDecoder dec;
+
+        barrier.arrive_and_wait();
+        if (oom_flag.load(std::memory_order_acquire)) return;
+
+        for (size_t si = 0u; si < scenarios.size(); ++si) {
+            const DiodeRecvScenario& sc = scenarios[si];
+            std::vector<uint32_t> rep_ids;
+            rep_ids.reserve(sc.e0);
+            for (uint32_t id : sc.received_ids) {
+                if (id >= K) rep_ids.push_back(id);
+            }
+
+            const uint8_t* rep_data = use_shared_in ? shared_rep_buf.data() : priv_rep.data();
+            Mode1TraceEmitter local_emitter;
+            if (!use_shared_in) {
+                if (!local_emitter.init(K, S, cfg, rep_ids, priv_rep.data(), max_rep_bytes, false)) {
+                    std::abort();
+                }
+                enc_sc.reset();
+                local_emitter.emit(enc, enc_sc, ParallelForFn{});
+            } else {
+                barrier.arrive_and_wait();
+                if (tid == 0) {
+                    if (!local_emitter.init(K, S, cfg, rep_ids, shared_rep_buf.data(),
+                                            max_rep_bytes, false)) {
+                        std::abort();
+                    }
+                    enc_sc.reset();
+                    local_emitter.emit(enc, enc_sc, ParallelForFn{});
+                    shared_rep_lens.assign(local_emitter.rep_lens(),
+                                           local_emitter.rep_lens() + rep_ids.size());
+                }
+                barrier.arrive_and_wait();
+            }
+            const size_t* rep_lens =
+                use_shared_in ? shared_rep_lens.data() : local_emitter.rep_lens();
+
+            std::vector<const uint8_t*> pkt_ptrs(K);
+            std::vector<size_t> pkt_lens(K);
+            size_t rc = 0u;
+            for (uint32_t i = 0u; i < K; ++i) {
+                const uint32_t id = sc.received_ids[i];
+                if (id < K) {
+                    pkt_ptrs[i] = src_ptrs[id];
+                    pkt_lens[i] = S;
+                } else {
+                    pkt_ptrs[i] = rep_data + rc * max_rep_bytes;
+                    pkt_lens[i] = rep_lens[rc];
+                    ++rc;
+                }
+            }
+
+            char ctx[192];
+            std::snprintf(ctx, sizeof(ctx), "diode_recv_mt_%s t=%d w=%d K=%u S=%u %s",
+                          isa_slug(isa), threads, tid, K, S, sc.name.c_str());
+
+            // Warmup + bit-exact verify + calibrate iteration count
+            std::memset(rec_buf.data(), 0xA5, msg_bytes);
+            const auto w0 = barrier.arrive_and_wait();
+            dec_ws.reset();
+            if (!is_ok(dec.decode_block(K, S, sc.received_ids.data(), pkt_ptrs.data(),
+                                        pkt_lens.data(), K, rec_ptrs.data(), dec_ws,
+                                        ParallelForFn{}, cfg))) {
+                std::abort();
+            }
+            const auto w1 = barrier.arrive_and_wait();
+            verify_memcmp_or_abort(src_data, rec_buf.data(), msg_bytes, ctx);
+
+            if (tid == 0) {
+                const double warm_ms = elapsed_us(w0, w1) * 1e-3;
+                int iters = full ? 11 : 3;
+                if (warm_ms > 400.0) iters = full ? 3 : 2;
+                else if (warm_ms > 100.0) iters = full ? 5 : 2;
+                else if (warm_ms < 5.0 && full) iters = 15;
+                dyn_iters.store(iters, std::memory_order_release);
+                const FountainDecodeStats dst = dec.last_stats();
+                spec_tier[si] = tier_name(dst.active_tier);
+                spec_regime[si] = fountain_regime_name(dst.regime);
+            }
+            barrier.arrive_and_wait();
+            const int iters = dyn_iters.load(std::memory_order_acquire);
+
+            std::vector<double> wall_us;
+            if (tid == 0) wall_us.reserve(static_cast<size_t>(iters));
+            for (int it = 0; it < iters; ++it) {
+                std::memset(rec_buf.data(), 0xA5, msg_bytes);
+                const auto d0 = barrier.arrive_and_wait();
+                dec_ws.reset();
+                if (!is_ok(dec.decode_block(K, S, sc.received_ids.data(), pkt_ptrs.data(),
+                                            pkt_lens.data(), K, rec_ptrs.data(), dec_ws,
+                                            ParallelForFn{}, cfg))) {
+                    std::abort();
+                }
+                const auto d1 = barrier.arrive_and_wait();
+                verify_memcmp_or_abort(src_data, rec_buf.data(), msg_bytes, ctx);
+                if (tid == 0) wall_us.push_back(elapsed_us(d0, d1));
+            }
+            if (tid == 0) {
+                const LatencyStats st = compute_stats(std::move(wall_us));
+                spec_p50_us[si] = st.p50_us;
+                spec_p99_us[si] = st.p99_us;
+            }
+        }
+    };
+
+    std::vector<std::thread> ths;
+    ths.reserve(static_cast<size_t>(threads));
+    for (int t = 0; t < threads; ++t) ths.emplace_back(worker, t);
+    start_gate.store(1, std::memory_order_release);
+    for (auto& th : ths) th.join();
+
+    if (oom_flag.load(std::memory_order_acquire)) {
+        for (auto& r : results) {
+            r.status = "oom";
+            r.notes = "diode_recv_mt_oom";
+        }
+        return results;
+    }
+
+    for (size_t si = 0u; si < scenarios.size(); ++si) {
+        DiodeBenchResult& r = results[si];
+        const DiodeRecvScenario& sc = scenarios[si];
+        r.tier = spec_tier[si];
+        r.regime = spec_regime[si];
+        r.p50_us = spec_p50_us[si];
+        r.p99_us = spec_p99_us[si];
+        r.steady_gbps = payload_gbps(static_cast<uint64_t>(threads) * msg_bytes, spec_p50_us[si]);
+        r.sustained_gbps = r.steady_gbps;
+        r.verified = 1;
+        const uint32_t max_id = sc.received_ids.back();
+        const uint32_t max_coord = (max_id < K) ? max_id : (next_pow2(K) + (max_id - K));
+        r.notes = "e0=" + std::to_string(sc.e0) +
+                  ";max_coord=" + std::to_string(max_coord) +
+                  (use_shared_in ? ";shared_in" : ";priv_in");
+    }
+    return results;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -3822,7 +4816,7 @@ int main(int argc, char** argv) {
     if (!cli.csv_dir.empty()) mkdir_p(cli.csv_dir);
     if (!cli.comp_csv_dir.empty()) mkdir_p(cli.comp_csv_dir);
 
-    CsvFile csv_m1, csv_ttfr, csv_hor, csv_mc, csv_m2;
+    CsvFile csv_m1, csv_ttfr, csv_hor, csv_mc, csv_m2, csv_diode;
     CsvFile csv_sf_m1_setup, csv_sf_m1_rep, csv_sf_m1_rec, csv_sf_m2_prog, csv_sf_m2_burst;
     CsvFile comp_m1, comp_mc, comp_m2;
 
@@ -3832,6 +4826,7 @@ int main(int argc, char** argv) {
     bool run_mc = false;
     bool run_m2 = false;
     bool run_sf = false;
+    bool run_diode = false;
     {
         size_t pos = 0u;
         while (pos < cli.suite.size()) {
@@ -3853,6 +4848,8 @@ int main(int argc, char** argv) {
                 run_m2 = true;
             } else if (tok == "streaming_file") {
                 run_sf = true;
+            } else if (tok == "diode") {
+                run_diode = true;
             } else if (!tok.empty()) {
                 std::fprintf(stderr, "[FATAL] Unknown --suite token: %s\n", tok.c_str());
                 std::exit(1);
@@ -3920,6 +4917,13 @@ int main(int argc, char** argv) {
             csv_sf_m2_burst.open(cli.csv_dir + "/serval_stream_m2_bursts.csv",
                 "isa,W,S,repair_rate_pct,burst_e,status,burst_rec_p50_us,burst_rec_p99_us,"
                 "decode_gbps,verified,notes",
+                cli.append_csv);
+        }
+        if (run_diode) {
+            csv_diode.open(cli.csv_dir + "/serval_diode.csv",
+                "isa,role,threads,scale_mode,K,S,scenario,start_coord,batch_or_e0,status,"
+                "tier,regime,setup_us,rebase_us,p50_us,p99_us,steady_gbps,sustained_gbps,"
+                "verified,notes",
                 cli.append_csv);
         }
     }
@@ -4515,6 +5519,103 @@ int main(int argc, char** argv) {
                                     br.decode_gbps, br.verified, csv_escape(br.notes).c_str());
                                 std::fflush(csv_sf_m2_burst.handle());
                             }
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("\n");
+    }
+
+    // ========================================================================
+    // 7. Optical-Diode Steady-State Sender & Late-Join / Straddling Receiver
+    // ========================================================================
+    if (run_diode) {
+        std::vector<int> diode_threads;
+        if (cli.threads_arg != "auto" && !cli.threads_arg.empty()) {
+            diode_threads = thread_counts;
+        } else {
+            diode_threads.push_back(1);
+            const int mt = cli.full ? std::min(64, max_phys) : std::min(8, max_phys);
+            if (mt > 1) diode_threads.push_back(mt);
+        }
+
+        // 7A. Diode Steady-State Sender (batch = 256, pinned 1T + multi-stream)
+        std::printf("## 7A. Optical-Diode Steady-State Sender (`batch = 256`, Tier 2 / `1M` / `4B+333`)\n\n");
+        std::printf("| ISA | T | Scale Mode | K | S | Scenario | Start Coord | Tier | Setup (us) | Rebase/1st (us) | Batch p50 / p99 (us) | Steady GB/s | Sustained GB/s | Ver |\n");
+        std::printf("|---|---:|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|\n");
+
+        const std::vector<uint32_t> sender_ss = {1408u, 65536u};
+        for (IsaLevel isa : isas) {
+            ScopedIsaOverride guard(isa);
+            for (int t : diode_threads) {
+                for (uint32_t S : sender_ss) {
+                    const std::vector<uint32_t> sender_ks = cli.full
+                        ? std::vector<uint32_t>{128u, 256u, 1024u, 4096u, 16384u}
+                        : ((S == 1408u && t == 1)
+                               ? std::vector<uint32_t>{128u, 1024u}
+                               : std::vector<uint32_t>{1024u});
+                    if (!cli.full && t > 1 && S == 65536u) continue;
+                    for (uint32_t K : sender_ks) {
+                        const std::vector<DiodeBenchResult> rows =
+                            bench_diode_sender_group(isa, t, K, S, cli.full, phys_cpus);
+                        for (const auto& r : rows) {
+                            if (r.status == "ok") {
+                                std::printf("| `%s` | %d | `%s` | %u | %u | `%s` | %u | %s | %.1f | %.1f | %.1f / %.1f | %.3f | **%.3f** | %d |\n",
+                                            r.isa.c_str(), r.threads, r.scale_mode.c_str(),
+                                            r.K, r.S, r.scenario.c_str(), r.start_coord,
+                                            r.tier.c_str(), r.setup_us, r.rebase_us,
+                                            r.p50_us, r.p99_us, r.steady_gbps, r.sustained_gbps,
+                                            r.verified);
+                            } else {
+                                std::printf("| `%s` | %d | `%s` | %u | %u | `%s` | %u | `%s` | - | - | - | - | - | %d |\n",
+                                            r.isa.c_str(), r.threads, r.scale_mode.c_str(),
+                                            r.K, r.S, r.scenario.c_str(), r.start_coord,
+                                            r.status.c_str(), r.verified);
+                            }
+                            std::fflush(stdout);
+                            write_diode_csv_row(csv_diode, r);
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("\n");
+
+        // 7B. Diode Receiver (Late-Join & ID-Space Straddling Corner Cases)
+        std::printf("## 7B. Optical-Diode Receiver (Late-Join & ID-Space Straddling Corner Cases)\n\n");
+        std::printf("| ISA | T | Scale Mode | K | S | Scenario | e_0 | Start Coord | Tier | Regime | Dec p50 / p99 (us) | Dec GB/s | Ver |\n");
+        std::printf("|---|---:|---|---:|---:|---|---:|---:|---|---|---:|---:|---:|\n");
+
+        const std::vector<uint32_t> recv_ss = {1408u, 65536u};
+        for (IsaLevel isa : isas) {
+            ScopedIsaOverride guard(isa);
+            for (int t : diode_threads) {
+                for (uint32_t S : recv_ss) {
+                    const std::vector<uint32_t> recv_ks = cli.full
+                        ? std::vector<uint32_t>{128u, 256u, 1000u, 1024u, 4096u, 16384u}
+                        : ((S == 1408u && t == 1)
+                               ? std::vector<uint32_t>{128u, 1000u, 1024u}
+                               : std::vector<uint32_t>{1024u});
+                    if (!cli.full && t > 1 && S == 65536u) continue;
+                    for (uint32_t K : recv_ks) {
+                        const std::vector<DiodeBenchResult> rows =
+                            bench_diode_receiver_group(isa, t, K, S, cli.full, budget, phys_cpus);
+                        for (const auto& r : rows) {
+                            if (r.status == "ok") {
+                                std::printf("| `%s` | %d | `%s` | %u | %u | `%s` | %u | %u | %s | %s | %.1f / %.1f | **%.3f** | %d |\n",
+                                            r.isa.c_str(), r.threads, r.scale_mode.c_str(),
+                                            r.K, r.S, r.scenario.c_str(), r.batch_or_e0,
+                                            r.start_coord, r.tier.c_str(), r.regime.c_str(),
+                                            r.p50_us, r.p99_us, r.sustained_gbps, r.verified);
+                            } else {
+                                std::printf("| `%s` | %d | `%s` | %u | %u | `%s` | %u | %u | `%s` | - | - | - | %d |\n",
+                                            r.isa.c_str(), r.threads, r.scale_mode.c_str(),
+                                            r.K, r.S, r.scenario.c_str(), r.batch_or_e0,
+                                            r.start_coord, r.status.c_str(), r.verified);
+                            }
+                            std::fflush(stdout);
+                            write_diode_csv_row(csv_diode, r);
                         }
                     }
                 }
