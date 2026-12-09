@@ -48,7 +48,7 @@ constexpr size_t kSatMaxWsBytes =
 }
 
 // Single-writer lazy initialization (blocking waiters via atomic::wait) with
-// lock-free ready reads, zero global ctors, and zero __cxa_guard for constant
+// one acquire load on a ready hit, zero global ctors, and zero __cxa_guard for constant
 // FWHT locator kernel spectra k0_hat (shift = 0) and Block-1 ks1_hat (shift = omega(2^t)).
 // Every t >= 1 slice starts on a 64-byte boundary (multiple of 16 uint32_t).
 [[nodiscard]] constexpr size_t fwht_cache_offset(uint32_t t) noexcept {
