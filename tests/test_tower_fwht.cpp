@@ -1602,8 +1602,10 @@ void test_dispatch_workspace_and_thread_pool() {
         }
     }
 
-    // Verify serval:: and cheetah_rateless:: aliases agree at runtime
-    REQUIRE(serval::active_isa() == serval::active_isa());
+    // Verify the cheetah_rateless:: (and, when enabled, legacy cheetah::) aliases agree at runtime
+#if !defined(CHEETAH_RS_H) && !defined(SERVAL_NO_CHEETAH_ALIAS)
+    REQUIRE(cheetah::active_isa() == serval::active_isa());
+#endif
     REQUIRE(cheetah_rateless::active_isa() == serval::active_isa());
     REQUIRE(serval::alias_free_row_stride(16384u) == 16448u);
 
