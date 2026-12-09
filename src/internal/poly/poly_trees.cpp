@@ -7,8 +7,9 @@
 
 #if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
     defined(__PCLMUL__) || defined(__POPCNT__) || defined(__BMI__) || defined(__BMI2__) ||   \
-    defined(__LZCNT__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||       \
-    defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || defined(__AVX512F__)
+    defined(__LZCNT__) || defined(__MOVBE__) || defined(__FMA__) || defined(__F16C__) ||     \
+    defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || \
+    defined(__AVX512F__)
 # error "src/internal/poly/poly_trees.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -19,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 
 namespace cheetah::poly {
@@ -999,7 +1001,8 @@ bool poly_mul_monomial_t(const T* a,
                          size_t len_b,
                          T* out,
                          size_t out_len,
-                         Workspace& ws) noexcept {
+                         Workspace& ws,
+                         size_t fft_limit = FieldTraits<T>::kMaxFftSize) noexcept {
     if (out_len == 0u) {
         return true;
     }
@@ -1018,8 +1021,10 @@ bool poly_mul_monomial_t(const T* a,
     }
     const size_t full_len = eff_a + eff_b - 1u;
     const size_t fft_size = next_pow2_size(full_len);
+    const bool valid_limit = (fft_limit >= 64u && is_pow2_size(fft_limit) &&
+                              fft_limit <= FieldTraits<T>::kMaxFftSize);
 
-    if (eff_a <= 32u || eff_b <= 32u || fft_size == 0u || fft_size > FieldTraits<T>::kMaxFftSize) {
+    if (eff_a <= 32u || eff_b <= 32u || !valid_limit) {
         std::memset(out, 0, out_len * sizeof(T));
         for (size_t i = 0u; i < eff_a; ++i) {
             const T ai = a[i];
@@ -1030,6 +1035,86 @@ bool poly_mul_monomial_t(const T* a,
             for (size_t j = 0u; j < j_max; ++j) {
                 if (b[j] != 0u) {
                     out[i + j] = static_cast<T>(out[i + j] ^ FieldTraits<T>::mul(ai, b[j]));
+                }
+            }
+        }
+        return true;
+    }
+
+    // Block-split O(n log n) convolution whenever the full transform exceeds `fft_limit`
+    // (e.g., valid GF32 n = 2^24 products needing size 2^25, or GF8 deg >= 256).
+    if (fft_size == 0u || fft_size > fft_limit) {
+        std::memset(out, 0, out_len * sizeof(T));
+        const size_t B = fft_limit >> 1u;
+        const size_t num_a = (eff_a - 1u) / B + 1u;
+        const size_t num_b = (eff_b - 1u) / B + 1u;
+
+        Workspace::Scope scope(ws);
+        T* buf_a = ws.alloc<T>(fft_limit);
+        T* buf_b = ws.alloc<T>(fft_limit);
+        if (!buf_a || !buf_b) {
+            return false;
+        }
+        const auto& tbl = gf16_log_exp_tables();
+        for (size_t p = 0u; p < num_a; ++p) {
+            const size_t a_off = p * B;
+            if (a_off >= out_len) {
+                break;
+            }
+            const size_t a_len = (eff_a - a_off < B) ? (eff_a - a_off) : B;
+            bool a_transformed = false;
+
+            for (size_t q = 0u; q < num_b; ++q) {
+                const size_t b_off = q * B;
+                if (b_off >= out_len - a_off) {
+                    break;
+                }
+                const size_t dst_off = a_off + b_off;
+                const size_t b_len = (eff_b - b_off < B) ? (eff_b - b_off) : B;
+                const size_t prod_len = a_len + b_len - 1u;
+                const size_t add_len = (out_len - dst_off < prod_len) ? (out_len - dst_off) : prod_len;
+
+                if (a_len <= 32u || b_len <= 32u) {
+                    for (size_t i = 0u; i < a_len && i < add_len; ++i) {
+                        const T ai = a[a_off + i];
+                        if (ai == 0u) {
+                            continue;
+                        }
+                        const size_t j_max = (b_len < add_len - i) ? b_len : (add_len - i);
+                        for (size_t j = 0u; j < j_max; ++j) {
+                            const T bj = b[b_off + j];
+                            if (bj != 0u) {
+                                out[dst_off + i + j] = static_cast<T>(
+                                    out[dst_off + i + j] ^ field_mul_with_tbl<T>(ai, bj, tbl));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if (!a_transformed) {
+                    std::memcpy(buf_a, a + a_off, a_len * sizeof(T));
+                    if (a_len < fft_limit) {
+                        std::memset(buf_a + a_len, 0, (fft_limit - a_len) * sizeof(T));
+                    }
+                    monomial_to_novel_t(buf_a, next_pow2_size(a_len));
+                    lch_fft_scalar_t(buf_a, static_cast<uint32_t>(fft_limit), T{0});
+                    a_transformed = true;
+                }
+
+                std::memcpy(buf_b, b + b_off, b_len * sizeof(T));
+                if (b_len < fft_limit) {
+                    std::memset(buf_b + b_len, 0, (fft_limit - b_len) * sizeof(T));
+                }
+                monomial_to_novel_t(buf_b, next_pow2_size(b_len));
+                lch_fft_scalar_t(buf_b, static_cast<uint32_t>(fft_limit), T{0});
+                for (size_t i = 0u; i < fft_limit; ++i) {
+                    buf_b[i] = field_mul_with_tbl<T>(buf_a[i], buf_b[i], tbl);
+                }
+                lch_ifft_scalar_t(buf_b, static_cast<uint32_t>(fft_limit), T{0});
+                novel_to_monomial_t(buf_b, fft_limit);
+                for (size_t i = 0u; i < add_len; ++i) {
+                    out[dst_off + i] = static_cast<T>(out[dst_off + i] ^ buf_b[i]);
                 }
             }
         }
@@ -1066,6 +1151,120 @@ bool poly_mul_monomial_t(const T* a,
     std::memcpy(out, buf_a, copy_n * sizeof(T));
     if (copy_n < out_len) {
         std::memset(out + copy_n, 0, (out_len - copy_n) * sizeof(T));
+    }
+    return true;
+}
+
+// Block-split O(n log n) middle product in monomial basis:
+//   out[k] = (h * b)[win_lo + k]  for k in [0, out_len)
+// using size-`fft_limit` LCH-FFT convolutions (`B = fft_limit / 2`) whenever the full
+// convolution size exceeds `fft_limit`.
+template <typename T>
+bool poly_middle_product_block_split_t(const T* h,
+                                       size_t len_h,
+                                       const T* b,
+                                       size_t len_b,
+                                       size_t win_lo,
+                                       T* out,
+                                       size_t out_len,
+                                       Workspace& ws,
+                                       size_t fft_limit,
+                                       const Gf16LogExpTables& tbl) noexcept {
+    if (out_len == 0u) {
+        return true;
+    }
+    if (!h || !b || !out || len_h == 0u || len_b == 0u ||
+        fft_limit < 64u || !is_pow2_size(fft_limit) || fft_limit > FieldTraits<T>::kMaxFftSize) {
+        return false;
+    }
+    std::memset(out, 0, out_len * sizeof(T));
+    const size_t win_hi = win_lo + out_len;
+    const size_t B = fft_limit >> 1u;
+    const size_t num_h = (len_h - 1u) / B + 1u;
+    const size_t num_b = (len_b - 1u) / B + 1u;
+
+    Workspace::Scope scope(ws);
+    T* buf_h = ws.alloc<T>(fft_limit);
+    T* buf_b = ws.alloc<T>(fft_limit);
+    if (!buf_h || !buf_b) {
+        return false;
+    }
+
+    for (size_t p = 0u; p < num_h; ++p) {
+        const size_t h_off = p * B;
+        if (h_off >= win_hi) {
+            break;
+        }
+        const size_t h_len = (len_h - h_off < B) ? (len_h - h_off) : B;
+        bool h_transformed = false;
+
+        for (size_t q = 0u; q < num_b; ++q) {
+            const size_t b_off = q * B;
+            if (b_off >= win_hi - h_off) {
+                break;
+            }
+            const size_t b_len = (len_b - b_off < B) ? (len_b - b_off) : B;
+            const size_t prod_lo = h_off + b_off;
+            const size_t prod_len = h_len + b_len - 1u;
+            const size_t prod_hi = prod_lo + prod_len;
+            const size_t ov_lo = (prod_lo > win_lo) ? prod_lo : win_lo;
+            const size_t ov_hi = (prod_hi < win_hi) ? prod_hi : win_hi;
+            if (ov_lo >= ov_hi) {
+                continue;
+            }
+
+            if (h_len <= 32u || b_len <= 32u) {
+                for (size_t j = 0u; j < b_len; ++j) {
+                    const T bj = b[b_off + j];
+                    if (bj == 0u) {
+                        continue;
+                    }
+                    const size_t base = prod_lo + j;
+                    if (base >= ov_hi) {
+                        break;
+                    }
+                    const size_t i_lo = (ov_lo > base) ? (ov_lo - base) : 0u;
+                    const size_t i_lim = ov_hi - base;
+                    const size_t i_hi = (i_lim < h_len) ? i_lim : h_len;
+                    for (size_t i = i_lo; i < i_hi; ++i) {
+                        const T hi_val = h[h_off + i];
+                        if (hi_val != 0u) {
+                            out[(base + i) - win_lo] = static_cast<T>(
+                                out[(base + i) - win_lo] ^ field_mul_with_tbl<T>(hi_val, bj, tbl));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (!h_transformed) {
+                std::memcpy(buf_h, h + h_off, h_len * sizeof(T));
+                if (h_len < fft_limit) {
+                    std::memset(buf_h + h_len, 0, (fft_limit - h_len) * sizeof(T));
+                }
+                monomial_to_novel_t(buf_h, next_pow2_size(h_len));
+                lch_fft_scalar_t(buf_h, static_cast<uint32_t>(fft_limit), T{0});
+                h_transformed = true;
+            }
+
+            std::memcpy(buf_b, b + b_off, b_len * sizeof(T));
+            if (b_len < fft_limit) {
+                std::memset(buf_b + b_len, 0, (fft_limit - b_len) * sizeof(T));
+            }
+            monomial_to_novel_t(buf_b, next_pow2_size(b_len));
+            lch_fft_scalar_t(buf_b, static_cast<uint32_t>(fft_limit), T{0});
+            for (size_t i = 0u; i < fft_limit; ++i) {
+                buf_b[i] = field_mul_with_tbl<T>(buf_h[i], buf_b[i], tbl);
+            }
+            lch_ifft_scalar_t(buf_b, static_cast<uint32_t>(fft_limit), T{0});
+            novel_to_monomial_t(buf_b, fft_limit);
+            const size_t dst_start = ov_lo - win_lo;
+            const size_t src_start = ov_lo - prod_lo;
+            const size_t count = ov_hi - ov_lo;
+            for (size_t i = 0u; i < count; ++i) {
+                out[dst_start + i] = static_cast<T>(out[dst_start + i] ^ buf_b[src_start + i]);
+            }
+        }
     }
     return true;
 }
@@ -1215,7 +1414,8 @@ bool poly_inv_series_char2_t(const T* m_rev,
                              size_t m_rev_len,
                              size_t k,
                              T* g_out,
-                             Workspace& ws) noexcept {
+                             Workspace& ws,
+                             size_t fft_limit = FieldTraits<T>::kMaxFftSize) noexcept {
     if (k == 0u) {
         return true;
     }
@@ -1238,7 +1438,7 @@ bool poly_inv_series_char2_t(const T* m_rev,
             g_sq[2u * i] = FieldTraits<T>::sqr(g_out[i]);
         }
         const size_t m_use = (m_rev_len < nxt) ? m_rev_len : nxt;
-        if (!poly_mul_monomial_t(g_sq, nxt, m_rev, m_use, g_out, nxt, ws)) {
+        if (!poly_mul_monomial_t(g_sq, nxt, m_rev, m_use, g_out, nxt, ws, fft_limit)) {
             return false;
         }
         cur = nxt;
@@ -1788,18 +1988,16 @@ bool scalar_adjoint_eval_rec(uint32_t u,
         return true;
     }
 
-    if (lc >= tree.num_nodes || rc >= tree.num_nodes || rc == SubproductTree<T>::kNoChild) {
+    if (lc >= tree.num_nodes || rc >= tree.num_nodes || rc == SubproductTree<T>::kNoChild || lc == rc) {
         return false;
     }
-    if (tree.node_begin[lc] != lo || tree.node_end[lc] != tree.node_begin[rc] ||
-        tree.node_end[rc] != hi) {
+    const uint32_t mid = tree.node_end[lc];
+    if (tree.node_begin[lc] != lo || tree.node_begin[rc] != mid || tree.node_end[rc] != hi ||
+        !(lo < mid && mid < hi)) {
         return false;
     }
-    const uint32_t d_l = tree.node_deg(lc);
-    const uint32_t d_r = tree.node_deg(rc);
-    if (d_l == 0u || d_r == 0u || d_l + d_r != d) {
-        return false;
-    }
+    const uint32_t d_l = mid - lo;
+    const uint32_t d_r = hi - mid;
     const uint32_t S = next_pow2(d);
     if (S < 2u || S > FieldTraits<T>::kMaxFftSize || work_cap < S) {
         return false;
@@ -1871,7 +2069,8 @@ bool bostan_ls_eval_rec(uint32_t u,
                         const SubproductTree<T>& tree,
                         T* out_vals,
                         Workspace& ws,
-                        const Gf16LogExpTables& tbl) noexcept {
+                        const Gf16LogExpTables& tbl,
+                        size_t fft_limit = FieldTraits<T>::kMaxFftSize) noexcept {
     if (u >= tree.num_nodes) {
         return false;
     }
@@ -1945,7 +2144,7 @@ bool bostan_ls_eval_rec(uint32_t u,
         for (uint32_t i = 0u; i < d; ++i) {
             a_rev[i] = a_mon[d - i];
         }
-        if (!poly_mul_monomial_t(h_u, d, a_rev, d, r_rev, d, ws)) {
+        if (!poly_mul_monomial_t(h_u, d, a_rev, d, r_rev, d, ws, fft_limit)) {
             return false;
         }
         for (uint32_t m = lo; m < hi; ++m) {
@@ -1959,18 +2158,16 @@ bool bostan_ls_eval_rec(uint32_t u,
         return true;
     }
 
-    if (lc >= tree.num_nodes || rc >= tree.num_nodes || rc == SubproductTree<T>::kNoChild) {
+    if (lc >= tree.num_nodes || rc >= tree.num_nodes || rc == SubproductTree<T>::kNoChild || lc == rc) {
         return false;
     }
-    if (tree.node_begin[lc] != lo || tree.node_end[lc] != tree.node_begin[rc] ||
-        tree.node_end[rc] != hi) {
+    const uint32_t mid = tree.node_end[lc];
+    if (tree.node_begin[lc] != lo || tree.node_begin[rc] != mid || tree.node_end[rc] != hi ||
+        !(lo < mid && mid < hi)) {
         return false;
     }
-    const uint32_t d_l = tree.node_deg(lc);
-    const uint32_t d_r = tree.node_deg(rc);
-    if (d_l == 0u || d_r == 0u || d_l + d_r != d) {
-        return false;
-    }
+    const uint32_t d_l = mid - lo;
+    const uint32_t d_r = hi - mid;
     const T* a_l_nov = tree.node_poly(lc);
     const T* a_r_nov = tree.node_poly(rc);
     if (a_l_nov[d_l] != T{1} || a_r_nov[d_r] != T{1}) {
@@ -1991,9 +2188,11 @@ bool bostan_ls_eval_rec(uint32_t u,
     if (p_l == 0u || p_r == 0u || std::countr_zero(p_l) > 32 || std::countr_zero(p_r) > 32) {
         return false;
     }
+    const bool valid_limit = (fft_limit >= 64u && is_pow2_size(fft_limit) &&
+                              fft_limit <= FieldTraits<T>::kMaxFftSize);
 
-    if (d <= 48u || s_mul == 0u || s_mul > FieldTraits<T>::kMaxFftSize) {
-        // Direct middle product in monomial basis (0 FFT overhead for small nodes or > max FFT).
+    if (d <= 48u || !valid_limit) {
+        // Direct middle product in monomial basis (0 FFT overhead for small nodes).
         Workspace::Scope sb_scope(ws);
         const size_t p_max = (p_l > p_r) ? p_l : p_r;
         T* a_mon = ws.alloc<T>(p_max);
@@ -2033,6 +2232,47 @@ bool bostan_ls_eval_rec(uint32_t u,
                 }
             }
             h_r[i] = acc;
+        }
+    } else if (s_mul == 0u || s_mul > fft_limit) {
+        // Block-split O(n log n) middle products when s_mul > fft_limit (e.g., GF32 n = 2^24).
+        Workspace::Scope blk_scope(ws);
+        const size_t p_max = (p_l > p_r) ? p_l : p_r;
+        T* a_mon = ws.alloc<T>(p_max);
+        if (!a_mon) {
+            return false;
+        }
+        // Child L: H_l = (H_u * rev(A_R))[d_r .. d - 1]
+        std::memcpy(a_mon, a_r_nov, (static_cast<size_t>(d_r) + 1u) * sizeof(T));
+        if (static_cast<size_t>(d_r) + 1u < p_r) {
+            std::memset(a_mon + d_r + 1u, 0, (p_r - (static_cast<size_t>(d_r) + 1u)) * sizeof(T));
+        }
+        novel_to_monomial_t(a_mon, p_r);
+        for (uint32_t i = 0u, j = d_r; i < j; ++i, --j) {
+            const T tmp = a_mon[i];
+            a_mon[i] = a_mon[j];
+            a_mon[j] = tmp;
+        }
+        if (!poly_middle_product_block_split_t(
+                h_u, static_cast<size_t>(d), a_mon, static_cast<size_t>(d_r) + 1u,
+                static_cast<size_t>(d_r), h_l, static_cast<size_t>(d_l), ws, fft_limit, tbl)) {
+            return false;
+        }
+
+        // Child R: H_r = (H_u * rev(A_L))[d_l .. d - 1]
+        std::memcpy(a_mon, a_l_nov, (static_cast<size_t>(d_l) + 1u) * sizeof(T));
+        if (static_cast<size_t>(d_l) + 1u < p_l) {
+            std::memset(a_mon + d_l + 1u, 0, (p_l - (static_cast<size_t>(d_l) + 1u)) * sizeof(T));
+        }
+        novel_to_monomial_t(a_mon, p_l);
+        for (uint32_t i = 0u, j = d_l; i < j; ++i, --j) {
+            const T tmp = a_mon[i];
+            a_mon[i] = a_mon[j];
+            a_mon[j] = tmp;
+        }
+        if (!poly_middle_product_block_split_t(
+                h_u, static_cast<size_t>(d), a_mon, static_cast<size_t>(d_l) + 1u,
+                static_cast<size_t>(d_l), h_r, static_cast<size_t>(d_r), ws, fft_limit, tbl)) {
+            return false;
         }
     } else {
         // Shared-FFT middle products: 1 FFT(H_u) reused across both children!
@@ -2091,8 +2331,119 @@ bool bostan_ls_eval_rec(uint32_t u,
         std::memcpy(h_r, buf_a + d_l, static_cast<size_t>(d_r) * sizeof(T));
     }
 
-    return bostan_ls_eval_rec(lc, h_l, tree, out_vals, ws, tbl) &&
-           bostan_ls_eval_rec(rc, h_r, tree, out_vals, ws, tbl);
+    return bostan_ls_eval_rec(lc, h_l, tree, out_vals, ws, tbl, fft_limit) &&
+           bostan_ls_eval_rec(rc, h_r, tree, out_vals, ws, tbl, fft_limit);
+}
+
+template <typename T>
+[[nodiscard]] constexpr uint64_t field_cardinality() noexcept {
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        return uint64_t{256u};
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        return uint64_t{65536u};
+    } else {
+        return uint64_t{1u} << 32u;
+    }
+}
+
+template <typename T>
+bool eval_multipoint_with_tree_bostan_t(const T* poly,
+                                        size_t poly_len,
+                                        const SubproductTree<T>& tree,
+                                        T* out_vals,
+                                        Workspace& ws,
+                                        size_t fft_limit) noexcept {
+    const uint32_t n = tree.num_roots;
+    const T* root_p = tree.root_poly();
+    if (root_p[n] != T{1}) {
+        return false;
+    }
+    const size_t pn = next_pow2_size(static_cast<size_t>(n));
+    const size_t p_root = next_pow2_size(static_cast<size_t>(n) + 1u);
+    if (pn == 0u || p_root == 0u || std::countr_zero(pn) > 32 || std::countr_zero(p_root) > 32) {
+        return false;
+    }
+    const auto& tbl = gf16_log_exp_tables();
+
+    Workspace::Scope root_scope(ws);
+    T* h_0 = ws.alloc<T>(n);
+    if (!h_0) {
+        return false;
+    }
+
+    {
+        Workspace::Scope setup_scope(ws);
+        T* r_mon = ws.alloc<T>(pn);
+        T* a_mon = ws.alloc<T>(p_root);
+        T* a_rev = ws.alloc<T>(n);
+        T* inv_a = ws.alloc<T>(n);
+        T* r_rev = ws.alloc<T>(n);
+        if (!r_mon || !a_mon || !a_rev || !inv_a || !r_rev) {
+            return false;
+        }
+
+        // Reduce `poly` mod `A_0(x)` into `r_mon[0..n-1]` (novel basis).
+        if (poly_len <= n) {
+            std::memcpy(r_mon, poly, poly_len * sizeof(T));
+            if (poly_len < pn) {
+                std::memset(r_mon + poly_len, 0, (pn - poly_len) * sizeof(T));
+            }
+        } else if (poly_len == static_cast<size_t>(n) + 1u) {
+            // Exact zero-division top-term fold (hot path for L_rep in Mode 1 locators!).
+            const T c_top = poly[n];
+            if (c_top == T{1}) {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    r_mon[i] = static_cast<T>(poly[i] ^ root_p[i]);
+                }
+            } else {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    r_mon[i] = static_cast<T>(poly[i] ^ field_mul_with_tbl<T>(c_top, root_p[i], tbl));
+                }
+            }
+            if (static_cast<size_t>(n) < pn) {
+                std::memset(r_mon + n, 0, (pn - static_cast<size_t>(n)) * sizeof(T));
+            }
+        } else {
+            if (!poly_rem_novel_t(poly, poly_len, root_p, n, r_mon, ws)) {
+                return false;
+            }
+            if (static_cast<size_t>(n) < pn) {
+                std::memset(r_mon + n, 0, (pn - static_cast<size_t>(n)) * sizeof(T));
+            }
+        }
+
+        bool all_zero = true;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (r_mon[i] != T{0}) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) {
+            std::memset(out_vals, 0, static_cast<size_t>(n) * sizeof(T));
+            return true;
+        }
+
+        novel_to_monomial_t(r_mon, pn);
+        std::memcpy(a_mon, root_p, (static_cast<size_t>(n) + 1u) * sizeof(T));
+        if (static_cast<size_t>(n) + 1u < p_root) {
+            std::memset(a_mon + n + 1u, 0, (p_root - (static_cast<size_t>(n) + 1u)) * sizeof(T));
+        }
+        novel_to_monomial_t(a_mon, p_root);
+
+        for (uint32_t i = 0u; i < n; ++i) {
+            a_rev[i] = a_mon[n - i];
+            r_rev[i] = r_mon[n - 1u - i];
+        }
+        if (!poly_inv_series_char2_t(a_rev, n, n, inv_a, ws, fft_limit)) {
+            return false;
+        }
+        if (!poly_mul_monomial_t(r_rev, n, inv_a, n, h_0, n, ws, fft_limit)) {
+            return false;
+        }
+    }
+
+    return bostan_ls_eval_rec(0u, h_0, tree, out_vals, ws, tbl, fft_limit);
 }
 
 template <typename T>
@@ -2110,6 +2461,12 @@ bool eval_multipoint_with_tree_t(const T* poly,
     if (tree.node_begin[0] != 0u || tree.node_end[0] != tree.num_roots) {
         return false;
     }
+    // Every novel-basis term X_bar_i with i >= |GF(2^b)| contains a vanishing factor
+    // s_b(x) == 0 everywhere on GF(2^b), so capping at field cardinality is exact for evaluation.
+    constexpr uint64_t kFieldCard = field_cardinality<T>();
+    if (static_cast<uint64_t>(poly_len) > kFieldCard) {
+        poly_len = static_cast<size_t>(kFieldCard);
+    }
     while (poly_len > 0u && poly[poly_len - 1u] == 0u) {
         --poly_len;
     }
@@ -2118,22 +2475,51 @@ bool eval_multipoint_with_tree_t(const T* poly,
         return true;
     }
 
-    // Direct fastpath for small point counts or tiny polynomials.
-    if (tree.num_roots <= 16u || poly_len <= 16u) {
-        for (uint32_t i = 0u; i < tree.num_roots; ++i) {
-            out_vals[i] = eval_novel_single_t(poly, poly_len, tree.roots[i]);
+    const uint32_t n = tree.num_roots;
+
+    // Direct fastpath for small point counts or tiny polynomials (overlap-safe for out_vals
+    // aliasing or overlapping poly and/or tree.roots).
+    if (n <= 16u || poly_len <= 16u) {
+        if (poly_len <= 16u) {
+            T poly_buf[16]{};
+            std::memcpy(poly_buf, poly, poly_len * sizeof(T));
+            const bool backward = std::less<const T*>{}(tree.roots, out_vals) &&
+                                  std::less<const T*>{}(out_vals, tree.roots + n);
+            if (backward) {
+                for (uint32_t i = n; i-- > 0u;) {
+                    out_vals[i] = eval_novel_single_t(poly_buf, poly_len, tree.roots[i]);
+                }
+            } else {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    out_vals[i] = eval_novel_single_t(poly_buf, poly_len, tree.roots[i]);
+                }
+            }
+        } else {
+            T tmp_vals[16]{};
+            for (uint32_t i = 0u; i < n; ++i) {
+                tmp_vals[i] = eval_novel_single_t(poly, poly_len, tree.roots[i]);
+            }
+            std::memcpy(out_vals, tmp_vals, static_cast<size_t>(n) * sizeof(T));
         }
         return true;
     }
 
     // For GF(2^8) with large evaluation counts: one 256-pt LCH-FFT evaluates ALL of GF(2^8)!
     if constexpr (std::is_same_v<T, uint8_t>) {
-        if (tree.num_roots >= 32u) {
+        if (n >= 32u) {
             uint8_t evals[256];
             fold_poly_to_coset_t(poly, poly_len, 8u, uint8_t{0u}, evals);
             lch_fft_scalar_t(evals, 256u, uint8_t{0u});
-            for (uint32_t i = 0u; i < tree.num_roots; ++i) {
-                out_vals[i] = evals[omega8_index(tree.roots[i])];
+            const bool backward = std::less<const uint8_t*>{}(tree.roots, out_vals) &&
+                                  std::less<const uint8_t*>{}(out_vals, tree.roots + n);
+            if (backward) {
+                for (uint32_t i = n; i-- > 0u;) {
+                    out_vals[i] = evals[omega8_index(tree.roots[i])];
+                }
+            } else {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    out_vals[i] = evals[omega8_index(tree.roots[i])];
+                }
             }
             return true;
         }
@@ -2141,21 +2527,28 @@ bool eval_multipoint_with_tree_t(const T* poly,
 
     // For GF(2^16) with >= 4096 roots: one 65536-pt LCH-FFT evaluates ALL of GF(2^16)!
     if constexpr (std::is_same_v<T, uint16_t>) {
-        if (tree.num_roots >= 4096u) {
+        if (n >= 4096u) {
             Workspace::Scope fft16_scope(ws);
             uint16_t* evals = ws.alloc<uint16_t>(65536u);
             if (evals != nullptr) {
                 fold_poly_to_coset_t(poly, poly_len, 16u, uint16_t{0u}, evals);
                 lch_fft_scalar_t(evals, 65536u, uint16_t{0u});
-                for (uint32_t i = 0u; i < tree.num_roots; ++i) {
-                    out_vals[i] = evals[omega16_index(tree.roots[i])];
+                const bool backward = std::less<const uint16_t*>{}(tree.roots, out_vals) &&
+                                      std::less<const uint16_t*>{}(out_vals, tree.roots + n);
+                if (backward) {
+                    for (uint32_t i = n; i-- > 0u;) {
+                        out_vals[i] = evals[omega16_index(tree.roots[i])];
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        out_vals[i] = evals[omega16_index(tree.roots[i])];
+                    }
                 }
                 return true;
             }
         }
     }
 
-    const uint32_t n = tree.num_roots;
     const T* root_p = tree.root_poly();
     if (root_p[n] != T{1}) {
         return false;
@@ -2169,8 +2562,12 @@ bool eval_multipoint_with_tree_t(const T* poly,
     const auto& tbl = gf16_log_exp_tables();
 
     // Fastpath: Pure Novel-Basis Shifted-Coset Adjoint Evaluator (GF16/GF32).
-    // Finds any V_q-coset `sigma ^ V_q` disjoint from all `n` roots (0 monomial conversions,
-    // 0 Newton reciprocals, half-size FFTs S_u = next_pow2(d_u), root elision when sigma == 0!).
+    // Finds any V_q-coset `sigma ^ V_q` disjoint from all `n` roots:
+    //   - Initial remainder setup: direct copy/top-term fold for poly_len <= n + 1,
+    //     or general `poly_rem_novel_t` for longer inputs.
+    //   - Internal-node descent: 0 monomial conversions, 0 Newton reciprocals, half-size
+    //     FFTs S_u = next_pow2(d_u), and root transform elision when sigma == 0.
+    //   - Leaves (d <= 16): tiny local synthetic division + monomial_to_novel dot product.
     // Falls back seamlessly to Monomial Bostan-LS if all probed cosets are occupied or S_0 > kMaxFftSize.
     if constexpr (!std::is_same_v<T, uint8_t>) {
         if (pn <= FieldTraits<T>::kMaxFftSize && pn >= 2u) {
@@ -2292,85 +2689,8 @@ bool eval_multipoint_with_tree_t(const T* poly,
         }
     }
 
-    Workspace::Scope root_scope(ws);
-    T* h_0 = ws.alloc<T>(n);
-    if (!h_0) {
-        return false;
-    }
-
-    {
-        Workspace::Scope setup_scope(ws);
-        T* r_mon = ws.alloc<T>(pn);
-        T* a_mon = ws.alloc<T>(p_root);
-        T* a_rev = ws.alloc<T>(n);
-        T* inv_a = ws.alloc<T>(n);
-        T* r_rev = ws.alloc<T>(n);
-        if (!r_mon || !a_mon || !a_rev || !inv_a || !r_rev) {
-            return false;
-        }
-
-        // Reduce `poly` mod `A_0(x)` into `r_mon[0..n-1]` (novel basis).
-        if (poly_len <= n) {
-            std::memcpy(r_mon, poly, poly_len * sizeof(T));
-            if (poly_len < pn) {
-                std::memset(r_mon + poly_len, 0, (pn - poly_len) * sizeof(T));
-            }
-        } else if (poly_len == static_cast<size_t>(n) + 1u) {
-            // Exact zero-division top-term fold (hot path for L_rep in Mode 1 locators!).
-            const T c_top = poly[n];
-            if (c_top == T{1}) {
-                for (uint32_t i = 0u; i < n; ++i) {
-                    r_mon[i] = static_cast<T>(poly[i] ^ root_p[i]);
-                }
-            } else {
-                for (uint32_t i = 0u; i < n; ++i) {
-                    r_mon[i] = static_cast<T>(poly[i] ^ field_mul_with_tbl<T>(c_top, root_p[i], tbl));
-                }
-            }
-            if (static_cast<size_t>(n) < pn) {
-                std::memset(r_mon + n, 0, (pn - static_cast<size_t>(n)) * sizeof(T));
-            }
-        } else {
-            if (!poly_rem_novel_t(poly, poly_len, root_p, n, r_mon, ws)) {
-                return false;
-            }
-            if (static_cast<size_t>(n) < pn) {
-                std::memset(r_mon + n, 0, (pn - static_cast<size_t>(n)) * sizeof(T));
-            }
-        }
-
-        bool all_zero = true;
-        for (uint32_t i = 0u; i < n; ++i) {
-            if (r_mon[i] != T{0}) {
-                all_zero = false;
-                break;
-            }
-        }
-        if (all_zero) {
-            std::memset(out_vals, 0, static_cast<size_t>(n) * sizeof(T));
-            return true;
-        }
-
-        novel_to_monomial_t(r_mon, pn);
-        std::memcpy(a_mon, root_p, (static_cast<size_t>(n) + 1u) * sizeof(T));
-        if (static_cast<size_t>(n) + 1u < p_root) {
-            std::memset(a_mon + n + 1u, 0, (p_root - (static_cast<size_t>(n) + 1u)) * sizeof(T));
-        }
-        novel_to_monomial_t(a_mon, p_root);
-
-        for (uint32_t i = 0u; i < n; ++i) {
-            a_rev[i] = a_mon[n - i];
-            r_rev[i] = r_mon[n - 1u - i];
-        }
-        if (!poly_inv_series_char2_t(a_rev, n, n, inv_a, ws)) {
-            return false;
-        }
-        if (!poly_mul_monomial_t(r_rev, n, inv_a, n, h_0, n, ws)) {
-            return false;
-        }
-    }
-
-    return bostan_ls_eval_rec(0u, h_0, tree, out_vals, ws, tbl);
+    return eval_multipoint_with_tree_bostan_t(
+        poly, poly_len, tree, out_vals, ws, FieldTraits<T>::kMaxFftSize);
 }
 
 template <typename T>
@@ -2386,6 +2706,10 @@ bool eval_multipoint_t(const T* poly,
     if (!eval_elems || !out_vals || (poly_len > 0u && !poly)) {
         return false;
     }
+    constexpr uint64_t kFieldCard = field_cardinality<T>();
+    if (static_cast<uint64_t>(poly_len) > kFieldCard) {
+        poly_len = static_cast<size_t>(kFieldCard);
+    }
     while (poly_len > 0u && poly[poly_len - 1u] == 0u) {
         --poly_len;
     }
@@ -2394,8 +2718,26 @@ bool eval_multipoint_t(const T* poly,
         return true;
     }
     if (num_evals <= 24u || poly_len <= 24u) {
-        for (uint32_t i = 0u; i < num_evals; ++i) {
-            out_vals[i] = eval_novel_single_t(poly, poly_len, eval_elems[i]);
+        if (poly_len <= 24u) {
+            T poly_buf[24]{};
+            std::memcpy(poly_buf, poly, poly_len * sizeof(T));
+            const bool backward = std::less<const T*>{}(eval_elems, out_vals) &&
+                                  std::less<const T*>{}(out_vals, eval_elems + num_evals);
+            if (backward) {
+                for (uint32_t i = num_evals; i-- > 0u;) {
+                    out_vals[i] = eval_novel_single_t(poly_buf, poly_len, eval_elems[i]);
+                }
+            } else {
+                for (uint32_t i = 0u; i < num_evals; ++i) {
+                    out_vals[i] = eval_novel_single_t(poly_buf, poly_len, eval_elems[i]);
+                }
+            }
+        } else {
+            T tmp_vals[24]{};
+            for (uint32_t i = 0u; i < num_evals; ++i) {
+                tmp_vals[i] = eval_novel_single_t(poly, poly_len, eval_elems[i]);
+            }
+            std::memcpy(out_vals, tmp_vals, static_cast<size_t>(num_evals) * sizeof(T));
         }
         return true;
     }
@@ -2403,8 +2745,16 @@ bool eval_multipoint_t(const T* poly,
         uint8_t evals[256];
         fold_poly_to_coset_t(poly, poly_len, 8u, uint8_t{0u}, evals);
         lch_fft_scalar_t(evals, 256u, uint8_t{0u});
-        for (uint32_t i = 0u; i < num_evals; ++i) {
-            out_vals[i] = evals[omega8_index(eval_elems[i])];
+        const bool backward = std::less<const uint8_t*>{}(eval_elems, out_vals) &&
+                              std::less<const uint8_t*>{}(out_vals, eval_elems + num_evals);
+        if (backward) {
+            for (uint32_t i = num_evals; i-- > 0u;) {
+                out_vals[i] = evals[omega8_index(eval_elems[i])];
+            }
+        } else {
+            for (uint32_t i = 0u; i < num_evals; ++i) {
+                out_vals[i] = evals[omega8_index(eval_elems[i])];
+            }
         }
         return true;
     }
@@ -2415,8 +2765,16 @@ bool eval_multipoint_t(const T* poly,
             if (evals != nullptr) {
                 fold_poly_to_coset_t(poly, poly_len, 16u, uint16_t{0u}, evals);
                 lch_fft_scalar_t(evals, 65536u, uint16_t{0u});
-                for (uint32_t i = 0u; i < num_evals; ++i) {
-                    out_vals[i] = evals[omega16_index(eval_elems[i])];
+                const bool backward = std::less<const uint16_t*>{}(eval_elems, out_vals) &&
+                                      std::less<const uint16_t*>{}(out_vals, eval_elems + num_evals);
+                if (backward) {
+                    for (uint32_t i = num_evals; i-- > 0u;) {
+                        out_vals[i] = evals[omega16_index(eval_elems[i])];
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < num_evals; ++i) {
+                        out_vals[i] = evals[omega16_index(eval_elems[i])];
+                    }
                 }
                 return true;
             }
@@ -2883,14 +3241,29 @@ bool merge_sparse_rec_gf8(uint32_t u,
                           Workspace& scratch_ws,
                           const kernels::KernelTable* kt) noexcept {
     const auto& st = tree.scalar_tree;
+    if (u >= st.num_nodes) {
+        return false;
+    }
     const uint32_t lo = st.node_begin[u];
-    const uint32_t count = st.node_deg(u);
-    if (st.left_child[u] == SubproductTree<uint8_t>::kNoChild) {
+    const uint32_t hi = st.node_end[u];
+    if (hi <= lo || hi > st.num_roots) {
+        return false;
+    }
+    const uint32_t count = hi - lo;
+    if (dst_row_cap != 0u && dst_row_cap < count) {
+        return false;
+    }
+    const uint32_t lc = st.left_child[u];
+    const uint32_t rc = st.right_child[u];
+    if (lc == SubproductTree<uint8_t>::kNoChild) {
+        if (rc != SubproductTree<uint8_t>::kNoChild || count > SparsePayloadTree<uint8_t>::kMaxLeaf) {
+            return false;
+        }
         if (count == 1u) {
             std::memcpy(dst_p0, weighted_rows[lo] + src_byte_begin, nbytes);
             return true;
         }
-        if (count > SparsePayloadTree<uint8_t>::kMaxLeaf || !tree.leaf_mat_offset || !tree.leaf_mat_pool) {
+        if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
         const uint8_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
@@ -2928,11 +3301,23 @@ bool merge_sparse_rec_gf8(uint32_t u,
         return true;
     }
 
-    const uint32_t lc = st.left_child[u];
-    const uint32_t rc = st.right_child[u];
-    const uint32_t deg_l = st.node_deg(lc);
-    const uint32_t deg_r = st.node_deg(rc);
+    if (rc == SubproductTree<uint8_t>::kNoChild || lc >= st.num_nodes || rc >= st.num_nodes || lc == rc) {
+        return false;
+    }
+    const uint32_t mid = st.node_end[lc];
+    if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
+        !(lo < mid && mid < hi)) {
+        return false;
+    }
+    if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
+        return false;
+    }
+    const uint32_t deg_l = mid - lo;
+    const uint32_t deg_r = hi - mid;
     const uint32_t S = tree.node_fft_size[u];
+    if (S < 2u || S > FieldTraits<uint8_t>::kMaxFftSize || S != next_pow2(count)) {
+        return false;
+    }
     const uint32_t log_s = floor_log2(S);
     const size_t local_stride = align_up(nbytes, kWorkspaceAlignment);
     if (local_stride == 0u || static_cast<size_t>(S) > std::numeric_limits<size_t>::max() / local_stride) {
@@ -3009,15 +3394,30 @@ bool merge_sparse_rec_gf16(uint32_t u,
                            Workspace& scratch_ws,
                            const kernels::KernelTable* kt) noexcept {
     const auto& st = tree.scalar_tree;
+    if (u >= st.num_nodes) {
+        return false;
+    }
     const uint32_t lo = st.node_begin[u];
-    const uint32_t count = st.node_deg(u);
-    if (st.left_child[u] == SubproductTree<uint16_t>::kNoChild) {
+    const uint32_t hi = st.node_end[u];
+    if (hi <= lo || hi > st.num_roots) {
+        return false;
+    }
+    const uint32_t count = hi - lo;
+    if (dst_row_cap != 0u && dst_row_cap < count) {
+        return false;
+    }
+    const uint32_t lc = st.left_child[u];
+    const uint32_t rc = st.right_child[u];
+    if (lc == SubproductTree<uint16_t>::kNoChild) {
+        if (rc != SubproductTree<uint16_t>::kNoChild || count > SparsePayloadTree<uint16_t>::kMaxLeaf) {
+            return false;
+        }
         if (count == 1u) {
             std::memcpy(dst_slab.p[0], kernels::plane_row_ptr(weighted_rows, 0u, lo) + src_byte_begin, nbytes);
             std::memcpy(dst_slab.p[1], kernels::plane_row_ptr(weighted_rows, 1u, lo) + src_byte_begin, nbytes);
             return true;
         }
-        if (count > SparsePayloadTree<uint16_t>::kMaxLeaf || !tree.leaf_mat_offset || !tree.leaf_mat_pool) {
+        if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
         const uint16_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
@@ -3069,11 +3469,23 @@ bool merge_sparse_rec_gf16(uint32_t u,
         return true;
     }
 
-    const uint32_t lc = st.left_child[u];
-    const uint32_t rc = st.right_child[u];
-    const uint32_t deg_l = st.node_deg(lc);
-    const uint32_t deg_r = st.node_deg(rc);
+    if (rc == SubproductTree<uint16_t>::kNoChild || lc >= st.num_nodes || rc >= st.num_nodes || lc == rc) {
+        return false;
+    }
+    const uint32_t mid = st.node_end[lc];
+    if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
+        !(lo < mid && mid < hi)) {
+        return false;
+    }
+    if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
+        return false;
+    }
+    const uint32_t deg_l = mid - lo;
+    const uint32_t deg_r = hi - mid;
     const uint32_t S = tree.node_fft_size[u];
+    if (S < 2u || S > FieldTraits<uint16_t>::kMaxFftSize || S != next_pow2(count)) {
+        return false;
+    }
     const uint32_t log_s = floor_log2(S);
     const size_t local_stride = align_up(nbytes, kWorkspaceAlignment);
     if (local_stride == 0u || static_cast<size_t>(S) > std::numeric_limits<size_t>::max() / local_stride) {
@@ -3155,9 +3567,24 @@ bool merge_sparse_rec_gf32(uint32_t u,
                            Workspace& scratch_ws,
                            const kernels::KernelTable* kt) noexcept {
     const auto& st = tree.scalar_tree;
+    if (u >= st.num_nodes) {
+        return false;
+    }
     const uint32_t lo = st.node_begin[u];
-    const uint32_t count = st.node_deg(u);
-    if (st.left_child[u] == SubproductTree<uint32_t>::kNoChild) {
+    const uint32_t hi = st.node_end[u];
+    if (hi <= lo || hi > st.num_roots) {
+        return false;
+    }
+    const uint32_t count = hi - lo;
+    if (dst_row_cap != 0u && dst_row_cap < count) {
+        return false;
+    }
+    const uint32_t lc = st.left_child[u];
+    const uint32_t rc = st.right_child[u];
+    if (lc == SubproductTree<uint32_t>::kNoChild) {
+        if (rc != SubproductTree<uint32_t>::kNoChild || count > SparsePayloadTree<uint32_t>::kMaxLeaf) {
+            return false;
+        }
         if (count == 1u) {
             for (uint32_t q = 0u; q < 4u; ++q) {
                 std::memcpy(dst_slab.p[q],
@@ -3165,7 +3592,7 @@ bool merge_sparse_rec_gf32(uint32_t u,
             }
             return true;
         }
-        if (count > SparsePayloadTree<uint32_t>::kMaxLeaf || !tree.leaf_mat_offset || !tree.leaf_mat_pool) {
+        if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
         const uint32_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
@@ -3217,11 +3644,23 @@ bool merge_sparse_rec_gf32(uint32_t u,
         return true;
     }
 
-    const uint32_t lc = st.left_child[u];
-    const uint32_t rc = st.right_child[u];
-    const uint32_t deg_l = st.node_deg(lc);
-    const uint32_t deg_r = st.node_deg(rc);
+    if (rc == SubproductTree<uint32_t>::kNoChild || lc >= st.num_nodes || rc >= st.num_nodes || lc == rc) {
+        return false;
+    }
+    const uint32_t mid = st.node_end[lc];
+    if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
+        !(lo < mid && mid < hi)) {
+        return false;
+    }
+    if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
+        return false;
+    }
+    const uint32_t deg_l = mid - lo;
+    const uint32_t deg_r = hi - mid;
     const uint32_t S = tree.node_fft_size[u];
+    if (S < 2u || S > FieldTraits<uint32_t>::kMaxFftSize || S != next_pow2(count)) {
+        return false;
+    }
     const uint32_t log_s = floor_log2(S);
     const size_t local_stride = align_up(nbytes, kWorkspaceAlignment);
     if (local_stride == 0u || static_cast<size_t>(S) > std::numeric_limits<size_t>::max() / local_stride) {
@@ -3466,6 +3905,8 @@ bool build_sparse_eval_scales_t(const SparsePayloadTree<T>& tree,
     if (k_s == 0u) {
         out_scales.T_domain = T_domain;
         out_scales.k_s = 0u;
+        out_scales.bound_roots = tree.scalar_tree.roots;
+        out_scales.bound_poly_pool = tree.scalar_tree.poly_pool;
         return true;
     }
 
@@ -3521,6 +3962,8 @@ bool build_sparse_eval_scales_t(const SparsePayloadTree<T>& tree,
     out_scales.k_s = k_s;
     out_scales.inv_A_eval = inv_A;
     out_scales.s_at_x = s_at_x;
+    out_scales.bound_roots = tree.scalar_tree.roots;
+    out_scales.bound_poly_pool = tree.scalar_tree.poly_pool;
     return true;
 }
 
@@ -3537,9 +3980,22 @@ bool eval_sparse_rec_gf8(uint32_t u,
                          Workspace& scratch_ws,
                          const kernels::KernelTable* kt) noexcept {
     const auto& st = tree.scalar_tree;
+    if (u >= st.num_nodes) {
+        return false;
+    }
     const uint32_t lo = st.node_begin[u];
-    const uint32_t count = st.node_deg(u);
-    if (st.left_child[u] == SubproductTree<uint8_t>::kNoChild) {
+    const uint32_t hi = st.node_end[u];
+    if (hi <= lo || hi > st.num_roots) {
+        return false;
+    }
+    const uint32_t count = hi - lo;
+    const uint32_t lc = st.left_child[u];
+    const uint32_t rc = st.right_child[u];
+    if (lc == SubproductTree<uint8_t>::kNoChild) {
+        if (rc != SubproductTree<uint8_t>::kNoChild || count > SparsePayloadTree<uint8_t>::kMaxLeaf ||
+            work_row_cap < count) {
+            return false;
+        }
         if (count == 1u) {
             uint8_t* dst = out_rows[lo] + dst_byte_begin;
             const uint8_t s0 = scales.s_at_x[lo];
@@ -3550,7 +4006,7 @@ bool eval_sparse_rec_gf8(uint32_t u,
             }
             return true;
         }
-        if (count > SparsePayloadTree<uint8_t>::kMaxLeaf || !tree.leaf_mat_offset || !tree.leaf_mat_pool) {
+        if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
         const uint8_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
@@ -3584,10 +4040,21 @@ bool eval_sparse_rec_gf8(uint32_t u,
         return true;
     }
 
-    const uint32_t lc = st.left_child[u];
-    const uint32_t rc = st.right_child[u];
+    if (rc == SubproductTree<uint8_t>::kNoChild || lc >= st.num_nodes || rc >= st.num_nodes || lc == rc) {
+        return false;
+    }
+    const uint32_t mid = st.node_end[lc];
+    if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
+        !(lo < mid && mid < hi)) {
+        return false;
+    }
+    if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
+        return false;
+    }
+    const uint32_t deg_l = mid - lo;
+    const uint32_t deg_r = hi - mid;
     const uint32_t S = tree.node_fft_size[u];
-    if (S < 2u || !is_pow2(S) || work_row_cap < S) {
+    if (S < 2u || S > FieldTraits<uint8_t>::kMaxFftSize || S != next_pow2(count) || work_row_cap < S) {
         return false;
     }
     const uint32_t log_s = floor_log2(S);
@@ -3636,8 +4103,8 @@ bool eval_sparse_rec_gf8(uint32_t u,
         fallback_fft_slab_gf8(work_p0, work_stride, log_s, nbytes, true);
         fallback_fft_slab_gf8(buf_r, work_stride, log_s, nbytes, true);
     }
-    const uint32_t keep_l = next_pow2(st.node_deg(lc));
-    const uint32_t keep_r = next_pow2(st.node_deg(rc));
+    const uint32_t keep_l = next_pow2(deg_l);
+    const uint32_t keep_r = next_pow2(deg_r);
     apply_reverse_and_sos_keep_plane(work_p0, S, keep_l, work_stride, nbytes, kt);
     apply_reverse_and_sos_keep_plane(buf_r, S, keep_r, work_stride, nbytes, kt);
 
@@ -3659,9 +4126,22 @@ bool eval_sparse_rec_gf16(uint32_t u,
                           Workspace& scratch_ws,
                           const kernels::KernelTable* kt) noexcept {
     const auto& st = tree.scalar_tree;
+    if (u >= st.num_nodes) {
+        return false;
+    }
     const uint32_t lo = st.node_begin[u];
-    const uint32_t count = st.node_deg(u);
-    if (st.left_child[u] == SubproductTree<uint16_t>::kNoChild) {
+    const uint32_t hi = st.node_end[u];
+    if (hi <= lo || hi > st.num_roots) {
+        return false;
+    }
+    const uint32_t count = hi - lo;
+    const uint32_t lc = st.left_child[u];
+    const uint32_t rc = st.right_child[u];
+    if (lc == SubproductTree<uint16_t>::kNoChild) {
+        if (rc != SubproductTree<uint16_t>::kNoChild || count > SparsePayloadTree<uint16_t>::kMaxLeaf ||
+            work_row_cap < count) {
+            return false;
+        }
         if (count == 1u) {
             uint8_t* d0 = kernels::plane_row_ptr(out_rows, 0u, lo) + dst_byte_begin;
             uint8_t* d1 = kernels::plane_row_ptr(out_rows, 1u, lo) + dst_byte_begin;
@@ -3673,7 +4153,7 @@ bool eval_sparse_rec_gf16(uint32_t u,
             }
             return true;
         }
-        if (count > SparsePayloadTree<uint16_t>::kMaxLeaf || !tree.leaf_mat_offset || !tree.leaf_mat_pool) {
+        if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
         const uint16_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
@@ -3714,10 +4194,21 @@ bool eval_sparse_rec_gf16(uint32_t u,
         return true;
     }
 
-    const uint32_t lc = st.left_child[u];
-    const uint32_t rc = st.right_child[u];
+    if (rc == SubproductTree<uint16_t>::kNoChild || lc >= st.num_nodes || rc >= st.num_nodes || lc == rc) {
+        return false;
+    }
+    const uint32_t mid = st.node_end[lc];
+    if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
+        !(lo < mid && mid < hi)) {
+        return false;
+    }
+    if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
+        return false;
+    }
+    const uint32_t deg_l = mid - lo;
+    const uint32_t deg_r = hi - mid;
     const uint32_t S = tree.node_fft_size[u];
-    if (S < 2u || !is_pow2(S) || work_row_cap < S) {
+    if (S < 2u || S > FieldTraits<uint16_t>::kMaxFftSize || S != next_pow2(count) || work_row_cap < S) {
         return false;
     }
     const uint32_t log_s = floor_log2(S);
@@ -3773,8 +4264,8 @@ bool eval_sparse_rec_gf16(uint32_t u,
         fallback_fft_slab_gf16(work_slab, log_s, nbytes, true);
         fallback_fft_slab_gf16(slab_r, log_s, nbytes, true);
     }
-    const uint32_t keep_l = next_pow2(st.node_deg(lc));
-    const uint32_t keep_r = next_pow2(st.node_deg(rc));
+    const uint32_t keep_l = next_pow2(deg_l);
+    const uint32_t keep_r = next_pow2(deg_r);
     apply_reverse_and_sos_keep_plane(work_slab.p[0], S, keep_l, stride, nbytes, kt);
     apply_reverse_and_sos_keep_plane(work_slab.p[1], S, keep_l, stride, nbytes, kt);
     apply_reverse_and_sos_keep_plane(r0, S, keep_r, stride, nbytes, kt);
@@ -3798,9 +4289,22 @@ bool eval_sparse_rec_gf32(uint32_t u,
                           Workspace& scratch_ws,
                           const kernels::KernelTable* kt) noexcept {
     const auto& st = tree.scalar_tree;
+    if (u >= st.num_nodes) {
+        return false;
+    }
     const uint32_t lo = st.node_begin[u];
-    const uint32_t count = st.node_deg(u);
-    if (st.left_child[u] == SubproductTree<uint32_t>::kNoChild) {
+    const uint32_t hi = st.node_end[u];
+    if (hi <= lo || hi > st.num_roots) {
+        return false;
+    }
+    const uint32_t count = hi - lo;
+    const uint32_t lc = st.left_child[u];
+    const uint32_t rc = st.right_child[u];
+    if (lc == SubproductTree<uint32_t>::kNoChild) {
+        if (rc != SubproductTree<uint32_t>::kNoChild || count > SparsePayloadTree<uint32_t>::kMaxLeaf ||
+            work_row_cap < count) {
+            return false;
+        }
         if (count == 1u) {
             uint8_t* dst[4] = {
                 kernels::plane_row_ptr(out_rows, 0u, lo) + dst_byte_begin,
@@ -3817,7 +4321,7 @@ bool eval_sparse_rec_gf32(uint32_t u,
             }
             return true;
         }
-        if (count > SparsePayloadTree<uint32_t>::kMaxLeaf || !tree.leaf_mat_offset || !tree.leaf_mat_pool) {
+        if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
         const uint32_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
@@ -3857,10 +4361,21 @@ bool eval_sparse_rec_gf32(uint32_t u,
         return true;
     }
 
-    const uint32_t lc = st.left_child[u];
-    const uint32_t rc = st.right_child[u];
+    if (rc == SubproductTree<uint32_t>::kNoChild || lc >= st.num_nodes || rc >= st.num_nodes || lc == rc) {
+        return false;
+    }
+    const uint32_t mid = st.node_end[lc];
+    if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
+        !(lo < mid && mid < hi)) {
+        return false;
+    }
+    if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
+        return false;
+    }
+    const uint32_t deg_l = mid - lo;
+    const uint32_t deg_r = hi - mid;
     const uint32_t S = tree.node_fft_size[u];
-    if (S < 2u || !is_pow2(S) || work_row_cap < S) {
+    if (S < 2u || S > FieldTraits<uint32_t>::kMaxFftSize || S != next_pow2(count) || work_row_cap < S) {
         return false;
     }
     const uint32_t log_s = floor_log2(S);
@@ -3919,8 +4434,8 @@ bool eval_sparse_rec_gf32(uint32_t u,
         fallback_fft_slab_gf32(work_slab, log_s, nbytes, true);
         fallback_fft_slab_gf32(slab_r, log_s, nbytes, true);
     }
-    const uint32_t keep_l = next_pow2(st.node_deg(lc));
-    const uint32_t keep_r = next_pow2(st.node_deg(rc));
+    const uint32_t keep_l = next_pow2(deg_l);
+    const uint32_t keep_r = next_pow2(deg_r);
     for (uint32_t q = 0u; q < 4u; ++q) {
         apply_reverse_and_sos_keep_plane(work_slab.p[q], S, keep_l, stride, nbytes, kt);
         apply_reverse_and_sos_keep_plane(rp[q], S, keep_r, stride, nbytes, kt);
@@ -4060,9 +4575,41 @@ size_t subproduct_tree_workspace_bytes(Tier tier, uint32_t num_roots) noexcept {
     const size_t meta_bytes = sat_mul(nodes, 4u * sizeof(uint32_t) + sizeof(size_t));
     const size_t pool_elems = sat_add(sat_mul(n, depth), nodes);
     const size_t pool_bytes = sat_mul(pool_elems, elem_bytes);
-    // Scratch for Newton division & multipoint eval recursion (~24 * p2 * elem_bytes).
+    // Scratch for tree build & multipoint eval recursion (~24 * p2 * elem_bytes)
+    // for polynomials of effective length <= num_roots + 1.
     const size_t scratch_bytes = sat_add(sat_mul(sat_mul(24u, p2), elem_bytes), 16384u);
     return sat_align_up_ws(sat_add(sat_add(meta_bytes, pool_bytes), scratch_bytes));
+}
+
+size_t multipoint_eval_workspace_bytes(Tier tier, uint32_t num_roots, size_t poly_len) noexcept {
+    const size_t elem_bytes = tier_planes(tier);
+    if (elem_bytes == 0u || num_roots == 0u || poly_len == 0u) {
+        return 0u;
+    }
+    const uint64_t field_card = (tier == Tier::Tier8)
+                                    ? uint64_t{256u}
+                                    : ((tier == Tier::Tier16) ? uint64_t{65536u}
+                                                              : (uint64_t{1u} << 32u));
+    const size_t eff_len = (static_cast<uint64_t>(poly_len) > field_card)
+                               ? static_cast<size_t>(field_card)
+                               : poly_len;
+    size_t need = subproduct_tree_workspace_bytes(tier, num_roots);
+    if (tier == Tier::Tier16 && num_roots >= 4096u) {
+        constexpr size_t kFullFft16Bytes = size_t{65536u} * sizeof(uint16_t) + 4096u;
+        if (need < kFullFft16Bytes) {
+            need = kFullFft16Bytes;
+        }
+    }
+    if (eff_len > static_cast<size_t>(num_roots) + 1u) {
+        const size_t pa = next_pow2_size(eff_len);
+        if (pa == 0u) {
+            return kSatMaxWsBytes;
+        }
+        // poly_rem_novel_t peak: a_mon(pa) + 5*q_len + g_sq + 2*fft_size <= 11*pa (+ alignment).
+        const size_t rem_bytes = sat_add(sat_mul(sat_mul(12u, pa), elem_bytes), 4096u);
+        need = sat_add(need, rem_bytes);
+    }
+    return sat_align_up_ws(need);
 }
 
 bool build_subproduct_tree_gf8(const uint8_t* root_elems, uint32_t num_roots,
@@ -4422,12 +4969,18 @@ bool eval_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
         return true;
     }
     if (!tree.valid() || !scales.valid() || scales.k_s != tree.scalar_tree.num_roots ||
+        scales.bound_roots != tree.scalar_tree.roots ||
+        scales.bound_poly_pool != tree.scalar_tree.poly_pool ||
         scales.T_domain > FieldTraits<uint8_t>::kMaxFftSize) {
         return false;
     }
     const uint32_t k_s = scales.k_s;
     if (k_s == 0u) {
         return true;
+    }
+    const bool root_internal = (tree.scalar_tree.left_child[0] != SubproductTree<uint8_t>::kNoChild);
+    if (root_internal && tree.node_fft_size[0] != next_pow2(k_s)) {
+        return false;
     }
     const uint32_t T_domain = scales.T_domain;
     if (!in_poly_p0 || !out_rows || (T_domain > 1u && in_row_stride < byte_end)) {
@@ -4474,7 +5027,6 @@ bool eval_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
         }
     }
 
-    const bool root_internal = (tree.scalar_tree.left_child[0] != SubproductTree<uint8_t>::kNoChild);
     const bool elide_root = root_internal && (tree.node_fft_size[0] == T_domain);
     if (!elide_root && T_domain > 1u) {
         if (kt != nullptr) {
@@ -4502,12 +5054,18 @@ bool eval_sparse_payload_slab_gf16(const SparsePayloadTree<uint16_t>& tree,
         return true;
     }
     if (!tree.valid() || !scales.valid() || scales.k_s != tree.scalar_tree.num_roots ||
+        scales.bound_roots != tree.scalar_tree.roots ||
+        scales.bound_poly_pool != tree.scalar_tree.poly_pool ||
         scales.T_domain > FieldTraits<uint16_t>::kMaxFftSize) {
         return false;
     }
     const uint32_t k_s = scales.k_s;
     if (k_s == 0u) {
         return true;
+    }
+    const bool root_internal = (tree.scalar_tree.left_child[0] != SubproductTree<uint16_t>::kNoChild);
+    if (root_internal && tree.node_fft_size[0] != next_pow2(k_s)) {
+        return false;
     }
     const uint32_t T_domain = scales.T_domain;
     if (!in_poly_slab.p[0] || !in_poly_slab.p[1] ||
@@ -4556,7 +5114,6 @@ bool eval_sparse_payload_slab_gf16(const SparsePayloadTree<uint16_t>& tree,
         }
     }
 
-    const bool root_internal = (tree.scalar_tree.left_child[0] != SubproductTree<uint16_t>::kNoChild);
     const bool elide_root = root_internal && (tree.node_fft_size[0] == T_domain);
     if (!elide_root && T_domain > 1u) {
         if (kt != nullptr) {
@@ -4586,12 +5143,18 @@ bool eval_sparse_payload_slab_gf32(const SparsePayloadTree<uint32_t>& tree,
         return true;
     }
     if (!tree.valid() || !scales.valid() || scales.k_s != tree.scalar_tree.num_roots ||
+        scales.bound_roots != tree.scalar_tree.roots ||
+        scales.bound_poly_pool != tree.scalar_tree.poly_pool ||
         scales.T_domain > FieldTraits<uint32_t>::kMaxFftSize) {
         return false;
     }
     const uint32_t k_s = scales.k_s;
     if (k_s == 0u) {
         return true;
+    }
+    const bool root_internal = (tree.scalar_tree.left_child[0] != SubproductTree<uint32_t>::kNoChild);
+    if (root_internal && tree.node_fft_size[0] != next_pow2(k_s)) {
+        return false;
     }
     const uint32_t T_domain = scales.T_domain;
     if (!in_poly_slab.p[0] || !in_poly_slab.p[1] ||
@@ -4646,7 +5209,6 @@ bool eval_sparse_payload_slab_gf32(const SparsePayloadTree<uint32_t>& tree,
         }
     }
 
-    const bool root_internal = (tree.scalar_tree.left_child[0] != SubproductTree<uint32_t>::kNoChild);
     const bool elide_root = root_internal && (tree.node_fft_size[0] == T_domain);
     if (!elide_root && T_domain > 1u) {
         if (kt != nullptr) {
@@ -4663,5 +5225,38 @@ bool eval_sparse_payload_slab_gf32(const SparsePayloadTree<uint32_t>& tree,
     return eval_sparse_rec_gf32(0u, tree, scales, w_slab, T_domain, elide_root,
                                 out_rows, byte_begin, nbytes, scratch_ws, kt);
 }
+
+namespace detail {
+
+bool test_eval_multipoint_bostan_limit_gf32(const uint32_t* poly,
+                                            size_t poly_len,
+                                            const SubproductTree<uint32_t>& tree,
+                                            uint32_t* out_vals,
+                                            Workspace& ws,
+                                            size_t fft_limit) noexcept {
+    if (tree.num_roots == 0u) {
+        return true;
+    }
+    if (!tree.valid() || !out_vals || (poly_len > 0u && !poly)) {
+        return false;
+    }
+    if (tree.node_begin[0] != 0u || tree.node_end[0] != tree.num_roots) {
+        return false;
+    }
+    constexpr uint64_t kFieldCard = field_cardinality<uint32_t>();
+    if (static_cast<uint64_t>(poly_len) > kFieldCard) {
+        poly_len = static_cast<size_t>(kFieldCard);
+    }
+    while (poly_len > 0u && poly[poly_len - 1u] == 0u) {
+        --poly_len;
+    }
+    if (poly_len == 0u) {
+        std::memset(out_vals, 0, static_cast<size_t>(tree.num_roots) * sizeof(uint32_t));
+        return true;
+    }
+    return eval_multipoint_with_tree_bostan_t(poly, poly_len, tree, out_vals, ws, fft_limit);
+}
+
+}  // namespace detail
 
 }  // namespace cheetah::poly

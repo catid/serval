@@ -25,15 +25,27 @@ endif()
 find_package(Threads REQUIRED)
 
 # ----------------------------------------------------------------------------
-# Target Architecture Detection
+# Target Architecture Detection (respects CMAKE_OSX_ARCHITECTURES on Apple)
 # ----------------------------------------------------------------------------
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _cr_proc)
+set(_cr_proc_raw "${CMAKE_SYSTEM_PROCESSOR}")
+set(_cr_multi_arch OFF)
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES _cr_osx_arch_count)
+    if(_cr_osx_arch_count EQUAL 1)
+        list(GET CMAKE_OSX_ARCHITECTURES 0 _cr_proc_raw)
+    elseif(_cr_osx_arch_count GREATER 1)
+        set(_cr_multi_arch ON)
+    endif()
+endif()
+string(TOLOWER "${_cr_proc_raw}" _cr_proc)
 set(CHEETAH_RATELESS_ARCH_X86_64 OFF)
 set(CHEETAH_RATELESS_ARCH_ARM64 OFF)
-if(_cr_proc MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(CHEETAH_RATELESS_ARCH_X86_64 ON)
-elseif(_cr_proc MATCHES "^(aarch64|arm64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(CHEETAH_RATELESS_ARCH_ARM64 ON)
+if(NOT _cr_multi_arch)
+    if(_cr_proc MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(CHEETAH_RATELESS_ARCH_X86_64 ON)
+    elseif(_cr_proc MATCHES "^(aarch64|arm64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(CHEETAH_RATELESS_ARCH_ARM64 ON)
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------
@@ -102,7 +114,7 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             endif()
         endforeach()
 
-        # Baseline x86-64 (SSE2 only): zero AVX/AVX2/AVX-512/GFNI/SSSE3/PCLMUL/BMI/POPCNT.
+        # Baseline x86-64 (SSE2 only): zero AVX/AVX2/AVX-512/GFNI/SSSE3/PCLMUL/BMI/POPCNT/MOVBE.
         set(CHEETAH_RATELESS_BASELINE_FLAGS
             -march=x86-64
             -mtune=generic
@@ -125,6 +137,7 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             -mno-bmi
             -mno-bmi2
             -mno-lzcnt
+            -mno-movbe
             -mno-popcnt
             -mno-fma
             -mno-f16c
@@ -261,6 +274,10 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
     endif()
 elseif(CHEETAH_RATELESS_ARCH_ARM64)
     list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_NEON=1)
+    if(NOT MSVC)
+        # Strict ARMv8.0-A baseline (neutralizes inherited +lse/+crypto/+sve on baseline TUs).
+        set(CHEETAH_RATELESS_BASELINE_FLAGS -march=armv8-a)
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------
@@ -370,7 +387,7 @@ function(cheetah_rateless_add_sources)
 endfunction()
 
 function(cheetah_rateless_add_test target_name)
-    if(NOT CHEETAH_RATELESS_BUILD_TESTS)
+    if(NOT (CHEETAH_RATELESS_BUILD_TESTS AND BUILD_TESTING))
         return()
     endif()
     add_executable(${target_name} ${ARGN})
@@ -457,6 +474,14 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
 endif()
 
 cheetah_rateless_add_test(test_tower_fwht tests/test_tower_fwht.cpp)
+if(TARGET test_tower_fwht)
+    target_compile_definitions(test_tower_fwht PRIVATE
+        CHEETAH_RATELESS_CMAKE_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+        CHEETAH_RATELESS_CMAKE_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+        CHEETAH_RATELESS_CMAKE_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+        CHEETAH_RATELESS_CMAKE_VERSION_STR="${PROJECT_VERSION}"
+    )
+endif()
 
 # ----------------------------------------------------------------------------
 # Optional Modular Sub-Components
@@ -468,11 +493,25 @@ include(cmake/stream.cmake OPTIONAL)
 include(cmake/c_api.cmake OPTIONAL)
 include(cmake/bench.cmake OPTIONAL)
 
+# Determine which optional codec modules actually registered their implementations
+# into `cheetah_rateless` (avoids registering consumers on partial source trees).
+get_target_property(_cr_lib_sources cheetah_rateless SOURCES)
+set(_cr_has_fountain_impl OFF)
+set(_cr_has_stream_impl OFF)
+if(_cr_lib_sources)
+    string(JOIN ";" _cr_lib_sources_str ${_cr_lib_sources})
+    if(_cr_lib_sources_str MATCHES "fountain_encoder\\.cpp" AND
+       _cr_lib_sources_str MATCHES "fountain_decoder\\.cpp")
+        set(_cr_has_fountain_impl ON)
+    endif()
+    if(_cr_lib_sources_str MATCHES "stream_encoder\\.cpp" AND
+       _cr_lib_sources_str MATCHES "stream_decoder\\.cpp")
+        set(_cr_has_stream_impl ON)
+    endif()
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_api.cpp" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_encoder.cpp" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_decoder.cpp" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_encoder.cpp" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_decoder.cpp")
+   _cr_has_fountain_impl AND _cr_has_stream_impl)
     cheetah_rateless_add_test(test_adversarial_api tests/test_adversarial_api.cpp)
 endif()
 
@@ -480,8 +519,7 @@ endif()
 # Optional Usage Examples (public API only)
 # ----------------------------------------------------------------------------
 if(CHEETAH_RATELESS_BUILD_EXAMPLES)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_encoder.cpp" AND
-       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_decoder.cpp")
+    if(_cr_has_fountain_impl)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/fountain_example.cpp")
             cheetah_rateless_add_example(fountain_example examples/fountain_example.cpp)
         endif()
@@ -489,8 +527,7 @@ if(CHEETAH_RATELESS_BUILD_EXAMPLES)
             cheetah_rateless_add_example(multithreaded_example examples/multithreaded_example.cpp)
         endif()
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_encoder.cpp" AND
-       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_decoder.cpp")
+    if(_cr_has_stream_impl)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/stream_example.cpp")
             cheetah_rateless_add_example(stream_example examples/stream_example.cpp)
         endif()
@@ -530,14 +567,24 @@ if(CHEETAH_RATELESS_INSTALL)
         License.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR}
     )
-    install(DIRECTORY
-        include/cheetah_rateless
-        include/serval
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        FILES_MATCHING
-            PATTERN "*.hpp"
-            PATTERN "*.h"
-    )
+    if(TARGET serval_c OR TARGET serval_shared)
+        install(DIRECTORY
+            include/cheetah_rateless
+            include/serval
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+            FILES_MATCHING
+                PATTERN "*.hpp"
+                PATTERN "*.h"
+        )
+    else()
+        install(DIRECTORY
+            include/cheetah_rateless
+            include/serval
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+            FILES_MATCHING
+                PATTERN "*.hpp"
+        )
+    endif()
     install(EXPORT cheetah_ratelessTargets
         FILE cheetah_ratelessTargets.cmake
         NAMESPACE cheetah_rateless::

@@ -6,8 +6,9 @@
 
 #if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
     defined(__PCLMUL__) || defined(__POPCNT__) || defined(__BMI__) || defined(__BMI2__) ||   \
-    defined(__LZCNT__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||       \
-    defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || defined(__AVX512F__)
+    defined(__LZCNT__) || defined(__MOVBE__) || defined(__FMA__) || defined(__F16C__) ||     \
+    defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || \
+    defined(__AVX512F__)
 # error "src/workspace.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -30,12 +31,12 @@ void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
     if (bytes == 0u) {
         return nullptr;
     }
+    // Require power-of-two alignment (0 selects default minimum alignment).
+    if (alignment != 0u && (alignment & (alignment - 1u)) != 0u) {
+        return nullptr;
+    }
     if (alignment < sizeof(void*)) {
         alignment = sizeof(void*);
-    }
-    // Require power-of-two alignment.
-    if ((alignment & (alignment - 1u)) != 0u) {
-        return nullptr;
     }
     if (bytes > std::numeric_limits<size_t>::max() - (alignment - 1u)) {
         return nullptr;
@@ -56,7 +57,12 @@ void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
             return nullptr;
         }
     } else if (rounded >= kHugePageBytes) {
-        (void)madvise(ptr, rounded, MADV_HUGEPAGE);
+        // Advise only the whole-2-MiB prefix strictly within the owned allocation
+        // so Linux page-rounding of madvise() never spills into adjacent VM pages.
+        const size_t huge_prefix = rounded & ~(kHugePageBytes - 1u);
+        if (huge_prefix >= kHugePageBytes) {
+            (void)madvise(ptr, huge_prefix, MADV_HUGEPAGE);
+        }
     }
     return ptr;
 #else

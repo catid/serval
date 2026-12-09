@@ -161,8 +161,16 @@ struct SubproductTree {
 };
 
 // Conservative upper bound on Workspace bytes needed to build a SubproductTree
-// (including temporary build scratch).
+// (including temporary build scratch and multipoint evaluation for polynomials of
+// effective length <= num_roots + 1; use `multipoint_eval_workspace_bytes` for longer inputs).
 [[nodiscard]] size_t subproduct_tree_workspace_bytes(Tier tier, uint32_t num_roots) noexcept;
+
+// Conservative upper bound on Workspace bytes needed for `eval_multipoint_with_tree_gf*`
+// or one-shot `eval_multipoint_gf*` with arbitrary `poly_len` (including long-polynomial
+// remainder scratch and optional tree construction).
+[[nodiscard]] size_t multipoint_eval_workspace_bytes(Tier tier,
+                                                     uint32_t num_roots,
+                                                     size_t poly_len) noexcept;
 
 // Build binary subproduct tree for monic P(x) = prod_{i=0}^{num_roots-1} (x ^ root_elems[i]).
 // The returned `out_tree` points into `ws` (stays valid until `ws` is rewound).
@@ -194,6 +202,10 @@ bool build_subproduct_tree_coords_gf32(const uint32_t* coords,
                                        Workspace& ws) noexcept;
 
 // O(k log^2 k) multipoint evaluation of `poly[0..poly_len-1]` at all `tree.num_roots` points.
+// `out_vals` may alias or overlap `poly` (any offset). It must not overlap the tree's backing
+// arrays (`roots`, `poly_pool`, node metadata) except that the small (n <= 16 or poly_len <= 16)
+// and GF8/GF16 full-field fastpaths also tolerate exact or shifted overlap with `tree.roots`.
+// Coefficients at indices >= |GF(2^b)| are ignored (they multiply s_b(x) == 0 on GF(2^b)).
 bool eval_multipoint_with_tree_gf8(const uint8_t* poly,
                                    size_t poly_len,
                                    const SubproductTree<uint8_t>& tree,
@@ -211,6 +223,9 @@ bool eval_multipoint_with_tree_gf32(const uint32_t* poly,
                                     Workspace& ws) noexcept;
 
 // One-shot multipoint evaluation of `poly[0..poly_len-1]` at `eval_elems[0..num_evals-1]`.
+// `out_vals` may alias or overlap `poly` and/or `eval_elems` at any offset (points are copied
+// into the workspace-backed tree before any output write on the general path).
+// Size `ws` with `multipoint_eval_workspace_bytes(tier, num_evals, poly_len)`.
 bool eval_multipoint_gf8(const uint8_t* poly,
                          size_t poly_len,
                          const uint8_t* eval_elems,
@@ -412,9 +427,16 @@ bool build_sparse_payload_tree_from_tree_gf32(const SubproductTree<uint32_t>& sc
 
 // Merge weighted payloads `weighted_rows` (k_s rows) into `out_N_slab` (first k_s rows
 // hold novel-basis coefficients of N_sp(x) on [byte_begin, byte_end)).
-// Disjointness precondition: the destination `[byte_begin, byte_end)` byte ranges of
-// `out_N_p0` / `out_N_slab` MUST be strictly disjoint from all `weighted_rows` input
-// `[byte_begin, byte_end)` byte ranges (matching `KernelTable::matmul_gf*`).
+// Caller preconditions:
+//   - `byte_end` must not exceed the logical per-plane payload length of every input row
+//     or output row; all accessed external extents `row * stride + byte_end` and strided
+//     `plane * plane_stride + byte_end` (including GF8 raw pointers and `k_s == 1` calls)
+//     must be valid and representable.
+//   - The destination `[byte_begin, byte_end)` byte ranges of `out_N_p0` / `out_N_slab`
+//     MUST be strictly disjoint from all `weighted_rows` input `[byte_begin, byte_end)`
+//     byte ranges (matching `KernelTable::matmul_gf*`).
+//   - `tree`'s backing Workspace storage must remain live and immutable across all
+//     concurrent slab calls.
 // `kt` may be `&kernels::get_kernels()` (full SIMD) or `nullptr` (scalar fallback).
 bool merge_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
                                    const uint8_t* const* weighted_rows,
@@ -456,13 +478,16 @@ template <typename T>
 struct SparseEvalScales {
     uint32_t T_domain = 0u;
     uint32_t k_s = 0u;
-    T* inv_A_eval = nullptr;  // [T_domain]: 1 / A_sp(omega_z) for z in [0, T_domain)
-    T* s_at_x = nullptr;      // [k_s]:      s_t(x_i) for i in [0, k_s)
+    const T* inv_A_eval = nullptr;       // [T_domain]: 1 / A_sp(omega_z) for z in [0, T_domain)
+    const T* s_at_x = nullptr;           // [k_s]:      s_t(x_i) for i in [0, k_s)
+    const T* bound_roots = nullptr;      // Source tree scalar_tree.roots backing identity
+    const T* bound_poly_pool = nullptr;  // Source tree scalar_tree.poly_pool backing identity
 
     [[nodiscard]] bool valid() const noexcept {
         return is_pow2(T_domain) &&
                k_s <= T_domain &&
-               (k_s == 0u || (inv_A_eval != nullptr && s_at_x != nullptr));
+               bound_poly_pool != nullptr &&
+               (k_s == 0u || (bound_roots != nullptr && inv_A_eval != nullptr && s_at_x != nullptr));
     }
 };
 
@@ -498,10 +523,16 @@ bool build_sparse_eval_scales_gf32(const SparsePayloadTree<uint32_t>& tree,
 // novel-basis coefficients when `input_is_evals == false`, or systematic V_t
 // evaluations P(omega_0..T-1) when `input_is_evals == true`) at all k_s points
 // in `tree`, writing each result to `out_rows[i]` on [byte_begin, byte_end).
-// Disjointness precondition: the `[byte_begin, byte_end)` byte ranges of
-// `out_rows[0..k_s-1]` MUST be pairwise disjoint and strictly disjoint from
-// `in_poly_slab`'s `[byte_begin, byte_end)` byte ranges.
-// `tree` and `scales` are strictly read-only (safe for parallel slab workers).
+// Caller preconditions:
+//   - `scales` MUST have been built from the exact same `tree` instance (verified at entry).
+//   - `byte_end` must not exceed the logical per-plane payload length of every input/output
+//     row; all accessed external extents `row * stride + byte_end` and strided
+//     `plane * plane_stride + byte_end` (including GF8 raw pointers and `T_domain == 1`
+//     single-row calls where `in_row_stride` is not traversed) must be valid and in-bounds.
+//   - The `[byte_begin, byte_end)` byte ranges of `out_rows[0..k_s-1]` MUST be pairwise
+//     disjoint and strictly disjoint from `in_poly_slab`'s `[byte_begin, byte_end)` ranges.
+//   - `tree` and `scales` backing storage must remain live and immutable across all
+//     concurrent slab calls (safe for parallel slab workers with one scratch_ws per worker).
 bool eval_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
                                   const SparseEvalScales<uint8_t>& scales,
                                   const uint8_t* in_poly_p0,
@@ -575,5 +606,19 @@ bool compute_cauchy_burst_weights_gf32(const uint32_t* y_erased,
                                        uint32_t E,
                                        CauchyBurstWeights<uint32_t>& out,
                                        Workspace& ws) noexcept;
+
+namespace detail {
+
+// Internal test hook exercising the exact Bostan-Lecerf-Schost fallback (root reciprocal,
+// root product, and child middle products) with a caller-specified power-of-two `fft_limit`
+// so unit tests can verify block-split above-limit FFT convolutions cheaply.
+bool test_eval_multipoint_bostan_limit_gf32(const uint32_t* poly,
+                                            size_t poly_len,
+                                            const SubproductTree<uint32_t>& tree,
+                                            uint32_t* out_vals,
+                                            Workspace& ws,
+                                            size_t fft_limit) noexcept;
+
+}  // namespace detail
 
 }  // namespace cheetah::poly

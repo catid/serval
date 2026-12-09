@@ -63,12 +63,15 @@ public:
     [[nodiscard]] static Workspace from_external(void* buffer, size_t bytes) noexcept;
 
     // Pre-allocate or grow the backing buffer to at least `capacity_bytes` (64B aligned;
-    // 2 MiB-aligned with THP advice on Linux for allocations >= 2 MiB).
-    // Returns false on OOM, overflow, if `used() > 0` (to avoid invalidating live pointers),
-    // or if this Workspace wraps an external buffer smaller than `capacity_bytes`.
+    // best-effort 2 MiB alignment and THP advice on Linux for allocations >= 2 MiB,
+    // falling back to 64B alignment if 2 MiB allocation is unavailable).
+    // Returns false on OOM, overflow, if `used() > 0` when growth is required
+    // (to avoid invalidating live pointers), or if this Workspace wraps an external
+    // buffer smaller than `capacity_bytes`.
     [[nodiscard]] bool reserve(size_t capacity_bytes) noexcept;
 
-    // Rewind bump pointer to 0 and ensure backing capacity is at least `capacity_bytes`.
+    // Rewind bump pointer to 0 (invalidating live allocations and Marks even if
+    // reserve() subsequently fails) and ensure backing capacity is at least `capacity_bytes`.
     // Equivalent to `reset(); return reserve(capacity_bytes);`.
     [[nodiscard]] bool ensure(size_t capacity_bytes) noexcept {
         reset();
@@ -110,7 +113,7 @@ public:
         static_assert(std::is_trivially_destructible_v<T> &&
                           std::is_nothrow_default_constructible_v<T>,
                       "Workspace::alloc<T> requires trivially destructible, nothrow default-constructible T");
-        if (count == 0u) {
+        if (count == 0u || (alignment != 0u && (alignment & (alignment - 1u)) != 0u)) {
             return nullptr;
         }
         if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
@@ -130,7 +133,7 @@ public:
         static_assert(std::is_trivially_destructible_v<T> &&
                           std::is_nothrow_default_constructible_v<T>,
                       "Workspace::alloc_zeroed<T> requires trivially destructible, nothrow default-constructible T");
-        if (count == 0u) {
+        if (count == 0u || (alignment != 0u && (alignment & (alignment - 1u)) != 0u)) {
             return nullptr;
         }
         if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
@@ -153,7 +156,7 @@ public:
         static_assert(std::is_trivially_default_constructible_v<T> &&
                           std::is_trivially_destructible_v<T>,
                       "Workspace::alloc_uninit<T> requires trivially default-constructible, trivially destructible T");
-        if (count == 0u) {
+        if (count == 0u || (alignment != 0u && (alignment & (alignment - 1u)) != 0u)) {
             return nullptr;
         }
         if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {

@@ -40,7 +40,15 @@ static_assert(std::is_same_v<serval::StreamDecoder, cheetah::StreamDecoder>);
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <vector>
+
+#if __has_include("serval/serval_c.h")
+# include "serval/serval_c.h"
+# define CHEETAH_TEST_HAS_SERVAL_C_H 1
+#else
+# define CHEETAH_TEST_HAS_SERVAL_C_H 0
+#endif
 
 namespace {
 
@@ -75,6 +83,50 @@ struct SplitMix64 {
     uint16_t next_u16() noexcept { return static_cast<uint16_t>(next()); }
     uint8_t next_u8() noexcept { return static_cast<uint8_t>(next()); }
 };
+
+// ============================================================================
+// Test 0: Concurrent First-Publication of gf16_log_exp_tables() (Fresh Process)
+// ============================================================================
+void test_gf16_tables_concurrent_first_init() {
+    using namespace cheetah;
+    constexpr uint32_t kWorkers = 8u;
+    std::atomic<uint32_t> ready{0u};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kWorkers);
+    for (uint32_t w = 0u; w < kWorkers; ++w) {
+        threads.emplace_back([w, &ready, &go]() {
+            ready.fetch_add(1u, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            const Gf16LogExpTables& tbl = gf16_log_exp_tables();
+            REQUIRE(tbl.generator >= 256u);
+            REQUIRE(tbl.exp_table[0] == 1u);
+            REQUIRE(tbl.log_table[0] == 0u);
+            REQUIRE(tbl.exp_table[131070] == tbl.exp_table[0]);
+            REQUIRE(tbl.exp_table[131071] == tbl.exp_table[1]);
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                const uint16_t a = static_cast<uint16_t>((w * 7919u + i * 257u + 1u) & 0xFFFFu);
+                const uint16_t b = static_cast<uint16_t>((w * 4099u + i * 131u + 3u) & 0xFFFFu);
+                // Validate published log/exp entries directly against constexpr scalar gf16_mul.
+                const uint16_t via_tbl = (a == 0u || b == 0u)
+                    ? uint16_t{0u}
+                    : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[a]) + tbl.log_table[b]];
+                REQUIRE(via_tbl == gf16_mul(a, b));
+                REQUIRE(tbl.exp_table[tbl.log_table[a | 1u]] == static_cast<uint16_t>(a | 1u));
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < kWorkers) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads) {
+        th.join();
+    }
+    std::printf("[PASS] Concurrent first publication of gf16_log_exp_tables() (%u threads)\n", kWorkers);
+}
 
 // ============================================================================
 // Test 1: Full 32-Dim Cantor Basis, W_32 = GF(2^32) Map, Vanishing Polys s_j(x)
@@ -619,6 +671,13 @@ void test_fwht_and_locators() {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     const bool host_has_avx2 = isa_supported(IsaLevel::Avx2);
     const bool host_has_avx512 = isa_supported(IsaLevel::Avx512);
+# if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512) && CHEETAH_RATELESS_HAS_FWHT_AVX512
+    const bool run_fwht_avx512_native = host_has_avx512;
+    const bool run_fwht_avx512_stub = false;
+# else
+    const bool run_fwht_avx512_native = false;
+    const bool run_fwht_avx512_stub = true;
+# endif
 #endif
     for (uint32_t k = 0u; k <= 8u; ++k) {
         const size_t n = size_t{1u} << k;
@@ -637,7 +696,12 @@ void test_fwht_and_locators() {
             fwht_mod255_avx2(a_v.data(), n);
             REQUIRE(a_s == a_v);
         }
-        if (host_has_avx512) {
+        if (run_fwht_avx512_native) {
+            // Native AVX-512 FWHT leaf parity (requires both host AVX-512 & compiled fwht_avx512.cpp)
+            fwht_mod255_avx512(a_z.data(), n);
+            REQUIRE(a_s == a_z);
+        } else if (run_fwht_avx512_stub) {
+            // Forwarding-stub parity (fwht_avx512.cpp not compiled in)
             fwht_mod255_avx512(a_z.data(), n);
             REQUIRE(a_s == a_z);
         }
@@ -651,7 +715,7 @@ void test_fwht_and_locators() {
             mul_mod255_array_avx2(a_v.data(), b.data(), n);
             REQUIRE(a_s == a_v);
         }
-        if (host_has_avx512) {
+        if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             mul_mod255_array_avx512(a_z.data(), b.data(), n);
             REQUIRE(a_s == a_z);
         }
@@ -674,7 +738,7 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx2(a_v.data(), n);
             REQUIRE(a_s == a_v);
         }
-        if (host_has_avx512) {
+        if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             fwht_mod65535_avx512(a_z.data(), n);
             REQUIRE(a_s == a_z);
         }
@@ -688,7 +752,7 @@ void test_fwht_and_locators() {
             mul_mod65535_array_avx2(a_v.data(), b.data(), n);
             REQUIRE(a_s == a_v);
         }
-        if (host_has_avx512) {
+        if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             mul_mod65535_array_avx512(a_z.data(), b.data(), n);
             REQUIRE(a_s == a_z);
         }
@@ -708,7 +772,7 @@ void test_fwht_and_locators() {
             fwht_mod255_avx2(c8_v.data(), 256u);
             REQUIRE(c8_s == c8_v);
         }
-        if (host_has_avx512) {
+        if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             fwht_mod255_avx512(c8_z.data(), 256u);
             REQUIRE(c8_s == c8_z);
         }
@@ -725,7 +789,7 @@ void test_fwht_and_locators() {
             fwht_mod255_avx2(big8_v.data(), 8192u);
             REQUIRE(big8_s == big8_v);
         }
-        if (host_has_avx512) {
+        if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             fwht_mod255_avx512(big8_z.data(), 8192u);
             REQUIRE(big8_s == big8_z);
         }
@@ -740,7 +804,7 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx2(c16_v.data(), 65536u);
             REQUIRE(c16_s == c16_v);
         }
-        if (host_has_avx512) {
+        if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             fwht_mod65535_avx512(c16_z.data(), 65536u);
             REQUIRE(c16_s == c16_z);
         }
@@ -763,7 +827,7 @@ void test_fwht_and_locators() {
             REQUIRE(p8_s == p8_v);
             REQUIRE(p16_s == p16_v);
         }
-        if (host_has_avx512) {
+        if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             mul_mod255_array_avx512(p8_z.data(), p8_z.data(), len);
             mul_mod65535_array_avx512(p16_z.data(), p16_z.data(), len);
             REQUIRE(p8_s == p8_z);
@@ -1135,8 +1199,17 @@ void test_dispatch_workspace_and_thread_pool() {
             uint32_t a;
             uint32_t b;
         };
+        struct NonTrivialDefault {
+            NonTrivialDefault() noexcept : x(0u) {}
+            NonTrivialDefault(const NonTrivialDefault&) = delete;
+            NonTrivialDefault& operator=(const NonTrivialDefault&) = default;
+            ~NonTrivialDefault() = default;
+            uint32_t x;
+        };
         static_assert(std::is_trivially_default_constructible_v<TrivialPod> &&
                       std::is_trivially_destructible_v<TrivialPod>);
+        // Negative compile-time trait guard: NonTrivialDefault is rejected by alloc_uninit<T>.
+        static_assert(!std::is_trivially_default_constructible_v<NonTrivialDefault>);
         init_ws.reset();
         std::memset(init_ws.data(), 0xA5, init_ws.capacity());
         TrivialPod* raw_arr = init_ws.alloc_uninit<TrivialPod>(8u);
@@ -1156,14 +1229,58 @@ void test_dispatch_workspace_and_thread_pool() {
         }
         REQUIRE(init_ws.alloc_uninit<TrivialPod>(0u) == nullptr);
         REQUIRE(init_ws.alloc_uninit<TrivialPod>(std::numeric_limits<size_t>::max()) == nullptr);
+
+        // Non-power-of-two alignment rejection (< alignof(T) and > alignof(T)), plus alignment == 0 clamping.
+        REQUIRE(init_ws.alloc<uint64_t>(1u, 3u) == nullptr);
+        REQUIRE(init_ws.alloc<uint64_t>(1u, 6u) == nullptr);
+        REQUIRE(init_ws.alloc<uint64_t>(1u, 12u) == nullptr);
+        REQUIRE(init_ws.alloc_zeroed<uint64_t>(1u, 3u) == nullptr);
+        REQUIRE(init_ws.alloc_zeroed<uint64_t>(1u, 6u) == nullptr);
+        REQUIRE(init_ws.alloc_uninit<uint64_t>(1u, 3u) == nullptr);
+        REQUIRE(init_ws.alloc_uninit<uint64_t>(1u, 6u) == nullptr);
+        REQUIRE(aligned_alloc_bytes(64u, 3u) == nullptr);
+        REQUIRE(aligned_alloc_bytes(64u, 6u) == nullptr);
+
+        uint64_t* a0 = init_ws.alloc<uint64_t>(1u, 0u);
+        uint64_t* z0 = init_ws.alloc_zeroed<uint64_t>(1u, 0u);
+        uint64_t* u0 = init_ws.alloc_uninit<uint64_t>(1u, 0u);
+        void* raw0 = aligned_alloc_bytes(64u, 0u);
+        REQUIRE(a0 != nullptr && (reinterpret_cast<uintptr_t>(a0) % alignof(uint64_t)) == 0u);
+        REQUIRE(z0 != nullptr && (reinterpret_cast<uintptr_t>(z0) % alignof(uint64_t)) == 0u && *z0 == 0u);
+        REQUIRE(u0 != nullptr && (reinterpret_cast<uintptr_t>(u0) % alignof(uint64_t)) == 0u);
+        *u0 = 0xDEADBEEFCAFEBABEull;
+        REQUIRE(*u0 == 0xDEADBEEFCAFEBABEull);
+        REQUIRE(raw0 != nullptr && (reinterpret_cast<uintptr_t>(raw0) % sizeof(void*)) == 0u);
+        aligned_free_bytes(raw0);
     }
 
-    // Workspace::ensure() ergonomics (reuse with 0 allocs, grow after live used(), external rejection)
+    // Workspace::reserve() & ensure() observable behavior (dirty fit/grow/fail, stale marks, ensure(0))
     {
+        Workspace empty_ws;
+        REQUIRE(empty_ws.ensure(0u));
+        REQUIRE(empty_ws.capacity() == 0u && empty_ws.used() == 0u && empty_ws.heap_allocations() == 0u);
+
         Workspace ens_ws(1024u);
         const uint64_t allocs0 = ens_ws.heap_allocations();
+        uint8_t* const base0 = ens_ws.data();
+        const size_t cap0 = ens_ws.capacity();
         REQUIRE(ens_ws.alloc_bytes(256u) != nullptr);
         REQUIRE(ens_ws.used() == 256u);
+        // reserve() with live allocations succeeds when capacity suffices, fails when growth is required.
+        REQUIRE(ens_ws.reserve(cap0));
+        REQUIRE(ens_ws.used() == 256u && ens_ws.data() == base0);
+        REQUIRE(!ens_ws.reserve(cap0 + 4096u));
+        REQUIRE(ens_ws.used() == 256u && ens_ws.data() == base0);
+
+        // ensure(0) on dirty arena resets cursor & bumps generation without reallocating.
+        const Workspace::Mark dirty_mark0 = ens_ws.mark();
+        REQUIRE(ens_ws.ensure(0u));
+        REQUIRE(ens_ws.used() == 0u && ens_ws.data() == base0 && ens_ws.capacity() == cap0 &&
+                ens_ws.heap_allocations() == allocs0);
+        REQUIRE(ens_ws.alloc_bytes(64u) != nullptr);
+        ens_ws.rewind(dirty_mark0);
+        REQUIRE(ens_ws.used() == 64u);
+
         // Same/smaller capacity: rewinds used() to 0 with 0 reallocations!
         REQUIRE(ens_ws.ensure(512u));
         REQUIRE(ens_ws.used() == 0u);
@@ -1175,29 +1292,75 @@ void test_dispatch_workspace_and_thread_pool() {
         REQUIRE(ens_ws.capacity() >= 4096u);
         REQUIRE(ens_ws.heap_allocations() == allocs0 + 1u);
 
-        // External buffer: ensure within capacity succeeds; ensure above capacity fails cleanly
+        // Dirty owned ensure(SIZE_MAX) failure: preserves base/cap/allocs, resets cursor, invalidates old mark.
+        uint8_t* const base1 = ens_ws.data();
+        const size_t cap1 = ens_ws.capacity();
+        const uint64_t allocs1 = ens_ws.heap_allocations();
+        REQUIRE(ens_ws.alloc_bytes(192u) != nullptr);
+        const Workspace::Mark dirty_mark1 = ens_ws.mark();
+        REQUIRE(!ens_ws.ensure(std::numeric_limits<size_t>::max()));
+        REQUIRE(ens_ws.data() == base1 && ens_ws.capacity() == cap1 &&
+                ens_ws.heap_allocations() == allocs1 && ens_ws.used() == 0u);
+        REQUIRE(ens_ws.alloc_bytes(64u) != nullptr);
+        ens_ws.rewind(dirty_mark1);
+        REQUIRE(ens_ws.used() == 64u);
+
+        // External buffer: dirty ensure within capacity succeeds; dirty ensure above capacity fails
+        // while preserving base/cap/allocs, resetting cursor to 0, and invalidating prior marks.
         alignas(64) std::array<uint8_t, 512> ext_buf{};
         Workspace ext_ens = Workspace::from_external(ext_buf.data(), ext_buf.size());
+        uint8_t* const ext_base = ext_ens.data();
+        const size_t ext_cap = ext_ens.capacity();
         REQUIRE(ext_ens.alloc_bytes(64u) != nullptr);
         REQUIRE(ext_ens.ensure(256u));
-        REQUIRE(ext_ens.used() == 0u);
+        REQUIRE(ext_ens.used() == 0u && ext_ens.data() == ext_base);
+        REQUIRE(ext_ens.alloc_bytes(128u) != nullptr);
+        const Workspace::Mark ext_mark = ext_ens.mark();
         REQUIRE(!ext_ens.ensure(2048u));
-        REQUIRE(ext_ens.used() == 0u);
+        REQUIRE(ext_ens.data() == ext_base && ext_ens.capacity() == ext_cap &&
+                ext_ens.heap_allocations() == 0u && ext_ens.used() == 0u);
+        REQUIRE(ext_ens.alloc_bytes(64u) != nullptr);
+        ext_ens.rewind(ext_mark);
+        REQUIRE(ext_ens.used() == 64u);
     }
 
-    // Linux 2 MiB THP alignment check for Workspace >= 2 MiB
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    // Best-effort Linux 2 MiB THP alignment & whole-2-MiB prefix advice check (exact 2 MiB, 2 MiB + 1, < 2 MiB)
     {
         constexpr size_t kHugePage = size_t{2u} << 20u;
-        Workspace thp_ws(kHugePage + 4096u);
-        REQUIRE(thp_ws.data() != nullptr);
-        REQUIRE(thp_ws.capacity() >= kHugePage + 4096u);
-        REQUIRE((reinterpret_cast<uintptr_t>(thp_ws.data()) % kHugePage) == 0u);
-    }
-#endif
+        const size_t sizes[3] = {kHugePage - 64u, kHugePage, kHugePage + 1u};
+        for (size_t req : sizes) {
+            Workspace thp_ws(req);
+            REQUIRE(thp_ws.data() != nullptr);
+            REQUIRE(thp_ws.capacity() == align_up(req, kWorkspaceAlignment));
+            REQUIRE((reinterpret_cast<uintptr_t>(thp_ws.data()) % kWorkspaceAlignment) == 0u);
+            thp_ws.data()[0] = 0x5Au;
+            thp_ws.data()[thp_ws.capacity() - 1u] = 0xA5u;
+            REQUIRE(thp_ws.data()[0] == 0x5Au && thp_ws.data()[thp_ws.capacity() - 1u] == 0xA5u);
 
-    // Library version constants & alias parity
+            void* raw_thp = aligned_alloc_bytes(req, kWorkspaceAlignment);
+            REQUIRE(raw_thp != nullptr);
+            REQUIRE((reinterpret_cast<uintptr_t>(raw_thp) % kWorkspaceAlignment) == 0u);
+            auto* b = static_cast<uint8_t*>(raw_thp);
+            b[0] = 0x33u;
+            b[req - 1u] = 0xCCu;
+            REQUIRE(b[0] == 0x33u && b[req - 1u] == 0xCCu);
+            aligned_free_bytes(raw_thp);
+        }
+    }
+
+    // Library version constants, CMake metadata drift check, & optional C ABI header parity
     static_assert(kVersionMajor == 0u && kVersionMinor == 1u && kVersionPatch == 0u);
+#ifdef CHEETAH_RATELESS_CMAKE_VERSION_MAJOR
+    static_assert(kVersionMajor == CHEETAH_RATELESS_CMAKE_VERSION_MAJOR);
+    static_assert(kVersionMinor == CHEETAH_RATELESS_CMAKE_VERSION_MINOR);
+    static_assert(kVersionPatch == CHEETAH_RATELESS_CMAKE_VERSION_PATCH);
+    REQUIRE(std::strcmp(version_string(), CHEETAH_RATELESS_CMAKE_VERSION_STR) == 0);
+#endif
+#if CHEETAH_TEST_HAS_SERVAL_C_H
+    static_assert(kVersionMajor == SERVAL_VERSION_MAJOR);
+    static_assert(kVersionMinor == SERVAL_VERSION_MINOR);
+    static_assert(kVersionPatch == SERVAL_VERSION_PATCH);
+#endif
     REQUIRE(std::strcmp(version_string(), "0.1.0") == 0);
     REQUIRE(serval::kVersionMajor == kVersionMajor);
     REQUIRE(serval::kVersionMinor == kVersionMinor);
@@ -1280,6 +1443,8 @@ void test_dispatch_workspace_and_thread_pool() {
 }  // namespace
 
 int main() {
+    // Must execute first before any serial test warms gf16_log_exp_tables().
+    test_gf16_tables_concurrent_first_init();
     test_cantor_basis_and_vanishing_polys();
     test_subfield_collapse_identities();
     test_field_axioms_and_tables();

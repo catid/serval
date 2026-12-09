@@ -8,8 +8,9 @@
 
 #if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
     defined(__PCLMUL__) || defined(__POPCNT__) || defined(__BMI__) || defined(__BMI2__) ||   \
-    defined(__LZCNT__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||       \
-    defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || defined(__AVX512F__)
+    defined(__LZCNT__) || defined(__MOVBE__) || defined(__FMA__) || defined(__F16C__) ||     \
+    defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || \
+    defined(__AVX512F__)
 # error "src/internal/poly/locators.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -20,8 +21,20 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <thread>
 #include <type_traits>
+
+#if defined(_WIN32)
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# ifndef NOMINMAX
+#  define NOMINMAX
+# endif
+# include <windows.h>
+#elif defined(__unix__) || defined(__APPLE__)
+# include <sched.h>
+# include <time.h>
+#endif
 
 namespace cheetah::poly {
 
@@ -87,16 +100,32 @@ template <typename BuildFn>
         build_fn(dst);
         st.store(2u, std::memory_order_release);
     } else {
+        // Nonthrowing 3-tier wait: short CPU pause spin -> brief OS yield -> 100 us
+        // OS sleep (prevents starvation under RT/SCHED_FIFO pinning and avoids
+        // libstdc++ std::atomic::wait -> std::__throw_system_error imports).
         uint32_t spins = 0u;
         while (st.load(std::memory_order_acquire) != 2u) {
-            if (++spins < 64u) {
+            ++spins;
+            if (spins < 64u) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
                 __builtin_ia32_pause();
 #elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
                 __asm__ __volatile__("yield" ::: "memory");
 #endif
+            } else if (spins < 80u) {
+#if defined(_WIN32)
+                SwitchToThread();
+#elif defined(__unix__) || defined(__APPLE__)
+                (void)sched_yield();
+#endif
             } else {
-                std::this_thread::yield();
+#if defined(_WIN32)
+                Sleep(1u);
+#elif defined(__unix__) || defined(__APPLE__)
+                const struct timespec ts{0, 100000L};
+                (void)nanosleep(&ts, nullptr);
+#endif
+                spins = 80u;
             }
         }
     }
