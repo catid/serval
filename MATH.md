@@ -27,7 +27,7 @@ This document presents the **first-principles mathematical theory, exact algebra
 | $\mathbb{F}_{2^b} = \mathrm{GF}(2^b)$ | Binary finite field of extension degree $b \in \{8, 16, 32\}$; addition and subtraction both equal bitwise XOR ($\oplus$). |
 | $K, S$ | Source block packet count ($1 \le K \le 2^{23}$ repairable; $2^{23} < K < 2^{24}$ source-only since $T = 2^{24}$ leaves $0$ repair coordinates in $W_{24}$) and packet payload size in bytes ($S \ge 1$, arbitrary odd or aligned). |
 | $T = 2^t = \operatorname{next\_pow2}(K)$ | Power-of-two Block-0 domain size ($K \le T \le 2^{24}$); shortened slots $[K, T)$ carry known value $0$. |
-| $L = \lceil S / 4 \rceil$ | Quarter-plane byte length per packet; internal SIMD plane stride is $L_{\mathrm{aligned}} = \operatorname{align\_up}(L, 32)$. |
+| $L = \lceil S / 4 \rceil$ | Quarter-plane byte length per packet; internal SIMD plane row stride is $L_{\mathrm{stride}} = \operatorname{alias\_free\_row\_stride}(L, 64)$ (64B-aligned with $+64\,\mathrm{B}$ padding whenever $L_{\mathrm{stride}} \equiv 0 \pmod{1024}$ to prevent L1d/L2 set-associativity aliasing). |
 | $W_{24} = \operatorname{span}_{\mathbb{F}_2}(v_0, \dots, v_{23})$ | 24-dimensional Frobenius-aligned Artin–Schreier Cantor subspace inside $\mathbb{F}_{2^{32}}$. |
 | $V_j = \operatorname{span}_{\mathbb{F}_2}(v_0, \dots, v_{j-1})$ | $j$-dimensional prefix subspace of $W_{24}$ ($\lvert V_j \rvert = 2^j$, $V_0 = \{0\}$). |
 | $\omega_i = \bigoplus_{j : (i \gg j)\,\&\,1} v_j$ | $\mathbb{F}_2$-linear evaluation bijection $\{0, \dots, 2^{24}-1\} \xrightarrow{\sim} W_{24}$ ($\omega_0 = 0$, $\omega_{i \oplus e} = \omega_i \oplus \omega_e$). |
@@ -535,16 +535,41 @@ The streaming decoder eliminates known source packets via:
 
 ## 4. Empirical Dispatch Thresholds
 
-Runtime architecture and microarchitecture crossover thresholds are empirically calibrated on the 64-core AMD Ryzen Threadripper 9980X (8 CCDs × 8 physical cores, 32 MiB L3/CCD, AVX2 + GFNI) via the isolated experiment suite in `bench/experiments/` (full tables in `bench/experiments/RESULTS.md`, compiled constants in `bench/experiments/thresholds.hpp`).
+Runtime architecture and microarchitecture dispatch thresholds are empirically calibrated on the 64-core **AMD Ryzen Threadripper 9980X** (Zen 5, 8 CCDs × 8 physical cores, 32 MiB L3/CCD, 1 MiB 16-way L2/core, 48 KiB 12-way L1d/core, VEX-only `AVX2+GFNI` and pure-`AVX2` `vpshufb`) via the isolated experiment suite in `bench/experiments/` (full data in `bench/experiments/RESULTS.md`, compiled `constexpr` dispatch rules in `src/internal/core/thresholds.hpp` and `alias_free_row_stride` in `include/cheetah_rateless/types.hpp`). Every experiment passed 100% bit-exact algebraic / `memcmp == 0` validation before timing.
 
-| Decision / Crossover | Experiment | Status / Measured Result |
+### 4.1 Summary of All Six Architectural Verdicts & Zen 5 Stride-Aliasing Discovery
+
+| Decision / Crossover | Experiment | Measured Verdict & Compiled Rule (`src/internal/core/thresholds.hpp`) |
 | :--- | :--- | :--- |
-| Mode 2 Parity Anchor Field (`GF16` vs `GF32`) & Keyed Bijection | `exp1_staggered_rank_mc` | **Decided (13.8M trials):** Default `GF16` (`v_15 ^ V_15`, $B_p = 16$, mandatory keyed bijection: $2.11\times 10^{-5}$ at `+0`, $0/2.7\text{M}$ at `+1cov`); `GF32` opt-in ($0/2.7\text{M}$ at `+0`). |
-| Mode 1 Non-Power-of-Two $K$: Input-Pruned $T$ vs Dyadic Newton Synthesis | `exp2_dyadic_vs_padded_k` | *Pending `bench/experiments/RESULTS.md`* |
-| Conjugate-Orbit FAFFT ($0.50$ muls/B) vs `PhiLCH16`/`PhiLCH32` | `exp3_fafft_orbit_vs_philch` | *Pending `bench/experiments/RESULTS.md`* |
-| Mode 1 Decode Crossover ($\tau_{\mathrm{direct}}$, $\tau_{\mathrm{residual}}$) | `exp4_mode1_regime_crossovers` | *Pending `bench/experiments/RESULTS.md`* |
-| Mode 2 Schedule: Flat $G = 256$ vs Bentley–Saxe Dyadic Ramp (`p99.9` Jitter) | `exp5_mode2_flat_vs_dyadic_jitter` | *Pending `bench/experiments/RESULTS.md`* |
-| 8-CCD / 64-Core Threadripper Parallel Partitioning Cliff | `exp6_threadripper_ccd_scaling` | *Pending `bench/experiments/RESULTS.md`* |
+| **Mode 2 Parity Anchors & Keyed Bijection** | `exp1_staggered_rank_mc` | **Keep 2-plane `GF(2^16)` (`v_15 ^ V_15`, $B_p = 16$) WITH mandatory keyed bijection** (`+0` stall $2.11\times 10^{-5}$, worst cell $9.0\times 10^{-5}$, `+1cov` stall **$0 / 2.7\text{M}$**; naive random hash fails at $0.389\%$ for $E=128$). `GF(2^32)` opt-in ($0 / 2.7\text{M}$ at `+0`). |
+| **Mode 1 Non-Pow2 $K$:** Dyadic Newton vs Pruned-$T$ | `exp2_dyadic_vs_padded_k` | **Joint $(\operatorname{popcount}(K), K/T)$ rule (`use_dyadic_newton_block0`):** Dyadic Newton wins strictly when $\operatorname{popcount}(K) \le 2$ ($1.05\times\text{–}1.56\times$ faster $\mathrm{IFFT}_0$, $1.9\times\text{–}2.5\times$ faster `Emit256`) or $\operatorname{popcount}(K) = 3 \land K/T \le 0.62$ at $S \ge 16\,\mathrm{KB}$. Single-domain input-pruned $T$ wins by **$1.22\times\text{–}5.76\times$** whenever $\operatorname{popcount}(K) \ge 4$ or $\operatorname{popcount}(K)=3 \land K/T \ge 0.68$. |
+| **Conjugate-Orbit `FAFFT` vs `PhiLCH16`/`PhiLCH32`** | `exp3_fafft_orbit_vs_philch` | **Disable `FAFFT` in ALL tiers & ISAs.** `PhiLCH16`/`PhiLCH32` beats `FAFFT` by **$1.54\times\text{–}2.57\times$** in Tier 2 (`4096`: $6.14$ vs $2.39\,\mathrm{GB/s}$ GFNI, $4.39$ vs $2.10\,\mathrm{GB/s}$ AVX2) and **$3.4\times\text{–}4.7\times$** in Tier 3 (`65536`: $1.19$ vs $0.25\,\mathrm{GB/s}$ GFNI) because per-coset orbit folding (`n2m + c^k + m2n + split`) consumes **45%–80%** of total wall time. |
+| **Mode 1 Decode Regime Crossovers** | `exp4_mode1_regime_crossovers` | **3-regime law (`mode1_tau_direct`, `mode1_tau_residual`):** Direct Cauchy for $e_0 \le \tau_{\mathrm{direct}}$ ($8/16/32$ at $K=1\text{K}/4\text{K}/16\text{K}$ GFNI); **Forward Residual Subtraction (Eq. 1)** beats Regime B by **$1.35\times\text{–}2.14\times$** up to **$\tau_{\mathrm{residual}} = 4\sqrt{K}$** ($128/256/512$, clamped $[32, 1024]$; $96$ at $1\text{K}$ on AVX2); Swap-Ratio Regime B above $\tau_{\mathrm{residual}}$. |
+| **Mode 2 Schedule:** Flat $G=256$ vs Bentley–Saxe | `exp5_mode2_flat_vs_dyadic_jitter` | **Default to `Flat256Ring` for $W \ge 512$ (`choose_mode2_chunk_policy`).** Beats Bentley–Saxe `[16..1024]` on BOTH throughput (**$+24\%$ to $+76\%$**) and tail latency (**$11\times\text{–}58\times$** lower `add` p99, **$1.7\times\text{–}2.5\times$** lower `add` p99.9, **$4.7\times\text{–}5.9\times$** lower `tick` p99) because each packet undergoes exactly **one** pure-$\mathbb{F}_{2^8}$ $\mathrm{IFFT}_{V_8}$ ever. |
+| **8-CCD / 64-Core Parallel Partitioning Cliff** | `exp6_threadripper_ccd_scaling` | **2-axis CCD law (`choose_parallel_plan`, `ccd_thread_cap`):** Zero-barrier **256B/512B Column-Slab** (up to **$26.1\,\mathrm{GB/s}$** at 32T, **$23.8\,\mathrm{GB/s}$** at 64T — $3.3\times$ faster than Coset-Block at $S=64\,\mathrm{KB}$) when $2\lceil L_q/256\rceil \ge \text{threads}$; **Quarter-Plane × Coset-Block** (up to **$26.0\,\mathrm{GB/s}$** on 1 CCD — $5.1\times\text{–}6.6\times$ faster than Slab at $S=1408\,\mathrm{B}$), capped at $\le 32\text{T}$ (4 CCDs) to prevent 8-CCD barrier convoying. |
+| **Zen 5 1 KB Row-Stride Set-Conflict Cliff** | `exp2` & `exp3` microarch discovery | **Mandatory `+64 B` stride padding whenever `(stride & 1023) == 0` (`alias_free_row_stride`).** Eliminates L1d/L2 set-associativity thrashing at power-of-two plane strides ($1, 2, 4, 16, 32\,\mathrm{KB}$), delivering a **$2.5\times\text{–}12\times$ speedup** at $S = 65{,}536\,\mathrm{B}$ ($0.11 \to 1.29\,\mathrm{GB/s}$ single-core at $N = 65{,}536$). |
+
+### 4.2 Mode 1 Decode Crossover Curve (`exp4`: $\tau_{\mathrm{direct}}$ and $\tau_{\mathrm{residual}} \approx 4\sqrt{K}$)
+
+| ISA | $K$ | $S = 1408\,\mathrm{B}$: $\tau_{\mathrm{direct}}$ / $\tau_{\mathrm{residual}}$ | $S = 65536\,\mathrm{B}$: $\tau_{\mathrm{direct}}$ / $\tau_{\mathrm{residual}}$ | Mid-$e_0$ FwdResid vs Regime B Speedup |
+| :--- | ---: | :---: | :---: | :---: |
+| `AVX2+GFNI` | $1{,}024$ | $\le 8$ / $\le 128$ | $\le 8$ / $\le 128$ | $1.95\times$ ($e_0 = 32$) |
+| `AVX2+GFNI` | $4{,}096$ | $\le 16$ / $\le 256$ | $\le 32$ / $\le 256$ | $2.14\times$ ($e_0 = 32$) |
+| `AVX2+GFNI` | $16{,}384$ | $\le 32$ / $\le 512$ | $\le 32$ / $\le 512$ | $1.78\times$ ($e_0 = 64$) |
+| `AVX2 (vpshufb)` | $1{,}024$ | $\le 8$ / $\le 96$ | $\le 8$ / $\le 96$ | $1.82\times$ ($e_0 = 32$) |
+| `AVX2 (vpshufb)` | $4{,}096$ | $\le 8$ / $\le 256$ | $\le 16$ / $\le 256$ | $1.72\times$ ($e_0 = 96$) |
+| `AVX2 (vpshufb)` | $16{,}384$ | $\le 16$ / $\le 512$ | $\le 32$ / $\le 512$ | $1.80\times$ ($e_0 = 64$) |
+
+### 4.3 Threadripper 9980X CCD Footprint & Partitioning Law (`exp6`)
+
+Because each Zen 5 CCD couples 8 physical cores to one 32 MiB shared L3 slice, spanning a second CCD before the working set exceeds single-CCD L3 bandwidth causes inter-CCD Infinity Fabric snoop traffic to **regress** throughput ($5.77\,\mathrm{MB}$ peaks at 1 CCD = $8\text{T}$ at **$25.99\,\mathrm{GB/s}$** and drops to $17.37\,\mathrm{GB/s}$ at $32\text{T}$). The compiled `choose_parallel_plan` / `ccd_thread_cap` thresholds enforce:
+
+| Payload Footprint $K \cdot S$ | Max CCDs / Physical Cores | Optimal Partitioning Strategy | Measured Peak (`AVX2+GFNI`) |
+| :--- | :---: | :--- | ---: |
+| $< 256\,\mathrm{KiB}$ | Serial ($1\text{T}$) | Inline single-core (zero wake overhead) | — |
+| $256\,\mathrm{KiB} \dots < 16\,\mathrm{MiB}$ | **1 CCD ($\le 8\text{T}$)** | Quarter-Plane × Coset-Block (MTU) / 256B Slab (large $S$) | **$25.99\,\mathrm{GB/s}$** ($8\text{T}$, $5.77\,\mathrm{MB}$) |
+| $16\,\mathrm{MiB} \dots < 48\,\mathrm{MiB}$ | **2–4 CCDs ($\le 32\text{T}$)** | Quarter-Plane × Coset-Block (capped $\le 32\text{T}$) / 256B Slab | **$21.89\,\mathrm{GB/s}$** ($32\text{T}$, $23.1\,\mathrm{MB}$) |
+| $\ge 48\,\mathrm{MiB}$ ($S \ge 16\,\mathrm{KB}$) | **4–8 CCDs ($32\text{–}64\text{T}$)** | Zero-barrier **256B / 512B Column-Slab** | **$26.12\,\mathrm{GB/s}$** ($32\text{T}$) / **$23.75\,\mathrm{GB/s}$** ($64\text{T}$) |
 
 ---
 

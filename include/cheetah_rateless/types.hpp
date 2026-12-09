@@ -236,6 +236,34 @@ template <typename T>
 //   each aligned to kSimdAlignment (32 bytes) for AVX2 / GFNI streaming.
 // ============================================================================
 
+inline constexpr size_t kAliasConflictModulus = 1024u;
+
+// Cache-line aligned (>= 64B) row stride free of 1024B L1d/L2 set-associativity
+// aliasing (pads +64B whenever `(stride & 1023) == 0`; eliminates up to 12x
+// set-conflict thrashing on Zen 5 at power-of-two strides like 4K/16K/32K).
+// Returns 0 if `plane_bytes == 0` or on `size_t` overflow.
+[[nodiscard]] constexpr size_t alias_free_row_stride(
+    size_t plane_bytes,
+    size_t min_align = kCacheLineBytes) noexcept {
+    if (plane_bytes == 0u) {
+        return 0u;
+    }
+    const size_t align = (min_align >= kCacheLineBytes && is_pow2_size(min_align))
+                             ? min_align
+                             : kCacheLineBytes;
+    size_t s = align_up(plane_bytes, align);
+    if (s == 0u) {
+        return 0u;
+    }
+    if ((s & (kAliasConflictModulus - 1u)) == 0u) {
+        if (s > std::numeric_limits<size_t>::max() - kCacheLineBytes) {
+            return 0u;
+        }
+        s += kCacheLineBytes;
+    }
+    return s;
+}
+
 [[nodiscard]] constexpr size_t quarter_plane_bytes(size_t packet_bytes) noexcept {
     return (packet_bytes >> 2u) + ((packet_bytes & 3u) != 0u ? 1u : 0u);
 }
