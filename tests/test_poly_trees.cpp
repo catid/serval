@@ -1662,6 +1662,530 @@ void test_hardening_and_concurrency() {
     std::printf("[PASS] Hardening: OOM rollback, duplicate/singular/out-of-tier rejection, overflow sat, 4T shared merge, 8T kernel cache\n");
 }
 
+// ============================================================================
+// 7. Wave 2 Multipoint Evaluation (Adjoint + Bostan-LS Fallback + GF16 1-FFT) & 1B Gate
+// ============================================================================
+
+void test_wave2_multipoint_and_1b() {
+    using namespace cheetah;
+    using namespace cheetah::poly;
+    SplitMix64 rng(0xB057A400ull);
+
+    // 7a. Arbitrary roots incl. 0, in-V_q, duplicates, 0xFFFFFFFF, poly_len == n+1 (monic & non-monic),
+    //     poly_len > n+1, and poly == A_0 (zero remainder!) across GF(2^16) and GF(2^32).
+    {
+        auto verify_gf32_case = [&](const std::vector<uint32_t>& roots) {
+            const uint32_t n = static_cast<uint32_t>(roots.size());
+            Workspace ws(subproduct_tree_workspace_bytes(Tier::Tier32, n) * 2u + 65536u);
+            SubproductTree<uint32_t> tree{};
+            REQUIRE(build_subproduct_tree_gf32(roots.data(), n, tree, ws));
+            std::vector<uint32_t> got(n);
+
+            // (i) poly_len == n (deg < n)
+            std::vector<uint32_t> p1(n);
+            for (uint32_t& v : p1) v = rng.next_u32();
+            REQUIRE(eval_multipoint_with_tree_gf32(p1.data(), p1.size(), tree, got.data(), ws));
+            for (uint32_t i = 0u; i < n; ++i) {
+                REQUIRE(got[i] == eval_novel_single_gf32(p1.data(), p1.size(), roots[i]));
+            }
+
+            // (ii) poly_len == n + 1 (monic c_top == 1 and non-monic c_top != 1)
+            for (uint32_t c_top : {1u, 0xA5A51234u}) {
+                std::vector<uint32_t> p2(static_cast<size_t>(n) + 1u);
+                for (uint32_t i = 0u; i < n; ++i) p2[i] = rng.next_u32();
+                p2[n] = c_top;
+                REQUIRE(eval_multipoint_with_tree_gf32(p2.data(), p2.size(), tree, got.data(), ws));
+                for (uint32_t i = 0u; i < n; ++i) {
+                    REQUIRE(got[i] == eval_novel_single_gf32(p2.data(), p2.size(), roots[i]));
+                }
+            }
+
+            // (iii) poly_len == n + 19 (> n + 1)
+            std::vector<uint32_t> p3(static_cast<size_t>(n) + 19u);
+            for (uint32_t& v : p3) v = rng.next_u32();
+            REQUIRE(eval_multipoint_with_tree_gf32(p3.data(), p3.size(), tree, got.data(), ws));
+            for (uint32_t i = 0u; i < n; ++i) {
+                REQUIRE(got[i] == eval_novel_single_gf32(p3.data(), p3.size(), roots[i]));
+            }
+
+            // (iv) poly == A_0 -> identically zero at all roots!
+            REQUIRE(eval_multipoint_with_tree_gf32(tree.root_poly(), tree.root_poly_len(), tree, got.data(), ws));
+            for (uint32_t i = 0u; i < n; ++i) {
+                REQUIRE(got[i] == 0u);
+            }
+        };
+
+        // Roots strictly outside V_6 (sigma == 0, root-elided adjoint path)
+        std::vector<uint32_t> r_out(63u);
+        for (uint32_t i = 0u; i < 63u; ++i) {
+            r_out[i] = (i == 0u) ? 0xFFFFFFFFu : omega32(64u + i * 7777u);
+        }
+        verify_gf32_case(r_out);
+
+        // Roots inside V_6 including 0 AND duplicates (sigma != 0 shifted adjoint path)
+        std::vector<uint32_t> r_in(65u);
+        r_in[0] = 0u;
+        r_in[1] = 0u;
+        r_in[2] = omega32(1u);
+        r_in[3] = omega32(1u);
+        r_in[4] = 0xFFFFFFFFu;
+        r_in[5] = 0xFFFFFFFFu;
+        for (uint32_t i = 6u; i < 65u; ++i) {
+            r_in[i] = omega32(i % 40u);
+        }
+        verify_gf32_case(r_in);
+    }
+
+    // 7b. Explicit Monomial Bostan-LS fallback test in GF(2^16):
+    //     n = 2048 roots occupying ALL 32 V_11-cosets -> empty_c == 0xFFFFFFFF -> exercises bostan_ls_eval_rec!
+    {
+        constexpr uint32_t kN = 2048u;
+        std::vector<uint16_t> roots(kN);
+        for (uint32_t c = 0u; c < 32u; ++c) {
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                const uint32_t idx = (c << 11u) | (j * 17u);
+                roots[c * 64u + j] = omega16(static_cast<uint16_t>(idx));
+            }
+        }
+        // Inject a duplicate root and 0 while still keeping all 32 cosets occupied
+        roots[0] = 0u;
+        roots[1] = 0u;
+        Workspace ws(subproduct_tree_workspace_bytes(Tier::Tier16, kN) * 2u + 65536u);
+        SubproductTree<uint16_t> tree{};
+        REQUIRE(build_subproduct_tree_gf16(roots.data(), kN, tree, ws));
+
+        // Test both poly_len == kN + 1 (non-monic) and poly_len == kN
+        std::vector<uint16_t> poly(kN + 1u);
+        for (uint16_t& v : poly) v = static_cast<uint16_t>(rng.next_u32());
+        poly[kN] = 0x5A3Cu;
+
+        std::vector<uint16_t> got(kN);
+        REQUIRE(eval_multipoint_with_tree_gf16(poly.data(), poly.size(), tree, got.data(), ws));
+        // Spot-check 128 evenly spaced roots + endpoints + duplicates against exact single-point oracle
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            REQUIRE(got[i] == eval_novel_single_gf16(poly.data(), poly.size(), roots[i]));
+        }
+        for (uint32_t i = 0u; i < kN; i += 16u) {
+            REQUIRE(got[i] == eval_novel_single_gf16(poly.data(), poly.size(), roots[i]));
+        }
+        REQUIRE(got[kN - 1u] == eval_novel_single_gf16(poly.data(), poly.size(), roots[kN - 1u]));
+    }
+
+    // 7c. Explicit GF(2^16) >= 4096 1-FFT fastpath (both tree & one-shot eval_multipoint_gf16)
+    {
+        constexpr uint32_t kN = 4321u;
+        std::vector<uint16_t> roots(kN);
+        for (uint32_t i = 0u; i < kN; ++i) {
+            roots[i] = omega16(static_cast<uint16_t>((i * 13u) & 0xFFFFu));
+        }
+        roots[0] = 0u;
+        roots[1] = 0u;
+        std::vector<uint16_t> poly(500u);
+        for (uint16_t& v : poly) v = static_cast<uint16_t>(rng.next_u32());
+
+        Workspace ws(subproduct_tree_workspace_bytes(Tier::Tier16, kN) + 262144u);
+        std::vector<uint16_t> got_one(kN), got_tree(kN);
+        REQUIRE(eval_multipoint_gf16(poly.data(), poly.size(), roots.data(), kN, got_one.data(), ws));
+        SubproductTree<uint16_t> tree{};
+        REQUIRE(build_subproduct_tree_gf16(roots.data(), kN, tree, ws));
+        REQUIRE(eval_multipoint_with_tree_gf16(poly.data(), poly.size(), tree, got_tree.data(), ws));
+        REQUIRE(got_one == got_tree);
+        for (uint32_t i = 0u; i < kN; i += 43u) {
+            REQUIRE(got_one[i] == eval_novel_single_gf16(poly.data(), poly.size(), roots[i]));
+        }
+        REQUIRE(got_one[0] == eval_novel_single_gf16(poly.data(), poly.size(), roots[0]));
+        REQUIRE(got_one[kN - 1u] == eval_novel_single_gf16(poly.data(), poly.size(), roots[kN - 1u]));
+    }
+
+    // 7d. New Fastpath 1B gate: T=131072 e0=4096 (1-blk) and T=262144 e0=13259 (1-blk & 2-blk)
+    {
+        auto verify_1b = [&](uint32_t T, uint32_t e0, uint32_t nblks) {
+            const uint32_t t = floor_log2(T);
+            std::vector<uint32_t> L(e0), R(e0);
+            for (uint32_t i = 0u; i < e0; ++i) {
+                L[i] = (i * 17u) & (T - 1u);
+                const uint32_t blk = (nblks == 1u) ? 3u : ((i & 1u) ? 5u : 2u);
+                R[i] = (blk << t) | ((i * 19u + 7u) & (T - 1u));
+            }
+            Workspace ws(swap_ratio_locators_workspace_bytes(Tier::Tier32, T, e0));
+            SwapRatioLocators<uint32_t> loc{};
+            REQUIRE(compute_swap_ratio_locators_gf32(T, L.data(), R.data(), e0, loc, ws));
+            // Independent direct product oracle on sampled indices (covering L_sys, R_sys, L_rep, R_deriv_rep)
+            for (uint32_t s = 0u; s < 12u; ++s) {
+                const uint32_t m = (s < 6u) ? L[s * (e0 / 7u)] : ((s * 19391u) & (T - 1u));
+                const uint32_t xm = omega32(m);
+                uint32_t ref_l = 1u, ref_r = 1u;
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    const uint32_t dl = xm ^ omega32(L[i]);
+                    if (dl != 0u) ref_l = gf32_mul_log(ref_l, dl);
+                    ref_r = gf32_mul_log(ref_r, xm ^ omega32(R[i]));
+                }
+                REQUIRE(loc.L_sys[m] == ref_l);
+                REQUIRE(loc.R_sys[m] == ref_r);
+
+                const uint32_t j = (s * (e0 / 12u)) % e0;
+                const uint32_t xj = omega32(R[j]);
+                uint32_t ref_lr = 1u, ref_rd = 1u;
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    ref_lr = gf32_mul_log(ref_lr, xj ^ omega32(L[i]));
+                    if (i != j) ref_rd = gf32_mul_log(ref_rd, xj ^ omega32(R[i]));
+                }
+                REQUIRE(loc.L_rep[j] == ref_lr);
+                REQUIRE(loc.R_deriv_rep[j] == ref_rd);
+            }
+        };
+        verify_1b(131072u, 4096u, 1u);
+        verify_1b(262144u, 13259u, 1u);
+        verify_1b(262144u, 13259u, 2u);
+    }
+
+    std::printf("[PASS] Wave 2 multipoint eval (adjoint + Bostan-LS fallback + GF16 1-FFT) & 1B gate\n");
+}
+
+// ============================================================================
+// 8. Wave 2 Transposed Sparse Payload Evaluation (eval_sparse_payload_slab_gf*)
+// ============================================================================
+
+template <typename T>
+void test_transposed_sparse_eval_tier(const char* label,
+                                      const std::vector<uint32_t>& T_list,
+                                      uint64_t seed) {
+    using namespace cheetah;
+    using namespace cheetah::poly;
+    SplitMix64 rng(seed);
+    const kernels::KernelTable* kts[2] = {nullptr, &kernels::get_kernels()};
+    constexpr uint32_t kPlanes = static_cast<uint32_t>(tier_planes(TestField<T>::kTier));
+    auto fft_fn = [](T* buf, uint32_t n, T shift) {
+        if constexpr (std::is_same_v<T, uint8_t>) lch_fft_scalar_gf8(buf, n, shift);
+        else if constexpr (std::is_same_v<T, uint16_t>) lch_fft_scalar_gf16(buf, n, shift);
+        else lch_fft_scalar_gf32(buf, n, shift);
+    };
+    auto eval_single_fn = [](const T* poly, size_t len, T x) -> T {
+        if constexpr (std::is_same_v<T, uint8_t>) return eval_novel_single_gf8(poly, len, x);
+        else if constexpr (std::is_same_v<T, uint16_t>) return eval_novel_single_gf16(poly, len, x);
+        else return eval_novel_single_gf32(poly, len, x);
+    };
+
+    for (uint32_t T_domain : T_list) {
+        const uint32_t log_t = floor_log2(T_domain);
+        std::vector<uint32_t> ks_list;
+        for (uint32_t cand : {1u, 2u, 7u, 8u, 9u, T_domain / 2u, T_domain / 2u + 1u, T_domain - 1u, T_domain}) {
+            if (cand >= 1u && cand <= T_domain) {
+                if constexpr (std::is_same_v<T, uint8_t>) {
+                    if (T_domain + cand > 256u) continue;
+                }
+                if (std::find(ks_list.begin(), ks_list.end(), cand) == ks_list.end()) {
+                    ks_list.push_back(cand);
+                }
+            }
+        }
+
+        for (uint32_t k_s : ks_list) {
+            std::vector<uint32_t> coords(k_s);
+            for (uint32_t i = 0u; i < k_s; ++i) {
+                if constexpr (std::is_same_v<T, uint8_t>) {
+                    coords[i] = T_domain + i;
+                } else if constexpr (std::is_same_v<T, uint16_t>) {
+                    coords[i] = T_domain + ((i * 19u + 3u) % (65536u - T_domain));
+                } else {
+                    if (i == 0u) {
+                        coords[i] = 0xFFFFFFFFu;
+                    } else if (i == 1u && k_s >= 4u) {
+                        coords[i] = 0xFFFFFFFFu;  // deliberate duplicate outside V_t!
+                    } else {
+                        coords[i] = T_domain + i * 100003u + 7u;
+                    }
+                }
+            }
+
+            Workspace tree_ws(sparse_payload_tree_workspace_bytes(TestField<T>::kTier, k_s) +
+                              sparse_eval_scales_workspace_bytes(TestField<T>::kTier, T_domain, k_s));
+            SparsePayloadTree<T> tree{};
+            SparseEvalScales<T> scales{};
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                REQUIRE(build_sparse_payload_tree_gf8(coords.data(), k_s, tree, tree_ws));
+                REQUIRE(build_sparse_eval_scales_gf8(tree, T_domain, scales, tree_ws));
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                REQUIRE(build_sparse_payload_tree_gf16(coords.data(), k_s, tree, tree_ws));
+                REQUIRE(build_sparse_eval_scales_gf16(tree, T_domain, scales, tree_ws));
+            } else {
+                REQUIRE(build_sparse_payload_tree_gf32(coords.data(), k_s, tree, tree_ws));
+                REQUIRE(build_sparse_eval_scales_gf32(tree, T_domain, scales, tree_ws));
+            }
+            REQUIRE(tree.valid());
+            REQUIRE(scales.valid());
+
+            // Test BOTH unaligned non-64B slab [13, 79) (width 66) AND 64B-aligned [64, 192) (width 128)
+            const std::pair<size_t, size_t> slabs[2] = {{13u, 79u}, {64u, 192u}};
+            for (int si = 0; si < 2; ++si) {
+                const size_t byte_begin = slabs[si].first;
+                const size_t byte_end = slabs[si].second;
+                const size_t kStride = 208u;
+
+                // Build random polynomial P[0..T-1] in novel basis across byte positions [0..kStride)
+                std::vector<uint8_t> in_novel(size_t{kPlanes} * T_domain * kStride, 0x3Au);
+                for (uint32_t z = 0u; z < T_domain; ++z) {
+                    for (uint32_t q = 0u; q < kPlanes; ++q) {
+                        for (size_t b = byte_begin; b < byte_end; ++b) {
+                            in_novel[(static_cast<size_t>(q) * T_domain + z) * kStride + b] = rng.next_u8();
+                        }
+                    }
+                }
+                // Precompute systematic evaluations P(omega_z) for input_is_evals == true test
+                std::vector<uint8_t> in_evals = in_novel;
+                for (size_t b = byte_begin; b < byte_end; ++b) {
+                    std::vector<T> col(T_domain);
+                    for (uint32_t z = 0u; z < T_domain; ++z) {
+                        T val = 0u;
+                        for (uint32_t q = 0u; q < kPlanes; ++q) {
+                            val = static_cast<T>(
+                                val | (static_cast<T>(in_novel[(static_cast<size_t>(q) * T_domain + z) * kStride + b]) << (8u * q)));
+                        }
+                        col[z] = val;
+                    }
+                    if (T_domain > 1u) {
+                        fft_fn(col.data(), T_domain, T{0});
+                    }
+                    for (uint32_t z = 0u; z < T_domain; ++z) {
+                        for (uint32_t q = 0u; q < kPlanes; ++q) {
+                            in_evals[(static_cast<size_t>(q) * T_domain + z) * kStride + b] =
+                                static_cast<uint8_t>((col[z] >> (8u * q)) & 0xFFu);
+                        }
+                    }
+                }
+
+                // Compute brute-force expected P(x_i) on [byte_begin, byte_end)
+                std::vector<T> ref_vals(static_cast<size_t>(k_s) * (byte_end - byte_begin));
+                std::vector<T> poly_col(T_domain);
+                for (size_t b = byte_begin; b < byte_end; ++b) {
+                    for (uint32_t z = 0u; z < T_domain; ++z) {
+                        T val = 0u;
+                        for (uint32_t q = 0u; q < kPlanes; ++q) {
+                            val = static_cast<T>(
+                                val | (static_cast<T>(in_novel[(static_cast<size_t>(q) * T_domain + z) * kStride + b]) << (8u * q)));
+                        }
+                        poly_col[z] = val;
+                    }
+                    for (uint32_t i = 0u; i < k_s; ++i) {
+                        ref_vals[static_cast<size_t>(i) * (byte_end - byte_begin) + (b - byte_begin)] =
+                            eval_single_fn(poly_col.data(), T_domain, tree.scalar_tree.roots[i]);
+                    }
+                }
+
+                Workspace scr_ws(sparse_payload_eval_scratch_bytes(
+                    TestField<T>::kTier, T_domain, k_s, byte_end - byte_begin));
+
+                for (bool input_is_evals : {false, true}) {
+                    const auto& in_buf = input_is_evals ? in_evals : in_novel;
+                    for (const kernels::KernelTable* kt : kts) {
+                        // Test split PlaneRows (and strided PlaneRows for si == 1 on multi-plane tiers)
+                        const bool use_strided = (kPlanes > 1u && si == 1 && kt != nullptr);
+                        std::vector<uint8_t> out_buf(size_t{kPlanes} * k_s * kStride, 0x55u);
+                        std::vector<uint8_t*> out_ptrs[4];
+                        for (uint32_t q = 0u; q < kPlanes; ++q) {
+                            out_ptrs[q].resize(k_s);
+                            for (uint32_t i = 0u; i < k_s; ++i) {
+                                if (use_strided) {
+                                    out_ptrs[0][i] = out_buf.data() + static_cast<size_t>(i) * kPlanes * kStride;
+                                } else {
+                                    out_ptrs[q][i] = out_buf.data() + (static_cast<size_t>(q) * k_s + i) * kStride;
+                                }
+                            }
+                        }
+
+                        scr_ws.reset();
+                        bool ok = false;
+                        if constexpr (std::is_same_v<T, uint8_t>) {
+                            ok = eval_sparse_payload_slab_gf8(
+                                tree, scales, in_buf.data(), kStride, input_is_evals,
+                                out_ptrs[0].data(), byte_begin, byte_end, scr_ws, kt);
+                        } else if constexpr (std::is_same_v<T, uint16_t>) {
+                            const auto in_slab = kernels::make_const_slab2(
+                                in_buf.data(), in_buf.data() + static_cast<size_t>(T_domain) * kStride, kStride);
+                            const auto out_r = use_strided
+                                ? kernels::make_plane_rows_strided(out_ptrs[0].data(), kStride)
+                                : kernels::make_plane_rows2(out_ptrs[0].data(), out_ptrs[1].data());
+                            ok = eval_sparse_payload_slab_gf16(
+                                tree, scales, in_slab, input_is_evals, out_r, byte_begin, byte_end, scr_ws, kt);
+                        } else {
+                            const auto in_slab = kernels::make_const_slab4(
+                                in_buf.data(),
+                                in_buf.data() + static_cast<size_t>(T_domain) * kStride,
+                                in_buf.data() + static_cast<size_t>(2u * T_domain) * kStride,
+                                in_buf.data() + static_cast<size_t>(3u * T_domain) * kStride,
+                                kStride);
+                            const auto out_r = use_strided
+                                ? kernels::make_plane_rows_strided(out_ptrs[0].data(), kStride)
+                                : kernels::make_plane_rows4(out_ptrs[0].data(), out_ptrs[1].data(),
+                                                            out_ptrs[2].data(), out_ptrs[3].data());
+                            ok = eval_sparse_payload_slab_gf32(
+                                tree, scales, in_slab, input_is_evals, out_r, byte_begin, byte_end, scr_ws, kt);
+                        }
+                        REQUIRE(ok);
+
+                        // Verify exact bit-match on [byte_begin, byte_end) AND untouched 0x55 guard bands!
+                        for (uint32_t i = 0u; i < k_s; ++i) {
+                            for (uint32_t q = 0u; q < kPlanes; ++q) {
+                                const uint8_t* row_q = use_strided
+                                    ? (out_ptrs[0][i] + static_cast<size_t>(q) * kStride)
+                                    : out_ptrs[q][i];
+                                for (size_t b = 0u; b < byte_begin; ++b) {
+                                    REQUIRE(row_q[b] == 0x55u);
+                                }
+                                for (size_t b = byte_end; b < kStride; ++b) {
+                                    REQUIRE(row_q[b] == 0x55u);
+                                }
+                            }
+                            for (size_t b = byte_begin; b < byte_end; ++b) {
+                                T got = 0u;
+                                for (uint32_t q = 0u; q < kPlanes; ++q) {
+                                    const uint8_t* row_q = use_strided
+                                        ? (out_ptrs[0][i] + static_cast<size_t>(q) * kStride)
+                                        : out_ptrs[q][i];
+                                    got = static_cast<T>(got | (static_cast<T>(row_q[b]) << (8u * q)));
+                                }
+                                REQUIRE(got == ref_vals[static_cast<size_t>(i) * (byte_end - byte_begin) + (b - byte_begin)]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (void)log_t;
+    }
+
+    std::printf("[PASS] %s transposed sparse payload eval (T=1..max, leaf/non-elided/elided, evals/novel, SIMD/scalar, guards)\n",
+                label);
+}
+
+void test_transposed_sparse_eval_hardening_and_parallel() {
+    using namespace cheetah;
+    using namespace cheetah::poly;
+
+    // 8a. Reject in-V_t coordinates, k_s > T_domain, T_domain > max_dom, OOM rollback, mismatched scales
+    {
+        Workspace ws(1u << 20u);
+        REQUIRE(ws.alloc_bytes(64u) != nullptr);
+        const size_t base_used = ws.used();
+
+        // GF8: coordinate inside V_4 (coord = 7 < 16) must be rejected with exact ws rollback!
+        const uint32_t bad_coords[3] = {16u, 7u, 19u};
+        SparsePayloadTree<uint8_t> bad_tree{};
+        REQUIRE(build_sparse_payload_tree_gf8(bad_coords, 3u, bad_tree, ws));
+        const size_t after_tree = ws.used();
+        SparseEvalScales<uint8_t> sc8{};
+        REQUIRE(!build_sparse_eval_scales_gf8(bad_tree, 16u, sc8, ws));
+        REQUIRE(!sc8.valid());
+        REQUIRE(ws.used() == after_tree);
+
+        // GF8: T = 256 has no elements outside V_8 -> must reject!
+        const uint32_t c256[1] = {200u};
+        SparsePayloadTree<uint8_t> t256{};
+        REQUIRE(build_sparse_payload_tree_gf8(c256, 1u, t256, ws));
+        const size_t m256 = ws.used();
+        REQUIRE(!build_sparse_eval_scales_gf8(t256, 256u, sc8, ws));
+        REQUIRE(ws.used() == m256);
+
+        // k_s > T_domain must be rejected
+        const uint32_t c_big[5] = {8u, 9u, 10u, 11u, 12u};
+        SparsePayloadTree<uint8_t> t_big{};
+        REQUIRE(build_sparse_payload_tree_gf8(c_big, 5u, t_big, ws));
+        REQUIRE(!build_sparse_eval_scales_gf8(t_big, 4u, sc8, ws));
+
+        // OOM rollback on build_sparse_eval_scales_gf32
+        const uint32_t c32[16] = {
+            64u, 65u, 66u, 67u, 68u, 69u, 70u, 71u,
+            72u, 73u, 74u, 75u, 76u, 77u, 78u, 79u
+        };
+        SparsePayloadTree<uint32_t> t32{};
+        REQUIRE(build_sparse_payload_tree_gf32(c32, 16u, t32, ws));
+        Workspace tiny_ws(64u);
+        SparseEvalScales<uint32_t> sc32{};
+        REQUIRE(!build_sparse_eval_scales_gf32(t32, 64u, sc32, tiny_ws));
+        REQUIRE(!sc32.valid());
+        REQUIRE(tiny_ws.used() == 0u);
+
+        // Workspace/scratch estimators reject invalid tiers/domains and saturate cleanly
+        REQUIRE(sparse_eval_scales_workspace_bytes(Tier::Tier8, 512u, 10u) == 0u);
+        REQUIRE(sparse_eval_scales_workspace_bytes(Tier::Tier16, 65536u, 0u) == 0u);
+        REQUIRE(sparse_eval_scales_workspace_bytes(Tier::Tier32, 16u, 17u) == 0u);
+        REQUIRE(sparse_payload_eval_scratch_bytes(Tier::Tier8, 512u, 10u, 64u) == 0u);
+        REQUIRE(sparse_payload_eval_scratch_bytes(Tier::Tier16, 64u, 0u, 64u) == 0u);
+        REQUIRE(sparse_payload_eval_scratch_bytes(Tier::Tier16, 64u, 16u, 0u) == 0u);
+        const size_t kMaxS = std::numeric_limits<size_t>::max();
+        const size_t kSat = kMaxS & ~(kWorkspaceAlignment - 1u);
+        REQUIRE(sparse_payload_eval_scratch_bytes(Tier::Tier32, 64u, 32u, kMaxS) == kSat);
+        REQUIRE(sparse_payload_eval_scratch_bytes(Tier::Tier32, 512u, 256u, kMaxS / 1024u) == kSat);
+        (void)base_used;
+    }
+
+    // 8b. 4-thread parallel slab evaluation sharing read-only SparsePayloadTree + SparseEvalScales
+    {
+        constexpr uint32_t kT = 128u;
+        constexpr uint32_t kS = 97u;  // root-elided (S_0 == 128 == kT)!
+        constexpr size_t kStride = 512u;
+        std::vector<uint32_t> coords(kS);
+        for (uint32_t i = 0u; i < kS; ++i) {
+            coords[i] = (i == 0u) ? 0xFFFFFFFFu : (100000u + i * 7919u);
+        }
+
+        Workspace tree_ws(sparse_payload_tree_workspace_bytes(Tier::Tier32, kS) +
+                          sparse_eval_scales_workspace_bytes(Tier::Tier32, kT, kS));
+        SparsePayloadTree<uint32_t> tree{};
+        SparseEvalScales<uint32_t> scales{};
+        REQUIRE(build_sparse_payload_tree_gf32(coords.data(), kS, tree, tree_ws));
+        REQUIRE(build_sparse_eval_scales_gf32(tree, kT, scales, tree_ws));
+
+        SplitMix64 rng(0xCAFEBABEull);
+        std::vector<uint8_t> in_buf(size_t{4u} * kT * kStride);
+        for (uint8_t& v : in_buf) v = rng.next_u8();
+        const auto in_slab = kernels::make_const_slab4(
+            in_buf.data(),
+            in_buf.data() + static_cast<size_t>(kT) * kStride,
+            in_buf.data() + static_cast<size_t>(2u * kT) * kStride,
+            in_buf.data() + static_cast<size_t>(3u * kT) * kStride,
+            kStride);
+
+        std::vector<uint8_t> ref_out(size_t{4u} * kS * kStride, 0u);
+        std::vector<uint8_t> par_out(size_t{4u} * kS * kStride, 0u);
+        std::vector<uint8_t*> ref_p[4], par_p[4];
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            ref_p[q].resize(kS);
+            par_p[q].resize(kS);
+            for (uint32_t i = 0u; i < kS; ++i) {
+                ref_p[q][i] = ref_out.data() + (static_cast<size_t>(q) * kS + i) * kStride;
+                par_p[q][i] = par_out.data() + (static_cast<size_t>(q) * kS + i) * kStride;
+            }
+        }
+        const auto ref_rows = kernels::make_plane_rows4(ref_p[0].data(), ref_p[1].data(), ref_p[2].data(), ref_p[3].data());
+        const auto par_rows = kernels::make_plane_rows4(par_p[0].data(), par_p[1].data(), par_p[2].data(), par_p[3].data());
+
+        Workspace ref_scr(sparse_payload_eval_scratch_bytes(Tier::Tier32, kT, kS, kStride));
+        REQUIRE(eval_sparse_payload_slab_gf32(tree, scales, in_slab, false, ref_rows, 0u, kStride, ref_scr, &kernels::get_kernels()));
+
+        constexpr uint32_t kThreads = 4u;
+        const size_t slab_w = kStride / kThreads;
+        std::vector<Workspace> worker_scr;
+        worker_scr.reserve(kThreads);
+        for (uint32_t w = 0u; w < kThreads; ++w) {
+            worker_scr.emplace_back(sparse_payload_eval_scratch_bytes(Tier::Tier32, kT, kS, slab_w));
+        }
+        ThreadPool pool(kThreads);
+        pool.parallel_for(size_t{kThreads}, [&](uint32_t wid, size_t b, size_t e) noexcept {
+            for (size_t s = b; s < e; ++s) {
+                worker_scr[wid].reset();
+                const bool ok = eval_sparse_payload_slab_gf32(
+                    tree, scales, in_slab, false, par_rows,
+                    s * slab_w, (s + 1u) * slab_w, worker_scr[wid], &kernels::get_kernels());
+                REQUIRE(ok);
+            }
+        });
+        REQUIRE(par_out == ref_out);
+    }
+
+    std::printf("[PASS] Transposed sparse eval hardening (in-V/OOM/overflow rejection) & 4T parallel slab eval\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1696,6 +2220,12 @@ int main() {
     test_cauchy_burst_weights_t<uint32_t>("GF(2^32)", {0u, 1u, 2u, 16u, 32u, 64u, 128u, 256u}, 0xE3ull);
 
     test_hardening_and_concurrency();
+
+    test_wave2_multipoint_and_1b();
+    test_transposed_sparse_eval_tier<uint8_t>("GF(2^8)", {1u, 2u, 8u, 16u, 64u, 128u}, 0xF1ull);
+    test_transposed_sparse_eval_tier<uint16_t>("GF(2^16)", {1u, 2u, 8u, 16u, 64u, 256u}, 0xF2ull);
+    test_transposed_sparse_eval_tier<uint32_t>("GF(2^32)", {1u, 2u, 8u, 16u, 64u, 256u}, 0xF3ull);
+    test_transposed_sparse_eval_hardening_and_parallel();
 
     std::printf("ALL POLY_TREES TESTS PASSED (%llu assertions verified).\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

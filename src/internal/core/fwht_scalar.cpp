@@ -4,9 +4,10 @@
 // Strictly baseline-ISA scalar end-around-carry FWHT mod 255 & mod 65535,
 // runtime dispatchers, XOR-convolution, and locator evaluation helpers.
 
-#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
-    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
-    defined(__AVX512F__)
+#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
+    defined(__PCLMUL__) || defined(__POPCNT__) || defined(__BMI__) || defined(__BMI2__) ||   \
+    defined(__LZCNT__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||       \
+    defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || defined(__AVX512F__)
 # error "src/internal/core/fwht_scalar.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -92,6 +93,7 @@ void mul_mod65535_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noe
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #if !defined(CHEETAH_RATELESS_HAS_X86_SIMD)
 void fwht_mod255_avx2(uint32_t* data, size_t n) noexcept {
     fwht_mod255_scalar(data, n);
@@ -151,6 +153,7 @@ void mul_mod65535_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noe
     mul_mod65535_array_scalar(dst, rhs, n);
 }
 #endif
+#endif  // x86_64 / x86
 
 void fwht_mod255(uint32_t* data, size_t n) noexcept {
     if (!data || n == 0u || !is_pow2_size(n)) {

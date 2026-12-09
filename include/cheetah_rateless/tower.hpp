@@ -163,7 +163,6 @@ inline constexpr uint8_t kGf8TraceMask = kGf8Tables.trace_mask;
 }
 
 [[nodiscard]] constexpr uint8_t gf8_div(uint8_t a, uint8_t b) noexcept {
-    assert(b != 0u && "GF(2^8) division by zero");
     if (a == 0u || b == 0u) {
         return 0u;
     }
@@ -402,7 +401,6 @@ static_assert(gf8_trace(kTowerAlpha) == 1u);
 }
 
 [[nodiscard]] constexpr uint16_t gf16_div(uint16_t a, uint16_t b) noexcept {
-    assert(b != 0u && "GF(2^16) division by zero");
     if (a == 0u || b == 0u) {
         return 0u;
     }
@@ -591,7 +589,6 @@ struct Gf16LogExpTables {
 }
 
 [[nodiscard]] inline uint16_t gf16_div_log(uint16_t a, uint16_t b) noexcept {
-    assert(b != 0u && "GF(2^16) division by zero");
     if (a == 0u || b == 0u) {
         return 0u;
     }
@@ -701,7 +698,6 @@ static_assert(gf16_trace_abs(kTower32Beta) == 1u);
 }
 
 [[nodiscard]] constexpr uint32_t gf32_div(uint32_t a, uint32_t b) noexcept {
-    assert(b != 0u && "GF(2^32) division by zero");
     if (a == 0u || b == 0u) {
         return 0u;
     }
@@ -1405,12 +1401,13 @@ void fwht_mod65535(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 void mul_mod65535_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 
-// Explicit Scalar, AVX2 & AVX-512 entry points (for differential testing & microbenchmarks).
+// Explicit Scalar (and x86 AVX2 / AVX-512) entry points (for differential testing & microbenchmarks).
 void fwht_mod255_scalar(uint32_t* data, size_t n) noexcept;
 void fwht_mod65535_scalar(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 void mul_mod65535_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 void fwht_mod255_avx2(uint32_t* data, size_t n) noexcept;
 void fwht_mod65535_avx2(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array_avx2(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
@@ -1420,6 +1417,7 @@ void fwht_mod255_avx512(uint32_t* data, size_t n) noexcept;
 void fwht_mod65535_avx512(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 void mul_mod65535_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
+#endif
 
 // Exact XOR-convolution over Z/255Z and Z/65535Z:
 //   f_inout[m] = sum_{e=0}^{n-1} f_in[e] * g_in[m ^ e]  (mod M).

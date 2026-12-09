@@ -4,9 +4,10 @@
 // 64-byte aligned reusable bump-arena Workspace implementation.
 // Compiled at strict baseline ISA with -fno-exceptions -fno-rtti.
 
-#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
-    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
-    defined(__AVX512F__)
+#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
+    defined(__PCLMUL__) || defined(__POPCNT__) || defined(__BMI__) || defined(__BMI2__) ||   \
+    defined(__LZCNT__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||       \
+    defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || defined(__AVX512F__)
 # error "src/workspace.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -43,16 +44,26 @@ void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
 
 #if defined(_WIN32)
     return _aligned_malloc(rounded, alignment);
+#elif defined(__linux__) && defined(MADV_HUGEPAGE)
+    constexpr size_t kHugePageBytes = size_t{2u} << 20u;
+    size_t alloc_align = alignment;
+    if (rounded >= kHugePageBytes && alloc_align < kHugePageBytes) {
+        alloc_align = kHugePageBytes;
+    }
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, alloc_align, rounded) != 0) {
+        if (alloc_align == alignment || posix_memalign(&ptr, alignment, rounded) != 0) {
+            return nullptr;
+        }
+    } else if (rounded >= kHugePageBytes) {
+        (void)madvise(ptr, rounded, MADV_HUGEPAGE);
+    }
+    return ptr;
 #else
     void* ptr = nullptr;
     if (posix_memalign(&ptr, alignment, rounded) != 0) {
         return nullptr;
     }
-# if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (rounded >= (size_t{2u} << 20u)) {
-        (void)madvise(ptr, rounded, MADV_HUGEPAGE);
-    }
-# endif
     return ptr;
 #endif
 }

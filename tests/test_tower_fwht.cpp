@@ -33,6 +33,9 @@ static_assert(std::is_same_v<serval::StreamDecoder, cheetah::StreamDecoder>);
 #include <array>
 #include <atomic>
 #include <cstdint>
+#if defined(__linux__)
+# include <sys/mman.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -550,6 +553,18 @@ void test_field_axioms_and_tables() {
         batch_inv_inplace_gf32(nullptr, nullptr, 4u);
     }
 
+    // Verify gf*_div(a, 0) == 0 safely across all 3 tiers (no debug assert abort)
+    for (uint32_t dv : {0u, 1u, 0x57u, 0xFFu}) {
+        REQUIRE(gf8_div(static_cast<uint8_t>(dv), 0u) == 0u);
+    }
+    for (uint32_t dv : {0u, 1u, 0x1234u, 0xFFFFu}) {
+        REQUIRE(gf16_div(static_cast<uint16_t>(dv), 0u) == 0u);
+        REQUIRE(gf16_div_log(static_cast<uint16_t>(dv), 0u) == 0u);
+    }
+    for (uint32_t dv : {0u, 1u, 0x12345678u, 0xFFFFFFFFu}) {
+        REQUIRE(gf32_div(dv, 0u) == 0u);
+    }
+
     std::printf("[PASS] Field axioms, GFNI/vpshufb tables, Karatsuba, Frobenius, log/exp, batch inv\n");
 }
 
@@ -601,8 +616,10 @@ void test_fwht_and_locators() {
     }
 
     // 4c. Scalar vs AVX2 vs AVX-512 bit-exact parity for FWHT & mul_mod across all power-of-two sizes
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     const bool host_has_avx2 = isa_supported(IsaLevel::Avx2);
     const bool host_has_avx512 = isa_supported(IsaLevel::Avx512);
+#endif
     for (uint32_t k = 0u; k <= 8u; ++k) {
         const size_t n = size_t{1u} << k;
         std::vector<uint32_t> a_s(n), a_v(n), a_z(n), b(n);
@@ -615,6 +632,7 @@ void test_fwht_and_locators() {
             b[i] = (i % 11u == 0u) ? 255u : rng.next_u32();
         }
         fwht_mod255_scalar(a_s.data(), n);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         if (host_has_avx2) {
             fwht_mod255_avx2(a_v.data(), n);
             REQUIRE(a_s == a_v);
@@ -623,10 +641,12 @@ void test_fwht_and_locators() {
             fwht_mod255_avx512(a_z.data(), n);
             REQUIRE(a_s == a_z);
         }
+#endif
         for (size_t i = 0u; i < n; ++i) {
             REQUIRE(a_s[i] < 255u);
         }
         mul_mod255_array_scalar(a_s.data(), b.data(), n);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         if (host_has_avx2) {
             mul_mod255_array_avx2(a_v.data(), b.data(), n);
             REQUIRE(a_s == a_v);
@@ -635,6 +655,7 @@ void test_fwht_and_locators() {
             mul_mod255_array_avx512(a_z.data(), b.data(), n);
             REQUIRE(a_s == a_z);
         }
+#endif
     }
 
     for (uint32_t k = 0u; k <= 16u; ++k) {
@@ -648,6 +669,7 @@ void test_fwht_and_locators() {
             b[i] = (i % 23u == 0u) ? 65535u : rng.next_u32();
         }
         fwht_mod65535_scalar(a_s.data(), n);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         if (host_has_avx2) {
             fwht_mod65535_avx2(a_v.data(), n);
             REQUIRE(a_s == a_v);
@@ -656,10 +678,12 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx512(a_z.data(), n);
             REQUIRE(a_s == a_z);
         }
+#endif
         for (size_t i = 0u; i < n; ++i) {
             REQUIRE(a_s[i] < 65535u);
         }
         mul_mod65535_array_scalar(a_s.data(), b.data(), n);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         if (host_has_avx2) {
             mul_mod65535_array_avx2(a_v.data(), b.data(), n);
             REQUIRE(a_s == a_v);
@@ -668,6 +692,7 @@ void test_fwht_and_locators() {
             mul_mod65535_array_avx512(a_z.data(), b.data(), n);
             REQUIRE(a_s == a_z);
         }
+#endif
     }
 
     // Worst-case FWHT overflow stress: all-254 (size 256 & 8192 > 4096 tile) and all-65534 (size 65536),
@@ -678,6 +703,7 @@ void test_fwht_and_locators() {
         fwht_mod255_scalar(c8_s.data(), 256u);
         REQUIRE(c8_s[0] == 254u);  // 256 * 254 == 1 * 254 (mod 255)
         for (size_t i = 1u; i < 256u; ++i) REQUIRE(c8_s[i] == 0u);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         if (host_has_avx2) {
             fwht_mod255_avx2(c8_v.data(), 256u);
             REQUIRE(c8_s == c8_v);
@@ -686,6 +712,7 @@ void test_fwht_and_locators() {
             fwht_mod255_avx512(c8_z.data(), 256u);
             REQUIRE(c8_s == c8_z);
         }
+#endif
 
         // > 4096 tile test for mod-255 FWHT (size 8192)
         std::vector<uint32_t> big8_s(8192u), big8_v(8192u), big8_z(8192u);
@@ -693,6 +720,7 @@ void test_fwht_and_locators() {
             big8_s[i] = big8_v[i] = big8_z[i] = rng.next_u32();
         }
         fwht_mod255_scalar(big8_s.data(), 8192u);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         if (host_has_avx2) {
             fwht_mod255_avx2(big8_v.data(), 8192u);
             REQUIRE(big8_s == big8_v);
@@ -701,11 +729,13 @@ void test_fwht_and_locators() {
             fwht_mod255_avx512(big8_z.data(), 8192u);
             REQUIRE(big8_s == big8_z);
         }
+#endif
 
         std::vector<uint32_t> c16_s(65536u, 65534u), c16_v(65536u, 65534u), c16_z(65536u, 65534u);
         fwht_mod65535_scalar(c16_s.data(), 65536u);
         REQUIRE(c16_s[0] == 65534u);  // 65536 * 65534 == 1 * 65534 (mod 65535)
         for (size_t i = 1u; i < 65536u; ++i) REQUIRE(c16_s[i] == 0u);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         if (host_has_avx2) {
             fwht_mod65535_avx2(c16_v.data(), 65536u);
             REQUIRE(c16_s == c16_v);
@@ -714,6 +744,7 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx512(c16_z.data(), 65536u);
             REQUIRE(c16_s == c16_z);
         }
+#endif
     }
 
     // Aliased mul_mod*_array(p, p, n) & non-pow2 lengths (1, 7, 8, 9, 15, 16, 17, 31, 33)
@@ -725,6 +756,7 @@ void test_fwht_and_locators() {
         }
         mul_mod255_array_scalar(p8_s.data(), p8_s.data(), len);
         mul_mod65535_array_scalar(p16_s.data(), p16_s.data(), len);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         if (host_has_avx2) {
             mul_mod255_array_avx2(p8_v.data(), p8_v.data(), len);
             mul_mod65535_array_avx2(p16_v.data(), p16_v.data(), len);
@@ -737,6 +769,7 @@ void test_fwht_and_locators() {
             REQUIRE(p8_s == p8_z);
             REQUIRE(p16_s == p16_z);
         }
+#endif
     }
 
     // Non-pow2 FWHT safety guard (must be a safe no-op without OOB!)
@@ -747,6 +780,7 @@ void test_fwht_and_locators() {
         REQUIRE(copy == guard);
         fwht_mod65535(copy.data(), 3u);
         REQUIRE(copy == guard);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         if (host_has_avx2) {
             fwht_mod255_avx2(copy.data(), 3u);
             fwht_mod65535_avx2(copy.data(), 3u);
@@ -757,6 +791,7 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx512(copy.data(), 3u);
             REQUIRE(copy == guard);
         }
+#endif
     }
 
     // Direct fwht_convolve_mod255 & fwht_convolve_mod65535 vs brute-force XOR-convolution
@@ -1079,7 +1114,7 @@ void test_dispatch_workspace_and_thread_pool() {
         REQUIRE(st_ws.used() == used_before);  // old dst mark cannot match moved-in generation
     }
 
-    // Typed value-initialization in Workspace::alloc_zeroed<T>
+    // Typed value-initialization in Workspace::alloc_zeroed<T> AND uninitialized Workspace::alloc_uninit<T>
     {
         struct NonZeroInitPod {
             uint32_t a = 0x12345678u;
@@ -1094,7 +1129,71 @@ void test_dispatch_workspace_and_thread_pool() {
             REQUIRE(arr[i].a == 0x12345678u);
             REQUIRE(arr[i].b == 0u);
         }
+
+        // alloc_uninit<T> must NOT zero-fill or run default member initializers!
+        init_ws.reset();
+        std::memset(init_ws.data(), 0xA5, init_ws.capacity());
+        NonZeroInitPod* raw_arr = init_ws.alloc_uninit<NonZeroInitPod>(8u);
+        REQUIRE(raw_arr != nullptr);
+        for (size_t i = 0u; i < 8u; ++i) {
+            REQUIRE(raw_arr[i].a == 0xA5A5A5A5u);
+            REQUIRE(raw_arr[i].b == 0xA5A5A5A5u);
+            raw_arr[i].a = static_cast<uint32_t>(i + 1u);
+            raw_arr[i].b = static_cast<uint32_t>(i + 100u);
+        }
+        for (size_t i = 0u; i < 8u; ++i) {
+            REQUIRE(raw_arr[i].a == static_cast<uint32_t>(i + 1u));
+            REQUIRE(raw_arr[i].b == static_cast<uint32_t>(i + 100u));
+        }
+        REQUIRE(init_ws.alloc_uninit<NonZeroInitPod>(0u) == nullptr);
+        REQUIRE(init_ws.alloc_uninit<NonZeroInitPod>(std::numeric_limits<size_t>::max()) == nullptr);
     }
+
+    // Workspace::ensure() ergonomics (reuse with 0 allocs, grow after live used(), external rejection)
+    {
+        Workspace ens_ws(1024u);
+        const uint64_t allocs0 = ens_ws.heap_allocations();
+        REQUIRE(ens_ws.alloc_bytes(256u) != nullptr);
+        REQUIRE(ens_ws.used() == 256u);
+        // Same/smaller capacity: rewinds used() to 0 with 0 reallocations!
+        REQUIRE(ens_ws.ensure(512u));
+        REQUIRE(ens_ws.used() == 0u);
+        REQUIRE(ens_ws.heap_allocations() == allocs0);
+        // Larger capacity even after live allocations: rewinds and grows!
+        REQUIRE(ens_ws.alloc_bytes(128u) != nullptr);
+        REQUIRE(ens_ws.ensure(4096u));
+        REQUIRE(ens_ws.used() == 0u);
+        REQUIRE(ens_ws.capacity() >= 4096u);
+        REQUIRE(ens_ws.heap_allocations() == allocs0 + 1u);
+
+        // External buffer: ensure within capacity succeeds; ensure above capacity fails cleanly
+        alignas(64) std::array<uint8_t, 512> ext_buf{};
+        Workspace ext_ens = Workspace::from_external(ext_buf.data(), ext_buf.size());
+        REQUIRE(ext_ens.alloc_bytes(64u) != nullptr);
+        REQUIRE(ext_ens.ensure(256u));
+        REQUIRE(ext_ens.used() == 0u);
+        REQUIRE(!ext_ens.ensure(2048u));
+        REQUIRE(ext_ens.used() == 0u);
+    }
+
+    // Linux 2 MiB THP alignment check for Workspace >= 2 MiB
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    {
+        constexpr size_t kHugePage = size_t{2u} << 20u;
+        Workspace thp_ws(kHugePage + 4096u);
+        REQUIRE(thp_ws.data() != nullptr);
+        REQUIRE(thp_ws.capacity() >= kHugePage + 4096u);
+        REQUIRE((reinterpret_cast<uintptr_t>(thp_ws.data()) % kHugePage) == 0u);
+    }
+#endif
+
+    // Library version constants & alias parity
+    static_assert(kVersionMajor == 0u && kVersionMinor == 1u && kVersionPatch == 0u);
+    REQUIRE(std::strcmp(version_string(), "0.1.0") == 0);
+    REQUIRE(serval::kVersionMajor == kVersionMajor);
+    REQUIRE(serval::kVersionMinor == kVersionMinor);
+    REQUIRE(serval::kVersionPatch == kVersionPatch);
+    REQUIRE(std::strcmp(serval::version_string(), "0.1.0") == 0);
 
     // Overflow & UB boundary guards in types.hpp / tower.hpp
     REQUIRE(next_pow2(0x80000001u) == 0u);

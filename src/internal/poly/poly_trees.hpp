@@ -377,7 +377,7 @@ struct SparsePayloadTree {
 [[nodiscard]] size_t sparse_payload_tree_workspace_bytes(Tier tier, uint32_t k_s) noexcept;
 
 // Required scratch bytes in a per-thread Workspace for `merge_sparse_payload_slab_gf*`
-// over a byte slab of width `slab_bytes` (aligned up to 32B internally).
+// over a byte slab of width `slab_bytes` (aligned up to 64B internally).
 [[nodiscard]] size_t sparse_payload_merge_scratch_bytes(Tier tier,
                                                         uint32_t k_s,
                                                         size_t slab_bytes) noexcept;
@@ -440,6 +440,98 @@ bool merge_sparse_payload_slab_gf32(const SparsePayloadTree<uint32_t>& tree,
                                     size_t byte_end,
                                     Workspace& scratch_ws,
                                     const kernels::KernelTable* kt = nullptr) noexcept;
+
+// ============================================================================
+// 4b. Mode 1 Scattered/Random Repair Emission: Transposed Sparse Payload Eval
+//     Reuses a read-only `SparsePayloadTree<T>` (k_s evaluation coordinates x_i
+//     strictly outside V_t, 0 <= k_s <= T_domain = 2^t) to evaluate a degree-<T
+//     payload polynomial P(x) at all k_s arbitrary points in O(T log T + k_s log^2 k_s)
+//     via the exact algebraic transpose of `merge_sparse_payload_slab_gf*`:
+//       (P(x_i))_{i=0}^{k_s-1} = diag(s_t(x_i)) * M^T * trim_{k_s} * F_T^T * (P(omega_z) / A_sp(omega_z)).
+//     Exploits F_S^T = Z_S J_S F_S^{-1}, F_S^{-T} = F_S J_S Z_S, root transform
+//     elision when node_fft_size[0] == T_domain, and fused leaf s_t(x_i) matmul.
+// ============================================================================
+
+template <typename T>
+struct SparseEvalScales {
+    uint32_t T_domain = 0u;
+    uint32_t k_s = 0u;
+    T* inv_A_eval = nullptr;  // [T_domain]: 1 / A_sp(omega_z) for z in [0, T_domain)
+    T* s_at_x = nullptr;      // [k_s]:      s_t(x_i) for i in [0, k_s)
+
+    [[nodiscard]] bool valid() const noexcept {
+        return is_pow2(T_domain) &&
+               k_s <= T_domain &&
+               (k_s == 0u || (inv_A_eval != nullptr && s_at_x != nullptr));
+    }
+};
+
+// Required Workspace bytes to build `SparseEvalScales<T>` (including build scratch).
+[[nodiscard]] size_t sparse_eval_scales_workspace_bytes(Tier tier,
+                                                        uint32_t T_domain,
+                                                        uint32_t k_s) noexcept;
+
+// Precompute read-only `SparseEvalScales<T>` from `tree` and `T_domain = 2^t`.
+// Rejects (returning false and rewinding `ws`) if any root x_i lies inside V_t
+// (s_t(x_i) == 0 or A_sp(omega_z) == 0), if k_s > T_domain, or if `ws` is too small.
+bool build_sparse_eval_scales_gf8(const SparsePayloadTree<uint8_t>& tree,
+                                  uint32_t T_domain,
+                                  SparseEvalScales<uint8_t>& out_scales,
+                                  Workspace& ws) noexcept;
+bool build_sparse_eval_scales_gf16(const SparsePayloadTree<uint16_t>& tree,
+                                   uint32_t T_domain,
+                                   SparseEvalScales<uint16_t>& out_scales,
+                                   Workspace& ws) noexcept;
+bool build_sparse_eval_scales_gf32(const SparsePayloadTree<uint32_t>& tree,
+                                   uint32_t T_domain,
+                                   SparseEvalScales<uint32_t>& out_scales,
+                                   Workspace& ws) noexcept;
+
+// Required scratch bytes in a per-thread Workspace for `eval_sparse_payload_slab_gf*`
+// over a byte slab of width `slab_bytes` (aligned up to 64B internally).
+[[nodiscard]] size_t sparse_payload_eval_scratch_bytes(Tier tier,
+                                                       uint32_t T_domain,
+                                                       uint32_t k_s,
+                                                       size_t slab_bytes) noexcept;
+
+// Evaluate P(x) (given on [byte_begin, byte_end) in `in_poly_slab` as T_domain
+// novel-basis coefficients when `input_is_evals == false`, or systematic V_t
+// evaluations P(omega_0..T-1) when `input_is_evals == true`) at all k_s points
+// in `tree`, writing each result to `out_rows[i]` on [byte_begin, byte_end).
+// Disjointness precondition: the `[byte_begin, byte_end)` byte ranges of
+// `out_rows[0..k_s-1]` MUST be pairwise disjoint and strictly disjoint from
+// `in_poly_slab`'s `[byte_begin, byte_end)` byte ranges.
+// `tree` and `scales` are strictly read-only (safe for parallel slab workers).
+bool eval_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
+                                  const SparseEvalScales<uint8_t>& scales,
+                                  const uint8_t* in_poly_p0,
+                                  size_t in_row_stride,
+                                  bool input_is_evals,
+                                  uint8_t* const* out_rows,
+                                  size_t byte_begin,
+                                  size_t byte_end,
+                                  Workspace& scratch_ws,
+                                  const kernels::KernelTable* kt = nullptr) noexcept;
+
+bool eval_sparse_payload_slab_gf16(const SparsePayloadTree<uint16_t>& tree,
+                                   const SparseEvalScales<uint16_t>& scales,
+                                   kernels::ConstPlaneSlab in_poly_slab,
+                                   bool input_is_evals,
+                                   kernels::PlaneRows out_rows,
+                                   size_t byte_begin,
+                                   size_t byte_end,
+                                   Workspace& scratch_ws,
+                                   const kernels::KernelTable* kt = nullptr) noexcept;
+
+bool eval_sparse_payload_slab_gf32(const SparsePayloadTree<uint32_t>& tree,
+                                   const SparseEvalScales<uint32_t>& scales,
+                                   kernels::ConstPlaneSlab in_poly_slab,
+                                   bool input_is_evals,
+                                   kernels::PlaneRows out_rows,
+                                   size_t byte_begin,
+                                   size_t byte_end,
+                                   Workspace& scratch_ws,
+                                   const kernels::KernelTable* kt = nullptr) noexcept;
 
 // ============================================================================
 // 5. Mode 2 Stage 3: O(E log^2 E) Closed-Form Cauchy Burst Weights

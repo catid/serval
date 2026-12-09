@@ -62,10 +62,18 @@ public:
     // The starting address is aligned upward internally to kWorkspaceAlignment (64B).
     [[nodiscard]] static Workspace from_external(void* buffer, size_t bytes) noexcept;
 
-    // Pre-allocate or grow the backing buffer to at least `capacity_bytes` (64B aligned).
+    // Pre-allocate or grow the backing buffer to at least `capacity_bytes` (64B aligned;
+    // 2 MiB-aligned with THP advice on Linux for allocations >= 2 MiB).
     // Returns false on OOM, overflow, if `used() > 0` (to avoid invalidating live pointers),
     // or if this Workspace wraps an external buffer smaller than `capacity_bytes`.
     [[nodiscard]] bool reserve(size_t capacity_bytes) noexcept;
+
+    // Rewind bump pointer to 0 and ensure backing capacity is at least `capacity_bytes`.
+    // Equivalent to `reset(); return reserve(capacity_bytes);`.
+    [[nodiscard]] bool ensure(size_t capacity_bytes) noexcept {
+        reset();
+        return reserve(capacity_bytes);
+    }
 
     // Rewind the bump pointer to 0 without freeing the backing allocation.
     // Bumps the arena epoch so any previously captured Mark becomes stale.
@@ -134,6 +142,31 @@ public:
             return nullptr;
         }
         return ::new (raw) T[count]();
+    }
+
+    // Allocate `count` uninitialized elements of trivially-copyable type T without
+    // running default member initializers (avoiding multi-MiB zero-fills on large
+    // scratch arrays). Caller must initialize elements before reading them.
+    template <typename T>
+    [[nodiscard]] T* alloc_uninit(size_t count,
+                                  size_t alignment = (alignof(T) > kWorkspaceAlignment ? alignof(T) : kWorkspaceAlignment)) noexcept {
+        static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>,
+                      "Workspace::alloc_uninit<T> requires trivially copyable, trivially destructible T");
+        if (count == 0u) {
+            return nullptr;
+        }
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            return nullptr;
+        }
+        const size_t bytes = count * sizeof(T);
+        const size_t eff_align = (alignment < alignof(T)) ? alignof(T) : alignment;
+        void* raw = alloc_bytes(bytes, eff_align);
+        if (raw == nullptr) {
+            return nullptr;
+        }
+        // Implicitly create T[count] lifetime in reused arena storage (C++20 [intro.object]/13)
+        // with zero runtime writes/initialization.
+        return std::launder(reinterpret_cast<T*>(::new (raw) unsigned char[bytes]));
     }
 
     template <typename T>

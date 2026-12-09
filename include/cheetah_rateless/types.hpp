@@ -15,6 +15,18 @@
 namespace cheetah {
 
 // ============================================================================
+// Library Version Constants
+// ============================================================================
+
+inline constexpr uint32_t kVersionMajor = 0u;
+inline constexpr uint32_t kVersionMinor = 1u;
+inline constexpr uint32_t kVersionPatch = 0u;
+
+[[nodiscard]] constexpr const char* version_string() noexcept {
+    return "0.1.0";
+}
+
+// ============================================================================
 // Alignment, Cache & Domain Constants
 // ============================================================================
 

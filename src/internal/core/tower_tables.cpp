@@ -6,9 +6,10 @@
 //   - GF(2^8) 64-bit GFNI affine multiplication matrices (vgf2p8affineqb)
 //   - GF(2^16) cached multiplicative log/exp tables (size 65536 / 131072)
 
-#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
-    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
-    defined(__AVX512F__)
+#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
+    defined(__PCLMUL__) || defined(__POPCNT__) || defined(__BMI__) || defined(__BMI2__) ||   \
+    defined(__LZCNT__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||       \
+    defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || defined(__AVX512F__)
 # error "src/internal/core/tower_tables.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -17,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <thread>
 
 namespace cheetah {
 
@@ -100,10 +102,20 @@ const Gf16LogExpTables& gf16_log_exp_tables() noexcept {
         g_gf16_tables.exp_table[131071] = g_gf16_tables.exp_table[1];
 
         g_gf16_tables_state.store(2u, std::memory_order_release);
-        g_gf16_tables_state.notify_all();
     } else {
+        // Nonthrowing bounded spin + OS yield (avoids libstdc++ std::atomic::wait ->
+        // std::__throw_system_error imports in -fno-exceptions shared libraries).
+        uint32_t spins = 0u;
         while (g_gf16_tables_state.load(std::memory_order_acquire) != 2u) {
-            g_gf16_tables_state.wait(1u, std::memory_order_acquire);
+            if (++spins < 64u) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+                __builtin_ia32_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+                __asm__ __volatile__("yield" ::: "memory");
+#endif
+            } else {
+                std::this_thread::yield();
+            }
         }
     }
 

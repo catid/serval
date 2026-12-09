@@ -6,9 +6,10 @@
 // Automatically dispatches AVX2/Scalar end-around-carry FWHT mod 255 / 65535
 // vs Novel-Basis Binary Subproduct Trees with zero hot-path heap allocations.
 
-#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
-    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
-    defined(__AVX512F__)
+#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
+    defined(__PCLMUL__) || defined(__POPCNT__) || defined(__BMI__) || defined(__BMI2__) ||   \
+    defined(__LZCNT__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||       \
+    defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || defined(__AVX512F__)
 # error "src/internal/poly/locators.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <type_traits>
 
 namespace cheetah::poly {
@@ -47,9 +49,10 @@ constexpr size_t kSatMaxWsBytes =
     return (r == 0u) ? kSatMaxWsBytes : r;
 }
 
-// Single-writer lazy initialization (blocking waiters via atomic::wait) with
-// one acquire load on a ready hit, zero global ctors, and zero __cxa_guard for constant
-// FWHT locator kernel spectra k0_hat (shift = 0) and Block-1 ks1_hat (shift = omega(2^t)).
+// Single-writer lazy initialization (nonthrowing bounded spin + OS yield, zero
+// libstdc++ atomic::wait / __throw_system_error imports) with one acquire load on
+// a ready hit, zero global ctors, and zero __cxa_guard for constant FWHT locator
+// kernel spectra k0_hat (shift = 0) and Block-1 ks1_hat (shift = omega(2^t)).
 // Every t >= 1 slice starts on a 64-byte boundary (multiple of 16 uint32_t).
 [[nodiscard]] constexpr size_t fwht_cache_offset(uint32_t t) noexcept {
     return (t <= 4u) ? (static_cast<size_t>(t - 1u) * 16u)
@@ -83,10 +86,18 @@ template <typename BuildFn>
             expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
         build_fn(dst);
         st.store(2u, std::memory_order_release);
-        st.notify_all();
     } else {
+        uint32_t spins = 0u;
         while (st.load(std::memory_order_acquire) != 2u) {
-            st.wait(1u, std::memory_order_acquire);
+            if (++spins < 64u) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+                __builtin_ia32_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+                __asm__ __volatile__("yield" ::: "memory");
+#endif
+            } else {
+                std::this_thread::yield();
+            }
         }
     }
     return dst;
@@ -1377,10 +1388,13 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
 
     // ------------------------------------------------------------------------
     // Fastpath 1B: T_domain in {131072, 262144} (C = 2 or 4 V_16-cosets),
-    // 1-2 aligned repair blocks, cost-gated on large e0 >= T / 12.
+    // 1-2 aligned repair blocks, cost-gated at empirical crossover vs subproduct tree:
+    //   1-block: e0 >= T / 32 (4096 @ 128K, 8192 @ 256K)
+    //   2-block: e0 >= T / 24 (5461 @ 128K, 10922 @ 256K)
     // Grouped block assembly: zero SubproductTrees!
     // ------------------------------------------------------------------------
-    if ((T_domain == 131072u || T_domain == 262144u) && num_blks <= 2u && e0 >= (T_domain / 12u)) {
+    const uint32_t min_e0_1b = (num_blks == 1u) ? (T_domain >> 5u) : (T_domain / 24u);
+    if ((T_domain == 131072u || T_domain == 262144u) && num_blks <= 2u && e0 >= min_e0_1b) {
         constexpr uint32_t kSubN = 65536u;
         Workspace::Scope scope_1b(ws);
         uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);

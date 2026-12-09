@@ -465,7 +465,16 @@ include(cmake/kernels.cmake OPTIONAL)
 include(cmake/poly_trees.cmake OPTIONAL)
 include(cmake/fountain.cmake OPTIONAL)
 include(cmake/stream.cmake OPTIONAL)
+include(cmake/c_api.cmake OPTIONAL)
 include(cmake/bench.cmake OPTIONAL)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_api.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_encoder.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_decoder.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_encoder.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_decoder.cpp")
+    cheetah_rateless_add_test(test_adversarial_api tests/test_adversarial_api.cpp)
+endif()
 
 # ----------------------------------------------------------------------------
 # Optional Usage Examples (public API only)
@@ -525,7 +534,9 @@ if(CHEETAH_RATELESS_INSTALL)
         include/cheetah_rateless
         include/serval
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        FILES_MATCHING PATTERN "*.hpp"
+        FILES_MATCHING
+            PATTERN "*.hpp"
+            PATTERN "*.h"
     )
     install(EXPORT cheetah_ratelessTargets
         FILE cheetah_ratelessTargets.cmake
