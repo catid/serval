@@ -35,6 +35,7 @@ static_assert(std::is_same_v<serval::StreamDecoder, cheetah::StreamDecoder>);
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <cstdint>
 #if defined(__linux__)
@@ -857,6 +858,63 @@ void test_fwht_and_locators() {
             REQUIRE(p16_s == p16_z);
         }
 #endif
+    }
+
+    // Large-size (32768, 131072) parity: mixed noncanonical inputs AND a nonzero impulse whose exact
+    // transform is out[k] = c * (-1)^{popcount(k & p)} (mod M), for both mod 255 and mod 65535.
+    for (size_t n : {size_t{32768u}, size_t{131072u}}) {
+        for (int modsel = 0; modsel < 2; ++modsel) {
+            const uint32_t M = (modsel == 0) ? 255u : 65535u;
+            auto run_scalar = [&](uint32_t* d) {
+                if (modsel == 0) fwht_mod255_scalar(d, n); else fwht_mod65535_scalar(d, n);
+            };
+            // (a) Mixed noncanonical inputs (M, 0xFFFFFFFF, 2^16, random) across all backends.
+            std::vector<uint32_t> m_s(n), m_v(n), m_z(n);
+            for (size_t i = 0u; i < n; ++i) {
+                const uint32_t sel = static_cast<uint32_t>(i % 7u);
+                const uint32_t val = (sel == 0u) ? M : (sel == 1u) ? 0xFFFFFFFFu
+                                   : (sel == 2u) ? 65536u : rng.next_u32();
+                m_s[i] = m_v[i] = m_z[i] = val;
+            }
+            run_scalar(m_s.data());
+            for (size_t i = 0u; i < n; ++i) REQUIRE(m_s[i] < M);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+            if (host_has_avx2) {
+                if (modsel == 0) fwht_mod255_avx2(m_v.data(), n); else fwht_mod65535_avx2(m_v.data(), n);
+                REQUIRE(m_s == m_v);
+            }
+            if (run_fwht_avx512_native || run_fwht_avx512_stub) {
+                if (modsel == 0) fwht_mod255_avx512(m_z.data(), n); else fwht_mod65535_avx512(m_z.data(), n);
+                REQUIRE(m_s == m_z);
+            }
+#endif
+            // (b) Nonzero impulse (noncanonical value) vs closed form, across all backends.
+            const size_t p = static_cast<size_t>(rng.next_u32()) & (n - 1u);
+            const uint32_t raw = M + 1u + (rng.next_u32() % (M - 1u));  // noncanonical, nonzero mod M
+            const uint32_t c = raw % M;
+            std::vector<uint32_t> i_s(n, 0u), i_v(n, 0u), i_z(n, 0u);
+            i_s[p] = i_v[p] = i_z[p] = raw;
+            run_scalar(i_s.data());
+            for (size_t k = 0u; k < n; ++k) {
+                const bool neg = (std::popcount(static_cast<uint64_t>(k & p)) & 1) != 0;
+                REQUIRE(i_s[k] == (neg ? (M - c) % M : c));
+            }
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+            if (host_has_avx2) {
+                if (modsel == 0) fwht_mod255_avx2(i_v.data(), n); else fwht_mod65535_avx2(i_v.data(), n);
+                REQUIRE(i_s == i_v);
+            }
+            if (run_fwht_avx512_native || run_fwht_avx512_stub) {
+                if (modsel == 0) fwht_mod255_avx512(i_z.data(), n); else fwht_mod65535_avx512(i_z.data(), n);
+                REQUIRE(i_s == i_z);
+            }
+#endif
+            // Runtime dispatcher agrees with scalar on the impulse.
+            std::vector<uint32_t> i_d(n, 0u);
+            i_d[p] = raw;
+            if (modsel == 0) fwht_mod255(i_d.data(), n); else fwht_mod65535(i_d.data(), n);
+            REQUIRE(i_d == i_s);
+        }
     }
 
     // Non-pow2 FWHT safety guard (must be a safe no-op without OOB!)
