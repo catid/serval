@@ -39,7 +39,10 @@
     defined(__AVX512VNNI__) || defined(__AVX512BITALG__) || defined(__AVX512VPOPCNTDQ__) || \
     defined(__AVX512BF16__) || defined(__AVX512FP16__) || defined(__AVX512VP2INTERSECT__) || \
     defined(__AVX10_1__) || defined(__AVX10_1_512__) || defined(__AVX10_2__) || \
-    defined(__AVX10_2_512__)
+    defined(__AVX10_2_512__) || (defined(__AVX10_VER__) && __AVX10_VER__ > 0) || \
+    defined(__SHSTK__) || defined(__EVEX256__) || defined(__EVEX512__) || \
+    (!defined(__APPLE__) && (defined(__x86_64__) || defined(_M_X64)) && \
+     defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16))
 # error "src/internal/core/fwht_scalar.cpp must be compiled at strict baseline ISA"
 #endif
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__LAHF_SAHF__)

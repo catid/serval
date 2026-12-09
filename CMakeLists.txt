@@ -17,6 +17,8 @@ option(CHEETAH_RATELESS_BUILD_EXAMPLES "Build cheetah-rateless usage examples" O
 option(SERVAL_BUILD_COMPETITORS "Build isolated competitor benchmark harness" OFF)
 option(CHEETAH_RATELESS_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_RATELESS_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
+option(CHEETAH_RATELESS_NEON_TARGET_SPECIFIC
+       "Compile NEON leaf TUs with the inherited target flags (e.g. +sha3) instead of the portable ARMv8.0-A baseline" OFF)
 
 # Single effective test switch: BUILD_TESTING=OFF (from include(CTest)) disables ALL
 # cheetah-rateless test targets, including those created by optional fragments
@@ -63,6 +65,15 @@ if(NOT _cr_multi_arch)
     elseif(_cr_proc MATCHES "^(aarch64|arm64|arm64e)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(CHEETAH_RATELESS_ARCH_ARM64 ON)
     endif()
+endif()
+
+# Other x86 ABIs (i386..i686, x32): no SIMD leaf TUs, but baseline TUs still get the strict
+# -mno-* list (without -march, preserving each ABI's own arch flags) so e.g. inherited
+# -msse2avx is cancelled there too.
+set(_cr_x86_other OFF)
+if(NOT _cr_multi_arch AND NOT CHEETAH_RATELESS_ARCH_X86_64 AND
+   _cr_proc MATCHES "^(i[3-6]86|x86|x86_64|x86_64h|amd64|x64)$")
+    set(_cr_x86_other ON)
 endif()
 
 # ----------------------------------------------------------------------------
@@ -350,6 +361,14 @@ elseif(CHEETAH_RATELESS_ARCH_ARM64)
     else()
         set(CHEETAH_RATELESS_BASELINE_FLAGS -march=armv8-a)
     endif()
+    # Portable NEON leaf TUs get the same strict ARMv8.0-A baseline (base ASIMD + vmull_p8), so an
+    # inherited -march=armv8.2-a+dotprod/+sha3 cannot leak into portable objects.
+    if(NOT CHEETAH_RATELESS_NEON_TARGET_SPECIFIC)
+        set(CHEETAH_RATELESS_NEON_FLAGS ${CHEETAH_RATELESS_BASELINE_FLAGS})
+    endif()
+elseif(_cr_x86_other AND NOT MSVC)
+    set(CHEETAH_RATELESS_BASELINE_FLAGS ${_cr_x86_baseline_flags})
+    list(REMOVE_ITEM CHEETAH_RATELESS_BASELINE_FLAGS -march=x86-64 -mtune=generic)
 elseif(_cr_multi_arch AND APPLE AND NOT MSVC)
     # macOS universal (e.g. x86_64;arm64): SIMD leaf TUs stay unregistered (portable scalar
     # dispatch only), but every baseline TU still gets the strict baseline per slice.
@@ -376,6 +395,27 @@ elseif(_cr_multi_arch AND APPLE AND NOT MSVC)
         list(APPEND CHEETAH_RATELESS_BASELINE_TARGET_FLAGS -Wno-unused-command-line-argument)
     endif()
 endif()
+# GNU as's own -msse2avx (forwarded via -Wa, or -Xassembler) VEX-encodes legacy SSE regardless of
+# compiler options (-mno-sse2avx cannot cancel it): reject it for every x86 configuration.
+if(NOT MSVC AND (CHEETAH_RATELESS_ARCH_X86_64 OR _cr_x86_other OR _cr_multi_arch))
+    set(_cr_asm_cfgs DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    foreach(_cr_cfg IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+        string(TOUPPER "${_cr_cfg}" _cr_cfg_uc)
+        list(APPEND _cr_asm_cfgs "${_cr_cfg_uc}")
+    endforeach()
+    list(REMOVE_DUPLICATES _cr_asm_cfgs)
+    set(_cr_asm_vars CMAKE_CXX_FLAGS)
+    foreach(_cr_cfg_uc IN LISTS _cr_asm_cfgs)
+        list(APPEND _cr_asm_vars "CMAKE_CXX_FLAGS_${_cr_cfg_uc}")
+    endforeach()
+    foreach(_cr_v IN LISTS _cr_asm_vars)
+        if(" ${${_cr_v}}" MATCHES " -Wa,[^ ]*sse2avx" OR " ${${_cr_v}}" MATCHES " -Xassembler +-msse2avx")
+            message(FATAL_ERROR "${_cr_v} forwards -msse2avx to the assembler, which VEX-encodes the "
+                                "strict-baseline (SSE2-only) cheetah-rateless TUs; remove it")
+        endif()
+    endforeach()
+endif()
+
 # Target-level form of the baseline flags (for target_compile_options on tests/bench/examples).
 if(NOT (_cr_multi_arch AND APPLE AND NOT MSVC))
     set(CHEETAH_RATELESS_BASELINE_TARGET_FLAGS ${CHEETAH_RATELESS_BASELINE_FLAGS})
@@ -439,6 +479,9 @@ function(cheetah_rateless_add_sources)
         endif()
         set(_isa_flags "${CHEETAH_RATELESS_NEON_FLAGS}")
         set(_isa_defs "CHEETAH_RATELESS_TU_NEON=1")
+        if(CHEETAH_RATELESS_NEON_TARGET_SPECIFIC)
+            list(APPEND _isa_defs "CHEETAH_RATELESS_NEON_TARGET_SPECIFIC=1")
+        endif()
     elseif(ARG_ISA STREQUAL "SSSE3")
         if(NOT CHEETAH_RATELESS_ARCH_X86_64)
             return()
