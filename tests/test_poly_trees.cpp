@@ -539,6 +539,11 @@ void test_swap_ratio_locators() {
 
     // 3a. Tier 1 (GF(2^8)): single-block, 2-block, multi-block, and e0 == K == T == 128!
     {
+        // T = 1 boundary cases (e0 = 0 and e0 = 1 across all 3 tiers)
+        verify_swap_ratio_case<uint8_t>(1u, {}, {});
+        verify_swap_ratio_case<uint8_t>(1u, {0u}, {1u});
+        verify_swap_ratio_case<uint16_t>(1u, {0u}, {0xFFFFu});
+        verify_swap_ratio_case<uint32_t>(1u, {0u}, {0xFFFFFFFFu});
         // e0 = 0
         verify_swap_ratio_case<uint8_t>(64u, {}, {});
         // e0 = 1 (golden T=2, erase 0, repair r=4!)
@@ -708,7 +713,8 @@ void test_swap_ratio_locators() {
             verify_swap_ratio_case<uint32_t>(65536u, L, R, /*full_bruteforce=*/false);
         }
 
-        // 1B at T = 131072 (C = 2): 1-block WITH ONE FULL V_16 SUB-COSET + partial sub-coset (blk reaching 0xFFFFFFFF)
+        // 1B at T = 131072 (C = 2): 1-block WITH ONE FULL V_16 SUB-COSET + partial sub-coset (blk reaching 0xFFFFFFFF),
+        // PLUS 2-block (C=2, B=2), PLUS full-T (e0 == 131072, 1-blk and 2-blk)!
         {
             std::vector<uint32_t> L, R;
             L.reserve(70000u);
@@ -723,9 +729,32 @@ void test_swap_ratio_locators() {
                 R.push_back(0xFFFF0000u + (u == 4463u ? 65535u : (u * 13u + 1u)));
             }
             verify_swap_ratio_case<uint32_t>(131072u, L, R, /*full_bruteforce=*/false);
+
+            // C = 2, B = 2 (overlapping local offsets across blk=1 and blk=0x7FFF)
+            std::vector<uint32_t> L2(20000u), R2(20000u);
+            for (uint32_t i = 0u; i < 10000u; ++i) {
+                L2[i] = i * 5u;
+                R2[i] = 131072u + i * 7u;
+            }
+            for (uint32_t i = 0u; i < 10000u; ++i) {
+                L2[10000u + i] = 65536u + i * 5u;
+                R2[10000u + i] = (i == 9999u) ? 0xFFFFFFFFu : (0xFFFE0000u + i * 7u);
+            }
+            verify_swap_ratio_case<uint32_t>(131072u, L2, R2, /*full_bruteforce=*/false);
+
+            // C = 2, full-T (e0 == T == 131072): both 1-block (full coset) and 2-block!
+            std::vector<uint32_t> LF(131072u), RF1(131072u), RF2(131072u);
+            for (uint32_t i = 0u; i < 131072u; ++i) {
+                LF[i] = i;
+                RF1[i] = 0xFFFE0000u + i;
+                RF2[i] = (i < 65536u) ? (131072u + i) : (0xFFFE0000u + i);
+            }
+            verify_swap_ratio_case<uint32_t>(131072u, LF, RF1, /*full_bruteforce=*/false);
+            verify_swap_ratio_case<uint32_t>(131072u, LF, RF2, /*full_bruteforce=*/false);
         }
 
-        // 1B at T = 262144 (C = 4): 1-block 50% loss (e0 = 131072, blk = 1) + 2-block (e0 = 40000, blk = 1 & 0x3FFF)
+        // 1B at T = 262144 (C = 4): 1-block 50% loss (e0 = 131072, blk = 1), full V_16 subcoset in C=4,
+        // 2-block (blk = 1 & 0x3FFF), and full-T (1-blk)!
         {
             std::vector<uint32_t> L(131072u), R(131072u);
             for (uint32_t i = 0u; i < 131072u; ++i) {
@@ -738,6 +767,20 @@ void test_swap_ratio_locators() {
                 std::chrono::steady_clock::now() - t0).count();
             std::printf("  [INFO] 1B T=262144 e0=131072 (C=4, blk=1) locator+oracle check: %.2f ms\n", ms);
 
+            // C = 4 with one FULL V_16 sub-coset (c = 1) + partial sub-coset (c = 3)
+            std::vector<uint32_t> Lsub, Rsub;
+            Lsub.reserve(66000u);
+            Rsub.reserve(66000u);
+            for (uint32_t u = 0u; u < 65536u; ++u) {
+                Lsub.push_back(65536u + u);
+                Rsub.push_back(0xFFFD0000u + u);
+            }
+            for (uint32_t u = 0u; u < 464u; ++u) {
+                Lsub.push_back(196608u + u * 97u);
+                Rsub.push_back(0xFFFF0000u + (u == 463u ? 65535u : u * 97u));
+            }
+            verify_swap_ratio_case<uint32_t>(262144u, Lsub, Rsub, /*full_bruteforce=*/false);
+
             // 2-block 1B across blk = 1 and top-of-2^32 blk = 0x3FFF (reaching 0xFFFFFFFF!)
             std::vector<uint32_t> L2(32000u), R2(32000u);
             for (uint32_t i = 0u; i < 16000u; ++i) {
@@ -749,9 +792,17 @@ void test_swap_ratio_locators() {
                 R2[16000u + i] = (i == 15999u) ? 0xFFFFFFFFu : (0xFFFC0000u + i * 11u);
             }
             verify_swap_ratio_case<uint32_t>(262144u, L2, R2, /*full_bruteforce=*/false);
+
+            // C = 4 full-T (e0 == T == 262144, 1-block full coset at 0xFFFC0000..0xFFFFFFFF!)
+            std::vector<uint32_t> LF4(262144u), RF4(262144u);
+            for (uint32_t i = 0u; i < 262144u; ++i) {
+                LF4[i] = i;
+                RF4[i] = 0xFFFC0000u + i;
+            }
+            verify_swap_ratio_case<uint32_t>(262144u, LF4, RF4, /*full_bruteforce=*/false);
         }
 
-        // T = 256, e0 = 96, repairs scattered out to coord = 5,000,000 (multi-block SubproductTree + r_tree reuse!)
+        // T = 256, e0 = 96, repairs scattered out to coord = 5,000,000 (multi-block SubproductTree + actual payload merge via reused out_r_tree!)
         {
             std::vector<uint32_t> L(96u), R(96u);
             for (uint32_t i = 0u; i < 96u; ++i) {
@@ -760,7 +811,7 @@ void test_swap_ratio_locators() {
             }
             verify_swap_ratio_case<uint32_t>(256u, L, R);
 
-            // Also verify `out_r_tree` export + `build_sparse_payload_tree_from_tree_gf32` reuse!
+            // Export `out_r_tree`, build `SparsePayloadTree` from it (0 tree rebuild), AND run actual payload merge!
             Workspace ws;
             REQUIRE(ws.reserve(swap_ratio_locators_workspace_bytes(Tier::Tier32, 256u, 96u) +
                                sparse_payload_tree_workspace_bytes(Tier::Tier32, 96u)));
@@ -773,8 +824,48 @@ void test_swap_ratio_locators() {
             REQUIRE(build_sparse_payload_tree_from_tree_gf32(r_tree, sp_from_tree, ws));
             REQUIRE(sp_from_tree.valid());
             REQUIRE(sp_from_tree.A_sp_len() == 97u);
-            for (size_t k = 0u; k < 97u; ++k) {
-                REQUIRE(sp_from_tree.A_sp_poly()[k] == r_tree.root_poly()[k]);
+
+            constexpr size_t kStride = 64u;
+            constexpr size_t kWidth = 37u;
+            std::vector<uint8_t> in_p(4u * 96u * kStride);
+            for (uint8_t& v : in_p) v = rng.next_u8();
+            std::vector<const uint8_t*> in_r[4];
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                in_r[q].resize(96u);
+                for (uint32_t i = 0u; i < 96u; ++i) {
+                    in_r[q][i] = in_p.data() + (static_cast<size_t>(q) * 96u + i) * kStride;
+                }
+            }
+            const kernels::ConstPlaneRows rows = kernels::make_const_plane_rows4(
+                in_r[0].data(), in_r[1].data(), in_r[2].data(), in_r[3].data());
+            std::vector<uint8_t> out_p(4u * 96u * kStride, 0u);
+            const kernels::PlaneSlab out_slab = kernels::make_slab4(
+                out_p.data(), out_p.data() + 96u * kStride,
+                out_p.data() + 192u * kStride, out_p.data() + 288u * kStride, kStride);
+            Workspace scr_ws(sparse_payload_merge_scratch_bytes(Tier::Tier32, 96u, kWidth));
+            REQUIRE(merge_sparse_payload_slab_gf32(
+                sp_from_tree, rows, out_slab, 0u, kWidth, scr_ws, &kernels::get_kernels()));
+            // Verify merged polynomial at 4 Block-0 points against brute-force sum w_i / (x ^ omega_{R[i]})
+            for (uint32_t l = 0u; l < 4u; ++l) {
+                const uint32_t xl = omega32(l);
+                const uint32_t inv_a = gf32_inv_log(eval_novel_single_gf32(sp_from_tree.A_sp_poly(), 97u, xl));
+                std::vector<uint32_t> col_poly(96u);
+                for (size_t b = 0u; b < kWidth; b += 7u) {
+                    for (uint32_t r = 0u; r < 96u; ++r) {
+                        col_poly[r] = gf32_pack4(
+                            out_p[r * kStride + b], out_p[(96u + r) * kStride + b],
+                            out_p[(192u + r) * kStride + b], out_p[(288u + r) * kStride + b]);
+                    }
+                    const uint32_t got = gf32_mul_log(eval_novel_single_gf32(col_poly.data(), 96u, xl), inv_a);
+                    uint32_t expected = 0u;
+                    for (uint32_t i = 0u; i < 96u; ++i) {
+                        const uint32_t wi = gf32_pack4(
+                            in_p[i * kStride + b], in_p[(96u + i) * kStride + b],
+                            in_p[(192u + i) * kStride + b], in_p[(288u + i) * kStride + b]);
+                        expected ^= gf32_mul_log(wi, gf32_inv_log(xl ^ omega32(R[i])));
+                    }
+                    REQUIRE(got == expected);
+                }
             }
         }
         // T = 256, e0 = 96, full 2^32 horizon repairs including 0x80000000, 0xFFFFFFF0, 0xFFFFFFFF!
@@ -1137,6 +1228,36 @@ void test_hardening_and_concurrency() {
         bad_sp.scalar_tree.num_roots = 4u;
         bad_sp.scalar_tree.num_nodes = 7u;
         REQUIRE(!bad_sp.valid());
+
+        // Regression tests for Astra-6.2 #186 P1 #4, P1 #5, and P2 self-alias:
+        // (1) Inconsistent metadata (node_end[0] != num_roots) must be rejected cleanly
+        {
+            uint32_t c4[4] = {1u, 2u, 3u, 4u};
+            SubproductTree<uint8_t> st4{};
+            REQUIRE(build_subproduct_tree_coords_gf8(c4, 4u, st4, ws));
+            SubproductTree<uint8_t> corrupt = st4;
+            corrupt.num_roots = 1u;  // inconsistent with node_end[0] == 4!
+            SparsePayloadTree<uint8_t> sp_bad{};
+            REQUIRE(!build_sparse_payload_tree_from_tree_gf8(corrupt, sp_bad, ws));
+            REQUIRE(!sp_bad.valid());
+
+            // (2) Skewed (non-midpoint) SubproductTree must be rejected cleanly
+            uint32_t c10[10] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u};
+            SubproductTree<uint8_t> st10{};
+            REQUIRE(build_subproduct_tree_coords_gf8(c10, 10u, st10, ws));
+            // Mutate midpoint split [0,5)+[5,10) -> skewed [0,2)+[2,10)
+            st10.node_end[st10.left_child[0]] = 2u;
+            st10.node_begin[st10.right_child[0]] = 2u;
+            REQUIRE(!build_sparse_payload_tree_from_tree_gf8(st10, sp_bad, ws));
+            REQUIRE(!sp_bad.valid());
+
+            // (3) Self-aliasing build_sparse_payload_tree_from_tree_gf8(sp.scalar_tree, sp, ws) works cleanly
+            SparsePayloadTree<uint8_t> sp_alias{};
+            REQUIRE(build_sparse_payload_tree_from_tree_gf8(st4, sp_alias, ws));
+            REQUIRE(sp_alias.valid());
+            REQUIRE(build_sparse_payload_tree_from_tree_gf8(sp_alias.scalar_tree, sp_alias, ws));
+            REQUIRE(sp_alias.valid());
+        }
     }
 
     // 6c. Swap-Ratio duplicate-root & null rejection across ALL dispatch paths

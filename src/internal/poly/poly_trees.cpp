@@ -5,7 +5,9 @@
 // trees, O(k log^2 k) multipoint evaluation & derivative, and Regime C
 // frequency-cached payload subproduct merge over GF(2^8), GF(2^16), GF(2^32).
 
-#if defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__)
+#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
+    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
+    defined(__AVX512F__)
 # error "src/internal/poly/poly_trees.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -1678,46 +1680,93 @@ bool eval_derivative_at_roots_t(const SubproductTree<T>& tree,
 // ============================================================================
 
 template <typename T>
-bool build_sparse_payload_tree_from_tree_t(const SubproductTree<T>& src_tree,
+bool validate_balanced_subproduct_tree_rec(const SubproductTree<T>& tree,
+                                           uint32_t u,
+                                           uint32_t expected_lo,
+                                           uint32_t expected_hi,
+                                           uint32_t& visited_nodes,
+                                           size_t& total_freq_elems,
+                                           size_t& total_leaf_mat_elems,
+                                           bool& has_multi_leaf) noexcept {
+    if (u >= tree.num_nodes || visited_nodes >= tree.num_nodes) {
+        return false;
+    }
+    ++visited_nodes;
+    if (tree.node_begin[u] != expected_lo || tree.node_end[u] != expected_hi) {
+        return false;
+    }
+    const uint32_t deg = expected_hi - expected_lo;
+    const uint32_t lc = tree.left_child[u];
+    const uint32_t rc = tree.right_child[u];
+    if (lc == SubproductTree<T>::kNoChild || rc == SubproductTree<T>::kNoChild) {
+        if (lc != SubproductTree<T>::kNoChild || rc != SubproductTree<T>::kNoChild) {
+            return false;
+        }
+        if (deg > SparsePayloadTree<T>::kMaxLeaf) {
+            return false;
+        }
+        if (tree.num_roots > 0u && deg == 0u) {
+            return false;
+        }
+        if (deg >= 2u) {
+            has_multi_leaf = true;
+            const size_t mat_elems = static_cast<size_t>(deg - 1u) * static_cast<size_t>(deg);
+            if (mat_elems > std::numeric_limits<size_t>::max() - total_leaf_mat_elems) {
+                return false;
+            }
+            total_leaf_mat_elems += mat_elems;
+        }
+        return true;
+    }
+    if (deg <= 1u || lc == rc) {
+        return false;
+    }
+    const uint32_t S = next_pow2(deg);
+    if (S == 0u || S > FieldTraits<T>::kMaxFftSize ||
+        static_cast<size_t>(S) > (std::numeric_limits<size_t>::max() - total_freq_elems) / 2u) {
+        return false;
+    }
+    total_freq_elems += static_cast<size_t>(S) * 2u;
+
+    const uint32_t mid = expected_lo + (deg >> 1u);
+    return validate_balanced_subproduct_tree_rec(
+               tree, lc, expected_lo, mid, visited_nodes,
+               total_freq_elems, total_leaf_mat_elems, has_multi_leaf) &&
+           validate_balanced_subproduct_tree_rec(
+               tree, rc, mid, expected_hi, visited_nodes,
+               total_freq_elems, total_leaf_mat_elems, has_multi_leaf);
+}
+
+template <typename T>
+bool build_sparse_payload_tree_from_tree_t(const SubproductTree<T>& src_tree_in,
                                            SparsePayloadTree<T>& out_tree,
                                            Workspace& ws) noexcept {
+    // Copy descriptor by value BEFORE clearing `out_tree` (safe if `&src_tree_in == &out_tree.scalar_tree`).
+    const SubproductTree<T> src_tree = src_tree_in;
     out_tree = SparsePayloadTree<T>{};
     if (!src_tree.valid()) {
         return false;
     }
     const uint32_t num_nodes = src_tree.num_nodes;
+    uint32_t visited_nodes = 0u;
+    size_t total_freq_elems = 0u;
+    size_t total_leaf_mat_elems = 0u;
+    bool has_multi_leaf = false;
+    if (!validate_balanced_subproduct_tree_rec(
+            src_tree, 0u, 0u, src_tree.num_roots, visited_nodes,
+            total_freq_elems, total_leaf_mat_elems, has_multi_leaf) ||
+        visited_nodes != num_nodes) {
+        return false;
+    }
+
     if (src_tree.num_roots <= 1u) {
         out_tree.scalar_tree = src_tree;
         return true;
     }
 
-    size_t total_freq_elems = 0u;
-    size_t total_leaf_mat_elems = 0u;
-    for (uint32_t u = 0u; u < num_nodes; ++u) {
-        if (src_tree.left_child[u] == SubproductTree<T>::kNoChild) {
-            const uint32_t d = src_tree.node_deg(u);
-            if (d > SparsePayloadTree<T>::kMaxLeaf) {
-                return false;
-            }
-            if (d >= 2u) {
-                const size_t mat_elems = static_cast<size_t>(d - 1u) * static_cast<size_t>(d);
-                if (mat_elems > std::numeric_limits<size_t>::max() - total_leaf_mat_elems) {
-                    return false;
-                }
-                total_leaf_mat_elems += mat_elems;
-            }
-            continue;
-        }
-        const uint32_t S = next_pow2(src_tree.node_deg(u));
-        if (S == 0u || S > FieldTraits<T>::kMaxFftSize ||
-            static_cast<size_t>(S) > (std::numeric_limits<size_t>::max() - total_freq_elems) / 2u) {
-            return false;
-        }
-        total_freq_elems += static_cast<size_t>(S) * 2u;
-    }
-
     const Workspace::Mark start_mark = ws.mark();
     out_tree.scalar_tree = src_tree;
+    out_tree.has_multi_leaf = has_multi_leaf;
     out_tree.leaf_mat_offset = ws.alloc<size_t>(num_nodes);
     if (!out_tree.leaf_mat_offset) {
         ws.rewind(start_mark);
@@ -2059,6 +2108,9 @@ bool merge_sparse_rec_gf8(uint32_t u,
             std::memcpy(dst_p0, weighted_rows[lo] + src_byte_begin, nbytes);
             return true;
         }
+        if (count > SparsePayloadTree<uint8_t>::kMaxLeaf || !tree.leaf_mat_offset || !tree.leaf_mat_pool) {
+            return false;
+        }
         const uint8_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
         const uint8_t* src_ptrs[SparsePayloadTree<uint8_t>::kMaxLeaf]{};
         for (uint32_t k = 0u; k < count; ++k) {
@@ -2177,6 +2229,9 @@ bool merge_sparse_rec_gf16(uint32_t u,
             std::memcpy(dst_slab.p[0], kernels::plane_row_ptr(weighted_rows, 0u, lo) + src_byte_begin, nbytes);
             std::memcpy(dst_slab.p[1], kernels::plane_row_ptr(weighted_rows, 1u, lo) + src_byte_begin, nbytes);
             return true;
+        }
+        if (count > SparsePayloadTree<uint16_t>::kMaxLeaf || !tree.leaf_mat_offset || !tree.leaf_mat_pool) {
+            return false;
         }
         const uint16_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
         const uint8_t* src0[SparsePayloadTree<uint16_t>::kMaxLeaf]{};
@@ -2318,6 +2373,9 @@ bool merge_sparse_rec_gf32(uint32_t u,
                             kernels::plane_row_ptr(weighted_rows, q, lo) + src_byte_begin, nbytes);
             }
             return true;
+        }
+        if (count > SparsePayloadTree<uint32_t>::kMaxLeaf || !tree.leaf_mat_offset || !tree.leaf_mat_pool) {
+            return false;
         }
         const uint32_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
         const uint8_t* srcp[4][SparsePayloadTree<uint32_t>::kMaxLeaf]{};

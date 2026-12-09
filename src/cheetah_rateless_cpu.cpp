@@ -5,7 +5,9 @@
 // Compiled WITHOUT -mavx2 / -mgfni / -mssse3 / -mpclmul so calling these
 // functions can never execute an unsupported instruction on any host.
 
-#if defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__)
+#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
+    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
+    defined(__AVX512F__)
 # error "src/cheetah_rateless_cpu.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -118,7 +120,9 @@ uint32_t probe_host_caps() noexcept {
     if (!do_cpuid(7u, 0u)) {
         return caps;
     }
+    const bool has_bmi1       = ((ebx >> 3u)  & 1u) != 0u;
     const bool has_avx2       = ((ebx >> 5u)  & 1u) != 0u;
+    const bool has_bmi2       = ((ebx >> 8u)  & 1u) != 0u;
     const bool has_avx512f    = ((ebx >> 16u) & 1u) != 0u;
     const bool has_avx512dq   = ((ebx >> 17u) & 1u) != 0u;
     const bool has_avx512cd   = ((ebx >> 28u) & 1u) != 0u;
@@ -127,14 +131,15 @@ uint32_t probe_host_caps() noexcept {
     const bool has_gfni       = ((ecx >> 8u)  & 1u) != 0u;
     const bool has_vpclmulqdq = ((ecx >> 10u) & 1u) != 0u;
 
-    if (has_avx2) {
+    // Require FMA + BMI1 + BMI2 alongside AVX2 (matches MSVC /arch:AVX2 & all real AVX2 CPUs).
+    if (has_avx2 && has_fma && has_bmi1 && has_bmi2) {
         caps |= kCapAvx2;
         if (has_gfni && has_vpclmulqdq) {
             caps |= kCapAvx2Gfni;
         }
         // Confirm OS saves XMM (1), YMM (2), opmask k0-k7 (5), ZMM_Hi256 (6), and Hi16_ZMM (7).
         const bool os_avx512 = (xcr0 & 0xE6u) == 0xE6u;
-        if (os_avx512 && has_fma && has_f16c &&
+        if (os_avx512 && has_f16c &&
             has_avx512f && has_avx512cd && has_avx512bw && has_avx512vl && has_avx512dq) {
             caps |= kCapAvx512;
             if (has_gfni && has_vpclmulqdq) {

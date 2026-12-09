@@ -4,8 +4,14 @@
 // Strictly baseline-ISA scalar end-around-carry FWHT mod 255 & mod 65535,
 // runtime dispatchers, XOR-convolution, and locator evaluation helpers.
 
-#if defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__)
+#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
+    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
+    defined(__AVX512F__)
 # error "src/internal/core/fwht_scalar.cpp must be compiled at strict baseline ISA"
+#endif
+
+#ifndef CHEETAH_RATELESS_HAS_FWHT_AVX512
+# define CHEETAH_RATELESS_HAS_FWHT_AVX512 0
 #endif
 
 #include "cheetah_rateless/dispatch.hpp"
@@ -98,7 +104,7 @@ void mul_mod65535_array_avx2(uint32_t* dst, const uint32_t* rhs, size_t n) noexc
 }
 #endif
 
-#if !defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+#if !CHEETAH_RATELESS_HAS_FWHT_AVX512
 void fwht_mod255_avx512(uint32_t* data, size_t n) noexcept {
 # if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
     if (isa_supported(IsaLevel::Avx2)) {
@@ -146,7 +152,7 @@ void fwht_mod255(uint32_t* data, size_t n) noexcept {
     }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
     const IsaLevel isa = active_isa();
-# if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+# if CHEETAH_RATELESS_HAS_FWHT_AVX512
     if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512) {
         fwht_mod255_avx512(data, n);
         return;
@@ -167,7 +173,7 @@ void fwht_mod65535(uint32_t* data, size_t n) noexcept {
     }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
     const IsaLevel isa = active_isa();
-# if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+# if CHEETAH_RATELESS_HAS_FWHT_AVX512
     if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512) {
         fwht_mod65535_avx512(data, n);
         return;
@@ -185,7 +191,7 @@ void fwht_mod65535(uint32_t* data, size_t n) noexcept {
 void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
     const IsaLevel isa = active_isa();
-# if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+# if CHEETAH_RATELESS_HAS_FWHT_AVX512
     if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512) {
         mul_mod255_array_avx512(dst, rhs, n);
         return;
@@ -203,7 +209,7 @@ void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
 void mul_mod65535_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
     const IsaLevel isa = active_isa();
-# if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+# if CHEETAH_RATELESS_HAS_FWHT_AVX512
     if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512) {
         mul_mod65535_array_avx512(dst, rhs, n);
         return;

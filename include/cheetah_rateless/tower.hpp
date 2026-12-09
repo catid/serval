@@ -711,8 +711,8 @@ static_assert(gf16_trace_abs(kTower32Beta) == 1u);
 // Guards the 3-log sum log(a1) + log(b1) + log(beta) against exceeding 2*65535 = 131070.
 [[nodiscard]] inline uint32_t gf32_mul_log_with_tables(uint32_t a,
                                                        uint32_t b,
-                                                       const Gf16LogExpTables& tbl,
-                                                       uint32_t log_beta) noexcept {
+                                                       const Gf16LogExpTables& tbl) noexcept {
+    const uint32_t log_beta = tbl.log_table[kTower32Beta];
     const uint16_t a0 = gf32_lo16(a);
     const uint16_t a1 = gf32_hi16(a);
     const uint16_t b0 = gf32_lo16(b);
@@ -740,8 +740,7 @@ static_assert(gf16_trace_abs(kTower32Beta) == 1u);
 }
 
 [[nodiscard]] inline uint32_t gf32_mul_log(uint32_t a, uint32_t b) noexcept {
-    const auto& tbl = gf16_log_exp_tables();
-    return gf32_mul_log_with_tables(a, b, tbl, tbl.log_table[kTower32Beta]);
+    return gf32_mul_log_with_tables(a, b, gf16_log_exp_tables());
 }
 
 [[nodiscard]] inline uint32_t gf32_inv_log(uint32_t a) noexcept {
@@ -1107,7 +1106,7 @@ static_assert(verify_tower_cantor32_constexpr(),
 // LCH/PhiLCH butterfly twiddle at stage `st` for group index aligned to 2^(st+1):
 //   w = s_st(omega_{blk_idx & ~((1 << (st+1)) - 1)}).
 [[nodiscard]] constexpr uint32_t lch_twiddle_idx(uint32_t st, uint32_t blk_idx) noexcept {
-    if (st + 1u >= kMaxTowerDim) {
+    if (st >= kMaxTowerDim - 1u) {
         return 0u;
     }
     uint32_t acc = 0u;
@@ -1250,22 +1249,23 @@ inline void batch_inv_gf32(const uint32_t* in, uint32_t* out, size_t n) noexcept
         return;
     }
     if (n == 1u) {
-        out[0] = gf32_inv(in[0]);
+        out[0] = gf32_inv_log(in[0]);
         return;
     }
+    const auto& tbl = gf16_log_exp_tables();
     uint32_t acc = 1u;
     for (size_t i = 0u; i < n; ++i) {
         out[i] = acc;
         if (in[i] != 0u) {
-            acc = gf32_mul(acc, in[i]);
+            acc = gf32_mul_log_with_tables(acc, in[i], tbl);
         }
     }
-    uint32_t inv_acc = gf32_inv(acc);
+    uint32_t inv_acc = gf32_inv_log(acc);
     for (size_t i = n; i-- > 0u;) {
         if (in[i] != 0u) {
             const uint32_t prefix = out[i];
-            out[i] = gf32_mul(inv_acc, prefix);
-            inv_acc = gf32_mul(inv_acc, in[i]);
+            out[i] = gf32_mul_log_with_tables(inv_acc, prefix, tbl);
+            inv_acc = gf32_mul_log_with_tables(inv_acc, in[i], tbl);
         } else {
             out[i] = 0u;
         }
@@ -1331,22 +1331,23 @@ inline void batch_inv_inplace_gf32(uint32_t* data, uint32_t* scratch, size_t n) 
         return;
     }
     if (n == 1u) {
-        data[0] = gf32_inv(data[0]);
+        data[0] = gf32_inv_log(data[0]);
         return;
     }
+    const auto& tbl = gf16_log_exp_tables();
     uint32_t acc = 1u;
     for (size_t i = 0u; i < n; ++i) {
         scratch[i] = acc;
         if (data[i] != 0u) {
-            acc = gf32_mul(acc, data[i]);
+            acc = gf32_mul_log_with_tables(acc, data[i], tbl);
         }
     }
-    uint32_t inv_acc = gf32_inv(acc);
+    uint32_t inv_acc = gf32_inv_log(acc);
     for (size_t i = n; i-- > 0u;) {
         const uint32_t v = data[i];
         if (v != 0u) {
-            data[i] = gf32_mul(inv_acc, scratch[i]);
-            inv_acc = gf32_mul(inv_acc, v);
+            data[i] = gf32_mul_log_with_tables(inv_acc, scratch[i], tbl);
+            inv_acc = gf32_mul_log_with_tables(inv_acc, v, tbl);
         } else {
             data[i] = 0u;
         }

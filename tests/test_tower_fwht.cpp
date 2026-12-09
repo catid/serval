@@ -211,6 +211,11 @@ void test_cantor_basis_and_vanishing_polys() {
     REQUIRE(stage_tier_for_shift(16u, hi_shift, 24u) == Tier::Tier16);
     REQUIRE(stage_tier_for_shift(24u, hi_shift, 32u) == Tier::Tier8);
 
+    // Regression test for lch_twiddle_idx stage bounds (incl. st=31 & st=UINT32_MAX wraparound).
+    REQUIRE(lch_twiddle_idx(31u, 0xFFFFFFFFu) == 0u);
+    REQUIRE(lch_twiddle_idx(32u, 0xFFFFFFFFu) == 0u);
+    REQUIRE(lch_twiddle_idx(0xFFFFFFFFu, 0xFFFFFFFFu) == 0u);
+
     std::printf("[PASS] Cantor basis, full W_32=GF(2^32), vanishing polys s_j(v_k)=delta_{j,k} (32 dims), twiddle diffs\n");
 }
 
@@ -418,14 +423,16 @@ void test_field_axioms_and_tables() {
             REQUIRE(gf32_div(ab, b) == a);
         }
     }
-    // Explicitly test gf32_mul_log 3-log sum >= 131070 boundary (max log(a1)+log(b1)+log(beta)).
+    // Explicitly test gf32_mul_log 3-log sum >= 131070 boundary (reuses `tbl16`, no shadowing for MSVC /W4 /WX).
     {
-        const auto& tbl16 = gf16_log_exp_tables();
         const uint16_t max_log_el = tbl16.exp_table[kMod65535 - 1u];
         const uint32_t hi_max = gf32_pack(0x1234u, max_log_el);
         const uint32_t hi_max2 = gf32_pack(0xABCDu, tbl16.exp_table[kMod65535 - 2u]);
         REQUIRE(gf32_mul_log(hi_max, hi_max) == gf32_mul(hi_max, hi_max));
         REQUIRE(gf32_mul_log(hi_max, hi_max2) == gf32_mul(hi_max, hi_max2));
+        // Exact 3-log sum == 131070 golden vector (Astra-6.2 #186).
+        REQUIRE(gf32_mul(0xF4150000u, 0x83B90000u) == 0x33330001u);
+        REQUIRE(gf32_mul_log(0xF4150000u, 0x83B90000u) == 0x33330001u);
         REQUIRE(gf32_mul_log(0xFFFFFFFFu, 0xFFFFFFFFu) == gf32_mul(0xFFFFFFFFu, 0xFFFFFFFFu));
         REQUIRE(gf32_mul_log(0x00010000u, 0xFFFF0000u) == gf32_mul(0x00010000u, 0xFFFF0000u));
         REQUIRE(gf32_inv_log(0u) == 0u);

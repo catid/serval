@@ -20,10 +20,10 @@ namespace cheetah {
 //   - Scalar     : always true
 //   - Neon       : ARM64 ASIMD / NEON
 //   - Ssse3      : x86-64 SSSE3 + PCLMULQDQ
-//   - Avx128     : Ssse3 + OSXSAVE + XCR0[YMM] + AVX
-//   - Avx2       : Avx128 + SSE4.1 + SSE4.2 + POPCNT + AVX2
+//   - Avx128     : Ssse3 + SSE4.1 + SSE4.2 + POPCNT + OSXSAVE + XCR0[YMM] + AVX
+//   - Avx2       : Avx128 + AVX2 + FMA + BMI1 + BMI2
 //   - Avx2Gfni   : Avx2 + GFNI + VPCLMULQDQ
-//   - Avx512     : Avx2 + XCR0[ZMM/opmask] + AVX512F + AVX512BW + AVX512VL + AVX512DQ
+//   - Avx512     : Avx2 + F16C + XCR0[ZMM/opmask] + AVX512{F,CD,BW,VL,DQ}
 //   - Avx512Gfni : Avx512 + GFNI + VPCLMULQDQ
 [[nodiscard]] bool isa_supported(IsaLevel level) noexcept;
 

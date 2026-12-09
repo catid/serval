@@ -6,7 +6,9 @@
 //   - GF(2^8) 64-bit GFNI affine multiplication matrices (vgf2p8affineqb)
 //   - GF(2^16) cached multiplicative log/exp tables (size 65536 / 131072)
 
-#if defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__)
+#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
+    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
+    defined(__AVX512F__)
 # error "src/internal/core/tower_tables.cpp must be compiled at strict baseline ISA"
 #endif
 

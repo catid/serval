@@ -145,15 +145,17 @@ enum class Mode1DecodeChoice : uint8_t {
     return lo;
 }
 
-// Exp 4 measured crossover curve:
+// Exp 4 measured crossover curve (using floor(log2(K)) buckets: <=10 -> K<2048, <=12 -> K<8192):
 //   GFNI (AVX2+GFNI, AVX-512+GFNI):
-//     K <= 1024 -> tau_direct = 8,                         tau_residual = 128 (4*sqrt(1024))
-//     K <= 4096 -> tau_direct = 16 (1408B) / 32 (>=16KB),  tau_residual = 256 (4*sqrt(4096))
-//     K >  4096 -> tau_direct = 32,                        tau_residual = min(1024, 4*sqrt(K))
-//   Non-GFNI SIMD (AVX-512, AVX2, AVX128, SSSE3, NEON) / Scalar:
-//     K <= 1024 -> tau_direct = 8,                         tau_residual = 96  (3*sqrt(1024))
-//     K <= 4096 -> tau_direct = 8  (1408B) / 16 (>=16KB),  tau_residual = 256 (4*sqrt(4096))
-//     K >  4096 -> tau_direct = 16 (1408B) / 32 (>=16KB),  tau_residual = min(1024, 4*sqrt(K))
+//     floor(log2(K)) <= 10 -> tau_direct = 8,                         tau_residual = 4*sqrt(K) (128 @ 1024)
+//     floor(log2(K)) <= 12 -> tau_direct = 16 (1408B) / 32 (>=16KB),  tau_residual = 4*sqrt(K) (256 @ 4096)
+//     floor(log2(K)) >  12 -> tau_direct = 32,                        tau_residual = min(1024, 4*sqrt(K))
+//   Non-GFNI SIMD (AVX-512, AVX2, AVX128, SSSE3, NEON):
+//     floor(log2(K)) <= 10 -> tau_direct = 8,                         tau_residual = 3*sqrt(K) (96 @ 1024) for K<=1024
+//     floor(log2(K)) <= 12 -> tau_direct = 8  (1408B) / 16 (>=16KB),  tau_residual = 4*sqrt(K) (256 @ 4096)
+//     floor(log2(K)) >  12 -> tau_direct = 16 (1408B) / 32 (>=16KB),  tau_residual = min(1024, 4*sqrt(K))
+//   Scalar:
+//     same tau_direct as non-GFNI SIMD; tau_residual = min(1024, 4*sqrt(K)) (128 @ 1024).
 [[nodiscard]] constexpr uint32_t mode1_tau_direct(
     uint32_t K,
     size_t packet_bytes,

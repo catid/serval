@@ -271,6 +271,11 @@ struct SwapRatioLocators {
                                                          uint32_t T_domain,
                                                          uint32_t e0) noexcept;
 
+// Optional `out_r_tree` (default nullptr): when non-null AND the multi-block
+// SubproductTree path executes, exports the constructed repair SubproductTree
+// (backed by `ws`, leaf_deg <= SparsePayloadTree::kMaxLeaf) for pure-sparse Regime C
+// reuse via `build_sparse_payload_tree_from_tree_gf*`. Remains `!valid()` whenever
+// the direct / 1A / 1B / 1C fastpaths handle the call (or on error).
 bool compute_swap_ratio_locators_gf8(uint32_t T_domain,
                                      const uint32_t* lost_sys,
                                      const uint32_t* repair_coords,
@@ -330,23 +335,40 @@ struct SparsePayloadTree {
     //   (Top row j == d - 1 is identically 1 because each quotient polynomial is monic.)
     size_t* leaf_mat_offset = nullptr;
     T* leaf_mat_pool = nullptr;
+    bool has_multi_leaf = false;
 
     [[nodiscard]] bool valid() const noexcept {
         if (!scalar_tree.valid()) {
             return false;
         }
+        if (scalar_tree.node_begin[0] != 0u || scalar_tree.node_end[0] != scalar_tree.num_roots) {
+            return false;
+        }
+        const bool root_is_leaf = (scalar_tree.left_child[0] == SubproductTree<T>::kNoChild);
         if (scalar_tree.num_roots <= 1u) {
-            return true;
+            return root_is_leaf &&
+                   scalar_tree.right_child[0] == SubproductTree<T>::kNoChild &&
+                   scalar_tree.num_nodes == 1u;
         }
         // Single-leaf multi-root tree (2 <= num_roots <= kMaxLeaf): no internal FFT nodes.
-        if (scalar_tree.left_child[0] == SubproductTree<T>::kNoChild) {
-            return leaf_mat_offset != nullptr && leaf_mat_pool != nullptr;
+        if (root_is_leaf) {
+            return scalar_tree.right_child[0] == SubproductTree<T>::kNoChild &&
+                   scalar_tree.num_nodes == 1u &&
+                   scalar_tree.num_roots <= kMaxLeaf &&
+                   leaf_mat_offset != nullptr &&
+                   leaf_mat_pool != nullptr;
         }
-        return freq_left_offset != nullptr &&
-               freq_right_offset != nullptr &&
-               node_fft_size != nullptr &&
-               freq_pool != nullptr &&
-               leaf_mat_offset != nullptr;
+        if (scalar_tree.right_child[0] == SubproductTree<T>::kNoChild) {
+            return false;
+        }
+        if (!freq_left_offset || !freq_right_offset || !node_fft_size ||
+            !freq_pool || !leaf_mat_offset) {
+            return false;
+        }
+        if (has_multi_leaf && !leaf_mat_pool) {
+            return false;
+        }
+        return true;
     }
     [[nodiscard]] const T* A_sp_poly() const noexcept { return scalar_tree.root_poly(); }
     [[nodiscard]] size_t A_sp_len() const noexcept { return scalar_tree.root_poly_len(); }
@@ -373,8 +395,10 @@ bool build_sparse_payload_tree_gf32(const uint32_t* repair_coords,
                                     SparsePayloadTree<uint32_t>& out_tree,
                                     Workspace& ws) noexcept;
 
-// Reuse a caller-owned SubproductTree (whose leaves satisfy node_deg <= SparsePayloadTree::kMaxLeaf,
-// e.g. `out_r_tree` from `compute_swap_ratio_locators_gf*` in pure-sparse mode) without rebuilding it.
+// Reuse a caller-owned balanced SubproductTree (midpoint-split layout with leaf
+// degrees <= SparsePayloadTree::kMaxLeaf, e.g. `out_r_tree` from
+// `compute_swap_ratio_locators_gf*` in pure-sparse mode) without rebuilding it.
+// Rejects skewed or inconsistent trees so `sparse_payload_merge_scratch_bytes` stays exact.
 // `scalar_tree`'s backing Workspace must outlive `out_tree`.
 bool build_sparse_payload_tree_from_tree_gf8(const SubproductTree<uint8_t>& scalar_tree,
                                              SparsePayloadTree<uint8_t>& out_tree,
@@ -388,6 +412,9 @@ bool build_sparse_payload_tree_from_tree_gf32(const SubproductTree<uint32_t>& sc
 
 // Merge weighted payloads `weighted_rows` (k_s rows) into `out_N_slab` (first k_s rows
 // hold novel-basis coefficients of N_sp(x) on [byte_begin, byte_end)).
+// Disjointness precondition: the destination `[byte_begin, byte_end)` byte ranges of
+// `out_N_p0` / `out_N_slab` MUST be strictly disjoint from all `weighted_rows` input
+// `[byte_begin, byte_end)` byte ranges (matching `KernelTable::matmul_gf*`).
 // `kt` may be `&kernels::get_kernels()` (full SIMD) or `nullptr` (scalar fallback).
 bool merge_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
                                    const uint8_t* const* weighted_rows,

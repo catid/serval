@@ -4,6 +4,12 @@
 // 64-byte aligned reusable bump-arena Workspace implementation.
 // Compiled at strict baseline ISA with -fno-exceptions -fno-rtti.
 
+#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
+    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
+    defined(__AVX512F__)
+# error "src/workspace.cpp must be compiled at strict baseline ISA"
+#endif
+
 #include "cheetah_rateless/workspace.hpp"
 
 #include <atomic>

@@ -6,7 +6,9 @@
 // Automatically dispatches AVX2/Scalar end-around-carry FWHT mod 255 / 65535
 // vs Novel-Basis Binary Subproduct Trees with zero hot-path heap allocations.
 
-#if defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__)
+#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
+    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
+    defined(__AVX512F__)
 # error "src/internal/poly/locators.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -257,8 +259,7 @@ void assemble_block_1b_gf32(uint32_t T_domain,
                             uint32_t* eval32_64k,
                             uint32_t* self_out,
                             uint32_t* poly_out,
-                            const Gf16LogExpTables& tbl,
-                            uint32_t log_beta) noexcept {
+                            const Gf16LogExpTables& tbl) noexcept {
     constexpr uint32_t kSubN = 65536u;
     const uint32_t C = T_domain >> 16u;
     for (uint32_t m = 0u; m < T_domain; ++m) {
@@ -313,7 +314,7 @@ void assemble_block_1b_gf32(uint32_t T_domain,
             lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_64k, kSubN, delta_cd);
             uint32_t* dst_d = self_out + static_cast<size_t>(d) * kSubN;
             for (uint32_t u = 0u; u < kSubN; ++u) {
-                dst_d[u] = gf32_mul_log_with_tables(dst_d[u], eval32_64k[u], tbl, log_beta);
+                dst_d[u] = gf32_mul_log_with_tables(dst_d[u], eval32_64k[u], tbl);
             }
         }
     }
@@ -1062,7 +1063,6 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
 
         // 2-block 1A (both c0 < T_domain and c1 < T_domain; rel_shift is full 32-bit!).
         const auto& tbl = gf16_log_exp_tables();
-        const uint32_t log_beta = tbl.log_table[kTower32Beta];
         const uint32_t rel_shift = shift0 ^ shift1;
 
         // Block 0: Q_0 -> R'_0 on blk0, R_0 on Block 0 (out.R_sys), and R_0 on blk1 (rel_shift)
@@ -1098,13 +1098,13 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         lch_ifft_scalar_gf16(q16_buf, T_domain, uint16_t{0u});
         lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_buf, T_domain, shift1);
         for (uint32_t m = 0u; m < T_domain; ++m) {
-            out.R_sys[m] = gf32_mul_log_with_tables(out.R_sys[m], eval32_buf[m], tbl, log_beta);
+            out.R_sys[m] = gf32_mul_log_with_tables(out.R_sys[m], eval32_buf[m], tbl);
         }
         lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_buf, T_domain, rel_shift);
         for (uint32_t i = 0u; i < e0; ++i) {
             if ((repair_coords[i] >> t) == blk0) {
                 out.R_deriv_rep[i] = gf32_mul_log_with_tables(
-                    out.R_deriv_rep[i], eval32_buf[repair_coords[i] & blk_mask], tbl, log_beta);
+                    out.R_deriv_rep[i], eval32_buf[repair_coords[i] & blk_mask], tbl);
             }
         }
         return true;
@@ -1159,7 +1159,6 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         }
 
         const auto& tbl = gf16_log_exp_tables();
-        const uint32_t log_beta = tbl.log_table[kTower32Beta];
         const uint32_t shift0 = omega32(blk0 << t);
         const uint32_t shift1 = (num_blks == 2u) ? omega32(blk1 << t) : 0u;
         if (e0 < T_domain || num_blks == 2u) {
@@ -1176,7 +1175,7 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
             }
         } else {
             assemble_block_1b_gf32(T_domain, l_mask, k0_hat, fwht_scr, q16_buf, eval32_64k,
-                                   out.L_sys, poly_T, tbl, log_beta);
+                                   out.L_sys, poly_T, tbl);
             if (num_blks == 1u) {
                 lch_fft_scalar_gf32(poly_T, T_domain, shift0);
                 for (uint32_t i = 0u; i < e0; ++i) {
@@ -1207,7 +1206,7 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
                 for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = s0;
             } else {
                 assemble_block_1b_gf32(T_domain, r0_mask, k0_hat, fwht_scr, q16_buf, eval32_64k,
-                                       tmp_T, poly_T, tbl, log_beta);
+                                       tmp_T, poly_T, tbl);
                 for (uint32_t i = 0u; i < e0; ++i) {
                     out.R_deriv_rep[i] = tmp_T[repair_coords[i] & blk_mask];
                 }
@@ -1220,7 +1219,7 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         // Grouped 2-block 1B (both c0 < T_domain and c1 < T_domain).
         const uint32_t rel_shift = shift0 ^ shift1;
         assemble_block_1b_gf32(T_domain, r0_mask, k0_hat, fwht_scr, q16_buf, eval32_64k,
-                               tmp_T, poly_T, tbl, log_beta);
+                               tmp_T, poly_T, tbl);
         for (uint32_t i = 0u; i < e0; ++i) {
             if ((repair_coords[i] >> t) == blk0) {
                 out.R_deriv_rep[i] = tmp_T[repair_coords[i] & blk_mask];
@@ -1236,23 +1235,23 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         }
 
         assemble_block_1b_gf32(T_domain, r1_mask, k0_hat, fwht_scr, q16_buf, eval32_64k,
-                               tmp_T, poly_T, tbl, log_beta);
+                               tmp_T, poly_T, tbl);
         for (uint32_t i = 0u; i < e0; ++i) {
             if ((repair_coords[i] >> t) == blk1) {
                 out.R_deriv_rep[i] = gf32_mul_log_with_tables(
-                    out.R_deriv_rep[i], tmp_T[repair_coords[i] & blk_mask], tbl, log_beta);
+                    out.R_deriv_rep[i], tmp_T[repair_coords[i] & blk_mask], tbl);
             }
         }
         std::memcpy(tmp_T, poly_T, static_cast<size_t>(T_domain) * sizeof(uint32_t));
         lch_fft_scalar_gf32(tmp_T, T_domain, shift1);
         for (uint32_t m = 0u; m < T_domain; ++m) {
-            out.R_sys[m] = gf32_mul_log_with_tables(out.R_sys[m], tmp_T[m], tbl, log_beta);
+            out.R_sys[m] = gf32_mul_log_with_tables(out.R_sys[m], tmp_T[m], tbl);
         }
         lch_fft_scalar_gf32(poly_T, T_domain, rel_shift);
         for (uint32_t i = 0u; i < e0; ++i) {
             if ((repair_coords[i] >> t) == blk0) {
                 out.R_deriv_rep[i] = gf32_mul_log_with_tables(
-                    out.R_deriv_rep[i], poly_T[repair_coords[i] & blk_mask], tbl, log_beta);
+                    out.R_deriv_rep[i], poly_T[repair_coords[i] & blk_mask], tbl);
             }
         }
         return true;
