@@ -48,7 +48,6 @@ struct LocTraits;
 
 template <>
 struct LocTraits<uint8_t> {
-    static constexpr Tier kTier = Tier::Tier8;
     static constexpr uint32_t kMaxDomain = 256u;
     static inline uint8_t mul(uint8_t a, uint8_t b) noexcept { return gf8_mul(a, b); }
     static inline uint8_t omega(uint32_t idx) noexcept { return omega8(static_cast<uint8_t>(idx)); }
@@ -84,7 +83,6 @@ struct LocTraits<uint8_t> {
 
 template <>
 struct LocTraits<uint16_t> {
-    static constexpr Tier kTier = Tier::Tier16;
     static constexpr uint32_t kMaxDomain = 65536u;
     static inline uint16_t mul(uint16_t a, uint16_t b) noexcept { return gf16_mul_log(a, b); }
     static inline uint16_t omega(uint32_t idx) noexcept { return omega16(static_cast<uint16_t>(idx)); }
@@ -120,8 +118,6 @@ struct LocTraits<uint16_t> {
 
 template <>
 struct LocTraits<uint32_t> {
-    static constexpr Tier kTier = Tier::Tier32;
-    static constexpr uint32_t kMaxDomain = kMaxDomainSize;
     static inline uint32_t mul(uint32_t a, uint32_t b) noexcept { return gf32_mul(a, b); }
     static inline uint32_t omega(uint32_t idx) noexcept { return omega32(idx); }
     static inline uint32_t eval_s(uint32_t j, uint32_t x) noexcept { return eval_s_gf32(j, x); }

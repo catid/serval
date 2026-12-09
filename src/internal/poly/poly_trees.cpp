@@ -64,7 +64,6 @@ struct FieldTraits;
 
 template <>
 struct FieldTraits<uint8_t> {
-    static constexpr Tier kTier = Tier::Tier8;
     static constexpr uint32_t kMaxDim = 8u;
     static constexpr uint32_t kMaxFftSize = 256u;
 
@@ -77,7 +76,6 @@ struct FieldTraits<uint8_t> {
 
 template <>
 struct FieldTraits<uint16_t> {
-    static constexpr Tier kTier = Tier::Tier16;
     static constexpr uint32_t kMaxDim = 16u;
     static constexpr uint32_t kMaxFftSize = 65536u;
 
@@ -90,7 +88,6 @@ struct FieldTraits<uint16_t> {
 
 template <>
 struct FieldTraits<uint32_t> {
-    static constexpr Tier kTier = Tier::Tier32;
     static constexpr uint32_t kMaxDim = 24u;
     static constexpr uint32_t kMaxFftSize = uint32_t{1u} << 24u;
 
