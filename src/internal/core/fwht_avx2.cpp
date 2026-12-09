@@ -191,7 +191,7 @@ inline void fwht_stages_from_16(uint32_t* data,
 }  // namespace
 
 CHEETAH_NOINLINE void fwht_mod255_avx2(uint32_t* data, size_t n) noexcept {
-    if (n == 0u || !is_pow2_leaf(n)) {
+    if (!data || n == 0u || !is_pow2_leaf(n)) {
         return;
     }
     if (n < 16u) {
@@ -227,7 +227,7 @@ CHEETAH_NOINLINE void fwht_mod255_avx2(uint32_t* data, size_t n) noexcept {
 }
 
 CHEETAH_NOINLINE void fwht_mod65535_avx2(uint32_t* data, size_t n) noexcept {
-    if (n == 0u || !is_pow2_leaf(n)) {
+    if (!data || n == 0u || !is_pow2_leaf(n)) {
         return;
     }
     if (n < 16u) {
@@ -265,6 +265,9 @@ CHEETAH_NOINLINE void fwht_mod65535_avx2(uint32_t* data, size_t n) noexcept {
 CHEETAH_NOINLINE void mul_mod255_array_avx2(uint32_t* dst,
                                             const uint32_t* rhs,
                                             size_t n) noexcept {
+    if (!dst || !rhs || n == 0u) {
+        return;
+    }
     const __m256i mask_ff = _mm256_set1_epi32(0xFF);
     const __m256i mask_ffff = _mm256_set1_epi32(0xFFFF);
     const __m256i one = _mm256_set1_epi32(1);
@@ -291,6 +294,9 @@ CHEETAH_NOINLINE void mul_mod255_array_avx2(uint32_t* dst,
 CHEETAH_NOINLINE void mul_mod65535_array_avx2(uint32_t* dst,
                                               const uint32_t* rhs,
                                               size_t n) noexcept {
+    if (!dst || !rhs || n == 0u) {
+        return;
+    }
     const __m256i mask_ffff = _mm256_set1_epi32(0xFFFF);
     const __m256i one = _mm256_set1_epi32(1);
     size_t i = 0u;

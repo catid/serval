@@ -25,7 +25,7 @@
 namespace cheetah {
 
 void fwht_mod255_scalar(uint32_t* data, size_t n) noexcept {
-    if (n == 0u || !is_pow2_size(n)) {
+    if (!data || n == 0u || !is_pow2_size(n)) {
         return;
     }
     for (size_t i = 0u; i < n; ++i) {
@@ -50,7 +50,7 @@ void fwht_mod255_scalar(uint32_t* data, size_t n) noexcept {
 }
 
 void fwht_mod65535_scalar(uint32_t* data, size_t n) noexcept {
-    if (n == 0u || !is_pow2_size(n)) {
+    if (!data || n == 0u || !is_pow2_size(n)) {
         return;
     }
     for (size_t i = 0u; i < n; ++i) {
@@ -75,12 +75,18 @@ void fwht_mod65535_scalar(uint32_t* data, size_t n) noexcept {
 }
 
 void mul_mod255_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    if (!dst || !rhs || n == 0u) {
+        return;
+    }
     for (size_t i = 0u; i < n; ++i) {
         dst[i] = mul_mod255(canon_mod255(dst[i]), canon_mod255(rhs[i]));
     }
 }
 
 void mul_mod65535_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    if (!dst || !rhs || n == 0u) {
+        return;
+    }
     for (size_t i = 0u; i < n; ++i) {
         dst[i] = mul_mod65535(canon_mod65535(dst[i]), canon_mod65535(rhs[i]));
     }
@@ -147,7 +153,7 @@ void mul_mod65535_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noe
 #endif
 
 void fwht_mod255(uint32_t* data, size_t n) noexcept {
-    if (n == 0u || !is_pow2_size(n)) {
+    if (!data || n == 0u || !is_pow2_size(n)) {
         return;
     }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
@@ -168,7 +174,7 @@ void fwht_mod255(uint32_t* data, size_t n) noexcept {
 }
 
 void fwht_mod65535(uint32_t* data, size_t n) noexcept {
-    if (n == 0u || !is_pow2_size(n)) {
+    if (!data || n == 0u || !is_pow2_size(n)) {
         return;
     }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
@@ -189,6 +195,9 @@ void fwht_mod65535(uint32_t* data, size_t n) noexcept {
 }
 
 void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    if (!dst || !rhs || n == 0u) {
+        return;
+    }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
     const IsaLevel isa = active_isa();
 # if CHEETAH_RATELESS_HAS_FWHT_AVX512
@@ -207,6 +216,9 @@ void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
 }
 
 void mul_mod65535_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    if (!dst || !rhs || n == 0u) {
+        return;
+    }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
     const IsaLevel isa = active_isa();
 # if CHEETAH_RATELESS_HAS_FWHT_AVX512
