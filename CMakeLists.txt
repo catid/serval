@@ -34,7 +34,17 @@ find_package(Threads REQUIRED)
 # ----------------------------------------------------------------------------
 # Target Architecture Detection (respects CMAKE_OSX_ARCHITECTURES on Apple)
 # ----------------------------------------------------------------------------
+# Precedence: Apple CMAKE_OSX_ARCHITECTURES -> MSVC target architecture (Visual Studio -A
+# platform or the detected cl.exe/clang-cl target) -> CMAKE_SYSTEM_PROCESSOR (which can name
+# the HOST, e.g. AMD64 when cross-targeting ARM64 from Visual Studio).
 set(_cr_proc_raw "${CMAKE_SYSTEM_PROCESSOR}")
+if(MSVC)
+    if(CMAKE_GENERATOR MATCHES "Visual Studio" AND CMAKE_VS_PLATFORM_NAME)
+        set(_cr_proc_raw "${CMAKE_VS_PLATFORM_NAME}")
+    elseif(MSVC_CXX_ARCHITECTURE_ID)
+        set(_cr_proc_raw "${MSVC_CXX_ARCHITECTURE_ID}")
+    endif()
+endif()
 set(_cr_multi_arch OFF)
 if(APPLE AND CMAKE_OSX_ARCHITECTURES)
     list(LENGTH CMAKE_OSX_ARCHITECTURES _cr_osx_arch_count)
@@ -48,9 +58,9 @@ string(TOLOWER "${_cr_proc_raw}" _cr_proc)
 set(CHEETAH_RATELESS_ARCH_X86_64 OFF)
 set(CHEETAH_RATELESS_ARCH_ARM64 OFF)
 if(NOT _cr_multi_arch)
-    if(_cr_proc MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    if(_cr_proc MATCHES "^(x86_64|x86_64h|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(CHEETAH_RATELESS_ARCH_X86_64 ON)
-    elseif(_cr_proc MATCHES "^(aarch64|arm64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    elseif(_cr_proc MATCHES "^(aarch64|arm64|arm64e)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(CHEETAH_RATELESS_ARCH_ARM64 ON)
     endif()
 endif()
@@ -127,6 +137,11 @@ set(_cr_x86_baseline_flags
     -mno-fma
     -mno-f16c
 )
+# GCC's -msse2avx (e.g. via inherited CXXFLAGS) VEX-encodes legacy SSE without defining __AVX__,
+# bypassing the source guards: cancel it explicitly (GCC-only option; Clang rejects it).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    list(APPEND _cr_x86_baseline_flags -mno-sse2avx)
+endif()
 
 if(CHEETAH_RATELESS_ARCH_X86_64)
     list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_X86_SIMD=1)
@@ -187,6 +202,9 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
         )
         if(CHEETAH_RATELESS_TUNE_FLAG)
             list(APPEND CHEETAH_RATELESS_SSSE3_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
+        endif()
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            list(APPEND CHEETAH_RATELESS_SSSE3_FLAGS -mno-sse2avx)  # keep legacy (non-VEX) encoding
         endif()
 
         # 128-bit VEX AVX + SSSE3 + PCLMUL leaf TUs (NO AVX2, NO 256-bit YMM auto-vec, NO GFNI, NO EVEX).
@@ -293,7 +311,21 @@ elseif(CHEETAH_RATELESS_ARCH_ARM64)
     list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_NEON=1)
     # Strict ARMv8.0-A baseline (neutralizes inherited +lse/+crypto/+sve or /arch:armv8.x).
     if(MSVC)
-        set(CHEETAH_RATELESS_BASELINE_FLAGS /arch:armv8.0)
+        # MSVC combines /feature:<ext> with /arch:armv8.0, so an inherited /feature switch would
+        # silently re-enable extensions (e.g. LSE atomics) in baseline TUs: reject it outright.
+        foreach(_cr_flags_var CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE
+                              CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_MINSIZEREL)
+            if("${${_cr_flags_var}}" MATCHES "[-/]feature:")
+                message(FATAL_ERROR "${_cr_flags_var} contains an ARM64 /feature: switch, which conflicts "
+                                    "with the strict ARMv8.0 baseline of cheetah-rateless baseline TUs")
+            endif()
+        endforeach()
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            # clang-cl: override any inherited -march in the option family its AArch64 driver reads.
+            set(CHEETAH_RATELESS_BASELINE_FLAGS /clang:-march=armv8-a)
+        else()
+            set(CHEETAH_RATELESS_BASELINE_FLAGS /arch:armv8.0)
+        endif()
     else()
         set(CHEETAH_RATELESS_BASELINE_FLAGS -march=armv8-a)
     endif()
@@ -316,6 +348,12 @@ elseif(_cr_multi_arch AND APPLE AND NOT MSVC)
             list(APPEND CHEETAH_RATELESS_BASELINE_TARGET_FLAGS "SHELL:-Xarch_${_cr_osx_arch} -march=armv8-a")
         endif()
     endforeach()
+    if(CMAKE_GENERATOR STREQUAL "Xcode")
+        # Xcode compiles each slice separately, so every slice also sees the other slices'
+        # -Xarch_<arch> pairs, which Clang reports as unused command-line arguments.
+        list(APPEND CHEETAH_RATELESS_BASELINE_FLAGS -Wno-unused-command-line-argument)
+        list(APPEND CHEETAH_RATELESS_BASELINE_TARGET_FLAGS -Wno-unused-command-line-argument)
+    endif()
 endif()
 # Target-level form of the baseline flags (for target_compile_options on tests/bench/examples).
 if(NOT (_cr_multi_arch AND APPLE AND NOT MSVC))
@@ -350,6 +388,11 @@ target_include_directories(cheetah_rateless
 )
 
 target_compile_definitions(cheetah_rateless PRIVATE ${CHEETAH_RATELESS_ISA_DEFINES})
+# Test-only allocator instrumentation (detail::set_aligned_alloc_test_hooks) is compiled into the
+# library only when tests are enabled; production builds keep allocations direct.
+if(CHEETAH_RATELESS_BUILD_TESTS)
+    target_compile_definitions(cheetah_rateless PRIVATE CHEETAH_RATELESS_ENABLE_TEST_HOOKS=1)
+endif()
 target_compile_options(cheetah_rateless PRIVATE ${CHEETAH_RATELESS_COMMON_FLAGS})
 target_link_libraries(cheetah_rateless PUBLIC Threads::Threads)
 
@@ -448,6 +491,7 @@ function(cheetah_rateless_add_test target_name)
         ${CHEETAH_RATELESS_COMMON_FLAGS}
         ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
     )
+    target_compile_definitions(${target_name} PRIVATE CHEETAH_RATELESS_ENABLE_TEST_HOOKS=1)
     target_link_libraries(${target_name} PRIVATE cheetah_rateless)
     add_test(NAME ${target_name} COMMAND ${target_name})
 endfunction()

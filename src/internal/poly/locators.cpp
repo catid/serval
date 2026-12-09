@@ -36,9 +36,13 @@
 #  define NOMINMAX
 # endif
 # include <windows.h>
-#elif defined(__unix__) || defined(__APPLE__)
+#elif defined(__unix__) || defined(__APPLE__) || defined(__Fuchsia__) || \
+    (defined(__has_include) && __has_include(<sched.h>) && __has_include(<time.h>))
+// POSIX-style sched_yield()/nanosleep() selected by availability (covers Fuchsia and other
+// non-__unix__ POSIX-like targets) so the final wait tier blocks instead of spinning.
 # include <sched.h>
 # include <time.h>
+# define CHEETAH_CACHE_WAIT_POSIX 1
 #endif
 
 namespace cheetah::poly {
@@ -59,7 +63,7 @@ inline void cache_wait_cpu_relax() noexcept {
 inline void cache_wait_os_yield() noexcept {
 #if defined(_WIN32)
     (void)SwitchToThread();
-#elif defined(__unix__) || defined(__APPLE__)
+#elif defined(CHEETAH_CACHE_WAIT_POSIX)
     (void)sched_yield();
 #endif
 }
@@ -67,11 +71,11 @@ inline void cache_wait_os_yield() noexcept {
 inline void cache_wait_os_sleep() noexcept {
 #if defined(_WIN32)
     Sleep(1u);
-#elif defined(__unix__) || defined(__APPLE__)
+#elif defined(CHEETAH_CACHE_WAIT_POSIX)
     const struct timespec ts{0, 100000L};  // 100 us; EINTR simply re-checks the state
     (void)nanosleep(&ts, nullptr);
 #else
-    cache_wait_cpu_relax();  // no portable blocking primitive available on this target
+    cache_wait_cpu_relax();  // no blocking primitive detected on this target
 #endif
 }
 
@@ -119,7 +123,7 @@ std::atomic<uint32_t> g_k0_state_gf16[17]{};
 alignas(64) uint32_t g_ks1_hat_gf16[65568]{};    // t = 1..15 (T = 2..32768, shift = omega16(1<<t))
 std::atomic<uint32_t> g_ks1_state_gf16[16]{};
 
-template <typename BuildFn>
+template <bool kNeedsGf16Tables, typename BuildFn>
 [[nodiscard]] const uint32_t* get_or_build_cached_kernel(uint32_t t,
                                                          uint32_t* pool,
                                                          std::atomic<uint32_t>* states,
@@ -130,10 +134,12 @@ template <typename BuildFn>
         return dst;
     }
     uint32_t expected = 0u;
-    // Resolve the GF16 log/exp table dependency BEFORE claiming a cold slot, so the slot owner
-    // never blocks (no POSIX cancellation point such as nanosleep) between its winning CAS and
-    // the release-store of state 2.
-    (void)gf16_log_exp_tables();
+    // GF16 kernels: resolve the GF16 log/exp table dependency BEFORE claiming a cold slot, so the
+    // slot owner never blocks (no POSIX cancellation point such as nanosleep) between its winning
+    // CAS and the release-store of state 2. GF8 kernels use constexpr tables and skip this.
+    if constexpr (kNeedsGf16Tables) {
+        (void)gf16_log_exp_tables();
+    }
     if (st.compare_exchange_strong(
             expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
         build_fn(dst);
@@ -202,7 +208,7 @@ struct LocTraits<uint8_t> {
         if (t == 0u || t > 8u) {
             return nullptr;
         }
-        return get_or_build_cached_kernel(t, g_k0_hat_gf8, g_k0_state_gf8, [t](uint32_t* dst) noexcept {
+        return get_or_build_cached_kernel<false>(t, g_k0_hat_gf8, g_k0_state_gf8, [t](uint32_t* dst) noexcept {
             build_locator_fwht_kernel_gf8(size_t{1u} << t, uint8_t{0u}, dst);
         });
     }
@@ -210,7 +216,7 @@ struct LocTraits<uint8_t> {
         if (blk != 1u || t == 0u || t > 7u) {
             return nullptr;
         }
-        return get_or_build_cached_kernel(t, g_ks1_hat_gf8, g_ks1_state_gf8, [t](uint32_t* dst) noexcept {
+        return get_or_build_cached_kernel<false>(t, g_ks1_hat_gf8, g_ks1_state_gf8, [t](uint32_t* dst) noexcept {
             build_locator_fwht_kernel_gf8(size_t{1u} << t, omega8(static_cast<uint8_t>(1u << t)), dst);
         });
     }
@@ -265,7 +271,7 @@ struct LocTraits<uint16_t> {
         if (t == 0u || t > 16u) {
             return nullptr;
         }
-        return get_or_build_cached_kernel(t, g_k0_hat_gf16, g_k0_state_gf16, [t](uint32_t* dst) noexcept {
+        return get_or_build_cached_kernel<true>(t, g_k0_hat_gf16, g_k0_state_gf16, [t](uint32_t* dst) noexcept {
             build_locator_fwht_kernel_gf16(size_t{1u} << t, uint16_t{0u}, dst);
         });
     }
@@ -273,7 +279,7 @@ struct LocTraits<uint16_t> {
         if (blk != 1u || t == 0u || t > 15u) {
             return nullptr;
         }
-        return get_or_build_cached_kernel(t, g_ks1_hat_gf16, g_ks1_state_gf16, [t](uint32_t* dst) noexcept {
+        return get_or_build_cached_kernel<true>(t, g_ks1_hat_gf16, g_ks1_state_gf16, [t](uint32_t* dst) noexcept {
             build_locator_fwht_kernel_gf16(size_t{1u} << t, omega16(static_cast<uint16_t>(1u << t)), dst);
         });
     }

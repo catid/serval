@@ -2509,10 +2509,13 @@ void test_transposed_sparse_eval_hardening_and_parallel() {
             REQUIRE(!eval_sparse_payload_slab_gf8(t10, s10, in_poly.data(), 64u, false, out_ptrs.data(), 0u, 64u, scr10, nullptr));
             t10.scalar_tree.node_end[orig_lc] = orig_mid;
             t10.scalar_tree.node_begin[rc10] = orig_mid;
-            // (4) In-range midpoint disagreeing with cached leaf matrices (boundary 4 instead of 5)
+            // (4) In-range midpoint disagreeing with the builder midpoint (boundary 6 instead of 5).
+            //     Both resulting leaf matrices (6x5 = 30 at offset 0, 4x3 = 12 at offset 20) still fit
+            //     the 40-element pool, so only the midpoint check can reject this descriptor.
             REQUIRE(orig_mid == 5u);
-            t10.scalar_tree.node_end[orig_lc] = 4u;
-            t10.scalar_tree.node_begin[rc10] = 4u;
+            REQUIRE(t10.leaf_mat_pool_elems == 40u);
+            t10.scalar_tree.node_end[orig_lc] = 6u;
+            t10.scalar_tree.node_begin[rc10] = 6u;
             REQUIRE(!merge_sparse_payload_slab_gf8(t10, in_ptrs.data(), out_n_mem.data(), 64u, 0u, 64u, scr10, nullptr));
             REQUIRE(!eval_sparse_payload_slab_gf8(t10, s10, in_poly.data(), 64u, false, out_ptrs.data(), 0u, 64u, scr10, nullptr));
             t10.scalar_tree.node_end[orig_lc] = orig_mid;

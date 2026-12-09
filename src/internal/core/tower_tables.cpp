@@ -33,9 +33,13 @@
 #  define NOMINMAX
 # endif
 # include <windows.h>
-#elif defined(__unix__) || defined(__APPLE__)
+#elif defined(__unix__) || defined(__APPLE__) || defined(__Fuchsia__) || \
+    (defined(__has_include) && __has_include(<sched.h>) && __has_include(<time.h>))
+// POSIX-style sched_yield()/nanosleep() selected by availability (covers Fuchsia and other
+// non-__unix__ POSIX-like targets) so the final wait tier blocks instead of spinning.
 # include <sched.h>
 # include <time.h>
+# define CHEETAH_CACHE_WAIT_POSIX 1
 #endif
 
 namespace cheetah {
@@ -56,7 +60,7 @@ inline void cache_wait_cpu_relax() noexcept {
 inline void cache_wait_os_yield() noexcept {
 #if defined(_WIN32)
     (void)SwitchToThread();
-#elif defined(__unix__) || defined(__APPLE__)
+#elif defined(CHEETAH_CACHE_WAIT_POSIX)
     (void)sched_yield();
 #endif
 }
@@ -64,11 +68,11 @@ inline void cache_wait_os_yield() noexcept {
 inline void cache_wait_os_sleep() noexcept {
 #if defined(_WIN32)
     Sleep(1u);
-#elif defined(__unix__) || defined(__APPLE__)
+#elif defined(CHEETAH_CACHE_WAIT_POSIX)
     const struct timespec ts{0, 100000L};  // 100 us; EINTR simply re-checks the state
     (void)nanosleep(&ts, nullptr);
 #else
-    cache_wait_cpu_relax();  // no portable blocking primitive available on this target
+    cache_wait_cpu_relax();  // no blocking primitive detected on this target
 #endif
 }
 

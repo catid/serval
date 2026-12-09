@@ -76,15 +76,21 @@ void test_free_parallel_fn(size_t b, size_t e) noexcept {
 }
 
 // Allocator test hooks (installed only around single-threaded Workspace probes).
-uint32_t g_advise_calls = 0u;
-size_t g_advise_len = 0u;
-void* g_advise_ptr = nullptr;
+[[maybe_unused]] uint32_t g_advise_calls = 0u;
+[[maybe_unused]] size_t g_advise_len = 0u;
+[[maybe_unused]] void* g_advise_ptr = nullptr;
 [[maybe_unused]] void record_advise_hook(void* ptr, size_t len) noexcept {
     ++g_advise_calls;
     g_advise_len = len;
     g_advise_ptr = ptr;
 }
+[[maybe_unused]] uint32_t g_attempt_count = 0u;
+[[maybe_unused]] size_t g_attempt_align[8]{};
 [[maybe_unused]] bool fail_huge_align_hook(size_t /*bytes*/, size_t alignment) noexcept {
+    if (g_attempt_count < 8u) {
+        g_attempt_align[g_attempt_count] = alignment;
+    }
+    ++g_attempt_count;
     return alignment >= (size_t{2u} << 20u);
 }
 [[maybe_unused]] bool fail_all_hook(size_t /*bytes*/, size_t /*alignment*/) noexcept {
@@ -876,8 +882,16 @@ void test_fwht_and_locators() {
                                    : (sel == 2u) ? 65536u : rng.next_u32();
                 m_s[i] = m_v[i] = m_z[i] = val;
             }
+            uint64_t raw_sum = 0u;
+            for (size_t i = 0u; i < n; ++i) raw_sum += m_s[i];
+            std::vector<uint32_t> m_d = m_s;
             run_scalar(m_s.data());
             for (size_t i = 0u; i < n; ++i) REQUIRE(m_s[i] < M);
+            // Independent check: FWHT bin 0 is the sum of all inputs (mod M).
+            REQUIRE(m_s[0] == static_cast<uint32_t>(raw_sum % M));
+            // Runtime dispatcher agrees with scalar on mixed inputs (also on scalar-only targets).
+            if (modsel == 0) fwht_mod255(m_d.data(), n); else fwht_mod65535(m_d.data(), n);
+            REQUIRE(m_d == m_s);
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
             if (host_has_avx2) {
                 if (modsel == 0) fwht_mod255_avx2(m_v.data(), n); else fwht_mod65535_avx2(m_v.data(), n);
@@ -1304,6 +1318,7 @@ void test_dispatch_workspace_and_thread_pool() {
         static_assert(kCanAllocUninit<uint64_t>);
         static_assert(!kCanAllocUninit<NonTrivialDefault>);
         static_assert(!kCanAllocUninit<NonZeroInitPod>);
+        static_assert(!kCanAllocUninit<const uint32_t>);  // cannot default-initialize const scalars
         init_ws.reset();
         TrivialPod* raw_arr = init_ws.alloc_uninit<TrivialPod>(8u);
         REQUIRE(raw_arr != nullptr);
@@ -1366,6 +1381,7 @@ void test_dispatch_workspace_and_thread_pool() {
         REQUIRE(ens_ws.ensure(0u));
         REQUIRE(ens_ws.used() == 0u && ens_ws.data() == base0 && ens_ws.capacity() == cap0 &&
                 ens_ws.heap_allocations() == allocs0);
+        REQUIRE(ens_ws.mark().generation != dirty_mark0.generation);
         REQUIRE(ens_ws.alloc_bytes(64u) != nullptr);
         ens_ws.rewind(dirty_mark0);
         REQUIRE(ens_ws.used() == 64u);
@@ -1390,6 +1406,7 @@ void test_dispatch_workspace_and_thread_pool() {
         REQUIRE(!ens_ws.ensure(std::numeric_limits<size_t>::max()));
         REQUIRE(ens_ws.data() == base1 && ens_ws.capacity() == cap1 &&
                 ens_ws.heap_allocations() == allocs1 && ens_ws.used() == 0u);
+        REQUIRE(ens_ws.mark().generation != dirty_mark1.generation);
         REQUIRE(ens_ws.alloc_bytes(64u) != nullptr);
         ens_ws.rewind(dirty_mark1);
         REQUIRE(ens_ws.used() == 64u);
@@ -1408,6 +1425,7 @@ void test_dispatch_workspace_and_thread_pool() {
         REQUIRE(!ext_ens.ensure(2048u));
         REQUIRE(ext_ens.data() == ext_base && ext_ens.capacity() == ext_cap &&
                 ext_ens.heap_allocations() == 0u && ext_ens.used() == 0u);
+        REQUIRE(ext_ens.mark().generation != ext_mark.generation);
         REQUIRE(ext_ens.alloc_bytes(64u) != nullptr);
         ext_ens.rewind(ext_mark);
         REQUIRE(ext_ens.used() == 64u);
@@ -1415,6 +1433,7 @@ void test_dispatch_workspace_and_thread_pool() {
 
     // Best-effort Linux 2 MiB THP alignment & whole-2-MiB prefix advice (observed via test hooks),
     // forced preferred-alignment fallback, and forced OOM on a valid dirty-arena growth request.
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
     {
         constexpr size_t kHugePage = size_t{2u} << 20u;
         using cheetah::detail::AlignedAllocTestHooks;
@@ -1446,13 +1465,22 @@ void test_dispatch_workspace_and_thread_pool() {
             }
 
             // Force the preferred 2 MiB-aligned attempt to fail: 64B fallback, no advice.
+            // The attempted alignment sequence must be exactly [2 MiB, 64 B] for eligible sizes
+            // and [64 B] below 2 MiB.
             g_advise_calls = 0u;
+            g_attempt_count = 0u;
             set_aligned_alloc_test_hooks(AlignedAllocTestHooks{&fail_huge_align_hook, &record_advise_hook});
             void* fb = aligned_alloc_bytes(req, kWorkspaceAlignment);
             set_aligned_alloc_test_hooks(AlignedAllocTestHooks{});
             REQUIRE(fb != nullptr);
             REQUIRE((reinterpret_cast<uintptr_t>(fb) % kWorkspaceAlignment) == 0u);
             REQUIRE(g_advise_calls == 0u);
+            if (req < kHugePage) {
+                REQUIRE(g_attempt_count == 1u && g_attempt_align[0] == kWorkspaceAlignment);
+            } else {
+                REQUIRE(g_attempt_count == 2u);
+                REQUIRE(g_attempt_align[0] == kHugePage && g_attempt_align[1] == kWorkspaceAlignment);
+            }
             static_cast<uint8_t*>(fb)[req - 1u] = 0x11u;
             aligned_free_bytes(fb);
 #endif
@@ -1480,6 +1508,7 @@ void test_dispatch_workspace_and_thread_pool() {
         REQUIRE(oom_ws.ensure(65536u));
         REQUIRE(oom_ws.capacity() >= 65536u && oom_ws.heap_allocations() == oom_allocs + 1u);
     }
+#endif
 
     // Library version constants, CMake metadata drift check, & optional C ABI header parity
     static_assert(kVersionMajor == 0u && kVersionMinor == 1u && kVersionPatch == 0u);

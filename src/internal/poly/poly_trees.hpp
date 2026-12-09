@@ -169,8 +169,9 @@ struct SubproductTree {
 // or one-shot `eval_multipoint_gf*` with arbitrary `poly_len` (including long-polynomial
 // remainder scratch and optional tree construction).
 // Precondition: the tree is a balanced midpoint tree produced by `build_subproduct_tree_*`
-// (custom skewed shapes may need more scratch). Returns only the tree-build bound when the
-// dimensions guarantee direct evaluation (num_roots <= 16 or poly_len <= 16).
+// (custom skewed shapes may need more scratch). Returns 0 when the dimensions guarantee
+// zero-workspace direct evaluation (num_roots <= 16 or poly_len <= 16); callers that build a tree
+// explicitly size it separately with `subproduct_tree_workspace_bytes()`.
 [[nodiscard]] size_t multipoint_eval_workspace_bytes(Tier tier,
                                                      uint32_t num_roots,
                                                      size_t poly_len) noexcept;
@@ -205,8 +206,10 @@ bool build_subproduct_tree_coords_gf32(const uint32_t* coords,
                                        Workspace& ws) noexcept;
 
 // O(k log^2 k) multipoint evaluation of `poly[0..poly_len-1]` at all `tree.num_roots` points
-// (for effective poly_len = O(k); longer inputs add an O(L log n)-per-block-pair remainder whose
-// above-FFT-limit products visit O((L / fft_limit)^2) block pairs).
+// when the effective input length L (poly_len capped at |GF(2^b)|, trailing zeros trimmed) is
+// O(k). Longer inputs first reduce modulo the degree-k root polynomial; products whose transform
+// exceeds the field FFT limit F (256 / 65536 / 2^24 for GF8 / GF16 / GF32) are block-split into
+// size-F convolutions visiting up to O((L / F)^2) block pairs, each costing O(F log F).
 // `out_vals` may alias or overlap `poly` (any offset). It must not overlap the tree's backing
 // `poly_pool` / node metadata. Exact aliasing or shifted overlap with `tree.roots` is supported on
 // every path (the general path stages outputs in `ws` when shifted overlap is detected).
@@ -370,7 +373,8 @@ struct SparsePayloadTree {
     }
     // Bounds-checked (count - 1) x count leaf matrix for node `u` (nullptr if outside leaf_mat_pool).
     [[nodiscard]] const T* checked_leaf_mat(uint32_t u, uint32_t count) const noexcept {
-        if (leaf_mat_pool == nullptr || leaf_mat_offset == nullptr || count < 2u) {
+        if (leaf_mat_pool == nullptr || leaf_mat_offset == nullptr || u >= scalar_tree.num_nodes ||
+            count < 2u || count > kMaxLeaf) {
             return nullptr;
         }
         const size_t need = static_cast<size_t>(count) * static_cast<size_t>(count - 1u);

@@ -34,9 +34,10 @@ namespace cheetah {
 
 namespace {
 
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
 using AllocFailHook = bool (*)(size_t, size_t) noexcept;
 using AdviseHook = void (*)(void*, size_t) noexcept;
-// Constant-initialized (zero .init_array); relaxed loads cost one plain load on the cold path.
+// Constant-initialized (zero .init_array); test builds only.
 std::atomic<AllocFailHook> g_alloc_fail_hook{nullptr};
 std::atomic<AdviseHook> g_advise_hook{nullptr};
 
@@ -44,6 +45,11 @@ std::atomic<AdviseHook> g_advise_hook{nullptr};
     const AllocFailHook fail = g_alloc_fail_hook.load(std::memory_order_relaxed);
     return fail != nullptr && fail(bytes, alignment);
 }
+#else
+[[nodiscard]] constexpr bool hook_forces_failure(size_t, size_t) noexcept {
+    return false;
+}
+#endif
 
 #if !defined(_WIN32)
 [[nodiscard]] void* try_posix_memalign(size_t alignment, size_t bytes) noexcept {
@@ -58,8 +64,23 @@ std::atomic<AdviseHook> g_advise_hook{nullptr};
 }
 #endif
 
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+// Single call boundary for THP advice: the observer (test builds) and madvise() always receive
+// identical arguments.
+void advise_hugepage(void* ptr, size_t len) noexcept {
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+    const AdviseHook advise = g_advise_hook.load(std::memory_order_relaxed);
+    if (advise != nullptr) {
+        advise(ptr, len);
+    }
+#endif
+    (void)madvise(ptr, len, MADV_HUGEPAGE);
+}
+#endif
+
 }  // namespace
 
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
 namespace detail {
 
 void set_aligned_alloc_test_hooks(const AlignedAllocTestHooks& hooks) noexcept {
@@ -68,6 +89,7 @@ void set_aligned_alloc_test_hooks(const AlignedAllocTestHooks& hooks) noexcept {
 }
 
 }  // namespace detail
+#endif
 
 void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
     if (bytes == 0u) {
@@ -109,11 +131,7 @@ void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
         // so Linux page-rounding of madvise() never spills into adjacent VM pages.
         const size_t huge_prefix = rounded & ~(kHugePageBytes - 1u);
         if (huge_prefix >= kHugePageBytes) {
-            const AdviseHook advise = g_advise_hook.load(std::memory_order_relaxed);
-            if (advise != nullptr) {
-                advise(ptr, huge_prefix);
-            }
-            (void)madvise(ptr, huge_prefix, MADV_HUGEPAGE);
+            advise_hugepage(ptr, huge_prefix);
         }
     }
     return ptr;

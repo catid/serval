@@ -1046,7 +1046,10 @@ bool poly_mul_monomial_t(const T* a,
         return true;
     }
 
-    // Block-split O(n log n) convolution whenever the full transform exceeds `fft_limit`
+    // Block-split convolution whenever the full transform exceeds `fft_limit` (F): with block
+    // size B = F/2, visits P <= ceil(eff_a/B) * ceil(eff_b/B) contributing block pairs (pairs whose
+    // output starts at or beyond out_len are skipped), each costing two size-F LCH-FFTs plus
+    // O(F log F) basis conversions -> O(P * F log F) total (O(n log n) only when P = O(n / F)).
     // (e.g., valid GF32 n = 2^24 products needing size 2^25, or GF8 deg >= 256).
     if (fft_size == 0u || fft_size > fft_limit) {
         std::memset(out, 0, out_len * sizeof(T));
@@ -1160,7 +1163,8 @@ bool poly_mul_monomial_t(const T* a,
     return true;
 }
 
-// Block-split O(n log n) middle product in monomial basis:
+// Block-split middle product in monomial basis (cost O(P * F log F) for the P block pairs whose
+// product range overlaps the requested window, F = fft_limit):
 //   out[k] = (h * b)[win_lo + k]  for k in [0, out_len)
 // using size-`fft_limit` LCH-FFT convolutions (`B = fft_limit / 2`) whenever the full
 // convolution size exceeds `fft_limit`.
@@ -2239,7 +2243,8 @@ bool bostan_ls_eval_rec(uint32_t u,
             h_r[i] = acc;
         }
     } else if (s_mul == 0u || s_mul > fft_limit) {
-        // Block-split O(n log n) middle products when s_mul > fft_limit (e.g., GF32 n = 2^24).
+        // Block-split middle products when s_mul > fft_limit (e.g., GF32 n = 2^24): with B = F/2,
+        // visits at most ceil(d/B) * ceil((d_child+1)/B) size-F block pairs overlapping the window.
         Workspace::Scope blk_scope(ws);
         const size_t p_max = (p_l > p_r) ? p_l : p_r;
         T* a_mon = ws.alloc<T>(p_max);
@@ -4672,11 +4677,12 @@ size_t multipoint_eval_workspace_bytes(Tier tier, uint32_t num_roots, size_t pol
     const size_t eff_len = (static_cast<uint64_t>(poly_len) > field_card)
                                ? static_cast<size_t>(field_card)
                                : poly_len;
-    size_t need = subproduct_tree_workspace_bytes(tier, num_roots);
-    // Both entry points evaluate directly (zero eval scratch) when n <= 16 or poly_len <= 16.
+    // Both entry points evaluate directly with zero workspace when n <= 16 or poly_len <= 16
+    // (callers that build a tree explicitly size it with subproduct_tree_workspace_bytes()).
     if (num_roots <= 16u || eff_len <= 16u) {
-        return need;
+        return 0u;
     }
+    size_t need = subproduct_tree_workspace_bytes(tier, num_roots);
     // Optional output staging buffer (shifted overlap of out_vals with tree.roots).
     need = sat_add(need, sat_add(sat_mul(static_cast<size_t>(num_roots), elem_bytes), kWorkspaceAlignment));
     if (tier == Tier::Tier16 && num_roots >= 4096u) {

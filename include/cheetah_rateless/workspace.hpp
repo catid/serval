@@ -21,11 +21,14 @@ namespace cheetah {
 [[nodiscard]] void* aligned_alloc_bytes(size_t bytes, size_t alignment = kWorkspaceAlignment) noexcept;
 void aligned_free_bytes(void* ptr) noexcept;
 
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
 namespace detail {
 
-// Test-only allocator instrumentation (defaults: none). Install/remove only while no other
-// thread is allocating. `fail(bytes, alignment)` returning true forces that underlying aligned
-// allocation attempt to fail; `advise(ptr, len)` observes every Linux MADV_HUGEPAGE request.
+// Test-build-only allocator instrumentation (compiled in only when the library itself is built
+// with CHEETAH_RATELESS_ENABLE_TEST_HOOKS=1, i.e. with tests enabled; production allocations stay
+// direct). Install/remove only while no other thread is allocating. `fail(bytes, alignment)`
+// observes every underlying aligned allocation attempt and returning true forces it to fail;
+// `advise(ptr, len)` observes the exact arguments of every Linux MADV_HUGEPAGE request.
 struct AlignedAllocTestHooks {
     bool (*fail)(size_t bytes, size_t alignment) noexcept = nullptr;
     void (*advise)(void* ptr, size_t len) noexcept = nullptr;
@@ -33,6 +36,7 @@ struct AlignedAllocTestHooks {
 void set_aligned_alloc_test_hooks(const AlignedAllocTestHooks& hooks) noexcept;
 
 }  // namespace detail
+#endif
 
 // ============================================================================
 // Reusable 64-Byte Aligned Bump-Arena Workspace
@@ -165,7 +169,8 @@ public:
     // default-initializing placement new). Caller must initialize elements before reading.
     // Constrained (not static_assert) so `requires` expressions can detect rejected types.
     template <typename T>
-        requires(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T>)
+        requires(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T> &&
+                 requires(void* raw, size_t n) { ::new (raw) T[n]; })
     [[nodiscard]] T* alloc_uninit(size_t count,
                                   size_t alignment = (alignof(T) > kWorkspaceAlignment ? alignof(T) : kWorkspaceAlignment)) noexcept {
         if (count == 0u || (alignment != 0u && (alignment & (alignment - 1u)) != 0u)) {
