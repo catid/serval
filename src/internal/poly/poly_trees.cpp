@@ -66,6 +66,7 @@ template <>
 struct FieldTraits<uint8_t> {
     static constexpr uint32_t kMaxDim = 8u;
     static constexpr uint32_t kMaxFftSize = 256u;
+    static constexpr uint64_t kMaxCoord = 256u;
 
     static inline uint8_t mul(uint8_t a, uint8_t b) noexcept { return gf8_mul(a, b); }
     static inline uint8_t sqr(uint8_t a) noexcept { return gf8_square(a); }
@@ -78,6 +79,7 @@ template <>
 struct FieldTraits<uint16_t> {
     static constexpr uint32_t kMaxDim = 16u;
     static constexpr uint32_t kMaxFftSize = 65536u;
+    static constexpr uint64_t kMaxCoord = 65536u;
 
     static inline uint16_t mul(uint16_t a, uint16_t b) noexcept { return gf16_mul_log(a, b); }
     static inline uint16_t sqr(uint16_t a) noexcept { return gf16_square(a); }
@@ -90,56 +92,547 @@ template <>
 struct FieldTraits<uint32_t> {
     static constexpr uint32_t kMaxDim = 24u;
     static constexpr uint32_t kMaxFftSize = uint32_t{1u} << 24u;
+    static constexpr uint64_t kMaxCoord = kMaxCoordCount;  // Full 2^32 GF(2^32) horizon!
 
-    static inline uint32_t mul(uint32_t a, uint32_t b) noexcept { return gf32_mul(a, b); }
+    static inline uint32_t mul(uint32_t a, uint32_t b) noexcept { return gf32_mul_log(a, b); }
     static inline uint32_t sqr(uint32_t a) noexcept { return gf32_square(a); }
-    static inline uint32_t inv(uint32_t a) noexcept { return gf32_inv(a); }
+    static inline uint32_t inv(uint32_t a) noexcept { return gf32_inv_log(a); }
     static inline uint32_t eval_s(uint32_t j, uint32_t x) noexcept { return eval_s_gf32(j, x); }
     static inline uint32_t omega(uint32_t idx) noexcept { return omega32(idx); }
 };
 
 // ============================================================================
-// 1. Scalar LCH-FFT / IFFT, Formal Derivative, Single-Point Eval & Basis Switch
+// 1. Scalar LCH-FFT / IFFT (Subfield-Collapsed & Hoisted-Twiddle),
+//    Formal Derivative, Single-Point Eval & Basis Switch
 // ============================================================================
 
-template <typename T>
-void lch_fft_scalar_t(T* buf, uint32_t size, T shift) noexcept {
-    if (!buf || size <= 1u || !is_pow2(size) || size > FieldTraits<T>::kMaxFftSize) {
+inline uint32_t scale_gf32_by_gf8_log(uint32_t v, uint32_t l8) noexcept {
+    const uint8_t b0 = static_cast<uint8_t>(v & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    const uint8_t b2 = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    const uint8_t b3 = static_cast<uint8_t>(v >> 24u);
+    const uint8_t r0 = (b0 == 0u) ? uint8_t{0u} : kGf8Tables.exp_table[l8 + kGf8Tables.log_table[b0]];
+    const uint8_t r1 = (b1 == 0u) ? uint8_t{0u} : kGf8Tables.exp_table[l8 + kGf8Tables.log_table[b1]];
+    const uint8_t r2 = (b2 == 0u) ? uint8_t{0u} : kGf8Tables.exp_table[l8 + kGf8Tables.log_table[b2]];
+    const uint8_t r3 = (b3 == 0u) ? uint8_t{0u} : kGf8Tables.exp_table[l8 + kGf8Tables.log_table[b3]];
+    return gf32_pack4(r0, r1, r2, r3);
+}
+
+inline uint16_t scale_gf16_by_gf8_log(uint16_t v, uint32_t l8) noexcept {
+    const uint8_t b0 = static_cast<uint8_t>(v & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>(v >> 8u);
+    const uint8_t r0 = (b0 == 0u) ? uint8_t{0u} : kGf8Tables.exp_table[l8 + kGf8Tables.log_table[b0]];
+    const uint8_t r1 = (b1 == 0u) ? uint8_t{0u} : kGf8Tables.exp_table[l8 + kGf8Tables.log_table[b1]];
+    return gf16_pack(r0, r1);
+}
+
+void lch_fft_scalar_gf8_impl(uint8_t* buf, uint32_t size, uint8_t shift) noexcept {
+    if (!buf || size <= 1u || !is_pow2(size) || size > 256u) {
         return;
     }
     const uint32_t q = floor_log2(size);
-    if (q == 0u || q > FieldTraits<T>::kMaxDim) {
-        return;
-    }
     for (uint32_t rem = q; rem > 0u; --rem) {
         const uint32_t st = rem - 1u;
         const uint32_t half = uint32_t{1u} << st;
         const uint32_t step = half << 1u;
         const uint32_t num_g = size >> (st + 1u);
-        T tw = FieldTraits<T>::eval_s(st, shift);
+        uint8_t tw = eval_s_gf8(st, shift);
         for (uint32_t g = 0u; g < num_g; ++g) {
             if (g > 0u) {
-                tw = static_cast<T>(tw ^ static_cast<T>(
+                tw = static_cast<uint8_t>(tw ^ static_cast<uint8_t>(
                     lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)))));
             }
-            T* px = buf + static_cast<size_t>(g) * step;
-            T* py = px + half;
+            uint8_t* px = buf + static_cast<size_t>(g) * step;
+            uint8_t* py = px + half;
             if (tw == 0u) {
                 for (uint32_t i = 0u; i < half; ++i) {
-                    py[i] = static_cast<T>(py[i] ^ px[i]);
+                    py[i] = static_cast<uint8_t>(py[i] ^ px[i]);
                 }
             } else if (tw == 1u) {
                 for (uint32_t i = 0u; i < half; ++i) {
-                    const T ox = px[i];
-                    px[i] = static_cast<T>(ox ^ py[i]);
+                    const uint8_t ox = px[i];
+                    px[i] = static_cast<uint8_t>(ox ^ py[i]);
                     py[i] = ox;
                 }
             } else {
+                const uint32_t l8 = kGf8Tables.log_table[tw];
                 for (uint32_t i = 0u; i < half; ++i) {
-                    const T yv = py[i];
-                    const T nx = static_cast<T>(px[i] ^ FieldTraits<T>::mul(yv, tw));
+                    const uint8_t yv = py[i];
+                    const uint8_t prod = (yv == 0u) ? uint8_t{0u} : kGf8Tables.exp_table[l8 + kGf8Tables.log_table[yv]];
+                    const uint8_t nx = static_cast<uint8_t>(px[i] ^ prod);
                     px[i] = nx;
-                    py[i] = static_cast<T>(nx ^ yv);
+                    py[i] = static_cast<uint8_t>(nx ^ yv);
+                }
+            }
+        }
+    }
+}
+
+void lch_ifft_scalar_gf8_impl(uint8_t* buf, uint32_t size, uint8_t shift) noexcept {
+    if (!buf || size <= 1u || !is_pow2(size) || size > 256u) {
+        return;
+    }
+    const uint32_t q = floor_log2(size);
+    for (uint32_t st = 0u; st < q; ++st) {
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        const uint32_t num_g = size >> (st + 1u);
+        uint8_t tw = eval_s_gf8(st, shift);
+        for (uint32_t g = 0u; g < num_g; ++g) {
+            if (g > 0u) {
+                tw = static_cast<uint8_t>(tw ^ static_cast<uint8_t>(
+                    lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)))));
+            }
+            uint8_t* px = buf + static_cast<size_t>(g) * step;
+            uint8_t* py = px + half;
+            if (tw == 0u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    py[i] = static_cast<uint8_t>(py[i] ^ px[i]);
+                }
+            } else if (tw == 1u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint8_t ox = px[i];
+                    const uint8_t oy = py[i];
+                    px[i] = oy;
+                    py[i] = static_cast<uint8_t>(ox ^ oy);
+                }
+            } else {
+                const uint32_t l8 = kGf8Tables.log_table[tw];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint8_t ny = static_cast<uint8_t>(px[i] ^ py[i]);
+                    py[i] = ny;
+                    const uint8_t prod = (ny == 0u) ? uint8_t{0u} : kGf8Tables.exp_table[l8 + kGf8Tables.log_table[ny]];
+                    px[i] = static_cast<uint8_t>(px[i] ^ prod);
+                }
+            }
+        }
+    }
+}
+
+void lch_fft_scalar_gf16_impl(uint16_t* buf, uint32_t size, uint16_t shift) noexcept {
+    if (!buf || size <= 1u || !is_pow2(size) || size > 65536u) {
+        return;
+    }
+    const uint32_t q = floor_log2(size);
+    const auto& tbl = gf16_log_exp_tables();
+    for (uint32_t rem = q; rem > 0u; --rem) {
+        const uint32_t st = rem - 1u;
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        const uint32_t num_g = size >> (st + 1u);
+        uint16_t tw = eval_s_gf16(st, shift);
+        for (uint32_t g = 0u; g < num_g; ++g) {
+            if (g > 0u) {
+                tw = static_cast<uint16_t>(tw ^ static_cast<uint16_t>(
+                    lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)))));
+            }
+            uint16_t* px = buf + static_cast<size_t>(g) * step;
+            uint16_t* py = px + half;
+            if (tw == 0u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    py[i] = static_cast<uint16_t>(py[i] ^ px[i]);
+                }
+            } else if (tw == 1u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint16_t ox = px[i];
+                    px[i] = static_cast<uint16_t>(ox ^ py[i]);
+                    py[i] = ox;
+                }
+            } else if ((tw >> 8u) == 0u) {
+                const uint32_t l8 = kGf8Tables.log_table[static_cast<uint8_t>(tw)];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint16_t yv = py[i];
+                    const uint16_t nx = static_cast<uint16_t>(px[i] ^ scale_gf16_by_gf8_log(yv, l8));
+                    px[i] = nx;
+                    py[i] = static_cast<uint16_t>(nx ^ yv);
+                }
+            } else {
+                const uint32_t l16 = tbl.log_table[tw];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint16_t yv = py[i];
+                    const uint16_t prod = (yv == 0u) ? uint16_t{0u} : tbl.exp_table[l16 + tbl.log_table[yv]];
+                    const uint16_t nx = static_cast<uint16_t>(px[i] ^ prod);
+                    px[i] = nx;
+                    py[i] = static_cast<uint16_t>(nx ^ yv);
+                }
+            }
+        }
+    }
+}
+
+void lch_ifft_scalar_gf16_impl(uint16_t* buf, uint32_t size, uint16_t shift) noexcept {
+    if (!buf || size <= 1u || !is_pow2(size) || size > 65536u) {
+        return;
+    }
+    const uint32_t q = floor_log2(size);
+    const auto& tbl = gf16_log_exp_tables();
+    for (uint32_t st = 0u; st < q; ++st) {
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        const uint32_t num_g = size >> (st + 1u);
+        uint16_t tw = eval_s_gf16(st, shift);
+        for (uint32_t g = 0u; g < num_g; ++g) {
+            if (g > 0u) {
+                tw = static_cast<uint16_t>(tw ^ static_cast<uint16_t>(
+                    lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)))));
+            }
+            uint16_t* px = buf + static_cast<size_t>(g) * step;
+            uint16_t* py = px + half;
+            if (tw == 0u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    py[i] = static_cast<uint16_t>(py[i] ^ px[i]);
+                }
+            } else if (tw == 1u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint16_t ox = px[i];
+                    const uint16_t oy = py[i];
+                    px[i] = oy;
+                    py[i] = static_cast<uint16_t>(ox ^ oy);
+                }
+            } else if ((tw >> 8u) == 0u) {
+                const uint32_t l8 = kGf8Tables.log_table[static_cast<uint8_t>(tw)];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint16_t ny = static_cast<uint16_t>(px[i] ^ py[i]);
+                    py[i] = ny;
+                    px[i] = static_cast<uint16_t>(px[i] ^ scale_gf16_by_gf8_log(ny, l8));
+                }
+            } else {
+                const uint32_t l16 = tbl.log_table[tw];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint16_t ny = static_cast<uint16_t>(px[i] ^ py[i]);
+                    py[i] = ny;
+                    const uint16_t prod = (ny == 0u) ? uint16_t{0u} : tbl.exp_table[l16 + tbl.log_table[ny]];
+                    px[i] = static_cast<uint16_t>(px[i] ^ prod);
+                }
+            }
+        }
+    }
+}
+
+void lch_fft_scalar_gf32_impl(uint32_t* buf, uint32_t size, uint32_t shift, bool in_gf16) noexcept {
+    if (!buf || size <= 1u || !is_pow2(size) || size > FieldTraits<uint32_t>::kMaxFftSize) {
+        return;
+    }
+    const uint32_t q = floor_log2(size);
+    if (q == 0u || q > FieldTraits<uint32_t>::kMaxDim) {
+        return;
+    }
+    const auto& tbl = gf16_log_exp_tables();
+    const uint32_t log_beta = tbl.log_table[kTower32Beta];
+
+    for (uint32_t rem = q; rem > 0u; --rem) {
+        const uint32_t st = rem - 1u;
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        const uint32_t num_g = size >> (st + 1u);
+        uint32_t tw = eval_s_gf32(st, shift);
+
+        if (in_gf16) {
+            const Tier st_tier = stage_tier_for_shift(st, shift, q);
+            if (st_tier != Tier::Tier32) {
+                // Every element in `buf` has hi16 == 0 and every twiddle fits in GF(2^16)!
+                for (uint32_t g = 0u; g < num_g; ++g) {
+                    if (g > 0u) {
+                        tw ^= lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)));
+                    }
+                    uint32_t* px = buf + static_cast<size_t>(g) * step;
+                    uint32_t* py = px + half;
+                    if (tw == 0u) {
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            py[i] ^= px[i];
+                        }
+                    } else if (tw == 1u) {
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            const uint32_t ox = px[i];
+                            px[i] = ox ^ py[i];
+                            py[i] = ox;
+                        }
+                    } else if ((tw >> 8u) == 0u) {
+                        const uint32_t l8 = kGf8Tables.log_table[static_cast<uint8_t>(tw)];
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            const uint32_t yv = py[i];
+                            const uint32_t nx = px[i] ^ static_cast<uint32_t>(
+                                scale_gf16_by_gf8_log(static_cast<uint16_t>(yv), l8));
+                            px[i] = nx;
+                            py[i] = nx ^ yv;
+                        }
+                    } else {
+                        const uint32_t l16 = tbl.log_table[static_cast<uint16_t>(tw)];
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            const uint32_t yv = py[i];
+                            const uint32_t prod = (yv == 0u)
+                                ? 0u
+                                : static_cast<uint32_t>(tbl.exp_table[l16 + tbl.log_table[yv]]);
+                            const uint32_t nx = px[i] ^ prod;
+                            px[i] = nx;
+                            py[i] = nx ^ yv;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Widening transition stage: inputs still have hi16 == 0, twiddles are GF(2^32).
+            // y0 * (tw0 + tw1*v) = (y0*tw0) + (y0*tw1)*v (at most 1 log + 2 exp lookups!).
+            for (uint32_t g = 0u; g < num_g; ++g) {
+                if (g > 0u) {
+                    tw ^= lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)));
+                }
+                uint32_t* px = buf + static_cast<size_t>(g) * step;
+                uint32_t* py = px + half;
+                if (tw == 0u) {
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        py[i] ^= px[i];
+                    }
+                } else if (tw == 1u) {
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        const uint32_t ox = px[i];
+                        px[i] = ox ^ py[i];
+                        py[i] = ox;
+                    }
+                } else if ((tw >> 8u) == 0u) {
+                    const uint32_t l8 = kGf8Tables.log_table[static_cast<uint8_t>(tw)];
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        const uint32_t yv = py[i];
+                        const uint32_t nx = px[i] ^ static_cast<uint32_t>(
+                            scale_gf16_by_gf8_log(static_cast<uint16_t>(yv), l8));
+                        px[i] = nx;
+                        py[i] = nx ^ yv;
+                    }
+                } else if ((tw >> 16u) == 0u) {
+                    const uint32_t l16 = tbl.log_table[static_cast<uint16_t>(tw)];
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        const uint32_t yv = py[i];
+                        const uint32_t prod = (yv == 0u)
+                            ? 0u
+                            : static_cast<uint32_t>(tbl.exp_table[l16 + tbl.log_table[yv]]);
+                        const uint32_t nx = px[i] ^ prod;
+                        px[i] = nx;
+                        py[i] = nx ^ yv;
+                    }
+                } else {
+                    const uint16_t tw0 = gf32_lo16(tw);
+                    const uint16_t tw1 = gf32_hi16(tw);
+                    const uint32_t l_tw1 = tbl.log_table[tw1];
+                    if (tw0 == 0u) {
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            const uint32_t yv = py[i];
+                            const uint32_t prod = (yv == 0u)
+                                ? 0u
+                                : (static_cast<uint32_t>(tbl.exp_table[l_tw1 + tbl.log_table[yv]]) << 16u);
+                            const uint32_t nx = px[i] ^ prod;
+                            px[i] = nx;
+                            py[i] = nx ^ yv;
+                        }
+                    } else {
+                        const uint32_t l_tw0 = tbl.log_table[tw0];
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            const uint32_t yv = py[i];
+                            uint32_t prod = 0u;
+                            if (yv != 0u) {
+                                const uint32_t ly = tbl.log_table[yv];
+                                prod = gf32_pack(tbl.exp_table[l_tw0 + ly], tbl.exp_table[l_tw1 + ly]);
+                            }
+                            const uint32_t nx = px[i] ^ prod;
+                            px[i] = nx;
+                            py[i] = nx ^ yv;
+                        }
+                    }
+                }
+            }
+            in_gf16 = false;
+            continue;
+        }
+
+        // Full GF(2^32) data with per-group hoisted subfield/Karatsuba specialization.
+        for (uint32_t g = 0u; g < num_g; ++g) {
+            if (g > 0u) {
+                tw ^= lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)));
+            }
+            uint32_t* px = buf + static_cast<size_t>(g) * step;
+            uint32_t* py = px + half;
+            if (tw == 0u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    py[i] ^= px[i];
+                }
+            } else if (tw == 1u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint32_t ox = px[i];
+                    px[i] = ox ^ py[i];
+                    py[i] = ox;
+                }
+            } else if ((tw >> 8u) == 0u) {
+                const uint32_t l8 = kGf8Tables.log_table[static_cast<uint8_t>(tw)];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint32_t yv = py[i];
+                    const uint32_t nx = px[i] ^ scale_gf32_by_gf8_log(yv, l8);
+                    px[i] = nx;
+                    py[i] = nx ^ yv;
+                }
+            } else if ((tw >> 16u) == 0u) {
+                const uint32_t l16 = tbl.log_table[static_cast<uint16_t>(tw)];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint32_t yv = py[i];
+                    const uint16_t y0 = gf32_lo16(yv);
+                    const uint16_t y1 = gf32_hi16(yv);
+                    const uint16_t r0 = (y0 == 0u) ? uint16_t{0u} : tbl.exp_table[l16 + tbl.log_table[y0]];
+                    const uint16_t r1 = (y1 == 0u) ? uint16_t{0u} : tbl.exp_table[l16 + tbl.log_table[y1]];
+                    const uint32_t nx = px[i] ^ gf32_pack(r0, r1);
+                    px[i] = nx;
+                    py[i] = nx ^ yv;
+                }
+            } else {
+                const uint16_t tw0 = gf32_lo16(tw);
+                const uint16_t tw1 = gf32_hi16(tw);
+                const uint16_t tws = static_cast<uint16_t>(tw0 ^ tw1);
+                uint32_t l_tw1_beta = static_cast<uint32_t>(tbl.log_table[tw1]) + log_beta;
+                if (l_tw1_beta >= kMod65535) {
+                    l_tw1_beta -= kMod65535;
+                }
+                if (tw0 == 0u) {
+                    const uint32_t l_tws = tbl.log_table[tw1];
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        const uint32_t yv = py[i];
+                        const uint16_t y0 = gf32_lo16(yv);
+                        const uint16_t y1 = gf32_hi16(yv);
+                        const uint16_t ys = static_cast<uint16_t>(y0 ^ y1);
+                        const uint16_t q_val = (y1 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw1_beta + tbl.log_table[y1]];
+                        const uint16_t r_val = (ys == 0u) ? uint16_t{0u} : tbl.exp_table[l_tws + tbl.log_table[ys]];
+                        const uint32_t nx = px[i] ^ gf32_pack(q_val, r_val);
+                        px[i] = nx;
+                        py[i] = nx ^ yv;
+                    }
+                } else if (tws == 0u) {
+                    const uint32_t l_tw0 = tbl.log_table[tw0];
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        const uint32_t yv = py[i];
+                        const uint16_t y0 = gf32_lo16(yv);
+                        const uint16_t y1 = gf32_hi16(yv);
+                        const uint16_t p_val = (y0 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw0 + tbl.log_table[y0]];
+                        const uint16_t q_val = (y1 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw1_beta + tbl.log_table[y1]];
+                        const uint32_t nx = px[i] ^ gf32_pack(static_cast<uint16_t>(p_val ^ q_val), p_val);
+                        px[i] = nx;
+                        py[i] = nx ^ yv;
+                    }
+                } else {
+                    const uint32_t l_tw0 = tbl.log_table[tw0];
+                    const uint32_t l_tws = tbl.log_table[tws];
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        const uint32_t yv = py[i];
+                        const uint16_t y0 = gf32_lo16(yv);
+                        const uint16_t y1 = gf32_hi16(yv);
+                        const uint16_t ys = static_cast<uint16_t>(y0 ^ y1);
+                        const uint16_t p_val = (y0 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw0 + tbl.log_table[y0]];
+                        const uint16_t q_val = (y1 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw1_beta + tbl.log_table[y1]];
+                        const uint16_t r_val = (ys == 0u) ? uint16_t{0u} : tbl.exp_table[l_tws + tbl.log_table[ys]];
+                        const uint32_t nx = px[i] ^ gf32_pack(static_cast<uint16_t>(p_val ^ q_val),
+                                                              static_cast<uint16_t>(p_val ^ r_val));
+                        px[i] = nx;
+                        py[i] = nx ^ yv;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void lch_ifft_scalar_gf32_impl(uint32_t* buf, uint32_t size, uint32_t shift) noexcept {
+    if (!buf || size <= 1u || !is_pow2(size) || size > FieldTraits<uint32_t>::kMaxFftSize) {
+        return;
+    }
+    const uint32_t q = floor_log2(size);
+    if (q == 0u || q > FieldTraits<uint32_t>::kMaxDim) {
+        return;
+    }
+    const auto& tbl = gf16_log_exp_tables();
+    const uint32_t log_beta = tbl.log_table[kTower32Beta];
+
+    for (uint32_t st = 0u; st < q; ++st) {
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        const uint32_t num_g = size >> (st + 1u);
+        uint32_t tw = eval_s_gf32(st, shift);
+        for (uint32_t g = 0u; g < num_g; ++g) {
+            if (g > 0u) {
+                tw ^= lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)));
+            }
+            uint32_t* px = buf + static_cast<size_t>(g) * step;
+            uint32_t* py = px + half;
+            if (tw == 0u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    py[i] ^= px[i];
+                }
+            } else if (tw == 1u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint32_t ox = px[i];
+                    const uint32_t oy = py[i];
+                    px[i] = oy;
+                    py[i] = ox ^ oy;
+                }
+            } else if ((tw >> 8u) == 0u) {
+                const uint32_t l8 = kGf8Tables.log_table[static_cast<uint8_t>(tw)];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint32_t ny = px[i] ^ py[i];
+                    py[i] = ny;
+                    px[i] ^= scale_gf32_by_gf8_log(ny, l8);
+                }
+            } else if ((tw >> 16u) == 0u) {
+                const uint32_t l16 = tbl.log_table[static_cast<uint16_t>(tw)];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint32_t ny = px[i] ^ py[i];
+                    py[i] = ny;
+                    const uint16_t y0 = gf32_lo16(ny);
+                    const uint16_t y1 = gf32_hi16(ny);
+                    const uint16_t r0 = (y0 == 0u) ? uint16_t{0u} : tbl.exp_table[l16 + tbl.log_table[y0]];
+                    const uint16_t r1 = (y1 == 0u) ? uint16_t{0u} : tbl.exp_table[l16 + tbl.log_table[y1]];
+                    px[i] ^= gf32_pack(r0, r1);
+                }
+            } else {
+                const uint16_t tw0 = gf32_lo16(tw);
+                const uint16_t tw1 = gf32_hi16(tw);
+                const uint16_t tws = static_cast<uint16_t>(tw0 ^ tw1);
+                uint32_t l_tw1_beta = static_cast<uint32_t>(tbl.log_table[tw1]) + log_beta;
+                if (l_tw1_beta >= kMod65535) {
+                    l_tw1_beta -= kMod65535;
+                }
+                if (tw0 == 0u) {
+                    const uint32_t l_tws = tbl.log_table[tw1];
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        const uint32_t ny = px[i] ^ py[i];
+                        py[i] = ny;
+                        const uint16_t y0 = gf32_lo16(ny);
+                        const uint16_t y1 = gf32_hi16(ny);
+                        const uint16_t ys = static_cast<uint16_t>(y0 ^ y1);
+                        const uint16_t q_val = (y1 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw1_beta + tbl.log_table[y1]];
+                        const uint16_t r_val = (ys == 0u) ? uint16_t{0u} : tbl.exp_table[l_tws + tbl.log_table[ys]];
+                        px[i] ^= gf32_pack(q_val, r_val);
+                    }
+                } else if (tws == 0u) {
+                    const uint32_t l_tw0 = tbl.log_table[tw0];
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        const uint32_t ny = px[i] ^ py[i];
+                        py[i] = ny;
+                        const uint16_t y0 = gf32_lo16(ny);
+                        const uint16_t y1 = gf32_hi16(ny);
+                        const uint16_t p_val = (y0 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw0 + tbl.log_table[y0]];
+                        const uint16_t q_val = (y1 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw1_beta + tbl.log_table[y1]];
+                        px[i] ^= gf32_pack(static_cast<uint16_t>(p_val ^ q_val), p_val);
+                    }
+                } else {
+                    const uint32_t l_tw0 = tbl.log_table[tw0];
+                    const uint32_t l_tws = tbl.log_table[tws];
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        const uint32_t ny = px[i] ^ py[i];
+                        py[i] = ny;
+                        const uint16_t y0 = gf32_lo16(ny);
+                        const uint16_t y1 = gf32_hi16(ny);
+                        const uint16_t ys = static_cast<uint16_t>(y0 ^ y1);
+                        const uint16_t p_val = (y0 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw0 + tbl.log_table[y0]];
+                        const uint16_t q_val = (y1 == 0u) ? uint16_t{0u} : tbl.exp_table[l_tw1_beta + tbl.log_table[y1]];
+                        const uint16_t r_val = (ys == 0u) ? uint16_t{0u} : tbl.exp_table[l_tws + tbl.log_table[ys]];
+                        px[i] ^= gf32_pack(static_cast<uint16_t>(p_val ^ q_val),
+                                           static_cast<uint16_t>(p_val ^ r_val));
+                    }
                 }
             }
         }
@@ -147,45 +640,24 @@ void lch_fft_scalar_t(T* buf, uint32_t size, T shift) noexcept {
 }
 
 template <typename T>
+void lch_fft_scalar_t(T* buf, uint32_t size, T shift) noexcept {
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        lch_fft_scalar_gf8_impl(buf, size, shift);
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        lch_fft_scalar_gf16_impl(buf, size, shift);
+    } else {
+        lch_fft_scalar_gf32_impl(buf, size, shift, false);
+    }
+}
+
+template <typename T>
 void lch_ifft_scalar_t(T* buf, uint32_t size, T shift) noexcept {
-    if (!buf || size <= 1u || !is_pow2(size) || size > FieldTraits<T>::kMaxFftSize) {
-        return;
-    }
-    const uint32_t q = floor_log2(size);
-    if (q == 0u || q > FieldTraits<T>::kMaxDim) {
-        return;
-    }
-    for (uint32_t st = 0u; st < q; ++st) {
-        const uint32_t half = uint32_t{1u} << st;
-        const uint32_t step = half << 1u;
-        const uint32_t num_g = size >> (st + 1u);
-        T tw = FieldTraits<T>::eval_s(st, shift);
-        for (uint32_t g = 0u; g < num_g; ++g) {
-            if (g > 0u) {
-                tw = static_cast<T>(tw ^ static_cast<T>(
-                    lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)))));
-            }
-            T* px = buf + static_cast<size_t>(g) * step;
-            T* py = px + half;
-            if (tw == 0u) {
-                for (uint32_t i = 0u; i < half; ++i) {
-                    py[i] = static_cast<T>(py[i] ^ px[i]);
-                }
-            } else if (tw == 1u) {
-                for (uint32_t i = 0u; i < half; ++i) {
-                    const T ox = px[i];
-                    const T oy = py[i];
-                    px[i] = oy;
-                    py[i] = static_cast<T>(ox ^ oy);
-                }
-            } else {
-                for (uint32_t i = 0u; i < half; ++i) {
-                    const T ny = static_cast<T>(px[i] ^ py[i]);
-                    py[i] = ny;
-                    px[i] = static_cast<T>(px[i] ^ FieldTraits<T>::mul(ny, tw));
-                }
-            }
-        }
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        lch_ifft_scalar_gf8_impl(buf, size, shift);
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        lch_ifft_scalar_gf16_impl(buf, size, shift);
+    } else {
+        lch_ifft_scalar_gf32_impl(buf, size, shift);
     }
 }
 
@@ -793,7 +1265,7 @@ bool poly_rem_novel_t(const T* a,
 // 3. Binary Subproduct Tree Construction & Multipoint / Derivative Evaluation
 // ============================================================================
 
-constexpr uint32_t kDefaultTreeLeafMax = 16u;
+constexpr uint32_t kDefaultTreeLeafMax = 8u;
 
 // Build monic novel-basis poly for small leaf [lo, hi) (count <= 16) in O(count^2)
 // via monomial accumulation + pure-XOR monomial_to_novel (zero heap/FFT overhead).
@@ -987,7 +1459,7 @@ bool build_subproduct_tree_coords_impl(const uint32_t* coords,
         return false;
     }
     for (uint32_t i = 0u; i < num_roots; ++i) {
-        if (coords[i] >= FieldTraits<T>::kMaxFftSize) {
+        if (static_cast<uint64_t>(coords[i]) >= FieldTraits<T>::kMaxCoord) {
             return false;
         }
     }
@@ -1206,83 +1678,158 @@ bool eval_derivative_at_roots_t(const SubproductTree<T>& tree,
 // ============================================================================
 
 template <typename T>
+bool build_sparse_payload_tree_from_tree_t(const SubproductTree<T>& src_tree,
+                                           SparsePayloadTree<T>& out_tree,
+                                           Workspace& ws) noexcept {
+    out_tree = SparsePayloadTree<T>{};
+    if (!src_tree.valid()) {
+        return false;
+    }
+    const uint32_t num_nodes = src_tree.num_nodes;
+    if (src_tree.num_roots <= 1u) {
+        out_tree.scalar_tree = src_tree;
+        return true;
+    }
+
+    size_t total_freq_elems = 0u;
+    size_t total_leaf_mat_elems = 0u;
+    for (uint32_t u = 0u; u < num_nodes; ++u) {
+        if (src_tree.left_child[u] == SubproductTree<T>::kNoChild) {
+            const uint32_t d = src_tree.node_deg(u);
+            if (d > SparsePayloadTree<T>::kMaxLeaf) {
+                return false;
+            }
+            if (d >= 2u) {
+                const size_t mat_elems = static_cast<size_t>(d - 1u) * static_cast<size_t>(d);
+                if (mat_elems > std::numeric_limits<size_t>::max() - total_leaf_mat_elems) {
+                    return false;
+                }
+                total_leaf_mat_elems += mat_elems;
+            }
+            continue;
+        }
+        const uint32_t S = next_pow2(src_tree.node_deg(u));
+        if (S == 0u || S > FieldTraits<T>::kMaxFftSize ||
+            static_cast<size_t>(S) > (std::numeric_limits<size_t>::max() - total_freq_elems) / 2u) {
+            return false;
+        }
+        total_freq_elems += static_cast<size_t>(S) * 2u;
+    }
+
+    const Workspace::Mark start_mark = ws.mark();
+    out_tree.scalar_tree = src_tree;
+    out_tree.leaf_mat_offset = ws.alloc<size_t>(num_nodes);
+    if (!out_tree.leaf_mat_offset) {
+        ws.rewind(start_mark);
+        out_tree = SparsePayloadTree<T>{};
+        return false;
+    }
+
+    if (total_freq_elems > 0u) {
+        out_tree.freq_left_offset = ws.alloc<size_t>(num_nodes);
+        out_tree.freq_right_offset = ws.alloc<size_t>(num_nodes);
+        out_tree.node_fft_size = ws.alloc<uint32_t>(num_nodes);
+        out_tree.freq_pool = ws.alloc<T>(total_freq_elems);
+        if (!out_tree.freq_left_offset || !out_tree.freq_right_offset ||
+            !out_tree.node_fft_size || !out_tree.freq_pool) {
+            ws.rewind(start_mark);
+            out_tree = SparsePayloadTree<T>{};
+            return false;
+        }
+    }
+
+    if (total_leaf_mat_elems > 0u) {
+        out_tree.leaf_mat_pool = ws.alloc<T>(total_leaf_mat_elems);
+        if (!out_tree.leaf_mat_pool) {
+            ws.rewind(start_mark);
+            out_tree = SparsePayloadTree<T>{};
+            return false;
+        }
+    }
+
+    size_t next_freq_off = 0u;
+    size_t next_leaf_off = 0u;
+    T other[SparsePayloadTree<T>::kMaxLeaf]{};
+    T poly_k[SparsePayloadTree<T>::kMaxLeaf]{};
+
+    for (uint32_t u = 0u; u < num_nodes; ++u) {
+        out_tree.leaf_mat_offset[u] = 0u;
+        if (src_tree.left_child[u] == SubproductTree<T>::kNoChild) {
+            if (total_freq_elems > 0u) {
+                out_tree.node_fft_size[u] = 0u;
+                out_tree.freq_left_offset[u] = 0u;
+                out_tree.freq_right_offset[u] = 0u;
+            }
+            const uint32_t lo = src_tree.node_begin[u];
+            const uint32_t d = src_tree.node_deg(u);
+            if (d >= 2u) {
+                out_tree.leaf_mat_offset[u] = next_leaf_off;
+                T* mat = out_tree.leaf_mat_pool + next_leaf_off;
+                next_leaf_off += static_cast<size_t>(d - 1u) * static_cast<size_t>(d);
+                for (uint32_t k = 0u; k < d; ++k) {
+                    uint32_t p = 0u;
+                    for (uint32_t i = 0u; i < d; ++i) {
+                        if (i != k) {
+                            other[p++] = src_tree.roots[lo + i];
+                        }
+                    }
+                    build_small_monic_novel_t(other, d - 1u, poly_k);
+                    // poly_k[d - 1] == 1 (monic); store rows j = 0 .. d - 2 row-major.
+                    for (uint32_t j = 0u; j + 1u < d; ++j) {
+                        mat[static_cast<size_t>(j) * d + k] = poly_k[j];
+                    }
+                }
+            }
+            continue;
+        }
+
+        const uint32_t S = next_pow2(src_tree.node_deg(u));
+        out_tree.node_fft_size[u] = S;
+        out_tree.freq_left_offset[u] = next_freq_off;
+        T* fl = out_tree.freq_pool + next_freq_off;
+        next_freq_off += S;
+        out_tree.freq_right_offset[u] = next_freq_off;
+        T* fr = out_tree.freq_pool + next_freq_off;
+        next_freq_off += S;
+
+        const uint32_t lc = src_tree.left_child[u];
+        const uint32_t rc = src_tree.right_child[u];
+        const uint32_t deg_l = src_tree.node_deg(lc);
+        const uint32_t deg_r = src_tree.node_deg(rc);
+
+        std::memcpy(fl, src_tree.node_poly(lc), static_cast<size_t>(deg_l + 1u) * sizeof(T));
+        if (deg_l + 1u < S) {
+            std::memset(fl + deg_l + 1u, 0, static_cast<size_t>(S - (deg_l + 1u)) * sizeof(T));
+        }
+        std::memcpy(fr, src_tree.node_poly(rc), static_cast<size_t>(deg_r + 1u) * sizeof(T));
+        if (deg_r + 1u < S) {
+            std::memset(fr + deg_r + 1u, 0, static_cast<size_t>(S - (deg_r + 1u)) * sizeof(T));
+        }
+        lch_fft_scalar_t(fl, S, T{0});
+        lch_fft_scalar_t(fr, S, T{0});
+    }
+    return true;
+}
+
+template <typename T>
 bool build_sparse_payload_tree_t(const uint32_t* repair_coords,
                                  uint32_t k_s,
                                  SparsePayloadTree<T>& out_tree,
                                  Workspace& ws) noexcept {
     out_tree = SparsePayloadTree<T>{};
     if (k_s == 0u) {
-        return build_subproduct_tree_coords_impl<T>(nullptr, 0u, 1u, out_tree.scalar_tree, ws);
+        return build_subproduct_tree_coords_impl<T>(nullptr, 0u, SparsePayloadTree<T>::kMaxLeaf,
+                                                    out_tree.scalar_tree, ws);
     }
 
     const Workspace::Mark start_mark = ws.mark();
-    if (!build_subproduct_tree_coords_impl<T>(repair_coords, k_s, 1u, out_tree.scalar_tree, ws)) {
+    SubproductTree<T> sub_tree{};
+    if (!build_subproduct_tree_coords_impl<T>(repair_coords, k_s, SparsePayloadTree<T>::kMaxLeaf,
+                                              sub_tree, ws) ||
+        !build_sparse_payload_tree_from_tree_t(sub_tree, out_tree, ws)) {
         ws.rewind(start_mark);
         out_tree = SparsePayloadTree<T>{};
         return false;
-    }
-
-    const uint32_t num_nodes = out_tree.scalar_tree.num_nodes;
-    out_tree.freq_left_offset = ws.alloc<size_t>(num_nodes);
-    out_tree.freq_right_offset = ws.alloc<size_t>(num_nodes);
-    out_tree.node_fft_size = ws.alloc<uint32_t>(num_nodes);
-    if (!out_tree.freq_left_offset || !out_tree.freq_right_offset || !out_tree.node_fft_size) {
-        ws.rewind(start_mark);
-        out_tree = SparsePayloadTree<T>{};
-        return false;
-    }
-
-    size_t total_freq_elems = 0u;
-    for (uint32_t u = 0u; u < num_nodes; ++u) {
-        if (out_tree.scalar_tree.left_child[u] == SubproductTree<T>::kNoChild) {
-            out_tree.node_fft_size[u] = 0u;
-            out_tree.freq_left_offset[u] = 0u;
-            out_tree.freq_right_offset[u] = 0u;
-            continue;
-        }
-        const uint32_t S = next_pow2(out_tree.scalar_tree.node_deg(u));
-        if (S == 0u || S > FieldTraits<T>::kMaxFftSize ||
-            static_cast<size_t>(S) > (std::numeric_limits<size_t>::max() - total_freq_elems) / 2u) {
-            ws.rewind(start_mark);
-            out_tree = SparsePayloadTree<T>{};
-            return false;
-        }
-        out_tree.node_fft_size[u] = S;
-        out_tree.freq_left_offset[u] = total_freq_elems;
-        total_freq_elems += S;
-        out_tree.freq_right_offset[u] = total_freq_elems;
-        total_freq_elems += S;
-    }
-
-    out_tree.freq_pool = (total_freq_elems > 0u) ? ws.alloc<T>(total_freq_elems) : nullptr;
-    if (total_freq_elems > 0u && !out_tree.freq_pool) {
-        ws.rewind(start_mark);
-        out_tree = SparsePayloadTree<T>{};
-        return false;
-    }
-
-    for (uint32_t u = 0u; u < num_nodes; ++u) {
-        const uint32_t S = out_tree.node_fft_size[u];
-        if (S == 0u) {
-            continue;
-        }
-        const uint32_t lc = out_tree.scalar_tree.left_child[u];
-        const uint32_t rc = out_tree.scalar_tree.right_child[u];
-        const uint32_t deg_l = out_tree.scalar_tree.node_deg(lc);
-        const uint32_t deg_r = out_tree.scalar_tree.node_deg(rc);
-
-        T* fl = out_tree.freq_pool + out_tree.freq_left_offset[u];
-        T* fr = out_tree.freq_pool + out_tree.freq_right_offset[u];
-        std::memcpy(fl, out_tree.scalar_tree.node_poly(lc), static_cast<size_t>(deg_l + 1u) * sizeof(T));
-        if (deg_l + 1u < S) {
-            std::memset(fl + deg_l + 1u, 0, static_cast<size_t>(S - (deg_l + 1u)) * sizeof(T));
-        }
-        std::memcpy(fr, out_tree.scalar_tree.node_poly(rc), static_cast<size_t>(deg_r + 1u) * sizeof(T));
-        if (deg_r + 1u < S) {
-            std::memset(fr + deg_r + 1u, 0, static_cast<size_t>(S - (deg_r + 1u)) * sizeof(T));
-        }
-        lch_fft_scalar_t(fl, S, T{0});
-        lch_fft_scalar_t(fr, S, T{0});
     }
     return true;
 }
@@ -1508,7 +2055,42 @@ bool merge_sparse_rec_gf8(uint32_t u,
     const uint32_t lo = st.node_begin[u];
     const uint32_t count = st.node_deg(u);
     if (st.left_child[u] == SubproductTree<uint8_t>::kNoChild) {
-        std::memcpy(dst_p0, weighted_rows[lo] + src_byte_begin, nbytes);
+        if (count == 1u) {
+            std::memcpy(dst_p0, weighted_rows[lo] + src_byte_begin, nbytes);
+            return true;
+        }
+        const uint8_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
+        const uint8_t* src_ptrs[SparsePayloadTree<uint8_t>::kMaxLeaf]{};
+        for (uint32_t k = 0u; k < count; ++k) {
+            src_ptrs[k] = weighted_rows[lo + k] + src_byte_begin;
+        }
+        if (kt != nullptr) {
+            uint8_t* dst_ptrs[SparsePayloadTree<uint8_t>::kMaxLeaf]{};
+            for (uint32_t j = 0u; j + 1u < count; ++j) {
+                dst_ptrs[j] = dst_p0 + static_cast<size_t>(j) * dst_stride;
+            }
+            kt->matmul_gf8(dst_ptrs, count - 1u, src_ptrs, count, mat, 0u, nbytes, false);
+            uint8_t* top_dst = dst_p0 + static_cast<size_t>(count - 1u) * dst_stride;
+            std::memcpy(top_dst, src_ptrs[0], nbytes);
+            for (uint32_t k = 1u; k < count; ++k) {
+                kt->xor_buf(top_dst, src_ptrs[k], nbytes);
+            }
+        } else {
+            for (uint32_t j = 0u; j + 1u < count; ++j) {
+                uint8_t* dj = dst_p0 + static_cast<size_t>(j) * dst_stride;
+                fallback_scale_gf8(dj, src_ptrs[0], mat[static_cast<size_t>(j) * count], nbytes);
+                for (uint32_t k = 1u; k < count; ++k) {
+                    fallback_mul_add_gf8(dj, src_ptrs[k], mat[static_cast<size_t>(j) * count + k], nbytes);
+                }
+            }
+            uint8_t* top_dst = dst_p0 + static_cast<size_t>(count - 1u) * dst_stride;
+            std::memcpy(top_dst, src_ptrs[0], nbytes);
+            for (uint32_t k = 1u; k < count; ++k) {
+                for (size_t b = 0u; b < nbytes; ++b) {
+                    top_dst[b] ^= src_ptrs[k][b];
+                }
+            }
+        }
         return true;
     }
 
@@ -1591,8 +2173,57 @@ bool merge_sparse_rec_gf16(uint32_t u,
     const uint32_t lo = st.node_begin[u];
     const uint32_t count = st.node_deg(u);
     if (st.left_child[u] == SubproductTree<uint16_t>::kNoChild) {
-        std::memcpy(dst_slab.p[0], kernels::plane_row_ptr(weighted_rows, 0u, lo) + src_byte_begin, nbytes);
-        std::memcpy(dst_slab.p[1], kernels::plane_row_ptr(weighted_rows, 1u, lo) + src_byte_begin, nbytes);
+        if (count == 1u) {
+            std::memcpy(dst_slab.p[0], kernels::plane_row_ptr(weighted_rows, 0u, lo) + src_byte_begin, nbytes);
+            std::memcpy(dst_slab.p[1], kernels::plane_row_ptr(weighted_rows, 1u, lo) + src_byte_begin, nbytes);
+            return true;
+        }
+        const uint16_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
+        const uint8_t* src0[SparsePayloadTree<uint16_t>::kMaxLeaf]{};
+        const uint8_t* src1[SparsePayloadTree<uint16_t>::kMaxLeaf]{};
+        for (uint32_t k = 0u; k < count; ++k) {
+            src0[k] = kernels::plane_row_ptr(weighted_rows, 0u, lo + k) + src_byte_begin;
+            src1[k] = kernels::plane_row_ptr(weighted_rows, 1u, lo + k) + src_byte_begin;
+        }
+        if (kt != nullptr) {
+            uint8_t* dst0[SparsePayloadTree<uint16_t>::kMaxLeaf]{};
+            uint8_t* dst1[SparsePayloadTree<uint16_t>::kMaxLeaf]{};
+            for (uint32_t j = 0u; j + 1u < count; ++j) {
+                dst0[j] = dst_slab.p[0] + static_cast<size_t>(j) * dst_slab.row_stride;
+                dst1[j] = dst_slab.p[1] + static_cast<size_t>(j) * dst_slab.row_stride;
+            }
+            kt->matmul_gf16(kernels::make_plane_rows2(dst0, dst1), count - 1u,
+                            kernels::make_const_plane_rows2(src0, src1), count,
+                            mat, 0u, nbytes, false);
+            uint8_t* top0 = dst_slab.p[0] + static_cast<size_t>(count - 1u) * dst_slab.row_stride;
+            uint8_t* top1 = dst_slab.p[1] + static_cast<size_t>(count - 1u) * dst_slab.row_stride;
+            std::memcpy(top0, src0[0], nbytes);
+            std::memcpy(top1, src1[0], nbytes);
+            for (uint32_t k = 1u; k < count; ++k) {
+                kt->xor_buf(top0, src0[k], nbytes);
+                kt->xor_buf(top1, src1[k], nbytes);
+            }
+        } else {
+            for (uint32_t j = 0u; j + 1u < count; ++j) {
+                uint8_t* d0 = dst_slab.p[0] + static_cast<size_t>(j) * dst_slab.row_stride;
+                uint8_t* d1 = dst_slab.p[1] + static_cast<size_t>(j) * dst_slab.row_stride;
+                fallback_scale_gf16(d0, d1, src0[0], src1[0], mat[static_cast<size_t>(j) * count], nbytes);
+                for (uint32_t k = 1u; k < count; ++k) {
+                    fallback_mul_add_gf16(d0, d1, src0[k], src1[k],
+                                          mat[static_cast<size_t>(j) * count + k], nbytes);
+                }
+            }
+            uint8_t* top0 = dst_slab.p[0] + static_cast<size_t>(count - 1u) * dst_slab.row_stride;
+            uint8_t* top1 = dst_slab.p[1] + static_cast<size_t>(count - 1u) * dst_slab.row_stride;
+            std::memcpy(top0, src0[0], nbytes);
+            std::memcpy(top1, src1[0], nbytes);
+            for (uint32_t k = 1u; k < count; ++k) {
+                for (size_t b = 0u; b < nbytes; ++b) {
+                    top0[b] ^= src0[k][b];
+                    top1[b] ^= src1[k][b];
+                }
+            }
+        }
         return true;
     }
 
@@ -1681,9 +2312,58 @@ bool merge_sparse_rec_gf32(uint32_t u,
     const uint32_t lo = st.node_begin[u];
     const uint32_t count = st.node_deg(u);
     if (st.left_child[u] == SubproductTree<uint32_t>::kNoChild) {
+        if (count == 1u) {
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                std::memcpy(dst_slab.p[q],
+                            kernels::plane_row_ptr(weighted_rows, q, lo) + src_byte_begin, nbytes);
+            }
+            return true;
+        }
+        const uint32_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
+        const uint8_t* srcp[4][SparsePayloadTree<uint32_t>::kMaxLeaf]{};
         for (uint32_t q = 0u; q < 4u; ++q) {
-            std::memcpy(dst_slab.p[q],
-                        kernels::plane_row_ptr(weighted_rows, q, lo) + src_byte_begin, nbytes);
+            for (uint32_t k = 0u; k < count; ++k) {
+                srcp[q][k] = kernels::plane_row_ptr(weighted_rows, q, lo + k) + src_byte_begin;
+            }
+        }
+        if (kt != nullptr) {
+            uint8_t* dstp[4][SparsePayloadTree<uint32_t>::kMaxLeaf]{};
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                for (uint32_t j = 0u; j + 1u < count; ++j) {
+                    dstp[q][j] = dst_slab.p[q] + static_cast<size_t>(j) * dst_slab.row_stride;
+                }
+            }
+            kt->matmul_gf32(kernels::make_plane_rows4(dstp[0], dstp[1], dstp[2], dstp[3]), count - 1u,
+                            kernels::make_const_plane_rows4(srcp[0], srcp[1], srcp[2], srcp[3]), count,
+                            mat, 0u, nbytes, false);
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                uint8_t* topq = dst_slab.p[q] + static_cast<size_t>(count - 1u) * dst_slab.row_stride;
+                std::memcpy(topq, srcp[q][0], nbytes);
+                for (uint32_t k = 1u; k < count; ++k) {
+                    kt->xor_buf(topq, srcp[q][k], nbytes);
+                }
+            }
+        } else {
+            for (uint32_t j = 0u; j + 1u < count; ++j) {
+                const size_t doff = static_cast<size_t>(j) * dst_slab.row_stride;
+                uint8_t* dj[4] = {dst_slab.p[0] + doff, dst_slab.p[1] + doff,
+                                  dst_slab.p[2] + doff, dst_slab.p[3] + doff};
+                const uint8_t* s0[4] = {srcp[0][0], srcp[1][0], srcp[2][0], srcp[3][0]};
+                fallback_scale_gf32(dj, s0, mat[static_cast<size_t>(j) * count], nbytes);
+                for (uint32_t k = 1u; k < count; ++k) {
+                    const uint8_t* sk[4] = {srcp[0][k], srcp[1][k], srcp[2][k], srcp[3][k]};
+                    fallback_mul_add_gf32(dj, sk, mat[static_cast<size_t>(j) * count + k], nbytes);
+                }
+            }
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                uint8_t* topq = dst_slab.p[q] + static_cast<size_t>(count - 1u) * dst_slab.row_stride;
+                std::memcpy(topq, srcp[q][0], nbytes);
+                for (uint32_t k = 1u; k < count; ++k) {
+                    for (size_t b = 0u; b < nbytes; ++b) {
+                        topq[b] ^= srcp[q][k][b];
+                    }
+                }
+            }
         }
         return true;
     }
@@ -1785,10 +2465,25 @@ void lch_ifft_scalar_gf16(uint16_t* buf, uint32_t size, uint16_t shift) noexcept
     lch_ifft_scalar_t(buf, size, shift);
 }
 void lch_fft_scalar_gf32(uint32_t* buf, uint32_t size, uint32_t shift) noexcept {
-    lch_fft_scalar_t(buf, size, shift);
+    lch_fft_scalar_gf32_impl(buf, size, shift, false);
 }
 void lch_ifft_scalar_gf32(uint32_t* buf, uint32_t size, uint32_t shift) noexcept {
-    lch_ifft_scalar_t(buf, size, shift);
+    lch_ifft_scalar_gf32_impl(buf, size, shift);
+}
+void lch_fft_scalar_gf32_from_gf16(const uint16_t* in_poly16,
+                                   uint32_t* out32,
+                                   uint32_t size,
+                                   uint32_t shift) noexcept {
+    if (!in_poly16 || !out32 || size == 0u || !is_pow2(size) ||
+        size > FieldTraits<uint32_t>::kMaxFftSize) {
+        return;
+    }
+    for (uint32_t i = 0u; i < size; ++i) {
+        out32[i] = static_cast<uint32_t>(in_poly16[i]);
+    }
+    if (size > 1u) {
+        lch_fft_scalar_gf32_impl(out32, size, shift, true);
+    }
 }
 
 void deriv_novel_scalar_gf8(uint8_t* poly, size_t len) noexcept { deriv_novel_scalar_t(poly, len); }
@@ -1968,8 +2663,9 @@ size_t sparse_payload_tree_workspace_bytes(Tier tier, uint32_t k_s) noexcept {
     }
     const size_t depth = static_cast<size_t>(std::countr_zero(p2)) + 2u;
     const size_t freq_pool = sat_mul(sat_mul(sat_mul(4u, p2), depth), elem_bytes);
-    const size_t freq_meta = sat_mul(sat_mul(4u, n), sizeof(size_t));
-    const size_t freq_bytes = sat_add(sat_add(freq_pool, freq_meta), 8192u);
+    const size_t leaf_mat_pool = sat_mul(sat_mul(SparsePayloadTree<uint32_t>::kMaxLeaf, n), elem_bytes);
+    const size_t freq_meta = sat_mul(sat_mul(5u, n), sizeof(size_t));
+    const size_t freq_bytes = sat_add(sat_add(sat_add(freq_pool, leaf_mat_pool), freq_meta), 8192u);
     return sat_align_up_ws(sat_add(base, freq_bytes));
 }
 
@@ -2002,6 +2698,21 @@ bool build_sparse_payload_tree_gf16(const uint32_t* repair_coords, uint32_t k_s,
 bool build_sparse_payload_tree_gf32(const uint32_t* repair_coords, uint32_t k_s,
                                     SparsePayloadTree<uint32_t>& out_tree, Workspace& ws) noexcept {
     return build_sparse_payload_tree_t(repair_coords, k_s, out_tree, ws);
+}
+bool build_sparse_payload_tree_from_tree_gf8(const SubproductTree<uint8_t>& scalar_tree,
+                                             SparsePayloadTree<uint8_t>& out_tree,
+                                             Workspace& ws) noexcept {
+    return build_sparse_payload_tree_from_tree_t(scalar_tree, out_tree, ws);
+}
+bool build_sparse_payload_tree_from_tree_gf16(const SubproductTree<uint16_t>& scalar_tree,
+                                              SparsePayloadTree<uint16_t>& out_tree,
+                                              Workspace& ws) noexcept {
+    return build_sparse_payload_tree_from_tree_t(scalar_tree, out_tree, ws);
+}
+bool build_sparse_payload_tree_from_tree_gf32(const SubproductTree<uint32_t>& scalar_tree,
+                                              SparsePayloadTree<uint32_t>& out_tree,
+                                              Workspace& ws) noexcept {
+    return build_sparse_payload_tree_from_tree_t(scalar_tree, out_tree, ws);
 }
 
 static bool validate_const_plane_rows(kernels::ConstPlaneRows rows,

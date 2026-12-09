@@ -98,12 +98,62 @@ void mul_mod65535_array_avx2(uint32_t* dst, const uint32_t* rhs, size_t n) noexc
 }
 #endif
 
+#if !defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+void fwht_mod255_avx512(uint32_t* data, size_t n) noexcept {
+# if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
+    if (isa_supported(IsaLevel::Avx2)) {
+        fwht_mod255_avx2(data, n);
+        return;
+    }
+# endif
+    fwht_mod255_scalar(data, n);
+}
+
+void fwht_mod65535_avx512(uint32_t* data, size_t n) noexcept {
+# if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
+    if (isa_supported(IsaLevel::Avx2)) {
+        fwht_mod65535_avx2(data, n);
+        return;
+    }
+# endif
+    fwht_mod65535_scalar(data, n);
+}
+
+void mul_mod255_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+# if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
+    if (isa_supported(IsaLevel::Avx2)) {
+        mul_mod255_array_avx2(dst, rhs, n);
+        return;
+    }
+# endif
+    mul_mod255_array_scalar(dst, rhs, n);
+}
+
+void mul_mod65535_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+# if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
+    if (isa_supported(IsaLevel::Avx2)) {
+        mul_mod65535_array_avx2(dst, rhs, n);
+        return;
+    }
+# endif
+    mul_mod65535_array_scalar(dst, rhs, n);
+}
+#endif
+
 void fwht_mod255(uint32_t* data, size_t n) noexcept {
     if (n == 0u || !is_pow2_size(n)) {
         return;
     }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
-    if (active_isa() != IsaLevel::Scalar) {
+    const IsaLevel isa = active_isa();
+# if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+    if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512) {
+        fwht_mod255_avx512(data, n);
+        return;
+    }
+# endif
+    if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512 ||
+        isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx2) {
         fwht_mod255_avx2(data, n);
         return;
     }
@@ -116,7 +166,15 @@ void fwht_mod65535(uint32_t* data, size_t n) noexcept {
         return;
     }
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
-    if (active_isa() != IsaLevel::Scalar) {
+    const IsaLevel isa = active_isa();
+# if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+    if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512) {
+        fwht_mod65535_avx512(data, n);
+        return;
+    }
+# endif
+    if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512 ||
+        isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx2) {
         fwht_mod65535_avx2(data, n);
         return;
     }
@@ -126,7 +184,15 @@ void fwht_mod65535(uint32_t* data, size_t n) noexcept {
 
 void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
-    if (active_isa() != IsaLevel::Scalar) {
+    const IsaLevel isa = active_isa();
+# if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+    if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512) {
+        mul_mod255_array_avx512(dst, rhs, n);
+        return;
+    }
+# endif
+    if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512 ||
+        isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx2) {
         mul_mod255_array_avx2(dst, rhs, n);
         return;
     }
@@ -136,7 +202,15 @@ void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
 
 void mul_mod65535_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
-    if (active_isa() != IsaLevel::Scalar) {
+    const IsaLevel isa = active_isa();
+# if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512)
+    if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512) {
+        mul_mod65535_array_avx512(dst, rhs, n);
+        return;
+    }
+# endif
+    if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512 ||
+        isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx2) {
         mul_mod65535_array_avx2(dst, rhs, n);
         return;
     }

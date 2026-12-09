@@ -29,8 +29,11 @@ find_package(Threads REQUIRED)
 # ----------------------------------------------------------------------------
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _cr_proc)
 set(CHEETAH_RATELESS_ARCH_X86_64 OFF)
+set(CHEETAH_RATELESS_ARCH_ARM64 OFF)
 if(_cr_proc MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(CHEETAH_RATELESS_ARCH_X86_64 ON)
+elseif(_cr_proc MATCHES "^(aarch64|arm64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(CHEETAH_RATELESS_ARCH_ARM64 ON)
 endif()
 
 # ----------------------------------------------------------------------------
@@ -58,11 +61,16 @@ endif()
 
 # ----------------------------------------------------------------------------
 # Strict Per-TU ISA Isolation Flags
-# NEVER add -mavx2 or -mgfni globally!
+# NEVER add -mavx2, -mgfni, or -mavx512* globally!
 # ----------------------------------------------------------------------------
 set(CHEETAH_RATELESS_BASELINE_FLAGS "")
+set(CHEETAH_RATELESS_NEON_FLAGS "")
+set(CHEETAH_RATELESS_SSSE3_FLAGS "")
+set(CHEETAH_RATELESS_AVX128_FLAGS "")
 set(CHEETAH_RATELESS_AVX2_FLAGS "")
 set(CHEETAH_RATELESS_AVX2_GFNI_FLAGS "")
+set(CHEETAH_RATELESS_AVX512_FLAGS "")
+set(CHEETAH_RATELESS_AVX512_GFNI_FLAGS "")
 set(CHEETAH_RATELESS_ISA_DEFINES "")
 
 if(CHEETAH_RATELESS_ARCH_X86_64)
@@ -70,8 +78,12 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
 
     if(MSVC)
         set(CHEETAH_RATELESS_BASELINE_FLAGS "")
+        set(CHEETAH_RATELESS_SSSE3_FLAGS "")
+        set(CHEETAH_RATELESS_AVX128_FLAGS /arch:AVX)
         set(CHEETAH_RATELESS_AVX2_FLAGS /arch:AVX2)
         set(CHEETAH_RATELESS_AVX2_GFNI_FLAGS /arch:AVX2)
+        set(CHEETAH_RATELESS_AVX512_FLAGS /arch:AVX512)
+        set(CHEETAH_RATELESS_AVX512_GFNI_FLAGS /arch:AVX512)
     else()
         set(CHEETAH_RATELESS_TUNE_FLAG "")
         foreach(_tune znver5 znver4 znver3 generic)
@@ -82,7 +94,7 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             endif()
         endforeach()
 
-        # Baseline x86-64 (SSE2 only): zero AVX/AVX2/GFNI/SSSE3/PCLMUL/BMI/POPCNT.
+        # Baseline x86-64 (SSE2 only): zero AVX/AVX2/AVX-512/GFNI/SSSE3/PCLMUL/BMI/POPCNT.
         set(CHEETAH_RATELESS_BASELINE_FLAGS
             -march=x86-64
             -mtune=generic
@@ -109,6 +121,67 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             -mno-fma
             -mno-f16c
         )
+
+        # Legacy 128-bit SSSE3 + PCLMUL leaf TUs (NO VEX/AVX, NO YMM/ZMM, NO GFNI).
+        set(CHEETAH_RATELESS_SSSE3_FLAGS
+            -march=x86-64
+            -mssse3
+            -mpclmul
+            -mno-sse4.1
+            -mno-sse4.2
+            -mno-avx
+            -mno-avx2
+            -mno-avx512f
+            -mno-avx512vl
+            -mno-avx512bw
+            -mno-avx512dq
+            -mno-avx512cd
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
+            -mno-gfni
+            -mno-vpclmulqdq
+            -mno-bmi
+            -mno-bmi2
+            -mno-lzcnt
+            -mno-popcnt
+            -mno-fma
+            -mno-f16c
+        )
+        if(CHEETAH_RATELESS_TUNE_FLAG)
+            list(APPEND CHEETAH_RATELESS_SSSE3_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
+        endif()
+
+        # 128-bit VEX AVX + SSSE3 + PCLMUL leaf TUs (NO AVX2, NO 256-bit YMM auto-vec, NO GFNI, NO EVEX).
+        set(CHEETAH_RATELESS_AVX128_FLAGS
+            -march=x86-64
+            -mavx
+            -mssse3
+            -mpclmul
+            -mprefer-vector-width=128
+            -mno-avx2
+            -mno-avx512f
+            -mno-avx512vl
+            -mno-avx512bw
+            -mno-avx512dq
+            -mno-avx512cd
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
+            -mno-gfni
+            -mno-vpclmulqdq
+            -mno-bmi
+            -mno-bmi2
+            -mno-lzcnt
+            -mno-fma
+            -mno-f16c
+        )
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            list(APPEND CHEETAH_RATELESS_AVX128_FLAGS -fno-tree-loop-vectorize -fno-tree-slp-vectorize)
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            list(APPEND CHEETAH_RATELESS_AVX128_FLAGS -fno-vectorize -fno-slp-vectorize)
+        endif()
+        if(CHEETAH_RATELESS_TUNE_FLAG)
+            list(APPEND CHEETAH_RATELESS_AVX128_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
+        endif()
 
         # AVX2 + SSSE3 + PCLMUL leaf TUs (NO GFNI, NO VPCLMULQDQ, NO EVEX/AVX-512).
         set(CHEETAH_RATELESS_AVX2_FLAGS
@@ -147,7 +220,39 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
         if(CHEETAH_RATELESS_TUNE_FLAG)
             list(APPEND CHEETAH_RATELESS_AVX2_GFNI_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
         endif()
+
+        # 512-bit AVX-512 (F+BW+VL+DQ, 32 ZMMs, NO GFNI).
+        set(CHEETAH_RATELESS_AVX512_FLAGS
+            -march=x86-64
+            -mavx512f
+            -mavx512bw
+            -mavx512vl
+            -mavx512dq
+            -mprefer-vector-width=512
+            -mno-gfni
+            -mno-vpclmulqdq
+        )
+        if(CHEETAH_RATELESS_TUNE_FLAG)
+            list(APPEND CHEETAH_RATELESS_AVX512_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
+        endif()
+
+        # 512-bit AVX-512 + GFNI + VPCLMULQDQ (32 ZMMs).
+        set(CHEETAH_RATELESS_AVX512_GFNI_FLAGS
+            -march=x86-64
+            -mavx512f
+            -mavx512bw
+            -mavx512vl
+            -mavx512dq
+            -mgfni
+            -mvpclmulqdq
+            -mprefer-vector-width=512
+        )
+        if(CHEETAH_RATELESS_TUNE_FLAG)
+            list(APPEND CHEETAH_RATELESS_AVX512_GFNI_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
+        endif()
     endif()
+elseif(CHEETAH_RATELESS_ARCH_ARM64)
+    list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_NEON=1)
 endif()
 
 # ----------------------------------------------------------------------------
@@ -197,6 +302,24 @@ function(cheetah_rateless_add_sources)
     set(_isa_defs "")
     if(ARG_ISA STREQUAL "BASELINE")
         set(_isa_flags "${CHEETAH_RATELESS_BASELINE_FLAGS}")
+    elseif(ARG_ISA STREQUAL "NEON")
+        if(NOT CHEETAH_RATELESS_ARCH_ARM64)
+            return()
+        endif()
+        set(_isa_flags "${CHEETAH_RATELESS_NEON_FLAGS}")
+        set(_isa_defs "CHEETAH_RATELESS_TU_NEON=1")
+    elseif(ARG_ISA STREQUAL "SSSE3")
+        if(NOT CHEETAH_RATELESS_ARCH_X86_64)
+            return()
+        endif()
+        set(_isa_flags "${CHEETAH_RATELESS_SSSE3_FLAGS}")
+        set(_isa_defs "CHEETAH_RATELESS_TU_SSSE3=1")
+    elseif(ARG_ISA STREQUAL "AVX128")
+        if(NOT CHEETAH_RATELESS_ARCH_X86_64)
+            return()
+        endif()
+        set(_isa_flags "${CHEETAH_RATELESS_AVX128_FLAGS}")
+        set(_isa_defs "CHEETAH_RATELESS_TU_AVX128=1")
     elseif(ARG_ISA STREQUAL "AVX2")
         if(NOT CHEETAH_RATELESS_ARCH_X86_64)
             return()
@@ -209,8 +332,20 @@ function(cheetah_rateless_add_sources)
         endif()
         set(_isa_flags "${CHEETAH_RATELESS_AVX2_GFNI_FLAGS}")
         set(_isa_defs "CHEETAH_RATELESS_TU_AVX2_GFNI=1;CHEETAH_ENABLE_GFNI=1")
+    elseif(ARG_ISA STREQUAL "AVX512")
+        if(NOT CHEETAH_RATELESS_ARCH_X86_64)
+            return()
+        endif()
+        set(_isa_flags "${CHEETAH_RATELESS_AVX512_FLAGS}")
+        set(_isa_defs "CHEETAH_RATELESS_TU_AVX512=1")
+    elseif(ARG_ISA STREQUAL "AVX512_GFNI")
+        if(NOT CHEETAH_RATELESS_ARCH_X86_64)
+            return()
+        endif()
+        set(_isa_flags "${CHEETAH_RATELESS_AVX512_GFNI_FLAGS}")
+        set(_isa_defs "CHEETAH_RATELESS_TU_AVX512_GFNI=1;CHEETAH_ENABLE_GFNI=1")
     else()
-        message(FATAL_ERROR "cheetah_rateless_add_sources: unknown ISA '${ARG_ISA}' (expected BASELINE, AVX2, or AVX2_GFNI)")
+        message(FATAL_ERROR "cheetah_rateless_add_sources: unknown ISA '${ARG_ISA}' (expected BASELINE, NEON, SSSE3, AVX128, AVX2, AVX2_GFNI, AVX512, or AVX512_GFNI)")
     endif()
 
     target_sources(cheetah_rateless PRIVATE ${ARG_UNPARSED_ARGUMENTS})
@@ -304,6 +439,13 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
     cheetah_rateless_add_sources(ISA AVX2
         src/internal/core/fwht_avx2.cpp
     )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/core/fwht_avx512.cpp")
+        cheetah_rateless_add_sources(ISA AVX512
+            src/internal/core/fwht_avx512.cpp
+        )
+        target_compile_definitions(cheetah_rateless PRIVATE CHEETAH_RATELESS_HAS_FWHT_AVX512=1)
+        list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_FWHT_AVX512=1)
+    endif()
 endif()
 
 cheetah_rateless_add_test(test_tower_fwht tests/test_tower_fwht.cpp)

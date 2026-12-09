@@ -20,15 +20,25 @@
 # else
 #  include <cpuid.h>
 # endif
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__linux__)
+# include <sys/auxv.h>
+# if __has_include(<asm/hwcap.h>)
+#  include <asm/hwcap.h>
+# endif
 #endif
 
 namespace cheetah {
 
 namespace {
 
-constexpr uint32_t kCapScalar   = 1u << 0u;
-constexpr uint32_t kCapAvx2     = 1u << 1u;
-constexpr uint32_t kCapAvx2Gfni = 1u << 2u;
+constexpr uint32_t kCapScalar     = 1u << 0u;
+constexpr uint32_t kCapNeon       = 1u << 1u;
+constexpr uint32_t kCapSsse3      = 1u << 2u;
+constexpr uint32_t kCapAvx128     = 1u << 3u;
+constexpr uint32_t kCapAvx2       = 1u << 4u;
+constexpr uint32_t kCapAvx2Gfni   = 1u << 5u;
+constexpr uint32_t kCapAvx512     = 1u << 6u;
+constexpr uint32_t kCapAvx512Gfni = 1u << 7u;
 
 uint32_t probe_host_caps() noexcept {
     uint32_t caps = kCapScalar;
@@ -61,7 +71,7 @@ uint32_t probe_host_caps() noexcept {
         return caps;
     }
     const uint32_t max_leaf = eax;
-    if (max_leaf < 7u) {
+    if (max_leaf < 1u) {
         return caps;
     }
 
@@ -70,13 +80,20 @@ uint32_t probe_host_caps() noexcept {
     }
     const bool has_pclmul  = ((ecx >> 1u)  & 1u) != 0u;
     const bool has_ssse3   = ((ecx >> 9u)  & 1u) != 0u;
+    const bool has_fma     = ((ecx >> 12u) & 1u) != 0u;
     const bool has_sse41   = ((ecx >> 19u) & 1u) != 0u;
     const bool has_sse42   = ((ecx >> 20u) & 1u) != 0u;
     const bool has_popcnt  = ((ecx >> 23u) & 1u) != 0u;
     const bool has_osxsave = ((ecx >> 27u) & 1u) != 0u;
     const bool has_avx     = ((ecx >> 28u) & 1u) != 0u;
+    const bool has_f16c    = ((ecx >> 29u) & 1u) != 0u;
 
-    if (!has_osxsave || !has_avx || !has_ssse3 || !has_sse41 || !has_sse42 || !has_popcnt || !has_pclmul) {
+    if (has_ssse3 && has_pclmul) {
+        caps |= kCapSsse3;
+    }
+
+    if (!has_ssse3 || !has_pclmul || !has_sse41 || !has_sse42 || !has_popcnt ||
+        !has_osxsave || !has_avx) {
         return caps;
     }
 
@@ -89,15 +106,24 @@ uint32_t probe_host_caps() noexcept {
     __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
     xcr0 = (static_cast<uint64_t>(xcr0_hi) << 32u) | static_cast<uint64_t>(xcr0_lo);
 # endif
-    // Confirm OS preserves both XMM (bit 1) and YMM (bit 2) state.
+    // Confirm OS preserves both XMM (bit 1) and YMM (bit 2) register state.
     if ((xcr0 & 0x6u) != 0x6u) {
         return caps;
     }
+    caps |= kCapAvx128;
 
+    if (max_leaf < 7u) {
+        return caps;
+    }
     if (!do_cpuid(7u, 0u)) {
         return caps;
     }
     const bool has_avx2       = ((ebx >> 5u)  & 1u) != 0u;
+    const bool has_avx512f    = ((ebx >> 16u) & 1u) != 0u;
+    const bool has_avx512dq   = ((ebx >> 17u) & 1u) != 0u;
+    const bool has_avx512cd   = ((ebx >> 28u) & 1u) != 0u;
+    const bool has_avx512bw   = ((ebx >> 30u) & 1u) != 0u;
+    const bool has_avx512vl   = ((ebx >> 31u) & 1u) != 0u;
     const bool has_gfni       = ((ecx >> 8u)  & 1u) != 0u;
     const bool has_vpclmulqdq = ((ecx >> 10u) & 1u) != 0u;
 
@@ -106,7 +132,30 @@ uint32_t probe_host_caps() noexcept {
         if (has_gfni && has_vpclmulqdq) {
             caps |= kCapAvx2Gfni;
         }
+        // Confirm OS saves XMM (1), YMM (2), opmask k0-k7 (5), ZMM_Hi256 (6), and Hi16_ZMM (7).
+        const bool os_avx512 = (xcr0 & 0xE6u) == 0xE6u;
+        if (os_avx512 && has_fma && has_f16c &&
+            has_avx512f && has_avx512cd && has_avx512bw && has_avx512vl && has_avx512dq) {
+            caps |= kCapAvx512;
+            if (has_gfni && has_vpclmulqdq) {
+                caps |= kCapAvx512Gfni;
+            }
+        }
     }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON)
+# if defined(__linux__)
+    constexpr unsigned long kAsimdBit =
+#  ifdef HWCAP_ASIMD
+        static_cast<unsigned long>(HWCAP_ASIMD);
+#  else
+        (1UL << 1u);
+#  endif
+    if ((getauxval(AT_HWCAP) & kAsimdBit) != 0UL) {
+        caps |= kCapNeon;
+    }
+# else
+    caps |= kCapNeon;
+# endif
 #endif
 
     return caps;
@@ -114,7 +163,7 @@ uint32_t probe_host_caps() noexcept {
 
 std::atomic<uint32_t> g_host_caps{0u};
 
-// -1 = no forced override; 0/1/2 = IsaLevel enum value.
+// -1 = no forced override; 0..7 = IsaLevel enum value.
 std::atomic<int> g_forced_isa{-1};
 
 uint32_t cached_host_caps() noexcept {
@@ -131,11 +180,26 @@ uint32_t cached_host_caps() noexcept {
 
 IsaLevel supported_isa() noexcept {
     const uint32_t caps = cached_host_caps();
+    if ((caps & kCapAvx512Gfni) != 0u) {
+        return IsaLevel::Avx512Gfni;
+    }
+    if ((caps & kCapAvx512) != 0u) {
+        return IsaLevel::Avx512;
+    }
     if ((caps & kCapAvx2Gfni) != 0u) {
         return IsaLevel::Avx2Gfni;
     }
     if ((caps & kCapAvx2) != 0u) {
         return IsaLevel::Avx2;
+    }
+    if ((caps & kCapAvx128) != 0u) {
+        return IsaLevel::Avx128;
+    }
+    if ((caps & kCapSsse3) != 0u) {
+        return IsaLevel::Ssse3;
+    }
+    if ((caps & kCapNeon) != 0u) {
+        return IsaLevel::Neon;
     }
     return IsaLevel::Scalar;
 }
@@ -143,9 +207,14 @@ IsaLevel supported_isa() noexcept {
 bool isa_supported(IsaLevel level) noexcept {
     const uint32_t caps = cached_host_caps();
     switch (level) {
-        case IsaLevel::Scalar:   return true;
-        case IsaLevel::Avx2:     return (caps & kCapAvx2) != 0u;
-        case IsaLevel::Avx2Gfni: return (caps & kCapAvx2Gfni) != 0u;
+        case IsaLevel::Scalar:     return true;
+        case IsaLevel::Neon:       return (caps & kCapNeon) != 0u;
+        case IsaLevel::Ssse3:      return (caps & kCapSsse3) != 0u;
+        case IsaLevel::Avx128:     return (caps & kCapAvx128) != 0u;
+        case IsaLevel::Avx2:       return (caps & kCapAvx2) != 0u;
+        case IsaLevel::Avx2Gfni:   return (caps & kCapAvx2Gfni) != 0u;
+        case IsaLevel::Avx512:     return (caps & kCapAvx512) != 0u;
+        case IsaLevel::Avx512Gfni: return (caps & kCapAvx512Gfni) != 0u;
     }
     return false;
 }

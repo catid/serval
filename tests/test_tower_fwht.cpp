@@ -74,24 +74,29 @@ struct SplitMix64 {
 };
 
 // ============================================================================
-// Test 1: Cantor Basis, W_24 Evaluation Map, Vanishing Polynomials s_j(x)
+// Test 1: Full 32-Dim Cantor Basis, W_32 = GF(2^32) Map, Vanishing Polys s_j(x)
 // ============================================================================
 void test_cantor_basis_and_vanishing_polys() {
     using namespace cheetah;
 
-    // Verify exact Cantor-8 constants matching catid/cheetah.
+    // Verify exact Cantor-8 constants matching catid/cheetah + full 32-dim extension.
     constexpr uint8_t kExpectedCb8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+    static_assert(kMaxTowerDim == 32u);
+    static_assert(kMaxTransformDim == 24u);
+    static_assert(kMaxDomainSize == (uint32_t{1u} << 24u));
+    static_assert(kMaxCoordCount == (uint64_t{1u} << 32u));
     for (uint32_t j = 0u; j < 8u; ++j) {
         REQUIRE(kCantor8[j] == kExpectedCb8[j]);
         REQUIRE(kTowerBasis[j] == kExpectedCb8[j]);
         REQUIRE(kTowerBasis[8u + j] == (static_cast<uint32_t>(kExpectedCb8[j]) << 8u));
         REQUIRE(kTowerBasis[16u + j] == (static_cast<uint32_t>(kExpectedCb8[j]) << 16u));
+        REQUIRE(kTowerBasis[24u + j] == (static_cast<uint32_t>(kExpectedCb8[j]) << 24u));
     }
 
-    // (1) Exhaustively verify s_j(v_k) = delta_{j,k} for all 0 <= k <= j < 24
+    // (1) Exhaustively verify s_j(v_k) = delta_{j,k} for ALL 0 <= k <= j < 32 (528 pairs)
     //     using direct Artin-Schreier recurrence s_{j+1}(x) = s_j(x)^2 ^ s_j(x).
-    for (uint32_t j = 0u; j < 24u; ++j) {
-        for (uint32_t k = 0u; k < 24u; ++k) {
+    for (uint32_t j = 0u; j < 32u; ++j) {
+        for (uint32_t k = 0u; k < 32u; ++k) {
             const uint32_t direct = eval_s_direct_gf32(j, kTowerBasis[k]);
             const uint32_t fast = eval_s_gf32(j, kTowerBasis[k]);
             const uint32_t via_omega = eval_s_omega(j, uint32_t{1u} << k);
@@ -106,18 +111,14 @@ void test_cantor_basis_and_vanishing_polys() {
         }
     }
 
-    // Verify F_4 pairing on all 12 even stage pairs (2r, 2r+1).
-    for (uint32_t r = 0u; r < 12u; ++r) {
+    // Verify F_4 pairing on all 16 even stage pairs (2r, 2r+1), r = 0..15.
+    for (uint32_t r = 0u; r < 16u; ++r) {
         REQUIRE(eval_s_direct_gf32(2u * r, kTowerBasis[2u * r + 1u]) == kF4_W);
     }
 
-    // Verify rho_j = kappa_j = s'_j(x) = 1 across all 24 stages:
-    // For linearized polynomial s_j(x) = sum_{r=0}^j c_{j,r} x^{2^r} over GF(2),
-    // s'_j(x) = c_{j,0} (constant), and since s_{j+1}(x) = s_j(x)^2 + s_j(x),
-    // c_{j+1,0} = c_{j,0} = ... = c_{0,0} = 1; also verify F_2-linearity of s_j(x)
-    // and b_j = s_j(v_j) = 1, c_{j+1} = b_j * c_j = 1.
+    // Verify rho_j = kappa_j = s'_j(x) = 1 across ALL 32 stages:
     uint32_t c_j = 1u;
-    for (uint32_t j = 0u; j < 24u; ++j) {
+    for (uint32_t j = 0u; j < 32u; ++j) {
         const uint32_t b_j = eval_s_direct_gf32(j, kTowerBasis[j]);
         REQUIRE(b_j == 1u);
         REQUIRE(c_j == 1u);
@@ -125,10 +126,25 @@ void test_cantor_basis_and_vanishing_polys() {
     }
     REQUIRE(c_j == 1u);
 
-    // Verify omega_i bijection and linearity: omega_0 = 0, omega_i ^ omega_e = omega_{i ^ e}.
+    // Verify omega_i bijection and linearity across full 32-bit indices:
+    // omega_0 = 0, omega_i ^ omega_e = omega_{i ^ e}, omega32_index(omega32(i)) == i.
     REQUIRE(omega8(0u) == 0u);
     REQUIRE(omega16(0u) == 0u);
     REQUIRE(omega32(0u) == 0u);
+    constexpr uint32_t kCornerIdx[] = {
+        0u, 1u, 0x00FFFFFFu, 0x01000000u, 0x7FFFFFFFu,
+        0x80000000u, 0xDEADBEEFu, 0xFFFFFFF0u, 0xFFFFFFFFu,
+    };
+    for (uint32_t idx : kCornerIdx) {
+        const uint32_t w = omega32(idx);
+        REQUIRE(omega32_index(w) == idx);
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            const uint32_t s_dir = eval_s_direct_gf32(j, w);
+            REQUIRE(eval_s_gf32(j, w) == s_dir);
+            REQUIRE(eval_s_omega(j, idx) == s_dir);
+        }
+    }
+
     std::array<bool, 256> seen8{};
     for (uint32_t i = 0u; i < 256u; ++i) {
         const uint8_t w = omega8(static_cast<uint8_t>(i));
@@ -139,27 +155,31 @@ void test_cantor_basis_and_vanishing_polys() {
 
     SplitMix64 rng(0x123456789ABCDEF0ull);
     for (uint32_t t = 0u; t < 4096u; ++t) {
-        const uint32_t i = rng.next_u32() & 0x00FFFFFFu;
-        const uint32_t e = rng.next_u32() & 0x00FFFFFFu;
+        const uint32_t i = rng.next_u32();
+        const uint32_t e = rng.next_u32();
         const uint32_t wi = omega32(i);
         const uint32_t we = omega32(e);
         REQUIRE((wi ^ we) == omega32(i ^ e));
         REQUIRE(omega32_index(wi) == i);
         REQUIRE(omega16_index(omega16(static_cast<uint16_t>(i))) == static_cast<uint16_t>(i));
 
-        // Verify F_2-linearity of s_j on arbitrary GF(2^32) elements
+        // Verify F_2-linearity of s_j on arbitrary GF(2^32) elements across all 32 stages
         const uint32_t x = rng.next_u32();
         const uint32_t y = rng.next_u32();
-        const uint32_t j = t % 24u;
+        const uint32_t j = t % 32u;
         REQUIRE(eval_s_gf32(j, x ^ y) == (eval_s_gf32(j, x) ^ eval_s_gf32(j, y)));
         REQUIRE(eval_s_omega(j, i) == eval_s_direct_gf32(j, wi));
     }
 
-    // Verify incremental twiddle recurrence tw_diff across all 24 stages & cosets.
-    for (uint32_t st = 0u; st < 24u; ++st) {
+    // Verify incremental twiddle recurrence tw_diff across all 32 stages & cosets (no shift-by-32 UB).
+    for (uint32_t st = 0u; st < 32u; ++st) {
         const uint32_t shift_elem = rng.next_u32();
         uint32_t tw = lch_twiddle_gf32(st, shift_elem, 0u);
-        const uint32_t max_g = (st < 18u) ? 64u : (uint32_t{1u} << (23u - st));
+        if (st == 31u) {
+            REQUIRE(tw == eval_s_gf32(31u, shift_elem));
+            continue;
+        }
+        const uint32_t max_g = (st < 25u) ? 64u : (uint32_t{1u} << (31u - st));
         for (uint32_t g = 0u; g < max_g; ++g) {
             if (g > 0u) {
                 tw ^= lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)));
@@ -169,7 +189,8 @@ void test_cantor_basis_and_vanishing_polys() {
         }
     }
 
-    // Verify dynamic subfield-collapse tiers for PhiLCH16 & PhiLCH32 with shift = 0.
+    // Verify dynamic subfield-collapse tiers for PhiLCH16 & PhiLCH32 with shift = 0
+    // and with high-byte shift (coord >= 2^24, where byte-3 is nonzero).
     for (uint32_t st = 0u; st < 16u; ++st) {
         const Tier t16 = stage_tier_for_shift(st, 0u, 16u);
         REQUIRE(t16 == (st >= 8u ? Tier::Tier8 : Tier::Tier16));
@@ -184,12 +205,17 @@ void test_cantor_basis_and_vanishing_polys() {
             REQUIRE(t32 == Tier::Tier32);
         }
     }
+    // With high-byte shift omega32(0xFF000000u), s_16(shift) = 0x..00u in GF(2^16)\GF(2^8),
+    // so stage 16..23 must stay in Tier16 (never falsely collapse to Tier8).
+    const uint32_t hi_shift = omega32(0xFF000000u);
+    REQUIRE(stage_tier_for_shift(16u, hi_shift, 24u) == Tier::Tier16);
+    REQUIRE(stage_tier_for_shift(24u, hi_shift, 32u) == Tier::Tier8);
 
-    std::printf("[PASS] Cantor basis, W_24, vanishing polys s_j(v_k)=delta_{j,k}, twiddle diffs\n");
+    std::printf("[PASS] Cantor basis, full W_32=GF(2^32), vanishing polys s_j(v_k)=delta_{j,k} (32 dims), twiddle diffs\n");
 }
 
 // ============================================================================
-// Test 2: Subfield-Collapse Identities s_{8+r}(x) = s_r(s_8(x)), s_{16+r}(x) = s_r(s_{16}(x))
+// Test 2: Subfield-Collapse Identities s_{8+r}, s_{16+r}, and s_{24+r}(x) = s_r(x >> 24)
 // ============================================================================
 void test_subfield_collapse_identities() {
     using namespace cheetah;
@@ -211,22 +237,31 @@ void test_subfield_collapse_identities() {
     }
 
     // All 32 F_2-basis vectors of GF(2^32) + 4,096 random GF(2^32) elements:
-    //   s_{16}(A0 + A1*v) == A1, s_{8+r}(x) == s_r(s_8(x)), s_{16+r}(x) == s_r(s_{16}(x)).
+    //   s_{16}(A0 + A1*v) == A1, s_{24}(x) == x >> 24, s_{32}(x) == 0,
+    //   s_{8+r}(x) == s_r(s_8(x)), s_{16+r}(x) == s_r(s_{16}(x)), s_{24+r}(x) == s_r(s_{24}(x)).
     SplitMix64 rng(0xCAFEBABE00112233ull);
     for (uint32_t idx = 0u; idx < 32u + 4096u; ++idx) {
         const uint32_t x = (idx < 32u) ? (uint32_t{1u} << idx) : rng.next_u32();
         const uint32_t s8 = eval_s_direct_gf32(8u, x);
         const uint32_t s16 = eval_s_direct_gf32(16u, x);
+        const uint32_t s24 = eval_s_direct_gf32(24u, x);
         REQUIRE(s16 == static_cast<uint32_t>(gf32_hi16(x)));
         REQUIRE(eval_s_gf32(16u, x) == s16);
+        REQUIRE(s24 == (x >> 24u));
+        REQUIRE(eval_s_gf32(24u, x) == s24);
+        REQUIRE(eval_s_direct_gf32(32u, x) == 0u);
+        REQUIRE(eval_s_gf32(32u, x) == 0u);
         for (uint32_t r = 0u; r < 8u; ++r) {
             REQUIRE(eval_s_direct_gf32(8u + r, x) == eval_s_direct_gf32(r, s8));
             REQUIRE(eval_s_direct_gf32(16u + r, x) == eval_s_direct_gf32(r, s16));
             REQUIRE(eval_s_gf32(16u + r, x) == eval_s_direct_gf32(16u + r, x));
+            const uint32_t s24r_dir = eval_s_direct_gf32(24u + r, x);
+            REQUIRE(s24r_dir == static_cast<uint32_t>(eval_s_direct_gf8(r, static_cast<uint8_t>(s24))));
+            REQUIRE(eval_s_gf32(24u + r, x) == s24r_dir);
         }
     }
 
-    std::printf("[PASS] Subfield-collapse identities s_{8+r}(x)=s_r(s_8(x)) and s_{16+r}(x)=s_r(s_{16}(x))\n");
+    std::printf("[PASS] Subfield-collapse identities s_{8+r}, s_{16+r}, s_{24+r}(x)=s_r(x>>24), s_32(x)=0\n");
 }
 
 // ============================================================================
@@ -347,6 +382,7 @@ void test_field_axioms_and_tables() {
 
         const uint32_t ab = gf32_mul(a, b);
         REQUIRE(ab == gf32_mul(b, a));
+        REQUIRE(ab == gf32_mul_log(a, b));
         REQUIRE(ab == gf32_mul_twiddle(a, tw));
         REQUIRE(gf32_mul(ab, c) == gf32_mul(a, gf32_mul(b, c)));
         REQUIRE(gf32_mul(a, gf32_add(b, c)) == gf32_add(gf32_mul(a, b), gf32_mul(a, c)));
@@ -377,9 +413,23 @@ void test_field_axioms_and_tables() {
         }
         if (b != 0u) {
             const uint32_t inv_b = gf32_inv(b);
+            REQUIRE(inv_b == gf32_inv_log(b));
             REQUIRE(gf32_mul(b, inv_b) == 1u);
             REQUIRE(gf32_div(ab, b) == a);
         }
+    }
+    // Explicitly test gf32_mul_log 3-log sum >= 131070 boundary (max log(a1)+log(b1)+log(beta)).
+    {
+        const auto& tbl16 = gf16_log_exp_tables();
+        const uint16_t max_log_el = tbl16.exp_table[kMod65535 - 1u];
+        const uint32_t hi_max = gf32_pack(0x1234u, max_log_el);
+        const uint32_t hi_max2 = gf32_pack(0xABCDu, tbl16.exp_table[kMod65535 - 2u]);
+        REQUIRE(gf32_mul_log(hi_max, hi_max) == gf32_mul(hi_max, hi_max));
+        REQUIRE(gf32_mul_log(hi_max, hi_max2) == gf32_mul(hi_max, hi_max2));
+        REQUIRE(gf32_mul_log(0xFFFFFFFFu, 0xFFFFFFFFu) == gf32_mul(0xFFFFFFFFu, 0xFFFFFFFFu));
+        REQUIRE(gf32_mul_log(0x00010000u, 0xFFFF0000u) == gf32_mul(0x00010000u, 0xFFFF0000u));
+        REQUIRE(gf32_inv_log(0u) == 0u);
+        REQUIRE(gf32_inv_log(0xFFFFFFFFu) == gf32_inv(0xFFFFFFFFu));
     }
     for (size_t k = 0u; k < 7u; ++k) {
         REQUIRE(tw32_kind_counts[k] > 0u);
@@ -489,22 +539,28 @@ void test_fwht_and_locators() {
         REQUIRE(mul_mod65535(canon_mod65535(static_cast<uint32_t>(n)), inv_pow2_mod65535(n)) == 1u);
     }
 
-    // 4c. Scalar vs AVX2 bit-exact parity for FWHT & mul_mod across all power-of-two sizes
+    // 4c. Scalar vs AVX2 vs AVX-512 bit-exact parity for FWHT & mul_mod across all power-of-two sizes
     const bool host_has_avx2 = isa_supported(IsaLevel::Avx2);
+    const bool host_has_avx512 = isa_supported(IsaLevel::Avx512);
     for (uint32_t k = 0u; k <= 8u; ++k) {
         const size_t n = size_t{1u} << k;
-        std::vector<uint32_t> a_s(n), a_v(n), b(n);
+        std::vector<uint32_t> a_s(n), a_v(n), a_z(n), b(n);
         for (size_t i = 0u; i < n; ++i) {
             // Mix canonical and non-canonical (255, 0xFFFFFFFF) inputs
             const uint32_t val = (i % 13u == 0u) ? 255u : ((i % 17u == 0u) ? 0xFFFFFFFFu : rng.next_u32());
             a_s[i] = val;
             a_v[i] = val;
+            a_z[i] = val;
             b[i] = (i % 11u == 0u) ? 255u : rng.next_u32();
         }
         fwht_mod255_scalar(a_s.data(), n);
         if (host_has_avx2) {
             fwht_mod255_avx2(a_v.data(), n);
             REQUIRE(a_s == a_v);
+        }
+        if (host_has_avx512) {
+            fwht_mod255_avx512(a_z.data(), n);
+            REQUIRE(a_s == a_z);
         }
         for (size_t i = 0u; i < n; ++i) {
             REQUIRE(a_s[i] < 255u);
@@ -514,21 +570,30 @@ void test_fwht_and_locators() {
             mul_mod255_array_avx2(a_v.data(), b.data(), n);
             REQUIRE(a_s == a_v);
         }
+        if (host_has_avx512) {
+            mul_mod255_array_avx512(a_z.data(), b.data(), n);
+            REQUIRE(a_s == a_z);
+        }
     }
 
     for (uint32_t k = 0u; k <= 16u; ++k) {
         const size_t n = size_t{1u} << k;
-        std::vector<uint32_t> a_s(n), a_v(n), b(n);
+        std::vector<uint32_t> a_s(n), a_v(n), a_z(n), b(n);
         for (size_t i = 0u; i < n; ++i) {
             const uint32_t val = (i % 29u == 0u) ? 65535u : ((i % 31u == 0u) ? 0xFFFFFFFFu : rng.next_u32());
             a_s[i] = val;
             a_v[i] = val;
+            a_z[i] = val;
             b[i] = (i % 23u == 0u) ? 65535u : rng.next_u32();
         }
         fwht_mod65535_scalar(a_s.data(), n);
         if (host_has_avx2) {
             fwht_mod65535_avx2(a_v.data(), n);
             REQUIRE(a_s == a_v);
+        }
+        if (host_has_avx512) {
+            fwht_mod65535_avx512(a_z.data(), n);
+            REQUIRE(a_s == a_z);
         }
         for (size_t i = 0u; i < n; ++i) {
             REQUIRE(a_s[i] < 65535u);
@@ -538,13 +603,17 @@ void test_fwht_and_locators() {
             mul_mod65535_array_avx2(a_v.data(), b.data(), n);
             REQUIRE(a_s == a_v);
         }
+        if (host_has_avx512) {
+            mul_mod65535_array_avx512(a_z.data(), b.data(), n);
+            REQUIRE(a_s == a_z);
+        }
     }
 
     // Worst-case FWHT overflow stress: all-254 (size 256 & 8192 > 4096 tile) and all-65534 (size 65536),
     // where unreduced sums would exceed INT32_MAX (65534 * 65536 = 4,294,836,224).
     // Exact mathematical FWHT of constant vector [c, c, ..., c] is [N*c mod M, 0, 0, ..., 0].
     {
-        std::vector<uint32_t> c8_s(256u, 254u), c8_v(256u, 254u);
+        std::vector<uint32_t> c8_s(256u, 254u), c8_v(256u, 254u), c8_z(256u, 254u);
         fwht_mod255_scalar(c8_s.data(), 256u);
         REQUIRE(c8_s[0] == 254u);  // 256 * 254 == 1 * 254 (mod 255)
         for (size_t i = 1u; i < 256u; ++i) REQUIRE(c8_s[i] == 0u);
@@ -552,19 +621,27 @@ void test_fwht_and_locators() {
             fwht_mod255_avx2(c8_v.data(), 256u);
             REQUIRE(c8_s == c8_v);
         }
+        if (host_has_avx512) {
+            fwht_mod255_avx512(c8_z.data(), 256u);
+            REQUIRE(c8_s == c8_z);
+        }
 
         // > 4096 tile test for mod-255 FWHT (size 8192)
-        std::vector<uint32_t> big8_s(8192u), big8_v(8192u);
+        std::vector<uint32_t> big8_s(8192u), big8_v(8192u), big8_z(8192u);
         for (size_t i = 0u; i < 8192u; ++i) {
-            big8_s[i] = big8_v[i] = rng.next_u32();
+            big8_s[i] = big8_v[i] = big8_z[i] = rng.next_u32();
         }
         fwht_mod255_scalar(big8_s.data(), 8192u);
         if (host_has_avx2) {
             fwht_mod255_avx2(big8_v.data(), 8192u);
             REQUIRE(big8_s == big8_v);
         }
+        if (host_has_avx512) {
+            fwht_mod255_avx512(big8_z.data(), 8192u);
+            REQUIRE(big8_s == big8_z);
+        }
 
-        std::vector<uint32_t> c16_s(65536u, 65534u), c16_v(65536u, 65534u);
+        std::vector<uint32_t> c16_s(65536u, 65534u), c16_v(65536u, 65534u), c16_z(65536u, 65534u);
         fwht_mod65535_scalar(c16_s.data(), 65536u);
         REQUIRE(c16_s[0] == 65534u);  // 65536 * 65534 == 1 * 65534 (mod 65535)
         for (size_t i = 1u; i < 65536u; ++i) REQUIRE(c16_s[i] == 0u);
@@ -572,14 +649,18 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx2(c16_v.data(), 65536u);
             REQUIRE(c16_s == c16_v);
         }
+        if (host_has_avx512) {
+            fwht_mod65535_avx512(c16_z.data(), 65536u);
+            REQUIRE(c16_s == c16_z);
+        }
     }
 
-    // Aliased mul_mod*_array(p, p, n) & non-pow2 lengths (1, 7, 8, 9, 15, 16, 17)
-    for (size_t len : {size_t{1}, size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17}}) {
-        std::vector<uint32_t> p8_s(len), p8_v(len), p16_s(len), p16_v(len);
+    // Aliased mul_mod*_array(p, p, n) & non-pow2 lengths (1, 7, 8, 9, 15, 16, 17, 31, 33)
+    for (size_t len : {size_t{1}, size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17}, size_t{31}, size_t{33}}) {
+        std::vector<uint32_t> p8_s(len), p8_v(len), p8_z(len), p16_s(len), p16_v(len), p16_z(len);
         for (size_t i = 0u; i < len; ++i) {
-            p8_s[i] = p8_v[i] = rng.next_u32();
-            p16_s[i] = p16_v[i] = rng.next_u32();
+            p8_s[i] = p8_v[i] = p8_z[i] = rng.next_u32();
+            p16_s[i] = p16_v[i] = p16_z[i] = rng.next_u32();
         }
         mul_mod255_array_scalar(p8_s.data(), p8_s.data(), len);
         mul_mod65535_array_scalar(p16_s.data(), p16_s.data(), len);
@@ -588,6 +669,12 @@ void test_fwht_and_locators() {
             mul_mod65535_array_avx2(p16_v.data(), p16_v.data(), len);
             REQUIRE(p8_s == p8_v);
             REQUIRE(p16_s == p16_v);
+        }
+        if (host_has_avx512) {
+            mul_mod255_array_avx512(p8_z.data(), p8_z.data(), len);
+            mul_mod65535_array_avx512(p16_z.data(), p16_z.data(), len);
+            REQUIRE(p8_s == p8_z);
+            REQUIRE(p16_s == p16_z);
         }
     }
 
@@ -602,6 +689,11 @@ void test_fwht_and_locators() {
         if (host_has_avx2) {
             fwht_mod255_avx2(copy.data(), 3u);
             fwht_mod65535_avx2(copy.data(), 3u);
+            REQUIRE(copy == guard);
+        }
+        if (host_has_avx512) {
+            fwht_mod255_avx512(copy.data(), 3u);
+            fwht_mod65535_avx512(copy.data(), 3u);
             REQUIRE(copy == guard);
         }
     }
@@ -812,14 +904,27 @@ void test_dispatch_workspace_and_thread_pool() {
     REQUIRE(has_forced_isa());
     REQUIRE(active_isa() == IsaLevel::Scalar);
 
-    if (isa_supported(IsaLevel::Avx2)) {
-        REQUIRE(set_forced_isa(IsaLevel::Avx2));
-        REQUIRE(active_isa() == IsaLevel::Avx2);
+    const IsaLevel all_isas[] = {
+        IsaLevel::Scalar,
+        IsaLevel::Neon,
+        IsaLevel::Ssse3,
+        IsaLevel::Avx128,
+        IsaLevel::Avx2,
+        IsaLevel::Avx2Gfni,
+        IsaLevel::Avx512,
+        IsaLevel::Avx512Gfni,
+    };
+    for (IsaLevel lvl : all_isas) {
+        if (isa_supported(lvl)) {
+            REQUIRE(set_forced_isa(lvl));
+            REQUIRE(active_isa() == lvl);
+            REQUIRE(std::strcmp(isa_name(lvl), isa_level_name(lvl)) == 0);
+        } else {
+            REQUIRE(!set_forced_isa(lvl));
+        }
     }
-    if (isa_supported(IsaLevel::Avx2Gfni)) {
-        REQUIRE(set_forced_isa(IsaLevel::Avx2Gfni));
-        REQUIRE(active_isa() == IsaLevel::Avx2Gfni);
-    }
+    REQUIRE(set_forced_isa(IsaLevel::Scalar));
+    REQUIRE(active_isa() == IsaLevel::Scalar);
 
     {
         ScopedIsaOverride s1(IsaLevel::Scalar);

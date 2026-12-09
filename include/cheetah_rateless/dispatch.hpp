@@ -17,9 +17,14 @@ namespace cheetah {
 [[nodiscard]] IsaLevel supported_isa() noexcept;
 
 // True iff the host CPU & OS safely support executing `level`.
-//   - Scalar   : always true
-//   - Avx2     : OSXSAVE + XCR0[YMM] + AVX + AVX2 + SSSE3 + PCLMULQDQ
-//   - Avx2Gfni : Avx2 + GFNI + VPCLMULQDQ
+//   - Scalar     : always true
+//   - Neon       : ARM64 ASIMD / NEON
+//   - Ssse3      : x86-64 SSSE3 + PCLMULQDQ
+//   - Avx128     : Ssse3 + OSXSAVE + XCR0[YMM] + AVX
+//   - Avx2       : Avx128 + SSE4.1 + SSE4.2 + POPCNT + AVX2
+//   - Avx2Gfni   : Avx2 + GFNI + VPCLMULQDQ
+//   - Avx512     : Avx2 + XCR0[ZMM/opmask] + AVX512F + AVX512BW + AVX512VL + AVX512DQ
+//   - Avx512Gfni : Avx512 + GFNI + VPCLMULQDQ
 [[nodiscard]] bool isa_supported(IsaLevel level) noexcept;
 
 // Currently active ISA level (returns the forced override if set, else supported_isa()).

@@ -5,10 +5,10 @@
 Serval unites two complementary algebraic erasure codecs behind one clean C++20 API (`#include <serval.hpp>`, `namespace serval`, with zero-overhead `cheetah_rateless` compatibility aliases), zero exceptions (`-fno-exceptions`), zero RTTI (`-fno-rtti`), and zero hot-path heap allocations:
 
 1. **Mode 1 — Exact-MDS Horizon-Free Block Fountain (`serval::FountainEncoder` / `serval::FountainDecoder`):**
-   - **0.000% reception overhead:** Any `K` distinct packets (systematic or repair, out to `packet_id > 5,000,000` across the full `2^24 = 16,777,216` domain, supporting `1 <= K <= 8,388,608` repairable source packets and arbitrary payload lengths `S >= 1` bytes) reconstruct the source block bit-for-bit with **zero** probabilistic overhead (`0 / 10,000` exact-`K` decode failures).
-   - **Zero-shuffle lazy field escalation (Theorem 1.1):** Starts in pure `GF(2^8)` (`0.50` muls/B/stage) and escalates lazily to `GF(2^16)` (`coord >= 256`) and `GF(2^32)` (`coord >= 65,536`) with **zero** byte shuffling and **zero** `IFFT_0` recomputation.
+   - **0.000% reception overhead across the full $2^{32}$ horizon:** Any `K` distinct packets (systematic or repair across the full `2^32 = 4,294,967,296` field coordinate horizon `0..0xFFFFFFFF`, supporting **all** `1 <= K <= 16,777,215` repairable source packets — up to `4,278,190,080` distinct repairs even at `K = 16,777,215` — and arbitrary payload lengths `S >= 1` bytes) reconstruct the source block bit-for-bit with **zero** probabilistic overhead (`0 / 10,000` exact-`K` decode failures).
+   - **Zero-shuffle lazy field escalation (Theorem 1.1):** Starts in pure `GF(2^8)` (`0.50` muls/B/stage) and escalates lazily to `GF(2^16)` (`coord >= 256`) and `GF(2^32)` (`coord >= 65,536`, all the way to `coord = 4,294,967,295`) with **zero** byte shuffling and **zero** `IFFT_0` recomputation.
    - **Streaming online encoding & `w^1` micro-batched emission:** Incremental `ctz(idx + 1)` online tournament `IFFT_0` minimizes time-to-first-repair-packet, while `w^1` subtree-skipping emits aligned repair micro-batches in `O(T + B_emit log B_emit)`.
-   - **Adaptive horizon-free decoding:** Automatically dispatches across Direct Tiled Cauchy (`e_0 <= tau_direct`), Forward Residual Subtraction (`tau_direct < e_0 <= 4*sqrt(K)`), `O(K log K)` Swap-Ratio Coset-FFT (`C_b^{-2}` dense-block absorption), and `O(k_s log^2 k_s)` frequency-cached subproduct-tree payload merges (handling >99.9% scattered loss out to `packet_id = 5,000,000+` with zero `O(max_packet_id)` state).
+   - **Adaptive horizon-free decoding:** Automatically dispatches across Direct Tiled Cauchy (`e_0 <= tau_direct`), Forward Residual Subtraction (`tau_direct < e_0 <= 4*sqrt(K)`), `O(K log K)` Swap-Ratio Coset-FFT (`C_b^{-2}` dense-block absorption), and `O(k_s log^2 k_s)` frequency-cached subproduct-tree payload merges (handling >99.9% scattered loss out to `coord = 0xFFFFFFFF` with zero `O(max_packet_id)` state).
 
 2. **Mode 2 — Zero-Delay Causal Sliding-Window Streaming FEC (`serval::StreamEncoder` / `serval::StreamDecoder`):**
    - **Zero block-buffering latency:** Protects infinite packet streams over a causal sliding window `16 <= W <= 16,384` (arbitrary `S >= 1` bytes), ingesting source packets and emitting repairs on demand without waiting for block boundaries.
@@ -24,12 +24,17 @@ Serval unites two complementary algebraic erasure codecs behind one clean C++20 
 
 ## Engineering Highlights
 
-- **Strict Per-TU ISA Isolation & Runtime CPUID Dispatch:**
+- **Strict Per-TU Multi-ISA Isolation & Runtime CPUID / Auxval Dispatch (8 ISAs):**
+  - `AVX-512+GFNI` (`-mavx512f -mavx512bw -mavx512vl -mavx512dq -mgfni -mvpclmulqdq`, 512-bit ZMM `vgf2p8mulb` / `vgf2p8affineqb` + AVX-512 FWHT),
+  - Pure `AVX-512` (`-mavx512f -mavx512bw -mavx512vl -mavx512dq`, 512-bit `vpshufb` split-nibble LUTs + AVX-512 FWHT, **0** GFNI),
   - `AVX2+GFNI` (`-mavx2 -mgfni -mvpclmulqdq`, VEX-only, **0** EVEX/ZMM instructions),
-  - Pure `AVX2` (`-mavx2 -mssse3 -mpclmul`, `vpshufb` split-nibble LUTs, **0** GFNI/EVEX),
+  - Pure `AVX2` (`-mavx2 -mssse3 -mpclmul`, 256-bit `vpshufb` split-nibble LUTs, **0** GFNI/EVEX),
+  - `AVX-128` (`-mavx -mssse3 -mpclmul`, 128-bit VEX `vpshufb`, **0** AVX2/YMM),
+  - `SSSE3` (`-mssse3 -mpclmul`, legacy 128-bit XMM `pshufb`, **0** VEX/AVX),
+  - `ARM64 NEON` (`vtbl1q_u8` 128-bit split-nibble LUTs on AArch64 / Apple Silicon),
   - Portable `Scalar` C++20 (baseline x86-64 / any C++20 target).
-  - Baseline TUs contain **0** SIMD instructions; AVX2 and AVX2+GFNI leaf TUs emit **0** weak COMDAT symbols (Release `-O3` and Debug `-O0`) and **0** YMM/XMM stack spills in hot inner loops.
-  - 100% bit-exact cross-ISA parity (`Scalar == AVX2 == AVX2+GFNI`) across all packet sizes and thread counts.
+  - Baseline TUs contain **0** SIMD instructions; SIMD leaf TUs emit **0** weak COMDAT symbols (Release `-O3` and Debug `-O0`) and **0** register stack spills in hot inner loops.
+  - 100% bit-exact cross-ISA parity (`Scalar == SSSE3 == AVX-128 == AVX2 == AVX2+GFNI == AVX-512 == AVX-512+GFNI` on x86-64; `Scalar == NEON` on ARM64) across all packet sizes and thread counts.
 - **Zero-Allocation Hot Paths (`serval::Workspace`):** All encoder/decoder state, subproduct trees, FWHT buffers, and transform scratch carve deterministically from reusable 64-byte-aligned bump arenas (owned or `Workspace::from_external`) with scoped RAII rewinds and Zen 5 1 KB alias-free row strides (`alias_free_row_stride`).
 - **64-Core CCD-Aware Parallelism (`serval::ThreadPool`):** Lightweight zero-dependency C++20 thread pool with physical-core affinity pinning (`AffinityPolicy::PhysicalFirst`) and empirically calibrated CCD footprint caps (`< 256 KiB -> 1T`, `256 KiB..16 MiB -> 1 CCD <= 8T`, `16..48 MiB -> 2–4 CCDs <= 32T`, `>= 48 MiB -> 4–8 CCDs` zero-barrier column slabs).
 
@@ -55,7 +60,7 @@ See **[BENCHMARKS.md](BENCHMARKS.md)** for full single-core, 8/32/64-core, horiz
 #include <vector>
 
 int main() {
-    const uint32_t K = 100;   // Any 1 <= K <= 8,388,608 (T = 128)
+    const uint32_t K = 100;   // Any 1 <= K <= 16,777,215 (T = 128, repairs out to coord 0xFFFFFFFF)
     const size_t S = 1409;    // Arbitrary payload size (odd or aligned)
 
     std::vector<uint8_t> src(K * S);
@@ -220,12 +225,12 @@ include/
 src/
   workspace.cpp              # 64B-aligned bump arena (strict baseline ISA)
   cheetah_rateless_cpu.cpp   # Runtime CPUID ISA detection & override
-  internal/core/             # Artin-Schreier tower tables, FWHT (Scalar + AVX2), empirical thresholds.hpp
-  internal/kernels/          # 3-ISA compute kernels (Scalar, pure-AVX2 vpshufb, VEX AVX2+GFNI)
-  internal/poly/             # Novel-basis subproduct trees, Swap-Ratio locators, Regime C merge, Cauchy weights
+  internal/core/             # Full 32-dim Artin-Schreier tower tables, FWHT (Scalar/AVX2/AVX-512), thresholds.hpp
+  internal/kernels/          # 8-ISA compute kernels (Scalar, NEON, SSSE3, AVX-128, AVX2, AVX2+GFNI, AVX-512, AVX-512+GFNI)
+  internal/poly/             # Novel-basis subproduct trees, Swap-Ratio locators (2^32 horizon), Regime C merge, Cauchy weights
   internal/fountain/         # Mode 1 FountainEncoder & FountainDecoder
   internal/stream/           # Mode 2 StreamEncoder & StreamDecoder
-tests/                       # Unit tests, algebraic theorem suite, differential 3-ISA fuzzing
+tests/                       # Unit tests, algebraic theorem suite, differential multi-ISA fuzzing
 examples/                    # Mode 1, Mode 2, and 64-core ThreadPool runnable examples
 bench/
   bench_rateless.cpp         # Native Serval benchmark suite (1/8/32/64-core, MC, Cauchy baseline)

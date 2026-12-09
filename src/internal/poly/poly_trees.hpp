@@ -37,6 +37,14 @@ void lch_ifft_scalar_gf16(uint16_t* buf, uint32_t size, uint16_t shift) noexcept
 void lch_fft_scalar_gf32(uint32_t* buf, uint32_t size, uint32_t shift) noexcept;
 void lch_ifft_scalar_gf32(uint32_t* buf, uint32_t size, uint32_t shift) noexcept;
 
+// Evaluate a novel-basis polynomial with GF(2^16) coefficients `in_poly16[0..size-1]`
+// on the GF(2^32) coset `shift ^ V_q` (`size = 2^q`), writing results to `out32[0..size-1]`.
+// Top stages stay strictly inside GF(2^8)/GF(2^16) until the first Tier-32 stage (Theorem 1.0).
+void lch_fft_scalar_gf32_from_gf16(const uint16_t* in_poly16,
+                                   uint32_t* out32,
+                                   uint32_t size,
+                                   uint32_t shift) noexcept;
+
 // Zero-multiply in-place novel-basis formal derivative supporting ANY `len`
 // (including non-power-of-two `len = T + 1`, where R'[0] ^= R[T] and R'[T] = 0).
 void deriv_novel_scalar_gf8(uint8_t* poly, size_t len) noexcept;
@@ -268,21 +276,24 @@ bool compute_swap_ratio_locators_gf8(uint32_t T_domain,
                                      const uint32_t* repair_coords,
                                      uint32_t e0,
                                      SwapRatioLocators<uint8_t>& out,
-                                     Workspace& ws) noexcept;
+                                     Workspace& ws,
+                                     SubproductTree<uint8_t>* out_r_tree = nullptr) noexcept;
 
 bool compute_swap_ratio_locators_gf16(uint32_t T_domain,
                                       const uint32_t* lost_sys,
                                       const uint32_t* repair_coords,
                                       uint32_t e0,
                                       SwapRatioLocators<uint16_t>& out,
-                                      Workspace& ws) noexcept;
+                                      Workspace& ws,
+                                      SubproductTree<uint16_t>* out_r_tree = nullptr) noexcept;
 
 bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
                                       const uint32_t* lost_sys,
                                       const uint32_t* repair_coords,
                                       uint32_t e0,
                                       SwapRatioLocators<uint32_t>& out,
-                                      Workspace& ws) noexcept;
+                                      Workspace& ws,
+                                      SubproductTree<uint32_t>* out_r_tree = nullptr) noexcept;
 
 // ============================================================================
 // 4. Mode 1 Regime C: Frequency-Cached Payload Subproduct Merge
@@ -303,6 +314,8 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
 
 template <typename T>
 struct SparsePayloadTree {
+    static constexpr uint32_t kMaxLeaf = 8u;
+
     SubproductTree<T> scalar_tree{};
     // For each internal node u (left_child[u] != kNoChild), let S = next_pow2(node_deg(u)):
     //   freq_left_offset[u]  -> S scalars: FFT(A_left,  S, shift = 0)
@@ -311,6 +324,12 @@ struct SparsePayloadTree {
     size_t* freq_right_offset = nullptr;
     uint32_t* node_fft_size = nullptr;
     T* freq_pool = nullptr;
+    // For each leaf node u with 2 <= d <= kMaxLeaf:
+    //   leaf_mat_offset[u] -> (d - 1) * d scalars in row-major order:
+    //   mat[j * d + k] = [X_bar_j] (A_u(x) / (x ^ r_{lo + k})) for j in [0, d-1), k in [0, d).
+    //   (Top row j == d - 1 is identically 1 because each quotient polynomial is monic.)
+    size_t* leaf_mat_offset = nullptr;
+    T* leaf_mat_pool = nullptr;
 
     [[nodiscard]] bool valid() const noexcept {
         if (!scalar_tree.valid()) {
@@ -319,10 +338,15 @@ struct SparsePayloadTree {
         if (scalar_tree.num_roots <= 1u) {
             return true;
         }
+        // Single-leaf multi-root tree (2 <= num_roots <= kMaxLeaf): no internal FFT nodes.
+        if (scalar_tree.left_child[0] == SubproductTree<T>::kNoChild) {
+            return leaf_mat_offset != nullptr && leaf_mat_pool != nullptr;
+        }
         return freq_left_offset != nullptr &&
                freq_right_offset != nullptr &&
                node_fft_size != nullptr &&
-               freq_pool != nullptr;
+               freq_pool != nullptr &&
+               leaf_mat_offset != nullptr;
     }
     [[nodiscard]] const T* A_sp_poly() const noexcept { return scalar_tree.root_poly(); }
     [[nodiscard]] size_t A_sp_len() const noexcept { return scalar_tree.root_poly_len(); }
@@ -348,6 +372,19 @@ bool build_sparse_payload_tree_gf32(const uint32_t* repair_coords,
                                     uint32_t k_s,
                                     SparsePayloadTree<uint32_t>& out_tree,
                                     Workspace& ws) noexcept;
+
+// Reuse a caller-owned SubproductTree (whose leaves satisfy node_deg <= SparsePayloadTree::kMaxLeaf,
+// e.g. `out_r_tree` from `compute_swap_ratio_locators_gf*` in pure-sparse mode) without rebuilding it.
+// `scalar_tree`'s backing Workspace must outlive `out_tree`.
+bool build_sparse_payload_tree_from_tree_gf8(const SubproductTree<uint8_t>& scalar_tree,
+                                             SparsePayloadTree<uint8_t>& out_tree,
+                                             Workspace& ws) noexcept;
+bool build_sparse_payload_tree_from_tree_gf16(const SubproductTree<uint16_t>& scalar_tree,
+                                              SparsePayloadTree<uint16_t>& out_tree,
+                                              Workspace& ws) noexcept;
+bool build_sparse_payload_tree_from_tree_gf32(const SubproductTree<uint32_t>& scalar_tree,
+                                              SparsePayloadTree<uint32_t>& out_tree,
+                                              Workspace& ws) noexcept;
 
 // Merge weighted payloads `weighted_rows` (k_s rows) into `out_N_slab` (first k_s rows
 // hold novel-basis coefficients of N_sp(x) on [byte_begin, byte_end)).

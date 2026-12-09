@@ -2,7 +2,7 @@
 
 This document presents the **first-principles mathematical theory, exact algebraic proofs, and golden regression vectors** behind **Cheetah-Rateless** — a dual-mode exact-MDS rateless erasure coding library uniting:
 
-- **Mode 1 (`FountainEncoder` / `FountainDecoder`):** A **horizon-free, exact-MDS block fountain** supporting $1 \le K \le 8{,}388{,}608$ ($2^{23}$) repairable source packets (and source-only blocks up to $2^{24} - 1$), arbitrary payload lengths $S \ge 1$ bytes, **0.000% reception overhead** (any $K$ distinct packets reconstruct the block bit-for-bit, out to packet IDs $> 10^7$), zero-shuffle lazy field escalation across $\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}$, $O(T + B_{\mathrm{emit}} \log B_{\mathrm{emit}})$ micro-batched repair emission, and $O(K \log K)$ horizon-free Swap-Ratio decoding.
+- **Mode 1 (`FountainEncoder` / `FountainDecoder`):** A **horizon-free, exact-MDS block fountain** supporting $1 \le K \le 16{,}777{,}215$ ($2^{24} - 1$) repairable source packets, arbitrary payload lengths $S \ge 1$ bytes, **0.000% reception overhead** (any $K$ distinct packets across the full $2^{32} = 4{,}294{,}967{,}296$ field coordinate horizon — up to $4{,}278{,}190{,}080$ distinct repairs even at $K = 16{,}777{,}215$ — reconstruct the block bit-for-bit), zero-shuffle lazy field escalation across $\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}$, $O(T + B_{\mathrm{emit}} \log B_{\mathrm{emit}})$ micro-batched repair emission, and $O(K \log K)$ horizon-free Swap-Ratio decoding.
 - **Mode 2 (`StreamEncoder` / `StreamDecoder`):** A **zero-delay causal sliding-window streaming FEC** supporting $16 \le W \le 16{,}384$ active packets, zero block-buffering latency, unshifted pure-$\mathbb{F}_{2^8}$ Origin-Translated Subspace-Cauchy chunk transforms, collision-free keyed parity cosets, and a 3-stage causal staircase peeler with $O(E^2)$ / $O(E \log^2 E)$ closed-form Cauchy burst recovery.
 
 > **Architectural lineage:** All finite-field constants, byte/element packing orders, Artin–Schreier Cantor basis vectors, vanishing polynomials, GFNI affine matrix orientations, and subfield-collapsed `PhiLCH16` / `PhiLCH32` additive FFT conventions match **Cheetah-RS** (`catid/cheetah`) bit-for-bit.
@@ -25,15 +25,15 @@ This document presents the **first-principles mathematical theory, exact algebra
 | Symbol | Meaning |
 | :--- | :--- |
 | $\mathbb{F}_{2^b} = \mathrm{GF}(2^b)$ | Binary finite field of extension degree $b \in \{8, 16, 32\}$; addition and subtraction both equal bitwise XOR ($\oplus$). |
-| $K, S$ | Source block packet count ($1 \le K \le 2^{23}$ repairable; $2^{23} < K < 2^{24}$ source-only since $T = 2^{24}$ leaves $0$ repair coordinates in $W_{24}$) and packet payload size in bytes ($S \ge 1$, arbitrary odd or aligned). |
-| $T = 2^t = \operatorname{next\_pow2}(K)$ | Power-of-two Block-0 domain size ($K \le T \le 2^{24}$); shortened slots $[K, T)$ carry known value $0$. |
+| $K, S$ | Source block packet count ($1 \le K \le 2^{24} - 1 = 16{,}777{,}215$, ALL repairable out to coordinate $2^{32} - 1 = \texttt{0xFFFFFFFF}$!) and packet payload size in bytes ($S \ge 1$, arbitrary odd or aligned). |
+| $T = 2^t = \operatorname{next\_pow2}(K)$ | Power-of-two Block-0 transform domain size ($K \le T \le 2^{24} = 16{,}777{,}216$); shortened slots $[K, T)$ carry known value $0$. |
 | $L = \lceil S / 4 \rceil$ | Quarter-plane byte length per packet; internal SIMD plane row stride is $L_{\mathrm{stride}} = \operatorname{alias\_free\_row\_stride}(L, 64)$ (64B-aligned with $+64\,\mathrm{B}$ padding whenever $L_{\mathrm{stride}} \equiv 0 \pmod{1024}$ to prevent L1d/L2 set-associativity aliasing). |
-| $W_{24} = \operatorname{span}_{\mathbb{F}_2}(v_0, \dots, v_{23})$ | 24-dimensional Frobenius-aligned Artin–Schreier Cantor subspace inside $\mathbb{F}_{2^{32}}$. |
-| $V_j = \operatorname{span}_{\mathbb{F}_2}(v_0, \dots, v_{j-1})$ | $j$-dimensional prefix subspace of $W_{24}$ ($\lvert V_j \rvert = 2^j$, $V_0 = \{0\}$). |
-| $\omega_i = \bigoplus_{j : (i \gg j)\,\&\,1} v_j$ | $\mathbb{F}_2$-linear evaluation bijection $\{0, \dots, 2^{24}-1\} \xrightarrow{\sim} W_{24}$ ($\omega_0 = 0$, $\omega_{i \oplus e} = \omega_i \oplus \omega_e$). |
-| $s_j(x), \rho_j, \kappa_j$ | Monic vanishing polynomial on $V_j$, normalization constant $\rho_j = s_j(v_j) = 1$, and formal derivative $\kappa_j = s'_j(x) = 1$. |
-| $\bar{X}_k(x) = \prod_{j : (k \gg j)\,\&\,1} s_j(x)$ | Lin–Chung–Han (LCH) monic novel polynomial basis of degree $k$ ($0 \le k < 2^{24}$). |
-| $S_0, L_0, R_{\mathrm{set}}$ | Mode 1 surviving systematic indices $S_0 \subseteq [0, K)$, lost systematic indices $L_0 = [0, K) \setminus S_0$ ($\lvert L_0 \rvert = e_0$), and received repair coordinates $R_{\mathrm{set}} \subset [T, 2^{24})$ ($\lvert R_{\mathrm{set}} \rvert = e_0$). |
+| $W_{32} = \operatorname{span}_{\mathbb{F}_2}(v_0, \dots, v_{31}) = \mathbb{F}_{2^{32}}$ | Full 32-dimensional Frobenius-aligned Artin–Schreier Cantor basis spanning **all** $2^{32} = 4{,}294{,}967{,}296$ elements of $\mathbb{F}_{2^{32}}$. |
+| $V_j = \operatorname{span}_{\mathbb{F}_2}(v_0, \dots, v_{j-1})$ | $j$-dimensional prefix subspace of $W_{32}$ ($\lvert V_j \rvert = 2^j$, $V_0 = \{0\}$, $V_8 = \mathbb{F}_{2^8}$, $V_{16} = \mathbb{F}_{2^{16}}$, $V_{32} = \mathbb{F}_{2^{32}}$). |
+| $\omega_i = \bigoplus_{j : (i \gg j)\,\&\,1} v_j$ | $\mathbb{F}_2$-linear evaluation bijection $\{0, \dots, 2^{32}-1\} \xrightarrow{\sim} \mathbb{F}_{2^{32}}$ ($\omega_0 = 0$, $\omega_{i \oplus e} = \omega_i \oplus \omega_e$). |
+| $s_j(x), \rho_j, \kappa_j$ | Monic vanishing polynomial on $V_j$, normalization constant $\rho_j = s_j(v_j) = 1$, and formal derivative $\kappa_j = s'_j(x) = 1$ across all $32$ stages ($0 \le j < 32$). |
+| $\bar{X}_k(x) = \prod_{j : (k \gg j)\,\&\,1} s_j(x)$ | Lin–Chung–Han (LCH) monic novel polynomial basis of degree $k$ ($0 \le k < 2^{24}$ for Block-0 transforms). |
+| $S_0, L_0, R_{\mathrm{set}}$ | Mode 1 surviving systematic indices $S_0 \subseteq [0, K)$, lost systematic indices $L_0 = [0, K) \setminus S_0$ ($\lvert L_0 \rvert = e_0$), and received repair coordinates $R_{\mathrm{set}} \subset [T, 2^{32})$ ($\lvert R_{\mathrm{set}} \rvert = e_0$). |
 | $W, G = 2^g, B_p = 2^p$ | Mode 2 causal sliding-window width ($16 \le W \le 16{,}384$), aligned source chunk size ($G \ge 16$), and parity micro-coset size ($p = 4, B_p = 16$). |
 | Conventions | Empty sums equal $0$; empty products equal $1$; $\deg(0) = -\infty$; `xor` / $\oplus$ denotes bitwise / $\mathbb{F}_2$ addition. |
 
@@ -132,17 +132,18 @@ A^{-1} = \frac{\phi_{16}(A)}{N_{32/16}(A)}.
 
 ---
 
-### 1.2 The 24-Dimensional Subspace $W_{24}$, Vanishing Polynomials $s_j(x)$, and Double Subfield Collapse
+### 1.2 Full 32-Dimensional Cantor Basis $W_{32} = \mathbb{F}_{2^{32}}$, Vanishing Polynomials $s_j(x)$, and Triple Subfield Collapse
 
-Define the 24 ordered $\mathbb{F}_2$-basis vectors $v_0, \dots, v_{23} \in \mathbb{F}_{2^{32}}$:
+Define all 32 ordered $\mathbb{F}_2$-basis vectors $v_0, \dots, v_{31} \in \mathbb{F}_{2^{32}}$:
 
 ```math
 v_j = \mathrm{cb}_8[j], \qquad
 v_{8 + j} = \mathrm{cb}_8[j] \cdot u = \mathrm{cb}_8[j] \ll 8, \qquad
-v_{16 + j} = \mathrm{cb}_8[j] \cdot v = \mathrm{cb}_8[j] \ll 16 \qquad (0 \le j < 8).
+v_{16 + j} = \mathrm{cb}_8[j] \cdot v = \mathrm{cb}_8[j] \ll 16, \qquad
+v_{24 + j} = \mathrm{cb}_8[j] \cdot u v = \mathrm{cb}_8[j] \ll 24 \qquad (0 \le j < 8).
 ```
 
-The evaluation bijection $\omega_i = \bigoplus_{j : (i \gg j)\,\&\,1} v_j$ maps $\{0, \dots, 2^{24}-1\}$ onto $W_{24} = \{ b_0 + b_1 u + b_2 v : b_0, b_1, b_2 \in \mathbb{F}_{2^8} \}$ (every coordinate in $W_{24}$ has byte-3 $b_3 = 0$, though intermediate products during $\mathbb{F}_{2^{32}}$ arithmetic fully occupy all 4 bytes including the $uv$ component).
+The evaluation bijection $\omega_i = \bigoplus_{j : (i \gg j)\,\&\,1} v_j$ maps $\{0, \dots, 2^{32}-1\}$ onto **all of $\mathbb{F}_{2^{32}}$** ($W_{32} = \{ b_0 + b_1 u + b_2 v + b_3 uv : b_0, b_1, b_2, b_3 \in \mathbb{F}_{2^8} \}$), applying the 256-entry Cantor-8 LUT independently to each of the 4 bytes of `idx` (with exact inverse `omega32_index`).
 
 Define the Artin–Schreier vanishing polynomials recursively by:
 
@@ -150,31 +151,34 @@ Define the Artin–Schreier vanishing polynomials recursively by:
 s_0(x) = x, \qquad s_{j+1}(x) = s_j(x)^2 \oplus s_j(x) \qquad (j \ge 0).
 ```
 
-#### Theorem 1.0 (Artin–Schreier Tower Vanishing & Subfield Collapse)
+#### Theorem 1.0 (Full 32-Dimensional Artin–Schreier Tower Vanishing & Triple Subfield Collapse)
 
-Over the tower $\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}$ with basis $v_0, \dots, v_{23}$:
+Over the tower $\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}$ with basis $v_0, \dots, v_{31}$:
 
 1. **Linearity & Lucas monomial expansion:** Every $s_j(x)$ is a monic $\mathbb{F}_2$-linearized polynomial of degree $2^j$ with coefficients strictly in $\mathbb{F}_2$:
    ```math
    s_j(x) \;=\; \sum_{r=0}^{j} \left[\binom{j}{r} \bmod 2\right] x^{2^r} \;=\; \bigoplus_{\substack{0 \le r \le j \\ (r \,\&\, j) = r}} x^{2^r}.
    ```
-   In particular, $s_8(x) = x^{2^8} \oplus x$ and $s_{16}(x) = x^{2^{16}} \oplus x$.
+   In particular, $s_8(x) = x^{2^8} \oplus x$, $s_{16}(x) = x^{2^{16}} \oplus x$, $s_{24}(x) = x^{2^{24}} \oplus x^{2^{16}} \oplus x^{2^8} \oplus x = s_8(s_{16}(x))$, and $s_{32}(x) = x^{2^{32}} \oplus x \equiv 0$ on $\mathbb{F}_{2^{32}}$.
 2. **Exact subfield projection identities:**
    - For every $a = a_0 + a_1 u \in \mathbb{F}_{2^{16}}$: $s_8(a) = \phi_8(a) \oplus a = a_1 \in \mathbb{F}_{2^8}$.
-   - For every $A = A_0 + A_1 v \in \mathbb{F}_{2^{32}}$: $s_{16}(A) = \phi_{16}(A) \oplus A = A_1 \in \mathbb{F}_{2^{16}}$, and $s_8(v) = u = \texttt{0x00000100}$.
-   - Composition holds identically on all of $\mathbb{F}_{2^{32}}$: $s_{8+r}(x) = s_r(s_8(x))$ and $s_{16+r}(x) = s_r(s_{16}(x))$ for every $r \ge 0$.
-3. **Triangular Cantor orthogonality & unit derivatives:** For all $0 \le k \le j < 24$:
+   - For every $A = A_0 + A_1 v = (b_0 + b_1 u) + (b_2 + b_3 u) v \in \mathbb{F}_{2^{32}}$:
+     $s_{16}(A) = \phi_{16}(A) \oplus A = A_1 \in \mathbb{F}_{2^{16}}$,
+     $s_{24}(A) = s_8(s_{16}(A)) = s_8(A_1) = b_3 = (A \gg 24) \in \mathbb{F}_{2^8}$,
+     and $s_8(v) = u = \texttt{0x00000100}$.
+   - Composition holds identically on all of $\mathbb{F}_{2^{32}}$: $s_{8+r}(x) = s_r(s_8(x))$, $s_{16+r}(x) = s_r(s_{16}(x))$, and $s_{24+r}(x) = s_r(s_{24}(x)) = s_r(x \gg 24)$ for every $r \ge 0$.
+3. **Triangular Cantor orthogonality & unit derivatives across all 32 dimensions:** For all $0 \le k \le j < 32$ ($528$ pairs, proved at compile time via `static_assert(verify_tower_cantor32_constexpr())`):
    ```math
    s_j(v_k) \;=\; \delta_{j, k} \;=\; \begin{cases} 0 & k < j, \\ 1 & k = j, \end{cases}
    \qquad \rho_j = s_j(v_j) = 1, \qquad \kappa_j = s'_j(x) = 1.
    ```
-4. **Universal $\mathbb{F}_4$-decoupled pairing:** For every even stage $2r$ ($r = 0, \dots, 11$), $s_{2r}(v_{2r+1}) = \texttt{0xBC} = w \in \mathbb{F}_4$.
+4. **Universal $\mathbb{F}_4$-decoupled pairing:** For every even stage $2r$ ($r = 0, \dots, 15$), $s_{2r}(v_{2r+1}) = \texttt{0xBC} = w \in \mathbb{F}_4$.
 
 **Proof.**
 1. Proceed by induction on $j$. For $j=0$, $s_0(x) = x = \binom{0}{0} x^{2^0}$. Assuming the formula holds for $j$, squaring in characteristic 2 shifts exponents $r \mapsto r + 1$, giving
-   $s_{j+1}(x) = \bigoplus_{r} \big[\binom{j}{r-1} + \binom{j}{r}\big] x^{2^r} = \bigoplus_{r=0}^{j+1} \binom{j+1}{r} x^{2^r}$ by Pascal's identity, and Lucas's theorem yields $\binom{j}{r} \equiv 1 \pmod{2} \iff (r \,\&\, j) = r$. Since $8 = 2^3$ and $16 = 2^4$ have Hamming weight 1, only $r \in \{0, j\}$ survive, giving $s_8(x) = x^{2^8} \oplus x$ and $s_{16}(x) = x^{2^{16}} \oplus x$. Every $x \mapsto x^{2^r}$ is $\mathbb{F}_2$-linear, so $s_j(x \oplus y) = s_j(x) \oplus s_j(y)$.
-2. On $\mathbb{F}_{2^{16}}$, $s_8(a_0 + a_1 u) = \phi_8(a_0 + a_1 u) \oplus (a_0 + a_1 u) = a_1$. On $\mathbb{F}_{2^{32}}$, $s_{16}(A_0 + A_1 v) = \phi_{16}(A_0 + A_1 v) \oplus (A_0 + A_1 v) = A_1$. Applying the Artin–Schreier map $y \mapsto y^2 \oplus y$ $r$ times to $s_8(x)$ (resp. $s_{16}(x)$) yields $s_{8+r}(x) = s_r(s_8(x))$ (resp. $s_{16+r}(x) = s_r(s_{16}(x))$). For $v \in \mathbb{F}_{2^{32}}$, direct induction gives $s_8(v) = \bigoplus_{k=0}^{7} (\alpha u)^{2^k} = u \cdot \operatorname{Tr}_8(\alpha) \oplus \bigoplus_{0 \le m < k \le 7} \alpha^{2^k + 2^m} = u \oplus 0 = u$ (and hence $s_{16}(v) = s_8(u) = 1$).
-3. By direct verification on $\mathrm{cb}_8$ over $\mathbb{F}_{2^8}$, $s_j(v_k) = \delta_{j,k}$ for $0 \le k \le j < 8$ and $s_{2r}(v_{2r+1}) = \texttt{0xBC}$ for $r \in \{0,1,2,3\}$. For $8 \le j = 8 + r < 16$: if $k < 8$ then $v_k \in \mathbb{F}_{2^8} \implies s_8(v_k) = 0 \implies s_{8+r}(v_k) = s_r(0) = 0$; if $k = 8 + m$ ($m \le r$), $s_8(v_{8+m}) = \mathrm{cb}_8[m] = v_m$, so $s_{8+r}(v_{8+m}) = s_r(v_m) = \delta_{r,m}$ and $s_{8+2q}(v_{8+2q+1}) = s_{2q}(v_{2q+1}) = \texttt{0xBC}$. Identically, for $16 \le j = 16 + r < 24$: $s_{16}(v_k) = 0$ for $k < 16$ and $s_{16}(v_{16+m}) = v_m$, giving $s_{16+r}(v_k) = \delta_{16+r, k}$ and $s_{16+2q}(v_{16+2q+1}) = \texttt{0xBC}$. Finally, differentiating $s_j(x) = x \oplus \bigoplus_{r \ge 1, (r\&j)=r} x^{2^r}$ annihilates every even power $x^{2^r}$ ($r \ge 1$) in characteristic 2, leaving $s'_j(x) = 1$ identically. ■
+   $s_{j+1}(x) = \bigoplus_{r} \big[\binom{j}{r-1} + \binom{j}{r}\big] x^{2^r} = \bigoplus_{r=0}^{j+1} \binom{j+1}{r} x^{2^r}$ by Pascal's identity, and Lucas's theorem yields $\binom{j}{r} \equiv 1 \pmod{2} \iff (r \,\&\, j) = r$. Since $8 = 2^3, 16 = 2^4, 32 = 2^5$ have Hamming weight 1, $s_8(x) = x^{2^8} \oplus x$, $s_{16}(x) = x^{2^{16}} \oplus x$, and $s_{32}(x) = x^{2^{32}} \oplus x$; for $24 = (11000)_2$, the submasks are $\{0, 8, 16, 24\}$, giving $s_{24}(x) = s_8(s_{16}(x))$. Every $x \mapsto x^{2^r}$ is $\mathbb{F}_2$-linear, so $s_j(x \oplus y) = s_j(x) \oplus s_j(y)$.
+2. On $\mathbb{F}_{2^{16}}$, $s_8(a_0 + a_1 u) = \phi_8(a_0 + a_1 u) \oplus (a_0 + a_1 u) = a_1$. On $\mathbb{F}_{2^{32}}$, $s_{16}(A_0 + A_1 v) = \phi_{16}(A_0 + A_1 v) \oplus (A_0 + A_1 v) = A_1$, and hence $s_{24}(A) = s_8(s_{16}(A)) = s_8(b_2 + b_3 u) = b_3 = A \gg 24 \in \mathbb{F}_{2^8}$. Applying the Artin–Schreier map $y \mapsto y^2 \oplus y$ $r$ times to $s_8(x)$, $s_{16}(x)$, and $s_{24}(x)$ yields $s_{8+r}(x) = s_r(s_8(x))$, $s_{16+r}(x) = s_r(s_{16}(x))$, and $s_{24+r}(x) = s_r(s_{24}(x))$. For $v \in \mathbb{F}_{2^{32}}$, direct induction gives $s_8(v) = \bigoplus_{k=0}^{7} (\alpha u)^{2^k} = u \cdot \operatorname{Tr}_8(\alpha) \oplus \bigoplus_{0 \le m < k \le 7} \alpha^{2^k + 2^m} = u \oplus 0 = u$ (and hence $s_{16}(v) = s_8(u) = 1$).
+3. By direct verification on $\mathrm{cb}_8$ over $\mathbb{F}_{2^8}$, $s_j(v_k) = \delta_{j,k}$ for $0 \le k \le j < 8$ and $s_{2r}(v_{2r+1}) = \texttt{0xBC}$ for $r \in \{0,1,2,3\}$. For $8 \le j = 8 + r < 16$: if $k < 8$ then $v_k \in \mathbb{F}_{2^8} \implies s_8(v_k) = 0 \implies s_{8+r}(v_k) = 0$; if $k = 8 + m$ ($m \le r$), $s_8(v_{8+m}) = \mathrm{cb}_8[m] = v_m$, so $s_{8+r}(v_{8+m}) = s_r(v_m) = \delta_{r,m}$ and $s_{8+2q}(v_{8+2q+1}) = \texttt{0xBC}$. Identically, for $16 \le j = 16 + r < 24$: $s_{16}(v_k) = 0$ for $k < 16$ and $s_{16}(v_{16+m}) = v_m$, giving $s_{16+r}(v_k) = \delta_{16+r, k}$ and $s_{16+2q}(v_{16+2q+1}) = \texttt{0xBC}$. Finally, for $24 \le j = 24 + r < 32$: every $v_k$ with $k < 24$ has byte-3 $b_3 = 0 \implies s_{24}(v_k) = 0 \implies s_{24+r}(v_k) = 0$, while $v_{24+m} = \mathrm{cb}_8[m] \ll 24$ has $s_{24}(v_{24+m}) = \mathrm{cb}_8[m] = v_m$, giving $s_{24+r}(v_{24+m}) = s_r(v_m) = \delta_{r, m}$ and $s_{24+2q}(v_{24+2q+1}) = s_{2q}(v_{2q+1}) = \texttt{0xBC}$! Differentiating $s_j(x) = x \oplus \bigoplus_{r \ge 1, (r\&j)=r} x^{2^r}$ annihilates every even power $x^{2^r}$ ($r \ge 1$) in characteristic 2, leaving $s'_j(x) = 1$ identically across all $32$ stages. ■
 
 Because $s_j(V_j) = \{0\}$ and $\deg(s_j) = 2^j = \lvert V_j \rvert$, $s_j(x) = \prod_{u \in V_j} (x \oplus u)$ is the exact monic vanishing polynomial of $V_j$.
 
@@ -207,10 +211,10 @@ For a polynomial $P(x) = \sum_{k=0}^{N-1} c_k \bar{X}_k(x)$ of degree $< N = 2^q
   - $(\mathrm{mask\_or} \gg 8) = 0 \implies$ **pure $\mathbb{F}_{2^8}$** (all 4 byte planes decouple independently $\to$ Fused Radix-8, $0.50$ muls/byte/stage);
   - $(\mathrm{mask\_or} \gg 16) = 0 \implies$ **pure $\mathbb{F}_{2^{16}}$** (planes $(P_0, P_1)$ and $(P_2, P_3)$ decouple $\to$ Fused Radix-4, $0.75$ muls/byte/stage);
   - otherwise $\implies$ **full $\mathbb{F}_{2^{32}}$** (Radix-2, $1.125$ muls/byte/stage).
-  For $\gamma = 0$: in `PhiLCH16` ($q \le 16$), stages $st \in [8, 15]$ collapse to pure $\mathbb{F}_{2^8}$; in `PhiLCH32` ($q \le 24$), stages $[16, 23]$ collapse to pure $\mathbb{F}_{2^8}$ and stages $[8, 15]$ collapse to pure $\mathbb{F}_{2^{16}}$!
+  For $\gamma = 0$: in `PhiLCH16` ($q \le 16$), stages $st \in [8, 15]$ collapse to pure $\mathbb{F}_{2^8}$; in `PhiLCH32` ($q \le 24$), stages $[16, 23]$ collapse to pure $\mathbb{F}_{2^8}$ and stages $[8, 15]$ collapse to pure $\mathbb{F}_{2^{16}}$. For arbitrary full-field coset shifts $\gamma \in \mathbb{F}_{2^{32}}$ (including byte-3 coordinates $\ge 2^{24}$), `stage_tier_for_shift` dynamically checks $s_{st}(\gamma)$ so stages $[16, 23]$ safely remain in $\mathbb{F}_{2^{16}}$ whenever $b_3 \neq 0$ (and collapse to $\mathbb{F}_{2^8}$ whenever $b_3 = 0$).
 
 - **Zero-Multiply Novel-Basis Formal Derivative (Arbitrary Length $\mathrm{len}$):**
-  Because $s'_j(x) = 1$ for all $j = 0, \dots, 23$, the product rule gives $\bar{X}'_k(x) = \bigoplus_{j : k_j = 1} \bar{X}_{k \setminus \{j\}}(x)$. Hence for any polynomial $P(x) = \sum_{k=0}^{\mathrm{len}-1} c_k \bar{X}_k(x)$ of **any** length $\mathrm{len} \ge 1$ (including non-power-of-two $\mathrm{len} = T + 1$):
+  Because $s'_j(x) = 1$ for all $j = 0, \dots, 31$, the product rule gives $\bar{X}'_k(x) = \bigoplus_{j : k_j = 1} \bar{X}_{k \setminus \{j\}}(x)$. Hence for any polynomial $P(x) = \sum_{k=0}^{\mathrm{len}-1} c_k \bar{X}_k(x)$ of **any** length $\mathrm{len} \ge 1$ (including non-power-of-two $\mathrm{len} = T + 1$):
   ```math
   [P']_h \;=\; \bigoplus_{\substack{j \ge 0 \\ h_j = 0,\; (h \mid 2^j) < \mathrm{len}}} c_{h \mid 2^j} \qquad (0 \le h < \mathrm{len}).
   ```
@@ -279,7 +283,7 @@ Truncating Tier 2/3 repairs to $S$ bytes would discard information-theoretically
 
 ### 2.3 Theorem 1.2: Horizon-Free Swap-Ratio Decoding & Exact Dense-Block $C_b^{-2}$ Proof
 
-Let $S_0 \subseteq [0, K)$ be the surviving systematic indices, $L_0 = [0, K) \setminus S_0$ ($\lvert L_0 \rvert = e_0$) the lost systematic indices, and $R_{\mathrm{set}} \subset [T, 2^{24})$ ($\lvert R_{\mathrm{set}} \rvert = e_0$) the received repair coordinates. Define the monic erasure locator, repair locator, and rational swap-ratio polynomial:
+Let $S_0 \subseteq [0, K)$ be the surviving systematic indices, $L_0 = [0, K) \setminus S_0$ ($\lvert L_0 \rvert = e_0$) the lost systematic indices, and $R_{\mathrm{set}} \subset [T, 2^{32})$ ($\lvert R_{\mathrm{set}} \rvert = e_0$) the received repair coordinates. Define the monic erasure locator, repair locator, and rational swap-ratio polynomial:
 
 ```math
 L(x) = \prod_{\ell \in L_0} (x \oplus \omega_\ell), \qquad
@@ -412,7 +416,7 @@ Then for every $m \in [0, N)$, the XOR-convolution $h_\gamma[m] = \sum_{e \in E}
 
 1. **Regime A ($1 \le e_0 \le \tau_{\mathrm{direct}}$):** Direct locator evaluation + Montgomery batch inversion + 1 L2-tiled SIMD Cauchy matrix-matrix multiply (`matmul_gf{8,16,32}`).
 2. **Regime B (Dense Coset Swap-Ratio, $O(K \log K)$):** Partition repairs into dense blocks ($\lvert R_{\mathrm{blk}} \rvert \ge \tau_{\mathrm{dense}}$) and ultra-sparse leftovers $R_{\mathrm{sparse}}$ ($\lvert R_{\mathrm{sparse}} \rvert = k_s$). Compute Block-0 $Z' = \mathrm{deriv\_novel}(\mathrm{IFFT}_0(z))$ and dense block $\mathrm{IFFT}_{\mathrm{blk}}(\tilde{w})$ with $C_b^{-2}$ absorption, accumulate $g$, and run one `w ^ 1` output-pruned $\mathrm{FFT}_0(g)$ onto $L_0$.
-3. **Regime C ($k_s > 0$, $>99\%$ Scattered Loss out to Packet IDs $> 10^7$):**
+3. **Regime C ($k_s > 0$, $>99.9\%$ Scattered Loss out to Full $2^{32}$ Horizon `0xFFFFFFFF`):**
    Each sparse repair carries full weight $w_r = P(\omega_r) L(\omega_r) / (s_t(\omega_r) R'(\omega_r))$ (using the **full** $R'(\omega_r)$ across both dense and sparse repairs so Hybrid B + C sums cleanly!). Build a binary subproduct tree for $A_{\mathrm{sp}}(x) = \prod_{r \in R_{\mathrm{sparse}}} (x \oplus \omega_r)$ and cache the scalar LCH-FFT frequencies $\mathrm{FFT}(A_L, S)$ and $\mathrm{FFT}(A_R, S)$ **once** per decode (`build_sparse_payload_tree`). Across each parallel byte slab, merge:
    ```math
    \bigoplus_{r \in R_{\mathrm{sparse}}} \frac{w_r}{x \oplus \omega_r} \;=\; \frac{N_{\mathrm{sp}}(x)}{A_{\mathrm{sp}}(x)},

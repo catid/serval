@@ -21,8 +21,10 @@ namespace cheetah {
 inline constexpr size_t kCacheLineBytes = 64u;
 inline constexpr size_t kSimdAlignment = 32u;
 inline constexpr size_t kWorkspaceAlignment = 64u;
-inline constexpr uint32_t kMaxTowerDim = 24u;
-inline constexpr uint32_t kMaxDomainSize = uint32_t{1u} << kMaxTowerDim;  // 16,777,216
+inline constexpr uint32_t kMaxTransformDim = 24u;
+inline constexpr uint32_t kMaxTowerDim = 32u;
+inline constexpr uint32_t kMaxDomainSize = uint32_t{1u} << kMaxTransformDim;  // 16,777,216 (max FFT / Block-0 T)
+inline constexpr uint64_t kMaxCoordCount = uint64_t{1u} << kMaxTowerDim;      // 4,294,967,296 (full GF(2^32) horizon)
 
 // ============================================================================
 // Runtime SIMD ISA Tier
@@ -30,17 +32,31 @@ inline constexpr uint32_t kMaxDomainSize = uint32_t{1u} << kMaxTowerDim;  // 16,
 
 enum class IsaLevel : uint8_t {
     Scalar = 0,
-    Avx2 = 1,
-    Avx2Gfni = 2,
+    Neon = 1,
+    Ssse3 = 2,
+    Avx128 = 3,
+    Avx2 = 4,
+    Avx2Gfni = 5,
+    Avx512 = 6,
+    Avx512Gfni = 7,
 };
 
 [[nodiscard]] constexpr const char* isa_level_name(IsaLevel isa) noexcept {
     switch (isa) {
-        case IsaLevel::Scalar:   return "Scalar";
-        case IsaLevel::Avx2:     return "Avx2";
-        case IsaLevel::Avx2Gfni: return "Avx2Gfni";
+        case IsaLevel::Scalar:     return "Scalar";
+        case IsaLevel::Neon:       return "Neon";
+        case IsaLevel::Ssse3:      return "Ssse3";
+        case IsaLevel::Avx128:     return "Avx128";
+        case IsaLevel::Avx2:       return "Avx2";
+        case IsaLevel::Avx2Gfni:   return "Avx2Gfni";
+        case IsaLevel::Avx512:     return "Avx512";
+        case IsaLevel::Avx512Gfni: return "Avx512Gfni";
     }
     return "Unknown";
+}
+
+[[nodiscard]] constexpr const char* isa_name(IsaLevel isa) noexcept {
+    return isa_level_name(isa);
 }
 
 // ============================================================================

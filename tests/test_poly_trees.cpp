@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -342,6 +343,12 @@ void test_subproduct_trees_t(const char* name, const std::vector<uint32_t>& size
                 elems.push_back(TestField<T>::omega(c));
             }
             // Ensure strictly unique
+            if (coord_cap == 0xFFFFFFFFu && k >= 1u) {
+                coords[k - 1u] = 0xFFFFFFFFu;
+                if (k >= 2u) {
+                    coords[k - 2u] = 0xFFFFFFF0u;
+                }
+            }
             std::sort(coords.begin(), coords.end());
             coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
             uint32_t fill = 0u;
@@ -494,15 +501,17 @@ void verify_swap_ratio_case(uint32_t T_domain,
     for (uint32_t m = 0u; m < T_domain; m += m_step) {
         check_sys_slot(m);
     }
-    if (!full_bruteforce) {
-        // Explicitly verify EVERY erased root m in lost_sys (not just m_step multiples)!
-        for (uint32_t j = 0u; j < e0; ++j) {
+    if (!full_bruteforce && e0 > 0u) {
+        // Explicitly verify erased roots in lost_sys (all for e0 <= 256, strided + endpoints for huge e0).
+        const uint32_t l_step = (e0 <= 256u) ? 1u : (e0 / 32u);
+        for (uint32_t j = 0u; j < e0; j += l_step) {
             check_sys_slot(lost_sys[j]);
         }
+        check_sys_slot(lost_sys[e0 - 1u]);
     }
 
     const uint32_t r_step = full_bruteforce ? 1u : std::max<uint32_t>(1u, e0 / 32u);
-    for (uint32_t j = 0u; j < e0; j += r_step) {
+    auto check_rep_slot = [&](uint32_t j) {
         const T xj = r_elems[j];
         T exp_l = T{1};
         T exp_rd = T{1};
@@ -514,11 +523,18 @@ void verify_swap_ratio_case(uint32_t T_domain,
         }
         REQUIRE(loc.L_rep[j] == exp_l);
         REQUIRE(loc.R_deriv_rep[j] == exp_rd);
+    };
+    for (uint32_t j = 0u; j < e0; j += r_step) {
+        check_rep_slot(j);
+    }
+    if (!full_bruteforce && e0 > 0u) {
+        check_rep_slot(e0 - 1u);
     }
 }
 
 void test_swap_ratio_locators() {
     using namespace cheetah;
+    using namespace cheetah::poly;
     SplitMix64 rng(0x777788889999AAAAull);
 
     // 3a. Tier 1 (GF(2^8)): single-block, 2-block, multi-block, and e0 == K == T == 128!
@@ -573,6 +589,22 @@ void test_swap_ratio_locators() {
             for (uint32_t i = 0u; i < 50u; ++i) { L.push_back(100u + i); R.push_back(256u * 91u + i * 2u + 1u); }
             verify_swap_ratio_case<uint16_t>(256u, L, R);
         }
+        // Two blocks with OVERLAPPING local offsets (tests 1C log-domain sum at identical u in blk0 & blk1!)
+        {
+            std::vector<uint32_t> L, R;
+            for (uint32_t i = 0u; i < 60u; ++i) { L.push_back(i * 3u % 256u); R.push_back(256u * 5u + i); }
+            for (uint32_t i = 0u; i < 60u; ++i) { L.push_back((i * 3u + 1u) % 256u); R.push_back(256u * 91u + i); }
+            verify_swap_ratio_case<uint16_t>(256u, L, R);
+        }
+        // Two blocks with e0 == T == 256 (1C 9-FWHT e0==T path!)
+        {
+            std::vector<uint32_t> L(256u), R(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                L[i] = i;
+                R[i] = (i < 128u) ? (256u * 3u + i) : (256u * 77u + (i - 128u));
+            }
+            verify_swap_ratio_case<uint16_t>(256u, L, R);
+        }
         // Scattered across 100 distinct blocks (T = 256, e0 = 100)
         {
             std::vector<uint32_t> L, R;
@@ -593,9 +625,133 @@ void test_swap_ratio_locators() {
         }
     }
 
-    // 3c. Tier 3 (GF(2^32)): scattered repairs up to coord = 5,000,000, e0 == T, and T = 131072!
+    // 3c. Tier 3 (GF(2^32)): 1A (T<=65536), 1B (T=131072..262144), scattered up to 0xFFFFFFFF, e0==T!
     {
-        // T = 256, e0 = 96, repairs scattered out to coord = 5,000,000
+        // Verify subfield-collapsed lch_fft_scalar_gf32_from_gf16 across shifts blk=1, 2, 0xFFFF0000, 0xFFFFFFFF.
+        {
+            constexpr uint32_t kShifts[] = {
+                0u, omega32(0x00010000u), omega32(0x00020000u),
+                omega32(0xFF000000u), omega32(0xFFFF0000u), 0xFFFFFFFFu,
+            };
+            for (uint32_t sz : {1u, 2u, 16u, 256u, 1024u}) {
+                std::vector<uint16_t> p16(sz);
+                for (uint32_t i = 0u; i < sz; ++i) p16[i] = rng.next_u16();
+                std::vector<uint32_t> fast32(sz), ref32(sz);
+                for (uint32_t sh : kShifts) {
+                    lch_fft_scalar_gf32_from_gf16(p16.data(), fast32.data(), sz, sh);
+                    for (uint32_t i = 0u; i < sz; ++i) ref32[i] = static_cast<uint32_t>(p16[i]);
+                    lch_fft_scalar_gf32(ref32.data(), sz, sh);
+                    REQUIRE(fast32 == ref32);
+                    // Spot check against direct eval_novel_single_gf32
+                    for (uint32_t probe : {0u, sz - 1u, sz / 2u}) {
+                        const uint32_t pt = sh ^ omega32(probe);
+                        std::vector<uint32_t> p32(sz);
+                        for (uint32_t i = 0u; i < sz; ++i) p32[i] = p16[i];
+                        REQUIRE(fast32[probe] == eval_novel_single_gf32(p32.data(), sz, pt));
+                    }
+                }
+            }
+        }
+
+        // 1A: T = 256, 1-block & 2-block (overlapping local offsets + top-of-2^32 blk = 0xFFFFFF) + full coset!
+        {
+            // 1-block at top of 2^32 horizon (0xFFFFFF00..0xFFFFFFFF, e0 = 128 -> exercises 1A!)
+            std::vector<uint32_t> L(128u), R(128u);
+            for (uint32_t i = 0u; i < 128u; ++i) {
+                L[i] = i * 2u;
+                R[i] = 0xFFFFFF00u + (i * 2u + 1u);
+            }
+            verify_swap_ratio_case<uint32_t>(256u, L, R);
+
+            // 1-block FULL COSET (e0 == c0 == T == 256 at 0xFFFFFF00..0xFFFFFFFF!)
+            std::vector<uint32_t> LF(256u), RF(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                LF[i] = i;
+                RF[i] = 0xFFFFFF00u + i;
+            }
+            verify_swap_ratio_case<uint32_t>(256u, LF, RF);
+
+            // 2-block 1A with overlapping local offsets & full 32-bit rel_shift (blk 0x12345 & 0xFFFFFF)
+            std::vector<uint32_t> L2(140u), R2(140u);
+            for (uint32_t i = 0u; i < 70u; ++i) {
+                L2[i] = i;
+                R2[i] = (0x12345u << 8u) + i;
+            }
+            for (uint32_t i = 0u; i < 70u; ++i) {
+                L2[70u + i] = 100u + i;
+                R2[70u + i] = 0xFFFFFF00u + (i == 69u ? 255u : i);  // overlaps local 0..68 & hits 0xFFFFFFFF!
+            }
+            verify_swap_ratio_case<uint32_t>(256u, L2, R2);
+        }
+
+        // 1A at T = 65536, e0 = 32768 (50% loss, blk = 1 -> zero full GF32 muls in FFT!) + timing check
+        {
+            std::vector<uint32_t> L(32768u), R(32768u);
+            for (uint32_t i = 0u; i < 32768u; ++i) {
+                L[i] = i * 2u + (i & 1u);
+                R[i] = 65536u + i * 2u;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            verify_swap_ratio_case<uint32_t>(65536u, L, R, /*full_bruteforce=*/false);
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::printf("  [INFO] 1A T=65536 e0=32768 (blk=1) locator+oracle check: %.2f ms\n", ms);
+        }
+
+        // 1A at T = 65536, e0 == T == 65536 (1-block full coset at 0xFFFF0000..0xFFFFFFFF!)
+        {
+            std::vector<uint32_t> L(65536u), R(65536u);
+            for (uint32_t i = 0u; i < 65536u; ++i) {
+                L[i] = i;
+                R[i] = 0xFFFF0000u + i;
+            }
+            verify_swap_ratio_case<uint32_t>(65536u, L, R, /*full_bruteforce=*/false);
+        }
+
+        // 1B at T = 131072 (C = 2): 1-block WITH ONE FULL V_16 SUB-COSET + partial sub-coset (blk reaching 0xFFFFFFFF)
+        {
+            std::vector<uint32_t> L, R;
+            L.reserve(70000u);
+            R.reserve(70000u);
+            // Full V_16 sub-coset c=0 in both L and R, plus 4464 in sub-coset c=1 (ending at 0xFFFFFFFF!)
+            for (uint32_t u = 0u; u < 65536u; ++u) {
+                L.push_back(u);
+                R.push_back(0xFFFE0000u + u);
+            }
+            for (uint32_t u = 0u; u < 4464u; ++u) {
+                L.push_back(65536u + u * 13u);
+                R.push_back(0xFFFF0000u + (u == 4463u ? 65535u : (u * 13u + 1u)));
+            }
+            verify_swap_ratio_case<uint32_t>(131072u, L, R, /*full_bruteforce=*/false);
+        }
+
+        // 1B at T = 262144 (C = 4): 1-block 50% loss (e0 = 131072, blk = 1) + 2-block (e0 = 40000, blk = 1 & 0x3FFF)
+        {
+            std::vector<uint32_t> L(131072u), R(131072u);
+            for (uint32_t i = 0u; i < 131072u; ++i) {
+                L[i] = i * 2u;
+                R[i] = 262144u + i * 2u + 1u;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            verify_swap_ratio_case<uint32_t>(262144u, L, R, /*full_bruteforce=*/false);
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::printf("  [INFO] 1B T=262144 e0=131072 (C=4, blk=1) locator+oracle check: %.2f ms\n", ms);
+
+            // 2-block 1B across blk = 1 and top-of-2^32 blk = 0x3FFF (reaching 0xFFFFFFFF!)
+            std::vector<uint32_t> L2(32000u), R2(32000u);
+            for (uint32_t i = 0u; i < 16000u; ++i) {
+                L2[i] = i * 7u;
+                R2[i] = 262144u + i * 11u;
+            }
+            for (uint32_t i = 0u; i < 16000u; ++i) {
+                L2[16000u + i] = 131072u + i * 7u;
+                R2[16000u + i] = (i == 15999u) ? 0xFFFFFFFFu : (0xFFFC0000u + i * 11u);
+            }
+            verify_swap_ratio_case<uint32_t>(262144u, L2, R2, /*full_bruteforce=*/false);
+        }
+
+        // T = 256, e0 = 96, repairs scattered out to coord = 5,000,000 (multi-block SubproductTree + r_tree reuse!)
         {
             std::vector<uint32_t> L(96u), R(96u);
             for (uint32_t i = 0u; i < 96u; ++i) {
@@ -603,22 +759,51 @@ void test_swap_ratio_locators() {
                 R[i] = 100000u + i * 51000u + (rng.next_u32() & 255u);
             }
             verify_swap_ratio_case<uint32_t>(256u, L, R);
+
+            // Also verify `out_r_tree` export + `build_sparse_payload_tree_from_tree_gf32` reuse!
+            Workspace ws;
+            REQUIRE(ws.reserve(swap_ratio_locators_workspace_bytes(Tier::Tier32, 256u, 96u) +
+                               sparse_payload_tree_workspace_bytes(Tier::Tier32, 96u)));
+            SwapRatioLocators<uint32_t> loc{};
+            SubproductTree<uint32_t> r_tree{};
+            REQUIRE(compute_swap_ratio_locators_gf32(256u, L.data(), R.data(), 96u, loc, ws, &r_tree));
+            REQUIRE(r_tree.valid());
+            REQUIRE(r_tree.num_roots == 96u);
+            SparsePayloadTree<uint32_t> sp_from_tree{};
+            REQUIRE(build_sparse_payload_tree_from_tree_gf32(r_tree, sp_from_tree, ws));
+            REQUIRE(sp_from_tree.valid());
+            REQUIRE(sp_from_tree.A_sp_len() == 97u);
+            for (size_t k = 0u; k < 97u; ++k) {
+                REQUIRE(sp_from_tree.A_sp_poly()[k] == r_tree.root_poly()[k]);
+            }
         }
-        // T = 256, e0 == K == T == 256 with repairs up to 5,000,000!
+        // T = 256, e0 = 96, full 2^32 horizon repairs including 0x80000000, 0xFFFFFFF0, 0xFFFFFFFF!
+        {
+            std::vector<uint32_t> L(96u), R(96u);
+            for (uint32_t i = 0u; i < 96u; ++i) {
+                L[i] = i * 2u + 1u;
+                R[i] = (i == 95u) ? 0xFFFFFFFFu :
+                       (i == 94u) ? 0xFFFFFFF0u :
+                       (i == 48u) ? 0x80000000u :
+                                    (0x01000000u + i * 44000000u + (rng.next_u32() & 255u));
+            }
+            verify_swap_ratio_case<uint32_t>(256u, L, R);
+        }
+        // T = 256, e0 == K == T == 256 with scattered repairs reaching 0xFFFFFFFF (tests eval_s_omega full 32-bit)!
         {
             std::vector<uint32_t> L(256u), R(256u);
             for (uint32_t i = 0u; i < 256u; ++i) {
                 L[i] = i;
-                R[i] = 70000u + i * 19000u;
+                R[i] = (i == 255u) ? 0xFFFFFFFFu : (0x01000000u + i * 16700000u);
             }
             verify_swap_ratio_case<uint32_t>(256u, L, R);
         }
-        // Large Tier 3 domain T = 131072 (> 65536, exercises full GF32 L_tree path!), e0 = 64
+        // Large Tier 3 domain T = 131072 (> 65536, small e0 = 64 -> exercises full GF32 L_tree path!), coords > 3B up to 0xFFFFFFFF
         {
             std::vector<uint32_t> L(64u), R(64u);
             for (uint32_t i = 0u; i < 64u; ++i) {
                 L[i] = i * 1777u + 13u;
-                R[i] = 200000u + i * 75000u;
+                R[i] = (i == 63u) ? 0xFFFFFFFFu : (3000000000u + i * 20000000u);
             }
             verify_swap_ratio_case<uint32_t>(131072u, L, R, /*full_bruteforce=*/false);
         }
@@ -653,7 +838,7 @@ void test_swap_ratio_locators() {
         REQUIRE(D0_rec == 1u);
     }
 
-    std::printf("[PASS] Swap-Ratio locators (GF8/GF16/GF32, FWHT + tree, e0==T, 5M coords, Astra C_b^-2 vector)\n");
+    std::printf("[PASS] Swap-Ratio locators (GF8/GF16/GF32, FWHT + tree, e0==T, 2^32 horizon 0xFFFFFFFF, Astra C_b^-2 vector)\n");
 }
 
 // ============================================================================
@@ -702,6 +887,10 @@ void test_sparse_payload_merge_t(const char* name, uint32_t k_s, uint32_t base_c
         REQUIRE(build_sparse_payload_tree_gf16(coords.data(), k_s, sp_tree, tree_ws));
     } else {
         REQUIRE(build_sparse_payload_tree_gf32(coords.data(), k_s, sp_tree, tree_ws));
+    }
+    REQUIRE(sp_tree.valid());
+    if (k_s <= SparsePayloadTree<T>::kMaxLeaf) {
+        REQUIRE(sp_tree.freq_pool == nullptr);
     }
     std::vector<uint8_t> out_buf(static_cast<size_t>(kPlanes) * k_s * kTotalStride, 0x55u);
 
@@ -997,7 +1186,20 @@ void test_hardening_and_concurrency() {
         REQUIRE(ws.used() == base_used);
         L64[63] = 63u;
         R64[63] = R64[10];
-        REQUIRE(!compute_swap_ratio_locators_gf32(64u, L64.data(), R64.data(), 64u, loc32, ws));
+        SubproductTree<uint32_t> bad_rt{};
+        REQUIRE(!compute_swap_ratio_locators_gf32(64u, L64.data(), R64.data(), 64u, loc32, ws, &bad_rt));
+        REQUIRE(!bad_rt.valid());
+        REQUIRE(ws.used() == base_used);
+
+        // GF32 1A 1-block & 2-block duplicate repair rejection + exact rollback
+        std::vector<uint32_t> L80(80u), R80(80u);
+        for (uint32_t i = 0u; i < 80u; ++i) { L80[i] = i; R80[i] = 0xFFFFFF00u + i; }
+        R80[79] = R80[5];
+        REQUIRE(!compute_swap_ratio_locators_gf32(256u, L80.data(), R80.data(), 80u, loc32, ws));
+        REQUIRE(ws.used() == base_used);
+        R80[79] = 0xFFFFFE00u + 7u;
+        R80[78] = 0xFFFFFE00u + 7u;
+        REQUIRE(!compute_swap_ratio_locators_gf32(256u, L80.data(), R80.data(), 80u, loc32, ws));
         REQUIRE(ws.used() == base_used);
     }
 
@@ -1136,13 +1338,24 @@ int main() {
     test_subproduct_trees_t<uint8_t>("GF(2^8)", {0u, 1u, 2u, 7u, 16u, 33u, 128u, 255u, 256u}, 256u, 0xA1ull);
     test_subproduct_trees_t<uint16_t>("GF(2^16)", {0u, 1u, 2u, 17u, 64u, 257u, 1024u}, 65536u, 0xB2ull);
     test_subproduct_trees_t<uint32_t>("GF(2^32)", {0u, 1u, 2u, 17u, 64u, 257u, 1024u}, 5000000u, 0xC3ull);
+    // Full 2^32 coordinate space test (including 0xFFFFFFF0..0xFFFFFFFF).
+    test_subproduct_trees_t<uint32_t>("GF(2^32)-full32", {1u, 2u, 17u, 64u, 257u}, 0xFFFFFFFFu, 0xC4ull);
 
     test_swap_ratio_locators();
 
     test_sparse_payload_merge_t<uint8_t>("GF(2^8)", 1u, 64u, 3u, 0xD1ull);
+    // Single-leaf multi-root trees (2 <= k_s <= kMaxLeaf=8, freq_pool == nullptr!) across all 3 tiers:
+    test_sparse_payload_merge_t<uint8_t>("GF(2^8)-leaf2", 2u, 64u, 7u, 0xD11ull);
+    test_sparse_payload_merge_t<uint8_t>("GF(2^8)-leaf8", 8u, 64u, 5u, 0xD12ull);
     test_sparse_payload_merge_t<uint8_t>("GF(2^8)", 19u, 64u, 5u, 0xD2ull);
+    test_sparse_payload_merge_t<uint16_t>("GF(2^16)-leaf5", 5u, 1024u, 977u, 0xD31ull);
+    test_sparse_payload_merge_t<uint16_t>("GF(2^16)-leaf8", 8u, 1024u, 1103u, 0xD32ull);
     test_sparse_payload_merge_t<uint16_t>("GF(2^16)", 37u, 1024u, 1103u, 0xD3ull);
+    test_sparse_payload_merge_t<uint32_t>("GF(2^32)-leaf7", 7u, 0xFFFFFF00u, 19u, 0xD41ull);
+    test_sparse_payload_merge_t<uint32_t>("GF(2^32)-leaf8", 8u, 0xFFFFFF00u, 17u, 0xD42ull);
     test_sparse_payload_merge_t<uint32_t>("GF(2^32)", 65u, 80000u, 76000u, 0xD4ull);
+    // Regime C sparse payload merge at top of 2^32 horizon (ends at 0xFFFFFFFFu exactly).
+    test_sparse_payload_merge_t<uint32_t>("GF(2^32)-top32", 33u, 0xFF00001Fu, 0x0007FFFFu, 0xD5ull);
 
     test_cauchy_burst_weights_t<uint8_t>("GF(2^8)", {0u, 1u, 2u, 16u, 32u, 64u, 128u}, 0xE1ull);
     test_cauchy_burst_weights_t<uint16_t>("GF(2^16)", {0u, 1u, 2u, 16u, 32u, 64u, 128u, 256u}, 0xE2ull);

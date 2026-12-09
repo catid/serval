@@ -146,11 +146,11 @@ enum class Mode1DecodeChoice : uint8_t {
 }
 
 // Exp 4 measured crossover curve:
-//   AVX2+GFNI:
+//   GFNI (AVX2+GFNI, AVX-512+GFNI):
 //     K <= 1024 -> tau_direct = 8,                         tau_residual = 128 (4*sqrt(1024))
 //     K <= 4096 -> tau_direct = 16 (1408B) / 32 (>=16KB),  tau_residual = 256 (4*sqrt(4096))
 //     K >  4096 -> tau_direct = 32,                        tau_residual = min(1024, 4*sqrt(K))
-//   AVX2 (vpshufb) / Scalar:
+//   Non-GFNI SIMD (AVX-512, AVX2, AVX128, SSSE3, NEON) / Scalar:
 //     K <= 1024 -> tau_direct = 8,                         tau_residual = 96  (3*sqrt(1024))
 //     K <= 4096 -> tau_direct = 8  (1408B) / 16 (>=16KB),  tau_residual = 256 (4*sqrt(4096))
 //     K >  4096 -> tau_direct = 16 (1408B) / 32 (>=16KB),  tau_residual = min(1024, 4*sqrt(K))
@@ -160,7 +160,7 @@ enum class Mode1DecodeChoice : uint8_t {
     IsaLevel isa) noexcept {
     const uint32_t log_k = (K <= 1u) ? 0u : static_cast<uint32_t>(31u - std::countl_zero(K));
     const bool large_s = (packet_bytes >= 16384u);
-    if (isa == IsaLevel::Avx2Gfni) {
+    if (isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx512Gfni) {
         if (log_k <= 10u) return 8u;
         if (log_k <= 12u) return large_s ? 32u : 16u;
         return 32u;
@@ -172,7 +172,10 @@ enum class Mode1DecodeChoice : uint8_t {
 
 [[nodiscard]] constexpr uint32_t mode1_tau_residual(uint32_t K, IsaLevel isa) noexcept {
     const uint32_t sq = isqrt_u32(K);
-    uint32_t tau = (isa == IsaLevel::Avx2 && K <= 1024u) ? (3u * sq) : (4u * sq);
+    const bool is_non_gfni_simd =
+        (isa == IsaLevel::Avx512 || isa == IsaLevel::Avx2 ||
+         isa == IsaLevel::Avx128 || isa == IsaLevel::Ssse3 || isa == IsaLevel::Neon);
+    uint32_t tau = (is_non_gfni_simd && K <= 1024u) ? (3u * sq) : (4u * sq);
     if (tau < 32u) tau = 32u;
     if (tau > 1024u) tau = 1024u;
     return (tau < K) ? tau : K;
@@ -329,9 +332,18 @@ static_assert(!use_dyadic_newton_block0(8191u, 8192u, 65536u));
 static_assert(mode1_tau_direct(1024u, 1408u, IsaLevel::Avx2Gfni) == 8u);
 static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Avx2Gfni) == 16u);
 static_assert(mode1_tau_direct(4096u, 65536u, IsaLevel::Avx2Gfni) == 32u);
+static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Avx512Gfni) == 16u);
+static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Avx512) == 8u);
+static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Ssse3) == 8u);
+static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Neon) == 8u);
 static_assert(mode1_tau_direct(16384u, 1408u, IsaLevel::Avx2Gfni) == 32u);
 static_assert(mode1_tau_residual(1024u, IsaLevel::Avx2Gfni) == 128u);
+static_assert(mode1_tau_residual(1024u, IsaLevel::Avx512Gfni) == 128u);
 static_assert(mode1_tau_residual(1024u, IsaLevel::Avx2) == 96u);
+static_assert(mode1_tau_residual(1024u, IsaLevel::Avx512) == 96u);
+static_assert(mode1_tau_residual(1024u, IsaLevel::Avx128) == 96u);
+static_assert(mode1_tau_residual(1024u, IsaLevel::Ssse3) == 96u);
+static_assert(mode1_tau_residual(1024u, IsaLevel::Neon) == 96u);
 static_assert(mode1_tau_residual(4096u, IsaLevel::Avx2Gfni) == 256u);
 static_assert(mode1_tau_residual(16384u, IsaLevel::Avx2Gfni) == 512u);
 

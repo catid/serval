@@ -707,6 +707,67 @@ static_assert(gf16_trace_abs(kTower32Beta) == 1u);
     return gf32_mul(a, gf32_inv(b));
 }
 
+// Fast runtime 3-log GF(2^32) multiplication using cached GF(2^16) log/exp tables.
+// Guards the 3-log sum log(a1) + log(b1) + log(beta) against exceeding 2*65535 = 131070.
+[[nodiscard]] inline uint32_t gf32_mul_log_with_tables(uint32_t a,
+                                                       uint32_t b,
+                                                       const Gf16LogExpTables& tbl,
+                                                       uint32_t log_beta) noexcept {
+    const uint16_t a0 = gf32_lo16(a);
+    const uint16_t a1 = gf32_hi16(a);
+    const uint16_t b0 = gf32_lo16(b);
+    const uint16_t b1 = gf32_hi16(b);
+    const uint16_t p = (a0 == 0u || b0 == 0u)
+        ? uint16_t{0u}
+        : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[a0]) +
+                        static_cast<uint32_t>(tbl.log_table[b0])];
+    uint16_t q = 0u;
+    if (a1 != 0u && b1 != 0u) {
+        uint32_t s = static_cast<uint32_t>(tbl.log_table[a1]) +
+                     static_cast<uint32_t>(tbl.log_table[b1]) + log_beta;
+        if (s >= 2u * kMod65535) {
+            s -= kMod65535;
+        }
+        q = tbl.exp_table[s];
+    }
+    const uint16_t sa = static_cast<uint16_t>(a0 ^ a1);
+    const uint16_t sb = static_cast<uint16_t>(b0 ^ b1);
+    const uint16_t r = (sa == 0u || sb == 0u)
+        ? uint16_t{0u}
+        : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[sa]) +
+                        static_cast<uint32_t>(tbl.log_table[sb])];
+    return gf32_pack(static_cast<uint16_t>(p ^ q), static_cast<uint16_t>(p ^ r));
+}
+
+[[nodiscard]] inline uint32_t gf32_mul_log(uint32_t a, uint32_t b) noexcept {
+    const auto& tbl = gf16_log_exp_tables();
+    return gf32_mul_log_with_tables(a, b, tbl, tbl.log_table[kTower32Beta]);
+}
+
+[[nodiscard]] inline uint32_t gf32_inv_log(uint32_t a) noexcept {
+    if (a == 0u) {
+        return 0u;
+    }
+    const auto& tbl = gf16_log_exp_tables();
+    const uint16_t a0 = gf32_lo16(a);
+    const uint16_t a1 = gf32_hi16(a);
+    const uint16_t s = static_cast<uint16_t>(a0 ^ a1);
+    const uint16_t t0 = (a0 == 0u || s == 0u)
+        ? uint16_t{0u}
+        : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[a0]) +
+                        static_cast<uint32_t>(tbl.log_table[s])];
+    const uint16_t a1_sq = gf16_square(a1);
+    const uint16_t t1 = (a1_sq == 0u)
+        ? uint16_t{0u}
+        : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[kTower32Beta]) +
+                        static_cast<uint32_t>(tbl.log_table[a1_sq])];
+    const uint16_t norm = static_cast<uint16_t>(t0 ^ t1);
+    const uint32_t log_inv_n = kMod65535 - static_cast<uint32_t>(tbl.log_table[norm]);
+    const uint16_t r0 = (s == 0u) ? uint16_t{0u} : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[s]) + log_inv_n];
+    const uint16_t r1 = (a1 == 0u) ? uint16_t{0u} : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[a1]) + log_inv_n];
+    return gf32_pack(r0, r1);
+}
+
 [[nodiscard]] constexpr uint32_t gf32_pow(uint32_t base, uint64_t exp) noexcept {
     if (exp == 0ull) {
         return 1u;
@@ -865,7 +926,7 @@ inline constexpr Omega8Tables kOmega8Tables = make_omega8_tables();
     return gf32_pack4(kOmega8Tables.fwd[idx & 0xFFu],
                       kOmega8Tables.fwd[(idx >> 8u) & 0xFFu],
                       kOmega8Tables.fwd[(idx >> 16u) & 0xFFu],
-                      0u);
+                      kOmega8Tables.fwd[idx >> 24u]);
 }
 
 [[nodiscard]] constexpr uint8_t omega8_index(uint8_t x) noexcept {
@@ -878,11 +939,12 @@ inline constexpr Omega8Tables kOmega8Tables = make_omega8_tables();
         static_cast<uint16_t>(static_cast<uint16_t>(kOmega8Tables.inv[gf16_hi(x)]) << 8u));
 }
 
-// Valid for any x in W_24 (top byte gf32_byte(x, 3) == 0).
+// Exact inverse bijection GF(2^32) -> uint32_t across ALL 2^32 field elements.
 [[nodiscard]] constexpr uint32_t omega32_index(uint32_t x) noexcept {
     return static_cast<uint32_t>(kOmega8Tables.inv[x & 0xFFu]) |
            (static_cast<uint32_t>(kOmega8Tables.inv[(x >> 8u) & 0xFFu]) << 8u) |
-           (static_cast<uint32_t>(kOmega8Tables.inv[(x >> 16u) & 0xFFu]) << 16u);
+           (static_cast<uint32_t>(kOmega8Tables.inv[(x >> 16u) & 0xFFu]) << 16u) |
+           (static_cast<uint32_t>(kOmega8Tables.inv[x >> 24u]) << 24u);
 }
 
 constexpr std::array<uint32_t, kMaxTowerDim> make_tower_basis() noexcept {
@@ -891,6 +953,7 @@ constexpr std::array<uint32_t, kMaxTowerDim> make_tower_basis() noexcept {
         v[j] = static_cast<uint32_t>(kCantor8[j]);
         v[8u + j] = static_cast<uint32_t>(kCantor8[j]) << 8u;
         v[16u + j] = static_cast<uint32_t>(kCantor8[j]) << 16u;
+        v[24u + j] = static_cast<uint32_t>(kCantor8[j]) << 24u;
     }
     return v;
 }
@@ -925,6 +988,7 @@ inline constexpr std::array<uint32_t, kMaxTowerDim> kTowerBasis = make_tower_bas
 // Fast subfield-collapsed evaluation of s_j(x) exploiting:
 //   - s_8(a0 + a1*u)   = a1 in GF(2^8)  (exact on GF(2^16))
 //   - s_16(A0 + A1*v)  = A1 in GF(2^16) (exact on GF(2^32))
+//   - s_24(x)          = x >> 24 in GF(2^8) (exact on ALL of GF(2^32))
 [[nodiscard]] constexpr uint8_t eval_s_gf8(uint32_t j, uint8_t x) noexcept {
     if (j >= 8u) {
         return 0u;
@@ -946,13 +1010,16 @@ inline constexpr std::array<uint32_t, kMaxTowerDim> kTowerBasis = make_tower_bas
     if (j >= 32u) {
         return 0u;
     }
+    if (j >= 24u) {
+        return static_cast<uint32_t>(eval_s_gf8(j - 24u, static_cast<uint8_t>(x >> 24u)));
+    }
     if (j >= 16u) {
         return static_cast<uint32_t>(eval_s_gf16(j - 16u, gf32_hi16(x)));
     }
     return eval_s_direct_gf32(j, x);
 }
 
-// Precomputed 24-stage LCH/PhiLCH basis vanishing & binary-increment twiddle diff tables.
+// Precomputed 32-stage LCH/PhiLCH basis vanishing & binary-increment twiddle diff tables.
 struct TowerLchTables {
     uint32_t s_basis[kMaxTowerDim][kMaxTowerDim]{};  // s_basis[j][k] = s_j(v_k)
     uint32_t tw_diff[kMaxTowerDim][kMaxTowerDim]{};  // tw_diff[st][m] = XOR_{r=0..m} s_st(v_{st+1+r})
@@ -981,8 +1048,8 @@ constexpr TowerLchTables make_tower_lch_tables() noexcept {
 
 inline constexpr TowerLchTables kTowerLchTables = make_tower_lch_tables();
 
-// Compile-time algebraic proof of the 24-dimensional Artin-Schreier Cantor basis.
-constexpr bool verify_tower_cantor24_constexpr() noexcept {
+// Compile-time algebraic proof of the full 32-dimensional Artin-Schreier Cantor basis (2^32 elements).
+constexpr bool verify_tower_cantor32_constexpr() noexcept {
     for (uint32_t j = 0u; j < kMaxTowerDim; ++j) {
         if (kTowerLchTables.s_basis[j][j] != 1u) {
             return false;
@@ -993,13 +1060,13 @@ constexpr bool verify_tower_cantor24_constexpr() noexcept {
             }
         }
     }
-    // Every even stage pair (2r, 2r+1) is exact F_4-decoupled with omega = 0xBC.
+    // Every even stage pair (2r, 2r+1) for r = 0..15 is exact F_4-decoupled with w = 0xBC.
     for (uint32_t j = 0u; j < kMaxTowerDim; j += 2u) {
         if (kTowerLchTables.s_basis[j][j + 1u] != kF4_W) {
             return false;
         }
     }
-    // Verify s_{8+r}(v_k) == s_r(s_8(v_k)) and s_{16+r}(v_k) == s_r(s_16(v_k)).
+    // Verify s_{8+r}(v_k) == s_r(s_8(v_k)), s_{16+r}(v_k) == s_r(s_16(v_k)), and s_{24+r}(v_k) == s_r(s_24(v_k)).
     for (uint32_t r = 0u; r < 8u; ++r) {
         for (uint32_t k = 0u; k < kMaxTowerDim; ++k) {
             if (kTowerLchTables.s_basis[8u + r][k] !=
@@ -1010,21 +1077,25 @@ constexpr bool verify_tower_cantor24_constexpr() noexcept {
                 eval_s_gf32(r, kTowerLchTables.s_basis[16u][k])) {
                 return false;
             }
+            if (kTowerLchTables.s_basis[24u + r][k] !=
+                eval_s_gf32(r, kTowerLchTables.s_basis[24u][k])) {
+                return false;
+            }
         }
     }
     return true;
 }
 
-static_assert(verify_tower_cantor24_constexpr(),
-              "24-dim Artin-Schreier Cantor basis failed compile-time algebraic invariants");
+static_assert(verify_tower_cantor32_constexpr(),
+              "32-dim Artin-Schreier Cantor basis failed compile-time algebraic invariants");
 
-// Fast s_j(omega_idx) via F_2-linearity over precomputed s_basis[j][*].
+// Fast s_j(omega_idx) via F_2-linearity over precomputed s_basis[j][*] for ANY 32-bit idx.
 [[nodiscard]] constexpr uint32_t eval_s_omega(uint32_t j, uint32_t idx) noexcept {
     if (j >= kMaxTowerDim) {
         return 0u;
     }
     uint32_t acc = 0u;
-    uint32_t bits = (idx & (kMaxDomainSize - 1u)) >> j;
+    uint32_t bits = idx >> j;
     while (bits != 0u) {
         const uint32_t k = static_cast<uint32_t>(std::countr_zero(bits));
         acc ^= kTowerLchTables.s_basis[j][j + k];
@@ -1036,11 +1107,11 @@ static_assert(verify_tower_cantor24_constexpr(),
 // LCH/PhiLCH butterfly twiddle at stage `st` for group index aligned to 2^(st+1):
 //   w = s_st(omega_{blk_idx & ~((1 << (st+1)) - 1)}).
 [[nodiscard]] constexpr uint32_t lch_twiddle_idx(uint32_t st, uint32_t blk_idx) noexcept {
-    if (st >= kMaxTowerDim) {
+    if (st + 1u >= kMaxTowerDim) {
         return 0u;
     }
     uint32_t acc = 0u;
-    uint32_t bits = (blk_idx & (kMaxDomainSize - 1u)) >> (st + 1u);
+    uint32_t bits = blk_idx >> (st + 1u);
     while (bits != 0u) {
         const uint32_t k = static_cast<uint32_t>(std::countr_zero(bits));
         const uint32_t col = st + 1u + k;
@@ -1368,7 +1439,7 @@ void fwht_mod65535(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 void mul_mod65535_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 
-// Explicit Scalar & AVX2 entry points (for differential testing & microbenchmarks).
+// Explicit Scalar, AVX2 & AVX-512 entry points (for differential testing & microbenchmarks).
 void fwht_mod255_scalar(uint32_t* data, size_t n) noexcept;
 void fwht_mod65535_scalar(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
@@ -1378,6 +1449,11 @@ void fwht_mod255_avx2(uint32_t* data, size_t n) noexcept;
 void fwht_mod65535_avx2(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array_avx2(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 void mul_mod65535_array_avx2(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
+
+void fwht_mod255_avx512(uint32_t* data, size_t n) noexcept;
+void fwht_mod65535_avx512(uint32_t* data, size_t n) noexcept;
+void mul_mod255_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
+void mul_mod65535_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 
 // Exact XOR-convolution over Z/255Z and Z/65535Z:
 //   f_inout[m] = sum_{e=0}^{n-1} f_in[e] * g_in[m ^ e]  (mod M).

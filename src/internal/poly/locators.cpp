@@ -79,6 +79,15 @@ struct LocTraits<uint8_t> {
     static inline void eval_fwht(const uint8_t* mask, size_t n, uint8_t sh, uint8_t* o, uint32_t* scr2n) noexcept {
         eval_locator_gf8_fwht(mask, n, sh, o, scr2n);
     }
+    static inline void build_kernel(size_t n, uint8_t sh, uint32_t* out_hat) noexcept {
+        build_locator_fwht_kernel_gf8(n, sh, out_hat);
+    }
+    static inline void fwht(uint32_t* d, size_t n) noexcept { fwht_mod255(d, n); }
+    static inline void mul_mod_arr(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+        mul_mod255_array(dst, rhs, n);
+    }
+    static inline uint32_t add_mod(uint32_t a, uint32_t b) noexcept { return add_mod255(a, b); }
+    static inline uint8_t exp_canon(uint32_t e) noexcept { return kGf8Tables.exp_table[e]; }
 };
 
 template <>
@@ -114,11 +123,20 @@ struct LocTraits<uint16_t> {
     static inline void eval_fwht(const uint8_t* mask, size_t n, uint16_t sh, uint16_t* o, uint32_t* scr2n) noexcept {
         eval_locator_gf16_fwht(mask, n, sh, o, scr2n);
     }
+    static inline void build_kernel(size_t n, uint16_t sh, uint32_t* out_hat) noexcept {
+        build_locator_fwht_kernel_gf16(n, sh, out_hat);
+    }
+    static inline void fwht(uint32_t* d, size_t n) noexcept { fwht_mod65535(d, n); }
+    static inline void mul_mod_arr(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+        mul_mod65535_array(dst, rhs, n);
+    }
+    static inline uint32_t add_mod(uint32_t a, uint32_t b) noexcept { return add_mod65535(a, b); }
+    static inline uint16_t exp_canon(uint32_t e) noexcept { return gf16_log_exp_tables().exp_table[e]; }
 };
 
 template <>
 struct LocTraits<uint32_t> {
-    static inline uint32_t mul(uint32_t a, uint32_t b) noexcept { return gf32_mul(a, b); }
+    static inline uint32_t mul(uint32_t a, uint32_t b) noexcept { return gf32_mul_log(a, b); }
     static inline uint32_t omega(uint32_t idx) noexcept { return omega32(idx); }
     static inline uint32_t eval_s(uint32_t j, uint32_t x) noexcept { return eval_s_gf32(j, x); }
     static inline void batch_inv(const uint32_t* in, uint32_t* out, size_t n) noexcept {
@@ -211,15 +229,116 @@ bool compute_swap_ratio_direct_t(uint32_t T_domain,
     return true;
 }
 
-// Tier 1 (GF8) & Tier 2 (GF16) Swap-Ratio locator synthesis with FWHT + Subproduct Tree dispatch.
+// Helper: multiply GF(2^32) element by GF(2^16) element using cached log/exp tables.
+inline uint32_t mul_gf32_by_gf16_log(uint32_t a, uint16_t b, const Gf16LogExpTables& tbl) noexcept {
+    if (b == 0u || a == 0u) {
+        return 0u;
+    }
+    if (b == 1u) {
+        return a;
+    }
+    const uint32_t lb = tbl.log_table[b];
+    const uint16_t a0 = gf32_lo16(a);
+    const uint16_t a1 = gf32_hi16(a);
+    const uint16_t r0 = (a0 == 0u) ? uint16_t{0u} : tbl.exp_table[lb + tbl.log_table[a0]];
+    const uint16_t r1 = (a1 == 0u) ? uint16_t{0u} : tbl.exp_table[lb + tbl.log_table[a1]];
+    return gf32_pack(r0, r1);
+}
+
+// Helper for 1B (T = C * 65536, C in {2, 4}):
+// Assembles one aligned T-block (0 < count < T) into:
+//   - self_out[0..T-1]: P_local(omega_m) off roots, P'_local(omega_m) on roots
+//   - poly_out[0..T-1]: novel-basis coefficients of P_local(y) (deg = count < T)
+void assemble_block_1b_gf32(uint32_t T_domain,
+                            const uint8_t* mask,
+                            const uint32_t* k0_hat,
+                            uint32_t* fwht_scr,
+                            uint16_t* q16_buf,
+                            uint32_t* eval32_64k,
+                            uint32_t* self_out,
+                            uint32_t* poly_out,
+                            const Gf16LogExpTables& tbl,
+                            uint32_t log_beta) noexcept {
+    constexpr uint32_t kSubN = 65536u;
+    const uint32_t C = T_domain >> 16u;
+    for (uint32_t m = 0u; m < T_domain; ++m) {
+        self_out[m] = 1u;
+    }
+
+    for (uint32_t c = 0u; c < C; ++c) {
+        const uint8_t* mask_c = mask + static_cast<size_t>(c) * kSubN;
+        uint32_t cnt_c = 0u;
+        for (uint32_t u = 0u; u < kSubN; ++u) {
+            cnt_c += mask_c[u];
+        }
+        if (cnt_c == 0u) {
+            continue;
+        }
+        if (cnt_c == kSubN) {
+            // Full local V_16 coset: Q_c(y) = s_16(y) -> Q'_c = 1 on home coset,
+            // Q_c(eta_c ^ eta_d ^ omega_u) = s_16(eta_c ^ eta_d) on other cosets d != c.
+            for (uint32_t d = 0u; d < C; ++d) {
+                if (d == c) {
+                    continue;
+                }
+                const uint16_t s16_val = static_cast<uint16_t>(
+                    eval_s_gf32(16u, omega32((c ^ d) << 16u)));
+                uint32_t* dst_d = self_out + static_cast<size_t>(d) * kSubN;
+                for (uint32_t u = 0u; u < kSubN; ++u) {
+                    dst_d[u] = mul_gf32_by_gf16_log(dst_d[u], s16_val, tbl);
+                }
+            }
+            continue;
+        }
+
+        // Partial local V_16 coset (0 < cnt_c < 65536): 1 GF16 FWHT + 1 GF16 IFFT + (C-1) GF32 FFTs.
+        eval_locator_gf16_fwht_precomputed(mask_c, kSubN, k0_hat, q16_buf, fwht_scr);
+        uint32_t* dst_c = self_out + static_cast<size_t>(c) * kSubN;
+        for (uint32_t u = 0u; u < kSubN; ++u) {
+            dst_c[u] = mul_gf32_by_gf16_log(dst_c[u], q16_buf[u], tbl);
+        }
+        // MANDATORY TRAP GUARD: zero occupied slots (which hold derivatives) before GF16 IFFT!
+        for (uint32_t u = 0u; u < kSubN; ++u) {
+            if (mask_c[u] != 0u) {
+                q16_buf[u] = 0u;
+            }
+        }
+        lch_ifft_scalar_gf16(q16_buf, kSubN, uint16_t{0u});
+
+        for (uint32_t d = 0u; d < C; ++d) {
+            if (d == c) {
+                continue;
+            }
+            const uint32_t delta_cd = omega32((c ^ d) << 16u);
+            lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_64k, kSubN, delta_cd);
+            uint32_t* dst_d = self_out + static_cast<size_t>(d) * kSubN;
+            for (uint32_t u = 0u; u < kSubN; ++u) {
+                dst_d[u] = gf32_mul_log_with_tables(dst_d[u], eval32_64k[u], tbl, log_beta);
+            }
+        }
+    }
+
+    // Interpolate P_local(y) (deg = count < T) in global novel basis at shift = 0.
+    for (uint32_t m = 0u; m < T_domain; ++m) {
+        poly_out[m] = (mask[m] != 0u) ? 0u : self_out[m];
+    }
+    lch_ifft_scalar_gf32(poly_out, T_domain, 0u);
+}
+
+// Tier 1 (GF8) & Tier 2 (GF16) Swap-Ratio locator synthesis with collapsed FWHT (1C: 1-blk 8 FWHTs,
+// 2-blk 13 FWHTs via log-domain linearity) + Subproduct Tree fallback for >= 3 blocks.
 template <typename T>
 bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
                                        const uint32_t* lost_sys,
                                        const uint32_t* repair_coords,
                                        uint32_t e0,
                                        SwapRatioLocators<T>& out,
-                                       Workspace& ws) noexcept {
+                                       Workspace& ws,
+                                       SubproductTree<T>* out_r_tree) noexcept {
     out = SwapRatioLocators<T>{};
+    if (out_r_tree) {
+        *out_r_tree = SubproductTree<T>{};
+    }
     if (!is_pow2(T_domain) || T_domain > LocTraits<T>::kMaxDomain || e0 > T_domain) {
         return false;
     }
@@ -268,33 +387,7 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
     const uint32_t t = floor_log2(T_domain);
     const uint32_t blk_mask = T_domain - 1u;
 
-    Workspace::Scope scope(ws);
-    uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
-    uint32_t* fwht_scr = ws.alloc<uint32_t>(size_t{2u} * T_domain);
-    if (!l_mask || !fwht_scr) {
-        ws.rewind(start_mark);
-        out = SwapRatioLocators<T>{};
-        return false;
-    }
-    for (uint32_t i = 0u; i < e0; ++i) {
-        if (l_mask[lost_sys[i]] != 0u) {
-            ws.rewind(start_mark);
-            out = SwapRatioLocators<T>{};
-            return false;
-        }
-        l_mask[lost_sys[i]] = 1u;
-    }
-
-    // Step 1: Compute L_sys[0..T-1] via FWHT (or O(T) constant 1 when e0 == T_domain).
-    if (e0 == T_domain) {
-        for (uint32_t m = 0u; m < T_domain; ++m) {
-            out.L_sys[m] = T{1};
-        }
-    } else {
-        LocTraits<T>::eval_fwht(l_mask, T_domain, T{0}, out.L_sys, fwht_scr);
-    }
-
-    // Step 2: Check whether repairs fall into 1 or 2 aligned blocks of size T_domain.
+    // Detect whether repairs fall into 1, 2, or >= 3 aligned blocks of size T_domain.
     uint32_t blk0 = repair_coords[0] >> t;
     uint32_t blk1 = 0xFFFFFFFFu;
     uint32_t num_blks = 1u;
@@ -312,12 +405,41 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         }
     }
 
+    // Multi-block (>= 3 blocks): if caller requested `out_r_tree`, allocate it BEFORE `scope`
+    // so it persists in `ws` alongside `out`.
+    SubproductTree<T> persistent_r_tree{};
+    if (num_blks >= 3u && out_r_tree != nullptr) {
+        if (!LocTraits<T>::build_tree_coords(repair_coords, e0, persistent_r_tree, ws)) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<T>{};
+            *out_r_tree = SubproductTree<T>{};
+            return false;
+        }
+    }
+
+    Workspace::Scope scope(ws);
+    uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
+    if (!l_mask) {
+        ws.rewind(start_mark);
+        out = SwapRatioLocators<T>{};
+        if (out_r_tree) *out_r_tree = SubproductTree<T>{};
+        return false;
+    }
+    for (uint32_t i = 0u; i < e0; ++i) {
+        if (l_mask[lost_sys[i]] != 0u) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<T>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<T>{};
+            return false;
+        }
+        l_mask[lost_sys[i]] = 1u;
+    }
+
     if (num_blks == 1u) {
-        // Single-block fastpath: 100% FWHT, zero subproduct trees!
+        // 1-block fastpath (Theorem 1C): reuses K_0_hat & K_s0_hat -> 8 FWHTs (0 FWHTs when e0 == T!).
         const T shift0 = LocTraits<T>::omega(blk0 << t);
-        T* tmp_T = ws.alloc<T>(T_domain);
         uint8_t* r_mask = ws.alloc_zeroed<uint8_t>(T_domain);
-        if (!tmp_T || !r_mask) {
+        if (!r_mask) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<T>{};
             return false;
@@ -332,41 +454,80 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
             r_mask[u] = 1u;
         }
 
-        // L_rep
         if (e0 == T_domain) {
+            // Both Block 0 and Repair blk0 are full V_t cosets: L(x) = s_t(x), R(x) = s_t(x) ^ s_t(shift0).
             const T s_val = LocTraits<T>::eval_s(t, shift0);
+            for (uint32_t m = 0u; m < T_domain; ++m) {
+                out.L_sys[m] = T{1};
+                out.R_sys[m] = s_val;
+            }
             for (uint32_t i = 0u; i < e0; ++i) {
                 out.L_rep[i] = s_val;
+                out.R_deriv_rep[i] = T{1};
             }
-        } else {
-            LocTraits<T>::eval_fwht(l_mask, T_domain, shift0, tmp_T, fwht_scr);
-            for (uint32_t i = 0u; i < e0; ++i) {
-                out.L_rep[i] = tmp_T[repair_coords[i] & blk_mask];
-            }
+            return true;
         }
 
-        // R_deriv_rep (shift cancels inside single block!)
-        LocTraits<T>::eval_fwht(r_mask, T_domain, T{0}, tmp_T, fwht_scr);
+        uint32_t* k0_hat = ws.alloc<uint32_t>(T_domain);
+        uint32_t* ks0_hat = ws.alloc<uint32_t>(T_domain);
+        uint32_t* buf_a = ws.alloc<uint32_t>(T_domain);
+        uint32_t* buf_b = ws.alloc<uint32_t>(T_domain);
+        if (!k0_hat || !ks0_hat || !buf_a || !buf_b) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<T>{};
+            return false;
+        }
+
+        LocTraits<T>::build_kernel(T_domain, T{0}, k0_hat);
+        LocTraits<T>::build_kernel(T_domain, shift0, ks0_hat);
+
+        // L_sys & L_rep from shared A_hat = H(l_mask)
+        for (uint32_t m = 0u; m < T_domain; ++m) buf_a[m] = l_mask[m];
+        LocTraits<T>::fwht(buf_a, T_domain);
+        std::memcpy(buf_b, buf_a, static_cast<size_t>(T_domain) * sizeof(uint32_t));
+        LocTraits<T>::mul_mod_arr(buf_b, k0_hat, T_domain);
+        LocTraits<T>::fwht(buf_b, T_domain);
+        for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = LocTraits<T>::exp_canon(buf_b[m]);
+
+        LocTraits<T>::mul_mod_arr(buf_a, ks0_hat, T_domain);
+        LocTraits<T>::fwht(buf_a, T_domain);
         for (uint32_t i = 0u; i < e0; ++i) {
-            out.R_deriv_rep[i] = tmp_T[repair_coords[i] & blk_mask];
+            out.L_rep[i] = LocTraits<T>::exp_canon(buf_a[repair_coords[i] & blk_mask]);
         }
 
-        // R_sys (evaluate R_{blk0} at shift0 ^ omega_m == omega_m ^ omega_{blk0*T})
-        LocTraits<T>::eval_fwht(r_mask, T_domain, shift0, out.R_sys, fwht_scr);
+        // R_deriv_rep & R_sys from shared B0_hat = H(r_mask)
+        for (uint32_t m = 0u; m < T_domain; ++m) buf_a[m] = r_mask[m];
+        LocTraits<T>::fwht(buf_a, T_domain);
+        std::memcpy(buf_b, buf_a, static_cast<size_t>(T_domain) * sizeof(uint32_t));
+        LocTraits<T>::mul_mod_arr(buf_b, k0_hat, T_domain);
+        LocTraits<T>::fwht(buf_b, T_domain);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            out.R_deriv_rep[i] = LocTraits<T>::exp_canon(buf_b[repair_coords[i] & blk_mask]);
+        }
+
+        LocTraits<T>::mul_mod_arr(buf_a, ks0_hat, T_domain);
+        LocTraits<T>::fwht(buf_a, T_domain);
+        for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = LocTraits<T>::exp_canon(buf_a[m]);
         return true;
     }
 
     if (num_blks == 2u) {
-        // Two-block fastpath: 100% FWHT! R(x) = R_0(x) * R_1(x).
+        // 2-block log-domain collapsed FWHT (Theorem 1C): 13 FWHTs total (9 when e0 == T),
+        // zero gf_mul combine passes! Note build_kernel already bakes in T^{-1} mod M.
         const T shift0 = LocTraits<T>::omega(blk0 << t);
         const T shift1 = LocTraits<T>::omega(blk1 << t);
         const T rel_shift = static_cast<T>(shift0 ^ shift1);
 
-        T* tmp_a = ws.alloc<T>(T_domain);
-        T* tmp_b = ws.alloc<T>(T_domain);
         uint8_t* r0_mask = ws.alloc_zeroed<uint8_t>(T_domain);
         uint8_t* r1_mask = ws.alloc_zeroed<uint8_t>(T_domain);
-        if (!tmp_a || !tmp_b || !r0_mask || !r1_mask) {
+        uint32_t* k0_hat = ws.alloc<uint32_t>(T_domain);
+        uint32_t* ks0_hat = ws.alloc<uint32_t>(T_domain);
+        uint32_t* ks1_hat = ws.alloc<uint32_t>(T_domain);
+        uint32_t* b0_hat = ws.alloc<uint32_t>(T_domain);
+        uint32_t* b1_hat = ws.alloc<uint32_t>(T_domain);
+        uint32_t* work = ws.alloc<uint32_t>(T_domain);
+        if (!r0_mask || !r1_mask || !k0_hat || !ks0_hat || !ks1_hat ||
+            !b0_hat || !b1_hat || !work) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<T>{};
             return false;
@@ -383,75 +544,142 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
             slot = 1u;
         }
 
-        // L_rep across blk0 and blk1
+        const size_t n_bytes = static_cast<size_t>(T_domain) * sizeof(uint32_t);
+        LocTraits<T>::build_kernel(T_domain, T{0}, k0_hat);
+        LocTraits<T>::build_kernel(T_domain, shift0, ks0_hat);
+        LocTraits<T>::build_kernel(T_domain, shift1, ks1_hat);
+
+        // Step A: L_sys & L_rep across blk0 and blk1.
         if (e0 == T_domain) {
             const T s0 = LocTraits<T>::eval_s(t, shift0);
             const T s1 = LocTraits<T>::eval_s(t, shift1);
+            for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = T{1};
             for (uint32_t i = 0u; i < e0; ++i) {
                 out.L_rep[i] = ((repair_coords[i] >> t) == blk0) ? s0 : s1;
             }
         } else {
-            LocTraits<T>::eval_fwht(l_mask, T_domain, shift0, tmp_a, fwht_scr);
-            LocTraits<T>::eval_fwht(l_mask, T_domain, shift1, tmp_b, fwht_scr);
+            for (uint32_t m = 0u; m < T_domain; ++m) b0_hat[m] = l_mask[m];
+            LocTraits<T>::fwht(b0_hat, T_domain);  // A_hat temporarily in b0_hat
+
+            std::memcpy(work, b0_hat, n_bytes);
+            LocTraits<T>::mul_mod_arr(work, k0_hat, T_domain);
+            LocTraits<T>::fwht(work, T_domain);
+            for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = LocTraits<T>::exp_canon(work[m]);
+
+            std::memcpy(work, b0_hat, n_bytes);
+            LocTraits<T>::mul_mod_arr(work, ks0_hat, T_domain);
+            LocTraits<T>::fwht(work, T_domain);
             for (uint32_t i = 0u; i < e0; ++i) {
-                const uint32_t u = repair_coords[i] & blk_mask;
-                out.L_rep[i] = ((repair_coords[i] >> t) == blk0) ? tmp_a[u] : tmp_b[u];
+                if ((repair_coords[i] >> t) == blk0) {
+                    out.L_rep[i] = LocTraits<T>::exp_canon(work[repair_coords[i] & blk_mask]);
+                }
+            }
+
+            LocTraits<T>::mul_mod_arr(b0_hat, ks1_hat, T_domain);
+            LocTraits<T>::fwht(b0_hat, T_domain);
+            for (uint32_t i = 0u; i < e0; ++i) {
+                if ((repair_coords[i] >> t) == blk1) {
+                    out.L_rep[i] = LocTraits<T>::exp_canon(b0_hat[repair_coords[i] & blk_mask]);
+                }
             }
         }
 
-        // R_sys = R_0(omega_m) * R_1(omega_m)
-        LocTraits<T>::eval_fwht(r0_mask, T_domain, shift0, out.R_sys, fwht_scr);
-        LocTraits<T>::eval_fwht(r1_mask, T_domain, shift1, tmp_a, fwht_scr);
+        // Step B: B0_hat = H(r0_mask), B1_hat = H(r1_mask).
         for (uint32_t m = 0u; m < T_domain; ++m) {
-            out.R_sys[m] = LocTraits<T>::mul(out.R_sys[m], tmp_a[m]);
+            b0_hat[m] = r0_mask[m];
+            b1_hat[m] = r1_mask[m];
         }
+        LocTraits<T>::fwht(b0_hat, T_domain);
+        LocTraits<T>::fwht(b1_hat, T_domain);
 
-        // R_deriv_rep:
-        //   r in blk0: R'_0(r) * R_1(r)
-        //   r in blk1: R_0(r)  * R'_1(r)
-        LocTraits<T>::eval_fwht(r0_mask, T_domain, T{0}, tmp_a, fwht_scr);
-        LocTraits<T>::eval_fwht(r1_mask, T_domain, rel_shift, tmp_b, fwht_scr);
+        // Step C: R_sys = exp(H(B0_hat * K_s0_hat + B1_hat * K_s1_hat mod M)).
+        // Both mul_mod_arr outputs are strictly canonical (< M), preventing uint32 overflow!
+        LocTraits<T>::mul_mod_arr(ks0_hat, b0_hat, T_domain);
+        LocTraits<T>::mul_mod_arr(ks1_hat, b1_hat, T_domain);
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            ks0_hat[m] = LocTraits<T>::add_mod(ks0_hat[m], ks1_hat[m]);
+        }
+        LocTraits<T>::fwht(ks0_hat, T_domain);
+        for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = LocTraits<T>::exp_canon(ks0_hat[m]);
+
+        // Step D: Build K_rel_hat (reusing dead ks0_hat buffer).
+        LocTraits<T>::build_kernel(T_domain, rel_shift, ks0_hat);
+
+        // Step E: R_deriv_rep on blk0 = exp(H(B0_hat * K_0_hat + B1_hat * K_rel_hat mod M)).
+        std::memcpy(work, b0_hat, n_bytes);
+        LocTraits<T>::mul_mod_arr(work, k0_hat, T_domain);
+        std::memcpy(ks1_hat, b1_hat, n_bytes);
+        LocTraits<T>::mul_mod_arr(ks1_hat, ks0_hat, T_domain);
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            work[m] = LocTraits<T>::add_mod(work[m], ks1_hat[m]);
+        }
+        LocTraits<T>::fwht(work, T_domain);
         for (uint32_t i = 0u; i < e0; ++i) {
             if ((repair_coords[i] >> t) == blk0) {
-                const uint32_t u = repair_coords[i] & blk_mask;
-                out.R_deriv_rep[i] = LocTraits<T>::mul(tmp_a[u], tmp_b[u]);
+                out.R_deriv_rep[i] = LocTraits<T>::exp_canon(work[repair_coords[i] & blk_mask]);
             }
         }
-        LocTraits<T>::eval_fwht(r1_mask, T_domain, T{0}, tmp_a, fwht_scr);
-        LocTraits<T>::eval_fwht(r0_mask, T_domain, rel_shift, tmp_b, fwht_scr);
+
+        // Step F: R_deriv_rep on blk1 = exp(H(B0_hat * K_rel_hat + B1_hat * K_0_hat mod M)).
+        LocTraits<T>::mul_mod_arr(b0_hat, ks0_hat, T_domain);
+        LocTraits<T>::mul_mod_arr(b1_hat, k0_hat, T_domain);
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            b0_hat[m] = LocTraits<T>::add_mod(b0_hat[m], b1_hat[m]);
+        }
+        LocTraits<T>::fwht(b0_hat, T_domain);
         for (uint32_t i = 0u; i < e0; ++i) {
             if ((repair_coords[i] >> t) == blk1) {
-                const uint32_t u = repair_coords[i] & blk_mask;
-                out.R_deriv_rep[i] = LocTraits<T>::mul(tmp_a[u], tmp_b[u]);
+                out.R_deriv_rep[i] = LocTraits<T>::exp_canon(b0_hat[repair_coords[i] & blk_mask]);
             }
         }
         return true;
     }
 
-    // Multi-block (>= 3 blocks) / scattered repairs: Binary Subproduct Tree for R(x)
-    SubproductTree<T> r_tree{};
-    if (!LocTraits<T>::build_tree_coords(repair_coords, e0, r_tree, ws)) {
+    // Multi-block (>= 3 blocks) / scattered repairs: L_sys via FWHT + Binary Subproduct Tree for R(x).
+    uint32_t* fwht_scr = ws.alloc<uint32_t>(size_t{2u} * T_domain);
+    if (!fwht_scr) {
         ws.rewind(start_mark);
         out = SwapRatioLocators<T>{};
+        if (out_r_tree) *out_r_tree = SubproductTree<T>{};
         return false;
+    }
+    if (e0 == T_domain) {
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            out.L_sys[m] = T{1};
+        }
+    } else {
+        LocTraits<T>::eval_fwht(l_mask, T_domain, T{0}, out.L_sys, fwht_scr);
+    }
+
+    SubproductTree<T> local_r_tree{};
+    const SubproductTree<T>* r_tree_ptr = &persistent_r_tree;
+    if (out_r_tree == nullptr) {
+        if (!LocTraits<T>::build_tree_coords(repair_coords, e0, local_r_tree, ws)) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<T>{};
+            return false;
+        }
+        r_tree_ptr = &local_r_tree;
     }
 
     // R_deriv_rep via tree derivative evaluation (0 indicates duplicate root in repair_coords).
-    if (!LocTraits<T>::eval_deriv(r_tree, out.R_deriv_rep, ws)) {
+    if (!LocTraits<T>::eval_deriv(*r_tree_ptr, out.R_deriv_rep, ws)) {
         ws.rewind(start_mark);
         out = SwapRatioLocators<T>{};
+        if (out_r_tree) *out_r_tree = SubproductTree<T>{};
         return false;
     }
     for (uint32_t i = 0u; i < e0; ++i) {
         if (out.R_deriv_rep[i] == T{0}) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<T>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<T>{};
             return false;
         }
     }
 
     // R_sys via fold onto Block 0 + 1 size-T scalar LCH-FFT (handles e0 == T_domain!)
-    LocTraits<T>::fold(r_tree.root_poly(), r_tree.root_poly_len(), t, T{0}, out.R_sys);
+    LocTraits<T>::fold(r_tree_ptr->root_poly(), r_tree_ptr->root_poly_len(), t, T{0}, out.R_sys);
     LocTraits<T>::fft(out.R_sys, T_domain, T{0});
 
     // L_rep
@@ -465,19 +693,24 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         if (!l_poly) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<T>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<T>{};
             return false;
         }
         for (uint32_t m = 0u; m < T_domain; ++m) {
             l_poly[m] = (l_mask[m] != 0u) ? T{0} : out.L_sys[m];
         }
         LocTraits<T>::ifft(l_poly, T_domain, T{0});
-        if (!LocTraits<T>::eval_mp(l_poly, static_cast<size_t>(e0) + 1u, r_tree, out.L_rep, ws)) {
+        if (!LocTraits<T>::eval_mp(l_poly, static_cast<size_t>(e0) + 1u, *r_tree_ptr, out.L_rep, ws)) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<T>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<T>{};
             return false;
         }
     }
 
+    if (out_r_tree != nullptr) {
+        *out_r_tree = persistent_r_tree;
+    }
     return true;
 }
 
@@ -610,10 +843,11 @@ size_t swap_ratio_locators_workspace_bytes(Tier tier, uint32_t T_domain, uint32_
     const size_t t_sz = (T_domain < 1u) ? 1u : static_cast<size_t>(T_domain);
     const size_t e_sz = static_cast<size_t>(e0);
     const size_t out_bytes = sat_mul(sat_add(sat_mul(2u, t_sz), sat_mul(2u, e_sz)), elem_bytes);
+    // Covers 1C (6 * T uint32_t + 3 * T masks), 1A (3*T + 3*T*4 + T*2), and 1B (3*T + 2*T*4 + 1 MiB 64K bufs).
     const size_t fwht_bytes = sat_add(
-        sat_add(sat_mul(sat_mul(2u, t_sz), sizeof(uint32_t)),
-                sat_mul(sat_mul(4u, t_sz), elem_bytes)),
-        sat_mul(3u, t_sz));
+        sat_add(sat_mul(sat_mul(6u, t_sz), sizeof(uint32_t)),
+                sat_mul(sat_mul(2u, t_sz), elem_bytes)),
+        sat_add(sat_mul(3u, t_sz), (tier == Tier::Tier32 && t_sz >= 65536u) ? (size_t{1u} << 20u) : 0u));
     const size_t trees_bytes = sat_mul(2u, subproduct_tree_workspace_bytes(tier, e0));
     const size_t peak_work = (fwht_bytes > trees_bytes) ? fwht_bytes : trees_bytes;
     return sat_align_up_ws(sat_add(sat_add(sat_add(out_bytes, peak_work), trees_bytes), 16384u));
@@ -624,8 +858,10 @@ bool compute_swap_ratio_locators_gf8(uint32_t T_domain,
                                      const uint32_t* repair_coords,
                                      uint32_t e0,
                                      SwapRatioLocators<uint8_t>& out,
-                                     Workspace& ws) noexcept {
-    return compute_swap_ratio_fwht_or_tree_t<uint8_t>(T_domain, lost_sys, repair_coords, e0, out, ws);
+                                     Workspace& ws,
+                                     SubproductTree<uint8_t>* out_r_tree) noexcept {
+    return compute_swap_ratio_fwht_or_tree_t<uint8_t>(
+        T_domain, lost_sys, repair_coords, e0, out, ws, out_r_tree);
 }
 
 bool compute_swap_ratio_locators_gf16(uint32_t T_domain,
@@ -633,8 +869,10 @@ bool compute_swap_ratio_locators_gf16(uint32_t T_domain,
                                       const uint32_t* repair_coords,
                                       uint32_t e0,
                                       SwapRatioLocators<uint16_t>& out,
-                                      Workspace& ws) noexcept {
-    return compute_swap_ratio_fwht_or_tree_t<uint16_t>(T_domain, lost_sys, repair_coords, e0, out, ws);
+                                      Workspace& ws,
+                                      SubproductTree<uint16_t>* out_r_tree) noexcept {
+    return compute_swap_ratio_fwht_or_tree_t<uint16_t>(
+        T_domain, lost_sys, repair_coords, e0, out, ws, out_r_tree);
 }
 
 bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
@@ -642,8 +880,12 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
                                       const uint32_t* repair_coords,
                                       uint32_t e0,
                                       SwapRatioLocators<uint32_t>& out,
-                                      Workspace& ws) noexcept {
+                                      Workspace& ws,
+                                      SubproductTree<uint32_t>* out_r_tree) noexcept {
     out = SwapRatioLocators<uint32_t>{};
+    if (out_r_tree) {
+        *out_r_tree = SubproductTree<uint32_t>{};
+    }
     if (!is_pow2(T_domain) || T_domain > kMaxDomainSize || e0 > T_domain) {
         return false;
     }
@@ -651,8 +893,7 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         return false;
     }
     for (uint32_t i = 0u; i < e0; ++i) {
-        if (lost_sys[i] >= T_domain || repair_coords[i] < T_domain ||
-            repair_coords[i] >= kMaxDomainSize) {
+        if (lost_sys[i] >= T_domain || repair_coords[i] < T_domain) {
             return false;
         }
     }
@@ -690,28 +931,374 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
     }
 
     const uint32_t t = floor_log2(T_domain);
+    const uint32_t blk_mask = T_domain - 1u;
+
+    // Detect whether repairs fall into 1 or 2 aligned blocks of size T_domain.
+    uint32_t blk0 = repair_coords[0] >> t;
+    uint32_t blk1 = 0xFFFFFFFFu;
+    uint32_t num_blks = 1u;
+    for (uint32_t i = 1u; i < e0; ++i) {
+        const uint32_t b = repair_coords[i] >> t;
+        if (b == blk0) {
+            continue;
+        }
+        if (num_blks == 1u) {
+            blk1 = b;
+            num_blks = 2u;
+        } else if (b != blk1) {
+            num_blks = 3u;
+            break;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Fastpath 1A: T_domain <= 65536, 1-2 aligned repair blocks, cost-gated e0.
+    // Uses zero-shift GF(2^16) FWHT + GF(2^16) IFFT + subfield-collapsed GF(2^32) FFT!
+    // ------------------------------------------------------------------------
+    const uint32_t min_e0_1a = (T_domain >> 6u) > 64u ? (T_domain >> 6u) : 64u;
+    if (T_domain <= 65536u && num_blks <= 2u && e0 >= min_e0_1a) {
+        Workspace::Scope scope_1a(ws);
+        uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
+        uint8_t* r0_mask = ws.alloc_zeroed<uint8_t>(T_domain);
+        uint8_t* r1_mask = (num_blks == 2u) ? ws.alloc_zeroed<uint8_t>(T_domain) : nullptr;
+        uint32_t* k0_hat = ws.alloc<uint32_t>(T_domain);
+        uint32_t* fwht_scr = ws.alloc<uint32_t>(T_domain);
+        uint16_t* q16_buf = ws.alloc<uint16_t>(T_domain);
+        uint32_t* eval32_buf = ws.alloc<uint32_t>(T_domain);
+        if (!l_mask || !r0_mask || (num_blks == 2u && !r1_mask) ||
+            !k0_hat || !fwht_scr || !q16_buf || !eval32_buf) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<uint32_t>{};
+            return false;
+        }
+
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if (l_mask[lost_sys[i]] != 0u) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<uint32_t>{};
+                return false;
+            }
+            l_mask[lost_sys[i]] = 1u;
+        }
+        uint32_t c0 = 0u;
+        for (uint32_t i = 0u; i < e0; ++i) {
+            const uint32_t b = repair_coords[i] >> t;
+            const uint32_t u = repair_coords[i] & blk_mask;
+            uint8_t& slot = (b == blk0) ? r0_mask[u] : r1_mask[u];
+            if (slot != 0u) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<uint32_t>{};
+                return false;
+            }
+            slot = 1u;
+            if (b == blk0) {
+                ++c0;
+            }
+        }
+
+        const uint32_t shift0 = omega32(blk0 << t);
+        const uint32_t shift1 = (num_blks == 2u) ? omega32(blk1 << t) : 0u;
+        const bool need_fwht = (e0 < T_domain) || (num_blks == 2u);
+        if (need_fwht) {
+            build_locator_fwht_kernel_gf16(T_domain, uint16_t{0u}, k0_hat);
+        }
+
+        // L_sys & L_rep
+        if (e0 == T_domain) {
+            const uint32_t s0 = eval_s_gf32(t, shift0);
+            const uint32_t s1 = (num_blks == 2u) ? eval_s_gf32(t, shift1) : 0u;
+            for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = 1u;
+            for (uint32_t i = 0u; i < e0; ++i) {
+                out.L_rep[i] = ((repair_coords[i] >> t) == blk0) ? s0 : s1;
+            }
+        } else {
+            eval_locator_gf16_fwht_precomputed(l_mask, T_domain, k0_hat, q16_buf, fwht_scr);
+            for (uint32_t m = 0u; m < T_domain; ++m) {
+                out.L_sys[m] = static_cast<uint32_t>(q16_buf[m]);
+                if (l_mask[m] != 0u) {
+                    q16_buf[m] = 0u;
+                }
+            }
+            lch_ifft_scalar_gf16(q16_buf, T_domain, uint16_t{0u});
+
+            lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_buf, T_domain, shift0);
+            for (uint32_t i = 0u; i < e0; ++i) {
+                if ((repair_coords[i] >> t) == blk0) {
+                    out.L_rep[i] = eval32_buf[repair_coords[i] & blk_mask];
+                }
+            }
+            if (num_blks == 2u) {
+                lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_buf, T_domain, shift1);
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    if ((repair_coords[i] >> t) == blk1) {
+                        out.L_rep[i] = eval32_buf[repair_coords[i] & blk_mask];
+                    }
+                }
+            }
+        }
+
+        // R_deriv_rep & R_sys
+        if (num_blks == 1u) {
+            if (c0 == T_domain) {
+                // Full-coset edge case: Q_0(y) = s_t(y) -> R'_0 = 1, R_0(omega_m) = s_t(shift0) in GF32!
+                const uint32_t s0 = eval_s_gf32(t, shift0);
+                for (uint32_t i = 0u; i < e0; ++i) out.R_deriv_rep[i] = 1u;
+                for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = s0;
+            } else {
+                eval_locator_gf16_fwht_precomputed(r0_mask, T_domain, k0_hat, q16_buf, fwht_scr);
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    out.R_deriv_rep[i] = static_cast<uint32_t>(q16_buf[repair_coords[i] & blk_mask]);
+                }
+                for (uint32_t m = 0u; m < T_domain; ++m) {
+                    if (r0_mask[m] != 0u) {
+                        q16_buf[m] = 0u;
+                    }
+                }
+                lch_ifft_scalar_gf16(q16_buf, T_domain, uint16_t{0u});
+                lch_fft_scalar_gf32_from_gf16(q16_buf, out.R_sys, T_domain, shift0);
+            }
+            return true;
+        }
+
+        // 2-block 1A (both c0 < T_domain and c1 < T_domain; rel_shift is full 32-bit!).
+        const auto& tbl = gf16_log_exp_tables();
+        const uint32_t log_beta = tbl.log_table[kTower32Beta];
+        const uint32_t rel_shift = shift0 ^ shift1;
+
+        // Block 0: Q_0 -> R'_0 on blk0, R_0 on Block 0 (out.R_sys), and R_0 on blk1 (rel_shift)
+        eval_locator_gf16_fwht_precomputed(r0_mask, T_domain, k0_hat, q16_buf, fwht_scr);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if ((repair_coords[i] >> t) == blk0) {
+                out.R_deriv_rep[i] = static_cast<uint32_t>(q16_buf[repair_coords[i] & blk_mask]);
+            }
+        }
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            if (r0_mask[m] != 0u) q16_buf[m] = 0u;
+        }
+        lch_ifft_scalar_gf16(q16_buf, T_domain, uint16_t{0u});
+        lch_fft_scalar_gf32_from_gf16(q16_buf, out.R_sys, T_domain, shift0);
+        lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_buf, T_domain, rel_shift);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if ((repair_coords[i] >> t) == blk1) {
+                out.R_deriv_rep[i] = eval32_buf[repair_coords[i] & blk_mask];
+            }
+        }
+
+        // Block 1: Q_1 -> multiply Q'_1 into blk1 derivs, R_1 into R_sys, and R_1 into blk0 derivs
+        eval_locator_gf16_fwht_precomputed(r1_mask, T_domain, k0_hat, q16_buf, fwht_scr);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if ((repair_coords[i] >> t) == blk1) {
+                out.R_deriv_rep[i] = mul_gf32_by_gf16_log(
+                    out.R_deriv_rep[i], q16_buf[repair_coords[i] & blk_mask], tbl);
+            }
+        }
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            if (r1_mask[m] != 0u) q16_buf[m] = 0u;
+        }
+        lch_ifft_scalar_gf16(q16_buf, T_domain, uint16_t{0u});
+        lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_buf, T_domain, shift1);
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            out.R_sys[m] = gf32_mul_log_with_tables(out.R_sys[m], eval32_buf[m], tbl, log_beta);
+        }
+        lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_buf, T_domain, rel_shift);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if ((repair_coords[i] >> t) == blk0) {
+                out.R_deriv_rep[i] = gf32_mul_log_with_tables(
+                    out.R_deriv_rep[i], eval32_buf[repair_coords[i] & blk_mask], tbl, log_beta);
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // Fastpath 1B: T_domain in {131072, 262144} (C = 2 or 4 V_16-cosets),
+    // 1-2 aligned repair blocks, cost-gated on large e0 >= T / 12.
+    // Grouped block assembly: zero SubproductTrees!
+    // ------------------------------------------------------------------------
+    if ((T_domain == 131072u || T_domain == 262144u) && num_blks <= 2u && e0 >= (T_domain / 12u)) {
+        constexpr uint32_t kSubN = 65536u;
+        Workspace::Scope scope_1b(ws);
+        uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
+        uint8_t* r0_mask = ws.alloc_zeroed<uint8_t>(T_domain);
+        uint8_t* r1_mask = (num_blks == 2u) ? ws.alloc_zeroed<uint8_t>(T_domain) : nullptr;
+        uint32_t* k0_hat = ws.alloc<uint32_t>(kSubN);
+        uint32_t* fwht_scr = ws.alloc<uint32_t>(kSubN);
+        uint16_t* q16_buf = ws.alloc<uint16_t>(kSubN);
+        uint32_t* eval32_64k = ws.alloc<uint32_t>(kSubN);
+        uint32_t* poly_T = ws.alloc<uint32_t>(T_domain);
+        uint32_t* tmp_T = ws.alloc<uint32_t>(T_domain);
+        if (!l_mask || !r0_mask || (num_blks == 2u && !r1_mask) ||
+            !k0_hat || !fwht_scr || !q16_buf || !eval32_64k || !poly_T || !tmp_T) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<uint32_t>{};
+            return false;
+        }
+
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if (l_mask[lost_sys[i]] != 0u) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<uint32_t>{};
+                return false;
+            }
+            l_mask[lost_sys[i]] = 1u;
+        }
+        uint32_t c0 = 0u;
+        for (uint32_t i = 0u; i < e0; ++i) {
+            const uint32_t b = repair_coords[i] >> t;
+            const uint32_t u = repair_coords[i] & blk_mask;
+            uint8_t& slot = (b == blk0) ? r0_mask[u] : r1_mask[u];
+            if (slot != 0u) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<uint32_t>{};
+                return false;
+            }
+            slot = 1u;
+            if (b == blk0) {
+                ++c0;
+            }
+        }
+
+        const auto& tbl = gf16_log_exp_tables();
+        const uint32_t log_beta = tbl.log_table[kTower32Beta];
+        const uint32_t shift0 = omega32(blk0 << t);
+        const uint32_t shift1 = (num_blks == 2u) ? omega32(blk1 << t) : 0u;
+        if (e0 < T_domain || num_blks == 2u) {
+            build_locator_fwht_kernel_gf16(kSubN, uint16_t{0u}, k0_hat);
+        }
+
+        // Block 0 (L): L_sys & L_rep
+        if (e0 == T_domain) {
+            const uint32_t s0 = eval_s_gf32(t, shift0);
+            const uint32_t s1 = (num_blks == 2u) ? eval_s_gf32(t, shift1) : 0u;
+            for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = 1u;
+            for (uint32_t i = 0u; i < e0; ++i) {
+                out.L_rep[i] = ((repair_coords[i] >> t) == blk0) ? s0 : s1;
+            }
+        } else {
+            assemble_block_1b_gf32(T_domain, l_mask, k0_hat, fwht_scr, q16_buf, eval32_64k,
+                                   out.L_sys, poly_T, tbl, log_beta);
+            if (num_blks == 1u) {
+                lch_fft_scalar_gf32(poly_T, T_domain, shift0);
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    out.L_rep[i] = poly_T[repair_coords[i] & blk_mask];
+                }
+            } else {
+                std::memcpy(tmp_T, poly_T, static_cast<size_t>(T_domain) * sizeof(uint32_t));
+                lch_fft_scalar_gf32(tmp_T, T_domain, shift0);
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    if ((repair_coords[i] >> t) == blk0) {
+                        out.L_rep[i] = tmp_T[repair_coords[i] & blk_mask];
+                    }
+                }
+                lch_fft_scalar_gf32(poly_T, T_domain, shift1);
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    if ((repair_coords[i] >> t) == blk1) {
+                        out.L_rep[i] = poly_T[repair_coords[i] & blk_mask];
+                    }
+                }
+            }
+        }
+
+        // Repair block(s): R_deriv_rep & R_sys
+        if (num_blks == 1u) {
+            if (c0 == T_domain) {
+                const uint32_t s0 = eval_s_gf32(t, shift0);
+                for (uint32_t i = 0u; i < e0; ++i) out.R_deriv_rep[i] = 1u;
+                for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = s0;
+            } else {
+                assemble_block_1b_gf32(T_domain, r0_mask, k0_hat, fwht_scr, q16_buf, eval32_64k,
+                                       tmp_T, poly_T, tbl, log_beta);
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    out.R_deriv_rep[i] = tmp_T[repair_coords[i] & blk_mask];
+                }
+                std::memcpy(out.R_sys, poly_T, static_cast<size_t>(T_domain) * sizeof(uint32_t));
+                lch_fft_scalar_gf32(out.R_sys, T_domain, shift0);
+            }
+            return true;
+        }
+
+        // Grouped 2-block 1B (both c0 < T_domain and c1 < T_domain).
+        const uint32_t rel_shift = shift0 ^ shift1;
+        assemble_block_1b_gf32(T_domain, r0_mask, k0_hat, fwht_scr, q16_buf, eval32_64k,
+                               tmp_T, poly_T, tbl, log_beta);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if ((repair_coords[i] >> t) == blk0) {
+                out.R_deriv_rep[i] = tmp_T[repair_coords[i] & blk_mask];
+            }
+        }
+        std::memcpy(out.R_sys, poly_T, static_cast<size_t>(T_domain) * sizeof(uint32_t));
+        lch_fft_scalar_gf32(out.R_sys, T_domain, shift0);
+        lch_fft_scalar_gf32(poly_T, T_domain, rel_shift);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if ((repair_coords[i] >> t) == blk1) {
+                out.R_deriv_rep[i] = poly_T[repair_coords[i] & blk_mask];
+            }
+        }
+
+        assemble_block_1b_gf32(T_domain, r1_mask, k0_hat, fwht_scr, q16_buf, eval32_64k,
+                               tmp_T, poly_T, tbl, log_beta);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if ((repair_coords[i] >> t) == blk1) {
+                out.R_deriv_rep[i] = gf32_mul_log_with_tables(
+                    out.R_deriv_rep[i], tmp_T[repair_coords[i] & blk_mask], tbl, log_beta);
+            }
+        }
+        std::memcpy(tmp_T, poly_T, static_cast<size_t>(T_domain) * sizeof(uint32_t));
+        lch_fft_scalar_gf32(tmp_T, T_domain, shift1);
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            out.R_sys[m] = gf32_mul_log_with_tables(out.R_sys[m], tmp_T[m], tbl, log_beta);
+        }
+        lch_fft_scalar_gf32(poly_T, T_domain, rel_shift);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if ((repair_coords[i] >> t) == blk0) {
+                out.R_deriv_rep[i] = gf32_mul_log_with_tables(
+                    out.R_deriv_rep[i], poly_T[repair_coords[i] & blk_mask], tbl, log_beta);
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // General Multi-Block / Scattered / Small-e0 Tier-3 SubproductTree Path
+    // ------------------------------------------------------------------------
+    SubproductTree<uint32_t> persistent_r_tree{};
+    if (out_r_tree != nullptr) {
+        if (!build_subproduct_tree_coords_gf32(repair_coords, e0, persistent_r_tree, ws)) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<uint32_t>{};
+            *out_r_tree = SubproductTree<uint32_t>{};
+            return false;
+        }
+    }
+
     Workspace::Scope scope(ws);
 
-    // Step 1: Build GF(2^32) subproduct tree for R_set -> R_deriv_rep and R_sys.
-    SubproductTree<uint32_t> r_tree{};
-    if (!build_subproduct_tree_coords_gf32(repair_coords, e0, r_tree, ws)) {
-        ws.rewind(start_mark);
-        out = SwapRatioLocators<uint32_t>{};
-        return false;
+    // Step 1: Build (or reuse persistent) GF(2^32) subproduct tree for R_set -> R_deriv_rep and R_sys.
+    SubproductTree<uint32_t> local_r_tree{};
+    const SubproductTree<uint32_t>* r_tree_ptr = &persistent_r_tree;
+    if (out_r_tree == nullptr) {
+        if (!build_subproduct_tree_coords_gf32(repair_coords, e0, local_r_tree, ws)) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<uint32_t>{};
+            return false;
+        }
+        r_tree_ptr = &local_r_tree;
     }
-    if (!eval_derivative_at_roots_gf32(r_tree, out.R_deriv_rep, ws)) {
+    if (!eval_derivative_at_roots_gf32(*r_tree_ptr, out.R_deriv_rep, ws)) {
         ws.rewind(start_mark);
         out = SwapRatioLocators<uint32_t>{};
+        if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
         return false;
     }
     for (uint32_t i = 0u; i < e0; ++i) {
         if (out.R_deriv_rep[i] == 0u) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<uint32_t>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
             return false;
         }
     }
-    fold_poly_to_coset_gf32(r_tree.root_poly(), r_tree.root_poly_len(), t, 0u, out.R_sys);
+    fold_poly_to_coset_gf32(r_tree_ptr->root_poly(), r_tree_ptr->root_poly_len(), t, 0u, out.R_sys);
     lch_fft_scalar_gf32(out.R_sys, T_domain, 0u);
 
     // Step 2: Compute L_sys and L_rep.
@@ -723,6 +1310,7 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         if (!seen_bits) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<uint32_t>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
             return false;
         }
         for (uint32_t i = 0u; i < e0; ++i) {
@@ -732,6 +1320,7 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
             if ((byte & mask) != 0u) {
                 ws.rewind(start_mark);
                 out = SwapRatioLocators<uint32_t>{};
+                if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
                 return false;
             }
             byte = static_cast<uint8_t>(byte | mask);
@@ -741,6 +1330,9 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         }
         for (uint32_t i = 0u; i < e0; ++i) {
             out.L_rep[i] = eval_s_omega(t, repair_coords[i]);
+        }
+        if (out_r_tree != nullptr) {
+            *out_r_tree = persistent_r_tree;
         }
         return true;
     }
@@ -756,12 +1348,14 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         if (!l_mask || !l16_sys || !fwht_scr || !l32_poly) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<uint32_t>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
             return false;
         }
         for (uint32_t i = 0u; i < e0; ++i) {
             if (l_mask[lost_sys[i]] != 0u) {
                 ws.rewind(start_mark);
                 out = SwapRatioLocators<uint32_t>{};
+                if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
                 return false;
             }
             l_mask[lost_sys[i]] = 1u;
@@ -777,10 +1371,14 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         for (uint32_t k = 0u; k <= e0; ++k) {
             l32_poly[k] = static_cast<uint32_t>(l16_sys[k]);
         }
-        if (!eval_multipoint_with_tree_gf32(l32_poly, static_cast<size_t>(e0) + 1u, r_tree, out.L_rep, ws)) {
+        if (!eval_multipoint_with_tree_gf32(l32_poly, static_cast<size_t>(e0) + 1u, *r_tree_ptr, out.L_rep, ws)) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<uint32_t>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
             return false;
+        }
+        if (out_r_tree != nullptr) {
+            *out_r_tree = persistent_r_tree;
         }
         return true;
     }
@@ -791,6 +1389,7 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
     if (!dl_vals || !build_subproduct_tree_coords_gf32(lost_sys, e0, l_tree, ws)) {
         ws.rewind(start_mark);
         out = SwapRatioLocators<uint32_t>{};
+        if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
         return false;
     }
     fold_poly_to_coset_gf32(l_tree.root_poly(), l_tree.root_poly_len(), t, 0u, out.L_sys);
@@ -798,20 +1397,26 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
     if (!eval_derivative_at_roots_gf32(l_tree, dl_vals, ws)) {
         ws.rewind(start_mark);
         out = SwapRatioLocators<uint32_t>{};
+        if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
         return false;
     }
     for (uint32_t i = 0u; i < e0; ++i) {
         if (dl_vals[i] == 0u) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<uint32_t>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
             return false;
         }
         out.L_sys[lost_sys[i]] = dl_vals[i];
     }
-    if (!eval_multipoint_with_tree_gf32(l_tree.root_poly(), l_tree.root_poly_len(), r_tree, out.L_rep, ws)) {
+    if (!eval_multipoint_with_tree_gf32(l_tree.root_poly(), l_tree.root_poly_len(), *r_tree_ptr, out.L_rep, ws)) {
         ws.rewind(start_mark);
         out = SwapRatioLocators<uint32_t>{};
+        if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
         return false;
+    }
+    if (out_r_tree != nullptr) {
+        *out_r_tree = persistent_r_tree;
     }
     return true;
 }
