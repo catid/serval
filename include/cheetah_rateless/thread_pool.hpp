@@ -68,6 +68,18 @@ public:
         slots_ = std::make_unique<WorkerSlot[]>(num_helpers);
         workers_.reserve(num_helpers);
 
+        // If a consumer builds with exceptions enabled and a later thread launch throws,
+        // shut down and join all already-started workers before unwinding.
+        struct StartupGuard {
+            ThreadPool* pool;
+            bool armed = true;
+            ~StartupGuard() noexcept {
+                if (armed) {
+                    pool->shutdown();
+                }
+            }
+        } startup_guard{this, true};
+
         for (uint32_t w = 0u; w < num_helpers; ++w) {
             const uint32_t worker_id = w + 1u;
             const int pin_cpu = (affinity != AffinityPolicy::None && worker_id < cpus.size())
@@ -77,6 +89,7 @@ public:
                 worker_main(w, worker_id, pin_cpu);
             });
         }
+        startup_guard.armed = false;
     }
 
     ~ThreadPool() noexcept {
@@ -133,6 +146,20 @@ private:
 #endif
     }
 
+#if defined(__linux__)
+    struct CpuSetGuard {
+        cpu_set_t* ptr = nullptr;
+        explicit CpuSetGuard(cpu_set_t* p) noexcept : ptr(p) {}
+        ~CpuSetGuard() noexcept {
+            if (ptr != nullptr) {
+                CPU_FREE(ptr);
+            }
+        }
+        CpuSetGuard(const CpuSetGuard&) = delete;
+        CpuSetGuard& operator=(const CpuSetGuard&) = delete;
+    };
+#endif
+
     static bool pin_current_thread(int cpu_id) noexcept {
 #if defined(__linux__)
         if (cpu_id < 0) {
@@ -140,15 +167,14 @@ private:
         }
         const size_t num_cpus = static_cast<size_t>(cpu_id) + 1u;
         const size_t alloc_cpus = (num_cpus < 1024u) ? 1024u : num_cpus;
-        cpu_set_t* set = CPU_ALLOC(alloc_cpus);
-        if (!set) {
+        CpuSetGuard set{CPU_ALLOC(alloc_cpus)};
+        if (!set.ptr) {
             return false;
         }
         const size_t set_bytes = CPU_ALLOC_SIZE(alloc_cpus);
-        CPU_ZERO_S(set_bytes, set);
-        CPU_SET_S(static_cast<size_t>(cpu_id), set_bytes, set);
-        const int rc = pthread_setaffinity_np(pthread_self(), set_bytes, set);
-        CPU_FREE(set);
+        CPU_ZERO_S(set_bytes, set.ptr);
+        CPU_SET_S(static_cast<size_t>(cpu_id), set_bytes, set.ptr);
+        const int rc = pthread_setaffinity_np(pthread_self(), set_bytes, set.ptr);
         return rc == 0;
 #else
         (void)cpu_id;
@@ -156,7 +182,7 @@ private:
 #endif
     }
 
-    static std::vector<int> select_cpu_list(uint32_t count, AffinityPolicy policy) noexcept {
+    static std::vector<int> select_cpu_list(uint32_t count, AffinityPolicy policy) {
         std::vector<int> result;
         if (policy == AffinityPolicy::None || count == 0u) {
             return result;
@@ -166,23 +192,21 @@ private:
         // Query CPUs allowed by current process affinity mask, growing buffer on EINVAL.
         std::vector<int> allowed;
         for (size_t probe_cpus = 1024u; probe_cpus <= 65536u; probe_cpus <<= 1u) {
-            cpu_set_t* mask = CPU_ALLOC(probe_cpus);
-            if (mask == nullptr) {
+            CpuSetGuard mask{CPU_ALLOC(probe_cpus)};
+            if (mask.ptr == nullptr) {
                 break;
             }
             const size_t sz = CPU_ALLOC_SIZE(probe_cpus);
-            CPU_ZERO_S(sz, mask);
-            if (sched_getaffinity(0, sz, mask) == 0) {
+            CPU_ZERO_S(sz, mask.ptr);
+            if (sched_getaffinity(0, sz, mask.ptr) == 0) {
                 for (int c = 0; c < static_cast<int>(probe_cpus); ++c) {
-                    if (CPU_ISSET_S(static_cast<size_t>(c), sz, mask)) {
+                    if (CPU_ISSET_S(static_cast<size_t>(c), sz, mask.ptr)) {
                         allowed.push_back(c);
                     }
                 }
-                CPU_FREE(mask);
                 break;
             }
             const int err = errno;
-            CPU_FREE(mask);
             if (err != EINVAL) {
                 break;
             }

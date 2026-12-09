@@ -48,7 +48,7 @@ public:
         Mark mark_;
     };
 
-    Workspace() noexcept = default;
+    Workspace() noexcept;
     explicit Workspace(size_t initial_capacity_bytes) noexcept;
     ~Workspace() noexcept;
 
@@ -68,8 +68,9 @@ public:
     [[nodiscard]] bool reserve(size_t capacity_bytes) noexcept;
 
     // Rewind the bump pointer to 0 without freeing the backing allocation.
-    void reset() noexcept { used_ = 0u; }
-    void clear() noexcept { used_ = 0u; }
+    // Bumps the arena epoch so any previously captured Mark becomes stale.
+    void reset() noexcept;
+    void clear() noexcept;
 
     // Free any owned backing allocation and reset all pointers to empty.
     void release() noexcept;
@@ -132,12 +133,7 @@ public:
         if (raw == nullptr) {
             return nullptr;
         }
-        if constexpr (std::is_trivially_copyable_v<T>) {
-            std::memset(raw, 0, count * sizeof(T));
-            return ::new (raw) T[count];
-        } else {
-            return ::new (raw) T[count]();
-        }
+        return ::new (raw) T[count]();
     }
 
     template <typename T>
@@ -171,6 +167,8 @@ public:
     [[nodiscard]] bool empty() const noexcept { return capacity_ == 0u; }
 
 private:
+    static uint64_t next_epoch() noexcept;
+
     uint8_t* base_ = nullptr;
     size_t capacity_ = 0u;
     size_t used_ = 0u;

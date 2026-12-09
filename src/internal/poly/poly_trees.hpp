@@ -80,7 +80,8 @@ void fold_poly_to_coset_gf32(const uint32_t* poly,
                              uint32_t* out_coset) noexcept;
 
 // General novel-basis polynomial multiplication:
-//   out[0 .. len_a + len_b - 2] = a * b (out must have length >= max(1, len_a + len_b - 1)).
+//   out[0 .. len_a + len_b - 2] = a * b (requires len_a >= 1, len_b >= 1, and non-null a/b/out;
+//   returns false on empty/null inputs, overflow, or insufficient workspace).
 bool poly_mul_novel_gf8(const uint8_t* a, size_t len_a,
                         const uint8_t* b, size_t len_b,
                         uint8_t* out, Workspace& ws) noexcept;
@@ -135,7 +136,16 @@ struct SubproductTree {
     size_t* poly_offset = nullptr;     // [num_nodes] offset into `poly_pool`
     T* poly_pool = nullptr;            // concatenated monic novel-basis polys
 
-    [[nodiscard]] bool valid() const noexcept { return num_nodes > 0u && poly_pool != nullptr; }
+    [[nodiscard]] bool valid() const noexcept {
+        return num_nodes > 0u &&
+               (num_roots == 0u || roots != nullptr) &&
+               node_begin != nullptr &&
+               node_end != nullptr &&
+               left_child != nullptr &&
+               right_child != nullptr &&
+               poly_offset != nullptr &&
+               poly_pool != nullptr;
+    }
     [[nodiscard]] const T* root_poly() const noexcept { return poly_pool + poly_offset[0]; }
     [[nodiscard]] size_t root_poly_len() const noexcept { return static_cast<size_t>(num_roots) + 1u; }
     [[nodiscard]] const T* node_poly(uint32_t u) const noexcept { return poly_pool + poly_offset[u]; }
@@ -302,7 +312,18 @@ struct SparsePayloadTree {
     uint32_t* node_fft_size = nullptr;
     T* freq_pool = nullptr;
 
-    [[nodiscard]] bool valid() const noexcept { return scalar_tree.valid(); }
+    [[nodiscard]] bool valid() const noexcept {
+        if (!scalar_tree.valid()) {
+            return false;
+        }
+        if (scalar_tree.num_roots <= 1u) {
+            return true;
+        }
+        return freq_left_offset != nullptr &&
+               freq_right_offset != nullptr &&
+               node_fft_size != nullptr &&
+               freq_pool != nullptr;
+    }
     [[nodiscard]] const T* A_sp_poly() const noexcept { return scalar_tree.root_poly(); }
     [[nodiscard]] size_t A_sp_len() const noexcept { return scalar_tree.root_poly_len(); }
 };

@@ -864,16 +864,54 @@ void test_dispatch_workspace_and_thread_pool() {
     REQUIRE(!ext_tiny.reserve(128u));
     REQUIRE(ext_tiny.heap_allocations() == 0u);
 
-    // Stale mark safety across release() / reserve()
+    // Stale mark safety across release() / reserve() / reset() / clear() / move-assign
     {
         Workspace st_ws(512u);
         REQUIRE(st_ws.alloc_bytes(64u) != nullptr);
-        const Workspace::Mark stale = st_ws.mark();
+        const Workspace::Mark stale_release = st_ws.mark();
         st_ws.release();
         REQUIRE(st_ws.reserve(1024u));
         REQUIRE(st_ws.alloc_bytes(128u) != nullptr);
-        st_ws.rewind(stale);
-        REQUIRE(st_ws.used() >= 128u);  // stale mark ignored
+        st_ws.rewind(stale_release);
+        REQUIRE(st_ws.used() >= 128u);  // stale mark ignored after release/reserve
+
+        const Workspace::Mark stale_reset = st_ws.mark();
+        st_ws.reset();
+        REQUIRE(st_ws.alloc_bytes(192u) != nullptr);
+        st_ws.rewind(stale_reset);
+        REQUIRE(st_ws.used() >= 192u);  // stale mark ignored after reset()
+
+        const Workspace::Mark stale_clear = st_ws.mark();
+        st_ws.clear();
+        REQUIRE(st_ws.alloc_bytes(256u) != nullptr);
+        st_ws.rewind(stale_clear);
+        REQUIRE(st_ws.used() >= 256u);  // stale mark ignored after clear()
+
+        Workspace src_ws(1024u);
+        REQUIRE(src_ws.alloc_bytes(128u) != nullptr);
+        const Workspace::Mark dst_old_mark = st_ws.mark();
+        st_ws = std::move(src_ws);
+        REQUIRE(st_ws.alloc_bytes(64u) != nullptr);
+        const size_t used_before = st_ws.used();
+        st_ws.rewind(dst_old_mark);
+        REQUIRE(st_ws.used() == used_before);  // old dst mark cannot match moved-in generation
+    }
+
+    // Typed value-initialization in Workspace::alloc_zeroed<T>
+    {
+        struct NonZeroInitPod {
+            uint32_t a = 0x12345678u;
+            uint32_t b = 0u;
+        };
+        static_assert(std::is_trivially_copyable_v<NonZeroInitPod>);
+        Workspace init_ws(4096u);
+        std::memset(init_ws.data(), 0xCC, init_ws.capacity());
+        NonZeroInitPod* arr = init_ws.alloc_zeroed<NonZeroInitPod>(8u);
+        REQUIRE(arr != nullptr);
+        for (size_t i = 0u; i < 8u; ++i) {
+            REQUIRE(arr[i].a == 0x12345678u);
+            REQUIRE(arr[i].b == 0u);
+        }
     }
 
     // Overflow & UB boundary guards in types.hpp / tower.hpp

@@ -16,10 +16,44 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace cheetah::poly {
 
 namespace {
+
+constexpr size_t kSatMaxWsBytes =
+    std::numeric_limits<size_t>::max() & ~(kWorkspaceAlignment - 1u);
+
+[[nodiscard]] constexpr size_t next_pow2_size(size_t v) noexcept {
+    if (v <= 1u) {
+        return 1u;
+    }
+    constexpr size_t kMaxPow2 = size_t{1u} << (sizeof(size_t) * 8u - 1u);
+    if (v > kMaxPow2) {
+        return 0u;
+    }
+    return std::bit_ceil(v);
+}
+
+[[nodiscard]] constexpr size_t sat_add(size_t a, size_t b) noexcept {
+    return (a > kSatMaxWsBytes - b) ? kSatMaxWsBytes : (a + b);
+}
+
+[[nodiscard]] constexpr size_t sat_mul(size_t a, size_t b) noexcept {
+    if (a == 0u || b == 0u) {
+        return 0u;
+    }
+    return (a > kSatMaxWsBytes / b) ? kSatMaxWsBytes : (a * b);
+}
+
+[[nodiscard]] constexpr size_t sat_align_up_ws(size_t v) noexcept {
+    if (v >= kSatMaxWsBytes) {
+        return kSatMaxWsBytes;
+    }
+    const size_t r = align_up(v, kWorkspaceAlignment);
+    return (r == 0u) ? kSatMaxWsBytes : r;
+}
 
 // ============================================================================
 // Unified Field Traits across GF(2^8), GF(2^16), GF(2^32)
@@ -73,7 +107,7 @@ struct FieldTraits<uint32_t> {
 
 template <typename T>
 void lch_fft_scalar_t(T* buf, uint32_t size, T shift) noexcept {
-    if (size <= 1u) {
+    if (!buf || size <= 1u || !is_pow2(size) || size > FieldTraits<T>::kMaxFftSize) {
         return;
     }
     const uint32_t q = floor_log2(size);
@@ -117,7 +151,7 @@ void lch_fft_scalar_t(T* buf, uint32_t size, T shift) noexcept {
 
 template <typename T>
 void lch_ifft_scalar_t(T* buf, uint32_t size, T shift) noexcept {
-    if (size <= 1u) {
+    if (!buf || size <= 1u || !is_pow2(size) || size > FieldTraits<T>::kMaxFftSize) {
         return;
     }
     const uint32_t q = floor_log2(size);
@@ -160,17 +194,17 @@ void lch_ifft_scalar_t(T* buf, uint32_t size, T shift) noexcept {
 
 template <typename T>
 void deriv_novel_scalar_t(T* poly, size_t len) noexcept {
-    if (len == 0u) {
+    if (!poly || len == 0u) {
         return;
     }
     if (len == 1u) {
         poly[0] = 0u;
         return;
     }
-    const size_t limit = (len <= 1u) ? 1u : (size_t{1u} << ceil_log2(static_cast<uint32_t>(len)));
+    const size_t max_bit = std::bit_floor(len - 1u);
     for (size_t h = 0u; h < len; ++h) {
         T acc = 0u;
-        for (size_t bit = 1u; bit < limit; bit <<= 1u) {
+        for (size_t bit = 1u; bit != 0u && bit <= max_bit; bit <<= 1u) {
             if ((h & bit) == 0u) {
                 const size_t idx = h | bit;
                 if (idx < len) {
@@ -184,24 +218,25 @@ void deriv_novel_scalar_t(T* poly, size_t len) noexcept {
 
 template <typename T>
 T eval_novel_single_t(const T* poly, size_t len, T x) noexcept {
-    if (len == 0u) {
+    if (!poly || len == 0u) {
         return 0u;
     }
     if (len == 1u) {
         return poly[0];
     }
-    T sx[25]{};
+    constexpr uint32_t kSizeBits = static_cast<uint32_t>(sizeof(size_t) * 8u);
+    T sx[kSizeBits]{};
     T cur = x;
     uint32_t max_bits = 0u;
     for (size_t tmp = len; tmp > 0u; tmp >>= 1u) {
         ++max_bits;
     }
-    for (uint32_t j = 0u; j < max_bits && j < 25u; ++j) {
+    for (uint32_t j = 0u; j < max_bits && j < kSizeBits; ++j) {
         sx[j] = cur;
         cur = static_cast<T>(FieldTraits<T>::sqr(cur) ^ cur);
     }
 
-    T stack[25]{};
+    T stack[kSizeBits]{};
     for (size_t k = 0u; k < len; ++k) {
         T v = poly[k];
         uint32_t b = 0u;
@@ -232,14 +267,17 @@ T eval_novel_single_t(const T* poly, size_t len, T x) noexcept {
 //   s_j(x) = x^{2^j} ^ XOR_{r < j : (r & j) == r} x^{2^r}.
 template <typename T>
 void novel_to_monomial_t(T* c, size_t n) noexcept {
-    if (n <= 2u) {
+    if (!c || n <= 2u || !is_pow2_size(n)) {
         return;
     }
     const uint32_t q = static_cast<uint32_t>(std::countr_zero(n));
+    if (q > 32u) {
+        return;
+    }
     for (uint32_t j = 1u; j < q; ++j) {
         const size_t H = size_t{1u} << j;
         const size_t step = H << 1u;
-        size_t shifts[24];
+        size_t shifts[32];
         uint32_t cnt = 0u;
         for (uint32_t r = 0u; r < j; ++r) {
             if ((r & j) == r) {
@@ -263,14 +301,17 @@ void novel_to_monomial_t(T* c, size_t n) noexcept {
 
 template <typename T>
 void monomial_to_novel_t(T* c, size_t n) noexcept {
-    if (n <= 2u) {
+    if (!c || n <= 2u || !is_pow2_size(n)) {
         return;
     }
     const uint32_t q = static_cast<uint32_t>(std::countr_zero(n));
+    if (q > 32u) {
+        return;
+    }
     for (uint32_t j = q; j-- > 1u;) {
         const size_t H = size_t{1u} << j;
         const size_t step = H << 1u;
-        size_t shifts[24];
+        size_t shifts[32];
         uint32_t cnt = 0u;
         for (uint32_t r = 0u; r < j; ++r) {
             if ((r & j) == r) {
@@ -298,10 +339,15 @@ void fold_poly_to_coset_t(const T* poly,
                           uint32_t coset_log_n,
                           T shift,
                           T* out_coset) noexcept {
+    if (!out_coset || coset_log_n > FieldTraits<T>::kMaxDim || (len > 0u && !poly)) {
+        return;
+    }
     const size_t N = size_t{1u} << coset_log_n;
     const size_t copy0 = (len < N) ? len : N;
     if (copy0 > 0u) {
-        std::memcpy(out_coset, poly, copy0 * sizeof(T));
+        if (out_coset != poly) {
+            std::memmove(out_coset, poly, copy0 * sizeof(T));
+        }
     }
     if (copy0 < N) {
         std::memset(out_coset + copy0, 0, (N - copy0) * sizeof(T));
@@ -322,13 +368,14 @@ void fold_poly_to_coset_t(const T* poly,
 
     // General case: fold every chunk m >= 1 scaled by X_bar_{m * N}(shift)
     // = prod_{j : (m >> j) & 1} s_{coset_log_n + j}(shift).
-    const size_t num_chunks = (len + N - 1u) / N;
-    T s_hi[25]{};
+    constexpr uint32_t kSizeBits = static_cast<uint32_t>(sizeof(size_t) * 8u);
+    const size_t num_chunks = ((len - 1u) / N) + 1u;
+    T s_hi[kSizeBits]{};
     uint32_t hi_bits = 0u;
     for (size_t tmp = num_chunks; tmp > 0u; tmp >>= 1u) {
         ++hi_bits;
     }
-    for (uint32_t j = 0u; j < hi_bits && (coset_log_n + j) < 32u; ++j) {
+    for (uint32_t j = 0u; j < hi_bits && j < kSizeBits && (coset_log_n + j) < 32u; ++j) {
         s_hi[j] = FieldTraits<T>::eval_s(coset_log_n + j, shift);
     }
 
@@ -370,6 +417,9 @@ bool poly_mul_monomial_t(const T* a,
     if (out_len == 0u) {
         return true;
     }
+    if (!out || (len_a > 0u && !a) || (len_b > 0u && !b)) {
+        return false;
+    }
     if (len_a == 0u || len_b == 0u) {
         std::memset(out, 0, out_len * sizeof(T));
         return true;
@@ -377,12 +427,13 @@ bool poly_mul_monomial_t(const T* a,
 
     const size_t eff_a = (len_a < out_len) ? len_a : out_len;
     const size_t eff_b = (len_b < out_len) ? len_b : out_len;
+    if (eff_a > std::numeric_limits<size_t>::max() - (eff_b - 1u)) {
+        return false;
+    }
     const size_t full_len = eff_a + eff_b - 1u;
-    const size_t fft_size = (full_len <= 1u)
-                                ? 1u
-                                : static_cast<size_t>(next_pow2(static_cast<uint32_t>(full_len)));
+    const size_t fft_size = next_pow2_size(full_len);
 
-    if (eff_a <= 32u || eff_b <= 32u || fft_size > FieldTraits<T>::kMaxFftSize) {
+    if (eff_a <= 32u || eff_b <= 32u || fft_size == 0u || fft_size > FieldTraits<T>::kMaxFftSize) {
         std::memset(out, 0, out_len * sizeof(T));
         for (size_t i = 0u; i < eff_a; ++i) {
             const T ai = a[i];
@@ -439,15 +490,16 @@ bool poly_mul_novel_t(const T* a,
                       size_t len_b,
                       T* out,
                       Workspace& ws) noexcept {
-    if (len_a == 0u || len_b == 0u) {
-        return true;
+    if (len_a == 0u || len_b == 0u || !a || !b || !out) {
+        return false;
+    }
+    if (len_a > std::numeric_limits<size_t>::max() - (len_b - 1u)) {
+        return false;
     }
     const size_t out_len = len_a + len_b - 1u;
-    const size_t fft_size = (out_len <= 1u)
-                                ? 1u
-                                : static_cast<size_t>(next_pow2(static_cast<uint32_t>(out_len)));
+    const size_t fft_size = next_pow2_size(out_len);
 
-    if (fft_size <= FieldTraits<T>::kMaxFftSize) {
+    if (fft_size != 0u && fft_size <= FieldTraits<T>::kMaxFftSize) {
         Workspace::Scope scope(ws);
         T* buf_a = ws.alloc<T>(fft_size);
         T* buf_b = ws.alloc<T>(fft_size);
@@ -474,10 +526,14 @@ bool poly_mul_novel_t(const T* a,
 
     // Fallback when out_len > FieldTraits<T>::kMaxFftSize (e.g. deg > 255 in GF(2^8)):
     // convert to monomial, schoolbook multiply, convert back.
-    Workspace::Scope scope(ws);
-    const size_t pa = (len_a <= 1u) ? 1u : static_cast<size_t>(next_pow2(static_cast<uint32_t>(len_a)));
-    const size_t pb = (len_b <= 1u) ? 1u : static_cast<size_t>(next_pow2(static_cast<uint32_t>(len_b)));
+    const size_t pa = next_pow2_size(len_a);
+    const size_t pb = next_pow2_size(len_b);
     const size_t pc = fft_size;
+    if (pa == 0u || pb == 0u || pc == 0u ||
+        std::countr_zero(pa) > 32 || std::countr_zero(pb) > 32 || std::countr_zero(pc) > 32) {
+        return false;
+    }
+    Workspace::Scope scope(ws);
     T* ma = ws.alloc<T>(pa);
     T* mb = ws.alloc<T>(pb);
     T* mc = ws.alloc<T>(pc);
@@ -506,21 +562,33 @@ bool poly_mul_monic_novel_t(const T* a,
                             size_t deg_b,
                             T* out,
                             Workspace& ws) noexcept {
+    if (!a || !b || !out) {
+        return false;
+    }
+    if (deg_a == std::numeric_limits<size_t>::max() ||
+        deg_b == std::numeric_limits<size_t>::max() ||
+        deg_a > std::numeric_limits<size_t>::max() - deg_b) {
+        return false;
+    }
     if (deg_a == 0u) {
-        std::memcpy(out, b, (deg_b + 1u) * sizeof(T));
+        if (out != b) {
+            std::memmove(out, b, (deg_b + 1u) * sizeof(T));
+        }
         return true;
     }
     if (deg_b == 0u) {
-        std::memcpy(out, a, (deg_a + 1u) * sizeof(T));
+        if (out != a) {
+            std::memmove(out, a, (deg_a + 1u) * sizeof(T));
+        }
         return true;
     }
     const size_t deg_c = deg_a + deg_b;
-    const size_t fft_size = static_cast<size_t>(next_pow2(static_cast<uint32_t>(deg_c)));
+    const size_t fft_size = next_pow2_size(deg_c);
 
     // Both deg_a < fft_size and deg_b < fft_size strictly (since deg_a, deg_b >= 1).
     // If deg_c == fft_size, X_bar_{fft_size} = s_q(x) vanishes on V_q, so size-fft_size
     // FFT recovers C[0..fft_size-1] exactly and C[fft_size] = 1!
-    if (fft_size <= FieldTraits<T>::kMaxFftSize) {
+    if (fft_size != 0u && fft_size <= FieldTraits<T>::kMaxFftSize) {
         Workspace::Scope scope(ws);
         T* buf_a = ws.alloc<T>(fft_size);
         T* buf_b = ws.alloc<T>(fft_size);
@@ -598,8 +666,14 @@ bool poly_rem_novel_t(const T* a,
                       size_t deg_m,
                       T* rem_out,
                       Workspace& ws) noexcept {
+    if (!m || deg_m == std::numeric_limits<size_t>::max() || m[deg_m] != T{1}) {
+        return false;
+    }
     if (deg_m == 0u) {
         return true;
+    }
+    if (!rem_out || (len_a > 0u && !a)) {
+        return false;
     }
     while (len_a > 0u && a[len_a - 1u] == 0u) {
         --len_a;
@@ -609,7 +683,9 @@ bool poly_rem_novel_t(const T* a,
         return true;
     }
     if (len_a <= deg_m) {
-        std::memcpy(rem_out, a, len_a * sizeof(T));
+        if (rem_out != a) {
+            std::memmove(rem_out, a, len_a * sizeof(T));
+        }
         if (len_a < deg_m) {
             std::memset(rem_out + len_a, 0, (deg_m - len_a) * sizeof(T));
         }
@@ -620,10 +696,15 @@ bool poly_rem_novel_t(const T* a,
         return true;
     }
 
+    const size_t pa = next_pow2_size(len_a);
+    const size_t pm = next_pow2_size(deg_m + 1u);
+    const size_t pr = next_pow2_size(deg_m);
+    if (pa == 0u || pm == 0u || pr == 0u ||
+        std::countr_zero(pa) > 32 || std::countr_zero(pm) > 32 || std::countr_zero(pr) > 32) {
+        return false;
+    }
+
     Workspace::Scope scope(ws);
-    const size_t pa = static_cast<size_t>(next_pow2(static_cast<uint32_t>(len_a)));
-    const size_t pm = static_cast<size_t>(next_pow2(static_cast<uint32_t>(deg_m + 1u)));
-    const size_t pr = static_cast<size_t>(next_pow2(static_cast<uint32_t>(deg_m)));
 
     T* a_mon = ws.alloc<T>(pa);
     T* m_mon = ws.alloc<T>(pm);
@@ -830,6 +911,10 @@ bool build_subproduct_tree_impl(const T* root_elems,
                                 SubproductTree<T>& out_tree,
                                 Workspace& ws) noexcept {
     out_tree = SubproductTree<T>{};
+    if (num_roots > kMaxDomainSize || (num_roots > 0u && !root_elems)) {
+        return false;
+    }
+    const Workspace::Mark start_mark = ws.mark();
     out_tree.num_roots = num_roots;
 
     uint32_t num_nodes = 0u;
@@ -843,6 +928,8 @@ bool build_subproduct_tree_impl(const T* root_elems,
 
     T* roots_copy = (num_roots > 0u) ? ws.alloc<T>(num_roots) : nullptr;
     if (num_roots > 0u && !roots_copy) {
+        ws.rewind(start_mark);
+        out_tree = SubproductTree<T>{};
         return false;
     }
     if (num_roots > 0u) {
@@ -859,6 +946,7 @@ bool build_subproduct_tree_impl(const T* root_elems,
     out_tree.poly_pool = ws.alloc<T>(total_poly_elems);
     if (!out_tree.node_begin || !out_tree.node_end || !out_tree.left_child ||
         !out_tree.right_child || !out_tree.poly_offset || !out_tree.poly_pool) {
+        ws.rewind(start_mark);
         out_tree = SubproductTree<T>{};
         return false;
     }
@@ -881,6 +969,7 @@ bool build_subproduct_tree_impl(const T* root_elems,
                          out_tree.poly_offset);
 
     if (!fill_tree_polys_rec(0u, out_tree, ws)) {
+        ws.rewind(start_mark);
         out_tree = SubproductTree<T>{};
         return false;
     }
@@ -893,16 +982,19 @@ bool build_subproduct_tree_coords_impl(const uint32_t* coords,
                                        uint32_t max_leaf,
                                        SubproductTree<T>& out_tree,
                                        Workspace& ws) noexcept {
-    // Allocate converted root elements temporarily, then copy into tree via impl.
-    // Even better: convert directly into a small temp or directly build!
     if (num_roots == 0u) {
         return build_subproduct_tree_impl<T>(nullptr, 0u, max_leaf, out_tree, ws);
     }
-    const Workspace::Mark start_mark = ws.mark();
-    // Build root_elems inside tree directly by first building with a temporary buffer?
-    // Wait: we want tree allocations to persist while temp disappears!
-    // Trick: allocate `out_tree` FIRST, then fill `roots_copy` from `coords`!
     out_tree = SubproductTree<T>{};
+    if (!coords || num_roots > FieldTraits<T>::kMaxFftSize) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < num_roots; ++i) {
+        if (coords[i] >= FieldTraits<T>::kMaxFftSize) {
+            return false;
+        }
+    }
+    const Workspace::Mark start_mark = ws.mark();
     out_tree.num_roots = num_roots;
 
     uint32_t num_nodes = 0u;
@@ -995,7 +1087,7 @@ bool eval_multipoint_with_tree_t(const T* poly,
     if (tree.num_roots == 0u) {
         return true;
     }
-    if (!tree.valid()) {
+    if (!tree.valid() || !out_vals || (poly_len > 0u && !poly)) {
         return false;
     }
     while (poly_len > 0u && poly[poly_len - 1u] == 0u) {
@@ -1053,6 +1145,9 @@ bool eval_multipoint_t(const T* poly,
     if (num_evals == 0u) {
         return true;
     }
+    if (!eval_elems || !out_vals || (poly_len > 0u && !poly)) {
+        return false;
+    }
     while (poly_len > 0u && poly[poly_len - 1u] == 0u) {
         --poly_len;
     }
@@ -1090,7 +1185,7 @@ bool eval_derivative_at_roots_t(const SubproductTree<T>& tree,
     if (tree.num_roots == 0u) {
         return true;
     }
-    if (!tree.valid()) {
+    if (!tree.valid() || !out_deriv_vals) {
         return false;
     }
     if (tree.num_roots == 1u) {
@@ -1149,7 +1244,8 @@ bool build_sparse_payload_tree_t(const uint32_t* repair_coords,
             continue;
         }
         const uint32_t S = next_pow2(out_tree.scalar_tree.node_deg(u));
-        if (S > FieldTraits<T>::kMaxFftSize) {
+        if (S == 0u || S > FieldTraits<T>::kMaxFftSize ||
+            static_cast<size_t>(S) > (std::numeric_limits<size_t>::max() - total_freq_elems) / 2u) {
             ws.rewind(start_mark);
             out_tree = SparsePayloadTree<T>{};
             return false;
@@ -1426,6 +1522,9 @@ bool merge_sparse_rec_gf8(uint32_t u,
     const uint32_t S = tree.node_fft_size[u];
     const uint32_t log_s = floor_log2(S);
     const size_t local_stride = align_up(nbytes, kSimdAlignment);
+    if (local_stride == 0u || static_cast<size_t>(S) > std::numeric_limits<size_t>::max() / local_stride) {
+        return false;
+    }
 
     Workspace::Scope scope(scratch_ws);
     uint8_t* buf_l = scratch_ws.alloc<uint8_t>(static_cast<size_t>(S) * local_stride);
@@ -1507,6 +1606,9 @@ bool merge_sparse_rec_gf16(uint32_t u,
     const uint32_t S = tree.node_fft_size[u];
     const uint32_t log_s = floor_log2(S);
     const size_t local_stride = align_up(nbytes, kSimdAlignment);
+    if (local_stride == 0u || static_cast<size_t>(S) > std::numeric_limits<size_t>::max() / local_stride) {
+        return false;
+    }
     const size_t plane_bytes = static_cast<size_t>(S) * local_stride;
 
     Workspace::Scope scope(scratch_ws);
@@ -1596,6 +1698,9 @@ bool merge_sparse_rec_gf32(uint32_t u,
     const uint32_t S = tree.node_fft_size[u];
     const uint32_t log_s = floor_log2(S);
     const size_t local_stride = align_up(nbytes, kSimdAlignment);
+    if (local_stride == 0u || static_cast<size_t>(S) > std::numeric_limits<size_t>::max() / local_stride) {
+        return false;
+    }
     const size_t plane_bytes = static_cast<size_t>(S) * local_stride;
 
     Workspace::Scope scope(scratch_ws);
@@ -1764,15 +1869,22 @@ bool poly_rem_novel_gf32(const uint32_t* a, size_t len_a, const uint32_t* m, siz
 
 size_t subproduct_tree_workspace_bytes(Tier tier, uint32_t num_roots) noexcept {
     const size_t elem_bytes = tier_planes(tier);
+    if (elem_bytes == 0u) {
+        return 0u;
+    }
     const size_t n = (num_roots < 1u) ? 1u : static_cast<size_t>(num_roots);
-    const size_t p2 = static_cast<size_t>(next_pow2(static_cast<uint32_t>(n)));
-    const size_t depth = static_cast<size_t>(ceil_log2(static_cast<uint32_t>(p2))) + 2u;
-    const size_t nodes = 2u * n + 1u;
-    const size_t meta_bytes = nodes * (4u * sizeof(uint32_t) + sizeof(size_t));
-    const size_t pool_bytes = (n * depth + nodes) * elem_bytes;
+    const size_t p2 = next_pow2_size(n);
+    if (p2 == 0u) {
+        return kSatMaxWsBytes;
+    }
+    const size_t depth = static_cast<size_t>(std::countr_zero(p2)) + 2u;
+    const size_t nodes = sat_add(sat_mul(2u, n), 1u);
+    const size_t meta_bytes = sat_mul(nodes, 4u * sizeof(uint32_t) + sizeof(size_t));
+    const size_t pool_elems = sat_add(sat_mul(n, depth), nodes);
+    const size_t pool_bytes = sat_mul(pool_elems, elem_bytes);
     // Scratch for Newton division & multipoint eval recursion (~24 * p2 * elem_bytes).
-    const size_t scratch_bytes = 24u * p2 * elem_bytes + 16384u;
-    return align_up(meta_bytes + pool_bytes + scratch_bytes, kWorkspaceAlignment);
+    const size_t scratch_bytes = sat_add(sat_mul(sat_mul(24u, p2), elem_bytes), 16384u);
+    return sat_align_up_ws(sat_add(sat_add(meta_bytes, pool_bytes), scratch_bytes));
 }
 
 bool build_subproduct_tree_gf8(const uint8_t* root_elems, uint32_t num_roots,
@@ -1847,24 +1959,39 @@ bool eval_derivative_at_roots_gf32(const SubproductTree<uint32_t>& tree,
 }
 
 size_t sparse_payload_tree_workspace_bytes(Tier tier, uint32_t k_s) noexcept {
-    const size_t base = subproduct_tree_workspace_bytes(tier, k_s);
     const size_t elem_bytes = tier_planes(tier);
+    if (elem_bytes == 0u) {
+        return 0u;
+    }
+    const size_t base = subproduct_tree_workspace_bytes(tier, k_s);
     const size_t n = (k_s < 1u) ? 1u : static_cast<size_t>(k_s);
-    const size_t p2 = static_cast<size_t>(next_pow2(static_cast<uint32_t>(n)));
-    const size_t depth = static_cast<size_t>(ceil_log2(static_cast<uint32_t>(p2))) + 2u;
-    const size_t freq_bytes = 4u * p2 * depth * elem_bytes + 4u * n * sizeof(size_t) + 8192u;
-    return align_up(base + freq_bytes, kWorkspaceAlignment);
+    const size_t p2 = next_pow2_size(n);
+    if (p2 == 0u) {
+        return kSatMaxWsBytes;
+    }
+    const size_t depth = static_cast<size_t>(std::countr_zero(p2)) + 2u;
+    const size_t freq_pool = sat_mul(sat_mul(sat_mul(4u, p2), depth), elem_bytes);
+    const size_t freq_meta = sat_mul(sat_mul(4u, n), sizeof(size_t));
+    const size_t freq_bytes = sat_add(sat_add(freq_pool, freq_meta), 8192u);
+    return sat_align_up_ws(sat_add(base, freq_bytes));
 }
 
 size_t sparse_payload_merge_scratch_bytes(Tier tier, uint32_t k_s, size_t slab_bytes) noexcept {
     if (k_s <= 1u || slab_bytes == 0u) {
         return 0u;
     }
-    const size_t S = static_cast<size_t>(next_pow2(k_s));
-    const size_t row_stride = align_up(slab_bytes, kSimdAlignment);
     const size_t planes = tier_planes(tier);
+    if (planes == 0u) {
+        return 0u;
+    }
+    const size_t S = next_pow2_size(static_cast<size_t>(k_s));
+    const size_t row_stride = align_up(slab_bytes, kSimdAlignment);
+    if (S == 0u || row_stride == 0u) {
+        return kSatMaxWsBytes;
+    }
     // Geometric series across recursion depths: sum 2*S_d <= 4*S rows per plane.
-    return align_up(4u * S * planes * row_stride + 16384u, kWorkspaceAlignment);
+    const size_t total = sat_mul(sat_mul(sat_mul(4u, S), planes), row_stride);
+    return sat_align_up_ws(sat_add(total, 16384u));
 }
 
 bool build_sparse_payload_tree_gf8(const uint32_t* repair_coords, uint32_t k_s,
@@ -1880,6 +2007,38 @@ bool build_sparse_payload_tree_gf32(const uint32_t* repair_coords, uint32_t k_s,
     return build_sparse_payload_tree_t(repair_coords, k_s, out_tree, ws);
 }
 
+static bool validate_const_plane_rows(kernels::ConstPlaneRows rows,
+                                      uint32_t num_planes,
+                                      uint32_t num_rows,
+                                      size_t byte_end) noexcept {
+    if (rows.rows[0] == nullptr) {
+        return false;
+    }
+    const bool strided = (num_planes > 1u && rows.rows[1] == nullptr);
+    if (strided) {
+        if (rows.plane_stride < byte_end) {
+            return false;
+        }
+        for (uint32_t r = 0u; r < num_rows; ++r) {
+            if (rows.rows[0][r] == nullptr) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (uint32_t q = 0u; q < num_planes; ++q) {
+        if (rows.rows[q] == nullptr) {
+            return false;
+        }
+        for (uint32_t r = 0u; r < num_rows; ++r) {
+            if (rows.rows[q][r] == nullptr) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool merge_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
                                    const uint8_t* const* weighted_rows,
                                    uint8_t* out_N_p0,
@@ -1891,8 +2050,17 @@ bool merge_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
     if (byte_begin >= byte_end || tree.scalar_tree.num_roots == 0u) {
         return true;
     }
-    if (!tree.valid()) {
+    if (!tree.valid() || !weighted_rows || !out_N_p0) {
         return false;
+    }
+    const uint32_t k_s = tree.scalar_tree.num_roots;
+    if (k_s > 1u && out_row_stride < byte_end) {
+        return false;
+    }
+    for (uint32_t r = 0u; r < k_s; ++r) {
+        if (weighted_rows[r] == nullptr) {
+            return false;
+        }
     }
     return merge_sparse_rec_gf8(0u, tree, weighted_rows, out_N_p0 + byte_begin,
                                 out_row_stride, byte_begin, byte_end - byte_begin,
@@ -1909,7 +2077,10 @@ bool merge_sparse_payload_slab_gf16(const SparsePayloadTree<uint16_t>& tree,
     if (byte_begin >= byte_end || tree.scalar_tree.num_roots == 0u) {
         return true;
     }
-    if (!tree.valid()) {
+    const uint32_t k_s = tree.scalar_tree.num_roots;
+    if (!tree.valid() || !out_N_slab.p[0] || !out_N_slab.p[1] ||
+        (k_s > 1u && out_N_slab.row_stride < byte_end) ||
+        !validate_const_plane_rows(weighted_rows, 2u, k_s, byte_end)) {
         return false;
     }
     const kernels::PlaneSlab dst = kernels::make_slab2(
@@ -1928,7 +2099,11 @@ bool merge_sparse_payload_slab_gf32(const SparsePayloadTree<uint32_t>& tree,
     if (byte_begin >= byte_end || tree.scalar_tree.num_roots == 0u) {
         return true;
     }
-    if (!tree.valid()) {
+    const uint32_t k_s = tree.scalar_tree.num_roots;
+    if (!tree.valid() || !out_N_slab.p[0] || !out_N_slab.p[1] ||
+        !out_N_slab.p[2] || !out_N_slab.p[3] ||
+        (k_s > 1u && out_N_slab.row_stride < byte_end) ||
+        !validate_const_plane_rows(weighted_rows, 4u, k_s, byte_end)) {
         return false;
     }
     const kernels::PlaneSlab dst = kernels::make_slab4(

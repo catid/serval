@@ -13,19 +13,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
 
-uint64_t g_checks = 0u;
+std::atomic<uint64_t> g_checks{0u};
 
 #define REQUIRE(cond)                                                                      \
     do {                                                                                   \
-        ++g_checks;                                                                        \
+        g_checks.fetch_add(1u, std::memory_order_relaxed);                                 \
         if (!(cond)) {                                                                     \
             std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);         \
             std::abort();                                                                  \
@@ -477,7 +479,7 @@ void verify_swap_ratio_case(uint32_t T_domain,
     }
 
     const uint32_t m_step = full_bruteforce ? 1u : std::max<uint32_t>(1u, T_domain / 64u);
-    for (uint32_t m = 0u; m < T_domain; m += m_step) {
+    auto check_sys_slot = [&](uint32_t m) {
         const T xm = TestField<T>::omega(m);
         T exp_l = T{1};
         T exp_r = T{1};
@@ -488,6 +490,15 @@ void verify_swap_ratio_case(uint32_t T_domain,
         }
         REQUIRE(loc.L_sys[m] == exp_l);
         REQUIRE(loc.R_sys[m] == exp_r);
+    };
+    for (uint32_t m = 0u; m < T_domain; m += m_step) {
+        check_sys_slot(m);
+    }
+    if (!full_bruteforce) {
+        // Explicitly verify EVERY erased root m in lost_sys (not just m_step multiples)!
+        for (uint32_t j = 0u; j < e0; ++j) {
+            check_sys_slot(lost_sys[j]);
+        }
     }
 
     const uint32_t r_step = full_bruteforce ? 1u : std::max<uint32_t>(1u, e0 / 32u);
@@ -850,6 +861,271 @@ void test_cauchy_burst_weights_t(const char* name, const std::vector<uint32_t>& 
     std::printf("[PASS] %s Mode 2 Stage 3 Cauchy burst weights (C^-1 * C == I_E verified)\n", name);
 }
 
+// ============================================================================
+// Test 6: Hardening, Error Handling, OOM Rollback, Concurrency & Edge Cases
+// ============================================================================
+void test_hardening_and_concurrency() {
+    using namespace cheetah;
+    using namespace cheetah::poly;
+
+    // 6a. Empty operand & alias safety in poly_mul_novel / poly_mul_monic_novel / poly_rem_novel
+    {
+        Workspace ws(8192u);
+        uint8_t a[4] = {0x11u, 0x22u, 0x33u, 0x01u};
+        uint8_t b[4] = {0x44u, 0x55u, 0x01u, 0x00u};
+        uint8_t out[8] = {0xAAu, 0xAAu, 0xAAu, 0xAAu, 0xAAu, 0xAAu, 0xAAu, 0xAAu};
+        REQUIRE(!poly_mul_novel_gf8(a, 0u, b, 3u, out, ws));
+        REQUIRE(!poly_mul_novel_gf8(a, 3u, b, 0u, out, ws));
+        REQUIRE(!poly_mul_novel_gf8(nullptr, 2u, b, 2u, out, ws));
+
+        // Alias out == a / out == b on deg == 0 shortcut in poly_mul_monic_novel
+        uint8_t one[1] = {1u};
+        uint8_t alias_buf[4] = {0x12u, 0x34u, 0x56u, 0x01u};
+        REQUIRE(poly_mul_monic_novel_gf8(one, 0u, alias_buf, 3u, alias_buf, ws));
+        REQUIRE(alias_buf[0] == 0x12u && alias_buf[3] == 0x01u);
+        REQUIRE(poly_mul_monic_novel_gf8(alias_buf, 3u, one, 0u, alias_buf, ws));
+        REQUIRE(alias_buf[0] == 0x12u && alias_buf[3] == 0x01u);
+
+        // Alias rem_out == a on len_a <= deg_m + non-monic divisor rejection
+        uint8_t mod_monic[4] = {0x07u, 0x19u, 0x2Au, 0x01u};
+        uint8_t mod_bad[4] = {0x07u, 0x19u, 0x2Au, 0x02u};
+        uint8_t rem_alias[4] = {0xABu, 0xCDu, 0xEFu, 0x00u};
+        REQUIRE(poly_rem_novel_gf8(rem_alias, 3u, mod_monic, 3u, rem_alias, ws));
+        REQUIRE(rem_alias[0] == 0xABu && rem_alias[1] == 0xCDu && rem_alias[2] == 0xEFu);
+        REQUIRE(!poly_rem_novel_gf8(a, 4u, mod_bad, 3u, rem_alias, ws));
+
+        // Non-pow2 lch_fft/ifft safety no-op
+        uint8_t guard3[3] = {0x11u, 0x22u, 0x33u};
+        lch_fft_scalar_gf8(guard3, 3u, 0u);
+        lch_ifft_scalar_gf8(guard3, 3u, 0u);
+        REQUIRE(guard3[0] == 0x11u && guard3[1] == 0x22u && guard3[2] == 0x33u);
+    }
+
+    // 6b. Out-of-tier coordinate rejection & OOM rollback in subproduct / sparse payload trees
+    {
+        Workspace ws(65536u);
+        REQUIRE(ws.alloc_bytes(64u) != nullptr);
+        const size_t baseline_used = ws.used();
+
+        uint32_t bad_gf8[2] = {10u, 256u};
+        SubproductTree<uint8_t> t8{};
+        REQUIRE(!build_subproduct_tree_coords_gf8(bad_gf8, 2u, t8, ws));
+        REQUIRE(!t8.valid());
+        REQUIRE(ws.used() == baseline_used);
+
+        uint32_t bad_gf16[2] = {100u, 65536u};
+        SubproductTree<uint16_t> t16{};
+        REQUIRE(!build_subproduct_tree_coords_gf16(bad_gf16, 2u, t16, ws));
+        REQUIRE(!t16.valid());
+        REQUIRE(ws.used() == baseline_used);
+
+        REQUIRE(!build_subproduct_tree_coords_gf8(nullptr, 2u, t8, ws));
+        REQUIRE(!build_subproduct_tree_gf8(nullptr, 2u, t8, ws));
+        REQUIRE(ws.used() == baseline_used);
+
+        // OOM rollback on build_subproduct_tree_gf16 & build_sparse_payload_tree_gf16
+        Workspace tiny_ws(256u);
+        REQUIRE(tiny_ws.alloc_bytes(64u) != nullptr);
+        const size_t tiny_used = tiny_ws.used();
+        std::vector<uint16_t> elems(64u);
+        std::vector<uint32_t> coords(64u);
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            elems[i] = omega16(static_cast<uint16_t>(256u + i));
+            coords[i] = 256u + i;
+        }
+        SubproductTree<uint16_t> oom_t{};
+        REQUIRE(!build_subproduct_tree_gf16(elems.data(), 64u, oom_t, tiny_ws));
+        REQUIRE(!oom_t.valid());
+        REQUIRE(tiny_ws.used() == tiny_used);
+
+        SparsePayloadTree<uint16_t> oom_sp{};
+        REQUIRE(!build_sparse_payload_tree_gf16(coords.data(), 64u, oom_sp, tiny_ws));
+        REQUIRE(!oom_sp.valid());
+        REQUIRE(tiny_ws.used() == tiny_used);
+
+        // Partially constructed SparsePayloadTree must report valid() == false
+        SparsePayloadTree<uint16_t> bad_sp{};
+        bad_sp.scalar_tree.num_roots = 4u;
+        bad_sp.scalar_tree.num_nodes = 7u;
+        REQUIRE(!bad_sp.valid());
+    }
+
+    // 6c. Swap-Ratio duplicate-root & null rejection across ALL dispatch paths
+    {
+        Workspace ws(1u << 20u);
+        REQUIRE(ws.alloc_bytes(64u) != nullptr);
+        const size_t base_used = ws.used();
+
+        SwapRatioLocators<uint8_t> loc8{};
+        REQUIRE(!compute_swap_ratio_locators_gf8(64u, nullptr, nullptr, 4u, loc8, ws));
+        REQUIRE(ws.used() == base_used);
+
+        // Direct path duplicate lost_sys & duplicate repair_coords
+        uint32_t dup_l[4] = {1u, 2u, 2u, 4u};
+        uint32_t ok_r[4] = {64u, 65u, 66u, 67u};
+        uint32_t ok_l[4] = {1u, 2u, 3u, 4u};
+        uint32_t dup_r[4] = {64u, 65u, 65u, 67u};
+        REQUIRE(!compute_swap_ratio_locators_gf8(64u, dup_l, ok_r, 4u, loc8, ws));
+        REQUIRE(ws.used() == base_used);
+        REQUIRE(!compute_swap_ratio_locators_gf8(64u, ok_l, dup_r, 4u, loc8, ws));
+        REQUIRE(ws.used() == base_used);
+
+        // 1-block FWHT duplicate repair_coords (e0 = 40 > 32)
+        std::vector<uint32_t> L40(40u), R40(40u);
+        for (uint32_t i = 0u; i < 40u; ++i) { L40[i] = i; R40[i] = 128u + i; }
+        R40[39] = R40[7];
+        REQUIRE(!compute_swap_ratio_locators_gf8(64u, L40.data(), R40.data(), 40u, loc8, ws));
+        REQUIRE(ws.used() == base_used);
+
+        // 2-block FWHT duplicate repair_coords
+        R40[39] = 192u + 5u;
+        R40[38] = 192u + 5u;
+        REQUIRE(!compute_swap_ratio_locators_gf8(64u, L40.data(), R40.data(), 40u, loc8, ws));
+        REQUIRE(ws.used() == base_used);
+
+        // Multi-block tree path duplicate repair_coords
+        R40[37] = 64u + 3u;
+        REQUIRE(!compute_swap_ratio_locators_gf8(64u, L40.data(), R40.data(), 40u, loc8, ws));
+        REQUIRE(ws.used() == base_used);
+
+        // GF32 e0 == T_domain duplicate lost_sys
+        SwapRatioLocators<uint32_t> loc32{};
+        std::vector<uint32_t> L64(64u), R64(64u);
+        for (uint32_t i = 0u; i < 64u; ++i) { L64[i] = i; R64[i] = 70000u + i * 100u; }
+        L64[63] = L64[0];
+        REQUIRE(!compute_swap_ratio_locators_gf32(64u, L64.data(), R64.data(), 64u, loc32, ws));
+        REQUIRE(ws.used() == base_used);
+        L64[63] = 63u;
+        R64[63] = R64[10];
+        REQUIRE(!compute_swap_ratio_locators_gf32(64u, L64.data(), R64.data(), 64u, loc32, ws));
+        REQUIRE(ws.used() == base_used);
+    }
+
+    // 6d. Singular Cauchy burst weights rejection (duplicate x, duplicate y, x & y overlap, E > 128 in GF8)
+    {
+        Workspace ws(1u << 18u);
+        REQUIRE(ws.alloc_bytes(64u) != nullptr);
+        const size_t base_used = ws.used();
+
+        CauchyBurstWeights<uint8_t> cw8{};
+        std::vector<uint8_t> y129(129u), x129(129u);
+        for (uint32_t i = 0u; i < 129u; ++i) { y129[i] = omega8(static_cast<uint8_t>(i)); x129[i] = omega8(static_cast<uint8_t>(i + 127u)); }
+        REQUIRE(!compute_cauchy_burst_weights_gf8(y129.data(), x129.data(), 129u, cw8, ws));
+        REQUIRE(ws.used() == base_used);
+
+        // Test both direct (E = 8) and tree (E = 40) paths
+        for (uint32_t E : {8u, 40u}) {
+            std::vector<uint16_t> y(E), x(E);
+            for (uint32_t i = 0u; i < E; ++i) {
+                y[i] = omega16(static_cast<uint16_t>(i));
+                x[i] = omega16(static_cast<uint16_t>(32768u + i));
+            }
+            CauchyBurstWeights<uint16_t> cw16{};
+            // Duplicate x
+            x[E - 1u] = x[0];
+            REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
+            REQUIRE(ws.used() == base_used);
+            // Duplicate y
+            x[E - 1u] = omega16(static_cast<uint16_t>(32768u + E - 1u));
+            y[E - 1u] = y[1];
+            REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
+            REQUIRE(ws.used() == base_used);
+            // Overlap x & y
+            y[E - 1u] = omega16(static_cast<uint16_t>(E - 1u));
+            x[0] = y[3];
+            REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
+            REQUIRE(ws.used() == base_used);
+        }
+    }
+
+    // 6e. Checked overflow saturation & non-wrapping in all 5 workspace/scratch estimators
+    {
+        const size_t kMaxS = std::numeric_limits<size_t>::max();
+        const size_t kSat = kMaxS & ~(kWorkspaceAlignment - 1u);
+        REQUIRE(sparse_payload_merge_scratch_bytes(Tier::Tier16, 1u, kMaxS) == 0u);
+        REQUIRE(sparse_payload_merge_scratch_bytes(Tier::Tier16, 64u, 0u) == 0u);
+        REQUIRE(sparse_payload_merge_scratch_bytes(Tier::Tier16, 512u, kMaxS) == kSat);
+        REQUIRE(sparse_payload_merge_scratch_bytes(Tier::Tier16, 512u, kMaxS / 1024u) == kSat);
+        // Must never wrap via 32-bit next_pow2(0x80000001u) == 0 back down to 16384!
+        REQUIRE(sparse_payload_merge_scratch_bytes(Tier::Tier32, 0x80000001u, 1024u) >=
+                (size_t{1u} << 30u));
+        REQUIRE(subproduct_tree_workspace_bytes(Tier::Tier32, 0xFFFFFFFFu) >=
+                (size_t{1u} << 30u));
+        REQUIRE(sparse_payload_tree_workspace_bytes(Tier::Tier32, 0xFFFFFFFFu) >=
+                (size_t{1u} << 30u));
+        REQUIRE(swap_ratio_locators_workspace_bytes(Tier::Tier32, 0xFFFFFFFFu, 0xFFFFFFFFu) >=
+                (size_t{1u} << 30u));
+        REQUIRE(cauchy_burst_weights_workspace_bytes(Tier::Tier32, 0xFFFFFFFFu) >=
+                (size_t{1u} << 30u));
+    }
+
+    // 6f. GF(2^8) boundary k_s = 256 sparse payload tree + concurrent 4-thread multi-slab merge
+    {
+        constexpr uint32_t kS = 37u;
+        constexpr size_t kStride = 512u;
+        std::vector<uint32_t> coords(kS);
+        for (uint32_t i = 0u; i < kS; ++i) coords[i] = 1024u + i * 733u;
+
+        Workspace tree_ws(sparse_payload_tree_workspace_bytes(Tier::Tier16, kS));
+        SparsePayloadTree<uint16_t> tree{};
+        REQUIRE(build_sparse_payload_tree_gf16(coords.data(), kS, tree, tree_ws));
+        REQUIRE(tree.valid());
+
+        SplitMix64 rng(0xFEEDFACEull);
+        std::vector<uint8_t> in_buf(size_t{2u} * kS * kStride);
+        for (uint8_t& v : in_buf) v = rng.next_u8();
+        std::vector<const uint8_t*> r0(kS), r1(kS);
+        for (uint32_t i = 0u; i < kS; ++i) {
+            r0[i] = in_buf.data() + static_cast<size_t>(i) * kStride;
+            r1[i] = in_buf.data() + static_cast<size_t>(kS + i) * kStride;
+        }
+        const kernels::ConstPlaneRows in_rows = kernels::make_const_plane_rows2(r0.data(), r1.data());
+
+        // Single-threaded reference merge over [0, kStride)
+        std::vector<uint8_t> ref_out(size_t{2u} * kS * kStride, 0u);
+        Workspace ref_scr(sparse_payload_merge_scratch_bytes(Tier::Tier16, kS, kStride));
+        const kernels::PlaneSlab ref_slab = kernels::make_slab2(
+            ref_out.data(), ref_out.data() + static_cast<size_t>(kS) * kStride, kStride);
+        REQUIRE(merge_sparse_payload_slab_gf16(tree, in_rows, ref_slab, 0u, kStride, ref_scr, &kernels::get_kernels()));
+
+        // Concurrent 4-thread merge sharing read-only `tree` across 4 disjoint 128B slabs
+        std::vector<uint8_t> par_out(size_t{2u} * kS * kStride, 0u);
+        const kernels::PlaneSlab par_slab = kernels::make_slab2(
+            par_out.data(), par_out.data() + static_cast<size_t>(kS) * kStride, kStride);
+        constexpr uint32_t kThreads = 4u;
+        const size_t slab_w = kStride / kThreads;
+        std::vector<Workspace> worker_scr;
+        worker_scr.reserve(kThreads);
+        for (uint32_t w = 0u; w < kThreads; ++w) {
+            worker_scr.emplace_back(sparse_payload_merge_scratch_bytes(Tier::Tier16, kS, slab_w));
+        }
+        ThreadPool pool(kThreads);
+        pool.parallel_for(size_t{kThreads}, [&](uint32_t wid, size_t b, size_t e) noexcept {
+            for (size_t s = b; s < e; ++s) {
+                const bool ok = merge_sparse_payload_slab_gf16(
+                    tree, in_rows, par_slab, s * slab_w, (s + 1u) * slab_w,
+                    worker_scr[wid], &kernels::get_kernels());
+                REQUIRE(ok);
+            }
+        });
+        REQUIRE(par_out == ref_out);
+
+        // GF(2^8) k_s = 256 boundary sparse payload tree build
+        std::vector<uint32_t> c256(256u);
+        for (uint32_t i = 0u; i < 256u; ++i) c256[i] = i;
+        Workspace ws256(sparse_payload_tree_workspace_bytes(Tier::Tier8, 256u));
+        SparsePayloadTree<uint8_t> sp256{};
+        REQUIRE(build_sparse_payload_tree_gf8(c256.data(), 256u, sp256, ws256));
+        REQUIRE(sp256.valid());
+        REQUIRE(sp256.A_sp_len() == 257u);
+        // prod_{i=0}^{255} (x ^ omega_i) == s_8(x) == X_bar_256(x) -> coeff[256] == 1, coeff[0..255] == 0!
+        for (uint32_t k = 0u; k < 256u; ++k) REQUIRE(sp256.A_sp_poly()[k] == 0u);
+        REQUIRE(sp256.A_sp_poly()[256] == 1u);
+    }
+
+    std::printf("[PASS] Hardening: OOM rollback, duplicate/singular/out-of-tier rejection, overflow sat, 4T shared merge, GF8 k_s=256\n");
+}
+
 }  // namespace
 
 int main() {
@@ -872,7 +1148,9 @@ int main() {
     test_cauchy_burst_weights_t<uint16_t>("GF(2^16)", {0u, 1u, 2u, 16u, 32u, 64u, 128u, 256u}, 0xE2ull);
     test_cauchy_burst_weights_t<uint32_t>("GF(2^32)", {0u, 1u, 2u, 16u, 32u, 64u, 128u, 256u}, 0xE3ull);
 
+    test_hardening_and_concurrency();
+
     std::printf("ALL POLY_TREES TESTS PASSED (%llu assertions verified).\n",
-                static_cast<unsigned long long>(g_checks));
+                static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));
     return 0;
 }

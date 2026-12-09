@@ -15,10 +15,33 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace cheetah::poly {
 
 namespace {
+
+constexpr size_t kSatMaxWsBytes =
+    std::numeric_limits<size_t>::max() & ~(kWorkspaceAlignment - 1u);
+
+[[nodiscard]] constexpr size_t sat_add(size_t a, size_t b) noexcept {
+    return (a > kSatMaxWsBytes - b) ? kSatMaxWsBytes : (a + b);
+}
+
+[[nodiscard]] constexpr size_t sat_mul(size_t a, size_t b) noexcept {
+    if (a == 0u || b == 0u) {
+        return 0u;
+    }
+    return (a > kSatMaxWsBytes / b) ? kSatMaxWsBytes : (a * b);
+}
+
+[[nodiscard]] constexpr size_t sat_align_up_ws(size_t v) noexcept {
+    if (v >= kSatMaxWsBytes) {
+        return kSatMaxWsBytes;
+    }
+    const size_t r = align_up(v, kWorkspaceAlignment);
+    return (r == 0u) ? kSatMaxWsBytes : r;
+}
 
 template <typename T>
 struct LocTraits;
@@ -129,13 +152,22 @@ struct LocTraits<uint32_t> {
 };
 
 // Direct O(e0 * T) locator computation (fast for small e0 <= 32).
+// Returns false if lost_sys or repair_coords contains duplicate roots.
 template <typename T>
-void compute_swap_ratio_direct_t(uint32_t T_domain,
+bool compute_swap_ratio_direct_t(uint32_t T_domain,
                                  const uint32_t* lost_sys,
                                  const uint32_t* repair_coords,
                                  uint32_t e0,
                                  SwapRatioLocators<T>& out,
                                  Workspace& ws) noexcept {
+    for (uint32_t i = 0u; i < e0; ++i) {
+        for (uint32_t j = i + 1u; j < e0; ++j) {
+            if (lost_sys[i] == lost_sys[j] || repair_coords[i] == repair_coords[j]) {
+                return false;
+            }
+        }
+    }
+
     Workspace::Scope scope(ws);
     T* l_elems = ws.alloc<T>(e0);
     T* r_elems = ws.alloc<T>(e0);
@@ -180,6 +212,7 @@ void compute_swap_ratio_direct_t(uint32_t T_domain,
         out.L_rep[j] = acc_l;
         out.R_deriv_rep[j] = acc_rd;
     }
+    return true;
 }
 
 // Tier 1 (GF8) & Tier 2 (GF16) Swap-Ratio locator synthesis with FWHT + Subproduct Tree dispatch.
@@ -190,7 +223,11 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
                                        uint32_t e0,
                                        SwapRatioLocators<T>& out,
                                        Workspace& ws) noexcept {
+    out = SwapRatioLocators<T>{};
     if (!is_pow2(T_domain) || T_domain > LocTraits<T>::kMaxDomain || e0 > T_domain) {
+        return false;
+    }
+    if (e0 > 0u && (!lost_sys || !repair_coords)) {
         return false;
     }
     for (uint32_t i = 0u; i < e0; ++i) {
@@ -201,7 +238,6 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
     }
 
     const Workspace::Mark start_mark = ws.mark();
-    out = SwapRatioLocators<T>{};
     out.T_domain = T_domain;
     out.e0 = e0;
     out.L_sys = ws.alloc<T>(T_domain);
@@ -225,7 +261,11 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
     }
 
     if (e0 <= 32u && (e0 <= 16u || T_domain <= 2048u)) {
-        compute_swap_ratio_direct_t(T_domain, lost_sys, repair_coords, e0, out, ws);
+        if (!compute_swap_ratio_direct_t(T_domain, lost_sys, repair_coords, e0, out, ws)) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<T>{};
+            return false;
+        }
         return true;
     }
 
@@ -241,6 +281,11 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         return false;
     }
     for (uint32_t i = 0u; i < e0; ++i) {
+        if (l_mask[lost_sys[i]] != 0u) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<T>{};
+            return false;
+        }
         l_mask[lost_sys[i]] = 1u;
     }
 
@@ -282,7 +327,13 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
             return false;
         }
         for (uint32_t i = 0u; i < e0; ++i) {
-            r_mask[repair_coords[i] & blk_mask] = 1u;
+            const uint32_t u = repair_coords[i] & blk_mask;
+            if (r_mask[u] != 0u) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<T>{};
+                return false;
+            }
+            r_mask[u] = 1u;
         }
 
         // L_rep
@@ -327,11 +378,13 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         for (uint32_t i = 0u; i < e0; ++i) {
             const uint32_t b = repair_coords[i] >> t;
             const uint32_t u = repair_coords[i] & blk_mask;
-            if (b == blk0) {
-                r0_mask[u] = 1u;
-            } else {
-                r1_mask[u] = 1u;
+            uint8_t& slot = (b == blk0) ? r0_mask[u] : r1_mask[u];
+            if (slot != 0u) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<T>{};
+                return false;
             }
+            slot = 1u;
         }
 
         // L_rep across blk0 and blk1
@@ -387,11 +440,18 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         return false;
     }
 
-    // R_deriv_rep via tree derivative evaluation
+    // R_deriv_rep via tree derivative evaluation (0 indicates duplicate root in repair_coords).
     if (!LocTraits<T>::eval_deriv(r_tree, out.R_deriv_rep, ws)) {
         ws.rewind(start_mark);
         out = SwapRatioLocators<T>{};
         return false;
+    }
+    for (uint32_t i = 0u; i < e0; ++i) {
+        if (out.R_deriv_rep[i] == T{0}) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<T>{};
+            return false;
+        }
     }
 
     // R_sys via fold onto Block 0 + 1 size-T scalar LCH-FFT (handles e0 == T_domain!)
@@ -433,15 +493,25 @@ bool compute_cauchy_burst_weights_t(const T* y_erased,
                                     CauchyBurstWeights<T>& out,
                                     Workspace& ws) noexcept {
     out = CauchyBurstWeights<T>{};
-    out.E = E;
     if (E == 0u) {
         return true;
     }
     if (!y_erased || !x_repairs) {
         return false;
     }
+    // Two disjoint sets of size E require 2*E <= |GF(2^b)|.
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        if (E > 128u) {
+            return false;
+        }
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        if (E > 32768u) {
+            return false;
+        }
+    }
 
     const Workspace::Mark start_mark = ws.mark();
+    out.E = E;
     out.A_at_y = ws.alloc<T>(E);
     out.A_deriv_at_x = ws.alloc<T>(E);
     out.B_at_x = ws.alloc<T>(E);
@@ -502,6 +572,19 @@ bool compute_cauchy_burst_weights_t(const T* y_erased,
         }
     }
 
+    // Exact O(E) singularity certificate BEFORE batch inversion:
+    //   - A'(x_a) != 0 <-> x_repairs pairwise distinct
+    //   - B'(y_b) != 0 <-> y_erased pairwise distinct
+    //   - A(y_b) != 0 && B(x_a) != 0 <-> x_repairs and y_erased disjoint
+    for (uint32_t i = 0u; i < E; ++i) {
+        if (out.A_at_y[i] == T{0} || out.B_at_x[i] == T{0} ||
+            out.A_deriv_at_x[i] == T{0} || out.B_deriv_at_y[i] == T{0}) {
+            ws.rewind(start_mark);
+            out = CauchyBurstWeights<T>{};
+            return false;
+        }
+    }
+
     // Batch invert B'(y_b) and A'(x_a) -> row_scale[b] = A(y_b)/B'(y_b), col_scale[a] = B(x_a)/A'(x_a).
     Workspace::Scope inv_scope(ws);
     T* inv_tmp = ws.alloc<T>(E);
@@ -525,12 +608,19 @@ bool compute_cauchy_burst_weights_t(const T* y_erased,
 
 size_t swap_ratio_locators_workspace_bytes(Tier tier, uint32_t T_domain, uint32_t e0) noexcept {
     const size_t elem_bytes = tier_planes(tier);
+    if (elem_bytes == 0u) {
+        return 0u;
+    }
     const size_t t_sz = (T_domain < 1u) ? 1u : static_cast<size_t>(T_domain);
-    const size_t out_bytes = (2u * t_sz + 2u * static_cast<size_t>(e0)) * elem_bytes;
-    const size_t fwht_bytes = (2u * t_sz) * sizeof(uint32_t) + 4u * t_sz * elem_bytes + 3u * t_sz;
-    const size_t trees_bytes = 2u * subproduct_tree_workspace_bytes(tier, e0);
-    return align_up(out_bytes + (fwht_bytes > trees_bytes ? fwht_bytes : trees_bytes) + trees_bytes + 16384u,
-                    kWorkspaceAlignment);
+    const size_t e_sz = static_cast<size_t>(e0);
+    const size_t out_bytes = sat_mul(sat_add(sat_mul(2u, t_sz), sat_mul(2u, e_sz)), elem_bytes);
+    const size_t fwht_bytes = sat_add(
+        sat_add(sat_mul(sat_mul(2u, t_sz), sizeof(uint32_t)),
+                sat_mul(sat_mul(4u, t_sz), elem_bytes)),
+        sat_mul(3u, t_sz));
+    const size_t trees_bytes = sat_mul(2u, subproduct_tree_workspace_bytes(tier, e0));
+    const size_t peak_work = (fwht_bytes > trees_bytes) ? fwht_bytes : trees_bytes;
+    return sat_align_up_ws(sat_add(sat_add(sat_add(out_bytes, peak_work), trees_bytes), 16384u));
 }
 
 bool compute_swap_ratio_locators_gf8(uint32_t T_domain,
@@ -557,7 +647,11 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
                                       uint32_t e0,
                                       SwapRatioLocators<uint32_t>& out,
                                       Workspace& ws) noexcept {
+    out = SwapRatioLocators<uint32_t>{};
     if (!is_pow2(T_domain) || T_domain > kMaxDomainSize || e0 > T_domain) {
+        return false;
+    }
+    if (e0 > 0u && (!lost_sys || !repair_coords)) {
         return false;
     }
     for (uint32_t i = 0u; i < e0; ++i) {
@@ -568,7 +662,6 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
     }
 
     const Workspace::Mark start_mark = ws.mark();
-    out = SwapRatioLocators<uint32_t>{};
     out.T_domain = T_domain;
     out.e0 = e0;
     out.L_sys = ws.alloc<uint32_t>(T_domain);
@@ -592,7 +685,11 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
     }
 
     if (e0 <= 32u && (e0 <= 16u || T_domain <= 2048u)) {
-        compute_swap_ratio_direct_t<uint32_t>(T_domain, lost_sys, repair_coords, e0, out, ws);
+        if (!compute_swap_ratio_direct_t<uint32_t>(T_domain, lost_sys, repair_coords, e0, out, ws)) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<uint32_t>{};
+            return false;
+        }
         return true;
     }
 
@@ -611,11 +708,38 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         out = SwapRatioLocators<uint32_t>{};
         return false;
     }
+    for (uint32_t i = 0u; i < e0; ++i) {
+        if (out.R_deriv_rep[i] == 0u) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<uint32_t>{};
+            return false;
+        }
+    }
     fold_poly_to_coset_gf32(r_tree.root_poly(), r_tree.root_poly_len(), t, 0u, out.R_sys);
     lch_fft_scalar_gf32(out.R_sys, T_domain, 0u);
 
     // Step 2: Compute L_sys and L_rep.
     if (e0 == T_domain) {
+        // Verify lost_sys is a permutation of [0, T_domain) with zero duplicates.
+        Workspace::Scope dup_scope(ws);
+        const size_t bitset_bytes = (static_cast<size_t>(T_domain) + 7u) >> 3u;
+        uint8_t* seen_bits = ws.alloc_zeroed<uint8_t>(bitset_bytes);
+        if (!seen_bits) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<uint32_t>{};
+            return false;
+        }
+        for (uint32_t i = 0u; i < e0; ++i) {
+            const uint32_t idx = lost_sys[i];
+            const uint8_t mask = static_cast<uint8_t>(1u << (idx & 7u));
+            uint8_t& byte = seen_bits[idx >> 3u];
+            if ((byte & mask) != 0u) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<uint32_t>{};
+                return false;
+            }
+            byte = static_cast<uint8_t>(byte | mask);
+        }
         for (uint32_t m = 0u; m < T_domain; ++m) {
             out.L_sys[m] = 1u;
         }
@@ -639,6 +763,11 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
             return false;
         }
         for (uint32_t i = 0u; i < e0; ++i) {
+            if (l_mask[lost_sys[i]] != 0u) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<uint32_t>{};
+                return false;
+            }
             l_mask[lost_sys[i]] = 1u;
         }
         eval_locator_gf16_fwht(l_mask, T_domain, uint16_t{0u}, l16_sys, fwht_scr);
@@ -676,6 +805,11 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         return false;
     }
     for (uint32_t i = 0u; i < e0; ++i) {
+        if (dl_vals[i] == 0u) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<uint32_t>{};
+            return false;
+        }
         out.L_sys[lost_sys[i]] = dl_vals[i];
     }
     if (!eval_multipoint_with_tree_gf32(l_tree.root_poly(), l_tree.root_poly_len(), r_tree, out.L_rep, ws)) {
@@ -688,9 +822,12 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
 
 size_t cauchy_burst_weights_workspace_bytes(Tier tier, uint32_t E) noexcept {
     const size_t elem_bytes = tier_planes(tier);
-    const size_t out_bytes = 7u * static_cast<size_t>(E) * elem_bytes;
-    const size_t trees_bytes = 2u * subproduct_tree_workspace_bytes(tier, E);
-    return align_up(out_bytes + trees_bytes + 8192u, kWorkspaceAlignment);
+    if (elem_bytes == 0u) {
+        return 0u;
+    }
+    const size_t out_bytes = sat_mul(sat_mul(7u, static_cast<size_t>(E)), elem_bytes);
+    const size_t trees_bytes = sat_mul(2u, subproduct_tree_workspace_bytes(tier, E));
+    return sat_align_up_ws(sat_add(sat_add(out_bytes, trees_bytes), 8192u));
 }
 
 bool compute_cauchy_burst_weights_gf8(const uint8_t* y_erased,

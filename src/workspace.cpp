@@ -6,6 +6,7 @@
 
 #include "cheetah_rateless/workspace.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <limits>
 #include <utility>
@@ -61,7 +62,14 @@ void aligned_free_bytes(void* ptr) noexcept {
 #endif
 }
 
-Workspace::Workspace(size_t initial_capacity_bytes) noexcept {
+uint64_t Workspace::next_epoch() noexcept {
+    static std::atomic<uint64_t> g_epoch{1u};
+    return g_epoch.fetch_add(1u, std::memory_order_relaxed);
+}
+
+Workspace::Workspace() noexcept : generation_(next_epoch()) {}
+
+Workspace::Workspace(size_t initial_capacity_bytes) noexcept : generation_(next_epoch()) {
     if (initial_capacity_bytes > 0u) {
         (void)reserve(initial_capacity_bytes);
     }
@@ -77,7 +85,7 @@ Workspace::Workspace(Workspace&& other) noexcept
       used_(std::exchange(other.used_, 0u)),
       high_water_(std::exchange(other.high_water_, 0u)),
       heap_allocs_(std::exchange(other.heap_allocs_, 0u)),
-      generation_(std::exchange(other.generation_, 0u)),
+      generation_(std::exchange(other.generation_, next_epoch())),
       owned_(std::exchange(other.owned_, false)),
       external_(std::exchange(other.external_, false)) {}
 
@@ -89,11 +97,21 @@ Workspace& Workspace::operator=(Workspace&& other) noexcept {
         used_ = std::exchange(other.used_, 0u);
         high_water_ = std::exchange(other.high_water_, 0u);
         heap_allocs_ = std::exchange(other.heap_allocs_, 0u);
-        generation_ = std::exchange(other.generation_, 0u);
+        generation_ = std::exchange(other.generation_, next_epoch());
         owned_ = std::exchange(other.owned_, false);
         external_ = std::exchange(other.external_, false);
     }
     return *this;
+}
+
+void Workspace::reset() noexcept {
+    used_ = 0u;
+    generation_ = next_epoch();
+}
+
+void Workspace::clear() noexcept {
+    used_ = 0u;
+    generation_ = next_epoch();
 }
 
 Workspace Workspace::from_external(void* buffer, size_t bytes) noexcept {
@@ -146,7 +164,7 @@ bool Workspace::reserve(size_t capacity_bytes) noexcept {
     used_ = 0u;
     owned_ = true;
     ++heap_allocs_;
-    ++generation_;
+    generation_ = next_epoch();
     return true;
 }
 
@@ -160,7 +178,7 @@ void Workspace::release() noexcept {
     high_water_ = 0u;
     owned_ = false;
     external_ = false;
-    ++generation_;
+    generation_ = next_epoch();
 }
 
 void* Workspace::alloc_bytes(size_t bytes, size_t alignment) noexcept {
