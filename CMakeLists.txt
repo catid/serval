@@ -553,6 +553,8 @@ endif()
 # The C ABI wraps both codecs: include it only when both implementations are registered.
 if(_cr_has_fountain_impl AND _cr_has_stream_impl)
     include(cmake/c_api.cmake OPTIONAL)
+elseif(SERVAL_BUILD_PYTHON_EXAMPLES OR SERVAL_BUILD_RUST_EXAMPLES OR SERVAL_BUILD_GO_EXAMPLES)
+    message(FATAL_ERROR "SERVAL_BUILD_{PYTHON,RUST,GO}_EXAMPLES requires both fountain and stream codecs and cmake/c_api.cmake")
 endif()
 include(cmake/bench.cmake OPTIONAL)
 
@@ -632,20 +634,31 @@ if(CHEETAH_RATELESS_INSTALL)
         FILES_MATCHING
             ${_cr_hdr_patterns}
     )
+    # Package-config destination: keep it prefix-relative when LIBDIR is absolute but INCLUDEDIR
+    # is relative, so exported targets resolve _IMPORT_PREFIX at `cmake --install --prefix` time
+    # instead of baking the configure-time prefix into the include directories.
+    set(_cr_cmake_pkg_base "${CMAKE_INSTALL_LIBDIR}/cmake")
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        if(IS_ABSOLUTE "${CMAKE_INSTALL_DATADIR}")
+            set(_cr_cmake_pkg_base "share/cmake")
+        else()
+            set(_cr_cmake_pkg_base "${CMAKE_INSTALL_DATADIR}/cmake")
+        endif()
+    endif()
     install(EXPORT cheetah_ratelessTargets
         FILE cheetah_ratelessTargets.cmake
         NAMESPACE cheetah_rateless::
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah_rateless
+        DESTINATION ${_cr_cmake_pkg_base}/cheetah_rateless
     )
     install(EXPORT servalTargets
         FILE servalTargets.cmake
         NAMESPACE serval::
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/serval
+        DESTINATION ${_cr_cmake_pkg_base}/serval
     )
     configure_package_config_file(
         cmake/cheetah_ratelessConfig.cmake.in
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfig.cmake
-        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah_rateless
+        INSTALL_DESTINATION ${_cr_cmake_pkg_base}/cheetah_rateless
     )
     write_basic_package_version_file(
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfigVersion.cmake
@@ -655,12 +668,12 @@ if(CHEETAH_RATELESS_INSTALL)
     install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfig.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfigVersion.cmake
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah_rateless
+        DESTINATION ${_cr_cmake_pkg_base}/cheetah_rateless
     )
     configure_package_config_file(
         cmake/servalConfig.cmake.in
         ${CMAKE_CURRENT_BINARY_DIR}/servalConfig.cmake
-        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/serval
+        INSTALL_DESTINATION ${_cr_cmake_pkg_base}/serval
     )
     write_basic_package_version_file(
         ${CMAKE_CURRENT_BINARY_DIR}/servalConfigVersion.cmake
@@ -670,7 +683,7 @@ if(CHEETAH_RATELESS_INSTALL)
     install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/servalConfig.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/servalConfigVersion.cmake
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/serval
+        DESTINATION ${_cr_cmake_pkg_base}/serval
     )
 
     if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
