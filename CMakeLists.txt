@@ -147,6 +147,7 @@ set(_cr_x86_baseline_flags
     -mno-popcnt
     -mno-fma
     -mno-f16c
+    -mno-cx16
 )
 # GCC's -msse2avx (e.g. via inherited CXXFLAGS) VEX-encodes legacy SSE without defining __AVX__,
 # bypassing the source guards: cancel it explicitly (GCC-only option; Clang rejects it).
