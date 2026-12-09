@@ -1,0 +1,391 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(cheetah_rateless
+    VERSION 0.1.0
+    DESCRIPTION "Cheetah-Rateless: Horizon-Free Artin-Schreier Tower-LCH Rateless Fountain & Streaming Erasure Coding"
+    LANGUAGES CXX
+)
+
+include(CheckCXXCompilerFlag)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+include(CTest)
+
+option(CHEETAH_RATELESS_BUILD_TESTS "Build cheetah-rateless unit and verification tests" ON)
+option(CHEETAH_RATELESS_BUILD_BENCHMARKS "Build cheetah-rateless benchmarks" ON)
+option(CHEETAH_RATELESS_INSTALL "Enable CMake install targets" ON)
+option(CHEETAH_RATELESS_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+find_package(Threads REQUIRED)
+
+# ----------------------------------------------------------------------------
+# Target Architecture Detection
+# ----------------------------------------------------------------------------
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _cr_proc)
+set(CHEETAH_RATELESS_ARCH_X86_64 OFF)
+if(_cr_proc MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(CHEETAH_RATELESS_ARCH_X86_64 ON)
+endif()
+
+# ----------------------------------------------------------------------------
+# Common Compiler Flags (Core Library & Tests)
+# C++20, -O3 -Wall -Wextra -Werror -fno-exceptions -fno-rtti
+# ----------------------------------------------------------------------------
+if(MSVC)
+    set(CHEETAH_RATELESS_COMMON_FLAGS /W4 /wd4324 /GR- /EHs-c-)
+    if(CHEETAH_RATELESS_WARNINGS_AS_ERRORS)
+        list(APPEND CHEETAH_RATELESS_COMMON_FLAGS /WX)
+    endif()
+    list(APPEND CHEETAH_RATELESS_COMMON_FLAGS $<$<NOT:$<CONFIG:Debug>>:/O2>)
+else()
+    set(CHEETAH_RATELESS_COMMON_FLAGS
+        -Wall
+        -Wextra
+        -fno-exceptions
+        -fno-rtti
+    )
+    if(CHEETAH_RATELESS_WARNINGS_AS_ERRORS)
+        list(APPEND CHEETAH_RATELESS_COMMON_FLAGS -Werror)
+    endif()
+    list(APPEND CHEETAH_RATELESS_COMMON_FLAGS $<$<NOT:$<CONFIG:Debug>>:-O3>)
+endif()
+
+# ----------------------------------------------------------------------------
+# Strict Per-TU ISA Isolation Flags
+# NEVER add -mavx2 or -mgfni globally!
+# ----------------------------------------------------------------------------
+set(CHEETAH_RATELESS_BASELINE_FLAGS "")
+set(CHEETAH_RATELESS_AVX2_FLAGS "")
+set(CHEETAH_RATELESS_AVX2_GFNI_FLAGS "")
+set(CHEETAH_RATELESS_ISA_DEFINES "")
+
+if(CHEETAH_RATELESS_ARCH_X86_64)
+    list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_X86_SIMD=1)
+
+    if(MSVC)
+        set(CHEETAH_RATELESS_BASELINE_FLAGS "")
+        set(CHEETAH_RATELESS_AVX2_FLAGS /arch:AVX2)
+        set(CHEETAH_RATELESS_AVX2_GFNI_FLAGS /arch:AVX2)
+    else()
+        set(CHEETAH_RATELESS_TUNE_FLAG "")
+        foreach(_tune znver5 znver4 znver3 generic)
+            check_cxx_compiler_flag("-mtune=${_tune}" _cr_has_tune_${_tune})
+            if(_cr_has_tune_${_tune})
+                set(CHEETAH_RATELESS_TUNE_FLAG "-mtune=${_tune}")
+                break()
+            endif()
+        endforeach()
+
+        # Baseline x86-64 (SSE2 only): zero AVX/AVX2/GFNI/SSSE3/PCLMUL/BMI/POPCNT.
+        set(CHEETAH_RATELESS_BASELINE_FLAGS
+            -march=x86-64
+            -mtune=generic
+            -mno-sse3
+            -mno-ssse3
+            -mno-sse4.1
+            -mno-sse4.2
+            -mno-pclmul
+            -mno-vpclmulqdq
+            -mno-avx
+            -mno-avx2
+            -mno-avx512f
+            -mno-avx512vl
+            -mno-avx512bw
+            -mno-avx512dq
+            -mno-avx512cd
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
+            -mno-gfni
+            -mno-bmi
+            -mno-bmi2
+            -mno-lzcnt
+            -mno-popcnt
+            -mno-fma
+            -mno-f16c
+        )
+
+        # AVX2 + SSSE3 + PCLMUL leaf TUs (NO GFNI, NO VPCLMULQDQ, NO EVEX/AVX-512).
+        set(CHEETAH_RATELESS_AVX2_FLAGS
+            -march=x86-64
+            -mavx2
+            -mssse3
+            -mpclmul
+            -mno-gfni
+            -mno-vpclmulqdq
+            -mno-avx512f
+            -mno-avx512vl
+            -mno-avx512bw
+            -mno-avx512dq
+            -mno-avx512cd
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
+        )
+        if(CHEETAH_RATELESS_TUNE_FLAG)
+            list(APPEND CHEETAH_RATELESS_AVX2_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
+        endif()
+
+        # AVX2 + GFNI + VPCLMULQDQ leaf TUs (VEX 16-YMM only, NO EVEX/AVX-512).
+        set(CHEETAH_RATELESS_AVX2_GFNI_FLAGS
+            -march=x86-64
+            -mavx2
+            -mgfni
+            -mvpclmulqdq
+            -mno-avx512f
+            -mno-avx512vl
+            -mno-avx512bw
+            -mno-avx512dq
+            -mno-avx512cd
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
+        )
+        if(CHEETAH_RATELESS_TUNE_FLAG)
+            list(APPEND CHEETAH_RATELESS_AVX2_GFNI_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
+        endif()
+    endif()
+endif()
+
+# ----------------------------------------------------------------------------
+# Core Library Target: cheetah_rateless
+# ----------------------------------------------------------------------------
+add_library(cheetah_rateless STATIC)
+add_library(cheetah_rateless::cheetah_rateless ALIAS cheetah_rateless)
+
+target_compile_features(cheetah_rateless PUBLIC cxx_std_20)
+set_target_properties(cheetah_rateless PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    POSITION_INDEPENDENT_CODE ON
+)
+
+target_include_directories(cheetah_rateless
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/internal
+)
+
+target_compile_definitions(cheetah_rateless PRIVATE ${CHEETAH_RATELESS_ISA_DEFINES})
+target_compile_options(cheetah_rateless PRIVATE ${CHEETAH_RATELESS_COMMON_FLAGS})
+target_link_libraries(cheetah_rateless PUBLIC Threads::Threads)
+
+# ----------------------------------------------------------------------------
+# Modular Helpers for Sub-Components (zero edits to CMakeLists.txt needed)
+# ----------------------------------------------------------------------------
+function(cheetah_rateless_add_sources)
+    cmake_parse_arguments(ARG "" "ISA" "" ${ARGN})
+    if(NOT ARG_ISA)
+        set(ARG_ISA "BASELINE")
+    endif()
+    if(NOT ARG_UNPARSED_ARGUMENTS)
+        return()
+    endif()
+
+    set(_isa_flags "")
+    set(_isa_defs "")
+    if(ARG_ISA STREQUAL "BASELINE")
+        set(_isa_flags "${CHEETAH_RATELESS_BASELINE_FLAGS}")
+    elseif(ARG_ISA STREQUAL "AVX2")
+        if(NOT CHEETAH_RATELESS_ARCH_X86_64)
+            return()
+        endif()
+        set(_isa_flags "${CHEETAH_RATELESS_AVX2_FLAGS}")
+        set(_isa_defs "CHEETAH_RATELESS_TU_AVX2=1")
+    elseif(ARG_ISA STREQUAL "AVX2_GFNI")
+        if(NOT CHEETAH_RATELESS_ARCH_X86_64)
+            return()
+        endif()
+        set(_isa_flags "${CHEETAH_RATELESS_AVX2_GFNI_FLAGS}")
+        set(_isa_defs "CHEETAH_RATELESS_TU_AVX2_GFNI=1;CHEETAH_ENABLE_GFNI=1")
+    else()
+        message(FATAL_ERROR "cheetah_rateless_add_sources: unknown ISA '${ARG_ISA}' (expected BASELINE, AVX2, or AVX2_GFNI)")
+    endif()
+
+    target_sources(cheetah_rateless PRIVATE ${ARG_UNPARSED_ARGUMENTS})
+    if(_isa_flags)
+        set_source_files_properties(${ARG_UNPARSED_ARGUMENTS} PROPERTIES
+            COMPILE_OPTIONS "${_isa_flags}"
+        )
+    endif()
+    if(_isa_defs)
+        set_source_files_properties(${ARG_UNPARSED_ARGUMENTS} PROPERTIES
+            COMPILE_DEFINITIONS "${_isa_defs}"
+        )
+    endif()
+endfunction()
+
+function(cheetah_rateless_add_test target_name)
+    if(NOT CHEETAH_RATELESS_BUILD_TESTS)
+        return()
+    endif()
+    add_executable(${target_name} ${ARGN})
+    set_target_properties(${target_name} PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_include_directories(${target_name}
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/internal
+    )
+    target_compile_definitions(${target_name} PRIVATE ${CHEETAH_RATELESS_ISA_DEFINES})
+    target_compile_options(${target_name} PRIVATE
+        ${CHEETAH_RATELESS_COMMON_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_FLAGS}
+    )
+    target_link_libraries(${target_name} PRIVATE cheetah_rateless)
+    add_test(NAME ${target_name} COMMAND ${target_name})
+endfunction()
+
+function(cheetah_rateless_add_bench target_name)
+    if(NOT CHEETAH_RATELESS_BUILD_BENCHMARKS)
+        return()
+    endif()
+    add_executable(${target_name} ${ARGN})
+    set_target_properties(${target_name} PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_include_directories(${target_name}
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/internal
+    )
+    target_compile_definitions(${target_name} PRIVATE ${CHEETAH_RATELESS_ISA_DEFINES})
+    target_compile_options(${target_name} PRIVATE
+        ${CHEETAH_RATELESS_COMMON_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_FLAGS}
+    )
+    target_link_libraries(${target_name} PRIVATE cheetah_rateless)
+endfunction()
+
+# ----------------------------------------------------------------------------
+# Foundation Sources (arch-tower)
+# ----------------------------------------------------------------------------
+cheetah_rateless_add_sources(ISA BASELINE
+    src/workspace.cpp
+    src/cheetah_rateless_cpu.cpp
+    src/internal/core/tower_tables.cpp
+    src/internal/core/fwht_scalar.cpp
+)
+
+if(CHEETAH_RATELESS_ARCH_X86_64)
+    cheetah_rateless_add_sources(ISA AVX2
+        src/internal/core/fwht_avx2.cpp
+    )
+endif()
+
+cheetah_rateless_add_test(test_tower_fwht tests/test_tower_fwht.cpp)
+
+# ----------------------------------------------------------------------------
+# Optional Modular Sub-Components
+# ----------------------------------------------------------------------------
+include(cmake/kernels.cmake OPTIONAL)
+include(cmake/poly_trees.cmake OPTIONAL)
+include(cmake/fountain.cmake OPTIONAL)
+include(cmake/stream.cmake OPTIONAL)
+include(cmake/bench.cmake OPTIONAL)
+
+# ----------------------------------------------------------------------------
+# Install / Export / pkg-config (mirroring cheetah/CMakeLists.txt)
+# ----------------------------------------------------------------------------
+if(CHEETAH_RATELESS_INSTALL)
+    install(TARGETS cheetah_rateless
+        EXPORT cheetah_ratelessTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    install(FILES
+        include/cheetah_rateless.hpp
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(DIRECTORY
+        include/cheetah_rateless
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+        FILES_MATCHING PATTERN "*.hpp"
+    )
+    install(EXPORT cheetah_ratelessTargets
+        FILE cheetah_ratelessTargets.cmake
+        NAMESPACE cheetah_rateless::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah_rateless
+    )
+    configure_package_config_file(
+        cmake/cheetah_ratelessConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah_rateless
+    )
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/cheetah_ratelessConfigVersion.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah_rateless
+    )
+
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set(CHEETAH_RATELESS_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+        set(CHEETAH_RATELESS_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        file(RELATIVE_PATH _cr_pc_rel_prefix "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
+        string(REGEX REPLACE "/$" "" _cr_pc_rel_prefix "${_cr_pc_rel_prefix}")
+        set(CHEETAH_RATELESS_PC_PREFIX "\${pcfiledir}/${_cr_pc_rel_prefix}")
+        set(CHEETAH_RATELESS_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(CHEETAH_RATELESS_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+    else()
+        set(CHEETAH_RATELESS_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+    endif()
+
+    set(_cr_pc_private_list "")
+    if(NOT MSVC)
+        set(_cr_pc_has_cxx_rt FALSE)
+        foreach(_imp_lib IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+            if(_imp_lib MATCHES "^(stdc\\+\\+|c\\+\\+|c\\+\\+abi|supc\\+\\+|m|pthread|atomic)$")
+                list(APPEND _cr_pc_private_list "-l${_imp_lib}")
+                if(_imp_lib MATCHES "^(stdc\\+\\+|c\\+\\+)$")
+                    set(_cr_pc_has_cxx_rt TRUE)
+                endif()
+            endif()
+        endforeach()
+        if(NOT _cr_pc_has_cxx_rt)
+            if(APPLE)
+                list(APPEND _cr_pc_private_list "-lc++")
+            elseif(UNIX OR MINGW)
+                list(APPEND _cr_pc_private_list "-lstdc++")
+            endif()
+        endif()
+        if(CMAKE_THREAD_LIBS_INIT)
+            list(APPEND _cr_pc_private_list "${CMAKE_THREAD_LIBS_INIT}")
+        elseif(UNIX OR MINGW)
+            list(APPEND _cr_pc_private_list "-lpthread")
+        endif()
+        if((UNIX AND NOT APPLE) OR MINGW)
+            list(APPEND _cr_pc_private_list "-lm")
+        endif()
+        list(REMOVE_DUPLICATES _cr_pc_private_list)
+    endif()
+    string(JOIN " " CHEETAH_RATELESS_PC_LIBS_PRIVATE ${_cr_pc_private_list})
+
+    configure_file(
+        cmake/cheetah_rateless.pc.in
+        ${CMAKE_CURRENT_BINARY_DIR}/cheetah_rateless.pc
+        @ONLY
+    )
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/cheetah_rateless.pc
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+    )
+endif()

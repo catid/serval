@@ -1,0 +1,194 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// 64-byte aligned reusable bump-arena Workspace implementation.
+// Compiled at strict baseline ISA with -fno-exceptions -fno-rtti.
+
+#include "cheetah_rateless/workspace.hpp"
+
+#include <cstdlib>
+#include <limits>
+#include <utility>
+
+#if defined(_WIN32)
+# include <malloc.h>
+#elif defined(__linux__)
+# include <sys/mman.h>
+#endif
+
+namespace cheetah {
+
+void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
+    if (bytes == 0u) {
+        return nullptr;
+    }
+    if (alignment < sizeof(void*)) {
+        alignment = sizeof(void*);
+    }
+    // Require power-of-two alignment.
+    if ((alignment & (alignment - 1u)) != 0u) {
+        return nullptr;
+    }
+    if (bytes > std::numeric_limits<size_t>::max() - (alignment - 1u)) {
+        return nullptr;
+    }
+    const size_t rounded = (bytes + (alignment - 1u)) & ~(alignment - 1u);
+
+#if defined(_WIN32)
+    return _aligned_malloc(rounded, alignment);
+#else
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, alignment, rounded) != 0) {
+        return nullptr;
+    }
+# if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (rounded >= (size_t{2u} << 20u)) {
+        (void)madvise(ptr, rounded, MADV_HUGEPAGE);
+    }
+# endif
+    return ptr;
+#endif
+}
+
+void aligned_free_bytes(void* ptr) noexcept {
+    if (!ptr) {
+        return;
+    }
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+Workspace::Workspace(size_t initial_capacity_bytes) noexcept {
+    if (initial_capacity_bytes > 0u) {
+        (void)reserve(initial_capacity_bytes);
+    }
+}
+
+Workspace::~Workspace() noexcept {
+    release();
+}
+
+Workspace::Workspace(Workspace&& other) noexcept
+    : base_(std::exchange(other.base_, nullptr)),
+      capacity_(std::exchange(other.capacity_, 0u)),
+      used_(std::exchange(other.used_, 0u)),
+      high_water_(std::exchange(other.high_water_, 0u)),
+      heap_allocs_(std::exchange(other.heap_allocs_, 0u)),
+      owned_(std::exchange(other.owned_, false)) {}
+
+Workspace& Workspace::operator=(Workspace&& other) noexcept {
+    if (this != &other) {
+        release();
+        base_ = std::exchange(other.base_, nullptr);
+        capacity_ = std::exchange(other.capacity_, 0u);
+        used_ = std::exchange(other.used_, 0u);
+        high_water_ = std::exchange(other.high_water_, 0u);
+        heap_allocs_ = std::exchange(other.heap_allocs_, 0u);
+        owned_ = std::exchange(other.owned_, false);
+    }
+    return *this;
+}
+
+Workspace Workspace::from_external(void* buffer, size_t bytes) noexcept {
+    Workspace ws;
+    if (!buffer || bytes == 0u) {
+        return ws;
+    }
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(buffer);
+    const uintptr_t mask = static_cast<uintptr_t>(kWorkspaceAlignment - 1u);
+    const uintptr_t aligned = (raw + mask) & ~mask;
+    const size_t pad = static_cast<size_t>(aligned - raw);
+    if (pad >= bytes) {
+        return ws;
+    }
+    ws.base_ = reinterpret_cast<uint8_t*>(aligned);
+    ws.capacity_ = bytes - pad;
+    ws.used_ = 0u;
+    ws.high_water_ = 0u;
+    ws.heap_allocs_ = 0u;
+    ws.owned_ = false;
+    return ws;
+}
+
+bool Workspace::reserve(size_t capacity_bytes) noexcept {
+    if (capacity_bytes <= capacity_) {
+        return true;
+    }
+    // Never relocate while allocations are live (would dangle pointers),
+    // and never reallocate a caller-owned external buffer.
+    if (used_ > 0u || is_external()) {
+        return false;
+    }
+    if (capacity_bytes > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u)) {
+        return false;
+    }
+    const size_t rounded = align_up(capacity_bytes, kWorkspaceAlignment);
+    void* fresh = aligned_alloc_bytes(rounded, kWorkspaceAlignment);
+    if (!fresh) {
+        return false;
+    }
+    if (owned_ && base_ != nullptr) {
+        aligned_free_bytes(base_);
+    }
+    base_ = static_cast<uint8_t*>(fresh);
+    capacity_ = rounded;
+    used_ = 0u;
+    owned_ = true;
+    ++heap_allocs_;
+    return true;
+}
+
+void Workspace::release() noexcept {
+    if (owned_ && base_ != nullptr) {
+        aligned_free_bytes(base_);
+    }
+    base_ = nullptr;
+    capacity_ = 0u;
+    used_ = 0u;
+    high_water_ = 0u;
+    owned_ = false;
+}
+
+void* Workspace::alloc_bytes(size_t bytes, size_t alignment) noexcept {
+    if (bytes == 0u) {
+        return nullptr;
+    }
+    if (alignment == 0u) {
+        alignment = 1u;
+    }
+    if ((alignment & (alignment - 1u)) != 0u) {
+        return nullptr;
+    }
+    if (base_ == nullptr) {
+        return nullptr;
+    }
+
+    // Align relative to actual address so alignments > kWorkspaceAlignment also hold.
+    const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(base_) + used_;
+    const uintptr_t mask = static_cast<uintptr_t>(alignment - 1u);
+    if (cur_addr > std::numeric_limits<uintptr_t>::max() - mask) {
+        return nullptr;
+    }
+    const uintptr_t aligned_addr = (cur_addr + mask) & ~mask;
+    const size_t pad = static_cast<size_t>(aligned_addr - cur_addr);
+
+    if (pad > capacity_ - used_) {
+        return nullptr;
+    }
+    const size_t aligned_off = used_ + pad;
+    if (bytes > capacity_ - aligned_off) {
+        return nullptr;
+    }
+
+    void* result = base_ + aligned_off;
+    used_ = aligned_off + bytes;
+    if (used_ > high_water_) {
+        high_water_ = used_;
+    }
+    return result;
+}
+
+}  // namespace cheetah

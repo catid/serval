@@ -1,0 +1,294 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// Strictly baseline-ISA scalar end-around-carry FWHT mod 255 & mod 65535,
+// runtime dispatchers, XOR-convolution, and locator evaluation helpers.
+
+#if defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__)
+# error "src/internal/core/fwht_scalar.cpp must be compiled at strict baseline ISA"
+#endif
+
+#include "cheetah_rateless/dispatch.hpp"
+#include "cheetah_rateless/tower.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace cheetah {
+
+void fwht_mod255_scalar(uint32_t* data, size_t n) noexcept {
+    if (n == 0u) {
+        return;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        data[i] = canon_mod255(data[i]);
+    }
+    if (n == 1u) {
+        return;
+    }
+    for (size_t dist = 1u; dist < n; dist <<= 1u) {
+        const size_t step = dist << 1u;
+        for (size_t base = 0u; base < n; base += step) {
+            uint32_t* pa = data + base;
+            uint32_t* pb = pa + dist;
+            for (size_t j = 0u; j < dist; ++j) {
+                const uint32_t a = pa[j];
+                const uint32_t b = pb[j];
+                pa[j] = add_mod255(a, b);
+                pb[j] = sub_mod255(a, b);
+            }
+        }
+    }
+}
+
+void fwht_mod65535_scalar(uint32_t* data, size_t n) noexcept {
+    if (n == 0u) {
+        return;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        data[i] = canon_mod65535(data[i]);
+    }
+    if (n == 1u) {
+        return;
+    }
+    for (size_t dist = 1u; dist < n; dist <<= 1u) {
+        const size_t step = dist << 1u;
+        for (size_t base = 0u; base < n; base += step) {
+            uint32_t* pa = data + base;
+            uint32_t* pb = pa + dist;
+            for (size_t j = 0u; j < dist; ++j) {
+                const uint32_t a = pa[j];
+                const uint32_t b = pb[j];
+                pa[j] = add_mod65535(a, b);
+                pb[j] = sub_mod65535(a, b);
+            }
+        }
+    }
+}
+
+void mul_mod255_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    for (size_t i = 0u; i < n; ++i) {
+        dst[i] = mul_mod255(canon_mod255(dst[i]), canon_mod255(rhs[i]));
+    }
+}
+
+void mul_mod65535_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    for (size_t i = 0u; i < n; ++i) {
+        dst[i] = mul_mod65535(canon_mod65535(dst[i]), canon_mod65535(rhs[i]));
+    }
+}
+
+#if !defined(CHEETAH_RATELESS_HAS_X86_SIMD)
+void fwht_mod255_avx2(uint32_t* data, size_t n) noexcept {
+    fwht_mod255_scalar(data, n);
+}
+
+void fwht_mod65535_avx2(uint32_t* data, size_t n) noexcept {
+    fwht_mod65535_scalar(data, n);
+}
+
+void mul_mod255_array_avx2(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    mul_mod255_array_scalar(dst, rhs, n);
+}
+
+void mul_mod65535_array_avx2(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    mul_mod65535_array_scalar(dst, rhs, n);
+}
+#endif
+
+void fwht_mod255(uint32_t* data, size_t n) noexcept {
+#if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
+    if (active_isa() != IsaLevel::Scalar) {
+        fwht_mod255_avx2(data, n);
+        return;
+    }
+#endif
+    fwht_mod255_scalar(data, n);
+}
+
+void fwht_mod65535(uint32_t* data, size_t n) noexcept {
+#if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
+    if (active_isa() != IsaLevel::Scalar) {
+        fwht_mod65535_avx2(data, n);
+        return;
+    }
+#endif
+    fwht_mod65535_scalar(data, n);
+}
+
+void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+#if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
+    if (active_isa() != IsaLevel::Scalar) {
+        mul_mod255_array_avx2(dst, rhs, n);
+        return;
+    }
+#endif
+    mul_mod255_array_scalar(dst, rhs, n);
+}
+
+void mul_mod65535_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+#if defined(CHEETAH_RATELESS_HAS_X86_SIMD)
+    if (active_isa() != IsaLevel::Scalar) {
+        mul_mod65535_array_avx2(dst, rhs, n);
+        return;
+    }
+#endif
+    mul_mod65535_array_scalar(dst, rhs, n);
+}
+
+void fwht_convolve_mod255(uint32_t* f_inout,
+                          const uint32_t* g_in,
+                          uint32_t* scratch,
+                          size_t n) noexcept {
+    if (n == 0u) {
+        return;
+    }
+    if (n == 1u) {
+        f_inout[0] = mul_mod255(canon_mod255(f_inout[0]), canon_mod255(g_in[0]));
+        return;
+    }
+    std::memcpy(scratch, g_in, n * sizeof(uint32_t));
+    fwht_mod255(f_inout, n);
+    fwht_mod255(scratch, n);
+    mul_mod255_array(f_inout, scratch, n);
+    fwht_mod255(f_inout, n);
+    const uint32_t inv_n = inv_pow2_mod255(n);
+    if (inv_n != 1u) {
+        for (size_t i = 0u; i < n; ++i) {
+            f_inout[i] = mul_mod255(f_inout[i], inv_n);
+        }
+    }
+}
+
+void fwht_convolve_mod65535(uint32_t* f_inout,
+                            const uint32_t* g_in,
+                            uint32_t* scratch,
+                            size_t n) noexcept {
+    if (n == 0u) {
+        return;
+    }
+    if (n == 1u) {
+        f_inout[0] = mul_mod65535(canon_mod65535(f_inout[0]), canon_mod65535(g_in[0]));
+        return;
+    }
+    std::memcpy(scratch, g_in, n * sizeof(uint32_t));
+    fwht_mod65535(f_inout, n);
+    fwht_mod65535(scratch, n);
+    mul_mod65535_array(f_inout, scratch, n);
+    fwht_mod65535(f_inout, n);
+    const uint32_t inv_n = inv_pow2_mod65535(n);
+    if (inv_n != 1u) {
+        for (size_t i = 0u; i < n; ++i) {
+            f_inout[i] = mul_mod65535(f_inout[i], inv_n);
+        }
+    }
+}
+
+void build_locator_fwht_kernel_gf8(size_t domain_n,
+                                   uint8_t eval_shift,
+                                   uint32_t* out_kernel_hat) noexcept {
+    if (domain_n == 0u) {
+        return;
+    }
+    for (size_t d = 0u; d < domain_n; ++d) {
+        const uint8_t diff = static_cast<uint8_t>(eval_shift ^ omega8(static_cast<uint8_t>(d)));
+        out_kernel_hat[d] = (diff == 0u) ? 0u : static_cast<uint32_t>(kGf8Tables.log_table[diff]);
+    }
+    fwht_mod255(out_kernel_hat, domain_n);
+    const uint32_t inv_n = inv_pow2_mod255(domain_n);
+    if (inv_n != 1u) {
+        for (size_t i = 0u; i < domain_n; ++i) {
+            out_kernel_hat[i] = mul_mod255(out_kernel_hat[i], inv_n);
+        }
+    }
+}
+
+void build_locator_fwht_kernel_gf16(size_t domain_n,
+                                    uint16_t eval_shift,
+                                    uint32_t* out_kernel_hat) noexcept {
+    if (domain_n == 0u) {
+        return;
+    }
+    const auto& tbl = gf16_log_exp_tables();
+    for (size_t d = 0u; d < domain_n; ++d) {
+        const uint16_t diff = static_cast<uint16_t>(eval_shift ^ omega16(static_cast<uint16_t>(d)));
+        out_kernel_hat[d] = (diff == 0u) ? 0u : static_cast<uint32_t>(tbl.log_table[diff]);
+    }
+    fwht_mod65535(out_kernel_hat, domain_n);
+    const uint32_t inv_n = inv_pow2_mod65535(domain_n);
+    if (inv_n != 1u) {
+        for (size_t i = 0u; i < domain_n; ++i) {
+            out_kernel_hat[i] = mul_mod65535(out_kernel_hat[i], inv_n);
+        }
+    }
+}
+
+void eval_locator_gf8_fwht_precomputed(const uint8_t* root_mask,
+                                       size_t domain_n,
+                                       const uint32_t* kernel_hat,
+                                       uint8_t* out_vals,
+                                       uint32_t* scratch_n) noexcept {
+    if (domain_n == 0u) {
+        return;
+    }
+    for (size_t i = 0u; i < domain_n; ++i) {
+        scratch_n[i] = (root_mask[i] != 0u) ? 1u : 0u;
+    }
+    fwht_mod255(scratch_n, domain_n);
+    mul_mod255_array(scratch_n, kernel_hat, domain_n);
+    fwht_mod255(scratch_n, domain_n);
+    for (size_t i = 0u; i < domain_n; ++i) {
+        out_vals[i] = kGf8Tables.exp_table[scratch_n[i]];
+    }
+}
+
+void eval_locator_gf16_fwht_precomputed(const uint8_t* root_mask,
+                                        size_t domain_n,
+                                        const uint32_t* kernel_hat,
+                                        uint16_t* out_vals,
+                                        uint32_t* scratch_n) noexcept {
+    if (domain_n == 0u) {
+        return;
+    }
+    for (size_t i = 0u; i < domain_n; ++i) {
+        scratch_n[i] = (root_mask[i] != 0u) ? 1u : 0u;
+    }
+    fwht_mod65535(scratch_n, domain_n);
+    mul_mod65535_array(scratch_n, kernel_hat, domain_n);
+    fwht_mod65535(scratch_n, domain_n);
+    const auto& tbl = gf16_log_exp_tables();
+    for (size_t i = 0u; i < domain_n; ++i) {
+        out_vals[i] = tbl.exp_table[scratch_n[i]];
+    }
+}
+
+void eval_locator_gf8_fwht(const uint8_t* root_mask,
+                           size_t domain_n,
+                           uint8_t eval_shift,
+                           uint8_t* out_vals,
+                           uint32_t* scratch_2n) noexcept {
+    if (domain_n == 0u) {
+        return;
+    }
+    uint32_t* f_buf = scratch_2n;
+    uint32_t* ker_hat = scratch_2n + domain_n;
+    build_locator_fwht_kernel_gf8(domain_n, eval_shift, ker_hat);
+    eval_locator_gf8_fwht_precomputed(root_mask, domain_n, ker_hat, out_vals, f_buf);
+}
+
+void eval_locator_gf16_fwht(const uint8_t* root_mask,
+                            size_t domain_n,
+                            uint16_t eval_shift,
+                            uint16_t* out_vals,
+                            uint32_t* scratch_2n) noexcept {
+    if (domain_n == 0u) {
+        return;
+    }
+    uint32_t* f_buf = scratch_2n;
+    uint32_t* ker_hat = scratch_2n + domain_n;
+    build_locator_fwht_kernel_gf16(domain_n, eval_shift, ker_hat);
+    eval_locator_gf16_fwht_precomputed(root_mask, domain_n, ker_hat, out_vals, f_buf);
+}
+
+}  // namespace cheetah

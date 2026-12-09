@@ -1,0 +1,845 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// Exhaustive algebraic & systems verification for cheetah-rateless foundation:
+//   1. 24-dim Artin-Schreier Cantor basis & s_j(v_k) = delta_{j,k} (0 <= k <= j < 24)
+//   2. Subfield-collapse identities s_{8+r}(x) = s_r(s_8(x)), s_{16+r}(x) = s_r(s_{16}(x))
+//   3. Field axioms, Karatsuba twiddles, Frobenius, log/exp, GFNI affine matrix,
+//      vpshufb split-nibble LUTs, and zero-safe Montgomery batch inversion (all 3 tiers)
+//   4. End-around-carry FWHT mod 255 & mod 65535 (Scalar vs AVX2 vs brute-force
+//      locator L(omega_m) and L'(omega_l), including coset-shifted evaluation)
+//   5. CPUID dispatch override, 64B aligned Workspace arena, and 64-core ThreadPool.
+
+#include "cheetah_rateless.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+uint64_t g_checks = 0u;
+
+#define REQUIRE(cond)                                                                      \
+    do {                                                                                   \
+        ++g_checks;                                                                        \
+        if (!(cond)) {                                                                     \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);         \
+            std::abort();                                                                  \
+        }                                                                                  \
+    } while (false)
+
+struct SplitMix64 {
+    uint64_t state;
+    explicit SplitMix64(uint64_t seed) noexcept : state(seed) {}
+    uint64_t next() noexcept {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31u);
+    }
+    uint32_t next_u32() noexcept { return static_cast<uint32_t>(next()); }
+    uint16_t next_u16() noexcept { return static_cast<uint16_t>(next()); }
+    uint8_t next_u8() noexcept { return static_cast<uint8_t>(next()); }
+};
+
+// ============================================================================
+// Test 1: Cantor Basis, W_24 Evaluation Map, Vanishing Polynomials s_j(x)
+// ============================================================================
+void test_cantor_basis_and_vanishing_polys() {
+    using namespace cheetah;
+
+    // Verify exact Cantor-8 constants matching catid/cheetah.
+    constexpr uint8_t kExpectedCb8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        REQUIRE(kCantor8[j] == kExpectedCb8[j]);
+        REQUIRE(kTowerBasis[j] == kExpectedCb8[j]);
+        REQUIRE(kTowerBasis[8u + j] == (static_cast<uint32_t>(kExpectedCb8[j]) << 8u));
+        REQUIRE(kTowerBasis[16u + j] == (static_cast<uint32_t>(kExpectedCb8[j]) << 16u));
+    }
+
+    // (1) Exhaustively verify s_j(v_k) = delta_{j,k} for all 0 <= k <= j < 24
+    //     using direct Artin-Schreier recurrence s_{j+1}(x) = s_j(x)^2 ^ s_j(x).
+    for (uint32_t j = 0u; j < 24u; ++j) {
+        for (uint32_t k = 0u; k < 24u; ++k) {
+            const uint32_t direct = eval_s_direct_gf32(j, kTowerBasis[k]);
+            const uint32_t fast = eval_s_gf32(j, kTowerBasis[k]);
+            const uint32_t via_omega = eval_s_omega(j, uint32_t{1u} << k);
+            REQUIRE(direct == fast);
+            REQUIRE(direct == via_omega);
+            REQUIRE(direct == kTowerLchTables.s_basis[j][k]);
+            if (k < j) {
+                REQUIRE(direct == 0u);
+            } else if (k == j) {
+                REQUIRE(direct == 1u);
+            }
+        }
+    }
+
+    // Verify F_4 pairing on all 12 even stage pairs (2r, 2r+1).
+    for (uint32_t r = 0u; r < 12u; ++r) {
+        REQUIRE(eval_s_direct_gf32(2u * r, kTowerBasis[2u * r + 1u]) == kF4_W);
+    }
+
+    // Verify rho_j = kappa_j = s'_j(x) = 1 across all 24 stages:
+    // For linearized polynomial s_j(x) = sum_{r=0}^j c_{j,r} x^{2^r} over GF(2),
+    // s'_j(x) = c_{j,0} (constant), and since s_{j+1}(x) = s_j(x)^2 + s_j(x),
+    // c_{j+1,0} = c_{j,0} = ... = c_{0,0} = 1; also verify F_2-linearity of s_j(x)
+    // and b_j = s_j(v_j) = 1, c_{j+1} = b_j * c_j = 1.
+    uint32_t c_j = 1u;
+    for (uint32_t j = 0u; j < 24u; ++j) {
+        const uint32_t b_j = eval_s_direct_gf32(j, kTowerBasis[j]);
+        REQUIRE(b_j == 1u);
+        REQUIRE(c_j == 1u);
+        c_j = gf32_mul(b_j, c_j);
+    }
+    REQUIRE(c_j == 1u);
+
+    // Verify omega_i bijection and linearity: omega_0 = 0, omega_i ^ omega_e = omega_{i ^ e}.
+    REQUIRE(omega8(0u) == 0u);
+    REQUIRE(omega16(0u) == 0u);
+    REQUIRE(omega32(0u) == 0u);
+    std::array<bool, 256> seen8{};
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint8_t w = omega8(static_cast<uint8_t>(i));
+        REQUIRE(!seen8[w]);
+        seen8[w] = true;
+        REQUIRE(omega8_index(w) == i);
+    }
+
+    SplitMix64 rng(0x123456789ABCDEF0ull);
+    for (uint32_t t = 0u; t < 4096u; ++t) {
+        const uint32_t i = rng.next_u32() & 0x00FFFFFFu;
+        const uint32_t e = rng.next_u32() & 0x00FFFFFFu;
+        const uint32_t wi = omega32(i);
+        const uint32_t we = omega32(e);
+        REQUIRE((wi ^ we) == omega32(i ^ e));
+        REQUIRE(omega32_index(wi) == i);
+        REQUIRE(omega16_index(omega16(static_cast<uint16_t>(i))) == static_cast<uint16_t>(i));
+
+        // Verify F_2-linearity of s_j on arbitrary GF(2^32) elements
+        const uint32_t x = rng.next_u32();
+        const uint32_t y = rng.next_u32();
+        const uint32_t j = t % 24u;
+        REQUIRE(eval_s_gf32(j, x ^ y) == (eval_s_gf32(j, x) ^ eval_s_gf32(j, y)));
+        REQUIRE(eval_s_omega(j, i) == eval_s_direct_gf32(j, wi));
+    }
+
+    // Verify incremental twiddle recurrence tw_diff across all 24 stages & cosets.
+    for (uint32_t st = 0u; st < 24u; ++st) {
+        const uint32_t shift_elem = rng.next_u32();
+        uint32_t tw = lch_twiddle_gf32(st, shift_elem, 0u);
+        const uint32_t max_g = (st < 18u) ? 64u : (uint32_t{1u} << (23u - st));
+        for (uint32_t g = 0u; g < max_g; ++g) {
+            if (g > 0u) {
+                tw ^= lch_twiddle_diff(st, static_cast<uint32_t>(std::countr_zero(g)));
+            }
+            const uint32_t blk = g << (st + 1u);
+            REQUIRE(tw == lch_twiddle_gf32(st, shift_elem, blk));
+        }
+    }
+
+    // Verify dynamic subfield-collapse tiers for PhiLCH16 & PhiLCH32 with shift = 0.
+    for (uint32_t st = 0u; st < 16u; ++st) {
+        const Tier t16 = stage_tier_for_shift(st, 0u, 16u);
+        REQUIRE(t16 == (st >= 8u ? Tier::Tier8 : Tier::Tier16));
+    }
+    for (uint32_t st = 0u; st < 24u; ++st) {
+        const Tier t32 = stage_tier_for_shift(st, 0u, 24u);
+        if (st >= 16u) {
+            REQUIRE(t32 == Tier::Tier8);
+        } else if (st >= 8u) {
+            REQUIRE(t32 == Tier::Tier16);
+        } else {
+            REQUIRE(t32 == Tier::Tier32);
+        }
+    }
+
+    std::printf("[PASS] Cantor basis, W_24, vanishing polys s_j(v_k)=delta_{j,k}, twiddle diffs\n");
+}
+
+// ============================================================================
+// Test 2: Subfield-Collapse Identities s_{8+r}(x) = s_r(s_8(x)), s_{16+r}(x) = s_r(s_{16}(x))
+// ============================================================================
+void test_subfield_collapse_identities() {
+    using namespace cheetah;
+
+    // Exhaustive over ALL 65,536 elements of GF(2^16):
+    //   s_8(a0 + a1*u) == a1, and s_{8+r}(x) == s_r(s_8(x)) for all r in [0..7].
+    for (uint32_t x = 0u; x < 65536u; ++x) {
+        const uint16_t a = static_cast<uint16_t>(x);
+        const uint16_t s8_direct = eval_s_direct_gf16(8u, a);
+        REQUIRE(s8_direct == static_cast<uint16_t>(gf16_hi(a)));
+        REQUIRE(eval_s_gf16(8u, a) == s8_direct);
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            const uint16_t lhs = eval_s_direct_gf16(8u + r, a);
+            const uint16_t rhs = eval_s_direct_gf8(r, static_cast<uint8_t>(s8_direct));
+            REQUIRE(lhs == rhs);
+            REQUIRE(eval_s_gf16(8u + r, a) == lhs);
+        }
+        REQUIRE(eval_s_direct_gf16(16u, a) == 0u);
+    }
+
+    // All 32 F_2-basis vectors of GF(2^32) + 4,096 random GF(2^32) elements:
+    //   s_{16}(A0 + A1*v) == A1, s_{8+r}(x) == s_r(s_8(x)), s_{16+r}(x) == s_r(s_{16}(x)).
+    SplitMix64 rng(0xCAFEBABE00112233ull);
+    for (uint32_t idx = 0u; idx < 32u + 4096u; ++idx) {
+        const uint32_t x = (idx < 32u) ? (uint32_t{1u} << idx) : rng.next_u32();
+        const uint32_t s8 = eval_s_direct_gf32(8u, x);
+        const uint32_t s16 = eval_s_direct_gf32(16u, x);
+        REQUIRE(s16 == static_cast<uint32_t>(gf32_hi16(x)));
+        REQUIRE(eval_s_gf32(16u, x) == s16);
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            REQUIRE(eval_s_direct_gf32(8u + r, x) == eval_s_direct_gf32(r, s8));
+            REQUIRE(eval_s_direct_gf32(16u + r, x) == eval_s_direct_gf32(r, s16));
+            REQUIRE(eval_s_gf32(16u + r, x) == eval_s_direct_gf32(16u + r, x));
+        }
+    }
+
+    std::printf("[PASS] Subfield-collapse identities s_{8+r}(x)=s_r(s_8(x)) and s_{16+r}(x)=s_r(s_{16}(x))\n");
+}
+
+// ============================================================================
+// Test 3: Field Axioms, Karatsuba, Frobenius, Log/Exp, GFNI/vpshufb, Batch Inv
+// ============================================================================
+void test_field_axioms_and_tables() {
+    using namespace cheetah;
+
+    // --- GF(2^8) exhaustive (all 256 x 256 pairs) ---
+    const auto& nib_tbl = gf8_nibble_tables();
+    const auto& aff_tbl = gf8_affine_mul_table();
+    for (uint32_t a = 0u; a < 256u; ++a) {
+        const uint8_t ua = static_cast<uint8_t>(a);
+        const uint64_t mat = gf8_affine_matrix(ua);
+        REQUIRE(mat == aff_tbl[a]);
+        const Gf8NibbleTables nt = gf8_mul_lo_hi_tables(ua);
+        for (uint32_t n = 0u; n < 16u; ++n) {
+            REQUIRE(nt.lo[n] == nib_tbl.lo[a][n]);
+            REQUIRE(nt.hi[n] == nib_tbl.hi[a][n]);
+        }
+        REQUIRE(gf8_trace(ua) == gf8_trace_slow(ua));
+        REQUIRE(gf8_square(ua) == gf8_mul_slow(ua, ua));
+        if (ua != 0u) {
+            REQUIRE(gf8_mul(ua, gf8_inv(ua)) == 1u);
+            REQUIRE(gf8_exp(gf8_log(ua)) == ua);
+            REQUIRE(gf8_pow(ua, 255u) == 1u);
+        } else {
+            REQUIRE(gf8_inv(0u) == 0u);
+        }
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            const uint8_t ub = static_cast<uint8_t>(b);
+            const uint8_t prod = gf8_mul_slow(ua, ub);
+            REQUIRE(gf8_mul(ua, ub) == prod);
+            REQUIRE(gf8_mul(ub, ua) == prod);
+            REQUIRE(gf8_affine_eval_scalar(ub, mat, 0u) == prod);
+            const uint8_t via_nib = static_cast<uint8_t>(nt.lo[ub & 0x0Fu] ^ nt.hi[ub >> 4u]);
+            REQUIRE(via_nib == prod);
+            if (ub != 0u) {
+                REQUIRE(gf8_div(prod, ub) == ua);
+            }
+        }
+    }
+
+    // --- GF(2^16) exhaustive unary + Karatsuba + Frobenius + Log/Exp ---
+    const uint16_t u = gf16_pack(0u, 1u);
+    REQUIRE(gf16_add(gf16_add(gf16_square(u), u), static_cast<uint16_t>(kTowerAlpha)) == 0u);
+
+    const auto& tbl16 = gf16_log_exp_tables();
+    REQUIRE(tbl16.generator >= 256u);
+    std::vector<uint8_t> seen_exp16(65536u, 0u);
+    std::array<uint32_t, 15> tw16_kind_counts{};
+    for (uint32_t x = 0u; x < 65536u; ++x) {
+        const uint16_t a = static_cast<uint16_t>(x);
+        const uint16_t f = gf16_frobenius(a);
+        REQUIRE(f == gf16_pow(a, 256u));
+        REQUIRE(gf16_frobenius(f) == a);
+        REQUIRE(gf16_mul(a, f) == static_cast<uint16_t>(gf16_norm(a)));
+        REQUIRE(gf16_square(a) == gf16_mul(a, a));
+
+        const Tower16Twiddle tw = make_gf16_twiddle(a);
+        ++tw16_kind_counts[static_cast<size_t>(tw.kind)];
+        const uint16_t probe = static_cast<uint16_t>((x * 2654435761u) >> 16u);
+        REQUIRE(gf16_mul_twiddle(probe, tw) == gf16_mul(probe, a));
+
+        if (a != 0u) {
+            const uint16_t inv = gf16_inv(a);
+            REQUIRE(gf16_mul(a, inv) == 1u);
+            REQUIRE(gf16_inv_log(a) == inv);
+            const uint16_t lg = gf16_log(a);
+            REQUIRE(lg < kMod65535);
+            REQUIRE(gf16_exp(lg) == a);
+            REQUIRE(tbl16.exp_table[lg + kMod65535] == a);
+            REQUIRE(seen_exp16[a] == 0u);
+            seen_exp16[a] = 1u;
+        } else {
+            REQUIRE(gf16_inv(0u) == 0u);
+            REQUIRE(gf16_inv_log(0u) == 0u);
+        }
+    }
+    // Every one of the 15 specialized Twiddle16Kind loci must be covered.
+    for (size_t k = 0u; k < 15u; ++k) {
+        REQUIRE(tw16_kind_counts[k] > 0u);
+    }
+
+    SplitMix64 rng(0xFEEDFACEBADC0FFEull);
+    for (uint32_t t = 0u; t < 20000u; ++t) {
+        const uint16_t a = rng.next_u16();
+        const uint16_t b = rng.next_u16();
+        const uint16_t c = rng.next_u16();
+        const uint16_t ab = gf16_mul(a, b);
+        REQUIRE(ab == gf16_mul(b, a));
+        REQUIRE(ab == gf16_mul_log(a, b));
+        REQUIRE(ab == gf16_mul_twiddle(a, make_gf16_twiddle(b)));
+        REQUIRE(gf16_mul(ab, c) == gf16_mul(a, gf16_mul(b, c)));
+        REQUIRE(gf16_mul(a, gf16_add(b, c)) == gf16_add(gf16_mul(a, b), gf16_mul(a, c)));
+        if (b != 0u) {
+            REQUIRE(gf16_div(ab, b) == a);
+            REQUIRE(gf16_div_log(ab, b) == a);
+        }
+    }
+
+    // --- GF(2^32) axioms, Frobenius, Karatsuba twiddles, LinTw32 ---
+    const uint32_t v = gf32_pack(0u, 1u);
+    REQUIRE(gf32_add(gf32_add(gf32_square(v), v), static_cast<uint32_t>(kTower32Beta)) == 0u);
+
+    std::array<uint32_t, 7> tw32_kind_counts{};
+    // Explicitly test representatives of all 7 Twiddle32Kind categories + 20,000 random triples.
+    const std::array<uint32_t, 8> kind_probes = {
+        0u, 1u, 0x0000005Au, 0x0000A35Au, 0x12340000u, 0x12341234u, 0xDEADBEEFu, 0x00200000u
+    };
+    for (uint32_t t = 0u; t < 20000u + kind_probes.size(); ++t) {
+        const uint32_t a = rng.next_u32();
+        const uint32_t b = (t < kind_probes.size()) ? kind_probes[t] : rng.next_u32();
+        const uint32_t c = rng.next_u32();
+
+        const Tower32Twiddle tw = make_gf32_twiddle(b);
+        ++tw32_kind_counts[static_cast<size_t>(tw.kind)];
+
+        const uint32_t ab = gf32_mul(a, b);
+        REQUIRE(ab == gf32_mul(b, a));
+        REQUIRE(ab == gf32_mul_twiddle(a, tw));
+        REQUIRE(gf32_mul(ab, c) == gf32_mul(a, gf32_mul(b, c)));
+        REQUIRE(gf32_mul(a, gf32_add(b, c)) == gf32_add(gf32_mul(a, b), gf32_mul(a, c)));
+        REQUIRE(gf32_square(a) == gf32_mul(a, a));
+
+        // Verify LinTw32 2-level Karatsuba formula matches gf32_mul bit-for-bit.
+        const LinTw32 ltw = make_lin_tw32(b);
+        auto mul16_lin = [](uint8_t x0, uint8_t x1, uint8_t k0, uint8_t k1, uint8_t k2) -> uint16_t {
+            const uint8_t p0 = gf8_mul(x0, k0);
+            const uint8_t p1 = gf8_mul(x1, k1);
+            const uint8_t p2 = gf8_mul(static_cast<uint8_t>(x0 ^ x1), k2);
+            return gf16_pack(static_cast<uint8_t>(p0 ^ p1), static_cast<uint8_t>(p0 ^ p2));
+        };
+        const uint8_t a0 = gf32_byte(a, 0u), a1 = gf32_byte(a, 1u);
+        const uint8_t a2 = gf32_byte(a, 2u), a3 = gf32_byte(a, 3u);
+        const uint16_t P0 = mul16_lin(a0, a1, ltw.k[0], ltw.k[1], ltw.k[2]);
+        const uint16_t P1 = mul16_lin(a2, a3, ltw.k[3], ltw.k[4], ltw.k[5]);
+        const uint16_t P2 = mul16_lin(static_cast<uint8_t>(a0 ^ a2),
+                                      static_cast<uint8_t>(a1 ^ a3),
+                                      ltw.k[6], ltw.k[7], ltw.k[8]);
+        REQUIRE(gf32_pack(static_cast<uint16_t>(P0 ^ P1), static_cast<uint16_t>(P0 ^ P2)) == ab);
+
+        if (t < 512u) {
+            const uint32_t f16 = gf32_frobenius16(a);
+            REQUIRE(f16 == gf32_pow(a, 65536ull));
+            REQUIRE(gf32_frobenius16(f16) == a);
+            REQUIRE(gf32_mul(a, f16) == static_cast<uint32_t>(gf32_norm16(a)));
+        }
+        if (b != 0u) {
+            const uint32_t inv_b = gf32_inv(b);
+            REQUIRE(gf32_mul(b, inv_b) == 1u);
+            REQUIRE(gf32_div(ab, b) == a);
+        }
+    }
+    for (size_t k = 0u; k < 7u; ++k) {
+        REQUIRE(tw32_kind_counts[k] > 0u);
+    }
+
+    // --- Zero-safe Montgomery batch inversion across all 3 tiers ---
+    const std::array<size_t, 9> sizes = {0u, 1u, 2u, 3u, 7u, 16u, 63u, 256u, 1025u};
+    for (size_t n : sizes) {
+        for (int zero_mode = 0; zero_mode < 4; ++zero_mode) {
+            // Tier 8
+            std::vector<uint8_t> in8(n), out8(n), ip8(n), scr8(n);
+            // Tier 16
+            std::vector<uint16_t> in16(n), out16(n), ip16(n), scr16(n);
+            // Tier 32
+            std::vector<uint32_t> in32(n), out32(n), ip32(n), scr32(n);
+
+            for (size_t i = 0u; i < n; ++i) {
+                const bool force_zero =
+                    (zero_mode == 1) ||
+                    (zero_mode == 2 && (i == 0u || i == n / 2u || i + 1u == n)) ||
+                    (zero_mode == 3 && (rng.next_u32() % 5u == 0u));
+                if (force_zero) {
+                    in8[i] = 0u;
+                    in16[i] = 0u;
+                    in32[i] = 0u;
+                } else {
+                    uint8_t v8 = rng.next_u8();
+                    if (zero_mode == 0 && v8 == 0u) v8 = 1u;
+                    uint16_t v16 = rng.next_u16();
+                    if (zero_mode == 0 && v16 == 0u) v16 = 1u;
+                    uint32_t v32 = rng.next_u32();
+                    if (zero_mode == 0 && v32 == 0u) v32 = 1u;
+                    in8[i] = v8;
+                    in16[i] = v16;
+                    in32[i] = v32;
+                }
+            }
+            ip8 = in8;
+            ip16 = in16;
+            ip32 = in32;
+
+            batch_inv_gf8(in8.data(), out8.data(), n);
+            batch_inv_inplace_gf8(ip8.data(), scr8.data(), n);
+            batch_inv_gf16(in16.data(), out16.data(), n);
+            batch_inv_inplace_gf16(ip16.data(), scr16.data(), n);
+            batch_inv_gf32(in32.data(), out32.data(), n);
+            batch_inv_inplace_gf32(ip32.data(), scr32.data(), n);
+
+            for (size_t i = 0u; i < n; ++i) {
+                REQUIRE(out8[i] == gf8_inv(in8[i]));
+                REQUIRE(ip8[i] == out8[i]);
+                REQUIRE(out16[i] == gf16_inv(in16[i]));
+                REQUIRE(ip16[i] == out16[i]);
+                REQUIRE(out32[i] == gf32_inv(in32[i]));
+                REQUIRE(ip32[i] == out32[i]);
+            }
+        }
+    }
+
+    std::printf("[PASS] Field axioms, GFNI/vpshufb tables, Karatsuba, Frobenius, log/exp, Montgomery batch inv\n");
+}
+
+// ============================================================================
+// Test 4: End-Around-Carry FWHT mod 255 & mod 65535 (Scalar vs AVX2 vs Brute Force)
+// ============================================================================
+void test_fwht_and_locators() {
+    using namespace cheetah;
+
+    // 4a. Exhaustive mod-255 arithmetic verification
+    for (uint32_t a = 0u; a < 255u; ++a) {
+        for (uint32_t b = 0u; b < 255u; ++b) {
+            REQUIRE(add_mod255(a, b) == ((a + b) % 255u));
+            REQUIRE(sub_mod255(a, b) == ((a + 255u - b) % 255u));
+            REQUIRE(mul_mod255(a, b) == ((a * b) % 255u));
+        }
+    }
+    const std::array<uint32_t, 12> edge_vals = {
+        0u, 1u, 254u, 255u, 256u, 510u, 65534u, 65535u, 65536u, 131070u, 0xFFFFFFFEu, 0xFFFFFFFFu
+    };
+    for (uint32_t v : edge_vals) {
+        REQUIRE(canon_mod255(v) == (v % 255u));
+        REQUIRE(canon_mod65535(v) == (v % 65535u));
+    }
+
+    // 4b. Mod-65535 arithmetic boundary + random verification
+    const std::array<uint32_t, 9> m16_edges = {
+        0u, 1u, 2u, 255u, 257u, 32767u, 32768u, 65533u, 65534u
+    };
+    for (uint32_t a : m16_edges) {
+        for (uint32_t b : m16_edges) {
+            REQUIRE(add_mod65535(a, b) == ((a + b) % 65535u));
+            REQUIRE(sub_mod65535(a, b) == ((a + 65535u - b) % 65535u));
+            REQUIRE(mul_mod65535(a, b) == static_cast<uint32_t>((uint64_t{a} * b) % 65535ull));
+        }
+    }
+    SplitMix64 rng(0xABCD0123456789EFull);
+    for (uint32_t t = 0u; t < 20000u; ++t) {
+        const uint32_t a = rng.next_u32() % 65535u;
+        const uint32_t b = rng.next_u32() % 65535u;
+        REQUIRE(add_mod65535(a, b) == ((a + b) % 65535u));
+        REQUIRE(sub_mod65535(a, b) == ((a + 65535u - b) % 65535u));
+        REQUIRE(mul_mod65535(a, b) == static_cast<uint32_t>((uint64_t{a} * b) % 65535ull));
+    }
+    for (uint32_t k = 0u; k <= 16u; ++k) {
+        const size_t n = size_t{1u} << k;
+        REQUIRE(mul_mod255(canon_mod255(static_cast<uint32_t>(n)), inv_pow2_mod255(n)) == 1u);
+        REQUIRE(mul_mod65535(canon_mod65535(static_cast<uint32_t>(n)), inv_pow2_mod65535(n)) == 1u);
+    }
+
+    // 4c. Scalar vs AVX2 bit-exact parity for FWHT & mul_mod across all power-of-two sizes
+    const bool host_has_avx2 = isa_supported(IsaLevel::Avx2);
+    for (uint32_t k = 0u; k <= 8u; ++k) {
+        const size_t n = size_t{1u} << k;
+        std::vector<uint32_t> a_s(n), a_v(n), b(n);
+        for (size_t i = 0u; i < n; ++i) {
+            // Mix canonical and non-canonical (255, 0xFFFFFFFF) inputs
+            const uint32_t val = (i % 13u == 0u) ? 255u : ((i % 17u == 0u) ? 0xFFFFFFFFu : rng.next_u32());
+            a_s[i] = val;
+            a_v[i] = val;
+            b[i] = (i % 11u == 0u) ? 255u : rng.next_u32();
+        }
+        fwht_mod255_scalar(a_s.data(), n);
+        if (host_has_avx2) {
+            fwht_mod255_avx2(a_v.data(), n);
+            REQUIRE(a_s == a_v);
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            REQUIRE(a_s[i] < 255u);
+        }
+        mul_mod255_array_scalar(a_s.data(), b.data(), n);
+        if (host_has_avx2) {
+            mul_mod255_array_avx2(a_v.data(), b.data(), n);
+            REQUIRE(a_s == a_v);
+        }
+    }
+
+    for (uint32_t k = 0u; k <= 16u; ++k) {
+        const size_t n = size_t{1u} << k;
+        std::vector<uint32_t> a_s(n), a_v(n), b(n);
+        for (size_t i = 0u; i < n; ++i) {
+            const uint32_t val = (i % 29u == 0u) ? 65535u : ((i % 31u == 0u) ? 0xFFFFFFFFu : rng.next_u32());
+            a_s[i] = val;
+            a_v[i] = val;
+            b[i] = (i % 23u == 0u) ? 65535u : rng.next_u32();
+        }
+        fwht_mod65535_scalar(a_s.data(), n);
+        if (host_has_avx2) {
+            fwht_mod65535_avx2(a_v.data(), n);
+            REQUIRE(a_s == a_v);
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            REQUIRE(a_s[i] < 65535u);
+        }
+        mul_mod65535_array_scalar(a_s.data(), b.data(), n);
+        if (host_has_avx2) {
+            mul_mod65535_array_avx2(a_v.data(), b.data(), n);
+            REQUIRE(a_s == a_v);
+        }
+    }
+
+    // Worst-case FWHT overflow stress: all-254 (size 256) and all-65534 (size 65536),
+    // where unreduced sums would exceed INT32_MAX (65534 * 65536 = 4,294,836,224).
+    // Exact mathematical FWHT of constant vector [c, c, ..., c] is [N*c mod M, 0, 0, ..., 0].
+    {
+        std::vector<uint32_t> c8_s(256u, 254u), c8_v(256u, 254u);
+        fwht_mod255_scalar(c8_s.data(), 256u);
+        REQUIRE(c8_s[0] == 254u);  // 256 * 254 == 1 * 254 (mod 255)
+        for (size_t i = 1u; i < 256u; ++i) REQUIRE(c8_s[i] == 0u);
+        if (host_has_avx2) {
+            fwht_mod255_avx2(c8_v.data(), 256u);
+            REQUIRE(c8_s == c8_v);
+        }
+
+        std::vector<uint32_t> c16_s(65536u, 65534u), c16_v(65536u, 65534u);
+        fwht_mod65535_scalar(c16_s.data(), 65536u);
+        REQUIRE(c16_s[0] == 65534u);  // 65536 * 65534 == 1 * 65534 (mod 65535)
+        for (size_t i = 1u; i < 65536u; ++i) REQUIRE(c16_s[i] == 0u);
+        if (host_has_avx2) {
+            fwht_mod65535_avx2(c16_v.data(), 65536u);
+            REQUIRE(c16_s == c16_v);
+        }
+    }
+
+    // 4d. Exact GF(2^8) locator L(x_m) & L'(x_l) vs brute-force product
+    //     across Scalar & AVX2, all domain sizes 1..256, and zero/overlapping/disjoint shifts.
+    const std::array<IsaLevel, 2> test_isas = {IsaLevel::Scalar, IsaLevel::Avx2};
+    for (IsaLevel isa : test_isas) {
+        if (!isa_supported(isa)) {
+            continue;
+        }
+        ScopedIsaOverride guard(isa);
+        REQUIRE(guard.applied());
+        REQUIRE(active_isa() == isa);
+
+        for (uint32_t k = 0u; k <= 8u; ++k) {
+            const size_t n = size_t{1u} << k;
+            std::vector<uint8_t> shifts = {0u};
+            if (n < 256u) {
+                shifts.push_back(omega8(static_cast<uint8_t>(n)));            // disjoint coset
+                shifts.push_back(omega8(static_cast<uint8_t>(255u)));         // high disjoint coset
+            }
+            if (n >= 2u) {
+                shifts.push_back(omega8(static_cast<uint8_t>(n / 2u)));       // overlapping coset
+            }
+
+            for (uint8_t eval_shift : shifts) {
+                std::vector<uint32_t> ker_hat(n);
+                build_locator_fwht_kernel_gf8(n, eval_shift, ker_hat.data());
+
+                for (int pat = 0; pat < 5; ++pat) {
+                    std::vector<uint8_t> mask(n, 0u);
+                    if (pat == 0) {
+                        // empty root set: L(x) = 1
+                    } else if (pat == 1) {
+                        mask[0] = 1u;  // single root at omega_0 = 0
+                    } else if (pat == 2) {
+                        mask[n - 1u] = 1u;  // single root at last slot
+                    } else if (pat == 3) {
+                        for (size_t i = 0u; i < n; ++i) mask[i] = 1u;  // all roots
+                    } else {
+                        for (size_t i = 0u; i < n; ++i) mask[i] = static_cast<uint8_t>(rng.next_u32() & 1u);
+                    }
+
+                    std::vector<uint8_t> out_direct(n), out_pre(n);
+                    std::vector<uint32_t> scr2(2u * n), scr1(n);
+                    eval_locator_gf8_fwht(mask.data(), n, eval_shift, out_direct.data(), scr2.data());
+                    eval_locator_gf8_fwht_precomputed(mask.data(), n, ker_hat.data(), out_pre.data(), scr1.data());
+                    REQUIRE(out_direct == out_pre);
+
+                    // Brute-force product verification of every single evaluation point!
+                    for (size_t m = 0u; m < n; ++m) {
+                        const uint8_t xm = static_cast<uint8_t>(eval_shift ^ omega8(static_cast<uint8_t>(m)));
+                        uint8_t expected = 1u;
+                        for (size_t e = 0u; e < n; ++e) {
+                            if (mask[e] == 0u) continue;
+                            const uint8_t diff = static_cast<uint8_t>(xm ^ omega8(static_cast<uint8_t>(e)));
+                            if (diff != 0u) {
+                                expected = gf8_mul(expected, diff);
+                            }
+                        }
+                        REQUIRE(out_direct[m] == expected);
+                    }
+                }
+            }
+        }
+
+        // 4e. Exact GF(2^16) locator L(x_m) & L'(x_l) vs brute-force product
+        //     including coset-shifted evaluation up to full 65536 domain!
+        const std::array<size_t, 8> gf16_domains = {1u, 2u, 4u, 16u, 64u, 256u, 1024u, 4096u};
+        for (size_t n : gf16_domains) {
+            std::vector<uint16_t> shifts = {0u};
+            if (n < 65536u) {
+                shifts.push_back(omega16(static_cast<uint16_t>(n)));          // disjoint coset
+                shifts.push_back(omega16(static_cast<uint16_t>(0xD5A7u)));    // arbitrary shifted coset
+            }
+            if (n >= 2u) {
+                shifts.push_back(omega16(static_cast<uint16_t>(n / 2u)));     // overlapping coset
+            }
+
+            for (uint16_t eval_shift : shifts) {
+                std::vector<uint32_t> ker_hat(n);
+                build_locator_fwht_kernel_gf16(n, eval_shift, ker_hat.data());
+
+                for (int pat = 0; pat < 3; ++pat) {
+                    std::vector<uint8_t> mask(n, 0u);
+                    std::vector<uint16_t> roots;
+                    if (pat == 0) {
+                        // empty
+                    } else if (pat == 1) {
+                        mask[0] = 1u;
+                        roots.push_back(omega16(0u));
+                        if (n > 1u) {
+                            mask[n - 1u] = 1u;
+                            roots.push_back(omega16(static_cast<uint16_t>(n - 1u)));
+                        }
+                    } else {
+                        const uint32_t stride = (n > 512u) ? 7u : 2u;
+                        for (size_t i = 0u; i < n; ++i) {
+                            if ((rng.next_u32() % stride) == 0u) {
+                                mask[i] = 1u;
+                                roots.push_back(omega16(static_cast<uint16_t>(i)));
+                            }
+                        }
+                    }
+
+                    std::vector<uint16_t> out_direct(n), out_pre(n);
+                    std::vector<uint32_t> scr2(2u * n), scr1(n);
+                    eval_locator_gf16_fwht(mask.data(), n, eval_shift, out_direct.data(), scr2.data());
+                    eval_locator_gf16_fwht_precomputed(mask.data(), n, ker_hat.data(), out_pre.data(), scr1.data());
+                    REQUIRE(out_direct == out_pre);
+
+                    // Brute-force verify all points for n <= 512, and 256 deterministic points for n > 512.
+                    const size_t step = (n <= 512u) ? 1u : (n / 256u);
+                    for (size_t m = 0u; m < n; m += step) {
+                        const uint16_t xm = static_cast<uint16_t>(eval_shift ^ omega16(static_cast<uint16_t>(m)));
+                        uint16_t expected = 1u;
+                        for (uint16_t r : roots) {
+                            const uint16_t diff = static_cast<uint16_t>(xm ^ r);
+                            if (diff != 0u) {
+                                expected = gf16_mul_log(expected, diff);
+                            }
+                        }
+                        REQUIRE(out_direct[m] == expected);
+                    }
+                }
+            }
+        }
+
+        // Full 65,536-point GF(2^16) FWHT locator sanity + sampled brute-force verification
+        {
+            constexpr size_t kN = 65536u;
+            std::vector<uint8_t> mask(kN, 0u);
+            std::vector<uint16_t> roots;
+            for (size_t i = 0u; i < kN; i += 257u) {
+                mask[i] = 1u;
+            }
+            mask[0] = 1u;
+            mask[65535] = 1u;
+            for (size_t i = 0u; i < kN; ++i) {
+                if (mask[i] != 0u) {
+                    roots.push_back(omega16(static_cast<uint16_t>(i)));
+                }
+            }
+
+            std::vector<uint16_t> out(kN);
+            std::vector<uint32_t> scr(2u * kN);
+            const uint16_t shift = omega16(12345u);
+            eval_locator_gf16_fwht(mask.data(), kN, shift, out.data(), scr.data());
+
+            for (size_t probe = 0u; probe < 128u; ++probe) {
+                const size_t m = (probe == 0u) ? 0u : ((probe == 1u) ? 65535u : ((probe * 509u) & 65535u));
+                const uint16_t xm = static_cast<uint16_t>(shift ^ omega16(static_cast<uint16_t>(m)));
+                uint16_t expected = 1u;
+                for (uint16_t r : roots) {
+                    const uint16_t diff = static_cast<uint16_t>(xm ^ r);
+                    if (diff != 0u) {
+                        expected = gf16_mul_log(expected, diff);
+                    }
+                }
+                REQUIRE(out[m] == expected);
+            }
+        }
+    }
+
+    std::printf("[PASS] End-around-carry FWHT mod 255 & mod 65535 (Scalar vs AVX2 vs brute-force L/L' + shifts)\n");
+}
+
+// ============================================================================
+// Test 5: CPUID Dispatch Override, Aligned Workspace Arena, and ThreadPool
+// ============================================================================
+void test_dispatch_workspace_and_thread_pool() {
+    using namespace cheetah;
+
+    // --- CPUID dispatch override ---
+    clear_forced_isa();
+    REQUIRE(!has_forced_isa());
+    const IsaLevel host_isa = supported_isa();
+    REQUIRE(active_isa() == host_isa);
+    REQUIRE(isa_supported(IsaLevel::Scalar));
+
+    REQUIRE(set_forced_isa(IsaLevel::Scalar));
+    REQUIRE(has_forced_isa());
+    REQUIRE(active_isa() == IsaLevel::Scalar);
+
+    if (isa_supported(IsaLevel::Avx2)) {
+        REQUIRE(set_forced_isa(IsaLevel::Avx2));
+        REQUIRE(active_isa() == IsaLevel::Avx2);
+    }
+    if (isa_supported(IsaLevel::Avx2Gfni)) {
+        REQUIRE(set_forced_isa(IsaLevel::Avx2Gfni));
+        REQUIRE(active_isa() == IsaLevel::Avx2Gfni);
+    }
+
+    {
+        ScopedIsaOverride s1(IsaLevel::Scalar);
+        REQUIRE(active_isa() == IsaLevel::Scalar);
+        if (isa_supported(IsaLevel::Avx2)) {
+            ScopedIsaOverride s2(IsaLevel::Avx2);
+            REQUIRE(active_isa() == IsaLevel::Avx2);
+        }
+        REQUIRE(active_isa() == IsaLevel::Scalar);
+    }
+    clear_forced_isa();
+    REQUIRE(!has_forced_isa());
+    REQUIRE(active_isa() == host_isa);
+
+    // --- Workspace 64B alignment, Scope rewind, zero hot-loop heap allocations ---
+    Workspace ws;
+    REQUIRE(ws.empty());
+    REQUIRE(ws.reserve(16384u));
+    REQUIRE(ws.heap_allocations() == 1u);
+    REQUIRE(is_aligned(ws.data(), 64u));
+
+    const uint64_t allocs_after_reserve = ws.heap_allocations();
+    for (int iter = 0; iter < 1000; ++iter) {
+        Workspace::Scope scope(ws);
+        uint8_t* a = ws.alloc_zeroed(137u, 64u);
+        uint32_t* b = ws.alloc<uint32_t>(512u, 64u);
+        auto sp = ws.alloc_span<uint16_t>(257u, 32u);
+        REQUIRE(a != nullptr && is_aligned(a, 64u));
+        REQUIRE(b != nullptr && is_aligned(b, 64u));
+        REQUIRE(sp.data() != nullptr && sp.size() == 257u && is_aligned(sp.data(), 32u));
+        // Reserve while live allocations exist must fail safely without dangling pointers.
+        REQUIRE(!ws.reserve(ws.capacity() * 2u));
+        // Zero check
+        REQUIRE(a[0] == 0u && a[136] == 0u);
+        a[0] = 0xAAu;
+    }
+    REQUIRE(ws.used() == 0u);
+    REQUIRE(ws.heap_allocations() == allocs_after_reserve);
+    REQUIRE(ws.high_water_mark() > 0u);
+    // Growing when used == 0 succeeds cleanly.
+    REQUIRE(ws.reserve(65536u));
+    REQUIRE(ws.heap_allocations() == allocs_after_reserve + 1u);
+
+    // External non-owning workspace
+    alignas(64) std::array<uint8_t, 4096> stack_buf{};
+    Workspace ext = Workspace::from_external(stack_buf.data() + 7u, stack_buf.size() - 7u);
+    REQUIRE(ext.is_external());
+    REQUIRE(is_aligned(ext.data(), 64u));
+    REQUIRE(ext.alloc_bytes(1024u, 64u) != nullptr);
+    REQUIRE(!ext.reserve(8192u));
+
+    // --- ThreadPool scaling (including 64 threads & PhysicalFirst pinning) ---
+    const std::array<uint32_t, 4> thread_counts = {1u, 4u, 16u, 64u};
+    for (uint32_t nt : thread_counts) {
+        const AffinityPolicy pol = (nt == 64u) ? AffinityPolicy::PhysicalFirst : AffinityPolicy::None;
+        ThreadPool pool(nt, pol);
+        REQUIRE(pool.num_threads() == nt);
+
+        constexpr size_t kItems = 10000u;
+        std::vector<uint64_t> out(kItems, 0u);
+        std::vector<std::atomic<uint32_t>> worker_hits(nt);
+        for (uint32_t w = 0u; w < nt; ++w) {
+            worker_hits[w].store(0u, std::memory_order_relaxed);
+        }
+
+        const ParallelForFn pfor = pool.parallel_for_fn();
+        REQUIRE(pfor.num_threads == nt);
+        pfor.run(kItems, [&](uint32_t wid, size_t b, size_t e) noexcept {
+            REQUIRE(wid < nt);
+            worker_hits[wid].fetch_add(1u, std::memory_order_relaxed);
+            for (size_t i = b; i < e; ++i) {
+                out[i] = static_cast<uint64_t>(i) * 3ull + 7ull;
+            }
+        });
+
+        for (size_t i = 0u; i < kItems; ++i) {
+            REQUIRE(out[i] == static_cast<uint64_t>(i) * 3ull + 7ull);
+        }
+        uint32_t total_hits = 0u;
+        for (uint32_t w = 0u; w < nt; ++w) {
+            total_hits += worker_hits[w].load(std::memory_order_relaxed);
+        }
+        REQUIRE(total_hits == nt);
+
+        // Stress rapid back-to-back dispatches (Dekker wake/join verification)
+        if (nt == 16u) {
+            std::atomic<uint64_t> sum{0u};
+            for (uint32_t iter = 0u; iter < 500u; ++iter) {
+                pfor.run(size_t{64u}, [&](size_t b, size_t e) noexcept {
+                    uint64_t local = 0u;
+                    for (size_t i = b; i < e; ++i) {
+                        local += static_cast<uint64_t>(i + 1u);
+                    }
+                    sum.fetch_add(local, std::memory_order_relaxed);
+                });
+            }
+            REQUIRE(sum.load(std::memory_order_relaxed) == 500ull * (64ull * 65ull / 2ull));
+        }
+    }
+
+    std::printf("[PASS] CPUID dispatch override (host=%s), Workspace arena (0 hot allocs), ThreadPool (1..64T)\n",
+                isa_level_name(host_isa));
+}
+
+}  // namespace
+
+int main() {
+    test_cantor_basis_and_vanishing_polys();
+    test_subfield_collapse_identities();
+    test_field_axioms_and_tables();
+    test_fwht_and_locators();
+    test_dispatch_workspace_and_thread_pool();
+    std::printf("ALL TESTS PASSED (%llu assertions verified).\n",
+                static_cast<unsigned long long>(g_checks));
+    return 0;
+}

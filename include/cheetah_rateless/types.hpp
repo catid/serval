@@ -1,0 +1,317 @@
+#pragma once
+
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <type_traits>
+#include <utility>
+
+namespace cheetah {
+
+// ============================================================================
+// Alignment, Cache & Domain Constants
+// ============================================================================
+
+inline constexpr size_t kCacheLineBytes = 64u;
+inline constexpr size_t kSimdAlignment = 32u;
+inline constexpr size_t kWorkspaceAlignment = 64u;
+inline constexpr uint32_t kMaxTowerDim = 24u;
+inline constexpr uint32_t kMaxDomainSize = uint32_t{1u} << kMaxTowerDim;  // 16,777,216
+
+// ============================================================================
+// Runtime SIMD ISA Tier
+// ============================================================================
+
+enum class IsaLevel : uint8_t {
+    Scalar = 0,
+    Avx2 = 1,
+    Avx2Gfni = 2,
+};
+
+[[nodiscard]] constexpr const char* isa_level_name(IsaLevel isa) noexcept {
+    switch (isa) {
+        case IsaLevel::Scalar:   return "Scalar";
+        case IsaLevel::Avx2:     return "Avx2";
+        case IsaLevel::Avx2Gfni: return "Avx2Gfni";
+    }
+    return "Unknown";
+}
+
+// ============================================================================
+// Artin-Schreier Field Escalation Tier
+//   Tier8  : GF(2^8)  (domain up to 2^8  = 256,        1 byte plane)
+//   Tier16 : GF(2^16) (domain up to 2^16 = 65,536,     2 byte planes)
+//   Tier32 : GF(2^32) (domain up to 2^24 = 16,777,216, 4 byte planes)
+// ============================================================================
+
+enum class Tier : uint8_t {
+    Tier8 = 1,
+    Tier16 = 2,
+    Tier32 = 3,
+};
+
+[[nodiscard]] constexpr uint32_t tier_bits(Tier tier) noexcept {
+    switch (tier) {
+        case Tier::Tier8:  return 8u;
+        case Tier::Tier16: return 16u;
+        case Tier::Tier32: return 32u;
+    }
+    return 0u;
+}
+
+[[nodiscard]] constexpr uint32_t tier_planes(Tier tier) noexcept {
+    switch (tier) {
+        case Tier::Tier8:  return 1u;
+        case Tier::Tier16: return 2u;
+        case Tier::Tier32: return 4u;
+    }
+    return 0u;
+}
+
+[[nodiscard]] constexpr uint32_t tier_max_dim(Tier tier) noexcept {
+    switch (tier) {
+        case Tier::Tier8:  return 8u;
+        case Tier::Tier16: return 16u;
+        case Tier::Tier32: return 24u;
+    }
+    return 0u;
+}
+
+[[nodiscard]] constexpr uint32_t tier_max_domain(Tier tier) noexcept {
+    switch (tier) {
+        case Tier::Tier8:  return uint32_t{1u} << 8u;
+        case Tier::Tier16: return uint32_t{1u} << 16u;
+        case Tier::Tier32: return uint32_t{1u} << 24u;
+    }
+    return 0u;
+}
+
+[[nodiscard]] constexpr Tier tier_for_coord(uint32_t coord) noexcept {
+    if (coord < (uint32_t{1u} << 8u)) {
+        return Tier::Tier8;
+    }
+    if (coord < (uint32_t{1u} << 16u)) {
+        return Tier::Tier16;
+    }
+    return Tier::Tier32;
+}
+
+[[nodiscard]] constexpr const char* tier_name(Tier tier) noexcept {
+    switch (tier) {
+        case Tier::Tier8:  return "Tier8(GF256)";
+        case Tier::Tier16: return "Tier16(GF65536)";
+        case Tier::Tier32: return "Tier32(GF2^32)";
+    }
+    return "Unknown";
+}
+
+// ============================================================================
+// Error / Status Codes (Zero-Exception Core Library)
+// ============================================================================
+
+enum class Status : int32_t {
+    Ok = 0,
+    NeedMorePackets = 1,
+    InvalidArgument = -1,
+    InvalidSize = -2,
+    BadAlignment = -3,
+    WorkspaceTooSmall = -4,
+    OutOfMemory = -5,
+    CapacityExceeded = -6,
+    DuplicatePacket = -7,
+    Unsupported = -8,
+    InternalError = -9,
+};
+
+[[nodiscard]] constexpr bool is_ok(Status s) noexcept {
+    return s == Status::Ok;
+}
+
+[[nodiscard]] constexpr const char* status_string(Status s) noexcept {
+    switch (s) {
+        case Status::Ok:                return "Ok";
+        case Status::NeedMorePackets:   return "NeedMorePackets";
+        case Status::InvalidArgument:   return "InvalidArgument";
+        case Status::InvalidSize:       return "InvalidSize";
+        case Status::BadAlignment:      return "BadAlignment";
+        case Status::WorkspaceTooSmall: return "WorkspaceTooSmall";
+        case Status::OutOfMemory:       return "OutOfMemory";
+        case Status::CapacityExceeded:  return "CapacityExceeded";
+        case Status::DuplicatePacket:   return "DuplicatePacket";
+        case Status::Unsupported:       return "Unsupported";
+        case Status::InternalError:     return "InternalError";
+    }
+    return "UnknownStatus";
+}
+
+// ============================================================================
+// Span / Slice Aliases & Bit/Alignment Helpers
+// ============================================================================
+
+template <typename T>
+using Span = std::span<T>;
+
+template <typename T>
+using Slice = std::span<T>;
+
+using ByteSpan = Span<uint8_t>;
+using ConstByteSpan = Span<const uint8_t>;
+using ByteSlice = Slice<uint8_t>;
+using ConstByteSlice = Slice<const uint8_t>;
+
+template <typename T>
+[[nodiscard]] constexpr Slice<T> make_slice(T* ptr, size_t count) noexcept {
+    return Slice<T>{ptr, count};
+}
+
+template <typename T>
+[[nodiscard]] constexpr Slice<T> subslice(Slice<T> s, size_t offset, size_t count) noexcept {
+    if (offset >= s.size()) {
+        return Slice<T>{};
+    }
+    const size_t avail = s.size() - offset;
+    return s.subspan(offset, count < avail ? count : avail);
+}
+
+[[nodiscard]] constexpr size_t align_up(size_t value, size_t alignment) noexcept {
+    return (alignment <= 1u) ? value : ((value + (alignment - 1u)) & ~(alignment - 1u));
+}
+
+[[nodiscard]] inline bool is_aligned(const void* ptr, size_t alignment) noexcept {
+    if (alignment <= 1u) {
+        return true;
+    }
+    return (reinterpret_cast<uintptr_t>(ptr) & (alignment - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr bool is_pow2(uint32_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr uint32_t next_pow2(uint32_t v) noexcept {
+    if (v <= 1u) {
+        return 1u;
+    }
+    return uint32_t{1u} << (32u - static_cast<uint32_t>(std::countl_zero(v - 1u)));
+}
+
+[[nodiscard]] constexpr uint32_t floor_log2(uint32_t v) noexcept {
+    return (v <= 1u) ? 0u : (31u - static_cast<uint32_t>(std::countl_zero(v)));
+}
+
+[[nodiscard]] constexpr uint32_t ceil_log2(uint32_t v) noexcept {
+    return (v <= 1u) ? 0u : (32u - static_cast<uint32_t>(std::countl_zero(v - 1u)));
+}
+
+// ============================================================================
+// Zero-Shuffle Quarter-Plane Layout Helpers
+//   A packet of S bytes is partitioned into 4 contiguous byte planes of length
+//   L = (S + 3) / 4 bytes (padded with trailing zero bytes in the final lanes),
+//   each aligned to kSimdAlignment (32 bytes) for AVX2 / GFNI streaming.
+// ============================================================================
+
+[[nodiscard]] constexpr size_t quarter_plane_bytes(size_t packet_bytes) noexcept {
+    return (packet_bytes + 3u) >> 2u;
+}
+
+[[nodiscard]] constexpr size_t quarter_plane_stride(size_t packet_bytes) noexcept {
+    return align_up(quarter_plane_bytes(packet_bytes), kSimdAlignment);
+}
+
+struct QuarterPlaneView {
+    uint8_t* plane[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t plane_bytes = 0u;
+    size_t stride_bytes = 0u;
+};
+
+struct ConstQuarterPlaneView {
+    const uint8_t* plane[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t plane_bytes = 0u;
+    size_t stride_bytes = 0u;
+};
+
+// ============================================================================
+// Zero-Allocation, Zero-RTTI, Zero-Exception Parallel-For Callback
+// ============================================================================
+
+using ParallelRangeFn = void (*)(void* task_ctx, uint32_t worker_id, size_t begin, size_t end) noexcept;
+
+struct ParallelForFn {
+    using DispatchFn = void (*)(void* user_ctx,
+                                size_t begin,
+                                size_t end,
+                                ParallelRangeFn task,
+                                void* task_ctx) noexcept;
+
+    DispatchFn dispatch = nullptr;
+    void* user_ctx = nullptr;
+    uint32_t num_threads = 1u;
+
+    constexpr ParallelForFn() noexcept = default;
+    constexpr ParallelForFn(DispatchFn fn, void* ctx, uint32_t threads = 1u) noexcept
+        : dispatch(fn), user_ctx(ctx), num_threads(threads == 0u ? 1u : threads) {}
+
+    [[nodiscard]] constexpr bool enabled() const noexcept {
+        return dispatch != nullptr && num_threads > 1u;
+    }
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept {
+        return dispatch != nullptr;
+    }
+
+    // Invokes `fn(begin, end)` or `fn(worker_id, begin, end)` over subranges
+    // partitioning [begin, end). Runs inline if unbound or trivial.
+    template <typename Fn>
+    void run(size_t begin, size_t end, Fn&& fn) const noexcept {
+        if (begin >= end) {
+            return;
+        }
+        constexpr bool kTakesWorkerId = std::is_invocable_v<Fn&, uint32_t, size_t, size_t>;
+        static_assert(kTakesWorkerId || std::is_invocable_v<Fn&, size_t, size_t>,
+                      "ParallelForFn callback must accept (size_t, size_t) or (uint32_t, size_t, size_t)");
+
+        if (!dispatch || num_threads <= 1u || (end - begin) <= 1u) {
+            if constexpr (kTakesWorkerId) {
+                fn(uint32_t{0u}, begin, end);
+            } else {
+                fn(begin, end);
+            }
+            return;
+        }
+
+        using FnType = std::remove_reference_t<Fn>;
+        auto trampoline = [](void* raw, uint32_t worker_id, size_t b, size_t e) noexcept {
+            if constexpr (kTakesWorkerId) {
+                (*static_cast<FnType*>(raw))(worker_id, b, e);
+            } else {
+                (void)worker_id;
+                (*static_cast<FnType*>(raw))(b, e);
+            }
+        };
+        dispatch(user_ctx, begin, end, trampoline,
+                 const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
+    }
+
+    template <typename Fn>
+    void run(size_t count, Fn&& fn) const noexcept {
+        run(size_t{0u}, count, std::forward<Fn>(fn));
+    }
+
+    template <typename Fn>
+    void operator()(size_t begin, size_t end, Fn&& fn) const noexcept {
+        run(begin, end, std::forward<Fn>(fn));
+    }
+
+    template <typename Fn>
+    void operator()(size_t count, Fn&& fn) const noexcept {
+        run(size_t{0u}, count, std::forward<Fn>(fn));
+    }
+};
+
+}  // namespace cheetah
+
+namespace cheetah_rateless = cheetah;
