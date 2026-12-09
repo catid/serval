@@ -21,6 +21,19 @@ namespace cheetah {
 [[nodiscard]] void* aligned_alloc_bytes(size_t bytes, size_t alignment = kWorkspaceAlignment) noexcept;
 void aligned_free_bytes(void* ptr) noexcept;
 
+namespace detail {
+
+// Test-only allocator instrumentation (defaults: none). Install/remove only while no other
+// thread is allocating. `fail(bytes, alignment)` returning true forces that underlying aligned
+// allocation attempt to fail; `advise(ptr, len)` observes every Linux MADV_HUGEPAGE request.
+struct AlignedAllocTestHooks {
+    bool (*fail)(size_t bytes, size_t alignment) noexcept = nullptr;
+    void (*advise)(void* ptr, size_t len) noexcept = nullptr;
+};
+void set_aligned_alloc_test_hooks(const AlignedAllocTestHooks& hooks) noexcept;
+
+}  // namespace detail
+
 // ============================================================================
 // Reusable 64-Byte Aligned Bump-Arena Workspace
 //   - Zero heap allocations during hot encode/decode when pre-reserved.
@@ -150,12 +163,11 @@ public:
     // Allocate `count` uninitialized elements of trivially default-constructible type T
     // (zero runtime writes/zero-fill; explicitly starts T[count] object lifetimes via
     // default-initializing placement new). Caller must initialize elements before reading.
+    // Constrained (not static_assert) so `requires` expressions can detect rejected types.
     template <typename T>
+        requires(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T>)
     [[nodiscard]] T* alloc_uninit(size_t count,
                                   size_t alignment = (alignof(T) > kWorkspaceAlignment ? alignof(T) : kWorkspaceAlignment)) noexcept {
-        static_assert(std::is_trivially_default_constructible_v<T> &&
-                          std::is_trivially_destructible_v<T>,
-                      "Workspace::alloc_uninit<T> requires trivially default-constructible, trivially destructible T");
         if (count == 0u || (alignment != 0u && (alignment & (alignment - 1u)) != 0u)) {
             return nullptr;
         }

@@ -168,6 +168,9 @@ struct SubproductTree {
 // Conservative upper bound on Workspace bytes needed for `eval_multipoint_with_tree_gf*`
 // or one-shot `eval_multipoint_gf*` with arbitrary `poly_len` (including long-polynomial
 // remainder scratch and optional tree construction).
+// Precondition: the tree is a balanced midpoint tree produced by `build_subproduct_tree_*`
+// (custom skewed shapes may need more scratch). Returns only the tree-build bound when the
+// dimensions guarantee direct evaluation (num_roots <= 16 or poly_len <= 16).
 [[nodiscard]] size_t multipoint_eval_workspace_bytes(Tier tier,
                                                      uint32_t num_roots,
                                                      size_t poly_len) noexcept;
@@ -201,10 +204,12 @@ bool build_subproduct_tree_coords_gf32(const uint32_t* coords,
                                        SubproductTree<uint32_t>& out_tree,
                                        Workspace& ws) noexcept;
 
-// O(k log^2 k) multipoint evaluation of `poly[0..poly_len-1]` at all `tree.num_roots` points.
+// O(k log^2 k) multipoint evaluation of `poly[0..poly_len-1]` at all `tree.num_roots` points
+// (for effective poly_len = O(k); longer inputs add an O(L log n)-per-block-pair remainder whose
+// above-FFT-limit products visit O((L / fft_limit)^2) block pairs).
 // `out_vals` may alias or overlap `poly` (any offset). It must not overlap the tree's backing
-// arrays (`roots`, `poly_pool`, node metadata) except that the small (n <= 16 or poly_len <= 16)
-// and GF8/GF16 full-field fastpaths also tolerate exact or shifted overlap with `tree.roots`.
+// `poly_pool` / node metadata. Exact aliasing or shifted overlap with `tree.roots` is supported on
+// every path (the general path stages outputs in `ws` when shifted overlap is detected).
 // Coefficients at indices >= |GF(2^b)| are ignored (they multiply s_b(x) == 0 on GF(2^b)).
 bool eval_multipoint_with_tree_gf8(const uint8_t* poly,
                                    size_t poly_len,
@@ -351,6 +356,30 @@ struct SparsePayloadTree {
     size_t* leaf_mat_offset = nullptr;
     T* leaf_mat_pool = nullptr;
     bool has_multi_leaf = false;
+    // Builder-recorded pool element counts (bounds every cached offset dereference).
+    size_t freq_pool_elems = 0u;
+    size_t leaf_mat_pool_elems = 0u;
+
+    // Bounds-checked cached frequency vector [off, off + S) (nullptr if outside freq_pool).
+    [[nodiscard]] const T* checked_freq(size_t off, uint32_t S) const noexcept {
+        if (freq_pool == nullptr || off > freq_pool_elems ||
+            static_cast<size_t>(S) > freq_pool_elems - off) {
+            return nullptr;
+        }
+        return freq_pool + off;
+    }
+    // Bounds-checked (count - 1) x count leaf matrix for node `u` (nullptr if outside leaf_mat_pool).
+    [[nodiscard]] const T* checked_leaf_mat(uint32_t u, uint32_t count) const noexcept {
+        if (leaf_mat_pool == nullptr || leaf_mat_offset == nullptr || count < 2u) {
+            return nullptr;
+        }
+        const size_t need = static_cast<size_t>(count) * static_cast<size_t>(count - 1u);
+        const size_t off = leaf_mat_offset[u];
+        if (off > leaf_mat_pool_elems || need > leaf_mat_pool_elems - off) {
+            return nullptr;
+        }
+        return leaf_mat_pool + off;
+    }
 
     [[nodiscard]] bool valid() const noexcept {
         if (!scalar_tree.valid()) {
@@ -433,8 +462,9 @@ bool build_sparse_payload_tree_from_tree_gf32(const SubproductTree<uint32_t>& sc
 //     `plane * plane_stride + byte_end` (including GF8 raw pointers and `k_s == 1` calls)
 //     must be valid and representable.
 //   - The destination `[byte_begin, byte_end)` byte ranges of `out_N_p0` / `out_N_slab`
-//     MUST be strictly disjoint from all `weighted_rows` input `[byte_begin, byte_end)`
-//     byte ranges (matching `KernelTable::matmul_gf*`).
+//     MUST be pairwise disjoint across all output rows AND planes, and strictly disjoint
+//     from all `weighted_rows` input `[byte_begin, byte_end)` byte ranges (matching
+//     `KernelTable::matmul_gf*`).
 //   - `tree`'s backing Workspace storage must remain live and immutable across all
 //     concurrent slab calls.
 // `kt` may be `&kernels::get_kernels()` (full SIMD) or `nullptr` (scalar fallback).
@@ -524,13 +554,18 @@ bool build_sparse_eval_scales_gf32(const SparsePayloadTree<uint32_t>& tree,
 // evaluations P(omega_0..T-1) when `input_is_evals == true`) at all k_s points
 // in `tree`, writing each result to `out_rows[i]` on [byte_begin, byte_end).
 // Caller preconditions:
-//   - `scales` MUST have been built from the exact same `tree` instance (verified at entry).
+//   - `scales` MUST have been built from the exact same `tree` backing (entry verifies the
+//     scalar `roots` / `poly_pool` addresses). Scales bind to one uninterrupted, immutable
+//     lifetime of that backing storage and EXPIRE when its Workspace is rewound, reused, or
+//     mutated: a stale `scales` paired with a different tree rebuilt at identical addresses
+//     cannot be detected and is a caller precondition violation.
 //   - `byte_end` must not exceed the logical per-plane payload length of every input/output
 //     row; all accessed external extents `row * stride + byte_end` and strided
 //     `plane * plane_stride + byte_end` (including GF8 raw pointers and `T_domain == 1`
 //     single-row calls where `in_row_stride` is not traversed) must be valid and in-bounds.
 //   - The `[byte_begin, byte_end)` byte ranges of `out_rows[0..k_s-1]` MUST be pairwise
-//     disjoint and strictly disjoint from `in_poly_slab`'s `[byte_begin, byte_end)` ranges.
+//     disjoint across all rows AND planes, and strictly disjoint from `in_poly_slab`'s
+//     `[byte_begin, byte_end)` ranges.
 //   - `tree` and `scales` backing storage must remain live and immutable across all
 //     concurrent slab calls (safe for parallel slab workers with one scratch_ws per worker).
 bool eval_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,

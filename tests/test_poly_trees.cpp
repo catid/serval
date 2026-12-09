@@ -1821,12 +1821,14 @@ void test_wave2_multipoint_and_1b() {
             std::vector<uint16_t> p_s16(65537u, 0u);
             p_s16[0] = 0x1357u;
             p_s16[7] = 0x2468u;
+            p_s16[16] = 0x0F0Fu;  // trimmed length 17 > 16 -> full-field 65536-pt FFT dispatch
             p_s16[65536] = 0xBEEFu;
             std::vector<uint16_t> got_s16(kN);
             REQUIRE(eval_multipoint_with_tree_gf16(p_s16.data(), p_s16.size(), tree, got_s16.data(), ws));
             for (uint32_t i = 0u; i < kN; i += 41u) {
-                REQUIRE(got_s16[i] == eval_novel_single_gf16(p_s16.data(), 8u, roots[i]));
+                REQUIRE(got_s16[i] == eval_novel_single_gf16(p_s16.data(), 17u, roots[i]));
             }
+            REQUIRE(got_s16[kN - 1u] == eval_novel_single_gf16(p_s16.data(), 17u, roots[kN - 1u]));
             // Same cardinality cap on small n = 64 tree with tight workspace (no huge remainder alloc!)
             Workspace small_ws(subproduct_tree_workspace_bytes(Tier::Tier16, 64u));
             SubproductTree<uint16_t> t64{};
@@ -2084,6 +2086,34 @@ void test_wave2_multipoint_and_1b() {
                 REQUIRE(eval_multipoint_gf16(p16.data(), p16.size(), buf.data(), kN16, buf.data() + 3u, ov_ws));
                 for (uint32_t i = 0u; i < kN16; i += 67u) {
                     REQUIRE(buf[3u + i] == eval_novel_single_gf16(p16.data(), p16.size(), r16[i]));
+                }
+            }
+            // GF16 shifted out = roots + 1 overlap when the 128 KiB full-field FFT allocation fails
+            // (120 KiB eval scratch): both the adjoint path (roots in V_12) and the coset-exhausted
+            // Bostan-LS path (all 16 V_12-cosets occupied) must stage outputs and stay exact.
+            for (int variant = 0; variant < 2; ++variant) {
+                constexpr uint32_t kN4 = 4096u;
+                std::vector<uint16_t> rbuf(kN4 + 1u, 0u);
+                for (uint32_t i = 0u; i < kN4; ++i) {
+                    const uint32_t idx = (variant == 0) ? i : (((i & 15u) << 12u) | (i >> 4u));
+                    rbuf[i] = omega16(static_cast<uint16_t>(idx));
+                }
+                std::vector<uint16_t> p40(40u);
+                for (uint16_t& v : p40) v = static_cast<uint16_t>(rng.next_u32());
+                p40[39] = 0x2B2Bu;
+                std::vector<uint16_t> ref4(kN4);
+                for (uint32_t i = 0u; i < kN4; ++i) {
+                    ref4[i] = eval_novel_single_gf16(p40.data(), p40.size(), rbuf[i]);
+                }
+                Workspace tws(subproduct_tree_workspace_bytes(Tier::Tier16, kN4));
+                SubproductTree<uint16_t> t4{};
+                REQUIRE(build_subproduct_tree_gf16(rbuf.data(), kN4, t4, tws));
+                SubproductTree<uint16_t> t_alias = t4;
+                t_alias.roots = rbuf.data();
+                Workspace ews(120u * 1024u);
+                REQUIRE(eval_multipoint_with_tree_gf16(p40.data(), p40.size(), t_alias, rbuf.data() + 1u, ews));
+                for (uint32_t i = 0u; i < kN4; ++i) {
+                    REQUIRE(rbuf[1u + i] == ref4[i]);
                 }
             }
         }
@@ -2367,6 +2397,8 @@ void test_transposed_sparse_eval_hardening_and_parallel() {
             REQUIRE(!build_sparse_eval_scales_gf32(t32, 64u, sc_fail, third_ws));
             REQUIRE(!sc_fail.valid());
             REQUIRE(third_ws.used() == mark_before);
+            // Pins the failure at the 3rd allocation: 64 (prefix) + 256 (inv_A) + 64 (s_at_x).
+            REQUIRE(third_ws.high_water_mark() == 384u);
         }
 
         // Deep recursive OOM failure in eval_sparse_payload_slab_gf32: w_buf fits, internal buf_r fails ->
@@ -2390,6 +2422,8 @@ void test_transposed_sparse_eval_hardening_and_parallel() {
             const size_t before_rec = deep_ws.used();
             REQUIRE(!eval_sparse_payload_slab_gf32(t32, sc_ok, in_s, false, out_r, 0u, 64u, deep_ws, nullptr));
             REQUIRE(deep_ws.used() == before_rec);
+            // Pins the failure inside recursion: 64 + 16384 (w_buf) + 1024 (first right plane).
+            REQUIRE(deep_ws.high_water_mark() == 17472u);
         }
 
         // Valid empty tree (k_s == 0) + valid empty scales with nullptr payload pointers -> succeeds!
@@ -2475,6 +2509,31 @@ void test_transposed_sparse_eval_hardening_and_parallel() {
             REQUIRE(!eval_sparse_payload_slab_gf8(t10, s10, in_poly.data(), 64u, false, out_ptrs.data(), 0u, 64u, scr10, nullptr));
             t10.scalar_tree.node_end[orig_lc] = orig_mid;
             t10.scalar_tree.node_begin[rc10] = orig_mid;
+            // (4) In-range midpoint disagreeing with cached leaf matrices (boundary 4 instead of 5)
+            REQUIRE(orig_mid == 5u);
+            t10.scalar_tree.node_end[orig_lc] = 4u;
+            t10.scalar_tree.node_begin[rc10] = 4u;
+            REQUIRE(!merge_sparse_payload_slab_gf8(t10, in_ptrs.data(), out_n_mem.data(), 64u, 0u, 64u, scr10, nullptr));
+            REQUIRE(!eval_sparse_payload_slab_gf8(t10, s10, in_poly.data(), 64u, false, out_ptrs.data(), 0u, 64u, scr10, nullptr));
+            t10.scalar_tree.node_end[orig_lc] = orig_mid;
+            t10.scalar_tree.node_begin[rc10] = orig_mid;
+            // (5) Corrupt cached pool offsets (leaf matrix & frequency vectors) with a correct shape
+            const size_t orig_leaf_off = t10.leaf_mat_offset[rc10];
+            t10.leaf_mat_offset[rc10] = t10.leaf_mat_pool_elems - 1u;
+            REQUIRE(!merge_sparse_payload_slab_gf8(t10, in_ptrs.data(), out_n_mem.data(), 64u, 0u, 64u, scr10, nullptr));
+            REQUIRE(!eval_sparse_payload_slab_gf8(t10, s10, in_poly.data(), 64u, false, out_ptrs.data(), 0u, 64u, scr10, nullptr));
+            t10.leaf_mat_offset[rc10] = orig_leaf_off;
+            const size_t orig_fl = t10.freq_left_offset[0];
+            t10.freq_left_offset[0] = std::numeric_limits<size_t>::max() - 3u;
+            REQUIRE(!merge_sparse_payload_slab_gf8(t10, in_ptrs.data(), out_n_mem.data(), 64u, 0u, 64u, scr10, nullptr));
+            t10.freq_left_offset[0] = orig_fl;
+            const size_t orig_fr = t10.freq_right_offset[0];
+            t10.freq_right_offset[0] = t10.freq_pool_elems - 1u;
+            REQUIRE(!eval_sparse_payload_slab_gf8(t10, s10, in_poly.data(), 64u, false, out_ptrs.data(), 0u, 64u, scr10, nullptr));
+            t10.freq_right_offset[0] = orig_fr;
+            // Restored descriptor still works end to end.
+            REQUIRE(merge_sparse_payload_slab_gf8(t10, in_ptrs.data(), out_n_mem.data(), 64u, 0u, 64u, scr10, nullptr));
+            REQUIRE(eval_sparse_payload_slab_gf8(t10, s10, in_poly.data(), 64u, false, out_ptrs.data(), 0u, 64u, scr10, nullptr));
         }
 
         // Exact-capacity 64-offset (`used() % 64 == 0..63`) external workspace sweep for BOTH merge & eval!
@@ -2544,7 +2603,7 @@ void test_transposed_sparse_eval_hardening_and_parallel() {
     // 8b. 129B exact-end slab (padded XOR branch nbytes >= 128), L2-tile-crossing (T=1024, k_s=600, 1024B),
     //     and odd-cut 4-thread parallel slab evaluation verifying scalar oracle + resident immutability!
     {
-        // (i) 129B exact-end unpadded source & output buffers (ASan detects any 1B read/write overrun!)
+        // (i) 129B exact-end unpadded source & output buffers (ASan covers the external planes; internal scratch rows are 64B-padded)
         {
             constexpr uint32_t kT = 64u, kS = 37u;
             constexpr size_t kExactBytes = 129u;
@@ -2577,11 +2636,26 @@ void test_transposed_sparse_eval_hardening_and_parallel() {
             sws.reset();
             REQUIRE(eval_sparse_payload_slab_gf16(tree, scales, in_s, false, ref_r, 0u, kExactBytes, sws, nullptr));
             REQUIRE(out0 == ref0 && out1 == ref1);
+            // Independent single-point oracle at the padded-XOR tail byte (128) and byte 0.
+            {
+                std::vector<uint16_t> pcol(kT);
+                for (size_t b : {size_t{0u}, size_t{127u}, size_t{128u}}) {
+                    for (uint32_t z = 0u; z < kT; ++z) {
+                        pcol[z] = static_cast<uint16_t>(in0[z * kExactBytes + b] |
+                                                        (static_cast<uint16_t>(in1[z * kExactBytes + b]) << 8u));
+                    }
+                    for (uint32_t i = 0u; i < kS; ++i) {
+                        const uint16_t got = static_cast<uint16_t>(out0[i * kExactBytes + b] |
+                                                                   (static_cast<uint16_t>(out1[i * kExactBytes + b]) << 8u));
+                        REQUIRE(got == eval_novel_single_gf16(pcol.data(), kT, tree.scalar_tree.roots[i]));
+                    }
+                }
+            }
         }
 
         // (ii) L2-tile-crossing case (T=1024, k_s=600, nbytes=1024 -> 600 KiB > 256 KiB L2 subset-XOR tile!)
         {
-            constexpr uint32_t kT = 1024u, kS = 600u;
+            constexpr uint32_t kT = 2048u, kS = 600u;  // un-elided 1024-row child transforms > 512 KiB tile
             constexpr size_t kW = 1024u;
             std::vector<uint32_t> coords(kS);
             for (uint32_t i = 0u; i < kS; ++i) coords[i] = 2048u + i * 17u;
@@ -2630,6 +2704,8 @@ void test_transposed_sparse_eval_hardening_and_parallel() {
 
         Workspace tree_ws(sparse_payload_tree_workspace_bytes(Tier::Tier32, kS) +
                           sparse_eval_scales_workspace_bytes(Tier::Tier32, kT, kS));
+        // Initialize the whole arena so alignment padding between resident arrays is defined.
+        std::memset(tree_ws.data(), 0, tree_ws.capacity());
         SparsePayloadTree<uint32_t> tree{};
         SparseEvalScales<uint32_t> scales{};
         REQUIRE(build_sparse_payload_tree_gf32(coords.data(), kS, tree, tree_ws));
@@ -2685,6 +2761,27 @@ void test_transposed_sparse_eval_hardening_and_parallel() {
         });
         REQUIRE(par_out == ref_out);
         REQUIRE(std::memcmp(tree_ws.data(), resident_snapshot.data(), resident_bytes) == 0);
+        // Independent single-point oracle on both sides of every worker cut.
+        {
+            std::vector<uint32_t> pcol(kT);
+            for (size_t b : {size_t{0u}, size_t{12u}, size_t{13u}, size_t{141u}, size_t{142u},
+                             size_t{270u}, size_t{271u}, size_t{399u}}) {
+                for (uint32_t z = 0u; z < kT; ++z) {
+                    uint32_t v = 0u;
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        v |= static_cast<uint32_t>(in_buf[(static_cast<size_t>(q) * kT + z) * kStride + b]) << (8u * q);
+                    }
+                    pcol[z] = v;
+                }
+                for (uint32_t i : {0u, 1u, 48u, kS - 1u}) {
+                    uint32_t got = 0u;
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        got |= static_cast<uint32_t>(par_p[q][i][b]) << (8u * q);
+                    }
+                    REQUIRE(got == eval_novel_single_gf32(pcol.data(), kT, tree.scalar_tree.roots[i]));
+                }
+            }
+        }
     }
 
     std::printf("[PASS] Transposed sparse eval hardening (in-V/OOM/overflow rejection) & 4T parallel slab eval\n");

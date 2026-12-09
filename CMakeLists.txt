@@ -18,6 +18,13 @@ option(SERVAL_BUILD_COMPETITORS "Build isolated competitor benchmark harness" OF
 option(CHEETAH_RATELESS_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_RATELESS_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 
+# Single effective test switch: BUILD_TESTING=OFF (from include(CTest)) disables ALL
+# cheetah-rateless test targets, including those created by optional fragments
+# (e.g. cmake/c_api.cmake) that read CHEETAH_RATELESS_BUILD_TESTS directly.
+if(NOT BUILD_TESTING)
+    set(CHEETAH_RATELESS_BUILD_TESTS OFF)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -85,6 +92,42 @@ set(CHEETAH_RATELESS_AVX512_FLAGS "")
 set(CHEETAH_RATELESS_AVX512_GFNI_FLAGS "")
 set(CHEETAH_RATELESS_ISA_DEFINES "")
 
+# Strict baseline x86-64 (SSE2 only) GCC/Clang flags: zero AVX/AVX2/AVX-512/GFNI/SSSE3/PCLMUL/
+# BMI/POPCNT/MOVBE/AES/VAES/SHA/ADX/RDRND/RDSEED. Shared by single-arch and macOS universal builds.
+set(_cr_x86_baseline_flags
+    -march=x86-64
+    -mtune=generic
+    -mno-sse3
+    -mno-ssse3
+    -mno-sse4.1
+    -mno-sse4.2
+    -mno-pclmul
+    -mno-vpclmulqdq
+    -mno-aes
+    -mno-vaes
+    -mno-sha
+    -mno-adx
+    -mno-rdrnd
+    -mno-rdseed
+    -mno-avx
+    -mno-avx2
+    -mno-avx512f
+    -mno-avx512vl
+    -mno-avx512bw
+    -mno-avx512dq
+    -mno-avx512cd
+    -mno-avx512vbmi
+    -mno-avx512vbmi2
+    -mno-gfni
+    -mno-bmi
+    -mno-bmi2
+    -mno-lzcnt
+    -mno-movbe
+    -mno-popcnt
+    -mno-fma
+    -mno-f16c
+)
+
 if(CHEETAH_RATELESS_ARCH_X86_64)
     list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_X86_SIMD=1)
 
@@ -114,34 +157,8 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             endif()
         endforeach()
 
-        # Baseline x86-64 (SSE2 only): zero AVX/AVX2/AVX-512/GFNI/SSSE3/PCLMUL/BMI/POPCNT/MOVBE.
-        set(CHEETAH_RATELESS_BASELINE_FLAGS
-            -march=x86-64
-            -mtune=generic
-            -mno-sse3
-            -mno-ssse3
-            -mno-sse4.1
-            -mno-sse4.2
-            -mno-pclmul
-            -mno-vpclmulqdq
-            -mno-avx
-            -mno-avx2
-            -mno-avx512f
-            -mno-avx512vl
-            -mno-avx512bw
-            -mno-avx512dq
-            -mno-avx512cd
-            -mno-avx512vbmi
-            -mno-avx512vbmi2
-            -mno-gfni
-            -mno-bmi
-            -mno-bmi2
-            -mno-lzcnt
-            -mno-movbe
-            -mno-popcnt
-            -mno-fma
-            -mno-f16c
-        )
+        # Baseline x86-64 (SSE2 only): see _cr_x86_baseline_flags above.
+        set(CHEETAH_RATELESS_BASELINE_FLAGS ${_cr_x86_baseline_flags})
 
         # Legacy 128-bit SSSE3 + PCLMUL leaf TUs (NO VEX/AVX, NO YMM/ZMM, NO GFNI).
         set(CHEETAH_RATELESS_SSSE3_FLAGS
@@ -274,10 +291,35 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
     endif()
 elseif(CHEETAH_RATELESS_ARCH_ARM64)
     list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_NEON=1)
-    if(NOT MSVC)
-        # Strict ARMv8.0-A baseline (neutralizes inherited +lse/+crypto/+sve on baseline TUs).
+    # Strict ARMv8.0-A baseline (neutralizes inherited +lse/+crypto/+sve or /arch:armv8.x).
+    if(MSVC)
+        set(CHEETAH_RATELESS_BASELINE_FLAGS /arch:armv8.0)
+    else()
         set(CHEETAH_RATELESS_BASELINE_FLAGS -march=armv8-a)
     endif()
+elseif(_cr_multi_arch AND APPLE AND NOT MSVC)
+    # macOS universal (e.g. x86_64;arm64): SIMD leaf TUs stay unregistered (portable scalar
+    # dispatch only), but every baseline TU still gets the strict baseline per slice.
+    # Per-source COMPILE_OPTIONS are not de-duplicated, so plain `-Xarch_<a> <flag>` pairs are
+    # used there; target-level options ARE de-duplicated, so they use `SHELL:` groups.
+    set(CHEETAH_RATELESS_BASELINE_FLAGS "")
+    set(CHEETAH_RATELESS_BASELINE_TARGET_FLAGS "")
+    foreach(_cr_osx_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+        string(TOLOWER "${_cr_osx_arch}" _cr_osx_arch_lc)
+        if(_cr_osx_arch_lc MATCHES "^(x86_64|x86_64h)$")
+            foreach(_cr_f IN LISTS _cr_x86_baseline_flags)
+                list(APPEND CHEETAH_RATELESS_BASELINE_FLAGS "-Xarch_${_cr_osx_arch}" "${_cr_f}")
+                list(APPEND CHEETAH_RATELESS_BASELINE_TARGET_FLAGS "SHELL:-Xarch_${_cr_osx_arch} ${_cr_f}")
+            endforeach()
+        elseif(_cr_osx_arch_lc MATCHES "^(arm64|arm64e)$")
+            list(APPEND CHEETAH_RATELESS_BASELINE_FLAGS "-Xarch_${_cr_osx_arch}" "-march=armv8-a")
+            list(APPEND CHEETAH_RATELESS_BASELINE_TARGET_FLAGS "SHELL:-Xarch_${_cr_osx_arch} -march=armv8-a")
+        endif()
+    endforeach()
+endif()
+# Target-level form of the baseline flags (for target_compile_options on tests/bench/examples).
+if(NOT (_cr_multi_arch AND APPLE AND NOT MSVC))
+    set(CHEETAH_RATELESS_BASELINE_TARGET_FLAGS ${CHEETAH_RATELESS_BASELINE_FLAGS})
 endif()
 
 # ----------------------------------------------------------------------------
@@ -404,7 +446,7 @@ function(cheetah_rateless_add_test target_name)
     target_compile_definitions(${target_name} PRIVATE ${CHEETAH_RATELESS_ISA_DEFINES})
     target_compile_options(${target_name} PRIVATE
         ${CHEETAH_RATELESS_COMMON_FLAGS}
-        ${CHEETAH_RATELESS_BASELINE_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
     )
     target_link_libraries(${target_name} PRIVATE cheetah_rateless)
     add_test(NAME ${target_name} COMMAND ${target_name})
@@ -428,7 +470,7 @@ function(cheetah_rateless_add_bench target_name)
     target_compile_definitions(${target_name} PRIVATE ${CHEETAH_RATELESS_ISA_DEFINES})
     target_compile_options(${target_name} PRIVATE
         ${CHEETAH_RATELESS_COMMON_FLAGS}
-        ${CHEETAH_RATELESS_BASELINE_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
     )
     target_link_libraries(${target_name} PRIVATE serval::serval)
 endfunction()
@@ -445,7 +487,7 @@ function(cheetah_rateless_add_example target_name)
     )
     target_compile_options(${target_name} PRIVATE
         ${CHEETAH_RATELESS_COMMON_FLAGS}
-        ${CHEETAH_RATELESS_BASELINE_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
     )
     target_link_libraries(${target_name} PRIVATE serval::serval)
 endfunction()
@@ -490,8 +532,6 @@ include(cmake/kernels.cmake OPTIONAL)
 include(cmake/poly_trees.cmake OPTIONAL)
 include(cmake/fountain.cmake OPTIONAL)
 include(cmake/stream.cmake OPTIONAL)
-include(cmake/c_api.cmake OPTIONAL)
-include(cmake/bench.cmake OPTIONAL)
 
 # Determine which optional codec modules actually registered their implementations
 # into `cheetah_rateless` (avoids registering consumers on partial source trees).
@@ -509,6 +549,12 @@ if(_cr_lib_sources)
         set(_cr_has_stream_impl ON)
     endif()
 endif()
+
+# The C ABI wraps both codecs: include it only when both implementations are registered.
+if(_cr_has_fountain_impl AND _cr_has_stream_impl)
+    include(cmake/c_api.cmake OPTIONAL)
+endif()
+include(cmake/bench.cmake OPTIONAL)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_api.cpp" AND
    _cr_has_fountain_impl AND _cr_has_stream_impl)
@@ -567,24 +613,25 @@ if(CHEETAH_RATELESS_INSTALL)
         License.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR}
     )
+    # Single header-install rule: serval_c.h only with the C ABI targets (#423), and the
+    # serval/{fountain,stream}.hpp forwarding shims only when the codec is registered.
+    set(_cr_hdr_patterns PATTERN "*.hpp")
     if(TARGET serval_c OR TARGET serval_shared)
-        install(DIRECTORY
-            include/cheetah_rateless
-            include/serval
-            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-            FILES_MATCHING
-                PATTERN "*.hpp"
-                PATTERN "*.h"
-        )
-    else()
-        install(DIRECTORY
-            include/cheetah_rateless
-            include/serval
-            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-            FILES_MATCHING
-                PATTERN "*.hpp"
-        )
+        list(APPEND _cr_hdr_patterns PATTERN "*.h")
     endif()
+    if(NOT _cr_has_fountain_impl)
+        list(APPEND _cr_hdr_patterns PATTERN "fountain.hpp" EXCLUDE)
+    endif()
+    if(NOT _cr_has_stream_impl)
+        list(APPEND _cr_hdr_patterns PATTERN "stream.hpp" EXCLUDE)
+    endif()
+    install(DIRECTORY
+        include/cheetah_rateless
+        include/serval
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+        FILES_MATCHING
+            ${_cr_hdr_patterns}
+    )
     install(EXPORT cheetah_ratelessTargets
         FILE cheetah_ratelessTargets.cmake
         NAMESPACE cheetah_rateless::

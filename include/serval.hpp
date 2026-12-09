@@ -13,10 +13,11 @@
 #include "serval/thread_pool.hpp"
 #include "serval/tower.hpp"
 
-#if __has_include("serval/fountain.hpp")
+// Gate on the underlying codec header too (the forwarding shims are always present).
+#if __has_include("cheetah_rateless/fountain.hpp") && __has_include("serval/fountain.hpp")
 # include "serval/fountain.hpp"
 #endif
 
-#if __has_include("serval/stream.hpp")
+#if __has_include("cheetah_rateless/stream.hpp") && __has_include("serval/stream.hpp")
 # include "serval/stream.hpp"
 #endif

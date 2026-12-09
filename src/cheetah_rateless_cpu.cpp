@@ -5,10 +5,17 @@
 // Compiled WITHOUT -mavx2 / -mgfni / -mssse3 / -mpclmul so calling these
 // functions can never execute an unsupported instruction on any host.
 
-#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__PCLMUL__) || \
-    defined(__POPCNT__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) ||       \
-    defined(__AVX512F__)
-# error "src/cheetah_rateless_cpu.cpp must be compiled at strict baseline ISA"
+// Strict baseline-ISA guard (x86-scoped; ARM64 baseline is enforced via -march=armv8-a / /arch:armv8.0).
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+# if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) ||       \
+     defined(__POPCNT__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(__AES__) ||   \
+     defined(__VAES__) || defined(__SHA__) || defined(__BMI__) || defined(__BMI2__) ||              \
+     defined(__LZCNT__) || defined(__MOVBE__) || defined(__ADX__) || defined(__RDRND__) ||          \
+     defined(__RDSEED__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||            \
+     defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__) || defined(__AVX512VL__) ||     \
+     defined(__AVX512BW__) || defined(__AVX512DQ__)
+#  error "src/cheetah_rateless_cpu.cpp must be compiled at strict baseline ISA"
+# endif
 #endif
 
 #include "cheetah_rateless/dispatch.hpp"

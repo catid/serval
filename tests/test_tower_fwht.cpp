@@ -24,10 +24,14 @@ static_assert(std::is_same_v<serval::Tier, cheetah::Tier>);
 static_assert(std::is_same_v<serval::Status, cheetah::Status>);
 static_assert(std::is_same_v<serval::Workspace, cheetah::Workspace>);
 static_assert(std::is_same_v<serval::ThreadPool, cheetah::ThreadPool>);
+#if __has_include("cheetah_rateless/fountain.hpp")
 static_assert(std::is_same_v<serval::FountainEncoder, cheetah::FountainEncoder>);
 static_assert(std::is_same_v<serval::FountainDecoder, cheetah::FountainDecoder>);
+#endif
+#if __has_include("cheetah_rateless/stream.hpp")
 static_assert(std::is_same_v<serval::StreamEncoder, cheetah::StreamEncoder>);
 static_assert(std::is_same_v<serval::StreamDecoder, cheetah::StreamDecoder>);
+#endif
 
 #include <algorithm>
 #include <array>
@@ -69,6 +73,26 @@ void test_free_parallel_fn(size_t b, size_t e) noexcept {
     for (size_t i = b; i < e; ++i) s += (i + 1u);
     g_free_fn_acc.fetch_add(s, std::memory_order_relaxed);
 }
+
+// Allocator test hooks (installed only around single-threaded Workspace probes).
+uint32_t g_advise_calls = 0u;
+size_t g_advise_len = 0u;
+void* g_advise_ptr = nullptr;
+[[maybe_unused]] void record_advise_hook(void* ptr, size_t len) noexcept {
+    ++g_advise_calls;
+    g_advise_len = len;
+    g_advise_ptr = ptr;
+}
+[[maybe_unused]] bool fail_huge_align_hook(size_t /*bytes*/, size_t alignment) noexcept {
+    return alignment >= (size_t{2u} << 20u);
+}
+[[maybe_unused]] bool fail_all_hook(size_t /*bytes*/, size_t /*alignment*/) noexcept {
+    return true;
+}
+
+// Detects whether Workspace::alloc_uninit<T> is callable (dependent requires-expression).
+template <typename T>
+constexpr bool kCanAllocUninit = requires(cheetah::Workspace& w) { w.alloc_uninit<T>(size_t{1u}); };
 
 struct SplitMix64 {
     uint64_t state;
@@ -670,9 +694,8 @@ void test_fwht_and_locators() {
     // 4c. Scalar vs AVX2 vs AVX-512 bit-exact parity for FWHT & mul_mod across all power-of-two sizes
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     const bool host_has_avx2 = isa_supported(IsaLevel::Avx2);
-    const bool host_has_avx512 = isa_supported(IsaLevel::Avx512);
 # if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512) && CHEETAH_RATELESS_HAS_FWHT_AVX512
-    const bool run_fwht_avx512_native = host_has_avx512;
+    const bool run_fwht_avx512_native = isa_supported(IsaLevel::Avx512);
     const bool run_fwht_avx512_stub = false;
 # else
     const bool run_fwht_avx512_native = false;
@@ -850,7 +873,7 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx2(copy.data(), 3u);
             REQUIRE(copy == guard);
         }
-        if (host_has_avx512) {
+        if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             fwht_mod255_avx512(copy.data(), 3u);
             fwht_mod65535_avx512(copy.data(), 3u);
             REQUIRE(copy == guard);
@@ -1147,33 +1170,43 @@ void test_dispatch_workspace_and_thread_pool() {
 
     // Stale mark safety across release() / reserve() / reset() / clear() / move-assign
     {
+        // Each stale mark has offset < current used(), so only the generation check can reject it.
         Workspace st_ws(512u);
         REQUIRE(st_ws.alloc_bytes(64u) != nullptr);
         const Workspace::Mark stale_release = st_ws.mark();
         st_ws.release();
         REQUIRE(st_ws.reserve(1024u));
+        REQUIRE(st_ws.mark().generation != stale_release.generation);
         REQUIRE(st_ws.alloc_bytes(128u) != nullptr);
+        REQUIRE(st_ws.used() > stale_release.offset);
         st_ws.rewind(stale_release);
-        REQUIRE(st_ws.used() >= 128u);  // stale mark ignored after release/reserve
+        REQUIRE(st_ws.used() == 128u);  // stale mark ignored after release/reserve
 
         const Workspace::Mark stale_reset = st_ws.mark();
         st_ws.reset();
+        REQUIRE(st_ws.mark().generation != stale_reset.generation);
         REQUIRE(st_ws.alloc_bytes(192u) != nullptr);
+        REQUIRE(st_ws.alloc_bytes(64u) != nullptr);
+        REQUIRE(st_ws.used() > stale_reset.offset);
         st_ws.rewind(stale_reset);
-        REQUIRE(st_ws.used() >= 192u);  // stale mark ignored after reset()
+        REQUIRE(st_ws.used() == 256u);  // stale mark ignored after reset()
 
         const Workspace::Mark stale_clear = st_ws.mark();
         st_ws.clear();
-        REQUIRE(st_ws.alloc_bytes(256u) != nullptr);
+        REQUIRE(st_ws.mark().generation != stale_clear.generation);
+        REQUIRE(st_ws.alloc_bytes(320u) != nullptr);
+        REQUIRE(st_ws.used() > stale_clear.offset);
         st_ws.rewind(stale_clear);
-        REQUIRE(st_ws.used() >= 256u);  // stale mark ignored after clear()
+        REQUIRE(st_ws.used() == 320u);  // stale mark ignored after clear()
 
         Workspace src_ws(1024u);
         REQUIRE(src_ws.alloc_bytes(128u) != nullptr);
-        const Workspace::Mark dst_old_mark = st_ws.mark();
+        const Workspace::Mark dst_old_mark = st_ws.mark();  // offset 320
         st_ws = std::move(src_ws);
-        REQUIRE(st_ws.alloc_bytes(64u) != nullptr);
+        REQUIRE(st_ws.mark().generation != dst_old_mark.generation);
+        REQUIRE(st_ws.alloc_bytes(256u) != nullptr);
         const size_t used_before = st_ws.used();
+        REQUIRE(used_before > dst_old_mark.offset);
         st_ws.rewind(dst_old_mark);
         REQUIRE(st_ws.used() == used_before);  // old dst mark cannot match moved-in generation
     }
@@ -1208,17 +1241,15 @@ void test_dispatch_workspace_and_thread_pool() {
         };
         static_assert(std::is_trivially_default_constructible_v<TrivialPod> &&
                       std::is_trivially_destructible_v<TrivialPod>);
-        // Negative compile-time trait guard: NonTrivialDefault is rejected by alloc_uninit<T>.
-        static_assert(!std::is_trivially_default_constructible_v<NonTrivialDefault>);
+        // The API constraint itself (not just the fixture trait) must reject NonTrivialDefault.
+        static_assert(kCanAllocUninit<TrivialPod>);
+        static_assert(kCanAllocUninit<uint64_t>);
+        static_assert(!kCanAllocUninit<NonTrivialDefault>);
+        static_assert(!kCanAllocUninit<NonZeroInitPod>);
         init_ws.reset();
-        std::memset(init_ws.data(), 0xA5, init_ws.capacity());
         TrivialPod* raw_arr = init_ws.alloc_uninit<TrivialPod>(8u);
         REQUIRE(raw_arr != nullptr);
-        // Inspect backing bytes via unsigned char to confirm zero overwrites before initializing fields.
-        const auto* raw_bytes = reinterpret_cast<const unsigned char*>(raw_arr);
-        for (size_t bi = 0u; bi < 8u * sizeof(TrivialPod); ++bi) {
-            REQUIRE(raw_bytes[bi] == 0xA5u);
-        }
+        // Write every field before its first read (no indeterminate-value evaluation).
         for (size_t i = 0u; i < 8u; ++i) {
             raw_arr[i].a = static_cast<uint32_t>(i + 1u);
             raw_arr[i].b = static_cast<uint32_t>(i + 100u);
@@ -1324,28 +1355,72 @@ void test_dispatch_workspace_and_thread_pool() {
         REQUIRE(ext_ens.used() == 64u);
     }
 
-    // Best-effort Linux 2 MiB THP alignment & whole-2-MiB prefix advice check (exact 2 MiB, 2 MiB + 1, < 2 MiB)
+    // Best-effort Linux 2 MiB THP alignment & whole-2-MiB prefix advice (observed via test hooks),
+    // forced preferred-alignment fallback, and forced OOM on a valid dirty-arena growth request.
     {
         constexpr size_t kHugePage = size_t{2u} << 20u;
+        using cheetah::detail::AlignedAllocTestHooks;
+        using cheetah::detail::set_aligned_alloc_test_hooks;
         const size_t sizes[3] = {kHugePage - 64u, kHugePage, kHugePage + 1u};
         for (size_t req : sizes) {
+            g_advise_calls = 0u;
+            g_advise_len = 0u;
+            g_advise_ptr = nullptr;
+            set_aligned_alloc_test_hooks(AlignedAllocTestHooks{nullptr, &record_advise_hook});
             Workspace thp_ws(req);
+            set_aligned_alloc_test_hooks(AlignedAllocTestHooks{});
             REQUIRE(thp_ws.data() != nullptr);
             REQUIRE(thp_ws.capacity() == align_up(req, kWorkspaceAlignment));
             REQUIRE((reinterpret_cast<uintptr_t>(thp_ws.data()) % kWorkspaceAlignment) == 0u);
             thp_ws.data()[0] = 0x5Au;
             thp_ws.data()[thp_ws.capacity() - 1u] = 0xA5u;
             REQUIRE(thp_ws.data()[0] == 0x5Au && thp_ws.data()[thp_ws.capacity() - 1u] == 0xA5u);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+            if (req < kHugePage) {
+                REQUIRE(g_advise_calls == 0u);  // no THP advice below 2 MiB
+            } else {
+                // Preferred 2 MiB alignment succeeded on this host: exactly one advice of
+                // the whole-2-MiB prefix (2 MiB for both 2 MiB and 2 MiB + 1 B requests).
+                REQUIRE(g_advise_calls == 1u);
+                REQUIRE(g_advise_len == kHugePage);
+                REQUIRE(g_advise_ptr == thp_ws.data());
+                REQUIRE((reinterpret_cast<uintptr_t>(thp_ws.data()) % kHugePage) == 0u);
+            }
 
-            void* raw_thp = aligned_alloc_bytes(req, kWorkspaceAlignment);
-            REQUIRE(raw_thp != nullptr);
-            REQUIRE((reinterpret_cast<uintptr_t>(raw_thp) % kWorkspaceAlignment) == 0u);
-            auto* b = static_cast<uint8_t*>(raw_thp);
-            b[0] = 0x33u;
-            b[req - 1u] = 0xCCu;
-            REQUIRE(b[0] == 0x33u && b[req - 1u] == 0xCCu);
-            aligned_free_bytes(raw_thp);
+            // Force the preferred 2 MiB-aligned attempt to fail: 64B fallback, no advice.
+            g_advise_calls = 0u;
+            set_aligned_alloc_test_hooks(AlignedAllocTestHooks{&fail_huge_align_hook, &record_advise_hook});
+            void* fb = aligned_alloc_bytes(req, kWorkspaceAlignment);
+            set_aligned_alloc_test_hooks(AlignedAllocTestHooks{});
+            REQUIRE(fb != nullptr);
+            REQUIRE((reinterpret_cast<uintptr_t>(fb) % kWorkspaceAlignment) == 0u);
+            REQUIRE(g_advise_calls == 0u);
+            static_cast<uint8_t*>(fb)[req - 1u] = 0x11u;
+            aligned_free_bytes(fb);
+#endif
         }
+
+        // Forced OOM on a valid dirty-arena growth request: ensure() returns false, preserves the
+        // old base/capacity/allocation count, resets the cursor, and invalidates prior marks.
+        Workspace oom_ws(4096u);
+        uint8_t* const oom_base = oom_ws.data();
+        const size_t oom_cap = oom_ws.capacity();
+        const uint64_t oom_allocs = oom_ws.heap_allocations();
+        REQUIRE(oom_ws.alloc_bytes(1024u) != nullptr);
+        const Workspace::Mark oom_mark = oom_ws.mark();
+        set_aligned_alloc_test_hooks(AlignedAllocTestHooks{&fail_all_hook, nullptr});
+        const bool oom_ok = oom_ws.ensure(65536u);
+        set_aligned_alloc_test_hooks(AlignedAllocTestHooks{});
+        REQUIRE(!oom_ok);
+        REQUIRE(oom_ws.data() == oom_base && oom_ws.capacity() == oom_cap &&
+                oom_ws.heap_allocations() == oom_allocs && oom_ws.used() == 0u);
+        REQUIRE(oom_ws.mark().generation != oom_mark.generation);
+        REQUIRE(oom_ws.alloc_bytes(2048u) != nullptr);
+        oom_ws.rewind(oom_mark);
+        REQUIRE(oom_ws.used() == 2048u);
+        // Hooks removed: the same growth now succeeds.
+        REQUIRE(oom_ws.ensure(65536u));
+        REQUIRE(oom_ws.capacity() >= 65536u && oom_ws.heap_allocations() == oom_allocs + 1u);
     }
 
     // Library version constants, CMake metadata drift check, & optional C ABI header parity

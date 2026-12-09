@@ -5,12 +5,17 @@
 // trees, O(k log^2 k) multipoint evaluation & derivative, and Regime C
 // frequency-cached payload subproduct merge over GF(2^8), GF(2^16), GF(2^32).
 
-#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
-    defined(__PCLMUL__) || defined(__POPCNT__) || defined(__BMI__) || defined(__BMI2__) ||   \
-    defined(__LZCNT__) || defined(__MOVBE__) || defined(__FMA__) || defined(__F16C__) ||     \
-    defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || \
-    defined(__AVX512F__)
-# error "src/internal/poly/poly_trees.cpp must be compiled at strict baseline ISA"
+// Strict baseline-ISA guard (x86-scoped; ARM64 baseline is enforced via -march=armv8-a / /arch:armv8.0).
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+# if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) ||       \
+     defined(__POPCNT__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(__AES__) ||   \
+     defined(__VAES__) || defined(__SHA__) || defined(__BMI__) || defined(__BMI2__) ||              \
+     defined(__LZCNT__) || defined(__MOVBE__) || defined(__ADX__) || defined(__RDRND__) ||          \
+     defined(__RDSEED__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||            \
+     defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__) || defined(__AVX512VL__) ||     \
+     defined(__AVX512BW__) || defined(__AVX512DQ__)
+#  error "src/internal/poly/poly_trees.cpp must be compiled at strict baseline ISA"
+# endif
 #endif
 
 #include "poly/poly_trees.hpp"
@@ -2447,108 +2452,14 @@ bool eval_multipoint_with_tree_bostan_t(const T* poly,
 }
 
 template <typename T>
-bool eval_multipoint_with_tree_t(const T* poly,
-                                 size_t poly_len,
-                                 const SubproductTree<T>& tree,
-                                 T* out_vals,
-                                 Workspace& ws) noexcept {
-    if (tree.num_roots == 0u) {
-        return true;
-    }
-    if (!tree.valid() || !out_vals || (poly_len > 0u && !poly)) {
-        return false;
-    }
-    if (tree.node_begin[0] != 0u || tree.node_end[0] != tree.num_roots) {
-        return false;
-    }
-    // Every novel-basis term X_bar_i with i >= |GF(2^b)| contains a vanishing factor
-    // s_b(x) == 0 everywhere on GF(2^b), so capping at field cardinality is exact for evaluation.
-    constexpr uint64_t kFieldCard = field_cardinality<T>();
-    if (static_cast<uint64_t>(poly_len) > kFieldCard) {
-        poly_len = static_cast<size_t>(kFieldCard);
-    }
-    while (poly_len > 0u && poly[poly_len - 1u] == 0u) {
-        --poly_len;
-    }
-    if (poly_len == 0u) {
-        std::memset(out_vals, 0, static_cast<size_t>(tree.num_roots) * sizeof(T));
-        return true;
-    }
-
+bool eval_multipoint_with_tree_general_t(const T* poly,
+                                         size_t poly_len,
+                                         const SubproductTree<T>& tree,
+                                         T* out_vals,
+                                         Workspace& ws) noexcept {
+    // Preconditions (checked by eval_multipoint_with_tree_t): valid tree, n > 16,
+    // capped/trimmed 16 < poly_len, out_vals does not shift-overlap tree.roots.
     const uint32_t n = tree.num_roots;
-
-    // Direct fastpath for small point counts or tiny polynomials (overlap-safe for out_vals
-    // aliasing or overlapping poly and/or tree.roots).
-    if (n <= 16u || poly_len <= 16u) {
-        if (poly_len <= 16u) {
-            T poly_buf[16]{};
-            std::memcpy(poly_buf, poly, poly_len * sizeof(T));
-            const bool backward = std::less<const T*>{}(tree.roots, out_vals) &&
-                                  std::less<const T*>{}(out_vals, tree.roots + n);
-            if (backward) {
-                for (uint32_t i = n; i-- > 0u;) {
-                    out_vals[i] = eval_novel_single_t(poly_buf, poly_len, tree.roots[i]);
-                }
-            } else {
-                for (uint32_t i = 0u; i < n; ++i) {
-                    out_vals[i] = eval_novel_single_t(poly_buf, poly_len, tree.roots[i]);
-                }
-            }
-        } else {
-            T tmp_vals[16]{};
-            for (uint32_t i = 0u; i < n; ++i) {
-                tmp_vals[i] = eval_novel_single_t(poly, poly_len, tree.roots[i]);
-            }
-            std::memcpy(out_vals, tmp_vals, static_cast<size_t>(n) * sizeof(T));
-        }
-        return true;
-    }
-
-    // For GF(2^8) with large evaluation counts: one 256-pt LCH-FFT evaluates ALL of GF(2^8)!
-    if constexpr (std::is_same_v<T, uint8_t>) {
-        if (n >= 32u) {
-            uint8_t evals[256];
-            fold_poly_to_coset_t(poly, poly_len, 8u, uint8_t{0u}, evals);
-            lch_fft_scalar_t(evals, 256u, uint8_t{0u});
-            const bool backward = std::less<const uint8_t*>{}(tree.roots, out_vals) &&
-                                  std::less<const uint8_t*>{}(out_vals, tree.roots + n);
-            if (backward) {
-                for (uint32_t i = n; i-- > 0u;) {
-                    out_vals[i] = evals[omega8_index(tree.roots[i])];
-                }
-            } else {
-                for (uint32_t i = 0u; i < n; ++i) {
-                    out_vals[i] = evals[omega8_index(tree.roots[i])];
-                }
-            }
-            return true;
-        }
-    }
-
-    // For GF(2^16) with >= 4096 roots: one 65536-pt LCH-FFT evaluates ALL of GF(2^16)!
-    if constexpr (std::is_same_v<T, uint16_t>) {
-        if (n >= 4096u) {
-            Workspace::Scope fft16_scope(ws);
-            uint16_t* evals = ws.alloc<uint16_t>(65536u);
-            if (evals != nullptr) {
-                fold_poly_to_coset_t(poly, poly_len, 16u, uint16_t{0u}, evals);
-                lch_fft_scalar_t(evals, 65536u, uint16_t{0u});
-                const bool backward = std::less<const uint16_t*>{}(tree.roots, out_vals) &&
-                                      std::less<const uint16_t*>{}(out_vals, tree.roots + n);
-                if (backward) {
-                    for (uint32_t i = n; i-- > 0u;) {
-                        out_vals[i] = evals[omega16_index(tree.roots[i])];
-                    }
-                } else {
-                    for (uint32_t i = 0u; i < n; ++i) {
-                        out_vals[i] = evals[omega16_index(tree.roots[i])];
-                    }
-                }
-                return true;
-            }
-        }
-    }
-
     const T* root_p = tree.root_poly();
     if (root_p[n] != T{1}) {
         return false;
@@ -2691,6 +2602,130 @@ bool eval_multipoint_with_tree_t(const T* poly,
 
     return eval_multipoint_with_tree_bostan_t(
         poly, poly_len, tree, out_vals, ws, FieldTraits<T>::kMaxFftSize);
+}
+
+
+template <typename T>
+bool eval_multipoint_with_tree_t(const T* poly,
+                                 size_t poly_len,
+                                 const SubproductTree<T>& tree,
+                                 T* out_vals,
+                                 Workspace& ws) noexcept {
+    if (tree.num_roots == 0u) {
+        return true;
+    }
+    if (!tree.valid() || !out_vals || (poly_len > 0u && !poly)) {
+        return false;
+    }
+    if (tree.node_begin[0] != 0u || tree.node_end[0] != tree.num_roots) {
+        return false;
+    }
+    // Every novel-basis term X_bar_i with i >= |GF(2^b)| contains a vanishing factor
+    // s_b(x) == 0 everywhere on GF(2^b), so capping at field cardinality is exact for evaluation.
+    constexpr uint64_t kFieldCard = field_cardinality<T>();
+    if (static_cast<uint64_t>(poly_len) > kFieldCard) {
+        poly_len = static_cast<size_t>(kFieldCard);
+    }
+    while (poly_len > 0u && poly[poly_len - 1u] == 0u) {
+        --poly_len;
+    }
+    if (poly_len == 0u) {
+        std::memset(out_vals, 0, static_cast<size_t>(tree.num_roots) * sizeof(T));
+        return true;
+    }
+
+    const uint32_t n = tree.num_roots;
+
+    // Direct fastpath for small point counts or tiny polynomials (overlap-safe for out_vals
+    // aliasing or overlapping poly and/or tree.roots).
+    if (n <= 16u || poly_len <= 16u) {
+        if (poly_len <= 16u) {
+            T poly_buf[16]{};
+            std::memcpy(poly_buf, poly, poly_len * sizeof(T));
+            const bool backward = std::less<const T*>{}(tree.roots, out_vals) &&
+                                  std::less<const T*>{}(out_vals, tree.roots + n);
+            if (backward) {
+                for (uint32_t i = n; i-- > 0u;) {
+                    out_vals[i] = eval_novel_single_t(poly_buf, poly_len, tree.roots[i]);
+                }
+            } else {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    out_vals[i] = eval_novel_single_t(poly_buf, poly_len, tree.roots[i]);
+                }
+            }
+        } else {
+            T tmp_vals[16]{};
+            for (uint32_t i = 0u; i < n; ++i) {
+                tmp_vals[i] = eval_novel_single_t(poly, poly_len, tree.roots[i]);
+            }
+            std::memcpy(out_vals, tmp_vals, static_cast<size_t>(n) * sizeof(T));
+        }
+        return true;
+    }
+
+    // For GF(2^8) with large evaluation counts: one 256-pt LCH-FFT evaluates ALL of GF(2^8)!
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        if (n >= 32u) {
+            uint8_t evals[256];
+            fold_poly_to_coset_t(poly, poly_len, 8u, uint8_t{0u}, evals);
+            lch_fft_scalar_t(evals, 256u, uint8_t{0u});
+            const bool backward = std::less<const uint8_t*>{}(tree.roots, out_vals) &&
+                                  std::less<const uint8_t*>{}(out_vals, tree.roots + n);
+            if (backward) {
+                for (uint32_t i = n; i-- > 0u;) {
+                    out_vals[i] = evals[omega8_index(tree.roots[i])];
+                }
+            } else {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    out_vals[i] = evals[omega8_index(tree.roots[i])];
+                }
+            }
+            return true;
+        }
+    }
+
+    // For GF(2^16) with >= 4096 roots: one 65536-pt LCH-FFT evaluates ALL of GF(2^16)!
+    if constexpr (std::is_same_v<T, uint16_t>) {
+        if (n >= 4096u) {
+            Workspace::Scope fft16_scope(ws);
+            uint16_t* evals = ws.alloc<uint16_t>(65536u);
+            if (evals != nullptr) {
+                fold_poly_to_coset_t(poly, poly_len, 16u, uint16_t{0u}, evals);
+                lch_fft_scalar_t(evals, 65536u, uint16_t{0u});
+                const bool backward = std::less<const uint16_t*>{}(tree.roots, out_vals) &&
+                                      std::less<const uint16_t*>{}(out_vals, tree.roots + n);
+                if (backward) {
+                    for (uint32_t i = n; i-- > 0u;) {
+                        out_vals[i] = evals[omega16_index(tree.roots[i])];
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        out_vals[i] = evals[omega16_index(tree.roots[i])];
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
+    // General path: every input (poly, roots) is fully consumed before outputs at other
+    // indices are written, except tree.roots, which leaves read per-index during recursion.
+    // Exact aliasing (out == roots) is safe; shifted overlap is staged through `ws`.
+    const bool roots_overlap = std::less<const T*>{}(out_vals, tree.roots + n) &&
+                               std::less<const T*>{}(tree.roots, out_vals + n);
+    if (roots_overlap && out_vals != tree.roots) {
+        Workspace::Scope stage_scope(ws);
+        T* staged = ws.alloc<T>(n);
+        if (!staged) {
+            return false;
+        }
+        if (!eval_multipoint_with_tree_general_t(poly, poly_len, tree, staged, ws)) {
+            return false;
+        }
+        std::memmove(out_vals, staged, static_cast<size_t>(n) * sizeof(T));
+        return true;
+    }
+    return eval_multipoint_with_tree_general_t(poly, poly_len, tree, out_vals, ws);
 }
 
 template <typename T>
@@ -2906,6 +2941,8 @@ bool build_sparse_payload_tree_from_tree_t(const SubproductTree<T>& src_tree_in,
     const Workspace::Mark start_mark = ws.mark();
     out_tree.scalar_tree = src_tree;
     out_tree.has_multi_leaf = has_multi_leaf;
+    out_tree.freq_pool_elems = total_freq_elems;
+    out_tree.leaf_mat_pool_elems = total_leaf_mat_elems;
     out_tree.leaf_mat_offset = ws.alloc<size_t>(num_nodes);
     if (!out_tree.leaf_mat_offset) {
         ws.rewind(start_mark);
@@ -3266,7 +3303,10 @@ bool merge_sparse_rec_gf8(uint32_t u,
         if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
-        const uint8_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
+        const uint8_t* mat = tree.checked_leaf_mat(u, count);
+        if (mat == nullptr) {
+            return false;
+        }
         const uint8_t* src_ptrs[SparsePayloadTree<uint8_t>::kMaxLeaf]{};
         for (uint32_t k = 0u; k < count; ++k) {
             src_ptrs[k] = weighted_rows[lo + k] + src_byte_begin;
@@ -3305,8 +3345,9 @@ bool merge_sparse_rec_gf8(uint32_t u,
         return false;
     }
     const uint32_t mid = st.node_end[lc];
+    // Exact builder midpoint (lo + floor(count / 2)) keeps cached leaf matrices / FFT sizes consistent.
     if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
-        !(lo < mid && mid < hi)) {
+        !(lo < mid && mid < hi) || mid != lo + (count >> 1u)) {
         return false;
     }
     if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
@@ -3355,8 +3396,11 @@ bool merge_sparse_rec_gf8(uint32_t u,
         fallback_fft_slab_gf8(buf_r, local_stride, log_s, nbytes, false);
     }
 
-    const uint8_t* fl = tree.freq_pool + tree.freq_left_offset[u];
-    const uint8_t* fr = tree.freq_pool + tree.freq_right_offset[u];
+    const uint8_t* fl = tree.checked_freq(tree.freq_left_offset[u], S);
+    const uint8_t* fr = tree.checked_freq(tree.freq_right_offset[u], S);
+    if (fl == nullptr || fr == nullptr) {
+        return false;
+    }
     for (uint32_t f = 0u; f < S; ++f) {
         uint8_t* rl = buf_l + static_cast<size_t>(f) * local_stride;
         const uint8_t* rr = buf_r + static_cast<size_t>(f) * local_stride;
@@ -3420,7 +3464,10 @@ bool merge_sparse_rec_gf16(uint32_t u,
         if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
-        const uint16_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
+        const uint16_t* mat = tree.checked_leaf_mat(u, count);
+        if (mat == nullptr) {
+            return false;
+        }
         const uint8_t* src0[SparsePayloadTree<uint16_t>::kMaxLeaf]{};
         const uint8_t* src1[SparsePayloadTree<uint16_t>::kMaxLeaf]{};
         for (uint32_t k = 0u; k < count; ++k) {
@@ -3473,8 +3520,9 @@ bool merge_sparse_rec_gf16(uint32_t u,
         return false;
     }
     const uint32_t mid = st.node_end[lc];
+    // Exact builder midpoint (lo + floor(count / 2)) keeps cached leaf matrices / FFT sizes consistent.
     if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
-        !(lo < mid && mid < hi)) {
+        !(lo < mid && mid < hi) || mid != lo + (count >> 1u)) {
         return false;
     }
     if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
@@ -3527,8 +3575,11 @@ bool merge_sparse_rec_gf16(uint32_t u,
         fallback_fft_slab_gf16(slab_r, log_s, nbytes, false);
     }
 
-    const uint16_t* fl = tree.freq_pool + tree.freq_left_offset[u];
-    const uint16_t* fr = tree.freq_pool + tree.freq_right_offset[u];
+    const uint16_t* fl = tree.checked_freq(tree.freq_left_offset[u], S);
+    const uint16_t* fr = tree.checked_freq(tree.freq_right_offset[u], S);
+    if (fl == nullptr || fr == nullptr) {
+        return false;
+    }
     for (uint32_t f = 0u; f < S; ++f) {
         const size_t off = static_cast<size_t>(f) * local_stride;
         if (kt != nullptr) {
@@ -3595,7 +3646,10 @@ bool merge_sparse_rec_gf32(uint32_t u,
         if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
-        const uint32_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
+        const uint32_t* mat = tree.checked_leaf_mat(u, count);
+        if (mat == nullptr) {
+            return false;
+        }
         const uint8_t* srcp[4][SparsePayloadTree<uint32_t>::kMaxLeaf]{};
         for (uint32_t q = 0u; q < 4u; ++q) {
             for (uint32_t k = 0u; k < count; ++k) {
@@ -3648,8 +3702,9 @@ bool merge_sparse_rec_gf32(uint32_t u,
         return false;
     }
     const uint32_t mid = st.node_end[lc];
+    // Exact builder midpoint (lo + floor(count / 2)) keeps cached leaf matrices / FFT sizes consistent.
     if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
-        !(lo < mid && mid < hi)) {
+        !(lo < mid && mid < hi) || mid != lo + (count >> 1u)) {
         return false;
     }
     if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
@@ -3704,8 +3759,11 @@ bool merge_sparse_rec_gf32(uint32_t u,
         fallback_fft_slab_gf32(slab_r, log_s, nbytes, false);
     }
 
-    const uint32_t* fl = tree.freq_pool + tree.freq_left_offset[u];
-    const uint32_t* fr = tree.freq_pool + tree.freq_right_offset[u];
+    const uint32_t* fl = tree.checked_freq(tree.freq_left_offset[u], S);
+    const uint32_t* fr = tree.checked_freq(tree.freq_right_offset[u], S);
+    if (fl == nullptr || fr == nullptr) {
+        return false;
+    }
     for (uint32_t f = 0u; f < S; ++f) {
         const size_t off = static_cast<size_t>(f) * local_stride;
         uint8_t* dl[4] = {lp[0] + off, lp[1] + off, lp[2] + off, lp[3] + off};
@@ -4009,7 +4067,10 @@ bool eval_sparse_rec_gf8(uint32_t u,
         if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
-        const uint8_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
+        const uint8_t* mat = tree.checked_leaf_mat(u, count);
+        if (mat == nullptr) {
+            return false;
+        }
         uint8_t mat_scaled[SparsePayloadTree<uint8_t>::kMaxLeaf * SparsePayloadTree<uint8_t>::kMaxLeaf]{};
         const uint8_t* src_ptrs[SparsePayloadTree<uint8_t>::kMaxLeaf]{};
         uint8_t* dst_ptrs[SparsePayloadTree<uint8_t>::kMaxLeaf]{};
@@ -4044,8 +4105,9 @@ bool eval_sparse_rec_gf8(uint32_t u,
         return false;
     }
     const uint32_t mid = st.node_end[lc];
+    // Exact builder midpoint (lo + floor(count / 2)) keeps cached leaf matrices / FFT sizes consistent.
     if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
-        !(lo < mid && mid < hi)) {
+        !(lo < mid && mid < hi) || mid != lo + (count >> 1u)) {
         return false;
     }
     if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
@@ -4082,8 +4144,11 @@ bool eval_sparse_rec_gf8(uint32_t u,
         return false;
     }
 
-    const uint8_t* fl = tree.freq_pool + tree.freq_left_offset[u];
-    const uint8_t* fr = tree.freq_pool + tree.freq_right_offset[u];
+    const uint8_t* fl = tree.checked_freq(tree.freq_left_offset[u], S);
+    const uint8_t* fr = tree.checked_freq(tree.freq_right_offset[u], S);
+    if (fl == nullptr || fr == nullptr) {
+        return false;
+    }
     for (uint32_t f = 0u; f < S; ++f) {
         uint8_t* rl = work_p0 + static_cast<size_t>(f) * work_stride;
         uint8_t* rr = buf_r + static_cast<size_t>(f) * work_stride;
@@ -4156,7 +4221,10 @@ bool eval_sparse_rec_gf16(uint32_t u,
         if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
-        const uint16_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
+        const uint16_t* mat = tree.checked_leaf_mat(u, count);
+        if (mat == nullptr) {
+            return false;
+        }
         const auto& tbl = gf16_log_exp_tables();
         uint16_t mat_scaled[SparsePayloadTree<uint16_t>::kMaxLeaf * SparsePayloadTree<uint16_t>::kMaxLeaf]{};
         const uint8_t* src0[SparsePayloadTree<uint16_t>::kMaxLeaf]{};
@@ -4198,8 +4266,9 @@ bool eval_sparse_rec_gf16(uint32_t u,
         return false;
     }
     const uint32_t mid = st.node_end[lc];
+    // Exact builder midpoint (lo + floor(count / 2)) keeps cached leaf matrices / FFT sizes consistent.
     if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
-        !(lo < mid && mid < hi)) {
+        !(lo < mid && mid < hi) || mid != lo + (count >> 1u)) {
         return false;
     }
     if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
@@ -4242,8 +4311,11 @@ bool eval_sparse_rec_gf16(uint32_t u,
     }
     const kernels::PlaneSlab slab_r = kernels::make_slab2(r0, r1, stride);
 
-    const uint16_t* fl = tree.freq_pool + tree.freq_left_offset[u];
-    const uint16_t* fr = tree.freq_pool + tree.freq_right_offset[u];
+    const uint16_t* fl = tree.checked_freq(tree.freq_left_offset[u], S);
+    const uint16_t* fr = tree.checked_freq(tree.freq_right_offset[u], S);
+    if (fl == nullptr || fr == nullptr) {
+        return false;
+    }
     for (uint32_t f = 0u; f < S; ++f) {
         const size_t off = static_cast<size_t>(f) * stride;
         if (kt != nullptr) {
@@ -4324,7 +4396,10 @@ bool eval_sparse_rec_gf32(uint32_t u,
         if (!tree.leaf_mat_offset || !tree.leaf_mat_pool) {
             return false;
         }
-        const uint32_t* mat = tree.leaf_mat_pool + tree.leaf_mat_offset[u];
+        const uint32_t* mat = tree.checked_leaf_mat(u, count);
+        if (mat == nullptr) {
+            return false;
+        }
         const auto& tbl = gf16_log_exp_tables();
         uint32_t mat_scaled[SparsePayloadTree<uint32_t>::kMaxLeaf * SparsePayloadTree<uint32_t>::kMaxLeaf]{};
         const uint8_t* srcp[4][SparsePayloadTree<uint32_t>::kMaxLeaf]{};
@@ -4365,8 +4440,9 @@ bool eval_sparse_rec_gf32(uint32_t u,
         return false;
     }
     const uint32_t mid = st.node_end[lc];
+    // Exact builder midpoint (lo + floor(count / 2)) keeps cached leaf matrices / FFT sizes consistent.
     if (st.node_begin[lc] != lo || st.node_begin[rc] != mid || st.node_end[rc] != hi ||
-        !(lo < mid && mid < hi)) {
+        !(lo < mid && mid < hi) || mid != lo + (count >> 1u)) {
         return false;
     }
     if (!tree.node_fft_size || !tree.freq_left_offset || !tree.freq_right_offset || !tree.freq_pool) {
@@ -4410,8 +4486,11 @@ bool eval_sparse_rec_gf32(uint32_t u,
     }
     const kernels::PlaneSlab slab_r = kernels::make_slab4(rp[0], rp[1], rp[2], rp[3], stride);
 
-    const uint32_t* fl = tree.freq_pool + tree.freq_left_offset[u];
-    const uint32_t* fr = tree.freq_pool + tree.freq_right_offset[u];
+    const uint32_t* fl = tree.checked_freq(tree.freq_left_offset[u], S);
+    const uint32_t* fr = tree.checked_freq(tree.freq_right_offset[u], S);
+    if (fl == nullptr || fr == nullptr) {
+        return false;
+    }
     for (uint32_t f = 0u; f < S; ++f) {
         const size_t off = static_cast<size_t>(f) * stride;
         uint8_t* wl[4] = {work_slab.p[0] + off, work_slab.p[1] + off,
@@ -4594,6 +4673,12 @@ size_t multipoint_eval_workspace_bytes(Tier tier, uint32_t num_roots, size_t pol
                                ? static_cast<size_t>(field_card)
                                : poly_len;
     size_t need = subproduct_tree_workspace_bytes(tier, num_roots);
+    // Both entry points evaluate directly (zero eval scratch) when n <= 16 or poly_len <= 16.
+    if (num_roots <= 16u || eff_len <= 16u) {
+        return need;
+    }
+    // Optional output staging buffer (shifted overlap of out_vals with tree.roots).
+    need = sat_add(need, sat_add(sat_mul(static_cast<size_t>(num_roots), elem_bytes), kWorkspaceAlignment));
     if (tier == Tier::Tier16 && num_roots >= 4096u) {
         constexpr size_t kFullFft16Bytes = size_t{65536u} * sizeof(uint16_t) + 4096u;
         if (need < kFullFft16Bytes) {

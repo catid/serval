@@ -4,12 +4,17 @@
 // 64-byte aligned reusable bump-arena Workspace implementation.
 // Compiled at strict baseline ISA with -fno-exceptions -fno-rtti.
 
-#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
-    defined(__PCLMUL__) || defined(__POPCNT__) || defined(__BMI__) || defined(__BMI2__) ||   \
-    defined(__LZCNT__) || defined(__MOVBE__) || defined(__FMA__) || defined(__F16C__) ||     \
-    defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || \
-    defined(__AVX512F__)
-# error "src/workspace.cpp must be compiled at strict baseline ISA"
+// Strict baseline-ISA guard (x86-scoped; ARM64 baseline is enforced via -march=armv8-a / /arch:armv8.0).
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+# if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) ||       \
+     defined(__POPCNT__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(__AES__) ||   \
+     defined(__VAES__) || defined(__SHA__) || defined(__BMI__) || defined(__BMI2__) ||              \
+     defined(__LZCNT__) || defined(__MOVBE__) || defined(__ADX__) || defined(__RDRND__) ||          \
+     defined(__RDSEED__) || defined(__FMA__) || defined(__F16C__) || defined(__AVX__) ||            \
+     defined(__AVX2__) || defined(__GFNI__) || defined(__AVX512F__) || defined(__AVX512VL__) ||     \
+     defined(__AVX512BW__) || defined(__AVX512DQ__)
+#  error "src/workspace.cpp must be compiled at strict baseline ISA"
+# endif
 #endif
 
 #include "cheetah_rateless/workspace.hpp"
@@ -26,6 +31,43 @@
 #endif
 
 namespace cheetah {
+
+namespace {
+
+using AllocFailHook = bool (*)(size_t, size_t) noexcept;
+using AdviseHook = void (*)(void*, size_t) noexcept;
+// Constant-initialized (zero .init_array); relaxed loads cost one plain load on the cold path.
+std::atomic<AllocFailHook> g_alloc_fail_hook{nullptr};
+std::atomic<AdviseHook> g_advise_hook{nullptr};
+
+[[nodiscard]] bool hook_forces_failure(size_t bytes, size_t alignment) noexcept {
+    const AllocFailHook fail = g_alloc_fail_hook.load(std::memory_order_relaxed);
+    return fail != nullptr && fail(bytes, alignment);
+}
+
+#if !defined(_WIN32)
+[[nodiscard]] void* try_posix_memalign(size_t alignment, size_t bytes) noexcept {
+    if (hook_forces_failure(bytes, alignment)) {
+        return nullptr;
+    }
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, alignment, bytes) != 0) {
+        return nullptr;
+    }
+    return ptr;
+}
+#endif
+
+}  // namespace
+
+namespace detail {
+
+void set_aligned_alloc_test_hooks(const AlignedAllocTestHooks& hooks) noexcept {
+    g_alloc_fail_hook.store(hooks.fail, std::memory_order_relaxed);
+    g_advise_hook.store(hooks.advise, std::memory_order_relaxed);
+}
+
+}  // namespace detail
 
 void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
     if (bytes == 0u) {
@@ -44,6 +86,9 @@ void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
     const size_t rounded = (bytes + (alignment - 1u)) & ~(alignment - 1u);
 
 #if defined(_WIN32)
+    if (hook_forces_failure(rounded, alignment)) {
+        return nullptr;
+    }
     return _aligned_malloc(rounded, alignment);
 #elif defined(__linux__) && defined(MADV_HUGEPAGE)
     constexpr size_t kHugePageBytes = size_t{2u} << 20u;
@@ -51,26 +96,29 @@ void* aligned_alloc_bytes(size_t bytes, size_t alignment) noexcept {
     if (rounded >= kHugePageBytes && alloc_align < kHugePageBytes) {
         alloc_align = kHugePageBytes;
     }
-    void* ptr = nullptr;
-    if (posix_memalign(&ptr, alloc_align, rounded) != 0) {
-        if (alloc_align == alignment || posix_memalign(&ptr, alignment, rounded) != 0) {
+    void* ptr = try_posix_memalign(alloc_align, rounded);
+    if (ptr == nullptr) {
+        // Best effort: fall back to the requested alignment (no THP advice).
+        if (alloc_align == alignment) {
             return nullptr;
         }
-    } else if (rounded >= kHugePageBytes) {
+        return try_posix_memalign(alignment, rounded);
+    }
+    if (rounded >= kHugePageBytes) {
         // Advise only the whole-2-MiB prefix strictly within the owned allocation
         // so Linux page-rounding of madvise() never spills into adjacent VM pages.
         const size_t huge_prefix = rounded & ~(kHugePageBytes - 1u);
         if (huge_prefix >= kHugePageBytes) {
+            const AdviseHook advise = g_advise_hook.load(std::memory_order_relaxed);
+            if (advise != nullptr) {
+                advise(ptr, huge_prefix);
+            }
             (void)madvise(ptr, huge_prefix, MADV_HUGEPAGE);
         }
     }
     return ptr;
 #else
-    void* ptr = nullptr;
-    if (posix_memalign(&ptr, alignment, rounded) != 0) {
-        return nullptr;
-    }
-    return ptr;
+    return try_posix_memalign(alignment, rounded);
 #endif
 }
 
