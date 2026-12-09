@@ -1498,6 +1498,100 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
     }
 
     // ------------------------------------------------------------------------
+    // Fastpath 1A-W: T_domain < 65536, >= 3 aligned T-blocks, all repairs inside ONE aligned
+    // dyadic window [B * W, (B + 1) * W) with T_domain < W = 2^w <= 65536 (hence inside one
+    // 65536-symbol epoch; order of repair_coords is irrelevant). With shiftW = omega32(B * W)
+    // and y_i = omega16(r_i mod W) in V_w (omega32 is F_2-linear and omega32(V_16 indices) =
+    // omega16), every repair point is x_i = shiftW ^ y_i, so
+    //   R(x) = Q(x ^ shiftW),  Q(y) = prod_i (y ^ y_i) in GF(2^16)[y],  deg Q = e0 < W.
+    // Hence R'(x_i) = Q'(y_i) and Q on V_w come from ONE cached GF(2^16) FWHT on the W-mask,
+    // Q's novel-basis coefficients from one GF(2^16) IFFT, and R(omega_m) = Q(shiftW ^ omega_m)
+    // from a fold onto the coset shiftW ^ V_t plus one size-T FFT. L (roots in V_t, deg < T)
+    // is evaluated on all of shiftW ^ V_w by one subfield-collapsed size-W FFT. Cost-gated like
+    // 1A with W in place of T; any scratch shortfall falls through to the general tree path.
+    // ------------------------------------------------------------------------
+    if (T_domain < 65536u && num_blks >= 3u) {
+        uint32_t span_bits = 0u;
+        for (uint32_t i = 1u; i < e0; ++i) {
+            span_bits |= repair_coords[i] ^ repair_coords[0];
+        }
+        // num_blks >= 3 -> span_bits >= 2 * T_domain, so w >= t + 2.
+        const uint32_t w = floor_log2(span_bits) + 1u;
+        const uint32_t W = (w <= 16u) ? (1u << w) : 0u;
+        const uint32_t min_e0_1aw = (W >> 6u) > 64u ? (W >> 6u) : 64u;
+        if (W != 0u && e0 >= min_e0_1aw) {
+            Workspace::Scope scope_1aw(ws);
+            uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
+            uint8_t* r_mask = ws.alloc_zeroed<uint8_t>(W);
+            uint32_t* fwht_scr = ws.alloc<uint32_t>(W);
+            uint16_t* q16_buf = ws.alloc<uint16_t>(W);
+            uint32_t* eval32_buf = ws.alloc<uint32_t>(W);
+            const uint32_t* k0_hat_t = (e0 < T_domain) ? LocTraits<uint16_t>::cached_k0_hat(t) : nullptr;
+            const uint32_t* k0_hat_w = LocTraits<uint16_t>::cached_k0_hat(w);
+            if (l_mask && r_mask && fwht_scr && q16_buf && eval32_buf &&
+                (e0 == T_domain || k0_hat_t) && k0_hat_w) {
+                const uint32_t w_mask = W - 1u;
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    uint8_t& ls = l_mask[lost_sys[i]];
+                    uint8_t& rs = r_mask[repair_coords[i] & w_mask];
+                    if (ls != 0u || rs != 0u) {
+                        ws.rewind(start_mark);
+                        out = SwapRatioLocators<uint32_t>{};
+                        return false;
+                    }
+                    ls = 1u;
+                    rs = 1u;
+                }
+                const uint32_t shift_w = omega32(repair_coords[0] & ~w_mask);
+
+                // L_sys & L_rep
+                if (e0 == T_domain) {
+                    // L(x) = s_t(x): L'(omega_m) = 1 and L(x_i) = s_t(omega32(r_i)).
+                    for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = 1u;
+                    for (uint32_t i = 0u; i < e0; ++i) {
+                        out.L_rep[i] = eval_s_omega(t, repair_coords[i]);
+                    }
+                } else {
+                    eval_locator_gf16_fwht_precomputed(l_mask, T_domain, k0_hat_t, q16_buf, fwht_scr);
+                    for (uint32_t m = 0u; m < T_domain; ++m) {
+                        out.L_sys[m] = static_cast<uint32_t>(q16_buf[m]);
+                        if (l_mask[m] != 0u) {
+                            q16_buf[m] = 0u;
+                        }
+                    }
+                    lch_ifft_scalar_gf16(q16_buf, T_domain, uint16_t{0u});
+                    // deg L = e0 < T: zero-padding to W keeps the same novel-basis polynomial.
+                    std::memset(q16_buf + T_domain, 0,
+                                static_cast<size_t>(W - T_domain) * sizeof(uint16_t));
+                    lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_buf, W, shift_w);
+                    for (uint32_t i = 0u; i < e0; ++i) {
+                        out.L_rep[i] = eval32_buf[repair_coords[i] & w_mask];
+                    }
+                }
+
+                // R_deriv_rep & R_sys (e0 <= T < W, so Q never fills V_w)
+                eval_locator_gf16_fwht_precomputed(r_mask, W, k0_hat_w, q16_buf, fwht_scr);
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    out.R_deriv_rep[i] = static_cast<uint32_t>(q16_buf[repair_coords[i] & w_mask]);
+                }
+                for (uint32_t m = 0u; m < W; ++m) {
+                    if (r_mask[m] != 0u) {
+                        q16_buf[m] = 0u;
+                    }
+                }
+                lch_ifft_scalar_gf16(q16_buf, W, uint16_t{0u});
+                const size_t q_len = static_cast<size_t>(e0) + 1u;  // deg Q = e0
+                for (size_t k = 0u; k < q_len; ++k) {
+                    eval32_buf[k] = static_cast<uint32_t>(q16_buf[k]);
+                }
+                fold_poly_to_coset_gf32(eval32_buf, q_len, t, shift_w, out.R_sys);
+                lch_fft_scalar_gf32(out.R_sys, T_domain, shift_w);
+                return true;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Fastpath 1B: T_domain in {131072, 262144} (C = 2 or 4 V_16-cosets),
     // 1-2 aligned repair blocks, cost-gated at empirical crossover vs subproduct tree:
     //   1-block: e0 >= T / 32 (4096 @ 128K, 8192 @ 256K)
