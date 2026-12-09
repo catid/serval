@@ -548,18 +548,35 @@ void test_swap_ratio_locators() {
         verify_swap_ratio_case<uint8_t>(64u, {}, {});
         // e0 = 1 (golden T=2, erase 0, repair r=4!)
         verify_swap_ratio_case<uint8_t>(2u, {0u}, {4u});
-        // e0 = 40, T = 64, single block (blk=2)
+        // e0 = 40, T = 64, single block (blk=1 cached ks1_hat + blk=2 uncached), run twice for immutability!
         {
-            std::vector<uint32_t> L, R;
-            for (uint32_t i = 0u; i < 40u; ++i) { L.push_back(i); R.push_back(128u + i); }
-            verify_swap_ratio_case<uint8_t>(64u, L, R);
+            std::vector<uint32_t> L, R1, R2;
+            for (uint32_t i = 0u; i < 40u; ++i) {
+                L.push_back(i);
+                R1.push_back(64u + i);
+                R2.push_back(128u + i);
+            }
+            verify_swap_ratio_case<uint8_t>(64u, L, R1);
+            verify_swap_ratio_case<uint8_t>(64u, L, R1);
+            verify_swap_ratio_case<uint8_t>(64u, L, R2);
         }
-        // e0 = 40, T = 64, 2 blocks (blk=1 and blk=3)
+        // e0 = 40, T = 64, 2 blocks: (blk=1, blk=3) AND (blk=2, blk=3 -> blk0^blk1==1 cached krel_hat!)
         {
-            std::vector<uint32_t> L, R;
-            for (uint32_t i = 0u; i < 20u; ++i) { L.push_back(i * 2u); R.push_back(64u + i); }
-            for (uint32_t i = 0u; i < 20u; ++i) { L.push_back(i * 2u + 1u); R.push_back(192u + i * 2u); }
+            std::vector<uint32_t> L, R, R23;
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                L.push_back(i * 2u);
+                R.push_back(64u + i);
+                R23.push_back(128u + i);
+            }
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                L.push_back(i * 2u + 1u);
+                R.push_back(192u + i * 2u);
+                R23.push_back(192u + i * 2u);
+            }
             verify_swap_ratio_case<uint8_t>(64u, L, R);
+            verify_swap_ratio_case<uint8_t>(64u, L, R);
+            verify_swap_ratio_case<uint8_t>(64u, L, R23);
+            verify_swap_ratio_case<uint8_t>(64u, L, R23);
         }
         // e0 = 45, T = 64, 3 blocks (blk=1, 2, 3 -> subproduct tree path)
         {
@@ -581,18 +598,50 @@ void test_swap_ratio_locators() {
     // 3b. Tier 2 (GF(2^16)): Regime A, single-block FWHT, 2-block FWHT, multi-block tree, e0 == T!
     {
         verify_swap_ratio_case<uint16_t>(256u, {}, {});
-        // Single block (T = 256, e0 = 100)
+        // Single block (T = 256, e0 = 100) + K=1024 workloads (direct e0=24, 1-block blk=1 cached, blk=2 uncached)
         {
             std::vector<uint32_t> L, R;
             for (uint32_t i = 0u; i < 100u; ++i) { L.push_back((i * 2u) % 256u); R.push_back(256u * 17u + i); }
             verify_swap_ratio_case<uint16_t>(256u, L, R);
+
+            // Direct log-domain fastpath (e0 = 24 <= 32, T = 1024)
+            std::vector<uint32_t> L24(24u), R24(24u);
+            for (uint32_t i = 0u; i < 24u; ++i) { L24[i] = i * 41u + 3u; R24[i] = 1024u + i * 37u; }
+            verify_swap_ratio_case<uint16_t>(1024u, L24, R24);
+
+            // Exact K=1024 50% workload: T=1024, e0=507, blk=1 (cached k0_hat & ks1_hat) + blk=2!
+            std::vector<uint32_t> L507(507u), R507_b1(507u), R507_b2(507u);
+            for (uint32_t i = 0u; i < 507u; ++i) {
+                L507[i] = i * 2u + (i & 1u);
+                R507_b1[i] = 1024u + i * 2u;
+                R507_b2[i] = 2048u + i * 2u;
+            }
+            verify_swap_ratio_case<uint16_t>(1024u, L507, R507_b1);
+            verify_swap_ratio_case<uint16_t>(1024u, L507, R507_b1);
+            verify_swap_ratio_case<uint16_t>(1024u, L507, R507_b2);
         }
-        // Two blocks (T = 256, e0 = 100)
+        // Two blocks (T = 256, e0 = 100): (blk=5,91), (blk=1,5), (blk=5,1), and (blk=2,3 -> blk0^blk1==1!)
         {
             std::vector<uint32_t> L, R;
             for (uint32_t i = 0u; i < 50u; ++i) { L.push_back(i); R.push_back(256u * 5u + i * 3u); }
             for (uint32_t i = 0u; i < 50u; ++i) { L.push_back(100u + i); R.push_back(256u * 91u + i * 2u + 1u); }
             verify_swap_ratio_case<uint16_t>(256u, L, R);
+
+            std::vector<uint32_t> R15(100u), R51(100u), R23(100u);
+            for (uint32_t i = 0u; i < 50u; ++i) {
+                R15[i] = 256u * 1u + i * 3u;
+                R15[50u + i] = 256u * 5u + i * 2u + 1u;
+                R51[i] = 256u * 5u + i * 3u;
+                R51[50u + i] = 256u * 1u + i * 2u + 1u;
+                R23[i] = 256u * 2u + i * 3u;
+                R23[50u + i] = 256u * 3u + i * 2u + 1u;
+            }
+            verify_swap_ratio_case<uint16_t>(256u, L, R15);
+            verify_swap_ratio_case<uint16_t>(256u, L, R15);
+            verify_swap_ratio_case<uint16_t>(256u, L, R51);
+            verify_swap_ratio_case<uint16_t>(256u, L, R51);
+            verify_swap_ratio_case<uint16_t>(256u, L, R23);
+            verify_swap_ratio_case<uint16_t>(256u, L, R23);
         }
         // Two blocks with OVERLAPPING local offsets (tests 1C log-domain sum at identical u in blk0 & blk1!)
         {
@@ -1122,8 +1171,27 @@ void test_cauchy_burst_weights_t(const char* name, const std::vector<uint32_t>& 
         }
         REQUIRE(ws.heap_allocations() == allocs);
 
-        // Verify exact Cauchy inverse C^{-1} * C == I_E on random rows (or all rows for E <= 64)
+        // Directly verify all 6 output arrays against brute-force products on sampled rows (all rows for E <= 64)
         const uint32_t row_step = (E <= 64u) ? 1u : (E / 16u);
+        for (uint32_t i = 0u; i < E; i += row_step) {
+            T ref_ay = T{1}, ref_bdy = T{1}, ref_bx = T{1}, ref_adx = T{1};
+            for (uint32_t k = 0u; k < E; ++k) {
+                ref_ay = TestField<T>::mul(ref_ay, static_cast<T>(y[i] ^ x[k]));
+                ref_bx = TestField<T>::mul(ref_bx, static_cast<T>(x[i] ^ y[k]));
+                if (k != i) {
+                    ref_bdy = TestField<T>::mul(ref_bdy, static_cast<T>(y[i] ^ y[k]));
+                    ref_adx = TestField<T>::mul(ref_adx, static_cast<T>(x[i] ^ x[k]));
+                }
+            }
+            REQUIRE(w.A_at_y[i] == ref_ay);
+            REQUIRE(w.B_deriv_at_y[i] == ref_bdy);
+            REQUIRE(w.row_scale[i] == TestField<T>::mul(ref_ay, TestField<T>::inv(ref_bdy)));
+            REQUIRE(w.B_at_x[i] == ref_bx);
+            REQUIRE(w.A_deriv_at_x[i] == ref_adx);
+            REQUIRE(w.col_scale[i] == TestField<T>::mul(ref_bx, TestField<T>::inv(ref_adx)));
+        }
+
+        // Verify exact Cauchy inverse C^{-1} * C == I_E on random rows (or all rows for E <= 64)
         for (uint32_t b = 0u; b < E; b += row_step) {
             for (uint32_t c = 0u; c < E; ++c) {
                 T dot = 0u;
@@ -1336,28 +1404,53 @@ void test_hardening_and_concurrency() {
         REQUIRE(!compute_cauchy_burst_weights_gf8(y129.data(), x129.data(), 129u, cw8, ws));
         REQUIRE(ws.used() == base_used);
 
-        // Test both direct (E = 8) and tree (E = 40) paths
-        for (uint32_t E : {8u, 40u}) {
+        // Test GF8 log-domain singularity rejection (E = 1, 57, 128) + exact ws rollback
+        for (uint32_t E : {1u, 57u, 128u}) {
+            std::vector<uint8_t> y(E), x(E);
+            for (uint32_t i = 0u; i < E; ++i) {
+                y[i] = omega8(static_cast<uint8_t>(i));
+                x[i] = omega8(static_cast<uint8_t>(128u + i));
+            }
+            // Overlap x & y (valid even for E == 1)
+            x[0] = y[0];
+            REQUIRE(!compute_cauchy_burst_weights_gf8(y.data(), x.data(), E, cw8, ws));
+            REQUIRE(ws.used() == base_used);
+            if (E >= 2u) {
+                x[0] = omega8(128u);
+                x[E - 1u] = x[0];
+                REQUIRE(!compute_cauchy_burst_weights_gf8(y.data(), x.data(), E, cw8, ws));
+                REQUIRE(ws.used() == base_used);
+                x[E - 1u] = omega8(static_cast<uint8_t>(128u + E - 1u));
+                y[E - 1u] = y[0];
+                REQUIRE(!compute_cauchy_burst_weights_gf8(y.data(), x.data(), E, cw8, ws));
+                REQUIRE(ws.used() == base_used);
+            }
+        }
+
+        // Test GF16 log-domain (E = 1, 8, 57, 256, 1024) AND SubproductTree (E = 1025) singularity rejection
+        for (uint32_t E : {1u, 8u, 57u, 256u, 1024u, 1025u}) {
             std::vector<uint16_t> y(E), x(E);
             for (uint32_t i = 0u; i < E; ++i) {
                 y[i] = omega16(static_cast<uint16_t>(i));
                 x[i] = omega16(static_cast<uint16_t>(32768u + i));
             }
             CauchyBurstWeights<uint16_t> cw16{};
-            // Duplicate x
-            x[E - 1u] = x[0];
+            // Overlap x & y (valid even for E == 1)
+            x[0] = y[(E > 3u) ? 3u : 0u];
             REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
             REQUIRE(ws.used() == base_used);
-            // Duplicate y
-            x[E - 1u] = omega16(static_cast<uint16_t>(32768u + E - 1u));
-            y[E - 1u] = y[1];
-            REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
-            REQUIRE(ws.used() == base_used);
-            // Overlap x & y
-            y[E - 1u] = omega16(static_cast<uint16_t>(E - 1u));
-            x[0] = y[3];
-            REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
-            REQUIRE(ws.used() == base_used);
+            if (E >= 2u) {
+                // Duplicate x
+                x[0] = omega16(32768u);
+                x[E - 1u] = x[0];
+                REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
+                REQUIRE(ws.used() == base_used);
+                // Duplicate y
+                x[E - 1u] = omega16(static_cast<uint16_t>(32768u + E - 1u));
+                y[E - 1u] = y[1];
+                REQUIRE(!compute_cauchy_burst_weights_gf16(y.data(), x.data(), E, cw16, ws));
+                REQUIRE(ws.used() == base_used);
+            }
         }
     }
 
@@ -1446,7 +1539,51 @@ void test_hardening_and_concurrency() {
         REQUIRE(sp256.A_sp_poly()[256] == 1u);
     }
 
-    std::printf("[PASS] Hardening: OOM rollback, duplicate/singular/out-of-tier rejection, overflow sat, 4T shared merge, GF8 k_s=256\n");
+    // 6g. Concurrent 8-thread FWHT kernel cache initialization & lookup race test (T=512, 1024, 2048)
+    {
+        constexpr uint32_t kThreads = 8u;
+        constexpr uint32_t kT = 2048u;
+        constexpr uint32_t kE = 400u;
+        std::vector<uint32_t> L(kE), R1(kE), R2(kE);
+        for (uint32_t i = 0u; i < kE; ++i) {
+            L[i] = i * 5u;
+            R1[i] = kT + i * 5u + 1u;
+            R2[i] = (i < 200u) ? (kT + i * 3u) : (kT * 3u + (i - 200u) * 3u);
+        }
+
+        // Single-threaded reference after concurrent burst
+        std::vector<Workspace> worker_ws;
+        worker_ws.reserve(kThreads);
+        const size_t need = swap_ratio_locators_workspace_bytes(Tier::Tier16, kT, kE);
+        for (uint32_t w = 0u; w < kThreads; ++w) {
+            worker_ws.emplace_back(need);
+        }
+        std::vector<std::vector<uint16_t>> got_lsys(kThreads), got_rsys(kThreads);
+        ThreadPool pool(kThreads);
+        pool.parallel_for(size_t{kThreads}, [&](uint32_t wid, size_t b, size_t e) noexcept {
+            for (size_t idx = b; idx < e; ++idx) {
+                worker_ws[wid].reset();
+                SwapRatioLocators<uint16_t> loc{};
+                const auto& R = ((idx & 1u) == 0u) ? R1 : R2;
+                REQUIRE(compute_swap_ratio_locators_gf16(kT, L.data(), R.data(), kE, loc, worker_ws[wid]));
+                got_lsys[idx].assign(loc.L_sys, loc.L_sys + kT);
+                got_rsys[idx].assign(loc.R_sys, loc.R_sys + kT);
+            }
+        });
+        Workspace ref_ws(need);
+        SwapRatioLocators<uint16_t> ref1{}, ref2{};
+        REQUIRE(compute_swap_ratio_locators_gf16(kT, L.data(), R1.data(), kE, ref1, ref_ws));
+        std::vector<uint16_t> r1_l(ref1.L_sys, ref1.L_sys + kT), r1_r(ref1.R_sys, ref1.R_sys + kT);
+        ref_ws.reset();
+        REQUIRE(compute_swap_ratio_locators_gf16(kT, L.data(), R2.data(), kE, ref2, ref_ws));
+        std::vector<uint16_t> r2_l(ref2.L_sys, ref2.L_sys + kT), r2_r(ref2.R_sys, ref2.R_sys + kT);
+        for (uint32_t idx = 0u; idx < kThreads; ++idx) {
+            REQUIRE(got_lsys[idx] == (((idx & 1u) == 0u) ? r1_l : r2_l));
+            REQUIRE(got_rsys[idx] == (((idx & 1u) == 0u) ? r1_r : r2_r));
+        }
+    }
+
+    std::printf("[PASS] Hardening: OOM rollback, duplicate/singular/out-of-tier rejection, overflow sat, 4T shared merge, 8T kernel cache\n");
 }
 
 }  // namespace
@@ -1478,8 +1615,8 @@ int main() {
     // Regime C sparse payload merge at top of 2^32 horizon (ends at 0xFFFFFFFFu exactly).
     test_sparse_payload_merge_t<uint32_t>("GF(2^32)-top32", 33u, 0xFF00001Fu, 0x0007FFFFu, 0xD5ull);
 
-    test_cauchy_burst_weights_t<uint8_t>("GF(2^8)", {0u, 1u, 2u, 16u, 32u, 64u, 128u}, 0xE1ull);
-    test_cauchy_burst_weights_t<uint16_t>("GF(2^16)", {0u, 1u, 2u, 16u, 32u, 64u, 128u, 256u}, 0xE2ull);
+    test_cauchy_burst_weights_t<uint8_t>("GF(2^8)", {0u, 1u, 2u, 16u, 32u, 57u, 64u, 128u}, 0xE1ull);
+    test_cauchy_burst_weights_t<uint16_t>("GF(2^16)", {0u, 1u, 2u, 16u, 32u, 57u, 64u, 128u, 256u, 1024u, 1025u}, 0xE2ull);
     test_cauchy_burst_weights_t<uint32_t>("GF(2^32)", {0u, 1u, 2u, 16u, 32u, 64u, 128u, 256u}, 0xE3ull);
 
     test_hardening_and_concurrency();

@@ -8,7 +8,7 @@
 // on AMD Ryzen Threadripper 9980X (64 physical cores, 8 CCDs x 8 cores,
 // 32 MiB L3/CCD, Zen 5, AVX2+GFNI & pure-AVX2).
 //
-// See bench/experiments/RESULTS.md and MATH.md §4 for full measurement tables.
+// See bench/experiments/RESULTS.md and math.md for full measurement tables.
 // Zero external dependencies beyond types.hpp, C++20 constexpr, safe for
 // -Wall -Wextra -Werror -fno-exceptions -fno-rtti and strict baseline ISA.
 

@@ -1185,67 +1185,39 @@ static_assert(verify_tower_cantor32_constexpr(),
 }
 
 // ============================================================================
-// 6. Zero-Safe Montgomery Batch Inversion (All 3 Tiers)
-//    Computes out[i] = in[i]^{-1} with inv(0) = 0, using a single field inverse
-//    and at most 3*n multiplications. `out` must not alias `in`.
+// 6. Zero-Safe Batch Inversion (All 3 Tiers)
+//    Computes out[i] = in[i]^{-1} with inv(0) = 0.
+//    - GF(2^8) and GF(2^16): single-pass direct table lookups (alias-safe).
+//    - GF(2^32): Montgomery batch inversion (1 inverse + <= 3*n log-domain
+//      multiplications; `out` must not alias `in`).
 // ============================================================================
 
 inline void batch_inv_gf8(const uint8_t* in, uint8_t* out, size_t n) noexcept {
-    if (n == 0u) {
+    if (n == 0u || !in || !out) {
         return;
     }
-    if (n == 1u) {
-        out[0] = gf8_inv(in[0]);
-        return;
-    }
-    uint8_t acc = 1u;
+    const uint8_t* const inv_tbl = kGf8Tables.inv_table;
     for (size_t i = 0u; i < n; ++i) {
-        out[i] = acc;
-        if (in[i] != 0u) {
-            acc = gf8_mul(acc, in[i]);
-        }
-    }
-    uint8_t inv_acc = gf8_inv(acc);
-    for (size_t i = n; i-- > 0u;) {
-        if (in[i] != 0u) {
-            const uint8_t prefix = out[i];
-            out[i] = gf8_mul(inv_acc, prefix);
-            inv_acc = gf8_mul(inv_acc, in[i]);
-        } else {
-            out[i] = 0u;
-        }
+        out[i] = inv_tbl[in[i]];
     }
 }
 
 inline void batch_inv_gf16(const uint16_t* in, uint16_t* out, size_t n) noexcept {
-    if (n == 0u) {
+    if (n == 0u || !in || !out) {
         return;
     }
-    if (n == 1u) {
-        out[0] = gf16_inv(in[0]);
-        return;
-    }
-    uint16_t acc = 1u;
+    const auto& tbl = gf16_log_exp_tables();
+    const uint16_t* const log_tbl = tbl.log_table;
+    const uint16_t* const exp_tbl = tbl.exp_table;
     for (size_t i = 0u; i < n; ++i) {
-        out[i] = acc;
-        if (in[i] != 0u) {
-            acc = gf16_mul(acc, in[i]);
-        }
-    }
-    uint16_t inv_acc = gf16_inv(acc);
-    for (size_t i = n; i-- > 0u;) {
-        if (in[i] != 0u) {
-            const uint16_t prefix = out[i];
-            out[i] = gf16_mul(inv_acc, prefix);
-            inv_acc = gf16_mul(inv_acc, in[i]);
-        } else {
-            out[i] = 0u;
-        }
+        const uint16_t v = in[i];
+        const uint16_t inv_v = exp_tbl[kMod65535 - static_cast<uint32_t>(log_tbl[v])];
+        out[i] = (v == 0u) ? uint16_t{0u} : inv_v;
     }
 }
 
 inline void batch_inv_gf32(const uint32_t* in, uint32_t* out, size_t n) noexcept {
-    if (n == 0u) {
+    if (n == 0u || !in || !out) {
         return;
     }
     if (n == 1u) {
@@ -1273,65 +1245,40 @@ inline void batch_inv_gf32(const uint32_t* in, uint32_t* out, size_t n) noexcept
 }
 
 inline void batch_inv_inplace_gf8(uint8_t* data, uint8_t* scratch, size_t n) noexcept {
-    if (n == 0u) {
+    (void)scratch;
+    if (n == 0u || !data) {
         return;
     }
-    if (n == 1u) {
-        data[0] = gf8_inv(data[0]);
-        return;
-    }
-    uint8_t acc = 1u;
+    const uint8_t* const inv_tbl = kGf8Tables.inv_table;
     for (size_t i = 0u; i < n; ++i) {
-        scratch[i] = acc;
-        if (data[i] != 0u) {
-            acc = gf8_mul(acc, data[i]);
-        }
-    }
-    uint8_t inv_acc = gf8_inv(acc);
-    for (size_t i = n; i-- > 0u;) {
-        const uint8_t v = data[i];
-        if (v != 0u) {
-            data[i] = gf8_mul(inv_acc, scratch[i]);
-            inv_acc = gf8_mul(inv_acc, v);
-        } else {
-            data[i] = 0u;
-        }
+        data[i] = inv_tbl[data[i]];
     }
 }
 
 inline void batch_inv_inplace_gf16(uint16_t* data, uint16_t* scratch, size_t n) noexcept {
-    if (n == 0u) {
+    (void)scratch;
+    if (n == 0u || !data) {
         return;
     }
-    if (n == 1u) {
-        data[0] = gf16_inv(data[0]);
-        return;
-    }
-    uint16_t acc = 1u;
+    const auto& tbl = gf16_log_exp_tables();
+    const uint16_t* const log_tbl = tbl.log_table;
+    const uint16_t* const exp_tbl = tbl.exp_table;
     for (size_t i = 0u; i < n; ++i) {
-        scratch[i] = acc;
-        if (data[i] != 0u) {
-            acc = gf16_mul(acc, data[i]);
-        }
-    }
-    uint16_t inv_acc = gf16_inv(acc);
-    for (size_t i = n; i-- > 0u;) {
         const uint16_t v = data[i];
-        if (v != 0u) {
-            data[i] = gf16_mul(inv_acc, scratch[i]);
-            inv_acc = gf16_mul(inv_acc, v);
-        } else {
-            data[i] = 0u;
-        }
+        const uint16_t inv_v = exp_tbl[kMod65535 - static_cast<uint32_t>(log_tbl[v])];
+        data[i] = (v == 0u) ? uint16_t{0u} : inv_v;
     }
 }
 
 inline void batch_inv_inplace_gf32(uint32_t* data, uint32_t* scratch, size_t n) noexcept {
-    if (n == 0u) {
+    if (n == 0u || !data) {
         return;
     }
     if (n == 1u) {
         data[0] = gf32_inv_log(data[0]);
+        return;
+    }
+    if (!scratch) {
         return;
     }
     const auto& tbl = gf16_log_exp_tables();

@@ -496,7 +496,42 @@ void test_field_axioms_and_tables() {
         }
     }
 
-    std::printf("[PASS] Field axioms, GFNI/vpshufb tables, Karatsuba, Frobenius, log/exp, Montgomery batch inv\n");
+    // Exhaustive GF(2^8) (256) & GF(2^16) (65536) batch_inv + alias (out==in) + null-scratch/null-ptr checks
+    {
+        std::vector<uint8_t> all8(256u), out8(256u);
+        for (uint32_t i = 0u; i < 256u; ++i) all8[i] = static_cast<uint8_t>(i);
+        batch_inv_gf8(all8.data(), out8.data(), 256u);
+        for (uint32_t i = 0u; i < 256u; ++i) REQUIRE(out8[i] == gf8_inv(static_cast<uint8_t>(i)));
+        std::vector<uint8_t> alias8 = all8;
+        batch_inv_gf8(alias8.data(), alias8.data(), 256u);
+        REQUIRE(alias8 == out8);
+        std::vector<uint8_t> ip8_null = all8;
+        batch_inv_inplace_gf8(ip8_null.data(), nullptr, 256u);
+        REQUIRE(ip8_null == out8);
+
+        std::vector<uint16_t> all16(65536u), out16(65536u);
+        for (uint32_t i = 0u; i < 65536u; ++i) all16[i] = static_cast<uint16_t>(i);
+        batch_inv_gf16(all16.data(), out16.data(), 65536u);
+        for (uint32_t i = 0u; i < 65536u; ++i) REQUIRE(out16[i] == gf16_inv(static_cast<uint16_t>(i)));
+        std::vector<uint16_t> alias16 = all16;
+        batch_inv_gf16(alias16.data(), alias16.data(), 65536u);
+        REQUIRE(alias16 == out16);
+        std::vector<uint16_t> ip16_null = all16;
+        batch_inv_inplace_gf16(ip16_null.data(), nullptr, 65536u);
+        REQUIRE(ip16_null == out16);
+
+        // Null pointer guards (must be safe no-ops)
+        batch_inv_gf8(nullptr, out8.data(), 4u);
+        batch_inv_gf8(all8.data(), nullptr, 4u);
+        batch_inv_inplace_gf8(nullptr, nullptr, 4u);
+        batch_inv_gf16(nullptr, out16.data(), 4u);
+        batch_inv_gf16(all16.data(), nullptr, 4u);
+        batch_inv_inplace_gf16(nullptr, nullptr, 4u);
+        batch_inv_gf32(nullptr, nullptr, 4u);
+        batch_inv_inplace_gf32(nullptr, nullptr, 4u);
+    }
+
+    std::printf("[PASS] Field axioms, GFNI/vpshufb tables, Karatsuba, Frobenius, log/exp, batch inv\n");
 }
 
 // ============================================================================

@@ -14,10 +14,12 @@
 
 #include "poly/poly_trees.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace cheetah::poly {
 
@@ -45,12 +47,57 @@ constexpr size_t kSatMaxWsBytes =
     return (r == 0u) ? kSatMaxWsBytes : r;
 }
 
+// Lock-free, zero-ctor, zero-__cxa_guard lazy cache for constant FWHT locator
+// kernel spectra k0_hat (shift = 0) and Block-1 ks1_hat (shift = omega(2^t)).
+// Every t >= 1 slice starts on a 64-byte boundary (multiple of 16 uint32_t).
+[[nodiscard]] constexpr size_t fwht_cache_offset(uint32_t t) noexcept {
+    return (t <= 4u) ? (static_cast<size_t>(t - 1u) * 16u)
+                     : ((size_t{1u} << t) + 32u);
+}
+
+alignas(64) uint32_t g_k0_hat_gf8[544]{};        // t = 1..8 (T = 2..256)
+std::atomic<uint32_t> g_k0_state_gf8[9]{};
+
+alignas(64) uint32_t g_ks1_hat_gf8[288]{};       // t = 1..7 (T = 2..128, shift = omega8(1<<t))
+std::atomic<uint32_t> g_ks1_state_gf8[8]{};
+
+alignas(64) uint32_t g_k0_hat_gf16[131104]{};    // t = 1..16 (T = 2..65536)
+std::atomic<uint32_t> g_k0_state_gf16[17]{};
+
+alignas(64) uint32_t g_ks1_hat_gf16[65568]{};    // t = 1..15 (T = 2..32768, shift = omega16(1<<t))
+std::atomic<uint32_t> g_ks1_state_gf16[16]{};
+
+template <typename BuildFn>
+[[nodiscard]] const uint32_t* get_or_build_cached_kernel(uint32_t t,
+                                                         uint32_t* pool,
+                                                         std::atomic<uint32_t>* states,
+                                                         BuildFn&& build_fn) noexcept {
+    uint32_t* const dst = pool + fwht_cache_offset(t);
+    std::atomic<uint32_t>& st = states[t];
+    if (st.load(std::memory_order_acquire) == 2u) {
+        return dst;
+    }
+    uint32_t expected = 0u;
+    if (st.compare_exchange_strong(
+            expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        build_fn(dst);
+        st.store(2u, std::memory_order_release);
+        st.notify_all();
+    } else {
+        while (st.load(std::memory_order_acquire) != 2u) {
+            st.wait(1u, std::memory_order_acquire);
+        }
+    }
+    return dst;
+}
+
 template <typename T>
 struct LocTraits;
 
 template <>
 struct LocTraits<uint8_t> {
     static constexpr uint32_t kMaxDomain = 256u;
+    static constexpr uint32_t kMod = kMod255;
     static inline uint8_t mul(uint8_t a, uint8_t b) noexcept { return gf8_mul(a, b); }
     static inline uint8_t omega(uint32_t idx) noexcept { return omega8(static_cast<uint8_t>(idx)); }
     static inline uint8_t eval_s(uint32_t j, uint8_t x) noexcept { return eval_s_gf8(j, x); }
@@ -78,23 +125,42 @@ struct LocTraits<uint8_t> {
     static inline bool eval_deriv(const SubproductTree<uint8_t>& t, uint8_t* o, Workspace& ws) noexcept {
         return eval_derivative_at_roots_gf8(t, o, ws);
     }
-    static inline void eval_fwht(const uint8_t* mask, size_t n, uint8_t sh, uint8_t* o, uint32_t* scr2n) noexcept {
-        eval_locator_gf8_fwht(mask, n, sh, o, scr2n);
+    static inline void eval_fwht_precomputed(const uint8_t* mask, size_t n, const uint32_t* k_hat, uint8_t* o, uint32_t* scr) noexcept {
+        eval_locator_gf8_fwht_precomputed(mask, n, k_hat, o, scr);
     }
     static inline void build_kernel(size_t n, uint8_t sh, uint32_t* out_hat) noexcept {
         build_locator_fwht_kernel_gf8(n, sh, out_hat);
+    }
+    static inline const uint32_t* cached_k0_hat(uint32_t t) noexcept {
+        if (t == 0u || t > 8u) {
+            return nullptr;
+        }
+        return get_or_build_cached_kernel(t, g_k0_hat_gf8, g_k0_state_gf8, [t](uint32_t* dst) noexcept {
+            build_locator_fwht_kernel_gf8(size_t{1u} << t, uint8_t{0u}, dst);
+        });
+    }
+    static inline const uint32_t* cached_ks_hat(uint32_t t, uint32_t blk) noexcept {
+        if (blk != 1u || t == 0u || t > 7u) {
+            return nullptr;
+        }
+        return get_or_build_cached_kernel(t, g_ks1_hat_gf8, g_ks1_state_gf8, [t](uint32_t* dst) noexcept {
+            build_locator_fwht_kernel_gf8(size_t{1u} << t, omega8(static_cast<uint8_t>(1u << t)), dst);
+        });
     }
     static inline void fwht(uint32_t* d, size_t n) noexcept { fwht_mod255(d, n); }
     static inline void mul_mod_arr(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
         mul_mod255_array(dst, rhs, n);
     }
     static inline uint32_t add_mod(uint32_t a, uint32_t b) noexcept { return add_mod255(a, b); }
-    static inline uint8_t exp_canon(uint32_t e) noexcept { return kGf8Tables.exp_table[e]; }
+    static inline uint32_t canon_mod(uint32_t v) noexcept { return canon_mod255(v); }
+    static inline const uint8_t* log_table() noexcept { return kGf8Tables.log_table; }
+    static inline const uint8_t* exp_table() noexcept { return kGf8Tables.exp_table; }
 };
 
 template <>
 struct LocTraits<uint16_t> {
     static constexpr uint32_t kMaxDomain = 65536u;
+    static constexpr uint32_t kMod = kMod65535;
     static inline uint16_t mul(uint16_t a, uint16_t b) noexcept { return gf16_mul_log(a, b); }
     static inline uint16_t omega(uint32_t idx) noexcept { return omega16(static_cast<uint16_t>(idx)); }
     static inline uint16_t eval_s(uint32_t j, uint16_t x) noexcept { return eval_s_gf16(j, x); }
@@ -122,18 +188,36 @@ struct LocTraits<uint16_t> {
     static inline bool eval_deriv(const SubproductTree<uint16_t>& t, uint16_t* o, Workspace& ws) noexcept {
         return eval_derivative_at_roots_gf16(t, o, ws);
     }
-    static inline void eval_fwht(const uint8_t* mask, size_t n, uint16_t sh, uint16_t* o, uint32_t* scr2n) noexcept {
-        eval_locator_gf16_fwht(mask, n, sh, o, scr2n);
+    static inline void eval_fwht_precomputed(const uint8_t* mask, size_t n, const uint32_t* k_hat, uint16_t* o, uint32_t* scr) noexcept {
+        eval_locator_gf16_fwht_precomputed(mask, n, k_hat, o, scr);
     }
     static inline void build_kernel(size_t n, uint16_t sh, uint32_t* out_hat) noexcept {
         build_locator_fwht_kernel_gf16(n, sh, out_hat);
+    }
+    static inline const uint32_t* cached_k0_hat(uint32_t t) noexcept {
+        if (t == 0u || t > 16u) {
+            return nullptr;
+        }
+        return get_or_build_cached_kernel(t, g_k0_hat_gf16, g_k0_state_gf16, [t](uint32_t* dst) noexcept {
+            build_locator_fwht_kernel_gf16(size_t{1u} << t, uint16_t{0u}, dst);
+        });
+    }
+    static inline const uint32_t* cached_ks_hat(uint32_t t, uint32_t blk) noexcept {
+        if (blk != 1u || t == 0u || t > 15u) {
+            return nullptr;
+        }
+        return get_or_build_cached_kernel(t, g_ks1_hat_gf16, g_ks1_state_gf16, [t](uint32_t* dst) noexcept {
+            build_locator_fwht_kernel_gf16(size_t{1u} << t, omega16(static_cast<uint16_t>(1u << t)), dst);
+        });
     }
     static inline void fwht(uint32_t* d, size_t n) noexcept { fwht_mod65535(d, n); }
     static inline void mul_mod_arr(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
         mul_mod65535_array(dst, rhs, n);
     }
     static inline uint32_t add_mod(uint32_t a, uint32_t b) noexcept { return add_mod65535(a, b); }
-    static inline uint16_t exp_canon(uint32_t e) noexcept { return gf16_log_exp_tables().exp_table[e]; }
+    static inline uint32_t canon_mod(uint32_t v) noexcept { return canon_mod65535(v); }
+    static inline const uint16_t* log_table() noexcept { return gf16_log_exp_tables().log_table; }
+    static inline const uint16_t* exp_table() noexcept { return gf16_log_exp_tables().exp_table; }
 };
 
 template <>
@@ -199,34 +283,64 @@ bool compute_swap_ratio_direct_t(uint32_t T_domain,
         r_elems[i] = LocTraits<T>::omega(repair_coords[i]);
     }
 
-    for (uint32_t m = 0u; m < T_domain; ++m) {
-        const T xm = LocTraits<T>::omega(m);
-        T acc_l = T{1};
-        T acc_r = T{1};
-        for (uint32_t i = 0u; i < e0; ++i) {
-            const T dl = static_cast<T>(xm ^ l_elems[i]);
-            if (dl != 0u) {
-                acc_l = LocTraits<T>::mul(acc_l, dl);
+    if constexpr (!std::is_same_v<T, uint32_t>) {
+        // Branchless log-domain accumulation (e0 <= 32 -> sum <= 32 * 65534 << 2^32).
+        // Because log_table[0] == 0, the single zero difference at m == lost_sys[i]
+        // (and i == j in R'(r_j)) naturally contributes 0, yielding exact derivatives!
+        const T* const log_tbl = LocTraits<T>::log_table();
+        const T* const exp_tbl = LocTraits<T>::exp_table();
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            const T xm = LocTraits<T>::omega(m);
+            uint32_t sum_l = 0u;
+            uint32_t sum_r = 0u;
+            for (uint32_t i = 0u; i < e0; ++i) {
+                sum_l += static_cast<uint32_t>(log_tbl[static_cast<T>(xm ^ l_elems[i])]);
+                sum_r += static_cast<uint32_t>(log_tbl[static_cast<T>(xm ^ r_elems[i])]);
             }
-            const T dr = static_cast<T>(xm ^ r_elems[i]);
-            acc_r = LocTraits<T>::mul(acc_r, dr);
+            out.L_sys[m] = exp_tbl[LocTraits<T>::canon_mod(sum_l)];
+            out.R_sys[m] = exp_tbl[LocTraits<T>::canon_mod(sum_r)];
         }
-        out.L_sys[m] = acc_l;
-        out.R_sys[m] = acc_r;
-    }
-
-    for (uint32_t j = 0u; j < e0; ++j) {
-        const T xj = r_elems[j];
-        T acc_l = T{1};
-        T acc_rd = T{1};
-        for (uint32_t i = 0u; i < e0; ++i) {
-            acc_l = LocTraits<T>::mul(acc_l, static_cast<T>(xj ^ l_elems[i]));
-            if (i != j) {
-                acc_rd = LocTraits<T>::mul(acc_rd, static_cast<T>(xj ^ r_elems[i]));
+        for (uint32_t j = 0u; j < e0; ++j) {
+            const T xj = r_elems[j];
+            uint32_t sum_l = 0u;
+            uint32_t sum_rd = 0u;
+            for (uint32_t i = 0u; i < e0; ++i) {
+                sum_l += static_cast<uint32_t>(log_tbl[static_cast<T>(xj ^ l_elems[i])]);
+                sum_rd += static_cast<uint32_t>(log_tbl[static_cast<T>(xj ^ r_elems[i])]);
             }
+            out.L_rep[j] = exp_tbl[LocTraits<T>::canon_mod(sum_l)];
+            out.R_deriv_rep[j] = exp_tbl[LocTraits<T>::canon_mod(sum_rd)];
         }
-        out.L_rep[j] = acc_l;
-        out.R_deriv_rep[j] = acc_rd;
+    } else {
+        const auto& tbl = gf16_log_exp_tables();
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            const uint32_t xm = omega32(m);
+            uint32_t acc_l = 1u;
+            uint32_t acc_r = 1u;
+            for (uint32_t i = 0u; i < e0; ++i) {
+                const uint32_t dl = xm ^ l_elems[i];
+                if (dl != 0u) {
+                    acc_l = gf32_mul_log_with_tables(acc_l, dl, tbl);
+                }
+                const uint32_t dr = xm ^ r_elems[i];
+                acc_r = gf32_mul_log_with_tables(acc_r, dr, tbl);
+            }
+            out.L_sys[m] = acc_l;
+            out.R_sys[m] = acc_r;
+        }
+        for (uint32_t j = 0u; j < e0; ++j) {
+            const uint32_t xj = r_elems[j];
+            uint32_t acc_l = 1u;
+            uint32_t acc_rd = 1u;
+            for (uint32_t i = 0u; i < e0; ++i) {
+                acc_l = gf32_mul_log_with_tables(acc_l, xj ^ l_elems[i], tbl);
+                if (i != j) {
+                    acc_rd = gf32_mul_log_with_tables(acc_rd, xj ^ r_elems[i], tbl);
+                }
+            }
+            out.L_rep[j] = acc_l;
+            out.R_deriv_rep[j] = acc_rd;
+        }
     }
     return true;
 }
@@ -469,31 +583,34 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
             return true;
         }
 
-        uint32_t* k0_hat = ws.alloc<uint32_t>(T_domain);
-        uint32_t* ks0_hat = ws.alloc<uint32_t>(T_domain);
+        const uint32_t* k0_hat = LocTraits<T>::cached_k0_hat(t);
+        const uint32_t* ks0_hat = LocTraits<T>::cached_ks_hat(t, blk0);
+        uint32_t* ks0_ws = (ks0_hat == nullptr) ? ws.alloc<uint32_t>(T_domain) : nullptr;
         uint32_t* buf_a = ws.alloc<uint32_t>(T_domain);
         uint32_t* buf_b = ws.alloc<uint32_t>(T_domain);
-        if (!k0_hat || !ks0_hat || !buf_a || !buf_b) {
+        if (!k0_hat || (ks0_hat == nullptr && !ks0_ws) || !buf_a || !buf_b) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<T>{};
             return false;
         }
+        if (ks0_hat == nullptr) {
+            LocTraits<T>::build_kernel(T_domain, shift0, ks0_ws);
+            ks0_hat = ks0_ws;
+        }
+        const T* const exp_tbl = LocTraits<T>::exp_table();
 
-        LocTraits<T>::build_kernel(T_domain, T{0}, k0_hat);
-        LocTraits<T>::build_kernel(T_domain, shift0, ks0_hat);
-
-        // L_sys & L_rep from shared A_hat = H(l_mask)
+        // L_sys & L_rep from shared A_hat = H(l_mask) (cached k0_hat & ks0_hat are strictly read-only)
         for (uint32_t m = 0u; m < T_domain; ++m) buf_a[m] = l_mask[m];
         LocTraits<T>::fwht(buf_a, T_domain);
         std::memcpy(buf_b, buf_a, static_cast<size_t>(T_domain) * sizeof(uint32_t));
         LocTraits<T>::mul_mod_arr(buf_b, k0_hat, T_domain);
         LocTraits<T>::fwht(buf_b, T_domain);
-        for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = LocTraits<T>::exp_canon(buf_b[m]);
+        for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = exp_tbl[buf_b[m]];
 
         LocTraits<T>::mul_mod_arr(buf_a, ks0_hat, T_domain);
         LocTraits<T>::fwht(buf_a, T_domain);
         for (uint32_t i = 0u; i < e0; ++i) {
-            out.L_rep[i] = LocTraits<T>::exp_canon(buf_a[repair_coords[i] & blk_mask]);
+            out.L_rep[i] = exp_tbl[buf_a[repair_coords[i] & blk_mask]];
         }
 
         // R_deriv_rep & R_sys from shared B0_hat = H(r_mask)
@@ -503,32 +620,38 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         LocTraits<T>::mul_mod_arr(buf_b, k0_hat, T_domain);
         LocTraits<T>::fwht(buf_b, T_domain);
         for (uint32_t i = 0u; i < e0; ++i) {
-            out.R_deriv_rep[i] = LocTraits<T>::exp_canon(buf_b[repair_coords[i] & blk_mask]);
+            out.R_deriv_rep[i] = exp_tbl[buf_b[repair_coords[i] & blk_mask]];
         }
 
         LocTraits<T>::mul_mod_arr(buf_a, ks0_hat, T_domain);
         LocTraits<T>::fwht(buf_a, T_domain);
-        for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = LocTraits<T>::exp_canon(buf_a[m]);
+        for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = exp_tbl[buf_a[m]];
         return true;
     }
 
     if (num_blks == 2u) {
-        // 2-block log-domain collapsed FWHT (Theorem 1C): 13 FWHTs total (9 when e0 == T),
-        // zero gf_mul combine passes! Note build_kernel already bakes in T^{-1} mod M.
+        // 2-block log-domain collapsed FWHT (Theorem 1C): reuses cached read-only k0_hat
+        // (and cached Block-1 ks1_hat whenever blk0 == 1, blk1 == 1, or (blk0 ^ blk1) == 1).
         const T shift0 = LocTraits<T>::omega(blk0 << t);
         const T shift1 = LocTraits<T>::omega(blk1 << t);
         const T rel_shift = static_cast<T>(shift0 ^ shift1);
 
+        const uint32_t* k0_hat = LocTraits<T>::cached_k0_hat(t);
+        const uint32_t* ks0_hat = LocTraits<T>::cached_ks_hat(t, blk0);
+        const uint32_t* ks1_hat = LocTraits<T>::cached_ks_hat(t, blk1);
+        const uint32_t* krel_hat = LocTraits<T>::cached_ks_hat(t, blk0 ^ blk1);
+
         uint8_t* r0_mask = ws.alloc_zeroed<uint8_t>(T_domain);
         uint8_t* r1_mask = ws.alloc_zeroed<uint8_t>(T_domain);
-        uint32_t* k0_hat = ws.alloc<uint32_t>(T_domain);
-        uint32_t* ks0_hat = ws.alloc<uint32_t>(T_domain);
-        uint32_t* ks1_hat = ws.alloc<uint32_t>(T_domain);
+        uint32_t* ks0_ws = (ks0_hat == nullptr) ? ws.alloc<uint32_t>(T_domain) : nullptr;
+        uint32_t* ks1_ws = (ks1_hat == nullptr) ? ws.alloc<uint32_t>(T_domain) : nullptr;
         uint32_t* b0_hat = ws.alloc<uint32_t>(T_domain);
         uint32_t* b1_hat = ws.alloc<uint32_t>(T_domain);
         uint32_t* work = ws.alloc<uint32_t>(T_domain);
-        if (!r0_mask || !r1_mask || !k0_hat || !ks0_hat || !ks1_hat ||
-            !b0_hat || !b1_hat || !work) {
+        uint32_t* tmp = ws.alloc<uint32_t>(T_domain);
+        if (!k0_hat || !r0_mask || !r1_mask ||
+            (ks0_hat == nullptr && !ks0_ws) || (ks1_hat == nullptr && !ks1_ws) ||
+            !b0_hat || !b1_hat || !work || !tmp) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<T>{};
             return false;
@@ -546,11 +669,17 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         }
 
         const size_t n_bytes = static_cast<size_t>(T_domain) * sizeof(uint32_t);
-        LocTraits<T>::build_kernel(T_domain, T{0}, k0_hat);
-        LocTraits<T>::build_kernel(T_domain, shift0, ks0_hat);
-        LocTraits<T>::build_kernel(T_domain, shift1, ks1_hat);
+        if (ks0_hat == nullptr) {
+            LocTraits<T>::build_kernel(T_domain, shift0, ks0_ws);
+            ks0_hat = ks0_ws;
+        }
+        if (ks1_hat == nullptr) {
+            LocTraits<T>::build_kernel(T_domain, shift1, ks1_ws);
+            ks1_hat = ks1_ws;
+        }
+        const T* const exp_tbl = LocTraits<T>::exp_table();
 
-        // Step A: L_sys & L_rep across blk0 and blk1.
+        // Step A: L_sys & L_rep across blk0 and blk1 (k0_hat, ks0_hat, ks1_hat are read-only).
         if (e0 == T_domain) {
             const T s0 = LocTraits<T>::eval_s(t, shift0);
             const T s1 = LocTraits<T>::eval_s(t, shift1);
@@ -565,14 +694,14 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
             std::memcpy(work, b0_hat, n_bytes);
             LocTraits<T>::mul_mod_arr(work, k0_hat, T_domain);
             LocTraits<T>::fwht(work, T_domain);
-            for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = LocTraits<T>::exp_canon(work[m]);
+            for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = exp_tbl[work[m]];
 
             std::memcpy(work, b0_hat, n_bytes);
             LocTraits<T>::mul_mod_arr(work, ks0_hat, T_domain);
             LocTraits<T>::fwht(work, T_domain);
             for (uint32_t i = 0u; i < e0; ++i) {
                 if ((repair_coords[i] >> t) == blk0) {
-                    out.L_rep[i] = LocTraits<T>::exp_canon(work[repair_coords[i] & blk_mask]);
+                    out.L_rep[i] = exp_tbl[work[repair_coords[i] & blk_mask]];
                 }
             }
 
@@ -580,7 +709,7 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
             LocTraits<T>::fwht(b0_hat, T_domain);
             for (uint32_t i = 0u; i < e0; ++i) {
                 if ((repair_coords[i] >> t) == blk1) {
-                    out.L_rep[i] = LocTraits<T>::exp_canon(b0_hat[repair_coords[i] & blk_mask]);
+                    out.L_rep[i] = exp_tbl[b0_hat[repair_coords[i] & blk_mask]];
                 }
             }
         }
@@ -594,35 +723,47 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         LocTraits<T>::fwht(b1_hat, T_domain);
 
         // Step C: R_sys = exp(H(B0_hat * K_s0_hat + B1_hat * K_s1_hat mod M)).
-        // Both mul_mod_arr outputs are strictly canonical (< M), preventing uint32 overflow!
-        LocTraits<T>::mul_mod_arr(ks0_hat, b0_hat, T_domain);
-        LocTraits<T>::mul_mod_arr(ks1_hat, b1_hat, T_domain);
+        // Uses scratch `work` & `tmp` so cached ks0_hat/ks1_hat are NEVER mutated.
+        std::memcpy(work, b0_hat, n_bytes);
+        LocTraits<T>::mul_mod_arr(work, ks0_hat, T_domain);
+        std::memcpy(tmp, b1_hat, n_bytes);
+        LocTraits<T>::mul_mod_arr(tmp, ks1_hat, T_domain);
         for (uint32_t m = 0u; m < T_domain; ++m) {
-            ks0_hat[m] = LocTraits<T>::add_mod(ks0_hat[m], ks1_hat[m]);
+            work[m] = LocTraits<T>::add_mod(work[m], tmp[m]);
         }
-        LocTraits<T>::fwht(ks0_hat, T_domain);
-        for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = LocTraits<T>::exp_canon(ks0_hat[m]);
+        LocTraits<T>::fwht(work, T_domain);
+        for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = exp_tbl[work[m]];
 
-        // Step D: Build K_rel_hat (reusing dead ks0_hat buffer).
-        LocTraits<T>::build_kernel(T_domain, rel_shift, ks0_hat);
+        // Step D: Obtain K_rel_hat (cached if (blk0 ^ blk1) == 1, else reuse dead ks0_ws / ks1_ws).
+        if (krel_hat == nullptr) {
+            uint32_t* krel_ws = (ks0_ws != nullptr) ? ks0_ws :
+                                (ks1_ws != nullptr) ? ks1_ws : ws.alloc<uint32_t>(T_domain);
+            if (!krel_ws) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<T>{};
+                return false;
+            }
+            LocTraits<T>::build_kernel(T_domain, rel_shift, krel_ws);
+            krel_hat = krel_ws;
+        }
 
         // Step E: R_deriv_rep on blk0 = exp(H(B0_hat * K_0_hat + B1_hat * K_rel_hat mod M)).
         std::memcpy(work, b0_hat, n_bytes);
         LocTraits<T>::mul_mod_arr(work, k0_hat, T_domain);
-        std::memcpy(ks1_hat, b1_hat, n_bytes);
-        LocTraits<T>::mul_mod_arr(ks1_hat, ks0_hat, T_domain);
+        std::memcpy(tmp, b1_hat, n_bytes);
+        LocTraits<T>::mul_mod_arr(tmp, krel_hat, T_domain);
         for (uint32_t m = 0u; m < T_domain; ++m) {
-            work[m] = LocTraits<T>::add_mod(work[m], ks1_hat[m]);
+            work[m] = LocTraits<T>::add_mod(work[m], tmp[m]);
         }
         LocTraits<T>::fwht(work, T_domain);
         for (uint32_t i = 0u; i < e0; ++i) {
             if ((repair_coords[i] >> t) == blk0) {
-                out.R_deriv_rep[i] = LocTraits<T>::exp_canon(work[repair_coords[i] & blk_mask]);
+                out.R_deriv_rep[i] = exp_tbl[work[repair_coords[i] & blk_mask]];
             }
         }
 
         // Step F: R_deriv_rep on blk1 = exp(H(B0_hat * K_rel_hat + B1_hat * K_0_hat mod M)).
-        LocTraits<T>::mul_mod_arr(b0_hat, ks0_hat, T_domain);
+        LocTraits<T>::mul_mod_arr(b0_hat, krel_hat, T_domain);
         LocTraits<T>::mul_mod_arr(b1_hat, k0_hat, T_domain);
         for (uint32_t m = 0u; m < T_domain; ++m) {
             b0_hat[m] = LocTraits<T>::add_mod(b0_hat[m], b1_hat[m]);
@@ -630,26 +771,27 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         LocTraits<T>::fwht(b0_hat, T_domain);
         for (uint32_t i = 0u; i < e0; ++i) {
             if ((repair_coords[i] >> t) == blk1) {
-                out.R_deriv_rep[i] = LocTraits<T>::exp_canon(b0_hat[repair_coords[i] & blk_mask]);
+                out.R_deriv_rep[i] = exp_tbl[b0_hat[repair_coords[i] & blk_mask]];
             }
         }
         return true;
     }
 
-    // Multi-block (>= 3 blocks) / scattered repairs: L_sys via FWHT + Binary Subproduct Tree for R(x).
-    uint32_t* fwht_scr = ws.alloc<uint32_t>(size_t{2u} * T_domain);
-    if (!fwht_scr) {
-        ws.rewind(start_mark);
-        out = SwapRatioLocators<T>{};
-        if (out_r_tree) *out_r_tree = SubproductTree<T>{};
-        return false;
-    }
+    // Multi-block (>= 3 blocks) / scattered repairs: L_sys via cached-kernel FWHT + Binary Subproduct Tree for R(x).
     if (e0 == T_domain) {
         for (uint32_t m = 0u; m < T_domain; ++m) {
             out.L_sys[m] = T{1};
         }
     } else {
-        LocTraits<T>::eval_fwht(l_mask, T_domain, T{0}, out.L_sys, fwht_scr);
+        const uint32_t* k0_hat = LocTraits<T>::cached_k0_hat(t);
+        uint32_t* fwht_scr = ws.alloc<uint32_t>(T_domain);
+        if (!k0_hat || !fwht_scr) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<T>{};
+            if (out_r_tree) *out_r_tree = SubproductTree<T>{};
+            return false;
+        }
+        LocTraits<T>::eval_fwht_precomputed(l_mask, T_domain, k0_hat, out.L_sys, fwht_scr);
     }
 
     SubproductTree<T> local_r_tree{};
@@ -755,32 +897,157 @@ bool compute_cauchy_burst_weights_t(const T* y_erased,
         return false;
     }
 
-    if (E <= 32u) {
-        for (uint32_t b = 0u; b < E; ++b) {
-            const T yb = y_erased[b];
-            T ay = T{1};
-            T bdy = T{1};
-            for (uint32_t k = 0u; k < E; ++k) {
-                ay = LocTraits<T>::mul(ay, static_cast<T>(yb ^ x_repairs[k]));
-                if (k != b) {
-                    bdy = LocTraits<T>::mul(bdy, static_cast<T>(yb ^ y_erased[k]));
-                }
+    if constexpr (!std::is_same_v<T, uint32_t>) {
+        // Fast symmetric log-domain path for GF(2^8) (all valid E <= 128) and GF(2^16) (E <= 1024).
+        // Exploits y[b]^x[a] == x[a]^y[b] and pairwise y[b]^y[k], x[a]^x[k] symmetry to compute
+        // all 6 outputs directly in Z_{255} / Z_{65535} with ZERO SubproductTrees & ZERO batch_inv!
+        // Max sum: 1024 * 65534 = 67,106,816 << 2^32 (no modular reduction inside inner loops).
+        constexpr uint32_t kLogDirectMaxE = std::is_same_v<T, uint8_t> ? 128u : 1024u;
+        if (E <= kLogDirectMaxE) {
+            Workspace::Scope log_scope(ws);
+            uint32_t* sums = ws.alloc_zeroed<uint32_t>(static_cast<size_t>(4u) * E);
+            if (!sums) {
+                ws.rewind(start_mark);
+                out = CauchyBurstWeights<T>{};
+                return false;
             }
-            out.A_at_y[b] = ay;
-            out.B_deriv_at_y[b] = bdy;
+            uint32_t* const sum_A_y = sums;
+            uint32_t* const sum_B_x = sums + E;
+            uint32_t* const sum_Bd_y = sums + static_cast<size_t>(2u) * E;
+            uint32_t* const sum_Ad_x = sums + static_cast<size_t>(3u) * E;
+
+            const T* const log_tbl = LocTraits<T>::log_table();
+            const T* const exp_tbl = LocTraits<T>::exp_table();
+            constexpr uint32_t kMod = LocTraits<T>::kMod;
+
+            // Cross terms: d = y[b] ^ x[a] contributes identically to A(y[b]) and B(x[a]).
+            for (uint32_t b = 0u; b < E; ++b) {
+                const T yb = y_erased[b];
+                uint32_t s_ay = 0u;
+                for (uint32_t a = 0u; a < E; ++a) {
+                    const T d = static_cast<T>(yb ^ x_repairs[a]);
+                    if (d == 0u) {
+                        ws.rewind(start_mark);
+                        out = CauchyBurstWeights<T>{};
+                        return false;
+                    }
+                    const uint32_t ld = static_cast<uint32_t>(log_tbl[d]);
+                    s_ay += ld;
+                    sum_B_x[a] += ld;
+                }
+                sum_A_y[b] = s_ay;
+            }
+
+            // Symmetric y-derivatives: d = y[b] ^ y[k] for 0 <= b < k < E.
+            for (uint32_t b = 0u; b < E; ++b) {
+                const T yb = y_erased[b];
+                uint32_t s_bd = sum_Bd_y[b];
+                for (uint32_t k = b + 1u; k < E; ++k) {
+                    const T d = static_cast<T>(yb ^ y_erased[k]);
+                    if (d == 0u) {
+                        ws.rewind(start_mark);
+                        out = CauchyBurstWeights<T>{};
+                        return false;
+                    }
+                    const uint32_t ld = static_cast<uint32_t>(log_tbl[d]);
+                    s_bd += ld;
+                    sum_Bd_y[k] += ld;
+                }
+                sum_Bd_y[b] = s_bd;
+            }
+
+            // Symmetric x-derivatives: d = x[a] ^ x[k] for 0 <= a < k < E.
+            for (uint32_t a = 0u; a < E; ++a) {
+                const T xa = x_repairs[a];
+                uint32_t s_ad = sum_Ad_x[a];
+                for (uint32_t k = a + 1u; k < E; ++k) {
+                    const T d = static_cast<T>(xa ^ x_repairs[k]);
+                    if (d == 0u) {
+                        ws.rewind(start_mark);
+                        out = CauchyBurstWeights<T>{};
+                        return false;
+                    }
+                    const uint32_t ld = static_cast<uint32_t>(log_tbl[d]);
+                    s_ad += ld;
+                    sum_Ad_x[k] += ld;
+                }
+                sum_Ad_x[a] = s_ad;
+            }
+
+            // Final pass: canonicalize mod M and emit all 6 outputs directly via exp_tbl.
+            // la, lbd in [0, kMod - 1] -> la + kMod - lbd in [1, 2*kMod - 1] (always in bounds!).
+            for (uint32_t i = 0u; i < E; ++i) {
+                const uint32_t la = LocTraits<T>::canon_mod(sum_A_y[i]);
+                const uint32_t lbd = LocTraits<T>::canon_mod(sum_Bd_y[i]);
+                const uint32_t lb = LocTraits<T>::canon_mod(sum_B_x[i]);
+                const uint32_t lad = LocTraits<T>::canon_mod(sum_Ad_x[i]);
+                out.A_at_y[i] = exp_tbl[la];
+                out.B_deriv_at_y[i] = exp_tbl[lbd];
+                out.row_scale[i] = exp_tbl[la + kMod - lbd];
+                out.B_at_x[i] = exp_tbl[lb];
+                out.A_deriv_at_x[i] = exp_tbl[lad];
+                out.col_scale[i] = exp_tbl[lb + kMod - lad];
+            }
+            return true;
         }
-        for (uint32_t a = 0u; a < E; ++a) {
-            const T xa = x_repairs[a];
-            T bx = T{1};
-            T adx = T{1};
-            for (uint32_t k = 0u; k < E; ++k) {
-                bx = LocTraits<T>::mul(bx, static_cast<T>(xa ^ y_erased[k]));
-                if (k != a) {
-                    adx = LocTraits<T>::mul(adx, static_cast<T>(xa ^ x_repairs[k]));
+    }
+
+    if (E <= 32u) {
+        if constexpr (std::is_same_v<T, uint32_t>) {
+            const auto& tbl = gf16_log_exp_tables();
+            for (uint32_t b = 0u; b < E; ++b) {
+                const uint32_t yb = y_erased[b];
+                uint32_t ay = 1u;
+                uint32_t bdy = 1u;
+                for (uint32_t k = 0u; k < E; ++k) {
+                    ay = gf32_mul_log_with_tables(ay, yb ^ x_repairs[k], tbl);
+                    if (k != b) {
+                        bdy = gf32_mul_log_with_tables(bdy, yb ^ y_erased[k], tbl);
+                    }
                 }
+                out.A_at_y[b] = ay;
+                out.B_deriv_at_y[b] = bdy;
             }
-            out.B_at_x[a] = bx;
-            out.A_deriv_at_x[a] = adx;
+            for (uint32_t a = 0u; a < E; ++a) {
+                const uint32_t xa = x_repairs[a];
+                uint32_t bx = 1u;
+                uint32_t adx = 1u;
+                for (uint32_t k = 0u; k < E; ++k) {
+                    bx = gf32_mul_log_with_tables(bx, xa ^ y_erased[k], tbl);
+                    if (k != a) {
+                        adx = gf32_mul_log_with_tables(adx, xa ^ x_repairs[k], tbl);
+                    }
+                }
+                out.B_at_x[a] = bx;
+                out.A_deriv_at_x[a] = adx;
+            }
+        } else {
+            for (uint32_t b = 0u; b < E; ++b) {
+                const T yb = y_erased[b];
+                T ay = T{1};
+                T bdy = T{1};
+                for (uint32_t k = 0u; k < E; ++k) {
+                    ay = LocTraits<T>::mul(ay, static_cast<T>(yb ^ x_repairs[k]));
+                    if (k != b) {
+                        bdy = LocTraits<T>::mul(bdy, static_cast<T>(yb ^ y_erased[k]));
+                    }
+                }
+                out.A_at_y[b] = ay;
+                out.B_deriv_at_y[b] = bdy;
+            }
+            for (uint32_t a = 0u; a < E; ++a) {
+                const T xa = x_repairs[a];
+                T bx = T{1};
+                T adx = T{1};
+                for (uint32_t k = 0u; k < E; ++k) {
+                    bx = LocTraits<T>::mul(bx, static_cast<T>(xa ^ y_erased[k]));
+                    if (k != a) {
+                        adx = LocTraits<T>::mul(adx, static_cast<T>(xa ^ x_repairs[k]));
+                    }
+                }
+                out.B_at_x[a] = bx;
+                out.A_deriv_at_x[a] = adx;
+            }
         }
     } else {
         Workspace::Scope scope(ws);
@@ -962,12 +1229,13 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
         uint8_t* r0_mask = ws.alloc_zeroed<uint8_t>(T_domain);
         uint8_t* r1_mask = (num_blks == 2u) ? ws.alloc_zeroed<uint8_t>(T_domain) : nullptr;
-        uint32_t* k0_hat = ws.alloc<uint32_t>(T_domain);
         uint32_t* fwht_scr = ws.alloc<uint32_t>(T_domain);
         uint16_t* q16_buf = ws.alloc<uint16_t>(T_domain);
         uint32_t* eval32_buf = ws.alloc<uint32_t>(T_domain);
+        const bool need_fwht = (e0 < T_domain) || (num_blks == 2u);
+        const uint32_t* k0_hat = need_fwht ? LocTraits<uint16_t>::cached_k0_hat(t) : nullptr;
         if (!l_mask || !r0_mask || (num_blks == 2u && !r1_mask) ||
-            !k0_hat || !fwht_scr || !q16_buf || !eval32_buf) {
+            (need_fwht && !k0_hat) || !fwht_scr || !q16_buf || !eval32_buf) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<uint32_t>{};
             return false;
@@ -999,10 +1267,6 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
 
         const uint32_t shift0 = omega32(blk0 << t);
         const uint32_t shift1 = (num_blks == 2u) ? omega32(blk1 << t) : 0u;
-        const bool need_fwht = (e0 < T_domain) || (num_blks == 2u);
-        if (need_fwht) {
-            build_locator_fwht_kernel_gf16(T_domain, uint16_t{0u}, k0_hat);
-        }
 
         // L_sys & L_rep
         if (e0 == T_domain) {
@@ -1121,14 +1385,15 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
         uint8_t* r0_mask = ws.alloc_zeroed<uint8_t>(T_domain);
         uint8_t* r1_mask = (num_blks == 2u) ? ws.alloc_zeroed<uint8_t>(T_domain) : nullptr;
-        uint32_t* k0_hat = ws.alloc<uint32_t>(kSubN);
         uint32_t* fwht_scr = ws.alloc<uint32_t>(kSubN);
         uint16_t* q16_buf = ws.alloc<uint16_t>(kSubN);
         uint32_t* eval32_64k = ws.alloc<uint32_t>(kSubN);
         uint32_t* poly_T = ws.alloc<uint32_t>(T_domain);
         uint32_t* tmp_T = ws.alloc<uint32_t>(T_domain);
+        const bool need_fwht_1b = (e0 < T_domain) || (num_blks == 2u);
+        const uint32_t* k0_hat = need_fwht_1b ? LocTraits<uint16_t>::cached_k0_hat(16u) : nullptr;
         if (!l_mask || !r0_mask || (num_blks == 2u && !r1_mask) ||
-            !k0_hat || !fwht_scr || !q16_buf || !eval32_64k || !poly_T || !tmp_T) {
+            (need_fwht_1b && !k0_hat) || !fwht_scr || !q16_buf || !eval32_64k || !poly_T || !tmp_T) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<uint32_t>{};
             return false;
@@ -1161,9 +1426,6 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
         const auto& tbl = gf16_log_exp_tables();
         const uint32_t shift0 = omega32(blk0 << t);
         const uint32_t shift1 = (num_blks == 2u) ? omega32(blk1 << t) : 0u;
-        if (e0 < T_domain || num_blks == 2u) {
-            build_locator_fwht_kernel_gf16(kSubN, uint16_t{0u}, k0_hat);
-        }
 
         // Block 0 (L): L_sys & L_rep
         if (e0 == T_domain) {
@@ -1340,11 +1602,12 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
     // Use 1 AVX2 FWHT mod 65535 for L_sys + 1 GF(2^16) IFFT for novel-basis L(x),
     // then promote coefficients to GF(2^32) to evaluate L(omega_r) on R_tree!
     if (T_domain <= 65536u) {
+        const uint32_t* k0_hat = LocTraits<uint16_t>::cached_k0_hat(t);
         uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
         uint16_t* l16_sys = ws.alloc<uint16_t>(T_domain);
-        uint32_t* fwht_scr = ws.alloc<uint32_t>(size_t{2u} * T_domain);
+        uint32_t* fwht_scr = ws.alloc<uint32_t>(T_domain);
         uint32_t* l32_poly = ws.alloc<uint32_t>(static_cast<size_t>(e0) + 1u);
-        if (!l_mask || !l16_sys || !fwht_scr || !l32_poly) {
+        if (!k0_hat || !l_mask || !l16_sys || !fwht_scr || !l32_poly) {
             ws.rewind(start_mark);
             out = SwapRatioLocators<uint32_t>{};
             if (out_r_tree) *out_r_tree = SubproductTree<uint32_t>{};
@@ -1359,7 +1622,7 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
             }
             l_mask[lost_sys[i]] = 1u;
         }
-        eval_locator_gf16_fwht(l_mask, T_domain, uint16_t{0u}, l16_sys, fwht_scr);
+        eval_locator_gf16_fwht_precomputed(l_mask, T_domain, k0_hat, l16_sys, fwht_scr);
         for (uint32_t m = 0u; m < T_domain; ++m) {
             out.L_sys[m] = static_cast<uint32_t>(l16_sys[m]);
             if (l_mask[m] != 0u) {
