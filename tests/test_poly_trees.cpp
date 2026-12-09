@@ -2804,146 +2804,168 @@ void test_transposed_sparse_eval_hardening_and_parallel() {
 }  // namespace
 
 // ============================================================================
-// Test 8: Fastpath 1A-W (intra-epoch, >= 3 aligned T-blocks inside one dyadic W <= 65536
-// window) — exact parity against the general SubproductTree<uint32_t> fallback.
+// Test 8: Fastpath 1A-MW (<= 4 dyadic windows + direct points; intra-epoch multi-block and
+// 32768 / 65536 / epoch / 0xFFFF0000 straddles) — exact parity against the general
+// SubproductTree fallback for GF(2^16) and GF(2^32).
 // ============================================================================
-struct RefLocators32 {
-    std::vector<uint32_t> L_sys, R_sys, L_rep, R_deriv_rep;
+template <typename T>
+struct RefLocators {
+    std::vector<T> L_sys, R_sys, L_rep, R_deriv_rep;
 };
 
-// Reference: exactly the general fallback's algebra (GF(2^32) subproduct trees, fold + FFT,
-// tree derivatives, tree multipoint evaluation), computed independently of the fastpaths.
-RefLocators32 ref_locators_gf32_tree(uint32_t T, const std::vector<uint32_t>& L,
-                                     const std::vector<uint32_t>& R) {
+template <typename T>
+struct MwTreeOps;
+template <>
+struct MwTreeOps<uint16_t> {
+    static bool build(const uint32_t* c, uint32_t n, serval::poly::SubproductTree<uint16_t>& t, serval::Workspace& ws) {
+        return serval::poly::build_subproduct_tree_coords_gf16(c, n, t, ws);
+    }
+    static bool deriv(const serval::poly::SubproductTree<uint16_t>& t, uint16_t* o, serval::Workspace& ws) {
+        return serval::poly::eval_derivative_at_roots_gf16(t, o, ws);
+    }
+    static void fold(const uint16_t* p, size_t len, uint32_t q, uint16_t* o) {
+        serval::poly::fold_poly_to_coset_gf16(p, len, q, uint16_t{0u}, o);
+    }
+    static void fft(uint16_t* b, uint32_t n) { serval::poly::lch_fft_scalar_gf16(b, n, uint16_t{0u}); }
+    static bool mp(const uint16_t* p, size_t len, const serval::poly::SubproductTree<uint16_t>& t, uint16_t* o,
+                   serval::Workspace& ws) {
+        return serval::poly::eval_multipoint_with_tree_gf16(p, len, t, o, ws);
+    }
+    static bool locators(uint32_t T, const uint32_t* L, const uint32_t* R, uint32_t e0,
+                         serval::poly::SwapRatioLocators<uint16_t>& loc, serval::Workspace& ws,
+                         serval::poly::SubproductTree<uint16_t>* rt) {
+        return serval::poly::compute_swap_ratio_locators_gf16(T, L, R, e0, loc, ws, rt);
+    }
+};
+template <>
+struct MwTreeOps<uint32_t> {
+    static bool build(const uint32_t* c, uint32_t n, serval::poly::SubproductTree<uint32_t>& t, serval::Workspace& ws) {
+        return serval::poly::build_subproduct_tree_coords_gf32(c, n, t, ws);
+    }
+    static bool deriv(const serval::poly::SubproductTree<uint32_t>& t, uint32_t* o, serval::Workspace& ws) {
+        return serval::poly::eval_derivative_at_roots_gf32(t, o, ws);
+    }
+    static void fold(const uint32_t* p, size_t len, uint32_t q, uint32_t* o) {
+        serval::poly::fold_poly_to_coset_gf32(p, len, q, 0u, o);
+    }
+    static void fft(uint32_t* b, uint32_t n) { serval::poly::lch_fft_scalar_gf32(b, n, 0u); }
+    static bool mp(const uint32_t* p, size_t len, const serval::poly::SubproductTree<uint32_t>& t, uint32_t* o,
+                   serval::Workspace& ws) {
+        return serval::poly::eval_multipoint_with_tree_gf32(p, len, t, o, ws);
+    }
+    static bool locators(uint32_t T, const uint32_t* L, const uint32_t* R, uint32_t e0,
+                         serval::poly::SwapRatioLocators<uint32_t>& loc, serval::Workspace& ws,
+                         serval::poly::SubproductTree<uint32_t>* rt) {
+        return serval::poly::compute_swap_ratio_locators_gf32(T, L, R, e0, loc, ws, rt);
+    }
+};
+
+// Reference: exactly the general fallback's algebra (subproduct trees, fold + FFT, tree
+// derivatives, tree multipoint evaluation), computed independently of every fastpath.
+template <typename T>
+RefLocators<T> ref_locators_tree(uint32_t Td, const std::vector<uint32_t>& L, const std::vector<uint32_t>& R) {
     using namespace serval;
     using namespace serval::poly;
     const uint32_t e0 = static_cast<uint32_t>(L.size());
-    const uint32_t t = floor_log2(T);
-    RefLocators32 ref;
-    ref.L_sys.assign(T, 0u);
-    ref.R_sys.assign(T, 0u);
-    ref.L_rep.assign(e0, 0u);
-    ref.R_deriv_rep.assign(e0, 0u);
+    const uint32_t t = floor_log2(Td);
+    RefLocators<T> ref;
+    ref.L_sys.assign(Td, T{0});
+    ref.R_sys.assign(Td, T{0});
+    ref.L_rep.assign(e0, T{0});
+    ref.R_deriv_rep.assign(e0, T{0});
     Workspace ws;
-    REQUIRE(ws.reserve(8u * subproduct_tree_workspace_bytes(Tier::Tier32, e0) +
-                       size_t{16u} * T + (size_t{1u} << 20u)));
-    SubproductTree<uint32_t> r_tree{}, l_tree{};
-    REQUIRE(build_subproduct_tree_coords_gf32(R.data(), e0, r_tree, ws));
-    REQUIRE(build_subproduct_tree_coords_gf32(L.data(), e0, l_tree, ws));
-    REQUIRE(eval_derivative_at_roots_gf32(r_tree, ref.R_deriv_rep.data(), ws));
-    fold_poly_to_coset_gf32(r_tree.root_poly(), r_tree.root_poly_len(), t, 0u, ref.R_sys.data());
-    lch_fft_scalar_gf32(ref.R_sys.data(), T, 0u);
-    fold_poly_to_coset_gf32(l_tree.root_poly(), l_tree.root_poly_len(), t, 0u, ref.L_sys.data());
-    lch_fft_scalar_gf32(ref.L_sys.data(), T, 0u);
-    std::vector<uint32_t> dl(e0);
-    REQUIRE(eval_derivative_at_roots_gf32(l_tree, dl.data(), ws));
-    for (uint32_t i = 0u; i < e0; ++i) {
-        ref.L_sys[L[i]] = dl[i];
-    }
-    REQUIRE(eval_multipoint_with_tree_gf32(l_tree.root_poly(), l_tree.root_poly_len(), r_tree,
-                                           ref.L_rep.data(), ws));
+    REQUIRE(ws.reserve(8u * subproduct_tree_workspace_bytes(TestField<T>::kTier, e0) +
+                       size_t{16u} * Td + (size_t{1u} << 20u)));
+    SubproductTree<T> r_tree{}, l_tree{};
+    REQUIRE(MwTreeOps<T>::build(R.data(), e0, r_tree, ws));
+    REQUIRE(MwTreeOps<T>::build(L.data(), e0, l_tree, ws));
+    REQUIRE(MwTreeOps<T>::deriv(r_tree, ref.R_deriv_rep.data(), ws));
+    MwTreeOps<T>::fold(r_tree.root_poly(), r_tree.root_poly_len(), t, ref.R_sys.data());
+    MwTreeOps<T>::fft(ref.R_sys.data(), Td);
+    MwTreeOps<T>::fold(l_tree.root_poly(), l_tree.root_poly_len(), t, ref.L_sys.data());
+    MwTreeOps<T>::fft(ref.L_sys.data(), Td);
+    std::vector<T> dl(e0);
+    REQUIRE(MwTreeOps<T>::deriv(l_tree, dl.data(), ws));
+    for (uint32_t i = 0u; i < e0; ++i) ref.L_sys[L[i]] = dl[i];
+    REQUIRE(MwTreeOps<T>::mp(l_tree.root_poly(), l_tree.root_poly_len(), r_tree, ref.L_rep.data(), ws));
     return ref;
 }
 
-// Returns true when the 1A-W conditions hold for (T, R): >= 3 aligned T-blocks and one
-// enclosing dyadic window W <= 65536 with e0 >= max(W / 64, 64).
-bool expect_1aw_path(uint32_t T, const std::vector<uint32_t>& R) {
-    using namespace serval;
-    const uint32_t t = floor_log2(T);
-    const uint32_t e0 = static_cast<uint32_t>(R.size());
-    if (T >= 65536u || e0 <= 32u) return false;
-    std::vector<uint32_t> blks;
-    uint32_t span = 0u;
-    for (uint32_t r : R) {
-        blks.push_back(r >> t);
-        span |= r ^ R[0];
-    }
-    std::sort(blks.begin(), blks.end());
-    blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
-    if (blks.size() < 3u) return false;
-    const uint32_t w = floor_log2(span) + 1u;
-    if (w > 16u) return false;
-    const uint32_t W = 1u << w;
-    return e0 >= std::max<uint32_t>(W >> 6u, 64u);
-}
+enum class MwExpect : uint8_t { Fast, Tree, Any };
 
-void verify_1aw_case(const char* label, uint32_t T, const std::vector<uint32_t>& L,
-                     const std::vector<uint32_t>& R, bool expect_fast) {
+template <typename T>
+void verify_mw_case(const char* label, uint32_t Td, const std::vector<uint32_t>& L,
+                    const std::vector<uint32_t>& R, MwExpect expect) {
     using namespace serval;
     using namespace serval::poly;
     const uint32_t e0 = static_cast<uint32_t>(L.size());
     REQUIRE(R.size() == e0);
-    REQUIRE(expect_1aw_path(T, R) == expect_fast);
-    const RefLocators32 ref = ref_locators_gf32_tree(T, L, R);
-
-    // (a) Exact-budget workspace, no tree export: bit-exact parity on EVERY entry.
+    const RefLocators<T> ref = ref_locators_tree<T>(Td, L, R);
+    const size_t eb = sizeof(T);
+    auto same = [&](const SwapRatioLocators<T>& loc) {
+        REQUIRE(std::memcmp(loc.L_sys, ref.L_sys.data(), eb * Td) == 0);
+        REQUIRE(std::memcmp(loc.R_sys, ref.R_sys.data(), eb * Td) == 0);
+        REQUIRE(std::memcmp(loc.L_rep, ref.L_rep.data(), eb * e0) == 0);
+        REQUIRE(std::memcmp(loc.R_deriv_rep, ref.R_deriv_rep.data(), eb * e0) == 0);
+    };
+    // (a) Exact-budget workspace, no tree export (fastpath or graceful fallback, 0 heap allocs).
     {
         Workspace ws;
-        REQUIRE(ws.reserve(swap_ratio_locators_workspace_bytes(Tier::Tier32, T, e0)));
+        REQUIRE(ws.reserve(swap_ratio_locators_workspace_bytes(TestField<T>::kTier, Td, e0)));
         const uint64_t allocs = ws.heap_allocations();
-        SwapRatioLocators<uint32_t> loc{};
-        REQUIRE(compute_swap_ratio_locators_gf32(T, L.data(), R.data(), e0, loc, ws));
+        SwapRatioLocators<T> loc{};
+        REQUIRE(MwTreeOps<T>::locators(Td, L.data(), R.data(), e0, loc, ws, nullptr));
         REQUIRE(ws.heap_allocations() == allocs);
-        REQUIRE(std::memcmp(loc.L_sys, ref.L_sys.data(), size_t{4u} * T) == 0);
-        REQUIRE(std::memcmp(loc.R_sys, ref.R_sys.data(), size_t{4u} * T) == 0);
-        REQUIRE(std::memcmp(loc.L_rep, ref.L_rep.data(), size_t{4u} * e0) == 0);
-        REQUIRE(std::memcmp(loc.R_deriv_rep, ref.R_deriv_rep.data(), size_t{4u} * e0) == 0);
+        same(loc);
     }
-    // (b) Generous workspace + tree export: the fastpath leaves out_r_tree invalid (path probe),
-    //     and results stay bit-identical either way.
+    // (b) Generous workspace + tree export: fastpaths leave out_r_tree invalid (path probe).
     {
         Workspace ws;
-        REQUIRE(ws.reserve(swap_ratio_locators_workspace_bytes(Tier::Tier32, T, e0) +
-                           (size_t{1u} << 20u)));
-        SwapRatioLocators<uint32_t> loc{};
-        SubproductTree<uint32_t> r_tree{};
-        REQUIRE(compute_swap_ratio_locators_gf32(T, L.data(), R.data(), e0, loc, ws, &r_tree));
-        if (expect_fast) {
-            REQUIRE(!r_tree.valid());
-        }
-        REQUIRE(std::memcmp(loc.L_sys, ref.L_sys.data(), size_t{4u} * T) == 0);
-        REQUIRE(std::memcmp(loc.R_sys, ref.R_sys.data(), size_t{4u} * T) == 0);
-        REQUIRE(std::memcmp(loc.L_rep, ref.L_rep.data(), size_t{4u} * e0) == 0);
-        REQUIRE(std::memcmp(loc.R_deriv_rep, ref.R_deriv_rep.data(), size_t{4u} * e0) == 0);
+        REQUIRE(ws.reserve(swap_ratio_locators_workspace_bytes(TestField<T>::kTier, Td, e0) +
+                           (size_t{4u} << 20u)));
+        SwapRatioLocators<T> loc{};
+        SubproductTree<T> r_tree{};
+        REQUIRE(MwTreeOps<T>::locators(Td, L.data(), R.data(), e0, loc, ws, &r_tree));
+        if (expect == MwExpect::Fast) REQUIRE(!r_tree.valid());
+        if (expect == MwExpect::Tree) REQUIRE(r_tree.valid());
+        same(loc);
     }
     // (c) Independent direct-product oracle on sampled entries (guards the reference itself).
-    for (uint32_t s = 0u; s < 6u; ++s) {
-        const uint32_t m = (s < 3u) ? L[(s * 7919u) % e0] : ((s * 19391u + 5u) & (T - 1u));
-        const uint32_t xm = omega32(m);
-        uint32_t ref_l = 1u, ref_r = 1u;
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t m = (s < 2u) ? L[(s * 7919u) % e0] : ((s * 19391u + 5u) & (Td - 1u));
+        const T xm = TestField<T>::omega(m);
+        T ref_l = T{1}, ref_r = T{1};
         for (uint32_t i = 0u; i < e0; ++i) {
-            const uint32_t d = xm ^ omega32(L[i]);
-            if (d != 0u) ref_l = gf32_mul_log(ref_l, d);
-            ref_r = gf32_mul_log(ref_r, xm ^ omega32(R[i]));
+            const T d = static_cast<T>(xm ^ TestField<T>::omega(L[i]));
+            if (d != 0u) ref_l = TestField<T>::mul(ref_l, d);
+            ref_r = TestField<T>::mul(ref_r, static_cast<T>(xm ^ TestField<T>::omega(R[i])));
         }
         REQUIRE(ref.L_sys[m] == ref_l);
         REQUIRE(ref.R_sys[m] == ref_r);
         const uint32_t j = (s * 104729u) % e0;
-        const uint32_t xj = omega32(R[j]);
-        uint32_t ref_lr = 1u, ref_rd = 1u;
+        const T xj = TestField<T>::omega(R[j]);
+        T ref_lr = T{1}, ref_rd = T{1};
         for (uint32_t i = 0u; i < e0; ++i) {
-            ref_lr = gf32_mul_log(ref_lr, xj ^ omega32(L[i]));
-            if (i != j) ref_rd = gf32_mul_log(ref_rd, xj ^ omega32(R[i]));
+            ref_lr = TestField<T>::mul(ref_lr, static_cast<T>(xj ^ TestField<T>::omega(L[i])));
+            if (i != j) ref_rd = TestField<T>::mul(ref_rd, static_cast<T>(xj ^ TestField<T>::omega(R[i])));
         }
         REQUIRE(ref.L_rep[j] == ref_lr);
         REQUIRE(ref.R_deriv_rep[j] == ref_rd);
     }
-    std::printf("  [1A-W] %-46s T=%-5u e0=%-5u %s\n", label, T, e0,
-                expect_fast ? "1A-W" : "other path");
+    std::printf("  [1A-MW] GF(2^%u) %-44s T=%-6u e0=%-5u %s\n", unsigned(8u * sizeof(T)), label, Td, e0,
+                expect == MwExpect::Fast ? "fastpath" : (expect == MwExpect::Tree ? "tree" : "any"));
 }
 
-void test_intra_epoch_multiblock_locators() {
+void test_mw_locators() {
     using namespace serval;
     using namespace serval::poly;
     SplitMix64 rng(0x1A3E9C0FFEE0001ull);
 
-    // Diode late-join: keep `n` of the consecutive coords [start, start + span), shuffled.
+    // Keep `n` of the consecutive coords [start, start + span), shuffled (late-join window).
     auto window = [&](uint32_t start, uint32_t span, uint32_t n) {
         std::vector<uint32_t> all(span);
         for (uint32_t i = 0u; i < span; ++i) all[i] = start + i;
-        for (uint32_t i = span; i > 1u; --i) {
-            std::swap(all[i - 1u], all[rng.next_u32() % i]);
-        }
+        for (uint32_t i = span; i > 1u; --i) std::swap(all[i - 1u], all[rng.next_u32() % i]);
         all.resize(n);
         return all;
     };
@@ -2952,88 +2974,220 @@ void test_intra_epoch_multiblock_locators() {
         for (uint32_t i = 0u; i < n; ++i) v[i] = i;
         return v;
     };
-    auto lost_random = [&](uint32_t T, uint32_t n) {
-        std::vector<uint32_t> all(T);
-        for (uint32_t i = 0u; i < T; ++i) all[i] = i;
-        for (uint32_t i = T; i > 1u; --i) std::swap(all[i - 1u], all[rng.next_u32() % i]);
+    auto lost_random = [&](uint32_t Td, uint32_t n) {
+        std::vector<uint32_t> all(Td);
+        for (uint32_t i = 0u; i < Td; ++i) all[i] = i;
+        for (uint32_t i = Td; i > 1u; --i) std::swap(all[i - 1u], all[rng.next_u32() % i]);
         all.resize(n);
         return all;
     };
+    // Replace the last `k` repairs with far-away strays (distinct epochs), then shuffle.
+    auto with_strays = [&](std::vector<uint32_t> R, uint32_t k, uint32_t base_epoch) {
+        for (uint32_t i = 0u; i < k; ++i) {
+            R[R.size() - 1u - i] = ((base_epoch + 7u * i + 1u) << 16u) | (rng.next_u32() & 0xFFFFu);
+        }
+        for (size_t i = R.size(); i > 1u; --i) std::swap(R[i - 1u], R[rng.next_u32() % i]);
+        return R;
+    };
+    constexpr uint32_t k4B = 0xEE6B0000u;  // epoch-aligned base near id = 4e9
 
-    // 1-block and 2-block windows stay on the existing 1A path (sanity parity).
-    verify_1aw_case("1-block (id=1M, aligned)", 1024u, lost_prefix(1024u),
-                    window(1000448u, 1024u, 1024u), false);
-    verify_1aw_case("2-block (id=1M, unaligned)", 1024u, lost_prefix(1024u),
-                    window(1000448u + 333u, 1024u, 1024u), false);
-    // 3-block unaligned 50%-loss late join, e0 == T (all systematic lost).
-    verify_1aw_case("3-block LateJoin 50% (id=1M), e0==T", 1024u, lost_prefix(1024u),
-                    window(1000448u + 333u, 2048u, 1024u), true);
-    // 3-block, partial systematic loss (random lost set, e0 < T).
-    verify_1aw_case("3-block Mixed (id=1M), e0<T", 1024u, lost_random(1024u, 700u),
-                    window(1000448u + 901u, 2048u, 700u), true);
-    // Non-power-of-two K = 1000 (T = 1024): lost = [0, K), shortened rows survive as zeros.
-    verify_1aw_case("K=1000 LateJoin 50% (id=1M)", 1024u, lost_prefix(1000u),
-                    window(1000448u + 77u, 2000u, 1000u), true);
-    // 8-block window (T = 256, W = 2048).
-    verify_1aw_case("8-block (T=256, W=2048)", 256u, lost_random(256u, 200u),
-                    window(1001472u, 2048u, 200u), true);
-    // Small T, many blocks (T = 64, 64 blocks in W = 4096).
-    verify_1aw_case("64-block (T=64, W=4096)", 64u, lost_prefix(64u),
-                    window(1003520u + 5u, 4091u, 64u), true);
-    // Top epoch: 0xFFFF0000 .. 0xFFFFFFFF.
-    verify_1aw_case("3-block top epoch (0xFFFF0000+)", 1024u, lost_prefix(1024u),
-                    window(0xFFFF0000u + 555u, 2048u, 1024u), true);
-    verify_1aw_case("3-block at 0xFFFFFFFF edge", 1024u, lost_random(1024u, 900u),
-                    window(0xFFFFFFFFu - 2299u, 2300u, 900u), true);
-    // Window crossing a 32768 boundary inside the epoch -> W = 65536 (gated on e0 >= 1024).
-    verify_1aw_case("W=65536 (32K-boundary, T=2048, e0=2048)", 2048u, lost_prefix(2048u),
-                    window(0x000F8000u - 2000u, 4096u, 2048u), true);
-    verify_1aw_case("W=65536 below gate (T=1024, e0=700)", 1024u, lost_random(1024u, 700u),
-                    window(0x000F8000u - 1000u, 2048u, 700u), false);
-    // Window crossing an epoch boundary -> general tree path (W would exceed 65536).
-    verify_1aw_case("cross-epoch (0x1FFFF boundary)", 1024u, lost_prefix(1024u),
-                    window(0x00020000u - 1000u, 2048u, 1024u), false);
-    // Low coordinates: W-window 0 also contains the systematic block [0, T).
-    verify_1aw_case("W-block 0 (T=256, repairs in [256, 2048))", 256u, lost_random(256u, 128u),
-                    window(256u, 1792u, 128u), true);
-    // Larger T (8192, 3 blocks in W = 32768), id = 1M and 4B.
-    verify_1aw_case("T=8192 3-block (id=1M)", 8192u, lost_prefix(8192u),
-                    window(1015808u + 3000u, 16384u, 8192u), true);
-    verify_1aw_case("T=8192 3-block (id=4B)", 8192u, lost_random(8192u, 5000u),
-                    window(4000000000u - (4000000000u % 65536u) + 9000u, 16384u, 5000u), true);
+    // ---- Single-window intra-epoch (former 1A-W coverage) ----
+    verify_mw_case<uint32_t>("1-block (id=1M, aligned, 1A)", 1024u, lost_prefix(1024u),
+                             window(1000448u, 1024u, 1024u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("2-block (id=1M, unaligned, 1A)", 1024u, lost_prefix(1024u),
+                             window(1000448u + 333u, 1024u, 1024u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("3-block LateJoin 50% (id=1M), e0==T", 1024u, lost_prefix(1024u),
+                             window(1000448u + 333u, 2048u, 1024u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("3-block Mixed (id=1M), e0<T", 1024u, lost_random(1024u, 700u),
+                             window(1000448u + 901u, 2048u, 700u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("K=1000 LateJoin 50% (id=1M)", 1024u, lost_prefix(1000u),
+                             window(1000448u + 77u, 2000u, 1000u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("8-block (T=256, W=2048)", 256u, lost_random(256u, 200u),
+                             window(1001472u, 2048u, 200u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("64-block (T=64, W=4096)", 64u, lost_prefix(64u),
+                             window(1003520u + 5u, 4091u, 64u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("3-block top epoch (0xFFFF0000+)", 1024u, lost_prefix(1024u),
+                             window(0xFFFF0000u + 555u, 2048u, 1024u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("3-block ending at 0xFFFFFFFF", 1024u, lost_random(1024u, 900u),
+                             window(0xFFFFFFFFu - 2299u, 2300u, 900u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("W-block 0 (T=256, repairs in [256, 2048))", 256u, lost_random(256u, 128u),
+                             window(256u, 1792u, 128u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("T=8192 3-block (id=1M)", 8192u, lost_prefix(8192u),
+                             window(1015808u + 3000u, 16384u, 8192u), MwExpect::Any);
+    verify_mw_case<uint32_t>("T=8192 3-block (id=4B)", 8192u, lost_random(8192u, 5000u),
+                             window(k4B + 9000u, 16384u, 5000u), MwExpect::Any);
 
-    // Rejections on the fastpath: duplicate repair coordinate / duplicate lost index.
+    // ---- Straddles (split windows / multi-epoch buckets) ----
+    // T1 -> T2 (255 -> 256) in both Tier 2 and Tier 3 decoders.
+    verify_mw_case<uint16_t>("T1->T2 255->256 LJ50 (K=128)", 128u, lost_prefix(128u),
+                             window(160u, 256u, 128u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("T1->T2 255->256 LJ50 (K=128)", 128u, lost_prefix(128u),
+                             window(160u, 256u, 128u), MwExpect::Fast);
+    // T2 mid-epoch 32768 straddle and plain 3-block (Tier 2 and Tier 3).
+    verify_mw_case<uint16_t>("T2 32K straddle LJ50 (K=256)", 256u, lost_prefix(256u),
+                             window(32768u - 300u, 512u, 256u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("T2 32K straddle LJ50 (K=256)", 256u, lost_prefix(256u),
+                             window(32768u - 300u, 512u, 256u), MwExpect::Fast);
+    verify_mw_case<uint16_t>("T2 3-blk unaligned LJ50 (K=1024)", 1024u, lost_prefix(1024u),
+                             window(5000u, 2048u, 1024u), MwExpect::Fast);
+    verify_mw_case<uint16_t>("T2 32K straddle K=1000", 1024u, lost_prefix(1000u),
+                             window(32768u - 1100u, 2000u, 1000u), MwExpect::Fast);
+    // T2 -> T3 (65536) straddle: two epoch buckets.
+    verify_mw_case<uint32_t>("T2->T3 65536 straddle LJ50 (K=256)", 256u, lost_prefix(256u),
+                             window(65536u - 300u, 512u, 256u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("T2->T3 65536 straddle LJ50 (K=1000)", 1024u, lost_prefix(1000u),
+                             window(65536u - 1200u, 2000u, 1000u), MwExpect::Fast);
+    // Mid-epoch 32768 at id ~ 4B; 2-epoch 0xFFFF0000 boundary; 2^20 boundary.
+    verify_mw_case<uint32_t>("Mid-Ep 32K @ 4B LJ50 (K=1000)", 1024u, lost_prefix(1000u),
+                             window(k4B + 32768u - 900u, 2000u, 1000u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("Mid-Ep 32K @ 4B LJ50 (K=128)", 128u, lost_random(128u, 128u),
+                             window(k4B + 32768u - 100u, 256u, 128u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("2-Ep 0xFFFF0000 LJ50 (K=1000)", 1024u, lost_prefix(1000u),
+                             window(0xFFFF0000u - 1000u, 2000u, 1000u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("2-Ep 0xFFFF0000 Mixed (K=256, e0<T)", 256u, lost_random(256u, 180u),
+                             window(0xFFFF0000u - 200u, 512u, 180u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("2^20 boundary LJ50 (K=4096)", 4096u, lost_prefix(4096u),
+                             window(1048576u - 5000u, 8192u, 4096u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("16384 straddle W split (K=2048)", 2048u, lost_prefix(2048u),
+                             window(0x000F8000u - 2000u, 4096u, 2048u), MwExpect::Fast);
+    // Clip-1 / Clip-5 strays (far epochs) + Full-window boundary pieces.
+    verify_mw_case<uint32_t>("Clip-1 stray + 3-blk (K=1000, id=1M)", 1024u, lost_prefix(1000u),
+                             with_strays(window(1000448u + 77u, 2000u, 1000u), 1u, 500u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("Clip-5 strays + 2-Ep 0xFFFF0000", 1024u, lost_prefix(1024u),
+                             with_strays(window(0xFFFF0000u - 1000u, 2048u, 1024u), 5u, 9000u),
+                             MwExpect::Fast);
+    verify_mw_case<uint16_t>("Clip-3 strays (Tier 2, 3 far blocks)", 1024u, lost_prefix(1024u),
+                             [&] {
+                                 std::vector<uint32_t> R = window(20000u, 2048u, 1024u);
+                                 R[0] = 60001u; R[1] = 50003u; R[2] = 3333u;
+                                 std::sort(R.begin(), R.end());
+                                 R.erase(std::unique(R.begin(), R.end()), R.end());
+                                 while (R.size() < 1024u) R.push_back(40000u + uint32_t(R.size()));
+                                 return R;
+                             }(),
+                             MwExpect::Any);
     {
+        // Full windows: an entire aligned 256-run plus a partial neighbour across 65536.
+        std::vector<uint32_t> R;
+        for (uint32_t i = 0u; i < 256u; ++i) R.push_back(65536u - 256u + i);   // Full W=256 (epoch 0)
+        for (uint32_t i = 0u; i < 400u; ++i) R.push_back(65536u + 3u * i);     // partial (epoch 1)
+        verify_mw_case<uint32_t>("Full W=256 + partial across 65536", 1024u, lost_random(1024u, 656u), R,
+                                 MwExpect::Fast);
+        std::vector<uint32_t> R2;
+        for (uint32_t i = 0u; i < 1024u; ++i) R2.push_back(k4B + 4096u + i);   // Full W=1024
+        for (uint32_t i = 0u; i < 1024u; ++i) R2.push_back(k4B + 8192u + 3u * i);
+        verify_mw_case<uint32_t>("Full W=1024 + partial (T=2048, id=4B)", 2048u, lost_prefix(2048u), R2,
+                                 MwExpect::Fast);
+    }
+    // T = 131072 (K = 65537): 1-epoch, 2-epoch and 3-epoch repair sets (MW, 1B or tree).
+    verify_mw_case<uint32_t>("T=131072 1-ep (5000 in 8K, id=1M)", 131072u, lost_random(131072u, 5000u),
+                             window(1048576u + 70000u, 8192u, 5000u), MwExpect::Fast);
+    verify_mw_case<uint32_t>("T=131072 2-ep (6000 across 0x200000)", 131072u, lost_random(131072u, 6000u),
+                             window(0x200000u - 5000u, 10000u, 6000u), MwExpect::Any);
+    verify_mw_case<uint32_t>("T=131072 3-ep (6000 over 3 epochs)", 131072u, lost_random(131072u, 6000u),
+                             window(0x300000u - 70000u, 140000u, 6000u), MwExpect::Any);
+
+    // ---- Rejections: duplicate repairs in Transform / direct / Full-spoof windows; lost dups ----
+    {
+        auto expect_reject = [&](uint32_t Td, const std::vector<uint32_t>& L, const std::vector<uint32_t>& R) {
+            Workspace ws(swap_ratio_locators_workspace_bytes(Tier::Tier32, Td, uint32_t(L.size())) +
+                         (size_t{4u} << 20u));
+            SwapRatioLocators<uint32_t> loc{};
+            REQUIRE(!compute_swap_ratio_locators_gf32(Td, L.data(), R.data(), uint32_t(L.size()), loc, ws));
+            REQUIRE(ws.used() == 0u);
+            REQUIRE(loc.L_sys == nullptr);
+        };
         std::vector<uint32_t> L = lost_prefix(1024u);
         std::vector<uint32_t> R = window(1000448u + 333u, 2048u, 1024u);
-        REQUIRE(expect_1aw_path(1024u, R));
-        R[700] = R[3];
-        Workspace ws(swap_ratio_locators_workspace_bytes(Tier::Tier32, 1024u, 1024u));
-        SwapRatioLocators<uint32_t> loc{};
-        REQUIRE(!compute_swap_ratio_locators_gf32(1024u, L.data(), R.data(), 1024u, loc, ws));
+        R[700] = R[3];  // Transform-window duplicate
+        expect_reject(1024u, L, R);
+        R = with_strays(window(0xFFFF0000u - 1000u, 2048u, 1024u), 5u, 9000u);
+        for (uint32_t& r : R) {
+            if ((r >> 16u) > 9000u && (r >> 16u) < 0xFFFEu) { r = 0x23290000u | 77u; }  // stray epoch 9001
+        }
+        expect_reject(1024u, L, R);  // duplicate among direct points
+        // Full-window count spoof: epoch bucket {B+0, B+1, B+1, B+3} has count == W == 4.
+        R = window(1000448u + 333u, 2048u, 1020u);
+        R.push_back(0x00500000u); R.push_back(0x00500001u); R.push_back(0x00500001u); R.push_back(0x00500003u);
+        expect_reject(1024u, L, R);
+        // Larger spoof: 64 points claiming a Full W=64 window with one duplicate.
+        R = window(1000448u + 333u, 2048u, 960u);
+        for (uint32_t i = 0u; i < 64u; ++i) R.push_back(0x00600000u + (i == 63u ? 5u : i));
+        expect_reject(1024u, L, R);
+        // Lost-index duplicate.
         R = window(1000448u + 333u, 2048u, 1024u);
-        L = lost_random(1024u, 900u);
-        R.resize(900u);
-        L[899] = L[0];
-        REQUIRE(!compute_swap_ratio_locators_gf32(1024u, L.data(), R.data(), 900u, loc, ws));
-        REQUIRE(ws.used() == 0u);
+        L[1000] = L[10];
+        expect_reject(1024u, L, R);
     }
 
-    // Randomized sweep: random T, fill ratio, unaligned start inside a random epoch.
-    for (uint32_t it = 0u; it < 24u; ++it) {
+    // ---- Tight workspace: the smallest arena that succeeds must be served by the tree path
+    //      (1A-MW pre-checks its scratch and declines gracefully), still bit-exact. ----
+    {
+        const uint32_t Td = 1024u, e0 = 1024u;
+        std::vector<uint32_t> L = lost_prefix(e0);
+        std::vector<uint32_t> R(e0);
+        for (uint32_t i = 0u; i < e0; ++i) R[i] = (77u << 16u) + i * 64u + (i & 7u);  // density 1/64, W=65536
+        const RefLocators<uint32_t> ref = ref_locators_tree<uint32_t>(Td, L, R);
+        auto run = [&](size_t cap, bool& tree_valid) {
+            Workspace ws(cap);
+            SwapRatioLocators<uint32_t> loc{};
+            SubproductTree<uint32_t> rt{};
+            const bool ok = compute_swap_ratio_locators_gf32(Td, L.data(), R.data(), e0, loc, ws, &rt);
+            tree_valid = rt.valid();
+            if (ok) {
+                REQUIRE(std::memcmp(loc.L_sys, ref.L_sys.data(), 4u * Td) == 0);
+                REQUIRE(std::memcmp(loc.R_sys, ref.R_sys.data(), 4u * Td) == 0);
+                REQUIRE(std::memcmp(loc.R_deriv_rep, ref.R_deriv_rep.data(), 4u * e0) == 0);
+                REQUIRE(std::memcmp(loc.L_rep, ref.L_rep.data(), 4u * e0) == 0);
+            } else {
+                REQUIRE(ws.used() == 0u);
+            }
+            return ok;
+        };
+        bool tv = false;
+        size_t lo = 0u, hi = size_t{8u} << 20u;
+        REQUIRE(run(hi, tv));
+        REQUIRE(!tv);  // generous arena -> 1A-MW fastpath
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1u);
+            if (run(mid, tv)) hi = mid; else lo = mid + 1u;
+        }
+        REQUIRE(run(hi, tv));
+        REQUIRE(tv);  // minimal arena -> graceful DeclineFallback -> tree path
+        std::printf("  [1A-MW] tight-arena fallback: minimal successful arena = %zu bytes (tree path)\n", hi);
+        verify_mw_case<uint32_t>("64K-wide window (fast when scratch allows)", Td, L, R, MwExpect::Any);
+    }
+
+    // ---- Randomized straddle sweep (both tiers): random T, boundary, offsets, fill, strays ----
+    for (uint32_t it = 0u; it < 40u; ++it) {
         const uint32_t t = 6u + (rng.next_u32() % 7u);  // T = 64 .. 4096
-        const uint32_t T = 1u << t;
-        const uint32_t span = T * (2u + (rng.next_u32() % 6u));
-        const uint32_t epoch = 1u + (rng.next_u32() % 65535u);
-        const uint32_t start = (epoch << 16u) + (rng.next_u32() % (65536u - span));
-        const uint32_t e0 = std::max<uint32_t>(64u, T / 2u + (rng.next_u32() % (T / 2u + 1u)));
-        const std::vector<uint32_t> R = window(start, span, e0);
-        const std::vector<uint32_t> L = (rng.next_u32() & 1u) ? lost_prefix(e0) : lost_random(T, e0);
-        verify_1aw_case("random intra-epoch sweep", T, L, R, expect_1aw_path(T, R));
+        const uint32_t Td = 1u << t;
+        const uint32_t span = Td * (2u + (rng.next_u32() % 5u));
+        const uint32_t e0 = std::max<uint32_t>(64u, Td / 2u + (rng.next_u32() % (Td / 2u + 1u)));
+        const bool tier16 = (it % 4u) == 0u;
+        uint32_t boundary = 0u;
+        switch (rng.next_u32() % 4u) {
+            case 0: boundary = 32768u; break;
+            case 1: boundary = tier16 ? 16384u : 65536u * (1u + (rng.next_u32() % 60000u)); break;
+            case 2: boundary = tier16 ? 49152u : 0xFFFF0000u; break;
+            default: boundary = tier16 ? 40000u : (k4B + 32768u); break;
+        }
+        const uint32_t before = 1u + (rng.next_u32() % (span - 1u));
+        uint32_t start = boundary - before;
+        if (start < Td) start = Td;
+        if (tier16 && start + span > 65536u) start = 65536u - span;
+        std::vector<uint32_t> R = window(start, span, e0);
+        if (!tier16 && (rng.next_u32() & 1u)) R = with_strays(R, 1u + (rng.next_u32() % 6u), 100u + it * 50u);
+        const std::vector<uint32_t> L = (rng.next_u32() & 1u) ? lost_prefix(e0) : lost_random(Td, e0);
+        if (tier16) {
+            verify_mw_case<uint16_t>("random straddle sweep", Td, L, R, MwExpect::Any);
+        } else {
+            verify_mw_case<uint32_t>("random straddle sweep", Td, L, R, MwExpect::Any);
+        }
     }
 
-    std::printf("[PASS] Fastpath 1A-W intra-epoch multi-block locators == SubproductTree fallback "
-                "(bit-exact)\n");
+    std::printf("[PASS] Fastpath 1A-MW multi-window straddling locators == SubproductTree fallback "
+                "(bit-exact, GF(2^16) + GF(2^32))\n");
 }
 
 int main() {
@@ -3070,7 +3224,7 @@ int main() {
     test_hardening_and_concurrency();
 
     test_wave2_multipoint_and_1b();
-    test_intra_epoch_multiblock_locators();
+    test_mw_locators();
     test_transposed_sparse_eval_tier<uint8_t>("GF(2^8)", {1u, 2u, 8u, 16u, 64u, 128u}, 0xF1ull);
     test_transposed_sparse_eval_tier<uint16_t>("GF(2^16)", {1u, 2u, 8u, 16u, 64u, 256u}, 0xF2ull);
     test_transposed_sparse_eval_tier<uint32_t>("GF(2^32)", {1u, 2u, 8u, 16u, 64u, 256u}, 0xF3ull);

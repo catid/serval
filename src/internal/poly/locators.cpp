@@ -563,6 +563,667 @@ void assemble_block_1b_gf32(uint32_t T_domain,
     lch_ifft_scalar_gf32(poly_out, T_domain, 0u);
 }
 
+// ============================================================================
+// Fastpath 1A-MW: unified 1-to-4-window dyadic subfield locator solver (Tier 2 & Tier 3).
+//
+// Repairs are partitioned into <= 4 disjoint aligned dyadic windows
+//   win_s = [B_s, B_s + W_s),  W_s = 2^{w_s} <= 65536,  B_s = 0 (mod W_s)
+// (membership `(r ^ B_s) < W_s`, wraparound-free up to 0xFFFFFFFF; W_s <= 65536 pins the epoch)
+// plus <= 64 "direct" points (stray epochs, tiny buckets, singleton split halves, TinyDirect
+// windows). omega is F_2-linear and omega(index < 2^16) = omega16, so every window repair is
+// x = b_s ^ y with b_s = omega(B_s), y = omega16(r ^ B_s) in V_{w_s}, and
+//   R(x) = prod_s Q_s(x ^ b_s) * prod_{direct k} (x ^ x_k),  Q_s in GF(2^16)[y] rooted in V_{w_s}.
+// Hence, per window: Q_s on V_{w_s} (+ Q'_s at its roots) = 1 cached GF(2^16) FWHT, its novel
+// coefficients = 1 GF(2^16) IFFT (deg Q_s = count_s < W_s), and Q_s on any other window or on
+// Block 0 = 1 degree-dispatched coset FFT (pure GF(2^16) when the coset shift lies in GF(2^16),
+// i.e. same epoch; GF(2^32)-from-GF(2^16) otherwise; folding only when deg >= coset size).
+// Full windows (count == W_s, validated duplicate-free) use Q_s = s_{w_s} in closed form.
+// Exact: every output equals the general SubproductTree path bit-for-bit.
+// ============================================================================
+enum class MwStatus : uint8_t { Success, DeclineFallback, InvalidDuplicate };
+enum class MwKind : uint8_t { Transform, Full };
+
+struct MwWindow {
+    uint32_t B = 0u;      // aligned base coordinate (multiple of 2^w)
+    uint32_t w = 0u;      // log2 of the window size (<= 16)
+    uint32_t count = 0u;  // repairs inside the window
+    MwKind kind = MwKind::Transform;
+};
+
+constexpr uint32_t kMwMaxWins = 4u;
+constexpr uint32_t kMwMaxStrays = 32u;
+constexpr uint32_t kMwMaxDirect = 64u;
+
+[[nodiscard]] inline bool mw_in(const MwWindow& win, uint32_t r) noexcept {
+    return (r ^ win.B) < (1u << win.w);
+}
+
+// One pass: tight aligned windows around the two halves of `par` split at bit h (= par.w - 1).
+inline void mw_split(const uint32_t* rc, uint32_t e0, const MwWindow& par, uint32_t h,
+                     MwWindow& lo, MwWindow& hi) noexcept {
+    uint32_t first[2] = {0u, 0u};
+    uint32_t spread[2] = {0u, 0u};
+    uint32_t count[2] = {0u, 0u};
+    const uint32_t W_par = 1u << par.w;
+    for (uint32_t i = 0u; i < e0; ++i) {
+        const uint32_t r = rc[i];
+        if ((r ^ par.B) >= W_par) continue;
+        const uint32_t side = (r >> h) & 1u;
+        if (count[side] == 0u) {
+            first[side] = r;
+        } else {
+            spread[side] |= r ^ first[side];
+        }
+        ++count[side];
+    }
+    MwWindow* out_w[2] = {&lo, &hi};
+    for (uint32_t k = 0u; k < 2u; ++k) {
+        MwWindow& win = *out_w[k];
+        win = MwWindow{};
+        win.count = count[k];
+        win.w = (spread[k] == 0u) ? 0u : (floor_log2(spread[k]) + 1u);
+        win.B = first[k] & ~((1u << win.w) - 1u);
+    }
+}
+
+[[nodiscard]] inline bool mw_is_tiny(uint32_t count, uint32_t w) noexcept {
+    return count <= 8u || (count <= 16u && (static_cast<uint64_t>(count) * 64u) < (uint64_t{1u} << w));
+}
+
+[[nodiscard]] inline bool mw_is_full(uint32_t count, uint32_t w) noexcept {
+    return w >= 1u && count == (1u << w);
+}
+
+// Transform-window volume (sum of W over windows that need FWHT + IFFT).
+[[nodiscard]] inline uint64_t mw_tr_volume(const MwWindow* wins, uint32_t n) noexcept {
+    uint64_t v = 0u;
+    for (uint32_t s = 0u; s < n; ++s) {
+        if (!mw_is_full(wins[s].count, wins[s].w) && !mw_is_tiny(wins[s].count, wins[s].w)) {
+            v += uint64_t{1u} << wins[s].w;
+        }
+    }
+    return v;
+}
+
+// Gate 1 density threshold: e0 must cover max(transform volume, Block 0 volume) / 64 (>= 64).
+[[nodiscard]] inline uint64_t mw_min_e0(uint64_t tr_volume, uint32_t T_domain) noexcept {
+    const uint64_t vol = (tr_volume > T_domain) ? tr_volume : uint64_t{T_domain};
+    const uint64_t g = (vol + 63u) >> 6u;
+    return (g > 64u) ? g : 64u;
+}
+
+template <typename E>
+struct MwOps;
+
+template <>
+struct MwOps<uint16_t> {
+    static inline uint16_t omega(uint32_t c) noexcept { return omega16(static_cast<uint16_t>(c)); }
+    static inline uint16_t mul(uint16_t a, uint16_t b, const Gf16LogExpTables&) noexcept {
+        return gf16_mul_log(a, b);
+    }
+    static inline uint16_t mul16(uint16_t a, uint16_t b, const Gf16LogExpTables&) noexcept {
+        return gf16_mul_log(a, b);
+    }
+};
+
+template <>
+struct MwOps<uint32_t> {
+    static inline uint32_t omega(uint32_t c) noexcept { return omega32(c); }
+    static inline uint32_t mul(uint32_t a, uint32_t b, const Gf16LogExpTables& tbl) noexcept {
+        return gf32_mul_log_with_tables(a, b, tbl);
+    }
+    static inline uint32_t mul16(uint32_t a, uint16_t b, const Gf16LogExpTables& tbl) noexcept {
+        return mul_gf32_by_gf16_log(a, b, tbl);
+    }
+};
+
+// Identity short-circuit accumulate: acc *= v.
+template <typename E>
+inline void mw_mul_acc(E& acc, E v, const Gf16LogExpTables& tbl) noexcept {
+    if (v == E{1u}) return;
+    acc = (acc == E{1u}) ? v : MwOps<E>::mul(acc, v, tbl);
+}
+
+template <typename E>
+inline void mw_mul_acc16(E& acc, uint16_t v, const Gf16LogExpTables& tbl) noexcept {
+    if (v == 1u) return;
+    acc = (acc == E{1u}) ? static_cast<E>(v) : MwOps<E>::mul16(acc, v, tbl);
+}
+
+// Values of a novel-basis polynomial on a coset (exactly one of v16 / v32 is set).
+struct MwEval {
+    const uint16_t* v16 = nullptr;
+    const uint32_t* v32 = nullptr;
+};
+
+// Evaluate p16[0..p_len) (GF(2^16) novel-basis coefficients) on delta ^ V_n (N = 2^n <= 65536)
+// into scratch allocated from `ws` (caller owns the Scope). Degree-dispatched: pure GF(2^16)
+// when delta < 2^16; GF(2^32)-from-GF(2^16) FFT when p_len <= N; GF(2^32) fold + FFT otherwise.
+[[nodiscard]] bool mw_eval_coset(const uint16_t* p16, size_t p_len, uint32_t delta, uint32_t n,
+                                 Workspace& ws, MwEval& ev) noexcept {
+    const size_t N = size_t{1u} << n;
+    ev = MwEval{};
+    if (delta < 65536u) {
+        uint16_t* b = ws.alloc<uint16_t>(N);
+        if (!b) return false;
+        if (p_len <= N) {
+            std::memcpy(b, p16, p_len * sizeof(uint16_t));
+            std::memset(b + p_len, 0, (N - p_len) * sizeof(uint16_t));
+        } else {
+            fold_poly_to_coset_gf16(p16, p_len, n, static_cast<uint16_t>(delta), b);
+        }
+        lch_fft_scalar_gf16(b, static_cast<uint32_t>(N), static_cast<uint16_t>(delta));
+        ev.v16 = b;
+        return true;
+    }
+    uint32_t* e = ws.alloc<uint32_t>(N);
+    if (!e) return false;
+    if (p_len <= N) {
+        uint16_t* b = ws.alloc<uint16_t>(N);
+        if (!b) return false;
+        std::memcpy(b, p16, p_len * sizeof(uint16_t));
+        std::memset(b + p_len, 0, (N - p_len) * sizeof(uint16_t));
+        lch_fft_scalar_gf32_from_gf16(b, e, static_cast<uint32_t>(N), delta);
+    } else {
+        uint32_t* p32 = ws.alloc<uint32_t>(p_len);
+        if (!p32) return false;
+        for (size_t k = 0u; k < p_len; ++k) p32[k] = static_cast<uint32_t>(p16[k]);
+        fold_poly_to_coset_gf32(p32, p_len, n, delta, e);
+        lch_fft_scalar_gf32(e, static_cast<uint32_t>(N), delta);
+    }
+    ev.v32 = e;
+    return true;
+}
+
+// dst[j] *= ev[j]
+template <typename E>
+inline void mw_mul_eval(E& dst, const MwEval& ev, size_t j, const Gf16LogExpTables& tbl) noexcept {
+    if (ev.v16 != nullptr) {
+        mw_mul_acc16<E>(dst, ev.v16[j], tbl);
+    } else {
+        if constexpr (std::is_same_v<E, uint32_t>) {
+            mw_mul_acc<E>(dst, ev.v32[j], tbl);
+        }
+    }
+}
+
+template <typename E>
+[[nodiscard]] MwStatus try_swap_ratio_mw_t(uint32_t T_domain,
+                                           const uint32_t* lost_sys,
+                                           const uint32_t* rc,
+                                           uint32_t e0,
+                                           uint32_t num_blks,
+                                           SwapRatioLocators<E>& out,
+                                           Workspace& ws) noexcept {
+    constexpr bool kTier32 = std::is_same_v<E, uint32_t>;
+    if (e0 < 64u || T_domain < 64u) return MwStatus::DeclineFallback;
+    if (T_domain > 65536u && (!kTier32 || (T_domain != 131072u && T_domain != 262144u))) {
+        return MwStatus::DeclineFallback;
+    }
+    const uint32_t t = floor_log2(T_domain);
+
+    // ---- Partition: the <= 4 most populated epochs become buckets; every other repair is a
+    //      stray (<= 32). Order-independent selection (ties: first seen). ----
+    constexpr uint32_t kMwEpochTable = 16u;
+    uint32_t tab_id[kMwEpochTable]{};
+    uint32_t tab_cnt[kMwEpochTable]{};
+    uint32_t tab_first[kMwEpochTable]{};
+    uint32_t tab_spread[kMwEpochTable]{};
+    uint32_t tab_n = 0u;
+    uint32_t last_b = 0u;
+    for (uint32_t i = 0u; i < e0; ++i) {
+        const uint32_t r = rc[i];
+        const uint32_t ep = r >> 16u;
+        uint32_t b = last_b;
+        if (b >= tab_n || tab_id[b] != ep) {
+            b = 0u;
+            while (b < tab_n && tab_id[b] != ep) ++b;
+        }
+        if (b < tab_n) {
+            ++tab_cnt[b];
+            tab_spread[b] |= r ^ tab_first[b];
+            last_b = b;
+        } else if (tab_n < kMwEpochTable) {
+            tab_id[tab_n] = ep;
+            tab_cnt[tab_n] = 1u;
+            tab_first[tab_n] = r;
+            tab_spread[tab_n] = 0u;
+            last_b = tab_n;
+            ++tab_n;
+        }
+    }
+    uint32_t ep_id[kMwMaxWins]{};
+    uint32_t ep_cnt[kMwMaxWins]{};
+    MwWindow ep_win[kMwMaxWins]{};
+    uint32_t num_eps = 0u;
+    uint32_t bucketed = 0u;
+    for (uint32_t k = 0u; k < kMwMaxWins && k < tab_n; ++k) {
+        uint32_t best = tab_n;
+        for (uint32_t b = 0u; b < tab_n; ++b) {
+            if (tab_cnt[b] != 0u && (best == tab_n || tab_cnt[b] > tab_cnt[best])) best = b;
+        }
+        if (best == tab_n) break;
+        ep_id[num_eps] = tab_id[best];
+        ep_cnt[num_eps] = tab_cnt[best];
+        ep_win[num_eps].count = tab_cnt[best];
+        ep_win[num_eps].w = (tab_spread[best] == 0u) ? 0u : (floor_log2(tab_spread[best]) + 1u);
+        ep_win[num_eps].B = tab_first[best] & ~((1u << ep_win[num_eps].w) - 1u);
+        bucketed += tab_cnt[best];
+        ++num_eps;
+        tab_cnt[best] = 0u;
+    }
+    if (e0 - bucketed > kMwMaxStrays) return MwStatus::DeclineFallback;
+    uint32_t direct_idx[kMwMaxDirect]{};
+    uint32_t num_direct = 0u;
+    for (uint32_t i = 0u; i < e0 && bucketed != e0; ++i) {
+        const uint32_t ep = rc[i] >> 16u;
+        bool in_bucket = false;
+        for (uint32_t b = 0u; b < num_eps && !in_bucket; ++b) in_bucket = (ep_id[b] == ep);
+        if (!in_bucket) direct_idx[num_direct++] = i;
+    }
+    auto push_direct_members = [&](uint32_t B, uint32_t w, int32_t h, uint32_t side) noexcept -> bool {
+        const uint32_t W = 1u << w;
+        for (uint32_t i = 0u; i < e0; ++i) {
+            const uint32_t r = rc[i];
+            if ((r ^ B) >= W) continue;
+            if (h >= 0 && ((r >> static_cast<uint32_t>(h)) & 1u) != side) continue;
+            if (num_direct >= kMwMaxDirect) return false;
+            direct_idx[num_direct++] = i;
+        }
+        return true;
+    };
+    MwWindow wins[kMwMaxWins]{};
+    uint32_t num_wins = 0u;
+    for (uint32_t b = 0u; b < num_eps; ++b) {
+        if (ep_cnt[b] < 4u && num_direct + ep_cnt[b] <= kMwMaxStrays) {
+            if (!push_direct_members(ep_id[b] << 16u, 16u, -1, 0u)) return MwStatus::DeclineFallback;
+            continue;
+        }
+        wins[num_wins++] = ep_win[b];
+    }
+
+    // ---- MSB dyadic split (h = 31 - clz(min ^ max) = w - 1): tighter windows, <= 4 total ----
+    for (uint32_t s = 0u; s < num_wins;) {
+        const MwWindow par = wins[s];
+        const uint32_t W1 = 1u << par.w;
+        if (W1 < 128u || W1 <= T_domain || num_wins >= kMwMaxWins) {
+            ++s;
+            continue;
+        }
+        const int32_t h = static_cast<int32_t>(par.w) - 1;
+        MwWindow lo{}, hi{};
+        mw_split(rc, e0, par, static_cast<uint32_t>(h), lo, hi);
+        bool accept = ((uint64_t{1u} << lo.w) + (uint64_t{1u} << hi.w)) <= (W1 >> 1u);
+        if (!accept) {
+            MwWindow trial[kMwMaxWins]{};
+            uint32_t n_trial = 0u;
+            for (uint32_t u = 0u; u < num_wins; ++u) {
+                if (u != s) trial[n_trial++] = wins[u];
+            }
+            trial[n_trial] = lo;
+            trial[n_trial + 1u] = hi;
+            const uint64_t split_vol = mw_tr_volume(trial, n_trial + 2u);
+            trial[n_trial] = par;
+            const uint64_t par_vol = mw_tr_volume(trial, n_trial + 1u);
+            accept = (e0 < mw_min_e0(par_vol, T_domain)) && (e0 >= mw_min_e0(split_vol, T_domain));
+        }
+        if (!accept) {
+            ++s;
+            continue;
+        }
+        // Singleton halves become direct points (when capacity allows); otherwise windows.
+        uint32_t n_new = 0u;
+        MwWindow kids[2] = {lo, hi};
+        MwWindow keep[2]{};
+        for (const MwWindow& k : kids) {
+            if (k.count == 1u && num_direct < kMwMaxStrays) {
+                if (!push_direct_members(k.B, k.w, -1, 0u)) return MwStatus::DeclineFallback;
+            } else {
+                keep[n_new++] = k;
+            }
+        }
+        if (n_new == 0u) {
+            wins[s] = wins[num_wins - 1u];
+            --num_wins;
+        } else {
+            wins[s] = keep[0];
+            if (n_new == 2u) wins[num_wins++] = keep[1];
+        }
+        // re-examine slot s (its new occupant may split again)
+    }
+
+    // ---- Classification: Full / TinyDirect (-> direct points) / Transform ----
+    uint32_t n_dense = 0u;
+    for (uint32_t s = 0u; s < num_wins; ++s) {
+        const MwWindow win = wins[s];
+        if (mw_is_full(win.count, win.w)) {
+            wins[n_dense] = win;
+            wins[n_dense].kind = MwKind::Full;
+            ++n_dense;
+        } else if (mw_is_tiny(win.count, win.w)) {
+            if (!push_direct_members(win.B, win.w, -1, 0u)) return MwStatus::DeclineFallback;
+        } else {
+            wins[n_dense] = win;
+            wins[n_dense].kind = MwKind::Transform;
+            ++n_dense;
+        }
+    }
+    num_wins = n_dense;
+
+    // ---- Gate 1: >= 1 dense window, > 32 dense repairs, e0 >= max(volume) / 64 ----
+    uint32_t dense_reps = 0u;
+    uint64_t tr_vol = 0u;
+    uint32_t max_w = 0u;
+    for (uint32_t s = 0u; s < num_wins; ++s) {
+        dense_reps += wins[s].count;
+        if (wins[s].kind == MwKind::Transform) tr_vol += uint64_t{1u} << wins[s].w;
+        if (wins[s].w > max_w) max_w = wins[s].w;
+    }
+    if (num_wins == 0u || dense_reps <= 32u || e0 < mw_min_e0(tr_vol, T_domain)) {
+        return MwStatus::DeclineFallback;
+    }
+    // ---- Gate 2 (T_domain >= 131072): defer to Fastpath 1B / tree when they are cheaper ----
+    if (T_domain > 65536u) {
+        const uint32_t min_e0_big = (num_blks == 1u) ? (T_domain >> 5u) : (T_domain / 24u);
+        if (e0 < min_e0_big) return MwStatus::DeclineFallback;
+        if (num_blks <= 2u) {
+            uint64_t mw_est = T_domain;
+            for (uint32_t s = 0u; s < num_wins; ++s) mw_est += uint64_t{1u} << wins[s].w;
+            for (uint32_t s = 0u; s < num_wins; ++s) {
+                if (wins[s].kind != MwKind::Transform) continue;
+                mw_est += (uint64_t{2u} << wins[s].w) + T_domain;
+                for (uint32_t u = 0u; u < num_wins; ++u) {
+                    if (u != s) mw_est += uint64_t{1u} << wins[u].w;
+                }
+            }
+            const uint64_t b1_est = (1u + 2u * static_cast<uint64_t>(num_blks)) * T_domain;
+            if (mw_est >= b1_est) return MwStatus::DeclineFallback;
+        }
+    }
+
+    // ---- Workspace pre-check (so no work is wasted on a tight arena) ----
+    const size_t M = size_t{1u} << max_w;
+    const size_t Tn = (T_domain < 65536u) ? T_domain : 65536u;
+    const size_t Mx = (M > Tn) ? M : Tn;
+    const size_t slop = 16u * kWorkspaceAlignment;
+    const size_t eval_peak = 4u * Mx + 4u * (Mx + 1u) + 2u * Mx;
+    const size_t r_peak = 3u * M + ((4u * M > eval_peak) ? 4u * M : eval_peak);
+    size_t l_peak = 0u;
+    if (T_domain <= 65536u) {
+        l_peak = 3u * static_cast<size_t>(T_domain) +
+                 ((4u * static_cast<size_t>(T_domain) > eval_peak) ? 4u * static_cast<size_t>(T_domain)
+                                                                   : eval_peak);
+    } else {
+        l_peak = 5u * static_cast<size_t>(T_domain) + 10u * 65536u + 4u * M;
+    }
+    const size_t need = ((r_peak > l_peak) ? r_peak : l_peak) + slop;
+    if (ws.remaining() < need) return MwStatus::DeclineFallback;
+
+    const auto& tbl = gf16_log_exp_tables();
+    using Ops = MwOps<E>;
+
+    // ---- Uniqueness: direct points pairwise; Full windows via test-and-set (anti count-spoof) ----
+    for (uint32_t a = 0u; a < num_direct; ++a) {
+        for (uint32_t b = a + 1u; b < num_direct; ++b) {
+            if (rc[direct_idx[a]] == rc[direct_idx[b]]) return MwStatus::InvalidDuplicate;
+        }
+    }
+    {
+        Workspace::Scope full_scope(ws);
+        uint8_t* fmask = nullptr;
+        for (uint32_t s = 0u; s < num_wins; ++s) {
+            if (wins[s].kind != MwKind::Full) continue;
+            const uint32_t W = 1u << wins[s].w;
+            if (!fmask) {
+                fmask = ws.alloc<uint8_t>(M);
+                if (!fmask) return MwStatus::DeclineFallback;
+            }
+            std::memset(fmask, 0, W);
+            for (uint32_t i = 0u; i < e0; ++i) {
+                const uint32_t off = rc[i] ^ wins[s].B;
+                if (off >= W) continue;
+                if (fmask[off] != 0u) return MwStatus::InvalidDuplicate;
+                fmask[off] = 1u;
+            }
+        }
+    }
+
+    // ---- Phase L: L_sys, then L(x_i) on every window and at every direct point ----
+    {
+        Workspace::Scope l_scope(ws);
+        uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
+        if (!l_mask) return MwStatus::DeclineFallback;
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if (l_mask[lost_sys[i]] != 0u) return MwStatus::InvalidDuplicate;
+            l_mask[lost_sys[i]] = 1u;
+        }
+        if (e0 == T_domain) {
+            // L(x) = s_t(x): L'(omega_m) = 1, L(x_i) = s_t(omega(r_i)).
+            for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = E{1u};
+            for (uint32_t i = 0u; i < e0; ++i) out.L_rep[i] = static_cast<E>(eval_s_omega(t, rc[i]));
+        } else if (T_domain <= 65536u) {
+            uint16_t* lpoly = ws.alloc<uint16_t>(T_domain);
+            if (!lpoly) return MwStatus::DeclineFallback;
+            {
+                Workspace::Scope f_scope(ws);
+                uint32_t* fwht_scr = ws.alloc<uint32_t>(T_domain);
+                const uint32_t* k0_hat = LocTraits<uint16_t>::cached_k0_hat(t);
+                if (!fwht_scr || !k0_hat) return MwStatus::DeclineFallback;
+                eval_locator_gf16_fwht_precomputed(l_mask, T_domain, k0_hat, lpoly, fwht_scr);
+            }
+            for (uint32_t m = 0u; m < T_domain; ++m) {
+                out.L_sys[m] = static_cast<E>(lpoly[m]);
+                if (l_mask[m] != 0u) lpoly[m] = 0u;
+            }
+            lch_ifft_scalar_gf16(lpoly, T_domain, uint16_t{0u});
+            const size_t l_len = static_cast<size_t>(e0) + 1u;  // deg L = e0 < T
+            for (uint32_t s = 0u; s < num_wins; ++s) {
+                Workspace::Scope e_scope(ws);
+                MwEval ev{};
+                if (!mw_eval_coset(lpoly, l_len, Ops::omega(wins[s].B), wins[s].w, ws, ev)) {
+                    return MwStatus::DeclineFallback;
+                }
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    const uint32_t off = rc[i] ^ wins[s].B;
+                    if (off >= (1u << wins[s].w)) continue;
+                    out.L_rep[i] = (ev.v16 != nullptr) ? static_cast<E>(ev.v16[off])
+                                                       : static_cast<E>(ev.v32[off]);
+                }
+            }
+        } else {
+            if constexpr (kTier32) {
+                // T in {131072, 262144}: L_sys + GF(2^32) coefficients via the 1B per-V_16 assembly.
+                uint32_t* poly_T = ws.alloc<uint32_t>(T_domain);
+                if (!poly_T) return MwStatus::DeclineFallback;
+                {
+                    Workspace::Scope a_scope(ws);
+                    uint32_t* fwht_scr = ws.alloc<uint32_t>(65536u);
+                    uint16_t* q16 = ws.alloc<uint16_t>(65536u);
+                    uint32_t* e64 = ws.alloc<uint32_t>(65536u);
+                    const uint32_t* k0_hat16 = LocTraits<uint16_t>::cached_k0_hat(16u);
+                    if (!fwht_scr || !q16 || !e64 || !k0_hat16) return MwStatus::DeclineFallback;
+                    assemble_block_1b_gf32(T_domain, l_mask, k0_hat16, fwht_scr, q16, e64,
+                                           out.L_sys, poly_T, tbl);
+                }
+                const size_t l_len = static_cast<size_t>(e0) + 1u;
+                for (uint32_t s = 0u; s < num_wins; ++s) {
+                    Workspace::Scope e_scope(ws);
+                    const uint32_t W = 1u << wins[s].w;
+                    uint32_t* ev32 = ws.alloc<uint32_t>(W);
+                    if (!ev32) return MwStatus::DeclineFallback;
+                    const uint32_t b_s = omega32(wins[s].B);
+                    fold_poly_to_coset_gf32(poly_T, l_len, wins[s].w, b_s, ev32);
+                    lch_fft_scalar_gf32(ev32, W, b_s);
+                    for (uint32_t i = 0u; i < e0; ++i) {
+                        const uint32_t off = rc[i] ^ wins[s].B;
+                        if (off < W) out.L_rep[i] = ev32[off];
+                    }
+                }
+            } else {
+                return MwStatus::DeclineFallback;
+            }
+        }
+        if (e0 != T_domain) {
+            for (uint32_t d = 0u; d < num_direct; ++d) {
+                const E xk = Ops::omega(rc[direct_idx[d]]);
+                E acc{1u};
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    mw_mul_acc<E>(acc, static_cast<E>(xk ^ Ops::omega(lost_sys[i])), tbl);
+                }
+                out.L_rep[direct_idx[d]] = acc;
+            }
+        }
+    }
+
+    // ---- Phase R: windows (home derivative, cross-window, Block 0), then direct points ----
+    for (uint32_t m = 0u; m < T_domain; ++m) out.R_sys[m] = E{1u};
+    for (uint32_t i = 0u; i < e0; ++i) out.R_deriv_rep[i] = E{1u};
+
+    // Block-0 evaluation of window s's factor R_s(omega_m) = Q_s(omega_m ^ b_s), m < T.
+    bool r_sys_fresh = true;  // R_sys still all-ones: the first Block-0 factor is written in place
+    auto block0_eval = [&](const uint16_t* q, size_t q_len, uint32_t B_s) noexcept -> bool {
+        if constexpr (kTier32) {
+            const uint32_t b_s = omega32(B_s);
+            if (T_domain <= 65536u && r_sys_fresh && b_s >= 65536u) {
+                r_sys_fresh = false;
+                Workspace::Scope e_scope(ws);
+                if (q_len <= T_domain) {
+                    uint16_t* b = ws.alloc<uint16_t>(T_domain);
+                    if (!b) return false;
+                    std::memcpy(b, q, q_len * sizeof(uint16_t));
+                    std::memset(b + q_len, 0, (T_domain - q_len) * sizeof(uint16_t));
+                    lch_fft_scalar_gf32_from_gf16(b, out.R_sys, T_domain, b_s);
+                } else {
+                    uint32_t* p32 = ws.alloc<uint32_t>(q_len);
+                    if (!p32) return false;
+                    for (size_t k = 0u; k < q_len; ++k) p32[k] = static_cast<uint32_t>(q[k]);
+                    fold_poly_to_coset_gf32(p32, q_len, t, b_s, out.R_sys);
+                    lch_fft_scalar_gf32(out.R_sys, T_domain, b_s);
+                }
+                return true;
+            }
+        }
+        r_sys_fresh = false;
+        if (T_domain <= 65536u) {
+            Workspace::Scope e_scope(ws);
+            MwEval ev{};
+            if (!mw_eval_coset(q, q_len, Ops::omega(B_s), t, ws, ev)) return false;
+            for (uint32_t m = 0u; m < T_domain; ++m) mw_mul_eval<E>(out.R_sys[m], ev, m, tbl);
+            return true;
+        }
+        if constexpr (kTier32) {
+            for (uint32_t c = 0u; c < (T_domain >> 16u); ++c) {
+                Workspace::Scope e_scope(ws);
+                MwEval ev{};
+                if (!mw_eval_coset(q, q_len, omega32(B_s) ^ omega32(c << 16u), 16u, ws, ev)) return false;
+                E* dst = out.R_sys + (static_cast<size_t>(c) << 16u);
+                for (uint32_t j = 0u; j < 65536u; ++j) mw_mul_eval<E>(dst[j], ev, j, tbl);
+            }
+            return true;
+        } else {
+            return false;
+        }
+    };
+
+    {
+        Workspace::Scope r_scope(ws);
+        uint8_t* r_mask = ws.alloc<uint8_t>(M);
+        uint16_t* q16 = ws.alloc<uint16_t>(M);
+        if (!r_mask || !q16) return MwStatus::DeclineFallback;
+        for (uint32_t s = 0u; s < num_wins; ++s) {
+            const MwWindow win = wins[s];
+            const uint32_t W = 1u << win.w;
+            if (win.kind == MwKind::Full) {
+                // Q_s = s_{w_s}: Q'_s = 1 at home; R_s(omega(c)) = s_{w_s}(omega(c ^ B_s)) elsewhere.
+                for (uint32_t u = 0u; u < num_wins; ++u) {
+                    if (u == s) continue;
+                    for (uint32_t i = 0u; i < e0; ++i) {
+                        if (!mw_in(wins[u], rc[i])) continue;
+                        mw_mul_acc<E>(out.R_deriv_rep[i],
+                                      static_cast<E>(eval_s_omega(win.w, rc[i] ^ win.B)), tbl);
+                    }
+                }
+                for (uint32_t m = 0u; m < T_domain; ++m) {
+                    mw_mul_acc<E>(out.R_sys[m], static_cast<E>(eval_s_omega(win.w, m ^ win.B)), tbl);
+                }
+                r_sys_fresh = false;
+                continue;
+            }
+            // Transform: mask (duplicate test-and-set) -> FWHT -> home derivatives -> IFFT.
+            std::memset(r_mask, 0, W);
+            for (uint32_t i = 0u; i < e0; ++i) {
+                const uint32_t off = rc[i] ^ win.B;
+                if (off >= W) continue;
+                if (r_mask[off] != 0u) return MwStatus::InvalidDuplicate;
+                r_mask[off] = 1u;
+            }
+            {
+                Workspace::Scope f_scope(ws);
+                uint32_t* fwht_scr = ws.alloc<uint32_t>(W);
+                const uint32_t* k0_hat = LocTraits<uint16_t>::cached_k0_hat(win.w);
+                if (!fwht_scr || !k0_hat) return MwStatus::DeclineFallback;
+                eval_locator_gf16_fwht_precomputed(r_mask, W, k0_hat, q16, fwht_scr);
+            }
+            for (uint32_t i = 0u; i < e0; ++i) {
+                const uint32_t off = rc[i] ^ win.B;
+                if (off < W) mw_mul_acc16<E>(out.R_deriv_rep[i], q16[off], tbl);
+            }
+            for (uint32_t j = 0u; j < W; ++j) {
+                if (r_mask[j] != 0u) q16[j] = 0u;
+            }
+            lch_ifft_scalar_gf16(q16, W, uint16_t{0u});
+            const size_t q_len = static_cast<size_t>(win.count) + 1u;  // deg Q_s = count_s < W
+
+            for (uint32_t u = 0u; u < num_wins; ++u) {
+                if (u == s) continue;
+                Workspace::Scope e_scope(ws);
+                MwEval ev{};
+                if (!mw_eval_coset(q16, q_len, Ops::omega(win.B ^ wins[u].B), wins[u].w, ws, ev)) {
+                    return MwStatus::DeclineFallback;
+                }
+                for (uint32_t i = 0u; i < e0; ++i) {
+                    const uint32_t off = rc[i] ^ wins[u].B;
+                    if (off < (1u << wins[u].w)) mw_mul_eval<E>(out.R_deriv_rep[i], ev, off, tbl);
+                }
+            }
+            if (!block0_eval(q16, q_len, win.B)) return MwStatus::DeclineFallback;
+        }
+    }
+
+    // Direct points: full R'(x_k) by products; their factors into every other output.
+    for (uint32_t d = 0u; d < num_direct; ++d) {
+        const uint32_t kd = direct_idx[d];
+        const E xk = Ops::omega(rc[kd]);
+        E acc{1u};
+        for (uint32_t i = 0u; i < e0; ++i) {
+            if (i == kd) continue;
+            const E xi = Ops::omega(rc[i]);
+            mw_mul_acc<E>(acc, static_cast<E>(xk ^ xi), tbl);
+        }
+        out.R_deriv_rep[kd] = acc;
+    }
+    if (num_direct > 0u) {
+        E xd[kMwMaxDirect]{};
+        for (uint32_t d = 0u; d < num_direct; ++d) xd[d] = Ops::omega(rc[direct_idx[d]]);
+        for (uint32_t i = 0u; i < e0; ++i) {
+            bool in_win = false;
+            for (uint32_t s = 0u; s < num_wins && !in_win; ++s) in_win = mw_in(wins[s], rc[i]);
+            if (!in_win) continue;
+            const E xi = Ops::omega(rc[i]);
+            E acc = out.R_deriv_rep[i];
+            for (uint32_t d = 0u; d < num_direct; ++d) mw_mul_acc<E>(acc, static_cast<E>(xi ^ xd[d]), tbl);
+            out.R_deriv_rep[i] = acc;
+        }
+        for (uint32_t m = 0u; m < T_domain; ++m) {
+            const E xm = Ops::omega(m);
+            E acc = out.R_sys[m];
+            for (uint32_t d = 0u; d < num_direct; ++d) mw_mul_acc<E>(acc, static_cast<E>(xm ^ xd[d]), tbl);
+            out.R_sys[m] = acc;
+        }
+    }
+    return MwStatus::Success;
+}
+
 // Tier 1 (GF8) & Tier 2 (GF16) Swap-Ratio locator synthesis with collapsed FWHT (1C: 1-blk 8 FWHTs,
 // 2-blk 13 FWHTs via log-domain linearity) + Subproduct Tree fallback for >= 3 blocks.
 template <typename T>
@@ -640,6 +1301,22 @@ bool compute_swap_ratio_fwht_or_tree_t(uint32_t T_domain,
         } else if (b != blk1) {
             num_blks = 3u;
             break;
+        }
+    }
+
+    // Tier 2: >= 3 blocks (or T > 32768) -> Fastpath 1A-MW before any subproduct tree.
+    if constexpr (std::is_same_v<T, uint16_t>) {
+        if (num_blks >= 3u || T_domain > 32768u) {
+            const MwStatus mw =
+                try_swap_ratio_mw_t<uint16_t>(T_domain, lost_sys, repair_coords, e0, num_blks, out, ws);
+            if (mw == MwStatus::Success) {
+                return true;
+            }
+            if (mw == MwStatus::InvalidDuplicate) {
+                ws.rewind(start_mark);
+                out = SwapRatioLocators<T>{};
+                return false;
+            }
         }
     }
 
@@ -1498,96 +2175,20 @@ bool compute_swap_ratio_locators_gf32(uint32_t T_domain,
     }
 
     // ------------------------------------------------------------------------
-    // Fastpath 1A-W: T_domain < 65536, >= 3 aligned T-blocks, all repairs inside ONE aligned
-    // dyadic window [B * W, (B + 1) * W) with T_domain < W = 2^w <= 65536 (hence inside one
-    // 65536-symbol epoch; order of repair_coords is irrelevant). With shiftW = omega32(B * W)
-    // and y_i = omega16(r_i mod W) in V_w (omega32 is F_2-linear and omega32(V_16 indices) =
-    // omega16), every repair point is x_i = shiftW ^ y_i, so
-    //   R(x) = Q(x ^ shiftW),  Q(y) = prod_i (y ^ y_i) in GF(2^16)[y],  deg Q = e0 < W.
-    // Hence R'(x_i) = Q'(y_i) and Q on V_w come from ONE cached GF(2^16) FWHT on the W-mask,
-    // Q's novel-basis coefficients from one GF(2^16) IFFT, and R(omega_m) = Q(shiftW ^ omega_m)
-    // from a fold onto the coset shiftW ^ V_t plus one size-T FFT. L (roots in V_t, deg < T)
-    // is evaluated on all of shiftW ^ V_w by one subfield-collapsed size-W FFT. Cost-gated like
-    // 1A with W in place of T; any scratch shortfall falls through to the general tree path.
+    // Fastpath 1A-MW: <= 4 aligned dyadic windows (W <= 65536) + <= 64 direct points, covering
+    // intra-epoch multi-block sets AND sets straddling 32768 / 65536 / epoch boundaries (e.g.
+    // 0xFFFF0000) with tight windows. Gate 2 defers T >= 131072 to Fastpath 1B when cheaper.
     // ------------------------------------------------------------------------
-    if (T_domain < 65536u && num_blks >= 3u) {
-        uint32_t span_bits = 0u;
-        for (uint32_t i = 1u; i < e0; ++i) {
-            span_bits |= repair_coords[i] ^ repair_coords[0];
+    {
+        const MwStatus mw =
+            try_swap_ratio_mw_t<uint32_t>(T_domain, lost_sys, repair_coords, e0, num_blks, out, ws);
+        if (mw == MwStatus::Success) {
+            return true;
         }
-        // num_blks >= 3 -> span_bits >= 2 * T_domain, so w >= t + 2.
-        const uint32_t w = floor_log2(span_bits) + 1u;
-        const uint32_t W = (w <= 16u) ? (1u << w) : 0u;
-        const uint32_t min_e0_1aw = (W >> 6u) > 64u ? (W >> 6u) : 64u;
-        if (W != 0u && e0 >= min_e0_1aw) {
-            Workspace::Scope scope_1aw(ws);
-            uint8_t* l_mask = ws.alloc_zeroed<uint8_t>(T_domain);
-            uint8_t* r_mask = ws.alloc_zeroed<uint8_t>(W);
-            uint32_t* fwht_scr = ws.alloc<uint32_t>(W);
-            uint16_t* q16_buf = ws.alloc<uint16_t>(W);
-            uint32_t* eval32_buf = ws.alloc<uint32_t>(W);
-            const uint32_t* k0_hat_t = (e0 < T_domain) ? LocTraits<uint16_t>::cached_k0_hat(t) : nullptr;
-            const uint32_t* k0_hat_w = LocTraits<uint16_t>::cached_k0_hat(w);
-            if (l_mask && r_mask && fwht_scr && q16_buf && eval32_buf &&
-                (e0 == T_domain || k0_hat_t) && k0_hat_w) {
-                const uint32_t w_mask = W - 1u;
-                for (uint32_t i = 0u; i < e0; ++i) {
-                    uint8_t& ls = l_mask[lost_sys[i]];
-                    uint8_t& rs = r_mask[repair_coords[i] & w_mask];
-                    if (ls != 0u || rs != 0u) {
-                        ws.rewind(start_mark);
-                        out = SwapRatioLocators<uint32_t>{};
-                        return false;
-                    }
-                    ls = 1u;
-                    rs = 1u;
-                }
-                const uint32_t shift_w = omega32(repair_coords[0] & ~w_mask);
-
-                // L_sys & L_rep
-                if (e0 == T_domain) {
-                    // L(x) = s_t(x): L'(omega_m) = 1 and L(x_i) = s_t(omega32(r_i)).
-                    for (uint32_t m = 0u; m < T_domain; ++m) out.L_sys[m] = 1u;
-                    for (uint32_t i = 0u; i < e0; ++i) {
-                        out.L_rep[i] = eval_s_omega(t, repair_coords[i]);
-                    }
-                } else {
-                    eval_locator_gf16_fwht_precomputed(l_mask, T_domain, k0_hat_t, q16_buf, fwht_scr);
-                    for (uint32_t m = 0u; m < T_domain; ++m) {
-                        out.L_sys[m] = static_cast<uint32_t>(q16_buf[m]);
-                        if (l_mask[m] != 0u) {
-                            q16_buf[m] = 0u;
-                        }
-                    }
-                    lch_ifft_scalar_gf16(q16_buf, T_domain, uint16_t{0u});
-                    // deg L = e0 < T: zero-padding to W keeps the same novel-basis polynomial.
-                    std::memset(q16_buf + T_domain, 0,
-                                static_cast<size_t>(W - T_domain) * sizeof(uint16_t));
-                    lch_fft_scalar_gf32_from_gf16(q16_buf, eval32_buf, W, shift_w);
-                    for (uint32_t i = 0u; i < e0; ++i) {
-                        out.L_rep[i] = eval32_buf[repair_coords[i] & w_mask];
-                    }
-                }
-
-                // R_deriv_rep & R_sys (e0 <= T < W, so Q never fills V_w)
-                eval_locator_gf16_fwht_precomputed(r_mask, W, k0_hat_w, q16_buf, fwht_scr);
-                for (uint32_t i = 0u; i < e0; ++i) {
-                    out.R_deriv_rep[i] = static_cast<uint32_t>(q16_buf[repair_coords[i] & w_mask]);
-                }
-                for (uint32_t m = 0u; m < W; ++m) {
-                    if (r_mask[m] != 0u) {
-                        q16_buf[m] = 0u;
-                    }
-                }
-                lch_ifft_scalar_gf16(q16_buf, W, uint16_t{0u});
-                const size_t q_len = static_cast<size_t>(e0) + 1u;  // deg Q = e0
-                for (size_t k = 0u; k < q_len; ++k) {
-                    eval32_buf[k] = static_cast<uint32_t>(q16_buf[k]);
-                }
-                fold_poly_to_coset_gf32(eval32_buf, q_len, t, shift_w, out.R_sys);
-                lch_fft_scalar_gf32(out.R_sys, T_domain, shift_w);
-                return true;
-            }
+        if (mw == MwStatus::InvalidDuplicate) {
+            ws.rewind(start_mark);
+            out = SwapRatioLocators<uint32_t>{};
+            return false;
         }
     }
 
