@@ -1,0 +1,24 @@
+# Optional zero-dependency Python ctypes bindings for Serval (cheetah-rateless).
+# No pip install is required to run the demos or tests; this file also enables
+# optional PEP 660 editable installs (`pip install --no-build-isolation --no-deps -e examples/python`)
+# with a PEP 660-capable pip (>= 21.3) when setuptools>=64 is already available in the
+# environment, plus the `wheel` package for older setuptools releases that still need it
+# under --no-build-isolation.
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "serval-fec"
+version = "0.1.0"
+description = "Optional zero-dependency Python ctypes bindings for Serval (Mode 1 Fountain & Mode 2 Causal Streaming FEC)"
+readme = "README.md"
+license = { text = "BSD-3-Clause" }
+authors = [{ name = "Christopher A. Taylor" }]
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["serval*"]

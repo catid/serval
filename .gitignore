@@ -29,3 +29,11 @@ cmake-build-*/
 perf.data*
 gmon.out
 compile_commands.json
+
+# Python / Rust / Competitor build & fetch artifacts
+**/__pycache__/
+*.pyc
+examples/rust/target/
+examples/rust/Cargo.lock
+bench/competitors/third_party/
+bench/competitors/raptorq_ffi/target/

@@ -1,0 +1,21 @@
+codec,variant,isa,W,S,status,add_src_p50_us,add_src_p99_us,add_src_p999_us,add_src_gbps,emit_rep_p50_us,emit_rep_p99_us,emit_rep_p999_us,emit_rep_mpps,emit_rep_gbps,staggered_first_recov_us,samples,verified,notes
+ccat,cauchy_window,avx2,128,1408,ok,0.0600,0.3600,0.9293,12.2454,2.3230,5.8446,22.9384,0.4305,0.6061,2.343,608,1,steady-state full window W=128
+ccat,cauchy_window,avx2,256,1408,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,CCAT_MAX_WINDOW_PACKETS=192
+ccat,cauchy_window,avx2,1024,1408,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,CCAT_MAX_WINDOW_PACKETS=192
+ccat,cauchy_window,avx2,4096,1408,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,CCAT_MAX_WINDOW_PACKETS=192
+ccat,cauchy_window,avx2,16384,1408,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,CCAT_MAX_WINDOW_PACKETS=192
+ccat,cauchy_window,avx2,128,65536,ok,2.6190,13.7220,15.7235,20.5500,131.3210,292.1731,359.0144,0.0076,0.4991,352.717,224,1,steady-state full window W=128
+ccat,cauchy_window,avx2,256,65536,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,CCAT_MAX_WINDOW_PACKETS=192
+ccat,cauchy_window,avx2,1024,65536,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,CCAT_MAX_WINDOW_PACKETS=192
+ccat,cauchy_window,avx2,4096,65536,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,CCAT_MAX_WINDOW_PACKETS=192
+ccat,cauchy_window,avx2,16384,65536,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,CCAT_MAX_WINDOW_PACKETS=192
+siamese,sliding_window,avx2,128,1408,ok,0.0700,0.3963,11.0901,9.8163,0.9910,1.9408,18.9475,1.0091,1.4208,5.849,512,1,steady-state full window W=128
+siamese,sliding_window,avx2,256,1408,ok,0.0600,0.3905,8.3676,12.8157,1.1910,1.6754,17.8565,0.8396,1.1822,11.878,512,1,steady-state full window W=256
+siamese,sliding_window,avx2,1024,1408,ok,0.0700,0.3800,10.5464,9.8964,2.8650,4.7896,60.2983,0.3490,0.4914,49.554,512,1,steady-state full window W=1024
+siamese,sliding_window,avx2,4096,1408,ok,0.1900,0.8663,10.8053,5.9234,11.9680,19.7871,332.9828,0.0836,0.1176,229.853,512,1,steady-state full window W=4096
+siamese,sliding_window,avx2,16384,1408,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,SIAMESE_MAX_PACKETS=16000
+siamese,sliding_window,avx2,128,65536,ok,2.3130,14.4773,18.1076,16.4614,43.5350,77.7588,341.0800,0.0230,1.5054,783.882,256,1,steady-state full window W=128
+siamese,sliding_window,avx2,256,65536,ok,2.9040,15.8433,163.4026,12.4427,73.0040,189.1993,1174.6119,0.0137,0.8977,1433.754,256,1,steady-state full window W=256
+siamese,sliding_window,avx2,1024,65536,ok,3.4950,16.0540,79.0803,12.1220,318.1510,842.9814,4429.9027,0.0031,0.2060,5686.111,256,1,steady-state full window W=1024
+siamese,sliding_window,avx2,4096,65536,ok,4.5620,28.8810,57.3301,7.5562,1488.9710,8952.7163,26374.5599,0.0007,0.0440,26658.063,128,1,steady-state full window W=4096
+siamese,sliding_window,avx2,16384,65536,unsupported_W,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.000,0,0,SIAMESE_MAX_PACKETS=16000

@@ -1,0 +1,7 @@
+codec,variant,K,S,loss_pct,trials,fail_at_K_count,fail_at_K_pct,fail_at_K1_count,fail_at_K1_pct,fail_at_K2_count,fail_at_K2_pct,max_overhead_pkts,mean_overhead_pkts,verified_trials,notes
+wirehair,wirehair_v1_reuse,64,1408,50.0,10000,156,1.5600,5,0.0500,2,0.0200,6,0.01660,10000,parallel across 64 physical cores; 100% memcmp verified
+wirehair,wirehair_v2_borrowed,64,1408,50.0,10000,40,0.4000,0,0.0000,0,0.0000,1,0.00400,10000,parallel across 64 physical cores; 100% memcmp verified
+wirehair,wirehair_v1_reuse,1024,1408,50.0,10000,194,1.9400,5,0.0500,1,0.0100,109,0.03060,10000,parallel across 64 physical cores; 100% memcmp verified
+wirehair,wirehair_v2_borrowed,1024,1408,50.0,10000,36,0.3600,0,0.0000,0,0.0000,1,0.00360,10000,parallel across 64 physical cores; 100% memcmp verified
+raptorq,cberner_raptorq_plan,64,1408,50.0,10000,43,0.4300,0,0.0000,0,0.0000,1,0.00430,10000,parallel across 64 physical cores; 100% memcmp verified
+raptorq,cberner_raptorq_plan,1024,1408,50.0,10000,51,0.5100,0,0.0000,0,0.0000,1,0.00510,10000,parallel across 64 physical cores; 100% memcmp verified

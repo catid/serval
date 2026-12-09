@@ -1,0 +1,15 @@
+timestamp_utc=2026-12-09T00:18:40Z
+hostname=work
+cpu_model=AMD Ryzen Threadripper 9980X 64-Cores
+cpu_cores=128
+kernel=Linux 6.8.0-151-generic x86_64
+gxx=g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+rustc=rustc 1.93.0 (254b59607 2026-01-19)
+commit_wirehair=c9f3d49
+commit_raptorq=3bec775
+commit_fecal=8327cce
+commit_siamese=e19e75d
+commit_CauchyCaterpillar=14b506a
+commit_swif-codec=5d86635
+commit_cheetah=d17904d
+commit_leopard=1f9ef77

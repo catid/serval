@@ -1,0 +1,1 @@
+codec,variant,isa,threads,W,S,repair_rate_pct,loss_pattern,loss_param,status,num_source_pkts,num_repair_pkts,recovered_pkts,encode_mpps,encode_gbps,repair_emit_p50_us,repair_emit_p99_us,decode_total_us,decode_gbps,burst_recovery_p50_us,burst_recovery_p99_us,samples,verified,notes

@@ -1,0 +1,59 @@
+codec,variant,isa,threads,W,S,repair_rate_pct,loss_pattern,loss_param,status,num_source_pkts,num_repair_pkts,recovered_pkts,encode_mpps,encode_gbps,repair_emit_p50_us,repair_emit_p99_us,decode_total_us,decode_gbps,burst_recovery_p50_us,burst_recovery_p99_us,samples,verified,notes
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,1408,10.0,uniform,5,ok,2048,204,93,3.4913,4.4705,0.550,9.147,847.417,3.4028,0.000,0.000,51,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,1408,10.0,burst,32,ok,160,48,32,5.2499,5.6860,0.040,8.523,92.348,2.4395,72.078,75.023,51,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,1408,10.0,burst,256,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,1408,10.0,burst,1024,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,1408,25.0,uniform,15,ok,2048,512,311,3.2776,3.6919,0.491,8.555,1835.524,1.5710,0.000,0.000,51,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,1408,25.0,burst,16,ok,304,76,16,3.5634,4.0138,0.551,9.633,181.261,2.3614,72.438,78.723,51,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,1408,25.0,burst,32,ok,160,72,32,4.0400,3.9230,0.040,9.573,139.849,1.6109,90.805,97.300,51,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,1408,25.0,burst,256,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,1408,25.0,burst,1024,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,1408,10.0,uniform,5,ok,4096,409,217,2.1125,2.7043,0.521,53.911,4909.237,1.1748,0.000,0.000,41,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,1408,10.0,burst,32,ok,2160,216,32,2.5120,3.2153,0.540,54.102,1865.358,1.6304,517.974,637.092,51,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,1408,10.0,burst,256,ok,1280,384,256,1.8391,1.9918,0.040,27.389,4729.719,0.3810,4076.278,4394.528,42,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,1408,10.0,burst,1024,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,1408,25.0,uniform,15,ok,4096,1024,607,1.5561,1.7527,0.500,53.897,8824.228,0.6536,0.000,0.000,23,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,1408,25.0,burst,32,ok,2112,528,32,1.7659,1.9891,0.500,53.500,2909.829,1.0219,387.329,437.689,51,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,1408,25.0,burst,256,ok,1280,576,256,1.5697,1.5242,0.040,37.283,5244.488,0.3436,4105.977,4450.851,39,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,1408,25.0,burst,1024,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,1408,10.0,uniform,5,ok,8192,819,410,1.1914,1.5251,0.531,141.961,17945.522,0.6427,0.000,0.000,12,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,1408,10.0,burst,32,ok,8304,830,32,1.1622,1.4877,0.531,147.167,16473.131,0.7098,1252.042,1386.508,13,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,1408,10.0,burst,256,ok,8528,852,256,1.1936,1.5279,0.531,143.388,27000.275,0.4447,17195.811,17684.544,11,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,1408,10.0,burst,1024,ok,5120,1536,1024,0.6124,0.6633,0.040,111.345,69188.902,0.1042,63195.434,64635.009,11,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,1408,25.0,uniform,15,ok,8192,2048,1162,0.7263,0.8181,0.491,143.252,37742.981,0.3056,0.000,0.000,11,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,1408,25.0,burst,32,ok,8256,2064,32,0.6973,0.7855,0.501,145.484,34964.769,0.3325,1317.309,1352.990,11,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,1408,25.0,burst,256,ok,8480,2120,256,0.6956,0.7835,0.491,146.178,40577.448,0.2942,11424.505,11585.149,11,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,1408,25.0,burst,1024,ok,5120,2304,1024,0.5098,0.4951,0.040,119.960,74569.433,0.0967,62675.126,63310.289,11,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,16384,1408,10.0,uniform,5,ok,32768,3276,1661,0.3601,0.4610,0.531,584.495,241757.699,0.1908,0.000,0.000,5,1,cauchy_steady_slice=256
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,16384,1408,10.0,burst,32,ok,32880,3288,32,0.2988,0.3825,0.531,726.478,253119.092,0.1829,3787.291,4496.932,5,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,16384,1408,10.0,burst,256,ok,33104,3310,256,0.3010,0.3853,0.531,747.094,255159.804,0.1827,36978.941,39377.836,5,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,16384,1408,10.0,burst,1024,ok,33872,3387,1024,0.3141,0.4021,0.531,901.410,430318.695,0.1108,279869.226,294169.350,5,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,16384,1408,25.0,uniform,15,ok,32768,8192,4896,0.1625,0.1830,0.491,874.458,594820.443,0.0776,0.000,0.000,4,1,cauchy_steady_slice=256
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,16384,1408,25.0,burst,32,ok,32832,8208,32,0.1460,0.1645,0.501,812.013,589717.918,0.0784,4871.501,5679.661,4,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,16384,1408,25.0,burst,256,ok,33056,8264,256,0.1508,0.1699,0.491,946.418,597990.002,0.0778,32280.359,33891.421,4,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,16384,1408,25.0,burst,1024,ok,33824,8456,1024,0.1472,0.1658,0.491,906.401,688561.773,0.0692,198866.293,203201.442,3,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,65536,10.0,uniform,5,ok,1024,102,34,0.0744,4.4356,19.038,566.201,25862.547,2.5948,0.000,0.000,11,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,65536,10.0,burst,32,ok,160,48,32,0.0886,4.4660,0.621,588.955,3319.411,3.1589,1916.866,3224.450,51,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,65536,10.0,burst,256,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,65536,10.0,burst,1024,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,65536,25.0,uniform,15,ok,1024,256,167,0.0640,3.3537,16.515,527.353,33331.180,2.0134,0.000,0.000,11,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,65536,25.0,burst,16,ok,304,76,16,0.0720,3.7734,16.124,595.830,8136.241,2.4487,2484.143,2541.053,25,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,65536,25.0,burst,32,ok,160,72,32,0.0875,3.9543,0.611,512.388,4875.067,2.1509,2302.392,2426.305,41,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,65536,25.0,burst,256,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,128,65536,25.0,burst,1024,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,65536,10.0,uniform,5,ok,2048,204,112,0.0284,1.6922,21.487,7534.599,170360.639,0.7878,0.000,0.000,11,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,65536,10.0,burst,32,ok,2160,216,32,0.0280,1.6668,19.815,6674.571,199810.789,0.7085,62649.833,79748.305,5,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,65536,10.0,burst,256,ok,1280,384,256,0.0159,0.8023,0.891,5251.316,189596.814,0.4424,141053.996,189856.148,11,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,65536,10.0,burst,1024,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,65536,25.0,uniform,15,ok,2048,512,304,0.0162,0.8505,20.531,7418.162,338439.202,0.3966,0.000,0.000,5,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,65536,25.0,burst,32,ok,2112,528,32,0.0155,0.8106,19.048,6500.312,279065.129,0.4960,31385.453,36432.928,5,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,65536,25.0,burst,256,ok,1280,576,256,0.0130,0.5858,0.942,4761.471,246653.984,0.3401,143043.763,167120.879,5,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,1024,65536,25.0,burst,1024,infeasible_window,0,0,0,0.0000,0.0000,0.000,0.000,0.000,0.0000,0.000,0.000,0,0,burst E >= window W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,65536,10.0,uniform,5,ok,6144,614,309,0.0120,0.7126,25.348,23559.269,1144427.572,0.3518,0.000,0.000,3,1,cauchy_steady_slice=256
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,65536,10.0,burst,32,ok,8304,830,32,0.0111,0.6629,20.080,21330.641,1689553.273,0.3221,95059.241,98324.347,3,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,65536,10.0,burst,256,ok,8528,852,256,0.0108,0.6412,21.753,21007.311,1718870.955,0.3252,757469.703,792607.649,3,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,65536,10.0,burst,1024,ok,5120,1536,1024,0.0044,0.2241,0.931,18045.961,2858867.007,0.1174,2277462.355,2345234.899,3,1,burst_tail_repairs_at_window_W
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,65536,25.0,uniform,15,ok,6144,1536,857,0.0064,0.3359,28.253,19917.299,2329674.293,0.1728,0.000,0.000,3,1,cauchy_steady_slice=256
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,65536,25.0,burst,32,ok,8256,2064,32,0.0055,0.2883,24.516,19339.139,3658418.862,0.1479,103996.150,132435.201,3,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,65536,25.0,burst,256,ok,8480,2120,256,0.0054,0.2834,24.536,19813.304,3614523.998,0.1538,603663.359,666571.993,3,1,
+serval,stream_gf16_avx2_gfni,avx2_gfni,1,4096,65536,25.0,burst,1024,ok,5120,2304,1024,0.0037,0.1688,0.901,17554.412,3496233.323,0.0960,2292990.588,2356245.567,3,1,burst_tail_repairs_at_window_W

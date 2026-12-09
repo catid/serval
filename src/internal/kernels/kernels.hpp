@@ -1,0 +1,585 @@
+#pragma once
+
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// Pure-POD SIMD & Scalar Compute Kernel ABI for cheetah-rateless.
+// ZERO STL containers/templates in ABI -> zero COMDAT pollution across ISA TUs.
+//
+// Zero-Shuffle Quarter-Plane Layout:
+//   All bulk transforms operate on contiguous byte planes (byte-aligned safe across
+//   all backends; 32/64-byte aligned slab bases recommended for peak throughput,
+//   byte range [byte_begin, byte_end)):
+//     - Tier 1 (GF(2^8))  : 1 byte plane  p[0]
+//     - Tier 2 (PhiLCH16) : 2 byte planes (p[0], p[1]) representing p[0] + u*p[1]
+//     - Tier 3 (PhiLCH32) : 4 byte planes (p[0..3])    representing (p[0]+u*p[1]) + v*(p[2]+u*p[3])
+//   Row `r` in plane `q` is at `p[q] + r * row_stride`, supporting BOTH:
+//     - Plane-major slabs: p[q] = base + q * N * L, row_stride = L
+//     - Row-major quarter-plane slabs: p[q] = base + q * L, row_stride = 4 * L
+//
+// Evaluation Point / Coset Shift Convention:
+//   For a transform of size N = 2^log_n with field shift `shift` in GF(2^b),
+//   row i in [0, N) corresponds to evaluation point:
+//     x_i = shift ^ omega_i
+//   where omega_i = XOR_{j : (i >> j) & 1} v_j over the canonical 24-dim
+//   Artin-Schreier Cantor subspace W_24 = span(cb8, u*cb8, v*cb8).
+//   Every stage satisfies rho_j = kappa_j = s'_j(x) = 1.
+
+#include <cstddef>
+#include <cstdint>
+
+#include "cheetah_rateless/dispatch.hpp"
+#include "cheetah_rateless/types.hpp"
+
+namespace serval {
+
+// ============================================================================
+// Pure-POD Multi-Plane Slab & Row-Pointer Descriptors
+// ============================================================================
+
+// Preconditions for all PlaneSlab / PlaneRows descriptors:
+//   - Row/plane byte extents (`row_idx * row_stride + byte_end`, `plane * plane_stride + byte_end`)
+//     must be representable in `size_t` without overflow and lie within allocated buffers.
+struct PlaneSlab {
+    uint8_t* p[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t row_stride = 0u;
+};
+
+struct ConstPlaneSlab {
+    const uint8_t* p[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t row_stride = 0u;
+};
+
+// Row-pointer array for scatter/gather operations (Cauchy matmul, sparse FFT outputs).
+// Two zero-copy modes for multi-plane tiers (Q in {2, 4}):
+//   - Split plane arrays: rows[q] != nullptr for q in [0, Q); row r plane q is rows[q][r].
+//   - Single packet array: rows[0] != nullptr and rows[1] == nullptr;
+//     row r plane q is rows[0][r] + q * plane_stride.
+struct PlaneRows {
+    uint8_t* const* rows[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t plane_stride = 0u;
+};
+
+struct ConstPlaneRows {
+    const uint8_t* const* rows[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t plane_stride = 0u;
+};
+
+[[nodiscard]] constexpr PlaneSlab make_slab1(uint8_t* p0, size_t row_stride) noexcept {
+    return PlaneSlab{{p0, nullptr, nullptr, nullptr}, row_stride};
+}
+
+[[nodiscard]] constexpr PlaneSlab make_slab2(uint8_t* p0, uint8_t* p1, size_t row_stride) noexcept {
+    return PlaneSlab{{p0, p1, nullptr, nullptr}, row_stride};
+}
+
+[[nodiscard]] constexpr PlaneSlab make_slab4(uint8_t* p0,
+                                             uint8_t* p1,
+                                             uint8_t* p2,
+                                             uint8_t* p3,
+                                             size_t row_stride) noexcept {
+    return PlaneSlab{{p0, p1, p2, p3}, row_stride};
+}
+
+[[nodiscard]] constexpr ConstPlaneSlab make_const_slab1(const uint8_t* p0,
+                                                        size_t row_stride) noexcept {
+    return ConstPlaneSlab{{p0, nullptr, nullptr, nullptr}, row_stride};
+}
+
+[[nodiscard]] constexpr ConstPlaneSlab make_const_slab2(const uint8_t* p0,
+                                                        const uint8_t* p1,
+                                                        size_t row_stride) noexcept {
+    return ConstPlaneSlab{{p0, p1, nullptr, nullptr}, row_stride};
+}
+
+[[nodiscard]] constexpr ConstPlaneSlab make_const_slab4(const uint8_t* p0,
+                                                        const uint8_t* p1,
+                                                        const uint8_t* p2,
+                                                        const uint8_t* p3,
+                                                        size_t row_stride) noexcept {
+    return ConstPlaneSlab{{p0, p1, p2, p3}, row_stride};
+}
+
+[[nodiscard]] constexpr ConstPlaneSlab as_const_slab(const PlaneSlab& s) noexcept {
+    return ConstPlaneSlab{{s.p[0], s.p[1], s.p[2], s.p[3]}, s.row_stride};
+}
+
+[[nodiscard]] inline PlaneSlab slab_row_offset(const PlaneSlab& s, size_t row_idx) noexcept {
+    const size_t delta = row_idx * s.row_stride;
+    return PlaneSlab{
+        {
+            s.p[0] ? s.p[0] + delta : nullptr,
+            s.p[1] ? s.p[1] + delta : nullptr,
+            s.p[2] ? s.p[2] + delta : nullptr,
+            s.p[3] ? s.p[3] + delta : nullptr,
+        },
+        s.row_stride,
+    };
+}
+
+[[nodiscard]] inline ConstPlaneSlab slab_row_offset(const ConstPlaneSlab& s,
+                                                    size_t row_idx) noexcept {
+    const size_t delta = row_idx * s.row_stride;
+    return ConstPlaneSlab{
+        {
+            s.p[0] ? s.p[0] + delta : nullptr,
+            s.p[1] ? s.p[1] + delta : nullptr,
+            s.p[2] ? s.p[2] + delta : nullptr,
+            s.p[3] ? s.p[3] + delta : nullptr,
+        },
+        s.row_stride,
+    };
+}
+
+[[nodiscard]] constexpr PlaneRows make_plane_rows_strided(uint8_t* const* base_rows,
+                                                          size_t plane_stride) noexcept {
+    return PlaneRows{{base_rows, nullptr, nullptr, nullptr}, plane_stride};
+}
+
+[[nodiscard]] constexpr ConstPlaneRows make_const_plane_rows_strided(
+    const uint8_t* const* base_rows, size_t plane_stride) noexcept {
+    return ConstPlaneRows{{base_rows, nullptr, nullptr, nullptr}, plane_stride};
+}
+
+[[nodiscard]] constexpr PlaneRows make_plane_rows2(uint8_t* const* p0,
+                                                   uint8_t* const* p1) noexcept {
+    return PlaneRows{{p0, p1, nullptr, nullptr}, 0u};
+}
+
+[[nodiscard]] constexpr ConstPlaneRows make_const_plane_rows2(const uint8_t* const* p0,
+                                                              const uint8_t* const* p1) noexcept {
+    return ConstPlaneRows{{p0, p1, nullptr, nullptr}, 0u};
+}
+
+[[nodiscard]] constexpr PlaneRows make_plane_rows4(uint8_t* const* p0,
+                                                   uint8_t* const* p1,
+                                                   uint8_t* const* p2,
+                                                   uint8_t* const* p3) noexcept {
+    return PlaneRows{{p0, p1, p2, p3}, 0u};
+}
+
+[[nodiscard]] constexpr ConstPlaneRows make_const_plane_rows4(const uint8_t* const* p0,
+                                                              const uint8_t* const* p1,
+                                                              const uint8_t* const* p2,
+                                                              const uint8_t* const* p3) noexcept {
+    return ConstPlaneRows{{p0, p1, p2, p3}, 0u};
+}
+
+[[nodiscard]] inline uint8_t* plane_row_ptr(const PlaneRows& pr,
+                                            uint32_t plane,
+                                            uint32_t row) noexcept {
+    if (plane == 0u) {
+        return pr.rows[0][row];
+    }
+    if (pr.rows[1] != nullptr) {
+        return pr.rows[plane][row];
+    }
+    return pr.rows[0][row] + static_cast<size_t>(plane) * pr.plane_stride;
+}
+
+[[nodiscard]] inline const uint8_t* plane_row_ptr(const ConstPlaneRows& pr,
+                                                  uint32_t plane,
+                                                  uint32_t row) noexcept {
+    if (plane == 0u) {
+        return pr.rows[0][row];
+    }
+    if (pr.rows[1] != nullptr) {
+        return pr.rows[plane][row];
+    }
+    return pr.rows[0][row] + static_cast<size_t>(plane) * pr.plane_stride;
+}
+
+// ============================================================================
+// Pure-POD Compute Kernel Table (Scalar, AVX2 vpshufb, AVX2+GFNI)
+// ============================================================================
+
+struct KernelTable {
+    IsaLevel isa = IsaLevel::Scalar;
+    const char* name = "Scalar";
+
+    // ------------------------------------------------------------------------
+    // 1. Contiguous Vector Primitives (32B-chunk SIMD fastpath + scalar tail)
+    //    `scale_*` and `apply_affine_gf8` support in-place aliasing (dst == src).
+    // ------------------------------------------------------------------------
+    void (*xor_buf)(uint8_t* dst, const uint8_t* src, size_t nbytes) noexcept;
+    void (*apply_affine_gf8)(uint8_t* dst,
+                             const uint8_t* src,
+                             uint64_t mat,
+                             size_t nbytes) noexcept;
+
+    void (*scale_gf8)(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbytes) noexcept;
+    void (*mul_add_gf8)(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbytes) noexcept;
+
+    void (*scale_gf16)(uint8_t* d0,
+                       uint8_t* d1,
+                       const uint8_t* s0,
+                       const uint8_t* s1,
+                       uint16_t c,
+                       size_t nbytes) noexcept;
+    void (*mul_add_gf16)(uint8_t* d0,
+                         uint8_t* d1,
+                         const uint8_t* s0,
+                         const uint8_t* s1,
+                         uint16_t c,
+                         size_t nbytes) noexcept;
+
+    void (*scale_gf32)(uint8_t* const d[4],
+                       const uint8_t* const s[4],
+                       uint32_t c,
+                       size_t nbytes) noexcept;
+    void (*mul_add_gf32)(uint8_t* const d[4],
+                         const uint8_t* const s[4],
+                         uint32_t c,
+                         size_t nbytes) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 2. Standalone Radix-2 LCH Butterflies (in-place on two disjoint rows)
+    //    Fwd: x' = x ^ w*y,  y' = x' ^ y
+    //    Inv: y' = x ^ y,    x' = x ^ w*y'
+    // ------------------------------------------------------------------------
+    void (*bfly_r2_fwd_gf8)(uint8_t* x, uint8_t* y, uint8_t w, size_t nbytes) noexcept;
+    void (*bfly_r2_inv_gf8)(uint8_t* x, uint8_t* y, uint8_t w, size_t nbytes) noexcept;
+
+    void (*bfly_r2_fwd_gf16)(uint8_t* x0,
+                             uint8_t* x1,
+                             uint8_t* y0,
+                             uint8_t* y1,
+                             uint16_t w,
+                             size_t nbytes) noexcept;
+    void (*bfly_r2_inv_gf16)(uint8_t* x0,
+                             uint8_t* x1,
+                             uint8_t* y0,
+                             uint8_t* y1,
+                             uint16_t w,
+                             size_t nbytes) noexcept;
+
+    void (*bfly_r2_fwd_gf32)(uint8_t* const x[4],
+                             uint8_t* const y[4],
+                             uint32_t w,
+                             size_t nbytes) noexcept;
+    void (*bfly_r2_inv_gf32)(uint8_t* const x[4],
+                             uint8_t* const y[4],
+                             uint32_t w,
+                             size_t nbytes) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 3. L2-Tiled Dense / Cauchy Matrix-Matrix Multiply over [byte_begin, byte_end)
+    //    Computes out[r] = (accumulate ? out[r] : 0) ^ sum_{c=0..num_src-1} M[r*num_src + c] * in[c]
+    //    Disjointness precondition: destination byte ranges `[byte_begin, byte_end)`
+    //    across all `num_dst` output rows (and planes) MUST be mutually disjoint
+    //    and disjoint from all `num_src` source byte ranges.
+    // ------------------------------------------------------------------------
+    void (*matmul_gf8)(uint8_t* const* dsts,
+                       uint32_t num_dst,
+                       const uint8_t* const* srcs,
+                       uint32_t num_src,
+                       const uint8_t* mat_row_major,
+                       size_t byte_begin,
+                       size_t byte_end,
+                       bool accumulate) noexcept;
+
+    void (*matmul_gf16)(PlaneRows dsts,
+                        uint32_t num_dst,
+                        ConstPlaneRows srcs,
+                        uint32_t num_src,
+                        const uint16_t* mat_row_major,
+                        size_t byte_begin,
+                        size_t byte_end,
+                        bool accumulate) noexcept;
+
+    void (*matmul_gf32)(PlaneRows dsts,
+                        uint32_t num_dst,
+                        ConstPlaneRows srcs,
+                        uint32_t num_src,
+                        const uint32_t* mat_row_major,
+                        size_t byte_begin,
+                        size_t byte_end,
+                        bool accumulate) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 4. Full LCH / PhiLCH Forward & Inverse Transforms (in-place on 2^log_n rows)
+    //    - GF(2^8)  : log_n <= 8,  shift in GF(2^8)
+    //    - PhiLCH16 : log_n <= 16, shift in GF(2^16) (subfield-collapsed GF8 R8 + GF16 R4)
+    //    - PhiLCH32 : log_n <= 24, shift in GF(2^32) (double-collapsed GF8 R8 + GF16 R4 + GF32 R2)
+    //    All transforms are L2 column-slab tiled over [byte_begin, byte_end).
+    // ------------------------------------------------------------------------
+    void (*fft_gf8)(uint8_t* p0,
+                    size_t row_stride,
+                    uint32_t log_n,
+                    uint8_t shift,
+                    size_t byte_begin,
+                    size_t byte_end) noexcept;
+    void (*ifft_gf8)(uint8_t* p0,
+                     size_t row_stride,
+                     uint32_t log_n,
+                     uint8_t shift,
+                     size_t byte_begin,
+                     size_t byte_end) noexcept;
+
+    void (*fft_gf16)(PlaneSlab slab,
+                     uint32_t log_n,
+                     uint16_t shift,
+                     size_t byte_begin,
+                     size_t byte_end) noexcept;
+    void (*ifft_gf16)(PlaneSlab slab,
+                      uint32_t log_n,
+                      uint16_t shift,
+                      size_t byte_begin,
+                      size_t byte_end) noexcept;
+
+    void (*fft_gf32)(PlaneSlab slab,
+                     uint32_t log_n,
+                     uint32_t shift,
+                     size_t byte_begin,
+                     size_t byte_end) noexcept;
+    void (*ifft_gf32)(PlaneSlab slab,
+                      uint32_t log_n,
+                      uint32_t shift,
+                      size_t byte_begin,
+                      size_t byte_end) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 5. Input-Pruned Inverse LCH / PhiLCH Transforms (skip zero subtrees!)
+    //    - If active_mask == nullptr: rows [0, valid_count) are active,
+    //      rows [valid_count, 2^log_n) are treated as zero (need NOT be pre-zeroed).
+    //    - If active_mask != nullptr: row i is active iff i < valid_count && active_mask[i] != 0;
+    //      inactive rows are treated as zero (need NOT be pre-zeroed).
+    //      `active_mask[0 .. min(valid_count, 2^log_n) - 1]` must be disjoint from the written
+    //      byte ranges `[byte_begin, byte_end)` of all active output planes (`p0..p3`).
+    //    Outputs the full 2^log_n novel-basis coefficients in `slab` on [byte_begin, byte_end).
+    // ------------------------------------------------------------------------
+    void (*ifft_pruned_gf8)(uint8_t* p0,
+                            size_t row_stride,
+                            uint32_t log_n,
+                            uint8_t shift,
+                            uint32_t valid_count,
+                            const uint8_t* active_mask,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept;
+
+    void (*ifft_pruned_gf16)(PlaneSlab slab,
+                             uint32_t log_n,
+                             uint16_t shift,
+                             uint32_t valid_count,
+                             const uint8_t* active_mask,
+                             size_t byte_begin,
+                             size_t byte_end) noexcept;
+
+    void (*ifft_pruned_gf32)(PlaneSlab slab,
+                             uint32_t log_n,
+                             uint32_t shift,
+                             uint32_t valid_count,
+                             const uint8_t* active_mask,
+                             size_t byte_begin,
+                             size_t byte_end) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 6a. w^1 Subtree-Skipping Aligned Sub-Coset Output-Pruned FFT
+    //     Evaluates novel-basis polynomial `src[0 .. 2^log_n - 1]` on the aligned
+    //     sub-coset [sub_offset .. sub_offset + 2^sub_log_n) (sub_log_n <= log_n,
+    //     sub_offset aligned to 2^sub_log_n, sub_offset < 2^log_n), writing the
+    //     2^sub_log_n evaluations into `dst[0 .. 2^sub_log_n - 1]`.
+    //     `src` is strictly read-only when dst != src. In-place `dst == src` is
+    //     allowed when all active plane pointers and `row_stride` match.
+    //     Required `dst` row capacity:
+    //       (sub_log_n == log_n) ? (1u << log_n) : (1u << (log_n - 1u)) rows.
+    //     Executes exactly (2^log_n - 2^sub_log_n) half-butterflies + 1 size-2^sub_log_n FFT!
+    // ------------------------------------------------------------------------
+    void (*fft_subcoset_gf8)(uint8_t* dst,
+                             size_t dst_stride,
+                             const uint8_t* src,
+                             size_t src_stride,
+                             uint32_t log_n,
+                             uint32_t sub_log_n,
+                             uint32_t sub_offset,
+                             uint8_t shift,
+                             size_t byte_begin,
+                             size_t byte_end) noexcept;
+
+    void (*fft_subcoset_gf16)(PlaneSlab dst,
+                              ConstPlaneSlab src,
+                              uint32_t log_n,
+                              uint32_t sub_log_n,
+                              uint32_t sub_offset,
+                              uint16_t shift,
+                              size_t byte_begin,
+                              size_t byte_end) noexcept;
+
+    void (*fft_subcoset_gf32)(PlaneSlab dst,
+                              ConstPlaneSlab src,
+                              uint32_t log_n,
+                              uint32_t sub_log_n,
+                              uint32_t sub_offset,
+                              uint32_t shift,
+                              size_t byte_begin,
+                              size_t byte_end) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 6b. w^1 Subtree-Skipping Arbitrary-Target Output-Pruned FFT
+    //     Evaluates novel-basis polynomial `src[0 .. 2^log_n - 1]` at strictly
+    //     ascending target indices `sorted_targets[0 .. num_targets - 1]` (< 2^log_n),
+    //     writing result k into `out_targets[k]` on [byte_begin, byte_end).
+    //     `work` is scratch of 2^log_n rows (may alias `src` for in-place execution
+    //     when all active plane pointers and `row_stride` match). `out_targets` rows
+    //     must be disjoint from `work` and `src`; `out_targets` row pointers and
+    //     strided plane bases may be arbitrarily byte-aligned (all backends use
+    //     unaligned stores/copies, e.g. direct-to-wire odd-S packets).
+    //     `sorted_targets[0 .. num_targets - 1]` and the `out_targets` pointer
+    //     table(s) must be disjoint from every byte written in `work` and
+    //     `out_targets` rows on `[byte_begin, byte_end)`.
+    // ------------------------------------------------------------------------
+    void (*fft_targets_gf8)(uint8_t* work,
+                            size_t work_stride,
+                            const uint8_t* src,
+                            size_t src_stride,
+                            uint32_t log_n,
+                            uint8_t shift,
+                            const uint32_t* sorted_targets,
+                            uint32_t num_targets,
+                            uint8_t* const* out_targets,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept;
+
+    void (*fft_targets_gf16)(PlaneSlab work,
+                             ConstPlaneSlab src,
+                             uint32_t log_n,
+                             uint16_t shift,
+                             const uint32_t* sorted_targets,
+                             uint32_t num_targets,
+                             PlaneRows out_targets,
+                             size_t byte_begin,
+                             size_t byte_end) noexcept;
+
+    void (*fft_targets_gf32)(PlaneSlab work,
+                             ConstPlaneSlab src,
+                             uint32_t log_n,
+                             uint32_t shift,
+                             const uint32_t* sorted_targets,
+                             uint32_t num_targets,
+                             PlaneRows out_targets,
+                             size_t byte_begin,
+                             size_t byte_end) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 7. Online Incremental IFFT Butterfly Step (ctz(idx + 1) tournament tree)
+    //    After placing input packet `idx` (< 2^tier_max_dim) into row `idx`, executes
+    //    inverse stages st = 0 .. min(countr_zero(idx + 1), max_levels) - 1 on the completed
+    //    dyadic suffix ending at `idx`. Calling sequentially for idx = 0 .. 2^k - 1
+    //    with max_levels = k produces bit-identical output to `ifft(..., k, shift)`.
+    // ------------------------------------------------------------------------
+    void (*ifft_online_step_gf8)(uint8_t* p0,
+                                 size_t row_stride,
+                                 uint32_t idx,
+                                 uint32_t max_levels,
+                                 uint8_t shift,
+                                 size_t byte_begin,
+                                 size_t byte_end) noexcept;
+
+    void (*ifft_online_step_gf16)(PlaneSlab slab,
+                                  uint32_t idx,
+                                  uint32_t max_levels,
+                                  uint16_t shift,
+                                  size_t byte_begin,
+                                  size_t byte_end) noexcept;
+
+    void (*ifft_online_step_gf32)(PlaneSlab slab,
+                                  uint32_t idx,
+                                  uint32_t max_levels,
+                                  uint32_t shift,
+                                  size_t byte_begin,
+                                  size_t byte_end) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 8. Zero-Multiply Cache-Oblivious Novel-Basis Formal Derivative (in-place)
+    //    Pure XOR across every byte plane (since rho_j = kappa_j = s'_j(x) = 1
+    //    across all 24 stages). Supports ANY arbitrary length `len` (including
+    //    non-power-of-two `len = T + 1` for degree-T locators!).
+    // ------------------------------------------------------------------------
+    void (*deriv_novel_plane)(uint8_t* p0,
+                              size_t row_stride,
+                              uint32_t len,
+                              size_t byte_begin,
+                              size_t byte_end) noexcept;
+};
+
+namespace detail {
+
+[[nodiscard]] const KernelTable& get_kernels_scalar() noexcept;
+[[nodiscard]] const KernelTable& get_kernels_neon() noexcept;
+[[nodiscard]] const KernelTable& get_kernels_ssse3() noexcept;
+[[nodiscard]] const KernelTable& get_kernels_avx128() noexcept;
+[[nodiscard]] const KernelTable& get_kernels_avx2() noexcept;
+[[nodiscard]] const KernelTable& get_kernels_avx2_gfni() noexcept;
+[[nodiscard]] const KernelTable& get_kernels_avx512() noexcept;
+[[nodiscard]] const KernelTable& get_kernels_avx512_gfni() noexcept;
+
+}  // namespace detail
+
+// Returns the KernelTable for `serval::active_isa()` (respects set_forced_isa).
+[[nodiscard]] const KernelTable& get_kernels() noexcept;
+
+// Returns the KernelTable for an explicit ISA level (falls back cleanly if unavailable).
+[[nodiscard]] const KernelTable& get_kernels_for_isa(IsaLevel isa) noexcept;
+
+// ============================================================================
+// Inline Multi-Plane Convenience Wrappers for Novel-Basis Derivative
+// ============================================================================
+
+inline void deriv_novel_gf8(const KernelTable& kt,
+                            uint8_t* p0,
+                            size_t row_stride,
+                            uint32_t len,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept {
+    kt.deriv_novel_plane(p0, row_stride, len, byte_begin, byte_end);
+}
+
+inline void deriv_novel_gf16(const KernelTable& kt,
+                             PlaneSlab slab,
+                             uint32_t len,
+                             size_t byte_begin,
+                             size_t byte_end) noexcept {
+    kt.deriv_novel_plane(slab.p[0], slab.row_stride, len, byte_begin, byte_end);
+    kt.deriv_novel_plane(slab.p[1], slab.row_stride, len, byte_begin, byte_end);
+}
+
+inline void deriv_novel_gf32(const KernelTable& kt,
+                             PlaneSlab slab,
+                             uint32_t len,
+                             size_t byte_begin,
+                             size_t byte_end) noexcept {
+    kt.deriv_novel_plane(slab.p[0], slab.row_stride, len, byte_begin, byte_end);
+    kt.deriv_novel_plane(slab.p[1], slab.row_stride, len, byte_begin, byte_end);
+    kt.deriv_novel_plane(slab.p[2], slab.row_stride, len, byte_begin, byte_end);
+    kt.deriv_novel_plane(slab.p[3], slab.row_stride, len, byte_begin, byte_end);
+}
+
+namespace kernels {
+using serval::ConstPlaneRows;
+using serval::ConstPlaneSlab;
+using serval::KernelTable;
+using serval::PlaneRows;
+using serval::PlaneSlab;
+using serval::as_const_slab;
+using serval::deriv_novel_gf16;
+using serval::deriv_novel_gf32;
+using serval::deriv_novel_gf8;
+using serval::get_kernels;
+using serval::get_kernels_for_isa;
+using serval::make_const_plane_rows2;
+using serval::make_const_plane_rows4;
+using serval::make_const_plane_rows_strided;
+using serval::make_const_slab1;
+using serval::make_const_slab2;
+using serval::make_const_slab4;
+using serval::make_plane_rows2;
+using serval::make_plane_rows4;
+using serval::make_plane_rows_strided;
+using serval::make_slab1;
+using serval::make_slab2;
+using serval::make_slab4;
+using serval::plane_row_ptr;
+using serval::slab_row_offset;
+}  // namespace kernels
+
+}  // namespace serval

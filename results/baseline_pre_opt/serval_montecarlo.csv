@@ -1,0 +1,3 @@
+isa,K,S,loss_pct,trials,fail_at_K,verified_trials,wall_ms,threads
+avx2_gfni,64,1408,50.0,10000,0,10000,16.41,64
+avx2_gfni,1024,1408,50.0,10000,0,10000,2035.98,64

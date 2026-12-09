@@ -1,0 +1,18 @@
+[package]
+name = "raptorq_ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "raptorq_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+raptorq = { path = "../../../build-competitors/deps/raptorq" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

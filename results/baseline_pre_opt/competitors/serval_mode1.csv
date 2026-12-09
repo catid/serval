@@ -1,0 +1,119 @@
+codec,variant,isa,threads,scale_mode,K,S,loss_pct,horizon_start_id,status,setup_us_p50,encode_us_p50,encode_us_p99,encode_gbps,decode_us_p50,decode_us_p99,decode_gbps,overhead_pkts,samples,verified,notes
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,64,1408,5.0,0,ok,0.040,4.857,4.937,18.5530,3.745,3.826,24.0619,0,501,1,Tier8(GF256);RegimeA_Direct;e0=1
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,64,1408,50.0,0,ok,0.040,7.101,7.291,12.6900,24.457,26.249,3.6845,0,501,1,Tier8(GF256);RegimeA_Residual;e0=32
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,64,1408,99.0,0,ok,0.040,121.212,131.036,0.7434,90.125,97.055,0.9999,0,501,1,Tier16(GF65536);RegimeC_Sparse;e0=64
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,1024,1408,5.0,0,ok,0.040,137.265,152.338,10.5037,412.978,451.195,3.4912,0,501,1,Tier16(GF65536);RegimeA_Residual;e0=57
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,1024,1408,50.0,0,ok,0.040,231.306,268.151,6.2333,606.522,630.020,2.3771,0,412,1,Tier16(GF65536);RegimeB_Dense;e0=507
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,1024,1408,99.0,0,ok,0.040,15124.985,15323.938,0.0953,18803.509,19251.876,0.0767,0,14,1,Tier32(GF2^32);RegimeBC_Hybrid;e0=1018
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,4096,1408,5.0,0,ok,0.060,773.707,1188.956,7.4539,4098.568,5547.391,1.4071,0,61,1,Tier16(GF65536);RegimeA_Residual;e0=198
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,4096,1408,50.0,0,ok,0.060,1543.818,1982.516,3.7357,5322.919,6966.916,1.0835,0,46,1,Tier16(GF65536);RegimeB_Dense;e0=2044
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,4096,1408,99.0,0,ok,0.061,91585.545,109652.525,0.0630,102992.801,104922.095,0.0560,0,11,1,Tier32(GF2^32);RegimeB_Dense;e0=4056
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,16384,1408,5.0,0,ok,0.110,6553.604,6788.756,3.5200,16281.013,22980.952,1.4169,0,15,1,Tier16(GF65536);RegimeB_Dense;e0=816
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,16384,1408,50.0,0,ok,0.110,11135.760,11358.475,2.0716,25248.200,26404.870,0.9137,0,11,1,Tier16(GF65536);RegimeB_Dense;e0=8078
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,16384,1408,99.0,0,ok,0.110,857559.645,954527.261,0.0269,1115331.522,1148393.834,0.0207,0,3,1,Tier32(GF2^32);RegimeBC_Hybrid;e0=16229
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,50000,1408,5.0,0,ok,0.261,49246.862,62838.595,1.4295,200329.035,213816.679,0.3514,0,11,1,Tier32(GF2^32);RegimeB_Dense;e0=2453
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,50000,1408,50.0,0,ok,0.261,87561.739,100884.249,0.8040,613746.823,627032.760,0.1147,0,5,1,Tier32(GF2^32);RegimeB_Dense;e0=24858
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,50000,1408,99.0,0,ok,0.261,3795454.577,3826174.577,0.0185,5595063.755,5691298.918,0.0126,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=49498
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,65536,1408,5.0,0,ok,0.331,46707.436,60020.758,1.9756,201430.546,212172.768,0.4581,0,5,1,Tier32(GF2^32);RegimeB_Dense;e0=3218
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,65536,1408,50.0,0,ok,0.331,68875.522,86480.318,1.3397,606274.773,649406.130,0.1522,0,5,1,Tier32(GF2^32);RegimeB_Dense;e0=32671
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,65536,1408,99.0,0,ok,0.331,5108880.257,5142722.229,0.0181,6576914.038,6638316.246,0.0140,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=64889
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,262144,1408,5.0,0,ok,1.222,229286.651,266075.936,1.6098,1008029.139,1013067.660,0.3662,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=13259
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,262144,1408,50.0,0,ok,1.222,388581.700,430963.039,0.9499,4229572.432,4258639.376,0.0873,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=130896
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,262144,1408,99.0,0,unsupported_horizon,0.000,0.000,0.000,0.0000,0.000,0.000,0.0000,0,0,0,max_packet_id=26168703 exceeds W_24 domain (16777216)
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,64,65536,5.0,0,ok,0.040,217.345,225.287,19.2979,156.464,159.398,26.8068,0,501,1,Tier8(GF256);RegimeA_Direct;e0=1
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,64,65536,50.0,0,ok,0.040,317.535,357.935,13.2090,918.448,2112.543,4.5667,0,256,1,Tier8(GF256);RegimeA_Residual;e0=32
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,64,65536,99.0,0,ok,0.040,6289.975,6474.229,0.6668,3369.408,5087.480,1.2448,0,75,1,Tier16(GF65536);RegimeC_Sparse;e0=64
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,1024,65536,5.0,0,ok,0.040,18343.872,21078.000,3.6584,27976.201,36749.529,2.3988,0,11,1,Tier16(GF65536);RegimeA_Residual;e0=57
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,1024,65536,50.0,0,ok,0.040,23471.896,26986.856,2.8591,56941.098,73728.674,1.1786,0,11,1,Tier16(GF65536);RegimeB_Dense;e0=507
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,1024,65536,99.0,0,ok,0.040,1706967.551,1746639.008,0.0393,1403448.398,1414253.491,0.0478,0,3,1,Tier32(GF2^32);RegimeBC_Hybrid;e0=1018
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,4096,65536,5.0,0,ok,0.060,93992.800,105944.146,2.8559,145331.712,153420.468,1.8471,0,11,1,Tier16(GF65536);RegimeA_Residual;e0=198
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,4096,65536,50.0,0,ok,0.060,162099.053,178369.695,1.6560,312774.616,325965.531,0.8582,0,5,1,Tier16(GF65536);RegimeB_Dense;e0=2044
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,4096,65536,99.0,0,ok,0.060,10194791.834,10194791.834,0.0263,7186833.804,7258855.843,0.0374,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=4056
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,16384,65536,5.0,0,ok,0.130,501273.782,577895.046,2.1420,1229308.988,1250078.597,0.8735,0,3,1,Tier16(GF65536);RegimeB_Dense;e0=816
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,16384,65536,50.0,0,ok,0.110,788166.677,841111.499,1.3623,1527518.026,1676956.927,0.7029,0,3,1,Tier16(GF65536);RegimeB_Dense;e0=8078
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,16384,65536,99.0,0,ok,0.110,66359339.003,66359339.003,0.0162,53726163.120,53726163.120,0.0200,0,1,1,Tier32(GF2^32);RegimeBC_Hybrid;e0=16229
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,50000,65536,5.0,0,ok,0.261,2973176.999,3005676.766,1.1021,7101430.144,7128121.904,0.4614,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=2453
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,50000,65536,50.0,0,ok,0.261,5563816.803,5630187.573,0.5889,9366823.613,9376642.746,0.3498,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=24858
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,50000,65536,99.0,0,skipped_slow,0.000,0.000,0.000,0.0000,0.000,0.000,0.0000,0,0,0,100x Tier-3 4.3-GiB dense blocks >60s/pass single-core
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,65536,65536,5.0,0,ok,0.331,2967955.147,3016664.098,1.4471,7557316.379,7568084.163,0.5683,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=3218
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,65536,65536,50.0,0,ok,0.331,4757433.087,4800733.032,0.9028,8905857.584,8956086.822,0.4823,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=32671
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,65536,65536,99.0,0,skipped_slow,0.000,0.000,0.000,0.0000,0.000,0.000,0.0000,0,0,0,100x Tier-3 4.3-GiB dense blocks >60s/pass single-core
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,262144,65536,5.0,0,ok,1.222,14044918.957,14044918.957,1.2232,40262329.715,40262329.715,0.4267,0,1,1,Tier32(GF2^32);RegimeB_Dense;e0=13259
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,262144,65536,50.0,0,ok,1.222,23738968.630,23738968.630,0.7237,52698506.595,52698506.595,0.3260,0,1,1,Tier32(GF2^32);RegimeB_Dense;e0=130896
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,262144,65536,99.0,0,unsupported_horizon,0.000,0.000,0.000,0.0000,0.000,0.000,0.0000,0,0,0,max_packet_id=26168703 exceeds W_24 domain (16777216)
+serval,fountain_avx2_gfni,avx2_gfni,1,single_stream,1024,1408,50.0,1000000,ok,0.040,521.441,583.822,2.7650,3710.887,3752.256,0.3885,0,68,1,Tier32(GF2^32);RegimeB_Dense;e0=1024
+serval,fountain_avx2_gfni,avx2_gfni,1,multi_stream,1024,1408,50.0,0,ok,0.000,266.329,315.767,5.4136,670.663,854.570,2.1498,0,21,1,aggregate 1 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,8,multi_stream,1024,1408,50.0,0,ok,0.000,984.943,1600.707,11.7107,2669.554,3043.552,4.3207,0,21,1,aggregate 8 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,32,multi_stream,1024,1408,50.0,0,ok,0.000,1306.024,2417.695,35.3266,4068.738,4763.972,11.3395,0,21,1,aggregate 32 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,64,multi_stream,1024,1408,50.0,0,ok,0.000,2125.600,4509.171,43.4111,8006.659,10135.803,11.5247,0,21,1,aggregate 64 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,1,multi_stream,4096,1408,50.0,0,ok,0.000,1553.264,2134.688,3.7129,4733.762,4962.479,1.2183,0,21,1,aggregate 1 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,8,multi_stream,4096,1408,50.0,0,ok,0.000,12605.941,14485.830,3.6600,19891.221,23111.331,2.3195,0,21,1,aggregate 8 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,32,multi_stream,4096,1408,50.0,0,ok,0.000,20532.070,22608.930,8.9883,32640.898,36639.632,5.6539,0,21,1,aggregate 32 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,64,multi_stream,4096,1408,50.0,0,ok,0.000,38185.994,38523.908,9.6658,60194.813,60932.475,6.1317,0,21,1,aggregate 64 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,1,multi_stream,1024,65536,50.0,0,ok,0.000,23710.882,32377.518,2.8303,51555.599,65963.608,1.3017,0,21,1,aggregate 1 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,8,multi_stream,1024,65536,50.0,0,ok,0.000,94517.631,107846.199,5.6801,209307.730,233100.460,2.5650,0,21,1,aggregate 8 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,32,multi_stream,1024,65536,50.0,0,ok,0.000,147030.971,162656.255,14.6057,353431.631,371706.441,6.0761,0,21,1,aggregate 32 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,64,multi_stream,1024,65536,50.0,0,ok,0.000,283785.114,288014.847,15.1346,672645.311,681899.025,6.3852,0,21,1,aggregate 64 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,1,multi_stream,4096,65536,50.0,0,ok,0.000,152427.880,163360.280,1.7611,294363.482,313410.363,0.9119,0,21,1,aggregate 1 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,8,multi_stream,4096,65536,50.0,0,ok,0.000,628604.323,661659.489,3.4163,1177735.773,1274238.065,1.8234,0,21,1,aggregate 8 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,32,multi_stream,4096,65536,50.0,0,ok,0.000,986889.021,1041954.643,8.7041,1965055.553,2058110.012,4.3713,0,21,1,aggregate 32 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2_gfni,avx2_gfni,64,multi_stream,4096,65536,50.0,0,ok,0.000,2330685.489,2365816.335,7.3712,4163661.065,4303560.625,4.1261,0,21,1,aggregate 64 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,1,single_stream,64,1408,5.0,0,ok,0.080,7.732,14.571,11.6544,5.008,5.419,17.9936,0,501,1,Tier8(GF256);RegimeA_Direct;e0=1
+serval,fountain_avx2,avx2,1,single_stream,64,1408,50.0,0,ok,0.040,12.829,14.322,7.0241,36.915,43.124,2.4411,0,501,1,Tier8(GF256);RegimeA_Residual;e0=32
+serval,fountain_avx2,avx2,1,single_stream,64,1408,99.0,0,ok,0.040,187.791,199.458,0.4799,120.781,124.195,0.7461,0,501,1,Tier16(GF65536);RegimeC_Sparse;e0=64
+serval,fountain_avx2,avx2,1,single_stream,1024,1408,5.0,0,ok,0.040,189.804,194.692,7.5962,499.407,509.021,2.8870,0,501,1,Tier16(GF65536);RegimeA_Residual;e0=57
+serval,fountain_avx2,avx2,1,single_stream,1024,1408,50.0,0,ok,0.040,345.708,373.689,4.1705,700.227,859.437,2.0590,0,352,1,Tier16(GF65536);RegimeB_Dense;e0=507
+serval,fountain_avx2,avx2,1,single_stream,1024,1408,99.0,0,ok,0.040,23675.434,23986.810,0.0609,18572.476,18671.282,0.0776,0,14,1,Tier32(GF2^32);RegimeBC_Hybrid;e0=1018
+serval,fountain_avx2,avx2,1,single_stream,4096,1408,5.0,0,ok,0.060,1006.781,1304.661,5.7283,4568.934,6462.545,1.2623,0,53,1,Tier16(GF65536);RegimeA_Residual;e0=198
+serval,fountain_avx2,avx2,1,single_stream,4096,1408,50.0,0,ok,0.060,2225.254,3418.661,2.5917,5307.048,7878.338,1.0867,0,45,1,Tier16(GF65536);RegimeB_Dense;e0=2044
+serval,fountain_avx2,avx2,1,single_stream,4096,1408,99.0,0,ok,0.060,132889.593,149736.655,0.0434,105668.737,120084.912,0.0546,0,11,1,Tier32(GF2^32);RegimeB_Dense;e0=4056
+serval,fountain_avx2,avx2,1,single_stream,16384,1408,5.0,0,ok,0.111,9302.685,12781.086,2.4798,18802.444,25135.210,1.2269,0,13,1,Tier16(GF65536);RegimeB_Dense;e0=816
+serval,fountain_avx2,avx2,1,single_stream,16384,1408,50.0,0,ok,0.110,14641.000,17529.316,1.5756,28718.426,32271.803,0.8033,0,11,1,Tier16(GF65536);RegimeB_Dense;e0=8078
+serval,fountain_avx2,avx2,1,single_stream,16384,1408,99.0,0,ok,0.110,987793.475,990139.783,0.0234,941306.950,1050659.441,0.0245,0,3,1,Tier32(GF2^32);RegimeBC_Hybrid;e0=16229
+serval,fountain_avx2,avx2,1,single_stream,50000,1408,5.0,0,ok,0.261,46986.882,50136.542,1.4983,189170.115,213526.027,0.3722,0,11,1,Tier32(GF2^32);RegimeB_Dense;e0=2453
+serval,fountain_avx2,avx2,1,single_stream,50000,1408,50.0,0,ok,0.261,88406.015,94945.042,0.7963,621938.706,636781.638,0.1132,0,5,1,Tier32(GF2^32);RegimeB_Dense;e0=24858
+serval,fountain_avx2,avx2,1,single_stream,50000,1408,99.0,0,ok,0.261,3726082.449,4550640.598,0.0189,6266039.947,6556636.239,0.0112,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=49498
+serval,fountain_avx2,avx2,1,single_stream,65536,1408,5.0,0,ok,0.331,53738.418,136823.645,1.7171,203770.097,256271.041,0.4528,0,5,1,Tier32(GF2^32);RegimeB_Dense;e0=3218
+serval,fountain_avx2,avx2,1,single_stream,65536,1408,50.0,0,ok,0.331,85657.521,126691.475,1.0773,623380.744,674009.590,0.1480,0,5,1,Tier32(GF2^32);RegimeB_Dense;e0=32671
+serval,fountain_avx2,avx2,1,single_stream,65536,1408,99.0,0,ok,0.331,5441670.963,5828640.240,0.0170,6823052.604,6864577.768,0.0135,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=64889
+serval,fountain_avx2,avx2,1,single_stream,262144,1408,5.0,0,ok,1.222,254017.457,301766.816,1.4530,971400.905,1029473.040,0.3800,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=13259
+serval,fountain_avx2,avx2,1,single_stream,262144,1408,50.0,0,ok,1.221,418144.362,465866.168,0.8827,4316115.353,4427452.259,0.0855,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=130896
+serval,fountain_avx2,avx2,1,single_stream,262144,1408,99.0,0,unsupported_horizon,0.000,0.000,0.000,0.0000,0.000,0.000,0.0000,0,0,0,max_packet_id=26168703 exceeds W_24 domain (16777216)
+serval,fountain_avx2,avx2,1,single_stream,64,65536,5.0,0,ok,0.040,320.950,401.491,13.0684,180.740,191.646,23.2063,0,501,1,Tier8(GF256);RegimeA_Direct;e0=1
+serval,fountain_avx2,avx2,1,single_stream,64,65536,50.0,0,ok,0.040,524.324,2997.588,7.9995,1580.585,3103.228,2.6536,0,145,1,Tier8(GF256);RegimeA_Residual;e0=32
+serval,fountain_avx2,avx2,1,single_stream,64,65536,99.0,0,ok,0.040,9216.695,9438.268,0.4551,4650.155,5127.353,0.9020,0,54,1,Tier16(GF65536);RegimeC_Sparse;e0=64
+serval,fountain_avx2,avx2,1,single_stream,1024,65536,5.0,0,ok,0.040,22771.569,23007.483,2.9470,31349.169,33767.192,2.1407,0,11,1,Tier16(GF65536);RegimeA_Residual;e0=57
+serval,fountain_avx2,avx2,1,single_stream,1024,65536,50.0,0,ok,0.040,29346.784,29527.255,2.2868,55143.117,55637.169,1.2170,0,11,1,Tier16(GF65536);RegimeB_Dense;e0=507
+serval,fountain_avx2,avx2,1,single_stream,1024,65536,99.0,0,ok,0.040,1902534.752,1957344.967,0.0353,1289395.731,1641477.815,0.0520,0,3,1,Tier32(GF2^32);RegimeBC_Hybrid;e0=1018
+serval,fountain_avx2,avx2,1,single_stream,4096,65536,5.0,0,ok,0.060,111636.274,123580.846,2.4046,172747.467,176611.660,1.5539,0,5,1,Tier16(GF65536);RegimeA_Residual;e0=198
+serval,fountain_avx2,avx2,1,single_stream,4096,65536,50.0,0,ok,0.060,183664.104,201024.901,1.4616,327848.420,380593.342,0.8188,0,5,1,Tier16(GF65536);RegimeB_Dense;e0=2044
+serval,fountain_avx2,avx2,1,single_stream,4096,65536,99.0,0,ok,0.060,10866143.486,10866143.486,0.0247,7246090.838,7270478.711,0.0370,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=4056
+serval,fountain_avx2,avx2,1,single_stream,16384,65536,5.0,0,ok,0.110,680250.207,705547.023,1.5785,1279936.775,1297458.814,0.8389,0,3,1,Tier16(GF65536);RegimeB_Dense;e0=816
+serval,fountain_avx2,avx2,1,single_stream,16384,65536,50.0,0,ok,0.110,1035396.442,1079956.883,1.0370,1709692.347,1793936.482,0.6280,0,3,1,Tier16(GF65536);RegimeB_Dense;e0=8078
+serval,fountain_avx2,avx2,1,single_stream,16384,65536,99.0,0,ok,0.110,81495592.207,81495592.207,0.0132,62025333.970,62025333.970,0.0173,0,1,1,Tier32(GF2^32);RegimeBC_Hybrid;e0=16229
+serval,fountain_avx2,avx2,1,single_stream,50000,65536,5.0,0,ok,0.260,3606838.991,3685433.478,0.9085,7871972.711,8036059.663,0.4163,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=2453
+serval,fountain_avx2,avx2,1,single_stream,50000,65536,50.0,0,ok,0.261,7076470.938,7301638.837,0.4631,10427458.942,10427458.942,0.3142,0,1,1,Tier32(GF2^32);RegimeB_Dense;e0=24858
+serval,fountain_avx2,avx2,1,single_stream,50000,65536,99.0,0,skipped_slow,0.000,0.000,0.000,0.0000,0.000,0.000,0.0000,0,0,0,100x Tier-3 4.3-GiB dense blocks >60s/pass single-core
+serval,fountain_avx2,avx2,1,single_stream,65536,65536,5.0,0,ok,0.331,3754841.172,3770259.353,1.1438,7435667.766,7499129.013,0.5776,0,3,1,Tier32(GF2^32);RegimeB_Dense;e0=3218
+serval,fountain_avx2,avx2,1,single_stream,65536,65536,50.0,0,ok,0.331,6144789.779,6147660.481,0.6990,10357667.720,10357667.720,0.4147,0,1,1,Tier32(GF2^32);RegimeB_Dense;e0=32671
+serval,fountain_avx2,avx2,1,single_stream,65536,65536,99.0,0,skipped_slow,0.000,0.000,0.000,0.0000,0.000,0.000,0.0000,0,0,0,100x Tier-3 4.3-GiB dense blocks >60s/pass single-core
+serval,fountain_avx2,avx2,1,single_stream,262144,65536,5.0,0,ok,1.222,18650337.910,18650337.910,0.9212,44474333.015,44474333.015,0.3863,0,1,1,Tier32(GF2^32);RegimeB_Dense;e0=13259
+serval,fountain_avx2,avx2,1,single_stream,262144,65536,50.0,0,ok,1.222,32345874.068,32345874.068,0.5311,64236615.137,64236615.137,0.2674,0,1,1,Tier32(GF2^32);RegimeB_Dense;e0=130896
+serval,fountain_avx2,avx2,1,single_stream,262144,65536,99.0,0,unsupported_horizon,0.000,0.000,0.000,0.0000,0.000,0.000,0.0000,0,0,0,max_packet_id=26168703 exceeds W_24 domain (16777216)
+serval,fountain_avx2,avx2,1,single_stream,1024,1408,50.0,1000000,ok,0.040,806.896,864.932,1.7868,3851.781,3891.538,0.3743,0,65,1,Tier32(GF2^32);RegimeB_Dense;e0=1024
+serval,fountain_avx2,avx2,1,multi_stream,1024,1408,50.0,0,ok,0.000,397.234,460.745,3.6296,777.503,992.943,1.8544,0,21,1,aggregate 1 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,8,multi_stream,1024,1408,50.0,0,ok,0.000,1056.740,1733.639,10.9150,2790.073,3182.672,4.1341,0,21,1,aggregate 8 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,32,multi_stream,1024,1408,50.0,0,ok,0.000,1383.058,2431.488,33.3589,4018.430,4653.065,11.4814,0,21,1,aggregate 32 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,64,multi_stream,1024,1408,50.0,0,ok,0.000,2120.722,4589.922,43.5110,7991.913,10152.145,11.5460,0,21,1,aggregate 64 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,1,multi_stream,4096,1408,50.0,0,ok,0.000,2235.323,2958.502,2.5800,5182.540,5698.447,1.1128,0,21,1,aggregate 1 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,8,multi_stream,4096,1408,50.0,0,ok,0.000,13053.782,13811.169,3.5344,21140.196,22063.591,2.1824,0,21,1,aggregate 8 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,32,multi_stream,4096,1408,50.0,0,ok,0.000,21476.760,22311.154,8.5930,33171.319,34790.112,5.5635,0,21,1,aggregate 32 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,64,multi_stream,4096,1408,50.0,0,ok,0.000,38403.514,38965.540,9.6111,60910.143,62230.412,6.0597,0,21,1,aggregate 64 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,1,multi_stream,1024,65536,50.0,0,ok,0.000,28955.254,30592.870,2.3177,54305.883,59808.343,1.2358,0,21,1,aggregate 1 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,8,multi_stream,1024,65536,50.0,0,ok,0.000,94608.628,100525.221,5.6747,205437.037,208056.273,2.6133,0,21,1,aggregate 8 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,32,multi_stream,1024,65536,50.0,0,ok,0.000,146353.550,148979.799,14.6733,348166.125,352747.674,6.1680,0,21,1,aggregate 32 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,64,multi_stream,1024,65536,50.0,0,ok,0.000,281988.661,284001.227,15.2310,673240.576,676952.933,6.3795,0,21,1,aggregate 64 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,1,multi_stream,4096,65536,50.0,0,ok,0.000,182289.623,185634.323,1.4726,322427.057,325781.456,0.8325,0,21,1,aggregate 1 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,8,multi_stream,4096,65536,50.0,0,ok,0.000,584268.314,711251.887,3.6755,1156062.013,1185900.331,1.8576,0,21,1,aggregate 8 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,32,multi_stream,4096,65536,50.0,0,ok,0.000,1014164.918,1023040.809,8.4700,1929860.152,1975950.246,4.4511,0,21,1,aggregate 32 pinned streams;Tier16(GF65536);RegimeB_Dense
+serval,fountain_avx2,avx2,64,multi_stream,4096,65536,50.0,0,ok,0.000,2295427.436,2348630.000,7.4844,4127471.588,4273611.714,4.1623,0,21,1,aggregate 64 pinned streams;Tier16(GF65536);RegimeB_Dense

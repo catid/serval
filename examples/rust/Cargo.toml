@@ -1,0 +1,14 @@
+[package]
+name = "serval"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "BSD-3-Clause"
+description = "Safe, idiomatic, zero-dependency Rust bindings for Serval (Horizon-Free Fountain & Causal Sliding-Window FEC)"
+build = "build.rs"
+
+[dependencies]
+
+[build-dependencies]
+
+[dev-dependencies]
