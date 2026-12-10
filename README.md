@@ -99,7 +99,7 @@ Split a file into `K` packets and send them, followed by as many repair packets 
 
 - **Very heavy scattered loss (around 99%) is slower than Wirehair.** If most of your traffic sees that pattern and the occasional extra packet is acceptable, use [`catid/wirehair`](https://github.com/catid/wirehair).
 - **Wirehair V1 encodes faster across 64 parallel streams** at this block size (100.1 vs. 62.9 GB/s), though Serval decodes 2.0× faster.
-- **Repairs can be up to 3 bytes larger than `S`.** If `S` is not a multiple of 4, repairs are rounded up to the next multiple of 4 bytes. This applies to every repair once `K > 128`. Originals are never padded.
+- **Repairs can be up to 3 bytes larger than `S`.** If `S` is not a multiple of 4, repairs are rounded up to the next multiple of 4 bytes. This applies to every repair once `K > 128`. Originals are never padded. Choose `S` as a multiple of 4 to avoid it.
 - **Standards compliance.** If you need the IETF RFC 6330 wire format, use [`cberner/raptorq`](https://github.com/cberner/raptorq).
 
 ---
@@ -192,7 +192,7 @@ Across 64 cores (64 independent streams, `W = 1,024`), Serval encodes at 84.79 G
 
 - **Small windows are not where Serval shines.** At `W = 1,024` or smaller, Siamese decodes faster and has lower 99th-percentile repair time. At `W = 128`, CauchyCaterpillar also decodes faster. If your window stays small and bursts stay short, use [`catid/siamese`](https://github.com/catid/siamese) or [`catid/CauchyCaterpillar`](https://github.com/catid/CauchyCaterpillar).
 - **Occasionally one more repair is needed.** Recovery needs enough distinct repairs covering the lost packets. In a test with overlapping bursts, about 2 in 100,000 trials stalled until one more covering repair arrived (57 of 2,700,000). Details are in [bench/experiments/RESULTS.md](bench/experiments/RESULTS.md) (Exp 1).
-- **Repairs may be 1 byte larger.** With the default settings, a packet size `S` that is odd makes repair packets 1 byte longer than `S`.
+- **Repairs may be 1 byte larger.** With the default settings, a packet size `S` that is odd makes repair packets 1 byte longer than `S`. Choose an even `S` to avoid it.
 
 ---
 
@@ -348,11 +348,50 @@ int main() {
   - Sender and receiver thread counts are independent, and the output bytes are identical either way.
   - See [`examples/multithreaded_example.cpp`](examples/multithreaded_example.cpp).
 - **Using Serval and Cheetah in one program.** Serval also defines the alias `namespace cheetah`. If you include `<cheetah.hpp>` after Serval's headers, define `SERVAL_NO_CHEETAH_ALIAS` first. In the other order, the alias is skipped automatically.
-- **Headers.** `RepairHeader` (Mode 2, 32 bytes) and `FountainPacketHeader` (Mode 1, 16 bytes) have little-endian `serialize` / `deserialize` helpers.
+- **Headers.** Serval leaves packet framing to you. Use your own format, or the header helpers below.
+
+### Packet headers
+
+All helpers are little-endian. The compact formats were added without changing the original 16-byte and 32-byte formats.
+
+| Mode | Helper | Size | Use it when |
+|---|---|---|---|
+| 1 | `FountainPacketHeader::serialize` | 16 B | You want a fixed layout (block ID, packet ID, `K`, `S`) |
+| 1 | `FountainPacketHeader::serialize_compact` | 4–16 B | Each packet should describe itself. With `K = 1,024`, `S = 1,408` and block IDs up to 65,535: 6–9 B for packet IDs below 65,536, and 9–11 B at packet ID 4 billion. Above block ID 65,535, those sizes are 10–11 B and 13 B |
+| 1 | `serialize_session_id4`, `serialize_session_blk16_id4`, `serialize_session_blk32_id4` | 4, 6 or 8 B | Both sides already know `K` and `S`. The 4-byte form carries only the packet ID, so the receiver must also know the block ID. The 6- and 8-byte forms add a 16- or 32-bit block ID |
+| 2 | `RepairHeader::serialize` | 32 B | You want a fixed layout |
+| 2 | `RepairHeader::serialize_compact` | 8–14 B | You want small repair headers that need no shared state, because they carry the absolute window start. Encoder repairs take 8, 10 or 12 B with GF16 parity and 9, 11 or 13 B with GF32, depending on whether `win_start` is below 2^32, below 2^48, or larger. Other valid headers take 13 or 14 B |
+| 2 | `StreamCompactFrame` | 5–9 B (source), 8–14 B (repair) | You want one self-delimiting tag for both source and repair packets |
+| 2 | `RepairHeader::serialize_relative` | 6 B (GF16), 7 B (GF32) | Your transport authenticates every datagram (see below) |
+
+The compact Mode 2 formats leave out `repair_seq`, which the decoder never reads.
+
+**Relative headers need an authenticated transport.** Use `serialize_relative` only if your transport, such as an AEAD-protected session, authenticates a narrow window-start range for each datagram. That range must be narrower than 262,144 packets, and you pass it to `deserialize_relative`. After a longer outage on an unauthenticated link, a relative header can silently decode against the wrong window. On data diodes and other one-way or unauthenticated links, use `serialize_compact`.
+
+### Memory use
+
+- **Decoder (automatic).** The decoder's heavy-loss path now works on 256-byte column strips, which cuts its worst-case working memory. This required no API or wire change. The new code path's speed has not been re-benchmarked; [BENCHMARKS.md](BENCHMARKS.md) predates it. One-thread examples:
+  - 1 GiB block (`K = 16,384` × 64 KiB): 8.05 GiB → 4.11 GiB (−48.9%).
+  - `K = 1,024` × 64 KiB: 515 MiB → 266 MiB.
+- **Encoder (opt-in).** Pass a `FountainCachePolicy` to `required_workspace_bytes(K, S, policy)`, `reset(K, S, ws, policy)` and `required_emit_scratch_bytes(K, S, threads, policy)`:
+
+| Policy | Persistent encoder workspace, 1 GiB block (`K = 16,384` × 64 KiB) | What it drops |
+|---|---:|---|
+| `Full` (default) | 3.01 GiB (3.01× the block) | Nothing |
+| `NoDfs` | 2.01 GiB (−33.3%) | The 256-repair block cache used by sequential emission |
+| `Minimal` | 1.00 GiB (−66.6%) | Also the high-ID epoch cache and the small single-repair cache |
+
+Emission scratch (`required_emit_scratch_bytes`) is separate. It adds about 1.0 GiB at one thread for this block, under every policy. All three policies produce identical repair bytes. `NoDfs` and `Minimal` can make repair generation slower, mostly for long sequential runs and high packet IDs. They are not covered by the benchmarks.
+
+### Tips
+
+- **Choose a packet size `S` that is a multiple of 4.** Repairs then carry no padding. Mode 1 pads repairs at coordinate 256 and above, which is every repair when `K > 128`, to a multiple of 4 bytes. Mode 2 does the same with GF32 parity. With Mode 2's default GF16 parity, an even `S` is enough.
+- **Mode 2 repairs repeat if the window stops moving.** With the default GF16 parity, a window whose start and end both stay fixed gets at most 32,768 distinct repairs, and further ones repeat. If you may send more than that, for example more than `2W` repairs on a stalled `W = 16,384` window, set `cfg.parity_field = StreamParityField::GF32`, which allows 8,388,608.
+- **Fuzzing.** Four `libFuzzer` targets cover the header parsers, Mode 1, Mode 2 and the C API. Build them with Clang and `-DSERVAL_BUILD_FUZZERS=ON`; see [fuzz/README.md](fuzz/README.md). A pre-release local campaign ran over 146 million executions under ASan, UBSan and LSan and found no crashes. Its logs are not stored in this repository.
 
 ### Other languages (optional)
 
-The bindings wrap the C99 interface [`include/serval/serval_c.h`](include/serval/serval_c.h). None of them is needed to build the core library.
+The bindings wrap the C99 interface [`include/serval/serval_c.h`](include/serval/serval_c.h), which has 136 functions. The compact headers and cache policies were added to it without breaking ABI version 1. None of the bindings is needed to build the core library.
 
 | Language | Location | Requirements | Try it |
 |---|---|---|---|
@@ -374,6 +413,7 @@ Each folder's README explains how to build each binding and find the library.
 | [code_math.md](code_math.md) | Where each theorem lives in the code: wire formats, memory sizing, thresholds |
 | [docs/ALGORITHMIC_OPTIMIZATIONS.md](docs/ALGORITHMIC_OPTIMIZATIONS.md) | Profiling notes and the optimization roadmap |
 | [bench/experiments/RESULTS.md](bench/experiments/RESULTS.md) | Experiments used to choose internal thresholds |
+| [fuzz/README.md](fuzz/README.md) | The `libFuzzer` targets and how to run them |
 
 ---
 

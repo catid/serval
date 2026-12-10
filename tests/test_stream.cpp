@@ -6361,6 +6361,1120 @@ void test_pass2b_repair_header_and_span_overloads() {
     std::printf("  -> PASS (RepairHeader 32B LE serdes/validation & StreamEncoder/StreamDecoder ByteSpan overloads verified!)\n");
 }
 
+// ============================================================================
+// Test 10: Wave-1 Mode 2 Compact Wire Framing (M2-Var 8..14 B + Multiplexed
+//          Source 5/7/9 B + Opt-In Interval-Bounded M2-R 6/7 B)
+// ============================================================================
+
+void test_wave1_compact_framing() {
+    std::printf("[Test 10] Wave-1 Mode 2 Compact Wire Framing (M2-Var 8..14 B, Source 5/7/9 B, M2-R 6/7 B)...\n");
+
+    auto header_eq_no_rseq = [](const RepairHeader& a, const RepairHeader& b) noexcept -> bool {
+        return a.win_start == b.win_start &&
+               a.win_end_exclusive == b.win_end_exclusive &&
+               a.repair_coord == b.repair_coord &&
+               a.flags == b.flags &&
+               a.reserved == b.reserved;
+    };
+    auto header_eq_full = [](const RepairHeader& a, const RepairHeader& b) noexcept -> bool {
+        return a.win_start == b.win_start &&
+               a.win_end_exclusive == b.win_end_exclusive &&
+               a.repair_seq == b.repair_seq &&
+               a.repair_coord == b.repair_coord &&
+               a.flags == b.flags &&
+               a.reserved == b.reserved;
+    };
+
+    // (a) Compile-time constexpr proofs covering M2-Var (normal + 0xC0 escape),
+    //     StreamCompactFrame source/repair multiplexing, 0xC4..0xFF rejection, and M2-R!
+    static_assert(RepairHeader::kMinCompactBytes == 8u);
+    static_assert(RepairHeader::kMaxCompactBytes == 14u);
+    static_assert(RepairHeader::kRelativeGf16Bytes == 6u);
+    static_assert(RepairHeader::kRelativeGf32Bytes == 7u);
+    static_assert(RepairHeader::kRelativeMaxSpan == (uint64_t{1u} << 18u));
+    static_assert(StreamCompactFrame::kMinBytes == 5u);
+    static_assert(StreamCompactFrame::kMaxBytes == 14u);
+
+    constexpr auto kConstexprCompactSuite = []() constexpr -> bool {
+        // 1. Anchored GF16 (<2^32 -> 8B) and GF32 (>=2^48 -> 13B)
+        const RepairHeader h16{12345u, 12345u + 16384u, 999u, 0xABCDu, 0u, 0u};
+        const RepairHeader h32{(uint64_t{1u} << 48u) + 7u, (uint64_t{1u} << 48u) + 100u,
+                               42u, 0x00D5AA55u, kRepairFlagParityGf32, 0u};
+        if (!h16.is_canonical_anchored_repair() || h16.compact_serialized_size() != 8u) {
+            return false;
+        }
+        if (!h32.is_canonical_anchored_repair() || h32.compact_serialized_size() != 13u) {
+            return false;
+        }
+        uint8_t b16[16u]{}, b32[16u]{};
+        size_t w16 = 0u, w32 = 0u, c16 = 0u, c32 = 0u;
+        if (h16.serialize_compact(ByteSpan{b16}, w16) != Status::Ok || w16 != 8u) {
+            return false;
+        }
+        if (h32.serialize_compact(ByteSpan{b32}, w32) != Status::Ok || w32 != 13u) {
+            return false;
+        }
+        RepairHeader d16{}, d32{};
+        if (RepairHeader::deserialize_compact(ConstByteSpan{b16}, d16, c16) != Status::Ok || c16 != 8u) {
+            return false;
+        }
+        if (RepairHeader::deserialize_compact(ConstByteSpan{b32}, d32, c32) != Status::Ok || c32 != 13u) {
+            return false;
+        }
+        if (d16.win_start != h16.win_start || d16.win_end_exclusive != h16.win_end_exclusive ||
+            d16.repair_coord != h16.repair_coord || d16.flags != 0u || d16.repair_seq != 0u) {
+            return false;
+        }
+        if (d32.win_start != h32.win_start || d32.win_end_exclusive != h32.win_end_exclusive ||
+            d32.repair_coord != h32.repair_coord || d32.flags != kRepairFlagParityGf32 || d32.repair_seq != 0u) {
+            return false;
+        }
+        // 2. General 0xC0 escape (win_len == 0 -> 13B GF16, 14B GF32)
+        const RepairHeader esc16{500u, 500u, 0u, 0x8000u, 0u, 0u};
+        if (esc16.is_canonical_anchored_repair() || esc16.compact_serialized_size() != 13u) {
+            return false;
+        }
+        uint8_t besc[16u]{};
+        size_t wesc = 0u, cesc = 0u;
+        if (esc16.serialize_compact(ByteSpan{besc}, wesc) != Status::Ok || wesc != 13u || besc[0] != 0xC0u) {
+            return false;
+        }
+        if (StreamCompactFrame::encoded_size_from_prefix(ConstByteSpan{besc, 10u}) != 0u ||
+            StreamCompactFrame::encoded_size_from_prefix(ConstByteSpan{besc, 11u}) != 13u) {
+            return false;
+        }
+        RepairHeader desc{};
+        if (RepairHeader::deserialize_compact(ConstByteSpan{besc}, desc, cesc) != Status::Ok || cesc != 13u ||
+            desc.win_start != 500u || desc.win_end_exclusive != 500u || desc.repair_coord != 0x8000u) {
+            return false;
+        }
+        // 3. Multiplexed source 0xC1/0xC2/0xC3 + reserved 0xC4 rejection
+        uint8_t bsrc[16u]{};
+        size_t wsrc = 0u, csrc = 0u;
+        if (StreamCompactFrame::serialize_source(0x100000000ull, ByteSpan{bsrc}, wsrc) != Status::Ok ||
+            wsrc != 7u || bsrc[0] != 0xC2u) {
+            return false;
+        }
+        StreamCompactFrame f{};
+        if (StreamCompactFrame::deserialize(ConstByteSpan{bsrc}, f, csrc) != Status::Ok || csrc != 7u ||
+            f.kind != StreamCompactFrame::Kind::Source || f.source_seq != 0x100000000ull) {
+            return false;
+        }
+        const uint8_t bad_tag[16u]{0xC4u};
+        if (StreamCompactFrame::deserialize(ConstByteSpan{bad_tag}, f, csrc) != Status::InvalidArgument) {
+            return false;
+        }
+        // 4. M2-R relative 6B GF16 & 7B GF32 + interval check
+        uint8_t r16[8u]{}, r32[8u]{};
+        size_t rw16 = 0u, rw32 = 0u, rc16 = 0u, rc32 = 0u;
+        if (h16.serialize_relative(ByteSpan{r16}, rw16) != Status::Ok || rw16 != 6u) {
+            return false;
+        }
+        if (h32.serialize_relative(ByteSpan{r32}, rw32) != Status::Ok || rw32 != 7u) {
+            return false;
+        }
+        RepairHeader dr16{}, dr32{};
+        if (RepairHeader::deserialize_relative(ConstByteSpan{r16}, 12000u, 13000u, dr16, rc16) != Status::Ok ||
+            rc16 != 6u || dr16.win_start != h16.win_start || dr16.win_end_exclusive != h16.win_end_exclusive ||
+            dr16.repair_coord != h16.repair_coord) {
+            return false;
+        }
+        if (RepairHeader::deserialize_relative(ConstByteSpan{r32},
+                                               (uint64_t{1u} << 48u),
+                                               (uint64_t{1u} << 48u) + 262143u,
+                                               dr32, rc32) != Status::Ok ||
+            rc32 != 7u || dr32.win_start != h32.win_start || dr32.win_end_exclusive != h32.win_end_exclusive ||
+            dr32.repair_coord != h32.repair_coord) {
+            return false;
+        }
+        // Span == 2^18 MUST fail!
+        if (RepairHeader::deserialize_relative(ConstByteSpan{r16}, 0u, 262144u, dr16, rc16) !=
+            Status::InvalidArgument) {
+            return false;
+        }
+        // 5. constexpr count/member aliasing MUST return InvalidArgument & preserve outputs (`A3-P1-1`)!
+        auto check_constexpr_alias = [&](auto& sf_alias, auto& rh_alias) constexpr -> bool {
+            if constexpr (std::is_same_v<size_t, uint64_t>) {
+                if (StreamCompactFrame::deserialize(ConstByteSpan{bsrc}, sf_alias, sf_alias.source_seq) !=
+                        Status::InvalidArgument ||
+                    sf_alias.kind != StreamCompactFrame::Kind::Repair ||
+                    sf_alias.source_seq != 0xCAFEBABEull ||
+                    sf_alias.repair.win_start != h16.win_start) {
+                    return false;
+                }
+                if (StreamCompactFrame::deserialize(ConstByteSpan{b16}, sf_alias, sf_alias.repair.win_start) !=
+                        Status::InvalidArgument ||
+                    sf_alias.repair.win_start != h16.win_start ||
+                    sf_alias.source_seq != 0xCAFEBABEull) {
+                    return false;
+                }
+                if (RepairHeader::deserialize_compact(ConstByteSpan{b32}, rh_alias, rh_alias.win_start) !=
+                        Status::InvalidArgument ||
+                    rh_alias.win_start != h16.win_start || rh_alias.repair_coord != h16.repair_coord) {
+                    return false;
+                }
+                if (RepairHeader::deserialize_relative(ConstByteSpan{r32},
+                                                       (uint64_t{1u} << 48u),
+                                                       (uint64_t{1u} << 48u) + 1000u,
+                                                       rh_alias, rh_alias.repair_seq) !=
+                        Status::InvalidArgument ||
+                    rh_alias.repair_seq != h16.repair_seq || rh_alias.win_start != h16.win_start) {
+                    return false;
+                }
+                uint8_t out_alias[16u]{0x55u, 0x55u, 0x55u, 0x55u, 0x55u, 0x55u, 0x55u, 0x55u};
+                if (rh_alias.serialize_compact(ByteSpan{out_alias}, rh_alias.repair_seq) !=
+                        Status::InvalidArgument ||
+                    rh_alias.repair_seq != h16.repair_seq || out_alias[0] != 0x55u) {
+                    return false;
+                }
+                if (rh_alias.serialize_relative(ByteSpan{out_alias}, rh_alias.win_start) !=
+                        Status::InvalidArgument ||
+                    rh_alias.win_start != h16.win_start || out_alias[0] != 0x55u) {
+                    return false;
+                }
+            } else if constexpr (std::is_same_v<size_t, uint32_t>) {
+                if (StreamCompactFrame::deserialize(ConstByteSpan{b16}, sf_alias, sf_alias.repair.repair_coord) !=
+                        Status::InvalidArgument ||
+                    sf_alias.repair.repair_coord != h16.repair_coord ||
+                    sf_alias.source_seq != 0xCAFEBABEull) {
+                    return false;
+                }
+                if (RepairHeader::deserialize_compact(ConstByteSpan{b32}, rh_alias, rh_alias.repair_coord) !=
+                        Status::InvalidArgument ||
+                    rh_alias.repair_coord != h16.repair_coord) {
+                    return false;
+                }
+                if (RepairHeader::deserialize_relative(ConstByteSpan{r32},
+                                                       (uint64_t{1u} << 48u),
+                                                       (uint64_t{1u} << 48u) + 1000u,
+                                                       rh_alias, rh_alias.repair_coord) !=
+                        Status::InvalidArgument ||
+                    rh_alias.repair_coord != h16.repair_coord) {
+                    return false;
+                }
+                uint8_t out_alias[16u]{0x55u};
+                if (rh_alias.serialize_compact(ByteSpan{out_alias}, rh_alias.repair_coord) !=
+                        Status::InvalidArgument ||
+                    rh_alias.repair_coord != h16.repair_coord || out_alias[0] != 0x55u) {
+                    return false;
+                }
+                if (rh_alias.serialize_relative(ByteSpan{out_alias}, rh_alias.repair_coord) !=
+                        Status::InvalidArgument ||
+                    rh_alias.repair_coord != h16.repair_coord || out_alias[0] != 0x55u) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        StreamCompactFrame sf_alias{};
+        sf_alias.kind = StreamCompactFrame::Kind::Repair;
+        sf_alias.source_seq = 0xCAFEBABEull;
+        sf_alias.repair = h16;
+        RepairHeader rh_alias = h16;
+        if (!check_constexpr_alias(sf_alias, rh_alias)) {
+            return false;
+        }
+        return true;
+    }();
+    static_assert(kConstexprCompactSuite);
+    REQUIRE(kConstexprCompactSuite);
+
+    const RepairHeader sentinel{0x1111u, 0x2222u, 0x3333u, 0x8444u, 0u, 0u};
+    const size_t sentinel_sz = 0xDEADBEEFu;
+
+    // (a2) Literal hand-derived golden wire-byte vectors (guards against symmetric bit-order bugs!)
+    {
+        // M2-Var GF16 8B: ws=0x12345678, wlen=0x05A5 (lm1=0x05A4), rc=0xABCD
+        const RepairHeader g_m2v16{0x12345678ull, 0x12345678ull + 0x05A5ull, 77u, 0xABCDu, 0u, 0u};
+        const std::array<uint8_t, 8u> exp_m2v16 = {
+            0x04u, 0x2Du, 0x9Au, 0x57u, 0x78u, 0x56u, 0x34u, 0x12u};
+        std::array<uint8_t, 16u> wb{};
+        size_t w = 0u, c = 0u;
+        REQUIRE(g_m2v16.serialize_compact(ByteSpan{wb}, w) == Status::Ok && w == 8u);
+        REQUIRE(std::memcmp(wb.data(), exp_m2v16.data(), 8u) == 0);
+        RepairHeader dh{};
+        REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{exp_m2v16}, dh, c) == Status::Ok && c == 8u);
+        REQUIRE(dh.repair_seq == 0u && header_eq_no_rseq(dh, g_m2v16));
+
+        // M2-Var GF32 11B: ws=0x0000123456789ABC, wlen=0x1235 (lm1=0x1234), rc=0x00D5AA55
+        const RepairHeader g_m2v32{0x0000123456789ABCull, 0x0000123456789ABCull + 0x1235ull,
+                                   88u, 0x00D5AA55u, kRepairFlagParityGf32, 0u};
+        const std::array<uint8_t, 11u> exp_m2v32 = {
+            0x74u, 0x91u, 0xAAu, 0x54u, 0xABu, 0xBCu, 0x9Au, 0x78u, 0x56u, 0x34u, 0x12u};
+        REQUIRE(g_m2v32.serialize_compact(ByteSpan{wb}, w) == Status::Ok && w == 11u);
+        REQUIRE(std::memcmp(wb.data(), exp_m2v32.data(), 11u) == 0);
+        REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{exp_m2v32}, dh, c) == Status::Ok && c == 11u);
+        REQUIRE(dh.repair_seq == 0u && header_eq_no_rseq(dh, g_m2v32));
+
+        // M2-Var 0xC0 escape GF32 14B: ws=0x0102030405060708, wlen=16385 (0x4001), rc=0x00345678
+        const RepairHeader g_esc32{0x0102030405060708ull, 0x0102030405060708ull + 0x4001ull,
+                                   0u, 0x00345678u, kRepairFlagParityGf32, 0u};
+        const std::array<uint8_t, 14u> exp_esc32 = {
+            0xC0u, 0x08u, 0x07u, 0x06u, 0x05u, 0x04u, 0x03u, 0x02u, 0x01u,
+            0x01u, 0xC0u, 0x78u, 0x56u, 0x34u};
+        REQUIRE(g_esc32.serialize_compact(ByteSpan{wb}, w) == Status::Ok && w == 14u);
+        REQUIRE(std::memcmp(wb.data(), exp_esc32.data(), 14u) == 0);
+        REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{exp_esc32}, dh, c) == Status::Ok && c == 14u);
+        REQUIRE(dh.repair_seq == 0u && header_eq_no_rseq(dh, g_esc32));
+
+        // M2-R GF16 6B (ws18 bit0=0, bit17=0 AND bit0=1, bit17=1) & GF32 7B golden vectors
+        const std::array<uint8_t, 6u> exp_m2r16 = {0x24u, 0x0Bu, 0x3Cu, 0x2Bu, 0x9Au, 0x57u};
+        REQUIRE(g_m2v16.serialize_relative(ByteSpan{wb}, w) == Status::Ok && w == 6u);
+        REQUIRE(std::memcmp(wb.data(), exp_m2r16.data(), 6u) == 0);
+        REQUIRE(RepairHeader::deserialize_relative(
+                    ConstByteSpan{exp_m2r16}, 0x12345600ull, 0x12345700ull, dh, c) == Status::Ok &&
+                c == 6u);
+        REQUIRE(dh.repair_seq == 0u && header_eq_no_rseq(dh, g_m2v16));
+
+        // M2-R GF16 6B with ws18=0x25679 (exercises both split bits: bit0=1 in byte1[7] and bit17=1 in byte4[0])
+        const RepairHeader g_m2r16_hi{0x12365679ull, 0x12365679ull + 0x05A5ull, 78u, 0xABCDu, 0u, 0u};
+        const std::array<uint8_t, 6u> exp_m2r16_hi = {0x24u, 0x8Bu, 0x3Cu, 0x2Bu, 0x9Bu, 0x57u};
+        REQUIRE(g_m2r16_hi.serialize_relative(ByteSpan{wb}, w) == Status::Ok && w == 6u);
+        REQUIRE(std::memcmp(wb.data(), exp_m2r16_hi.data(), 6u) == 0);
+        REQUIRE(RepairHeader::deserialize_relative(
+                    ConstByteSpan{exp_m2r16_hi}, 0x12365600ull, 0x12365700ull, dh, c) == Status::Ok &&
+                c == 6u);
+        REQUIRE(dh.repair_seq == 0u && header_eq_no_rseq(dh, g_m2r16_hi));
+
+        const std::array<uint8_t, 7u> exp_m2r32 = {0xB4u, 0x24u, 0x5Eu, 0x4Du, 0xAAu, 0x54u, 0xABu};
+        REQUIRE(g_m2v32.serialize_relative(ByteSpan{wb}, w) == Status::Ok && w == 7u);
+        REQUIRE(std::memcmp(wb.data(), exp_m2r32.data(), 7u) == 0);
+        REQUIRE(RepairHeader::deserialize_relative(
+                    ConstByteSpan{exp_m2r32}, 0x0000123456789A00ull, 0x0000123456789B00ull, dh, c) == Status::Ok &&
+                c == 7u);
+        REQUIRE(dh.repair_seq == 0u && header_eq_no_rseq(dh, g_m2v32));
+
+        // Multiplexed source 0xC1 (5B) golden vector: seq=0x12345678
+        const std::array<uint8_t, 5u> exp_src5 = {0xC1u, 0x78u, 0x56u, 0x34u, 0x12u};
+        REQUIRE(StreamCompactFrame::serialize_source(0x12345678ull, ByteSpan{wb}, w) == Status::Ok && w == 5u);
+        REQUIRE(std::memcmp(wb.data(), exp_src5.data(), 5u) == 0);
+        StreamCompactFrame sf{};
+        REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{exp_src5}, sf, c) == Status::Ok &&
+                c == 5u && sf.kind == StreamCompactFrame::Kind::Source && sf.source_seq == 0x12345678ull);
+    }
+
+    // (b) Exhaustive M2-Var width, bit-boundary, and non-canonical rejection sweep
+    {
+        const uint64_t win_starts[] = {
+            0u,
+            1u,
+            0xFFFFFFFEull,
+            0xFFFFFFFFull,                                      // max w_mode=0 (8/9B)
+            0x100000000ull,                                     // min w_mode=1 (10/11B)
+            0xFFFFFFFFFFFEull,
+            0xFFFFFFFFFFFFull,                                  // max w_mode=1 (10/11B)
+            0x1000000000000ull,                                 // min w_mode=2 (12/13B)
+            kStreamMaxSequence - 16384u,
+            std::numeric_limits<uint64_t>::max() - 16384u,      // exact UINT64_MAX endpoint
+        };
+        const uint64_t win_lens[] = {1u, 2u, 31u, 32u, 33u, 511u, 512u, 16383u, 16384u};
+        const uint32_t gf16_coords[] = {0x8000u, 0x8001u, 0xAAAAu, 0xD555u, 0xFFFFu};
+        const uint32_t gf32_coords[] = {0x800000u, 0x800001u, 0xAAAAAAu, 0xD55555u, 0xFFFFFFu};
+
+        for (uint64_t ws : win_starts) {
+            const size_t expected_ws_bytes =
+                (ws < (uint64_t{1u} << 32u)) ? 4u : ((ws < (uint64_t{1u} << 48u)) ? 6u : 8u);
+            for (uint64_t wlen : win_lens) {
+                // GF16 anchored
+                for (uint32_t rc : gf16_coords) {
+                    const RepairHeader h{ws, ws + wlen, 0x777777u, rc, 0u, 0u};
+                    const size_t exp_sz = 1u + 3u + expected_ws_bytes;
+                    REQUIRE(h.is_canonical_anchored_repair());
+                    REQUIRE(h.compact_serialized_size() == exp_sz);
+
+                    std::array<uint8_t, 24u> buf{};
+                    buf.fill(0xC3u);
+                    size_t written = sentinel_sz;
+                    REQUIRE(h.serialize_compact(ByteSpan{buf}, written) == Status::Ok);
+                    REQUIRE(written == exp_sz);
+                    REQUIRE((buf[0] >> 6u) < 3u);
+                    REQUIRE(StreamCompactFrame::encoded_size_from_prefix(ConstByteSpan{buf.data(), 1u}) == exp_sz);
+                    for (size_t i = exp_sz; i < buf.size(); ++i) {
+                        REQUIRE(buf[i] == 0xC3u);
+                    }
+
+                    // Truncated decode returns InvalidSize & preserves outputs
+                    for (size_t trunc = 0u; trunc < exp_sz; ++trunc) {
+                        RepairHeader d = sentinel;
+                        size_t cons = sentinel_sz;
+                        REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{buf.data(), trunc}, d, cons) ==
+                                Status::InvalidSize);
+                        REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+                    }
+
+                    // Exact & oversized decode via RepairHeader and StreamCompactFrame
+                    RepairHeader d{};
+                    size_t cons = sentinel_sz;
+                    REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{buf}, d, cons) == Status::Ok);
+                    REQUIRE(cons == exp_sz && d.repair_seq == 0u && header_eq_no_rseq(d, h));
+
+                    StreamCompactFrame sf{};
+                    sf.kind = StreamCompactFrame::Kind::Source;
+                    sf.source_seq = 0x999999u;
+                    cons = sentinel_sz;
+                    REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{buf}, sf, cons) == Status::Ok);
+                    REQUIRE(cons == exp_sz && sf.kind == StreamCompactFrame::Kind::Repair &&
+                            sf.source_seq == 0u && sf.repair.repair_seq == 0u &&
+                            header_eq_no_rseq(sf.repair, h));
+                }
+
+                // GF32 anchored
+                for (uint32_t rc : gf32_coords) {
+                    const RepairHeader h{ws, ws + wlen, 0x888888u, rc, kRepairFlagParityGf32, 0u};
+                    const size_t exp_sz = 1u + 4u + expected_ws_bytes;
+                    REQUIRE(h.is_canonical_anchored_repair());
+                    REQUIRE(h.compact_serialized_size() == exp_sz);
+
+                    std::array<uint8_t, 24u> buf{};
+                    buf.fill(0x5Au);
+                    size_t written = sentinel_sz;
+                    REQUIRE(StreamCompactFrame::serialize_repair(h, ByteSpan{buf}, written) == Status::Ok);
+                    REQUIRE(written == exp_sz);
+                    REQUIRE(StreamCompactFrame::encoded_size_from_prefix(ConstByteSpan{buf.data(), 1u}) == exp_sz);
+                    for (size_t i = exp_sz; i < buf.size(); ++i) {
+                        REQUIRE(buf[i] == 0x5Au);
+                    }
+
+                    RepairHeader d{};
+                    size_t cons = sentinel_sz;
+                    REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{buf.data(), exp_sz}, d, cons) == Status::Ok);
+                    REQUIRE(cons == exp_sz && d.repair_seq == 0u && header_eq_no_rseq(d, h));
+                }
+            }
+        }
+
+        // Non-canonical w_mode rejection (w_mode=1 with ws=0xFFFFFFFF; w_mode=2 with ws=0xFFFFFFFFFFFF)
+        {
+            std::array<uint8_t, 16u> bad{};
+            // GF16 w_mode=1 (0x40), lm1=0, coord_low=0, ws=0xFFFFFFFF (6B LE)
+            bad.fill(0u);
+            bad[0] = 0x40u;
+            bad[4] = 0xFFu; bad[5] = 0xFFu; bad[6] = 0xFFu; bad[7] = 0xFFu;
+            RepairHeader d = sentinel;
+            size_t cons = sentinel_sz;
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{bad.data(), 10u}, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+
+            // GF16 w_mode=2 (0x80), ws=0xFFFFFFFFFFFF (8B LE)
+            bad.fill(0u);
+            bad[0] = 0x80u;
+            for (size_t i = 0u; i < 6u; ++i) bad[4u + i] = 0xFFu;
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{bad.data(), 12u}, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+
+            // GF16 w_mode=2 (0x80), lm1=15 (win_len=16), ws=UINT64_MAX - 10 -> 64-bit overflow!
+            bad.fill(0u);
+            bad[0] = 0x8Fu;  // w_mode=2, gf16, lm1=15
+            const uint64_t ov_ws = std::numeric_limits<uint64_t>::max() - 10u;
+            for (size_t i = 0u; i < 8u; ++i) bad[4u + i] = static_cast<uint8_t>((ov_ws >> (i * 8u)) & 0xFFu);
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{bad.data(), 12u}, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+        }
+    }
+
+    // (c) General 0xC0 escape (valid non-canonical roundtrip + canonical-via-0xC0 rejection)
+    {
+        const RepairHeader escape_valid[] = {
+            {0u, 0u, 5u, 0x8000u, 0u, 0u},                                  // empty GF16
+            {123u, 123u, 6u, 0x800000u, kRepairFlagParityGf32, 0u},         // empty GF32
+            {100u, 100u + 16385u, 7u, 0x8000u, 0u, 0u},                     // win_len > 16384 GF16
+            {100u, 100u + 32767u, 8u, 0xFFFFFFu, kRepairFlagParityGf32, 0u},// max win_len=32767 GF32
+            {0u, 16u, 9u, 0x0020u, 0u, 0u},                                 // non-anchored low GF16 coord
+            {0u, 16u, 10u, 0x010000u, kRepairFlagParityGf32, 0u},           // non-anchored GF32 coord (bit23=0)
+            {0u, 16u, 11u, 0x7FFFFFu, kRepairFlagParityGf32, 0u},           // max non-anchored GF32 coord
+            {std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max(), 0u, 0u, 0u, 0u},
+        };
+        for (const RepairHeader& eh : escape_valid) {
+            const bool is_gf32 = ((eh.flags & kRepairFlagParityGf32) != 0u);
+            const size_t exp_sz = is_gf32 ? 14u : 13u;
+            REQUIRE(eh.validate());
+            REQUIRE(!eh.is_canonical_anchored_repair());
+            REQUIRE(eh.compact_serialized_size() == exp_sz);
+            REQUIRE(eh.relative_serialized_size() == 0u);
+
+            std::array<uint8_t, 20u> buf{};
+            buf.fill(0x7Eu);
+            size_t written = sentinel_sz;
+            REQUIRE(eh.serialize_compact(ByteSpan{buf}, written) == Status::Ok);
+            REQUIRE(written == exp_sz && buf[0] == 0xC0u);
+            REQUIRE(StreamCompactFrame::encoded_size_from_prefix(ConstByteSpan{buf.data(), 10u}) == 0u);
+            REQUIRE(StreamCompactFrame::encoded_size_from_prefix(ConstByteSpan{buf.data(), 11u}) == exp_sz);
+
+            for (size_t trunc = 0u; trunc < exp_sz; ++trunc) {
+                RepairHeader d = sentinel;
+                size_t cons = sentinel_sz;
+                REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{buf.data(), trunc}, d, cons) ==
+                        Status::InvalidSize);
+                REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+                StreamCompactFrame sf{};
+                sf.source_seq = 55u;
+                REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{buf.data(), trunc}, sf, cons) ==
+                        Status::InvalidSize);
+                REQUIRE(sf.source_seq == 55u && cons == sentinel_sz);
+            }
+
+            RepairHeader d{};
+            size_t cons = sentinel_sz;
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{buf}, d, cons) == Status::Ok);
+            REQUIRE(cons == exp_sz && d.repair_seq == 0u && header_eq_no_rseq(d, eh));
+
+            StreamCompactFrame sf{};
+            REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{buf}, sf, cons) == Status::Ok);
+            REQUIRE(cons == exp_sz && sf.kind == StreamCompactFrame::Kind::Repair &&
+                    header_eq_no_rseq(sf.repair, eh));
+        }
+
+        // Canonical anchored headers forged inside 0xC0 escape MUST be rejected!
+        for (bool is_gf32 : {false, true}) {
+            std::array<uint8_t, 16u> forged{};
+            forged[0] = 0xC0u;
+            // ws = 100, win_len = 16, anchored coord (0x8000 / 0x800000)
+            forged[1] = 100u;
+            forged[9] = 16u;
+            forged[10] = is_gf32 ? 0x80u : 0x00u;
+            if (is_gf32) {
+                forged[13] = 0x80u;  // 0x800000 LE
+            } else {
+                forged[12] = 0x80u;  // 0x8000 LE
+            }
+            RepairHeader d = sentinel;
+            size_t cons = sentinel_sz;
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{forged.data(), is_gf32 ? 14u : 13u}, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+        }
+
+        // 0xC0 with ws + win_len overflow or colliding low coord -> InvalidArgument
+        {
+            std::array<uint8_t, 14u> bad{};
+            bad[0] = 0xC0u;
+            const uint64_t ov = std::numeric_limits<uint64_t>::max() - 3u;
+            for (size_t i = 0u; i < 8u; ++i) bad[1u + i] = static_cast<uint8_t>((ov >> (i * 8u)) & 0xFFu);
+            bad[9] = 10u;  // win_len = 10 -> wraps 64-bit
+            bad[12] = 0x00u;
+            RepairHeader d = sentinel;
+            size_t cons = sentinel_sz;
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{bad.data(), 13u}, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+
+            // Colliding low coord (ws=10, win_len=10 -> [10,20), coord=15)
+            bad.fill(0u);
+            bad[0] = 0xC0u;
+            bad[1] = 10u;
+            bad[9] = 10u;
+            bad[11] = 15u;
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{bad.data(), 13u}, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+        }
+    }
+
+    // (d) Multiplexed source frames (0xC1..0xC3) + 0xC4..0xFF rejection + RepairHeader source-tag rejection
+    {
+        const struct {
+            uint64_t seq;
+            size_t exp_bytes;
+            uint8_t exp_tag;
+        } src_cases[] = {
+            {0u, 5u, 0xC1u},
+            {1u, 5u, 0xC1u},
+            {0xFFFFFFFFull, 5u, 0xC1u},
+            {0x100000000ull, 7u, 0xC2u},
+            {0xFFFFFFFFFFFFull, 7u, 0xC2u},
+            {0x1000000000000ull, 9u, 0xC3u},
+            {kStreamMaxSequence, 9u, 0xC3u},
+        };
+        for (const auto& sc : src_cases) {
+            REQUIRE(StreamCompactFrame::source_serialized_size(sc.seq) == sc.exp_bytes);
+            std::array<uint8_t, 16u> buf{};
+            buf.fill(0xE1u);
+            size_t w = sentinel_sz;
+            REQUIRE(StreamCompactFrame::serialize_source(sc.seq, ByteSpan{buf}, w) == Status::Ok);
+            REQUIRE(w == sc.exp_bytes && buf[0] == sc.exp_tag);
+            REQUIRE(StreamCompactFrame::encoded_size_from_prefix(ConstByteSpan{buf.data(), 1u}) == sc.exp_bytes);
+            for (size_t i = sc.exp_bytes; i < buf.size(); ++i) {
+                REQUIRE(buf[i] == 0xE1u);
+            }
+
+            // RepairHeader::deserialize_compact MUST reject source tags 0xC1..0xC3 as InvalidArgument!
+            RepairHeader rd = sentinel;
+            size_t cons = sentinel_sz;
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{buf.data(), sc.exp_bytes}, rd, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(rd, sentinel) && cons == sentinel_sz);
+
+            // Truncated StreamCompactFrame::deserialize -> InvalidSize
+            for (size_t trunc = 0u; trunc < sc.exp_bytes; ++trunc) {
+                StreamCompactFrame sf{};
+                sf.kind = StreamCompactFrame::Kind::Repair;
+                sf.repair = sentinel;
+                REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{buf.data(), trunc}, sf, cons) ==
+                        Status::InvalidSize);
+                REQUIRE(sf.kind == StreamCompactFrame::Kind::Repair && header_eq_full(sf.repair, sentinel) &&
+                        cons == sentinel_sz);
+            }
+
+            // Valid deserialize clears stale repair fields!
+            StreamCompactFrame sf{};
+            sf.kind = StreamCompactFrame::Kind::Repair;
+            sf.repair = sentinel;
+            REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{buf}, sf, cons) == Status::Ok);
+            REQUIRE(cons == sc.exp_bytes && sf.kind == StreamCompactFrame::Kind::Source &&
+                    sf.source_seq == sc.seq && header_eq_full(sf.repair, RepairHeader{}));
+        }
+
+        // seq > kStreamMaxSequence rejected on serialize & deserialize
+        REQUIRE(StreamCompactFrame::source_serialized_size(kStreamMaxSequence + 1u) == 0u);
+        REQUIRE(StreamCompactFrame::source_serialized_size(std::numeric_limits<uint64_t>::max()) == 0u);
+        {
+            std::array<uint8_t, 16u> buf{};
+            buf.fill(0x3Du);
+            size_t w = sentinel_sz;
+            REQUIRE(StreamCompactFrame::serialize_source(kStreamMaxSequence + 1u, ByteSpan{buf}, w) ==
+                    Status::InvalidArgument);
+            REQUIRE(w == sentinel_sz && buf[0] == 0x3Du);
+            REQUIRE(StreamCompactFrame::serialize_source(0u, ByteSpan{}, w) == Status::InvalidArgument);
+            REQUIRE(StreamCompactFrame::serialize_source(0u, ByteSpan{buf.data(), 4u}, w) == Status::InvalidSize);
+            REQUIRE(StreamCompactFrame::serialize_source(0x100000000ull, ByteSpan{buf.data(), 6u}, w) ==
+                    Status::InvalidSize);
+
+            // Non-canonical 0xC2 (seq < 2^32), non-canonical 0xC3 (seq < 2^48), and 0xC3 > kStreamMaxSequence
+            StreamCompactFrame sf{};
+            size_t cons = sentinel_sz;
+            std::array<uint8_t, 16u> bad{};
+            bad[0] = 0xC2u;
+            bad[1] = 0xFFu; bad[2] = 0xFFu; bad[3] = 0xFFu; bad[4] = 0xFFu;
+            REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{bad.data(), 7u}, sf, cons) ==
+                    Status::InvalidArgument);
+            bad.fill(0u);
+            bad[0] = 0xC3u;
+            for (size_t i = 0u; i < 6u; ++i) bad[1u + i] = 0xFFu;
+            REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{bad.data(), 9u}, sf, cons) ==
+                    Status::InvalidArgument);
+            const uint64_t too_big = kStreamMaxSequence + 1u;
+            bad[0] = 0xC3u;
+            for (size_t i = 0u; i < 8u; ++i) bad[1u + i] = static_cast<uint8_t>((too_big >> (i * 8u)) & 0xFFu);
+            REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{bad.data(), 9u}, sf, cons) ==
+                    Status::InvalidArgument);
+        }
+
+        // EVERY reserved tag 0xC4..0xFF rejected immediately by prefix helper, RepairHeader, and StreamCompactFrame!
+        for (uint32_t tag = 0xC4u; tag <= 0xFFu; ++tag) {
+            std::array<uint8_t, 16u> buf{};
+            buf[0] = static_cast<uint8_t>(tag);
+            REQUIRE(StreamCompactFrame::encoded_size_from_prefix(ConstByteSpan{buf}) == 0u);
+            RepairHeader rd = sentinel;
+            StreamCompactFrame sf{};
+            sf.repair = sentinel;
+            size_t cons = sentinel_sz;
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{buf}, rd, cons) == Status::InvalidArgument);
+            REQUIRE(header_eq_full(rd, sentinel) && cons == sentinel_sz);
+            REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{buf}, sf, cons) == Status::InvalidArgument);
+            REQUIRE(header_eq_full(sf.repair, sentinel) && cons == sentinel_sz);
+        }
+    }
+
+    // (e) M2-R (6 B GF16 / 7 B GF32) wrap reconstruction, bit coverage, & anti-aliasing enforcement
+    {
+        const struct {
+            uint64_t min_ws;
+            uint64_t max_ws;
+            uint64_t ws;
+            uint64_t wlen;
+            uint32_t coord;
+            uint16_t flags;
+        } rel_cases[] = {
+            {0u, 0u, 0u, 1u, 0x8000u, 0u},                                          // pinned span=0
+            {0u, 262143u, 0u, 16384u, 0xFFFFu, 0u},                                 // max valid span=2^18-1, min ws
+            {0u, 262143u, 262143u, 129u, 0xAAAAu, 0u},                              // max valid span=2^18-1, max ws
+            {262140u, 262150u, 262140u, 128u, 0x8001u, 0u},                         // across 2^18 wrap (low end)
+            {262140u, 262150u, 262143u, 127u, 0xD555u, 0u},                         // ws18 = 0x3FFFF
+            {262140u, 262150u, 262144u, 128u, 0x800001u, kRepairFlagParityGf32},    // ws18 = 0
+            {262140u, 262150u, 262150u, 16384u, 0xFFFFFFu, kRepairFlagParityGf32},  // across 2^18 wrap (high end)
+            {(uint64_t{1u} << 48u) + 262100u, (uint64_t{1u} << 48u) + 262200u,
+             (uint64_t{1u} << 48u) + 262145u, 256u, 0xAAAAAAu, kRepairFlagParityGf32},
+            {std::numeric_limits<uint64_t>::max() - 100u, std::numeric_limits<uint64_t>::max() - 16u,
+             std::numeric_limits<uint64_t>::max() - 16u, 16u, 0x9999u, 0u},         // exact UINT64_MAX endpoint
+        };
+        for (const auto& rc : rel_cases) {
+            const RepairHeader h{rc.ws, rc.ws + rc.wlen, 1234u, rc.coord, rc.flags, 0u};
+            const size_t exp_sz = ((rc.flags & kRepairFlagParityGf32) != 0u) ? 7u : 6u;
+            REQUIRE(h.relative_serialized_size() == exp_sz);
+
+            std::array<uint8_t, 16u> buf{};
+            buf.fill(0x8Cu);
+            size_t w = sentinel_sz;
+            REQUIRE(h.serialize_relative(ByteSpan{buf}, w) == Status::Ok);
+            REQUIRE(w == exp_sz);
+            for (size_t i = exp_sz; i < buf.size(); ++i) {
+                REQUIRE(buf[i] == 0x8Cu);
+            }
+
+            // Truncated M2-R -> InvalidSize
+            for (size_t trunc = 0u; trunc < exp_sz; ++trunc) {
+                RepairHeader d = sentinel;
+                size_t cons = sentinel_sz;
+                REQUIRE(RepairHeader::deserialize_relative(
+                            ConstByteSpan{buf.data(), trunc}, rc.min_ws, rc.max_ws, d, cons) ==
+                        Status::InvalidSize);
+                REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+            }
+
+            RepairHeader d{};
+            size_t cons = sentinel_sz;
+            REQUIRE(RepairHeader::deserialize_relative(
+                        ConstByteSpan{buf}, rc.min_ws, rc.max_ws, d, cons) == Status::Ok);
+            REQUIRE(cons == exp_sz && d.repair_seq == 0u && header_eq_no_rseq(d, h));
+        }
+
+        // Mandatory anti-aliasing rejections (Astra Condition #1!)
+        {
+            const RepairHeader h{1000u, 1002u, 0u, 0x8000u, 0u, 0u};
+            std::array<uint8_t, 8u> buf{};
+            size_t w = 0u;
+            REQUIRE(h.serialize_relative(ByteSpan{buf}, w) == Status::Ok);
+            REQUIRE(w == 6u);
+
+            RepairHeader d = sentinel;
+            size_t cons = sentinel_sz;
+            // (1) Interval width == 2^18 (ambiguous alias: 1000 and 1000 + 262144 share ws18!)
+            REQUIRE(RepairHeader::deserialize_relative(
+                        ConstByteSpan{buf.data(), 6u}, 1000u, 1000u + 262144u, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+
+            // (2) Inverted interval max < min
+            REQUIRE(RepairHeader::deserialize_relative(
+                        ConstByteSpan{buf.data(), 6u}, 1001u, 1000u, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+
+            // (3) Out-of-interval ws18 (ws=1000 vs verified interval [1001, 1500] or [500, 999])
+            REQUIRE(RepairHeader::deserialize_relative(
+                        ConstByteSpan{buf.data(), 6u}, 1001u, 1500u, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(RepairHeader::deserialize_relative(
+                        ConstByteSpan{buf.data(), 6u}, 500u, 999u, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+
+            // (4) 64-bit win_end_exclusive overflow on decode (ws = UINT64_MAX - 2, win_len = 2 -> OK;
+            //     ws = UINT64_MAX, win_len = 2 -> overflow!)
+            const RepairHeader h_ov{262143u, 262145u, 0u, 0x8000u, 0u, 0u};  // ws18 == UINT64_MAX & 0x3FFFF!
+            REQUIRE(h_ov.serialize_relative(ByteSpan{buf}, w) == Status::Ok);
+            const uint64_t umax = std::numeric_limits<uint64_t>::max();
+            REQUIRE(RepairHeader::deserialize_relative(
+                        ConstByteSpan{buf.data(), 6u}, umax - 5u, umax, d, cons) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(d, sentinel) && cons == sentinel_sz);
+
+            // (5) Non-canonical headers rejected by serialize_relative
+            const RepairHeader non_canon[] = {
+                {0u, 0u, 0u, 0x8000u, 0u, 0u},
+                {0u, 16385u, 0u, 0x8000u, 0u, 0u},
+                {0u, 16u, 0u, 0x0020u, 0u, 0u},
+                {0u, 16u, 0u, 0x010000u, kRepairFlagParityGf32, 0u},
+                {0u, 16u, 0u, 0x8000u, 0u, 1u},
+            };
+            for (const RepairHeader& nc : non_canon) {
+                REQUIRE(nc.relative_serialized_size() == 0u);
+                std::array<uint8_t, 8u> rb{};
+                rb.fill(0x22u);
+                size_t rw = sentinel_sz;
+                REQUIRE(nc.serialize_relative(ByteSpan{rb}, rw) == Status::InvalidArgument);
+                REQUIRE(rw == sentinel_sz && rb[0] == 0x22u);
+            }
+        }
+    }
+
+    // (f) Overlap & null/short precedence across serialize_compact, deserialize_compact,
+    //     serialize_relative, deserialize_relative, serialize_source, and StreamCompactFrame::deserialize
+    {
+        struct OverlapArena {
+            alignas(StreamCompactFrame) uint8_t storage[128u];
+        } arena{};
+        const RepairHeader h{100u, 116u, 7u, 0x8123u, 0u, 0u};
+
+        // Null spans
+        size_t w = sentinel_sz;
+        RepairHeader dh = sentinel;
+        StreamCompactFrame df{};
+        df.repair = sentinel;
+        REQUIRE(h.serialize_compact(ByteSpan{}, w) == Status::InvalidArgument);
+        REQUIRE(h.serialize_relative(ByteSpan{}, w) == Status::InvalidArgument);
+        REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{}, dh, w) == Status::InvalidArgument);
+        REQUIRE(RepairHeader::deserialize_relative(ConstByteSpan{}, 0u, 1000u, dh, w) == Status::InvalidArgument);
+        REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{}, df, w) == Status::InvalidArgument);
+        REQUIRE(w == sentinel_sz && header_eq_full(dh, sentinel) && header_eq_full(df.repair, sentinel));
+
+        // Short output buffers for serialize_compact / serialize_relative
+        std::array<uint8_t, 16u> sb{};
+        sb.fill(0x99u);
+        REQUIRE(h.serialize_compact(ByteSpan{sb.data(), 7u}, w) == Status::InvalidSize);
+        REQUIRE(h.serialize_relative(ByteSpan{sb.data(), 5u}, w) == Status::InvalidSize);
+        const RepairHeader h32{100u, 116u, 7u, 0x800123u, kRepairFlagParityGf32, 0u};
+        REQUIRE(h32.serialize_compact(ByteSpan{sb.data(), 8u}, w) == Status::InvalidSize);
+        REQUIRE(h32.serialize_relative(ByteSpan{sb.data(), 6u}, w) == Status::InvalidSize);
+        for (uint8_t b : sb) REQUIRE(b == 0x99u);
+        REQUIRE(w == sentinel_sz);
+
+        // Clean, zero-UB serializer overlaps (each fixture uses an intact valid RepairHeader
+        // and verifies positive control so rejection can ONLY come from overlap checks — `A3-P1-2`!)
+        {
+            // (1) this vs out overlap (both directions)
+            std::memset(arena.storage, 0x66u, sizeof(arena.storage));
+            RepairHeader* hp0 = ::new (arena.storage + 0u) RepairHeader(h);
+            REQUIRE(hp0->is_canonical_anchored_repair());
+            uint8_t snap[128u]{};
+            std::memcpy(snap, arena.storage, sizeof(snap));
+            REQUIRE(hp0->serialize_compact(ByteSpan{arena.storage + 16u, 16u}, w) == Status::InvalidArgument);
+            REQUIRE(hp0->serialize_relative(ByteSpan{arena.storage + 16u, 16u}, w) == Status::InvalidArgument);
+            REQUIRE(std::memcmp(arena.storage, snap, sizeof(snap)) == 0 && w == sentinel_sz);
+
+            std::memset(arena.storage, 0x66u, sizeof(arena.storage));
+            RepairHeader* hp8 = ::new (arena.storage + 8u) RepairHeader(h);
+            REQUIRE(hp8->is_canonical_anchored_repair());
+            std::memcpy(snap, arena.storage, sizeof(snap));
+            // Writes [4..12) (compact 8B) and [4..10) (relative 6B): genuinely overlaps [8..40)!
+            REQUIRE(hp8->serialize_compact(ByteSpan{arena.storage + 4u, 16u}, w) == Status::InvalidArgument);
+            REQUIRE(hp8->serialize_relative(ByteSpan{arena.storage + 4u, 16u}, w) == Status::InvalidArgument);
+            REQUIRE(std::memcmp(arena.storage, snap, sizeof(snap)) == 0 && w == sentinel_sz);
+            // Positive control: adjacent [0..8) / [0..6) inside a 16B span is disjoint from [8..40) -> Ok!
+            size_t adj_w = 0u;
+            REQUIRE(hp8->serialize_compact(ByteSpan{arena.storage + 0u, 16u}, adj_w) == Status::Ok && adj_w == 8u);
+            REQUIRE(hp8->serialize_relative(ByteSpan{arena.storage + 0u, 16u}, adj_w) == Status::Ok && adj_w == 6u);
+            REQUIRE(header_eq_full(*hp8, h));
+
+            // (2) this vs out_written overlap: bind directly to a live matching-type member!
+            RepairHeader h_live = h;
+            std::array<uint8_t, 16u> out_ok{};
+            out_ok.fill(0x7Au);
+            [&](auto& hdr_obj) {
+                if constexpr (std::is_same_v<size_t, uint64_t>) {
+                    hdr_obj.repair_seq = sentinel_sz;
+                    REQUIRE(hdr_obj.is_canonical_anchored_repair());
+                    REQUIRE(hdr_obj.serialize_compact(ByteSpan{out_ok}, hdr_obj.repair_seq) ==
+                            Status::InvalidArgument);
+                    REQUIRE(hdr_obj.serialize_relative(ByteSpan{out_ok}, hdr_obj.repair_seq) ==
+                            Status::InvalidArgument);
+                    REQUIRE(hdr_obj.repair_seq == sentinel_sz);
+                } else if constexpr (std::is_same_v<size_t, uint32_t>) {
+                    REQUIRE(hdr_obj.is_canonical_anchored_repair());
+                    REQUIRE(hdr_obj.serialize_compact(ByteSpan{out_ok}, hdr_obj.repair_coord) ==
+                            Status::InvalidArgument);
+                    REQUIRE(hdr_obj.serialize_relative(ByteSpan{out_ok}, hdr_obj.repair_coord) ==
+                            Status::InvalidArgument);
+                    REQUIRE(hdr_obj.repair_coord == h.repair_coord);
+                }
+            }(h_live);
+            for (uint8_t b : out_ok) REQUIRE(b == 0x7Au);
+
+            // (3) out vs out_written overlap (completely disjoint from stack header `h`!)
+            std::memset(arena.storage, 0x66u, sizeof(arena.storage));
+            size_t* wp_in_out = ::new (arena.storage + 64u) size_t(sentinel_sz);
+            uint8_t snap_out[16u]{};
+            std::memcpy(snap_out, arena.storage + 64u, sizeof(snap_out));
+            REQUIRE(h.serialize_compact(ByteSpan{arena.storage + 64u, 16u}, *wp_in_out) == Status::InvalidArgument);
+            REQUIRE(h.serialize_relative(ByteSpan{arena.storage + 64u, 16u}, *wp_in_out) == Status::InvalidArgument);
+            REQUIRE(StreamCompactFrame::serialize_source(42u, ByteSpan{arena.storage + 64u, 16u}, *wp_in_out) ==
+                    Status::InvalidArgument);
+            REQUIRE(*wp_in_out == sentinel_sz);
+            REQUIRE(std::memcmp(arena.storage + 64u, snap_out, sizeof(snap_out)) == 0);
+        }
+
+        // Clean, zero-UB deserializer overlaps with positive-control proof that the identical bytes
+        // decode to Status::Ok when passed a disjoint output!
+        {
+            std::array<uint8_t, 16u> wire_c{}, wire_r{}, wire_s{};
+            size_t wc = 0u, wr = 0u, ws_len = 0u;
+            REQUIRE(h.serialize_compact(ByteSpan{wire_c}, wc) == Status::Ok && wc == 8u);
+            REQUIRE(h.serialize_relative(ByteSpan{wire_r}, wr) == Status::Ok && wr == 6u);
+            REQUIRE(StreamCompactFrame::serialize_source(42u, ByteSpan{wire_s}, ws_len) == Status::Ok && ws_len == 5u);
+
+            // Store valid 8B wire_c bytes as the object representation of live `dh_c.win_start`!
+            uint64_t wire_c_u64 = 0u;
+            std::memcpy(&wire_c_u64, wire_c.data(), 8u);
+            RepairHeader dh_c{wire_c_u64, wire_c_u64, 0x3333u, 0x8444u, 0u, 0u};
+            const RepairHeader dh_c_snap = dh_c;
+            const auto* dh_c_bytes = reinterpret_cast<const uint8_t*>(&dh_c);
+            RepairHeader disjoint_out{};
+            size_t ok_c = 0u;
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{dh_c_bytes, wc}, disjoint_out, ok_c) == Status::Ok);
+            REQUIRE(ok_c == wc && header_eq_no_rseq(disjoint_out, h));
+            REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{dh_c_bytes, wc}, dh_c, w) ==
+                    Status::InvalidArgument);
+            REQUIRE(header_eq_full(dh_c, dh_c_snap) && w == sentinel_sz);
+
+            // Store valid 6B wire_r bytes in live `dh_r.win_start`!
+            uint64_t wire_r_u64 = 0u;
+            std::memcpy(&wire_r_u64, wire_r.data(), 6u);
+            RepairHeader dh_r{wire_r_u64, wire_r_u64, 0x3333u, 0x8444u, 0u, 0u};
+            const RepairHeader dh_r_snap = dh_r;
+            const auto* dh_r_bytes = reinterpret_cast<const uint8_t*>(&dh_r);
+            REQUIRE(RepairHeader::deserialize_relative(
+                        ConstByteSpan{dh_r_bytes, wr}, 0u, 1000u, disjoint_out, ok_c) == Status::Ok);
+            REQUIRE(ok_c == wr && header_eq_no_rseq(disjoint_out, h));
+            REQUIRE(RepairHeader::deserialize_relative(
+                        ConstByteSpan{dh_r_bytes, wr}, 0u, 1000u, dh_r, w) == Status::InvalidArgument);
+            REQUIRE(header_eq_full(dh_r, dh_r_snap) && w == sentinel_sz);
+
+            // StreamCompactFrame overlap strictly inside leading `sf_ov.source_seq` (disjoint from `sf_ov.repair`!)
+            StreamCompactFrame sf_ov{};
+            sf_ov.kind = StreamCompactFrame::Kind::Source;
+            sf_ov.source_seq = wire_c_u64;
+            sf_ov.repair = sentinel;
+            const auto* sf_seq_bytes = reinterpret_cast<const uint8_t*>(&sf_ov.source_seq);
+            StreamCompactFrame disjoint_sf{};
+            REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{sf_seq_bytes, wc}, disjoint_sf, ok_c) == Status::Ok);
+            REQUIRE(ok_c == wc && disjoint_sf.kind == StreamCompactFrame::Kind::Repair &&
+                    header_eq_no_rseq(disjoint_sf.repair, h));
+            REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{sf_seq_bytes, wc}, sf_ov, w) ==
+                    Status::InvalidArgument);
+            REQUIRE(sf_ov.kind == StreamCompactFrame::Kind::Source && sf_ov.source_seq == wire_c_u64 &&
+                    header_eq_full(sf_ov.repair, sentinel) && w == sentinel_sz);
+
+            // out vs out_consumed overlap via live matching-type member (zero storage reuse!)
+            RepairHeader dh_alias = sentinel;
+            StreamCompactFrame sf_alias_obj{};
+            [&](auto& hdr_obj, auto& sf_alias) {
+                if constexpr (std::is_same_v<size_t, uint64_t>) {
+                    hdr_obj.repair_seq = sentinel_sz;
+                    const RepairHeader dh_alias_snap = hdr_obj;
+                    REQUIRE(RepairHeader::deserialize_compact(
+                                ConstByteSpan{wire_c.data(), wc}, hdr_obj, hdr_obj.repair_seq) ==
+                            Status::InvalidArgument);
+                    REQUIRE(header_eq_full(hdr_obj, dh_alias_snap));
+                    REQUIRE(RepairHeader::deserialize_relative(
+                                ConstByteSpan{wire_r.data(), wr}, 0u, 1000u, hdr_obj, hdr_obj.repair_seq) ==
+                            Status::InvalidArgument);
+                    REQUIRE(header_eq_full(hdr_obj, dh_alias_snap));
+                    sf_alias.kind = StreamCompactFrame::Kind::Repair;
+                    sf_alias.source_seq = sentinel_sz;
+                    sf_alias.repair = sentinel;
+                    REQUIRE(StreamCompactFrame::deserialize(
+                                ConstByteSpan{wire_s.data(), ws_len}, sf_alias, sf_alias.source_seq) ==
+                            Status::InvalidArgument);
+                    REQUIRE(sf_alias.kind == StreamCompactFrame::Kind::Repair && sf_alias.source_seq == sentinel_sz &&
+                            header_eq_full(sf_alias.repair, sentinel));
+                } else if constexpr (std::is_same_v<size_t, uint32_t>) {
+                    const RepairHeader dh_alias_snap = hdr_obj;
+                    REQUIRE(RepairHeader::deserialize_compact(
+                                ConstByteSpan{wire_c.data(), wc}, hdr_obj, hdr_obj.repair_coord) ==
+                            Status::InvalidArgument);
+                    REQUIRE(header_eq_full(hdr_obj, dh_alias_snap));
+                    REQUIRE(RepairHeader::deserialize_relative(
+                                ConstByteSpan{wire_r.data(), wr}, 0u, 1000u, hdr_obj, hdr_obj.repair_coord) ==
+                            Status::InvalidArgument);
+                    REQUIRE(header_eq_full(hdr_obj, dh_alias_snap));
+                    sf_alias.kind = StreamCompactFrame::Kind::Source;
+                    sf_alias.source_seq = 0x1234u;
+                    sf_alias.repair = sentinel;
+                    REQUIRE(StreamCompactFrame::deserialize(
+                                ConstByteSpan{wire_c.data(), wc}, sf_alias, sf_alias.repair.repair_coord) ==
+                            Status::InvalidArgument);
+                    REQUIRE(sf_alias.kind == StreamCompactFrame::Kind::Source && sf_alias.source_seq == 0x1234u &&
+                            header_eq_full(sf_alias.repair, sentinel));
+                }
+            }(dh_alias, sf_alias_obj);
+
+            // in vs out_consumed overlap (valid wire bytes stored inside live `size_t`)
+            if constexpr (sizeof(size_t) == 8u) {
+                size_t wire_as_sz = static_cast<size_t>(wire_c_u64);
+                const auto* sz_bytes = reinterpret_cast<const uint8_t*>(&wire_as_sz);
+                RepairHeader tmp_dh = sentinel;
+                REQUIRE(RepairHeader::deserialize_compact(ConstByteSpan{sz_bytes, wc}, tmp_dh, wire_as_sz) ==
+                        Status::InvalidArgument);
+                REQUIRE(header_eq_full(tmp_dh, sentinel) && wire_as_sz == static_cast<size_t>(wire_c_u64));
+            }
+        }
+
+        // Wrapped-pointer & 3-way wrap>overlap precedence regressions (`M2W1-R2-P1-1/2` & Astra #919)
+        // Tested WITHOUT constructing invalid std::span ranges so `-D_GLIBCXX_DEBUG` + UBSan stay 100% clean!
+        {
+            const uintptr_t uptr_max = std::numeric_limits<uintptr_t>::max();
+            const auto* const max_ptr = reinterpret_cast<const uint8_t*>(uptr_max);
+            const auto* const wrap2_ptr = reinterpret_cast<const uint8_t*>(uptr_max - 2u);
+            const auto* const wrap10_ptr = reinterpret_cast<const uint8_t*>(uptr_max - 10u);
+            const auto* const wrap_sz_ptr = reinterpret_cast<const uint8_t*>(uptr_max - sizeof(size_t) + 1u);
+            const auto* const nonwrap_ptr = reinterpret_cast<const uint8_t*>(uptr_max - 16u);
+
+            // Single-range wrap boundaries (`detail::stream_range_wraps`)
+            REQUIRE(!detail::stream_range_wraps(nullptr, 16u));
+            REQUIRE(!detail::stream_range_wraps(max_ptr, 0u));
+            REQUIRE(detail::stream_range_wraps(max_ptr, 1u));
+            REQUIRE(!detail::stream_range_wraps(wrap2_ptr, 1u));
+            REQUIRE(!detail::stream_range_wraps(wrap2_ptr, 2u));
+            REQUIRE(detail::stream_range_wraps(wrap2_ptr, 3u));
+            REQUIRE(detail::stream_range_wraps(wrap2_ptr, 16u));
+            REQUIRE(!detail::stream_range_wraps(wrap10_ptr, 8u));
+            REQUIRE(detail::stream_range_wraps(wrap10_ptr, 16u));
+            REQUIRE(detail::stream_range_wraps(wrap_sz_ptr, sizeof(size_t)));
+            REQUIRE(!detail::stream_range_wraps(nonwrap_ptr, 16u));
+            REQUIRE(detail::stream_range_wraps(nonwrap_ptr, 17u));
+
+            // 2-way and 3-way wrap > overlap precedence (`detail::stream_check_disjoint_ranges{,3}`):
+            // Even when range A overlaps range B, a wrapping range C MUST return Status::InvalidSize!
+            uint8_t local_buf[32u]{};
+            REQUIRE(detail::stream_check_disjoint_ranges(local_buf, 16u, local_buf + 8u, 16u) ==
+                    Status::InvalidArgument);
+            REQUIRE(detail::stream_check_disjoint_ranges(wrap2_ptr, 16u, local_buf, 16u) ==
+                    Status::InvalidSize);
+            REQUIRE(detail::stream_check_disjoint_ranges(local_buf, 16u, wrap_sz_ptr, sizeof(size_t)) ==
+                    Status::InvalidSize);
+            REQUIRE(detail::stream_check_disjoint_ranges3(
+                        local_buf, 16u, local_buf + 4u, 16u, wrap_sz_ptr, sizeof(size_t)) ==
+                    Status::InvalidSize);
+            REQUIRE(detail::stream_check_disjoint_ranges3(
+                        wrap_sz_ptr, sizeof(size_t), local_buf, 16u, local_buf + 4u, 16u) ==
+                    Status::InvalidSize);
+            REQUIRE(detail::stream_check_disjoint_ranges3(
+                        local_buf, 16u, wrap10_ptr, 16u, local_buf + 4u, 16u) ==
+                    Status::InvalidSize);
+            REQUIRE(detail::stream_check_disjoint_ranges3(
+                        local_buf, 8u, local_buf + 8u, 8u, local_buf + 16u, 8u) ==
+                    Status::Ok);
+            REQUIRE(detail::stream_check_disjoint_ranges3(
+                        local_buf, 8u, local_buf + 8u, 8u, local_buf + 12u, 8u) ==
+                    Status::InvalidArgument);
+
+            // Raw-pointer `RepairHeader::deserialize(const uint8_t*, RepairHeader&)` (no std::span!):
+            // wrapping pointer returns Status::InvalidSize without dereferencing and leaves `wd` untouched.
+            RepairHeader wd = sentinel;
+            REQUIRE(RepairHeader::deserialize(wrap2_ptr, wd) == Status::InvalidSize);
+            REQUIRE(RepairHeader::deserialize(max_ptr, wd) == Status::InvalidSize);
+            REQUIRE(header_eq_full(wd, sentinel));
+        }
+    }
+
+    // (g) Live end-to-end StreamEncoder -> M2-Var / StreamCompactFrame & M2-R -> StreamDecoder roundtrips!
+    for (StreamParityField field : {StreamParityField::GF16, StreamParityField::GF32}) {
+        for (uint64_t seq_base : {uint64_t{0u}, (uint64_t{1u} << 48u) + 1000u}) {
+            StreamConfig cfg{};
+            cfg.window_size = 64u;
+            cfg.packet_bytes = (seq_base == 0u) ? 73u : 1408u;
+            cfg.parity_field = field;
+            cfg.key_seed = 0x84300001u ^ static_cast<uint32_t>(field);
+
+            Workspace ews(StreamEncoder::required_workspace_bytes(cfg));
+            Workspace esc(StreamEncoder::required_scratch_bytes(cfg));
+            Workspace dws(StreamDecoder::required_workspace_bytes(cfg));
+            Workspace dsc(StreamDecoder::required_scratch_bytes(cfg));
+
+            StreamEncoder enc;
+            StreamDecoder dec_var, dec_rel;
+            REQUIRE(is_ok(enc.reset(cfg, ews)));
+            REQUIRE(is_ok(dec_var.reset(cfg, dws)));
+
+            Workspace dws_rel(StreamDecoder::required_workspace_bytes(cfg));
+            REQUIRE(is_ok(dec_rel.reset(cfg, dws_rel)));
+
+            const size_t S = cfg.packet_bytes;
+            const size_t wire = enc.repair_wire_bytes();
+            const uint64_t salt = 0x8430112200000000ull ^ static_cast<uint64_t>(field) ^ (seq_base & 0xFFFFu);
+            const size_t exp_src_hdr = (seq_base == 0u) ? 5u : 9u;
+            const size_t exp_var_rep_hdr =
+                (seq_base == 0u) ? ((field == StreamParityField::GF16) ? 8u : 9u)
+                                 : ((field == StreamParityField::GF16) ? 12u : 13u);
+            const size_t exp_rel_rep_hdr = (field == StreamParityField::GF16) ? 6u : 7u;
+
+            // Multiplexed wire stream: source packets framed with 0xC1/0xC3 + S bytes;
+            // repair packets framed with M2-Var (8/9/12/13 B) or M2-R (6/7 B) + wire bytes!
+            std::vector<uint8_t> pkt(S);
+            std::vector<uint64_t> dropped;
+            for (uint64_t i = 0u; i < 64u; ++i) {
+                const uint64_t seq = seq_base + i;
+                fill_packet(seq, salt, pkt.data(), S);
+                REQUIRE(enc.add_source_packet(seq, ConstByteSpan{pkt}) == Status::Ok);
+
+                const bool drop = (i >= 12u && i < 20u) || (i == 41u) || (i == 57u);
+                if (drop) {
+                    dropped.push_back(seq);
+                    continue;
+                }
+                // Pack multiplexed source datagram [compact_hdr || payload]
+                std::vector<uint8_t> dgram(StreamCompactFrame::kMaxBytes + S);
+                size_t hw = 0u;
+                REQUIRE(StreamCompactFrame::serialize_source(seq, ByteSpan{dgram}, hw) == Status::Ok);
+                REQUIRE(hw == exp_src_hdr);
+                std::memcpy(dgram.data() + hw, pkt.data(), S);
+                dgram.resize(hw + S);
+
+                // Receiver demuxes single datagram stream!
+                StreamCompactFrame rx{};
+                size_t hc = 0u;
+                REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{dgram}, rx, hc) == Status::Ok);
+                REQUIRE(hc == exp_src_hdr && rx.kind == StreamCompactFrame::Kind::Source &&
+                        rx.source_seq == seq);
+                REQUIRE(dec_var.add_source_packet(
+                            rx.source_seq, ConstByteSpan{dgram.data() + hc, dgram.size() - hc}, dsc) ==
+                        Status::Ok);
+                REQUIRE(dec_rel.add_source_packet(
+                            seq, ConstByteSpan{dgram.data() + hc, dgram.size() - hc}, dsc) ==
+                        Status::Ok);
+            }
+
+            // Emit 10 repairs, transmit over both M2-Var multiplexed stream and M2-R transport-anchored channel
+            for (size_t r = 0u; r < dropped.size(); ++r) {
+                std::vector<uint8_t> rep_payload(wire);
+                RepairHeader hdr{};
+                REQUIRE(enc.emit_repair(ByteSpan{rep_payload}, hdr, esc) == Status::Ok);
+
+                // (1) M2-Var multiplexed datagram
+                std::vector<uint8_t> var_dgram(StreamCompactFrame::kMaxBytes + wire);
+                size_t hw = 0u;
+                REQUIRE(StreamCompactFrame::serialize_repair(hdr, ByteSpan{var_dgram}, hw) == Status::Ok);
+                REQUIRE(hw == exp_var_rep_hdr);
+                std::memcpy(var_dgram.data() + hw, rep_payload.data(), wire);
+                var_dgram.resize(hw + wire);
+
+                StreamCompactFrame rx{};
+                size_t hc = 0u;
+                REQUIRE(StreamCompactFrame::deserialize(ConstByteSpan{var_dgram}, rx, hc) == Status::Ok);
+                REQUIRE(hc == exp_var_rep_hdr && rx.kind == StreamCompactFrame::Kind::Repair &&
+                        rx.repair.repair_seq == 0u && header_eq_no_rseq(rx.repair, hdr));
+                REQUIRE(dec_var.add_repair_packet(
+                            rx.repair, ConstByteSpan{var_dgram.data() + hc, var_dgram.size() - hc}, dsc) ==
+                        Status::Ok);
+
+                // (2) M2-R relative datagram (transport-verified interval [seq_base, seq_base + 128])
+                std::vector<uint8_t> rel_dgram(RepairHeader::kRelativeGf32Bytes + wire);
+                size_t rw = 0u;
+                REQUIRE(hdr.serialize_relative(ByteSpan{rel_dgram}, rw) == Status::Ok);
+                REQUIRE(rw == exp_rel_rep_hdr);
+                std::memcpy(rel_dgram.data() + rw, rep_payload.data(), wire);
+                rel_dgram.resize(rw + wire);
+
+                RepairHeader rel_hdr{};
+                size_t rc = 0u;
+                REQUIRE(RepairHeader::deserialize_relative(
+                            ConstByteSpan{rel_dgram}, seq_base, seq_base + 128u, rel_hdr, rc) == Status::Ok);
+                REQUIRE(rc == exp_rel_rep_hdr && rel_hdr.repair_seq == 0u && header_eq_no_rseq(rel_hdr, hdr));
+                REQUIRE(dec_rel.add_repair_packet(
+                            rel_hdr, ConstByteSpan{rel_dgram.data() + rc, rel_dgram.size() - rc}, dsc) ==
+                        Status::Ok);
+            }
+
+            // Verify 100% bit-exact recovery on BOTH M2-Var and M2-R decoders!
+            std::vector<uint8_t> exp(S), got_v(S), got_r(S);
+            for (uint64_t seq : dropped) {
+                fill_packet(seq, salt, exp.data(), S);
+                REQUIRE(dec_var.has_source_packet(seq));
+                REQUIRE(dec_rel.has_source_packet(seq));
+                REQUIRE(dec_var.copy_source_packet(seq, ByteSpan{got_v}) == Status::Ok);
+                REQUIRE(dec_rel.copy_source_packet(seq, ByteSpan{got_r}) == Status::Ok);
+                REQUIRE(got_v == exp);
+                REQUIRE(got_r == exp);
+            }
+        }
+    }
+
+    std::printf("  -> PASS (M2-Var 8..14 B, 0xC0 escape, 0xC1..0xC3 source 5/7/9 B, 0xC4..0xFF reject, M2-R 6/7 B anti-aliasing & live roundtrips verified!)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6385,6 +7499,7 @@ int main() {
     test_edge_cases_and_error_handling();
     test_reviewer_regressions();
     test_pass2b_repair_header_and_span_overloads();
+    test_wave1_compact_framing();
 
     std::printf("ALL MODE 2 STREAM TESTS PASSED (%llu assertions)!\n",
                 static_cast<unsigned long long>(g_checks.load()));

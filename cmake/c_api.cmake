@@ -95,7 +95,7 @@ function(_serval_c_toml_escape value out_var)
 endfunction()
 
 # ============================================================================
-# Exact v1 Exported C ABI Symbol Manifest (108 symbols)
+# Exact v1 Exported C ABI Symbol Manifest (136 symbols: 108 base + 28 Wave-2 additive)
 # ============================================================================
 set(_serval_c_exported_symbols
     serval_abi_version
@@ -126,9 +126,24 @@ set(_serval_c_exported_symbols
     serval_fountain_repair_wire_bytes_for_index
     serval_fountain_header_serialize
     serval_fountain_header_deserialize
+    serval_fountain_header_validate
+    serval_fountain_header_compact_size_from_tag
+    serval_fountain_header_compact_size
+    serval_fountain_header_serialize_compact
+    serval_fountain_header_deserialize_compact
+    serval_fountain_header_serialize_session_id4
+    serval_fountain_header_deserialize_session_id4
+    serval_fountain_header_serialize_session_blk16_id4
+    serval_fountain_header_deserialize_session_blk16_id4
+    serval_fountain_header_serialize_session_blk32_id4
+    serval_fountain_header_deserialize_session_blk32_id4
+    serval_fountain_encoder_workspace_bytes_with_policy
+    serval_fountain_encoder_emit_scratch_bytes_with_policy
     serval_fountain_encoder_create
+    serval_fountain_encoder_create_with_policy
     serval_fountain_encoder_destroy
     serval_fountain_encoder_reset
+    serval_fountain_encoder_reset_with_policy
     serval_fountain_encoder_add_source_packet
     serval_fountain_encoder_finalize_source
     serval_fountain_encoder_encode_block
@@ -147,6 +162,7 @@ set(_serval_c_exported_symbols
     serval_fountain_encoder_active_tier
     serval_fountain_encoder_emitted_repairs
     serval_fountain_encoder_num_threads
+    serval_fountain_encoder_cache_policy
     serval_fountain_decoder_create
     serval_fountain_decoder_destroy
     serval_fountain_decoder_reset
@@ -171,6 +187,18 @@ set(_serval_c_exported_symbols
     serval_stream_repair_wire_bytes
     serval_stream_repair_header_serialize
     serval_stream_repair_header_deserialize
+    serval_stream_repair_header_is_canonical_anchored
+    serval_stream_repair_header_compact_size
+    serval_stream_repair_header_serialize_compact
+    serval_stream_repair_header_deserialize_compact
+    serval_stream_repair_header_relative_size
+    serval_stream_repair_header_serialize_relative
+    serval_stream_repair_header_deserialize_relative
+    serval_stream_compact_frame_size_from_prefix
+    serval_stream_compact_frame_source_size
+    serval_stream_compact_frame_serialize_source
+    serval_stream_compact_frame_serialize_repair
+    serval_stream_compact_frame_deserialize
     serval_stream_encoder_create
     serval_stream_encoder_destroy
     serval_stream_encoder_reset
@@ -209,8 +237,8 @@ set(_serval_c_exported_symbols
 )
 
 # Configure-time parity check: strip comments & preprocessor lines, validate EVERY
-# SERVAL_C_API declaration matches `SERVAL_CALL serval_*(...)`, enforce frozen v1
-# count (108), and verify 1:1 equality with _serval_c_exported_symbols.
+# SERVAL_C_API declaration matches `SERVAL_CALL serval_*(...)`, enforce v1 + Wave-2
+# count (136), and verify 1:1 equality with _serval_c_exported_symbols.
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/serval/serval_c.h")
     message(FATAL_ERROR "Missing public C ABI header: ${CMAKE_CURRENT_SOURCE_DIR}/include/serval/serval_c.h")
 endif()
@@ -250,7 +278,7 @@ if(NOT _serval_c_hdr_api_len EQUAL _serval_c_hdr_call_len)
         "serval_c.h has ${_serval_c_hdr_call_len} SERVAL_CALL serval_* declarations but ${_serval_c_hdr_api_len} SERVAL_C_API declarations")
 endif()
 
-set(_serval_c_frozen_v1_symbol_count 108)
+set(_serval_c_frozen_v1_symbol_count 136)
 set(_serval_c_header_sorted ${_serval_c_header_symbols})
 set(_serval_c_manifest_sorted ${_serval_c_exported_symbols})
 list(SORT _serval_c_header_sorted)
@@ -1253,6 +1281,16 @@ static int check_abi_and_fountain(void) {
     if (sizeof(serval_fountain_decode_regime_t) != 4u) { rc = 13; goto cleanup; }
     if (sizeof(serval_stream_parity_field_t) != 4u) { rc = 14; goto cleanup; }
     if (sizeof(serval_stream_chunk_schedule_t) != 4u) { rc = 15; goto cleanup; }
+    if (sizeof(serval_fountain_cache_policy_t) != 4u) { rc = 100; goto cleanup; }
+    if (sizeof(serval_stream_compact_frame_kind_t) != 4u) { rc = 101; goto cleanup; }
+    if (sizeof(serval_stream_compact_frame_t) != 48u ||
+        offsetof(serval_stream_compact_frame_t, kind) != 0u ||
+        offsetof(serval_stream_compact_frame_t, reserved) != 4u ||
+        offsetof(serval_stream_compact_frame_t, source_seq) != 8u ||
+        offsetof(serval_stream_compact_frame_t, repair) != 16u) {
+        rc = 102;
+        goto cleanup;
+    }
 
     if (sizeof(serval_fountain_config_t) != 24u ||
         offsetof(serval_fountain_config_t, direct_cauchy_max_erasures) != 0u ||
@@ -1477,6 +1515,169 @@ cleanup:
     return rc;
 }
 
+static int check_wave2_c99(void) {
+    serval_fountain_packet_header_t fh;
+    serval_fountain_packet_header_t fh_rt;
+    uint8_t fbuf[SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES];
+    size_t fw = 0u;
+    size_t fc = 0u;
+    size_t ws_full = 0u;
+    size_t ws_nodfs = 0u;
+    size_t ws_min = 0u;
+    size_t sc_full = 0u;
+    size_t sc_nodfs = 0u;
+    size_t sc_min = 0u;
+    serval_fountain_encoder_t* enc = NULL;
+    serval_fountain_cache_policy_t pol = SERVAL_FOUNTAIN_CACHE_FULL;
+    uint8_t src[10 * 17];
+    uint8_t rep[20];
+    size_t rep_w = 0u;
+    serval_stream_repair_header_t rh;
+    serval_stream_repair_header_t rh_rt;
+    serval_stream_compact_frame_t frame;
+    uint8_t sbuf[SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES];
+    size_t sw = 0u;
+    size_t sc = 0u;
+    size_t i;
+    int rc = 0;
+
+    /* Mode 1 compact & session framing (11 symbols) */
+    fh.block_id = 7u;
+    fh.packet_id = 123u;
+    fh.k = 10u;
+    fh.payload_bytes = 17u;
+    if (serval_fountain_header_validate(&fh) != 1) { rc = 60; goto cleanup; }
+    if (serval_fountain_header_compact_size(&fh) != 5u) { rc = 61; goto cleanup; }
+    if (serval_fountain_header_serialize_compact(&fh, fbuf, sizeof(fbuf), &fw) != SERVAL_STATUS_OK ||
+        fw != 5u) { rc = 62; goto cleanup; }
+    if (serval_fountain_header_compact_size_from_tag(fbuf[0]) != 5u) { rc = 63; goto cleanup; }
+    memset(&fh_rt, 0xA5, sizeof(fh_rt));
+    if (serval_fountain_header_deserialize_compact(fbuf, fw, &fh_rt, &fc) != SERVAL_STATUS_OK ||
+        fc != 5u || fh_rt.block_id != 7u || fh_rt.packet_id != 123u ||
+        fh_rt.k != 10u || fh_rt.payload_bytes != 17u) { rc = 64; goto cleanup; }
+
+    if (serval_fountain_header_serialize_session_id4(&fh, fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES) !=
+        SERVAL_STATUS_OK) { rc = 65; goto cleanup; }
+    memset(&fh_rt, 0xA5, sizeof(fh_rt));
+    if (serval_fountain_header_deserialize_session_id4(
+            fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES, 7u, 10u, 17u, &fh_rt) != SERVAL_STATUS_OK ||
+        fh_rt.block_id != 7u || fh_rt.packet_id != 123u ||
+        fh_rt.k != 10u || fh_rt.payload_bytes != 17u) { rc = 66; goto cleanup; }
+
+    if (serval_fountain_header_serialize_session_blk16_id4(
+            &fh, fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES) != SERVAL_STATUS_OK) { rc = 67; goto cleanup; }
+    memset(&fh_rt, 0xA5, sizeof(fh_rt));
+    if (serval_fountain_header_deserialize_session_blk16_id4(
+            fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES, 10u, 17u, &fh_rt) != SERVAL_STATUS_OK ||
+        fh_rt.block_id != 7u || fh_rt.packet_id != 123u ||
+        fh_rt.k != 10u || fh_rt.payload_bytes != 17u) { rc = 68; goto cleanup; }
+
+    fh.block_id = 0x01020304u;
+    if (serval_fountain_header_serialize_session_blk32_id4(
+            &fh, fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES) != SERVAL_STATUS_OK) { rc = 69; goto cleanup; }
+    memset(&fh_rt, 0xA5, sizeof(fh_rt));
+    if (serval_fountain_header_deserialize_session_blk32_id4(
+            fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES, 10u, 17u, &fh_rt) != SERVAL_STATUS_OK ||
+        fh_rt.block_id != 0x01020304u || fh_rt.packet_id != 123u ||
+        fh_rt.k != 10u || fh_rt.payload_bytes != 17u) { rc = 70; goto cleanup; }
+
+    /* Mode 1 cache policy (5 symbols) */
+    ws_full = serval_fountain_encoder_workspace_bytes_with_policy(256u, 1408u, NULL, SERVAL_FOUNTAIN_CACHE_FULL);
+    ws_nodfs = serval_fountain_encoder_workspace_bytes_with_policy(256u, 1408u, NULL, SERVAL_FOUNTAIN_CACHE_NO_DFS);
+    ws_min = serval_fountain_encoder_workspace_bytes_with_policy(256u, 1408u, NULL, SERVAL_FOUNTAIN_CACHE_MINIMAL);
+    if (ws_min == 0u || !(ws_min < ws_nodfs && ws_nodfs < ws_full)) { rc = 71; goto cleanup; }
+    sc_full = serval_fountain_encoder_emit_scratch_bytes_with_policy(256u, 1408u, 1u, SERVAL_FOUNTAIN_CACHE_FULL);
+    sc_nodfs = serval_fountain_encoder_emit_scratch_bytes_with_policy(256u, 1408u, 1u, SERVAL_FOUNTAIN_CACHE_NO_DFS);
+    sc_min = serval_fountain_encoder_emit_scratch_bytes_with_policy(256u, 1408u, 1u, SERVAL_FOUNTAIN_CACHE_MINIMAL);
+    if (sc_full == 0u || sc_nodfs == 0u || sc_min == 0u) { rc = 72; goto cleanup; }
+
+    for (i = 0u; i < sizeof(src); ++i) {
+        src[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+    }
+    if (serval_fountain_encoder_create_with_policy(
+            10u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_MINIMAL, &enc) != SERVAL_STATUS_OK) { rc = 73; goto cleanup; }
+    if (serval_fountain_encoder_cache_policy(enc, &pol) != SERVAL_STATUS_OK ||
+        pol != SERVAL_FOUNTAIN_CACHE_MINIMAL) { rc = 74; goto cleanup; }
+    if (serval_fountain_encoder_encode_block_contiguous(enc, src, sizeof(src), 0u) != SERVAL_STATUS_OK) {
+        rc = 75;
+        goto cleanup;
+    }
+    if (serval_fountain_encoder_emit_repair(enc, 0u, rep, sizeof(rep), &rep_w) != SERVAL_STATUS_OK ||
+        rep_w != 17u) { rc = 76; goto cleanup; }
+    if (serval_fountain_encoder_reset_with_policy(
+            enc, 10u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_NO_DFS) != SERVAL_STATUS_OK) { rc = 77; goto cleanup; }
+    if (serval_fountain_encoder_cache_policy(enc, &pol) != SERVAL_STATUS_OK ||
+        pol != SERVAL_FOUNTAIN_CACHE_NO_DFS) { rc = 78; goto cleanup; }
+
+    /* Mode 2 compact, relative & multiplexed framing (12 symbols) */
+    rh.win_start = 100u;
+    rh.win_end_exclusive = 132u;
+    rh.repair_seq = 55u;
+    rh.repair_coord = 0x8003u;
+    rh.flags = 0u;
+    rh.reserved = 0u;
+    if (serval_stream_repair_header_is_canonical_anchored(&rh) != 1) { rc = 79; goto cleanup; }
+    if (serval_stream_repair_header_compact_size(&rh) != SERVAL_STREAM_HEADER_COMPACT_MIN_BYTES) {
+        rc = 80;
+        goto cleanup;
+    }
+    if (serval_stream_repair_header_serialize_compact(&rh, sbuf, sizeof(sbuf), &sw) != SERVAL_STATUS_OK ||
+        sw != 8u) { rc = 81; goto cleanup; }
+    memset(&rh_rt, 0xA5, sizeof(rh_rt));
+    if (serval_stream_repair_header_deserialize_compact(sbuf, sw, &rh_rt, &sc) != SERVAL_STATUS_OK ||
+        sc != 8u || rh_rt.win_start != 100u || rh_rt.win_end_exclusive != 132u ||
+        rh_rt.repair_seq != 0u || rh_rt.repair_coord != 0x8003u ||
+        rh_rt.flags != 0u || rh_rt.reserved != 0u) { rc = 82; goto cleanup; }
+
+    if (serval_stream_repair_header_relative_size(&rh) != SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES) {
+        rc = 83;
+        goto cleanup;
+    }
+    if (serval_stream_repair_header_serialize_relative(&rh, sbuf, sizeof(sbuf), &sw) != SERVAL_STATUS_OK ||
+        sw != 6u) { rc = 84; goto cleanup; }
+    memset(&rh_rt, 0xA5, sizeof(rh_rt));
+    if (serval_stream_repair_header_deserialize_relative(sbuf, sw, 50u, 200u, &rh_rt, &sc) != SERVAL_STATUS_OK ||
+        sc != 6u || rh_rt.win_start != 100u || rh_rt.win_end_exclusive != 132u ||
+        rh_rt.repair_seq != 0u || rh_rt.repair_coord != 0x8003u ||
+        rh_rt.flags != 0u || rh_rt.reserved != 0u) { rc = 85; goto cleanup; }
+
+    if (serval_stream_compact_frame_source_size(1234u) != SERVAL_STREAM_FRAME_COMPACT_MIN_BYTES) {
+        rc = 86;
+        goto cleanup;
+    }
+    if (serval_stream_compact_frame_serialize_source(1234u, sbuf, sizeof(sbuf), &sw) != SERVAL_STATUS_OK ||
+        sw != 5u) { rc = 87; goto cleanup; }
+    if (serval_stream_compact_frame_size_from_prefix(sbuf, sw) != 5u) { rc = 88; goto cleanup; }
+    memset(&frame, 0xA5, sizeof(frame));
+    if (serval_stream_compact_frame_deserialize(sbuf, sw, &frame, &sc) != SERVAL_STATUS_OK ||
+        sc != 5u || frame.kind != SERVAL_STREAM_FRAME_SOURCE ||
+        frame.reserved != 0u || frame.source_seq != 1234u ||
+        frame.repair.win_start != 0u || frame.repair.win_end_exclusive != 0u ||
+        frame.repair.repair_seq != 0u || frame.repair.repair_coord != 0u ||
+        frame.repair.flags != 0u || frame.repair.reserved != 0u) {
+        rc = 89;
+        goto cleanup;
+    }
+
+    if (serval_stream_compact_frame_serialize_repair(&rh, sbuf, sizeof(sbuf), &sw) != SERVAL_STATUS_OK ||
+        sw != 8u) { rc = 90; goto cleanup; }
+    if (serval_stream_compact_frame_size_from_prefix(sbuf, sw) != 8u) { rc = 91; goto cleanup; }
+    memset(&frame, 0xA5, sizeof(frame));
+    if (serval_stream_compact_frame_deserialize(sbuf, sw, &frame, &sc) != SERVAL_STATUS_OK ||
+        sc != 8u || frame.kind != SERVAL_STREAM_FRAME_REPAIR ||
+        frame.reserved != 0u || frame.source_seq != 0u ||
+        frame.repair.win_start != 100u ||
+        frame.repair.win_end_exclusive != 132u || frame.repair.repair_coord != 0x8003u ||
+        frame.repair.repair_seq != 0u || frame.repair.flags != 0u || frame.repair.reserved != 0u) {
+        rc = 92;
+        goto cleanup;
+    }
+
+cleanup:
+    if (enc != NULL && serval_fountain_encoder_destroy(enc) != SERVAL_STATUS_OK && rc == 0) { rc = 93; }
+    return rc;
+}
+
 int main(void) {
     int rc = check_abi_and_fountain();
     if (rc != 0) {
@@ -1486,6 +1687,11 @@ int main(void) {
     rc = check_stream();
     if (rc != 0) {
         fprintf(stderr, \"C smoke stream failed: %d\\n\", rc);
+        return rc;
+    }
+    rc = check_wave2_c99();
+    if (rc != 0) {
+        fprintf(stderr, \"C smoke wave2 failed: %d\\n\", rc);
         return rc;
     }
     printf(\"serval C smoke: PASS (abi=%u, ver=%s, isa=%s)\\n\",

@@ -51,6 +51,31 @@ namespace serval {
 
 namespace detail {
 struct FountainDecoderState;
+
+// Runtime pointer-range disjointness helper matching `stream_check_disjoint_ranges` 1:1.
+[[nodiscard]] inline Status fountain_check_disjoint_ranges(const void* a_ptr,
+                                                           size_t a_len,
+                                                           const void* b_ptr,
+                                                           size_t b_len) noexcept {
+    if (a_len == 0u || b_len == 0u) {
+        return Status::Ok;
+    }
+    if (a_ptr == nullptr || b_ptr == nullptr) {
+        return Status::InvalidArgument;
+    }
+    const uintptr_t a_start = reinterpret_cast<uintptr_t>(a_ptr);
+    const uintptr_t b_start = reinterpret_cast<uintptr_t>(b_ptr);
+    if (a_len > std::numeric_limits<uintptr_t>::max() - a_start ||
+        b_len > std::numeric_limits<uintptr_t>::max() - b_start) {
+        return Status::InvalidSize;
+    }
+    const uintptr_t a_end = a_start + static_cast<uintptr_t>(a_len);
+    const uintptr_t b_end = b_start + static_cast<uintptr_t>(b_len);
+    if (a_start < b_end && b_start < a_end) {
+        return Status::InvalidArgument;
+    }
+    return Status::Ok;
+}
 }  // namespace detail
 
 // ============================================================================
@@ -79,6 +104,16 @@ enum class FountainDecodeRegime : uint8_t {
     }
     return "Unknown";
 }
+
+// Persistent cache footprint policy for FountainEncoder (opt-in RAM vs diode speed tradeoff):
+//   - Full    (default): polynomial + epoch_dual_ + dfs_dual_ + micro-cache (~3.01x block RAM).
+//   - NoDfs   : omits persistent dfs_dual_ (~2.01x block RAM; -1.00 GiB at K=16,384, S=64 KiB).
+//   - Minimal : polynomial + mask only; omits epoch_dual_, dfs_dual_, and micro-cache (~1.004x; -66.6%).
+enum class FountainCachePolicy : uint8_t {
+    Full = 0u,
+    NoDfs = 1u,
+    Minimal = 2u,
+};
 
 // Tunable algorithmic & multi-core thresholds (empirically calibrated from
 // bench/experiments/exp{2,4,6} via src/internal/core/thresholds.hpp).
@@ -208,14 +243,42 @@ inline void fountain_pack_from_planes(const uint8_t* p0,
     }
 }
 
-// Optional compact 16-byte little-endian framing header for Mode 1 packets.
+// Optional compact 16-byte little-endian framing header for Mode 1 packets, plus additive
+// self-describing variable-width `M1-Var` (4..16 B) and session-known-(K, S) (4/6/8 B) profiles.
 struct FountainPacketHeader {
     static constexpr size_t kEncodedBytes = 16u;
+    static constexpr size_t kMinCompactBytes = 4u;
+    static constexpr size_t kMaxCompactBytes = 16u;
+    static constexpr size_t kSessionId4Bytes = 4u;
+    static constexpr size_t kSessionBlk16Id4Bytes = 6u;
+    static constexpr size_t kSessionBlk32Id4Bytes = 8u;
 
     uint32_t block_id = 0u;
     uint32_t packet_id = 0u;      // [0, k) = source; >= k = repair (repair_idx = packet_id - k)
     uint32_t k = 0u;              // Source block size K
     uint32_t payload_bytes = 0u;  // Original source payload size S
+
+    // Structural validation for compact and session framing: exact intersection of
+    // FountainPacketHeader::make() admission and nonzero FountainEncoder::packet_wire_bytes(
+    // payload_bytes, k, packet_id) (1:1 with make() on LP64, and payload_bytes <= 0xFFFFFFFCu
+    // on ILP32 so align_up(S, 4) never overflows 32-bit size_t; legacy make() is unchanged).
+    [[nodiscard]] constexpr bool validate() const noexcept {
+        if (k == 0u || k >= kMaxDomainSize || payload_bytes == 0u) {
+            return false;
+        }
+        const size_t s = static_cast<size_t>(payload_bytes);
+        if (s > (std::numeric_limits<size_t>::max() - size_t{3u})) {
+            return false;
+        }
+        if (packet_id >= k) {
+            const uint64_t T = static_cast<uint64_t>(next_pow2(k));
+            const uint64_t r_idx = static_cast<uint64_t>(packet_id - k);
+            if (T + r_idx >= kMaxCoordCount) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     // Checked factory rejecting payload_bytes == 0 or > UINT32_MAX, invalid k, or out-of-domain packet_id.
     [[nodiscard]] static bool make(uint32_t blk_id,
@@ -278,7 +341,446 @@ struct FountainPacketHeader {
         out = deserialize(in.data());
         return true;
     }
+
+    // ------------------------------------------------------------------------
+    // M1-Var Self-Describing Canonical Compact Header (4..16 B)
+    //   byte 0 (tag):
+    //     bits [1:0] = blk_code : 0->0B (0), 1->1B (1..255), 2->2B (256..65535), 3->4B (>=65536)
+    //     bits [3:2] = pid_code : 0->1B, 1->2B, 2->3B, 3->4B
+    //     bits [5:4] = k_code   : 0->1B, 1->2B, 2->3B for (k - 1); 3 is reserved/invalid
+    //     bits [7:6] = s_code   : 0->1B, 1->2B, 2->3B, 3->4B for (payload_bytes - 1)
+    //   Followed by little-endian block_id || packet_id || (k - 1) || (payload_bytes - 1).
+    // ------------------------------------------------------------------------
+
+    // Exact encoded length from leading tag byte, or 0 if reserved k_code == 3.
+    [[nodiscard]] static constexpr size_t compact_encoded_size_from_tag(uint8_t tag) noexcept {
+        const uint32_t blk_code = static_cast<uint32_t>(tag & 0x03u);
+        const uint32_t pid_code = static_cast<uint32_t>((tag >> 2u) & 0x03u);
+        const uint32_t k_code = static_cast<uint32_t>((tag >> 4u) & 0x03u);
+        const uint32_t s_code = static_cast<uint32_t>((tag >> 6u) & 0x03u);
+        if (k_code == 3u) {
+            return 0u;
+        }
+        const size_t blk_bytes = (blk_code == 3u) ? size_t{4u} : static_cast<size_t>(blk_code);
+        const size_t pid_bytes = static_cast<size_t>(pid_code) + size_t{1u};
+        const size_t k_bytes = static_cast<size_t>(k_code) + size_t{1u};
+        const size_t s_bytes = static_cast<size_t>(s_code) + size_t{1u};
+        return size_t{1u} + blk_bytes + pid_bytes + k_bytes + s_bytes;
+    }
+
+    // Exact M1-Var encoded length in [4, 16], or 0 if `!validate()`.
+    [[nodiscard]] constexpr size_t compact_serialized_size() const noexcept {
+        if (!validate()) {
+            return 0u;
+        }
+        const uint32_t blk_bytes =
+            (block_id == 0u) ? 0u : ((block_id <= 0xFFu) ? 1u : ((block_id <= 0xFFFFu) ? 2u : 4u));
+        const uint32_t pid_bytes =
+            (packet_id <= 0xFFu)
+                ? 1u
+                : ((packet_id <= 0xFFFFu) ? 2u : ((packet_id <= 0xFFFFFFu) ? 3u : 4u));
+        const uint32_t k_m1 = k - 1u;
+        const uint32_t k_bytes = (k_m1 <= 0xFFu) ? 1u : ((k_m1 <= 0xFFFFu) ? 2u : 3u);
+        const uint32_t s_m1 = payload_bytes - 1u;
+        const uint32_t s_bytes =
+            (s_m1 <= 0xFFu) ? 1u : ((s_m1 <= 0xFFFFu) ? 2u : ((s_m1 <= 0xFFFFFFu) ? 3u : 4u));
+        return static_cast<size_t>(1u + blk_bytes + pid_bytes + k_bytes + s_bytes);
+    }
+
+    // Checked M1-Var serialization; mutates `out` and `out_written` ONLY on Status::Ok.
+    // Admission matches validate() (intersection of make() and nonzero packet_wire_bytes()).
+    // Runtime disjointness protects the entire supplied `out` span against `this` and `out_written`.
+    [[nodiscard]] constexpr Status serialize_compact(ByteSpan out,
+                                                     size_t& out_written) const noexcept {
+        if (out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < kMinCompactBytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const uintptr_t o_start = reinterpret_cast<uintptr_t>(out.data());
+            const uintptr_t t_start = reinterpret_cast<uintptr_t>(this);
+            const uintptr_t w_start = reinterpret_cast<uintptr_t>(&out_written);
+            if (out.size() > std::numeric_limits<uintptr_t>::max() - o_start ||
+                sizeof(FountainPacketHeader) > std::numeric_limits<uintptr_t>::max() - t_start ||
+                sizeof(out_written) > std::numeric_limits<uintptr_t>::max() - w_start) {
+                return Status::InvalidSize;
+            }
+        }
+        const size_t need = compact_serialized_size();
+        if (need == 0u) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < need) {
+            return Status::InvalidSize;
+        }
+        if (static_cast<const void*>(&out_written) == static_cast<const void*>(&block_id) ||
+            static_cast<const void*>(&out_written) == static_cast<const void*>(&packet_id) ||
+            static_cast<const void*>(&out_written) == static_cast<const void*>(&k) ||
+            static_cast<const void*>(&out_written) == static_cast<const void*>(&payload_bytes)) {
+            return Status::InvalidArgument;
+        }
+        if (!std::is_constant_evaluated()) {
+            Status ov = detail::fountain_check_disjoint_ranges(
+                this, sizeof(FountainPacketHeader), out.data(), out.size());
+            if (ov != Status::Ok) {
+                return ov;
+            }
+            ov = detail::fountain_check_disjoint_ranges(
+                &out_written, sizeof(out_written), out.data(), out.size());
+            if (ov != Status::Ok) {
+                return ov;
+            }
+            ov = detail::fountain_check_disjoint_ranges(
+                this, sizeof(FountainPacketHeader), &out_written, sizeof(out_written));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+
+        const uint32_t blk_code =
+            (block_id == 0u) ? 0u : ((block_id <= 0xFFu) ? 1u : ((block_id <= 0xFFFFu) ? 2u : 3u));
+        const uint32_t pid_code =
+            (packet_id <= 0xFFu)
+                ? 0u
+                : ((packet_id <= 0xFFFFu) ? 1u : ((packet_id <= 0xFFFFFFu) ? 2u : 3u));
+        const uint32_t k_m1 = k - 1u;
+        const uint32_t k_code = (k_m1 <= 0xFFu) ? 0u : ((k_m1 <= 0xFFFFu) ? 1u : 2u);
+        const uint32_t s_m1 = payload_bytes - 1u;
+        const uint32_t s_code =
+            (s_m1 <= 0xFFu) ? 0u : ((s_m1 <= 0xFFFFu) ? 1u : ((s_m1 <= 0xFFFFFFu) ? 2u : 3u));
+
+        uint8_t* const dst = out.data();
+        dst[0] = static_cast<uint8_t>(
+            blk_code | (pid_code << 2u) | (k_code << 4u) | (s_code << 6u));
+        size_t pos = 1u;
+
+        auto put_le = [&](uint32_t v, size_t n) noexcept {
+            for (size_t i = 0u; i < n; ++i) {
+                dst[pos++] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+            }
+        };
+        const size_t blk_bytes = (blk_code == 3u) ? size_t{4u} : static_cast<size_t>(blk_code);
+        put_le(block_id, blk_bytes);
+        put_le(packet_id, static_cast<size_t>(pid_code) + size_t{1u});
+        put_le(k_m1, static_cast<size_t>(k_code) + size_t{1u});
+        put_le(s_m1, static_cast<size_t>(s_code) + size_t{1u});
+
+        out_written = pos;
+        return Status::Ok;
+    }
+
+    // Checked canonical M1-Var deserialization; mutates `out` and `out_consumed` ONLY on Status::Ok.
+    // Admission matches validate() (intersection of make() and nonzero packet_wire_bytes()).
+    // Runtime disjointness protects the entire supplied `in` span against `out` and `out_consumed`.
+    [[nodiscard]] static constexpr Status deserialize_compact(ConstByteSpan in,
+                                                              FountainPacketHeader& out,
+                                                              size_t& out_consumed) noexcept {
+        if (in.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (in.size() < kMinCompactBytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const uintptr_t i_start = reinterpret_cast<uintptr_t>(in.data());
+            const uintptr_t o_start = reinterpret_cast<uintptr_t>(&out);
+            const uintptr_t c_start = reinterpret_cast<uintptr_t>(&out_consumed);
+            if (in.size() > std::numeric_limits<uintptr_t>::max() - i_start ||
+                sizeof(FountainPacketHeader) > std::numeric_limits<uintptr_t>::max() - o_start ||
+                sizeof(out_consumed) > std::numeric_limits<uintptr_t>::max() - c_start) {
+                return Status::InvalidSize;
+            }
+        }
+        const uint8_t* const src = in.data();
+        const uint8_t tag = src[0];
+        const size_t need = compact_encoded_size_from_tag(tag);
+        if (need == 0u) {
+            return Status::InvalidArgument;
+        }
+        if (in.size() < need) {
+            return Status::InvalidSize;
+        }
+        if (static_cast<const void*>(&out_consumed) == static_cast<const void*>(&out.block_id) ||
+            static_cast<const void*>(&out_consumed) == static_cast<const void*>(&out.packet_id) ||
+            static_cast<const void*>(&out_consumed) == static_cast<const void*>(&out.k) ||
+            static_cast<const void*>(&out_consumed) == static_cast<const void*>(&out.payload_bytes)) {
+            return Status::InvalidArgument;
+        }
+        if (!std::is_constant_evaluated()) {
+            Status ov = detail::fountain_check_disjoint_ranges(
+                src, in.size(), &out, sizeof(FountainPacketHeader));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+            ov = detail::fountain_check_disjoint_ranges(
+                src, in.size(), &out_consumed, sizeof(out_consumed));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+            ov = detail::fountain_check_disjoint_ranges(
+                &out, sizeof(FountainPacketHeader), &out_consumed, sizeof(out_consumed));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+
+        const uint32_t blk_code = static_cast<uint32_t>(tag & 0x03u);
+        const uint32_t pid_code = static_cast<uint32_t>((tag >> 2u) & 0x03u);
+        const uint32_t k_code = static_cast<uint32_t>((tag >> 4u) & 0x03u);
+        const uint32_t s_code = static_cast<uint32_t>((tag >> 6u) & 0x03u);
+
+        size_t pos = 1u;
+        auto get_le = [&](size_t n) noexcept -> uint32_t {
+            uint32_t v = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                v |= static_cast<uint32_t>(src[pos++]) << (i * 8u);
+            }
+            return v;
+        };
+
+        const size_t blk_bytes = (blk_code == 3u) ? size_t{4u} : static_cast<size_t>(blk_code);
+        const uint32_t blk = get_le(blk_bytes);
+        if ((blk_code == 1u && blk == 0u) ||
+            (blk_code == 2u && blk < 0x100u) ||
+            (blk_code == 3u && blk < 0x10000u)) {
+            return Status::InvalidArgument;
+        }
+
+        const uint32_t pid = get_le(static_cast<size_t>(pid_code) + size_t{1u});
+        if ((pid_code == 1u && pid < 0x100u) ||
+            (pid_code == 2u && pid < 0x10000u) ||
+            (pid_code == 3u && pid < 0x1000000u)) {
+            return Status::InvalidArgument;
+        }
+
+        const uint32_t k_m1 = get_le(static_cast<size_t>(k_code) + size_t{1u});
+        if ((k_code == 1u && k_m1 < 0x100u) ||
+            (k_code == 2u && k_m1 < 0x10000u) ||
+            k_m1 >= (kMaxDomainSize - 1u)) {
+            return Status::InvalidArgument;
+        }
+
+        const uint32_t s_m1 = get_le(static_cast<size_t>(s_code) + size_t{1u});
+        if ((s_code == 1u && s_m1 < 0x100u) ||
+            (s_code == 2u && s_m1 < 0x10000u) ||
+            (s_code == 3u && s_m1 < 0x1000000u) ||
+            s_m1 == std::numeric_limits<uint32_t>::max()) {
+            return Status::InvalidArgument;
+        }
+
+        FountainPacketHeader h{};
+        h.block_id = blk;
+        h.packet_id = pid;
+        h.k = k_m1 + 1u;
+        h.payload_bytes = s_m1 + 1u;
+        if (!h.validate()) {
+            return Status::InvalidArgument;
+        }
+
+        out = h;
+        out_consumed = need;
+        return Status::Ok;
+    }
+
+    // ------------------------------------------------------------------------
+    // Session-Known (K, S) Profiles: M1-S4 (4 B), M1-B6 (6 B), M1-B8 (8 B)
+    //   Admission matches validate() (intersection of make() and nonzero packet_wire_bytes()).
+    //   Runtime disjointness protects the entire supplied span against `this` / `out`.
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] constexpr Status serialize_session_id4(ByteSpan out) const noexcept {
+        if (out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < kSessionId4Bytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::fountain_check_disjoint_ranges(
+                this, sizeof(FountainPacketHeader), out.data(), out.size());
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        if (!validate()) {
+            return Status::InvalidArgument;
+        }
+        uint8_t* const dst = out.data();
+        dst[0] = static_cast<uint8_t>(packet_id & 0xFFu);
+        dst[1] = static_cast<uint8_t>((packet_id >> 8u) & 0xFFu);
+        dst[2] = static_cast<uint8_t>((packet_id >> 16u) & 0xFFu);
+        dst[3] = static_cast<uint8_t>((packet_id >> 24u) & 0xFFu);
+        return Status::Ok;
+    }
+
+    [[nodiscard]] static constexpr Status deserialize_session_id4(
+        ConstByteSpan in,
+        uint32_t session_block_id,
+        uint32_t session_k,
+        uint32_t session_s,
+        FountainPacketHeader& out) noexcept {
+        if (in.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (in.size() < kSessionId4Bytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::fountain_check_disjoint_ranges(
+                in.data(), in.size(), &out, sizeof(FountainPacketHeader));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        const uint8_t* const src = in.data();
+        FountainPacketHeader h{};
+        h.block_id = session_block_id;
+        h.packet_id = static_cast<uint32_t>(src[0]) |
+                      (static_cast<uint32_t>(src[1]) << 8u) |
+                      (static_cast<uint32_t>(src[2]) << 16u) |
+                      (static_cast<uint32_t>(src[3]) << 24u);
+        h.k = session_k;
+        h.payload_bytes = session_s;
+        if (!h.validate()) {
+            return Status::InvalidArgument;
+        }
+        out = h;
+        return Status::Ok;
+    }
+
+    [[nodiscard]] constexpr Status serialize_session_blk16_id4(ByteSpan out) const noexcept {
+        if (out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < kSessionBlk16Id4Bytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::fountain_check_disjoint_ranges(
+                this, sizeof(FountainPacketHeader), out.data(), out.size());
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        if (!validate() || block_id > 0xFFFFu) {
+            return Status::InvalidArgument;
+        }
+        uint8_t* const dst = out.data();
+        dst[0] = static_cast<uint8_t>(block_id & 0xFFu);
+        dst[1] = static_cast<uint8_t>((block_id >> 8u) & 0xFFu);
+        dst[2] = static_cast<uint8_t>(packet_id & 0xFFu);
+        dst[3] = static_cast<uint8_t>((packet_id >> 8u) & 0xFFu);
+        dst[4] = static_cast<uint8_t>((packet_id >> 16u) & 0xFFu);
+        dst[5] = static_cast<uint8_t>((packet_id >> 24u) & 0xFFu);
+        return Status::Ok;
+    }
+
+    [[nodiscard]] static constexpr Status deserialize_session_blk16_id4(
+        ConstByteSpan in,
+        uint32_t session_k,
+        uint32_t session_s,
+        FountainPacketHeader& out) noexcept {
+        if (in.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (in.size() < kSessionBlk16Id4Bytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::fountain_check_disjoint_ranges(
+                in.data(), in.size(), &out, sizeof(FountainPacketHeader));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        const uint8_t* const src = in.data();
+        FountainPacketHeader h{};
+        h.block_id = static_cast<uint32_t>(src[0]) |
+                     (static_cast<uint32_t>(src[1]) << 8u);
+        h.packet_id = static_cast<uint32_t>(src[2]) |
+                      (static_cast<uint32_t>(src[3]) << 8u) |
+                      (static_cast<uint32_t>(src[4]) << 16u) |
+                      (static_cast<uint32_t>(src[5]) << 24u);
+        h.k = session_k;
+        h.payload_bytes = session_s;
+        if (!h.validate()) {
+            return Status::InvalidArgument;
+        }
+        out = h;
+        return Status::Ok;
+    }
+
+    [[nodiscard]] constexpr Status serialize_session_blk32_id4(ByteSpan out) const noexcept {
+        if (out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < kSessionBlk32Id4Bytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::fountain_check_disjoint_ranges(
+                this, sizeof(FountainPacketHeader), out.data(), out.size());
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        if (!validate()) {
+            return Status::InvalidArgument;
+        }
+        uint8_t* const dst = out.data();
+        dst[0] = static_cast<uint8_t>(block_id & 0xFFu);
+        dst[1] = static_cast<uint8_t>((block_id >> 8u) & 0xFFu);
+        dst[2] = static_cast<uint8_t>((block_id >> 16u) & 0xFFu);
+        dst[3] = static_cast<uint8_t>((block_id >> 24u) & 0xFFu);
+        dst[4] = static_cast<uint8_t>(packet_id & 0xFFu);
+        dst[5] = static_cast<uint8_t>((packet_id >> 8u) & 0xFFu);
+        dst[6] = static_cast<uint8_t>((packet_id >> 16u) & 0xFFu);
+        dst[7] = static_cast<uint8_t>((packet_id >> 24u) & 0xFFu);
+        return Status::Ok;
+    }
+
+    [[nodiscard]] static constexpr Status deserialize_session_blk32_id4(
+        ConstByteSpan in,
+        uint32_t session_k,
+        uint32_t session_s,
+        FountainPacketHeader& out) noexcept {
+        if (in.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (in.size() < kSessionBlk32Id4Bytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::fountain_check_disjoint_ranges(
+                in.data(), in.size(), &out, sizeof(FountainPacketHeader));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        const uint8_t* const src = in.data();
+        FountainPacketHeader h{};
+        h.block_id = static_cast<uint32_t>(src[0]) |
+                     (static_cast<uint32_t>(src[1]) << 8u) |
+                     (static_cast<uint32_t>(src[2]) << 16u) |
+                     (static_cast<uint32_t>(src[3]) << 24u);
+        h.packet_id = static_cast<uint32_t>(src[4]) |
+                      (static_cast<uint32_t>(src[5]) << 8u) |
+                      (static_cast<uint32_t>(src[6]) << 16u) |
+                      (static_cast<uint32_t>(src[7]) << 24u);
+        h.k = session_k;
+        h.payload_bytes = session_s;
+        if (!h.validate()) {
+            return Status::InvalidArgument;
+        }
+        out = h;
+        return Status::Ok;
+    }
 };
+
+static_assert(std::is_trivially_copyable_v<FountainPacketHeader>);
+static_assert(std::is_standard_layout_v<FountainPacketHeader>);
 
 // ============================================================================
 // Mode 1: FountainEncoder
@@ -457,11 +959,25 @@ public:
         return packet_wire_bytes(S, K, K + repair_idx);
     }
 
-    // Persistent Workspace bytes required for reset(K, S, ws, cfg).
+    // Persistent Workspace bytes required for reset(K, S, ws, cfg) (Full policy default).
     [[nodiscard]] static size_t required_workspace_bytes(
         uint32_t K,
         size_t S,
         const FountainConfig& cfg = {}) noexcept;
+
+    // Persistent Workspace bytes required for reset(K, S, ws, cfg, policy).
+    // Returns 0 on invalid arguments, invalid policy, or size_t overflow.
+    [[nodiscard]] static size_t required_workspace_bytes(
+        uint32_t K,
+        size_t S,
+        const FountainConfig& cfg,
+        FountainCachePolicy policy) noexcept;
+
+    // Persistent Workspace bytes required for reset(K, S, ws, policy) with default FountainConfig.
+    [[nodiscard]] static size_t required_workspace_bytes(
+        uint32_t K,
+        size_t S,
+        FountainCachePolicy policy) noexcept;
 
     // Temporary scratch Workspace bytes required for emit_repair / emit_repair_batch.
     // Passing max_threads == 1 covers both single-threaded emit and byte-slab-parallel emit
@@ -473,6 +989,15 @@ public:
         uint32_t K,
         size_t S,
         uint32_t max_threads = 1u) noexcept;
+
+    // Policy-aware temporary scratch Workspace bytes for emit_repair / emit_repair_batch.
+    // Decoupled from Full's persistent 3x cache sum so Minimal callers on ILP32 never hit false
+    // size_t overflow. Returns 0 on invalid arguments, invalid policy, or size_t overflow.
+    [[nodiscard]] static size_t required_emit_scratch_bytes(
+        uint32_t K,
+        size_t S,
+        uint32_t max_threads,
+        FountainCachePolicy policy) noexcept;
 
     // Returns a conservative worst-case upper bound on temporary scratch Workspace bytes
     // required for emit_repair_set(..., count, ..., scratch) to execute whichever fastpath is
@@ -495,12 +1020,26 @@ public:
     // Lifecycle & Source Encoding (Streaming Online OR Bulk Multi-Core)
     // ------------------------------------------------------------------------
 
-    // Prepare encoder for a block of K source packets of S bytes each.
+    // Prepare encoder for a block of K source packets of S bytes each (Full policy default).
     // Allocates persistent quarter-plane polynomial storage from `ws` (zero heap allocations).
     [[nodiscard]] Status reset(uint32_t K,
                                size_t S,
                                Workspace& ws,
                                const FountainConfig& cfg = {}) noexcept;
+
+    // Prepare encoder with an explicit opt-in persistent cache footprint policy (Full/NoDfs/Minimal).
+    // Returns Status::InvalidArgument on invalid K, config, or policy without mutating *this or ws.
+    [[nodiscard]] Status reset(uint32_t K,
+                               size_t S,
+                               Workspace& ws,
+                               const FountainConfig& cfg,
+                               FountainCachePolicy policy) noexcept;
+
+    // Prepare encoder with default FountainConfig and an explicit FountainCachePolicy.
+    [[nodiscard]] Status reset(uint32_t K,
+                               size_t S,
+                               Workspace& ws,
+                               FountainCachePolicy policy) noexcept;
 
     // Streaming online source ingestion: unpacks source packet `idx` in [0, K) (S bytes)
     // into quarter-planes and incrementally folds completed dyadic subtrees via
@@ -621,6 +1160,12 @@ public:
     [[nodiscard]] Tier active_tier() const noexcept { return active_tier_; }
     [[nodiscard]] uint64_t emitted_repairs() const noexcept { return emitted_repairs_; }
     [[nodiscard]] const FountainConfig& config() const noexcept { return config_; }
+    [[nodiscard]] FountainCachePolicy cache_policy() const noexcept {
+        const uint32_t p = (dfs_leaf_log_ >> 8u) & 0xFFu;
+        return (p <= static_cast<uint32_t>(FountainCachePolicy::Minimal))
+                   ? static_cast<FountainCachePolicy>(p)
+                   : FountainCachePolicy::Full;
+    }
 
     // Read-only view of the finalized novel-basis polynomial quarter-planes (T rows each,
     // each row `plane_stride()` bytes with trailing padding [plane_bytes(), plane_stride()) zeroed).

@@ -668,6 +668,32 @@ No single erasure code dominates every point in the `(K/W, S, loss, horizon, lat
 | **Small-window (`W ≤ 192`) uniform-loss real-time FEC** | **`catid/CauchyCaterpillar`** | At `W = 128, S = 1,408 B`, CauchyCaterpillar delivers **`9.36 GB/s`** 10%-repair uniform decode (vs. Serval's `5.59 GB/s`) and `2.4 us` uniform-trace `emit_repair` `p99` (vs. Serval's `5.1 us`) with a minimal footprint (`W ≤ 192`). |
 | **Small/medium window (`W ≤ 1,024`), bounded bursts (`E ≤ 255`), minimal single-emit `p99`** | **`catid/siamese`** | At `W = 128..1,024` (`1,408 B`), Siamese achieves lower uniform-trace `emit_repair` `p99` jitter (`1.13–3.86 us` vs. Serval's `4.7–15.2 us`; `1.68–4.79 us` in the separate progressive test) and higher uniform-loss decode (`5.5–9.6 GB/s` at 10% repair), provided bursts never exceed `255` packets and `W ≤ 4,096`. |
 
+
+### Changes Since This Campaign (Not Re-Benchmarked)
+
+The following later additions do not alter any archived number above. Throughput was not re-measured after them.
+
+- **Smaller decoder memory (automatic).** The Regime C sparse merge now processes each worker's columns in strips of at most 256 bytes. One-thread worst-case decoder workspace:
+  - `K = 16,384`, `S = 64 KiB`: 8.05 GiB → 4.11 GiB (−48.9%).
+  - `K = 1,024`, `S = 64 KiB`: 515 MiB → 266 MiB.
+
+  The rows above that reach Regime C, such as 99% scattered loss and `horizon_sparse`, were measured before this change.
+- **Opt-in encoder cache policy.** At `K = 16,384`, `S = 64 KiB`, persistent encoder memory is:
+  - `Full` (the default): 3.01× the block size.
+  - `FountainCachePolicy::NoDfs`: 2.01× (−33.3%).
+  - `FountainCachePolicy::Minimal`: 1.004× (−66.6%).
+
+  Repair bytes are identical under all three. Every emission and diode row above uses `Full`; the other two policies are not benchmarked.
+- **Compact wire framing (additive).**
+  - Mode 1 headers shrink from 16 B to 4–16 B self-describing. At `K = 1,024`, `S = 1,408 B` with block IDs up to 65,535, that is 6–9 B for packet IDs below 65,536.
+  - Mode 1 can also use 4/6/8 B session profiles when `K` and `S` (and, for the 4 B form, the block ID) are agreed per session.
+  - Mode 2 repair headers shrink from 32 B to 8–14 B. Encoder repairs take 8 B (GF16) or 9 B (GF32) while `win_start` is below 2^32.
+  - Opt-in 6/7 B relative headers are safe only inside a transport that authenticates, for each specific datagram, a window-start interval with `0 <= max_win_start - min_win_start < 262,144`.
+  - All goodput figures above count payload bytes only, so none of them change.
+- **Repair padding.** Choosing `S` as a multiple of 4 (or even, for Mode 2 GF16) gives 0-byte repair padding. Every Serval `S` measured here, 1,408 B and 64 KiB, already satisfies this.
+- **Mode 2 GF16 frozen-window period.** A GF16 window whose start and end both stay fixed yields at most 32,768 distinct repairs. `StreamParityField::GF32` allows 8,388,608. The traces here stay far below that limit.
+- **Fuzzing.** There are four `libFuzzer` targets: header parsers, Mode 1, Mode 2 and the C API. A pre-release local campaign ran over 146 million executions under ASan, UBSan and LSan with 0 crashes; its logs are not stored in this repository. See [fuzz/README.md](fuzz/README.md).
+
 ---
 
 *All source CSVs (`results/*.csv` and `results/competitors/*.csv`), the isolated competitor harness (`bench/competitors/`), and the chart generator (`bench/scripts/plot_benchmarks.py`) are archived in this repository for full independent reproduction.*

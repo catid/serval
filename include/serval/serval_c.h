@@ -96,19 +96,31 @@ extern "C" {
 #define SERVAL_MAX_THREADS   128u
 
 /* Mode 1 constants */
-#define SERVAL_FOUNTAIN_MAX_K          16777215u
-#define SERVAL_FOUNTAIN_AUTO_THRESHOLD UINT32_C(0xFFFFFFFF)
-#define SERVAL_FOUNTAIN_INVALID_COORD  UINT64_C(4294967296)
-#define SERVAL_FOUNTAIN_HEADER_BYTES   16u
+#define SERVAL_FOUNTAIN_MAX_K                          16777215u
+#define SERVAL_FOUNTAIN_AUTO_THRESHOLD                 UINT32_C(0xFFFFFFFF)
+#define SERVAL_FOUNTAIN_INVALID_COORD                  UINT64_C(4294967296)
+#define SERVAL_FOUNTAIN_HEADER_BYTES                   16u
+#define SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES       4u
+#define SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES       16u
+#define SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES       4u
+#define SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES 6u
+#define SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES 8u
 
 /* Mode 2 constants */
-#define SERVAL_STREAM_MIN_WINDOW          16u
-#define SERVAL_STREAM_MAX_WINDOW          16384u
-#define SERVAL_STREAM_MIN_CHUNK_SIZE      16u
-#define SERVAL_STREAM_MAX_CHUNK_SIZE      256u
-#define SERVAL_STREAM_MAX_ACTIVE_REPAIRS  65536u
-#define SERVAL_STREAM_REPAIR_FLAG_GF32    0x0001u
-#define SERVAL_STREAM_REPAIR_HEADER_BYTES 32u
+#define SERVAL_STREAM_MIN_WINDOW                 16u
+#define SERVAL_STREAM_MAX_WINDOW                 16384u
+#define SERVAL_STREAM_MIN_CHUNK_SIZE             16u
+#define SERVAL_STREAM_MAX_CHUNK_SIZE             256u
+#define SERVAL_STREAM_MAX_ACTIVE_REPAIRS         65536u
+#define SERVAL_STREAM_REPAIR_FLAG_GF32           0x0001u
+#define SERVAL_STREAM_REPAIR_HEADER_BYTES        32u
+#define SERVAL_STREAM_HEADER_COMPACT_MIN_BYTES   8u
+#define SERVAL_STREAM_HEADER_COMPACT_MAX_BYTES   14u
+#define SERVAL_STREAM_FRAME_COMPACT_MIN_BYTES    5u
+#define SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES    14u
+#define SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES 6u
+#define SERVAL_STREAM_HEADER_RELATIVE_GF32_BYTES 7u
+#define SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN   UINT64_C(262144)
 
 /* ========================================================================== */
 /* Fixed-Width ABI Enum Typedefs & Named Constants                            */
@@ -160,6 +172,13 @@ enum {
     SERVAL_FOUNTAIN_REGIME_BC_HYBRID         = 6
 };
 
+typedef uint32_t serval_fountain_cache_policy_t;
+enum {
+    SERVAL_FOUNTAIN_CACHE_FULL    = 0, /* default (~3.01x block RAM): full epoch + DFS + micro cache */
+    SERVAL_FOUNTAIN_CACHE_NO_DFS  = 1, /* omits persistent DFS cache (~2.01x block RAM) */
+    SERVAL_FOUNTAIN_CACHE_MINIMAL = 2  /* polynomial + mask only (~1.004x block RAM) */
+};
+
 typedef uint32_t serval_stream_parity_field_t;
 enum {
     SERVAL_STREAM_PARITY_GF16 = 0,
@@ -170,6 +189,12 @@ typedef uint32_t serval_stream_chunk_schedule_t;
 enum {
     SERVAL_STREAM_CHUNK_FLAT256     = 0,
     SERVAL_STREAM_CHUNK_DYADIC_RAMP = 1
+};
+
+typedef uint32_t serval_stream_compact_frame_kind_t;
+enum {
+    SERVAL_STREAM_FRAME_SOURCE = 0,
+    SERVAL_STREAM_FRAME_REPAIR = 1
 };
 
 /* ========================================================================== */
@@ -293,7 +318,91 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_header_deserialize(
     size_t in_bytes,
     serval_fountain_packet_header_t* out_hdr);
 
+/*
+ * Mode 1 self-describing variable-width M1-Var (4..16 B) and session-known-(K, S)
+ * framing profiles (M1-S4 4 B, M1-B6 6 B, M1-B8 8 B).
+ *   - serval_fountain_header_validate(): returns 1 if hdr is non-NULL, non-wrapping,
+ *     and satisfies 1 <= k < 2^24, payload_bytes >= 1 (align_up(S, 4) representable
+ *     in size_t), and packet_id within the 2^32 coordinate horizon; else 0.
+ *   - serval_fountain_header_compact_size_from_tag(): returns exact M1-Var wire
+ *     length in [4, 16], or 0 if reserved k_code == 3.
+ *   - serval_fountain_header_compact_size(): returns exact M1-Var wire length in
+ *     [4, 16], or 0 if hdr is NULL, wraps, or fails validation.
+ *   - All serialize/deserialize functions check buffer bounds, address-space wrap
+ *     (SERVAL_STATUS_INVALID_SIZE), pointer disjointness across all supplied ranges
+ *     (SERVAL_STATUS_INVALID_ARGUMENT), and canonical minimal encoding; outputs
+ *     (including optional out_written / out_consumed when non-NULL) are mutated
+ *     ONLY on SERVAL_STATUS_OK.
+ */
+SERVAL_C_API int SERVAL_CALL serval_fountain_header_validate(
+    const serval_fountain_packet_header_t* hdr);
+SERVAL_C_API size_t SERVAL_CALL serval_fountain_header_compact_size_from_tag(
+    uint8_t tag);
+SERVAL_C_API size_t SERVAL_CALL serval_fountain_header_compact_size(
+    const serval_fountain_packet_header_t* hdr);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_header_serialize_compact(
+    const serval_fountain_packet_header_t* hdr,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_written);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_header_deserialize_compact(
+    const uint8_t* in_buf,
+    size_t in_bytes,
+    serval_fountain_packet_header_t* out_hdr,
+    size_t* out_consumed);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_header_serialize_session_id4(
+    const serval_fountain_packet_header_t* hdr,
+    uint8_t* out_buf,
+    size_t out_cap);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_header_deserialize_session_id4(
+    const uint8_t* in_buf,
+    size_t in_bytes,
+    uint32_t session_block_id,
+    uint32_t session_k,
+    uint32_t session_s,
+    serval_fountain_packet_header_t* out_hdr);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_header_serialize_session_blk16_id4(
+    const serval_fountain_packet_header_t* hdr,
+    uint8_t* out_buf,
+    size_t out_cap);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_header_deserialize_session_blk16_id4(
+    const uint8_t* in_buf,
+    size_t in_bytes,
+    uint32_t session_k,
+    uint32_t session_s,
+    serval_fountain_packet_header_t* out_hdr);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_header_serialize_session_blk32_id4(
+    const serval_fountain_packet_header_t* hdr,
+    uint8_t* out_buf,
+    size_t out_cap);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_header_deserialize_session_blk32_id4(
+    const uint8_t* in_buf,
+    size_t in_bytes,
+    uint32_t session_k,
+    uint32_t session_s,
+    serval_fountain_packet_header_t* out_hdr);
+
 /* --- Mode 1: Fountain Encoder --- */
+
+/*
+ * Policy-aware Mode 1 encoder memory footprint sizing helpers.
+ *   - workspace_bytes_with_policy(): returns required persistent workspace bytes
+ *     for (k, packet_bytes, cfg, policy), or 0 on invalid arguments/policy/overflow.
+ *     cfg == NULL uses serval_fountain_config_default().
+ *   - emit_scratch_bytes_with_policy(): returns required temporary emit scratch
+ *     bytes for (k, packet_bytes, max_threads, policy), or 0 on invalid arguments/
+ *     policy/overflow (max_threads == 0 treats as 1; values > 128 clamp to 128).
+ */
+SERVAL_C_API size_t SERVAL_CALL serval_fountain_encoder_workspace_bytes_with_policy(
+    uint32_t k,
+    size_t packet_bytes,
+    const serval_fountain_config_t* cfg,
+    serval_fountain_cache_policy_t policy);
+SERVAL_C_API size_t SERVAL_CALL serval_fountain_encoder_emit_scratch_bytes_with_policy(
+    uint32_t k,
+    size_t packet_bytes,
+    uint32_t max_threads,
+    serval_fountain_cache_policy_t policy);
 
 /*
  * cfg == NULL uses serval_fountain_config_default().
@@ -308,13 +417,27 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_encoder_create(
     const serval_fountain_config_t* cfg,
     serval_fountain_encoder_t** out_enc);
 
+/*
+ * Create a Mode 1 encoder with an explicit opt-in persistent cache policy
+ * (SERVAL_FOUNTAIN_CACHE_FULL / NO_DFS / MINIMAL), allocating only that policy's
+ * internal workspace & scratch footprint. Same NULL/wrap/overlap contract as
+ * serval_fountain_encoder_create().
+ */
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_encoder_create_with_policy(
+    uint32_t k,
+    size_t packet_bytes,
+    const serval_fountain_config_t* cfg,
+    serval_fountain_cache_policy_t policy,
+    serval_fountain_encoder_t** out_enc);
+
 /* NULL-safe no-op returning SERVAL_STATUS_OK. */
 SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_encoder_destroy(
     serval_fountain_encoder_t* enc);
 
 /*
  * Transactional reset for a new block (k, packet_bytes).
- * cfg == NULL preserves the encoder's existing config (including num_threads).
+ * cfg == NULL preserves the encoder's existing config (including num_threads);
+ * preserves the encoder's existing cache policy (FULL by default).
  * On error or OOM, leaves the encoder's prior initialized state intact.
  */
 SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_encoder_reset(
@@ -322,6 +445,20 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_encoder_reset(
     uint32_t k,
     size_t packet_bytes,
     const serval_fountain_config_t* cfg);
+
+/*
+ * Transactional reset for a new block (k, packet_bytes) with an explicit opt-in
+ * persistent cache policy (SERVAL_FOUNTAIN_CACHE_FULL / NO_DFS / MINIMAL).
+ * cfg == NULL preserves the encoder's existing config (including num_threads).
+ * Reallocates internal workspace/scratch to the new policy's footprint when the
+ * policy changes; on any error or OOM, leaves the encoder's prior state intact.
+ */
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_encoder_reset_with_policy(
+    serval_fountain_encoder_t* enc,
+    uint32_t k,
+    size_t packet_bytes,
+    const serval_fountain_config_t* cfg,
+    serval_fountain_cache_policy_t policy);
 
 /* Streaming source ingestion: data_bytes must equal packet_bytes. */
 SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_encoder_add_source_packet(
@@ -422,6 +559,11 @@ SERVAL_C_API serval_tier_t SERVAL_CALL serval_fountain_encoder_base_tier(const s
 SERVAL_C_API serval_tier_t SERVAL_CALL serval_fountain_encoder_active_tier(const serval_fountain_encoder_t* enc);
 SERVAL_C_API uint64_t SERVAL_CALL serval_fountain_encoder_emitted_repairs(const serval_fountain_encoder_t* enc);
 SERVAL_C_API uint32_t SERVAL_CALL serval_fountain_encoder_num_threads(const serval_fountain_encoder_t* enc);
+
+/* Query active persistent cache policy; returns SERVAL_STATUS_INVALID_ARGUMENT on NULL or INVALID_SIZE on wrap. */
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_encoder_cache_policy(
+    const serval_fountain_encoder_t* enc,
+    serval_fountain_cache_policy_t* out_policy);
 
 /* --- Mode 1: Fountain Decoder --- */
 
@@ -581,6 +723,14 @@ typedef struct serval_stream_repair_header {
     uint16_t reserved;          /* must be 0 */
 } serval_stream_repair_header_t;
 
+/* 48 bytes, zero implicit padding. Multiplexed M2-Var source (5/7/9 B) or repair (8..14 B) frame. */
+typedef struct serval_stream_compact_frame {
+    serval_stream_compact_frame_kind_t kind; /* SERVAL_STREAM_FRAME_SOURCE or SERVAL_STREAM_FRAME_REPAIR */
+    uint32_t reserved;                       /* always 0 */
+    uint64_t source_seq;                     /* valid when kind == SERVAL_STREAM_FRAME_SOURCE (else 0) */
+    serval_stream_repair_header_t repair;    /* valid when kind == SERVAL_STREAM_FRAME_REPAIR (else zeroed) */
+} serval_stream_compact_frame_t;
+
 /* 72 bytes, zero implicit padding. (Struct tag uses _s suffix to avoid C++ -Wshadow with serval_stream_decoder_stats().) */
 typedef struct serval_stream_decoder_stats_s {
     uint64_t source_received;
@@ -651,6 +801,75 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_repair_header_deserialize
     const uint8_t* in_buf,
     size_t in_bytes,
     serval_stream_repair_header_t* out_hdr);
+
+/*
+ * Mode 2 compact wire framing (M2-Var 8..14 B stateless repair header,
+ * multiplexed StreamCompactFrame 5/7/9 B source + 8..14 B repair, and opt-in
+ * transport-anchored M2-R 6/7 B relative repair header).
+ *   - Compact and relative repair encodings omit repair_seq (decoded as 0),
+ *     because StreamDecoder is seed-agnostic and never reads repair_seq.
+ *   - SECURITY WARNING for M2-R relative framing: use ONLY when the enclosing
+ *     transport/AEAD layer authenticates [min_win_start, max_win_start] for
+ *     this specific datagram with width < SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN
+ *     (262,144). For bare data diodes or unauthenticated links, ALWAYS use
+ *     M2-Var compact framing.
+ *   - All serialize/deserialize functions enforce canonical minimal width,
+ *     address-space wrap over the full supplied out_cap / in_bytes extent and
+ *     output structs (SERVAL_STATUS_INVALID_SIZE), and pointer disjointness
+ *     between the exact encoded wire prefix (need / total bytes) and all
+ *     non-NULL header / frame / count pointers (SERVAL_STATUS_INVALID_ARGUMENT,
+ *     matching serval::RepairHeader / serval::StreamCompactFrame); outputs
+ *     (including optional out_written / out_consumed when non-NULL) are mutated
+ *     ONLY on SERVAL_STATUS_OK.
+ */
+SERVAL_C_API int SERVAL_CALL serval_stream_repair_header_is_canonical_anchored(
+    const serval_stream_repair_header_t* hdr);
+SERVAL_C_API size_t SERVAL_CALL serval_stream_repair_header_compact_size(
+    const serval_stream_repair_header_t* hdr);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_repair_header_serialize_compact(
+    const serval_stream_repair_header_t* hdr,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_written);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_repair_header_deserialize_compact(
+    const uint8_t* in_buf,
+    size_t in_bytes,
+    serval_stream_repair_header_t* out_hdr,
+    size_t* out_consumed);
+SERVAL_C_API size_t SERVAL_CALL serval_stream_repair_header_relative_size(
+    const serval_stream_repair_header_t* hdr);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_repair_header_serialize_relative(
+    const serval_stream_repair_header_t* hdr,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_written);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_repair_header_deserialize_relative(
+    const uint8_t* in_buf,
+    size_t in_bytes,
+    uint64_t min_win_start,
+    uint64_t max_win_start,
+    serval_stream_repair_header_t* out_hdr,
+    size_t* out_consumed);
+SERVAL_C_API size_t SERVAL_CALL serval_stream_compact_frame_size_from_prefix(
+    const uint8_t* prefix,
+    size_t prefix_len);
+SERVAL_C_API size_t SERVAL_CALL serval_stream_compact_frame_source_size(
+    uint64_t seq);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_compact_frame_serialize_source(
+    uint64_t seq,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_written);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_compact_frame_serialize_repair(
+    const serval_stream_repair_header_t* hdr,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_written);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_compact_frame_deserialize(
+    const uint8_t* in_buf,
+    size_t in_bytes,
+    serval_stream_compact_frame_t* out_frame,
+    size_t* out_consumed);
 
 /* --- Mode 2: Stream Encoder --- */
 

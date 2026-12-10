@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <set>
 #include <thread>
 #include <vector>
@@ -54,6 +55,7 @@ void serval_c_test_pool_worker_lifecycle_counts(
     uint64_t* out_joined);
 void serval_c_test_set_dispatch_observer(serval_c_test_dispatch_observer_fn fn, void* ctx);
 size_t serval_c_test_fountain_encoder_scratch_capacity(const serval_fountain_encoder_t* enc);
+size_t serval_c_test_fountain_encoder_ws_capacity(const serval_fountain_encoder_t* enc);
 size_t serval_c_test_fountain_encoder_last_scratch_hwm(const serval_fountain_encoder_t* enc);
 uint32_t serval_c_test_fountain_encoder_pool_workers(const serval_fountain_encoder_t* enc);
 uint32_t serval_c_test_fountain_decoder_pool_workers(const serval_fountain_decoder_t* dec);
@@ -3470,6 +3472,1348 @@ void test_whitebox_pool_injection_dispatch_and_k1_scratch() {
 }
 #endif
 
+// ============================================================================
+// Test 11 (Wave-2): Mode 1 Compact (M1-Var) & Session-Known-(K,S) Wire Framing
+// ============================================================================
+void test_wave2_fountain_compact_and_session_framing() {
+    // 11a. serval_fountain_header_validate()
+    CHECK(serval_fountain_header_validate(nullptr) == 0);
+    const auto* wrap_fh = reinterpret_cast<const serval_fountain_packet_header_t*>(
+        std::numeric_limits<uintptr_t>::max() - 3u);
+    CHECK(serval_fountain_header_validate(wrap_fh) == 0);
+    CHECK(serval_fountain_header_compact_size(nullptr) == 0u);
+    CHECK(serval_fountain_header_compact_size(wrap_fh) == 0u);
+
+    const serval_fountain_packet_header_t invalid_fhs[] = {
+        {0u, 0u, 0u, 16u},                                // k == 0
+        {0u, 0u, SERVAL_FOUNTAIN_MAX_K + 1u, 16u},        // k > MAX_K
+        {0u, 0u, 4u, 0u},                                 // payload_bytes == 0
+        {0u, 0xFFFFFFFFu, 3u, 16u},                       // pid out of 2^32 coord horizon for K=3 (T=4)
+    };
+    for (const auto& bad : invalid_fhs) {
+        CHECK(serval_fountain_header_validate(&bad) == 0);
+        CHECK(serval_fountain_header_compact_size(&bad) == 0u);
+    }
+    const serval_fountain_packet_header_t valid_edge_fhs[] = {
+        {0u, 0u, 1u, 1u},
+        {UINT32_MAX, 0xFFFFFFFEu, 3u, 1u},
+        {0u, 0xFFFFFFFFu, 4u, 1408u},
+        {1u, 0u, SERVAL_FOUNTAIN_MAX_K, 0xFFFFFFFCu},
+    };
+    for (const auto& ok : valid_edge_fhs) {
+        CHECK(serval_fountain_header_validate(&ok) == 1);
+        const size_t sz = serval_fountain_header_compact_size(&ok);
+        CHECK(sz >= SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES &&
+              sz <= SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES);
+    }
+
+    // 11b. Exhaustive 256-entry tag-length check
+    for (uint32_t t = 0u; t < 256u; ++t) {
+        const uint8_t tag = static_cast<uint8_t>(t);
+        const uint32_t blk_c = tag & 0x03u;
+        const uint32_t pid_c = (tag >> 2u) & 0x03u;
+        const uint32_t k_c = (tag >> 4u) & 0x03u;
+        const uint32_t s_c = (tag >> 6u) & 0x03u;
+        const size_t got = serval_fountain_header_compact_size_from_tag(tag);
+        if (k_c == 3u) {
+            CHECK(got == 0u);
+        } else {
+            const size_t blk_b = (blk_c == 3u) ? 4u : static_cast<size_t>(blk_c);
+            const size_t exp = 1u + blk_b + (pid_c + 1u) + (k_c + 1u) + (s_c + 1u);
+            CHECK(got == exp);
+            CHECK(got >= SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES &&
+                  got <= SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES);
+        }
+    }
+
+    // 11c. Compact serialize/deserialize across ALL width classes (4B..16B)
+    const uint32_t blk_vals[] = {0u, 1u, 255u, 256u, 65535u, 65536u, UINT32_MAX};
+    const uint32_t pid_vals[] = {0u, 255u, 256u, 65535u, 65536u, 0xFFFFFFu, 0x1000000u, 0xFFFFFFFFu};
+    const uint32_t k_vals[] = {4u, 256u, 257u, 65536u, 65537u, SERVAL_FOUNTAIN_MAX_K};
+    const uint32_t s_vals[] = {1u, 256u, 257u, 65536u, 65537u, 0x1000000u, 0x1000001u};
+    for (uint32_t blk : blk_vals) {
+        for (uint32_t pid : pid_vals) {
+            for (uint32_t k : k_vals) {
+                for (uint32_t s : s_vals) {
+                    const serval_fountain_packet_header_t h{blk, pid, k, s};
+                    const size_t need = serval_fountain_header_compact_size(&h);
+                    if (serval_fountain_is_valid_packet_id(k, pid) == 0) {
+                        CHECK(need == 0u);
+                        continue;
+                    }
+                    REQUIRE(need >= 4u && need <= 16u);
+                    uint8_t buf[20];
+                    std::memset(buf, 0xCC, sizeof(buf));
+                    size_t written = 999u;
+                    CHECK(serval_fountain_header_serialize_compact(&h, buf, sizeof(buf), &written) ==
+                          SERVAL_STATUS_OK);
+                    CHECK(written == need);
+                    CHECK(serval_fountain_header_compact_size_from_tag(buf[0]) == need);
+                    // Trailing guard bytes must remain untouched!
+                    for (size_t z = need; z < sizeof(buf); ++z) {
+                        CHECK(buf[z] == 0xCCu);
+                    }
+                    serval_fountain_packet_header_t rt{};
+                    size_t consumed = 999u;
+                    CHECK(serval_fountain_header_deserialize_compact(buf, sizeof(buf), &rt, &consumed) ==
+                          SERVAL_STATUS_OK);
+                    CHECK(consumed == need);
+                    CHECK(rt.block_id == h.block_id && rt.packet_id == h.packet_id &&
+                          rt.k == h.k && rt.payload_bytes == h.payload_bytes);
+                }
+            }
+        }
+    }
+    // Verify exact 4B minimum and 16B maximum + optional out_written/out_consumed == NULL
+    {
+        const serval_fountain_packet_header_t h_min{0u, 0u, 1u, 1u};
+        const serval_fountain_packet_header_t h_max{
+            UINT32_MAX, 0xFFFFFFFEu, SERVAL_FOUNTAIN_MAX_K, 0x1000001u};
+        CHECK(serval_fountain_header_compact_size(&h_min) == SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES);
+        CHECK(serval_fountain_header_compact_size(&h_max) == SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES);
+        uint8_t buf[16]{};
+        CHECK(serval_fountain_header_serialize_compact(&h_min, buf, 4u, nullptr) == SERVAL_STATUS_OK);
+        serval_fountain_packet_header_t rt{};
+        CHECK(serval_fountain_header_deserialize_compact(buf, 4u, &rt, nullptr) == SERVAL_STATUS_OK);
+        CHECK(rt.block_id == 0u && rt.packet_id == 0u && rt.k == 1u && rt.payload_bytes == 1u);
+        CHECK(serval_fountain_header_serialize_compact(&h_max, buf, 16u, nullptr) == SERVAL_STATUS_OK);
+        CHECK(serval_fountain_header_deserialize_compact(buf, 16u, &rt, nullptr) == SERVAL_STATUS_OK);
+        CHECK(rt.block_id == h_max.block_id && rt.packet_id == h_max.packet_id &&
+              rt.k == h_max.k && rt.payload_bytes == h_max.payload_bytes);
+    }
+
+    // 11d. Error rejection, non-canonical overlong rejection, wrap > overlap precedence & untouched outputs
+    {
+        const serval_fountain_packet_header_t h{7u, 123u, 10u, 17u};  // need == 5
+        uint8_t buf[16];
+        std::memset(buf, 0xA5, sizeof(buf));
+        size_t w_sent = 0xDEADu;
+        CHECK(serval_fountain_header_serialize_compact(nullptr, buf, sizeof(buf), &w_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_serialize_compact(&h, nullptr, sizeof(buf), &w_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_serialize_compact(&h, buf, 3u, &w_sent) == SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_fountain_header_serialize_compact(&h, buf, 4u, &w_sent) == SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_fountain_header_serialize_compact(&invalid_fhs[0], buf, sizeof(buf), &w_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(w_sent == 0xDEADu);
+        for (uint8_t b : buf) CHECK(b == 0xA5u);
+
+        // Non-canonical encodings + reserved k_code == 3 MUST be rejected without mutating out_hdr/out_consumed
+        const std::vector<std::vector<uint8_t>> bad_compact_wires = {
+            {0x30u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u},                   // reserved k_code == 3
+            {0x01u, 0x00u, 0x01u, 0x09u, 0x10u},                          // blk_code=1 with blk=0
+            {0x02u, 0xFFu, 0x00u, 0x01u, 0x09u, 0x10u},                   // blk_code=2 with blk=255
+            {0x03u, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x01u, 0x09u, 0x10u},     // blk_code=3 with blk=65535
+            {0x04u, 0xFFu, 0x00u, 0x09u, 0x10u},                          // pid_code=1 with pid=255
+            {0x10u, 0x01u, 0xFFu, 0x00u, 0x10u},                          // k_code=1 with k_m1=255
+            {0x40u, 0x01u, 0x09u, 0xFFu, 0x00u},                          // s_code=1 with s_m1=255
+            {0x0Cu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x02u, 0x0Fu},            // K=3, pid=0xFFFFFFFF invalid
+        };
+        for (const auto& wire : bad_compact_wires) {
+            serval_fountain_packet_header_t dst = h;
+            size_t c_sent = 0xBEEFu;
+            CHECK(serval_fountain_header_deserialize_compact(wire.data(), wire.size(), &dst, &c_sent) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(&dst, &h, sizeof(h)) == 0);
+            CHECK(c_sent == 0xBEEFu);
+        }
+        // Short buffer rejection
+        uint8_t ok_wire[8]{};
+        size_t ok_w = 0u;
+        REQUIRE(serval_fountain_header_serialize_compact(&h, ok_wire, sizeof(ok_wire), &ok_w) ==
+                SERVAL_STATUS_OK);
+        REQUIRE(ok_w == 5u);
+        {
+            const serval_fountain_packet_header_t dst_sent{
+                0x11111111u, 0x22222222u, 0x00333333u, 0x44444444u};
+            serval_fountain_packet_header_t dst = dst_sent;
+            size_t c_sent = 0xCAFEu;
+            CHECK(serval_fountain_header_deserialize_compact(nullptr, 5u, &dst, &c_sent) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_header_deserialize_compact(ok_wire, 5u, nullptr, &c_sent) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_header_deserialize_compact(ok_wire, 3u, &dst, &c_sent) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(std::memcmp(&dst, &dst_sent, sizeof(dst_sent)) == 0);
+            CHECK(c_sent == 0xCAFEu);
+            CHECK(serval_fountain_header_deserialize_compact(ok_wire, 4u, &dst, &c_sent) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(std::memcmp(&dst, &dst_sent, sizeof(dst_sent)) == 0);
+            CHECK(c_sent == 0xCAFEu);
+        }
+
+        // Strict C++20 byte-array arena for isolated 3-way overlap, trailing-span & wrap > overlap checks
+        alignas(16) uint8_t arena[96];
+        std::memset(arena, 0x77, sizeof(arena));
+        auto* wrap_u8 = reinterpret_cast<uint8_t*>(std::numeric_limits<uintptr_t>::max() - 2u);
+        auto* wrap_sz = reinterpret_cast<size_t*>(std::numeric_limits<uintptr_t>::max() - 2u);
+
+        // Serialize: wrap beats overlap (INVALID_SIZE), plus 3 isolated pairs including trailing out_cap > need
+        {
+            auto* h_ptr = new (arena + 0u) serval_fountain_packet_header_t(h);
+            auto* c_ptr = new (arena + 32u) size_t(0x1234u);
+            uint8_t arena_snap[sizeof(arena)];
+            std::memcpy(arena_snap, arena, sizeof(arena_snap));
+
+            // Wrap beats overlap (INVALID_SIZE)
+            CHECK(serval_fountain_header_serialize_compact(h_ptr, wrap_u8, 8u, c_ptr) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_header_serialize_compact(h_ptr, arena + 0u, 16u, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_header_serialize_compact(wrap_fh, arena + 32u, 16u, c_ptr) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            // Pair 1 (isolated hdr vs out_buf, trailing cap [12..28) overlaps [0..16) only)
+            CHECK(serval_fountain_header_serialize_compact(h_ptr, arena + 12u, 16u, nullptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            // Pair 2 (isolated out_buf vs out_written: written [20..25) disjoint from [32..40),
+            //         but full out_cap [20..36) overlaps out_written -> proves Mode 1 full-span check!)
+            CHECK(serval_fountain_header_serialize_compact(h_ptr, arena + 20u, 16u, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            // Pair 3 (isolated hdr vs out_written: out_buf at [64..80) is disjoint)
+            auto* c_alias_h = reinterpret_cast<size_t*>(arena + 0u);
+            CHECK(serval_fountain_header_serialize_compact(h_ptr, arena + 64u, 16u, c_alias_h) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(arena, arena_snap, sizeof(arena_snap)) == 0);
+        }
+
+        // Deserialize: wrap beats overlap + 3 isolated pairs including trailing in_bytes > need
+        {
+            std::memset(arena, 0x77, sizeof(arena));
+            auto* h_ptr = new (arena + 0u) serval_fountain_packet_header_t(h);
+            auto* c_ptr = new (arena + 48u) size_t(0x5678u);
+            std::memcpy(arena + 64u, ok_wire, 5u);
+            uint8_t arena_snap[sizeof(arena)];
+            std::memcpy(arena_snap, arena, sizeof(arena_snap));
+
+            CHECK(serval_fountain_header_deserialize_compact(wrap_u8, 8u, h_ptr, c_ptr) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_header_deserialize_compact(arena + 64u, 8u, h_ptr, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_header_deserialize_compact(
+                      arena + 64u, 8u, reinterpret_cast<serval_fountain_packet_header_t*>(wrap_u8), c_ptr) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            // Pair 3 (isolated out_hdr vs out_consumed, in_buf at [64..69) disjoint)
+            CHECK(serval_fountain_header_deserialize_compact(
+                      arena + 64u, 5u, h_ptr, reinterpret_cast<size_t*>(arena + 0u)) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(arena, arena_snap, sizeof(arena_snap)) == 0);
+
+            // Pair 1 (isolated in_buf vs out_hdr: valid 5B wire at [12..17) overlaps [0..16), c_ptr at [48..56) disjoint)
+            std::memcpy(arena + 12u, ok_wire, 5u);
+            std::memcpy(arena_snap, arena, sizeof(arena_snap));
+            // Simultaneous overlap (in_buf vs out_hdr) + wrap (out_consumed) -> wrap MUST beat overlap!
+            REQUIRE(serval_fountain_header_deserialize_compact(arena + 12u, 5u, h_ptr, wrap_sz) ==
+                    SERVAL_STATUS_INVALID_SIZE);
+            CHECK(std::memcmp(arena, arena_snap, sizeof(arena_snap)) == 0);
+            CHECK(serval_fountain_header_deserialize_compact(arena + 12u, 5u, h_ptr, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(arena, arena_snap, sizeof(arena_snap)) == 0);
+
+            // Pair 2 (isolated in_buf vs out_consumed via trailing span: valid 5B wire at [36..41)
+            //         is disjoint from [48..56), but in_bytes=16 [36..52) overlaps c_ptr -> Mode 1 full-span!)
+            std::memcpy(arena + 36u, ok_wire, 5u);
+            std::memcpy(arena_snap, arena, sizeof(arena_snap));
+            CHECK(serval_fountain_header_deserialize_compact(arena + 36u, 16u, h_ptr, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(arena, arena_snap, sizeof(arena_snap)) == 0);
+        }
+
+        // Indeterminate omitted `block_id` MUST NOT be read by validate() or serialize_session_id4()
+        serval_fountain_packet_header_t uninit_blk;
+        uninit_blk.packet_id = 123u;
+        uninit_blk.k = 10u;
+        uninit_blk.payload_bytes = 17u;
+        CHECK(serval_fountain_header_validate(&uninit_blk) == 1);
+        uint8_t id4_tmp[4]{};
+        CHECK(serval_fountain_header_serialize_session_id4(&uninit_blk, id4_tmp, sizeof(id4_tmp)) ==
+              SERVAL_STATUS_OK);
+        CHECK(id4_tmp[0] == 123u && id4_tmp[1] == 0u && id4_tmp[2] == 0u && id4_tmp[3] == 0u);
+    }
+
+    // 11e. Session-known-(K, S) framing: id4 (4B), blk16_id4 (6B), blk32_id4 (8B)
+    {
+        const serval_fountain_packet_header_t h16{0xFFFFu, 0x11223344u, 256u, 1408u};
+        const serval_fountain_packet_header_t h32{0x00010000u, 0x11223344u, 256u, 1408u};
+        uint8_t wire[16];
+        serval_fountain_packet_header_t rt{0xAAAAAAAAu, 0xBBBBBBBBu, 7u, 13u};
+        serval_fountain_packet_header_t snap_rt = rt;
+
+        // id4 (4B) + untouched output checks on short buffers
+        std::memset(wire, 0xEE, sizeof(wire));
+        CHECK(serval_fountain_header_serialize_session_id4(&h32, wire, 3u) == SERVAL_STATUS_INVALID_SIZE);
+        for (uint8_t b : wire) CHECK(b == 0xEEu);
+        CHECK(serval_fountain_header_serialize_session_id4(&h32, wire, 4u) == SERVAL_STATUS_OK);
+        CHECK(wire[0] == 0x44u && wire[1] == 0x33u && wire[2] == 0x22u && wire[3] == 0x11u);
+        CHECK(wire[4] == 0xEEu);
+        CHECK(serval_fountain_header_deserialize_session_id4(wire, 3u, 99u, 256u, 1408u, &rt) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(std::memcmp(&rt, &snap_rt, sizeof(rt)) == 0);
+        CHECK(serval_fountain_header_deserialize_session_id4(wire, 4u, 99u, 256u, 1408u, &rt) ==
+              SERVAL_STATUS_OK);
+        CHECK(rt.block_id == 99u && rt.packet_id == 0x11223344u &&
+              rt.k == 256u && rt.payload_bytes == 1408u);
+        // Invalid session_k / session_s / out-of-domain pid -> untouched out_hdr
+        snap_rt = rt;
+        CHECK(serval_fountain_header_deserialize_session_id4(wire, 4u, 99u, 0u, 1408u, &rt) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_deserialize_session_id4(wire, 4u, 99u, 256u, 0u, &rt) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        const uint8_t ff_wire[4] = {0xFFu, 0xFFu, 0xFFu, 0xFFu};
+        CHECK(serval_fountain_header_deserialize_session_id4(ff_wire, 4u, 99u, 3u, 1408u, &rt) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(std::memcmp(&rt, &snap_rt, sizeof(rt)) == 0);
+
+        // blk16_id4 (6B): block_id == 65535 OK, block_id == 65536 rejected + short-buffer untouched!
+        std::memset(wire, 0xDD, sizeof(wire));
+        CHECK(serval_fountain_header_serialize_session_blk16_id4(&h32, wire, 6u) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_serialize_session_blk16_id4(&h16, wire, 5u) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        for (uint8_t b : wire) CHECK(b == 0xDDu);
+        CHECK(serval_fountain_header_serialize_session_blk16_id4(&h16, wire, 6u) == SERVAL_STATUS_OK);
+        CHECK(wire[0] == 0xFFu && wire[1] == 0xFFu &&
+              wire[2] == 0x44u && wire[3] == 0x33u && wire[4] == 0x22u && wire[5] == 0x11u);
+        CHECK(wire[6] == 0xDDu);
+        snap_rt = rt;
+        CHECK(serval_fountain_header_deserialize_session_blk16_id4(wire, 5u, 256u, 1408u, &rt) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(std::memcmp(&rt, &snap_rt, sizeof(rt)) == 0);
+        CHECK(serval_fountain_header_deserialize_session_blk16_id4(wire, 6u, 256u, 1408u, &rt) ==
+              SERVAL_STATUS_OK);
+        CHECK(rt.block_id == 0xFFFFu && rt.packet_id == 0x11223344u &&
+              rt.k == 256u && rt.payload_bytes == 1408u);
+
+        // blk32_id4 (8B) + short-buffer untouched
+        std::memset(wire, 0xBB, sizeof(wire));
+        CHECK(serval_fountain_header_serialize_session_blk32_id4(&h32, wire, 7u) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        for (uint8_t b : wire) CHECK(b == 0xBBu);
+        CHECK(serval_fountain_header_serialize_session_blk32_id4(&h32, wire, 8u) == SERVAL_STATUS_OK);
+        CHECK(wire[0] == 0x00u && wire[1] == 0x00u && wire[2] == 0x01u && wire[3] == 0x00u &&
+              wire[4] == 0x44u && wire[5] == 0x33u && wire[6] == 0x22u && wire[7] == 0x11u);
+        CHECK(wire[8] == 0xBBu);
+        snap_rt = rt;
+        CHECK(serval_fountain_header_deserialize_session_blk32_id4(wire, 7u, 256u, 1408u, &rt) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(std::memcmp(&rt, &snap_rt, sizeof(rt)) == 0);
+        CHECK(serval_fountain_header_deserialize_session_blk32_id4(wire, 8u, 256u, 1408u, &rt) ==
+              SERVAL_STATUS_OK);
+        CHECK(rt.block_id == 0x00010000u && rt.packet_id == 0x11223344u &&
+              rt.k == 256u && rt.payload_bytes == 1408u);
+
+        // NULL, wrap & overlap checks across all 6 session functions
+        auto* wrap_u8 = reinterpret_cast<uint8_t*>(std::numeric_limits<uintptr_t>::max() - 2u);
+        serval_fountain_packet_header_t alias_fh = h16;
+        uint8_t* alias_bytes = reinterpret_cast<uint8_t*>(&alias_fh);
+        CHECK(serval_fountain_header_serialize_session_id4(nullptr, wire, 4u) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_serialize_session_id4(&h16, nullptr, 4u) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_serialize_session_id4(&alias_fh, alias_bytes, 4u) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_serialize_session_id4(&h16, wrap_u8, 4u) == SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_fountain_header_deserialize_session_id4(alias_bytes, 4u, 0u, 256u, 1408u, &alias_fh) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_deserialize_session_id4(wrap_u8, 4u, 0u, 256u, 1408u, &alias_fh) ==
+              SERVAL_STATUS_INVALID_SIZE);
+
+        CHECK(serval_fountain_header_serialize_session_blk16_id4(&alias_fh, alias_bytes, 6u) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_serialize_session_blk16_id4(&h16, wrap_u8, 6u) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_fountain_header_deserialize_session_blk16_id4(alias_bytes, 6u, 256u, 1408u, &alias_fh) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_deserialize_session_blk16_id4(wrap_u8, 6u, 256u, 1408u, &alias_fh) ==
+              SERVAL_STATUS_INVALID_SIZE);
+
+        CHECK(serval_fountain_header_serialize_session_blk32_id4(&alias_fh, alias_bytes, 8u) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_serialize_session_blk32_id4(&h32, wrap_u8, 8u) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_fountain_header_deserialize_session_blk32_id4(alias_bytes, 8u, 256u, 1408u, &alias_fh) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_header_deserialize_session_blk32_id4(wrap_u8, 8u, 256u, 1408u, &alias_fh) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(std::memcmp(&alias_fh, &h16, sizeof(h16)) == 0);
+    }
+}
+
+// ============================================================================
+// Test 12 (Wave-2): Mode 1 FountainEncoder Opt-In Cache Policies
+// ============================================================================
+void test_wave2_fountain_cache_policy() {
+    // 12a. Sizing helpers: monotonic footprint + invalid argument/policy/wrap rejection
+    for (uint32_t k : {256u, 1024u, 4096u}) {
+        const size_t s = 1408u;
+        const size_t ws_full = serval_fountain_encoder_workspace_bytes_with_policy(
+            k, s, nullptr, SERVAL_FOUNTAIN_CACHE_FULL);
+        const size_t ws_nodfs = serval_fountain_encoder_workspace_bytes_with_policy(
+            k, s, nullptr, SERVAL_FOUNTAIN_CACHE_NO_DFS);
+        const size_t ws_min = serval_fountain_encoder_workspace_bytes_with_policy(
+            k, s, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL);
+        CHECK(ws_min > 0u);
+        CHECK(ws_min < ws_nodfs && ws_nodfs < ws_full);
+        CHECK(ws_min * 2u < ws_full);  // >50% workspace RAM reduction (~3.0x -> ~1.004x)
+
+        const size_t sc0 = serval_fountain_encoder_emit_scratch_bytes_with_policy(
+            k, s, 0u, SERVAL_FOUNTAIN_CACHE_MINIMAL);
+        const size_t sc1 = serval_fountain_encoder_emit_scratch_bytes_with_policy(
+            k, s, 1u, SERVAL_FOUNTAIN_CACHE_MINIMAL);
+        const size_t sc4 = serval_fountain_encoder_emit_scratch_bytes_with_policy(
+            k, s, 4u, SERVAL_FOUNTAIN_CACHE_MINIMAL);
+        const size_t sc128 = serval_fountain_encoder_emit_scratch_bytes_with_policy(
+            k, s, 128u, SERVAL_FOUNTAIN_CACHE_MINIMAL);
+        const size_t sc256 = serval_fountain_encoder_emit_scratch_bytes_with_policy(
+            k, s, 256u, SERVAL_FOUNTAIN_CACHE_MINIMAL);
+        const size_t sc_full = serval_fountain_encoder_emit_scratch_bytes_with_policy(
+            k, s, 1u, SERVAL_FOUNTAIN_CACHE_FULL);
+        CHECK(sc0 > 0u && sc0 == sc1);
+        CHECK(sc4 >= sc1);
+        CHECK(sc128 >= sc4 && sc256 == sc128);
+        CHECK(sc1 <= sc_full);
+    }
+
+    // Invalid policy, k, S, cfg->num_threads, wrapping cfg
+    const auto* wrap_cfg = reinterpret_cast<const serval_fountain_config_t*>(
+        std::numeric_limits<uintptr_t>::max() - 3u);
+    serval_fountain_config_t bad_cfg{};
+    serval_fountain_config_default(&bad_cfg);
+    bad_cfg.num_threads = SERVAL_MAX_THREADS + 1u;
+    CHECK(serval_fountain_encoder_workspace_bytes_with_policy(64u, 64u, nullptr, 3u) == 0u);
+    CHECK(serval_fountain_encoder_workspace_bytes_with_policy(64u, 64u, nullptr, 256u) == 0u);
+    CHECK(serval_fountain_encoder_workspace_bytes_with_policy(64u, 64u, nullptr, 0xFFFFFFFFu) == 0u);
+    CHECK(serval_fountain_encoder_workspace_bytes_with_policy(0u, 64u, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL) == 0u);
+    CHECK(serval_fountain_encoder_workspace_bytes_with_policy(
+              SERVAL_FOUNTAIN_MAX_K + 1u, 64u, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL) == 0u);
+    CHECK(serval_fountain_encoder_workspace_bytes_with_policy(64u, 0u, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL) == 0u);
+    CHECK(serval_fountain_encoder_workspace_bytes_with_policy(
+              64u, std::numeric_limits<size_t>::max(), nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL) == 0u);
+    CHECK(serval_fountain_encoder_workspace_bytes_with_policy(64u, 64u, &bad_cfg, SERVAL_FOUNTAIN_CACHE_MINIMAL) == 0u);
+    CHECK(serval_fountain_encoder_workspace_bytes_with_policy(64u, 64u, wrap_cfg, SERVAL_FOUNTAIN_CACHE_MINIMAL) == 0u);
+    CHECK(serval_fountain_encoder_emit_scratch_bytes_with_policy(64u, 64u, 1u, 3u) == 0u);
+    CHECK(serval_fountain_encoder_emit_scratch_bytes_with_policy(64u, 64u, 1u, 256u) == 0u);
+    CHECK(serval_fountain_encoder_emit_scratch_bytes_with_policy(0u, 64u, 1u, SERVAL_FOUNTAIN_CACHE_MINIMAL) == 0u);
+    CHECK(serval_fountain_encoder_emit_scratch_bytes_with_policy(64u, 0u, 1u, SERVAL_FOUNTAIN_CACHE_MINIMAL) == 0u);
+
+    // 12b. Preflight NULL, wrap, overlap, bogus policy on create_with_policy & cache_policy
+    {
+        ScopedFountainEncoderSentinelOut sent;
+        CHECK(serval_fountain_encoder_create_with_policy(
+                  16u, 64u, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL, nullptr) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        auto** wrap_out = reinterpret_cast<serval_fountain_encoder_t**>(
+            std::numeric_limits<uintptr_t>::max() - 2u);
+        CHECK(serval_fountain_encoder_create_with_policy(
+                  16u, 64u, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL, wrap_out) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        // Overlap between out_enc and cfg MUST leave out_enc untouched!
+        union CreatePolicyAlias {
+            serval_fountain_config_t cfg;
+            serval_fountain_encoder_t* enc;
+        } cpa{};
+        serval_fountain_config_default(&cpa.cfg);
+        const serval_fountain_config_t cpa_snap = cpa.cfg;
+        CHECK(serval_fountain_encoder_create_with_policy(
+                  16u, 64u, &cpa.cfg, SERVAL_FOUNTAIN_CACHE_MINIMAL, &cpa.enc) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(std::memcmp(&cpa.cfg, &cpa_snap, sizeof(cpa_snap)) == 0);
+        // Bogus policy clears *out_enc to NULL
+        CHECK(serval_fountain_encoder_create_with_policy(16u, 64u, nullptr, 3u, sent.arm()) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(sent.is_null());
+        CHECK(serval_fountain_encoder_create_with_policy(16u, 64u, nullptr, 256u, sent.arm()) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(sent.is_null());
+
+        serval_fountain_cache_policy_t pol = 77u;
+        CHECK(serval_fountain_encoder_cache_policy(nullptr, &pol) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(pol == 77u);
+    }
+
+    // 12c. Bit-exact cross-policy parity (Full == NoDfs == Minimal) across Tier 1/2/3 & 1T/4T + decode roundtrip
+    struct Case {
+        uint32_t k;
+        size_t s;
+        uint32_t threads;
+    };
+    const Case cases[] = {
+        {64u, 37u, 1u},
+        {256u, 1408u, 1u},
+        {256u, 1408u, 4u},
+    };
+    const serval_fountain_cache_policy_t policies[3] = {
+        SERVAL_FOUNTAIN_CACHE_FULL,
+        SERVAL_FOUNTAIN_CACHE_NO_DFS,
+        SERVAL_FOUNTAIN_CACHE_MINIMAL,
+    };
+    for (const Case& tc : cases) {
+        const size_t max_w = serval_fountain_max_repair_wire_bytes(tc.s);
+        std::vector<uint8_t> src(static_cast<size_t>(tc.k) * tc.s);
+        fill_pattern(src.data(), src.size(), static_cast<uint64_t>(tc.k) * 97u + tc.s + tc.threads);
+
+        serval_fountain_config_t cfg{};
+        serval_fountain_config_default(&cfg);
+        cfg.num_threads = tc.threads;
+
+        const uint32_t ridxs[] = {0u, 1u, 15u, 250u, 255u, 65536u, 65537u, 100000u};
+        const uint32_t n_r = static_cast<uint32_t>(sizeof(ridxs) / sizeof(ridxs[0]));
+
+        std::vector<uint8_t> ref_single(n_r * max_w, 0u);
+        std::vector<uint8_t> ref_batch(16u * max_w, 0u);
+        std::vector<uint8_t> ref_set(n_r * max_w, 0u);
+
+        for (size_t pi = 0u; pi < 3u; ++pi) {
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create_with_policy(
+                        tc.k, tc.s, &cfg, policies[pi], enc.out()) == SERVAL_STATUS_OK);
+            serval_fountain_cache_policy_t got_pol = 99u;
+            CHECK(serval_fountain_encoder_cache_policy(enc.get(), &got_pol) == SERVAL_STATUS_OK);
+            CHECK(got_pol == policies[pi]);
+            CHECK(serval_fountain_encoder_cache_policy(enc.get(), nullptr) == SERVAL_STATUS_INVALID_ARGUMENT);
+            auto* wrap_pol = reinterpret_cast<serval_fountain_cache_policy_t*>(
+                std::numeric_limits<uintptr_t>::max() - 1u);
+            CHECK(serval_fountain_encoder_cache_policy(enc.get(), wrap_pol) == SERVAL_STATUS_INVALID_SIZE);
+
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            // Single emit across Tier 1/2/3
+            std::vector<uint8_t> cur_single(n_r * max_w, 0u);
+            std::vector<size_t> single_lens(n_r, 0u);
+            for (uint32_t j = 0u; j < n_r; ++j) {
+                REQUIRE(serval_fountain_encoder_emit_repair(
+                            enc.get(), ridxs[j], cur_single.data() + j * max_w, max_w, &single_lens[j]) ==
+                        SERVAL_STATUS_OK);
+                CHECK(single_lens[j] ==
+                      serval_fountain_repair_wire_bytes_for_index(tc.s, tc.k, ridxs[j]));
+            }
+            // Batch emit (contiguous + pointer-array)
+            std::vector<uint8_t> cur_batch(16u * max_w, 0u);
+            std::vector<size_t> batch_lens(16u, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        enc.get(), 0u, 16u, cur_batch.data(), cur_batch.size(), max_w, batch_lens.data()) ==
+                    SERVAL_STATUS_OK);
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                CHECK(batch_lens[j] ==
+                      serval_fountain_repair_wire_bytes_for_index(tc.s, tc.k, j));
+            }
+            std::vector<uint8_t> cur_batch_ptr(16u * max_w, 0u);
+            std::vector<uint8_t*> batch_ptrs(16u);
+            std::vector<size_t> batch_caps(16u, max_w);
+            std::vector<size_t> batch_ptr_lens(16u, 0u);
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                batch_ptrs[j] = cur_batch_ptr.data() + static_cast<size_t>(j) * max_w;
+            }
+            REQUIRE(serval_fountain_encoder_emit_repair_batch(
+                        enc.get(), 0u, 16u, batch_ptrs.data(), batch_caps.data(), batch_ptr_lens.data()) ==
+                    SERVAL_STATUS_OK);
+            CHECK(batch_ptr_lens == batch_lens);
+            CHECK(std::memcmp(cur_batch_ptr.data(), cur_batch.data(), cur_batch.size()) == 0);
+
+            // Set emit (contiguous + pointer-array)
+            std::vector<uint8_t> cur_set(n_r * max_w, 0u);
+            std::vector<size_t> set_lens(n_r, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous(
+                        enc.get(), ridxs, n_r, cur_set.data(), cur_set.size(), max_w, set_lens.data()) ==
+                    SERVAL_STATUS_OK);
+            for (uint32_t j = 0u; j < n_r; ++j) {
+                CHECK(set_lens[j] ==
+                      serval_fountain_repair_wire_bytes_for_index(tc.s, tc.k, ridxs[j]));
+            }
+            std::vector<uint8_t> cur_set_ptr(n_r * max_w, 0u);
+            std::vector<uint8_t*> set_ptrs(n_r);
+            std::vector<size_t> set_caps(n_r, max_w);
+            std::vector<size_t> set_ptr_lens(n_r, 0u);
+            for (uint32_t j = 0u; j < n_r; ++j) {
+                set_ptrs[j] = cur_set_ptr.data() + static_cast<size_t>(j) * max_w;
+            }
+            REQUIRE(serval_fountain_encoder_emit_repair_set(
+                        enc.get(), ridxs, n_r, set_ptrs.data(), set_caps.data(), set_ptr_lens.data()) ==
+                    SERVAL_STATUS_OK);
+            CHECK(set_ptr_lens == set_lens);
+            CHECK(std::memcmp(cur_set_ptr.data(), cur_set.data(), cur_set.size()) == 0);
+
+            if (pi == 0u) {
+                ref_single = cur_single;
+                ref_batch = cur_batch;
+                ref_set = cur_set;
+            } else {
+                CHECK(std::memcmp(cur_single.data(), ref_single.data(), cur_single.size()) == 0);
+                CHECK(std::memcmp(cur_batch.data(), ref_batch.data(), cur_batch.size()) == 0);
+                CHECK(std::memcmp(cur_set.data(), ref_set.data(), cur_set.size()) == 0);
+            }
+            CHECK(std::memcmp(cur_single.data(), cur_set.data(), cur_single.size()) == 0);
+
+            // End-to-end FountainDecoder recovery dropping first n_r source packets
+            ScopedFountainDecoder dec;
+            REQUIRE(serval_fountain_decoder_create(tc.k, tc.s, &cfg, dec.out()) == SERVAL_STATUS_OK);
+            for (uint32_t i = n_r; i < tc.k; ++i) {
+                REQUIRE(serval_fountain_decoder_add_packet(
+                            dec.get(), i, src.data() + static_cast<size_t>(i) * tc.s, tc.s) ==
+                        SERVAL_STATUS_OK);
+            }
+            for (uint32_t j = 0u; j < n_r; ++j) {
+                const uint32_t pid = serval_fountain_repair_packet_id(tc.k, ridxs[j]);
+                REQUIRE(serval_fountain_decoder_add_packet(
+                            dec.get(), pid, cur_single.data() + j * max_w, single_lens[j]) ==
+                        SERVAL_STATUS_OK);
+            }
+            std::vector<uint8_t> rec(src.size(), 0u);
+            REQUIRE(serval_fountain_decoder_decode_contiguous(dec.get(), rec.data(), rec.size(), 0u) ==
+                    SERVAL_STATUS_OK);
+            CHECK(std::memcmp(rec.data(), src.data(), src.size()) == 0);
+        }
+    }
+
+    // 12d. Policy preservation on v1 reset(), transactional reset_with_policy(), & whitebox RAM release
+    {
+        const uint32_t K = 512u;
+        const size_t S = 1408u;
+        const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+        REQUIRE(max_w == 1408u);
+        std::vector<uint8_t> src(static_cast<size_t>(K) * S);
+        fill_pattern(src.data(), src.size(), 77777u);
+
+        ScopedFountainEncoder enc;
+        REQUIRE(serval_fountain_encoder_create_with_policy(
+                    K, S, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL, enc.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(enc.get(), src.data(), src.size(), 0u) ==
+                SERVAL_STATUS_OK);
+        std::vector<uint8_t> r0_before(max_w, 0u);
+        size_t r0_len = 0u;
+        REQUIRE(serval_fountain_encoder_emit_repair(enc.get(), 0u, r0_before.data(), max_w, &r0_len) ==
+                SERVAL_STATUS_OK);
+        REQUIRE(r0_len == max_w);
+
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+        const size_t ws_min = serval_fountain_encoder_workspace_bytes_with_policy(
+            K, S, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL);
+        const size_t ws_full = serval_fountain_encoder_workspace_bytes_with_policy(
+            K, S, nullptr, SERVAL_FOUNTAIN_CACHE_FULL);
+        CHECK(serval_c_test_fountain_encoder_ws_capacity(enc.get()) == ws_min);
+        CHECK(ws_min * 2u < ws_full);
+#endif
+
+        // Failed reset_with_policy & v1 reset precedence MUST leave prior finalized encoder + policy + repairs intact!
+        CHECK(serval_fountain_encoder_reset_with_policy(nullptr, K, S, nullptr, SERVAL_FOUNTAIN_CACHE_FULL) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_encoder_reset_with_policy(enc.get(), K, S, nullptr, 3u) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_encoder_reset_with_policy(enc.get(), 0u, S, nullptr, SERVAL_FOUNTAIN_CACHE_FULL) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_encoder_reset_with_policy(enc.get(), 0u, S, wrap_cfg, SERVAL_FOUNTAIN_CACHE_FULL) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_encoder_reset(enc.get(), 0u, S, wrap_cfg) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_encoder_reset_with_policy(enc.get(), K, 0u, nullptr, SERVAL_FOUNTAIN_CACHE_FULL) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_fountain_encoder_reset_with_policy(enc.get(), K, S, &bad_cfg, SERVAL_FOUNTAIN_CACHE_FULL) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_fountain_encoder_reset_with_policy(enc.get(), K, S, wrap_cfg, SERVAL_FOUNTAIN_CACHE_FULL) ==
+              SERVAL_STATUS_INVALID_SIZE);
+
+        serval_fountain_cache_policy_t pol = 99u;
+        CHECK(serval_fountain_encoder_cache_policy(enc.get(), &pol) == SERVAL_STATUS_OK);
+        CHECK(pol == SERVAL_FOUNTAIN_CACHE_MINIMAL);
+        CHECK(serval_fountain_encoder_finalized(enc.get()) == 1);
+        std::vector<uint8_t> r0_after_fail(max_w, 0u);
+        size_t r0_len2 = 0u;
+        REQUIRE(serval_fountain_encoder_emit_repair(enc.get(), 0u, r0_after_fail.data(), max_w, &r0_len2) ==
+                SERVAL_STATUS_OK);
+        REQUIRE(r0_len2 == max_w);
+        CHECK(std::memcmp(r0_after_fail.data(), r0_before.data(), max_w) == 0);
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+        CHECK(serval_c_test_fountain_encoder_ws_capacity(enc.get()) == ws_min);
+#endif
+
+        // v1 serval_fountain_encoder_reset() MUST preserve existing MINIMAL cache policy!
+        REQUIRE(serval_fountain_encoder_reset(enc.get(), 32u, 64u, nullptr) == SERVAL_STATUS_OK);
+        CHECK(serval_fountain_encoder_cache_policy(enc.get(), &pol) == SERVAL_STATUS_OK);
+        CHECK(pol == SERVAL_FOUNTAIN_CACHE_MINIMAL);
+
+        // Direct Full <-> Minimal transitions at fixed (K, S) + pool-hook OOM rollback
+        REQUIRE(serval_fountain_encoder_reset_with_policy(
+                    enc.get(), K, S, nullptr, SERVAL_FOUNTAIN_CACHE_FULL) == SERVAL_STATUS_OK);
+        CHECK(serval_fountain_encoder_cache_policy(enc.get(), &pol) == SERVAL_STATUS_OK);
+        CHECK(pol == SERVAL_FOUNTAIN_CACHE_FULL);
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+        CHECK(serval_c_test_fountain_encoder_ws_capacity(enc.get()) == ws_full);
+#endif
+        // Direct Full -> Minimal shrink at identical (K, S) MUST release excess RAM immediately!
+        REQUIRE(serval_fountain_encoder_reset_with_policy(
+                    enc.get(), K, S, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL) == SERVAL_STATUS_OK);
+        CHECK(serval_fountain_encoder_cache_policy(enc.get(), &pol) == SERVAL_STATUS_OK);
+        CHECK(pol == SERVAL_FOUNTAIN_CACHE_MINIMAL);
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+        CHECK(serval_c_test_fountain_encoder_ws_capacity(enc.get()) == ws_min);
+#endif
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(enc.get(), src.data(), src.size(), 0u) ==
+                SERVAL_STATUS_OK);
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+        // Whitebox OOM rollback during reset_with_policy (Minimal 1T -> Full 4T with pool fail injection):
+        // prior finalized Minimal encoder, ws_capacity, and repair output MUST remain 100% intact!
+        {
+            ScopedHooksCleanup hooks_cleanup;
+            serval_fountain_config_t cfg4{};
+            serval_fountain_config_default(&cfg4);
+            cfg4.num_threads = 4u;
+            serval_c_test_set_pool_fail_injection(1, 0u);
+            CHECK(serval_fountain_encoder_reset_with_policy(
+                      enc.get(), K, S, &cfg4, SERVAL_FOUNTAIN_CACHE_FULL) == SERVAL_STATUS_OUT_OF_MEMORY);
+            serval_c_test_set_pool_fail_injection(0, 0u);
+            CHECK(serval_fountain_encoder_cache_policy(enc.get(), &pol) == SERVAL_STATUS_OK);
+            CHECK(pol == SERVAL_FOUNTAIN_CACHE_MINIMAL);
+            CHECK(serval_c_test_fountain_encoder_ws_capacity(enc.get()) == ws_min);
+            CHECK(serval_fountain_encoder_finalized(enc.get()) == 1);
+            CHECK(serval_fountain_encoder_num_threads(enc.get()) == 1u);
+            std::vector<uint8_t> r0_oom(max_w, 0u);
+            size_t r0_oom_len = 0u;
+            REQUIRE(serval_fountain_encoder_emit_repair(enc.get(), 0u, r0_oom.data(), max_w, &r0_oom_len) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(r0_oom_len == max_w);
+            CHECK(std::memcmp(r0_oom.data(), r0_before.data(), max_w) == 0);
+        }
+#endif
+        // Direct Minimal -> NoDfs -> Minimal transitions
+        REQUIRE(serval_fountain_encoder_reset_with_policy(
+                    enc.get(), K, S, nullptr, SERVAL_FOUNTAIN_CACHE_NO_DFS) == SERVAL_STATUS_OK);
+        CHECK(serval_fountain_encoder_cache_policy(enc.get(), &pol) == SERVAL_STATUS_OK);
+        CHECK(pol == SERVAL_FOUNTAIN_CACHE_NO_DFS);
+
+        REQUIRE(serval_fountain_encoder_reset_with_policy(
+                    enc.get(), K, S, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL) == SERVAL_STATUS_OK);
+        CHECK(serval_fountain_encoder_cache_policy(enc.get(), &pol) == SERVAL_STATUS_OK);
+        CHECK(pol == SERVAL_FOUNTAIN_CACHE_MINIMAL);
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+        CHECK(serval_c_test_fountain_encoder_ws_capacity(enc.get()) == ws_min);
+#endif
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(enc.get(), src.data(), src.size(), 0u) ==
+                SERVAL_STATUS_OK);
+        std::vector<uint8_t> r0_final(max_w, 0u);
+        size_t r0_len3 = 0u;
+        REQUIRE(serval_fountain_encoder_emit_repair(enc.get(), 0u, r0_final.data(), max_w, &r0_len3) ==
+                SERVAL_STATUS_OK);
+        REQUIRE(r0_len3 == max_w);
+        CHECK(std::memcmp(r0_final.data(), r0_before.data(), max_w) == 0);
+    }
+}
+
+// ============================================================================
+// Test 13 (Wave-2): Mode 2 Compact (M2-Var), Relative (M2-R) & Multiplexed Frames
+// ============================================================================
+void test_wave2_stream_compact_relative_and_multiplex_framing() {
+    const auto* wrap_rh = reinterpret_cast<const serval_stream_repair_header_t*>(
+        std::numeric_limits<uintptr_t>::max() - 3u);
+    auto* wrap_u8 = reinterpret_cast<uint8_t*>(std::numeric_limits<uintptr_t>::max() - 2u);
+    auto* wrap_sz = reinterpret_cast<size_t*>(std::numeric_limits<uintptr_t>::max() - 2u);
+
+    // 13a. is_canonical_anchored()
+    CHECK(serval_stream_repair_header_is_canonical_anchored(nullptr) == 0);
+    CHECK(serval_stream_repair_header_is_canonical_anchored(wrap_rh) == 0);
+    CHECK(serval_stream_repair_header_compact_size(nullptr) == 0u);
+    CHECK(serval_stream_repair_header_compact_size(wrap_rh) == 0u);
+    CHECK(serval_stream_repair_header_relative_size(nullptr) == 0u);
+    CHECK(serval_stream_repair_header_relative_size(wrap_rh) == 0u);
+
+    const serval_stream_repair_header_t canon_gf16{100u, 132u, 42u, 0x8003u, 0u, 0u};
+    const serval_stream_repair_header_t canon_gf32{
+        100u, 132u, 42u, 0x00801234u, SERVAL_STREAM_REPAIR_FLAG_GF32, 0u};
+    const serval_stream_repair_header_t non_anch_gf16{100u, 132u, 42u, 0x1234u, 0u, 0u};
+    const serval_stream_repair_header_t empty_gf16{100u, 100u, 42u, 0x8000u, 0u, 0u};
+    const serval_stream_repair_header_t wide_gf32{
+        0u, 16385u, 42u, 0x00800001u, SERVAL_STREAM_REPAIR_FLAG_GF32, 0u};
+    const serval_stream_repair_header_t invalid_rh{100u, 132u, 0u, 0x8000u, 0x0002u, 0u};
+    CHECK(serval_stream_repair_header_is_canonical_anchored(&canon_gf16) == 1);
+    CHECK(serval_stream_repair_header_is_canonical_anchored(&canon_gf32) == 1);
+    CHECK(serval_stream_repair_header_is_canonical_anchored(&non_anch_gf16) == 0);
+    CHECK(serval_stream_repair_header_is_canonical_anchored(&empty_gf16) == 0);
+    CHECK(serval_stream_repair_header_is_canonical_anchored(&wide_gf32) == 0);
+    CHECK(serval_stream_repair_header_is_canonical_anchored(&invalid_rh) == 0);
+
+    // 13b. M2-Var compact serialize/deserialize across ALL canonical widths (8..13B) + 0xC0 escape (13/14B)
+    struct CompactCase {
+        serval_stream_repair_header_t h;
+        size_t expected_len;
+    };
+    const CompactCase compact_cases[] = {
+        {{0u, 32u, 99u, 0x8000u, 0u, 0u}, 8u},
+        {{(UINT64_C(1) << 32u) - 1u, (UINT64_C(1) << 32u) + 31u, 1u, 0xFFFFu, 0u, 0u}, 8u},
+        {{(UINT64_C(1) << 32u), (UINT64_C(1) << 32u) + 16384u, 2u, 0x8001u, 0u, 0u}, 10u},
+        {{(UINT64_C(1) << 48u) - 1u, (UINT64_C(1) << 48u), 3u, 0x8002u, 0u, 0u}, 10u},
+        {{(UINT64_C(1) << 48u), (UINT64_C(1) << 48u) + 64u, 4u, 0x8003u, 0u, 0u}, 12u},
+        {{UINT64_MAX - 100u, UINT64_MAX - 36u, 5u, 0x8004u, 0u, 0u}, 12u},
+        {{0u, 32u, 6u, 0x00800000u, SERVAL_STREAM_REPAIR_FLAG_GF32, 0u}, 9u},
+        {{(UINT64_C(1) << 32u), (UINT64_C(1) << 32u) + 32u, 7u, 0x00FFFFFFu, SERVAL_STREAM_REPAIR_FLAG_GF32, 0u}, 11u},
+        {{(UINT64_C(1) << 48u), (UINT64_C(1) << 48u) + 32u, 8u, 0x00801234u, SERVAL_STREAM_REPAIR_FLAG_GF32, 0u}, 13u},
+        {non_anch_gf16, 13u},
+        {empty_gf16, 13u},
+        {wide_gf32, 14u},
+    };
+    for (const auto& cc : compact_cases) {
+        CHECK(serval_stream_repair_header_compact_size(&cc.h) == cc.expected_len);
+        uint8_t buf[20];
+        std::memset(buf, 0xCC, sizeof(buf));
+        size_t w = 999u;
+        CHECK(serval_stream_repair_header_serialize_compact(&cc.h, buf, sizeof(buf), &w) ==
+              SERVAL_STATUS_OK);
+        CHECK(w == cc.expected_len);
+        for (size_t z = w; z < sizeof(buf); ++z) CHECK(buf[z] == 0xCCu);
+        serval_stream_repair_header_t rt{};
+        size_t c = 999u;
+        CHECK(serval_stream_repair_header_deserialize_compact(buf, sizeof(buf), &rt, &c) ==
+              SERVAL_STATUS_OK);
+        CHECK(c == cc.expected_len);
+        CHECK(rt.win_start == cc.h.win_start);
+        CHECK(rt.win_end_exclusive == cc.h.win_end_exclusive);
+        CHECK(rt.repair_seq == 0u);  // omitted on wire, decoded as 0
+        CHECK(rt.repair_coord == cc.h.repair_coord);
+        CHECK(rt.flags == cc.h.flags);
+        CHECK(rt.reserved == 0u);
+        // Optional out_written / out_consumed == NULL
+        CHECK(serval_stream_repair_header_serialize_compact(&cc.h, buf, cc.expected_len, nullptr) ==
+              SERVAL_STATUS_OK);
+        CHECK(serval_stream_repair_header_deserialize_compact(buf, cc.expected_len, &rt, nullptr) ==
+              SERVAL_STATUS_OK);
+        CHECK(rt.win_start == cc.h.win_start && rt.repair_coord == cc.h.repair_coord);
+    }
+
+    // Reject non-canonical M2-Var encodings, source/unknown tags, truncation, wrap > overlap
+    {
+        uint8_t wire[16]{};
+        size_t w_sent = 0xDEADu;
+        CHECK(serval_stream_repair_header_serialize_compact(nullptr, wire, sizeof(wire), &w_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_repair_header_serialize_compact(&canon_gf16, nullptr, sizeof(wire), &w_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_repair_header_serialize_compact(&canon_gf16, wire, 7u, &w_sent) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_stream_repair_header_serialize_compact(&invalid_rh, wire, sizeof(wire), &w_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(w_sent == 0xDEADu);
+
+        // Non-minimal win_start (hi=1 carrying ws=100)
+        uint8_t non_min[10] = {0x40u, 0x00u, 0x00u, 0x00u, 100u, 0u, 0u, 0u, 0u, 0u};
+        serval_stream_repair_header_t dst = canon_gf16;
+        size_t c_sent = 0xBEEFu;
+        CHECK(serval_stream_repair_header_deserialize_compact(non_min, sizeof(non_min), &dst, &c_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        // Source tag 0xC1 & unknown tag 0xFF rejected by repair_header_deserialize_compact
+        uint8_t src_tag[16]{};
+        src_tag[0] = 0xC1u;
+        CHECK(serval_stream_repair_header_deserialize_compact(src_tag, sizeof(src_tag), &dst, &c_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        src_tag[0] = 0xFFu;
+        CHECK(serval_stream_repair_header_deserialize_compact(src_tag, sizeof(src_tag), &dst, &c_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        // 0xC0 escape truncated (<11B) -> INVALID_SIZE
+        uint8_t esc_short[10]{};
+        esc_short[0] = 0xC0u;
+        CHECK(serval_stream_repair_header_deserialize_compact(esc_short, sizeof(esc_short), &dst, &c_sent) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        // 0xC0 escape carrying a canonical anchored header MUST be rejected!
+        uint8_t esc_canon[13]{};
+        esc_canon[0] = 0xC0u;
+        esc_canon[1] = 100u;         // win_start = 100
+        esc_canon[9] = 32u;          // win_len = 32 (canonical!)
+        esc_canon[10] = 0x00u;       // GF16
+        esc_canon[11] = 0x03u;       // coord = 0x8003 (canonical anchored!)
+        esc_canon[12] = 0x80u;
+        CHECK(serval_stream_repair_header_deserialize_compact(esc_canon, sizeof(esc_canon), &dst, &c_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(std::memcmp(&dst, &canon_gf16, sizeof(canon_gf16)) == 0);
+        CHECK(c_sent == 0xBEEFu);
+
+        // Strict C++20 byte-array arena: isolated 3-way encoded-prefix overlap,
+        // trailing-buffer admission (documented Mode 2 contract), and wrap > overlap precedence!
+        {
+            alignas(16) uint8_t s_arena[128];
+            std::memset(s_arena, 0x66, sizeof(s_arena));
+            auto* h_ptr = new (s_arena + 0u) serval_stream_repair_header_t(canon_gf16);
+            auto* c_ptr = new (s_arena + 48u) size_t(0x5678u);
+            uint8_t s_snap[sizeof(s_arena)];
+            std::memcpy(s_snap, s_arena, sizeof(s_snap));
+
+            // Wrap beats overlap (INVALID_SIZE)
+            CHECK(serval_stream_repair_header_serialize_compact(h_ptr, wrap_u8, 16u, c_ptr) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_repair_header_serialize_compact(h_ptr, s_arena + 0u, 16u, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_repair_header_serialize_compact(wrap_rh, s_arena + 48u, 16u, c_ptr) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            // Pair 1 (isolated hdr [0..32) vs encoded prefix [28..36))
+            CHECK(serval_stream_repair_header_serialize_compact(h_ptr, s_arena + 28u, 16u, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            // Pair 2 (isolated encoded prefix [44..52) vs out_written [48..56))
+            CHECK(serval_stream_repair_header_serialize_compact(h_ptr, s_arena + 44u, 16u, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            // Pair 3 (isolated hdr [0..32) vs out_written [0..8), out_buf at [64..80) disjoint)
+            CHECK(serval_stream_repair_header_serialize_compact(
+                      h_ptr, s_arena + 64u, 16u, reinterpret_cast<size_t*>(s_arena + 0u)) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(s_arena, s_snap, sizeof(s_snap)) == 0);
+
+            // Documented Mode 2 encoded-prefix boundary: out_buf [36..44) is disjoint from
+            // hdr [0..32) and out_written [48..56), even though out_cap=20 extends to 56!
+            CHECK(serval_stream_repair_header_serialize_compact(h_ptr, s_arena + 36u, 20u, c_ptr) ==
+                  SERVAL_STATUS_OK);
+            CHECK(*c_ptr == 8u);
+
+            // Deserialize compact: wrap beats overlap + 3 isolated pairs + trailing-buffer admission
+            uint8_t valid_c8[8];
+            std::memcpy(valid_c8, s_arena + 36u, 8u);
+            std::memset(s_arena, 0x66, sizeof(s_arena));
+            h_ptr = new (s_arena + 0u) serval_stream_repair_header_t(canon_gf16);
+            c_ptr = new (s_arena + 48u) size_t(0x9999u);
+            std::memcpy(s_arena + 64u, valid_c8, 8u);
+            std::memcpy(s_snap, s_arena, sizeof(s_snap));
+            CHECK(serval_stream_repair_header_deserialize_compact(wrap_u8, 8u, h_ptr, c_ptr) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_repair_header_deserialize_compact(s_arena + 64u, 8u, h_ptr, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_repair_header_deserialize_compact(
+                      s_arena + 64u, 8u, h_ptr, reinterpret_cast<size_t*>(s_arena + 0u)) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(s_arena, s_snap, sizeof(s_snap)) == 0);
+            std::memcpy(s_arena + 28u, valid_c8, 8u);
+            std::memcpy(s_snap, s_arena, sizeof(s_snap));
+            // Simultaneous overlap (in_buf vs out_hdr) + wrap (out_consumed) -> wrap MUST beat overlap!
+            REQUIRE(serval_stream_repair_header_deserialize_compact(s_arena + 28u, 8u, h_ptr, wrap_sz) ==
+                    SERVAL_STATUS_INVALID_SIZE);
+            CHECK(std::memcmp(s_arena, s_snap, sizeof(s_snap)) == 0);
+            CHECK(serval_stream_repair_header_deserialize_compact(s_arena + 28u, 8u, h_ptr, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(s_arena, s_snap, sizeof(s_snap)) == 0);
+            std::memcpy(s_arena + 44u, valid_c8, 8u);
+            std::memcpy(s_snap, s_arena, sizeof(s_snap));
+            CHECK(serval_stream_repair_header_deserialize_compact(s_arena + 44u, 8u, h_ptr, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(s_arena, s_snap, sizeof(s_snap)) == 0);
+            // Trailing in_bytes=20 from [36..56) succeeds because encoded prefix [36..44) is disjoint!
+            std::memcpy(s_arena + 36u, valid_c8, 8u);
+            CHECK(serval_stream_repair_header_deserialize_compact(s_arena + 36u, 20u, h_ptr, c_ptr) ==
+                  SERVAL_STATUS_OK);
+            CHECK(*c_ptr == 8u && h_ptr->win_start == 100u && h_ptr->repair_seq == 0u);
+        }
+    }
+
+    // 13c. M2-R relative framing (6B GF16, 7B GF32) + anti-aliasing bounds & 2^18 wraparound
+    {
+        CHECK(serval_stream_repair_header_relative_size(&canon_gf16) ==
+              SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES);
+        CHECK(serval_stream_repair_header_relative_size(&canon_gf32) ==
+              SERVAL_STREAM_HEADER_RELATIVE_GF32_BYTES);
+        CHECK(serval_stream_repair_header_relative_size(&non_anch_gf16) == 0u);
+        CHECK(serval_stream_repair_header_relative_size(&empty_gf16) == 0u);
+        CHECK(serval_stream_repair_header_relative_size(&wide_gf32) == 0u);
+
+        uint8_t rbuf[16];
+        std::memset(rbuf, 0xEE, sizeof(rbuf));
+        size_t w = 999u;
+        CHECK(serval_stream_repair_header_serialize_relative(&non_anch_gf16, rbuf, sizeof(rbuf), &w) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_repair_header_serialize_relative(&canon_gf16, rbuf, 5u, &w) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_stream_repair_header_serialize_relative(&canon_gf32, rbuf, 6u, &w) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(w == 999u);
+
+        // GF16 & GF32 roundtrips across 2^18 boundary + exact anti-aliasing span limits
+        const uint64_t base_wrap = SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN;
+        const uint64_t test_ws[] = {base_wrap - 1u, base_wrap, base_wrap + 1u, UINT64_MAX - 100u};
+        for (uint64_t ws : test_ws) {
+            for (int gf32 = 0; gf32 < 2; ++gf32) {
+                const serval_stream_repair_header_t rh{
+                    ws,
+                    ws + 32u,
+                    77u,
+                    gf32 ? 0x0080ABCDu : 0x8123u,
+                    gf32 ? static_cast<uint16_t>(SERVAL_STREAM_REPAIR_FLAG_GF32) : static_cast<uint16_t>(0u),
+                    0u};
+                const size_t exp_sz = gf32 ? 7u : 6u;
+                CHECK(serval_stream_repair_header_serialize_relative(&rh, rbuf, sizeof(rbuf), &w) ==
+                      SERVAL_STATUS_OK);
+                CHECK(w == exp_sz);
+                // Exact maximum legal span (max - min == 262143)
+                const uint64_t lo = (ws >= 1000u) ? (ws - 1000u) : 0u;
+                const uint64_t hi = (lo <= UINT64_MAX - (SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN - 1u))
+                                        ? (lo + (SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN - 1u))
+                                        : UINT64_MAX;
+                serval_stream_repair_header_t rt{};
+                size_t c = 0u;
+                CHECK(serval_stream_repair_header_deserialize_relative(rbuf, exp_sz, lo, hi, &rt, &c) ==
+                      SERVAL_STATUS_OK);
+                CHECK(c == exp_sz && rt.win_start == rh.win_start &&
+                      rt.win_end_exclusive == rh.win_end_exclusive &&
+                      rt.repair_seq == 0u && rt.repair_coord == rh.repair_coord &&
+                      rt.flags == rh.flags && rt.reserved == 0u);
+                // Exact anti-aliasing rejection: max - min == 262144 -> INVALID_ARGUMENT
+                if (lo <= UINT64_MAX - SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN) {
+                    const serval_stream_repair_header_t snap = rt;
+                    size_t c2 = 0x1111u;
+                    CHECK(serval_stream_repair_header_deserialize_relative(
+                              rbuf, exp_sz, lo, lo + SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN, &rt, &c2) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(std::memcmp(&rt, &snap, sizeof(snap)) == 0 && c2 == 0x1111u);
+                }
+                // Reversed range max < min -> INVALID_ARGUMENT
+                if (lo > 0u) {
+                    CHECK(serval_stream_repair_header_deserialize_relative(
+                              rbuf, exp_sz, lo + 1u, lo, &rt, nullptr) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                }
+            }
+        }
+        // M2-R reconstructed win_start + win_len uint64 overflow rejection (untouched outputs!)
+        {
+            const serval_stream_repair_header_t rh_ovf{0x3FFF0u, 0x3FFF0u + 32u, 0u, 0x8001u, 0u, 0u};
+            uint8_t ovf_wire[8]{};
+            size_t ow = 0u;
+            REQUIRE(serval_stream_repair_header_serialize_relative(&rh_ovf, ovf_wire, sizeof(ovf_wire), &ow) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(ow == 6u);
+            // Low 18 bits 0x3FFF0u reconstructs to UINT64_MAX - 15u in [UINT64_MAX - 100u, UINT64_MAX],
+            // so win_start + 32u overflows uint64_t -> MUST return INVALID_ARGUMENT without mutating outputs!
+            serval_stream_repair_header_t dst_ovf = canon_gf32;
+            size_t oc = 0x2222u;
+            CHECK(serval_stream_repair_header_deserialize_relative(
+                      ovf_wire, ow, UINT64_MAX - 100u, UINT64_MAX, &dst_ovf, &oc) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(&dst_ovf, &canon_gf32, sizeof(canon_gf32)) == 0 && oc == 0x2222u);
+        }
+
+        // Residue outside [min, max], short buffer, wrap > overlap & isolated 3-way overlap on M2-R
+        REQUIRE(serval_stream_repair_header_serialize_relative(&canon_gf16, rbuf, sizeof(rbuf), &w) ==
+                SERVAL_STATUS_OK);
+        serval_stream_repair_header_t rt = canon_gf32;
+        CHECK(serval_stream_repair_header_deserialize_relative(rbuf, 6u, 200u, 300u, &rt, nullptr) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_repair_header_deserialize_relative(rbuf, 5u, 50u, 200u, &rt, nullptr) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_stream_repair_header_deserialize_relative(wrap_u8, 6u, 50u, 200u, &rt, nullptr) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(std::memcmp(&rt, &canon_gf32, sizeof(canon_gf32)) == 0);
+        {
+            alignas(16) uint8_t r_arena[128];
+            std::memset(r_arena, 0x55, sizeof(r_arena));
+            auto* h_ptr = new (r_arena + 0u) serval_stream_repair_header_t(canon_gf16);
+            auto* c_ptr = new (r_arena + 48u) size_t(0x4444u);
+            uint8_t r_snap[sizeof(r_arena)];
+            std::memcpy(r_snap, r_arena, sizeof(r_snap));
+            // serialize_relative: wrap beats overlap + 3 isolated pairs
+            CHECK(serval_stream_repair_header_serialize_relative(h_ptr, r_arena + 0u, 8u, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_repair_header_serialize_relative(h_ptr, r_arena + 28u, 8u, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_repair_header_serialize_relative(h_ptr, r_arena + 44u, 8u, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_repair_header_serialize_relative(
+                      h_ptr, r_arena + 64u, 8u, reinterpret_cast<size_t*>(r_arena + 0u)) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(r_arena, r_snap, sizeof(r_snap)) == 0);
+            // deserialize_relative: wrap beats overlap + 3 isolated pairs
+            std::memcpy(r_arena + 64u, rbuf, 6u);
+            std::memcpy(r_snap, r_arena, sizeof(r_snap));
+            CHECK(serval_stream_repair_header_deserialize_relative(r_arena + 64u, 6u, 50u, 200u, h_ptr, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_repair_header_deserialize_relative(
+                      r_arena + 64u, 6u, 50u, 200u, h_ptr, reinterpret_cast<size_t*>(r_arena + 0u)) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(r_arena, r_snap, sizeof(r_snap)) == 0);
+            std::memcpy(r_arena + 28u, rbuf, 6u);
+            std::memcpy(r_snap, r_arena, sizeof(r_snap));
+            // Simultaneous overlap (in_buf vs out_hdr) + wrap (out_consumed) -> wrap MUST beat overlap!
+            REQUIRE(serval_stream_repair_header_deserialize_relative(
+                        r_arena + 28u, 6u, 50u, 200u, h_ptr, wrap_sz) ==
+                    SERVAL_STATUS_INVALID_SIZE);
+            CHECK(std::memcmp(r_arena, r_snap, sizeof(r_snap)) == 0);
+            CHECK(serval_stream_repair_header_deserialize_relative(r_arena + 28u, 6u, 50u, 200u, h_ptr, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(r_arena, r_snap, sizeof(r_snap)) == 0);
+            std::memcpy(r_arena + 44u, rbuf, 6u);
+            std::memcpy(r_snap, r_arena, sizeof(r_snap));
+            CHECK(serval_stream_repair_header_deserialize_relative(r_arena + 44u, 6u, 50u, 200u, h_ptr, c_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(r_arena, r_snap, sizeof(r_snap)) == 0);
+        }
+    }
+
+    // 13d. Multiplexed StreamCompactFrame (source 5/7/9 B + repair 8..14 B)
+    {
+        const uint64_t kMaxSeq = UINT64_MAX - 32u;
+        CHECK(serval_stream_compact_frame_source_size(0u) == 5u);
+        CHECK(serval_stream_compact_frame_source_size((UINT64_C(1) << 32u) - 1u) == 5u);
+        CHECK(serval_stream_compact_frame_source_size(UINT64_C(1) << 32u) == 7u);
+        CHECK(serval_stream_compact_frame_source_size((UINT64_C(1) << 48u) - 1u) == 7u);
+        CHECK(serval_stream_compact_frame_source_size(UINT64_C(1) << 48u) == 9u);
+        CHECK(serval_stream_compact_frame_source_size(kMaxSeq) == 9u);
+        CHECK(serval_stream_compact_frame_source_size(kMaxSeq + 1u) == 0u);
+        CHECK(serval_stream_compact_frame_source_size(UINT64_MAX) == 0u);
+
+        // size_from_prefix edge cases
+        CHECK(serval_stream_compact_frame_size_from_prefix(nullptr, 1u) == 0u);
+        const uint8_t p_c1 = 0xC1u, p_c2 = 0xC2u, p_c3 = 0xC3u, p_c4 = 0xC4u;
+        CHECK(serval_stream_compact_frame_size_from_prefix(&p_c1, 0u) == 0u);
+        CHECK(serval_stream_compact_frame_size_from_prefix(wrap_u8, 4u) == 0u);
+        CHECK(serval_stream_compact_frame_size_from_prefix(&p_c1, 1u) == 5u);
+        CHECK(serval_stream_compact_frame_size_from_prefix(&p_c2, 1u) == 7u);
+        CHECK(serval_stream_compact_frame_size_from_prefix(&p_c3, 1u) == 9u);
+        CHECK(serval_stream_compact_frame_size_from_prefix(&p_c4, 1u) == 0u);
+        uint8_t esc_p[11]{};
+        esc_p[0] = 0xC0u;
+        CHECK(serval_stream_compact_frame_size_from_prefix(esc_p, 10u) == 0u);
+        CHECK(serval_stream_compact_frame_size_from_prefix(esc_p, 11u) == 13u);
+        esc_p[10] = 0x80u;
+        CHECK(serval_stream_compact_frame_size_from_prefix(esc_p, 11u) == 14u);
+
+        // Source frame roundtrips (5B / 7B / 9B)
+        const uint64_t seqs[] = {0u, 12345u, (UINT64_C(1) << 32u) - 1u,
+                                 UINT64_C(1) << 32u, (UINT64_C(1) << 48u) - 1u,
+                                 UINT64_C(1) << 48u, kMaxSeq};
+        for (uint64_t seq : seqs) {
+            const size_t exp_sz = serval_stream_compact_frame_source_size(seq);
+            uint8_t fbuf[16];
+            std::memset(fbuf, 0x99, sizeof(fbuf));
+            size_t fw = 0u;
+            CHECK(serval_stream_compact_frame_serialize_source(seq, fbuf, sizeof(fbuf), &fw) ==
+                  SERVAL_STATUS_OK);
+            CHECK(fw == exp_sz);
+            CHECK(serval_stream_compact_frame_size_from_prefix(fbuf, 1u) == exp_sz);
+            serval_stream_compact_frame_t frame{};
+            std::memset(&frame, 0xAA, sizeof(frame));
+            size_t fc = 0u;
+            CHECK(serval_stream_compact_frame_deserialize(fbuf, sizeof(fbuf), &frame, &fc) ==
+                  SERVAL_STATUS_OK);
+            CHECK(fc == exp_sz);
+            CHECK(frame.kind == SERVAL_STREAM_FRAME_SOURCE);
+            CHECK(frame.reserved == 0u);
+            CHECK(frame.source_seq == seq);
+            CHECK(frame.repair.win_start == 0u && frame.repair.win_end_exclusive == 0u &&
+                  frame.repair.repair_seq == 0u && frame.repair.repair_coord == 0u &&
+                  frame.repair.flags == 0u && frame.repair.reserved == 0u);
+        }
+
+        // Repair frame roundtrip (canonical GF16/GF32 + 0xC0 escape)
+        for (const auto& rh : {canon_gf16, canon_gf32, non_anch_gf16, wide_gf32}) {
+            uint8_t fbuf[16]{};
+            size_t fw = 0u;
+            CHECK(serval_stream_compact_frame_serialize_repair(&rh, fbuf, sizeof(fbuf), &fw) ==
+                  SERVAL_STATUS_OK);
+            CHECK(serval_stream_compact_frame_size_from_prefix(fbuf, fw) == fw);
+            serval_stream_compact_frame_t frame{};
+            std::memset(&frame, 0xAA, sizeof(frame));
+            size_t fc = 0u;
+            CHECK(serval_stream_compact_frame_deserialize(fbuf, fw, &frame, &fc) == SERVAL_STATUS_OK);
+            CHECK(fc == fw);
+            CHECK(frame.kind == SERVAL_STREAM_FRAME_REPAIR);
+            CHECK(frame.reserved == 0u);
+            CHECK(frame.source_seq == 0u);
+            CHECK(frame.repair.win_start == rh.win_start &&
+                  frame.repair.win_end_exclusive == rh.win_end_exclusive &&
+                  frame.repair.repair_seq == 0u &&
+                  frame.repair.repair_coord == rh.repair_coord &&
+                  frame.repair.flags == rh.flags && frame.repair.reserved == 0u);
+        }
+
+        // Reject invalid source seq, non-minimal source tags, unknown tags, short buffer, wrap/overlap
+        uint8_t fbuf[16]{};
+        size_t fw_sent = 0x3333u;
+        CHECK(serval_stream_compact_frame_serialize_source(kMaxSeq + 1u, fbuf, sizeof(fbuf), &fw_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_compact_frame_serialize_source(0u, nullptr, sizeof(fbuf), &fw_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_compact_frame_serialize_source(0u, fbuf, 4u, &fw_sent) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_stream_compact_frame_serialize_source(0u, wrap_u8, 8u, &fw_sent) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(fw_sent == 0x3333u);
+
+        serval_stream_compact_frame_t f_sent{};
+        f_sent.kind = 99u;
+        f_sent.source_seq = 0xCAFEBABEu;
+        const serval_stream_compact_frame_t f_snap = f_sent;
+        const uint8_t non_min_c2[7] = {0xC2u, 1u, 0u, 0u, 0u, 0u, 0u};
+        const uint8_t non_min_c3[9] = {0xC3u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        const uint8_t bad_c4[9] = {0xC4u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        CHECK(serval_stream_compact_frame_deserialize(non_min_c2, sizeof(non_min_c2), &f_sent, &fw_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_compact_frame_deserialize(non_min_c3, sizeof(non_min_c3), &f_sent, &fw_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_compact_frame_deserialize(bad_c4, sizeof(bad_c4), &f_sent, &fw_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_compact_frame_deserialize(non_min_c2, 6u, &f_sent, &fw_sent) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_stream_compact_frame_deserialize(nullptr, 5u, &f_sent, &fw_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_compact_frame_deserialize(non_min_c2, 5u, nullptr, &fw_sent) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_compact_frame_deserialize(wrap_u8, 5u, &f_sent, &fw_sent) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(std::memcmp(&f_sent, &f_snap, sizeof(f_snap)) == 0 && fw_sent == 0x3333u);
+
+        // Strict C++20 byte-array arena: StreamCompactFrame serialize_source & deserialize
+        // isolated pairwise overlap + wrap > overlap precedence
+        {
+            alignas(16) uint8_t f_arena[128];
+            std::memset(f_arena, 0x44, sizeof(f_arena));
+            auto* fr_ptr = new (f_arena + 0u) serval_stream_compact_frame_t{};
+            fr_ptr->kind = 99u;
+            fr_ptr->source_seq = 0xCAFEBABEu;
+            auto* fc_ptr = new (f_arena + 64u) size_t(0x7777u);
+            uint8_t fa_snap[sizeof(f_arena)];
+            std::memcpy(fa_snap, f_arena, sizeof(fa_snap));
+
+            // serialize_source: out_buf vs out_written overlap & wrap > overlap
+            CHECK(serval_stream_compact_frame_serialize_source(42u, f_arena + 62u, 8u, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_compact_frame_serialize_source(42u, f_arena + 62u, 8u, fc_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(f_arena, fa_snap, sizeof(fa_snap)) == 0);
+
+            // deserialize: wrap beats overlap + all 3 isolated pairs
+            REQUIRE(serval_stream_compact_frame_serialize_source(42u, fbuf, sizeof(fbuf), nullptr) ==
+                    SERVAL_STATUS_OK);
+            std::memcpy(f_arena + 80u, fbuf, 5u);
+            std::memcpy(fa_snap, f_arena, sizeof(fa_snap));
+            CHECK(serval_stream_compact_frame_deserialize(f_arena + 80u, 5u, fr_ptr, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_compact_frame_deserialize(
+                      f_arena + 80u, 5u, fr_ptr, reinterpret_cast<size_t*>(f_arena + 0u)) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(f_arena, fa_snap, sizeof(fa_snap)) == 0);
+            std::memcpy(f_arena + 46u, fbuf, 5u);
+            std::memcpy(fa_snap, f_arena, sizeof(fa_snap));
+            // Simultaneous overlap (in_buf vs out_frame) + wrap (out_consumed) -> wrap MUST beat overlap!
+            REQUIRE(serval_stream_compact_frame_deserialize(f_arena + 46u, 5u, fr_ptr, wrap_sz) ==
+                    SERVAL_STATUS_INVALID_SIZE);
+            CHECK(std::memcmp(f_arena, fa_snap, sizeof(fa_snap)) == 0);
+            CHECK(serval_stream_compact_frame_deserialize(f_arena + 46u, 5u, fr_ptr, fc_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(f_arena, fa_snap, sizeof(fa_snap)) == 0);
+            std::memcpy(f_arena + 62u, fbuf, 5u);
+            std::memcpy(fa_snap, f_arena, sizeof(fa_snap));
+            CHECK(serval_stream_compact_frame_deserialize(f_arena + 62u, 5u, fr_ptr, fc_ptr) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(f_arena, fa_snap, sizeof(fa_snap)) == 0);
+        }
+    }
+
+    // 13e. End-to-end StreamEncoder -> StreamCompactFrame, standalone M2-Var compact, & M2-R relative -> StreamDecoder
+    for (serval_stream_parity_field_t pf : {SERVAL_STREAM_PARITY_GF16, SERVAL_STREAM_PARITY_GF32}) {
+        serval_stream_config_t cfg{};
+        serval_stream_config_default(&cfg);
+        cfg.window_size = 32u;
+        cfg.packet_bytes = 37u;
+        cfg.parity_field = pf;
+        const size_t wire = serval_stream_repair_wire_bytes(cfg.packet_bytes, pf);
+
+        ScopedStreamEncoder enc;
+        ScopedStreamDecoder dec_compact;
+        ScopedStreamDecoder dec_hdr_compact;
+        ScopedStreamDecoder dec_rel;
+        REQUIRE(serval_stream_encoder_create(&cfg, enc.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_stream_decoder_create(&cfg, nullptr, nullptr, dec_compact.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_stream_decoder_create(&cfg, nullptr, nullptr, dec_hdr_compact.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_stream_decoder_create(&cfg, nullptr, nullptr, dec_rel.out()) == SERVAL_STATUS_OK);
+
+        std::vector<uint8_t> src(32u * cfg.packet_bytes);
+        fill_pattern(src.data(), src.size(), 90909u + pf);
+        for (uint64_t q = 0u; q < 32u; ++q) {
+            REQUIRE(serval_stream_encoder_add_source_packet(
+                        enc.get(), q, src.data() + q * cfg.packet_bytes, cfg.packet_bytes) ==
+                    SERVAL_STATUS_OK);
+            if (q < 8u || q >= 12u) {
+                uint8_t swire[SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES]{};
+                size_t sw = 0u;
+                REQUIRE(serval_stream_compact_frame_serialize_source(q, swire, sizeof(swire), &sw) ==
+                        SERVAL_STATUS_OK);
+                serval_stream_compact_frame_t sframe{};
+                size_t sc = 0u;
+                REQUIRE(serval_stream_compact_frame_deserialize(swire, sw, &sframe, &sc) ==
+                        SERVAL_STATUS_OK);
+                REQUIRE(sframe.kind == SERVAL_STREAM_FRAME_SOURCE && sframe.source_seq == q);
+                REQUIRE(serval_stream_decoder_add_source_packet(
+                            dec_compact.get(), sframe.source_seq,
+                            src.data() + sframe.source_seq * cfg.packet_bytes, cfg.packet_bytes) ==
+                        SERVAL_STATUS_OK);
+                REQUIRE(serval_stream_decoder_add_source_packet(
+                            dec_hdr_compact.get(), q, src.data() + q * cfg.packet_bytes, cfg.packet_bytes) ==
+                        SERVAL_STATUS_OK);
+                REQUIRE(serval_stream_decoder_add_source_packet(
+                            dec_rel.get(), q, src.data() + q * cfg.packet_bytes, cfg.packet_bytes) ==
+                        SERVAL_STATUS_OK);
+            }
+        }
+        // Indeterminate omitted `repair_seq` MUST NOT be read by compact/relative Mode 2 helpers
+        {
+            serval_stream_repair_header_t uninit_rseq;
+            uninit_rseq.win_start = 100u;
+            uninit_rseq.win_end_exclusive = 132u;
+            uninit_rseq.repair_coord = 0x8003u;
+            uninit_rseq.flags = 0u;
+            uninit_rseq.reserved = 0u;
+            CHECK(serval_stream_repair_header_is_canonical_anchored(&uninit_rseq) == 1);
+            CHECK(serval_stream_repair_header_compact_size(&uninit_rseq) == 8u);
+            CHECK(serval_stream_repair_header_relative_size(&uninit_rseq) == 6u);
+            uint8_t tmp_w[16]{};
+            size_t tmp_n = 0u;
+            CHECK(serval_stream_repair_header_serialize_compact(&uninit_rseq, tmp_w, sizeof(tmp_w), &tmp_n) ==
+                  SERVAL_STATUS_OK);
+            CHECK(tmp_n == 8u);
+            CHECK(serval_stream_repair_header_serialize_relative(&uninit_rseq, tmp_w, sizeof(tmp_w), &tmp_n) ==
+                  SERVAL_STATUS_OK);
+            CHECK(tmp_n == 6u);
+        }
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            std::vector<uint8_t> rep(wire);
+            serval_stream_repair_header_t hdr{};
+            REQUIRE(serval_stream_encoder_emit_repair(enc.get(), rep.data(), rep.size(), &hdr) ==
+                    SERVAL_STATUS_OK);
+            CHECK(serval_stream_repair_header_is_canonical_anchored(&hdr) == 1);
+
+            uint8_t cwire[SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES]{};
+            size_t cw = 0u;
+            REQUIRE(serval_stream_compact_frame_serialize_repair(&hdr, cwire, sizeof(cwire), &cw) ==
+                    SERVAL_STATUS_OK);
+            serval_stream_compact_frame_t cframe{};
+            size_t cc = 0u;
+            REQUIRE(serval_stream_compact_frame_deserialize(cwire, cw, &cframe, &cc) == SERVAL_STATUS_OK);
+            CHECK(cframe.kind == SERVAL_STREAM_FRAME_REPAIR && cframe.repair.repair_seq == 0u);
+            REQUIRE(serval_stream_decoder_add_repair_packet(
+                        dec_compact.get(), &cframe.repair, rep.data(), rep.size()) == SERVAL_STATUS_OK);
+
+            // Standalone repair_header_deserialize_compact path fed into live StreamDecoder
+            serval_stream_repair_header_t ch_rt{};
+            size_t chc = 0u;
+            REQUIRE(serval_stream_repair_header_deserialize_compact(cwire, cw, &ch_rt, &chc) ==
+                    SERVAL_STATUS_OK);
+            CHECK(chc == cw && ch_rt.repair_seq == 0u);
+            REQUIRE(serval_stream_decoder_add_repair_packet(
+                        dec_hdr_compact.get(), &ch_rt, rep.data(), rep.size()) == SERVAL_STATUS_OK);
+
+            uint8_t rwire[SERVAL_STREAM_HEADER_RELATIVE_GF32_BYTES]{};
+            size_t rw = 0u;
+            REQUIRE(serval_stream_repair_header_serialize_relative(&hdr, rwire, sizeof(rwire), &rw) ==
+                    SERVAL_STATUS_OK);
+            serval_stream_repair_header_t rh_rt{};
+            size_t rc = 0u;
+            REQUIRE(serval_stream_repair_header_deserialize_relative(
+                        rwire, rw, 0u, 1000u, &rh_rt, &rc) == SERVAL_STATUS_OK);
+            CHECK(rh_rt.repair_seq == 0u);
+            REQUIRE(serval_stream_decoder_add_repair_packet(
+                        dec_rel.get(), &rh_rt, rep.data(), rep.size()) == SERVAL_STATUS_OK);
+        }
+        for (serval_stream_decoder_t* d : {dec_compact.get(), dec_hdr_compact.get(), dec_rel.get()}) {
+            CHECK(serval_stream_decoder_recovered_count(d) == 4u);
+            for (uint64_t q = 8u; q < 12u; ++q) {
+                std::vector<uint8_t> got(cfg.packet_bytes, 0u);
+                CHECK(serval_stream_decoder_has_source_packet(d, q) == 1);
+                size_t got_len = 0u;
+                CHECK(serval_stream_decoder_copy_source_packet(d, q, got.data(), got.size(), &got_len) ==
+                      SERVAL_STATUS_OK);
+                CHECK(got_len == cfg.packet_bytes);
+                CHECK(std::memcmp(got.data(), src.data() + q * cfg.packet_bytes, cfg.packet_bytes) == 0);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3487,6 +4831,9 @@ int main() {
 #if defined(SERVAL_C_ENABLE_TEST_HOOKS)
     test_whitebox_pool_injection_dispatch_and_k1_scratch();
 #endif
+    test_wave2_fountain_compact_and_session_framing();
+    test_wave2_fountain_cache_policy();
+    test_wave2_stream_compact_relative_and_multiplex_framing();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_c_api: FAILED (%d failures across %llu assertions)\n",

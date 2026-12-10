@@ -726,6 +726,7 @@ elseif(SERVAL_BUILD_PYTHON_EXAMPLES OR SERVAL_BUILD_RUST_EXAMPLES OR SERVAL_BUIL
     message(FATAL_ERROR "SERVAL_BUILD_{PYTHON,RUST,GO}_EXAMPLES requires both fountain and stream codecs and cmake/c_api.cmake")
 endif()
 include(cmake/bench.cmake OPTIONAL)
+include(cmake/fuzz.cmake OPTIONAL)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_api.cpp" AND
    _cr_has_fountain_impl AND _cr_has_stream_impl)

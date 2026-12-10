@@ -45,6 +45,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <numeric>
 #include <thread>
 #include <vector>
@@ -6164,6 +6165,1048 @@ void test_sequential_single_emit_dfs_promotion() {
     }
 }
 
+void test_compact_framing_m1_var_and_session() {
+    using namespace serval;
+    std::printf("[Test 16] Mode 1 Compact Framing (M1-Var 4..16 B + M1-S4/M1-B6/M1-B8)...\n");
+
+    // 16a. Compile-time constexpr proofs (ABI sizes, roundtrips, canonical rejections, session profiles)
+    static_assert(sizeof(FountainPacketHeader) == 16u);
+    static_assert(FountainPacketHeader::kEncodedBytes == 16u);
+    static_assert(FountainPacketHeader::kMinCompactBytes == 4u);
+    static_assert(FountainPacketHeader::kMaxCompactBytes == 16u);
+    static_assert(FountainPacketHeader::kSessionId4Bytes == 4u);
+    static_assert(FountainPacketHeader::kSessionBlk16Id4Bytes == 6u);
+    static_assert(FountainPacketHeader::kSessionBlk32Id4Bytes == 8u);
+    static_assert(FountainPacketHeader::compact_encoded_size_from_tag(0x00u) == 4u);
+    static_assert(FountainPacketHeader::compact_encoded_size_from_tag(0x30u) == 0u);  // k_code == 3
+    static_assert(FountainPacketHeader::compact_encoded_size_from_tag(0xEFu) == 16u);
+
+    constexpr bool kConstexprOk = []() constexpr noexcept -> bool {
+        auto rt = [](FountainPacketHeader h, size_t expect_sz) constexpr noexcept -> bool {
+            if (!h.validate() || h.compact_serialized_size() != expect_sz) return false;
+            uint8_t buf[20]{};
+            size_t written = 0u;
+            if (h.serialize_compact(ByteSpan{buf, sizeof(buf)}, written) != Status::Ok) return false;
+            if (written != expect_sz) return false;
+            if (FountainPacketHeader::compact_encoded_size_from_tag(buf[0]) != expect_sz) return false;
+            FountainPacketHeader dec{};
+            size_t consumed = 0u;
+            if (FountainPacketHeader::deserialize_compact(
+                    ConstByteSpan{buf, sizeof(buf)}, dec, consumed) != Status::Ok) return false;
+            return consumed == expect_sz && dec.block_id == h.block_id &&
+                   dec.packet_id == h.packet_id && dec.k == h.k &&
+                   dec.payload_bytes == h.payload_bytes;
+        };
+        // 4 B min, 9 B typical MTU, 11 B 2^32 diode, 16 B max
+        if (!rt(FountainPacketHeader{0u, 0u, 1u, 1u}, 4u)) return false;
+        if (!rt(FountainPacketHeader{0u, 255u, 256u, 256u}, 4u)) return false;
+        if (!rt(FountainPacketHeader{42u, 1024u, 1024u, 1408u}, 8u)) return false;
+        if (!rt(FountainPacketHeader{500u, 1024u, 1024u, 1408u}, 9u)) return false;
+        if (!rt(FountainPacketHeader{500u, 4000000333u, 1024u, 1408u}, 11u)) return false;
+        if (!rt(FountainPacketHeader{0x10000u, 0x1000000u, FountainEncoder::kMaxK, 0x1000001u}, 16u)) {
+            return false;
+        }
+        // Reject k_code == 3, non-canonical blk_code=1 with blk=0, s_m1 == UINT32_MAX
+        uint8_t bad_k3[16] = {0x30u, 0u, 0u, 0u};
+        FountainPacketHeader out{7u, 8u, 9u, 10u};
+        size_t cons = 99u;
+        if (FountainPacketHeader::deserialize_compact(ConstByteSpan{bad_k3, 16u}, out, cons) !=
+            Status::InvalidArgument) return false;
+        if (out.block_id != 7u || cons != 99u) return false;
+
+        uint8_t bad_nc[16] = {0x01u, 0x00u, 0x00u, 0x00u, 0x00u};  // blk_code=1, blk=0
+        if (FountainPacketHeader::deserialize_compact(ConstByteSpan{bad_nc, 16u}, out, cons) !=
+            Status::InvalidArgument) return false;
+
+        uint8_t bad_smax[16] = {0xC0u, 0x00u, 0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu};  // s_m1=UINT32_MAX
+        if (FountainPacketHeader::deserialize_compact(ConstByteSpan{bad_smax, 16u}, out, cons) !=
+            Status::InvalidArgument) return false;
+
+        // Session-known profiles constexpr roundtrip
+        FountainPacketHeader sh{0x1234u, 0x89ABCDEFu, 1024u, 1408u};
+        uint8_t s4[4]{}, s6[6]{}, s8[8]{};
+        if (sh.serialize_session_id4(ByteSpan{s4, 4u}) != Status::Ok) return false;
+        if (sh.serialize_session_blk16_id4(ByteSpan{s6, 6u}) != Status::Ok) return false;
+        if (sh.serialize_session_blk32_id4(ByteSpan{s8, 8u}) != Status::Ok) return false;
+        FountainPacketHeader d4{}, d6{}, d8{};
+        if (FountainPacketHeader::deserialize_session_id4(
+                ConstByteSpan{s4, 4u}, 0x1234u, 1024u, 1408u, d4) != Status::Ok) return false;
+        if (FountainPacketHeader::deserialize_session_blk16_id4(
+                ConstByteSpan{s6, 6u}, 1024u, 1408u, d6) != Status::Ok) return false;
+        if (FountainPacketHeader::deserialize_session_blk32_id4(
+                ConstByteSpan{s8, 8u}, 1024u, 1408u, d8) != Status::Ok) return false;
+        // ILP32 constexpr self-alias & wire-size overflow rejection (dependent lambda for LP64 portability)
+        auto check_ilp32_ce = [](auto& ce_h) constexpr noexcept -> bool {
+            if constexpr (std::is_same_v<size_t, std::remove_reference_t<decltype(ce_h.block_id)>>) {
+                uint8_t ce_buf[16]{};
+                if (ce_h.serialize_compact(ByteSpan{ce_buf, 16u}, ce_h.block_id) !=
+                    Status::InvalidArgument) return false;
+                if (ce_h.block_id != 1u || ce_h.packet_id != 2u) return false;
+                const uint8_t min_wire[4] = {0x00u, 0x00u, 0x00u, 0x00u};
+                if (FountainPacketHeader::deserialize_compact(
+                        ConstByteSpan{min_wire, 4u}, ce_h, ce_h.packet_id) !=
+                    Status::InvalidArgument) return false;
+                if (ce_h.block_id != 1u || ce_h.packet_id != 2u) return false;
+            }
+            return true;
+        };
+        FountainPacketHeader ce_h{1u, 2u, 4u, 64u};
+        if (!check_ilp32_ce(ce_h)) return false;
+        if constexpr (sizeof(size_t) == 4u) {
+            for (uint32_t bad_s : {0xFFFFFFFDu, 0xFFFFFFFEu, 0xFFFFFFFFu}) {
+                FountainPacketHeader ovf_s{0u, 0u, 1u, bad_s};
+                if (ovf_s.validate() || ovf_s.compact_serialized_size() != 0u) return false;
+            }
+        }
+        return d4.packet_id == sh.packet_id && d6.block_id == sh.block_id &&
+               d6.packet_id == sh.packet_id && d8.block_id == sh.block_id &&
+               d8.packet_id == sh.packet_id;
+    }();
+    static_assert(kConstexprOk);
+    REQUIRE(kConstexprOk);
+
+    // 16b. Exhaustive 256-tag sweep of compact_encoded_size_from_tag()
+    for (uint32_t t = 0u; t < 256u; ++t) {
+        const uint8_t tag = static_cast<uint8_t>(t);
+        const uint32_t blk_code = t & 0x03u;
+        const uint32_t pid_code = (t >> 2u) & 0x03u;
+        const uint32_t k_code = (t >> 4u) & 0x03u;
+        const uint32_t s_code = (t >> 6u) & 0x03u;
+        const size_t got = FountainPacketHeader::compact_encoded_size_from_tag(tag);
+        if (k_code == 3u) {
+            REQUIRE(got == 0u);
+        } else {
+            const size_t blk_b = (blk_code == 3u) ? 4u : blk_code;
+            const size_t expect = 1u + blk_b + (pid_code + 1u) + (k_code + 1u) + (s_code + 1u);
+            REQUIRE(got == expect);
+            REQUIRE(got >= FountainPacketHeader::kMinCompactBytes);
+            REQUIRE(got <= FountainPacketHeader::kMaxCompactBytes);
+        }
+    }
+
+    // 16c. Exhaustive 4x4x3x4 width-combination & boundary sweep + bijection with make()
+    {
+        const uint32_t blks[] = {0u, 1u, 0xFFu, 0x100u, 0xFFFFu, 0x10000u, 0xFFFFFFFFu};
+        const uint32_t ks[] = {1u, 2u, 3u, 256u, 257u, 1024u, 65536u, 65537u, FountainEncoder::kMaxK};
+        std::vector<uint32_t> ss = {1u, 256u, 257u, 1408u, 65536u, 65537u, 16777216u, 16777217u,
+                                    0xFFFFFFFCu};
+        if (sizeof(size_t) > 4u) {
+            ss.push_back(0xFFFFFFFFu);
+        }
+        for (uint32_t K : ks) {
+            const uint32_t max_pid = K + FountainEncoder::max_repair_count(K) - 1u;
+            const uint32_t pids[] = {0u, 0xFFu, 0x100u, 0xFFFFu, 0x10000u, 0xFFFFFFu, 0x1000000u,
+                                     max_pid};
+            for (uint32_t blk : blks) {
+                for (uint32_t pid : pids) {
+                    for (uint32_t S : ss) {
+                        FountainPacketHeader mk{};
+                        const bool made = FountainPacketHeader::make(blk, pid, K, S, mk);
+                        REQUIRE(made);
+                        REQUIRE(mk.validate());
+                        REQUIRE(FountainEncoder::packet_wire_bytes(S, K, pid) != 0u);
+
+                        const size_t expect_sz = mk.compact_serialized_size();
+                        REQUIRE(expect_sz >= FountainPacketHeader::kMinCompactBytes);
+                        REQUIRE(expect_sz <= FountainPacketHeader::kMaxCompactBytes);
+
+                        uint8_t buf[24];
+                        std::memset(buf, 0xA5, sizeof(buf));
+                        size_t written = 12345u;
+                        REQUIRE(mk.serialize_compact(ByteSpan{buf, sizeof(buf)}, written) ==
+                                Status::Ok);
+                        REQUIRE(written == expect_sz);
+                        REQUIRE(FountainPacketHeader::compact_encoded_size_from_tag(buf[0]) ==
+                                expect_sz);
+                        // Trailing bytes past `written` MUST remain untouched
+                        for (size_t i = written; i < sizeof(buf); ++i) {
+                            REQUIRE(buf[i] == 0xA5u);
+                        }
+
+                        // Exact-size decode AND over-sized buffer (trailing payload bytes) decode
+                        FountainPacketHeader dec{};
+                        size_t consumed = 0u;
+                        REQUIRE(FountainPacketHeader::deserialize_compact(
+                                    ConstByteSpan{buf, expect_sz}, dec, consumed) == Status::Ok);
+                        REQUIRE(consumed == expect_sz);
+                        REQUIRE(dec.block_id == blk && dec.packet_id == pid && dec.k == K &&
+                                dec.payload_bytes == S);
+
+                        FountainPacketHeader dec2{};
+                        size_t consumed2 = 0u;
+                        REQUIRE(FountainPacketHeader::deserialize_compact(
+                                    ConstByteSpan{buf, sizeof(buf)}, dec2, consumed2) ==
+                                Status::Ok);
+                        REQUIRE(consumed2 == expect_sz);
+                        REQUIRE(dec2.block_id == blk && dec2.packet_id == pid && dec2.k == K &&
+                                dec2.payload_bytes == S);
+
+                        // Short-buffer rejection for BOTH serialize & deserialize (outputs untouched!)
+                        uint8_t short_buf[16];
+                        std::memset(short_buf, 0xCC, sizeof(short_buf));
+                        FountainPacketHeader sentinel{11u, 22u, 33u, 44u};
+                        size_t s_out = 777u;
+                        REQUIRE(mk.serialize_compact(ByteSpan{short_buf, expect_sz - 1u}, s_out) ==
+                                Status::InvalidSize);
+                        REQUIRE(s_out == 777u);
+                        for (uint8_t b : short_buf) REQUIRE(b == 0xCCu);
+                        REQUIRE(FountainPacketHeader::deserialize_compact(
+                                    ConstByteSpan{buf, expect_sz - 1u}, sentinel, s_out) ==
+                                Status::InvalidSize);
+                        REQUIRE(sentinel.block_id == 11u && sentinel.packet_id == 22u &&
+                                sentinel.k == 33u && sentinel.payload_bytes == 44u &&
+                                s_out == 777u);
+                    }
+                }
+            }
+        }
+    }
+
+    // 16d. Non-canonical width rejection, invalid fields, out-of-domain pids & Status precedence
+    {
+        auto expect_reject = [](const uint8_t* raw, size_t len, Status want) {
+            FountainPacketHeader sentinel{101u, 202u, 303u, 404u};
+            size_t cons = 888u;
+            REQUIRE(FountainPacketHeader::deserialize_compact(
+                        ConstByteSpan{raw, len}, sentinel, cons) == want);
+            REQUIRE(sentinel.block_id == 101u && sentinel.packet_id == 202u &&
+                    sentinel.k == 303u && sentinel.payload_bytes == 404u && cons == 888u);
+        };
+
+        // Helper to hand-craft arbitrary (possibly non-canonical) M1-Var encodings
+        auto build_raw = [](uint32_t blk_c, uint32_t blk, uint32_t pid_c, uint32_t pid,
+                            uint32_t k_c, uint32_t k_m1, uint32_t s_c, uint32_t s_m1,
+                            uint8_t out[16]) -> size_t {
+            out[0] = static_cast<uint8_t>(blk_c | (pid_c << 2u) | (k_c << 4u) | (s_c << 6u));
+            size_t pos = 1u;
+            auto put = [&](uint32_t v, size_t n) {
+                for (size_t i = 0u; i < n; ++i) out[pos++] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+            };
+            put(blk, (blk_c == 3u) ? 4u : blk_c);
+            put(pid, pid_c + 1u);
+            put(k_m1, k_c + 1u);
+            put(s_m1, s_c + 1u);
+            return pos;
+        };
+
+        uint8_t raw[16]{};
+        // Non-canonical block_id encodings
+        expect_reject(raw, build_raw(1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, raw), Status::InvalidArgument);
+        expect_reject(raw, build_raw(2u, 0xFFu, 0u, 0u, 0u, 0u, 0u, 0u, raw), Status::InvalidArgument);
+        expect_reject(raw, build_raw(3u, 0xFFFFu, 0u, 0u, 0u, 0u, 0u, 0u, raw), Status::InvalidArgument);
+        // Non-canonical packet_id encodings
+        expect_reject(raw, build_raw(0u, 0u, 1u, 0xFFu, 0u, 0u, 0u, 0u, raw), Status::InvalidArgument);
+        expect_reject(raw, build_raw(0u, 0u, 2u, 0xFFFFu, 0u, 0u, 0u, 0u, raw), Status::InvalidArgument);
+        expect_reject(raw, build_raw(0u, 0u, 3u, 0xFFFFFFu, 0u, 0u, 0u, 0u, raw), Status::InvalidArgument);
+        // Non-canonical k_m1 encodings + k_m1 == 0xFFFFFF (k == kMaxDomainSize) + k_code == 3
+        expect_reject(raw, build_raw(0u, 0u, 0u, 0u, 1u, 0xFFu, 0u, 0u, raw), Status::InvalidArgument);
+        expect_reject(raw, build_raw(0u, 0u, 0u, 0u, 2u, 0xFFFFu, 0u, 0u, raw), Status::InvalidArgument);
+        expect_reject(raw, build_raw(0u, 0u, 0u, 0u, 2u, 0xFFFFFFu, 0u, 0u, raw), Status::InvalidArgument);
+        for (uint32_t t = 0u; t < 256u; ++t) {
+            if (((t >> 4u) & 3u) == 3u) {
+                raw[0] = static_cast<uint8_t>(t);
+                expect_reject(raw, 16u, Status::InvalidArgument);
+            }
+        }
+        // Non-canonical s_m1 encodings + s_m1 == 0xFFFFFFFF (S wraparound)
+        expect_reject(raw, build_raw(0u, 0u, 0u, 0u, 0u, 0u, 1u, 0xFFu, raw), Status::InvalidArgument);
+        expect_reject(raw, build_raw(0u, 0u, 0u, 0u, 0u, 0u, 2u, 0xFFFFu, raw), Status::InvalidArgument);
+        expect_reject(raw, build_raw(0u, 0u, 0u, 0u, 0u, 0u, 3u, 0xFFFFFFu, raw), Status::InvalidArgument);
+        expect_reject(raw, build_raw(0u, 0u, 0u, 0u, 0u, 0u, 3u, 0xFFFFFFFFu, raw), Status::InvalidArgument);
+        // Out-of-domain packet_id for non-pow2 K=3 (T=4 -> max pid=0xFFFFFFFE) & K=kMaxK
+        expect_reject(raw, build_raw(0u, 0u, 3u, 0xFFFFFFFFu, 0u, 2u, 0u, 63u, raw),
+                      Status::InvalidArgument);
+        expect_reject(raw, build_raw(0u, 0u, 3u, 0xFFFFFFFFu, 2u, 0xFFFFFEu, 0u, 63u, raw),
+                      Status::InvalidArgument);
+        // On ILP32 (32-bit size_t), S in {0xFFFFFFFD..0xFFFFFFFF} overflows align_up(S, 4) ->
+        // packet_wire_bytes() == 0 -> validate() and compact/session decode MUST reject!
+        if constexpr (sizeof(size_t) == 4u) {
+            for (uint32_t bad_ilp32_s : {0xFFFFFFFDu, 0xFFFFFFFEu, 0xFFFFFFFFu}) {
+                FountainPacketHeader ih{0u, 0u, 1u, bad_ilp32_s};
+                REQUIRE(!ih.validate());
+                REQUIRE(ih.compact_serialized_size() == 0u);
+                REQUIRE(FountainEncoder::packet_wire_bytes(bad_ilp32_s, 1u, 0u) == 0u);
+                expect_reject(raw, build_raw(0u, 0u, 0u, 0u, 0u, 0u, 3u, bad_ilp32_s - 1u, raw),
+                              Status::InvalidArgument);
+                uint8_t z4[4]{};
+                FountainPacketHeader keep_i{7u, 8u, 9u, 10u};
+                REQUIRE(FountainPacketHeader::deserialize_session_id4(
+                            ConstByteSpan{z4, 4u}, 0u, 1u, bad_ilp32_s, keep_i) ==
+                        Status::InvalidArgument);
+                REQUIRE(keep_i.block_id == 7u && keep_i.packet_id == 8u && keep_i.k == 9u &&
+                        keep_i.payload_bytes == 10u);
+            }
+        }
+
+        // Invalid headers on serialize_compact
+        const FountainPacketHeader bad_hdrs[] = {
+            FountainPacketHeader{0u, 0u, 0u, 64u},
+            FountainPacketHeader{0u, 0u, kMaxDomainSize, 64u},
+            FountainPacketHeader{0u, 0u, 4u, 0u},
+            FountainPacketHeader{0u, 0xFFFFFFFFu, 3u, 64u},
+            FountainPacketHeader{0u, 0xFFFFFFFFu, FountainEncoder::kMaxK, 64u},
+        };
+        uint8_t out_buf[16];
+        std::memset(out_buf, 0x5Au, sizeof(out_buf));
+        size_t wr = 555u;
+        for (const auto& bh : bad_hdrs) {
+            REQUIRE(!bh.validate());
+            REQUIRE(bh.compact_serialized_size() == 0u);
+            REQUIRE(bh.serialize_compact(ByteSpan{out_buf, sizeof(out_buf)}, wr) ==
+                    Status::InvalidArgument);
+            REQUIRE(wr == 555u);
+            for (uint8_t b : out_buf) REQUIRE(b == 0x5Au);
+            // Short span < 4 still returns InvalidSize before field validation (and leaves outputs untouched)
+            REQUIRE(bh.serialize_compact(ByteSpan{out_buf, 3u}, wr) == Status::InvalidSize);
+            REQUIRE(wr == 555u);
+            for (uint8_t b : out_buf) REQUIRE(b == 0x5Au);
+        }
+
+        // Nullptr (default empty spans), short spans, pointer-range wrap (via range helper),
+        // and strict-aliasing-clean overlap checks across ALL 8 helpers, verifying EVERY
+        // writable output stays untouched on EVERY failure!
+        FountainPacketHeader good{500u, 1024u, 1024u, 1408u};
+        uint8_t valid_wire[16]{};
+        size_t valid_len = 0u;
+        REQUIRE(good.serialize_compact(ByteSpan{valid_wire, sizeof(valid_wire)}, valid_len) ==
+                Status::Ok);
+        REQUIRE(valid_len == 9u);
+
+        auto hdr_eq = [](const FountainPacketHeader& a, const FountainPacketHeader& b) -> bool {
+            return a.block_id == b.block_id && a.packet_id == b.packet_id &&
+                   a.k == b.k && a.payload_bytes == b.payload_bytes;
+        };
+        const FountainPacketHeader kSeedHdr{1u, 2u, 3u, 4u};
+        FountainPacketHeader tmp_hdr = kSeedHdr;
+        size_t tmp_sz = 321u;
+        auto check_untouched = [&]() {
+            REQUIRE(hdr_eq(tmp_hdr, kSeedHdr));
+            REQUIRE(tmp_sz == 321u);
+            for (uint8_t b : out_buf) REQUIRE(b == 0x5Au);
+        };
+
+        // Nullptr (valid default-constructed empty spans with data() == nullptr) -> InvalidArgument
+        const ByteSpan empty_mut{};
+        const ConstByteSpan empty_const{};
+        REQUIRE(good.serialize_compact(empty_mut, tmp_sz) == Status::InvalidArgument);
+        check_untouched();
+        REQUIRE(FountainPacketHeader::deserialize_compact(empty_const, tmp_hdr, tmp_sz) ==
+                Status::InvalidArgument);
+        check_untouched();
+        REQUIRE(good.serialize_session_id4(empty_mut) == Status::InvalidArgument);
+        check_untouched();
+        REQUIRE(FountainPacketHeader::deserialize_session_id4(
+                    empty_const, 0u, 1024u, 1408u, tmp_hdr) == Status::InvalidArgument);
+        check_untouched();
+        REQUIRE(good.serialize_session_blk16_id4(empty_mut) == Status::InvalidArgument);
+        check_untouched();
+        REQUIRE(FountainPacketHeader::deserialize_session_blk16_id4(
+                    empty_const, 1024u, 1408u, tmp_hdr) == Status::InvalidArgument);
+        check_untouched();
+        REQUIRE(good.serialize_session_blk32_id4(empty_mut) == Status::InvalidArgument);
+        check_untouched();
+        REQUIRE(FountainPacketHeader::deserialize_session_blk32_id4(
+                    empty_const, 1024u, 1408u, tmp_hdr) == Status::InvalidArgument);
+        check_untouched();
+
+        // Short spans -> InvalidSize (every writable buffer, header, and count remains untouched)
+        REQUIRE(FountainPacketHeader::deserialize_compact(
+                    ConstByteSpan{valid_wire, 0u}, tmp_hdr, tmp_sz) == Status::InvalidSize);
+        check_untouched();
+        REQUIRE(FountainPacketHeader::deserialize_compact(
+                    ConstByteSpan{valid_wire, 3u}, tmp_hdr, tmp_sz) == Status::InvalidSize);
+        check_untouched();
+        REQUIRE(good.serialize_session_id4(ByteSpan{out_buf, 3u}) == Status::InvalidSize);
+        check_untouched();
+        REQUIRE(FountainPacketHeader::deserialize_session_id4(
+                    ConstByteSpan{valid_wire, 3u}, 0u, 1024u, 1408u, tmp_hdr) == Status::InvalidSize);
+        check_untouched();
+        REQUIRE(good.serialize_session_blk16_id4(ByteSpan{out_buf, 5u}) == Status::InvalidSize);
+        check_untouched();
+        REQUIRE(FountainPacketHeader::deserialize_session_blk16_id4(
+                    ConstByteSpan{valid_wire, 5u}, 1024u, 1408u, tmp_hdr) == Status::InvalidSize);
+        check_untouched();
+        REQUIRE(good.serialize_session_blk32_id4(ByteSpan{out_buf, 7u}) == Status::InvalidSize);
+        check_untouched();
+        REQUIRE(FountainPacketHeader::deserialize_session_blk32_id4(
+                    ConstByteSpan{valid_wire, 7u}, 1024u, 1408u, tmp_hdr) == Status::InvalidSize);
+        check_untouched();
+
+        // Pointer wrap & defensive null checks directly via detail::fountain_check_disjoint_ranges
+        // (avoids violating std::span(ptr, count) valid-range preconditions!)
+        const size_t wrap_sz = std::numeric_limits<size_t>::max();
+        const void* const high_ptr =
+            reinterpret_cast<const void*>(std::numeric_limits<uintptr_t>::max() - uintptr_t{2u});
+        REQUIRE(detail::fountain_check_disjoint_ranges(out_buf, wrap_sz, &good, sizeof(good)) ==
+                Status::InvalidSize);
+        REQUIRE(detail::fountain_check_disjoint_ranges(&good, sizeof(good), out_buf, wrap_sz) ==
+                Status::InvalidSize);
+        REQUIRE(detail::fountain_check_disjoint_ranges(high_ptr, 4u, &good, sizeof(good)) ==
+                Status::InvalidSize);
+        REQUIRE(detail::fountain_check_disjoint_ranges(&good, sizeof(good), high_ptr, 4u) ==
+                Status::InvalidSize);
+        REQUIRE(detail::fountain_check_disjoint_ranges(nullptr, 4u, &good, sizeof(good)) ==
+                Status::InvalidArgument);
+        REQUIRE(detail::fountain_check_disjoint_ranges(&good, sizeof(good), nullptr, 4u) ==
+                Status::InvalidArgument);
+        REQUIRE(detail::fountain_check_disjoint_ranges(&good, sizeof(good), &good.block_id,
+                                                       sizeof(size_t)) == Status::InvalidArgument);
+        REQUIRE(detail::fountain_check_disjoint_ranges(&good, sizeof(good), &good.packet_id,
+                                                       sizeof(size_t)) == Status::InvalidArgument);
+
+        // Strict-aliasing-clean & object-lifetime-clean overlap checks (including full trailing-span
+        // overlap so trailing payload bytes past header width are also protected!)
+        // (1) Live FountainPacketHeader viewed as bytes (legal unsigned char / uint8_t aliasing)
+        FountainPacketHeader live_hdr = good;
+        uint8_t* const live_bytes = reinterpret_cast<uint8_t*>(&live_hdr);
+        REQUIRE(live_hdr.serialize_compact(ByteSpan{live_bytes, sizeof(live_hdr)}, tmp_sz) ==
+                Status::InvalidArgument);
+        REQUIRE(hdr_eq(live_hdr, good) && tmp_sz == 321u);
+        REQUIRE(live_hdr.serialize_session_id4(ByteSpan{live_bytes, sizeof(live_hdr)}) ==
+                Status::InvalidArgument);
+        REQUIRE(hdr_eq(live_hdr, good));
+        REQUIRE(live_hdr.serialize_session_blk16_id4(ByteSpan{live_bytes, sizeof(live_hdr)}) ==
+                Status::InvalidArgument);
+        REQUIRE(hdr_eq(live_hdr, good));
+        REQUIRE(live_hdr.serialize_session_blk32_id4(ByteSpan{live_bytes, sizeof(live_hdr)}) ==
+                Status::InvalidArgument);
+        REQUIRE(hdr_eq(live_hdr, good));
+
+        // (2) Trailing-span overlap on deserialize_* (valid wire in [0..8], live header in [16..31])
+        {
+            alignas(16) uint8_t ov_in[32];
+            std::memset(ov_in, 0xEE, sizeof(ov_in));
+            std::memcpy(ov_in, valid_wire, valid_len);
+            FountainPacketHeader* const h_tail =
+                ::new (static_cast<void*>(ov_in + 16u)) FountainPacketHeader{11u, 22u, 33u, 44u};
+            const FountainPacketHeader kTailSeed{11u, 22u, 33u, 44u};
+            REQUIRE(FountainPacketHeader::deserialize_compact(
+                        ConstByteSpan{ov_in, sizeof(ov_in)}, *h_tail, tmp_sz) ==
+                    Status::InvalidArgument);
+            REQUIRE(hdr_eq(*h_tail, kTailSeed) && tmp_sz == 321u);
+            REQUIRE(FountainPacketHeader::deserialize_session_id4(
+                        ConstByteSpan{ov_in, sizeof(ov_in)}, 0u, 1024u, 1408u, *h_tail) ==
+                    Status::InvalidArgument);
+            REQUIRE(hdr_eq(*h_tail, kTailSeed));
+            REQUIRE(FountainPacketHeader::deserialize_session_blk16_id4(
+                        ConstByteSpan{ov_in, sizeof(ov_in)}, 1024u, 1408u, *h_tail) ==
+                    Status::InvalidArgument);
+            REQUIRE(hdr_eq(*h_tail, kTailSeed));
+            REQUIRE(FountainPacketHeader::deserialize_session_blk32_id4(
+                        ConstByteSpan{ov_in, sizeof(ov_in)}, 1024u, 1408u, *h_tail) ==
+                    Status::InvalidArgument);
+            REQUIRE(hdr_eq(*h_tail, kTailSeed));
+        }
+
+        // (3) Trailing-span overlap on serialize_* (writable prefix [0..15], live header in [16..31])
+        {
+            alignas(16) uint8_t ov_out[32];
+            std::memset(ov_out, 0xDD, sizeof(ov_out));
+            FountainPacketHeader* const h_out =
+                ::new (static_cast<void*>(ov_out + 16u)) FountainPacketHeader(good);
+            auto check_prefix_dd = [&]() {
+                for (size_t i = 0u; i < 16u; ++i) REQUIRE(ov_out[i] == 0xDDu);
+                REQUIRE(hdr_eq(*h_out, good));
+                REQUIRE(tmp_sz == 321u);
+            };
+            REQUIRE(h_out->serialize_compact(ByteSpan{ov_out, sizeof(ov_out)}, tmp_sz) ==
+                    Status::InvalidArgument);
+            check_prefix_dd();
+            REQUIRE(h_out->serialize_session_id4(ByteSpan{ov_out, sizeof(ov_out)}) ==
+                    Status::InvalidArgument);
+            check_prefix_dd();
+            REQUIRE(h_out->serialize_session_blk16_id4(ByteSpan{ov_out, sizeof(ov_out)}) ==
+                    Status::InvalidArgument);
+            check_prefix_dd();
+            REQUIRE(h_out->serialize_session_blk32_id4(ByteSpan{ov_out, sizeof(ov_out)}) ==
+                    Status::InvalidArgument);
+            check_prefix_dd();
+        }
+
+        // (4) Trailing-span overlap with live size_t out_written / out_consumed in [16..23]
+        {
+            alignas(16) uint8_t ov_cnt[32];
+            std::memset(ov_cnt, 0xBB, sizeof(ov_cnt));
+            std::memcpy(ov_cnt, valid_wire, valid_len);
+            size_t* const c_tail = ::new (static_cast<void*>(ov_cnt + 16u)) size_t{999u};
+            REQUIRE(FountainPacketHeader::deserialize_compact(
+                        ConstByteSpan{ov_cnt, sizeof(ov_cnt)}, tmp_hdr, *c_tail) ==
+                    Status::InvalidArgument);
+            REQUIRE(hdr_eq(tmp_hdr, kSeedHdr) && *c_tail == 999u);
+
+            std::memset(ov_cnt, 0xBB, 16u);
+            REQUIRE(good.serialize_compact(ByteSpan{ov_cnt, sizeof(ov_cnt)}, *c_tail) ==
+                    Status::InvalidArgument);
+            for (size_t i = 0u; i < 16u; ++i) REQUIRE(ov_cnt[i] == 0xBBu);
+            for (size_t i = 16u + sizeof(size_t); i < sizeof(ov_cnt); ++i) {
+                REQUIRE(ov_cnt[i] == 0xBBu);
+            }
+            REQUIRE(*c_tail == 999u);
+        }
+
+        // (5) Direct ILP32 live header-member vs size_t count overlap at runtime
+        auto check_ilp32_rt = [&](auto& ilp_h) {
+            if constexpr (std::is_same_v<size_t, std::remove_reference_t<decltype(ilp_h.block_id)>>) {
+                REQUIRE(ilp_h.serialize_compact(ByteSpan{out_buf, sizeof(out_buf)}, ilp_h.block_id) ==
+                        Status::InvalidArgument);
+                REQUIRE(hdr_eq(ilp_h, good));
+                for (uint8_t b : out_buf) REQUIRE(b == 0x5Au);
+                REQUIRE(FountainPacketHeader::deserialize_compact(
+                            ConstByteSpan{valid_wire, valid_len}, ilp_h, ilp_h.packet_id) ==
+                        Status::InvalidArgument);
+                REQUIRE(hdr_eq(ilp_h, good));
+            }
+        };
+        FountainPacketHeader ilp_h = good;
+        check_ilp32_rt(ilp_h);
+
+        // Session M1-B6 block_id > 0xFFFF rejection & wire byte-order checks
+        FountainPacketHeader big_blk{0x10000u, 0x01020304u, 1024u, 1408u};
+        std::memset(out_buf, 0x33u, sizeof(out_buf));
+        REQUIRE(big_blk.serialize_session_blk16_id4(ByteSpan{out_buf, 6u}) ==
+                Status::InvalidArgument);
+        for (size_t i = 0u; i < 6u; ++i) REQUIRE(out_buf[i] == 0x33u);
+
+        FountainPacketHeader exact_s{0xABCDu, 0x11223344u, 1024u, 1408u};
+        uint8_t w4[4]{}, w6[6]{}, w8[8]{};
+        REQUIRE(exact_s.serialize_session_id4(ByteSpan{w4, 4u}) == Status::Ok);
+        REQUIRE(w4[0] == 0x44u && w4[1] == 0x33u && w4[2] == 0x22u && w4[3] == 0x11u);
+        REQUIRE(exact_s.serialize_session_blk16_id4(ByteSpan{w6, 6u}) == Status::Ok);
+        REQUIRE(w6[0] == 0xCDu && w6[1] == 0xABu && w6[2] == 0x44u && w6[3] == 0x33u &&
+                w6[4] == 0x22u && w6[5] == 0x11u);
+        REQUIRE(big_blk.serialize_session_blk32_id4(ByteSpan{w8, 8u}) == Status::Ok);
+        REQUIRE(w8[0] == 0x00u && w8[1] == 0x00u && w8[2] == 0x01u && w8[3] == 0x00u &&
+                w8[4] == 0x04u && w8[5] == 0x03u && w8[6] == 0x02u && w8[7] == 0x01u);
+        // Session decode rejects invalid session_k / session_s / out-of-domain pid (keep untouched after EACH!)
+        const FountainPacketHeader kKeepSeed{9u, 8u, 7u, 6u};
+        FountainPacketHeader keep = kKeepSeed;
+        REQUIRE(FountainPacketHeader::deserialize_session_id4(
+                    ConstByteSpan{w4, 4u}, 0u, 0u, 1408u, keep) == Status::InvalidArgument);
+        REQUIRE(hdr_eq(keep, kKeepSeed));
+        REQUIRE(FountainPacketHeader::deserialize_session_blk16_id4(
+                    ConstByteSpan{w6, 6u}, 1024u, 0u, keep) == Status::InvalidArgument);
+        REQUIRE(hdr_eq(keep, kKeepSeed));
+        uint8_t pid_ff[8] = {0x01u, 0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu};
+        REQUIRE(FountainPacketHeader::deserialize_session_blk16_id4(
+                    ConstByteSpan{pid_ff, 6u}, 3u, 64u, keep) == Status::InvalidArgument);
+        REQUIRE(hdr_eq(keep, kKeepSeed));
+        REQUIRE(FountainPacketHeader::deserialize_session_blk32_id4(
+                    ConstByteSpan{w8, 8u}, 0u, 1408u, keep) == Status::InvalidArgument);
+        REQUIRE(hdr_eq(keep, kKeepSeed));
+    }
+
+    // 16e. End-to-end FountainEncoder -> M1-Var / M1-S4 / M1-B6 / M1-B8 -> FountainDecoder
+    {
+        const uint32_t K = 100u;
+        const size_t S = 1409u;  // odd S across Tier 1 -> Tier 2 -> Tier 3
+        const uint32_t blk_id = 777u;
+        BlockFixture fx;
+        fx.init(K, S, 0x16E00000ull);
+
+        Workspace ews(FountainEncoder::required_workspace_bytes(K, S));
+        Workspace escr(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+        Workspace dws(FountainDecoder::required_workspace_bytes(K, S));
+        FountainEncoder enc;
+        FountainDecoder dec;
+        REQUIRE(enc.reset(K, S, ews) == Status::Ok);
+        REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+        REQUIRE(dec.reset(K, S, dws) == Status::Ok);
+
+        const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+        std::vector<uint8_t> datagram(FountainPacketHeader::kMaxCompactBytes + max_w);
+        // Mix 50 surviving source packets + 50 repairs spanning Tier 1, Tier 2, and Tier 3 (4B+333)
+        // using all 4 framing profiles cyclically!
+        for (uint32_t i = 0u; i < 50u; ++i) {
+            const uint32_t pid = i * 2u;
+            FountainPacketHeader h{};
+            REQUIRE(FountainPacketHeader::make(blk_id, pid, K, S, h));
+            size_t hlen = 0u;
+            const uint32_t mode = i & 3u;
+            if (mode == 0u) {
+                REQUIRE(h.serialize_compact(ByteSpan{datagram.data(), datagram.size()}, hlen) ==
+                        Status::Ok);
+            } else if (mode == 1u) {
+                REQUIRE(h.serialize_session_id4(ByteSpan{datagram.data(), datagram.size()}) ==
+                        Status::Ok);
+                hlen = FountainPacketHeader::kSessionId4Bytes;
+            } else if (mode == 2u) {
+                REQUIRE(h.serialize_session_blk16_id4(
+                            ByteSpan{datagram.data(), datagram.size()}) == Status::Ok);
+                hlen = FountainPacketHeader::kSessionBlk16Id4Bytes;
+            } else {
+                REQUIRE(h.serialize_session_blk32_id4(
+                            ByteSpan{datagram.data(), datagram.size()}) == Status::Ok);
+                hlen = FountainPacketHeader::kSessionBlk32Id4Bytes;
+            }
+            std::memcpy(datagram.data() + hlen, fx.src_ptrs[pid], S);
+
+            FountainPacketHeader rx{};
+            size_t rx_h = 0u;
+            if (mode == 0u) {
+                REQUIRE(FountainPacketHeader::deserialize_compact(
+                            ConstByteSpan{datagram.data(), hlen + S}, rx, rx_h) == Status::Ok);
+            } else if (mode == 1u) {
+                REQUIRE(FountainPacketHeader::deserialize_session_id4(
+                            ConstByteSpan{datagram.data(), hlen + S}, blk_id, K,
+                            static_cast<uint32_t>(S), rx) == Status::Ok);
+                rx_h = FountainPacketHeader::kSessionId4Bytes;
+            } else if (mode == 2u) {
+                REQUIRE(FountainPacketHeader::deserialize_session_blk16_id4(
+                            ConstByteSpan{datagram.data(), hlen + S}, K,
+                            static_cast<uint32_t>(S), rx) == Status::Ok);
+                rx_h = FountainPacketHeader::kSessionBlk16Id4Bytes;
+            } else {
+                REQUIRE(FountainPacketHeader::deserialize_session_blk32_id4(
+                            ConstByteSpan{datagram.data(), hlen + S}, K,
+                            static_cast<uint32_t>(S), rx) == Status::Ok);
+                rx_h = FountainPacketHeader::kSessionBlk32Id4Bytes;
+            }
+            REQUIRE(rx_h == hlen && rx.block_id == blk_id && rx.packet_id == pid && rx.k == K &&
+                    rx.payload_bytes == S);
+            const size_t wl = FountainEncoder::packet_wire_bytes(rx.payload_bytes, rx.k, rx.packet_id);
+            REQUIRE(wl == S);
+            REQUIRE(dec.add_packet(rx.packet_id, datagram.data() + rx_h, wl) == Status::Ok);
+        }
+
+        const uint32_t rep_bases[3] = {0u, 200u, 4000000333u - next_pow2(K)};
+        for (uint32_t j = 0u; j < 50u; ++j) {
+            const uint32_t ridx = rep_bases[j % 3u] + (j / 3u);
+            const uint32_t pid = FountainEncoder::repair_packet_id(K, ridx);
+            FountainPacketHeader h{};
+            REQUIRE(FountainPacketHeader::make(blk_id, pid, K, S, h));
+            size_t hlen = 0u;
+            REQUIRE(h.serialize_compact(ByteSpan{datagram.data(), datagram.size()}, hlen) ==
+                    Status::Ok);
+            size_t plen = 0u;
+            escr.reset();
+            REQUIRE(enc.emit_repair(ridx, datagram.data() + hlen, escr, &plen) == Status::Ok);
+
+            FountainPacketHeader rx{};
+            size_t rx_h = 0u;
+            REQUIRE(FountainPacketHeader::deserialize_compact(
+                        ConstByteSpan{datagram.data(), hlen + plen}, rx, rx_h) == Status::Ok);
+            REQUIRE(rx_h == hlen && rx.packet_id == pid);
+            const size_t expected_wl =
+                FountainEncoder::packet_wire_bytes(rx.payload_bytes, rx.k, rx.packet_id);
+            REQUIRE(expected_wl == plen);
+            REQUIRE(dec.add_packet(rx.packet_id, datagram.data() + rx_h, expected_wl) ==
+                    Status::Ok);
+        }
+        REQUIRE(dec.can_decode());
+        std::vector<uint8_t> rec_buf(static_cast<size_t>(K) * S, 0u);
+        std::vector<uint8_t*> rec_ptrs(K);
+        for (uint32_t i = 0u; i < K; ++i) rec_ptrs[i] = rec_buf.data() + static_cast<size_t>(i) * S;
+        REQUIRE(dec.decode(rec_ptrs.data()) == Status::Ok);
+        for (uint32_t i = 0u; i < K; ++i) {
+            REQUIRE(std::memcmp(rec_ptrs[i], fx.src_ptrs[i], S) == 0);
+        }
+    }
+}
+
+void test_fountain_cache_policy() {
+    using namespace serval;
+    std::printf("[Test 17] FountainEncoder Opt-In FountainCachePolicy (Full/NoDfs/Minimal RAM & Parity)...\n");
+
+    // 17a. Zero sizeof / ABI growth verification across LP64, i386, and x32
+    static_assert(sizeof(FountainCachePolicy) == 1u);
+#if defined(__x86_64__) && !defined(__ILP32__)
+    static_assert(sizeof(FountainConfig) == 48u);
+    static_assert(sizeof(FountainEncoder) == 320u);
+#elif defined(__i386__)
+    static_assert(sizeof(FountainConfig) == 32u);
+    static_assert(sizeof(FountainEncoder) == 212u);
+#elif defined(__x86_64__) && defined(__ILP32__)
+    static_assert(sizeof(FountainConfig) == 32u);
+    static_assert(sizeof(FountainEncoder) == 216u);
+#endif
+
+    // 17b. Persistent RAM footprint reduction (including K=16,384, S=64 KiB: 3.01 -> 2.01 -> 1.004 GiB)
+    {
+        if constexpr (sizeof(size_t) >= 8u) {
+            const size_t full_64k = FountainEncoder::required_workspace_bytes(
+                16384u, 65536u, FountainCachePolicy::Full);
+            const size_t def_64k = FountainEncoder::required_workspace_bytes(16384u, 65536u);
+            const size_t nodfs_64k = FountainEncoder::required_workspace_bytes(
+                16384u, 65536u, FountainCachePolicy::NoDfs);
+            const size_t min_64k = FountainEncoder::required_workspace_bytes(
+                16384u, 65536u, FountainCachePolicy::Minimal);
+            REQUIRE(full_64k == def_64k);
+            REQUIRE(full_64k > size_t{3000000000ull});
+            REQUIRE(nodfs_64k < full_64k - size_t{1000000000ull});
+            REQUIRE(min_64k < nodfs_64k - size_t{1000000000ull});
+            REQUIRE(min_64k < size_t{1100000000ull});
+            // >= 66% RAM savings under Minimal vs Full
+            REQUIRE(min_64k * size_t{3u} <= full_64k + size_t{4u} * 1024u * 1024u);
+        }
+
+        for (uint32_t K : {1u, 16u, 32u, 64u, 1024u, 65537u}) {
+            for (size_t S : {size_t{13u}, size_t{1408u}, size_t{1409u}}) {
+                const size_t rf = FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::Full);
+                const size_t rdef = FountainEncoder::required_workspace_bytes(K, S);
+                const size_t rn = FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::NoDfs);
+                const size_t rm = FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::Minimal);
+                REQUIRE(rf == rdef);
+                REQUIRE(rm > 0u && rm <= rn && rn <= rf);
+                if (K >= 32u) {
+                    REQUIRE(rn < rf);
+                }
+                if (K >= 2u) {
+                    REQUIRE(rm < rn);
+                }
+                const size_t sf = FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::Full);
+                const size_t sdef = FountainEncoder::required_emit_scratch_bytes(K, S, 1u);
+                const size_t sn = FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::NoDfs);
+                const size_t sm = FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::Minimal);
+                REQUIRE(sf == sdef);
+                REQUIRE(sf == sn);
+                REQUIRE(sm > 0u && sm <= sf);
+            }
+        }
+
+        // Decoupling from Full's 3x persistent sum: choose (K, S) where poly_bytes fits in size_t
+        // (~0.5 * SIZE_MAX) while Full's 3x sum overflows size_t -> Full returns 0, Minimal > 0,
+        // and required_emit_scratch_bytes returns > 0!
+        const uint32_t k_decouple = 65536u;
+        const size_t s_decouple =
+            (sizeof(size_t) >= 8u) ? (size_t{1u} << 47u) : (size_t{1u} << 15u);
+        REQUIRE(FountainEncoder::required_workspace_bytes(
+                    k_decouple, s_decouple, FountainCachePolicy::Full) == 0u);
+        REQUIRE(FountainEncoder::required_workspace_bytes(
+                    k_decouple, s_decouple, FountainCachePolicy::Minimal) > 0u);
+        REQUIRE(FountainEncoder::required_emit_scratch_bytes(
+                    k_decouple, s_decouple, 1u, FountainCachePolicy::Minimal) > 0u);
+        REQUIRE(FountainEncoder::required_emit_scratch_bytes(k_decouple, s_decouple, 1u) > 0u);
+        REQUIRE(FountainEncoder::required_emit_set_scratch_bytes(k_decouple, s_decouple, 16u, 1u) >
+                0u);
+    }
+
+    // 17c. Invalid enum rejection, exact cache_policy() across K=1/16/1024, failed reset, and moves
+    {
+        const FountainCachePolicy bad_policies[] = {
+            static_cast<FountainCachePolicy>(3u),
+            static_cast<FountainCachePolicy>(255u),
+        };
+        FountainConfig cfg{};
+        Workspace ws(FountainEncoder::required_workspace_bytes(64u, 1408u));
+        FountainEncoder enc;
+        REQUIRE(enc.cache_policy() == FountainCachePolicy::Full);
+
+        for (FountainCachePolicy bp : bad_policies) {
+            REQUIRE(FountainEncoder::required_workspace_bytes(64u, 1408u, bp) == 0u);
+            REQUIRE(FountainEncoder::required_workspace_bytes(64u, 1408u, cfg, bp) == 0u);
+            REQUIRE(FountainEncoder::required_emit_scratch_bytes(64u, 1408u, 1u, bp) == 0u);
+            REQUIRE(FountainEncoder::required_emit_scratch_bytes(1u, 1408u, 1u, bp) == 0u);
+            const Workspace::Mark m0 = ws.mark();
+            REQUIRE(enc.reset(64u, 1408u, ws, bp) == Status::InvalidArgument);
+            REQUIRE(enc.reset(64u, 1408u, ws, cfg, bp) == Status::InvalidArgument);
+            REQUIRE(ws.mark().offset == m0.offset);
+            REQUIRE(!enc.initialized());
+        }
+
+        // Exact policy retention even at K=1, K=16, and single_emit_cache_rows == 0 (no aliasing!)
+        FountainConfig nocache{};
+        nocache.single_emit_cache_rows = 0u;
+        for (uint32_t K : {1u, 16u, 32u, 64u}) {
+            for (FountainCachePolicy pol :
+                 {FountainCachePolicy::Full, FountainCachePolicy::NoDfs,
+                  FountainCachePolicy::Minimal}) {
+                Workspace pws(FountainEncoder::required_workspace_bytes(K, 1408u, nocache, pol));
+                FountainEncoder pe;
+                REQUIRE(pe.reset(K, 1408u, pws, nocache, pol) == Status::Ok);
+                REQUIRE(pe.cache_policy() == pol);
+
+                // Failed reset must preserve prior initialized state, cache_policy(), and nonzero mark!
+                Workspace tiny(8u);
+                REQUIRE(pe.reset(K, 1408u, tiny, FountainCachePolicy::Full) ==
+                        Status::WorkspaceTooSmall);
+                REQUIRE(pe.initialized() && pe.cache_policy() == pol);
+                const size_t live_used = pws.used();
+                REQUIRE(live_used > 0u);
+                REQUIRE(pe.reset(K, 1408u, pws, static_cast<FountainCachePolicy>(7u)) ==
+                        Status::InvalidArgument);
+                REQUIRE(pws.used() == live_used);
+                REQUIRE(pe.initialized() && pe.cache_policy() == pol);
+
+                // Move constructor & move assignment preserve cache_policy() and reset moved-from
+                FountainEncoder pe2(std::move(pe));
+                REQUIRE(!pe.initialized() && pe.cache_policy() == FountainCachePolicy::Full);
+                REQUIRE(pe2.initialized() && pe2.cache_policy() == pol);
+                FountainEncoder pe3;
+                pe3 = std::move(pe2);
+                REQUIRE(!pe2.initialized() && pe2.cache_policy() == FountainCachePolicy::Full);
+                REQUIRE(pe3.initialized() && pe3.cache_policy() == pol);
+            }
+        }
+    }
+
+    // 17d. Bit-exact emission parity across Full, NoDfs, and Minimal (all tiers, all 4 emit APIs,
+    //      streaming + bulk encode, odd S, 4B+333, and 4-thread parallel_for!)
+    {
+        ThreadPool pool(4u);
+        const ParallelForFn pf = pool.parallel_for_fn();
+        Workspace zero_scr(0u);
+
+        for (uint32_t K : {1u, 16u, 32u, 64u, 128u, 256u, 1000u, 1024u}) {
+            const uint32_t T = next_pow2(K);
+            const uint32_t log_t = ceil_log2(K);
+            for (size_t S : {size_t{1u}, size_t{13u}, size_t{1409u}}) {
+                const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x17D00000ull ^ (uint64_t{K} << 16u) ^ S);
+
+                Workspace ws_full(
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+                Workspace sc_full(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 4u, FountainCachePolicy::Full));
+                FountainEncoder enc_full;
+                REQUIRE(enc_full.reset(K, S, ws_full, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc_full.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+
+                for (FountainCachePolicy pol :
+                     {FountainCachePolicy::NoDfs, FountainCachePolicy::Minimal}) {
+                    Workspace ws_p(FountainEncoder::required_workspace_bytes(K, S, pol));
+                    Workspace sc_p(FountainEncoder::required_emit_scratch_bytes(K, S, 4u, pol));
+                    FountainEncoder enc_p;
+                    REQUIRE(enc_p.reset(K, S, ws_p, pol) == Status::Ok);
+                    REQUIRE(enc_p.cache_policy() == pol);
+
+                    // Streaming add_source_packet + finalize_source for NoDfs, bulk encode_block for Minimal
+                    if (pol == FountainCachePolicy::NoDfs) {
+                        for (uint32_t i = 0u; i < K; ++i) {
+                            REQUIRE(enc_p.add_source_packet(i, fx.src_ptrs[i]) == Status::Ok);
+                        }
+                        REQUIRE(enc_p.finalize_source(pf) == Status::Ok);
+                    } else {
+                        REQUIRE(enc_p.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                    }
+
+                    // (1) emit_repair & emit_repair_planes (direct 4-plane compare against Full!)
+                    const size_t L = enc_p.plane_bytes();
+                    std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                    std::vector<uint8_t> rp0(L), rp1(L), rp2(L), rp3(L);
+                    QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+                    QuarterPlaneView qv_ref{{rp0.data(), rp1.data(), rp2.data(), rp3.data()}, L, L};
+                    std::vector<uint8_t> got(max_w), ref(max_w), oracle(max_w);
+
+                    const uint32_t starts[] = {T, 65536u - 4u, 1000000u, 4000000333u};
+                    for (uint32_t sc0 : starts) {
+                        if (sc0 < T) continue;
+                        const uint32_t r0 = sc0 - T;
+                        for (uint32_t i = 0u; i < 24u; ++i) {
+                            const uint32_t ridx = r0 + i;
+                            const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, ridx);
+                            if ((i % 5u) == 3u) {
+                                sc_full.reset();
+                                REQUIRE(enc_full.emit_repair_planes(ridx, qv_ref, sc_full) ==
+                                        Status::Ok);
+                                sc_p.reset();
+                                REQUIRE(enc_p.emit_repair_planes(ridx, qv, sc_p) == Status::Ok);
+                                REQUIRE(std::memcmp(p0.data(), rp0.data(), L) == 0);
+                                REQUIRE(std::memcmp(p1.data(), rp1.data(), L) == 0);
+                                REQUIRE(std::memcmp(p2.data(), rp2.data(), L) == 0);
+                                REQUIRE(std::memcmp(p3.data(), rp3.data(), L) == 0);
+                            } else {
+                                sc_full.reset();
+                                REQUIRE(enc_full.emit_repair(ridx, ref.data(), sc_full) ==
+                                        Status::Ok);
+                                sc_p.reset();
+                                size_t gw = 0u;
+                                REQUIRE(enc_p.emit_repair(ridx, got.data(), sc_p, &gw) ==
+                                        Status::Ok);
+                                REQUIRE(gw == wl);
+                                REQUIRE(std::memcmp(got.data(), ref.data(), wl) == 0);
+                            }
+                        }
+                    }
+
+                    // (2) Verify exact cache-presence contract with zero_scr at K >= 64
+                    if (K >= 64u) {
+                        const uint32_t probe_r = (T < 256u) ? (256u - T) : 0u;  // Tier 2
+                        sc_p.reset();
+                        REQUIRE(enc_p.emit_repair(probe_r, got.data(), sc_p) == Status::Ok);
+                        if (pol == FountainCachePolicy::Minimal) {
+                            // Minimal disables cache_plane_ and dfs_dual_ -> zero_scr fails!
+                            REQUIRE(enc_p.emit_repair(probe_r + 1u, got.data(), zero_scr) ==
+                                    Status::WorkspaceTooSmall);
+                            REQUIRE(enc_p.emit_repair_planes(probe_r + 1u, qv, zero_scr) ==
+                                    Status::WorkspaceTooSmall);
+                        } else {
+                            // NoDfs keeps 16-row cache_plane_ (1..15 hit zero_scr) but omits
+                            // dfs_dual_ (16 needs scratch)!
+                            REQUIRE(enc_p.emit_repair(probe_r + 1u, got.data(), zero_scr) ==
+                                    Status::Ok);
+                            REQUIRE(enc_p.emit_repair(probe_r + 16u, got.data(), zero_scr) ==
+                                    Status::WorkspaceTooSmall);
+                        }
+                    }
+
+                    // (3) emit_repair_batch (serial + 4-thread parallel_for, straddling epochs & 4B+333)
+                    for (uint32_t bstart : {uint32_t{0u}, uint32_t{65536u - 16u - T},
+                                            uint32_t{4000000333u - T}}) {
+                        if (bstart > FountainEncoder::max_repair_count(K) - 272u) continue;
+                        const uint32_t bcnt = 272u;
+                        std::vector<uint8_t> b_ref(bcnt * max_w), b_got(bcnt * max_w);
+                        std::vector<uint8_t*> bp_ref(bcnt), bp_got(bcnt);
+                        for (uint32_t i = 0u; i < bcnt; ++i) {
+                            bp_ref[i] = b_ref.data() + i * max_w;
+                            bp_got[i] = b_got.data() + i * max_w;
+                        }
+                        sc_full.reset();
+                        REQUIRE(enc_full.emit_repair_batch(bstart, bcnt, bp_ref.data(), sc_full,
+                                                           pf) == Status::Ok);
+                        sc_p.reset();
+                        REQUIRE(enc_p.emit_repair_batch(bstart, bcnt, bp_got.data(), sc_p, pf) ==
+                                Status::Ok);
+                        for (uint32_t i = 0u; i < bcnt; ++i) {
+                            const size_t wl =
+                                FountainEncoder::repair_wire_bytes_for_index(S, K, bstart + i);
+                            REQUIRE(std::memcmp(bp_got[i], bp_ref[i], wl) == 0);
+                        }
+                        // Independent GF(2^32) oracle spot check
+                        eval_poly_direct_gf32_oracle(enc_p.polynomial_planes(), K, T, log_t, S,
+                                                     T + bstart + 17u, oracle.data());
+                        const size_t wl17 =
+                            FountainEncoder::repair_wire_bytes_for_index(S, K, bstart + 17u);
+                        REQUIRE(std::memcmp(bp_got[17u], oracle.data(), wl17) == 0);
+                    }
+
+                    // (4) emit_repair_set (cross-tier scattered set with duplicates, 4-thread)
+                    const uint32_t set_ids[8] = {
+                        0u,
+                        (256u >= T) ? (256u - T) : 1u,
+                        (65536u >= T) ? (65536u - T) : 2u,
+                        4000000333u - T,
+                        0u,
+                        FountainEncoder::max_repair_count(K) - 1u,
+                        1000000u - T,
+                        4000000333u - T,
+                    };
+                    std::vector<uint8_t> s_ref(8u * max_w), s_got(8u * max_w);
+                    std::vector<uint8_t*> sp_ref(8u), sp_got(8u);
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        sp_ref[i] = s_ref.data() + i * max_w;
+                        sp_got[i] = s_got.data() + i * max_w;
+                    }
+                    Workspace set_sc(FountainEncoder::required_emit_set_scratch_bytes(K, S, 8u, 4u));
+                    REQUIRE(enc_full.emit_repair_set(set_ids, 8u, sp_ref.data(), set_sc, pf) ==
+                            Status::Ok);
+                    set_sc.reset();
+                    REQUIRE(enc_p.emit_repair_set(set_ids, 8u, sp_got.data(), set_sc, pf) ==
+                            Status::Ok);
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        const size_t wl =
+                            FountainEncoder::repair_wire_bytes_for_index(S, K, set_ids[i]);
+                        REQUIRE(std::memcmp(sp_got[i], sp_ref[i], wl) == 0);
+                    }
+                }
+            }
+        }
+
+        // Large-T (T > 65,536) parity check: K = 65537, S = 13 comparing ALL 4 emit APIs across
+        // Full, NoDfs, and Minimal against ONE shared Full reference + direct GF(2^32) oracle!
+        {
+            const uint32_t K = 65537u;
+            const uint32_t T = next_pow2(K);
+            const uint32_t log_t = ceil_log2(K);
+            const size_t S = 13u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x17D65537ull);
+
+            Workspace ws_ref(
+                FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc_ref(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 1u, FountainCachePolicy::Full));
+            FountainEncoder enc_ref;
+            REQUIRE(enc_ref.reset(K, S, ws_ref, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc_ref.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly_ref = enc_ref.polynomial_planes();
+            const size_t L_hi = enc_ref.plane_bytes();
+
+            const uint32_t r0 = 65536u - 16u;  // straddles epoch 2 -> epoch 3
+            const uint32_t set_hi[4] = {0u, r0 + 15u, r0 + 16u, 4000000333u - T};
+            std::vector<uint8_t> b_ref(32u * wl), s_ref(4u * wl), oracle(wl);
+            std::vector<uint8_t*> bp_ref(32u), sp_ref(4u);
+            for (uint32_t i = 0u; i < 32u; ++i) bp_ref[i] = b_ref.data() + i * wl;
+            for (uint32_t i = 0u; i < 4u; ++i) sp_ref[i] = s_ref.data() + i * wl;
+
+            sc_ref.reset();
+            REQUIRE(enc_ref.emit_repair_batch(r0, 32u, bp_ref.data(), sc_ref) == Status::Ok);
+            Workspace set_sc_hi(FountainEncoder::required_emit_set_scratch_bytes(K, S, 4u, 1u));
+            REQUIRE(enc_ref.emit_repair_set(set_hi, 4u, sp_ref.data(), set_sc_hi) == Status::Ok);
+            std::vector<uint8_t> single_ref(wl), packed_ref(wl);
+            for (uint32_t idx : {0u, 15u, 16u, 31u}) {
+                eval_poly_direct_gf32_oracle(poly_ref, K, T, log_t, S, T + r0 + idx, oracle.data());
+                REQUIRE(std::memcmp(bp_ref[idx], oracle.data(), wl) == 0);
+                sc_ref.reset();
+                REQUIRE(enc_ref.emit_repair(r0 + idx, single_ref.data(), sc_ref) == Status::Ok);
+                REQUIRE(std::memcmp(single_ref.data(), oracle.data(), wl) == 0);
+            }
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                eval_poly_direct_gf32_oracle(poly_ref, K, T, log_t, S, T + set_hi[i], oracle.data());
+                REQUIRE(std::memcmp(sp_ref[i], oracle.data(), wl) == 0);
+            }
+
+            std::vector<uint8_t> rp0(L_hi), rp1(L_hi), rp2(L_hi), rp3(L_hi);
+            QuarterPlaneView qv_ref{{rp0.data(), rp1.data(), rp2.data(), rp3.data()}, L_hi, L_hi};
+            sc_ref.reset();
+            REQUIRE(enc_ref.emit_repair_planes(r0 + 16u, qv_ref, sc_ref) == Status::Ok);
+            fountain_pack_from_planes(rp0.data(), rp1.data(), rp2.data(), rp3.data(), S, wl,
+                                      packed_ref.data());
+            eval_poly_direct_gf32_oracle(poly_ref, K, T, log_t, S, T + r0 + 16u, oracle.data());
+            REQUIRE(std::memcmp(packed_ref.data(), oracle.data(), wl) == 0);
+
+            for (FountainCachePolicy pol :
+                 {FountainCachePolicy::NoDfs, FountainCachePolicy::Minimal}) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u, pol));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+                std::vector<uint8_t> bbuf(32u * wl), sbuf(4u * wl), out(wl);
+                std::vector<uint8_t*> bptrs(32u), sptrs(4u);
+                for (uint32_t i = 0u; i < 32u; ++i) bptrs[i] = bbuf.data() + i * wl;
+                for (uint32_t i = 0u; i < 4u; ++i) sptrs[i] = sbuf.data() + i * wl;
+
+                // 1) emit_repair_batch vs shared Full reference
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch(r0, 32u, bptrs.data(), sc) == Status::Ok);
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    REQUIRE(std::memcmp(bptrs[i], bp_ref[i], wl) == 0);
+                }
+                // 2) emit_repair vs shared Full reference
+                for (uint32_t idx : {0u, 15u, 16u, 31u}) {
+                    sc.reset();
+                    REQUIRE(enc.emit_repair(r0 + idx, out.data(), sc) == Status::Ok);
+                    REQUIRE(std::memcmp(out.data(), bp_ref[idx], wl) == 0);
+                }
+                // 3) emit_repair_planes (all 4 planes) vs shared Full reference
+                std::vector<uint8_t> p0(L_hi), p1(L_hi), p2(L_hi), p3(L_hi);
+                QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L_hi, L_hi};
+                sc.reset();
+                REQUIRE(enc.emit_repair_planes(r0 + 16u, qv, sc) == Status::Ok);
+                REQUIRE(std::memcmp(p0.data(), rp0.data(), L_hi) == 0);
+                REQUIRE(std::memcmp(p1.data(), rp1.data(), L_hi) == 0);
+                REQUIRE(std::memcmp(p2.data(), rp2.data(), L_hi) == 0);
+                REQUIRE(std::memcmp(p3.data(), rp3.data(), L_hi) == 0);
+                // 4) emit_repair_set vs shared Full reference
+                set_sc_hi.reset();
+                REQUIRE(enc.emit_repair_set(set_hi, 4u, sptrs.data(), set_sc_hi) == Status::Ok);
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    REQUIRE(std::memcmp(sptrs[i], sp_ref[i], wl) == 0);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -6185,6 +7228,8 @@ int main() {
     test_span_helpers_and_workspace_overloads();
     test_diode_additive_epoch_rebase_and_dfs();
     test_sequential_single_emit_dfs_promotion();
+    test_compact_framing_m1_var_and_session();
+    test_fountain_cache_policy();
 
     std::printf("ALL Mode 1 Fountain tests PASSED (%llu assertions).\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

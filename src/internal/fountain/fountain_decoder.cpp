@@ -149,6 +149,12 @@ namespace {
 inline constexpr size_t kMaxCauchyTileElems = 65536u;
 inline constexpr uint32_t kMaxThreadsBudget = 128u;
 inline constexpr size_t kMinParallelSlabAlign = kCacheLineBytes;
+inline constexpr size_t kSparseMergeMaxTileBytes = 256u;
+
+static_assert(kSparseMergeMaxTileBytes >= kCacheLineBytes &&
+                  (kSparseMergeMaxTileBytes % kCacheLineBytes) == 0u &&
+                  (kSparseMergeMaxTileBytes % kSimdAlignment) == 0u,
+              "kSparseMergeMaxTileBytes must be a positive multiple of cache-line and SIMD alignment");
 
 [[nodiscard]] inline bool add_checked(size_t a, size_t b, size_t& out) noexcept {
     if (a > std::numeric_limits<size_t>::max() - b) {
@@ -787,48 +793,67 @@ inline void compute_slab_bounds(size_t simd_bytes,
     }
 
     auto tier_merge_bytes = [&](Tier tier, uint32_t groups, size_t& out) noexcept -> bool {
-        const uint32_t target_slabs = ceil_div_u32(threads, groups);
-        const size_t num_slabs = compute_slab_count(simd_bytes, min_slab, target_slabs);
-        const size_t max_slab_w = max_slab_width(simd_bytes, num_slabs);
-
-        // Explicitly guard the 4 * next_pow2(K) * planes * align_up(max_slab_w, 32) + 16384
-        // merge recursion bound against size_t wraparound before trusting poly's estimator.
-        if (max_slab_w > std::numeric_limits<size_t>::max() - (kSimdAlignment - 1u)) {
-            return false;
-        }
-        const size_t aligned_w = align_up(max_slab_w, kSimdAlignment);
+        // Explicitly guard the historical untiled merge recursion bound once against the unsplit
+        // simd_bytes (independent of threads) so pathological (K, S) such as (9, 2^58) continue
+        // to return 0 / Status::InvalidSize for ALL max_threads, without falsely rejecting
+        // representable 32-bit multi-thread tiled workspaces (e.g. K=8193, S=65024, 4T).
         size_t est_rows = 0u;
         size_t est_planes = 0u;
-        size_t est_bytes = 0u;
+        size_t untiled_est_bytes = 0u;
         if (!mul_checked(size_t{4u}, t_sz, est_rows) ||
             !mul_checked(est_rows, static_cast<size_t>(tier_planes(tier)), est_planes) ||
-            !mul_checked(est_planes, aligned_w, est_bytes) ||
-            !add_checked(est_bytes, size_t{16384u}, est_bytes) ||
-            est_bytes > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u)) {
+            !mul_checked(est_planes, simd_bytes, untiled_est_bytes) ||
+            !add_checked(untiled_est_bytes, size_t{16384u}, untiled_est_bytes) ||
+            untiled_est_bytes > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u)) {
             return false;
         }
 
-        const size_t raw_est = poly::sparse_payload_merge_scratch_bytes(tier, K, max_slab_w);
-        if (is_saturated_size(raw_est)) {
-            return false;
-        }
-        const size_t per_task_raw = std::max(raw_est, est_bytes);
-        if (per_task_raw > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u)) {
-            return false;
-        }
-        const size_t per_task =
-            std::max<size_t>(kWorkspaceAlignment, align_up(per_task_raw, kWorkspaceAlignment));
+        // Step 3 (C2) column-tiles each worker's [b0, b1) slice into <= kSparseMergeMaxTileBytes
+        // (256 B) strips, reusing task_buf across tiles with identical column-independent output.
+        // Take the maximum tiled pool requirement across all permitted slab counts 1..max_num_slabs
+        // (<= kMaxThreadsBudget = 128) so required_workspace_bytes is monotonically non-decreasing
+        // in max_threads and reset()'s kMaxThreadsBudget cap always upper-bounds every T <= 128.
+        const uint32_t target_slabs = ceil_div_u32(threads, groups);
+        const size_t max_num_slabs = compute_slab_count(simd_bytes, min_slab, target_slabs);
+        size_t max_out = 0u;
+        for (size_t slabs = 1u; slabs <= max_num_slabs; ++slabs) {
+            const size_t max_slab_w = max_slab_width(simd_bytes, slabs);
+            const size_t tiled_w = std::min<size_t>(max_slab_w, kSparseMergeMaxTileBytes);
+            const size_t tiled_aligned_w = align_up(tiled_w, kSimdAlignment);
+            size_t est_bytes = 0u;
+            if (!mul_checked(est_planes, tiled_aligned_w, est_bytes) ||
+                !add_checked(est_bytes, size_t{16384u}, est_bytes) ||
+                est_bytes > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u)) {
+                return false;
+            }
 
-        size_t tasks = 0u;
-        size_t req = 0u;
-        size_t task_meta = 0u;
-        if (!mul_checked(static_cast<size_t>(groups), num_slabs, tasks) ||
-            !mul_checked(tasks, per_task, req) ||
-            !mul_checked(tasks, sizeof(uint8_t*) + sizeof(size_t) * 2u, task_meta) ||
-            task_meta > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u) ||
-            !add_checked(req, align_up(task_meta, kWorkspaceAlignment), out)) {
-            return false;
+            const size_t raw_est = poly::sparse_payload_merge_scratch_bytes(tier, K, tiled_w);
+            if (is_saturated_size(raw_est)) {
+                return false;
+            }
+            const size_t per_task_raw = std::max(raw_est, est_bytes);
+            if (per_task_raw > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u)) {
+                return false;
+            }
+            const size_t per_task =
+                std::max<size_t>(kWorkspaceAlignment, align_up(per_task_raw, kWorkspaceAlignment));
+
+            size_t tasks = 0u;
+            size_t req = 0u;
+            size_t task_meta = 0u;
+            size_t cand = 0u;
+            if (!mul_checked(static_cast<size_t>(groups), slabs, tasks) ||
+                !mul_checked(tasks, per_task, req) ||
+                !mul_checked(tasks, sizeof(uint8_t*) + sizeof(size_t) * 2u, task_meta) ||
+                task_meta > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u) ||
+                !add_checked(req, align_up(task_meta, kWorkspaceAlignment), cand)) {
+                return false;
+            }
+            if (cand > max_out) {
+                max_out = cand;
+            }
         }
+        out = max_out;
         return true;
     };
 
@@ -861,10 +886,12 @@ inline void compute_slab_bounds(size_t simd_bytes,
     }
 
     // Feasibility invariant: calling compute_decode_scratch_bytes(..., /*max_threads=*/1u)
-    // reserves the conservative serial worst-case C2 merge budget (two T-row slabs + worst-case
-    // locators including persistent SubproductTree + sp_tree + 1T sp_merge + A_sp eval + 16 KiB
-    // alignment slack). Because reset() mandates real_rem >= min_scratch, any partition routed to
-    // C2 is guaranteed to fit at serial fallback (par_groups = false, num_slabs = 1).
+    // reserves the conservative serial worst-case 256 B-tiled C2 merge budget (two T-row slabs +
+    // worst-case locators including persistent SubproductTree + sp_tree + 1T tiled sp_merge +
+    // A_sp eval + 16 KiB alignment slack) AND the explicit 2-block RegimeA_Residual peak budget.
+    // Because reset() mandates real_rem >= min_scratch, every decode regime (including 2-block
+    // RegimeA_Residual and any partition routed to C2 at serial fallback par_groups=false,
+    // num_slabs=1) is guaranteed to fit without WorkspaceTooSmall.
     size_t sparse_total = 0u;
     if (!add_checked(sp_tree_bytes, sp_merge_bytes, sparse_total) ||
         !add_checked(sparse_total, asp_eval_bytes, sparse_total)) {
@@ -873,8 +900,70 @@ inline void compute_slab_bounds(size_t simd_bytes,
     const size_t regime_extra = std::max(sparse_total, cauchy_wt_bytes);
 
     size_t poly_total = 0u;
-    if (!add_checked(loc_bytes, regime_extra, poly_total) ||
-        !aligned_add_checked(total, poly_total)) {
+    if (!add_checked(loc_bytes, regime_extra, poly_total)) {
+        return 0u;
+    }
+
+    // Explicit 2-block RegimeA_Residual peak budget (num_sys > 0 && total_blocks == 2):
+    //   g_slab (T rows) + y_slab (T rows) are already reserved in `two_slabs`;
+    //   delta_slab allocates 4 * e0 * row_stride simultaneously with Step-3 Cauchy burst
+    //   weights (or GF8/GF16 log-domain inverse matrix <= cauchy_bytes + 6 * e0 * 4).
+    //   Requiring 2 <= e0 <= K - 1 (hence K >= 3) and e0 > eff_tau_direct across every
+    //   IsaLevel ensures unreachable dispatches (e.g. K=2 or K<=8 under default config)
+    //   charge 0 delta-slab bytes while every reachable 2-block residual decode fits cleanly.
+    size_t residual_peak = 0u;
+    if (K >= 3u) {
+        constexpr IsaLevel kAllIsaLevels[] = {
+            IsaLevel::Scalar,
+            IsaLevel::Neon,
+            IsaLevel::Ssse3,
+            IsaLevel::Avx128,
+            IsaLevel::Avx2,
+            IsaLevel::Avx2Gfni,
+            IsaLevel::Avx512,
+            IsaLevel::Avx512Gfni,
+        };
+        uint32_t max_res_e0 = 0u;
+        for (IsaLevel isa : kAllIsaLevels) {
+            const uint32_t eff_tau_direct =
+                (cfg.direct_cauchy_max_erasures == FountainConfig::kAutoThreshold)
+                    ? thresholds::mode1_tau_direct(K, S, isa)
+                    : cfg.direct_cauchy_max_erasures;
+            const uint32_t eff_tau_res =
+                (cfg.residual_fastpath_max_erasures == FountainConfig::kAutoThreshold)
+                    ? thresholds::mode1_tau_residual(K, isa)
+                    : cfg.residual_fastpath_max_erasures;
+            const uint32_t cand_e0 = std::min<uint32_t>(K - 1u, eff_tau_res);
+            if (cand_e0 >= 2u && cand_e0 > eff_tau_direct && cand_e0 > max_res_e0) {
+                max_res_e0 = cand_e0;
+            }
+        }
+        if (max_res_e0 > 0u) {
+            size_t delta_plane_bytes = 0u;
+            size_t delta_slab_bytes = 0u;
+            size_t step3_vec_bytes = 0u;
+            if (!mul_checked(static_cast<size_t>(max_res_e0), row_stride, delta_plane_bytes) ||
+                delta_plane_bytes >
+                    std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u) ||
+                !mul_checked(align_up(delta_plane_bytes, kWorkspaceAlignment), size_t{4u},
+                             delta_slab_bytes) ||
+                !mul_checked(static_cast<size_t>(max_res_e0), sizeof(uint32_t) * 6u,
+                             step3_vec_bytes)) {
+                return 0u;
+            }
+            const size_t res_cauchy_wt =
+                poly::cauchy_burst_weights_workspace_bytes(Tier::Tier32, max_res_e0);
+            if (is_saturated_size(res_cauchy_wt) ||
+                !aligned_add_checked(residual_peak, delta_slab_bytes) ||
+                !aligned_add_checked(residual_peak, res_cauchy_wt) ||
+                !aligned_add_checked(residual_peak, step3_vec_bytes) ||
+                !aligned_add_checked(residual_peak, size_t{4096u})) {
+                return 0u;
+            }
+        }
+    }
+
+    if (!aligned_add_checked(total, std::max(poly_total, residual_peak))) {
         return 0u;
     }
 
@@ -6070,14 +6159,16 @@ template <typename Traits>
                 num_slabs = compute_slab_count(simd_bytes, min_slab, target_slabs);
             }
 
-            // Verify per-task scratch + task_ok flags fit cleanly (checked arithmetic, no wrap).
-            // By the reset() min_scratch invariant (reserving serial 1T worst-case C2 merge +
-            // retained SubproductTree scratch), this reduction loop is guaranteed to succeed down
-            // to (par_groups = false, num_slabs = 1) for any valid reset()-sized workspace.
+            // Verify per-task 256 B column-tiled scratch + task_ok flags fit cleanly (checked
+            // arithmetic, no wrap). By the reset() min_scratch invariant (reserving serial 1T
+            // worst-case tiled C2 merge + retained SubproductTree scratch), this reduction loop
+            // is guaranteed to succeed down to (par_groups = false, num_slabs = 1) for any valid
+            // reset()-sized workspace.
             auto check_merge_fit = [&](size_t slabs, bool parallel_groups, size_t& out_per_task) noexcept -> bool {
                 const size_t max_w = max_slab_width(simd_bytes, slabs);
+                const size_t tiled_w = std::min<size_t>(max_w, kSparseMergeMaxTileBytes);
                 const size_t raw_scratch =
-                    poly::sparse_payload_merge_scratch_bytes(Traits::kTier, k_s, max_w);
+                    poly::sparse_payload_merge_scratch_bytes(Traits::kTier, k_s, tiled_w);
                 if (is_saturated_size(raw_scratch) ||
                     raw_scratch > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u)) {
                     return false;
@@ -6119,41 +6210,52 @@ template <typename Traits>
 
             auto run_sparse_slice = [&](uint32_t g, size_t b0, size_t b1,
                                         uint8_t* task_buf, size_t task_bytes) noexcept -> bool {
-                // 1. Pre-scale sparse repair payloads into y_slab[0..k_s-1].
-                for (uint32_t j = 0u; j < k_s; ++j) {
-                    const uint32_t b = ctx.sparse_indices[j];
-                    Traits::scale_row(*ctx.kt, y_slab, j, ctx.st->rep_plane,
-                                      ctx.sel_slots[b], row_stride, g, sparse_rep_scale[j], b0, b1);
-                }
-
-                // 2. Frequency-cached O(k_s log^2 k_s) payload subproduct merge -> g_slab[0..k_s-1].
                 Workspace local_ws = Workspace::from_external(task_buf, task_bytes);
-                if (!Traits::merge_sparse_slab(*ctx.kt, sp_tree, weighted_ptrs, g_slab,
-                                               row_stride, g, b0, b1, local_ws)) {
-                    return false;
-                }
+                for (size_t sb = b0; sb < b1;) {
+                    const size_t se = sb + std::min<size_t>(b1 - sb, kSparseMergeMaxTileBytes);
 
-                // 3. Zero-pad high novel-basis coefficients [k_s .. T) of N_sp in g_slab.
-                for (uint32_t r = k_s; r < T; ++r) {
-                    Traits::zero_row(g_slab, r, row_stride, g, b0, b1);
-                }
-
-                // 4. Evaluate N_sp at L_0 via output-pruned FFT_0 (in-place work = g_slab).
-                Traits::fft_targets(*ctx.kt, g_slab, g_slab, row_stride, g, log_t,
-                                    Elem{0u}, ctx.L0, e0, N_eval_ptrs, b0, b1);
-
-                // 5. Divide by A_sp(omega_l) and accumulate into G_out_ptrs (src_plane[L_0]).
-                if (has_poly_term) {
-                    for (uint32_t a = 0u; a < e0; ++a) {
-                        Traits::mul_add_row(*ctx.kt, ctx.st->src_plane, ctx.L0[a],
-                                            y_slab, a, row_stride, g, inv_Asp_at_L0[a], b0, b1);
+                    // 1. Pre-scale sparse repair payloads into y_slab[0..k_s-1].
+                    for (uint32_t j = 0u; j < k_s; ++j) {
+                        const uint32_t b = ctx.sparse_indices[j];
+                        Traits::scale_row(*ctx.kt, y_slab, j, ctx.st->rep_plane,
+                                          ctx.sel_slots[b], row_stride, g, sparse_rep_scale[j],
+                                          sb, se);
                     }
-                } else if (!fuse_pure_c2) {
-                    for (uint32_t a = 0u; a < e0; ++a) {
-                        Traits::scale_row(*ctx.kt, ctx.st->src_plane, ctx.L0[a],
-                                          ctx.st->src_plane, ctx.L0[a], row_stride, g,
-                                          inv_Asp_at_L0[a], b0, b1);
+
+                    // 2. Frequency-cached O(k_s log^2 k_s) payload subproduct merge -> g_slab[0..k_s-1].
+                    {
+                        Workspace::Scope tile_scope(local_ws);
+                        if (!Traits::merge_sparse_slab(*ctx.kt, sp_tree, weighted_ptrs, g_slab,
+                                                       row_stride, g, sb, se, local_ws)) {
+                            return false;
+                        }
                     }
+
+                    // 3. Zero-pad high novel-basis coefficients [k_s .. T) of N_sp in g_slab.
+                    for (uint32_t r = k_s; r < T; ++r) {
+                        Traits::zero_row(g_slab, r, row_stride, g, sb, se);
+                    }
+
+                    // 4. Evaluate N_sp at L_0 via output-pruned FFT_0 (in-place work = g_slab).
+                    Traits::fft_targets(*ctx.kt, g_slab, g_slab, row_stride, g, log_t,
+                                        Elem{0u}, ctx.L0, e0, N_eval_ptrs, sb, se);
+
+                    // 5. Divide by A_sp(omega_l) and accumulate into G_out_ptrs (src_plane[L_0]).
+                    if (has_poly_term) {
+                        for (uint32_t a = 0u; a < e0; ++a) {
+                            Traits::mul_add_row(*ctx.kt, ctx.st->src_plane, ctx.L0[a],
+                                                y_slab, a, row_stride, g, inv_Asp_at_L0[a],
+                                                sb, se);
+                        }
+                    } else if (!fuse_pure_c2) {
+                        for (uint32_t a = 0u; a < e0; ++a) {
+                            Traits::scale_row(*ctx.kt, ctx.st->src_plane, ctx.L0[a],
+                                              ctx.st->src_plane, ctx.L0[a], row_stride, g,
+                                              inv_Asp_at_L0[a], sb, se);
+                        }
+                    }
+
+                    sb = se;
                 }
                 return true;
             };

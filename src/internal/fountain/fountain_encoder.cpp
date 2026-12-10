@@ -1265,6 +1265,14 @@ FountainEncoder& FountainEncoder::operator=(FountainEncoder&& other) noexcept {
 
 namespace {
 
+constexpr uint32_t kDfsLeafLogMask = 0xFFu;
+constexpr uint32_t kCachePolicyShift = 8u;
+
+[[nodiscard]] inline bool valid_cache_policy(FountainCachePolicy policy) noexcept {
+    return static_cast<uint8_t>(policy) <=
+           static_cast<uint8_t>(FountainCachePolicy::Minimal);
+}
+
 struct PersistentLayout {
     uint32_t T = 0u;
     uint32_t log_t = 0u;
@@ -1288,10 +1296,12 @@ struct PersistentLayout {
 [[nodiscard]] inline bool compute_persistent_layout(uint32_t K,
                                                     size_t S,
                                                     const FountainConfig& cfg,
+                                                    FountainCachePolicy policy,
                                                     PersistentLayout& out) noexcept {
     if (K == 0u || K > FountainEncoder::kMaxK || S == 0u ||
         S > (std::numeric_limits<size_t>::max() - kCacheLineBytes) ||
-        !valid_parallel_min_slab_bytes(cfg.parallel_min_slab_bytes)) {
+        !valid_parallel_min_slab_bytes(cfg.parallel_min_slab_bytes) ||
+        !valid_cache_policy(policy)) {
         return false;
     }
     const uint32_t T = next_pow2(K);
@@ -1299,14 +1309,7 @@ struct PersistentLayout {
     const size_t L = quarter_plane_bytes(S);
     const size_t L_simd = quarter_plane_stride(S);
     const size_t row_stride = fountain_plane_row_stride(S);
-    size_t dual_bytes = 0u;
-    if (L == 0u || L_simd == 0u || row_stride == 0u ||
-        !checked_mul_size(L, size_t{2u}, dual_bytes)) {
-        return false;
-    }
-    const size_t dual_simd = align_up(dual_bytes, kSimdAlignment);
-    const size_t dual_stride = alias_free_row_stride(dual_bytes, kCacheLineBytes);
-    if (dual_simd == 0u || dual_stride == 0u) {
+    if (L == 0u || L_simd == 0u || row_stride == 0u) {
         return false;
     }
 
@@ -1324,7 +1327,8 @@ struct PersistentLayout {
         return false;
     }
 
-    const uint32_t cache_rows = compute_emit_cache_rows(T, cfg);
+    const uint32_t cache_rows =
+        (policy == FountainCachePolicy::Minimal) ? 0u : compute_emit_cache_rows(T, cfg);
     size_t one_cache = 0u;
     if (cache_rows > 0u) {
         size_t cache_bytes = 0u;
@@ -1336,21 +1340,38 @@ struct PersistentLayout {
     }
 
     // Lazy Dual-Group [P0|P2]/[P1|P3] epoch-rebased PhiLCH16 cache (M = min(T, 65536) rows)
-    // and persistent right-sibling DFS traversal cache (when log_m >= 5, M >= 32).
-    const uint32_t epoch_rows = (log_t >= 1u) ? std::min<uint32_t>(T, uint32_t{65536u}) : 0u;
-    const uint32_t epoch_log_rows = std::min<uint32_t>(log_t, 16u);
+    // and persistent right-sibling DFS traversal cache (Full policy only, log_m >= 5).
+    size_t dual_bytes = 0u;
+    size_t dual_simd = 0u;
+    size_t dual_stride = 0u;
+    uint32_t epoch_rows = 0u;
+    uint32_t epoch_log_rows = 0u;
     size_t one_epoch_dual = 0u;
-    const bool has_dfs = (epoch_log_rows >= 5u);
-    const uint32_t dfs_leaf_log = has_dfs ? std::min<uint32_t>(epoch_log_rows, 8u) : 0u;
-    if (epoch_rows > 0u) {
-        size_t epoch_bytes = 0u;
-        if (!checked_mul_size(static_cast<size_t>(epoch_rows), dual_stride, one_epoch_dual) ||
-            !checked_mul_size(one_epoch_dual, size_t{2u}, epoch_bytes) ||
-            !checked_add_size(total, epoch_bytes, total)) {
+    bool has_dfs = false;
+    uint32_t dfs_leaf_log = 0u;
+    if (policy != FountainCachePolicy::Minimal) {
+        if (!checked_mul_size(L, size_t{2u}, dual_bytes)) {
             return false;
         }
-        if (has_dfs && !checked_add_size(total, epoch_bytes, total)) {
+        dual_simd = align_up(dual_bytes, kSimdAlignment);
+        dual_stride = alias_free_row_stride(dual_bytes, kCacheLineBytes);
+        if (dual_simd == 0u || dual_stride == 0u) {
             return false;
+        }
+        epoch_rows = (log_t >= 1u) ? std::min<uint32_t>(T, uint32_t{65536u}) : 0u;
+        epoch_log_rows = std::min<uint32_t>(log_t, 16u);
+        has_dfs = (policy == FountainCachePolicy::Full) && (epoch_log_rows >= 5u);
+        dfs_leaf_log = has_dfs ? std::min<uint32_t>(epoch_log_rows, 8u) : 0u;
+        if (epoch_rows > 0u) {
+            size_t epoch_bytes = 0u;
+            if (!checked_mul_size(static_cast<size_t>(epoch_rows), dual_stride, one_epoch_dual) ||
+                !checked_mul_size(one_epoch_dual, size_t{2u}, epoch_bytes) ||
+                !checked_add_size(total, epoch_bytes, total)) {
+                return false;
+            }
+            if (has_dfs && !checked_add_size(total, epoch_bytes, total)) {
+                return false;
+            }
         }
     }
 
@@ -1384,34 +1405,78 @@ struct PersistentLayout {
 size_t FountainEncoder::required_workspace_bytes(uint32_t K,
                                                  size_t S,
                                                  const FountainConfig& cfg) noexcept {
+    return required_workspace_bytes(K, S, cfg, FountainCachePolicy::Full);
+}
+
+size_t FountainEncoder::required_workspace_bytes(uint32_t K,
+                                                 size_t S,
+                                                 const FountainConfig& cfg,
+                                                 FountainCachePolicy policy) noexcept {
     PersistentLayout layout{};
-    return compute_persistent_layout(K, S, cfg, layout) ? layout.total_bytes : size_t{0u};
+    return compute_persistent_layout(K, S, cfg, policy, layout) ? layout.total_bytes : size_t{0u};
+}
+
+size_t FountainEncoder::required_workspace_bytes(uint32_t K,
+                                                 size_t S,
+                                                 FountainCachePolicy policy) noexcept {
+    return required_workspace_bytes(K, S, FountainConfig{}, policy);
 }
 
 size_t FountainEncoder::required_emit_scratch_bytes(uint32_t K,
                                                     size_t S,
                                                     uint32_t max_threads) noexcept {
-    FountainConfig no_cache_cfg{};
-    no_cache_cfg.single_emit_cache_rows = 0u;
-    PersistentLayout layout{};
-    if (!compute_persistent_layout(K, S, no_cache_cfg, layout)) {
+    return required_emit_scratch_bytes(K, S, max_threads, FountainCachePolicy::Full);
+}
+
+size_t FountainEncoder::required_emit_scratch_bytes(uint32_t K,
+                                                    size_t S,
+                                                    uint32_t max_threads,
+                                                    FountainCachePolicy policy) noexcept {
+    if (K == 0u || K > kMaxK || S == 0u ||
+        S > (std::numeric_limits<size_t>::max() - kCacheLineBytes) ||
+        !valid_cache_policy(policy)) {
         return 0u;
     }
-    if (layout.T <= 1u) {
+    const uint32_t T = next_pow2(K);
+    const size_t L = quarter_plane_bytes(S);
+    const size_t row_stride = fountain_plane_row_stride(S);
+    if (L == 0u || row_stride == 0u) {
+        return 0u;
+    }
+
+    // Decoupled from Full's 3x persistent workspace sum so Minimal callers on ILP32 never hit
+    // false size_t overflow while still catching 4 * T * row_stride overflow even at K == 1.
+    size_t one_plane = 0u;
+    size_t one_4p = 0u;
+    if (!checked_mul_size(static_cast<size_t>(T), row_stride, one_plane) ||
+        !checked_mul_size(one_plane, size_t{4u}, one_4p)) {
+        return 0u;
+    }
+    if (T <= 1u) {
         // Non-zero sentinel for valid K == 1 so `== 0` unambiguously means invalid/overflow.
         return kWorkspaceAlignment;
     }
+
+    size_t one_dual = 0u;
+    if (policy != FountainCachePolicy::Minimal) {
+        size_t dual_bytes = 0u;
+        if (!checked_mul_size(L, size_t{2u}, dual_bytes)) {
+            return 0u;
+        }
+        const size_t dual_stride = alias_free_row_stride(dual_bytes, kCacheLineBytes);
+        const uint32_t epoch_rows = std::min<uint32_t>(T, uint32_t{65536u});
+        size_t one_epoch_dual = 0u;
+        if (dual_stride == 0u ||
+            !checked_mul_size(static_cast<size_t>(epoch_rows), dual_stride, one_epoch_dual) ||
+            !checked_mul_size(one_epoch_dual, size_t{2u}, one_dual)) {
+            return 0u;
+        }
+    }
+
     const uint32_t req_threads = (max_threads == 0u) ? 1u : max_threads;
     const size_t threads = static_cast<size_t>(std::min<uint32_t>(req_threads, 128u));
-
-    size_t one_4p = 0u;
-    size_t one_dual = 0u;
-    size_t total = 0u;
-    if (!checked_mul_size(layout.one_plane, size_t{4u}, one_4p) ||
-        !checked_mul_size(layout.one_epoch_dual, size_t{2u}, one_dual)) {
-        return 0u;
-    }
     const size_t one_worker = (one_dual > one_4p) ? one_dual : one_4p;
+    size_t total = 0u;
     if (!checked_mul_size(one_worker, threads, total) ||
         !checked_add_size(total, kWorkspaceAlignment * 4u, total)) {
         return 0u;
@@ -1426,7 +1491,7 @@ size_t FountainEncoder::required_emit_set_scratch_bytes(uint32_t K,
     FountainConfig no_cache_cfg{};
     no_cache_cfg.single_emit_cache_rows = 0u;
     PersistentLayout layout{};
-    if (!compute_persistent_layout(K, S, no_cache_cfg, layout)) {
+    if (!compute_persistent_layout(K, S, no_cache_cfg, FountainCachePolicy::Minimal, layout)) {
         return 0u;
     }
     if (count == 0u) {
@@ -1656,16 +1721,32 @@ Status FountainEncoder::reset(uint32_t K,
                               size_t S,
                               Workspace& ws,
                               const FountainConfig& cfg_in) noexcept {
+    return reset(K, S, ws, cfg_in, FountainCachePolicy::Full);
+}
+
+Status FountainEncoder::reset(uint32_t K,
+                              size_t S,
+                              Workspace& ws,
+                              FountainCachePolicy policy) noexcept {
+    return reset(K, S, ws, FountainConfig{}, policy);
+}
+
+Status FountainEncoder::reset(uint32_t K,
+                              size_t S,
+                              Workspace& ws,
+                              const FountainConfig& cfg_in,
+                              FountainCachePolicy policy) noexcept {
     // Capture cfg by value BEFORE touching `ws` so a caller-supplied cfg placed inside
     // the same arena cannot be clobbered by mask initialization before committing `config_`.
     const FountainConfig cfg = cfg_in;
     // Validate all inputs and complete all workspace allocations BEFORE mutating *this,
     // so a failed reset leaves any prior encoder state intact.
-    if (K == 0u || K > kMaxK || !valid_parallel_min_slab_bytes(cfg.parallel_min_slab_bytes)) {
+    if (K == 0u || K > kMaxK || !valid_parallel_min_slab_bytes(cfg.parallel_min_slab_bytes) ||
+        !valid_cache_policy(policy)) {
         return Status::InvalidArgument;
     }
     PersistentLayout layout{};
-    if (!compute_persistent_layout(K, S, cfg, layout)) {
+    if (!compute_persistent_layout(K, S, cfg, policy, layout)) {
         return Status::InvalidSize;
     }
 
@@ -1767,7 +1848,8 @@ Status FountainEncoder::reset(uint32_t K,
     epoch_cache_epoch_ = 0u;
     epoch_valid_ = false;
 
-    dfs_leaf_log_ = layout.dfs_leaf_log;
+    dfs_leaf_log_ = (static_cast<uint32_t>(policy) << kCachePolicyShift) |
+                    (layout.dfs_leaf_log & kDfsLeafLogMask);
     dfs_epoch_ = 0u;
     dfs_local_blk_ = 0u;
     dfs_next_leaf_ = 0u;
@@ -2320,7 +2402,7 @@ void FountainEncoder::dfs_eval_leaf_(uint32_t epoch,
     const KernelTable& kt = get_kernels();
     const uint32_t M = epoch_rows_;
     const uint32_t log_m = epoch_log_rows_;
-    const uint32_t leaf_log = dfs_leaf_log_;
+    const uint32_t leaf_log = dfs_leaf_log_ & kDfsLeafLogMask;
     const uint32_t leaf_off = leaf << leaf_log;
     const size_t ds = dual_stride_;
     const size_t dual_wb = work_bytes_for_isa(kt, dual_bytes_, dual_simd_bytes_, ds);
@@ -2604,9 +2686,10 @@ Status FountainEncoder::emit_repair_planes(uint32_t repair_idx,
     // 1. Fast-path HIT on persistent 256-row (or M-row for M in {32..256}) dfs_dual_ leaf cache.
     if (dfs_eligible) {
         const uint32_t log_m = epoch_log_rows_;
+        const uint32_t leaf_log = dfs_leaf_log_ & kDfsLeafLogMask;
         const uint32_t local_blk = (log_m < 16u) ? ((coord & 0xFFFFu) >> log_m) : 0u;
         const uint32_t in_blk = coord & (epoch_rows_ - 1u);
-        const uint32_t leaf = in_blk >> dfs_leaf_log_;
+        const uint32_t leaf = in_blk >> leaf_log;
         if (dfs_valid_ && dfs_epoch_ == epoch && dfs_local_blk_ == local_blk &&
             (leaf + 1u == dfs_next_leaf_)) {
             const size_t row_off = static_cast<size_t>(in_blk) * dual_stride_;
@@ -2642,12 +2725,13 @@ Status FountainEncoder::emit_repair_planes(uint32_t repair_idx,
     //    Sequentiality is derived strictly from existing dfs_*/cache_* bounds (64-bit arithmetic
     //    prevents UINT32_MAX + 1 wraparound; zero FountainEncoder header/ABI changes).
     if (dfs_eligible) {
+        const uint32_t leaf_log = dfs_leaf_log_ & kDfsLeafLogMask;
         bool is_seq_next = false;
         if (dfs_valid_) {
             const uint64_t dfs_end =
                 (static_cast<uint64_t>(dfs_epoch_) << 16u) +
                 (static_cast<uint64_t>(dfs_local_blk_) << epoch_log_rows_) +
-                (static_cast<uint64_t>(dfs_next_leaf_) << dfs_leaf_log_);
+                (static_cast<uint64_t>(dfs_next_leaf_) << leaf_log);
             is_seq_next = (static_cast<uint64_t>(coord) == dfs_end);
         }
         if (!is_seq_next) {
@@ -2668,8 +2752,8 @@ Status FountainEncoder::emit_repair_planes(uint32_t repair_idx,
             const uint32_t log_m = epoch_log_rows_;
             const uint32_t local_blk = (log_m < 16u) ? ((coord & 0xFFFFu) >> log_m) : 0u;
             const uint32_t in_blk = coord & (epoch_rows_ - 1u);
-            const uint32_t leaf = in_blk >> dfs_leaf_log_;
-            if (epoch >= 1u || log_m == dfs_leaf_log_) {
+            const uint32_t leaf = in_blk >> leaf_log;
+            if (epoch >= 1u || log_m == leaf_log) {
                 ensure_epoch_dual_(epoch, ParallelForFn{});
             }
             dfs_eval_leaf_(epoch, local_blk, leaf, ParallelForFn{});
@@ -2881,9 +2965,10 @@ Status FountainEncoder::emit_repair(uint32_t repair_idx,
     //    req_tier != Tier8 guarantees wire_len == 4 * plane_bytes_ (exact match for pack_dual_row_to_wire).
     if (dfs_eligible) {
         const uint32_t log_m = epoch_log_rows_;
+        const uint32_t leaf_log = dfs_leaf_log_ & kDfsLeafLogMask;
         const uint32_t local_blk = (log_m < 16u) ? ((coord & 0xFFFFu) >> log_m) : 0u;
         const uint32_t in_blk = coord & (epoch_rows_ - 1u);
-        const uint32_t leaf = in_blk >> dfs_leaf_log_;
+        const uint32_t leaf = in_blk >> leaf_log;
         if (dfs_valid_ && dfs_epoch_ == epoch && dfs_local_blk_ == local_blk &&
             (leaf + 1u == dfs_next_leaf_)) {
             const size_t row_off = static_cast<size_t>(in_blk) * dual_stride_;
@@ -2921,12 +3006,13 @@ Status FountainEncoder::emit_repair(uint32_t repair_idx,
     //    Sequentiality is derived strictly from existing dfs_*/cache_* bounds (64-bit arithmetic
     //    prevents UINT32_MAX + 1 wraparound; zero FountainEncoder header/ABI changes).
     if (dfs_eligible) {
+        const uint32_t leaf_log = dfs_leaf_log_ & kDfsLeafLogMask;
         bool is_seq_next = false;
         if (dfs_valid_) {
             const uint64_t dfs_end =
                 (static_cast<uint64_t>(dfs_epoch_) << 16u) +
                 (static_cast<uint64_t>(dfs_local_blk_) << epoch_log_rows_) +
-                (static_cast<uint64_t>(dfs_next_leaf_) << dfs_leaf_log_);
+                (static_cast<uint64_t>(dfs_next_leaf_) << leaf_log);
             is_seq_next = (static_cast<uint64_t>(coord) == dfs_end);
         }
         if (!is_seq_next) {
@@ -2947,8 +3033,8 @@ Status FountainEncoder::emit_repair(uint32_t repair_idx,
             const uint32_t log_m = epoch_log_rows_;
             const uint32_t local_blk = (log_m < 16u) ? ((coord & 0xFFFFu) >> log_m) : 0u;
             const uint32_t in_blk = coord & (epoch_rows_ - 1u);
-            const uint32_t leaf = in_blk >> dfs_leaf_log_;
-            if (epoch >= 1u || log_m == dfs_leaf_log_) {
+            const uint32_t leaf = in_blk >> leaf_log;
+            if (epoch >= 1u || log_m == leaf_log) {
                 ensure_epoch_dual_(epoch, ParallelForFn{});
             }
             dfs_eval_leaf_(epoch, local_blk, leaf, ParallelForFn{});
@@ -3393,7 +3479,7 @@ Status FountainEncoder::emit_repair_batch(uint32_t start_repair_idx,
                                    uint32_t out_base) noexcept {
         const uint32_t M = epoch_rows_;
         const uint32_t log_m = epoch_log_rows_;
-        const uint32_t leaf_log = dfs_leaf_log_;
+        const uint32_t leaf_log = dfs_leaf_log_ & kDfsLeafLogMask;
         const uint32_t leaf_size = uint32_t{1u} << leaf_log;
         uint64_t p = range_begin;
         uint32_t o = out_base;
@@ -3611,7 +3697,8 @@ Status FountainEncoder::emit_repair_batch(uint32_t start_repair_idx,
             // Path B: Tier-2 Persistent Dual-Group PhiLCH16 DFS for sub-block streaming (T >= 512)
             const uint32_t first_c32 = static_cast<uint32_t>(cur_coord);
             const uint32_t first_lblk = (first_c32 & 0xFFFFu) >> epoch_log_rows_;
-            const uint32_t first_leaf = (first_c32 & (epoch_rows_ - 1u)) >> dfs_leaf_log_;
+            const uint32_t first_leaf =
+                (first_c32 & (epoch_rows_ - 1u)) >> (dfs_leaf_log_ & kDfsLeafLogMask);
             const bool dfs_warm_hit =
                 dfs_valid_ && dfs_epoch_ == 0u && dfs_local_blk_ == first_lblk &&
                 (first_leaf + 1u >= dfs_next_leaf_);
