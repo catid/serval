@@ -7,7 +7,7 @@ Serval adds redundancy so a receiver can rebuild lost packets without asking for
 | | **Mode 1: Block Fountain** | **Mode 2: Streaming Window** |
 |---|---|---|
 | **Use it for** | Files, objects, multicast, one-way links | Live video and audio, games, QUIC/UDP datagrams |
-| **How it works** | Cut data into `K` packets. Send as many repair packets as you like. | Repairs protect the most recent `W` packets and go out as you send. You never wait for a block to fill. |
+| **How it works** | Cut data into `K` packets. Send repair packets as needed, up to `max_repair_count(K)` (about 4.29 billion) per block. | Repairs protect the most recent `W` packets and go out as you send. You never wait for a block to fill. |
 | **Guarantee** | Any `K` distinct packets rebuild the block exactly: zero extra packets, every time | Lost packets are rebuilt as soon as enough repairs covering them arrive |
 | **Limits** | `K` up to 16,777,215 packets; packet IDs up to about 4.29 billion (`2^32`) | Window `W` from 16 to 16,384 packets; 64-bit sequence numbers |
 | **Classes** | `FountainEncoder` / `FountainDecoder` | `StreamEncoder` / `StreamDecoder` |
@@ -16,7 +16,7 @@ Serval adds redundancy so a receiver can rebuild lost packets without asking for
 
 - **Exact, not probabilistic.** RaptorQ and Wirehair sometimes need one or more extra packets. Serval needs none. In 10,000 trials each at `K = 64` and `K = 1,024`, it never once needed more than `K` packets.
 - **Fast.** One AVX-512+GFNI core encodes and decodes a 1,024-packet block at 50% loss at 9.6 / 5.4 GB/s. That is 2.7× / 3.5× faster than Wirehair V1 and 3.1× / 6.3× faster than RaptorQ.
-- **Long-running links.** Each block has about 4.29 billion distinct repair IDs. With 1,408-byte packets, that is about 13 hours of fresh repairs on a 1 Gbit/s link. The sender does not slow down as IDs grow: one AVX-512+GFNI core keeps 15.3 GB/s at packet ID 4,000,000,333.
+- **Long-running links.** Each block has about 4.29 billion distinct repair IDs. With 1,408-byte packets, that is about 13 hours of fresh repairs on a 1 Gbit/s link. The sender does not slow down as IDs grow: at `K = 1,024`, one AVX-512+GFNI core keeps 15.3 GB/s at packet ID 4,000,000,333.
 - **Portable.** One binary picks the best backend for the CPU at runtime: AVX-512+GFNI, AVX-512, AVX2+GFNI, AVX2, AVX-128, SSSE3, ARM64 NEON, or portable C++.
   - Tests confirm that every x86 backend produces identical bytes on the wire.
   - The ARM64 NEON backend is so far only cross-compiled: it has not been run or timed on ARM hardware.
@@ -42,11 +42,11 @@ Serval adds redundancy so a receiver can rebuild lost packets without asking for
 > - If you must resend a specific list of packets (for example, after a NACK), pass the whole list to `emit_repair_set`. It groups the work for you.
 > - **Decoding does not have this problem.** Decode speed is set mainly by how many packets were lost and how scattered they are. Large packet IDs cost little: at `K = 1,024` and 50% loss, decoding runs at 5.2 GB/s with IDs near 2,000 and 3.7 GB/s with IDs near 4 billion.
 
-All numbers below come from one AMD Ryzen Threadripper 9980X (64 Zen 5 cores). Every benchmark configuration checked its output byte for byte.
+All numbers below come from one AMD Ryzen Threadripper 9980X (64 Zen 5 cores). Every decoding benchmark checked the recovered data byte for byte.
 
 GB/s means 10^9 bytes per second:
 
-- For block encode and decode, it counts the block's source bytes. Encode time includes generating the repairs that the receiver uses.
+- For block and streaming encode and decode, it counts source bytes: every source packet in the timed run times the packet size. Mode 1 encode time includes generating the repairs that the receiver uses.
 - For repair-generation rates (the box above, and the senders in Use Case 2), it counts the repair bytes produced.
 
 [BENCHMARKS.md](BENCHMARKS.md) has the full report: all 6 x86 instruction sets, 1–64 cores, 8 other libraries, the methodology and the reproduction commands.
@@ -95,7 +95,7 @@ Split a file into `K` packets and send them, followed by as many repair packets 
 
 ## Use Case 2: One-Way Optical Links and Data Diodes
 
-Satellite carousels, broadcast and one-way security links (data diodes) share a pattern. The sender streams one block's repairs for a long time, and receivers tune in at random moments. Serval has room for about 4.29 billion distinct repair IDs per block, so it does not have to repeat a packet until all of them are used. At 1 Gbit/s with 1,408-byte packets, that takes about 13 hours. RaptorQ's 24-bit IDs stop at 16,777,216.
+Satellite carousels, broadcast and one-way security links (data diodes) share a pattern. The sender streams one block's repairs for a long time, and receivers tune in at random moments. Serval has room for about 4.29 billion distinct repair IDs per block, so it does not have to repeat a packet until all of them are used. At 1 Gbit/s with 1,408-byte packets, that takes about 13 hours. RaptorQ's 24-bit IDs allow 16,777,216 IDs (0 to 16,777,215).
 
 ![Optical-diode sender and receiver throughput across all 6 CPU instruction sets](docs/charts/diode_isa_throughput.png)
 
@@ -114,9 +114,9 @@ Each run sends 256 batches of 256 repairs (252 batches from ID 1,024). The runs 
 | AVX-512 + GFNI | **15.25** | **3.85** | **2.86** | **339.37 / 44.84** |
 | AVX-512 | 12.05 | 2.81 | 2.21 | 350.41 / 42.56 |
 | AVX2 + GFNI | 9.79 | 2.79 | 2.20 | 338.19 / 43.17 |
-| AVX2 | 7.17 | 1.84 | 1.52 | not measured / 30.45 |
+| AVX2 | 7.17 | 1.84 | 1.52 | short run omitted / 30.45 |
 | AVX-128 | 4.15 | 1.10 | 0.94 | not measured |
-| SSSE3 | 3.66 | 0.97 | 0.84 | not measured / 20.77 |
+| SSSE3 | 3.66 | 0.97 | 0.84 | short run omitted / 20.77 |
 
 The 64-core sender runs for AVX2 and SSSE3 used a shorter test (2,048 repairs). It does not spread the 65,536-repair cache refresh evenly, so those runs are left out.
 
@@ -151,13 +151,16 @@ For live media and real-time datagrams, waiting to fill a block adds delay you c
 | 128 | 7.16 / 5.59 (5.1 µs) | **7.54 / 9.64** (1.7 µs) | 5.25 / 9.36 (2.4 µs) | 0.45 / 0.04 (39.5 µs) |
 | 1,024 | 3.76 / 2.97 (15.2 µs) | **4.15 / 5.51** (3.9 µs) | max window 192 | 0.07 / 0.01 (289 µs) |
 | 4,096 | **2.79** / 1.85 (19.4 µs) | 1.24 / **1.90** (15.4 µs) | max window 192 | 0.01 / 0.002 (4,324 µs) |
-| 16,384 | **1.04 / 0.63** (34.7 µs) | max window 16,000 | max window 192 | skipped (too slow) |
+| 16,384 | **1.04 / 0.63** (34.7 µs) | max window 16,000 | max window 192 | 0.0021 / decode skipped (7,760 µs) |
 
-SWiF-Codec is a portable reference implementation without SIMD. To keep its run time bounded, its runs used shorter traces: 512 to 4,608 source packets, against 2,048 to 8,192 for Serval.
+SWiF-Codec is a portable reference implementation without SIMD, and its run time was kept bounded:
+
+- For `W = 128` to 4,096, its runs used shorter traces: 512 to 4,608 source packets, against 2,048 to 8,192 for Serval.
+- At `W = 16,384`, only its encoder was timed: 250 source packets and 25 repairs after filling the window, against 32,768 source packets for Serval. Its decoder was skipped because of the estimated run time.
 
 **Decoder time to recover a burst of `E` lost packets in a row** (median, 1 core):
 
-After the burst, the sender stops sending new packets and sends `E` repairs that cover it. The clock starts when the first of those repairs arrives.
+Repairs go out at a 25% rate. After the burst, the sender stops sending new packets and sends `E` repairs that cover it. The clock starts when the first of those repairs arrives.
 
 | Burst | **Serval** | Siamese | CauchyCaterpillar | SWiF-Codec |
 |---|---:|---:|---:|---:|
@@ -322,10 +325,12 @@ int main() {
 
 **Good to know:**
 
-- **Memory.** All codec state and scratch come from `Workspace` objects that you size with the `required_*_bytes` helpers. The hot path never allocates.
+- **Memory.** All codec state and working buffers come from `Workspace` objects that you size with the `required_*_bytes` helpers. The hot path never allocates.
 - **Errors.**
-  - Codec operations are `noexcept` and return a `serval::Status`. A few queries return `bool` instead, such as `pop_recovered`.
-  - The `Workspace` constructor is `noexcept`; if its allocation fails, the codec `reset` call reports an error status.
+  - Codec operations that can fail return a `serval::Status`. These include `reset`, `add_*`, `encode_block`, `emit_*`, `decode`, and `RepairHeader`'s span `serialize` / `deserialize` overloads.
+  - Accessors return values or const references, and callback setters return `void`. `pop_recovered` returns `bool`.
+  - All of these are `noexcept`.
+  - The `Workspace` constructor is `noexcept`. If its allocation fails, `capacity()` stays 0 and codec `reset` calls return `Status::WorkspaceTooSmall`.
   - Constructing a `serval::ThreadPool` starts threads, so it can throw the standard thread-creation exceptions.
 - **Threads.**
   - Pass a `serval::ThreadPool`'s `parallel_for_fn()` to `encode_block`, `emit_repair_batch` or `decode`, and size the workspaces for that thread count.
@@ -343,7 +348,7 @@ The bindings wrap the C99 interface [`include/serval/serval_c.h`](include/serval
 | C99 / C11 | [`include/serval/serval_c.h`](include/serval/serval_c.h) | any C compiler | link `serval_c` (static) or `serval_shared` |
 | Python | [`examples/python/`](examples/python/) | Python 3.9+, standard library only | `python3 examples/python/fountain_demo.py` |
 | Rust | [`examples/rust/`](examples/rust/) | Rust 1.75+, no third-party crates | `cd examples/rust && cargo run --release --example fountain_demo` |
-| Go | [`examples/go/`](examples/go/) | Go 1.21+ with cgo | `cd examples/go && go run ./cmd/fountain_demo` |
+| Go | [`examples/go/`](examples/go/) | Go 1.21+ with cgo | `cd examples/go && go run -tags serval_build ./cmd/fountain_demo` |
 
 Each folder's README explains how to build each binding and find the library.
 

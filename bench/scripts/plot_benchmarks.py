@@ -620,12 +620,14 @@ def plot_mode2_isa_and_competitors():
 
     fig.suptitle("Mode 2 (Causal Sliding-Window Streaming, S = 1,408 B, 1 Core): Multi-ISA Scaling & Competitors",
                  fontsize=13.5, fontweight="bold", y=0.99)
-    fig.text(0.5, 0.005,
-             "Notes: Direct Cauchy W=16K uses 256-src steady slice (open circle; matched Serval speedup 25.0×). "
-             "SWiF W=16K records 0.0007 GB/s encode-only (decode skipped, verified=0). "
-             "At W=128, trace lengths are 2,048 src (Serval full/Siamese/CCat), 256 (AVX-128 quick), 512 (SWiF).",
-             ha="center", fontsize=8.1, color="#555555", style="italic")
-    fig.tight_layout(rect=[0, 0.028, 1, 0.96])
+    slice_spd = cauchy_enc_slice[0][2] if cauchy_enc_slice else 0.0
+    fig.text(0.5, 0.004,
+             f"Notes: Direct Cauchy W=16K uses 256-src steady slice (open circle; matched Serval speedup {slice_spd:.1f}×). "
+             "SWiF W=16K = 100-src enc-only probe (0.0007 GB/s, decode skipped, ver=0).\n"
+             "1,408 B 25% trace lengths — Serval full (W=128/256/1K/4K/16K): 2,048/2,048/4,096/8,192/32,768; "
+             "Siamese (128/1K/4K): 2,048/4,096/8,192; CCat (128): 2,048; AVX-128 (128/1K): 256/2,048; SWiF (128/1K/4K): 512/1,536/4,608.",
+             ha="center", fontsize=7.5, color="#555555", style="italic")
+    fig.tight_layout(rect=[0, 0.044, 1, 0.96])
     save_fig(fig, "mode2_isa_and_competitors.png")
 
 
@@ -769,7 +771,7 @@ def plot_multicore_64t_scaling():
     ax3 = axes[1, 1]
     isas_64 = ["avx512_gfni", "avx512", "avx2_gfni", "avx2", "ssse3"]
     workloads = [
-        "Diode Sender\n4B Steady (K=1K)",
+        "Diode Sender 4B\nWorker-0 Steady*",
         "Mode 1 Enc\n(K=1K, 50%)",
         "Mode 1 Dec\n(K=1K, 50%)",
         "Diode Recv\n4B LJ50 (K=1K)",
@@ -810,7 +812,11 @@ def plot_multicore_64t_scaling():
 
     fig.suptitle("64-Core AMD Threadripper 9980X Scaling Across Operating Points, ISAs & Competitors",
                  fontsize=13.5, fontweight="bold", y=0.99)
-    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    fig.text(0.5, 0.004,
+             "*Bottom-Right Diode Sender bars (K=1K) show worker-0 extrapolated steady rate (64 × batch_bytes / worker-0 median batch time; "
+             "256-batch --full for top 3 ISAs vs. 8-batch --quick for AVX2/SSSE3); all-worker sustained full-epoch rates are 338–350 GB/s (Bottom-Left).",
+             ha="center", fontsize=7.9, color="#555555", style="italic")
+    fig.tight_layout(rect=[0, 0.028, 1, 0.96])
     save_fig(fig, "multicore_64t_scaling.png")
 
 
