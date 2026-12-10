@@ -500,15 +500,60 @@ public:
     bool open(const std::string& path, const char* header, bool append = false) noexcept {
         close();
         if (path.empty()) return false;
+        bool write_header = !append;
+        bool need_leading_newline = false;
+        if (append) {
+            errno = 0;
+            if (FILE* rf = std::fopen(path.c_str(), "rb")) {
+                const bool seek_ok = (std::fseek(rf, 0L, SEEK_END) == 0);
+                const long sz = seek_ok ? std::ftell(rf) : -1L;
+                if (!seek_ok || sz < 0L) {
+                    std::fclose(rf);
+                    std::fprintf(stderr, "[FATAL] Failed to size existing CSV on --append-csv: %s\n",
+                                 path.c_str());
+                    std::exit(1);
+                }
+                if (sz > 0L) {
+                    if (std::fseek(rf, 0L, SEEK_SET) != 0) { std::fclose(rf); std::exit(1); }
+                    std::string first_line;
+                    int ch = 0;
+                    while ((ch = std::fgetc(rf)) != EOF && ch != '\n') {
+                        if (ch != '\r') first_line.push_back(static_cast<char>(ch));
+                    }
+                    const int last_ch = (std::fseek(rf, sz - 1L, SEEK_SET) == 0) ? std::fgetc(rf) : EOF;
+                    if (last_ch == EOF) { std::fclose(rf); std::exit(1); }
+                    std::fclose(rf);
+                    if (first_line != header) {
+                        std::fprintf(stderr,
+                                     "[FATAL] CSV schema mismatch on --append-csv for %s:\n"
+                                     "  existing: %s\n"
+                                     "  expected: %s\n",
+                                     path.c_str(), first_line.c_str(), header);
+                        std::exit(1);
+                    }
+                    need_leading_newline = (last_ch != '\n');
+                    write_header = false;
+                } else {
+                    std::fclose(rf);
+                    write_header = true;
+                }
+            } else if (errno != ENOENT) {
+                std::fprintf(stderr,
+                             "[FATAL] Cannot read existing CSV header on --append-csv for %s: %s\n",
+                             path.c_str(), std::strerror(errno));
+                std::exit(1);
+            } else {
+                write_header = true;
+            }
+        }
         fp_ = std::fopen(path.c_str(), append ? "a" : "w");
         if (!fp_) {
             std::fprintf(stderr, "[FATAL] Failed to open CSV file: %s\n", path.c_str());
             std::abort();
         }
-        bool write_header = !append;
-        if (append) {
-            std::fseek(fp_, 0L, SEEK_END);
-            write_header = (std::ftell(fp_) <= 0L);
+        if (need_leading_newline) {
+            std::fputc('\n', fp_);
+            std::fflush(fp_);
         }
         if (write_header) {
             std::fprintf(fp_, "%s\n", header);
@@ -670,8 +715,9 @@ struct BenchCli {
     std::string csv_dir;
     std::string comp_csv_dir;
     bool append_csv = false;
-    std::string suite = "all";  // comma-separated: all | mode1 | ttfr | horizon | mc | mode2 | streaming_file | diode
+    std::string suite = "all";  // comma-separated: all | mode1 | ttfr | horizon | mc | mode2 | streaming_file | repair_gen | diode
     uint32_t mc_trials = 0u;    // 0 -> auto (100 in quick, 10000 in full)
+    int pin_cpu0 = -1;          // >= 0 overrides phys_cpus[0] pinning
     bool include_262k_64k = true;
 };
 
@@ -686,8 +732,9 @@ void print_usage(const char* prog) noexcept {
         "  --csv-dir <dir>             Save native benchmark CSVs into <dir>\n"
         "  --competitor-csv-dir <dir>  Emit serval_mode1.csv, serval_mode1_mc.csv, serval_mode2.csv\n"
         "  --append-csv                Append rows to existing CSVs (skipping header when non-empty)\n"
-        "  --suite <csv>               Comma-separated suites: all,mode1,ttfr,horizon,mc,mode2,streaming_file,diode\n"
+        "  --suite <csv>               Comma-separated suites: all,mode1,ttfr,horizon,mc,mode2,streaming_file,repair_gen,diode\n"
         "  --mc-trials <N>             Override Monte Carlo trial count (default: 100 quick / 10000 full)\n"
+        "  --pin-cpu0 <cpu>            Pin single-core runs to specific logical CPU ID\n"
         "  --help, -h                  Show this help\n",
         prog);
 }
@@ -714,6 +761,26 @@ BenchCli parse_cli(int argc, char** argv) noexcept {
             c.suite = argv[++i];
         } else if (a == "--mc-trials" && i + 1 < argc) {
             c.mc_trials = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--pin-cpu0" && i + 1 < argc) {
+            const char* s = argv[++i];
+            if (s[0] == '\0') {
+                std::fprintf(stderr, "[FATAL] Invalid --pin-cpu0 value: (empty)\n");
+                std::exit(1);
+            }
+            for (const char* p = s; *p != '\0'; ++p) {
+                if (*p < '0' || *p > '9') {
+                    std::fprintf(stderr, "[FATAL] Invalid --pin-cpu0 value: %s\n", s);
+                    std::exit(1);
+                }
+            }
+            errno = 0;
+            char* endp = nullptr;
+            const unsigned long v = std::strtoul(s, &endp, 10);
+            if (errno != 0 || endp == nullptr || *endp != '\0' || v > 65535UL) {
+                std::fprintf(stderr, "[FATAL] Invalid --pin-cpu0 value: %s\n", s);
+                std::exit(1);
+            }
+            c.pin_cpu0 = static_cast<int>(v);
         } else if (a == "--help" || a == "-h") {
             print_usage(argv[0]);
             std::exit(0);
@@ -3175,12 +3242,16 @@ struct StreamM1RepairGenResult {
     uint32_t start_coord = 0u;
     std::string tier;
     uint32_t batch_count = 0u;
-    double cached_us_per_sym = 0.0;
-    double cached_mpps = 0.0;
-    double cached_gbps = 0.0;
-    double batch_us_per_sym = 0.0;
-    double batch_mpps = 0.0;
-    double batch_gbps = 0.0;
+    uint32_t fresh_count = 0u;
+    double seq_single_us_per_sym = 0.0;
+    double seq_single_mpps = 0.0;
+    double seq_single_gbps = 0.0;
+    double seq_batch_us_per_sym = 0.0;
+    double seq_batch_mpps = 0.0;
+    double seq_batch_gbps = 0.0;
+    double rand_single_us_per_sym = 0.0;
+    double rand_single_mpps = 0.0;
+    double rand_single_gbps = 0.0;
     int verified = 0;
 };
 
@@ -3190,8 +3261,12 @@ StreamM1RepairGenResult bench_stream_m1_repair_gen(IsaLevel isa,
                                                    const std::string& tier_label,
                                                    uint32_t target_coord,
                                                    const TimingBudget& budget,
-                                                   int cpu0) noexcept {
-    pin_thread_to_cpu(cpu0);
+                                                   int cpu0,
+                                                   bool strict_pin = false) noexcept {
+    if (!pin_thread_to_cpu(cpu0) && strict_pin) {
+        std::fprintf(stderr, "[FATAL] Failed to pin thread to CPU %d\n", cpu0);
+        std::exit(1);
+    }
     StreamM1RepairGenResult r{};
     r.isa = isa_slug(isa);
     r.K = K;
@@ -3199,11 +3274,40 @@ StreamM1RepairGenResult bench_stream_m1_repair_gen(IsaLevel isa,
     r.tier_label = tier_label;
 
     const uint32_t T = next_pow2(K);
-    const uint32_t start_r = (target_coord >= T) ? (target_coord - T) : 0u;
-    const uint32_t batch_n = std::min<uint32_t>(T, (target_coord < 256u) ? (256u - target_coord) : 256u);
-    r.start_coord = T + start_r;
+    uint32_t log_t = 0u;
+    while ((uint32_t{1u} << log_t) < T) ++log_t;
+    const bool is_tier1 = (target_coord < 256u);
+    const bool is_tier3 = (target_coord >= 65536u);
+
+    // Advancing fresh window bounds inside the target tier/epoch:
+    // - Tier 1 (K=64, [64..255]): batch_n=64, fresh_n=192 (3 blocks of 64; Path C, no leaf cache).
+    // - Tier 2/3: batch_n=256, fresh_n=4096 (16 leaves) for S=1408B, 1024 (4 leaves) for S=64KiB.
+    //   Reserve the final leaf [win_hi - 256, win_hi) strictly for epoch warming/eviction and
+    //   leave 1 leaf [win_lo, win_lo + 256) ahead of stream_lo so stream_lo - 1 stays in-epoch.
+    const uint32_t batch_n = is_tier1 ? std::min<uint32_t>(T, 256u - target_coord) : 256u;
+    const uint32_t fresh_n = is_tier1 ? (256u - target_coord)
+                                      : ((S >= 65536u) ? 1024u : 4096u);
+    const uint32_t win_lo = is_tier1
+                                ? target_coord
+                                : (is_tier3 ? ((target_coord >> 16u) << 16u)
+                                            : std::max<uint32_t>(T, 256u));
+    const uint32_t win_hi = is_tier1 ? 256u : (is_tier3 ? (win_lo + 65536u) : 65536u);
+    const uint32_t warm_coord = is_tier1 ? 240u : (win_hi - batch_n);
+    const uint32_t stream_lo = is_tier1 ? win_lo : (win_lo + batch_n);
+    const uint32_t stream_hi = is_tier1 ? win_hi : warm_coord;
+    const uint32_t init_start = (!is_tier1 && target_coord >= stream_lo &&
+                                 target_coord + fresh_n <= stream_hi)
+                                    ? target_coord
+                                    : stream_lo;
+    if (fresh_n == 0u || (fresh_n % batch_n) != 0u || init_start < T ||
+        init_start + fresh_n > stream_hi) {
+        std::abort();
+    }
+    const Tier target_tier = FountainEncoder::packet_tier(K, K + (init_start - T));
+    r.start_coord = init_start;
+    r.tier = tier_name(target_tier);
     r.batch_count = batch_n;
-    r.tier = tier_name(FountainEncoder::packet_tier(K, K + start_r));
+    r.fresh_count = fresh_n;
 
     const uint64_t msg_bytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(S);
     const size_t max_rep_bytes = FountainEncoder::max_repair_wire_bytes(S);
@@ -3215,69 +3319,347 @@ StreamM1RepairGenResult bench_stream_m1_repair_gen(IsaLevel isa,
 
     FountainConfig cfg{};
     cfg.single_emit_cache_rows = 16u;
+    FountainConfig ref_cfg{};
+    ref_cfg.single_emit_cache_rows = 0u;
+
     Workspace ws(FountainEncoder::required_workspace_bytes(K, S, cfg));
     Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
-    FountainEncoder enc;
-    if (!is_ok(enc.reset(K, S, ws, cfg))) std::abort();
-    if (!is_ok(enc.encode_block(src_ptrs.data()))) std::abort();
+    Workspace ref_ws(FountainEncoder::required_workspace_bytes(K, S, ref_cfg));
+    Workspace ref_sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
 
-    const size_t out_bytes = static_cast<size_t>(batch_n) * max_rep_bytes;
-    AlignedBuf exp_buf(out_bytes);
-    AlignedBuf out_buf(out_bytes);
-    AlignedBuf evict_pkt(max_rep_bytes);
-    std::vector<uint8_t*> exp_ptrs(batch_n);
-    std::vector<uint8_t*> out_ptrs(batch_n);
-    std::vector<size_t> lens(batch_n);
-    for (uint32_t i = 0u; i < batch_n; ++i) {
-        exp_ptrs[i] = exp_buf.data() + static_cast<size_t>(i) * max_rep_bytes;
-        out_ptrs[i] = out_buf.data() + static_cast<size_t>(i) * max_rep_bytes;
-        lens[i] = FountainEncoder::repair_wire_bytes_for_index(S, K, start_r + i);
+    FountainEncoder enc;
+    FountainEncoder ref_enc;
+    if (!is_ok(enc.reset(K, S, ws, cfg)) || !is_ok(enc.encode_block(src_ptrs.data()))) {
+        std::abort();
+    }
+    if (!is_ok(ref_enc.reset(K, S, ref_ws, ref_cfg)) || !is_ok(ref_enc.encode_block(src_ptrs.data()))) {
+        std::abort();
     }
 
-    // Reference output via emit_repair_batch
-    if (!is_ok(enc.emit_repair_batch(start_r, batch_n, exp_ptrs.data(), sc))) std::abort();
-    const uint32_t evict_r = (start_r + batch_n + 64u < FountainEncoder::max_repair_count(K))
-                                 ? (start_r + batch_n + 64u)
-                                 : 0u;
+    const size_t fresh_out_bytes = static_cast<size_t>(fresh_n) * max_rep_bytes;
+    AlignedBuf exp_buf(fresh_out_bytes);
+    AlignedBuf out_buf(fresh_out_bytes);
+    AlignedBuf warm_buf(static_cast<size_t>(batch_n) * max_rep_bytes);
+    AlignedBuf evict_pkt(max_rep_bytes);
+    std::vector<uint8_t*> exp_ptrs(fresh_n);
+    std::vector<uint8_t*> out_ptrs(fresh_n);
+    std::vector<uint8_t*> warm_ptrs(batch_n);
+    std::vector<size_t> fresh_lens(fresh_n);
+    for (uint32_t i = 0u; i < fresh_n; ++i) {
+        exp_ptrs[i] = exp_buf.data() + static_cast<size_t>(i) * max_rep_bytes;
+        out_ptrs[i] = out_buf.data() + static_cast<size_t>(i) * max_rep_bytes;
+        fresh_lens[i] = FountainEncoder::repair_wire_bytes_for_index(S, K, (init_start + i) - T);
+    }
+    for (uint32_t i = 0u; i < batch_n; ++i) {
+        warm_ptrs[i] = warm_buf.data() + static_cast<size_t>(i) * max_rep_bytes;
+    }
 
-    // 1. Sustained cached sequential emit_repair() (cold 16-row cache per timed sample!)
-    const LatencyStats cst = run_timed_verified(
+    auto fill_ref_window = [&](uint32_t win_start) noexcept {
+        ref_sc.reset();
+        for (uint32_t off = 0u; off < fresh_n; off += batch_n) {
+            if (!is_ok(ref_enc.emit_repair_batch((win_start + off) - T, batch_n,
+                                                 exp_ptrs.data() + off, ref_sc))) {
+                std::abort();
+            }
+        }
+    };
+
+    AlignedBuf spot_pkt(max_rep_bytes);
+    auto verify_uncached_all_leaves = [&](uint32_t win_start,
+                                          const uint8_t* actual_buf,
+                                          const char* ctx) noexcept {
+        // Independently cross-check boundary and interior rows of EVERY actual leaf
+        // (leaf_sz = min(256, T): 64 rows at K=64, 256 rows at K>=256) against uncached
+        // ref_enc.emit_repair (single_emit_cache_rows == 0, bypassing batch/DFS).
+        const uint32_t leaf_sz = std::min<uint32_t>(256u, T);
+        const uint32_t d_small[4] = {0u, leaf_sz / 3u, (2u * leaf_sz) / 3u, leaf_sz - 1u};
+        const uint32_t d_large[3] = {0u, leaf_sz >> 1u, leaf_sz - 1u};
+        const uint32_t* deltas = (S >= 65536u) ? d_large : d_small;
+        const uint32_t nd = (S >= 65536u) ? 3u : 4u;
+        for (uint32_t off = 0u; off < fresh_n; off += leaf_sz) {
+            for (uint32_t di = 0u; di < nd; ++di) {
+                const uint32_t idx = off + deltas[di];
+                ref_sc.reset();
+                if (!is_ok(ref_enc.emit_repair((win_start + idx) - T,
+                                               spot_pkt.data(), ref_sc))) {
+                    std::abort();
+                }
+                verify_memcmp_or_abort(spot_pkt.data(),
+                                       actual_buf + static_cast<size_t>(idx) * max_rep_bytes,
+                                       fresh_lens[idx], ctx);
+            }
+        }
+    };
+
+    // Differential cross-check of ref_enc.emit_repair_batch against uncached ref_enc.emit_repair
+    // across interior & boundary rows of EVERY leaf of init_start before timing begins.
+    fill_ref_window(init_start);
+    verify_uncached_all_leaves(init_start, exp_buf.data(), "stream_m1_ref_uncached_init");
+
+    // Warm target epoch ONCE before timing on a reserved leaf disjoint from [stream_lo, stream_hi).
+    if (!is_tier1) {
+        sc.reset();
+        if (!is_ok(enc.emit_repair_batch(warm_coord - T, batch_n, warm_ptrs.data(), sc))) {
+            std::abort();
+        }
+    }
+
+    // 1. Advancing fresh consecutive emit_repair_batch() in batch_n chunks (0 cross-window leaf hits!)
+    uint32_t batch_next_start = init_start;
+    uint32_t batch_cur_start = init_start;
+    uint32_t batch_prev_last_leaf = warm_coord;
+    const LatencyStats bst = run_timed_verified(
         [&]() noexcept {
-            std::memset(out_buf.data(), 0xCC, out_bytes);
-            if (!is_ok(enc.emit_repair(evict_r, evict_pkt.data(), sc))) std::abort();
+            batch_cur_start = batch_next_start;
+            if (!is_tier1) {
+                if (batch_cur_start == batch_prev_last_leaf) std::abort();
+                batch_next_start = batch_cur_start + fresh_n;
+                if (batch_next_start + fresh_n > stream_hi) {
+                    batch_next_start = stream_lo;
+                }
+            }
+            std::memset(out_buf.data(), 0xCC, fresh_out_bytes);
+            sc.reset();
         },
         [&]() noexcept {
-            for (uint32_t i = 0u; i < batch_n; ++i) {
-                if (!is_ok(enc.emit_repair(start_r + i, out_ptrs[i], sc))) std::abort();
+            for (uint32_t off = 0u; off < fresh_n; off += batch_n) {
+                if (!is_ok(enc.emit_repair_batch((batch_cur_start + off) - T, batch_n,
+                                                 out_ptrs.data() + off, sc))) {
+                    std::abort();
+                }
             }
             do_not_optimize_ptr(out_buf.data());
         },
         [&]() noexcept {
-            verify_repairs_or_abort(exp_buf.data(), out_buf.data(), batch_n, max_rep_bytes,
-                                    lens, "stream_m1_cached_gen");
+            if (!is_tier1) {
+                batch_prev_last_leaf = batch_cur_start + fresh_n - batch_n;
+            }
+            fill_ref_window(batch_cur_start);
+            verify_repairs_or_abort(exp_buf.data(), out_buf.data(), fresh_n, max_rep_bytes,
+                                    fresh_lens, "stream_m1_seq_batch");
         },
         budget);
+    verify_uncached_all_leaves(batch_cur_start, out_buf.data(), "stream_m1_seq_batch_uncached");
 
-    // 2. Sustained micro-batched emit_repair_batch(start_r, batch_n)
-    const LatencyStats bst = run_timed_verified(
-        [&]() noexcept { std::memset(out_buf.data(), 0xCC, out_bytes); },
+    // 2. Advancing fresh consecutive single-packet emit_repair() (1 call/pkt — showcasing #825!)
+    if (!is_tier1) {
+        sc.reset();
+        if (!is_ok(enc.emit_repair_batch(warm_coord - T, batch_n, warm_ptrs.data(), sc))) {
+            std::abort();
+        }
+    }
+    uint32_t single_next_start = init_start;
+    uint32_t single_cur_start = init_start;
+    uint32_t single_prev_end = 0u;
+    const LatencyStats sst = run_timed_verified(
         [&]() noexcept {
-            if (!is_ok(enc.emit_repair_batch(start_r, batch_n, out_ptrs.data(), sc))) std::abort();
+            single_cur_start = single_next_start;
+            std::memset(out_buf.data(), 0xCC, fresh_out_bytes);
+            sc.reset();
+            if (is_tier1) {
+                // Evict 16-row cache_plane_ to [240..255] so coord 64 misses on every sample.
+                if (!is_ok(enc.emit_repair(warm_coord - T, evict_pkt.data(), sc))) std::abort();
+            } else {
+                single_next_start = single_cur_start + fresh_n;
+                if (single_next_start + fresh_n > stream_hi) {
+                    single_next_start = stream_lo;
+                }
+                if (single_prev_end != single_cur_start) {
+                    // Init or wraparound: prime strictly preceding packet (single_cur_start - 1)
+                    // so cache_end == single_cur_start while NEITHER dfs_dual_ NOR cache_plane_
+                    // holds any packet of [single_cur_start, single_cur_start + fresh_n).
+                    if (!is_ok(enc.emit_repair((single_cur_start - 1u) - T,
+                                               evict_pkt.data(), sc))) {
+                        std::abort();
+                    }
+                }
+            }
+            sc.reset();
+        },
+        [&]() noexcept {
+            for (uint32_t i = 0u; i < fresh_n; ++i) {
+                if (!is_ok(enc.emit_repair((single_cur_start + i) - T, out_ptrs[i], sc))) {
+                    std::abort();
+                }
+            }
             do_not_optimize_ptr(out_buf.data());
         },
         [&]() noexcept {
-            verify_repairs_or_abort(exp_buf.data(), out_buf.data(), batch_n, max_rep_bytes,
-                                    lens, "stream_m1_batch_gen");
+            single_prev_end = single_cur_start + fresh_n;
+            fill_ref_window(single_cur_start);
+            verify_repairs_or_abort(exp_buf.data(), out_buf.data(), fresh_n, max_rep_bytes,
+                                    fresh_lens, "stream_m1_seq_single");
+        },
+        budget);
+    verify_uncached_all_leaves(single_cur_start, out_buf.data(), "stream_m1_seq_single_uncached");
+
+    // 3. Isolated scattered random single-packet emit_repair() (0 cache_plane_ & 0 dfs_dual_ hits!)
+    const uint32_t rand_n = (S >= 65536u) ? 16u : 64u;
+    std::vector<uint32_t> rand_coords;
+    rand_coords.reserve(rand_n);
+    Xoshiro256ss rng(mix_seed(kSeedMode1Base, K, target_coord, S ^ 0x52414E44u));
+
+    if (is_tier1) {
+        // Tier 1 [64..239] (reserve [240..255] for eviction): 3 blocks of 64 (subs 0..3, 4..7, 8..10).
+        // Cycle across distinct 64-row blocks & 16-row sub-cosets with (coord & 15) != 0.
+        static constexpr uint32_t kTier1SubLo[3] = {0u, 4u, 8u};
+        static constexpr uint32_t kTier1SubCnt[3] = {4u, 4u, 3u};
+        uint32_t prev_b = 3u;
+        uint32_t first_b = 3u;
+        for (uint32_t j = 0u; j < rand_n; ++j) {
+            uint32_t b = static_cast<uint32_t>(rng.next_bounded(3u));
+            if (b == prev_b) b = (b + 1u) % 3u;
+            if (j + 1u == rand_n && b == first_b) {
+                b = (b + 1u) % 3u;
+                if (b == prev_b) b = (b + 1u) % 3u;
+            }
+            const uint32_t sub = kTier1SubLo[b] +
+                                 static_cast<uint32_t>(rng.next_bounded(kTier1SubCnt[b]));
+            const uint32_t off15 = 1u + static_cast<uint32_t>(rng.next_bounded(15u));
+            const uint32_t c = 64u + (sub << 4u) + off15;
+            rand_coords.push_back(c);
+            if (j == 0u) first_b = b;
+            prev_b = b;
+        }
+        for (uint32_t j = 0u; j < rand_n; ++j) {
+            const uint32_t c = rand_coords[j];
+            const uint32_t cp = rand_coords[(j + rand_n - 1u) % rand_n];
+            if (c < 64u || c >= warm_coord || (c & 15u) == 0u ||
+                (c >> 6u) == (cp >> 6u) || (c >> 4u) == (cp >> 4u) ||
+                FountainEncoder::packet_tier(K, K + (c - T)) != target_tier) {
+                std::abort();
+            }
+        }
+    } else {
+        // Tier 2/3 [win_lo, warm_coord): pairwise distinct 256-row leaves grouped by T-block so
+        // consecutive IDs never share a T-block and all rand_n leaves are unique (191..255 available).
+        const uint32_t stride_blk = std::max<uint32_t>(256u, T);
+        const uint32_t num_blks = (warm_coord - win_lo + stride_blk - 1u) / stride_blk;
+        std::vector<std::vector<uint32_t>> buckets(num_blks);
+        for (uint32_t leaf_base = win_lo; leaf_base < warm_coord; leaf_base += 256u) {
+            const uint32_t bi = (leaf_base - win_lo) / stride_blk;
+            buckets[bi].push_back(leaf_base);
+        }
+        std::vector<uint32_t> blk_order(num_blks);
+        for (uint32_t bi = 0u; bi < num_blks; ++bi) {
+            blk_order[bi] = bi;
+            auto& vec = buckets[bi];
+            for (size_t i = vec.size(); i > 1u; --i) {
+                const size_t k = static_cast<size_t>(rng.next_bounded(i));
+                std::swap(vec[i - 1u], vec[k]);
+            }
+        }
+        for (size_t i = blk_order.size(); i > 1u; --i) {
+            const size_t k = static_cast<size_t>(rng.next_bounded(i));
+            std::swap(blk_order[i - 1u], blk_order[k]);
+        }
+        std::vector<size_t> cursor(num_blks, 0u);
+        size_t round_idx = 0u;
+        while (rand_coords.size() < rand_n) {
+            const uint32_t bi = blk_order[round_idx % num_blks];
+            ++round_idx;
+            if (cursor[bi] >= buckets[bi].size()) continue;
+            const uint32_t leaf_base = buckets[bi][cursor[bi]++];
+            const uint32_t sub = static_cast<uint32_t>(rng.next() & 15u);
+            const uint32_t off15 = 1u + static_cast<uint32_t>(rng.next_bounded(15u));
+            rand_coords.push_back(leaf_base + (sub << 4u) + off15);
+        }
+        // Ensure wraparound rand_coords[rand_n - 1] vs rand_coords[0] also differs in T-block.
+        // Round-robin over num_blks >= 3 places [B_{k-2}, B_{k-1}, B_0] at the tail when
+        // rand_n % num_blks == 1, so swapping the last two elements produces [B_{k-2}, B_0, B_{k-1}]
+        // followed by B_0 — all consecutive pairs (including wrap) strictly distinct.
+        if (num_blks >= 3u && rand_n >= 3u &&
+            (rand_coords.back() >> log_t) == (rand_coords.front() >> log_t)) {
+            std::swap(rand_coords[rand_n - 2u], rand_coords[rand_n - 1u]);
+        }
+        for (uint32_t j = 0u; j < rand_n; ++j) {
+            const uint32_t c = rand_coords[j];
+            const uint32_t cp = rand_coords[(j + rand_n - 1u) % rand_n];
+            if (c < win_lo || c >= warm_coord || (c & 15u) == 0u ||
+                (c >> log_t) == (cp >> log_t) ||
+                FountainEncoder::packet_tier(K, K + (c - T)) != target_tier) {
+                std::abort();
+            }
+            for (uint32_t k = 0u; k < j; ++k) {
+                if ((rand_coords[k] >> 8u) == (c >> 8u)) std::abort();
+            }
+        }
+    }
+
+    const size_t rand_out_bytes = static_cast<size_t>(rand_n) * max_rep_bytes;
+    AlignedBuf rand_exp_buf(rand_out_bytes);
+    AlignedBuf rand_out_buf(rand_out_bytes);
+    std::vector<uint8_t*> rand_exp_ptrs(rand_n);
+    std::vector<uint8_t*> rand_out_ptrs(rand_n);
+    std::vector<size_t> rand_lens(rand_n);
+    for (uint32_t j = 0u; j < rand_n; ++j) {
+        rand_exp_ptrs[j] = rand_exp_buf.data() + static_cast<size_t>(j) * max_rep_bytes;
+        rand_out_ptrs[j] = rand_out_buf.data() + static_cast<size_t>(j) * max_rep_bytes;
+        rand_lens[j] = FountainEncoder::repair_wire_bytes_for_index(S, K, rand_coords[j] - T);
+        ref_sc.reset();
+        if (!is_ok(ref_enc.emit_repair(rand_coords[j] - T, rand_exp_ptrs[j], ref_sc))) {
+            std::abort();
+        }
+    }
+
+    // Reset encoder cleanly before rand_single so dfs_valid_ == false and cache_valid_ == false
+    // (guarantees zero stale DFS hits even on K=64 Tier 2 / low Tier 3 where Path-C batch eviction
+    // would not overwrite dfs_dual_). On eligible Tier-3 epochs (all Tier-3 rows except K=64
+    // epoch 2, where should_use_epoch_rebase is false and epoch_dual_ remains invalid), warm
+    // epoch_dual_ strictly via Step 2 + Step 4 on the disjoint reserved warm_coord leaf without
+    // ever setting dfs_valid_ = true.
+    ws.reset();
+    if (!is_ok(enc.reset(K, S, ws, cfg)) || !is_ok(enc.encode_block(src_ptrs.data()))) {
+        std::abort();
+    }
+    if (is_tier3) {
+        for (uint32_t w = 0u; w < 16u; ++w) {
+            sc.reset();
+            if (!is_ok(enc.emit_repair((warm_coord + 1u) - T, evict_pkt.data(), sc))) {
+                std::abort();
+            }
+        }
+        sc.reset();
+        if (!is_ok(enc.emit_repair((warm_coord + 17u) - T, evict_pkt.data(), sc))) {
+            std::abort();
+        }
+    } else {
+        sc.reset();
+        if (!is_ok(enc.emit_repair((warm_coord + 1u) - T, evict_pkt.data(), sc))) {
+            std::abort();
+        }
+    }
+
+    const LatencyStats rst = run_timed_verified(
+        [&]() noexcept {
+            std::memset(rand_out_buf.data(), 0xCC, rand_out_bytes);
+            sc.reset();
+        },
+        [&]() noexcept {
+            for (uint32_t j = 0u; j < rand_n; ++j) {
+                if (!is_ok(enc.emit_repair(rand_coords[j] - T, rand_out_ptrs[j], sc))) {
+                    std::abort();
+                }
+            }
+            do_not_optimize_ptr(rand_out_buf.data());
+        },
+        [&]() noexcept {
+            verify_repairs_or_abort(rand_exp_buf.data(), rand_out_buf.data(), rand_n, max_rep_bytes,
+                                    rand_lens, "stream_m1_rand_single");
         },
         budget);
 
-    const uint64_t batch_payload = static_cast<uint64_t>(batch_n) * S;
-    r.cached_us_per_sym = cst.p50_us / static_cast<double>(batch_n);
-    r.cached_mpps = (cst.p50_us > 0.0) ? (static_cast<double>(batch_n) / cst.p50_us) : 0.0;
-    r.cached_gbps = payload_gbps(batch_payload, cst.p50_us);
-    r.batch_us_per_sym = bst.p50_us / static_cast<double>(batch_n);
-    r.batch_mpps = (bst.p50_us > 0.0) ? (static_cast<double>(batch_n) / bst.p50_us) : 0.0;
-    r.batch_gbps = payload_gbps(batch_payload, bst.p50_us);
+    const uint64_t fresh_payload = static_cast<uint64_t>(fresh_n) * S;
+    const uint64_t rand_payload = static_cast<uint64_t>(rand_n) * S;
+    r.seq_single_us_per_sym = sst.p50_us / static_cast<double>(fresh_n);
+    r.seq_single_mpps = (sst.p50_us > 0.0) ? (static_cast<double>(fresh_n) / sst.p50_us) : 0.0;
+    r.seq_single_gbps = payload_gbps(fresh_payload, sst.p50_us);
+    r.seq_batch_us_per_sym = bst.p50_us / static_cast<double>(fresh_n);
+    r.seq_batch_mpps = (bst.p50_us > 0.0) ? (static_cast<double>(fresh_n) / bst.p50_us) : 0.0;
+    r.seq_batch_gbps = payload_gbps(fresh_payload, bst.p50_us);
+    r.rand_single_us_per_sym = rst.p50_us / static_cast<double>(rand_n);
+    r.rand_single_mpps = (rst.p50_us > 0.0) ? (static_cast<double>(rand_n) / rst.p50_us) : 0.0;
+    r.rand_single_gbps = payload_gbps(rand_payload, rst.p50_us);
     r.verified = 1;
     return r;
 }
@@ -4797,6 +5179,15 @@ int main(int argc, char** argv) {
     const std::vector<IsaLevel> isas = resolve_isas(cli.isa_arg);
     const std::vector<int> phys_cpus = discover_physical_cpus();
     const int max_phys = static_cast<int>(phys_cpus.size());
+    const bool strict_pin = (cli.pin_cpu0 >= 0);
+    const int pin_cpu0 = strict_pin ? cli.pin_cpu0 : phys_cpus[0];
+    const std::vector<int> single_cpu_vec = {pin_cpu0};
+    if (strict_pin) {
+        if (!pin_thread_to_cpu(pin_cpu0)) {
+            std::fprintf(stderr, "[FATAL] Failed to pin thread to --pin-cpu0 %d\n", pin_cpu0);
+            std::exit(1);
+        }
+    }
 
     // Pre-warm all static lookup tables before any timing begins.
     (void)gf16_log_exp_tables();
@@ -4826,6 +5217,7 @@ int main(int argc, char** argv) {
     bool run_mc = false;
     bool run_m2 = false;
     bool run_sf = false;
+    bool run_repair_gen = false;
     bool run_diode = false;
     {
         size_t pos = 0u;
@@ -4848,6 +5240,8 @@ int main(int argc, char** argv) {
                 run_m2 = true;
             } else if (tok == "streaming_file") {
                 run_sf = true;
+            } else if (tok == "repair_gen") {
+                run_repair_gen = true;
             } else if (tok == "diode") {
                 run_diode = true;
             } else if (!tok.empty()) {
@@ -4899,11 +5293,6 @@ int main(int argc, char** argv) {
                 "prog_add_p50_us,prog_add_p99_us,prog_add_p999_us,"
                 "prog_post_last_p50_us,prog_post_last_p99_us,prog_total_p50_us,prog_total_gbps,verified",
                 cli.append_csv);
-            csv_sf_m1_rep.open(cli.csv_dir + "/serval_stream_m1_repair_gen.csv",
-                "isa,K,S,tier_label,start_coord,tier,batch_count,"
-                "cached_us_per_sym,cached_mpps,cached_gbps,"
-                "batch_us_per_sym,batch_mpps,batch_gbps,verified",
-                cli.append_csv);
             csv_sf_m1_rec.open(cli.csv_dir + "/serval_stream_m1_recovery.csv",
                 "isa,K,S,pattern,e0,max_coord,tier,regime,dec_p50_us,dec_p99_us,dec_gbps,verified",
                 cli.append_csv);
@@ -4917,6 +5306,14 @@ int main(int argc, char** argv) {
             csv_sf_m2_burst.open(cli.csv_dir + "/serval_stream_m2_bursts.csv",
                 "isa,W,S,repair_rate_pct,burst_e,status,burst_rec_p50_us,burst_rec_p99_us,"
                 "decode_gbps,verified,notes",
+                cli.append_csv);
+        }
+        if (run_sf || run_repair_gen) {
+            csv_sf_m1_rep.open(cli.csv_dir + "/serval_stream_m1_repair_gen.csv",
+                "isa,K,S,tier_label,start_coord,tier,batch_count,fresh_count,"
+                "seq_single_us_per_sym,seq_single_mpps,seq_single_gbps,"
+                "seq_batch_us_per_sym,seq_batch_mpps,seq_batch_gbps,"
+                "rand_single_us_per_sym,rand_single_mpps,rand_single_gbps,verified",
                 cli.append_csv);
         }
         if (run_diode) {
@@ -4993,11 +5390,11 @@ int main(int argc, char** argv) {
             if (!cli.full) {
                 for (uint32_t K : {64u, 1024u}) {
                     for (double loss : {0.05, 0.50, 0.99}) {
-                        report_m1(bench_mode1_single_stream(isa, 1, K, 1408u, loss, 0u, budget, phys_cpus), true);
+                        report_m1(bench_mode1_single_stream(isa, 1, K, 1408u, loss, 0u, budget, single_cpu_vec), true);
                     }
                 }
-                report_m1(bench_mode1_single_stream(isa, 1, 64u, 65536u, 0.50, 0u, budget, phys_cpus), true);
-                report_m1(bench_mode1_single_stream(isa, 1, 1024u, 1408u, 0.50, 1000000u, budget, phys_cpus), true);
+                report_m1(bench_mode1_single_stream(isa, 1, 64u, 65536u, 0.50, 0u, budget, single_cpu_vec), true);
+                report_m1(bench_mode1_single_stream(isa, 1, 1024u, 1408u, 0.50, 1000000u, budget, single_cpu_vec), true);
                 for (int t : thread_counts) {
                     if (t <= 1) continue;
                     report_m1(bench_mode1_single_stream(isa, t, 1024u, 1408u, 0.50, 0u, budget, phys_cpus), false);
@@ -5012,12 +5409,12 @@ int main(int argc, char** argv) {
                 for (uint32_t S : sizes) {
                     for (uint32_t K : ks) {
                         for (double loss : losses) {
-                            report_m1(bench_mode1_single_stream(isa, 1, K, S, loss, 0u, budget, phys_cpus), true);
+                            report_m1(bench_mode1_single_stream(isa, 1, K, S, loss, 0u, budget, single_cpu_vec), true);
                         }
                     }
                 }
                 // Horizon > 1M check (exact competitor row)
-                report_m1(bench_mode1_single_stream(isa, 1, 1024u, 1408u, 0.50, 1000000u, budget, phys_cpus), true);
+                report_m1(bench_mode1_single_stream(isa, 1, 1024u, 1408u, 0.50, 1000000u, budget, single_cpu_vec), true);
 
                 // Multi-core scaling: native single-stream AND multi-stream (1, 8, 32, 64 physical cores)
                 for (uint32_t S : sizes) {
@@ -5029,7 +5426,7 @@ int main(int argc, char** argv) {
                     }
                     for (uint32_t K : {1024u, 4096u}) {
                         for (int t : thread_counts) {
-                            report_m1(bench_mode1_multi_stream(isa, t, K, S, 0.50, budget, phys_cpus), true);
+                            report_m1(bench_mode1_multi_stream(isa, t, K, S, 0.50, budget, (t == 1) ? single_cpu_vec : phys_cpus), true);
                         }
                     }
                 }
@@ -5057,7 +5454,7 @@ int main(int argc, char** argv) {
             ScopedIsaOverride guard(isa);
             for (uint32_t S : ss) {
                 for (uint32_t K : ks) {
-                    const TtfrResult r = bench_ttfr_case(isa, K, S, budget, phys_cpus[0]);
+                    const TtfrResult r = bench_ttfr_case(isa, K, S, budget, pin_cpu0);
                     std::printf("| `%s` | %u | %u | **%.2f** / %.2f | %.1f | %.2f / %.2f | **%.2fx** | %d |\n",
                                 r.isa.c_str(), r.K, r.S,
                                 r.stream_post_last_p50_us, r.stream_post_last_p99_us,
@@ -5117,7 +5514,7 @@ int main(int argc, char** argv) {
             for (double lr : loss_sweep) {
                 const Mode1Trace tr = generate_mode1_trace(K, lr, 0u, 0u);
                 report_hor(bench_horizon_custom(isa, "loss_sweep", K, S, lr * 100.0,
-                                                tr.received_ids, budget, phys_cpus[0]));
+                                                tr.received_ids, budget, pin_cpu0));
             }
             // 3B. Fixed (K, e0 = K/2) dense-block horizon sweep up to 4,000,000,000 (full 2^32)
             const uint32_t e0 = K / 2u;
@@ -5128,7 +5525,7 @@ int main(int argc, char** argv) {
                 const uint32_t rep_start = std::max<uint32_t>(K, max_id - e0 + 1u);
                 for (uint32_t i = 0u; i < e0; ++i) ids.push_back(rep_start + i);
                 report_hor(bench_horizon_custom(isa, "horizon_dense", K, S, 50.0,
-                                                ids, budget, phys_cpus[0]));
+                                                ids, budget, pin_cpu0));
             }
             // 3C. Fixed (K, e0 = K/2) 1-per-block scattered Regime C horizon sweep up to 4B
             const std::vector<uint32_t> sp_horizons = cli.full
@@ -5143,7 +5540,7 @@ int main(int argc, char** argv) {
                 const uint32_t base_id = (max_id > K + span) ? (max_id - span) : K;
                 for (uint32_t i = 0u; i < e0; ++i) ids.push_back(base_id + i * T + (i % 7u));
                 report_hor(bench_horizon_custom(isa, "horizon_sparse", K, S, 50.0,
-                                                ids, budget, phys_cpus[0]));
+                                                ids, budget, pin_cpu0));
             }
         }
         std::printf("\n");
@@ -5233,11 +5630,11 @@ int main(int argc, char** argv) {
         for (IsaLevel isa : isas) {
             ScopedIsaOverride guard(isa);
             if (!cli.full) {
-                report_m2(bench_mode2_single(isa, 128u, 1408u, 0.25, Mode2LossKind::Uniform, 15u, true, true, budget, phys_cpus[0]), true);
-                report_m2(bench_mode2_single(isa, 128u, 1408u, 0.25, Mode2LossKind::Burst, 32u, true, true, budget, phys_cpus[0]), true);
-                report_m2(bench_mode2_single(isa, 256u, 65536u, 0.10, Mode2LossKind::Uniform, 5u, true, true, budget, phys_cpus[0]), false);
-                report_m2(bench_mode2_single(isa, 1024u, 1408u, 0.25, Mode2LossKind::Uniform, 15u, true, true, budget, phys_cpus[0]), true);
-                report_m2(bench_mode2_single(isa, 1024u, 1408u, 0.25, Mode2LossKind::Burst, 256u, true, true, budget, phys_cpus[0]), true);
+                report_m2(bench_mode2_single(isa, 128u, 1408u, 0.25, Mode2LossKind::Uniform, 15u, true, true, budget, pin_cpu0), true);
+                report_m2(bench_mode2_single(isa, 128u, 1408u, 0.25, Mode2LossKind::Burst, 32u, true, true, budget, pin_cpu0), true);
+                report_m2(bench_mode2_single(isa, 256u, 65536u, 0.10, Mode2LossKind::Uniform, 5u, true, true, budget, pin_cpu0), false);
+                report_m2(bench_mode2_single(isa, 1024u, 1408u, 0.25, Mode2LossKind::Uniform, 15u, true, true, budget, pin_cpu0), true);
+                report_m2(bench_mode2_single(isa, 1024u, 1408u, 0.25, Mode2LossKind::Burst, 256u, true, true, budget, pin_cpu0), true);
                 const int mt = std::min(4, max_phys);
                 if (mt > 1) {
                     report_m2(bench_mode2_multistream(isa, mt, 1024u, 1408u, 0.10, 5u, true, phys_cpus), true);
@@ -5253,7 +5650,7 @@ int main(int argc, char** argv) {
                         for (double r : rates) {
                             const uint32_t udrop = (r >= 0.20) ? 15u : 5u;
                             report_m2(bench_mode2_single(isa, W, S, r, Mode2LossKind::Uniform, udrop,
-                                                         false, true, budget, phys_cpus[0]),
+                                                         false, true, budget, pin_cpu0),
                                       in_comp_matrix);
 
                             std::vector<uint32_t> bursts = {32u, 256u, 1024u};
@@ -5262,7 +5659,7 @@ int main(int argc, char** argv) {
                             }
                             for (uint32_t E : bursts) {
                                 report_m2(bench_mode2_single(isa, W, S, r, Mode2LossKind::Burst, E,
-                                                             false, false, budget, phys_cpus[0]),
+                                                             false, false, budget, pin_cpu0),
                                           in_comp_matrix);
                             }
                         }
@@ -5284,71 +5681,73 @@ int main(int argc, char** argv) {
     // ========================================================================
     // 6. File-Over-Time Streaming Delivery & Progressive "CauchyCaterpillar Mode"
     // ========================================================================
-    if (run_sf) {
-        // 6A. Mode 1 File Setup Time (Bulk vs Progressive Online)
-        std::printf("## 6A. Mode 1 File Setup Time (Bulk `encode_block` vs Progressive Online `add_source_packet`)\n\n");
-        std::printf("| ISA | T | K | S | File (MB) | Reset (us) | Bulk p50 / p99 (us) | Bulk GB/s | Prog Add p50/p99/p99.9 (us) | Post-Last p50/p99 (us) | Prog Total GB/s | Ver |\n");
-        std::printf("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
-
+    if (run_sf || run_repair_gen) {
         const std::vector<uint32_t> sf_ks = cli.full
             ? std::vector<uint32_t>{64u, 256u, 1024u, 4096u, 16384u, 65536u}
             : std::vector<uint32_t>{64u, 1024u};
         const std::vector<uint32_t> sf_ss = cli.full
             ? std::vector<uint32_t>{1408u, 65536u}
             : std::vector<uint32_t>{1408u};
+        const std::vector<uint32_t> rg_ks = cli.full
+            ? std::vector<uint32_t>{64u, 1024u, 4096u, 16384u}
+            : std::vector<uint32_t>{64u, 1024u};
 
-        for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
-            for (uint32_t S : sf_ss) {
-                for (uint32_t K : sf_ks) {
-                    const auto emit_setup = [&](int t) noexcept {
-                        const StreamM1SetupResult r = bench_stream_m1_setup(isa, t, K, S, budget, phys_cpus);
-                        const double mb = static_cast<double>(r.file_bytes) / 1e6;
-                        if (t == 1) {
-                            std::printf("| `%s` | %d | %u | %u | %.2f | %.2f | %.1f / %.1f | **%.3f** | %.2f / %.2f / %.2f | **%.2f** / %.2f | %.3f | %d |\n",
-                                        r.isa.c_str(), r.threads, r.K, r.S, mb, r.reset_p50_us,
-                                        r.bulk_p50_us, r.bulk_p99_us, r.bulk_gbps,
-                                        r.prog_add_p50_us, r.prog_add_p99_us, r.prog_add_p999_us,
-                                        r.prog_post_last_p50_us, r.prog_post_last_p99_us,
-                                        r.prog_total_gbps, r.verified);
-                        } else {
-                            std::printf("| `%s` | %d | %u | %u | %.2f | %.2f | %.1f / %.1f | **%.3f** | - | - | - | %d |\n",
-                                        r.isa.c_str(), r.threads, r.K, r.S, mb, r.reset_p50_us,
-                                        r.bulk_p50_us, r.bulk_p99_us, r.bulk_gbps, r.verified);
-                        }
-                        std::fflush(stdout);
-                        if (csv_sf_m1_setup.is_open()) {
-                            std::fprintf(csv_sf_m1_setup.handle(),
-                                "%s,%d,%u,%u,%llu,%.3f,%.3f,%.3f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%d\n",
-                                r.isa.c_str(), r.threads, r.K, r.S,
-                                static_cast<unsigned long long>(r.file_bytes),
-                                r.reset_p50_us, r.bulk_p50_us, r.bulk_p99_us, r.bulk_gbps,
-                                r.prog_add_p50_us, r.prog_add_p99_us, r.prog_add_p999_us,
-                                r.prog_post_last_p50_us, r.prog_post_last_p99_us,
-                                r.prog_total_p50_us, r.prog_total_gbps, r.verified);
-                            std::fflush(csv_sf_m1_setup.handle());
-                        }
-                    };
-                    emit_setup(1);
-                    if (cli.full && K >= 1024u && (S == 65536u || K >= 4096u)) {
-                        for (int t : thread_counts) {
-                            if (t <= 1) continue;
-                            emit_setup(t);
+        if (run_sf) {
+            // 6A. Mode 1 File Setup Time (Bulk vs Progressive Online)
+            std::printf("## 6A. Mode 1 File Setup Time (Bulk `encode_block` vs Progressive Online `add_source_packet`)\n\n");
+            std::printf("| ISA | T | K | S | File (MB) | Reset (us) | Bulk p50 / p99 (us) | Bulk GB/s | Prog Add p50/p99/p99.9 (us) | Post-Last p50/p99 (us) | Prog Total GB/s | Ver |\n");
+            std::printf("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+
+            for (IsaLevel isa : isas) {
+                ScopedIsaOverride guard(isa);
+                for (uint32_t S : sf_ss) {
+                    for (uint32_t K : sf_ks) {
+                        const auto emit_setup = [&](int t) noexcept {
+                            const StreamM1SetupResult r = bench_stream_m1_setup(isa, t, K, S, budget, (t == 1) ? single_cpu_vec : phys_cpus);
+                            const double mb = static_cast<double>(r.file_bytes) / 1e6;
+                            if (t == 1) {
+                                std::printf("| `%s` | %d | %u | %u | %.2f | %.2f | %.1f / %.1f | **%.3f** | %.2f / %.2f / %.2f | **%.2f** / %.2f | %.3f | %d |\n",
+                                            r.isa.c_str(), r.threads, r.K, r.S, mb, r.reset_p50_us,
+                                            r.bulk_p50_us, r.bulk_p99_us, r.bulk_gbps,
+                                            r.prog_add_p50_us, r.prog_add_p99_us, r.prog_add_p999_us,
+                                            r.prog_post_last_p50_us, r.prog_post_last_p99_us,
+                                            r.prog_total_gbps, r.verified);
+                            } else {
+                                std::printf("| `%s` | %d | %u | %u | %.2f | %.2f | %.1f / %.1f | **%.3f** | - | - | - | %d |\n",
+                                            r.isa.c_str(), r.threads, r.K, r.S, mb, r.reset_p50_us,
+                                            r.bulk_p50_us, r.bulk_p99_us, r.bulk_gbps, r.verified);
+                            }
+                            std::fflush(stdout);
+                            if (csv_sf_m1_setup.is_open()) {
+                                std::fprintf(csv_sf_m1_setup.handle(),
+                                    "%s,%d,%u,%u,%llu,%.3f,%.3f,%.3f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%d\n",
+                                    r.isa.c_str(), r.threads, r.K, r.S,
+                                    static_cast<unsigned long long>(r.file_bytes),
+                                    r.reset_p50_us, r.bulk_p50_us, r.bulk_p99_us, r.bulk_gbps,
+                                    r.prog_add_p50_us, r.prog_add_p99_us, r.prog_add_p999_us,
+                                    r.prog_post_last_p50_us, r.prog_post_last_p99_us,
+                                    r.prog_total_p50_us, r.prog_total_gbps, r.verified);
+                                std::fflush(csv_sf_m1_setup.handle());
+                            }
+                        };
+                        emit_setup(1);
+                        if (cli.full && K >= 1024u && (S == 65536u || K >= 4096u)) {
+                            for (int t : thread_counts) {
+                                if (t <= 1) continue;
+                                emit_setup(t);
+                            }
                         }
                     }
                 }
             }
+            std::printf("\n");
         }
-        std::printf("\n");
 
         // 6B. Mode 1 Per-Symbol Repair Generation Ceiling across Tier 1 / 2 / 3 / 1B coord
-        std::printf("## 6B. Mode 1 Per-Symbol Repair Generation Cost & Throughput Ceiling (Tier 1 / 2 / 3 / 1B Horizon)\n\n");
-        std::printf("| ISA | K | S | Regime | Start Coord | Tier | Batch | Cached us/sym | Cached Mpps | Cached GB/s | Batch us/sym | Batch Mpps | Batch GB/s | Ver |\n");
-        std::printf("|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        std::printf("## 6B. Mode 1 Per-Symbol Repair Generation (Fresh Advancing Sequential Single vs Batch vs Scattered Random)\n\n");
+        std::printf("| ISA | K | S | Regime | Start Coord | Tier | Batch | Fresh | SeqSingle us/sym | SeqSingle Mpps | SeqSingle GB/s | SeqBatch us/sym | SeqBatch Mpps | SeqBatch GB/s | RandSingle us/sym | RandSingle Mpps | RandSingle GB/s | Ver |\n");
+        std::printf("|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
 
-        const std::vector<uint32_t> rg_ks = cli.full
-            ? std::vector<uint32_t>{64u, 1024u, 4096u, 16384u}
-            : std::vector<uint32_t>{64u, 1024u};
         for (IsaLevel isa : isas) {
             ScopedIsaOverride guard(isa);
             for (uint32_t S : sf_ss) {
@@ -5363,20 +5762,24 @@ int main(int argc, char** argv) {
 
                     for (const auto& tc : tcases) {
                         const StreamM1RepairGenResult r =
-                            bench_stream_m1_repair_gen(isa, K, S, tc.label, tc.coord, budget, phys_cpus[0]);
-                        std::printf("| `%s` | %u | %u | `%s` | %u | %s | %u | %.3f | %.3f | **%.3f** | %.3f | %.3f | **%.3f** | %d |\n",
+                            bench_stream_m1_repair_gen(isa, K, S, tc.label, tc.coord, budget, pin_cpu0, strict_pin);
+                        std::printf("| `%s` | %u | %u | `%s` | %u | %s | %u | %u | %.4f | %.3f | **%.3f** | %.4f | %.3f | **%.3f** | %.3f | %.6f | %.4f | %d |\n",
                                     r.isa.c_str(), r.K, r.S, r.tier_label.c_str(), r.start_coord,
-                                    r.tier.c_str(), r.batch_count,
-                                    r.cached_us_per_sym, r.cached_mpps, r.cached_gbps,
-                                    r.batch_us_per_sym, r.batch_mpps, r.batch_gbps, r.verified);
+                                    r.tier.c_str(), r.batch_count, r.fresh_count,
+                                    r.seq_single_us_per_sym, r.seq_single_mpps, r.seq_single_gbps,
+                                    r.seq_batch_us_per_sym, r.seq_batch_mpps, r.seq_batch_gbps,
+                                    r.rand_single_us_per_sym, r.rand_single_mpps, r.rand_single_gbps,
+                                    r.verified);
                         std::fflush(stdout);
                         if (csv_sf_m1_rep.is_open()) {
                             std::fprintf(csv_sf_m1_rep.handle(),
-                                "%s,%u,%u,%s,%u,%s,%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d\n",
+                                "%s,%u,%u,%s,%u,%s,%u,%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.6f,%.4f,%d\n",
                                 r.isa.c_str(), r.K, r.S, r.tier_label.c_str(), r.start_coord,
-                                r.tier.c_str(), r.batch_count,
-                                r.cached_us_per_sym, r.cached_mpps, r.cached_gbps,
-                                r.batch_us_per_sym, r.batch_mpps, r.batch_gbps, r.verified);
+                                r.tier.c_str(), r.batch_count, r.fresh_count,
+                                r.seq_single_us_per_sym, r.seq_single_mpps, r.seq_single_gbps,
+                                r.seq_batch_us_per_sym, r.seq_batch_mpps, r.seq_batch_gbps,
+                                r.rand_single_us_per_sym, r.rand_single_mpps, r.rand_single_gbps,
+                                r.verified);
                             std::fflush(csv_sf_m1_rep.handle());
                         }
                     }
@@ -5385,7 +5788,8 @@ int main(int argc, char** argv) {
         }
         std::printf("\n");
 
-        // 6C. Mode 1 Real-World Loss Patterns (1%, 5%, 20% burst, 50%, 99%, 100% late-join @ 1B)
+        if (run_sf) {
+            // 6C. Mode 1 Real-World Loss Patterns (1%, 5%, 20% burst, 50%, 99%, 100% late-join @ 1B)
         std::printf("## 6C. Mode 1 Recovery Speed Across Real-World Loss Patterns (incl. 100%% Late-Join @ Coord 1,000,000,000)\n\n");
         std::printf("| ISA | K | S | Loss Pattern | e_0 | Max Coord | Tier | Regime | Dec p50 / p99 (us) | Dec GB/s | Ver |\n");
         std::printf("|---|---:|---:|---|---:|---:|---|---|---:|---:|---:|\n");
@@ -5424,7 +5828,7 @@ int main(int argc, char** argv) {
 
                     for (const auto& ps : pats) {
                         const StreamM1RecoveryResult r =
-                            bench_stream_m1_recovery(isa, K, S, ps.name, ps.ids, budget, phys_cpus[0]);
+                            bench_stream_m1_recovery(isa, K, S, ps.name, ps.ids, budget, pin_cpu0);
                         std::printf("| `%s` | %u | %u | `%s` | %u | %u | %s | %s | %.1f / %.1f | **%.3f** | %d |\n",
                                     r.isa.c_str(), r.K, r.S, r.pattern.c_str(), r.e0, r.max_coord,
                                     r.tier.c_str(), r.regime.c_str(),
@@ -5462,7 +5866,7 @@ int main(int argc, char** argv) {
                 for (uint32_t W : m2_ws) {
                     for (double rr : m2_rs) {
                         const StreamM2ProgressiveResult r =
-                            bench_stream_m2_progressive(isa, W, S, rr, !cli.full, budget, phys_cpus[0]);
+                            bench_stream_m2_progressive(isa, W, S, rr, !cli.full, budget, pin_cpu0);
                         std::printf("| `%s` | %u | %u | %.0f%% | %.2f | %.2f / %.2f / %.2f | **%.3f** | %.2f / %.2f / %.2f | %.3f / **%.3f** | **%.3f** | %u | %.1f / %.1f | **%.3f** | %d |\n",
                                     r.isa.c_str(), r.W, r.S, r.repair_rate_pct, r.reset_p50_us,
                                     r.add_src_p50_us, r.add_src_p99_us, r.add_src_p999_us, r.add_src_gbps,
@@ -5505,7 +5909,7 @@ int main(int argc, char** argv) {
                         for (uint32_t E : burst_es) {
                             if (E >= W) continue;
                             const Mode2BenchResult br = bench_mode2_single(
-                                isa, W, S, rr, Mode2LossKind::Burst, E, !cli.full, false, budget, phys_cpus[0]);
+                                isa, W, S, rr, Mode2LossKind::Burst, E, !cli.full, false, budget, pin_cpu0);
                             std::printf("| `%s` | %u | %u | %.0f%% | %u | `%s` | %.1f / %.1f | **%.3f** | %d |\n",
                                         br.isa.c_str(), br.W, br.S, br.repair_rate_pct, br.loss_param,
                                         br.status.c_str(), br.burst_rec_p50_us, br.burst_rec_p99_us,
@@ -5525,7 +5929,8 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("\n");
-    }
+        }  // if (run_sf) for 6C-6E
+    }  // if (run_sf || run_repair_gen)
 
     // ========================================================================
     // 7. Optical-Diode Steady-State Sender & Late-Join / Straddling Receiver
@@ -5558,7 +5963,7 @@ int main(int argc, char** argv) {
                     if (!cli.full && t > 1 && S == 65536u) continue;
                     for (uint32_t K : sender_ks) {
                         const std::vector<DiodeBenchResult> rows =
-                            bench_diode_sender_group(isa, t, K, S, cli.full, phys_cpus);
+                            bench_diode_sender_group(isa, t, K, S, cli.full, (t == 1) ? single_cpu_vec : phys_cpus);
                         for (const auto& r : rows) {
                             if (r.status == "ok") {
                                 std::printf("| `%s` | %d | `%s` | %u | %u | `%s` | %u | %s | %.1f | %.1f | %.1f / %.1f | %.3f | **%.3f** | %d |\n",
@@ -5600,7 +6005,7 @@ int main(int argc, char** argv) {
                     if (!cli.full && t > 1 && S == 65536u) continue;
                     for (uint32_t K : recv_ks) {
                         const std::vector<DiodeBenchResult> rows =
-                            bench_diode_receiver_group(isa, t, K, S, cli.full, budget, phys_cpus);
+                            bench_diode_receiver_group(isa, t, K, S, cli.full, budget, (t == 1) ? single_cpu_vec : phys_cpus);
                         for (const auto& r : rows) {
                             if (r.status == "ok") {
                                 std::printf("| `%s` | %d | `%s` | %u | %u | `%s` | %u | %u | %s | %s | %.1f / %.1f | **%.3f** | %d |\n",

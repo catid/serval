@@ -28,16 +28,27 @@ Serval adds redundancy so a receiver can rebuild lost packets without asking for
   - C99, Python, Rust and Go bindings are available.
 
 > [!IMPORTANT]
-> **Generate repair packets in order (`0, 1, 2, ...`), ideally with `emit_repair_batch`. Do not request isolated random repair IDs one at a time.**
+> **Generate repair packets in order (`0, 1, 2, ...`). Both `emit_repair_batch` and sequential `emit_repair` calls are fast. Only isolated random repair IDs, requested one at a time, are slow.**
 >
-> - Repairs that are next to each other share almost all their math, so a batch computes the shared work once and reuses it. A lone request has to do that work by itself, and its cost grows with the block size `K`. Measured with 1,408-byte packets, starting at repair coordinate `T` (the first repair):
+> - **Neighbouring repairs share almost all their math.** The encoder computes up to 256 neighbouring repairs together and keeps them in a cache.
+> - **Single calls work too.** If you call `emit_repair(0)`, `emit_repair(1)`, ... one packet at a time, the encoder notices the sequence and fills the next block automatically. With the default settings, sustained sequential single calls reach essentially the same overall throughput as `emit_repair_batch`. One call fills each 256-repair block and the next 255 read from the cache, so the cost is spread across all 256 calls.
+>   - For `K` above 128, this holds from the start.
+>   - For `K` from 17 to 128, it holds after the first 256 − P repairs, where P is `K` rounded up to a power of two.
+> - **When to prefer `emit_repair_batch`:**
+>   - You want several threads to share the work.
+>   - You want to avoid per-call overhead.
+>   - The block is small:
+>     - For `K` from 17 to 128, those first 256 − P repairs are faster in a batch (1.6–1.9× in our `K = 64` measurement).
+>     - For `K` from 2 to 16, single calls never use the 256-repair block cache. They can still reuse a separate cache for repair IDs above about 2.1 million.
+>     - For `K = 1`, every repair is a direct copy of the one source packet.
+> - **A lone random ID gets no reuse,** and its cost grows with the block size `K`.
 >
-> | Block size | `emit_repair_batch`, 256 at a time | One `emit_repair` call per packet (sequential IDs) |
-> |---|---:|---:|
-> | `K = 1,024` | about 0.070 µs per packet (20.2 GB/s) | about 1.1 µs per packet (1.2 GB/s) |
-> | `K = 16,384` | about 0.075 µs per packet (18.8 GB/s) | about 27 µs per packet (0.05 GB/s) |
+> Measured with 1,408-byte packets on one AVX-512+GFNI core. The batch and sequential figures are medians over repeated timed runs. Each run covers 4,096 fresh consecutive repairs early in the block's repair range and excludes the cache refresh that happens once every 65,536 repairs. For the random column, 64 calls on IDs scattered across different blocks were timed together. The figure is the median run time divided by 64.
 >
-> The batch column excludes the cache refresh that happens once every 65,536 repairs. Use Case 2 shows sustained speed including the refresh.
+> | Block size | `emit_repair_batch` (256 per call) | Sequential `emit_repair` (1 per call) | Random `emit_repair` (1 per call) |
+> |---|---:|---:|---:|
+> | `K = 1,024` | 0.098 µs per packet (14.4 GB/s) | 0.103 µs per packet (13.7 GB/s) | 17.8 µs per packet (0.08 GB/s) |
+> | `K = 16,384` | 0.227 µs per packet (6.21 GB/s) | 0.223 µs per packet (6.31 GB/s) | 389 µs per packet (0.004 GB/s) |
 >
 > - If you must resend a specific list of packets (for example, after a NACK), pass the whole list to `emit_repair_set`. It groups the work for you.
 > - **Decoding does not have this problem.** Decode speed is set mainly by how many packets were lost and how scattered they are. Large packet IDs cost little: at `K = 1,024` and 50% loss, decoding runs at 5.2 GB/s with IDs near 2,000 and 3.7 GB/s with IDs near 4 billion.
@@ -129,7 +140,7 @@ Smaller blocks run faster. At `K = 128`, one core sends at 24.39 GB/s and 64 cor
 
 **Limitations:**
 
-- **Large blocks pay for a periodic cache refresh.** The sender's fast path refreshes its cache once every 65,536 repairs. At `K = 16,384`, sustained one-core speed is 4.79 GB/s, against 19.52 GB/s between refreshes.
+- **Large blocks pay for a periodic cache refresh.** The sender's fast path refreshes its cache once every 65,536 repairs. At `K = 16,384`, the median 256-repair batch in a 65,536-repair run is 19.52 GB/s. The one refresh in that run pulls the sustained average down to 4.79 GB/s.
 - **Send repairs in order.** See the performance note at the top.
 
 ---

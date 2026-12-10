@@ -5632,6 +5632,538 @@ void test_diode_additive_epoch_rebase_and_dfs() {
     }
 }
 
+void test_sequential_single_emit_dfs_promotion() {
+    using namespace serval;
+    std::printf("[Test 15] Sequential single-packet emit_repair()/emit_repair_planes() dfs_dual_ promotion...\n");
+
+    const IsaLevel all_isas[] = {
+        IsaLevel::Scalar,
+        IsaLevel::Neon,
+        IsaLevel::Ssse3,
+        IsaLevel::Avx128,
+        IsaLevel::Avx2,
+        IsaLevel::Avx2Gfni,
+        IsaLevel::Avx512,
+        IsaLevel::Avx512Gfni,
+    };
+
+    // Helper: emit `count` consecutive packets starting at `start_coord` via single-packet
+    // emit_repair() (and emit_repair_planes() on every 7th packet) and compare ALL `count`
+    // packets byte-for-byte against a fresh emit_repair_batch() reference + direct oracle probes.
+    auto verify_seq_single_run = [&](FountainEncoder& enc_single,
+                                     FountainEncoder& enc_ref,
+                                     uint32_t K,
+                                     size_t S,
+                                     uint32_t start_coord,
+                                     uint32_t count,
+                                     Workspace& sc_single,
+                                     Workspace& sc_ref,
+                                     bool mix_planes) {
+        const uint32_t T = next_pow2(K);
+        const uint32_t log_t = ceil_log2(K);
+        const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+        const size_t L = enc_single.plane_bytes();
+        const uint32_t start_r = start_coord - T;
+
+        std::vector<uint8_t> ref_buf(static_cast<size_t>(count) * max_w, 0xCCu);
+        std::vector<uint8_t*> ref_ptrs(count);
+        for (uint32_t i = 0u; i < count; ++i) {
+            ref_ptrs[i] = ref_buf.data() + static_cast<size_t>(i) * max_w;
+        }
+        sc_ref.reset();
+        REQUIRE(enc_ref.emit_repair_batch(start_r, count, ref_ptrs.data(), sc_ref) == Status::Ok);
+
+        std::vector<uint8_t> got(max_w, 0xAAu);
+        std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+        QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t ridx = start_r + i;
+            const size_t expected_w = FountainEncoder::repair_wire_bytes_for_index(S, K, ridx);
+            sc_single.reset();
+            if (mix_planes && ((i % 7u) == 5u)) {
+                REQUIRE(enc_single.emit_repair_planes(ridx, qv, sc_single) == Status::Ok);
+                fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S,
+                                          expected_w, got.data());
+            } else {
+                size_t got_w = 0u;
+                REQUIRE(enc_single.emit_repair(ridx, got.data(), sc_single, &got_w) == Status::Ok);
+                REQUIRE(got_w == expected_w);
+            }
+            REQUIRE(std::memcmp(got.data(), ref_ptrs[i], expected_w) == 0);
+        }
+
+        // Direct independent scalar GF(2^32) novel-basis oracle check on key boundary probes
+        const ConstQuarterPlaneView poly = enc_single.polynomial_planes();
+        std::vector<uint8_t> oracle_buf(max_w, 0u);
+        const uint32_t probe_offs[] = {0u, 1u, 15u, 16u, 17u, 127u, 128u, 255u, 256u, count - 1u};
+        for (uint32_t pi : probe_offs) {
+            if (pi >= count) continue;
+            const uint32_t c = start_coord + pi;
+            const size_t expected_w = FountainEncoder::repair_wire_bytes_for_index(S, K, c - T);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, oracle_buf.data());
+            REQUIRE(std::memcmp(ref_ptrs[pi], oracle_buf.data(), expected_w) == 0);
+        }
+    };
+
+    // 15a. K x S x Horizon matrix (Tier 1/2 start=0, epoch=1 65536, id=1M, id=4B+333)
+    {
+        const uint32_t ks[] = {1u, 16u, 32u, 64u, 128u, 256u, 1000u, 1024u, 4096u, 16384u, 65537u};
+        for (uint32_t K : ks) {
+            const uint32_t T = next_pow2(K);
+            std::vector<size_t> ss;
+            if (K <= 1024u) {
+                ss = {1u, 13u, 1408u, 1409u};
+            } else if (K <= 16384u) {
+                ss = {13u, 1409u};
+            } else {
+                ss = {13u};
+            }
+            for (size_t S : ss) {
+                BlockFixture fx;
+                fx.init(K, S, 0x15A00000ull ^ (uint64_t{K} << 16u) ^ S);
+
+                Workspace ws1(FountainEncoder::required_workspace_bytes(K, S));
+                Workspace sc1(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+                Workspace ws2(FountainEncoder::required_workspace_bytes(K, S));
+                Workspace sc2(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+                FountainEncoder enc_single, enc_ref;
+                REQUIRE(enc_single.reset(K, S, ws1) == Status::Ok);
+                REQUIRE(enc_ref.reset(K, S, ws2) == Status::Ok);
+                REQUIRE(enc_single.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                REQUIRE(enc_ref.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+                const uint32_t run_n = (K >= 16384u) ? 280u : 300u;
+                // (i) start = 0 (coord = T: Tier 1->2 for K<=128, Tier 2 for K<=16384, epoch=2 for K=65537)
+                verify_seq_single_run(enc_single, enc_ref, K, S, T, run_n, sc1, sc2, true);
+                // (ii) epoch = 1 (65536) or epoch = 3 (196608) for K=65537
+                const uint32_t ep1_c = (T <= 65536u) ? 65536u : 196608u;
+                verify_seq_single_run(enc_single, enc_ref, K, S, ep1_c, run_n, sc1, sc2, true);
+                // (iii) id = 1,000,000
+                verify_seq_single_run(enc_single, enc_ref, K, S, 1000000u, run_n, sc1, sc2, true);
+                // (iv) id = 4,000,000,333 (unaligned high epoch)
+                verify_seq_single_run(enc_single, enc_ref, K, S, 4000000333u, run_n, sc1, sc2, true);
+            }
+        }
+
+        // Dedicated fresh epoch-0 Tier-2 emit_repair_planes() Step 3 promotion check for
+        // M <= 256 (log_m == dfs_leaf_log_): exercises ensure_epoch_dual_(0) inside
+        // emit_repair_planes() with zero scratch at exact promotion offset and block boundary.
+        for (uint32_t K : {32u, 64u, 128u, 256u}) {
+            const uint32_t T = next_pow2(K);
+            const uint32_t log_t = ceil_log2(K);
+            const size_t S = 1409u;
+            const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x15A90000ull ^ K);
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+            Workspace zero_scr(0u);
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            const size_t L = enc.plane_bytes();
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+            std::vector<uint8_t> packed(max_w), ref(max_w);
+
+            const uint32_t start_c = 256u;
+            const uint32_t start_r = start_c - T;
+            const uint32_t promote_off = (T == 32u) ? 1u : 16u;
+            const uint32_t total = T + 4u;
+            for (uint32_t i = 0u; i < total; ++i) {
+                const uint32_t ridx = start_r + i;
+                const uint32_t c = start_c + i;
+                const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, ridx);
+                if (i == 0u) {
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_planes(ridx, qv, sc) == Status::Ok);
+                } else {
+                    // Calls 1..promote_off-1 hit cache_plane_ (for T>=64); call promote_off
+                    // triggers Step 3 ensure_epoch_dual_(0) + dfs_eval_leaf_(0, ...); calls
+                    // up to T-1 hit dfs_dual_; call T triggers Step 3 next block — ALL 0 scratch!
+                    REQUIRE(enc.emit_repair_planes(ridx, qv, zero_scr) == Status::Ok);
+                }
+                if (i == 0u || i == promote_off || i == T - 1u || i == T || i == T + 1u) {
+                    fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, wl,
+                                              packed.data());
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, ref.data());
+                    REQUIRE(std::memcmp(packed.data(), ref.data(), wl) == 0);
+                }
+            }
+        }
+    }
+
+    // 15b. Epoch boundaries (65535->65536, 0xFFFEFFFF->0xFFFF0000) & 0xFFFFFFFF wraparound guard
+    {
+        const uint32_t bks[] = {32u, 64u, 128u, 256u, 1000u, 1024u, 16384u, 65537u};
+        for (uint32_t K : bks) {
+            const uint32_t T = next_pow2(K);
+            const size_t S = (K <= 1024u) ? 1409u : 13u;
+            BlockFixture fx;
+            fx.init(K, S, 0x15B00000ull ^ K);
+
+            Workspace ws1(FountainEncoder::required_workspace_bytes(K, S));
+            Workspace sc1(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+            Workspace ws2(FountainEncoder::required_workspace_bytes(K, S));
+            Workspace sc2(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+            FountainEncoder enc_single, enc_ref;
+            REQUIRE(enc_single.reset(K, S, ws1) == Status::Ok);
+            REQUIRE(enc_ref.reset(K, S, ws2) == Status::Ok);
+            REQUIRE(enc_single.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            REQUIRE(enc_ref.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            if (T <= 65536u - 32u) {
+                // Straddles 65535 -> 65536 (Tier 2 -> Tier 3 via sequential emit_repair!)
+                verify_seq_single_run(enc_single, enc_ref, K, S, 65536u - 32u, 288u, sc1, sc2, true);
+            }
+            // Straddles 0xFFFEFFFF -> 0xFFFF0000
+            verify_seq_single_run(enc_single, enc_ref, K, S, 0xFFFF0000u - 32u, 288u, sc1, sc2, true);
+            // Ends at exact 0xFFFFFFFF (UINT32_MAX) — must not wrap dfs_end/cache_end/cache_blk_ + 1!
+            verify_seq_single_run(enc_single, enc_ref, K, S, 0xFFFFFFD0u, 48u, sc1, sc2, true);
+            // Follow-up emit_repair(0u) right after hitting 0xFFFFFFFF must remain exact!
+            verify_seq_single_run(enc_single, enc_ref, K, S, T, 24u, sc1, sc2, false);
+        }
+    }
+
+    // 15c. Interleaved emit_repair + emit_repair_planes + emit_repair_batch + surviving DFS leaf
+    //      after random jump + warm reset/streaming finalize invalidation + move semantics
+    {
+        for (uint32_t K : {128u, 1000u, 1024u}) {
+            const uint32_t T = next_pow2(K);
+            const uint32_t log_t = ceil_log2(K);
+            const size_t S = 1409u;
+            const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx1, fx2;
+            fx1.init(K, S, 0x15C10000ull ^ K);
+            fx2.init(K, S, 0x15C20000ull ^ K);
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+            Workspace zero_scr(0u);
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws) == Status::Ok);
+            for (uint32_t i = 0u; i < K; ++i) {
+                REQUIRE(enc.add_source_packet(i, fx1.src_ptrs[i]) == Status::Ok);
+            }
+            REQUIRE(enc.finalize_source() == Status::Ok);
+
+            const ConstQuarterPlaneView poly1 = enc.polynomial_planes();
+            const size_t L = enc.plane_bytes();
+            std::vector<uint8_t> got(max_w), ref(max_w);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            auto check_one = [&](FountainEncoder& e, const ConstQuarterPlaneView& p,
+                                 uint32_t coord, Workspace& use_sc) {
+                const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, coord - T);
+                size_t gw = 0u;
+                use_sc.reset();
+                REQUIRE(e.emit_repair(coord - T, got.data(), use_sc, &gw) == Status::Ok);
+                REQUIRE(gw == wl);
+                eval_poly_direct_gf32_oracle(p, K, T, log_t, S, coord, ref.data());
+                REQUIRE(std::memcmp(got.data(), ref.data(), wl) == 0);
+            };
+            auto check_one_planes = [&](FountainEncoder& e, const ConstQuarterPlaneView& p,
+                                        uint32_t coord, Workspace& use_sc) {
+                const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, coord - T);
+                use_sc.reset();
+                REQUIRE(e.emit_repair_planes(coord - T, qv, use_sc) == Status::Ok);
+                fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, wl,
+                                          got.data());
+                eval_poly_direct_gf32_oracle(p, K, T, log_t, S, coord, ref.data());
+                REQUIRE(std::memcmp(got.data(), ref.data(), wl) == 0);
+            };
+
+            // (i) Interleave ALL THREE emit APIs on one encoder:
+            //     active single stream -> emit_repair_batch ending right before a leaf boundary ->
+            //     zero-scratch emit_repair_planes() -> zero-scratch emit_repair()!
+            //     (Tier-2 Path B for K=1000/1024; Tier-3 Path A epoch=32 for K=128.)
+            const uint32_t base_c = (K >= 1000u) ? T : (32u << 16u);
+            const uint32_t single_len = (K >= 1000u) ? 300u : 150u;
+            const uint32_t batch_len = (K >= 1000u) ? 468u : 234u;  // ends at +768 / +384 leaf edge
+            const uint32_t leaf_edge = base_c + single_len + batch_len;
+            for (uint32_t i = 0u; i < single_len; ++i) {
+                if ((i % 7u) == 5u) {
+                    check_one_planes(enc, poly1, base_c + i, sc);
+                } else {
+                    check_one(enc, poly1, base_c + i, sc);
+                }
+            }
+            std::vector<uint8_t> bbuf(static_cast<size_t>(batch_len) * max_w);
+            std::vector<uint8_t*> bptrs(batch_len);
+            for (uint32_t i = 0u; i < batch_len; ++i) bptrs[i] = bbuf.data() + i * max_w;
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch((base_c - T) + single_len, batch_len, bptrs.data(),
+                                          sc) == Status::Ok);
+            for (uint32_t bi : {uint32_t{0u}, batch_len - 1u}) {
+                const uint32_t bc = base_c + single_len + bi;
+                const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, bc - T);
+                eval_poly_direct_gf32_oracle(poly1, K, T, log_t, S, bc, ref.data());
+                REQUIRE(std::memcmp(bptrs[bi], ref.data(), wl) == 0);
+            }
+            // Right at leaf boundary: MUST advance via Step 3 with ZERO scratch!
+            check_one_planes(enc, poly1, leaf_edge, zero_scr);
+            check_one(enc, poly1, leaf_edge + 1u, zero_scr);
+
+            // (ii) Isolated random jump in Tier 3, then return to surviving cached DFS leaf
+            //      with ZERO scratch (proves Step 1 DFS hit survives non-sequential Step 4 miss!).
+            check_one(enc, poly1, 1000123u, sc);
+            check_one(enc, poly1, leaf_edge + 2u, zero_scr);
+            check_one_planes(enc, poly1, leaf_edge + 3u, zero_scr);
+
+            // (iii) Backward seek inside same block
+            check_one(enc, poly1, T + 5u, sc);
+
+            // (iv) Move constructor & move assignment mid-sequential-DFS stream!
+            for (uint32_t c = 4000000333u; c < 4000000360u; ++c) check_one(enc, poly1, c, sc);
+            FountainEncoder enc2(std::move(enc));
+            REQUIRE(!enc.initialized());
+            for (uint32_t c = 4000000360u; c < 4000000600u; ++c) check_one(enc2, poly1, c, zero_scr);
+            FountainEncoder enc3;
+            enc3 = std::move(enc2);
+            REQUIRE(!enc2.initialized());
+            for (uint32_t c = 4000000600u; c < 4000000620u; ++c) check_one(enc3, poly1, c, zero_scr);
+
+            // (v) Re-encode with completely different payload: encode_block() MUST invalidate!
+            REQUIRE(enc3.encode_block(fx2.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly2 = enc3.polynomial_planes();
+            for (uint32_t c = 4000000610u; c < 4000000640u; ++c) check_one(enc3, poly2, c, sc);
+            const uint32_t probe_c = 4000000635u;
+            const size_t probe_wl = FountainEncoder::repair_wire_bytes_for_index(S, K, probe_c - T);
+            std::vector<uint8_t> fx2_saved(probe_wl);
+            eval_poly_direct_gf32_oracle(poly2, K, T, log_t, S, probe_c, fx2_saved.data());
+
+            // (vi) Warm reset() with caching ENABLED + streaming add_source_packet(fx1) +
+            //      finalize_source(): previously cached probe_c MUST be invalidated!
+            ws.reset();
+            REQUIRE(enc3.reset(K, S, ws) == Status::Ok);
+            for (uint32_t i = 0u; i < K; ++i) {
+                REQUIRE(enc3.add_source_packet(i, fx1.src_ptrs[i]) == Status::Ok);
+            }
+            REQUIRE(enc3.finalize_source() == Status::Ok);
+            REQUIRE(enc3.emit_repair(probe_c - T, got.data(), zero_scr) ==
+                    Status::WorkspaceTooSmall);
+            REQUIRE(enc3.emit_repair_planes(probe_c - T, qv, zero_scr) ==
+                    Status::WorkspaceTooSmall);
+            const ConstQuarterPlaneView poly1_re = enc3.polynomial_planes();
+            check_one(enc3, poly1_re, probe_c, sc);
+            REQUIRE(std::memcmp(got.data(), fx2_saved.data(), probe_wl) != 0);
+        }
+    }
+
+    // 15d. Zero-scratch semantics, single_emit_cache_rows == 0 (both APIs), and SEQ-P1-1
+    //      micro-cache epoch-hit accounting regression (K=65537, S=13, 8 MiB scratch)
+    {
+        const uint32_t K = 1024u;
+        const uint32_t T = 1024u;
+        const uint32_t log_t = 10u;
+        const size_t S = 1408u;
+        const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+        BlockFixture fx;
+        fx.init(K, S, 0x15D00000ull);
+
+        Workspace ews(FountainEncoder::required_workspace_bytes(K, S));
+        Workspace scr(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+        Workspace zero_scr(0u);
+        FountainEncoder enc;
+        REQUIRE(enc.reset(K, S, ews) == Status::Ok);
+        REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+        const ConstQuarterPlaneView poly = enc.polynomial_planes();
+        const size_t L = enc.plane_bytes();
+        std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+        QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+        std::vector<uint8_t> buf(max_w), ref(max_w);
+        // Cold first call with 0-byte scratch MUST return WorkspaceTooSmall for BOTH APIs!
+        REQUIRE(enc.emit_repair(0u, buf.data(), zero_scr) == Status::WorkspaceTooSmall);
+        REQUIRE(enc.emit_repair_planes(0u, qv, zero_scr) == Status::WorkspaceTooSmall);
+        REQUIRE(enc.emitted_repairs() == 0u);
+
+        // Emit calls 0..15 with valid scratch (fills 16-row cache, calls 1..15 hit)
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            scr.reset();
+            REQUIRE(enc.emit_repair(i, buf.data(), scr) == Status::Ok);
+        }
+        // Call 16..520 (promotes into dfs_dual_ AND advances across leaf 0 -> 1 -> 2!) succeeds
+        // with ZERO scratch bytes, proving 0-scratch dfs_dual_ operation!
+        for (uint32_t i = 16u; i < 520u; ++i) {
+            if ((i & 31u) == 0u) {
+                REQUIRE(enc.emit_repair_planes(i, qv, zero_scr) == Status::Ok);
+                fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, max_w,
+                                          buf.data());
+            } else {
+                REQUIRE(enc.emit_repair(i, buf.data(), zero_scr) == Status::Ok);
+            }
+            if (i == 16u || i == 255u || i == 256u || i == 511u || i == 512u || i == 519u) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + i, ref.data());
+                REQUIRE(std::memcmp(buf.data(), ref.data(), max_w) == 0);
+            }
+        }
+
+        // single_emit_cache_rows == 0 disables caching completely for BOTH APIs!
+        FountainConfig nocache{};
+        nocache.single_emit_cache_rows = 0u;
+        ews.reset();
+        REQUIRE(enc.reset(K, S, ews, nocache) == Status::Ok);
+        REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            scr.reset();
+            REQUIRE(enc.emit_repair(i, buf.data(), scr) == Status::Ok);
+        }
+        REQUIRE(enc.emit_repair(20u, buf.data(), zero_scr) == Status::WorkspaceTooSmall);
+        REQUIRE(enc.emit_repair_planes(20u, qv, zero_scr) == Status::WorkspaceTooSmall);
+
+        // SEQ-P1-1 regression: K = 65537, S = 13 (T = 131072, M = 65536, dual_stride = 64B).
+        // Emitting 0..15 must count all 16 hits toward last_t3_hits_ so a subsequent non-sequential
+        // seek to index 32 with 8 MiB scratch takes the 4 MiB dual path instead of failing the
+        // 16 MiB 4-plane fallback with WorkspaceTooSmall (tested for BOTH single APIs!).
+        {
+            const uint32_t K_hi = 65537u;
+            const uint32_t T_hi = next_pow2(K_hi);
+            const uint32_t log_t_hi = ceil_log2(K_hi);
+            const size_t S_hi = 13u;
+            const size_t wl_hi = FountainEncoder::max_repair_wire_bytes(S_hi);
+            BlockFixture fx_hi;
+            fx_hi.init(K_hi, S_hi, 0x15D65537ull);
+
+            Workspace ws_hi(FountainEncoder::required_workspace_bytes(K_hi, S_hi));
+            Workspace sc_full(FountainEncoder::required_emit_scratch_bytes(K_hi, S_hi, 1u));
+            Workspace sc_8m(size_t{8u} * 1024u * 1024u);
+            std::vector<uint8_t> out_hi(wl_hi), ref_hi(wl_hi);
+
+            for (bool use_planes : {false, true}) {
+                ws_hi.reset();
+                FountainEncoder enc_hi;
+                REQUIRE(enc_hi.reset(K_hi, S_hi, ws_hi) == Status::Ok);
+                REQUIRE(enc_hi.encode_block(fx_hi.src_ptrs.data()) == Status::Ok);
+                const ConstQuarterPlaneView poly_hi = enc_hi.polynomial_planes();
+                const size_t L_hi = enc_hi.plane_bytes();
+                std::vector<uint8_t> hp0(L_hi), hp1(L_hi), hp2(L_hi), hp3(L_hi);
+                QuarterPlaneView hqv{{hp0.data(), hp1.data(), hp2.data(), hp3.data()}, L_hi, L_hi};
+
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    sc_full.reset();
+                    if (use_planes) {
+                        REQUIRE(enc_hi.emit_repair_planes(i, hqv, sc_full) == Status::Ok);
+                    } else {
+                        REQUIRE(enc_hi.emit_repair(i, out_hi.data(), sc_full) == Status::Ok);
+                    }
+                }
+                sc_8m.reset();
+                if (use_planes) {
+                    REQUIRE(enc_hi.emit_repair_planes(32u, hqv, sc_8m) == Status::Ok);
+                    fountain_pack_from_planes(hp0.data(), hp1.data(), hp2.data(), hp3.data(), S_hi,
+                                              wl_hi, out_hi.data());
+                } else {
+                    REQUIRE(enc_hi.emit_repair(32u, out_hi.data(), sc_8m) == Status::Ok);
+                }
+                eval_poly_direct_gf32_oracle(poly_hi, K_hi, T_hi, log_t_hi, S_hi, T_hi + 32u,
+                                             ref_hi.data());
+                REQUIRE(std::memcmp(out_hi.data(), ref_hi.data(), wl_hi) == 0);
+            }
+        }
+    }
+
+    // 15e. All host ISAs + mid-run ISA switches across sequential emit_repair leaf boundaries
+    {
+        for (uint32_t K : {64u, 128u, 1000u, 1024u}) {
+            const uint32_t T = next_pow2(K);
+            const uint32_t log_t = ceil_log2(K);
+            const size_t S = 1409u;
+            const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x15E00000ull ^ K);
+
+            const uint32_t starts[3] = {std::max<uint32_t>(T, 256u), 1000000u, 4000000333u};
+            const uint32_t cnt = 280u;
+            std::vector<std::vector<uint8_t>> scalar_ref(3u, std::vector<uint8_t>(cnt * max_w));
+
+            {
+                ScopedIsaOverride sg(IsaLevel::Scalar);
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                for (size_t si = 0u; si < 3u; ++si) {
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        sc.reset();
+                        REQUIRE(enc.emit_repair((starts[si] - T) + i,
+                                                scalar_ref[si].data() + i * max_w, sc) ==
+                                Status::Ok);
+                    }
+                }
+            }
+
+            for (IsaLevel isa : all_isas) {
+                if (!isa_supported(isa) || isa == IsaLevel::Scalar) continue;
+                ScopedIsaOverride sg(isa);
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                std::vector<uint8_t> cur(max_w);
+                for (size_t si = 0u; si < 3u; ++si) {
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        const uint32_t ridx = (starts[si] - T) + i;
+                        const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, ridx);
+                        sc.reset();
+                        REQUIRE(enc.emit_repair(ridx, cur.data(), sc) == Status::Ok);
+                        REQUIRE(std::memcmp(cur.data(), scalar_ref[si].data() + i * max_w, wl) ==
+                                0);
+                    }
+                }
+            }
+
+            // Mid-run ISA switch (Scalar -> host max -> Scalar) during live sequential dfs_dual_:
+            // final Scalar interval [270..529] crosses BOTH next leaf boundaries (435 high,
+            // 512 aligned) with ZERO scratch, forcing Scalar to execute Step 3 dfs_eval_leaf_
+            // directly on host-ISA-built right-sibling DFS state!
+            if (supported_isa() != IsaLevel::Scalar && (K == 128u || K == 1024u)) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+                Workspace zero_scr(0u);
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws) == Status::Ok);
+                {
+                    ScopedIsaOverride sg(IsaLevel::Scalar);
+                    REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                }
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                std::vector<uint8_t> cur(max_w), ref(max_w);
+                for (uint32_t start_c : {std::max<uint32_t>(T, 256u), 4000000333u}) {
+                    for (uint32_t i = 0u; i < 530u; ++i) {
+                        const uint32_t c = start_c + i;
+                        const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, c - T);
+                        if (i < 40u) {
+                            ScopedIsaOverride sg(IsaLevel::Scalar);
+                            sc.reset();
+                            REQUIRE(enc.emit_repair(c - T, cur.data(), sc) == Status::Ok);
+                        } else if (i < 270u) {
+                            sc.reset();
+                            REQUIRE(enc.emit_repair(c - T, cur.data(), sc) == Status::Ok);
+                        } else {
+                            ScopedIsaOverride sg(IsaLevel::Scalar);
+                            REQUIRE(enc.emit_repair(c - T, cur.data(), zero_scr) == Status::Ok);
+                        }
+                        if (i == 0u || i == 16u || i == 39u || i == 40u || i == 128u || i == 256u ||
+                            i == 270u || i == 434u || i == 435u || i == 436u || i == 511u ||
+                            i == 512u || i == 513u || i == 529u) {
+                            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, ref.data());
+                            REQUIRE(std::memcmp(cur.data(), ref.data(), wl) == 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5652,6 +6184,7 @@ int main() {
     test_k1024_speedup_and_borrowed_decode_block();
     test_span_helpers_and_workspace_overloads();
     test_diode_additive_epoch_rebase_and_dfs();
+    test_sequential_single_emit_dfs_promotion();
 
     std::printf("ALL Mode 1 Fountain tests PASSED (%llu assertions).\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

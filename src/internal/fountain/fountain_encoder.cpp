@@ -831,6 +831,23 @@ struct EmitSetBlockGroup {
     return (16u + floor_log2(epoch)) >= 21u;
 }
 
+inline void record_t3_epoch_hit(const uint8_t* epoch_dual0,
+                                uint32_t log_t,
+                                uint32_t epoch,
+                                uint32_t& last_t3_epoch,
+                                uint32_t& last_t3_hits) noexcept {
+    if (epoch_dual0 != nullptr && should_use_epoch_rebase(log_t, epoch)) {
+        if (epoch == last_t3_epoch) {
+            if (last_t3_hits < std::numeric_limits<uint32_t>::max()) {
+                ++last_t3_hits;
+            }
+        } else {
+            last_t3_epoch = epoch;
+            last_t3_hits = 1u;
+        }
+    }
+}
+
 inline void scale_4plane_row(const KernelTable& kt,
                              uint8_t* d0,
                              uint8_t* d1,
@@ -1827,6 +1844,8 @@ Status FountainEncoder::finalize_source(ParallelForFn parallel_for) noexcept {
     if (k_ == domain_t_) {
         finalized_ = true;
         cache_valid_ = false;
+        cache_blk_ = 0u;
+        cache_sub_offset_ = 0u;
         epoch_valid_ = false;
         dfs_valid_ = false;
         last_t3_epoch_ = 0u;
@@ -1957,6 +1976,8 @@ Status FountainEncoder::finalize_source(ParallelForFn parallel_for) noexcept {
 
     finalized_ = true;
     cache_valid_ = false;
+    cache_blk_ = 0u;
+    cache_sub_offset_ = 0u;
     epoch_valid_ = false;
     dfs_valid_ = false;
     last_t3_epoch_ = 0u;
@@ -1979,6 +2000,8 @@ Status FountainEncoder::encode_block(const uint8_t* const* src_ptrs,
     added_count_ = 0u;
     folded_prefix_ = 0u;
     cache_valid_ = false;
+    cache_blk_ = 0u;
+    cache_sub_offset_ = 0u;
     epoch_valid_ = false;
     dfs_valid_ = false;
     last_t3_epoch_ = 0u;
@@ -2081,15 +2104,39 @@ void FountainEncoder::ensure_epoch_dual_(uint32_t epoch,
         return;
     }
 
+    const uint32_t M = epoch_rows_;
+    const size_t L = plane_bytes_;
+    const size_t src_stride = row_stride_;
+    const size_t dst_stride = dual_stride_;
+
+    if (epoch == 0u) {
+        // Epoch 0 (Tier 2, M <= 256): pack plane_[0..3] once into Dual-Group [P0|P2]/[P1|P3]
+        // so single-leaf PhiLCH16 streaming reads contiguous dual rows across all Tier-2 blocks.
+        const bool do_tail_zero = (dual_bytes_ < dst_stride);
+        const size_t tail_len = dst_stride - dual_bytes_;
+        for (uint32_t r = 0u; r < M; ++r) {
+            const size_t soff = static_cast<size_t>(r) * src_stride;
+            const size_t doff = static_cast<size_t>(r) * dst_stride;
+            std::memcpy(epoch_dual_[0] + doff, plane_[0] + soff, L);
+            std::memcpy(epoch_dual_[0] + doff + L, plane_[2] + soff, L);
+            std::memcpy(epoch_dual_[1] + doff, plane_[1] + soff, L);
+            std::memcpy(epoch_dual_[1] + doff + L, plane_[3] + soff, L);
+            if (do_tail_zero) {
+                zero_small_tail(epoch_dual_[0] + doff + dual_bytes_, tail_len);
+                zero_small_tail(epoch_dual_[1] + doff + dual_bytes_, tail_len);
+            }
+        }
+        epoch_cache_epoch_ = 0u;
+        epoch_valid_ = true;
+        dfs_valid_ = false;
+        return;
+    }
+
     AdditiveRebasePlan plan{};
     plan.init(log_t_, epoch_log_rows_, epoch);
 
     const KernelTable& kt = get_kernels();
     const auto& log_tbl = gf16_log_exp_tables();
-    const uint32_t M = epoch_rows_;
-    const size_t L = plane_bytes_;
-    const size_t src_stride = row_stride_;
-    const size_t dst_stride = dual_stride_;
     const size_t dual_wb = work_bytes_for_isa(kt, dual_bytes_, dual_simd_bytes_, dst_stride);
 
     // Compact list of non-zero outer GF(2^16) weights for T > 65,536 (h >= 1).
@@ -2549,93 +2596,184 @@ Status FountainEncoder::emit_repair_planes(uint32_t repair_idx,
 
     const uint32_t blk = coord >> log_t_;
     const uint32_t off = coord & (domain_t_ - 1u);
+    const uint32_t epoch = coord >> 16u;
+    const bool dfs_eligible = (config_.single_emit_cache_rows > 0u) &&
+                              (dfs_dual_[0] != nullptr) &&
+                              (req_tier != Tier::Tier8);
+
+    // 1. Fast-path HIT on persistent 256-row (or M-row for M in {32..256}) dfs_dual_ leaf cache.
+    if (dfs_eligible) {
+        const uint32_t log_m = epoch_log_rows_;
+        const uint32_t local_blk = (log_m < 16u) ? ((coord & 0xFFFFu) >> log_m) : 0u;
+        const uint32_t in_blk = coord & (epoch_rows_ - 1u);
+        const uint32_t leaf = in_blk >> dfs_leaf_log_;
+        if (dfs_valid_ && dfs_epoch_ == epoch && dfs_local_blk_ == local_blk &&
+            (leaf + 1u == dfs_next_leaf_)) {
+            const size_t row_off = static_cast<size_t>(in_blk) * dual_stride_;
+            const uint8_t* const d0 = dfs_dual_[0] + row_off;
+            const uint8_t* const d1 = dfs_dual_[1] + row_off;
+            std::memcpy(out_planes.plane[0], d0, plane_bytes_);
+            std::memcpy(out_planes.plane[1], d1, plane_bytes_);
+            std::memcpy(out_planes.plane[2], d0 + plane_bytes_, plane_bytes_);
+            std::memcpy(out_planes.plane[3], d1 + plane_bytes_, plane_bytes_);
+            record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
+            active_tier_ = max_tier(active_tier_, req_tier);
+            ++emitted_repairs_;
+            return Status::Ok;
+        }
+    }
+
+    // 2. Fast-path HIT on small 16-row cache_plane_ (serves calls 1..15 after a cold call 0).
+    if (cache_rows_ > 0u) {
+        const uint32_t sub_off = off & ~(cache_rows_ - 1u);
+        if (cache_valid_ && cache_blk_ == blk && cache_sub_offset_ == sub_off) {
+            const size_t local_off = static_cast<size_t>(off - sub_off) * row_stride_;
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                std::memcpy(out_planes.plane[q], cache_plane_[q] + local_off, plane_bytes_);
+            }
+            record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
+            active_tier_ = max_tier(active_tier_, req_tier);
+            ++emitted_repairs_;
+            return Status::Ok;
+        }
+    }
+
+    // 3. Sequential miss -> promote directly into persistent right-sibling dfs_dual_ (0 scratch).
+    //    Sequentiality is derived strictly from existing dfs_*/cache_* bounds (64-bit arithmetic
+    //    prevents UINT32_MAX + 1 wraparound; zero FountainEncoder header/ABI changes).
+    if (dfs_eligible) {
+        bool is_seq_next = false;
+        if (dfs_valid_) {
+            const uint64_t dfs_end =
+                (static_cast<uint64_t>(dfs_epoch_) << 16u) +
+                (static_cast<uint64_t>(dfs_local_blk_) << epoch_log_rows_) +
+                (static_cast<uint64_t>(dfs_next_leaf_) << dfs_leaf_log_);
+            is_seq_next = (static_cast<uint64_t>(coord) == dfs_end);
+        }
+        if (!is_seq_next) {
+            if (cache_rows_ > 0u) {
+                if (cache_valid_) {
+                    const uint64_t cache_end =
+                        (static_cast<uint64_t>(cache_blk_) << log_t_) +
+                        static_cast<uint64_t>(cache_sub_offset_) +
+                        static_cast<uint64_t>(cache_rows_);
+                    is_seq_next = (static_cast<uint64_t>(coord) == cache_end);
+                }
+            } else if (cache_sub_offset_ == 1u) {
+                is_seq_next =
+                    (static_cast<uint64_t>(coord) == static_cast<uint64_t>(cache_blk_) + 1u);
+            }
+        }
+        if (is_seq_next) {
+            const uint32_t log_m = epoch_log_rows_;
+            const uint32_t local_blk = (log_m < 16u) ? ((coord & 0xFFFFu) >> log_m) : 0u;
+            const uint32_t in_blk = coord & (epoch_rows_ - 1u);
+            const uint32_t leaf = in_blk >> dfs_leaf_log_;
+            if (epoch >= 1u || log_m == dfs_leaf_log_) {
+                ensure_epoch_dual_(epoch, ParallelForFn{});
+            }
+            dfs_eval_leaf_(epoch, local_blk, leaf, ParallelForFn{});
+            cache_valid_ = false;
+            cache_blk_ = 0u;
+            cache_sub_offset_ = 0u;
+            const size_t row_off = static_cast<size_t>(in_blk) * dual_stride_;
+            const uint8_t* const d0 = dfs_dual_[0] + row_off;
+            const uint8_t* const d1 = dfs_dual_[1] + row_off;
+            std::memcpy(out_planes.plane[0], d0, plane_bytes_);
+            std::memcpy(out_planes.plane[1], d1, plane_bytes_);
+            std::memcpy(out_planes.plane[2], d0 + plane_bytes_, plane_bytes_);
+            std::memcpy(out_planes.plane[3], d1 + plane_bytes_, plane_bytes_);
+            record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
+            active_tier_ = max_tier(active_tier_, req_tier);
+            ++emitted_repairs_;
+            return Status::Ok;
+        }
+    }
+
+    // 4. Cold / non-sequential miss: lightweight micro-coset or single-point fold (preserves TTFR).
+    //    Select dual vs 4-plane path using the prospective hit count; commit last_t3_epoch_/hits_
+    //    only after scratch allocation succeeds so failed WorkspaceTooSmall calls never mutate state.
     const KernelTable& kt = get_kernels();
     const size_t wb = work_bytes_for_isa(kt, plane_bytes_, simd_bytes_, row_stride_);
     const uint8_t* const src_p[4] = {plane_[0], plane_[1], plane_[2], plane_[3]};
-    const uint32_t epoch = coord >> 16u;
-    bool use_epoch_single = false;
-    if (epoch_dual_[0] != nullptr && should_use_epoch_rebase(log_t_, epoch)) {
-        if (epoch == last_t3_epoch_) {
-            if (last_t3_hits_ < std::numeric_limits<uint32_t>::max()) {
-                ++last_t3_hits_;
-            }
-        } else {
-            last_t3_epoch_ = epoch;
-            last_t3_hits_ = 1u;
-        }
-        use_epoch_single = (epoch_valid_ && epoch_cache_epoch_ == epoch) || (last_t3_hits_ >= 16u);
-    }
+    const uint32_t prospective_t3_hits =
+        (epoch == last_t3_epoch_)
+            ? ((last_t3_hits_ < std::numeric_limits<uint32_t>::max()) ? (last_t3_hits_ + 1u)
+                                                                      : last_t3_hits_)
+            : 1u;
+    const bool use_epoch_single =
+        (epoch_dual_[0] != nullptr) && should_use_epoch_rebase(log_t_, epoch) &&
+        ((epoch_valid_ && epoch_cache_epoch_ == epoch) || (prospective_t3_hits >= 16u));
 
-    // Optional micro-coset cache for sequential single-packet emit_repair() loops.
+    // Optional micro-coset cache for cold / Tier-1 single-packet emit_repair() calls.
     if (cache_rows_ > 0u) {
         const uint32_t sub_off = off & ~(cache_rows_ - 1u);
-        if (!cache_valid_ || cache_blk_ != blk || cache_sub_offset_ != sub_off) {
-            bool filled_from_epoch = false;
-            if (use_epoch_single) {
-                Workspace::Scope dual_scope(scratch);
-                const size_t half_m = static_cast<size_t>(epoch_rows_ >> 1u);
-                size_t dual_plane_sz = 0u;
-                if (checked_mul_size(half_m, dual_stride_, dual_plane_sz)) {
-                    uint8_t* d0 = static_cast<uint8_t*>(
-                        scratch.alloc_bytes(dual_plane_sz, kWorkspaceAlignment));
-                    uint8_t* d1 = static_cast<uint8_t*>(
-                        scratch.alloc_bytes(dual_plane_sz, kWorkspaceAlignment));
-                    if (d0 != nullptr && d1 != nullptr) {
-                        ensure_epoch_dual_(epoch, ParallelForFn{});
-                        const uint32_t local_blk =
-                            (epoch_log_rows_ < 16u) ? ((coord & 0xFFFFu) >> epoch_log_rows_) : 0u;
-                        const uint32_t local_sub_off =
-                            (coord & (epoch_rows_ - 1u)) & ~(cache_rows_ - 1u);
-                        const uint16_t shift16 =
-                            (epoch_log_rows_ < 16u)
-                                ? omega16(static_cast<uint16_t>(local_blk << epoch_log_rows_))
-                                : uint16_t{0u};
-                        const size_t dual_wb =
-                            work_bytes_for_isa(kt, dual_bytes_, dual_simd_bytes_, dual_stride_);
-                        kt.fft_subcoset_gf16(
-                            make_slab2(d0, d1, dual_stride_),
-                            make_const_slab2(epoch_dual_[0], epoch_dual_[1], dual_stride_),
-                            epoch_log_rows_, cache_log_rows_, local_sub_off, shift16, 0u, dual_wb);
-                        for (uint32_t r = 0u; r < cache_rows_; ++r) {
-                            const size_t droff = static_cast<size_t>(r) * dual_stride_;
-                            const size_t croff = static_cast<size_t>(r) * row_stride_;
-                            std::memcpy(cache_plane_[0] + croff, d0 + droff, plane_bytes_);
-                            std::memcpy(cache_plane_[1] + croff, d1 + droff, plane_bytes_);
-                            std::memcpy(cache_plane_[2] + croff, d0 + droff + plane_bytes_,
-                                        plane_bytes_);
-                            std::memcpy(cache_plane_[3] + croff, d1 + droff + plane_bytes_,
-                                        plane_bytes_);
-                        }
-                        filled_from_epoch = true;
+        bool filled_from_epoch = false;
+        if (use_epoch_single) {
+            Workspace::Scope dual_scope(scratch);
+            const size_t half_m = static_cast<size_t>(epoch_rows_ >> 1u);
+            size_t dual_plane_sz = 0u;
+            if (checked_mul_size(half_m, dual_stride_, dual_plane_sz)) {
+                uint8_t* d0 = static_cast<uint8_t*>(
+                    scratch.alloc_bytes(dual_plane_sz, kWorkspaceAlignment));
+                uint8_t* d1 = static_cast<uint8_t*>(
+                    scratch.alloc_bytes(dual_plane_sz, kWorkspaceAlignment));
+                if (d0 != nullptr && d1 != nullptr) {
+                    ensure_epoch_dual_(epoch, ParallelForFn{});
+                    const uint32_t local_blk =
+                        (epoch_log_rows_ < 16u) ? ((coord & 0xFFFFu) >> epoch_log_rows_) : 0u;
+                    const uint32_t local_sub_off =
+                        (coord & (epoch_rows_ - 1u)) & ~(cache_rows_ - 1u);
+                    const uint16_t shift16 =
+                        (epoch_log_rows_ < 16u)
+                            ? omega16(static_cast<uint16_t>(local_blk << epoch_log_rows_))
+                            : uint16_t{0u};
+                    const size_t dual_wb =
+                        work_bytes_for_isa(kt, dual_bytes_, dual_simd_bytes_, dual_stride_);
+                    kt.fft_subcoset_gf16(
+                        make_slab2(d0, d1, dual_stride_),
+                        make_const_slab2(epoch_dual_[0], epoch_dual_[1], dual_stride_),
+                        epoch_log_rows_, cache_log_rows_, local_sub_off, shift16, 0u, dual_wb);
+                    for (uint32_t r = 0u; r < cache_rows_; ++r) {
+                        const size_t droff = static_cast<size_t>(r) * dual_stride_;
+                        const size_t croff = static_cast<size_t>(r) * row_stride_;
+                        std::memcpy(cache_plane_[0] + croff, d0 + droff, plane_bytes_);
+                        std::memcpy(cache_plane_[1] + croff, d1 + droff, plane_bytes_);
+                        std::memcpy(cache_plane_[2] + croff, d0 + droff + plane_bytes_,
+                                    plane_bytes_);
+                        std::memcpy(cache_plane_[3] + croff, d1 + droff + plane_bytes_,
+                                    plane_bytes_);
                     }
+                    filled_from_epoch = true;
                 }
             }
-            if (!filled_from_epoch) {
-                Workspace::Scope plane_scope(scratch);
-                uint8_t* scratch_p[4] = {nullptr, nullptr, nullptr, nullptr};
-                if (!alloc_plane_scratch(scratch, static_cast<size_t>(domain_t_ >> 1u),
-                                         row_stride_, scratch_p)) {
-                    return Status::WorkspaceTooSmall;
-                }
-                eval_subcoset_planes(kt, config_, src_p, scratch_p, row_stride_, packet_bytes_, wb,
-                                     domain_t_, log_t_, base_tier_, blk,
-                                     cache_log_rows_, sub_off, ParallelForFn{});
-                for (uint32_t r = 0u; r < cache_rows_; ++r) {
-                    const size_t row_off = static_cast<size_t>(r) * row_stride_;
-                    for (uint32_t q = 0u; q < 4u; ++q) {
-                        std::memcpy(cache_plane_[q] + row_off, scratch_p[q] + row_off, plane_bytes_);
-                    }
-                }
-            }
-            cache_blk_ = blk;
-            cache_sub_offset_ = sub_off;
-            cache_valid_ = true;
         }
+        if (!filled_from_epoch) {
+            Workspace::Scope plane_scope(scratch);
+            uint8_t* scratch_p[4] = {nullptr, nullptr, nullptr, nullptr};
+            if (!alloc_plane_scratch(scratch, static_cast<size_t>(domain_t_ >> 1u),
+                                     row_stride_, scratch_p)) {
+                return Status::WorkspaceTooSmall;
+            }
+            eval_subcoset_planes(kt, config_, src_p, scratch_p, row_stride_, packet_bytes_, wb,
+                                 domain_t_, log_t_, base_tier_, blk,
+                                 cache_log_rows_, sub_off, ParallelForFn{});
+            for (uint32_t r = 0u; r < cache_rows_; ++r) {
+                const size_t row_off = static_cast<size_t>(r) * row_stride_;
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    std::memcpy(cache_plane_[q] + row_off, scratch_p[q] + row_off, plane_bytes_);
+                }
+            }
+        }
+        cache_blk_ = blk;
+        cache_sub_offset_ = sub_off;
+        cache_valid_ = true;
 
         const size_t local_off = static_cast<size_t>(off - sub_off) * row_stride_;
         for (uint32_t q = 0u; q < 4u; ++q) {
             std::memcpy(out_planes.plane[q], cache_plane_[q] + local_off, plane_bytes_);
         }
+        record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
         active_tier_ = max_tier(active_tier_, req_tier);
         ++emitted_repairs_;
         return Status::Ok;
@@ -2670,6 +2808,11 @@ Status FountainEncoder::emit_repair_planes(uint32_t repair_idx,
                 std::memcpy(out_planes.plane[1], d1, plane_bytes_);
                 std::memcpy(out_planes.plane[2], d0 + plane_bytes_, plane_bytes_);
                 std::memcpy(out_planes.plane[3], d1 + plane_bytes_, plane_bytes_);
+                if (dfs_dual_[0] != nullptr && config_.single_emit_cache_rows > 0u) {
+                    cache_blk_ = coord;
+                    cache_sub_offset_ = 1u;
+                }
+                record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
                 active_tier_ = max_tier(active_tier_, req_tier);
                 ++emitted_repairs_;
                 return Status::Ok;
@@ -2690,6 +2833,11 @@ Status FountainEncoder::emit_repair_planes(uint32_t repair_idx,
     for (uint32_t q = 0u; q < 4u; ++q) {
         std::memcpy(out_planes.plane[q], scratch_p[q], plane_bytes_);
     }
+    if (dfs_dual_[0] != nullptr && config_.single_emit_cache_rows > 0u) {
+        cache_blk_ = coord;
+        cache_sub_offset_ = 1u;
+    }
+    record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
     active_tier_ = max_tier(active_tier_, req_tier);
     ++emitted_repairs_;
     return Status::Ok;
@@ -2724,87 +2872,179 @@ Status FountainEncoder::emit_repair(uint32_t repair_idx,
 
     const uint32_t blk = coord >> log_t_;
     const uint32_t off = coord & (domain_t_ - 1u);
+    const uint32_t epoch = coord >> 16u;
+    const bool dfs_eligible = (config_.single_emit_cache_rows > 0u) &&
+                              (dfs_dual_[0] != nullptr) &&
+                              (req_tier != Tier::Tier8);
+
+    // 1. Fast-path HIT on persistent 256-row (or M-row for M in {32..256}) dfs_dual_ leaf cache.
+    //    req_tier != Tier8 guarantees wire_len == 4 * plane_bytes_ (exact match for pack_dual_row_to_wire).
+    if (dfs_eligible) {
+        const uint32_t log_m = epoch_log_rows_;
+        const uint32_t local_blk = (log_m < 16u) ? ((coord & 0xFFFFu) >> log_m) : 0u;
+        const uint32_t in_blk = coord & (epoch_rows_ - 1u);
+        const uint32_t leaf = in_blk >> dfs_leaf_log_;
+        if (dfs_valid_ && dfs_epoch_ == epoch && dfs_local_blk_ == local_blk &&
+            (leaf + 1u == dfs_next_leaf_)) {
+            const size_t row_off = static_cast<size_t>(in_blk) * dual_stride_;
+            pack_dual_row_to_wire(dfs_dual_[0] + row_off, dfs_dual_[1] + row_off,
+                                  plane_bytes_, out);
+            if (out_bytes != nullptr) {
+                *out_bytes = wire_len;
+            }
+            record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
+            active_tier_ = max_tier(active_tier_, req_tier);
+            ++emitted_repairs_;
+            return Status::Ok;
+        }
+    }
+
+    // 2. Fast-path HIT on small 16-row cache_plane_ (serves calls 1..15 after a cold call 0).
+    if (cache_rows_ > 0u) {
+        const uint32_t sub_off = off & ~(cache_rows_ - 1u);
+        if (cache_valid_ && cache_blk_ == blk && cache_sub_offset_ == sub_off) {
+            const size_t local_off = static_cast<size_t>(off - sub_off) * row_stride_;
+            fountain_pack_from_planes(cache_plane_[0] + local_off, cache_plane_[1] + local_off,
+                                      cache_plane_[2] + local_off, cache_plane_[3] + local_off,
+                                      packet_bytes_, wire_len, out);
+            if (out_bytes != nullptr) {
+                *out_bytes = wire_len;
+            }
+            record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
+            active_tier_ = max_tier(active_tier_, req_tier);
+            ++emitted_repairs_;
+            return Status::Ok;
+        }
+    }
+
+    // 3. Sequential miss -> promote directly into persistent right-sibling dfs_dual_ (0 scratch).
+    //    Sequentiality is derived strictly from existing dfs_*/cache_* bounds (64-bit arithmetic
+    //    prevents UINT32_MAX + 1 wraparound; zero FountainEncoder header/ABI changes).
+    if (dfs_eligible) {
+        bool is_seq_next = false;
+        if (dfs_valid_) {
+            const uint64_t dfs_end =
+                (static_cast<uint64_t>(dfs_epoch_) << 16u) +
+                (static_cast<uint64_t>(dfs_local_blk_) << epoch_log_rows_) +
+                (static_cast<uint64_t>(dfs_next_leaf_) << dfs_leaf_log_);
+            is_seq_next = (static_cast<uint64_t>(coord) == dfs_end);
+        }
+        if (!is_seq_next) {
+            if (cache_rows_ > 0u) {
+                if (cache_valid_) {
+                    const uint64_t cache_end =
+                        (static_cast<uint64_t>(cache_blk_) << log_t_) +
+                        static_cast<uint64_t>(cache_sub_offset_) +
+                        static_cast<uint64_t>(cache_rows_);
+                    is_seq_next = (static_cast<uint64_t>(coord) == cache_end);
+                }
+            } else if (cache_sub_offset_ == 1u) {
+                is_seq_next =
+                    (static_cast<uint64_t>(coord) == static_cast<uint64_t>(cache_blk_) + 1u);
+            }
+        }
+        if (is_seq_next) {
+            const uint32_t log_m = epoch_log_rows_;
+            const uint32_t local_blk = (log_m < 16u) ? ((coord & 0xFFFFu) >> log_m) : 0u;
+            const uint32_t in_blk = coord & (epoch_rows_ - 1u);
+            const uint32_t leaf = in_blk >> dfs_leaf_log_;
+            if (epoch >= 1u || log_m == dfs_leaf_log_) {
+                ensure_epoch_dual_(epoch, ParallelForFn{});
+            }
+            dfs_eval_leaf_(epoch, local_blk, leaf, ParallelForFn{});
+            cache_valid_ = false;
+            cache_blk_ = 0u;
+            cache_sub_offset_ = 0u;
+            const size_t row_off = static_cast<size_t>(in_blk) * dual_stride_;
+            pack_dual_row_to_wire(dfs_dual_[0] + row_off, dfs_dual_[1] + row_off,
+                                  plane_bytes_, out);
+            if (out_bytes != nullptr) {
+                *out_bytes = wire_len;
+            }
+            record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
+            active_tier_ = max_tier(active_tier_, req_tier);
+            ++emitted_repairs_;
+            return Status::Ok;
+        }
+    }
+
+    // 4. Cold / non-sequential miss: lightweight micro-coset or single-point fold (preserves TTFR).
+    //    Select dual vs 4-plane path using the prospective hit count; commit last_t3_epoch_/hits_
+    //    only after scratch allocation succeeds so failed WorkspaceTooSmall calls never mutate state.
     const KernelTable& kt = get_kernels();
     const size_t wb = work_bytes_for_isa(kt, plane_bytes_, simd_bytes_, row_stride_);
     const uint8_t* const src_p[4] = {plane_[0], plane_[1], plane_[2], plane_[3]};
-    const uint32_t epoch = coord >> 16u;
-    bool use_epoch_single = false;
-    if (epoch_dual_[0] != nullptr && should_use_epoch_rebase(log_t_, epoch)) {
-        if (epoch == last_t3_epoch_) {
-            if (last_t3_hits_ < std::numeric_limits<uint32_t>::max()) {
-                ++last_t3_hits_;
-            }
-        } else {
-            last_t3_epoch_ = epoch;
-            last_t3_hits_ = 1u;
-        }
-        use_epoch_single = (epoch_valid_ && epoch_cache_epoch_ == epoch) || (last_t3_hits_ >= 16u);
-    }
+    const uint32_t prospective_t3_hits =
+        (epoch == last_t3_epoch_)
+            ? ((last_t3_hits_ < std::numeric_limits<uint32_t>::max()) ? (last_t3_hits_ + 1u)
+                                                                      : last_t3_hits_)
+            : 1u;
+    const bool use_epoch_single =
+        (epoch_dual_[0] != nullptr) && should_use_epoch_rebase(log_t_, epoch) &&
+        ((epoch_valid_ && epoch_cache_epoch_ == epoch) || (prospective_t3_hits >= 16u));
 
     if (cache_rows_ > 0u) {
         const uint32_t sub_off = off & ~(cache_rows_ - 1u);
-        if (!cache_valid_ || cache_blk_ != blk || cache_sub_offset_ != sub_off) {
-            bool filled_from_epoch = false;
-            if (use_epoch_single) {
-                Workspace::Scope dual_scope(scratch);
-                const size_t half_m = static_cast<size_t>(epoch_rows_ >> 1u);
-                size_t dual_plane_sz = 0u;
-                if (checked_mul_size(half_m, dual_stride_, dual_plane_sz)) {
-                    uint8_t* d0 = static_cast<uint8_t*>(
-                        scratch.alloc_bytes(dual_plane_sz, kWorkspaceAlignment));
-                    uint8_t* d1 = static_cast<uint8_t*>(
-                        scratch.alloc_bytes(dual_plane_sz, kWorkspaceAlignment));
-                    if (d0 != nullptr && d1 != nullptr) {
-                        ensure_epoch_dual_(epoch, ParallelForFn{});
-                        const uint32_t local_blk =
-                            (epoch_log_rows_ < 16u) ? ((coord & 0xFFFFu) >> epoch_log_rows_) : 0u;
-                        const uint32_t local_sub_off =
-                            (coord & (epoch_rows_ - 1u)) & ~(cache_rows_ - 1u);
-                        const uint16_t shift16 =
-                            (epoch_log_rows_ < 16u)
-                                ? omega16(static_cast<uint16_t>(local_blk << epoch_log_rows_))
-                                : uint16_t{0u};
-                        const size_t dual_wb =
-                            work_bytes_for_isa(kt, dual_bytes_, dual_simd_bytes_, dual_stride_);
-                        kt.fft_subcoset_gf16(
-                            make_slab2(d0, d1, dual_stride_),
-                            make_const_slab2(epoch_dual_[0], epoch_dual_[1], dual_stride_),
-                            epoch_log_rows_, cache_log_rows_, local_sub_off, shift16, 0u, dual_wb);
-                        for (uint32_t r = 0u; r < cache_rows_; ++r) {
-                            const size_t droff = static_cast<size_t>(r) * dual_stride_;
-                            const size_t croff = static_cast<size_t>(r) * row_stride_;
-                            std::memcpy(cache_plane_[0] + croff, d0 + droff, plane_bytes_);
-                            std::memcpy(cache_plane_[1] + croff, d1 + droff, plane_bytes_);
-                            std::memcpy(cache_plane_[2] + croff, d0 + droff + plane_bytes_,
-                                        plane_bytes_);
-                            std::memcpy(cache_plane_[3] + croff, d1 + droff + plane_bytes_,
-                                        plane_bytes_);
-                        }
-                        filled_from_epoch = true;
+        bool filled_from_epoch = false;
+        if (use_epoch_single) {
+            Workspace::Scope dual_scope(scratch);
+            const size_t half_m = static_cast<size_t>(epoch_rows_ >> 1u);
+            size_t dual_plane_sz = 0u;
+            if (checked_mul_size(half_m, dual_stride_, dual_plane_sz)) {
+                uint8_t* d0 = static_cast<uint8_t*>(
+                    scratch.alloc_bytes(dual_plane_sz, kWorkspaceAlignment));
+                uint8_t* d1 = static_cast<uint8_t*>(
+                    scratch.alloc_bytes(dual_plane_sz, kWorkspaceAlignment));
+                if (d0 != nullptr && d1 != nullptr) {
+                    ensure_epoch_dual_(epoch, ParallelForFn{});
+                    const uint32_t local_blk =
+                        (epoch_log_rows_ < 16u) ? ((coord & 0xFFFFu) >> epoch_log_rows_) : 0u;
+                    const uint32_t local_sub_off =
+                        (coord & (epoch_rows_ - 1u)) & ~(cache_rows_ - 1u);
+                    const uint16_t shift16 =
+                        (epoch_log_rows_ < 16u)
+                            ? omega16(static_cast<uint16_t>(local_blk << epoch_log_rows_))
+                            : uint16_t{0u};
+                    const size_t dual_wb =
+                        work_bytes_for_isa(kt, dual_bytes_, dual_simd_bytes_, dual_stride_);
+                    kt.fft_subcoset_gf16(
+                        make_slab2(d0, d1, dual_stride_),
+                        make_const_slab2(epoch_dual_[0], epoch_dual_[1], dual_stride_),
+                        epoch_log_rows_, cache_log_rows_, local_sub_off, shift16, 0u, dual_wb);
+                    for (uint32_t r = 0u; r < cache_rows_; ++r) {
+                        const size_t droff = static_cast<size_t>(r) * dual_stride_;
+                        const size_t croff = static_cast<size_t>(r) * row_stride_;
+                        std::memcpy(cache_plane_[0] + croff, d0 + droff, plane_bytes_);
+                        std::memcpy(cache_plane_[1] + croff, d1 + droff, plane_bytes_);
+                        std::memcpy(cache_plane_[2] + croff, d0 + droff + plane_bytes_,
+                                    plane_bytes_);
+                        std::memcpy(cache_plane_[3] + croff, d1 + droff + plane_bytes_,
+                                    plane_bytes_);
                     }
+                    filled_from_epoch = true;
                 }
             }
-            if (!filled_from_epoch) {
-                Workspace::Scope plane_scope(scratch);
-                uint8_t* scratch_p[4] = {nullptr, nullptr, nullptr, nullptr};
-                if (!alloc_plane_scratch(scratch, static_cast<size_t>(domain_t_ >> 1u),
-                                         row_stride_, scratch_p)) {
-                    return Status::WorkspaceTooSmall;
-                }
-                eval_subcoset_planes(kt, config_, src_p, scratch_p, row_stride_, packet_bytes_, wb,
-                                     domain_t_, log_t_, base_tier_, blk,
-                                     cache_log_rows_, sub_off, ParallelForFn{});
-                for (uint32_t r = 0u; r < cache_rows_; ++r) {
-                    const size_t row_off = static_cast<size_t>(r) * row_stride_;
-                    for (uint32_t q = 0u; q < 4u; ++q) {
-                        std::memcpy(cache_plane_[q] + row_off, scratch_p[q] + row_off, plane_bytes_);
-                    }
-                }
-            }
-            cache_blk_ = blk;
-            cache_sub_offset_ = sub_off;
-            cache_valid_ = true;
         }
+        if (!filled_from_epoch) {
+            Workspace::Scope plane_scope(scratch);
+            uint8_t* scratch_p[4] = {nullptr, nullptr, nullptr, nullptr};
+            if (!alloc_plane_scratch(scratch, static_cast<size_t>(domain_t_ >> 1u),
+                                     row_stride_, scratch_p)) {
+                return Status::WorkspaceTooSmall;
+            }
+            eval_subcoset_planes(kt, config_, src_p, scratch_p, row_stride_, packet_bytes_, wb,
+                                 domain_t_, log_t_, base_tier_, blk,
+                                 cache_log_rows_, sub_off, ParallelForFn{});
+            for (uint32_t r = 0u; r < cache_rows_; ++r) {
+                const size_t row_off = static_cast<size_t>(r) * row_stride_;
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    std::memcpy(cache_plane_[q] + row_off, scratch_p[q] + row_off, plane_bytes_);
+                }
+            }
+        }
+        cache_blk_ = blk;
+        cache_sub_offset_ = sub_off;
+        cache_valid_ = true;
 
         const size_t local_off = static_cast<size_t>(off - sub_off) * row_stride_;
         fountain_pack_from_planes(cache_plane_[0] + local_off, cache_plane_[1] + local_off,
@@ -2813,6 +3053,7 @@ Status FountainEncoder::emit_repair(uint32_t repair_idx,
         if (out_bytes != nullptr) {
             *out_bytes = wire_len;
         }
+        record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
         active_tier_ = max_tier(active_tier_, req_tier);
         ++emitted_repairs_;
         return Status::Ok;
@@ -2846,6 +3087,11 @@ Status FountainEncoder::emit_repair(uint32_t repair_idx,
                 if (out_bytes != nullptr) {
                     *out_bytes = wire_len;
                 }
+                if (dfs_dual_[0] != nullptr && config_.single_emit_cache_rows > 0u) {
+                    cache_blk_ = coord;
+                    cache_sub_offset_ = 1u;
+                }
+                record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
                 active_tier_ = max_tier(active_tier_, req_tier);
                 ++emitted_repairs_;
                 return Status::Ok;
@@ -2867,6 +3113,11 @@ Status FountainEncoder::emit_repair(uint32_t repair_idx,
     if (out_bytes != nullptr) {
         *out_bytes = wire_len;
     }
+    if (dfs_dual_[0] != nullptr && config_.single_emit_cache_rows > 0u) {
+        cache_blk_ = coord;
+        cache_sub_offset_ = 1u;
+    }
+    record_t3_epoch_hit(epoch_dual_[0], log_t_, epoch, last_t3_epoch_, last_t3_hits_);
     active_tier_ = max_tier(active_tier_, req_tier);
     ++emitted_repairs_;
     return Status::Ok;
