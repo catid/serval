@@ -8,8 +8,8 @@
 //   - _mm512_shuffle_epi8 (`vpshufb zmm`) + _mm512_broadcast_i32x4 (`vbroadcasti32x4`)
 //   - _mm512_ternarylogic_epi64 (0x96 `vpternlogq`, GCC V8DI) fusing `acc ^= shuf_lo ^ shuf_hi`
 //   - Guard-page-safe `__mmask64` masked loads/stores for zero-overhead odd byte tails
-//   - GF(2^8) Fused Radix-8 (l2/l10/l11 hoisted + l00..l03 streamed, 5 GPRs, 0 spills!)
-//   - PhiLCH16 Fused Radix-4 (t1 hoisted + t00/t01 streamed, 5 GPRs, 0 spills!)
+//   - GF(2^8) Fused Radix-8 (all 7 LUT pairs hoisted, 0 spills!)
+//   - PhiLCH16 Fused Radix-4 (all 3 Karatsuba twiddle LUT groups hoisted, 0 spills!)
 //   - Double-collapsed PhiLCH32 (GF8 R8 + PhiLCH16 R4 + hoisted/streamed GF32 R2, 0 spills!)
 //   - 3-level L3/L2/L1d cache-hierarchy FFT tiling + Cauchy matmul (GF8 12 / GF16 8 / GF32 3 row tiles)
 //   - Strict zero-COMDAT discipline (exports strictly 1 global symbol: get_kernels_avx512).
@@ -1022,7 +1022,7 @@ void avx512_mul_add_gf16(uint8_t* d0,
     }
 }
 
-// All 9 Karatsuba LUT pairs hoisted (18 ZMMs) + mask_0f (1) + 4 inputs + 2 p0 + 3 temps = 28/32 ZMMs!
+// Hoists m0 (3 LUT pairs = 6 ZMMs) and streams m1 + m2 per 64B iteration (0 spills on GCC & Clang).
 CHEETAH_NOINLINE void avx512_scale_gf32_impl(uint8_t* d0,
                                              uint8_t* d1,
                                              uint8_t* d2,
@@ -1548,7 +1548,7 @@ void avx512_bfly_r2_inv_gf16(uint8_t* x0,
     }
 }
 
-// Hoisted m0+m1 (12 ZMMs) + mask_0f (1) + y0..y3 (4) + p00,p01 (2) + streamed m2 = 23/32 ZMMs, 0 spills!
+// Hoists m0 (3 LUT pairs = 6 ZMMs) and streams m1 + m2 per 64B iteration (0 spills on GCC & Clang).
 CHEETAH_NOINLINE void avx512_bfly_r2_fwd_gf32_impl(uint8_t* x0,
                                                    uint8_t* x1,
                                                    uint8_t* x2,
@@ -2394,12 +2394,29 @@ CHEETAH_FORCE_INLINE void unroll_idx(Fn&& fn) noexcept {
 
 constexpr uint32_t kMatmulSrcBatch = 32u;
 
+// Detect >= 16 KiB L2 power-of-two set-aliasing across borrowed source pointers
+// (e.g. RegimeA_Direct at S=16..64 KiB on 2 MiB THP slabs where consecutive rows collide in L1D/L2).
+// Avoids false positives on Mode 2 super-rows (20 KiB / 24 KiB pitch) and 8 KiB slabs.
+CHEETAH_FORCE_INLINE bool matmul_ptrs_l2_aliased(const uint8_t* p0,
+                                                 const uint8_t* p1,
+                                                 const uint8_t* p2,
+                                                 const uint8_t* p3) noexcept {
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(p0);
+    const uintptr_t a1 = reinterpret_cast<uintptr_t>(p1);
+    const uintptr_t a2 = reinterpret_cast<uintptr_t>(p2);
+    const uintptr_t a3 = reinterpret_cast<uintptr_t>(p3);
+    const uint32_t c01 = (((a0 ^ a1) & uintptr_t{0x3FFFu}) == 0u) ? 1u : 0u;
+    const uint32_t c12 = (((a1 ^ a2) & uintptr_t{0x3FFFu}) == 0u) ? 1u : 0u;
+    const uint32_t c23 = (((a2 ^ a3) & uintptr_t{0x3FFFu}) == 0u) ? 1u : 0u;
+    return (c01 + c12 + c23) >= 2u;
+}
+
 // GF8: NR <= 16 -> 16 acc + 1 mask_0f + 2 nibbles + 4 LUT/shuf = 23 / 32 ZMMs!
 template <uint32_t NR>
 CHEETAH_NOINLINE void avx512_matmul_gf8_tile(uint8_t* const* dsts_tile,
                                              const uint8_t* const* srcs_batch,
                                              uint32_t jb,
-                                             const uint8_t (&mt)[kMatmulSrcBatch][NR],
+                                             const uint8_t (*mt)[NR],
                                              size_t byte_begin,
                                              size_t byte_end,
                                              bool accum) noexcept {
@@ -2471,6 +2488,86 @@ CHEETAH_NOINLINE void avx512_matmul_gf8_tile(uint8_t* const* dsts_tile,
     }
 }
 
+// Conflict-free L1D packed micro-panel for set-aliased wide GF8 matmul (e.g. S=64 KiB THP).
+CHEETAH_NOINLINE void avx512_matmul_gf8_aliased_packed(uint8_t* const* dsts,
+                                                       uint32_t num_dst,
+                                                       const uint8_t* const* srcs,
+                                                       uint32_t num_src,
+                                                       const uint8_t* mat_row_major,
+                                                       size_t byte_begin,
+                                                       size_t byte_end,
+                                                       bool accumulate) noexcept {
+    constexpr uint32_t kPackJb = 12u;
+    constexpr size_t kPackTw = 1024u;
+    alignas(64) uint8_t sp[kPackJb][kPackTw];
+    const uint8_t* sp_ptrs[kPackJb] = {};
+    for (uint32_t j = 0u; j < kPackJb; ++j) sp_ptrs[j] = sp[j];
+
+    for (uint32_t cb = 0u; cb < num_src;) {
+        const uint32_t jb = min_u32(kPackJb, num_src - cb);
+        const bool accum = accumulate || (cb > 0u);
+        for (size_t sb = byte_begin; sb < byte_end;) {
+            const size_t len = min_sz(kPackTw, byte_end - sb);
+            for (uint32_t j = 0u; j < jb; ++j) {
+                std::memcpy(sp[j], srcs[cb + j] + sb, len);
+            }
+            uint32_t r0 = 0u;
+            for (; num_dst - r0 >= 12u; r0 += 12u) {
+                uint8_t* dp[12];
+                uint8_t mt[kPackJb][12];
+                for (uint32_t r = 0u; r < 12u; ++r) {
+                    dp[r] = dsts[r0 + r] + sb;
+                    const uint8_t* mrow = mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+                    for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = mrow[j];
+                }
+                avx512_matmul_gf8_tile<12u>(dp, sp_ptrs, jb, mt, 0u, len, accum);
+            }
+            if (num_dst - r0 >= 8u) {
+                uint8_t* dp[8];
+                uint8_t mt[kPackJb][8];
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    dp[r] = dsts[r0 + r] + sb;
+                    const uint8_t* mrow = mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+                    for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = mrow[j];
+                }
+                avx512_matmul_gf8_tile<8u>(dp, sp_ptrs, jb, mt, 0u, len, accum);
+                r0 += 8u;
+            }
+            if (num_dst - r0 >= 4u) {
+                uint8_t* dp[4];
+                uint8_t mt[kPackJb][4];
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    dp[r] = dsts[r0 + r] + sb;
+                    const uint8_t* mrow = mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+                    for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = mrow[j];
+                }
+                avx512_matmul_gf8_tile<4u>(dp, sp_ptrs, jb, mt, 0u, len, accum);
+                r0 += 4u;
+            }
+            if (num_dst - r0 >= 2u) {
+                uint8_t* dp[2];
+                uint8_t mt[kPackJb][2];
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    dp[r] = dsts[r0 + r] + sb;
+                    const uint8_t* mrow = mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+                    for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = mrow[j];
+                }
+                avx512_matmul_gf8_tile<2u>(dp, sp_ptrs, jb, mt, 0u, len, accum);
+                r0 += 2u;
+            }
+            if (r0 < num_dst) {
+                uint8_t* dp[1] = {dsts[r0] + sb};
+                uint8_t mt[kPackJb][1];
+                const uint8_t* mrow = mat_row_major + static_cast<size_t>(r0) * num_src + cb;
+                for (uint32_t j = 0u; j < jb; ++j) mt[j][0] = mrow[j];
+                avx512_matmul_gf8_tile<1u>(dp, sp_ptrs, jb, mt, 0u, len, accum);
+            }
+            sb += len;
+        }
+        cb += jb;
+    }
+}
+
 void avx512_matmul_gf8(uint8_t* const* dsts,
                        uint32_t num_dst,
                        const uint8_t* const* srcs,
@@ -2489,8 +2586,16 @@ void avx512_matmul_gf8(uint8_t* const* dsts,
         }
         return;
     }
+    const bool aliased = (num_src >= 12u) && ((byte_end - byte_begin) >= 1024u) &&
+                         matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
+    if (aliased && num_dst >= 3u) {
+        avx512_matmul_gf8_aliased_packed(dsts, num_dst, srcs, num_src, mat_row_major, byte_begin,
+                                         byte_end, accumulate);
+        return;
+    }
+    const uint32_t src_batch = aliased ? 8u : kMatmulSrcBatch;
     for (uint32_t cb = 0u; cb < num_src;) {
-        const uint32_t jb = min_u32(kMatmulSrcBatch, num_src - cb);
+        const uint32_t jb = min_u32(src_batch, num_src - cb);
         const bool accum = accumulate || (cb > 0u);
         uint32_t r0 = 0u;
         for (; num_dst - r0 >= 12u; r0 += 12u) {
@@ -2538,9 +2643,9 @@ void avx512_matmul_gf8(uint8_t* const* dsts,
     }
 }
 
-// GF16 per-column MAC in 2 passes over r so only 4 nibble ZMMs are live at once:
-//   pass A: k0*(lo0,hi0) -> a0,a1 and k1*(lo1,hi1) -> a0; pass B: k2*(lo0^lo1, hi0^hi1) -> a1.
-//   NR=8: 16 acc + 1 mask_0f + 4 nibbles + 2 LUT + 2 products = 25 / 32 ZMMs -> 0 spills.
+// GF16 per-column MAC in 3 nibble passes over r so only 2 nibble ZMMs are live at once:
+//   pass 1: k0*(lo0,hi0) -> a0,a1; pass 2: k1*(lo1,hi1) -> a0; pass 3: k2*(lo(v0^v1),hi(v0^v1)) -> a1.
+//   NR=8: 16 acc + 1 mask_0f + 2 raw + 2 nibbles + 2 LUT + 2 products = 25 / 32 ZMMs -> 0 spills (GCC & Clang).
 template <uint32_t NR>
 CHEETAH_FORCE_INLINE void avx512_matmul_gf16_accum_col(__m512i v0,
                                                        __m512i v1,
@@ -2549,36 +2654,46 @@ CHEETAH_FORCE_INLINE void avx512_matmul_gf16_accum_col(__m512i v0,
                                                        __m512i mask_0f,
                                                        __m512i (&a0)[NR],
                                                        __m512i (&a1)[NR]) noexcept {
-    __m512i lo0 = _mm512_and_si512(v0, mask_0f);
-    __m512i hi0 = _mm512_and_si512(_mm512_srli_epi16(v0, 4), mask_0f);
-    const __m512i lo1 = _mm512_and_si512(v1, mask_0f);
-    const __m512i hi1 = _mm512_and_si512(_mm512_srli_epi16(v1, 4), mask_0f);
-    unroll_idx<0u, NR>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
-        constexpr uint32_t r = decltype(idx)::value;
-        const LutZmm l0 = load_lut_streamed_zmm(tbl, cj[r].k0);
-        const __m512i p0_lo = _mm512_shuffle_epi8(l0.lo, lo0);
-        const __m512i p0_hi = _mm512_shuffle_epi8(l0.hi, hi0);
-        a0[r] = zmm_xor3(a0[r], p0_lo, p0_hi);
-        a1[r] = zmm_xor3(a1[r], p0_lo, p0_hi);
-        a0[r] = gf8_mac_nib_zmm(a0[r], lo1, hi1, load_lut_streamed_zmm(tbl, cj[r].k1));
-    });
-    lo0 = _mm512_xor_si512(lo0, lo1);
-    hi0 = _mm512_xor_si512(hi0, hi1);
-    unroll_idx<0u, NR>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
-        constexpr uint32_t r = decltype(idx)::value;
-        a1[r] = gf8_mac_nib_zmm(a1[r], lo0, hi0, load_lut_streamed_zmm(tbl, cj[r].k2));
-    });
+    {
+        const __m512i lo0 = _mm512_and_si512(v0, mask_0f);
+        const __m512i hi0 = _mm512_and_si512(_mm512_srli_epi16(v0, 4), mask_0f);
+        unroll_idx<0u, NR>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+            constexpr uint32_t r = decltype(idx)::value;
+            const LutZmm l0 = load_lut_streamed_zmm(tbl, cj[r].k0);
+            const __m512i p0_lo = _mm512_shuffle_epi8(l0.lo, lo0);
+            const __m512i p0_hi = _mm512_shuffle_epi8(l0.hi, hi0);
+            a0[r] = zmm_xor3(a0[r], p0_lo, p0_hi);
+            a1[r] = zmm_xor3(a1[r], p0_lo, p0_hi);
+        });
+    }
+    {
+        const __m512i lo1 = _mm512_and_si512(v1, mask_0f);
+        const __m512i hi1 = _mm512_and_si512(_mm512_srli_epi16(v1, 4), mask_0f);
+        unroll_idx<0u, NR>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+            constexpr uint32_t r = decltype(idx)::value;
+            a0[r] = gf8_mac_nib_zmm(a0[r], lo1, hi1, load_lut_streamed_zmm(tbl, cj[r].k1));
+        });
+    }
+    {
+        const __m512i vs = _mm512_xor_si512(v0, v1);
+        const __m512i los = _mm512_and_si512(vs, mask_0f);
+        const __m512i his = _mm512_and_si512(_mm512_srli_epi16(vs, 4), mask_0f);
+        unroll_idx<0u, NR>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+            constexpr uint32_t r = decltype(idx)::value;
+            a1[r] = gf8_mac_nib_zmm(a1[r], los, his, load_lut_streamed_zmm(tbl, cj[r].k2));
+        });
+    }
 }
 
-// GF16: NR <= 8 -> 16 acc + 1 mask_0f + 6 pre-extracted nibbles + 4 LUT/shuf = 27 / 32 ZMMs!
-// Compile-time unroll_idx<0, NR> guarantees 100% ZMM register scalarization on GCC 13 & Clang 20.
+// GF16: NR <= 8 using 3 two-nibble passes (16 acc + 1 mask_0f + 2 raw + 2 nibbles + 4 LUT/shuf = 25/32 ZMMs).
+// Compile-time unroll_idx<0, NR> guarantees 100% ZMM register scalarization (0 spills on GCC 13 & Clang 20).
 template <uint32_t NR>
 CHEETAH_NOINLINE void avx512_matmul_gf16_tile(uint8_t* const (&d0)[NR],
                                               uint8_t* const (&d1)[NR],
-                                              const uint8_t* const (&s0)[kMatmulSrcBatch],
-                                              const uint8_t* const (&s1)[kMatmulSrcBatch],
+                                              const uint8_t* const* s0,
+                                              const uint8_t* const* s1,
                                               uint32_t jb,
-                                              const Tw16Bytes (&mt)[kMatmulSrcBatch][NR],
+                                              const Tw16Bytes (*mt)[NR],
                                               size_t byte_begin,
                                               size_t byte_end,
                                               bool accum) noexcept {
@@ -2652,6 +2767,127 @@ CHEETAH_NOINLINE void avx512_matmul_gf16_tile(uint8_t* const (&d0)[NR],
     }
 }
 
+// Conflict-free L1D packed micro-panel for set-aliased wide GF16 matmul (e.g. S=64 KiB THP).
+CHEETAH_NOINLINE void avx512_matmul_gf16_aliased_packed(PlaneRows dsts,
+                                                        uint32_t num_dst,
+                                                        ConstPlaneRows srcs,
+                                                        uint32_t num_src,
+                                                        const uint16_t* mat_row_major,
+                                                        size_t byte_begin,
+                                                        size_t byte_end,
+                                                        bool accumulate) noexcept {
+    constexpr uint32_t kPackJb = 12u;
+    constexpr size_t kPackTw = 512u;
+    constexpr uint32_t kHoistGroups8 = 4u;
+    alignas(64) uint8_t sp0[kPackJb][kPackTw];
+    alignas(64) uint8_t sp1[kPackJb][kPackTw];
+    const uint8_t* s0_ptrs[kPackJb] = {};
+    const uint8_t* s1_ptrs[kPackJb] = {};
+    for (uint32_t j = 0u; j < kPackJb; ++j) {
+        s0_ptrs[j] = sp0[j];
+        s1_ptrs[j] = sp1[j];
+    }
+
+    for (uint32_t cb = 0u; cb < num_src;) {
+        const uint32_t jb = min_u32(kPackJb, num_src - cb);
+        const bool accum = accumulate || (cb > 0u);
+        Tw16Bytes mt8_hoist[kHoistGroups8][kPackJb][8];
+        Tw16Bytes mt4_hoist[kPackJb][4];
+        Tw16Bytes mt2_hoist[kPackJb][2];
+        Tw16Bytes mt1_hoist[kPackJb][1];
+        {
+            uint32_t r0 = 0u;
+            for (uint32_t g = 0u; num_dst - r0 >= 8u && g < kHoistGroups8; r0 += 8u, ++g) {
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    const uint16_t* mrow =
+                        mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+                    for (uint32_t j = 0u; j < jb; ++j) mt8_hoist[g][j][r] = make_tw16_bytes(mrow[j]);
+                }
+            }
+            uint32_t rt = num_dst & ~uint32_t{7u};
+            if (num_dst - rt >= 4u) {
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint16_t* mrow =
+                        mat_row_major + static_cast<size_t>(rt + r) * num_src + cb;
+                    for (uint32_t j = 0u; j < jb; ++j) mt4_hoist[j][r] = make_tw16_bytes(mrow[j]);
+                }
+                rt += 4u;
+            }
+            if (num_dst - rt >= 2u) {
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    const uint16_t* mrow =
+                        mat_row_major + static_cast<size_t>(rt + r) * num_src + cb;
+                    for (uint32_t j = 0u; j < jb; ++j) mt2_hoist[j][r] = make_tw16_bytes(mrow[j]);
+                }
+                rt += 2u;
+            }
+            if (rt < num_dst) {
+                const uint16_t* mrow = mat_row_major + static_cast<size_t>(rt) * num_src + cb;
+                for (uint32_t j = 0u; j < jb; ++j) mt1_hoist[j][0] = make_tw16_bytes(mrow[j]);
+            }
+        }
+        for (size_t sb = byte_begin; sb < byte_end;) {
+            const size_t len = min_sz(kPackTw, byte_end - sb);
+            for (uint32_t j = 0u; j < jb; ++j) {
+                std::memcpy(sp0[j], pr_const(srcs, 0u, cb + j) + sb, len);
+                std::memcpy(sp1[j], pr_const(srcs, 1u, cb + j) + sb, len);
+            }
+            uint32_t r0 = 0u;
+            uint32_t g = 0u;
+            for (; num_dst - r0 >= 8u; r0 += 8u, ++g) {
+                uint8_t* d0[8];
+                uint8_t* d1[8];
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    d0[r] = pr_mut(dsts, 0u, r0 + r) + sb;
+                    d1[r] = pr_mut(dsts, 1u, r0 + r) + sb;
+                }
+                if (g < kHoistGroups8) {
+                    avx512_matmul_gf16_tile<8u>(d0, d1, s0_ptrs, s1_ptrs, jb, mt8_hoist[g], 0u, len,
+                                                accum);
+                } else {
+                    Tw16Bytes mt[kPackJb][8];
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        const uint16_t* mrow =
+                            mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+                        for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = make_tw16_bytes(mrow[j]);
+                    }
+                    avx512_matmul_gf16_tile<8u>(d0, d1, s0_ptrs, s1_ptrs, jb, mt, 0u, len, accum);
+                }
+            }
+            if (num_dst - r0 >= 4u) {
+                uint8_t* d0[4];
+                uint8_t* d1[4];
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    d0[r] = pr_mut(dsts, 0u, r0 + r) + sb;
+                    d1[r] = pr_mut(dsts, 1u, r0 + r) + sb;
+                }
+                avx512_matmul_gf16_tile<4u>(d0, d1, s0_ptrs, s1_ptrs, jb, mt4_hoist, 0u, len,
+                                            accum);
+                r0 += 4u;
+            }
+            if (num_dst - r0 >= 2u) {
+                uint8_t* d0[2];
+                uint8_t* d1[2];
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    d0[r] = pr_mut(dsts, 0u, r0 + r) + sb;
+                    d1[r] = pr_mut(dsts, 1u, r0 + r) + sb;
+                }
+                avx512_matmul_gf16_tile<2u>(d0, d1, s0_ptrs, s1_ptrs, jb, mt2_hoist, 0u, len,
+                                            accum);
+                r0 += 2u;
+            }
+            if (r0 < num_dst) {
+                uint8_t* d0[1] = {pr_mut(dsts, 0u, r0) + sb};
+                uint8_t* d1[1] = {pr_mut(dsts, 1u, r0) + sb};
+                avx512_matmul_gf16_tile<1u>(d0, d1, s0_ptrs, s1_ptrs, jb, mt1_hoist, 0u, len,
+                                            accum);
+            }
+            sb += len;
+        }
+        cb += jb;
+    }
+}
+
 void avx512_matmul_gf16(PlaneRows dsts,
                         uint32_t num_dst,
                         ConstPlaneRows srcs,
@@ -2669,6 +2905,13 @@ void avx512_matmul_gf16(PlaneRows dsts,
                 std::memset(pr_mut(dsts, 1u, r) + byte_begin, 0, nbytes);
             }
         }
+        return;
+    }
+    if (num_src >= 12u && (byte_end - byte_begin) >= 1024u &&
+        matmul_ptrs_l2_aliased(pr_const(srcs, 0u, 0u), pr_const(srcs, 0u, 1u),
+                               pr_const(srcs, 0u, 2u), pr_const(srcs, 0u, 3u))) {
+        avx512_matmul_gf16_aliased_packed(dsts, num_dst, srcs, num_src, mat_row_major, byte_begin,
+                                          byte_end, accumulate);
         return;
     }
     for (uint32_t cb = 0u; cb < num_src;) {
@@ -2812,9 +3055,9 @@ CHEETAH_FORCE_INLINE void avx512_matmul_gf32_accum_col(__m512i v0,
 
 template <uint32_t NR>
 CHEETAH_NOINLINE void avx512_matmul_gf32_tile(uint8_t* const (&dp)[NR][4],
-                                              const uint8_t* const (&sp)[kMatmulSrcBatch][4],
+                                              const uint8_t* const (*sp)[4],
                                               uint32_t jb,
-                                              const Tw32Bytes (&mt)[kMatmulSrcBatch][NR],
+                                              const Tw32Bytes (*mt)[NR],
                                               size_t byte_begin,
                                               size_t byte_end,
                                               bool accum) noexcept {
@@ -2911,6 +3154,97 @@ CHEETAH_NOINLINE void avx512_matmul_gf32_tile(uint8_t* const (&dp)[NR][4],
     }
 }
 
+// Conflict-free L1D packed micro-panel for set-aliased wide GF32 matmul (e.g. S=64 KiB THP).
+CHEETAH_NOINLINE void avx512_matmul_gf32_aliased_packed(PlaneRows dsts,
+                                                        uint32_t num_dst,
+                                                        ConstPlaneRows srcs,
+                                                        uint32_t num_src,
+                                                        const uint32_t* mat_row_major,
+                                                        size_t byte_begin,
+                                                        size_t byte_end,
+                                                        bool accumulate) noexcept {
+    constexpr uint32_t kPackJb = 12u;
+    constexpr size_t kPackTw = 256u;
+    constexpr uint32_t kHoistGroups3 = 6u;  // up to 18 dst rows hoisted once per cb (1.9 KiB, frame < 16 KiB)
+    alignas(64) uint8_t sp_buf[kPackJb][4][kPackTw];
+    const uint8_t* sp[kPackJb][4] = {};
+    for (uint32_t j = 0u; j < kPackJb; ++j) {
+        for (uint32_t q = 0u; q < 4u; ++q) sp[j][q] = sp_buf[j][q];
+    }
+
+    for (uint32_t cb = 0u; cb < num_src;) {
+        const uint32_t jb = min_u32(kPackJb, num_src - cb);
+        const bool accum = accumulate || (cb > 0u);
+        Tw32Bytes mt3_hoist[kHoistGroups3][kPackJb][3];
+        Tw32Bytes mt2_hoist[kPackJb][2];
+        Tw32Bytes mt1_hoist[kPackJb][1];
+        {
+            uint32_t r0 = 0u;
+            for (uint32_t g = 0u; num_dst - r0 >= 3u && g < kHoistGroups3; r0 += 3u, ++g) {
+                for (uint32_t r = 0u; r < 3u; ++r) {
+                    const uint32_t* mrow =
+                        mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+                    for (uint32_t j = 0u; j < jb; ++j) mt3_hoist[g][j][r] = make_tw32_bytes(mrow[j]);
+                }
+            }
+            const uint32_t rt = (num_dst / 3u) * 3u;
+            const uint32_t rem = num_dst - rt;
+            if (rem == 2u) {
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    const uint32_t* mrow =
+                        mat_row_major + static_cast<size_t>(rt + r) * num_src + cb;
+                    for (uint32_t j = 0u; j < jb; ++j) mt2_hoist[j][r] = make_tw32_bytes(mrow[j]);
+                }
+            } else if (rem == 1u) {
+                const uint32_t* mrow = mat_row_major + static_cast<size_t>(rt) * num_src + cb;
+                for (uint32_t j = 0u; j < jb; ++j) mt1_hoist[j][0] = make_tw32_bytes(mrow[j]);
+            }
+        }
+        for (size_t sb = byte_begin; sb < byte_end;) {
+            const size_t len = min_sz(kPackTw, byte_end - sb);
+            for (uint32_t j = 0u; j < jb; ++j) {
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    std::memcpy(sp_buf[j][q], pr_const(srcs, q, cb + j) + sb, len);
+                }
+            }
+            uint32_t r0 = 0u;
+            uint32_t g = 0u;
+            for (; num_dst - r0 >= 3u; r0 += 3u, ++g) {
+                uint8_t* dp[3][4];
+                for (uint32_t r = 0u; r < 3u; ++r) {
+                    for (uint32_t q = 0u; q < 4u; ++q) dp[r][q] = pr_mut(dsts, q, r0 + r) + sb;
+                }
+                if (g < kHoistGroups3) {
+                    avx512_matmul_gf32_tile<3u>(dp, sp, jb, mt3_hoist[g], 0u, len, accum);
+                } else {
+                    Tw32Bytes mt[kPackJb][3];
+                    for (uint32_t r = 0u; r < 3u; ++r) {
+                        const uint32_t* mrow =
+                            mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+                        for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = make_tw32_bytes(mrow[j]);
+                    }
+                    avx512_matmul_gf32_tile<3u>(dp, sp, jb, mt, 0u, len, accum);
+                }
+            }
+            if (num_dst - r0 >= 2u) {
+                uint8_t* dp[2][4];
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    for (uint32_t q = 0u; q < 4u; ++q) dp[r][q] = pr_mut(dsts, q, r0 + r) + sb;
+                }
+                avx512_matmul_gf32_tile<2u>(dp, sp, jb, mt2_hoist, 0u, len, accum);
+                r0 += 2u;
+            }
+            if (r0 < num_dst) {
+                uint8_t* dp[1][4];
+                for (uint32_t q = 0u; q < 4u; ++q) dp[0][q] = pr_mut(dsts, q, r0) + sb;
+                avx512_matmul_gf32_tile<1u>(dp, sp, jb, mt1_hoist, 0u, len, accum);
+            }
+            sb += len;
+        }
+        cb += jb;
+    }
+}
+
 void avx512_matmul_gf32(PlaneRows dsts,
                         uint32_t num_dst,
                         ConstPlaneRows srcs,
@@ -2929,6 +3263,13 @@ void avx512_matmul_gf32(PlaneRows dsts,
                 }
             }
         }
+        return;
+    }
+    if (num_src >= 12u && (byte_end - byte_begin) >= 1024u &&
+        matmul_ptrs_l2_aliased(pr_const(srcs, 0u, 0u), pr_const(srcs, 0u, 1u),
+                               pr_const(srcs, 0u, 2u), pr_const(srcs, 0u, 3u))) {
+        avx512_matmul_gf32_aliased_packed(dsts, num_dst, srcs, num_src, mat_row_major, byte_begin,
+                                          byte_end, accumulate);
         return;
     }
     for (uint32_t cb = 0u; cb < num_src;) {
@@ -5779,6 +6120,17 @@ void avx512_fft_gf32(PlaneSlab slab,
                      size_t byte_begin,
                      size_t byte_end) noexcept {
     if (log_n == 0u || log_n > kMaxFftDim32 || byte_begin >= byte_end) return;
+    // Guarded GF(2^16) plane-pair decoupling: for log_n <= 16 and a GF(2^16) shift every
+    // twiddle lies in GF(2^16), so the GF(2^32) transform splits exactly into two independent
+    // GF(2^16) transforms on (p0, p1) and (p2, p3). Recursive log_n > 16 children re-check here.
+    if (log_n <= 16u && (shift >> 16u) == 0u) {
+        const uint16_t shift16 = static_cast<uint16_t>(shift);
+        avx512_fft_gf16(PlaneSlab{{slab.p[0], slab.p[1], nullptr, nullptr}, slab.row_stride},
+                        log_n, shift16, byte_begin, byte_end);
+        avx512_fft_gf16(PlaneSlab{{slab.p[2], slab.p[3], nullptr, nullptr}, slab.row_stride},
+                        log_n, shift16, byte_begin, byte_end);
+        return;
+    }
     const uint32_t n = uint32_t{1u} << log_n;
     if (log_n <= 8u) {
         const size_t sb_step = choose_slab_bytes(n, 4u);
@@ -5814,6 +6166,17 @@ void avx512_ifft_gf32(PlaneSlab slab,
                       size_t byte_begin,
                       size_t byte_end) noexcept {
     if (log_n == 0u || log_n > kMaxFftDim32 || byte_begin >= byte_end) return;
+    // Guarded GF(2^16) plane-pair decoupling: for log_n <= 16 and a GF(2^16) shift every
+    // twiddle lies in GF(2^16), so the GF(2^32) transform splits exactly into two independent
+    // GF(2^16) transforms on (p0, p1) and (p2, p3). Recursive log_n > 16 children re-check here.
+    if (log_n <= 16u && (shift >> 16u) == 0u) {
+        const uint16_t shift16 = static_cast<uint16_t>(shift);
+        avx512_ifft_gf16(PlaneSlab{{slab.p[0], slab.p[1], nullptr, nullptr}, slab.row_stride},
+                         log_n, shift16, byte_begin, byte_end);
+        avx512_ifft_gf16(PlaneSlab{{slab.p[2], slab.p[3], nullptr, nullptr}, slab.row_stride},
+                         log_n, shift16, byte_begin, byte_end);
+        return;
+    }
     const uint32_t n = uint32_t{1u} << log_n;
     if (log_n <= 8u) {
         const size_t sb_step = choose_slab_bytes(n, 4u);
@@ -7434,10 +7797,1389 @@ void avx512_deriv_novel_plane(uint8_t* p0,
 }
 
 // ============================================================================
+// 10. Track W-1: Zero-Scratch Strided Point & <= 16-Row Subcoset Evaluators
+//     (Cand 1b radix-4 + carry stack, Cand 1d shortened, Cand P5 / gated 1d+P5)
+//   - 64B column strips with guard-page-safe __mmask64 tails (one ZMM per plane per row).
+//   - Per-level twiddles tw[s] = s_s(x) precomputed once as compact byte forms (EvTw) with
+//     value-based subfield collapse (0 / 1 / GF8 / GF16 / V / diag-V / general GF32).
+//   - Carry stack, strip temporaries and the <= 16-row subcoset accumulator are explicit
+//     64B-aligned stack arrays addressed through a laundered GPR pointer (never %rsp spills).
+//   - All results are exact field identities of the scalar references (bit-identical) and
+//     respect the same permitted source ranges (Cand 1d never touches rows [h, 2h - Q)).
+// ============================================================================
+
+constexpr uint32_t kEvStkSlots = 22u;  // radix-4 carry stack (levels 2..23)
+constexpr uint32_t kEvTmpSlots = 3u;   // a_total / a_tail / b_tail strips (Cand 1d)
+constexpr uint32_t kEvChunk = 256u;    // subcoset weight-entry chunk (256 x 16B = 4 KiB)
+constexpr size_t kEvStrip = 64u;
+
+constexpr uint8_t kEvZero = 0u;
+constexpr uint8_t kEvOne = 1u;
+constexpr uint8_t kEvSub8 = 2u;
+constexpr uint8_t kEvSub16 = 3u;
+constexpr uint8_t kEvImagV = 4u;
+constexpr uint8_t kEvDiagV = 5u;
+constexpr uint8_t kEvGeneral = 6u;
+
+// Compact twiddle / weight descriptor: kind + 9 Karatsuba LUT bytes (+ group row for P5 entries).
+struct alignas(16) EvTw {
+    uint8_t kind;
+    Tw32Bytes b;
+    uint8_t pad[2];
+    uint32_t row;
+};
+
+static_assert(sizeof(EvTw) == 16u, "EvTw must stay 16 bytes");
+
+constexpr uint32_t l_gf32_mul(uint32_t a, uint32_t b) noexcept {
+    const uint16_t a0 = static_cast<uint16_t>(a & 0xFFFFu);
+    const uint16_t a1 = static_cast<uint16_t>(a >> 16u);
+    const uint16_t b0 = static_cast<uint16_t>(b & 0xFFFFu);
+    const uint16_t b1 = static_cast<uint16_t>(b >> 16u);
+    const uint16_t p0 = l_gf16_mul(a0, b0);
+    const uint16_t p1 = l_gf16_mul(a1, b1);
+    const uint16_t p2 = l_gf16_mul(static_cast<uint16_t>(a0 ^ a1), static_cast<uint16_t>(b0 ^ b1));
+    const uint16_t lo = static_cast<uint16_t>(p0 ^ l_gf16_mul(kLocalBeta, p1));
+    const uint16_t hi = static_cast<uint16_t>(p0 ^ p2);
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16u);
+}
+
+static_assert(l_gf32_mul(0x9A3C51E7u, 0x9A3C51E7u) == l_gf32_sq(0x9A3C51E7u),
+              "local GF(2^32) multiply diverged from local squaring");
+static_assert(l_gf32_mul(0x0001F00Du, 1u) == 0x0001F00Du, "local GF(2^32) unit");
+
+template <uint32_t P>
+struct EvField;
+
+template <>
+struct EvField<1u> {
+    static CHEETAH_FORCE_INLINE uint32_t mul(uint32_t a, uint32_t b) noexcept {
+        return l_gf8_mul(static_cast<uint8_t>(a), static_cast<uint8_t>(b));
+    }
+    static CHEETAH_FORCE_INLINE uint32_t sq(uint32_t a) noexcept {
+        return kLocalGf8.sq[a & 0xFFu];
+    }
+    static CHEETAH_FORCE_INLINE uint32_t sbasis(uint32_t s, uint32_t p) noexcept {
+        return kLocalTower.s_basis[s][p] & 0xFFu;
+    }
+    static CHEETAH_FORCE_INLINE EvTw make(uint32_t w) noexcept {
+        EvTw t{};
+        t.kind = (w == 0u) ? kEvZero : ((w == 1u) ? kEvOne : kEvSub8);
+        t.b.k[0] = static_cast<uint8_t>(w);
+        return t;
+    }
+};
+
+template <>
+struct EvField<2u> {
+    static CHEETAH_FORCE_INLINE uint32_t mul(uint32_t a, uint32_t b) noexcept {
+        return l_gf16_mul(static_cast<uint16_t>(a), static_cast<uint16_t>(b));
+    }
+    static CHEETAH_FORCE_INLINE uint32_t sq(uint32_t a) noexcept {
+        return l_gf16_sq(static_cast<uint16_t>(a));
+    }
+    static CHEETAH_FORCE_INLINE uint32_t sbasis(uint32_t s, uint32_t p) noexcept {
+        return kLocalTower.s_basis[s][p] & 0xFFFFu;
+    }
+    static CHEETAH_FORCE_INLINE EvTw make(uint32_t w) noexcept {
+        EvTw t{};
+        if (w == 0u) {
+            t.kind = kEvZero;
+        } else if (w == 1u) {
+            t.kind = kEvOne;
+        } else if ((w >> 8u) == 0u) {
+            t.kind = kEvSub8;
+            t.b.k[0] = static_cast<uint8_t>(w);
+        } else {
+            const Tw16Bytes m16 = make_tw16_bytes(static_cast<uint16_t>(w));
+            t.kind = kEvSub16;
+            t.b.k[0] = m16.k0;
+            t.b.k[1] = m16.k1;
+            t.b.k[2] = m16.k2;
+        }
+        return t;
+    }
+};
+
+template <>
+struct EvField<4u> {
+    static CHEETAH_FORCE_INLINE uint32_t mul(uint32_t a, uint32_t b) noexcept {
+        return (a == 0u || b == 0u) ? 0u : l_gf32_mul(a, b);
+    }
+    static CHEETAH_FORCE_INLINE uint32_t sq(uint32_t a) noexcept {
+        return l_gf32_sq(a);
+    }
+    static CHEETAH_FORCE_INLINE uint32_t sbasis(uint32_t s, uint32_t p) noexcept {
+        return kLocalTower.s_basis[s][p];
+    }
+    static CHEETAH_FORCE_INLINE EvTw make(uint32_t w) noexcept {
+        EvTw t{};
+        if (w == 0u) {
+            t.kind = kEvZero;
+            return t;
+        }
+        if (w == 1u) {
+            t.kind = kEvOne;
+            return t;
+        }
+        t.b = make_tw32_bytes(w);
+        switch (classify_tw32(w)) {
+            case Tw32Kind::Subfield8: t.kind = kEvSub8; break;
+            case Tw32Kind::Subfield16: t.kind = kEvSub16; break;
+            case Tw32Kind::ImaginaryV: t.kind = kEvImagV; break;
+            case Tw32Kind::DiagonalV: t.kind = kEvDiagV; break;
+            default: t.kind = kEvGeneral; break;
+        }
+        return t;
+    }
+};
+
+template <uint32_t P>
+struct EvSrc {
+    const uint8_t* p[P];
+    size_t stride;
+};
+
+// x ^= w * y over P planes (exact; value-based subfield collapse via t->kind).
+template <uint32_t P>
+CHEETAH_FORCE_INLINE void ev_mac(__m512i (&x)[P],
+                                 const __m512i (&y)[P],
+                                 const EvTw* t,
+                                 const NibblePair* tbl,
+                                 __m512i mask_0f) noexcept {
+    const uint8_t kind = t->kind;
+    if (kind == kEvZero) return;
+    if (kind == kEvOne) {
+        for (uint32_t i = 0u; i < P; ++i) x[i] = _mm512_xor_si512(x[i], y[i]);
+        return;
+    }
+    if constexpr (P == 1u) {
+        x[0] = gf8_mac_lut_zmm(x[0], y[0], load_lut_streamed_zmm(tbl, t->b.k[0]), mask_0f);
+    } else if constexpr (P == 2u) {
+        if (kind == kEvSub8) {
+            const LutZmm l0 = load_lut_streamed_zmm(tbl, t->b.k[0]);
+            x[0] = gf8_mac_lut_zmm(x[0], y[0], l0, mask_0f);
+            x[1] = gf8_mac_lut_zmm(x[1], y[1], l0, mask_0f);
+        } else {
+            gf16_mac_streamed_zmm(x[0], x[1], y[0], y[1], tbl, t->b.k[0], t->b.k[1], t->b.k[2],
+                                  mask_0f);
+        }
+    } else {
+        switch (kind) {
+            case kEvSub8:
+                gf32_mac_streamed_kind_zmm<Tw32Kind::Subfield8>(x[0], x[1], x[2], x[3], y[0], y[1],
+                                                                y[2], y[3], tbl, &t->b, mask_0f);
+                break;
+            case kEvSub16:
+                gf32_mac_streamed_kind_zmm<Tw32Kind::Subfield16>(x[0], x[1], x[2], x[3], y[0], y[1],
+                                                                 y[2], y[3], tbl, &t->b, mask_0f);
+                break;
+            case kEvImagV:
+                gf32_mac_streamed_kind_zmm<Tw32Kind::ImaginaryV>(x[0], x[1], x[2], x[3], y[0], y[1],
+                                                                 y[2], y[3], tbl, &t->b, mask_0f);
+                break;
+            case kEvDiagV:
+                gf32_mac_streamed_kind_zmm<Tw32Kind::DiagonalV>(x[0], x[1], x[2], x[3], y[0], y[1],
+                                                                y[2], y[3], tbl, &t->b, mask_0f);
+                break;
+            default:
+                gf32_mac_streamed_kind_zmm<Tw32Kind::General>(x[0], x[1], x[2], x[3], y[0], y[1],
+                                                              y[2], y[3], tbl, &t->b, mask_0f);
+                break;
+        }
+    }
+}
+
+template <uint32_t P>
+CHEETAH_FORCE_INLINE void ev_load_row(__m512i (&v)[P],
+                                      const EvSrc<P>& s,
+                                      uint32_t row,
+                                      size_t sb,
+                                      __mmask64 lanes) noexcept {
+    const size_t off = static_cast<size_t>(row) * s.stride + sb;
+    for (uint32_t i = 0u; i < P; ++i) v[i] = _mm512_maskz_loadu_epi8(lanes, s.p[i] + off);
+}
+
+template <uint32_t P>
+CHEETAH_FORCE_INLINE void ev_ld(__m512i (&v)[P], const __m512i* mem) noexcept {
+    for (uint32_t i = 0u; i < P; ++i) v[i] = _mm512_load_si512(mem + i);
+}
+
+template <uint32_t P>
+CHEETAH_FORCE_INLINE void ev_st(__m512i* mem, const __m512i (&v)[P]) noexcept {
+    for (uint32_t i = 0u; i < P; ++i) _mm512_store_si512(mem + i, v[i]);
+}
+
+CHEETAH_FORCE_INLINE __mmask64 ev_strip_mask(size_t len) noexcept {
+    return (len >= kEvStrip) ? ~__mmask64{0u} : tail_mask64(len);
+}
+
+// Radix-4 leaves (C0 ^ w0*C1) ^ w1*(C2 ^ w0*C3) folded into the binary-counter carry stack
+// `stk[slot * P + plane]` (mirrors fold_r4_groups_*). When `out != nullptr`, the group that
+// completes level `complete_dim` is written to `out` instead of the stack.
+template <uint32_t P>
+CHEETAH_NOINLINE void ev_push_groups(__m512i* stk,
+                                     __m512i* out,
+                                     const EvSrc<P>& src,
+                                     uint32_t row_start,
+                                     uint32_t num_groups,
+                                     uint32_t complete_dim,
+                                     const EvTw* tw,
+                                     size_t sb,
+                                     __mmask64 lanes) noexcept {
+    const NibblePair* tbl = kNibbleTbl.entry;
+    const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+    const EvSrc<P> s = src;
+    for (uint32_t g = 0u; g < num_groups; ++g) {
+        const uint32_t r = row_start + (g << 2u);
+        __m512i t0[P];
+        __m512i t1[P];
+        __m512i c[P];
+        ev_load_row<P>(t0, s, r, sb, lanes);
+        ev_load_row<P>(c, s, r + 1u, sb, lanes);
+        ev_mac<P>(t0, c, tw, tbl, mask_0f);
+        ev_load_row<P>(t1, s, r + 2u, sb, lanes);
+        ev_load_row<P>(c, s, r + 3u, sb, lanes);
+        ev_mac<P>(t1, c, tw, tbl, mask_0f);
+        ev_mac<P>(t0, t1, tw + 1, tbl, mask_0f);
+        const uint32_t tz = ctz32_local(g + 1u);
+        for (uint32_t lv = 0u; lv < tz; ++lv) {
+            __m512i x[P];
+            ev_ld<P>(x, stk + static_cast<size_t>(lv) * P);
+            ev_mac<P>(x, t0, tw + 2u + lv, tbl, mask_0f);
+            for (uint32_t i = 0u; i < P; ++i) t0[i] = x[i];
+        }
+        if (out != nullptr && 2u + tz == complete_dim) {
+            ev_st<P>(out, t0);
+        } else {
+            ev_st<P>(stk + static_cast<size_t>(tz) * P, t0);
+        }
+    }
+}
+
+// out = E_dim(C[row_start .. row_start + 2^dim)) (mirrors fold_pow2_strip_*).
+template <uint32_t P>
+CHEETAH_FORCE_INLINE void ev_fold_pow2(__m512i* stk,
+                                       __m512i* out,
+                                       const EvSrc<P>& src,
+                                       uint32_t row_start,
+                                       uint32_t dim,
+                                       const EvTw* tw,
+                                       size_t sb,
+                                       __mmask64 lanes,
+                                       const NibblePair* tbl,
+                                       __m512i mask_0f) noexcept {
+    if (dim >= 2u) {
+        ev_push_groups<P>(stk, out, src, row_start, uint32_t{1u} << (dim - 2u), dim, tw, sb,
+                          lanes);
+        return;
+    }
+    __m512i a[P];
+    ev_load_row<P>(a, src, row_start, sb, lanes);
+    if (dim == 1u) {
+        __m512i b[P];
+        ev_load_row<P>(b, src, row_start + 1u, sb, lanes);
+        ev_mac<P>(a, b, tw, tbl, mask_0f);
+    }
+    ev_st<P>(out, a);
+}
+
+// a = stk[lv - 2] ^ tw[lv] * a for lv in [from, p).
+template <uint32_t P>
+CHEETAH_FORCE_INLINE void ev_climb(const __m512i* stk,
+                                   __m512i* a_mem,
+                                   uint32_t from,
+                                   uint32_t p,
+                                   const EvTw* tw,
+                                   const NibblePair* tbl,
+                                   __m512i mask_0f) noexcept {
+    __m512i a[P];
+    ev_ld<P>(a, a_mem);
+    for (uint32_t lv = from; lv < p; ++lv) {
+        __m512i x[P];
+        ev_ld<P>(x, stk + static_cast<size_t>(lv - 2u) * P);
+        ev_mac<P>(x, a, tw + lv, tbl, mask_0f);
+        for (uint32_t i = 0u; i < P; ++i) a[i] = x[i];
+    }
+    ev_st<P>(a_mem, a);
+}
+
+// Strip driver for eval_point_gf*: full Cand 1b (incl. log_n 0/1 endpoints) or Cand 1d.
+template <uint32_t P>
+CHEETAH_NOINLINE void ev_point_run(uint8_t* const* dst,
+                                   const EvSrc<P>& src,
+                                   uint32_t log_n,
+                                   uint32_t q,
+                                   const EvTw* tw,
+                                   const EvTw* alpha_gamma,
+                                   size_t byte_begin,
+                                   size_t byte_end) noexcept {
+    alignas(64) __m512i work[(kEvStkSlots + kEvTmpSlots) * P];
+    __m512i* wk = work;
+    AVX512_ASM_BARRIER("+r"(wk));
+    __m512i* const stk = wk;
+    __m512i* const t_tot = wk + static_cast<size_t>(kEvStkSlots) * P;
+    __m512i* const t_tail = t_tot + P;
+    __m512i* const t_b = t_tail + P;
+    const NibblePair* tbl = kNibbleTbl.entry;
+    const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+    const bool full = (log_n < 2u) || (q > log_n - 2u);
+    for (size_t sb = byte_begin; sb < byte_end;) {
+        const size_t len = min_sz(kEvStrip, byte_end - sb);
+        const __mmask64 lanes = ev_strip_mask(len);
+        __m512i o[P];
+        if (full) {
+            ev_fold_pow2<P>(stk, t_tot, src, 0u, log_n, tw, sb, lanes, tbl, mask_0f);
+            ev_ld<P>(o, t_tot);
+        } else {
+            const uint32_t p = log_n - 1u;
+            const uint32_t h = uint32_t{1u} << p;
+            const uint32_t qr = uint32_t{1u} << q;
+            if (p == 1u) {
+                // log_n == 2, q == 0: A = C0 ^ w0*C1, A_tail = C1 (row 2 never read).
+                ev_fold_pow2<P>(stk, t_tot, src, 0u, 1u, tw, sb, lanes, tbl, mask_0f);
+                ev_fold_pow2<P>(stk, t_tail, src, 1u, 0u, tw, sb, lanes, tbl, mask_0f);
+            } else if (q >= 2u) {
+                ev_push_groups<P>(stk, nullptr, src, 0u, (h - qr) >> 2u, 0u, tw, sb, lanes);
+                ev_fold_pow2<P>(stk, t_tail, src, h - qr, q, tw, sb, lanes, tbl, mask_0f);
+                __m512i a[P];
+                ev_ld<P>(a, t_tail);
+                ev_st<P>(t_tot, a);
+                ev_climb<P>(stk, t_tot, q, p, tw, tbl, mask_0f);
+            } else {
+                const uint32_t g_pref = (h - 4u) >> 2u;
+                if (g_pref > 0u) {
+                    ev_push_groups<P>(stk, nullptr, src, 0u, g_pref, 0u, tw, sb, lanes);
+                }
+                // Last 4-row group [h-4, h): left = E_1(C[h-4..h-2)).
+                ev_fold_pow2<P>(stk, t_tot, src, h - 4u, 1u, tw, sb, lanes, tbl, mask_0f);
+                __m512i right[P];
+                if (q == 1u) {
+                    ev_fold_pow2<P>(stk, t_tail, src, h - 2u, 1u, tw, sb, lanes, tbl, mask_0f);
+                    ev_ld<P>(right, t_tail);
+                } else {
+                    ev_fold_pow2<P>(stk, t_tail, src, h - 1u, 0u, tw, sb, lanes, tbl, mask_0f);
+                    __m512i tl[P];
+                    ev_ld<P>(tl, t_tail);
+                    ev_load_row<P>(right, src, h - 2u, sb, lanes);
+                    ev_mac<P>(right, tl, tw, tbl, mask_0f);
+                }
+                __m512i left[P];
+                ev_ld<P>(left, t_tot);
+                ev_mac<P>(left, right, tw + 1, tbl, mask_0f);
+                ev_st<P>(t_tot, left);
+                ev_climb<P>(stk, t_tot, 2u, p, tw, tbl, mask_0f);
+            }
+            ev_fold_pow2<P>(stk, t_b, src, 2u * h - qr, q, tw, sb, lanes, tbl, mask_0f);
+            __m512i a[P];
+            __m512i bt[P];
+            __m512i tl[P];
+            ev_ld<P>(a, t_tot);
+            ev_ld<P>(bt, t_b);
+            ev_ld<P>(tl, t_tail);
+            for (uint32_t i = 0u; i < P; ++i) {
+                o[i] = _mm512_setzero_si512();
+                bt[i] = _mm512_xor_si512(bt[i], tl[i]);
+            }
+            ev_mac<P>(o, a, alpha_gamma, tbl, mask_0f);
+            ev_mac<P>(o, bt, alpha_gamma + 1, tbl, mask_0f);
+        }
+        for (uint32_t i = 0u; i < P; ++i) _mm512_mask_storeu_epi8(dst[i] + sb, lanes, o[i]);
+        sb += len;
+    }
+}
+
+template <uint32_t P>
+CHEETAH_NOINLINE void ev_point_field(uint8_t* const* dst,
+                                     const EvSrc<P>& src,
+                                     uint32_t log_n,
+                                     uint32_t x,
+                                     uint32_t q,
+                                     size_t byte_begin,
+                                     size_t byte_end) noexcept {
+    using F = EvField<P>;
+    uint32_t raw[kMaxFftDim32]{};
+    alignas(16) EvTw tw[kMaxFftDim32]{};
+    raw[0] = x;
+    for (uint32_t s = 0u; s + 1u < log_n; ++s) raw[s + 1u] = F::sq(raw[s]) ^ raw[s];
+    const uint32_t ntw = (log_n == 0u) ? 1u : log_n;
+    for (uint32_t s = 0u; s < ntw; ++s) tw[s] = F::make(raw[s]);
+    alignas(16) EvTw ag[2];
+    ag[0] = F::make(0u);
+    ag[1] = F::make(0u);
+    if (log_n >= 2u && q <= log_n - 2u) {
+        const uint32_t p = log_n - 1u;
+        uint32_t gamma = raw[p];
+        for (uint32_t s = q; s < p; ++s) gamma = F::mul(gamma, 1u ^ F::sbasis(s, p) ^ raw[s]);
+        ag[0] = F::make(1u ^ raw[p]);
+        ag[1] = F::make(gamma);
+    }
+    ev_point_run<P>(dst, src, log_n, q, tw, ag, byte_begin, byte_end);
+}
+
+// Band generator for P5 / gated 1d+P5 contraction weights (mirrors the scalar binary-counter
+// products exactly; zero weights are skipped so their rows are never read).
+template <uint32_t P>
+struct EvWeightGen {
+    uint32_t band_base[3]{};
+    uint32_t band_cnt[3]{};
+    uint32_t band_dim[3]{};
+    uint32_t band_scale[3]{};
+    uint32_t num_bands = 0u;
+    uint32_t c = 0u;
+    const uint32_t* w = nullptr;
+    uint32_t bi = 0u;
+    uint32_t j = 0u;
+    uint32_t prod[kMaxFftDim32 + 1u]{};
+
+    void add(uint32_t base, uint32_t cnt, uint32_t dim_w, uint32_t scale) noexcept {
+        if (scale == 0u) return;
+        band_base[num_bands] = base;
+        band_cnt[num_bands] = cnt;
+        band_dim[num_bands] = dim_w;
+        band_scale[num_bands] = scale;
+        ++num_bands;
+    }
+
+    void init_band() noexcept {
+        for (uint32_t k = 0u; k <= band_dim[bi]; ++k) prod[k] = band_scale[bi];
+        j = 0u;
+    }
+
+    void reset() noexcept {
+        bi = 0u;
+        j = 0u;
+        if (num_bands != 0u) init_band();
+    }
+
+    bool done() const noexcept { return bi >= num_bands; }
+
+    uint32_t fill(EvTw* out, uint32_t cap) noexcept {
+        uint32_t n = 0u;
+        while (bi < num_bands && n < cap) {
+            const uint32_t wj = prod[0];
+            if (wj != 0u) {
+                out[n] = EvField<P>::make(wj);
+                out[n].row = (band_base[bi] + j) << c;
+                ++n;
+            }
+            if (j + 1u < band_cnt[bi]) {
+                const uint32_t tz = ctz32_local(j + 1u);
+                const uint32_t nv = EvField<P>::mul(prod[tz + 1u], w[c + tz]);
+                for (uint32_t k = 0u; k <= tz; ++k) prod[k] = nv;
+                ++j;
+            } else {
+                ++bi;
+                if (bi < num_bands) init_band();
+            }
+        }
+        return n;
+    }
+};
+
+// acc[l] (^)= sum_e W_e * src[row_e + l] for l in [0, m_rows), acc held in registers per row.
+template <uint32_t P>
+CHEETAH_NOINLINE void ev_apply_chunk(uint8_t* acc_b,
+                                     const EvSrc<P>& src,
+                                     const EvTw* ents,
+                                     uint32_t n_ent,
+                                     uint32_t m_rows,
+                                     bool first,
+                                     size_t sb,
+                                     __mmask64 lanes) noexcept {
+    const NibblePair* tbl = kNibbleTbl.entry;
+    const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+    const EvSrc<P> s = src;
+    for (uint32_t l = 0u; l < m_rows; ++l) {
+        __m512i x[P];
+        if (first) {
+            for (uint32_t i = 0u; i < P; ++i) x[i] = _mm512_setzero_si512();
+        } else {
+            for (uint32_t i = 0u; i < P; ++i) {
+                x[i] = _mm512_load_si512(acc_b + (static_cast<size_t>(l) * P + i) * kEvStrip);
+            }
+        }
+        for (uint32_t e = 0u; e < n_ent; ++e) {
+            const EvTw* t = ents + e;
+            __m512i v[P];
+            ev_load_row<P>(v, s, t->row + l, sb, lanes);
+            ev_mac<P>(x, v, t, tbl, mask_0f);
+        }
+        for (uint32_t i = 0u; i < P; ++i) {
+            _mm512_store_si512(acc_b + (static_cast<size_t>(l) * P + i) * kEvStrip, x[i]);
+        }
+    }
+}
+
+// In-place size-2^log_m FFT at field shift `z` on P planes (this TU's own kernels).
+template <uint32_t P>
+CHEETAH_FORCE_INLINE void ev_fft_planes(uint8_t* const* p,
+                                        size_t row_stride,
+                                        uint32_t log_m,
+                                        uint32_t z,
+                                        size_t byte_begin,
+                                        size_t byte_end) noexcept {
+    if constexpr (P == 1u) {
+        avx512_fft_gf8(p[0], row_stride, log_m, static_cast<uint8_t>(z), byte_begin, byte_end);
+    } else if constexpr (P == 2u) {
+        avx512_fft_gf16(PlaneSlab{{p[0], p[1], nullptr, nullptr}, row_stride}, log_m,
+                        static_cast<uint16_t>(z), byte_begin, byte_end);
+    } else {
+        avx512_fft_gf32(PlaneSlab{{p[0], p[1], p[2], p[3]}, row_stride}, log_m, z, byte_begin,
+                        byte_end);
+    }
+}
+
+template <uint32_t P>
+CHEETAH_NOINLINE void ev_subcoset_run(uint8_t* const* dstp,
+                                      size_t dst_stride,
+                                      const EvSrc<P>& src,
+                                      uint32_t log_n,
+                                      uint32_t c,
+                                      uint32_t z,
+                                      uint32_t q,
+                                      size_t byte_begin,
+                                      size_t byte_end) noexcept {
+    using F = EvField<P>;
+    const uint32_t m_rows = uint32_t{1u} << c;
+    if (log_n == c) {
+        const size_t nbytes = byte_end - byte_begin;
+        for (uint32_t l = 0u; l < m_rows; ++l) {
+            const size_t doff = static_cast<size_t>(l) * dst_stride + byte_begin;
+            const size_t soff = static_cast<size_t>(l) * src.stride + byte_begin;
+            for (uint32_t i = 0u; i < P; ++i) std::memcpy(dstp[i] + doff, src.p[i] + soff, nbytes);
+        }
+        ev_fft_planes<P>(dstp, dst_stride, c, z, byte_begin, byte_end);
+        return;
+    }
+    uint32_t w_all[kMaxFftDim32]{};
+    w_all[0] = z;
+    for (uint32_t s = 0u; s + 1u < log_n; ++s) w_all[s + 1u] = F::sq(w_all[s]) ^ w_all[s];
+    EvWeightGen<P> gen;
+    gen.c = c;
+    gen.w = w_all;
+    const bool use_shortened = (log_n >= 2u) && (q <= log_n - 2u) && (c <= q);
+    if (!use_shortened) {
+        const uint32_t d_hi = log_n - c;
+        gen.add(0u, uint32_t{1u} << d_hi, d_hi, 1u);
+    } else {
+        const uint32_t p = log_n - 1u;
+        const uint32_t d_hi_p = p - c;
+        const uint32_t q_hi = q - c;
+        const uint32_t h_grp = uint32_t{1u} << d_hi_p;
+        const uint32_t q_grp = uint32_t{1u} << q_hi;
+        const uint32_t alpha = 1u ^ w_all[p];
+        uint32_t gamma = w_all[p];
+        uint32_t w_hi_tail = 1u;
+        for (uint32_t s = q; s < p; ++s) {
+            gamma = F::mul(gamma, 1u ^ F::sbasis(s, p) ^ w_all[s]);
+            w_hi_tail = F::mul(w_hi_tail, w_all[s]);
+        }
+        const uint32_t beta_a = F::mul(alpha, w_hi_tail) ^ gamma;
+        gen.add(0u, h_grp - q_grp, d_hi_p, alpha);
+        gen.add(h_grp - q_grp, q_grp, q_hi, beta_a);
+        gen.add(2u * h_grp - q_grp, q_grp, q_hi, gamma);
+    }
+    alignas(64) EvTw ents[kEvChunk];
+    // Flat byte accumulator (row l, plane i at (l * P + i) * 64): one object, byte-addressed.
+    alignas(64) uint8_t accbuf[16u * P * kEvStrip];
+    uint8_t* acc_b = accbuf;
+    AVX512_ASM_BARRIER("+r"(acc_b));
+    uint8_t* accp[P];
+    for (uint32_t i = 0u; i < P; ++i) accp[i] = acc_b + static_cast<size_t>(i) * kEvStrip;
+    constexpr size_t kAccStride = kEvStrip * P;
+    gen.reset();
+    const uint32_t n0 = gen.fill(ents, kEvChunk);
+    const bool cached = gen.done();
+    for (size_t sb = byte_begin; sb < byte_end;) {
+        const size_t len = min_sz(kEvStrip, byte_end - sb);
+        const __mmask64 lanes = ev_strip_mask(len);
+        if (cached) {
+            ev_apply_chunk<P>(acc_b, src, ents, n0, m_rows, true, sb, lanes);
+        } else {
+            gen.reset();
+            bool first = true;
+            do {
+                const uint32_t n = gen.fill(ents, kEvChunk);
+                ev_apply_chunk<P>(acc_b, src, ents, n, m_rows, first, sb, lanes);
+                first = false;
+            } while (!gen.done());
+        }
+        ev_fft_planes<P>(accp, kAccStride, c, z, 0u, len);
+        for (uint32_t l = 0u; l < m_rows; ++l) {
+            const size_t doff = static_cast<size_t>(l) * dst_stride + sb;
+            for (uint32_t i = 0u; i < P; ++i) {
+                _mm512_mask_storeu_epi8(dstp[i] + doff, lanes,
+                                        _mm512_load_si512(acc_b + (static_cast<size_t>(l) * P + i) * kEvStrip));
+            }
+        }
+        sb += len;
+    }
+}
+
+CHEETAH_FORCE_INLINE bool ev_slab2_valid(const PlaneSlab& s) noexcept {
+    return s.p[0] != nullptr && s.p[1] != nullptr;
+}
+
+CHEETAH_FORCE_INLINE bool ev_slab2_valid(const ConstPlaneSlab& s) noexcept {
+    return s.p[0] != nullptr && s.p[1] != nullptr;
+}
+
+CHEETAH_FORCE_INLINE bool ev_slab4_valid(const PlaneSlab& s) noexcept {
+    return s.p[0] != nullptr && s.p[1] != nullptr && s.p[2] != nullptr && s.p[3] != nullptr;
+}
+
+CHEETAH_FORCE_INLINE bool ev_slab4_valid(const ConstPlaneSlab& s) noexcept {
+    return s.p[0] != nullptr && s.p[1] != nullptr && s.p[2] != nullptr && s.p[3] != nullptr;
+}
+
+void avx512_eval_point_gf8(uint8_t* dst,
+                           const uint8_t* src,
+                           size_t src_stride,
+                           uint32_t log_n,
+                           uint8_t eval_point,
+                           uint32_t shortened_log_q,
+                           size_t byte_begin,
+                           size_t byte_end) noexcept {
+    if (byte_begin >= byte_end || log_n > 8u || dst == nullptr || src == nullptr) return;
+    const EvSrc<1u> s{{src}, src_stride};
+    uint8_t* const d[1] = {dst};
+    ev_point_field<1u>(d, s, log_n, eval_point, shortened_log_q, byte_begin, byte_end);
+}
+
+void avx512_eval_point_gf16(uint8_t* d0,
+                            uint8_t* d1,
+                            ConstPlaneSlab src,
+                            uint32_t log_n,
+                            uint16_t eval_point,
+                            uint32_t shortened_log_q,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept {
+    if (byte_begin >= byte_end || log_n > 16u || d0 == nullptr || d1 == nullptr ||
+        !ev_slab2_valid(src)) {
+        return;
+    }
+    const EvSrc<2u> s{{src.p[0], src.p[1]}, src.row_stride};
+    uint8_t* const d[2] = {d0, d1};
+    ev_point_field<2u>(d, s, log_n, eval_point, shortened_log_q, byte_begin, byte_end);
+}
+
+void avx512_eval_point_gf32(uint8_t* const dst[4],
+                            ConstPlaneSlab src,
+                            uint32_t log_n,
+                            uint32_t eval_point,
+                            uint32_t shortened_log_q,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept {
+    if (byte_begin >= byte_end || log_n > kMaxFftDim32 || dst == nullptr || dst[0] == nullptr ||
+        dst[1] == nullptr || dst[2] == nullptr || dst[3] == nullptr || !ev_slab4_valid(src)) {
+        return;
+    }
+    const EvSrc<4u> s{{src.p[0], src.p[1], src.p[2], src.p[3]}, src.row_stride};
+    uint8_t* const d[4] = {dst[0], dst[1], dst[2], dst[3]};
+    ev_point_field<4u>(d, s, log_n, eval_point, shortened_log_q, byte_begin, byte_end);
+}
+
+void avx512_eval_subcoset_small_gf8(uint8_t* dst,
+                                    size_t dst_stride,
+                                    const uint8_t* src,
+                                    size_t src_stride,
+                                    uint32_t log_n,
+                                    uint32_t sub_log_n,
+                                    uint32_t sub_offset,
+                                    uint8_t shift,
+                                    uint32_t shortened_log_q,
+                                    size_t byte_begin,
+                                    size_t byte_end) noexcept {
+    if (byte_begin >= byte_end || log_n > 8u || sub_log_n > kEvalSmallSubcosetMaxLog ||
+        sub_log_n > log_n || dst == nullptr || src == nullptr) {
+        return;
+    }
+    const uint32_t n = uint32_t{1u} << log_n;
+    const uint32_t m_rows = uint32_t{1u} << sub_log_n;
+    if (sub_offset >= n || (sub_offset & (m_rows - 1u)) != 0u) return;
+    const uint8_t z = static_cast<uint8_t>(shift ^ kLocalGf8.omega8[sub_offset & 0xFFu]);
+    if (sub_log_n == 0u) {
+        avx512_eval_point_gf8(dst, src, src_stride, log_n, z, shortened_log_q, byte_begin,
+                              byte_end);
+        return;
+    }
+    const EvSrc<1u> s{{src}, src_stride};
+    uint8_t* const d[1] = {dst};
+    ev_subcoset_run<1u>(d, dst_stride, s, log_n, sub_log_n, z, shortened_log_q, byte_begin,
+                        byte_end);
+}
+
+void avx512_eval_subcoset_small_gf16(PlaneSlab dst,
+                                     ConstPlaneSlab src,
+                                     uint32_t log_n,
+                                     uint32_t sub_log_n,
+                                     uint32_t sub_offset,
+                                     uint16_t shift,
+                                     uint32_t shortened_log_q,
+                                     size_t byte_begin,
+                                     size_t byte_end) noexcept {
+    if (byte_begin >= byte_end || log_n > 16u || sub_log_n > kEvalSmallSubcosetMaxLog ||
+        sub_log_n > log_n || !ev_slab2_valid(dst) || !ev_slab2_valid(src)) {
+        return;
+    }
+    const uint32_t n = uint32_t{1u} << log_n;
+    const uint32_t m_rows = uint32_t{1u} << sub_log_n;
+    if (sub_offset >= n || (sub_offset & (m_rows - 1u)) != 0u) return;
+    const uint16_t z =
+        static_cast<uint16_t>(shift ^ local_omega16(static_cast<uint16_t>(sub_offset)));
+    if (sub_log_n == 0u) {
+        avx512_eval_point_gf16(dst.p[0], dst.p[1], src, log_n, z, shortened_log_q, byte_begin,
+                               byte_end);
+        return;
+    }
+    const EvSrc<2u> s{{src.p[0], src.p[1]}, src.row_stride};
+    uint8_t* const d[2] = {dst.p[0], dst.p[1]};
+    ev_subcoset_run<2u>(d, dst.row_stride, s, log_n, sub_log_n, z, shortened_log_q, byte_begin,
+                        byte_end);
+}
+
+void avx512_eval_subcoset_small_gf32(PlaneSlab dst,
+                                     ConstPlaneSlab src,
+                                     uint32_t log_n,
+                                     uint32_t sub_log_n,
+                                     uint32_t sub_offset,
+                                     uint32_t shift,
+                                     uint32_t shortened_log_q,
+                                     size_t byte_begin,
+                                     size_t byte_end) noexcept {
+    if (byte_begin >= byte_end || log_n > kMaxFftDim32 || sub_log_n > kEvalSmallSubcosetMaxLog ||
+        sub_log_n > log_n || !ev_slab4_valid(dst) || !ev_slab4_valid(src)) {
+        return;
+    }
+    const uint32_t n = uint32_t{1u} << log_n;
+    const uint32_t m_rows = uint32_t{1u} << sub_log_n;
+    if (sub_offset >= n || (sub_offset & (m_rows - 1u)) != 0u) return;
+    const uint32_t z = shift ^ local_omega32(sub_offset);
+    if (sub_log_n == 0u) {
+        uint8_t* const drow[4] = {dst.p[0], dst.p[1], dst.p[2], dst.p[3]};
+        avx512_eval_point_gf32(drow, src, log_n, z, shortened_log_q, byte_begin, byte_end);
+        return;
+    }
+    const EvSrc<4u> s{{src.p[0], src.p[1], src.p[2], src.p[3]}, src.row_stride};
+    uint8_t* const d[4] = {dst.p[0], dst.p[1], dst.p[2], dst.p[3]};
+    ev_subcoset_run<4u>(d, dst.row_stride, s, log_n, sub_log_n, z, shortened_log_q, byte_begin,
+                        byte_end);
+}
+
+// ============================================================================
+// 11. Track W-2: Row-Wise GF(2^32) Scale / Mul-Add / Fused 4-Way MAC (+ Dual-Slice)
+//   - scale/mul_add: per-row calls into the alias-safe avx512_{scale,mul_add}_gf32 (every
+//     required source plane is read before any overlapping destination write, so dst == src is exact).
+//   - mac4/mac4_dual: fused per-64B load-then-store (exact s0 == dst), masked tails (0 writes
+//     outside the range); general mac4 skips zero-coeff inputs, while the contiguous dual-16
+//     specialization skips a source row when both of its left/right coefficients are zero.
+// ============================================================================
+
+void avx512_scale_rows_gf32(PlaneSlab dst,
+                            ConstPlaneSlab src,
+                            uint32_t num_rows,
+                            const uint32_t* coeffs,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept {
+    if (num_rows == 0u || byte_begin >= byte_end || coeffs == nullptr || !ev_slab4_valid(dst) ||
+        !ev_slab4_valid(src)) {
+        return;
+    }
+    const size_t nbytes = byte_end - byte_begin;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const size_t doff = static_cast<size_t>(r) * dst.row_stride + byte_begin;
+        const size_t soff = static_cast<size_t>(r) * src.row_stride + byte_begin;
+        uint8_t* const dp[4] = {dst.p[0] + doff, dst.p[1] + doff, dst.p[2] + doff,
+                                dst.p[3] + doff};
+        const uint8_t* const sp[4] = {src.p[0] + soff, src.p[1] + soff, src.p[2] + soff,
+                                      src.p[3] + soff};
+        avx512_scale_gf32(dp, sp, coeffs[r], nbytes);
+    }
+}
+
+void avx512_mul_add_rows_gf32(PlaneSlab dst,
+                              ConstPlaneSlab src,
+                              uint32_t num_rows,
+                              const uint32_t* coeffs,
+                              size_t byte_begin,
+                              size_t byte_end) noexcept {
+    if (num_rows == 0u || byte_begin >= byte_end || coeffs == nullptr || !ev_slab4_valid(dst) ||
+        !ev_slab4_valid(src)) {
+        return;
+    }
+    const size_t nbytes = byte_end - byte_begin;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const size_t doff = static_cast<size_t>(r) * dst.row_stride + byte_begin;
+        const size_t soff = static_cast<size_t>(r) * src.row_stride + byte_begin;
+        uint8_t* const dp[4] = {dst.p[0] + doff, dst.p[1] + doff, dst.p[2] + doff,
+                                dst.p[3] + doff};
+        const uint8_t* const sp[4] = {src.p[0] + soff, src.p[1] + soff, src.p[2] + soff,
+                                      src.p[3] + soff};
+        avx512_mul_add_gf32(dp, sp, coeffs[r], nbytes);
+    }
+}
+
+// Dual-strip GF(2^16) MAC sharing each streamed LUT across two 64 B strips (xa, xb): -50% LUT loads.
+CHEETAH_FORCE_INLINE void gf16_mac_streamed_dual_zmm(__m512i& xa0,
+                                                     __m512i& xa1,
+                                                     __m512i ya0,
+                                                     __m512i ya1,
+                                                     __m512i& xb0,
+                                                     __m512i& xb1,
+                                                     __m512i yb0,
+                                                     __m512i yb1,
+                                                     const NibblePair* tbl,
+                                                     uint8_t k0,
+                                                     uint8_t k1,
+                                                     uint8_t k2,
+                                                     __m512i mask_0f) noexcept {
+    const LutZmm l0 = load_lut_streamed_zmm(tbl, k0);
+    const __m512i pa = gf8_mul_lut_zmm(ya0, l0, mask_0f);
+    const __m512i pb = gf8_mul_lut_zmm(yb0, l0, mask_0f);
+    const LutZmm l1 = load_lut_streamed_zmm(tbl, k1);
+    xa0 = zmm_xor3(xa0, pa, gf8_mul_lut_zmm(ya1, l1, mask_0f));
+    xb0 = zmm_xor3(xb0, pb, gf8_mul_lut_zmm(yb1, l1, mask_0f));
+    const LutZmm l2 = load_lut_streamed_zmm(tbl, k2);
+    xa1 = zmm_xor3(xa1, pa, gf8_mul_lut_zmm(_mm512_xor_si512(ya0, ya1), l2, mask_0f));
+    xb1 = zmm_xor3(xb1, pb, gf8_mul_lut_zmm(_mm512_xor_si512(yb0, yb1), l2, mask_0f));
+}
+
+// Dual-strip GF(2^32) MAC sharing one EvTw across two 64 B strips (xa, xb): -50% LUT broadcasts.
+CHEETAH_FORCE_INLINE void ev_mac_dual_gf32(__m512i (&xa)[4],
+                                           const __m512i (&ya)[4],
+                                           __m512i (&xb)[4],
+                                           const __m512i (&yb)[4],
+                                           const EvTw* t,
+                                           const NibblePair* tbl,
+                                           __m512i mask_0f) noexcept {
+    switch (t->kind) {
+        case kEvZero:
+            return;
+        case kEvOne:
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                xa[q] = _mm512_xor_si512(xa[q], ya[q]);
+                xb[q] = _mm512_xor_si512(xb[q], yb[q]);
+            }
+            return;
+        case kEvSub8: {
+            const LutZmm l0 = load_lut_streamed_zmm(tbl, t->b.k[0]);
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                xa[q] = gf8_mac_lut_zmm(xa[q], ya[q], l0, mask_0f);
+                xb[q] = gf8_mac_lut_zmm(xb[q], yb[q], l0, mask_0f);
+            }
+            return;
+        }
+        case kEvSub16: {
+            const uint8_t* tk = t->b.k;
+            AVX512_ASM_BARRIER("+r"(tk));
+            gf16_mac_streamed_dual_zmm(xa[0], xa[1], ya[0], ya[1], xb[0], xb[1], yb[0], yb[1], tbl,
+                                       tk[0], tk[1], tk[2], mask_0f);
+            AVX512_ASM_BARRIER("+r"(tk));
+            gf16_mac_streamed_dual_zmm(xa[2], xa[3], ya[2], ya[3], xb[2], xb[3], yb[2], yb[3], tbl,
+                                       tk[0], tk[1], tk[2], mask_0f);
+            return;
+        }
+        case kEvImagV: {
+            const uint8_t* tk = t->b.k;
+            AVX512_ASM_BARRIER("+r"(tk));
+            gf16_mac_streamed_dual_zmm(xa[0], xa[1], ya[2], ya[3], xb[0], xb[1], yb[2], yb[3], tbl,
+                                       tk[3], tk[4], tk[5], mask_0f);
+            AVX512_ASM_BARRIER("+r"(tk));
+            gf16_mac_streamed_dual_zmm(xa[2], xa[3], _mm512_xor_si512(ya[0], ya[2]),
+                                       _mm512_xor_si512(ya[1], ya[3]), xb[2], xb[3],
+                                       _mm512_xor_si512(yb[0], yb[2]),
+                                       _mm512_xor_si512(yb[1], yb[3]), tbl, tk[6], tk[7], tk[8],
+                                       mask_0f);
+            return;
+        }
+        case kEvDiagV: {
+            const uint8_t* tk = t->b.k;
+            AVX512_ASM_BARRIER("+r"(tk));
+            {
+                const LutZmm l0 = load_lut_streamed_zmm(tbl, tk[0]);
+                const __m512i pa = gf8_mul_lut_zmm(ya[0], l0, mask_0f);
+                const __m512i pb = gf8_mul_lut_zmm(yb[0], l0, mask_0f);
+                const LutZmm l1 = load_lut_streamed_zmm(tbl, tk[1]);
+                const __m512i ta0 = gf8_mac_lut_zmm(pa, ya[1], l1, mask_0f);
+                const __m512i tb0 = gf8_mac_lut_zmm(pb, yb[1], l1, mask_0f);
+                xa[0] = _mm512_xor_si512(xa[0], ta0);
+                xa[2] = _mm512_xor_si512(xa[2], ta0);
+                xb[0] = _mm512_xor_si512(xb[0], tb0);
+                xb[2] = _mm512_xor_si512(xb[2], tb0);
+                const LutZmm l2 = load_lut_streamed_zmm(tbl, tk[2]);
+                const __m512i ta1 = gf8_mac_lut_zmm(pa, _mm512_xor_si512(ya[0], ya[1]), l2, mask_0f);
+                const __m512i tb1 = gf8_mac_lut_zmm(pb, _mm512_xor_si512(yb[0], yb[1]), l2, mask_0f);
+                xa[1] = _mm512_xor_si512(xa[1], ta1);
+                xa[3] = _mm512_xor_si512(xa[3], ta1);
+                xb[1] = _mm512_xor_si512(xb[1], tb1);
+                xb[3] = _mm512_xor_si512(xb[3], tb1);
+            }
+            AVX512_ASM_BARRIER("+r"(tk));
+            gf16_mac_streamed_dual_zmm(xa[0], xa[1], ya[2], ya[3], xb[0], xb[1], yb[2], yb[3], tbl,
+                                       tk[3], tk[4], tk[5], mask_0f);
+            return;
+        }
+        default: {
+            const uint8_t* tk = t->b.k;
+            AVX512_ASM_BARRIER("+r"(tk));
+            {
+                const LutZmm l0 = load_lut_streamed_zmm(tbl, tk[0]);
+                const __m512i pa = gf8_mul_lut_zmm(ya[0], l0, mask_0f);
+                const __m512i pb = gf8_mul_lut_zmm(yb[0], l0, mask_0f);
+                const LutZmm l1 = load_lut_streamed_zmm(tbl, tk[1]);
+                const __m512i ta0 = gf8_mac_lut_zmm(pa, ya[1], l1, mask_0f);
+                const __m512i tb0 = gf8_mac_lut_zmm(pb, yb[1], l1, mask_0f);
+                xa[0] = _mm512_xor_si512(xa[0], ta0);
+                xa[2] = _mm512_xor_si512(xa[2], ta0);
+                xb[0] = _mm512_xor_si512(xb[0], tb0);
+                xb[2] = _mm512_xor_si512(xb[2], tb0);
+                const LutZmm l2 = load_lut_streamed_zmm(tbl, tk[2]);
+                const __m512i ta1 = gf8_mac_lut_zmm(pa, _mm512_xor_si512(ya[0], ya[1]), l2, mask_0f);
+                const __m512i tb1 = gf8_mac_lut_zmm(pb, _mm512_xor_si512(yb[0], yb[1]), l2, mask_0f);
+                xa[1] = _mm512_xor_si512(xa[1], ta1);
+                xa[3] = _mm512_xor_si512(xa[3], ta1);
+                xb[1] = _mm512_xor_si512(xb[1], tb1);
+                xb[3] = _mm512_xor_si512(xb[3], tb1);
+            }
+            AVX512_ASM_BARRIER("+r"(tk));
+            gf16_mac_streamed_dual_zmm(xa[0], xa[1], ya[2], ya[3], xb[0], xb[1], yb[2], yb[3], tbl,
+                                       tk[3], tk[4], tk[5], mask_0f);
+            AVX512_ASM_BARRIER("+r"(tk));
+            gf16_mac_streamed_dual_zmm(xa[2], xa[3], _mm512_xor_si512(ya[0], ya[2]),
+                                       _mm512_xor_si512(ya[1], ya[3]), xb[2], xb[3],
+                                       _mm512_xor_si512(yb[0], yb[2]),
+                                       _mm512_xor_si512(yb[1], yb[3]), tbl, tk[6], tk[7], tk[8],
+                                       mask_0f);
+            return;
+        }
+    }
+}
+
+// d[0..3][0..nbytes) = XOR_k w_k * in[k][0..3][0..nbytes).
+// Pairs adjacent 64 B strips (128 B/iter, plus paired 64 B + masked tail for 65..127 B) to halve
+// LUT broadcasts (-50%); loads all live inputs for each chunk before storing (exact in_k == d safe).
+CHEETAH_NOINLINE void ev_mac4_slice_gf32(uint8_t* const* d,
+                                         const uint8_t* const* in,
+                                         const EvTw* tw,
+                                         size_t nbytes) noexcept {
+    const NibblePair* tbl = kNibbleTbl.entry;
+    const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+    uint8_t* const d0 = d[0];
+    uint8_t* const d1 = d[1];
+    uint8_t* const d2 = d[2];
+    uint8_t* const d3 = d[3];
+    size_t i = 0u;
+    for (; nbytes - i >= 128u; i += 128u) {
+        const __m512i z = _mm512_setzero_si512();
+        __m512i xa[4] = {z, z, z, z};
+        __m512i xb[4] = {z, z, z, z};
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const EvTw* t = tw + k;
+            if (t->kind == kEvZero) continue;
+            const uint8_t* const* pk = in + 4u * k;
+            __m512i ya[4], yb[4];
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                ya[j] = _mm512_loadu_si512(pk[j] + i);
+                yb[j] = _mm512_loadu_si512(pk[j] + i + 64u);
+            }
+            ev_mac_dual_gf32(xa, ya, xb, yb, t, tbl, mask_0f);
+        }
+        _mm512_storeu_si512(d0 + i, xa[0]);
+        _mm512_storeu_si512(d1 + i, xa[1]);
+        _mm512_storeu_si512(d2 + i, xa[2]);
+        _mm512_storeu_si512(d3 + i, xa[3]);
+        _mm512_storeu_si512(d0 + i + 64u, xb[0]);
+        _mm512_storeu_si512(d1 + i + 64u, xb[1]);
+        _mm512_storeu_si512(d2 + i + 64u, xb[2]);
+        _mm512_storeu_si512(d3 + i + 64u, xb[3]);
+    }
+    const size_t rem = nbytes - i;
+    if (rem > 64u) {
+        const __mmask64 lanes = tail_mask64(rem - 64u);
+        const __m512i z = _mm512_setzero_si512();
+        __m512i xa[4] = {z, z, z, z};
+        __m512i xb[4] = {z, z, z, z};
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const EvTw* t = tw + k;
+            if (t->kind == kEvZero) continue;
+            const uint8_t* const* pk = in + 4u * k;
+            __m512i ya[4], yb[4];
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                ya[j] = _mm512_loadu_si512(pk[j] + i);
+                yb[j] = _mm512_maskz_loadu_epi8(lanes, pk[j] + i + 64u);
+            }
+            ev_mac_dual_gf32(xa, ya, xb, yb, t, tbl, mask_0f);
+        }
+        _mm512_storeu_si512(d0 + i, xa[0]);
+        _mm512_storeu_si512(d1 + i, xa[1]);
+        _mm512_storeu_si512(d2 + i, xa[2]);
+        _mm512_storeu_si512(d3 + i, xa[3]);
+        _mm512_mask_storeu_epi8(d0 + i + 64u, lanes, xb[0]);
+        _mm512_mask_storeu_epi8(d1 + i + 64u, lanes, xb[1]);
+        _mm512_mask_storeu_epi8(d2 + i + 64u, lanes, xb[2]);
+        _mm512_mask_storeu_epi8(d3 + i + 64u, lanes, xb[3]);
+    } else if (rem > 0u) {
+        const __mmask64 lanes = (rem == 64u) ? ~__mmask64{0u} : tail_mask64(rem);
+        const __m512i z = _mm512_setzero_si512();
+        __m512i acc[4] = {z, z, z, z};
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const EvTw* t = tw + k;
+            if (t->kind == kEvZero) continue;
+            const uint8_t* const* pk = in + 4u * k;
+            __m512i v[4];
+            for (uint32_t j = 0u; j < 4u; ++j) v[j] = _mm512_maskz_loadu_epi8(lanes, pk[j] + i);
+            ev_mac<4u>(acc, v, t, tbl, mask_0f);
+        }
+        _mm512_mask_storeu_epi8(d0 + i, lanes, acc[0]);
+        _mm512_mask_storeu_epi8(d1 + i, lanes, acc[1]);
+        _mm512_mask_storeu_epi8(d2 + i, lanes, acc[2]);
+        _mm512_mask_storeu_epi8(d3 + i, lanes, acc[3]);
+    }
+}
+
+// Pure AVX-512 (zero GFNI) contiguous dual-16B (w == 16, r_off == 16) packed MAC4 specialization:
+// 2 rows x {L, R} packed into 4 independent 128-bit vpshufb lanes of a 512-bit ZMM (4x throughput
+// over masked single-strip, 0 ZMM spills), with 1-row 2-lane packed YMM tail.
+CHEETAH_FORCE_INLINE LutZmm load_lut_lane4_zmm(const NibblePair* tbl,
+                                               uint8_t c0,
+                                               uint8_t c1,
+                                               uint8_t c2,
+                                               uint8_t c3) noexcept {
+    const NibblePair* e0 = &tbl[c0];
+    const NibblePair* e1 = &tbl[c1];
+    const NibblePair* e2 = &tbl[c2];
+    const NibblePair* e3 = &tbl[c3];
+    AVX512_ASM_BARRIER("+r"(e0), "+r"(e1), "+r"(e2), "+r"(e3));
+    const __m256i lo01 = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(e0->lo))),
+        _mm_load_si128(reinterpret_cast<const __m128i*>(e1->lo)), 1);
+    const __m256i lo23 = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(e2->lo))),
+        _mm_load_si128(reinterpret_cast<const __m128i*>(e3->lo)), 1);
+    const __m256i hi01 = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(e0->hi))),
+        _mm_load_si128(reinterpret_cast<const __m128i*>(e1->hi)), 1);
+    const __m256i hi23 = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(e2->hi))),
+        _mm_load_si128(reinterpret_cast<const __m128i*>(e3->hi)), 1);
+    return LutZmm{
+        _mm512_inserti64x4(_mm512_castsi256_si512(lo01), lo23, 1),
+        _mm512_inserti64x4(_mm512_castsi256_si512(hi01), hi23, 1),
+    };
+}
+
+CHEETAH_FORCE_INLINE __m256i gf8_mul_lane2_ymm(__m256i x,
+                                               const NibblePair* tbl,
+                                               uint8_t c0,
+                                               uint8_t c1,
+                                               __m256i mask_0f) noexcept {
+    const NibblePair* e0 = &tbl[c0];
+    const NibblePair* e1 = &tbl[c1];
+    AVX512_ASM_BARRIER("+r"(e0), "+r"(e1));
+    const __m256i tlo = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(e0->lo))),
+        _mm_load_si128(reinterpret_cast<const __m128i*>(e1->lo)), 1);
+    const __m256i thi = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(e0->hi))),
+        _mm_load_si128(reinterpret_cast<const __m128i*>(e1->hi)), 1);
+    const __m256i lo = _mm256_and_si256(x, mask_0f);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
+    return _mm256_xor_si256(_mm256_shuffle_epi8(tlo, lo), _mm256_shuffle_epi8(thi, hi));
+}
+
+CHEETAH_FORCE_INLINE __m256i ymm_xor3(__m256i a, __m256i b, __m256i c) noexcept {
+    return _mm256_ternarylogic_epi64(a, b, c, 0x96);
+}
+
+CHEETAH_NOINLINE void avx512_mac4_dual16_rows_gf32(PlaneSlab dst,
+                                                   ConstPlaneSlab s0,
+                                                   ConstPlaneSlab s1,
+                                                   ConstPlaneSlab s2,
+                                                   ConstPlaneSlab s3,
+                                                   uint32_t num_rows,
+                                                   const uint32_t* cL0,
+                                                   const uint32_t* cL1,
+                                                   const uint32_t* cL2,
+                                                   const uint32_t* cL3,
+                                                   const uint32_t* cR0,
+                                                   const uint32_t* cR1,
+                                                   const uint32_t* cR2,
+                                                   const uint32_t* cR3) noexcept {
+    const NibblePair* tbl = kNibbleTbl.entry;
+    const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+    const ConstPlaneSlab* const srcs[4] = {&s0, &s1, &s2, &s3};
+    const uint32_t* const cl[4] = {cL0, cL1, cL2, cL3};
+    const uint32_t* const cr[4] = {cR0, cR1, cR2, cR3};
+    uint32_t r = 0u;
+    if (dst.row_stride >= 32u) {
+        for (; num_rows - r >= 2u; r += 2u) {
+            const __m512i z = _mm512_setzero_si512();
+            __m512i x0 = z, x1 = z, x2 = z, x3 = z;
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const uint32_t a0 = cl[s][r];
+                const uint32_t a1 = cr[s][r];
+                const uint32_t a2 = cl[s][r + 1u];
+                const uint32_t a3 = cr[s][r + 1u];
+                const uint32_t any = a0 | a1 | a2 | a3;
+                if (any == 0u) continue;
+                const size_t os0 = static_cast<size_t>(r) * srcs[s]->row_stride;
+                const size_t os1 = os0 + srcs[s]->row_stride;
+                const bool live0 = ((a0 | a1) != 0u);
+                const bool live1 = ((a2 | a3) != 0u);
+                auto load2r = [&](uint32_t q) noexcept -> __m512i {
+                    const uint8_t* pq = srcs[s]->p[q];
+                    const __m256i lo =
+                        live0 ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pq + os0))
+                              : _mm256_setzero_si256();
+                    const __m256i hi =
+                        live1 ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pq + os1))
+                              : _mm256_setzero_si256();
+                    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                };
+                const __m512i y0 = load2r(0u);
+                const __m512i y1 = load2r(1u);
+                const __m512i y2 = load2r(2u);
+                const __m512i y3 = load2r(3u);
+                if ((any >> 8u) == 0u) {
+                    const LutZmm l0 = load_lut_lane4_zmm(tbl, static_cast<uint8_t>(a0),
+                                                         static_cast<uint8_t>(a1),
+                                                         static_cast<uint8_t>(a2),
+                                                         static_cast<uint8_t>(a3));
+                    x0 = gf8_mac_lut_zmm(x0, y0, l0, mask_0f);
+                    x1 = gf8_mac_lut_zmm(x1, y1, l0, mask_0f);
+                    x2 = gf8_mac_lut_zmm(x2, y2, l0, mask_0f);
+                    x3 = gf8_mac_lut_zmm(x3, y3, l0, mask_0f);
+                } else {
+                    const Tw32Bytes t0 = make_tw32_bytes(a0);
+                    const Tw32Bytes t1 = make_tw32_bytes(a1);
+                    const Tw32Bytes t2 = make_tw32_bytes(a2);
+                    const Tw32Bytes t3 = make_tw32_bytes(a3);
+                    const uint8_t* k0 = t0.k;
+                    const uint8_t* k1 = t1.k;
+                    const uint8_t* k2 = t2.k;
+                    const uint8_t* k3 = t3.k;
+                    AVX512_ASM_BARRIER("+r"(k0), "+r"(k1), "+r"(k2), "+r"(k3));
+                    {
+                        const __m512i p0 = gf8_mul_lut_zmm(
+                            y0, load_lut_lane4_zmm(tbl, k0[0], k1[0], k2[0], k3[0]), mask_0f);
+                        const __m512i t_0 = gf8_mac_lut_zmm(
+                            p0, y1, load_lut_lane4_zmm(tbl, k0[1], k1[1], k2[1], k3[1]), mask_0f);
+                        x0 = _mm512_xor_si512(x0, t_0);
+                        x2 = _mm512_xor_si512(x2, t_0);
+                        const __m512i t_1 = gf8_mac_lut_zmm(
+                            p0, _mm512_xor_si512(y0, y1),
+                            load_lut_lane4_zmm(tbl, k0[2], k1[2], k2[2], k3[2]), mask_0f);
+                        x1 = _mm512_xor_si512(x1, t_1);
+                        x3 = _mm512_xor_si512(x3, t_1);
+                    }
+                    AVX512_ASM_BARRIER("+r"(k0), "+r"(k1), "+r"(k2), "+r"(k3));
+                    {
+                        const __m512i p0 = gf8_mul_lut_zmm(
+                            y2, load_lut_lane4_zmm(tbl, k0[3], k1[3], k2[3], k3[3]), mask_0f);
+                        x0 = zmm_xor3(
+                            x0, p0,
+                            gf8_mul_lut_zmm(
+                                y3, load_lut_lane4_zmm(tbl, k0[4], k1[4], k2[4], k3[4]), mask_0f));
+                        x1 = zmm_xor3(
+                            x1, p0,
+                            gf8_mul_lut_zmm(_mm512_xor_si512(y2, y3),
+                                            load_lut_lane4_zmm(tbl, k0[5], k1[5], k2[5], k3[5]),
+                                            mask_0f));
+                    }
+                    AVX512_ASM_BARRIER("+r"(k0), "+r"(k1), "+r"(k2), "+r"(k3));
+                    {
+                        const __m512i u0 = _mm512_xor_si512(y0, y2);
+                        const __m512i u1 = _mm512_xor_si512(y1, y3);
+                        const __m512i p0 = gf8_mul_lut_zmm(
+                            u0, load_lut_lane4_zmm(tbl, k0[6], k1[6], k2[6], k3[6]), mask_0f);
+                        x2 = zmm_xor3(
+                            x2, p0,
+                            gf8_mul_lut_zmm(
+                                u1, load_lut_lane4_zmm(tbl, k0[7], k1[7], k2[7], k3[7]), mask_0f));
+                        x3 = zmm_xor3(
+                            x3, p0,
+                            gf8_mul_lut_zmm(_mm512_xor_si512(u0, u1),
+                                            load_lut_lane4_zmm(tbl, k0[8], k1[8], k2[8], k3[8]),
+                                            mask_0f));
+                    }
+                }
+            }
+            const size_t od0 = static_cast<size_t>(r) * dst.row_stride;
+            const size_t od1 = od0 + dst.row_stride;
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[0] + od0),
+                                _mm512_castsi512_si256(x0));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[1] + od0),
+                                _mm512_castsi512_si256(x1));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[2] + od0),
+                                _mm512_castsi512_si256(x2));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[3] + od0),
+                                _mm512_castsi512_si256(x3));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[0] + od1),
+                                _mm512_extracti64x4_epi64(x0, 1));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[1] + od1),
+                                _mm512_extracti64x4_epi64(x1, 1));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[2] + od1),
+                                _mm512_extracti64x4_epi64(x2, 1));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[3] + od1),
+                                _mm512_extracti64x4_epi64(x3, 1));
+        }
+    }
+    const __m256i mask_0f_256 = _mm256_set1_epi8(0x0F);
+    for (; r < num_rows; ++r) {
+        const __m256i z = _mm256_setzero_si256();
+        __m256i x0 = z, x1 = z, x2 = z, x3 = z;
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint32_t a0 = cl[s][r];
+            const uint32_t a1 = cr[s][r];
+            const uint32_t any = a0 | a1;
+            if (any == 0u) continue;
+            const size_t os = static_cast<size_t>(r) * srcs[s]->row_stride;
+            const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[s]->p[0] + os));
+            const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[s]->p[1] + os));
+            const __m256i y2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[s]->p[2] + os));
+            const __m256i y3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[s]->p[3] + os));
+            if ((any >> 8u) == 0u) {
+                const uint8_t b0 = static_cast<uint8_t>(a0);
+                const uint8_t b1 = static_cast<uint8_t>(a1);
+                x0 = _mm256_xor_si256(x0, gf8_mul_lane2_ymm(y0, tbl, b0, b1, mask_0f_256));
+                x1 = _mm256_xor_si256(x1, gf8_mul_lane2_ymm(y1, tbl, b0, b1, mask_0f_256));
+                x2 = _mm256_xor_si256(x2, gf8_mul_lane2_ymm(y2, tbl, b0, b1, mask_0f_256));
+                x3 = _mm256_xor_si256(x3, gf8_mul_lane2_ymm(y3, tbl, b0, b1, mask_0f_256));
+            } else {
+                const Tw32Bytes t0 = make_tw32_bytes(a0);
+                const Tw32Bytes t1 = make_tw32_bytes(a1);
+                const uint8_t* k0 = t0.k;
+                const uint8_t* k1 = t1.k;
+                AVX512_ASM_BARRIER("+r"(k0), "+r"(k1));
+                {
+                    const __m256i p0 = gf8_mul_lane2_ymm(y0, tbl, k0[0], k1[0], mask_0f_256);
+                    const __m256i p1 = gf8_mul_lane2_ymm(y1, tbl, k0[1], k1[1], mask_0f_256);
+                    x0 = ymm_xor3(x0, p0, p1);
+                    x2 = ymm_xor3(x2, p0, p1);
+                    const __m256i p2 = gf8_mul_lane2_ymm(_mm256_xor_si256(y0, y1), tbl, k0[2],
+                                                         k1[2], mask_0f_256);
+                    x1 = ymm_xor3(x1, p0, p2);
+                    x3 = ymm_xor3(x3, p0, p2);
+                }
+                AVX512_ASM_BARRIER("+r"(k0), "+r"(k1));
+                {
+                    const __m256i p0 = gf8_mul_lane2_ymm(y2, tbl, k0[3], k1[3], mask_0f_256);
+                    const __m256i p1 = gf8_mul_lane2_ymm(y3, tbl, k0[4], k1[4], mask_0f_256);
+                    x0 = ymm_xor3(x0, p0, p1);
+                    const __m256i p2 = gf8_mul_lane2_ymm(_mm256_xor_si256(y2, y3), tbl, k0[5],
+                                                         k1[5], mask_0f_256);
+                    x1 = ymm_xor3(x1, p0, p2);
+                }
+                AVX512_ASM_BARRIER("+r"(k0), "+r"(k1));
+                {
+                    const __m256i u0 = _mm256_xor_si256(y0, y2);
+                    const __m256i u1 = _mm256_xor_si256(y1, y3);
+                    const __m256i p0 = gf8_mul_lane2_ymm(u0, tbl, k0[6], k1[6], mask_0f_256);
+                    const __m256i p1 = gf8_mul_lane2_ymm(u1, tbl, k0[7], k1[7], mask_0f_256);
+                    x2 = ymm_xor3(x2, p0, p1);
+                    const __m256i p2 = gf8_mul_lane2_ymm(_mm256_xor_si256(u0, u1), tbl, k0[8],
+                                                         k1[8], mask_0f_256);
+                    x3 = ymm_xor3(x3, p0, p2);
+                }
+            }
+        }
+        const size_t od = static_cast<size_t>(r) * dst.row_stride;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[0] + od), x0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[1] + od), x1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[2] + od), x2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst.p[3] + od), x3);
+    }
+}
+
+CHEETAH_FORCE_INLINE void ev_mac4_row_gf32(const PlaneSlab& dst,
+                                           const ConstPlaneSlab* const srcs,
+                                           uint32_t r,
+                                           size_t off,
+                                           uint32_t k0,
+                                           uint32_t k1,
+                                           uint32_t k2,
+                                           uint32_t k3,
+                                           size_t nbytes) noexcept {
+    alignas(16) EvTw tw[4];
+    tw[0] = EvField<4u>::make(k0);
+    tw[1] = EvField<4u>::make(k1);
+    tw[2] = EvField<4u>::make(k2);
+    tw[3] = EvField<4u>::make(k3);
+    const size_t od = static_cast<size_t>(r) * dst.row_stride + off;
+    uint8_t* const dp[4] = {dst.p[0] + od, dst.p[1] + od, dst.p[2] + od, dst.p[3] + od};
+    const uint8_t* in[16];
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const size_t ok = static_cast<size_t>(r) * srcs[k].row_stride + off;
+        for (uint32_t j = 0u; j < 4u; ++j) in[4u * k + j] = srcs[k].p[j] + ok;
+    }
+    ev_mac4_slice_gf32(dp, in, tw, nbytes);
+}
+
+void avx512_mac4_rows_gf32(PlaneSlab dst,
+                           ConstPlaneSlab s0,
+                           ConstPlaneSlab s1,
+                           ConstPlaneSlab s2,
+                           ConstPlaneSlab s3,
+                           uint32_t num_rows,
+                           const uint32_t* c0,
+                           const uint32_t* c1,
+                           const uint32_t* c2,
+                           const uint32_t* c3,
+                           size_t byte_begin,
+                           size_t byte_end) noexcept {
+    if (num_rows == 0u || byte_begin >= byte_end || !ev_slab4_valid(dst) || !ev_slab4_valid(s0) ||
+        !ev_slab4_valid(s1) || !ev_slab4_valid(s2) || !ev_slab4_valid(s3) || c0 == nullptr ||
+        c1 == nullptr || c2 == nullptr || c3 == nullptr) {
+        return;
+    }
+    const ConstPlaneSlab srcs[4] = {s0, s1, s2, s3};
+    const size_t nbytes = byte_end - byte_begin;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        ev_mac4_row_gf32(dst, srcs, r, byte_begin, c0[r], c1[r], c2[r], c3[r], nbytes);
+    }
+}
+
+void avx512_mac4_dual_rows_gf32(PlaneSlab dst,
+                                ConstPlaneSlab s0,
+                                ConstPlaneSlab s1,
+                                ConstPlaneSlab s2,
+                                ConstPlaneSlab s3,
+                                uint32_t num_rows,
+                                const uint32_t* cL0,
+                                const uint32_t* cL1,
+                                const uint32_t* cL2,
+                                const uint32_t* cL3,
+                                const uint32_t* cR0,
+                                const uint32_t* cR1,
+                                const uint32_t* cR2,
+                                const uint32_t* cR3,
+                                size_t w,
+                                size_t r_off) noexcept {
+    if (num_rows == 0u || w == 0u || w > r_off || r_off > (~size_t{0u} - w) ||
+        !ev_slab4_valid(dst) || !ev_slab4_valid(s0) || !ev_slab4_valid(s1) ||
+        !ev_slab4_valid(s2) || !ev_slab4_valid(s3) || cL0 == nullptr || cL1 == nullptr ||
+        cL2 == nullptr || cL3 == nullptr || cR0 == nullptr || cR1 == nullptr || cR2 == nullptr ||
+        cR3 == nullptr) {
+        return;
+    }
+    if (w == 16u && r_off == 16u) {
+        avx512_mac4_dual16_rows_gf32(dst, s0, s1, s2, s3, num_rows, cL0, cL1, cL2, cL3, cR0, cR1,
+                                     cR2, cR3);
+        return;
+    }
+    const ConstPlaneSlab srcs[4] = {s0, s1, s2, s3};
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        ev_mac4_row_gf32(dst, srcs, r, 0u, cL0[r], cL1[r], cL2[r], cL3[r], w);
+        ev_mac4_row_gf32(dst, srcs, r, r_off, cR0[r], cR1[r], cR2[r], cR3[r], w);
+    }
+}
+
+// ============================================================================
 // Pure-POD KernelTable Export (Strictly 1 Global Symbol in TU)
 // ============================================================================
 
-const KernelTable kAvx512KernelTable{
+constexpr KernelTable kAvx512KernelTable{
     IsaLevel::Avx512,
     "AVX512",
     &avx512_xor_buf,
@@ -7476,7 +9218,25 @@ const KernelTable kAvx512KernelTable{
     &avx512_ifft_online_step_gf16,
     &avx512_ifft_online_step_gf32,
     &avx512_deriv_novel_plane,
+    &detail::scalar_batch_inv_gf16,
+    &detail::scalar_batch_inv_gf32,
+    &detail::scalar_lch_fft_1d_gf16,
+    &detail::scalar_lch_ifft_1d_gf16,
+    &avx512_eval_point_gf8,
+    &avx512_eval_point_gf16,
+    &avx512_eval_point_gf32,
+    &avx512_eval_subcoset_small_gf8,
+    &avx512_eval_subcoset_small_gf16,
+    &avx512_eval_subcoset_small_gf32,
+    &detail::scalar_mul_vec_gf32,
+    &avx512_scale_rows_gf32,
+    &avx512_mul_add_rows_gf32,
+    &avx512_mac4_rows_gf32,
+    &avx512_mac4_dual_rows_gf32,
 };
+
+static_assert(detail::kernel_table_slots_complete(kAvx512KernelTable),
+              "AVX512 KernelTable must bind all 51 slots");
 
 }  // namespace
 

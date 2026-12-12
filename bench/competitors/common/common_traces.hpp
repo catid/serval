@@ -335,6 +335,378 @@ inline Mode2Trace generate_mode2_trace(
 }
 
 // ============================================================================
+// Shared Mode 1 Streaming-File & Scattered-Random Trace Generators (B7)
+//   Single source of truth used by serval, wirehair, and raptorq so 20% burst
+//   erasure counts, late-join coordinates, and scattered random repair IDs
+//   match bit-for-bit across all codecs.
+// ============================================================================
+
+inline Mode1Trace generate_mode1_burst_trace(uint32_t K, double burst_frac, uint32_t extra_packets = 0) {
+    Mode1Trace tr;
+    tr.K = K;
+    tr.loss_rate = (burst_frac < 0.0) ? 0.0 : ((burst_frac > 1.0) ? 1.0 : burst_frac);
+    tr.horizon_start_id = 0;
+    uint32_t burst_len = 0u;
+    if (K > 0u && tr.loss_rate > 0.0) {
+        const double raw = std::ceil(static_cast<double>(K) * tr.loss_rate);
+        burst_len = (raw >= static_cast<double>(K))
+                        ? K
+                        : std::max<uint32_t>(1u, static_cast<uint32_t>(raw));
+    }
+    const uint32_t max_start = K - burst_len;
+    const uint32_t burst_start = std::min<uint32_t>(K / 4u, max_start);
+    const uint32_t burst_end = burst_start + burst_len;
+
+    tr.systematic_received = K - burst_len;
+    tr.systematic_erased = burst_len;
+    const uint64_t target64 = static_cast<uint64_t>(K) + static_cast<uint64_t>(extra_packets);
+    tr.received_ids.reserve(static_cast<size_t>(target64));
+    for (uint32_t id = 0; id < K; ++id) {
+        if (id < burst_start || id >= burst_end) {
+            tr.received_ids.push_back(id);
+        }
+    }
+    uint64_t repair_id = K;
+    while (tr.received_ids.size() < target64 && repair_id <= uint64_t{0xFFFFFFFFu}) {
+        tr.received_ids.push_back(static_cast<uint32_t>(repair_id++));
+    }
+    return tr;
+}
+
+inline Mode1Trace generate_mode1_late_join_trace(uint32_t K, uint32_t start_id, uint32_t extra_packets = 0) {
+    Mode1Trace tr;
+    tr.K = K;
+    tr.loss_rate = 1.0;
+    tr.horizon_start_id = start_id;
+    tr.systematic_received = 0u;
+    tr.systematic_erased = K;
+    const uint64_t target64 = static_cast<uint64_t>(K) + static_cast<uint64_t>(extra_packets);
+    const uint64_t first_id = std::max<uint64_t>(K, start_id);
+    if (first_id > uint64_t{0xFFFFFFFFu}) return tr;
+    const uint64_t avail = (uint64_t{0xFFFFFFFFu} - first_id) + 1ULL;
+    const uint64_t emit_n = std::min<uint64_t>(target64, avail);
+    tr.received_ids.reserve(static_cast<size_t>(emit_n));
+    for (uint64_t i = 0; i < emit_n; ++i) {
+        tr.received_ids.push_back(static_cast<uint32_t>(first_id + i));
+    }
+    return tr;
+}
+
+// Deterministic scattered non-contiguous repair packet IDs strictly in [lo, lo + eff_span),
+// where lo = max(K, start_id) and eff_span = min(span, 2^32 - lo).
+// Guarantees:
+//   - Strictly pairwise-distinct IDs in [lo, lo + eff_span) (never overflows or escapes span).
+//   - When eff_span >= 2 * count, EVERY pair of output IDs differs by >= 2 (zero adjacent IDs).
+inline std::vector<uint32_t> generate_mode1_random_repair_ids(
+    uint32_t K,
+    uint32_t start_id,
+    uint32_t count,
+    uint32_t span = 65536u,
+    uint64_t salt = 0u)
+{
+    std::vector<uint32_t> out;
+    if (count == 0u || span == 0u) return out;
+    const uint64_t base = std::max<uint64_t>(K, start_id);
+    if (base > uint64_t{0xFFFFFFFFu}) return out;
+    const uint64_t max_span = (uint64_t{0x100000000ULL}) - base;
+    const uint64_t eff_span = std::min<uint64_t>(span, max_span);
+    const uint64_t eff_count = std::min<uint64_t>(count, eff_span);
+    if (eff_count == 0u) return out;
+
+    Xoshiro256ss rng(mix_seed(kSeedMode1Base, K, base,
+                              (static_cast<uint64_t>(eff_count) << 16) ^ salt ^ 0x52414E44ULL));
+    out.reserve(static_cast<size_t>(eff_count));
+
+    if (eff_span >= eff_count * 2ULL) {
+        // Disjoint buckets of width b >= 2; restrict each draw to [0, b - 2] so every pair
+        // across distinct buckets satisfies |x_a - x_b| >= 2 (zero adjacent/consecutive IDs!).
+        const uint64_t bucket = eff_span / eff_count;
+        const uint64_t usable = bucket - 1ULL; // >= 1
+        std::vector<uint32_t> order(static_cast<size_t>(eff_count));
+        for (uint64_t i = 0; i < eff_count; ++i) order[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
+        for (uint64_t i = eff_count; i > 1ULL; --i) {
+            const uint64_t j = rng.next_bounded(i);
+            std::swap(order[static_cast<size_t>(i - 1ULL)], order[static_cast<size_t>(j)]);
+        }
+        for (uint64_t i = 0; i < eff_count; ++i) {
+            const uint64_t bi = order[static_cast<size_t>(i)];
+            const uint64_t off = (usable > 1ULL) ? rng.next_bounded(usable) : 0ULL;
+            out.push_back(static_cast<uint32_t>(base + bi * bucket + off));
+        }
+    } else {
+        // Dense case (eff_span < 2 * eff_count): exact Fisher-Yates draw strictly in [base, base + eff_span).
+        std::vector<uint32_t> pool(static_cast<size_t>(eff_span));
+        for (uint64_t i = 0; i < eff_span; ++i) {
+            pool[static_cast<size_t>(i)] = static_cast<uint32_t>(base + i);
+        }
+        for (uint64_t i = 0; i < eff_count; ++i) {
+            const uint64_t j = i + rng.next_bounded(eff_span - i);
+            std::swap(pool[static_cast<size_t>(i)], pool[static_cast<size_t>(j)]);
+            out.push_back(pool[static_cast<size_t>(i)]);
+        }
+    }
+    return out;
+}
+
+// Unified tier-aligned scattered random repair coordinate generator shared across
+// Serval, Wirehair, and RaptorQ (B7 / P1-4).
+// Guarantees:
+//   - All returned IDs are 100% pairwise distinct and strictly inside the target tier/epoch
+//     window [win_lo, warm_coord) (Tier 1 [64, 240) for K<=64 & start_id<256; Tier 2
+//     [max(T,256), 65280); Tier 3 [epoch_lo, epoch_lo + 65280)).
+//   - Every ID satisfies (id & 15) != 0 and every consecutive pair (including wraparound)
+//     lies in distinct T-blocks (and distinct 64-row blocks & 16-row sub-cosets in Tier 1).
+inline std::vector<uint32_t> generate_mode1_tier_random_repair_ids(
+    uint32_t K,
+    uint32_t target_coord,
+    uint32_t count,
+    uint64_t salt = 0u)
+{
+    std::vector<uint32_t> out;
+    if (count == 0u || K == 0u || K > (1u << 31u)) return out;
+
+    uint64_t T64 = 1ULL;
+    uint32_t log_t = 0u;
+    while (T64 < static_cast<uint64_t>(K)) {
+        T64 <<= 1ULL;
+        ++log_t;
+    }
+    const uint32_t T = static_cast<uint32_t>(T64);
+
+    const bool is_tier1 = (K <= 64u && target_coord < 256u);
+    const bool is_tier3 = (!is_tier1 && target_coord >= 65536u);
+    Xoshiro256ss rng(mix_seed(kSeedMode1Base, K, target_coord, salt ^ 0x52414E44u));
+
+    if (is_tier1) {
+        // Tier 1 [64, 240): 3 disjoint 64-row blocks (subs 0..3, 4..7, 8..10) x 15 non-zero
+        // offsets => 60 + 60 + 45 = 165 strictly distinct IDs. Round-robin across the 3 shuffled
+        // block pools guarantees 100% distinctness (64/64) and consecutive block separation.
+        static constexpr uint32_t kLo[3] = {0u, 4u, 8u};
+        static constexpr uint32_t kCnt[3] = {4u, 4u, 3u};
+        std::vector<uint32_t> pools[3];
+        for (uint32_t b = 0u; b < 3u; ++b) {
+            pools[b].reserve(kCnt[b] * 15u);
+            for (uint32_t s = 0u; s < kCnt[b]; ++s) {
+                const uint32_t sub = kLo[b] + s;
+                for (uint32_t off15 = 1u; off15 <= 15u; ++off15) {
+                    pools[b].push_back(64u + (sub << 4u) + off15);
+                }
+            }
+            for (size_t i = pools[b].size(); i > 1u; --i) {
+                const size_t j = static_cast<size_t>(rng.next_bounded(i));
+                std::swap(pools[b][i - 1u], pools[b][j]);
+            }
+        }
+        uint32_t blk_order[3] = {0u, 1u, 2u};
+        for (uint32_t i = 3u; i > 1u; --i) {
+            const uint32_t j = static_cast<uint32_t>(rng.next_bounded(i));
+            std::swap(blk_order[i - 1u], blk_order[j]);
+        }
+        size_t cursor[3] = {0u, 0u, 0u};
+        const uint32_t eff_count = std::min<uint32_t>(count, 165u);
+        out.reserve(eff_count);
+        for (uint32_t r = 0u; out.size() < eff_count; ++r) {
+            const uint32_t b = blk_order[r % 3u];
+            if (cursor[b] < pools[b].size()) {
+                out.push_back(pools[b][cursor[b]++]);
+            }
+        }
+        if (out.size() >= 3u && ((out.back() >> 6u) == (out.front() >> 6u))) {
+            std::swap(out[out.size() - 2u], out[out.size() - 1u]);
+        }
+        return out;
+    }
+
+    const uint32_t win_lo = is_tier3 ? ((target_coord >> 16u) << 16u) : std::max<uint32_t>(T, 256u);
+    const uint32_t win_hi = is_tier3 ? (win_lo + 65536u) : 65536u;
+    const uint32_t warm_coord = win_hi - 256u;
+    if (win_lo >= warm_coord) return out;
+
+    const uint32_t blk_shift = (log_t > 8u) ? log_t : 8u;
+    const uint32_t stride_blk = 1u << blk_shift;
+    const uint32_t num_blks = (warm_coord - win_lo + stride_blk - 1u) >> blk_shift;
+    std::vector<std::vector<uint32_t>> buckets(num_blks);
+    uint32_t total_leaves = 0u;
+    for (uint32_t leaf_base = win_lo; leaf_base < warm_coord; leaf_base += 256u) {
+        const uint32_t bi = (leaf_base - win_lo) / stride_blk;
+        buckets[bi].push_back(leaf_base);
+        ++total_leaves;
+    }
+    std::vector<uint32_t> blk_order(num_blks);
+    for (uint32_t bi = 0u; bi < num_blks; ++bi) {
+        blk_order[bi] = bi;
+        auto& vec = buckets[bi];
+        for (size_t i = vec.size(); i > 1u; --i) {
+            const size_t k = static_cast<size_t>(rng.next_bounded(i));
+            std::swap(vec[i - 1u], vec[k]);
+        }
+    }
+    for (size_t i = blk_order.size(); i > 1u; --i) {
+        const size_t k = static_cast<size_t>(rng.next_bounded(i));
+        std::swap(blk_order[i - 1u], blk_order[k]);
+    }
+
+    const uint32_t eff_count = std::min<uint32_t>(count, total_leaves);
+    out.reserve(eff_count);
+    std::vector<size_t> cursor(num_blks, 0u);
+    size_t round_idx = 0u;
+    while (out.size() < eff_count) {
+        const uint32_t bi = blk_order[round_idx % num_blks];
+        ++round_idx;
+        if (cursor[bi] >= buckets[bi].size()) continue;
+        const uint32_t leaf_base = buckets[bi][cursor[bi]++];
+        const uint32_t sub = static_cast<uint32_t>(rng.next() & 15u);
+        const uint32_t off15 = 1u + static_cast<uint32_t>(rng.next_bounded(15u));
+        out.push_back(leaf_base + (sub << 4u) + off15);
+    }
+    if (num_blks >= 3u && out.size() >= 3u && ((out.back() >> log_t) == (out.front() >> log_t))) {
+        std::swap(out[out.size() - 2u], out[out.size() - 1u]);
+    }
+    return out;
+}
+
+// ============================================================================
+// Shared Mode 2 Progressive Causal Recovery Traces (B5 / Gap 3)
+//   Both the single-hole (E=1) cold-singleton trace AND the staggered 3-burst
+//   mid-stream trace are shared verbatim across serval, siamese, and ccat.
+// ============================================================================
+
+struct Mode2SingleHoleTrace {
+    Mode2Trace trace;
+    uint32_t target_seq = 0u;
+    uint32_t trigger_repair_seq = 0u;
+};
+
+// Warm steady-state window [0..W+3], drop single packet `target_seq = W + 4`,
+// deliver one trailing source packet `W + 5`, then emit repair 0 (plus backup
+// repair 1 in case GF(256) RLC hits its 1/256 zero coefficient).
+inline Mode2SingleHoleTrace generate_mode2_single_hole_trace(uint32_t W) {
+    Mode2SingleHoleTrace sh;
+    Mode2Trace& tr = sh.trace;
+    tr.W = W;
+    tr.repair_rate = 0.25;
+    tr.loss_kind = Mode2LossKind::Burst;
+    tr.loss_param = 1u;
+
+    sh.target_seq = W + 4u;
+    sh.trigger_repair_seq = 0u;
+    tr.num_source_pkts = W + 6u;
+    tr.burst_start_seq = sh.target_seq;
+    tr.burst_end_seq = sh.target_seq + 1u;
+    tr.dropped_source_pkts = 1u;
+    tr.source_dropped.assign(tr.num_source_pkts, 0u);
+    tr.source_dropped[sh.target_seq] = 1u;
+
+    tr.events.reserve(tr.num_source_pkts + 2u);
+    for (uint32_t s = 0u; s < tr.num_source_pkts; ++s) {
+        Mode2Event ev;
+        ev.is_repair = false;
+        ev.seq = s;
+        ev.dropped = (s == sh.target_seq);
+        ev.window_end_seq = s;
+        tr.events.push_back(ev);
+    }
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        Mode2Event rep;
+        rep.is_repair = true;
+        rep.seq = r;
+        rep.dropped = false;
+        rep.window_end_seq = tr.num_source_pkts - 1u;
+        tr.events.push_back(rep);
+    }
+    tr.num_repair_pkts = 2u;
+    return sh;
+}
+
+struct Mode2ThreeBurstTrace {
+    Mode2Trace trace;
+    uint32_t burst_e = 0u;
+    uint32_t burst_starts[3] = {0u, 0u, 0u};
+};
+
+// Staggered 3-burst progressive trace (all 3 bursts strictly inside sliding window W,
+// spaced apart so each burst recovers causally while the window slides).
+inline Mode2ThreeBurstTrace generate_mode2_three_burst_trace(uint32_t W, double repair_rate) {
+    Mode2ThreeBurstTrace tb;
+    Mode2Trace& tr = tb.trace;
+    const uint32_t cad = (repair_rate >= 0.20) ? 4u : 10u;
+    const uint32_t steady_cap =
+        static_cast<uint32_t>(std::floor((static_cast<double>(W) * repair_rate) / (1.0 + repair_rate)));
+    const uint32_t e_each = std::min<uint32_t>(
+        std::min<uint32_t>(16u, std::max<uint32_t>(4u, W / 16u)),
+        std::max<uint32_t>(1u, steady_cap));
+
+    tb.burst_e = e_each;
+    const uint32_t gap = std::max<uint32_t>(W / 2u, e_each * cad + 32u);
+    tb.burst_starts[0] = W;
+    tb.burst_starts[1] = tb.burst_starts[0] + gap;
+    tb.burst_starts[2] = tb.burst_starts[1] + gap;
+
+    tr.W = W;
+    tr.repair_rate = repair_rate;
+    tr.loss_kind = Mode2LossKind::Burst;
+    tr.loss_param = e_each;
+    tr.num_source_pkts = tb.burst_starts[2] + e_each + std::max<uint32_t>(e_each * cad + 32u, W / 2u);
+    tr.source_dropped.assign(tr.num_source_pkts, 0u);
+    for (int b = 0; b < 3; ++b) {
+        for (uint32_t s = tb.burst_starts[b]; s < tb.burst_starts[b] + e_each; ++s) {
+            tr.source_dropped[s] = 1u;
+            ++tr.dropped_source_pkts;
+        }
+    }
+    tr.burst_start_seq = tb.burst_starts[0];
+    tr.burst_end_seq = tb.burst_starts[0] + e_each;
+
+    tr.events.reserve(tr.num_source_pkts + (tr.num_source_pkts / cad) + 16u);
+    uint32_t rseq = 0u;
+    for (uint32_t s = 0u; s < tr.num_source_pkts; ++s) {
+        const bool dr = (tr.source_dropped[s] != 0u);
+        Mode2Event sev;
+        sev.is_repair = false;
+        sev.seq = s;
+        sev.dropped = dr;
+        sev.window_end_seq = s;
+        tr.events.push_back(sev);
+        if (((s + 1u) % cad) == 0u) {
+            Mode2Event rev;
+            rev.is_repair = true;
+            rev.seq = rseq++;
+            rev.dropped = dr;
+            rev.window_end_seq = s;
+            tr.events.push_back(rev);
+        }
+    }
+    tr.num_repair_pkts = rseq;
+    return tb;
+}
+
+// Deterministic 64-bit FNV-1a fingerprints for trace parity auditing
+inline uint64_t mode1_trace_fingerprint(const std::vector<uint32_t>& ids) {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint32_t id : ids) {
+        h ^= static_cast<uint64_t>(id);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline uint64_t mode2_trace_fingerprint(const Mode2Trace& tr) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(tr.W);
+    mix(tr.num_source_pkts);
+    mix(tr.num_repair_pkts);
+    mix(tr.dropped_source_pkts);
+    for (const auto& ev : tr.events) {
+        mix((static_cast<uint64_t>(ev.seq) << 2) | (ev.is_repair ? 2ULL : 0ULL) | (ev.dropped ? 1ULL : 0ULL));
+    }
+    return h;
+}
+
+// ============================================================================
 // Fixed-Rate MDS Deterministic Erasure Trace
 // ============================================================================
 struct FixedRateTrace {

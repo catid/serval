@@ -34,14 +34,31 @@ enum class AffinityPolicy : uint8_t {
     Sequential = 2,     // Pin workers sequentially to allowed logical CPUs
 };
 
+// Non-queuing single-dispatcher contract:
+//   - Concurrent or nested re-entrant calls to parallel_for() / parallel_for_fn() on the
+//     same ThreadPool instance are race-free, and only ONE non-trivial dispatch owns the
+//     helper pool at a time. While another dispatch currently owns the helper pool, any
+//     concurrent or nested caller falls back to inline single-threaded execution on its own
+//     thread (passing worker_id == 0) rather than queuing.
+//   - Trivial dispatches (`end - begin <= 1`) execute inline on the caller without acquiring
+//     the helper pool; therefore, an inner multi-element dispatch invoked inside a trivial
+//     outer dispatch (or after a concurrent owning dispatch completes) may acquire the helper
+//     pool normally.
+//   - Within any single active dispatch, worker_id is unique in [0, num_threads), whereas a
+//     separate concurrent fallback caller also observes worker_id == 0 on its own call stack
+//     and must use per-call (not pool-global) buffers.
+//   - For concurrent multi-stream parallel execution across distinct caller threads, use one
+//     ThreadPool per independent pipeline or partition cores across pools.
 class ThreadPool {
 public:
     static constexpr uint32_t kMaxThreads = 128u;
     static constexpr uint32_t kSpinIterations = 256u;
 
     // Note: ThreadPool must outlive any ParallelForFn obtained from it.
-    // Within each parallel_for invocation, `worker_id` is unique in [0, num_threads)
-    // across concurrently executing ranges (worker_id == 0 runs on the caller thread).
+    // Within a single parallel_for invocation, `worker_id` is unique in [0, num_threads)
+    // across concurrently executing ranges of that invocation (worker_id == 0 runs on the
+    // caller thread; concurrent/nested callers run inline with worker_id == 0 on their own
+    // thread per the non-queuing contract above).
     explicit ThreadPool(uint32_t num_threads = 0u,
                         AffinityPolicy affinity = AffinityPolicy::None) {
         if (num_threads == 0u) {
@@ -106,11 +123,15 @@ public:
     [[nodiscard]] const std::vector<int>& assigned_cpus() const noexcept { return assigned_cpus_; }
 
     // Return a zero-allocation ParallelForFn bound to this ThreadPool.
+    // Non-queuing single-dispatcher contract: concurrent/re-entrant calls execute inline on
+    // the calling thread if another dispatch is currently active on this pool.
     [[nodiscard]] ParallelForFn parallel_for_fn() noexcept {
         return ParallelForFn{&ThreadPool::dispatch_trampoline, this, num_threads_};
     }
 
     // Dispatch `fn(begin, end)` or `fn(worker_id, begin, end)` across [begin, end).
+    // Non-queuing single-dispatcher contract: if another dispatch is already active on this
+    // pool (concurrent or nested re-entrant), executes the full range inline on the caller.
     template <typename Fn>
     void parallel_for(size_t begin, size_t end, Fn&& fn) noexcept {
         parallel_for_fn().run(begin, end, std::forward<Fn>(fn));
@@ -212,9 +233,10 @@ private:
             }
         }
         if (allowed.empty()) {
-            for (uint32_t i = 0u; i < count; ++i) {
-                allowed.push_back(static_cast<int>(i));
-            }
+            // Do not fabricate CPU IDs 0..count-1 if sched_getaffinity failed (e.g.
+            // seccomp/container restriction or >65536-CPU mask): returning an empty
+            // list leaves worker pin_cpu == -1 so threads inherit OS scheduler affinity.
+            return result;
         }
 
         if (policy == AffinityPolicy::Sequential) {
@@ -350,8 +372,13 @@ private:
 
             const uint32_t next_ep = slot.target_epoch + 1u;
             slot.target_epoch = next_ep;
-            slot.wake_epoch.store(next_ep, std::memory_order_seq_cst);
-            if (slot.sleeping.load(std::memory_order_seq_cst) != 0u) {
+            slot.wake_epoch.store(next_ep, std::memory_order_release);
+        }
+        // Single C++20 [atomics.order] p5 Dekker fence pairing with worker sleep fence.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (uint32_t w = 0u; w < num_helpers; ++w) {
+            WorkerSlot& slot = slots_[w];
+            if (slot.sleeping.load(std::memory_order_relaxed) != 0u) {
                 slot.wake_epoch.notify_one();
             }
         }
@@ -369,12 +396,14 @@ private:
                     cpu_pause();
                     ++spins;
                 } else {
-                    slot.caller_waiting.store(1u, std::memory_order_seq_cst);
-                    if (slot.done_epoch.load(std::memory_order_seq_cst) == target) {
+                    slot.caller_waiting.store(1u, std::memory_order_relaxed);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    const uint32_t cur = slot.done_epoch.load(std::memory_order_acquire);
+                    if (cur == target) {
                         slot.caller_waiting.store(0u, std::memory_order_relaxed);
                         break;
                     }
-                    slot.done_epoch.wait(target - 1u, std::memory_order_acquire);
+                    slot.done_epoch.wait(cur, std::memory_order_acquire);
                     slot.caller_waiting.store(0u, std::memory_order_relaxed);
                 }
             }
@@ -403,9 +432,10 @@ private:
                         cpu_pause();
                         ++spins;
                     } else {
-                        slot.sleeping.store(1u, std::memory_order_seq_cst);
-                        cur = slot.wake_epoch.load(std::memory_order_seq_cst);
-                        if (cur != seen_epoch || stop_.load(std::memory_order_seq_cst)) {
+                        slot.sleeping.store(1u, std::memory_order_relaxed);
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        cur = slot.wake_epoch.load(std::memory_order_acquire);
+                        if (cur != seen_epoch || stop_.load(std::memory_order_acquire)) {
                             slot.sleeping.store(0u, std::memory_order_relaxed);
                             break;
                         }
@@ -428,8 +458,9 @@ private:
                 fn(ctx, worker_id, b, e);
             }
 
-            slot.done_epoch.store(seen_epoch, std::memory_order_seq_cst);
-            if (slot.caller_waiting.load(std::memory_order_seq_cst) != 0u) {
+            slot.done_epoch.store(seen_epoch, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (slot.caller_waiting.load(std::memory_order_relaxed) != 0u) {
                 slot.done_epoch.notify_one();
             }
         }
@@ -439,12 +470,14 @@ private:
         if (workers_.empty()) {
             return;
         }
-        stop_.store(true, std::memory_order_seq_cst);
+        stop_.store(true, std::memory_order_release);
         const uint32_t num_helpers = static_cast<uint32_t>(workers_.size());
         for (uint32_t w = 0u; w < num_helpers; ++w) {
-            WorkerSlot& slot = slots_[w];
-            slot.wake_epoch.fetch_add(1u, std::memory_order_seq_cst);
-            slot.wake_epoch.notify_all();
+            slots_[w].wake_epoch.fetch_add(1u, std::memory_order_release);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (uint32_t w = 0u; w < num_helpers; ++w) {
+            slots_[w].wake_epoch.notify_all();
         }
         for (std::thread& t : workers_) {
             if (t.joinable()) {

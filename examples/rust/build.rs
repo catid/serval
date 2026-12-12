@@ -48,12 +48,7 @@ fn ok_or_fail<T>(r: Result<T, String>) -> T {
 }
 
 fn env_raw(name: &str) -> Option<String> {
-    let raw = env::var_os(name)?;
-    Some(raw.into_string().unwrap_or_else(|_| {
-        fail(&format!(
-            "Environment variable {name} contains invalid UTF-8."
-        ))
-    }))
+    ok_or_fail(build_support::decode_env_os(name, env::var_os(name)))
 }
 
 fn warn(msg: &str) {
@@ -139,8 +134,7 @@ fn main() {
             &env_raw(k).unwrap_or_default(),
         ))
     };
-    let name_env =
-        |k: &str| build_support::parse_lib_name_value(k, &env_raw(k).unwrap_or_default(), &t);
+    let name_env = |k: &str| build_support::parse_lib_name_os(k, env::var_os(k), &t);
     let force_static = bool_env("SERVAL_STATIC");
     let _link_only_accepted_for_compat = bool_env("SERVAL_LINK_ONLY");
     let shared = ok_or_fail(name_env("SERVAL_SHARED_LIB_NAME"))

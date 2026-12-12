@@ -57,6 +57,26 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
+
+// Optional kernels module guard (CMakeLists.txt includes cmake/kernels.cmake OPTIONAL):
+// Only link get_kernels() when at least one SIMD kernel TU is registered by cmake/kernels.cmake
+// and kernels/kernels.hpp is present. Partial tower-only builds and scalar-only architectures
+// link cleanly with zero kernel dependencies using the local non-log nibble fallback.
+#if (defined(CHEETAH_RATELESS_HAS_SSSE3_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX128_KERNELS) || \
+     defined(CHEETAH_RATELESS_HAS_AVX2_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS) || \
+     defined(CHEETAH_RATELESS_HAS_AVX512_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || \
+     defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)) && \
+    defined(__has_include)
+# if __has_include("kernels/kernels.hpp")
+#  include "kernels/kernels.hpp"
+#  define CHEETAH_TOWER_TABLES_HAS_KERNELS 1
+# else
+#  define CHEETAH_TOWER_TABLES_HAS_KERNELS 0
+# endif
+#else
+# define CHEETAH_TOWER_TABLES_HAS_KERNELS 0
+#endif
 
 #if defined(_WIN32)
 # ifndef WIN32_LEAN_AND_MEAN
@@ -150,7 +170,7 @@ constexpr std::array<uint64_t, 256> kAllGf8AffineMulTables = build_all_affine_mu
 
 // Find the smallest primitive element >= 256 in GF(2^16) = GF(2^8)[u]/(u^2 + u + 0x20),
 // matching catid/cheetah's canonical generator selection.
-uint16_t find_primitive_gf16() noexcept {
+constexpr uint16_t find_primitive_gf16() noexcept {
     constexpr uint32_t kPrimeFactors[4] = {3u, 5u, 17u, 257u};
     for (uint32_t cand = 256u; cand < 65536u; ++cand) {
         bool ok = true;
@@ -165,6 +185,107 @@ uint16_t find_primitive_gf16() noexcept {
         }
     }
     return 0u;
+}
+
+constexpr uint16_t kGf16Generator = find_primitive_gf16();
+constexpr uint16_t kGf16GenPow8 = gf16_pow(kGf16Generator, 8u);
+constexpr uint16_t kGf16GenPow256 = gf16_pow(kGf16Generator, 256u);
+constexpr Tower16Twiddle kTwGenPow8 = make_gf16_twiddle(kGf16GenPow8);
+static_assert(kGf16Generator == 0x0108u);
+static_assert(kGf16GenPow8 == 0x0168u);
+static_assert(kGf16GenPow256 == 0x0109u);
+
+using ScaleGf16Fn = void (*)(uint8_t*, uint8_t*, const uint8_t*, const uint8_t*, uint16_t, size_t) noexcept;
+
+// Local non-log split-nibble GF(2^16) vector scaler (zero dependency on kernels module or log tables).
+void scale_gf16_nibble_256(uint8_t* lo, uint8_t* hi, uint16_t c) noexcept {
+    const Tower16Twiddle tw = make_gf16_twiddle(c);
+    if (tw.kind == Twiddle16Kind::Zero) {
+        std::memset(lo, 0, 256u);
+        std::memset(hi, 0, 256u);
+        return;
+    }
+    if (tw.kind == Twiddle16Kind::One) {
+        return;
+    }
+    if (tw.kind == Twiddle16Kind::Subfield) {
+        const uint8_t* l0 = kAllGf8NibbleTables.lo[tw.k0];
+        const uint8_t* h0 = kAllGf8NibbleTables.hi[tw.k0];
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            const uint8_t a0 = lo[i];
+            const uint8_t a1 = hi[i];
+            lo[i] = static_cast<uint8_t>(l0[a0 & 0x0Fu] ^ h0[a0 >> 4u]);
+            hi[i] = static_cast<uint8_t>(l0[a1 & 0x0Fu] ^ h0[a1 >> 4u]);
+        }
+        return;
+    }
+    const uint8_t* lo0 = kAllGf8NibbleTables.lo[tw.k0];
+    const uint8_t* hi0 = kAllGf8NibbleTables.hi[tw.k0];
+    const uint8_t* lo1 = kAllGf8NibbleTables.lo[tw.k1];
+    const uint8_t* hi1 = kAllGf8NibbleTables.hi[tw.k1];
+    const uint8_t* lo2 = kAllGf8NibbleTables.lo[tw.k2];
+    const uint8_t* hi2 = kAllGf8NibbleTables.hi[tw.k2];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint8_t a0 = lo[i];
+        const uint8_t a1 = hi[i];
+        const uint8_t s = static_cast<uint8_t>(a0 ^ a1);
+        const uint8_t p0 = static_cast<uint8_t>(lo0[a0 & 0x0Fu] ^ hi0[a0 >> 4u]);
+        const uint8_t p1 = static_cast<uint8_t>(lo1[a1 & 0x0Fu] ^ hi1[a1 >> 4u]);
+        const uint8_t p2 = static_cast<uint8_t>(lo2[s & 0x0Fu] ^ hi2[s >> 4u]);
+        lo[i] = static_cast<uint8_t>(p0 ^ p1);
+        hi[i] = static_cast<uint8_t>(p0 ^ p2);
+    }
+}
+
+// 256-lane SIMD/scalar GF(2^16) log/exp table builder (0 B .rodata bloat, ~39 us on SIMD).
+// Strictly acyclic: calls only a pinned scale_gf16 pointer (or local nibble fallback) and
+// non-log constexpr tower helpers (never touches gf16_log_exp_tables() or batch_inv_gf16).
+void fill_gf16_log_exp_tables(Gf16LogExpTables& out, ScaleGf16Fn scale_fn) noexcept {
+    // Step 1: Seed lo[0..255], hi[0..255] with g^0 .. g^255 via 8-way unrolled Tower16Twiddle(g^8).
+    uint16_t lane[8];
+    uint16_t cur = 1u;
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        lane[j] = cur;
+        cur = gf16_mul(cur, kGf16Generator);
+    }
+    alignas(64) uint8_t lo[256];
+    alignas(64) uint8_t hi[256];
+    for (uint32_t row = 0u; row < 32u; ++row) {
+        const uint32_t base = row << 3u;
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            const uint16_t v = lane[m];
+            lo[base + m] = gf16_lo(v);
+            hi[base + m] = gf16_hi(v);
+            lane[m] = gf16_mul_twiddle(v, kTwGenPow8);
+        }
+    }
+
+    // Step 2: Advance 256 powers per step via scale_gf16(g^256) and scatter exp_table + log_table.
+    // Final chunk k == 255 scatters ONLY j = 0..254 (idx 65280..65534) so lane 255 (g^65535 == 1)
+    // never overwrites log_table[1] = 0!
+    out.generator = kGf16Generator;
+    out.log_table[0] = 0u;
+    for (uint32_t k = 0u; k < 256u; ++k) {
+        const uint32_t base = k << 8u;
+        const uint32_t count = (k < 255u) ? 256u : 255u;
+        for (uint32_t j = 0u; j < count; ++j) {
+            const uint32_t idx = base + j;
+            const uint16_t v = gf16_pack(lo[j], hi[j]);
+            out.exp_table[idx] = v;
+            out.log_table[v] = static_cast<uint16_t>(idx);
+        }
+        if (k < 255u) {
+            if (scale_fn != nullptr) {
+                scale_fn(lo, hi, lo, hi, kGf16GenPow256, 256u);
+            } else {
+                scale_gf16_nibble_256(lo, hi, kGf16GenPow256);
+            }
+        }
+    }
+    // Duplicate [0..65534] into [65535..131069] and pad final two tail slots [131070..131071].
+    std::memcpy(out.exp_table + kMod65535, out.exp_table, static_cast<size_t>(kMod65535) * sizeof(uint16_t));
+    out.exp_table[131070] = out.exp_table[0];
+    out.exp_table[131071] = out.exp_table[1];
 }
 
 Gf16LogExpTables g_gf16_tables{};
@@ -189,20 +310,11 @@ const Gf16LogExpTables& gf16_log_exp_tables() noexcept {
     uint32_t expected = 0u;
     if (g_gf16_tables_state.compare_exchange_strong(
             expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        const uint16_t gen = find_primitive_gf16();
-        g_gf16_tables.generator = gen;
-        g_gf16_tables.log_table[0] = 0u;
-        uint16_t cur = 1u;
-        for (uint32_t i = 0u; i < kMod65535; ++i) {
-            g_gf16_tables.exp_table[i] = cur;
-            g_gf16_tables.exp_table[i + kMod65535] = cur;
-            g_gf16_tables.log_table[cur] = static_cast<uint16_t>(i);
-            cur = gf16_mul(cur, gen);
-        }
-        // Pad final two tail slots cleanly (exp_table[131070..131071]).
-        g_gf16_tables.exp_table[131070] = g_gf16_tables.exp_table[0];
-        g_gf16_tables.exp_table[131071] = g_gf16_tables.exp_table[1];
-
+        ScaleGf16Fn scale_fn = nullptr;
+#if CHEETAH_TOWER_TABLES_HAS_KERNELS
+        scale_fn = get_kernels().scale_gf16;
+#endif
+        fill_gf16_log_exp_tables(g_gf16_tables, scale_fn);
         g_gf16_tables_state.store(2u, std::memory_order_release);
     } else {
         // Nonthrowing 3-tier wait with acquire recheck: 64 CPU relax hints -> 16 OS yields ->
@@ -224,5 +336,23 @@ const Gf16LogExpTables& gf16_log_exp_tables() noexcept {
 
     return g_gf16_tables;
 }
+
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+namespace detail {
+
+void test_build_gf16_log_exp_tables(Gf16LogExpTables& out, bool force_fallback) noexcept {
+    ScaleGf16Fn scale_fn = nullptr;
+#if CHEETAH_TOWER_TABLES_HAS_KERNELS
+    if (!force_fallback) {
+        scale_fn = get_kernels().scale_gf16;
+    }
+#else
+    (void)force_fallback;
+#endif
+    fill_gf16_log_exp_tables(out, scale_fn);
+}
+
+}  // namespace detail
+#endif
 
 }  // namespace serval

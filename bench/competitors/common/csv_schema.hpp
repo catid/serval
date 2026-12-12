@@ -1,10 +1,16 @@
 #pragma once
 
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <string>
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+#include <sys/stat.h>
+#endif
 
 namespace serval_bench {
 
@@ -156,10 +162,11 @@ struct Mode2Row {
     double repair_rate_pct = 0.0;
     std::string loss_pattern; // uniform | burst
     uint32_t loss_param = 0;  // uniform drop % or burst E
-    std::string status = "ok"; // ok | unsupported_W | unsupported_burst | infeasible_window | error
-    uint32_t num_source_pkts = 0;
-    uint32_t num_repair_pkts = 0;
-    uint32_t recovered_pkts = 0;
+    std::string status = "ok"; // ok | unsupported_W | unsupported_burst | infeasible_window | skipped_slow | error
+    // Aggregate totals across ALL workers (including post-flush extra repairs)
+    uint64_t num_source_pkts = 0;
+    uint64_t num_repair_pkts = 0;
+    uint64_t recovered_pkts = 0;
     double encode_mpps = 0.0;
     double encode_gbps = 0.0;
     double repair_emit_p50_us = 0.0;
@@ -170,6 +177,12 @@ struct Mode2Row {
     double burst_recovery_p99_us = 0.0;
     size_t samples = 0;
     int verified = 0;
+    // Per-worker packet counts & methodology metadata (B2 / B6 / Item 5)
+    uint32_t per_worker_source_pkts = 0;
+    uint32_t per_worker_repair_pkts = 0;
+    uint32_t per_worker_recovered_pkts = 0;
+    std::string placement = "compact"; // compact | ccd_spread
+    std::string output_copy_mode = "copy_staged"; // copy_staged | ptr_only
     std::string notes;
 
     static const char* header() {
@@ -177,10 +190,22 @@ struct Mode2Row {
                "num_source_pkts,num_repair_pkts,recovered_pkts,"
                "encode_mpps,encode_gbps,repair_emit_p50_us,repair_emit_p99_us,"
                "decode_total_us,decode_gbps,burst_recovery_p50_us,burst_recovery_p99_us,"
-               "samples,verified,notes";
+               "samples,verified,"
+               "per_worker_source_pkts,per_worker_repair_pkts,per_worker_recovered_pkts,"
+               "placement,output_copy_mode,notes";
     }
 
     std::string to_csv() const {
+        const uint32_t pw_src = (per_worker_source_pkts > 0u || threads <= 1)
+            ? (per_worker_source_pkts > 0u ? per_worker_source_pkts : static_cast<uint32_t>(num_source_pkts))
+            : static_cast<uint32_t>(num_source_pkts / static_cast<uint64_t>(threads));
+        const uint32_t pw_rep = (per_worker_repair_pkts > 0u || threads <= 1)
+            ? (per_worker_repair_pkts > 0u ? per_worker_repair_pkts : static_cast<uint32_t>(num_repair_pkts))
+            : static_cast<uint32_t>(num_repair_pkts / static_cast<uint64_t>(threads));
+        const uint32_t pw_rec = (per_worker_recovered_pkts > 0u || threads <= 1)
+            ? (per_worker_recovered_pkts > 0u ? per_worker_recovered_pkts : static_cast<uint32_t>(recovered_pkts))
+            : static_cast<uint32_t>(recovered_pkts / static_cast<uint64_t>(threads));
+
         std::ostringstream oss;
         oss << csv_escape(codec) << ','
             << csv_escape(variant) << ','
@@ -205,6 +230,11 @@ struct Mode2Row {
             << fmt_dbl(burst_recovery_p99_us, 3) << ','
             << samples << ','
             << verified << ','
+            << pw_src << ','
+            << pw_rep << ','
+            << pw_rec << ','
+            << csv_escape(placement) << ','
+            << csv_escape(output_copy_mode) << ','
             << csv_escape(notes);
         return oss.str();
     }
@@ -267,34 +297,127 @@ struct FixedRateRow {
     }
 };
 
-// Simple CSV File Writer (writes header on create, appends rows cleanly)
+// Hardened CSV File Writer: validates header parity on append & checks I/O status (B12)
 class CsvWriter {
 public:
     CsvWriter(const std::string& path, const char* header_line, bool append = false)
         : path_(path)
     {
         bool need_header = !append;
+        bool need_leading_newline = false;
         if (append) {
-            std::ifstream check(path);
-            need_header = !check.good() || check.peek() == std::ifstream::traits_type::eof();
+            bool file_exists = false;
+            bool file_nonempty = false;
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+            struct stat st{};
+            if (::stat(path.c_str(), &st) == 0) {
+                file_exists = true;
+                file_nonempty = (st.st_size > 0);
+            } else if (errno != ENOENT) {
+                std::fprintf(stderr,
+                    "[FATAL] Cannot stat existing CSV on --append: %s (errno=%d: %s)\n",
+                    path.c_str(), errno, std::strerror(errno));
+                std::abort();
+            }
+#else
+            std::ifstream probe(path, std::ios::in | std::ios::binary);
+            if (probe.is_open()) {
+                file_exists = true;
+                probe.seekg(0, std::ios::end);
+                file_nonempty = (probe.tellg() > 0);
+            }
+#endif
+            if (file_exists && file_nonempty) {
+                std::ifstream check(path, std::ios::in | std::ios::binary);
+                if (!check.is_open()) {
+                    std::fprintf(stderr,
+                        "[FATAL] Existing CSV is unreadable on --append: %s (errno=%d: %s)\n",
+                        path.c_str(), errno, std::strerror(errno));
+                    std::abort();
+                }
+                check.seekg(0, std::ios::end);
+                const std::streamoff sz = check.tellg();
+                if (sz <= 0 || !check.good()) {
+                    std::fprintf(stderr, "[FATAL] Failed to size existing CSV on --append: %s\n", path.c_str());
+                    std::abort();
+                }
+                check.seekg(0, std::ios::beg);
+                std::string first_line;
+                if (!std::getline(check, first_line)) {
+                    std::fprintf(stderr, "[FATAL] Failed to read header of existing CSV on --append: %s\n", path.c_str());
+                    std::abort();
+                }
+                if (!first_line.empty() && first_line.back() == '\r') {
+                    first_line.pop_back();
+                }
+                if (first_line != header_line) {
+                    std::fprintf(stderr,
+                        "[FATAL] CSV header mismatch on --append for %s:\n"
+                        "  existing: %s\n"
+                        "  expected: %s\n",
+                        path.c_str(), first_line.c_str(), header_line);
+                    std::abort();
+                }
+                check.clear();
+                check.seekg(sz - 1, std::ios::beg);
+                char last_ch = '\0';
+                if (!check.get(last_ch)) {
+                    std::fprintf(stderr, "[FATAL] Failed to read final byte of existing CSV on --append: %s\n", path.c_str());
+                    std::abort();
+                }
+                need_leading_newline = (last_ch != '\n');
+                need_header = false;
+            } else {
+                need_header = true;
+            }
         }
         out_.open(path, append ? (std::ios::out | std::ios::app) : (std::ios::out | std::ios::trunc));
         if (!out_.is_open()) {
             std::fprintf(stderr, "[FATAL] Failed to open CSV output: %s\n", path.c_str());
             std::abort();
         }
+        if (need_leading_newline) {
+            out_ << "\n";
+            out_.flush();
+            check_io("leading newline");
+        }
         if (need_header) {
             out_ << header_line << "\n";
             out_.flush();
+            check_io("header");
+        }
+    }
+
+    ~CsvWriter() {
+        close_checked();
+    }
+
+    void close_checked() {
+        if (out_.is_open()) {
+            out_.flush();
+            const bool flush_ok = out_.good();
+            out_.close();
+            if (!flush_ok || out_.fail()) {
+                std::fprintf(stderr, "[FATAL] CSV flush/close error on %s\n", path_.c_str());
+                std::abort();
+            }
         }
     }
 
     void write_row(const std::string& csv_line) {
         out_ << csv_line << "\n";
         out_.flush();
+        check_io("row");
     }
 
 private:
+    void check_io(const char* what) {
+        if (!out_.good()) {
+            std::fprintf(stderr, "[FATAL] CSV write/flush error (%s) on %s\n", what, path_.c_str());
+            std::abort();
+        }
+    }
+
     std::string path_;
     std::ofstream out_;
 };

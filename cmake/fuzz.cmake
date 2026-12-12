@@ -270,6 +270,9 @@ if(NOT _serval_fuzz_cr_sources)
     message(FATAL_ERROR "cheetah_rateless has no registered SOURCES for serval_fuzz_core.")
 endif()
 
+set(_serval_fuzz_hook_def_regex
+    "(^|[:=])(CHEETAH_RATELESS_ENABLE_TEST_HOOKS|CHEETAH_STREAM_DECODER_TEST_DIAG|SERVAL_C_ENABLE_TEST_HOOKS)(=|$|>)")
+
 set(_serval_fuzz_core_sources "")
 foreach(_src IN LISTS _serval_fuzz_cr_sources)
     if(IS_ABSOLUTE "${_src}")
@@ -281,7 +284,8 @@ foreach(_src IN LISTS _serval_fuzz_cr_sources)
 
     # When included from a different directory than cheetah_rateless (e.g. an isolated
     # wrapper build), mirror per-TU ISA COMPILE_OPTIONS and COMPILE_DEFINITIONS into
-    # the current directory scope so baseline and SIMD leaf TUs stay strictly isolated.
+    # the current directory scope so baseline and SIMD leaf TUs stay strictly isolated,
+    # applying the same production hook-define filter to per-source definitions.
     if(NOT "${CMAKE_CURRENT_SOURCE_DIR}" STREQUAL "${_serval_fuzz_cr_src_dir}")
         get_source_file_property(_tu_opts "${_abs_src}" DIRECTORY "${_serval_fuzz_cr_src_dir}" COMPILE_OPTIONS)
         get_source_file_property(_tu_defs "${_abs_src}" DIRECTORY "${_serval_fuzz_cr_src_dir}" COMPILE_DEFINITIONS)
@@ -289,7 +293,15 @@ foreach(_src IN LISTS _serval_fuzz_cr_sources)
             set_source_files_properties("${_abs_src}" PROPERTIES COMPILE_OPTIONS "${_tu_opts}")
         endif()
         if(_tu_defs AND NOT _tu_defs STREQUAL "NOTFOUND")
-            set_source_files_properties("${_abs_src}" PROPERTIES COMPILE_DEFINITIONS "${_tu_defs}")
+            set(_tu_defs_filtered "")
+            foreach(_def IN LISTS _tu_defs)
+                if(NOT _def MATCHES "${_serval_fuzz_hook_def_regex}")
+                    list(APPEND _tu_defs_filtered "${_def}")
+                endif()
+            endforeach()
+            if(_tu_defs_filtered)
+                set_source_files_properties("${_abs_src}" PROPERTIES COMPILE_DEFINITIONS "${_tu_defs_filtered}")
+            endif()
         endif()
     endif()
 endforeach()
@@ -297,8 +309,9 @@ endforeach()
 set(_serval_fuzz_core_defs "")
 if(_serval_fuzz_cr_defs AND NOT _serval_fuzz_cr_defs STREQUAL "NOTFOUND")
     foreach(_def IN LISTS _serval_fuzz_cr_defs)
-        # Keep fuzz-instrumented core on the exact production allocator path.
-        if(NOT _def MATCHES "^CHEETAH_RATELESS_ENABLE_TEST_HOOKS")
+        # Keep fuzz-instrumented core/C wrapper on the exact production allocator & non-hook path
+        # (stripping both plain defines and generator-expression wrappers such as $<BUILD_INTERFACE:...>).
+        if(NOT _def MATCHES "${_serval_fuzz_hook_def_regex}")
             list(APPEND _serval_fuzz_core_defs "${_def}")
         endif()
     endforeach()

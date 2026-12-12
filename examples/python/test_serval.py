@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import array
+import concurrent.futures
 import copy
 import ctypes
 import gc
@@ -19,10 +20,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
+from weakref import ref as weakref_ref
+
+# Avoid writing __pycache__/*.pyc into the repo even when invoked without `-B`.
+sys.dont_write_bytecode = True
 
 # Ensure examples/python is importable regardless of current working directory.
 _PY_DIR = Path(__file__).resolve().parent
@@ -299,8 +306,8 @@ class TestIntrospectionAndHelpers(unittest.TestCase):
                     ({"SERVAL_LIB_DIR": ""}, False),
                 ):
                     proc = subprocess.run(
-                        [sys.executable, "-c", "import serval; print(serval.abi_version())"],
-                        env={**env_base, **overrides},
+                        [sys.executable, "-B", "-c", "import serval; print(serval.abi_version())"],
+                        env={**env_base, "PYTHONDONTWRITEBYTECODE": "1", **overrides},
                         capture_output=True,
                         text=True,
                         timeout=20,
@@ -620,11 +627,11 @@ class TestMode1Fountain(unittest.TestCase):
                     dec.decode_block([0, 0], [pkts[0], pkts[0]])  # Duplicate beats NEED_MORE_PACKETS
             assert_cleared(dec)
 
-            # Full-count (cnt == K) batch with a retained duplicate never reaches the K*S slab.
+            # Full-count (cnt == K) batch with a retained duplicate: C reports it (the K*S
+            # slab may be allocated first, since rows are validated natively, not in Python).
             seed_populated(dec)
-            with mock.patch("serval.fountain.alloc_bytearray", side_effect=AssertionError("must not allocate slab")):
-                with self.assertRaises(serval.ServalDuplicatePacketError):
-                    dec.decode_block([0, 0, 1, 2], [pkts[0], pkts[0], pkts[1], pkts[2]])
+            with self.assertRaises(serval.ServalDuplicatePacketError):
+                dec.decode_block([0, 0, 1, 2], [pkts[0], pkts[0], pkts[1], pkts[2]])
             assert_cleared(dec)
 
             # Non-power-of-two K=3 has invalid packet_id 0xFFFFFFFF -> ServalCapacityExceededError
@@ -675,21 +682,22 @@ class TestMode1Fountain(unittest.TestCase):
                 self.assertEqual(spy_flat.call_count, 0)
             assert_cleared(dec)
 
-            # Flat strides/extents are validated BEFORE any ctypes metadata allocation.
+            # Flat strides/output extents are validated BEFORE any ctypes metadata (cached or
+            # not) is acquired; per-row ID/length/input-extent errors come from C itself.
             seed_populated(dec)
             with mock.patch(
-                "serval.fountain.alloc_ctypes_array",
-                side_effect=AssertionError("must not allocate metadata"),
+                "serval.fountain.scratch_array",
+                side_effect=AssertionError("must not acquire metadata"),
             ):
                 with self.assertRaises(serval.ServalInvalidSizeError):
                     dec.decode_block_flat_into(list(range(k)) * 50_000, b"", bytearray())
                 with self.assertRaises(serval.ServalInvalidSizeError):
                     dec.decode_block_flat_into(ids, flat_in, bytearray(k * s - 1))
-                with self.assertRaises(serval.ServalInvalidSizeError):
-                    dec.decode_block_flat_into(ids, flat_in[:-1], flat_out, in_row_stride=s)
-                with self.assertRaises(serval.ServalCapacityExceededError):
-                    with serval.FountainDecoder(3, s) as dec3b:
-                        dec3b.decode_block_flat_into([0xFFFFFFFF], flat_in, flat_out)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                dec.decode_block_flat_into(ids, flat_in[:-1], flat_out, in_row_stride=s)
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                with serval.FountainDecoder(3, s) as dec3b:
+                    dec3b.decode_block_flat_into([0xFFFFFFFF], flat_in, flat_out)
             assert_cleared(dec)
 
             # Decoder remains 100% reusable via incremental add_packet + decode afterward!
@@ -862,8 +870,8 @@ class TestMode1Fountain(unittest.TestCase):
             # Oversized count into tiny flat destination rejects immediately with ServalInvalidSizeError
             # BEFORE allocating huge metadata (allocator trapped)!
             with mock.patch(
-                "serval.fountain.alloc_ctypes_array",
-                side_effect=AssertionError("must not allocate metadata"),
+                "serval.fountain.scratch_array",
+                side_effect=AssertionError("must not acquire metadata"),
             ):
                 with self.assertRaises(serval.ServalInvalidSizeError):
                     enc.emit_repair_batch_flat_into(0, 100_000_000, bytearray(16))
@@ -1076,6 +1084,8 @@ class TestMode2Stream(unittest.TestCase):
             pc_cfg = serval.StreamConfig(window_size=32, packet_bytes=64)
             for api in ("ptr", "flat"):
                 with serval.StreamEncoder(pc_cfg) as pc_enc, serval.StreamDecoder(pc_cfg) as pc_dec:
+                    if not pc_dec.verify_wire_consistency:
+                        pc_dec.verify_wire_consistency = True
                     for sq in range(32):
                         pc_enc.add_source_packet(sq, pc_pkts[sq])
                         if sq != 10:
@@ -1101,8 +1111,8 @@ class TestMode2Stream(unittest.TestCase):
 
             # Huge count into tiny flat destination rejected BEFORE allocating headers (trapped)!
             with mock.patch(
-                "serval.stream.alloc_ctypes_array",
-                side_effect=AssertionError("must not allocate metadata"),
+                "serval.stream.scratch_array",
+                side_effect=AssertionError("must not acquire metadata"),
             ):
                 with self.assertRaises(serval.ServalInvalidSizeError):
                     enc.emit_repair_batch_flat_into(100_000_000, bytearray(16))
@@ -2362,7 +2372,7 @@ class TestRound3Hardening(unittest.TestCase):
                             self.assertEqual(got, pkts)
                         except serval.ServalError as exc:
                             py_exc = type(exc)
-                    if py_exc is serval.ServalDuplicatePacketError:
+                    if py_exc is not None and len(ids) < k:
                         self.assertEqual(spy_alloc.call_count, 0, f"K={k} {ids}: slab allocated")
                 self.assertEqual(py_exc, native_exc, f"K={k} ids={ids}")
 
@@ -3466,6 +3476,4924 @@ class TestRound6Hardening(unittest.TestCase):
         self.assertIs(type(spoof_root), SpoofView)
 
 
+class TestWaveB3CBufferReuse(unittest.TestCase):
+    """Wave B-3C: reusable ctypes scratch arrays, native-only row validation, direct pop."""
+
+    @staticmethod
+    def _exc_type(fn: Any) -> Optional[type]:
+        try:
+            fn()
+        except serval.ServalError as exc:
+            return type(exc)
+        return None
+
+    def test_check_uint_tuple_fast_and_slow_paths_match_scalar_checks(self) -> None:
+        import enum
+
+        class Color(enum.IntEnum):
+            RED = 7
+
+        self.assertEqual(_ffi.check_uint32_tuple([], "ids"), ())
+        self.assertEqual(_ffi.check_uint32_tuple(iter([0, 1, 0xFFFFFFFF]), "ids"), (0, 1, 0xFFFFFFFF))
+        got = _ffi.check_uint32_tuple([1, Color.RED], "ids")
+        self.assertEqual(got, (1, 7))
+        self.assertIs(type(got[1]), int)  # int subclasses normalized to plain int
+        for bad, exc in (
+            ([1, True], TypeError),
+            ([1, 2.0], TypeError),
+            ([1, "x", -1], TypeError),  # first offending item wins
+            ([1, -1, "x"], ValueError),
+            ([0, 1 << 32], OverflowError),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(exc):
+                    _ffi.check_uint32_tuple(bad, "ids")
+                with self.assertRaises(exc):
+                    for x in bad:
+                        _ffi.check_uint32(x, "ids")
+        with self.assertRaises(OverflowError):
+            _ffi.check_size_tuple([0, _ffi.SIZE_MAX + 1], "lens")
+        self.assertEqual(_ffi.check_size_tuple([_ffi.SIZE_MAX], "lens"), (_ffi.SIZE_MAX,))
+
+    def test_scratch_arrays_reused_grown_and_dropped_on_close(self) -> None:
+        k, s = 8, 33
+        pkts = _make_packets(k, s, seed=0xB3C1)
+        wire = serval.fountain_max_repair_wire_bytes(s)
+        with serval.FountainEncoder(k, s) as enc:
+            enc.encode_block(pkts)
+            state = enc._state
+            outs = [bytearray(wire) for _ in range(3)]
+            self.assertEqual(enc.emit_repair_batch_into(0, outs), [s, s, s])
+            first = state.scratch["out_addrs"][0]
+            self.assertGreaterEqual(len(first), 3)
+            enc.emit_repair_batch_into(5, outs)
+            self.assertIs(state.scratch["out_addrs"][0], first)  # reused, no new array
+            many = [bytearray(wire) for _ in range(200)]
+            lens = enc.emit_repair_batch_into(0, many)
+            grown = state.scratch["out_addrs"][0]
+            self.assertIsNot(grown, first)
+            self.assertGreaterEqual(len(grown), 200)
+            for i in range(200):
+                self.assertEqual(bytes(many[i][: lens[i]]), enc.emit_repair(i), i)
+            # Shrinking count after growth: no stale entries leak into results.
+            two = [bytearray(wire) for _ in range(2)]
+            self.assertEqual(enc.emit_repair_batch_into(7, two), [s, s])
+            self.assertEqual([bytes(b[:s]) for b in two], [enc.emit_repair(7), enc.emit_repair(8)])
+            self.assertIs(state.scratch["out_addrs"][0], grown)
+            # Huge one-off counts are never retained on the handle.
+            with mock.patch.object(_ffi, "_SCRATCH_MAX_CACHED_ITEMS", 4):
+                big = [bytearray(wire) for _ in range(300)]
+                enc.emit_repair_batch_into(0, big)
+                self.assertIs(state.scratch["out_addrs"][0], grown)
+            enc.close()
+            self.assertIsNone(state.scratch)
+        with serval.FountainDecoder(k, s) as dec:
+            ids = list(range(k))
+            out = bytearray(k * s)
+            dec.decode_block_flat_into(ids, b"".join(pkts), out, in_row_stride=s)
+            ids_arr = dec._state.scratch["ids"][0]
+            dec.decode_block_flat_into(ids, b"".join(pkts), out, in_row_stride=s)
+            self.assertIs(dec._state.scratch["ids"][0], ids_arr)
+            self.assertEqual(bytes(out), b"".join(pkts))
+
+    def test_scratch_address_tables_hold_no_buffer_references(self) -> None:
+        k, s = 4, 32
+        pkts = _make_packets(k, s, seed=0xB3C2)
+        with serval.FountainEncoder(k, s) as enc:
+            enc.encode_block(pkts)
+            outs = [array.array("B", bytes(s)) for _ in range(5)]
+            refs = [weakref_ref(o) for o in outs]
+            enc.emit_repair_batch_into(0, outs)
+            del outs
+            gc.collect()
+            self.assertTrue(all(r() is None for r in refs), "scratch retained caller buffers")
+            # Exports are released: a bytearray output can be resized right after the call.
+            ba = bytearray(s)
+            enc.emit_repair_set_into([3], [ba])
+            ba.extend(b"x")
+            self.assertEqual(bytes(ba[:s]), enc.emit_repair(3))
+
+    def test_decode_block_family_error_types_match_native(self) -> None:
+        k, s = 3, 33
+        wire = serval.fountain_max_repair_wire_bytes(s)
+        pkts = _make_packets(k, s, seed=0xB3C3)
+        with serval.FountainEncoder(k, s) as enc:
+            enc.encode_block(pkts)
+            reps = [enc.emit_repair(r) for r in range(4)]
+        row = lambda pid: pkts[pid] if pid < k else reps[pid - k]  # noqa: E731
+        bad = 0xFFFFFFFF  # invalid for non-power-of-two K
+        cases: list[tuple[list[int], list[bytes]]] = [
+            ([0, 1, k + 0], [row(0), row(1), row(k)]),                  # valid
+            ([0, 1, 2], [row(0) + b"\0" * (wire - s), row(1), row(2)]),  # padded source: valid
+            ([0, 1], [row(0), row(1)]),                                   # NEED_MORE
+            ([0, 0], [row(0), row(0)]),                                   # dup beats NEED_MORE
+            ([0, 0, 1], [row(0), row(0), row(1)]),                        # dup at cnt == K
+            ([k + 1, k + 0, k + 1], [row(k + 1), row(k), row(k + 1)]),    # retained repair dup
+            ([0, 1, 2], [row(0)[:-1], row(1), row(2)]),                   # bad length
+            ([0, bad], [row(0)[:-1], row(0)]),                            # row order: size first
+            ([bad, 0], [row(0), row(0)[:-1]]),                            # row order: id first
+            ([0, 1, 2, k + 0], [row(0), row(1), row(2), row(k)]),         # surplus repair: valid
+        ]
+        with serval.FountainDecoder(k, s) as raw, serval.FountainDecoder(k, s) as dec:
+            lib = raw._state.lib
+            for ids, rows in cases:
+                with self.subTest(ids=ids, lens=[len(r) for r in rows]):
+                    n = len(ids)
+                    flat = bytearray(wire * n)
+                    for i, r in enumerate(rows):
+                        flat[i * wire : i * wire + len(r)] = r
+                    lens = [len(r) for r in rows]
+                    flat_c = (ctypes.c_uint8 * len(flat)).from_buffer(flat)
+                    out_c = (ctypes.c_uint8 * (k * s))()
+                    st = lib.serval_fountain_decoder_decode_block_contiguous(
+                        raw._state.ptr, (ctypes.c_uint32 * n)(*ids),
+                        ctypes.cast(flat_c, _ffi.U8_PTR), len(flat), wire,
+                        (ctypes.c_size_t * n)(*lens), n,
+                        ctypes.cast(out_c, _ffi.U8_PTR), k * s, s,
+                    )
+                    del flat_c
+                    native = self._exc_type(lambda: lib.check(st, "raw"))
+                    outs = [bytearray(s) for _ in range(k)]
+                    got = {
+                        "decode_block": self._exc_type(lambda: dec.decode_block(ids, rows)),
+                        "decode_block_into": self._exc_type(lambda: dec.decode_block_into(ids, rows, outs)),
+                        "decode_block_flat_into": self._exc_type(
+                            lambda: dec.decode_block_flat_into(
+                                ids, flat, bytearray(k * s), in_row_stride=wire, packet_lens=lens
+                            )
+                        ),
+                    }
+                    for api, exc in got.items():
+                        self.assertIs(exc, native, f"{api}: {exc} != native {native}")
+                    if native is None:
+                        self.assertEqual([bytes(o) for o in outs], pkts)
+                    else:
+                        self.assertEqual(dec.received_count, 0)
+
+    def test_decode_block_short_count_never_allocates_slab_and_overlap_precedence(self) -> None:
+        k, s = 4, 32
+        pkts = _make_packets(k, s, seed=0xB3C4)
+        with serval.FountainDecoder(k, s) as dec:
+            with mock.patch("serval.fountain.alloc_bytearray", side_effect=AssertionError("slab")):
+                for ids, rows, exc in (
+                    ([0, 1, 2], pkts[:3], serval.ServalNeedMorePacketsError),
+                    ([1, 1], [pkts[1], pkts[1]], serval.ServalDuplicatePacketError),
+                    ([0], [pkts[0][:-1]], serval.ServalInvalidSizeError),
+                ):
+                    with self.assertRaises(exc):
+                        dec.decode_block(ids, rows)
+            # Overlapping in/out spans: an invalid row still reports its ServalError first,
+            # a fully valid set raises the overlap ValueError without entering C.
+            buf = bytearray(b"".join(pkts) + bytes(k * s))
+            mv = memoryview(buf)
+            with mock.patch.object(
+                dec._state.lib, "serval_fountain_decoder_decode_block_contiguous",
+                side_effect=AssertionError("must not enter C"),
+            ):
+                with self.assertRaises(serval.ServalInvalidSizeError):
+                    dec.decode_block_flat_into(
+                        list(range(k)), mv[: k * s], mv[s:], in_row_stride=s,
+                        packet_lens=[s, s, s, s - 1],
+                    )
+                with self.assertRaises(ValueError) as ctx:
+                    dec.decode_block_flat_into(list(range(k)), mv[: k * s], mv[s:], in_row_stride=s)
+                self.assertNotIsInstance(ctx.exception, serval.ServalError)
+            mv.release()
+            # Non-overlapping, valid: decodes correctly after the rejected calls.
+            out = bytearray(k * s)
+            dec.decode_block_flat_into(list(range(k)), b"".join(pkts), out, in_row_stride=s)
+            self.assertEqual(bytes(out), b"".join(pkts))
+
+    def test_emit_repair_set_flat_into_parity_without_per_index_ffi(self) -> None:
+        k, s = 3, 33
+        wire = serval.fountain_max_repair_wire_bytes(s)
+        pkts = _make_packets(k, s, seed=0xB3C5)
+        t = serval.fountain_domain_size(k)
+        hi = 256 - t + 44  # a Tier-16 index (wire = align_up(S, 4))
+        max_rep = serval.fountain_max_repair_count(k)
+        with serval.FountainEncoder(k, s) as enc:
+            enc.encode_block(pkts)
+            lib = enc._state.lib
+            self.assertEqual(serval.fountain_repair_wire_bytes_for_index(s, k, hi), wire)
+
+            def native(idx: list[int], out_len: int, stride: int) -> Optional[type]:
+                n = len(idx)
+                out_c = (ctypes.c_uint8 * max(out_len, 1))()
+                st = lib.serval_fountain_encoder_emit_repair_set_contiguous(
+                    enc._state.ptr, (ctypes.c_uint32 * n)(*idx), n,
+                    ctypes.cast(out_c, _ffi.U8_PTR), out_len, stride, (ctypes.c_size_t * n)(),
+                )
+                return self._exc_type(lambda: lib.check(st, "raw"))
+
+            with mock.patch.object(
+                lib, "serval_fountain_repair_wire_bytes_for_index",
+                side_effect=AssertionError("per-index FFI"),
+            ):
+                for idx, out_len, stride in (
+                    ([0, hi], 2 * s, s),           # Tier-16 row wider than stride
+                    ([0, 1], 2 * s - 1, s),        # O(1) lower bound
+                    ([0, hi], wire + wire - 1, wire),  # exact extent short by 1
+                    ([0, max_rep], 4 * wire, 0),   # capacity
+                    ([hi, max_rep], 2 * s, s),     # row 0 INVALID_SIZE before row 1 CAPACITY_EXCEEDED
+                    ([0, max_rep], 2 * s, s),      # row 0 fits, row 1 CAPACITY_EXCEEDED
+                    ([hi, 0], 2 * wire, 0),        # valid
+                ):
+                    with self.subTest(idx=idx, out_len=out_len, stride=stride):
+                        exp = native(idx, out_len, stride)
+                        got = self._exc_type(
+                            lambda: enc.emit_repair_set_flat_into(idx, bytearray(out_len), row_stride=stride)
+                        )
+                        self.assertIs(got, exp)
+                out = bytearray(2 * wire)
+                lens = enc.emit_repair_set_flat_into([hi, 0], out)
+            self.assertEqual(lens, [wire, s])
+            self.assertEqual(bytes(out[:wire]), enc.emit_repair(hi))
+            self.assertEqual(bytes(out[wire : wire + s]), enc.emit_repair(0))
+
+    def test_pop_recovered_into_direct_zero_copy_and_held_first(self) -> None:
+        cfg = serval.StreamConfig(window_size=32, packet_bytes=40)
+        pkts = _make_packets(32, 40, seed=0xB3C6)
+        lost = [2, 9, 17, 25]
+        enc = serval.StreamEncoder(cfg)
+        dec = serval.StreamDecoder(cfg)
+        with enc, dec:
+            for sq, p in enumerate(pkts):
+                enc.add_source_packet(sq, p)
+                if sq not in lost:
+                    dec.add_source_packet(sq, p)
+            batch = enc.emit_repair_batch(len(lost))
+            dec.add_repair_batch([h for h, _ in batch], [p for _, p in batch])
+            lib = dec._state.lib
+            real = lib.serval_stream_decoder_pop_recovered
+            seen_dst: list[int] = []
+
+            def spy(h: Any, seq_ref: Any, dst: Any, cap: int, wr_ref: Any) -> int:
+                seen_dst.append(ctypes.cast(dst, ctypes.c_void_p).value or 0)
+                return int(real(h, seq_ref, dst, cap, wr_ref))
+
+            # A failed pop_recovered() leaves lost[0] held by the wrapper.
+            with mock.patch.object(serval.stream, "RecoveredPacket", side_effect=MemoryError("oom")):
+                with self.assertRaises(MemoryError):
+                    dec.pop_recovered()
+            out = bytearray(48)
+            out_c = (ctypes.c_uint8 * len(out)).from_buffer(out)
+            out_addr = ctypes.addressof(out_c)
+            del out_c
+            with mock.patch.object(lib, "serval_stream_decoder_pop_recovered", side_effect=spy):
+                self.assertEqual(dec.pop_recovered_into(out), lost[0])  # held: copied, no native pop
+                self.assertEqual(bytes(out[:40]), pkts[lost[0]])
+                self.assertEqual(seen_dst, [])
+                for sq in lost[1:]:
+                    self.assertEqual(dec.pop_recovered_into(out), sq)
+                    self.assertEqual(bytes(out[:40]), pkts[sq])
+                    self.assertEqual(seen_dst[-1], out_addr)  # popped straight into `out`
+                self.assertIsNone(dec.pop_recovered_into(out))
+            self.assertEqual(dec.recovered_count, 0)
+
+    def test_pop_recovered_into_direct_interrupt_requeues_without_loss(self) -> None:
+        cfg = serval.StreamConfig(window_size=32, packet_bytes=40)
+        pkts = _make_packets(32, 40, seed=0xB3C7)
+        lost = [4, 5, 21]
+        enc = serval.StreamEncoder(cfg)
+        dec = serval.StreamDecoder(cfg)
+        with enc, dec:
+            for sq, p in enumerate(pkts):
+                enc.add_source_packet(sq, p)
+                if sq not in lost:
+                    dec.add_source_packet(sq, p)
+            batch = enc.emit_repair_batch(len(lost))
+            dec.add_repair_batch([h for h, _ in batch], [p for _, p in batch])
+            for exc_type in (KeyboardInterrupt, MemoryError):
+                with self.subTest(exc=exc_type.__name__):
+                    lib = dec._state.lib
+                    real = lib.serval_stream_decoder_pop_recovered
+
+                    def fake(*a: Any) -> int:
+                        real(*a)
+                        raise exc_type("interrupted on native return")
+
+                    out = bytearray(40)
+                    with mock.patch.object(lib, "serval_stream_decoder_pop_recovered", side_effect=fake):
+                        with self.assertRaises(exc_type):
+                            dec.pop_recovered_into(out)
+                    out[:] = bytes(40)  # caller scribbles over its buffer: requeue already copied it
+                    seq = dec.pop_recovered_into(out)
+                    expect = lost.pop(0)
+                    self.assertEqual((seq, bytes(out)), (expect, pkts[expect]))
+            rest = [(r.seq, r.data) for r in dec.drain_recovered()]
+            self.assertEqual(rest, [(i, pkts[i]) for i in lost])
+
+    def test_check_uint_tuple_lazy_iterables_and_identity_type_checks(self) -> None:
+        import itertools
+
+        def gen_bad_then_raise() -> Any:
+            yield -1
+            raise RuntimeError("must not be pulled")
+
+        with self.assertRaises(ValueError):
+            _ffi.check_uint32_tuple(gen_bad_then_raise(), "ids")
+        # An unbounded iterator after a bad item is not exhausted first.
+        with self.assertRaises(ValueError):
+            _ffi.check_uint32_tuple(itertools.chain([3, -1], itertools.count()), "ids")
+        with self.assertRaises(TypeError):
+            _ffi.check_uint32_tuple(itertools.chain(["x"], itertools.count()), "ids")
+
+        class UnhashableMeta(type):
+            def __hash__(cls) -> int:
+                raise TypeError("unhashable metaclass")
+
+        class SpoofMeta(type):
+            def __hash__(cls) -> int:
+                return hash(int)
+
+            def __eq__(cls, other: Any) -> bool:
+                return True
+
+        class EvilA(int, metaclass=UnhashableMeta):
+            pass
+
+        class EvilB(int, metaclass=SpoofMeta):
+            def __lt__(self, other: Any) -> bool:
+                raise AssertionError("adversarial comparison must never run")
+
+            __gt__ = __le__ = __ge__ = __lt__
+
+        for vals in ([1, EvilA(5)], (EvilB(5), 1), [EvilB(0xFFFFFFFF)]):
+            with self.subTest(vals=vals):
+                got = _ffi.check_uint32_tuple(vals, "ids")
+                self.assertEqual(got, tuple(int.__index__(v) for v in vals))
+                self.assertTrue(all(type(x) is int for x in got))
+        with self.assertRaises(OverflowError):
+            _ffi.check_uint32_tuple([EvilB(1 << 32)], "ids")
+        k, s = 4, 32
+        with serval.FountainEncoder(k, s) as enc:
+            enc.encode_block(_make_packets(k, s, seed=0xB3C8))
+            self.assertEqual(enc.emit_repair_set([EvilB(2), EvilA(3)]), [enc.emit_repair(2), enc.emit_repair(3)])
+
+    def test_pop_recovered_into_direct_requeue_is_allocation_free_with_large_seq(self) -> None:
+        cfg = serval.StreamConfig(window_size=32, packet_bytes=40)
+        base = (1 << 62) + 12345  # Large seq: boxing it allocates a new Python int.
+        pkts = _make_packets(32, 40, seed=0xB3C9)
+        lost = [base + 3, base + 4, base + 20]
+        enc = serval.StreamEncoder(cfg)
+        dec = serval.StreamDecoder(cfg)
+        with enc, dec:
+            for i, p in enumerate(pkts):
+                enc.add_source_packet(base + i, p)
+                if base + i not in lost:
+                    dec.add_source_packet(base + i, p)
+            batch = enc.emit_repair_batch(len(lost))
+            dec.add_repair_batch([h for h, _ in batch], [p for _, p in batch])
+            out = bytearray(40)
+            self.assertEqual(dec.pop_recovered_into(out), lost[0])  # primes the spare record
+            self.assertEqual(bytes(out), pkts[3])
+            spare = dec._spare
+            self.assertIsNotNone(spare)
+            lib = dec._state.lib
+            real = lib.serval_stream_decoder_pop_recovered
+
+            def fake(*a: Any) -> int:
+                real(*a)
+                raise MemoryError("boxing seq failed")
+
+            with mock.patch.object(lib, "serval_stream_decoder_pop_recovered", side_effect=fake), \
+                    mock.patch.object(serval.StreamDecoder, "_new_record", side_effect=AssertionError("alloc")), \
+                    mock.patch("serval.stream.alloc_bytearray", side_effect=AssertionError("alloc")):
+                with self.assertRaises(MemoryError):
+                    dec.pop_recovered_into(out)
+            self.assertIs(dec._held[0], spare)  # the pre-reserved record now owns the packet
+            self.assertIsNone(dec._spare)
+            out[:] = bytes(40)
+            self.assertEqual(dec.pop_recovered_into(out), lost[1])
+            self.assertEqual(bytes(out), pkts[4])
+            self.assertEqual(dec.pop_recovered_into(out), lost[2])
+            self.assertEqual(bytes(out), pkts[20])
+            self.assertIsNone(dec.pop_recovered_into(out))
+
+    def test_uncached_address_tables_stay_alive_through_native_calls(self) -> None:
+        # With the cache cap lowered, every address table is a one-off owned only by the
+        # caller's (array, pointer) entry: decoded bytes prove C read live tables.
+        k, s = 24, 40
+        pkts = _make_packets(k, s, seed=0xB3CA)
+        with serval.FountainEncoder(k, s) as enc:
+            enc.encode_block(pkts)
+            reps = [enc.emit_repair(r) for r in range(6)]
+            lost = [1, 5, 9, 13, 17, 21]
+            ids = [i for i in range(k) if i not in lost] + [k + r for r in range(6)]
+            rows = [pkts[i] for i in range(k) if i not in lost] + reps
+            deleted: list[int] = []
+            real_alloc = _ffi.alloc_ctypes_array
+
+            def tracking_alloc(elem: Any, count: int, op: str, values: Any = None) -> Any:
+                base = real_alloc(elem, count, op, values)
+                tracked = type("Tracked", (type(base),), {"__del__": lambda self: deleted.append(1)})
+                arr = tracked()
+                ctypes.memmove(arr, base, ctypes.sizeof(base))
+                return arr
+
+            def live_tables_spy(real_fn: Any) -> Any:
+                def spy(*a: Any) -> int:
+                    self.assertEqual(deleted, [], "an address table was freed before the native call")
+                    return int(real_fn(*a))
+                return spy
+
+            with mock.patch.object(_ffi, "_SCRATCH_MAX_CACHED_ITEMS", 2), \
+                    mock.patch.object(_ffi, "_SCRATCH_MIN_ITEMS", 1), \
+                    mock.patch.object(_ffi, "alloc_ctypes_array", side_effect=tracking_alloc):
+                with serval.FountainDecoder(k, s) as dec:
+                    dlib = dec._state.lib
+                    with mock.patch.object(
+                        dlib, "serval_fountain_decoder_decode_block",
+                        side_effect=live_tables_spy(dlib.serval_fountain_decoder_decode_block),
+                    ):
+                        deleted.clear()
+                        self.assertEqual(dec.decode_block(ids, rows), pkts)
+                        deleted.clear()
+                        outs0 = [bytearray(s) for _ in range(k)]
+                        dec.decode_block_into(ids, rows, outs0)
+                        self.assertEqual([bytes(o) for o in outs0], pkts)
+                    for _ in range(3):
+                        gc.collect()
+                        self.assertEqual(dec.decode_block(ids, rows), pkts)
+                        outs = [bytearray(s) for _ in range(k)]
+                        dec.decode_block_into(ids, rows, outs)
+                        self.assertEqual([bytes(o) for o in outs], pkts)
+                        mid = [None if i not in lost else bytearray(s) for i in range(k)]
+                        dec.decode_block_into(ids, rows, mid)
+                        self.assertEqual([bytes(mid[i]) for i in lost], [pkts[i] for i in lost])
+                    self.assertFalse(
+                        any(len(v[0]) > 2 for v in (dec._state.scratch or {}).values()),
+                        "oversized tables must not be cached",
+                    )
+                outs8 = [bytearray(s) for _ in range(8)]
+                self.assertEqual(enc.emit_repair_batch_into(0, outs8), [s] * 8)
+                self.assertEqual([bytes(o) for o in outs8], [enc.emit_repair(r) for r in range(8)])
+                self.assertEqual(enc.emit_repair_set_into(list(range(8)), outs8), [s] * 8)
+                enc2 = serval.FountainEncoder(k, s)
+                with enc2:
+                    enc2.encode_block(pkts)
+                    self.assertEqual(enc2.emit_repair(3), enc.emit_repair(3))
+
+    def test_direct_pop_recovery_uses_no_ctypes_calls(self) -> None:
+        cfg = serval.StreamConfig(window_size=32, packet_bytes=40)
+        pkts = _make_packets(32, 40, seed=0xB3CB)
+        lost = [6, 7]
+        enc = serval.StreamEncoder(cfg)
+        dec = serval.StreamDecoder(cfg)
+        with enc, dec:
+            for i, p in enumerate(pkts):
+                enc.add_source_packet(i, p)
+                if i not in lost:
+                    dec.add_source_packet(i, p)
+            batch = enc.emit_repair_batch(len(lost))
+            dec.add_repair_batch([h for h, _ in batch], [p for _, p in batch])
+            lib = dec._state.lib
+            real = lib.serval_stream_decoder_pop_recovered
+
+            def fake(*a: Any) -> int:
+                real(*a)
+                raise MemoryError("sustained")
+
+            out = memoryview(bytearray(64)).cast("B", shape=[8, 8])  # 2-D writable output
+            with mock.patch.object(lib, "serval_stream_decoder_pop_recovered", side_effect=fake), \
+                    mock.patch.object(serval.stream.ctypes, "memmove", side_effect=AssertionError("ctypes")):
+                with self.assertRaises(MemoryError):
+                    dec.pop_recovered_into(out)
+            flat = bytearray(64)
+            self.assertEqual(dec.pop_recovered_into(flat), 6)
+            self.assertEqual(bytes(flat[:40]), pkts[6])
+            self.assertEqual(dec.pop_recovered_into(flat), 7)
+            self.assertEqual(bytes(flat[:40]), pkts[7])
+            out.release()
+
+    def test_byte_view_normalizes_to_unit_stride_and_releases_temporaries(self) -> None:
+        backing = bytearray(2)
+        strided = memoryview(backing)[::2]  # 1 element, stride 2: still C-contiguous
+        self.assertTrue(strided.c_contiguous)
+        self.assertEqual(strided.strides, (2,))
+        with _ffi.BufferPinSet() as pins:
+            pin = pins.add_writable(strided, name="out")
+            v = pin.byte_view(1)
+            self.assertEqual((v.ndim, v.format, v.strides, v.nbytes), (1, "B", (1,), 1))
+            v[0] = 0x5A
+            v.release()
+        self.assertEqual(backing[0], 0x5A)
+        strided.release()
+        backing.extend(b"x")  # every temporary export is gone
+        grid = bytearray(64)
+        g2 = memoryview(grid).cast("B", shape=[8, 8])
+        with _ffi.BufferPinSet() as pins:
+            pin = pins.add_writable(g2, name="out")
+            v = pin.byte_view(40)
+            self.assertEqual((v.ndim, v.strides, v.nbytes), (1, (1,), 40))
+            v.release()
+        g2.release()
+        grid.extend(b"x")
+        # Direct-pop recovery into a 1-byte strided output (packet_bytes == 1).
+        try:
+            cfg = serval.StreamConfig(window_size=32, packet_bytes=1)
+            enc = serval.StreamEncoder(cfg)
+        except serval.ServalError:
+            return  # packet_bytes == 1 unsupported by this build
+        dec = serval.StreamDecoder(cfg)
+        pkts = [bytes([i * 7 + 1]) for i in range(32)]
+        with enc, dec:
+            for i, p in enumerate(pkts):
+                enc.add_source_packet(i, p)
+                if i != 5:
+                    dec.add_source_packet(i, p)
+            hdr, rep = enc.emit_repair()
+            dec.add_repair_packet(hdr, rep)
+            lib = dec._state.lib
+            real = lib.serval_stream_decoder_pop_recovered
+
+            def fake(*a: Any) -> int:
+                real(*a)
+                raise MemoryError("sustained")
+
+            out_backing = bytearray(2)
+            out = memoryview(out_backing)[::2]
+            with mock.patch.object(lib, "serval_stream_decoder_pop_recovered", side_effect=fake):
+                with self.assertRaises(MemoryError):
+                    dec.pop_recovered_into(out)
+            out.release()
+            got = bytearray(1)
+            self.assertEqual(dec.pop_recovered_into(got), 5)
+            self.assertEqual(bytes(got), pkts[5])
+
+    def test_forced_isa_docstrings_carry_quiescence_warning(self) -> None:
+        for fn in (serval.set_forced_isa, serval.clear_forced_isa):
+            doc = fn.__doc__ or ""
+            self.assertIn("NOT THREAD-SAFE", doc)
+            self.assertIn("quiescence", doc)
+
+
+class TestWaveC4FullAbiCoverage(unittest.TestCase):
+    """Wave C-4 Track C4-6B: 168/168 C ABI v1 bindings, concurrency, framing, and BUG-35."""
+
+    def test_all_168_c_abi_symbols_bound_with_explicit_signatures(self) -> None:
+        import re
+
+        lib = _ffi.get_library()
+        declared = {name for name in dir(lib) if name.startswith("serval_")}
+        bound = {
+            name: getattr(lib, name)
+            for name in declared
+            if callable(getattr(lib, name))
+        }
+        self.assertGreaterEqual(len(bound), 166)
+        for name, fn in bound.items():
+            self.assertIsNotNone(fn.argtypes, f"{name} missing explicit argtypes")
+            self.assertTrue(
+                fn.restype is None or isinstance(fn.restype, type),
+                f"{name} missing explicit restype",
+            )
+        hdr = _PY_DIR.parent.parent / "include" / "serval" / "serval_c.h"
+        if hdr.is_file():
+            text = hdr.read_text(encoding="utf-8")
+            exported = set(
+                re.findall(r"SERVAL_C_API\s+.+?SERVAL_CALL\s+(serval_[a-z0-9_]+)\s*\(", text)
+            )
+            self.assertGreaterEqual(len(exported), 166)
+            self.assertEqual(exported - declared, set())
+            for sym in exported:
+                if hasattr(lib._cdll, sym):
+                    self.assertIn(sym, bound, f"exported symbol {sym} not bound on ServalLib")
+        # Exact signature check on the 2 optional Wave C-4.5 exports when present.
+        set_v = lib.serval_stream_decoder_set_verify_wire_consistency
+        get_v = lib.serval_stream_decoder_get_verify_wire_consistency
+        self.assertEqual(set_v is None, get_v is None, "verify_wire_consistency pair must be atomic")
+        if set_v is not None:
+            self.assertEqual(list(set_v.argtypes), [ctypes.c_void_p, ctypes.c_uint8])
+            self.assertIs(set_v.restype, ctypes.c_int32)
+        if get_v is not None:
+            self.assertEqual(list(get_v.argtypes), [ctypes.c_void_p])
+            self.assertIs(get_v.restype, ctypes.c_int)
+
+        # Verify all 7 C ABI struct sizes AND key field offsets match include/serval/serval_c.h.
+        sz_t = ctypes.sizeof(ctypes.c_size_t)
+        self.assertEqual(ctypes.sizeof(_ffi.CFountainConfig), 24)
+        self.assertEqual(_ffi.CFountainConfig.num_threads.offset, 20)
+        self.assertEqual(ctypes.sizeof(_ffi.CFountainDecodeStats), 40)
+        self.assertEqual(_ffi.CFountainDecodeStats.max_coord.offset, 32)
+        self.assertEqual(ctypes.sizeof(_ffi.CFountainPacketHeader), 16)
+        self.assertEqual(_ffi.CFountainPacketHeader.payload_bytes.offset, 12)
+        self.assertEqual(ctypes.sizeof(_ffi.CStreamConfig), sz_t + 32)
+        self.assertEqual(_ffi.CStreamConfig.window_size.offset, sz_t)
+        self.assertEqual(_ffi.CStreamConfig.num_threads.offset, sz_t + 28)
+        self.assertEqual(ctypes.sizeof(_ffi.CStreamRepairHeader), 32)
+        self.assertEqual(_ffi.CStreamRepairHeader.repair_coord.offset, 24)
+        self.assertEqual(_ffi.CStreamRepairHeader.reserved.offset, 30)
+        self.assertEqual(ctypes.sizeof(_ffi.CStreamCompactFrame), 48)
+        self.assertEqual(_ffi.CStreamCompactFrame.source_seq.offset, 8)
+        self.assertEqual(_ffi.CStreamCompactFrame.repair.offset, 16)
+        self.assertEqual(ctypes.sizeof(_ffi.CStreamDecoderStats), 72)
+        self.assertEqual(_ffi.CStreamDecoderStats.singular_holds.offset, 64)
+
+        # Exact argtypes/restype spot-checks across core, Wave C-4/C-4.5, and Wave D exports.
+        expected_sigs = {
+            "serval_abi_version": ([], ctypes.c_uint32),
+            "serval_thread_pool_create": ([ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int32),
+            "serval_thread_pool_destroy": ([ctypes.c_void_p], ctypes.c_int32),
+            "serval_thread_pool_num_threads": ([ctypes.c_void_p], ctypes.c_uint32),
+            "serval_fountain_encoder_cache_policy": ([ctypes.c_void_p, _ffi.U32_PTR], ctypes.c_int32),
+            "serval_fountain_encoder_const_emit_scratch_bytes": (
+                [ctypes.c_uint32, ctypes.c_size_t, ctypes.c_uint32],
+                ctypes.c_size_t,
+            ),
+            "serval_fountain_decode_block_scratch_bytes": (
+                [
+                    ctypes.c_uint32,
+                    ctypes.c_size_t,
+                    ctypes.c_uint32,
+                    ctypes.POINTER(_ffi.CFountainConfig),
+                    ctypes.c_uint32,
+                ],
+                ctypes.c_size_t,
+            ),
+            "serval_stream_decoder_copy_source_packet": (
+                [
+                    ctypes.c_void_p,
+                    ctypes.c_uint64,
+                    _ffi.U8_PTR,
+                    ctypes.c_size_t,
+                    _ffi.SIZE_PTR,
+                ],
+                ctypes.c_int32,
+            ),
+        }
+        for sym, (exp_args, exp_res) in expected_sigs.items():
+            fn = getattr(lib, sym)
+            self.assertEqual(list(fn.argtypes), exp_args, f"{sym} argtypes mismatch")
+            self.assertIs(fn.restype, exp_res, f"{sym} restype mismatch")
+
+        # Wave D 32 additive exports: every group must be atomic (all-or-none), and every
+        # symbol in each exported group has its exact argtypes/restype pinned independently.
+        for group_name, group_syms in _ffi._ATOMIC_EXTENSION_GROUPS:
+            present_n = sum(1 for s in group_syms if getattr(lib, s) is not None)
+            self.assertIn(
+                present_n,
+                (0, len(group_syms)),
+                f"extension group {group_name} partially bound ({present_n}/{len(group_syms)})",
+            )
+
+        c_void_p = ctypes.c_void_p
+        c_void_pp = ctypes.POINTER(ctypes.c_void_p)
+        c_int = ctypes.c_int
+        c_int32 = ctypes.c_int32
+        c_uint32 = ctypes.c_uint32
+        c_size_t = ctypes.c_size_t
+        c_char_p = ctypes.c_char_p
+        c_cfg_p = ctypes.POINTER(_ffi.CFountainConfig)
+        c_stats_p = ctypes.POINTER(_ffi.CFountainDecodeStats)
+
+        wave_d_group_sigs: tuple[tuple[tuple[str, ...], dict[str, tuple[list[Any], Any]]], ...] = (
+            (
+                _ffi._EXT_FOUNTAIN_INCREMENTAL_REBASE,
+                {
+                    "serval_fountain_encoder_workspace_bytes_ex": (
+                        [c_uint32, c_size_t, c_cfg_p, c_uint32, c_int],
+                        c_size_t,
+                    ),
+                    "serval_fountain_encoder_create_ex": (
+                        [c_uint32, c_size_t, c_cfg_p, c_uint32, c_int, c_void_p, c_void_pp],
+                        c_int32,
+                    ),
+                    "serval_fountain_encoder_reset_ex": (
+                        [c_void_p, c_uint32, c_size_t, c_cfg_p, c_uint32, c_int],
+                        c_int32,
+                    ),
+                    "serval_fountain_encoder_incremental_epoch_rebase": ([c_void_p], c_int),
+                },
+            ),
+            (
+                _ffi._EXT_FOUNTAIN_RANDOM_REPAIR_INDEX,
+                {
+                    "serval_random_repair_index_mode_name": ([c_uint32], c_char_p),
+                    "serval_fountain_random_repair_index_workspace_bytes": (
+                        [c_uint32, c_size_t, c_uint32],
+                        c_size_t,
+                    ),
+                    "serval_fountain_random_repair_index_init_scratch_bytes": (
+                        [c_uint32, c_size_t, c_uint32, c_uint32],
+                        c_size_t,
+                    ),
+                    "serval_fountain_random_repair_index_emit_scratch_bytes": (
+                        [c_uint32, c_size_t, c_uint32, c_uint32],
+                        c_size_t,
+                    ),
+                    "serval_fountain_random_repair_index_create": (
+                        [c_void_p, c_uint32, c_void_p, c_void_p, c_size_t, c_void_pp],
+                        c_int32,
+                    ),
+                    "serval_fountain_random_repair_index_destroy": ([c_void_p], c_int32),
+                    "serval_fountain_random_repair_index_emit_repair": (
+                        [
+                            c_void_p,
+                            c_uint32,
+                            _ffi.U8_PTR,
+                            c_size_t,
+                            _ffi.SIZE_PTR,
+                            c_void_p,
+                            c_void_p,
+                            c_size_t,
+                        ],
+                        c_int32,
+                    ),
+                    "serval_fountain_random_repair_index_source_count": ([c_void_p], c_uint32),
+                    "serval_fountain_random_repair_index_domain_size": ([c_void_p], c_uint32),
+                    "serval_fountain_random_repair_index_packet_bytes": ([c_void_p], c_size_t),
+                    "serval_fountain_random_repair_index_mode": (
+                        [c_void_p, _ffi.U32_PTR],
+                        c_int32,
+                    ),
+                },
+            ),
+            (
+                _ffi._EXT_FOUNTAIN_VERIFY_EXTRA,
+                {
+                    "serval_fountain_decoder_verify_extra_scratch_bytes": (
+                        [c_uint32, c_size_t, c_cfg_p, c_uint32],
+                        c_size_t,
+                    ),
+                    "serval_fountain_decoder_verify_extra_packet": (
+                        [
+                            c_void_p,
+                            c_uint32,
+                            _ffi.U8_PTR,
+                            c_size_t,
+                            _ffi.INT_PTR,
+                            c_void_p,
+                            c_void_p,
+                            c_size_t,
+                        ],
+                        c_int32,
+                    ),
+                },
+            ),
+            (
+                _ffi._EXT_FOUNTAIN_DECODE_PLAN,
+                {
+                    "serval_fountain_decode_plan_workspace_bytes": (
+                        [c_uint32, _ffi.U32_PTR, c_uint32, c_cfg_p],
+                        c_size_t,
+                    ),
+                    "serval_fountain_decode_plan_init_scratch_bytes": (
+                        [c_uint32, _ffi.U32_PTR, c_uint32, c_cfg_p, c_uint32],
+                        c_size_t,
+                    ),
+                    "serval_fountain_decode_plan_stripe_scratch_bytes": (
+                        [c_uint32, c_size_t, c_uint32, c_cfg_p, c_uint32],
+                        c_size_t,
+                    ),
+                    "serval_fountain_decode_plan_plan_stripe_scratch_bytes": (
+                        [c_void_p, c_size_t, c_uint32],
+                        c_size_t,
+                    ),
+                    "serval_fountain_decode_plan_create": (
+                        [
+                            c_uint32,
+                            _ffi.U32_PTR,
+                            c_uint32,
+                            c_cfg_p,
+                            c_void_p,
+                            c_void_p,
+                            c_size_t,
+                            c_void_pp,
+                        ],
+                        c_int32,
+                    ),
+                    "serval_fountain_decode_plan_destroy": ([c_void_p], c_int32),
+                    "serval_fountain_decode_plan_decode_stripe": (
+                        [
+                            c_void_p,
+                            c_size_t,
+                            _ffi.U8_PTR_PTR,
+                            _ffi.SIZE_PTR,
+                            c_uint32,
+                            _ffi.U8_PTR_PTR,
+                            c_uint32,
+                            c_void_p,
+                            c_void_p,
+                            c_size_t,
+                            c_stats_p,
+                        ],
+                        c_int32,
+                    ),
+                    "serval_fountain_decode_plan_decode_stripe_contiguous": (
+                        [
+                            c_void_p,
+                            c_size_t,
+                            _ffi.U8_PTR,
+                            c_size_t,
+                            c_size_t,
+                            _ffi.SIZE_PTR,
+                            c_uint32,
+                            _ffi.U8_PTR,
+                            c_size_t,
+                            c_size_t,
+                            c_void_p,
+                            c_void_p,
+                            c_size_t,
+                            c_stats_p,
+                        ],
+                        c_int32,
+                    ),
+                    "serval_fountain_decode_plan_source_count": ([c_void_p], c_uint32),
+                    "serval_fountain_decode_plan_domain_size": ([c_void_p], c_uint32),
+                    "serval_fountain_decode_plan_input_packet_count": ([c_void_p], c_uint32),
+                    "serval_fountain_decode_plan_lost_source_count": ([c_void_p], c_uint32),
+                    "serval_fountain_decode_plan_dense_block_count": ([c_void_p], c_uint32),
+                    "serval_fountain_decode_plan_sparse_repair_count": ([c_void_p], c_uint32),
+                    "serval_fountain_decode_plan_active_tier": ([c_void_p], c_uint32),
+                },
+            ),
+        )
+        wave_d_present_total = 0
+        for group_syms, group_sig_map in wave_d_group_sigs:
+            self.assertEqual(set(group_sig_map.keys()), set(group_syms))
+            if _ffi.has_extension_group(lib, group_syms):
+                wave_d_present_total += len(group_syms)
+                for sym, (exp_args, exp_res) in group_sig_map.items():
+                    fn = getattr(lib, sym)
+                    self.assertIsNotNone(fn, f"{sym} missing on Wave D library")
+                    self.assertEqual(list(fn.argtypes), exp_args, f"{sym} argtypes mismatch")
+                    self.assertIs(fn.restype, exp_res, f"{sym} restype mismatch")
+        if wave_d_present_total == 32:
+            self.assertEqual(len(bound), 200)
+
+    def test_thread_pool_lifecycle_attachment_and_outlives_pool_close(self) -> None:
+        # Invalid counts and non-copyability.
+        with self.assertRaises(serval.ServalInvalidArgumentError):
+            serval.ThreadPool(serval.SERVAL_MAX_THREADS + 1)
+        with self.assertRaises(ValueError):
+            serval.ThreadPool(-1)
+        with self.assertRaises(TypeError):
+            serval.ThreadPool(True)  # type: ignore[arg-type]
+
+        with serval.ThreadPool(0) as p0, serval.ThreadPool(1) as p1:
+            self.assertEqual(p0.num_threads, 1)
+            self.assertEqual(p1.num_threads, 1)
+            with self.assertRaises(TypeError):
+                copy.copy(p0)
+            with self.assertRaises(TypeError):
+                copy.deepcopy(p0)
+            with self.assertRaises(TypeError):
+                p0.__init__(2)  # type: ignore[misc]
+
+        uninit = serval.ThreadPool.__new__(serval.ThreadPool)
+        self.assertTrue(uninit.closed)
+        uninit.close()
+        with self.assertRaises(serval.ServalClosedError):
+            _ = uninit.num_threads
+        with self.assertRaises(serval.ServalClosedError):
+            serval.FountainEncoder(4, 32, pool=uninit)
+        with self.assertRaises(TypeError):
+            serval.FountainEncoder(4, 32, pool="bad")  # type: ignore[arg-type]
+
+        # Attach one shared ThreadPool(4) across all 4 codec handles, then close pool early!
+        pool = serval.ThreadPool(4)
+        self.assertEqual(pool.num_threads, 4)
+        k, s = 16, 65
+        pkts = _make_packets(k, s, seed=0xC401)
+        scfg = serval.StreamConfig(window_size=32, packet_bytes=48, num_threads=1)
+        spkts = _make_packets(32, 48, seed=0xC402)
+        enc = serval.FountainEncoder(k, s, num_threads=1, pool=pool)
+        dec = serval.FountainDecoder(k, s, num_threads=1, pool=pool)
+        senc = serval.StreamEncoder(scfg, pool=pool)
+        sdec = serval.StreamDecoder(scfg, pool=pool)
+        with enc, dec, senc, sdec:
+            self.assertEqual(enc.num_threads, 4)
+            self.assertEqual(dec.num_threads, 4)
+            self.assertEqual(senc.num_threads, 4)
+            self.assertEqual(sdec.num_threads, 4)
+
+            # Closing the Python ThreadPool wrapper while attached handles live MUST be safe.
+            pool.close()
+            self.assertTrue(pool.closed)
+            pool.close()  # Idempotent.
+            with self.assertRaises(serval.ServalClosedError):
+                _ = pool.num_threads
+            with self.assertRaises(serval.ServalClosedError):
+                serval.FountainDecoder(k, s, pool=pool)
+
+            # All 4 attached handles continue operating bit-exact (including across reset()).
+            enc.encode_block(pkts)
+            reps = enc.emit_repair_batch(0, 6)
+            ids = list(range(6, k)) + [serval.fountain_repair_packet_id(k, r) for r in range(6)]
+            self.assertEqual(dec.decode_block(ids, pkts[6:] + reps), pkts)
+            enc.reset(k, s)
+            dec.reset(k, s)
+            self.assertEqual(enc.num_threads, 4)
+            self.assertEqual(dec.num_threads, 4)
+            enc.encode_block(pkts)
+            self.assertEqual(dec.decode_block(ids, pkts[6:] + enc.emit_repair_batch(0, 6)), pkts)
+
+            lost = {4, 11, 19}
+            for seq, p in enumerate(spkts):
+                senc.add_source_packet(seq, p)
+                if seq not in lost:
+                    sdec.add_source_packet(seq, p)
+            batch = senc.emit_repair_batch(len(lost))
+            sdec.add_repair_batch([h for h, _ in batch], [p for _, p in batch])
+            recs = {r.seq: r.data for r in sdec.drain_recovered()}
+            self.assertEqual(recs, {i: spkts[i] for i in lost})
+            senc.reset()
+            sdec.reset()
+            self.assertEqual(senc.num_threads, 4)
+            self.assertEqual(sdec.num_threads, 4)
+
+        # Cross-library ThreadPool mismatch is rejected cleanly.
+        with serval.ThreadPool(2) as p_real:
+            other_lib = object()
+            with mock.patch.object(p_real._state, "lib", other_lib):
+                with self.assertRaises(serval.ServalInvalidArgumentError):
+                    serval.FountainEncoder(4, 32, pool=p_real)
+                with self.assertRaises(serval.ServalInvalidArgumentError):
+                    serval.fountain_decode_block(4, 32, [0, 1, 2, 3], _make_packets(4, 32), pool=p_real)
+
+    def test_fountain_cache_policies_sizing_and_transactional_reset(self) -> None:
+        ws_full = serval.fountain_encoder_workspace_bytes(
+            1024, 1408, cache_policy=serval.FountainCachePolicy.FULL
+        )
+        ws_nodfs = serval.fountain_encoder_workspace_bytes(
+            1024, 1408, cache_policy=serval.FountainCachePolicy.NO_DFS
+        )
+        ws_min = serval.fountain_encoder_workspace_bytes(
+            1024, 1408, cache_policy=serval.FountainCachePolicy.MINIMAL
+        )
+        self.assertGreater(ws_full, ws_nodfs)
+        self.assertGreater(ws_nodfs, ws_min)
+        self.assertGreater(ws_min, 0)
+        for pol in serval.FountainCachePolicy:
+            sc = serval.fountain_encoder_emit_scratch_bytes(
+                1024, 1408, max_threads=4, cache_policy=pol
+            )
+            self.assertGreater(sc, 0)
+        self.assertEqual(serval.fountain_encoder_workspace_bytes(0, 1408), 0)
+        self.assertEqual(serval.fountain_encoder_workspace_bytes(16, 1408, cache_policy=99), 0)
+        self.assertEqual(
+            serval.fountain_encoder_workspace_bytes(
+                16, 1408, config=serval.FountainConfig(num_threads=999)
+            ),
+            0,
+        )
+        self.assertEqual(serval.fountain_encoder_emit_scratch_bytes(0, 1408), 0)
+        self.assertEqual(serval.fountain_encoder_emit_scratch_bytes(16, 1408, cache_policy=99), 0)
+        with self.assertRaises(TypeError):
+            serval.fountain_encoder_workspace_bytes(16, 64, config="bad")  # type: ignore[arg-type]
+
+        # Bit-exact repair parity across FULL / NO_DFS / MINIMAL and across Tier 1 / 2 / 3.
+        k, s = 12, 33
+        pkts = _make_packets(k, s, seed=0xC403)
+        probe_indices = [0, 5, 240, 300, 70_000]
+        ref_reps: Optional[list[bytes]] = None
+        for pol in serval.FountainCachePolicy:
+            with serval.FountainEncoder(k, s, cache_policy=pol) as enc:
+                self.assertEqual(enc.cache_policy, pol)
+                enc.encode_block(pkts)
+                reps = [enc.emit_repair(r) for r in probe_indices]
+                if ref_reps is None:
+                    ref_reps = reps
+                else:
+                    self.assertEqual(reps, ref_reps, f"policy={pol}")
+
+        # Transactional reset_with_policy + preserving policy when cache_policy=None.
+        with serval.ThreadPool(2) as pool:
+            with serval.FountainEncoder(
+                k, s, cache_policy=serval.FountainCachePolicy.NO_DFS, pool=pool
+            ) as enc:
+                self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.NO_DFS)
+                self.assertEqual(enc.num_threads, 2)
+                enc.encode_block(pkts)
+                # Failed reset with invalid policy or invalid k keeps prior state & policy intact.
+                with self.assertRaises(serval.ServalInvalidArgumentError):
+                    enc.reset(k, s, cache_policy=99)
+                self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.NO_DFS)
+                self.assertTrue(enc.finalized)
+                self.assertEqual([enc.emit_repair(r) for r in probe_indices], ref_reps)
+
+                # Reset without cache_policy preserves NO_DFS.
+                enc.reset(k, s)
+                self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.NO_DFS)
+
+                # Reset switching policy NO_DFS -> MINIMAL -> FULL works bit-exact.
+                enc.reset(k, s, cache_policy=serval.FountainCachePolicy.MINIMAL)
+                self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.MINIMAL)
+                enc.encode_block(pkts)
+                self.assertEqual([enc.emit_repair(r) for r in probe_indices], ref_reps)
+
+                enc.reset(k, s, cache_policy=serval.FountainCachePolicy.FULL)
+                self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.FULL)
+                enc.encode_block(pkts)
+                self.assertEqual([enc.emit_repair(r) for r in probe_indices], ref_reps)
+
+    def test_fountain_const_emit_all_variants_scratch_errors_and_concurrency(self) -> None:
+        k, s = 12, 33  # odd S: Tier 1 = 33 B, Tier 2/3 = 36 B
+        wire = serval.fountain_max_repair_wire_bytes(s)
+        pkts = _make_packets(k, s, seed=0xC404)
+        t = serval.fountain_domain_size(k)
+        # Cross-tier indices: Tier 1 (0, 5) + Tier 2 (256 - t + 10) + Tier 3 (70_000)
+        hi_t2 = 256 - t + 10
+        sparse = [70_000, 0, hi_t2, 5, 0]  # unsorted, cross-tier, duplicate
+
+        # Sizing helpers sanity + invalid returns 0.
+        sc_one = serval.fountain_encoder_const_emit_scratch_bytes(k, s, max_threads=1)
+        sc_batch = serval.fountain_encoder_const_emit_batch_scratch_bytes(k, s, 6, max_threads=4)
+        sc_set = serval.fountain_encoder_const_emit_set_scratch_bytes(k, s, len(sparse), max_threads=4)
+        self.assertGreaterEqual(sc_one, 64)
+        self.assertGreaterEqual(sc_batch, 64)
+        self.assertGreater(sc_set, 0)
+        self.assertEqual(serval.fountain_encoder_const_emit_set_scratch_bytes(k, s, 0), 0)
+        self.assertEqual(serval.fountain_encoder_const_emit_scratch_bytes(0, s), 0)
+
+        with serval.FountainEncoder(k, s) as enc, serval.ThreadPool(4) as pool:
+            # Unfinalized errors (including count == 0).
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc.emit_repair_const(0)
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc.emit_repair_into_const(0, bytearray(wire))
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc.emit_repair_batch_const(0, 0)
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc.emit_repair_batch_into_const(0, [])
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc.emit_repair_batch_flat_into_const(0, 0, bytearray(wire))
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc.emit_repair_set_const([])
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc.emit_repair_set_into_const([], [])
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc.emit_repair_set_flat_into_const([], bytearray(wire))
+
+            enc.encode_block(pkts)
+            # Zero-mutation baseline: capture emitted_repairs & active_tier before const calls.
+            self.assertEqual(enc.emitted_repairs, 0)
+            base_tier = enc.active_tier
+
+            # Unaligned caller scratch slices + None scratch + pool/no-pool.
+            sc1_raw = bytearray(sc_one + 13)
+            sc1_unaligned = memoryview(sc1_raw)[5 : 5 + sc_one]
+            scb_raw = bytearray(sc_batch + 17)
+            scb_unaligned = memoryview(scb_raw)[3 : 3 + sc_batch]
+            scs_raw = bytearray(sc_set + 19)
+            scs_unaligned = memoryview(scs_raw)[7 : 7 + sc_set]
+
+            # 1. Single const (alloc + into), across Tier 1 & Tier 3.
+            r0_c = enc.emit_repair_const(0, scratch=sc1_unaligned)
+            r3_c = enc.emit_repair_const(70_000, scratch=None)
+            self.assertEqual(len(r0_c), s)
+            self.assertEqual(len(r3_c), wire)
+            out1 = bytearray(wire)
+            self.assertEqual(enc.emit_repair_into_const(0, out1, scratch=sc1_unaligned), s)
+            self.assertEqual(bytes(out1[:s]), r0_c)
+            self.assertEqual(enc.emit_repair_into_const(70_000, out1, scratch=None), wire)
+            self.assertEqual(bytes(out1[:wire]), r3_c)
+
+            # 2. Batch const (alloc + into + flat_into), crossing Tier 1 -> Tier 2 boundary!
+            b_start = 256 - t - 3
+            b_cnt = 6
+            b_alloc = enc.emit_repair_batch_const(b_start, b_cnt, pool=pool, scratch=scb_unaligned)
+            self.assertEqual([len(x) for x in b_alloc], [s, s, s, wire, wire, wire])
+            b_outs = [bytearray(wire) for _ in range(b_cnt)]
+            b_lens = enc.emit_repair_batch_into_const(b_start, b_outs, pool=pool, scratch=scb_unaligned)
+            self.assertEqual(b_lens, [len(x) for x in b_alloc])
+            self.assertEqual([bytes(o[:n]) for o, n in zip(b_outs, b_lens)], b_alloc)
+            b_flat = bytearray(b_cnt * 40)
+            bf_lens = enc.emit_repair_batch_flat_into_const(
+                b_start, b_cnt, b_flat, row_stride=40, pool=pool, scratch=scb_unaligned
+            )
+            self.assertEqual(bf_lens, b_lens)
+            self.assertEqual([bytes(b_flat[i * 40 : i * 40 + bf_lens[i]]) for i in range(b_cnt)], b_alloc)
+
+            # 3. Set const (alloc + into + flat_into).
+            s_alloc = enc.emit_repair_set_const(sparse, pool=pool, scratch=scs_unaligned)
+            s_outs = [bytearray(wire) for _ in sparse]
+            s_lens = enc.emit_repair_set_into_const(sparse, s_outs, pool=pool, scratch=scs_unaligned)
+            self.assertEqual([bytes(o[:n]) for o, n in zip(s_outs, s_lens)], s_alloc)
+            s_flat = bytearray(len(sparse) * 44)
+            sf_lens = enc.emit_repair_set_flat_into_const(
+                sparse, s_flat, row_stride=44, pool=pool, scratch=scs_unaligned
+            )
+            self.assertEqual(sf_lens, s_lens)
+            self.assertEqual(
+                [bytes(s_flat[i * 44 : i * 44 + sf_lens[i]]) for i in range(len(sparse))],
+                s_alloc,
+            )
+
+            # Count == 0 succeeds cleanly on finalized encoder.
+            self.assertEqual(enc.emit_repair_batch_const(0, 0, pool=pool, scratch=scb_unaligned), [])
+            self.assertEqual(enc.emit_repair_batch_into_const(0, [], pool=pool), [])
+            self.assertEqual(enc.emit_repair_batch_flat_into_const(0, 0, bytearray(1), pool=pool), [])
+            self.assertEqual(enc.emit_repair_set_const([], pool=pool), [])
+            self.assertEqual(enc.emit_repair_set_into_const([], [], pool=pool), [])
+            self.assertEqual(enc.emit_repair_set_flat_into_const([], bytearray(1), pool=pool), [])
+
+            # ZERO encoder mutation across ALL const calls (even after Tier-3 emit!).
+            self.assertEqual(enc.emitted_repairs, 0)
+            self.assertEqual(enc.active_tier, base_tier)
+
+            # Error cases: empty scratch, read-only scratch, scratch overlapping out, bad idx/size.
+            with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                enc.emit_repair_into_const(0, bytearray(wire), scratch=bytearray())
+            with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                enc.emit_repair_batch_const(0, 2, scratch=bytearray(8))
+            with self.assertRaises(TypeError):
+                enc.emit_repair_into_const(0, bytearray(wire), scratch=bytes(sc_one))
+            shared_buf = bytearray(max(wire, sc_one))
+            with self.assertRaises(ValueError):
+                enc.emit_repair_into_const(0, shared_buf, scratch=shared_buf)
+            with self.assertRaises(ValueError):
+                enc.emit_repair_batch_flat_into_const(0, 2, shared_buf, scratch=shared_buf)
+            with self.assertRaises(ValueError):
+                enc.emit_repair_set_flat_into_const([0, 1], shared_buf, scratch=shared_buf)
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                enc.emit_repair_const(serval.fountain_max_repair_count(k))
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc.emit_repair_into_const(hi_t2, bytearray(s))  # Tier 2 needs align_up(33, 4)=36
+            with mock.patch("serval.fountain.alloc_ctypes_array", side_effect=AssertionError("alloc")):
+                with self.assertRaises(serval.ServalInvalidSizeError):
+                    enc.emit_repair_batch_flat_into_const(0, 100_000_000, bytearray(16))
+                with self.assertRaises(serval.ServalInvalidSizeError):
+                    enc.emit_repair_set_flat_into_const([0] * 100_000, bytearray(16))
+
+            # Compare bit-exact against mutable emit_repair* (after checking zero mutation!).
+            self.assertEqual(enc.emit_repair(0), r0_c)
+            self.assertEqual(enc.emit_repair(70_000), r3_c)
+            self.assertEqual(enc.emit_repair_batch(b_start, b_cnt), b_alloc)
+            self.assertEqual(enc.emit_repair_set(sparse), s_alloc)
+
+            # Release views before closing.
+            sc1_unaligned.release()
+            scb_unaligned.release()
+            scs_unaligned.release()
+
+            # 4. True multi-threaded concurrency on ONE finalized encoder + shared ThreadPool!
+            #    Also prove two threads enter shared_lock simultaneously (not serialized).
+            entered = threading.Barrier(2, timeout=5.0)
+            real_emit = enc._state.lib.serval_fountain_encoder_emit_repair_const
+
+            def concurrent_probe(*a: Any) -> int:
+                entered.wait()
+                return int(real_emit(*a))
+
+            errs_probe: list[BaseException] = []
+            with mock.patch.object(
+                enc._state.lib, "serval_fountain_encoder_emit_repair_const", side_effect=concurrent_probe
+            ):
+                def run_probe() -> None:
+                    try:
+                        self.assertEqual(enc.emit_repair_const(0), r0_c)
+                    except BaseException as exc:
+                        errs_probe.append(exc)
+
+                t1 = threading.Thread(target=run_probe)
+                t2 = threading.Thread(target=run_probe)
+                t1.start()
+                t2.start()
+                t1.join(timeout=10.0)
+                t2.join(timeout=10.0)
+                self.assertFalse(t1.is_alive(), "concurrent_probe t1 hung")
+                self.assertFalse(t2.is_alive(), "concurrent_probe t2 hung")
+            self.assertEqual(errs_probe, [], "const emit serialized instead of running concurrently")
+
+            # 8-thread stress across const single/batch/set + properties with shared pool.
+            n_threads = 8
+            start_bar = threading.Barrier(n_threads, timeout=10.0)
+            stress_errs: list[BaseException] = []
+
+            def stress_worker(tid: int) -> None:
+                try:
+                    sc_local = bytearray(max(sc_one, sc_batch, sc_set))
+                    start_bar.wait()
+                    for rnd in range(8):
+                        if (tid + rnd) % 3 == 0:
+                            self.assertEqual(enc.emit_repair_const(0, scratch=sc_local), r0_c)
+                        elif (tid + rnd) % 3 == 1:
+                            self.assertEqual(
+                                enc.emit_repair_batch_const(b_start, b_cnt, pool=pool, scratch=sc_local),
+                                b_alloc,
+                            )
+                        else:
+                            self.assertEqual(
+                                enc.emit_repair_set_const(sparse, pool=pool, scratch=sc_local),
+                                s_alloc,
+                            )
+                        self.assertTrue(enc.finalized)
+                        self.assertEqual(enc.source_count, k)
+                        self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.FULL)
+                except BaseException as exc:
+                    stress_errs.append(exc)
+
+            threads = [threading.Thread(target=stress_worker, args=(i,)) for i in range(n_threads)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=30.0)
+                self.assertFalse(th.is_alive(), "stress_worker thread hung")
+            self.assertEqual(stress_errs, [])
+
+        # Deterministic active-borrow vs pool.close() overlap proof: close() MUST wait
+        # until the in-flight borrowed C call returns, then complete and reject later borrows.
+        with serval.FountainEncoder(k, s) as enc:
+            enc.encode_block(pkts)
+            det_pool = serval.ThreadPool(2)
+            in_call_ev = threading.Event()
+            release_call_ev = threading.Event()
+            det_errs: list[BaseException] = []
+            det_res: list[list[bytes]] = []
+            real_batch_const = enc._state.lib.serval_fountain_encoder_emit_repair_batch_contiguous_const
+
+            def slow_borrowed_emit(*args: Any) -> int:
+                in_call_ev.set()
+                if not release_call_ev.wait(timeout=5.0):
+                    raise TimeoutError("release_call_ev timed out")
+                return int(real_batch_const(*args))
+
+            with mock.patch.object(
+                enc._state.lib,
+                "serval_fountain_encoder_emit_repair_batch_contiguous_const",
+                side_effect=slow_borrowed_emit,
+            ):
+                def run_borrow() -> None:
+                    try:
+                        det_res.append(enc.emit_repair_batch_const(0, 4, pool=det_pool))
+                    except BaseException as exc:
+                        det_errs.append(exc)
+
+                def run_close() -> None:
+                    try:
+                        det_pool.close()
+                    except BaseException as exc:
+                        det_errs.append(exc)
+
+                tb = threading.Thread(target=run_borrow)
+                tc = threading.Thread(target=run_close)
+                tb.start()
+                self.assertTrue(in_call_ev.wait(timeout=5.0), "borrower never entered C call")
+                tc.start()
+                deadline = time.monotonic() + 5.0
+                prw = det_pool._state.lock
+                parked = False
+                while time.monotonic() < deadline:
+                    with prw._lock:
+                        if prw._waiting_writers:
+                            parked = True
+                            break
+                    if not tc.is_alive():
+                        break
+                    time.sleep(0.001)
+                self.assertTrue(
+                    parked and tc.is_alive(),
+                    "pool.close() did not park in _waiting_writers while active borrow held shared lock",
+                )
+                release_call_ev.set()
+                tb.join(timeout=10.0)
+                tc.join(timeout=10.0)
+                self.assertFalse(tb.is_alive(), "borrower thread hung")
+                self.assertFalse(tc.is_alive(), "closer thread hung")
+            self.assertEqual(det_errs, [])
+            self.assertEqual(len(det_res), 1)
+            self.assertEqual(len(det_res[0]), 4)
+            self.assertTrue(det_pool.closed)
+            with self.assertRaises(serval.ServalClosedError):
+                enc.emit_repair_batch_const(0, 4, pool=det_pool)
+
+            # Multi-worker pool.close() stress storm (wait for a real completed borrow first).
+            race_pool = serval.ThreadPool(2)
+            race_errs: list[BaseException] = []
+            stop_ev = threading.Event()
+            first_ok_ev = threading.Event()
+
+            def borrower() -> None:
+                while not stop_ev.is_set():
+                    try:
+                        got = enc.emit_repair_batch_const(0, 4, pool=race_pool)
+                        self.assertEqual(len(got), 4)
+                        first_ok_ev.set()
+                    except serval.ServalClosedError:
+                        return
+                    except BaseException as exc:
+                        race_errs.append(exc)
+                        return
+
+            workers = [threading.Thread(target=borrower) for _ in range(4)]
+            for w in workers:
+                w.start()
+            self.assertTrue(first_ok_ev.wait(timeout=5.0), "no borrower completed before close")
+            race_pool.close()
+            stop_ev.set()
+            for w in workers:
+                w.join(timeout=10.0)
+                self.assertFalse(w.is_alive(), "race borrower thread hung")
+            self.assertEqual(race_errs, [])
+
+    def test_stateless_fountain_decode_block_all_variants_errors_and_concurrency(self) -> None:
+        k, s = 12, 33
+        wire = serval.fountain_max_repair_wire_bytes(s)
+        pkts = _make_packets(k, s, seed=0xC405)
+        with serval.FountainEncoder(k, s) as enc:
+            enc.encode_block(pkts)
+            t = serval.fountain_domain_size(k)
+            r_idx = [0, 1, 256 - t + 4, 70_000, 70_001]  # Tier 1 + Tier 2 + Tier 3
+            reps = enc.emit_repair_set(r_idx)
+        lost = {1, 3, 6, 8, 11}
+        surv_ids = [i for i in range(k) if i not in lost]
+        ids = surv_ids + [serval.fountain_repair_packet_id(k, r) for r in r_idx]
+        rows = [pkts[i] for i in surv_ids] + reps
+
+        sc_need = serval.fountain_decode_block_scratch_bytes(k, s, packet_count=len(ids), max_threads=4)
+        self.assertGreater(sc_need, 0)
+        self.assertEqual(serval.fountain_decode_block_scratch_bytes(0, s), 0)
+        sc_raw = bytearray(sc_need + 21)
+        sc_view = memoryview(sc_raw)[5 : 5 + sc_need]
+
+        with serval.ThreadPool(4) as pool:
+            # 1. Allocating stateless decode (with scratch + pool, and with scratch=None).
+            rec1, st1 = serval.fountain_decode_block(k, s, ids, rows, pool=pool, scratch=sc_view)
+            self.assertEqual(rec1, pkts)
+            self.assertEqual(st1.k, k)
+            self.assertEqual(st1.lost_source_count, len(lost))
+            self.assertEqual(st1.repair_used_count, len(lost))
+            self.assertEqual(st1.active_tier, serval.Tier.TIER32)
+
+            rec2, st2 = serval.fountain_decode_block(k, s, ids, rows)
+            self.assertEqual(rec2, pkts)
+            self.assertEqual(st2, st1)
+
+            # 2. Pointer-table zero-copy decode_into with None surviving slots + all-None zero-loss.
+            outs: list[Optional[bytearray]] = [
+                bytearray(s) if i in lost else None for i in range(k)
+            ]
+            st_into = serval.fountain_decode_block_into(
+                k, s, ids, rows, outs, pool=pool, scratch=sc_view
+            )
+            self.assertEqual(st_into.lost_source_count, len(lost))
+            for i in lost:
+                self.assertEqual(bytes(outs[i]), pkts[i])  # type: ignore[arg-type]
+
+            st_zl = serval.fountain_decode_block_into(
+                k, s, list(range(k)), pkts, [None] * k, pool=pool, scratch=sc_view
+            )
+            self.assertEqual(st_zl.regime, serval.FountainDecodeRegime.ZERO_LOSS)
+            self.assertEqual(st_zl.lost_source_count, 0)
+
+            # 3. Contiguous flat decode (default strides + custom strides + explicit packet_lens).
+            in_stride = wire + 4
+            out_stride = s + 7
+            flat_in = bytearray(len(ids) * in_stride)
+            for i, r in enumerate(rows):
+                flat_in[i * in_stride : i * in_stride + len(r)] = r
+            flat_out = bytearray(k * out_stride)
+            st_flat = serval.fountain_decode_block_flat_into(
+                k, s, ids, flat_in, flat_out,
+                in_row_stride=in_stride, out_row_stride=out_stride,
+                packet_lens=[len(r) for r in rows], pool=pool, scratch=sc_view,
+            )
+            self.assertEqual(st_flat, st1)
+            self.assertEqual(
+                [bytes(flat_out[i * out_stride : i * out_stride + s]) for i in range(k)],
+                pkts,
+            )
+            # Default strides & packet_lens=None.
+            flat_in_def = bytearray(len(ids) * wire)
+            for i, r in enumerate(rows):
+                flat_in_def[i * wire : i * wire + len(r)] = r
+            flat_out_def = bytearray(k * s)
+            st_def = serval.fountain_decode_block_flat_into(
+                k, s, ids, flat_in_def, flat_out_def, scratch=sc_view
+            )
+            self.assertEqual(st_def.lost_source_count, len(lost))
+            self.assertEqual(bytes(flat_out_def), b"".join(pkts))
+
+            # 3b. Wave C-4.5 #3.1 reduced disjoint decode-block scratch works cleanly across ALL 3 stateless APIs,
+            # respects exact/sc-1 boundaries, accounts for packet_count > k, and omits K*S pool_plane/overlap_stage.
+            if _ffi.get_library().serval_stream_decoder_set_verify_wire_consistency is not None:
+                if ctypes.sizeof(ctypes.c_size_t) >= 8:
+                    sc_jumbo = serval.fountain_decode_block_scratch_bytes(
+                        16384, 65536, packet_count=16384, max_threads=1
+                    )
+                    self.assertGreater(sc_jumbo, 0)
+                    self.assertLess(sc_jumbo, (16384 * 65536) // 4)
+                k_big, s_big = 64, 1408
+                sc_disj = serval.fountain_decode_block_scratch_bytes(
+                    k_big, s_big, packet_count=k_big, max_threads=1
+                )
+                sc_extra = serval.fountain_decode_block_scratch_bytes(
+                    k_big, s_big, packet_count=k_big + 1, max_threads=1
+                )
+                self.assertGreater(sc_disj, 0)
+                self.assertGreater(sc_extra, sc_disj)
+                big_pkts = _make_packets(k_big, s_big, seed=0xC451)
+                with serval.FountainEncoder(k_big, s_big) as big_enc:
+                    big_enc.encode_block(big_pkts)
+                    big_ridx = [0, 1, 250, 251, 70_000, 70_001, 70_002]
+                    big_reps = big_enc.emit_repair_set(big_ridx)
+                big_lost = {0, 7, 19, 31, 45, 63}
+                big_surv = [i for i in range(k_big) if i not in big_lost]
+                big_ids = big_surv + [serval.fountain_repair_packet_id(k_big, r) for r in big_ridx[:6]]
+                big_rows = [big_pkts[i] for i in big_surv] + big_reps[:6]
+                sc_big_raw = bytearray(sc_disj + 13)
+                sc_big_view = memoryview(sc_big_raw)[3 : 3 + sc_disj]
+                rec_big, st_big = serval.fountain_decode_block(
+                    k_big, s_big, big_ids, big_rows, scratch=sc_big_view
+                )
+                self.assertEqual(rec_big, big_pkts)
+                self.assertEqual(st_big.lost_source_count, len(big_lost))
+                big_outs: list[Optional[bytearray]] = [
+                    bytearray(s_big) if i in big_lost else None for i in range(k_big)
+                ]
+                st_big_into = serval.fountain_decode_block_into(
+                    k_big, s_big, big_ids, big_rows, big_outs, scratch=sc_big_view
+                )
+                self.assertEqual(st_big_into.lost_source_count, len(big_lost))
+                for i in big_lost:
+                    self.assertEqual(bytes(big_outs[i]), big_pkts[i])  # type: ignore[arg-type]
+                big_wire = serval.fountain_max_repair_wire_bytes(s_big)
+                big_flat_in = bytearray(len(big_ids) * big_wire)
+                for idx_r, row_r in enumerate(big_rows):
+                    big_flat_in[idx_r * big_wire : idx_r * big_wire + len(row_r)] = row_r
+                big_flat_out = bytearray(k_big * s_big)
+                st_big_flat = serval.fountain_decode_block_flat_into(
+                    k_big, s_big, big_ids, big_flat_in, big_flat_out,
+                    packet_lens=[len(r) for r in big_rows], scratch=sc_big_view,
+                )
+                self.assertEqual(st_big_flat.lost_source_count, len(big_lost))
+                self.assertEqual(bytes(big_flat_out), b"".join(big_pkts))
+                # Exact one-byte-short boundary fails WorkspaceTooSmallError on ALL 3 stateless APIs.
+                sc_short = memoryview(sc_big_raw)[3 : 3 + sc_disj - 1]
+                with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                    serval.fountain_decode_block(
+                        k_big, s_big, big_ids, big_rows, scratch=sc_short
+                    )
+                with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                    serval.fountain_decode_block_into(
+                        k_big, s_big, big_ids, big_rows, big_outs, scratch=sc_short
+                    )
+                with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                    serval.fountain_decode_block_flat_into(
+                        k_big, s_big, big_ids, big_flat_in, big_flat_out,
+                        packet_lens=[len(r) for r in big_rows],
+                        scratch=sc_short,
+                    )
+                # packet_count = k_big + 1 (overdetermined): sc_disj is too small, sc_extra succeeds
+                # across ALL 3 stateless APIs.
+                extra_ids = big_ids + [serval.fountain_repair_packet_id(k_big, big_ridx[6])]
+                extra_rows = big_rows + [big_reps[6]]
+                extra_flat_in = bytearray(len(extra_ids) * big_wire)
+                for idx_r, row_r in enumerate(extra_rows):
+                    extra_flat_in[idx_r * big_wire : idx_r * big_wire + len(row_r)] = row_r
+                extra_lens = [len(r) for r in extra_rows]
+                sc_extra_buf = bytearray(sc_extra)
+                with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                    serval.fountain_decode_block(k_big, s_big, extra_ids, extra_rows, scratch=sc_big_view)
+                with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                    serval.fountain_decode_block(
+                        k_big, s_big, extra_ids, extra_rows, scratch=memoryview(sc_extra_buf)[: sc_extra - 1]
+                    )
+                with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                    serval.fountain_decode_block_into(
+                        k_big, s_big, extra_ids, extra_rows, big_outs, scratch=sc_big_view
+                    )
+                with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                    serval.fountain_decode_block_flat_into(
+                        k_big, s_big, extra_ids, extra_flat_in, big_flat_out,
+                        packet_lens=extra_lens, scratch=sc_big_view,
+                    )
+                rec_extra, st_extra = serval.fountain_decode_block(
+                    k_big, s_big, extra_ids, extra_rows, scratch=sc_extra_buf
+                )
+                self.assertEqual(rec_extra, big_pkts)
+                self.assertEqual(st_extra.lost_source_count, len(big_lost))
+                extra_outs: list[Optional[bytearray]] = [
+                    bytearray(s_big) if i in big_lost else None for i in range(k_big)
+                ]
+                st_extra_into = serval.fountain_decode_block_into(
+                    k_big, s_big, extra_ids, extra_rows, extra_outs, scratch=sc_extra_buf
+                )
+                self.assertEqual(st_extra_into.lost_source_count, len(big_lost))
+                for i in big_lost:
+                    self.assertEqual(bytes(extra_outs[i]), big_pkts[i])  # type: ignore[arg-type]
+                extra_flat_out = bytearray(k_big * s_big)
+                st_extra_flat = serval.fountain_decode_block_flat_into(
+                    k_big, s_big, extra_ids, extra_flat_in, extra_flat_out,
+                    packet_lens=extra_lens, scratch=sc_extra_buf,
+                )
+                self.assertEqual(st_extra_flat.lost_source_count, len(big_lost))
+                self.assertEqual(bytes(extra_flat_out), b"".join(big_pkts))
+
+            # 4. Error semantics & no K*S allocation when cnt < K.
+            with mock.patch("serval.fountain.alloc_bytearray", side_effect=AssertionError("slab")):
+                with self.assertRaises(serval.ServalNeedMorePacketsError):
+                    serval.fountain_decode_block(k, s, [], [])
+                with self.assertRaises(serval.ServalNeedMorePacketsError):
+                    serval.fountain_decode_block(k, s, ids[: k - 1], rows[: k - 1])
+                with self.assertRaises(serval.ServalDuplicatePacketError):
+                    serval.fountain_decode_block(k, s, [0, 0], [pkts[0], pkts[0]])
+                with self.assertRaises(serval.ServalInvalidArgumentError):
+                    serval.fountain_decode_block(0, s, [0], [pkts[0]])
+                with self.assertRaises(serval.ServalInvalidSizeError):
+                    serval.fountain_decode_block(k, _ffi.SIZE_MAX, ids, rows)
+                with self.assertRaises(serval.ServalInvalidArgumentError):
+                    serval.fountain_decode_block(
+                        k, s, ids, rows, config=serval.FountainConfig(num_threads=999)
+                    )
+            with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                serval.fountain_decode_block(k, s, ids, rows, scratch=bytearray())
+            with self.assertRaises(serval.ServalNeedMorePacketsError):
+                serval.fountain_decode_block_into(k, s, [], [], [None] * k)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                serval.fountain_decode_block_into(k, s, [], [], [None] * (k - 1))
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                serval.fountain_decode_block_into(
+                    k, s, ids, rows, [bytearray(s - 1)] + [bytearray(s) for _ in range(k - 1)]
+                )
+            with self.assertRaises(serval.ServalNeedMorePacketsError):
+                serval.fountain_decode_block_flat_into(k, s, [], b"", bytearray())
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                serval.fountain_decode_block_flat_into(
+                    k, s, ids, flat_in_def, flat_out_def,
+                    config=serval.FountainConfig(num_threads=999),
+                )
+            # Overlap detection (in/out, in/scratch, out/scratch) + row-error precedence.
+            ov_buf = bytearray(max(len(flat_in_def), len(flat_out_def), sc_need))
+            ov_buf[: len(flat_in_def)] = flat_in_def
+            with self.assertRaises(ValueError):
+                serval.fountain_decode_block_flat_into(k, s, ids, ov_buf, ov_buf)
+            with self.assertRaises(ValueError):
+                serval.fountain_decode_block_flat_into(k, s, ids, ov_buf, bytearray(k * s), scratch=ov_buf)
+            with self.assertRaises(ValueError):
+                serval.fountain_decode_block_flat_into(k, s, ids, flat_in_def, ov_buf, scratch=ov_buf)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                serval.fountain_decode_block_flat_into(
+                    k, s, ids, ov_buf, ov_buf, packet_lens=[s - 1] + [len(r) for r in rows[1:]]
+                )
+            ov_view = memoryview(ov_buf)[:s]
+            try:
+                with self.assertRaises(ValueError):
+                    serval.fountain_decode_block(k, s, ids, [ov_view] + rows[1:], scratch=ov_buf)
+            finally:
+                ov_view.release()
+
+            # 5. Multi-threaded stateless decode concurrency sharing one ThreadPool.
+            bar = threading.Barrier(6, timeout=10.0)
+            t_errs: list[BaseException] = []
+
+            def dec_worker(idx: int) -> None:
+                try:
+                    local_sc = bytearray(sc_need)
+                    local_out = bytearray(k * s)
+                    bar.wait()
+                    for _ in range(6):
+                        if idx % 2 == 0:
+                            got, st = serval.fountain_decode_block(
+                                k, s, ids, rows, pool=pool, scratch=local_sc
+                            )
+                            self.assertEqual(got, pkts)
+                            self.assertEqual(st.lost_source_count, len(lost))
+                        else:
+                            st = serval.fountain_decode_block_flat_into(
+                                k, s, ids, flat_in_def, local_out, pool=pool, scratch=local_sc
+                            )
+                            self.assertEqual(bytes(local_out), b"".join(pkts))
+                            self.assertEqual(st.lost_source_count, len(lost))
+                except BaseException as exc:
+                    t_errs.append(exc)
+
+            workers = [threading.Thread(target=dec_worker, args=(i,)) for i in range(6)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join(timeout=30.0)
+                self.assertFalse(w.is_alive(), "stateless decode worker hung")
+            self.assertEqual(t_errs, [])
+
+        sc_view.release()
+
+    def test_mode1_compact_and_session_headers(self) -> None:
+        # validate()
+        self.assertTrue(serval.FountainPacketHeader(0, 0, 1, 1).validate())
+        self.assertTrue(serval.FountainPacketHeader(123, 0xFFFFFFFF, 16, 1408).validate())
+        self.assertFalse(serval.FountainPacketHeader(0, 0, 0, 64).validate())
+        self.assertFalse(serval.FountainPacketHeader(0, 0, 16, 0).validate())
+        self.assertFalse(serval.FountainPacketHeader(0, 0xFFFFFFFF, 3, 64).validate())
+        self.assertEqual(serval.FountainPacketHeader(0, 0, 0, 64).compact_size(), 0)
+
+        # compact_size_from_tag across all 256 byte values.
+        valid_tags = 0
+        reserved_tags = 0
+        for tag in range(256):
+            sz = serval.FountainPacketHeader.compact_size_from_tag(tag)
+            if sz == 0:
+                reserved_tags += 1
+            else:
+                self.assertGreaterEqual(sz, serval.SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES)
+                self.assertLessEqual(sz, serval.SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES)
+                valid_tags += 1
+        self.assertGreater(valid_tags, 0)
+        self.assertGreater(reserved_tags, 0)
+        with self.assertRaises(OverflowError):
+            serval.FountainPacketHeader.compact_size_from_tag(256)
+        with self.assertRaises(ValueError):
+            serval.FountainPacketHeader.compact_size_from_tag(-1)
+        with self.assertRaises(TypeError):
+            serval.FountainPacketHeader.compact_size_from_tag(True)  # type: ignore[arg-type]
+
+        # M1-Var compact round-trip across 4..16 B sizes + trailing payload bytes.
+        headers = [
+            serval.FountainPacketHeader(0, 0, 1, 1),                      # minimal 4 B
+            serval.FountainPacketHeader(0, 7, 16, 64),                    # small
+            serval.FountainPacketHeader(42, 500, 1024, 1408),             # medium
+            serval.FountainPacketHeader(0x12345678, 0xFFFFFFFF, 16, 65536),  # wide 16 B
+        ]
+        sizes: set[int] = set()
+        for h in headers:
+            exp_sz = h.compact_size()
+            self.assertGreaterEqual(exp_sz, 4)
+            self.assertLessEqual(exp_sz, 16)
+            wire = h.to_compact_bytes()
+            self.assertEqual(len(wire), exp_sz)
+            self.assertEqual(serval.FountainPacketHeader.compact_size_from_tag(wire[0]), exp_sz)
+            sizes.add(exp_sz)
+            out = bytearray(exp_sz + 4)
+            self.assertEqual(h.to_compact_into(out), exp_sz)
+            self.assertEqual(bytes(out[:exp_sz]), wire)
+            rt, consumed = serval.FountainPacketHeader.from_compact_bytes(wire + b"\xAB\xCD")
+            self.assertEqual((rt, consumed), (h, exp_sz))
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                h.to_compact_into(bytearray(exp_sz - 1))
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                serval.FountainPacketHeader.from_compact_bytes(wire[:-1])
+        self.assertGreaterEqual(len(sizes), 3)
+
+        # Reserved tag rejected by from_compact_bytes.
+        bad_tag = next(t for t in range(256) if serval.FountainPacketHeader.compact_size_from_tag(t) == 0)
+        with self.assertRaises(serval.ServalInvalidArgumentError):
+            serval.FountainPacketHeader.from_compact_bytes(bytes([bad_tag]) + bytes(15))
+
+        # Session profiles: M1-S4 (4 B), M1-B6 (6 B), M1-B8 (8 B).
+        h16 = serval.FountainPacketHeader(65535, 1_000_000, 1024, 1408)
+        w4 = h16.to_session_id4_bytes()
+        self.assertEqual(len(w4), 4)
+        self.assertEqual(
+            serval.FountainPacketHeader.from_session_id4_bytes(
+                w4 + b"trail", block_id=65535, k=1024, payload_bytes=1408
+            ),
+            h16,
+        )
+        b4 = bytearray(4)
+        self.assertEqual(h16.to_session_id4_into(b4), 4)
+        self.assertEqual(bytes(b4), w4)
+
+        w6 = h16.to_session_blk16_id4_bytes()
+        self.assertEqual(len(w6), 6)
+        self.assertEqual(
+            serval.FountainPacketHeader.from_session_blk16_id4_bytes(
+                w6, k=1024, payload_bytes=1408
+            ),
+            h16,
+        )
+        h32 = serval.FountainPacketHeader(65536, 1_000_000, 1024, 1408)
+        with self.assertRaises(serval.ServalInvalidArgumentError):
+            h32.to_session_blk16_id4_bytes()  # block_id > 65535
+
+        w8 = h32.to_session_blk32_id4_bytes()
+        self.assertEqual(len(w8), 8)
+        self.assertEqual(
+            serval.FountainPacketHeader.from_session_blk32_id4_bytes(
+                w8, k=1024, payload_bytes=1408
+            ),
+            h32,
+        )
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            h32.to_session_blk32_id4_into(bytearray(7))
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            serval.FountainPacketHeader.from_session_blk32_id4_bytes(w8[:-1], k=1024, payload_bytes=1408)
+
+    def test_mode2_compact_short_relative_headers_and_frames(self) -> None:
+        # Produce real canonical RepairHeaders across (W=32 GF16), (W=512 GF16), (W=32 GF32).
+        real_headers: list[tuple[str, serval.RepairHeader, bytes, serval.StreamConfig, list[bytes]]] = []
+        for label, w, field in (
+            ("gf16_w32", 32, serval.StreamParityField.GF16),
+            ("gf16_w512", 512, serval.StreamParityField.GF16),
+            ("gf32_w32", 32, serval.StreamParityField.GF32),
+        ):
+            cfg = serval.StreamConfig(window_size=w, packet_bytes=48, parity_field=field)
+            pkts = _make_packets(w, 48, seed=w + int(field))
+            with serval.StreamEncoder(cfg) as enc:
+                for sq, p in enumerate(pkts):
+                    enc.add_source_packet(sq, p)
+                hdr, rep = enc.emit_repair()
+            real_headers.append((label, hdr, rep, cfg, pkts))
+
+        for label, hdr, rep, cfg, pkts in real_headers:
+            with self.subTest(label=label):
+                self.assertTrue(hdr.is_canonical_anchored())
+                # 1. RepairHeader M2-Var compact (8..14 B).
+                csz = hdr.compact_size()
+                self.assertGreaterEqual(csz, serval.SERVAL_STREAM_HEADER_COMPACT_MIN_BYTES)
+                self.assertLessEqual(csz, serval.SERVAL_STREAM_HEADER_COMPACT_MAX_BYTES)
+                cwire = hdr.to_compact_bytes()
+                self.assertEqual(len(cwire), csz)
+                cout = bytearray(csz)
+                self.assertEqual(hdr.to_compact_into(cout), csz)
+                self.assertEqual(bytes(cout), cwire)
+                chdr, ccons = serval.RepairHeader.from_compact_bytes(cwire + b"\xEE")
+                self.assertEqual(ccons, csz)
+                self.assertEqual(chdr.repair_seq, 0)
+                self.assertEqual(
+                    (chdr.win_start, chdr.win_end_exclusive, chdr.repair_coord, chdr.flags),
+                    (hdr.win_start, hdr.win_end_exclusive, hdr.repair_coord, hdr.flags),
+                )
+
+                # 2. RepairHeader M2-R relative (6 B GF16 / 7 B GF32).
+                rsz = hdr.relative_size()
+                exp_rsz = (
+                    serval.SERVAL_STREAM_HEADER_RELATIVE_GF32_BYTES
+                    if cfg.parity_field == serval.StreamParityField.GF32
+                    else serval.SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES
+                )
+                self.assertEqual(rsz, exp_rsz)
+                rwire = hdr.to_relative_bytes()
+                self.assertEqual(len(rwire), rsz)
+                rout = bytearray(rsz)
+                self.assertEqual(hdr.to_relative_into(rout), rsz)
+                self.assertEqual(bytes(rout), rwire)
+                rhdr, rcons = serval.RepairHeader.from_relative_bytes(
+                    rwire + b"\xFF",
+                    min_win_start=hdr.win_start,
+                    max_win_start=hdr.win_start + 1000,
+                )
+                self.assertEqual((rhdr, rcons), (chdr, rsz))
+
+                # 3. Multiplexed StreamCompactFrame (M2-Var), StreamShortFrame (F1), StreamRelativeFrame (F2).
+                for cls_f, is_rel in (
+                    (serval.StreamCompactFrame, False),
+                    (serval.StreamShortFrame, False),
+                    (serval.StreamRelativeFrame, True),
+                ):
+                    f_rsz = cls_f.repair_size(hdr)
+                    fw = cls_f.serialize_repair(hdr)
+                    self.assertEqual(len(fw), f_rsz)
+                    self.assertEqual(cls_f.size_from_prefix(fw), f_rsz)
+                    fout = bytearray(f_rsz)
+                    self.assertEqual(cls_f.serialize_repair_into(hdr, fout), f_rsz)
+                    self.assertEqual(bytes(fout), fw)
+                    if is_rel:
+                        frame, fcons = cls_f.deserialize(
+                            fw + rep, min_seq=hdr.win_start, max_seq=hdr.win_start + 500
+                        )
+                    else:
+                        frame, fcons = cls_f.deserialize(fw + rep)
+                    self.assertEqual(fcons, f_rsz)
+                    self.assertTrue(frame.is_repair)
+                    self.assertFalse(frame.is_source)
+                    self.assertEqual(frame.kind, serval.StreamCompactFrameKind.REPAIR)
+                    self.assertEqual(frame.repair, chdr)
+
+                    # Source frame round-trip across multiple sequence scales.
+                    for seq in (0, 200, 32775, (1 << 32) + 9):
+                        s_sz = cls_f.source_size(seq)
+                        self.assertGreater(s_sz, 0)
+                        sw = cls_f.serialize_source(seq)
+                        self.assertEqual(len(sw), s_sz)
+                        self.assertEqual(cls_f.size_from_prefix(sw), s_sz)
+                        if is_rel:
+                            lo = max(0, seq - 100)
+                            sf, scons = cls_f.deserialize(sw + b"p", min_seq=lo, max_seq=lo + 200)
+                        else:
+                            sf, scons = cls_f.deserialize(sw + b"p")
+                        self.assertEqual(scons, s_sz)
+                        self.assertTrue(sf.is_source)
+                        self.assertFalse(sf.is_repair)
+                        self.assertEqual(sf.source_seq, seq)
+                        self.assertIsNone(sf.repair)
+
+        # Verify exact compact wire sizes for F1 (short 6 B GF16 W<=256) and F2 (5 B tiny GF16, 6 B full GF16, 7 B GF32).
+        h_gf16_32 = real_headers[0][1]
+        h_gf16_512 = real_headers[1][1]
+        h_gf32_32 = real_headers[2][1]
+        self.assertEqual(serval.StreamShortFrame.repair_size(h_gf16_32), 6)
+        self.assertEqual(serval.StreamRelativeFrame.source_size(42), 2)
+        self.assertEqual(serval.StreamRelativeFrame.repair_size(h_gf16_32), 5)
+        self.assertEqual(serval.StreamRelativeFrame.repair_size(h_gf16_512), 6)
+        self.assertEqual(serval.StreamRelativeFrame.repair_size(h_gf32_32), 7)
+
+        # End-to-end Mode 2 recovery using multiplexed F1 (Short) & F2 (Relative) wire packets!
+        cfg32 = real_headers[0][3]
+        pkts32 = real_headers[0][4]
+        for profile in ("short", "relative"):
+            with serval.StreamEncoder(cfg32) as enc, serval.StreamDecoder(cfg32) as dec:
+                wire_stream: list[bytes] = []
+                for seq, p in enumerate(pkts32):
+                    enc.add_source_packet(seq, p)
+                    if seq != 7:
+                        hdr_b = (
+                            serval.StreamShortFrame.serialize_source(seq)
+                            if profile == "short"
+                            else serval.StreamRelativeFrame.serialize_source(seq)
+                        )
+                        wire_stream.append(hdr_b + p)
+                rh, rp = enc.emit_repair()
+                rh_b = (
+                    serval.StreamShortFrame.serialize_repair(rh)
+                    if profile == "short"
+                    else serval.StreamRelativeFrame.serialize_repair(rh)
+                )
+                wire_stream.append(rh_b + rp)
+                for pkt_wire in wire_stream:
+                    if profile == "short":
+                        frame, n = serval.StreamShortFrame.deserialize(pkt_wire)
+                    else:
+                        frame, n = serval.StreamRelativeFrame.deserialize(
+                            pkt_wire, min_seq=0, max_seq=64
+                        )
+                    payload = pkt_wire[n:]
+                    if frame.is_source:
+                        dec.add_source_packet(frame.source_seq, payload)
+                    else:
+                        assert frame.repair is not None
+                        dec.add_repair_packet(frame.repair, payload)
+                rec = dec.pop_recovered()
+                self.assertIsNotNone(rec)
+                self.assertEqual((rec.seq, rec.data) if rec else None, (7, pkts32[7]))
+
+        # Negative / boundary / type tests.
+        self.assertEqual(serval.StreamCompactFrame.size_from_prefix(b""), 0)
+        self.assertEqual(serval.StreamShortFrame.size_from_prefix(b""), 0)
+        self.assertEqual(serval.StreamRelativeFrame.size_from_prefix(b""), 0)
+        self.assertEqual(serval.StreamRelativeFrame.size_from_prefix(bytes([0x90])), 0)  # reserved
+        self.assertEqual(serval.StreamRelativeFrame.size_from_prefix(bytes([0xB0])), 0)  # reserved
+        with self.assertRaises(serval.ServalInvalidArgumentError):
+            serval.RepairHeader.from_relative_bytes(
+                h_gf16_32.to_relative_bytes(),
+                min_win_start=0,
+                max_win_start=serval.SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN,  # span >= MAX_SPAN
+            )
+        with self.assertRaises(serval.ServalInvalidArgumentError):
+            serval.StreamRelativeFrame.deserialize(
+                serval.StreamRelativeFrame.serialize_source(10),
+                min_seq=0,
+                max_seq=serval.SERVAL_STREAM_FRAME_RELATIVE_MAX_SPAN,  # span >= MAX_SPAN
+            )
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            h_gf16_32.to_compact_into(bytearray())
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            serval.StreamShortFrame.serialize_source_into(0, bytearray(1))
+        with self.assertRaises(TypeError):
+            serval.StreamCompactFrame.serialize_repair("bad")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            serval.StreamCompactFrame.size_from_prefix("abc")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            h_gf16_32.to_compact_into(b"0" * 16)  # read-only
+
+    def test_bug35_pop_recovered_into_docstring_accuracy(self) -> None:
+        doc = serval.StreamDecoder.pop_recovered_into.__doc__ or ""
+        self.assertNotIn("allocation-free in steady state", doc.lower())
+        self.assertIn("no intermediate payload", doc.lower())
+        self.assertIn("buffer-pinning", doc.lower())
+
+    def test_stream_decoder_verify_wire_consistency_toggle(self) -> None:
+        cfg = serval.StreamConfig(window_size=32, packet_bytes=48)
+        # Uninitialized handle must raise ServalClosedError (not AttributeError/TypeError).
+        uninit = serval.StreamDecoder.__new__(serval.StreamDecoder)
+        with self.assertRaises(serval.ServalClosedError):
+            _ = uninit.verify_wire_consistency
+        with self.assertRaises(serval.ServalClosedError):
+            uninit.set_verify_wire_consistency(1)  # type: ignore[arg-type]
+
+        with serval.StreamDecoder(cfg) as dec:
+            with self.assertRaises(TypeError):
+                dec.set_verify_wire_consistency(1)  # type: ignore[arg-type]
+            # Spoofed bool (e.g. MagicMock(spec=bool)) must raise TypeError outside lock without deadlock.
+            bool_called = False
+
+            def evil_bool(_self: Any) -> bool:
+                nonlocal bool_called
+                bool_called = True
+                _ = dec.packet_bytes  # Would self-deadlock if evaluated under non-reentrant state.lock!
+                return True
+
+            fake_bool = mock.MagicMock(spec=bool)
+            fake_bool.__bool__.side_effect = lambda: evil_bool(fake_bool)
+            with self.assertRaises(TypeError):
+                dec.set_verify_wire_consistency(fake_bool)
+            self.assertFalse(bool_called)
+            with serval.FountainDecoder(2, 8) as fdec:
+                with self.assertRaises(TypeError):
+                    fdec.add_packet(0, b"\0" * 8, allow_duplicate=fake_bool)
+
+            lib = dec._state.lib
+            # Explicitly exercise legacy 166-export fallback regardless of loaded .so:
+            # getter returns True (166-export always verifies) and setter raises ServalUnsupportedError.
+            with (
+                mock.patch.object(lib, "serval_stream_decoder_get_verify_wire_consistency", None),
+                mock.patch.object(lib, "serval_stream_decoder_set_verify_wire_consistency", None),
+            ):
+                self.assertTrue(dec.verify_wire_consistency)
+                with self.assertRaises(serval.ServalUnsupportedError):
+                    dec.set_verify_wire_consistency(True)
+                with self.assertRaises(serval.ServalUnsupportedError):
+                    dec.set_verify_wire_consistency(False)
+
+            if lib.serval_stream_decoder_set_verify_wire_consistency is not None:
+                # Default is False (trust transport: O(1) drop/retire across all-known repairs,
+                # retained duplicate sources (1A), and duplicate active repairs (3A)).
+                self.assertFalse(dec.verify_wire_consistency)
+                pkts = _make_packets(32, 48, seed=0xC4F1)
+                with serval.StreamEncoder(cfg) as enc:
+                    for sq, p in enumerate(pkts):
+                        enc.add_source_packet(sq, p)
+                        dec.add_source_packet(sq, p)
+                    hdr, rep = enc.emit_repair()
+                corrupt_rep = bytearray(rep)
+                corrupt_rep[0] ^= 0x01
+                corrupt_src = bytearray(pkts[0])
+                corrupt_src[0] ^= 0xFF
+                # Default False: all-known corrupted repair & conflicting duplicate source return OK in O(1),
+                # leaving retained source payload untouched.
+                dec.add_repair_packet(hdr, corrupt_rep)
+                dec.add_source_packet(0, corrupt_src)
+                self.assertEqual(dec.copy_source_packet(0), pkts[0])
+                # Opt-in True: strictly rejects BOTH all-known corrupted repair AND conflicting duplicate source!
+                dec.verify_wire_consistency = True
+                self.assertTrue(dec.verify_wire_consistency)
+                with self.assertRaises(serval.ServalInvalidArgumentError):
+                    dec.add_repair_packet(hdr, corrupt_rep)
+                with self.assertRaises(serval.ServalInvalidArgumentError):
+                    dec.add_source_packet(0, corrupt_src)
+                # Persists across both reset() and reset(cfg).
+                dec.reset()
+                self.assertTrue(dec.verify_wire_consistency)
+                dec.reset(cfg)
+                self.assertTrue(dec.verify_wire_consistency)
+                # Duplicate active repair (3A): under True rejects corrupted dup; under False drops in O(1).
+                for sq, p in enumerate(pkts):
+                    if sq not in (4, 5):
+                        dec.add_source_packet(sq, p)
+                dec.add_repair_packet(hdr, rep)
+                with self.assertRaises(serval.ServalInvalidArgumentError):
+                    dec.add_repair_packet(hdr, corrupt_rep)
+                dec.set_verify_wire_consistency(False)
+                self.assertFalse(dec.verify_wire_consistency)
+                dec.add_repair_packet(hdr, corrupt_rep)
+                self.assertEqual(dec.active_equation_count, 1)
+                # Odd-S zero-padding check remains ALWAYS fail-closed even when verify_wire_consistency == False!
+                odd_cfg = serval.StreamConfig(window_size=16, packet_bytes=49)
+                with serval.StreamEncoder(odd_cfg) as oenc, serval.StreamDecoder(odd_cfg) as odec:
+                    self.assertFalse(odec.verify_wire_consistency)
+                    opkts = _make_packets(16, 49, seed=0xC4F2)
+                    for sq, p in enumerate(opkts):
+                        oenc.add_source_packet(sq, p)
+                        if sq != 3:
+                            odec.add_source_packet(sq, p)
+                    ohdr, orep = oenc.emit_repair()
+                    bad_pad = bytearray(orep)
+                    bad_pad[-1] ^= 0x01  # Corrupts recovered source padding byte [S=49] in 50 B odd-S GF16 repair
+                    with self.assertRaises(serval.ServalInvalidArgumentError):
+                        odec.add_repair_packet(ohdr, bad_pad)
+            else:
+                # Real legacy 166-export .so: getter returns True, setter raises ServalUnsupportedError.
+                self.assertTrue(dec.verify_wire_consistency)
+                with self.assertRaises(serval.ServalUnsupportedError):
+                    dec.set_verify_wire_consistency(False)
+                state_flag = [0]
+
+                def mock_get(_ptr: Any) -> int:
+                    return state_flag[0]
+
+                def mock_set(_ptr: Any, flag: int) -> int:
+                    state_flag[0] = int(bool(flag))
+                    return int(serval.Status.OK)
+
+                with (
+                    mock.patch.object(
+                        lib, "serval_stream_decoder_get_verify_wire_consistency", side_effect=mock_get
+                    ),
+                    mock.patch.object(
+                        lib, "serval_stream_decoder_set_verify_wire_consistency", side_effect=mock_set
+                    ),
+                ):
+                    self.assertFalse(dec.verify_wire_consistency)
+                    dec.verify_wire_consistency = True
+                    self.assertTrue(dec.verify_wire_consistency)
+                    dec.set_verify_wire_consistency(False)
+                    self.assertFalse(dec.verify_wire_consistency)
+
+        # Closed handle must raise ServalClosedError BEFORE TypeError on bad args.
+        with self.assertRaises(serval.ServalClosedError):
+            _ = dec.verify_wire_consistency
+        with self.assertRaises(serval.ServalClosedError):
+            dec.set_verify_wire_consistency(1)  # type: ignore[arg-type]
+
+    def test_pass2_buffer_interrupt_cleanup_and_atomic_extension_pair(self) -> None:
+        """Pass-2 audit regressions: P0-2, P0-3, P0-4 (Py_buffer/from_buffer cleanup) & P1-PY1 (atomic pair)."""
+        # 1. P0-2: Async KeyboardInterrupt at EVERY line of pin_readonly_buffer (including
+        #    between PyObject_GetBuffer returning 0 and PyBuffer_Release) MUST NOT leak the
+        #    Py_buffer export, mask KeyboardInterrupt with BufferError, or lock caller's bytearray.
+        ro_code = _ffi.pin_readonly_buffer.__code__
+        ro_lines: list[int] = []
+        rec_ba = bytearray(32)
+
+        def rec_ro(frame: Any, event: str, arg: Any) -> Any:
+            if frame.f_code is ro_code and event == "line":
+                ro_lines.append(frame.f_lineno)
+            return rec_ro
+
+        sys.settrace(rec_ro)
+        try:
+            p_rec = _ffi.pin_readonly_buffer(rec_ba, name="rec")
+        finally:
+            sys.settrace(None)
+        # Verify bytearray stays resize-locked while PinnedBuffer is alive (mv retains lock
+        # even though the temporary Py_buffer export was released inside pin_readonly_buffer).
+        with self.assertRaises(BufferError):
+            rec_ba.append(1)
+        p_rec.release()
+        rec_ba.append(1)
+        self.assertGreaterEqual(len(ro_lines), 10)
+
+        kept_excs: list[BaseException] = []
+        for idx, ln in enumerate(ro_lines):
+            ba = bytearray(32)
+            cur = [0]
+            fired = [False]
+
+            def ro_tracer(frame: Any, event: str, arg: Any, _idx: int = idx, _ln: int = ln) -> Any:
+                if frame.f_code is ro_code and event == "line":
+                    if cur[0] == _idx:
+                        fired[0] = True
+                        sys.settrace(None)
+                        raise KeyboardInterrupt(f"pin_ro inject L{_ln}")
+                    cur[0] += 1
+                return ro_tracer
+
+            pin_out: Any = None
+            sys.settrace(ro_tracer)
+            try:
+                pin_out = _ffi.pin_readonly_buffer(ba, name="ro_int")
+            except KeyboardInterrupt as exc:
+                kept_excs.append(exc)  # Retain traceback frame while checking unlock!
+            finally:
+                sys.settrace(None)
+            self.assertTrue(fired[0], f"failed to fire on pin_readonly_buffer L{ln}")
+            self.assertIsNone(pin_out)
+            ba.append(0xAA)  # Must succeed immediately with zero leaked Py_buffer/memoryview!
+
+        # Also verify Python 3.12+ __buffer__ custom exporter stays locked until pin.release()
+        # and invokes __release_buffer__ exactly once.
+        if sys.version_info >= (3, 12):
+            ev_log: list[str] = []
+
+            class TrackedExporter:
+                def __init__(self) -> None:
+                    self._ba = bytearray(24)
+
+                def __buffer__(self, flags: int) -> memoryview:
+                    ev_log.append("get")
+                    return memoryview(self._ba)
+
+                def __release_buffer__(self, view: memoryview) -> None:
+                    ev_log.append("rel")
+                    view.release()
+
+            te = TrackedExporter()
+            p_te = _ffi.pin_readonly_buffer(te, name="tracked")
+            self.assertEqual(ev_log, ["get"])
+            with self.assertRaises(BufferError):
+                te._ba.append(1)
+            p_te.release()
+            self.assertEqual(ev_log, ["get", "rel"])
+            te._ba.append(1)
+
+        # 2. P0-3: Cleanup failure (MemoryError / KeyboardInterrupt) during BufferPinSet.release_all()
+        #    or PinnedBuffer.release() MUST still release ALL remaining pins and preserve first error.
+        ba0, ba1, ba2 = bytearray(16), bytearray(20), bytearray(24)
+        ps = _ffi.BufferPinSet()
+        p0 = ps.add_readonly(ba0, name="b0")
+        p1 = ps.add_writable(ba1, name="b1")
+        p2 = ps.add_readonly(ba2, name="b2")
+        orig_release = _ffi.PinnedBuffer.release
+        boom_once = [True]
+
+        def failing_release(self_pin: _ffi.PinnedBuffer) -> None:
+            if self_pin is p2 and boom_once[0]:
+                boom_once[0] = False
+                raise MemoryError("simulated release OOM")
+            orig_release(self_pin)
+
+        with mock.patch.object(_ffi.PinnedBuffer, "release", failing_release):
+            caught_oom: Optional[MemoryError] = None
+            try:
+                ps.release_all()
+            except MemoryError as exc:
+                caught_oom = exc
+                self.assertIsNotNone(exc.__traceback__)
+                kept_excs.append(exc)
+            self.assertIsNotNone(caught_oom)
+        # ALL 3 bytearrays must be unlocked immediately while caught_oom traceback stays alive!
+        ba0.append(1)
+        ba1.append(1)
+        ba2.append(1)
+        self.assertEqual(ps.pins, [])
+
+        # Trace-inject KeyboardInterrupt at EVERY SINGLE LINE (zero skips!) across:
+        #   - BufferPinSet.release_all inside `with BufferPinSet()` (exercises __exit__ retry)
+        #   - _release_pins_body inside `ps.release_all()` (exercises release_all retry)
+        #   - _release_pinned_body inside `pin.release()` (exercises PinnedBuffer.release retry)
+        #   - PinnedBuffer.release inside `_safe_release_pin(pin)` (exercises _safe_release_pin retry)
+        for mode_label, target_code in (
+            ("with_exit_rel_all", _ffi.BufferPinSet.release_all.__code__),
+            ("rel_pins_body", _ffi._release_pins_body.__code__),
+        ):
+            rec_lines: list[int] = []
+
+            def rec_fn(frame: Any, event: str, arg: Any, _tc: Any = target_code) -> Any:
+                if frame.f_code is _tc and event == "line":
+                    rec_lines.append(frame.f_lineno)
+                return rec_fn
+
+            ps_rec = _ffi.BufferPinSet()
+            ps_rec.add_readonly(bytearray(16))
+            ps_rec.add_writable(bytearray(16))
+            ps_rec.add_readonly(bytearray(16))
+            sys.settrace(rec_fn)
+            try:
+                if mode_label == "with_exit_rel_all":
+                    with ps_rec:
+                        pass
+                else:
+                    ps_rec.release_all()
+            finally:
+                sys.settrace(None)
+            self.assertGreaterEqual(len(rec_lines), 3, mode_label)
+            for idx, ln in enumerate(rec_lines):
+                b_a, b_b, b_c = bytearray(16), bytearray(16), bytearray(16)
+                ps_i = _ffi.BufferPinSet()
+                ps_i.add_readonly(b_a)
+                ps_i.add_writable(b_b)
+                ps_i.add_readonly(b_c)
+                cur = [0]
+                fired = [False]
+
+                def rel_tracer(
+                    frame: Any,
+                    event: str,
+                    arg: Any,
+                    _tc: Any = target_code,
+                    _idx: int = idx,
+                    _ln: int = ln,
+                ) -> Any:
+                    if frame.f_code is _tc and event == "line":
+                        if cur[0] == _idx:
+                            fired[0] = True
+                            sys.settrace(None)
+                            raise KeyboardInterrupt(f"{mode_label} L{_ln}")
+                        cur[0] += 1
+                    return rel_tracer
+
+                caught_rel: Optional[KeyboardInterrupt] = None
+                sys.settrace(rel_tracer)
+                try:
+                    if mode_label == "with_exit_rel_all":
+                        with ps_i:
+                            pass
+                    else:
+                        ps_i.release_all()
+                except KeyboardInterrupt as exc:
+                    caught_rel = exc
+                    self.assertIsNotNone(exc.__traceback__)
+                    kept_excs.append(exc)
+                finally:
+                    sys.settrace(None)
+                self.assertTrue(fired[0], f"failed to fire on {mode_label} L{ln}")
+                self.assertIsNotNone(caught_rel, f"swallowed KeyboardInterrupt on {mode_label} L{ln}")
+                self.assertEqual(ps_i.pins, [])
+                b_a.append(1)
+                b_b.append(1)
+                b_c.append(1)
+
+        for mode_label, target_code in (
+            ("rel_pinned_body", _ffi._release_pinned_body.__code__),
+            ("safe_rel_pin", _ffi.PinnedBuffer.release.__code__),
+        ):
+            rec_pb_lines: list[int] = []
+            arr_rec = array.array("H", range(8))
+            pin_rec = _ffi.pin_writable_buffer(arr_rec, name="arr_rec")
+
+            def rec_pb(frame: Any, event: str, arg: Any, _tc: Any = target_code) -> Any:
+                if frame.f_code is _tc and event == "line":
+                    rec_pb_lines.append(frame.f_lineno)
+                return rec_pb
+
+            sys.settrace(rec_pb)
+            try:
+                if mode_label == "rel_pinned_body":
+                    pin_rec.release()
+                else:
+                    _ffi._safe_release_pin(pin_rec)
+            finally:
+                sys.settrace(None)
+            arr_rec.append(99)
+            self.assertGreaterEqual(len(rec_pb_lines), 3, mode_label)
+            for idx, ln in enumerate(rec_pb_lines):
+                arr_i = array.array("H", range(8))
+                pin_i = _ffi.pin_writable_buffer(arr_i, name="arr_i")
+                cur = [0]
+                fired = [False]
+
+                def pb_tracer(
+                    frame: Any,
+                    event: str,
+                    arg: Any,
+                    _tc: Any = target_code,
+                    _idx: int = idx,
+                    _ln: int = ln,
+                ) -> Any:
+                    if frame.f_code is _tc and event == "line":
+                        if cur[0] == _idx:
+                            fired[0] = True
+                            sys.settrace(None)
+                            raise KeyboardInterrupt(f"{mode_label} L{_ln}")
+                        cur[0] += 1
+                    return pb_tracer
+
+                caught_pb: Optional[KeyboardInterrupt] = None
+                sys.settrace(pb_tracer)
+                try:
+                    if mode_label == "rel_pinned_body":
+                        pin_i.release()
+                    else:
+                        exc_ret = _ffi._safe_release_pin(pin_i)
+                        self.assertIsInstance(exc_ret, KeyboardInterrupt)
+                        assert isinstance(exc_ret, KeyboardInterrupt)
+                        caught_pb = exc_ret
+                        kept_excs.append(exc_ret)
+                except KeyboardInterrupt as exc:
+                    caught_pb = exc
+                    self.assertIsNotNone(exc.__traceback__)
+                    kept_excs.append(exc)
+                finally:
+                    sys.settrace(None)
+                self.assertTrue(fired[0], f"failed to fire on {mode_label} L{ln}")
+                self.assertIsNotNone(caught_pb, f"swallowed KeyboardInterrupt on {mode_label} L{ln}")
+                arr_i.append(99)
+
+        # Trace-inject KeyboardInterrupt at EVERY line of pin_writable_buffer (zero skips).
+        wr_code = _ffi.pin_writable_buffer.__code__
+        wr_lines: list[int] = []
+        arr_wr_rec = array.array("H", range(8))
+
+        def rec_wr(frame: Any, event: str, arg: Any) -> Any:
+            if frame.f_code is wr_code and event == "line":
+                wr_lines.append(frame.f_lineno)
+            return rec_wr
+
+        sys.settrace(rec_wr)
+        try:
+            p_wr_rec = _ffi.pin_writable_buffer(arr_wr_rec, name="wr_rec")
+        finally:
+            sys.settrace(None)
+        p_wr_rec.release()
+        arr_wr_rec.append(7)
+        self.assertGreaterEqual(len(wr_lines), 10)
+        for idx, ln in enumerate(wr_lines):
+            arr_w = array.array("H", range(8))
+            cur = [0]
+            fired = [False]
+
+            def wr_tracer(frame: Any, event: str, arg: Any, _idx: int = idx, _ln: int = ln) -> Any:
+                if frame.f_code is wr_code and event == "line":
+                    if cur[0] == _idx:
+                        fired[0] = True
+                        sys.settrace(None)
+                        raise KeyboardInterrupt(f"pin_wr L{_ln}")
+                    cur[0] += 1
+                return wr_tracer
+
+            pin_w_out: Any = None
+            sys.settrace(wr_tracer)
+            try:
+                pin_w_out = _ffi.pin_writable_buffer(arr_w, name="wr_int")
+            except KeyboardInterrupt as exc:
+                self.assertIsNotNone(exc.__traceback__)
+                kept_excs.append(exc)
+            finally:
+                sys.settrace(None)
+            self.assertTrue(fired[0], f"failed to fire on pin_writable_buffer L{ln}")
+            self.assertIsNone(pin_w_out)
+            arr_w.append(7)
+
+        # P1-1: Trace-inject KeyboardInterrupt at EVERY line of covering_source_retained
+        # (from_buffer ctypes view over bytearray) AND verify_export (Python 3.12+ __buffer__ wrapper).
+        def make_foreign_ctypes_over(ba_src: bytearray) -> Any:
+            return (ctypes.c_uint8 * 16).from_buffer(ba_src, 8)
+
+        ba_cov_rec = bytearray(24)
+        alias_rec = make_foreign_ctypes_over(ba_cov_rec)
+        cov_lines: list[tuple[str, int]] = []
+
+        def rec_cov(frame: Any, event: str, arg: Any) -> Any:
+            if event == "line" and frame.f_code.co_name == "covering_source_retained":
+                cov_lines.append((frame.f_code.co_name, frame.f_lineno))
+            return rec_cov
+
+        sys.settrace(rec_cov)
+        try:
+            p_cov = _ffi.pin_writable_buffer(alias_rec, name="cov_rec")
+        finally:
+            sys.settrace(None)
+        p_cov.release()
+        _ffi._release_cdata_buffer_exports(alias_rec)
+        ba_cov_rec.append(1)
+        self.assertGreaterEqual(len(cov_lines), 8)
+        for idx, (_, ln) in enumerate(cov_lines):
+            ba_cov = bytearray(24)
+            alias_i = make_foreign_ctypes_over(ba_cov)
+            cur = [0]
+            fired = [False]
+
+            def cov_tracer(frame: Any, event: str, arg: Any, _idx: int = idx, _ln: int = ln) -> Any:
+                if event == "line" and frame.f_code.co_name == "covering_source_retained":
+                    if cur[0] == _idx:
+                        fired[0] = True
+                        sys.settrace(None)
+                        raise KeyboardInterrupt(f"covering L{_ln}")
+                    cur[0] += 1
+                return cov_tracer
+
+            caught_cov: Optional[KeyboardInterrupt] = None
+            sys.settrace(cov_tracer)
+            try:
+                _ffi.pin_writable_buffer(alias_i, name="cov_int")
+            except KeyboardInterrupt as exc:
+                caught_cov = exc
+                self.assertIsNotNone(exc.__traceback__)
+                kept_excs.append(exc)
+            finally:
+                sys.settrace(None)
+            self.assertTrue(fired[0], f"failed to fire on covering_source_retained L{ln}")
+            self.assertIsNotNone(caught_cov, f"swallowed KeyboardInterrupt on covering_source_retained L{ln}")
+            _ffi._release_cdata_buffer_exports(alias_i)
+            ba_cov.append(1)
+
+        # R2-P1: Normal-path _safe_release_cdata exception in covering_source_retained MUST propagate
+        # (never swallowed) while releasing `src` and leaving the backing bytearray unlocked!
+        ba_cov_err = bytearray(24)
+        alias_cov_err = make_foreign_ctypes_over(ba_cov_err)
+        real_safe_rel_cdata = _ffi._safe_release_cdata
+        cov_cdata_once = [True]
+
+        def simulated_cdata_interrupt(a: Any) -> Optional[BaseException]:
+            real_safe_rel_cdata(a)
+            if cov_cdata_once[0]:
+                cov_cdata_once[0] = False
+                return RuntimeError("covering probe release interrupt")
+            return None
+
+        with mock.patch.object(_ffi, "_safe_release_cdata", simulated_cdata_interrupt):
+            with self.assertRaisesRegex(RuntimeError, "covering probe release interrupt"):
+                _ffi.pin_writable_buffer(alias_cov_err, name="cov_cdata_err")
+        _ffi._release_cdata_buffer_exports(alias_cov_err)
+        ba_cov_err.append(1)
+
+        if sys.version_info >= (3, 12):
+            class InnerBufExporter:
+                def __init__(self, backing: bytearray) -> None:
+                    self.base = backing
+
+                def __buffer__(self, flags: int) -> memoryview:
+                    return memoryview(self.base)
+
+                def __release_buffer__(self, view: memoryview) -> None:
+                    view.release()
+
+            class OuterBufExporter:
+                def __init__(self, inner: InnerBufExporter, backing: bytearray) -> None:
+                    self.base = inner
+                    self._backing = backing
+
+                def __buffer__(self, flags: int) -> memoryview:
+                    return memoryview(self._backing)
+
+                def __release_buffer__(self, view: memoryview) -> None:
+                    view.release()
+
+            ba_ve_rec = bytearray(24)
+            ve_rec = OuterBufExporter(InnerBufExporter(ba_ve_rec), ba_ve_rec)
+            ve_lines: list[int] = []
+
+            def rec_ve(frame: Any, event: str, arg: Any) -> Any:
+                if event == "line" and frame.f_code.co_name == "verify_export":
+                    ve_lines.append(frame.f_lineno)
+                return rec_ve
+
+            sys.settrace(rec_ve)
+            try:
+                p_ve = _ffi.pin_writable_buffer(ve_rec, name="ve_rec")
+            finally:
+                sys.settrace(None)
+            p_ve.release()
+            ba_ve_rec.append(1)
+            self.assertGreaterEqual(len(ve_lines), 5)
+            for idx, ln in enumerate(ve_lines):
+                ba_ve = bytearray(24)
+                ve_i = OuterBufExporter(InnerBufExporter(ba_ve), ba_ve)
+                cur = [0]
+                fired = [False]
+
+                def ve_tracer(frame: Any, event: str, arg: Any, _idx: int = idx, _ln: int = ln) -> Any:
+                    if event == "line" and frame.f_code.co_name == "verify_export":
+                        if cur[0] == _idx:
+                            fired[0] = True
+                            sys.settrace(None)
+                            raise KeyboardInterrupt(f"verify_export L{_ln}")
+                        cur[0] += 1
+                    return ve_tracer
+
+                caught_ve: Optional[KeyboardInterrupt] = None
+                sys.settrace(ve_tracer)
+                try:
+                    _ffi.pin_writable_buffer(ve_i, name="ve_int")
+                except KeyboardInterrupt as exc:
+                    caught_ve = exc
+                    self.assertIsNotNone(exc.__traceback__)
+                    kept_excs.append(exc)
+                finally:
+                    sys.settrace(None)
+                self.assertTrue(fired[0], f"failed to fire on verify_export L{ln}")
+                self.assertIsNotNone(caught_ve, f"swallowed KeyboardInterrupt on verify_export L{ln}")
+                ba_ve.append(1)
+
+            # R2-P1: Cleanup exception returned by _safe_release_view during normal-path
+            # verify_export MUST propagate (never silently swallowed) while unlocking backing storage!
+            ba_fr = bytearray(24)
+            outer_fr = OuterBufExporter(InnerBufExporter(ba_fr), ba_fr)
+            real_safe_rel_view = _ffi._safe_release_view
+            fail_once_fr = [True]
+
+            def simulated_view_interrupt(v: memoryview) -> Optional[BaseException]:
+                real_safe_rel_view(v)
+                if fail_once_fr[0]:
+                    fail_once_fr[0] = False
+                    return RuntimeError("verify_export release interrupt")
+                return None
+
+            with mock.patch.object(_ffi, "_safe_release_view", simulated_view_interrupt):
+                with self.assertRaisesRegex(RuntimeError, "verify_export release interrupt"):
+                    _ffi.pin_writable_buffer(outer_fr, name="fr_rel")
+            ba_fr.append(1)
+
+        # Interrupt BufferPinSet.add_readonly / add_writable handoff at EVERY line (zero skips),
+        # AND P1-2: rollback when pin.release() raises once must retry and preserve original error!
+        for add_method in (_ffi.BufferPinSet.add_readonly, _ffi.BufferPinSet.add_writable):
+            add_code = add_method.__code__
+            add_lines: list[int] = []
+            ps_r = _ffi.BufferPinSet()
+
+            def rec_add(frame: Any, event: str, arg: Any, _c: Any = add_code) -> Any:
+                if frame.f_code is _c and event == "line":
+                    add_lines.append(frame.f_lineno)
+                return rec_add
+
+            sys.settrace(rec_add)
+            try:
+                add_method(ps_r, bytearray(16))
+            finally:
+                sys.settrace(None)
+            ps_r.release_all()
+            for idx, ln in enumerate(add_lines):
+                ba_h = bytearray(16)
+                ps_h = _ffi.BufferPinSet()
+                cur = [0]
+                fired = [False]
+
+                def add_tracer(
+                    frame: Any, event: str, arg: Any, _c: Any = add_code, _idx: int = idx, _ln: int = ln
+                ) -> Any:
+                    if frame.f_code is _c and event == "line":
+                        if cur[0] == _idx:
+                            fired[0] = True
+                            sys.settrace(None)
+                            raise KeyboardInterrupt(f"add handoff L{_ln}")
+                        cur[0] += 1
+                    return add_tracer
+
+                sys.settrace(add_tracer)
+                try:
+                    add_method(ps_h, ba_h)
+                except KeyboardInterrupt as exc:
+                    self.assertIsNotNone(exc.__traceback__)
+                    kept_excs.append(exc)
+                finally:
+                    sys.settrace(None)
+                self.assertTrue(fired[0])
+                self.assertEqual(ps_h.pins, [])
+                ba_h.append(1)
+
+            # P1-2: append failure + first pin.release() failure still unlocks & preserves original error.
+            class FailingAppendList(list):  # type: ignore[type-arg]
+                def append(self, item: Any) -> None:
+                    raise MemoryError("append boom")
+
+            ba_rb = bytearray(16)
+            ps_rb = _ffi.BufferPinSet()
+            ps_rb.pins = FailingAppendList()
+            rb_fail_once = [True]
+
+            def rb_failing_release(self_pin: _ffi.PinnedBuffer) -> None:
+                if rb_fail_once[0]:
+                    rb_fail_once[0] = False
+                    raise RuntimeError("release boom during rollback")
+                orig_release(self_pin)
+
+            with mock.patch.object(_ffi.PinnedBuffer, "release", rb_failing_release):
+                caught_rb: Optional[MemoryError] = None
+                try:
+                    add_method(ps_rb, ba_rb)
+                except MemoryError as exc:
+                    caught_rb = exc
+                    self.assertIsNotNone(exc.__traceback__)
+                    kept_excs.append(exc)
+                self.assertIsNotNone(caught_rb)
+            self.assertEqual(ps_rb.pins, [])
+            ba_rb.append(1)
+
+        # P1-4: Defensive __del__ finalizers NEVER emit unraisable exceptions on partial __init__,
+        # raw __new__ instances, or simulated interpreter-shutdown global teardown.
+        unraisable_events: list[Any] = []
+        orig_unraisable = sys.unraisablehook
+        sys.unraisablehook = unraisable_events.append
+        try:
+            # Partially initialized PinnedBuffer (missing _keepalive/_mv_cast/_retain slots).
+            ba_part = bytearray(16)
+            partial_pin = _ffi.PinnedBuffer.__new__(_ffi.PinnedBuffer)
+            partial_pin._mv = memoryview(ba_part)
+            del partial_pin
+            gc.collect()
+            ba_part.append(1)
+
+            # Completely uninitialized __new__ instances.
+            raw_pin = _ffi.PinnedBuffer.__new__(_ffi.PinnedBuffer)
+            raw_ps = _ffi.BufferPinSet.__new__(_ffi.BufferPinSet)
+            del raw_pin, raw_ps
+            gc.collect()
+
+            # Interpreter-shutdown fallback when module globals are already None.
+            arr_sd = array.array("H", range(8))
+            pin_sd = _ffi.pin_writable_buffer(arr_sd, name="sd_arr")
+            ba_sd1, ba_sd2 = bytearray(16), bytearray(16)
+            ps_sd = _ffi.BufferPinSet()
+            ps_sd.add_readonly(ba_sd1)
+            ps_sd.add_writable(ba_sd2)
+            with (
+                mock.patch.object(_ffi, "_release_pinned_body", None),
+                mock.patch.object(_ffi, "_release_pins_body", None),
+                mock.patch.object(_ffi, "_safe_release_pin", None),
+                mock.patch.object(_ffi, "_safe_release_view", None),
+                mock.patch.object(_ffi, "_safe_release_cdata", None),
+            ):
+                del pin_sd, ps_sd
+                gc.collect()
+            arr_sd.append(42)
+            ba_sd1.append(1)
+            ba_sd2.append(1)
+        finally:
+            sys.unraisablehook = orig_unraisable
+        self.assertEqual(unraisable_events, [])
+
+        # 3. P0-4 (+ P2-1): Failed writable pin (AND non-CPython writable fallback in pin_readonly_buffer)
+        #    MUST release from_buffer export EVEN WHILE a genuine live traceback frame keeps `arr` alive!
+        for target_patch in ("addressof", "cast", "PinnedBuffer"):
+            for use_ro_fallback in (False, True):
+                ba_w = bytearray(24)
+                orig_flag = _ffi._USE_CPYTHON_GETBUFFER
+                try:
+                    if use_ro_fallback:
+                        _ffi._USE_CPYTHON_GETBUFFER = False
+                    if target_patch == "PinnedBuffer":
+                        cm = mock.patch.object(_ffi, "PinnedBuffer", side_effect=MemoryError("pin boom"))
+                    else:
+                        cm = mock.patch.object(ctypes, target_patch, side_effect=MemoryError("ctypes boom"))
+                    with cm:
+                        caught_w: Optional[MemoryError] = None
+                        try:
+                            if use_ro_fallback:
+                                _ffi.pin_readonly_buffer(ba_w, name="ro_fb")
+                            else:
+                                _ffi.pin_writable_buffer(ba_w, name="wr_fail")
+                        except MemoryError as exc:
+                            caught_w = exc
+                            # Verify the traceback is genuinely retained and still holds local `arr`!
+                            self.assertIsNotNone(exc.__traceback__)
+                            found_arr = False
+                            tb_cur = exc.__traceback__
+                            while tb_cur is not None:
+                                if "arr" in tb_cur.tb_frame.f_locals and tb_cur.tb_frame.f_locals["arr"] is not None:
+                                    found_arr = True
+                                    break
+                                tb_cur = tb_cur.tb_next
+                            self.assertTrue(found_arr, f"expected live arr frame for {target_patch}/{use_ro_fallback}")
+                            kept_excs.append(exc)
+                        self.assertIsNotNone(caught_w)
+                finally:
+                    _ffi._USE_CPYTHON_GETBUFFER = orig_flag
+                # Must be immediately resizable while `kept_excs` keeps the failing frame & `arr` alive!
+                ba_w.append(0x55)
+
+        kept_excs.clear()
+
+        # P2-2: Defensive n_written > len(out) guard raises ServalInternalError on all 3 allocating APIs.
+        with serval.FountainEncoder(4, 16) as fenc_w:
+            fenc_w.encode_block(_make_packets(4, 16, seed=0x51))
+            flib = fenc_w._state.lib
+
+            def fake_emit_over(_ptr: Any, _r: Any, _dst: Any, cap: Any, out_written: Any, *_rest: Any) -> int:
+                ctypes.cast(out_written, _ffi.SIZE_PTR)[0] = int(cap) + 1
+                return int(serval.Status.OK)
+
+            with mock.patch.object(flib, "serval_fountain_encoder_emit_repair", fake_emit_over):
+                with self.assertRaises(serval.ServalInternalError):
+                    fenc_w.emit_repair(0)
+            with mock.patch.object(flib, "serval_fountain_encoder_emit_repair_const", fake_emit_over):
+                with self.assertRaises(serval.ServalInternalError):
+                    fenc_w.emit_repair_const(0)
+
+        with serval.StreamDecoder(serval.StreamConfig(window_size=16, packet_bytes=32)) as sdec_w:
+            sdec_w.add_source_packet(0, b"A" * 32)
+            slib = sdec_w._state.lib
+
+            def fake_copy_over(_ptr: Any, _seq: Any, _dst: Any, cap: Any, out_written: Any) -> int:
+                ctypes.cast(out_written, _ffi.SIZE_PTR)[0] = int(cap) + 1
+                return int(serval.Status.OK)
+
+            with mock.patch.object(slib, "serval_stream_decoder_copy_source_packet", fake_copy_over):
+                with self.assertRaises(serval.ServalInternalError):
+                    sdec_w.copy_source_packet(0)
+
+        # 4. P1-PY1 & Wave D: Every additive extension group MUST be atomic (all symbols or none).
+        real_lib = _ffi.get_library()
+
+        class PartialCdll:
+            def __init__(self, real_cdll: Any, omit: str) -> None:
+                self._real = real_cdll
+                self._omit = omit
+
+            def __getattr__(self, name: str) -> Any:
+                if name == self._omit:
+                    raise AttributeError(name)
+                return getattr(self._real, name)
+
+        for group_name, group_syms in _ffi._ATOMIC_EXTENSION_GROUPS:
+            if _ffi.has_extension_group(real_lib, group_syms):
+                for omit_sym in (group_syms[0], group_syms[-1]):
+                    partial = PartialCdll(real_lib._cdll, omit_sym)
+                    with self.assertRaisesRegex(
+                        serval.ServalLibraryError, f"incomplete {group_name}"
+                    ):
+                        _ffi.ServalLib(partial, f"<partial-{group_name}>")  # type: ignore[arg-type]
+
+        # Defensive runtime pair check on StreamDecoder if a mocked lib exposes only half the pair.
+        with serval.StreamDecoder(serval.StreamConfig(window_size=16, packet_bytes=32)) as dec_half:
+            dlib = dec_half._state.lib
+            dummy_fn = lambda *a: 0
+            for pair in ((dummy_fn, None), (None, dummy_fn)):
+                with (
+                    mock.patch.object(dlib, "serval_stream_decoder_set_verify_wire_consistency", pair[0]),
+                    mock.patch.object(dlib, "serval_stream_decoder_get_verify_wire_consistency", pair[1]),
+                ):
+                    with self.assertRaises(serval.ServalLibraryError):
+                        _ = dec_half.verify_wire_consistency
+                    with self.assertRaises(serval.ServalLibraryError):
+                        dec_half.set_verify_wire_consistency(True)
+
+    def test_wave_c4_hardening_type_confusion_interrupts_precedence_discovery_and_boundaries(self) -> None:
+        cfg = serval.StreamConfig(window_size=32, packet_bytes=48)
+
+        # 1. P0-1 & P1-1: Handle type confusion (ALL 5 classes) & uninitialized __new__ instances.
+        class HybridPool(serval.StreamEncoder, serval.ThreadPool):
+            pass
+
+        hybrid = HybridPool.__new__(HybridPool)
+        serval.StreamEncoder.__init__(hybrid, cfg)
+        try:
+            self.assertIsInstance(hybrid, serval.ThreadPool)
+            with self.assertRaises(TypeError):
+                serval.FountainEncoder(4, 16, pool=hybrid)
+            with self.assertRaises(TypeError):
+                serval.FountainDecoder(4, 16, pool=hybrid)
+            with self.assertRaises(TypeError):
+                serval.StreamEncoder(cfg, pool=hybrid)
+            with self.assertRaises(TypeError):
+                serval.StreamDecoder(cfg, pool=hybrid)
+            with serval.FountainEncoder(4, 16) as fenc:
+                fenc.encode_block(_make_packets(4, 16, seed=0xC411))
+                with self.assertRaises(TypeError):
+                    fenc.emit_repair_batch_const(0, 1, pool=hybrid)
+            with self.assertRaises(TypeError):
+                serval.fountain_decode_block(4, 16, [0], [b"\0" * 16], pool=hybrid)
+            with self.assertRaises(TypeError):
+                _ = serval.ThreadPool.num_threads.fget(hybrid)  # type: ignore[union-attr]
+        finally:
+            hybrid.close()
+
+        uninit_hybrid = HybridPool.__new__(HybridPool)
+        with self.assertRaises(serval.ServalClosedError):
+            serval.FountainEncoder(4, 16, pool=uninit_hybrid)
+
+        # Every codec class rejects a handle backed by ThreadPool (ALL properties AND methods).
+        def assert_all_class_props_raise(cls: type, obj: Any, exc_type: type) -> None:
+            checked = 0
+            for attr_name, desc in vars(cls).items():
+                if isinstance(desc, property) and attr_name != "closed":
+                    checked += 1
+                    with self.assertRaises(exc_type, msg=f"{cls.__name__}.{attr_name}"):
+                        desc.fget(obj)  # type: ignore[misc]
+            self.assertGreater(checked, 0, f"no properties checked on {cls.__name__}")
+
+        class HybridFEnc(serval.ThreadPool, serval.FountainEncoder):
+            pass
+
+        def assert_all_class_methods_raise(
+            cls: type, calls: dict[str, Any], exc_type: type
+        ) -> None:
+            expected_meths = {
+                k
+                for k, v in vars(cls).items()
+                if callable(v)
+                and not isinstance(v, (staticmethod, classmethod))
+                and not k.startswith("_")
+            }
+            self.assertEqual(
+                set(calls.keys()),
+                expected_meths,
+                f"method coverage mismatch on {cls.__name__}",
+            )
+            for mname, fn in calls.items():
+                with self.assertRaises(exc_type, msg=f"{cls.__name__}.{mname}"):
+                    fn()
+
+        def fenc_method_calls(obj: Any) -> dict[str, Any]:
+            b16 = bytearray(16)
+            b32 = bytearray(32)
+            return {
+                "reset": lambda: serval.FountainEncoder.reset(obj, 2, 16),
+                "add_source_packet": lambda: serval.FountainEncoder.add_source_packet(obj, 0, b16),
+                "finalize_source": lambda: serval.FountainEncoder.finalize_source(obj),
+                "encode_block": lambda: serval.FountainEncoder.encode_block(obj, [b16, b16]),
+                "encode_block_flat": lambda: serval.FountainEncoder.encode_block_flat(obj, b32),
+                "emit_repair": lambda: serval.FountainEncoder.emit_repair(obj, 0),
+                "emit_repair_into": lambda: serval.FountainEncoder.emit_repair_into(obj, 0, b16),
+                "emit_repair_batch": lambda: serval.FountainEncoder.emit_repair_batch(obj, 0, 1),
+                "emit_repair_batch_into": lambda: serval.FountainEncoder.emit_repair_batch_into(obj, 0, [b16]),
+                "emit_repair_batch_flat_into": lambda: serval.FountainEncoder.emit_repair_batch_flat_into(obj, 0, 1, b16),
+                "emit_repair_set": lambda: serval.FountainEncoder.emit_repair_set(obj, [0]),
+                "emit_repair_set_into": lambda: serval.FountainEncoder.emit_repair_set_into(obj, [0], [b16]),
+                "emit_repair_set_flat_into": lambda: serval.FountainEncoder.emit_repair_set_flat_into(obj, [0], b16),
+                "emit_repair_const": lambda: serval.FountainEncoder.emit_repair_const(obj, 0),
+                "emit_repair_into_const": lambda: serval.FountainEncoder.emit_repair_into_const(obj, 0, b16),
+                "emit_repair_batch_const": lambda: serval.FountainEncoder.emit_repair_batch_const(obj, 0, 1),
+                "emit_repair_batch_into_const": lambda: serval.FountainEncoder.emit_repair_batch_into_const(obj, 0, [b16]),
+                "emit_repair_batch_flat_into_const": lambda: serval.FountainEncoder.emit_repair_batch_flat_into_const(obj, 0, 1, b16),
+                "emit_repair_set_const": lambda: serval.FountainEncoder.emit_repair_set_const(obj, [0]),
+                "emit_repair_set_into_const": lambda: serval.FountainEncoder.emit_repair_set_into_const(obj, [0], [b16]),
+                "emit_repair_set_flat_into_const": lambda: serval.FountainEncoder.emit_repair_set_flat_into_const(obj, [0], b16),
+            }
+
+        def fdec_method_calls(obj: Any) -> dict[str, Any]:
+            b16 = bytearray(16)
+            return {
+                "reset": lambda: serval.FountainDecoder.reset(obj, 2, 16),
+                "add_packet": lambda: serval.FountainDecoder.add_packet(obj, 0, b16),
+                "verify_extra_packet": lambda: serval.FountainDecoder.verify_extra_packet(obj, 0, b16),
+                "decode": lambda: serval.FountainDecoder.decode(obj),
+                "decode_flat": lambda: serval.FountainDecoder.decode_flat(obj),
+                "decode_flat_into": lambda: serval.FountainDecoder.decode_flat_into(obj, b16),
+                "decode_into": lambda: serval.FountainDecoder.decode_into(obj, [b16]),
+                "decode_block": lambda: serval.FountainDecoder.decode_block(obj, [0], [b16]),
+                "decode_block_into": lambda: serval.FountainDecoder.decode_block_into(obj, [0], [b16], [bytearray(16)]),
+                "decode_block_flat_into": lambda: serval.FountainDecoder.decode_block_flat_into(obj, [0], [b16], bytearray(16)),
+            }
+
+        def frri_method_calls(obj: Any) -> dict[str, Any]:
+            b16 = bytearray(16)
+            return {
+                "emit_repair": lambda: serval.FountainRandomRepairIndex.emit_repair(obj, 0),
+                "emit_repair_into": lambda: serval.FountainRandomRepairIndex.emit_repair_into(obj, 0, b16),
+            }
+
+        def fplan_method_calls(obj: Any) -> dict[str, Any]:
+            b16 = bytearray(16)
+            return {
+                "plan_stripe_scratch_bytes": lambda: serval.FountainDecodePlan.plan_stripe_scratch_bytes(obj, 16),
+                "decode_stripe": lambda: serval.FountainDecodePlan.decode_stripe(obj, 16, [b16]),
+                "decode_stripe_into": lambda: serval.FountainDecodePlan.decode_stripe_into(obj, 16, [b16], [bytearray(16)]),
+                "decode_stripe_contiguous": lambda: serval.FountainDecodePlan.decode_stripe_contiguous(obj, 16, b16, bytearray(16)),
+                "decode_stripe_flat_into": lambda: serval.FountainDecodePlan.decode_stripe_flat_into(obj, 16, b16, bytearray(16)),
+            }
+
+        def senc_method_calls(obj: Any) -> dict[str, Any]:
+            b64 = bytearray(64)
+            return {
+                "reset": lambda: serval.StreamEncoder.reset(obj, cfg),
+                "add_source_packet": lambda: serval.StreamEncoder.add_source_packet(obj, 0, b"\0" * 48),
+                "advance_window": lambda: serval.StreamEncoder.advance_window(obj, 1),
+                "emit_repair": lambda: serval.StreamEncoder.emit_repair(obj),
+                "emit_repair_into": lambda: serval.StreamEncoder.emit_repair_into(obj, b64),
+                "emit_repair_batch": lambda: serval.StreamEncoder.emit_repair_batch(obj, 1),
+                "emit_repair_batch_into": lambda: serval.StreamEncoder.emit_repair_batch_into(obj, [b64]),
+                "emit_repair_batch_flat_into": lambda: serval.StreamEncoder.emit_repair_batch_flat_into(obj, 1, b64),
+            }
+
+        def sdec_method_calls(obj: Any) -> dict[str, Any]:
+            b64 = bytearray(64)
+            hdr0 = serval.RepairHeader(0, 1, 0, 1)
+            return {
+                "reset": lambda: serval.StreamDecoder.reset(obj, cfg),
+                "add_source_packet": lambda: serval.StreamDecoder.add_source_packet(obj, 0, b"\0" * 48),
+                "add_repair_packet": lambda: serval.StreamDecoder.add_repair_packet(obj, hdr0, b"\0" * 48),
+                "add_repair_batch": lambda: serval.StreamDecoder.add_repair_batch(obj, [hdr0], [b"\0" * 48]),
+                "add_repair_batch_flat": lambda: serval.StreamDecoder.add_repair_batch_flat(obj, [hdr0], b"\0" * 48),
+                "pop_recovered": lambda: serval.StreamDecoder.pop_recovered(obj),
+                "pop_recovered_into": lambda: serval.StreamDecoder.pop_recovered_into(obj, b64),
+                "drain_recovered": lambda: serval.StreamDecoder.drain_recovered(obj),
+                "has_source_packet": lambda: serval.StreamDecoder.has_source_packet(obj, 0),
+                "copy_source_packet": lambda: serval.StreamDecoder.copy_source_packet(obj, 0),
+                "copy_source_packet_into": lambda: serval.StreamDecoder.copy_source_packet_into(obj, 0, b64),
+                "set_verify_wire_consistency": lambda: serval.StreamDecoder.set_verify_wire_consistency(obj, True),
+            }
+
+        hfenc = HybridFEnc.__new__(HybridFEnc)
+        serval.ThreadPool.__init__(hfenc, 1)
+        try:
+            assert_all_class_props_raise(serval.FountainEncoder, hfenc, TypeError)
+            assert_all_class_methods_raise(serval.FountainEncoder, fenc_method_calls(hfenc), TypeError)
+            with self.assertRaises(TypeError):
+                serval.FountainRandomRepairIndex(hfenc)
+        finally:
+            hfenc.close()
+
+        class HybridFRRI(serval.ThreadPool, serval.FountainRandomRepairIndex):
+            pass
+
+        hfrri = HybridFRRI.__new__(HybridFRRI)
+        serval.ThreadPool.__init__(hfrri, 1)
+        try:
+            assert_all_class_props_raise(serval.FountainRandomRepairIndex, hfrri, TypeError)
+            assert_all_class_methods_raise(
+                serval.FountainRandomRepairIndex, frri_method_calls(hfrri), TypeError
+            )
+        finally:
+            hfrri.close()
+
+        class HybridFPlan(serval.ThreadPool, serval.FountainDecodePlan):
+            pass
+
+        hfplan = HybridFPlan.__new__(HybridFPlan)
+        serval.ThreadPool.__init__(hfplan, 1)
+        try:
+            assert_all_class_props_raise(serval.FountainDecodePlan, hfplan, TypeError)
+            assert_all_class_methods_raise(
+                serval.FountainDecodePlan, fplan_method_calls(hfplan), TypeError
+            )
+        finally:
+            hfplan.close()
+
+        class HybridFDec(serval.ThreadPool, serval.FountainDecoder):
+            pass
+
+        hfdec = HybridFDec.__new__(HybridFDec)
+        serval.ThreadPool.__init__(hfdec, 1)
+        try:
+            assert_all_class_props_raise(serval.FountainDecoder, hfdec, TypeError)
+            assert_all_class_methods_raise(serval.FountainDecoder, fdec_method_calls(hfdec), TypeError)
+        finally:
+            hfdec.close()
+
+        class HybridSEnc(serval.ThreadPool, serval.StreamEncoder):
+            pass
+
+        hsenc = HybridSEnc.__new__(HybridSEnc)
+        serval.ThreadPool.__init__(hsenc, 1)
+        try:
+            assert_all_class_props_raise(serval.StreamEncoder, hsenc, TypeError)
+            assert_all_class_methods_raise(serval.StreamEncoder, senc_method_calls(hsenc), TypeError)
+        finally:
+            hsenc.close()
+
+        class HybridDecoder(serval.ThreadPool, serval.StreamDecoder):
+            pass
+
+        hdec = HybridDecoder.__new__(HybridDecoder)
+        serval.ThreadPool.__init__(hdec, 1)
+        try:
+            assert_all_class_props_raise(serval.StreamDecoder, hdec, TypeError)
+            assert_all_class_methods_raise(serval.StreamDecoder, sdec_method_calls(hdec), TypeError)
+        finally:
+            hdec.close()
+
+        # Cross-codec multiple inheritance (FountainDecoder state accessed via FountainEncoder).
+        class HybridCrossCodec(serval.FountainDecoder, serval.FountainEncoder):
+            pass
+
+        hcross = HybridCrossCodec.__new__(HybridCrossCodec)
+        serval.FountainDecoder.__init__(hcross, 2, 16)
+        try:
+            assert_all_class_props_raise(serval.FountainEncoder, hcross, TypeError)
+            assert_all_class_methods_raise(serval.FountainEncoder, fenc_method_calls(hcross), TypeError)
+        finally:
+            hcross.close()
+
+        # Uninitialized __new__ instances across ALL 7 handle classes MUST raise ServalClosedError
+        # (never AttributeError) on EVERY property and EVERY public method,
+        # while closed == True and close() is an idempotent no-op.
+        for cls, make_calls in (
+            (serval.ThreadPool, None),
+            (serval.FountainEncoder, fenc_method_calls),
+            (serval.FountainRandomRepairIndex, frri_method_calls),
+            (serval.FountainDecoder, fdec_method_calls),
+            (serval.FountainDecodePlan, fplan_method_calls),
+            (serval.StreamEncoder, senc_method_calls),
+            (serval.StreamDecoder, sdec_method_calls),
+        ):
+            uninit = cls.__new__(cls)
+            self.assertTrue(uninit.closed)
+            assert_all_class_props_raise(cls, uninit, serval.ServalClosedError)
+            if make_calls is not None:
+                assert_all_class_methods_raise(cls, make_calls(uninit), serval.ServalClosedError)
+            with self.assertRaises(serval.ServalClosedError):
+                with uninit:
+                    pass
+            uninit.close()
+
+        # 2. P0-2: Deterministic KeyboardInterrupt during __enter__ AND __exit__/release
+        # across EVERY single call/line/return trace event (ZERO skips!), never deadlocking
+        # or stranding waiting threads.
+        def assert_rlock_unowned(rlock: threading.RLock) -> None:
+            acquired = [False]
+
+            def probe() -> None:
+                if rlock.acquire(blocking=False):
+                    acquired[0] = True
+                    rlock.release()
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive(), "RLock probe thread hung")
+            self.assertTrue(acquired[0], "RLock remained held by main thread after interrupt")
+
+        def probe_interrupt_events(
+            target_code: Any,
+            run_with: Any,
+            check_unlocked: Any,
+            events: tuple[str, ...],
+        ) -> None:
+            trace_log: list[tuple[str, int]] = []
+
+            def logger(frame: Any, event: str, arg: Any) -> Any:
+                if frame.f_code is target_code and event in events:
+                    trace_log.append((event, frame.f_lineno))
+                return logger
+
+            sys.settrace(logger)
+            try:
+                run_with()
+            finally:
+                sys.settrace(None)
+            check_unlocked()
+
+            self.assertGreater(len(trace_log), 0, f"no trace events on {target_code.co_name}")
+
+            for idx, (ev, ln) in enumerate(trace_log):
+                cur = [0]
+                fired = [False]
+
+                def tracer(frame: Any, event: str, arg: Any) -> Any:
+                    if frame.f_code is target_code and event in events:
+                        if cur[0] == idx:
+                            fired[0] = True
+                            sys.settrace(None)
+                            raise KeyboardInterrupt(f"inject {ev} L{ln}")
+                        cur[0] += 1
+                    return tracer
+
+                sys.settrace(tracer)
+                try:
+                    run_with()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    sys.settrace(None)
+                self.assertTrue(fired[0], f"failed to fire {ev} L{ln} on {target_code.co_name}")
+                check_unlocked()
+
+        rw = _ffi._RWLock()
+
+        def assert_rw_clean() -> None:
+            assert_rlock_unowned(rw._lock)
+            self.assertEqual(rw._readers, set())
+            self.assertEqual(rw._reader_tids, {})
+            self.assertIsNone(rw._writer)
+            self.assertIsNone(rw._writer_tid)
+            self.assertIsNone(rw._writer_guard_tid)
+            self.assertEqual(rw._waiting_writers, set())
+            self.assertFalse(rw.held_by_current_thread())
+            with _ffi._ExclusiveLockGuard(rw):
+                pass
+            with _ffi._SharedLockGuard(rw):
+                pass
+
+        def with_shared() -> None:
+            with _ffi._SharedLockGuard(rw):
+                pass
+
+        def with_exclusive() -> None:
+            with _ffi._ExclusiveLockGuard(rw):
+                pass
+
+        def with_try_exclusive() -> None:
+            with _ffi._TryExclusiveLockGuard(rw) as ok:
+                self.assertTrue(ok)
+
+        def with_rw_direct() -> None:
+            with rw:
+                pass
+
+        def rw_acquire_release() -> None:
+            rw.acquire()
+            rw.release()
+
+        probe_interrupt_events(
+            _ffi._SharedLockGuard.__enter__.__code__,
+            with_shared,
+            assert_rw_clean,
+            ("call", "line", "return"),
+        )
+        probe_interrupt_events(
+            _ffi._ExclusiveLockGuard.__enter__.__code__,
+            with_exclusive,
+            assert_rw_clean,
+            ("call", "line", "return"),
+        )
+        probe_interrupt_events(
+            _ffi._TryExclusiveLockGuard.__enter__.__code__,
+            with_try_exclusive,
+            assert_rw_clean,
+            ("call", "line", "return"),
+        )
+        probe_interrupt_events(
+            _ffi._RWLock.__enter__.__code__,
+            with_rw_direct,
+            assert_rw_clean,
+            ("call", "line"),
+        )
+        probe_interrupt_events(
+            _ffi._RWLock.acquire.__code__,
+            rw_acquire_release,
+            assert_rw_clean,
+            ("call", "line"),
+        )
+
+        # Re-entering any transient lock guard instance must fail loudly with RuntimeError.
+        sg = _ffi._SharedLockGuard(rw)
+        with sg:
+            self.assertTrue(rw.held_by_current_thread())
+            with self.assertRaises(RuntimeError):
+                sg.__enter__()
+        eg = _ffi._ExclusiveLockGuard(rw)
+        with eg:
+            self.assertTrue(rw.held_by_current_thread())
+            with self.assertRaises(RuntimeError):
+                eg.__enter__()
+        tg = _ffi._TryExclusiveLockGuard(rw)
+        with tg as ok:
+            self.assertTrue(ok)
+            self.assertTrue(rw.held_by_current_thread())
+            with self.assertRaises(RuntimeError):
+                tg.__enter__()
+        assert_rw_clean()
+
+        # Interrupting __exit__ / release at EVERY single line while a real waiter thread is
+        # genuinely blocked on rw._cond MUST still clear state, wake the waiter, and drop rw._lock.
+        def wait_for_cond_waiter(target_rw: _ffi._RWLock, thread: threading.Thread) -> None:
+            deadline = time.monotonic() + 5.0
+            waiters = getattr(target_rw._cond, "_waiters", None)
+            while time.monotonic() < deadline:
+                with target_rw._lock:
+                    if target_rw._waiting_writers or (waiters is not None and len(waiters) > 0):
+                        return
+                if not thread.is_alive():
+                    return
+                time.sleep(0.001)
+            self.fail("waiter thread never blocked on _RWLock._cond")
+
+        def probe_interrupted_release(
+            target_code: Any,
+            acquire_holder: Any,
+            release_holder: Any,
+            waiter_fn: Any,
+            *,
+            allow_entry_nop: bool = False,
+        ) -> None:
+            # First record every line event executed during a normal release.
+            release_lines: list[int] = []
+            holder = acquire_holder()
+
+            def rec(frame: Any, event: str, arg: Any) -> Any:
+                if frame.f_code is target_code and event == "line":
+                    release_lines.append(frame.f_lineno)
+                return rec
+
+            sys.settrace(rec)
+            try:
+                release_holder(holder)
+            finally:
+                sys.settrace(None)
+            self.assertGreaterEqual(len(release_lines), 7, f"too few release lines on {target_code.co_name}")
+            assert_rw_clean()
+
+            for idx, ln in enumerate(release_lines):
+                holder = acquire_holder()
+                w_done = threading.Event()
+                w_errs: list[BaseException] = []
+
+                def run_waiter(_done: threading.Event = w_done, _errs: list[BaseException] = w_errs) -> None:
+                    try:
+                        waiter_fn()
+                        _done.set()
+                    except BaseException as exc:
+                        _errs.append(exc)
+
+                wt = threading.Thread(target=run_waiter)
+                wt.start()
+                wait_for_cond_waiter(rw, wt)
+                self.assertTrue(wt.is_alive(), "waiter did not block while lock held")
+
+                cur = [0]
+                fired = [False]
+
+                def tracer(frame: Any, event: str, arg: Any) -> Any:
+                    if frame.f_code is target_code and event == "line":
+                        if cur[0] == idx:
+                            fired[0] = True
+                            sys.settrace(None)
+                            raise KeyboardInterrupt(f"release inject L{ln}")
+                        cur[0] += 1
+                    return tracer
+
+                sys.settrace(tracer)
+                try:
+                    release_holder(holder)
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    sys.settrace(None)
+                if allow_entry_nop and idx == 0 and rw._writer is not None:
+                    # On CPython 3.12, the `try:` header itself emits a NOP outside the
+                    # exception table before release() starts. For long-lived _RWLock (no
+                    # transient guard __del__), _writer is still held (never cleared without
+                    # notify_all()), rw._lock is free, and calling release() wakes the waiter.
+                    assert_rlock_unowned(rw._lock)
+                    release_holder(holder)
+                del holder
+                gc.collect()
+                self.assertTrue(fired[0], f"failed to inject on {target_code.co_name} L{ln}")
+                wt.join(timeout=5.0)
+                self.assertFalse(
+                    wt.is_alive(),
+                    f"waiter thread stranded after interrupted {target_code.co_name} L{ln}",
+                )
+                self.assertEqual(w_errs, [])
+                self.assertTrue(w_done.is_set())
+                assert_rw_clean()
+
+        def waiter_writer() -> None:
+            with _ffi._ExclusiveLockGuard(rw):
+                pass
+
+        def waiter_reader() -> None:
+            with _ffi._SharedLockGuard(rw):
+                pass
+
+        probe_interrupted_release(
+            _ffi._SharedLockGuard.__exit__.__code__,
+            lambda: _ffi._SharedLockGuard(rw).__enter__(),
+            lambda g: g.__exit__(None, None, None),
+            waiter_writer,
+        )
+        probe_interrupted_release(
+            _ffi._ExclusiveLockGuard.__exit__.__code__,
+            lambda: _ffi._ExclusiveLockGuard(rw).__enter__(),
+            lambda g: g.__exit__(None, None, None),
+            waiter_reader,
+        )
+        def acquire_try_guard() -> _ffi._TryExclusiveLockGuard:
+            g = _ffi._TryExclusiveLockGuard(rw)
+            self.assertTrue(g.__enter__())
+            return g
+
+        probe_interrupted_release(
+            _ffi._TryExclusiveLockGuard.__exit__.__code__,
+            acquire_try_guard,
+            lambda g: g.__exit__(None, None, None),
+            waiter_reader,
+        )
+        probe_interrupted_release(
+            _ffi._RWLock.release.__code__,
+            lambda: rw.__enter__(),
+            lambda lk: lk.release(),
+            waiter_reader,
+            allow_entry_nop=True,
+        )
+
+        # Bare _RWLock.release() refuses un-acquired, guard-owned, or cross-thread stale releases.
+        with self.assertRaises(RuntimeError):
+            rw.release()
+        with _ffi._ExclusiveLockGuard(rw):
+            with self.assertRaises(RuntimeError):
+                rw.release()
+            self.assertIsNotNone(rw._writer)
+        with _ffi._TryExclusiveLockGuard(rw) as try_ok:
+            self.assertTrue(try_ok)
+            with self.assertRaises(RuntimeError):
+                rw.release()
+            self.assertIsNotNone(rw._writer)
+        rw.acquire()
+        try:
+            other_err: list[BaseException] = []
+
+            def bad_rel() -> None:
+                try:
+                    rw.release()
+                except BaseException as exc:
+                    other_err.append(exc)
+
+            tr = threading.Thread(target=bad_rel)
+            tr.start()
+            tr.join(timeout=5.0)
+            self.assertFalse(tr.is_alive())
+            self.assertEqual(len(other_err), 1)
+            self.assertIsInstance(other_err[0], RuntimeError)
+            self.assertIsNotNone(rw._writer)
+        finally:
+            rw.release()
+        assert_rw_clean()
+
+        # Interrupting a waiting writer inside cond.wait() must discard _waiting_writers & wake readers.
+        with _ffi._SharedLockGuard(rw):
+            with mock.patch.object(rw._cond, "wait", side_effect=KeyboardInterrupt("wait boom")):
+                with self.assertRaises(KeyboardInterrupt):
+                    with _ffi._ExclusiveLockGuard(rw):
+                        pass
+                with self.assertRaises(KeyboardInterrupt):
+                    with rw:
+                        pass
+            self.assertEqual(rw._waiting_writers, set())
+            self.assertIsNone(rw._writer)
+            # Another reader must NOT stall behind the interrupted writer!
+            with _ffi._SharedLockGuard(rw):
+                pass
+        assert_rw_clean()
+
+        # Interrupt _PoolBorrow.__enter__ & _SharedLockGuard.__enter__ at EVERY call/line/return
+        # (ZERO skips); pool.close() must NOT deadlock!
+        lib = _ffi.get_library()
+        pool_int = serval.ThreadPool(2)
+        try:
+            def with_pool_borrow() -> None:
+                with _ffi.borrow_pool(pool_int, lib, "interrupt_test"):
+                    pass
+
+            def assert_pool_rw_clean() -> None:
+                prw = pool_int._state.lock
+                assert_rlock_unowned(prw._lock)
+                self.assertEqual(prw._readers, set())
+                self.assertIsNone(prw._writer)
+                self.assertEqual(prw._waiting_writers, set())
+
+            probe_interrupt_events(
+                _ffi._PoolBorrow.__enter__.__code__,
+                with_pool_borrow,
+                assert_pool_rw_clean,
+                ("call", "line", "return"),
+            )
+            probe_interrupt_events(
+                _ffi._SharedLockGuard.__enter__.__code__,
+                with_pool_borrow,
+                assert_pool_rw_clean,
+                ("call", "line", "return"),
+            )
+        finally:
+            pool_int.close()
+        self.assertTrue(pool_int.closed)
+
+        # Interrupting _PoolBorrow.__exit__ at every body line while keeping the exception
+        # (and its traceback frame referencing local `guard`) alive MUST still release the
+        # shared lock synchronously so an enclosing `with ThreadPool(...) as p:` NEVER deadlocks!
+        pb_exit_code = _ffi._PoolBorrow.__exit__.__code__
+        pb_exit_lines: list[int] = []
+        with serval.ThreadPool(2) as p_rec:
+            def rec_pb_exit(frame: Any, event: str, arg: Any) -> Any:
+                if frame.f_code is pb_exit_code and event == "line":
+                    pb_exit_lines.append(frame.f_lineno)
+                return rec_pb_exit
+
+            sys.settrace(rec_pb_exit)
+            try:
+                with _ffi.borrow_pool(p_rec, lib, "pb_exit_record"):
+                    pass
+            finally:
+                sys.settrace(None)
+        body_targets = [
+            (i, ln) for i, ln in enumerate(pb_exit_lines) if ln > pb_exit_code.co_firstlineno + 1
+        ]
+        self.assertGreaterEqual(len(body_targets), 5, f"unexpected _PoolBorrow.__exit__ lines: {pb_exit_lines}")
+        kept_excs: list[BaseException] = []
+        for idx, ln in body_targets:
+            cur = [0]
+            fired = [False]
+
+            def pb_tracer(frame: Any, event: str, arg: Any, _idx: int = idx, _ln: int = ln) -> Any:
+                if frame.f_code is pb_exit_code and event == "line":
+                    if cur[0] == _idx:
+                        fired[0] = True
+                        sys.settrace(None)
+                        raise KeyboardInterrupt(f"pb_exit inject L{_ln}")
+                    cur[0] += 1
+                return pb_tracer
+
+            # (a) Same-thread enclosing `with ThreadPool(...) as p_enc:` + live exception traceback.
+            caught_exc: Optional[BaseException] = None
+            with serval.ThreadPool(2) as p_enc:
+                try:
+                    sys.settrace(pb_tracer)
+                    with _ffi.borrow_pool(p_enc, lib, "pb_exit_enclosing"):
+                        pass
+                except KeyboardInterrupt as exc:
+                    caught_exc = exc
+                    kept_excs.append(exc)  # Deliberately keep traceback frame & local `guard` alive!
+                finally:
+                    sys.settrace(None)
+                # Exits `with p_enc:` -> calls p_enc.close() while caught_exc is STILL alive!
+            self.assertTrue(fired[0], f"failed to inject on _PoolBorrow.__exit__ L{ln}")
+            self.assertIsNotNone(caught_exc)
+            self.assertTrue(p_enc.closed)
+
+            # (b) Concurrent thread blocked inside pool.close() wakes up even with traceback alive.
+            p_wait = serval.ThreadPool(2)
+            borrow = _ffi.borrow_pool(p_wait, lib, "pb_exit_waiter")
+            borrow.__enter__()
+            close_errs: list[BaseException] = []
+
+            def run_pool_close(_p: Any = p_wait, _errs: list[BaseException] = close_errs) -> None:
+                try:
+                    _p.close()
+                except BaseException as exc:
+                    _errs.append(exc)
+
+            tc_wait = threading.Thread(target=run_pool_close)
+            tc_wait.start()
+            wait_for_cond_waiter(p_wait._state.lock, tc_wait)
+            self.assertTrue(tc_wait.is_alive())
+            cur[0] = 0
+            fired[0] = False
+            sys.settrace(pb_tracer)
+            try:
+                borrow.__exit__(None, None, None)
+            except KeyboardInterrupt as exc:
+                kept_excs.append(exc)  # Keep traceback alive until AFTER tc_wait.join!
+            finally:
+                sys.settrace(None)
+            self.assertTrue(fired[0])
+            tc_wait.join(timeout=5.0)
+            self.assertFalse(
+                tc_wait.is_alive(),
+                f"pool.close() waiter stranded after interrupted _PoolBorrow.__exit__ L{ln}",
+            )
+            self.assertEqual(close_errs, [])
+            self.assertTrue(p_wait.closed)
+        kept_excs.clear()
+
+        # 3. P1-2 & P1-3: Stateless decode native error precedence & zero K*S slab alloc on bad len.
+        tiny = bytearray(1)
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            serval.fountain_decode_block(1, 4, [0], [tiny], scratch=tiny)
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            serval.fountain_decode_block_into(1, 4, [0], [tiny], [bytearray(4)], scratch=tiny)
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            serval.fountain_decode_block_into(1, 4, [0], [bytearray(4)], [tiny], scratch=tiny)
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            serval.fountain_decode_block_into(3, 4, [0xFFFFFFFF], [tiny], [tiny], scratch=tiny)
+        with self.assertRaises(serval.ServalCapacityExceededError):
+            serval.fountain_decode_block_into(
+                3, 4, [0xFFFFFFFF], [tiny], [tiny, None, None], scratch=tiny
+            )
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            serval.fountain_decode_block(1, 0, [0], [b""], config=serval.FountainConfig(num_threads=999))
+        with self.assertRaises(serval.ServalInvalidSizeError):
+            serval.fountain_decode_block_into(
+                1, 0, [0], [b""], [bytearray(1)], config=serval.FountainConfig(num_threads=999)
+            )
+        huge_s = 1 << (ctypes.sizeof(ctypes.c_size_t) * 8 - 2)
+        with mock.patch("serval.fountain.alloc_bytearray", side_effect=AssertionError("slab")):
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                serval.fountain_decode_block(1, huge_s, [0], [b"x"])
+
+        # 4. P1-4 & R2 P1-1/P1-2: Const emission native error precedence over overlap ValueError
+        # across ALL 5 emit_repair_*_into*_const methods, plus flat repair-set row-by-row order.
+        with serval.FountainEncoder(2, 3) as enc23:
+            ov = bytearray(16)
+            # 4a. Unfinalized encoder with overlapping out & scratch MUST raise ServalInvalidArgumentError.
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc23.emit_repair_into_const(0, ov, scratch=ov)
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc23.emit_repair_batch_into_const(0, [ov], scratch=ov)
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc23.emit_repair_batch_flat_into_const(0, 1, ov, scratch=ov)
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc23.emit_repair_set_into_const([0], [ov], scratch=ov)
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc23.emit_repair_set_flat_into_const([0], ov, scratch=ov)
+
+            enc23.encode_block([b"abc", b"def"])
+            # 4b. Finalized encoder: invalid repair index MUST raise ServalCapacityExceededError
+            # even when out/scratch or outputs[] overlap!
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                enc23.emit_repair_into_const(0xFFFFFFFF, ov, scratch=ov)
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                enc23.emit_repair_batch_into_const(0xFFFFFFFF, [ov, ov], scratch=ov)
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                enc23.emit_repair_batch_flat_into_const(0xFFFFFFFF, 1, ov, scratch=ov)
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                enc23.emit_repair_set_into_const([0xFFFFFFFF, 0], [ov, ov], scratch=ov)
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                enc23.emit_repair_set_flat_into_const([0xFFFFFFFF, 0], ov, scratch=ov)
+
+            # 4c. Finalized encoder: undersized output/stride MUST raise ServalInvalidSizeError
+            # even when out/scratch or outputs[] overlap!
+            small2 = bytearray(2)
+            small3 = bytearray(3)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc23.emit_repair_into_const(0, small2, scratch=small2)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc23.emit_repair_batch_into_const(0, [small2, small2], scratch=small2)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc23.emit_repair_batch_flat_into_const(0, 1, small2, scratch=small2)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc23.emit_repair_batch_flat_into_const(254, 1, ov, row_stride=3, scratch=ov)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc23.emit_repair_set_into_const([254, 0xFFFFFFFF], [small3, small3], scratch=small3)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc23.emit_repair_set_flat_into_const([254, 0xFFFFFFFF], ov, row_stride=3, scratch=ov)
+
+            # 4d. Valid finalized + valid indices/sizes + overlap MUST raise ValueError on all 5.
+            with self.assertRaises(ValueError):
+                enc23.emit_repair_into_const(0, ov, scratch=ov)
+            with self.assertRaises(ValueError):
+                enc23.emit_repair_batch_into_const(0, [ov, ov])
+            with self.assertRaises(ValueError):
+                enc23.emit_repair_batch_flat_into_const(0, 1, ov, scratch=ov)
+            with self.assertRaises(ValueError):
+                enc23.emit_repair_set_into_const([0, 1], [ov, ov])
+            with self.assertRaises(ValueError):
+                enc23.emit_repair_set_flat_into_const([0], ov, scratch=ov)
+
+            # 4e. Flat repair-set row-by-row error precedence (mutable AND const).
+            # Row 0 (idx=254 -> Tier 2 wire=4 > stride=3) fails INVALID_SIZE before row 1 (0xFFFFFFFF).
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc23.emit_repair_set_flat_into([254, 0xFFFFFFFF], bytearray(16), row_stride=3)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc23.emit_repair_set_flat_into_const([254, 0xFFFFFFFF], bytearray(16), row_stride=3)
+            # Row 0 (idx=0 -> Tier 1 wire=3 <= stride=3) passes; row 1 fails CAPACITY_EXCEEDED.
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                enc23.emit_repair_set_flat_into([0, 0xFFFFFFFF], bytearray(16), row_stride=3)
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                enc23.emit_repair_set_flat_into_const([0, 0xFFFFFFFF], bytearray(16), row_stride=3)
+            # stride < S: row 0 invalid ID -> CAPACITY_EXCEEDED; row 0 valid ID -> INVALID_SIZE.
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                enc23.emit_repair_set_flat_into([0xFFFFFFFF, 0], bytearray(16), row_stride=1)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                enc23.emit_repair_set_flat_into_const([0, 0xFFFFFFFF], bytearray(16), row_stride=1)
+
+        # 5. P1-5: ctypes.util.find_library raising OSError must fall through to SONAMEs / ServalLibraryError.
+        clean_env = {
+            k: v for k, v in os.environ.items() if k not in ("SERVAL_LIB_PATH", "SERVAL_LIB_DIR")
+        }
+        cur_path = _ffi.get_library().path
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(_ffi, "_default_repo_search_dirs", return_value=[]),
+            mock.patch("ctypes.util.find_library", side_effect=FileNotFoundError("no ldconfig")),
+        ):
+            with mock.patch.object(_ffi, "_system_sonames", return_value=[cur_path]):
+                loaded = _ffi._discover_and_load(None)
+                self.assertEqual(loaded.path, cur_path)
+            with mock.patch.object(_ffi, "_system_sonames", return_value=["libserval_missing_999.so.1"]):
+                with self.assertRaises(serval.ServalLibraryError) as cm_err:
+                    _ffi._discover_and_load(None)
+                self.assertIn("find_library", str(cm_err.exception))
+
+        # 6. P2-3: Framing boundary transitions (width transitions, W=256/257, 0xC0 10B vs 11B prefix, reversed anchors).
+        # F1 source width transitions: 1B (<2^8), 2B (<2^16), 3B (<2^24), 4B (<2^32), 6B (<2^48), 8B (>=2^48).
+        f1_src_bounds = (
+            (0, 2, 0xC4),
+            (255, 2, 0xC4),
+            (256, 3, 0xC5),
+            (65535, 3, 0xC5),
+            (65536, 4, 0xC6),
+            ((1 << 24) - 1, 4, 0xC6),
+            (1 << 24, 5, 0xC1),
+            ((1 << 32) - 1, 5, 0xC1),
+            (1 << 32, 7, 0xC2),
+            ((1 << 48) - 1, 7, 0xC2),
+            (1 << 48, 9, 0xC3),
+        )
+        for seq_b, exp_sz, exp_tag in f1_src_bounds:
+            self.assertEqual(serval.StreamShortFrame.source_size(seq_b), exp_sz)
+            w_b = serval.StreamShortFrame.serialize_source(seq_b)
+            self.assertEqual((len(w_b), w_b[0]), (exp_sz, exp_tag))
+            fr_b, cons_b = serval.StreamShortFrame.deserialize(w_b)
+            self.assertEqual((fr_b.source_seq, cons_b), (seq_b, exp_sz))
+
+        # Canonical anchored GF16 W=256 vs W=257 boundary in F1 (6/7/8 B short vs 8 B M2-Var) and F2 (5 B vs 6 B).
+        h_w256 = serval.RepairHeader(
+            win_start=0, win_end_exclusive=256, repair_seq=0, repair_coord=0x8000, flags=0
+        )
+        h_w256_m24 = serval.RepairHeader(
+            win_start=65536, win_end_exclusive=65536 + 256, repair_seq=0, repair_coord=0x8000, flags=0
+        )
+        h_w256_m32 = serval.RepairHeader(
+            win_start=(1 << 24),
+            win_end_exclusive=(1 << 24) + 256,
+            repair_seq=0,
+            repair_coord=0x8000,
+            flags=0,
+        )
+        h_w257 = serval.RepairHeader(
+            win_start=0, win_end_exclusive=257, repair_seq=0, repair_coord=0x8000, flags=0
+        )
+        self.assertTrue(h_w256.is_canonical_anchored())
+        self.assertTrue(h_w257.is_canonical_anchored())
+        self.assertEqual(serval.StreamShortFrame.repair_size(h_w256), 6)
+        self.assertEqual(serval.StreamShortFrame.serialize_repair(h_w256)[0], 0xC7)
+        self.assertEqual(serval.StreamShortFrame.repair_size(h_w256_m24), 7)
+        self.assertEqual(serval.StreamShortFrame.serialize_repair(h_w256_m24)[0], 0xC8)
+        self.assertEqual(serval.StreamShortFrame.repair_size(h_w256_m32), 8)
+        self.assertEqual(serval.StreamShortFrame.serialize_repair(h_w256_m32)[0], 0xC9)
+        self.assertEqual(serval.StreamShortFrame.repair_size(h_w257), 8)
+        self.assertEqual(serval.StreamRelativeFrame.repair_size(h_w256), 5)
+        self.assertEqual(serval.StreamRelativeFrame.repair_size(h_w257), 6)
+
+        # Non-anchored RepairHeader (0xC0 escape: 13 B GF16 / 14 B GF32): accepted by M2-Var & F1,
+        # rejected by M2-R & F2; prefix length 10 B -> 0, 11 B -> exact size.
+        h_non_anc_gf16 = serval.RepairHeader(
+            win_start=0, win_end_exclusive=32, repair_seq=0, repair_coord=100, flags=0
+        )
+        h_non_anc_gf32 = serval.RepairHeader(
+            win_start=0,
+            win_end_exclusive=32,
+            repair_seq=0,
+            repair_coord=70_000,
+            flags=serval.SERVAL_STREAM_REPAIR_FLAG_GF32,
+        )
+        self.assertFalse(h_non_anc_gf16.is_canonical_anchored())
+        self.assertFalse(h_non_anc_gf32.is_canonical_anchored())
+        self.assertEqual(h_non_anc_gf16.relative_size(), 0)
+        self.assertEqual(serval.StreamRelativeFrame.repair_size(h_non_anc_gf16), 0)
+        with self.assertRaises(serval.ServalInvalidArgumentError):
+            h_non_anc_gf16.to_relative_bytes()
+        with self.assertRaises(serval.ServalInvalidArgumentError):
+            serval.StreamRelativeFrame.serialize_repair(h_non_anc_gf16)
+        for nh, exp_esc_sz in ((h_non_anc_gf16, 13), (h_non_anc_gf32, 14)):
+            c_w = nh.to_compact_bytes()
+            self.assertEqual((len(c_w), c_w[0]), (exp_esc_sz, 0xC0))
+            self.assertEqual(serval.StreamCompactFrame.size_from_prefix(c_w[:10]), 0)
+            self.assertEqual(serval.StreamCompactFrame.size_from_prefix(c_w[:11]), exp_esc_sz)
+            self.assertEqual(serval.StreamShortFrame.size_from_prefix(c_w[:10]), 0)
+            self.assertEqual(serval.StreamShortFrame.size_from_prefix(c_w[:11]), exp_esc_sz)
+            c_rt, c_n = serval.RepairHeader.from_compact_bytes(c_w)
+            self.assertEqual((c_rt, c_n), (nh, exp_esc_sz))
+            f1_w = serval.StreamShortFrame.serialize_repair(nh)
+            self.assertEqual(len(f1_w), exp_esc_sz)
+            f1_rt, f1_n = serval.StreamShortFrame.deserialize(f1_w)
+            self.assertEqual((f1_rt.repair, f1_n), (nh, exp_esc_sz))
+
+        # Reversed relative anchor windows (min > max) rejected cleanly.
+        with self.assertRaises(serval.ServalInvalidArgumentError):
+            serval.RepairHeader.from_relative_bytes(
+                h_w256.to_relative_bytes(), min_win_start=100, max_win_start=50
+            )
+        with self.assertRaises(serval.ServalInvalidArgumentError):
+            serval.StreamRelativeFrame.deserialize(
+                serval.StreamRelativeFrame.serialize_source(10), min_seq=100, max_seq=50
+            )
+
+    def test_disjoint_slices_rwlock_cycle_free_and_public_exports(self) -> None:
+        # 1. Disjoint slices of ONE bytearray for (out, scratch) succeed in const emit & stateless decode.
+        k, s = 8, 33
+        wire = serval.fountain_max_repair_wire_bytes(s)
+        pkts = _make_packets(k, s, seed=0xC406)
+        sc_emit = serval.fountain_encoder_const_emit_batch_scratch_bytes(k, s, 4, max_threads=1)
+        sc_dec = serval.fountain_decode_block_scratch_bytes(k, s, packet_count=k, max_threads=1)
+        arena = bytearray(4 * wire + k * s + max(sc_emit, sc_dec))
+        mv = memoryview(arena)
+        slices: list[memoryview] = []
+        try:
+            with serval.FountainEncoder(k, s) as enc:
+                enc.encode_block(pkts)
+                out_slice = mv[: 4 * wire]
+                sc_slice = mv[4 * wire : 4 * wire + sc_emit]
+                slices.extend((out_slice, sc_slice))
+                lens = enc.emit_repair_batch_flat_into_const(0, 4, out_slice, scratch=sc_slice)
+                self.assertEqual(lens, [s, s, s, s])
+                reps = [bytes(out_slice[i * wire : i * wire + lens[i]]) for i in range(4)]
+                # Re-entrant __buffer__ hook (Python 3.12+) reading enc properties on const path.
+                if sys.version_info >= (3, 12):
+                    seen: list[tuple[int, serval.FountainCachePolicy]] = []
+
+                    class ReadingBuf:
+                        def __init__(self, b: bytearray) -> None:
+                            self.base = b
+
+                        def __buffer__(self, flags: int) -> memoryview:
+                            seen.append((enc.source_count, enc.cache_policy))
+                            return memoryview(self.base)
+
+                    rb = ReadingBuf(bytearray(wire))
+                    n = enc.emit_repair_into_const(0, rb)
+                    self.assertEqual(n, s)
+                    self.assertEqual(bytes(rb.base[:n]), reps[0])
+                    self.assertEqual(seen, [(k, serval.FountainCachePolicy.FULL)])
+
+            ids = list(range(4, k)) + [serval.fountain_repair_packet_id(k, r) for r in range(4)]
+            in_flat = bytearray(b"".join(r.ljust(wire, b"\0") for r in (pkts[4:] + reps)))
+            out_dec = mv[: k * s]
+            sc_dec_slice = mv[k * s : k * s + sc_dec]
+            slices.extend((out_dec, sc_dec_slice))
+            st = serval.fountain_decode_block_flat_into(
+                k, s, ids, in_flat, out_dec, scratch=sc_dec_slice
+            )
+            self.assertEqual(st.lost_source_count, 4)
+            self.assertEqual(bytes(out_dec), b"".join(pkts))
+        finally:
+            for sl in slices:
+                sl.release()
+            mv.release()
+
+        # 2. _RWLock & ThreadPool / FountainEncoder HandleState have zero reference cycles
+        #    (die immediately via refcounting even with cyclic GC disabled).
+        gc_was = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            p = serval.ThreadPool(2)
+            e = serval.FountainEncoder(4, 32, pool=p)
+            e.encode_block(_make_packets(4, 32, seed=0xC407))
+            _ = e.emit_repair_const(0)
+            wp = weakref_ref(p)
+            we = weakref_ref(e)
+            wsp = weakref_ref(p._state)
+            wse = weakref_ref(e._state)
+            del e, p
+            self.assertIsNone(we())
+            self.assertIsNone(wp())
+            self.assertIsNone(wse())
+            self.assertIsNone(wsp())
+        finally:
+            if gc_was:
+                gc.enable()
+
+        # 3. Every name in serval.__all__ resolves cleanly on the top-level package.
+        for name in serval.__all__:
+            self.assertTrue(hasattr(serval, name), f"serval.__all__ entry {name!r} missing")
+        for expected in (
+            "ThreadPool",
+            "FountainCachePolicy",
+            "RandomRepairIndexMode",
+            "FountainRandomRepairIndex",
+            "FountainDecodePlan",
+            "StreamCompactFrameKind",
+            "StreamCompactFrame",
+            "StreamShortFrame",
+            "StreamRelativeFrame",
+            "random_repair_index_mode_name",
+            "fountain_random_repair_index_workspace_bytes",
+            "fountain_random_repair_index_init_scratch_bytes",
+            "fountain_random_repair_index_emit_scratch_bytes",
+            "fountain_decoder_verify_extra_scratch_bytes",
+            "fountain_decode_block",
+            "fountain_decode_block_into",
+            "fountain_decode_block_flat_into",
+            "fountain_decode_block_scratch_bytes",
+            "fountain_decode_plan_workspace_bytes",
+            "fountain_decode_plan_init_scratch_bytes",
+            "fountain_decode_plan_stripe_scratch_bytes",
+            "fountain_encoder_workspace_bytes",
+            "fountain_encoder_emit_scratch_bytes",
+            "fountain_encoder_const_emit_scratch_bytes",
+            "fountain_encoder_const_emit_batch_scratch_bytes",
+            "fountain_encoder_const_emit_set_scratch_bytes",
+        ):
+            self.assertIn(expected, serval.__all__)
+
+
+class TestWaveDParity(unittest.TestCase):
+    """Wave D Track D-4: F3-Alt, F2-A FountainRandomRepairIndex, 7.4a verify_extra, 7.5a FountainDecodePlan."""
+
+    def test_f3_alt_incremental_epoch_rebase_config_sizing_reset_and_parity(self) -> None:
+        lib = _ffi.get_library()
+        if not _ffi.has_extension_group(lib, _ffi._EXT_FOUNTAIN_INCREMENTAL_REBASE):
+            self.skipTest("loaded libserval lacks Wave D F3-Alt exports")
+
+        # 1. Unified FountainConfig preserves 24 B CFountainConfig ABI layout & enforces strict bool.
+        self.assertEqual(ctypes.sizeof(_ffi.CFountainConfig), 24)
+        self.assertFalse(serval.FountainConfig.default().incremental_epoch_rebase)
+        self.assertFalse(serval.FountainConfig().incremental_epoch_rebase)
+        self.assertTrue(serval.FountainConfig(incremental_epoch_rebase=True).incremental_epoch_rebase)
+
+        for bad_bool in (1, 0, "true", None, [True]):
+            with self.assertRaises(TypeError):
+                serval.FountainConfig(incremental_epoch_rebase=bad_bool).to_c()  # type: ignore[arg-type]
+        for bad_kwarg_bool in (1, 0, "true", [True]):
+            with self.assertRaises(TypeError):
+                serval.FountainEncoder(8, 32, incremental_epoch_rebase=bad_kwarg_bool)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                serval.fountain_encoder_workspace_bytes(
+                    8, 32, incremental_epoch_rebase=bad_kwarg_bool  # type: ignore[arg-type]
+                )
+        with serval.FountainEncoder(8, 32) as enc_bad:
+            with self.assertRaises(TypeError):
+                enc_bad.reset(8, 32, incremental_epoch_rebase=1)  # type: ignore[arg-type]
+
+        # 2. Workspace sizing: False matches legacy _with_policy; True > False on FULL/NO_DFS; +0 on MINIMAL.
+        k_sz, s_sz = 300, 64
+        for pol in (
+            serval.FountainCachePolicy.FULL,
+            serval.FountainCachePolicy.NO_DFS,
+            serval.FountainCachePolicy.MINIMAL,
+        ):
+            ws_legacy = int(
+                lib.serval_fountain_encoder_workspace_bytes_with_policy(k_sz, s_sz, None, int(pol))
+            )
+            ws_off = serval.fountain_encoder_workspace_bytes(
+                k_sz, s_sz, cache_policy=pol, incremental_epoch_rebase=False
+            )
+            ws_on = serval.fountain_encoder_workspace_bytes(
+                k_sz, s_sz, cache_policy=pol, incremental_epoch_rebase=True
+            )
+            ws_cfg_on = serval.fountain_encoder_workspace_bytes(
+                k_sz,
+                s_sz,
+                config=serval.FountainConfig(incremental_epoch_rebase=True),
+                cache_policy=pol,
+            )
+            ws_override_off = serval.fountain_encoder_workspace_bytes(
+                k_sz,
+                s_sz,
+                config=serval.FountainConfig(incremental_epoch_rebase=True),
+                cache_policy=pol,
+                incremental_epoch_rebase=False,
+            )
+            self.assertEqual(ws_off, ws_legacy)
+            self.assertEqual(ws_cfg_on, ws_on)
+            self.assertEqual(ws_override_off, ws_off)
+            if pol == serval.FountainCachePolicy.MINIMAL:
+                self.assertEqual(ws_on, ws_off)
+            else:
+                self.assertGreater(ws_on, ws_off)
+
+        # 3. Bit-exact multi-epoch Tier-3 emission parity across FULL, NO_DFS, MINIMAL (odd S=37).
+        k, s = 20, 37
+        pkts = _make_packets(k, s, seed=0xD401)
+        # Span across GF(2^16) Tier-3 epoch boundaries (epoch size = 65536, T=32 -> Tier-3 starts at 65536-32).
+        t = serval.fountain_domain_size(k)
+        epoch_base = 65536 - t
+        check_indices = (
+            list(range(0, 6))
+            + list(range(epoch_base, epoch_base + 48))
+            + list(range(epoch_base + 65536, epoch_base + 65536 + 48))
+            + list(range(epoch_base + 2 * 65536, epoch_base + 2 * 65536 + 32))
+        )
+        with serval.FountainEncoder(k, s, cache_policy=serval.FountainCachePolicy.FULL) as ref_enc:
+            ref_enc.encode_block(pkts)
+            self.assertFalse(ref_enc.incremental_epoch_rebase)
+            ref_repairs = [ref_enc.emit_repair(i) for i in check_indices]
+
+        # Verify exact recovery from repairs spanning ALL 3 GF(2^16) Tier-3 epochs emitted by incremental_epoch_rebase=True!
+        inc_repairs_full: list[bytes] = []
+        with serval.ThreadPool(2) as pool:
+            for pol in (
+                serval.FountainCachePolicy.FULL,
+                serval.FountainCachePolicy.NO_DFS,
+                serval.FountainCachePolicy.MINIMAL,
+            ):
+                cfg_on = serval.FountainConfig(incremental_epoch_rebase=True)
+                with serval.FountainEncoder(k, s, config=cfg_on, cache_policy=pol, pool=pool) as enc:
+                    self.assertTrue(enc.incremental_epoch_rebase)
+                    self.assertEqual(enc.cache_policy, pol)
+                    enc.encode_block(pkts)
+                    got_repairs = [enc.emit_repair(i) for i in check_indices]
+                    self.assertEqual(got_repairs, ref_repairs, f"F3-Alt mismatch on {pol}")
+                    # Const emission agrees bit-for-bit too.
+                    self.assertEqual(enc.emit_repair_const(check_indices[-1]), ref_repairs[-1])
+                    if pol == serval.FountainCachePolicy.FULL:
+                        inc_repairs_full = got_repairs
+
+        # Select K=20 distinct repairs spanning epoch 1 (6..12), epoch 2 (54..60), and epoch 3 (102..107)
+        # directly from the incremental_epoch_rebase=True encoder's output.
+        multi_epoch_positions = list(range(6, 13)) + list(range(54, 61)) + list(range(102, 108))
+        self.assertEqual(len(multi_epoch_positions), k)
+        with serval.FountainDecoder(k, s) as dec:
+            for pos in multi_epoch_positions:
+                r_idx = check_indices[pos]
+                dec.add_packet(serval.fountain_repair_packet_id(k, r_idx), inc_repairs_full[pos])
+            self.assertEqual(dec.decode(), pkts)
+
+        # 4. Transactional reset() preservation & toggling (preserving unspecified policy & num_threads).
+        with serval.FountainEncoder(
+            8,
+            32,
+            config=serval.FountainConfig(num_threads=2, incremental_epoch_rebase=True),
+            cache_policy=serval.FountainCachePolicy.NO_DFS,
+        ) as enc:
+            self.assertTrue(enc.incremental_epoch_rebase)
+            self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.NO_DFS)
+            self.assertEqual(enc.num_threads, 2)
+
+            # Plain reset preserves policy, num_threads, and incremental_epoch_rebase.
+            enc.reset(12, 40)
+            self.assertTrue(enc.incremental_epoch_rebase)
+            self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.NO_DFS)
+            self.assertEqual(enc.num_threads, 2)
+
+            # Changing cache_policy alone preserves incremental_epoch_rebase.
+            enc.reset(12, 40, cache_policy=serval.FountainCachePolicy.FULL)
+            self.assertTrue(enc.incremental_epoch_rebase)
+            self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.FULL)
+
+            # Toggle rebase OFF via kwarg preserves cache_policy and num_threads.
+            enc.reset(12, 40, cache_policy=serval.FountainCachePolicy.NO_DFS)
+            enc.reset(12, 40, incremental_epoch_rebase=False)
+            self.assertFalse(enc.incremental_epoch_rebase)
+            self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.NO_DFS)
+            self.assertEqual(enc.num_threads, 2)
+
+            # Toggle rebase ON via config= preserves NO_DFS cache_policy.
+            enc.reset(12, 40, config=serval.FountainConfig(num_threads=3, incremental_epoch_rebase=True))
+            self.assertTrue(enc.incremental_epoch_rebase)
+            self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.NO_DFS)
+            self.assertEqual(enc.num_threads, 3)
+
+            # Toggle rebase OFF via config=FountainConfig() default preserves NO_DFS.
+            enc.reset(12, 40, config=serval.FountainConfig())
+            self.assertFalse(enc.incremental_epoch_rebase)
+            self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.NO_DFS)
+
+            # Failed transactional reset preserves prior state and rebase flag.
+            enc.reset(12, 40, incremental_epoch_rebase=True)
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc.reset(0, 40, incremental_epoch_rebase=False)
+            self.assertTrue(enc.incremental_epoch_rebase)
+            self.assertEqual(enc.source_count, 12)
+            self.assertEqual(enc.cache_policy, serval.FountainCachePolicy.NO_DFS)
+
+        # 5. Legacy-library graceful fallback (when F3-Alt symbols are absent).
+        patches = [mock.patch.object(lib, sym, None) for sym in _ffi._EXT_FOUNTAIN_INCREMENTAL_REBASE]
+        for p in patches:
+            p.start()
+        try:
+            ws_fb = serval.fountain_encoder_workspace_bytes(16, 64)
+            self.assertGreater(ws_fb, 0)
+            with self.assertRaises(serval.ServalUnsupportedError):
+                serval.fountain_encoder_workspace_bytes(16, 64, incremental_epoch_rebase=True)
+            with self.assertRaises(serval.ServalUnsupportedError):
+                serval.FountainEncoder(16, 64, incremental_epoch_rebase=True)
+            with serval.FountainEncoder(16, 64) as leg_enc:
+                self.assertFalse(leg_enc.incremental_epoch_rebase)
+                leg_enc.reset(16, 64, incremental_epoch_rebase=False)
+                with self.assertRaises(serval.ServalUnsupportedError):
+                    leg_enc.reset(16, 64, incremental_epoch_rebase=True)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_f2a_random_repair_index_modes_parity_borrow_guards_gc_and_concurrency(self) -> None:
+        lib = _ffi.get_library()
+        if not _ffi.has_extension_group(lib, _ffi._EXT_FOUNTAIN_RANDOM_REPAIR_INDEX):
+            self.skipTest("loaded libserval lacks Wave D F2-A exports")
+
+        # 1. Enum values, mode names, and sizing helpers across all 3 modes.
+        self.assertEqual(int(serval.RandomRepairIndexMode.BALANCED), 0)
+        self.assertEqual(int(serval.RandomRepairIndexMode.FAST), 1)
+        self.assertEqual(int(serval.RandomRepairIndexMode.COMPACT), 2)
+        for mode, exp_name in (
+            (serval.RandomRepairIndexMode.BALANCED, "Balanced"),
+            (serval.RandomRepairIndexMode.FAST, "Fast"),
+            (serval.RandomRepairIndexMode.COMPACT, "Compact"),
+        ):
+            self.assertEqual(mode.name_c(), exp_name)
+            self.assertEqual(serval.random_repair_index_mode_name(mode), exp_name)
+        self.assertEqual(serval.random_repair_index_mode_name(999), "Unknown")
+        with self.assertRaises(TypeError):
+            serval.random_repair_index_mode_name(True)  # type: ignore[arg-type]
+
+        # Monotonicity at large K (log_t >= 9 -> Compact <= Balanced <= Fast).
+        ws_c = serval.FountainRandomRepairIndex.workspace_bytes(
+            512, 64, mode=serval.RandomRepairIndexMode.COMPACT
+        )
+        ws_b = serval.FountainRandomRepairIndex.workspace_bytes(
+            512, 64, mode=serval.RandomRepairIndexMode.BALANCED
+        )
+        ws_f = serval.FountainRandomRepairIndex.workspace_bytes(
+            512, 64, mode=serval.RandomRepairIndexMode.FAST
+        )
+        self.assertGreater(ws_c, 0)
+        self.assertLessEqual(ws_c, ws_b)
+        self.assertLessEqual(ws_b, ws_f)
+        self.assertEqual(ws_b, serval.fountain_random_repair_index_workspace_bytes(512, 64))
+        self.assertEqual(serval.FountainRandomRepairIndex.workspace_bytes(0, 64), 0)
+        self.assertEqual(serval.FountainRandomRepairIndex.workspace_bytes(16, 0), 0)
+        self.assertEqual(serval.FountainRandomRepairIndex.workspace_bytes(16, 64, mode=99), 0)
+        self.assertEqual(
+            serval.FountainRandomRepairIndex.init_scratch_bytes(16, 64, max_threads=129), 0
+        )
+        self.assertEqual(
+            serval.FountainRandomRepairIndex.emit_scratch_bytes(16, 64, max_threads=129), 0
+        )
+
+        # 2. Bit-exact parity across ALL 3 modes, odd S, Tier 1/2/3 & 2^32-1 horizon, external scratch & pool.
+        k, s = 20, 37
+        pkts = _make_packets(k, s, seed=0xD402)
+        max_rep = serval.fountain_max_repair_count(k)
+        wire_max = serval.fountain_max_repair_wire_bytes(s)
+        sample_indices = [0, 7, 223, 224, 65503, 65504, 100_000, 1_000_007, 1 << 24, max_rep - 1]
+
+        with serval.ThreadPool(4) as pool, serval.FountainEncoder(k, s, pool=pool) as enc:
+            # Unfinalized encoder rejected cleanly AND borrow rolled back!
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                serval.FountainRandomRepairIndex(enc)
+            self.assertEqual(enc._state.active_borrows, set())
+
+            enc.encode_block(pkts)
+            refs = {idx: enc.emit_repair_const(idx) for idx in sample_indices}
+
+            # Invalid mode & undersized init_scratch fail cleanly AND roll back borrow!
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                serval.FountainRandomRepairIndex(enc, mode=99)
+            self.assertEqual(enc._state.active_borrows, set())
+            with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                serval.FountainRandomRepairIndex(enc, init_scratch=bytearray(0))
+            self.assertEqual(enc._state.active_borrows, set())
+            init_sz_1t = serval.FountainRandomRepairIndex.init_scratch_bytes(k, s, max_threads=1)
+            with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                serval.FountainRandomRepairIndex(enc, init_scratch=bytearray(init_sz_1t - 1))
+            self.assertEqual(enc._state.active_borrows, set())
+
+            for mode in (
+                serval.RandomRepairIndexMode.BALANCED,
+                serval.RandomRepairIndexMode.FAST,
+                serval.RandomRepairIndexMode.COMPACT,
+            ):
+                init_sc = bytearray(
+                    serval.FountainRandomRepairIndex.init_scratch_bytes(
+                        k, s, mode=mode, max_threads=pool.num_threads
+                    )
+                )
+                emit_sc_sz = serval.FountainRandomRepairIndex.emit_scratch_bytes(
+                    k, s, mode=mode, max_threads=pool.num_threads
+                )
+                emit_sc = bytearray(emit_sc_sz)
+                with serval.FountainRandomRepairIndex(
+                    enc, mode=mode, pool=pool, init_scratch=init_sc
+                ) as ridx:
+                    self.assertEqual(ridx.source_count, k)
+                    self.assertEqual(ridx.domain_size, serval.fountain_domain_size(k))
+                    self.assertEqual(ridx.packet_bytes, s)
+                    self.assertEqual(ridx.mode, mode)
+                    for r_i in sample_indices:
+                        got = ridx.emit_repair(r_i, pool=pool, scratch=emit_sc)
+                        self.assertEqual(got, refs[r_i], f"F2-A mismatch mode={mode} idx={r_i}")
+                        out_buf = bytearray(wire_max)
+                        n_w = ridx.emit_repair_into(r_i, out_buf, pool=pool, scratch=emit_sc)
+                        self.assertEqual(n_w, len(refs[r_i]))
+                        self.assertEqual(bytes(out_buf[:n_w]), refs[r_i])
+                    # Auto-alloc scratch=None & memoryview slice output.
+                    arena = bytearray(wire_max + 8)
+                    with memoryview(arena)[4 : 4 + wire_max] as mv_out:
+                        n_w = ridx.emit_repair_into(sample_indices[-1], mv_out)
+                        self.assertEqual(bytes(mv_out[:n_w]), refs[sample_indices[-1]])
+                    # Optional NumPy ndarray zero-copy output when numpy is available.
+                    try:
+                        import numpy as np  # type: ignore[import-not-found]
+                    except ImportError:
+                        np = None
+                    if np is not None:
+                        np_out = np.zeros(wire_max, dtype=np.uint8)
+                        with _ffi.BufferPinSet() as np_pins:
+                            np_pin = np_pins.add_writable(np_out, name="np_out")
+                            self.assertEqual(np_pin.addr, int(np_out.ctypes.data))
+                        n_np = ridx.emit_repair_into(sample_indices[5], np_out, scratch=emit_sc)
+                        self.assertEqual(bytes(np_out[:n_np]), refs[sample_indices[5]])
+
+                    # Error precedence: bad index & undersized out beat overlap ValueError; undersized scratch -> WorkspaceTooSmall.
+                    ov = bytearray(max(wire_max, emit_sc_sz))
+                    with self.assertRaises(serval.ServalCapacityExceededError):
+                        ridx.emit_repair(max_rep)
+                    with self.assertRaises(serval.ServalCapacityExceededError):
+                        ridx.emit_repair_into(max_rep, ov, scratch=ov)
+                    tiny_out = bytearray(1)
+                    with self.assertRaises(serval.ServalInvalidSizeError):
+                        ridx.emit_repair_into(0, tiny_out, scratch=tiny_out)
+                    with self.assertRaises(ValueError):
+                        ridx.emit_repair_into(0, ov, scratch=ov)
+                    sentinel = bytearray(b"\xA5" * wire_max)
+                    with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                        ridx.emit_repair_into(0, sentinel, scratch=bytearray(0))
+                    self.assertEqual(sentinel, bytearray(b"\xA5" * wire_max))
+
+        # 3. Exhaustive borrowed-encoder mutator guards, concurrent const reads, multi-borrow & close order.
+        with serval.FountainEncoder(4, 16) as enc:
+            pk4 = _make_packets(4, 16, seed=0xD403)
+            enc.encode_block(pk4)
+            with ExitStack() as stack:
+                idx1 = stack.enter_context(
+                    serval.FountainRandomRepairIndex(enc, mode=serval.RandomRepairIndexMode.BALANCED)
+                )
+                idx2 = stack.enter_context(
+                    serval.FountainRandomRepairIndex(enc, mode=serval.RandomRepairIndexMode.COMPACT)
+                )
+                self.assertEqual(enc._state.active_borrow_count(), 2)
+                b16 = bytearray(16)
+                mutator_calls = [
+                    ("close", lambda: enc.close()),
+                    ("reset", lambda: enc.reset(4, 16)),
+                    ("add_source_packet", lambda: enc.add_source_packet(0, b16)),
+                    ("finalize_source", lambda: enc.finalize_source()),
+                    ("encode_block", lambda: enc.encode_block(pk4)),
+                    ("encode_block_flat", lambda: enc.encode_block_flat(b"".join(pk4))),
+                    ("emit_repair", lambda: enc.emit_repair(0)),
+                    ("emit_repair_into", lambda: enc.emit_repair_into(0, b16)),
+                    ("emit_repair_batch", lambda: enc.emit_repair_batch(0, 1)),
+                    ("emit_repair_batch_into", lambda: enc.emit_repair_batch_into(0, [b16])),
+                    ("emit_repair_batch_flat_into", lambda: enc.emit_repair_batch_flat_into(0, 1, b16)),
+                    ("emit_repair_set", lambda: enc.emit_repair_set([0])),
+                    ("emit_repair_set_into", lambda: enc.emit_repair_set_into([0], [b16])),
+                    ("emit_repair_set_flat_into", lambda: enc.emit_repair_set_flat_into([0], b16)),
+                ]
+                for mname, fn in mutator_calls:
+                    with self.assertRaisesRegex(
+                        serval.ServalInvalidArgumentError,
+                        r"dependent (?:FountainRandomRepairIndex )?handle\(s\)",
+                        msg=f"borrowed enc.{mname} allowed",
+                    ):
+                        fn()
+                self.assertFalse(enc.closed)
+                # Read-only properties & const emits remain 100% usable while borrowed!
+                self.assertTrue(enc.finalized)
+                self.assertEqual(enc.source_count, 4)
+                c0 = enc.emit_repair_const(0)
+                self.assertEqual(idx1.emit_repair(0), c0)
+                self.assertEqual(idx2.emit_repair(0), c0)
+
+                # Closing idx1 alone still keeps enc borrowed by idx2 (idempotent double close on idx1).
+                idx1.close()
+                idx1.close()
+                self.assertTrue(idx1.closed)
+                with self.assertRaises(serval.ServalClosedError):
+                    idx1.emit_repair(0)
+                with self.assertRaisesRegex(
+                    serval.ServalInvalidArgumentError, r"dependent handle\(s\)"
+                ):
+                    enc.close()
+            # Once all dependent indices close, enc mutators & close() succeed cleanly!
+            self.assertEqual(enc._state.active_borrow_count(), 0)
+            _ = enc.emit_repair(0)
+            enc.reset(4, 16)
+        self.assertTrue(enc.closed)
+        with self.assertRaises(serval.ServalClosedError):
+            serval.FountainRandomRepairIndex(enc)
+        # Closed encoder takes precedence over closed pool (consistent receiver-first order).
+        closed_pool = serval.ThreadPool(1)
+        closed_pool.close()
+        with self.assertRaisesRegex(serval.ServalClosedError, "FountainEncoder"):
+            serval.FountainRandomRepairIndex(enc, pool=closed_pool)
+        with self.assertRaises(TypeError):
+            serval.FountainRandomRepairIndex("not_an_encoder")  # type: ignore[arg-type]
+
+        # 3-thread lock-order freedom: concurrent emit_repair_batch_const + index create + pool.close() never deadlocks.
+        # Verify returned bytes on every non-closed call AND prove live operations genuinely overlapped pool.close().
+        const_ok_total = 0
+        idx_ok_total = 0
+        for it in range(16):
+            with ExitStack() as stack:
+                p_race = stack.enter_context(serval.ThreadPool(2))
+                e_race = stack.enter_context(serval.FountainEncoder(8, 32))
+                e_race.encode_block(_make_packets(8, 32, seed=0xD40A))
+                exp_batch = e_race.emit_repair_batch_const(0, 4)
+                barrier = threading.Barrier(3)
+                errs_race: list[BaseException] = []
+                counts = [0, 0]  # [const_ok, idx_ok]
+
+                def t_const() -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        try:
+                            got_b = e_race.emit_repair_batch_const(0, 4, pool=p_race)
+                        except serval.ServalClosedError:
+                            return
+                        if got_b != exp_batch:
+                            raise AssertionError("emit_repair_batch_const bytes mismatch")
+                        counts[0] += 1
+                    except BaseException as exc:
+                        errs_race.append(exc)
+
+                def t_idx() -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        try:
+                            ri_r = serval.FountainRandomRepairIndex(e_race, pool=p_race)
+                        except serval.ServalClosedError:
+                            return
+                        try:
+                            # emit_repair(0) takes no pool -> must NEVER raise ServalClosedError!
+                            got_r0 = ri_r.emit_repair(0)
+                            if got_r0 != exp_batch[0]:
+                                raise AssertionError("index emit_repair bytes mismatch")
+                            counts[1] += 1
+                        finally:
+                            ri_r.close()
+                    except BaseException as exc:
+                        errs_race.append(exc)
+
+                def t_close(_delay: bool = (it % 2 == 0)) -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        if _delay:
+                            time.sleep(0.0005)  # Encourage overlap with live pool borrows on even rounds.
+                        p_race.close()
+                    except BaseException as exc:
+                        errs_race.append(exc)
+
+                threads = [
+                    threading.Thread(target=fn) for fn in (t_const, t_idx, t_close)
+                ]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=10.0)
+                    self.assertFalse(th.is_alive(), "3-thread lock-order race deadlocked!")
+                self.assertEqual(errs_race, [])
+                self.assertTrue(p_race.closed)
+                const_ok_total += counts[0]
+                idx_ok_total += counts[1]
+        self.assertGreater(const_ok_total, 0, "expected live const emit overlap before pool.close()")
+        self.assertGreater(idx_ok_total, 0, "expected live index create overlap before pool.close()")
+
+        # Concurrent idx.close() linearizability: whichever thread returns from idx.close()
+        # immediately sees parent unborrowed and can call enc.reset() / enc.close() with zero races!
+        for _ in range(16):
+            with serval.FountainEncoder(4, 16) as e_lin:
+                e_lin.encode_block(_make_packets(4, 16, seed=0xD40B))
+                idx_lin = serval.FountainRandomRepairIndex(e_lin)
+                try:
+                    bar_lin = threading.Barrier(2)
+                    lin_errs: list[BaseException] = []
+
+                    def closer_and_reset() -> None:
+                        try:
+                            bar_lin.wait(timeout=5.0)
+                            idx_lin.close()
+                            # Immediately after idx_lin.close() returns, parent MUST NOT be borrowed!
+                            e_lin.reset(4, 16)
+                        except BaseException as exc:
+                            lin_errs.append(exc)
+
+                    t1 = threading.Thread(target=closer_and_reset)
+                    t2 = threading.Thread(target=closer_and_reset)
+                    t1.start()
+                    t2.start()
+                    t1.join(timeout=10.0)
+                    t2.join(timeout=10.0)
+                    self.assertFalse(t1.is_alive() or t2.is_alive())
+                    self.assertEqual(lin_errs, [])
+                    self.assertTrue(idx_lin.closed)
+                    self.assertEqual(e_lin._state.active_borrow_count(), 0)
+                finally:
+                    idx_lin.close()
+
+        # 4. Parent keepalive after dropping `enc`, cycle-free refcounting, and adversarial cyclic-GC order.
+        enc_ka = serval.FountainEncoder(8, 33)
+        pk8 = _make_packets(8, 33, seed=0xD404)
+        enc_ka.encode_block(pk8)
+        ref_r = enc_ka.emit_repair_const(70_000)
+        idx_ka = serval.FountainRandomRepairIndex(enc_ka)
+        w_enc = weakref_ref(enc_ka)
+        w_idx = weakref_ref(idx_ka)
+        del enc_ka
+        gc.collect()
+        self.assertIsNotNone(w_enc())  # Kept alive by idx_ka._parent_encoder!
+        self.assertEqual(idx_ka.emit_repair(70_000), ref_r)
+        idx_ka.close()
+        del idx_ka
+        gc.collect()
+        self.assertIsNone(w_idx())
+        self.assertIsNone(w_enc())
+
+        # Cycle-free refcounting (with cyclic GC disabled).
+        gc_was = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            e_cf = serval.FountainEncoder(4, 16)
+            e_cf.encode_block(_make_packets(4, 16, seed=0xD405))
+            i_cf = serval.FountainRandomRepairIndex(e_cf)
+            we_cf, wi_cf = weakref_ref(e_cf), weakref_ref(i_cf)
+            wse_cf, wsi_cf = weakref_ref(e_cf._state), weakref_ref(i_cf._state)
+            del i_cf, e_cf
+            self.assertIsNone(wi_cf())
+            self.assertIsNone(we_cf())
+            self.assertIsNone(wsi_cf())
+            self.assertIsNone(wse_cf())
+        finally:
+            if gc_was:
+                gc.enable()
+
+        # Adversarial finalizer order: parent finalized BEFORE child -> safely deferred, then settled on child finalize!
+        e_adv = serval.FountainEncoder(4, 16)
+        e_adv.encode_block(_make_packets(4, 16, seed=0xD406))
+        ref_adv = e_adv.emit_repair_const(5)
+        i_adv = serval.FountainRandomRepairIndex(e_adv)
+        e_st = e_adv._state
+        i_st = i_adv._state
+        _ffi._finalize_handle_state(e_st)  # Parent finalized first while borrowed!
+        self.assertIsNotNone(e_st.slot)  # Must NOT have been destroyed prematurely!
+        self.assertIn(e_st, _ffi._pending_destroy_snapshot())
+        self.assertEqual(i_adv.emit_repair(5), ref_adv)  # Child remains 100% valid!
+        _ffi._finalize_handle_state(i_st)  # Child finalizes -> releases parent -> settles deferred destroy!
+        self.assertIsNone(i_st.slot)
+        self.assertIsNone(e_st.slot)
+        self.assertNotIn(e_st, _ffi._pending_destroy_snapshot())
+
+        # Same-thread cyclic-GC deadlock freedom (P1-1 & P1-8):
+        # 1) Finalizing an unreachable child while the SAME thread holds parent.exclusive_lock() OR shared_lock().
+        with serval.FountainEncoder(4, 16) as e_gc:
+            e_gc.encode_block(_make_packets(4, 16, seed=0xD40C))
+            for use_excl in (True, False):
+                c_idx = serval.FountainRandomRepairIndex(e_gc)
+                # Break Python ref via a self-cycle so ONLY cyclic gc.collect() collects c_idx!
+                c_cycle: list[Any] = [c_idx]
+                c_cycle.append(c_cycle)
+                c_st = c_idx._state
+                del c_idx, c_cycle
+                self.assertEqual(e_gc._state.active_borrow_count(), 1)
+                lk_ctx = e_gc._state.exclusive_lock() if use_excl else e_gc._state.shared_lock()
+                with lk_ctx:
+                    gc.collect()  # Must NOT deadlock on same-thread parent lock!
+                self.assertIsNone(c_st.slot)
+                self.assertEqual(e_gc._state.active_borrow_count(), 0)
+
+        # 2) Deferred parent on _retry_head + SAME thread holds that parent's shared/exclusive lock while
+        #    cyclic GC finalizes an unreachable child and runs _retry_pending_destroys() -> zero deadlock!
+        for use_excl in (True, False):
+            e_def = serval.FountainEncoder(4, 16)
+            e_def.encode_block(_make_packets(4, 16, seed=0xD40D))
+            i_def = serval.FountainRandomRepairIndex(e_def)
+            e_def_st = e_def._state
+            _ffi._finalize_handle_state(e_def_st)  # Deferred onto _retry_head while borrowed.
+            self.assertIn(e_def_st, _ffi._pending_destroy_snapshot())
+            i_cycle: list[Any] = [i_def]
+            i_cycle.append(i_cycle)
+            i_def_st = i_def._state
+            del i_def, i_cycle
+            lk_ctx = e_def_st.exclusive_lock() if use_excl else e_def_st.shared_lock()
+            with lk_ctx:
+                gc.collect()  # Child finalizes & calls _retry_pending_destroys(non-blocking) -> zero deadlock!
+                self.assertIsNone(i_def_st.slot)
+                self.assertEqual(e_def_st.active_borrow_count(), 0)
+                self.assertIsNotNone(e_def_st.slot)  # Deferred safely while lock is held!
+            # Once lock is released, next retry settles e_def_st cleanly.
+            _ffi._retry_pending_destroys()
+            self.assertIsNone(e_def_st.slot)
+            self.assertNotIn(e_def_st, _ffi._pending_destroy_snapshot())
+
+        # Non-OK destroy rollback keeps parent borrow intact (P1-2).
+        with serval.FountainEncoder(4, 16) as e_nfail:
+            e_nfail.encode_block(_make_packets(4, 16, seed=0xD40E))
+            i_nfail = serval.FountainRandomRepairIndex(e_nfail)
+            real_dest = i_nfail._state.destroy_fn
+            try:
+                i_nfail._state.destroy_fn = lambda _p: int(serval.Status.INVALID_ARGUMENT)
+                with self.assertRaises(serval.ServalInvalidArgumentError):
+                    i_nfail.close()
+                self.assertFalse(i_nfail.closed)
+                self.assertEqual(e_nfail._state.active_borrow_count(), 1)
+                self.assertIsNotNone(i_nfail._state.borrowed_parent)
+            finally:
+                i_nfail._state.destroy_fn = real_dest
+                i_nfail.close()
+            self.assertEqual(e_nfail._state.active_borrow_count(), 0)
+
+        # Interrupted index creation BEFORE vs AFTER native fill (P1-3 & P1-7):
+        #   - before fill (retaining __new__ instance!): parent borrow released immediately without GC;
+        #   - after fill (retaining __new__ instance!): eager self.close() destroys filled child & unborrows immediately;
+        #   - after fill with close() skipped (safety net): parent stays borrowed until GC finalizer destroys child!
+        with serval.FountainEncoder(4, 16) as enc_ki:
+            enc_ki.encode_block(_make_packets(4, 16, seed=0xD409))
+            real_create = lib.serval_fountain_random_repair_index_create
+
+            def ki_before(*args: Any) -> int:
+                raise KeyboardInterrupt("before native fill")
+
+            def ki_after(*args: Any) -> int:
+                st_ok = int(real_create(*args))
+                self.assertEqual(st_ok, 0)
+                raise KeyboardInterrupt("after native fill")
+
+            idx_ki_before = serval.FountainRandomRepairIndex.__new__(serval.FountainRandomRepairIndex)
+            with mock.patch.object(lib, "serval_fountain_random_repair_index_create", side_effect=ki_before):
+                with self.assertRaises(KeyboardInterrupt):
+                    idx_ki_before.__init__(enc_ki)  # type: ignore[misc]
+            self.assertTrue(idx_ki_before.closed)
+            self.assertEqual(enc_ki._state.active_borrow_count(), 0)
+
+            idx_ki_after = serval.FountainRandomRepairIndex.__new__(serval.FountainRandomRepairIndex)
+            with mock.patch.object(lib, "serval_fountain_random_repair_index_create", side_effect=ki_after):
+                with self.assertRaises(KeyboardInterrupt):
+                    idx_ki_after.__init__(enc_ki)  # type: ignore[misc]
+            self.assertTrue(idx_ki_after.closed)
+            self.assertIsNone(idx_ki_after._state.slot)  # Eagerly destroyed -> zero traceback leak!
+            self.assertEqual(enc_ki._state.active_borrow_count(), 0)
+
+            # Safety-net GC cleanup if eager close() was itself skipped/interrupted:
+            idx_ki_gc = serval.FountainRandomRepairIndex.__new__(serval.FountainRandomRepairIndex)
+            with (
+                mock.patch.object(lib, "serval_fountain_random_repair_index_create", side_effect=ki_after),
+                mock.patch.object(idx_ki_gc, "close", side_effect=lambda: None),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    idx_ki_gc.__init__(enc_ki)  # type: ignore[misc]
+            self.assertTrue(idx_ki_gc.closed)
+            self.assertEqual(enc_ki._state.active_borrow_count(), 1)  # Parent stays protected!
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                enc_ki.close()
+            del idx_ki_gc
+            gc.collect()  # Armed GC finalizer destroys filled native child & unborrows parent!
+            self.assertEqual(enc_ki._state.active_borrow_count(), 0)
+
+        # 5. 8-thread concurrent emission on ONE shared (encoder, index) pair + shared ThreadPool.
+        k_c, s_c = 16, 65
+        pk_c = _make_packets(k_c, s_c, seed=0xD407)
+        wire_c = serval.fountain_max_repair_wire_bytes(s_c)
+        idxs_c = [0, 5, 250, 65536, 131_072 + 19, 1_048_576 + 3, 2_097_152 + 7, 10_000_003]
+        with (
+            serval.ThreadPool(4) as pool_c,
+            serval.FountainEncoder(k_c, s_c) as enc_c,
+        ):
+            enc_c.encode_block(pk_c)
+            expected_c = [enc_c.emit_repair_const(r) for r in idxs_c]
+            sc_1t_sz = serval.FountainRandomRepairIndex.emit_scratch_bytes(k_c, s_c, max_threads=1)
+            sc_4t_sz = serval.FountainRandomRepairIndex.emit_scratch_bytes(k_c, s_c, max_threads=4)
+            with serval.FountainRandomRepairIndex(enc_c, pool=pool_c) as ridx_c:
+                start_bar = threading.Barrier(8)
+
+                def worker(tid: int) -> None:
+                    use_pool = pool_c if (tid % 2 == 0) else None
+                    sc_local = bytearray(sc_4t_sz if use_pool is not None else sc_1t_sz)
+                    out_local = bytearray(wire_c)
+                    start_bar.wait(timeout=10.0)
+                    for step in range(len(idxs_c)):
+                        pos = (tid + step) % len(idxs_c)
+                        r_id = idxs_c[pos]
+                        exp = expected_c[pos]
+                        got_b = ridx_c.emit_repair(r_id, pool=use_pool, scratch=sc_local)
+                        if got_b != exp:
+                            raise AssertionError(f"thread {tid} emit_repair mismatch at {r_id}")
+                        n_w = ridx_c.emit_repair_into(
+                            r_id, out_local, pool=use_pool, scratch=sc_local
+                        )
+                        if bytes(out_local[:n_w]) != exp:
+                            raise AssertionError(f"thread {tid} emit_repair_into mismatch at {r_id}")
+                        if enc_c.emit_repair_const(r_id) != exp:
+                            raise AssertionError(f"thread {tid} parent const emit mismatch at {r_id}")
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                    futs = [ex.submit(worker, tid) for tid in range(8)]
+                    for fut in futs:
+                        fut.result()
+
+        # 6. Legacy-library graceful ServalUnsupportedError when F2-A group absent.
+        patches = [mock.patch.object(lib, sym, None) for sym in _ffi._EXT_FOUNTAIN_RANDOM_REPAIR_INDEX]
+        for p in patches:
+            p.start()
+        try:
+            with self.assertRaises(serval.ServalUnsupportedError):
+                serval.RandomRepairIndexMode.BALANCED.name_c()
+            with self.assertRaises(serval.ServalUnsupportedError):
+                serval.random_repair_index_mode_name(0)
+            with self.assertRaises(serval.ServalUnsupportedError):
+                serval.FountainRandomRepairIndex.workspace_bytes(16, 64)
+            with serval.FountainEncoder(4, 16) as enc_leg:
+                enc_leg.encode_block(_make_packets(4, 16, seed=0xD408))
+                with self.assertRaises(serval.ServalUnsupportedError):
+                    serval.FountainRandomRepairIndex(enc_leg)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_74a_decoder_verify_extra_packet_parity_displacement_errors_and_concurrency(self) -> None:
+        lib = _ffi.get_library()
+        if not _ffi.has_extension_group(lib, _ffi._EXT_FOUNTAIN_VERIFY_EXTRA):
+            self.skipTest("loaded libserval lacks Wave D 7.4a exports")
+
+        # 1. Scratch sizing helper (module & static) + invalid arguments.
+        k, s = 12, 37
+        sc_1t = serval.FountainDecoder.verify_extra_scratch_bytes(k, s, max_threads=1)
+        sc_4t = serval.fountain_decoder_verify_extra_scratch_bytes(k, s, max_threads=4)
+        self.assertGreater(sc_1t, 0)
+        self.assertGreaterEqual(sc_4t, sc_1t)
+        self.assertEqual(serval.FountainDecoder.verify_extra_scratch_bytes(0, s), 0)
+        self.assertEqual(serval.FountainDecoder.verify_extra_scratch_bytes(k, 0), 0)
+        self.assertEqual(serval.FountainDecoder.verify_extra_scratch_bytes(k, s, max_threads=129), 0)
+
+        pkts = _make_packets(k, s, seed=0xD410)
+        r_idxs = [0, 1, 2, 3, 4, 240, 245, 70_000, 131_072 + 5]
+        with serval.FountainEncoder(k, s) as enc:
+            enc.encode_block(pkts)
+            reps = {ri: enc.emit_repair(ri) for ri in r_idxs}
+
+        def flip_bit(buf: bytes, byte_pos: int = 0, bit_mask: int = 0x01) -> bytes:
+            ba = bytearray(buf)
+            ba[byte_pos] ^= bit_mask
+            return bytes(ba)
+
+        with serval.ThreadPool(4) as pool, serval.FountainDecoder(k, s) as dec:
+            # Fewer than K packets -> ServalNeedMorePacketsError (even on retained duplicate ID & tiny scratch!).
+            for i in range(k - 2):
+                dec.add_packet(i, pkts[i])
+            with self.assertRaises(serval.ServalNeedMorePacketsError):
+                dec.verify_extra_packet(k - 1, pkts[k - 1], scratch=bytearray(0))
+            with self.assertRaises(serval.ServalNeedMorePacketsError):
+                dec.verify_extra_packet(0, pkts[0], scratch=bytearray(0))
+
+            # Add 2 repairs -> now exact K packets resident (sources 0..k-3 + repairs 0, 1).
+            pid_r0 = serval.fountain_repair_packet_id(k, 0)
+            pid_r1 = serval.fountain_repair_packet_id(k, 1)
+            dec.add_packet(pid_r0, reps[0])
+            dec.add_packet(pid_r1, reps[1])
+            self.assertTrue(dec.can_decode)
+
+            # Valid extra source (missing from canonical K) -> True; 1-bit flip -> False!
+            sc_buf = bytearray(sc_4t)
+            self.assertTrue(dec.verify_extra_packet(k - 2, pkts[k - 2], pool=pool, scratch=sc_buf))
+            self.assertFalse(
+                dec.verify_extra_packet(k - 2, flip_bit(pkts[k - 2], 13, 0x80), pool=pool, scratch=sc_buf)
+            )
+            # Valid extra repairs across Tier 1, Tier 2, Tier 3 -> True; 1-bit flip -> False!
+            for ri in (2, 240, 70_000, 131_072 + 5):
+                pid_ri = serval.fountain_repair_packet_id(k, ri)
+                self.assertTrue(dec.verify_extra_packet(pid_ri, reps[ri]))
+                self.assertFalse(dec.verify_extra_packet(pid_ri, flip_bit(reps[ri], s - 1, 0x04)))
+
+            # Canonical duplicate (source or resident repair) -> ServalDuplicatePacketError (even with tiny scratch!).
+            with self.assertRaises(serval.ServalDuplicatePacketError):
+                dec.verify_extra_packet(0, pkts[0], scratch=bytearray(0))
+            with self.assertRaises(serval.ServalDuplicatePacketError):
+                dec.verify_extra_packet(pid_r1, reps[1], scratch=bytearray(0))
+
+            # Out-of-horizon packet_id -> ServalCapacityExceededError.
+            with self.assertRaises(serval.ServalCapacityExceededError):
+                dec.verify_extra_packet(0xFFFFFFFF, reps[70_000], scratch=bytearray(0))
+
+            # Invalid payload length -> ServalInvalidSizeError (before WorkspaceTooSmall).
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                dec.verify_extra_packet(k - 1, pkts[k - 1][:-1], scratch=bytearray(0))
+
+            # Undersized scratch -> ServalWorkspaceTooSmallError.
+            with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                dec.verify_extra_packet(k - 1, pkts[k - 1], scratch=bytearray(0))
+            with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                dec.verify_extra_packet(k - 1, pkts[k - 1], scratch=bytearray(sc_1t - 1))
+
+            # Overlapping data & scratch -> ValueError.
+            ov_pkt = bytearray(pkts[k - 1])
+            with self.assertRaises(ValueError):
+                dec.verify_extra_packet(k - 1, ov_pkt, scratch=ov_pkt)
+
+            # Displaced surplus repair test: ingest missing source (k - 2), which evicts highest-coord
+            # canonical repair pid_r1; then pid_r1 MUST be accepted as a distinct (K+1)-th check!
+            dec.add_packet(k - 2, pkts[k - 2])
+            self.assertTrue(dec.verify_extra_packet(pid_r1, reps[1], scratch=sc_buf))
+            self.assertFalse(dec.verify_extra_packet(pid_r1, flip_bit(reps[1], 5, 0x10), scratch=sc_buf))
+            # Meanwhile pid_r0 is still canonical -> still raises ServalDuplicatePacketError!
+            with self.assertRaises(serval.ServalDuplicatePacketError):
+                dec.verify_extra_packet(pid_r0, reps[0])
+
+            # 8-thread concurrent quiescent verification on ONE shared FountainDecoder (barrier-synchronized)!
+            checks = [
+                (k - 1, pkts[k - 1], True),
+                (k - 1, flip_bit(pkts[k - 1], 0, 0x01), False),
+                (serval.fountain_repair_packet_id(k, 2), reps[2], True),
+                (serval.fountain_repair_packet_id(k, 240), flip_bit(reps[240], 10, 0x20), False),
+                (serval.fountain_repair_packet_id(k, 70_000), reps[70_000], True),
+                (pid_r1, reps[1], True),
+            ]
+            v_bar = threading.Barrier(8)
+
+            def v_worker(tid: int) -> None:
+                use_pool = pool if (tid % 2 == 0) else None
+                sc_loc = bytearray(sc_4t if use_pool is not None else sc_1t)
+                v_bar.wait(timeout=10.0)
+                for step in range(12):
+                    pid_c, data_c, exp_ok = checks[(tid + step) % len(checks)]
+                    got_ok = dec.verify_extra_packet(pid_c, data_c, pool=use_pool, scratch=sc_loc)
+                    if got_ok is not exp_ok:
+                        raise AssertionError(f"thread {tid} verify mismatch for pid={pid_c}")
+                    # Concurrent property reads remain lock-free too.
+                    if not dec.can_decode or dec.source_count != k:
+                        raise AssertionError("decoder state corrupted")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                for fut in [ex.submit(v_worker, tid) for tid in range(8)]:
+                    fut.result()
+
+            # Works cleanly immediately after decode_block() on an independently seeded second block
+            # with a DIFFERENT missing-source set (proving prior block state was replaced cleanly)!
+            pkts2 = _make_packets(k, s, seed=0xD419)
+            with serval.FountainEncoder(k, s) as enc2:
+                enc2.encode_block(pkts2)
+                reps2 = {ri: enc2.emit_repair(ri) for ri in (0, 1, 2)}
+            blk_ids = list(range(k - 2)) + [serval.fountain_repair_packet_id(k, r) for r in (0, 1)]
+            blk_pkts = pkts2[: k - 2] + [reps2[0], reps2[1]]
+            self.assertEqual(dec.decode_block(blk_ids, blk_pkts), pkts2)
+            # pid_r1 was displaced in block 1, but IS canonical in block 2 -> must raise DuplicatePacket!
+            with self.assertRaises(serval.ServalDuplicatePacketError):
+                dec.verify_extra_packet(pid_r1, reps2[1])
+            # Both missing sources (k - 2, k - 1) and extra repair 2 verify against block 2 (NOT block 1!).
+            self.assertTrue(dec.verify_extra_packet(k - 2, pkts2[k - 2]))
+            self.assertFalse(dec.verify_extra_packet(k - 2, pkts[k - 2]))  # Block-1 payload rejected!
+            self.assertTrue(dec.verify_extra_packet(k - 1, pkts2[k - 1]))
+            self.assertFalse(dec.verify_extra_packet(k - 1, flip_bit(pkts2[k - 1], 7, 0x02)))
+            self.assertTrue(dec.verify_extra_packet(serval.fountain_repair_packet_id(k, 2), reps2[2]))
+
+            # Dual arrival-order invariance on displaced surplus repair:
+            # Order A: (k - 1) repairs + highest repair -> late source 0 evicts highest repair.
+            # Order B: source 0 -> (k - 1) repairs -> surplus highest repair ignored.
+            with serval.FountainEncoder(k, s) as enc_ao:
+                enc_ao.encode_block(pkts)
+                r_all = [enc_ao.emit_repair(i) for i in range(k)]
+            pid_last_r = serval.fountain_repair_packet_id(k, k - 1)
+            for order_a in (True, False):
+                dec.reset(k, s)
+                if order_a:
+                    for i in range(k):
+                        dec.add_packet(serval.fountain_repair_packet_id(k, i), r_all[i])
+                    dec.add_packet(0, pkts[0])
+                else:
+                    dec.add_packet(0, pkts[0])
+                    for i in range(k):
+                        dec.add_packet(serval.fountain_repair_packet_id(k, i), r_all[i])
+                self.assertTrue(dec.verify_extra_packet(pid_last_r, r_all[k - 1]))
+                self.assertFalse(dec.verify_extra_packet(pid_last_r, flip_bit(r_all[k - 1], 2, 0x40)))
+                with self.assertRaises(serval.ServalDuplicatePacketError):
+                    dec.verify_extra_packet(0, pkts[0])
+
+        # K=1 edge case & legacy ServalUnsupportedError fallback.
+        with serval.FountainEncoder(1, 19) as enc1, serval.FountainDecoder(1, 19) as dec1:
+            p0 = _make_packets(1, 19, seed=0xD411)[0]
+            enc1.encode_block([p0])
+            r0 = enc1.emit_repair(0)
+            dec1.add_packet(0, p0)
+            self.assertTrue(dec1.verify_extra_packet(serval.fountain_repair_packet_id(1, 0), r0))
+            self.assertFalse(
+                dec1.verify_extra_packet(serval.fountain_repair_packet_id(1, 0), flip_bit(r0, 3, 0x08))
+            )
+
+        patches = [mock.patch.object(lib, sym, None) for sym in _ffi._EXT_FOUNTAIN_VERIFY_EXTRA]
+        for p in patches:
+            p.start()
+        try:
+            with self.assertRaises(serval.ServalUnsupportedError):
+                serval.FountainDecoder.verify_extra_scratch_bytes(4, 16)
+            with serval.FountainDecoder(4, 16) as dec_leg:
+                with self.assertRaises(serval.ServalUnsupportedError):
+                    dec_leg.verify_extra_packet(0, b"\0" * 16)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_75a_decode_plan_multi_stripe_sizing_errors_numpy_and_concurrency(self) -> None:
+        lib = _ffi.get_library()
+        if not _ffi.has_extension_group(lib, _ffi._EXT_FOUNTAIN_DECODE_PLAN):
+            self.skipTest("loaded libserval lacks Wave D 7.5a exports")
+
+        k = 16
+        # Hybrid geometry: 11 surviving sources + 5 repairs spanning Tier 1, Tier 2, Tier 3 (+ 1 surplus repair).
+        surv_ids = [0, 1, 2, 4, 5, 7, 8, 10, 11, 13, 15]
+        lost_ids = [i for i in range(k) if i not in surv_ids]
+        rep_idxs = [0, 1, 240, 70_000, 131_072 + 9, 262_144 + 3]
+        pkt_ids = surv_ids + [serval.fountain_repair_packet_id(k, ri) for ri in rep_idxs]
+        pkt_cnt = len(pkt_ids)  # K + 1 = 17 (surplus repair)
+
+        # 1. Sizing helpers & invalid args.
+        ws_plan = serval.FountainDecodePlan.workspace_bytes(k, pkt_ids)
+        init_sc_sz_1t = serval.FountainDecodePlan.init_scratch_bytes(k, pkt_ids, max_threads=1)
+        init_sc_sz = serval.FountainDecodePlan.init_scratch_bytes(k, pkt_ids, max_threads=4)
+        self.assertGreater(ws_plan, 0)
+        self.assertGreater(init_sc_sz_1t, 0)
+        self.assertGreaterEqual(init_sc_sz, init_sc_sz_1t)
+        self.assertEqual(ws_plan, serval.fountain_decode_plan_workspace_bytes(k, pkt_ids))
+        self.assertEqual(
+            init_sc_sz, serval.fountain_decode_plan_init_scratch_bytes(k, pkt_ids, max_threads=4)
+        )
+        self.assertEqual(serval.FountainDecodePlan.workspace_bytes(0, pkt_ids), 0)
+        self.assertEqual(serval.FountainDecodePlan.workspace_bytes(k, []), 0)
+        self.assertEqual(serval.FountainDecodePlan.init_scratch_bytes(k, pkt_ids, max_threads=129), 0)
+        self.assertEqual(serval.FountainDecodePlan.stripe_scratch_bytes(0, 64), 0)
+        self.assertEqual(serval.FountainDecodePlan.stripe_scratch_bytes(k, 0), 0)
+        self.assertEqual(serval.FountainDecodePlan.stripe_scratch_bytes(k, 64, max_threads=129), 0)
+
+        # Create error precedence: empty -> NeedMorePackets; out-of-horizon -> CapacityExceeded; dup -> DuplicatePacket.
+        # Note: for power-of-two K=16 (T=16), 0xFFFFFFFF is the valid final Tier-3 repair; for K=15 (T=16), 0xFFFFFFFF is out-of-horizon.
+        with self.assertRaises(serval.ServalNeedMorePacketsError):
+            serval.FountainDecodePlan(k, [])
+        with self.assertRaises(serval.ServalNeedMorePacketsError):
+            serval.FountainDecodePlan(k, [0xFFFFFFFF], init_scratch=bytearray(0))
+        with self.assertRaises(serval.ServalCapacityExceededError):
+            serval.FountainDecodePlan(k - 1, [0xFFFFFFFF], init_scratch=bytearray(0))
+        with self.assertRaises(serval.ServalDuplicatePacketError):
+            serval.FountainDecodePlan(k, [0, 0], init_scratch=bytearray(0))
+        with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+            serval.FountainDecodePlan(k, pkt_ids, init_scratch=bytearray(0))
+        with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+            serval.FountainDecodePlan(k, pkt_ids, init_scratch=bytearray(init_sc_sz_1t - 1))
+
+        # 2. Build ONE immutable plan and reuse it across MULTIPLE stripes of DIFFERENT payload sizes S!
+        # Use dense_block_min_packets=4 & dense+sparse hybrid repairs so both dense_block_count and sparse_repair_count are non-zero & verified exact!
+        hybrid_cfg = serval.FountainConfig(dense_block_min_packets=4, direct_cauchy_max_erasures=0)
+        hyb_surv = list(range(10))
+        hyb_rep_idxs = [0, 1, 2, 3, 70_000, 131_072 + 9]
+        hyb_ids = hyb_surv + [serval.fountain_repair_packet_id(k, ri) for ri in hyb_rep_idxs]
+        with serval.FountainDecodePlan(k, hyb_ids, config=hybrid_cfg) as hyb_plan:
+            hyb_src = _make_packets(k, 37, seed=0xD421)
+            with serval.FountainEncoder(k, 37) as hyb_enc:
+                hyb_enc.encode_block(hyb_src)
+                hyb_in = [hyb_src[i] for i in hyb_surv] + [hyb_enc.emit_repair(ri) for ri in hyb_rep_idxs]
+            hyb_rows, hyb_st = hyb_plan.decode_stripe(37, hyb_in)
+            self.assertEqual(hyb_rows, hyb_src)
+            self.assertGreater(hyb_plan.dense_block_count, 0)
+            self.assertGreater(hyb_plan.sparse_repair_count, 0)
+            self.assertEqual(hyb_plan.dense_block_count, hyb_st.dense_block_count)
+            self.assertEqual(hyb_plan.sparse_repair_count, hyb_st.sparse_repair_count)
+
+        init_sc = bytearray(init_sc_sz)
+        with (
+            serval.ThreadPool(4) as pool,
+            serval.FountainDecodePlan(k, pkt_ids, pool=pool, init_scratch=init_sc) as plan,
+        ):
+            self.assertEqual(plan.source_count, k)
+            self.assertEqual(plan.domain_size, serval.fountain_domain_size(k))
+            self.assertEqual(plan.input_packet_count, pkt_cnt)
+            self.assertEqual(plan.lost_source_count, len(lost_ids))
+            self.assertEqual(plan.active_tier, serval.Tier.TIER32)
+            self.assertEqual(plan.packet_ids, tuple(pkt_ids))
+
+            for s_stripe in (37, 64, 513):
+                # Tight plan_stripe_scratch_bytes <= conservative stripe_scratch_bytes!
+                for t_cnt in (1, 4):
+                    tight = plan.plan_stripe_scratch_bytes(s_stripe, max_threads=t_cnt)
+                    cons = serval.FountainDecodePlan.stripe_scratch_bytes(
+                        k, s_stripe, packet_count=pkt_cnt, max_threads=t_cnt
+                    )
+                    self.assertGreater(tight, 0)
+                    self.assertLessEqual(tight, cons)
+
+                src_pkts = _make_packets(k, s_stripe, seed=0xD420 + s_stripe)
+                with serval.FountainEncoder(k, s_stripe) as enc:
+                    enc.encode_block(src_pkts)
+                    in_pkts = [src_pkts[i] for i in surv_ids] + [enc.emit_repair(ri) for ri in rep_idxs]
+
+                tight_4t = plan.plan_stripe_scratch_bytes(s_stripe, max_threads=4)
+                sc_stripe = bytearray(tight_4t)
+
+                # (a) Allocating decode_stripe (outputs=None) -> (list[bytes], stats)
+                rows, st_alloc = plan.decode_stripe(
+                    s_stripe, in_pkts, pool=pool, scratch=sc_stripe
+                )
+                self.assertEqual(rows, src_pkts)
+                self.assertEqual(st_alloc.k, k)
+                self.assertEqual(st_alloc.lost_source_count, len(lost_ids))
+                self.assertEqual(st_alloc.dense_block_count, plan.dense_block_count)
+                self.assertEqual(st_alloc.sparse_repair_count, plan.sparse_repair_count)
+                self.assertEqual(st_alloc.active_tier, serval.Tier.TIER32)
+
+                # (b) Zero-copy decode_stripe(outputs=...) with None for surviving source slots!
+                outs: list[Optional[bytearray]] = [
+                    None if i in surv_ids else bytearray(s_stripe) for i in range(k)
+                ]
+                st_into = plan.decode_stripe(
+                    s_stripe, in_pkts, outputs=outs, pool=pool, scratch=sc_stripe
+                )
+                self.assertEqual(st_into.lost_source_count, len(lost_ids))
+                for i in lost_ids:
+                    self.assertEqual(bytes(outs[i]), src_pkts[i])  # type: ignore[arg-type]
+
+                # (c) Contiguous decode_stripe_contiguous + decode_stripe_flat_into alias (custom strides & packet_lens).
+                wire_max = serval.fountain_max_repair_wire_bytes(s_stripe)
+                in_stride = wire_max + 7
+                out_stride = s_stripe + 5
+                flat_in = bytearray(pkt_cnt * in_stride)
+                pkt_lens = [len(p) for p in in_pkts]
+                for row_i, p in enumerate(in_pkts):
+                    flat_in[row_i * in_stride : row_i * in_stride + len(p)] = p
+                flat_out = bytearray(k * out_stride)
+                st_flat = plan.decode_stripe_contiguous(
+                    s_stripe,
+                    flat_in,
+                    flat_out,
+                    in_row_stride=in_stride,
+                    out_row_stride=out_stride,
+                    packet_lens=pkt_lens,
+                    pool=pool,
+                    scratch=sc_stripe,
+                )
+                self.assertEqual(st_flat.lost_source_count, len(lost_ids))
+                for i in range(k):
+                    self.assertEqual(
+                        bytes(flat_out[i * out_stride : i * out_stride + s_stripe]), src_pkts[i]
+                    )
+
+                flat_out2 = bytearray(k * s_stripe)
+                st_alias = plan.decode_stripe_flat_into(
+                    s_stripe,
+                    flat_in,
+                    flat_out2,
+                    in_row_stride=in_stride,
+                    packet_lens=pkt_lens,
+                )
+                self.assertEqual(st_alias.k, k)
+                self.assertEqual(bytes(flat_out2), b"".join(src_pkts))
+
+                # Optional NumPy ndarray buffers when numpy is available.
+                try:
+                    import numpy as np  # type: ignore[import-not-found]
+                except ImportError:
+                    np = None
+                if np is not None and s_stripe == 37:
+                    np_in = np.frombuffer(flat_in, dtype=np.uint8)
+                    np_out = np.zeros(k * s_stripe, dtype=np.uint8)
+                    with _ffi.BufferPinSet() as np_pins:
+                        pin_in = np_pins.add_readonly(np_in, name="np_in")
+                        pin_out = np_pins.add_writable(np_out, name="np_out")
+                        self.assertEqual(pin_in.addr, int(np_in.ctypes.data))
+                        self.assertEqual(pin_out.addr, int(np_out.ctypes.data))
+                    st_np = plan.decode_stripe_contiguous(
+                        s_stripe,
+                        np_in,
+                        np_out,
+                        in_row_stride=in_stride,
+                        packet_lens=pkt_lens,
+                        scratch=sc_stripe,
+                    )
+                    self.assertEqual(st_np.lost_source_count, len(lost_ids))
+                    self.assertEqual(bytes(np_out), b"".join(src_pkts))
+
+            # Closed ThreadPool on decode_stripe fails with ServalClosedError and ZERO K*S slab allocation (P2-B).
+            closed_p2 = serval.ThreadPool(1)
+            closed_p2.close()
+            with mock.patch("serval.fountain.alloc_bytearray", side_effect=AssertionError("slab")):
+                with self.assertRaises(serval.ServalClosedError):
+                    plan.decode_stripe(37, in_pkts, pool=closed_p2)
+
+            # 3. Validation, error precedence, and zero K*S allocation on huge S.
+            s_err = 37
+            src_err = _make_packets(k, s_err, seed=0xD425)
+            with serval.FountainEncoder(k, s_err) as enc_e:
+                enc_e.encode_block(src_err)
+                in_err = [bytearray(src_err[i]) for i in surv_ids] + [
+                    bytearray(enc_e.emit_repair(ri)) for ri in rep_idxs
+                ]
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                plan.decode_stripe(0, in_err)
+            huge_s = 1 << (ctypes.sizeof(ctypes.c_size_t) * 8 - 2)
+            with mock.patch("serval.fountain.alloc_bytearray", side_effect=AssertionError("slab")):
+                with self.assertRaises(serval.ServalInvalidSizeError):
+                    plan.decode_stripe(huge_s, in_err)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                plan.decode_stripe(s_err, in_err[:-1])
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                plan.decode_stripe_into(s_err, in_err, [bytearray(s_err)] * (k - 1))
+            # None for a LOST source slot raises ServalInvalidArgumentError (beats overlap AND WorkspaceTooSmall!).
+            bad_lost_outs: list[Optional[bytearray]] = [bytearray(s_err) for _ in range(k)]
+            bad_lost_outs[lost_ids[0]] = None
+            bad_lost_outs[surv_ids[0]] = in_err[0]
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                plan.decode_stripe_into(s_err, in_err, bad_lost_outs, scratch=bytearray(0))
+            # Undersized output raises ServalInvalidSizeError (beats overlap ValueError).
+            small_outs = [bytearray(s_err) for _ in range(k)]
+            small_outs[0] = bytearray(1)
+            small_outs[1] = in_err[0]
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                plan.decode_stripe_into(s_err, in_err, small_outs)
+            # Overlap with valid sizes raises ValueError.
+            ov_outs = [bytearray(s_err) for _ in range(k)]
+            ov_outs[0] = in_err[0]
+            with self.assertRaises(ValueError):
+                plan.decode_stripe_into(s_err, in_err, ov_outs)
+            # Undersized stripe scratch -> ServalWorkspaceTooSmallError.
+            tight_1t = plan.plan_stripe_scratch_bytes(s_err, max_threads=1)
+            with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                plan.decode_stripe(s_err, in_err, scratch=bytearray(0))
+            with self.assertRaises(serval.ServalWorkspaceTooSmallError):
+                plan.decode_stripe(s_err, in_err, scratch=bytearray(tight_1t - 1))
+            # Contiguous wrong packet_count / wrong packet_lens / undersized out / overlap.
+            wire_err = serval.fountain_max_repair_wire_bytes(s_err)
+            flat_e_in = bytearray(b"".join(bytes(p).ljust(wire_err, b"\0") for p in in_err))
+            flat_e_out = bytearray(k * s_err)
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                plan.decode_stripe_contiguous(s_err, flat_e_in, flat_e_out, packet_count=pkt_cnt - 1)
+            with self.assertRaises(serval.ServalInvalidArgumentError):
+                plan.decode_stripe_contiguous(s_err, flat_e_in, flat_e_out, packet_lens=[s_err])
+            with self.assertRaises(serval.ServalInvalidSizeError):
+                plan.decode_stripe_contiguous(s_err, flat_e_in, bytearray(1))
+            ov_slab = bytearray(max(len(flat_e_in), len(flat_e_out)))
+            ov_slab[: len(flat_e_in)] = flat_e_in
+            with self.assertRaises(ValueError):
+                plan.decode_stripe_contiguous(s_err, ov_slab, ov_slab)
+
+            # 4. 8-thread concurrent lockstep multi-stripe decode on ONE shared FountainDecodePlan!
+            stripe_specs: list[tuple[int, list[bytes], list[bytes], bytearray]] = []
+            for idx_s, s_val in enumerate((29, 37, 48, 65, 99, 128, 173, 256)):
+                s_src = _make_packets(k, s_val, seed=0xD430 + idx_s)
+                with serval.FountainEncoder(k, s_val) as enc_s:
+                    enc_s.encode_block(s_src)
+                    s_in = [s_src[i] for i in surv_ids] + [enc_s.emit_repair(ri) for ri in rep_idxs]
+                w_s = serval.fountain_max_repair_wire_bytes(s_val)
+                s_flat = bytearray(b"".join(p.ljust(w_s, b"\0") for p in s_in))
+                stripe_specs.append((s_val, s_src, s_in, s_flat))
+
+            p_bar = threading.Barrier(8)
+
+            def p_worker(tid: int) -> None:
+                use_pool = pool if (tid % 2 == 0) else None
+                t_eff = pool.num_threads if use_pool is not None else 1
+                p_bar.wait(timeout=10.0)
+                for step in range(4):
+                    s_val, s_src, s_in, s_flat = stripe_specs[(tid + step) % len(stripe_specs)]
+                    sc_loc = bytearray(plan.plan_stripe_scratch_bytes(s_val, max_threads=t_eff))
+                    got_rows, st1 = plan.decode_stripe(
+                        s_val, s_in, pool=use_pool, scratch=sc_loc
+                    )
+                    if got_rows != s_src or st1.lost_source_count != len(lost_ids):
+                        raise AssertionError(f"thread {tid} decode_stripe mismatch S={s_val}")
+                    out_flat_loc = bytearray(k * s_val)
+                    st2 = plan.decode_stripe_contiguous(
+                        s_val, s_flat, out_flat_loc, pool=use_pool, scratch=sc_loc
+                    )
+                    if bytes(out_flat_loc) != b"".join(s_src) or st2.k != k:
+                        raise AssertionError(f"thread {tid} decode_stripe_contiguous mismatch S={s_val}")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                for fut in [ex.submit(p_worker, tid) for tid in range(8)]:
+                    fut.result()
+
+        # Closed plan raises ServalClosedError.
+        self.assertTrue(plan.closed)
+        with self.assertRaises(serval.ServalClosedError):
+            _ = plan.source_count
+        with self.assertRaises(serval.ServalClosedError):
+            plan.plan_stripe_scratch_bytes(32)
+        with self.assertRaises(serval.ServalClosedError):
+            plan.decode_stripe(32, [b"\0" * 32] * pkt_cnt)
+
+        # Cycle-free refcounting with cyclic GC disabled.
+        gc_was = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            pl_cf = serval.FountainDecodePlan(4, [0, 1, 2, 3])
+            wp_cf, wsp_cf = weakref_ref(pl_cf), weakref_ref(pl_cf._state)
+            del pl_cf
+            self.assertIsNone(wp_cf())
+            self.assertIsNone(wsp_cf())
+        finally:
+            if gc_was:
+                gc.enable()
+
+        # Legacy-library graceful ServalUnsupportedError when 7.5a group absent.
+        patches = [mock.patch.object(lib, sym, None) for sym in _ffi._EXT_FOUNTAIN_DECODE_PLAN]
+        for p in patches:
+            p.start()
+        try:
+            with self.assertRaises(serval.ServalUnsupportedError):
+                serval.FountainDecodePlan.workspace_bytes(4, [0, 1, 2, 3])
+            with self.assertRaises(serval.ServalUnsupportedError):
+                serval.FountainDecodePlan(4, [0, 1, 2, 3])
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+
 class TestExampleAppsSubprocess(unittest.TestCase):
     def _run_script(
         self,
@@ -3474,8 +8402,9 @@ class TestExampleAppsSubprocess(unittest.TestCase):
         *,
         expect_rc: int = 0,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [sys.executable, str(_PY_DIR / script)] + (extra_args or [])
+        cmd = [sys.executable, "-B", str(_PY_DIR / script)] + (extra_args or [])
         env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         lib_path = Path(_ffi.get_library().path)
         if lib_path.is_absolute() and lib_path.is_file():
             # Forward an explicit override ONLY for a known absolute library file.

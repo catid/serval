@@ -145,17 +145,17 @@ enum class Mode1DecodeChoice : uint8_t {
     return lo;
 }
 
-// Exp 4 measured crossover curve (using floor(log2(K)) buckets: <=10 -> K<2048, <=12 -> K<8192):
+// Exp 4 / Wave C-4 measured crossover curve (using floor(log2(K)) buckets: <=10 -> K<2048, <=12 -> K<8192):
 //   GFNI (AVX2+GFNI, AVX-512+GFNI):
 //     floor(log2(K)) <= 10 -> tau_direct = 8,                         tau_residual = 4*sqrt(K) (128 @ 1024)
-//     floor(log2(K)) <= 12 -> tau_direct = 16 (1408B) / 32 (>=16KB),  tau_residual = 4*sqrt(K) (256 @ 4096)
-//     floor(log2(K)) >  12 -> tau_direct = 32,                        tau_residual = min(1024, 4*sqrt(K))
+//     floor(log2(K)) <= 12 -> tau_direct = 16 (all S; no >=16KB raise), tau_residual = 4*sqrt(K) (256 @ 4096)
+//     floor(log2(K)) >  12 -> tau_direct = 32 (<16KB) / 16 (>=16KB),  tau_residual = min(1024, 4*sqrt(K))
 //   Non-GFNI SIMD (AVX-512, AVX2, AVX128, SSSE3, NEON):
 //     floor(log2(K)) <= 10 -> tau_direct = 8,                         tau_residual = 3*sqrt(K) (96 @ 1024) for K<=1024
-//     floor(log2(K)) <= 12 -> tau_direct = 8  (1408B) / 16 (>=16KB),  tau_residual = 4*sqrt(K) (256 @ 4096)
-//     floor(log2(K)) >  12 -> tau_direct = 16 (1408B) / 32 (>=16KB),  tau_residual = min(1024, 4*sqrt(K))
+//     floor(log2(K)) <= 12 -> tau_direct = 8  (all S),                tau_residual = 4*sqrt(K) (256 @ 4096)
+//     floor(log2(K)) >  12 -> tau_direct = 16 (all S),                tau_residual = min(1024, 4*sqrt(K))
 //   Scalar:
-//     same tau_direct as non-GFNI SIMD; tau_residual = min(1024, 4*sqrt(K)) (128 @ 1024).
+//     same tau_direct as non-GFNI SIMD (8 / 8 / 16); tau_residual = min(1024, 4*sqrt(K)) (128 @ 1024).
 [[nodiscard]] constexpr uint32_t mode1_tau_direct(
     uint32_t K,
     size_t packet_bytes,
@@ -164,12 +164,12 @@ enum class Mode1DecodeChoice : uint8_t {
     const bool large_s = (packet_bytes >= 16384u);
     if (isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx512Gfni) {
         if (log_k <= 10u) return 8u;
-        if (log_k <= 12u) return large_s ? 32u : 16u;
-        return 32u;
+        if (log_k <= 12u) return 16u;
+        return large_s ? 16u : 32u;
     }
     if (log_k <= 10u) return 8u;
-    if (log_k <= 12u) return large_s ? 16u : 8u;
-    return large_s ? 32u : 16u;
+    if (log_k <= 12u) return 8u;
+    return 16u;
 }
 
 [[nodiscard]] constexpr uint32_t mode1_tau_residual(uint32_t K, IsaLevel isa) noexcept {
@@ -289,18 +289,39 @@ inline constexpr CcdScalingThresholds kCcdThresholds{};
     const size_t slabs_256 = (l_q == 0u) ? 0u : (size_t{2u} * (((l_q - 1u) / 256u) + 1u));
     const size_t slabs_512 = (l_q == 0u) ? 0u : (size_t{2u} * (((l_q - 1u) / 512u) + 1u));
 
-    if (slabs_256 >= static_cast<size_t>(target_threads)) {
-        if (target_threads >= 64u && slabs_512 >= static_cast<size_t>(target_threads)) {
-            return ParallelPlan{ParallelPartitionMode::ColumnSlab512, target_threads, max_ccds, 512u};
+    const uint32_t slab_threads =
+        (slabs_256 < static_cast<size_t>(target_threads))
+            ? static_cast<uint32_t>(slabs_256)
+            : target_threads;
+    const uint32_t coset_threads =
+        (target_threads > kCcdThresholds.coset_block_max_threads)
+            ? kCcdThresholds.coset_block_max_threads
+            : target_threads;
+
+    // Prefer zero-barrier ColumnSlab whenever it reaches at least as many threads as the
+    // 4-CCD-capped QuarterPlaneCosetBlock plan, guaranteeing monotonic max_threads =
+    // min(target_threads, max(slabs_256, 32)) and monotonic max_ccds = ceil(max_threads / 8).
+    if (slab_threads >= coset_threads) {
+        uint32_t slab_ccds =
+            (slab_threads + kCcdThresholds.cores_per_ccd - 1u) / kCcdThresholds.cores_per_ccd;
+        if (slab_ccds < 1u) {
+            slab_ccds = 1u;
         }
-        return ParallelPlan{ParallelPartitionMode::ColumnSlab256, target_threads, max_ccds, 256u};
+        if (slab_threads >= 64u && slabs_512 >= static_cast<size_t>(slab_threads)) {
+            return ParallelPlan{ParallelPartitionMode::ColumnSlab512, slab_threads, slab_ccds, 512u};
+        }
+        return ParallelPlan{ParallelPartitionMode::ColumnSlab256, slab_threads, slab_ccds, 256u};
     }
 
-    if (target_threads > kCcdThresholds.coset_block_max_threads) {
-        target_threads = kCcdThresholds.coset_block_max_threads;
-        max_ccds = 4u;
+    uint32_t coset_ccds =
+        (coset_threads + kCcdThresholds.cores_per_ccd - 1u) / kCcdThresholds.cores_per_ccd;
+    if (coset_ccds > 4u) {
+        coset_ccds = 4u;
     }
-    return ParallelPlan{ParallelPartitionMode::QuarterPlaneCosetBlock, target_threads, max_ccds, 256u};
+    if (coset_ccds < 1u) {
+        coset_ccds = 1u;
+    }
+    return ParallelPlan{ParallelPartitionMode::QuarterPlaneCosetBlock, coset_threads, coset_ccds, 256u};
 }
 
 // ============================================================================
@@ -333,12 +354,15 @@ static_assert(!use_dyadic_newton_block0(8191u, 8192u, 65536u));
 
 static_assert(mode1_tau_direct(1024u, 1408u, IsaLevel::Avx2Gfni) == 8u);
 static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Avx2Gfni) == 16u);
-static_assert(mode1_tau_direct(4096u, 65536u, IsaLevel::Avx2Gfni) == 32u);
+static_assert(mode1_tau_direct(4096u, 65536u, IsaLevel::Avx2Gfni) == 16u);
 static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Avx512Gfni) == 16u);
+static_assert(mode1_tau_direct(4096u, 65536u, IsaLevel::Avx512Gfni) == 16u);
 static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Avx512) == 8u);
+static_assert(mode1_tau_direct(4096u, 65536u, IsaLevel::Avx2) == 8u);
 static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Ssse3) == 8u);
 static_assert(mode1_tau_direct(4096u, 1408u, IsaLevel::Neon) == 8u);
 static_assert(mode1_tau_direct(16384u, 1408u, IsaLevel::Avx2Gfni) == 32u);
+static_assert(mode1_tau_direct(16384u, 65536u, IsaLevel::Avx512Gfni) == 16u);
 static_assert(mode1_tau_residual(1024u, IsaLevel::Avx2Gfni) == 128u);
 static_assert(mode1_tau_residual(1024u, IsaLevel::Avx512Gfni) == 128u);
 static_assert(mode1_tau_residual(1024u, IsaLevel::Avx2) == 96u);
@@ -353,7 +377,24 @@ static_assert(choose_parallel_plan(64u, 1408u, 64u).mode == ParallelPartitionMod
 static_assert(choose_parallel_plan(4096u, 1408u, 64u).max_threads == 8u);
 static_assert(choose_parallel_plan(4096u, 1408u, 64u).mode == ParallelPartitionMode::QuarterPlaneCosetBlock);
 static_assert(choose_parallel_plan(16384u, 1408u, 64u).max_threads == 32u);
+static_assert(choose_parallel_plan(65536u, 1408u, 32u).mode == ParallelPartitionMode::QuarterPlaneCosetBlock);
+static_assert(choose_parallel_plan(65536u, 1408u, 32u).max_threads == 32u);
+static_assert(choose_parallel_plan(65536u, 1408u, 32u).max_ccds == 4u);
+static_assert(choose_parallel_plan(65536u, 1408u, 33u).max_ccds == 4u);
+static_assert(choose_parallel_plan(65536u, 1408u, 16u).max_ccds == 2u);
+static_assert(choose_parallel_plan(65536u, 1408u, 8u).max_ccds == 1u);
+static_assert(choose_parallel_plan(4096u, 20480u, 40u).mode == ParallelPartitionMode::ColumnSlab256);
+static_assert(choose_parallel_plan(4096u, 20480u, 40u).max_threads == 40u);
+static_assert(choose_parallel_plan(4096u, 20480u, 40u).max_ccds == 5u);
+static_assert(choose_parallel_plan(4096u, 20480u, 41u).mode == ParallelPartitionMode::ColumnSlab256);
+static_assert(choose_parallel_plan(4096u, 20480u, 41u).max_threads == 40u);
+static_assert(choose_parallel_plan(4096u, 20480u, 41u).max_ccds == 5u);
+static_assert(choose_parallel_plan(4096u, 20480u, 64u).mode == ParallelPartitionMode::ColumnSlab256);
+static_assert(choose_parallel_plan(4096u, 20480u, 64u).max_threads == 40u);
+static_assert(choose_parallel_plan(4096u, 20480u, 64u).max_ccds == 5u);
+static_assert(choose_parallel_plan(4096u, 65536u, 16u).max_ccds == 2u);
 static_assert(choose_parallel_plan(4096u, 65536u, 64u).max_threads == 64u);
+static_assert(choose_parallel_plan(4096u, 65536u, 64u).max_ccds == 8u);
 static_assert(choose_parallel_plan(4096u, 65536u, 64u).mode == ParallelPartitionMode::ColumnSlab512);
 static_assert(ccd_thread_cap(128u * 1024u, 64u, true) == 1u);
 static_assert(ccd_thread_cap(6u * 1024u * 1024u, 64u, true) == 8u);

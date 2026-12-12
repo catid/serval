@@ -109,6 +109,27 @@ void advise_hugepage(void* ptr, size_t len) noexcept {
 }
 #endif
 
+constexpr uint32_t kWorkspaceSeqBits = 24u;
+constexpr uint64_t kWorkspaceSeqMask = (uint64_t{1u} << kWorkspaceSeqBits) - 1u;  // 0xFFFFFFULL
+constexpr uint64_t kWorkspaceIdMask =
+    (uint64_t{1u} << (64u - kWorkspaceSeqBits)) - 1u;  // 0xFFFFFFFFFFULL
+constexpr uint64_t kWorkspaceIdBatch = 4096u;
+
+// Constant-initialized (zero .init_array); allocated in 4096-ID batches per thread
+// so construction, move-out, and from_external() avoid global atomic contention.
+constinit std::atomic<uint64_t> g_workspace_next_id{1u};
+
+// Atomic-free local generation bump within this Workspace's unique 40-bit instance ID.
+// Returns 0 on 24-bit sequence saturation (or zero ID) so the caller allocates a fresh
+// 40-bit ID via next_epoch() without ever carrying into another Workspace's ID space.
+[[nodiscard]] inline uint64_t try_bump_local_generation(uint64_t cur) noexcept {
+    if ((cur >> kWorkspaceSeqBits) != 0u && (cur & kWorkspaceSeqMask) < kWorkspaceSeqMask)
+        [[likely]] {
+        return cur + 1u;
+    }
+    return 0u;
+}
+
 }  // namespace
 
 #if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
@@ -185,8 +206,23 @@ void aligned_free_bytes(void* ptr) noexcept {
 }
 
 uint64_t Workspace::next_epoch() noexcept {
-    static std::atomic<uint64_t> g_epoch{1u};
-    return g_epoch.fetch_add(1u, std::memory_order_relaxed);
+    // Trivial zero-initialized .tbss storage (zero .init_array, zero TLS destructor).
+    static thread_local uint64_t tls_next_id = 0u;
+    static thread_local uint64_t tls_end_id = 0u;
+
+    for (;;) {
+        if (tls_next_id == tls_end_id) [[unlikely]] {
+            const uint64_t base =
+                g_workspace_next_id.fetch_add(kWorkspaceIdBatch, std::memory_order_relaxed);
+            tls_next_id = base;
+            tls_end_id = base + kWorkspaceIdBatch;
+        }
+        const uint64_t ticket = tls_next_id++;
+        const uint64_t id = ticket & kWorkspaceIdMask;
+        if (id != 0u) [[likely]] {
+            return (id << kWorkspaceSeqBits) | uint64_t{1u};
+        }
+    }
 }
 
 Workspace::Workspace() noexcept : generation_(next_epoch()) {}
@@ -228,12 +264,20 @@ Workspace& Workspace::operator=(Workspace&& other) noexcept {
 
 void Workspace::reset() noexcept {
     used_ = 0u;
-    generation_ = next_epoch();
+    if (const uint64_t next_gen = try_bump_local_generation(generation_); next_gen != 0u) [[likely]] {
+        generation_ = next_gen;
+    } else {
+        generation_ = next_epoch();
+    }
 }
 
 void Workspace::clear() noexcept {
     used_ = 0u;
-    generation_ = next_epoch();
+    if (const uint64_t next_gen = try_bump_local_generation(generation_); next_gen != 0u) [[likely]] {
+        generation_ = next_gen;
+    } else {
+        generation_ = next_epoch();
+    }
 }
 
 Workspace Workspace::from_external(void* buffer, size_t bytes) noexcept {
@@ -286,7 +330,11 @@ bool Workspace::reserve(size_t capacity_bytes) noexcept {
     used_ = 0u;
     owned_ = true;
     ++heap_allocs_;
-    generation_ = next_epoch();
+    if (const uint64_t next_gen = try_bump_local_generation(generation_); next_gen != 0u) [[likely]] {
+        generation_ = next_gen;
+    } else {
+        generation_ = next_epoch();
+    }
     return true;
 }
 
@@ -300,7 +348,11 @@ void Workspace::release() noexcept {
     high_water_ = 0u;
     owned_ = false;
     external_ = false;
-    generation_ = next_epoch();
+    if (const uint64_t next_gen = try_bump_local_generation(generation_); next_gen != 0u) [[likely]] {
+        generation_ = next_gen;
+    } else {
+        generation_ = next_epoch();
+    }
 }
 
 void* Workspace::alloc_bytes(size_t bytes, size_t alignment) noexcept {

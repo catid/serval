@@ -6,7 +6,10 @@ use std::iter::FusedIterator;
 use std::ptr::{self, NonNull};
 
 use crate::error::{Result, ServalError};
-use crate::{check_abi, sys, try_vec_with_capacity, try_vec_zeroed};
+use crate::{
+    check_abi, reserve_scratch, sys, try_vec_uninit, try_vec_with_capacity, ClearScratchGuard,
+    ClearVecGuard, FfiScratch, ThreadPool,
+};
 
 /// Minimum sliding window size `W` (`16` packets).
 pub const STREAM_MIN_WINDOW: u32 = sys::SERVAL_STREAM_MIN_WINDOW;
@@ -25,6 +28,65 @@ pub const STREAM_MAX_ACTIVE_REPAIRS: u32 = sys::SERVAL_STREAM_MAX_ACTIVE_REPAIRS
 
 /// Repair header flag bit selecting `GF(2^32)` parity (`0` = `GF(2^16)`, `1` = `GF(2^32)`).
 pub const STREAM_REPAIR_FLAG_GF32: u16 = sys::SERVAL_STREAM_REPAIR_FLAG_GF32;
+
+/// Minimum wire size of a Mode 2 M2-Var compact repair header (`8` bytes).
+pub const STREAM_HEADER_COMPACT_MIN_BYTES: usize = sys::SERVAL_STREAM_HEADER_COMPACT_MIN_BYTES;
+
+/// Maximum wire size of a Mode 2 M2-Var compact repair header (`14` bytes).
+pub const STREAM_HEADER_COMPACT_MAX_BYTES: usize = sys::SERVAL_STREAM_HEADER_COMPACT_MAX_BYTES;
+
+/// Minimum wire size of a Mode 2 M2-Var [`StreamCompactFrame`] (`5` bytes).
+pub const STREAM_FRAME_COMPACT_MIN_BYTES: usize = sys::SERVAL_STREAM_FRAME_COMPACT_MIN_BYTES;
+
+/// Maximum wire size of a Mode 2 M2-Var [`StreamCompactFrame`] (`14` bytes).
+pub const STREAM_FRAME_COMPACT_MAX_BYTES: usize = sys::SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES;
+
+/// Fixed wire size of a Mode 2 M2-R relative GF16 repair header (`6` bytes).
+pub const STREAM_HEADER_RELATIVE_GF16_BYTES: usize = sys::SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES;
+
+/// Fixed wire size of a Mode 2 M2-R relative GF32 repair header (`7` bytes).
+pub const STREAM_HEADER_RELATIVE_GF32_BYTES: usize = sys::SERVAL_STREAM_HEADER_RELATIVE_GF32_BYTES;
+
+/// Exclusive upper bound on authenticated `[min_win_start, max_win_start]` span for M2-R (`262,144`).
+pub const STREAM_HEADER_RELATIVE_MAX_SPAN: u64 = sys::SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN;
+
+/// Minimum wire size of a Mode 2 F1 [`StreamShortFrame`] (`2` bytes).
+pub const STREAM_FRAME_SHORT_MIN_BYTES: usize = sys::SERVAL_STREAM_FRAME_SHORT_MIN_BYTES;
+
+/// Minimum repair wire size of a Mode 2 F1 [`StreamShortFrame`] (`6` bytes).
+pub const STREAM_FRAME_SHORT_MIN_REPAIR_BYTES: usize =
+    sys::SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES;
+
+/// Maximum wire size of a Mode 2 F1 [`StreamShortFrame`] (`14` bytes).
+pub const STREAM_FRAME_SHORT_MAX_BYTES: usize = sys::SERVAL_STREAM_FRAME_SHORT_MAX_BYTES;
+
+/// Maximum active window span eligible for 6..8 B F1 short GF16 repair framing (`256`).
+pub const STREAM_FRAME_SHORT_MAX_WINDOW: u32 = sys::SERVAL_STREAM_FRAME_SHORT_MAX_WINDOW;
+
+/// Minimum wire size of a Mode 2 F2 [`StreamRelativeFrame`] (`2` bytes).
+pub const STREAM_FRAME_RELATIVE_MIN_BYTES: usize = sys::SERVAL_STREAM_FRAME_RELATIVE_MIN_BYTES;
+
+/// Fixed wire size of a Mode 2 F2 [`StreamRelativeFrame`] source frame (`2` bytes).
+pub const STREAM_FRAME_RELATIVE_SOURCE_BYTES: usize =
+    sys::SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES;
+
+/// Fixed wire size of a Mode 2 F2 tiny GF16 repair frame (`5` bytes, `1 <= W <= 256`).
+pub const STREAM_FRAME_RELATIVE_TINY_GF16_BYTES: usize =
+    sys::SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES;
+
+/// Fixed wire size of a Mode 2 F2 full GF16 repair frame (`6` bytes, `257 <= W <= 16,384`).
+pub const STREAM_FRAME_RELATIVE_FULL_GF16_BYTES: usize =
+    sys::SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES;
+
+/// Fixed wire size of a Mode 2 F2 full GF32 repair frame (`7` bytes, `1 <= W <= 16,384`).
+pub const STREAM_FRAME_RELATIVE_FULL_GF32_BYTES: usize =
+    sys::SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES;
+
+/// Maximum wire size of a Mode 2 F2 [`StreamRelativeFrame`] (`7` bytes).
+pub const STREAM_FRAME_RELATIVE_MAX_BYTES: usize = sys::SERVAL_STREAM_FRAME_RELATIVE_MAX_BYTES;
+
+/// Exclusive upper bound on authenticated `[min_seq, max_seq]` span for F2 (`32,768`).
+pub const STREAM_FRAME_RELATIVE_MAX_SPAN: u64 = sys::SERVAL_STREAM_FRAME_RELATIVE_MAX_SPAN;
 
 const STACK_BATCH_CAP: usize = 64;
 const STREAM_SOURCE_DOMAIN_SIZE: u64 = 1u64 << 15; // 32,768
@@ -265,6 +327,21 @@ impl RepairHeader {
     /// Fixed serialized byte width (`32` bytes).
     pub const ENCODED_BYTES: usize = sys::SERVAL_STREAM_REPAIR_HEADER_BYTES;
 
+    /// Minimum M2-Var compact repair header wire width (`8` bytes).
+    pub const COMPACT_MIN_BYTES: usize = STREAM_HEADER_COMPACT_MIN_BYTES;
+
+    /// Maximum M2-Var compact repair header wire width (`14` bytes).
+    pub const COMPACT_MAX_BYTES: usize = STREAM_HEADER_COMPACT_MAX_BYTES;
+
+    /// Fixed M2-R relative GF16 repair header wire width (`6` bytes).
+    pub const RELATIVE_GF16_BYTES: usize = STREAM_HEADER_RELATIVE_GF16_BYTES;
+
+    /// Fixed M2-R relative GF32 repair header wire width (`7` bytes).
+    pub const RELATIVE_GF32_BYTES: usize = STREAM_HEADER_RELATIVE_GF32_BYTES;
+
+    /// Exclusive upper bound on authenticated `[min_win_start, max_win_start]` span (`262,144`).
+    pub const RELATIVE_MAX_SPAN: u64 = STREAM_HEADER_RELATIVE_MAX_SPAN;
+
     /// Returns the parity field indicated by [`Self::flags`].
     pub const fn parity_field(&self) -> StreamParityField {
         if (self.flags & STREAM_REPAIR_FLAG_GF32) != 0 {
@@ -272,6 +349,125 @@ impl RepairHeader {
         } else {
             StreamParityField::Gf16
         }
+    }
+
+    /// Returns `true` if this header is a canonical anchored Mode 2 repair (`1 <= W <= 16,384`
+    /// with coordinate in the canonical anchored parity half-space).
+    pub fn is_canonical_anchored(&self) -> Result<bool> {
+        check_abi()?;
+        let raw = self.to_raw();
+        // SAFETY: ABI v1 verified; `raw` is valid aligned stack storage.
+        Ok(unsafe { sys::serval_stream_repair_header_is_canonical_anchored(&raw) != 0 })
+    }
+
+    /// Returns the exact M2-Var compact repair header wire width in `[8, 14]`, or `Ok(0)` if
+    /// the header fails structural validation. Ignores `repair_seq` (omitted on wire).
+    pub fn compact_size(&self) -> Result<usize> {
+        check_abi()?;
+        let raw = self.to_raw();
+        // SAFETY: ABI v1 verified; `raw` is valid aligned stack storage.
+        Ok(unsafe { sys::serval_stream_repair_header_compact_size(&raw) })
+    }
+
+    /// Serializes this repair header in stateless canonical M2-Var compact format (`8..=14` bytes,
+    /// omitting `repair_seq`) into `out`. Returns exact bytes written.
+    pub fn write_compact_to(&self, out: &mut [u8]) -> Result<usize> {
+        check_abi()?;
+        let raw = self.to_raw();
+        let out_len = out.len();
+        let out_ptr = out.as_mut_ptr();
+        let mut written: usize = 0;
+        // SAFETY: ABI v1 verified; `out_len` read before `out_ptr`; C validates bounds before write.
+        let st = unsafe {
+            sys::serval_stream_repair_header_serialize_compact(&raw, out_ptr, out_len, &mut written)
+        };
+        ServalError::from_status(st)?;
+        Ok(written)
+    }
+
+    /// Parses and validates a canonical M2-Var compact repair header from the prefix of `bytes`,
+    /// returning `(header, bytes_consumed)` (`repair_seq` is decoded as `0`).
+    pub fn from_compact_slice(bytes: &[u8]) -> Result<(Self, usize)> {
+        check_abi()?;
+        let mut raw = sys::serval_stream_repair_header_t::default();
+        let mut consumed: usize = 0;
+        // SAFETY: ABI v1 verified; C checks `in_bytes == 0` and tag lengths before reading.
+        let st = unsafe {
+            sys::serval_stream_repair_header_deserialize_compact(
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut raw,
+                &mut consumed,
+            )
+        };
+        ServalError::from_status(st)?;
+        Ok((Self::from_raw(raw), consumed))
+    }
+
+    /// Returns the exact M2-R relative repair header wire width (`6` for GF16, `7` for GF32),
+    /// or `Ok(0)` if the header is not canonical anchored or fails validation.
+    pub fn relative_size(&self) -> Result<usize> {
+        check_abi()?;
+        let raw = self.to_raw();
+        // SAFETY: ABI v1 verified; `raw` is valid aligned stack storage.
+        Ok(unsafe { sys::serval_stream_repair_header_relative_size(&raw) })
+    }
+
+    /// Serializes this canonical anchored repair header in opt-in M2-R transport-relative format
+    /// (`6` B GF16 / `7` B GF32, omitting `repair_seq`) into `out`.
+    ///
+    /// # Security
+    /// Use M2-R ONLY when the enclosing transport/AEAD layer authenticates
+    /// `[min_win_start, max_win_start]` for this datagram with span `< 262,144`
+    /// ([`STREAM_HEADER_RELATIVE_MAX_SPAN`]). For bare UDP or data diodes, use M2-Var compact
+    /// framing ([`Self::write_compact_to`] / [`StreamCompactFrame`] / [`StreamShortFrame`]).
+    pub fn write_relative_to(&self, out: &mut [u8]) -> Result<usize> {
+        check_abi()?;
+        let raw = self.to_raw();
+        let out_len = out.len();
+        let out_ptr = out.as_mut_ptr();
+        let mut written: usize = 0;
+        // SAFETY: ABI v1 verified; `out_len` read before `out_ptr`; C validates bounds before write.
+        let st = unsafe {
+            sys::serval_stream_repair_header_serialize_relative(
+                &raw,
+                out_ptr,
+                out_len,
+                &mut written,
+            )
+        };
+        ServalError::from_status(st)?;
+        Ok(written)
+    }
+
+    /// Parses and validates an M2-R relative repair header from the prefix of `bytes` within the
+    /// transport-authenticated interval `[min_win_start, max_win_start]` (span `< 262,144`),
+    /// returning `(header, bytes_consumed)` (`repair_seq` is decoded as `0`).
+    ///
+    /// # Security
+    /// Only invoke with a `[min_win_start, max_win_start]` interval authenticated by the enclosing
+    /// transport/AEAD layer.
+    pub fn from_relative_slice(
+        bytes: &[u8],
+        min_win_start: u64,
+        max_win_start: u64,
+    ) -> Result<(Self, usize)> {
+        check_abi()?;
+        let mut raw = sys::serval_stream_repair_header_t::default();
+        let mut consumed: usize = 0;
+        // SAFETY: ABI v1 verified; C checks `in_bytes` before reading `bytes.as_ptr()`.
+        let st = unsafe {
+            sys::serval_stream_repair_header_deserialize_relative(
+                bytes.as_ptr(),
+                bytes.len(),
+                min_win_start,
+                max_win_start,
+                &mut raw,
+                &mut consumed,
+            )
+        };
+        ServalError::from_status(st)?;
+        Ok((Self::from_raw(raw), consumed))
     }
 
     /// Validates configuration-independent structural fields matching
@@ -404,6 +600,314 @@ impl RepairHeader {
     }
 }
 
+/// Decoded Mode 2 multiplexed wire frame shared by [`StreamCompactFrame`],
+/// [`StreamShortFrame`], and [`StreamRelativeFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamFrame {
+    /// Systematic source packet frame carrying its source sequence number.
+    Source(u64),
+    /// Causal repair packet frame carrying its repair header (`repair_seq == 0` when omitted on wire).
+    Repair(RepairHeader),
+}
+
+impl StreamFrame {
+    pub(crate) fn from_raw(raw: sys::serval_stream_compact_frame_t) -> Result<Self> {
+        if raw.reserved != 0 {
+            return Err(ServalError::InternalError);
+        }
+        match raw.kind {
+            sys::SERVAL_STREAM_FRAME_SOURCE => Ok(Self::Source(raw.source_seq)),
+            sys::SERVAL_STREAM_FRAME_REPAIR => Ok(Self::Repair(RepairHeader::from_raw(raw.repair))),
+            _ => Err(ServalError::InternalError),
+        }
+    }
+}
+
+/// Mode 2 stateless canonical M2-Var multiplexed wire framing (`5/7/9` B source, `8..=14` B repair).
+///
+/// Safe for bare UDP and one-way data diodes with zero out-of-band state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamCompactFrame;
+
+impl StreamCompactFrame {
+    /// Minimum encoded frame width (`5` bytes).
+    pub const MIN_BYTES: usize = STREAM_FRAME_COMPACT_MIN_BYTES;
+    /// Maximum encoded frame width (`14` bytes).
+    pub const MAX_BYTES: usize = STREAM_FRAME_COMPACT_MAX_BYTES;
+
+    /// Returns the total encoded frame byte length from a leading `prefix`, or `Ok(0)` if
+    /// `prefix` is empty, truncated (`0xC0` escape needs 11 bytes), or has an invalid tag.
+    pub fn size_from_prefix(prefix: &[u8]) -> Result<usize> {
+        check_abi()?;
+        // SAFETY: ABI v1 verified; C checks `prefix_len == 0` before reading.
+        Ok(unsafe {
+            sys::serval_stream_compact_frame_size_from_prefix(prefix.as_ptr(), prefix.len())
+        })
+    }
+
+    /// Returns the canonical M2-Var source frame width (`5`, `7`, or `9` bytes), or `Ok(0)` if
+    /// `seq` exceeds the valid Mode 2 source sequence range (`u64::MAX - 32`).
+    pub fn source_size(seq: u64) -> Result<usize> {
+        check_abi()?;
+        // SAFETY: ABI v1 verified; pure value-argument C helper.
+        Ok(unsafe { sys::serval_stream_compact_frame_source_size(seq) })
+    }
+
+    /// Returns the canonical M2-Var repair frame width (`8..=14` bytes), or `Ok(0)` if invalid.
+    pub fn repair_size(header: &RepairHeader) -> Result<usize> {
+        header.compact_size()
+    }
+
+    /// Serializes a source packet sequence number in M2-Var format (`5/7/9` bytes) into `out`.
+    pub fn write_source_to(seq: u64, out: &mut [u8]) -> Result<usize> {
+        check_abi()?;
+        let out_len = out.len();
+        let out_ptr = out.as_mut_ptr();
+        let mut written: usize = 0;
+        // SAFETY: ABI v1 verified; `out_len` read before `out_ptr`; C checks capacity before write.
+        let st = unsafe {
+            sys::serval_stream_compact_frame_serialize_source(seq, out_ptr, out_len, &mut written)
+        };
+        ServalError::from_status(st)?;
+        Ok(written)
+    }
+
+    /// Serializes a repair header in M2-Var format (`8..=14` bytes, omitting `repair_seq`) into `out`.
+    pub fn write_repair_to(header: &RepairHeader, out: &mut [u8]) -> Result<usize> {
+        check_abi()?;
+        let raw = header.to_raw();
+        let out_len = out.len();
+        let out_ptr = out.as_mut_ptr();
+        let mut written: usize = 0;
+        // SAFETY: ABI v1 verified; `out_len` read before `out_ptr`; C checks capacity before write.
+        let st = unsafe {
+            sys::serval_stream_compact_frame_serialize_repair(&raw, out_ptr, out_len, &mut written)
+        };
+        ServalError::from_status(st)?;
+        Ok(written)
+    }
+
+    /// Parses and validates an M2-Var source or repair frame from the prefix of `bytes`,
+    /// returning `(frame, bytes_consumed)`.
+    pub fn from_slice(bytes: &[u8]) -> Result<(StreamFrame, usize)> {
+        check_abi()?;
+        let mut raw = sys::serval_stream_compact_frame_t::default();
+        let mut consumed: usize = 0;
+        // SAFETY: ABI v1 verified; C checks `in_bytes == 0` and full tag bounds before reading.
+        let st = unsafe {
+            sys::serval_stream_compact_frame_deserialize(
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut raw,
+                &mut consumed,
+            )
+        };
+        ServalError::from_status(st)?;
+        Ok((StreamFrame::from_raw(raw)?, consumed))
+    }
+}
+
+/// Mode 2 opt-in stateless F1 Short Absolute Multiplexed wire framing
+/// (`2/3/4/5/7/9` B source, `6..=8` B short anchored GF16 repair for `1 <= W <= 256` &
+/// `win_start < 2^32`, canonical fallback to `8..=14` B M2-Var).
+///
+/// Safe for bare UDP and one-way data diodes with zero out-of-band state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamShortFrame;
+
+impl StreamShortFrame {
+    /// Minimum encoded frame width (`2` bytes).
+    pub const MIN_BYTES: usize = STREAM_FRAME_SHORT_MIN_BYTES;
+    /// Minimum encoded repair frame width (`6` bytes).
+    pub const MIN_REPAIR_BYTES: usize = STREAM_FRAME_SHORT_MIN_REPAIR_BYTES;
+    /// Maximum encoded frame width (`14` bytes).
+    pub const MAX_BYTES: usize = STREAM_FRAME_SHORT_MAX_BYTES;
+    /// Maximum active window span eligible for 6..8 B short GF16 repair tags (`256`).
+    pub const MAX_WINDOW: u32 = STREAM_FRAME_SHORT_MAX_WINDOW;
+
+    /// Returns the total encoded F1 frame byte length from a leading `prefix`, or `Ok(0)` if
+    /// `prefix` is empty, truncated (`0xC0` escape needs 11 bytes), or has a reserved tag.
+    pub fn size_from_prefix(prefix: &[u8]) -> Result<usize> {
+        check_abi()?;
+        // SAFETY: ABI v1 verified; C checks `prefix_len == 0` before reading.
+        Ok(unsafe {
+            sys::serval_stream_short_frame_size_from_prefix(prefix.as_ptr(), prefix.len())
+        })
+    }
+
+    /// Returns the canonical F1 source frame width (`2/3/4/5/7/9` bytes), or `Ok(0)` if `seq`
+    /// exceeds the valid Mode 2 source sequence range (`u64::MAX - 32`).
+    pub fn source_size(seq: u64) -> Result<usize> {
+        check_abi()?;
+        // SAFETY: ABI v1 verified; pure value-argument C helper.
+        Ok(unsafe { sys::serval_stream_short_frame_source_size(seq) })
+    }
+
+    /// Returns the canonical F1 repair frame width (`6..=14` bytes), or `Ok(0)` if invalid.
+    pub fn repair_size(header: &RepairHeader) -> Result<usize> {
+        check_abi()?;
+        let raw = header.to_raw();
+        // SAFETY: ABI v1 verified; `raw` is valid aligned stack storage.
+        Ok(unsafe { sys::serval_stream_short_frame_repair_size(&raw) })
+    }
+
+    /// Serializes a source packet sequence number in F1 format (`2/3/4/5/7/9` bytes) into `out`.
+    pub fn write_source_to(seq: u64, out: &mut [u8]) -> Result<usize> {
+        check_abi()?;
+        let out_len = out.len();
+        let out_ptr = out.as_mut_ptr();
+        let mut written: usize = 0;
+        // SAFETY: ABI v1 verified; `out_len` read before `out_ptr`; C checks capacity before write.
+        let st = unsafe {
+            sys::serval_stream_short_frame_serialize_source(seq, out_ptr, out_len, &mut written)
+        };
+        ServalError::from_status(st)?;
+        Ok(written)
+    }
+
+    /// Serializes a repair header in F1 format (`6..=14` bytes, omitting `repair_seq`) into `out`.
+    pub fn write_repair_to(header: &RepairHeader, out: &mut [u8]) -> Result<usize> {
+        check_abi()?;
+        let raw = header.to_raw();
+        let out_len = out.len();
+        let out_ptr = out.as_mut_ptr();
+        let mut written: usize = 0;
+        // SAFETY: ABI v1 verified; `out_len` read before `out_ptr`; C checks capacity before write.
+        let st = unsafe {
+            sys::serval_stream_short_frame_serialize_repair(&raw, out_ptr, out_len, &mut written)
+        };
+        ServalError::from_status(st)?;
+        Ok(written)
+    }
+
+    /// Parses and validates a canonical F1 source or repair frame from the prefix of `bytes`,
+    /// returning `(frame, bytes_consumed)`.
+    pub fn from_slice(bytes: &[u8]) -> Result<(StreamFrame, usize)> {
+        check_abi()?;
+        let mut raw = sys::serval_stream_compact_frame_t::default();
+        let mut consumed: usize = 0;
+        // SAFETY: ABI v1 verified; C checks `in_bytes == 0` and tag bounds before reading.
+        let st = unsafe {
+            sys::serval_stream_short_frame_deserialize(
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut raw,
+                &mut consumed,
+            )
+        };
+        ServalError::from_status(st)?;
+        Ok((StreamFrame::from_raw(raw)?, consumed))
+    }
+}
+
+/// Mode 2 opt-in F2 (`b = 15`) Transport-Authenticated Relative Multiplexed wire framing
+/// (`2` B source, `5` B tiny GF16 repair, `6` B full GF16 repair, `7` B full GF32 repair).
+///
+/// # Security
+/// Use F2 ONLY under an enclosing AEAD transport (e.g. SRTP, DTLS, QUIC) that authenticates
+/// the caller-supplied `[min_seq, max_seq]` window of span `< 32,768`
+/// ([`STREAM_FRAME_RELATIVE_MAX_SPAN`]). For bare UDP or data diodes, use [`StreamShortFrame`]
+/// or [`StreamCompactFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamRelativeFrame;
+
+impl StreamRelativeFrame {
+    /// Minimum encoded frame width (`2` bytes).
+    pub const MIN_BYTES: usize = STREAM_FRAME_RELATIVE_MIN_BYTES;
+    /// Fixed encoded source frame width (`2` bytes).
+    pub const SOURCE_BYTES: usize = STREAM_FRAME_RELATIVE_SOURCE_BYTES;
+    /// Fixed tiny GF16 repair frame width (`5` bytes, `1 <= W <= 256`).
+    pub const TINY_GF16_BYTES: usize = STREAM_FRAME_RELATIVE_TINY_GF16_BYTES;
+    /// Fixed full GF16 repair frame width (`6` bytes, `257 <= W <= 16,384`).
+    pub const FULL_GF16_BYTES: usize = STREAM_FRAME_RELATIVE_FULL_GF16_BYTES;
+    /// Fixed full GF32 repair frame width (`7` bytes, `1 <= W <= 16,384`).
+    pub const FULL_GF32_BYTES: usize = STREAM_FRAME_RELATIVE_FULL_GF32_BYTES;
+    /// Maximum encoded frame width (`7` bytes).
+    pub const MAX_BYTES: usize = STREAM_FRAME_RELATIVE_MAX_BYTES;
+    /// Exclusive upper bound on authenticated `[min_seq, max_seq]` span (`32,768`).
+    pub const MAX_SPAN: u64 = STREAM_FRAME_RELATIVE_MAX_SPAN;
+
+    /// Returns the exact F2 frame byte length (`2`, `5`, `6`, or `7`) from the first byte of
+    /// `prefix`, or `Ok(0)` if `prefix` is empty or has a reserved tag (`1001xxxx` / `1011xxxx`).
+    pub fn size_from_prefix(prefix: &[u8]) -> Result<usize> {
+        check_abi()?;
+        // SAFETY: ABI v1 verified; C checks `prefix_len == 0` before reading.
+        Ok(unsafe {
+            sys::serval_stream_relative_frame_size_from_prefix(prefix.as_ptr(), prefix.len())
+        })
+    }
+
+    /// Returns the F2 source frame width (`2` bytes), or `Ok(0)` if `seq` exceeds `u64::MAX - 32`.
+    pub fn source_size(seq: u64) -> Result<usize> {
+        check_abi()?;
+        // SAFETY: ABI v1 verified; pure value-argument C helper.
+        Ok(unsafe { sys::serval_stream_relative_frame_source_size(seq) })
+    }
+
+    /// Returns the F2 repair frame width (`5`, `6`, or `7` bytes), or `Ok(0)` if not canonical anchored.
+    pub fn repair_size(header: &RepairHeader) -> Result<usize> {
+        check_abi()?;
+        let raw = header.to_raw();
+        // SAFETY: ABI v1 verified; `raw` is valid aligned stack storage.
+        Ok(unsafe { sys::serval_stream_relative_frame_repair_size(&raw) })
+    }
+
+    /// Serializes a source packet sequence number in 2-byte F2 format into `out`.
+    pub fn write_source_to(seq: u64, out: &mut [u8]) -> Result<usize> {
+        check_abi()?;
+        let out_len = out.len();
+        let out_ptr = out.as_mut_ptr();
+        let mut written: usize = 0;
+        // SAFETY: ABI v1 verified; `out_len` read before `out_ptr`; C checks capacity before write.
+        let st = unsafe {
+            sys::serval_stream_relative_frame_serialize_source(seq, out_ptr, out_len, &mut written)
+        };
+        ServalError::from_status(st)?;
+        Ok(written)
+    }
+
+    /// Serializes a canonical anchored repair header in F2 format (`5/6/7` bytes, omitting
+    /// `repair_seq`) into `out`.
+    pub fn write_repair_to(header: &RepairHeader, out: &mut [u8]) -> Result<usize> {
+        check_abi()?;
+        let raw = header.to_raw();
+        let out_len = out.len();
+        let out_ptr = out.as_mut_ptr();
+        let mut written: usize = 0;
+        // SAFETY: ABI v1 verified; `out_len` read before `out_ptr`; C checks capacity before write.
+        let st = unsafe {
+            sys::serval_stream_relative_frame_serialize_repair(&raw, out_ptr, out_len, &mut written)
+        };
+        ServalError::from_status(st)?;
+        Ok(written)
+    }
+
+    /// Parses and validates an F2 source or repair frame from the prefix of `bytes` within the
+    /// transport-authenticated interval `[min_seq, max_seq]` (span `< 32,768`), returning
+    /// `(frame, bytes_consumed)`.
+    ///
+    /// # Security
+    /// Only invoke with a `[min_seq, max_seq]` interval authenticated by the enclosing AEAD transport.
+    pub fn from_slice(bytes: &[u8], min_seq: u64, max_seq: u64) -> Result<(StreamFrame, usize)> {
+        check_abi()?;
+        let mut raw = sys::serval_stream_compact_frame_t::default();
+        let mut consumed: usize = 0;
+        // SAFETY: ABI v1 verified; C checks `in_bytes == 0` and tag bounds before reading.
+        let st = unsafe {
+            sys::serval_stream_relative_frame_deserialize(
+                bytes.as_ptr(),
+                bytes.len(),
+                min_seq,
+                max_seq,
+                &mut raw,
+                &mut consumed,
+            )
+        };
+        ServalError::from_status(st)?;
+        Ok((StreamFrame::from_raw(raw)?, consumed))
+    }
+}
+
 /// Diagnostic counters snapshot for [`StreamDecoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct StreamDecoderStats {
@@ -462,6 +966,10 @@ pub struct StreamEncoder {
     /// Set once a successful emit has produced the final repair ordinal (`u64::MAX`); cleared on
     /// reset. Lets owned emits report exhaustion before any allocation (native order).
     repair_exhausted: bool,
+    /// Reusable pointer/capacity tables for scatter batches above the on-stack fast path.
+    scratch: FfiScratch,
+    /// Reusable native header staging for batches above the on-stack fast path.
+    hdrs: Vec<sys::serval_stream_repair_header_t>,
 }
 
 // SAFETY: Each `serval_stream_encoder_t` exclusively owns its codec state, workspaces,
@@ -504,6 +1012,32 @@ impl StreamEncoder {
         Ok(Self {
             raw,
             repair_exhausted: false,
+            scratch: FfiScratch::default(),
+            hdrs: Vec::new(),
+        })
+    }
+
+    /// Creates a new `StreamEncoder` attached to a reusable shared [`ThreadPool`].
+    ///
+    /// Spawns zero private worker threads: `pool`'s thread count overrides `config.num_threads`
+    /// (which is still validated `<= MAX_THREADS`) for dispatch and [`Self::num_threads`] across
+    /// both creation and subsequent resets. Dropping `pool` while this encoder remains alive is
+    /// safe (native code retains an intrusive atomic reference).
+    pub fn with_pool(config: &StreamConfig, pool: &ThreadPool) -> Result<Self> {
+        check_abi()?;
+        let raw_cfg = config.to_raw();
+        let mut out_ptr: *mut sys::serval_stream_encoder_t = ptr::null_mut();
+        // SAFETY: ABI v1 verified; `raw_cfg`, `pool`, and `out_ptr` are valid for this call.
+        let st = unsafe {
+            sys::serval_stream_encoder_create_with_pool(&raw_cfg, pool.as_raw(), &mut out_ptr)
+        };
+        ServalError::from_status(st)?;
+        let raw = NonNull::new(out_ptr).ok_or(ServalError::InternalError)?;
+        Ok(Self {
+            raw,
+            repair_exhausted: false,
+            scratch: FfiScratch::default(),
+            hdrs: Vec::new(),
         })
     }
 
@@ -574,27 +1108,33 @@ impl StreamEncoder {
             return Err(ServalError::InvalidSize);
         }
         let out_ptr = out.as_mut_ptr();
+        // SAFETY: `out` has `out_len >= wire` writable bytes and stays exclusively borrowed for
+        // the call; `out_len` was read before `out_ptr` (Stacked Borrows safe).
+        let hdr = unsafe { self.emit_repair_raw(out_ptr, out_len)? };
+        Ok((hdr, wire))
+    }
+
+    /// Single native emit into `out_ptr` (`cap` writable bytes); records exhaustion on success.
+    ///
+    /// # Safety
+    /// `out_ptr` must be valid for writes of `cap >= repair_wire_bytes()` bytes for the call.
+    unsafe fn emit_repair_raw(&mut self, out_ptr: *mut u8, cap: usize) -> Result<RepairHeader> {
         let mut raw_hdr = sys::serval_stream_repair_header_t::default();
-        // SAFETY: `out` has `out_len >= wire` writable bytes, `out_len` was read before `out_ptr`
-        // (Stacked Borrows safe), and `raw_hdr` is valid aligned stack storage.
+        // SAFETY: Upheld by the caller; `raw_hdr` is valid aligned stack storage.
         let st = unsafe {
-            sys::serval_stream_encoder_emit_repair(
-                self.raw.as_ptr(),
-                out_ptr,
-                out_len,
-                &mut raw_hdr,
-            )
+            sys::serval_stream_encoder_emit_repair(self.raw.as_ptr(), out_ptr, cap, &mut raw_hdr)
         };
         ServalError::from_status(st)?;
         let hdr = RepairHeader::from_raw(raw_hdr);
         self.note_emitted(&[hdr]);
-        Ok((hdr, wire))
+        Ok(hdr)
     }
 
     /// Emits one causal repair packet covering the active window, returning `(header, payload)`.
     ///
     /// Allocation-free preflight in native order: sequence exhaustion (`CapacityExceeded`), then
-    /// an empty window (`NeedMorePackets`); only then is the single output row allocated.
+    /// an empty window (`NeedMorePackets`); only then is the single (uninitialized) output row
+    /// allocated, and its length is set only after native code wrote all `wire` bytes.
     pub fn emit_repair(&mut self) -> Result<(RepairHeader, Vec<u8>)> {
         if self.repair_exhausted {
             return Err(ServalError::CapacityExceeded);
@@ -603,16 +1143,103 @@ impl StreamEncoder {
             return Err(ServalError::NeedMorePackets);
         }
         let wire = self.repair_wire_bytes();
-        let mut buf = try_vec_zeroed(wire)?;
-        let (hdr, written) = self.emit_repair_into(&mut buf)?;
-        buf.truncate(written);
+        let mut buf = try_vec_uninit(wire)?;
+        let out_ptr = buf.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        // SAFETY: `out_ptr` addresses `wire` bytes of owned spare capacity no Rust reference aliases.
+        let hdr = unsafe { self.emit_repair_raw(out_ptr, wire)? };
+        // SAFETY: Native success wrote exactly `repair_wire_bytes() == wire <= capacity` bytes.
+        unsafe { buf.set_len(wire) };
         Ok((hdr, buf))
+    }
+
+    /// Shared scatter emission core: builds pointer/capacity tables and native header staging
+    /// from `row(i, &mut items[i])` (on-stack for `count <= 64`, reusable per-handle scratch
+    /// above, so zero Rust heap allocations in steady state), emits once, deposits converted
+    /// headers via `on_header(&mut items[i], hdr)`, updates exhaustion tracking, and clears scratch.
+    ///
+    /// # Safety
+    /// For every `i < items.len()`, `row(i, &mut items[i])` must return a pointer valid for writes
+    /// of the returned capacity (`>= repair_wire_bytes()`) for the whole call, pairwise disjoint.
+    unsafe fn emit_batch_raw<T>(
+        &mut self,
+        items: &mut [T],
+        mut row: impl FnMut(usize, &mut T) -> (*mut u8, usize),
+        mut on_header: impl FnMut(&mut T, RepairHeader),
+    ) -> Result<()> {
+        let n = items.len();
+        let count = u32::try_from(n).map_err(|_| ServalError::InvalidArgument)?;
+        let raw = self.raw.as_ptr();
+        let mut hit_max = false;
+        if n <= STACK_BATCH_CAP {
+            let mut ptrs = [ptr::null_mut::<u8>(); STACK_BATCH_CAP];
+            let mut caps = [0usize; STACK_BATCH_CAP];
+            let mut raw_hdrs = [sys::serval_stream_repair_header_t::default(); STACK_BATCH_CAP];
+            for (i, item) in items.iter_mut().enumerate() {
+                let (p, c) = row(i, item);
+                ptrs[i] = p;
+                caps[i] = c;
+            }
+            // SAFETY: Caller contract; tables hold exactly `count` entries, disjoint from rows.
+            let st = unsafe {
+                sys::serval_stream_encoder_emit_repair_batch(
+                    raw,
+                    count,
+                    ptrs.as_ptr(),
+                    caps.as_ptr(),
+                    raw_hdrs.as_mut_ptr(),
+                )
+            };
+            ServalError::from_status(st)?;
+            for (item, &src) in items.iter_mut().zip(raw_hdrs.iter()) {
+                let hdr = RepairHeader::from_raw(src);
+                if hdr.repair_seq == u64::MAX {
+                    hit_max = true;
+                }
+                on_header(item, hdr);
+            }
+        } else {
+            let sc_guard = ClearScratchGuard(&mut self.scratch);
+            let hdr_guard = ClearVecGuard(&mut self.hdrs);
+            reserve_scratch(&mut sc_guard.0.ptrs, n)?;
+            reserve_scratch(&mut sc_guard.0.lens, n)?;
+            reserve_scratch(hdr_guard.0, n)?;
+            for (i, item) in items.iter_mut().enumerate() {
+                let (p, c) = row(i, item);
+                sc_guard.0.ptrs.push(p);
+                sc_guard.0.lens.push(c);
+            }
+            hdr_guard
+                .0
+                .resize(n, sys::serval_stream_repair_header_t::default());
+            // SAFETY: Caller contract; tables hold exactly `count` entries, disjoint from rows.
+            let st = unsafe {
+                sys::serval_stream_encoder_emit_repair_batch(
+                    raw,
+                    count,
+                    sc_guard.0.ptrs.as_ptr(),
+                    sc_guard.0.lens.as_ptr(),
+                    hdr_guard.0.as_mut_ptr(),
+                )
+            };
+            ServalError::from_status(st)?;
+            for (item, &src) in items.iter_mut().zip(hdr_guard.0.iter()) {
+                let hdr = RepairHeader::from_raw(src);
+                if hdr.repair_seq == u64::MAX {
+                    hit_max = true;
+                }
+                on_header(item, hdr);
+            }
+        }
+        if hit_max {
+            self.repair_exhausted = true;
+        }
+        Ok(())
     }
 
     /// Emits `outputs.len()` consecutive causal repair packets into caller-supplied disjoint slices.
     ///
-    /// Performs zero Rust heap allocations for `outputs.len() <= 64` (the native C library may
-    /// still grow internal pointer/header staging tables on demand).
+    /// Performs zero Rust heap allocations for `outputs.len() <= 64`, and reuses per-handle
+    /// pointer/capacity/header scratch above `64` (zero Rust heap allocations in steady state).
     pub fn emit_repair_batch_into(
         &mut self,
         outputs: &mut [&mut [u8]],
@@ -643,67 +1270,19 @@ impl StreamEncoder {
             }
         }
 
-        if outputs.len() <= STACK_BATCH_CAP {
-            let mut ptrs = [ptr::null_mut::<u8>(); STACK_BATCH_CAP];
-            let mut caps = [0usize; STACK_BATCH_CAP];
-            let mut raw_hdrs = [sys::serval_stream_repair_header_t::default(); STACK_BATCH_CAP];
-            for ((dst_p, dst_c), slice) in
-                ptrs.iter_mut().zip(caps.iter_mut()).zip(outputs.iter_mut())
-            {
-                let cap = slice.len();
-                *dst_c = cap;
-                *dst_p = slice.as_mut_ptr();
-            }
-            // SAFETY: Rust `&mut [&mut [u8]]` guarantees mutually disjoint output slices,
-            // disjoint from `raw_hdrs`; `len()` is read before `as_mut_ptr()`.
-            let st = unsafe {
-                sys::serval_stream_encoder_emit_repair_batch(
-                    self.raw.as_ptr(),
-                    count,
-                    ptrs.as_ptr(),
-                    caps.as_ptr(),
-                    raw_hdrs.as_mut_ptr(),
-                )
-            };
-            ServalError::from_status(st)?;
-            for (dst, &src) in out_headers.iter_mut().zip(raw_hdrs.iter()) {
-                *dst = RepairHeader::from_raw(src);
-            }
-            self.note_emitted(out_headers);
-            Ok(())
-        } else {
-            let mut ptrs = try_vec_with_capacity::<*mut u8>(outputs.len())?;
-            let mut caps = try_vec_with_capacity::<usize>(outputs.len())?;
-            for slice in outputs.iter_mut() {
-                let cap = slice.len();
-                caps.push(cap);
-                ptrs.push(slice.as_mut_ptr());
-            }
-            let mut raw_hdrs =
-                try_vec_with_capacity::<sys::serval_stream_repair_header_t>(outputs.len())?;
-            raw_hdrs.resize(outputs.len(), sys::serval_stream_repair_header_t::default());
-            // SAFETY: Same disjointness, capacity, Stacked-Borrows, and lifetime guarantees as above.
-            let st = unsafe {
-                sys::serval_stream_encoder_emit_repair_batch(
-                    self.raw.as_ptr(),
-                    count,
-                    ptrs.as_ptr(),
-                    caps.as_ptr(),
-                    raw_hdrs.as_mut_ptr(),
-                )
-            };
-            ServalError::from_status(st)?;
-            for (dst, src) in out_headers.iter_mut().zip(raw_hdrs.into_iter()) {
-                *dst = RepairHeader::from_raw(src);
-            }
-            self.note_emitted(out_headers);
-            Ok(())
-        }
+        let row = |i: usize, _: &mut RepairHeader| {
+            let sl: &mut [u8] = &mut *outputs[i];
+            let cap = sl.len();
+            (sl.as_mut_ptr(), cap)
+        };
+        // SAFETY: Rust `&mut [&mut [u8]]` guarantees mutually disjoint output slices (each
+        // `>= wire` bytes, validated above), live for the call; `len()` read before `as_mut_ptr()`.
+        unsafe { self.emit_batch_raw(out_headers, row, |dst, hdr| *dst = hdr) }
     }
 
     /// Emits `count` consecutive causal repair packets into a contiguous slab (`row_stride == 0`
-    /// defaults to `repair_wire_bytes()`). Performs zero Rust heap allocations for `count <= 64`
-    /// (the native C library may still grow internal staging arrays on demand).
+    /// defaults to `repair_wire_bytes()`). Performs zero Rust heap allocations for `count <= 64`,
+    /// and reuses per-handle header staging above `64` (zero Rust heap allocations in steady state).
     pub fn emit_repair_batch_flat_into(
         &mut self,
         count: u32,
@@ -765,10 +1344,13 @@ impl StreamEncoder {
             self.note_emitted(out_headers);
             Ok(())
         } else {
-            let mut raw_hdrs =
-                try_vec_with_capacity::<sys::serval_stream_repair_header_t>(count_usize)?;
-            raw_hdrs.resize(count_usize, sys::serval_stream_repair_header_t::default());
-            // SAFETY: `out_flat` and `raw_hdrs` are disjoint; `out_len` was read before `out_ptr`.
+            let hdr_guard = ClearVecGuard(&mut self.hdrs);
+            reserve_scratch(hdr_guard.0, count_usize)?;
+            hdr_guard
+                .0
+                .resize(count_usize, sys::serval_stream_repair_header_t::default());
+            // SAFETY: `out_flat` and the reusable header staging are disjoint; `out_len` was read
+            // before `out_ptr`; staging holds exactly `count` headers.
             let st = unsafe {
                 sys::serval_stream_encoder_emit_repair_batch_contiguous(
                     self.raw.as_ptr(),
@@ -776,13 +1358,14 @@ impl StreamEncoder {
                     out_ptr,
                     out_len,
                     row_stride,
-                    raw_hdrs.as_mut_ptr(),
+                    hdr_guard.0.as_mut_ptr(),
                 )
             };
             ServalError::from_status(st)?;
-            for (dst, src) in out_headers.iter_mut().zip(raw_hdrs.into_iter()) {
+            for (dst, &src) in out_headers.iter_mut().zip(hdr_guard.0.iter()) {
                 *dst = RepairHeader::from_raw(src);
             }
+            drop(hdr_guard);
             self.note_emitted(out_headers);
             Ok(())
         }
@@ -815,21 +1398,23 @@ impl StreamEncoder {
         // without consuming `next_repair_seq` (a retry then produces identical headers).
         let mut out = try_vec_with_capacity::<(RepairHeader, Vec<u8>)>(count_usize)?;
         for _ in 0..count_usize {
-            out.push((RepairHeader::default(), try_vec_zeroed(wire)?));
+            out.push((RepairHeader::default(), try_vec_uninit(wire)?));
         }
-        // All rows are identical zeroed buffers, so order them by heap address (in place, no
+        // Rows are interchangeable empty buffers, so order them by heap address (in place, no
         // allocation): native overlap validation is linear for address-monotonic scatter tables
         // but falls back to a quadratic scan above 64 rows otherwise.
         out.sort_unstable_by_key(|(_, pkt)| pkt.as_ptr() as usize);
-        let mut headers = try_vec_with_capacity::<RepairHeader>(count_usize)?;
-        headers.resize(count_usize, RepairHeader::default());
-        {
-            let mut slices = try_vec_with_capacity::<&mut [u8]>(count_usize)?;
-            slices.extend(out.iter_mut().map(|(_, pkt)| pkt.as_mut_slice()));
-            self.emit_repair_batch_into(&mut slices, &mut headers)?;
+        let row = |_: usize, (_, pkt): &mut (RepairHeader, Vec<u8>)| {
+            (pkt.spare_capacity_mut().as_mut_ptr().cast::<u8>(), wire)
+        };
+        // SAFETY: Distinct owned rows with spare capacity `>= wire` that no Rust reference
+        // aliases during the call; headers are written directly into `out[i].0` after success.
+        unsafe {
+            self.emit_batch_raw(&mut out, row, |(hdr_slot, _), hdr| *hdr_slot = hdr)?;
         }
-        for ((hdr_slot, _), hdr) in out.iter_mut().zip(headers) {
-            *hdr_slot = hdr;
+        for (_, pkt) in &mut out {
+            // SAFETY: Native success wrote exactly `wire <= capacity` bytes into every row.
+            unsafe { pkt.set_len(wire) };
         }
         Ok(out)
     }
@@ -894,6 +1479,10 @@ impl StreamEncoder {
 /// **not [`Sync`]**.
 pub struct StreamDecoder {
     raw: NonNull<sys::serval_stream_decoder_t>,
+    /// Reusable pointer/length tables for repair batches above the on-stack fast path.
+    scratch: FfiScratch,
+    /// Reusable native header staging for repair batches above the on-stack fast path.
+    hdrs: Vec<sys::serval_stream_repair_header_t>,
 }
 
 // SAFETY: Each `serval_stream_decoder_t` exclusively owns its codec state, workspaces,
@@ -918,6 +1507,7 @@ impl fmt::Debug for StreamDecoder {
             .field("repair_wire_bytes", &self.repair_wire_bytes())
             .field("pending_recovered", &self.pending_recovered_count())
             .field("active_equations", &self.active_equation_count())
+            .field("verify_wire_consistency", &self.verify_wire_consistency())
             .field("num_threads", &self.num_threads())
             .finish()
     }
@@ -935,7 +1525,40 @@ impl StreamDecoder {
         };
         ServalError::from_status(st)?;
         let raw = NonNull::new(out_ptr).ok_or(ServalError::InternalError)?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            scratch: FfiScratch::default(),
+            hdrs: Vec::new(),
+        })
+    }
+
+    /// Creates a new poll-mode `StreamDecoder` attached to a reusable shared [`ThreadPool`].
+    ///
+    /// Spawns zero private worker threads: `pool`'s thread count overrides `config.num_threads`
+    /// (which is still validated `<= MAX_THREADS`) for dispatch and [`Self::num_threads`] across
+    /// both creation and subsequent resets. Dropping `pool` while this decoder remains alive is
+    /// safe (native code retains an intrusive atomic reference).
+    pub fn with_pool(config: &StreamConfig, pool: &ThreadPool) -> Result<Self> {
+        check_abi()?;
+        let raw_cfg = config.to_raw();
+        let mut out_ptr: *mut sys::serval_stream_decoder_t = ptr::null_mut();
+        // SAFETY: ABI v1 verified; `on_recover == None` selects pure poll FIFO mode.
+        let st = unsafe {
+            sys::serval_stream_decoder_create_with_pool(
+                &raw_cfg,
+                None,
+                ptr::null_mut(),
+                pool.as_raw(),
+                &mut out_ptr,
+            )
+        };
+        ServalError::from_status(st)?;
+        let raw = NonNull::new(out_ptr).ok_or(ServalError::InternalError)?;
+        Ok(Self {
+            raw,
+            scratch: FfiScratch::default(),
+            hdrs: Vec::new(),
+        })
     }
 
     /// Transactionally resets this decoder, preserving its existing configuration
@@ -950,7 +1573,8 @@ impl StreamDecoder {
 
     /// Transactionally resets this decoder with a new configuration.
     ///
-    /// On error or OOM, the previous decoder state remains intact.
+    /// Preserves [`Self::verify_wire_consistency`]. On error or OOM, the previous decoder
+    /// state remains intact.
     pub fn reset_with_config(&mut self, config: &StreamConfig) -> Result<()> {
         let raw_cfg = config.to_raw();
         // SAFETY: Exclusive `&mut self` owns valid handle `self.raw`; `raw_cfg` lives through call.
@@ -958,6 +1582,36 @@ impl StreamDecoder {
             sys::serval_stream_decoder_reset(self.raw.as_ptr(), &raw_cfg, None, ptr::null_mut())
         };
         ServalError::from_status(st)
+    }
+
+    /// Opt-in strict algebraic wire-consistency verification across redundant all-known repairs,
+    /// retained duplicate sources, duplicate active repairs, and overdetermined newly-deg-0 /
+    /// linearly-dependent equations (`true` enables strict verification; `false` restores the
+    /// default trust-transport mode).
+    ///
+    /// Default is `false` (trust transport, matching authenticated transports such as
+    /// AEAD / DTLS / QUIC). Enable (`true`) on unauthenticated links or diagnostics; toggling
+    /// mid-stream is prospective only (it does not retroactively authenticate previously accepted
+    /// packets). Odd-`S` zero-padding, empty-window zero payload, and header/bounds checks remain
+    /// always fail-closed.
+    ///
+    /// Safe to toggle mid-stream; persists across [`Self::reset`] and [`Self::reset_with_config`].
+    pub fn set_verify_wire_consistency(&mut self, enable: bool) -> Result<()> {
+        // SAFETY: Exclusive `&mut self` owns live handle `self.raw` and no C callback is active.
+        let st = unsafe {
+            sys::serval_stream_decoder_set_verify_wire_consistency(
+                self.raw.as_ptr(),
+                u8::from(enable),
+            )
+        };
+        ServalError::from_status(st)
+    }
+
+    /// Returns `true` if opt-in strict [`Self::set_verify_wire_consistency`] is enabled
+    /// (default `false`).
+    pub fn verify_wire_consistency(&self) -> bool {
+        // SAFETY: Live handle, `!Sync` prevents concurrent mutation.
+        unsafe { sys::serval_stream_decoder_get_verify_wire_consistency(self.raw.as_ptr()) != 0 }
     }
 
     /// Ingests a received systematic source packet `seq` (`data.len() == packet_bytes()`).
@@ -1066,28 +1720,31 @@ impl StreamDecoder {
             };
             ServalError::from_status(st)
         } else {
-            let mut raw_hdrs =
-                try_vec_with_capacity::<sys::serval_stream_repair_header_t>(headers.len())?;
-            let mut ptrs = try_vec_with_capacity::<*const u8>(headers.len())?;
-            let mut lens = try_vec_with_capacity::<usize>(headers.len())?;
+            let n = headers.len();
+            let hdr_guard = ClearVecGuard(&mut self.hdrs);
+            let sc_guard = ClearScratchGuard(&mut self.scratch);
+            reserve_scratch(hdr_guard.0, n)?;
+            reserve_scratch(&mut sc_guard.0.ptrs, n)?;
+            reserve_scratch(&mut sc_guard.0.lens, n)?;
             for (hdr, rep) in headers.iter().zip(repairs.iter()) {
                 let bytes = rep.as_ref();
                 let len = bytes.len();
                 if len != wire || len == 0 {
                     return Err(ServalError::InvalidSize);
                 }
-                raw_hdrs.push(hdr.to_raw());
-                ptrs.push(bytes.as_ptr());
-                lens.push(len);
+                hdr_guard.0.push(hdr.to_raw());
+                sc_guard.0.ptrs.push(bytes.as_ptr().cast_mut());
+                sc_guard.0.lens.push(len);
             }
             // SAFETY: Every `(ptrs[i], lens[i])` comes from a single validated `as_ref()` view
-            // with `len == wire`, and `repairs` stays immutably borrowed through return.
+            // with `len == wire` (only read; `*mut`/`*const` share layout), and `repairs` stays
+            // immutably borrowed through return.
             let st = unsafe {
                 sys::serval_stream_decoder_add_repair_batch(
                     self.raw.as_ptr(),
-                    raw_hdrs.as_ptr(),
-                    ptrs.as_ptr(),
-                    lens.as_ptr(),
+                    hdr_guard.0.as_ptr(),
+                    sc_guard.0.ptrs.as_ptr().cast::<*const u8>(),
+                    sc_guard.0.lens.as_ptr(),
                     count,
                 )
             };
@@ -1156,16 +1813,15 @@ impl StreamDecoder {
             };
             ServalError::from_status(st)
         } else {
-            let mut raw_hdrs =
-                try_vec_with_capacity::<sys::serval_stream_repair_header_t>(headers.len())?;
-            for hdr in headers {
-                raw_hdrs.push(hdr.to_raw());
-            }
-            // SAFETY: `raw_hdrs` and `repairs_flat` are valid and immutable with checked bounds.
+            let hdr_guard = ClearVecGuard(&mut self.hdrs);
+            reserve_scratch(hdr_guard.0, headers.len())?;
+            hdr_guard.0.extend(headers.iter().map(|h| h.to_raw()));
+            // SAFETY: The reusable header staging and `repairs_flat` are valid and immutable with
+            // checked bounds for the call.
             let st = unsafe {
                 sys::serval_stream_decoder_add_repair_batch_contiguous(
                     self.raw.as_ptr(),
-                    raw_hdrs.as_ptr(),
+                    hdr_guard.0.as_ptr(),
                     repairs_flat.as_ptr(),
                     flat_len,
                     row_stride,
@@ -1256,10 +1912,35 @@ impl StreamDecoder {
             return Ok(None);
         }
         let s = self.packet_bytes();
-        let mut buf = try_vec_zeroed(s)?;
-        match self.pop_recovered_into(&mut buf)? {
-            Some(seq) => Ok(Some(RecoveredPacket { seq, data: buf })),
-            None => Ok(None),
+        if s == 0 {
+            return Err(ServalError::InternalError);
+        }
+        let mut buf = try_vec_uninit(s)?;
+        let out_ptr = buf.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        let mut seq: u64 = 0;
+        let mut written: usize = 0;
+        // SAFETY: `out_ptr` addresses `s` bytes of owned spare capacity that no Rust reference
+        // aliases; `seq` / `written` are stack locals.
+        let st = unsafe {
+            sys::serval_stream_decoder_pop_recovered(
+                self.raw.as_ptr(),
+                &mut seq,
+                out_ptr,
+                s,
+                &mut written,
+            )
+        };
+        match st {
+            sys::SERVAL_STATUS_OK => {
+                if written != s {
+                    return Err(ServalError::InternalError);
+                }
+                // SAFETY: Native success wrote exactly `written == s <= capacity` bytes.
+                unsafe { buf.set_len(written) };
+                Ok(Some(RecoveredPacket { seq, data: buf }))
+            }
+            sys::SERVAL_STATUS_NEED_MORE_PACKETS => Ok(None),
+            other => Err(ServalError::from_status(other).unwrap_err()),
         }
     }
 

@@ -6,10 +6,10 @@ This directory contains four OSS-Fuzz-ready `libFuzzer` targets covering Serval'
 
 | Target | Source | Coverage |
 | --- | --- | --- |
-| `fuzz_headers` | [fuzz_headers.cpp](fuzz_headers.cpp) | Mode 1 (`FountainPacketHeader` legacy 16 B, `M1-Var`, `M1-S4`/`M1-B6`/`M1-B8`) and Mode 2 (`RepairHeader` legacy 32 B, `M2-Var`, `StreamCompactFrame`, `M2-R` relative) wire parsers and canonical round-trip bijections |
-| `fuzz_fountain` | [fuzz_fountain.cpp](fuzz_fountain.cpp) | Mode 1 `FountainEncoder` + `FountainDecoder` end-to-end across `K in [1, 512]`, `S in [1, 1024]`, all 3 `FountainCachePolicy` modes (`Full`, `NoDfs`, `Minimal`), streaming vs bulk encode, all repair emit APIs up to `UINT32_MAX`, `M1-Var` framing, loss/late-join/straddling decode, cross-policy bit equality, and adversarial inputs |
-| `fuzz_stream` | [fuzz_stream.cpp](fuzz_stream.cpp) | Mode 2 `StreamEncoder` + `StreamDecoder` across `W in [16, 512]`, `S in [1, 512]`, `GF16`/`GF32`, `seq_base` up to `kStreamMaxSequence`, drops/reordering/duplicates, `M2-Var` and `M2-R` framing, re-entrancy guards, and corrupted repair headers/payloads |
-| `fuzz_c_api` | [fuzz_c_api.cpp](fuzz_c_api.cpp) | C99 ABI (`serval/serval_c.h`) across Mode 1, Mode 2, header serdes, pure helpers, C ABI vs C++20 wire identity, and adversarial null/short/overlap/invalid-enum inputs |
+| `fuzz_headers` | [fuzz_headers.cpp](fuzz_headers.cpp) | Mode 1 (`FountainPacketHeader` legacy 16 B, `M1-Var`, `M1-S4`/`M1-B6`/`M1-B8`) and Mode 2 (`RepairHeader` legacy 32 B, `M2-Var`, `StreamCompactFrame`, `M2-R` relative, `StreamShortFrame`, `StreamRelativeFrame`) wire parsers and canonical round-trip bijections |
+| `fuzz_fountain` | [fuzz_fountain.cpp](fuzz_fountain.cpp) | Mode 1 `FountainEncoder` + `FountainDecoder` end-to-end across `K in [1, 4097]` (plus sampled `K in {16385, 32769, 65537}` 2D Cantor `q=11..16`), `S in [1, 8193]` slabs, all 3 `FountainCachePolicy` modes, `F3-Alt` `incremental_epoch_rebase`, `F2-A` `FountainRandomRepairIndex` (`Balanced`/`Fast`/`Compact`), `F1-A1`/`F1-A2` ragged dyadic & Radix-4 supernodes, `7.4a` `verify_extra_packet`, `7.5a` `FountainDecodePlan`, `BUG-01`/`BUG-07`, `#3.1` disjoint workspace sizing, survivor overlap modes, real-thread concurrent `const` emission/verify/decode, and Scalar-vs-host ISA differential parity |
+| `fuzz_stream` | [fuzz_stream.cpp](fuzz_stream.cpp) | Mode 2 `StreamEncoder` + `StreamDecoder` across `W in [16, 4096]`, `S in [1, 32768]`, `GF16`/`GF32`, `verify_wire_consistency` (`false` & `true`), `4B.4` global rolling `Q_gamma` (`W >= 1024`, out-of-order `slot_q == 15`, live toggle, `EvictionTx` rollback), `4B.1` 3-route Stage 3b (adaptive `V_b`, shared-coset `F'_u(y)`, `s_4`-Tree, GF16 `V_8 x V_7`) & `4B.2` `s_4`-FWHT (`E >= 1024`), `#3.3` tiny zero-cache, `Item 3` IFFT4 leaves & `ComponentTx`/`EvictionTx` scratch-exhaustion rollback, `C2`/`C5`/`BUG-04/05/06/12/17`, `E=256/512` Hankel & wide Schur, and Scalar-vs-host ISA differential parity |
+| `fuzz_c_api` | [fuzz_c_api.cpp](fuzz_c_api.cpp) | All 200 exported C99 ABI (`serval/serval_c.h`) symbols across Mode 1 (`F3-Alt` `_ex`, `F2-A` `FountainRandomRepairIndex`, `7.4a` `verify_extra_packet`, `7.5a` `FountainDecodePlan`, `NoDfs 1C+`, `#3.1` disjoint scratch, `7A-P2-02` overlap preflight), Mode 2 (`verify_wire_consistency`, `#3.3` tiny zero-cache, `W=1024`), header serdes, C ABI vs C++20 wire identity, concurrent lock-free reads, and adversarial inputs |
 
 All targets are wired through [cmake/fuzz.cmake](../cmake/fuzz.cmake) using dedicated fuzz-instrumented static libraries (`serval_fuzz_core` and `serval_fuzz_c`) that preserve strict per-TU x86-64/ARM64 ISA isolation without altering the normal production `cheetah_rateless` or `serval_c` libraries.
 
@@ -33,7 +33,7 @@ cmake --build build-fuzz -j
 
 By default, every fuzz target and its instrumented library objects compile with `-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -O2` and link with `-fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all`.
 
-Run the quick smoke suite (1,000 iterations per target by default, configurable via `-DSERVAL_FUZZ_SMOKE_RUNS=N`):
+Run the quick smoke suite (1,000 iterations per target by default, configurable via `-DSERVAL_FUZZ_SMOKE_RUNS=N`; CTest smoke entries are registered when `BUILD_TESTING=ON` — CTest's default — and a standalone `libFuzzer` driver is detected):
 
 ```bash
 # Via CTest

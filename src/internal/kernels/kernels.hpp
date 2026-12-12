@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "cheetah_rateless/dispatch.hpp"
 #include "cheetah_rateless/types.hpp"
@@ -189,13 +190,142 @@ struct ConstPlaneRows {
     return pr.rows[0][row] + static_cast<size_t>(plane) * pr.plane_stride;
 }
 
+// Sentinel disabling Cand 1d shortened-K evaluation (evaluate all 2^log_n rows).
+inline constexpr uint32_t kEvalNoShortening = 0xFFFFFFFFu;
+// Maximum subcoset dimension supported by zero-scratch eval_subcoset_small_gf* (m <= 16 rows).
+inline constexpr uint32_t kEvalSmallSubcosetMaxLog = 4u;
+
 // ============================================================================
-// Pure-POD Compute Kernel Table (Scalar, AVX2 vpshufb, AVX2+GFNI)
+// Exact scalar reference kernels (defined in kernels_scalar.cpp). Every ISA
+// KernelTable MUST explicitly initialize all 51 slots (no silent defaults);
+// tables that intentionally delegate a slot to scalar reference it explicitly
+// as `&detail::scalar_*` so omissions fail at compile time.
 // ============================================================================
+namespace detail {
+
+// out[i] = in[i]^{-1} in GF(2^16) (inv(0) = 0). `out == in` (exact alias) or disjoint.
+void scalar_batch_inv_gf16(const uint16_t* in, uint16_t* out, size_t n) noexcept;
+// out[i] = in[i]^{-1} in GF(2^32) (inv(0) = 0). `out == in` (exact alias) or disjoint.
+void scalar_batch_inv_gf32(const uint32_t* in, uint32_t* out, size_t n) noexcept;
+// In-place 1D LCH-FFT / IFFT over 2^log_n interleaved GF(2^16) elements (log_n <= 16).
+void scalar_lch_fft_1d_gf16(uint16_t* data, uint32_t log_n, uint16_t shift) noexcept;
+void scalar_lch_ifft_1d_gf16(uint16_t* data, uint32_t log_n, uint16_t shift) noexcept;
+
+// Zero-scratch strided single-point & <= 16-row subcoset evaluators (Track W-1, Section 10).
+void scalar_eval_point_gf8(uint8_t* dst,
+                           const uint8_t* src,
+                           size_t src_stride,
+                           uint32_t log_n,
+                           uint8_t eval_point,
+                           uint32_t shortened_log_q,
+                           size_t byte_begin,
+                           size_t byte_end) noexcept;
+void scalar_eval_point_gf16(uint8_t* d0,
+                            uint8_t* d1,
+                            ConstPlaneSlab src,
+                            uint32_t log_n,
+                            uint16_t eval_point,
+                            uint32_t shortened_log_q,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept;
+void scalar_eval_point_gf32(uint8_t* const dst[4],
+                            ConstPlaneSlab src,
+                            uint32_t log_n,
+                            uint32_t eval_point,
+                            uint32_t shortened_log_q,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept;
+
+void scalar_eval_subcoset_small_gf8(uint8_t* dst,
+                                    size_t dst_stride,
+                                    const uint8_t* src,
+                                    size_t src_stride,
+                                    uint32_t log_n,
+                                    uint32_t sub_log_n,
+                                    uint32_t sub_offset,
+                                    uint8_t shift,
+                                    uint32_t shortened_log_q,
+                                    size_t byte_begin,
+                                    size_t byte_end) noexcept;
+void scalar_eval_subcoset_small_gf16(PlaneSlab dst,
+                                     ConstPlaneSlab src,
+                                     uint32_t log_n,
+                                     uint32_t sub_log_n,
+                                     uint32_t sub_offset,
+                                     uint16_t shift,
+                                     uint32_t shortened_log_q,
+                                     size_t byte_begin,
+                                     size_t byte_end) noexcept;
+void scalar_eval_subcoset_small_gf32(PlaneSlab dst,
+                                     ConstPlaneSlab src,
+                                     uint32_t log_n,
+                                     uint32_t sub_log_n,
+                                     uint32_t sub_offset,
+                                     uint32_t shift,
+                                     uint32_t shortened_log_q,
+                                     size_t byte_begin,
+                                     size_t byte_end) noexcept;
+
+// Sparse-regime 1D & row-wise GF(2^32) primitives (Track W-2, Section 11).
+void scalar_mul_vec_gf32(uint32_t* dst,
+                         const uint32_t* a,
+                         const uint32_t* b,
+                         size_t n) noexcept;
+void scalar_scale_rows_gf32(PlaneSlab dst,
+                            ConstPlaneSlab src,
+                            uint32_t num_rows,
+                            const uint32_t* coeffs,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept;
+void scalar_mul_add_rows_gf32(PlaneSlab dst,
+                              ConstPlaneSlab src,
+                              uint32_t num_rows,
+                              const uint32_t* coeffs,
+                              size_t byte_begin,
+                              size_t byte_end) noexcept;
+void scalar_mac4_rows_gf32(PlaneSlab dst,
+                           ConstPlaneSlab s0,
+                           ConstPlaneSlab s1,
+                           ConstPlaneSlab s2,
+                           ConstPlaneSlab s3,
+                           uint32_t num_rows,
+                           const uint32_t* c0,
+                           const uint32_t* c1,
+                           const uint32_t* c2,
+                           const uint32_t* c3,
+                           size_t byte_begin,
+                           size_t byte_end) noexcept;
+void scalar_mac4_dual_rows_gf32(PlaneSlab dst,
+                                ConstPlaneSlab s0,
+                                ConstPlaneSlab s1,
+                                ConstPlaneSlab s2,
+                                ConstPlaneSlab s3,
+                                uint32_t num_rows,
+                                const uint32_t* cL0,
+                                const uint32_t* cL1,
+                                const uint32_t* cL2,
+                                const uint32_t* cL3,
+                                const uint32_t* cR0,
+                                const uint32_t* cR1,
+                                const uint32_t* cR2,
+                                const uint32_t* cR3,
+                                size_t w,
+                                size_t r_off) noexcept;
+
+}  // namespace detail
+
+// ============================================================================
+// Pure-POD Compute Kernel Table (Scalar, NEON, SSSE3, AVX128, AVX2/GFNI, AVX512/GFNI)
+// ============================================================================
+// ABI/layout invariant: 2 metadata fields + 51 function-pointer slots (53 fields
+// total, standard-layout trivially copyable POD). All 51 function-pointer slots
+// deliberately omit default member initializers so any backend omitting a slot
+// fails compilation (-Werror=missing-field-initializers) and fails the 51-slot
+// compile-time manifest checks below.
 
 struct KernelTable {
-    IsaLevel isa = IsaLevel::Scalar;
-    const char* name = "Scalar";
+    IsaLevel isa;
+    const char* name;
 
     // ------------------------------------------------------------------------
     // 1. Contiguous Vector Primitives (32B-chunk SIMD fastpath + scalar tail)
@@ -265,9 +395,11 @@ struct KernelTable {
     // ------------------------------------------------------------------------
     // 3. L2-Tiled Dense / Cauchy Matrix-Matrix Multiply over [byte_begin, byte_end)
     //    Computes out[r] = (accumulate ? out[r] : 0) ^ sum_{c=0..num_src-1} M[r*num_src + c] * in[c]
-    //    Disjointness precondition: destination byte ranges `[byte_begin, byte_end)`
-    //    across all `num_dst` output rows (and planes) MUST be mutually disjoint
-    //    and disjoint from all `num_src` source byte ranges.
+    //    Disjointness precondition: written destination byte ranges `[byte_begin, byte_end)`
+    //    across all `num_dst` output rows (and active planes) MUST be mutually disjoint,
+    //    disjoint from all `num_src` source byte ranges, disjoint from
+    //    `mat_row_major[0 .. num_dst * num_src)`, and disjoint from the `dsts` / `srcs`
+    //    row-pointer table(s).
     // ------------------------------------------------------------------------
     void (*matmul_gf8)(uint8_t* const* dsts,
                        uint32_t num_dst,
@@ -420,8 +552,10 @@ struct KernelTable {
     //     ascending target indices `sorted_targets[0 .. num_targets - 1]` (< 2^log_n),
     //     writing result k into `out_targets[k]` on [byte_begin, byte_end).
     //     `work` is scratch of 2^log_n rows (may alias `src` for in-place execution
-    //     when all active plane pointers and `row_stride` match). `out_targets` rows
-    //     must be disjoint from `work` and `src`; `out_targets` row pointers and
+    //     when all active plane pointers and `row_stride` match). Written
+    //     `out_targets` byte ranges on `[byte_begin, byte_end)` MUST be mutually
+    //     disjoint across all `k in [0, num_targets)` and across all active planes,
+    //     and disjoint from `work` and `src`; `out_targets` row pointers and
     //     strided plane bases may be arbitrarily byte-aligned (all backends use
     //     unaligned stores/copies, e.g. direct-to-wire odd-S packets).
     //     `sorted_targets[0 .. num_targets - 1]` and the `out_targets` pointer
@@ -500,9 +634,330 @@ struct KernelTable {
                               uint32_t len,
                               size_t byte_begin,
                               size_t byte_end) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 9. Element-wise 1D Field Kernels (interleaved little-endian elements)
+    //    - batch_inv_gf{16,32}: out[i] = in[i]^{-1}, inv(0) = 0, any n (n == 0 never
+    //      dereferences). `out == in` (exact alias) or disjoint; partial overlap is UB.
+    //      GF(2^16) lane = a0 | a1 << 8 (gf16_pack); GF(2^32) lane = gf32_pack4(b0..b3).
+    //    - lch_{fft,ifft}_1d_gf16: in-place transform of data[0 .. 2^log_n) for
+    //      log_n in [0, 16] (log_n == 0, log_n > 16 or data == nullptr: no-op), any shift.
+    //      Bit-identical to fft_gf16 / ifft_gf16 on the 2-plane slab
+    //      {p0[i] = lo(data[i]), p1[i] = hi(data[i])} with 1-byte rows.
+    //    Every ISA table must bind these slots explicitly (native SIMD on GFNI
+    //    backends; explicit `&detail::scalar_*` on backends without 1D SIMD).
+    // ------------------------------------------------------------------------
+    void (*batch_inv_gf16)(const uint16_t* in, uint16_t* out, size_t n) noexcept;
+    void (*batch_inv_gf32)(const uint32_t* in, uint32_t* out, size_t n) noexcept;
+    void (*lch_fft_1d_gf16)(uint16_t* data, uint32_t log_n, uint16_t shift) noexcept;
+    void (*lch_ifft_1d_gf16)(uint16_t* data, uint32_t log_n, uint16_t shift) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 10. Zero-Scratch Strided Single-Point & <= 16-Row Subcoset Evaluators
+    //     (Track W-1: Cand 1b + Cand 1d + Cand P5, stateless & thread-safe)
+    //
+    //     10a. eval_point_gf{8,16,32}:
+    //       Evaluates novel-basis polynomial `src[0 .. 2^log_n - 1]` at the packed
+    //       field element `eval_point` over [byte_begin, byte_end), reading
+    //       `src.p[q] + size_t(row)*src.row_stride + [byte_begin, byte_end)` and
+    //       overwriting `dst[q] + [byte_begin, byte_end)`.
+    //       - Guards (evaluated before any shift/pointer arithmetic):
+    //         `byte_begin >= byte_end || log_n > max_dim (8/16/24)` or any active
+    //         pointer null -> immediate no-op without dereference.
+    //       - Endpoints: `log_n == 0` copies row 0; `log_n == 1` computes
+    //         `src[0] ^ eval_point * src[1]` (both ignore `shortened_log_q`).
+    //       - Full mode (`log_n >= 2` and `shortened_log_q >= log_n - 1`, including
+    //         `kEvalNoShortening`): evaluates all 2^log_n rows via radix-4 leaves +
+    //         bounded stack-only L1d carry buffer (zero heap/workspace; <= 22-24 slots,
+    //         <= 6 KiB at 4 planes x 64 B strips, plus small per-strip scratch & twiddles).
+    //       - Shortened Cand 1d mode (`log_n >= 2` and `shortened_log_q <= log_n - 2`):
+    //         With `p = log_n - 1`, `q = shortened_log_q` (0 <= q <= p - 1),
+    //         `h = 1u << p`, `Q = 1u << q <= T/4`: computes
+    //           (1 ^ w_p) * E_p(C[0..h)) ^ gamma * E_q(C[h-Q..h) ^ C[2h-Q..2h)),
+    //           gamma = w_p * prod_{s=q}^{p-1}(1 ^ s_basis[s][p] ^ w_s),
+    //         reading strictly `h + Q` distinct rows (`src[h..2h-Q-1]` are NEVER
+    //         accessed). Equivalence precondition: bit-identical to full evaluation
+    //         for EVERY `eval_point` ONLY when `src` is an un-rebased `shift == 0`
+    //         `ifft_pruned(..., log_n, 0, K)` polynomial with `K <= h + Q` (row-split
+    //         chunks and rebased `epoch_dual_` slabs MUST pass `kEvalNoShortening`).
+    //       - Aliasing & alignment: active `dst` ranges on `[byte_begin, byte_end)`
+    //         must be mutually disjoint, disjoint from read `src` ranges, and (for
+    //         `eval_point_gf32`) disjoint from the `dst[0..3]` pointer table itself.
+    //         Arbitrary byte alignment supported; zero writes outside `[byte_begin, byte_end)`.
+    //
+    //     10b. eval_subcoset_small_gf{8,16,32}:
+    //       Evaluates `src[0 .. 2^log_n - 1]` on the aligned subcoset
+    //       `[sub_offset .. sub_offset + m)` (`m = 1u << sub_log_n <= 16`) with
+    //       evaluation coset shift `shift` (so output `t` is at `z ^ omega(t)`,
+    //       `z = shift ^ omega(sub_offset)`), overwriting ONLY `dst[0 .. m - 1]` on
+    //       `[byte_begin, byte_end)` (zero heap/workspace; stack-only scratch whose
+    //       bound is backend-dependent: <= 4 KiB direct strip accumulator [m * P * 64 B]
+    //       on strip-accumulating backends, or up to <= 12 KiB carry stack [23 live x
+    //       512 B = 11,776 B at GF32 log_n=24, sub_log_n=1, R=2] plus twiddle/temp
+    //       frame storage on carry-folding wide-vector backends).
+    //       - Guards (before any shift/pointer arithmetic): `byte_begin >= byte_end`,
+    //         `log_n > max_dim`, `sub_log_n > kEvalSmallSubcosetMaxLog (4)`,
+    //         `sub_log_n > log_n`, active pointer null, `sub_offset >= (1u << log_n)`,
+    //         or `(sub_offset & (m - 1u)) != 0u` -> immediate no-op without deref.
+    //       - `sub_log_n == 0` delegates directly to `eval_point_gf*` at `z` while
+    //         forwarding `shortened_log_q` (skipping the final FFT).
+    //       - Gated 1d + P5: shortened `h + Q` contraction engages IFF
+    //         `log_n >= 2 && shortened_log_q <= log_n - 2 && sub_log_n <= shortened_log_q`
+    //         (same un-rebased `shift == 0` `ifft_pruned` `src` precondition; `shift`
+    //         here is the arbitrary evaluation coset shift). When `sub_log_n > shortened_log_q`,
+    //         automatically falls back to full 2^log_n contraction (requiring all 2^log_n
+    //         rows of `src` to be valid).
+    //       - Aliasing & alignment: `dst` needs ONLY `m` rows; `dst[0..m-1]` ranges on
+    //         `[byte_begin, byte_end)` must be mutually disjoint and disjoint from read
+    //         `src` ranges (`dst == src` NOT allowed). Arbitrary byte alignment supported
+    //         (e.g., unaligned `epoch_dual_[q] + L` with `dst.row_stride != src.row_stride`).
+    // ------------------------------------------------------------------------
+    void (*eval_point_gf8)(uint8_t* dst,
+                           const uint8_t* src,
+                           size_t src_stride,
+                           uint32_t log_n,
+                           uint8_t eval_point,
+                           uint32_t shortened_log_q,
+                           size_t byte_begin,
+                           size_t byte_end) noexcept;
+
+    void (*eval_point_gf16)(uint8_t* d0,
+                            uint8_t* d1,
+                            ConstPlaneSlab src,
+                            uint32_t log_n,
+                            uint16_t eval_point,
+                            uint32_t shortened_log_q,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept;
+
+    void (*eval_point_gf32)(uint8_t* const dst[4],
+                            ConstPlaneSlab src,
+                            uint32_t log_n,
+                            uint32_t eval_point,
+                            uint32_t shortened_log_q,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept;
+
+    void (*eval_subcoset_small_gf8)(uint8_t* dst,
+                                    size_t dst_stride,
+                                    const uint8_t* src,
+                                    size_t src_stride,
+                                    uint32_t log_n,
+                                    uint32_t sub_log_n,
+                                    uint32_t sub_offset,
+                                    uint8_t shift,
+                                    uint32_t shortened_log_q,
+                                    size_t byte_begin,
+                                    size_t byte_end) noexcept;
+
+    void (*eval_subcoset_small_gf16)(PlaneSlab dst,
+                                     ConstPlaneSlab src,
+                                     uint32_t log_n,
+                                     uint32_t sub_log_n,
+                                     uint32_t sub_offset,
+                                     uint16_t shift,
+                                     uint32_t shortened_log_q,
+                                     size_t byte_begin,
+                                     size_t byte_end) noexcept;
+
+    void (*eval_subcoset_small_gf32)(PlaneSlab dst,
+                                     ConstPlaneSlab src,
+                                     uint32_t log_n,
+                                     uint32_t sub_log_n,
+                                     uint32_t sub_offset,
+                                     uint32_t shift,
+                                     uint32_t shortened_log_q,
+                                     size_t byte_begin,
+                                     size_t byte_end) noexcept;
+
+    // ------------------------------------------------------------------------
+    // 11. Sparse-Regime 1D & Row-Wise GF(2^32) Primitives (Track W-2)
+    //     - mul_vec_gf32: overwrites `dst[i] = a[i] * b[i]` for i in [0, n) in
+    //       GF(2^32) (`0x11B / 0x20 / 0x2000`). `n == 0` or null ptr -> no-op.
+    //       Naturally aligned `uint32_t*`. Exact alias (`dst==a`, `dst==b`, `a==b`,
+    //       or all equal) or disjoint; partial overlap is UB.
+    //     - scale_rows_gf32: overwrites `dst[r] = coeffs[r] * src[r]` on [byte_begin, byte_end).
+    //     - mul_add_rows_gf32: XOR-accumulates `dst[r] ^= coeffs[r] * src[r]` on [byte_begin, byte_end).
+    //       Both honor each slab's independent `row_stride`, permit exact `dst == src`
+    //       (identical `p[0..3]` & `row_stride`) or disjoint, require `coeffs` disjoint
+    //       from written `dst`, and no-op on `num_rows == 0 || byte_begin >= byte_end`
+    //       or null active pointers.
+    //     - mac4_rows_gf32: overwrites `dst[r] = c0[r]*s0[r] ^ c1[r]*s1[r] ^ c2[r]*s2[r] ^ c3[r]*s3[r]`
+    //       on [byte_begin, byte_end). Exact `s0 == dst` (identical `p[0..3]` & `row_stride`)
+    //       is permitted (partial overlap with `s0` is UB); `s1..s3` and `c0..c3` MUST be
+    //       disjoint from written `dst` bytes. All backends finish reading every contributing
+    //       (nonzero-coefficient) source lane before storing that destination lane.
+    //     - mac4_dual_rows_gf32: dual-packed overwrite of two non-overlapping `w`-byte
+    //       slices per row:
+    //         `dst[r, 0..w)            = XOR_k cLk[r] * s_k[r, 0..w)`
+    //         `dst[r, r_off..r_off+w)  = XOR_k cRk[r] * s_k[r, r_off..r_off+w)`
+    //       leaving interior gap `[w, r_off)` and tail `[r_off + w, stride)` strictly untouched.
+    //       Entry guard: `num_rows == 0 || w == 0 || w > r_off || r_off > SIZE_MAX - w`
+    //       or any active pointer null -> immediate safe no-op. Byte range `[0, r_off + w)`
+    //       must be valid in every active plane even when `num_rows == 1`, and
+    //       `row_stride >= r_off + w` is required whenever `num_rows > 1`. Exact `s0 == dst`
+    //       is permitted; `s1..s3` and `cL/cR` MUST be disjoint from written `dst` slices.
+    // ------------------------------------------------------------------------
+    void (*mul_vec_gf32)(uint32_t* dst,
+                         const uint32_t* a,
+                         const uint32_t* b,
+                         size_t n) noexcept;
+
+    void (*scale_rows_gf32)(PlaneSlab dst,
+                            ConstPlaneSlab src,
+                            uint32_t num_rows,
+                            const uint32_t* coeffs,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept;
+
+    void (*mul_add_rows_gf32)(PlaneSlab dst,
+                              ConstPlaneSlab src,
+                              uint32_t num_rows,
+                              const uint32_t* coeffs,
+                              size_t byte_begin,
+                              size_t byte_end) noexcept;
+
+    void (*mac4_rows_gf32)(PlaneSlab dst,
+                           ConstPlaneSlab s0,
+                           ConstPlaneSlab s1,
+                           ConstPlaneSlab s2,
+                           ConstPlaneSlab s3,
+                           uint32_t num_rows,
+                           const uint32_t* c0,
+                           const uint32_t* c1,
+                           const uint32_t* c2,
+                           const uint32_t* c3,
+                           size_t byte_begin,
+                           size_t byte_end) noexcept;
+
+    void (*mac4_dual_rows_gf32)(PlaneSlab dst,
+                                ConstPlaneSlab s0,
+                                ConstPlaneSlab s1,
+                                ConstPlaneSlab s2,
+                                ConstPlaneSlab s3,
+                                uint32_t num_rows,
+                                const uint32_t* cL0,
+                                const uint32_t* cL1,
+                                const uint32_t* cL2,
+                                const uint32_t* cL3,
+                                const uint32_t* cR0,
+                                const uint32_t* cR1,
+                                const uint32_t* cR2,
+                                const uint32_t* cR3,
+                                size_t w,
+                                size_t r_off) noexcept;
 };
 
+// ============================================================================
+// Compile-Time 51-Slot KernelTable Manifest & Completeness Verification
+// ============================================================================
+// Single canonical manifest of every function-pointer slot in KernelTable in
+// exact declaration order. Together with the absence of default member
+// initializers on KernelTable, this guarantees:
+//   1. Adding a 52nd slot to KernelTable without updating kKernelTableSlotCount
+//      and SERVAL_KERNEL_TABLE_FOR_EACH_SLOT immediately fails compilation in
+//      every TU (via C++20 structured-binding arity + member-address check).
+//   2. Any backend KernelTable initializer that omits a slot fails compilation
+//      (-Werror=missing-field-initializers) and fails kernel_table_slots_complete().
+inline constexpr size_t kKernelTableSlotCount = 51u;
+
+#define SERVAL_KERNEL_TABLE_FOR_EACH_CORE_SLOT(X) \
+    X(xor_buf)                                    \
+    X(apply_affine_gf8)                           \
+    X(scale_gf8)                                  \
+    X(mul_add_gf8)                                \
+    X(scale_gf16)                                 \
+    X(mul_add_gf16)                               \
+    X(scale_gf32)                                 \
+    X(mul_add_gf32)                               \
+    X(bfly_r2_fwd_gf8)                            \
+    X(bfly_r2_inv_gf8)                            \
+    X(bfly_r2_fwd_gf16)                           \
+    X(bfly_r2_inv_gf16)                           \
+    X(bfly_r2_fwd_gf32)                           \
+    X(bfly_r2_inv_gf32)                           \
+    X(matmul_gf8)                                 \
+    X(matmul_gf16)                                \
+    X(matmul_gf32)                                \
+    X(fft_gf8)                                    \
+    X(ifft_gf8)                                   \
+    X(fft_gf16)                                   \
+    X(ifft_gf16)                                  \
+    X(fft_gf32)                                   \
+    X(ifft_gf32)                                  \
+    X(ifft_pruned_gf8)                            \
+    X(ifft_pruned_gf16)                           \
+    X(ifft_pruned_gf32)                           \
+    X(fft_subcoset_gf8)                           \
+    X(fft_subcoset_gf16)                          \
+    X(fft_subcoset_gf32)                          \
+    X(fft_targets_gf8)                            \
+    X(fft_targets_gf16)                           \
+    X(fft_targets_gf32)                           \
+    X(ifft_online_step_gf8)                       \
+    X(ifft_online_step_gf16)                      \
+    X(ifft_online_step_gf32)                      \
+    X(deriv_novel_plane)
+
+#define SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(X) \
+    X(batch_inv_gf16)                            \
+    X(batch_inv_gf32)                            \
+    X(lch_fft_1d_gf16)                           \
+    X(lch_ifft_1d_gf16)                          \
+    X(eval_point_gf8)                            \
+    X(eval_point_gf16)                           \
+    X(eval_point_gf32)                           \
+    X(eval_subcoset_small_gf8)                   \
+    X(eval_subcoset_small_gf16)                  \
+    X(eval_subcoset_small_gf32)                  \
+    X(mul_vec_gf32)                              \
+    X(scale_rows_gf32)                           \
+    X(mul_add_rows_gf32)                         \
+    X(mac4_rows_gf32)                            \
+    X(mac4_dual_rows_gf32)
+
+#define SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(X) \
+    SERVAL_KERNEL_TABLE_FOR_EACH_CORE_SLOT(X) \
+    SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(X)
+
 namespace detail {
+
+#define SERVAL_DETAIL_KT_BIND(slot) , bind_##slot
+#define SERVAL_DETAIL_KT_ADDR_EQ(slot) && (&bind_##slot == &kt.slot)
+#define SERVAL_DETAIL_KT_COUNT(slot) + size_t{1u}
+#define SERVAL_DETAIL_KT_CORE_NONNULL(slot) && (kt.slot != nullptr)
+// Short-circuit `== &detail::scalar_<slot>` before `!= nullptr` so GCC 13 under
+// `-fsanitize=undefined` (which rejects `extern_fn != nullptr` in constant evaluation)
+// accepts explicit scalar bindings while still rejecting nullptr or omitted slots.
+#define SERVAL_DETAIL_KT_EXT_NONNULL(slot) \
+    && ((kt.slot == &detail::scalar_##slot) || (kt.slot != nullptr))
+
+consteval bool verify_kernel_table_manifest() noexcept {
+    constexpr KernelTable kt{};
+    const auto& [bind_isa, bind_name SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_DETAIL_KT_BIND)] = kt;
+    const bool metadata_ok = (&bind_isa == &kt.isa) && (&bind_name == &kt.name);
+    const bool order_ok = true SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_DETAIL_KT_ADDR_EQ);
+    const size_t slot_count = size_t{0u} SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_DETAIL_KT_COUNT);
+    return metadata_ok && order_ok && (slot_count == kKernelTableSlotCount);
+}
+
+consteval bool kernel_table_slots_complete(const KernelTable& kt) noexcept {
+    return (kt.name != nullptr) SERVAL_KERNEL_TABLE_FOR_EACH_CORE_SLOT(SERVAL_DETAIL_KT_CORE_NONNULL)
+        SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_KT_EXT_NONNULL);
+}
+
+#undef SERVAL_DETAIL_KT_BIND
+#undef SERVAL_DETAIL_KT_ADDR_EQ
+#undef SERVAL_DETAIL_KT_COUNT
+#undef SERVAL_DETAIL_KT_CORE_NONNULL
+#undef SERVAL_DETAIL_KT_EXT_NONNULL
+
+static_assert(std::is_standard_layout_v<KernelTable>,
+              "KernelTable must remain a standard-layout POD struct");
+static_assert(std::is_trivially_copyable_v<KernelTable>,
+              "KernelTable must remain trivially copyable");
+static_assert(verify_kernel_table_manifest(),
+              "KernelTable fields must match SERVAL_KERNEL_TABLE_FOR_EACH_SLOT (51 slots)");
 
 [[nodiscard]] const KernelTable& get_kernels_scalar() noexcept;
 [[nodiscard]] const KernelTable& get_kernels_neon() noexcept;
@@ -566,6 +1021,9 @@ using serval::deriv_novel_gf32;
 using serval::deriv_novel_gf8;
 using serval::get_kernels;
 using serval::get_kernels_for_isa;
+using serval::kEvalNoShortening;
+using serval::kEvalSmallSubcosetMaxLog;
+using serval::kKernelTableSlotCount;
 using serval::make_const_plane_rows2;
 using serval::make_const_plane_rows4;
 using serval::make_const_plane_rows_strided;

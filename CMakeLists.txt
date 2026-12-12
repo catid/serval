@@ -85,6 +85,11 @@ if(MSVC)
     if(CHEETAH_RATELESS_WARNINGS_AS_ERRORS)
         list(APPEND CHEETAH_RATELESS_COMMON_FLAGS /WX)
     endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # clang-cl: per-TU /clang:-march=... overrides any inherited /arch: switch cleanly;
+        # keep the unused-argument diagnostic non-fatal under /WX (P1-B3).
+        list(APPEND CHEETAH_RATELESS_COMMON_FLAGS -Wno-error=unused-command-line-argument)
+    endif()
     list(APPEND CHEETAH_RATELESS_COMMON_FLAGS $<$<NOT:$<CONFIG:Debug>>:/O2>)
 else()
     set(CHEETAH_RATELESS_COMMON_FLAGS
@@ -114,8 +119,8 @@ set(CHEETAH_RATELESS_AVX512_GFNI_FLAGS "")
 set(CHEETAH_RATELESS_ISA_DEFINES "")
 
 # Strict baseline x86-64 (SSE2 only) GCC/Clang flags: zero AVX/AVX2/AVX-512/GFNI/SSSE3/PCLMUL/
-# BMI/POPCNT/MOVBE/AES/VAES/SHA/ADX/RDRND/RDSEED. Shared by single-arch and macOS universal builds.
-set(_cr_x86_baseline_flags
+# BMI/POPCNT/MOVBE/AES/VAES/SHA/ADX/RDRND/RDSEED. Shared by single-arch, macOS universal, and C targets.
+set(_cr_x86_baseline_common
     -march=x86-64
     -mtune=generic
     -mno-sse3
@@ -149,18 +154,145 @@ set(_cr_x86_baseline_flags
     -mno-f16c
     -mno-cx16
 )
-# GCC's -msse2avx (e.g. via inherited CXXFLAGS) VEX-encodes legacy SSE without defining __AVX__,
-# bypassing the source guards: cancel it explicitly (GCC-only option; Clang rejects it).
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    list(APPEND _cr_x86_baseline_flags -mno-sse2avx)
-endif()
+
+# Derive compiler-specific strict baseline flags BEFORE architecture wrapping so C and C++
+# compilers (e.g. mixed CXX=g++/CC=clang, CXX=clang++/CC=gcc, clang-cl/MSVC, _cr_x86_other,
+# and Apple universal SHELL:-Xarch_*) each get exact flags for their own compiler ID.
+function(_cr_compute_baseline_flags compiler_id out_src_var out_tgt_var)
+    set(_x86 ${_cr_x86_baseline_common})
+    if(compiler_id STREQUAL "GNU")
+        # GCC's -msse2avx (e.g. via inherited CFLAGS/CXXFLAGS) VEX-encodes legacy SSE without
+        # defining __AVX__, bypassing the source guards: cancel it explicitly (GCC-only option).
+        list(APPEND _x86 -mno-sse2avx)
+    endif()
+    set(_src "")
+    set(_tgt "")
+    if(CHEETAH_RATELESS_ARCH_X86_64)
+        if(MSVC AND NOT compiler_id MATCHES "Clang")
+            set(_src "")
+            set(_tgt "")
+        elseif(MSVC)
+            # clang-cl: forward every GNU-style option through /clang: (no /arch, no -mtune),
+            # and keep inherited /arch unused-argument diagnostics non-fatal under /WX (P1-B3).
+            list(REMOVE_ITEM _x86 "-mtune=generic")
+            foreach(_f IN LISTS _x86)
+                list(APPEND _src "/clang:${_f}")
+            endforeach()
+            list(APPEND _src -Wno-error=unused-command-line-argument)
+            set(_tgt ${_src})
+        else()
+            set(_src ${_x86})
+            set(_tgt ${_x86})
+        endif()
+    elseif(CHEETAH_RATELESS_ARCH_ARM64)
+        if(MSVC)
+            if(compiler_id MATCHES "Clang")
+                set(_src /clang:-march=armv8-a -Wno-error=unused-command-line-argument)
+            else()
+                set(_src /arch:armv8.0)
+            endif()
+        else()
+            set(_src -march=armv8-a)
+        endif()
+        set(_tgt ${_src})
+    elseif(_cr_x86_other AND NOT MSVC)
+        set(_src ${_x86})
+        list(REMOVE_ITEM _src -march=x86-64 -mtune=generic)
+        set(_tgt ${_src})
+    elseif(_cr_multi_arch AND APPLE AND NOT MSVC)
+        # macOS universal (e.g. x86_64;arm64): per-source COMPILE_OPTIONS are not de-duplicated,
+        # so plain `-Xarch_<a> <flag>` pairs are used there; target-level options ARE de-duplicated,
+        # so they use `SHELL:` groups.
+        foreach(_osx_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+            string(TOLOWER "${_osx_arch}" _osx_arch_lc)
+            if(_osx_arch_lc MATCHES "^(x86_64|x86_64h)$")
+                foreach(_f IN LISTS _x86)
+                    list(APPEND _src "-Xarch_${_osx_arch}" "${_f}")
+                    list(APPEND _tgt "SHELL:-Xarch_${_osx_arch} ${_f}")
+                endforeach()
+            elseif(_osx_arch_lc MATCHES "^(arm64|arm64e)$")
+                list(APPEND _src "-Xarch_${_osx_arch}" "-march=armv8-a")
+                list(APPEND _tgt "SHELL:-Xarch_${_osx_arch} -march=armv8-a")
+            endif()
+        endforeach()
+        if(CMAKE_GENERATOR STREQUAL "Xcode")
+            # Xcode compiles each slice separately, so every slice sees the other slices'
+            # -Xarch_<arch> pairs, which Clang reports as unused command-line arguments.
+            list(APPEND _src -Wno-unused-command-line-argument)
+            list(APPEND _tgt -Wno-unused-command-line-argument)
+        endif()
+    endif()
+    set(${out_src_var} "${_src}" PARENT_SCOPE)
+    set(${out_tgt_var} "${_tgt}" PARENT_SCOPE)
+endfunction()
+
+_cr_compute_baseline_flags("${CMAKE_CXX_COMPILER_ID}"
+    CHEETAH_RATELESS_BASELINE_FLAGS
+    CHEETAH_RATELESS_BASELINE_TARGET_FLAGS
+)
+
+# Collect active compiler flag variables (C++ and C) across standard and custom configs,
+# and tokenize Windows command-line switches cleanly (handling quotes, tabs, and backslashes).
+function(_cr_collect_flag_vars out_var)
+    set(_cfgs DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+        if(NOT "${_cfg}" STREQUAL "")
+            string(TOUPPER "${_cfg}" _cfg_uc)
+            list(APPEND _cfgs "${_cfg_uc}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _cfgs)
+    set(_vars CMAKE_CXX_FLAGS CMAKE_C_FLAGS)
+    foreach(_cfg_uc IN LISTS _cfgs)
+        list(APPEND _vars "CMAKE_CXX_FLAGS_${_cfg_uc}" "CMAKE_C_FLAGS_${_cfg_uc}")
+    endforeach()
+    set(${out_var} "${_vars}" PARENT_SCOPE)
+endfunction()
+
+function(_cr_tokenize_windows_flags raw_flags out_toks)
+    string(REPLACE "[" "_CR_LBR_" _s "${raw_flags}")
+    string(REPLACE "]" "_CR_RBR_" _s "${_s}")
+    string(REPLACE ";" "_CR_SEMI_" _s "${_s}")
+    separate_arguments(_toks WINDOWS_COMMAND "${_s}")
+    string(REPLACE "\\" "_CR_BSL_" _toks "${_toks}")
+    set(${out_toks} "${_toks}" PARENT_SCOPE)
+endfunction()
 
 if(CHEETAH_RATELESS_ARCH_X86_64)
     list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_X86_SIMD=1)
 
     if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Native MSVC x64 has no /arch:SSE2 override flag, so an inherited /arch:AVX* switch
+        # would leak elevated ISA instructions into baseline and SSSE3 TUs: reject it outright (P1-B2).
+        _cr_collect_flag_vars(_cr_msvc_flag_vars)
+        get_directory_property(_cr_dir_copts COMPILE_OPTIONS)
+        foreach(_cr_flags_var IN LISTS _cr_msvc_flag_vars)
+            if(NOT "${${_cr_flags_var}}" STREQUAL "")
+                _cr_tokenize_windows_flags("${${_cr_flags_var}}" _cr_win_toks)
+                foreach(_cr_tok IN LISTS _cr_win_toks)
+                    string(TOLOWER "${_cr_tok}" _cr_tok_lc)
+                    if(_cr_tok_lc MATCHES "^[-/]arch:(.+)$" AND NOT CMAKE_MATCH_1 STREQUAL "sse2")
+                        message(FATAL_ERROR
+                            "${_cr_flags_var} contains '${_cr_tok}', which conflicts with the strict "
+                            "SSE2 baseline of cheetah-rateless baseline/SSSE3 TUs under native MSVC x64; "
+                            "remove the global /arch: switch (per-TU ISA flags are managed automatically)")
+                    endif()
+                endforeach()
+            endif()
+        endforeach()
+        foreach(_cr_copt IN LISTS _cr_dir_copts)
+            _cr_tokenize_windows_flags("${_cr_copt}" _cr_win_toks)
+            foreach(_cr_tok IN LISTS _cr_win_toks)
+                string(TOLOWER "${_cr_tok}" _cr_tok_lc)
+                if(_cr_tok_lc MATCHES "^[-/]arch:(.+)$" AND NOT CMAKE_MATCH_1 STREQUAL "sse2")
+                    message(FATAL_ERROR
+                        "Directory COMPILE_OPTIONS contains '${_cr_tok}', which conflicts with the strict "
+                        "SSE2 baseline of cheetah-rateless baseline/SSSE3 TUs under native MSVC x64; "
+                        "remove the global /arch: switch (per-TU ISA flags are managed automatically)")
+                endif()
+            endforeach()
+        endforeach()
         # Native MSVC: /arch selects only the ISA levels its intrinsics need.
-        set(CHEETAH_RATELESS_BASELINE_FLAGS "")
         set(CHEETAH_RATELESS_SSSE3_FLAGS "")
         set(CHEETAH_RATELESS_AVX128_FLAGS /arch:AVX)
         set(CHEETAH_RATELESS_AVX2_FLAGS /arch:AVX2)
@@ -182,8 +314,23 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             endforeach()
         endif()
 
-        # Baseline x86-64 (SSE2 only): see _cr_x86_baseline_flags above.
-        set(CHEETAH_RATELESS_BASELINE_FLAGS ${_cr_x86_baseline_flags})
+        # Extensions never required by x86-64 SIMD leaf kernels (neutralize any explicitly
+        # inherited -mbmi/-mbmi2/-mmovbe/-maes/-mlzcnt/-madx/... across all SIMD TUs; P1-B1).
+        # Note: -mno-fma/-mno-f16c are applied on SSSE3/AVX128/AVX2 only because LLVM treats
+        # AVX-512F as implying FMA+F16C (both already gated by CPUID in cheetah_rateless_cpu.cpp).
+        set(_cr_x86_simd_neg
+            -mno-bmi
+            -mno-bmi2
+            -mno-lzcnt
+            -mno-movbe
+            -mno-aes
+            -mno-vaes
+            -mno-sha
+            -mno-adx
+            -mno-rdrnd
+            -mno-rdseed
+            -mno-cx16
+        )
 
         # Legacy 128-bit SSSE3 + PCLMUL leaf TUs (NO VEX/AVX, NO YMM/ZMM, NO GFNI).
         set(CHEETAH_RATELESS_SSSE3_FLAGS
@@ -203,12 +350,10 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             -mno-avx512vbmi2
             -mno-gfni
             -mno-vpclmulqdq
-            -mno-bmi
-            -mno-bmi2
-            -mno-lzcnt
             -mno-popcnt
             -mno-fma
             -mno-f16c
+            ${_cr_x86_simd_neg}
         )
         if(CHEETAH_RATELESS_TUNE_FLAG)
             list(APPEND CHEETAH_RATELESS_SSSE3_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
@@ -234,11 +379,9 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             -mno-avx512vbmi2
             -mno-gfni
             -mno-vpclmulqdq
-            -mno-bmi
-            -mno-bmi2
-            -mno-lzcnt
             -mno-fma
             -mno-f16c
+            ${_cr_x86_simd_neg}
         )
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
             list(APPEND CHEETAH_RATELESS_AVX128_FLAGS -fno-tree-loop-vectorize -fno-tree-slp-vectorize)
@@ -264,6 +407,9 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             -mno-avx512cd
             -mno-avx512vbmi
             -mno-avx512vbmi2
+            -mno-fma
+            -mno-f16c
+            ${_cr_x86_simd_neg}
         )
         if(CHEETAH_RATELESS_TUNE_FLAG)
             list(APPEND CHEETAH_RATELESS_AVX2_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
@@ -282,6 +428,9 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             -mno-avx512cd
             -mno-avx512vbmi
             -mno-avx512vbmi2
+            -mno-fma
+            -mno-f16c
+            ${_cr_x86_simd_neg}
         )
         if(CHEETAH_RATELESS_TUNE_FLAG)
             list(APPEND CHEETAH_RATELESS_AVX2_GFNI_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
@@ -297,6 +446,9 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             -mprefer-vector-width=512
             -mno-gfni
             -mno-vpclmulqdq
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
+            ${_cr_x86_simd_neg}
         )
         if(CHEETAH_RATELESS_TUNE_FLAG)
             list(APPEND CHEETAH_RATELESS_AVX512_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
@@ -312,15 +464,17 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             -mgfni
             -mvpclmulqdq
             -mprefer-vector-width=512
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
+            ${_cr_x86_simd_neg}
         )
         if(CHEETAH_RATELESS_TUNE_FLAG)
             list(APPEND CHEETAH_RATELESS_AVX512_GFNI_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
         endif()
         if(MSVC)
-            # clang-cl: forward every GNU-style option through /clang: (no /arch at all). Tuning is
-            # skipped for clang-cl (no -mtune probe), so drop the baseline's -mtune=generic too.
-            list(REMOVE_ITEM CHEETAH_RATELESS_BASELINE_FLAGS "-mtune=generic")
-            foreach(_cr_isa BASELINE SSSE3 AVX128 AVX2 AVX2_GFNI AVX512 AVX512_GFNI)
+            # clang-cl: forward every GNU-style SIMD leaf option through /clang: (no /arch at all).
+            # (BASELINE was already wrapped by _cr_compute_baseline_flags above.)
+            foreach(_cr_isa SSSE3 AVX128 AVX2 AVX2_GFNI AVX512 AVX512_GFNI)
                 set(_cr_wrapped "")
                 foreach(_cr_f IN LISTS CHEETAH_RATELESS_${_cr_isa}_FLAGS)
                     list(APPEND _cr_wrapped "/clang:${_cr_f}")
@@ -335,65 +489,39 @@ elseif(CHEETAH_RATELESS_ARCH_ARM64)
     if(MSVC)
         # MSVC combines /feature:<ext> with /arch:armv8.0, so an inherited /feature switch would
         # silently re-enable extensions (e.g. LSE atomics) in baseline TUs: reject it outright.
-        # Check base flags plus every configuration in use (standard, CMAKE_CONFIGURATION_TYPES,
-        # and CMAKE_BUILD_TYPE, e.g. a custom PROFILE config), matching at option start only.
-        set(_cr_cfgs DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-        foreach(_cr_cfg IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
-            string(TOUPPER "${_cr_cfg}" _cr_cfg_uc)
-            list(APPEND _cr_cfgs "${_cr_cfg_uc}")
-        endforeach()
-        list(REMOVE_DUPLICATES _cr_cfgs)
-        set(_cr_flags_vars CMAKE_CXX_FLAGS)
-        foreach(_cr_cfg_uc IN LISTS _cr_cfgs)
-            list(APPEND _cr_flags_vars "CMAKE_CXX_FLAGS_${_cr_cfg_uc}")
-        endforeach()
+        # Tokenize Windows command lines properly so quoted ("/feature:lse"), tab-separated, and
+        # mixed-case switches across all active configs and directory COMPILE_OPTIONS are caught (P1-B4).
+        _cr_collect_flag_vars(_cr_flags_vars)
+        get_directory_property(_cr_dir_copts COMPILE_OPTIONS)
         foreach(_cr_flags_var IN LISTS _cr_flags_vars)
-            if(" ${${_cr_flags_var}}" MATCHES " [-/]feature:")
-                message(FATAL_ERROR "${_cr_flags_var} contains an ARM64 /feature: switch, which conflicts "
-                                    "with the strict ARMv8.0 baseline of cheetah-rateless baseline TUs")
+            if(NOT "${${_cr_flags_var}}" STREQUAL "")
+                _cr_tokenize_windows_flags("${${_cr_flags_var}}" _cr_win_toks)
+                foreach(_cr_tok IN LISTS _cr_win_toks)
+                    string(TOLOWER "${_cr_tok}" _cr_tok_lc)
+                    if(_cr_tok_lc MATCHES "^[-/]feature:")
+                        message(FATAL_ERROR
+                            "${_cr_flags_var} contains ARM64 switch '${_cr_tok}', which conflicts "
+                            "with the strict ARMv8.0 baseline of cheetah-rateless baseline TUs")
+                    endif()
+                endforeach()
             endif()
         endforeach()
-        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            # clang-cl: override any inherited -march in the option family its AArch64 driver reads.
-            set(CHEETAH_RATELESS_BASELINE_FLAGS /clang:-march=armv8-a)
-        else()
-            set(CHEETAH_RATELESS_BASELINE_FLAGS /arch:armv8.0)
-        endif()
-    else()
-        set(CHEETAH_RATELESS_BASELINE_FLAGS -march=armv8-a)
+        foreach(_cr_copt IN LISTS _cr_dir_copts)
+            _cr_tokenize_windows_flags("${_cr_copt}" _cr_win_toks)
+            foreach(_cr_tok IN LISTS _cr_win_toks)
+                string(TOLOWER "${_cr_tok}" _cr_tok_lc)
+                if(_cr_tok_lc MATCHES "^[-/]feature:")
+                    message(FATAL_ERROR
+                        "Directory COMPILE_OPTIONS contains ARM64 switch '${_cr_tok}', which conflicts "
+                        "with the strict ARMv8.0 baseline of cheetah-rateless baseline TUs")
+                endif()
+            endforeach()
+        endforeach()
     endif()
     # Portable NEON leaf TUs get the same strict ARMv8.0-A baseline (base ASIMD + vmull_p8), so an
     # inherited -march=armv8.2-a+dotprod/+sha3 cannot leak into portable objects.
     if(NOT CHEETAH_RATELESS_NEON_TARGET_SPECIFIC)
         set(CHEETAH_RATELESS_NEON_FLAGS ${CHEETAH_RATELESS_BASELINE_FLAGS})
-    endif()
-elseif(_cr_x86_other AND NOT MSVC)
-    set(CHEETAH_RATELESS_BASELINE_FLAGS ${_cr_x86_baseline_flags})
-    list(REMOVE_ITEM CHEETAH_RATELESS_BASELINE_FLAGS -march=x86-64 -mtune=generic)
-elseif(_cr_multi_arch AND APPLE AND NOT MSVC)
-    # macOS universal (e.g. x86_64;arm64): SIMD leaf TUs stay unregistered (portable scalar
-    # dispatch only), but every baseline TU still gets the strict baseline per slice.
-    # Per-source COMPILE_OPTIONS are not de-duplicated, so plain `-Xarch_<a> <flag>` pairs are
-    # used there; target-level options ARE de-duplicated, so they use `SHELL:` groups.
-    set(CHEETAH_RATELESS_BASELINE_FLAGS "")
-    set(CHEETAH_RATELESS_BASELINE_TARGET_FLAGS "")
-    foreach(_cr_osx_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
-        string(TOLOWER "${_cr_osx_arch}" _cr_osx_arch_lc)
-        if(_cr_osx_arch_lc MATCHES "^(x86_64|x86_64h)$")
-            foreach(_cr_f IN LISTS _cr_x86_baseline_flags)
-                list(APPEND CHEETAH_RATELESS_BASELINE_FLAGS "-Xarch_${_cr_osx_arch}" "${_cr_f}")
-                list(APPEND CHEETAH_RATELESS_BASELINE_TARGET_FLAGS "SHELL:-Xarch_${_cr_osx_arch} ${_cr_f}")
-            endforeach()
-        elseif(_cr_osx_arch_lc MATCHES "^(arm64|arm64e)$")
-            list(APPEND CHEETAH_RATELESS_BASELINE_FLAGS "-Xarch_${_cr_osx_arch}" "-march=armv8-a")
-            list(APPEND CHEETAH_RATELESS_BASELINE_TARGET_FLAGS "SHELL:-Xarch_${_cr_osx_arch} -march=armv8-a")
-        endif()
-    endforeach()
-    if(CMAKE_GENERATOR STREQUAL "Xcode")
-        # Xcode compiles each slice separately, so every slice also sees the other slices'
-        # -Xarch_<arch> pairs, which Clang reports as unused command-line arguments.
-        list(APPEND CHEETAH_RATELESS_BASELINE_FLAGS -Wno-unused-command-line-argument)
-        list(APPEND CHEETAH_RATELESS_BASELINE_TARGET_FLAGS -Wno-unused-command-line-argument)
     endif()
 endif()
 # GNU as's own -msse2avx (forwarded via -Wa, / -Xassembler / --for-assembler) VEX-encodes legacy
@@ -459,10 +587,8 @@ if(NOT MSVC AND (CHEETAH_RATELESS_ARCH_X86_64 OR _cr_x86_other OR _cr_multi_arch
     endforeach()
 endif()
 
-# Target-level form of the baseline flags (for target_compile_options on tests/bench/examples).
-if(NOT (_cr_multi_arch AND APPLE AND NOT MSVC))
-    set(CHEETAH_RATELESS_BASELINE_TARGET_FLAGS ${CHEETAH_RATELESS_BASELINE_FLAGS})
-endif()
+# CHEETAH_RATELESS_BASELINE_TARGET_FLAGS is already computed alongside
+# CHEETAH_RATELESS_BASELINE_FLAGS by _cr_compute_baseline_flags above.
 
 # ----------------------------------------------------------------------------
 # Core Library Target: cheetah_rateless (exported as serval::serval & cheetah_rateless::cheetah_rateless)
@@ -492,10 +618,15 @@ target_include_directories(cheetah_rateless
 )
 
 target_compile_definitions(cheetah_rateless PRIVATE ${CHEETAH_RATELESS_ISA_DEFINES})
-# Test-only allocator instrumentation (detail::set_aligned_alloc_test_hooks) is compiled into the
-# library only when tests are enabled; production builds keep allocations direct.
+# Test-only hooks (allocator instrumentation & stream_encoder_test_* friends) are compiled and
+# exposed consistently across all in-tree TUs ONLY when tests are enabled; production (Hooks-OFF)
+# builds keep zero test hooks everywhere, and $<BUILD_INTERFACE:...> never exports the macro to
+# installed consumers (keeping PRIVATE literal for cmake/fuzz.cmake's COMPILE_DEFINITIONS strip).
 if(CHEETAH_RATELESS_BUILD_TESTS)
-    target_compile_definitions(cheetah_rateless PRIVATE CHEETAH_RATELESS_ENABLE_TEST_HOOKS=1)
+    target_compile_definitions(cheetah_rateless
+        PRIVATE CHEETAH_RATELESS_ENABLE_TEST_HOOKS=1
+        INTERFACE $<BUILD_INTERFACE:CHEETAH_RATELESS_ENABLE_TEST_HOOKS=1>
+    )
 endif()
 target_compile_options(cheetah_rateless PRIVATE ${CHEETAH_RATELESS_COMMON_FLAGS})
 target_link_libraries(cheetah_rateless PUBLIC Threads::Threads)
@@ -731,6 +862,11 @@ include(cmake/fuzz.cmake OPTIONAL)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_api.cpp" AND
    _cr_has_fountain_impl AND _cr_has_stream_impl)
     cheetah_rateless_add_test(test_adversarial_api tests/test_adversarial_api.cpp)
+    # Hostile C ABI coverage (all serval_* symbols) when the C ABI targets are registered.
+    if(TARGET test_adversarial_api AND TARGET serval_c)
+        target_link_libraries(test_adversarial_api PRIVATE serval_c)
+        target_compile_definitions(test_adversarial_api PRIVATE SERVAL_ADVERSARIAL_HAS_C_ABI=1)
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------
@@ -804,12 +940,22 @@ if(CHEETAH_RATELESS_INSTALL)
         FILES_MATCHING
             ${_cr_hdr_patterns}
     )
-    # Package-config destination: keep it prefix-relative when LIBDIR is absolute but INCLUDEDIR
-    # is relative, so exported targets resolve _IMPORT_PREFIX at `cmake --install --prefix` time
-    # instead of baking the configure-time prefix into the include directories.
+    # Package-config destination: keep it prefix-relative whenever LIBDIR escapes the prefix
+    # via `..` (e.g. ../lib; even if INCLUDEDIR is absolute; R2-P1-1 / P1-B7), or when LIBDIR
+    # is absolute while INCLUDEDIR is relative, so exported targets always resolve
+    # _IMPORT_PREFIX cleanly at `cmake --install --prefix` time.
+    set(_cr_libdir_norm "${CMAKE_INSTALL_LIBDIR}")
+    if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        cmake_path(NORMAL_PATH _cr_libdir_norm)
+    endif()
     set(_cr_cmake_pkg_base "${CMAKE_INSTALL_LIBDIR}/cmake")
-    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
-        if(IS_ABSOLUTE "${CMAKE_INSTALL_DATADIR}")
+    if((IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}") OR
+       _cr_libdir_norm MATCHES "^\\.\\.(/|$)")
+        set(_cr_datadir_norm "${CMAKE_INSTALL_DATADIR}")
+        if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_DATADIR}")
+            cmake_path(NORMAL_PATH _cr_datadir_norm)
+        endif()
+        if(IS_ABSOLUTE "${CMAKE_INSTALL_DATADIR}" OR _cr_datadir_norm MATCHES "^\\.\\.(/|$)")
             set(_cr_cmake_pkg_base "share/cmake")
         else()
             set(_cr_cmake_pkg_base "${CMAKE_INSTALL_DATADIR}/cmake")
@@ -856,19 +1002,51 @@ if(CHEETAH_RATELESS_INSTALL)
         DESTINATION ${_cr_cmake_pkg_base}/serval
     )
 
+    function(_cr_pc_escape val out_var)
+        string(REPLACE " " "\\ " _esc "${val}")
+        string(REPLACE "#" "\\#" _esc "${_esc}")
+        set(${out_var} "${_esc}" PARENT_SCOPE)
+    endfunction()
+
+    _cr_pc_escape("${CMAKE_INSTALL_LIBDIR}" _cr_libdir_esc)
+    _cr_pc_escape("${CMAKE_INSTALL_INCLUDEDIR}" _cr_incdir_esc)
+    set(_cr_pc_needs_install_prefix_patch FALSE)
+
     if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
-        set(CHEETAH_RATELESS_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
-        set(CHEETAH_RATELESS_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+        if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+            _cr_pc_escape("${CMAKE_INSTALL_PREFIX}" CHEETAH_RATELESS_PC_PREFIX)
+        else()
+            # Mixed absolute LIBDIR + relative INCLUDEDIR: render from an immutable
+            # per-config template at `cmake --install [--prefix ...]` time so relocated
+            # installs (`cmake --install --prefix ...`) emit the effective install prefix
+            # and even CMAKE_INSTALL_MODE=SYMLINK never mutates build-tree templates.
+            set(CHEETAH_RATELESS_PC_PREFIX "@CHEETAH_RATELESS_EFFECTIVE_INSTALL_PREFIX@")
+            set(_cr_pc_needs_install_prefix_patch TRUE)
+        endif()
+        set(CHEETAH_RATELESS_PC_LIBDIR "${_cr_libdir_esc}")
     else()
-        file(RELATIVE_PATH _cr_pc_rel_prefix "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
-        string(REGEX REPLACE "/$" "" _cr_pc_rel_prefix "${_cr_pc_rel_prefix}")
-        set(CHEETAH_RATELESS_PC_PREFIX "\${pcfiledir}/${_cr_pc_rel_prefix}")
-        set(CHEETAH_RATELESS_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+        if(_cr_libdir_norm MATCHES "^\\.\\.(/|$)")
+            # Parent-relative LIBDIR (e.g. ../lib) escapes CMAKE_INSTALL_PREFIX, so
+            # ${pcfiledir} cannot reconstruct the prefix leaf name; stamp the effective
+            # install prefix at `cmake --install [--prefix ...]` time instead.
+            set(CHEETAH_RATELESS_PC_PREFIX "@CHEETAH_RATELESS_EFFECTIVE_INSTALL_PREFIX@")
+            set(_cr_pc_needs_install_prefix_patch TRUE)
+        else()
+            if(_cr_libdir_norm STREQUAL "." OR _cr_libdir_norm STREQUAL "")
+                set(_cr_pc_rel_prefix "..")
+            else()
+                file(RELATIVE_PATH _cr_pc_rel_prefix "/${_cr_libdir_norm}/pkgconfig" "/")
+                string(REGEX REPLACE "/$" "" _cr_pc_rel_prefix "${_cr_pc_rel_prefix}")
+            endif()
+            _cr_pc_escape("${_cr_pc_rel_prefix}" _cr_pc_rel_prefix_esc)
+            set(CHEETAH_RATELESS_PC_PREFIX "\${pcfiledir}/${_cr_pc_rel_prefix_esc}")
+        endif()
+        set(CHEETAH_RATELESS_PC_LIBDIR "\${exec_prefix}/${_cr_libdir_esc}")
     endif()
     if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
-        set(CHEETAH_RATELESS_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(CHEETAH_RATELESS_PC_INCLUDEDIR "${_cr_incdir_esc}")
     else()
-        set(CHEETAH_RATELESS_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+        set(CHEETAH_RATELESS_PC_INCLUDEDIR "\${prefix}/${_cr_incdir_esc}")
     endif()
 
     set(_cr_pc_private_list "")
@@ -904,19 +1082,234 @@ if(CHEETAH_RATELESS_INSTALL)
     endif()
     string(JOIN " " CHEETAH_RATELESS_PC_LIBS_PRIVATE ${_cr_pc_private_list})
 
-    configure_file(
-        cmake/cheetah_rateless.pc.in
-        ${CMAKE_CURRENT_BINARY_DIR}/cheetah_rateless.pc
-        @ONLY
-    )
-    configure_file(
-        cmake/serval.pc.in
-        ${CMAKE_CURRENT_BINARY_DIR}/serval.pc
-        @ONLY
-    )
-    install(FILES
-        ${CMAKE_CURRENT_BINARY_DIR}/cheetah_rateless.pc
-        ${CMAKE_CURRENT_BINARY_DIR}/serval.pc
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
-    )
+    # Use $<TARGET_LINKER_FILE_BASE_NAME:cheetah_rateless> via file(GENERATE) so
+    # CMAKE_<CONFIG>_POSTFIX, <CONFIG>_POSTFIX, OUTPUT_NAME, and ARCHIVE_OUTPUT_NAME
+    # are faithfully reflected in both cheetah_rateless.pc and serval.pc.
+    set(_cr_core_lname "$<TARGET_LINKER_FILE_BASE_NAME:cheetah_rateless>")
+    set(_cr_pc_content "prefix=${CHEETAH_RATELESS_PC_PREFIX}
+exec_prefix=\${prefix}
+libdir=${CHEETAH_RATELESS_PC_LIBDIR}
+includedir=${CHEETAH_RATELESS_PC_INCLUDEDIR}
+
+Name: cheetah_rateless
+Description: Horizon-Free Artin-Schreier Tower-LCH Rateless Fountain and Streaming Erasure Coding
+Version: ${PROJECT_VERSION}
+URL: https://github.com/catid/serval
+Libs: -L\${libdir} -l${_cr_core_lname}
+Libs.private: ${CHEETAH_RATELESS_PC_LIBS_PRIVATE}
+Cflags: -I\${includedir}
+")
+    set(_cr_serval_pc_content "prefix=${CHEETAH_RATELESS_PC_PREFIX}
+exec_prefix=\${prefix}
+libdir=${CHEETAH_RATELESS_PC_LIBDIR}
+includedir=${CHEETAH_RATELESS_PC_INCLUDEDIR}
+
+Name: serval
+Description: Serval (cheetah-rateless): Horizon-Free Artin-Schreier Tower-LCH Rateless Fountain and Sliding-Window Erasure Coding
+Version: ${PROJECT_VERSION}
+URL: https://github.com/catid/serval
+Libs: -L\${libdir} -l${_cr_core_lname}
+Libs.private: ${CHEETAH_RATELESS_PC_LIBS_PRIVATE}
+Cflags: -I\${includedir}
+")
+
+    # Reject whitespace or pkg-config metacharacters in installed library basenames at
+    # end-of-directory configure (once all OUTPUT_NAME / <CONFIG>_POSTFIX properties settle).
+    function(_cr_resolve_target_linker_basename tgt cfg out_var)
+        get_target_property(_ttype ${tgt} TYPE)
+        string(TOUPPER "${cfg}" _ucfg)
+        set(_props "")
+        if(_ttype STREQUAL "SHARED_LIBRARY" AND NOT WIN32)
+            if(NOT _ucfg STREQUAL "")
+                list(APPEND _props "LIBRARY_OUTPUT_NAME_${_ucfg}")
+            endif()
+            list(APPEND _props "LIBRARY_OUTPUT_NAME")
+            if(NOT _ucfg STREQUAL "")
+                list(APPEND _props "OUTPUT_NAME_${_ucfg}")
+            endif()
+            list(APPEND _props "OUTPUT_NAME")
+        else()
+            if(NOT _ucfg STREQUAL "")
+                list(APPEND _props "ARCHIVE_OUTPUT_NAME_${_ucfg}")
+            endif()
+            list(APPEND _props "ARCHIVE_OUTPUT_NAME")
+            if(NOT _ucfg STREQUAL "")
+                list(APPEND _props "OUTPUT_NAME_${_ucfg}")
+            endif()
+            list(APPEND _props "OUTPUT_NAME")
+        endif()
+        set(_base "${tgt}")
+        foreach(_prop IN LISTS _props)
+            get_property(_prop_set TARGET ${tgt} PROPERTY ${_prop} SET)
+            if(_prop_set)
+                get_target_property(_val ${tgt} ${_prop})
+                if(NOT _val STREQUAL "")
+                    set(_base "${_val}")
+                    break()
+                endif()
+            endif()
+        endforeach()
+        set(_pfx "")
+        if(NOT _ucfg STREQUAL "")
+            get_property(_pfx_set TARGET ${tgt} PROPERTY ${_ucfg}_POSTFIX SET)
+            if(_pfx_set)
+                get_target_property(_pfx ${tgt} ${_ucfg}_POSTFIX)
+            endif()
+        endif()
+        set(${out_var} "${_base}${_pfx}" PARENT_SCOPE)
+    endfunction()
+
+    function(_cr_validate_pc_library_name tgt)
+        get_property(_is_mc GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+        if(_is_mc)
+            set(_cfgs ${CMAKE_CONFIGURATION_TYPES})
+        elseif(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "")
+            set(_cfgs "${CMAKE_BUILD_TYPE}")
+        else()
+            set(_cfgs "")
+        endif()
+        if(NOT _cfgs)
+            _cr_resolve_target_linker_basename(${tgt} "" _lname)
+            if(_lname MATCHES "[ \t\r\n;#\"'\\\\]" OR (NOT _lname MATCHES "\\$<" AND _lname MATCHES "\\$"))
+                message(FATAL_ERROR
+                    "Installed target '${tgt}' has pkg-config linker basename '${_lname}' "
+                    "containing whitespace or pkg-config metacharacters, which cannot be safely "
+                    "emitted in -l<name>.")
+            endif()
+            return()
+        endif()
+        foreach(_cfg IN LISTS _cfgs)
+            _cr_resolve_target_linker_basename(${tgt} "${_cfg}" _lname)
+            if(_lname MATCHES "[ \t\r\n;#\"'\\\\]" OR (NOT _lname MATCHES "\\$<" AND _lname MATCHES "\\$"))
+                message(FATAL_ERROR
+                    "Installed target '${tgt}' (config '${_cfg}') has pkg-config linker basename "
+                    "'${_lname}' containing whitespace or pkg-config metacharacters, which cannot "
+                    "be safely emitted in -l<name>.")
+            endif()
+        endforeach()
+    endfunction()
+
+    cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _cr_validate_pc_library_name cheetah_rateless)
+
+    # Normalize install libdir and bind paths via CMake bracket literals inside generated
+    # install scripts so Windows backslashes (e.g. C:\serval\lib), quotes, or ${...} never
+    # trigger CMake parse/escape errors (R2-P1-3).
+    file(TO_CMAKE_PATH "${CMAKE_INSTALL_LIBDIR}" _cr_libdir_cmake)
+    file(TO_CMAKE_PATH "${CMAKE_CURRENT_BINARY_DIR}" _cr_bin_dir_cmake)
+
+    if(_cr_pc_needs_install_prefix_patch)
+        set(_cr_pc_tmpl "${_cr_bin_dir_cmake}/cheetah_rateless_$<CONFIG>.pc.in")
+        set(_cr_serval_pc_tmpl "${_cr_bin_dir_cmake}/serval_$<CONFIG>.pc.in")
+        file(GENERATE
+            OUTPUT "${_cr_pc_tmpl}"
+            CONTENT "${_cr_pc_content}"
+            NEWLINE_STYLE LF
+        )
+        file(GENERATE
+            OUTPUT "${_cr_serval_pc_tmpl}"
+            CONTENT "${_cr_serval_pc_content}"
+            NEWLINE_STYLE LF
+        )
+        set(_cr_pc_install_script "${CMAKE_CURRENT_BINARY_DIR}/cheetah_rateless_pc_install_$<CONFIG>.cmake")
+        file(GENERATE
+            OUTPUT "${_cr_pc_install_script}"
+            CONTENT "set(_cr_inst_libdir [===[${_cr_libdir_cmake}]===])
+set(_cr_stage_base [===[${_cr_bin_dir_cmake}/_cr_pc_stage_$<CONFIG>]===])
+set(_cr_tmpl_core [===[${_cr_pc_tmpl}]===])
+set(_cr_tmpl_serval [===[${_cr_serval_pc_tmpl}]===])
+string(REPLACE \" \" \"\\\\ \" _cr_eff_prefix \"\${CMAKE_INSTALL_PREFIX}\")
+string(REPLACE \"#\" \"\\\\#\" _cr_eff_prefix \"\${_cr_eff_prefix}\")
+string(SHA256 _pfx_sha \"\${CMAKE_INSTALL_PREFIX}\")
+string(SUBSTRING \"\${_pfx_sha}\" 0 12 _pfx_hash)
+set(_stage_dir \"\${_cr_stage_base}_\${_pfx_hash}\")
+file(MAKE_DIRECTORY \"\${_stage_dir}\")
+if(IS_ABSOLUTE \"\${_cr_inst_libdir}\")
+    set(_dest_dir \"\${_cr_inst_libdir}/pkgconfig\")
+else()
+    set(_dest_dir \"\${CMAKE_INSTALL_PREFIX}/\${_cr_inst_libdir}/pkgconfig\")
+endif()
+foreach(_idx 0 1)
+    if(_idx EQUAL 0)
+        set(_tmpl_path \"\${_cr_tmpl_core}\")
+        set(_out_name \"cheetah_rateless.pc\")
+    else()
+        set(_tmpl_path \"\${_cr_tmpl_serval}\")
+        set(_out_name \"serval.pc\")
+    endif()
+    file(READ \"\${_tmpl_path}\" _pc_txt)
+    string(REPLACE \"@CHEETAH_RATELESS_EFFECTIVE_INSTALL_PREFIX@\" \"\${_cr_eff_prefix}\" _pc_txt \"\${_pc_txt}\")
+    set(_stage_file \"\${_stage_dir}/\${_out_name}\")
+    set(_need_write TRUE)
+    if(EXISTS \"\${_stage_file}\")
+        file(READ \"\${_stage_file}\" _old_txt)
+        if(_old_txt STREQUAL _pc_txt)
+            set(_need_write FALSE)
+        endif()
+    endif()
+    if(_need_write)
+        file(WRITE \"\${_stage_file}\" \"\${_pc_txt}\")
+    endif()
+    set(_dest_file \"\$ENV{DESTDIR}\${_dest_dir}/\${_out_name}\")
+    if(EXISTS \"\${_dest_file}\" AND NOT IS_SYMLINK \"\${_dest_file}\")
+        file(READ \"\${_dest_file}\" _dest_old_txt)
+        if(NOT _dest_old_txt STREQUAL _pc_txt)
+            file(REMOVE \"\${_dest_file}\")
+        endif()
+    endif()
+    file(INSTALL DESTINATION \"\${_dest_dir}\" TYPE FILE FILES \"\${_stage_file}\")
+endforeach()
+"
+            NEWLINE_STYLE LF
+        )
+        install(SCRIPT "${_cr_pc_install_script}")
+    else()
+        # Content-aware .pc install ensures sequential multi-config installs with matching
+        # timestamps (e.g. Debug then Release with different postfixes) always overwrite
+        # stale destination metadata cleanly (P1-B8).
+        set(_cr_pc_gen "${_cr_bin_dir_cmake}/_cr_pc_$<CONFIG>/cheetah_rateless.pc")
+        set(_cr_serval_pc_gen "${_cr_bin_dir_cmake}/_cr_pc_$<CONFIG>/serval.pc")
+        file(GENERATE
+            OUTPUT "${_cr_pc_gen}"
+            CONTENT "${_cr_pc_content}"
+            NEWLINE_STYLE LF
+        )
+        file(GENERATE
+            OUTPUT "${_cr_serval_pc_gen}"
+            CONTENT "${_cr_serval_pc_content}"
+            NEWLINE_STYLE LF
+        )
+        set(_cr_pc_install_script "${CMAKE_CURRENT_BINARY_DIR}/cheetah_rateless_pc_install_$<CONFIG>.cmake")
+        file(GENERATE
+            OUTPUT "${_cr_pc_install_script}"
+            CONTENT "set(_cr_inst_libdir [===[${_cr_libdir_cmake}]===])
+set(_cr_src_core [===[${_cr_pc_gen}]===])
+set(_cr_src_serval [===[${_cr_serval_pc_gen}]===])
+if(IS_ABSOLUTE \"\${_cr_inst_libdir}\")
+    set(_dest_dir \"\${_cr_inst_libdir}/pkgconfig\")
+else()
+    set(_dest_dir \"\${CMAKE_INSTALL_PREFIX}/\${_cr_inst_libdir}/pkgconfig\")
+endif()
+foreach(_idx 0 1)
+    if(_idx EQUAL 0)
+        set(_src_path \"\${_cr_src_core}\")
+        set(_out_name \"cheetah_rateless.pc\")
+    else()
+        set(_src_path \"\${_cr_src_serval}\")
+        set(_out_name \"serval.pc\")
+    endif()
+    file(READ \"\${_src_path}\" _pc_txt)
+    set(_dest_file \"\$ENV{DESTDIR}\${_dest_dir}/\${_out_name}\")
+    if(EXISTS \"\${_dest_file}\" AND NOT IS_SYMLINK \"\${_dest_file}\")
+        file(READ \"\${_dest_file}\" _dest_old_txt)
+        if(NOT _dest_old_txt STREQUAL _pc_txt)
+            file(REMOVE \"\${_dest_file}\")
+        endif()
+    endif()
+    file(INSTALL DESTINATION \"\${_dest_dir}\" TYPE FILE FILES \"\${_src_path}\")
+endforeach()
+"
+            NEWLINE_STYLE LF
+        )
+        install(SCRIPT "${_cr_pc_install_script}")
+    endif()
 endif()

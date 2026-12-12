@@ -113,6 +113,57 @@ LatencyStats run_timed_guarded(Fn&& fn, const BenchBudget& budget) {
     return compute_stats(std::move(samples));
 }
 
+template <typename PreFn, typename TimedFn, typename PostFn>
+LatencyStats run_timed_verified_guarded(
+    PreFn&& pre_fn,
+    TimedFn&& timed_fn,
+    PostFn&& post_fn,
+    const BenchBudget& budget)
+{
+    pre_fn();
+    auto t0 = Clock::now();
+    timed_fn();
+    auto t1 = Clock::now();
+    post_fn();
+    double first_us = elapsed_us(t0, t1);
+    double first_ms = first_us * 1e-3;
+
+    if (first_ms > 15000.0) {
+        return compute_stats({first_us});
+    }
+
+    int extra_warmup = (first_ms < 50.0) ? (budget.warmup_iters - 1)
+                     : (first_ms < 500.0 ? 1 : 0);
+    for (int w = 0; w < extra_warmup; ++w) {
+        pre_fn();
+        timed_fn();
+        post_fn();
+    }
+
+    int min_s = budget.min_samples;
+    if (first_ms > 1000.0) min_s = 3;
+    else if (first_ms > 200.0) min_s = 5;
+    else if (first_ms < 2.0) min_s = std::max(min_s, 101);
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(std::min(budget.max_samples, 512)));
+    double accum_ms = 0.0;
+
+    for (int i = 0; i < budget.max_samples; ++i) {
+        pre_fn();
+        auto s0 = Clock::now();
+        timed_fn();
+        auto s1 = Clock::now();
+        post_fn();
+        double us = elapsed_us(s0, s1);
+        samples.push_back(us);
+        accum_ms += us * 1e-3;
+        if (i + 1 >= min_s && accum_ms >= budget.target_total_ms) break;
+        if (i + 1 >= 3 && accum_ms >= budget.max_total_ms) break;
+    }
+    return compute_stats(std::move(samples));
+}
+
 struct CliArgs {
     std::string out_path;
     bool append = false;
@@ -128,23 +179,42 @@ struct CliArgs {
 
 CliArgs parse_cli(int argc, char** argv) {
     CliArgs a;
+    auto require_val = [&](int& idx, const std::string& flag) -> const char* {
+        if (idx + 1 >= argc) {
+            std::fprintf(stderr, "[FATAL] Missing value for argument: %s\n", flag.c_str());
+            std::exit(2);
+        }
+        return argv[++idx];
+    };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--out" && i + 1 < argc) {
-            a.out_path = argv[++i];
+        if (arg == "--out") {
+            a.out_path = require_val(i, arg);
         } else if (arg == "--append") {
             a.append = true;
-        } else if (arg == "--mc-out" && i + 1 < argc) {
-            a.mc_out_path = argv[++i];
+        } else if (arg == "--mc-out") {
+            a.mc_out_path = require_val(i, arg);
         } else if (arg == "--mc-append") {
             a.mc_append = true;
-        } else if (arg == "--mc-trials" && i + 1 < argc) {
-            a.mc_trials = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--mc-trials") {
+            const char* raw = require_val(i, arg);
+            if (!raw[0] || raw[0] == '-' || raw[0] == '+') {
+                std::fprintf(stderr, "[FATAL] Invalid --mc-trials value: %s\n", raw);
+                std::exit(2);
+            }
+            char* endp = nullptr;
+            errno = 0;
+            unsigned long long v = std::strtoull(raw, &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v == 0ULL || v > 10000000ULL) {
+                std::fprintf(stderr, "[FATAL] Invalid --mc-trials value: %s (expected 1..10000000)\n", raw);
+                std::exit(2);
+            }
+            a.mc_trials = static_cast<uint32_t>(v);
             a.mc_trials_set = true;
         } else if (arg == "--verify-only") {
             a.verify_only = true;
-        } else if (arg == "--streaming-file-out" && i + 1 < argc) {
-            a.sf_out_path = argv[++i];
+        } else if (arg == "--streaming-file-out") {
+            a.sf_out_path = require_val(i, arg);
         } else if (arg == "--streaming-file-append") {
             a.sf_append = true;
         } else if (arg == "--streaming-file-only") {
@@ -210,8 +280,8 @@ private:
 };
 
 uint16_t effective_symbol_size(uint32_t S, std::string& cap_note) {
-    if (S > 65535u) {
-        cap_note = "RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8)";
+    if (S > kRaptorqMaxAlignedU16T) {
+        cap_note = "effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8)";
         return static_cast<uint16_t>(kRaptorqMaxAlignedU16T);
     }
     cap_note.clear();
@@ -367,21 +437,23 @@ Mode1Row bench_single(
     }
     repair_out.release();
 
-    // 5. Timed steady-state decode (single-shot batch FFI)
-    LatencyStats dec_stats = run_timed_guarded([&]() {
-        int rc = raptorq_ffi_decode_batch(
-            k16, T, trace.received_ids.data(), recv_pkts.data(), needed,
-            recovered.data(), payload_bytes);
-        if (rc != RAPTORQ_FFI_OK) {
-            std::fprintf(stderr, "[FATAL] raptorq_ffi_decode_batch timed failed rc=%d\n", rc);
-            std::abort();
-        }
-        do_not_optimize_ptr(recovered.data());
-    }, budget);
-
+    // 5. Timed steady-state decode (single-shot batch FFI; poison + memcmp every sample outside timer, P0-2)
     std::snprintf(ctx, sizeof(ctx), "raptorq timed K=%u T=%u loss=%.1f hor=%u",
                   K, static_cast<unsigned>(T), loss_rate * 100.0, horizon_start_id);
-    verify_memcmp_or_abort(src.data(), recovered.data(), payload_bytes, ctx);
+    LatencyStats dec_stats = run_timed_verified_guarded(
+        [&]() { std::memset(recovered.data(), 0xA5, payload_bytes); },
+        [&]() {
+            int rc = raptorq_ffi_decode_batch(
+                k16, T, trace.received_ids.data(), recv_pkts.data(), needed,
+                recovered.data(), payload_bytes);
+            if (rc != RAPTORQ_FFI_OK) {
+                std::fprintf(stderr, "[FATAL] raptorq_ffi_decode_batch timed failed rc=%d\n", rc);
+                std::abort();
+            }
+            do_not_optimize_ptr(recovered.data());
+        },
+        [&]() { verify_memcmp_or_abort(src.data(), recovered.data(), payload_bytes, ctx); },
+        budget);
 
     row.status = "ok";
     row.encode_us_p50 = enc_stats.p50_us;
@@ -390,12 +462,20 @@ Mode1Row bench_single(
     row.decode_us_p50 = dec_stats.p50_us;
     row.decode_us_p99 = dec_stats.p99_us;
     row.decode_gbps = payload_gbps(payload_bytes, dec_stats.p50_us);
-    row.samples = std::min(enc_stats.samples, dec_stats.samples);
+    row.samples = dec_stats.samples;
     row.verified = 1;
-    if (!cap_note.empty()) {
-        row.notes = cap_note + "; repairs=" + std::to_string(needed_repair_ids.size());
-    } else {
-        row.notes = "cached SourceBlockEncodingPlan; repairs=" + std::to_string(needed_repair_ids.size());
+    {
+        char b9buf[160];
+        std::snprintf(b9buf, sizeof(b9buf),
+                      ";enc_samples=%zu;dec_samples=%zu;enc_max_us=%.3f;dec_max_us=%.3f%s",
+                      enc_stats.samples, dec_stats.samples,
+                      enc_stats.max_us, dec_stats.max_us,
+                      (enc_stats.samples < 10u || dec_stats.samples < 10u) ? ";low_sample_p99" : "");
+        if (!cap_note.empty()) {
+            row.notes = cap_note + "; repairs=" + std::to_string(needed_repair_ids.size()) + b9buf;
+        } else {
+            row.notes = "cached SourceBlockEncodingPlan; repairs=" + std::to_string(needed_repair_ids.size()) + b9buf;
+        }
     }
     return row;
 }
@@ -465,6 +545,9 @@ Mode1Row bench_multistream(
         if (trace.received_ids[i] >= K) needed_repair_ids.push_back(trace.received_ids[i]);
     }
 
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+    const std::vector<int> pinned_cpus = select_cpus_compact(phys_cpus, threads);
+
     SpinBarrier barrier_start(threads);
     SpinBarrier barrier_end(threads);
     std::atomic<int> enc_iters{0};
@@ -472,9 +555,12 @@ Mode1Row bench_multistream(
     std::vector<double> enc_samples;
     std::vector<double> dec_samples;
     std::atomic<int> verified_threads{0};
+    std::atomic<int> pinned_ok{0};
 
     auto worker = [&](int tid) {
-        pin_current_thread_to_cpu(tid);
+        if (pin_current_thread_to_cpu_checked(pinned_cpus[static_cast<size_t>(tid) % pinned_cpus.size()])) {
+            pinned_ok.fetch_add(1, std::memory_order_relaxed);
+        }
 
         AlignedBuffer src(payload_bytes);
         fill_deterministic_bytes(src.data(), payload_bytes, kSeedPayloadBase,
@@ -492,11 +578,9 @@ Mode1Row bench_multistream(
         };
 
         // Synchronized encode
-        barrier_start.arrive_and_wait();
-        auto p0 = Clock::now();
+        const auto p0 = barrier_start.arrive_and_wait();
         do_encode_once();
-        barrier_end.arrive_and_wait();
-        auto p1 = Clock::now();
+        const auto p1 = barrier_end.arrive_and_wait();
         if (tid == 0) {
             double ms = elapsed_us(p0, p1) * 1e-3;
             int n = static_cast<int>(budget.target_total_ms / std::max(ms, 0.05));
@@ -509,11 +593,9 @@ Mode1Row bench_multistream(
         barrier_start.arrive_and_wait();
         int n_enc = enc_iters.load(std::memory_order_acquire);
         for (int i = 0; i < n_enc; ++i) {
-            barrier_start.arrive_and_wait();
-            auto s0 = Clock::now();
+            const auto s0 = barrier_start.arrive_and_wait();
             do_encode_once();
-            barrier_end.arrive_and_wait();
-            auto s1 = Clock::now();
+            const auto s1 = barrier_end.arrive_and_wait();
             if (tid == 0) enc_samples.push_back(elapsed_us(s0, s1));
         }
 
@@ -534,12 +616,15 @@ Mode1Row bench_multistream(
             do_not_optimize_ptr(recovered.data());
         };
 
-        // Synchronized decode
-        barrier_start.arrive_and_wait();
-        auto dp0 = Clock::now();
+        // Synchronized decode (poison + memcmp every iteration outside timer, P0-2)
+        char ctx[160];
+        std::snprintf(ctx, sizeof(ctx), "raptorq multistream t=%d/%d K=%u T=%u",
+                      tid, threads, K, static_cast<unsigned>(T));
+        std::memset(recovered.data(), 0xA5, payload_bytes);
+        const auto dp0 = barrier_start.arrive_and_wait();
         do_decode_once();
-        barrier_end.arrive_and_wait();
-        auto dp1 = Clock::now();
+        const auto dp1 = barrier_end.arrive_and_wait();
+        verify_memcmp_or_abort(src.data(), recovered.data(), payload_bytes, ctx);
         if (tid == 0) {
             double ms = elapsed_us(dp0, dp1) * 1e-3;
             int n = static_cast<int>(budget.target_total_ms / std::max(ms, 0.05));
@@ -552,18 +637,13 @@ Mode1Row bench_multistream(
         barrier_start.arrive_and_wait();
         int n_dec = dec_iters.load(std::memory_order_acquire);
         for (int i = 0; i < n_dec; ++i) {
-            barrier_start.arrive_and_wait();
-            auto s0 = Clock::now();
+            std::memset(recovered.data(), 0xA5, payload_bytes);
+            const auto s0 = barrier_start.arrive_and_wait();
             do_decode_once();
-            barrier_end.arrive_and_wait();
-            auto s1 = Clock::now();
+            const auto s1 = barrier_end.arrive_and_wait();
+            verify_memcmp_or_abort(src.data(), recovered.data(), payload_bytes, ctx);
             if (tid == 0) dec_samples.push_back(elapsed_us(s0, s1));
         }
-
-        char ctx[160];
-        std::snprintf(ctx, sizeof(ctx), "raptorq multistream t=%d/%d K=%u T=%u",
-                      tid, threads, K, static_cast<unsigned>(T));
-        verify_memcmp_or_abort(src.data(), recovered.data(), payload_bytes, ctx);
         verified_threads.fetch_add(1, std::memory_order_relaxed);
     };
 
@@ -571,6 +651,16 @@ Mode1Row bench_multistream(
     pool.reserve(static_cast<size_t>(threads));
     for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
+
+#ifdef __linux__
+    if (pinned_ok.load(std::memory_order_relaxed) != threads) {
+        row.status = "error";
+        row.verified = 0;
+        row.notes = "pin_failed=" + std::to_string(threads - pinned_ok.load(std::memory_order_relaxed)) +
+                    "/" + std::to_string(threads);
+        return row;
+    }
+#endif
 
     if (verified_threads.load() != threads) std::abort();
 
@@ -584,12 +674,19 @@ Mode1Row bench_multistream(
     row.decode_us_p50 = ds.p50_us;
     row.decode_us_p99 = ds.p99_us;
     row.decode_gbps = payload_gbps(total_payload, ds.p50_us);
-    row.samples = std::min(es.samples, ds.samples);
+    row.samples = ds.samples;
     row.verified = 1;
-    if (!cap_note.empty()) {
-        row.notes = cap_note + "; aggregate across " + std::to_string(threads) + " cores";
-    } else {
-        row.notes = "aggregate across " + std::to_string(threads) + " pinned physical cores";
+    {
+        char b9buf[160];
+        std::snprintf(b9buf, sizeof(b9buf),
+                      ";enc_samples=%zu;dec_samples=%zu;enc_max_us=%.3f;dec_max_us=%.3f%s",
+                      es.samples, ds.samples, es.max_us, ds.max_us,
+                      (es.samples < 10u || ds.samples < 10u) ? ";low_sample_p99" : "");
+        if (!cap_note.empty()) {
+            row.notes = cap_note + "; aggregate across " + std::to_string(threads) + " cores" + b9buf;
+        } else {
+            row.notes = "aggregate across " + std::to_string(threads) + " pinned physical cores" + b9buf;
+        }
     }
     return row;
 }
@@ -631,8 +728,9 @@ Mode1MonteCarloRow run_montecarlo(
     std::vector<ThreadAgg> aggs(static_cast<size_t>(n_threads));
     std::atomic<uint32_t> next_trial{0};
 
+    const std::vector<int> phys_cpus = discover_physical_cpus();
     auto worker = [&](int tid) {
-        pin_current_thread_to_cpu(tid);
+        pin_current_thread_to_cpu_checked(phys_cpus[static_cast<size_t>(tid) % phys_cpus.size()]);
 
         AlignedBuffer src(payload_bytes);
         fill_deterministic_bytes(src.data(), payload_bytes, kSeedPayloadBase,
@@ -773,17 +871,20 @@ void run_raptorq_streaming_file_suite(
 
     // 1) Encoder setup times: Plan::generate(K) + SourceBlockEncoder::with_encoding_plan
     struct SetupCase { uint32_t K; uint32_t S; };
-    std::vector<SetupCase> setup_cases;
-    if (verify_only) {
-        setup_cases = {{64, 1408}, {1024, 1408}, {65536, 1408}};
-    } else {
-        setup_cases = {
-            {64, 1408}, {1024, 1408}, {4096, 1408}, {16384, 1408}, {65536, 1408},
-            {64, 65536}, {1024, 65536}, {4096, 65536}, {16384, 65536}, {65536, 65536}
-        };
-    }
+    static constexpr SetupCase kVerifySetupCases[] = {
+        {64, 1408}, {1024, 1408}, {65536, 1408}
+    };
+    static constexpr SetupCase kFullSetupCases[] = {
+        {64, 1408}, {1024, 1408}, {4096, 1408}, {16384, 1408}, {65536, 1408},
+        {64, 65536}, {1024, 65536}, {4096, 65536}, {16384, 65536}, {65536, 65536}
+    };
+    const SetupCase* setup_ptr = verify_only ? kVerifySetupCases : kFullSetupCases;
+    const size_t setup_cnt = verify_only
+        ? (sizeof(kVerifySetupCases) / sizeof(kVerifySetupCases[0]))
+        : (sizeof(kFullSetupCases) / sizeof(kFullSetupCases[0]));
 
-    for (const auto& sc : setup_cases) {
+    for (size_t sci = 0; sci < setup_cnt; ++sci) {
+        const auto& sc = setup_ptr[sci];
         if (sc.K > max_k) {
             auto r = make_sf("cberner_raptorq_plan", "setup", sc.K, sc.S,
                              static_cast<uint64_t>(sc.K) * sc.S, "with_plan", 0);
@@ -801,6 +902,7 @@ void run_raptorq_streaming_file_suite(
         // One-time plan generation (reported once per K at S=1408)
         if (sc.S == 1408) {
             auto r = make_sf("cberner_raptorq_plan", "setup", sc.K, sc.S, payload_bytes, "plan_gen", 0);
+            r.effective_S = T;
             r.latency_p50_us = cp.setup_us_p50;
             r.latency_p99_us = cp.setup_us_p50;
             r.us_per_symbol = cp.setup_us_p50 / static_cast<double>(sc.K);
@@ -821,6 +923,7 @@ void run_raptorq_streaming_file_suite(
         }, [&]() { raptorq_ffi_encoder_free(e); e = nullptr; }, budget);
 
         auto r = make_sf("cberner_raptorq_plan", "setup", sc.K, sc.S, payload_bytes, "with_plan", 0);
+        r.effective_S = T;
         r.latency_p50_us = st.p50_us;
         r.latency_p99_us = st.p99_us;
         r.us_per_symbol = st.p50_us / static_cast<double>(sc.K);
@@ -844,7 +947,7 @@ void run_raptorq_streaming_file_suite(
             {1024, 1408, "tier2", 1024, 512},
             {4096, 1408, "tier2", 4096, 512},
             {16384, 1408, "tier2", 16384, 512},
-            {1024, 1408, "tier3", 100000u, 512},
+            {1024, 1408, "tier3", 131072u, 512},
             {1024, 1408, "horizon_1b", 1000000000u, 512},
             {1024, 65536, "tier2", 1024, 128},
             {4096, 65536, "tier2", 4096, 128},
@@ -858,8 +961,10 @@ void run_raptorq_streaming_file_suite(
         const uint64_t payload_bytes = static_cast<uint64_t>(ec.K) * T;
         if (ec.start_id + ec.batch - 1 > max_esi) {
             auto r = make_sf("cberner_raptorq_plan", "emit_symbol", ec.K, ec.S, payload_bytes, ec.scenario, ec.start_id);
+            r.effective_S = T;
             r.status = "unsupported_horizon";
-            r.notes = "ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)";
+            r.notes = (cap_note.empty() ? "" : (cap_note + "; ")) +
+                      "ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)";
             emit_sf(r);
             continue;
         }
@@ -902,6 +1007,7 @@ void run_raptorq_streaming_file_suite(
         raptorq_ffi_encoder_free(enc);
 
         auto r = make_sf("cberner_raptorq_plan", "emit_symbol", ec.K, ec.S, payload_bytes, ec.scenario, ec.start_id);
+        r.effective_S = T;
         r.latency_p50_us = st.p50_us;
         r.latency_p99_us = st.p99_us;
         r.us_per_symbol = st.p50_us / static_cast<double>(ec.batch);
@@ -911,6 +1017,84 @@ void run_raptorq_streaming_file_suite(
         r.verified = 1;
         r.notes = (cap_note.empty() ? "" : (cap_note + "; ")) + "pure repair_packets() batch=" + std::to_string(ec.batch);
         emit_sf(r);
+
+        // Matched scattered random-ID repair emission (B7 / P1-4: shared tier-aligned generator)
+        {
+            const uint32_t rand_n = (ec.S >= 65536u) ? 16u : 64u;
+            const std::vector<uint32_t> rand_esis =
+                generate_mode1_tier_random_repair_ids(ec.K, ec.start_id, rand_n, ec.S);
+            bool all_in_esi = !rand_esis.empty();
+            for (uint32_t id : rand_esis) {
+                if (id > max_esi) { all_in_esi = false; break; }
+            }
+            if (all_in_esi) {
+                const uint32_t actual_n = static_cast<uint32_t>(rand_esis.size());
+                const uint64_t rand_bytes = static_cast<uint64_t>(actual_n) * T;
+                AlignedBuffer rand_out(rand_bytes);
+                RaptorqEncoder* renc = raptorq_ffi_encoder_create(cp.plan, k16, T, src.data());
+                if (!renc) std::abort();
+
+                LatencyStats rst = run_timed_guarded([&]() {
+                    if (raptorq_ffi_encoder_repair_batch(renc, rand_esis.data(), rand_esis.size(), rand_out.data()) != RAPTORQ_FFI_OK) {
+                        std::abort();
+                    }
+                    do_not_optimize_ptr(rand_out.data());
+                }, budget);
+
+                // Verify ALL actual_n emitted scattered repairs in one decode (P2-2: zero sampling)
+                const uint32_t erase_n = std::min<uint32_t>(ec.K, actual_n);
+                constexpr uint32_t kExtraOv = 16u;
+                const size_t rcheck = static_cast<size_t>(ec.K - erase_n) + actual_n + kExtraOv;
+                std::vector<uint32_t> rchk_ids;
+                rchk_ids.reserve(rcheck);
+                AlignedBuffer rchk_buf(rcheck * T);
+                size_t rpos = 0;
+                for (uint32_t i = erase_n; i < ec.K; ++i) {
+                    rchk_ids.push_back(i);
+                    std::memcpy(rchk_buf.data() + (rpos++) * T, src.data() + static_cast<size_t>(i) * T, T);
+                }
+                uint32_t max_rand_esi = ec.K;
+                for (uint32_t i = 0; i < actual_n; ++i) {
+                    rchk_ids.push_back(rand_esis[i]);
+                    if (rand_esis[i] > max_rand_esi) max_rand_esi = rand_esis[i];
+                    std::memcpy(rchk_buf.data() + (rpos++) * T, rand_out.data() + static_cast<size_t>(i) * T, T);
+                }
+                std::vector<uint32_t> extra_esis;
+                extra_esis.reserve(kExtraOv);
+                const uint32_t ov_base = (max_rand_esi + 1024u + kExtraOv <= max_esi)
+                    ? (max_rand_esi + 1024u)
+                    : (ec.K + 1000000u);
+                for (uint32_t ov = 0; ov < kExtraOv; ++ov) extra_esis.push_back(ov_base + ov);
+                AlignedBuffer extra_out(static_cast<size_t>(kExtraOv) * T);
+                if (raptorq_ffi_encoder_repair_batch(renc, extra_esis.data(), extra_esis.size(), extra_out.data()) != RAPTORQ_FFI_OK) {
+                    std::abort();
+                }
+                for (uint32_t ov = 0; ov < kExtraOv; ++ov) {
+                    rchk_ids.push_back(extra_esis[ov]);
+                    std::memcpy(rchk_buf.data() + (rpos++) * T, extra_out.data() + static_cast<size_t>(ov) * T, T);
+                }
+                AlignedBuffer rrec(payload_bytes);
+                std::memset(rrec.data(), 0xA5, payload_bytes);
+                size_t rused = 0;
+                if (raptorq_ffi_decode_incremental(k16, T, rchk_ids.data(), rchk_buf.data(), rchk_ids.size(), rrec.data(), payload_bytes, &rused) != RAPTORQ_FFI_OK) {
+                    std::abort();
+                }
+                verify_memcmp_or_abort(src.data(), rrec.data(), payload_bytes, "raptorq rand emit verify");
+                raptorq_ffi_encoder_free(renc);
+
+                auto rr = make_sf("cberner_raptorq_plan", "emit_symbol_random", ec.K, ec.S, payload_bytes, ec.scenario, ec.start_id);
+                rr.effective_S = T;
+                rr.latency_p50_us = rst.p50_us;
+                rr.latency_p99_us = rst.p99_us;
+                rr.us_per_symbol = rst.p50_us / static_cast<double>(actual_n);
+                rr.mpps = (rr.us_per_symbol > 0.0) ? (1.0 / rr.us_per_symbol) : 0.0;
+                rr.gbps = payload_gbps(rand_bytes, rst.p50_us);
+                rr.samples = rst.samples;
+                rr.verified = 1;
+                rr.notes = (cap_note.empty() ? "" : (cap_note + "; ")) + "scattered random ESIs count=" + std::to_string(actual_n);
+                emit_sf(rr);
+            }
+        }
     }
 
     // 3) Recovery speed across real-world loss patterns
@@ -925,14 +1109,17 @@ void run_raptorq_streaming_file_suite(
         {"late_join_1b", 2, 1.00, 1000000000u},
     };
 
-    std::vector<SetupCase> rec_shapes;
-    if (verify_only) {
-        rec_shapes = {{1024, 1408}};
-    } else {
-        rec_shapes = {{1024, 1408}, {4096, 1408}, {16384, 1408}, {1024, 65536}, {4096, 65536}};
-    }
+    static constexpr SetupCase kVerifyRecShapes[] = {{1024, 1408}};
+    static constexpr SetupCase kFullRecShapes[] = {
+        {1024, 1408}, {4096, 1408}, {16384, 1408}, {1024, 65536}, {4096, 65536}
+    };
+    const SetupCase* rec_ptr = verify_only ? kVerifyRecShapes : kFullRecShapes;
+    const size_t rec_cnt = verify_only
+        ? (sizeof(kVerifyRecShapes) / sizeof(kVerifyRecShapes[0]))
+        : (sizeof(kFullRecShapes) / sizeof(kFullRecShapes[0]));
 
-    for (const auto& sh : rec_shapes) {
+    for (size_t rsi = 0; rsi < rec_cnt; ++rsi) {
+        const auto& sh = rec_ptr[rsi];
         std::string cap_note;
         const uint16_t T = effective_symbol_size(sh.S, cap_note);
         const uint16_t k16 = static_cast<uint16_t>(sh.K);
@@ -957,8 +1144,10 @@ void run_raptorq_streaming_file_suite(
             }
             if (!esi_ok) {
                 auto r = make_sf("cberner_raptorq_plan", "recovery", sh.K, sh.S, payload_bytes, pat.name, pat.start_id);
+                r.effective_S = T;
                 r.status = "unsupported_horizon";
-                r.notes = "ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)";
+                r.notes = (cap_note.empty() ? "" : (cap_note + "; ")) +
+                          "ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)";
                 emit_sf(r);
                 continue;
             }
@@ -988,16 +1177,20 @@ void run_raptorq_streaming_file_suite(
             }
             verify_memcmp_or_abort(src.data(), rec.data(), payload_bytes, "raptorq sf cal");
 
-            LatencyStats st = run_timed_guarded([&]() {
-                if (raptorq_ffi_decode_batch(k16, T, tr.received_ids.data(), all_pkts.data(),
-                                             needed, rec.data(), payload_bytes) != RAPTORQ_FFI_OK) {
-                    std::abort();
-                }
-                do_not_optimize_ptr(rec.data());
-            }, budget);
-            verify_memcmp_or_abort(src.data(), rec.data(), payload_bytes, "raptorq sf timed");
+            LatencyStats st = run_timed_verified_guarded(
+                [&]() { std::memset(rec.data(), 0xA5, payload_bytes); },
+                [&]() {
+                    if (raptorq_ffi_decode_batch(k16, T, tr.received_ids.data(), all_pkts.data(),
+                                                 needed, rec.data(), payload_bytes) != RAPTORQ_FFI_OK) {
+                        std::abort();
+                    }
+                    do_not_optimize_ptr(rec.data());
+                },
+                [&]() { verify_memcmp_or_abort(src.data(), rec.data(), payload_bytes, "raptorq sf timed"); },
+                budget);
 
             auto r = make_sf("cberner_raptorq_plan", "recovery", sh.K, sh.S, payload_bytes, pat.name, pat.start_id);
+            r.effective_S = T;
             r.latency_p50_us = st.p50_us;
             r.latency_p99_us = st.p99_us;
             r.us_per_symbol = st.p50_us / static_cast<double>(sh.K);
@@ -1018,16 +1211,22 @@ void run_raptorq_streaming_file_suite(
 int main(int argc, char** argv) {
     CliArgs args = parse_cli(argc, argv);
 
+    // Capture process-initial topology ONCE BEFORE pinning the main thread (P0-1)!
+    const CpuTopology& topo = initial_cpu_topology();
+    const int total_phys_cores = static_cast<int>(topo.phys_cpus.size());
+
     const std::string isa = raptorq_ffi_isa_name();
     std::fprintf(stderr, "[bench_raptorq] ISA=%s max_K=%u max_ESI=%u cores=%d verify_only=%d mc_trials=%u\n",
                  isa.c_str(), raptorq_ffi_max_k(), raptorq_ffi_max_esi(),
-                 physical_core_count(), args.verify_only ? 1 : 0, args.mc_trials);
+                 total_phys_cores, args.verify_only ? 1 : 0, args.mc_trials);
 
     std::unique_ptr<CsvWriter> writer;
-    if (!args.out_path.empty()) {
+    if (!args.out_path.empty() && !args.sf_only) {
         writer.reset(new CsvWriter(args.out_path, Mode1Row::header(), args.append));
     }
+    bool had_error = false;
     auto emit_row = [&](const Mode1Row& r) {
+        if (r.status == "error") had_error = true;
         if (writer) writer->write_row(r.to_csv());
         std::fprintf(stderr,
             "  [%s/%s] t=%d %s K=%u S=%u loss=%.0f%% hor=%u status=%s setup=%.1fus enc=%.3fGB/s dec=%.3fGB/s ov=+%u v=%d (%s)\n",
@@ -1045,7 +1244,7 @@ int main(int argc, char** argv) {
         budget.max_total_ms = 50.0;
     }
 
-    pin_current_thread_to_cpu(0);
+    pin_current_thread_to_cpu_checked(topo.phys_cpus[0]);
     PlanCache plans;
 
     if (!args.sf_out_path.empty() || args.sf_only) {
@@ -1119,6 +1318,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (had_error) {
+        std::fprintf(stderr, "[FATAL] bench_raptorq encountered one or more status=error rows!\n");
+        return 1;
+    }
     std::fprintf(stderr, "[bench_raptorq] DONE (100%% memcmp verified)\n");
     return 0;
 }

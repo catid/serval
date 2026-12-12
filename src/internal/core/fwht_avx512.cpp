@@ -77,6 +77,14 @@ CHEETAH_FORCE_INLINE bool is_pow2_local(size_t v) noexcept {
     return v != 0u && (v & (v - 1u)) == 0u;
 }
 
+CHEETAH_FORCE_INLINE bool is_right_shifted_overlap_u32(const uint32_t* dst,
+                                                       const uint32_t* rhs,
+                                                       size_t n) noexcept {
+    const uintptr_t d_addr = reinterpret_cast<uintptr_t>(dst);
+    const uintptr_t r_addr = reinterpret_cast<uintptr_t>(rhs);
+    return (r_addr < d_addr) && (((d_addr - r_addr) >> 2u) < n);
+}
+
 // ============================================================================
 // Exact Canonical Reductions (16 x uint32_t ZMM and 8 x uint32_t EVEX YMM)
 // ============================================================================
@@ -562,7 +570,7 @@ void fwht_mod65535_avx512(uint32_t* data, size_t n) noexcept {
     fwht_stages_range_zmm(data, n, tile_n, n, 65535u);
 }
 
-// Alias-safe pointwise modular multiplication (no CHEETAH_RESTRICT: dst == rhs supported).
+// Alias-safe pointwise modular multiplication (dst == rhs and arbitrary left/right overlap supported).
 void mul_mod255_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
     if (n == 0u || dst == nullptr || rhs == nullptr) {
         return;
@@ -570,6 +578,36 @@ void mul_mod255_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexc
     const __m512i v_ffff = _mm512_set1_epi32(0xFFFF);
     const __m512i v_ff = _mm512_set1_epi32(0xFF);
     const __m512i v_one = _mm512_set1_epi32(1);
+
+    if (is_right_shifted_overlap_u32(dst, rhs, n)) {
+        size_t rem = n;
+        while (rem >= 32u) {
+            rem -= 32u;
+            const __m512i a0 = canon_mod255_zmm(_mm512_loadu_si512(dst + rem), v_ffff, v_ff, v_one);
+            const __m512i b0 = canon_mod255_zmm(_mm512_loadu_si512(rhs + rem), v_ffff, v_ff, v_one);
+            const __m512i a1 =
+                canon_mod255_zmm(_mm512_loadu_si512(dst + rem + 16u), v_ffff, v_ff, v_one);
+            const __m512i b1 =
+                canon_mod255_zmm(_mm512_loadu_si512(rhs + rem + 16u), v_ffff, v_ff, v_one);
+            const __m512i r1 = mul_canon_mod255_zmm(a1, b1, v_ff, v_one);
+            const __m512i r0 = mul_canon_mod255_zmm(a0, b0, v_ff, v_one);
+            _mm512_storeu_si512(dst + rem + 16u, r1);
+            _mm512_storeu_si512(dst + rem, r0);
+        }
+        if (rem >= 16u) {
+            rem -= 16u;
+            const __m512i a = canon_mod255_zmm(_mm512_loadu_si512(dst + rem), v_ffff, v_ff, v_one);
+            const __m512i b = canon_mod255_zmm(_mm512_loadu_si512(rhs + rem), v_ffff, v_ff, v_one);
+            _mm512_storeu_si512(dst + rem, mul_canon_mod255_zmm(a, b, v_ff, v_one));
+        }
+        if (rem > 0u) {
+            const __mmask16 k = static_cast<__mmask16>((uint32_t{1u} << rem) - 1u);
+            const __m512i a = canon_mod255_zmm(_mm512_maskz_loadu_epi32(k, dst), v_ffff, v_ff, v_one);
+            const __m512i b = canon_mod255_zmm(_mm512_maskz_loadu_epi32(k, rhs), v_ffff, v_ff, v_one);
+            _mm512_mask_storeu_epi32(dst, k, mul_canon_mod255_zmm(a, b, v_ff, v_one));
+        }
+        return;
+    }
 
     size_t i = 0u;
     for (; n - i >= 32u; i += 32u) {
@@ -601,6 +639,34 @@ void mul_mod65535_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noe
     }
     const __m512i v_ffff = _mm512_set1_epi32(0xFFFF);
     const __m512i v_one = _mm512_set1_epi32(1);
+
+    if (is_right_shifted_overlap_u32(dst, rhs, n)) {
+        size_t rem = n;
+        while (rem >= 32u) {
+            rem -= 32u;
+            const __m512i a0 = canon_mod65535_zmm(_mm512_loadu_si512(dst + rem), v_ffff);
+            const __m512i b0 = canon_mod65535_zmm(_mm512_loadu_si512(rhs + rem), v_ffff);
+            const __m512i a1 = canon_mod65535_zmm(_mm512_loadu_si512(dst + rem + 16u), v_ffff);
+            const __m512i b1 = canon_mod65535_zmm(_mm512_loadu_si512(rhs + rem + 16u), v_ffff);
+            const __m512i r1 = mul_canon_mod65535_zmm(a1, b1, v_ffff, v_one);
+            const __m512i r0 = mul_canon_mod65535_zmm(a0, b0, v_ffff, v_one);
+            _mm512_storeu_si512(dst + rem + 16u, r1);
+            _mm512_storeu_si512(dst + rem, r0);
+        }
+        if (rem >= 16u) {
+            rem -= 16u;
+            const __m512i a = canon_mod65535_zmm(_mm512_loadu_si512(dst + rem), v_ffff);
+            const __m512i b = canon_mod65535_zmm(_mm512_loadu_si512(rhs + rem), v_ffff);
+            _mm512_storeu_si512(dst + rem, mul_canon_mod65535_zmm(a, b, v_ffff, v_one));
+        }
+        if (rem > 0u) {
+            const __mmask16 k = static_cast<__mmask16>((uint32_t{1u} << rem) - 1u);
+            const __m512i a = canon_mod65535_zmm(_mm512_maskz_loadu_epi32(k, dst), v_ffff);
+            const __m512i b = canon_mod65535_zmm(_mm512_maskz_loadu_epi32(k, rhs), v_ffff);
+            _mm512_mask_storeu_epi32(dst, k, mul_canon_mod65535_zmm(a, b, v_ffff, v_one));
+        }
+        return;
+    }
 
     size_t i = 0u;
     for (; n - i >= 32u; i += 32u) {

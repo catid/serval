@@ -114,8 +114,26 @@ void fwht_mod65535_scalar(uint32_t* data, size_t n) noexcept {
     }
 }
 
+namespace {
+
+inline bool is_right_shifted_overlap_u32(const uint32_t* dst,
+                                         const uint32_t* rhs,
+                                         size_t n) noexcept {
+    const uintptr_t d_addr = reinterpret_cast<uintptr_t>(dst);
+    const uintptr_t r_addr = reinterpret_cast<uintptr_t>(rhs);
+    return (r_addr < d_addr) && (((d_addr - r_addr) >> 2u) < n);
+}
+
+}  // namespace
+
 void mul_mod255_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
     if (!dst || !rhs || n == 0u) {
+        return;
+    }
+    if (is_right_shifted_overlap_u32(dst, rhs, n)) {
+        for (size_t i = n; i-- > 0u;) {
+            dst[i] = mul_mod255(canon_mod255(dst[i]), canon_mod255(rhs[i]));
+        }
         return;
     }
     for (size_t i = 0u; i < n; ++i) {
@@ -125,6 +143,12 @@ void mul_mod255_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexc
 
 void mul_mod65535_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
     if (!dst || !rhs || n == 0u) {
+        return;
+    }
+    if (is_right_shifted_overlap_u32(dst, rhs, n)) {
+        for (size_t i = n; i-- > 0u;) {
+            dst[i] = mul_mod65535(canon_mod65535(dst[i]), canon_mod65535(rhs[i]));
+        }
         return;
     }
     for (size_t i = 0u; i < n; ++i) {

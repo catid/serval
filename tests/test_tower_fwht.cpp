@@ -51,6 +51,7 @@ static_assert(std::is_same_v<cheetah::StreamDecoder, serval::StreamDecoder>);
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -59,6 +60,12 @@ static_assert(std::is_same_v<cheetah::StreamDecoder, serval::StreamDecoder>);
 # define CHEETAH_TEST_HAS_SERVAL_C_H 1
 #else
 # define CHEETAH_TEST_HAS_SERVAL_C_H 0
+#endif
+
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+namespace serval::detail {
+void test_build_gf16_log_exp_tables(Gf16LogExpTables& out, bool force_fallback) noexcept;
+}  // namespace serval::detail
 #endif
 
 namespace {
@@ -162,7 +169,94 @@ void test_gf16_tables_concurrent_first_init() {
     for (auto& th : threads) {
         th.join();
     }
-    std::printf("[PASS] Concurrent first publication of gf16_log_exp_tables() (%u threads)\n", kWorkers);
+
+    // Build exact serial reference via direct gf16_mul(cur, gen) and verify all
+    // 65,536 log_table + 131,072 exp_table entries bit-for-bit (Astra #1300 Safeguard 1).
+    auto ref = std::make_unique<Gf16LogExpTables>();
+    constexpr uint16_t kExpectedGen = 0x0108u;
+    ref->generator = kExpectedGen;
+    ref->log_table[0] = 0u;
+    uint16_t cur = 1u;
+    for (uint32_t i = 0u; i < kMod65535; ++i) {
+        ref->exp_table[i] = cur;
+        ref->exp_table[i + kMod65535] = cur;
+        ref->log_table[cur] = static_cast<uint16_t>(i);
+        cur = gf16_mul(cur, kExpectedGen);
+    }
+    REQUIRE(cur == 1u);
+    ref->exp_table[131070] = 1u;
+    ref->exp_table[131071] = kExpectedGen;
+
+    auto verify_tables_exact = [&](const Gf16LogExpTables& got) {
+        REQUIRE(got.generator == kExpectedGen);
+        REQUIRE(got.log_table[0] == 0u);
+        REQUIRE(got.log_table[1] == 0u);
+        REQUIRE(got.exp_table[0] == 1u);
+        REQUIRE(got.exp_table[1] == kExpectedGen);
+        REQUIRE(got.exp_table[65534] == gf16_inv(kExpectedGen));
+        REQUIRE(got.exp_table[65535] == 1u);
+        REQUIRE(got.exp_table[131069] == got.exp_table[65534]);
+        REQUIRE(got.exp_table[131070] == 1u);
+        REQUIRE(got.exp_table[131071] == kExpectedGen);
+        for (uint32_t i = 0u; i < 65536u; ++i) {
+            REQUIRE(got.log_table[i] == ref->log_table[i]);
+        }
+        for (uint32_t i = 0u; i < 131072u; ++i) {
+            REQUIRE(got.exp_table[i] == ref->exp_table[i]);
+        }
+    };
+
+    const Gf16LogExpTables& live_tbl = gf16_log_exp_tables();
+    verify_tables_exact(live_tbl);
+
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+    // Verify 256-lane scale_gf16 builder across ALL supported host ISAs + local non-log fallback,
+    // starting from 0xAA-poisoned tables so every single entry (incl. log_table[0..1], tail slots)
+    // is proven explicitly written (never relying on zero-initialized BSS).
+    const IsaLevel all_isas[] = {
+        IsaLevel::Scalar,
+        IsaLevel::Neon,
+        IsaLevel::Ssse3,
+        IsaLevel::Avx128,
+        IsaLevel::Avx2,
+        IsaLevel::Avx2Gfni,
+        IsaLevel::Avx512,
+        IsaLevel::Avx512Gfni,
+    };
+    auto probe = std::make_unique<Gf16LogExpTables>();
+    auto poison_tables = [](Gf16LogExpTables& t) {
+        t.generator = 0xAAAAu;
+        std::memset(t.log_table, 0xAA, sizeof(t.log_table));
+        std::memset(t.exp_table, 0xAA, sizeof(t.exp_table));
+    };
+    uint32_t checked_isas = 0u;
+    for (IsaLevel isa : all_isas) {
+        if (!isa_supported(isa)) {
+            continue;
+        }
+        ScopedIsaOverride guard(isa);
+        REQUIRE(active_isa() == isa);
+        poison_tables(*probe);
+        serval::detail::test_build_gf16_log_exp_tables(*probe, /*force_fallback=*/false);
+        verify_tables_exact(*probe);
+        ++checked_isas;
+    }
+    REQUIRE(checked_isas >= 1u);
+    REQUIRE(!has_forced_isa());
+
+    // Local non-log split-nibble fallback (used in partial tower-only builds without kernels.cmake).
+    poison_tables(*probe);
+    serval::detail::test_build_gf16_log_exp_tables(*probe, /*force_fallback=*/true);
+    verify_tables_exact(*probe);
+
+    std::printf("[PASS] Concurrent first publication of gf16_log_exp_tables() (%u threads; "
+                "all 65536 log + 131072 exp verified bit-exact across %u ISAs + local fallback)\n",
+                kWorkers, checked_isas);
+#else
+    std::printf("[PASS] Concurrent first publication of gf16_log_exp_tables() (%u threads; "
+                "all 65536 log + 131072 exp verified bit-exact)\n",
+                kWorkers);
+#endif
 }
 
 // ============================================================================

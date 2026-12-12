@@ -5,6 +5,54 @@ package serval
 
 /*
 #include <serval/serval_c.h>
+#include <string.h>
+
+typedef struct {
+	serval_status_t status;
+	serval_fountain_decode_stats_t stats;
+} serval_go_fountain_decode_result_t;
+
+// Value-passing wrappers avoid Go pointer-escape heap allocations for cfg/stats
+// on stateless decode hot paths (FountainDecodeBlockContiguous with nil packetLens).
+static inline size_t serval_go_fountain_decode_block_scratch_bytes_val(
+	uint32_t k,
+	size_t packet_bytes,
+	uint32_t packet_count,
+	int has_cfg,
+	serval_fountain_config_t cfg_val,
+	uint32_t max_threads
+) {
+	return serval_fountain_decode_block_scratch_bytes(
+		k, packet_bytes, packet_count, has_cfg ? &cfg_val : NULL, max_threads);
+}
+
+static inline serval_go_fountain_decode_result_t serval_go_fountain_decode_block_contiguous_val(
+	uint32_t k,
+	size_t packet_bytes,
+	int has_cfg,
+	serval_fountain_config_t cfg_val,
+	const uint32_t* packet_ids,
+	const uint8_t* packets_data,
+	size_t packets_bytes,
+	size_t in_row_stride,
+	const size_t* packet_lens,
+	uint32_t packet_count,
+	uint8_t* out_data,
+	size_t out_bytes,
+	size_t out_row_stride,
+	serval_thread_pool_t* pool,
+	void* scratch,
+	size_t scratch_bytes
+) {
+	serval_go_fountain_decode_result_t res;
+	memset(&res, 0, sizeof(res));
+	res.status = serval_fountain_decode_block_contiguous(
+		k, packet_bytes, has_cfg ? &cfg_val : NULL,
+		packet_ids, packets_data, packets_bytes, in_row_stride, packet_lens,
+		packet_count, out_data, out_bytes, out_row_stride, pool, scratch, scratch_bytes,
+		&res.stats);
+	return res;
+}
 */
 import "C"
 
@@ -59,6 +107,33 @@ func (r FountainDecodeRegime) String() string {
 	}
 }
 
+// FountainCachePolicy controls the Mode 1 FountainEncoder persistent workspace
+// memory footprint vs cold random-access emission speed tradeoff.
+type FountainCachePolicy uint32
+
+const (
+	// FountainCacheFull is the default (~3.01x block RAM): full epoch + DFS + micro cache.
+	FountainCacheFull FountainCachePolicy = C.SERVAL_FOUNTAIN_CACHE_FULL
+	// FountainCacheNoDFS omits the persistent DFS cache (~2.01x block RAM).
+	FountainCacheNoDFS FountainCachePolicy = C.SERVAL_FOUNTAIN_CACHE_NO_DFS
+	// FountainCacheMinimal stores only the canonical polynomial and mask (~1.004x block RAM).
+	FountainCacheMinimal FountainCachePolicy = C.SERVAL_FOUNTAIN_CACHE_MINIMAL
+)
+
+// String returns the human-readable cache policy name.
+func (p FountainCachePolicy) String() string {
+	switch p {
+	case FountainCacheFull:
+		return "Full"
+	case FountainCacheNoDFS:
+		return "NoDFS"
+	case FountainCacheMinimal:
+		return "Minimal"
+	default:
+		return fmt.Sprintf("UnknownCachePolicy(%d)", uint32(p))
+	}
+}
+
 // FountainConfig configures Mode 1 FountainEncoder and FountainDecoder handles.
 //
 // IMPORTANT: Always construct a FountainConfig starting from
@@ -77,6 +152,10 @@ type FountainConfig struct {
 	SparseDirectMaxCount        uint32
 	SingleEmitCacheRows         uint32
 	NumThreads                  uint32
+	// IncrementalEpochRebase enables opt-in double-buffered incremental GF(2^16)
+	// Tier-3 epoch rebasing on FountainEncoder (default false = +0 B workspace).
+	// Ignored by FountainDecoder, FountainDecodeBlock*, and FountainDecodePlan.
+	IncrementalEpochRebase bool
 }
 
 // DefaultFountainConfig returns the frozen v1 default Mode 1 configuration.
@@ -125,6 +204,19 @@ func (c FountainConfig) WithSparseDirectMaxCount(n uint32) FountainConfig {
 func (c FountainConfig) WithSingleEmitCacheRows(n uint32) FountainConfig {
 	c.SingleEmitCacheRows = n
 	return c
+}
+
+// WithIncrementalEpochRebase returns a copy of c with IncrementalEpochRebase set.
+func (c FountainConfig) WithIncrementalEpochRebase(enable bool) FountainConfig {
+	c.IncrementalEpochRebase = enable
+	return c
+}
+
+func boolToCInt(b bool) C.int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (c FountainConfig) toC() C.serval_fountain_config_t {
@@ -182,6 +274,30 @@ func NewFountainPacketHeader(blockID, packetID, k uint32, payloadBytes int) (Fou
 	}, nil
 }
 
+// Validate checks all structural Mode 1 header invariants matching
+// serval_fountain_header_validate: 1 <= K <= FountainMaxK, PayloadBytes >= 1
+// with align_up(PayloadBytes, 4) representable in uintptr/size_t, and PacketID
+// within the 2^32 coordinate horizon. (On 64-bit LP64 this is identical to
+// legacy fixed-header serval_fountain_header_deserialize; on 32-bit ILP32 it
+// additionally rejects PayloadBytes > 0xFFFFFFFC whose align_up(S, 4) overflows
+// 32-bit size_t.)
+func (h FountainPacketHeader) Validate() error {
+	if h.K == 0 || h.K > FountainMaxK {
+		return newError("FountainPacketHeader.Validate", StatusInvalidArgument, "k out of range [1, FountainMaxK]")
+	}
+	if h.PayloadBytes == 0 || uint64(h.PayloadBytes) > uint64(^uint(0)-3) {
+		return newError("FountainPacketHeader.Validate", StatusInvalidArgument, "payloadBytes must be >= 1 and align_up(S,4) representable")
+	}
+	if h.PacketID >= h.K {
+		t := nextPow2Uint64(h.K)
+		rIdx := uint64(h.PacketID - h.K)
+		if t+rIdx >= FountainInvalidCoord {
+			return newError("FountainPacketHeader.Validate", StatusInvalidArgument, "packetID exceeds 2^32 coordinate horizon")
+		}
+	}
+	return nil
+}
+
 // Encode encodes h into its canonical 16-byte little-endian fixed array (zero allocations).
 func (h FountainPacketHeader) Encode() [FountainHeaderBytes]byte {
 	var out [FountainHeaderBytes]byte
@@ -192,13 +308,17 @@ func (h FountainPacketHeader) Encode() [FountainHeaderBytes]byte {
 	return out
 }
 
-// MarshalBinary implements encoding.BinaryMarshaler, returning a 16-byte LE slice.
+// MarshalBinary implements encoding.BinaryMarshaler, validating h and returning a 16-byte LE slice.
 func (h FountainPacketHeader) MarshalBinary() ([]byte, error) {
+	if err := h.Validate(); err != nil {
+		return nil, newError("FountainPacketHeader.MarshalBinary", StatusInvalidArgument, err.Error())
+	}
 	out := h.Encode()
 	return out[:], nil
 }
 
-// UnmarshalBinary implements encoding.BinaryUnmarshaler, requiring an exact 16-byte LE slice.
+// UnmarshalBinary implements encoding.BinaryUnmarshaler, requiring an exact 16-byte LE slice
+// with semantically valid header fields.
 func (h *FountainPacketHeader) UnmarshalBinary(data []byte) error {
 	if h == nil {
 		return newError("FountainPacketHeader.UnmarshalBinary", StatusInvalidArgument, "nil receiver")
@@ -214,11 +334,12 @@ func (h *FountainPacketHeader) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
-// UnmarshalFountainPacketHeader decodes the first 16 bytes of b as a little-endian
-// Mode 1 packet header (accepts buffers >= 16 bytes for prefix framing).
-func UnmarshalFountainPacketHeader(b []byte) (FountainPacketHeader, error) {
+// UnmarshalFountainPacketHeaderRaw decodes the first 16 bytes of b as a raw
+// little-endian Mode 1 header WITHOUT semantic field validation.
+// Prefer UnmarshalFountainPacketHeader for untrusted wire inputs.
+func UnmarshalFountainPacketHeaderRaw(b []byte) (FountainPacketHeader, error) {
 	if len(b) < FountainHeaderBytes {
-		return FountainPacketHeader{}, newError("UnmarshalFountainPacketHeader", StatusInvalidSize, "buffer shorter than 16 bytes")
+		return FountainPacketHeader{}, newError("UnmarshalFountainPacketHeaderRaw", StatusInvalidSize, "buffer shorter than 16 bytes")
 	}
 	return FountainPacketHeader{
 		BlockID:      binary.LittleEndian.Uint32(b[0:4]),
@@ -226,6 +347,26 @@ func UnmarshalFountainPacketHeader(b []byte) (FountainPacketHeader, error) {
 		K:            binary.LittleEndian.Uint32(b[8:12]),
 		PayloadBytes: binary.LittleEndian.Uint32(b[12:16]),
 	}, nil
+}
+
+// UnmarshalFountainPacketHeader decodes and semantically validates the first
+// 16 bytes of b as a little-endian Mode 1 packet header (accepts buffers >= 16
+// bytes for prefix framing; rejects K == 0, K > FountainMaxK, PayloadBytes == 0,
+// and out-of-domain PacketID with ErrInvalidArgument).
+func UnmarshalFountainPacketHeader(b []byte) (FountainPacketHeader, error) {
+	if len(b) < FountainHeaderBytes {
+		return FountainPacketHeader{}, newError("UnmarshalFountainPacketHeader", StatusInvalidSize, "buffer shorter than 16 bytes")
+	}
+	parsed := FountainPacketHeader{
+		BlockID:      binary.LittleEndian.Uint32(b[0:4]),
+		PacketID:     binary.LittleEndian.Uint32(b[4:8]),
+		K:            binary.LittleEndian.Uint32(b[8:12]),
+		PayloadBytes: binary.LittleEndian.Uint32(b[12:16]),
+	}
+	if err := parsed.Validate(); err != nil {
+		return FountainPacketHeader{}, newError("UnmarshalFountainPacketHeader", StatusInvalidArgument, err.Error())
+	}
+	return parsed, nil
 }
 
 // ============================================================================
@@ -363,6 +504,108 @@ func FountainRepairWireBytesForIndex(packetBytes int, k, repairIdx uint32) int {
 	return n
 }
 
+// FountainEncoderWorkspaceBytesWithPolicy returns the persistent workspace byte
+// footprint required by a Mode 1 encoder for (k, packetBytes, cfg, policy),
+// including cfg.IncrementalEpochRebase when cfg != nil, or 0 on invalid
+// arguments/policy/overflow/ABI mismatch.
+func FountainEncoderWorkspaceBytesWithPolicy(k uint32, packetBytes int, cfg *FountainConfig, policy FountainCachePolicy) int {
+	if ensureABI() != nil {
+		return 0
+	}
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return 0
+	}
+	var cCfgPtr *C.serval_fountain_config_t
+	var cCfg C.serval_fountain_config_t
+	var incRebase C.int
+	if cfg != nil {
+		cCfg = cfg.toC()
+		cCfgPtr = &cCfg
+		incRebase = boolToCInt(cfg.IncrementalEpochRebase)
+	}
+	recordLayoutBridgeCall()
+	n, ok := sizeToInt(C.serval_fountain_encoder_workspace_bytes_ex(
+		C.uint32_t(k), s, cCfgPtr, C.serval_fountain_cache_policy_t(policy), incRebase))
+	if !ok {
+		return 0
+	}
+	return n
+}
+
+// FountainEncoderEmitScratchBytesWithPolicy returns the temporary emit scratch
+// bytes required by a Mode 1 encoder for (k, packetBytes, maxThreads, policy),
+// or 0 on invalid arguments/policy/overflow/ABI mismatch.
+func FountainEncoderEmitScratchBytesWithPolicy(k uint32, packetBytes int, maxThreads uint32, policy FountainCachePolicy) int {
+	if ensureABI() != nil {
+		return 0
+	}
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return 0
+	}
+	n, ok := sizeToInt(C.serval_fountain_encoder_emit_scratch_bytes_with_policy(
+		C.uint32_t(k), s, C.uint32_t(maxThreads), C.serval_fountain_cache_policy_t(policy)))
+	if !ok {
+		return 0
+	}
+	return n
+}
+
+// FountainEncoderConstEmitScratchBytes returns an alignment-independent sufficient
+// scratch size for EmitRepairConst / EmitRepairConstTo, or 0 on error.
+func FountainEncoderConstEmitScratchBytes(k uint32, packetBytes int, maxThreads uint32) int {
+	if ensureABI() != nil {
+		return 0
+	}
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return 0
+	}
+	n, ok := sizeToInt(C.serval_fountain_encoder_const_emit_scratch_bytes(
+		C.uint32_t(k), s, C.uint32_t(maxThreads)))
+	if !ok {
+		return 0
+	}
+	return n
+}
+
+// FountainEncoderConstEmitBatchScratchBytes returns an alignment-independent sufficient
+// scratch size for EmitRepairBatchConst / EmitRepairBatchConstTo, or 0 on error.
+func FountainEncoderConstEmitBatchScratchBytes(k uint32, packetBytes int, count, maxThreads uint32) int {
+	if ensureABI() != nil {
+		return 0
+	}
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return 0
+	}
+	n, ok := sizeToInt(C.serval_fountain_encoder_const_emit_batch_scratch_bytes(
+		C.uint32_t(k), s, C.uint32_t(count), C.uint32_t(maxThreads)))
+	if !ok {
+		return 0
+	}
+	return n
+}
+
+// FountainEncoderConstEmitSetScratchBytes returns an alignment-independent sufficient
+// scratch size for EmitRepairSetConst / EmitRepairSetConstTo (0 when count == 0 or error).
+func FountainEncoderConstEmitSetScratchBytes(k uint32, packetBytes int, count, maxThreads uint32) int {
+	if ensureABI() != nil {
+		return 0
+	}
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return 0
+	}
+	n, ok := sizeToInt(C.serval_fountain_encoder_const_emit_set_scratch_bytes(
+		C.uint32_t(k), s, C.uint32_t(count), C.uint32_t(maxThreads)))
+	if !ok {
+		return 0
+	}
+	return n
+}
+
 // ============================================================================
 // Mode 1: FountainEncoder
 // ============================================================================
@@ -370,11 +613,26 @@ func FountainRepairWireBytesForIndex(packetBytes int, k, repairIdx uint32) int {
 const smallBatchLenCap = 64
 
 type fountainEncoderState struct {
-	mu        sync.Mutex
-	ptr       *C.serval_fountain_encoder_t
-	id        uint64
-	written   C.size_t                   // mutex-protected cgo out-slot avoiding per-call heap escape
-	batchLens [smallBatchLenCap]C.size_t // mutex-protected reusable cgo out-buffer for <= 64-packet batches
+	mu            sync.RWMutex
+	ptr           *C.serval_fountain_encoder_t
+	id            uint64
+	activeIndexes int64                      // number of live FountainRandomRepairIndex handles borrowing ptr
+	written       C.size_t                   // write-lock-protected cgo out-slot avoiding per-call heap escape
+	batchLens     [smallBatchLenCap]C.size_t // write-lock-protected reusable cgo out-buffer for <= 64-packet batches
+
+	// Reusable scratch (write-lock-protected; zeroed and released on Close/finalize).
+	// Concurrent const-emit methods hold RLock and MUST NEVER touch these fields.
+	stage []byte     // packed K*S rows for EncodeBlock([][]byte)
+	lens  []C.size_t // > 64-entry written-length tables
+}
+
+func borrowedByIndexError(op string) error {
+	return newError(op, StatusInvalidArgument, "encoder is borrowed by an active FountainRandomRepairIndex")
+}
+
+func (st *fountainEncoderState) scrubScratchLocked() {
+	scrubBytes(&st.stage)
+	scrubSizes(&st.lens)
 }
 
 func (st *fountainEncoderState) finalize() {
@@ -386,19 +644,24 @@ func (st *fountainEncoderState) finalize() {
 		st.ptr = nil
 		destroyed = true
 	}
+	st.scrubScratchLocked()
 	id := st.id
 	st.mu.Unlock()
 	if destroyed {
-		notifyFinalizedForTest("FountainEncoder", id, status)
+		notifyFinalizedForTest("FountainEncoder", id, Status(status))
 	}
 }
 
 // FountainEncoder encodes a block of K source packets of S bytes into rateless
 // repair packets spanning up to 2^32 - T unique repair indices.
 //
-// Methods are serialized via an internal mutex on a shared heap-allocated state
+// Methods are protected by an internal RWMutex on a shared heap-allocated state
 // so accidental value copies or concurrent Close() calls cannot double-free or
-// use-after-free. Always call Close() when done.
+// use-after-free. Mutating methods (Reset, AddSourcePacket, FinalizeSource,
+// EncodeBlock*, EmitRepair*, Close) serialize exclusively; read-only accessors
+// and concurrent const-emit methods (EmitRepair*Const*) acquire a shared read
+// lock so multiple goroutines can emit repairs in parallel on a finalized
+// encoder. Always call Close() when done.
 type FountainEncoder struct {
 	state *fountainEncoderState
 }
@@ -416,13 +679,16 @@ func NewFountainEncoder(k uint32, packetBytes int, cfg *FountainConfig) (*Founta
 
 	var cCfgPtr *C.serval_fountain_config_t
 	var cCfg C.serval_fountain_config_t
+	var incRebase C.int
 	if cfg != nil {
 		cCfg = cfg.toC()
 		cCfgPtr = &cCfg
+		incRebase = boolToCInt(cfg.IncrementalEpochRebase)
 	}
 
 	var raw *C.serval_fountain_encoder_t
-	status := cBridgeFountainEncoderCreate(C.uint32_t(k), s, cCfgPtr, &raw)
+	status := cBridgeFountainEncoderCreateEx(
+		C.uint32_t(k), s, cCfgPtr, C.SERVAL_FOUNTAIN_CACHE_FULL, incRebase, nil, &raw)
 	if status != C.SERVAL_STATUS_OK {
 		return nil, statusToError("NewFountainEncoder", status)
 	}
@@ -430,13 +696,88 @@ func NewFountainEncoder(k uint32, packetBytes int, cfg *FountainConfig) (*Founta
 		return nil, newError("NewFountainEncoder", StatusInternalError, "C create returned nil handle")
 	}
 
-	st := &fountainEncoderState{ptr: raw, id: nextHandleID.Add(1)}
+	st := &fountainEncoderState{ptr: raw, id: nextHandleIDForTest()}
+	runtime.SetFinalizer(st, (*fountainEncoderState).finalize)
+	return &FountainEncoder{state: st}, nil
+}
+
+// NewFountainEncoderWithPolicy creates a Mode 1 encoder with an explicit
+// persistent cache policy (FountainCacheFull, FountainCacheNoDFS, or FountainCacheMinimal).
+func NewFountainEncoderWithPolicy(k uint32, packetBytes int, cfg *FountainConfig, policy FountainCachePolicy) (*FountainEncoder, error) {
+	if err := ensureABI(); err != nil {
+		return nil, err
+	}
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return nil, newError("NewFountainEncoderWithPolicy", StatusInvalidSize, "negative packetBytes")
+	}
+	var cCfgPtr *C.serval_fountain_config_t
+	var cCfg C.serval_fountain_config_t
+	var incRebase C.int
+	if cfg != nil {
+		cCfg = cfg.toC()
+		cCfgPtr = &cCfg
+		incRebase = boolToCInt(cfg.IncrementalEpochRebase)
+	}
+	var raw *C.serval_fountain_encoder_t
+	status := cBridgeFountainEncoderCreateEx(
+		C.uint32_t(k), s, cCfgPtr, C.serval_fountain_cache_policy_t(policy), incRebase, nil, &raw)
+	if status != C.SERVAL_STATUS_OK {
+		return nil, statusToError("NewFountainEncoderWithPolicy", status)
+	}
+	if raw == nil {
+		return nil, newError("NewFountainEncoderWithPolicy", StatusInternalError, "C create returned nil handle")
+	}
+	st := &fountainEncoderState{ptr: raw, id: nextHandleIDForTest()}
+	runtime.SetFinalizer(st, (*fountainEncoderState).finalize)
+	return &FountainEncoder{state: st}, nil
+}
+
+// NewFountainEncoderWithPool creates a Mode 1 encoder with an explicit cache
+// policy and optional shared *ThreadPool. If pool is nil, behaves identically to
+// NewFountainEncoderWithPolicy. If pool is non-nil and closed, returns ErrClosed.
+// When pool is non-nil, C retains an internal pool reference and spawns zero
+// private worker threads.
+func NewFountainEncoderWithPool(k uint32, packetBytes int, cfg *FountainConfig, policy FountainCachePolicy, pool *ThreadPool) (*FountainEncoder, error) {
+	if err := ensureABI(); err != nil {
+		return nil, err
+	}
+	poolSt, poolPtr, err := acquirePool(pool, "NewFountainEncoderWithPool")
+	if err != nil {
+		return nil, err
+	}
+	defer releasePool(poolSt)
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return nil, newError("NewFountainEncoderWithPool", StatusInvalidSize, "negative packetBytes")
+	}
+
+	var cCfgPtr *C.serval_fountain_config_t
+	var cCfg C.serval_fountain_config_t
+	var incRebase C.int
+	if cfg != nil {
+		cCfg = cfg.toC()
+		cCfgPtr = &cCfg
+		incRebase = boolToCInt(cfg.IncrementalEpochRebase)
+	}
+	var raw *C.serval_fountain_encoder_t
+	status := cBridgeFountainEncoderCreateEx(
+		C.uint32_t(k), s, cCfgPtr, C.serval_fountain_cache_policy_t(policy), incRebase, poolPtr, &raw)
+	if status != C.SERVAL_STATUS_OK {
+		return nil, statusToError("NewFountainEncoderWithPool", status)
+	}
+	if raw == nil {
+		return nil, newError("NewFountainEncoderWithPool", StatusInternalError, "C create returned nil handle")
+	}
+	st := &fountainEncoderState{ptr: raw, id: nextHandleIDForTest()}
 	runtime.SetFinalizer(st, (*fountainEncoderState).finalize)
 	return &FountainEncoder{state: st}, nil
 }
 
 // Close releases the underlying C encoder handle and any private worker pool.
-// Close is idempotent and safe on nil or zero-value handles.
+// Close is idempotent and safe on nil or zero-value handles. Returns
+// ErrInvalidArgument without closing if an active FountainRandomRepairIndex
+// still borrows this encoder.
 func (e *FountainEncoder) Close() error {
 	if e == nil || e.state == nil {
 		return nil
@@ -450,18 +791,25 @@ func (e *FountainEncoder) Close() error {
 	if st.ptr == nil {
 		return nil
 	}
+	if st.activeIndexes > 0 {
+		return borrowedByIndexError("FountainEncoder.Close")
+	}
 	status := C.serval_fountain_encoder_destroy(st.ptr)
 	if status != C.SERVAL_STATUS_OK {
 		return statusToError("FountainEncoder.Close", status)
 	}
 	st.ptr = nil
+	st.scrubScratchLocked()
 	runtime.SetFinalizer(st, nil)
 	return nil
 }
 
 // Reset transactionally reinitializes the encoder for a new block (k, packetBytes).
-// If cfg is nil, the encoder preserves its existing configuration (including NumThreads).
-// On error, the encoder's prior initialized state remains intact.
+// If cfg is nil, the encoder preserves its existing configuration (including
+// NumThreads, CachePolicy, and IncrementalEpochRebase). If cfg is non-nil,
+// cfg.IncrementalEpochRebase is applied while preserving the existing CachePolicy.
+// On error (including when borrowed by an active FountainRandomRepairIndex),
+// the encoder's prior initialized state remains intact.
 func (e *FountainEncoder) Reset(k uint32, packetBytes int, cfg *FountainConfig) error {
 	if e == nil || e.state == nil {
 		return closedError("FountainEncoder.Reset")
@@ -475,19 +823,60 @@ func (e *FountainEncoder) Reset(k uint32, packetBytes int, cfg *FountainConfig) 
 	if st.ptr == nil {
 		return closedError("FountainEncoder.Reset")
 	}
+	if st.activeIndexes > 0 {
+		return borrowedByIndexError("FountainEncoder.Reset")
+	}
 	s, ok := intToSize(packetBytes)
 	if !ok {
 		return newError("FountainEncoder.Reset", StatusInvalidSize, "negative packetBytes")
 	}
 
-	var cCfgPtr *C.serval_fountain_config_t
-	var cCfg C.serval_fountain_config_t
 	if cfg != nil {
-		cCfg = cfg.toC()
-		cCfgPtr = &cCfg
+		cCfg := cfg.toC()
+		var curPolicy C.serval_fountain_cache_policy_t
+		if pSt := C.serval_fountain_encoder_cache_policy(st.ptr, &curPolicy); pSt != C.SERVAL_STATUS_OK {
+			return statusToError("FountainEncoder.Reset", pSt)
+		}
+		return statusToError("FountainEncoder.Reset",
+			cBridgeFountainEncoderResetEx(st.ptr, C.uint32_t(k), s, &cCfg, curPolicy, boolToCInt(cfg.IncrementalEpochRebase)))
 	}
 	return statusToError("FountainEncoder.Reset",
-		cBridgeFountainEncoderReset(st.ptr, C.uint32_t(k), s, cCfgPtr))
+		cBridgeFountainEncoderReset(st.ptr, C.uint32_t(k), s, nil))
+}
+
+// ResetWithPolicy transactionally reinitializes the encoder for a new block
+// (k, packetBytes) with an explicit persistent cache policy. If cfg is nil,
+// existing configuration (including NumThreads and IncrementalEpochRebase) is
+// preserved. If cfg is non-nil, cfg.IncrementalEpochRebase is applied. On error
+// (including when borrowed by an active FountainRandomRepairIndex), prior
+// initialized state remains intact.
+func (e *FountainEncoder) ResetWithPolicy(k uint32, packetBytes int, cfg *FountainConfig, policy FountainCachePolicy) error {
+	if e == nil || e.state == nil {
+		return closedError("FountainEncoder.ResetWithPolicy")
+	}
+	st := e.state
+	st.mu.Lock()
+	defer func() {
+		st.mu.Unlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return closedError("FountainEncoder.ResetWithPolicy")
+	}
+	if st.activeIndexes > 0 {
+		return borrowedByIndexError("FountainEncoder.ResetWithPolicy")
+	}
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return newError("FountainEncoder.ResetWithPolicy", StatusInvalidSize, "negative packetBytes")
+	}
+	if cfg != nil {
+		cCfg := cfg.toC()
+		return statusToError("FountainEncoder.ResetWithPolicy",
+			cBridgeFountainEncoderResetEx(st.ptr, C.uint32_t(k), s, &cCfg, C.serval_fountain_cache_policy_t(policy), boolToCInt(cfg.IncrementalEpochRebase)))
+	}
+	return statusToError("FountainEncoder.ResetWithPolicy",
+		cBridgeFountainEncoderResetWithPolicy(st.ptr, C.uint32_t(k), s, nil, C.serval_fountain_cache_policy_t(policy)))
 }
 
 // AddSourcePacket ingests one source packet (idx in [0, K), len(data) == PacketBytes)
@@ -504,6 +893,9 @@ func (e *FountainEncoder) AddSourcePacket(idx uint32, data []byte) error {
 	}()
 	if st.ptr == nil {
 		return closedError("FountainEncoder.AddSourcePacket")
+	}
+	if st.activeIndexes > 0 {
+		return borrowedByIndexError("FountainEncoder.AddSourcePacket")
 	}
 	if len(data) == 0 {
 		return newError("FountainEncoder.AddSourcePacket", StatusInvalidSize, "source packet cannot be empty")
@@ -529,6 +921,9 @@ func (e *FountainEncoder) FinalizeSource() error {
 	if st.ptr == nil {
 		return closedError("FountainEncoder.FinalizeSource")
 	}
+	if st.activeIndexes > 0 {
+		return borrowedByIndexError("FountainEncoder.FinalizeSource")
+	}
 	return statusToError("FountainEncoder.FinalizeSource",
 		C.serval_fountain_encoder_finalize_source(st.ptr))
 }
@@ -548,6 +943,9 @@ func (e *FountainEncoder) EncodeBlockFlat(contiguous []byte) error {
 	if st.ptr == nil {
 		return closedError("FountainEncoder.EncodeBlockFlat")
 	}
+	if st.activeIndexes > 0 {
+		return borrowedByIndexError("FountainEncoder.EncodeBlockFlat")
+	}
 	kInt, okK := uint32ToInt(uint32(C.serval_fountain_encoder_source_count(st.ptr)))
 	sInt, okS := sizeToInt(C.serval_fountain_encoder_packet_bytes(st.ptr))
 	total, okMul := checkedMulInt(kInt, sInt)
@@ -562,9 +960,10 @@ func (e *FountainEncoder) EncodeBlockFlat(contiguous []byte) error {
 
 // EncodeBlock bulk-encodes K source packets given as a slice of slices.
 // To comply strictly with cgo pointer rules (GOEXPERIMENT=cgocheck2), this
-// convenience wrapper copies all K rows into a temporary Go-owned contiguous
-// buffer before making a single cgo call. Use EncodeBlockFlat for zero-copy
-// bulk encoding.
+// convenience wrapper copies all K rows into a reusable handle-owned contiguous
+// staging buffer (0 Go heap allocations in steady state while K*S <=
+// MaxRetainedScratchBytes) before making a single cgo call. Use
+// EncodeBlockFlat for zero-copy bulk encoding.
 func (e *FountainEncoder) EncodeBlock(packets [][]byte) error {
 	if e == nil || e.state == nil {
 		return closedError("FountainEncoder.EncodeBlock")
@@ -577,6 +976,9 @@ func (e *FountainEncoder) EncodeBlock(packets [][]byte) error {
 	}()
 	if st.ptr == nil {
 		return closedError("FountainEncoder.EncodeBlock")
+	}
+	if st.activeIndexes > 0 {
+		return borrowedByIndexError("FountainEncoder.EncodeBlock")
 	}
 	kInt, okK := uint32ToInt(uint32(C.serval_fountain_encoder_source_count(st.ptr)))
 	sInt, okS := sizeToInt(C.serval_fountain_encoder_packet_bytes(st.ptr))
@@ -591,7 +993,7 @@ func (e *FountainEncoder) EncodeBlock(packets [][]byte) error {
 	if err := preflightAlloc("FountainEncoder.EncodeBlock", allocPart{kInt, uintptr(sInt)}); err != nil {
 		return err
 	}
-	flat := make([]byte, kInt*sInt)
+	flat := reuseBytes(&st.stage, kInt*sInt)
 	for i, pkt := range packets {
 		copy(flat[i*sInt:(i+1)*sInt], pkt)
 	}
@@ -616,6 +1018,9 @@ func (e *FountainEncoder) EmitRepairTo(repairIdx uint32, dst []byte) (int, error
 	}()
 	if st.ptr == nil {
 		return 0, closedError("FountainEncoder.EmitRepairTo")
+	}
+	if st.activeIndexes > 0 {
+		return 0, borrowedByIndexError("FountainEncoder.EmitRepairTo")
 	}
 	if C.serval_fountain_encoder_finalized(st.ptr) == 0 {
 		return 0, newError("FountainEncoder.EmitRepairTo", StatusInvalidArgument, "encoder not finalized")
@@ -660,6 +1065,9 @@ func (e *FountainEncoder) EmitRepair(repairIdx uint32) ([]byte, error) {
 	if st.ptr == nil {
 		return nil, closedError("FountainEncoder.EmitRepair")
 	}
+	if st.activeIndexes > 0 {
+		return nil, borrowedByIndexError("FountainEncoder.EmitRepair")
+	}
 	if C.serval_fountain_encoder_finalized(st.ptr) == 0 {
 		return nil, newError("FountainEncoder.EmitRepair", StatusInvalidArgument, "encoder not finalized")
 	}
@@ -697,8 +1105,8 @@ func (e *FountainEncoder) EmitRepair(repairIdx uint32) ([]byte, error) {
 // Go-side payload copy. If writtenLens is non-nil, its length must equal count
 // and it receives the exact wire length of each emitted packet (using a
 // reusable mutex-protected [64]C.size_t buffer inside the encoder state for
-// count <= 64 with 0 Go heap allocations, and allocating a temporary []C.size_t
-// above 64).
+// count <= 64, and a reusable handle-owned []C.size_t table above 64; both are
+// 0 Go heap allocations in steady state).
 func (e *FountainEncoder) EmitRepairBatchTo(
 	startRepairIdx, count uint32,
 	dst []byte,
@@ -716,6 +1124,9 @@ func (e *FountainEncoder) EmitRepairBatchTo(
 	}()
 	if st.ptr == nil {
 		return closedError("FountainEncoder.EmitRepairBatchTo")
+	}
+	if st.activeIndexes > 0 {
+		return borrowedByIndexError("FountainEncoder.EmitRepairBatchTo")
 	}
 	strideC, okStride := intToSize(rowStride)
 	if !okStride {
@@ -762,6 +1173,13 @@ func (e *FountainEncoder) EmitRepairBatchTo(
 	if !okExt || len(dst) < needBytes {
 		return newError("FountainEncoder.EmitRepairBatchTo", StatusInvalidSize, "destination buffer too small")
 	}
+	if len(writtenLens) > 0 {
+		wlPtr, wlLen := intsRange(writtenLens)
+		dstPtr, dstLen := bytesRange(dst)
+		if byteRangesOverlap(wlPtr, wlLen, dstPtr, dstLen) {
+			return newError("FountainEncoder.EmitRepairBatchTo", StatusInvalidArgument, "writtenLens overlaps dst")
+		}
+	}
 
 	var cWritten []C.size_t
 	if writtenLens != nil {
@@ -772,7 +1190,7 @@ func (e *FountainEncoder) EmitRepairBatchTo(
 				allocPart{countInt, unsafe.Sizeof(C.size_t(0))}); err != nil {
 				return err
 			}
-			cWritten = make([]C.size_t, countInt)
+			cWritten = reuseSizes(&st.lens, countInt)
 		}
 	}
 
@@ -819,6 +1237,9 @@ func (e *FountainEncoder) EmitRepairBatch(startRepairIdx, count uint32) ([][]byt
 	if st.ptr == nil {
 		return nil, closedError("FountainEncoder.EmitRepairBatch")
 	}
+	if st.activeIndexes > 0 {
+		return nil, borrowedByIndexError("FountainEncoder.EmitRepairBatch")
+	}
 	if count == 0 {
 		status := C.serval_fountain_encoder_emit_repair_batch_contiguous(
 			st.ptr, C.uint32_t(startRepairIdx), 0, nil, 0, 0, nil)
@@ -848,7 +1269,7 @@ func (e *FountainEncoder) EmitRepairBatch(startRepairIdx, count uint32) ([][]byt
 	}
 
 	flat := make([]byte, countInt*strideInt)
-	cWritten := make([]C.size_t, countInt)
+	cWritten := reuseSizes(&st.lens, countInt)
 	status := C.serval_fountain_encoder_emit_repair_batch_contiguous(
 		st.ptr,
 		C.uint32_t(startRepairIdx),
@@ -872,8 +1293,8 @@ func (e *FountainEncoder) EmitRepairBatch(startRepairIdx, count uint32) ([][]byt
 // buffer dst spaced by rowStride bytes (0 -> max repair wire bytes) with no
 // Go-side payload copy. If writtenLens is non-nil, its length must equal
 // len(repairIndices) (using a reusable mutex-protected [64]C.size_t buffer
-// inside the encoder state for <= 64 entries with 0 Go heap allocations, and
-// allocating a temporary []C.size_t above 64).
+// inside the encoder state for <= 64 entries, and a reusable handle-owned
+// []C.size_t table above 64; both are 0 Go heap allocations in steady state).
 func (e *FountainEncoder) EmitRepairSetTo(
 	repairIndices []uint32,
 	dst []byte,
@@ -891,6 +1312,9 @@ func (e *FountainEncoder) EmitRepairSetTo(
 	}()
 	if st.ptr == nil {
 		return closedError("FountainEncoder.EmitRepairSetTo")
+	}
+	if st.activeIndexes > 0 {
+		return borrowedByIndexError("FountainEncoder.EmitRepairSetTo")
 	}
 	strideC, okStride := intToSize(rowStride)
 	if !okStride {
@@ -938,6 +1362,14 @@ func (e *FountainEncoder) EmitRepairSetTo(
 	if !okExt || len(dst) < needBytes {
 		return newError("FountainEncoder.EmitRepairSetTo", StatusInvalidSize, "destination buffer too small")
 	}
+	if len(writtenLens) > 0 {
+		wlPtr, wlLen := intsRange(writtenLens)
+		dstPtr, dstLen := bytesRange(dst)
+		idxPtr, idxLen := uint32sRange(repairIndices)
+		if byteRangesOverlap(wlPtr, wlLen, dstPtr, dstLen) || byteRangesOverlap(wlPtr, wlLen, idxPtr, idxLen) {
+			return newError("FountainEncoder.EmitRepairSetTo", StatusInvalidArgument, "writtenLens overlaps dst or repairIndices")
+		}
+	}
 
 	var cWritten []C.size_t
 	if writtenLens != nil {
@@ -948,7 +1380,7 @@ func (e *FountainEncoder) EmitRepairSetTo(
 				allocPart{len(repairIndices), unsafe.Sizeof(C.size_t(0))}); err != nil {
 				return err
 			}
-			cWritten = make([]C.size_t, len(repairIndices))
+			cWritten = reuseSizes(&st.lens, len(repairIndices))
 		}
 	}
 
@@ -995,6 +1427,9 @@ func (e *FountainEncoder) EmitRepairSet(repairIndices []uint32) ([][]byte, error
 	if st.ptr == nil {
 		return nil, closedError("FountainEncoder.EmitRepairSet")
 	}
+	if st.activeIndexes > 0 {
+		return nil, borrowedByIndexError("FountainEncoder.EmitRepairSet")
+	}
 	countC, okCount := intToUint32(len(repairIndices))
 	if !okCount {
 		return nil, newError("FountainEncoder.EmitRepairSet", StatusInvalidSize, "repairIndices length exceeds uint32")
@@ -1029,7 +1464,7 @@ func (e *FountainEncoder) EmitRepairSet(repairIndices []uint32) ([][]byte, error
 	}
 
 	flat := make([]byte, len(repairIndices)*strideInt)
-	cWritten := make([]C.size_t, len(repairIndices))
+	cWritten := reuseSizes(&st.lens, len(repairIndices))
 	status := C.serval_fountain_encoder_emit_repair_set_contiguous(
 		st.ptr,
 		uint32Ptr(repairIndices),
@@ -1047,6 +1482,503 @@ func (e *FountainEncoder) EmitRepairSet(repairIndices []uint32) ([][]byte, error
 	}
 
 	return sliceSlabWithLens("FountainEncoder.EmitRepairSet", flat, strideInt, cWritten)
+}
+
+// EmitRepairConstTo emits a single repair at repairIdx into dst using the
+// concurrent read-locked const C path (safe to call concurrently from multiple
+// goroutines on the same finalized encoder with disjoint dst and scratch).
+//
+// Pass empty scratch (nil or len(scratch) == 0, e.g., make([]byte, 0)) for
+// call-scoped native scratch allocation, or pass a goroutine-local buffer sized
+// via FountainEncoderConstEmitScratchBytes for zero C heap allocations. Does
+// not mutate encoder caches or EmittedRepairs().
+func (e *FountainEncoder) EmitRepairConstTo(repairIdx uint32, dst []byte, scratch []byte) (int, error) {
+	if e == nil || e.state == nil {
+		return 0, closedError("FountainEncoder.EmitRepairConstTo")
+	}
+	st := e.state
+	st.mu.RLock()
+	defer func() {
+		st.mu.RUnlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return 0, closedError("FountainEncoder.EmitRepairConstTo")
+	}
+	if C.serval_fountain_encoder_finalized(st.ptr) == 0 {
+		return 0, newError("FountainEncoder.EmitRepairConstTo", StatusInvalidArgument, "encoder not finalized")
+	}
+	k := C.serval_fountain_encoder_source_count(st.ptr)
+	s := C.serval_fountain_encoder_packet_bytes(st.ptr)
+	wireC := C.serval_fountain_repair_wire_bytes_for_index(s, k, C.uint32_t(repairIdx))
+	if wireC == 0 {
+		return 0, newError("FountainEncoder.EmitRepairConstTo", StatusCapacityExceeded, "repairIdx out of range")
+	}
+	wireInt, ok := sizeToInt(wireC)
+	if !ok || len(dst) < wireInt {
+		return 0, newError("FountainEncoder.EmitRepairConstTo", StatusInvalidSize, "destination buffer too small")
+	}
+	status := C.serval_fountain_encoder_emit_repair_const(
+		st.ptr,
+		C.uint32_t(repairIdx),
+		bytePtr(dst),
+		C.size_t(len(dst)),
+		nil,
+		scratchVoidPtr(scratch),
+		C.size_t(len(scratch)),
+	)
+	runtime.KeepAlive(dst)
+	runtime.KeepAlive(scratch)
+	if status != C.SERVAL_STATUS_OK {
+		return 0, statusToError("FountainEncoder.EmitRepairConstTo", status)
+	}
+	return wireInt, nil
+}
+
+// EmitRepairConst emits a single repair at repairIdx into a freshly allocated
+// slice using the concurrent const C path (safe across goroutines on the same
+// finalized encoder with disjoint scratch).
+func (e *FountainEncoder) EmitRepairConst(repairIdx uint32, scratch []byte) ([]byte, error) {
+	if e == nil || e.state == nil {
+		return nil, closedError("FountainEncoder.EmitRepairConst")
+	}
+	st := e.state
+	st.mu.RLock()
+	defer func() {
+		st.mu.RUnlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return nil, closedError("FountainEncoder.EmitRepairConst")
+	}
+	if C.serval_fountain_encoder_finalized(st.ptr) == 0 {
+		return nil, newError("FountainEncoder.EmitRepairConst", StatusInvalidArgument, "encoder not finalized")
+	}
+	k := C.serval_fountain_encoder_source_count(st.ptr)
+	s := C.serval_fountain_encoder_packet_bytes(st.ptr)
+	wireC := C.serval_fountain_repair_wire_bytes_for_index(s, k, C.uint32_t(repairIdx))
+	if wireC == 0 {
+		return nil, newError("FountainEncoder.EmitRepairConst", StatusCapacityExceeded, "repairIdx out of range")
+	}
+	wireInt, ok := sizeToInt(wireC)
+	if !ok {
+		return nil, newError("FountainEncoder.EmitRepairConst", StatusInvalidSize, "wire length overflow")
+	}
+	if err := preflightAlloc("FountainEncoder.EmitRepairConst", allocPart{wireInt, 1}); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, wireInt)
+	status := C.serval_fountain_encoder_emit_repair_const(
+		st.ptr,
+		C.uint32_t(repairIdx),
+		bytePtr(buf),
+		C.size_t(len(buf)),
+		nil,
+		scratchVoidPtr(scratch),
+		C.size_t(len(scratch)),
+	)
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(scratch)
+	if status != C.SERVAL_STATUS_OK {
+		return nil, statusToError("FountainEncoder.EmitRepairConst", status)
+	}
+	return buf[:wireInt:wireInt], nil
+}
+
+// EmitRepairBatchConstTo concurrently emits count consecutive repairs into dst
+// spaced by rowStride (0 -> max repair wire bytes) on a finalized encoder
+// without mutating encoder state. Pass pool == nil for 1T execution or a shared
+// *ThreadPool; pass scratch == nil for internal scratch or a per-call buffer
+// sized via FountainEncoderConstEmitBatchScratchBytes.
+func (e *FountainEncoder) EmitRepairBatchConstTo(
+	startRepairIdx, count uint32,
+	dst []byte,
+	rowStride int,
+	writtenLens []int,
+	pool *ThreadPool,
+	scratch []byte,
+) error {
+	const op = "FountainEncoder.EmitRepairBatchConstTo"
+	if e == nil || e.state == nil {
+		return closedError(op)
+	}
+	st := e.state
+	st.mu.RLock()
+	defer func() {
+		st.mu.RUnlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return closedError(op)
+	}
+	poolSt, poolPtr, err := acquirePool(pool, op)
+	if err != nil {
+		return err
+	}
+	defer releasePool(poolSt)
+
+	strideC, okStride := intToSize(rowStride)
+	if !okStride {
+		return newError(op, StatusInvalidSize, "negative rowStride")
+	}
+	countInt, okCount := uint32ToInt(count)
+	if !okCount {
+		return newError(op, StatusInvalidSize, "count exceeds platform int")
+	}
+	if writtenLens != nil && len(writtenLens) != countInt {
+		return newError(op, StatusInvalidSize, "writtenLens length must equal count")
+	}
+	if count == 0 {
+		status := C.serval_fountain_encoder_emit_repair_batch_contiguous_const(
+			st.ptr, C.uint32_t(startRepairIdx), 0, nil, 0, strideC, nil,
+			poolPtr, scratchVoidPtr(scratch), C.size_t(len(scratch)))
+		runtime.KeepAlive(scratch)
+		return statusToError(op, status)
+	}
+	if C.serval_fountain_encoder_finalized(st.ptr) == 0 {
+		return newError(op, StatusInvalidArgument, "encoder not finalized")
+	}
+	k := C.serval_fountain_encoder_source_count(st.ptr)
+	maxRep := uint32(C.serval_fountain_max_repair_count(k))
+	if startRepairIdx >= maxRep || count > maxRep-startRepairIdx {
+		return newError(op, StatusCapacityExceeded, "repair range exceeds 2^32 horizon")
+	}
+	s := C.serval_fountain_encoder_packet_bytes(st.ptr)
+	maxWireInt, okMaxWire := sizeToInt(C.serval_fountain_max_repair_wire_bytes(s))
+	if !okMaxWire || maxWireInt == 0 {
+		return newError(op, StatusInvalidSize, "invalid repair wire size")
+	}
+	effStride := rowStride
+	if effStride == 0 {
+		effStride = maxWireInt
+	}
+	lastWireInt, okLast := sizeToInt(C.serval_fountain_repair_wire_bytes_for_index(s, k, C.uint32_t(startRepairIdx+(count-1))))
+	if !okLast || lastWireInt == 0 || effStride < lastWireInt {
+		return newError(op, StatusInvalidSize, "rowStride shorter than emitted repair wire length")
+	}
+	needBytes, okExt := checkedExtent(countInt, effStride, lastWireInt)
+	if !okExt || len(dst) < needBytes {
+		return newError(op, StatusInvalidSize, "destination buffer too small")
+	}
+
+	var cWritten []C.size_t
+	if writtenLens != nil {
+		wlPtr, wlLen := intsRange(writtenLens)
+		dstPtr, dstLen := bytesRange(dst)
+		scPtr, scLen := bytesRange(scratch)
+		if byteRangesOverlap(wlPtr, wlLen, dstPtr, dstLen) || byteRangesOverlap(wlPtr, wlLen, scPtr, scLen) {
+			return newError(op, StatusInvalidArgument, "writtenLens overlaps dst or scratch")
+		}
+		if err := preflightAlloc(op, allocPart{countInt, unsafe.Sizeof(C.size_t(0))}); err != nil {
+			return err
+		}
+		cWritten = make([]C.size_t, countInt)
+	}
+	status := C.serval_fountain_encoder_emit_repair_batch_contiguous_const(
+		st.ptr,
+		C.uint32_t(startRepairIdx),
+		C.uint32_t(count),
+		bytePtr(dst),
+		C.size_t(len(dst)),
+		strideC,
+		sizePtr(cWritten),
+		poolPtr,
+		scratchVoidPtr(scratch),
+		C.size_t(len(scratch)),
+	)
+	runtime.KeepAlive(dst)
+	runtime.KeepAlive(cWritten)
+	runtime.KeepAlive(scratch)
+	if status != C.SERVAL_STATUS_OK {
+		return statusToError(op, status)
+	}
+	if writtenLens != nil {
+		for i, w := range cWritten {
+			n, ok := sizeToInt(w)
+			if !ok {
+				return newError(op, StatusInternalError, "written length overflow")
+			}
+			writtenLens[i] = n
+		}
+	}
+	return nil
+}
+
+// EmitRepairBatchConst concurrently emits count consecutive repairs into a
+// freshly allocated capacity-clamped slab without mutating encoder state.
+func (e *FountainEncoder) EmitRepairBatchConst(startRepairIdx, count uint32, pool *ThreadPool, scratch []byte) ([][]byte, error) {
+	const op = "FountainEncoder.EmitRepairBatchConst"
+	if e == nil || e.state == nil {
+		return nil, closedError(op)
+	}
+	st := e.state
+	st.mu.RLock()
+	defer func() {
+		st.mu.RUnlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return nil, closedError(op)
+	}
+	poolSt, poolPtr, err := acquirePool(pool, op)
+	if err != nil {
+		return nil, err
+	}
+	defer releasePool(poolSt)
+
+	if count == 0 {
+		status := C.serval_fountain_encoder_emit_repair_batch_contiguous_const(
+			st.ptr, C.uint32_t(startRepairIdx), 0, nil, 0, 0, nil,
+			poolPtr, scratchVoidPtr(scratch), C.size_t(len(scratch)))
+		runtime.KeepAlive(scratch)
+		return nil, statusToError(op, status)
+	}
+	if C.serval_fountain_encoder_finalized(st.ptr) == 0 {
+		return nil, newError(op, StatusInvalidArgument, "encoder not finalized")
+	}
+	k := C.serval_fountain_encoder_source_count(st.ptr)
+	maxRep := uint32(C.serval_fountain_max_repair_count(k))
+	if startRepairIdx >= maxRep || count > maxRep-startRepairIdx {
+		return nil, newError(op, StatusCapacityExceeded, "repair range exceeds 2^32 horizon")
+	}
+	countInt, okCount := uint32ToInt(count)
+	s := C.serval_fountain_encoder_packet_bytes(st.ptr)
+	strideInt, okStride := sizeToInt(C.serval_fountain_max_repair_wire_bytes(s))
+	if !okCount || !okStride || strideInt == 0 {
+		return nil, newError(op, StatusInvalidSize, "batch allocation size overflow")
+	}
+	if err := preflightAlloc(op,
+		allocPart{countInt, uintptr(strideInt)},
+		allocPart{countInt, unsafe.Sizeof(C.size_t(0))},
+		allocPart{countInt, unsafe.Sizeof([]byte(nil))},
+	); err != nil {
+		return nil, err
+	}
+	flat := make([]byte, countInt*strideInt)
+	cWritten := make([]C.size_t, countInt)
+	status := C.serval_fountain_encoder_emit_repair_batch_contiguous_const(
+		st.ptr,
+		C.uint32_t(startRepairIdx),
+		C.uint32_t(count),
+		bytePtr(flat),
+		C.size_t(len(flat)),
+		C.size_t(strideInt),
+		sizePtr(cWritten),
+		poolPtr,
+		scratchVoidPtr(scratch),
+		C.size_t(len(scratch)),
+	)
+	runtime.KeepAlive(flat)
+	runtime.KeepAlive(cWritten)
+	runtime.KeepAlive(scratch)
+	if status != C.SERVAL_STATUS_OK {
+		return nil, statusToError(op, status)
+	}
+	return sliceSlabWithLens(op, flat, strideInt, cWritten)
+}
+
+// EmitRepairSetConstTo concurrently emits an arbitrary set of repair indices
+// into dst spaced by rowStride (0 -> max repair wire bytes) on a finalized
+// encoder without mutating encoder state.
+func (e *FountainEncoder) EmitRepairSetConstTo(
+	repairIndices []uint32,
+	dst []byte,
+	rowStride int,
+	writtenLens []int,
+	pool *ThreadPool,
+	scratch []byte,
+) error {
+	const op = "FountainEncoder.EmitRepairSetConstTo"
+	if e == nil || e.state == nil {
+		return closedError(op)
+	}
+	st := e.state
+	st.mu.RLock()
+	defer func() {
+		st.mu.RUnlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return closedError(op)
+	}
+	poolSt, poolPtr, err := acquirePool(pool, op)
+	if err != nil {
+		return err
+	}
+	defer releasePool(poolSt)
+
+	strideC, okStride := intToSize(rowStride)
+	if !okStride {
+		return newError(op, StatusInvalidSize, "negative rowStride")
+	}
+	countC, okCount := intToUint32(len(repairIndices))
+	if !okCount {
+		return newError(op, StatusInvalidSize, "repairIndices length exceeds uint32")
+	}
+	if writtenLens != nil && len(writtenLens) != len(repairIndices) {
+		return newError(op, StatusInvalidSize, "writtenLens length must equal len(repairIndices)")
+	}
+	if len(repairIndices) == 0 {
+		status := C.serval_fountain_encoder_emit_repair_set_contiguous_const(
+			st.ptr, nil, 0, nil, 0, strideC, nil,
+			poolPtr, scratchVoidPtr(scratch), C.size_t(len(scratch)))
+		runtime.KeepAlive(scratch)
+		return statusToError(op, status)
+	}
+	if C.serval_fountain_encoder_finalized(st.ptr) == 0 {
+		return newError(op, StatusInvalidArgument, "encoder not finalized")
+	}
+	k := C.serval_fountain_encoder_source_count(st.ptr)
+	maxRep := uint32(C.serval_fountain_max_repair_count(k))
+	s := C.serval_fountain_encoder_packet_bytes(st.ptr)
+	maxWireInt, okMaxWire := sizeToInt(C.serval_fountain_max_repair_wire_bytes(s))
+	if !okMaxWire || maxWireInt == 0 {
+		return newError(op, StatusInvalidSize, "invalid repair wire size")
+	}
+	effStride := rowStride
+	if effStride == 0 {
+		effStride = maxWireInt
+	}
+	lastWireInt := 0
+	for _, rIdx := range repairIndices {
+		if rIdx >= maxRep {
+			return newError(op, StatusCapacityExceeded, "repairIdx exceeds 2^32 horizon")
+		}
+		w, okW := sizeToInt(C.serval_fountain_repair_wire_bytes_for_index(s, k, C.uint32_t(rIdx)))
+		if !okW || w == 0 || effStride < w {
+			return newError(op, StatusInvalidSize, "rowStride shorter than emitted repair wire length")
+		}
+		lastWireInt = w
+	}
+	needBytes, okExt := checkedExtent(len(repairIndices), effStride, lastWireInt)
+	if !okExt || len(dst) < needBytes {
+		return newError(op, StatusInvalidSize, "destination buffer too small")
+	}
+
+	var cWritten []C.size_t
+	if writtenLens != nil {
+		wlPtr, wlLen := intsRange(writtenLens)
+		dstPtr, dstLen := bytesRange(dst)
+		scPtr, scLen := bytesRange(scratch)
+		idxPtr, idxLen := uint32sRange(repairIndices)
+		if byteRangesOverlap(wlPtr, wlLen, dstPtr, dstLen) ||
+			byteRangesOverlap(wlPtr, wlLen, scPtr, scLen) ||
+			byteRangesOverlap(wlPtr, wlLen, idxPtr, idxLen) {
+			return newError(op, StatusInvalidArgument, "writtenLens overlaps dst, scratch, or repairIndices")
+		}
+		if err := preflightAlloc(op, allocPart{len(repairIndices), unsafe.Sizeof(C.size_t(0))}); err != nil {
+			return err
+		}
+		cWritten = make([]C.size_t, len(repairIndices))
+	}
+	status := C.serval_fountain_encoder_emit_repair_set_contiguous_const(
+		st.ptr,
+		uint32Ptr(repairIndices),
+		countC,
+		bytePtr(dst),
+		C.size_t(len(dst)),
+		strideC,
+		sizePtr(cWritten),
+		poolPtr,
+		scratchVoidPtr(scratch),
+		C.size_t(len(scratch)),
+	)
+	runtime.KeepAlive(repairIndices)
+	runtime.KeepAlive(dst)
+	runtime.KeepAlive(cWritten)
+	runtime.KeepAlive(scratch)
+	if status != C.SERVAL_STATUS_OK {
+		return statusToError(op, status)
+	}
+	if writtenLens != nil {
+		for i, w := range cWritten {
+			n, ok := sizeToInt(w)
+			if !ok {
+				return newError(op, StatusInternalError, "written length overflow")
+			}
+			writtenLens[i] = n
+		}
+	}
+	return nil
+}
+
+// EmitRepairSetConst concurrently emits repairs at arbitrary repairIndices into
+// freshly allocated capacity-clamped slices without mutating encoder state.
+func (e *FountainEncoder) EmitRepairSetConst(repairIndices []uint32, pool *ThreadPool, scratch []byte) ([][]byte, error) {
+	const op = "FountainEncoder.EmitRepairSetConst"
+	if e == nil || e.state == nil {
+		return nil, closedError(op)
+	}
+	st := e.state
+	st.mu.RLock()
+	defer func() {
+		st.mu.RUnlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return nil, closedError(op)
+	}
+	poolSt, poolPtr, err := acquirePool(pool, op)
+	if err != nil {
+		return nil, err
+	}
+	defer releasePool(poolSt)
+
+	countC, okCount := intToUint32(len(repairIndices))
+	if !okCount {
+		return nil, newError(op, StatusInvalidSize, "repairIndices length exceeds uint32")
+	}
+	if len(repairIndices) == 0 {
+		status := C.serval_fountain_encoder_emit_repair_set_contiguous_const(
+			st.ptr, nil, 0, nil, 0, 0, nil,
+			poolPtr, scratchVoidPtr(scratch), C.size_t(len(scratch)))
+		runtime.KeepAlive(scratch)
+		return nil, statusToError(op, status)
+	}
+	if C.serval_fountain_encoder_finalized(st.ptr) == 0 {
+		return nil, newError(op, StatusInvalidArgument, "encoder not finalized")
+	}
+	k := C.serval_fountain_encoder_source_count(st.ptr)
+	maxRep := uint32(C.serval_fountain_max_repair_count(k))
+	for _, rIdx := range repairIndices {
+		if rIdx >= maxRep {
+			return nil, newError(op, StatusCapacityExceeded, "repairIdx exceeds 2^32 horizon")
+		}
+	}
+	s := C.serval_fountain_encoder_packet_bytes(st.ptr)
+	strideInt, okStride := sizeToInt(C.serval_fountain_max_repair_wire_bytes(s))
+	if !okStride || strideInt == 0 {
+		return nil, newError(op, StatusInvalidSize, "repair set allocation size overflow")
+	}
+	if err := preflightAlloc(op,
+		allocPart{len(repairIndices), uintptr(strideInt)},
+		allocPart{len(repairIndices), unsafe.Sizeof(C.size_t(0))},
+		allocPart{len(repairIndices), unsafe.Sizeof([]byte(nil))},
+	); err != nil {
+		return nil, err
+	}
+	flat := make([]byte, len(repairIndices)*strideInt)
+	cWritten := make([]C.size_t, len(repairIndices))
+	status := C.serval_fountain_encoder_emit_repair_set_contiguous_const(
+		st.ptr,
+		uint32Ptr(repairIndices),
+		countC,
+		bytePtr(flat),
+		C.size_t(len(flat)),
+		C.size_t(strideInt),
+		sizePtr(cWritten),
+		poolPtr,
+		scratchVoidPtr(scratch),
+		C.size_t(len(scratch)),
+	)
+	runtime.KeepAlive(repairIndices)
+	runtime.KeepAlive(flat)
+	runtime.KeepAlive(cWritten)
+	runtime.KeepAlive(scratch)
+	if status != C.SERVAL_STATUS_OK {
+		return nil, statusToError(op, status)
+	}
+	return sliceSlabWithLens(op, flat, strideInt, cWritten)
 }
 
 func sliceSlabWithLens(op string, flat []byte, stride int, cWritten []C.size_t) ([][]byte, error) {
@@ -1071,9 +2003,9 @@ func (e *FountainEncoder) Finalized() bool {
 		return false
 	}
 	st := e.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1088,9 +2020,9 @@ func (e *FountainEncoder) SourceCount() uint32 {
 		return 0
 	}
 	st := e.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1105,9 +2037,9 @@ func (e *FountainEncoder) DomainSize() uint32 {
 		return 0
 	}
 	st := e.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1122,9 +2054,9 @@ func (e *FountainEncoder) PacketBytes() int {
 		return 0
 	}
 	st := e.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1143,9 +2075,9 @@ func (e *FountainEncoder) AddedSourceCount() uint32 {
 		return 0
 	}
 	st := e.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1160,9 +2092,9 @@ func (e *FountainEncoder) BaseTier() Tier {
 		return TierInvalid
 	}
 	st := e.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1177,9 +2109,9 @@ func (e *FountainEncoder) ActiveTier() Tier {
 		return TierInvalid
 	}
 	st := e.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1194,9 +2126,9 @@ func (e *FountainEncoder) EmittedRepairs() uint64 {
 		return 0
 	}
 	st := e.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1211,9 +2143,9 @@ func (e *FountainEncoder) NumThreads() uint32 {
 		return 0
 	}
 	st := e.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1222,14 +2154,64 @@ func (e *FountainEncoder) NumThreads() uint32 {
 	return uint32(C.serval_fountain_encoder_num_threads(st.ptr))
 }
 
+// CachePolicy returns the active persistent cache policy of this encoder (ErrClosed if closed).
+func (e *FountainEncoder) CachePolicy() (FountainCachePolicy, error) {
+	if e == nil || e.state == nil {
+		return 0, closedError("FountainEncoder.CachePolicy")
+	}
+	st := e.state
+	st.mu.RLock()
+	defer func() {
+		st.mu.RUnlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return 0, closedError("FountainEncoder.CachePolicy")
+	}
+	var out C.serval_fountain_cache_policy_t
+	status := C.serval_fountain_encoder_cache_policy(st.ptr, &out)
+	if status != C.SERVAL_STATUS_OK {
+		return 0, statusToError("FountainEncoder.CachePolicy", status)
+	}
+	return FountainCachePolicy(out), nil
+}
+
+// IncrementalEpochRebase reports whether opt-in double-buffered incremental
+// GF(2^16) Tier-3 epoch rebasing is currently enabled on this encoder (false if closed).
+func (e *FountainEncoder) IncrementalEpochRebase() bool {
+	if e == nil || e.state == nil {
+		return false
+	}
+	st := e.state
+	st.mu.RLock()
+	defer func() {
+		st.mu.RUnlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return false
+	}
+	return C.serval_fountain_encoder_incremental_epoch_rebase(st.ptr) != 0
+}
+
 // ============================================================================
 // Mode 1: FountainDecoder
 // ============================================================================
 
 type fountainDecoderState struct {
-	mu  sync.Mutex
+	mu  sync.RWMutex
 	ptr *C.serval_fountain_decoder_t
 	id  uint64
+
+	// Reusable scratch (write-lock-protected; zeroed and released on Close/finalize).
+	// Concurrent VerifyExtraPacket and const getters hold RLock and MUST NEVER touch these.
+	stage []byte     // packed input rows for DecodeBlock / DecodeBlockFlat
+	lens  []C.size_t // per-row input length tables
+}
+
+func (st *fountainDecoderState) scrubScratchLocked() {
+	scrubBytes(&st.stage)
+	scrubSizes(&st.lens)
 }
 
 func (st *fountainDecoderState) finalize() {
@@ -1241,10 +2223,11 @@ func (st *fountainDecoderState) finalize() {
 		st.ptr = nil
 		destroyed = true
 	}
+	st.scrubScratchLocked()
 	id := st.id
 	st.mu.Unlock()
 	if destroyed {
-		notifyFinalizedForTest("FountainDecoder", id, status)
+		notifyFinalizedForTest("FountainDecoder", id, Status(status))
 	}
 }
 
@@ -1272,9 +2255,12 @@ func clearFountainDecoderLocked(op string, ptr *C.serval_fountain_decoder_t, ori
 // FountainDecoder recovers all K source packets from any K distinct valid
 // source and/or repair packets across the 2^32 horizon with 0.000% overhead.
 //
-// Methods are serialized via an internal mutex on a shared heap-allocated state
+// Methods are protected by an internal RWMutex on a shared heap-allocated state
 // so accidental value copies or concurrent Close() calls cannot double-free or
-// use-after-free. Always call Close() when done.
+// use-after-free. Mutating methods (Reset, AddPacket, Decode*, DecodeBlock*,
+// Close) serialize exclusively; read-only accessors and VerifyExtraPacket
+// acquire a shared read lock so multiple goroutines can verify extra packets
+// concurrently on a quiescent decoder. Always call Close() when done.
 type FountainDecoder struct {
 	state *fountainDecoderState
 }
@@ -1306,7 +2292,43 @@ func NewFountainDecoder(k uint32, packetBytes int, cfg *FountainConfig) (*Founta
 		return nil, newError("NewFountainDecoder", StatusInternalError, "C create returned nil handle")
 	}
 
-	st := &fountainDecoderState{ptr: raw, id: nextHandleID.Add(1)}
+	st := &fountainDecoderState{ptr: raw, id: nextHandleIDForTest()}
+	runtime.SetFinalizer(st, (*fountainDecoderState).finalize)
+	return &FountainDecoder{state: st}, nil
+}
+
+// NewFountainDecoderWithPool creates a Mode 1 decoder attached to an optional
+// shared *ThreadPool. If pool is nil, behaves identically to NewFountainDecoder.
+// If pool is non-nil and closed, returns ErrClosed.
+func NewFountainDecoderWithPool(k uint32, packetBytes int, cfg *FountainConfig, pool *ThreadPool) (*FountainDecoder, error) {
+	if err := ensureABI(); err != nil {
+		return nil, err
+	}
+	poolSt, poolPtr, err := acquirePool(pool, "NewFountainDecoderWithPool")
+	if err != nil {
+		return nil, err
+	}
+	defer releasePool(poolSt)
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return nil, newError("NewFountainDecoderWithPool", StatusInvalidSize, "negative packetBytes")
+	}
+
+	var cCfgPtr *C.serval_fountain_config_t
+	var cCfg C.serval_fountain_config_t
+	if cfg != nil {
+		cCfg = cfg.toC()
+		cCfgPtr = &cCfg
+	}
+	var raw *C.serval_fountain_decoder_t
+	status := cBridgeFountainDecoderCreateWithPool(C.uint32_t(k), s, cCfgPtr, poolPtr, &raw)
+	if status != C.SERVAL_STATUS_OK {
+		return nil, statusToError("NewFountainDecoderWithPool", status)
+	}
+	if raw == nil {
+		return nil, newError("NewFountainDecoderWithPool", StatusInternalError, "C create returned nil handle")
+	}
+	st := &fountainDecoderState{ptr: raw, id: nextHandleIDForTest()}
 	runtime.SetFinalizer(st, (*fountainDecoderState).finalize)
 	return &FountainDecoder{state: st}, nil
 }
@@ -1331,6 +2353,7 @@ func (d *FountainDecoder) Close() error {
 		return statusToError("FountainDecoder.Close", status)
 	}
 	st.ptr = nil
+	st.scrubScratchLocked()
 	runtime.SetFinalizer(st, nil)
 	return nil
 }
@@ -1398,9 +2421,9 @@ func (d *FountainDecoder) CanDecode() bool {
 		return false
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1480,9 +2503,13 @@ func (d *FountainDecoder) Decode() ([][]byte, error) {
 // length K*PacketBytes).
 //
 // Because Go's cgo rules forbid passing [][]byte pointers to C, this wrapper
-// packs input rows into a temporary Go-owned contiguous buffer before invoking
+// packs input rows into a reusable handle-owned contiguous staging buffer (0 Go
+// heap allocations in steady state while the packed input fits within
+// MaxRetainedScratchBytes) before invoking
 // serval_fountain_decoder_decode_block_contiguous (output is written directly
-// into dst without extra copying). Use DecodeBlockContiguous for zero-copy
+// into dst without extra copying). Because input rows are copied into the
+// staging buffer prior to calling C, caller input slices aliasing dst are read
+// completely before dst is written. Use DecodeBlockContiguous for zero-copy
 // input and output one-shot decoding.
 //
 // On success, the decoder remains populated and reusable (CanDecode() == true,
@@ -1501,7 +2528,7 @@ func (d *FountainDecoder) DecodeBlockFlat(packetIDs []uint32, packets [][]byte, 
 	if st.ptr == nil {
 		return closedError("FountainDecoder.DecodeBlockFlat")
 	}
-	return decodeBlockFlatLocked(st.ptr, "FountainDecoder.DecodeBlockFlat", packetIDs, packets, dst)
+	return decodeBlockFlatLocked(st, "FountainDecoder.DecodeBlockFlat", packetIDs, packets, dst)
 }
 
 func validateFountainPacketRowsLocked(
@@ -1552,8 +2579,11 @@ func shortBlockError(op string, packetIDs []uint32) error {
 	return newError(op, StatusNeedMorePackets, "fewer than K packets provided")
 }
 
+// decodeBlockFlatValidatedLocked packs already-validated rows into the reusable
+// staging buffer. Stale bytes between a short row's end and the stride are
+// never read by C because every row's exact length is passed in inLens.
 func decodeBlockFlatValidatedLocked(
-	ptr *C.serval_fountain_decoder_t,
+	st *fountainDecoderState,
 	op string,
 	packetIDs []uint32,
 	packets [][]byte,
@@ -1561,15 +2591,15 @@ func decodeBlockFlatValidatedLocked(
 	sInt, maxWireInt int,
 	dst []byte,
 ) error {
-	inFlat := make([]byte, len(packets)*maxWireInt)
-	inLens := make([]C.size_t, len(packets))
+	inFlat := reuseBytes(&st.stage, len(packets)*maxWireInt)
+	inLens := reuseSizes(&st.lens, len(packets))
 	for i, pkt := range packets {
 		inLens[i] = C.size_t(len(pkt))
 		copy(inFlat[i*maxWireInt:i*maxWireInt+len(pkt)], pkt)
 	}
 
 	status := C.serval_fountain_decoder_decode_block_contiguous(
-		ptr,
+		st.ptr,
 		uint32Ptr(packetIDs),
 		bytePtr(inFlat),
 		C.size_t(len(inFlat)),
@@ -1588,12 +2618,13 @@ func decodeBlockFlatValidatedLocked(
 }
 
 func decodeBlockFlatLocked(
-	ptr *C.serval_fountain_decoder_t,
+	st *fountainDecoderState,
 	op string,
 	packetIDs []uint32,
 	packets [][]byte,
 	dst []byte,
 ) error {
+	ptr := st.ptr
 	if len(packetIDs) != len(packets) {
 		return clearFountainDecoderLocked(op, ptr,
 			newError(op, StatusInvalidArgument, "len(packetIDs) must equal len(packets)"))
@@ -1639,15 +2670,16 @@ func decodeBlockFlatLocked(
 		return clearFountainDecoderLocked(op, ptr, err)
 	}
 
-	return decodeBlockFlatValidatedLocked(ptr, op, packetIDs, packets, countC, sInt, maxWireInt, dst)
+	return decodeBlockFlatValidatedLocked(st, op, packetIDs, packets, countC, sInt, maxWireInt, dst)
 }
 
 // DecodeBlockContiguous performs a one-shot decode directly from caller-supplied
 // contiguous packetsData (spaced by inRowStride, 0 -> max repair wire length)
 // into contiguous dst (length K*PacketBytes) with zero payload copying.
 // If packetLens is nil, C uses canonical FountainPacketWireBytes(S, K, packetIDs[i])
-// (and zero temporary length allocation occurs); when non-nil, a temporary
-// []C.size_t slice is converted after validating bounds.
+// (and no length table is needed); when non-nil, lengths are converted after
+// validating bounds into a reusable handle-owned []C.size_t table (0 Go heap
+// allocations in steady state).
 //
 // On success, the decoder remains populated and reusable. On ANY error (Go-side
 // validation or C-side failure), the decoder is cleanly reset to an empty state.
@@ -1750,14 +2782,21 @@ func (d *FountainDecoder) DecodeBlockContiguous(
 		}
 
 		if packetLens != nil {
+			plPtr, plLen := intsRange(packetLens)
+			dstPtr, dstLen := bytesRange(dst)
+			if byteRangesOverlap(plPtr, plLen, dstPtr, dstLen) {
+				return clearFountainDecoderLocked(op, st.ptr,
+					newError(op, StatusInvalidArgument, "packetLens overlaps dst"))
+			}
 			if err := preflightAlloc(op,
 				allocPart{len(packetLens), unsafe.Sizeof(C.size_t(0))}); err != nil {
 				return clearFountainDecoderLocked(op, st.ptr, err)
 			}
-			cLens = make([]C.size_t, len(packetLens))
+			cLens = reuseSizes(&st.lens, len(packetLens))
 			for i, l := range packetLens {
 				cLens[i] = C.size_t(l)
 			}
+			runtime.KeepAlive(packetLens)
 		}
 	}
 
@@ -1844,7 +2883,7 @@ func (d *FountainDecoder) DecodeBlock(packetIDs []uint32, packets [][]byte) ([][
 	}
 
 	flat := make([]byte, kInt*sInt)
-	if err := decodeBlockFlatValidatedLocked(st.ptr, op, packetIDs, packets, countC, sInt, maxWireInt, flat); err != nil {
+	if err := decodeBlockFlatValidatedLocked(st, op, packetIDs, packets, countC, sInt, maxWireInt, flat); err != nil {
 		return nil, err
 	}
 	return sliceFixedSlab(flat, kInt, sInt), nil
@@ -1865,9 +2904,9 @@ func (d *FountainDecoder) SourceCount() uint32 {
 		return 0
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1882,9 +2921,9 @@ func (d *FountainDecoder) DomainSize() uint32 {
 		return 0
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1899,9 +2938,9 @@ func (d *FountainDecoder) PacketBytes() int {
 		return 0
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1920,9 +2959,9 @@ func (d *FountainDecoder) ReceivedSourceCount() uint32 {
 		return 0
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1937,9 +2976,9 @@ func (d *FountainDecoder) ReceivedRepairCount() uint32 {
 		return 0
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1954,9 +2993,9 @@ func (d *FountainDecoder) ReceivedCount() uint32 {
 		return 0
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1971,9 +3010,9 @@ func (d *FountainDecoder) MissingSourceCount() uint32 {
 		return 0
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -1989,9 +3028,9 @@ func (d *FountainDecoder) ActiveTier() Tier {
 		return TierInvalid
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -2006,9 +3045,9 @@ func (d *FountainDecoder) LastRegime() FountainDecodeRegime {
 		return RegimeNone
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -2017,25 +3056,7 @@ func (d *FountainDecoder) LastRegime() FountainDecodeRegime {
 	return FountainDecodeRegime(C.serval_fountain_decoder_last_regime(st.ptr))
 }
 
-// LastStats returns the full diagnostic stats from the most recent decode.
-func (d *FountainDecoder) LastStats() (FountainDecodeStats, error) {
-	if d == nil || d.state == nil {
-		return FountainDecodeStats{}, closedError("FountainDecoder.LastStats")
-	}
-	st := d.state
-	st.mu.Lock()
-	defer func() {
-		st.mu.Unlock()
-		runtime.KeepAlive(st)
-	}()
-	if st.ptr == nil {
-		return FountainDecodeStats{}, closedError("FountainDecoder.LastStats")
-	}
-	var cStats C.serval_fountain_decode_stats_t
-	status := cBridgeFountainDecoderLastStats(st.ptr, &cStats)
-	if status != C.SERVAL_STATUS_OK {
-		return FountainDecodeStats{}, statusToError("FountainDecoder.LastStats", status)
-	}
+func fountainDecodeStatsFromC(cStats C.serval_fountain_decode_stats_t) FountainDecodeStats {
 	return FountainDecodeStats{
 		Regime:            FountainDecodeRegime(cStats.regime),
 		ActiveTier:        Tier(cStats.active_tier),
@@ -2046,7 +3067,29 @@ func (d *FountainDecoder) LastStats() (FountainDecodeStats, error) {
 		DenseBlockCount:   uint32(cStats.dense_block_count),
 		SparseRepairCount: uint32(cStats.sparse_repair_count),
 		MaxCoord:          uint32(cStats.max_coord),
-	}, nil
+	}
+}
+
+// LastStats returns the full diagnostic stats from the most recent decode.
+func (d *FountainDecoder) LastStats() (FountainDecodeStats, error) {
+	if d == nil || d.state == nil {
+		return FountainDecodeStats{}, closedError("FountainDecoder.LastStats")
+	}
+	st := d.state
+	st.mu.RLock()
+	defer func() {
+		st.mu.RUnlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return FountainDecodeStats{}, closedError("FountainDecoder.LastStats")
+	}
+	var cStats C.serval_fountain_decode_stats_t
+	status := cBridgeFountainDecoderLastStats(st.ptr, &cStats)
+	if status != C.SERVAL_STATUS_OK {
+		return FountainDecodeStats{}, statusToError("FountainDecoder.LastStats", status)
+	}
+	return fountainDecodeStatsFromC(cStats), nil
 }
 
 // NumThreads returns the effective local thread count owned by this decoder (0 if closed).
@@ -2055,9 +3098,9 @@ func (d *FountainDecoder) NumThreads() uint32 {
 		return 0
 	}
 	st := d.state
-	st.mu.Lock()
+	st.mu.RLock()
 	defer func() {
-		st.mu.Unlock()
+		st.mu.RUnlock()
 		runtime.KeepAlive(st)
 	}()
 	if st.ptr == nil {
@@ -2066,16 +3109,508 @@ func (d *FountainDecoder) NumThreads() uint32 {
 	return uint32(C.serval_fountain_decoder_num_threads(st.ptr))
 }
 
-// Layout-dependent C bridge entry helpers instrumented with testLayoutBridgeCalls
-// so TestABIMismatchGate can prove ensureABI() gates every native layout bridge.
-func cBridgeFountainEncoderCreate(
+// ============================================================================
+// Mode 1: Stateless Borrowed Zero-Copy Concurrent Block Decode
+// ============================================================================
+
+// FountainDecodeBlockScratchBytes returns an alignment-independent sufficient
+// scratch size for stateless FountainDecodeBlock* calls (packetCount == 0
+// defaults to k; callers passing packetCount > k must pass >= actual count).
+// Returns 0 on invalid arguments, overflow, or ABI mismatch.
+func FountainDecodeBlockScratchBytes(k uint32, packetBytes int, packetCount uint32, cfg *FountainConfig, maxThreads uint32) int {
+	if ensureABI() != nil {
+		return 0
+	}
+	s, ok := intToSize(packetBytes)
+	if !ok {
+		return 0
+	}
+	var hasCfg C.int
+	var cCfg C.serval_fountain_config_t
+	if cfg != nil {
+		cCfg = cfg.toC()
+		hasCfg = 1
+	}
+	n, ok := sizeToInt(cBridgeFountainDecodeBlockScratchBytes(
+		C.uint32_t(k), s, C.uint32_t(packetCount), hasCfg, cCfg, C.uint32_t(maxThreads)))
+	if !ok {
+		return 0
+	}
+	return n
+}
+
+// FountainDecodeBlockContiguous performs a stateless, thread-safe, borrowed
+// zero-copy Mode 1 decode directly from contiguous packetsData into contiguous
+// dst without creating a FountainDecoder handle. When packetLens == nil, this
+// call performs zero Go heap allocations in steady state (for both cfg == nil
+// and cfg != nil).
+//
+// Parameters:
+//   - inRowStride == 0 defaults to FountainMaxRepairWireBytes(packetBytes).
+//   - outRowStride == 0 defaults to packetBytes.
+//   - packetLens == nil infers canonical FountainPacketWireBytes(packetBytes, k, id).
+//   - pool == nil executes strictly 1T; non-nil *ThreadPool dispatches via pool.
+//   - empty scratch (nil or len(scratch) == 0) allocates temporary C scratch
+//     internally; non-empty scratch sized via FountainDecodeBlockScratchBytes
+//     executes with zero C heap allocs.
+func FountainDecodeBlockContiguous(
+	k uint32,
+	packetBytes int,
+	cfg *FountainConfig,
+	packetIDs []uint32,
+	packetsData []byte,
+	inRowStride int,
+	packetLens []int,
+	dst []byte,
+	outRowStride int,
+	pool *ThreadPool,
+	scratch []byte,
+) (FountainDecodeStats, error) {
+	const op = "FountainDecodeBlockContiguous"
+	if err := ensureABI(); err != nil {
+		return FountainDecodeStats{}, err
+	}
+	poolSt, poolPtr, err := acquirePool(pool, op)
+	if err != nil {
+		return FountainDecodeStats{}, err
+	}
+	defer releasePool(poolSt)
+	if k == 0 || k > FountainMaxK {
+		return FountainDecodeStats{}, newError(op, StatusInvalidArgument, "k out of range")
+	}
+	sC, okS := intToSize(packetBytes)
+	if !okS || packetBytes == 0 {
+		return FountainDecodeStats{}, newError(op, StatusInvalidSize, "packetBytes must be >= 1")
+	}
+	inStrideC, okInStride := intToSize(inRowStride)
+	if !okInStride {
+		return FountainDecodeStats{}, newError(op, StatusInvalidSize, "negative inRowStride")
+	}
+	outStrideC, okOutStride := intToSize(outRowStride)
+	if !okOutStride {
+		return FountainDecodeStats{}, newError(op, StatusInvalidSize, "negative outRowStride")
+	}
+	countC, okCount := intToUint32(len(packetIDs))
+	if !okCount {
+		return FountainDecodeStats{}, newError(op, StatusInvalidSize, "packet count exceeds uint32")
+	}
+	if packetLens != nil && len(packetLens) != len(packetIDs) {
+		return FountainDecodeStats{}, newError(op, StatusInvalidSize, "len(packetLens) must equal len(packetIDs)")
+	}
+
+	var hasCfg C.int
+	var cCfg C.serval_fountain_config_t
+	if cfg != nil {
+		if cfg.NumThreads > MaxThreads {
+			return FountainDecodeStats{}, newError(op, StatusInvalidArgument, "NumThreads exceeds MaxThreads")
+		}
+		cCfg = cfg.toC()
+		hasCfg = 1
+	}
+
+	cfgPtr, cfgLen := fountainConfigRange(cfg)
+	scPtr, scLen := bytesRange(scratch)
+	var cLens []C.size_t
+	if len(packetIDs) == 0 {
+		if byteRangesOverlap(cfgPtr, cfgLen, scPtr, scLen) {
+			return FountainDecodeStats{}, newError(op, StatusInvalidArgument, "cfg overlaps scratch")
+		}
+	} else {
+		kInt, okK := uint32ToInt(k)
+		effOutStride := outRowStride
+		if effOutStride == 0 {
+			effOutStride = packetBytes
+		}
+		if !okK || effOutStride < packetBytes {
+			return FountainDecodeStats{}, newError(op, StatusInvalidSize, "invalid output stride")
+		}
+		outRequired, okOut := checkedExtent(kInt, effOutStride, packetBytes)
+		if !okOut || len(dst) < outRequired {
+			return FountainDecodeStats{}, newError(op, StatusInvalidSize, "dst shorter than required output extent")
+		}
+		if len(packetsData) == 0 {
+			return FountainDecodeStats{}, newError(op, StatusInvalidSize, "packetsData shorter than required extent")
+		}
+		if packetLens != nil {
+			maxWireInt, okWire := sizeToInt(C.serval_fountain_max_repair_wire_bytes(sC))
+			if !okWire || maxWireInt == 0 {
+				return FountainDecodeStats{}, newError(op, StatusInvalidSize, "invalid packet wire size")
+			}
+			effInStride := inRowStride
+			if effInStride == 0 {
+				effInStride = maxWireInt
+			}
+			kC := C.uint32_t(k)
+			for i, pidGo := range packetIDs {
+				pid := C.uint32_t(pidGo)
+				if C.serval_fountain_is_valid_packet_id(kC, pid) == 0 {
+					return FountainDecodeStats{}, newError(op, StatusCapacityExceeded, "packetID exceeds 2^32 horizon")
+				}
+				reqWireInt, okReq := sizeToInt(C.serval_fountain_packet_wire_bytes(sC, kC, pid))
+				if !okReq || reqWireInt == 0 {
+					return FountainDecodeStats{}, newError(op, StatusInvalidSize, "invalid canonical packet wire size")
+				}
+				rowLen := packetLens[i]
+				if rowLen < 0 {
+					return FountainDecodeStats{}, newError(op, StatusInvalidSize, "negative packet length")
+				}
+				if rowLen != reqWireInt && !(reqWireInt == packetBytes && rowLen == maxWireInt) {
+					return FountainDecodeStats{}, newError(op, StatusInvalidSize, "packet length violates Mode 1 wire contract")
+				}
+				if rowLen > effInStride {
+					return FountainDecodeStats{}, newError(op, StatusInvalidSize, "inRowStride shorter than packet length")
+				}
+				endOff, okExt := checkedExtent(i+1, effInStride, rowLen)
+				if !okExt || len(packetsData) < endOff {
+					return FountainDecodeStats{}, newError(op, StatusInvalidSize, "packetsData shorter than required extent")
+				}
+			}
+		}
+		// Validate caller-side Go metadata copies (cfg, packetLens) against the
+		// active output extent and caller scratch before converting to C copies.
+		dstPtr, dstLen := bytesRange(dst[:outRequired])
+		if byteRangesOverlap(cfgPtr, cfgLen, dstPtr, dstLen) ||
+			byteRangesOverlap(cfgPtr, cfgLen, scPtr, scLen) {
+			return FountainDecodeStats{}, newError(op, StatusInvalidArgument, "cfg overlaps dst or scratch")
+		}
+		if packetLens != nil {
+			plPtr, plLen := intsRange(packetLens)
+			if byteRangesOverlap(plPtr, plLen, dstPtr, dstLen) ||
+				byteRangesOverlap(plPtr, plLen, scPtr, scLen) {
+				return FountainDecodeStats{}, newError(op, StatusInvalidArgument, "packetLens overlaps dst or scratch")
+			}
+			if err := preflightAlloc(op, allocPart{len(packetLens), unsafe.Sizeof(C.size_t(0))}); err != nil {
+				return FountainDecodeStats{}, err
+			}
+			cLens = make([]C.size_t, len(packetLens))
+			for i, l := range packetLens {
+				cLens[i] = C.size_t(l)
+			}
+		}
+	}
+
+	res := cBridgeFountainDecodeBlockContiguous(
+		C.uint32_t(k),
+		sC,
+		hasCfg,
+		cCfg,
+		uint32Ptr(packetIDs),
+		bytePtr(packetsData),
+		C.size_t(len(packetsData)),
+		inStrideC,
+		sizePtr(cLens),
+		countC,
+		bytePtr(dst),
+		C.size_t(len(dst)),
+		outStrideC,
+		poolPtr,
+		scratchVoidPtr(scratch),
+		C.size_t(len(scratch)),
+	)
+	runtime.KeepAlive(cfg)
+	runtime.KeepAlive(packetIDs)
+	runtime.KeepAlive(packetsData)
+	runtime.KeepAlive(packetLens)
+	runtime.KeepAlive(cLens)
+	runtime.KeepAlive(dst)
+	runtime.KeepAlive(scratch)
+	if res.status != C.SERVAL_STATUS_OK {
+		return FountainDecodeStats{}, statusToError(op, res.status)
+	}
+	return fountainDecodeStatsFromC(res.stats), nil
+}
+
+// validateStatelessScatterScratchAndOverlap mirrors native C's overlap and
+// external-scratch validation precedence before the < K short-circuit and
+// before allocating scatter staging/output buffers.
+func validateStatelessScatterScratchAndOverlap(
+	op string,
+	k uint32,
+	sC C.size_t,
+	countC C.uint32_t,
+	cfg *FountainConfig,
+	packetIDs []uint32,
+	packets [][]byte,
+	dst []byte,
+	poolPtr *C.serval_thread_pool_t,
+	scratch []byte,
+) error {
+	idPtr, idLen := uint32sRange(packetIDs)
+	dstPtr, dstLen := bytesRange(dst)
+	cfgPtr, cfgLen := fountainConfigRange(cfg)
+	if byteRangesOverlap(dstPtr, dstLen, idPtr, idLen) ||
+		byteRangesOverlap(dstPtr, dstLen, cfgPtr, cfgLen) {
+		return newError(op, StatusInvalidArgument, "dst overlaps packetIDs or cfg")
+	}
+	if len(scratch) > 0 {
+		scPtr, scLen := bytesRange(scratch)
+		if byteRangesOverlap(scPtr, scLen, dstPtr, dstLen) ||
+			byteRangesOverlap(scPtr, scLen, idPtr, idLen) ||
+			byteRangesOverlap(scPtr, scLen, cfgPtr, cfgLen) {
+			return newError(op, StatusInvalidArgument, "scratch overlaps dst, packetIDs, or cfg")
+		}
+		for i := range packets {
+			pPtr, pLen := bytesRange(packets[i])
+			if byteRangesOverlap(scPtr, scLen, pPtr, pLen) {
+				return newError(op, StatusInvalidArgument, "scratch overlaps input packet")
+			}
+		}
+		effThreads := uint32(1)
+		if poolPtr != nil {
+			effThreads = uint32(C.serval_thread_pool_num_threads(poolPtr))
+		}
+		var hasCfg C.int
+		var cCfg C.serval_fountain_config_t
+		if cfg != nil {
+			cCfg = cfg.toC()
+			hasCfg = 1
+		}
+		reqC := cBridgeFountainDecodeBlockScratchBytes(
+			C.uint32_t(k), sC, countC, hasCfg, cCfg, C.uint32_t(effThreads))
+		if reqC == 0 {
+			return newError(op, StatusInvalidSize, "invalid stateless decode scratch size")
+		}
+		if C.size_t(len(scratch)) < reqC {
+			return newError(op, StatusWorkspaceTooSmall, "scratch buffer too small")
+		}
+	}
+	return nil
+}
+
+// FountainDecodeBlockFlat performs a stateless Mode 1 decode from [][]byte input
+// rows into contiguous dst (exact length k*packetBytes).
+//
+// Input rows are copied into a call-local contiguous staging buffer before C
+// writes dst (so caller input slices aliasing dst are read completely before
+// dst is overwritten). Non-empty caller scratch must be disjoint from dst,
+// packetIDs, and packets and sized via FountainDecodeBlockScratchBytes; empty
+// scratch (nil or len == 0) selects automatic native scratch allocation.
+func FountainDecodeBlockFlat(
+	k uint32,
+	packetBytes int,
+	cfg *FountainConfig,
+	packetIDs []uint32,
+	packets [][]byte,
+	dst []byte,
+	pool *ThreadPool,
+	scratch []byte,
+) (FountainDecodeStats, error) {
+	const op = "FountainDecodeBlockFlat"
+	if err := ensureABI(); err != nil {
+		return FountainDecodeStats{}, err
+	}
+	poolSt, poolPtr, err := acquirePool(pool, op)
+	if err != nil {
+		return FountainDecodeStats{}, err
+	}
+	defer releasePool(poolSt)
+	if k == 0 || k > FountainMaxK {
+		return FountainDecodeStats{}, newError(op, StatusInvalidArgument, "k out of range")
+	}
+	sC, okS := intToSize(packetBytes)
+	if !okS || packetBytes == 0 {
+		return FountainDecodeStats{}, newError(op, StatusInvalidSize, "packetBytes must be >= 1")
+	}
+	if cfg != nil && cfg.NumThreads > MaxThreads {
+		return FountainDecodeStats{}, newError(op, StatusInvalidArgument, "NumThreads exceeds MaxThreads")
+	}
+	if len(packetIDs) != len(packets) {
+		return FountainDecodeStats{}, newError(op, StatusInvalidArgument, "len(packetIDs) must equal len(packets)")
+	}
+	countC, okCount := intToUint32(len(packetIDs))
+	if !okCount {
+		return FountainDecodeStats{}, newError(op, StatusInvalidSize, "packet count exceeds uint32")
+	}
+	kInt, okK := uint32ToInt(k)
+	outTotal, okOut := checkedMulInt(kInt, packetBytes)
+	if !okK || !okOut || len(dst) != outTotal {
+		return FountainDecodeStats{}, newError(op, StatusInvalidSize, "dst length must equal K*packetBytes")
+	}
+
+	if len(packetIDs) == 0 {
+		cfgPtr, cfgLen := fountainConfigRange(cfg)
+		scPtr, scLen := bytesRange(scratch)
+		if byteRangesOverlap(cfgPtr, cfgLen, scPtr, scLen) {
+			return FountainDecodeStats{}, newError(op, StatusInvalidArgument, "cfg overlaps scratch")
+		}
+		runtime.KeepAlive(cfg)
+		runtime.KeepAlive(scratch)
+		return FountainDecodeStats{}, newError(op, StatusNeedMorePackets, "no packets provided")
+	}
+	maxWireInt, okWire := sizeToInt(C.serval_fountain_max_repair_wire_bytes(sC))
+	if !okWire || maxWireInt == 0 {
+		return FountainDecodeStats{}, newError(op, StatusInvalidSize, "invalid packet wire size")
+	}
+	if err := validateFountainPacketRowsLocked(op, C.uint32_t(k), sC, packetBytes, maxWireInt, packetIDs, packets); err != nil {
+		return FountainDecodeStats{}, err
+	}
+	if err := validateStatelessScatterScratchAndOverlap(op, k, sC, countC, cfg, packetIDs, packets, dst, poolPtr, scratch); err != nil {
+		return FountainDecodeStats{}, err
+	}
+	if len(packets) < kInt {
+		return FountainDecodeStats{}, shortBlockError(op, packetIDs)
+	}
+	if err := preflightAlloc(op,
+		allocPart{len(packets), uintptr(maxWireInt)},
+		allocPart{len(packets), unsafe.Sizeof(C.size_t(0))},
+	); err != nil {
+		return FountainDecodeStats{}, err
+	}
+	return fountainDecodeBlockFlatValidated(op, k, sC, packetBytes, maxWireInt, cfg, packetIDs, packets, countC, dst, poolPtr, scratch)
+}
+
+func fountainDecodeBlockFlatValidated(
+	op string,
+	k uint32,
+	sC C.size_t,
+	packetBytes, maxWireInt int,
+	cfg *FountainConfig,
+	packetIDs []uint32,
+	packets [][]byte,
+	countC C.uint32_t,
+	dst []byte,
+	poolPtr *C.serval_thread_pool_t,
+	scratch []byte,
+) (FountainDecodeStats, error) {
+	inFlat := make([]byte, len(packets)*maxWireInt)
+	inLens := make([]C.size_t, len(packets))
+	for i, pkt := range packets {
+		inLens[i] = C.size_t(len(pkt))
+		copy(inFlat[i*maxWireInt:i*maxWireInt+len(pkt)], pkt)
+	}
+
+	var hasCfg C.int
+	var cCfg C.serval_fountain_config_t
+	if cfg != nil {
+		cCfg = cfg.toC()
+		hasCfg = 1
+	}
+	res := cBridgeFountainDecodeBlockContiguous(
+		C.uint32_t(k),
+		sC,
+		hasCfg,
+		cCfg,
+		uint32Ptr(packetIDs),
+		bytePtr(inFlat),
+		C.size_t(len(inFlat)),
+		C.size_t(maxWireInt),
+		sizePtr(inLens),
+		countC,
+		bytePtr(dst),
+		C.size_t(len(dst)),
+		C.size_t(packetBytes),
+		poolPtr,
+		scratchVoidPtr(scratch),
+		C.size_t(len(scratch)),
+	)
+	runtime.KeepAlive(packetIDs)
+	runtime.KeepAlive(inFlat)
+	runtime.KeepAlive(inLens)
+	runtime.KeepAlive(dst)
+	runtime.KeepAlive(scratch)
+	if res.status != C.SERVAL_STATUS_OK {
+		return FountainDecodeStats{}, statusToError(op, res.status)
+	}
+	return fountainDecodeStatsFromC(res.stats), nil
+}
+
+// FountainDecodeBlock performs a stateless Mode 1 decode from [][]byte input
+// rows and returns K capacity-clamped source slices (cap == len == packetBytes)
+// alongside FountainDecodeStats. Empty scratch (nil or len == 0) selects
+// automatic native scratch allocation.
+func FountainDecodeBlock(
+	k uint32,
+	packetBytes int,
+	cfg *FountainConfig,
+	packetIDs []uint32,
+	packets [][]byte,
+	pool *ThreadPool,
+	scratch []byte,
+) ([][]byte, FountainDecodeStats, error) {
+	const op = "FountainDecodeBlock"
+	if err := ensureABI(); err != nil {
+		return nil, FountainDecodeStats{}, err
+	}
+	poolSt, poolPtr, err := acquirePool(pool, op)
+	if err != nil {
+		return nil, FountainDecodeStats{}, err
+	}
+	defer releasePool(poolSt)
+	if k == 0 || k > FountainMaxK {
+		return nil, FountainDecodeStats{}, newError(op, StatusInvalidArgument, "k out of range")
+	}
+	sC, okS := intToSize(packetBytes)
+	if !okS || packetBytes == 0 {
+		return nil, FountainDecodeStats{}, newError(op, StatusInvalidSize, "packetBytes must be >= 1")
+	}
+	if cfg != nil && cfg.NumThreads > MaxThreads {
+		return nil, FountainDecodeStats{}, newError(op, StatusInvalidArgument, "NumThreads exceeds MaxThreads")
+	}
+	if len(packetIDs) != len(packets) {
+		return nil, FountainDecodeStats{}, newError(op, StatusInvalidArgument, "len(packetIDs) must equal len(packets)")
+	}
+	countC, okCount := intToUint32(len(packetIDs))
+	if !okCount {
+		return nil, FountainDecodeStats{}, newError(op, StatusInvalidSize, "packet count exceeds uint32")
+	}
+	kInt, okK := uint32ToInt(k)
+	if !okK {
+		return nil, FountainDecodeStats{}, newError(op, StatusInvalidSize, "K overflows platform int")
+	}
+
+	if len(packetIDs) == 0 {
+		cfgPtr, cfgLen := fountainConfigRange(cfg)
+		scPtr, scLen := bytesRange(scratch)
+		if byteRangesOverlap(cfgPtr, cfgLen, scPtr, scLen) {
+			return nil, FountainDecodeStats{}, newError(op, StatusInvalidArgument, "cfg overlaps scratch")
+		}
+		runtime.KeepAlive(cfg)
+		runtime.KeepAlive(scratch)
+		return nil, FountainDecodeStats{}, newError(op, StatusNeedMorePackets, "no packets provided")
+	}
+	maxWireInt, okWire := sizeToInt(C.serval_fountain_max_repair_wire_bytes(sC))
+	if !okWire || maxWireInt == 0 {
+		return nil, FountainDecodeStats{}, newError(op, StatusInvalidSize, "invalid packet wire size")
+	}
+	if err := validateFountainPacketRowsLocked(op, C.uint32_t(k), sC, packetBytes, maxWireInt, packetIDs, packets); err != nil {
+		return nil, FountainDecodeStats{}, err
+	}
+	if err := validateStatelessScatterScratchAndOverlap(op, k, sC, countC, cfg, packetIDs, packets, nil, poolPtr, scratch); err != nil {
+		return nil, FountainDecodeStats{}, err
+	}
+	if len(packets) < kInt {
+		return nil, FountainDecodeStats{}, shortBlockError(op, packetIDs)
+	}
+	if err := preflightAlloc(op,
+		allocPart{kInt, uintptr(packetBytes)},
+		allocPart{kInt, unsafe.Sizeof([]byte(nil))},
+		allocPart{len(packets), uintptr(maxWireInt)},
+		allocPart{len(packets), unsafe.Sizeof(C.size_t(0))},
+	); err != nil {
+		return nil, FountainDecodeStats{}, err
+	}
+	flat := make([]byte, kInt*packetBytes)
+	stats, err := fountainDecodeBlockFlatValidated(op, k, sC, packetBytes, maxWireInt, cfg, packetIDs, packets, countC, flat, poolPtr, scratch)
+	if err != nil {
+		return nil, FountainDecodeStats{}, err
+	}
+	return sliceFixedSlab(flat, kInt, packetBytes), stats, nil
+}
+
+// Layout-dependent C bridge entry helpers. In production builds
+// recordLayoutBridgeCall() compiles to an inline no-op (zero global atomic
+// contention); with -tags serval_test_hooks it counts calls for ABI-gate tests.
+func cBridgeFountainEncoderCreateEx(
 	k C.uint32_t,
 	s C.size_t,
 	cfg *C.serval_fountain_config_t,
+	policy C.serval_fountain_cache_policy_t,
+	incRebase C.int,
+	pool *C.serval_thread_pool_t,
 	out **C.serval_fountain_encoder_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
-	return C.serval_fountain_encoder_create(k, s, cfg, out)
+	recordLayoutBridgeCall()
+	return C.serval_fountain_encoder_create_ex(k, s, cfg, policy, incRebase, pool, out)
 }
 
 func cBridgeFountainDecoderCreate(
@@ -2084,8 +3619,19 @@ func cBridgeFountainDecoderCreate(
 	cfg *C.serval_fountain_config_t,
 	out **C.serval_fountain_decoder_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_fountain_decoder_create(k, s, cfg, out)
+}
+
+func cBridgeFountainDecoderCreateWithPool(
+	k C.uint32_t,
+	s C.size_t,
+	cfg *C.serval_fountain_config_t,
+	pool *C.serval_thread_pool_t,
+	out **C.serval_fountain_decoder_t,
+) C.serval_status_t {
+	recordLayoutBridgeCall()
+	return C.serval_fountain_decoder_create_with_pool(k, s, cfg, pool, out)
 }
 
 func cBridgeFountainEncoderReset(
@@ -2094,8 +3640,31 @@ func cBridgeFountainEncoderReset(
 	s C.size_t,
 	cfg *C.serval_fountain_config_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_fountain_encoder_reset(ptr, k, s, cfg)
+}
+
+func cBridgeFountainEncoderResetWithPolicy(
+	ptr *C.serval_fountain_encoder_t,
+	k C.uint32_t,
+	s C.size_t,
+	cfg *C.serval_fountain_config_t,
+	policy C.serval_fountain_cache_policy_t,
+) C.serval_status_t {
+	recordLayoutBridgeCall()
+	return C.serval_fountain_encoder_reset_with_policy(ptr, k, s, cfg, policy)
+}
+
+func cBridgeFountainEncoderResetEx(
+	ptr *C.serval_fountain_encoder_t,
+	k C.uint32_t,
+	s C.size_t,
+	cfg *C.serval_fountain_config_t,
+	policy C.serval_fountain_cache_policy_t,
+	incRebase C.int,
+) C.serval_status_t {
+	recordLayoutBridgeCall()
+	return C.serval_fountain_encoder_reset_ex(ptr, k, s, cfg, policy, incRebase)
 }
 
 func cBridgeFountainDecoderReset(
@@ -2104,7 +3673,7 @@ func cBridgeFountainDecoderReset(
 	s C.size_t,
 	cfg *C.serval_fountain_config_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_fountain_decoder_reset(ptr, k, s, cfg)
 }
 
@@ -2112,24 +3681,61 @@ func cBridgeFountainDecoderLastStats(
 	ptr *C.serval_fountain_decoder_t,
 	out *C.serval_fountain_decode_stats_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_fountain_decoder_last_stats(ptr, out)
 }
 
+func cBridgeFountainDecodeBlockScratchBytes(
+	k C.uint32_t,
+	s C.size_t,
+	packetCount C.uint32_t,
+	hasCfg C.int,
+	cfgVal C.serval_fountain_config_t,
+	maxThreads C.uint32_t,
+) C.size_t {
+	recordLayoutBridgeCall()
+	return C.serval_go_fountain_decode_block_scratch_bytes_val(
+		k, s, packetCount, hasCfg, cfgVal, maxThreads)
+}
+
+func cBridgeFountainDecodeBlockContiguous(
+	k C.uint32_t,
+	s C.size_t,
+	hasCfg C.int,
+	cfgVal C.serval_fountain_config_t,
+	packetIDs *C.uint32_t,
+	packetsData *C.uint8_t,
+	packetsBytes C.size_t,
+	inRowStride C.size_t,
+	packetLens *C.size_t,
+	packetCount C.uint32_t,
+	outData *C.uint8_t,
+	outBytes C.size_t,
+	outRowStride C.size_t,
+	pool *C.serval_thread_pool_t,
+	scratch unsafe.Pointer,
+	scratchBytes C.size_t,
+) C.serval_go_fountain_decode_result_t {
+	recordLayoutBridgeCall()
+	return C.serval_go_fountain_decode_block_contiguous_val(
+		k, s, hasCfg, cfgVal, packetIDs, packetsData, packetsBytes, inRowStride, packetLens,
+		packetCount, outData, outBytes, outRowStride, pool, scratch, scratchBytes)
+}
+
 func cBridgeFountainConfigDefault(dst *C.serval_fountain_config_t) {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	C.serval_fountain_config_default(dst)
 }
 
 func cBridgeFountainHeaderSerialize(in *C.serval_fountain_packet_header_t, dst []byte) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	st := C.serval_fountain_header_serialize(in, bytePtr(dst), C.size_t(len(dst)))
 	runtime.KeepAlive(dst)
 	return st
 }
 
 func cBridgeFountainHeaderDeserialize(src []byte, out *C.serval_fountain_packet_header_t) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	st := C.serval_fountain_header_deserialize(bytePtr(src), C.size_t(len(src)), out)
 	runtime.KeepAlive(src)
 	return st

@@ -16,6 +16,7 @@
 //     `-l`, bare names, `-L`, `-F`, `-framework`, `-pthread`, exact library files), else a small
 //     target-aware fallback; every item becomes a transitive Cargo directive.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub const CONFIGS: [&str; 4] = ["Release", "RelWithDebInfo", "MinSizeRel", "Debug"];
@@ -148,6 +149,29 @@ pub fn normalize_lib_name<'a>(name: &'a str, t: &TargetInfo) -> &'a str {
     } else {
         name
     }
+}
+
+/// Decodes an optional OS environment variable as UTF-8, returning a descriptive error instead of
+/// panicking on invalid UTF-8.
+pub fn decode_env_os(var: &str, raw: Option<OsString>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => v
+            .into_string()
+            .map(Some)
+            .map_err(|_| format!("Environment variable {var} contains invalid UTF-8.")),
+    }
+}
+
+/// Decodes and validates an optional single-library-name OS environment variable without panicking
+/// on invalid UTF-8 (allowing static-only overrides to defer errors until static mode is used).
+pub fn parse_lib_name_os(
+    var: &str,
+    raw: Option<OsString>,
+    t: &TargetInfo,
+) -> Result<Option<String>, String> {
+    let text = decode_env_os(var, raw)?.unwrap_or_default();
+    parse_lib_name_value(var, &text, t)
 }
 
 /// Validates an optional single-library-name value (verbatim, never trimmed).
@@ -484,9 +508,10 @@ pub fn classify_lib_file(file_name: &str, t: &TargetInfo) -> Option<(FileClass, 
         }
     }
     // Versioned ELF shared object: `<stem>.so.<digits>[.<digits>...]`.
-    let idx = file_name.find(".so.")?;
+    let idx = file_name.rfind(".so.")?;
     let ver = &file_name[idx + 4..];
-    let numeric = !ver.is_empty()
+    let numeric = idx > 0
+        && !ver.is_empty()
         && ver
             .split('.')
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));

@@ -267,8 +267,16 @@ template <typename T>
 inline constexpr size_t kAliasConflictModulus = 1024u;
 
 // Cache-line aligned (>= 64B) row stride free of 1024B L1d/L2 set-associativity
-// aliasing (pads +64B whenever `(stride & 1023) == 0`; eliminates up to 12x
-// set-conflict thrashing on Zen 5 at power-of-two strides like 4K/16K/32K).
+// aliasing (eliminates up to 12x set-conflict thrashing on Zen 5 at power-of-two
+// strides like 4K/16K/32K).
+//   - Supported `min_align` is any power of two >= kCacheLineBytes (other values
+//     fall back to kCacheLineBytes).
+//   - For `align < kAliasConflictModulus` (64, 128, 256, 512), pads `+align`
+//     whenever `(stride & (kAliasConflictModulus - 1)) == 0`, preserving BOTH
+//     `stride % align == 0` and `(stride % 1024) != 0`.
+//   - For `align >= kAliasConflictModulus` (>= 1024), every multiple of `align`
+//     is necessarily `0 mod 1024`, so the requested alignment is preserved
+//     without breaking `stride % align == 0`.
 // Returns 0 if `plane_bytes == 0` or on `size_t` overflow.
 [[nodiscard]] constexpr size_t alias_free_row_stride(
     size_t plane_bytes,
@@ -283,11 +291,11 @@ inline constexpr size_t kAliasConflictModulus = 1024u;
     if (s == 0u) {
         return 0u;
     }
-    if ((s & (kAliasConflictModulus - 1u)) == 0u) {
-        if (s > std::numeric_limits<size_t>::max() - kCacheLineBytes) {
+    if (align < kAliasConflictModulus && (s & (kAliasConflictModulus - 1u)) == 0u) {
+        if (s > std::numeric_limits<size_t>::max() - align) {
             return 0u;
         }
-        s += kCacheLineBytes;
+        s += align;
     }
     return s;
 }
@@ -363,9 +371,9 @@ struct ParallelForFn {
 
         if (!dispatch || num_threads <= 1u || (end - begin) <= 1u) {
             if constexpr (kTakesWorkerId) {
-                fn(uint32_t{0u}, begin, end);
+                fn(uint32_t{0u}, size_t{begin}, size_t{end});
             } else {
-                fn(begin, end);
+                fn(size_t{begin}, size_t{end});
             }
             return;
         }
@@ -379,10 +387,10 @@ struct ParallelForFn {
         auto trampoline = [](void* raw, uint32_t worker_id, size_t b, size_t e) noexcept {
             CallableHolder* h = static_cast<CallableHolder*>(raw);
             if constexpr (kTakesWorkerId) {
-                h->fn(worker_id, b, e);
+                h->fn(uint32_t{worker_id}, size_t{b}, size_t{e});
             } else {
                 (void)worker_id;
-                h->fn(b, e);
+                h->fn(size_t{b}, size_t{e});
             }
         };
         dispatch(user_ctx, begin, end, trampoline, std::addressof(holder));

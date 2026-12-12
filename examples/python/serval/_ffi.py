@@ -17,13 +17,15 @@ import threading
 import weakref
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Iterable, Optional, Union
 
 from .errors import (
     ServalClosedError,
     ServalInternalError,
+    ServalInvalidArgumentError,
     ServalLibraryError,
     ServalOutOfMemoryError,
+    ServalUnsupportedError,
     Status,
     raise_for_status,
 )
@@ -39,6 +41,11 @@ SERVAL_FOUNTAIN_MAX_K: int = 16777215
 SERVAL_FOUNTAIN_AUTO_THRESHOLD: int = 0xFFFFFFFF
 SERVAL_FOUNTAIN_INVALID_COORD: int = 1 << 32  # 4,294,967,296
 SERVAL_FOUNTAIN_HEADER_BYTES: int = 16
+SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES: int = 4
+SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES: int = 16
+SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES: int = 4
+SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES: int = 6
+SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES: int = 8
 
 SERVAL_STREAM_MIN_WINDOW: int = 16
 SERVAL_STREAM_MAX_WINDOW: int = 16384
@@ -47,7 +54,26 @@ SERVAL_STREAM_MAX_CHUNK_SIZE: int = 256
 SERVAL_STREAM_MAX_ACTIVE_REPAIRS: int = 65536
 SERVAL_STREAM_REPAIR_FLAG_GF32: int = 0x0001
 SERVAL_STREAM_REPAIR_HEADER_BYTES: int = 32
+SERVAL_STREAM_HEADER_COMPACT_MIN_BYTES: int = 8
+SERVAL_STREAM_HEADER_COMPACT_MAX_BYTES: int = 14
+SERVAL_STREAM_FRAME_COMPACT_MIN_BYTES: int = 5
+SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES: int = 14
+SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES: int = 6
+SERVAL_STREAM_HEADER_RELATIVE_GF32_BYTES: int = 7
+SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN: int = 262144
+SERVAL_STREAM_FRAME_SHORT_MIN_BYTES: int = 2
+SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES: int = 6
+SERVAL_STREAM_FRAME_SHORT_MAX_BYTES: int = 14
+SERVAL_STREAM_FRAME_SHORT_MAX_WINDOW: int = 256
+SERVAL_STREAM_FRAME_RELATIVE_MIN_BYTES: int = 2
+SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES: int = 2
+SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES: int = 5
+SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES: int = 6
+SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES: int = 7
+SERVAL_STREAM_FRAME_RELATIVE_MAX_BYTES: int = 7
+SERVAL_STREAM_FRAME_RELATIVE_MAX_SPAN: int = 32768
 
+UINT8_MAX: int = 0xFF
 UINT16_MAX: int = 0xFFFF
 UINT32_MAX: int = 0xFFFFFFFF
 UINT64_MAX: int = 0xFFFFFFFFFFFFFFFF
@@ -92,6 +118,34 @@ class FountainDecodeRegime(IntEnum):
     REGIME_BC_HYBRID = 6
 
 
+class FountainCachePolicy(IntEnum):
+    """Mode 1 encoder persistent cache footprint policy (matches ``serval_fountain_cache_policy_t``)."""
+
+    FULL = 0
+    NO_DFS = 1
+    MINIMAL = 2
+
+
+class RandomRepairIndexMode(IntEnum):
+    """Mode 1 opt-in random-repair jet index layout mode (matches ``serval_random_repair_index_mode_t``)."""
+
+    BALANCED = 0
+    FAST = 1
+    COMPACT = 2
+
+    def name_c(self) -> str:
+        """Return the native C ABI name string for this index mode."""
+        lib = get_library()
+        require_extension_group(
+            lib,
+            "fountain_random_repair_index",
+            _EXT_FOUNTAIN_RANDOM_REPAIR_INDEX,
+            "RandomRepairIndexMode.name_c",
+        )
+        raw = lib.serval_random_repair_index_mode_name(int(self))
+        return raw.decode("utf-8", errors="replace") if raw else "Unknown"
+
+
 class StreamParityField(IntEnum):
     """Mode 2 parity coset field (matches ``serval_stream_parity_field_t``)."""
 
@@ -104,6 +158,13 @@ class StreamChunkSchedule(IntEnum):
 
     FLAT256 = 0
     DYADIC_RAMP = 1
+
+
+class StreamCompactFrameKind(IntEnum):
+    """Multiplexed Mode 2 frame kind (matches ``serval_stream_compact_frame_kind_t``)."""
+
+    SOURCE = 0
+    REPAIR = 1
 
 
 # ============================================================================
@@ -171,6 +232,15 @@ class CStreamRepairHeader(ctypes.Structure):
     ]
 
 
+class CStreamCompactFrame(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("source_seq", ctypes.c_uint64),
+        ("repair", CStreamRepairHeader),
+    ]
+
+
 class CStreamDecoderStats(ctypes.Structure):
     _fields_ = [
         ("source_received", ctypes.c_uint64),
@@ -192,6 +262,7 @@ def _verify_c_struct_sizes() -> None:
         (CFountainPacketHeader, 16),
         (CStreamConfig, ctypes.sizeof(ctypes.c_size_t) + 32),
         (CStreamRepairHeader, 32),
+        (CStreamCompactFrame, 48),
         (CStreamDecoderStats, 72),
     )
     for cls, exp_size in expected:
@@ -245,6 +316,10 @@ def _check_unsigned(value: Any, name: str, maximum: int, ctype_name: str) -> int
     return v
 
 
+def check_uint8(value: Any, name: str) -> int:
+    return _check_unsigned(value, name, UINT8_MAX, "uint8_t")
+
+
 def check_uint16(value: Any, name: str) -> int:
     return _check_unsigned(value, name, UINT16_MAX, "uint16_t")
 
@@ -262,7 +337,7 @@ def check_size(value: Any, name: str) -> int:
 
 
 def check_bool(value: Any, name: str) -> bool:
-    if not isinstance(value, bool):
+    if type(value) is not bool:
         raise TypeError(f"{name} must be a bool (not {type(value).__name__})")
     return value
 
@@ -317,6 +392,97 @@ def alloc_ctypes_array(
         ) from exc
 
 
+_EXACT_INT_TYPE_IDS = frozenset((id(int),))
+
+
+def check_uint_tuple(values: Iterable[Any], name: str, maximum: int, ctype_name: str) -> tuple[int, ...]:
+    """Validate every item of ``values`` as an unsigned int ``<= maximum``; return a tuple.
+
+    Only an exact builtin ``list`` / ``tuple`` takes the fast path: item types are
+    compared by IDENTITY (``id(type(x))``, never metaclass ``__hash__`` / ``__eq__``), and
+    only when every item is an exact builtin ``int`` are the C-level ``min`` / ``max``
+    range checks used. Anything else (``bool``, ``IntEnum`` or other ``int`` subclasses,
+    non-ints, out-of-range values) is validated item by item with the scalar validator,
+    raising the exact same ``TypeError`` / ``ValueError`` / ``OverflowError`` for the
+    first offending item and normalizing ``int`` subclasses to plain ``int``. Other
+    iterables are consumed lazily and validated item by item as they are produced, so
+    an error is raised before the remainder of the iterator is pulled.
+    """
+    vt = type(values)
+    if vt is tuple or vt is list:
+        t = tuple(values)
+        if not t or (
+            set(map(id, map(type, t))) == _EXACT_INT_TYPE_IDS and min(t) >= 0 and max(t) <= maximum
+        ):
+            return t
+        return tuple([_check_unsigned(x, name, maximum, ctype_name) for x in t])
+    return tuple([_check_unsigned(x, name, maximum, ctype_name) for x in values])
+
+
+def check_uint32_tuple(values: Iterable[Any], name: str) -> tuple[int, ...]:
+    return check_uint_tuple(values, name, UINT32_MAX, "uint32_t")
+
+
+def check_size_tuple(values: Iterable[Any], name: str) -> tuple[int, ...]:
+    return check_uint_tuple(values, name, SIZE_MAX, "size_t")
+
+
+# Per-handle reusable ctypes metadata arrays (ids / pointers / lengths / headers).
+# Arrays above this many items are allocated per call and never retained, so one
+# huge call cannot pin a large metadata allocation for the handle's lifetime.
+_SCRATCH_MAX_CACHED_ITEMS = 1 << 16
+_SCRATCH_MIN_ITEMS = 64
+
+
+def scratch_array(
+    state: "HandleState",
+    key: str,
+    elem_type: Any,
+    count: int,
+    operation: str,
+    ptr_type: Any = None,
+) -> tuple[Any, Any]:
+    """Return ``(array, arg)``: a reusable ctypes array of ``>= count`` ``elem_type`` items.
+
+    MUST be called with ``state.lock`` HELD, and the array may only be used while that
+    same lock hold lasts (callers fill ``array[:count]`` before every native call and
+    read results before unlocking). ``arg`` is the array itself, or a cached
+    ``ctypes.cast(array, ptr_type)`` when ``ptr_type`` is given (e.g. a ``c_void_p``
+    address array passed as ``uint8_t**``). Address arrays hold plain integers, so no
+    caller buffer is ever kept alive by the cache. Capacity grows geometrically; the
+    cache is dropped on ``close()``.
+    """
+    cache = state.scratch
+    if cache is None:
+        cache = state.scratch = {}
+    ent = cache.get(key)
+    if ent is not None and len(ent[0]) >= count:
+        return ent
+    if count > _SCRATCH_MAX_CACHED_ITEMS:
+        arr = alloc_ctypes_array(elem_type, count, operation)
+        return arr, _scratch_arg(arr, ptr_type)
+    prev = len(ent[0]) if ent is not None else 0
+    cap = max(count, _SCRATCH_MIN_ITEMS, min(2 * prev, _SCRATCH_MAX_CACHED_ITEMS))
+    arr = alloc_ctypes_array(elem_type, cap, operation)
+    ent = (arr, _scratch_arg(arr, ptr_type))
+    cache[key] = ent
+    return ent
+
+
+def _scratch_arg(arr: Any, ptr_type: Any) -> Any:
+    """The native argument for ``arr``: itself, or a typed pointer cast from its integer address.
+
+    Casting from the integer address (not the array object) keeps the pointer free of
+    ``_objects`` back-references, so no ``arr <-> pointer`` reference cycle is formed.
+    The pointer does NOT own ``arr``: callers MUST keep the ``(arr, pointer)`` tuple
+    returned by :func:`scratch_array` referenced until the native call returns (uncached
+    tables above the cache cap are owned by nothing else).
+    """
+    if ptr_type is None:
+        return arr
+    return ctypes.cast(ctypes.addressof(arr), ptr_type)
+
+
 # ============================================================================
 # Uniform Zero-Copy Buffer Pinning & O(n log n) Disjointness Check
 # ============================================================================
@@ -324,6 +490,7 @@ def alloc_ctypes_array(
 U8_PTR = ctypes.POINTER(ctypes.c_uint8)
 U8_PTR_PTR = ctypes.POINTER(U8_PTR)
 U32_PTR = ctypes.POINTER(ctypes.c_uint32)
+INT_PTR = ctypes.POINTER(ctypes.c_int)
 SIZE_PTR = ctypes.POINTER(ctypes.c_size_t)
 
 # Valid non-null dummy pointer for explicitly supplied 0-length buffers so C sees
@@ -428,6 +595,28 @@ _CDATA_NEEDSFREE = _CTYPES_CDATA.__dict__["_b_needsfree_"]
 _ARRAY_TYPECODE = array.array.__dict__["typecode"]
 
 
+def _release_cdata_buffer_exports(arr: Any) -> None:
+    """Release any ``memoryview`` export held internally by a ``ctypes.from_buffer`` object.
+
+    Explicitly releases the export so a retained exception traceback holding a local
+    ctypes array (or temporary probe) cannot keep a caller's ``bytearray`` resize-locked.
+    """
+    if not isinstance(arr, _CTYPES_CDATA):
+        return
+    pobj = _CDATA_OBJECTS.__get__(arr, type(arr))
+    if type(pobj) is memoryview:
+        pobj.release()
+    elif type(pobj) is dict:
+        first_exc: Optional[BaseException] = None
+        for pv in pobj.values():
+            if type(pv) is memoryview:
+                exc = _safe_release_view(pv)
+                if exc is not None and first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+
 def _numpy_ndarray_type() -> Any:
     """Return ``numpy.ndarray`` if numpy is ALREADY imported (never imports it), else ``None``."""
     np_mod = sys.modules.get("numpy")
@@ -500,6 +689,12 @@ def _validate_writable_exporter(
     def cid_of_view_is_own_export(view: memoryview) -> bool:
         return id(view) in own_exports
 
+    def _export_view_for_check(cur: Any, err_msg: str) -> memoryview:
+        try:
+            return memoryview(cur)
+        except (TypeError, ValueError, BufferError) as exc:
+            raise TypeError(err_msg) from exc
+
     def covering_source_retained(cur: Any, candidates: list[Any]) -> bool:
         """True iff a writable source view covers ``cur``'s bytes; retain a fresh export of it."""
         start = ctypes.addressof(cur)
@@ -507,38 +702,46 @@ def _validate_writable_exporter(
         for cand in candidates:
             if type(cand) is not memoryview:
                 continue
+            src: Optional[memoryview] = None
+            keep = False
+            probe: Any = None
             try:
                 src = memoryview(cand)
-            except (TypeError, ValueError, BufferError):
-                continue
-            keep = False
-            try:
-                if src.readonly or not src.c_contiguous or src.nbytes == 0:
-                    continue
-                probe = ctypes.c_char.from_buffer(src)
-                try:
+                if not src.readonly and src.c_contiguous and src.nbytes > 0:
+                    probe = ctypes.c_char.from_buffer(src)
                     src_start = ctypes.addressof(probe)
-                finally:
                     # Release the probe's own from_buffer export explicitly, so even a saved
                     # traceback that keeps `probe` alive cannot keep the source locked.
-                    pobj = _CDATA_OBJECTS.__get__(probe, type(probe))
-                    if type(pobj) is memoryview:
-                        pobj.release()  # Allocation-free release path.
-                    elif type(pobj) is dict:
-                        for pv in pobj.values():
-                            if type(pv) is memoryview:
-                                pv.release()
-                    del probe
-                if src_start <= start and end <= src_start + src.nbytes:
-                    if retain is not None:
-                        retain.append(src)
-                        keep = True
-                    return True
+                    rel_exc = _safe_release_cdata(probe)
+                    probe = None
+                    if rel_exc is not None:
+                        raise rel_exc
+                    if src_start <= start and end <= src_start + src.nbytes:
+                        if retain is not None:
+                            retain.append(src)
+                            keep = True
+                        else:
+                            rel_exc = _safe_release_view(src)
+                            src = None
+                            if rel_exc is not None:
+                                raise rel_exc
+                        return True
+                rel_exc = _safe_release_view(src)
+                src = None
+                if rel_exc is not None:
+                    raise rel_exc
             except (TypeError, ValueError, BufferError):
+                if probe is not None:
+                    _safe_release_cdata(probe)
+                if src is not None and not keep:
+                    _safe_release_view(src)
                 continue
-            finally:
-                if not keep:
-                    src.release()
+            except BaseException:
+                if probe is not None:
+                    _safe_release_cdata(probe)
+                if src is not None and not keep:
+                    _safe_release_view(src)
+                raise
         return False
 
     def check_view_format(view: memoryview) -> None:
@@ -554,18 +757,23 @@ def _validate_writable_exporter(
 
     def verify_export(cur: Any) -> None:
         """Export ``cur``, walk the resulting view WHILE it is held open, then release it."""
+        cur_mv: Optional[memoryview] = None
         try:
-            cur_mv = memoryview(cur)
-        except (TypeError, ValueError, BufferError) as exc:
-            raise TypeError(
-                f"{name}: backing object {type(cur).__name__!s} does not export a byte-safe buffer"
-            ) from exc
-        keepalive.append(cur_mv)
-        own_exports[id(cur_mv)] = id(cur)
-        try:
+            cur_mv = _export_view_for_check(
+                cur,
+                f"{name}: backing object {type(cur).__name__!s} does not export a byte-safe buffer",
+            )
+            keepalive.append(cur_mv)
+            own_exports[id(cur_mv)] = id(cur)
             visit(cur_mv, via_export=True)
-        finally:
-            cur_mv.release()
+            rel_exc = _safe_release_view(cur_mv)
+            cur_mv = None
+            if rel_exc is not None:
+                raise rel_exc
+        except BaseException:
+            if cur_mv is not None:
+                _safe_release_view(cur_mv)
+            raise
         fmt_verified.add(id(cur))
 
     def check_node(cur: Any) -> None:
@@ -625,14 +833,20 @@ def _validate_writable_exporter(
             elif cur_type not in _SAFE_CTYPES_SCALARS:
                 raise TypeError(f"{name} writable ctypes scalar ({cur_type.__name__}) is not byte-safe")
             # The C-level export format comes from ctypes' own storage info, not class attributes.
+            own_mv: Optional[memoryview] = None
             try:
-                own_mv = memoryview(cur)
-            except (TypeError, ValueError, BufferError) as exc:
-                raise TypeError(f"{name}: ctypes object does not export a byte-safe buffer") from exc
-            try:
+                own_mv = _export_view_for_check(
+                    cur, f"{name}: ctypes object does not export a byte-safe buffer"
+                )
                 check_view_format(own_mv)
-            finally:
-                own_mv.release()
+                rel_exc = _safe_release_view(own_mv)
+                own_mv = None
+                if rel_exc is not None:
+                    raise rel_exc
+            except BaseException:
+                if own_mv is not None:
+                    _safe_release_view(own_mv)
+                raise
             # Provenance via C-level descriptors (a subclass cannot shadow these).
             b_base = _CDATA_B_BASE.__get__(cur, cur_type)
             objs = _CDATA_OBJECTS.__get__(cur, cur_type)
@@ -678,11 +892,18 @@ def _validate_writable_exporter(
                 or not _is_byte_safe_scalar_format(str(getattr(dt, "char", "")))
             ):
                 raise TypeError(f"{name}: numpy array dtype {dt!r} is not byte-safe writable storage")
-            raw_mv = nd_attr("data")
+            raw_mv: Optional[memoryview] = None
             try:
+                raw_mv = nd_attr("data")
                 check_view_format(raw_mv)
-            finally:
-                raw_mv.release()
+                rel_exc = _safe_release_view(raw_mv)
+                raw_mv = None
+                if rel_exc is not None:
+                    raise rel_exc
+            except BaseException:
+                if raw_mv is not None:
+                    _safe_release_view(raw_mv)
+                raise
             real_base = nd_attr("base")
             if real_base is not None:
                 visit(real_base, via_export=False, parent=id(cur))
@@ -764,6 +985,166 @@ def _unwrap_memoryview_root(mv: memoryview) -> Any:
     return root
 
 
+def _safe_release_py_buffer(buf_struct: _PyBuffer, pb_ref: Any) -> None:
+    if buf_struct.obj and _py_release_buffer is not None:
+        try:
+            _py_release_buffer(pb_ref)
+        except BaseException:
+            if buf_struct.obj:
+                _py_release_buffer(pb_ref)
+
+
+def _safe_release_cdata(arr: Any) -> Optional[BaseException]:
+    try:
+        _release_cdata_buffer_exports(arr)
+        return None
+    except BaseException as exc:
+        try:
+            _release_cdata_buffer_exports(arr)
+        except BaseException:
+            pass
+        return exc
+
+
+def _safe_release_view(view: memoryview) -> Optional[BaseException]:
+    try:
+        view.release()
+        return None
+    except BaseException as exc:
+        try:
+            view.release()
+        except BaseException:
+            pass
+        return exc
+
+
+def _safe_release_pin(pin: PinnedBuffer) -> Optional[BaseException]:
+    try:
+        pin.release()
+        return None
+    except BaseException as exc:
+        try:
+            pin.release()
+        except BaseException:
+            pass
+        return exc
+
+
+def _release_pin_parts(
+    arr: Any,
+    mv_cast: Optional[memoryview],
+    mv: Optional[memoryview],
+    retain: Optional[list[memoryview]],
+) -> None:
+    """Release partial pin exports in reverse acquisition order without masking an active error."""
+    if arr is not None:
+        _safe_release_cdata(arr)
+    if mv_cast is not None:
+        _safe_release_view(mv_cast)
+    if mv is not None:
+        _safe_release_view(mv)
+    if retain:
+        while retain:
+            _safe_release_view(retain.pop())
+
+
+def _release_pinned_body(
+    pin: PinnedBuffer,
+    first_exc: Optional[BaseException] = None,
+    ka: Any = None,
+    mv_cast: Optional[memoryview] = None,
+    mv: Optional[memoryview] = None,
+    retain: Optional[list[memoryview]] = None,
+    rv: Optional[memoryview] = None,
+) -> Optional[BaseException]:
+    """Single-flat-try body for ``PinnedBuffer.release`` with zero prologue assignments."""
+    try:
+        pin.ptr = None
+        pin.addr = 0
+        ka = getattr(pin, "_keepalive", None)
+        pin._keepalive = None
+        mv_cast = getattr(pin, "_mv_cast", None)
+        pin._mv_cast = None
+        mv = getattr(pin, "_mv", None)
+        pin._mv = None
+        retain = getattr(pin, "_retain", None)
+        pin._retain = None
+        if ka is not None:
+            exc = _safe_release_cdata(ka)
+            ka = None
+            if exc is not None and first_exc is None:
+                first_exc = exc
+        if mv_cast is not None:
+            exc = _safe_release_view(mv_cast)
+            mv_cast = None
+            if exc is not None and first_exc is None:
+                first_exc = exc
+        if mv is not None:
+            exc = _safe_release_view(mv)
+            mv = None
+            if exc is not None and first_exc is None:
+                first_exc = exc
+        if retain:
+            while retain:
+                rv = retain.pop()
+                exc = _safe_release_view(rv)
+                rv = None
+                if exc is not None and first_exc is None:
+                    first_exc = exc
+    except BaseException as exc:
+        if first_exc is None:
+            first_exc = exc
+        pin.ptr = None
+        pin.addr = 0
+        if ka is None:
+            ka = getattr(pin, "_keepalive", None)
+        pin._keepalive = None
+        if ka is not None:
+            _safe_release_cdata(ka)
+        if mv_cast is None:
+            mv_cast = getattr(pin, "_mv_cast", None)
+        pin._mv_cast = None
+        if mv_cast is not None:
+            _safe_release_view(mv_cast)
+        if mv is None:
+            mv = getattr(pin, "_mv", None)
+        pin._mv = None
+        if mv is not None:
+            _safe_release_view(mv)
+        if rv is not None:
+            _safe_release_view(rv)
+        if retain is None:
+            retain = getattr(pin, "_retain", None)
+        pin._retain = None
+        if retain:
+            while retain:
+                _safe_release_view(retain.pop())
+    return first_exc
+
+
+def _release_pins_body(
+    pins: list[PinnedBuffer],
+    first_exc: Optional[BaseException] = None,
+    pin: Optional[PinnedBuffer] = None,
+) -> Optional[BaseException]:
+    """Single-flat-try body for ``BufferPinSet.release_all`` with zero prologue assignments."""
+    try:
+        while pins:
+            pin = pins.pop()
+            exc = _safe_release_pin(pin)
+            pin = None
+            if exc is not None and first_exc is None:
+                first_exc = exc
+    except BaseException as exc:
+        if first_exc is None:
+            first_exc = exc
+        if pin is not None:
+            _safe_release_pin(pin)
+        while pins:
+            _safe_release_pin(pins.pop())
+    return first_exc
+
+
 class PinnedBuffer:
     """A pinned, C-contiguous buffer view holding its export lock until ``release()``."""
 
@@ -775,7 +1156,6 @@ class PinnedBuffer:
         "disjoint_provable",
         "_mv",
         "_mv_cast",
-        "_pb",
         "_keepalive",
         "_retain",
     )
@@ -790,44 +1170,148 @@ class PinnedBuffer:
         disjoint_provable: bool,
         mv: memoryview,
         mv_cast: Optional[memoryview] = None,
-        pb: Optional[_PyBuffer] = None,
         keepalive: Any = None,
         retain: Optional[list[memoryview]] = None,
     ) -> None:
+        # Pre-initialize export slots before attaching any export so an interrupted
+        # __init__ never leaves unset slots for __del__ / release() to trip over.
+        self._mv: Optional[memoryview] = None
+        self._mv_cast: Optional[memoryview] = None
+        self._keepalive: Any = None
+        self._retain: Optional[list[memoryview]] = None
         self.ptr = ptr
         self.addr = addr
         self.nbytes = nbytes
         self.is_write = is_write
         self.disjoint_provable = disjoint_provable
-        self._mv: Optional[memoryview] = mv
-        self._mv_cast: Optional[memoryview] = mv_cast
-        self._pb: Optional[_PyBuffer] = pb
-        self._keepalive: Any = keepalive
-        self._retain: Optional[list[memoryview]] = retain
+        self._mv = mv
+        self._mv_cast = mv_cast
+        self._keepalive = keepalive
+        self._retain = retain
+
+    @property
+    def c_addr(self) -> int:
+        """Integer address that ``ptr`` points at (exactly what C receives).
+
+        Equals ``addr`` whenever that is known; otherwise (empty-buffer sentinel or a
+        non-CPython read-only copy, where ``addr`` is 0 to opt out of overlap checks) it is
+        derived from ``ptr``. Used to fill integer address tables without retaining objects.
+        """
+        a = self.addr
+        if a:
+            return a
+        return ctypes.cast(self.ptr, ctypes.c_void_p).value or 0
+
+    def byte_view(self, n: int) -> memoryview:
+        """A new 1-D unsigned-byte ``memoryview`` of the first ``n`` exported bytes.
+
+        Created BEFORE native calls so later copies need no allocation; the caller MUST
+        ``release()`` it before this pin is released (so the export ends with the pin).
+        """
+        mv = self._mv_cast if self._mv_cast is not None else self._mv
+        if mv is None:
+            raise ValueError("pinned buffer already released")
+        if mv.ndim != 1 or mv.format != "B" or (mv.strides and mv.strides[0] != 1):
+            # Normalize to unit stride (e.g. a 1-element C-contiguous view with stride 2), so
+            # a later slice-assignment copy is a plain memcpy; the temporary flattened view
+            # is released even if slicing raises.
+            with mv.cast("B") as flat:
+                return flat[:n]
+        return mv[:n]
 
     def release(self) -> None:
-        """Release all buffer exports in strict reverse acquisition order."""
-        self.ptr = None
-        self.addr = 0
-        self._keepalive = None
-        pb = self._pb
-        if pb is not None:
-            self._pb = None
-            if _py_release_buffer is not None:
-                _py_release_buffer(ctypes.byref(pb))
-        mv_cast = self._mv_cast
-        if mv_cast is not None:
+        """Release all buffer exports in strict reverse acquisition order.
+
+        Never strands later exports if an exception (e.g. ``KeyboardInterrupt`` or a custom
+        exporter's ``__release_buffer__`` error) interrupts an earlier step; the first
+        exception is preserved and re-raised after every remaining export settles.
+        Uses flat ``try:`` blocks (zero nested ``try:``) with zero prologue assignments
+        outside ``try:``.
+        """
+        try:
+            first_exc = _release_pinned_body(self)
+        except BaseException:
+            _release_pinned_body(self)
+            raise
+        if first_exc is not None:
+            raise first_exc
+
+    def __del__(self) -> None:
+        ka: Any = None
+        mv_cast: Optional[memoryview] = None
+        mv: Optional[memoryview] = None
+        retain: Optional[list[memoryview]] = None
+        try:
+            ka = getattr(self, "_keepalive", None)
+            mv_cast = getattr(self, "_mv_cast", None)
+            mv = getattr(self, "_mv", None)
+            retain = getattr(self, "_retain", None)
+            if ka is None and mv_cast is None and mv is None and not retain:
+                return
+            if (
+                _release_pinned_body is not None
+                and _safe_release_cdata is not None
+                and _safe_release_view is not None
+            ):
+                _release_pinned_body(self)
+                return
+        except BaseException:
+            pass
+        # Best-effort fallback (e.g. interpreter shutdown tearing down module globals).
+        try:
+            self.ptr = None
+            self.addr = 0
+            if ka is None:
+                ka = getattr(self, "_keepalive", None)
+            self._keepalive = None
+            if mv_cast is None:
+                mv_cast = getattr(self, "_mv_cast", None)
             self._mv_cast = None
-            mv_cast.release()
-        mv = self._mv
-        if mv is not None:
+            if mv is None:
+                mv = getattr(self, "_mv", None)
             self._mv = None
-            mv.release()
-        retain = self._retain
-        if retain:
+            if retain is None:
+                retain = getattr(self, "_retain", None)
             self._retain = None
-            while retain:
-                retain.pop().release()
+            if ka is not None:
+                try:
+                    if _CTYPES_CDATA is not None and _CDATA_OBJECTS is not None:
+                        pobj = (
+                            _CDATA_OBJECTS.__get__(ka, type(ka))
+                            if isinstance(ka, _CTYPES_CDATA)
+                            else None
+                        )
+                    else:
+                        pobj = getattr(ka, "_objects", None)
+                    if type(pobj) is memoryview:
+                        pobj.release()
+                    elif type(pobj) is dict:
+                        for pv in pobj.values():
+                            if type(pv) is memoryview:
+                                try:
+                                    pv.release()
+                                except BaseException:
+                                    pass
+                except BaseException:
+                    pass
+            if mv_cast is not None:
+                try:
+                    mv_cast.release()
+                except BaseException:
+                    pass
+            if mv is not None:
+                try:
+                    mv.release()
+                except BaseException:
+                    pass
+            if retain:
+                while retain:
+                    try:
+                        retain.pop().release()
+                    except BaseException:
+                        pass
+        except BaseException:
+            pass
 
 
 def pin_readonly_buffer(
@@ -845,10 +1329,13 @@ def pin_readonly_buffer(
     """
     if isinstance(obj, str):
         raise TypeError(f"{name} must be a bytes-like object, not str")
-    mv = memoryview(obj)
+    mv: Optional[memoryview] = None
     mv_cast: Optional[memoryview] = None
-    pb: Optional[_PyBuffer] = None
+    arr: Any = None
+    buf_struct: Optional[_PyBuffer] = None
+    pb_ref: Any = None
     try:
+        mv = memoryview(obj)
         if not mv.c_contiguous:
             raise BufferError(f"{name} must be a C-contiguous buffer")
         n = mv.nbytes
@@ -862,16 +1349,25 @@ def pin_readonly_buffer(
                 mv=mv,
             )
 
-        if _USE_CPYTHON_GETBUFFER and _py_get_buffer is not None:
+        if (
+            _USE_CPYTHON_GETBUFFER
+            and _py_get_buffer is not None
+            and _py_release_buffer is not None
+        ):
             buf_struct = _PyBuffer()
-            # PyBUF_SIMPLE == 0; ctypes.pythonapi raises automatically on -1 without needing release.
-            rc = _py_get_buffer(mv, ctypes.byref(buf_struct), 0)
+            pb_ref = ctypes.byref(buf_struct)
+            # Single flat try: (no nested try: -> no CPython 3.12 inner-try NOP gap).
+            # PyBUF_SIMPLE == 0; ctypes.pythonapi raises automatically on -1 leaving obj == NULL.
+            rc = _py_get_buffer(mv, pb_ref, 0)
             if rc != 0:
                 raise BufferError(f"{name}: PyObject_GetBuffer failed with rc={rc}")
-            pb = buf_struct
-            if pb.buf is None or pb.len != n:
-                raise BufferError(f"{name}: unexpected Py_buffer length {pb.len} != {n}")
-            addr = int(pb.buf)
+            if buf_struct.buf is None or buf_struct.len != n:
+                raise BufferError(f"{name}: unexpected Py_buffer length {buf_struct.len} != {n}")
+            addr = int(buf_struct.buf)
+            # Release the temporary Py_buffer export on `mv` immediately using the
+            # pre-allocated `pb_ref` (zero allocations); `mv` itself retains the real
+            # PEP 3118 export lock on `obj` until `PinnedBuffer.release()`.
+            _py_release_buffer(pb_ref)
             ptr = ctypes.cast(addr, U8_PTR)
             return PinnedBuffer(
                 ptr=ptr,
@@ -880,7 +1376,6 @@ def pin_readonly_buffer(
                 is_write=False,
                 disjoint_provable=True,
                 mv=mv,
-                pb=pb,
             )
 
         # Non-CPython fallback: writable inputs still use zero-copy from_buffer with exact exported address.
@@ -920,11 +1415,9 @@ def pin_readonly_buffer(
             keepalive=arr_copy,
         )
     except BaseException:
-        if pb is not None and _py_release_buffer is not None:
-            _py_release_buffer(ctypes.byref(pb))
-        if mv_cast is not None:
-            mv_cast.release()
-        mv.release()
+        if buf_struct is not None:
+            _safe_release_py_buffer(buf_struct, pb_ref)
+        _release_pin_parts(arr, mv_cast, mv, None)
         raise
 
 
@@ -933,9 +1426,11 @@ def pin_writable_buffer(obj: Any, *, name: str = "out") -> PinnedBuffer:
     if isinstance(obj, str):
         raise TypeError(f"{name} must be a writable bytes-like object, not str")
     retain: list[memoryview] = []  # Allocated BEFORE the export so no export can leak.
-    mv = memoryview(obj)
+    mv: Optional[memoryview] = None
     mv_cast: Optional[memoryview] = None
+    arr: Any = None
     try:
+        mv = memoryview(obj)
         if mv.readonly:
             raise TypeError(f"{name} must be a writable buffer")
         if not mv.c_contiguous:
@@ -970,11 +1465,7 @@ def pin_writable_buffer(obj: Any, *, name: str = "out") -> PinnedBuffer:
             retain=retain,
         )
     except BaseException:
-        if mv_cast is not None:
-            mv_cast.release()
-        mv.release()
-        while retain:
-            retain.pop().release()
+        _release_pin_parts(arr, mv_cast, mv, retain)
         raise
 
 
@@ -986,14 +1477,6 @@ class BufferPinSet:
     def __init__(self) -> None:
         self.pins: list[PinnedBuffer] = []
 
-    def _register(self, pin: PinnedBuffer) -> PinnedBuffer:
-        try:
-            self.pins.append(pin)
-        except BaseException:
-            pin.release()
-            raise
-        return pin
-
     def add_readonly(
         self,
         obj: Any,
@@ -1001,12 +1484,32 @@ class BufferPinSet:
         name: str = "data",
         need_provable_disjoint: bool = False,
     ) -> PinnedBuffer:
-        pin = pin_readonly_buffer(obj, name=name, need_provable_disjoint=need_provable_disjoint)
-        return self._register(pin)
+        pin: Optional[PinnedBuffer] = None
+        try:
+            pin = pin_readonly_buffer(
+                obj, name=name, need_provable_disjoint=need_provable_disjoint
+            )
+            self.pins.append(pin)
+            return pin
+        except BaseException:
+            if pin is not None:
+                if self.pins and self.pins[-1] is pin:
+                    self.pins.pop()
+                _safe_release_pin(pin)
+            raise
 
     def add_writable(self, obj: Any, *, name: str = "out") -> PinnedBuffer:
-        pin = pin_writable_buffer(obj, name=name)
-        return self._register(pin)
+        pin: Optional[PinnedBuffer] = None
+        try:
+            pin = pin_writable_buffer(obj, name=name)
+            self.pins.append(pin)
+            return pin
+        except BaseException:
+            if pin is not None:
+                if self.pins and self.pins[-1] is pin:
+                    self.pins.pop()
+                _safe_release_pin(pin)
+            raise
 
     def check_disjoint(self) -> None:
         """Verify all write/write and read/write buffer intervals are disjoint in O(n log n)."""
@@ -1047,15 +1550,45 @@ class BufferPinSet:
                 max_any_end = end
 
     def release_all(self) -> None:
-        while self.pins:
-            pin = self.pins.pop()
-            pin.release()
+        try:
+            first_exc = _release_pins_body(self.pins)
+        except BaseException:
+            _release_pins_body(self.pins)
+            raise
+        if first_exc is not None:
+            raise first_exc
+
+    def __del__(self) -> None:
+        try:
+            pins = getattr(self, "pins", None)
+            if not pins:
+                return
+            if _release_pins_body is not None and _safe_release_pin is not None:
+                _release_pins_body(pins)
+                return
+        except BaseException:
+            pass
+        try:
+            pins = getattr(self, "pins", None)
+            if pins:
+                while pins:
+                    try:
+                        pins.pop().__del__()
+                    except BaseException:
+                        pass
+        except BaseException:
+            pass
 
     def __enter__(self) -> BufferPinSet:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        self.release_all()
+        try:
+            self.release_all()
+        except BaseException:
+            if self.pins:
+                _release_pins_body(self.pins)
+            raise
 
 
 # ============================================================================
@@ -1109,6 +1642,87 @@ def _probe_candidate(cand: Path, searched: list[str], errors: list[str]) -> Opti
         return None
 
 
+# ============================================================================
+# Atomic Additive ABI v1 Extension Groups
+# ============================================================================
+
+_EXT_VERIFY_WIRE_CONSISTENCY: tuple[str, ...] = (
+    "serval_stream_decoder_set_verify_wire_consistency",
+    "serval_stream_decoder_get_verify_wire_consistency",
+)
+_EXT_FOUNTAIN_INCREMENTAL_REBASE: tuple[str, ...] = (
+    "serval_fountain_encoder_workspace_bytes_ex",
+    "serval_fountain_encoder_create_ex",
+    "serval_fountain_encoder_reset_ex",
+    "serval_fountain_encoder_incremental_epoch_rebase",
+)
+_EXT_FOUNTAIN_RANDOM_REPAIR_INDEX: tuple[str, ...] = (
+    "serval_random_repair_index_mode_name",
+    "serval_fountain_random_repair_index_workspace_bytes",
+    "serval_fountain_random_repair_index_init_scratch_bytes",
+    "serval_fountain_random_repair_index_emit_scratch_bytes",
+    "serval_fountain_random_repair_index_create",
+    "serval_fountain_random_repair_index_destroy",
+    "serval_fountain_random_repair_index_emit_repair",
+    "serval_fountain_random_repair_index_source_count",
+    "serval_fountain_random_repair_index_domain_size",
+    "serval_fountain_random_repair_index_packet_bytes",
+    "serval_fountain_random_repair_index_mode",
+)
+_EXT_FOUNTAIN_VERIFY_EXTRA: tuple[str, ...] = (
+    "serval_fountain_decoder_verify_extra_scratch_bytes",
+    "serval_fountain_decoder_verify_extra_packet",
+)
+_EXT_FOUNTAIN_DECODE_PLAN: tuple[str, ...] = (
+    "serval_fountain_decode_plan_workspace_bytes",
+    "serval_fountain_decode_plan_init_scratch_bytes",
+    "serval_fountain_decode_plan_stripe_scratch_bytes",
+    "serval_fountain_decode_plan_plan_stripe_scratch_bytes",
+    "serval_fountain_decode_plan_create",
+    "serval_fountain_decode_plan_destroy",
+    "serval_fountain_decode_plan_decode_stripe",
+    "serval_fountain_decode_plan_decode_stripe_contiguous",
+    "serval_fountain_decode_plan_source_count",
+    "serval_fountain_decode_plan_domain_size",
+    "serval_fountain_decode_plan_input_packet_count",
+    "serval_fountain_decode_plan_lost_source_count",
+    "serval_fountain_decode_plan_dense_block_count",
+    "serval_fountain_decode_plan_sparse_repair_count",
+    "serval_fountain_decode_plan_active_tier",
+)
+
+_ATOMIC_EXTENSION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("verify_wire_consistency", _EXT_VERIFY_WIRE_CONSISTENCY),
+    ("fountain_incremental_rebase", _EXT_FOUNTAIN_INCREMENTAL_REBASE),
+    ("fountain_random_repair_index", _EXT_FOUNTAIN_RANDOM_REPAIR_INDEX),
+    ("fountain_verify_extra", _EXT_FOUNTAIN_VERIFY_EXTRA),
+    ("fountain_decode_plan", _EXT_FOUNTAIN_DECODE_PLAN),
+)
+
+
+def has_extension_group(lib: Any, symbols: tuple[str, ...]) -> bool:
+    """Return ``True`` iff every symbol in an additive ABI v1 extension group is bound on ``lib``."""
+    return all(getattr(lib, sym, None) is not None for sym in symbols)
+
+
+def require_extension_group(
+    lib: Any,
+    group_name: str,
+    symbols: tuple[str, ...],
+    operation: str,
+) -> None:
+    """Ensure every symbol in an additive ABI v1 extension group is exported by ``lib``."""
+    for sym in symbols:
+        if getattr(lib, sym, None) is None:
+            raise ServalUnsupportedError(
+                f"{operation} requires the {group_name} ABI extension "
+                f"(missing {sym!r} in loaded library {getattr(lib, 'path', '<unknown>')!r}; "
+                "rebuild libserval from a Wave D or newer source tree)",
+                status=Status.UNSUPPORTED,
+                operation=operation,
+            )
+
+
 class ServalLib:
     """Validated, ABI-checked wrapper around one loaded ``ctypes.CDLL`` instance."""
 
@@ -1139,6 +1753,7 @@ class ServalLib:
         c_void_pp = ctypes.POINTER(ctypes.c_void_p)
         c_int = ctypes.c_int
         c_int32 = ctypes.c_int32
+        c_uint8 = ctypes.c_uint8
         c_uint32 = ctypes.c_uint32
         c_uint64 = ctypes.c_uint64
         c_size_t = ctypes.c_size_t
@@ -1152,6 +1767,15 @@ class ServalLib:
                     f"loaded library {path!r} is missing required v1 symbol {sym!r}",
                     operation="load_library",
                 ) from exc
+            fn.argtypes = argtypes
+            fn.restype = restype
+            return fn
+
+        def bind_optional(sym: str, argtypes: list[Any], restype: Any) -> Any:
+            try:
+                fn = getattr(cdll, sym)
+            except AttributeError:
+                return None
             fn.argtypes = argtypes
             fn.restype = restype
             return fn
@@ -1170,8 +1794,22 @@ class ServalLib:
         self.serval_clear_forced_isa = bind("serval_clear_forced_isa", [], None)
         self.serval_has_forced_isa = bind("serval_has_forced_isa", [], c_int)
 
+        # Shared Reusable Thread Pool (Sync, intrusively reference-counted)
+        self.serval_thread_pool_create = bind(
+            "serval_thread_pool_create", [c_uint32, c_void_pp], c_int32
+        )
+        self.serval_thread_pool_destroy = bind(
+            "serval_thread_pool_destroy", [c_void_p], c_int32
+        )
+        self.serval_thread_pool_num_threads = bind(
+            "serval_thread_pool_num_threads", [c_void_p], c_uint32
+        )
+
         # Mode 1 Pure Helpers
         self.serval_fountain_regime_name = bind("serval_fountain_regime_name", [c_uint32], c_char_p)
+        self.serval_random_repair_index_mode_name = bind_optional(
+            "serval_random_repair_index_mode_name", [c_uint32], c_char_p
+        )
         self.serval_fountain_config_default = bind(
             "serval_fountain_config_default", [ctypes.POINTER(CFountainConfig)], None
         )
@@ -1216,11 +1854,104 @@ class ServalLib:
             [U8_PTR, c_size_t, ctypes.POINTER(CFountainPacketHeader)],
             c_int32,
         )
+        self.serval_fountain_header_validate = bind(
+            "serval_fountain_header_validate",
+            [ctypes.POINTER(CFountainPacketHeader)],
+            c_int,
+        )
+        self.serval_fountain_header_compact_size_from_tag = bind(
+            "serval_fountain_header_compact_size_from_tag",
+            [c_uint8],
+            c_size_t,
+        )
+        self.serval_fountain_header_compact_size = bind(
+            "serval_fountain_header_compact_size",
+            [ctypes.POINTER(CFountainPacketHeader)],
+            c_size_t,
+        )
+        self.serval_fountain_header_serialize_compact = bind(
+            "serval_fountain_header_serialize_compact",
+            [ctypes.POINTER(CFountainPacketHeader), U8_PTR, c_size_t, SIZE_PTR],
+            c_int32,
+        )
+        self.serval_fountain_header_deserialize_compact = bind(
+            "serval_fountain_header_deserialize_compact",
+            [U8_PTR, c_size_t, ctypes.POINTER(CFountainPacketHeader), SIZE_PTR],
+            c_int32,
+        )
+        self.serval_fountain_header_serialize_session_id4 = bind(
+            "serval_fountain_header_serialize_session_id4",
+            [ctypes.POINTER(CFountainPacketHeader), U8_PTR, c_size_t],
+            c_int32,
+        )
+        self.serval_fountain_header_deserialize_session_id4 = bind(
+            "serval_fountain_header_deserialize_session_id4",
+            [U8_PTR, c_size_t, c_uint32, c_uint32, c_uint32, ctypes.POINTER(CFountainPacketHeader)],
+            c_int32,
+        )
+        self.serval_fountain_header_serialize_session_blk16_id4 = bind(
+            "serval_fountain_header_serialize_session_blk16_id4",
+            [ctypes.POINTER(CFountainPacketHeader), U8_PTR, c_size_t],
+            c_int32,
+        )
+        self.serval_fountain_header_deserialize_session_blk16_id4 = bind(
+            "serval_fountain_header_deserialize_session_blk16_id4",
+            [U8_PTR, c_size_t, c_uint32, c_uint32, ctypes.POINTER(CFountainPacketHeader)],
+            c_int32,
+        )
+        self.serval_fountain_header_serialize_session_blk32_id4 = bind(
+            "serval_fountain_header_serialize_session_blk32_id4",
+            [ctypes.POINTER(CFountainPacketHeader), U8_PTR, c_size_t],
+            c_int32,
+        )
+        self.serval_fountain_header_deserialize_session_blk32_id4 = bind(
+            "serval_fountain_header_deserialize_session_blk32_id4",
+            [U8_PTR, c_size_t, c_uint32, c_uint32, ctypes.POINTER(CFountainPacketHeader)],
+            c_int32,
+        )
 
         # Mode 1 Fountain Encoder
+        self.serval_fountain_encoder_workspace_bytes_with_policy = bind(
+            "serval_fountain_encoder_workspace_bytes_with_policy",
+            [c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_encoder_workspace_bytes_ex = bind_optional(
+            "serval_fountain_encoder_workspace_bytes_ex",
+            [c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_uint32, c_int],
+            c_size_t,
+        )
+        self.serval_fountain_encoder_emit_scratch_bytes_with_policy = bind(
+            "serval_fountain_encoder_emit_scratch_bytes_with_policy",
+            [c_uint32, c_size_t, c_uint32, c_uint32],
+            c_size_t,
+        )
         self.serval_fountain_encoder_create = bind(
             "serval_fountain_encoder_create",
             [c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_void_pp],
+            c_int32,
+        )
+        self.serval_fountain_encoder_create_with_policy = bind(
+            "serval_fountain_encoder_create_with_policy",
+            [c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_uint32, c_void_pp],
+            c_int32,
+        )
+        self.serval_fountain_encoder_create_with_pool = bind(
+            "serval_fountain_encoder_create_with_pool",
+            [c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_uint32, c_void_p, c_void_pp],
+            c_int32,
+        )
+        self.serval_fountain_encoder_create_ex = bind_optional(
+            "serval_fountain_encoder_create_ex",
+            [
+                c_uint32,
+                c_size_t,
+                ctypes.POINTER(CFountainConfig),
+                c_uint32,
+                c_int,
+                c_void_p,
+                c_void_pp,
+            ],
             c_int32,
         )
         self.serval_fountain_encoder_destroy = bind(
@@ -1229,6 +1960,16 @@ class ServalLib:
         self.serval_fountain_encoder_reset = bind(
             "serval_fountain_encoder_reset",
             [c_void_p, c_uint32, c_size_t, ctypes.POINTER(CFountainConfig)],
+            c_int32,
+        )
+        self.serval_fountain_encoder_reset_with_policy = bind(
+            "serval_fountain_encoder_reset_with_policy",
+            [c_void_p, c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_uint32],
+            c_int32,
+        )
+        self.serval_fountain_encoder_reset_ex = bind_optional(
+            "serval_fountain_encoder_reset_ex",
+            [c_void_p, c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_uint32, c_int],
             c_int32,
         )
         self.serval_fountain_encoder_add_source_packet = bind(
@@ -1272,6 +2013,68 @@ class ServalLib:
             [c_void_p, U32_PTR, c_uint32, U8_PTR, c_size_t, c_size_t, SIZE_PTR],
             c_int32,
         )
+        self.serval_fountain_encoder_const_emit_scratch_bytes = bind(
+            "serval_fountain_encoder_const_emit_scratch_bytes",
+            [c_uint32, c_size_t, c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_encoder_const_emit_batch_scratch_bytes = bind(
+            "serval_fountain_encoder_const_emit_batch_scratch_bytes",
+            [c_uint32, c_size_t, c_uint32, c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_encoder_const_emit_set_scratch_bytes = bind(
+            "serval_fountain_encoder_const_emit_set_scratch_bytes",
+            [c_uint32, c_size_t, c_uint32, c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_encoder_emit_repair_const = bind(
+            "serval_fountain_encoder_emit_repair_const",
+            [c_void_p, c_uint32, U8_PTR, c_size_t, SIZE_PTR, c_void_p, c_size_t],
+            c_int32,
+        )
+        self.serval_fountain_encoder_emit_repair_batch_const = bind(
+            "serval_fountain_encoder_emit_repair_batch_const",
+            [c_void_p, c_uint32, c_uint32, U8_PTR_PTR, SIZE_PTR, SIZE_PTR, c_void_p, c_void_p, c_size_t],
+            c_int32,
+        )
+        self.serval_fountain_encoder_emit_repair_batch_contiguous_const = bind(
+            "serval_fountain_encoder_emit_repair_batch_contiguous_const",
+            [
+                c_void_p,
+                c_uint32,
+                c_uint32,
+                U8_PTR,
+                c_size_t,
+                c_size_t,
+                SIZE_PTR,
+                c_void_p,
+                c_void_p,
+                c_size_t,
+            ],
+            c_int32,
+        )
+        self.serval_fountain_encoder_emit_repair_set_const = bind(
+            "serval_fountain_encoder_emit_repair_set_const",
+            [c_void_p, U32_PTR, c_uint32, U8_PTR_PTR, SIZE_PTR, SIZE_PTR, c_void_p, c_void_p, c_size_t],
+            c_int32,
+        )
+        self.serval_fountain_encoder_emit_repair_set_contiguous_const = bind(
+            "serval_fountain_encoder_emit_repair_set_contiguous_const",
+            [
+                c_void_p,
+                U32_PTR,
+                c_uint32,
+                U8_PTR,
+                c_size_t,
+                c_size_t,
+                SIZE_PTR,
+                c_void_p,
+                c_void_p,
+                c_size_t,
+            ],
+            c_int32,
+        )
         self.serval_fountain_encoder_finalized = bind(
             "serval_fountain_encoder_finalized", [c_void_p], c_int
         )
@@ -1299,11 +2102,64 @@ class ServalLib:
         self.serval_fountain_encoder_num_threads = bind(
             "serval_fountain_encoder_num_threads", [c_void_p], c_uint32
         )
+        self.serval_fountain_encoder_cache_policy = bind(
+            "serval_fountain_encoder_cache_policy", [c_void_p, U32_PTR], c_int32
+        )
+        self.serval_fountain_encoder_incremental_epoch_rebase = bind_optional(
+            "serval_fountain_encoder_incremental_epoch_rebase", [c_void_p], c_int
+        )
+
+        # Mode 1 Opt-In Random-Repair Jet Index (Wave D F2-A)
+        self.serval_fountain_random_repair_index_workspace_bytes = bind_optional(
+            "serval_fountain_random_repair_index_workspace_bytes",
+            [c_uint32, c_size_t, c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_random_repair_index_init_scratch_bytes = bind_optional(
+            "serval_fountain_random_repair_index_init_scratch_bytes",
+            [c_uint32, c_size_t, c_uint32, c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_random_repair_index_emit_scratch_bytes = bind_optional(
+            "serval_fountain_random_repair_index_emit_scratch_bytes",
+            [c_uint32, c_size_t, c_uint32, c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_random_repair_index_create = bind_optional(
+            "serval_fountain_random_repair_index_create",
+            [c_void_p, c_uint32, c_void_p, c_void_p, c_size_t, c_void_pp],
+            c_int32,
+        )
+        self.serval_fountain_random_repair_index_destroy = bind_optional(
+            "serval_fountain_random_repair_index_destroy", [c_void_p], c_int32
+        )
+        self.serval_fountain_random_repair_index_emit_repair = bind_optional(
+            "serval_fountain_random_repair_index_emit_repair",
+            [c_void_p, c_uint32, U8_PTR, c_size_t, SIZE_PTR, c_void_p, c_void_p, c_size_t],
+            c_int32,
+        )
+        self.serval_fountain_random_repair_index_source_count = bind_optional(
+            "serval_fountain_random_repair_index_source_count", [c_void_p], c_uint32
+        )
+        self.serval_fountain_random_repair_index_domain_size = bind_optional(
+            "serval_fountain_random_repair_index_domain_size", [c_void_p], c_uint32
+        )
+        self.serval_fountain_random_repair_index_packet_bytes = bind_optional(
+            "serval_fountain_random_repair_index_packet_bytes", [c_void_p], c_size_t
+        )
+        self.serval_fountain_random_repair_index_mode = bind_optional(
+            "serval_fountain_random_repair_index_mode", [c_void_p, U32_PTR], c_int32
+        )
 
         # Mode 1 Fountain Decoder
         self.serval_fountain_decoder_create = bind(
             "serval_fountain_decoder_create",
             [c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_void_pp],
+            c_int32,
+        )
+        self.serval_fountain_decoder_create_with_pool = bind(
+            "serval_fountain_decoder_create_with_pool",
+            [c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_void_p, c_void_pp],
             c_int32,
         )
         self.serval_fountain_decoder_destroy = bind(
@@ -1328,6 +2184,17 @@ class ServalLib:
         self.serval_fountain_decoder_decode_contiguous = bind(
             "serval_fountain_decoder_decode_contiguous",
             [c_void_p, U8_PTR, c_size_t, c_size_t],
+            c_int32,
+        )
+        # Mode 1 Fountain Decoder K+1 Syndrome Check (Wave D 7.4a)
+        self.serval_fountain_decoder_verify_extra_scratch_bytes = bind_optional(
+            "serval_fountain_decoder_verify_extra_scratch_bytes",
+            [c_uint32, c_size_t, ctypes.POINTER(CFountainConfig), c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_decoder_verify_extra_packet = bind_optional(
+            "serval_fountain_decoder_verify_extra_packet",
+            [c_void_p, c_uint32, U8_PTR, c_size_t, INT_PTR, c_void_p, c_void_p, c_size_t],
             c_int32,
         )
         self.serval_fountain_decoder_decode_block = bind(
@@ -1387,6 +2254,151 @@ class ServalLib:
             "serval_fountain_decoder_num_threads", [c_void_p], c_uint32
         )
 
+        # Stateless Mode 1 Block Decode
+        self.serval_fountain_decode_block_scratch_bytes = bind(
+            "serval_fountain_decode_block_scratch_bytes",
+            [c_uint32, c_size_t, c_uint32, ctypes.POINTER(CFountainConfig), c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_decode_block = bind(
+            "serval_fountain_decode_block",
+            [
+                c_uint32,
+                c_size_t,
+                ctypes.POINTER(CFountainConfig),
+                U32_PTR,
+                U8_PTR_PTR,
+                SIZE_PTR,
+                c_uint32,
+                U8_PTR_PTR,
+                c_uint32,
+                c_void_p,
+                c_void_p,
+                c_size_t,
+                ctypes.POINTER(CFountainDecodeStats),
+            ],
+            c_int32,
+        )
+        self.serval_fountain_decode_block_contiguous = bind(
+            "serval_fountain_decode_block_contiguous",
+            [
+                c_uint32,
+                c_size_t,
+                ctypes.POINTER(CFountainConfig),
+                U32_PTR,
+                U8_PTR,
+                c_size_t,
+                c_size_t,
+                SIZE_PTR,
+                c_uint32,
+                U8_PTR,
+                c_size_t,
+                c_size_t,
+                c_void_p,
+                c_void_p,
+                c_size_t,
+                ctypes.POINTER(CFountainDecodeStats),
+            ],
+            c_int32,
+        )
+
+        # Mode 1 Immutable Shared Multi-Stripe Decode Plan (Wave D 7.5a)
+        self.serval_fountain_decode_plan_workspace_bytes = bind_optional(
+            "serval_fountain_decode_plan_workspace_bytes",
+            [c_uint32, U32_PTR, c_uint32, ctypes.POINTER(CFountainConfig)],
+            c_size_t,
+        )
+        self.serval_fountain_decode_plan_init_scratch_bytes = bind_optional(
+            "serval_fountain_decode_plan_init_scratch_bytes",
+            [c_uint32, U32_PTR, c_uint32, ctypes.POINTER(CFountainConfig), c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_decode_plan_stripe_scratch_bytes = bind_optional(
+            "serval_fountain_decode_plan_stripe_scratch_bytes",
+            [c_uint32, c_size_t, c_uint32, ctypes.POINTER(CFountainConfig), c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_decode_plan_plan_stripe_scratch_bytes = bind_optional(
+            "serval_fountain_decode_plan_plan_stripe_scratch_bytes",
+            [c_void_p, c_size_t, c_uint32],
+            c_size_t,
+        )
+        self.serval_fountain_decode_plan_create = bind_optional(
+            "serval_fountain_decode_plan_create",
+            [
+                c_uint32,
+                U32_PTR,
+                c_uint32,
+                ctypes.POINTER(CFountainConfig),
+                c_void_p,
+                c_void_p,
+                c_size_t,
+                c_void_pp,
+            ],
+            c_int32,
+        )
+        self.serval_fountain_decode_plan_destroy = bind_optional(
+            "serval_fountain_decode_plan_destroy", [c_void_p], c_int32
+        )
+        self.serval_fountain_decode_plan_decode_stripe = bind_optional(
+            "serval_fountain_decode_plan_decode_stripe",
+            [
+                c_void_p,
+                c_size_t,
+                U8_PTR_PTR,
+                SIZE_PTR,
+                c_uint32,
+                U8_PTR_PTR,
+                c_uint32,
+                c_void_p,
+                c_void_p,
+                c_size_t,
+                ctypes.POINTER(CFountainDecodeStats),
+            ],
+            c_int32,
+        )
+        self.serval_fountain_decode_plan_decode_stripe_contiguous = bind_optional(
+            "serval_fountain_decode_plan_decode_stripe_contiguous",
+            [
+                c_void_p,
+                c_size_t,
+                U8_PTR,
+                c_size_t,
+                c_size_t,
+                SIZE_PTR,
+                c_uint32,
+                U8_PTR,
+                c_size_t,
+                c_size_t,
+                c_void_p,
+                c_void_p,
+                c_size_t,
+                ctypes.POINTER(CFountainDecodeStats),
+            ],
+            c_int32,
+        )
+        self.serval_fountain_decode_plan_source_count = bind_optional(
+            "serval_fountain_decode_plan_source_count", [c_void_p], c_uint32
+        )
+        self.serval_fountain_decode_plan_domain_size = bind_optional(
+            "serval_fountain_decode_plan_domain_size", [c_void_p], c_uint32
+        )
+        self.serval_fountain_decode_plan_input_packet_count = bind_optional(
+            "serval_fountain_decode_plan_input_packet_count", [c_void_p], c_uint32
+        )
+        self.serval_fountain_decode_plan_lost_source_count = bind_optional(
+            "serval_fountain_decode_plan_lost_source_count", [c_void_p], c_uint32
+        )
+        self.serval_fountain_decode_plan_dense_block_count = bind_optional(
+            "serval_fountain_decode_plan_dense_block_count", [c_void_p], c_uint32
+        )
+        self.serval_fountain_decode_plan_sparse_repair_count = bind_optional(
+            "serval_fountain_decode_plan_sparse_repair_count", [c_void_p], c_uint32
+        )
+        self.serval_fountain_decode_plan_active_tier = bind_optional(
+            "serval_fountain_decode_plan_active_tier", [c_void_p], c_uint32
+        )
+
         # Mode 2 Pure Helpers
         self.serval_stream_config_default = bind(
             "serval_stream_config_default", [ctypes.POINTER(CStreamConfig)], None
@@ -1404,11 +2416,136 @@ class ServalLib:
             [U8_PTR, c_size_t, ctypes.POINTER(CStreamRepairHeader)],
             c_int32,
         )
+        self.serval_stream_repair_header_is_canonical_anchored = bind(
+            "serval_stream_repair_header_is_canonical_anchored",
+            [ctypes.POINTER(CStreamRepairHeader)],
+            c_int,
+        )
+        self.serval_stream_repair_header_compact_size = bind(
+            "serval_stream_repair_header_compact_size",
+            [ctypes.POINTER(CStreamRepairHeader)],
+            c_size_t,
+        )
+        self.serval_stream_repair_header_serialize_compact = bind(
+            "serval_stream_repair_header_serialize_compact",
+            [ctypes.POINTER(CStreamRepairHeader), U8_PTR, c_size_t, SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_repair_header_deserialize_compact = bind(
+            "serval_stream_repair_header_deserialize_compact",
+            [U8_PTR, c_size_t, ctypes.POINTER(CStreamRepairHeader), SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_repair_header_relative_size = bind(
+            "serval_stream_repair_header_relative_size",
+            [ctypes.POINTER(CStreamRepairHeader)],
+            c_size_t,
+        )
+        self.serval_stream_repair_header_serialize_relative = bind(
+            "serval_stream_repair_header_serialize_relative",
+            [ctypes.POINTER(CStreamRepairHeader), U8_PTR, c_size_t, SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_repair_header_deserialize_relative = bind(
+            "serval_stream_repair_header_deserialize_relative",
+            [U8_PTR, c_size_t, c_uint64, c_uint64, ctypes.POINTER(CStreamRepairHeader), SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_compact_frame_size_from_prefix = bind(
+            "serval_stream_compact_frame_size_from_prefix",
+            [U8_PTR, c_size_t],
+            c_size_t,
+        )
+        self.serval_stream_compact_frame_source_size = bind(
+            "serval_stream_compact_frame_source_size",
+            [c_uint64],
+            c_size_t,
+        )
+        self.serval_stream_compact_frame_serialize_source = bind(
+            "serval_stream_compact_frame_serialize_source",
+            [c_uint64, U8_PTR, c_size_t, SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_compact_frame_serialize_repair = bind(
+            "serval_stream_compact_frame_serialize_repair",
+            [ctypes.POINTER(CStreamRepairHeader), U8_PTR, c_size_t, SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_compact_frame_deserialize = bind(
+            "serval_stream_compact_frame_deserialize",
+            [U8_PTR, c_size_t, ctypes.POINTER(CStreamCompactFrame), SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_short_frame_size_from_prefix = bind(
+            "serval_stream_short_frame_size_from_prefix",
+            [U8_PTR, c_size_t],
+            c_size_t,
+        )
+        self.serval_stream_short_frame_source_size = bind(
+            "serval_stream_short_frame_source_size",
+            [c_uint64],
+            c_size_t,
+        )
+        self.serval_stream_short_frame_repair_size = bind(
+            "serval_stream_short_frame_repair_size",
+            [ctypes.POINTER(CStreamRepairHeader)],
+            c_size_t,
+        )
+        self.serval_stream_short_frame_serialize_source = bind(
+            "serval_stream_short_frame_serialize_source",
+            [c_uint64, U8_PTR, c_size_t, SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_short_frame_serialize_repair = bind(
+            "serval_stream_short_frame_serialize_repair",
+            [ctypes.POINTER(CStreamRepairHeader), U8_PTR, c_size_t, SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_short_frame_deserialize = bind(
+            "serval_stream_short_frame_deserialize",
+            [U8_PTR, c_size_t, ctypes.POINTER(CStreamCompactFrame), SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_relative_frame_size_from_prefix = bind(
+            "serval_stream_relative_frame_size_from_prefix",
+            [U8_PTR, c_size_t],
+            c_size_t,
+        )
+        self.serval_stream_relative_frame_source_size = bind(
+            "serval_stream_relative_frame_source_size",
+            [c_uint64],
+            c_size_t,
+        )
+        self.serval_stream_relative_frame_repair_size = bind(
+            "serval_stream_relative_frame_repair_size",
+            [ctypes.POINTER(CStreamRepairHeader)],
+            c_size_t,
+        )
+        self.serval_stream_relative_frame_serialize_source = bind(
+            "serval_stream_relative_frame_serialize_source",
+            [c_uint64, U8_PTR, c_size_t, SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_relative_frame_serialize_repair = bind(
+            "serval_stream_relative_frame_serialize_repair",
+            [ctypes.POINTER(CStreamRepairHeader), U8_PTR, c_size_t, SIZE_PTR],
+            c_int32,
+        )
+        self.serval_stream_relative_frame_deserialize = bind(
+            "serval_stream_relative_frame_deserialize",
+            [U8_PTR, c_size_t, c_uint64, c_uint64, ctypes.POINTER(CStreamCompactFrame), SIZE_PTR],
+            c_int32,
+        )
 
         # Mode 2 Stream Encoder
         self.serval_stream_encoder_create = bind(
             "serval_stream_encoder_create",
             [ctypes.POINTER(CStreamConfig), c_void_pp],
+            c_int32,
+        )
+        self.serval_stream_encoder_create_with_pool = bind(
+            "serval_stream_encoder_create_with_pool",
+            [ctypes.POINTER(CStreamConfig), c_void_p, c_void_pp],
             c_int32,
         )
         self.serval_stream_encoder_destroy = bind(
@@ -1480,6 +2617,11 @@ class ServalLib:
             [ctypes.POINTER(CStreamConfig), c_void_p, c_void_p, c_void_pp],
             c_int32,
         )
+        self.serval_stream_decoder_create_with_pool = bind(
+            "serval_stream_decoder_create_with_pool",
+            [ctypes.POINTER(CStreamConfig), c_void_p, c_void_p, c_void_p, c_void_pp],
+            c_int32,
+        )
         self.serval_stream_decoder_destroy = bind(
             "serval_stream_decoder_destroy", [c_void_p], c_int32
         )
@@ -1492,6 +2634,17 @@ class ServalLib:
             "serval_stream_decoder_set_recover_callback",
             [c_void_p, c_void_p, c_void_p],
             c_int32,
+        )
+        # Wave C-4.5 additive ABI v1 extension (validated atomically below).
+        self.serval_stream_decoder_set_verify_wire_consistency = bind_optional(
+            "serval_stream_decoder_set_verify_wire_consistency",
+            [c_void_p, ctypes.c_uint8],
+            c_int32,
+        )
+        self.serval_stream_decoder_get_verify_wire_consistency = bind_optional(
+            "serval_stream_decoder_get_verify_wire_consistency",
+            [c_void_p],
+            c_int,
         )
         self.serval_stream_decoder_add_source_packet = bind(
             "serval_stream_decoder_add_source_packet",
@@ -1559,6 +2712,18 @@ class ServalLib:
         self.serval_stream_decoder_num_threads = bind(
             "serval_stream_decoder_num_threads", [c_void_p], c_uint32
         )
+
+        # Enforce atomic all-or-none export for every additive ABI v1 extension group
+        # (rejects half-migrated shared libraries missing any symbol in an exported group).
+        for group_name, symbols in _ATOMIC_EXTENSION_GROUPS:
+            present_count = sum(1 for sym in symbols if getattr(self, sym) is not None)
+            if 0 < present_count < len(symbols):
+                missing_syms = [sym for sym in symbols if getattr(self, sym) is None]
+                raise ServalLibraryError(
+                    f"loaded library {path!r} exports an incomplete {group_name} "
+                    f"extension (missing symbol(s): {', '.join(repr(s) for s in missing_syms)})",
+                    operation="load_library",
+                )
 
     def status_string(self, status_code: int) -> str:
         raw = self.serval_status_string(int(status_code))
@@ -1682,11 +2847,16 @@ def _discover_and_load(explicit_path: Optional[Union[str, os.PathLike[str]]] = N
     #    (e.g. versioned libserval.so.1) that the dynamic loader may resolve even when
     #    find_library() cannot (private LD_LIBRARY_PATH / DYLD / PATH directories).
     sys_names: list[str] = []
-    sys_found = ctypes.util.find_library("serval")
-    if sys_found:
-        sys_names.append(sys_found)
+    try:
+        sys_found = ctypes.util.find_library("serval")
+    except OSError as exc:
+        searched.append("ctypes.util.find_library('serval') -> OSError")
+        errors.append(f"ctypes.util.find_library('serval'): {exc}")
     else:
-        searched.append("ctypes.util.find_library('serval') -> None")
+        if sys_found:
+            sys_names.append(sys_found)
+        else:
+            searched.append("ctypes.util.find_library('serval') -> None")
     for soname in _system_sonames():
         if soname not in sys_names:
             sys_names.append(soname)
@@ -1737,6 +2907,568 @@ def get_library() -> ServalLib:
 # ============================================================================
 
 
+HANDLE_KIND_THREAD_POOL = "ThreadPool"
+HANDLE_KIND_FOUNTAIN_ENCODER = "FountainEncoder"
+HANDLE_KIND_FOUNTAIN_RANDOM_REPAIR_INDEX = "FountainRandomRepairIndex"
+HANDLE_KIND_FOUNTAIN_DECODER = "FountainDecoder"
+HANDLE_KIND_FOUNTAIN_DECODE_PLAN = "FountainDecodePlan"
+HANDLE_KIND_STREAM_ENCODER = "StreamEncoder"
+HANDLE_KIND_STREAM_DECODER = "StreamDecoder"
+
+
+def _release_rlock_all(lock: threading.RLock) -> None:
+    """Release every reentrant hold of ``lock`` owned by the current thread.
+
+    Even if a single asynchronous ``BaseException`` (e.g., ``KeyboardInterrupt``)
+    interrupts ``lock.release()``, the fallback loop finishes unwinding all holds
+    before propagating the exception.
+    """
+    try:
+        while True:
+            try:
+                lock.release()
+            except RuntimeError:
+                return
+    except BaseException:
+        while True:
+            try:
+                lock.release()
+            except RuntimeError:
+                break
+        raise
+
+
+class _SharedLockGuard:
+    """Transient context manager for shared read acquisition on :class:`_RWLock`.
+
+    Holds a per-acquisition token with full rollback on ``BaseException`` inside
+    ``__enter__`` (using reentrant ``rw._lock`` unwinding so no interruption point can
+    self-deadlock or leak ``rw._lock``), resilient waiter notification on ``__exit__``
+    release, and a ``__del__`` safety net if an asynchronous exception aborts the
+    ``__enter__`` return boundary before ``with`` activates ``__exit__``.
+    """
+
+    __slots__ = ("_rw", "_token")
+
+    def __init__(self, rw: _RWLock) -> None:
+        self._rw = rw
+        self._token: Optional[object] = None
+
+    def __enter__(self) -> _SharedLockGuard:
+        if self._token is not None:
+            raise RuntimeError("_SharedLockGuard is already entered")
+        rw = self._rw
+        token = object()
+        tid = threading.get_ident()
+        lock = rw._lock
+        try:
+            lock.acquire()
+            while rw._writer is not None or rw._waiting_writers:
+                rw._cond.wait()
+            rw._readers.add(token)
+            rw._reader_tids[token] = tid
+            self._token = token
+            lock.release()
+            return self
+        except BaseException:
+            lock.acquire()
+            try:
+                rw._readers.discard(token)
+                rw._reader_tids.pop(token, None)
+            finally:
+                try:
+                    if not rw._readers:
+                        rw._cond.notify_all()
+                finally:
+                    self._token = None
+                    _release_rlock_all(lock)
+            raise
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            token = self._token
+            if token is None:
+                return
+            rw = self._rw
+            lock = rw._lock
+            lock.acquire()
+            rw._readers.discard(token)
+            rw._reader_tids.pop(token, None)
+            if not rw._readers:
+                rw._cond.notify_all()
+            self._token = None
+            lock.release()
+        except BaseException:
+            token = self._token
+            rw = self._rw
+            lock = rw._lock
+            if token is not None:
+                lock.acquire()
+                try:
+                    rw._readers.discard(token)
+                    rw._reader_tids.pop(token, None)
+                    if not rw._readers:
+                        rw._cond.notify_all()
+                    self._token = None
+                finally:
+                    _release_rlock_all(lock)
+            else:
+                _release_rlock_all(lock)
+            raise
+
+    def __del__(self) -> None:
+        token = getattr(self, "_token", None)
+        if token is not None:
+            rw = self._rw
+            lock = rw._lock
+            try:
+                lock.acquire()
+                rw._readers.discard(token)
+                rw._reader_tids.pop(token, None)
+                if not rw._readers:
+                    rw._cond.notify_all()
+                self._token = None
+                lock.release()
+            except BaseException:
+                lock.acquire()
+                try:
+                    rw._readers.discard(token)
+                    rw._reader_tids.pop(token, None)
+                    if not rw._readers:
+                        rw._cond.notify_all()
+                    self._token = None
+                finally:
+                    _release_rlock_all(lock)
+                raise
+
+
+class _ExclusiveLockGuard:
+    """Transient context manager for exclusive write acquisition on :class:`_RWLock`.
+
+    Holds a per-acquisition token with full rollback on ``BaseException`` inside
+    ``__enter__`` (using reentrant ``rw._lock`` unwinding so no interruption point can
+    self-deadlock or leak ``rw._lock``), resilient waiter notification on ``__exit__``
+    release, and a ``__del__`` safety net if an asynchronous exception aborts the
+    ``__enter__`` return boundary before ``with`` activates ``__exit__``.
+    """
+
+    __slots__ = ("_rw", "_token")
+
+    def __init__(self, rw: _RWLock) -> None:
+        self._rw = rw
+        self._token: Optional[object] = None
+
+    def __enter__(self) -> _ExclusiveLockGuard:
+        if self._token is not None:
+            raise RuntimeError("_ExclusiveLockGuard is already entered")
+        rw = self._rw
+        token = object()
+        tid = threading.get_ident()
+        lock = rw._lock
+        try:
+            lock.acquire()
+            if rw._writer is None and not rw._readers:
+                rw._writer = token
+                rw._writer_guard_tid = tid
+                self._token = token
+            else:
+                rw._waiting_writers.add(token)
+                while rw._writer is not None or rw._readers:
+                    rw._cond.wait()
+                rw._writer = token
+                rw._writer_guard_tid = tid
+                rw._waiting_writers.discard(token)
+                self._token = token
+            lock.release()
+            return self
+        except BaseException:
+            lock.acquire()
+            changed = False
+            try:
+                if token in rw._waiting_writers:
+                    rw._waiting_writers.discard(token)
+                    changed = True
+                if rw._writer is token:
+                    rw._writer_guard_tid = None
+                    rw._writer = None
+                    changed = True
+            finally:
+                try:
+                    if changed or (rw._writer is None and not rw._readers):
+                        rw._cond.notify_all()
+                finally:
+                    self._token = None
+                    _release_rlock_all(lock)
+            raise
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            token = self._token
+            if token is None:
+                return
+            rw = self._rw
+            lock = rw._lock
+            lock.acquire()
+            if rw._writer is token:
+                rw._writer_guard_tid = None
+                rw._writer = None
+            if rw._writer is None:
+                rw._cond.notify_all()
+            self._token = None
+            lock.release()
+        except BaseException:
+            token = self._token
+            rw = self._rw
+            lock = rw._lock
+            if token is not None:
+                lock.acquire()
+                try:
+                    if rw._writer is token:
+                        rw._writer_guard_tid = None
+                        rw._writer = None
+                    if rw._writer is None:
+                        rw._cond.notify_all()
+                    self._token = None
+                finally:
+                    _release_rlock_all(lock)
+            else:
+                _release_rlock_all(lock)
+            raise
+
+    def __del__(self) -> None:
+        token = getattr(self, "_token", None)
+        if token is not None:
+            rw = self._rw
+            lock = rw._lock
+            try:
+                lock.acquire()
+                if rw._writer is token:
+                    rw._writer_guard_tid = None
+                    rw._writer = None
+                if rw._writer is None:
+                    rw._cond.notify_all()
+                self._token = None
+                lock.release()
+            except BaseException:
+                lock.acquire()
+                try:
+                    if rw._writer is token:
+                        rw._writer_guard_tid = None
+                        rw._writer = None
+                    if rw._writer is None:
+                        rw._cond.notify_all()
+                    self._token = None
+                finally:
+                    _release_rlock_all(lock)
+                raise
+
+
+class _TryExclusiveLockGuard:
+    """Non-blocking exclusive acquisition guard on :class:`_RWLock` (returns ``bool`` from ``__enter__``)."""
+
+    __slots__ = ("_rw", "_token")
+
+    def __init__(self, rw: _RWLock) -> None:
+        self._rw = rw
+        self._token: Optional[object] = None
+
+    def __enter__(self) -> bool:
+        if self._token is not None:
+            raise RuntimeError("_TryExclusiveLockGuard is already entered")
+        rw = self._rw
+        token = object()
+        tid = threading.get_ident()
+        lock = rw._lock
+        try:
+            if not lock.acquire(blocking=False):
+                return False
+            if rw._writer is None and not rw._readers:
+                rw._writer = token
+                rw._writer_guard_tid = tid
+                self._token = token
+                lock.release()
+                return True
+            lock.release()
+            return False
+        except BaseException:
+            if self._token is token:
+                lock.acquire()
+                acquired = True
+            else:
+                acquired = lock.acquire(blocking=False)
+            if acquired:
+                changed = False
+                try:
+                    if rw._writer is token:
+                        rw._writer_guard_tid = None
+                        rw._writer = None
+                        changed = True
+                finally:
+                    try:
+                        if changed:
+                            rw._cond.notify_all()
+                    finally:
+                        self._token = None
+                        _release_rlock_all(lock)
+            else:
+                _release_rlock_all(lock)
+            raise
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            token = self._token
+            if token is None:
+                return
+            rw = self._rw
+            lock = rw._lock
+            lock.acquire()
+            if rw._writer is token:
+                rw._writer_guard_tid = None
+                rw._writer = None
+            if rw._writer is None:
+                rw._cond.notify_all()
+            self._token = None
+            lock.release()
+        except BaseException:
+            token = self._token
+            rw = self._rw
+            lock = rw._lock
+            if token is not None:
+                lock.acquire()
+                try:
+                    if rw._writer is token:
+                        rw._writer_guard_tid = None
+                        rw._writer = None
+                    if rw._writer is None:
+                        rw._cond.notify_all()
+                    self._token = None
+                finally:
+                    _release_rlock_all(lock)
+            else:
+                _release_rlock_all(lock)
+            raise
+
+    def __del__(self) -> None:
+        token = getattr(self, "_token", None)
+        if token is not None:
+            rw = self._rw
+            lock = rw._lock
+            try:
+                lock.acquire()
+                if rw._writer is token:
+                    rw._writer_guard_tid = None
+                    rw._writer = None
+                if rw._writer is None:
+                    rw._cond.notify_all()
+                self._token = None
+                lock.release()
+            except BaseException:
+                lock.acquire()
+                try:
+                    if rw._writer is token:
+                        rw._writer_guard_tid = None
+                        rw._writer = None
+                    if rw._writer is None:
+                        rw._cond.notify_all()
+                    self._token = None
+                finally:
+                    _release_rlock_all(lock)
+                raise
+
+
+class _TryLockGuard:
+    """Non-blocking acquisition guard for plain ``threading.Lock`` / duck-typed test locks."""
+
+    __slots__ = ("_lock", "_acquired")
+
+    def __init__(self, lock: Any) -> None:
+        self._lock = lock
+        self._acquired = False
+
+    def __enter__(self) -> bool:
+        if self._acquired:
+            raise RuntimeError("_TryLockGuard is already entered")
+        try:
+            ok = bool(self._lock.acquire(False))
+        except (TypeError, RuntimeError):
+            return False
+        self._acquired = ok
+        return ok
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._acquired:
+            self._acquired = False
+            try:
+                self._lock.release()
+            except BaseException:
+                try:
+                    self._lock.release()
+                except RuntimeError:
+                    pass
+                raise
+
+    def __del__(self) -> None:
+        if getattr(self, "_acquired", False):
+            self._acquired = False
+            try:
+                self._lock.release()
+            except BaseException:
+                pass
+
+
+class _RWLock:
+    """Writer-preferring reader-writer lock for handles supporting concurrent ``const`` reads.
+
+    Prevents reader-induced writer starvation by blocking newly arriving readers while
+    any writer is waiting; newly arriving writers may acquire ahead of an already-waiting
+    writer (non-FIFO among writers).
+
+    Supports ``with lock:`` / ``acquire()`` / ``release()`` and ``_ExclusiveLockGuard(lock)``
+    for exclusive access (mutations, ``reset``, ``close``, GC finalization),
+    ``_TryExclusiveLockGuard(lock)`` for non-blocking GC/retry acquisition, and
+    ``_SharedLockGuard(lock)`` for concurrent shared access (``const`` emission, shared
+    ``ThreadPool`` borrowing, const getters). Holds zero references to guards, preserving
+    cycle-free :class:`HandleState`.
+    """
+
+    __slots__ = (
+        "_lock",
+        "_cond",
+        "_readers",
+        "_reader_tids",
+        "_writer",
+        "_writer_tid",
+        "_writer_guard_tid",
+        "_waiting_writers",
+    )
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._readers: set[object] = set()
+        self._reader_tids: dict[object, int] = {}
+        self._writer: Optional[object] = None
+        self._writer_tid: Optional[int] = None
+        self._writer_guard_tid: Optional[int] = None
+        self._waiting_writers: set[object] = set()
+
+    def held_by_current_thread(self) -> bool:
+        """Return ``True`` iff the current thread currently holds a read or write lock."""
+        tid = threading.get_ident()
+        with self._lock:
+            return (
+                self._writer_tid == tid
+                or self._writer_guard_tid == tid
+                or tid in self._reader_tids.values()
+            )
+
+    def acquire(self) -> None:
+        token = object()
+        tid = threading.get_ident()
+        lock = self._lock
+        try:
+            lock.acquire()
+            if self._writer is None and not self._readers:
+                self._writer = token
+                self._writer_tid = tid
+            else:
+                self._waiting_writers.add(token)
+                while self._writer is not None or self._readers:
+                    self._cond.wait()
+                self._writer = token
+                self._writer_tid = tid
+                self._waiting_writers.discard(token)
+            lock.release()
+        except BaseException:
+            lock.acquire()
+            changed = False
+            try:
+                if token in self._waiting_writers:
+                    self._waiting_writers.discard(token)
+                    changed = True
+                if self._writer is token:
+                    self._writer_tid = None
+                    self._writer = None
+                    changed = True
+            finally:
+                try:
+                    if changed or (self._writer is None and not self._readers):
+                        self._cond.notify_all()
+                finally:
+                    _release_rlock_all(lock)
+            raise
+
+    def release(self) -> None:
+        try:
+            notified = False
+            tid = threading.get_ident()
+            lock = self._lock
+            lock.acquire()
+            if self._writer is None or self._writer_tid != tid:
+                lock.release()
+                raise RuntimeError("cannot release un-acquired _RWLock")
+            self._writer = None
+            self._cond.notify_all()
+            self._writer_tid = None
+            notified = True
+            lock.release()
+        except BaseException:
+            lock = self._lock
+            if not locals().get("notified", False):
+                tid = threading.get_ident()
+                lock.acquire()
+                try:
+                    if self._writer_tid == tid:
+                        self._writer = None
+                        self._cond.notify_all()
+                        self._writer_tid = None
+                finally:
+                    _release_rlock_all(lock)
+            else:
+                _release_rlock_all(lock)
+            raise
+
+    def __enter__(self) -> _RWLock:
+        token = object()
+        tid = threading.get_ident()
+        lock = self._lock
+        try:
+            lock.acquire()
+            if self._writer is None and not self._readers:
+                self._writer = token
+                self._writer_tid = tid
+            else:
+                self._waiting_writers.add(token)
+                while self._writer is not None or self._readers:
+                    self._cond.wait()
+                self._writer = token
+                self._writer_tid = tid
+                self._waiting_writers.discard(token)
+            lock.release()
+            return self
+        except BaseException:
+            lock.acquire()
+            changed = False
+            try:
+                if token in self._waiting_writers:
+                    self._waiting_writers.discard(token)
+                    changed = True
+                if self._writer is token:
+                    self._writer_tid = None
+                    self._writer = None
+                    changed = True
+            finally:
+                try:
+                    if changed or (self._writer is None and not self._readers):
+                        self._cond.notify_all()
+                finally:
+                    _release_rlock_all(lock)
+            raise
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.release()
+
+
 class HandleState:
     """Detached native handle state shared by methods, ``close()``, and finalizer.
 
@@ -1749,18 +3481,76 @@ class HandleState:
     native destroy, so a handle can never be destroyed twice. ``ready`` is a separate
     readiness flag published only after a successful create; public methods require
     both. ``retry_next`` links states awaiting a destroy retry (zero-allocation enqueue).
+    ``scratch`` caches reusable ctypes metadata arrays (see :func:`scratch_array`); it is
+    only touched while ``lock`` is held exclusively and is dropped when the handle is closed.
+    ``handle_kind`` tags the native handle type created by ``_create_handle`` so multiple-
+    inheritance wrapper confusion can never pass one native handle type as another.
     """
 
-    __slots__ = ("lock", "lib", "destroy_fn", "slot", "ready", "type_name", "retry_next", "__weakref__")
+    __slots__ = (
+        "lock",
+        "borrow_lock",
+        "lib",
+        "destroy_fn",
+        "slot",
+        "ready",
+        "type_name",
+        "handle_kind",
+        "retry_next",
+        "scratch",
+        "active_borrows",
+        "borrowed_parent",
+        "borrow_token",
+        "__weakref__",
+    )
 
-    def __init__(self, lib: ServalLib, destroy_fn: Any, type_name: str) -> None:
-        self.lock = threading.Lock()
+    def __init__(
+        self,
+        lib: ServalLib,
+        destroy_fn: Any,
+        type_name: str,
+        *,
+        shared_lock: bool = False,
+        handle_kind: Optional[str] = None,
+        borrowed_parent: Optional[HandleState] = None,
+        borrow_token: Optional[object] = None,
+    ) -> None:
+        self.lock: Any = _RWLock() if shared_lock else threading.Lock()
+        # Strict non-allocating leaf lock guarding ``active_borrows`` so GC finalizers
+        # releasing a child borrow can never contend with ``parent.lock`` (zero same-thread
+        # cyclic-GC deadlock even while ``parent.shared_lock()`` or ``exclusive_lock()`` is held).
+        self.borrow_lock: threading.Lock = threading.Lock()
         self.lib = lib
         self.destroy_fn = destroy_fn
         self.slot: Optional[ctypes.c_void_p] = None
         self.ready = False
         self.type_name = type_name
+        self.handle_kind = handle_kind
         self.retry_next: Optional[HandleState] = None
+        self.scratch: Optional[dict[str, tuple[Any, Any]]] = None
+        self.active_borrows: set[object] = set()
+        self.borrowed_parent: Optional[HandleState] = borrowed_parent
+        self.borrow_token: Optional[object] = borrow_token
+
+    def exclusive_lock(self) -> Any:
+        """Context manager acquiring exclusive access with transient-guard rollback when supported."""
+        lk = self.lock
+        return _ExclusiveLockGuard(lk) if isinstance(lk, _RWLock) else lk
+
+    def try_exclusive_lock(self) -> Any:
+        """Non-blocking exclusive lock context manager whose ``__enter__`` returns ``bool``."""
+        lk = self.lock
+        return _TryExclusiveLockGuard(lk) if isinstance(lk, _RWLock) else _TryLockGuard(lk)
+
+    def shared_lock(self) -> Any:
+        """Context manager acquiring shared access when supported, else exclusive ``lock``."""
+        lk = self.lock
+        return _SharedLockGuard(lk) if isinstance(lk, _RWLock) else lk
+
+    def active_borrow_count(self) -> int:
+        """Return count of active dependent borrows under the leaf ``borrow_lock``."""
+        with self.borrow_lock:
+            return len(self.active_borrows)
 
     @property
     def ptr(self) -> Optional[ctypes.c_void_p]:
@@ -1821,81 +3611,204 @@ def _pending_destroy_snapshot() -> list[HandleState]:
     return out
 
 
-def _finalize_handle_state(state: HandleState) -> None:
-    """GC/exit finalizer: destroy once; on a known non-freeing error keep a retry owner."""
-    with state.lock:
-        ptr = state.slot
-        if ptr is None:
-            return
-        was_ready = state.ready
-        # Claim the single owning slot BEFORE entering C so an asynchronous interruption
-        # can never cause a double destroy (outcome uncertain -> never retried).
+def _release_borrowed_parent(parent: HandleState, token: object) -> None:
+    """Idempotently discard ``token`` from ``parent.active_borrows`` under leaf ``parent.borrow_lock``.
+
+    Because ``borrow_lock`` is a strict non-allocating leaf lock (never held across C calls or
+    allocations), calling this from GC finalization or ``close()`` can never deadlock even if
+    the same thread holds ``parent.shared_lock()`` or ``parent.exclusive_lock()``.
+    """
+    try:
+        with parent.borrow_lock:
+            parent.active_borrows.discard(token)
+    except BaseException:
+        with parent.borrow_lock:
+            parent.active_borrows.discard(token)
+        raise
+
+
+def _finish_pending_parent_release_locked(state: HandleState) -> bool:
+    """Release any remaining ``borrowed_parent`` token once ``state.slot is None`` (caller holds ``state.lock``).
+
+    Retains ``state.borrowed_parent`` / ``state.borrow_token`` until ``_release_borrowed_parent``
+    completes so an async interruption can never strand a borrow token permanently.
+    """
+    parent = state.borrowed_parent
+    tok = state.borrow_token
+    if parent is not None and tok is not None:
+        _release_borrowed_parent(parent, tok)
+        state.borrowed_parent = None
+        state.borrow_token = None
+        return True
+    return False
+
+
+def _finalize_handle_state_locked(state: HandleState, *, unlink_if_settled: bool) -> bool:
+    """Core destroy logic with ``state.lock`` HELD exclusively. Returns ``True`` iff a parent borrow was released."""
+    ptr = state.slot
+    if ptr is None:
+        state.scratch = None
+        released = _finish_pending_parent_release_locked(state)
+        if unlink_if_settled:
+            with _pending_destroy_lock:
+                _unlink_retry_locked(state)
+        return released
+    if state.active_borrow_count() > 0:
+        # A dependent child handle (e.g. FountainRandomRepairIndex) still borrows this
+        # native handle (possible under arbitrary cyclic-GC finalizer order): defer
+        # destruction onto the retry queue until every dependent handle closes.
+        with _pending_destroy_lock:
+            _enqueue_retry_locked(state)
+        return False
+    was_ready = state.ready
+    freed_or_uncertain = True
+    released = False
+    try:
+        # Claim the single owning slot INSIDE try: before entering C so an asynchronous
+        # interruption can never cause a double destroy (outcome uncertain -> never retried).
         state.slot = None
         state.ready = False
         status = int(state.destroy_fn(ptr))
-        if status != int(Status.OK):
-            # Known non-OK return: the native handle was NOT freed. The weakref.finalize
-            # registration is already consumed, so establish the retry owner BEFORE
-            # releasing state.lock (lock order: state.lock -> queue lock; allocation-free).
+        freed_or_uncertain = status == int(Status.OK)
+        if not freed_or_uncertain:
+            # Known non-OK return: freed_or_uncertain is already False so an interrupt before
+            # restoring state.slot never releases the parent borrow while the child stays live.
             state.slot = ptr
             state.ready = was_ready
             with _pending_destroy_lock:
                 _enqueue_retry_locked(state)
+    finally:
+        if not freed_or_uncertain:
+            if state.slot is None:
+                state.slot = ptr
+                state.ready = was_ready
+        elif state.slot is None:
+            state.scratch = None
+            released = _finish_pending_parent_release_locked(state)
+            if unlink_if_settled:
+                with _pending_destroy_lock:
+                    _unlink_retry_locked(state)
+    return released
+
+
+def _finalize_handle_state(
+    state: HandleState,
+    *,
+    retry_pending: bool = True,
+    blocking: bool = True,
+    unlink_if_settled: bool = False,
+) -> bool:
+    """GC/exit finalizer: destroy once; on a known non-freeing error, busy lock, or active borrow keep a retry owner.
+
+    Lock order: ``child_state.lock -> parent_state.borrow_lock`` (leaf lock, zero deadlock with
+    ``parent_state.lock``). Non-shutdown retries pass ``blocking=False`` (using
+    ``try_exclusive_lock()``), and blocking calls also guard against same-thread ``_RWLock``
+    re-entrancy by deferring to ``_retry_head``, eliminating same-thread cyclic-GC self-deadlock.
+    Returns ``True`` iff this call released a ``borrowed_parent`` token.
+    """
+    released_parent = False
+    if not blocking:
+        with state.try_exclusive_lock() as acquired:
+            if not acquired:
+                with _pending_destroy_lock:
+                    _enqueue_retry_locked(state)
+                return False
+            released_parent = _finalize_handle_state_locked(
+                state, unlink_if_settled=unlink_if_settled
+            )
+    else:
+        lk = state.lock
+        if isinstance(lk, _RWLock) and lk.held_by_current_thread():
+            with _pending_destroy_lock:
+                _enqueue_retry_locked(state)
+            return False
+        with state.exclusive_lock():
+            released_parent = _finalize_handle_state_locked(
+                state, unlink_if_settled=unlink_if_settled
+            )
+    if released_parent:
+        if retry_pending:
+            _retry_pending_destroys()
+        return True
+    return False
 
 
 def _retry_pending_destroys(continue_on_error: bool = False) -> None:
-    """Retry native destruction for states whose finalizer received a non-freeing error.
+    """Retry native destruction for states whose finalizer received a non-freeing error or deferred lock/borrow.
 
     Every node stays linked in the shared queue until its own destroy outcome settles
     (freed, or ownership relinquished on an uncertain interrupted destroy), so an
-    exception at any point never orphans an unattempted state. The settled check and the
-    unlink happen under the node's ``state.lock`` so a concurrent retry that restored and
-    requeued the slot can never be unlinked. With ``continue_on_error`` (interpreter
-    shutdown), an exception from one node does not skip the remaining nodes.
+    exception at any point never orphans an unattempted state. Normal runtime retries
+    (``continue_on_error=False``) use non-blocking ``try_exclusive_lock()`` so cyclic-GC
+    finalizers triggered while the same thread holds another handle's lock never deadlock;
+    busy nodes remain safely linked for the next pass. With ``continue_on_error=True``
+    (interpreter shutdown), an exception from one node does not skip remaining nodes.
+    If a retry releases a ``borrowed_parent`` token, repeats once so any newly-unborrowed
+    deferred parent settles promptly.
     """
     if continue_on_error:
         # Shutdown: process a snapshot so a concurrent unlink can never truncate the walk,
         # and keep going past ANY per-node exception (including BaseException).
-        for snap in _pending_destroy_snapshot():
-            try:
-                _finalize_handle_state(snap)
-                with snap.lock:
-                    if snap.slot is None:
-                        with _pending_destroy_lock:
-                            _unlink_retry_locked(snap)
-            except BaseException:
-                pass
+        while True:
+            released_any = False
+            for snap in _pending_destroy_snapshot():
+                try:
+                    if _finalize_handle_state(
+                        snap, retry_pending=False, blocking=True, unlink_if_settled=True
+                    ):
+                        released_any = True
+                except BaseException:
+                    pass
+            if not released_any:
+                break
         return
-    with _pending_destroy_lock:
-        node = _retry_head
-    while node is not None:
+    while True:
+        released_any = False
         with _pending_destroy_lock:
-            nxt = node.retry_next
-        _finalize_handle_state(node)  # Leaves the node linked on another non-freeing error.
-        with node.lock:
-            if node.slot is None:
-                with _pending_destroy_lock:
-                    _unlink_retry_locked(node)
-        node = nxt
+            node = _retry_head
+        while node is not None:
+            with _pending_destroy_lock:
+                nxt = node.retry_next
+            if _finalize_handle_state(
+                node, retry_pending=False, blocking=False, unlink_if_settled=True
+            ):
+                released_any = True
+            node = nxt
+        if not released_any:
+            break
 
 
 def _shutdown_native_handles() -> None:
-    """Single ordered interpreter-exit pass: finalize every live handle, then retry failures.
+    """Single ordered interpreter-exit pass: finalize child handles, then parents, then retry failures.
 
     Running both steps in one callback makes the shutdown retry independent of whether
     another package registered ``weakref.finalize``'s own exit hook before Serval was
-    imported (atexit is LIFO). Finalizers that run later find their state already closed.
+    imported (atexit is LIFO). Finalizing dependent child handles before parent handles
+    (partitioned in a single pass, with ``borrowed_parent`` initialized before registration
+    in ``_live_states``) guarantees borrowed parents are never destroyed before their dependents.
     """
     global _shutting_down
     try:
         with _live_lock:
             _shutting_down = True  # Later registrations are refused (cannot miss this pass).
             states = list(_live_states)
+        children: list[HandleState] = []
+        parents: list[HandleState] = []
         for st in states:
+            if st.borrowed_parent is not None:
+                children.append(st)
+            else:
+                parents.append(st)
+        for st in children:
             try:
-                _finalize_handle_state(st)  # Waits for any in-flight creation (state.lock).
+                _finalize_handle_state(st, retry_pending=False, blocking=True)
             except BaseException:
-                pass  # One handle's failure (even KeyboardInterrupt) never skips the rest.
+                pass
+        for st in parents:
+            try:
+                _finalize_handle_state(st, retry_pending=False, blocking=True)
+            except BaseException:
+                pass
     finally:
         try:
             _retry_pending_destroys(continue_on_error=True)
@@ -1935,6 +3848,11 @@ class NativeHandle:
         type_name: str,
         operation: str,
         create_fn: Callable[[ctypes.c_void_p], int],
+        *,
+        shared_lock: bool = False,
+        handle_kind: Optional[str] = None,
+        borrowed_parent: Optional[HandleState] = None,
+        borrow_token: Optional[object] = None,
     ) -> None:
         """Give the finalizer ownership of the out-slot BEFORE invoking native create.
 
@@ -1944,34 +3862,62 @@ class NativeHandle:
         still claims and destroys it exactly once, while public methods and ``closed``
         never treat it as open. Only a successful create sets ``state.ready``.
         Native destroy functions accept NULL.
+
+        When ``borrowed_parent`` and ``borrow_token`` are provided, they are stored on
+        ``state`` BEFORE registering ``state`` in ``_live_states`` and released
+        immediately under ``borrowed_parent.borrow_lock`` if creation fails without
+        populating a non-NULL native handle.
         """
         if "_state" in self.__dict__:
             raise TypeError(f"{type_name} is already initialized")
-        _retry_pending_destroys()
-        raw_ptr = ctypes.c_void_p()
-        state = HandleState(lib, destroy_fn, type_name)
-        null_on_ok = False
-        # state.lock is held from registration through creation, so the exit pass (which
-        # finalizes every registered state under its lock) can never miss this handle.
-        with state.lock:
-            with _live_lock:
-                if _shutting_down:
-                    raise ServalLibraryError(
-                        f"{type_name}: cannot create native handles during interpreter shutdown",
-                        operation=operation,
-                    )
-                _live_states.add(state)
-            self._state = state
-            self._finalizer = weakref.finalize(self, _finalize_handle_state, state)
-            state.slot = raw_ptr
-            st = int(create_fn(raw_ptr))
-            if st != int(Status.OK):
-                state.slot = None  # Native create failed and leaves *out == NULL.
-            elif not raw_ptr.value:
-                state.slot = None
-                null_on_ok = True
-            else:
-                state.ready = True  # Single store publishes readiness; slot unchanged.
+        owned_by_state = False
+        try:
+            _retry_pending_destroys()
+            raw_ptr = ctypes.c_void_p()
+            state = HandleState(
+                lib,
+                destroy_fn,
+                type_name,
+                shared_lock=shared_lock,
+                handle_kind=handle_kind,
+                borrowed_parent=borrowed_parent,
+                borrow_token=borrow_token,
+            )
+            null_on_ok = False
+            st = int(Status.OK)
+            # state.lock is held from registration through creation, so the exit pass (which
+            # finalizes every registered state under its lock) can never miss this handle.
+            with state.exclusive_lock():
+                try:
+                    with _live_lock:
+                        if _shutting_down:
+                            raise ServalLibraryError(
+                                f"{type_name}: cannot create native handles during interpreter shutdown",
+                                operation=operation,
+                            )
+                        _live_states.add(state)
+                    self._state = state
+                    self._finalizer = weakref.finalize(self, _finalize_handle_state, state)
+                    state.slot = raw_ptr
+                    owned_by_state = True
+                    st = int(create_fn(raw_ptr))
+                    if st != int(Status.OK):
+                        state.slot = None  # Native create failed and leaves *out == NULL.
+                        _finish_pending_parent_release_locked(state)
+                    elif not raw_ptr.value:
+                        state.slot = None
+                        null_on_ok = True
+                        _finish_pending_parent_release_locked(state)
+                    else:
+                        state.ready = True  # Single store publishes readiness; slot unchanged.
+                except BaseException:
+                    if state.slot is None or not raw_ptr.value:
+                        _finish_pending_parent_release_locked(state)
+                    raise
+        except BaseException:
+            if not owned_by_state and borrowed_parent is not None and borrow_token is not None:
+                _release_borrowed_parent(borrowed_parent, borrow_token)
+            raise
         if null_on_ok:
             self._finalizer.detach()
             raise ServalInternalError(
@@ -1985,14 +3931,30 @@ class NativeHandle:
 
     def _state_or_none(self) -> Optional[HandleState]:
         """The handle state, or ``None`` if initialization never installed one."""
-        return self.__dict__.get("_state")
+        return object.__getattribute__(self, "__dict__").get("_state")
 
-    def _require_ptr_locked(self, operation: str) -> ctypes.c_void_p:
-        state = self._state_or_none()
+    def _require_state(
+        self, operation: str, *, expected_kind: Optional[str] = None
+    ) -> HandleState:
+        """Return validated ``HandleState``, rejecting uninitialized or mismatched handles."""
+        state = NativeHandle._state_or_none(self)
         if state is None:
             raise ServalClosedError(
                 f"{type(self).__name__} handle was never initialized", operation=operation
             )
+        if expected_kind is not None and (
+            not isinstance(state, HandleState) or state.handle_kind != expected_kind
+        ):
+            raise TypeError(
+                f"{operation} requires an initialized {expected_kind} handle "
+                f"(got {type(self).__name__} backed by {getattr(state, 'type_name', type(state).__name__)})"
+            )
+        return state
+
+    def _require_ptr_locked(
+        self, operation: str, *, expected_kind: Optional[str] = None
+    ) -> ctypes.c_void_p:
+        state = NativeHandle._require_state(self, operation, expected_kind=expected_kind)
         slot = state.slot
         if slot is None or not state.ready:
             raise ServalClosedError(
@@ -2001,15 +3963,13 @@ class NativeHandle:
             )
         return slot
 
-    def _ensure_open(self, operation: str) -> None:
+    def _ensure_open(
+        self, operation: str, *, expected_kind: Optional[str] = None
+    ) -> None:
         """Fail fast with ``ServalClosedError`` before iterating inputs or pinning buffers."""
-        state = self._state_or_none()
-        if state is None:
-            raise ServalClosedError(
-                f"{type(self).__name__} handle was never initialized", operation=operation
-            )
-        with state.lock:
-            self._require_ptr_locked(operation)
+        state = NativeHandle._require_state(self, operation, expected_kind=expected_kind)
+        with state.shared_lock():
+            NativeHandle._require_ptr_locked(self, operation, expected_kind=expected_kind)
 
     def _on_closed_locked(self) -> None:
         """Idempotent hook run under the handle lock once the native handle is gone."""
@@ -2017,10 +3977,10 @@ class NativeHandle:
     @property
     def closed(self) -> bool:
         """Return ``True`` if this handle has been closed (or was never initialized)."""
-        state = self._state_or_none()
+        state = NativeHandle._state_or_none(self)
         if state is None:
             return True
-        with state.lock:
+        with state.shared_lock():
             return state.slot is None or not state.ready
 
     def close(self) -> None:
@@ -2029,47 +3989,252 @@ class NativeHandle:
         Claims the single owning slot before invoking native destroy so an asynchronous
         interruption (e.g., ``KeyboardInterrupt``) can never trigger a second destroy or
         use-after-free. On a known non-``OK`` return, restores the slot and keeps the GC
-        finalizer attached for retryability. Wrapper-held per-handle payloads are released
-        (idempotently, on every ``close()`` of a closed handle too) once the native handle
-        is gone or its destroy outcome is uncertain.
+        finalizer attached for retryability. Refuses to close a handle while dependent
+        borrowed handles (such as :class:`FountainRandomRepairIndex`) remain open.
+        Wrapper-held per-handle payloads are released (idempotently, on every ``close()``
+        of a closed handle too) once the native handle is gone or its destroy outcome is
+        uncertain.
         """
-        state = self._state_or_none()
+        state = NativeHandle._state_or_none(self)
         if state is None:
             return  # Initialization never installed native state: nothing to release.
         detach = False
-        with state.lock:
+        released_parent = False
+        with state.exclusive_lock():
             ptr = state.slot
             if ptr is None:
-                self._on_closed_locked()
-                return
-            was_ready = state.ready
-            state.slot = None
-            state.ready = False
-            freed_or_uncertain = True
-            try:
-                status = int(state.destroy_fn(ptr))
-                if status != int(Status.OK):
-                    # Known non-OK return (handle NOT freed): restore retryability & keep finalizer!
-                    state.slot = ptr
-                    state.ready = was_ready
-                    freed_or_uncertain = False
-                    state.lib.check(status, f"{state.type_name}.close")
-                detach = True
-            finally:
-                if freed_or_uncertain:
+                state.scratch = None
+                try:
+                    released_parent = _finish_pending_parent_release_locked(state)
+                finally:
                     self._on_closed_locked()
+            else:
+                n_borrows = state.active_borrow_count()
+                if n_borrows > 0:
+                    raise ServalInvalidArgumentError(
+                        f"cannot close {state.type_name} while {n_borrows} "
+                        "dependent handle(s) (e.g. FountainRandomRepairIndex) are still open; "
+                        "close dependent handles first",
+                        status=Status.INVALID_ARGUMENT,
+                        operation=f"{state.type_name}.close",
+                    )
+                was_ready = state.ready
+                freed_or_uncertain = True
+                try:
+                    state.slot = None
+                    state.ready = False
+                    status = int(state.destroy_fn(ptr))
+                    freed_or_uncertain = status == int(Status.OK)
+                    if not freed_or_uncertain:
+                        # Known non-OK return (handle NOT freed): freed_or_uncertain is already
+                        # False so an interrupt before restoring state.slot never releases any
+                        # parent borrow while this handle remains live.
+                        state.slot = ptr
+                        state.ready = was_ready
+                        state.lib.check(status, f"{state.type_name}.close")
+                    detach = True
+                finally:
+                    if not freed_or_uncertain:
+                        if state.slot is None:
+                            state.slot = ptr
+                            state.ready = was_ready
+                    elif state.slot is None:
+                        state.scratch = None
+                        try:
+                            # Release parent borrow under leaf ``parent.borrow_lock`` BEFORE
+                            # unlocking ``state.lock`` so concurrent ``close()`` callers never
+                            # observe ``closed == True`` while parent is still marked borrowed.
+                            released_parent = _finish_pending_parent_release_locked(state)
+                        finally:
+                            self._on_closed_locked()
         if detach:
             self._finalizer.detach()
+        if released_parent:
+            _retry_pending_destroys()
 
     def __copy__(self) -> Any:
-        raise TypeError(f"{self._state.type_name} handles own exclusive native state and cannot be copied")
+        state = NativeHandle._state_or_none(self)
+        name = state.type_name if state is not None else type(self).__name__
+        raise TypeError(f"{name} handles own native state and cannot be copied")
 
     def __deepcopy__(self, memo: Any) -> Any:
-        raise TypeError(f"{self._state.type_name} handles own exclusive native state and cannot be copied")
+        state = NativeHandle._state_or_none(self)
+        name = state.type_name if state is not None else type(self).__name__
+        raise TypeError(f"{name} handles own native state and cannot be copied")
 
     def __enter__(self) -> Any:
-        self._ensure_open("__enter__")
+        NativeHandle._ensure_open(self, "__enter__")
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
+
+
+# ============================================================================
+# Shared Reusable Thread Pool (Sync, Intrusively Reference-Counted)
+# ============================================================================
+
+
+class ThreadPool(NativeHandle):
+    """Reusable shared worker pool (``serval_thread_pool_t``) safe to share across threads.
+
+    Attach to multiple independent :class:`FountainEncoder`, :class:`FountainDecoder`,
+    :class:`StreamEncoder`, or :class:`StreamDecoder` handles via ``pool=...`` (spawning
+    zero private per-handle worker threads), or pass directly to concurrent ``const``
+    repair emission and stateless ``fountain_decode_block*`` calls.
+
+    Lifetime & concurrency:
+      - Concurrent calls borrowing the same ``ThreadPool`` acquire a shared read lock and
+        execute in parallel with the GIL released (non-queuing single-dispatcher contract:
+        overlapping dispatches run inline on their calling thread with zero lock contention).
+      - ``close()`` acquires the exclusive write lock so in-flight borrowed calls finish
+        before releasing the Python wrapper's reference; handles already created with
+        ``pool=...`` retain their own native intrusive reference and stay valid even after
+        ``pool.close()``.
+    """
+
+    def __init__(self, num_threads: int = 1) -> None:
+        self._begin_init()
+        n = check_uint32(num_threads, "num_threads")
+        lib = get_library()
+        self._create_handle(
+            lib,
+            lib.serval_thread_pool_destroy,
+            "ThreadPool",
+            "ThreadPool.__init__",
+            lambda out_ptr: lib.serval_thread_pool_create(n, ctypes.byref(out_ptr)),
+            shared_lock=True,
+            handle_kind=HANDLE_KIND_THREAD_POOL,
+        )
+
+    @property
+    def num_threads(self) -> int:
+        """Return effective execution thread count in ``[1, SERVAL_MAX_THREADS]``."""
+        op = "ThreadPool.num_threads"
+        state = _extract_pool_state(self, op)
+        with state.shared_lock():
+            ptr = _require_pool_ptr_locked(state, op)
+            return int(state.lib.serval_thread_pool_num_threads(ptr))
+
+
+def _extract_pool_state(pool: Any, operation: str) -> HandleState:
+    """Validate that ``pool`` is backed by a genuine ``serval_thread_pool_t`` state.
+
+    Guards against multiple-inheritance handle confusion (e.g. a subclass of both
+    ``StreamEncoder`` and ``ThreadPool`` initialized via ``StreamEncoder.__init__``).
+    """
+    if not isinstance(pool, ThreadPool):
+        raise TypeError(f"pool must be ThreadPool or None (not {type(pool).__name__})")
+    state = NativeHandle._state_or_none(pool)
+    if state is None:
+        raise ServalClosedError("ThreadPool handle was never initialized", operation=operation)
+    if not isinstance(state, HandleState) or state.handle_kind != HANDLE_KIND_THREAD_POOL:
+        raise TypeError(
+            f"pool must be an initialized ThreadPool handle "
+            f"(got {type(pool).__name__} backed by {getattr(state, 'type_name', type(state).__name__)})"
+        )
+    return state
+
+
+def _require_pool_ptr_locked(state: HandleState, operation: str) -> ctypes.c_void_p:
+    slot = state.slot
+    if slot is None or not state.ready:
+        raise ServalClosedError(f"{state.type_name} handle has been closed", operation=operation)
+    return slot
+
+
+def validate_pool_arg(pool: Optional[ThreadPool], operation: str) -> None:
+    """Validate optional ``pool`` type and fail fast if closed BEFORE pinning buffers."""
+    if pool is None:
+        return
+    state = _extract_pool_state(pool, operation)
+    with state.shared_lock():
+        _require_pool_ptr_locked(state, operation)
+
+
+class _PoolBorrow:
+    """Scoped shared borrow of an optional :class:`ThreadPool` matching ``expected_lib``."""
+
+    __slots__ = ("_pool", "_expected_lib", "_op", "_guard")
+
+    def __init__(
+        self,
+        pool: Optional[ThreadPool],
+        expected_lib: ServalLib,
+        operation: str,
+    ) -> None:
+        self._pool = pool
+        self._expected_lib = expected_lib
+        self._op = operation
+        self._guard: Any = None
+
+    def __enter__(self) -> Optional[ctypes.c_void_p]:
+        if self._guard is not None:
+            raise RuntimeError("_PoolBorrow is already entered")
+        pool = self._pool
+        if pool is None:
+            return None
+        state = _extract_pool_state(pool, self._op)
+        guard = state.shared_lock()
+        is_rw_guard = isinstance(guard, _SharedLockGuard)
+        entered = False
+        try:
+            guard.__enter__()
+            entered = True
+            self._guard = guard
+            ptr = _require_pool_ptr_locked(state, self._op)
+            if state.lib is not self._expected_lib:
+                raise ServalInvalidArgumentError(
+                    "pool belongs to a different loaded libserval instance",
+                    status=Status.INVALID_ARGUMENT,
+                    operation=self._op,
+                )
+            if state.destroy_fn is not getattr(
+                self._expected_lib, "serval_thread_pool_destroy", None
+            ):
+                raise TypeError(
+                    f"pool must be an initialized ThreadPool handle "
+                    f"(got {type(pool).__name__})"
+                )
+            return ptr
+        except BaseException:
+            self._guard = None
+            if is_rw_guard or entered:
+                guard.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            guard = self._guard
+            if guard is not None:
+                if isinstance(guard, _SharedLockGuard):
+                    guard.__exit__(exc_type, exc_val, exc_tb)
+                    self._guard = None
+                else:
+                    self._guard = None
+                    guard.__exit__(exc_type, exc_val, exc_tb)
+        except BaseException:
+            guard = self._guard
+            if guard is not None:
+                try:
+                    guard.__exit__(exc_type, exc_val, exc_tb)
+                finally:
+                    self._guard = None
+            raise
+
+    def __del__(self) -> None:
+        guard = getattr(self, "_guard", None)
+        if guard is not None:
+            try:
+                guard.__exit__(None, None, None)
+            finally:
+                self._guard = None
+
+
+def borrow_pool(
+    pool: Optional[ThreadPool],
+    expected_lib: ServalLib,
+    operation: str,
+) -> _PoolBorrow:
+    """Return a context manager borrowing ``pool``'s native pointer under its shared lock."""
+    return _PoolBorrow(pool, expected_lib, operation)

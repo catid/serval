@@ -206,14 +206,36 @@ uint32_t probe_host_caps() noexcept {
     return caps;
 }
 
-std::atomic<uint32_t> g_host_caps{0u};
+}  // namespace
+
+namespace detail {
+
+static_assert(std::atomic<uintptr_t>::is_always_lock_free,
+              "KernelTable pointer cache requires lock-free std::atomic<uintptr_t>");
+
+// Low bit == 1 encodes an invalidated empty cache sentinel `(epoch << 1) | 1`.
+// Low bit == 0 encodes a valid `const KernelTable*` pointer (alignof >= 2).
+// Defined here so dependency remains strictly one-way (kernels_dispatch -> cheetah_rateless_cpu).
+constinit std::atomic<uintptr_t> g_active_kernel_table{uintptr_t{1u}};
+
+}  // namespace detail
+
+namespace {
+
+constinit std::atomic<uint32_t> g_host_caps{0u};
+
+// -1 = unresolved; 0..7 = highest supported IsaLevel enum value.
+constinit std::atomic<int> g_host_max_isa{-1};
 
 // -1 = no forced override; 0..7 = IsaLevel enum value.
-std::atomic<int> g_forced_isa{-1};
+constinit std::atomic<int> g_forced_isa{-1};
+
+// Monotonic invalidation epoch for tagged-sentinel kernel-table cache (32-bit lock-free).
+constinit std::atomic<uintptr_t> g_isa_epoch{0u};
 
 uint32_t cached_host_caps() noexcept {
     uint32_t c = g_host_caps.load(std::memory_order_acquire);
-    if (c != 0u) {
+    if (c != 0u) [[likely]] {
         return c;
     }
     c = probe_host_caps();
@@ -221,32 +243,38 @@ uint32_t cached_host_caps() noexcept {
     return c;
 }
 
+void invalidate_kernel_table_cache() noexcept {
+    const uintptr_t next_ep = g_isa_epoch.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    const uintptr_t sentinel = (next_ep << 1u) | uintptr_t{1u};
+    detail::g_active_kernel_table.store(sentinel, std::memory_order_release);
+}
+
 }  // namespace
 
 IsaLevel supported_isa() noexcept {
+    const int cached = g_host_max_isa.load(std::memory_order_acquire);
+    if (cached >= 0) [[likely]] {
+        return static_cast<IsaLevel>(cached);
+    }
     const uint32_t caps = cached_host_caps();
+    IsaLevel max_isa = IsaLevel::Scalar;
     if ((caps & kCapAvx512Gfni) != 0u) {
-        return IsaLevel::Avx512Gfni;
+        max_isa = IsaLevel::Avx512Gfni;
+    } else if ((caps & kCapAvx512) != 0u) {
+        max_isa = IsaLevel::Avx512;
+    } else if ((caps & kCapAvx2Gfni) != 0u) {
+        max_isa = IsaLevel::Avx2Gfni;
+    } else if ((caps & kCapAvx2) != 0u) {
+        max_isa = IsaLevel::Avx2;
+    } else if ((caps & kCapAvx128) != 0u) {
+        max_isa = IsaLevel::Avx128;
+    } else if ((caps & kCapSsse3) != 0u) {
+        max_isa = IsaLevel::Ssse3;
+    } else if ((caps & kCapNeon) != 0u) {
+        max_isa = IsaLevel::Neon;
     }
-    if ((caps & kCapAvx512) != 0u) {
-        return IsaLevel::Avx512;
-    }
-    if ((caps & kCapAvx2Gfni) != 0u) {
-        return IsaLevel::Avx2Gfni;
-    }
-    if ((caps & kCapAvx2) != 0u) {
-        return IsaLevel::Avx2;
-    }
-    if ((caps & kCapAvx128) != 0u) {
-        return IsaLevel::Avx128;
-    }
-    if ((caps & kCapSsse3) != 0u) {
-        return IsaLevel::Ssse3;
-    }
-    if ((caps & kCapNeon) != 0u) {
-        return IsaLevel::Neon;
-    }
-    return IsaLevel::Scalar;
+    g_host_max_isa.store(static_cast<int>(max_isa), std::memory_order_release);
+    return max_isa;
 }
 
 bool isa_supported(IsaLevel level) noexcept {
@@ -277,11 +305,13 @@ bool set_forced_isa(IsaLevel level) noexcept {
         return false;
     }
     g_forced_isa.store(static_cast<int>(level), std::memory_order_release);
+    invalidate_kernel_table_cache();
     return true;
 }
 
 void clear_forced_isa() noexcept {
     g_forced_isa.store(-1, std::memory_order_release);
+    invalidate_kernel_table_cache();
 }
 
 bool has_forced_isa() noexcept {

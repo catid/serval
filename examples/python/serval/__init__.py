@@ -18,9 +18,32 @@ from ._ffi import (
     SERVAL_C_ABI_VERSION,
     SERVAL_FOUNTAIN_AUTO_THRESHOLD,
     SERVAL_FOUNTAIN_HEADER_BYTES,
+    SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES,
+    SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES,
+    SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES,
+    SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES,
+    SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES,
     SERVAL_FOUNTAIN_INVALID_COORD,
     SERVAL_FOUNTAIN_MAX_K,
     SERVAL_MAX_THREADS,
+    SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES,
+    SERVAL_STREAM_FRAME_COMPACT_MIN_BYTES,
+    SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES,
+    SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES,
+    SERVAL_STREAM_FRAME_RELATIVE_MAX_BYTES,
+    SERVAL_STREAM_FRAME_RELATIVE_MAX_SPAN,
+    SERVAL_STREAM_FRAME_RELATIVE_MIN_BYTES,
+    SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES,
+    SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES,
+    SERVAL_STREAM_FRAME_SHORT_MAX_BYTES,
+    SERVAL_STREAM_FRAME_SHORT_MAX_WINDOW,
+    SERVAL_STREAM_FRAME_SHORT_MIN_BYTES,
+    SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES,
+    SERVAL_STREAM_HEADER_COMPACT_MAX_BYTES,
+    SERVAL_STREAM_HEADER_COMPACT_MIN_BYTES,
+    SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES,
+    SERVAL_STREAM_HEADER_RELATIVE_GF32_BYTES,
+    SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN,
     SERVAL_STREAM_MAX_ACTIVE_REPAIRS,
     SERVAL_STREAM_MAX_CHUNK_SIZE,
     SERVAL_STREAM_MAX_WINDOW,
@@ -28,10 +51,14 @@ from ._ffi import (
     SERVAL_STREAM_MIN_WINDOW,
     SERVAL_STREAM_REPAIR_FLAG_GF32,
     SERVAL_STREAM_REPAIR_HEADER_BYTES,
+    FountainCachePolicy,
     FountainDecodeRegime,
     IsaLevel,
+    RandomRepairIndexMode,
     StreamChunkSchedule,
+    StreamCompactFrameKind,
     StreamParityField,
+    ThreadPool,
     Tier,
     check_uint32,
     get_library,
@@ -55,11 +82,26 @@ from .errors import (
 )
 from .fountain import (
     FountainConfig,
+    FountainDecodePlan,
     FountainDecoder,
     FountainDecodeStats,
     FountainEncoder,
     FountainPacketHeader,
+    FountainRandomRepairIndex,
+    fountain_decode_block,
+    fountain_decode_block_flat_into,
+    fountain_decode_block_into,
+    fountain_decode_block_scratch_bytes,
+    fountain_decode_plan_init_scratch_bytes,
+    fountain_decode_plan_stripe_scratch_bytes,
+    fountain_decode_plan_workspace_bytes,
+    fountain_decoder_verify_extra_scratch_bytes,
     fountain_domain_size,
+    fountain_encoder_const_emit_batch_scratch_bytes,
+    fountain_encoder_const_emit_scratch_bytes,
+    fountain_encoder_const_emit_set_scratch_bytes,
+    fountain_encoder_emit_scratch_bytes,
+    fountain_encoder_workspace_bytes,
     fountain_is_source_packet,
     fountain_is_valid_packet_id,
     fountain_max_repair_count,
@@ -67,17 +109,24 @@ from .fountain import (
     fountain_packet_id_to_coord,
     fountain_packet_tier,
     fountain_packet_wire_bytes,
+    fountain_random_repair_index_emit_scratch_bytes,
+    fountain_random_repair_index_init_scratch_bytes,
+    fountain_random_repair_index_workspace_bytes,
     fountain_repair_coord,
     fountain_repair_packet_id,
     fountain_repair_wire_bytes_for_index,
+    random_repair_index_mode_name,
 )
 from .stream import (
     RecoveredPacket,
     RepairHeader,
+    StreamCompactFrame,
     StreamConfig,
     StreamDecoder,
     StreamDecoderStats,
     StreamEncoder,
+    StreamRelativeFrame,
+    StreamShortFrame,
     stream_repair_wire_bytes,
 )
 
@@ -148,9 +197,14 @@ def has_forced_isa() -> bool:
 def set_forced_isa(isa: Union[IsaLevel, int]) -> None:
     """Override the process-global active SIMD ISA (quiescent test/benchmark hook ONLY).
 
-    WARNING: Mutates process-global dispatch state. Callers MUST guarantee process-wide
-    quiescence (no concurrent encode/decode calls on any thread). Raises
-    :class:`ServalInvalidArgumentError` on unknown enum values or
+    WARNING -- NOT THREAD-SAFE to use concurrently with native work: this changes the
+    process-global SIMD dispatch used by every handle. Per ``serval_c.h``, callers MUST
+    guarantee process-wide quiescence: no encode/decode/emit call may be in flight on
+    ANY handle, in ANY thread (Python or native, including handles owned by other code
+    in the same process) while the override changes. Per-handle locks do NOT provide
+    this, and the GIL is released during native calls (same contract as the Go
+    ``SetForcedISA`` and Rust bindings).
+    Raises :class:`ServalInvalidArgumentError` on unknown enum values or
     :class:`ServalUnsupportedError` if the host lacks ``isa``.
     """
     val = check_uint32(isa, "isa")
@@ -160,7 +214,12 @@ def set_forced_isa(isa: Union[IsaLevel, int]) -> None:
 
 
 def clear_forced_isa() -> None:
-    """Clear any process-global forced ISA override (quiescent test/benchmark hook ONLY)."""
+    """Clear any process-global forced ISA override (quiescent test/benchmark hook ONLY).
+
+    WARNING -- NOT THREAD-SAFE: same process-wide quiescence contract as
+    :func:`set_forced_isa` (no native encode/decode/emit call in flight on any handle or
+    thread while the override changes).
+    """
     get_library().serval_clear_forced_isa()
 
 
@@ -199,6 +258,11 @@ __all__ = [
     "SERVAL_FOUNTAIN_AUTO_THRESHOLD",
     "SERVAL_FOUNTAIN_INVALID_COORD",
     "SERVAL_FOUNTAIN_HEADER_BYTES",
+    "SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES",
+    "SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES",
+    "SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES",
+    "SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES",
+    "SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES",
     "SERVAL_STREAM_MIN_WINDOW",
     "SERVAL_STREAM_MAX_WINDOW",
     "SERVAL_STREAM_MIN_CHUNK_SIZE",
@@ -206,13 +270,34 @@ __all__ = [
     "SERVAL_STREAM_MAX_ACTIVE_REPAIRS",
     "SERVAL_STREAM_REPAIR_FLAG_GF32",
     "SERVAL_STREAM_REPAIR_HEADER_BYTES",
+    "SERVAL_STREAM_HEADER_COMPACT_MIN_BYTES",
+    "SERVAL_STREAM_HEADER_COMPACT_MAX_BYTES",
+    "SERVAL_STREAM_FRAME_COMPACT_MIN_BYTES",
+    "SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES",
+    "SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES",
+    "SERVAL_STREAM_HEADER_RELATIVE_GF32_BYTES",
+    "SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN",
+    "SERVAL_STREAM_FRAME_SHORT_MIN_BYTES",
+    "SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES",
+    "SERVAL_STREAM_FRAME_SHORT_MAX_BYTES",
+    "SERVAL_STREAM_FRAME_SHORT_MAX_WINDOW",
+    "SERVAL_STREAM_FRAME_RELATIVE_MIN_BYTES",
+    "SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES",
+    "SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES",
+    "SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES",
+    "SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES",
+    "SERVAL_STREAM_FRAME_RELATIVE_MAX_BYTES",
+    "SERVAL_STREAM_FRAME_RELATIVE_MAX_SPAN",
     # Enums & Errors
     "Status",
     "Tier",
     "IsaLevel",
     "FountainDecodeRegime",
+    "FountainCachePolicy",
+    "RandomRepairIndexMode",
     "StreamParityField",
     "StreamChunkSchedule",
+    "StreamCompactFrameKind",
     "ServalError",
     "ServalNeedMorePacketsError",
     "ServalInvalidArgumentError",
@@ -240,12 +325,16 @@ __all__ = [
     "set_forced_isa",
     "clear_forced_isa",
     "scoped_isa_override",
+    # Shared Thread Pool
+    "ThreadPool",
     # Mode 1
     "FountainConfig",
     "FountainDecodeStats",
     "FountainPacketHeader",
     "FountainEncoder",
+    "FountainRandomRepairIndex",
     "FountainDecoder",
+    "FountainDecodePlan",
     "fountain_domain_size",
     "fountain_max_repair_count",
     "fountain_is_source_packet",
@@ -257,9 +346,29 @@ __all__ = [
     "fountain_max_repair_wire_bytes",
     "fountain_packet_wire_bytes",
     "fountain_repair_wire_bytes_for_index",
+    "fountain_encoder_workspace_bytes",
+    "fountain_encoder_emit_scratch_bytes",
+    "fountain_encoder_const_emit_scratch_bytes",
+    "fountain_encoder_const_emit_batch_scratch_bytes",
+    "fountain_encoder_const_emit_set_scratch_bytes",
+    "random_repair_index_mode_name",
+    "fountain_random_repair_index_workspace_bytes",
+    "fountain_random_repair_index_init_scratch_bytes",
+    "fountain_random_repair_index_emit_scratch_bytes",
+    "fountain_decoder_verify_extra_scratch_bytes",
+    "fountain_decode_block_scratch_bytes",
+    "fountain_decode_block",
+    "fountain_decode_block_into",
+    "fountain_decode_block_flat_into",
+    "fountain_decode_plan_workspace_bytes",
+    "fountain_decode_plan_init_scratch_bytes",
+    "fountain_decode_plan_stripe_scratch_bytes",
     # Mode 2
     "StreamConfig",
     "RepairHeader",
+    "StreamCompactFrame",
+    "StreamShortFrame",
+    "StreamRelativeFrame",
     "RecoveredPacket",
     "StreamDecoderStats",
     "StreamEncoder",

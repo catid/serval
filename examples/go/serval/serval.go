@@ -51,7 +51,6 @@ import (
 	"fmt"
 	"math"
 	"sync"
-	"sync/atomic"
 	"unsafe"
 )
 
@@ -65,24 +64,54 @@ const (
 	VersionPatch uint32 = C.SERVAL_VERSION_PATCH
 	MaxThreads   uint32 = C.SERVAL_MAX_THREADS
 
-	FountainMaxK          uint32 = C.SERVAL_FOUNTAIN_MAX_K
-	FountainAutoThreshold uint32 = C.SERVAL_FOUNTAIN_AUTO_THRESHOLD
-	FountainInvalidCoord  uint64 = C.SERVAL_FOUNTAIN_INVALID_COORD
-	FountainHeaderBytes   int    = int(C.SERVAL_FOUNTAIN_HEADER_BYTES)
+	FountainMaxK                       uint32 = C.SERVAL_FOUNTAIN_MAX_K
+	FountainAutoThreshold              uint32 = C.SERVAL_FOUNTAIN_AUTO_THRESHOLD
+	FountainInvalidCoord               uint64 = C.SERVAL_FOUNTAIN_INVALID_COORD
+	FountainHeaderBytes                int    = int(C.SERVAL_FOUNTAIN_HEADER_BYTES)
+	FountainHeaderCompactMinBytes      int    = int(C.SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES)
+	FountainHeaderCompactMaxBytes      int    = int(C.SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES)
+	FountainHeaderSessionID4Bytes      int    = int(C.SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES)
+	FountainHeaderSessionBlk16ID4Bytes int    = int(C.SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES)
+	FountainHeaderSessionBlk32ID4Bytes int    = int(C.SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES)
 
-	StreamMinWindow         uint32 = C.SERVAL_STREAM_MIN_WINDOW
-	StreamMaxWindow         uint32 = C.SERVAL_STREAM_MAX_WINDOW
-	StreamMinChunkSize      uint32 = C.SERVAL_STREAM_MIN_CHUNK_SIZE
-	StreamMaxChunkSize      uint32 = C.SERVAL_STREAM_MAX_CHUNK_SIZE
-	StreamMaxActiveRepairs  uint32 = C.SERVAL_STREAM_MAX_ACTIVE_REPAIRS
-	StreamRepairFlagGF32    uint16 = C.SERVAL_STREAM_REPAIR_FLAG_GF32
-	StreamRepairHeaderBytes int    = int(C.SERVAL_STREAM_REPAIR_HEADER_BYTES)
+	StreamMinWindow                  uint32 = C.SERVAL_STREAM_MIN_WINDOW
+	StreamMaxWindow                  uint32 = C.SERVAL_STREAM_MAX_WINDOW
+	StreamMinChunkSize               uint32 = C.SERVAL_STREAM_MIN_CHUNK_SIZE
+	StreamMaxChunkSize               uint32 = C.SERVAL_STREAM_MAX_CHUNK_SIZE
+	StreamMaxActiveRepairs           uint32 = C.SERVAL_STREAM_MAX_ACTIVE_REPAIRS
+	StreamRepairFlagGF32             uint16 = C.SERVAL_STREAM_REPAIR_FLAG_GF32
+	StreamRepairHeaderBytes          int    = int(C.SERVAL_STREAM_REPAIR_HEADER_BYTES)
+	StreamHeaderCompactMinBytes      int    = int(C.SERVAL_STREAM_HEADER_COMPACT_MIN_BYTES)
+	StreamHeaderCompactMaxBytes      int    = int(C.SERVAL_STREAM_HEADER_COMPACT_MAX_BYTES)
+	StreamFrameCompactMinBytes       int    = int(C.SERVAL_STREAM_FRAME_COMPACT_MIN_BYTES)
+	StreamFrameCompactMaxBytes       int    = int(C.SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES)
+	StreamHeaderRelativeGF16Bytes    int    = int(C.SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES)
+	StreamHeaderRelativeGF32Bytes    int    = int(C.SERVAL_STREAM_HEADER_RELATIVE_GF32_BYTES)
+	StreamHeaderRelativeMaxSpan      uint64 = C.SERVAL_STREAM_HEADER_RELATIVE_MAX_SPAN
+	StreamFrameShortMinBytes         int    = int(C.SERVAL_STREAM_FRAME_SHORT_MIN_BYTES)
+	StreamFrameShortMinRepairBytes   int    = int(C.SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES)
+	StreamFrameShortMaxBytes         int    = int(C.SERVAL_STREAM_FRAME_SHORT_MAX_BYTES)
+	StreamFrameShortMaxWindow        uint32 = C.SERVAL_STREAM_FRAME_SHORT_MAX_WINDOW
+	StreamFrameRelativeMinBytes      int    = int(C.SERVAL_STREAM_FRAME_RELATIVE_MIN_BYTES)
+	StreamFrameRelativeSourceBytes   int    = int(C.SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES)
+	StreamFrameRelativeTinyGF16Bytes int    = int(C.SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES)
+	StreamFrameRelativeFullGF16Bytes int    = int(C.SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES)
+	StreamFrameRelativeFullGF32Bytes int    = int(C.SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES)
+	StreamFrameRelativeMaxBytes      int    = int(C.SERVAL_STREAM_FRAME_RELATIVE_MAX_BYTES)
+	StreamFrameRelativeMaxSpan       uint64 = C.SERVAL_STREAM_FRAME_RELATIVE_MAX_SPAN
 
 	// MaxBatchAllocBytes caps aggregate temporary/output allocations in
 	// convenience batch methods (1 GiB on 64-bit, 512 MiB on 32-bit) so
 	// unrepresentable or adversarial counts return ErrInvalidSize rather than
 	// panicking inside Go's allocator.
 	MaxBatchAllocBytes int64 = min(int64(1)<<30, int64(maxInt)/4)
+
+	// MaxRetainedScratchBytes caps each reusable per-handle scratch buffer
+	// (packed rows, C length/header tables) kept between calls so steady-state
+	// convenience/scatter batches perform zero Go heap allocations. Larger
+	// one-off requests still succeed (bounded by MaxBatchAllocBytes) but their
+	// buffers are not retained. Retained scratch is zeroed and released on Close.
+	MaxRetainedScratchBytes int64 = 64 << 20
 )
 
 const maxInt = int(^uint(0) >> 1)
@@ -260,27 +289,19 @@ var (
 	// strictly by sequential white-box unit tests via setBatchAllocLimitForTest.
 	batchAllocLimit = MaxBatchAllocBytes
 
-	// nextHandleID assigns unique monotonic IDs to native handle states for
-	// observable finalizer attribution in tests.
-	nextHandleID atomic.Uint64
-
-	// testLayoutBridgeCalls counts entries into layout-dependent C bridges
-	// so TestABIMismatchGate can prove ensureABI() runs strictly before them.
-	testLayoutBridgeCalls atomic.Int64
-
-	// testOnFinalize, when non-nil (tests only), is called after GC finalization
-	// destroys an abandoned native handle, reporting its kind, ID, and C destroy status.
-	testOnFinalize atomic.Pointer[func(finalizeEvent)]
+	// scratchRetainLimit caps the bytes of each reusable handle-owned scratch
+	// buffer kept between calls (default MaxRetainedScratchBytes). Larger
+	// requests are served by a one-off allocation that is not retained.
+	// Narrowed only by sequential white-box unit tests.
+	scratchRetainLimit = MaxRetainedScratchBytes
 )
-
-func notifyFinalizedForTest(kind string, id uint64, st C.serval_status_t) {
-	if fn := testOnFinalize.Load(); fn != nil && *fn != nil {
-		(*fn)(finalizeEvent{kind: kind, id: id, status: Status(st)})
-	}
-}
 
 func setBatchAllocLimitForTest(limit int64) {
 	batchAllocLimit = limit
+}
+
+func setScratchRetainLimitForTest(limit int64) {
+	scratchRetainLimit = limit
 }
 
 func resetABIForTest(fn func() uint32) {
@@ -564,6 +585,72 @@ func bytePtr(b []byte) *C.uint8_t {
 	return (*C.uint8_t)(unsafe.Pointer(&b[0]))
 }
 
+// scratchVoidPtr returns nil for both nil and non-nil empty slices (len(b) == 0,
+// e.g., make([]byte, 0)), which passes (NULL, 0) to C so native automatic
+// call-scoped scratch allocation is selected. Non-empty slices pass their base
+// pointer and exact len(b) for caller-supplied external scratch. The caller
+// MUST keep b alive across any C call using runtime.KeepAlive(b).
+func scratchVoidPtr(b []byte) unsafe.Pointer {
+	if len(b) == 0 {
+		return nil
+	}
+	return unsafe.Pointer(&b[0])
+}
+
+// byteRangesOverlap reports whether [aPtr, aPtr+aLen) and [bPtr, bPtr+bLen)
+// share at least one byte using overflow-free unsigned subtraction. Empty
+// ranges never overlap.
+func byteRangesOverlap(aPtr, aLen, bPtr, bLen uintptr) bool {
+	if aLen == 0 || bLen == 0 {
+		return false
+	}
+	if aPtr < bPtr {
+		return bPtr-aPtr < aLen
+	}
+	return aPtr-bPtr < bLen
+}
+
+func bytesRange(b []byte) (uintptr, uintptr) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	return uintptr(unsafe.Pointer(&b[0])), uintptr(len(b))
+}
+
+func intsRange(s []int) (uintptr, uintptr) {
+	if len(s) == 0 {
+		return 0, 0
+	}
+	return uintptr(unsafe.Pointer(&s[0])), uintptr(len(s)) * unsafe.Sizeof(int(0))
+}
+
+func uint32sRange(s []uint32) (uintptr, uintptr) {
+	if len(s) == 0 {
+		return 0, 0
+	}
+	return uintptr(unsafe.Pointer(&s[0])), uintptr(len(s)) * unsafe.Sizeof(uint32(0))
+}
+
+func fountainConfigRange(cfg *FountainConfig) (uintptr, uintptr) {
+	if cfg == nil {
+		return 0, 0
+	}
+	return uintptr(unsafe.Pointer(cfg)), unsafe.Sizeof(FountainConfig{})
+}
+
+func nextPow2Uint64(k uint32) uint64 {
+	if k <= 1 {
+		return 1
+	}
+	v := uint64(k - 1)
+	v |= v >> 1
+	v |= v >> 2
+	v |= v >> 4
+	v |= v >> 8
+	v |= v >> 16
+	return v + 1
+}
+
 func uint32Ptr(s []uint32) *C.uint32_t {
 	if len(s) == 0 {
 		return nil
@@ -583,4 +670,71 @@ func headerPtr(s []C.serval_stream_repair_header_t) *C.serval_stream_repair_head
 		return nil
 	}
 	return (*C.serval_stream_repair_header_t)(unsafe.Pointer(&s[0]))
+}
+
+// ============================================================================
+// Reusable Handle-Owned Scratch (always accessed under the owning state's mutex)
+// ============================================================================
+
+// scratchRetainable reports whether n elements of elemSize bytes may be kept.
+func scratchRetainable(n int, elemSize uintptr) bool {
+	limit := scratchRetainLimit
+	if n <= 0 || limit <= 0 || elemSize == 0 {
+		return false
+	}
+	return int64(n) <= limit/int64(elemSize)
+}
+
+// reuseBytes returns a length-n view of *slot, growing it when needed. The
+// contents are NOT cleared: callers must fully overwrite (or bound C reads via
+// explicit lengths) every byte they pass to C. Buffers larger than
+// scratchRetainLimit are returned without being retained.
+func reuseBytes(slot *[]byte, n int) []byte {
+	if cap(*slot) >= n {
+		return (*slot)[:n]
+	}
+	b := make([]byte, n)
+	if scratchRetainable(n, 1) {
+		*slot = b
+	}
+	return b
+}
+
+func reuseSizes(slot *[]C.size_t, n int) []C.size_t {
+	if cap(*slot) >= n {
+		return (*slot)[:n]
+	}
+	b := make([]C.size_t, n)
+	if scratchRetainable(n, unsafe.Sizeof(C.size_t(0))) {
+		*slot = b
+	}
+	return b
+}
+
+func reuseHeaders(slot *[]C.serval_stream_repair_header_t, n int) []C.serval_stream_repair_header_t {
+	if cap(*slot) >= n {
+		return (*slot)[:n]
+	}
+	b := make([]C.serval_stream_repair_header_t, n)
+	if scratchRetainable(n, unsafe.Sizeof(C.serval_stream_repair_header_t{})) {
+		*slot = b
+	}
+	return b
+}
+
+// scrubBytes zeroes the full backing capacity (removing any retained payload
+// copies) and releases the buffer for GC.
+func scrubBytes(slot *[]byte) {
+	clear((*slot)[:cap(*slot)])
+	*slot = nil
+}
+
+func scrubSizes(slot *[]C.size_t) {
+	clear((*slot)[:cap(*slot)])
+	*slot = nil
+}
+
+func scrubHeaders(slot *[]C.serval_stream_repair_header_t) {
+	clear((*slot)[:cap(*slot)])
+	*slot = nil
 }

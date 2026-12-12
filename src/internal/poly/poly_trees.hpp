@@ -367,6 +367,21 @@ struct SparsePayloadTree {
     size_t* leaf_mat_offset = nullptr;
     T* leaf_mat_pool = nullptr;
     bool has_multi_leaf = false;
+    // True only when at least one absorbed R4 child polynomial in `scalar_tree.poly_pool` was
+    // omitted (fused builders leave this false when no R4 supernodes exist). Omitted absorbed R4
+    // child polynomials skip materializing [1..deg-1] and stamp the unambiguous 64-bit magic
+    // sentinel pair (0x4F4D4954u, 0x52344F4Du) at (poly[0], poly[deg]) (never 0u or 1u, keeping
+    // zeroed/tampered non-monic nodes rejected), while root and non-absorbed polynomials remain
+    // monic materialized. Consumers handle omission const-safely without mutating `tree`:
+    //   - `eval_deriv_and_cross_with_sparse_tree_gf32` fast path uses cached `fl`/`fr`/`b0..b3`
+    //     directly without reading omitted child polynomials; its Bostan fallback recovers
+    //     absorbed children from cached `fl`/`fr`.
+    //   - Generic `SubproductTree` consumers (`eval_multipoint_with_tree_gf32`,
+    //     `eval_derivative_at_roots_gf32`) detect the sentinel and lazily reconstruct omitted
+    //     children from materialized grandchildren.
+    //   - `build_sparse_payload_tree_from_tree_gf32` validates the sentinel and computes
+    //     frequency caches directly from materialized grandchildren.
+    bool absorbed_r4_polys_omitted = false;
     // Builder-recorded pool element counts (bounds every cached offset dereference).
     size_t freq_pool_elems = 0u;
     size_t leaf_mat_pool_elems = 0u;
@@ -438,6 +453,24 @@ struct SparsePayloadTree {
                                                         uint32_t k_s,
                                                         size_t slab_bytes) noexcept;
 
+// Tighter proven scratch bound for single-tree in-place root-reuse merges across ALL
+// builder-produced `SparsePayloadTree` cache layouts (`build_sparse_payload_tree_gf*`,
+// `build_sparse_payload_tree_gf32_fused`, `build_two_sparse_payload_trees_gf32_par`, and
+// `build_sparse_payload_tree_from_tree_gf*` on any accepted balanced midpoint `SubproductTree`,
+// which always apply R4 supernode pairing whenever `k_s >= 18`):
+//   - `k_s <= 1 || slab_bytes == 0`: `0` bytes
+//   - `2 <= k_s <= 17`: `(2 * S - 2)` rows + 16 KiB (exact binary-descent worst case)
+//   - `k_s >= 18`: `1.75 * S = (S >> 2) * 7` rows + 16 KiB (-41.7% vs generic `3 * S`; guaranteed
+//     R4 root pairing since both halves have degree >= 9 > kMaxLeaf)
+// Requires `byte_begin == 0`, `dst_row_cap >= next_pow2(k_s)`, and
+// `out_row_stride == align_up(byte_end, 64)`. Do NOT pass this smaller bound to non-reusing
+// callers, hand-assembled binary-only caches lacking R4 tags for `k_s >= 18`, or parallel
+// dual-packed merges (`merge_sparse_dual_payload_slab[_root_spectrum]_par_gf32`), which require
+// `sparse_payload_merge_scratch_bytes`.
+[[nodiscard]] size_t sparse_payload_merge_inplace_scratch_bytes(Tier tier,
+                                                                uint32_t k_s,
+                                                                size_t slab_bytes) noexcept;
+
 bool build_sparse_payload_tree_gf8(const uint32_t* repair_coords,
                                    uint32_t k_s,
                                    SparsePayloadTree<uint8_t>& out_tree,
@@ -450,6 +483,89 @@ bool build_sparse_payload_tree_gf32(const uint32_t* repair_coords,
                                     uint32_t k_s,
                                     SparsePayloadTree<uint32_t>& out_tree,
                                     Workspace& ws) noexcept;
+
+// Single-pass bottom-up GF(2^32) SparsePayloadTree builder (Track W-2 [W2-S1a]).
+// Builds `scalar_tree`, frequency caches (`fl, fr, b0..b3`), and leaf quotient matrices
+// in one bottom-up pass using SIMD `mul_vec_gf32`, skipping redundant child FFTs and
+// intermediate absorbed R4 child IFFTs (setting `out_tree.absorbed_r4_polys_omitted = true`
+// whenever at least one R4 supernode exists).
+// Uses <= `sparse_payload_tree_workspace_bytes(Tier::Tier32, k_s)` bytes.
+// On failure, rewinds `ws` to entry mark and clears `out_tree`.
+bool build_sparse_payload_tree_gf32_fused(const uint32_t* repair_coords,
+                                          uint32_t k_s,
+                                          SparsePayloadTree<uint32_t>& out_tree,
+                                          Workspace& ws) noexcept;
+
+// 8-way parallel fused builder for two independent GF(2^32) SparsePayloadTrees
+// (`left_tree` backed by `ws_left`, `right_tree` backed by `ws_right`; Track W-2 [W2-MT]).
+// Runs strictly inline when `eff_threads <= 1` or `!parallel_for.enabled()`.
+// On ANY failure, rewinds BOTH `ws_left` and `ws_right` to entry marks and clears both trees.
+bool build_two_sparse_payload_trees_gf32_par(const uint32_t* left_coords,
+                                             uint32_t deg_l,
+                                             const uint32_t* right_coords,
+                                             uint32_t deg_r,
+                                             SparsePayloadTree<uint32_t>& left_tree,
+                                             Workspace& ws_left,
+                                             SparsePayloadTree<uint32_t>& right_tree,
+                                             Workspace& ws_right,
+                                             ParallelForFn parallel_for,
+                                             uint32_t eff_threads) noexcept;
+
+// Simultaneous evaluation of A'(r_i) and `other_poly(r_i)` at all roots r_i of `tree`
+// (Track W-2 [W2-S1b]), sharing one empty-coset probe, one root FFT(A_0, sigma), one
+// `batch_inv_gf32`, and one joint R4/Binary/Leaf adjoint descent reusing `tree`'s cached
+// `freq_pool` and `leaf_mat_pool` (+0 B extra tree RAM).
+// Const-safe on both standard and fused trees (including `absorbed_r4_polys_omitted == true`
+// when R4 supernodes exist): fast path consumes cached `fl`/`fr`/`b0..b3` directly, while the
+// coset-exhaustion or tight-scratch Bostan-LS fallback recovers absorbed children from cached
+// `fl`/`fr` without mutating `tree`.
+bool eval_deriv_and_cross_with_sparse_tree_gf32(const SparsePayloadTree<uint32_t>& tree,
+                                                const uint32_t* other_poly,
+                                                size_t other_len,
+                                                uint32_t* out_deriv,
+                                                uint32_t* out_cross,
+                                                Workspace& ws) noexcept;
+
+// 4/8-way parallel simultaneous S2 scalar evaluator for a midpoint-split GF(2^32) tree pair
+// (Track W-2 [W2-MT]): computes A_L'(r_L), A_R(r_L), A_R'(r_R), A_L(r_R), plus optional
+// root shift-0 FFTs `out_fft_l[0..T_domain-1]` = FFT_0(A_L, T_domain) and
+// `out_fft_r[0..T_domain-1]` = FFT_0(A_R, T_domain) when `T_domain != 0`.
+// Validates `T_domain` is a power of 2 and fits both root polynomial lengths before copying.
+// Runs strictly inline when `eff_threads <= 1` or `!parallel_for.enabled()`.
+// Rewinds both `ws_left` and `ws_right` to entry marks on exit/failure.
+bool eval_deriv_and_cross_two_trees_gf32_par(const SparsePayloadTree<uint32_t>& left_tree,
+                                             const SparsePayloadTree<uint32_t>& right_tree,
+                                             uint32_t* out_deriv_l,
+                                             uint32_t* out_cross_l,
+                                             uint32_t* out_deriv_r,
+                                             uint32_t* out_cross_r,
+                                             uint32_t T_domain,
+                                             uint32_t* out_fft_l,
+                                             uint32_t* out_fft_r,
+                                             Workspace& ws_left,
+                                             Workspace& ws_right,
+                                             ParallelForFn parallel_for,
+                                             uint32_t eff_threads) noexcept;
+
+// Single-channel Radix-4 top-split evaluation of A_full'(r) = A_i'(r) * prod_{j != i} A_j(r)
+// at EVERY root r across m in [2, 4] disjoint GF(2^32) SparsePayloadTrees (`trees[0..m-1]`,
+// each with 1 <= num_roots <= T_domain / 4, total K < T_domain), bypassing poly_rem_novel_t
+// completely and running up to 16-way parallel single-channel adjoint descents (Wave D F1-A1).
+// Requires power-of-two `T_domain >= 16` (`<= FieldTraits<uint32_t>::kMaxFftSize`).
+// Caller supplies precomputed `fft_A[0..m-1]` where `fft_A[j][0..T_domain-1] = FFT_0(A_j, T_domain)`.
+// Writes `out_full_deriv[i][0..trees[i]->num_roots - 1]` for each i = 0..m-1; all output arrays
+// must be pairwise disjoint and disjoint from all input trees, `fft_A`, caller pointer tables,
+// and `ws`'s writable tail.
+// Returns false (rewinding `ws` cleanly) on invalid/aliased arguments, coset exhaustion, or tight scratch.
+bool eval_full_product_deriv_multi_tree_gf32_par(
+    const SparsePayloadTree<uint32_t>* const* trees,
+    uint32_t m,
+    uint32_t T_domain,
+    const uint32_t* const* fft_A,
+    uint32_t* const* out_full_deriv,
+    Workspace& ws,
+    ParallelForFn parallel_for,
+    uint32_t eff_threads) noexcept;
 
 // Reuse a caller-owned balanced SubproductTree (midpoint-split layout with leaf
 // degrees <= SparsePayloadTree::kMaxLeaf, e.g. `out_r_tree` from
@@ -480,6 +596,10 @@ bool build_sparse_payload_tree_from_tree_gf32(const SubproductTree<uint32_t>& sc
 //   - `tree`'s backing Workspace storage must remain live and immutable across all
 //     concurrent slab calls.
 // `kt` may be `&kernels::get_kernels()` (full SIMD) or `nullptr` (scalar fallback).
+// Optional `dst_row_cap` (default 0): physical row capacity of `out_N_slab`; when
+// `byte_begin == 0`, `dst_row_cap >= next_pow2(k_s)`, and `row_stride == align_up(byte_end, 64)`,
+// the root merge reuses `out_N_slab` in-place (using rows [k_s, next_pow2(k_s)) as scratch)
+// with zero final copy (Track W-2 [W2-P2]).
 bool merge_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
                                    const uint8_t* const* weighted_rows,
                                    uint8_t* out_N_p0,
@@ -487,7 +607,8 @@ bool merge_sparse_payload_slab_gf8(const SparsePayloadTree<uint8_t>& tree,
                                    size_t byte_begin,
                                    size_t byte_end,
                                    Workspace& scratch_ws,
-                                   const kernels::KernelTable* kt = nullptr) noexcept;
+                                   const kernels::KernelTable* kt = nullptr,
+                                   uint32_t dst_row_cap = 0u) noexcept;
 
 bool merge_sparse_payload_slab_gf16(const SparsePayloadTree<uint16_t>& tree,
                                     kernels::ConstPlaneRows weighted_rows,
@@ -495,7 +616,8 @@ bool merge_sparse_payload_slab_gf16(const SparsePayloadTree<uint16_t>& tree,
                                     size_t byte_begin,
                                     size_t byte_end,
                                     Workspace& scratch_ws,
-                                    const kernels::KernelTable* kt = nullptr) noexcept;
+                                    const kernels::KernelTable* kt = nullptr,
+                                    uint32_t dst_row_cap = 0u) noexcept;
 
 bool merge_sparse_payload_slab_gf32(const SparsePayloadTree<uint32_t>& tree,
                                     kernels::ConstPlaneRows weighted_rows,
@@ -503,7 +625,110 @@ bool merge_sparse_payload_slab_gf32(const SparsePayloadTree<uint32_t>& tree,
                                     size_t byte_begin,
                                     size_t byte_end,
                                     Workspace& scratch_ws,
-                                    const kernels::KernelTable* kt = nullptr) noexcept;
+                                    const kernels::KernelTable* kt = nullptr,
+                                    uint32_t dst_row_cap = 0u) noexcept;
+
+// Horizontal Joint L+R Packed Dual-Tree GF(2^32) Payload Merge (Track W-2 [W2-P3]).
+// Requires `left_tree` and `right_tree` to have equal `num_roots` (identical topology).
+// Left payload occupies [0, w) and Right payload occupies [r_off, r_off + w) within the
+// same 4-plane `weighted_rows` and `out_N_slab` (requires w <= r_off, r_off + w <= row_stride).
+// Zero-width calls (`w == 0`) are immediate no-ops returning `true` before all argument checks
+// without modifying `out_N_slab`. Positive-width empty-tree calls (`w > 0 && num_roots == 0`)
+// validate `w <= r_off`, non-overflowing `r_off + w`, and valid matching trees (returning
+// `false` on violation), then return `true` without validating `dst_row_cap`/payloads or
+// modifying `out_N_slab`. For positive-width nonempty calls, zeroes any interior gap [w, r_off)
+// before inverse transforms (P0-3 guardrail).
+bool merge_sparse_dual_payload_slab_gf32(const SparsePayloadTree<uint32_t>& left_tree,
+                                         const SparsePayloadTree<uint32_t>& right_tree,
+                                         kernels::ConstPlaneRows weighted_rows,
+                                         kernels::PlaneSlab out_N_slab,
+                                         size_t w,
+                                         size_t r_off,
+                                         Workspace& scratch_ws,
+                                         const kernels::KernelTable* kt = nullptr,
+                                         uint32_t dst_row_cap = 0u) noexcept;
+
+// Intra-slab parallel variant of `merge_sparse_dual_payload_slab_gf32` (Track W-2 [W2-MT]).
+// Runs strictly inline when `eff_threads <= 1` or `!parallel_for.enabled()`.
+// Gracefully steps down (16-way -> 4-way -> 2-way -> serial) on tight custom workspaces.
+bool merge_sparse_dual_payload_slab_par_gf32(const SparsePayloadTree<uint32_t>& left_tree,
+                                             const SparsePayloadTree<uint32_t>& right_tree,
+                                             kernels::ConstPlaneRows weighted_rows,
+                                             kernels::PlaneSlab out_N_slab,
+                                             size_t w,
+                                             size_t r_off,
+                                             Workspace& scratch_ws,
+                                             const kernels::KernelTable* kt,
+                                             uint32_t dst_row_cap,
+                                             ParallelForFn parallel_for,
+                                             uint32_t eff_threads) noexcept;
+
+// Opt-in midpoint root-spectrum preservation (Wave C-4):
+// Identical to `merge_sparse_payload_slab_gf*` / `merge_sparse_dual_payload_slab[_par]_gf32`
+// except skips the root `M`-point inverse transform (`M = next_pow2(num_roots)`), writing the
+// evaluation spectrum `N(V_M)` directly into `out_N_slab[0..M-1]` on `[byte_begin, byte_end)`
+// (for leaf roots `2 <= k_s <= 8`, zero-pads `[k_s..M)` and runs `FFT_0(M)` so the contract
+// `out[r] == N(omega(r))` for all `0 <= r < M` holds universally for every `k_s >= 1`).
+// Single-tree empty-slice or empty-tree calls (`byte_begin >= byte_end` or `k_s == 0`) and
+// dual zero-width calls (`w == 0`) are immediate no-ops returning `true` before argument checks
+// without modifying `out_N_slab`. Dual positive-width empty-tree calls (`w > 0 && k_s == 0`)
+// validate `w <= r_off`, non-overflowing `r_off + w`, and valid matching trees (returning
+// `false` on violation), then return `true` without validating `dst_row_cap`/payloads or
+// modifying `out_N_slab`. For every nonempty positive-width call (`k_s >= 1` and
+// `byte_begin < byte_end` / `w > 0`), callers MUST provide at least `M` output rows
+// (`dst_row_cap == 0 || dst_row_cap >= M`), and dual variants preserve the P0-3 zero-gap
+// invariant on `[w, r_off)` across all `M` output rows.
+bool merge_sparse_payload_slab_root_spectrum_gf8(const SparsePayloadTree<uint8_t>& tree,
+                                                 const uint8_t* const* weighted_rows,
+                                                 uint8_t* out_N_p0,
+                                                 size_t out_row_stride,
+                                                 size_t byte_begin,
+                                                 size_t byte_end,
+                                                 Workspace& scratch_ws,
+                                                 const kernels::KernelTable* kt = nullptr,
+                                                 uint32_t dst_row_cap = 0u) noexcept;
+
+bool merge_sparse_payload_slab_root_spectrum_gf16(const SparsePayloadTree<uint16_t>& tree,
+                                                  kernels::ConstPlaneRows weighted_rows,
+                                                  kernels::PlaneSlab out_N_slab,
+                                                  size_t byte_begin,
+                                                  size_t byte_end,
+                                                  Workspace& scratch_ws,
+                                                  const kernels::KernelTable* kt = nullptr,
+                                                  uint32_t dst_row_cap = 0u) noexcept;
+
+bool merge_sparse_payload_slab_root_spectrum_gf32(const SparsePayloadTree<uint32_t>& tree,
+                                                  kernels::ConstPlaneRows weighted_rows,
+                                                  kernels::PlaneSlab out_N_slab,
+                                                  size_t byte_begin,
+                                                  size_t byte_end,
+                                                  Workspace& scratch_ws,
+                                                  const kernels::KernelTable* kt = nullptr,
+                                                  uint32_t dst_row_cap = 0u) noexcept;
+
+bool merge_sparse_dual_payload_slab_root_spectrum_gf32(
+    const SparsePayloadTree<uint32_t>& left_tree,
+    const SparsePayloadTree<uint32_t>& right_tree,
+    kernels::ConstPlaneRows weighted_rows,
+    kernels::PlaneSlab out_N_slab,
+    size_t w,
+    size_t r_off,
+    Workspace& scratch_ws,
+    const kernels::KernelTable* kt = nullptr,
+    uint32_t dst_row_cap = 0u) noexcept;
+
+bool merge_sparse_dual_payload_slab_root_spectrum_par_gf32(
+    const SparsePayloadTree<uint32_t>& left_tree,
+    const SparsePayloadTree<uint32_t>& right_tree,
+    kernels::ConstPlaneRows weighted_rows,
+    kernels::PlaneSlab out_N_slab,
+    size_t w,
+    size_t r_off,
+    Workspace& scratch_ws,
+    const kernels::KernelTable* kt,
+    uint32_t dst_row_cap,
+    ParallelForFn parallel_for,
+    uint32_t eff_threads) noexcept;
 
 // ============================================================================
 // 4b. Mode 1 Scattered/Random Repair Emission: Transposed Sparse Payload Eval

@@ -43,6 +43,7 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 #include "cheetah_rateless/types.hpp"
 #include "cheetah_rateless/workspace.hpp"
@@ -51,8 +52,12 @@ namespace serval {
 
 namespace detail {
 struct FountainDecoderState;
+struct FountainRandomRepairIndexState;
+struct FountainDecodePlanState;
 
-// Runtime pointer-range disjointness helper matching `stream_check_disjoint_ranges` 1:1.
+// Runtime pointer-range disjointness helper: empty ranges always succeed; non-empty
+// null pointers return Status::InvalidArgument; address wrap returns Status::InvalidSize;
+// overlapping byte intervals return Status::InvalidArgument.
 [[nodiscard]] inline Status fountain_check_disjoint_ranges(const void* a_ptr,
                                                            size_t a_len,
                                                            const void* b_ptr,
@@ -70,6 +75,33 @@ struct FountainDecoderState;
         return Status::InvalidSize;
     }
     const uintptr_t a_end = a_start + static_cast<uintptr_t>(a_len);
+    const uintptr_t b_end = b_start + static_cast<uintptr_t>(b_len);
+    if (a_start < b_end && b_start < a_end) {
+        return Status::InvalidArgument;
+    }
+    return Status::Ok;
+}
+
+// Runtime address-wrap and disjointness helper for `FountainEncoder::emit_repair(ByteSpan, ..., out_bytes)`.
+[[nodiscard]] inline Status fountain_check_out_bytes_disjoint(const uint8_t* out,
+                                                              size_t wire_len,
+                                                              const size_t* out_bytes) noexcept {
+    if (out == nullptr) {
+        return Status::InvalidArgument;
+    }
+    const uintptr_t a_start = reinterpret_cast<uintptr_t>(out);
+    if (wire_len > std::numeric_limits<uintptr_t>::max() - a_start) {
+        return Status::InvalidSize;
+    }
+    if (out_bytes == nullptr) {
+        return Status::Ok;
+    }
+    const uintptr_t b_start = reinterpret_cast<uintptr_t>(out_bytes);
+    const size_t b_len = sizeof(*out_bytes);
+    if (b_len > std::numeric_limits<uintptr_t>::max() - b_start) {
+        return Status::InvalidSize;
+    }
+    const uintptr_t a_end = a_start + static_cast<uintptr_t>(wire_len);
     const uintptr_t b_end = b_start + static_cast<uintptr_t>(b_len);
     if (a_start < b_end && b_start < a_end) {
         return Status::InvalidArgument;
@@ -115,6 +147,21 @@ enum class FountainCachePolicy : uint8_t {
     Minimal = 2u,
 };
 
+// Operating-point mode for opt-in caller-allocated FountainRandomRepairIndex (Wave D F2-A):
+//   - Balanced (default): subfield-image compressed rational Hermite jet index
+//                         (report.md §2.4; e.g. 98,040 rows / <= 760 probes at K = 16,384).
+//   - Fast              : near-full low-degree hybrid rational jet index minimizing per-query
+//                         probes (report.md §2.5; e.g. 507 probes at K = 16,384,
+//                         1,527 probes at K = 65,536).
+//   - Compact           : compact ~4x-block low-degree hybrid operating point minimizing
+//                         persistent index RAM (report.md §2.6; e.g. 6,367 total reads
+//                         at K = 16,384).
+enum class RandomRepairIndexMode : uint8_t {
+    Balanced = 0u,
+    Fast = 1u,
+    Compact = 2u,
+};
+
 // Tunable algorithmic & multi-core thresholds (empirically calibrated from
 // bench/experiments/exp{2,4,6} via src/internal/core/thresholds.hpp).
 struct FountainConfig {
@@ -145,7 +192,9 @@ struct FountainConfig {
     uint32_t single_emit_cache_rows = 16u;
 
     // Multi-core parallelism thresholds (Exp 6 Threadripper 9980X 8-CCD scaling):
-    //   - parallel_min_work_bytes: min total byte footprint to engage ParallelForFn (256 KiB).
+    //   - parallel_min_work_bytes: min total byte footprint to engage ParallelForFn (256 KiB;
+    //     Mode 1 Regime C sparse decode scales work by O(K log^2 K) so small-S sparse blocks
+    //     such as K=1024, S=64 engage 1-CCD parallelism under AUTO).
     //   - parallel_min_slab_bytes: min per-thread byte slab (rounded up to 64B cache line;
     //     must satisfy <= SIZE_MAX - 63; default 256B per Exp 6; across all emit_repair_set
     //     parallel paths — whole-block, per-block column-slab, and transposed sparse — every
@@ -157,6 +206,15 @@ struct FountainConfig {
     size_t parallel_min_work_bytes = 256u * 1024u;
     size_t parallel_min_slab_bytes = 256u;
     uint32_t max_parallel_threads = 0u;
+
+    // Opt-in double-buffered incremental GF(2^16) Tier-3 epoch rebase for FountainEncoder
+    // (Wave D F3-Alt): when true (under Full or NoDfs cache policies that allocate epoch_dual_),
+    // reserves a second epoch dual buffer and incrementally steps the next-epoch rebase across
+    // sequential repair emissions to eliminate Tier-3 epoch-boundary latency spikes.
+    // Default false: +0 B persistent workspace and identical legacy behavior.
+    // Occupies existing trailing LP64 padding (sizeof(FountainConfig) remains 48 B on LP64;
+    // grows 32 -> 36 B on 32-bit ILP32 targets).
+    bool incremental_epoch_rebase = false;
 };
 
 struct FountainDecodeStats {
@@ -786,15 +844,40 @@ static_assert(std::is_standard_layout_v<FountainPacketHeader>);
 // Mode 1: FountainEncoder
 //
 // Thread-Safety & Parallelism Contract:
-//   - A single FountainEncoder instance is NOT safe for concurrent calls across threads
-//     (e.g. concurrent emit_repair* or concurrent diagnostic reads); callers must externally
-//     serialize calls on the same instance.
+//   - Concurrent Read-Only (`const`) Contract: Once `encode_block()` or `finalize_source()`
+//     returns `Status::Ok` and is published to reader threads via a happens-before
+//     synchronization edge, any number of threads may concurrently invoke any `const`-qualified
+//     method on the same `const FountainEncoder&` — including `emit_repair(...) const`,
+//     `emit_repair_planes(...) const`, `emit_repair_batch(...) const`,
+//     `emit_repair_set(...) const`, `polynomial_planes()`, and all `const` accessors — with
+//     zero encoder locks, zero shared mutable encoder state, and zero heap allocations
+//     (leaving `active_tier()`, `emitted_repairs()`, and all internal caches untouched),
+//     provided each concurrent caller's writable storage (`Workspace& scratch` at or above its
+//     entry mark, output buffers `out` / `out_ptrs[i]` / `out_planes.plane[0..3]`, and
+//     `out_bytes`) is disjoint from all storage read or written by every other concurrent call
+//     (sharing read-only `repair_indices` across concurrent `const` calls is permitted, and any
+//     shared `ParallelForFn` must itself be safe for concurrent calls, e.g.
+//     `ThreadPool::parallel_for_fn()`).
+//   - IMPORTANT (Overload Resolution): Callers holding a non-`const` `FountainEncoder` MUST
+//     bind a `const` reference (e.g. `const auto& cenc = std::as_const(enc);` or
+//     `std::as_const(enc).emit_repair*(...)`) before sharing across concurrent threads;
+//     capturing a mutable `FountainEncoder` by `[&]` in worker lambdas binds non-`const`
+//     `FountainEncoder&` and silently selects the cache-mutating overloads!
+//   - Exclusive Writer (non-`const`) Contract: Any non-`const` method (`reset`,
+//     `add_source_packet`, `finalize_source`, `encode_block`, non-`const` `emit_repair*`, move,
+//     or destructor) mutates encoder state and MUST NOT run concurrently with any other method
+//     (`const` or non-`const`) on the same instance. After joining all concurrent `const`
+//     readers, resuming non-`const` stateful emission is safe and preserves prior cache state.
 //   - Multi-core scaling is provided via ParallelForFn, which MUST execute synchronously
 //     and join all worker tasks before returning.
-//   - Caller input/output packet buffers (src_ptrs[i], out, out_ptrs[i]) must be disjoint
-//     from internal Workspace memory (both encoder ws and scratch), from each other (for
-//     out_ptrs[i]), and from caller-owned control arrays (src_ptrs, out_ptrs, repair_indices)
-//     passed to the same call.
+//   - Caller input/output packet buffers and scalar output pointers (src_ptrs[i], out,
+//     out_bytes, out_ptrs[i], out_planes.plane[0..3]) must be disjoint from internal Workspace
+//     memory (both encoder ws and scratch), from each other (including `out` vs `out_bytes`,
+//     pairwise across `out_ptrs[i]`, and pairwise across `out_planes.plane[0..3]`), and from
+//     caller-owned control arrays (src_ptrs, out_ptrs, repair_indices) passed to the same call;
+//     for concurrent `const` calls, every writable buffer (including `out_bytes`) and scratch
+//     region at/above its entry mark must also be disjoint from all storage read or written by
+//     every other concurrent call.
 //   - Caller-owned control arrays (src_ptrs, out_ptrs, repair_indices) must remain live for
 //     the duration of the call and be disjoint from any storage that the call writes: both
 //     encoder-owned persistent Workspace regions modified by the operation (e.g., plane/mask
@@ -895,7 +978,8 @@ public:
 
     // Convenience uint32_t coordinate lookup for validated packet IDs (returns UINT32_MAX on invalid;
     // validate untrusted packet IDs with is_valid_packet_id() or packet_id_to_coord64() < kMaxCoordCount
-    // since 0xFFFFFFFF is a valid coordinate whenever K == next_pow2(K)).
+    // since 0xFFFFFFFF is a valid coordinate for every K in [1, kMaxK], e.g. packet_id = 0xFFFFFFFE
+    // maps to coord 0xFFFFFFFF when K == 3).
     [[nodiscard]] static constexpr uint32_t packet_id_to_coord(uint32_t K,
                                                                uint32_t packet_id) noexcept {
         const uint64_t c = packet_id_to_coord64(K, packet_id);
@@ -999,6 +1083,21 @@ public:
         uint32_t max_threads,
         FountainCachePolicy policy) noexcept;
 
+    // Compact column-tiled temporary scratch Workspace byte bound for lock-free concurrent
+    // `const` repair emission (`emit_repair(...) const`, `emit_repair_planes(...) const`,
+    // `emit_repair_batch(...) const`), independent of the encoder's construction-time
+    // `FountainCachePolicy` (`Full`, `NoDfs`, or `Minimal`). Equivalent to
+    // `required_emit_scratch_bytes(K, S, max_threads, FountainCachePolicy::Minimal)`.
+    // Whenever this function returns a nonzero value `N`, passing a `Workspace& scratch` with
+    // `scratch.remaining() >= N` at entry guarantees sufficiency for the corresponding `const`
+    // emit call. Returns 0 only on invalid arguments OR an unrepresentable `size_t` product
+    // (e.g. on ILP32); returns `kWorkspaceAlignment = 64` for valid `K == 1`.
+    // Note: `emit_repair_set(...) const` uses `required_emit_set_scratch_bytes(K, S, count, max_threads)`.
+    [[nodiscard]] static size_t required_const_emit_scratch_bytes(
+        uint32_t K,
+        size_t S,
+        uint32_t max_threads = 1u) noexcept;
+
     // Returns a conservative worst-case upper bound on temporary scratch Workspace bytes
     // required for emit_repair_set(..., count, ..., scratch) to execute whichever fastpath is
     // selected (per-block output-pruned fft_targets / pointwise fft_subcoset, or scattered
@@ -1082,13 +1181,46 @@ public:
                                      Workspace& scratch,
                                      size_t* out_bytes = nullptr) noexcept;
 
+    // Multi-core single-repair emission (`Cand 2`): identical wire, cache, and scratch-admission
+    // contracts as the 4-argument overload, using `parallel_for` across column slabs (large S)
+    // or bounded-stack row splits (small/MTU S, gated by `config_.parallel_min_work_bytes`).
+    // Both `out_bytes` (nullable) and `parallel_for` are required to avoid overload ambiguity.
+    [[nodiscard]] Status emit_repair(uint32_t repair_idx,
+                                     uint8_t* out,
+                                     Workspace& scratch,
+                                     size_t* out_bytes,
+                                     ParallelForFn parallel_for) noexcept;
+
+    // Lock-free concurrent `const` single-repair emission on a finalized encoder: reads ONLY
+    // immutable polynomial planes + layout metadata and caller-owned `scratch` (always rewound
+    // to its entry mark on exit). Never mutates caches, `active_tier()`, or `emitted_repairs()`.
+    // Leaves `out` and `*out_bytes` untouched on error. Any nonzero
+    // `required_const_emit_scratch_bytes(K, S, 1u)` in `scratch.remaining()` guarantees
+    // sufficiency regardless of `cache_policy()` (0 scratch needed when K == 1).
+    [[nodiscard]] Status emit_repair(uint32_t repair_idx,
+                                     uint8_t* out,
+                                     Workspace& scratch,
+                                     size_t* out_bytes = nullptr) const noexcept;
+
+    // Multi-core lock-free concurrent `const` single-repair emission (`Cand 2`): zero mutable
+    // encoder state touched; uses zero-buffer column splitting (large S) or bounded-stack
+    // logical-chunk row splitting (<= 16 chunks, small/MTU S) gated by `parallel_min_work_bytes`.
+    // Both `out_bytes` (nullable) and `parallel_for` are required to avoid overload ambiguity.
+    [[nodiscard]] Status emit_repair(uint32_t repair_idx,
+                                     uint8_t* out,
+                                     Workspace& scratch,
+                                     size_t* out_bytes,
+                                     ParallelForFn parallel_for) const noexcept;
+
     // Span-checked single-repair emission: validates initialized/finalized state and non-null
     // `out.data()` (Status::InvalidArgument), `repair_idx < max_repair_count(source_count())`
-    // (Status::CapacityExceeded), and `out.size() >= repair_wire_bytes_for_index(packet_bytes(),
+    // (Status::CapacityExceeded), `out.size() >= repair_wire_bytes_for_index(packet_bytes(),
     // source_count(), repair_idx)` (Status::InvalidSize, catching odd-S Tier 1 -> Tier 2/3
-    // buffer shortfalls before writing `out`, `*out_bytes`, or encoder state). Writes exact
-    // `wire_len` bytes into `out[0..wire_len-1]` (leaving trailing bytes untouched) and
-    // optionally stores `wire_len` in `*out_bytes`.
+    // buffer shortfalls before writing `out`, `*out_bytes`, or encoder state), and disjointness
+    // between `out[0..wire_len-1]` and `out_bytes` (Status::InvalidArgument on overlap,
+    // Status::InvalidSize on address-space wrap). Writes exact `wire_len` bytes into
+    // `out[0..wire_len-1]` (leaving trailing bytes untouched) and optionally stores `wire_len`
+    // in `*out_bytes`.
     [[nodiscard]] Status emit_repair(uint32_t repair_idx,
                                      ByteSpan out,
                                      Workspace& scratch,
@@ -1103,16 +1235,113 @@ public:
         if (wire_len == 0u || out.size() < wire_len) {
             return Status::InvalidSize;
         }
+        const Status dj = check_out_bytes_disjoint_(out.data(), wire_len, out_bytes);
+        if (dj != Status::Ok) {
+            return dj;
+        }
         return emit_repair(repair_idx, out.data(), scratch, out_bytes);
+    }
+
+    // Multi-core span-checked single-repair emission (`Cand 2`, identical validation order).
+    [[nodiscard]] Status emit_repair(uint32_t repair_idx,
+                                     ByteSpan out,
+                                     Workspace& scratch,
+                                     size_t* out_bytes,
+                                     ParallelForFn parallel_for) noexcept {
+        if (!initialized_ || !finalized_ || out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (repair_idx >= max_repair_count(k_)) {
+            return Status::CapacityExceeded;
+        }
+        const size_t wire_len = repair_wire_bytes_for_index(packet_bytes_, k_, repair_idx);
+        if (wire_len == 0u || out.size() < wire_len) {
+            return Status::InvalidSize;
+        }
+        const Status dj = check_out_bytes_disjoint_(out.data(), wire_len, out_bytes);
+        if (dj != Status::Ok) {
+            return dj;
+        }
+        return emit_repair(repair_idx, out.data(), scratch, out_bytes, parallel_for);
+    }
+
+    // Lock-free concurrent `const` span-checked single-repair emission (identical validation
+    // order and wire contract to the non-`const` ByteSpan overload; never mutates `*this`).
+    [[nodiscard]] Status emit_repair(uint32_t repair_idx,
+                                     ByteSpan out,
+                                     Workspace& scratch,
+                                     size_t* out_bytes = nullptr) const noexcept {
+        if (!initialized_ || !finalized_ || out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (repair_idx >= max_repair_count(k_)) {
+            return Status::CapacityExceeded;
+        }
+        const size_t wire_len = repair_wire_bytes_for_index(packet_bytes_, k_, repair_idx);
+        if (wire_len == 0u || out.size() < wire_len) {
+            return Status::InvalidSize;
+        }
+        const Status dj = check_out_bytes_disjoint_(out.data(), wire_len, out_bytes);
+        if (dj != Status::Ok) {
+            return dj;
+        }
+        return emit_repair(repair_idx, out.data(), scratch, out_bytes);
+    }
+
+    // Multi-core lock-free concurrent `const` span-checked single-repair emission (`Cand 2`).
+    [[nodiscard]] Status emit_repair(uint32_t repair_idx,
+                                     ByteSpan out,
+                                     Workspace& scratch,
+                                     size_t* out_bytes,
+                                     ParallelForFn parallel_for) const noexcept {
+        if (!initialized_ || !finalized_ || out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (repair_idx >= max_repair_count(k_)) {
+            return Status::CapacityExceeded;
+        }
+        const size_t wire_len = repair_wire_bytes_for_index(packet_bytes_, k_, repair_idx);
+        if (wire_len == 0u || out.size() < wire_len) {
+            return Status::InvalidSize;
+        }
+        const Status dj = check_out_bytes_disjoint_(out.data(), wire_len, out_bytes);
+        if (dj != Status::Ok) {
+            return dj;
+        }
+        return emit_repair(repair_idx, out.data(), scratch, out_bytes, parallel_for);
     }
 
     // Emit one repair packet directly into 4 caller-supplied quarter-plane buffers.
     // Returns Status::InvalidSize if `out_planes.plane_bytes < plane_bytes()`,
-    // Status::InvalidArgument if uninitialized/unfinalized or any `out_planes.plane[0..3]`
-    // is null, and Status::CapacityExceeded if `repair_idx >= max_repair_count(k())`.
+    // Status::InvalidArgument if uninitialized/unfinalized, any `out_planes.plane[0..3]`
+    // is null, or any two `out_planes.plane[0..3]` ranges (`plane_bytes()` bytes each)
+    // overlap pairwise, and Status::CapacityExceeded if `repair_idx >= max_repair_count(k())`.
+    // Callers must also keep `out_planes.plane[0..3]` disjoint from encoder storage and `scratch`.
     [[nodiscard]] Status emit_repair_planes(uint32_t repair_idx,
                                             QuarterPlaneView out_planes,
                                             Workspace& scratch) noexcept;
+
+    // Multi-core single-repair emission into 4 quarter-plane buffers (`Cand 2`).
+    // Same pairwise-disjoint `out_planes.plane[0..3]` and validation contract as above.
+    [[nodiscard]] Status emit_repair_planes(uint32_t repair_idx,
+                                            QuarterPlaneView out_planes,
+                                            Workspace& scratch,
+                                            ParallelForFn parallel_for) noexcept;
+
+    // Lock-free concurrent `const` single-repair emission into 4 quarter-plane buffers.
+    // Identical validation (including pairwise-disjoint `out_planes.plane[0..3]`) and output
+    // contract to non-`const` `emit_repair_planes()`; never mutates caches, `active_tier()`,
+    // or `emitted_repairs()`, and rewinds `scratch` on exit.
+    [[nodiscard]] Status emit_repair_planes(uint32_t repair_idx,
+                                            QuarterPlaneView out_planes,
+                                            Workspace& scratch) const noexcept;
+
+    // Multi-core lock-free concurrent `const` single-repair emission into 4 quarter-plane buffers.
+    // Same pairwise-disjoint `out_planes.plane[0..3]` and lock-free `const` contract as above.
+    [[nodiscard]] Status emit_repair_planes(uint32_t repair_idx,
+                                            QuarterPlaneView out_planes,
+                                            Workspace& scratch,
+                                            ParallelForFn parallel_for) const noexcept;
 
     // Emit `count` consecutive repair packets starting at `start_repair_idx`
     // (repair_idx = start_repair_idx + i, packet_id = K + start_repair_idx + i).
@@ -1123,6 +1352,18 @@ public:
                                            Workspace& scratch,
                                            ParallelForFn parallel_for = {}) noexcept;
 
+    // Lock-free concurrent `const` consecutive repair batch emission on a finalized encoder.
+    // Uses compact column-tiled subcoset waves on immutable `plane_[0..3]` + caller `scratch`
+    // (always rewound on exit; atomic preflight leaves outputs untouched on WorkspaceTooSmall).
+    // Never mutates caches, `active_tier()`, or `emitted_repairs()`. Any nonzero
+    // `required_const_emit_scratch_bytes(K, S, max_threads)` in `scratch.remaining()` guarantees
+    // sufficiency regardless of `cache_policy()`.
+    [[nodiscard]] Status emit_repair_batch(uint32_t start_repair_idx,
+                                           uint32_t count,
+                                           uint8_t* const* out_ptrs,
+                                           Workspace& scratch,
+                                           ParallelForFn parallel_for = {}) const noexcept;
+
     // Emit an arbitrary caller-specified set of `count` repairs at `repair_indices[0..count-1]`
     // (may be unsorted, sparse, cross-tier, or contain duplicates) into `out_ptrs[0..count-1]`,
     // preserving caller order and handling duplicate indices identically on every dispatch path.
@@ -1130,18 +1371,30 @@ public:
     // each output without transform kernels. For T > 1, dense / few-block calls evaluate per
     // block directly on `polynomial_planes()`: multi-target blocks use w^1 output-pruned
     // `fft_targets_gf{8,16,32}`, while singleton blocks (1 unique target in a block) and the
-    // minimal-scratch fallback evaluate pointwise via `fft_subcoset_gf{8,16,32}`. Qualifying
+    // minimal-scratch fallback evaluate pointwise via zero-scratch `eval_point_gf{8,16,32}`
+    // (on native W-1 ISAs) or `fft_subcoset_gf{8,16,32}`. Qualifying
     // scattered Tier 2/3 chunks (>= 16 distinct blocks, T >= 32, selected by an analytical
     // butterfly-cost crossover, keeping pure-Tier16 chunks in GF16 and promoting only
     // boundary-spanning chunks to Tier32 when beneficial) evaluate in O(T log T + k_c log^2 k_c)
     // via transposed sparse payload evaluation (`eval_sparse_payload_slab_gf{16,32}`), falling
-    // back automatically to per-block evaluation (and pointwise `fft_subcoset_gf*` on tight
-    // scratch) when scratch is limited.
+    // back automatically to per-block evaluation (and pointwise `eval_point_gf*` /
+    // `fft_subcoset_gf*` on tight scratch) when scratch is limited.
     [[nodiscard]] Status emit_repair_set(const uint32_t* repair_indices,
                                          uint32_t count,
                                          uint8_t* const* out_ptrs,
                                          Workspace& scratch,
                                          ParallelForFn parallel_for = {}) noexcept;
+
+    // Lock-free concurrent `const` arbitrary-set repair emission on a finalized encoder.
+    // Runs the identical per-block / transposed-sparse engine directly on immutable
+    // `plane_[0..3]` + caller `scratch` (always rewound on exit; sized via
+    // `required_emit_set_scratch_bytes(K, S, count, max_threads)`), never mutating caches,
+    // `active_tier()`, or `emitted_repairs()`.
+    [[nodiscard]] Status emit_repair_set(const uint32_t* repair_indices,
+                                         uint32_t count,
+                                         uint8_t* const* out_ptrs,
+                                         Workspace& scratch,
+                                         ParallelForFn parallel_for = {}) const noexcept;
 
     // ------------------------------------------------------------------------
     // Diagnostics & Accessors
@@ -1182,11 +1435,25 @@ public:
     }
 
 private:
+    friend class FountainRandomRepairIndex;
+
+    [[nodiscard]] static Status check_out_bytes_disjoint_(const uint8_t* out,
+                                                          size_t wire_len,
+                                                          const size_t* out_bytes) noexcept {
+        return detail::fountain_check_out_bytes_disjoint(out, wire_len, out_bytes);
+    }
+
     void ensure_epoch_dual_(uint32_t epoch, const ParallelForFn& parallel_for) noexcept;
     void dfs_eval_leaf_(uint32_t epoch,
                         uint32_t local_blk,
                         uint32_t leaf,
                         const ParallelForFn& parallel_for) noexcept;
+    [[nodiscard]] Status emit_repair_set_impl_(const uint32_t* repair_indices,
+                                               uint32_t count,
+                                               uint8_t* const* out_ptrs,
+                                               Workspace& scratch,
+                                               ParallelForFn parallel_for,
+                                               Tier* out_req_tier) const noexcept;
 
     uint8_t* plane_[4] = {nullptr, nullptr, nullptr, nullptr};
     uint8_t* cache_plane_[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -1236,12 +1503,171 @@ private:
 };
 
 // ============================================================================
+// Mode 1: FountainRandomRepairIndex (Opt-In Caller-Allocated F2-A Index)
+//
+// Thread-Safety, Lifetime & Aliasing Contract:
+//   - Zero persistent footprint on FountainEncoder (+0 B when unused); all index tables live
+//     inside the caller-owned persistent `Workspace& ws` passed to `init()` (zero heap allocs).
+//   - Caller must keep `ws` alive and un-rewound AND keep the finalized `FountainEncoder`
+//     (and its persistent Workspace) alive and un-mutated (`reset`/`encode_block`/
+//     `add_source_packet` must not overwrite its polynomial planes) for the lifetime of the
+//     initialized `FountainRandomRepairIndex`.
+//   - `init()` rewinds `init_scratch` to its exact entry mark on exit (both `Status::Ok` and
+//     error). On any error, `init()` rewinds `ws` to its entry mark and leaves `*this`
+//     unchanged. `ws` and `init_scratch` must be disjoint from each other and from the
+//     encoder's live persistent Workspace.
+//   - Lock-Free Concurrent Read-Only Emission: after `init()` succeeds, `emit_repair(...) const`
+//     and `emit_repair_planes(...) const` are strictly read-only and mutex-free; any number of
+//     threads may call them concurrently on the same shared `const FountainRandomRepairIndex`
+//     using thread-private `Workspace& scratch` (always rewound on exit), disjoint output
+//     buffers, and an optional concurrency-safe `ParallelForFn`. Emitted repair bytes are
+//     bit-exact with `FountainEncoder::emit_repair()`.
+//   - Aliasing Contract for `emit_repair*`: every writable buffer (`scratch` at/above its entry
+//     mark, `out`, `out_bytes`, `out_planes.plane[0..3]`) must be pairwise disjoint from each
+//     other, disjoint from this index's persistent `ws`, disjoint from the encoder's live
+//     persistent Workspace, and disjoint from all storage read or written by every other
+//     concurrent call.
+// ============================================================================
+
+class FountainRandomRepairIndex {
+public:
+    static constexpr uint32_t kMaxK = FountainEncoder::kMaxK;
+    static constexpr uint32_t kMaxRepairableK = FountainEncoder::kMaxRepairableK;
+
+    FountainRandomRepairIndex() noexcept = default;
+    ~FountainRandomRepairIndex() noexcept = default;
+
+    FountainRandomRepairIndex(const FountainRandomRepairIndex&) = delete;
+    FountainRandomRepairIndex& operator=(const FountainRandomRepairIndex&) = delete;
+
+    FountainRandomRepairIndex(FountainRandomRepairIndex&& other) noexcept
+        : state_(std::exchange(other.state_, nullptr)) {}
+
+    FountainRandomRepairIndex& operator=(FountainRandomRepairIndex&& other) noexcept {
+        if (this != &other) {
+            state_ = std::exchange(other.state_, nullptr);
+        }
+        return *this;
+    }
+
+    // Persistent Workspace bytes required for init(..., ws, init_scratch, mode).
+    // Returns 0 on invalid arguments (K == 0, K > kMaxK, S == 0, invalid mode) or size_t overflow.
+    [[nodiscard]] static size_t required_workspace_bytes(
+        uint32_t K,
+        size_t S,
+        RandomRepairIndexMode mode = RandomRepairIndexMode::Balanced) noexcept;
+
+    // Temporary scratch Workspace bytes required during init(..., ws, init_scratch, mode).
+    // `max_threads == 0` normalizes to 1. Returns 0 on invalid arguments or size_t overflow.
+    [[nodiscard]] static size_t required_init_scratch_bytes(
+        uint32_t K,
+        size_t S,
+        RandomRepairIndexMode mode = RandomRepairIndexMode::Balanced,
+        uint32_t max_threads = 1u) noexcept;
+
+    // Temporary scratch Workspace bytes required during emit_repair() / emit_repair_planes().
+    // `max_threads == 0` normalizes to 1. Returns 0 on invalid arguments or size_t overflow.
+    [[nodiscard]] static size_t required_emit_scratch_bytes(
+        uint32_t K,
+        size_t S,
+        RandomRepairIndexMode mode = RandomRepairIndexMode::Balanced,
+        uint32_t max_threads = 1u) noexcept;
+
+    // Build an immutable random-repair jet index from a finalized FountainEncoder into `ws`
+    // using temporary `init_scratch` (always rewound on exit). Returns Status::InvalidArgument
+    // if `!encoder.initialized() || !encoder.finalized()`, `mode` is invalid, or `ws` aliases
+    // `init_scratch` / encoder storage; Status::WorkspaceTooSmall if `ws` or `init_scratch`
+    // is insufficient (rewinding `ws` and leaving `*this` untouched on any error).
+    [[nodiscard]] Status init(const FountainEncoder& encoder,
+                              Workspace& ws,
+                              Workspace& init_scratch,
+                              RandomRepairIndexMode mode = RandomRepairIndexMode::Balanced,
+                              ParallelForFn parallel_for = {}) noexcept;
+
+    // Emit one arbitrary repair packet for 0-based `repair_idx` (packet_id = K + repair_idx,
+    // domain coord = T + repair_idx) bit-exact with `FountainEncoder::emit_repair()`.
+    // Writes exact `FountainEncoder::repair_wire_bytes_for_index(packet_bytes(), source_count(),
+    // repair_idx)` bytes into `out`, optionally stores the written byte count in `*out_bytes`,
+    // and rewinds `scratch` to its entry mark on exit (leaving `out` and `*out_bytes` untouched
+    // on error).
+    [[nodiscard]] Status emit_repair(uint32_t repair_idx,
+                                     uint8_t* out,
+                                     Workspace& scratch,
+                                     size_t* out_bytes = nullptr,
+                                     ParallelForFn parallel_for = {}) const noexcept;
+
+    // Span-checked random-repair emission: matches `FountainEncoder::emit_repair(ByteSpan, ...)`
+    // validation order (`!initialized() || out.data() == nullptr` -> `InvalidArgument`,
+    // `repair_idx >= max_repair_count(K)` -> `CapacityExceeded`, `out.size() < wire_len` ->
+    // `InvalidSize`, `out` vs `out_bytes` overlap/wrap -> `InvalidArgument`/`InvalidSize`).
+    [[nodiscard]] Status emit_repair(uint32_t repair_idx,
+                                     ByteSpan out,
+                                     Workspace& scratch,
+                                     size_t* out_bytes = nullptr,
+                                     ParallelForFn parallel_for = {}) const noexcept {
+        if (!initialized() || out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        const uint32_t k = source_count();
+        if (repair_idx >= FountainEncoder::max_repair_count(k)) {
+            return Status::CapacityExceeded;
+        }
+        const size_t wire_len =
+            FountainEncoder::repair_wire_bytes_for_index(packet_bytes(), k, repair_idx);
+        if (wire_len == 0u || out.size() < wire_len) {
+            return Status::InvalidSize;
+        }
+        const Status dj =
+            detail::fountain_check_out_bytes_disjoint(out.data(), wire_len, out_bytes);
+        if (dj != Status::Ok) {
+            return dj;
+        }
+        return emit_repair(repair_idx, out.data(), scratch, out_bytes, parallel_for);
+    }
+
+    // Emit one arbitrary repair packet directly into 4 caller-supplied quarter-plane buffers,
+    // matching `FountainEncoder::emit_repair_planes(...) const` validation and pairwise-disjoint
+    // plane buffer contracts. Rewinds `scratch` to its entry mark on exit.
+    [[nodiscard]] Status emit_repair_planes(uint32_t repair_idx,
+                                            QuarterPlaneView out_planes,
+                                            Workspace& scratch,
+                                            ParallelForFn parallel_for = {}) const noexcept;
+
+    // ------------------------------------------------------------------------
+    // Diagnostics & Accessors
+    // (Return 0, or RandomRepairIndexMode::Balanced for mode(), when !initialized().)
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] bool initialized() const noexcept { return state_ != nullptr; }
+    [[nodiscard]] uint32_t source_count() const noexcept;
+    [[nodiscard]] uint32_t domain_size() const noexcept;
+    [[nodiscard]] size_t packet_bytes() const noexcept;
+    [[nodiscard]] size_t plane_bytes() const noexcept;
+    [[nodiscard]] RandomRepairIndexMode mode() const noexcept;
+
+private:
+    detail::FountainRandomRepairIndexState* state_ = nullptr;
+};
+
+// ============================================================================
 // Mode 1: FountainDecoder
 //
 // Thread-Safety, Lifetime & Aliasing Contract:
-//   - A single FountainDecoder instance is NOT safe for concurrent calls across threads
-//     (e.g. concurrent add_packet / decode / diagnostic reads); callers must externally
-//     serialize calls on the same instance.
+//   - A single FountainDecoder instance is NOT safe for concurrent mutating calls across threads
+//     (e.g. concurrent reset / add_packet / decode / decode_block, or concurrent reads while a
+//     mutating call is in flight); callers must externally serialize mutating calls on the same
+//     instance.
+//   - Quiescent Concurrent K+1 Syndrome Check: once `add_packet()` has populated staged planes
+//     and no thread is mutating the FountainDecoder (no concurrent `reset()`/`add_packet()`/
+//     `decode()`/`decode_block()`), any number of threads may concurrently call
+//     `verify_extra_packet(...) const` on the same FountainDecoder using thread-private
+//     `Workspace& scratch` (at/above its entry mark), disjoint `out_consistent` pointers, and an
+//     optional concurrency-safe `ParallelForFn`.
+//   - Stateless Concurrent Decode: `static FountainDecoder::decode_block_stateless(...)`
+//     requires no decoder instance and is mutex-free (steady-state lock-free) and safe for
+//     concurrent calls across any number of threads using disjoint `Workspace& ws`, output
+//     buffers, and `out_stats` (plus an optional concurrency-safe `ParallelForFn`, e.g.
+//     `ThreadPool::parallel_for_fn()`).
 //   - Multi-core scaling is provided via ParallelForFn, which MUST partition [begin, end)
 //     into pairwise-disjoint subranges and synchronously join all workers before returning.
 //   - Caller must keep the Workspace passed to reset() alive and un-rewound for the
@@ -1313,6 +1739,29 @@ public:
         return required_workspace_bytes(K, S, FountainConfig{}, clamped);
     }
 
+    // Tight Workspace bytes required by BOTH `decode_block_stateless()` and `decode_block()`
+    // ONLY when all input packet buffers and all output packet buffers are strictly disjoint
+    // (as enforced by the C ABI): omits the staged `pool_plane[4]` copy and `K*S` overlap-
+    // staging buffer, reserving strictly borrowed metadata plus
+    // `max(scratch_bytes, overlap_classify_bytes)`. Calls with overlapping input/output buffers
+    // require full `required_workspace_bytes()`. `max_threads == 0` normalizes to 1; returns 0
+    // on invalid arguments or `size_t` overflow.
+    [[nodiscard]] static size_t required_disjoint_decode_block_workspace_bytes(
+        uint32_t K,
+        size_t S,
+        const FountainConfig& cfg = {},
+        uint32_t max_threads = 0u) noexcept;
+
+    // Temporary scratch Workspace bytes required for verify_extra_packet() (Wave D 7.4a).
+    // `max_threads == 0` normalizes to 1. Returns 0 on invalid arguments (K == 0, K > kMaxK,
+    // S == 0, invalid cfg) or size_t overflow. Zero impact on `required_workspace_bytes()` when
+    // `verify_extra_packet()` is unused.
+    [[nodiscard]] static size_t required_verify_extra_scratch_bytes(
+        uint32_t K,
+        size_t S,
+        const FountainConfig& cfg = {},
+        uint32_t max_threads = 1u) noexcept;
+
     // Reset decoder for a new block of K source packets of S bytes each.
     // All decoder buffers, locator tables, and decode scratch are allocated from `ws`.
     [[nodiscard]] Status reset(uint32_t K,
@@ -1365,6 +1814,70 @@ public:
     [[nodiscard]] Status decode(uint8_t* const* out_src_ptrs,
                                 ParallelForFn parallel_for = {}) noexcept;
 
+    // Opt-in K+1 deterministic barycentric syndrome check (Wave D 7.4a): verifies whether an
+    // additional (K+1)-th packet `(packet_id, data[0..data_bytes))` is algebraically consistent
+    // with the **canonical K physically resident decode packets** in this decoder — i.e., all
+    // `received_source_count()` received source packets plus the lowest
+    // `K - received_source_count()` physically resident repair packets staged in `pool_plane`
+    // (the exact K evaluation nodes interpolated by `decode()`, once `add_packet()` has reached
+    // `can_decode() == true`, before or after `decode()`). Strictly read-only on `*this`; rewinds
+    // `scratch` to its exact entry mark on exit (both `Status::Ok` and any error).
+    //
+    // Contract & Error Precedence:
+    //   - Preflight failures leave `*out_consistent` UNTOUCHED:
+    //       * `Status::InvalidArgument`  : uninitialized (`!initialized()`), borrowed-`decode_block`
+    //                                      state without retained staged planes, `data == nullptr`,
+    //                                      or any buffer aliasing violation (`scratch` at/above its
+    //                                      entry mark, `data[0..data_bytes)`, `out_consistent`, and
+    //                                      the decoder's live persistent `Workspace` must satisfy:
+    //                                      `scratch` disjoint from live decoder `ws`, `data`, and
+    //                                      `out_consistent`; `out_consistent` disjoint from `data`,
+    //                                      `scratch`, and live decoder `ws`).
+    //       * `Status::NeedMorePackets`  : fewer than K distinct packets retained (`!can_decode()`).
+    //       * `Status::CapacityExceeded` : `!FountainEncoder::is_valid_packet_id(K, packet_id)`.
+    //       * `Status::DuplicatePacket`  : `packet_id` matches one of the **canonical K physically
+    //                                      resident packets** (a received source packet OR a
+    //                                      physically resident repair packet). Any surplus repair
+    //                                      whose physical slot was displaced by a later source or
+    //                                      lower-coordinate repair (even if its ID remains in the
+    //                                      logical repair hash table) — or ignored after reaching K
+    //                                      — is NOT one of the K interpolation nodes and MUST be
+    //                                      accepted as a valid distinct (K+1)-th verification point
+    //                                      (arrival-order invariance).
+    //       * `Status::InvalidSize`      : `data_bytes` violates the wire-size contract of
+    //                                      `add_packet()` for `packet_id` (S or align_up(S,4) for
+    //                                      source / Tier-1 repair; align_up(S,4) for Tier-2/3 repair).
+    //       * `Status::WorkspaceTooSmall`: `scratch.remaining()` is insufficient.
+    //   - Algebraic syndrome evaluation (once all preflight checks pass):
+    //       * `Status::Ok`               : barycentric syndrome vanishes across all 4 quarter-planes;
+    //                                      sets `*out_consistent = true` (if non-null).
+    //       * `Status::InvalidArgument`  : non-zero algebraic syndrome (wire corruption detected
+    //                                      in the K resident packets or this extra packet);
+    //                                      sets `*out_consistent = false` (if non-null).
+    // Note: For odd-S source packets and Tier-1 repairs with `data_bytes == align_up(S, 4)`,
+    // trailing slack bytes in [S, align_up(S, 4)) are ignored during unpack (zero-padded,
+    // matching `add_packet()`). For concurrent `verify_extra_packet(...) const` calls on a
+    // quiescent decoder, every call's `scratch` (at/above its entry mark) and `out_consistent`
+    // must also be disjoint from all storage read or written by every other concurrent call.
+    [[nodiscard]] Status verify_extra_packet(uint32_t packet_id,
+                                             const uint8_t* data,
+                                             size_t data_bytes,
+                                             Workspace& scratch,
+                                             bool* out_consistent = nullptr,
+                                             ParallelForFn parallel_for = {}) const noexcept;
+
+    // Span-checked K+1 barycentric syndrome check: forwards `(data.data(), data.size())`
+    // directly to verify_extra_packet(packet_id, const uint8_t*, size_t, ...), preserving
+    // identical preflight validation, `*out_consistent`, and `scratch` rewind semantics.
+    [[nodiscard]] Status verify_extra_packet(uint32_t packet_id,
+                                             ConstByteSpan data,
+                                             Workspace& scratch,
+                                             bool* out_consistent = nullptr,
+                                             ParallelForFn parallel_for = {}) const noexcept {
+        return verify_extra_packet(packet_id, data.data(), data.size(), scratch, out_consistent,
+                                   parallel_for);
+    }
+
     // Convenience one-shot bulk decode: resets decoder on `ws`, borrowing `packet_ptrs` for the
     // call (staging quarter-planes internally only when a fallback regime requires it; staged
     // planes are not retained for subsequent `add_packet()`/`decode()`). If `packet_lens ==
@@ -1388,6 +1901,28 @@ public:
                                       ParallelForFn parallel_for = {},
                                       const FountainConfig& cfg = {}) noexcept;
 
+    // Stateless, mutex-free (steady-state lock-free), thread-safe one-shot borrowed-input block decode.
+    // Matches member `decode_block()` validation, borrowed zero-copy inputs, nullable
+    // `packet_lens`, nullable surviving-source `out_src_ptrs[s]`, aliasing rules, and
+    // `required_workspace_bytes(K, S, cfg, max_threads)` sizing (`ws.remaining()` at entry)
+    // without requiring a `FountainDecoder` instance.
+    // Always rewinds `ws` to its exact entry mark before returning (on both `Status::Ok` and
+    // any error; never resets unrelated allocations strictly below the entry mark).
+    // When `out_stats != nullptr`, populates `*out_stats` ONLY on `Status::Ok` (leaving
+    // `*out_stats` and caller output buffers untouched on error).
+    [[nodiscard]] static Status decode_block_stateless(
+        uint32_t K,
+        size_t S,
+        const uint32_t* packet_ids,
+        const uint8_t* const* packet_ptrs,
+        const size_t* packet_lens,
+        uint32_t packet_count,
+        uint8_t* const* out_src_ptrs,
+        Workspace& ws,
+        ParallelForFn parallel_for = {},
+        const FountainConfig& cfg = {},
+        FountainDecodeStats* out_stats = nullptr) noexcept;
+
     // ------------------------------------------------------------------------
     // Diagnostics & Accessors
     // ------------------------------------------------------------------------
@@ -1410,6 +1945,8 @@ public:
     [[nodiscard]] const FountainConfig& config() const noexcept { return config_; }
 
 private:
+    friend class FountainDecodePlan;
+
     detail::FountainDecoderState* state_ = nullptr;
     uint32_t k_ = 0u;
     uint32_t domain_t_ = 0u;
@@ -1420,6 +1957,201 @@ private:
     FountainConfig config_{};
     FountainDecodeStats stats_{};
     bool planes_populated_ = false;
+};
+
+// ============================================================================
+// Mode 1: FountainDecodePlan (Immutable CCD-Shared Multi-Stripe Decode Plan, Wave D 7.5a)
+//
+// Thread-Safety, Lifetime & Aliasing Contract:
+//   - Separates immutable S-independent scalar erasure geometry (selected K coordinates,
+//     slot mapping, locator trees, interpolation weights, dense/sparse descriptors) into a
+//     caller-owned persistent `Workspace& ws` (zero heap allocations) that can be shared
+//     read-only across cores/CCDs for lockstep multi-chunk stripes sharing the same packet-ID
+//     loss mask.
+//   - Caller must keep `ws` alive and un-rewound for the lifetime of the initialized
+//     `FountainDecodePlan`. The `packet_ids` array passed to `init()` does NOT need to remain
+//     live after `init()` returns.
+//   - `init()` rewinds `init_scratch` to its exact entry mark on exit (both `Status::Ok` and
+//     error). On any error, `init()` rewinds `ws` to its entry mark and leaves `*this`
+//     unchanged. `ws` and `init_scratch` must be disjoint from each other and from
+//     `packet_ids[0..packet_count)`.
+//   - Lock-Free Concurrent Multi-Stripe Decode: after `init()` succeeds, `decode_stripe(...)
+//     const` is strictly read-only on `*this` and mutex-free; any number of threads may decode
+//     independent stripes concurrently on the same shared `const FountainDecodePlan` using
+//     thread-private `Workspace& stripe_scratch` (always rewound to its entry mark on exit),
+//     disjoint output buffers `out_src_ptrs[0..K-1]`, disjoint `out_stats`, and an optional
+//     concurrency-safe `ParallelForFn`.
+//   - Aliasing Contract for `decode_stripe()` (matching `FountainDecoder::decode_block_stateless()`):
+//       * `stripe_scratch` (at/above its entry mark), `out_src_ptrs[0..K-1]` payload buffers,
+//         and `out_stats` (when non-null) must be disjoint from this plan's persistent `ws`,
+//         from each other, from caller control arrays (`packet_ptrs`, `packet_lens`,
+//         `out_src_ptrs`), and from all storage read or written by every other concurrent call.
+//       * `out_src_ptrs[0..K-1]` payload buffers must be pairwise disjoint and disjoint from all
+//         repair input buffers (`packet_ids[i] >= K`).
+//       * Lost-source outputs `out_src_ptrs[l]` must be non-null and disjoint from ALL input
+//         buffers `packet_ptrs[i]`.
+//       * Surviving-source outputs `out_src_ptrs[s]` MAY be null (skip copy) or alias/overlap
+//         surviving-source input buffers `packet_ptrs[i]` (exact in-place no-op or safe staging).
+// ============================================================================
+
+class FountainDecodePlan {
+public:
+    static constexpr uint32_t kMaxK = FountainEncoder::kMaxK;
+    static constexpr uint32_t kMaxRepairableK = FountainEncoder::kMaxRepairableK;
+
+    FountainDecodePlan() noexcept = default;
+    ~FountainDecodePlan() noexcept = default;
+
+    FountainDecodePlan(const FountainDecodePlan&) = delete;
+    FountainDecodePlan& operator=(const FountainDecodePlan&) = delete;
+
+    FountainDecodePlan(FountainDecodePlan&& other) noexcept
+        : state_(std::exchange(other.state_, nullptr)) {}
+
+    FountainDecodePlan& operator=(FountainDecodePlan&& other) noexcept {
+        if (this != &other) {
+            state_ = std::exchange(other.state_, nullptr);
+        }
+        return *this;
+    }
+
+    // Persistent Workspace bytes required for init(K, packet_ids, packet_count, cfg, ws, ...).
+    // Uses the exact sequential scan rule of `init()` and `FountainDecoder::decode_block()`:
+    // returns 0 on invalid arguments (K == 0, K > kMaxK, invalid cfg, packet_ids == nullptr),
+    // any out-of-horizon `packet_ids[i]`, any duplicate source ID or duplicate currently
+    // logically-retained repair ID during the left-to-right scan, fewer than K distinct valid
+    // packet IDs after scanning all `packet_count` entries, or size_t overflow.
+    [[nodiscard]] static size_t required_workspace_bytes(
+        uint32_t K,
+        const uint32_t* packet_ids,
+        uint32_t packet_count,
+        const FountainConfig& cfg = {}) noexcept;
+
+    // Temporary scratch Workspace bytes required during init(K, packet_ids, packet_count, ...).
+    // `max_threads == 0` normalizes to 1. Enforces the exact same validation and sequential scan
+    // rules as `required_workspace_bytes()` and `init()`, returning 0 on any error or overflow.
+    [[nodiscard]] static size_t required_init_scratch_bytes(
+        uint32_t K,
+        const uint32_t* packet_ids,
+        uint32_t packet_count,
+        const FountainConfig& cfg = {},
+        uint32_t max_threads = 1u) noexcept;
+
+    // Conservative geometry-independent upper bound on per-stripe `stripe_scratch` bytes for
+    // decode_stripe(..., S, ...), usable to size worker scratch before init().
+    // `max_threads == 0` normalizes to 1. Returns 0 on invalid arguments or size_t overflow.
+    [[nodiscard]] static size_t required_stripe_scratch_bytes(
+        uint32_t K,
+        size_t S,
+        const FountainConfig& cfg = {},
+        uint32_t max_threads = 1u) noexcept;
+
+    // Tight plan-specific per-stripe `stripe_scratch` bytes for this initialized plan and
+    // packet size S. `max_threads == 0` normalizes to 1. Returns 0 if !initialized(), S == 0,
+    // or on size_t overflow. (Distinctly named from static `required_stripe_scratch_bytes` to
+    // eliminate `(uint32_t, uint32_t)` overload ambiguity.)
+    [[nodiscard]] size_t stripe_scratch_bytes(size_t S,
+                                              uint32_t max_threads = 1u) const noexcept;
+
+    // Precompute immutable scalar decode geometry for `(K, packet_ids[0..packet_count-1], cfg)`
+    // into persistent `ws` using temporary `init_scratch` (always rewound on exit).
+    // Scans `packet_ids[0..packet_count-1]` sequentially in order with the exact admission rules
+    // and precedence of `FountainDecoder::decode_block()`:
+    //   1. `Status::InvalidArgument`  : invalid K/cfg, `packet_ids == nullptr`, or aliased
+    //                                   `ws`/`init_scratch`/`packet_ids`.
+    //   2. During the left-to-right scan:
+    //        - `Status::CapacityExceeded` : out-of-horizon `packet_ids[i]`
+    //                                       (`!FountainEncoder::is_valid_packet_id(K, pid)`).
+    //        - `Status::DuplicatePacket`  : duplicate source ID or duplicate currently
+    //                                       logically-retained repair ID (checked BEFORE
+    //                                       `NeedMorePackets`; surplus repairs with coord >=
+    //                                       max_rep_coord once >= K distinct packets are accepted
+    //                                       are ignored, and lower-coordinate repairs replace
+    //                                       the highest-coordinate repair, matching `decode_block`).
+    //   3. `Status::NeedMorePackets`  : fewer than K distinct valid packets after scanning all
+    //                                   `packet_count` entries.
+    //   4. `Status::WorkspaceTooSmall`: `ws` or `init_scratch` is insufficient.
+    // On any error, `ws` is rewound to its entry mark and `*this` is left unchanged.
+    [[nodiscard]] Status init(uint32_t K,
+                              const uint32_t* packet_ids,
+                              uint32_t packet_count,
+                              const FountainConfig& cfg,
+                              Workspace& ws,
+                              Workspace& init_scratch,
+                              ParallelForFn parallel_for = {}) noexcept;
+
+    // Convenience overload using default FountainConfig{}.
+    [[nodiscard]] Status init(uint32_t K,
+                              const uint32_t* packet_ids,
+                              uint32_t packet_count,
+                              Workspace& ws,
+                              Workspace& init_scratch,
+                              ParallelForFn parallel_for = {}) noexcept {
+        return init(K, packet_ids, packet_count, FountainConfig{}, ws, init_scratch, parallel_for);
+    }
+
+    // Reconstruct one stripe of `K` source packets (`packet_bytes` bytes each) using this
+    // immutable shared plan. `packet_ptrs[0..input_packet_count()-1]` (and `packet_lens` when
+    // non-null; nullptr assumes canonical `FountainEncoder::packet_wire_bytes(packet_bytes, K,
+    // packet_ids[i])`) must align 1:1 with the `packet_ids` array passed to `init()`.
+    // Odd-S slack-byte safety matches `FountainDecoder::add_packet()`: for source packets and
+    // Tier-1 repairs with `packet_lens[i] == align_up(packet_bytes, 4)`, trailing slack bytes
+    // in `[packet_bytes, align_up(packet_bytes, 4))` are ignored during unpack (zero-padded).
+    // Returns:
+    //   - `Status::InvalidArgument`  : `!initialized()`, `K != source_count()`,
+    //                                  `packet_ptrs == nullptr`, `out_src_ptrs == nullptr`,
+    //                                  any `packet_ptrs[i] == nullptr` (`i < input_packet_count()`),
+    //                                  any lost-source `out_src_ptrs[l] == nullptr` (surviving-
+    //                                  source `out_src_ptrs[s]` MAY be null to skip copy), or
+    //                                  any buffer aliasing violation.
+    //   - `Status::InvalidSize`      : `packet_bytes == 0` or any `packet_lens[i]` violates the
+    //                                  wire-size contract for `packet_ids[i]`.
+    //   - `Status::WorkspaceTooSmall`: `stripe_scratch.remaining()` is insufficient.
+    // Always rewinds `stripe_scratch` to its entry mark on exit; populates `*out_stats` (if
+    // non-null) ONLY on `Status::Ok` (leaving `*out_stats` and output buffers untouched on error).
+    [[nodiscard]] Status decode_stripe(uint32_t K,
+                                       size_t packet_bytes,
+                                       const uint8_t* const* packet_ptrs,
+                                       uint8_t* const* out_src_ptrs,
+                                       Workspace& stripe_scratch,
+                                       ParallelForFn parallel_for = {},
+                                       const size_t* packet_lens = nullptr,
+                                       FountainDecodeStats* out_stats = nullptr) const noexcept;
+
+    // Convenience overload omitting redundant `K` (forwards `source_count()`).
+    // Argument 2 is `const uint8_t* const*` (vs `size_t` above), so overload resolution is
+    // unambiguous even for literal `0` or `nullptr`. Returns `Status::InvalidArgument` if
+    // `!initialized()`.
+    [[nodiscard]] Status decode_stripe(size_t packet_bytes,
+                                       const uint8_t* const* packet_ptrs,
+                                       uint8_t* const* out_src_ptrs,
+                                       Workspace& stripe_scratch,
+                                       ParallelForFn parallel_for = {},
+                                       const size_t* packet_lens = nullptr,
+                                       FountainDecodeStats* out_stats = nullptr) const noexcept {
+        if (!initialized()) {
+            return Status::InvalidArgument;
+        }
+        return decode_stripe(source_count(), packet_bytes, packet_ptrs, out_src_ptrs,
+                             stripe_scratch, parallel_for, packet_lens, out_stats);
+    }
+
+    // ------------------------------------------------------------------------
+    // Diagnostics & Accessors
+    // (Return 0, or Tier::Tier8 for active_tier(), when !initialized().)
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] bool initialized() const noexcept { return state_ != nullptr; }
+    [[nodiscard]] uint32_t source_count() const noexcept;
+    [[nodiscard]] uint32_t domain_size() const noexcept;
+    [[nodiscard]] uint32_t input_packet_count() const noexcept;
+    [[nodiscard]] uint32_t lost_source_count() const noexcept;
+    [[nodiscard]] uint32_t dense_block_count() const noexcept;
+    [[nodiscard]] uint32_t sparse_repair_count() const noexcept;
+    [[nodiscard]] Tier active_tier() const noexcept;
+
+private:
+    detail::FountainDecodePlanState* state_ = nullptr;
 };
 
 }  // namespace serval

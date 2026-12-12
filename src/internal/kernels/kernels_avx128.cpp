@@ -320,7 +320,12 @@ CHEETAH_FORCE_INLINE void safe_copy(uint8_t* dst, const uint8_t* src, size_t len
 
 CHEETAH_FORCE_INLINE uint32_t ctz32_local(uint32_t x) noexcept {
     if (x == 0u) return 32u;
-#if defined(_MSC_VER)
+#if !defined(_M_ARM64EC) && (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+    uint32_t r = 0u;
+    __asm__("{bsfl %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x) : "cc");
+    return r;
+#elif defined(_MSC_VER)
     unsigned long idx = 0u;
     _BitScanForward(&idx, x);
     return static_cast<uint32_t>(idx);
@@ -7441,10 +7446,404 @@ void avx128_deriv_novel_plane(uint8_t* p0,
 }
 
 // ============================================================================
-// Pure-POD KernelTable Export
+// 11. Sparse-Regime Row-Wise GF(2^32) Primitives (Track W-2, Pure 128-bit VEX)
 // ============================================================================
 
-const KernelTable kAvx128KernelTable{
+CHEETAH_FORCE_INLINE bool avx128_slab4_valid(const PlaneSlab& s) noexcept {
+    return s.p[0] != nullptr && s.p[1] != nullptr && s.p[2] != nullptr && s.p[3] != nullptr;
+}
+
+CHEETAH_FORCE_INLINE bool avx128_slab4_valid(const ConstPlaneSlab& s) noexcept {
+    return s.p[0] != nullptr && s.p[1] != nullptr && s.p[2] != nullptr && s.p[3] != nullptr;
+}
+
+void avx128_scale_rows_gf32(PlaneSlab dst,
+                            ConstPlaneSlab src,
+                            uint32_t num_rows,
+                            const uint32_t* coeffs,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept {
+    if (num_rows == 0u || byte_begin >= byte_end || coeffs == nullptr || !avx128_slab4_valid(dst) ||
+        !avx128_slab4_valid(src)) {
+        return;
+    }
+    const size_t nbytes = byte_end - byte_begin;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const size_t doff = static_cast<size_t>(r) * dst.row_stride + byte_begin;
+        const size_t soff = static_cast<size_t>(r) * src.row_stride + byte_begin;
+        avx128_scale_gf32_slab(dst, doff, src, soff, coeffs[r], nbytes);
+    }
+}
+
+void avx128_mul_add_rows_gf32(PlaneSlab dst,
+                              ConstPlaneSlab src,
+                              uint32_t num_rows,
+                              const uint32_t* coeffs,
+                              size_t byte_begin,
+                              size_t byte_end) noexcept {
+    if (num_rows == 0u || byte_begin >= byte_end || coeffs == nullptr || !avx128_slab4_valid(dst) ||
+        !avx128_slab4_valid(src)) {
+        return;
+    }
+    const size_t nbytes = byte_end - byte_begin;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const uint32_t c = coeffs[r];
+        if (c == 0u) continue;
+        const size_t doff = static_cast<size_t>(r) * dst.row_stride + byte_begin;
+        const size_t soff = static_cast<size_t>(r) * src.row_stride + byte_begin;
+        avx128_mul_add_gf32_slab(dst, doff, src, soff, c, nbytes);
+    }
+}
+
+// Combined lo^hi 1-table GF(2^8) product (cuts multi-target XOR count vs separate lo/hi accs,
+// <= 12/16 XMMs live -> 0 XMM spills on GCC 13 & Clang 20).
+CHEETAH_FORCE_INLINE __m128i avx128_gf8_mul_1tbl(__m128i x,
+                                                 const NibblePair* tbl_base,
+                                                 uint8_t c,
+                                                 __m128i mask_0f) noexcept {
+    const NibblePair* e = &tbl_base[c];
+    AVX128_PIN_PTR(e);
+    const __m128i lo = load_16b_aligned(e->lo);
+    const __m128i t_lo = _mm_shuffle_epi8(lo, _mm_and_si128(x, mask_0f));
+    AVX128_PIN_PTR(e);
+    const __m128i hi = load_16b_aligned(e->hi);
+    const __m128i t_hi = _mm_shuffle_epi8(hi, _mm_and_si128(_mm_srli_epi16(x, 4), mask_0f));
+    return _mm_xor_si128(t_lo, t_hi);
+}
+
+CHEETAH_FORCE_INLINE void avx128_gf32_mac_xmm(__m128i& a0,
+                                              __m128i& a1,
+                                              __m128i& a2,
+                                              __m128i& a3,
+                                              __m128i x0,
+                                              __m128i x1,
+                                              __m128i x2,
+                                              __m128i x3,
+                                              uint32_t w,
+                                              const LocalTw32* tw,
+                                              const NibblePair* tbl_base,
+                                              __m128i mask_0f) noexcept {
+    if (w == 0u) return;
+    if (w == 1u) {
+        a0 = _mm_xor_si128(a0, x0);
+        a1 = _mm_xor_si128(a1, x1);
+        a2 = _mm_xor_si128(a2, x2);
+        a3 = _mm_xor_si128(a3, x3);
+        return;
+    }
+    if ((w >> 8u) == 0u) {
+        const NibblePair* e = &tbl_base[static_cast<uint8_t>(w)];
+        AVX128_PIN_PTR(e);
+        const __m128i lo_tbl = load_16b_aligned(e->lo);
+        const __m128i hi_tbl = load_16b_aligned(e->hi);
+        a0 = _mm_xor_si128(a0, gf8_mul_vec(x0, lo_tbl, hi_tbl, mask_0f));
+        a1 = _mm_xor_si128(a1, gf8_mul_vec(x1, lo_tbl, hi_tbl, mask_0f));
+        a2 = _mm_xor_si128(a2, gf8_mul_vec(x2, lo_tbl, hi_tbl, mask_0f));
+        a3 = _mm_xor_si128(a3, gf8_mul_vec(x3, lo_tbl, hi_tbl, mask_0f));
+        return;
+    }
+    if ((w >> 16u) == 0u) {
+        const LocalTw16 tw16 = make_local_tw16(static_cast<uint16_t>(w));
+        if (tw16.k0 != 0u) {
+            const NibblePair* e = &tbl_base[tw16.k0];
+            AVX128_PIN_PTR(e);
+            const __m128i lo_tbl = load_16b_aligned(e->lo);
+            const __m128i hi_tbl = load_16b_aligned(e->hi);
+            const __m128i p0a = gf8_mul_vec(x0, lo_tbl, hi_tbl, mask_0f);
+            a0 = _mm_xor_si128(a0, p0a);
+            a1 = _mm_xor_si128(a1, p0a);
+            const __m128i p0b = gf8_mul_vec(x2, lo_tbl, hi_tbl, mask_0f);
+            a2 = _mm_xor_si128(a2, p0b);
+            a3 = _mm_xor_si128(a3, p0b);
+        }
+        if (tw16.k1 != 0u) {
+            const NibblePair* e = &tbl_base[tw16.k1];
+            AVX128_PIN_PTR(e);
+            const __m128i lo_tbl = load_16b_aligned(e->lo);
+            const __m128i hi_tbl = load_16b_aligned(e->hi);
+            a0 = _mm_xor_si128(a0, gf8_mul_vec(x1, lo_tbl, hi_tbl, mask_0f));
+            a2 = _mm_xor_si128(a2, gf8_mul_vec(x3, lo_tbl, hi_tbl, mask_0f));
+        }
+        if (tw16.k2 != 0u) {
+            const NibblePair* e = &tbl_base[tw16.k2];
+            AVX128_PIN_PTR(e);
+            const __m128i lo_tbl = load_16b_aligned(e->lo);
+            const __m128i hi_tbl = load_16b_aligned(e->hi);
+            a1 = _mm_xor_si128(a1, gf8_mul_vec(_mm_xor_si128(x0, x1), lo_tbl, hi_tbl, mask_0f));
+            a3 = _mm_xor_si128(a3, gf8_mul_vec(_mm_xor_si128(x2, x3), lo_tbl, hi_tbl, mask_0f));
+        }
+        return;
+    }
+    const uint8_t* twk = tw->k;
+    AVX128_PIN_PTR(twk);
+    {
+        const __m128i t = avx128_gf8_mul_1tbl(x0, tbl_base, twk[0], mask_0f);
+        a0 = _mm_xor_si128(a0, t);
+        a1 = _mm_xor_si128(a1, t);
+        a2 = _mm_xor_si128(a2, t);
+        a3 = _mm_xor_si128(a3, t);
+        AVX128_PIN_XMM(a0);
+        AVX128_PIN_XMM(a1);
+        AVX128_PIN_XMM(a2);
+        AVX128_PIN_XMM(a3);
+    }
+    AVX128_PIN_PTR(twk);
+    {
+        const __m128i t = avx128_gf8_mul_1tbl(x1, tbl_base, twk[1], mask_0f);
+        a0 = _mm_xor_si128(a0, t);
+        a2 = _mm_xor_si128(a2, t);
+        AVX128_PIN_XMM(a0);
+        AVX128_PIN_XMM(a2);
+    }
+    AVX128_PIN_PTR(twk);
+    {
+        const __m128i t = avx128_gf8_mul_1tbl(_mm_xor_si128(x0, x1), tbl_base, twk[2], mask_0f);
+        a1 = _mm_xor_si128(a1, t);
+        a3 = _mm_xor_si128(a3, t);
+        AVX128_PIN_XMM(a1);
+        AVX128_PIN_XMM(a3);
+    }
+    AVX128_PIN_PTR(twk);
+    {
+        const __m128i t = avx128_gf8_mul_1tbl(x2, tbl_base, twk[3], mask_0f);
+        a0 = _mm_xor_si128(a0, t);
+        a1 = _mm_xor_si128(a1, t);
+        AVX128_PIN_XMM(a0);
+        AVX128_PIN_XMM(a1);
+    }
+    AVX128_PIN_PTR(twk);
+    {
+        const __m128i t = avx128_gf8_mul_1tbl(x3, tbl_base, twk[4], mask_0f);
+        a0 = _mm_xor_si128(a0, t);
+        AVX128_PIN_XMM(a0);
+    }
+    AVX128_PIN_PTR(twk);
+    {
+        const __m128i t = avx128_gf8_mul_1tbl(_mm_xor_si128(x2, x3), tbl_base, twk[5], mask_0f);
+        a1 = _mm_xor_si128(a1, t);
+        AVX128_PIN_XMM(a1);
+    }
+    x0 = _mm_xor_si128(x0, x2);
+    x1 = _mm_xor_si128(x1, x3);
+    AVX128_PIN_PTR(twk);
+    {
+        const __m128i t = avx128_gf8_mul_1tbl(x0, tbl_base, twk[6], mask_0f);
+        a2 = _mm_xor_si128(a2, t);
+        a3 = _mm_xor_si128(a3, t);
+        AVX128_PIN_XMM(a2);
+        AVX128_PIN_XMM(a3);
+    }
+    AVX128_PIN_PTR(twk);
+    {
+        const __m128i t = avx128_gf8_mul_1tbl(x1, tbl_base, twk[7], mask_0f);
+        a2 = _mm_xor_si128(a2, t);
+        AVX128_PIN_XMM(a2);
+    }
+    AVX128_PIN_PTR(twk);
+    {
+        const __m128i t = avx128_gf8_mul_1tbl(_mm_xor_si128(x0, x1), tbl_base, twk[8], mask_0f);
+        a3 = _mm_xor_si128(a3, t);
+        AVX128_PIN_XMM(a3);
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC void avx128_mac4_row_slice_tail(uint8_t* const dp[4],
+                                                       const uint8_t* const p0[4],
+                                                       const uint8_t* const p1[4],
+                                                       const uint8_t* const p2[4],
+                                                       const uint8_t* const p3[4],
+                                                       uint32_t k0,
+                                                       uint32_t k1,
+                                                       uint32_t k2,
+                                                       uint32_t k3,
+                                                       size_t i,
+                                                       size_t nbytes) noexcept {
+    AVX128_NO_VEC_LOOP
+    for (; i < nbytes; ++i) {
+        const uint32_t v0 =
+            (k0 != 0u) ? local_gf32_pack4(p0[0][i], p0[1][i], p0[2][i], p0[3][i]) : 0u;
+        const uint32_t v1 =
+            (k1 != 0u) ? local_gf32_pack4(p1[0][i], p1[1][i], p1[2][i], p1[3][i]) : 0u;
+        const uint32_t v2 =
+            (k2 != 0u) ? local_gf32_pack4(p2[0][i], p2[1][i], p2[2][i], p2[3][i]) : 0u;
+        const uint32_t v3 =
+            (k3 != 0u) ? local_gf32_pack4(p3[0][i], p3[1][i], p3[2][i], p3[3][i]) : 0u;
+        uint32_t acc = 0u;
+        if (k0 != 0u) acc ^= gf32_mul_lut(v0, k0);
+        if (k1 != 0u) acc ^= gf32_mul_lut(v1, k1);
+        if (k2 != 0u) acc ^= gf32_mul_lut(v2, k2);
+        if (k3 != 0u) acc ^= gf32_mul_lut(v3, k3);
+        dp[0][i] = static_cast<uint8_t>(acc & 0xFFu);
+        dp[1][i] = static_cast<uint8_t>((acc >> 8u) & 0xFFu);
+        dp[2][i] = static_cast<uint8_t>((acc >> 16u) & 0xFFu);
+        dp[3][i] = static_cast<uint8_t>(acc >> 24u);
+    }
+}
+
+// Fused single-pass 4-way GF(2^32) row MAC (register-resident XMM accs, 0 XMM spills,
+// reads all 4 inputs before storing each 16 B strip / scalar byte -> exact s0 == dst safe).
+CHEETAH_NOINLINE void avx128_mac4_row_slice_gf32(uint8_t* const dp[4],
+                                                 const uint8_t* const p0[4],
+                                                 const uint8_t* const p1[4],
+                                                 const uint8_t* const p2[4],
+                                                 const uint8_t* const p3[4],
+                                                 uint32_t k0,
+                                                 uint32_t k1,
+                                                 uint32_t k2,
+                                                 uint32_t k3,
+                                                 size_t nbytes) noexcept {
+    if ((k0 | k1 | k2 | k3) == 0u) {
+        for (uint32_t q = 0u; q < 4u; ++q) avx128_zero_buf(dp[q], nbytes);
+        return;
+    }
+    size_t i = 0u;
+    if (nbytes >= 16u) {
+        const LocalTw32 tw0 = ((k0 >> 16u) != 0u) ? make_local_tw32(k0) : LocalTw32{};
+        const LocalTw32 tw1 = ((k1 >> 16u) != 0u) ? make_local_tw32(k1) : LocalTw32{};
+        const LocalTw32 tw2 = ((k2 >> 16u) != 0u) ? make_local_tw32(k2) : LocalTw32{};
+        const LocalTw32 tw3 = ((k3 >> 16u) != 0u) ? make_local_tw32(k3) : LocalTw32{};
+        const NibblePair* tbl_base = kNibbleTbl.entry;
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        for (; nbytes - i >= 16u; i += 16u) {
+            __m128i a0 = _mm_setzero_si128();
+            __m128i a1 = _mm_setzero_si128();
+            __m128i a2 = _mm_setzero_si128();
+            __m128i a3 = _mm_setzero_si128();
+            if (k0 != 0u) {
+                avx128_gf32_mac_xmm(a0, a1, a2, a3,
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0[0] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0[1] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0[2] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0[3] + i)),
+                                    k0, &tw0, tbl_base, mask_0f);
+            }
+            if (k1 != 0u) {
+                avx128_gf32_mac_xmm(a0, a1, a2, a3,
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1[0] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1[1] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1[2] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1[3] + i)),
+                                    k1, &tw1, tbl_base, mask_0f);
+            }
+            if (k2 != 0u) {
+                avx128_gf32_mac_xmm(a0, a1, a2, a3,
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2[0] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2[1] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2[2] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2[3] + i)),
+                                    k2, &tw2, tbl_base, mask_0f);
+            }
+            if (k3 != 0u) {
+                avx128_gf32_mac_xmm(a0, a1, a2, a3,
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3[0] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3[1] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3[2] + i)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3[3] + i)),
+                                    k3, &tw3, tbl_base, mask_0f);
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp[0] + i), a0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp[1] + i), a1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp[2] + i), a2);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp[3] + i), a3);
+        }
+    }
+    if (i < nbytes) {
+        avx128_mac4_row_slice_tail(dp, p0, p1, p2, p3, k0, k1, k2, k3, i, nbytes);
+    }
+}
+
+void avx128_mac4_rows_gf32(PlaneSlab dst,
+                           ConstPlaneSlab s0,
+                           ConstPlaneSlab s1,
+                           ConstPlaneSlab s2,
+                           ConstPlaneSlab s3,
+                           uint32_t num_rows,
+                           const uint32_t* c0,
+                           const uint32_t* c1,
+                           const uint32_t* c2,
+                           const uint32_t* c3,
+                           size_t byte_begin,
+                           size_t byte_end) noexcept {
+    if (num_rows == 0u || byte_begin >= byte_end || !avx128_slab4_valid(dst) ||
+        !avx128_slab4_valid(s0) || !avx128_slab4_valid(s1) || !avx128_slab4_valid(s2) ||
+        !avx128_slab4_valid(s3) || c0 == nullptr || c1 == nullptr || c2 == nullptr ||
+        c3 == nullptr) {
+        return;
+    }
+    const size_t nbytes = byte_end - byte_begin;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const size_t od = static_cast<size_t>(r) * dst.row_stride + byte_begin;
+        const size_t o0 = static_cast<size_t>(r) * s0.row_stride + byte_begin;
+        const size_t o1 = static_cast<size_t>(r) * s1.row_stride + byte_begin;
+        const size_t o2 = static_cast<size_t>(r) * s2.row_stride + byte_begin;
+        const size_t o3 = static_cast<size_t>(r) * s3.row_stride + byte_begin;
+        uint8_t* const dp[4] = {dst.p[0] + od, dst.p[1] + od, dst.p[2] + od, dst.p[3] + od};
+        const uint8_t* const p0[4] = {s0.p[0] + o0, s0.p[1] + o0, s0.p[2] + o0, s0.p[3] + o0};
+        const uint8_t* const p1[4] = {s1.p[0] + o1, s1.p[1] + o1, s1.p[2] + o1, s1.p[3] + o1};
+        const uint8_t* const p2[4] = {s2.p[0] + o2, s2.p[1] + o2, s2.p[2] + o2, s2.p[3] + o2};
+        const uint8_t* const p3[4] = {s3.p[0] + o3, s3.p[1] + o3, s3.p[2] + o3, s3.p[3] + o3};
+        avx128_mac4_row_slice_gf32(dp, p0, p1, p2, p3, c0[r], c1[r], c2[r], c3[r], nbytes);
+    }
+}
+
+void avx128_mac4_dual_rows_gf32(PlaneSlab dst,
+                                ConstPlaneSlab s0,
+                                ConstPlaneSlab s1,
+                                ConstPlaneSlab s2,
+                                ConstPlaneSlab s3,
+                                uint32_t num_rows,
+                                const uint32_t* cL0,
+                                const uint32_t* cL1,
+                                const uint32_t* cL2,
+                                const uint32_t* cL3,
+                                const uint32_t* cR0,
+                                const uint32_t* cR1,
+                                const uint32_t* cR2,
+                                const uint32_t* cR3,
+                                size_t w,
+                                size_t r_off) noexcept {
+    if (num_rows == 0u || w == 0u || w > r_off || r_off > (~size_t{0u} - w) ||
+        !avx128_slab4_valid(dst) || !avx128_slab4_valid(s0) || !avx128_slab4_valid(s1) ||
+        !avx128_slab4_valid(s2) || !avx128_slab4_valid(s3) || cL0 == nullptr || cL1 == nullptr ||
+        cL2 == nullptr || cL3 == nullptr || cR0 == nullptr || cR1 == nullptr || cR2 == nullptr ||
+        cR3 == nullptr) {
+        return;
+    }
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const size_t od = static_cast<size_t>(r) * dst.row_stride;
+        const size_t o0 = static_cast<size_t>(r) * s0.row_stride;
+        const size_t o1 = static_cast<size_t>(r) * s1.row_stride;
+        const size_t o2 = static_cast<size_t>(r) * s2.row_stride;
+        const size_t o3 = static_cast<size_t>(r) * s3.row_stride;
+        {
+            uint8_t* const dp[4] = {dst.p[0] + od, dst.p[1] + od, dst.p[2] + od, dst.p[3] + od};
+            const uint8_t* const p0[4] = {s0.p[0] + o0, s0.p[1] + o0, s0.p[2] + o0, s0.p[3] + o0};
+            const uint8_t* const p1[4] = {s1.p[0] + o1, s1.p[1] + o1, s1.p[2] + o1, s1.p[3] + o1};
+            const uint8_t* const p2[4] = {s2.p[0] + o2, s2.p[1] + o2, s2.p[2] + o2, s2.p[3] + o2};
+            const uint8_t* const p3[4] = {s3.p[0] + o3, s3.p[1] + o3, s3.p[2] + o3, s3.p[3] + o3};
+            avx128_mac4_row_slice_gf32(dp, p0, p1, p2, p3, cL0[r], cL1[r], cL2[r], cL3[r], w);
+        }
+        {
+            uint8_t* const dp[4] = {dst.p[0] + od + r_off, dst.p[1] + od + r_off,
+                                    dst.p[2] + od + r_off, dst.p[3] + od + r_off};
+            const uint8_t* const p0[4] = {s0.p[0] + o0 + r_off, s0.p[1] + o0 + r_off,
+                                          s0.p[2] + o0 + r_off, s0.p[3] + o0 + r_off};
+            const uint8_t* const p1[4] = {s1.p[0] + o1 + r_off, s1.p[1] + o1 + r_off,
+                                          s1.p[2] + o1 + r_off, s1.p[3] + o1 + r_off};
+            const uint8_t* const p2[4] = {s2.p[0] + o2 + r_off, s2.p[1] + o2 + r_off,
+                                          s2.p[2] + o2 + r_off, s2.p[3] + o2 + r_off};
+            const uint8_t* const p3[4] = {s3.p[0] + o3 + r_off, s3.p[1] + o3 + r_off,
+                                          s3.p[2] + o3 + r_off, s3.p[3] + o3 + r_off};
+            avx128_mac4_row_slice_gf32(dp, p0, p1, p2, p3, cR0[r], cR1[r], cR2[r], cR3[r], w);
+        }
+    }
+}
+
+// ============================================================================
+// Pure-POD KernelTable Export (All 51 Slots Explicitly Initialized)
+// ============================================================================
+
+constexpr KernelTable kAvx128KernelTable{
     IsaLevel::Avx128,
     "AVX128",
     &avx128_xor_buf,
@@ -7483,7 +7882,30 @@ const KernelTable kAvx128KernelTable{
     &avx128_ifft_online_step_gf16,
     &avx128_ifft_online_step_gf32,
     &avx128_deriv_novel_plane,
+    &detail::scalar_batch_inv_gf16,
+    &detail::scalar_batch_inv_gf32,
+    &detail::scalar_lch_fft_1d_gf16,
+    &detail::scalar_lch_ifft_1d_gf16,
+    &detail::scalar_eval_point_gf8,
+    &detail::scalar_eval_point_gf16,
+    &detail::scalar_eval_point_gf32,
+    &detail::scalar_eval_subcoset_small_gf8,
+    &detail::scalar_eval_subcoset_small_gf16,
+    &detail::scalar_eval_subcoset_small_gf32,
+    &detail::scalar_mul_vec_gf32,
+    &avx128_scale_rows_gf32,
+    &avx128_mul_add_rows_gf32,
+    &avx128_mac4_rows_gf32,
+    &avx128_mac4_dual_rows_gf32,
 };
+
+static_assert(detail::kernel_table_slots_complete(kAvx128KernelTable),
+              "kAvx128KernelTable must explicitly initialize all 51 KernelTable slots");
+static_assert(kAvx128KernelTable.scale_rows_gf32 != &detail::scalar_scale_rows_gf32 &&
+                  kAvx128KernelTable.mul_add_rows_gf32 != &detail::scalar_mul_add_rows_gf32 &&
+                  kAvx128KernelTable.mac4_rows_gf32 != &detail::scalar_mac4_rows_gf32 &&
+                  kAvx128KernelTable.mac4_dual_rows_gf32 != &detail::scalar_mac4_dual_rows_gf32,
+              "kAvx128KernelTable must bind native 128-bit SIMD Section 11 row kernels");
 
 }  // namespace
 

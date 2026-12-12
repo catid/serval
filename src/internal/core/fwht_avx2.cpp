@@ -31,6 +31,14 @@ inline bool is_pow2_leaf(size_t v) noexcept {
     return v != 0u && (v & (v - 1u)) == 0u;
 }
 
+inline bool is_right_shifted_overlap_u32(const uint32_t* dst,
+                                         const uint32_t* rhs,
+                                         size_t n) noexcept {
+    const uintptr_t d_addr = reinterpret_cast<uintptr_t>(dst);
+    const uintptr_t r_addr = reinterpret_cast<uintptr_t>(rhs);
+    return (r_addr < d_addr) && (((d_addr - r_addr) >> 2u) < n);
+}
+
 inline uint32_t canon_mod255_leaf(uint32_t v) noexcept {
     v = (v & 0xFFFFu) + (v >> 16u);
     v = (v & 0xFFu) + (v >> 8u);
@@ -261,7 +269,7 @@ CHEETAH_NOINLINE void fwht_mod65535_avx2(uint32_t* data, size_t n) noexcept {
     }
 }
 
-// Alias-safe (dst == rhs allowed): no restrict qualifiers.
+// Alias-safe (dst == rhs and arbitrary left/right shifted overlap supported): no restrict qualifiers.
 CHEETAH_NOINLINE void mul_mod255_array_avx2(uint32_t* dst,
                                             const uint32_t* rhs,
                                             size_t n) noexcept {
@@ -271,8 +279,30 @@ CHEETAH_NOINLINE void mul_mod255_array_avx2(uint32_t* dst,
     const __m256i mask_ff = _mm256_set1_epi32(0xFF);
     const __m256i mask_ffff = _mm256_set1_epi32(0xFFFF);
     const __m256i one = _mm256_set1_epi32(1);
+    if (is_right_shifted_overlap_u32(dst, rhs, n)) {
+        size_t rem = n;
+        while (rem >= 8u) {
+            rem -= 8u;
+            const __m256i a = canon_mod255_vec(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + rem)),
+                mask_ff, mask_ffff, one);
+            const __m256i b = canon_mod255_vec(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rhs + rem)),
+                mask_ff, mask_ffff, one);
+            const __m256i p = _mm256_mullo_epi32(a, b);
+            const __m256i t = _mm256_add_epi32(_mm256_and_si256(p, mask_ff), _mm256_srli_epi32(p, 8));
+            const __m256i c = _mm256_srli_epi32(_mm256_add_epi32(t, one), 8);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + rem),
+                                _mm256_and_si256(_mm256_add_epi32(t, c), mask_ff));
+        }
+        while (rem > 0u) {
+            --rem;
+            dst[rem] = mul_mod255_leaf(canon_mod255_leaf(dst[rem]), canon_mod255_leaf(rhs[rem]));
+        }
+        return;
+    }
     size_t i = 0u;
-    for (; i + 8u <= n; i += 8u) {
+    for (; n - i >= 8u; i += 8u) {
         const __m256i a = canon_mod255_vec(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)),
             mask_ff, mask_ffff, one);
@@ -290,7 +320,7 @@ CHEETAH_NOINLINE void mul_mod255_array_avx2(uint32_t* dst,
     }
 }
 
-// Alias-safe (dst == rhs allowed): no restrict qualifiers.
+// Alias-safe (dst == rhs and arbitrary left/right shifted overlap supported): no restrict qualifiers.
 CHEETAH_NOINLINE void mul_mod65535_array_avx2(uint32_t* dst,
                                               const uint32_t* rhs,
                                               size_t n) noexcept {
@@ -299,8 +329,30 @@ CHEETAH_NOINLINE void mul_mod65535_array_avx2(uint32_t* dst,
     }
     const __m256i mask_ffff = _mm256_set1_epi32(0xFFFF);
     const __m256i one = _mm256_set1_epi32(1);
+    if (is_right_shifted_overlap_u32(dst, rhs, n)) {
+        size_t rem = n;
+        while (rem >= 8u) {
+            rem -= 8u;
+            const __m256i a = canon_mod65535_vec(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + rem)),
+                mask_ffff, one);
+            const __m256i b = canon_mod65535_vec(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rhs + rem)),
+                mask_ffff, one);
+            const __m256i p = _mm256_mullo_epi32(a, b);
+            const __m256i t = _mm256_add_epi32(_mm256_and_si256(p, mask_ffff), _mm256_srli_epi32(p, 16));
+            const __m256i c = _mm256_srli_epi32(_mm256_add_epi32(t, one), 16);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + rem),
+                                _mm256_and_si256(_mm256_add_epi32(t, c), mask_ffff));
+        }
+        while (rem > 0u) {
+            --rem;
+            dst[rem] = mul_mod65535_leaf(canon_mod65535_leaf(dst[rem]), canon_mod65535_leaf(rhs[rem]));
+        }
+        return;
+    }
     size_t i = 0u;
-    for (; i + 8u <= n; i += 8u) {
+    for (; n - i >= 8u; i += 8u) {
         const __m256i a = canon_mod65535_vec(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)),
             mask_ffff, one);

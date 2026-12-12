@@ -46,6 +46,23 @@ public:
         if (writer_) {
             writer_->write_row(row.to_csv());
         }
+        if (row.status == "ok") {
+            if (row.verified == 1) {
+                ++ok_verified_count_;
+            } else {
+                had_error_ = true;
+            }
+        } else if (row.status == "unsupported_KR" || row.status == "unsupported_S" ||
+                   row.status == "unsupported_isa" || row.status == "not_installed" ||
+                   row.status == "skipped_slow") {
+            if (row.verified != 0) {
+                had_error_ = true;
+            } else {
+                ++skipped_count_;
+            }
+        } else {
+            had_error_ = true;
+        }
         std::printf(
             "[isa-l]   %-17s isa=%-13s mode=%-12s T=%2d K=%6u R=%6u S=%5u status=%-14s "
             "setup=%8.2fus enc=%9.2fus (%7.3f GB/s) dec=%9.2fus (%7.3f GB/s) verified=%d%s%s\n",
@@ -68,8 +85,15 @@ public:
         std::fflush(stdout);
     }
 
+    bool had_error() const { return had_error_; }
+    int ok_verified_count() const { return ok_verified_count_; }
+    int skipped_count() const { return skipped_count_; }
+
 private:
     std::unique_ptr<CsvWriter> writer_;
+    bool had_error_ = false;
+    int ok_verified_count_ = 0;
+    int skipped_count_ = 0;
 };
 
 bool parse_args(int argc, char** argv, CliArgs& args) {
@@ -125,7 +149,17 @@ FixedRateRow run_isal_single_core(
         return row;
     }
 
-    pin_current_thread_to_cpu(0);
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+#ifdef __linux__
+    if (!pin_current_thread_to_cpu_checked(phys_cpus[0])) {
+        row.status = "error";
+        row.verified = 0;
+        row.notes = "pin_failed";
+        return row;
+    }
+#else
+    (void)pin_current_thread_to_cpu_checked(phys_cpus[0]);
+#endif
 
     const uint32_t M = K + R;
     const uint32_t E = trace.erased_originals;
@@ -220,13 +254,16 @@ FixedRateRow run_isal_single_core(
                    enc_tables.data(), orig_ptrs.data(), rec_ptrs.data());
     ec_encode_data(static_cast<int>(S), static_cast<int>(K), static_cast<int>(E),
                    dec_tables.data(), dec_in_ptrs.data(), dec_out_ptrs.data());
-    for (uint32_t e = 0; e < E; ++e) {
-        uint32_t idx = trace.erased_indices[e];
-        char label[256];
-        std::snprintf(label, sizeof(label), "isa-l/K=%u/R=%u/S=%u/preflight/shard=%u",
-                      K, R, S, idx);
-        verify_memcmp_or_abort(orig_ptrs[idx], dec_out_ptrs[e], S, label);
-    }
+    auto verify_all_erased = [&](const char* phase) {
+        for (uint32_t e = 0; e < E; ++e) {
+            uint32_t idx = trace.erased_indices[e];
+            char label[256];
+            std::snprintf(label, sizeof(label), "isa-l/K=%u/R=%u/S=%u/%s/shard=%u",
+                          K, R, S, phase, idx);
+            verify_memcmp_or_abort(orig_ptrs[idx], dec_out_ptrs[e], S, label);
+        }
+    };
+    verify_all_erased("preflight");
 
     BenchBudget budget = verify_only
         ? BenchBudget{1, 1, 1, 0.0, 0.0}
@@ -238,19 +275,19 @@ FixedRateRow run_isal_single_core(
         do_not_optimize_ptr(rec_slab.data());
     }, budget);
 
-    LatencyStats dec_stats = run_timed_loop([&]() {
-        ec_encode_data(static_cast<int>(S), static_cast<int>(K), static_cast<int>(E),
-                       dec_tables.data(), dec_in_ptrs.data(), dec_out_ptrs.data());
-        do_not_optimize_ptr(recovered_slab.data());
-    }, budget);
-
-    for (uint32_t e = 0; e < E; ++e) {
-        uint32_t idx = trace.erased_indices[e];
-        char label[256];
-        std::snprintf(label, sizeof(label), "isa-l/K=%u/R=%u/S=%u/post_timed/shard=%u",
-                      K, R, S, idx);
-        verify_memcmp_or_abort(orig_ptrs[idx], dec_out_ptrs[e], S, label);
-    }
+    LatencyStats dec_stats = run_timed_verified_loop(
+        [&]() {
+            std::memset(recovered_slab.data(), 0xA5, recovered_slab.size());
+        },
+        [&]() {
+            ec_encode_data(static_cast<int>(S), static_cast<int>(K), static_cast<int>(E),
+                           dec_tables.data(), dec_in_ptrs.data(), dec_out_ptrs.data());
+            do_not_optimize_ptr(recovered_slab.data());
+        },
+        [&]() {
+            verify_all_erased("timed");
+        },
+        budget);
 
     const uint64_t payload_bytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(S);
     row.status = "ok";
@@ -314,8 +351,15 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::printf("=== bench_isal %s (100%% memcmp verified for supported K+R<=255) ===\n",
-                args.verify_only ? "--verify-only PASSED" : "COMPLETE");
+    if (sink.had_error() || sink.ok_verified_count() == 0) {
+        std::fprintf(stderr,
+            "=== bench_isal FAILED (had_error=%d, verified_ok=%d) ===\n",
+            sink.had_error() ? 1 : 0, sink.ok_verified_count());
+        return 1;
+    }
+    std::printf("=== bench_isal %s (100%% memcmp verified for supported K+R<=255, %d ok configs) ===\n",
+                args.verify_only ? "--verify-only PASSED" : "COMPLETE",
+                sink.ok_verified_count());
     return 0;
 #endif
 }

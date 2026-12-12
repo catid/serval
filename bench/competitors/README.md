@@ -19,9 +19,9 @@ Isolated, fair-benchmarking harness comparing `serval` (`cheetah-rateless`) agai
 ## Fair-Benchmarking Methodology
 - Every competitor is built in `Release` with full native SIMD flags (`-O3 -DNDEBUG -march=native` / `RUSTFLAGS="-C opt-level=3 -C target-cpu=native"`).
 - Lookup tables and reusable plans/workspaces are pre-initialized outside timed loops; one-shot setup latency is reported separately from amortized steady-state throughput.
-- All buffers are 64-byte aligned and pre-faulted; threads are pinned via `sched_setaffinity` to physical cores (`0` for 1-core; `0..T-1` for 8/32/64-core scaling).
+- All buffers are 64-byte aligned and pre-faulted; threads are pinned via `sched_setaffinity` to discovered physical cores (`phys_cpus[0]` for 1-core; `phys_cpus[0..T-1]` for 8/32/64-core scaling).
 - Deterministic SplitMix64/Xoshiro256** payload and loss traces live in [`common_traces.hpp`](common_traces.hpp) (`common/common_traces.hpp`) so `serval` executes on the **exact same bytes and drop patterns**.
-- Every single timed run and Monte Carlo trial enforces a bit-exact `memcmp` verification gate (`verify_memcmp_or_abort`).
+- Bit-exact `memcmp` verification (`verify_memcmp_or_abort`) is enforced strictly outside timing across every timed Mode 1 / Fixed-Rate decode sample (on pre-poisoned output buffers), every timed `copy_staged` Mode 2 run, and 100% of Monte Carlo trials (optional `ptr_only` Mode 2 runs verify calibration/warmup passes, and diode sender runs verify sampled first/mid/last batches per timed epoch).
 
 ## Quick Reproduction
 ```bash

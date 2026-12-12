@@ -17,14 +17,89 @@
 
 #include <array>
 #include <bit>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <type_traits>
 
 #include "cheetah_rateless/types.hpp"
 
 namespace serval {
+
+// ============================================================================
+// 0. Baseline-ISA Trailing-Zero Helpers (Zero `tzcnt` / `rep bsf` Emissions)
+//    Emits plain `bsf` on GCC/Clang x86/x86-64 at every optimization level,
+//    preserving `constexpr` evaluation, identical ODR token sequences across
+//    `-mbmi`/`-mno-bmi` and `NDEBUG`, and total `0 -> 32/64` semantics.
+// ============================================================================
+
+[[nodiscard]] constexpr uint32_t baseline_ctz32(uint32_t x) noexcept {
+    if (x == 0u) {
+        return 32u;
+    }
+#if !defined(_M_ARM64EC) && (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+    if (!std::is_constant_evaluated()) {
+        uint32_t r = 0u;
+        __asm__("{bsfl %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x) : "cc");
+        return r;
+    }
+#elif defined(_M_ARM64EC) || \
+    (!defined(__x86_64__) && !defined(__i386__) && !defined(_M_X64) && !defined(_M_IX86))
+    if (!std::is_constant_evaluated()) {
+        return static_cast<uint32_t>(std::countr_zero(x));
+    }
+#endif
+    uint32_t r = 0u;
+    if ((x & 0x0000FFFFu) == 0u) { x >>= 16u; r += 16u; }
+    if ((x & 0x000000FFu) == 0u) { x >>= 8u;  r += 8u;  }
+    if ((x & 0x0000000Fu) == 0u) { x >>= 4u;  r += 4u;  }
+    if ((x & 0x00000003u) == 0u) { x >>= 2u;  r += 2u;  }
+    if ((x & 0x00000001u) == 0u) { r += 1u; }
+    return r;
+}
+
+[[nodiscard]] constexpr uint32_t baseline_ctz64(uint64_t x) noexcept {
+    if (x == 0u) {
+        return 64u;
+    }
+#if !defined(_M_ARM64EC) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (!std::is_constant_evaluated()) {
+        uint64_t r = 0u;
+        __asm__("{bsfq %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x) : "cc");
+        return static_cast<uint32_t>(r);
+    }
+#elif !defined(_M_ARM64EC) && defined(__i386__) && (defined(__GNUC__) || defined(__clang__))
+    if (!std::is_constant_evaluated()) {
+        const uint32_t lo = static_cast<uint32_t>(x);
+        if (lo != 0u) {
+            return baseline_ctz32(lo);
+        }
+        return 32u + baseline_ctz32(static_cast<uint32_t>(x >> 32u));
+    }
+#elif defined(_M_ARM64EC) || \
+    (!defined(__x86_64__) && !defined(__i386__) && !defined(_M_X64) && !defined(_M_IX86))
+    if (!std::is_constant_evaluated()) {
+        return static_cast<uint32_t>(std::countr_zero(x));
+    }
+#endif
+    uint32_t r = 0u;
+    if ((x & uint64_t{0x00000000FFFFFFFFu}) == 0u) { x >>= 32u; r += 32u; }
+    if ((x & uint64_t{0x000000000000FFFFu}) == 0u) { x >>= 16u; r += 16u; }
+    if ((x & uint64_t{0x00000000000000FFu}) == 0u) { x >>= 8u;  r += 8u;  }
+    if ((x & uint64_t{0x000000000000000Fu}) == 0u) { x >>= 4u;  r += 4u;  }
+    if ((x & uint64_t{0x0000000000000003u}) == 0u) { x >>= 2u;  r += 2u;  }
+    if ((x & uint64_t{0x0000000000000001u}) == 0u) { r += 1u; }
+    return r;
+}
+
+[[nodiscard]] constexpr uint32_t baseline_ctz_size(size_t x) noexcept {
+    if constexpr (sizeof(size_t) <= sizeof(uint32_t)) {
+        return baseline_ctz32(static_cast<uint32_t>(x));
+    } else {
+        return baseline_ctz64(static_cast<uint64_t>(x));
+    }
+}
 
 // ============================================================================
 // 1. Base Field GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x + 1) (0x11B)
@@ -1093,7 +1168,7 @@ static_assert(verify_tower_cantor32_constexpr(),
     uint32_t acc = 0u;
     uint32_t bits = idx >> j;
     while (bits != 0u) {
-        const uint32_t k = static_cast<uint32_t>(std::countr_zero(bits));
+        const uint32_t k = baseline_ctz32(bits);
         acc ^= kTowerLchTables.s_basis[j][j + k];
         bits &= bits - 1u;
     }
@@ -1109,7 +1184,7 @@ static_assert(verify_tower_cantor32_constexpr(),
     uint32_t acc = 0u;
     uint32_t bits = blk_idx >> (st + 1u);
     while (bits != 0u) {
-        const uint32_t k = static_cast<uint32_t>(std::countr_zero(bits));
+        const uint32_t k = baseline_ctz32(bits);
         const uint32_t col = st + 1u + k;
         if (col < kMaxTowerDim) {
             acc ^= kTowerLchTables.s_basis[st][col];
@@ -1151,7 +1226,7 @@ static_assert(verify_tower_cantor32_constexpr(),
 }
 
 // O(1) incremental twiddle delta when advancing butterfly group g -> g + 1:
-//   tw ^= lch_twiddle_diff(st, std::countr_zero(g + 1)).
+//   tw ^= lch_twiddle_diff(st, baseline_ctz32(g + 1)).
 [[nodiscard]] constexpr uint32_t lch_twiddle_diff(uint32_t st, uint32_t ctz_g) noexcept {
     if (st >= kMaxTowerDim || ctz_g >= kMaxTowerDim) {
         return 0u;
@@ -1284,6 +1359,7 @@ inline void batch_inv_inplace_gf16(uint16_t* data, uint16_t* scratch, size_t n) 
     }
 }
 
+// `scratch` must hold >= `n` uint32_t elements and be disjoint from `data` when `n > 1`.
 inline void batch_inv_inplace_gf32(uint32_t* data, uint32_t* scratch, size_t n) noexcept {
     if (n == 0u || !data) {
         return;
@@ -1330,19 +1406,16 @@ inline void batch_inv_inplace_gf32(uint32_t* data, uint32_t* scratch, size_t n) 
 
 // Precondition for add_mod255 / sub_mod255 / mul_mod255: inputs a, b must be canonical (< 255).
 [[nodiscard]] constexpr uint32_t add_mod255(uint32_t a, uint32_t b) noexcept {
-    assert(a < kMod255 && b < kMod255);
     const uint32_t s = a + b;
     return (s + ((s + 1u) >> 8u)) & 0xFFu;
 }
 
 [[nodiscard]] constexpr uint32_t sub_mod255(uint32_t a, uint32_t b) noexcept {
-    assert(a < kMod255 && b < kMod255);
     const uint32_t d = a - b;
     return (d - (d >> 31u)) & 0xFFu;
 }
 
 [[nodiscard]] constexpr uint32_t mul_mod255(uint32_t a, uint32_t b) noexcept {
-    assert(a < kMod255 && b < kMod255);
     const uint32_t p = a * b;
     const uint32_t t = (p & 0xFFu) + (p >> 8u);
     return (t + ((t + 1u) >> 8u)) & 0xFFu;
@@ -1353,7 +1426,7 @@ inline void batch_inv_inplace_gf32(uint32_t* data, uint32_t* scratch, size_t n) 
     if (n <= 1u) {
         return 1u;
     }
-    const uint32_t k = static_cast<uint32_t>(std::countr_zero(n));
+    const uint32_t k = baseline_ctz_size(n);
     const uint32_t r = (8u - (k & 7u)) & 7u;
     return uint32_t{1u} << r;
 }
@@ -1366,19 +1439,16 @@ inline void batch_inv_inplace_gf32(uint32_t* data, uint32_t* scratch, size_t n) 
 
 // Precondition for add_mod65535 / sub_mod65535 / mul_mod65535: inputs a, b must be canonical (< 65535).
 [[nodiscard]] constexpr uint32_t add_mod65535(uint32_t a, uint32_t b) noexcept {
-    assert(a < kMod65535 && b < kMod65535);
     const uint32_t s = a + b;
     return (s + ((s + 1u) >> 16u)) & 0xFFFFu;
 }
 
 [[nodiscard]] constexpr uint32_t sub_mod65535(uint32_t a, uint32_t b) noexcept {
-    assert(a < kMod65535 && b < kMod65535);
     const uint32_t d = a - b;
     return (d - (d >> 31u)) & 0xFFFFu;
 }
 
 [[nodiscard]] constexpr uint32_t mul_mod65535(uint32_t a, uint32_t b) noexcept {
-    assert(a < kMod65535 && b < kMod65535);
     const uint32_t p = a * b;
     const uint32_t t = (p & 0xFFFFu) + (p >> 16u);
     return (t + ((t + 1u) >> 16u)) & 0xFFFFu;
@@ -1389,15 +1459,18 @@ inline void batch_inv_inplace_gf32(uint32_t* data, uint32_t* scratch, size_t n) 
     if (n <= 1u) {
         return 1u;
     }
-    const uint32_t k = static_cast<uint32_t>(std::countr_zero(n));
+    const uint32_t k = baseline_ctz_size(n);
     const uint32_t r = (16u - (k & 15u)) & 15u;
     return uint32_t{1u} << r;
 }
 
-// Runtime-dispatched (respects active_isa()) in-place FWHT & pointwise modular product.
-// `n` must be a power of two (no-op for n == 0; canonicalizes data[0] for n == 1).
+// Runtime-dispatched (respects active_isa()) in-place FWHT:
+// `n` must be a power of two (no-op for n == 0 or non-power-of-two; canonicalizes data[0] for n == 1).
 void fwht_mod255(uint32_t* data, size_t n) noexcept;
 void fwht_mod65535(uint32_t* data, size_t n) noexcept;
+
+// Runtime-dispatched pointwise modular product `dst[i] = canon(dst[i] * rhs[i])` for arbitrary `n`.
+// Supports disjoint ranges, exact alias (`dst == rhs`), and arbitrary partial overlap.
 void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 void mul_mod65535_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 

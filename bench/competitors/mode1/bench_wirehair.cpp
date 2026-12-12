@@ -104,23 +104,42 @@ struct CliArgs {
 
 CliArgs parse_cli(int argc, char** argv) {
     CliArgs a;
+    auto require_val = [&](int& idx, const std::string& flag) -> const char* {
+        if (idx + 1 >= argc) {
+            std::fprintf(stderr, "[FATAL] Missing value for argument: %s\n", flag.c_str());
+            std::exit(2);
+        }
+        return argv[++idx];
+    };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--out" && i + 1 < argc) {
-            a.out_path = argv[++i];
+        if (arg == "--out") {
+            a.out_path = require_val(i, arg);
         } else if (arg == "--append") {
             a.append = true;
-        } else if (arg == "--mc-out" && i + 1 < argc) {
-            a.mc_out_path = argv[++i];
+        } else if (arg == "--mc-out") {
+            a.mc_out_path = require_val(i, arg);
         } else if (arg == "--mc-append") {
             a.mc_append = true;
-        } else if (arg == "--mc-trials" && i + 1 < argc) {
-            a.mc_trials = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--mc-trials") {
+            const char* raw = require_val(i, arg);
+            if (!raw[0] || raw[0] == '-' || raw[0] == '+') {
+                std::fprintf(stderr, "[FATAL] Invalid --mc-trials value: %s\n", raw);
+                std::exit(2);
+            }
+            char* endp = nullptr;
+            errno = 0;
+            unsigned long long v = std::strtoull(raw, &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v == 0ULL || v > 10000000ULL) {
+                std::fprintf(stderr, "[FATAL] Invalid --mc-trials value: %s (expected 1..10000000)\n", raw);
+                std::exit(2);
+            }
+            a.mc_trials = static_cast<uint32_t>(v);
             a.mc_trials_set = true;
         } else if (arg == "--verify-only") {
             a.verify_only = true;
-        } else if (arg == "--streaming-file-out" && i + 1 < argc) {
-            a.sf_out_path = argv[++i];
+        } else if (arg == "--streaming-file-out") {
+            a.sf_out_path = require_val(i, arg);
         } else if (arg == "--streaming-file-append") {
             a.sf_append = true;
         } else if (arg == "--streaming-file-only") {
@@ -331,32 +350,39 @@ Mode1Row bench_v1_single(
     }, budget);
 
     // 4. Timed steady-state decode (reuseOpt + feed needed packets + recover)
-    LatencyStats dec_stats = run_timed_loop([&]() {
-        dec = wirehair_decoder_create(dec, msg_bytes, S);
-        if (!dec) {
-            std::fprintf(stderr, "[FATAL] wirehair_decoder_create(reuse) failed\n");
-            std::abort();
-        }
-        WirehairResult r = Wirehair_NeedMore;
-        for (size_t i = 0; i < needed; ++i) {
-            r = wirehair_decode(dec, trace.received_ids[i], recv_ptrs[i], S);
-            if (r == Wirehair_Success) break;
-        }
-        if (r != Wirehair_Success) {
-            std::fprintf(stderr, "[FATAL] wirehair_decode timed failed: %s\n", wirehair_result_string(r));
-            std::abort();
-        }
-        WirehairResult rr = wirehair_recover(dec, recovered.data(), msg_bytes);
-        if (rr != Wirehair_Success) {
-            std::fprintf(stderr, "[FATAL] wirehair_recover timed failed: %s\n", wirehair_result_string(rr));
-            std::abort();
-        }
-        do_not_optimize_ptr(recovered.data());
-    }, budget);
-
+    std::memset(recovered.data(), 0xA5, msg_bytes);
     std::snprintf(ctx, sizeof(ctx), "wirehair_v1_reuse timed K=%u S=%u loss=%.1f hor=%u",
                   K, S, loss_rate * 100.0, horizon_start_id);
-    verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
+    LatencyStats dec_stats = run_timed_verified_loop(
+        [&]() {
+            std::memset(recovered.data(), 0xA5, msg_bytes);
+        },
+        [&]() {
+            dec = wirehair_decoder_create(dec, msg_bytes, S);
+            if (!dec) {
+                std::fprintf(stderr, "[FATAL] wirehair_decoder_create(reuse) failed\n");
+                std::abort();
+            }
+            WirehairResult r = Wirehair_NeedMore;
+            for (size_t i = 0; i < needed; ++i) {
+                r = wirehair_decode(dec, trace.received_ids[i], recv_ptrs[i], S);
+                if (r == Wirehair_Success) break;
+            }
+            if (r != Wirehair_Success) {
+                std::fprintf(stderr, "[FATAL] wirehair_decode timed failed: %s\n", wirehair_result_string(r));
+                std::abort();
+            }
+            WirehairResult rr = wirehair_recover(dec, recovered.data(), msg_bytes);
+            if (rr != Wirehair_Success) {
+                std::fprintf(stderr, "[FATAL] wirehair_recover timed failed: %s\n", wirehair_result_string(rr));
+                std::abort();
+            }
+            do_not_optimize_ptr(recovered.data());
+        },
+        [&]() {
+            verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
+        },
+        budget);
 
     wirehair_free(dec);
     wirehair_free(enc);
@@ -368,9 +394,17 @@ Mode1Row bench_v1_single(
     row.decode_us_p50 = dec_stats.p50_us;
     row.decode_us_p99 = dec_stats.p99_us;
     row.decode_gbps = payload_gbps(msg_bytes, dec_stats.p50_us);
-    row.samples = std::min(enc_stats.samples, dec_stats.samples);
+    row.samples = dec_stats.samples;
     row.verified = 1;
-    row.notes = "reuseOpt steady-state; repairs=" + std::to_string(needed_repair_ids.size());
+    {
+        char b9buf[160];
+        std::snprintf(b9buf, sizeof(b9buf),
+                      ";enc_samples=%zu;dec_samples=%zu;enc_max_us=%.3f;dec_max_us=%.3f%s",
+                      enc_stats.samples, dec_stats.samples,
+                      enc_stats.max_us, dec_stats.max_us,
+                      (enc_stats.samples < 10u || dec_stats.samples < 10u) ? ";low_sample_p99" : "");
+        row.notes = "reuseOpt steady-state; repairs=" + std::to_string(needed_repair_ids.size()) + b9buf;
+    }
     return row;
 }
 
@@ -562,8 +596,13 @@ Mode1Row bench_v2_single(
         },
         budget);
 
-    // 4. Timed decode (V2 has no reuseOpt; free outside timer)
-    LatencyStats dec_stats = run_timed_with_cleanup(
+    // 4. Timed decode (V2 has no reuseOpt; poison before + memcmp & free strictly outside timer, P0-2)
+    std::snprintf(ctx, sizeof(ctx), "wirehair_v2_borrowed timed K=%u S=%u loss=%.1f hor=%u",
+                  K, S, loss_rate * 100.0, horizon_start_id);
+    LatencyStats dec_stats = run_timed_verified_loop(
+        [&]() {
+            std::memset(recovered.data(), 0xA5, msg_bytes);
+        },
         [&]() {
             WirehairV2Result r = wirehair_v2_decoder_create(profile_buf, profile_bytes, &dec);
             if (r != WirehairV2_Success || !dec) {
@@ -593,12 +632,9 @@ Mode1Row bench_v2_single(
         [&]() {
             wirehair_v2_free(dec);
             dec = nullptr;
+            verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
         },
         budget);
-
-    std::snprintf(ctx, sizeof(ctx), "wirehair_v2_borrowed timed K=%u S=%u loss=%.1f hor=%u",
-                  K, S, loss_rate * 100.0, horizon_start_id);
-    verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
 
     row.status = "ok";
     row.encode_us_p50 = enc_stats.p50_us;
@@ -607,10 +643,18 @@ Mode1Row bench_v2_single(
     row.decode_us_p50 = dec_stats.p50_us;
     row.decode_us_p99 = dec_stats.p99_us;
     row.decode_gbps = payload_gbps(msg_bytes, dec_stats.p50_us);
-    row.samples = std::min(enc_stats.samples, dec_stats.samples);
+    row.samples = dec_stats.samples;
     row.verified = 1;
-    row.notes = "V2 BorrowedImmutable cached profile (no reuseOpt); repairs=" +
-                std::to_string(needed_repair_ids.size());
+    {
+        char b9buf[160];
+        std::snprintf(b9buf, sizeof(b9buf),
+                      ";enc_samples=%zu;dec_samples=%zu;enc_max_us=%.3f;dec_max_us=%.3f%s",
+                      enc_stats.samples, dec_stats.samples,
+                      enc_stats.max_us, dec_stats.max_us,
+                      (enc_stats.samples < 10u || dec_stats.samples < 10u) ? ";low_sample_p99" : "");
+        row.notes = "V2 BorrowedImmutable cached profile (no reuseOpt); repairs=" +
+                    std::to_string(needed_repair_ids.size()) + b9buf;
+    }
     return row;
 }
 
@@ -712,6 +756,9 @@ Mode1Row bench_multistream(
         if (trace.received_ids[i] >= K) needed_repair_ids.push_back(trace.received_ids[i]);
     }
 
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+    const std::vector<int> pinned_cpus = select_cpus_compact(phys_cpus, threads);
+
     // Determine iteration count dynamically using thread 0 after synchronized probe
     SpinBarrier barrier_start(threads);
     SpinBarrier barrier_end(threads);
@@ -720,9 +767,12 @@ Mode1Row bench_multistream(
     std::vector<double> enc_samples;
     std::vector<double> dec_samples;
     std::atomic<int> verified_threads{0};
+    std::atomic<int> pinned_ok{0};
 
     auto worker = [&](int tid) {
-        pin_current_thread_to_cpu(tid);
+        if (pin_current_thread_to_cpu_checked(pinned_cpus[static_cast<size_t>(tid) % pinned_cpus.size()])) {
+            pinned_ok.fetch_add(1, std::memory_order_relaxed);
+        }
 
         AlignedBuffer src(msg_bytes);
         fill_deterministic_bytes(src.data(), msg_bytes, kSeedPayloadBase,
@@ -808,11 +858,9 @@ Mode1Row bench_multistream(
         };
 
         // --- Synchronized Encode Probe + Warmup + Timed Loop ---
-        barrier_start.arrive_and_wait();
-        auto p0 = Clock::now();
+        const auto p0 = barrier_start.arrive_and_wait();
         do_encode_once();
-        barrier_end.arrive_and_wait();
-        auto p1 = Clock::now();
+        const auto p1 = barrier_end.arrive_and_wait();
         if (tid == 0) {
             double ms = elapsed_us(p0, p1) * 1e-3;
             int n = static_cast<int>(budget.target_total_ms / std::max(ms, 0.05));
@@ -825,20 +873,21 @@ Mode1Row bench_multistream(
         barrier_start.arrive_and_wait();
         int n_enc = enc_iters.load(std::memory_order_acquire);
         for (int i = 0; i < n_enc; ++i) {
-            barrier_start.arrive_and_wait();
-            auto s0 = Clock::now();
+            const auto s0 = barrier_start.arrive_and_wait();
             do_encode_once();
-            barrier_end.arrive_and_wait();
-            auto s1 = Clock::now();
+            const auto s1 = barrier_end.arrive_and_wait();
             if (tid == 0) enc_samples.push_back(elapsed_us(s0, s1));
         }
 
-        // --- Synchronized Decode Probe + Timed Loop ---
-        barrier_start.arrive_and_wait();
-        auto dp0 = Clock::now();
+        // --- Synchronized Decode Probe + Timed Loop (verify every iteration outside timer, P0-2) ---
+        char ctx[160];
+        std::snprintf(ctx, sizeof(ctx), "%s multistream t=%d/%d K=%u S=%u",
+                      variant.c_str(), tid, threads, K, S);
+        std::memset(recovered.data(), 0xA5, msg_bytes);
+        const auto dp0 = barrier_start.arrive_and_wait();
         do_decode_once();
-        barrier_end.arrive_and_wait();
-        auto dp1 = Clock::now();
+        const auto dp1 = barrier_end.arrive_and_wait();
+        verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
         if (tid == 0) {
             double ms = elapsed_us(dp0, dp1) * 1e-3;
             int n = static_cast<int>(budget.target_total_ms / std::max(ms, 0.05));
@@ -851,18 +900,13 @@ Mode1Row bench_multistream(
         barrier_start.arrive_and_wait();
         int n_dec = dec_iters.load(std::memory_order_acquire);
         for (int i = 0; i < n_dec; ++i) {
-            barrier_start.arrive_and_wait();
-            auto s0 = Clock::now();
+            std::memset(recovered.data(), 0xA5, msg_bytes);
+            const auto s0 = barrier_start.arrive_and_wait();
             do_decode_once();
-            barrier_end.arrive_and_wait();
-            auto s1 = Clock::now();
+            const auto s1 = barrier_end.arrive_and_wait();
+            verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
             if (tid == 0) dec_samples.push_back(elapsed_us(s0, s1));
         }
-
-        char ctx[160];
-        std::snprintf(ctx, sizeof(ctx), "%s multistream t=%d/%d K=%u S=%u",
-                      variant.c_str(), tid, threads, K, S);
-        verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
         verified_threads.fetch_add(1, std::memory_order_relaxed);
 
         if (!use_v2) {
@@ -877,6 +921,16 @@ Mode1Row bench_multistream(
         pool.emplace_back(worker, t);
     }
     for (auto& th : pool) th.join();
+
+#ifdef __linux__
+    if (pinned_ok.load(std::memory_order_relaxed) != threads) {
+        row.status = "error";
+        row.verified = 0;
+        row.notes = "pin_failed=" + std::to_string(threads - pinned_ok.load(std::memory_order_relaxed)) +
+                    "/" + std::to_string(threads);
+        return row;
+    }
+#endif
 
     if (verified_threads.load() != threads) {
         std::fprintf(stderr, "[FATAL] multistream verification mismatch\n");
@@ -893,9 +947,16 @@ Mode1Row bench_multistream(
     row.decode_us_p50 = ds.p50_us;
     row.decode_us_p99 = ds.p99_us;
     row.decode_gbps = payload_gbps(total_payload, ds.p50_us);
-    row.samples = std::min(es.samples, ds.samples);
+    row.samples = ds.samples;
     row.verified = 1;
-    row.notes = "aggregate across " + std::to_string(threads) + " pinned physical cores";
+    {
+        char b9buf[160];
+        std::snprintf(b9buf, sizeof(b9buf),
+                      ";enc_samples=%zu;dec_samples=%zu;enc_max_us=%.3f;dec_max_us=%.3f%s",
+                      es.samples, ds.samples, es.max_us, ds.max_us,
+                      (es.samples < 10u || ds.samples < 10u) ? ";low_sample_p99" : "");
+        row.notes = "aggregate across " + std::to_string(threads) + " pinned physical cores" + b9buf;
+    }
     return row;
 }
 
@@ -925,8 +986,9 @@ Mode1MonteCarloRow run_montecarlo(bool use_v2, uint32_t K, uint32_t S, double lo
     std::vector<ThreadAgg> aggs(static_cast<size_t>(n_threads));
     std::atomic<uint32_t> next_trial{0};
 
+    const std::vector<int> phys_cpus = discover_physical_cpus();
     auto worker = [&](int tid) {
-        pin_current_thread_to_cpu(tid);
+        pin_current_thread_to_cpu_checked(phys_cpus[static_cast<size_t>(tid) % phys_cpus.size()]);
 
         AlignedBuffer src(msg_bytes);
         fill_deterministic_bytes(src.data(), msg_bytes, kSeedPayloadBase,
@@ -1125,17 +1187,20 @@ void run_wirehair_streaming_file_suite(
 
     // 1) Encoder setup times across file sizes (90 KB .. 268 MB + K=65536 cap)
     struct SetupCase { uint32_t K; uint32_t S; };
-    std::vector<SetupCase> setup_cases;
-    if (verify_only) {
-        setup_cases = {{64, 1408}, {1024, 1408}, {65536, 1408}};
-    } else {
-        setup_cases = {
-            {64, 1408}, {1024, 1408}, {4096, 1408}, {16384, 1408}, {65536, 1408},
-            {64, 65536}, {1024, 65536}, {4096, 65536}, {16384, 65536}, {65536, 65536}
-        };
-    }
+    static constexpr SetupCase kVerifySetupCases[] = {
+        {64, 1408}, {1024, 1408}, {65536, 1408}
+    };
+    static constexpr SetupCase kFullSetupCases[] = {
+        {64, 1408}, {1024, 1408}, {4096, 1408}, {16384, 1408}, {65536, 1408},
+        {64, 65536}, {1024, 65536}, {4096, 65536}, {16384, 65536}, {65536, 65536}
+    };
+    const SetupCase* setup_ptr = verify_only ? kVerifySetupCases : kFullSetupCases;
+    const size_t setup_cnt = verify_only
+        ? (sizeof(kVerifySetupCases) / sizeof(kVerifySetupCases[0]))
+        : (sizeof(kFullSetupCases) / sizeof(kFullSetupCases[0]));
 
-    for (const auto& sc : setup_cases) {
+    for (size_t sci = 0; sci < setup_cnt; ++sci) {
+        const auto& sc = setup_ptr[sci];
         if (sc.K > kWirehairMaxN) {
             for (const char* v : {"wirehair_v1_reuse", "wirehair_v2_borrowed"}) {
                 auto r = make_sf(v, "setup", sc.K, sc.S, "setup", 0);
@@ -1229,7 +1294,7 @@ void run_wirehair_streaming_file_suite(
             {1024, 1408, "tier2", 1024, 512},
             {4096, 1408, "tier2", 4096, 512},
             {16384, 1408, "tier2", 16384, 512},
-            {1024, 1408, "tier3", 100000u, 512},
+            {1024, 1408, "tier3", 131072u, 512},
             {1024, 1408, "horizon_1b", 1000000000u, 512},
             {1024, 65536, "tier2", 1024, 128},
             {4096, 65536, "tier2", 4096, 128},
@@ -1334,6 +1399,131 @@ void run_wirehair_streaming_file_suite(
             r.notes = "pure wirehair_v2_encode() batch=" + std::to_string(ec.batch);
             emit_sf(r);
         }
+
+        // Matched scattered random-ID repair emission (B7 / P1-4: shared tier-aligned generator)
+        {
+            const uint32_t req_rand_n = (ec.S >= 65536u) ? 16u : 64u;
+            const std::vector<uint32_t> rand_ids =
+                generate_mode1_tier_random_repair_ids(ec.K, ec.start_id, req_rand_n, ec.S);
+            const uint32_t rand_n = static_cast<uint32_t>(rand_ids.size());
+            if (rand_n == 0u) std::abort();
+            const uint64_t rand_bytes = static_cast<uint64_t>(rand_n) * ec.S;
+            AlignedBuffer rand_out(rand_bytes);
+
+            // V1 scattered random
+            {
+                WirehairCodec enc = wirehair_encoder_create(nullptr, src.data(), msg_bytes, ec.S);
+                if (!enc) std::abort();
+                LatencyStats st = run_timed_loop([&]() {
+                    for (uint32_t i = 0; i < rand_n; ++i) {
+                        uint32_t w = 0;
+                        if (wirehair_encode(enc, rand_ids[i], rand_out.data() + static_cast<size_t>(i) * ec.S, ec.S, &w) != Wirehair_Success || w != ec.S) {
+                            std::abort();
+                        }
+                    }
+                    do_not_optimize_ptr(rand_out.data());
+                }, budget);
+                // Verify ALL rand_n emitted scattered repairs in one decode (P2-2: zero sampling)
+                const uint32_t erase_n = std::min<uint32_t>(ec.K, rand_n);
+                WirehairCodec dec = wirehair_decoder_create(nullptr, msg_bytes, ec.S);
+                if (!dec) std::abort();
+                WirehairResult dr = Wirehair_NeedMore;
+                for (uint32_t i = erase_n; i < ec.K; ++i) {
+                    dr = wirehair_decode(dec, i, src.data() + static_cast<size_t>(i) * ec.S, ec.S);
+                    if (dr == Wirehair_Success) break;
+                }
+                for (uint32_t i = 0; i < rand_n && dr == Wirehair_NeedMore; ++i) {
+                    dr = wirehair_decode(dec, rand_ids[i], rand_out.data() + static_cast<size_t>(i) * ec.S, ec.S);
+                }
+                AlignedBuffer extra_pkt(ec.S);
+                for (uint32_t ov = 0; ov < 32u && dr == Wirehair_NeedMore; ++ov) {
+                    const uint32_t eid = ec.K + 2000000u + ov;
+                    uint32_t w = 0;
+                    if (wirehair_encode(enc, eid, extra_pkt.data(), ec.S, &w) != Wirehair_Success || w != ec.S) {
+                        std::abort();
+                    }
+                    dr = wirehair_decode(dec, eid, extra_pkt.data(), ec.S);
+                }
+                if (dr != Wirehair_Success) std::abort();
+                AlignedBuffer rec(msg_bytes);
+                std::memset(rec.data(), 0xA5, msg_bytes);
+                if (wirehair_recover(dec, rec.data(), msg_bytes) != Wirehair_Success) std::abort();
+                verify_memcmp_or_abort(src.data(), rec.data(), msg_bytes, "wirehair v1 rand emit verify");
+                wirehair_free(dec);
+                wirehair_free(enc);
+
+                auto r = make_sf("wirehair_v1_reuse", "emit_symbol_random", ec.K, ec.S, ec.scenario, ec.start_id);
+                r.latency_p50_us = st.p50_us;
+                r.latency_p99_us = st.p99_us;
+                r.us_per_symbol = st.p50_us / static_cast<double>(rand_n);
+                r.mpps = (r.us_per_symbol > 0.0) ? (1.0 / r.us_per_symbol) : 0.0;
+                r.gbps = payload_gbps(rand_bytes, st.p50_us);
+                r.samples = st.samples;
+                r.verified = 1;
+                r.notes = "scattered random IDs count=" + std::to_string(rand_n);
+                emit_sf(r);
+            }
+            // V2 scattered random
+            {
+                uint8_t prof[WIREHAIR_V2_PROFILE_SERIALIZED_BYTES]{};
+                uint32_t prof_bytes = 0;
+                WirehairV2EncoderOptions opts = WIREHAIR_V2_ENCODER_OPTIONS_INIT;
+                opts.source_policy = WirehairV2EncoderSource_BorrowedImmutable;
+                WirehairV2Codec enc = nullptr;
+                if (wirehair_v2_encoder_create_with_options(
+                        src.data(), msg_bytes, ec.S, &opts, prof, sizeof(prof), &prof_bytes, &enc) != WirehairV2_Success) {
+                    std::abort();
+                }
+                LatencyStats st = run_timed_loop([&]() {
+                    for (uint32_t i = 0; i < rand_n; ++i) {
+                        uint32_t w = 0;
+                        if (wirehair_v2_encode(enc, rand_ids[i], rand_out.data() + static_cast<size_t>(i) * ec.S, ec.S, &w) != WirehairV2_Success || w != ec.S) {
+                            std::abort();
+                        }
+                    }
+                    do_not_optimize_ptr(rand_out.data());
+                }, budget);
+                const uint32_t erase_n = std::min<uint32_t>(ec.K, rand_n);
+                WirehairV2Codec dec = nullptr;
+                if (wirehair_v2_decoder_create(prof, prof_bytes, &dec) != WirehairV2_Success) std::abort();
+                WirehairV2Result dr = WirehairV2_NeedMore;
+                for (uint32_t i = erase_n; i < ec.K; ++i) {
+                    dr = wirehair_v2_decode(dec, i, src.data() + static_cast<size_t>(i) * ec.S, ec.S);
+                    if (dr == WirehairV2_Success) break;
+                }
+                for (uint32_t i = 0; i < rand_n && dr == WirehairV2_NeedMore; ++i) {
+                    dr = wirehair_v2_decode(dec, rand_ids[i], rand_out.data() + static_cast<size_t>(i) * ec.S, ec.S);
+                }
+                AlignedBuffer extra_pkt(ec.S);
+                for (uint32_t ov = 0; ov < 32u && dr == WirehairV2_NeedMore; ++ov) {
+                    const uint32_t eid = ec.K + 2000000u + ov;
+                    uint32_t w = 0;
+                    if (wirehair_v2_encode(enc, eid, extra_pkt.data(), ec.S, &w) != WirehairV2_Success || w != ec.S) {
+                        std::abort();
+                    }
+                    dr = wirehair_v2_decode(dec, eid, extra_pkt.data(), ec.S);
+                }
+                if (dr != WirehairV2_Success) std::abort();
+                AlignedBuffer rec(msg_bytes);
+                std::memset(rec.data(), 0xA5, msg_bytes);
+                uint64_t ob = 0;
+                if (wirehair_v2_recover(dec, rec.data(), msg_bytes, &ob) != WirehairV2_Success || ob != msg_bytes) std::abort();
+                verify_memcmp_or_abort(src.data(), rec.data(), msg_bytes, "wirehair v2 rand emit verify");
+                wirehair_v2_free(dec);
+                wirehair_v2_free(enc);
+
+                auto r = make_sf("wirehair_v2_borrowed", "emit_symbol_random", ec.K, ec.S, ec.scenario, ec.start_id);
+                r.latency_p50_us = st.p50_us;
+                r.latency_p99_us = st.p99_us;
+                r.us_per_symbol = st.p50_us / static_cast<double>(rand_n);
+                r.mpps = (r.us_per_symbol > 0.0) ? (1.0 / r.us_per_symbol) : 0.0;
+                r.gbps = payload_gbps(rand_bytes, st.p50_us);
+                r.samples = st.samples;
+                r.verified = 1;
+                r.notes = "scattered random IDs count=" + std::to_string(rand_n);
+                emit_sf(r);
+            }
+        }
     }
 
     // 3) Recovery speed across real-world loss patterns (1%, 5%, 20% burst, 50%, 99%, 100% late-join @ 1B)
@@ -1348,14 +1538,17 @@ void run_wirehair_streaming_file_suite(
         {"late_join_1b", 2, 1.00, 1000000000u},
     };
 
-    std::vector<SetupCase> rec_shapes;
-    if (verify_only) {
-        rec_shapes = {{1024, 1408}};
-    } else {
-        rec_shapes = {{1024, 1408}, {4096, 1408}, {16384, 1408}, {1024, 65536}, {4096, 65536}};
-    }
+    static constexpr SetupCase kVerifyRecShapes[] = {{1024, 1408}};
+    static constexpr SetupCase kFullRecShapes[] = {
+        {1024, 1408}, {4096, 1408}, {16384, 1408}, {1024, 65536}, {4096, 65536}
+    };
+    const SetupCase* rec_ptr = verify_only ? kVerifyRecShapes : kFullRecShapes;
+    const size_t rec_cnt = verify_only
+        ? (sizeof(kVerifyRecShapes) / sizeof(kVerifyRecShapes[0]))
+        : (sizeof(kFullRecShapes) / sizeof(kFullRecShapes[0]));
 
-    for (const auto& sh : rec_shapes) {
+    for (size_t rsi = 0; rsi < rec_cnt; ++rsi) {
+        const auto& sh = rec_ptr[rsi];
         const uint64_t msg_bytes = static_cast<uint64_t>(sh.K) * static_cast<uint64_t>(sh.S);
         AlignedBuffer src(msg_bytes);
         fill_deterministic_bytes(src.data(), msg_bytes, kSeedPayloadBase, (static_cast<uint64_t>(sh.K) << 20) ^ sh.S);
@@ -1408,18 +1601,21 @@ void run_wirehair_streaming_file_suite(
                 if (wirehair_recover(dec, rec.data(), msg_bytes) != Wirehair_Success) std::abort();
                 verify_memcmp_or_abort(src.data(), rec.data(), msg_bytes, "wirehair v1 sf cal");
 
-                LatencyStats st = run_timed_loop([&]() {
-                    dec = wirehair_decoder_create(dec, msg_bytes, sh.S);
-                    WirehairResult r = Wirehair_NeedMore;
-                    for (size_t i = 0; i < needed; ++i) {
-                        r = wirehair_decode(dec, tr.received_ids[i], ptrs[i], sh.S);
-                        if (r == Wirehair_Success) break;
-                    }
-                    if (r != Wirehair_Success) std::abort();
-                    if (wirehair_recover(dec, rec.data(), msg_bytes) != Wirehair_Success) std::abort();
-                    do_not_optimize_ptr(rec.data());
-                }, budget);
-                verify_memcmp_or_abort(src.data(), rec.data(), msg_bytes, "wirehair v1 sf timed");
+                LatencyStats st = run_timed_verified_loop(
+                    [&]() { std::memset(rec.data(), 0xA5, msg_bytes); },
+                    [&]() {
+                        dec = wirehair_decoder_create(dec, msg_bytes, sh.S);
+                        WirehairResult r = Wirehair_NeedMore;
+                        for (size_t i = 0; i < needed; ++i) {
+                            r = wirehair_decode(dec, tr.received_ids[i], ptrs[i], sh.S);
+                            if (r == Wirehair_Success) break;
+                        }
+                        if (r != Wirehair_Success) std::abort();
+                        if (wirehair_recover(dec, rec.data(), msg_bytes) != Wirehair_Success) std::abort();
+                        do_not_optimize_ptr(rec.data());
+                    },
+                    [&]() { verify_memcmp_or_abort(src.data(), rec.data(), msg_bytes, "wirehair v1 sf timed"); },
+                    budget);
                 wirehair_free(dec);
 
                 auto r = make_sf("wirehair_v1_reuse", "recovery", sh.K, sh.S, pat.name, pat.start_id);
@@ -1465,19 +1661,26 @@ void run_wirehair_streaming_file_suite(
                 wirehair_v2_free(dec);
 
                 WirehairV2Codec d = nullptr;
-                LatencyStats st = run_timed_with_cleanup([&]() {
-                    if (wirehair_v2_decoder_create(prof, prof_bytes, &d) != WirehairV2_Success) std::abort();
-                    WirehairV2Result r = WirehairV2_NeedMore;
-                    for (size_t i = 0; i < needed; ++i) {
-                        r = wirehair_v2_decode(d, tr.received_ids[i], ptrs[i], sh.S);
-                        if (r == WirehairV2_Success) break;
-                    }
-                    if (r != WirehairV2_Success) std::abort();
-                    uint64_t b = 0;
-                    if (wirehair_v2_recover(d, rec.data(), msg_bytes, &b) != WirehairV2_Success || b != msg_bytes) std::abort();
-                    do_not_optimize_ptr(rec.data());
-                }, [&]() { wirehair_v2_free(d); d = nullptr; }, budget);
-                verify_memcmp_or_abort(src.data(), rec.data(), msg_bytes, "wirehair v2 sf timed");
+                LatencyStats st = run_timed_verified_loop(
+                    [&]() { std::memset(rec.data(), 0xA5, msg_bytes); },
+                    [&]() {
+                        if (wirehair_v2_decoder_create(prof, prof_bytes, &d) != WirehairV2_Success) std::abort();
+                        WirehairV2Result r = WirehairV2_NeedMore;
+                        for (size_t i = 0; i < needed; ++i) {
+                            r = wirehair_v2_decode(d, tr.received_ids[i], ptrs[i], sh.S);
+                            if (r == WirehairV2_Success) break;
+                        }
+                        if (r != WirehairV2_Success) std::abort();
+                        uint64_t b = 0;
+                        if (wirehair_v2_recover(d, rec.data(), msg_bytes, &b) != WirehairV2_Success || b != msg_bytes) std::abort();
+                        do_not_optimize_ptr(rec.data());
+                    },
+                    [&]() {
+                        wirehair_v2_free(d);
+                        d = nullptr;
+                        verify_memcmp_or_abort(src.data(), rec.data(), msg_bytes, "wirehair v2 sf timed");
+                    },
+                    budget);
 
                 auto r = make_sf("wirehair_v2_borrowed", "recovery", sh.K, sh.S, pat.name, pat.start_id);
                 r.latency_p50_us = st.p50_us;
@@ -1507,15 +1710,21 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Capture process-initial topology ONCE BEFORE pinning the main thread (P0-1)!
+    const CpuTopology& topo = initial_cpu_topology();
+    const int total_phys_cores = static_cast<int>(topo.phys_cpus.size());
+
     const std::string isa = detect_wirehair_isa();
     std::fprintf(stderr, "[bench_wirehair] ISA=%s cores=%d verify_only=%d mc_trials=%u\n",
-                 isa.c_str(), physical_core_count(), args.verify_only ? 1 : 0, args.mc_trials);
+                 isa.c_str(), total_phys_cores, args.verify_only ? 1 : 0, args.mc_trials);
 
     std::unique_ptr<CsvWriter> writer;
-    if (!args.out_path.empty()) {
+    if (!args.out_path.empty() && !args.sf_only) {
         writer.reset(new CsvWriter(args.out_path, Mode1Row::header(), args.append));
     }
+    bool had_error = false;
     auto emit_row = [&](const Mode1Row& r) {
+        if (r.status == "error") had_error = true;
         if (writer) {
             writer->write_row(r.to_csv());
         }
@@ -1535,7 +1744,7 @@ int main(int argc, char** argv) {
         budget.max_total_ms = 50.0;
     }
 
-    pin_current_thread_to_cpu(0);
+    pin_current_thread_to_cpu_checked(topo.phys_cpus[0]);
 
     if (!args.sf_out_path.empty() || args.sf_only) {
         run_wirehair_streaming_file_suite(isa, budget, args.verify_only, args.sf_out_path, args.sf_append);
@@ -1616,6 +1825,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (had_error) {
+        std::fprintf(stderr, "[FATAL] bench_wirehair encountered one or more status=error rows!\n");
+        return 1;
+    }
     std::fprintf(stderr, "[bench_wirehair] DONE (100%% memcmp verified)\n");
     return 0;
 }

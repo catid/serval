@@ -32,6 +32,10 @@
 //  14. Diode Upgrade 3/3: AdditiveRebasePlan (T <= 65536 & T > 65536 outer GF16 fold) +
 //      persistent Dual-Group PhiLCH16 DFS parity vs direct scalar GF(2^32) oracle across all
 //      edge K (1..65537), odd S, epoch boundaries up to 0xFFFFFFFF, all 7 ISAs & T_enc != T_dec.
+//  23. Wave C-4 Track C4-2: A1/BUG-07 backward-seek sequential DFS continuation (wire & planes,
+//      Full & NoDfs ep0 borrow, terminal 0xFFFFFFFF), A2 zero-HWM packed & strided high-stage-GF8
+//      epoch_dual_ contraction across all ISAs/sub_log_n, fused 2/3-stage upper zeta rebase parity,
+//      and sorted/nondecreasing/duplicate emit_repair_set bypass parity.
 
 #include "cheetah_rateless.hpp"
 #include "cheetah_rateless/fountain.hpp"
@@ -48,28 +52,74 @@
 #include <new>
 #include <numeric>
 #include <thread>
+#include <utility>
 #include <vector>
-#if defined(__linux__)
+#if defined(_WIN32)
+# ifndef NOMINMAX
+#  define NOMINMAX
+# endif
+# include <windows.h>
+#elif defined(__linux__)
 # include <sys/mman.h>
+# include <unistd.h>
+#elif defined(__unix__) || defined(__APPLE__)
 # include <unistd.h>
 #endif
 
 namespace serval::detail {
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
 void fountain_diag_set_enabled(bool enabled) noexcept;
 void fountain_diag_reset() noexcept;
 uint64_t fountain_diag_get(uint32_t id) noexcept;
 void fountain_set_test_residual_step3_cap(size_t max_bytes) noexcept;
 void fountain_set_test_cauchy_matmul_cap(size_t max_bytes) noexcept;
+void fountain_enc_diag_set_enabled(bool enabled) noexcept;
+void fountain_enc_diag_reset() noexcept;
+uint64_t fountain_enc_diag_get(uint32_t id) noexcept;
+#endif
 }  // namespace serval::detail
 
 namespace {
 
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
 constexpr uint32_t kDiagRegbFftTargets = 0u;
 constexpr uint32_t kDiagRegbFullFft = 1u;
 constexpr uint32_t kDiagRegbCompact = 2u;
 constexpr uint32_t kDiagRegbFullStride = 3u;
 constexpr uint32_t kDiagResidualLogDirect = 4u;
 constexpr uint32_t kDiagResidualTiledFallback = 5u;
+constexpr uint32_t kEncDiagRebaseC0 = 0u;
+constexpr uint32_t kEncDiagRebaseDirect = 1u;
+constexpr uint32_t kEncDiagWfRestore = 2u;
+constexpr uint32_t kEncDiagWfRetwiddle = 3u;
+constexpr uint32_t kEncDiagQuotKOuter = 4u;
+constexpr uint32_t kEncDiagQuotMOuter = 5u;
+constexpr uint32_t kEncDiagMinimalTiled = 6u;
+constexpr uint32_t kEncDiagDfsRadix8 = 7u;
+constexpr uint32_t kEncDiagDfsFrontierFft = 8u;
+constexpr uint32_t kEncDiagIncActivateFused = 9u;
+constexpr uint32_t kEncDiagIncActivateCanon = 10u;
+constexpr uint32_t kEncDiagIncActivateDfs = 11u;
+
+struct ScopedEncDiag {
+    ScopedEncDiag() noexcept {
+        serval::detail::fountain_enc_diag_reset();
+        serval::detail::fountain_enc_diag_set_enabled(true);
+    }
+    ~ScopedEncDiag() noexcept { serval::detail::fountain_enc_diag_set_enabled(false); }
+};
+
+# define REQUIRE_ENC_DIAG(cond) REQUIRE(cond)
+#else
+struct ScopedEncDiag {
+    ScopedEncDiag() noexcept {}
+    ~ScopedEncDiag() noexcept {}
+};
+
+# define REQUIRE_ENC_DIAG(cond) \
+     do {                       \
+     } while (false)
+#endif
 
 std::atomic<uint64_t> g_checks{0u};
 
@@ -132,6 +182,7 @@ struct ObservingParallelFor {
     bool uneven_multi_index = false;
     std::atomic<uint32_t> calls{0u};
     std::atomic<size_t> max_count{0u};
+    std::atomic<size_t> min_count{std::numeric_limits<size_t>::max()};
 
     static void dispatch_fn(void* user_ctx,
                             size_t begin,
@@ -144,6 +195,10 @@ struct ObservingParallelFor {
         size_t prev = self->max_count.load(std::memory_order_relaxed);
         while (count > prev &&
                !self->max_count.compare_exchange_weak(prev, count, std::memory_order_relaxed)) {
+        }
+        size_t prev_min = self->min_count.load(std::memory_order_relaxed);
+        while (count < prev_min &&
+               !self->min_count.compare_exchange_weak(prev_min, count, std::memory_order_relaxed)) {
         }
         if (count == 0u) {
             return;
@@ -4241,6 +4296,7 @@ void test_k1024_speedup_and_borrowed_decode_block() {
         // + dynamically shrunken run_tiled_cauchy_matmul SUCCEEDS!) + exact rem == 128 B 1x1 tile
         // test (#369 P2 #3)!
         {
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
             struct ScopedTestCaps {
                 ScopedTestCaps() noexcept {
                     detail::fountain_diag_reset();
@@ -4252,19 +4308,24 @@ void test_k1024_speedup_and_borrowed_decode_block() {
                     detail::fountain_diag_set_enabled(false);
                 }
             } cap_guard;
+#endif
 
             // (i) E = 128 <= 256 constrained to 24 KiB -> forces log-direct failure -> tiled fallback!
             std::vector<uint32_t> keep128, ridx128;
             for (uint32_t i = 128u; i < 512u; ++i) keep128.push_back(i);
             for (uint32_t i = 0u; i < 128u; ++i) ridx128.push_back(i);
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
             detail::fountain_diag_reset();
             detail::fountain_set_test_residual_step3_cap(size_t{24u * 1024u});
+#endif
             run_borrowed_vs_staged(512u, 17u, keep128, ridx128, log_cfg,
                                    FountainDecodeRegime::RegimeA_Residual, Tier::Tier16,
                                    {}, {}, false, 0x12C00128ull);
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
             detail::fountain_set_test_residual_step3_cap(0u);
             REQUIRE(detail::fountain_diag_get(kDiagResidualLogDirect) == 0u);
             REQUIRE(detail::fountain_diag_get(kDiagResidualTiledFallback) == 2u);
+#endif
 
             // (ii) Exact rem == 128 B on 64B-aligned cursor -> 1x1 GF32 tile (2 * 64B = 128B) MUST succeed!
             std::vector<uint32_t> keep_t3, ridx_t3;
@@ -4272,11 +4333,15 @@ void test_k1024_speedup_and_borrowed_decode_block() {
             for (uint32_t i = 0u; i < 4u; ++i) ridx_t3.push_back(70000u + i);
             FountainConfig dir_cfg{};
             dir_cfg.direct_cauchy_max_erasures = 8u;
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
             detail::fountain_set_test_cauchy_matmul_cap(size_t{128u});
+#endif
             run_borrowed_vs_staged(32u, 16u, keep_t3, ridx_t3, dir_cfg,
                                    FountainDecodeRegime::RegimeA_Direct, Tier::Tier32,
                                    {}, {}, false, 0x12C00128ull ^ 32u);
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
             detail::fountain_set_test_cauchy_matmul_cap(0u);
+#endif
         }
 
         // E = 257 > 256 (K=512, S=17): bypasses log-direct (E > 256) AND exceeds kMaxCauchyTileElems
@@ -4325,6 +4390,7 @@ void test_k1024_speedup_and_borrowed_decode_block() {
         forced_regb.direct_cauchy_max_erasures = 0u;
         forced_regb.residual_fastpath_max_erasures = 0u;
         {
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
             struct ScopedDiag {
                 ScopedDiag() noexcept {
                     detail::fountain_diag_reset();
@@ -4332,6 +4398,7 @@ void test_k1024_speedup_and_borrowed_decode_block() {
                 }
                 ~ScopedDiag() noexcept { detail::fountain_diag_set_enabled(false); }
             } diag_guard;
+#endif
 
             FountainConfig leaf_regb = forced_regb;
             leaf_regb.dense_block_min_packets = 1u;
@@ -4345,10 +4412,13 @@ void test_k1024_speedup_and_borrowed_decode_block() {
                 for (uint32_t i = 0u; i < K; ++i) {
                     if (!is_lost[i]) keep_l.push_back(i);
                 }
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
                 detail::fountain_diag_reset();
+#endif
                 run_borrowed_vs_staged(K, S, keep_l, ridx_l, leaf_regb,
                                        FountainDecodeRegime::RegimeB_Dense, Tier::Tier16,
                                        {}, {}, false, 0x12D16170ull ^ num_leaves);
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
                 REQUIRE(detail::fountain_diag_get(kDiagRegbCompact) == 2u);
                 REQUIRE(detail::fountain_diag_get(kDiagRegbFullStride) == 0u);
                 if (num_leaves == 16u) {
@@ -4358,6 +4428,7 @@ void test_k1024_speedup_and_borrowed_decode_block() {
                     REQUIRE(detail::fountain_diag_get(kDiagRegbFftTargets) == 0u);
                     REQUIRE(detail::fountain_diag_get(kDiagRegbFullFft) == 2u);
                 }
+#endif
             }
 
             // Forced full-stride Pure-B (prefer_block_wave == true: S=64, 2 dense blocks, 4T, min_work=0)
@@ -4367,13 +4438,17 @@ void test_k1024_speedup_and_borrowed_decode_block() {
             for (uint32_t i = 0u; i < K; i += 2u) keep_w.push_back(i);
             for (uint32_t i = 0u; i < 256u; ++i) ridx_w.push_back(i);
             for (uint32_t i = 0u; i < 256u; ++i) ridx_w.push_back(K + i);
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
             detail::fountain_diag_reset();
+#endif
             run_borrowed_vs_staged(K, 64u, keep_w, ridx_w, wave_cfg,
                                    FountainDecodeRegime::RegimeB_Dense, Tier::Tier16,
                                    pool.parallel_for_fn(), pool.parallel_for_fn(), true,
                                    0x12D0B10Cull);
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
             REQUIRE(detail::fountain_diag_get(kDiagRegbFullStride) == 4u);
             REQUIRE(detail::fountain_diag_get(kDiagRegbCompact) == 0u);
+#endif
         }
 
         // Identical wire replay across ALL host ISAs + asymmetric T_enc != T_dec for K=1024 & K=4096!
@@ -5718,7 +5793,7 @@ void test_sequential_single_emit_dfs_promotion() {
             } else if (K <= 16384u) {
                 ss = {13u, 1409u};
             } else {
-                ss = {13u};
+                ss.assign(1u, size_t{13u});
             }
             for (size_t S : ss) {
                 BlockFixture fx;
@@ -6807,16 +6882,17 @@ void test_fountain_cache_policy() {
     using namespace serval;
     std::printf("[Test 17] FountainEncoder Opt-In FountainCachePolicy (Full/NoDfs/Minimal RAM & Parity)...\n");
 
-    // 17a. Zero sizeof / ABI growth verification across LP64, i386, and x32
+    // 17a. Static layout / ABI verification across LP64, i386, and x32
+    //      (ILP32 FountainConfig == 36 B & FountainEncoder == 216 B per fountain.hpp)
     static_assert(sizeof(FountainCachePolicy) == 1u);
 #if defined(__x86_64__) && !defined(__ILP32__)
     static_assert(sizeof(FountainConfig) == 48u);
     static_assert(sizeof(FountainEncoder) == 320u);
 #elif defined(__i386__)
-    static_assert(sizeof(FountainConfig) == 32u);
-    static_assert(sizeof(FountainEncoder) == 212u);
+    static_assert(sizeof(FountainConfig) == 36u);
+    static_assert(sizeof(FountainEncoder) == 216u);
 #elif defined(__x86_64__) && defined(__ILP32__)
-    static_assert(sizeof(FountainConfig) == 32u);
+    static_assert(sizeof(FountainConfig) == 36u);
     static_assert(sizeof(FountainEncoder) == 216u);
 #endif
 
@@ -7207,6 +7283,8727 @@ void test_fountain_cache_policy() {
     }
 }
 
+// ============================================================================
+// Test 18: Track T4 (Reversible Wavefront DFS, Tensor-Split c==0 & Parallel
+//          Direct Rebase, Mid-Run ISA Switch, Option 3B Dyadic Quotient Setup,
+//          and Minimal 256 B / 128 B Column-Tiled Scratch)
+// ============================================================================
+void test_track_t4_wavefront_rebase_pacing_quotient_minimal() {
+    using namespace serval;
+    std::printf("[Test 18] Track T4: Wavefront DFS, Tensor-Split Rebase, ISA Switch, 3B Quotient & Minimal Tiling...\n");
+    ThreadPool pool4(4u);
+    const ParallelForFn pf4 = pool4.parallel_for_fn();
+    Workspace zero_scr;
+
+    // 18a. Reversible In-Place Wavefront DFS (NoDfs) & Out-of-Place Right-Sibling DFS (Full):
+    //      - Astra #952 local_blk wraps (log_m >= 10), forward/backward seeks, partial leaves
+    //      - Astra T4-P1-5 canonical restore before parallel full-M worker loop (>= 2 full T blocks)
+    //      - Carbon #1009 #1 & Astra T4-P1-12 tight anti-alias scratch (Full leaf retention vs NoDfs
+    //        Path C fallback + strict < half_blk tiled fallback)
+    //      - Astra T4-P0-1 atomic aligned preflight (1B-misaligned 262,145 B arena -> 0 clobbered outputs)
+    //      - Astra T4-P1-1 Full zero-scratch backward replay of last batch leaf (emit_repair & planes)
+    {
+        for (uint32_t K : {uint32_t{32u}, uint32_t{256u}, uint32_t{512u}, uint32_t{1024u},
+                           uint32_t{4096u}}) {
+            const uint32_t T = next_pow2(K);
+            const uint32_t log_t = ceil_log2(K);
+            for (size_t S : {size_t{13u}, size_t{1409u}}) {
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x18A0ull ^ (uint64_t(K) << 16u) ^ S);
+
+                for (FountainCachePolicy pol :
+                     {FountainCachePolicy::NoDfs, FountainCachePolicy::Full}) {
+                    for (uint32_t nt : {uint32_t{1u}, uint32_t{4u}}) {
+                        ParallelForFn pf = (nt == 4u) ? pf4 : ParallelForFn{};
+                        Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                        Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, nt, pol));
+                        FountainEncoder enc;
+                        REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                        REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                        const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                        std::vector<uint8_t> bbuf(300u * wl), oracle(wl);
+                        std::vector<uint8_t*> bptrs(300u);
+                        for (uint32_t i = 0u; i < 300u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+                        auto check_batch = [&](uint32_t coord0, uint32_t cnt) {
+                            sc.reset();
+                            REQUIRE(enc.emit_repair_batch(coord0 - T, cnt, bptrs.data(), sc, pf) ==
+                                    Status::Ok);
+                            for (uint32_t i :
+                                 {uint32_t{0u}, cnt / 2u, (cnt > 0u) ? (cnt - 1u) : 0u}) {
+                                const size_t wli =
+                                    FountainEncoder::repair_wire_bytes_for_index(S, K,
+                                                                                 (coord0 - T) + i);
+                                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, coord0 + i,
+                                                             oracle.data());
+                                REQUIRE(std::memcmp(bptrs[i], oracle.data(), wli) == 0);
+                            }
+                        };
+
+                        // Tier 2 local_blk wraps & partial/forward/backward jumps (when T >= 512).
+                        // Wave C-2.5 W-4 (1C+): NoDfs borrows idle epoch_dual_ for epoch-0 Pair6
+                        // DFS (9 <= log_t <= 15), so epoch 0 incurs 0 wavefront restores/retwiddles.
+                        if (T >= 512u && T < 65536u) {
+                            ScopedEncDiag diag;
+                            check_batch(T, 256u);            // blk 1, leaf 0
+                            check_batch(T + 256u, 256u);     // blk 1, leaf 1
+                            check_batch(2u * T, 256u);       // blk 2, leaf 0 (Astra wrap!)
+                            check_batch(2u * T + 273u, 64u); // partial leaf
+                            check_batch(4u * T + 17u, 131u); // non-contiguous blk jump + cross-leaf
+                            check_batch(T + 19u, 37u);       // backward seek across local_blk!
+                            if (pol == FountainCachePolicy::NoDfs) {
+                                REQUIRE_ENC_DIAG(
+                                    detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                                REQUIRE_ENC_DIAG(
+                                    detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) == 0u);
+                            }
+                        }
+
+                        // Tier 3 (epoch 3): local_blk wraps (NoDfs reversible wavefront witness!)
+                        {
+                            ScopedEncDiag diag_ep3;
+                            const uint32_t e3 = 3u << 16u;
+                            check_batch(e3, 256u);
+                            check_batch(e3 + 256u, 17u);
+                            if (T <= 4096u) {
+                                check_batch(e3 + T, 256u);      // local_blk 0 -> 1 wrap!
+                                check_batch(e3 + 2u * T, 19u);  // local_blk 1 -> 2 wrap!
+                                check_batch(e3 + 17u, 256u);    // backward wrap 2 -> 0!
+                                if (pol == FountainCachePolicy::NoDfs && T >= 1024u) {
+                                    REQUIRE_ENC_DIAG(
+                                        detail::fountain_enc_diag_get(kEncDiagWfRestore) > 0u);
+                                    REQUIRE_ENC_DIAG(
+                                        detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) > 0u);
+                                }
+                            }
+                        }
+
+                        // Astra P0-4 & T4-P1-5: expand wavefront on epoch 5, then run parallel
+                        // full-M batch spanning head + 2 complete T blocks + tail (3*T + 113 from
+                        // offset 77 so num_full64 >= 2 enters the worker loop!) + cold single read.
+                        if (K >= 512u && K <= 1024u && nt == 4u) {
+                            const uint32_t e5 = 5u << 16u;
+                            check_batch(e5 + 31u, 64u);  // leaves wf_active on NoDfs epoch 5
+                            const uint32_t span = (3u * T) + 113u;
+                            std::vector<uint8_t> big_buf(static_cast<size_t>(span) * wl);
+                            std::vector<uint8_t*> big_p(span);
+                            for (uint32_t i = 0u; i < span; ++i) big_p[i] = big_buf.data() + i * wl;
+                            ScopedEncDiag diag;
+                            sc.reset();
+                            REQUIRE(enc.emit_repair_batch((e5 + 77u) - T, span, big_p.data(), sc,
+                                                          pf4) == Status::Ok);
+                            if (pol == FountainCachePolicy::NoDfs &&
+                                (static_cast<size_t>(2u) * T * S >= size_t{256u * 1024u})) {
+                                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) >
+                                                 0u);
+                            }
+                            const uint32_t probes[] = {
+                                uint32_t{0u},          // head_n
+                                T - 77u,               // start of complete block 1
+                                (2u * T) - 77u,        // start of complete block 2
+                                (3u * T) - 77u,        // tail_n start
+                                span - 1u,             // tail_n end
+                            };
+                            for (uint32_t idx : probes) {
+                                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S,
+                                                             e5 + 77u + idx, oracle.data());
+                                REQUIRE(std::memcmp(big_p[idx], oracle.data(), wl) == 0);
+                            }
+                            // Cold non-sequential single-packet read on SAME epoch 5 (wf_active!)
+                            sc.reset();
+                            std::vector<uint8_t> one(wl);
+                            REQUIRE(enc.emit_repair((e5 + 12345u) - T, one.data(), sc) ==
+                                    Status::Ok);
+                            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, e5 + 12345u,
+                                                         oracle.data());
+                            REQUIRE(std::memcmp(one.data(), oracle.data(), wl) == 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Carbon #1009 #1, Astra T4-P1-12, & Wave C-2.5 W-4: T = 512, S = 2048 tight anti-alias
+        // scratch:
+        //   - half_blk_bytes = 524,288 B (< 2 * 256 * dual_stride(1088) = 557,056 B):
+        //     Full retains leaves in dfs_dual_ across all epochs (0-scratch interior reread!);
+        //     NoDfs (1C+) now ALSO retains epoch-0 leaves (c0 < 65536) in borrowed epoch_dual_
+        //     with 0 scratch, while falling back cleanly to Path C on epoch >= 1 (c0 >= 65536)!
+        //   - Strict < half_blk_bytes (half_tile_bytes = 262,144 B): triggers tiled wave fallback!
+        {
+            const uint32_t K = 512u, T = 512u, log_t = 9u;
+            const size_t S = 2048u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x10090001ull);
+            const size_t half_blk_bytes = size_t{4u} * (T >> 1u) * size_t{512u};   // 524,288 B
+            const size_t half_tile_bytes = size_t{4u} * (T >> 1u) * size_t{256u};  // 262,144 B
+            for (FountainCachePolicy pol :
+                 {FountainCachePolicy::Full, FountainCachePolicy::NoDfs}) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                Workspace tight_sc(half_blk_bytes);
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                const size_t L = enc.plane_bytes();
+                std::vector<uint8_t> bbuf(256u * wl), oracle(wl), single(wl);
+                std::vector<uint8_t*> bptrs(256u);
+                for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+                for (uint32_t c0 : {uint32_t{512u}, uint32_t{768u}, uint32_t{65536u},
+                                    uint32_t{65536u + 512u}}) {
+                    tight_sc.reset();
+                    REQUIRE(enc.emit_repair_batch(c0 - T, 256u, bptrs.data(), tight_sc) ==
+                            Status::Ok);
+                    for (uint32_t i : {uint32_t{0u}, uint32_t{127u}, uint32_t{255u}}) {
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c0 + i, oracle.data());
+                        REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                    }
+                    if (pol == FountainCachePolicy::Full || c0 < 65536u) {
+                        // Prove Full (all epochs) & NoDfs ep0 retained the leaf (0 scratch)!
+                        REQUIRE(enc.emit_repair((c0 + 17u) - T, single.data(), zero_scr) ==
+                                Status::Ok);
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c0 + 17u, oracle.data());
+                        REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+                        std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                        QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+                        REQUIRE(enc.emit_repair_planes((c0 + 199u) - T, qv, zero_scr) ==
+                                Status::Ok);
+                        fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, wl,
+                                                  single.data());
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c0 + 199u,
+                                                     oracle.data());
+                        REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+                    } else {
+                        // NoDfs epoch >= 1 falls back cleanly to Path C (no leaf retained).
+                        REQUIRE(enc.emit_repair((c0 + 17u) - T, single.data(), zero_scr) ==
+                                Status::WorkspaceTooSmall);
+                    }
+                }
+                // Strict < half_blk_bytes (exact half_tile_bytes): exercises tiled Path C fallback!
+                Workspace tile_sc(half_tile_bytes);
+                ScopedEncDiag diag;
+                tile_sc.reset();
+                // Single cold Tier-3 packet (ep_span == 1 < 16) forces Path C tiled wave on BOTH!
+                REQUIRE(enc.emit_repair_batch((2u << 16u) - T, 1u, bptrs.data(), tile_sc) ==
+                        Status::Ok);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagMinimalTiled) > 0u);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, 2u << 16u, oracle.data());
+                REQUIRE(std::memcmp(bptrs[0], oracle.data(), wl) == 0);
+            }
+        }
+
+        // Astra T4-P0-1: Atomic aligned scratch admission — 1B-misaligned 262,145 B scratch
+        // (remaining() == 262,144 == half_tile_bytes, aligned remaining == 262,081) MUST return
+        // WorkspaceTooSmall BEFORE writing ANY of the 17 outputs or mutating cache state!
+        {
+            const uint32_t K = 512u, T = 512u, log_t = 9u;
+            const size_t S = 2048u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x04000001ull);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            const size_t half_tile_bytes = size_t{4u} * (T >> 1u) * size_t{256u};  // 262,144 B
+            std::vector<uint8_t> prime_buf(256u * wl), out_buf(17u * wl, 0xA5u), oracle(wl),
+                probe(wl);
+            std::vector<uint8_t*> prime_p(256u), out_p(17u);
+            for (uint32_t i = 0u; i < 256u; ++i) prime_p[i] = prime_buf.data() + i * wl;
+            for (uint32_t i = 0u; i < 17u; ++i) out_p[i] = out_buf.data() + i * wl;
+
+            // Prime leaf [512, 768) BEFORE the misaligned call so we also prove zero eviction of
+            // previously cached valid Full DFS state on transactional rejection!
+            Workspace prime_sc(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 1u, FountainCachePolicy::Full));
+            REQUIRE(enc.emit_repair_batch(0u, 256u, prime_p.data(), prime_sc) == Status::Ok);
+            REQUIRE(enc.emitted_repairs() == 256u);
+
+            void* ext_raw = aligned_alloc_bytes(half_tile_bytes + 1u, kWorkspaceAlignment);
+            REQUIRE(ext_raw != nullptr);
+            {
+                Workspace ext_sc = Workspace::from_external(ext_raw, half_tile_bytes + 1u);
+                REQUIRE(ext_sc.alloc_bytes(1u, 1u) != nullptr);
+                REQUIRE(ext_sc.remaining() == half_tile_bytes);
+                REQUIRE(enc.emit_repair_batch(65520u - T, 17u, out_p.data(), ext_sc) ==
+                        Status::WorkspaceTooSmall);
+                REQUIRE(enc.emitted_repairs() == 256u);
+                // Zero bytes clobbered across all 17 output slots!
+                for (uint8_t b : out_buf) {
+                    REQUIRE(b == 0xA5u);
+                }
+                // Zero eviction of primed leaf: zero-scratch replay of index 17 MUST still hit!
+                REQUIRE(enc.emit_repair(17u, probe.data(), zero_scr) == Status::Ok);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 17u, oracle.data());
+                REQUIRE(std::memcmp(probe.data(), oracle.data(), wl) == 0);
+                // Zero cache promotion of failed batch: zero-scratch probe of 65520 must still miss!
+                REQUIRE(enc.emit_repair(65520u - T, probe.data(), zero_scr) ==
+                        Status::WorkspaceTooSmall);
+            }
+            aligned_free_bytes(ext_raw);
+
+            // Adding 63 bytes of alignment slack (aligned remaining == exact half_tile_bytes)
+            // MUST now succeed atomically across all 17 outputs (16 Tier-2 + 1 cold Tier-3)!
+            void* ok_raw = aligned_alloc_bytes(half_tile_bytes + kWorkspaceAlignment,
+                                               kWorkspaceAlignment);
+            REQUIRE(ok_raw != nullptr);
+            {
+                Workspace ok_sc =
+                    Workspace::from_external(ok_raw, half_tile_bytes + kWorkspaceAlignment);
+                REQUIRE(ok_sc.alloc_bytes(1u, 1u) != nullptr);
+                REQUIRE(enc.emit_repair_batch(65520u - T, 17u, out_p.data(), ok_sc) == Status::Ok);
+                REQUIRE(enc.emitted_repairs() == 274u);
+                for (uint32_t i = 0u; i < 17u; ++i) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, 65520u + i, oracle.data());
+                    REQUIRE(std::memcmp(out_p[i], oracle.data(), wl) == 0);
+                }
+            }
+            aligned_free_bytes(ok_raw);
+        }
+
+        // Astra T4-P1-1: Full policy zero-scratch backward replay of last batch leaf (epoch 0)
+        // via BOTH emit_repair and emit_repair_planes, plus sequential continuation at +256!
+        {
+            const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+            const size_t S = 1408u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x04010001ull);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 1u, FountainCachePolicy::Full));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+            const size_t L = enc.plane_bytes();
+
+            std::vector<uint8_t> bbuf(256u * wl), single(wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            REQUIRE(enc.emit_repair_batch(0u, 256u, bptrs.data(), sc) == Status::Ok);
+
+            // Backward zero-scratch replay of index 17 (wire + quarter-planes)
+            REQUIRE(enc.emit_repair(17u, single.data(), zero_scr) == Status::Ok);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 17u, oracle.data());
+            REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+            REQUIRE(enc.emit_repair_planes(17u, qv, zero_scr) == Status::Ok);
+            fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, wl,
+                                      single.data());
+            REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+
+            // Forward zero-scratch sequential continuation into next leaf (index 256)
+            REQUIRE(enc.emit_repair(256u, single.data(), zero_scr) == Status::Ok);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 256u, oracle.data());
+            REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+        }
+    }
+
+    // 18b. Incremental c==0 Tensor-Split & Parallel Direct Rebase across ctz(E+1) in {0..15},
+    //      Astra T4-P1-9 (> 2M unwind direct fallback on NoDfs vs 0-unwind c==0 on Full),
+    //      Astra T4-P1-2 (parallel_min_slab_bytes honored), & Astra T4-P1-8 (terminal 0xFFFFFFFF)!
+    {
+        for (uint32_t K : {uint32_t{32u}, uint32_t{256u}, uint32_t{1024u}}) {
+            const uint32_t T = next_pow2(K);
+            const uint32_t log_t = ceil_log2(K);
+            for (size_t S : {size_t{13u}, size_t{1409u}, size_t{4096u}}) {
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x18B0ull ^ (uint64_t(K) << 12u) ^ S);
+                for (FountainCachePolicy pol :
+                     {FountainCachePolicy::NoDfs, FountainCachePolicy::Full}) {
+                    for (uint32_t nt : {uint32_t{1u}, uint32_t{4u}}) {
+                        ParallelForFn pf = (nt == 4u) ? pf4 : ParallelForFn{};
+                        Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                        Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, nt, pol));
+                        FountainEncoder enc;
+                        REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                        REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                        const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                        std::vector<uint8_t> bbuf(64u * wl), oracle(wl);
+                        std::vector<uint8_t*> bptrs(64u);
+                        for (uint32_t i = 0u; i < 64u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+                        // Sequential E -> E+1 across ctz = 0,1,2,3,4,7,15 + final epoch 65534 -> 65535
+                        const uint32_t ep_pairs[] = {0u, 1u, 2u, 3u, 7u, 15u, 127u, 32767u, 65534u};
+                        ScopedEncDiag diag;
+                        for (uint32_t E : ep_pairs) {
+                            const uint32_t c_a = (E == 0u) ? T : (E << 16u);
+                            const uint32_t c_b = (E + 1u) << 16u;
+                            sc.reset();
+                            REQUIRE(enc.emit_repair_batch(c_a - T, 64u, bptrs.data(), sc, pf) ==
+                                    Status::Ok);
+                            sc.reset();
+                            REQUIRE(enc.emit_repair_batch(c_b - T, 64u, bptrs.data(), sc, pf) ==
+                                    Status::Ok);
+                            for (uint32_t i : {uint32_t{0u}, uint32_t{31u}, uint32_t{63u}}) {
+                                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_b + i,
+                                                             oracle.data());
+                                REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                            }
+                        }
+                        REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) > 0u);
+                        REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) > 0u);
+                    }
+                }
+            }
+        }
+
+        // Astra T4-P1-9: K = 4096, S = 1408 — expand all 16 leaves of local_blk 0 in even epoch 2:
+        //   - NoDfs has wf_unwind_rows = 2*M (not < 2*M) -> MUST take direct rebase on epoch 2 -> 3!
+        //   - Full leaves epoch_dual_ untouched (wf_unwind_rows == 0) -> MUST take c == 0 on 2 -> 3!
+        {
+            const uint32_t K = 4096u, T = 4096u, log_t = 12u;
+            const size_t S = 1408u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x18B94096ull);
+            std::vector<uint8_t> bbuf(256u * wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            for (FountainCachePolicy pol :
+                 {FountainCachePolicy::NoDfs, FountainCachePolicy::Full}) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u, pol));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                for (uint32_t lf = 0u; lf < 16u; ++lf) {
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch(((2u << 16u) + lf * 256u) - T, 256u, bptrs.data(),
+                                                  sc) == Status::Ok);
+                }
+                ScopedEncDiag diag;
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch((3u << 16u) - T, 256u, bptrs.data(), sc) ==
+                        Status::Ok);
+                if (pol == FountainCachePolicy::NoDfs) {
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 1u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 0u);
+                } else {
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 1u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 0u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                }
+                for (uint32_t i : {uint32_t{0u}, uint32_t{127u}, uint32_t{255u}}) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, (3u << 16u) + i,
+                                                 oracle.data());
+                    REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                }
+            }
+        }
+
+        // Astra T4-P1-2 & T4R2-P1-2/3/4/7: Parallel slab-floor enforcement across ALL rebase paths:
+        //   1) Column-strip negative (M=512, S=4096, min_slab=16384 -> 0 dispatches)
+        //   2) Column-strip positive (M=512, S=65536, min_slab=32768 -> 15-pkt prime + 1-pkt
+        //      batch so pack_dual_rows makes 0 dispatches; proves BOTH Direct/C0 rebase AND DFS
+        //      each dispatch strictly 2 chunks on 4T!)
+        //   3) Epoch-0 packing (NoDfs/Full, K=512, S=1409, min_slab=SIZE_MAX-63 -> 0 dispatches!)
+        //   4) Row-parallel whole-block & whole-row floor (Full, K=1024, S=1408, min_slab=480576 ->
+        //      blocks 2/2 & postscale 512/511, NEVER 3 chunks!)
+        //   5) Dual-strip Zeta actual-width floor (Scalar, Full, K=512, S=1409, min_slab=768 ->
+        //      dual_wb=706 < 768 keeps top Zeta strictly serial: 2 calls total, not 3!)
+        {
+            const uint32_t K = 512u, T = 512u, log_t = 9u;
+            for (size_t S : {size_t{4096u}, size_t{65536u}}) {
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                FountainConfig cfg{};
+                cfg.parallel_min_slab_bytes = (S == 4096u) ? size_t{16384u} : size_t{32768u};
+                BlockFixture fx;
+                fx.init(K, S, 0x18B20000ull ^ S);
+                Workspace ws(
+                    FountainEncoder::required_workspace_bytes(K, S, cfg, FountainCachePolicy::Full));
+                Workspace sc(
+                    FountainEncoder::required_emit_scratch_bytes(K, S, 4u, FountainCachePolicy::Full));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                std::vector<uint8_t> bbuf(16u * wl), oracle(wl);
+                std::vector<uint8_t*> bptrs(16u);
+                for (uint32_t i = 0u; i < 16u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+                ObservingParallelFor obs{&pool4, 4u};
+                const ParallelForFn obs_pf = obs.fn();
+                ScopedEncDiag diag;
+                // Epoch 2 (Direct) then Epoch 3 (c == 0)
+                for (uint32_t ep : {uint32_t{2u}, uint32_t{3u}}) {
+                    if (S == 4096u) {
+                        obs.calls.store(0u, std::memory_order_relaxed);
+                        obs.max_count.store(0u, std::memory_order_relaxed);
+                        obs.min_count.store(std::numeric_limits<size_t>::max(),
+                                            std::memory_order_relaxed);
+                        sc.reset();
+                        REQUIRE(enc.emit_repair_batch((ep << 16u) - T, 16u, bptrs.data(), sc,
+                                                      obs_pf) == Status::Ok);
+                        REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, (ep << 16u) + 7u,
+                                                     oracle.data());
+                        REQUIRE(std::memcmp(bptrs[7u], oracle.data(), wl) == 0);
+                    } else {
+                        // Prime 15 cold hits serially (Path C, last_t3_hits_ == 15 < 16), then
+                        // trigger rebase + DFS with a 1-packet batch (n_out == 1 < 4 -> 0 packing
+                        // dispatches!). With L=16384 and min_slab=32768 (min_par_cols=8192,
+                        // min_par_dual=16384), BOTH rebase and DFS MUST dispatch exactly 2 chunks!
+                        sc.reset();
+                        REQUIRE(enc.emit_repair_batch((ep << 16u) - T, 15u, bptrs.data(), sc) ==
+                                Status::Ok);
+                        obs.calls.store(0u, std::memory_order_relaxed);
+                        obs.max_count.store(0u, std::memory_order_relaxed);
+                        obs.min_count.store(std::numeric_limits<size_t>::max(),
+                                            std::memory_order_relaxed);
+                        sc.reset();
+                        uint8_t* one_ptr = bptrs[15u];
+                        REQUIRE(enc.emit_repair_batch(((ep << 16u) + 15u) - T, 1u, &one_ptr, sc,
+                                                      obs_pf) == Status::Ok);
+                        REQUIRE(obs.calls.load(std::memory_order_relaxed) == 2u);
+                        REQUIRE(obs.min_count.load(std::memory_order_relaxed) == 2u);
+                        REQUIRE(obs.max_count.load(std::memory_order_relaxed) == 2u);
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, (ep << 16u) + 15u,
+                                                     oracle.data());
+                        REQUIRE(std::memcmp(one_ptr, oracle.data(), wl) == 0);
+                    }
+                }
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 1u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 1u);
+            }
+
+            // T4R2-P1-2: Epoch-0 packing & fused pack+expand MUST honor min_slab = SIZE_MAX - 63!
+            {
+                const size_t S = 1409u;
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                FountainConfig cfg{};
+                cfg.parallel_min_slab_bytes = std::numeric_limits<size_t>::max() - size_t{63u};
+                BlockFixture fx;
+                fx.init(K, S, 0x18B20E00ull);
+                std::vector<uint8_t> bbuf(16u * wl), oracle(wl);
+                std::vector<uint8_t*> bptrs(16u);
+                for (uint32_t i = 0u; i < 16u; ++i) bptrs[i] = bbuf.data() + i * wl;
+                for (FountainCachePolicy pol :
+                     {FountainCachePolicy::NoDfs, FountainCachePolicy::Full}) {
+                    Workspace ws(FountainEncoder::required_workspace_bytes(K, S, cfg, pol));
+                    Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 4u, pol));
+                    FountainEncoder enc;
+                    REQUIRE(enc.reset(K, S, ws, cfg, pol) == Status::Ok);
+                    REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                    const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                    ObservingParallelFor obs{&pool4, 4u};
+                    const ParallelForFn obs_pf = obs.fn();
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch(0u, 16u, bptrs.data(), sc, obs_pf) == Status::Ok);
+                    REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 9u, oracle.data());
+                    REQUIRE(std::memcmp(bptrs[9u], oracle.data(), wl) == 0);
+                }
+            }
+
+            // T4R2-P1-3: Row-parallel Direct & c == 0 enforce floor on smallest whole-block/row!
+            {
+                const uint32_t K3 = 1024u, T3 = 1024u, log_t3 = 10u;
+                const size_t S3 = 1408u;
+                const size_t wl3 = FountainEncoder::max_repair_wire_bytes(S3);
+                FountainConfig cfg{};
+                cfg.parallel_min_slab_bytes = 480576u;
+                BlockFixture fx;
+                fx.init(K3, S3, 0x18B20300ull);
+                Workspace ws(
+                    FountainEncoder::required_workspace_bytes(K3, S3, cfg, FountainCachePolicy::Full));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K3, S3, 4u, FountainCachePolicy::Full));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K3, S3, ws, cfg, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                std::vector<uint8_t> bbuf(16u * wl3), oracle(wl3);
+                std::vector<uint8_t*> bptrs(16u);
+                for (uint32_t i = 0u; i < 16u; ++i) bptrs[i] = bbuf.data() + i * wl3;
+                ObservingParallelFor obs{&pool4, 4u};
+                const ParallelForFn obs_pf = obs.fn();
+                ScopedEncDiag diag;
+                for (uint32_t ep : {uint32_t{2u}, uint32_t{3u}}) {
+                    obs.calls.store(0u, std::memory_order_relaxed);
+                    obs.max_count.store(0u, std::memory_order_relaxed);
+                    obs.min_count.store(std::numeric_limits<size_t>::max(),
+                                        std::memory_order_relaxed);
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch((ep << 16u) - T3, 16u, bptrs.data(), sc,
+                                                  obs_pf) == Status::Ok);
+                    // Both blocks (4 -> 2/2) and postscale (1023/1022 -> 2 chunks) MUST cap at 2!
+                    REQUIRE(obs.calls.load(std::memory_order_relaxed) == 2u);
+                    REQUIRE(obs.min_count.load(std::memory_order_relaxed) == 2u);
+                    REQUIRE(obs.max_count.load(std::memory_order_relaxed) == 2u);
+                    eval_poly_direct_gf32_oracle(poly, K3, T3, log_t3, S3, (ep << 16u) + 11u,
+                                                 oracle.data());
+                    REQUIRE(std::memcmp(bptrs[11u], oracle.data(), wl3) == 0);
+                }
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 1u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 1u);
+            }
+
+            // T4R2-P1-4: Dual-strip Zeta uses actual `dual_wb` (706 < 768 on Scalar -> serial)!
+            {
+                ScopedIsaOverride scalar_guard(IsaLevel::Scalar);
+                REQUIRE(scalar_guard.applied());
+                REQUIRE(active_isa() == IsaLevel::Scalar);
+                const size_t S4 = 1409u;
+                const size_t wl4 = FountainEncoder::max_repair_wire_bytes(S4);
+                FountainConfig cfg{};
+                cfg.parallel_min_slab_bytes = 768u;
+                BlockFixture fx;
+                fx.init(K, S4, 0x18B20400ull);
+                Workspace ws(
+                    FountainEncoder::required_workspace_bytes(K, S4, cfg, FountainCachePolicy::Full));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S4, 4u, FountainCachePolicy::Full));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S4, ws, cfg, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                std::vector<uint8_t> bbuf(16u * wl4), oracle(wl4);
+                std::vector<uint8_t*> bptrs(16u);
+                for (uint32_t i = 0u; i < 16u; ++i) bptrs[i] = bbuf.data() + i * wl4;
+                ObservingParallelFor obs{&pool4, 4u};
+                const ParallelForFn obs_pf = obs.fn();
+                ScopedEncDiag diag;
+                for (uint32_t ep : {uint32_t{2u}, uint32_t{3u}}) {
+                    obs.calls.store(0u, std::memory_order_relaxed);
+                    obs.max_count.store(0u, std::memory_order_relaxed);
+                    obs.min_count.store(std::numeric_limits<size_t>::max(),
+                                        std::memory_order_relaxed);
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch((ep << 16u) - T, 16u, bptrs.data(), sc,
+                                                  obs_pf) == Status::Ok);
+                    // Only Step 1 (blocks) + Step 3 (postscale) dispatch; top Zeta stays serial!
+                    REQUIRE(obs.calls.load(std::memory_order_relaxed) == 2u);
+                    if (ep == 2u) {
+                        REQUIRE(obs.min_count.load(std::memory_order_relaxed) == 4u);
+                        REQUIRE(obs.max_count.load(std::memory_order_relaxed) == 4u);
+                    } else {
+                        REQUIRE(obs.min_count.load(std::memory_order_relaxed) == 2u);
+                        REQUIRE(obs.max_count.load(std::memory_order_relaxed) == 4u);
+                    }
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S4, (ep << 16u) + 5u,
+                                                 oracle.data());
+                    REQUIRE(std::memcmp(bptrs[5u], oracle.data(), wl4) == 0);
+                }
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 1u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 1u);
+            }
+        }
+
+        // Astra T4-P1-8: Terminal epoch 65535 exact 0xFFFFFF00..0xFFFFFFFF leaf under Full K=1024!
+        {
+            const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0xFFFFFF00ull);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 4u, FountainCachePolicy::Full));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+            std::vector<uint8_t> bbuf(256u * wl), single(wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            const uint32_t term_base = 0xFFFFFF00u;
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(term_base - T, 256u, bptrs.data(), sc, pf4) ==
+                    Status::Ok);
+            for (uint32_t i : {uint32_t{0u}, uint32_t{128u}, uint32_t{255u}}) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, term_base + i, oracle.data());
+                REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+            }
+            // Zero-scratch replay of exact 0xFFFFFFFF from persistent dfs_dual_!
+            REQUIRE(enc.emit_repair(0xFFFFFFFFu - T, single.data(), zero_scr) == Status::Ok);
+            REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+        }
+    }
+
+    // 18c. Mid-Run ISA Switching During Active Wavefront (NoDfs) & Out-of-Place DFS (Full)
+    //      + T > 65536 (outer_h == 2) Epoch Transitions (Astra T4-P0-4 & P2-3: odd L=2049,
+    //      inline byte verification at leaves 144, 145, 154, 155)!
+    {
+        struct IsaStreamCase { uint32_t K; size_t S; };
+        const IsaStreamCase icases[] = {
+            {1024u, 1409u},  // odd S (L = 353)
+            {1024u, 8192u},  // aligned large S (L = 2048)
+            {1024u, 8193u},  // odd L = 2049 (Astra P2-3)
+        };
+        const IsaLevel orig_isa = active_isa();
+        ScopedIsaOverride restore_guard(orig_isa);
+        for (const auto& ic : icases) {
+            const uint32_t K = ic.K, T = next_pow2(K), log_t = ceil_log2(K);
+            const size_t S = ic.S;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x18C0ull ^ S);
+            for (FountainCachePolicy pol :
+                 {FountainCachePolicy::NoDfs, FountainCachePolicy::Full}) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 4u, pol));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                std::vector<uint8_t> bbuf(256u * wl), oracle(wl);
+                std::vector<uint8_t*> bptrs(256u);
+                for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+                // Switch ISA mid-stream at leaf 145 -> Scalar and back at leaf 155 -> orig_isa,
+                // verifying EVERY transition leaf (144, 145, 154, 155) inline against oracle!
+                for (uint32_t lf = 140u; lf <= 160u; ++lf) {
+                    if (lf == 145u) {
+                        REQUIRE(set_forced_isa(IsaLevel::Scalar));
+                        REQUIRE(active_isa() == IsaLevel::Scalar);
+                    } else if (lf == 155u) {
+                        REQUIRE(set_forced_isa(orig_isa));
+                        REQUIRE(active_isa() == orig_isa);
+                    }
+                    const uint32_t leaf_coord = (1u << 16u) + lf * 256u;
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch(leaf_coord - T, 256u, bptrs.data(), sc,
+                                                  (lf & 1u) ? pf4 : ParallelForFn{}) == Status::Ok);
+                    if (lf == 144u || lf == 145u || lf == 154u || lf == 155u) {
+                        for (uint32_t i : {uint32_t{0u}, uint32_t{111u}, uint32_t{255u}}) {
+                            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, leaf_coord + i,
+                                                         oracle.data());
+                            REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                        }
+                    }
+                }
+                REQUIRE(set_forced_isa(orig_isa));
+                // Transition to epoch 2 (Direct) and epoch 3 (c == 0) and verify bytes!
+                for (uint32_t ep : {uint32_t{2u}, uint32_t{3u}}) {
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch((ep << 16u) - T, 256u, bptrs.data(), sc, pf4) ==
+                            Status::Ok);
+                    for (uint32_t i : {uint32_t{0u}, uint32_t{111u}, uint32_t{255u}}) {
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, (ep << 16u) + i,
+                                                     oracle.data());
+                        REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                    }
+                }
+            }
+        }
+        REQUIRE(set_forced_isa(orig_isa));
+
+        // T > 65536 (outer_h == 2): K = 65537, S = 13 epoch 2 -> epoch 3 on BOTH Full & NoDfs
+        // (must use Direct rebase since log_t_ > 16!).
+        {
+            const uint32_t K = 65537u, T = next_pow2(K), log_t = ceil_log2(K);
+            const size_t S = 13u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x18C65537ull);
+            std::vector<uint8_t> bbuf(256u * wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            for (FountainCachePolicy pol :
+                 {FountainCachePolicy::Full, FountainCachePolicy::NoDfs}) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u, pol));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                ScopedEncDiag diag;
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch((2u << 16u) - T, 256u, bptrs.data(), sc) ==
+                        Status::Ok);
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch((3u << 16u) - T, 256u, bptrs.data(), sc) ==
+                        Status::Ok);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 2u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 0u);
+                for (uint32_t i : {uint32_t{0u}, uint32_t{128u}, uint32_t{255u}}) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, (3u << 16u) + i,
+                                                 oracle.data());
+                    REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                }
+            }
+        }
+    }
+
+    // 18d. Option 3B V1-Wire-Exact Non-Pow2 Dyadic Quotient Setup Fastpath:
+    //      - Coefficient bit-identity vs out-of-order streaming + zero trailing padding
+    //      - Astra T4-P1-10: {4352, 8192} (256 * 2112 = 540,672 B > 512 KiB) proven via whitebox
+    //        kEncDiagQuotMOuter > 0 (and kEncDiagQuotKOuter > 0 on L2-hot cases)!
+    //      - Astra T4-P1-11: K=65538 (p=16 full upper GF32), K=131073 (p=17 lower GF32), AND
+    //        source-anchored FountainDecoder roundtrips recovering original unencoded sources!
+    {
+        struct QuotCase { uint32_t K; size_t S; bool expect_m_outer; };
+        const QuotCase qcases[] = {
+            {1025u,   1u,    false},
+            {1027u,   13u,   false},
+            {1152u,   1409u, false},  // r == T_2 / 8 boundary (q_log == p - 3)
+            {4097u,   1409u, false},
+            {4352u,   8192u, true},   // Astra T4-P1-10: 256 * 2112 = 540,672 B > 512 KiB -> m-outer!
+            {16385u,  13u,   false},
+            {65537u,  13u,   false},
+            {65538u,  13u,   false},  // Astra T4-P1-11: p=16 full upper GF32 (q_log=1)
+            {65636u,  13u,   false},
+            {131073u, 13u,   false},  // Astra T4-P1-11: p=17 lower GF32 transform
+        };
+        for (const auto& qc : qcases) {
+            const uint32_t K = qc.K, T = next_pow2(K);
+            const size_t S = qc.S;
+            BlockFixture fx;
+            fx.init(K, S, 0x18D0ull ^ (uint64_t(K) << 16u) ^ S);
+
+            // Reference via streaming add_source_packet (out-of-order: evens descending, then odds)
+            Workspace ws_stream(
+                FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal));
+            FountainEncoder enc_stream;
+            REQUIRE(enc_stream.reset(K, S, ws_stream, FountainCachePolicy::Minimal) == Status::Ok);
+            for (uint32_t i = K; i-- > 0u;) {
+                if ((i & 1u) == 0u) {
+                    REQUIRE(enc_stream.add_source_packet(i, fx.src_ptrs[i]) == Status::Ok);
+                }
+            }
+            for (uint32_t i = 1u; i < K; i += 2u) {
+                REQUIRE(enc_stream.add_source_packet(i, fx.src_ptrs[i]) == Status::Ok);
+            }
+            REQUIRE(enc_stream.finalize_source(pf4) == Status::Ok);
+            const ConstQuarterPlaneView p_ref = enc_stream.polynomial_planes();
+            const size_t L = enc_stream.plane_bytes();
+            const size_t rs = p_ref.stride_bytes;
+
+            for (uint32_t nt : {uint32_t{1u}, uint32_t{4u}}) {
+                ParallelForFn pf = (nt == 4u) ? pf4 : ParallelForFn{};
+                Workspace ws_bulk(
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal));
+                FountainEncoder enc_bulk;
+                REQUIRE(enc_bulk.reset(K, S, ws_bulk, FountainCachePolicy::Minimal) == Status::Ok);
+                ScopedEncDiag diag;
+                REQUIRE(enc_bulk.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                if (qc.expect_m_outer) {
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagQuotMOuter) == 1u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagQuotKOuter) == 0u);
+                } else {
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagQuotKOuter) == 1u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagQuotMOuter) == 0u);
+                }
+                const ConstQuarterPlaneView p_got = enc_bulk.polynomial_planes();
+                REQUIRE(p_got.plane_bytes == L);
+                REQUIRE(p_got.stride_bytes == rs);
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    REQUIRE(p_got.plane[q] != nullptr);
+                    for (uint32_t r = 0u; r < T; ++r) {
+                        const size_t off = static_cast<size_t>(r) * rs;
+                        REQUIRE(std::memcmp(p_got.plane[q] + off, p_ref.plane[q] + off, L) == 0);
+                        for (size_t b = L; b < rs; ++b) {
+                            REQUIRE(p_got.plane[q][off + b] == 0u);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Astra T4-P1-11: Source-anchored FountainDecoder end-to-end recovery back to original
+        // unencoded source bytes for r > 1 & GF32 Option 3B quotient cases!
+        struct DecAnchorCase { uint32_t K; size_t S; };
+        const DecAnchorCase dcases[] = {
+            {1152u,   1409u},
+            {4352u,   1409u},
+            {65538u,  13u},
+            {65636u,  13u},
+            {131073u, 13u},
+        };
+        for (const auto& dc : dcases) {
+            BlockFixture fx;
+            fx.init(dc.K, dc.S, 0x18DAull ^ (uint64_t(dc.K) << 8u) ^ dc.S);
+            std::vector<uint8_t> lost(dc.K, 0u);
+            const uint32_t p2 = next_pow2(dc.K) >> 1u;
+            const uint32_t drop_idx[] = {0u, 1u, 17u, p2 - 1u, p2, dc.K - 1u};
+            uint32_t e0 = 0u;
+            for (uint32_t idx : drop_idx) {
+                if (idx < dc.K && !lost[idx]) {
+                    lost[idx] = 1u;
+                    ++e0;
+                }
+            }
+            std::vector<uint32_t> reps(e0);
+            for (uint32_t i = 0u; i < e0; ++i) {
+                reps[i] = i;
+            }
+            const auto stats = run_roundtrip(fx, lost, reps, FountainConfig{}, pf4, true, false);
+            REQUIRE(stats.lost_source_count == e0);
+            REQUIRE(stats.repair_used_count == e0);
+        }
+    }
+
+    // 18e. Minimal 256 B / 128 B Column-Tiled Scratch:
+    //      Exact RAM drop, LP64/ILP32-safe overflow & sm <= sf grid (Astra T4-P1-4),
+    //      K=65536 S=513 128 B cap execution + K=1 zero-scratch vs source + 4T ObservingParallelFor
+    //      (Astra T4-P1-13), odd-S Tier-1 overrun canaries (Astra T4-P1-14), across
+    //      emit_repair / emit_repair_planes / emit_repair_batch (Astra P2-4)!
+    {
+        // Exact RAM reduction bounds (Astra T4-P1-4: handle LP64 vs ILP32 overflow sentinels cleanly)
+        const size_t sc_min_1t = FountainEncoder::required_emit_scratch_bytes(
+            16384u, 65536u, 1u, FountainCachePolicy::Minimal);
+        const size_t sc_full_1t = FountainEncoder::required_emit_scratch_bytes(
+            16384u, 65536u, 1u, FountainCachePolicy::Full);
+        REQUIRE(sc_min_1t > 0u);
+        REQUIRE(sc_min_1t <= size_t{17u} * 1024u * 1024u);  // 16 MiB + 256 B vs 1,028 MiB Full!
+        REQUIRE(sc_min_1t * 60u < sc_full_1t);
+
+        const size_t sc_min_65k_8t = FountainEncoder::required_emit_scratch_bytes(
+            65537u, 65536u, 8u, FountainCachePolicy::Minimal);
+#if SIZE_MAX > UINT32_MAX
+        REQUIRE(sc_min_65k_8t > 0u);
+        REQUIRE(sc_min_65k_8t <= size_t{513u} * 1024u * 1024u);  // 512 MiB vs 65,792 MiB!
+#else
+        // On ILP32, 4 * T(131072) * row_stride(16448) > UINT32_MAX -> overflow sentinel 0!
+        REQUIRE(sc_min_65k_8t == 0u);
+#endif
+
+        // Unconditional Minimal <= Full scratch invariant across broad (K, S, N) grid
+        for (uint32_t K : {uint32_t{1u}, uint32_t{2u}, uint32_t{17u}, uint32_t{256u},
+                           uint32_t{512u}, uint32_t{1025u}, uint32_t{16384u}, uint32_t{65537u}}) {
+            for (size_t S : {size_t{1u}, size_t{13u}, size_t{1001u}, size_t{1409u}, size_t{2048u},
+                             size_t{65536u}}) {
+                for (uint32_t N : {uint32_t{0u}, uint32_t{1u}, uint32_t{4u}, uint32_t{8u}}) {
+                    const size_t sm = FountainEncoder::required_emit_scratch_bytes(
+                        K, S, N, FountainCachePolicy::Minimal);
+                    const size_t sn = FountainEncoder::required_emit_scratch_bytes(
+                        K, S, N, FountainCachePolicy::NoDfs);
+                    const size_t sf = FountainEncoder::required_emit_scratch_bytes(
+                        K, S, N, FountainCachePolicy::Full);
+                    REQUIRE(sn == sf);
+#if SIZE_MAX > UINT32_MAX
+                    REQUIRE(sm > 0u);
+                    REQUIRE(sf > 0u);
+                    REQUIRE(sm <= sf);
+#else
+                    if (K == 16384u && S == 65536u && N >= 4u) {
+                        REQUIRE(sf == 0u);
+                        REQUIRE(sm > 0u);
+                    } else if (sf > 0u) {
+                        REQUIRE(sm > 0u);
+                        REQUIRE(sm <= sf);
+                    }
+#endif
+                }
+            }
+        }
+
+        // Astra T4-P1-13: Minimal K = 1 zero-scratch emit_repair / emit_repair_planes /
+        // emit_repair_batch compared directly against original source bytes!
+        {
+            const uint32_t K = 1u;
+            const size_t S = 1409u;
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x18E00001ull);
+            Workspace ws(
+                FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const size_t L = enc.plane_bytes();
+
+            // Tier-1 single (coord=1, exact S bytes) with canary check
+            std::vector<uint8_t> single(wl_max, 0xCDu);
+            size_t gw = 0u;
+            REQUIRE(enc.emit_repair(0u, single.data(), zero_scr, &gw) == Status::Ok);
+            REQUIRE(gw == S);
+            REQUIRE(std::memcmp(single.data(), fx.src_ptrs[0], S) == 0);
+            for (size_t b = S; b < wl_max; ++b) {
+                REQUIRE(single[b] == 0xCDu);
+            }
+
+            // Tier-1 batch (coords 1..4) with zero scratch + canary check
+            std::vector<uint8_t> bbuf(4u * wl_max, 0xCDu);
+            std::vector<uint8_t*> bptrs(4u);
+            for (uint32_t i = 0u; i < 4u; ++i) bptrs[i] = bbuf.data() + i * wl_max;
+            REQUIRE(enc.emit_repair_batch(0u, 4u, bptrs.data(), zero_scr) == Status::Ok);
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                REQUIRE(std::memcmp(bptrs[i], fx.src_ptrs[0], S) == 0);
+                for (size_t b = S; b < wl_max; ++b) {
+                    REQUIRE(bptrs[i][b] == 0xCDu);
+                }
+            }
+
+            // Quarter-planes with zero scratch
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+            REQUIRE(enc.emit_repair_planes(0u, qv, zero_scr) == Status::Ok);
+            fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, S,
+                                      single.data());
+            REQUIRE(std::memcmp(single.data(), fx.src_ptrs[0], S) == 0);
+        }
+
+        // Bit-exact Minimal column-tiled parity across Tier 1 (odd S with canary overrun guards!),
+        // Tier 2, Tier 3, 1T & 4T (with ObservingParallelFor multi-worker assertion)!
+        struct MinCase { uint32_t K; size_t S; };
+        const MinCase mcases[] = {
+            {17u,   1001u},  // Tier 1 odd S (L=251 -> 1 tile) + Tier 2/3
+            {17u,   1409u},  // Tier 1 odd S (L=353 -> 2 tiles: 256 + 97, clamps odd tail!)
+            {512u,  4099u},  // Tier 2/3 odd S (L=1025 -> 5 tiles: 4x256 + 1!)
+            {1025u, 8192u},  // Tier 2/3 large S (L=2048 -> 8 tiles, parallel column-tile 4T!)
+        };
+        for (const auto& mc : mcases) {
+            const uint32_t K = mc.K, T = next_pow2(K), log_t = ceil_log2(K);
+            const size_t S = mc.S;
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x18E0ull ^ (uint64_t(K) << 16u) ^ S);
+
+            for (uint32_t nt : {uint32_t{1u}, uint32_t{4u}}) {
+                ObservingParallelFor obs{&pool4, 4u};
+                ParallelForFn pf = (nt == 4u) ? obs.fn() : ParallelForFn{};
+                Workspace ws(
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, nt, FountainCachePolicy::Minimal));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Minimal) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), (nt == 4u) ? pf4 : ParallelForFn{}) ==
+                        Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                const size_t L = enc.plane_bytes();
+
+                std::vector<uint8_t> bbuf(64u * wl_max), oracle(wl_max), single(wl_max);
+                std::vector<uint8_t*> bptrs(64u);
+                for (uint32_t i = 0u; i < 64u; ++i) bptrs[i] = bbuf.data() + i * wl_max;
+
+                // Batch across Tier 1 (if T<256), Tier 2, Tier 3, and 4B+333
+                for (uint32_t c0 : {T, (T < 256u) ? uint32_t{256u} : (2u * T), uint32_t{65536u},
+                                    uint32_t{4000000333u}}) {
+                    // Astra T4-P1-14: prefill all slots with 0xCD canary to catch Tier-1 overruns!
+                    std::fill(bbuf.begin(), bbuf.end(), uint8_t{0xCDu});
+                    obs.calls.store(0u, std::memory_order_relaxed);
+                    obs.max_count.store(0u, std::memory_order_relaxed);
+                    ScopedEncDiag diag;
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch(c0 - T, 64u, bptrs.data(), sc, pf) == Status::Ok);
+                    if (L > 256u) {
+                        REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagMinimalTiled) > 0u);
+                    }
+                    if (nt == 4u && K == 1025u && S == 8192u) {
+                        // Astra T4-P1-13: prove 4T tiled emission actually dispatched >= 2 workers!
+                        REQUIRE(obs.calls.load(std::memory_order_relaxed) > 0u);
+                        REQUIRE(obs.max_count.load(std::memory_order_relaxed) >= 2u);
+                    }
+                    for (uint32_t i : {uint32_t{0u}, uint32_t{31u}, uint32_t{63u}}) {
+                        const size_t wli =
+                            FountainEncoder::repair_wire_bytes_for_index(S, K, (c0 - T) + i);
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c0 + i, oracle.data());
+                        REQUIRE(std::memcmp(bptrs[i], oracle.data(), wli) == 0);
+                        for (size_t b = wli; b < wl_max; ++b) {
+                            REQUIRE(bptrs[i][b] == 0xCDu);
+                        }
+                    }
+                    // Single emit_repair with canary guard + emit_repair_planes
+                    std::fill(single.begin(), single.end(), uint8_t{0xCDu});
+                    sc.reset();
+                    size_t gw = 0u;
+                    REQUIRE(enc.emit_repair(c0 - T, single.data(), sc, &gw) == Status::Ok);
+                    const size_t w0 = FountainEncoder::repair_wire_bytes_for_index(S, K, c0 - T);
+                    REQUIRE(gw == w0);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c0, oracle.data());
+                    REQUIRE(std::memcmp(single.data(), oracle.data(), w0) == 0);
+                    for (size_t b = w0; b < wl_max; ++b) {
+                        REQUIRE(single[b] == 0xCDu);
+                    }
+
+                    std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                    QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_planes(c0 - T, qv, sc) == Status::Ok);
+                    fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, w0,
+                                              single.data());
+                    REQUIRE(std::memcmp(single.data(), oracle.data(), w0) == 0);
+                }
+                // zero_scr still strictly rejected for K > 1
+                REQUIRE(enc.emit_repair(0u, single.data(), zero_scr) == Status::WorkspaceTooSmall);
+                REQUIRE(enc.emit_repair_batch(0u, 8u, bptrs.data(), zero_scr, pf) ==
+                        Status::WorkspaceTooSmall);
+            }
+        }
+
+        // Astra T4-P1-13: Minimal K = 65536, S = 513 (row_stride = 192 > 128 -> binds the 128 B
+        // tile cap!) executed for batch, packed single, and quarter-planes at exact advertised ws!
+        {
+            const uint32_t K = 65536u, T = 65536u, log_t = 16u;
+            const size_t S = 513u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x18E65536ull);
+            const size_t ws_req =
+                FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal);
+            const size_t sc_req = FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::Minimal);
+            // Advertised scratch uses 128 B cap: 4 * 65536 * 128 + 256 = 33,554,688 B (< 48 MiB)
+            REQUIRE(sc_req <= size_t{34u} * 1024u * 1024u);
+            Workspace ws(ws_req);
+            Workspace sc(sc_req);
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+            const size_t L = enc.plane_bytes();
+
+            std::vector<uint8_t> bbuf(16u * wl), single(wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(16u);
+            for (uint32_t i = 0u; i < 16u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            ScopedEncDiag diag;
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(0u, 16u, bptrs.data(), sc) == Status::Ok);
+            for (uint32_t i : {uint32_t{0u}, uint32_t{7u}, uint32_t{15u}}) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + i, oracle.data());
+                REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+            }
+            sc.reset();
+            size_t gw = 0u;
+            REQUIRE(enc.emit_repair(9u, single.data(), sc, &gw) == Status::Ok);
+            REQUIRE(gw == wl);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 9u, oracle.data());
+            REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+            sc.reset();
+            REQUIRE(enc.emit_repair_planes(9u, qv, sc) == Status::Ok);
+            fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, wl,
+                                      single.data());
+            REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+            REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagMinimalTiled) >= 3u);
+        }
+
+        // Code P2-3 regression: Minimal K = 512, S = 2049 (L = 513 = 2*256 + 1B tail tile) on 4T
+        // absorbs the 1-byte tail tile into the last worker so every worker runs >= 256 B!
+        {
+            const uint32_t K = 512u, T = 512u, log_t = 9u;
+            const size_t S = 2049u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x18E02049ull);
+            Workspace ws(
+                FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 4u, FountainCachePolicy::Minimal));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+            std::vector<uint8_t> bbuf(16u * wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(16u);
+            for (uint32_t i = 0u; i < 16u; ++i) bptrs[i] = bbuf.data() + i * wl;
+            ObservingParallelFor obs{&pool4, 4u};
+            const ParallelForFn obs_pf = obs.fn();
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch((2u << 16u) - T, 16u, bptrs.data(), sc, obs_pf) ==
+                    Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) == 1u);
+            REQUIRE(obs.min_count.load(std::memory_order_relaxed) == 2u);
+            REQUIRE(obs.max_count.load(std::memory_order_relaxed) == 2u);
+            for (uint32_t i : {uint32_t{0u}, uint32_t{7u}, uint32_t{15u}}) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, (2u << 16u) + i, oracle.data());
+                REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 19: Wave B-2D (R2-U2) Multi-Radix R8/R4/R2 DFS, L3 Frontier Checkpoint,
+//          Zero-Scratch All-Resident Replay, Carbon #1151 & Astra #1154 Contracts
+// ============================================================================
+void test_wave_b2d_r2_u2_multi_radix_dfs_and_frontier() {
+    using namespace serval;
+    std::printf("[Test 19] Wave B-2D (R2-U2): Multi-Radix DFS, L3 Frontier, Guardrails & P2-1...\n");
+    ThreadPool pool4(4u);
+    const ParallelForFn pf4 = pool4.parallel_for_fn();
+    Workspace zero_scr;
+
+    // 19a. Exhaustive log_m in [9..16] multi-radix schedule parity (R2/R4/R8, tiny-S NoDfs R2-root,
+    //      Epoch 0 Pair6 pack+butterfly, Epoch 2 Direct, Epoch 3 c==0, bulk frontier, adaptive
+    //      sequential streaming frontier, cold short-burst zero-tax, and backward/mid seeks).
+    {
+        struct SchedCase {
+            uint32_t K;
+            size_t S;
+            bool check_4t;
+            bool check_ep0;
+            bool expect_r8_full;
+            bool expect_r8_nodfs;
+        };
+        const SchedCase scases[] = {
+            // log_m=9 (outer=1: [1])
+            {512u,   64u,   true,  true,  false, false},
+            {512u,   1409u, true,  true,  false, false},
+            // log_m=10 (outer=2: Full=[2], NoDfs S=64=[1,1] + root frontier, NoDfs S=1409=[2])
+            {1024u,  64u,   true,  true,  false, false},
+            {1024u,  1409u, true,  true,  false, false},
+            {1024u,  8193u, true,  false, false, false},
+            // log_m=11 (outer=3: Full=[3], NoDfs S=64=[1,2], NoDfs S=1409=[3])
+            {2048u,  64u,   true,  true,  true,  false},
+            {2048u,  1409u, true,  true,  true,  true},
+            // log_m=12 (outer=4: Full=[2,2], NoDfs S=64=[1,3] (R8!), NoDfs S=1409=[2,2])
+            {4096u,  64u,   true,  true,  false, true},
+            {4096u,  1409u, true,  true,  false, false},
+            {4096u,  8193u, true,  false, false, false},
+            // log_m=13 (outer=5: [2,3])
+            {8192u,  64u,   true,  true,  true,  true},
+            {8192u,  1409u, true,  true,  true,  true},
+            // log_m=14 (outer=6: [3,3])
+            {16384u, 64u,   true,  true,  true,  true},
+            {16384u, 1409u, true,  true,  true,  true},
+            // log_m=15 (outer=7: [2,2,3], incl. Epoch 0 Pair6 M=32768!)
+            {32768u, 64u,   true,  true,  true,  true},
+            {32768u, 1409u, false, true,  true,  true},
+            // log_m=16 (outer=8: [2,3,3])
+            {65536u, 64u,   true,  false, true,  true},
+        };
+
+        for (const auto& tc : scases) {
+            const uint32_t K = tc.K;
+            const uint32_t T = next_pow2(K);
+            const uint32_t log_t = ceil_log2(K);
+            const size_t S = tc.S;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x19A00000ull ^ (uint64_t(K) << 16u) ^ S);
+
+            for (FountainCachePolicy pol :
+                 {FountainCachePolicy::Full, FountainCachePolicy::NoDfs}) {
+                const uint32_t max_nt = tc.check_4t ? 4u : 1u;
+                for (uint32_t nt = 1u; nt <= max_nt; nt += 3u) {
+                    const ParallelForFn pf = (nt == 4u) ? pf4 : ParallelForFn{};
+                    Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                    Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, nt, pol));
+                    FountainEncoder enc;
+                    REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                    REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                    const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                    const uint32_t bulk_n = std::min<uint32_t>(T, 2048u);
+                    std::vector<uint8_t> bbuf(static_cast<size_t>(bulk_n) * wl);
+                    std::vector<uint8_t*> bptrs(bulk_n);
+                    for (uint32_t i = 0u; i < bulk_n; ++i) bptrs[i] = bbuf.data() + i * wl;
+                    std::vector<uint8_t> oracle(wl);
+
+                    auto verify_pts = [&](uint32_t c0, uint32_t cnt) {
+                        const uint32_t pts[] = {
+                            0u,
+                            (cnt > 256u) ? 255u : (cnt - 1u),
+                            (cnt > 256u) ? 256u : (cnt / 2u),
+                            cnt - 1u,
+                        };
+                        uint32_t prev = ~uint32_t{0u};
+                        for (uint32_t i : pts) {
+                            if (i == prev || i >= cnt) continue;
+                            prev = i;
+                            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c0 + i,
+                                                         oracle.data());
+                            REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                        }
+                    };
+
+                    // (1) Epoch 0 (Pair6 rad=1/2/3 + canonical M=1024/2048 root frontier)
+                    if (tc.check_ep0 && T < 65536u) {
+                        const uint32_t ep0_n = std::min<uint32_t>(256u, T - 1u);
+                        sc.reset();
+                        REQUIRE(enc.emit_repair_batch(0u, ep0_n, bptrs.data(), sc, pf) ==
+                                Status::Ok);
+                        verify_pts(T, ep0_n);
+                        // Second leaf in Epoch 0 (promotes sequential frontier on Full for T>=4096)
+                        if (T >= 1024u) {
+                            sc.reset();
+                            REQUIRE(enc.emit_repair_batch(256u, 256u, bptrs.data(), sc, pf) ==
+                                    Status::Ok);
+                            verify_pts(T + 256u, 256u);
+                        }
+                        // Mid-frontier backward seek on Epoch 0
+                        sc.reset();
+                        REQUIRE(enc.emit_repair_batch(37u, 64u, bptrs.data(), sc, pf) ==
+                                Status::Ok);
+                        verify_pts(T + 37u, 64u);
+                    }
+
+                    // (2) Epoch 2 (Direct): cold short-burst (zero frontier tax on Full!) +
+                    //     sequential streaming promotion + backward/mid-frontier seek + R8 witness
+                    {
+                        const uint32_t e2 = 2u << 16u;
+                        ScopedEncDiag diag;
+                        sc.reset();
+                        REQUIRE(enc.emit_repair_batch(e2 - T, 16u, bptrs.data(), sc, pf) ==
+                                Status::Ok);
+                        verify_pts(e2, 16u);
+                        if (pol == FountainCachePolicy::Full) {
+                            // Cold 16-pkt burst must NEVER pay speculative frontier FFT tax!
+                            REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) ==
+                                             0u);
+                        }
+                        if (pol == FountainCachePolicy::Full) {
+                            if (tc.expect_r8_full) {
+                                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsRadix8) >
+                                                 0u);
+                            } else {
+                                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsRadix8) ==
+                                                 0u);
+                            }
+                        } else {
+                            if (tc.expect_r8_nodfs) {
+                                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsRadix8) >
+                                                 0u);
+                            } else {
+                                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsRadix8) ==
+                                                 0u);
+                            }
+                        }
+
+                        // Stream through leaf 0 -> next frontier boundary (verifies sequential
+                        // frontier promotion under Full for T >= 4096!)
+                        const uint32_t stream_leaves = std::min<uint32_t>(T >> 8u, 9u);
+                        for (uint32_t lf = 0u; lf < stream_leaves; ++lf) {
+                            const uint32_t c0 = e2 + (lf << 8u);
+                            sc.reset();
+                            REQUIRE(enc.emit_repair_batch(c0 - T, 256u, bptrs.data(), sc, pf) ==
+                                    Status::Ok);
+                            if (lf == 0u || lf == 4u || lf == stream_leaves - 1u) {
+                                verify_pts(c0, 256u);
+                            }
+                        }
+                        if (pol == FountainCachePolicy::Full && T >= 4096u) {
+                            // Adaptive sequential frontier MUST engage at leaf 4 (1K) or leaf 8 (2K)!
+                            REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) >
+                                             0u);
+                        }
+
+                        // B2D-P1-2: Probe distant root children & dfs_leaf_eval[1..3] words at
+                        // M = 65,536 (leaves 64, 129, 255 -> offsets 16384, 33024, 65280) +
+                        // 0-scratch backward replay under Full!
+                        if (T == 65536u) {
+                            for (uint32_t dist_lf : {uint32_t{64u}, uint32_t{129u}, uint32_t{255u}}) {
+                                const uint32_t dc0 = e2 + (dist_lf << 8u);
+                                sc.reset();
+                                REQUIRE(enc.emit_repair_batch(dc0 - T, 256u, bptrs.data(), sc,
+                                                              pf) == Status::Ok);
+                                verify_pts(dc0, 256u);
+                            }
+                            if (pol == FountainCachePolicy::Full) {
+                                // Backward 0-scratch replay across words [1], [2], [3]
+                                for (uint32_t dist_lf :
+                                     {uint32_t{64u}, uint32_t{129u}, uint32_t{255u}}) {
+                                    const uint32_t dc0 = e2 + (dist_lf << 8u) + 19u;
+                                    REQUIRE(enc.emit_repair_batch(dc0 - T, 32u, bptrs.data(),
+                                                                  zero_scr, pf) == Status::Ok);
+                                    verify_pts(dc0, 32u);
+                                }
+                            }
+                        }
+
+                        // Backward + random mid-frontier seek inside Epoch 2
+                        sc.reset();
+                        REQUIRE(enc.emit_repair_batch((e2 + 333u) - T, 97u, bptrs.data(), sc, pf) ==
+                                Status::Ok);
+                        verify_pts(e2 + 333u, 97u);
+                    }
+
+                    // (3) Epoch 3 (c == 0): bulk frontier (rem >= f_rows) witness + parity
+                    {
+                        const uint32_t e3 = 3u << 16u;
+                        ScopedEncDiag diag;
+                        sc.reset();
+                        REQUIRE(enc.emit_repair_batch(e3 - T, bulk_n, bptrs.data(), sc, pf) ==
+                                Status::Ok);
+                        verify_pts(e3, bulk_n);
+                        if (T >= 1024u) {
+                            REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) >
+                                             0u);
+                        }
+                        // Second block wrap (when T < 65536)
+                        if (T <= 16384u) {
+                            const uint32_t c_blk1 = e3 + T;
+                            sc.reset();
+                            REQUIRE(enc.emit_repair_batch(c_blk1 - T, bulk_n, bptrs.data(), sc,
+                                                          pf) == Status::Ok);
+                            verify_pts(c_blk1, bulk_n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 19b. Carbon #1151 (#1-#4) & Astra #1154 (P0 #1-#5) Contracts:
+    {
+        // (1) Zero workspace growth + strict policy RAM ordering (ws_min < ws_nodfs < ws_full,
+        //     ws_min * 2 < ws_full) across (K, S) grid.
+        for (uint32_t K : {uint32_t{256u}, uint32_t{512u}, uint32_t{1024u}, uint32_t{4096u},
+                           uint32_t{16384u}, uint32_t{65536u}}) {
+            for (size_t S : {size_t{64u}, size_t{1408u}, size_t{1409u}, size_t{8193u}}) {
+                const size_t ws_min =
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal);
+                const size_t ws_nodfs =
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::NoDfs);
+                const size_t ws_full =
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full);
+                REQUIRE(ws_min > 0u);
+                REQUIRE(ws_min < ws_nodfs);
+                REQUIRE(ws_nodfs < ws_full);
+                if (S > size_t{128u}) {
+                    REQUIRE(ws_min * 2u < ws_full);
+                }
+                const size_t base_planes =
+                    static_cast<size_t>(next_pow2(K)) * 4u *
+                    align_up((S + 3u) / 4u, size_t{64u});
+                // Verify zero hidden workspace growth above policy budgets (allowing stride anti-alias)
+                REQUIRE(ws_min <= base_planes + (base_planes / 2u) + size_t{65536u});
+                REQUIRE(ws_nodfs <= (base_planes * 2u) + base_planes + size_t{131072u});
+                REQUIRE(ws_full <= (base_planes * 3u) + (base_planes * 3u / 2u) + size_t{262144u});
+            }
+        }
+
+        // (2) Astra P0-1 / Carbon #1: NoDfs multi-radix `< 2*M` c==0 unwind cutoff on
+        //     K=4096 S=1409 ([2,2]), K=4096 S=64 ([1,3]), and K=16384 S=64 ([3,3]).
+        struct CutoffCase { uint32_t K; size_t S; };
+        for (const auto& cc : {CutoffCase{4096u, 1409u}, CutoffCase{4096u, 64u},
+                               CutoffCase{16384u, 64u}}) {
+            const uint32_t K = cc.K, T = next_pow2(K), log_t = ceil_log2(K);
+            const size_t S = cc.S;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x19B10000ull ^ (uint64_t(K) << 8u) ^ S);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::NoDfs));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::NoDfs));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+            std::vector<uint8_t> bbuf(256u * wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            // Partial epoch (1 leaf on Epoch 2): wf_unwind_rows < 2*M -> Epoch 3 uses c==0!
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch((2u << 16u) - T, 256u, bptrs.data(), sc) == Status::Ok);
+            {
+                ScopedEncDiag diag;
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch((3u << 16u) - T, 256u, bptrs.data(), sc) ==
+                        Status::Ok);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 1u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 0u);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, (3u << 16u) + 77u,
+                                             oracle.data());
+                REQUIRE(std::memcmp(bptrs[77u], oracle.data(), wl) == 0);
+            }
+
+            // Full block via 256-pkt leaves on Epoch 4: wf_unwind_rows == 2*M (NOT < 2*M) ->
+            // Epoch 5 skips restore and runs Direct rebase!
+            const uint32_t num_leaves = T >> 8u;
+            for (uint32_t lf = 0u; lf < num_leaves; ++lf) {
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch(((4u << 16u) + (lf << 8u)) - T, 256u, bptrs.data(),
+                                              sc) == Status::Ok);
+            }
+            {
+                ScopedEncDiag diag;
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch((5u << 16u) - T, 256u, bptrs.data(), sc) ==
+                        Status::Ok);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 1u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 0u);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, (5u << 16u) + 199u,
+                                             oracle.data());
+                REQUIRE(std::memcmp(bptrs[199u], oracle.data(), wl) == 0);
+            }
+        }
+
+        // (3) Astra P0-2 / Carbon #2: NoDfs M in {1024, 2048} root transient frontier ->
+        //     local_blk switch MUST NOT spuriously retwiddle unexpanded canonical epoch_dual_!
+        for (uint32_t K : {uint32_t{1024u}, uint32_t{2048u}}) {
+            for (size_t S : {size_t{64u}, size_t{1409u}}) {
+                const uint32_t T = K, log_t = ceil_log2(K);
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x19B20000ull ^ (uint64_t(K) << 8u) ^ S);
+                Workspace ws(
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::NoDfs));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::NoDfs));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                std::vector<uint8_t> bbuf(static_cast<size_t>(T) * wl), oracle(wl);
+                std::vector<uint8_t*> bptrs(T);
+                for (uint32_t i = 0u; i < T; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+                const uint32_t e2 = 2u << 16u;
+                // Step A: Full M-row transient root frontier at local_blk = 0 (wf_lvl_mask[0]==0!)
+                {
+                    ScopedEncDiag diag;
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch(e2 - T, T, bptrs.data(), sc) == Status::Ok);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) == 1u);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, e2 + T - 1u, oracle.data());
+                    REQUIRE(std::memcmp(bptrs[T - 1u], oracle.data(), wl) == 0);
+                }
+                // Step B: Leaf 0 of local_blk = 1 (must NOT retwiddle unexpanded root!)
+                {
+                    ScopedEncDiag diag;
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch((e2 + T) - T, 256u, bptrs.data(), sc) ==
+                            Status::Ok);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) == 0u);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, e2 + T + 111u,
+                                                 oracle.data());
+                    REQUIRE(std::memcmp(bptrs[111u], oracle.data(), wl) == 0);
+                }
+                // Step C: Leaf 0 of local_blk = 2 (NOW root IS expanded -> retwiddles cleanly!)
+                {
+                    ScopedEncDiag diag;
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch((e2 + 2u * T) - T, 256u, bptrs.data(), sc) ==
+                            Status::Ok);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) == 1u);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, e2 + 2u * T + 222u,
+                                                 oracle.data());
+                    REQUIRE(std::memcmp(bptrs[222u], oracle.data(), wl) == 0);
+                }
+            }
+        }
+
+        // (4) Astra P0-3: Full M in {1024, 2048} root frontier canonical bypass (Epoch 2)
+        //     + Epoch 0 Path-B per-leaf parity
+        for (uint32_t K : {uint32_t{1024u}, uint32_t{2048u}}) {
+            const uint32_t T = K, log_t = ceil_log2(K);
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x19B30000ull ^ K);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 4u, FountainCachePolicy::Full));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+            std::vector<uint8_t> bbuf(static_cast<size_t>(T) * wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(T);
+            for (uint32_t i = 0u; i < T; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            // Epoch 2 (coord = 2<<16 .. +T): Path A bulk root frontier (last_lvl == 0) bypasses
+            // Level-0 fft_gf8 directly on canonical epoch_dual_!
+            {
+                ScopedEncDiag diag;
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch((2u << 16u) - T, T, bptrs.data(), sc, pf4) ==
+                        Status::Ok);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) == 1u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsRadix8) == 0u);
+                for (uint32_t i : {uint32_t{0u}, T / 2u, T - 1u}) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, (2u << 16u) + i,
+                                                 oracle.data());
+                    REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                }
+            }
+            // Epoch 0 Path B (ep_span < T): uses per-leaf DFS on local_blk = 1 cleanly.
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(0u, 256u, bptrs.data(), sc, pf4) == Status::Ok);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 255u, oracle.data());
+            REQUIRE(std::memcmp(bptrs[255u], oracle.data(), wl) == 0);
+        }
+
+        // (5) Astra P0-4 & P0-5: Full 0-scratch all-resident emit_repair_batch + mixed 0-scratch
+        //     atomicity + sequential emit_repair across speculative frontier leaves into leaf 4
+        //     + backward replay non-regression + terminal 0xFFFFFF00..0xFFFFFFFF + NoDfs tight
+        //     rewindable scratch frontier fallback!
+        {
+            const uint32_t K = 4096u, T = 4096u, log_t = 12u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x19B40000ull);
+
+            // (5a) Full policy checks
+            {
+                Workspace ws(
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 4u, FountainCachePolicy::Full));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                std::vector<uint8_t> bbuf(1024u * wl), oracle(wl), single(wl);
+                std::vector<uint8_t*> bptrs(1024u);
+                for (uint32_t i = 0u; i < 1024u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+                const uint32_t e2 = 2u << 16u;
+                // Evaluate frontier 0 (leaves 0..3 = 1024 rows) via bulk frontier
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch(e2 - T, 1024u, bptrs.data(), sc, pf4) == Status::Ok);
+
+                // All-resident 0-scratch emit_repair_batch replay (arbitrary sub-range [17..900))
+                std::fill(bbuf.begin(), bbuf.end(), uint8_t{0xCDu});
+                const uint64_t before_em = enc.emitted_repairs();
+                REQUIRE(enc.emit_repair_batch((e2 + 17u) - T, 883u, bptrs.data(), zero_scr, pf4) ==
+                        Status::Ok);
+                REQUIRE(enc.emitted_repairs() == before_em + 883u);
+                for (uint32_t i : {uint32_t{0u}, uint32_t{400u}, uint32_t{882u}}) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, e2 + 17u + i, oracle.data());
+                    REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                }
+
+                // Mixed resident + non-resident batch ([900..1100)) with 0 scratch ->
+                // MUST return WorkspaceTooSmall, zero bytes clobbered, emitted_repairs unchanged,
+                // and frontier 0 still 100% resident!
+                std::fill(bbuf.begin(), bbuf.end(), uint8_t{0xCDu});
+                const uint64_t before_fail = enc.emitted_repairs();
+                REQUIRE(enc.emit_repair_batch((e2 + 900u) - T, 200u, bptrs.data(), zero_scr, pf4) ==
+                        Status::WorkspaceTooSmall);
+                REQUIRE(enc.emitted_repairs() == before_fail);
+                for (size_t i = 0u; i < 200u * wl; ++i) {
+                    REQUIRE(bbuf[i] == 0xCDu);
+                }
+                // B2D-P1-3: Full frontier 0 ([0..1024), leaves 0..3) still 100% resident, AND
+                // rejected leaf 4 ([1024..1040)) is NOT resident under 0 scratch!
+                std::fill(bbuf.begin(), bbuf.end(), uint8_t{0xCDu});
+                REQUIRE(enc.emit_repair_batch(e2 - T, 1024u, bptrs.data(), zero_scr) == Status::Ok);
+                for (uint32_t idx :
+                     {uint32_t{0u}, uint32_t{256u}, uint32_t{512u}, uint32_t{768u},
+                      uint32_t{1023u}}) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, e2 + idx, oracle.data());
+                    REQUIRE(std::memcmp(bptrs[idx], oracle.data(), wl) == 0);
+                }
+                REQUIRE(enc.emit_repair_batch((e2 + 1024u) - T, 16u, bptrs.data(), zero_scr) ==
+                        Status::WorkspaceTooSmall);
+
+                // B2D-P1-1: Single-packet replay (emit_repair & emit_repair_planes) updates
+                // aux->dfs_last_leaf so a subsequent non-sequential batch at leaf 4 does NOT
+                // speculatively fire a 1,024-row frontier FFT!
+                {
+                    REQUIRE(enc.emit_repair(e2 - T, single.data(), zero_scr) == Status::Ok);
+                    ScopedEncDiag diag;
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch((e2 + 1024u) - T, 16u, bptrs.data(), sc) ==
+                            Status::Ok);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) == 0u);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, e2 + 1024u, oracle.data());
+                    REQUIRE(std::memcmp(bptrs[0u], oracle.data(), wl) == 0);
+
+                    // Same check via emit_repair_planes() backward replay before leaf 8!
+                    sc.reset();
+                    REQUIRE(enc.emit_repair_batch((e2 + 1024u) - T, 1024u, bptrs.data(), sc) ==
+                            Status::Ok);
+                    const size_t L_p = enc.plane_bytes();
+                    std::vector<uint8_t> pl0(L_p), pl1(L_p), pl2(L_p), pl3(L_p);
+                    QuarterPlaneView qv{{pl0.data(), pl1.data(), pl2.data(), pl3.data()}, L_p, L_p};
+                    REQUIRE(enc.emit_repair_planes(e2 - T, qv, zero_scr) == Status::Ok);
+                    {
+                        ScopedEncDiag diag2;
+                        sc.reset();
+                        REQUIRE(enc.emit_repair_batch((e2 + 2048u) - T, 16u, bptrs.data(), sc) ==
+                                Status::Ok);
+                        REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) ==
+                                         0u);
+                    }
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, e2 + 2048u, oracle.data());
+                    REQUIRE(std::memcmp(bptrs[0u], oracle.data(), wl) == 0);
+                }
+
+                // Astra P0-5: On a fresh epoch (e4), prime frontier 0 (leaves 0..3) then promote
+                // sequential frontier 1 at leaf 4 (speculatively evaluates leaves 4..7 while
+                // serving ONLY leaf 4 so dfs_next_leaf_ == 5!), step via 0-scratch single
+                // emit_repair across leaves 5, 6, 7 -> backward replay leaf 4 (must NOT regress
+                // dfs_next_leaf_!) -> step into unevaluated leaf 8 with 0 scratch!
+                const uint32_t e4 = 4u << 16u;
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch(e4 - T, 1024u, bptrs.data(), sc) == Status::Ok);
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch((e4 + 1024u) - T, 256u, bptrs.data(), sc) ==
+                        Status::Ok);
+                for (uint32_t lf : {uint32_t{5u}, uint32_t{6u}, uint32_t{7u}, uint32_t{4u},
+                                    uint32_t{8u}}) {
+                    const uint32_t c = e4 + (lf << 8u);
+                    REQUIRE(enc.emit_repair(c - T, single.data(), zero_scr) == Status::Ok);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, oracle.data());
+                    REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+                }
+
+                // B2D-P1-4: Terminal 64-bit dfs_end continuation across 0xFFFFFE00 -> unevaluated
+                // 0xFFFFFF00 -> 0xFFFFFFFF (dfs_end reaches 1ULL << 32 with zero 32-bit wrap!)
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch(0xFFFFFE00u - T, 256u, bptrs.data(), sc, pf4) ==
+                        Status::Ok);
+                // Backward replay resident 0xFFFFFE00 (must NOT regress dfs_next_leaf_)
+                REQUIRE(enc.emit_repair(0xFFFFFE00u - T, single.data(), zero_scr) == Status::Ok);
+                // Advance via 0-scratch emit_repair into UNEVALUATED terminal leaf 0xFFFFFF00!
+                REQUIRE(enc.emit_repair(0xFFFFFF00u - T, single.data(), zero_scr) == Status::Ok);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, 0xFFFFFF00u, oracle.data());
+                REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+                // Replay final coordinate 0xFFFFFFFF with 0 scratch (both single and batch!)
+                REQUIRE(enc.emit_repair(0xFFFFFFFFu - T, single.data(), zero_scr) == Status::Ok);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, 0xFFFFFFFFu, oracle.data());
+                REQUIRE(std::memcmp(single.data(), oracle.data(), wl) == 0);
+                std::fill(bbuf.begin(), bbuf.end(), uint8_t{0xCDu});
+                REQUIRE(enc.emit_repair_batch(0xFFFFFFF0u - T, 16u, bptrs.data(), zero_scr) ==
+                        Status::Ok);
+                REQUIRE(std::memcmp(bptrs[15u], oracle.data(), wl) == 0);
+            }
+
+            // (5b) NoDfs tight-scratch rewindable frontier fallback (leaf fits, frontier does NOT!)
+            {
+                // At K=2048, S=1409 (f_rows=2048): half_blk = 4*1024*rs; leaf(256) + frontier(2048)
+                // > half_blk + 256 B, so exact `half_blk + 256 B` passes preflight & leaf_scope,
+                // while frontier_scope cleanly rewinds and falls back to per-leaf wavefront!
+                const uint32_t K1 = 2048u, T1 = 2048u, log_t1 = 11u;
+                BlockFixture fx1;
+                fx1.init(K1, S, 0x19B50000ull);
+                Workspace ws1(
+                    FountainEncoder::required_workspace_bytes(K1, S, FountainCachePolicy::NoDfs));
+                FountainEncoder enc1;
+                REQUIRE(enc1.reset(K1, S, ws1, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc1.encode_block(fx1.src_ptrs.data()) == Status::Ok);
+                const ConstQuarterPlaneView poly1 = enc1.polynomial_planes();
+                const size_t rs1 = poly1.stride_bytes;
+                const size_t tight_cap = (size_t{4u} * (T1 >> 1u) * rs1) + size_t{256u};
+                Workspace tight_sc(tight_cap);
+
+                std::vector<uint8_t> bbuf(T1 * wl), oracle(wl);
+                std::vector<uint8_t*> bptrs(T1);
+                for (uint32_t i = 0u; i < T1; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+                ScopedEncDiag diag;
+                tight_sc.reset();
+                REQUIRE(enc1.emit_repair_batch((2u << 16u) - T1, T1, bptrs.data(), tight_sc) ==
+                        Status::Ok);
+                // B2D-P1-5: Frontier alloc rewound cleanly -> 0 frontier FFTs, >0 per-leaf R8
+                // wavefront calls (proving `[3]` per-leaf path ran!), and exact 0 bytes used!
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) == 0u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsRadix8) > 0u);
+                REQUIRE(tight_sc.used() == 0u);
+                for (uint32_t i : {uint32_t{0u}, uint32_t{512u}, T1 - 1u}) {
+                    eval_poly_direct_gf32_oracle(poly1, K1, T1, log_t1, S, (2u << 16u) + i,
+                                                 oracle.data());
+                    REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                }
+            }
+        }
+    }
+
+    // 19c. Astra #1154 P1-1: Mid-Run Multi-ISA Switching During Active Multi-Radix Wavefront
+    //      (NoDfs) & Out-of-Place DFS (Full) Across Epoch 0 AND Epoch 2 -> Epoch 3 (c == 0)
+    //      including tiny-S (S=64), odd S=1409, and large odd S=8193!
+    {
+        const IsaLevel orig_isa = active_isa();
+        ScopedIsaOverride restore_guard(orig_isa);
+        std::vector<IsaLevel> host_isas;
+        for (IsaLevel lv : {IsaLevel::Scalar, IsaLevel::Neon, IsaLevel::Ssse3, IsaLevel::Avx128,
+                            IsaLevel::Avx2, IsaLevel::Avx2Gfni, IsaLevel::Avx512,
+                            IsaLevel::Avx512Gfni}) {
+            if (set_forced_isa(lv) && active_isa() == lv) {
+                host_isas.push_back(lv);
+            }
+        }
+        REQUIRE(set_forced_isa(orig_isa));
+        REQUIRE(!host_isas.empty());
+        // B2D-P1-6: Prove host's max supported ISA is exercised (and >= 2 ISAs on SIMD hosts).
+        REQUIRE(std::find(host_isas.begin(), host_isas.end(), supported_isa()) != host_isas.end());
+        if (supported_isa() != IsaLevel::Scalar) {
+            REQUIRE(host_isas.size() >= size_t{2u});
+        }
+
+        struct IsaCase { uint32_t K; size_t S; };
+        for (const auto& ic : {IsaCase{2048u, 64u}, IsaCase{2048u, 1409u},
+                               IsaCase{4096u, 64u}, IsaCase{4096u, 1409u},
+                               IsaCase{4096u, 8193u}}) {
+            const uint32_t K = ic.K, T = next_pow2(K), log_t = ceil_log2(K);
+            const size_t S = ic.S;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x19C00000ull ^ (uint64_t(K) << 8u) ^ S);
+            std::vector<uint8_t> bbuf(256u * wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            for (FountainCachePolicy pol :
+                 {FountainCachePolicy::NoDfs, FountainCachePolicy::Full}) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 4u, pol));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                // Cycle through EVERY supported ISA mid-stream in Epoch 0 AND Epoch 2 -> Epoch 3!
+                size_t isa_idx = 0u;
+                for (uint32_t ep_base : {T, uint32_t{2u} << 16u, uint32_t{3u} << 16u}) {
+                    const uint32_t num_steps = std::min<uint32_t>(
+                        static_cast<uint32_t>(host_isas.size()) + 1u, (T >> 8u));
+                    for (uint32_t lf = 0u; lf < num_steps; ++lf) {
+                        const IsaLevel next_lv = host_isas[isa_idx % host_isas.size()];
+                        ++isa_idx;
+                        REQUIRE(set_forced_isa(next_lv));
+                        REQUIRE(active_isa() == next_lv);
+                        const uint32_t c0 = ep_base + (lf << 8u);
+                        sc.reset();
+                        REQUIRE(enc.emit_repair_batch(c0 - T, 256u, bptrs.data(), sc,
+                                                      (lf & 1u) ? pf4 : ParallelForFn{}) ==
+                                Status::Ok);
+                        for (uint32_t i : {uint32_t{0u}, uint32_t{127u}, uint32_t{255u}}) {
+                            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c0 + i,
+                                                         oracle.data());
+                            REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                        }
+                    }
+                }
+            }
+        }
+        REQUIRE(set_forced_isa(orig_isa));
+    }
+
+    // 19d. Astra #1140 P2-1: pack_task_outputs honors parallel_min_slab_bytes via
+    //      row_parallel_chunks (differential witness across two floors: 131072 B -> 4 workers vs
+    //      262144 B -> <= 2 workers on K=512, S=1024, 4T, Minimal)!
+    {
+        const uint32_t K = 512u, T = 512u, log_t = 9u;
+        const size_t S = 1024u;
+        const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+        BlockFixture fx;
+        fx.init(K, S, 0x19D00000ull);
+        std::vector<uint8_t> bbuf(512u * wl), oracle(wl);
+        std::vector<uint8_t*> bptrs(512u);
+        for (uint32_t i = 0u; i < 512u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+        for (size_t slab_floor : {size_t{131072u}, size_t{262144u}}) {
+            FountainConfig cfg{};
+            cfg.parallel_min_slab_bytes = slab_floor;
+            Workspace ws(
+                FountainEncoder::required_workspace_bytes(K, S, cfg, FountainCachePolicy::Minimal));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 4u, FountainCachePolicy::Minimal));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            ObservingParallelFor obs{&pool4, 4u};
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(0u, 512u, bptrs.data(), sc, obs.fn()) == Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) >= 1u);
+            if (slab_floor == size_t{131072u}) {
+                REQUIRE(obs.max_count.load(std::memory_order_relaxed) == 4u);
+            } else {
+                REQUIRE(obs.max_count.load(std::memory_order_relaxed) <= 2u);
+            }
+            for (uint32_t i : {uint32_t{0u}, uint32_t{255u}, uint32_t{511u}}) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + i, oracle.data());
+                REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 20. Wave B-3D: Lock-Free Concurrent `const` FountainEncoder Repair Emission
+//     - required_const_emit_scratch_bytes bounds, sentinels & policy independence
+//     - Bit-exact parity across Full/NoDfs/Minimal, odd/large S, all 3 tiers & 0xFFFFFFFF
+//     - Zero mutation of active_tier()/emitted_repairs()/DFS/epoch caches + resume parity
+//     - CPP-P1-1 empty-set bookkeeping & mixed-tier emit_repair_set atomic preflight
+//     - 8-thread Clang TSan concurrent stress (1T/thread AND shared 4T ThreadPool)
+// ============================================================================
+void test_wave_b3d_const_concurrent_emit() {
+    using namespace serval;
+    std::printf("[20/20] Wave B-3D lock-free concurrent const FountainEncoder emit...\n");
+
+    // 20a. required_const_emit_scratch_bytes contract, sentinels, compactness & monotonicity.
+    {
+        REQUIRE(FountainEncoder::required_const_emit_scratch_bytes(0u, 1408u, 1u) == 0u);
+        REQUIRE(FountainEncoder::required_const_emit_scratch_bytes(
+                    FountainEncoder::kMaxK + 1u, 1408u, 1u) == 0u);
+        REQUIRE(FountainEncoder::required_const_emit_scratch_bytes(64u, 0u, 1u) == 0u);
+        REQUIRE(FountainEncoder::required_const_emit_scratch_bytes(
+                    64u, std::numeric_limits<size_t>::max(), 1u) == 0u);
+
+        // Valid K == 1 always returns kWorkspaceAlignment (64 B) sentinel.
+        for (size_t S : {size_t{1u}, size_t{37u}, size_t{1408u}, size_t{65536u}}) {
+            REQUIRE(FountainEncoder::required_const_emit_scratch_bytes(1u, S, 1u) ==
+                    kWorkspaceAlignment);
+            REQUIRE(FountainEncoder::required_const_emit_scratch_bytes(1u, S, 8u) ==
+                    kWorkspaceAlignment);
+        }
+
+        // Exact equivalence with Minimal scratch and <= Full scratch across (K, S, max_threads).
+        for (uint32_t K : {uint32_t{2u}, uint32_t{17u}, uint32_t{256u}, uint32_t{1024u},
+                           uint32_t{4096u}, uint32_t{16384u}}) {
+            for (size_t S : {size_t{1u}, size_t{37u}, size_t{1408u}, size_t{65536u}}) {
+                const size_t c0 = FountainEncoder::required_const_emit_scratch_bytes(K, S, 0u);
+                const size_t c1 = FountainEncoder::required_const_emit_scratch_bytes(K, S, 1u);
+                const size_t c4 = FountainEncoder::required_const_emit_scratch_bytes(K, S, 4u);
+                const size_t c128 = FountainEncoder::required_const_emit_scratch_bytes(K, S, 128u);
+                const size_t c256 = FountainEncoder::required_const_emit_scratch_bytes(K, S, 256u);
+                REQUIRE(c1 > 0u);
+                REQUIRE(c0 == c1);
+                REQUIRE(c1 == FountainEncoder::required_emit_scratch_bytes(
+                                  K, S, 1u, FountainCachePolicy::Minimal));
+                REQUIRE(c4 == FountainEncoder::required_emit_scratch_bytes(
+                                  K, S, 4u, FountainCachePolicy::Minimal));
+                REQUIRE(c128 == FountainEncoder::required_emit_scratch_bytes(
+                                    K, S, 128u, FountainCachePolicy::Minimal));
+                REQUIRE(c128 == c256);
+                if (c4 > 0u) {
+                    REQUIRE(c4 >= c1);
+                }
+                if (c128 > 0u) {
+                    REQUIRE(c4 > 0u);
+                    REQUIRE(c128 >= c4);
+                }
+                const size_t full1 = FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::Full);
+                if (full1 > 0u) {
+                    REQUIRE(c1 <= full1);
+                }
+            }
+        }
+        // B3D-P1-6: Unconditional strict monotonicity + 128/256 clamp on a representable (K, S)
+        // (guaranteed nonzero on both ILP32 and LP64).
+        {
+            const size_t sc1 = FountainEncoder::required_const_emit_scratch_bytes(256u, 1408u, 1u);
+            const size_t sc4 = FountainEncoder::required_const_emit_scratch_bytes(256u, 1408u, 4u);
+            const size_t sc128 =
+                FountainEncoder::required_const_emit_scratch_bytes(256u, 1408u, 128u);
+            const size_t sc256 =
+                FountainEncoder::required_const_emit_scratch_bytes(256u, 1408u, 256u);
+            REQUIRE(sc1 > 0u && sc1 <= sc4 && sc4 <= sc128 && sc128 == sc256);
+            REQUIRE(sc128 == FountainEncoder::required_emit_scratch_bytes(
+                                 256u, 1408u, 128u, FountainCachePolicy::Minimal));
+        }
+        // Compact 1 GiB-block const scratch stays <= 20 MiB/thread (vs > 1 GiB Full!).
+        const size_t c_1g = FountainEncoder::required_const_emit_scratch_bytes(16384u, 65536u, 1u);
+        REQUIRE(c_1g > 0u && c_1g <= size_t{20u} * 1024u * 1024u);
+    }
+
+    ThreadPool pool4(4u);
+    const ParallelForFn pf4 = pool4.parallel_for_fn();
+
+    // Helper: create an exact-byte-capacity external Workspace (zero 64B reserve() rounding slack!).
+    auto make_exact_ws = [](std::vector<uint8_t>& backing, size_t exact_cap) -> Workspace {
+        backing.assign(exact_cap + kWorkspaceAlignment, uint8_t{0xCCu});
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(backing.data());
+        const uintptr_t aligned =
+            (raw + (kWorkspaceAlignment - 1u)) & ~(kWorkspaceAlignment - 1u);
+        Workspace ws = Workspace::from_external(reinterpret_cast<void*>(aligned), exact_cap);
+        REQUIRE(ws.capacity() == exact_cap);
+        return ws;
+    };
+
+    // 20b. Bit-exact parity across Full/NoDfs/Minimal, edge K & odd/large S, all 3 tiers &
+    //      0xFFFFFFFF horizon, using compact required_const_emit_scratch_bytes even on Full/NoDfs,
+    //      verifying zero mutation of active_tier()/emitted_repairs()/scratch canary/warm caches.
+    {
+        struct ParityCase { uint32_t K; size_t S; };
+        const ParityCase cases[] = {
+            {1u, 1u},      {1u, 37u},     {2u, 3u},       {17u, 17u},
+            {256u, 37u},   {256u, 1409u}, {1024u, 1409u}, {1024u, 65536u},
+            {4096u, 1408u},
+        };
+        for (const auto& tc : cases) {
+            const uint32_t K = tc.K;
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const uint32_t log_t = FountainEncoder::domain_log2(K);
+            const size_t S = tc.S;
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+            const size_t L = quarter_plane_bytes(S);
+            const uint32_t max_r = FountainEncoder::max_repair_count(K);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x20B00000ull ^ (uint64_t(K) << 12u) ^ S);
+
+            // Reference mutable encoder (Full policy) for ground-truth bytes.
+            Workspace ref_ws(FountainEncoder::required_workspace_bytes(K, S));
+            Workspace ref_sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+            FountainEncoder ref_enc;
+            REQUIRE(ref_enc.reset(K, S, ref_ws) == Status::Ok);
+            REQUIRE(ref_enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            // Pick repair indices spanning Tier 1 (when reachable), Tier 2, Tier 3, and 0xFFFFFFFF!
+            std::vector<uint32_t> test_ridxs;
+            test_ridxs.push_back(0u);
+            if (T < 256u) {
+                test_ridxs.push_back(255u - T);       // last Tier-1 coord (255)
+                test_ridxs.push_back(256u - T);       // first Tier-2 coord (256)
+            }
+            if (T < 65536u) {
+                test_ridxs.push_back(65535u - T);     // last Tier-2 coord (65535)
+                test_ridxs.push_back(65536u - T);     // first Tier-3 coord (65536)
+            }
+            test_ridxs.push_back(max_r - 1u);         // horizon coord 0xFFFFFFFF
+
+            std::vector<std::vector<uint8_t>> ref_wire(test_ridxs.size());
+            std::vector<std::array<std::vector<uint8_t>, 4>> ref_planes(test_ridxs.size());
+            for (size_t i = 0u; i < test_ridxs.size(); ++i) {
+                const uint32_t r = test_ridxs[i];
+                const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, r);
+                ref_wire[i].assign(wl, uint8_t{0xA5u});
+                size_t written = 0u;
+                ref_sc.reset();
+                REQUIRE(ref_enc.emit_repair(r, ref_wire[i].data(), ref_sc, &written) == Status::Ok);
+                REQUIRE(written == wl);
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    ref_planes[i][q].assign(L, uint8_t{0xA5u});
+                }
+                QuarterPlaneView pv{{ref_planes[i][0].data(), ref_planes[i][1].data(),
+                                     ref_planes[i][2].data(), ref_planes[i][3].data()},
+                                    L};
+                ref_sc.reset();
+                REQUIRE(ref_enc.emit_repair_planes(r, pv, ref_sc) == Status::Ok);
+            }
+
+            // Consecutive batch spanning Tier boundary (or starting near 65536).
+            const uint32_t batch_cnt = (K <= 1024u) ? 40u : 20u;
+            const uint32_t batch_start =
+                (T <= 256u) ? (256u - T - std::min<uint32_t>(8u, 256u - T))
+                            : ((T < 65536u) ? (65536u - T - 8u) : 5u);
+            std::vector<uint8_t> ref_batch_buf(batch_cnt * wl_max, uint8_t{0xA5u});
+            std::vector<uint8_t*> ref_batch_ptrs(batch_cnt);
+            for (uint32_t i = 0u; i < batch_cnt; ++i) {
+                ref_batch_ptrs[i] = ref_batch_buf.data() + i * wl_max;
+            }
+            ref_sc.reset();
+            REQUIRE(ref_enc.emit_repair_batch(batch_start, batch_cnt, ref_batch_ptrs.data(),
+                                              ref_sc) == Status::Ok);
+
+            // Arbitrary set: unsorted + cross-tier + duplicates (+ >= 16 blocks for sparse eval).
+            // B3D-P1-3: Build ground truth INDEPENDENTLY via per-index `ref_enc.emit_repair` (NOT
+            // `ref_enc.emit_repair_set` which shares `emit_repair_set_impl_`) + GF32 oracle below!
+            std::vector<uint32_t> set_ridxs;
+            set_ridxs.reserve(28u);
+            for (uint32_t b = 0u; b < 20u; ++b) {
+                const uint32_t c = (uint32_t{65536u} + b * std::max<uint32_t>(T, 64u) +
+                                    ((b * 13u) & (T - 1u)));
+                if (c >= T) {
+                    set_ridxs.push_back(c - T);
+                }
+            }
+            for (uint32_t r : test_ridxs) {
+                set_ridxs.push_back(r);
+            }
+            set_ridxs.push_back(test_ridxs.front());  // duplicate!
+            set_ridxs.push_back(test_ridxs.back());   // duplicate at horizon!
+            const uint32_t set_cnt = static_cast<uint32_t>(set_ridxs.size());
+            std::vector<uint8_t> ref_set_buf(set_cnt * wl_max, uint8_t{0xA5u});
+            std::vector<uint8_t*> ref_set_ptrs(set_cnt);
+            for (uint32_t i = 0u; i < set_cnt; ++i) {
+                ref_set_ptrs[i] = ref_set_buf.data() + i * wl_max;
+                size_t wlen_chk = 0u;
+                ref_sc.reset();
+                REQUIRE(ref_enc.emit_repair(set_ridxs[i], ref_set_ptrs[i], ref_sc, &wlen_chk) ==
+                        Status::Ok);
+                REQUIRE(wlen_chk ==
+                        FountainEncoder::repair_wire_bytes_for_index(S, K, set_ridxs[i]));
+            }
+
+            // B3D-P1-3: Horizon-ending batch reference (final packet lands at coord 0xFFFFFFFF!).
+            const uint32_t h_cnt = (K == 1u) ? 4u : 12u;
+            const uint32_t h_start = max_r - h_cnt;
+            std::vector<uint8_t> ref_h_buf(h_cnt * wl_max, uint8_t{0xA5u});
+            std::vector<uint8_t*> ref_h_ptrs(h_cnt);
+            for (uint32_t i = 0u; i < h_cnt; ++i) {
+                ref_h_ptrs[i] = ref_h_buf.data() + i * wl_max;
+                ref_sc.reset();
+                REQUIRE(ref_enc.emit_repair(h_start + i, ref_h_ptrs[i], ref_sc) == Status::Ok);
+            }
+
+            // Verify EVERY cache policy (Full, NoDfs, Minimal) with ONLY compact const scratch!
+            for (FountainCachePolicy pol :
+                 {FountainCachePolicy::Full, FountainCachePolicy::NoDfs,
+                  FountainCachePolicy::Minimal}) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+                const FountainEncoder& cenc = std::as_const(enc);
+                const Tier init_tier = cenc.active_tier();
+                REQUIRE(init_tier == cenc.base_tier());
+                REQUIRE(cenc.emitted_repairs() == 0u);
+
+                // Compact const scratch + 128 B canary below entry mark (must stay untouched!).
+                const size_t c_sc_bytes =
+                    FountainEncoder::required_const_emit_scratch_bytes(K, S, 1u);
+                const size_t canary_len = 128u;
+                Workspace c_sc(canary_len + c_sc_bytes);
+                uint8_t* const canary = static_cast<uint8_t*>(c_sc.alloc_bytes(canary_len, 16u));
+                REQUIRE(canary != nullptr);
+                std::memset(canary, 0x5A, canary_len);
+                const size_t entry_mark = c_sc.used();
+
+                auto check_canary_and_immutability = [&]() {
+                    REQUIRE(c_sc.used() == entry_mark);
+                    for (size_t b = 0u; b < canary_len; ++b) {
+                        REQUIRE(canary[b] == uint8_t{0x5Au});
+                    }
+                    REQUIRE(cenc.active_tier() == init_tier);
+                    REQUIRE(cenc.emitted_repairs() == 0u);
+                };
+
+                // 1. const emit_repair (raw + ByteSpan) & emit_repair_planes across all tiers!
+                ScopedEncDiag diag;
+                for (size_t i = 0u; i < test_ridxs.size(); ++i) {
+                    const uint32_t r = test_ridxs[i];
+                    const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, r);
+                    std::vector<uint8_t> out(wl + 7u, uint8_t{0xC3u});
+                    size_t written = 0xDEADu;
+                    REQUIRE(cenc.emit_repair(r, out.data(), c_sc, &written) == Status::Ok);
+                    REQUIRE(written == wl);
+                    REQUIRE(std::memcmp(out.data(), ref_wire[i].data(), wl) == 0);
+                    for (size_t t = wl; t < out.size(); ++t) {
+                        REQUIRE(out[t] == uint8_t{0xC3u});
+                    }
+                    check_canary_and_immutability();
+
+                    std::fill(out.begin(), out.end(), uint8_t{0x3Cu});
+                    written = 0xBEEFu;
+                    REQUIRE(cenc.emit_repair(r, ByteSpan{out.data(), wl}, c_sc, &written) ==
+                            Status::Ok);
+                    REQUIRE(written == wl);
+                    REQUIRE(std::memcmp(out.data(), ref_wire[i].data(), wl) == 0);
+                    for (size_t t = wl; t < out.size(); ++t) {
+                        REQUIRE(out[t] == uint8_t{0x3Cu});
+                    }
+                    check_canary_and_immutability();
+
+                    std::array<std::vector<uint8_t>, 4> pl_out;
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        pl_out[q].assign(L + 5u, uint8_t{0xE7u});
+                    }
+                    QuarterPlaneView pv{
+                        {pl_out[0].data(), pl_out[1].data(), pl_out[2].data(), pl_out[3].data()},
+                        L};
+                    REQUIRE(cenc.emit_repair_planes(r, pv, c_sc) == Status::Ok);
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        REQUIRE(std::memcmp(pl_out[q].data(), ref_planes[i][q].data(), L) == 0);
+                        for (size_t t = L; t < pl_out[q].size(); ++t) {
+                            REQUIRE(pl_out[q][t] == uint8_t{0xE7u});
+                        }
+                    }
+                    check_canary_and_immutability();
+                }
+
+                // On Full encoder with large S (w_tile < row_stride), prove tiled path engaged!
+                if (pol == FountainCachePolicy::Full && K >= 256u && S >= 1408u) {
+                    REQUIRE_ENC_DIAG(serval::detail::fountain_enc_diag_get(kEncDiagMinimalTiled) >=
+                                     1u);
+                }
+
+                // 2. const emit_repair_batch (1T with compact scratch + half-scratch allow_full=false).
+                std::vector<uint8_t> cb_buf(batch_cnt * wl_max, uint8_t{0xA5u});
+                std::vector<uint8_t*> cb_ptrs(batch_cnt);
+                for (uint32_t i = 0u; i < batch_cnt; ++i) {
+                    cb_ptrs[i] = cb_buf.data() + i * wl_max;
+                }
+                REQUIRE(cenc.emit_repair_batch(batch_start, batch_cnt, cb_ptrs.data(), c_sc) ==
+                        Status::Ok);
+                for (uint32_t i = 0u; i < batch_cnt; ++i) {
+                    const size_t wl =
+                        FountainEncoder::repair_wire_bytes_for_index(S, K, batch_start + i);
+                    REQUIRE(std::memcmp(cb_ptrs[i], ref_batch_ptrs[i], wl) == 0);
+                    // B3D-P1-3: Odd-S Tier-8 trailing slot bytes [wl, wl_max) MUST stay untouched!
+                    for (size_t t = wl; t < wl_max; ++t) {
+                        REQUIRE(cb_ptrs[i][t] == uint8_t{0xA5u});
+                    }
+                }
+                check_canary_and_immutability();
+
+                // B3D-P1-3: Horizon-ending const emit_repair_batch landing on coord 0xFFFFFFFF!
+                {
+                    std::vector<uint8_t> hb_buf(h_cnt * wl_max, uint8_t{0xD2u});
+                    std::vector<uint8_t*> hb_ptrs(h_cnt);
+                    for (uint32_t i = 0u; i < h_cnt; ++i) hb_ptrs[i] = hb_buf.data() + i * wl_max;
+                    REQUIRE(cenc.emit_repair_batch(h_start, h_cnt, hb_ptrs.data(), c_sc) ==
+                            Status::Ok);
+                    for (uint32_t i = 0u; i < h_cnt; ++i) {
+                        const size_t wl =
+                            FountainEncoder::repair_wire_bytes_for_index(S, K, h_start + i);
+                        REQUIRE(std::memcmp(hb_ptrs[i], ref_h_ptrs[i], wl) == 0);
+                    }
+                    check_canary_and_immutability();
+                }
+
+                if (T >= 2u) {
+                    // Half-block scratch exercises allow_full_block == false cleanly!
+                    const size_t half_sc_bytes = (c_sc_bytes / 2u) + kWorkspaceAlignment * 4u;
+                    Workspace half_sc(half_sc_bytes);
+                    std::fill(cb_buf.begin(), cb_buf.end(), uint8_t{0x5Au});
+                    REQUIRE(cenc.emit_repair_batch(batch_start, batch_cnt, cb_ptrs.data(),
+                                                   half_sc) == Status::Ok);
+                    REQUIRE(half_sc.used() == 0u);
+                    for (uint32_t i = 0u; i < batch_cnt; ++i) {
+                        const size_t wl =
+                            FountainEncoder::repair_wire_bytes_for_index(S, K, batch_start + i);
+                        REQUIRE(std::memcmp(cb_ptrs[i], ref_batch_ptrs[i], wl) == 0);
+                        for (size_t t = wl; t < wl_max; ++t) {
+                            REQUIRE(cb_ptrs[i][t] == uint8_t{0x5Au});
+                        }
+                    }
+                    REQUIRE(cenc.active_tier() == init_tier);
+                    REQUIRE(cenc.emitted_repairs() == 0u);
+                }
+
+                // 3. const emit_repair_batch with 4T ThreadPool + B3D-P1-2 exact-remaining
+                //    unaligned-entry sufficiency (pfx = 63 B for 1T, pfx = 13 B for 4T on Full/NoDfs)!
+                const size_t c_sc_mt_bytes =
+                    FountainEncoder::required_const_emit_scratch_bytes(K, S, 4u);
+                const size_t unal_mt_pfx = 13u;
+                std::vector<uint8_t> mt_backing;
+                Workspace c_sc_mt = make_exact_ws(mt_backing, unal_mt_pfx + c_sc_mt_bytes);
+                uint8_t* const mt_canary =
+                    static_cast<uint8_t*>(c_sc_mt.alloc_bytes(unal_mt_pfx, 1u));
+                REQUIRE(mt_canary != nullptr);
+                std::memset(mt_canary, 0x5A, unal_mt_pfx);
+                REQUIRE(c_sc_mt.used() == unal_mt_pfx);
+                REQUIRE(c_sc_mt.remaining() == c_sc_mt_bytes);
+                std::fill(cb_buf.begin(), cb_buf.end(), uint8_t{0x99u});
+                REQUIRE(cenc.emit_repair_batch(batch_start, batch_cnt, cb_ptrs.data(), c_sc_mt,
+                                               pf4) == Status::Ok);
+                REQUIRE(c_sc_mt.used() == unal_mt_pfx);
+                for (size_t b = 0u; b < unal_mt_pfx; ++b) {
+                    REQUIRE(mt_canary[b] == uint8_t{0x5Au});
+                }
+                for (uint32_t i = 0u; i < batch_cnt; ++i) {
+                    const size_t wl =
+                        FountainEncoder::repair_wire_bytes_for_index(S, K, batch_start + i);
+                    REQUIRE(std::memcmp(cb_ptrs[i], ref_batch_ptrs[i], wl) == 0);
+                    for (size_t t = wl; t < wl_max; ++t) {
+                        REQUIRE(cb_ptrs[i][t] == uint8_t{0x99u});
+                    }
+                }
+                REQUIRE(cenc.active_tier() == init_tier);
+                REQUIRE(cenc.emitted_repairs() == 0u);
+
+                // B3D-P1-2: Exact-remaining worst-case unaligned entry (pfx = 63 B -> remaining ==
+                // required_const_emit_scratch_bytes(K, S, 1u) with ZERO extra slack!) across
+                // emit_repair, emit_repair_planes, and emit_repair_batch on Full & NoDfs!
+                if (pol != FountainCachePolicy::Minimal) {
+                    constexpr size_t kUnalPfx = 63u;
+                    std::vector<uint8_t> unal_backing;
+                    Workspace unal_sc = make_exact_ws(unal_backing, kUnalPfx + c_sc_bytes);
+                    uint8_t* const u_can =
+                        static_cast<uint8_t*>(unal_sc.alloc_bytes(kUnalPfx, 1u));
+                    REQUIRE(u_can != nullptr);
+                    std::memset(u_can, 0x5A, kUnalPfx);
+                    REQUIRE(unal_sc.used() == kUnalPfx);
+                    REQUIRE(unal_sc.remaining() == c_sc_bytes);
+
+                    const uint32_t ur = test_ridxs.back();
+                    const size_t uwl = FountainEncoder::repair_wire_bytes_for_index(S, K, ur);
+                    std::vector<uint8_t> uout(uwl, uint8_t{0xA5u});
+                    REQUIRE(cenc.emit_repair(ur, uout.data(), unal_sc) == Status::Ok);
+                    REQUIRE(unal_sc.used() == kUnalPfx);
+                    REQUIRE(std::memcmp(uout.data(), ref_wire.back().data(), uwl) == 0);
+
+                    std::array<std::vector<uint8_t>, 4> upl;
+                    for (uint32_t q = 0u; q < 4u; ++q) upl[q].assign(L, uint8_t{0xA5u});
+                    QuarterPlaneView upv{
+                        {upl[0].data(), upl[1].data(), upl[2].data(), upl[3].data()}, L};
+                    REQUIRE(cenc.emit_repair_planes(ur, upv, unal_sc) == Status::Ok);
+                    REQUIRE(unal_sc.used() == kUnalPfx);
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        REQUIRE(std::memcmp(upl[q].data(), ref_planes.back()[q].data(), L) == 0);
+                    }
+
+                    std::fill(cb_buf.begin(), cb_buf.end(), uint8_t{0x77u});
+                    REQUIRE(cenc.emit_repair_batch(batch_start, batch_cnt, cb_ptrs.data(),
+                                                   unal_sc) == Status::Ok);
+                    REQUIRE(unal_sc.used() == kUnalPfx);
+                    for (size_t b = 0u; b < kUnalPfx; ++b) {
+                        REQUIRE(u_can[b] == uint8_t{0x5Au});
+                    }
+                    for (uint32_t i = 0u; i < batch_cnt; ++i) {
+                        const size_t wl =
+                            FountainEncoder::repair_wire_bytes_for_index(S, K, batch_start + i);
+                        REQUIRE(std::memcmp(cb_ptrs[i], ref_batch_ptrs[i], wl) == 0);
+                        for (size_t t = wl; t < wl_max; ++t) {
+                            REQUIRE(cb_ptrs[i][t] == uint8_t{0x77u});
+                        }
+                    }
+                }
+
+                // 4. const emit_repair_set (1T & 4T) verified against independent per-index ref!
+                Workspace c_set_sc(
+                    canary_len +
+                    FountainEncoder::required_emit_set_scratch_bytes(K, S, set_cnt, 4u));
+                uint8_t* const set_canary =
+                    static_cast<uint8_t*>(c_set_sc.alloc_bytes(canary_len, 16u));
+                REQUIRE(set_canary != nullptr);
+                std::memset(set_canary, 0x6B, canary_len);
+                const size_t set_entry = c_set_sc.used();
+
+                std::vector<uint8_t> cs_buf(set_cnt * wl_max, uint8_t{0xA5u});
+                std::vector<uint8_t*> cs_ptrs(set_cnt);
+                for (uint32_t i = 0u; i < set_cnt; ++i) {
+                    cs_ptrs[i] = cs_buf.data() + i * wl_max;
+                }
+                REQUIRE(cenc.emit_repair_set(set_ridxs.data(), set_cnt, cs_ptrs.data(), c_set_sc,
+                                             pf4) == Status::Ok);
+                REQUIRE(c_set_sc.used() == set_entry);
+                for (size_t b = 0u; b < canary_len; ++b) {
+                    REQUIRE(set_canary[b] == uint8_t{0x6Bu});
+                }
+                for (uint32_t i = 0u; i < set_cnt; ++i) {
+                    const size_t wl =
+                        FountainEncoder::repair_wire_bytes_for_index(S, K, set_ridxs[i]);
+                    REQUIRE(std::memcmp(cs_ptrs[i], ref_set_ptrs[i], wl) == 0);
+                    // B3D-P1-3: Odd-S Tier-8 trailing slot bytes [wl, wl_max) MUST stay 0xA5!
+                    for (size_t t = wl; t < wl_max; ++t) {
+                        REQUIRE(cs_ptrs[i][t] == uint8_t{0xA5u});
+                    }
+                }
+                REQUIRE(cenc.active_tier() == init_tier);
+                REQUIRE(cenc.emitted_repairs() == 0u);
+
+                // 5. Direct scalar GF(2^32) oracle cross-check on horizon 0xFFFFFFFF & set outputs!
+                if (K <= 1024u && S <= 1409u) {
+                    std::vector<uint8_t> oracle(wl_max, uint8_t{0u});
+                    for (uint32_t idx_chk : {uint32_t{0u}, set_cnt - 2u, set_cnt - 1u}) {
+                        const uint32_t r = set_ridxs[idx_chk];
+                        const uint32_t coord = T + r;
+                        const size_t wl = FountainEncoder::repair_wire_bytes_for_index(S, K, r);
+                        eval_poly_direct_gf32_oracle(cenc.polynomial_planes(), K, T, log_t, S,
+                                                     coord, oracle.data());
+                        REQUIRE(std::memcmp(cs_ptrs[idx_chk], oracle.data(), wl) == 0);
+                    }
+                }
+            }
+        }
+
+        // 20b-resume: Warm Full encoder DFS cache -> run interleaved const emits on different
+        //             epochs -> verify active_tier()/emitted_repairs() unchanged -> resume
+        //             non-const DFS hit with 0-byte scratch!
+        {
+            const uint32_t K = 1024u, T = 1024u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x20B2E500ull);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace full_sc(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 1u, FountainCachePolicy::Full));
+            Workspace const_sc(FountainEncoder::required_const_emit_scratch_bytes(K, S, 1u));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            // Warm Epoch 2 DFS leaf 0 (coords 131072..131327) via non-const batch.
+            const uint32_t ep2_r0 = (uint32_t{2u} << 16u) - T;
+            std::vector<uint8_t> warm_buf(64u * wl, uint8_t{0u});
+            std::vector<uint8_t*> warm_ptrs(64u);
+            for (uint32_t i = 0u; i < 64u; ++i) warm_ptrs[i] = warm_buf.data() + i * wl;
+            REQUIRE(enc.emit_repair_batch(ep2_r0, 64u, warm_ptrs.data(), full_sc) == Status::Ok);
+            const Tier snap_tier = enc.active_tier();
+            const uint64_t snap_emitted = enc.emitted_repairs();
+            REQUIRE(snap_tier == Tier::Tier32);
+            REQUIRE(snap_emitted == 64u);
+
+            // Run ALL const emit methods on completely different epochs (Epoch 0, Epoch 5, horizon)
+            // — NEVER touching Epoch 2 with const emits before the zero-scratch mutable check!
+            const FountainEncoder& cenc = std::as_const(enc);
+            const size_t L_res = quarter_plane_bytes(S);
+            std::vector<uint8_t> cbuf(wl, uint8_t{0xA5u});
+            REQUIRE(cenc.emit_repair(0u, cbuf.data(), const_sc) == Status::Ok);
+            REQUIRE(cenc.emit_repair((uint32_t{5u} << 16u) - T + 77u, cbuf.data(), const_sc) ==
+                    Status::Ok);
+            REQUIRE(cenc.emit_repair(FountainEncoder::max_repair_count(K) - 1u, cbuf.data(),
+                                     const_sc) == Status::Ok);
+            std::array<std::vector<uint8_t>, 4> cpl;
+            for (uint32_t q = 0u; q < 4u; ++q) cpl[q].assign(L_res, uint8_t{0u});
+            QuarterPlaneView cpv{{cpl[0].data(), cpl[1].data(), cpl[2].data(), cpl[3].data()},
+                                 L_res};
+            REQUIRE(cenc.emit_repair_planes((uint32_t{4u} << 16u) - T + 5u, cpv, const_sc) ==
+                    Status::Ok);
+            std::vector<uint8_t> cbbuf(8u * wl, uint8_t{0u});
+            std::vector<uint8_t*> cbptrs(8u);
+            for (uint32_t i = 0u; i < 8u; ++i) cbptrs[i] = cbbuf.data() + i * wl;
+            REQUIRE(cenc.emit_repair_batch((uint32_t{6u} << 16u) - T, 8u, cbptrs.data(),
+                                           const_sc) == Status::Ok);
+            const uint32_t cset_ids[4] = {0u, (uint32_t{3u} << 16u) - T + 1u,
+                                          (uint32_t{7u} << 16u) - T + 9u,
+                                          FountainEncoder::max_repair_count(K) - 1u};
+            Workspace const_set_sc(
+                FountainEncoder::required_emit_set_scratch_bytes(K, S, 4u, 1u));
+            REQUIRE(cenc.emit_repair_set(cset_ids, 4u, cbptrs.data(), const_set_sc) == Status::Ok);
+            REQUIRE(enc.active_tier() == snap_tier);
+            REQUIRE(enc.emitted_repairs() == snap_emitted);
+
+            // B3D-P0-1: Mutable zero-scratch emit on Epoch 2 leaf 0 MUST be the VERY FIRST return
+            // to Epoch 2, compared directly against saved `warm_ptrs[17]` (zero chance of masking
+            // DFS eviction)!
+            Workspace zero_sc;
+            std::vector<uint8_t> hit_buf(wl, uint8_t{0xCCu});
+            REQUIRE(enc.emit_repair(ep2_r0 + 17u, hit_buf.data(), zero_sc) == Status::Ok);
+            REQUIRE(std::memcmp(hit_buf.data(), warm_ptrs[17], wl) == 0);
+            REQUIRE(enc.emitted_repairs() == snap_emitted + 1u);
+        }
+    }
+
+    // 20c. Error precedence, K==1 zero-scratch, CPP-P1-1 empty-set bookkeeping & mixed-tier
+    //      emit_repair_set atomic preflight (Astra #1221 P2-5 / #1241 exact witness).
+    {
+        // Uninitialized & unfinalized checks across ALL 5 const methods + non-const empty set.
+        FountainEncoder uninit;
+        const FountainEncoder& cuninit = std::as_const(uninit);
+        Workspace sc(4096u);
+        uint8_t buf[64];
+        std::memset(buf, 0xA5, sizeof(buf));
+        size_t out_b = 0xDEADu;
+        uint8_t* ptrs[1] = {buf};
+        uint32_t r0 = 0u;
+        QuarterPlaneView pv{{buf, buf + 16u, buf + 32u, buf + 48u}, 16u};
+
+        REQUIRE(cuninit.emit_repair(0u, buf, sc, &out_b) == Status::InvalidArgument);
+        REQUIRE(cuninit.emit_repair(0u, ByteSpan{buf, sizeof(buf)}, sc, &out_b) ==
+                Status::InvalidArgument);
+        REQUIRE(cuninit.emit_repair_planes(0u, pv, sc) == Status::InvalidArgument);
+        REQUIRE(cuninit.emit_repair_batch(0u, 0u, nullptr, sc) == Status::InvalidArgument);
+        REQUIRE(cuninit.emit_repair_set(nullptr, 0u, nullptr, sc) == Status::InvalidArgument);
+        REQUIRE(uninit.emit_repair_set(nullptr, 0u, nullptr, sc) == Status::InvalidArgument);
+        REQUIRE(out_b == 0xDEADu);
+        for (uint8_t v : buf) REQUIRE(v == uint8_t{0xA5u});
+
+        // Unfinalized streaming encoder rejects all const emits & count == 0.
+        Workspace ws16(FountainEncoder::required_workspace_bytes(16u, 37u));
+        FountainEncoder enc16;
+        REQUIRE(enc16.reset(16u, 37u, ws16) == Status::Ok);
+        const FountainEncoder& cenc16 = std::as_const(enc16);
+        REQUIRE(cenc16.emit_repair(0u, buf, sc, &out_b) == Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair(0u, ByteSpan{buf, sizeof(buf)}, sc, &out_b) ==
+                Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair_planes(0u, pv, sc) == Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair_batch(0u, 0u, nullptr, sc) == Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair_set(nullptr, 0u, nullptr, sc) == Status::InvalidArgument);
+        REQUIRE(enc16.emit_repair_set(nullptr, 0u, nullptr, sc) == Status::InvalidArgument);
+
+        // Finalize enc16 (K=16, odd S=37, base_tier=Tier8).
+        BlockFixture fx16;
+        fx16.init(16u, 37u, 0x20C16000ull);
+        REQUIRE(enc16.encode_block(fx16.src_ptrs.data()) == Status::Ok);
+
+        // CPP-P1-1: empty-set calls return Ok without mutating active_tier_ or emitted_repairs_.
+        REQUIRE(cenc16.emit_repair_batch(0u, 0u, nullptr, sc) == Status::Ok);
+        REQUIRE(cenc16.emit_repair_set(nullptr, 0u, nullptr, sc) == Status::Ok);
+        REQUIRE(enc16.emit_repair_set(nullptr, 0u, nullptr, sc) == Status::Ok);
+        REQUIRE(enc16.active_tier() == Tier::Tier8);
+        REQUIRE(enc16.emitted_repairs() == 0u);
+
+        // Validation precedence on const overloads (out & out_bytes untouched on every error!).
+        const uint32_t max_r16 = FountainEncoder::max_repair_count(16u);
+        REQUIRE(cenc16.emit_repair(0u, static_cast<uint8_t*>(nullptr), sc, &out_b) ==
+                Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair(max_r16, buf, sc, &out_b) == Status::CapacityExceeded);
+        // ByteSpan odd-S Tier 1 -> Tier 2 buffer shortfall (S=37 vs align_up(37,4)=40 at coord 256).
+        REQUIRE(cenc16.emit_repair(256u - 16u, ByteSpan{buf, 37u}, sc, &out_b) ==
+                Status::InvalidSize);
+        REQUIRE(cenc16.emit_repair(max_r16, ByteSpan{buf, 1u}, sc, &out_b) ==
+                Status::CapacityExceeded);
+        // QuarterPlaneView errors.
+        QuarterPlaneView pv_small{{buf, buf, buf, buf}, quarter_plane_bytes(37u) - 1u};
+        QuarterPlaneView pv_null{{buf, nullptr, buf, buf}, quarter_plane_bytes(37u)};
+        REQUIRE(cenc16.emit_repair_planes(0u, pv_small, sc) == Status::InvalidSize);
+        REQUIRE(cenc16.emit_repair_planes(0u, pv_null, sc) == Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair_planes(max_r16, pv, sc) == Status::CapacityExceeded);
+        // Batch / set errors (B3D-P1-5: properly sized 2-element ptrs2 + multi-output rollback!).
+        uint8_t buf2[64];
+        std::memset(buf2, 0xA5, sizeof(buf2));
+        uint8_t* ptrs2[2] = {buf, buf2};
+        uint8_t* null_ptrs[1] = {nullptr};
+        REQUIRE(cenc16.emit_repair_batch(0u, 1u, nullptr, sc) == Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair_batch(0u, 1u, null_ptrs, sc) == Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair_batch(max_r16 - 1u, 2u, ptrs2, sc) == Status::CapacityExceeded);
+        REQUIRE(cenc16.emit_repair_set(nullptr, 1u, ptrs, sc) == Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair_set(&r0, 1u, nullptr, sc) == Status::InvalidArgument);
+        REQUIRE(cenc16.emit_repair_set(&r0, 1u, null_ptrs, sc) == Status::InvalidArgument);
+        const uint32_t bad_r = max_r16;
+        REQUIRE(cenc16.emit_repair_set(&bad_r, 1u, ptrs, sc) == Status::CapacityExceeded);
+        // Tiny scratch (with 16 B 0x5A prefix canary) -> WorkspaceTooSmall, leaving ALL outputs
+        // (including multi-output batch ptrs2[0..1]), out_bytes, tiny_sc.used(), prefix canary,
+        // active_tier(), and emitted_repairs() 100% untouched!
+        Workspace tiny_sc(80u);
+        uint8_t* const tiny_can = static_cast<uint8_t*>(tiny_sc.alloc_bytes(16u, 16u));
+        REQUIRE(tiny_can != nullptr);
+        std::memset(tiny_can, 0x5A, 16u);
+        const size_t tiny_mark = tiny_sc.used();
+        REQUIRE(cenc16.emit_repair(0u, buf, tiny_sc, &out_b) == Status::WorkspaceTooSmall);
+        REQUIRE(cenc16.emit_repair_planes(0u, pv, tiny_sc) == Status::WorkspaceTooSmall);
+        REQUIRE(cenc16.emit_repair_batch(0u, 2u, ptrs2, tiny_sc) == Status::WorkspaceTooSmall);
+        REQUIRE(cenc16.emit_repair_set(&r0, 1u, ptrs, tiny_sc) == Status::WorkspaceTooSmall);
+        REQUIRE(tiny_sc.used() == tiny_mark);
+        for (size_t b = 0u; b < 16u; ++b) REQUIRE(tiny_can[b] == uint8_t{0x5Au});
+        REQUIRE(out_b == 0xDEADu);
+        for (uint8_t v : buf) REQUIRE(v == uint8_t{0xA5u});
+        for (uint8_t v : buf2) REQUIRE(v == uint8_t{0xA5u});
+        REQUIRE(enc16.active_tier() == Tier::Tier8);
+        REQUIRE(enc16.emitted_repairs() == 0u);
+
+        // K == 1: 0-byte scratch works on ALL 5 const methods (incl. emit_repair_planes!) AND
+        // CPP-P1-1 non-const K==1 Tier-3 + non-default empty-set bookkeeping!
+        BlockFixture fx1;
+        fx1.init(1u, 17u, 0x20C01000ull);
+        Workspace ws1(FountainEncoder::required_workspace_bytes(1u, 17u));
+        FountainEncoder enc1;
+        REQUIRE(enc1.reset(1u, 17u, ws1) == Status::Ok);
+        REQUIRE(enc1.encode_block(fx1.src_ptrs.data()) == Status::Ok);
+        const FountainEncoder& cenc1 = std::as_const(enc1);
+        Workspace empty_sc;
+        uint8_t out1[20];
+        uint8_t* p1[1] = {out1};
+        const uint32_t r1_t3 = 65536u;
+        size_t w1 = 0u;
+        REQUIRE(cenc1.emit_repair(r1_t3, out1, empty_sc, &w1) == Status::Ok);
+        REQUIRE(w1 == 20u);
+        REQUIRE(cenc1.emit_repair(FountainEncoder::max_repair_count(1u) - 1u,
+                                  ByteSpan{out1, 20u}, empty_sc, &w1) == Status::Ok);
+        REQUIRE(cenc1.emit_repair(FountainEncoder::max_repair_count(1u), out1, empty_sc) ==
+                Status::CapacityExceeded);
+        // B3D-P1-4: K == 1 zero-scratch emit_repair_planes!
+        {
+            const size_t L1 = quarter_plane_bytes(17u);
+            std::array<std::vector<uint8_t>, 4> pl1;
+            for (uint32_t q = 0u; q < 4u; ++q) pl1[q].assign(L1, uint8_t{0xA5u});
+            QuarterPlaneView pv1{
+                {pl1[0].data(), pl1[1].data(), pl1[2].data(), pl1[3].data()}, L1};
+            REQUIRE(cenc1.emit_repair_planes(0u, pv1, empty_sc) == Status::Ok);
+            const ConstQuarterPlaneView poly1 = cenc1.polynomial_planes();
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                REQUIRE(std::memcmp(pl1[q].data(), poly1.plane[q], L1) == 0);
+            }
+        }
+        REQUIRE(cenc1.emit_repair_batch(r1_t3, 1u, p1, empty_sc) == Status::Ok);
+        REQUIRE(cenc1.emit_repair_set(&r1_t3, 1u, p1, empty_sc) == Status::Ok);
+        REQUIRE(enc1.active_tier() == Tier::Tier8);
+        REQUIRE(enc1.emitted_repairs() == 0u);
+        // Non-const K == 1 emit_repair_set MUST commit req_tier (Tier32) and emitted_repairs (1)!
+        REQUIRE(enc1.emit_repair_set(&r1_t3, 1u, p1, empty_sc) == Status::Ok);
+        REQUIRE(enc1.active_tier() == Tier::Tier32);
+        REQUIRE(enc1.emitted_repairs() == 1u);
+        // B3D-P1-4: Non-default CPP-P1-1 empty-set check while active_tier()==Tier32 & emitted==1!
+        REQUIRE(enc1.emit_repair_set(nullptr, 0u, nullptr, empty_sc) == Status::Ok);
+        REQUIRE(enc1.active_tier() == Tier::Tier32);
+        REQUIRE(enc1.emitted_repairs() == 1u);
+
+        // Mixed-tier emit_repair_set atomic preflight (Astra #1221 P2-5 / #1241 exact witness):
+        // K = 32, S = 4: 1 Tier-8 target (coord 32 -> r = 0) + 32 Tier-32 singletons
+        // (coords 65536 + 32*i -> r = 65504 + 32*i).
+        // Metadata fits in ~1.6 KiB; Tier-8 T/2 fallback needs 16*64*1 = 1024 B; Tier-32 T/2
+        // fallback needs 16*64*4 = 4096 B. With aligned remaining in [1024, 4096), emit_repair_set
+        // MUST fail atomically with WorkspaceTooSmall leaving ALL 33 outputs (incl. Tier-8!)
+        // untouched 0xA5, and MUST succeed once aligned remaining reaches 4096 B!
+        {
+            const uint32_t Km = 32u, Tm = 32u;
+            const size_t Sm = 4u;
+            BlockFixture fxm;
+            fxm.init(Km, Sm, 0x20C32000ull);
+            Workspace wsm(FountainEncoder::required_workspace_bytes(Km, Sm));
+            FountainEncoder encm;
+            REQUIRE(encm.reset(Km, Sm, wsm) == Status::Ok);
+            REQUIRE(encm.encode_block(fxm.src_ptrs.data()) == Status::Ok);
+
+            std::vector<uint32_t> rmix;
+            rmix.push_back(0u);  // coord 32 (Tier 8)
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                rmix.push_back((65536u + i * Tm) - Tm);  // 32 distinct Tier-32 blocks!
+            }
+            const uint32_t nmix = static_cast<uint32_t>(rmix.size());
+
+            // Reference outputs with full scratch.
+            Workspace ref_mix_sc(FountainEncoder::required_emit_set_scratch_bytes(Km, Sm, nmix, 1u));
+            std::vector<uint8_t> ref_mix(nmix * Sm, uint8_t{0u});
+            std::vector<uint8_t*> ref_mix_ptrs(nmix);
+            for (uint32_t i = 0u; i < nmix; ++i) ref_mix_ptrs[i] = ref_mix.data() + i * Sm;
+            REQUIRE(std::as_const(encm).emit_repair_set(rmix.data(), nmix, ref_mix_ptrs.data(),
+                                                        ref_mix_sc) == Status::Ok);
+
+            // Compute exact metadata footprint of emit_repair_set's 5 64B-aligned alloc<T>(nmix)
+            // calls (EmitSetReqItem=12B, 3x uint32_t=4B, EmitSetBlockGroup=20B).
+            const size_t meta_aligned =
+                align_up(nmix * size_t{12u}, kWorkspaceAlignment) +
+                align_up(nmix * size_t{4u}, kWorkspaceAlignment) * 3u +
+                align_up(nmix * size_t{20u}, kWorkspaceAlignment);
+            // Supply metadata + 3072 B (>= 3x Tier-8's 1024 B, strictly < 4096 B Tier-32 need!).
+            const size_t under_bytes = meta_aligned + 3072u;
+            // Exact to-the-byte Tier-32 T/2 low-scratch boundary (meta_aligned + 4096 B)!
+            const size_t exact_bytes = meta_aligned + 4096u;
+
+            std::vector<uint8_t> out_mix(nmix * Sm, uint8_t{0xA5u});
+            std::vector<uint8_t*> out_mix_ptrs(nmix);
+            for (uint32_t i = 0u; i < nmix; ++i) out_mix_ptrs[i] = out_mix.data() + i * Sm;
+
+            for (bool use_const : {true, false}) {
+                // B3D-P1-4: Test BOTH under_bytes (3072 B) AND exact -1 B boundary (4095 B =
+                // min_half_overall - 1) at BOTH aligned offset 0 AND unaligned offset 13 B using
+                // exact-byte external Workspace (zero 64B reserve() rounding slack!).
+                std::vector<uint8_t> mix_backing;
+                for (size_t fail_cap : {under_bytes, exact_bytes - size_t{1u}}) {
+                    for (size_t pre_off : {size_t{0u}, size_t{13u}}) {
+                        const size_t pad =
+                            (pre_off == 0u) ? size_t{0u} : align_up(pre_off, kWorkspaceAlignment);
+                        Workspace under_sc = make_exact_ws(mix_backing, fail_cap + pad);
+                        uint8_t* pfx_can = nullptr;
+                        if (pre_off > 0u) {
+                            pfx_can = static_cast<uint8_t*>(under_sc.alloc_bytes(pre_off, 1u));
+                            REQUIRE(pfx_can != nullptr);
+                            std::memset(pfx_can, 0x5A, pre_off);
+                        }
+                        const size_t emark = under_sc.used();
+                        std::fill(out_mix.begin(), out_mix.end(), uint8_t{0xA5u});
+                        const Status st_under =
+                            use_const
+                                ? std::as_const(encm).emit_repair_set(
+                                      rmix.data(), nmix, out_mix_ptrs.data(), under_sc)
+                                : encm.emit_repair_set(rmix.data(), nmix, out_mix_ptrs.data(),
+                                                       under_sc);
+                        REQUIRE(st_under == Status::WorkspaceTooSmall);
+                        REQUIRE(under_sc.used() == emark);
+                        for (size_t b = 0u; b < pre_off; ++b) {
+                            REQUIRE(pfx_can[b] == uint8_t{0x5Au});
+                        }
+                        // EVERY output byte (including Tier-8 index 0!) MUST remain untouched 0xA5!
+                        for (uint8_t v : out_mix) {
+                            REQUIRE(v == uint8_t{0xA5u});
+                        }
+                        REQUIRE(encm.active_tier() == Tier::Tier8);
+                        REQUIRE(encm.emitted_repairs() == 0u);
+                    }
+                }
+
+                // Exact-boundary low-scratch fit (4096 B) at both aligned (0) & unaligned (13) offsets!
+                for (size_t pre_off : {size_t{0u}, size_t{13u}}) {
+                    const size_t pad =
+                        (pre_off == 0u) ? size_t{0u} : align_up(pre_off, kWorkspaceAlignment);
+                    Workspace ok_sc = make_exact_ws(mix_backing, exact_bytes + pad);
+                    uint8_t* pfx_can = nullptr;
+                    if (pre_off > 0u) {
+                        pfx_can = static_cast<uint8_t*>(ok_sc.alloc_bytes(pre_off, 1u));
+                        REQUIRE(pfx_can != nullptr);
+                        std::memset(pfx_can, 0x5A, pre_off);
+                    }
+                    const size_t emark = ok_sc.used();
+                    std::fill(out_mix.begin(), out_mix.end(), uint8_t{0x5Au});
+                    const Status st_ok =
+                        use_const
+                            ? std::as_const(encm).emit_repair_set(rmix.data(), nmix,
+                                                                  out_mix_ptrs.data(), ok_sc)
+                            : encm.emit_repair_set(rmix.data(), nmix, out_mix_ptrs.data(), ok_sc);
+                    REQUIRE(st_ok == Status::Ok);
+                    REQUIRE(ok_sc.used() == emark);
+                    for (size_t b = 0u; b < pre_off; ++b) {
+                        REQUIRE(pfx_can[b] == uint8_t{0x5Au});
+                    }
+                    REQUIRE(std::memcmp(out_mix.data(), ref_mix.data(), nmix * Sm) == 0);
+                }
+                if (use_const) {
+                    REQUIRE(encm.active_tier() == Tier::Tier8);
+                    REQUIRE(encm.emitted_repairs() == 0u);
+                } else {
+                    REQUIRE(encm.active_tier() == Tier::Tier32);
+                    REQUIRE(encm.emitted_repairs() == uint64_t{2u} * nmix);
+                }
+            }
+        }
+    }
+
+    // 20d. Multi-thread Clang TSan concurrent stress on ONE shared `const FountainEncoder&`:
+    //      (1) 8 concurrent threads x 1T per-thread scratch across all 5 const emit methods,
+    //          polynomial_planes(), and const accessors (Full policy, Tier 1/2/3, odd S);
+    //      (2) 8 concurrent threads sharing BOTH one const FountainEncoder& AND one 4T ThreadPool!
+    {
+        auto run_concurrent_stress = [&](uint32_t K, size_t S, FountainCachePolicy pol,
+                                         bool share_pool) {
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+            const size_t L = quarter_plane_bytes(S);
+            const uint32_t max_r = FountainEncoder::max_repair_count(K);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x20D00000ull ^ (uint64_t(K) << 12u) ^ S ^ (share_pool ? 1ull : 0ull));
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            // Build sequential reference outputs on a separate encoder so `enc` has 0 prior emits.
+            Workspace ref_ws(FountainEncoder::required_workspace_bytes(K, S));
+            Workspace ref_sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+            FountainEncoder ref_enc;
+            REQUIRE(ref_enc.reset(K, S, ref_ws) == Status::Ok);
+            REQUIRE(ref_enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            const std::array<uint32_t, 5> single_ridxs = {
+                0u,
+                (T < 256u) ? (255u - T) : 7u,
+                (T < 256u) ? (256u - T) : (T - 1u),
+                (T < 65536u) ? (65536u - T + 3u) : 19u,
+                max_r - 1u,
+            };
+            std::vector<std::vector<uint8_t>> ref_single(single_ridxs.size());
+            std::vector<std::array<std::vector<uint8_t>, 4>> ref_pl(single_ridxs.size());
+            for (size_t i = 0u; i < single_ridxs.size(); ++i) {
+                const size_t wl =
+                    FountainEncoder::repair_wire_bytes_for_index(S, K, single_ridxs[i]);
+                ref_single[i].resize(wl);
+                ref_sc.reset();
+                REQUIRE(ref_enc.emit_repair(single_ridxs[i], ref_single[i].data(), ref_sc) ==
+                        Status::Ok);
+                for (uint32_t q = 0u; q < 4u; ++q) ref_pl[i][q].resize(L);
+                QuarterPlaneView pv{{ref_pl[i][0].data(), ref_pl[i][1].data(),
+                                     ref_pl[i][2].data(), ref_pl[i][3].data()},
+                                    L};
+                ref_sc.reset();
+                REQUIRE(ref_enc.emit_repair_planes(single_ridxs[i], pv, ref_sc) == Status::Ok);
+            }
+
+            const uint32_t b_cnt = 24u;
+            const uint32_t b_start = (T < 65536u) ? (65536u - T - 8u) : 3u;
+            std::vector<uint8_t> ref_b(b_cnt * wl_max);
+            std::vector<uint8_t*> ref_b_ptrs(b_cnt);
+            for (uint32_t i = 0u; i < b_cnt; ++i) ref_b_ptrs[i] = ref_b.data() + i * wl_max;
+            ref_sc.reset();
+            REQUIRE(ref_enc.emit_repair_batch(b_start, b_cnt, ref_b_ptrs.data(), ref_sc) ==
+                    Status::Ok);
+
+            std::vector<uint32_t> s_ridxs;
+            for (uint32_t g = 0u; g < 18u; ++g) {
+                s_ridxs.push_back((65536u + g * std::max<uint32_t>(T, 64u) + (g & (T - 1u))) - T);
+            }
+            s_ridxs.push_back(0u);
+            s_ridxs.push_back(s_ridxs[0]);  // duplicate!
+            const uint32_t s_cnt = static_cast<uint32_t>(s_ridxs.size());
+            Workspace ref_s_sc(FountainEncoder::required_emit_set_scratch_bytes(K, S, s_cnt, 1u));
+            std::vector<uint8_t> ref_s(s_cnt * wl_max);
+            std::vector<uint8_t*> ref_s_ptrs(s_cnt);
+            for (uint32_t i = 0u; i < s_cnt; ++i) ref_s_ptrs[i] = ref_s.data() + i * wl_max;
+            REQUIRE(ref_enc.emit_repair_set(s_ridxs.data(), s_cnt, ref_s_ptrs.data(), ref_s_sc) ==
+                    Status::Ok);
+
+            // Reference polynomial_planes checksum (first min(T, 64) rows across all 4 planes).
+            const uint32_t poly_chk_rows = std::min<uint32_t>(T, 64u);
+            const ConstQuarterPlaneView ref_poly = std::as_const(enc).polynomial_planes();
+            uint64_t ref_poly_sum = 0u;
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                for (uint32_t r = 0u; r < poly_chk_rows; ++r) {
+                    const uint8_t* row = ref_poly.plane[q] + static_cast<size_t>(r) * ref_poly.stride_bytes;
+                    for (size_t b = 0u; b < L; ++b) ref_poly_sum += row[b];
+                }
+            }
+
+            // Publish finalized encoder as `const FountainEncoder&` across 8 concurrent threads!
+            // B3D-P1-6: Wrap shared pool4 with atomic ObservingParallelFor to prove dispatch fires!
+            const FountainEncoder& cenc = std::as_const(enc);
+            constexpr uint32_t kThreads = 8u;
+            constexpr uint32_t kIters = 5u;  // Every thread hits all 5 roles!
+            const uint32_t par_t = share_pool ? 4u : 1u;
+            ObservingParallelFor shared_obs{&pool4, 4u};
+            const ParallelForFn worker_pf = share_pool ? shared_obs.fn() : ParallelForFn{};
+
+            std::atomic<uint32_t> ready{0u};
+            std::atomic<bool> go{false};
+            std::vector<std::thread> workers;
+            workers.reserve(kThreads);
+
+            for (uint32_t tid = 0u; tid < kThreads; ++tid) {
+                workers.emplace_back([&, tid]() {
+                    const size_t sc_b =
+                        std::max(FountainEncoder::required_const_emit_scratch_bytes(K, S, par_t),
+                                 FountainEncoder::required_emit_set_scratch_bytes(K, S, s_cnt, par_t));
+                    Workspace local_sc(64u + sc_b);
+                    REQUIRE(local_sc.alloc_bytes(64u, 64u) != nullptr);
+                    const size_t emark = local_sc.used();
+
+                    ready.fetch_add(1u, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+
+                    for (uint32_t it = 0u; it < kIters; ++it) {
+                        // Concurrent read of const accessors + polynomial_planes().
+                        REQUIRE(cenc.finalized());
+                        REQUIRE(cenc.source_count() == K);
+                        REQUIRE(cenc.active_tier() == cenc.base_tier());
+                        REQUIRE(cenc.emitted_repairs() == 0u);
+                        REQUIRE(cenc.cache_policy() == pol);
+
+                        const uint32_t role = (tid + it) % 5u;
+                        if (role == 0u) {
+                            // const emit_repair (raw uint8_t*).
+                            for (size_t i = 0u; i < single_ridxs.size(); ++i) {
+                                const size_t wl = FountainEncoder::repair_wire_bytes_for_index(
+                                    S, K, single_ridxs[i]);
+                                std::vector<uint8_t> out(wl, uint8_t{0xA5u});
+                                size_t w = 0u;
+                                REQUIRE(cenc.emit_repair(single_ridxs[i], out.data(), local_sc,
+                                                         &w) == Status::Ok);
+                                REQUIRE(w == wl);
+                                REQUIRE(local_sc.used() == emark);
+                                REQUIRE(std::memcmp(out.data(), ref_single[i].data(), wl) == 0);
+                            }
+                        } else if (role == 1u) {
+                            // const emit_repair (ByteSpan) + polynomial_planes() read check.
+                            const ConstQuarterPlaneView poly = cenc.polynomial_planes();
+                            uint64_t psum = 0u;
+                            for (uint32_t q = 0u; q < 4u; ++q) {
+                                for (uint32_t r = 0u; r < poly_chk_rows; ++r) {
+                                    const uint8_t* row =
+                                        poly.plane[q] + static_cast<size_t>(r) * poly.stride_bytes;
+                                    for (size_t b = 0u; b < L; ++b) psum += row[b];
+                                }
+                            }
+                            REQUIRE(psum == ref_poly_sum);
+                            for (size_t i = 0u; i < single_ridxs.size(); ++i) {
+                                const size_t wl = FountainEncoder::repair_wire_bytes_for_index(
+                                    S, K, single_ridxs[i]);
+                                std::vector<uint8_t> out(wl, uint8_t{0x5Au});
+                                size_t w = 0u;
+                                REQUIRE(cenc.emit_repair(single_ridxs[i], ByteSpan{out.data(), wl},
+                                                         local_sc, &w) == Status::Ok);
+                                REQUIRE(w == wl);
+                                REQUIRE(local_sc.used() == emark);
+                                REQUIRE(std::memcmp(out.data(), ref_single[i].data(), wl) == 0);
+                            }
+                        } else if (role == 2u) {
+                            // const emit_repair_planes.
+                            for (size_t i = 0u; i < single_ridxs.size(); ++i) {
+                                std::array<std::vector<uint8_t>, 4> pl;
+                                for (uint32_t q = 0u; q < 4u; ++q) pl[q].assign(L, uint8_t{0xC3u});
+                                QuarterPlaneView pv{
+                                    {pl[0].data(), pl[1].data(), pl[2].data(), pl[3].data()}, L};
+                                REQUIRE(cenc.emit_repair_planes(single_ridxs[i], pv, local_sc) ==
+                                        Status::Ok);
+                                REQUIRE(local_sc.used() == emark);
+                                for (uint32_t q = 0u; q < 4u; ++q) {
+                                    REQUIRE(std::memcmp(pl[q].data(), ref_pl[i][q].data(), L) == 0);
+                                }
+                            }
+                        } else if (role == 3u) {
+                            // const emit_repair_batch (with 1T or shared 4T ThreadPool!).
+                            std::vector<uint8_t> bbuf(b_cnt * wl_max, uint8_t{0xA5u});
+                            std::vector<uint8_t*> bptrs(b_cnt);
+                            for (uint32_t i = 0u; i < b_cnt; ++i) {
+                                bptrs[i] = bbuf.data() + i * wl_max;
+                            }
+                            REQUIRE(cenc.emit_repair_batch(b_start, b_cnt, bptrs.data(), local_sc,
+                                                           worker_pf) == Status::Ok);
+                            REQUIRE(local_sc.used() == emark);
+                            for (uint32_t i = 0u; i < b_cnt; ++i) {
+                                const size_t wl = FountainEncoder::repair_wire_bytes_for_index(
+                                    S, K, b_start + i);
+                                REQUIRE(std::memcmp(bptrs[i], ref_b_ptrs[i], wl) == 0);
+                            }
+                        } else {
+                            // const emit_repair_set (sparse + cross-tier + duplicate, 1T or shared 4T!).
+                            std::vector<uint8_t> sbuf(s_cnt * wl_max, uint8_t{0xA5u});
+                            std::vector<uint8_t*> sptrs(s_cnt);
+                            for (uint32_t i = 0u; i < s_cnt; ++i) {
+                                sptrs[i] = sbuf.data() + i * wl_max;
+                            }
+                            REQUIRE(cenc.emit_repair_set(s_ridxs.data(), s_cnt, sptrs.data(),
+                                                         local_sc, worker_pf) == Status::Ok);
+                            REQUIRE(local_sc.used() == emark);
+                            for (uint32_t i = 0u; i < s_cnt; ++i) {
+                                const size_t wl = FountainEncoder::repair_wire_bytes_for_index(
+                                    S, K, s_ridxs[i]);
+                                REQUIRE(std::memcmp(sptrs[i], ref_s_ptrs[i], wl) == 0);
+                            }
+                        }
+                    }
+                });
+            }
+
+            while (ready.load(std::memory_order_acquire) < kThreads) {
+                std::this_thread::yield();
+            }
+            go.store(true, std::memory_order_release);
+            for (auto& th : workers) {
+                th.join();
+            }
+            if (share_pool) {
+                REQUIRE(shared_obs.calls.load(std::memory_order_relaxed) > 0u);
+            }
+            REQUIRE(enc.active_tier() == enc.base_tier());
+            REQUIRE(enc.emitted_repairs() == 0u);
+        };
+
+        // (1) 8 concurrent threads, 1T per thread: Full small-K Tier1/2/3 odd-S AND Full K=1024 tiled odd-S.
+        run_concurrent_stress(64u, 37u, FountainCachePolicy::Full, false);
+        run_concurrent_stress(1024u, 1409u, FountainCachePolicy::Full, false);
+        run_concurrent_stress(256u, 1409u, FountainCachePolicy::Minimal, false);
+
+        // (2) 8 concurrent threads sharing ONE const FountainEncoder& AND ONE 4T ThreadPool!
+        run_concurrent_stress(512u, 4097u, FountainCachePolicy::Full, true);
+    }
+}
+
+// ============================================================================
+// Test 21: Wave C-2.5 W-4 (1C+) — NoDfs Epoch-0 Pair6 Role-Sharing on Idle
+//          epoch_dual_ (+0 B RAM, all 3 #1358/#1360/#1364 Guardrails)
+// ============================================================================
+
+void test_wave_c25_nodfs_ep0_pair6_role_sharing() {
+    using namespace serval;
+    std::printf("[Test 21] Wave C-2.5 W-4 (1C+): NoDfs epoch-0 Pair6 role-sharing...\n");
+
+#if defined(__x86_64__) && !defined(__ILP32__)
+    static_assert(sizeof(FountainEncoder) == 320u,
+                  "W-4 (1C+) MUST preserve sizeof(FountainEncoder) == 320 B on x86-64 LP64");
+    REQUIRE(sizeof(FountainEncoder) == 320u);
+#endif
+
+    ThreadPool pool4(4u);
+    const ParallelForFn pf4 = pool4.parallel_for_fn();
+    Workspace zero_scr;
+
+    // 21a. Positive epoch-0 Pair6 witness, exact +0 B RAM pinning, frontier guard (num_levels >= 2),
+    //      0-scratch resident replay, sequential single streaming across local_blk wraps,
+    //      boundary verification at log_t = 8 (K=256) and log_t = 16 (K=65536), and move/re-encode.
+    {
+        // P1-7: Pin exact pre-track NoDfs required_workspace_bytes AND aligned reset() ws.used()
+        // across representative configs (default, shortened K, disabled micro-cache, K=4096).
+        {
+            const FountainConfig cfg_def{};
+            FountainConfig cfg_nocache{};
+            cfg_nocache.single_emit_cache_rows = 0u;
+
+            // K = 1024, S = 1409 (T = 1024, row_stride = 384, dual_stride = 768):
+            //   poly = 1,572,864; mask+aux = 1,152; cache16 = 24,576; epoch = 1,572,864; slack = 640
+            const size_t req_1024_def = FountainEncoder::required_workspace_bytes(
+                1024u, 1409u, cfg_def, FountainCachePolicy::NoDfs);
+            const size_t req_1024_nc = FountainEncoder::required_workspace_bytes(
+                1024u, 1409u, cfg_nocache, FountainCachePolicy::NoDfs);
+            const size_t req_513_def = FountainEncoder::required_workspace_bytes(
+                513u, 1409u, cfg_def, FountainCachePolicy::NoDfs);
+            const size_t req_4096_1408 = FountainEncoder::required_workspace_bytes(
+                4096u, 1408u, cfg_def, FountainCachePolicy::NoDfs);
+            REQUIRE(req_1024_def == size_t{3172096u});
+            REQUIRE(req_1024_nc == size_t{3147520u});
+            REQUIRE(req_513_def == size_t{3171648u});
+            REQUIRE(req_4096_1408 == size_t{12088064u});
+
+            // Pin exact ws.used() on a 64B-aligned arena after reset() (zero hidden allocation!).
+            void* raw_ws = aligned_alloc_bytes(req_1024_def, kWorkspaceAlignment);
+            REQUIRE(raw_ws != nullptr);
+            {
+                Workspace ws_ext = Workspace::from_external(raw_ws, req_1024_def);
+                FountainEncoder enc_pin;
+                REQUIRE(enc_pin.reset(1024u, 1409u, ws_ext, cfg_def, FountainCachePolicy::NoDfs) ==
+                        Status::Ok);
+                REQUIRE(ws_ext.used() == size_t{3171456u});
+
+                ws_ext.reset();
+                REQUIRE(enc_pin.reset(1024u, 1409u, ws_ext, cfg_nocache,
+                                      FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(ws_ext.used() == size_t{3146880u});
+
+                ws_ext.reset();
+                REQUIRE(enc_pin.reset(513u, 1409u, ws_ext, cfg_def, FountainCachePolicy::NoDfs) ==
+                        Status::Ok);
+                REQUIRE(ws_ext.used() == size_t{3171008u});
+            }
+            aligned_free_bytes(raw_ws);
+
+            for (uint32_t K : {uint32_t{512u}, uint32_t{1024u}, uint32_t{4096u}, uint32_t{32768u}}) {
+                const size_t S = 1409u;
+                const size_t ws_nodfs =
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::NoDfs);
+                const size_t ws_full =
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full);
+                const size_t ws_min =
+                    FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal);
+                REQUIRE(ws_nodfs > ws_min);
+                REQUIRE(ws_full > ws_nodfs);
+            }
+        }
+
+        // (1) K = 1024, S = 1409 (log_t = 10, sched.num_levels == 1):
+        //     - 0-scratch resident batch replay & emit_repair/emit_repair_planes hits on ep0
+        //     - Zero wavefront restore/retwiddle, zero frontier FFT (num_levels == 1 guard!)
+        //     - Sequential single-packet streaming across local_blk wrap (0..1055) matches Full
+        {
+            const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x21A01024ull);
+
+            Workspace ws_nd(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::NoDfs));
+            Workspace ws_fl(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::Full));
+            Workspace sc_nd(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::NoDfs));
+            Workspace sc_fl(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::Full));
+
+            FountainEncoder enc_nd, enc_fl;
+            REQUIRE(enc_nd.reset(K, S, ws_nd, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc_fl.reset(K, S, ws_fl, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc_nd.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            REQUIRE(enc_fl.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc_nd.polynomial_planes();
+            const size_t L = enc_nd.plane_bytes();
+
+            std::vector<uint8_t> bbuf(256u * wl), oracle(wl), got(wl), ref(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            {
+                ScopedEncDiag diag;
+                sc_nd.reset();
+                REQUIRE(enc_nd.emit_repair_batch(0u, 16u, bptrs.data(), sc_nd) == Status::Ok);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) == 0u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) == 0u);
+            }
+            // Immediate 0-scratch resident Pair6 batch replay of the rest of leaf 0 (16..255)!
+            REQUIRE(enc_nd.emit_repair_batch(16u, 240u, bptrs.data() + 16u, zero_scr) ==
+                    Status::Ok);
+            for (uint32_t i : {uint32_t{0u}, uint32_t{16u}, uint32_t{127u}, uint32_t{255u}}) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + i, oracle.data());
+                REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+            }
+            // Immediate 0-scratch emit_repair & emit_repair_planes hits inside leaf 0!
+            REQUIRE(enc_nd.emit_repair(199u, got.data(), zero_scr) == Status::Ok);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 199u, oracle.data());
+            REQUIRE(std::memcmp(got.data(), oracle.data(), wl) == 0);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+            REQUIRE(enc_nd.emit_repair_planes(200u, qv, zero_scr) == Status::Ok);
+            fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, wl,
+                                      got.data());
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 200u, oracle.data());
+            REQUIRE(std::memcmp(got.data(), oracle.data(), wl) == 0);
+
+            // Fresh sequential single-packet emit_repair(0..1055) crossing local_blk 1 -> 2!
+            ws_nd.reset();
+            ws_fl.reset();
+            REQUIRE(enc_nd.reset(K, S, ws_nd, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc_fl.reset(K, S, ws_fl, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc_nd.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            REQUIRE(enc_fl.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            for (uint32_t r = 0u; r < 1056u; ++r) {
+                sc_nd.reset();
+                sc_fl.reset();
+                REQUIRE(enc_nd.emit_repair(r, got.data(), sc_nd) == Status::Ok);
+                REQUIRE(enc_fl.emit_repair(r, ref.data(), sc_fl) == Status::Ok);
+                REQUIRE(std::memcmp(got.data(), ref.data(), wl) == 0);
+            }
+            // Sequential crossing of epoch 0 -> epoch 1 boundary (coord 65520..65560)!
+            for (uint32_t c = 65520u; c < 65560u; ++c) {
+                const uint32_t r = c - T;
+                sc_nd.reset();
+                sc_fl.reset();
+                REQUIRE(enc_nd.emit_repair(r, got.data(), sc_nd) == Status::Ok);
+                REQUIRE(enc_fl.emit_repair(r, ref.data(), sc_fl) == Status::Ok);
+                REQUIRE(std::memcmp(got.data(), ref.data(), wl) == 0);
+            }
+        }
+
+        // (2) K = 2048, S = 1409 (log_t = 11, sched.num_levels == 1):
+        //     Verify zero frontier FFT and zero wavefront restores on epoch 0 for single-level
+        //     schedules (here rem = 1024 < 2048 already precludes a 2048-row bulk root frontier,
+        //     while the explicit `(ep >= 1u || sched.num_levels >= 2u)` guard provides defense-
+        //     in-depth against any `last_lvl == 0` frontier invocation at epoch 0).
+        {
+            const uint32_t K = 2048u, T = 2048u, log_t = 11u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x21A02048ull);
+            Workspace ws_nd(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::NoDfs));
+            Workspace sc_nd(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::NoDfs));
+            FountainEncoder enc_nd;
+            REQUIRE(enc_nd.reset(K, S, ws_nd, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc_nd.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc_nd.polynomial_planes();
+
+            std::vector<uint8_t> bbuf(1024u * wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(1024u);
+            for (uint32_t i = 0u; i < 1024u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            ScopedEncDiag diag;
+            sc_nd.reset();
+            REQUIRE(enc_nd.emit_repair_batch(0u, 1024u, bptrs.data(), sc_nd) == Status::Ok);
+            REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) == 0u);
+            REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+            REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) == 0u);
+            for (uint32_t i : {uint32_t{0u}, uint32_t{255u}, uint32_t{512u}, uint32_t{1023u}}) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + i, oracle.data());
+                REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+            }
+            // All 4 leaves (0..3) are now resident in borrowed epoch_dual_ (0-scratch replay!).
+            std::vector<uint8_t> replay(1024u * wl, uint8_t{0xA5u});
+            std::vector<uint8_t*> rptrs(1024u);
+            for (uint32_t i = 0u; i < 1024u; ++i) rptrs[i] = replay.data() + i * wl;
+            REQUIRE(enc_nd.emit_repair_batch(0u, 1024u, rptrs.data(), zero_scr) == Status::Ok);
+            REQUIRE(std::memcmp(bbuf.data(), replay.data(), 1024u * wl) == 0);
+        }
+
+        // (3) K = 4096, S = 1409 (log_t = 12, sched.num_levels == 2, f_rows = 1024):
+        //     Positive L3 frontier FFT witness on epoch 0 under NoDfs (BOTH bulk AND seq_frontier)
+        //     + immediate 0-scratch resident replay of all 4 frontier leaves!
+        {
+            const uint32_t K = 4096u, T = 4096u, log_t = 12u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x21A04096ull);
+            Workspace ws_nd(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::NoDfs));
+            Workspace sc_nd(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 4u, FountainCachePolicy::NoDfs));
+            FountainEncoder enc_nd;
+            REQUIRE(enc_nd.reset(K, S, ws_nd, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc_nd.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc_nd.polynomial_planes();
+
+            std::vector<uint8_t> bbuf(1024u * wl), replay(1024u * wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(1024u), rptrs(1024u);
+            for (uint32_t i = 0u; i < 1024u; ++i) {
+                bptrs[i] = bbuf.data() + i * wl;
+                rptrs[i] = replay.data() + i * wl;
+            }
+
+            // Bulk aligned clean L3 frontier FFT on epoch 0 (f_idx = 0, coords T..T+1023).
+            {
+                ScopedEncDiag diag;
+                sc_nd.reset();
+                REQUIRE(enc_nd.emit_repair_batch(0u, 1024u, bptrs.data(), sc_nd, pf4) ==
+                        Status::Ok);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) == 1u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) == 0u);
+            }
+            for (uint32_t i : {uint32_t{0u}, uint32_t{311u}, uint32_t{777u}, uint32_t{1023u}}) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + i, oracle.data());
+                REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+            }
+            REQUIRE(enc_nd.emit_repair_batch(0u, 1024u, rptrs.data(), zero_scr, pf4) == Status::Ok);
+            REQUIRE(std::memcmp(bbuf.data(), replay.data(), 1024u * wl) == 0);
+
+            // Sequential streaming aligned clean L3 frontier FFT (f_idx = 1, leaf 4 == last+1).
+            {
+                ScopedEncDiag diag;
+                sc_nd.reset();
+                REQUIRE(enc_nd.emit_repair_batch(1024u, 256u, bptrs.data(), sc_nd, pf4) ==
+                        Status::Ok);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) == 1u);
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+            }
+            // Leaves 5..7 (768 pkts) were fused into borrowed epoch_dual_ -> 0-scratch replay!
+            REQUIRE(enc_nd.emit_repair_batch(1280u, 768u, rptrs.data(), zero_scr, pf4) ==
+                    Status::Ok);
+            for (uint32_t i : {uint32_t{0u}, uint32_t{255u}, uint32_t{512u}, uint32_t{767u}}) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 1280u + i, oracle.data());
+                REQUIRE(std::memcmp(rptrs[i], oracle.data(), wl) == 0);
+            }
+        }
+
+        // (4) Boundary non-borrowing domains: K = 256 (log_t = 8, below 9) & K = 65536 (log_t = 16)
+        {
+            const uint32_t K = 256u, T = 256u, log_t = 8u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x21A00256ull);
+            Workspace ws_nd(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::NoDfs));
+            Workspace sc_nd(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::NoDfs));
+            FountainEncoder enc_nd;
+            REQUIRE(enc_nd.reset(K, S, ws_nd, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc_nd.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            std::vector<uint8_t> got(wl), oracle(wl);
+            sc_nd.reset();
+            REQUIRE(enc_nd.emit_repair(0u, got.data(), sc_nd) == Status::Ok);
+            REQUIRE(enc_nd.emit_repair(16u, got.data(), zero_scr) == Status::WorkspaceTooSmall);
+            sc_nd.reset();
+            REQUIRE(enc_nd.emit_repair(16u, got.data(), sc_nd) == Status::Ok);
+            eval_poly_direct_gf32_oracle(enc_nd.polynomial_planes(), K, T, log_t, S, T + 16u,
+                                         oracle.data());
+            REQUIRE(std::memcmp(got.data(), oracle.data(), wl) == 0);
+            // K = 256 does NOT borrow epoch_dual_ for ep0 -> leaf row 17 is in 16-row cache_plane_,
+            // whereas row 32 (next 16-row coset) MUST fail zero_scr!
+            REQUIRE(enc_nd.emit_repair(17u, got.data(), zero_scr) == Status::Ok);
+            REQUIRE(enc_nd.emit_repair(32u, got.data(), zero_scr) == Status::WorkspaceTooSmall);
+        }
+        {
+            const uint32_t K = 65536u;
+            const size_t S = 17u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x21A10000ull);
+            Workspace ws_nd(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::NoDfs));
+            Workspace ws_fl(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::Full));
+            Workspace sc_nd(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 4u, FountainCachePolicy::NoDfs));
+            Workspace sc_fl(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 4u, FountainCachePolicy::Full));
+            FountainEncoder enc_nd, enc_fl;
+            REQUIRE(enc_nd.reset(K, S, ws_nd, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc_fl.reset(K, S, ws_fl, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc_nd.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            REQUIRE(enc_fl.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            std::vector<uint8_t> bnd(64u * wl), bfl(64u * wl);
+            std::vector<uint8_t*> pnd(64u), pfl(64u);
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                pnd[i] = bnd.data() + i * wl;
+                pfl[i] = bfl.data() + i * wl;
+            }
+            sc_nd.reset();
+            sc_fl.reset();
+            REQUIRE(enc_nd.emit_repair_batch(0u, 64u, pnd.data(), sc_nd, pf4) == Status::Ok);
+            REQUIRE(enc_fl.emit_repair_batch(0u, 64u, pfl.data(), sc_fl, pf4) == Status::Ok);
+            REQUIRE(std::memcmp(bnd.data(), bfl.data(), 64u * wl) == 0);
+        }
+    }
+
+    // 21b. Guardrail 1 & 3(b): Full-parity cache_plane_ clearing on promotion + pure aligned
+    //      preflight with ZERO scratch.high_water_mark() inflation (emit_repair & planes).
+    {
+        const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+        const size_t S = 1409u;
+        const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+        BlockFixture fx;
+        fx.init(K, S, 0x21B01024ull);
+
+        // (1) Exact Full-parity cache_plane_ clearing sequence on BOTH Full and NoDfs!
+        for (FountainCachePolicy pol :
+             {FountainCachePolicy::Full, FountainCachePolicy::NoDfs}) {
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, pol));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u, pol));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const size_t L = enc.plane_bytes();
+
+            std::vector<uint8_t> one(wl), bbuf(16u * wl);
+            std::vector<uint8_t*> bptrs(16u);
+            for (uint32_t i = 0u; i < 16u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+            // emit_repair: 0 -> 16 (promotes & clears [0..15] cache_plane_) -> batch(1024, 16)
+            // -> BOTH repair 1 (cached in [0..15] before promotion!) AND repair 17 MUST fail!
+            sc.reset();
+            REQUIRE(enc.emit_repair(0u, one.data(), sc) == Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair(16u, one.data(), sc) == Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(1024u, 16u, bptrs.data(), sc) == Status::Ok);
+            REQUIRE(enc.emit_repair(1u, one.data(), zero_scr) == Status::WorkspaceTooSmall);
+            REQUIRE(enc.emit_repair(17u, one.data(), zero_scr) == Status::WorkspaceTooSmall);
+
+            // emit_repair_planes: identical clearing parity (probe BOTH 1 and 17)!
+            ws.reset();
+            REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+            sc.reset();
+            REQUIRE(enc.emit_repair_planes(0u, qv, sc) == Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair_planes(16u, qv, sc) == Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(1024u, 16u, bptrs.data(), sc) == Status::Ok);
+            REQUIRE(enc.emit_repair_planes(1u, qv, zero_scr) == Status::WorkspaceTooSmall);
+            REQUIRE(enc.emit_repair_planes(17u, qv, zero_scr) == Status::WorkspaceTooSmall);
+
+            // Negative control (no promotion at 16): cache_plane_ stays valid across batch(1024,16)
+            ws.reset();
+            REQUIRE(enc.reset(K, S, ws, pol) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair(0u, one.data(), sc) == Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(1024u, 16u, bptrs.data(), sc) == Status::Ok);
+            REQUIRE(enc.emit_repair(1u, one.data(), zero_scr) == Status::Ok);
+        }
+
+        // (2) Guardrail 1 & P1-4: Pure aligned-capacity preflight on NoDfs — exact -1B,
+        //     nonzero-mark 1B-misaligned (raw remaining() == N, aligned remaining == N - 63),
+        //     and nonzero-mark exact-fit (N + 64 with 1B consumed -> aligned remaining == N)
+        //     MUST leave outputs untouched on rejection and NEVER inflate high_water_mark()!
+        const size_t min_single_scratch =
+            size_t{4u} * static_cast<size_t>(T >> 1u) * fountain_plane_row_stride(S);
+        void* const ext_backing =
+            aligned_alloc_bytes(min_single_scratch + kWorkspaceAlignment, kWorkspaceAlignment);
+        REQUIRE(ext_backing != nullptr);
+
+        for (bool use_planes : {false, true}) {
+            Workspace ws(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::NoDfs));
+            Workspace sc_cold(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::NoDfs));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+            const size_t L = enc.plane_bytes();
+
+            std::vector<uint8_t> one(wl), oracle(wl);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            auto poison_out = [&]() noexcept {
+                std::fill(one.begin(), one.end(), uint8_t{0xA5u});
+                std::fill(p0.begin(), p0.end(), uint8_t{0xA5u});
+                std::fill(p1.begin(), p1.end(), uint8_t{0xA5u});
+                std::fill(p2.begin(), p2.end(), uint8_t{0xA5u});
+                std::fill(p3.begin(), p3.end(), uint8_t{0xA5u});
+            };
+            auto check_out_poisoned = [&]() {
+                for (uint8_t b : one) REQUIRE(b == uint8_t{0xA5u});
+                for (uint8_t b : p0) REQUIRE(b == uint8_t{0xA5u});
+                for (uint8_t b : p1) REQUIRE(b == uint8_t{0xA5u});
+                for (uint8_t b : p2) REQUIRE(b == uint8_t{0xA5u});
+                for (uint8_t b : p3) REQUIRE(b == uint8_t{0xA5u});
+            };
+
+            auto do_emit = [&](uint32_t ridx, Workspace& scr) noexcept -> Status {
+                if (use_planes) {
+                    const Status st = enc.emit_repair_planes(ridx, qv, scr);
+                    if (st == Status::Ok) {
+                        fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, wl,
+                                                  one.data());
+                    }
+                    return st;
+                }
+                return enc.emit_repair(ridx, one.data(), scr);
+            };
+
+            // Cold fill of 16-row cache_plane_ at repair 0.
+            sc_cold.reset();
+            REQUIRE(do_emit(0u, sc_cold) == Status::Ok);
+
+            // Exact -1 B aligned external scratch -> WorkspaceTooSmall, sentinels intact, ZERO HWM!
+            Workspace under_sc = Workspace::from_external(ext_backing, min_single_scratch - 1u);
+            poison_out();
+            REQUIRE(do_emit(16u, under_sc) == Status::WorkspaceTooSmall);
+            check_out_poisoned();
+            REQUIRE(under_sc.used() == 0u);
+            REQUIRE(under_sc.high_water_mark() == 0u);
+
+            // P1-4: Nonzero-mark 1B-misaligned scratch (`N + 1` with 1 byte allocated):
+            // raw `remaining() == N` while `workspace_aligned_remaining(sc, 64) == N - 63 < N`!
+            // Catches any faulty raw `remaining() >= N` check!
+            Workspace misalign_sc = Workspace::from_external(ext_backing, min_single_scratch + 1u);
+            REQUIRE(misalign_sc.alloc_bytes(1u, 1u) != nullptr);
+            REQUIRE(misalign_sc.remaining() == min_single_scratch);
+            poison_out();
+            REQUIRE(do_emit(16u, misalign_sc) == Status::WorkspaceTooSmall);
+            check_out_poisoned();
+            REQUIRE(misalign_sc.used() == 1u);
+            REQUIRE(misalign_sc.high_water_mark() == 1u);
+
+            // Failed preflight MUST NOT clear cache_plane_ (repair 1 still hits zero_scr!).
+            REQUIRE(do_emit(1u, zero_scr) == Status::Ok);
+
+            // Nonzero-mark exact-fit (`N + 64` with 1 byte allocated -> aligned remaining == N):
+            // MUST succeed with ZERO HWM inflation (`used() == 1u && high_water_mark() == 1u`)!
+            Workspace tight_pass_sc =
+                Workspace::from_external(ext_backing, min_single_scratch + kWorkspaceAlignment);
+            REQUIRE(tight_pass_sc.alloc_bytes(1u, 1u) != nullptr);
+            REQUIRE(do_emit(16u, tight_pass_sc) == Status::Ok);
+            REQUIRE(tight_pass_sc.used() == 1u);
+            REQUIRE(tight_pass_sc.high_water_mark() == 1u);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 16u, oracle.data());
+            REQUIRE(std::memcmp(one.data(), oracle.data(), wl) == 0);
+
+            // Resident Pair6 leaf 0 hit succeeds with zero_scr!
+            REQUIRE(do_emit(17u, zero_scr) == Status::Ok);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 17u, oracle.data());
+            REQUIRE(std::memcmp(one.data(), oracle.data(), wl) == 0);
+
+            // Next sequential leaf miss (repair 256) also obeys pure preflight & zero HWM!
+            Workspace exact_sc = Workspace::from_external(ext_backing, min_single_scratch);
+            poison_out();
+            REQUIRE(do_emit(256u, under_sc) == Status::WorkspaceTooSmall);
+            check_out_poisoned();
+            REQUIRE(under_sc.high_water_mark() == 0u);
+            REQUIRE(do_emit(256u, exact_sc) == Status::Ok);
+            REQUIRE(exact_sc.used() == 0u);
+            REQUIRE(exact_sc.high_water_mark() == 0u);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 256u, oracle.data());
+            REQUIRE(std::memcmp(one.data(), oracle.data(), wl) == 0);
+        }
+        aligned_free_bytes(ext_backing);
+    }
+
+    // 21c. Guardrail 2 & 3(c): Epoch 0 -> 2 -> 0 -> 3 (+ 4 -> 5 c==0 rebase + interleaved const)
+    //      bit-exact differential transitions across K in {512, 1024, 2048, 4096, 32768},
+    //      odd S, 1T & 4T. Proves:
+    //        - 0 -> 2 runs Direct Rebase (0 unwind)
+    //        - 2 -> 0 discards ep2 wavefront with 0 unwind (kEncDiagWfRestore == 0)
+    //        - 0 -> 3 runs Direct Rebase (kEncDiagRebaseDirect == 1, kEncDiagRebaseC0 == 0!),
+    //          blocking a corrupt incremental c==0 rebase despite stale epoch_cache_epoch_ == 2!
+    //        - 4 -> 5 without ep0 detour still uses fast c==0 rebase (kEncDiagRebaseC0 == 1)!
+    {
+        struct Case21c {
+            uint32_t K;
+            size_t S;
+        };
+        const Case21c cases[] = {
+            {512u, 13u},
+            {512u, 1409u},
+            {1024u, 13u},
+            {1024u, 1409u},
+            {2048u, 1409u},
+            {4096u, 13u},
+            {4096u, 1409u},
+            {32768u, 13u},
+            {32768u, 109u},
+        };
+        for (const Case21c& tc : cases) {
+            const uint32_t K = tc.K;
+            const uint32_t T = next_pow2(K);
+            const uint32_t log_t = ceil_log2(K);
+            const size_t S = tc.S;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x21C00000ull ^ (uint64_t(K) << 16u) ^ S);
+
+            for (uint32_t nt : {uint32_t{1u}, uint32_t{4u}}) {
+                ParallelForFn pf = (nt == 4u) ? pf4 : ParallelForFn{};
+                Workspace ws_nd(FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::NoDfs));
+                Workspace ws_fl(FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::Full));
+                Workspace sc_nd(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, nt, FountainCachePolicy::NoDfs));
+                Workspace sc_fl(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, nt, FountainCachePolicy::Full));
+                Workspace sc_const(FountainEncoder::required_const_emit_scratch_bytes(K, S, nt));
+
+                FountainEncoder enc_nd, enc_fl;
+                REQUIRE(enc_nd.reset(K, S, ws_nd, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc_fl.reset(K, S, ws_fl, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc_nd.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                REQUIRE(enc_fl.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc_nd.polynomial_planes();
+                const size_t L = enc_nd.plane_bytes();
+
+                const uint32_t kBatch = 272u;
+                std::vector<uint8_t> bnd(kBatch * wl), bfl(kBatch * wl), oracle(wl);
+                std::vector<uint8_t*> pnd(kBatch), pfl(kBatch);
+                for (uint32_t i = 0u; i < kBatch; ++i) {
+                    pnd[i] = bnd.data() + i * wl;
+                    pfl[i] = bfl.data() + i * wl;
+                }
+
+                auto verify_pair = [&](uint32_t rstart, uint32_t cnt) {
+                    sc_nd.reset();
+                    sc_fl.reset();
+                    REQUIRE(enc_nd.emit_repair_batch(rstart, cnt, pnd.data(), sc_nd, pf) ==
+                            Status::Ok);
+                    REQUIRE(enc_fl.emit_repair_batch(rstart, cnt, pfl.data(), sc_fl, pf) ==
+                            Status::Ok);
+                    REQUIRE(std::memcmp(bnd.data(), bfl.data(), static_cast<size_t>(cnt) * wl) ==
+                            0);
+                    if (K <= 4096u) {
+                        for (uint32_t i : {uint32_t{0u}, cnt / 2u, cnt - 1u}) {
+                            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + rstart + i,
+                                                         oracle.data());
+                            REQUIRE(std::memcmp(pnd[i], oracle.data(), wl) == 0);
+                        }
+                    }
+                };
+
+                // Step 1: Epoch 0 (NoDfs borrows epoch_dual_ for Pair6 DFS)
+                {
+                    ScopedEncDiag diag;
+                    verify_pair(0u, kBatch);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) == 0u);
+                }
+                // Interleaved const emit on epoch 7 MUST NOT disturb borrowed ep0 Pair6 state!
+                {
+                    std::vector<uint8_t> c_out(wl), r_out(wl);
+                    const uint32_t r_ep7 = (7u << 16u) - T + 19u;
+                    sc_const.reset();
+                    REQUIRE(std::as_const(enc_nd).emit_repair(r_ep7, c_out.data(), sc_const) ==
+                            Status::Ok);
+                    sc_fl.reset();
+                    REQUIRE(enc_fl.emit_repair(r_ep7, r_out.data(), sc_fl) == Status::Ok);
+                    REQUIRE(std::memcmp(c_out.data(), r_out.data(), wl) == 0);
+                    // Borrowed ep0 leaf 0 STILL hits zero_scr!
+                    REQUIRE(enc_nd.emit_repair(13u, c_out.data(), zero_scr) == Status::Ok);
+                    REQUIRE(std::memcmp(c_out.data(), bnd.data() + size_t{13u} * wl, wl) == 0);
+                }
+
+                // Step 2: Transition 0 -> 2 (Direct Rebase, zero unwind!)
+                const uint32_t r_ep2 = (2u << 16u) - T;
+                {
+                    ScopedEncDiag diag;
+                    verify_pair(r_ep2, kBatch);
+                    // Both enc_nd and enc_fl ran Direct Rebase on epoch 2 -> total == 2u, c0 == 0u
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 2u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 0u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                }
+                // Mutate epoch 2 wavefront (leaves aux->wf_active == true, epoch_cache_epoch_ == 2)
+                if (T <= 32768u) {
+                    verify_pair(r_ep2 + T, 64u);
+                }
+
+                // Step 3: Transition 2 -> 0 (zero-unwind discard of ep2 wavefront!)
+                const uint32_t r_ep0_b2 = (T <= 16384u) ? T : 512u;
+                {
+                    ScopedEncDiag diag;
+                    verify_pair(r_ep0_b2, kBatch);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) == 0u);
+                }
+                // Single-packet emit_repair & emit_repair_planes on borrowed ep0!
+                {
+                    std::vector<uint8_t> s_nd(wl), s_fl(wl);
+                    REQUIRE(enc_nd.emit_repair(r_ep0_b2 + 19u, s_nd.data(), zero_scr) ==
+                            Status::Ok);
+                    sc_fl.reset();
+                    REQUIRE(enc_fl.emit_repair(r_ep0_b2 + 19u, s_fl.data(), sc_fl) == Status::Ok);
+                    REQUIRE(std::memcmp(s_nd.data(), s_fl.data(), wl) == 0);
+
+                    std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                    QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+                    REQUIRE(enc_nd.emit_repair_planes(r_ep0_b2 + 271u, qv, zero_scr) == Status::Ok);
+                    fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S, wl,
+                                              s_nd.data());
+                    REQUIRE(std::memcmp(s_nd.data(), bfl.data() + size_t{271u} * wl, wl) == 0);
+                }
+
+                // Step 4: Transition 0 -> 3!
+                // enc_nd MUST take Direct Rebase (epoch_valid_ was cleared on ep0 borrow, even
+                // though stale epoch_cache_epoch_ == 2 and ctz(3) == 0!), while enc_fl takes c==0
+                // rebase from its intact epoch-2 epoch_dual_!
+                const uint32_t r_ep3 = (3u << 16u) - T;
+                {
+                    ScopedEncDiag diag;
+                    sc_nd.reset();
+                    REQUIRE(enc_nd.emit_repair_batch(r_ep3, kBatch, pnd.data(), sc_nd, pf) ==
+                            Status::Ok);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 1u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 0u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                }
+                sc_fl.reset();
+                REQUIRE(enc_fl.emit_repair_batch(r_ep3, kBatch, pfl.data(), sc_fl, pf) ==
+                        Status::Ok);
+                REQUIRE(std::memcmp(bnd.data(), bfl.data(), static_cast<size_t>(kBatch) * wl) == 0);
+                if (K <= 4096u) {
+                    for (uint32_t i : {uint32_t{0u}, uint32_t{135u}, kBatch - 1u}) {
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + r_ep3 + i,
+                                                     oracle.data());
+                        REQUIRE(std::memcmp(pnd[i], oracle.data(), wl) == 0);
+                    }
+                }
+
+                // Step 5: Transition 4 -> 5 (NO ep0 detour -> NoDfs STILL uses fast c==0 rebase!)
+                const uint32_t r_ep4 = (4u << 16u) - T;
+                const uint32_t r_ep5 = (5u << 16u) - T;
+                verify_pair(r_ep4, 64u);
+                {
+                    ScopedEncDiag diag;
+                    sc_nd.reset();
+                    REQUIRE(enc_nd.emit_repair_batch(r_ep5, 64u, pnd.data(), sc_nd, pf) ==
+                            Status::Ok);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 1u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 0u);
+                }
+                sc_fl.reset();
+                REQUIRE(enc_fl.emit_repair_batch(r_ep5, 64u, pfl.data(), sc_fl, pf) == Status::Ok);
+                REQUIRE(std::memcmp(bnd.data(), bfl.data(), size_t{64u} * wl) == 0);
+            }
+        }
+
+        // P1-5: Separate frontier ownership transition branch at K = 4096 (fountain_encoder.cpp
+        //       frontier invalidation): ep 2 (partial batch -> wf_active) -> ep 0 (aligned 1,024-
+        //       row bulk frontier batch -> DfsFrontierFft == 1, WfRestore == 0, 0-scratch replay)
+        //       -> ep 3 (RebaseDirect == 1, RebaseC0 == 0 + scalar GF(2^32) oracle parity!).
+        {
+            const uint32_t K = 4096u, T = 4096u, log_t = 12u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x21C54096ull);
+
+            for (uint32_t nt : {uint32_t{1u}, uint32_t{4u}}) {
+                ParallelForFn pf = (nt == 4u) ? pf4 : ParallelForFn{};
+                Workspace ws_nd(FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::NoDfs));
+                Workspace sc_nd(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, nt, FountainCachePolicy::NoDfs));
+                FountainEncoder enc_nd;
+                REQUIRE(enc_nd.reset(K, S, ws_nd, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc_nd.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc_nd.polynomial_planes();
+
+                std::vector<uint8_t> bbuf(1024u * wl), replay(1024u * wl), oracle(wl);
+                std::vector<uint8_t*> bptrs(1024u), rptrs(1024u);
+                for (uint32_t i = 0u; i < 1024u; ++i) {
+                    bptrs[i] = bbuf.data() + i * wl;
+                    rptrs[i] = replay.data() + i * wl;
+                }
+
+                // 1. Activate epoch-2 wavefront (`epoch_valid_ = true`, `wf_active = true`,
+                //    `epoch_cache_epoch_ = 2`).
+                const uint32_t r_ep2 = (2u << 16u) - T;
+                sc_nd.reset();
+                REQUIRE(enc_nd.emit_repair_batch(r_ep2, 64u, bptrs.data(), sc_nd, pf) ==
+                        Status::Ok);
+
+                // 2. Borrow epoch 0 directly via aligned 1,024-row frontier batch (hits the
+                //    separate `bulk_frontier` invalidation branch, bypassing `dfs_eval_leaf_`!).
+                {
+                    ScopedEncDiag diag;
+                    sc_nd.reset();
+                    REQUIRE(enc_nd.emit_repair_batch(0u, 1024u, bptrs.data(), sc_nd, pf) ==
+                            Status::Ok);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagDfsFrontierFft) == 1u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRetwiddle) == 0u);
+                }
+                for (uint32_t i : {uint32_t{0u}, uint32_t{333u}, uint32_t{777u}, uint32_t{1023u}}) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + i, oracle.data());
+                    REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                }
+                // All 1,024 rows resident for 0-scratch replay!
+                REQUIRE(enc_nd.emit_repair_batch(0u, 1024u, rptrs.data(), zero_scr, pf) ==
+                        Status::Ok);
+                REQUIRE(std::memcmp(bbuf.data(), replay.data(), 1024u * wl) == 0);
+
+                // 3. Request epoch 3: MUST run Direct Rebase (`RebaseDirect == 1, RebaseC0 == 0`),
+                //    proving the frontier branch cleared `epoch_valid_` despite stale `ep == 2`!
+                const uint32_t r_ep3 = (3u << 16u) - T;
+                {
+                    ScopedEncDiag diag;
+                    sc_nd.reset();
+                    REQUIRE(enc_nd.emit_repair_batch(r_ep3, 64u, bptrs.data(), sc_nd, pf) ==
+                            Status::Ok);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseDirect) == 1u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagRebaseC0) == 0u);
+                    REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagWfRestore) == 0u);
+                }
+                for (uint32_t i : {uint32_t{0u}, uint32_t{31u}, uint32_t{63u}}) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + r_ep3 + i,
+                                                 oracle.data());
+                    REQUIRE(std::memcmp(bptrs[i], oracle.data(), wl) == 0);
+                }
+            }
+        }
+    }
+
+    // 21d. P1-6: Single-call mixed ep 0 -> ep 1 crossing (`start = 65536 - T - 16, count = 32`)
+    //      at K = 512, S = 2048 (1T & 4T) across ample, tight (524,288 B & 262,144 B), and
+    //      under-minimum (< 262,144 B & 1B-misaligned) scratch, verifying all 32 outputs against
+    //      the scalar GF(2^32) oracle AND which cache survives via zero-scratch batch replay!
+    {
+        const uint32_t K = 512u, T = 512u, log_t = 9u;
+        const size_t S = 2048u;
+        const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+        const uint32_t r_cross = 65536u - T - 16u;  // coords [65520, 65552)
+        const size_t half_blk_bytes = size_t{4u} * (T >> 1u) * size_t{512u};   // 524,288 B
+        const size_t half_tile_bytes = size_t{4u} * (T >> 1u) * size_t{256u};  // 262,144 B
+        BlockFixture fx;
+        fx.init(K, S, 0x21D00512ull);
+
+        for (uint32_t nt : {uint32_t{1u}, uint32_t{4u}}) {
+            ParallelForFn pf = (nt == 4u) ? pf4 : ParallelForFn{};
+            std::vector<uint8_t> out_buf(32u * wl), replay_buf(16u * wl), oracle(wl);
+            std::vector<uint8_t*> out_p(32u), replay_p(16u);
+            for (uint32_t i = 0u; i < 32u; ++i) out_p[i] = out_buf.data() + i * wl;
+            for (uint32_t i = 0u; i < 16u; ++i) replay_p[i] = replay_buf.data() + i * wl;
+
+            auto check_all_32_oracle = [&](const ConstQuarterPlaneView& poly) {
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, 65520u + i, oracle.data());
+                    REQUIRE(std::memcmp(out_p[i], oracle.data(), wl) == 0);
+                }
+            };
+
+            // (1) Ample scratch (>= 557,056 B): ep1 reclaims epoch_dual_ -> ep0 tail 0-scratch
+            //     batch replay MUST fail!
+            {
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::NoDfs));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, nt, FountainCachePolicy::NoDfs));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                std::fill(out_buf.begin(), out_buf.end(), uint8_t{0xA5u});
+                REQUIRE(enc.emit_repair_batch(r_cross, 32u, out_p.data(), sc, pf) == Status::Ok);
+                check_all_32_oracle(enc.polynomial_planes());
+                REQUIRE(enc.emit_repair_batch(r_cross, 16u, replay_p.data(), zero_scr, pf) ==
+                        Status::WorkspaceTooSmall);
+            }
+
+            // (2) Tight scratch (524,288 B full-row Path C AND 262,144 B tiled Path C):
+            //     ep1 falls back to Path C without reclaiming -> ep0 tail 0-scratch batch replay
+            //     MUST succeed and match all 16 scalar oracle outputs!
+            for (size_t tight_cap : {half_blk_bytes, half_tile_bytes}) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::NoDfs));
+                void* tight_raw = aligned_alloc_bytes(tight_cap, kWorkspaceAlignment);
+                REQUIRE(tight_raw != nullptr);
+                {
+                    Workspace tight_sc = Workspace::from_external(tight_raw, tight_cap);
+                    FountainEncoder enc;
+                    REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+                    REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                    // Bitwise-invert every destination byte so even 1 skipped byte fails oracle!
+                    for (uint8_t& b : out_buf) b ^= uint8_t{0xFFu};
+                    REQUIRE(enc.emit_repair_batch(r_cross, 32u, out_p.data(), tight_sc, pf) ==
+                            Status::Ok);
+                    const ConstQuarterPlaneView poly = enc.polynomial_planes();
+                    check_all_32_oracle(poly);
+
+                    for (size_t i = 0u; i < replay_buf.size(); ++i) {
+                        replay_buf[i] = static_cast<uint8_t>(out_buf[i] ^ uint8_t{0xFFu});
+                    }
+                    REQUIRE(enc.emit_repair_batch(r_cross, 16u, replay_p.data(), zero_scr, pf) ==
+                            Status::Ok);
+                    for (uint32_t i = 0u; i < 16u; ++i) {
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, 65520u + i,
+                                                     oracle.data());
+                        REQUIRE(std::memcmp(replay_p[i], oracle.data(), wl) == 0);
+                    }
+                }
+                aligned_free_bytes(tight_raw);
+            }
+
+            // (3) Under-minimum scratch (< 262,144 B AND 1B-misaligned 262,144 B):
+            //     whole-call atomic rejection -> canaries intact, emitted_repairs() unchanged,
+            //     and previously primed ep0 leaf still replays with zero_scr!
+            {
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::NoDfs));
+                Workspace prime_sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, nt, FountainCachePolicy::NoDfs));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                std::vector<uint8_t> prime_buf(256u * wl);
+                std::vector<uint8_t*> prime_p(256u);
+                for (uint32_t i = 0u; i < 256u; ++i) prime_p[i] = prime_buf.data() + i * wl;
+                REQUIRE(enc.emit_repair_batch(0u, 256u, prime_p.data(), prime_sc, pf) ==
+                        Status::Ok);
+                REQUIRE(enc.emitted_repairs() == 256u);
+
+                void* small_raw = aligned_alloc_bytes(half_tile_bytes + 1u, kWorkspaceAlignment);
+                REQUIRE(small_raw != nullptr);
+                {
+                    // Case A: exact -1 B
+                    Workspace under_sc =
+                        Workspace::from_external(small_raw, half_tile_bytes - 1u);
+                    std::fill(out_buf.begin(), out_buf.end(), uint8_t{0xA5u});
+                    REQUIRE(enc.emit_repair_batch(r_cross, 32u, out_p.data(), under_sc, pf) ==
+                            Status::WorkspaceTooSmall);
+                    for (uint8_t b : out_buf) REQUIRE(b == uint8_t{0xA5u});
+                    REQUIRE(enc.emitted_repairs() == 256u);
+
+                    // Case B: 1B-misaligned (raw remaining() == half_tile_bytes, aligned < it)
+                    Workspace mis_sc = Workspace::from_external(small_raw, half_tile_bytes + 1u);
+                    REQUIRE(mis_sc.alloc_bytes(1u, 1u) != nullptr);
+                    REQUIRE(mis_sc.remaining() == half_tile_bytes);
+                    std::fill(out_buf.begin(), out_buf.end(), uint8_t{0xA5u});
+                    REQUIRE(enc.emit_repair_batch(r_cross, 32u, out_p.data(), mis_sc, pf) ==
+                            Status::WorkspaceTooSmall);
+                    for (uint8_t b : out_buf) REQUIRE(b == uint8_t{0xA5u});
+                    REQUIRE(enc.emitted_repairs() == 256u);
+                    REQUIRE(mis_sc.used() == 1u);
+                    REQUIRE(mis_sc.high_water_mark() == 1u);
+
+                    // Prior ep0 residency preserved!
+                    std::fill(replay_buf.begin(), replay_buf.end(), uint8_t{0u});
+                    REQUIRE(enc.emit_repair_batch(0u, 16u, replay_p.data(), zero_scr, pf) ==
+                            Status::Ok);
+                    for (uint32_t i = 0u; i < 16u; ++i) {
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + i, oracle.data());
+                        REQUIRE(std::memcmp(replay_p[i], oracle.data(), wl) == 0);
+                    }
+                }
+                aligned_free_bytes(small_raw);
+            }
+        }
+    }
+
+    // 21e. Lifecycle polish: move-construct, move-assign, and same-instance `encode_block`
+    //      re-encode (without `reset()`) while a borrowed NoDfs epoch-0 Pair6 leaf is live.
+    {
+        const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+        const size_t S = 1409u;
+        const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+        BlockFixture fx1, fx2;
+        fx1.init(K, S, 0x21E11024ull);
+        fx2.init(K, S, 0x21E21024ull);
+
+        Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::NoDfs));
+        Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+            K, S, 1u, FountainCachePolicy::NoDfs));
+        FountainEncoder enc1;
+        REQUIRE(enc1.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+        REQUIRE(enc1.encode_block(fx1.src_ptrs.data()) == Status::Ok);
+
+        std::vector<uint8_t> bbuf(16u * wl), got(wl), oracle(wl);
+        std::vector<uint8_t*> bptrs(16u);
+        for (uint32_t i = 0u; i < 16u; ++i) bptrs[i] = bbuf.data() + i * wl;
+
+        // Warm borrowed ep0 Pair6 leaf 0 on Block 1.
+        REQUIRE(enc1.emit_repair_batch(0u, 16u, bptrs.data(), sc) == Status::Ok);
+
+        // Move-construct preserves live borrowed ep0 leaf (0-scratch hit matches Block 1).
+        FountainEncoder enc2(std::move(enc1));
+        REQUIRE(enc2.emit_repair(199u, got.data(), zero_scr) == Status::Ok);
+        eval_poly_direct_gf32_oracle(enc2.polynomial_planes(), K, T, log_t, S, T + 199u,
+                                     oracle.data());
+        REQUIRE(std::memcmp(got.data(), oracle.data(), wl) == 0);
+        const std::vector<uint8_t> block1_199 = got;
+
+        // Move-assign preserves live borrowed ep0 leaf (0-scratch hit matches Block 1).
+        FountainEncoder enc3;
+        enc3 = std::move(enc2);
+        REQUIRE(enc3.emit_repair(200u, got.data(), zero_scr) == Status::Ok);
+        eval_poly_direct_gf32_oracle(enc3.polynomial_planes(), K, T, log_t, S, T + 200u,
+                                     oracle.data());
+        REQUIRE(std::memcmp(got.data(), oracle.data(), wl) == 0);
+
+        // Same-instance Block 2 encode_block() without reset() MUST invalidate Block-1 borrowed
+        // leaf (0-scratch fails) and match an independent fresh Block-2 encoder (distinct from B1)!
+        Workspace ws_ref(FountainEncoder::required_workspace_bytes(
+            K, S, FountainCachePolicy::Full));
+        Workspace sc_ref(FountainEncoder::required_emit_scratch_bytes(
+            K, S, 1u, FountainCachePolicy::Full));
+        FountainEncoder enc_b2_ref;
+        REQUIRE(enc_b2_ref.reset(K, S, ws_ref, FountainCachePolicy::Full) == Status::Ok);
+        REQUIRE(enc_b2_ref.encode_block(fx2.src_ptrs.data()) == Status::Ok);
+        std::vector<uint8_t> block2_ref_199(wl);
+        REQUIRE(enc_b2_ref.emit_repair(199u, block2_ref_199.data(), sc_ref) == Status::Ok);
+        REQUIRE(std::memcmp(block2_ref_199.data(), block1_199.data(), wl) != 0);
+
+        REQUIRE(enc3.encode_block(fx2.src_ptrs.data()) == Status::Ok);
+        REQUIRE(enc3.emit_repair(199u, got.data(), zero_scr) == Status::WorkspaceTooSmall);
+        sc.reset();
+        REQUIRE(enc3.emit_repair_batch(0u, 16u, bptrs.data(), sc) == Status::Ok);
+        std::fill(got.begin(), got.end(), uint8_t{0xA5u});
+        REQUIRE(enc3.emit_repair(199u, got.data(), zero_scr) == Status::Ok);
+        REQUIRE(std::memcmp(got.data(), block1_199.data(), wl) != 0);
+        REQUIRE(std::memcmp(got.data(), block2_ref_199.data(), wl) == 0);
+        eval_poly_direct_gf32_oracle(enc3.polynomial_planes(), K, T, log_t, S, T + 199u,
+                                     oracle.data());
+        REQUIRE(std::memcmp(got.data(), oracle.data(), wl) == 0);
+    }
+}
+
+// ============================================================================
+// Test 22: Wave C-2.5 Track W-1 — Cand 1b/1d Zero-Scratch eval_point,
+//          Cand P5 <=16-Row Streaming Subcoset Fill, & Cand 2 ParallelForFn
+// ============================================================================
+
+// Direct 4-quarter-plane novel-basis GF(2^32) oracle (`o0..o3` are exact `L`-byte planes
+// including padded Tier-8 tail bytes, and `out_wire` is exact packed `wire_len` bytes).
+static void eval_poly_direct_planes_oracle(const serval::ConstQuarterPlaneView& poly,
+                                           uint32_t T,
+                                           uint32_t log_t,
+                                           size_t S,
+                                           uint32_t coord,
+                                           std::vector<uint8_t>& o0,
+                                           std::vector<uint8_t>& o1,
+                                           std::vector<uint8_t>& o2,
+                                           std::vector<uint8_t>& o3,
+                                           uint8_t* out_wire) {
+    using namespace serval;
+    const size_t L = poly.plane_bytes;
+    const size_t stride = poly.stride_bytes;
+    const size_t wire_len =
+        (tier_for_coord(coord) == Tier::Tier8 && T <= 256u) ? S : align_up(S, size_t{4u});
+    const auto& tbl = gf16_log_exp_tables();
+
+    std::vector<uint32_t> xk(T, 0u);
+    xk[0] = 1u;
+    for (uint32_t bit = 0u; bit < log_t; ++bit) {
+        const uint32_t sv = eval_s_omega(bit, coord);
+        const uint32_t half = uint32_t{1u} << bit;
+        if (sv == 0u) {
+            std::memset(xk.data() + half, 0, static_cast<size_t>(half) * sizeof(uint32_t));
+        } else {
+            for (uint32_t j = 0u; j < half; ++j) {
+                xk[half + j] = gf32_mul_log_with_tables(xk[j], sv, tbl);
+            }
+        }
+    }
+
+    o0.assign(L, uint8_t{0u});
+    o1.assign(L, uint8_t{0u});
+    o2.assign(L, uint8_t{0u});
+    o3.assign(L, uint8_t{0u});
+    for (uint32_t k = 0u; k < T; ++k) {
+        const uint32_t coeff = xk[k];
+        if (coeff == 0u) {
+            continue;
+        }
+        const size_t roff = static_cast<size_t>(k) * stride;
+        const uint8_t* const p0 = poly.plane[0] + roff;
+        const uint8_t* const p1 = poly.plane[1] + roff;
+        const uint8_t* const p2 = poly.plane[2] + roff;
+        const uint8_t* const p3 = poly.plane[3] + roff;
+        for (size_t c = 0u; c < L; ++c) {
+            const uint32_t cv = gf32_pack4(p0[c], p1[c], p2[c], p3[c]);
+            const uint32_t prod = (coeff == 1u) ? cv : gf32_mul_log_with_tables(cv, coeff, tbl);
+            o0[c] ^= static_cast<uint8_t>(prod & 0xFFu);
+            o1[c] ^= static_cast<uint8_t>((prod >> 8u) & 0xFFu);
+            o2[c] ^= static_cast<uint8_t>((prod >> 16u) & 0xFFu);
+            o3[c] ^= static_cast<uint8_t>((prod >> 24u) & 0xFFu);
+        }
+    }
+    if (out_wire != nullptr) {
+        fountain_pack_from_planes(o0.data(), o1.data(), o2.data(), o3.data(), S, wire_len,
+                                  out_wire);
+    }
+}
+
+void test_wave_c25_w1_eval_point_p5_and_cand2() {
+    using namespace serval;
+    std::printf("[Test 22] Wave C-2.5 Track W-1: Cand 1b/1d eval_point, Cand P5 & Cand 2 ParallelForFn...\n");
+
+#if defined(__x86_64__) && !defined(__ILP32__)
+    static_assert(sizeof(FountainEncoder) == 320u,
+                  "Track W-1 MUST preserve sizeof(FountainEncoder) == 320 B on x86-64 LP64");
+    static_assert(sizeof(FountainConfig) == 48u, "FountainConfig LP64 ABI size");
+    static_assert(sizeof(FountainDecoder) == 128u, "FountainDecoder LP64 ABI size");
+    REQUIRE(sizeof(FountainEncoder) == 320u);
+#endif
+    static_assert(sizeof(FountainDecodeStats) == 32u, "FountainDecodeStats ABI size");
+
+    ThreadPool pool3(3u);
+    ThreadPool pool4(4u);
+    ThreadPool pool8(8u);
+    ThreadPool pool16(16u);
+    const ParallelForFn pf4 = pool4.parallel_for_fn();
+    Workspace zero_scr;
+
+    // Host-portability predicate: GFNI ISAs take zero-scratch Track W-1 on 1T/MT `eval_point`,
+    // MT / shortened-1d `P5_planes`, and `epoch_dual_` (`eff_rows <= 2048` / low-offset / MT).
+    const bool zero_hwm_ep_host =
+        (active_isa() == IsaLevel::Avx512Gfni) || (active_isa() == IsaLevel::Avx2Gfni);
+
+    auto poison_wire = [](std::vector<uint8_t>& dst, const uint8_t* oracle_wire, size_t wl,
+                          uint8_t canary) noexcept {
+        for (size_t i = 0u; i < wl; ++i) {
+            dst[i] = static_cast<uint8_t>(oracle_wire[i] ^ uint8_t{0xFFu});
+        }
+        for (size_t i = wl; i < dst.size(); ++i) {
+            dst[i] = canary;
+        }
+    };
+    auto check_wire_and_canary = [](const std::vector<uint8_t>& dst, const uint8_t* oracle_wire,
+                                    size_t wl, uint8_t canary) noexcept {
+        REQUIRE(std::memcmp(dst.data(), oracle_wire, wl) == 0);
+        for (size_t i = wl; i < dst.size(); ++i) {
+            REQUIRE(dst[i] == canary);
+        }
+    };
+    auto poison_planes = [](std::vector<uint8_t>& p0, std::vector<uint8_t>& p1,
+                            std::vector<uint8_t>& p2, std::vector<uint8_t>& p3,
+                            const std::vector<uint8_t>& o0, const std::vector<uint8_t>& o1,
+                            const std::vector<uint8_t>& o2,
+                            const std::vector<uint8_t>& o3) noexcept {
+        for (size_t i = 0u; i < o0.size(); ++i) {
+            p0[i] = static_cast<uint8_t>(o0[i] ^ uint8_t{0xFFu});
+            p1[i] = static_cast<uint8_t>(o1[i] ^ uint8_t{0xFFu});
+            p2[i] = static_cast<uint8_t>(o2[i] ^ uint8_t{0xFFu});
+            p3[i] = static_cast<uint8_t>(o3[i] ^ uint8_t{0xFFu});
+        }
+    };
+    auto check_planes = [](const std::vector<uint8_t>& p0, const std::vector<uint8_t>& p1,
+                           const std::vector<uint8_t>& p2, const std::vector<uint8_t>& p3,
+                           const std::vector<uint8_t>& o0, const std::vector<uint8_t>& o1,
+                           const std::vector<uint8_t>& o2,
+                           const std::vector<uint8_t>& o3) noexcept {
+        REQUIRE(std::memcmp(p0.data(), o0.data(), o0.size()) == 0);
+        REQUIRE(std::memcmp(p1.data(), o1.data(), o1.size()) == 0);
+        REQUIRE(std::memcmp(p2.data(), o2.data(), o2.size()) == 0);
+        REQUIRE(std::memcmp(p3.data(), o3.data(), o3.size()) == 0);
+    };
+
+    // ------------------------------------------------------------------------
+    // 22a. Cand 1b & Cand 1d: Zero-scratch single-point evaluation across all
+    //      3 tiers, endpoints K={1,2,3,4,5}, dyadic & shortened K (incl. q=1,
+    //      q=0 K=16385, shortened Tier-8 L2 blocked q<m & q>=m, and q=13>12
+    //      fallback K=12289), odd-S tail canaries, per-byte complement poison,
+    //      direct 4*L plane checks, aligned preflight, and unsorted/interleaved
+    //      emit_repair_set singleton blocks + duplicates across const & mutable!
+    // ------------------------------------------------------------------------
+    {
+        struct Case1bd {
+            uint32_t K;
+            size_t S;
+        };
+        const Case1bd cases[] = {
+            {1u, 1u},       {1u, 13u},      {2u, 3u},       {3u, 13u},
+            {4u, 13u},      {5u, 64u},      {128u, 13u},    {129u, 13u},
+            {256u, 353u},   {66u, 8193u},   {96u, 8193u},  // Tier-8 shortened L2 (q=1<m & q=5>=m)
+            {1024u, 1409u}, {1025u, 1409u}, {1026u, 353u}, // q=1 shortened!
+            {1280u, 353u},  {1536u, 1409u}, {128u, 4097u},  {256u, 16385u},
+            {8193u, 64u},   {12288u, 64u},  {12289u, 64u}, // K=12289: T=16384, q=13 > 12 -> full fallback!
+            {16385u, 64u},                                 // K=16385: T=32768, q=0 shortened!
+        };
+
+        for (const Case1bd& tc : cases) {
+            const uint32_t K = tc.K;
+            const size_t S = tc.S;
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const uint32_t log_t = floor_log2(T);
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+            const uint32_t max_r = FountainEncoder::max_repair_count(K);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x22A00000ull ^ (uint64_t(K) << 16u) ^ S);
+
+            FountainConfig cfg_nc{};
+            cfg_nc.single_emit_cache_rows = 0u;
+
+            Workspace ws_min(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::Minimal));
+            Workspace ws_full_nc(FountainEncoder::required_workspace_bytes(
+                K, S, cfg_nc, FountainCachePolicy::Full));
+            FountainEncoder enc_min, enc_full_nc;
+            REQUIRE(enc_min.reset(K, S, ws_min, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc_full_nc.reset(K, S, ws_full_nc, cfg_nc, FountainCachePolicy::Full) ==
+                    Status::Ok);
+            REQUIRE(enc_min.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            REQUIRE(enc_full_nc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc_min.polynomial_planes();
+
+            const size_t sc_bytes = std::max(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 1u, FountainCachePolicy::Full),
+                FountainEncoder::required_emit_set_scratch_bytes(K, S, 12u, 1u));
+            Workspace sc(64u + sc_bytes);
+            REQUIRE(sc.alloc_bytes(64u, 64u) != nullptr);
+            const size_t emark = sc.used();
+            const Workspace::Mark emark_m = sc.mark();
+
+            std::vector<uint32_t> probe_coords;
+            if (T < 256u) {
+                probe_coords.push_back(T);
+                probe_coords.push_back(255u);
+            }
+            if (T < 65536u) {
+                probe_coords.push_back(std::max<uint32_t>(T, 256u));
+                probe_coords.push_back(std::max<uint32_t>(T, 65535u));
+            }
+            probe_coords.push_back(std::max<uint32_t>(T, 65536u));
+            probe_coords.push_back(std::max<uint32_t>(T, 0x00051237u));
+            probe_coords.push_back(std::max<uint32_t>(T, 0x12345679u));
+            probe_coords.push_back(0xFFFFFFFFu);
+
+            std::vector<uint8_t> got(wl_max + 8u, uint8_t{0xC3u});
+            std::vector<uint8_t> oracle(wl_max, uint8_t{0u});
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            for (uint32_t coord : probe_coords) {
+                const uint32_t ridx = coord - T;
+                REQUIRE(ridx < max_r);
+                const size_t wl = FountainEncoder::packet_wire_bytes(S, K, K + ridx);
+                const bool is_tier8 = (T <= 256u) && (coord < 256u);
+                if (is_tier8) {
+                    REQUIRE(wl == S);
+                } else {
+                    REQUIRE(wl == align_up(S, size_t{4u}));
+                }
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, coord, o0, o1, o2, o3,
+                                               oracle.data());
+
+                // K == 1 (T == 1): MUST succeed with zero_scr on wire & planes (mutable & const)!
+                if (K == 1u) {
+                    poison_wire(got, oracle.data(), wl, uint8_t{0x71u});
+                    size_t wb0 = size_t{0xDEADBEEFull};
+                    REQUIRE(enc_min.emit_repair(ridx, got.data(), zero_scr, &wb0) == Status::Ok);
+                    REQUIRE(wb0 == wl);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x71u});
+
+                    poison_wire(got, oracle.data(), wl, uint8_t{0x72u});
+                    wb0 = size_t{0xDEADBEEFull};
+                    REQUIRE(std::as_const(enc_full_nc).emit_repair(ridx, got.data(), zero_scr, &wb0) ==
+                            Status::Ok);
+                    REQUIRE(wb0 == wl);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x72u});
+
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(enc_min.emit_repair_planes(ridx, qv, zero_scr) == Status::Ok);
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(std::as_const(enc_full_nc).emit_repair_planes(ridx, qv, zero_scr) ==
+                            Status::Ok);
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    continue;
+                }
+
+                // (1) Mutable Minimal emit_repair (with Tier-8 odd-S tail canary!)
+                poison_wire(got, oracle.data(), wl, uint8_t{0xC3u});
+                size_t wb = size_t{0xDEADBEEFull};
+                sc.rewind(emark_m);
+                REQUIRE(enc_min.emit_repair(ridx, got.data(), sc, &wb) == Status::Ok);
+                REQUIRE(wb == wl);
+                REQUIRE(sc.used() == emark);
+                if (zero_hwm_ep_host) {
+                    REQUIRE(sc.high_water_mark() == emark);
+                }
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xC3u});
+
+                // (2) Mutable Full (cache_rows=0) emit_repair
+                poison_wire(got, oracle.data(), wl, uint8_t{0x5Au});
+                wb = size_t{0xDEADBEEFull};
+                sc.rewind(emark_m);
+                REQUIRE(enc_full_nc.emit_repair(ridx, got.data(), sc, &wb) == Status::Ok);
+                REQUIRE(wb == wl);
+                REQUIRE(sc.used() == emark);
+                if (zero_hwm_ep_host) {
+                    REQUIRE(sc.high_water_mark() == emark);
+                }
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x5Au});
+
+                // (3) const emit_repair (ByteSpan)
+                poison_wire(got, oracle.data(), wl, uint8_t{0x3Cu});
+                wb = size_t{0xDEADBEEFull};
+                sc.rewind(emark_m);
+                REQUIRE(std::as_const(enc_full_nc)
+                            .emit_repair(ridx, ByteSpan{got.data(), wl}, sc, &wb) == Status::Ok);
+                REQUIRE(wb == wl);
+                REQUIRE(sc.used() == emark);
+                if (zero_hwm_ep_host) {
+                    REQUIRE(sc.high_water_mark() == emark);
+                }
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x3Cu});
+
+                // (4) Mutable Minimal & const emit_repair_planes (verify ALL 4*L plane bytes directly!)
+                poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                sc.rewind(emark_m);
+                REQUIRE(enc_min.emit_repair_planes(ridx, qv, sc) == Status::Ok);
+                REQUIRE(sc.used() == emark);
+                if (zero_hwm_ep_host) {
+                    REQUIRE(sc.high_water_mark() == emark);
+                }
+                check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+
+                poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                sc.rewind(emark_m);
+                REQUIRE(std::as_const(enc_full_nc).emit_repair_planes(ridx, qv, sc) == Status::Ok);
+                REQUIRE(sc.used() == emark);
+                if (zero_hwm_ep_host) {
+                    REQUIRE(sc.high_water_mark() == emark);
+                }
+                check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            }
+
+            // (5) Unsorted/interleaved emit_repair_set with singleton blocks + separated duplicates
+            //     across BOTH const (verifying immutability!) and mutable (verifying emitted_repairs()!).
+            if (T >= 4u) {
+                std::vector<uint32_t> set_r;
+                const uint32_t r_t3a = std::max<uint32_t>(T, 0x00030000u) + 7u - T;
+                const uint32_t r_t3max = 0xFFFFFFFFu - T;
+                set_r.push_back(r_t3max);
+                if (T < 65536u) {
+                    set_r.push_back(std::max<uint32_t>(T, 256u) + 3u - T);
+                }
+                set_r.push_back(r_t3a);
+                if (T < 256u) {
+                    set_r.push_back(0u);
+                }
+                set_r.push_back(r_t3a);  // separated duplicate of Tier-32 singleton
+                if (T < 256u) {
+                    set_r.push_back(0u);  // separated duplicate of Tier-8 singleton
+                }
+                set_r.push_back(r_t3max);  // separated duplicate of max-horizon Tier-32
+
+                const uint32_t nset = static_cast<uint32_t>(set_r.size());
+                std::vector<std::vector<uint8_t>> oracles(nset, std::vector<uint8_t>(wl_max));
+                std::vector<size_t> wls(nset);
+                for (uint32_t i = 0u; i < nset; ++i) {
+                    const uint32_t c = T + set_r[i];
+                    wls[i] = FountainEncoder::packet_wire_bytes(S, K, K + set_r[i]);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, oracles[i].data());
+                }
+
+                std::vector<std::vector<uint8_t>> sbufs(nset, std::vector<uint8_t>(wl_max + 8u));
+                std::vector<uint8_t*> sptrs(nset);
+                for (uint32_t i = 0u; i < nset; ++i) {
+                    sptrs[i] = sbufs[i].data();
+                    poison_wire(sbufs[i], oracles[i].data(), wls[i],
+                                static_cast<uint8_t>(0xA0u + i));
+                }
+
+                // const overload: caller order + odd-S canaries + const immutability!
+                const uint64_t emitted_before_const = enc_full_nc.emitted_repairs();
+                const Tier tier_before_const = enc_full_nc.active_tier();
+                sc.rewind(emark_m);
+                REQUIRE(std::as_const(enc_full_nc)
+                            .emit_repair_set(set_r.data(), nset, sptrs.data(), sc) == Status::Ok);
+                REQUIRE(enc_full_nc.emitted_repairs() == emitted_before_const);
+                REQUIRE(enc_full_nc.active_tier() == tier_before_const);
+                for (uint32_t i = 0u; i < nset; ++i) {
+                    check_wire_and_canary(sbufs[i], oracles[i].data(), wls[i],
+                                          static_cast<uint8_t>(0xA0u + i));
+                }
+
+                // mutable overload: caller order + odd-S canaries + emitted_repairs() += nset!
+                for (uint32_t i = 0u; i < nset; ++i) {
+                    poison_wire(sbufs[i], oracles[i].data(), wls[i],
+                                static_cast<uint8_t>(0xB0u + i));
+                }
+                const uint64_t emitted_before_mut = enc_min.emitted_repairs();
+                sc.rewind(emark_m);
+                REQUIRE(enc_min.emit_repair_set(set_r.data(), nset, sptrs.data(), sc) ==
+                        Status::Ok);
+                REQUIRE(enc_min.emitted_repairs() == emitted_before_mut + nset);
+                for (uint32_t i = 0u; i < nset; ++i) {
+                    check_wire_and_canary(sbufs[i], oracles[i].data(), wls[i],
+                                          static_cast<uint8_t>(0xB0u + i));
+                }
+            }
+        }
+
+        // Dedicated emit_repair_set singleton column-slab & tight-scratch test exercising
+        // branch 1b `emit_group_slab_direct` `uniq_count == 1` across Tier 8, Tier 16, Tier 32!
+        {
+            const uint32_t K = 128u, T = 128u, log_t = 7u;
+            const size_t S = 8193u;  // L=2049 -> ColumnSlab256, 5 slabs >= 4T -> branch 1b!
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x22A58193ull);
+            FountainConfig cfg{};
+            cfg.parallel_min_work_bytes = 1u;
+            Workspace ws(FountainEncoder::required_workspace_bytes(
+                K, S, cfg, FountainCachePolicy::Minimal));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            // Unsorted cross-tier singletons + separated duplicates across Tier 8, 16, 32.
+            const uint32_t set_r[5] = {
+                0x00030005u - T,  // Tier 32 singleton
+                259u - T,         // Tier 16 singleton
+                0u,               // Tier 8 singleton (coord 128, odd S canary!)
+                0x00030005u - T,  // duplicate Tier 32
+                0u,               // duplicate Tier 8
+            };
+            std::vector<std::vector<uint8_t>> oracles(5u, std::vector<uint8_t>(wl_max));
+            std::vector<size_t> wls(5u);
+            for (uint32_t i = 0u; i < 5u; ++i) {
+                wls[i] = FountainEncoder::packet_wire_bytes(S, K, K + set_r[i]);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + set_r[i], oracles[i].data());
+            }
+            std::vector<std::vector<uint8_t>> bufs(5u, std::vector<uint8_t>(wl_max + 8u));
+            uint8_t* ptrs[5] = {bufs[0].data(), bufs[1].data(), bufs[2].data(), bufs[3].data(),
+                                bufs[4].data()};
+
+            // (a) Per-group column-slab parallel fastpath (branch 1b: exact 3 dispatches for
+            //     Tier 8, Tier 16, Tier 32 -> proves `emit_group_slab_direct` `uniq_count==1`!)
+            {
+                Workspace sc_par(FountainEncoder::required_emit_set_scratch_bytes(K, S, 5u, 4u));
+                for (uint32_t i = 0u; i < 5u; ++i) {
+                    poison_wire(bufs[i], oracles[i].data(), wls[i],
+                                static_cast<uint8_t>(0xD0u + i));
+                }
+                ObservingParallelFor obs_set{&pool4, 4u};
+                REQUIRE(std::as_const(enc).emit_repair_set(set_r, 5u, ptrs, sc_par,
+                                                           obs_set.fn()) == Status::Ok);
+                REQUIRE(obs_set.calls.load(std::memory_order_relaxed) == 3u);
+                REQUIRE(obs_set.min_count.load(std::memory_order_relaxed) == 4u);
+                REQUIRE(obs_set.max_count.load(std::memory_order_relaxed) == 4u);
+                for (uint32_t i = 0u; i < 5u; ++i) {
+                    check_wire_and_canary(bufs[i], oracles[i].data(), wls[i],
+                                          static_cast<uint8_t>(0xD0u + i));
+                }
+            }
+            // (b) Tight-scratch low-memory fallback (fits min_half_overall, < fastpath work_buf!)
+            {
+                // Metadata ~5 * 44 B + alignment + T/2 * 64 * 4 = 16 KiB + metadata -> 24 KiB fits
+                // low-scratch fallback while forcing fast_path_ok/rem check to take low-scratch path!
+                const size_t tight_sz = size_t{24u} * size_t{1024u};
+                Workspace sc_tight(tight_sz);
+                for (uint32_t i = 0u; i < 5u; ++i) {
+                    poison_wire(bufs[i], oracles[i].data(), wls[i],
+                                static_cast<uint8_t>(0xE0u + i));
+                }
+                REQUIRE(std::as_const(enc).emit_repair_set(set_r, 5u, ptrs, sc_tight) ==
+                        Status::Ok);
+                for (uint32_t i = 0u; i < 5u; ++i) {
+                    check_wire_and_canary(bufs[i], oracles[i].data(), wls[i],
+                                          static_cast<uint8_t>(0xE0u + i));
+                }
+            }
+        }
+
+        // Branch-equivalent alignment-aware scratch rejection (-1B & N+1 misaligned) + kEncDiagMinimalTiled
+        {
+            const uint32_t K = 1025u, T = 2048u, log_t = 11u;
+            const size_t S = 1409u;
+            const size_t rs = fountain_plane_row_stride(S);
+            const size_t w_tile = 256u;
+            REQUIRE(w_tile < rs);
+            const size_t min_tiled = size_t{4u} * static_cast<size_t>(T >> 1u) * w_tile;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x22A11025ull);
+            Workspace ws_min(FountainEncoder::required_workspace_bytes(
+                K, S, FountainCachePolicy::Minimal));
+            FountainEncoder enc_min;
+            REQUIRE(enc_min.reset(K, S, ws_min, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc_min.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+
+            std::vector<uint8_t> oracle(wl);
+            eval_poly_direct_gf32_oracle(enc_min.polynomial_planes(), K, T, log_t, S, T + 5u,
+                                         oracle.data());
+
+            void* const backing = aligned_alloc_bytes(min_tiled + kWorkspaceAlignment, kWorkspaceAlignment);
+            REQUIRE(backing != nullptr);
+            std::vector<uint8_t> out(wl + 8u, uint8_t{0xA5u});
+
+            // Exact -1 B -> WorkspaceTooSmall, output untouched, HWM == 0.
+            Workspace under = Workspace::from_external(backing, min_tiled - 1u);
+            REQUIRE(enc_min.emit_repair(5u, out.data(), under) == Status::WorkspaceTooSmall);
+            for (uint8_t b : out) REQUIRE(b == uint8_t{0xA5u});
+            REQUIRE(under.high_water_mark() == 0u);
+
+            // Nonzero-mark 1B-misaligned (N + 1 with 1B used -> raw remaining == N, aligned < N).
+            Workspace mis = Workspace::from_external(backing, min_tiled + 1u);
+            REQUIRE(mis.alloc_bytes(1u, 1u) != nullptr);
+            REQUIRE(mis.remaining() == min_tiled);
+            REQUIRE(std::as_const(enc_min).emit_repair(5u, out.data(), mis) ==
+                    Status::WorkspaceTooSmall);
+            for (uint8_t b : out) REQUIRE(b == uint8_t{0xA5u});
+            REQUIRE(mis.high_water_mark() == 1u);
+
+            // Exact aligned fit (N + 64 with 1B used) -> Ok, output bit-exact, kEncDiagMinimalTiled incremented!
+            Workspace exact = Workspace::from_external(backing, min_tiled + kWorkspaceAlignment);
+            REQUIRE(exact.alloc_bytes(1u, 1u) != nullptr);
+            poison_wire(out, oracle.data(), wl, uint8_t{0x4Cu});
+            size_t wb_ex = size_t{0xDEADBEEFull};
+            {
+                ScopedEncDiag diag;
+                REQUIRE(std::as_const(enc_min).emit_repair(5u, out.data(), exact, &wb_ex) ==
+                        Status::Ok);
+                REQUIRE(wb_ex == wl);
+                REQUIRE(exact.used() == 1u);
+                if (zero_hwm_ep_host) {
+                    REQUIRE(exact.high_water_mark() == 1u);
+                }
+                check_wire_and_canary(out, oracle.data(), wl, uint8_t{0x4Cu});
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagMinimalTiled) == 1u);
+            }
+            aligned_free_bytes(backing);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 22b. Cand P5: <=16-row zero-scratch subcoset fill, 1d+P5 gating (c_log <= q
+    //      vs c_log > q trap!), cache_rows_ in {1, 4, 8, 16, 32, 64}, cold-result
+    //      verification BEFORE replay, warm epoch_dual_ (both dual_only < tiled
+    //      AND L=321 with kEncDiagMinimalTiled==0, z16==0 zero-weight block skip,
+    //      and >1 MiB nonzero-shift blocked), plus wide Tier-8 blocked GF8 P5!
+    // ------------------------------------------------------------------------
+    {
+        // (1) K = 16385, S = 1409 (T = 32768, q = 0 < c_log = 4 -> mandatory full fallback!).
+        //     Verify cold emit_repair & emit_repair_planes BEFORE replay, then all 16 rows hit zero_scr!
+        {
+            const uint32_t K = 16385u, T = 32768u, log_t = 15u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            const size_t L = quarter_plane_bytes(S);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x22B16385ull);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::NoDfs));
+            Workspace sc(64u + FountainEncoder::required_emit_scratch_bytes(
+                                   K, S, 1u, FountainCachePolicy::NoDfs));
+            REQUIRE(sc.alloc_bytes(64u, 64u) != nullptr);
+            const size_t emark = sc.used();
+
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            std::vector<uint8_t> got(wl + 8u), oracle(wl);
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            // Cold Tier-2 fill at repair 0: verify cold output BEFORE zero_scr replay!
+            eval_poly_direct_planes_oracle(poly, T, log_t, S, T, o0, o1, o2, o3, oracle.data());
+            poison_wire(got, oracle.data(), wl, uint8_t{0x21u});
+            size_t wb = size_t{0xDEADBEEFull};
+            REQUIRE(enc.emit_repair(0u, got.data(), sc, &wb, pf4) == Status::Ok);
+            REQUIRE(wb == wl);
+            REQUIRE(sc.used() == emark);
+            if (zero_hwm_ep_host) {
+                REQUIRE(sc.high_water_mark() == emark);
+            }
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x21u});
+
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + j, oracle.data());
+                poison_wire(got, oracle.data(), wl, uint8_t{0x22u});
+                REQUIRE(enc.emit_repair(j, got.data(), zero_scr) == Status::Ok);
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x22u});
+            }
+
+            // Cold Tier-3 high-epoch fill via emit_repair_planes: verify cold planes BEFORE replay!
+            const uint32_t r_hi = 0x12348000u - T;
+            eval_poly_direct_planes_oracle(poly, T, log_t, S, T + r_hi, o0, o1, o2, o3,
+                                           oracle.data());
+            poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            REQUIRE(enc.emit_repair_planes(r_hi, qv, sc, pf4) == Status::Ok);
+            REQUIRE(sc.used() == emark);
+            if (zero_hwm_ep_host) {
+                REQUIRE(sc.high_water_mark() == emark);
+            }
+            check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, T + r_hi + j, o0, o1, o2, o3,
+                                               oracle.data());
+                poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                REQUIRE(enc.emit_repair_planes(r_hi + j, qv, zero_scr) == Status::Ok);
+                check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            }
+        }
+
+        // (2) Gated 1d+P5 boundary sweep + cache_rows in {32, 64} non-zero scratch fallback proof!
+        {
+            struct P5CfgCase {
+                uint32_t K;
+                uint32_t cache_rows;
+                bool expect_zero_hwm;
+            };
+            const P5CfgCase p5_cases[] = {
+                {1028u, 4u, true},   {1028u, 16u, true}, {1040u, 16u, true},
+                {2064u, 16u, true},  {3072u, 16u, true},
+                {1024u, 1u, true},   {1024u, 8u, true},  {1024u, 32u, false},
+                {1024u, 64u, false},
+            };
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            const size_t L = quarter_plane_bytes(S);
+            std::vector<uint8_t> got(wl + 8u), oracle(wl);
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            for (const P5CfgCase& tc : p5_cases) {
+                const uint32_t T = FountainEncoder::domain_size(tc.K);
+                const uint32_t log_t = floor_log2(T);
+                BlockFixture fx;
+                fx.init(tc.K, S, 0x22B20000ull ^ (uint64_t(tc.K) << 8u) ^ tc.cache_rows);
+
+                FountainConfig cfg{};
+                cfg.single_emit_cache_rows = tc.cache_rows;
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    tc.K, S, cfg, FountainCachePolicy::Full));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(tc.K, S, ws, cfg, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                const size_t sc_cap = 64u + FountainEncoder::required_emit_scratch_bytes(
+                                                tc.K, S, 1u, FountainCachePolicy::Full);
+
+                // Non-zero sub_offset cold miss in Tier 2 (fresh scratch so HWM is exact!).
+                {
+                    Workspace sc_t2(sc_cap);
+                    REQUIRE(sc_t2.alloc_bytes(64u, 64u) != nullptr);
+                    const size_t emark = sc_t2.used();
+                    const uint32_t base_r_t2 = tc.cache_rows;
+                    eval_poly_direct_planes_oracle(poly, T, log_t, S, T + base_r_t2, o0, o1, o2, o3,
+                                                   oracle.data());
+                    poison_wire(got, oracle.data(), wl, uint8_t{0x31u});
+                    size_t wb = size_t{0xDEADBEEFull};
+                    REQUIRE(enc.emit_repair(base_r_t2, got.data(), sc_t2, &wb, pf4) == Status::Ok);
+                    REQUIRE(wb == wl);
+                    REQUIRE(sc_t2.used() == emark);
+                    if (tc.expect_zero_hwm) {
+                        if (zero_hwm_ep_host) {
+                            REQUIRE(sc_t2.high_water_mark() == emark);
+                        }
+                    } else {
+                        // cache_rows in {32, 64} MUST take legacy fft_subcoset scratch fallback!
+                        REQUIRE(sc_t2.high_water_mark() > emark);
+                    }
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x31u});
+
+                    for (uint32_t j = 0u; j < tc.cache_rows; ++j) {
+                        eval_poly_direct_gf32_oracle(poly, tc.K, T, log_t, S, T + base_r_t2 + j,
+                                                     oracle.data());
+                        poison_wire(got, oracle.data(), wl, uint8_t{0x32u});
+                        REQUIRE(enc.emit_repair(base_r_t2 + j, got.data(), zero_scr) == Status::Ok);
+                        check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x32u});
+                    }
+                }
+
+                // Cold miss in Tier 3 high-epoch via emit_repair_planes (fresh scratch!).
+                {
+                    Workspace sc_t3(sc_cap);
+                    REQUIRE(sc_t3.alloc_bytes(64u, 64u) != nullptr);
+                    const size_t emark = sc_t3.used();
+                    const uint32_t base_c_t3 = 0x00420000u + 3u * tc.cache_rows;
+                    const uint32_t base_r_t3 = base_c_t3 - T;
+                    eval_poly_direct_planes_oracle(poly, T, log_t, S, base_c_t3, o0, o1, o2, o3,
+                                                   oracle.data());
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(enc.emit_repair_planes(base_r_t3, qv, sc_t3, pf4) == Status::Ok);
+                    REQUIRE(sc_t3.used() == emark);
+                    if (tc.expect_zero_hwm) {
+                        if (zero_hwm_ep_host) {
+                            REQUIRE(sc_t3.high_water_mark() == emark);
+                        }
+                    } else {
+                        REQUIRE(sc_t3.high_water_mark() > emark);
+                    }
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+
+                    for (uint32_t j = 0u; j < tc.cache_rows; ++j) {
+                        eval_poly_direct_planes_oracle(poly, T, log_t, S, base_c_t3 + j, o0, o1, o2,
+                                                       o3, oracle.data());
+                        poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                        REQUIRE(enc.emit_repair_planes(base_r_t3 + j, qv, zero_scr) == Status::Ok);
+                        check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    }
+                }
+            }
+        }
+
+        // (3) Small-domain epoch rebase boundary:
+        //     - K = 16 (domain_t < 64 -> cache_rows_ == 0, e = 32 -> eval_point_epoch_dual_to_planes!)
+        //     - K = 64 (domain_t == 64 -> cache_rows_ == 16 = T/4, e = 32 -> eval_subcoset_p5_epoch_dual!)
+        {
+            const size_t S = 13u;
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+            std::vector<uint8_t> got(wl_max + 8u), oracle(wl_max);
+
+            for (uint32_t K : {uint32_t{16u}, uint32_t{64u}}) {
+                const uint32_t T = K;
+                const uint32_t log_t = floor_log2(T);
+                BlockFixture fx;
+                fx.init(K, S, 0x22B30000ull ^ K);
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::Full));
+                Workspace sc(64u + FountainEncoder::required_emit_scratch_bytes(
+                                       K, S, 1u, FountainCachePolicy::Full));
+                REQUIRE(sc.alloc_bytes(64u, 64u) != nullptr);
+                const size_t emark = sc.used();
+
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                // Prime epoch 32 (should_use_epoch_rebase(log_t, 32) == true!) with 17 scattered hits.
+                // Use a fresh `sc_warm` on the 17th hit (`h == 16`) so `K = 64` proves 0 HWM on
+                // warm `eval_subcoset_p5_epoch_dual` across both Avx512Gfni & Avx2Gfni!
+                Workspace sc_warm(64u + FountainEncoder::required_emit_scratch_bytes(
+                                            K, S, 1u, FountainCachePolicy::Full));
+                REQUIRE(sc_warm.alloc_bytes(64u, 64u) != nullptr);
+                const size_t emark_warm = sc_warm.used();
+                const uint32_t ep32 = 32u << 16u;
+                for (uint32_t h = 0u; h < 17u; ++h) {
+                    const uint32_t c = ep32 + h * 128u;
+                    Workspace& cur_sc = (h == 16u) ? sc_warm : sc;
+                    const size_t cur_mark = (h == 16u) ? emark_warm : emark;
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, oracle.data());
+                    poison_wire(got, oracle.data(), wl_max, uint8_t{0x41u});
+                    REQUIRE(enc.emit_repair(c - T, got.data(), cur_sc) == Status::Ok);
+                    REQUIRE(cur_sc.used() == cur_mark);
+                    if ((K == 16u || h == 16u) && zero_hwm_ep_host) {
+                        REQUIRE(cur_sc.high_water_mark() == cur_mark);
+                    }
+                    check_wire_and_canary(got, oracle.data(), wl_max, uint8_t{0x41u});
+                }
+                if (K == 64u) {
+                    // K = 64 has cache_rows_ == 16: all 16 rows in the last coset hit zero_scr!
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const uint32_t c = ep32 + 16u * 128u + j;
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, oracle.data());
+                        poison_wire(got, oracle.data(), wl_max, uint8_t{0x42u});
+                        REQUIRE(enc.emit_repair(c - T, got.data(), zero_scr) == Status::Ok);
+                        check_wire_and_canary(got, oracle.data(), wl_max, uint8_t{0x42u});
+                    }
+                    // Non-sequential jump (j = 32) is NOT cached and NOT seq-next -> zero_scr fails!
+                    REQUIRE(enc.emit_repair(ep32 + 16u * 128u + 32u - T, got.data(), zero_scr) ==
+                            Status::WorkspaceTooSmall);
+                }
+            }
+        }
+
+        // (4) Warm epoch_dual_ with unaligned L (S=517 L=130 where dual_only < min_tiled == full,
+        //     AND S=1281 L=321 with ScopedEncDiag asserting kEncDiagMinimalTiled == 0):
+        //     tests cache_rows=16 (z16==0 zero-weight skip + nonzero shift) & cache_rows=0,
+        //     plus > 1 MiB nonzero-shift L2-blocked epoch_dual_ (K=2048, S=1409) and wide Tier-8
+        //     L2-blocked P5 GF8 arm (K=128, S=36865)!
+        {
+            for (size_t S : {size_t{517u}, size_t{1281u}}) {
+                const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+                const size_t L = quarter_plane_bytes(S);
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                const size_t rs = fountain_plane_row_stride(S);
+                const size_t dual_stride = align_up(size_t{2u} * L, kCacheLineBytes);
+                const size_t dual_only_bytes =
+                    size_t{2u} * static_cast<size_t>(T >> 1u) * dual_stride;
+                const size_t four_plane_bytes = size_t{4u} * static_cast<size_t>(T >> 1u) * rs;
+                REQUIRE(dual_only_bytes < four_plane_bytes);
+                if (S == 517u) {
+                    // rs == 192 <= 256 -> min_tiled == four_plane_bytes -> dual_only < min_tiled!
+                    REQUIRE(rs <= size_t{256u});
+                }
+
+                BlockFixture fx;
+                fx.init(K, S, 0x22B41024ull ^ S);
+
+                void* const dual_backing =
+                    aligned_alloc_bytes(dual_only_bytes, kWorkspaceAlignment);
+                REQUIRE(dual_backing != nullptr);
+
+                for (uint32_t cache_r : {uint32_t{16u}, uint32_t{0u}}) {
+                    FountainConfig cfg{};
+                    cfg.single_emit_cache_rows = cache_r;
+                    Workspace ws(FountainEncoder::required_workspace_bytes(
+                        K, S, cfg, FountainCachePolicy::NoDfs));
+                    Workspace full_sc(FountainEncoder::required_emit_scratch_bytes(
+                        K, S, 1u, FountainCachePolicy::NoDfs));
+                    FountainEncoder enc;
+                    REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::NoDfs) == Status::Ok);
+                    REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                    const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                    std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                    std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+                    std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                    QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+                    // Prime epoch 3 with 15 hits (below 16 so 16th hit triggers use_epoch_single),
+                    // verifying every cold priming output & canary directly against the oracle!
+                    const uint32_t ep3 = 3u << 16u;
+                    for (uint32_t h = 0u; h < 15u; ++h) {
+                        const uint32_t c = ep3 + h * 64u + 3u;
+                        const uint8_t can = static_cast<uint8_t>(0x50u + h);
+                        eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, oracle.data());
+                        poison_wire(got, oracle.data(), wl, can);
+                        REQUIRE(enc.emit_repair(c - T, got.data(), full_sc) == Status::Ok);
+                        check_wire_and_canary(got, oracle.data(), wl, can);
+                    }
+
+                    // 16th hit at local_blk == 0, local_sub_off == 0 (z16 == 0 zero-weight block skip!)
+                    Workspace dual_sc = Workspace::from_external(dual_backing, dual_only_bytes);
+                    {
+                        ScopedEncDiag diag;
+                        eval_poly_direct_planes_oracle(poly, T, log_t, S, ep3, o0, o1, o2, o3,
+                                                       oracle.data());
+                        poison_wire(got, oracle.data(), wl, uint8_t{0x51u});
+                        REQUIRE(enc.emit_repair(ep3 - T, got.data(), dual_sc, nullptr, pf4) ==
+                                Status::Ok);
+                        REQUIRE(dual_sc.used() == 0u);
+                        if (zero_hwm_ep_host) {
+                            REQUIRE(dual_sc.high_water_mark() == 0u);
+                        }
+                        check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x51u});
+                        REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagMinimalTiled) == 0u);
+                    }
+                    if (cache_r == 16u) {
+                        for (uint32_t j = 1u; j < 16u; ++j) {
+                            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, ep3 + j,
+                                                         oracle.data());
+                            poison_wire(got, oracle.data(), wl, uint8_t{0x52u});
+                            REQUIRE(enc.emit_repair(ep3 + j - T, got.data(), zero_scr) ==
+                                    Status::Ok);
+                            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x52u});
+                        }
+                    }
+
+                    // Non-zero local_blk on warm epoch 3 via emit_repair_planes + low-u stage collapse (u=7)!
+                    for (uint32_t c_pl : {ep3 + 7u, ep3 + 25u * 64u}) {
+                        ScopedEncDiag diag;
+                        eval_poly_direct_planes_oracle(poly, T, log_t, S, c_pl, o0, o1, o2, o3,
+                                                       oracle.data());
+                        poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                        REQUIRE(enc.emit_repair_planes(c_pl - T, qv, dual_sc, pf4) == Status::Ok);
+                        REQUIRE(dual_sc.used() == 0u);
+                        if (zero_hwm_ep_host) {
+                            REQUIRE(dual_sc.high_water_mark() == 0u);
+                        }
+                        check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                        REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagMinimalTiled) == 0u);
+                    }
+
+                    // P2-1: Non-native ISA (`Ssse3`) legacy `fft_subcoset_gf16` collapsed `eff_log`
+                    // fallback on warm `epoch_dual_` down to `u = 1` (`leg_log = 1`) and `u = 7` (`leg_log = 3`).
+                    if (cache_r == 0u && isa_supported(IsaLevel::Ssse3)) {
+                        ScopedIsaOverride ssse3_guard(IsaLevel::Ssse3);
+                        for (uint32_t u_lo : {uint32_t{1u}, uint32_t{7u}}) {
+                            const uint32_t c_lo = ep3 + u_lo;
+                            eval_poly_direct_planes_oracle(poly, T, log_t, S, c_lo, o0, o1, o2, o3,
+                                                           oracle.data());
+                            poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                            REQUIRE(enc.emit_repair_planes(c_lo - T, qv, dual_sc) == Status::Ok);
+                            REQUIRE(dual_sc.used() == 0u);
+                            check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                        }
+                    }
+                }
+                aligned_free_bytes(dual_backing);
+            }
+
+            // (4a-hi) P1-2 `avx512gfni_1t_hi_legacy` crossover witness on warm `epoch_dual_`
+            //         (K=4096, S=517, cache_r=0, 1T): high offset (`u=4000`, `eff_rows=4096`) routes
+            //         to legacy `fft_subcoset_gf16` on Avx512Gfni while low offset (`u=7`) stays 0-HWM!
+            {
+                const uint32_t K = 4096u, T = 4096u, log_t = 12u;
+                const size_t S = 517u;
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22B4A4096ull);
+                FountainConfig cfg{};
+                cfg.single_emit_cache_rows = 0u;
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, cfg, FountainCachePolicy::NoDfs));
+                const size_t sc_cap = 64u + FountainEncoder::required_emit_scratch_bytes(
+                                                K, S, 1u, FountainCachePolicy::NoDfs);
+                Workspace sc_prime(sc_cap), sc_hi(sc_cap), sc_lo(sc_cap);
+                REQUIRE(sc_hi.alloc_bytes(64u, 64u) != nullptr);
+                REQUIRE(sc_lo.alloc_bytes(64u, 64u) != nullptr);
+                const size_t emark_hi = sc_hi.used();
+                const size_t emark_lo = sc_lo.used();
+
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                const uint32_t ep5 = 5u << 16u;
+                for (uint32_t h = 0u; h < 16u; ++h) {
+                    const uint32_t c = ep5 + h * 64u;
+                    const uint8_t can = static_cast<uint8_t>(0x70u + h);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, oracle.data());
+                    poison_wire(got, oracle.data(), wl, can);
+                    REQUIRE(enc.emit_repair(c - T, got.data(), sc_prime) == Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, can);
+                }
+                const uint32_t c_hi = ep5 + 4000u;
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_hi, oracle.data());
+                poison_wire(got, oracle.data(), wl, uint8_t{0x81u});
+                REQUIRE(enc.emit_repair(c_hi - T, got.data(), sc_hi) == Status::Ok);
+                REQUIRE(sc_hi.used() == emark_hi);
+                if (active_isa() == IsaLevel::Avx512Gfni) {
+                    REQUIRE(sc_hi.high_water_mark() > emark_hi);
+                }
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x81u});
+
+                const uint32_t c_lo = ep5 + 7u;
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_lo, oracle.data());
+                poison_wire(got, oracle.data(), wl, uint8_t{0x82u});
+                REQUIRE(enc.emit_repair(c_lo - T, got.data(), sc_lo) == Status::Ok);
+                REQUIRE(sc_lo.used() == emark_lo);
+                if (zero_hwm_ep_host) {
+                    REQUIRE(sc_lo.high_water_mark() == emark_lo);
+                }
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x82u});
+            }
+
+            // (4b) > 1 MiB nonzero-shift L2-blocked `eval_subcoset_p5_epoch_dual` (K=2048, S=1409)
+            {
+                const uint32_t K = 2048u, T = 2048u, log_t = 11u;
+                const size_t S = 1409u;
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22B4B2048ull);
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::NoDfs));
+                const size_t sc_cap = 64u + FountainEncoder::required_emit_scratch_bytes(
+                                                K, S, 1u, FountainCachePolicy::NoDfs);
+                Workspace sc(sc_cap), sc_probe(sc_cap);
+                REQUIRE(sc_probe.alloc_bytes(64u, 64u) != nullptr);
+                const size_t emark_probe = sc_probe.used();
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                const uint32_t ep4 = 4u << 16u;
+                for (uint32_t h = 0u; h < 16u; ++h) {
+                    const uint32_t c = ep4 + h * 64u;
+                    const uint8_t can = static_cast<uint8_t>(0x60u + h);
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c, oracle.data());
+                    poison_wire(got, oracle.data(), wl, can);
+                    REQUIRE(enc.emit_repair(c - T, got.data(), sc) == Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, can);
+                }
+                // Nonzero shift (local_blk = 3, local_sub_off = 16) on 1T -> active_b = 1.5 MiB > 1 MiB!
+                const uint32_t c_blk = ep4 + 3u * T + 16u;
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_blk, oracle.data());
+                poison_wire(got, oracle.data(), wl, uint8_t{0x61u});
+                REQUIRE(enc.emit_repair(c_blk - T, got.data(), sc_probe) == Status::Ok);
+                REQUIRE(sc_probe.used() == emark_probe);
+                if (zero_hwm_ep_host) {
+                    REQUIRE(sc_probe.high_water_mark() == emark_probe);
+                }
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x61u});
+                for (uint32_t j = 1u; j < 16u; ++j) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_blk + j, oracle.data());
+                    poison_wire(got, oracle.data(), wl, uint8_t{0x62u});
+                    REQUIRE(enc.emit_repair(c_blk + j - T, got.data(), zero_scr) == Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x62u});
+                }
+            }
+
+            // (4c) Wide Tier-8 shortened L2-blocked P5 (`eval_subcoset_p5_l2_blocked_group` GF8 arm):
+            //      K=80 (T=128, q=4==sub_log_n -> 1d+P5 short_active!), S=65537 -> L=16385,
+            //      active_b = 80 * 16448 = 1.31 MiB > 1 MiB, Tier 8 odd-S canary!
+            {
+                const uint32_t K = 80u, T = 128u, log_t = 7u;
+                const size_t S = 65537u;
+                const size_t L = quarter_plane_bytes(S);
+                const size_t wl_t1 = FountainEncoder::packet_wire_bytes(S, K, K + 0u);
+                REQUIRE(wl_t1 == S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22B4C080ull);
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, FountainCachePolicy::NoDfs));
+                Workspace sc(64u + FountainEncoder::required_emit_scratch_bytes(
+                                       K, S, 1u, FountainCachePolicy::NoDfs));
+                REQUIRE(sc.alloc_bytes(64u, 64u) != nullptr);
+                const size_t emark = sc.used();
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                std::vector<uint8_t> got(wl_t1 + 8u), oracle(wl_t1);
+                std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, T, o0, o1, o2, o3, oracle.data());
+                poison_wire(got, oracle.data(), wl_t1, uint8_t{0x77u});
+                size_t wb = size_t{0xDEADBEEFull};
+                REQUIRE(enc.emit_repair(0u, got.data(), sc, &wb) == Status::Ok);
+                REQUIRE(wb == S);
+                REQUIRE(sc.used() == emark);
+                if (active_isa() == IsaLevel::Avx512Gfni || active_isa() == IsaLevel::Avx512) {
+                    REQUIRE(sc.high_water_mark() == emark);
+                }
+                check_wire_and_canary(got, oracle.data(), S, uint8_t{0x77u});
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + 15u, oracle.data());
+                poison_wire(got, oracle.data(), wl_t1, uint8_t{0x78u});
+                REQUIRE(enc.emit_repair(15u, got.data(), zero_scr) == Status::Ok);
+                check_wire_and_canary(got, oracle.data(), S, uint8_t{0x78u});
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 22c. Cand 2: Full compile-time overload resolution, error precedence &
+    //      P1-1 overlap rejection, Step-3 DFS ParallelForFn forwarding,
+    //      Row-Split / Column-Split with exact worker counts & P1-2/P1-3 caps
+    //      across all 6 parallel paths, empty-range safety, and 8T TSan stress!
+    // ------------------------------------------------------------------------
+    {
+        // (1) Compile-time overload checks, independent per-call poisoning, error precedence &
+        //     P1-1 pairwise-disjoint `out_planes.plane[0..3]` rejection!
+        {
+            const uint32_t K = 64u, T = 64u, log_t = 6u;
+            const size_t S = 37u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl_t1 = FountainEncoder::packet_wire_bytes(S, K, K + 0u);
+            REQUIRE(wl_t1 == S);
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x22C10064ull);
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S));
+            Workspace sc(64u + FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+            REQUIRE(sc.alloc_bytes(64u, 64u) != nullptr);
+            const size_t sc_mark = sc.used();
+
+            FountainEncoder enc;
+            std::vector<uint8_t> buf(wl_max + 8u, uint8_t{0xA5u}), oracle(wl_max);
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L, uint8_t{0xA5u}), p1(L, uint8_t{0xA5u}),
+                p2(L, uint8_t{0xA5u}), p3(L, uint8_t{0xA5u});
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+            size_t wb = size_t{0xDEADBEEFull};
+
+            auto check_sentinels = [&]() noexcept {
+                REQUIRE(wb == size_t{0xDEADBEEFull});
+                REQUIRE(sc.used() == sc_mark);
+                for (uint8_t b : buf) REQUIRE(b == uint8_t{0xA5u});
+                for (uint8_t b : p0) REQUIRE(b == uint8_t{0xA5u});
+                for (uint8_t b : p1) REQUIRE(b == uint8_t{0xA5u});
+                for (uint8_t b : p2) REQUIRE(b == uint8_t{0xA5u});
+                for (uint8_t b : p3) REQUIRE(b == uint8_t{0xA5u});
+            };
+
+            // (a) Uninitialized across ALL 6 new ParallelForFn overloads -> InvalidArgument
+            REQUIRE(enc.emit_repair(0u, buf.data(), sc, &wb, pf4) == Status::InvalidArgument);
+            REQUIRE(std::as_const(enc).emit_repair(0u, buf.data(), sc, &wb, pf4) ==
+                    Status::InvalidArgument);
+            REQUIRE(enc.emit_repair(0u, ByteSpan{buf.data(), wl_max}, sc, &wb, pf4) ==
+                    Status::InvalidArgument);
+            REQUIRE(std::as_const(enc).emit_repair(0u, ByteSpan{buf.data(), wl_max}, sc, &wb,
+                                                   pf4) == Status::InvalidArgument);
+            REQUIRE(enc.emit_repair_planes(0u, qv, sc, pf4) == Status::InvalidArgument);
+            REQUIRE(std::as_const(enc).emit_repair_planes(0u, qv, sc, pf4) ==
+                    Status::InvalidArgument);
+            check_sentinels();
+
+            // (b) Reset but unfinalized across ALL 6 new overloads -> InvalidArgument
+            REQUIRE(enc.reset(K, S, ws) == Status::Ok);
+            REQUIRE(enc.emit_repair(0u, buf.data(), sc, &wb, pf4) == Status::InvalidArgument);
+            REQUIRE(std::as_const(enc).emit_repair(0u, buf.data(), sc, &wb, pf4) ==
+                    Status::InvalidArgument);
+            REQUIRE(enc.emit_repair(0u, ByteSpan{buf.data(), wl_max}, sc, &wb, pf4) ==
+                    Status::InvalidArgument);
+            REQUIRE(std::as_const(enc).emit_repair(0u, ByteSpan{buf.data(), wl_max}, sc, &wb,
+                                                   pf4) == Status::InvalidArgument);
+            REQUIRE(enc.emit_repair_planes(0u, qv, sc, pf4) == Status::InvalidArgument);
+            REQUIRE(std::as_const(enc).emit_repair_planes(0u, qv, sc, pf4) ==
+                    Status::InvalidArgument);
+            check_sentinels();
+
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const uint32_t oob_r = FountainEncoder::max_repair_count(K);
+
+            // (c) Error precedence & sentinels across ALL 6 new overloads!
+            REQUIRE(enc.emit_repair(0u, static_cast<uint8_t*>(nullptr), sc, &wb, pf4) ==
+                    Status::InvalidArgument);
+            REQUIRE(std::as_const(enc).emit_repair(0u, static_cast<uint8_t*>(nullptr), sc, &wb,
+                                                   pf4) == Status::InvalidArgument);
+            // ByteSpan{} + OOR -> InvalidArgument (null precedes OOR)
+            REQUIRE(enc.emit_repair(oob_r, ByteSpan{}, sc, &wb, pf4) == Status::InvalidArgument);
+            REQUIRE(std::as_const(enc).emit_repair(oob_r, ByteSpan{}, sc, &wb, pf4) ==
+                    Status::InvalidArgument);
+            // Undersized non-null ByteSpan + OOR -> CapacityExceeded (OOR precedes size)
+            REQUIRE(enc.emit_repair(oob_r, ByteSpan{buf.data(), wl_t1 - 1u}, sc, &wb, pf4) ==
+                    Status::CapacityExceeded);
+            REQUIRE(std::as_const(enc).emit_repair(oob_r, ByteSpan{buf.data(), wl_t1 - 1u}, sc,
+                                                   &wb, pf4) == Status::CapacityExceeded);
+            // Valid buffers + OOR across all 6 -> CapacityExceeded
+            REQUIRE(enc.emit_repair(oob_r, buf.data(), sc, &wb, pf4) == Status::CapacityExceeded);
+            REQUIRE(std::as_const(enc).emit_repair(oob_r, buf.data(), sc, &wb, pf4) ==
+                    Status::CapacityExceeded);
+            REQUIRE(enc.emit_repair(oob_r, ByteSpan{buf.data(), wl_max}, sc, &wb, pf4) ==
+                    Status::CapacityExceeded);
+            REQUIRE(std::as_const(enc).emit_repair(oob_r, ByteSpan{buf.data(), wl_max}, sc, &wb,
+                                                   pf4) == Status::CapacityExceeded);
+            REQUIRE(enc.emit_repair_planes(oob_r, qv, sc, pf4) == Status::CapacityExceeded);
+            REQUIRE(std::as_const(enc).emit_repair_planes(oob_r, qv, sc, pf4) ==
+                    Status::CapacityExceeded);
+            // Undersized valid index -> InvalidSize
+            REQUIRE(enc.emit_repair(0u, ByteSpan{buf.data(), wl_t1 - 1u}, sc, &wb, pf4) ==
+                    Status::InvalidSize);
+            REQUIRE(std::as_const(enc).emit_repair(0u, ByteSpan{buf.data(), wl_t1 - 1u}, sc, &wb,
+                                                   pf4) == Status::InvalidSize);
+            QuarterPlaneView bad_sz_qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L - 1u, L - 1u};
+            REQUIRE(enc.emit_repair_planes(0u, bad_sz_qv, sc, pf4) == Status::InvalidSize);
+            REQUIRE(std::as_const(enc).emit_repair_planes(0u, bad_sz_qv, sc, pf4) ==
+                    Status::InvalidSize);
+            // Null plane[q] -> InvalidArgument
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                QuarterPlaneView null_qv = qv;
+                null_qv.plane[q] = nullptr;
+                REQUIRE(enc.emit_repair_planes(0u, null_qv, sc, pf4) == Status::InvalidArgument);
+                REQUIRE(std::as_const(enc).emit_repair_planes(0u, null_qv, sc, pf4) ==
+                        Status::InvalidArgument);
+            }
+            // P1-1: Exact overlapping out_planes (p[1] == p[0]) -> InvalidArgument
+            {
+                QuarterPlaneView dup_qv{{p0.data(), p0.data(), p2.data(), p3.data()}, L, L};
+                REQUIRE(enc.emit_repair_planes(0u, dup_qv, sc, pf4) == Status::InvalidArgument);
+                REQUIRE(std::as_const(enc).emit_repair_planes(0u, dup_qv, sc, pf4) ==
+                        Status::InvalidArgument);
+            }
+            // Insufficient scratch across ALL 6 new overloads -> WorkspaceTooSmall
+            REQUIRE(enc.emit_repair(0u, buf.data(), zero_scr, &wb, pf4) ==
+                    Status::WorkspaceTooSmall);
+            REQUIRE(std::as_const(enc).emit_repair(0u, buf.data(), zero_scr, &wb, pf4) ==
+                    Status::WorkspaceTooSmall);
+            REQUIRE(enc.emit_repair(0u, ByteSpan{buf.data(), wl_max}, zero_scr, &wb, pf4) ==
+                    Status::WorkspaceTooSmall);
+            REQUIRE(std::as_const(enc).emit_repair(0u, ByteSpan{buf.data(), wl_max}, zero_scr, &wb,
+                                                   pf4) == Status::WorkspaceTooSmall);
+            REQUIRE(enc.emit_repair_planes(0u, qv, zero_scr, pf4) == Status::WorkspaceTooSmall);
+            REQUIRE(std::as_const(enc).emit_repair_planes(0u, qv, zero_scr, pf4) ==
+                    Status::WorkspaceTooSmall);
+            REQUIRE(enc.emitted_repairs() == 0u);
+            check_sentinels();
+
+            // (d) Compile-time ambiguity-freedom (nullptr, literal 0, &wb, with & without pf4)
+            //     AND independent per-byte complement poisoning BEFORE EACH successful call!
+            eval_poly_direct_planes_oracle(enc.polynomial_planes(), T, log_t, S, T, o0, o1, o2, o3,
+                                           oracle.data());
+
+            // Pointer overloads (mutable & const, 3-arg, nullptr, literal 0, &wb, nullptr+pf4, 0+pf4, &wb+pf4)
+            auto check_wire_call = [&](Status st, bool expect_wb, uint8_t canary) noexcept {
+                REQUIRE(st == Status::Ok);
+                if (expect_wb) {
+                    REQUIRE(wb == wl_t1);
+                } else {
+                    REQUIRE(wb == size_t{0xDEADBEEFull});
+                }
+                check_wire_and_canary(buf, oracle.data(), wl_t1, canary);
+            };
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x81u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, buf.data(), sc), false, uint8_t{0x81u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x82u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, buf.data(), sc, nullptr), false, uint8_t{0x82u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x83u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, buf.data(), sc, 0), false, uint8_t{0x83u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x84u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, buf.data(), sc, &wb), true, uint8_t{0x84u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x85u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, buf.data(), sc, nullptr, pf4), false, uint8_t{0x85u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x86u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, buf.data(), sc, 0, pf4), false, uint8_t{0x86u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x87u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, buf.data(), sc, &wb, pf4), true, uint8_t{0x87u});
+
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x91u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, buf.data(), sc), false, uint8_t{0x91u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x92u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, buf.data(), sc, nullptr), false,
+                            uint8_t{0x92u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x93u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, buf.data(), sc, 0), false,
+                            uint8_t{0x93u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x94u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, buf.data(), sc, &wb), true,
+                            uint8_t{0x94u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x95u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, buf.data(), sc, nullptr, pf4), false,
+                            uint8_t{0x95u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x96u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, buf.data(), sc, 0, pf4), false,
+                            uint8_t{0x96u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0x97u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, buf.data(), sc, &wb, pf4), true,
+                            uint8_t{0x97u});
+
+            // ByteSpan overloads (mutable & const, 3-arg, nullptr, literal 0, &wb, nullptr+pf4, 0+pf4, &wb+pf4)
+            const ByteSpan sp{buf.data(), wl_t1};
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xA1u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, sp, sc), false, uint8_t{0xA1u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xA2u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, sp, sc, nullptr), false, uint8_t{0xA2u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xA3u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, sp, sc, 0), false, uint8_t{0xA3u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xA4u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, sp, sc, &wb), true, uint8_t{0xA4u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xA5u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, sp, sc, nullptr, pf4), false, uint8_t{0xA5u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xA6u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, sp, sc, 0, pf4), false, uint8_t{0xA6u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xA7u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(enc.emit_repair(0u, sp, sc, &wb, pf4), true, uint8_t{0xA7u});
+
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xB1u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, sp, sc), false, uint8_t{0xB1u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xB2u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, sp, sc, nullptr), false,
+                            uint8_t{0xB2u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xB3u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, sp, sc, 0), false, uint8_t{0xB3u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xB4u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, sp, sc, &wb), true, uint8_t{0xB4u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xB5u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, sp, sc, nullptr, pf4), false,
+                            uint8_t{0xB5u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xB6u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, sp, sc, 0, pf4), false,
+                            uint8_t{0xB6u});
+            poison_wire(buf, oracle.data(), wl_t1, uint8_t{0xB7u});
+            wb = size_t{0xDEADBEEFull};
+            check_wire_call(std::as_const(enc).emit_repair(0u, sp, sc, &wb, pf4), true,
+                            uint8_t{0xB7u});
+
+            // Plane overloads (mutable & const, 3-arg & 4-arg, verifying ALL 4*L bytes directly!)
+            poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            REQUIRE(enc.emit_repair_planes(0u, qv, sc) == Status::Ok);
+            check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            REQUIRE(enc.emit_repair_planes(0u, qv, sc, pf4) == Status::Ok);
+            check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            REQUIRE(std::as_const(enc).emit_repair_planes(0u, qv, sc) == Status::Ok);
+            check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            REQUIRE(std::as_const(enc).emit_repair_planes(0u, qv, sc, pf4) == Status::Ok);
+            check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+        }
+
+        // (1b) P1-1 Shifted partial overlap rejection under column-split Cand 2 (K=512, S=4096, 4T,
+        //      plane[1] == plane[0] + 256) AND K=1 exact + shifted overlap rejection -> InvalidArgument,
+        //      0 pool dispatches, buffers untouched!
+        {
+            const uint32_t K = 512u;
+            const size_t S = 4096u;
+            const size_t L = quarter_plane_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x22C1B512ull);
+            FountainConfig cfg{};
+            cfg.parallel_min_work_bytes = 1u;
+            Workspace ws(FountainEncoder::required_workspace_bytes(
+                K, S, cfg, FountainCachePolicy::Minimal));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::Minimal));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+
+            std::vector<uint8_t> shared(size_t{4u} * L, uint8_t{0x6Bu});
+            QuarterPlaneView ov{{shared.data(), shared.data() + 256u, shared.data() + size_t{2u} * L,
+                                 shared.data() + size_t{3u} * L},
+                                L, L};
+            ObservingParallelFor obs{&pool4, 4u};
+            REQUIRE(enc.emit_repair_planes(0u, ov, sc, obs.fn()) == Status::InvalidArgument);
+            REQUIRE(std::as_const(enc).emit_repair_planes(0u, ov, sc, obs.fn()) ==
+                    Status::InvalidArgument);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+            REQUIRE(enc.emitted_repairs() == 0u);
+            for (uint8_t b : shared) REQUIRE(b == uint8_t{0x6Bu});
+
+            // K == 1 (log_t == 0) also rejects BOTH exact and shifted overlapping out_planes!
+            BlockFixture fx1;
+            fx1.init(1u, 13u, 0x22C1B001ull);
+            Workspace ws1(FountainEncoder::required_workspace_bytes(1u, 13u));
+            FountainEncoder enc1;
+            REQUIRE(enc1.reset(1u, 13u, ws1) == Status::Ok);
+            REQUIRE(enc1.encode_block(fx1.src_ptrs.data()) == Status::Ok);
+            const size_t L1 = quarter_plane_bytes(13u);
+            std::vector<uint8_t> b1(size_t{4u} * L1, uint8_t{0x5Cu});
+            QuarterPlaneView ov1_exact{{b1.data(), b1.data() + L1, b1.data(), b1.data() + 3u * L1},
+                                       L1, L1};
+            QuarterPlaneView ov1_shift{
+                {b1.data(), b1.data() + L1, b1.data() + 1u, b1.data() + 3u * L1}, L1, L1};
+            REQUIRE(enc1.emit_repair_planes(0u, ov1_exact, zero_scr) == Status::InvalidArgument);
+            REQUIRE(std::as_const(enc1).emit_repair_planes(0u, ov1_exact, zero_scr) ==
+                    Status::InvalidArgument);
+            REQUIRE(enc1.emit_repair_planes(0u, ov1_shift, zero_scr) == Status::InvalidArgument);
+            REQUIRE(std::as_const(enc1).emit_repair_planes(0u, ov1_shift, zero_scr) ==
+                    Status::InvalidArgument);
+            for (uint8_t b : b1) REQUIRE(b == uint8_t{0x5Cu});
+        }
+
+        // (1c) Step-3 sequential DFS promotion `ParallelForFn` forwarding on Full (`K=1024, S=1409`):
+        //      Prime 16-row cache with repair 0 -> emit repair 16 with `zero_scr` + fresh observer
+        //      proves `ParallelForFn` forwarded for BOTH `emit_repair` (wire) & `emit_repair_planes`,
+        //      followed by resident hit at repair 17 with `zero_scr` & 0 pool dispatches!
+        {
+            const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+            const size_t S = 1409u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x22C1C1024ull);
+
+            FountainConfig cfg{};
+            cfg.parallel_min_work_bytes = 1u;
+            cfg.parallel_min_slab_bytes = 64u;
+            std::vector<uint8_t> got(wl + 8u), oracle(wl);
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            for (int mode = 0; mode < 2; ++mode) {
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, cfg, FountainCachePolicy::Full));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::Full));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+                // Prime 16-row cache_plane_ with repair 0.
+                REQUIRE(enc.emit_repair(0u, got.data(), sc) == Status::Ok);
+
+                // Step-3 sequential promotion at repair 16 with zero_scr + fresh observer!
+                ObservingParallelFor obs{&pool4, 4u};
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, T + 16u, o0, o1, o2, o3,
+                                               oracle.data());
+                if (mode == 0) {
+                    poison_wire(got, oracle.data(), wl, uint8_t{0x33u});
+                    size_t wb = size_t{0xDEADBEEFull};
+                    REQUIRE(enc.emit_repair(16u, got.data(), zero_scr, &wb, obs.fn()) ==
+                            Status::Ok);
+                    REQUIRE(wb == wl);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x33u});
+                } else {
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(enc.emit_repair_planes(16u, qv, zero_scr, obs.fn()) == Status::Ok);
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                }
+                REQUIRE(obs.calls.load(std::memory_order_relaxed) > 0u);
+
+                // Subsequent resident hit at repair 17 with zero_scr -> 0 pool dispatches!
+                ObservingParallelFor obs_hit{&pool4, 4u};
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, T + 17u, o0, o1, o2, o3,
+                                               oracle.data());
+                if (mode == 0) {
+                    poison_wire(got, oracle.data(), wl, uint8_t{0x34u});
+                    REQUIRE(enc.emit_repair(17u, got.data(), zero_scr, nullptr, obs_hit.fn()) ==
+                            Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x34u});
+                } else {
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(enc.emit_repair_planes(17u, qv, zero_scr, obs_hit.fn()) == Status::Ok);
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                }
+                REQUIRE(obs_hit.calls.load(std::memory_order_relaxed) == 0u);
+            }
+        }
+
+        // (2) Row-Split (L <= 384) & Column-Split (L > 384) across dyadic + shortened 2A/2B
+        //     (inline tail & parallel tail!), Tier 1/2/3, uneven_multi_index, exact worker counts,
+        //     P1-2 thread-cap proofs, P1-3 min_slab proofs (all 6 parallel paths!), & empty-range PF!
+        struct Cand2Case {
+            uint32_t K;
+            size_t S;
+            uint32_t coord;
+            uint32_t threads;
+            bool uneven;
+            size_t expect_exact_workers;  // 0 = only require >= 2 && <= threads
+        };
+        const Cand2Case cand2_cases[] = {
+            // Row-Split dyadic (Tier 8, Tier 16, Tier 32 high-epoch, small S=64 & MTU odd S=1409)
+            {128u, 13u, 131u, 4u, false, 4u},            // Tier 8 odd-S row-split + tail canary!
+            {128u, 64u, 300u, 4u, true, 4u},             // Tier 16 row-split uneven
+            {1024u, 64u, 0x00123457u, 8u, false, 8u},    // Tier 32 high-epoch row-split 8T
+            {1024u, 1409u, 0x00123457u, 8u, true, 8u},   // Tier 32 MTU odd-S row-split 8T uneven
+            {1024u, 1409u, 2049u, 3u, false, 3u},        // 3T real ThreadPool(3) + P1-2 cap == 3!
+            // Row-Split shortened Subcase 2B (q < m): BOTH parallel tail (5) & inline tail (4/8)!
+            {17u, 64u, 37u, 8u, false, 5u},              // p_h=4 < 8T -> exact 5 parallel chunks!
+            {65u, 13u, 135u, 4u, false, 4u},             // Tier 8 shortened odd-S row-split!
+            {1025u, 1409u, 2051u, 4u, false, 4u},        // q=0, p_h=4 >= 4T -> exact 4 + inline tail!
+            {1025u, 1409u, 0x00071235u, 8u, true, 8u},   // q=0, p_h=8 >= 8T -> exact 8 + inline tail!
+            {16385u, 1409u, 0x00090011u, 8u, false, 8u}, // K=16385, q=0, 8 chunks + inline tail!
+            // Row-Split shortened Subcase 2A (q >= m): overlap weight reuse (k_q=2 & k_q=4)!
+            {24u, 64u, 37u, 8u, false, 6u},              // 4 main + 2 overlap -> exact 6 workers!
+            {1536u, 1409u, 2053u, 4u, false, 4u},        // 6 logical chunks capped to exact 4 workers!
+            {1536u, 1409u, 0x00110023u, 8u, true, 8u},   // 12 logical chunks capped to exact 8 workers!
+            {1536u, 1409u, 0x00110029u, 12u, false, 12u},// 12 logical chunks with 12T -> exact 12!
+            // Column-Split (L > 384): Tier 8 odd-S canary, Tier 2, Tier 3, shortened 1d!
+            {128u, 4097u, 140u, 4u, false, 4u},          // Tier 8 odd-S col-split (L=1025, canary!)
+            {512u, 65536u, 1025u, 8u, false, 8u},        // Tier 2 64KiB col-split 8T
+            {512u, 65536u, 0x00050009u, 8u, true, 8u},   // Tier 3 64KiB col-split 8T uneven
+            {1025u, 4097u, 0x00040013u, 8u, false, 8u},  // Shortened 1d Tier 3 col-split 8T
+        };
+
+        for (const Cand2Case& tc : cand2_cases) {
+            const uint32_t K = tc.K;
+            const size_t S = tc.S;
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const uint32_t log_t = floor_log2(T);
+            const size_t L = quarter_plane_bytes(S);
+            const uint32_t ridx = tc.coord - T;
+            const size_t wl = FountainEncoder::packet_wire_bytes(S, K, K + ridx);
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x22C20000ull ^ (uint64_t(K) << 12u) ^ S ^ tc.coord);
+
+            FountainConfig cfg{};
+            cfg.parallel_min_work_bytes = 1u;  // Force parallel dispatch even on tiny K/S!
+            cfg.parallel_min_slab_bytes = 64u;
+            cfg.max_parallel_threads = tc.threads;
+
+            Workspace ws_min(FountainEncoder::required_workspace_bytes(
+                K, S, cfg, FountainCachePolicy::Minimal));
+            Workspace ws_full(FountainEncoder::required_workspace_bytes(
+                K, S, cfg, FountainCachePolicy::Full));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::Full));
+
+            FountainEncoder enc_min, enc_full;
+            REQUIRE(enc_min.reset(K, S, ws_min, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc_full.reset(K, S, ws_full, cfg, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc_min.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            REQUIRE(enc_full.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc_min.polynomial_planes();
+
+            std::vector<uint8_t> oracle(wl_max), got(wl_max + 8u, uint8_t{0xB7u});
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+            eval_poly_direct_planes_oracle(poly, T, log_t, S, tc.coord, o0, o1, o2, o3,
+                                           oracle.data());
+
+            ThreadPool& pool = (tc.threads <= 3u)
+                                   ? pool3
+                                   : ((tc.threads <= 4u) ? pool4
+                                                         : ((tc.threads <= 8u) ? pool8 : pool16));
+            ObservingParallelFor obs{&pool, static_cast<uint32_t>(pool.num_threads()), tc.uneven};
+            const ParallelForFn pf_obs = obs.fn();
+
+            // const emit_repair (wire) -> MUST dispatch parallel workers & match exact count/oracle!
+            poison_wire(got, oracle.data(), wl, uint8_t{0xB7u});
+            size_t wb = size_t{0xDEADBEEFull};
+            REQUIRE(std::as_const(enc_min).emit_repair(ridx, got.data(), sc, &wb, pf_obs) ==
+                    Status::Ok);
+            REQUIRE(wb == wl);
+            if (active_isa() != IsaLevel::Ssse3 && active_isa() != IsaLevel::Avx128 &&
+                active_isa() != IsaLevel::Neon) {
+                REQUIRE(obs.calls.load(std::memory_order_relaxed) > 0u);
+                const size_t mc = obs.max_count.load(std::memory_order_relaxed);
+                REQUIRE(mc >= size_t{2u});
+                REQUIRE(mc <= static_cast<size_t>(tc.threads));
+                if (tc.expect_exact_workers != 0u) {
+                    REQUIRE(mc == tc.expect_exact_workers);
+                }
+            }
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xB7u});
+
+            // const emit_repair_planes -> MUST match ALL 4*L oracle plane bytes directly!
+            poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            REQUIRE(std::as_const(enc_min).emit_repair_planes(ridx, qv, sc, pf_obs) == Status::Ok);
+            check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+
+            // Mutable Full (Cand P5 with ParallelForFn) -> MUST match scalar oracle!
+            poison_wire(got, oracle.data(), wl, uint8_t{0x6Du});
+            wb = size_t{0xDEADBEEFull};
+            REQUIRE(enc_full.emit_repair(ridx, got.data(), sc, &wb, pf_obs) == Status::Ok);
+            REQUIRE(wb == wl);
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x6Du});
+        }
+
+        // (2b) P1-2 Explicit `max_parallel_threads` & AUTO 1-CCD cap proofs on larger pools!
+        {
+            // (i) K=1024, S=1409, cap=3 on pool8 -> max_count == 3 (NOT 4!)
+            // (ii) K=1536, S=1409, cap=4 on pool8 -> max_count == 4 (NOT 6!)
+            // (iii) K=6144, S=1408, cap=0 (AUTO 8.65 MiB < 16 MiB -> 1-CCD 8T) on pool16 -> max_count == 8 (NOT 12!)
+            struct CapCase {
+                uint32_t K;
+                size_t S;
+                uint32_t cap;
+                uint32_t pool_t;
+                size_t expect_max;
+            };
+            const CapCase cap_cases[] = {
+                {1024u, 1409u, 3u, 8u, 3u},
+                {1536u, 1409u, 4u, 8u, 4u},
+                {6144u, 1408u, 0u, 16u, 8u},
+            };
+            for (const CapCase& cc : cap_cases) {
+                const uint32_t T = FountainEncoder::domain_size(cc.K);
+                const uint32_t log_t = floor_log2(T);
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(cc.S);
+                BlockFixture fx;
+                fx.init(cc.K, cc.S, 0x22C2B000ull ^ cc.K);
+                FountainConfig cfg{};
+                cfg.parallel_min_work_bytes = 1u;
+                cfg.parallel_min_slab_bytes = 64u;
+                cfg.max_parallel_threads = cc.cap;
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    cc.K, cc.S, cfg, FountainCachePolicy::Minimal));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    cc.K, cc.S, 1u, FountainCachePolicy::Minimal));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(cc.K, cc.S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+
+                std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                eval_poly_direct_gf32_oracle(enc.polynomial_planes(), cc.K, T, log_t, cc.S, T + 5u,
+                                             oracle.data());
+                poison_wire(got, oracle.data(), wl, uint8_t{0xC1u});
+                ThreadPool& pool = (cc.pool_t <= 8u) ? pool8 : pool16;
+                ObservingParallelFor obs{&pool, cc.pool_t};
+                REQUIRE(std::as_const(enc).emit_repair(5u, got.data(), sc, nullptr, obs.fn()) ==
+                        Status::Ok);
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xC1u});
+                if (active_isa() != IsaLevel::Ssse3 && active_isa() != IsaLevel::Avx128 &&
+                    active_isa() != IsaLevel::Neon) {
+                    REQUIRE(obs.calls.load(std::memory_order_relaxed) == 1u);
+                    REQUIRE(obs.max_count.load(std::memory_order_relaxed) == cc.expect_max);
+                }
+            }
+        }
+
+        // (2c) P1-3 `parallel_min_slab_bytes` enforcement across ALL 6 parallel paths
+        //      (both realistic `16384` AND extreme `SIZE_MAX - 63` wrap-safety proof)!
+        {
+            const size_t extreme_min_slab =
+                std::numeric_limits<size_t>::max() - (kCacheLineBytes - 1u);
+
+            // (i) Col-split wire, Col-split planes, & P5 planes (K=512, S=4096, 4T, min_slab in {16384, SIZE_MAX-63})
+            for (size_t ms : {size_t{16384u}, extreme_min_slab}) {
+                const uint32_t K = 512u, T = 512u, log_t = 9u;
+                const size_t S = 4096u, L = quarter_plane_bytes(S);
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22C2C001ull ^ ms);
+                FountainConfig cfg{};
+                cfg.parallel_min_work_bytes = 1u;
+                cfg.parallel_min_slab_bytes = ms;
+                Workspace ws_min(FountainEncoder::required_workspace_bytes(
+                    K, S, cfg, FountainCachePolicy::Minimal));
+                Workspace ws_full(FountainEncoder::required_workspace_bytes(
+                    K, S, cfg, FountainCachePolicy::Full));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::Full));
+                FountainEncoder enc_min, enc_full;
+                REQUIRE(enc_min.reset(K, S, ws_min, cfg, FountainCachePolicy::Minimal) ==
+                        Status::Ok);
+                REQUIRE(enc_full.reset(K, S, ws_full, cfg, FountainCachePolicy::Full) ==
+                        Status::Ok);
+                REQUIRE(enc_min.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                REQUIRE(enc_full.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+
+                std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+                std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+                eval_poly_direct_planes_oracle(enc_min.polynomial_planes(), T, log_t, S, T + 3u,
+                                               o0, o1, o2, o3, oracle.data());
+
+                // Path 1: col-split wire -> 0 pool dispatches!
+                ObservingParallelFor obs1{&pool4, 4u};
+                poison_wire(got, oracle.data(), wl, uint8_t{0xD1u});
+                REQUIRE(std::as_const(enc_min).emit_repair(3u, got.data(), sc, nullptr,
+                                                           obs1.fn()) == Status::Ok);
+                REQUIRE(obs1.calls.load(std::memory_order_relaxed) == 0u);
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD1u});
+
+                // Path 2: col-split planes -> 0 pool dispatches!
+                ObservingParallelFor obs2{&pool4, 4u};
+                poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                REQUIRE(std::as_const(enc_min).emit_repair_planes(3u, qv, sc, obs2.fn()) ==
+                        Status::Ok);
+                REQUIRE(obs2.calls.load(std::memory_order_relaxed) == 0u);
+                check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+
+                // Path 3: P5 planes (mutable Full cold miss) -> 0 pool dispatches!
+                ObservingParallelFor obs3{&pool4, 4u};
+                poison_wire(got, oracle.data(), wl, uint8_t{0xD2u});
+                REQUIRE(enc_full.emit_repair(3u, got.data(), sc, nullptr, obs3.fn()) == Status::Ok);
+                REQUIRE(obs3.calls.load(std::memory_order_relaxed) == 0u);
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD2u});
+            }
+
+            // (i-b) Path 3b: direct `eval_subcoset_p5_planes` `min_slab` suppression on
+            //       shortened `1d+P5` (`K=1040, S=1408, 4T, min_slab in {16384, SIZE_MAX-63}` -> 0 dispatches!)
+            for (size_t ms : {size_t{16384u}, extreme_min_slab}) {
+                const uint32_t K = 1040u, T = 2048u, log_t = 11u;
+                const size_t S = 1408u, wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22C2C1040ull ^ ms);
+                FountainConfig cfg{};
+                cfg.parallel_min_work_bytes = 1u;
+                cfg.parallel_min_slab_bytes = ms;
+                Workspace ws_full(FountainEncoder::required_workspace_bytes(
+                    K, S, cfg, FountainCachePolicy::Full));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::Full));
+                FountainEncoder enc_full;
+                REQUIRE(enc_full.reset(K, S, ws_full, cfg, FountainCachePolicy::Full) == Status::Ok);
+                REQUIRE(enc_full.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                eval_poly_direct_gf32_oracle(enc_full.polynomial_planes(), K, T, log_t, S, T + 3u,
+                                             oracle.data());
+                ObservingParallelFor obs3b{&pool4, 4u};
+                poison_wire(got, oracle.data(), wl, uint8_t{0xDAu});
+                REQUIRE(enc_full.emit_repair(3u, got.data(), sc, nullptr, obs3b.fn()) ==
+                        Status::Ok);
+                REQUIRE(obs3b.calls.load(std::memory_order_relaxed) == 0u);
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xDAu});
+            }
+
+            // (ii) Row-split (`K=1024, S=1408, 8T`, min_slab in {1 MiB, SIZE_MAX-63} -> 0 dispatches!)
+            //      + Subcase 2B tail gate (`K=17, S=64, 8T`, min_slab=256 -> tail folded inline -> exact 4 workers!)
+            for (size_t ms : {size_t{1024u} * size_t{1024u}, extreme_min_slab}) {
+                const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+                const size_t S = 1408u, wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22C2C002ull ^ ms);
+                FountainConfig cfg{};
+                cfg.parallel_min_work_bytes = 1u;
+                cfg.parallel_min_slab_bytes = ms;
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, cfg, FountainCachePolicy::Minimal));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::Minimal));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                eval_poly_direct_gf32_oracle(enc.polynomial_planes(), K, T, log_t, S, T + 5u,
+                                             oracle.data());
+                ObservingParallelFor obs{&pool8, 8u};
+                poison_wire(got, oracle.data(), wl, uint8_t{0xD3u});
+                REQUIRE(std::as_const(enc).emit_repair(5u, got.data(), sc, nullptr, obs.fn()) ==
+                        Status::Ok);
+                REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD3u});
+            }
+            {
+                // K=17, S=64, 8T, min_slab=256: 4 main chunks (4*64=256 >= 256) run in parallel,
+                // while tail (2*1*64=128 < 256) is folded inline -> exact 4 workers instead of 5!
+                const uint32_t K = 17u, T = 32u, log_t = 5u;
+                const size_t S = 64u, wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22C2C017ull);
+                FountainConfig cfg{};
+                cfg.parallel_min_work_bytes = 1u;
+                cfg.parallel_min_slab_bytes = 256u;
+                cfg.max_parallel_threads = 8u;
+                Workspace ws(FountainEncoder::required_workspace_bytes(
+                    K, S, cfg, FountainCachePolicy::Minimal));
+                Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                    K, S, 1u, FountainCachePolicy::Minimal));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                eval_poly_direct_gf32_oracle(enc.polynomial_planes(), K, T, log_t, S, 37u,
+                                             oracle.data());
+                ObservingParallelFor obs{&pool8, 8u};
+                poison_wire(got, oracle.data(), wl, uint8_t{0xD4u});
+                REQUIRE(std::as_const(enc).emit_repair(37u - T, got.data(), sc, nullptr,
+                                                       obs.fn()) == Status::Ok);
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD4u});
+                if (active_isa() != IsaLevel::Ssse3 && active_isa() != IsaLevel::Avx128 &&
+                    active_isa() != IsaLevel::Neon) {
+                    REQUIRE(obs.calls.load(std::memory_order_relaxed) == 1u);
+                    REQUIRE(obs.max_count.load(std::memory_order_relaxed) == 4u);
+                }
+            }
+            {
+                // P1-6: Dyadic row-split `min_slab` chunk-count decrement & suppression:
+                // K=128, S=512 (L=128 <= 384, row=512B), 8T:
+                // - min_slab=16384 -> 8 chunks (8192B) < 16384 -> decrements to 4 chunks (16384B)!
+                // - min_slab=65536 -> even 2 chunks (32768B) < 65536 -> 0 dispatches (serial)!
+                const uint32_t K = 128u, T = 128u, log_t = 7u;
+                const size_t S = 512u, wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22C2C128ull);
+                for (size_t ms : {size_t{16384u}, size_t{65536u}}) {
+                    FountainConfig cfg{};
+                    cfg.parallel_min_work_bytes = 1u;
+                    cfg.parallel_min_slab_bytes = ms;
+                    cfg.max_parallel_threads = 8u;
+                    Workspace ws(FountainEncoder::required_workspace_bytes(
+                        K, S, cfg, FountainCachePolicy::Minimal));
+                    Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                        K, S, 1u, FountainCachePolicy::Minimal));
+                    FountainEncoder enc;
+                    REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+                    REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                    std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                    eval_poly_direct_gf32_oracle(enc.polynomial_planes(), K, T, log_t, S, 300u,
+                                                 oracle.data());
+                    ObservingParallelFor obs{&pool8, 8u};
+                    poison_wire(got, oracle.data(), wl, uint8_t{0xD6u});
+                    REQUIRE(std::as_const(enc).emit_repair(300u - T, got.data(), sc, nullptr,
+                                                           obs.fn()) == Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD6u});
+                    if (ms == size_t{65536u}) {
+                        REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+                    } else if (active_isa() != IsaLevel::Ssse3 &&
+                               active_isa() != IsaLevel::Avx128 &&
+                               active_isa() != IsaLevel::Neon) {
+                        REQUIRE(obs.calls.load(std::memory_order_relaxed) == 1u);
+                        REQUIRE(obs.max_count.load(std::memory_order_relaxed) == 4u);
+                    }
+                }
+            }
+            // P1-1 Witness A (`Avx2`): row-split `min_slab` suppression falls through to legacy
+            // `eval_single_point_legacy_to_{wire,planes}` with strictly 0 dispatches!
+            if (isa_supported(IsaLevel::Avx2)) {
+                ScopedIsaOverride avx2_guard(IsaLevel::Avx2);
+                const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+                const size_t S = 512u, L = quarter_plane_bytes(S);
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22C2CA02ull);
+                for (size_t ms : {size_t{1024u} * size_t{1024u}, extreme_min_slab}) {
+                    FountainConfig cfg{};
+                    cfg.parallel_min_work_bytes = 1u;
+                    cfg.parallel_min_slab_bytes = ms;
+                    Workspace ws(FountainEncoder::required_workspace_bytes(
+                        K, S, cfg, FountainCachePolicy::Minimal));
+                    Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                        K, S, 1u, FountainCachePolicy::Minimal));
+                    FountainEncoder enc;
+                    REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+                    REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                    std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                    std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+                    std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                    QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+                    eval_poly_direct_planes_oracle(enc.polynomial_planes(), T, log_t, S, T + 0u,
+                                                   o0, o1, o2, o3, oracle.data());
+                    ObservingParallelFor obs_w{&pool4, 4u}, obs_p{&pool4, 4u};
+                    poison_wire(got, oracle.data(), wl, uint8_t{0xD7u});
+                    REQUIRE(std::as_const(enc).emit_repair(0u, got.data(), sc, nullptr,
+                                                           obs_w.fn()) == Status::Ok);
+                    REQUIRE(obs_w.calls.load(std::memory_order_relaxed) == 0u);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD7u});
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(std::as_const(enc).emit_repair_planes(0u, qv, sc, obs_p.fn()) ==
+                            Status::Ok);
+                    REQUIRE(obs_p.calls.load(std::memory_order_relaxed) == 0u);
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                }
+                // P1-2 regression lock (`Avx2`): `single_emit_cache_rows=1` (`sub_log_n=0`) with
+                // qualifying MT (`K=1024, S=512, 4T, min_slab=256`) MUST select zero-scratch MT W-1!
+                {
+                    FountainConfig cfg{};
+                    cfg.parallel_min_work_bytes = 1u;
+                    cfg.single_emit_cache_rows = 1u;
+                    Workspace ws(FountainEncoder::required_workspace_bytes(
+                        K, S, cfg, FountainCachePolicy::Full));
+                    Workspace sc(64u + FountainEncoder::required_emit_scratch_bytes(
+                                           K, S, 1u, FountainCachePolicy::Full));
+                    REQUIRE(sc.alloc_bytes(64u, 64u) != nullptr);
+                    const size_t emark = sc.used();
+                    FountainEncoder enc;
+                    REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Full) == Status::Ok);
+                    REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                    std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                    eval_poly_direct_gf32_oracle(enc.polynomial_planes(), K, T, log_t, S, T + 3u,
+                                                 oracle.data());
+                    ObservingParallelFor obs_p12{&pool4, 4u};
+                    poison_wire(got, oracle.data(), wl, uint8_t{0xDCu});
+                    REQUIRE(enc.emit_repair(3u, got.data(), sc, nullptr, obs_p12.fn()) ==
+                            Status::Ok);
+                    REQUIRE(sc.used() == emark);
+                    REQUIRE(sc.high_water_mark() == emark);
+                    REQUIRE(obs_p12.calls.load(std::memory_order_relaxed) == 1u);
+                    REQUIRE(obs_p12.max_count.load(std::memory_order_relaxed) == 2u);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xDCu});
+                }
+            }
+            // P1-1 / P1-3 Witness B (`Ssse3`): non-native SIMD ISA routes P5 & single-point fallback
+            // through `eval_subcoset_planes` -> `parallel_for_plane_slabs`. Use `S=512` (`L=128`,
+            // `row_stride <= 256` -> `admit_stride == row_stride` on `const` too!) so all 3 overloads
+            // reach `parallel_for_plane_slabs`: positive control (`min_slab=64` -> `calls > 0`) AND
+            // strict suppression (`16384`, `SIZE_MAX-63` -> `calls == 0`).
+            if (isa_supported(IsaLevel::Ssse3)) {
+                ScopedIsaOverride ssse3_guard(IsaLevel::Ssse3);
+                const uint32_t K = 512u, T = 512u, log_t = 9u;
+                const size_t S = 512u, L = quarter_plane_bytes(S);
+                const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+                BlockFixture fx;
+                fx.init(K, S, 0x22C2CB03ull);
+                for (size_t ms : {size_t{64u}, size_t{16384u}, extreme_min_slab}) {
+                    FountainConfig cfg{};
+                    cfg.parallel_min_work_bytes = 1u;
+                    cfg.parallel_min_slab_bytes = ms;
+                    Workspace ws_full(FountainEncoder::required_workspace_bytes(
+                        K, S, cfg, FountainCachePolicy::Full));
+                    Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                        K, S, 1u, FountainCachePolicy::Full));
+                    FountainEncoder enc_full;
+                    REQUIRE(enc_full.reset(K, S, ws_full, cfg, FountainCachePolicy::Full) ==
+                            Status::Ok);
+                    REQUIRE(enc_full.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+                    std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                    std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+                    std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                    QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+                    eval_poly_direct_planes_oracle(enc_full.polynomial_planes(), T, log_t, S,
+                                                   T + 3u, o0, o1, o2, o3, oracle.data());
+                    ObservingParallelFor obs1{&pool4, 4u}, obs2{&pool4, 4u}, obs3{&pool4, 4u};
+                    poison_wire(got, oracle.data(), wl, uint8_t{0xD8u});
+                    REQUIRE(std::as_const(enc_full).emit_repair(3u, got.data(), sc, nullptr,
+                                                                obs1.fn()) == Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD8u});
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(std::as_const(enc_full).emit_repair_planes(3u, qv, sc, obs2.fn()) ==
+                            Status::Ok);
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    poison_wire(got, oracle.data(), wl, uint8_t{0xD9u});
+                    REQUIRE(enc_full.emit_repair(3u, got.data(), sc, nullptr, obs3.fn()) ==
+                            Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD9u});
+                    if (ms == size_t{64u}) {
+                        REQUIRE(obs1.calls.load(std::memory_order_relaxed) > 0u);
+                        REQUIRE(obs2.calls.load(std::memory_order_relaxed) > 0u);
+                        REQUIRE(obs3.calls.load(std::memory_order_relaxed) > 0u);
+                    } else {
+                        REQUIRE(obs1.calls.load(std::memory_order_relaxed) == 0u);
+                        REQUIRE(obs2.calls.load(std::memory_order_relaxed) == 0u);
+                        REQUIRE(obs3.calls.load(std::memory_order_relaxed) == 0u);
+                    }
+                }
+                // P1-1 logical `plane_bytes` vs SIMD-padded `work_bytes` boundary witness (`Ssse3`):
+                // S=32764 -> L=8191 (2*8191=16382 < 16384, work_bytes=8192) -> 0 dispatches!
+                // S=32765 -> L=8192 (2*8192=16384 >= 16384) -> positive control (> 0 dispatches)!
+                for (size_t S_edge : {size_t{32764u}, size_t{32765u}}) {
+                    const size_t wl_e = FountainEncoder::max_repair_wire_bytes(S_edge);
+                    BlockFixture fx_e;
+                    fx_e.init(K, S_edge, 0x22C2CB11ull ^ S_edge);
+                    FountainConfig cfg{};
+                    cfg.parallel_min_work_bytes = 1u;
+                    cfg.parallel_min_slab_bytes = 16384u;
+                    Workspace ws_e(FountainEncoder::required_workspace_bytes(
+                        K, S_edge, cfg, FountainCachePolicy::Full));
+                    Workspace sc_e(FountainEncoder::required_emit_scratch_bytes(
+                        K, S_edge, 1u, FountainCachePolicy::Full));
+                    FountainEncoder enc_e;
+                    REQUIRE(enc_e.reset(K, S_edge, ws_e, cfg, FountainCachePolicy::Full) ==
+                            Status::Ok);
+                    REQUIRE(enc_e.encode_block(fx_e.src_ptrs.data(), pf4) == Status::Ok);
+                    std::vector<uint8_t> got_e(wl_e + 8u), oracle_e(wl_e);
+                    eval_poly_direct_gf32_oracle(enc_e.polynomial_planes(), K, T, log_t, S_edge,
+                                                 T + 3u, oracle_e.data());
+                    ObservingParallelFor obs_e{&pool4, 4u};
+                    poison_wire(got_e, oracle_e.data(), wl_e, uint8_t{0xDDu});
+                    REQUIRE(enc_e.emit_repair(3u, got_e.data(), sc_e, nullptr, obs_e.fn()) ==
+                            Status::Ok);
+                    check_wire_and_canary(got_e, oracle_e.data(), wl_e, uint8_t{0xDDu});
+                    if (S_edge == size_t{32764u}) {
+                        REQUIRE(obs_e.calls.load(std::memory_order_relaxed) == 0u);
+                    } else {
+                        REQUIRE(obs_e.calls.load(std::memory_order_relaxed) > 0u);
+                    }
+                }
+            }
+
+            // (iii) Warm `epoch_dual_` P5 (cache_rows=16) & 1b (cache_rows=0) -> 0 pool dispatches!
+            for (size_t ms : {size_t{16384u}, extreme_min_slab}) {
+                for (uint32_t cache_r : {uint32_t{16u}, uint32_t{0u}}) {
+                    const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+                    const size_t S = 1408u, wl = FountainEncoder::max_repair_wire_bytes(S);
+                    BlockFixture fx;
+                    fx.init(K, S, 0x22C2C003ull ^ ms ^ cache_r);
+                    FountainConfig cfg{};
+                    cfg.parallel_min_work_bytes = 1u;
+                    cfg.parallel_min_slab_bytes = ms;
+                    cfg.single_emit_cache_rows = cache_r;
+                    Workspace ws(FountainEncoder::required_workspace_bytes(
+                        K, S, cfg, FountainCachePolicy::NoDfs));
+                    Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                        K, S, 1u, FountainCachePolicy::NoDfs));
+                    FountainEncoder enc;
+                    REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::NoDfs) == Status::Ok);
+                    REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+
+                    std::vector<uint8_t> got(wl + 8u), oracle(wl);
+                    const uint32_t ep3 = 3u << 16u;
+                    for (uint32_t h = 0u; h < 16u; ++h) {
+                        REQUIRE(enc.emit_repair(ep3 + h * 64u - T, got.data(), sc) == Status::Ok);
+                    }
+                    const uint32_t c_probe = ep3 + 20u * 64u;
+                    eval_poly_direct_gf32_oracle(enc.polynomial_planes(), K, T, log_t, S, c_probe,
+                                                 oracle.data());
+                    ObservingParallelFor obs{&pool8, 8u};
+                    poison_wire(got, oracle.data(), wl, uint8_t{0xD5u});
+                    REQUIRE(enc.emit_repair(c_probe - T, got.data(), sc, nullptr, obs.fn()) ==
+                            Status::Ok);
+                    REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD5u});
+                }
+            }
+        }
+
+        // Empty-subrange ParallelForFn safety (asserts empty-range task(c, c) actually invoked > 0!)
+        {
+            const uint32_t K = 1025u, T = 2048u, log_t = 11u;
+            const size_t S = 1409u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x22C31025ull);
+            FountainConfig cfg{};
+            cfg.parallel_min_work_bytes = 1u;
+            cfg.parallel_min_slab_bytes = 64u;
+            Workspace ws(FountainEncoder::required_workspace_bytes(
+                K, S, cfg, FountainCachePolicy::Minimal));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::Minimal));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+
+            struct EmptyObs {
+                std::atomic<size_t> empty_calls{0u};
+                std::atomic<size_t> real_calls{0u};
+            } empty_obs{};
+            auto empty_dispatch = [](void* uctx, size_t begin, size_t end,
+                                     ParallelRangeFn task, void* tctx) noexcept {
+                auto* eo = static_cast<EmptyObs*>(uctx);
+                eo->empty_calls.fetch_add(1u, std::memory_order_relaxed);
+                task(tctx, 0u, begin, begin);
+                if (end > begin) {
+                    const size_t mid = begin + (end - begin) / 2u;
+                    eo->real_calls.fetch_add(1u, std::memory_order_relaxed);
+                    task(tctx, 0u, begin, mid);
+                    eo->empty_calls.fetch_add(1u, std::memory_order_relaxed);
+                    task(tctx, 1u, mid, mid);
+                    eo->real_calls.fetch_add(1u, std::memory_order_relaxed);
+                    task(tctx, 1u, mid, end);
+                }
+                eo->empty_calls.fetch_add(1u, std::memory_order_relaxed);
+                task(tctx, 2u, end, end);
+            };
+            ParallelForFn pf_empty{empty_dispatch, &empty_obs, 4u};
+            std::vector<uint8_t> got(wl + 8u), oracle(wl);
+            eval_poly_direct_gf32_oracle(enc.polynomial_planes(), K, T, log_t, S, T + 7u,
+                                         oracle.data());
+            poison_wire(got, oracle.data(), wl, uint8_t{0x55u});
+            REQUIRE(std::as_const(enc).emit_repair(7u, got.data(), sc, nullptr, pf_empty) ==
+                    Status::Ok);
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x55u});
+            if (active_isa() != IsaLevel::Ssse3 && active_isa() != IsaLevel::Avx128 &&
+                active_isa() != IsaLevel::Neon) {
+                REQUIRE(empty_obs.empty_calls.load(std::memory_order_relaxed) >= size_t{3u});
+                REQUIRE(empty_obs.real_calls.load(std::memory_order_relaxed) >= size_t{2u});
+            }
+        }
+
+        // (3) 8-thread Clang TSan concurrent stress on ONE shared `const FountainEncoder&`
+        //     calling the new Cand 2 `ParallelForFn` overloads (Row-Split S=1409 & Column-Split
+        //     S=4097 on shortened K=1025, sharing ONE 4T ThreadPool) with per-iteration poisoning!
+        for (size_t S : {size_t{1409u}, size_t{4097u}}) {
+            const uint32_t K = 1025u, T = 2048u, log_t = 11u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x22C40000ull ^ S);
+
+            FountainConfig cfg{};
+            cfg.parallel_min_work_bytes = 1u;
+            cfg.parallel_min_slab_bytes = 64u;
+            Workspace ws(FountainEncoder::required_workspace_bytes(
+                K, S, cfg, FountainCachePolicy::Full));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            constexpr uint32_t kThreads = 8u;
+            const uint32_t coords[kThreads] = {
+                T + 0u,      T + 17u,     T + 511u,    T + 2047u,
+                0x00010005u, 0x00021234u, 0x00150077u, 0x12345679u,
+            };
+            std::vector<std::vector<uint8_t>> oracles(kThreads, std::vector<uint8_t>(wl));
+            std::vector<std::vector<uint8_t>> op0(kThreads), op1(kThreads), op2(kThreads),
+                op3(kThreads);
+            for (uint32_t i = 0u; i < kThreads; ++i) {
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, coords[i], op0[i], op1[i], op2[i],
+                                               op3[i], oracles[i].data());
+            }
+
+            ObservingParallelFor shared_obs{&pool4, 4u};
+            const ParallelForFn shared_pf = shared_obs.fn();
+            std::atomic<uint32_t> ready{0u};
+            std::atomic<bool> go{false};
+            std::vector<std::thread> threads;
+            threads.reserve(kThreads);
+
+            for (uint32_t tid = 0u; tid < kThreads; ++tid) {
+                threads.emplace_back([&, tid]() {
+                    Workspace local_sc(64u + FountainEncoder::required_const_emit_scratch_bytes(
+                                                 K, S, 1u));
+                    REQUIRE(local_sc.alloc_bytes(64u, 64u) != nullptr);
+                    const size_t emark = local_sc.used();
+                    std::vector<uint8_t> out(wl + 8u);
+                    std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                    QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+                    ready.fetch_add(1u, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+
+                    for (uint32_t it = 0u; it < 3u; ++it) {
+                        const uint32_t ci = (tid + it) % kThreads;
+                        const uint32_t ridx = coords[ci] - T;
+                        if (it == 0u) {
+                            poison_wire(out, oracles[ci].data(), wl, uint8_t{0xE1u});
+                            size_t wb = size_t{0xDEADBEEFull};
+                            REQUIRE(std::as_const(enc).emit_repair(ridx, out.data(), local_sc, &wb,
+                                                                   shared_pf) == Status::Ok);
+                            REQUIRE(wb == wl);
+                            check_wire_and_canary(out, oracles[ci].data(), wl, uint8_t{0xE1u});
+                        } else if (it == 1u) {
+                            poison_wire(out, oracles[ci].data(), wl, uint8_t{0xE2u});
+                            REQUIRE(std::as_const(enc).emit_repair(
+                                        ridx, ByteSpan{out.data(), wl}, local_sc, nullptr,
+                                        shared_pf) == Status::Ok);
+                            check_wire_and_canary(out, oracles[ci].data(), wl, uint8_t{0xE2u});
+                        } else {
+                            poison_planes(p0, p1, p2, p3, op0[ci], op1[ci], op2[ci], op3[ci]);
+                            REQUIRE(std::as_const(enc).emit_repair_planes(ridx, qv, local_sc,
+                                                                          shared_pf) == Status::Ok);
+                            check_planes(p0, p1, p2, p3, op0[ci], op1[ci], op2[ci], op3[ci]);
+                        }
+                        REQUIRE(local_sc.used() == emark);
+                        if (zero_hwm_ep_host) {
+                            REQUIRE(local_sc.high_water_mark() == emark);
+                        }
+                    }
+                });
+            }
+            while (ready.load(std::memory_order_acquire) < kThreads) {
+                std::this_thread::yield();
+            }
+            go.store(true, std::memory_order_release);
+            for (auto& th : threads) {
+                th.join();
+            }
+            if (active_isa() != IsaLevel::Ssse3 && active_isa() != IsaLevel::Avx128 &&
+                active_isa() != IsaLevel::Neon) {
+                REQUIRE(shared_obs.calls.load(std::memory_order_relaxed) > 0u);
+            }
+            REQUIRE(enc.active_tier() == enc.base_tier());
+            REQUIRE(enc.emitted_repairs() == 0u);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 22d. Differential ISA parity across ALL supported host ISAs (Scalar,
+    //      SSSE3, AVX128, AVX2, AVX2+GFNI, AVX512, AVX512+GFNI) using RAII
+    //      ScopedIsaOverride for Cand 1b, Cand 1d, Cand P5 (1d+P5 & c_log > q
+    //      fallback), and Cand 2 (Row-Split & Column-Split) + legacy crossover!
+    // ------------------------------------------------------------------------
+    {
+        const IsaLevel all_isas[] = {
+            IsaLevel::Scalar,   IsaLevel::Neon,   IsaLevel::Ssse3,  IsaLevel::Avx128,
+            IsaLevel::Avx2,     IsaLevel::Avx2Gfni, IsaLevel::Avx512, IsaLevel::Avx512Gfni,
+        };
+        struct IsaCase {
+            uint32_t K;
+            size_t S;
+            uint32_t coord;
+        };
+        const IsaCase isa_cases[] = {
+            {128u, 13u, 128u},            // Tier 8 odd-S canary + Cand 1b + P5 + Row-Split
+            {128u, 13u, 0x00020010u},     // Tier 32 odd-S + Cand 1b + P5 + Row-Split
+            {1040u, 1409u, 2064u},        // Tier 16 shortened q=4 -> gated 1d+P5 + Row-Split!
+            {1040u, 1409u, 0x00150030u},  // Tier 32 shortened q=4 -> gated 1d+P5 + Row-Split!
+            {1025u, 4097u, 0x00030020u},  // Tier 32 shortened q=0 -> c_log>q fallback + Col-Split!
+        };
+
+        for (const IsaCase& tc : isa_cases) {
+            const uint32_t K = tc.K;
+            const size_t S = tc.S;
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const uint32_t log_t = floor_log2(T);
+            const uint32_t ridx = tc.coord - T;
+            const size_t wl = FountainEncoder::packet_wire_bytes(S, K, K + ridx);
+            const size_t wl15 = FountainEncoder::packet_wire_bytes(S, K, K + ridx + 15u);
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x22D00000ull ^ (uint64_t(K) << 12u) ^ S ^ tc.coord);
+
+            FountainConfig cfg{};
+            cfg.parallel_min_work_bytes = 1u;
+            cfg.parallel_min_slab_bytes = 64u;
+            Workspace ws(FountainEncoder::required_workspace_bytes(
+                K, S, cfg, FountainCachePolicy::NoDfs));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 1u, FountainCachePolicy::NoDfs));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            std::vector<uint8_t> oracle0(wl_max), oracle15(wl_max), got(wl_max + 8u);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, tc.coord, oracle0.data());
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, tc.coord + 15u, oracle15.data());
+
+            for (IsaLevel isa : all_isas) {
+                if (!isa_supported(isa)) {
+                    continue;
+                }
+                serval::ScopedIsaOverride isa_guard(isa);
+                REQUIRE(active_isa() == isa);
+
+                // (1) Cand 1b/1d 1T const (exercises both W-1 & legacy crossover per ISA!)
+                poison_wire(got, oracle0.data(), wl, uint8_t{0xC5u});
+                size_t wb0 = size_t{0xDEADBEEFull};
+                REQUIRE(std::as_const(enc).emit_repair(ridx, got.data(), sc, &wb0) == Status::Ok);
+                REQUIRE(wb0 == wl);
+                check_wire_and_canary(got, oracle0.data(), wl, uint8_t{0xC5u});
+
+                // (2) Cand 2 4T const (Row-Split or Column-Split, or legacy on Ssse3/Avx128/Neon)
+                poison_wire(got, oracle0.data(), wl, uint8_t{0x5Cu});
+                wb0 = size_t{0xDEADBEEFull};
+                REQUIRE(std::as_const(enc).emit_repair(ridx, got.data(), sc, &wb0, pf4) ==
+                        Status::Ok);
+                REQUIRE(wb0 == wl);
+                check_wire_and_canary(got, oracle0.data(), wl, uint8_t{0x5Cu});
+
+                // (3) Cand P5 cold 16-row fill + suffix checks on BOTH ridx AND ridx+15!
+                Workspace ws_p5(FountainEncoder::required_workspace_bytes(
+                    K, S, cfg, FountainCachePolicy::NoDfs));
+                FountainEncoder enc_p5;
+                REQUIRE(enc_p5.reset(K, S, ws_p5, cfg, FountainCachePolicy::NoDfs) == Status::Ok);
+                REQUIRE(enc_p5.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+
+                poison_wire(got, oracle0.data(), wl, uint8_t{0x3Au});
+                wb0 = size_t{0xDEADBEEFull};
+                REQUIRE(enc_p5.emit_repair(ridx, got.data(), sc, &wb0) == Status::Ok);
+                REQUIRE(wb0 == wl);
+                check_wire_and_canary(got, oracle0.data(), wl, uint8_t{0x3Au});
+
+                poison_wire(got, oracle15.data(), wl15, uint8_t{0xA3u});
+                size_t wb15 = size_t{0xDEADBEEFull};
+                REQUIRE(enc_p5.emit_repair(ridx + 15u, got.data(), zero_scr, &wb15) == Status::Ok);
+                REQUIRE(wb15 == wl15);
+                check_wire_and_canary(got, oracle15.data(), wl15, uint8_t{0xA3u});
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 23: Wave C-4 Track C4-2 — A1/BUG-07 Backward-Seek Seq DFS, A2 Packed
+//          & Strided High-Stage-GF8 Epoch-Dual P5, Fused 2/3-Stage Upper Zeta
+//          Rebase Parity, and Sorted-Set Bypass in emit_repair_set
+// ============================================================================
+void test_wave_c4_m1_encoder_regressions() {
+    using namespace serval;
+    std::printf("[23] Wave C-4 Track C4-2 (BUG-07 DFS, A2 packed P5, fused zeta, sorted-set)...\n");
+
+    ThreadPool pool4(4u);
+    const ParallelForFn pf4 = pool4.parallel_for_fn();
+    Workspace zero_scr;
+
+    const IsaLevel all_isas[] = {
+        IsaLevel::Avx512Gfni, IsaLevel::Avx512, IsaLevel::Avx2Gfni, IsaLevel::Avx2,
+        IsaLevel::Avx128,     IsaLevel::Ssse3,  IsaLevel::Neon,     IsaLevel::Scalar,
+    };
+
+    auto poison_wire = [](std::vector<uint8_t>& dst, const uint8_t* oracle_wire, size_t wl,
+                          uint8_t canary) noexcept {
+        for (size_t i = 0u; i < wl; ++i) {
+            dst[i] = static_cast<uint8_t>(oracle_wire[i] ^ uint8_t{0xFFu});
+        }
+        for (size_t i = wl; i < dst.size(); ++i) {
+            dst[i] = canary;
+        }
+    };
+    auto check_wire_and_canary = [](const std::vector<uint8_t>& dst, const uint8_t* oracle_wire,
+                                    size_t wl, uint8_t canary) noexcept {
+        REQUIRE(std::memcmp(dst.data(), oracle_wire, wl) == 0);
+        for (size_t i = wl; i < dst.size(); ++i) {
+            REQUIRE(dst[i] == canary);
+        }
+    };
+    auto poison_planes = [](std::vector<uint8_t>& p0, std::vector<uint8_t>& p1,
+                            std::vector<uint8_t>& p2, std::vector<uint8_t>& p3,
+                            const std::vector<uint8_t>& o0, const std::vector<uint8_t>& o1,
+                            const std::vector<uint8_t>& o2,
+                            const std::vector<uint8_t>& o3) noexcept {
+        for (size_t i = 0u; i < o0.size(); ++i) {
+            p0[i] = static_cast<uint8_t>(o0[i] ^ uint8_t{0xFFu});
+            p1[i] = static_cast<uint8_t>(o1[i] ^ uint8_t{0xFFu});
+            p2[i] = static_cast<uint8_t>(o2[i] ^ uint8_t{0xFFu});
+            p3[i] = static_cast<uint8_t>(o3[i] ^ uint8_t{0xFFu});
+        }
+    };
+    auto check_planes = [](const std::vector<uint8_t>& p0, const std::vector<uint8_t>& p1,
+                           const std::vector<uint8_t>& p2, const std::vector<uint8_t>& p3,
+                           const std::vector<uint8_t>& o0, const std::vector<uint8_t>& o1,
+                           const std::vector<uint8_t>& o2,
+                           const std::vector<uint8_t>& o3) noexcept {
+        REQUIRE(std::memcmp(p0.data(), o0.data(), o0.size()) == 0);
+        REQUIRE(std::memcmp(p1.data(), o1.data(), o1.size()) == 0);
+        REQUIRE(std::memcmp(p2.data(), o2.data(), o2.size()) == 0);
+        REQUIRE(std::memcmp(p3.data(), o3.data(), o3.size()) == 0);
+    };
+
+    // ------------------------------------------------------------------------
+    // 23a. A1 / BUG-07: Backward-seek sequential DFS continuation in BOTH
+    //      emit_repair and emit_repair_planes, preserving high-water frontier
+    //      continuation, NoDfs epoch-0 borrow/reclaim, and terminal 0xFFFFFFFF.
+    // ------------------------------------------------------------------------
+    {
+        // (i) Minimal a63-1 witness: K=1024, S=1408, Full, ep2:
+        //     (a) batch leaf 3 -> backward batch leaf 0 -> 0-scratch sequential emit at
+        //         unevaluated leaf 1 & leaf 2 -> backward hit leaf 0 -> 0-scratch old high-water
+        //         leaf 4 MUST STILL succeed;
+        //     (b) isolated batch 0 -> batch 3 -> resident single hit leaf 0 -> 0-scratch unseen
+        //         single leaf 1 (proves single-hit dfs_last_leaf update enables seq continuation).
+        {
+            const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+            const size_t S = 1408u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x23A10400ull);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u,
+                                                                      FountainCachePolicy::Full));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            std::vector<uint8_t> bbuf(256u * wl), got(wl + 8u), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            const uint32_t ep2 = 2u << 16u;
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch((ep2 + 3u * 256u) - T, 256u, bptrs.data(), sc) ==
+                    Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(ep2 - T, 256u, bptrs.data(), sc) == Status::Ok);
+
+            // Unevaluated leaf 1 (ep2 + 256) promoted with 0 scratch via emit_repair!
+            const uint32_t c_lf1 = ep2 + 256u;
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_lf1, oracle.data());
+            poison_wire(got, oracle.data(), wl, uint8_t{0xA1u});
+            REQUIRE(enc.emit_repair(c_lf1 - T, got.data(), zero_scr) == Status::Ok);
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xA1u});
+
+            // Unevaluated leaf 2 (ep2 + 512) promoted with 0 scratch via emit_repair_planes!
+            const uint32_t c_lf2 = ep2 + 512u;
+            eval_poly_direct_planes_oracle(poly, T, log_t, S, c_lf2, o0, o1, o2, o3, oracle.data());
+            poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            REQUIRE(enc.emit_repair_planes(c_lf2 - T, qv, zero_scr) == Status::Ok);
+            check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+
+            // Backward replay resident leaf 0 (ep2 + 7), then continue at OLD high-water frontier
+            // leaf 4 (ep2 + 1024 = next local_blk leaf 0) with 0 scratch!
+            REQUIRE(enc.emit_repair((ep2 + 7u) - T, got.data(), zero_scr) == Status::Ok);
+            const uint32_t c_lf4 = ep2 + 4u * 256u;
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_lf4, oracle.data());
+            poison_wire(got, oracle.data(), wl, uint8_t{0xA2u});
+            REQUIRE(enc.emit_repair(c_lf4 - T, got.data(), zero_scr) == Status::Ok);
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xA2u});
+
+            // Isolated resident-single backward-hit continuation on fresh epoch 5:
+            // batch leaf 0 -> batch leaf 3 (dfs_next_leaf_==4) -> resident single leaf 0
+            // (sets dfs_last_leaf=0) -> 0-scratch unseen single leaf 1!
+            const uint32_t ep5 = 5u << 16u;
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(ep5 - T, 256u, bptrs.data(), sc) == Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch((ep5 + 3u * 256u) - T, 256u, bptrs.data(), sc) ==
+                    Status::Ok);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, ep5 + 19u, oracle.data());
+            poison_wire(got, oracle.data(), wl, uint8_t{0xA3u});
+            REQUIRE(enc.emit_repair((ep5 + 19u) - T, got.data(), zero_scr) == Status::Ok);
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xA3u});
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, ep5 + 256u, oracle.data());
+            poison_wire(got, oracle.data(), wl, uint8_t{0xA4u});
+            REQUIRE(enc.emit_repair((ep5 + 256u) - T, got.data(), zero_scr) == Status::Ok);
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xA4u});
+        }
+
+        // (ii) Exact BUG-07 repair_gen witness: K=16384 at S=1408 & odd S=1409, ep=15258:
+        //      warm leaf 63 -> backward seek to leaf 10 -> zero-scratch sequential continuation
+        //      across unevaluated leaves 11..14 via BOTH emit_repair & emit_repair_planes, then
+        //      backward-hit leaf 10 -> zero-scratch advance at high-water leaf 64 (local_blk 1)!
+        for (size_t S : {size_t{1408u}, size_t{1409u}}) {
+            const uint32_t K = 16384u, T = 16384u, log_t = 14u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x23A16384ull ^ S);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u,
+                                                                      FountainCachePolicy::Full));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            std::vector<uint8_t> bbuf(256u * wl), got(wl + 8u), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            const uint32_t ep_1b = 1000000000u & ~0xFFFFu;  // ep = 15258, local_blk = 0
+            // Warm leaf 63 (sets dfs_next_leaf_ = 64)
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch((ep_1b + 63u * 256u) - T, 256u, bptrs.data(), sc, pf4) ==
+                    Status::Ok);
+            // Backward seek to leaf 10 (sets dfs_last_leaf = 10 while dfs_next_leaf_ stays 64)
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch((ep_1b + 10u * 256u) - T, 256u, bptrs.data(), sc, pf4) ==
+                    Status::Ok);
+
+            // Step sequentially through UNEVALUATED leaves 11..14 using 0 scratch!
+            for (uint32_t lf = 11u; lf <= 14u; ++lf) {
+                const uint32_t c_start = ep_1b + (lf << 8u);
+                const uint32_t c_end = c_start + 255u;
+                ScopedEncDiag diag;
+                if ((lf & 1u) != 0u) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_start, oracle.data());
+                    poison_wire(got, oracle.data(), wl, static_cast<uint8_t>(0xB0u + lf));
+                    REQUIRE(enc.emit_repair(c_start - T, got.data(), zero_scr) == Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, static_cast<uint8_t>(0xB0u + lf));
+                    // Verify tail row of promoted leaf hits resident DFS with 0 scratch too
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_end, oracle.data());
+                    poison_wire(got, oracle.data(), wl, static_cast<uint8_t>(0xC0u + lf));
+                    REQUIRE(enc.emit_repair(c_end - T, got.data(), zero_scr) == Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, static_cast<uint8_t>(0xC0u + lf));
+                } else {
+                    eval_poly_direct_planes_oracle(poly, T, log_t, S, c_start, o0, o1, o2, o3,
+                                                   oracle.data());
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(enc.emit_repair_planes(c_start - T, qv, zero_scr) == Status::Ok);
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                }
+                REQUIRE_ENC_DIAG(detail::fountain_enc_diag_get(kEncDiagMinimalTiled) == 0u);
+            }
+
+            // Backward-hit resident leaf 10 via emit_repair_planes -> old high-water leaf 64
+            // (ep_1b + 16384 = local_blk 1 leaf 0) STILL promotes with 0 scratch!
+            REQUIRE(enc.emit_repair_planes((ep_1b + 10u * 256u) - T, qv, zero_scr) == Status::Ok);
+            const uint32_t c_hw = ep_1b + 64u * 256u;
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c_hw, oracle.data());
+            poison_wire(got, oracle.data(), wl, uint8_t{0xD4u});
+            REQUIRE(enc.emit_repair(c_hw - T, got.data(), zero_scr) == Status::Ok);
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xD4u});
+        }
+
+        // (iii) NoDfs epoch-0 borrow & epoch-1 reclaim (K=1024, S=1408 & odd S=1409, blk=1)
+        for (size_t S : {size_t{1408u}, size_t{1409u}}) {
+            const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x23A0E000ull ^ S);
+            Workspace ws(
+                FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::NoDfs));
+            Workspace sc(64u + FountainEncoder::required_emit_scratch_bytes(
+                                   K, S, 1u, FountainCachePolicy::NoDfs));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            std::vector<uint8_t> bbuf(256u * wl), got(wl + 8u), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            const uint32_t blk1 = T;  // epoch 0, local_blk 1 (coords 1024..2047)
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch((blk1 + 3u * 256u) - T, 256u, bptrs.data(), sc) ==
+                    Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(blk1 - T, 256u, bptrs.data(), sc) == Status::Ok);
+
+            Workspace sc_probe(64u + FountainEncoder::required_emit_scratch_bytes(
+                                         K, S, 1u, FountainCachePolicy::NoDfs));
+            REQUIRE(sc_probe.alloc_bytes(64u, 64u) != nullptr);
+            const size_t mark = sc_probe.used();
+
+            // Unevaluated leaf 1 (blk1 + 256) via emit_repair: 0 bytes allocated (HWM == mark)!
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, blk1 + 256u, oracle.data());
+            poison_wire(got, oracle.data(), wl, uint8_t{0xE1u});
+            REQUIRE(enc.emit_repair((blk1 + 256u) - T, got.data(), sc_probe) == Status::Ok);
+            REQUIRE(sc_probe.high_water_mark() == mark);
+            check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xE1u});
+
+            // Unevaluated leaf 2 (blk1 + 512) via emit_repair_planes: 0 bytes allocated!
+            eval_poly_direct_planes_oracle(poly, T, log_t, S, blk1 + 512u, o0, o1, o2, o3,
+                                           oracle.data());
+            poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            REQUIRE(enc.emit_repair_planes((blk1 + 512u) - T, qv, sc_probe) == Status::Ok);
+            REQUIRE(sc_probe.high_water_mark() == mark);
+            check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+
+            // Reclaim epoch_dual_ cleanly for Tier-3 epoch 1 after epoch-0 borrow!
+            const uint32_t ep1_c = (1u << 16u) + 512u;
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(ep1_c - T, 256u, bptrs.data(), sc) == Status::Ok);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, ep1_c + 123u, oracle.data());
+            REQUIRE(std::memcmp(bptrs[123u], oracle.data(), wl) == 0);
+        }
+
+        // (iv) Terminal 0xFFFFFFFF wrap-free backward-seek continuation (wire & planes!)
+        {
+            const uint32_t K = 1024u, T = 1024u, log_t = 10u;
+            const size_t S = 1408u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x23AFFFFFull);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u,
+                                                                      FountainCachePolicy::Full));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            std::vector<uint8_t> bbuf(256u * wl), got(wl + 8u), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            // Warm leaf 2 (0xFFFFFE00) -> backward seek leaf 0 (0xFFFFFC00) -> 0-scratch seq
+            // through leaf 1 (0xFFFFFD00), leaf 2 (0xFFFFFE00), leaf 3 (0xFFFFFF00), 0xFFFFFFFF!
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(0xFFFFFE00u - T, 256u, bptrs.data(), sc) == Status::Ok);
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(0xFFFFFC00u - T, 256u, bptrs.data(), sc) == Status::Ok);
+            for (uint32_t c : {uint32_t{0xFFFFFD00u}, uint32_t{0xFFFFFE00u}, uint32_t{0xFFFFFF00u},
+                               uint32_t{0xFFFFFFFFu}}) {
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, c, o0, o1, o2, o3, oracle.data());
+                poison_wire(got, oracle.data(), wl, uint8_t{0xF9u});
+                REQUIRE(enc.emit_repair(c - T, got.data(), zero_scr) == Status::Ok);
+                check_wire_and_canary(got, oracle.data(), wl, uint8_t{0xF9u});
+                poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                REQUIRE(enc.emit_repair_planes(c - T, qv, zero_scr) == Status::Ok);
+                check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+            }
+            REQUIRE(enc.emit_repair(FountainEncoder::max_repair_count(K), got.data(), zero_scr) ==
+                    Status::CapacityExceeded);
+            REQUIRE(enc.emit_repair_planes(FountainEncoder::max_repair_count(K), qv, zero_scr) ==
+                    Status::CapacityExceeded);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 23b. A2: Zero-HWM high-stage-GF8 packed & strided eval_subcoset_p5_epoch_dual
+    //      across K in {64, 256, 1024, 4096, 16384} (plus K=16 epoch=32 boundary),
+    //      S in {256, 1408, 1409, 6016, 6144, 16384, 16385}, ALL cache_rows in
+    //      {1, 2, 4, 8, 16}, BOTH emit_repair & emit_repair_planes,
+    //      ObservingParallelFor MT dispatch, exact use_w1_p5_epoch_dual HWM parity,
+    //      and ALL host-supported ISAs!
+    // ------------------------------------------------------------------------
+    {
+        // P2-A tiny-K epoch_dual_ boundary (K=16, T=16 < 64 -> cache_rows_==0, epoch=32):
+        for (size_t S : {size_t{1u}, size_t{63u}, size_t{1408u}, size_t{1409u}}) {
+            const uint32_t K = 16u, T = 16u, log_t = 4u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x23B00016ull ^ S);
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::NoDfs));
+            const size_t sc_cap = 64u + FountainEncoder::required_emit_scratch_bytes(
+                                            K, S, 1u, FountainCachePolicy::NoDfs);
+            Workspace sc_prime(sc_cap);
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+            std::vector<uint8_t> got(wl + 8u), oracle(wl);
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+            const uint32_t ep32 = 32u << 16u;
+            for (uint32_t h = 0u; h < 16u; ++h) {
+                sc_prime.reset();
+                REQUIRE(enc.emit_repair(ep32 + h * 128u - T, got.data(), sc_prime) == Status::Ok);
+            }
+            for (uint32_t c : {ep32, ep32 + 9u, ep32 + 4096u + 5u}) {
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, c, o0, o1, o2, o3, oracle.data());
+                for (IsaLevel isa : all_isas) {
+                    if (!isa_supported(isa)) continue;
+                    serval::ScopedIsaOverride isa_guard(isa);
+                    sc_prime.reset();
+                    poison_wire(got, oracle.data(), wl, uint8_t{0x61u});
+                    REQUIRE(enc.emit_repair(c - T, got.data(), sc_prime) == Status::Ok);
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x61u});
+                    sc_prime.reset();
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(enc.emit_repair_planes(c - T, qv, sc_prime) == Status::Ok);
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                }
+            }
+        }
+
+        struct A2Case {
+            uint32_t K;
+            size_t S;
+            uint32_t cache_rows;
+            bool use_mt;
+        };
+        const A2Case a2_cases[] = {
+            {64u, 1408u, 16u, false},   // packed MTU, nz_a_cnt==1, sub_log_n==4 (hi_bits==0)
+            {64u, 256u, 1u, false},     // P1-1: cache_rows=1 (sub_log_n=0, nz_u_cnt <= 64 batched!)
+            {256u, 1408u, 2u, false},   // packed MTU, nz_a_cnt==1, sub_log_n==1 (nz_u_cnt <= 128)
+            {256u, 1409u, 4u, false},   // P1-1: cache_rows=4 (sub_log_n=2), strided odd-S
+            {1024u, 1408u, 16u, false}, // packed MTU, nz_a_cnt > 1 (4 blocks)
+            {1024u, 6016u, 16u, false}, // true max packed stride: dual_bytes==dual_stride==3008<=3072
+            {1024u, 6144u, 8u, false},  // alias-padded past packed cap: dual_stride==3136 -> range
+            {1024u, 16385u, 4u, false}, // wide odd-S 2-chunk serial tail (L=4097 = 4096 + 1)
+            {1024u, 16384u, 16u, true}, // wide MT column-parallel (ObservingParallelFor)
+            {4096u, 1408u, 16u, false}, // packed MTU, nz_a_cnt > 8 (tests AVX2 gf8_batch=8)
+            {4096u, 1409u, 16u, true},  // strided odd-S MT (ObservingParallelFor, nz_a_cnt > 8)
+            {16384u, 1408u, 16u, false}, // packed MTU, nz_a_cnt <= 64 > 16 (AVX-512 gf8_batch=16!)
+        };
+
+        auto expect_epoch_dual_p5 = [](IsaLevel isa, uint32_t epoch_rows, size_t plane_bytes,
+                                       bool mt_active) noexcept -> bool {
+            if (isa == IsaLevel::Neon || isa == IsaLevel::Avx128 || isa == IsaLevel::Ssse3) {
+                return false;
+            }
+            if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx2Gfni) {
+                return true;
+            }
+            if (mt_active || plane_bytes >= size_t{1024u}) {
+                return true;
+            }
+            if (isa == IsaLevel::Avx2 || isa == IsaLevel::Avx512) {
+                return epoch_rows >= uint32_t{16384u};
+            }
+            return false;  // Scalar 1T small/MTU -> legacy fft_subcoset_gf16
+        };
+
+        for (const A2Case& tc : a2_cases) {
+            const uint32_t K = tc.K;
+            const size_t S = tc.S;
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const uint32_t log_t = floor_log2(T);
+            const uint32_t epoch_rows = std::min<uint32_t>(T, uint32_t{65536u});
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x23B00000ull ^ (uint64_t(K) << 16u) ^ S ^ tc.cache_rows);
+
+            FountainConfig cfg{};
+            cfg.single_emit_cache_rows = tc.cache_rows;
+            cfg.parallel_min_work_bytes = 1u;
+            cfg.parallel_min_slab_bytes = 64u;
+
+            Workspace ws(
+                FountainEncoder::required_workspace_bytes(K, S, cfg, FountainCachePolicy::NoDfs));
+            const size_t sc_cap = 64u + FountainEncoder::required_emit_scratch_bytes(
+                                            K, S, 1u, FountainCachePolicy::NoDfs);
+            Workspace sc_prime(sc_cap);
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            std::vector<uint8_t> got(wl + 8u), oracle(wl), oracle_tail(wl);
+            std::vector<uint8_t> o0(L), o1(L), o2(L), o3(L);
+            std::vector<uint8_t> ot0(L), ot1(L), ot2(L), ot3(L);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            const uint32_t ep = 15258u << 16u;
+            // Warm epoch_dual_ with 16 scattered hits
+            for (uint32_t h = 0u; h < 16u; ++h) {
+                const uint32_t c = ep + h * 128u + 1u;
+                sc_prime.reset();
+                REQUIRE(enc.emit_repair(c - T, got.data(), sc_prime) == Status::Ok);
+            }
+
+            // Probe coords: z16 == 0 (offset 0), mid-block nonzero, and multi-block high offset!
+            const uint32_t probe_coords[] = {
+                ep + 0u,
+                ep + (T / 2u) + 17u,
+                ep + 37123u,
+            };
+
+            for (uint32_t c : probe_coords) {
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, c, o0, o1, o2, o3, oracle.data());
+                const uint32_t c_tail = (c & ~(tc.cache_rows - 1u)) + (tc.cache_rows - 1u);
+                eval_poly_direct_planes_oracle(poly, T, log_t, S, c_tail, ot0, ot1, ot2, ot3,
+                                               oracle_tail.data());
+
+                for (IsaLevel isa : all_isas) {
+                    if (!isa_supported(isa)) {
+                        continue;
+                    }
+                    serval::ScopedIsaOverride isa_guard(isa);
+                    const bool expect_p5 = expect_epoch_dual_p5(isa, epoch_rows, L, tc.use_mt);
+
+                    // (1) Probe emit_repair (wire + tail canary + exact HWM + MT observer + zero_scr)
+                    const uint32_t evict_c = ep + 51200u;
+                    sc_prime.reset();
+                    REQUIRE(enc.emit_repair(evict_c - T, got.data(), sc_prime) == Status::Ok);
+
+                    Workspace sc_probe(sc_cap);
+                    REQUIRE(sc_probe.alloc_bytes(64u, 64u) != nullptr);
+                    const size_t mark = sc_probe.used();
+
+                    ObservingParallelFor obs{&pool4, 4u};
+                    const ParallelForFn pf_call = tc.use_mt ? obs.fn() : ParallelForFn{};
+
+                    poison_wire(got, oracle.data(), wl, uint8_t{0x6Au});
+                    REQUIRE(enc.emit_repair(c - T, got.data(), sc_probe, nullptr, pf_call) ==
+                            Status::Ok);
+                    REQUIRE(sc_probe.used() == mark);
+                    if (expect_p5) {
+                        REQUIRE(sc_probe.high_water_mark() == mark);
+                        if (tc.use_mt) {
+                            REQUIRE(obs.calls.load(std::memory_order_relaxed) >= 1u);
+                            REQUIRE(obs.max_count.load(std::memory_order_relaxed) >= size_t{2u});
+                        }
+                    } else {
+                        REQUIRE(sc_probe.high_water_mark() > mark);
+                    }
+                    check_wire_and_canary(got, oracle.data(), wl, uint8_t{0x6Au});
+
+                    poison_wire(got, oracle_tail.data(), wl, uint8_t{0x6Bu});
+                    REQUIRE(enc.emit_repair(c_tail - T, got.data(), zero_scr) == Status::Ok);
+                    check_wire_and_canary(got, oracle_tail.data(), wl, uint8_t{0x6Bu});
+
+                    // (2) Probe emit_repair_planes (re-evict micro-cache, fresh marked scratch,
+                    //     complement-poison all 4*L plane bytes, exact HWM + MT observer + zero_scr!)
+                    sc_prime.reset();
+                    REQUIRE(enc.emit_repair(evict_c - T, got.data(), sc_prime) == Status::Ok);
+
+                    Workspace sc_probe_pl(sc_cap);
+                    REQUIRE(sc_probe_pl.alloc_bytes(64u, 64u) != nullptr);
+                    const size_t mark_pl = sc_probe_pl.used();
+
+                    ObservingParallelFor obs_pl{&pool4, 4u};
+                    const ParallelForFn pf_call_pl = tc.use_mt ? obs_pl.fn() : ParallelForFn{};
+
+                    poison_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+                    REQUIRE(enc.emit_repair_planes(c - T, qv, sc_probe_pl, pf_call_pl) ==
+                            Status::Ok);
+                    REQUIRE(sc_probe_pl.used() == mark_pl);
+                    if (expect_p5) {
+                        REQUIRE(sc_probe_pl.high_water_mark() == mark_pl);
+                        if (tc.use_mt) {
+                            REQUIRE(obs_pl.calls.load(std::memory_order_relaxed) >= 1u);
+                            REQUIRE(obs_pl.max_count.load(std::memory_order_relaxed) >= size_t{2u});
+                        }
+                    } else {
+                        REQUIRE(sc_probe_pl.high_water_mark() > mark_pl);
+                    }
+                    check_planes(p0, p1, p2, p3, o0, o1, o2, o3);
+
+                    poison_planes(p0, p1, p2, p3, ot0, ot1, ot2, ot3);
+                    REQUIRE(enc.emit_repair_planes(c_tail - T, qv, zero_scr) == Status::Ok);
+                    check_planes(p0, p1, p2, p3, ot0, ot1, ot2, ot3);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 23c. Fused 2/3-Stage Upper Zeta Rebase Oracle Parity:
+    //      compact stride <= 4096 (S=1408, odd S=1409) & wide stride > 4096
+    //      (S=16384), across K in {1024, 4096, 16384}, direct & carry-0 C0
+    //      differential rebase (2->3, 14->15), 1T & 4T (pf4), and diverse
+    //      active-bit counts covering num_active % 3 in {0, 1, 2}.
+    // ------------------------------------------------------------------------
+    {
+        struct ZetaCase {
+            uint32_t K;
+            size_t S;
+            bool use_mt;
+        };
+        const ZetaCase z_cases[] = {
+            {1024u, 1408u, false},
+            {1024u, 1409u, true},
+            {4096u, 1408u, false},
+            {4096u, 1409u, true},
+            {4096u, 16384u, false},  // wide stride > 4096 -> 1-stage fallback
+            {16384u, 1408u, false},  // 3-stage inner tiles + 2-stage outer stages!
+            {16384u, 1408u, true},   // 4T row-parallel + dual-zeta parallel
+        };
+        // Epochs with diverse active-bit counts & carry-0 differential transitions (2->3, 14->15)
+        const uint32_t epochs[] = {1u, 2u, 3u, 7u, 14u, 15u, 31u, 0x3B5Au};
+
+        for (const ZetaCase& tc : z_cases) {
+            const uint32_t K = tc.K;
+            const size_t S = tc.S;
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const uint32_t log_t = floor_log2(T);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x23C00000ull ^ (uint64_t(K) << 12u) ^ S);
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(K, S, 1u,
+                                                                      FountainCachePolicy::Full));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf4) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            std::vector<uint8_t> bbuf(256u * wl), oracle(wl);
+            std::vector<uint8_t*> bptrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) bptrs[i] = bbuf.data() + i * wl;
+            const ParallelForFn pf_call = tc.use_mt ? pf4 : ParallelForFn{};
+
+            for (uint32_t ep : epochs) {
+                const uint32_t c0 = (ep << 16u) + 512u;
+                sc.reset();
+                REQUIRE(enc.emit_repair_batch(c0 - T, 256u, bptrs.data(), sc, pf_call) ==
+                        Status::Ok);
+                for (uint32_t off : {uint32_t{0u}, uint32_t{137u}, uint32_t{255u}}) {
+                    eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, c0 + off, oracle.data());
+                    REQUIRE(std::memcmp(bptrs[off], oracle.data(), wl) == 0);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 23d. Sorted-Set Bypass in emit_repair_set:
+    //      full independent direct oracle & per-slot complement-canary proof on
+    //      EVERY distinct index and EVERY duplicate slot (both separate & aliased
+    //      final duplicate pointers, incl. Tier-8 trailing bytes on S=37), plus
+    //      count={0,1}, all-equal duplicates, MT & const parity, and exact-byte
+    //      mixed-tier tight-scratch boundary (8831 B fail / 8832 B pass)!
+    // ------------------------------------------------------------------------
+    {
+        struct SetCase {
+            uint32_t K;
+            size_t S;
+            std::vector<uint32_t> asc_indices;
+        };
+
+        std::vector<uint32_t> set_507;
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            if ((i & 1u) == 0u || i == 1u) set_507.push_back(i);
+        }
+        for (uint32_t i = 512u; i < 1012u && set_507.size() < 507u; i += 2u) {
+            set_507.push_back(i);
+        }
+
+        std::vector<uint32_t> set_sparse;
+        for (uint32_t b = 0u; b < 20u; ++b) {
+            set_sparse.push_back(b * 1024u + (b * 17u) % 1024u);
+            set_sparse.push_back(b * 1024u + (b * 17u + 500u) % 1024u);
+        }
+        std::sort(set_sparse.begin(), set_sparse.end());
+
+        std::vector<uint32_t> set_mixed = {
+            0u, 3u, 63u, 191u,           // Tier 8 (coords 64..255, wl=37 < wl_max=40!)
+            192u, 255u, 4096u, 65471u,   // Tier 16 (coords 256..65535)
+            65472u, 131072u, 0xFFFFFFFFu - 64u,  // Tier 32 (up to 0xFFFFFFFF!)
+        };
+
+        const SetCase set_cases[] = {
+            {1024u, 1408u, set_507},
+            {1024u, 1409u, set_sparse},
+            {64u, 37u, set_mixed},
+        };
+
+        for (const SetCase& tc : set_cases) {
+            const uint32_t K = tc.K;
+            const size_t S = tc.S;
+            const uint32_t T = FountainEncoder::domain_size(K);
+            const uint32_t log_t = floor_log2(T);
+            const size_t wl_max = FountainEncoder::max_repair_wire_bytes(S);
+            const size_t slot_stride = wl_max + size_t{8u};
+            BlockFixture fx;
+            fx.init(K, S, 0x23D00000ull ^ (uint64_t(K) << 12u) ^ S);
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            // Precompute direct independent oracle & exact wire length for EVERY distinct index!
+            const uint32_t n = static_cast<uint32_t>(tc.asc_indices.size());
+            std::vector<std::vector<uint8_t>> oracles(n, std::vector<uint8_t>(wl_max));
+            std::vector<size_t> wls(n);
+            for (uint32_t i = 0u; i < n; ++i) {
+                const uint32_t ridx = tc.asc_indices[i];
+                wls[i] = FountainEncoder::packet_wire_bytes(S, K, K + ridx);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + ridx, oracles[i].data());
+            }
+
+            auto poison_slots = [&](std::vector<uint8_t>& slab,
+                                    const std::vector<uint32_t>& oracle_map,
+                                    uint8_t base_can) noexcept {
+                for (size_t s = 0u; s < oracle_map.size(); ++s) {
+                    const uint32_t oi = oracle_map[s];
+                    const size_t wl = wls[oi];
+                    const uint8_t can = static_cast<uint8_t>(base_can ^ static_cast<uint8_t>(s));
+                    uint8_t* const dst = slab.data() + s * slot_stride;
+                    for (size_t b = 0u; b < wl; ++b) {
+                        dst[b] = static_cast<uint8_t>(oracles[oi][b] ^ uint8_t{0xFFu});
+                    }
+                    for (size_t b = wl; b < slot_stride; ++b) {
+                        dst[b] = can;
+                    }
+                }
+            };
+            auto verify_slots = [&](const std::vector<uint8_t>& slab,
+                                    const std::vector<uint32_t>& oracle_map,
+                                    uint8_t base_can) noexcept {
+                for (size_t s = 0u; s < oracle_map.size(); ++s) {
+                    const uint32_t oi = oracle_map[s];
+                    const size_t wl = wls[oi];
+                    const uint8_t can = static_cast<uint8_t>(base_can ^ static_cast<uint8_t>(s));
+                    const uint8_t* const dst = slab.data() + s * slot_stride;
+                    REQUIRE(std::memcmp(dst, oracles[oi].data(), wl) == 0);
+                    // Verifies Tier-8 trailing slack bytes [wl, wl_max) AND 8B guard canary!
+                    for (size_t b = wl; b < slot_stride; ++b) {
+                        REQUIRE(dst[b] == can);
+                    }
+                }
+            };
+
+            Workspace sc(FountainEncoder::required_emit_set_scratch_bytes(K, S, n + 4u, 4u));
+
+            // 1. Strictly ascending (mutable 1T, const 1T, mutable 4T, const 4T),
+            //    reversed, and adjacent-swap — EVERY slot verified against direct oracle + canary!
+            std::vector<uint32_t> id_map(n), rev_map(n), swap_map(n);
+            std::vector<uint32_t> rev_idx(n), swap_idx = tc.asc_indices;
+            for (uint32_t i = 0u; i < n; ++i) {
+                id_map[i] = i;
+                rev_map[i] = n - 1u - i;
+                rev_idx[i] = tc.asc_indices[n - 1u - i];
+                swap_map[i] = i;
+            }
+            std::swap(swap_idx[n - 2u], swap_idx[n - 1u]);
+            std::swap(swap_map[n - 2u], swap_map[n - 1u]);
+
+            std::vector<uint8_t> slab(n * slot_stride);
+            std::vector<uint8_t*> ptrs(n);
+            for (uint32_t i = 0u; i < n; ++i) ptrs[i] = slab.data() + i * slot_stride;
+
+            // (a) Strictly ascending mutable 1T
+            poison_slots(slab, id_map, uint8_t{0x11u});
+            sc.reset();
+            REQUIRE(enc.emit_repair_set(tc.asc_indices.data(), n, ptrs.data(), sc) == Status::Ok);
+            verify_slots(slab, id_map, uint8_t{0x11u});
+
+            // (b) Strictly ascending const 1T
+            poison_slots(slab, id_map, uint8_t{0x22u});
+            sc.reset();
+            REQUIRE(std::as_const(enc).emit_repair_set(tc.asc_indices.data(), n, ptrs.data(), sc) ==
+                    Status::Ok);
+            verify_slots(slab, id_map, uint8_t{0x22u});
+
+            // (c) Strictly ascending mutable 4T & const 4T
+            poison_slots(slab, id_map, uint8_t{0x33u});
+            sc.reset();
+            REQUIRE(enc.emit_repair_set(tc.asc_indices.data(), n, ptrs.data(), sc, pf4) ==
+                    Status::Ok);
+            verify_slots(slab, id_map, uint8_t{0x33u});
+
+            poison_slots(slab, id_map, uint8_t{0x44u});
+            sc.reset();
+            REQUIRE(std::as_const(enc).emit_repair_set(tc.asc_indices.data(), n, ptrs.data(), sc,
+                                                       pf4) == Status::Ok);
+            verify_slots(slab, id_map, uint8_t{0x44u});
+
+            // (d) Reversed order (forces full std::sort)
+            poison_slots(slab, rev_map, uint8_t{0x55u});
+            sc.reset();
+            REQUIRE(enc.emit_repair_set(rev_idx.data(), n, ptrs.data(), sc) == Status::Ok);
+            verify_slots(slab, rev_map, uint8_t{0x55u});
+
+            // (e) Adjacent-swap only at final pair (breaks order at index n-1)
+            poison_slots(slab, swap_map, uint8_t{0x66u});
+            sc.reset();
+            REQUIRE(enc.emit_repair_set(swap_idx.data(), n, ptrs.data(), sc) == Status::Ok);
+            verify_slots(slab, swap_map, uint8_t{0x66u});
+
+            // 2. Nondecreasing with duplicates (start, middle, end): verify EVERY SINGLE physical
+            //    slot (all `nd` slots!) for BOTH separate destination buffers AND aliased tail ptr!
+            std::vector<uint32_t> dup_idx, dup_map;
+            dup_idx.push_back(tc.asc_indices.front());
+            dup_map.push_back(0u);
+            for (uint32_t i = 0u; i < n; ++i) {
+                dup_idx.push_back(tc.asc_indices[i]);
+                dup_map.push_back(i);
+                if (i == n / 2u) {
+                    dup_idx.push_back(tc.asc_indices[i]);
+                    dup_map.push_back(i);
+                }
+            }
+            dup_idx.push_back(tc.asc_indices.back());
+            dup_map.push_back(n - 1u);
+            const uint32_t nd = static_cast<uint32_t>(dup_idx.size());
+
+            // (a) All `nd` separate physical buffers — check every single slot 0..nd-1!
+            std::vector<uint8_t> dup_slab(nd * slot_stride);
+            std::vector<uint8_t*> p_dup(nd);
+            for (uint32_t i = 0u; i < nd; ++i) p_dup[i] = dup_slab.data() + i * slot_stride;
+            poison_slots(dup_slab, dup_map, uint8_t{0x77u});
+            sc.reset();
+            REQUIRE(enc.emit_repair_set(dup_idx.data(), nd, p_dup.data(), sc) == Status::Ok);
+            verify_slots(dup_slab, dup_map, uint8_t{0x77u});
+
+            // (b) Aliased final duplicate (`p_dup[nd - 1] == p_dup[nd - 2]`) — check all 0..nd-2!
+            std::vector<uint32_t> dup_map_alias(dup_map.begin(), dup_map.end() - 1);
+            poison_slots(dup_slab, dup_map_alias, uint8_t{0x88u});
+            p_dup[nd - 1u] = p_dup[nd - 2u];
+            sc.reset();
+            REQUIRE(enc.emit_repair_set(dup_idx.data(), nd, p_dup.data(), sc) == Status::Ok);
+            verify_slots(dup_slab, dup_map_alias, uint8_t{0x88u});
+
+            // 3. Edge counts: count == 0, count == 1, and all-equal duplicates [r0, r0, r0, r0]
+            REQUIRE(enc.emit_repair_set(nullptr, 0u, nullptr, zero_scr) == Status::Ok);
+            std::vector<uint32_t> one_map = {n / 2u};
+            std::vector<uint8_t> one_slab(slot_stride);
+            uint8_t* one_ptr = one_slab.data();
+            poison_slots(one_slab, one_map, uint8_t{0x99u});
+            sc.reset();
+            REQUIRE(enc.emit_repair_set(&tc.asc_indices[n / 2u], 1u, &one_ptr, sc) == Status::Ok);
+            verify_slots(one_slab, one_map, uint8_t{0x99u});
+
+            const uint32_t eq_r = tc.asc_indices[0u];
+            const uint32_t eq_idx[4] = {eq_r, eq_r, eq_r, eq_r};
+            std::vector<uint32_t> eq_map = {0u, 0u, 0u, 0u};
+            std::vector<uint8_t> eq_slab(4u * slot_stride);
+            uint8_t* eq_ptrs[4] = {eq_slab.data(), eq_slab.data() + slot_stride,
+                                   eq_slab.data() + 2u * slot_stride,
+                                   eq_slab.data() + 3u * slot_stride};
+            poison_slots(eq_slab, eq_map, uint8_t{0xAAu});
+            sc.reset();
+            REQUIRE(enc.emit_repair_set(eq_idx, 4u, eq_ptrs, sc) == Status::Ok);
+            verify_slots(eq_slab, eq_map, uint8_t{0xAAu});
+
+            // 4. Tight-scratch atomic non-mutation parity on strictly ascending vs unsorted,
+            //    plus exact-byte boundary (8831 B fail / 8832 B pass) on mixed-tier K=64 S=37!
+            Workspace tiny_sc(size_t{256u});
+            std::vector<uint8_t> sentinel(n * slot_stride, uint8_t{0x5Cu});
+            std::vector<uint8_t*> p_sent(n);
+            for (uint32_t i = 0u; i < n; ++i) p_sent[i] = sentinel.data() + i * slot_stride;
+            REQUIRE(enc.emit_repair_set(tc.asc_indices.data(), n, p_sent.data(), tiny_sc) ==
+                    Status::WorkspaceTooSmall);
+            for (uint8_t b : sentinel) REQUIRE(b == uint8_t{0x5Cu});
+            REQUIRE(enc.emit_repair_set(rev_idx.data(), n, p_sent.data(), tiny_sc) ==
+                    Status::WorkspaceTooSmall);
+            for (uint8_t b : sentinel) REQUIRE(b == uint8_t{0x5Cu});
+
+            if (K == 64u && S == 37u && n == 11u) {
+                // Exact mixed-tier minimum: metadata (192+64+64+64+256 = 640 B) +
+                // min_half_overall (32 * 64 * 4 = 8192 B) == 8832 B!
+                // Use Workspace::from_external so capacity is exact (unrounded) 8831 vs 8832 B.
+                alignas(kWorkspaceAlignment) std::array<uint8_t, 8832u> exact_buf{};
+                Workspace exact_fail = Workspace::from_external(exact_buf.data(), size_t{8831u});
+                REQUIRE(exact_fail.capacity() == size_t{8831u});
+                REQUIRE(enc.emit_repair_set(tc.asc_indices.data(), n, p_sent.data(), exact_fail) ==
+                        Status::WorkspaceTooSmall);
+                for (uint8_t b : sentinel) REQUIRE(b == uint8_t{0x5Cu});
+                exact_fail.reset();
+                REQUIRE(enc.emit_repair_set(rev_idx.data(), n, p_sent.data(), exact_fail) ==
+                        Status::WorkspaceTooSmall);
+                for (uint8_t b : sentinel) REQUIRE(b == uint8_t{0x5Cu});
+
+                Workspace exact_pass = Workspace::from_external(exact_buf.data(), size_t{8832u});
+                REQUIRE(exact_pass.capacity() == size_t{8832u});
+                poison_slots(slab, id_map, uint8_t{0xBBu});
+                REQUIRE(enc.emit_repair_set(tc.asc_indices.data(), n, ptrs.data(), exact_pass) ==
+                        Status::Ok);
+                verify_slots(slab, id_map, uint8_t{0xBBu});
+                exact_pass.reset();
+                poison_slots(slab, rev_map, uint8_t{0xCCu});
+                REQUIRE(enc.emit_repair_set(rev_idx.data(), n, ptrs.data(), exact_pass) ==
+                        Status::Ok);
+                verify_slots(slab, rev_map, uint8_t{0xCCu});
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 24: Pass-2 Surgical Closure Regressions
+//   - 24a (a63-2 P1-01): parallel_min_slab_bytes enforcement across ALL 3
+//       FountainEncoder parallel dispatch sites (flush_coset_wave_stateless
+//       non-tiled + tiled + multi-coset grouping, finalize_source streaming
+//       butterflies, and emit_repair_batch multi-block epoch dispatch), plus
+//       positive multi-worker dispatch controls when min_slab is satisfied.
+//   - 24b (a63-4 P1-C2): zero caller output pointer bit-patterns left inside
+//       external Workspace scratch after emit_repair_set across ALL 4 pointer-
+//       table paths (1c single-worker, 1a multi-block parallel, 1b column-slab
+//       parallel, and sparse Tier-2/Tier-3 try_emit_chunk_sparse normal +
+//       tight-scratch early-return fallback).
+//   - 24c (a63-2 P2-06 / P2-15): warm P5 maximum simultaneous contraction
+//       (num_hi = 256 && num_mid = 256) at K=65535, S in {128 packed, 65
+//       strided}, NoDfs, single_emit_cache_rows=1, repair_idx=0xFFFEFFFF
+//       (coord 0xFFFFFFFF), both emit_repair & emit_repair_planes with
+//       micro-cache eviction between them, complement poisoning, tail canaries,
+//       direct GF(2^32) oracle, and exact scratch HWM across host ISAs.
+// ============================================================================
+
+static void test_pass2_p1_and_p2_regressions() {
+    std::printf(
+        "[Test 24] Pass-2 regressions (P1-01 min_slab x3, P1-C2 scratch ptr zeroing, P2-15 max-P5)...\n");
+
+    using serval::ConstQuarterPlaneView;
+    using serval::FountainCachePolicy;
+    using serval::FountainConfig;
+    using serval::FountainEncoder;
+    using serval::IsaLevel;
+    using serval::ParallelForFn;
+    using serval::QuarterPlaneView;
+    using serval::Status;
+    using serval::ThreadPool;
+    using serval::Workspace;
+    using serval::floor_log2;
+    using serval::isa_supported;
+    using serval::quarter_plane_bytes;
+
+    ThreadPool pool2(2u);
+    ThreadPool pool4(4u);
+
+    auto reset_obs = [](ObservingParallelFor& obs) noexcept {
+        obs.calls.store(0u, std::memory_order_relaxed);
+        obs.max_count.store(0u, std::memory_order_relaxed);
+        obs.min_count.store(std::numeric_limits<size_t>::max(), std::memory_order_relaxed);
+    };
+
+    // ------------------------------------------------------------------------
+    // 24a. P1-01: parallel_min_slab_bytes across all 3 encoder dispatch sites
+    // ------------------------------------------------------------------------
+    {
+        // (1) flush_coset_wave_stateless: non-tiled (K=64, S=64) AND tiled (K=64, S=2048)
+        for (size_t S : {size_t{64u}, size_t{2048u}}) {
+            const uint32_t K = 64u;
+            const uint32_t start_ridx = 65472u;  // coord = 65536 (Tier 3)
+            const uint32_t count = 128u;         // 2 full 64-row cosets
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x24A10000ull ^ S);
+
+            // 1T ground-truth reference
+            Workspace ws_ref(
+                FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal));
+            Workspace sc_ref(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 1u, FountainCachePolicy::Minimal));
+            FountainEncoder enc_ref;
+            REQUIRE(enc_ref.reset(K, S, ws_ref, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc_ref.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            std::vector<uint8_t> ref_buf(count * wl);
+            std::vector<uint8_t*> ref_ptrs(count);
+            for (uint32_t i = 0u; i < count; ++i) ref_ptrs[i] = ref_buf.data() + i * wl;
+            REQUIRE(enc_ref.emit_repair_batch(start_ridx, count, ref_ptrs.data(), sc_ref) ==
+                    Status::Ok);
+
+            // (a) Negative check: min_slab = 1 MiB >> 4 KiB / 128 KiB per coset -> strictly serial!
+            FountainConfig cfg_hi{};
+            cfg_hi.max_parallel_threads = 2u;
+            cfg_hi.parallel_min_work_bytes = 1u;
+            cfg_hi.parallel_min_slab_bytes = size_t{1u} << 20u;
+
+            Workspace ws_hi(FountainEncoder::required_workspace_bytes(
+                K, S, cfg_hi, FountainCachePolicy::Minimal));
+            Workspace sc_hi(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 2u, FountainCachePolicy::Minimal));
+            FountainEncoder enc_hi;
+            REQUIRE(enc_hi.reset(K, S, ws_hi, cfg_hi, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc_hi.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            std::vector<uint8_t> got_buf(count * wl, uint8_t{0xC3u});
+            std::vector<uint8_t*> got_ptrs(count);
+            for (uint32_t i = 0u; i < count; ++i) got_ptrs[i] = got_buf.data() + i * wl;
+
+            ObservingParallelFor obs{&pool2, 2u};
+            sc_hi.reset();
+            REQUIRE(enc_hi.emit_repair_batch(start_ridx, count, got_ptrs.data(), sc_hi,
+                                             obs.fn()) == Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+            REQUIRE(std::memcmp(got_buf.data(), ref_buf.data(), count * wl) == 0);
+
+            // Const overload must also stay strictly serial!
+            std::fill(got_buf.begin(), got_buf.end(), uint8_t{0xC4u});
+            reset_obs(obs);
+            sc_hi.reset();
+            REQUIRE(std::as_const(enc_hi).emit_repair_batch(
+                        start_ridx, count, got_ptrs.data(), sc_hi, obs.fn()) == Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+            REQUIRE(std::memcmp(got_buf.data(), ref_buf.data(), count * wl) == 0);
+
+            // (b) Positive check: min_slab = K * S (exact 1 coset payload = 4 KiB / 128 KiB)
+            //     forces max_slabs == 1 < eff_coset_threads(2) -> try_coset_parallel == true,
+            //     disables Column-Tile Branch 2 and pack_pf fallback, guaranteeing ONLY
+            //     plan_coset_wave_workers (calls == 1, max_count == 2) fires on BOTH
+            //     non-tiled (S=64) and tiled (S=2048) paths (mutable & const)!
+            FountainConfig cfg_lo = cfg_hi;
+            cfg_lo.parallel_min_slab_bytes = static_cast<size_t>(K) * S;
+            Workspace ws_lo(FountainEncoder::required_workspace_bytes(
+                K, S, cfg_lo, FountainCachePolicy::Minimal));
+            Workspace sc_lo(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 2u, FountainCachePolicy::Minimal));
+            FountainEncoder enc_lo;
+            REQUIRE(enc_lo.reset(K, S, ws_lo, cfg_lo, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc_lo.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            std::fill(got_buf.begin(), got_buf.end(), uint8_t{0xC5u});
+            reset_obs(obs);
+            sc_lo.reset();
+            REQUIRE(enc_lo.emit_repair_batch(start_ridx, count, got_ptrs.data(), sc_lo,
+                                             obs.fn()) == Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) == 1u);
+            REQUIRE(obs.max_count.load(std::memory_order_relaxed) == size_t{2u});
+            REQUIRE(std::memcmp(got_buf.data(), ref_buf.data(), count * wl) == 0);
+
+            std::fill(got_buf.begin(), got_buf.end(), uint8_t{0xC6u});
+            reset_obs(obs);
+            sc_lo.reset();
+            REQUIRE(std::as_const(enc_lo).emit_repair_batch(
+                        start_ridx, count, got_ptrs.data(), sc_lo, obs.fn()) == Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) == 1u);
+            REQUIRE(obs.max_count.load(std::memory_order_relaxed) == size_t{2u});
+            REQUIRE(std::memcmp(got_buf.data(), ref_buf.data(), count * wl) == 0);
+        }
+
+        // (1c) flush_coset_wave_stateless contiguous grouping: 4 cosets x 4 KiB = 16 KiB,
+        //      min_slab = 8 KiB, 4T -> MUST group into EXACTLY 2 workers (not 4), mutable & const!
+        {
+            const uint32_t K = 64u;
+            const size_t S = 64u;
+            const uint32_t start_ridx = 65472u;
+            const uint32_t count = 256u;  // 4 cosets x 4,096 B
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x24A1C05Eull);
+
+            FountainConfig cfg{};
+            cfg.max_parallel_threads = 4u;
+            cfg.parallel_min_work_bytes = 1u;
+            cfg.parallel_min_slab_bytes = size_t{8192u};  // 2 cosets per worker
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(
+                K, S, cfg, FountainCachePolicy::Minimal));
+            Workspace sc(FountainEncoder::required_emit_scratch_bytes(
+                K, S, 4u, FountainCachePolicy::Minimal));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            std::vector<uint8_t> ref_buf(count * wl), got_buf(count * wl, uint8_t{0xD1u});
+            std::vector<uint8_t*> ref_ptrs(count), got_ptrs(count);
+            for (uint32_t i = 0u; i < count; ++i) {
+                ref_ptrs[i] = ref_buf.data() + i * wl;
+                got_ptrs[i] = got_buf.data() + i * wl;
+            }
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(start_ridx, count, ref_ptrs.data(), sc) == Status::Ok);
+
+            ObservingParallelFor obs4{&pool4, 4u};
+            sc.reset();
+            REQUIRE(enc.emit_repair_batch(start_ridx, count, got_ptrs.data(), sc, obs4.fn()) ==
+                    Status::Ok);
+            REQUIRE(obs4.calls.load(std::memory_order_relaxed) == 1u);
+            REQUIRE(obs4.max_count.load(std::memory_order_relaxed) == size_t{2u});
+            REQUIRE(std::memcmp(got_buf.data(), ref_buf.data(), count * wl) == 0);
+
+            std::fill(got_buf.begin(), got_buf.end(), uint8_t{0xD2u});
+            reset_obs(obs4);
+            sc.reset();
+            REQUIRE(std::as_const(enc).emit_repair_batch(
+                        start_ridx, count, got_ptrs.data(), sc, obs4.fn()) == Status::Ok);
+            REQUIRE(obs4.calls.load(std::memory_order_relaxed) == 1u);
+            REQUIRE(obs4.max_count.load(std::memory_order_relaxed) == size_t{2u});
+            REQUIRE(std::memcmp(got_buf.data(), ref_buf.data(), count * wl) == 0);
+        }
+
+        // (2) FountainEncoder::finalize_source streaming butterflies: K=3, S=64, Full, 2T
+        {
+            const uint32_t K = 3u;
+            const size_t S = 64u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x24A20003ull);
+
+            // Bulk encode_block reference
+            Workspace ws_ref(
+                FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc_ref(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 1u, FountainCachePolicy::Full));
+            FountainEncoder enc_ref;
+            REQUIRE(enc_ref.reset(K, S, ws_ref, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc_ref.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            std::vector<uint8_t> ref_rep(8u * wl);
+            std::vector<uint8_t*> ref_ptrs(8u);
+            for (uint32_t i = 0u; i < 8u; ++i) ref_ptrs[i] = ref_rep.data() + i * wl;
+            REQUIRE(enc_ref.emit_repair_batch(0u, 8u, ref_ptrs.data(), sc_ref) == Status::Ok);
+
+            // (a) Negative check: min_slab = 1 MiB -> finalize_source stays strictly serial!
+            FountainConfig cfg_hi{};
+            cfg_hi.max_parallel_threads = 2u;
+            cfg_hi.parallel_min_work_bytes = 1u;
+            cfg_hi.parallel_min_slab_bytes = size_t{1u} << 20u;
+
+            Workspace ws_hi(
+                FountainEncoder::required_workspace_bytes(K, S, cfg_hi, FountainCachePolicy::Full));
+            FountainEncoder enc_hi;
+            REQUIRE(enc_hi.reset(K, S, ws_hi, cfg_hi, FountainCachePolicy::Full) == Status::Ok);
+            for (uint32_t i = 0u; i < K; ++i) {
+                REQUIRE(enc_hi.add_source_packet(i, fx.src_ptrs[i]) == Status::Ok);
+            }
+            ObservingParallelFor obs{&pool2, 2u};
+            REQUIRE(enc_hi.finalize_source(obs.fn()) == Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+
+            std::vector<uint8_t> got_rep(8u * wl, uint8_t{0xE1u});
+            std::vector<uint8_t*> got_ptrs(8u);
+            for (uint32_t i = 0u; i < 8u; ++i) got_ptrs[i] = got_rep.data() + i * wl;
+            sc_ref.reset();
+            REQUIRE(enc_hi.emit_repair_batch(0u, 8u, got_ptrs.data(), sc_ref) == Status::Ok);
+            REQUIRE(std::memcmp(got_rep.data(), ref_rep.data(), 8u * wl) == 0);
+
+            // (b) Positive check: min_slab = 64 B -> stage st=1 (half=2) dispatches 2 workers!
+            FountainConfig cfg_lo = cfg_hi;
+            cfg_lo.parallel_min_slab_bytes = size_t{64u};
+            Workspace ws_lo(
+                FountainEncoder::required_workspace_bytes(K, S, cfg_lo, FountainCachePolicy::Full));
+            FountainEncoder enc_lo;
+            REQUIRE(enc_lo.reset(K, S, ws_lo, cfg_lo, FountainCachePolicy::Full) == Status::Ok);
+            for (uint32_t i = 0u; i < K; ++i) {
+                REQUIRE(enc_lo.add_source_packet(i, fx.src_ptrs[i]) == Status::Ok);
+            }
+            reset_obs(obs);
+            REQUIRE(enc_lo.finalize_source(obs.fn()) == Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) >= 1u);
+            REQUIRE(obs.max_count.load(std::memory_order_relaxed) == size_t{2u});
+
+            std::fill(got_rep.begin(), got_rep.end(), uint8_t{0xE2u});
+            sc_ref.reset();
+            REQUIRE(enc_lo.emit_repair_batch(0u, 8u, got_ptrs.data(), sc_ref) == Status::Ok);
+            REQUIRE(std::memcmp(got_rep.data(), ref_rep.data(), 8u * wl) == 0);
+        }
+
+        // (3) FountainEncoder::emit_repair_batch multi-block epoch dispatch:
+        //     K=1024, S=64, repair_idx=64512 (coord=65536), count=2048 (2 M-blocks x 64 KiB)
+        {
+            const uint32_t K = 1024u;
+            const size_t S = 64u;
+            const uint32_t start_ridx = 64512u;
+            const uint32_t count = 2048u;
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x24A31024ull);
+
+            // 1T reference
+            Workspace ws_ref(
+                FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Full));
+            Workspace sc_ref(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 1u, FountainCachePolicy::Full));
+            FountainEncoder enc_ref;
+            REQUIRE(enc_ref.reset(K, S, ws_ref, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc_ref.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            std::vector<uint8_t> ref_buf(count * wl);
+            std::vector<uint8_t*> ref_ptrs(count);
+            for (uint32_t i = 0u; i < count; ++i) ref_ptrs[i] = ref_buf.data() + i * wl;
+            REQUIRE(enc_ref.emit_repair_batch(start_ridx, count, ref_ptrs.data(), sc_ref) ==
+                    Status::Ok);
+
+            // (a) Negative check: min_slab = 1 MiB >> 64 KiB/M-block -> strictly serial!
+            FountainConfig cfg_hi{};
+            cfg_hi.max_parallel_threads = 2u;
+            cfg_hi.parallel_min_work_bytes = 1u;
+            cfg_hi.parallel_min_slab_bytes = size_t{1u} << 20u;
+
+            Workspace ws_hi(
+                FountainEncoder::required_workspace_bytes(K, S, cfg_hi, FountainCachePolicy::Full));
+            Workspace sc_hi(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 2u, FountainCachePolicy::Full));
+            FountainEncoder enc_hi;
+            REQUIRE(enc_hi.reset(K, S, ws_hi, cfg_hi, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc_hi.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            std::vector<uint8_t> got_buf(count * wl, uint8_t{0xF1u});
+            std::vector<uint8_t*> got_ptrs(count);
+            for (uint32_t i = 0u; i < count; ++i) got_ptrs[i] = got_buf.data() + i * wl;
+
+            ObservingParallelFor obs{&pool2, 2u};
+            sc_hi.reset();
+            REQUIRE(enc_hi.emit_repair_batch(start_ridx, count, got_ptrs.data(), sc_hi,
+                                             obs.fn()) == Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) == 0u);
+            REQUIRE(std::memcmp(got_buf.data(), ref_buf.data(), count * wl) == 0);
+
+            // (b) Positive check: min_slab = 65536 B == 1 M-block -> 2 workers STILL dispatch!
+            FountainConfig cfg_lo = cfg_hi;
+            cfg_lo.parallel_min_slab_bytes = size_t{65536u};
+            Workspace ws_lo(
+                FountainEncoder::required_workspace_bytes(K, S, cfg_lo, FountainCachePolicy::Full));
+            Workspace sc_lo(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 2u, FountainCachePolicy::Full));
+            FountainEncoder enc_lo;
+            REQUIRE(enc_lo.reset(K, S, ws_lo, cfg_lo, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(enc_lo.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+            std::fill(got_buf.begin(), got_buf.end(), uint8_t{0xF2u});
+            reset_obs(obs);
+            sc_lo.reset();
+            REQUIRE(enc_lo.emit_repair_batch(start_ridx, count, got_ptrs.data(), sc_lo,
+                                             obs.fn()) == Status::Ok);
+            REQUIRE(obs.calls.load(std::memory_order_relaxed) >= 1u);
+            REQUIRE(obs.max_count.load(std::memory_order_relaxed) >= size_t{2u});
+            REQUIRE(std::memcmp(got_buf.data(), ref_buf.data(), count * wl) == 0);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 24b. P1-C2: Zero caller output pointer bit-patterns retained in external
+    //      Workspace scratch after emit_repair_set across ALL 4 pointer paths!
+    // ------------------------------------------------------------------------
+    {
+        // Check every sizeof(uintptr_t)-aligned slot against the exact staged caller
+        // output pointers (all q_off + 64B-slab offsets), avoiding ILP32 range false
+        // positives while also rejecting any LP64 in-slab pointer bit-pattern.
+        auto assert_zero_caller_ptrs = [](const uint8_t* scratch_buf,
+                                          size_t scratch_len,
+                                          uint8_t* const* out_ptrs,
+                                          size_t out_count,
+                                          size_t plane_bytes,
+                                          const uint8_t* out_slab_begin,
+                                          size_t out_slab_bytes) noexcept {
+            std::vector<uintptr_t> staged;
+            staged.reserve(out_count * size_t{4u});
+            for (size_t i = 0u; i < out_count; ++i) {
+                const uintptr_t base = reinterpret_cast<uintptr_t>(out_ptrs[i]);
+                for (size_t q = 0u; q < size_t{4u}; ++q) {
+                    const uintptr_t qp = base + q * plane_bytes;
+                    for (size_t sb = 0u; sb < plane_bytes; sb += size_t{64u}) {
+                        staged.push_back(qp + sb);
+                    }
+                }
+            }
+            std::sort(staged.begin(), staged.end());
+            staged.erase(std::unique(staged.begin(), staged.end()), staged.end());
+
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(out_slab_begin);
+            const uintptr_t hi = lo + out_slab_bytes;
+            REQUIRE(hi > lo);
+            for (size_t off = 0u; off + sizeof(uintptr_t) <= scratch_len;
+                 off += sizeof(uintptr_t)) {
+                uintptr_t w = 0u;
+                std::memcpy(&w, scratch_buf + off, sizeof(uintptr_t));
+                REQUIRE(!std::binary_search(staged.begin(), staged.end(), w));
+                if constexpr (sizeof(uintptr_t) >= size_t{8u}) {
+                    REQUIRE(!(w >= lo && w < hi));
+                }
+            }
+        };
+
+        auto make_aligned_ext_buf = [](size_t bytes,
+                                       std::vector<uint8_t>& backing,
+                                       uint8_t*& aligned_ptr) noexcept {
+            backing.assign(bytes + size_t{128u}, uint8_t{0xA5u});
+            uintptr_t p = reinterpret_cast<uintptr_t>(backing.data());
+            const uintptr_t aligned = (p + uintptr_t{63u}) & ~uintptr_t{63u};
+            aligned_ptr = reinterpret_cast<uint8_t*>(aligned);
+            std::memset(aligned_ptr, 0xA5, bytes);
+        };
+
+        // Path 1c (single-worker fastpath target_ptrs) + Path 1a (multi-block parallel ptr_arr)
+        {
+            const uint32_t K = 64u, T = 64u, log_t = 6u;
+            const size_t S = 128u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x24B10064ull);
+
+            FountainConfig cfg{};
+            cfg.max_parallel_threads = 4u;
+            cfg.parallel_min_work_bytes = 1u;
+            cfg.parallel_min_slab_bytes = 64u;
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, cfg));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            // 8 distinct Tier-2 blocks x 3 repairs each = 24 repairs (max_blk_unique = 3 > 1)
+            std::vector<uint32_t> idxs;
+            for (uint32_t b = 4u; b < 12u; ++b) {
+                idxs.push_back(b * T + 1u);
+                idxs.push_back(b * T + 7u);
+                idxs.push_back(b * T + 29u);
+            }
+            const uint32_t n = static_cast<uint32_t>(idxs.size());
+            std::vector<uint8_t> out_slab(n * wl, uint8_t{0x5Au});
+            std::vector<uint8_t*> out_ptrs(n);
+            for (uint32_t i = 0u; i < n; ++i) out_ptrs[i] = out_slab.data() + i * wl;
+
+            const size_t sc_bytes = FountainEncoder::required_emit_set_scratch_bytes(K, S, n, 4u);
+            std::vector<uint8_t> backing;
+            uint8_t* ext_ptr = nullptr;
+
+            // 1c: single-worker mutable & const
+            for (int is_const = 0; is_const < 2; ++is_const) {
+                make_aligned_ext_buf(sc_bytes, backing, ext_ptr);
+                Workspace ext_ws = Workspace::from_external(ext_ptr, sc_bytes);
+                std::fill(out_slab.begin(), out_slab.end(), uint8_t{0x5Au});
+                const Status st = is_const
+                    ? std::as_const(enc).emit_repair_set(idxs.data(), n, out_ptrs.data(), ext_ws)
+                    : enc.emit_repair_set(idxs.data(), n, out_ptrs.data(), ext_ws);
+                REQUIRE(st == Status::Ok);
+                assert_zero_caller_ptrs(ext_ptr, sc_bytes, out_ptrs.data(), n, L, out_slab.data(),
+                                        out_slab.size());
+                std::vector<uint8_t> oracle(wl);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + idxs[n - 1u], oracle.data());
+                REQUIRE(std::memcmp(out_ptrs[n - 1u], oracle.data(), wl) == 0);
+            }
+
+            // 1a: multi-block parallel (calls == 1 && max_count == 4 uniquely proves Branch 1a!)
+            make_aligned_ext_buf(sc_bytes, backing, ext_ptr);
+            Workspace ext_ws = Workspace::from_external(ext_ptr, sc_bytes);
+            ObservingParallelFor obs4{&pool4, 4u};
+            std::fill(out_slab.begin(), out_slab.end(), uint8_t{0x5Bu});
+            REQUIRE(enc.emit_repair_set(idxs.data(), n, out_ptrs.data(), ext_ws, obs4.fn()) ==
+                    Status::Ok);
+            REQUIRE(obs4.calls.load(std::memory_order_relaxed) == 1u);
+            REQUIRE(obs4.max_count.load(std::memory_order_relaxed) == size_t{4u});
+            assert_zero_caller_ptrs(ext_ptr, sc_bytes, out_ptrs.data(), n, L, out_slab.data(),
+                                    out_slab.size());
+        }
+
+        // Path 1b (per-group column-slab parallel ptr_arr): single block, wide S=16384, 4T
+        {
+            const uint32_t K = 64u, T = 64u, log_t = 6u;
+            const size_t S = 16384u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x24B20064ull);
+
+            FountainConfig cfg{};
+            cfg.max_parallel_threads = 4u;
+            cfg.parallel_min_work_bytes = 1u;
+            cfg.parallel_min_slab_bytes = 64u;
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, cfg));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            const uint32_t idxs[4] = {4u * T + 1u, 4u * T + 9u, 4u * T + 21u, 4u * T + 45u};
+            std::vector<uint8_t> out_slab(4u * wl, uint8_t{0x6Au});
+            uint8_t* out_ptrs[4] = {out_slab.data(), out_slab.data() + wl,
+                                    out_slab.data() + 2u * wl, out_slab.data() + 3u * wl};
+
+            const size_t sc_bytes = FountainEncoder::required_emit_set_scratch_bytes(K, S, 4u, 4u);
+            std::vector<uint8_t> backing;
+            uint8_t* ext_ptr = nullptr;
+            make_aligned_ext_buf(sc_bytes, backing, ext_ptr);
+            Workspace ext_ws = Workspace::from_external(ext_ptr, sc_bytes);
+
+            ObservingParallelFor obs4{&pool4, 4u};
+            REQUIRE(enc.emit_repair_set(idxs, 4u, out_ptrs, ext_ws, obs4.fn()) == Status::Ok);
+            REQUIRE(obs4.calls.load(std::memory_order_relaxed) == 1u);
+            REQUIRE(obs4.max_count.load(std::memory_order_relaxed) == size_t{4u});
+            assert_zero_caller_ptrs(ext_ptr, sc_bytes, out_ptrs, 4u, L, out_slab.data(),
+                                    out_slab.size());
+            std::vector<uint8_t> oracle(wl);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + idxs[3], oracle.data());
+            REQUIRE(std::memcmp(out_ptrs[3], oracle.data(), wl) == 0);
+        }
+
+        // Path Sparse (try_emit_chunk_sparse tptrs[0..pg_count-1]): Tier 2 (pg_count=2) &
+        // Tier 3 (pg_count=1), across S=128 AND S=4096 (plane_bytes=1024 -> zero-scratch
+        // eval_point fallback across ALL SIMD ISAs, proving early-return tptrs wipe cannot be
+        // masked by subsequent legacy FFT scratch writes!), BOTH full-scratch AND tight fallback!
+        for (size_t S : {size_t{128u}, size_t{4096u}}) {
+            const uint32_t K = 512u, T = 512u, log_t = 9u;
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            BlockFixture fx;
+            fx.init(K, S, 0x24B30512ull ^ S);
+
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S));
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            for (uint32_t base_ridx : {uint32_t{0u}, uint32_t{65536u}}) {
+                const uint32_t n = 32u;  // 32 scattered blocks -> should_use_sparse_emit == true!
+                std::vector<uint32_t> idxs(n);
+                for (uint32_t b = 0u; b < n; ++b) {
+                    idxs[b] = base_ridx + b * T + ((b * 13u + 5u) & (T - 1u));
+                }
+                std::vector<uint8_t> out_slab(n * wl, uint8_t{0x7Au});
+                std::vector<uint8_t*> out_ptrs(n);
+                for (uint32_t i = 0u; i < n; ++i) out_ptrs[i] = out_slab.data() + i * wl;
+
+                // (a) Full scratch: try_emit_chunk_sparse succeeds
+                const size_t full_sc =
+                    FountainEncoder::required_emit_set_scratch_bytes(K, S, n, 1u);
+                std::vector<uint8_t> backing;
+                uint8_t* ext_ptr = nullptr;
+                make_aligned_ext_buf(full_sc, backing, ext_ptr);
+                Workspace ext_ws = Workspace::from_external(ext_ptr, full_sc);
+                REQUIRE(enc.emit_repair_set(idxs.data(), n, out_ptrs.data(), ext_ws) ==
+                        Status::Ok);
+                assert_zero_caller_ptrs(ext_ptr, full_sc, out_ptrs.data(), n, L, out_slab.data(),
+                                        out_slab.size());
+                std::vector<uint8_t> oracle(wl);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + idxs[0], oracle.data());
+                REQUIRE(std::memcmp(out_ptrs[0], oracle.data(), wl) == 0);
+                eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, T + idxs[n - 1u], oracle.data());
+                REQUIRE(std::memcmp(out_ptrs[n - 1u], oracle.data(), wl) == 0);
+
+                // (b) Tight scratch: enough for metadata + min_half_overall + coords + tptrs[pg],
+                //     forcing early `return false` inside try_emit_chunk_sparse -> per-block fallback!
+                //     Metadata <= 2 KiB, min_half_overall = 256 * 64 * 4 = 64 KiB, coords+tptrs <= 1 KiB.
+                const size_t tight_sc = size_t{72u} * size_t{1024u};
+                REQUIRE(tight_sc < full_sc);
+                make_aligned_ext_buf(tight_sc, backing, ext_ptr);
+                Workspace tight_ws = Workspace::from_external(ext_ptr, tight_sc);
+                std::fill(out_slab.begin(), out_slab.end(), uint8_t{0x7Bu});
+                REQUIRE(enc.emit_repair_set(idxs.data(), n, out_ptrs.data(), tight_ws) ==
+                        Status::Ok);
+                assert_zero_caller_ptrs(ext_ptr, tight_sc, out_ptrs.data(), n, L, out_slab.data(),
+                                        out_slab.size());
+                REQUIRE(std::memcmp(out_ptrs[n - 1u], oracle.data(), wl) == 0);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 24c. P2-15 (a63-2 P2-06): Warm P5 simultaneous maximum contraction
+    //      (epoch_log_rows=16, sub_log_n=0, hi_bits=8, mid_bits=8 ->
+    //       num_hi == 256 && num_mid == 256) at K=65535, S in {128, 65},
+    //      NoDfs, single_emit_cache_rows=1, repair_idx=0xFFFEFFFF (coord 0xFFFFFFFF)!
+    // ------------------------------------------------------------------------
+    {
+        const IsaLevel all_isas[] = {
+            IsaLevel::Scalar,
+            IsaLevel::Neon,
+            IsaLevel::Ssse3,
+            IsaLevel::Avx128,
+            IsaLevel::Avx2,
+            IsaLevel::Avx2Gfni,
+            IsaLevel::Avx512,
+            IsaLevel::Avx512Gfni,
+        };
+        auto expect_max_p5 = [](IsaLevel isa) noexcept -> bool {
+            // epoch_rows == 65536 >= 16384, 1T, plane_bytes in {17, 32} < 1024
+            return isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx2Gfni ||
+                   isa == IsaLevel::Avx512 || isa == IsaLevel::Avx2;
+        };
+
+        const uint32_t K = 65535u;
+        const uint32_t T = 65536u;
+        const uint32_t log_t = 16u;
+        const uint32_t target_ridx = 0xFFFEFFFFu;
+        const uint32_t target_coord = 0xFFFFFFFFu;
+        const uint32_t evict_ridx = 0xFFFE0101u;
+        constexpr size_t kCanaryBytes = 16u;
+
+        for (size_t S : {size_t{128u}, size_t{65u}}) {
+            const size_t L = quarter_plane_bytes(S);
+            const size_t wl = FountainEncoder::max_repair_wire_bytes(S);
+            REQUIRE(wl == size_t{4u} * L);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x24C0FFFFull ^ S);
+
+            FountainConfig cfg{};
+            cfg.single_emit_cache_rows = 1u;
+
+            Workspace ws(
+                FountainEncoder::required_workspace_bytes(K, S, cfg, FountainCachePolicy::NoDfs));
+            const size_t sc_cap = 64u + FountainEncoder::required_emit_scratch_bytes(
+                                            K, S, 1u, FountainCachePolicy::NoDfs);
+            Workspace sc_prime(sc_cap);
+            FountainEncoder enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pool4.parallel_for_fn()) == Status::Ok);
+            const ConstQuarterPlaneView poly = enc.polynomial_planes();
+
+            // Direct GF(2^32) oracle for coord 0xFFFFFFFF (Tier 3 wire = [P0|P1|P2|P3])
+            std::vector<uint8_t> oracle(wl);
+            eval_poly_direct_gf32_oracle(poly, K, T, log_t, S, target_coord, oracle.data());
+
+            std::vector<uint8_t> got(wl + kCanaryBytes);
+            // Prime epoch 65535 with 16 scattered emissions starting at 0xFFFE0000 spaced 128 apart
+            for (uint32_t h = 0u; h < 16u; ++h) {
+                sc_prime.reset();
+                REQUIRE(enc.emit_repair(0xFFFE0000u + h * 128u, got.data(), sc_prime) ==
+                        Status::Ok);
+            }
+
+            std::vector<uint8_t> p0(L + kCanaryBytes), p1(L + kCanaryBytes),
+                p2(L + kCanaryBytes), p3(L + kCanaryBytes);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L, L};
+
+            for (IsaLevel isa : all_isas) {
+                if (!isa_supported(isa)) {
+                    continue;
+                }
+                serval::ScopedIsaOverride isa_guard(isa);
+                const bool expect_p5 = expect_max_p5(isa);
+
+                // (1) Evict micro-cache -> test emit_repair at 0xFFFEFFFF (coord 0xFFFFFFFF)
+                sc_prime.reset();
+                REQUIRE(enc.emit_repair(evict_ridx, got.data(), sc_prime) == Status::Ok);
+
+                Workspace sc_wire(sc_cap);
+                REQUIRE(sc_wire.alloc_bytes(64u, 64u) != nullptr);
+                const size_t mark_w = sc_wire.used();
+
+                for (size_t b = 0u; b < wl; ++b) {
+                    got[b] = static_cast<uint8_t>(oracle[b] ^ uint8_t{0xFFu});
+                }
+                for (size_t b = wl; b < wl + kCanaryBytes; ++b) {
+                    got[b] = uint8_t{0x9Du};
+                }
+                REQUIRE(enc.emit_repair(target_ridx, got.data(), sc_wire) == Status::Ok);
+                REQUIRE(sc_wire.used() == mark_w);
+                if (expect_p5) {
+                    REQUIRE(sc_wire.high_water_mark() == mark_w);
+                } else {
+                    REQUIRE(sc_wire.high_water_mark() > mark_w);
+                }
+                REQUIRE(std::memcmp(got.data(), oracle.data(), wl) == 0);
+                for (size_t b = wl; b < wl + kCanaryBytes; ++b) {
+                    REQUIRE(got[b] == uint8_t{0x9Du});
+                }
+
+                // (2) Re-evict micro-cache -> test emit_repair_planes at 0xFFFEFFFF!
+                sc_prime.reset();
+                REQUIRE(enc.emit_repair(evict_ridx, got.data(), sc_prime) == Status::Ok);
+
+                Workspace sc_pl(sc_cap);
+                REQUIRE(sc_pl.alloc_bytes(64u, 64u) != nullptr);
+                const size_t mark_p = sc_pl.used();
+
+                std::vector<uint8_t>* const pvecs[4] = {&p0, &p1, &p2, &p3};
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    for (size_t b = 0u; b < L; ++b) {
+                        (*pvecs[q])[b] = static_cast<uint8_t>(oracle[q * L + b] ^ uint8_t{0xFFu});
+                    }
+                    for (size_t b = L; b < L + kCanaryBytes; ++b) {
+                        (*pvecs[q])[b] = static_cast<uint8_t>(0xB0u + q);
+                    }
+                }
+                REQUIRE(enc.emit_repair_planes(target_ridx, qv, sc_pl) == Status::Ok);
+                REQUIRE(sc_pl.used() == mark_p);
+                if (expect_p5) {
+                    REQUIRE(sc_pl.high_water_mark() == mark_p);
+                } else {
+                    REQUIRE(sc_pl.high_water_mark() > mark_p);
+                }
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    REQUIRE(std::memcmp(pvecs[q]->data(), oracle.data() + q * L, L) == 0);
+                    for (size_t b = L; b < L + kCanaryBytes; ++b) {
+                        REQUIRE((*pvecs[q])[b] == static_cast<uint8_t>(0xB0u + q));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_wave_d_f3_alt_and_f2_a() {
+    using namespace serval;
+    std::printf("[Test 25] Wave D Track D-1: F3-Alt Incremental Epoch Rebase & F2-A FountainRandomRepairIndex...\n");
+
+    // 25a. F3-Alt default-off +0 B persistent RAM invariant & Minimal policy guard.
+    {
+        FountainConfig def_cfg{};
+        REQUIRE(def_cfg.incremental_epoch_rebase == false);
+        FountainConfig inc_cfg{};
+        inc_cfg.incremental_epoch_rebase = true;
+
+        for (uint32_t K : {1u, 17u, 512u, 16384u, 65536u}) {
+            for (size_t S : {size_t{1u}, size_t{65u}, size_t{1408u}, size_t{1409u}}) {
+                for (FountainCachePolicy pol : {FountainCachePolicy::Full,
+                                                FountainCachePolicy::NoDfs,
+                                                FountainCachePolicy::Minimal}) {
+                    const size_t r_def = FountainEncoder::required_workspace_bytes(K, S, def_cfg, pol);
+                    const size_t r_pol = FountainEncoder::required_workspace_bytes(K, S, pol);
+                    REQUIRE(r_def == r_pol);
+                }
+                // Minimal has no epoch_dual_ => incremental_epoch_rebase adds +0 B persistent RAM!
+                const size_t r_min_off =
+                    FountainEncoder::required_workspace_bytes(K, S, def_cfg, FountainCachePolicy::Minimal);
+                const size_t r_min_on =
+                    FountainEncoder::required_workspace_bytes(K, S, inc_cfg, FountainCachePolicy::Minimal);
+                REQUIRE(r_min_on == r_min_off);
+
+                if (K >= 2u) {
+                    const size_t r_full_off =
+                        FountainEncoder::required_workspace_bytes(K, S, def_cfg, FountainCachePolicy::Full);
+                    const size_t r_full_on =
+                        FountainEncoder::required_workspace_bytes(K, S, inc_cfg, FountainCachePolicy::Full);
+                    REQUIRE(r_full_on > r_full_off);
+                }
+            }
+        }
+    }
+
+    // 25b. F3-Alt multi-epoch bit-exact streaming across Full, NoDfs, Minimal, odd-S,
+    //      epoch 0->1 & prepared 1->2 straddles, K=16K Full epoch-3 TDM/use_c0_oop,
+    //      K=32,769 fused_fft_in_next + in-place c==0 + mid-Phase-3 early jump, K=65,537 outer_h=2,
+    //      wide_col_strip (S=65536), NoDfs sequential single-packet across epoch boundary (P1-3),
+    //      mid-epoch move ctor/assign + streaming finalize_source vs independent fresh encoder,
+    //      backward/random seek, 0xFFFFFFFF horizon, and activation counter proofs!
+    {
+        ThreadPool pool(4u);
+        ObservingParallelFor obs{};
+        obs.pool = &pool;
+        obs.advertised_threads = 4u;
+        const ParallelForFn pf = obs.fn();
+
+        struct IncSpec {
+            uint32_t K;
+            size_t S;
+            FountainCachePolicy pol;
+            uint32_t n_ep;
+            bool check_early_p3_jump;
+        };
+        const IncSpec specs[] = {
+            {1u, 13u, FountainCachePolicy::Full, 0u, false},
+            {64u, 65u, FountainCachePolicy::Full, 3u, false},
+            {512u, 1408u, FountainCachePolicy::Full, 3u, false},
+            {512u, 1409u, FountainCachePolicy::NoDfs, 3u, false},
+            {1024u, 1408u, FountainCachePolicy::Minimal, 3u, false},
+            // K=16,384 Full: n_ep=3 activates epoch 3 (use_c0_oop + TDM reb_len=5632)!
+            {16384u, 1408u, FountainCachePolicy::Full, 3u, false},
+            {16384u, 1409u, FountainCachePolicy::NoDfs, 3u, false},
+            // K=32,769 Full (log_t=16): 5 epochs -> fused_fft_in_next + use_epoch_dual_for_rebase
+            // + in-place c==0 (epoch 4->5) + mid-Phase-3 early epoch jump!
+            {32769u, 69u, FountainCachePolicy::Full, 5u, true},
+            // K=65,537 Full (log_t=17): multi-chunk outer_h=2 + fused_fft_in_next!
+            {65537u, 69u, FountainCachePolicy::Full, 3u, false},
+        };
+
+        for (const IncSpec& sp : specs) {
+            BlockFixture fx;
+            fx.init(sp.K, sp.S, 0xD1F30001ull ^ (uint64_t(sp.K) << 12u) ^ sp.S ^ uint64_t(sp.pol));
+
+            FountainConfig cfg{};
+            cfg.incremental_epoch_rebase = true;
+            const size_t ws_bytes = FountainEncoder::required_workspace_bytes(sp.K, sp.S, cfg, sp.pol);
+            const size_t sc_bytes = std::max(
+                FountainEncoder::required_emit_scratch_bytes(sp.K, sp.S, 4u, sp.pol),
+                FountainEncoder::required_const_emit_scratch_bytes(sp.K, sp.S, 4u));
+            Workspace ws(ws_bytes);
+            Workspace sc(sc_bytes);
+            FountainEncoder enc;
+            REQUIRE(enc.reset(sp.K, sp.S, ws, cfg, sp.pol) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data(), pf) == Status::Ok);
+            const FountainEncoder& cenc = enc;
+            const uint32_t T = enc.domain_size();
+            const uint32_t max_r = FountainEncoder::max_repair_count(sp.K);
+            const size_t max_wl = (sp.S + 3u) & ~size_t{3u};
+
+            constexpr uint32_t kBatch = 256u;
+            std::vector<uint8_t> out_buf(size_t{kBatch} * max_wl);
+            std::vector<uint8_t*> out_ptrs(kBatch);
+            for (uint32_t i = 0u; i < kBatch; ++i) {
+                out_ptrs[i] = out_buf.data() + static_cast<size_t>(i) * max_wl;
+            }
+            std::vector<uint8_t> ref_pkt(max_wl);
+            std::vector<uint8_t> got_pkt(max_wl);
+
+            auto verify_pkt = [&](uint32_t ridx, const uint8_t* got) {
+                size_t ref_len = 0u;
+                REQUIRE(cenc.emit_repair(ridx, ref_pkt.data(), sc, &ref_len) == Status::Ok);
+                REQUIRE(ref_len == FountainEncoder::repair_wire_bytes_for_index(sp.S, sp.K, ridx));
+                REQUIRE(std::memcmp(got, ref_pkt.data(), ref_len) == 0);
+            };
+
+            if (sp.n_ep > 0u) {
+                // Stream across epoch 0 -> 1 boundary straddling 65536 (when T < 65536)
+                const uint32_t straddle_coord = 65536u - 100u;
+                if (straddle_coord >= T) {
+                    const uint32_t sr = straddle_coord - T;
+                    REQUIRE(enc.emit_repair_batch(sr, kBatch, out_ptrs.data(), sc, pf) == Status::Ok);
+                    verify_pkt(sr, out_ptrs[0]);
+                    verify_pkt(sr + 99u, out_ptrs[99]);
+                    verify_pkt(sr + 100u, out_ptrs[100]);
+                    verify_pkt(sr + 255u, out_ptrs[255]);
+                }
+
+                // Stream sp.n_ep complete Tier-3 epochs and prove incremental activations occurred!
+                const uint32_t ep0 = std::max<uint32_t>(1u, T >> 16u);
+                {
+                    ScopedEncDiag diag;
+                    for (uint32_t e = 0u; e < sp.n_ep; ++e) {
+                        const uint32_t ec = (ep0 + e) << 16u;
+                        for (uint32_t b = 0u; b < 256u; ++b) {
+                            const uint32_t ridx = (ec + b * kBatch) - T;
+                            REQUIRE(enc.emit_repair_batch(ridx, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                            if (b == 0u || b == 64u || b == 128u || b == 192u || b == 255u) {
+                                verify_pkt(ridx, out_ptrs[0]);
+                                verify_pkt(ridx + 255u, out_ptrs[255]);
+                            }
+                        }
+                    }
+                    if (sp.pol != FountainCachePolicy::Minimal && T >= 512u) {
+                        if (sp.pol == FountainCachePolicy::Full && T >= 65536u) {
+                            REQUIRE_ENC_DIAG(
+                                serval::detail::fountain_enc_diag_get(kEncDiagIncActivateFused) >=
+                                static_cast<uint64_t>(sp.n_ep - 1u));
+                        } else {
+                            REQUIRE_ENC_DIAG(
+                                serval::detail::fountain_enc_diag_get(kEncDiagIncActivateCanon) >=
+                                static_cast<uint64_t>(sp.n_ep - 1u));
+                            if (sp.pol == FountainCachePolicy::Full && T >= 512u && T < 65536u) {
+                                REQUIRE_ENC_DIAG(
+                                    serval::detail::fountain_enc_diag_get(kEncDiagIncActivateDfs) >=
+                                    uint64_t{4u});
+                            }
+                        }
+                    }
+                }
+
+                // Prepared Tier-3 intra-batch straddle across (ep0 + n_ep) -> (ep0 + n_ep + 1):
+                // stream last half of epoch (ep0 + n_ep - 1) is already done; cross cleanly via straddle!
+                if (sp.K == 512u || sp.K == 16384u) {
+                    const uint32_t ep_str = ep0 + sp.n_ep;
+                    const uint32_t ec_pre = (ep_str - 1u) << 16u;
+                    for (uint32_t b = 0u; b < 255u; ++b) {
+                        const uint32_t ridx = (ec_pre + b * kBatch) - T;
+                        REQUIRE(enc.emit_repair_batch(ridx, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                    }
+                    const uint32_t sr = ((ep_str << 16u) - 100u) - T;
+                    REQUIRE(enc.emit_repair_batch(sr, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                    verify_pkt(sr, out_ptrs[0]);
+                    verify_pkt(sr + 99u, out_ptrs[99]);
+                    verify_pkt(sr + 100u, out_ptrs[100]);
+                    verify_pkt(sr + 255u, out_ptrs[255]);
+                }
+
+                // Mid-Phase-3 early epoch jump (wrote_canonical_to_epoch_dual && !rebase_ready):
+                if (sp.check_early_p3_jump) {
+                    const uint32_t ep_mid = ep0 + sp.n_ep;
+                    const uint32_t ec_mid = ep_mid << 16u;
+                    for (uint32_t b = 0u; b < 180u; ++b) {
+                        const uint32_t ridx = (ec_mid + b * kBatch) - T;
+                        REQUIRE(enc.emit_repair_batch(ridx, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                    }
+                    // Jump straight to next epoch while Phase-3 FFT is partway through next_dual!
+                    const uint32_t jump_r = ((ep_mid + 1u) << 16u) - T;
+                    REQUIRE(enc.emit_repair_batch(jump_r, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                    verify_pkt(jump_r, out_ptrs[0]);
+                    verify_pkt(jump_r + 255u, out_ptrs[255]);
+                }
+
+                // Mid-epoch start (off = 1000)
+                const uint32_t mid_c = ((ep0 + sp.n_ep + 2u) << 16u) + 1000u;
+                REQUIRE(enc.emit_repair_batch(mid_c - T, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                verify_pkt(mid_c - T, out_ptrs[0]);
+                verify_pkt(mid_c - T + 255u, out_ptrs[255]);
+
+                // Mixed single-packet emit_repair + emit_repair_batch (tests NoDfs wf_active safety!)
+                const uint32_t mix_ep = (ep0 + sp.n_ep + 3u) << 16u;
+                size_t got_len = 0u;
+                REQUIRE(enc.emit_repair(mix_ep - T, got_pkt.data(), sc, &got_len) == Status::Ok);
+                REQUIRE(got_len == FountainEncoder::repair_wire_bytes_for_index(sp.S, sp.K, mix_ep - T));
+                verify_pkt(mix_ep - T, got_pkt.data());
+                REQUIRE(enc.emit_repair_batch(mix_ep - T + 1u, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                verify_pkt(mix_ep - T + 1u, out_ptrs[0]);
+                verify_pkt(mix_ep - T + 256u, out_ptrs[255]);
+
+                // Backward seek & random epoch jump recovery
+                const uint32_t back_r = ((ep0 << 16u) + 512u) - T;
+                REQUIRE(enc.emit_repair_batch(back_r, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                verify_pkt(back_r, out_ptrs[0]);
+                verify_pkt(back_r + 17u, out_ptrs[17]);
+
+                // Terminal 0xFFFFFFFF horizon (cur_epoch == 0xFFFF must not wrap!)
+                const uint32_t horiz_start = max_r - kBatch;
+                REQUIRE(enc.emit_repair_batch(horiz_start, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                verify_pkt(horiz_start, out_ptrs[0]);
+                verify_pkt(max_r - 1u, out_ptrs[kBatch - 1u]);
+            }
+
+            // (2) Mid-epoch move ctor + move assignment BEFORE re-encode, then streaming
+            //     add_source_packet() + finalize_source() + batch=1 sequential emit_repair &
+            //     emit_repair_planes compared against an INDEPENDENT fresh encoder!
+            if (sp.K == 512u && sp.pol == FountainCachePolicy::Full) {
+                // Build independent fresh oracle for fx
+                Workspace ref_ws1(FountainEncoder::required_workspace_bytes(sp.K, sp.S, FountainCachePolicy::Minimal));
+                FountainEncoder ref_enc1;
+                REQUIRE(ref_enc1.reset(sp.K, sp.S, ref_ws1, FountainCachePolicy::Minimal) == Status::Ok);
+                REQUIRE(ref_enc1.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                const FountainEncoder& cref1 = ref_enc1;
+
+                // Stream 128 batches into epoch 10 (mid-flight incremental rebase!), move-construct,
+                // stream 64 batches, move-assign, finish epoch 10 & cross into epoch 11!
+                const uint32_t m_ep = 10u;
+                const uint32_t m_ec = m_ep << 16u;
+                ScopedEncDiag diag_mv;
+                for (uint32_t b = 0u; b < 128u; ++b) {
+                    REQUIRE(enc.emit_repair_batch((m_ec + b * kBatch) - T, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                }
+                FountainEncoder mv1(std::move(enc));
+                REQUIRE(!enc.initialized());
+                for (uint32_t b = 128u; b < 192u; ++b) {
+                    const uint32_t ridx = (m_ec + b * kBatch) - T;
+                    REQUIRE(mv1.emit_repair_batch(ridx, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                    if (b == 128u) {
+                        size_t rl = 0u;
+                        REQUIRE(cref1.emit_repair(ridx, ref_pkt.data(), sc, &rl) == Status::Ok);
+                        REQUIRE(std::memcmp(out_ptrs[0], ref_pkt.data(), rl) == 0);
+                    }
+                }
+                FountainEncoder moved_enc;
+                moved_enc = std::move(mv1);
+                REQUIRE(!mv1.initialized());
+                for (uint32_t b = 192u; b < 256u; ++b) {
+                    const uint32_t ridx = (m_ec + b * kBatch) - T;
+                    REQUIRE(moved_enc.emit_repair_batch(ridx, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                    if (b == 192u) {
+                        size_t rl = 0u;
+                        REQUIRE(cref1.emit_repair(ridx, ref_pkt.data(), sc, &rl) == Status::Ok);
+                        REQUIRE(std::memcmp(out_ptrs[0], ref_pkt.data(), rl) == 0);
+                    }
+                }
+                const uint32_t next_r = ((m_ep + 1u) << 16u) - T;
+                REQUIRE(moved_enc.emit_repair_batch(next_r, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                REQUIRE_ENC_DIAG(serval::detail::fountain_enc_diag_get(kEncDiagIncActivateCanon) >= 1u);
+                for (uint32_t ci : {0u, 17u, 255u}) {
+                    size_t rl = 0u;
+                    REQUIRE(cref1.emit_repair(next_r + ci, ref_pkt.data(), sc, &rl) == Status::Ok);
+                    REQUIRE(std::memcmp(out_ptrs[ci], ref_pkt.data(), rl) == 0);
+                }
+
+                // Streaming add_source_packet() + finalize_source() re-encode with new payload fx2
+                BlockFixture fx2;
+                fx2.init(sp.K, sp.S, 0xBEEFCAFE5120001ull);
+                Workspace ref_ws2(FountainEncoder::required_workspace_bytes(sp.K, sp.S, FountainCachePolicy::Minimal));
+                FountainEncoder ref_enc2;
+                REQUIRE(ref_enc2.reset(sp.K, sp.S, ref_ws2, FountainCachePolicy::Minimal) == Status::Ok);
+                REQUIRE(ref_enc2.encode_block(fx2.src_ptrs.data()) == Status::Ok);
+                const FountainEncoder& cref2 = ref_enc2;
+
+                // Re-reset moved_enc into ws and populate via streaming add_source_packet + finalize_source
+                ws.reset();
+                REQUIRE(moved_enc.reset(sp.K, sp.S, ws, cfg, sp.pol) == Status::Ok);
+                for (uint32_t i = 0u; i < sp.K; ++i) {
+                    REQUIRE(moved_enc.add_source_packet(i, fx2.src_ptrs[i]) == Status::Ok);
+                }
+                REQUIRE(moved_enc.finalize_source() == Status::Ok);
+
+                // Batch=1 sequential emit_repair AND emit_repair_planes across full epoch 1 -> 2!
+                const size_t L = moved_enc.plane_bytes();
+                std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+                QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L};
+                const uint32_t ep1 = 65536u;
+                ScopedEncDiag diag_seq;
+                for (uint32_t off = 0u; off < 65536u + 512u; ++off) {
+                    const uint32_t ridx = (ep1 + off) - T;
+                    if ((off & 1u) == 0u) {
+                        size_t wl_out = 0u;
+                        REQUIRE(moved_enc.emit_repair(ridx, got_pkt.data(), sc, &wl_out) == Status::Ok);
+                        if (off == 0u || off == 65534u || off == 65536u || off == 65536u + 510u) {
+                            size_t rl = 0u;
+                            REQUIRE(cref2.emit_repair(ridx, ref_pkt.data(), sc, &rl) == Status::Ok);
+                            REQUIRE(wl_out == rl);
+                            REQUIRE(std::memcmp(got_pkt.data(), ref_pkt.data(), rl) == 0);
+                        }
+                    } else {
+                        REQUIRE(moved_enc.emit_repair_planes(ridx, qv, sc) == Status::Ok);
+                        if (off == 1u || off == 65535u || off == 65537u || off == 65536u + 511u) {
+                            size_t rl = 0u;
+                            REQUIRE(cref2.emit_repair(ridx, ref_pkt.data(), sc, &rl) == Status::Ok);
+                            REQUIRE(std::memcmp(p0.data(), ref_pkt.data(), L) == 0);
+                            REQUIRE(std::memcmp(p1.data(), ref_pkt.data() + L, L) == 0);
+                            REQUIRE(std::memcmp(p2.data(), ref_pkt.data() + 2u * L, L) == 0);
+                            REQUIRE(std::memcmp(p3.data(), ref_pkt.data() + 3u * L, L) == 0);
+                        }
+                    }
+                }
+                REQUIRE_ENC_DIAG(serval::detail::fountain_enc_diag_get(kEncDiagIncActivateCanon) >= 1u);
+            }
+        }
+
+        // (3) P1-3 Regression: NoDfs sequential single-packet emit_repair / emit_repair_planes
+        //     with cache_plane_ hits (single_emit_cache_rows = 64) must step incremental rebase
+        //     on every Step-2 hit and activate epoch 2 cleanly at off == 65536!
+        {
+            const uint32_t K = 512u;
+            const size_t S = 69u;
+            BlockFixture fx;
+            fx.init(K, S, 0xD1F30053ull);
+            FountainConfig cfg{};
+            cfg.incremental_epoch_rebase = true;
+            cfg.single_emit_cache_rows = 64u;
+            Workspace ws(FountainEncoder::required_workspace_bytes(K, S, cfg, FountainCachePolicy::NoDfs));
+            Workspace ref_ws(FountainEncoder::required_workspace_bytes(K, S, FountainCachePolicy::Minimal));
+            Workspace sc(std::max(
+                FountainEncoder::required_emit_scratch_bytes(K, S, 1u, FountainCachePolicy::NoDfs),
+                FountainEncoder::required_const_emit_scratch_bytes(K, S, 1u)));
+            FountainEncoder enc, ref_enc;
+            REQUIRE(enc.reset(K, S, ws, cfg, FountainCachePolicy::NoDfs) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            REQUIRE(ref_enc.reset(K, S, ref_ws, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(ref_enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const FountainEncoder& cref = ref_enc;
+            const uint32_t T = enc.domain_size();
+            const size_t L = enc.plane_bytes();
+            const size_t wl = (S + 3u) & ~size_t{3u};
+            std::vector<uint8_t> got(wl), ref(wl), p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L};
+
+            ScopedEncDiag diag_nodfs_seq;
+            for (uint32_t off = 0u; off < 65536u + 128u; ++off) {
+                const uint32_t ridx = (65536u + off) - T;
+                if ((off & 1u) == 0u) {
+                    size_t gl = 0u;
+                    REQUIRE(enc.emit_repair(ridx, got.data(), sc, &gl) == Status::Ok);
+                    if (off == 0u || off == 65534u || off == 65536u || off == 65536u + 126u) {
+                        size_t rl = 0u;
+                        REQUIRE(cref.emit_repair(ridx, ref.data(), sc, &rl) == Status::Ok);
+                        REQUIRE(gl == rl && std::memcmp(got.data(), ref.data(), rl) == 0);
+                    }
+                } else {
+                    REQUIRE(enc.emit_repair_planes(ridx, qv, sc) == Status::Ok);
+                    if (off == 1u || off == 65535u || off == 65537u || off == 65536u + 127u) {
+                        size_t rl = 0u;
+                        REQUIRE(cref.emit_repair(ridx, ref.data(), sc, &rl) == Status::Ok);
+                        REQUIRE(std::memcmp(p0.data(), ref.data(), L) == 0);
+                        REQUIRE(std::memcmp(p1.data(), ref.data() + L, L) == 0);
+                        REQUIRE(std::memcmp(p2.data(), ref.data() + 2u * L, L) == 0);
+                        REQUIRE(std::memcmp(p3.data(), ref.data() + 3u * L, L) == 0);
+                    }
+                }
+            }
+            REQUIRE_ENC_DIAG(serval::detail::fountain_enc_diag_get(kEncDiagIncActivateCanon) >= 1u);
+        }
+
+        // (4) Wide column-strip incremental rebase & fused FFT (S = 65,536, L = 16,384, 512B strips)
+        //     plus wide_rows (M = 16,384, ds >= 4096):
+        //     - Streams via add_source_packet() + finalize_source() using ONE reusable packet buffer
+        //       (zero multi-GiB source-block allocation and strict C++20 byte-buffer lifetime).
+        //     - Runs <= 2 GiB cases unconditionally on all 64-bit hosts/CI ({512, 65536, Full/NoDfs}
+        //       and {16384, 8192, Full} ~640 MiB), and gates multi-GiB entries ({16384, 65536, Full}
+        //       & {65537, 65536, Full}) on >= 4x physical RAM or SERVAL_TEST_LARGE_MEM.
+        if constexpr (sizeof(size_t) >= 8u) {
+            auto query_phys_ram_bytes = []() noexcept -> uint64_t {
+#if defined(_WIN32)
+                MEMORYSTATUSEX st{};
+                st.dwLength = sizeof(st);
+                return GlobalMemoryStatusEx(&st) ? static_cast<uint64_t>(st.ullTotalPhys) : uint64_t{0u};
+#elif defined(__unix__) || defined(__APPLE__)
+                const long pages = sysconf(_SC_PHYS_PAGES);
+                const long page_sz = sysconf(_SC_PAGE_SIZE);
+                if (pages > 0 && page_sz > 0) {
+                    return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
+                }
+                return uint64_t{0u};
+#else
+                return uint64_t{0u};
+#endif
+            };
+            auto force_large_mem = []() noexcept -> bool {
+#if defined(_MSC_VER)
+                char* val = nullptr;
+                size_t len = 0u;
+                if (_dupenv_s(&val, &len, "SERVAL_TEST_LARGE_MEM") == 0 && val != nullptr) {
+                    const bool set = (val[0] != '\0');
+                    std::free(val);
+                    return set;
+                }
+                return false;
+#else
+                const char* const val = std::getenv("SERVAL_TEST_LARGE_MEM");
+                return (val != nullptr) && (val[0] != '\0');
+#endif
+            };
+            const uint64_t phys_ram = query_phys_ram_bytes();
+            const bool allow_large_env = force_large_mem();
+            constexpr size_t kAlwaysRunMaxWsBytes = size_t{2u} * 1024u * 1024u * 1024u;
+
+            struct WideSpec {
+                uint32_t K;
+                size_t S;
+                FountainCachePolicy pol;
+            };
+            const WideSpec wide_specs[] = {
+                {512u, 65536u, FountainCachePolicy::Full},
+                {512u, 65536u, FountainCachePolicy::NoDfs},
+                {16384u, 8192u, FountainCachePolicy::Full},
+                {16384u, 65536u, FountainCachePolicy::Full},
+                {65537u, 65536u, FountainCachePolicy::Full},
+            };
+            for (const WideSpec& wsp : wide_specs) {
+                FountainConfig cfg{};
+                cfg.incremental_epoch_rebase = true;
+                const size_t ws_b =
+                    FountainEncoder::required_workspace_bytes(wsp.K, wsp.S, cfg, wsp.pol);
+                const size_t sc_b = std::max(
+                    FountainEncoder::required_emit_scratch_bytes(wsp.K, wsp.S, 1u, wsp.pol),
+                    FountainEncoder::required_const_emit_scratch_bytes(wsp.K, wsp.S, 1u));
+                if (ws_b > kAlwaysRunMaxWsBytes && !allow_large_env) {
+                    const uint64_t need_ram =
+                        (static_cast<uint64_t>(ws_b) > (std::numeric_limits<uint64_t>::max() / 4u))
+                            ? std::numeric_limits<uint64_t>::max()
+                            : (uint64_t{4u} * static_cast<uint64_t>(ws_b));
+                    if (phys_ram < need_ram) {
+                        std::printf("  [Test 25b] skipping large wide_col_strip K=%u S=%zu (ws=%.2f GiB, phys_ram=%.2f GiB; set SERVAL_TEST_LARGE_MEM=1 to force)\n",
+                                    wsp.K, wsp.S,
+                                    static_cast<double>(ws_b) / (1024.0 * 1024.0 * 1024.0),
+                                    static_cast<double>(phys_ram) / (1024.0 * 1024.0 * 1024.0));
+                        continue;
+                    }
+                }
+                Workspace ws(ws_b);
+                Workspace sc(sc_b);
+                REQUIRE(ws.capacity() >= ws_b);
+                REQUIRE(sc.capacity() >= sc_b);
+
+                // Stream all K source packets from a single reusable uint8_t buffer via memcpy
+                // (zero multi-GiB source-block RSS & strict C++20 byte-array lifetime!).
+                FountainEncoder enc;
+                REQUIRE(enc.reset(wsp.K, wsp.S, ws, cfg, wsp.pol) == Status::Ok);
+                std::vector<uint8_t> pkt_buf(wsp.S);
+                SplitMix64 wrng(0x91DE0001ull ^ (uint64_t(wsp.K) << 12u) ^ wsp.S ^ uint64_t(wsp.pol));
+                for (uint32_t i = 0u; i < wsp.K; ++i) {
+                    for (size_t off = 0u; off < wsp.S; off += sizeof(uint64_t)) {
+                        const uint64_t w = wrng.next();
+                        const size_t take = std::min<size_t>(sizeof(uint64_t), wsp.S - off);
+                        std::memcpy(pkt_buf.data() + off, &w, take);
+                    }
+                    REQUIRE(enc.add_source_packet(i, pkt_buf.data()) == Status::Ok);
+                }
+                REQUIRE(enc.finalize_source(pf) == Status::Ok);
+                const FountainEncoder& cenc = enc;
+                const uint32_t T = enc.domain_size();
+                constexpr uint32_t kBatch = 256u;
+                std::vector<uint8_t> out_buf(size_t{kBatch} * wsp.S);
+                std::vector<uint8_t*> out_ptrs(kBatch);
+                for (uint32_t i = 0u; i < kBatch; ++i) {
+                    out_ptrs[i] = out_buf.data() + static_cast<size_t>(i) * wsp.S;
+                }
+                std::vector<uint8_t> ref_pkt(wsp.S);
+
+                const uint32_t ep0 = std::max<uint32_t>(1u, T >> 16u);
+                ScopedEncDiag diag_wide;
+                // Stream 1 complete Tier-3 epoch (ep0) to finish preparing (ep0 + 1), then activate
+                // (ep0 + 1) on batch 0 and verify bit-exact!
+                for (uint32_t b = 0u; b < 256u; ++b) {
+                    const uint32_t ridx = ((ep0 << 16u) + b * kBatch) - T;
+                    REQUIRE(enc.emit_repair_batch(ridx, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                }
+                const uint32_t act_r = ((ep0 + 1u) << 16u) - T;
+                REQUIRE(enc.emit_repair_batch(act_r, kBatch, out_ptrs.data(), sc) == Status::Ok);
+                for (uint32_t ci : {0u, 17u, 255u}) {
+                    size_t rl = 0u;
+                    REQUIRE(cenc.emit_repair(act_r + ci, ref_pkt.data(), sc, &rl) == Status::Ok);
+                    REQUIRE(rl == wsp.S && std::memcmp(out_ptrs[ci], ref_pkt.data(), wsp.S) == 0);
+                }
+                if (wsp.pol == FountainCachePolicy::Full && T >= 65536u) {
+                    REQUIRE_ENC_DIAG(
+                        serval::detail::fountain_enc_diag_get(kEncDiagIncActivateFused) >= 1u);
+                } else {
+                    REQUIRE_ENC_DIAG(
+                        serval::detail::fountain_enc_diag_get(kEncDiagIncActivateCanon) >= 1u);
+                    if (wsp.pol == FountainCachePolicy::Full) {
+                        REQUIRE_ENC_DIAG(
+                            serval::detail::fountain_enc_diag_get(kEncDiagIncActivateDfs) >= 4u);
+                    }
+                }
+            }
+        }
+    }
+
+    // 25c. F2-A FountainRandomRepairIndex exactness across all 3 modes, RAM monotonicity
+    //      (Compact < Balanced < Fast across log_t = 9..16), full log_t = 9..16 & non-pow2 K
+    //      coverage (incl. m=512 k=8 fold, r_max in {3,4}, K=65,536, K=65,537 all 3 modes),
+    //      odd-S, explicit rational poles, 0xFFFFFFFF, immutable-Scalar cross-ISA parity,
+    //      and MT init/emit (including verified idx2 1T-scratch fallback)!
+    {
+        // RAM monotonicity check: Compact < Balanced < Fast for every log_t in [9, 16] at S=1408.
+        for (uint32_t log_t = 9u; log_t <= 16u; ++log_t) {
+            const uint32_t K = uint32_t{1u} << log_t;
+            const size_t r_cmp = FountainRandomRepairIndex::required_workspace_bytes(
+                K, 1408u, RandomRepairIndexMode::Compact);
+            const size_t r_bal = FountainRandomRepairIndex::required_workspace_bytes(
+                K, 1408u, RandomRepairIndexMode::Balanced);
+            const size_t r_fst = FountainRandomRepairIndex::required_workspace_bytes(
+                K, 1408u, RandomRepairIndexMode::Fast);
+            REQUIRE(r_cmp > 0u && r_cmp < r_bal && r_bal < r_fst);
+        }
+
+        ThreadPool pool(4u);
+        ObservingParallelFor obs{};
+        obs.pool = &pool;
+        obs.advertised_threads = 4u;
+        obs.uneven_multi_index = true;
+        const ParallelForFn pf_uneven = obs.fn();
+
+        const uint32_t ks[] = {
+            1u, 17u, 256u, 512u, 1024u, 1500u, 4096u, 5000u,
+            16384u, 16385u, 32769u, 65536u, 65537u,
+        };
+        const RandomRepairIndexMode modes[] = {
+            RandomRepairIndexMode::Balanced,
+            RandomRepairIndexMode::Fast,
+            RandomRepairIndexMode::Compact,
+        };
+
+        // Deterministically find explicit Tier-3 coordinates that hit a TRUE rational pole
+        // (B1[1] != 0 and A(r0) != 0 after gcd cancellation -> hits bi == ord_finite reciprocal
+        // infinity P_b(u) branch!) AND a non-pole Tier-3 coordinate (B1[1] == 0).
+        auto find_pole_coords = [](uint32_t T, uint32_t max_r,
+                                   uint32_t& out_pole_ridx, uint32_t& out_nonpole_ridx) {
+            out_pole_ridx = 0u;
+            out_nonpole_ridx = 0u;
+            bool got_pole = false, got_nonpole = false;
+            auto is_true_pole = [](uint32_t coord, uint32_t s_shift) -> bool {
+                const uint32_t z = omega32(coord);
+                if ((z >> 16u) == 0u) return false;
+                const uint32_t y = eval_s_gf32(s_shift, z);
+                const uint32_t z2 = gf32_square(z);
+                const uint32_t z3 = gf32_mul(z2, z);
+                const uint32_t zy = gf32_mul(z, y);
+                uint8_t aug[4][6]{};
+                const uint32_t cols[6] = {1u, z, z2, z3, y, zy};
+                for (uint32_t c = 0u; c < 6u; ++c) {
+                    aug[0][c] = static_cast<uint8_t>(cols[c] & 0xFFu);
+                    aug[1][c] = static_cast<uint8_t>((cols[c] >> 8u) & 0xFFu);
+                    aug[2][c] = static_cast<uint8_t>((cols[c] >> 16u) & 0xFFu);
+                    aug[3][c] = static_cast<uint8_t>((cols[c] >> 24u) & 0xFFu);
+                }
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    uint32_t piv = c;
+                    while (piv < 4u && aug[piv][c] == 0u) ++piv;
+                    if (piv >= 4u) return false;
+                    if (piv != c) {
+                        for (uint32_t j = c; j < 6u; ++j) std::swap(aug[c][j], aug[piv][j]);
+                    }
+                    const uint8_t invp = gf8_inv(aug[c][c]);
+                    for (uint32_t j = c; j < 6u; ++j) aug[c][j] = gf8_mul(aug[c][j], invp);
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        if (r != c && aug[r][c] != 0u) {
+                            const uint8_t f = aug[r][c];
+                            for (uint32_t j = c; j < 6u; ++j) aug[r][j] ^= gf8_mul(f, aug[c][j]);
+                        }
+                    }
+                }
+                if (aug[3][4] == 0u) return false;
+                uint8_t A[3]{}, B1[2]{};
+                if (aug[3][5] == 0u) {
+                    B1[0] = 0u; B1[1] = 1u;
+                    A[0] = aug[0][5]; A[1] = aug[1][5]; A[2] = aug[2][5];
+                } else {
+                    B1[0] = aug[3][5]; B1[1] = aug[3][4];
+                    for (uint32_t k = 0u; k < 3u; ++k) {
+                        A[k] = static_cast<uint8_t>(gf8_mul(B1[0], aug[k][4]) ^
+                                                    gf8_mul(B1[1], aug[k][5]));
+                    }
+                }
+                const uint8_t r0 = gf8_mul(B1[0], gf8_inv(B1[1]));
+                const uint8_t val = static_cast<uint8_t>(
+                    A[0] ^ gf8_mul(A[1], r0) ^ gf8_mul(A[2], gf8_mul(r0, r0)));
+                return val != 0u;
+            };
+            for (uint32_t k = 1u; k < 1024u && (!got_pole || !got_nonpole); ++k) {
+                const uint32_t c_hi = 0x01000000u + k * 0x00010003u;
+                if (!got_pole && c_hi >= T && (c_hi - T) < max_r) {
+                    bool all_shifts = true;
+                    for (uint32_t sh = 3u; sh <= 8u; ++sh) {
+                        if (!is_true_pole(c_hi, sh)) {
+                            all_shifts = false;
+                            break;
+                        }
+                    }
+                    if (all_shifts) {
+                        out_pole_ridx = c_hi - T;
+                        got_pole = true;
+                    }
+                }
+                const uint32_t c_lo = 0x00020000u + k * 17u;
+                if (!got_nonpole && c_lo >= T && (c_lo - T) < max_r && !is_true_pole(c_lo, 7u)) {
+                    out_nonpole_ridx = c_lo - T;
+                    got_nonpole = true;
+                }
+            }
+            REQUIRE(got_pole && got_nonpole);
+        };
+
+        for (uint32_t K : ks) {
+            const bool compact_only_s =
+                (K == 1500u || K == 5000u || K == 16385u || K == 32769u || K == 65536u);
+            const size_t s_list[2] = {size_t{65u}, size_t{1409u}};
+            for (size_t S : s_list) {
+                if (compact_only_s && S != 65u) {
+                    continue;
+                }
+                if ((K == 16384u || K == 65537u) && S != 1409u) {
+                    continue;
+                }
+                BlockFixture fx;
+                fx.init(K, S, 0xF2A00001ull ^ (uint64_t(K) << 14u) ^ S);
+
+                FountainConfig cfg{};
+                Workspace enc_ws(FountainEncoder::required_workspace_bytes(K, S, cfg, FountainCachePolicy::Minimal));
+                FountainEncoder enc;
+                REQUIRE(enc.reset(K, S, enc_ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+                REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+                const FountainEncoder& cenc = enc;
+                const uint32_t T = enc.domain_size();
+                const uint32_t max_r = FountainEncoder::max_repair_count(K);
+                const size_t L = enc.plane_bytes();
+                const size_t max_wl = (S + 3u) & ~size_t{3u};
+
+                uint32_t pole_r = 0u, nonpole_r = 0u;
+                if (T >= 512u && T <= 65536u) {
+                    find_pole_coords(T, max_r, pole_r, nonpole_r);
+                }
+
+                std::vector<uint32_t> rids = {0u, 1u, 17u, 255u, 256u, 0x10000u, 0x12345678u,
+                                              max_r - 2u, max_r - 1u};
+                if (T >= 512u && T <= 65536u) {
+                    rids.push_back(pole_r);
+                    rids.push_back(nonpole_r);
+                }
+                SplitMix64 rng(0xABCD0000ull ^ K ^ S);
+                const int n_rand = (K >= 32769u) ? 4 : 10;
+                for (int i = 0; i < n_rand; ++i) {
+                    rids.push_back(rng.next_u32() % max_r);
+                }
+
+                Workspace ref_sc(FountainEncoder::required_const_emit_scratch_bytes(K, S, 1u));
+                std::vector<uint8_t> ref_out(max_wl);
+                std::vector<uint8_t> got_out(max_wl + 32u);
+                std::vector<uint8_t> p0(L + 16u), p1(L + 16u), p2(L + 16u), p3(L + 16u);
+
+                for (RandomRepairIndexMode m : modes) {
+                    const size_t iws_b = FountainRandomRepairIndex::required_workspace_bytes(K, S, m);
+                    const size_t isc_b = FountainRandomRepairIndex::required_init_scratch_bytes(K, S, m, 4u);
+                    const size_t esc_b = FountainRandomRepairIndex::required_emit_scratch_bytes(K, S, m, 4u);
+                    REQUIRE(iws_b > 0u);
+                    REQUIRE(isc_b > 0u);
+                    REQUIRE(esc_b > 0u);
+                    REQUIRE(FountainRandomRepairIndex::required_init_scratch_bytes(K, S, m, 0u) ==
+                            FountainRandomRepairIndex::required_init_scratch_bytes(K, S, m, 1u));
+                    REQUIRE(FountainRandomRepairIndex::required_emit_scratch_bytes(K, S, m, 0u) ==
+                            FountainRandomRepairIndex::required_emit_scratch_bytes(K, S, m, 1u));
+
+                    Workspace iws(iws_b);
+                    Workspace isc(isc_b);
+                    Workspace esc(esc_b);
+                    FountainRandomRepairIndex idx;
+                    REQUIRE(idx.init(cenc, iws, isc, m, pf_uneven) == Status::Ok);
+                    REQUIRE(isc.used() == 0u);
+                    REQUIRE(idx.initialized());
+                    REQUIRE(idx.source_count() == K);
+                    REQUIRE(idx.domain_size() == T);
+                    REQUIRE(idx.packet_bytes() == S);
+                    REQUIRE(idx.plane_bytes() == L);
+                    REQUIRE(idx.mode() == m);
+
+                    // Graceful 1T-sized init_scratch with 4T ParallelForFn: verify bit-exact emission!
+                    if (K == 512u && m == RandomRepairIndexMode::Balanced) {
+                        Workspace iws2(iws_b);
+                        Workspace isc1(FountainRandomRepairIndex::required_init_scratch_bytes(K, S, m, 1u));
+                        FountainRandomRepairIndex idx2;
+                        REQUIRE(idx2.init(cenc, iws2, isc1, m, pf_uneven) == Status::Ok);
+                        REQUIRE(isc1.used() == 0u);
+                        for (uint32_t cr : {0u, pole_r, max_r - 1u}) {
+                            size_t rl2 = 0u, gl2 = 0u;
+                            REQUIRE(cenc.emit_repair(cr, ref_out.data(), ref_sc, &rl2) == Status::Ok);
+                            REQUIRE(idx2.emit_repair(cr, got_out.data(), esc, &gl2) == Status::Ok);
+                            REQUIRE(gl2 == rl2 && std::memcmp(got_out.data(), ref_out.data(), rl2) == 0);
+                        }
+                    }
+
+                    for (uint32_t ridx : rids) {
+                        if (ridx >= max_r) {
+                            continue;
+                        }
+                        size_t ref_len = 0u;
+                        REQUIRE(cenc.emit_repair(ridx, ref_out.data(), ref_sc, &ref_len) == Status::Ok);
+
+                        // Raw emit_repair + tail canary
+                        std::memset(got_out.data(), 0xA5, got_out.size());
+                        size_t got_len = 0u;
+                        REQUIRE(idx.emit_repair(ridx, got_out.data(), esc, &got_len) == Status::Ok);
+                        REQUIRE(esc.used() == 0u);
+                        REQUIRE(got_len == ref_len);
+                        REQUIRE(std::memcmp(got_out.data(), ref_out.data(), ref_len) == 0);
+                        for (size_t b = ref_len; b < got_out.size(); ++b) {
+                            REQUIRE(got_out[b] == uint8_t{0xA5u});
+                        }
+
+                        // ByteSpan overload + MT ParallelForFn
+                        std::memset(got_out.data(), 0x5A, got_out.size());
+                        got_len = 0u;
+                        REQUIRE(idx.emit_repair(ridx, ByteSpan{got_out.data(), ref_len}, esc,
+                                                &got_len, pf_uneven) == Status::Ok);
+                        REQUIRE(esc.used() == 0u);
+                        REQUIRE(got_len == ref_len);
+                        REQUIRE(std::memcmp(got_out.data(), ref_out.data(), ref_len) == 0);
+
+                        // emit_repair_planes + tail canaries
+                        std::memset(p0.data(), 0xC1, p0.size());
+                        std::memset(p1.data(), 0xC2, p1.size());
+                        std::memset(p2.data(), 0xC3, p2.size());
+                        std::memset(p3.data(), 0xC4, p3.size());
+                        QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L};
+                        REQUIRE(idx.emit_repair_planes(ridx, qv, esc) == Status::Ok);
+                        REQUIRE(esc.used() == 0u);
+                        std::vector<uint8_t> packed(ref_len);
+                        fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S,
+                                                  ref_len, packed.data());
+                        REQUIRE(std::memcmp(packed.data(), ref_out.data(), ref_len) == 0);
+                        for (size_t b = L; b < L + 16u; ++b) {
+                            REQUIRE(p0[b] == uint8_t{0xC1u});
+                            REQUIRE(p1[b] == uint8_t{0xC2u});
+                            REQUIRE(p2[b] == uint8_t{0xC3u});
+                            REQUIRE(p3[b] == uint8_t{0xC4u});
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cross-ISA differential parity against an IMMUTABLE Scalar reference captured BEFORE
+        // the ISA loop (catches common-mode SIMD bugs across all 7 host ISAs!).
+        {
+            const uint32_t K = 1024u;
+            const size_t S = 1409u;
+            BlockFixture fx;
+            fx.init(K, S, 0x15A15A00F2Aull);
+            FountainConfig cfg{};
+            Workspace enc_ws(FountainEncoder::required_workspace_bytes(K, S, cfg, FountainCachePolicy::Minimal));
+            FountainEncoder enc;
+            const IsaLevel orig_isa = active_isa();
+            const IsaLevel host_isa = supported_isa();
+
+            // Capture immutable Scalar reference packets ONCE before switching ISAs!
+            REQUIRE(set_forced_isa(IsaLevel::Scalar));
+            REQUIRE(active_isa() == IsaLevel::Scalar);
+            REQUIRE(enc.reset(K, S, enc_ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            const FountainEncoder& cenc = enc;
+            const size_t L = enc.plane_bytes();
+            const size_t wl = (S + 3u) & ~size_t{3u};
+            Workspace ref_sc(FountainEncoder::required_const_emit_scratch_bytes(K, S, 1u));
+            const uint32_t check_rids[4] = {0u, 0x10000u, 0x12345678u,
+                                            FountainEncoder::max_repair_count(K) - 1u};
+            std::vector<uint8_t> scalar_refs[4];
+            size_t scalar_lens[4]{};
+            for (uint32_t ri = 0u; ri < 4u; ++ri) {
+                scalar_refs[ri].resize(wl);
+                REQUIRE(cenc.emit_repair(check_rids[ri], scalar_refs[ri].data(), ref_sc,
+                                         &scalar_lens[ri]) == Status::Ok);
+            }
+
+            std::vector<uint8_t> got_out(wl);
+            std::vector<uint8_t> p0(L), p1(L), p2(L), p3(L);
+            QuarterPlaneView qv{{p0.data(), p1.data(), p2.data(), p3.data()}, L};
+            for (uint8_t iv = 0u; iv <= static_cast<uint8_t>(host_isa); ++iv) {
+                const IsaLevel isa = static_cast<IsaLevel>(iv);
+                if (!isa_supported(isa)) {
+                    continue;
+                }
+                REQUIRE(set_forced_isa(isa));
+                REQUIRE(active_isa() == isa);
+                for (RandomRepairIndexMode m : modes) {
+                    Workspace iws(FountainRandomRepairIndex::required_workspace_bytes(K, S, m));
+                    Workspace isc(FountainRandomRepairIndex::required_init_scratch_bytes(K, S, m, 1u));
+                    Workspace esc(FountainRandomRepairIndex::required_emit_scratch_bytes(K, S, m, 1u));
+                    FountainRandomRepairIndex idx;
+                    REQUIRE(idx.init(cenc, iws, isc, m) == Status::Ok);
+                    for (uint32_t ri = 0u; ri < 4u; ++ri) {
+                        size_t gl = 0u;
+                        REQUIRE(idx.emit_repair(check_rids[ri], got_out.data(), esc, &gl) == Status::Ok);
+                        REQUIRE(gl == scalar_lens[ri]);
+                        REQUIRE(std::memcmp(got_out.data(), scalar_refs[ri].data(), gl) == 0);
+                        REQUIRE(idx.emit_repair_planes(check_rids[ri], qv, esc) == Status::Ok);
+                        std::vector<uint8_t> packed(gl);
+                        fountain_pack_from_planes(p0.data(), p1.data(), p2.data(), p3.data(), S,
+                                                  gl, packed.data());
+                        REQUIRE(std::memcmp(packed.data(), scalar_refs[ri].data(), gl) == 0);
+                    }
+                }
+            }
+            REQUIRE(set_forced_isa(orig_isa));
+        }
+    }
+
+    // 25d. F2-A API contract, error precedence, cross-encoder failed re-init aliasing (P1-1),
+    //      self-move, non-zero entry scratch mark preservation, and synchronized 8-thread
+    //      concurrent read-only + inner ParallelForFn slab stress (TSan!).
+    {
+        // Default-constructed state accessors
+        FountainRandomRepairIndex empty_idx;
+        REQUIRE(!empty_idx.initialized());
+        REQUIRE(empty_idx.source_count() == 0u);
+        REQUIRE(empty_idx.domain_size() == 0u);
+        REQUIRE(empty_idx.packet_bytes() == 0u);
+        REQUIRE(empty_idx.plane_bytes() == 0u);
+        REQUIRE(empty_idx.mode() == RandomRepairIndexMode::Balanced);
+
+        // Static sizing invalid arguments & overflow
+        const auto bad_mode = static_cast<RandomRepairIndexMode>(3u);
+        REQUIRE(FountainRandomRepairIndex::required_workspace_bytes(0u, 1408u) == 0u);
+        REQUIRE(FountainRandomRepairIndex::required_workspace_bytes(FountainRandomRepairIndex::kMaxK + 1u, 1408u) == 0u);
+        REQUIRE(FountainRandomRepairIndex::required_workspace_bytes(512u, 0u) == 0u);
+        REQUIRE(FountainRandomRepairIndex::required_workspace_bytes(512u, std::numeric_limits<size_t>::max()) == 0u);
+        REQUIRE(FountainRandomRepairIndex::required_workspace_bytes(512u, 1408u, bad_mode) == 0u);
+        REQUIRE(FountainRandomRepairIndex::required_init_scratch_bytes(512u, 1408u, bad_mode) == 0u);
+        REQUIRE(FountainRandomRepairIndex::required_emit_scratch_bytes(512u, 1408u, bad_mode) == 0u);
+
+        // Emit on uninitialized index
+        Workspace tiny_sc(256u);
+        uint8_t dummy_buf[64]{};
+        size_t dummy_len = 999u;
+        REQUIRE(empty_idx.emit_repair(0u, dummy_buf, tiny_sc, &dummy_len) == Status::InvalidArgument);
+        REQUIRE(empty_idx.emit_repair(0u, ByteSpan{dummy_buf, 64u}, tiny_sc, &dummy_len) == Status::InvalidArgument);
+        QuarterPlaneView dummy_qv{{dummy_buf, dummy_buf + 16, dummy_buf + 32, dummy_buf + 48}, 16u};
+        REQUIRE(empty_idx.emit_repair_planes(0u, dummy_qv, tiny_sc) == Status::InvalidArgument);
+        REQUIRE(dummy_len == 999u);
+
+        // Init errors & atomic rewind
+        const uint32_t K = 512u;
+        const size_t S = 4096u;
+        BlockFixture fx;
+        fx.init(K, S, 0xA11A5001ull);
+        FountainConfig cfg{};
+        cfg.parallel_min_work_bytes = 1u;
+        cfg.parallel_min_slab_bytes = 64u;
+        Workspace enc_ws(FountainEncoder::required_workspace_bytes(K, S, cfg, FountainCachePolicy::Minimal));
+        FountainEncoder enc;
+        const size_t iws_b = FountainRandomRepairIndex::required_workspace_bytes(K, S, RandomRepairIndexMode::Balanced);
+        const size_t isc_b = FountainRandomRepairIndex::required_init_scratch_bytes(K, S, RandomRepairIndexMode::Balanced, 1u);
+        const size_t esc_b = FountainRandomRepairIndex::required_emit_scratch_bytes(K, S, RandomRepairIndexMode::Balanced, 1u);
+        Workspace iws(iws_b + 128u);
+        Workspace isc(isc_b + 128u);
+        Workspace esc(esc_b + 128u);
+
+        // Uninitialized encoder -> InvalidArgument
+        REQUIRE(empty_idx.init(enc, iws, isc) == Status::InvalidArgument);
+        REQUIRE(iws.used() == 0u && isc.used() == 0u);
+        // Initialized but unfinalized encoder -> InvalidArgument
+        REQUIRE(enc.reset(K, S, enc_ws, cfg, FountainCachePolicy::Minimal) == Status::Ok);
+        REQUIRE(empty_idx.init(enc, iws, isc) == Status::InvalidArgument);
+        REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+        // Invalid mode -> InvalidArgument
+        REQUIRE(empty_idx.init(enc, iws, isc, bad_mode) == Status::InvalidArgument);
+        // Same workspace for ws and init_scratch -> InvalidArgument
+        REQUIRE(empty_idx.init(enc, iws, iws) == Status::InvalidArgument);
+        // Overlapping external workspaces -> InvalidArgument
+        std::vector<uint8_t> shared_ext(iws_b + isc_b + 256u);
+        Workspace ext_a = Workspace::from_external(shared_ext.data(), shared_ext.size());
+        Workspace ext_b = Workspace::from_external(shared_ext.data() + 64u, shared_ext.size() - 64u);
+        REQUIRE(empty_idx.init(enc, ext_a, ext_b) == Status::InvalidArgument);
+        // Overlapping ws with encoder planes -> InvalidArgument
+        Workspace enc_alias = Workspace::from_external(enc_ws.data(), enc_ws.capacity());
+        REQUIRE(empty_idx.init(enc, enc_alias, isc) == Status::InvalidArgument);
+
+        // Valid init into iws & isc starting from non-zero unaligned marks!
+        REQUIRE(iws.alloc_bytes(7u, 1u) != nullptr);
+        const size_t iws_mark0 = iws.used();
+        REQUIRE(isc.alloc_bytes(11u, 1u) != nullptr);
+        const size_t isc_mark0 = isc.used();
+        REQUIRE(empty_idx.init(enc, iws, isc, RandomRepairIndexMode::Balanced) == Status::Ok);
+        REQUIRE(empty_idx.initialized());
+        REQUIRE(isc.used() == isc_mark0);
+        isc.reset();
+
+        // Undersized ws / init_scratch on ALREADY initialized index -> WorkspaceTooSmall,
+        // rewinds ws & init_scratch, leaves `empty_idx` intact and functional!
+        Workspace small_ws(256u);
+        REQUIRE(small_ws.alloc_bytes(13u, 1u) != nullptr);
+        const size_t sw_mark = small_ws.used();
+        REQUIRE(empty_idx.init(enc, small_ws, isc, RandomRepairIndexMode::Balanced) == Status::WorkspaceTooSmall);
+        REQUIRE(small_ws.used() == sw_mark);
+        REQUIRE(isc.used() == 0u);
+        REQUIRE(empty_idx.initialized());
+
+        Workspace fresh_ws(iws_b);
+        Workspace small_isc(64u);
+        REQUIRE(empty_idx.init(enc, fresh_ws, small_isc, RandomRepairIndexMode::Balanced) == Status::WorkspaceTooSmall);
+        REQUIRE(fresh_ws.used() == 0u);
+        REQUIRE(small_isc.used() == 0u);
+        REQUIRE(empty_idx.initialized());
+
+        // Move constructor, move assignment, and self-move assignment
+        FountainRandomRepairIndex idx_moved(std::move(empty_idx));
+        REQUIRE(!empty_idx.initialized());
+        REQUIRE(idx_moved.initialized());
+        FountainRandomRepairIndex idx_assigned;
+        idx_assigned = std::move(idx_moved);
+        REQUIRE(!idx_moved.initialized());
+        REQUIRE(idx_assigned.initialized());
+        FountainRandomRepairIndex* const self_ptr = &idx_assigned;
+        idx_assigned = std::move(*self_ptr);
+        REQUIRE(idx_assigned.initialized());
+
+        // Non-zero entry scratch mark preserved by emit_repair & emit_repair_planes
+        const uint32_t max_r = FountainEncoder::max_repair_count(K);
+        const size_t L = enc.plane_bytes();
+        std::vector<uint8_t> out(S, 0xEEu);
+        std::vector<uint8_t> pl_buf(4u * L);
+        QuarterPlaneView q_ok{{pl_buf.data(), pl_buf.data() + L, pl_buf.data() + 2u * L, pl_buf.data() + 3u * L}, L};
+        size_t ob = 777u;
+        REQUIRE(esc.alloc_bytes(19u, 1u) != nullptr);
+        const size_t esc_mark0 = esc.used();
+        REQUIRE(idx_assigned.emit_repair(0u, out.data(), esc, &ob) == Status::Ok);
+        REQUIRE(esc.used() == esc_mark0);
+        REQUIRE(idx_assigned.emit_repair_planes(0u, q_ok, esc) == Status::Ok);
+        REQUIRE(esc.used() == esc_mark0);
+        esc.reset();
+
+        // emit_repair / ByteSpan / emit_repair_planes error precedence & aliasing
+        std::fill(out.begin(), out.end(), uint8_t{0xEEu});
+        ob = 777u;
+        REQUIRE(idx_assigned.emit_repair(0u, static_cast<uint8_t*>(nullptr), esc, &ob) == Status::InvalidArgument);
+        REQUIRE(idx_assigned.emit_repair(max_r, out.data(), esc, &ob) == Status::CapacityExceeded);
+        REQUIRE(idx_assigned.emit_repair(max_r, ByteSpan{out.data(), 1u}, esc, &ob) == Status::CapacityExceeded);
+        REQUIRE(idx_assigned.emit_repair(0u, ByteSpan{out.data(), S - 1u}, esc, &ob) == Status::InvalidSize);
+        // out vs out_bytes overlap -> InvalidArgument
+        REQUIRE(idx_assigned.emit_repair(0u, out.data(), esc, reinterpret_cast<size_t*>(out.data())) == Status::InvalidArgument);
+        // out inside scratch -> InvalidArgument
+        REQUIRE(idx_assigned.emit_repair(0u, esc.data(), esc, &ob) == Status::InvalidArgument);
+        // out inside index ws -> InvalidArgument
+        REQUIRE(idx_assigned.emit_repair(0u, iws.data() + iws_mark0, esc, &ob) == Status::InvalidArgument);
+        // out inside encoder planes -> InvalidArgument
+        REQUIRE(idx_assigned.emit_repair(0u, enc_ws.data(), esc, &ob) == Status::InvalidArgument);
+        // undersized scratch -> WorkspaceTooSmall, out & ob untouched!
+        Workspace tiny_esc(16u);
+        REQUIRE(idx_assigned.emit_repair(0u, out.data(), tiny_esc, &ob) == Status::WorkspaceTooSmall);
+        REQUIRE(ob == 777u);
+        REQUIRE(out[0] == 0xEEu && out[S - 1u] == 0xEEu);
+
+        // emit_repair_planes error precedence & pairwise disjointness
+        QuarterPlaneView q_small{{pl_buf.data(), pl_buf.data() + L, pl_buf.data() + 2u * L, pl_buf.data() + 3u * L}, L - 1u};
+        REQUIRE(idx_assigned.emit_repair_planes(0u, q_small, esc) == Status::InvalidSize);
+        QuarterPlaneView q_null{{pl_buf.data(), nullptr, pl_buf.data() + 2u * L, pl_buf.data() + 3u * L}, L};
+        REQUIRE(idx_assigned.emit_repair_planes(0u, q_null, esc) == Status::InvalidArgument);
+        QuarterPlaneView q_overlap{{pl_buf.data(), pl_buf.data() + L - 1u, pl_buf.data() + 2u * L, pl_buf.data() + 3u * L}, L};
+        REQUIRE(idx_assigned.emit_repair_planes(0u, q_overlap, esc) == Status::InvalidArgument);
+        REQUIRE(idx_assigned.emit_repair_planes(max_r, q_ok, esc) == Status::CapacityExceeded);
+        REQUIRE(idx_assigned.emit_repair_planes(0u, q_ok, tiny_esc) == Status::WorkspaceTooSmall);
+
+        // P1-1 Regression: failed cross-encoder re-init aliasing into existing index's backing
+        // encoder storage must return InvalidArgument BEFORE writing a single byte!
+        {
+            BlockFixture fx_a, fx_b;
+            fx_a.init(1u, 1408u, 0xAAAA1111ull);
+            fx_b.init(1u, 64u, 0xBBBB2222ull);
+            Workspace ws_a(FountainEncoder::required_workspace_bytes(1u, 1408u, FountainCachePolicy::Minimal));
+            Workspace ws_b(FountainEncoder::required_workspace_bytes(1u, 64u, FountainCachePolicy::Minimal));
+            FountainEncoder enc_a, enc_b;
+            REQUIRE(enc_a.reset(1u, 1408u, ws_a, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc_a.encode_block(fx_a.src_ptrs.data()) == Status::Ok);
+            REQUIRE(enc_b.reset(1u, 64u, ws_b, FountainCachePolicy::Minimal) == Status::Ok);
+            REQUIRE(enc_b.encode_block(fx_b.src_ptrs.data()) == Status::Ok);
+
+            Workspace idx_a_ws(FountainRandomRepairIndex::required_workspace_bytes(1u, 1408u));
+            Workspace idx_a_sc(FountainRandomRepairIndex::required_init_scratch_bytes(1u, 1408u));
+            FountainRandomRepairIndex idx_a;
+            REQUIRE(idx_a.init(enc_a, idx_a_ws, idx_a_sc) == Status::Ok);
+
+            // Snapshot enc_a's workspace bytes and reference output before hostile re-init
+            std::vector<uint8_t> snap_a(ws_a.data(), ws_a.data() + ws_a.used());
+            Workspace em_sc(FountainRandomRepairIndex::required_emit_scratch_bytes(1u, 1408u));
+            std::vector<uint8_t> ref_a(1408u), got_a(1408u);
+            size_t la = 0u;
+            REQUIRE(idx_a.emit_repair(0u, ref_a.data(), em_sc, &la) == Status::Ok);
+
+            Workspace ws_over_a = Workspace::from_external(ws_a.data(), ws_a.capacity());
+            Workspace empty_sc(0u);
+            Workspace valid_sc_b(FountainRandomRepairIndex::required_init_scratch_bytes(1u, 64u));
+            REQUIRE(idx_a.init(enc_b, ws_over_a, empty_sc) == Status::InvalidArgument);
+            REQUIRE(idx_a.init(enc_b, ws_over_a, valid_sc_b) == Status::InvalidArgument);
+            REQUIRE(valid_sc_b.used() == 0u);
+            Workspace idx_b_ws(FountainRandomRepairIndex::required_workspace_bytes(1u, 64u));
+            REQUIRE(idx_a.init(enc_b, idx_b_ws, ws_over_a) == Status::InvalidArgument);
+            REQUIRE(idx_b_ws.used() == 0u);
+
+            // enc_a's workspace and idx_a's output must be 100% untouched!
+            REQUIRE(std::memcmp(ws_a.data(), snap_a.data(), snap_a.size()) == 0);
+            REQUIRE(idx_a.initialized() && idx_a.packet_bytes() == 1408u);
+            la = 0u;
+            REQUIRE(idx_a.emit_repair(0u, got_a.data(), em_sc, &la) == Status::Ok);
+            REQUIRE(la == 1408u && std::memcmp(got_a.data(), ref_a.data(), 1408u) == 0);
+        }
+
+        // Synchronized 8-thread lock-free concurrent read-only emission stress (TSan!)
+        // with ready/go start latch + inner ParallelForFn slab concurrency on 4 of the 8 threads!
+        {
+            const FountainRandomRepairIndex& shared_idx = idx_assigned;
+            const FountainEncoder& shared_enc = enc;
+            const size_t esc_b_2t = FountainRandomRepairIndex::required_emit_scratch_bytes(
+                K, S, RandomRepairIndexMode::Balanced, 2u);
+            std::atomic<uint32_t> ready_cnt{0u};
+            std::atomic<bool> go{false};
+            std::atomic<uint32_t> bad_threads{0u};
+            std::atomic<uint64_t> inner_slab_dispatches{0u};
+            std::vector<std::thread> workers;
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                workers.emplace_back([&, t]() {
+                    const bool do_inner_par = ((t & 1u) != 0u);
+                    Workspace t_esc(do_inner_par ? esc_b_2t : esc_b);
+                    Workspace t_ref(FountainEncoder::required_const_emit_scratch_bytes(K, S, 1u));
+                    std::vector<uint8_t> t_got(S), t_ref_out(S);
+                    std::vector<uint8_t> tp(4u * L);
+                    QuarterPlaneView tqv{{tp.data(), tp.data() + L, tp.data() + 2u * L, tp.data() + 3u * L}, L};
+                    SplitMix64 trng(0x75A40000ull + t);
+                    std::unique_ptr<ThreadPool> local_pool;
+                    ObservingParallelFor local_obs{};
+                    ParallelForFn use_pf{};
+                    if (do_inner_par) {
+                        local_pool = std::make_unique<ThreadPool>(2u);
+                        local_obs.pool = local_pool.get();
+                        local_obs.advertised_threads = 2u;
+                        use_pf = local_obs.fn();
+                    }
+
+                    ready_cnt.fetch_add(1u, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+
+                    for (uint32_t q = 0u; q < 64u; ++q) {
+                        const uint32_t ridx = trng.next_u32() % max_r;
+                        size_t rl = 0u, gl = 0u;
+                        if (shared_enc.emit_repair(ridx, t_ref_out.data(), t_ref, &rl) != Status::Ok ||
+                            shared_idx.emit_repair(ridx, t_got.data(), t_esc, &gl, use_pf) != Status::Ok ||
+                            gl != rl || std::memcmp(t_got.data(), t_ref_out.data(), rl) != 0) {
+                            bad_threads.fetch_add(1u, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (shared_idx.emit_repair_planes(ridx, tqv, t_esc, use_pf) != Status::Ok ||
+                            std::memcmp(tp.data(), t_ref_out.data(), 4u * L) != 0) {
+                            bad_threads.fetch_add(1u, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    if (do_inner_par) {
+                        inner_slab_dispatches.fetch_add(local_obs.calls.load(std::memory_order_relaxed),
+                                                        std::memory_order_relaxed);
+                    }
+                });
+            }
+            while (ready_cnt.load(std::memory_order_acquire) < 8u) {
+                std::this_thread::yield();
+            }
+            go.store(true, std::memory_order_release);
+            for (auto& th : workers) {
+                th.join();
+            }
+            REQUIRE(bad_threads.load() == 0u);
+            REQUIRE(inner_slab_dispatches.load() >= 4u * 64u * 2u);
+        }
+
+        // Full + incremental_epoch_rebase=true encoder workspace tail aliasing checks
+        // (guards cache_plane_, present_mask_+aux, epoch_dual_, dfs_dual_, inc_state, next_dual/next_dfs_dual).
+        {
+            FountainConfig inc_cfg{};
+            inc_cfg.incremental_epoch_rebase = true;
+            const size_t full_ws_b =
+                FountainEncoder::required_workspace_bytes(K, S, inc_cfg, FountainCachePolicy::Full);
+            Workspace full_enc_ws(full_ws_b);
+            alignas(64) FountainEncoder full_enc;
+            REQUIRE(full_enc.reset(K, S, full_enc_ws, inc_cfg, FountainCachePolicy::Full) == Status::Ok);
+            REQUIRE(full_enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+            // Tail slice inside `full_enc_ws` where inc_state / next_dual / next_dfs_dual reside.
+            const size_t tail_off = full_enc_ws.used() - std::min<size_t>(full_enc_ws.used(), size_t{4096u});
+            Workspace tail_alias = Workspace::from_external(full_enc_ws.data() + tail_off,
+                                                            full_enc_ws.capacity() - tail_off);
+            alignas(64) FountainRandomRepairIndex full_idx;
+            REQUIRE(full_idx.init(full_enc, tail_alias, isc, RandomRepairIndexMode::Balanced) ==
+                    Status::InvalidArgument);
+            REQUIRE(full_idx.init(full_enc, fresh_ws, tail_alias, RandomRepairIndexMode::Balanced) ==
+                    Status::InvalidArgument);
+            REQUIRE(fresh_ws.used() == 0u);
+            REQUIRE(full_idx.init(full_enc, fresh_ws, isc, RandomRepairIndexMode::Balanced) ==
+                    Status::Ok);
+            REQUIRE(full_idx.emit_repair(0u, full_enc_ws.data() + tail_off, esc, &ob) ==
+                    Status::InvalidArgument);
+            REQUIRE(full_idx.emit_repair(0u, out.data(), tail_alias, &ob) ==
+                    Status::InvalidArgument);
+            // Control-object & live-state aliasing guards (this, &ws, &scratch, &encoder, live state_).
+            Workspace live_ws_alias =
+                Workspace::from_external(fresh_ws.data(), fresh_ws.capacity());
+            REQUIRE(live_ws_alias.capacity() > 0u);
+            REQUIRE(full_idx.init(full_enc, live_ws_alias, isc, RandomRepairIndexMode::Balanced) ==
+                    Status::InvalidArgument);
+            REQUIRE(full_idx.init(full_enc, iws, live_ws_alias, RandomRepairIndexMode::Balanced) ==
+                    Status::InvalidArgument);
+            Workspace this_alias = Workspace::from_external(
+                reinterpret_cast<uint8_t*>(&full_idx), sizeof(full_idx));
+            REQUIRE(this_alias.capacity() == sizeof(full_idx));
+            REQUIRE(full_idx.init(full_enc, this_alias, isc, RandomRepairIndexMode::Balanced) ==
+                    Status::InvalidArgument);
+            REQUIRE(full_idx.emit_repair(0u, out.data(), this_alias, &ob) ==
+                    Status::InvalidArgument);
+            REQUIRE(full_idx.emit_repair_planes(0u, q_ok, this_alias) ==
+                    Status::InvalidArgument);
+            Workspace enc_obj_alias = Workspace::from_external(
+                reinterpret_cast<uint8_t*>(&full_enc), sizeof(full_enc));
+            REQUIRE(enc_obj_alias.capacity() == sizeof(full_enc));
+            REQUIRE(full_idx.init(full_enc, enc_obj_alias, isc, RandomRepairIndexMode::Balanced) ==
+                    Status::InvalidArgument);
+            REQUIRE(full_idx.emit_repair(0u, out.data(), enc_obj_alias, &ob) ==
+                    Status::InvalidArgument);
+            REQUIRE(full_idx.emit_repair(0u, out.data(), esc,
+                                         reinterpret_cast<size_t*>(&full_idx)) ==
+                    Status::InvalidArgument);
+            REQUIRE(full_idx.emit_repair(0u, out.data(), esc,
+                                         reinterpret_cast<size_t*>(&esc)) ==
+                    Status::InvalidArgument);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -7230,6 +16027,14 @@ int main() {
     test_sequential_single_emit_dfs_promotion();
     test_compact_framing_m1_var_and_session();
     test_fountain_cache_policy();
+    test_track_t4_wavefront_rebase_pacing_quotient_minimal();
+    test_wave_b2d_r2_u2_multi_radix_dfs_and_frontier();
+    test_wave_b3d_const_concurrent_emit();
+    test_wave_c25_nodfs_ep0_pair6_role_sharing();
+    test_wave_c25_w1_eval_point_p5_and_cand2();
+    test_wave_c4_m1_encoder_regressions();
+    test_pass2_p1_and_p2_regressions();
+    test_wave_d_f3_alt_and_f2_a();
 
     std::printf("ALL Mode 1 Fountain tests PASSED (%llu assertions).\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

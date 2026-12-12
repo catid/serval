@@ -18,4 +18,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_decoder.cpp")
             target_compile_definitions(test_stream PRIVATE CHEETAH_STREAM_DECODER_TEST_DIAG=1)
         endif()
     endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stream_algo_upgrades.cpp")
+        cheetah_rateless_add_test(test_stream_algo_upgrades
+            tests/test_stream_algo_upgrades.cpp
+        )
+    endif()
 endif()

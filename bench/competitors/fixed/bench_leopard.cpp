@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -93,6 +94,23 @@ public:
         if (writer_) {
             writer_->write_row(row.to_csv());
         }
+        if (row.status == "ok") {
+            if (row.verified == 1) {
+                ++ok_verified_count_;
+            } else {
+                had_error_ = true;
+            }
+        } else if (row.status == "unsupported_KR" || row.status == "unsupported_S" ||
+                   row.status == "unsupported_isa" || row.status == "not_installed" ||
+                   row.status == "skipped_slow") {
+            if (row.verified != 0) {
+                had_error_ = true;
+            } else {
+                ++skipped_count_;
+            }
+        } else {
+            had_error_ = true;
+        }
         std::printf(
             "[leopard] %-11s isa=%-10s mode=%-12s T=%2d K=%6u R=%6u S=%5u status=%-14s "
             "setup=%8.2fus enc=%9.2fus (%7.3f GB/s) dec=%9.2fus (%7.3f GB/s) verified=%d%s%s\n",
@@ -115,8 +133,15 @@ public:
         std::fflush(stdout);
     }
 
+    bool had_error() const { return had_error_; }
+    int ok_verified_count() const { return ok_verified_count_; }
+    int skipped_count() const { return skipped_count_; }
+
 private:
     std::unique_ptr<CsvWriter> writer_;
+    bool had_error_ = false;
+    int ok_verified_count_ = 0;
+    int skipped_count_ = 0;
 };
 
 void ensure_orig_slab_filled(AlignedBuffer& slab, uint32_t K, uint32_t S) {
@@ -185,7 +210,17 @@ FixedRateRow run_leopard_single_core(
         return row;
     }
 
-    pin_current_thread_to_cpu(0);
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+#ifdef __linux__
+    if (!pin_current_thread_to_cpu_checked(phys_cpus[0])) {
+        row.status = "error";
+        row.verified = 0;
+        row.notes = "pin_failed";
+        return row;
+    }
+#else
+    (void)pin_current_thread_to_cpu_checked(phys_cpus[0]);
+#endif
     force_openmp_single_thread();
 
     // 1. Measure leo2_codec_create latency (also authoritatively detects unsupported (K, R)
@@ -378,41 +413,53 @@ FixedRateRow run_leopard_single_core(
         do_not_optimize_ptr(rec_slab.data());
     }, budget);
 
-    LatencyStats dec_stats = run_timed_loop([&]() {
-        leo2_result r = leo2_decode_plan_execute(
-            plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
-            restored_ptrs.data(), scratch.data(), scratch.size());
-        if (r != LEO2_SUCCESS) {
-            std::fprintf(stderr, "[FATAL] leo2_decode_plan_execute timed error: %s\n",
-                         leo2_result_string(r));
-            std::abort();
-        }
-        do_not_optimize_ptr(restored_slab.data());
-    }, budget);
-
-    verify_all_erased("plan_post_timed");
+    LatencyStats dec_stats = run_timed_verified_loop(
+        [&]() {
+            std::memset(restored_slab.data(), 0xA5, restored_slab.size());
+        },
+        [&]() {
+            leo2_result r = leo2_decode_plan_execute(
+                plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
+                restored_ptrs.data(), scratch.data(), scratch.size());
+            if (r != LEO2_SUCCESS) {
+                std::fprintf(stderr, "[FATAL] leo2_decode_plan_execute timed error: %s\n",
+                             leo2_result_string(r));
+                std::abort();
+            }
+            do_not_optimize_ptr(restored_slab.data());
+        },
+        [&]() {
+            verify_all_erased("plan_timed");
+        },
+        budget);
 
     // 6. Measure & verify one-shot leo2_decode for comparison in notes
-    std::memset(restored_slab.data(), 0x3C, restored_slab.size());
     BenchBudget oneshot_budget;
     if (verify_only) {
         oneshot_budget = {1, 1, 1, 0.0, 0.0};
     } else {
         oneshot_budget = {1, 3, 51, 50.0, 400.0};
     }
-    LatencyStats oneshot_stats = run_timed_loop([&]() {
-        leo2_result r = leo2_decode(
-            codec, S, trace.original_present.data(), trace.recovery_present.data(),
-            dec_orig_ptrs.data(), dec_rec_ptrs.data(),
-            restored_ptrs.data(), scratch.data(), scratch.size());
-        if (r != LEO2_SUCCESS) {
-            std::fprintf(stderr, "[FATAL] leo2_decode oneshot error: %s\n",
-                         leo2_result_string(r));
-            std::abort();
-        }
-        do_not_optimize_ptr(restored_slab.data());
-    }, oneshot_budget);
-    verify_all_erased("oneshot_post_timed");
+    LatencyStats oneshot_stats = run_timed_verified_loop(
+        [&]() {
+            std::memset(restored_slab.data(), 0x3C, restored_slab.size());
+        },
+        [&]() {
+            leo2_result r = leo2_decode(
+                codec, S, trace.original_present.data(), trace.recovery_present.data(),
+                dec_orig_ptrs.data(), dec_rec_ptrs.data(),
+                restored_ptrs.data(), scratch.data(), scratch.size());
+            if (r != LEO2_SUCCESS) {
+                std::fprintf(stderr, "[FATAL] leo2_decode oneshot error: %s\n",
+                             leo2_result_string(r));
+                std::abort();
+            }
+            do_not_optimize_ptr(restored_slab.data());
+        },
+        [&]() {
+            verify_all_erased("oneshot_timed");
+        },
+        oneshot_budget);
 
     const uint64_t payload_bytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(S);
     row.status = "ok";
@@ -464,7 +511,9 @@ FixedRateRow run_leopard_multi_stream(
     row.S = S;
     row.erased_originals = trace.erased_originals;
 
-    pin_current_thread_to_range(0, max_phys_cores);
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+    (void)max_phys_cores;
+    (void)pin_current_thread_to_cpus(phys_cpus, phys_cpus.size());
     force_openmp_single_thread();
 
     // Quick preflight probe on main thread before spawning T worker threads.
@@ -549,10 +598,14 @@ FixedRateRow run_leopard_multi_stream(
 
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(threads));
+    std::atomic<int> pinned_ok{0};
 
     for (int tid = 0; tid < threads; ++tid) {
         workers.emplace_back([&, tid]() {
-            pin_current_thread_to_cpu(tid);
+            if (pin_current_thread_to_cpu_checked(
+                    phys_cpus[static_cast<size_t>(tid) % phys_cpus.size()])) {
+                pinned_ok.fetch_add(1, std::memory_order_relaxed);
+            }
             force_openmp_single_thread();
 
             leo2_context* ctx = nullptr;
@@ -644,31 +697,34 @@ FixedRateRow run_leopard_multi_stream(
                              tid, leo2_result_string(rc));
                 std::abort();
             }
-            for (uint32_t idx : trace.erased_indices) {
-                char label[256];
-                std::snprintf(
-                    label, sizeof(label),
-                    "leopard2/%s/multi_stream/T=%d/tid=%d/K=%u/R=%u/S=%u/preflight/shard=%u",
-                    var.name, threads, tid, K, R, S, idx);
-                verify_memcmp_or_abort(orig_ptrs[idx], restored_ptrs[idx], S, label);
-            }
+            auto verify_all_erased_tid = [&](const char* phase) {
+                for (uint32_t idx : trace.erased_indices) {
+                    char label[256];
+                    std::snprintf(
+                        label, sizeof(label),
+                        "leopard2/%s/multi_stream/T=%d/tid=%d/K=%u/R=%u/S=%u/%s/shard=%u",
+                        var.name, threads, tid, K, R, S, phase, idx);
+                    verify_memcmp_or_abort(orig_ptrs[idx], restored_ptrs[idx], S, label);
+                }
+            };
+            verify_all_erased_tid("preflight");
 
-            // --- ENCODE PROBE ---
-            barrier.arrive_and_wait();
-            Clock::time_point t0;
-            if (tid == 0) t0 = Clock::now();
-            rc = leo2_encode(codec, S, orig_ptrs.data(), rec_ptrs.data(),
-                             scratch.data(), scratch.size());
-            if (rc != LEO2_SUCCESS) std::abort();
-            do_not_optimize_ptr(rec_slab.data());
-            barrier.arrive_and_wait();
-            if (tid == 0) {
-                double probe_us = elapsed_us(t0, Clock::now());
-                choose_epoch_params(probe_us, enc_inner_reps, enc_warmups,
-                                    enc_min_samples, enc_max_samples);
-                shared_stop = false;
+            // --- ENCODE PROBE (barrier-returned timestamps, A-02) ---
+            {
+                const auto t0 = barrier.arrive_and_wait();
+                rc = leo2_encode(codec, S, orig_ptrs.data(), rec_ptrs.data(),
+                                 scratch.data(), scratch.size());
+                if (rc != LEO2_SUCCESS) std::abort();
+                do_not_optimize_ptr(rec_slab.data());
+                const auto t1 = barrier.arrive_and_wait();
+                if (tid == 0) {
+                    double probe_us = elapsed_us(t0, t1);
+                    choose_epoch_params(probe_us, enc_inner_reps, enc_warmups,
+                                        enc_min_samples, enc_max_samples);
+                    shared_stop = false;
+                }
+                barrier.arrive_and_wait();
             }
-            barrier.arrive_and_wait();
 
             // --- ENCODE WARMUP ---
             for (int w = 0; w < enc_warmups; ++w) {
@@ -682,20 +738,19 @@ FixedRateRow run_leopard_multi_stream(
                 barrier.arrive_and_wait();
             }
 
-            // --- ENCODE TIMED LOOP ---
+            // --- ENCODE TIMED LOOP (barrier-returned timestamps, A-02) ---
             double enc_accum_ms = 0.0;
             for (int iter = 0; iter < enc_max_samples; ++iter) {
-                barrier.arrive_and_wait();
-                if (tid == 0) t0 = Clock::now();
+                const auto t0 = barrier.arrive_and_wait();
                 for (int r = 0; r < enc_inner_reps; ++r) {
                     rc = leo2_encode(codec, S, orig_ptrs.data(), rec_ptrs.data(),
                                      scratch.data(), scratch.size());
                     if (rc != LEO2_SUCCESS) std::abort();
                     do_not_optimize_ptr(rec_slab.data());
                 }
-                barrier.arrive_and_wait();
+                const auto t1 = barrier.arrive_and_wait();
                 if (tid == 0) {
-                    double epoch_us = elapsed_us(t0, Clock::now());
+                    double epoch_us = elapsed_us(t0, t1);
                     enc_samples.push_back(epoch_us / static_cast<double>(enc_inner_reps));
                     enc_accum_ms += epoch_us * 1e-3;
                     if (verify_only ||
@@ -708,25 +763,29 @@ FixedRateRow run_leopard_multi_stream(
                 if (shared_stop) break;
             }
 
-            // --- DECODE PROBE ---
-            barrier.arrive_and_wait();
-            if (tid == 0) t0 = Clock::now();
-            rc = leo2_decode_plan_execute(
-                plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
-                restored_ptrs.data(), scratch.data(), scratch.size());
-            if (rc != LEO2_SUCCESS) std::abort();
-            do_not_optimize_ptr(restored_slab.data());
-            barrier.arrive_and_wait();
-            if (tid == 0) {
-                double probe_us = elapsed_us(t0, Clock::now());
-                choose_epoch_params(probe_us, dec_inner_reps, dec_warmups,
-                                    dec_min_samples, dec_max_samples);
-                shared_stop = false;
+            // --- DECODE PROBE (pre-poison + barrier-returned timestamps + post-timer memcmp) ---
+            {
+                std::memset(restored_slab.data(), 0xA5, restored_slab.size());
+                const auto t0 = barrier.arrive_and_wait();
+                rc = leo2_decode_plan_execute(
+                    plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
+                    restored_ptrs.data(), scratch.data(), scratch.size());
+                if (rc != LEO2_SUCCESS) std::abort();
+                do_not_optimize_ptr(restored_slab.data());
+                const auto t1 = barrier.arrive_and_wait();
+                verify_all_erased_tid("probe");
+                if (tid == 0) {
+                    double probe_us = elapsed_us(t0, t1);
+                    choose_epoch_params(probe_us, dec_inner_reps, dec_warmups,
+                                        dec_min_samples, dec_max_samples);
+                    shared_stop = false;
+                }
+                barrier.arrive_and_wait();
             }
-            barrier.arrive_and_wait();
 
             // --- DECODE WARMUP ---
             for (int w = 0; w < dec_warmups; ++w) {
+                std::memset(restored_slab.data(), 0xA5, restored_slab.size());
                 barrier.arrive_and_wait();
                 for (int r = 0; r < dec_inner_reps; ++r) {
                     rc = leo2_decode_plan_execute(
@@ -736,13 +795,14 @@ FixedRateRow run_leopard_multi_stream(
                     do_not_optimize_ptr(restored_slab.data());
                 }
                 barrier.arrive_and_wait();
+                verify_all_erased_tid("warmup");
             }
 
-            // --- DECODE TIMED LOOP ---
+            // --- DECODE TIMED LOOP (pre-poison + barrier timestamps + per-epoch memcmp) ---
             double dec_accum_ms = 0.0;
             for (int iter = 0; iter < dec_max_samples; ++iter) {
-                barrier.arrive_and_wait();
-                if (tid == 0) t0 = Clock::now();
+                std::memset(restored_slab.data(), 0xA5, restored_slab.size());
+                const auto t0 = barrier.arrive_and_wait();
                 for (int r = 0; r < dec_inner_reps; ++r) {
                     rc = leo2_decode_plan_execute(
                         plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
@@ -750,9 +810,10 @@ FixedRateRow run_leopard_multi_stream(
                     if (rc != LEO2_SUCCESS) std::abort();
                     do_not_optimize_ptr(restored_slab.data());
                 }
-                barrier.arrive_and_wait();
+                const auto t1 = barrier.arrive_and_wait();
+                verify_all_erased_tid("timed");
                 if (tid == 0) {
-                    double epoch_us = elapsed_us(t0, Clock::now());
+                    double epoch_us = elapsed_us(t0, t1);
                     dec_samples.push_back(epoch_us / static_cast<double>(dec_inner_reps));
                     dec_accum_ms += epoch_us * 1e-3;
                     if (verify_only ||
@@ -765,16 +826,6 @@ FixedRateRow run_leopard_multi_stream(
                 if (shared_stop) break;
             }
 
-            // Post-timing bit-exact verification on EVERY stream!
-            for (uint32_t idx : trace.erased_indices) {
-                char label[256];
-                std::snprintf(
-                    label, sizeof(label),
-                    "leopard2/%s/multi_stream/T=%d/tid=%d/K=%u/R=%u/S=%u/post_timed/shard=%u",
-                    var.name, threads, tid, K, R, S, idx);
-                verify_memcmp_or_abort(orig_ptrs[idx], restored_ptrs[idx], S, label);
-            }
-
             leo2_decode_plan_destroy(plan);
             leo2_codec_destroy(codec);
             leo2_context_destroy(ctx);
@@ -784,6 +835,16 @@ FixedRateRow run_leopard_multi_stream(
     for (auto& w : workers) {
         w.join();
     }
+
+#ifdef __linux__
+    if (pinned_ok.load(std::memory_order_relaxed) != threads) {
+        row.status = "error";
+        row.verified = 0;
+        row.notes = "pin_failed=" + std::to_string(threads - pinned_ok.load(std::memory_order_relaxed)) +
+                    "/" + std::to_string(threads);
+        return row;
+    }
+#endif
 
     LatencyStats enc_stats = compute_stats(std::move(enc_samples));
     LatencyStats dec_stats = compute_stats(std::move(dec_samples));
@@ -845,9 +906,16 @@ int main(int argc, char** argv) {
     }
 
     force_openmp_single_thread();
-    pin_current_thread_to_cpu(0);
-
-    const int max_phys = physical_core_count();
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+    const int max_phys = static_cast<int>(phys_cpus.size());
+#ifdef __linux__
+    if (!pin_current_thread_to_cpu_checked(phys_cpus[0])) {
+        std::fprintf(stderr, "[FATAL] bench_leopard failed to pin main thread to CPU %d\n", phys_cpus[0]);
+        return 1;
+    }
+#else
+    (void)pin_current_thread_to_cpu_checked(phys_cpus[0]);
+#endif
     const std::vector<VariantSpec> single_core_variants = {
         {"leo2_auto",   LEO2_BACKEND_AUTO},
         {"leo2_gfni",   LEO2_BACKEND_GFNI},
@@ -919,7 +987,14 @@ int main(int argc, char** argv) {
         }
 
         for (auto* ctx : sc_contexts) leo2_context_destroy(ctx);
-        std::printf("=== bench_leopard --verify-only PASSED (100%% memcmp verified) ===\n");
+        if (sink.had_error() || sink.ok_verified_count() == 0) {
+            std::fprintf(stderr,
+                "=== bench_leopard --verify-only FAILED (had_error=%d, verified_ok=%d) ===\n",
+                sink.had_error() ? 1 : 0, sink.ok_verified_count());
+            return 1;
+        }
+        std::printf("=== bench_leopard --verify-only PASSED (100%% memcmp verified, %d ok configs) ===\n",
+                    sink.ok_verified_count());
         return 0;
     }
 
@@ -969,6 +1044,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::printf("=== bench_leopard COMPLETE (100%% memcmp verified) ===\n");
+    if (sink.had_error() || sink.ok_verified_count() == 0) {
+        std::fprintf(stderr,
+            "=== bench_leopard FAILED (had_error=%d, verified_ok=%d) ===\n",
+            sink.had_error() ? 1 : 0, sink.ok_verified_count());
+        return 1;
+    }
+    std::printf("=== bench_leopard COMPLETE (100%% memcmp verified, %d ok configs) ===\n",
+                sink.ok_verified_count());
     return 0;
 }

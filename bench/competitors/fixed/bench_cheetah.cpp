@@ -5,6 +5,7 @@
 #include "cheetah.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +43,23 @@ public:
         if (writer_) {
             writer_->write_row(row.to_csv());
         }
+        if (row.status == "ok") {
+            if (row.verified == 1) {
+                ++ok_verified_count_;
+            } else {
+                had_error_ = true;
+            }
+        } else if (row.status == "unsupported_KR" || row.status == "unsupported_S" ||
+                   row.status == "unsupported_isa" || row.status == "not_installed" ||
+                   row.status == "skipped_slow") {
+            if (row.verified != 0) {
+                had_error_ = true;
+            } else {
+                ++skipped_count_;
+            }
+        } else {
+            had_error_ = true;
+        }
         std::printf(
             "[cheetah] %-16s isa=%-11s mode=%-12s T=%2d K=%6u R=%6u S=%5u status=%-14s "
             "setup=%8.2fus enc=%9.2fus (%7.3f GB/s) dec=%9.2fus (%7.3f GB/s) verified=%d%s%s\n",
@@ -64,8 +82,15 @@ public:
         std::fflush(stdout);
     }
 
+    bool had_error() const { return had_error_; }
+    int ok_verified_count() const { return ok_verified_count_; }
+    int skipped_count() const { return skipped_count_; }
+
 private:
     std::unique_ptr<CsvWriter> writer_;
+    bool had_error_ = false;
+    int ok_verified_count_ = 0;
+    int skipped_count_ = 0;
 };
 
 void fill_orig_slab(AlignedBuffer& slab, uint32_t K, uint32_t S) {
@@ -116,11 +141,23 @@ FixedRateRow run_cheetah_plan_case(
     row.S = S;
     row.erased_originals = trace.erased_originals;
 
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+    bool pin_ok = false;
     if (scale_mode == "single_core") {
-        pin_current_thread_to_cpu(0);
+        pin_ok = pin_current_thread_to_cpu_checked(phys_cpus[0]);
     } else {
-        pin_current_thread_to_range(0, threads);
+        pin_ok = pin_current_thread_to_cpus(phys_cpus, static_cast<size_t>(threads));
     }
+#ifdef __linux__
+    if (!pin_ok) {
+        row.status = "error";
+        row.verified = 0;
+        row.notes = "pin_failed";
+        return row;
+    }
+#else
+    (void)pin_ok;
+#endif
 
     CheetahOptions opts = cheetah_options_default();
     opts.engine = CHEETAH_ENGINE_AUTO;
@@ -257,20 +294,25 @@ FixedRateRow run_cheetah_plan_case(
         do_not_optimize_ptr(rec_slab.data());
     }, budget);
 
-    LatencyStats dec_stats = run_timed_loop([&]() {
-        CheetahResult r = cheetah_plan_decode(
-            plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
-            recovered_ptrs.data(), workspace.data(), workspace.size());
-        if (r != CHEETAH_SUCCESS) {
-            std::fprintf(stderr, "[FATAL] cheetah_plan_decode timed error: %s\n",
-                         cheetah_result_string(r));
-            std::abort();
-        }
-        do_not_optimize_ptr(recovered_slab.data());
-    }, budget);
-
-    // Re-verify bit-exact output after timed decode loop
-    verify_all_erased("post_timed");
+    LatencyStats dec_stats = run_timed_verified_loop(
+        [&]() {
+            std::memset(recovered_slab.data(), 0xA5, recovered_slab.size());
+        },
+        [&]() {
+            CheetahResult r = cheetah_plan_decode(
+                plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
+                recovered_ptrs.data(), workspace.data(), workspace.size());
+            if (r != CHEETAH_SUCCESS) {
+                std::fprintf(stderr, "[FATAL] cheetah_plan_decode timed error: %s\n",
+                             cheetah_result_string(r));
+                std::abort();
+            }
+            do_not_optimize_ptr(recovered_slab.data());
+        },
+        [&]() {
+            verify_all_erased("timed");
+        },
+        budget);
 
     const uint64_t payload_bytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(S);
     row.status = "ok";
@@ -317,8 +359,10 @@ FixedRateRow run_cheetah_multi_stream(
     row.S = S;
     row.erased_originals = trace.erased_originals;
 
-    // Ensure main thread has unrestricted physical affinity before spawning workers.
-    pin_current_thread_to_range(0, max_phys_cores);
+    // Ensure main thread has full discovered physical affinity before spawning workers.
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+    (void)max_phys_cores;
+    (void)pin_current_thread_to_cpus(phys_cpus, phys_cpus.size());
 
     // Quick probe on main thread to verify (K, R, ISA) is supported before launching T workers.
     {
@@ -329,7 +373,13 @@ FixedRateRow run_cheetah_multi_stream(
         CheetahPlan* probe_plan = nullptr;
         CheetahResult prc = cheetah_plan_create(K, R, S, &probe_opts, &probe_plan);
         if (prc != CHEETAH_SUCCESS || !probe_plan) {
-            row.status = (prc == CHEETAH_PLATFORM_UNSUPPORTED) ? "unsupported_isa" : "unsupported_KR";
+            if (prc == CHEETAH_INVALID_COUNTS || prc == CHEETAH_UNSUPPORTED) {
+                row.status = "unsupported_KR";
+            } else if (prc == CHEETAH_PLATFORM_UNSUPPORTED) {
+                row.status = "unsupported_isa";
+            } else {
+                row.status = "error";
+            }
             row.notes = std::string("cheetah_plan_create failed: ") + cheetah_result_string(prc);
             return row;
         }
@@ -390,10 +440,14 @@ FixedRateRow run_cheetah_multi_stream(
 
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(threads));
+    std::atomic<int> pinned_ok{0};
 
     for (int tid = 0; tid < threads; ++tid) {
         workers.emplace_back([&, tid]() {
-            pin_current_thread_to_cpu(tid);
+            if (pin_current_thread_to_cpu_checked(
+                    phys_cpus[static_cast<size_t>(tid) % phys_cpus.size()])) {
+                pinned_ok.fetch_add(1, std::memory_order_relaxed);
+            }
 
             CheetahOptions opts = cheetah_options_default();
             opts.engine = CHEETAH_ENGINE_AUTO;
@@ -468,31 +522,34 @@ FixedRateRow run_cheetah_multi_stream(
                              tid, cheetah_result_string(rc));
                 std::abort();
             }
-            for (uint32_t idx : trace.erased_indices) {
-                char label[256];
-                std::snprintf(
-                    label, sizeof(label),
-                    "cheetah/%s/multi_stream/T=%d/tid=%d/K=%u/R=%u/S=%u/preflight/shard=%u",
-                    var.name, threads, tid, K, R, S, idx);
-                verify_memcmp_or_abort(orig_ptrs[idx], recovered_ptrs[idx], S, label);
-            }
+            auto verify_all_erased_tid = [&](const char* phase) {
+                for (uint32_t idx : trace.erased_indices) {
+                    char label[256];
+                    std::snprintf(
+                        label, sizeof(label),
+                        "cheetah/%s/multi_stream/T=%d/tid=%d/K=%u/R=%u/S=%u/%s/shard=%u",
+                        var.name, threads, tid, K, R, S, phase, idx);
+                    verify_memcmp_or_abort(orig_ptrs[idx], recovered_ptrs[idx], S, label);
+                }
+            };
+            verify_all_erased_tid("preflight");
 
-            // --- ENCODE PROBE ---
-            barrier.arrive_and_wait();
-            Clock::time_point t0;
-            if (tid == 0) t0 = Clock::now();
-            rc = cheetah_plan_encode(
-                plan, S, orig_ptrs.data(), rec_ptrs.data(), workspace.data(), workspace.size());
-            if (rc != CHEETAH_SUCCESS) std::abort();
-            do_not_optimize_ptr(rec_slab.data());
-            barrier.arrive_and_wait();
-            if (tid == 0) {
-                double probe_us = elapsed_us(t0, Clock::now());
-                choose_epoch_params(probe_us, enc_inner_reps, enc_warmups,
-                                    enc_min_samples, enc_max_samples);
-                shared_stop = false;
+            // --- ENCODE PROBE (barrier-returned timestamps, A-02) ---
+            {
+                const auto t0 = barrier.arrive_and_wait();
+                rc = cheetah_plan_encode(
+                    plan, S, orig_ptrs.data(), rec_ptrs.data(), workspace.data(), workspace.size());
+                if (rc != CHEETAH_SUCCESS) std::abort();
+                do_not_optimize_ptr(rec_slab.data());
+                const auto t1 = barrier.arrive_and_wait();
+                if (tid == 0) {
+                    double probe_us = elapsed_us(t0, t1);
+                    choose_epoch_params(probe_us, enc_inner_reps, enc_warmups,
+                                        enc_min_samples, enc_max_samples);
+                    shared_stop = false;
+                }
+                barrier.arrive_and_wait();
             }
-            barrier.arrive_and_wait();
 
             // --- ENCODE WARMUP ---
             for (int w = 0; w < enc_warmups; ++w) {
@@ -507,11 +564,10 @@ FixedRateRow run_cheetah_multi_stream(
                 barrier.arrive_and_wait();
             }
 
-            // --- ENCODE TIMED LOOP ---
+            // --- ENCODE TIMED LOOP (barrier-returned timestamps, A-02) ---
             double enc_accum_ms = 0.0;
             for (int iter = 0; iter < enc_max_samples; ++iter) {
-                barrier.arrive_and_wait();
-                if (tid == 0) t0 = Clock::now();
+                const auto t0 = barrier.arrive_and_wait();
                 for (int r = 0; r < enc_inner_reps; ++r) {
                     rc = cheetah_plan_encode(
                         plan, S, orig_ptrs.data(), rec_ptrs.data(),
@@ -519,9 +575,9 @@ FixedRateRow run_cheetah_multi_stream(
                     if (rc != CHEETAH_SUCCESS) std::abort();
                     do_not_optimize_ptr(rec_slab.data());
                 }
-                barrier.arrive_and_wait();
+                const auto t1 = barrier.arrive_and_wait();
                 if (tid == 0) {
-                    double epoch_us = elapsed_us(t0, Clock::now());
+                    double epoch_us = elapsed_us(t0, t1);
                     enc_samples.push_back(epoch_us / static_cast<double>(enc_inner_reps));
                     enc_accum_ms += epoch_us * 1e-3;
                     if (verify_only ||
@@ -534,25 +590,29 @@ FixedRateRow run_cheetah_multi_stream(
                 if (shared_stop) break;
             }
 
-            // --- DECODE PROBE ---
-            barrier.arrive_and_wait();
-            if (tid == 0) t0 = Clock::now();
-            rc = cheetah_plan_decode(
-                plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
-                recovered_ptrs.data(), workspace.data(), workspace.size());
-            if (rc != CHEETAH_SUCCESS) std::abort();
-            do_not_optimize_ptr(recovered_slab.data());
-            barrier.arrive_and_wait();
-            if (tid == 0) {
-                double probe_us = elapsed_us(t0, Clock::now());
-                choose_epoch_params(probe_us, dec_inner_reps, dec_warmups,
-                                    dec_min_samples, dec_max_samples);
-                shared_stop = false;
+            // --- DECODE PROBE (pre-poison + barrier-returned timestamps + post-timer memcmp) ---
+            {
+                std::memset(recovered_slab.data(), 0xA5, recovered_slab.size());
+                const auto t0 = barrier.arrive_and_wait();
+                rc = cheetah_plan_decode(
+                    plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
+                    recovered_ptrs.data(), workspace.data(), workspace.size());
+                if (rc != CHEETAH_SUCCESS) std::abort();
+                do_not_optimize_ptr(recovered_slab.data());
+                const auto t1 = barrier.arrive_and_wait();
+                verify_all_erased_tid("probe");
+                if (tid == 0) {
+                    double probe_us = elapsed_us(t0, t1);
+                    choose_epoch_params(probe_us, dec_inner_reps, dec_warmups,
+                                        dec_min_samples, dec_max_samples);
+                    shared_stop = false;
+                }
+                barrier.arrive_and_wait();
             }
-            barrier.arrive_and_wait();
 
             // --- DECODE WARMUP ---
             for (int w = 0; w < dec_warmups; ++w) {
+                std::memset(recovered_slab.data(), 0xA5, recovered_slab.size());
                 barrier.arrive_and_wait();
                 for (int r = 0; r < dec_inner_reps; ++r) {
                     rc = cheetah_plan_decode(
@@ -562,13 +622,14 @@ FixedRateRow run_cheetah_multi_stream(
                     do_not_optimize_ptr(recovered_slab.data());
                 }
                 barrier.arrive_and_wait();
+                verify_all_erased_tid("warmup");
             }
 
-            // --- DECODE TIMED LOOP ---
+            // --- DECODE TIMED LOOP (pre-poison + barrier timestamps + per-epoch memcmp) ---
             double dec_accum_ms = 0.0;
             for (int iter = 0; iter < dec_max_samples; ++iter) {
-                barrier.arrive_and_wait();
-                if (tid == 0) t0 = Clock::now();
+                std::memset(recovered_slab.data(), 0xA5, recovered_slab.size());
+                const auto t0 = barrier.arrive_and_wait();
                 for (int r = 0; r < dec_inner_reps; ++r) {
                     rc = cheetah_plan_decode(
                         plan, S, dec_orig_ptrs.data(), dec_rec_ptrs.data(),
@@ -576,9 +637,10 @@ FixedRateRow run_cheetah_multi_stream(
                     if (rc != CHEETAH_SUCCESS) std::abort();
                     do_not_optimize_ptr(recovered_slab.data());
                 }
-                barrier.arrive_and_wait();
+                const auto t1 = barrier.arrive_and_wait();
+                verify_all_erased_tid("timed");
                 if (tid == 0) {
-                    double epoch_us = elapsed_us(t0, Clock::now());
+                    double epoch_us = elapsed_us(t0, t1);
                     dec_samples.push_back(epoch_us / static_cast<double>(dec_inner_reps));
                     dec_accum_ms += epoch_us * 1e-3;
                     if (verify_only ||
@@ -591,16 +653,6 @@ FixedRateRow run_cheetah_multi_stream(
                 if (shared_stop) break;
             }
 
-            // Post-timing bit-exact verification on EVERY stream!
-            for (uint32_t idx : trace.erased_indices) {
-                char label[256];
-                std::snprintf(
-                    label, sizeof(label),
-                    "cheetah/%s/multi_stream/T=%d/tid=%d/K=%u/R=%u/S=%u/post_timed/shard=%u",
-                    var.name, threads, tid, K, R, S, idx);
-                verify_memcmp_or_abort(orig_ptrs[idx], recovered_ptrs[idx], S, label);
-            }
-
             cheetah_plan_destroy(plan);
         });
     }
@@ -608,6 +660,16 @@ FixedRateRow run_cheetah_multi_stream(
     for (auto& w : workers) {
         w.join();
     }
+
+#ifdef __linux__
+    if (pinned_ok.load(std::memory_order_relaxed) != threads) {
+        row.status = "error";
+        row.verified = 0;
+        row.notes = "pin_failed=" + std::to_string(threads - pinned_ok.load(std::memory_order_relaxed)) +
+                    "/" + std::to_string(threads);
+        return row;
+    }
+#endif
 
     LatencyStats enc_stats = compute_stats(std::move(enc_samples));
     LatencyStats dec_stats = compute_stats(std::move(dec_samples));
@@ -676,8 +738,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const int max_phys = physical_core_count();
-    pin_current_thread_to_range(0, max_phys);
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+    const int max_phys = static_cast<int>(phys_cpus.size());
+    (void)pin_current_thread_to_cpus(phys_cpus, phys_cpus.size());
     {
         CheetahOptions warm_opts = cheetah_options_default();
         warm_opts.engine = CHEETAH_ENGINE_AUTO;
@@ -767,7 +830,14 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::printf("=== bench_cheetah --verify-only PASSED (100%% memcmp verified) ===\n");
+        if (sink.had_error() || sink.ok_verified_count() == 0) {
+            std::fprintf(stderr,
+                "=== bench_cheetah --verify-only FAILED (had_error=%d, verified_ok=%d) ===\n",
+                sink.had_error() ? 1 : 0, sink.ok_verified_count());
+            return 1;
+        }
+        std::printf("=== bench_cheetah --verify-only PASSED (100%% memcmp verified, %d ok configs) ===\n",
+                    sink.ok_verified_count());
         return 0;
     }
 
@@ -826,6 +896,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::printf("=== bench_cheetah COMPLETE (100%% memcmp verified) ===\n");
+    if (sink.had_error() || sink.ok_verified_count() == 0) {
+        std::fprintf(stderr,
+            "=== bench_cheetah FAILED (had_error=%d, verified_ok=%d) ===\n",
+            sink.had_error() ? 1 : 0, sink.ok_verified_count());
+        return 1;
+    }
+    std::printf("=== bench_cheetah COMPLETE (100%% memcmp verified, %d ok configs) ===\n",
+                sink.ok_verified_count());
     return 0;
 }

@@ -14,12 +14,22 @@
 //!   poll-based recovery FIFO ([`StreamDecoder::pop_recovered`], [`StreamDecoder::drain_recovered`]).
 //!
 //! # Concurrency & Thread-Count Independence
-//! - Every handle ([`FountainEncoder`], [`FountainDecoder`], [`StreamEncoder`], [`StreamDecoder`])
-//!   implements [`Send`] and is intentionally **`!Sync`**: move handles freely between threads,
-//!   but do not share a single handle concurrently without external synchronization.
-//! - Encoder and decoder thread counts (`num_threads` in [`FountainConfig`] / [`StreamConfig`])
-//!   are strictly local and independent (`T_enc != T_dec`): wire packets are bit-identical
-//!   regardless of thread count.
+//! - Stateful codec handles ([`FountainEncoder`], [`FountainDecoder`], [`StreamEncoder`],
+//!   [`StreamDecoder`]) implement [`Send`] and are intentionally **`!Sync`**: move handles freely
+//!   between threads, but do not share a mutable handle concurrently without external
+//!   synchronization.
+//! - [`ThreadPool`], finalized [`SharedFountainEncoder`], borrowed [`FountainRandomRepairIndex`],
+//!   and immutable [`FountainDecodePlan`] implement both [`Send`] and [`Sync`]: share one
+//!   [`ThreadPool`] across independent handles or concurrent stateless / `const` calls, share a
+//!   [`SharedFountainEncoder`] or [`FountainRandomRepairIndex`] lock-free across reader threads,
+//!   and reuse a single [`FountainDecodePlan`] concurrently across multiple stripes and packet
+//!   sizes.
+//! - Stateless borrowed zero-copy Mode 1 decoding ([`FountainDecoder::decode_block_stateless`],
+//!   [`FountainDecoder::decode_block_stateless_into`], [`FountainDecoder::decode_block_stateless_flat_into`])
+//!   holds no shared decoder state and executes freely in parallel across threads.
+//! - Encoder and decoder thread counts (`num_threads` in [`FountainConfig`] / [`StreamConfig`],
+//!   or an attached [`ThreadPool`]) are strictly local and independent (`T_enc != T_dec`): wire
+//!   packets are bit-identical regardless of thread count.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
@@ -30,20 +40,35 @@ mod fountain;
 mod stream;
 mod sys;
 
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr};
 use std::fmt;
+use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
 pub use crate::error::{Result, ServalError};
 pub use crate::fountain::{
-    FountainConfig, FountainDecodeRegime, FountainDecodeStats, FountainDecoder, FountainEncoder,
-    FountainPacketHeader, FOUNTAIN_AUTO_THRESHOLD, FOUNTAIN_MAX_K, MAX_THREADS,
+    FountainCachePolicy, FountainConfig, FountainDecodePlan, FountainDecodeRegime,
+    FountainDecodeStats, FountainDecoder, FountainEncoder, FountainPacketHeader,
+    FountainRandomRepairIndex, RandomRepairIndexMode, SharedFountainEncoder,
+    FOUNTAIN_AUTO_THRESHOLD, FOUNTAIN_HEADER_COMPACT_MAX_BYTES, FOUNTAIN_HEADER_COMPACT_MIN_BYTES,
+    FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES, FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES,
+    FOUNTAIN_HEADER_SESSION_ID4_BYTES, FOUNTAIN_MAX_K, MAX_THREADS,
 };
 pub use crate::stream::{
     stream_repair_wire_bytes, RecoveredIter, RecoveredPacket, RepairHeader, StreamChunkSchedule,
-    StreamConfig, StreamDecoder, StreamDecoderStats, StreamEncoder, StreamParityField,
-    STREAM_MAX_ACTIVE_REPAIRS, STREAM_MAX_CHUNK_SIZE, STREAM_MAX_WINDOW, STREAM_MIN_CHUNK_SIZE,
-    STREAM_MIN_WINDOW, STREAM_REPAIR_FLAG_GF32,
+    StreamCompactFrame, StreamConfig, StreamDecoder, StreamDecoderStats, StreamEncoder,
+    StreamFrame, StreamParityField, StreamRelativeFrame, StreamShortFrame,
+    STREAM_FRAME_COMPACT_MAX_BYTES, STREAM_FRAME_COMPACT_MIN_BYTES,
+    STREAM_FRAME_RELATIVE_FULL_GF16_BYTES, STREAM_FRAME_RELATIVE_FULL_GF32_BYTES,
+    STREAM_FRAME_RELATIVE_MAX_BYTES, STREAM_FRAME_RELATIVE_MAX_SPAN,
+    STREAM_FRAME_RELATIVE_MIN_BYTES, STREAM_FRAME_RELATIVE_SOURCE_BYTES,
+    STREAM_FRAME_RELATIVE_TINY_GF16_BYTES, STREAM_FRAME_SHORT_MAX_BYTES,
+    STREAM_FRAME_SHORT_MAX_WINDOW, STREAM_FRAME_SHORT_MIN_BYTES,
+    STREAM_FRAME_SHORT_MIN_REPAIR_BYTES, STREAM_HEADER_COMPACT_MAX_BYTES,
+    STREAM_HEADER_COMPACT_MIN_BYTES, STREAM_HEADER_RELATIVE_GF16_BYTES,
+    STREAM_HEADER_RELATIVE_GF32_BYTES, STREAM_HEADER_RELATIVE_MAX_SPAN, STREAM_MAX_ACTIVE_REPAIRS,
+    STREAM_MAX_CHUNK_SIZE, STREAM_MAX_WINDOW, STREAM_MIN_CHUNK_SIZE, STREAM_MIN_WINDOW,
+    STREAM_REPAIR_FLAG_GF32,
 };
 
 /// C ABI version expected by this crate (`1`).
@@ -63,17 +88,6 @@ pub(crate) const fn check_abi_version_raw(found: u32) -> Result<()> {
     }
 }
 
-pub(crate) fn try_vec_zeroed(len: usize) -> Result<Vec<u8>> {
-    if len > (isize::MAX as usize) {
-        return Err(ServalError::InvalidSize);
-    }
-    let mut v = Vec::new();
-    v.try_reserve_exact(len)
-        .map_err(|_| ServalError::OutOfMemory)?;
-    v.resize(len, 0);
-    Ok(v)
-}
-
 pub(crate) fn try_vec_with_capacity<T>(len: usize) -> Result<Vec<T>> {
     let elem = std::mem::size_of::<T>();
     if elem != 0 && len > (isize::MAX as usize) / elem {
@@ -83,6 +97,158 @@ pub(crate) fn try_vec_with_capacity<T>(len: usize) -> Result<Vec<T>> {
     v.try_reserve_exact(len)
         .map_err(|_| ServalError::OutOfMemory)?;
     Ok(v)
+}
+
+/// Owned byte buffer with capacity for exactly `len` bytes and **length 0** (no zero fill).
+///
+/// Callers hand `spare_capacity_mut().as_mut_ptr().cast::<u8>()` to native code and call
+/// `set_len(written)` only after a successful status with `written <= len`, so uninitialized
+/// bytes are never exposed and no `&mut [u8]` is ever formed over uninitialized memory.
+pub(crate) fn try_vec_uninit(len: usize) -> Result<Vec<u8>> {
+    try_vec_with_capacity::<u8>(len)
+}
+
+/// Clears `v` and ensures capacity for `n` elements, reusing the existing allocation (zero heap
+/// allocations once warmed up).
+pub(crate) fn reserve_scratch<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
+    v.clear();
+    let elem = std::mem::size_of::<T>();
+    if elem != 0 && n > (isize::MAX as usize) / elem {
+        return Err(ServalError::InvalidSize);
+    }
+    if v.capacity() < n {
+        v.try_reserve_exact(n)
+            .map_err(|_| ServalError::OutOfMemory)?;
+    }
+    Ok(())
+}
+
+/// Reusable per-handle FFI pointer / length tables for batches above the on-stack fast path.
+///
+/// Owned by a `!Sync` handle and only touched through `&mut self`, so it is never shared. Every
+/// user clears it after its native call, so no stale pointer is retained or dereferenced; only the
+/// allocations are kept, giving zero Rust heap allocations for large scatter batches in steady
+/// state. (The handles' manual `Send` impls cover these raw-pointer fields: the pointers are only
+/// meaningful during a single synchronous call on the owning thread.)
+#[derive(Default)]
+pub(crate) struct FfiScratch {
+    pub(crate) ptrs: Vec<*mut u8>,
+    pub(crate) ptrs2: Vec<*mut u8>,
+    pub(crate) lens: Vec<usize>,
+}
+
+impl FfiScratch {
+    pub(crate) fn clear(&mut self) {
+        self.ptrs.clear();
+        self.ptrs2.clear();
+        self.lens.clear();
+    }
+}
+
+/// Panic-safe guard ensuring `FfiScratch` is always cleared even if user `AsRef::as_ref()` unwinds.
+pub(crate) struct ClearScratchGuard<'a>(pub(crate) &'a mut FfiScratch);
+
+impl Drop for ClearScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Panic-safe guard ensuring a reusable staging `Vec` is cleared on exit or unwind.
+pub(crate) struct ClearVecGuard<'a, T>(pub(crate) &'a mut Vec<T>);
+
+impl<T> Drop for ClearVecGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Unpacks an optional caller-supplied scratch buffer for dual-mode C ABI calls.
+///
+/// - `None` -> `(NULL, 0)` (native library auto-allocates call-scoped scratch).
+/// - `Some(buf)` -> `(buf.as_mut_ptr().cast(), buf.len())`, reading `len()` before `as_mut_ptr()`
+///   for Stacked Borrows soundness. An empty `Some(&mut [])` passes a non-null dangling pointer
+///   with length `0`, so native code rejects non-zero work with `WorkspaceTooSmall` rather than
+///   silently falling back to heap allocation.
+#[inline]
+pub(crate) fn unpack_scratch(scratch: Option<&mut [u8]>) -> (*mut c_void, usize) {
+    match scratch {
+        Some(buf) => {
+            let len = buf.len();
+            (buf.as_mut_ptr().cast::<c_void>(), len)
+        }
+        None => (ptr::null_mut(), 0),
+    }
+}
+
+/// Reusable, intrusively reference-counted shared worker pool (`Send + Sync`).
+///
+/// A single `ThreadPool` may be shared concurrently across independent codec handles (attached
+/// via `*_with_pool` constructors) and across concurrent `const` / stateless calls. It follows
+/// the native non-queuing single-dispatcher contract: one active dispatch owns the worker
+/// threads while any overlapping concurrent dispatch executes inline on its calling thread with
+/// zero lock contention.
+///
+/// Attached codec handles retain an internal atomic reference inside `libserval`, so dropping
+/// a `ThreadPool` while attached handles are still alive is completely memory-safe.
+pub struct ThreadPool {
+    raw: NonNull<sys::serval_thread_pool_t>,
+}
+
+// SAFETY: `serval_thread_pool_t` is intrusively atomically reference-counted and has zero
+// per-handle TLS; transferring ownership across threads and releasing on another thread is sound.
+unsafe impl Send for ThreadPool {}
+
+// SAFETY: Per `serval_c.h`, `serval_thread_pool_t` is explicitly Sync across concurrent handles
+// and concurrent `const` / stateless operations. Every borrowed FFI call keeps `&self` live for
+// its synchronous duration, and `Drop` takes `&mut self` so `serval_thread_pool_destroy` can
+// never race with any `&self` call.
+unsafe impl Sync for ThreadPool {}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was returned by `serval_thread_pool_create`, is owned by `self`,
+        // and `Drop` runs at most once after all `&self` borrows end. Attached handles hold
+        // their own intrusive atomic reference inside native code.
+        let _ = unsafe { sys::serval_thread_pool_destroy(self.raw.as_ptr()) };
+    }
+}
+
+impl fmt::Debug for ThreadPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadPool")
+            .field("num_threads", &self.num_threads())
+            .finish()
+    }
+}
+
+impl ThreadPool {
+    /// Creates a reusable shared thread pool with `num_threads` execution slots
+    /// (`1` caller slot + `num_threads - 1` background worker threads).
+    ///
+    /// - `0` or `1` creates a valid 1-thread zero-worker pool (`num_threads() == 1`).
+    /// - `2..=MAX_THREADS` (`128`) spawns `num_threads - 1` worker threads.
+    /// - Values `> MAX_THREADS` return [`ServalError::InvalidArgument`].
+    pub fn new(num_threads: u32) -> Result<Self> {
+        check_abi()?;
+        let mut out_ptr: *mut sys::serval_thread_pool_t = ptr::null_mut();
+        // SAFETY: ABI v1 verified; `out_ptr` is valid aligned stack storage.
+        let st = unsafe { sys::serval_thread_pool_create(num_threads, &mut out_ptr) };
+        ServalError::from_status(st)?;
+        let raw = NonNull::new(out_ptr).ok_or(ServalError::InternalError)?;
+        Ok(Self { raw })
+    }
+
+    /// Returns the effective thread count of this pool in `[1, MAX_THREADS]`.
+    pub fn num_threads(&self) -> u32 {
+        // SAFETY: `self.raw` is a live `Sync` pool handle.
+        unsafe { sys::serval_thread_pool_num_threads(self.raw.as_ptr()) }
+    }
+
+    #[inline]
+    pub(crate) fn as_raw(&self) -> *mut sys::serval_thread_pool_t {
+        self.raw.as_ptr()
+    }
 }
 
 /// Returns the numeric C ABI version reported directly by the linked `libserval` library.
@@ -369,7 +535,9 @@ mod tests {
         };
         // SAFETY: Valid stack pointer for C default initializer.
         unsafe { sys::serval_fountain_config_default(&mut c_fcfg) };
-        let r_fcfg = FountainConfig::default().to_raw();
+        let r_fcfg_full = FountainConfig::default();
+        assert!(!r_fcfg_full.incremental_epoch_rebase);
+        let r_fcfg = r_fcfg_full.to_raw();
         assert_eq!(
             c_fcfg.direct_cauchy_max_erasures,
             r_fcfg.direct_cauchy_max_erasures
@@ -388,6 +556,25 @@ mod tests {
         );
         assert_eq!(c_fcfg.single_emit_cache_rows, r_fcfg.single_emit_cache_rows);
         assert_eq!(c_fcfg.num_threads, r_fcfg.num_threads);
+
+        // Cross-check RandomRepairIndexMode names against serval_random_repair_index_mode_name
+        for mode in [
+            RandomRepairIndexMode::Balanced,
+            RandomRepairIndexMode::Fast,
+            RandomRepairIndexMode::Compact,
+        ] {
+            // SAFETY: Pure C helper returning a static NUL-terminated ASCII literal.
+            let c_name =
+                unsafe { c_static_str(sys::serval_random_repair_index_mode_name(mode.to_raw())) }
+                    .expect("valid static mode name");
+            assert_eq!(mode.name(), c_name);
+            assert_eq!(mode.to_string(), c_name);
+        }
+        // SAFETY: Pure C helper returning `"Unknown"` on out-of-range enum value.
+        let unknown_mode_name =
+            unsafe { c_static_str(sys::serval_random_repair_index_mode_name(99)) }
+                .expect("valid unknown mode name");
+        assert_eq!(unknown_mode_name, "Unknown");
 
         // Verify StreamConfig::default() matches serval_stream_config_default() 1:1
         let mut c_scfg = sys::serval_stream_config_t {
@@ -748,5 +935,61 @@ mod tests {
             sys::SERVAL_STATUS_OK
         );
         assert!(FountainPacketHeader::new(1, 0, 0, 16).is_err());
+
+        // Cross-check Rust `FountainPacketHeader::validate()` against C `serval_fountain_header_validate()`
+        let fh_cases = [
+            FountainPacketHeader {
+                block_id: 0,
+                packet_id: 0,
+                k: 1,
+                payload_bytes: 1,
+            },
+            FountainPacketHeader {
+                block_id: u32::MAX,
+                packet_id: u32::MAX,
+                k: 1,
+                payload_bytes: 1408,
+            },
+            FountainPacketHeader {
+                block_id: 1,
+                packet_id: 0,
+                k: 0,
+                payload_bytes: 16,
+            },
+            FountainPacketHeader {
+                block_id: 1,
+                packet_id: 0,
+                k: FOUNTAIN_MAX_K + 1,
+                payload_bytes: 16,
+            },
+            FountainPacketHeader {
+                block_id: 1,
+                packet_id: 0,
+                k: 4,
+                payload_bytes: 0,
+            },
+            FountainPacketHeader {
+                block_id: 1,
+                packet_id: u32::MAX,
+                k: 3, // T = 4, max_repair = 2^32 - 4, max valid packet_id = 3 + (2^32 - 5) = u32::MAX - 1
+                payload_bytes: 16,
+            },
+            FountainPacketHeader {
+                block_id: 1,
+                packet_id: u32::MAX - 1,
+                k: 3,
+                payload_bytes: 16,
+            },
+        ];
+        for (i, hdr) in fh_cases.iter().enumerate() {
+            let raw = hdr.to_raw();
+            // SAFETY: Valid aligned stack pointer.
+            let c_valid = unsafe { sys::serval_fountain_header_validate(&raw) != 0 };
+            assert_eq!(
+                hdr.validate().is_ok(),
+                c_valid,
+                "fh_case #{i}: Rust validate() vs C serval_fountain_header_validate()"
+            );
+        }
     }
 }

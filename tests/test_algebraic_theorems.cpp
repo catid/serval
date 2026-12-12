@@ -2684,6 +2684,84 @@ void test_theorem_2_1_origin_translated_cauchy_and_singular_staircase() {
 
 #endif  // CHEETAH_RATELESS_VERIFY_MODE2
 
+// ============================================================================
+// BUG-10 / 7A-P2-01: Cross-ISA Overlap Parity for mul_mod{255,65535}_array
+//   Verifies simultaneous-snapshot semantics out[i] = orig_dst[i] * orig_rhs[i]
+//   across disjoint, exact alias (dst == rhs), left-shifted overlap (dst < rhs),
+//   and right-shifted overlap (rhs < dst < rhs + n) under every host ISA.
+// ============================================================================
+void test_fwht_mul_array_overlap_parity() {
+    // 1. Exact BUG-10 witness: v[0..16] = {2}, mul_mod{255,65535}_array(v + 1, v, 16)
+    {
+        std::array<uint32_t, 17> v255{};
+        std::array<uint32_t, 17> v65535{};
+        v255.fill(2u);
+        v65535.fill(2u);
+        serval::mul_mod255_array(v255.data() + 1u, v255.data(), 16u);
+        serval::mul_mod65535_array(v65535.data() + 1u, v65535.data(), 16u);
+        REQUIRE(v255[0] == 2u);
+        REQUIRE(v65535[0] == 2u);
+        for (size_t i = 1u; i <= 16u; ++i) {
+            REQUIRE(v255[i] == 4u);
+            REQUIRE(v65535[i] == 4u);
+        }
+    }
+
+    // 2. Exhaustive sweep across SIMD vector boundaries & shifts with guard canaries.
+    SplitMix64 rng(0xB0610F00DFACEDULL);
+    constexpr uint32_t kGuard = 0xA5C35A3Cu;
+    constexpr size_t kPad = 8u;
+    const size_t lengths[] = {1u, 2u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u, 33u, 47u, 48u, 49u, 63u, 64u, 65u, 97u};
+    const int shifts[] = {-33, -17, -16, -9, -8, -1, 0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33};
+    const uint32_t edge_vals[] = {0u, 1u, 2u, 254u, 255u, 256u, 510u, 65534u, 65535u, 65536u, 0x7FFFFFFFu, 0xFFFFFFFFu};
+
+    for (size_t n : lengths) {
+        for (int shift : shifts) {
+            const size_t abs_s = static_cast<size_t>(shift < 0 ? -shift : shift);
+            const size_t active = n + abs_s;
+            const size_t total = active + 2u * kPad;
+            std::vector<uint32_t> init(total, kGuard);
+            for (size_t i = 0u; i < active; ++i) {
+                init[kPad + i] = (i < 12u) ? edge_vals[i] : rng.next_u32();
+            }
+            const size_t off_d = kPad + (shift > 0 ? abs_s : 0u);
+            const size_t off_r = kPad + (shift < 0 ? abs_s : 0u);
+
+            // Mod 255
+            {
+                std::vector<uint32_t> buf = init;
+                std::vector<uint32_t> ref = init;
+                for (size_t i = 0u; i < n; ++i) {
+                    const uint32_t a = static_cast<uint32_t>(init[off_d + i] % 255u);
+                    const uint32_t b = static_cast<uint32_t>(init[off_r + i] % 255u);
+                    ref[off_d + i] = static_cast<uint32_t>((a * b) % 255u);
+                }
+                serval::mul_mod255_array(buf.data() + off_d, buf.data() + off_r, n);
+                for (size_t i = 0u; i < total; ++i) {
+                    REQUIRE(buf[i] == ref[i]);
+                }
+            }
+
+            // Mod 65535
+            {
+                std::vector<uint32_t> buf = init;
+                std::vector<uint32_t> ref = init;
+                for (size_t i = 0u; i < n; ++i) {
+                    const uint64_t a = static_cast<uint64_t>(init[off_d + i] % 65535u);
+                    const uint64_t b = static_cast<uint64_t>(init[off_r + i] % 65535u);
+                    ref[off_d + i] = static_cast<uint32_t>((a * b) % 65535u);
+                }
+                serval::mul_mod65535_array(buf.data() + off_d, buf.data() + off_r, n);
+                for (size_t i = 0u; i < total; ++i) {
+                    REQUIRE(buf[i] == ref[i]);
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] FWHT mul_mod{255,65535}_array Overlap Parity (BUG-10, all shifts & boundaries)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2712,6 +2790,7 @@ int main() {
         REQUIRE(guard.applied());
         std::printf("--- Running Algebraic Theorem Suite on ISA = %s ---\n",
                     serval::isa_level_name(isa));
+        test_fwht_mul_array_overlap_parity();
         test_theorem_1_1_zero_shuffle_lazy_escalation();
         test_theorem_1_2_swap_ratio_vs_lagrange_vandermonde();
 #ifdef CHEETAH_RATELESS_VERIFY_MODE2

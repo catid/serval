@@ -12,6 +12,7 @@ import (
 	"encoding"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -185,6 +186,59 @@ func (h RepairHeader) ParityField() StreamParityField {
 	return StreamParityGF16
 }
 
+const (
+	streamSourceDomainSize = 32768
+	streamSourceCoordMask  = streamSourceDomainSize - 1
+	streamMaxGF32Coord     = 1 << 24
+)
+
+func repairCoordCollidesWindow(coord uint32, winStart, winEnd uint64) bool {
+	if coord >= streamSourceDomainSize {
+		return false
+	}
+	if winEnd-winStart >= streamSourceDomainSize {
+		return true
+	}
+	startMod := uint32(winStart & streamSourceCoordMask)
+	endMod := uint32((winEnd - 1) & streamSourceCoordMask)
+	if startMod <= endMod {
+		return coord >= startMod && coord <= endMod
+	}
+	return coord >= startMod || coord <= endMod
+}
+
+// Validate checks all configuration-independent structural Mode 2 repair header
+// invariants (matching serval_stream_repair_header_serialize / deserialize):
+// known flags only, reserved == 0, win_end_exclusive >= win_start,
+// win_end_exclusive - win_start < 32768, repair_coord in the header's parity
+// field range (< 65536 for GF16; < 2^24 for GF32), and non-colliding with
+// non-empty source window coordinates.
+func (h RepairHeader) Validate() error {
+	if (h.Flags&^StreamRepairFlagGF32) != 0 || h.Reserved != 0 {
+		return newError("RepairHeader.Validate", StatusInvalidArgument, "unknown flags or non-zero reserved field")
+	}
+	if h.WinEndExclusive < h.WinStart {
+		return newError("RepairHeader.Validate", StatusInvalidArgument, "win_end_exclusive < win_start")
+	}
+	winLen := h.WinEndExclusive - h.WinStart
+	if winLen >= streamSourceDomainSize {
+		return newError("RepairHeader.Validate", StatusInvalidArgument, "window span >= 32768")
+	}
+	if (h.Flags & StreamRepairFlagGF32) != 0 {
+		if h.RepairCoord >= streamMaxGF32Coord {
+			return newError("RepairHeader.Validate", StatusInvalidArgument, "GF32 repair_coord >= 2^24")
+		}
+	} else {
+		if h.RepairCoord >= 65536 {
+			return newError("RepairHeader.Validate", StatusInvalidArgument, "GF16 repair_coord >= 65536")
+		}
+	}
+	if winLen > 0 && repairCoordCollidesWindow(h.RepairCoord, h.WinStart, h.WinEndExclusive) {
+		return newError("RepairHeader.Validate", StatusInvalidArgument, "repair_coord collides with active source window")
+	}
+	return nil
+}
+
 // Encode encodes h into its canonical 32-byte little-endian fixed array (zero allocations).
 func (h RepairHeader) Encode() [StreamRepairHeaderBytes]byte {
 	var out [StreamRepairHeaderBytes]byte
@@ -197,13 +251,17 @@ func (h RepairHeader) Encode() [StreamRepairHeaderBytes]byte {
 	return out
 }
 
-// MarshalBinary implements encoding.BinaryMarshaler, returning a 32-byte LE slice.
+// MarshalBinary implements encoding.BinaryMarshaler, validating h and returning a 32-byte LE slice.
 func (h RepairHeader) MarshalBinary() ([]byte, error) {
+	if err := h.Validate(); err != nil {
+		return nil, newError("RepairHeader.MarshalBinary", StatusInvalidArgument, err.Error())
+	}
 	out := h.Encode()
 	return out[:], nil
 }
 
-// UnmarshalBinary implements encoding.BinaryUnmarshaler, requiring an exact 32-byte LE slice.
+// UnmarshalBinary implements encoding.BinaryUnmarshaler, requiring an exact 32-byte LE slice
+// with semantically valid repair header fields.
 func (h *RepairHeader) UnmarshalBinary(data []byte) error {
 	if h == nil {
 		return newError("RepairHeader.UnmarshalBinary", StatusInvalidArgument, "nil receiver")
@@ -219,11 +277,12 @@ func (h *RepairHeader) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
-// UnmarshalRepairHeader decodes the first 32 bytes of b as a little-endian
-// Mode 2 repair header (accepts buffers >= 32 bytes for prefix framing).
-func UnmarshalRepairHeader(b []byte) (RepairHeader, error) {
+// UnmarshalRepairHeaderRaw decodes the first 32 bytes of b as a raw
+// little-endian Mode 2 repair header WITHOUT semantic field validation.
+// Prefer UnmarshalRepairHeader for untrusted wire inputs.
+func UnmarshalRepairHeaderRaw(b []byte) (RepairHeader, error) {
 	if len(b) < StreamRepairHeaderBytes {
-		return RepairHeader{}, newError("UnmarshalRepairHeader", StatusInvalidSize, "buffer shorter than 32 bytes")
+		return RepairHeader{}, newError("UnmarshalRepairHeaderRaw", StatusInvalidSize, "buffer shorter than 32 bytes")
 	}
 	return RepairHeader{
 		WinStart:        binary.LittleEndian.Uint64(b[0:8]),
@@ -233,6 +292,29 @@ func UnmarshalRepairHeader(b []byte) (RepairHeader, error) {
 		Flags:           binary.LittleEndian.Uint16(b[28:30]),
 		Reserved:        binary.LittleEndian.Uint16(b[30:32]),
 	}, nil
+}
+
+// UnmarshalRepairHeader decodes and semantically validates the first 32 bytes
+// of b as a little-endian Mode 2 repair header (accepts buffers >= 32 bytes for
+// prefix framing; rejects non-zero Reserved, unknown flags, inverted/oversized
+// windows, out-of-range coordinates, and source-window coordinate collisions
+// with ErrInvalidArgument).
+func UnmarshalRepairHeader(b []byte) (RepairHeader, error) {
+	if len(b) < StreamRepairHeaderBytes {
+		return RepairHeader{}, newError("UnmarshalRepairHeader", StatusInvalidSize, "buffer shorter than 32 bytes")
+	}
+	parsed := RepairHeader{
+		WinStart:        binary.LittleEndian.Uint64(b[0:8]),
+		WinEndExclusive: binary.LittleEndian.Uint64(b[8:16]),
+		RepairSeq:       binary.LittleEndian.Uint64(b[16:24]),
+		RepairCoord:     binary.LittleEndian.Uint32(b[24:28]),
+		Flags:           binary.LittleEndian.Uint16(b[28:30]),
+		Reserved:        binary.LittleEndian.Uint16(b[30:32]),
+	}
+	if err := parsed.Validate(); err != nil {
+		return RepairHeader{}, newError("UnmarshalRepairHeader", StatusInvalidArgument, err.Error())
+	}
+	return parsed, nil
 }
 
 func (h RepairHeader) toC() C.serval_stream_repair_header_t {
@@ -299,10 +381,34 @@ func StreamRepairWireBytes(packetBytes int, field StreamParityField) int {
 // ============================================================================
 
 type streamEncoderState struct {
-	mu  sync.Mutex
-	ptr *C.serval_stream_encoder_t
-	id  uint64
-	hdr C.serval_stream_repair_header_t // mutex-protected cgo out-slot avoiding per-call heap escape
+	mu              sync.Mutex
+	ptr             *C.serval_stream_encoder_t
+	id              uint64
+	repairExhausted bool                            // mirrors native repair_exhausted (set after emitting repair_seq == UINT64_MAX)
+	hdr             C.serval_stream_repair_header_t // mutex-protected cgo out-slot avoiding per-call heap escape
+
+	// Reusable C header out-table for batch emits (mutex-protected; zeroed and
+	// released on Close/finalize).
+	hdrs []C.serval_stream_repair_header_t
+}
+
+func (st *streamEncoderState) scrubScratchLocked() {
+	scrubHeaders(&st.hdrs)
+}
+
+// preflightStreamEmitLocked mirrors StreamEncoder::emit_repair_batch precedence
+// before allocating outputs: sequence exhaustion / uint64 wrap
+// (ErrCapacityExceeded) takes precedence over an empty active window
+// (ErrNeedMorePackets).
+func preflightStreamEmitLocked(st *streamEncoderState, count uint32, op string) error {
+	nrs := uint64(C.serval_stream_encoder_next_repair_seq(st.ptr))
+	if st.repairExhausted || uint64(count-1) > math.MaxUint64-nrs {
+		return newError(op, StatusCapacityExceeded, "repair sequence space exhausted")
+	}
+	if C.serval_stream_encoder_active_window_count(st.ptr) == 0 {
+		return newError(op, StatusNeedMorePackets, "active stream window is empty")
+	}
+	return nil
 }
 
 func (st *streamEncoderState) finalize() {
@@ -314,10 +420,12 @@ func (st *streamEncoderState) finalize() {
 		st.ptr = nil
 		destroyed = true
 	}
+	st.repairExhausted = false
+	st.scrubScratchLocked()
 	id := st.id
 	st.mu.Unlock()
 	if destroyed {
-		notifyFinalizedForTest("StreamEncoder", id, status)
+		notifyFinalizedForTest("StreamEncoder", id, Status(status))
 	}
 }
 
@@ -347,7 +455,37 @@ func NewStreamEncoder(cfg StreamConfig) (*StreamEncoder, error) {
 	if raw == nil {
 		return nil, newError("NewStreamEncoder", StatusInternalError, "C create returned nil handle")
 	}
-	st := &streamEncoderState{ptr: raw, id: nextHandleID.Add(1)}
+	st := &streamEncoderState{ptr: raw, id: nextHandleIDForTest()}
+	runtime.SetFinalizer(st, (*streamEncoderState).finalize)
+	return &StreamEncoder{state: st}, nil
+}
+
+// NewStreamEncoderWithPool creates a Mode 2 causal sliding-window encoder
+// attached to an optional shared *ThreadPool. If pool is nil, behaves identically
+// to NewStreamEncoder. If pool is non-nil and closed, returns ErrClosed.
+func NewStreamEncoderWithPool(cfg StreamConfig, pool *ThreadPool) (*StreamEncoder, error) {
+	if err := ensureABI(); err != nil {
+		return nil, err
+	}
+	poolSt, poolPtr, err := acquirePool(pool, "NewStreamEncoderWithPool")
+	if err != nil {
+		return nil, err
+	}
+	defer releasePool(poolSt)
+	cCfg, ok := cfg.toC()
+	if !ok {
+		return nil, newError("NewStreamEncoderWithPool", StatusInvalidSize, "negative PacketBytes")
+	}
+
+	var raw *C.serval_stream_encoder_t
+	status := cBridgeStreamEncoderCreateWithPool(&cCfg, poolPtr, &raw)
+	if status != C.SERVAL_STATUS_OK {
+		return nil, statusToError("NewStreamEncoderWithPool", status)
+	}
+	if raw == nil {
+		return nil, newError("NewStreamEncoderWithPool", StatusInternalError, "C create returned nil handle")
+	}
+	st := &streamEncoderState{ptr: raw, id: nextHandleIDForTest()}
 	runtime.SetFinalizer(st, (*streamEncoderState).finalize)
 	return &StreamEncoder{state: st}, nil
 }
@@ -372,6 +510,8 @@ func (e *StreamEncoder) Close() error {
 		return statusToError("StreamEncoder.Close", status)
 	}
 	st.ptr = nil
+	st.repairExhausted = false
+	st.scrubScratchLocked()
 	runtime.SetFinalizer(st, nil)
 	return nil
 }
@@ -402,7 +542,11 @@ func (e *StreamEncoder) Reset(cfg *StreamConfig) error {
 		}
 		cCfgPtr = &cCfg
 	}
-	return statusToError("StreamEncoder.Reset", cBridgeStreamEncoderReset(st.ptr, cCfgPtr))
+	status := cBridgeStreamEncoderReset(st.ptr, cCfgPtr)
+	if status == C.SERVAL_STATUS_OK {
+		st.repairExhausted = false
+	}
+	return statusToError("StreamEncoder.Reset", status)
 }
 
 // AddSourcePacket pushes the next causal source packet seq (exact PacketBytes length)
@@ -468,13 +612,23 @@ func (e *StreamEncoder) EmitRepairTo(dst []byte) (RepairHeader, int, error) {
 	if !ok || wireInt == 0 || len(dst) < wireInt {
 		return RepairHeader{}, 0, newError("StreamEncoder.EmitRepairTo", StatusInvalidSize, "destination buffer shorter than RepairWireBytes")
 	}
+	if st.repairExhausted {
+		return RepairHeader{}, 0, newError("StreamEncoder.EmitRepairTo", StatusCapacityExceeded, "repair sequence space exhausted")
+	}
 	st.hdr = C.serval_stream_repair_header_t{}
 	status := cBridgeStreamEncoderEmitRepair(st.ptr, bytePtr(dst), C.size_t(len(dst)), &st.hdr)
 	runtime.KeepAlive(dst)
 	if status != C.SERVAL_STATUS_OK {
+		if status == C.SERVAL_STATUS_CAPACITY_EXCEEDED {
+			st.repairExhausted = true
+		}
 		return RepairHeader{}, 0, statusToError("StreamEncoder.EmitRepairTo", status)
 	}
-	return repairHeaderFromC(st.hdr), wireInt, nil
+	hdr := repairHeaderFromC(st.hdr)
+	if hdr.RepairSeq == math.MaxUint64 {
+		st.repairExhausted = true
+	}
+	return hdr, wireInt, nil
 }
 
 // EmitRepair emits one causal repair packet covering the current window into a
@@ -492,8 +646,8 @@ func (e *StreamEncoder) EmitRepair() (RepairHeader, []byte, error) {
 	if st.ptr == nil {
 		return RepairHeader{}, nil, closedError("StreamEncoder.EmitRepair")
 	}
-	if C.serval_stream_encoder_active_window_count(st.ptr) == 0 {
-		return RepairHeader{}, nil, newError("StreamEncoder.EmitRepair", StatusNeedMorePackets, "active stream window is empty")
+	if err := preflightStreamEmitLocked(st, 1, "StreamEncoder.EmitRepair"); err != nil {
+		return RepairHeader{}, nil, err
 	}
 	wireInt, ok := sizeToInt(C.serval_stream_encoder_repair_wire_bytes(st.ptr))
 	if !ok || wireInt == 0 {
@@ -507,14 +661,22 @@ func (e *StreamEncoder) EmitRepair() (RepairHeader, []byte, error) {
 	status := cBridgeStreamEncoderEmitRepair(st.ptr, bytePtr(buf), C.size_t(len(buf)), &st.hdr)
 	runtime.KeepAlive(buf)
 	if status != C.SERVAL_STATUS_OK {
+		if status == C.SERVAL_STATUS_CAPACITY_EXCEEDED {
+			st.repairExhausted = true
+		}
 		return RepairHeader{}, nil, statusToError("StreamEncoder.EmitRepair", status)
 	}
-	return repairHeaderFromC(st.hdr), buf, nil
+	hdr := repairHeaderFromC(st.hdr)
+	if hdr.RepairSeq == math.MaxUint64 {
+		st.repairExhausted = true
+	}
+	return hdr, buf, nil
 }
 
 // EmitRepairBatchFlat emits count consecutive causal repair packets directly
 // into contiguous caller buffer dst spaced by rowStride bytes (0 -> RepairWireBytes())
-// with no Go-side payload copy (allocates C and Go header slices of length count).
+// with no Go-side payload copy. The C header table is a reusable handle-owned
+// scratch buffer; only the returned []RepairHeader (length count) is allocated.
 func (e *StreamEncoder) EmitRepairBatchFlat(count uint32, dst []byte, rowStride int) ([]RepairHeader, error) {
 	if e == nil || e.state == nil {
 		return nil, closedError("StreamEncoder.EmitRepairBatchFlat")
@@ -556,8 +718,8 @@ func (e *StreamEncoder) EmitRepairBatchFlat(count uint32, dst []byte, rowStride 
 	if !okExt || len(dst) < needBytes {
 		return nil, newError("StreamEncoder.EmitRepairBatchFlat", StatusInvalidSize, "destination buffer too small")
 	}
-	if C.serval_stream_encoder_active_window_count(st.ptr) == 0 {
-		return nil, newError("StreamEncoder.EmitRepairBatchFlat", StatusNeedMorePackets, "active stream window is empty")
+	if err := preflightStreamEmitLocked(st, count, "StreamEncoder.EmitRepairBatchFlat"); err != nil {
+		return nil, err
 	}
 	if err := preflightAlloc("StreamEncoder.EmitRepairBatchFlat",
 		allocPart{countInt, unsafe.Sizeof(C.serval_stream_repair_header_t{})},
@@ -566,7 +728,7 @@ func (e *StreamEncoder) EmitRepairBatchFlat(count uint32, dst []byte, rowStride 
 		return nil, err
 	}
 
-	cHdrs := make([]C.serval_stream_repair_header_t, countInt)
+	cHdrs := reuseHeaders(&st.hdrs, countInt)
 	status := cBridgeStreamEncoderEmitRepairBatchContiguous(
 		st.ptr,
 		C.uint32_t(count),
@@ -583,6 +745,9 @@ func (e *StreamEncoder) EmitRepairBatchFlat(count uint32, dst []byte, rowStride 
 	hdrs := make([]RepairHeader, countInt)
 	for i, ch := range cHdrs {
 		hdrs[i] = repairHeaderFromC(ch)
+	}
+	if hdrs[countInt-1].RepairSeq == math.MaxUint64 {
+		st.repairExhausted = true
 	}
 	return hdrs, nil
 }
@@ -610,8 +775,8 @@ func (e *StreamEncoder) EmitRepairBatch(count uint32) ([]RepairHeader, [][]byte,
 		status := cBridgeStreamEncoderEmitRepairBatchContiguous(st.ptr, 0, nil, 0, 0, nil)
 		return nil, nil, statusToError("StreamEncoder.EmitRepairBatch", status)
 	}
-	if C.serval_stream_encoder_active_window_count(st.ptr) == 0 {
-		return nil, nil, newError("StreamEncoder.EmitRepairBatch", StatusNeedMorePackets, "active stream window is empty")
+	if err := preflightStreamEmitLocked(st, count, "StreamEncoder.EmitRepairBatch"); err != nil {
+		return nil, nil, err
 	}
 	wireInt, okWire := sizeToInt(C.serval_stream_encoder_repair_wire_bytes(st.ptr))
 	if !okWire || wireInt == 0 {
@@ -627,7 +792,7 @@ func (e *StreamEncoder) EmitRepairBatch(count uint32) ([]RepairHeader, [][]byte,
 	}
 
 	flat := make([]byte, countInt*wireInt)
-	cHdrs := make([]C.serval_stream_repair_header_t, countInt)
+	cHdrs := reuseHeaders(&st.hdrs, countInt)
 	status := cBridgeStreamEncoderEmitRepairBatchContiguous(
 		st.ptr,
 		C.uint32_t(count),
@@ -644,6 +809,9 @@ func (e *StreamEncoder) EmitRepairBatch(count uint32) ([]RepairHeader, [][]byte,
 	hdrs := make([]RepairHeader, countInt)
 	for i, ch := range cHdrs {
 		hdrs[i] = repairHeaderFromC(ch)
+	}
+	if hdrs[countInt-1].RepairSeq == math.MaxUint64 {
+		st.repairExhausted = true
 	}
 	return hdrs, sliceFixedSlab(flat, countInt, wireInt), nil
 }
@@ -803,6 +971,16 @@ type streamDecoderState struct {
 	seq     C.uint64_t // mutex-protected cgo out-slot avoiding per-call heap escape
 	written C.size_t   // mutex-protected cgo out-slot avoiding per-call heap escape
 	hdr     C.serval_stream_repair_header_t
+
+	// Reusable batch-ingest scratch (mutex-protected; zeroed and released on
+	// Close/finalize).
+	stage []byte                            // packed repair rows for AddRepairBatch([][]byte)
+	hdrs  []C.serval_stream_repair_header_t // converted C header tables
+}
+
+func (st *streamDecoderState) scrubScratchLocked() {
+	scrubBytes(&st.stage)
+	scrubHeaders(&st.hdrs)
 }
 
 func (st *streamDecoderState) finalize() {
@@ -814,10 +992,11 @@ func (st *streamDecoderState) finalize() {
 		st.ptr = nil
 		destroyed = true
 	}
+	st.scrubScratchLocked()
 	id := st.id
 	st.mu.Unlock()
 	if destroyed {
-		notifyFinalizedForTest("StreamDecoder", id, status)
+		notifyFinalizedForTest("StreamDecoder", id, Status(status))
 	}
 }
 
@@ -850,7 +1029,38 @@ func NewStreamDecoder(cfg StreamConfig) (*StreamDecoder, error) {
 	if raw == nil {
 		return nil, newError("NewStreamDecoder", StatusInternalError, "C create returned nil handle")
 	}
-	st := &streamDecoderState{ptr: raw, id: nextHandleID.Add(1)}
+	st := &streamDecoderState{ptr: raw, id: nextHandleIDForTest()}
+	runtime.SetFinalizer(st, (*streamDecoderState).finalize)
+	return &StreamDecoder{state: st}, nil
+}
+
+// NewStreamDecoderWithPool creates a Mode 2 causal sliding-window decoder in
+// pure poll-based recovery mode attached to an optional shared *ThreadPool.
+// If pool is nil, behaves identically to NewStreamDecoder. If pool is non-nil
+// and closed, returns ErrClosed.
+func NewStreamDecoderWithPool(cfg StreamConfig, pool *ThreadPool) (*StreamDecoder, error) {
+	if err := ensureABI(); err != nil {
+		return nil, err
+	}
+	poolSt, poolPtr, err := acquirePool(pool, "NewStreamDecoderWithPool")
+	if err != nil {
+		return nil, err
+	}
+	defer releasePool(poolSt)
+	cCfg, ok := cfg.toC()
+	if !ok {
+		return nil, newError("NewStreamDecoderWithPool", StatusInvalidSize, "negative PacketBytes")
+	}
+
+	var raw *C.serval_stream_decoder_t
+	status := cBridgeStreamDecoderCreateWithPool(&cCfg, poolPtr, &raw)
+	if status != C.SERVAL_STATUS_OK {
+		return nil, statusToError("NewStreamDecoderWithPool", status)
+	}
+	if raw == nil {
+		return nil, newError("NewStreamDecoderWithPool", StatusInternalError, "C create returned nil handle")
+	}
+	st := &streamDecoderState{ptr: raw, id: nextHandleIDForTest()}
 	runtime.SetFinalizer(st, (*streamDecoderState).finalize)
 	return &StreamDecoder{state: st}, nil
 }
@@ -875,13 +1085,15 @@ func (d *StreamDecoder) Close() error {
 		return statusToError("StreamDecoder.Close", status)
 	}
 	st.ptr = nil
+	st.scrubScratchLocked()
 	runtime.SetFinalizer(st, nil)
 	return nil
 }
 
 // Reset transactionally restarts the stream decoder.
 // If cfg is nil, the decoder preserves its existing configuration (including NumThreads).
-// On error, the prior initialized state remains intact.
+// The handle's VerifyWireConsistency setting is preserved across both
+// Reset(nil) and Reset(&cfg). On error, the prior initialized state remains intact.
 func (d *StreamDecoder) Reset(cfg *StreamConfig) error {
 	if d == nil || d.state == nil {
 		return closedError("StreamDecoder.Reset")
@@ -907,6 +1119,61 @@ func (d *StreamDecoder) Reset(cfg *StreamConfig) error {
 	}
 	return statusToError("StreamDecoder.Reset",
 		cBridgeStreamDecoderReset(st.ptr, cCfgPtr, nil, nil))
+}
+
+// SetVerifyWireConsistency toggles opt-in strict algebraic wire-consistency
+// verification across redundant all-known repairs, retained duplicate sources,
+// duplicate active repairs, and overdetermined newly-deg-0 / linearly-dependent
+// equations (enable == true enables strict verification; enable == false
+// restores the default trust-transport mode).
+//
+// Default is false (trust transport, matching standard authenticated transports
+// such as AEAD/DTLS/QUIC). Enable (true) on unauthenticated links or
+// diagnostics; toggling mid-stream is prospective only (it does not
+// retroactively authenticate previously accepted packets). Odd-S zero-padding,
+// empty-window zero payload, and header/bounds checks remain always fail-closed.
+// Safe to toggle mid-stream; the setting persists across both Reset(nil) and
+// Reset(&cfg). Returns ErrClosed on nil, zero-value, or closed handles, and
+// preserves native C status mapping (e.g., ErrInvalidArgument if invoked while
+// an active C recovery callback were running).
+func (d *StreamDecoder) SetVerifyWireConsistency(enable bool) error {
+	if d == nil || d.state == nil {
+		return closedError("StreamDecoder.SetVerifyWireConsistency")
+	}
+	st := d.state
+	st.mu.Lock()
+	defer func() {
+		st.mu.Unlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return closedError("StreamDecoder.SetVerifyWireConsistency")
+	}
+	var cEnable C.uint8_t
+	if enable {
+		cEnable = 1
+	}
+	status := C.serval_stream_decoder_set_verify_wire_consistency(st.ptr, cEnable)
+	return statusToError("StreamDecoder.SetVerifyWireConsistency", status)
+}
+
+// VerifyWireConsistency reports whether opt-in strict algebraic
+// wire-consistency verification is currently enabled on this decoder (default
+// false). Returns (false, ErrClosed) on nil, zero-value, or closed handles.
+func (d *StreamDecoder) VerifyWireConsistency() (bool, error) {
+	if d == nil || d.state == nil {
+		return false, closedError("StreamDecoder.VerifyWireConsistency")
+	}
+	st := d.state
+	st.mu.Lock()
+	defer func() {
+		st.mu.Unlock()
+		runtime.KeepAlive(st)
+	}()
+	if st.ptr == nil {
+		return false, closedError("StreamDecoder.VerifyWireConsistency")
+	}
+	return C.serval_stream_decoder_get_verify_wire_consistency(st.ptr) != 0, nil
 }
 
 // AddSourcePacket ingests a received systematic source packet (exact PacketBytes length)
@@ -962,8 +1229,8 @@ func (d *StreamDecoder) AddRepairPacket(hdr RepairHeader, data []byte) error {
 
 // AddRepairBatchFlat ingests a batch of repair packets stored contiguously in
 // repairs (spaced by rowStride bytes; 0 -> RepairWireBytes()) with zero payload
-// copying (allocates a temporary []C.serval_stream_repair_header_t for fieldwise
-// header conversion).
+// copying (headers are converted fieldwise into a reusable handle-owned
+// []C.serval_stream_repair_header_t table; 0 Go heap allocations in steady state).
 //
 // Partial commit on error: structurally malformed headers may be rejected
 // before anything is ingested, but failures detected only while ingesting
@@ -1017,7 +1284,7 @@ func (d *StreamDecoder) AddRepairBatchFlat(hdrs []RepairHeader, repairs []byte, 
 		return err
 	}
 
-	cHdrs := make([]C.serval_stream_repair_header_t, len(hdrs))
+	cHdrs := reuseHeaders(&st.hdrs, len(hdrs))
 	for i, h := range hdrs {
 		cHdrs[i] = h.toC()
 	}
@@ -1036,8 +1303,10 @@ func (d *StreamDecoder) AddRepairBatchFlat(hdrs []RepairHeader, repairs []byte, 
 
 // AddRepairBatch ingests a batch of repair packets given as slices of slices.
 // To comply strictly with cgo pointer rules (GOEXPERIMENT=cgocheck2), this
-// convenience wrapper copies packets into a Go-owned contiguous buffer before
-// making a single cgo call. Use AddRepairBatchFlat for zero-copy payload ingestion.
+// convenience wrapper copies packets into a reusable handle-owned contiguous
+// staging buffer (0 Go heap allocations in steady state while the packed batch
+// fits within MaxRetainedScratchBytes) before making a single cgo call. Use
+// AddRepairBatchFlat for zero-copy payload ingestion.
 //
 // Partial commit on error: same semantics as AddRepairBatchFlat — earlier
 // repairs may already be committed (and recovered packets queued) when a
@@ -1083,8 +1352,8 @@ func (d *StreamDecoder) AddRepairBatch(hdrs []RepairHeader, packets [][]byte) er
 		return err
 	}
 
-	cHdrs := make([]C.serval_stream_repair_header_t, len(hdrs))
-	flat := make([]byte, len(packets)*wireInt)
+	cHdrs := reuseHeaders(&st.hdrs, len(hdrs))
+	flat := reuseBytes(&st.stage, len(packets)*wireInt)
 	for i, h := range hdrs {
 		cHdrs[i] = h.toC()
 		copy(flat[i*wireInt:(i+1)*wireInt], packets[i])
@@ -1489,26 +1758,45 @@ func (d *StreamDecoder) NumThreads() uint32 {
 	return uint32(C.serval_stream_decoder_num_threads(st.ptr))
 }
 
-// Layout-dependent C bridge entry helpers instrumented with testLayoutBridgeCalls
-// so TestABIMismatchGate can prove ensureABI() gates every native layout bridge.
+// Layout-dependent C bridge entry helpers. In production builds
+// recordLayoutBridgeCall() compiles to an inline no-op (zero global atomic
+// contention); with -tags serval_test_hooks it counts calls for ABI-gate tests.
 func cBridgeStreamEncoderCreate(
 	cfg *C.serval_stream_config_t,
 	out **C.serval_stream_encoder_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_stream_encoder_create(cfg, out)
+}
+
+func cBridgeStreamEncoderCreateWithPool(
+	cfg *C.serval_stream_config_t,
+	pool *C.serval_thread_pool_t,
+	out **C.serval_stream_encoder_t,
+) C.serval_status_t {
+	recordLayoutBridgeCall()
+	return C.serval_stream_encoder_create_with_pool(cfg, pool, out)
 }
 
 func cBridgeStreamDecoderCreate(
 	cfg *C.serval_stream_config_t,
 	out **C.serval_stream_decoder_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_stream_decoder_create(cfg, nil, nil, out)
 }
 
+func cBridgeStreamDecoderCreateWithPool(
+	cfg *C.serval_stream_config_t,
+	pool *C.serval_thread_pool_t,
+	out **C.serval_stream_decoder_t,
+) C.serval_status_t {
+	recordLayoutBridgeCall()
+	return C.serval_stream_decoder_create_with_pool(cfg, nil, nil, pool, out)
+}
+
 func cBridgeStreamEncoderReset(ptr *C.serval_stream_encoder_t, cfg *C.serval_stream_config_t) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_stream_encoder_reset(ptr, cfg)
 }
 
@@ -1518,7 +1806,7 @@ func cBridgeStreamEncoderEmitRepair(
 	outCap C.size_t,
 	hdr *C.serval_stream_repair_header_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_stream_encoder_emit_repair(ptr, out, outCap, hdr)
 }
 
@@ -1530,7 +1818,7 @@ func cBridgeStreamEncoderEmitRepairBatchContiguous(
 	stride C.size_t,
 	hdrs *C.serval_stream_repair_header_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_stream_encoder_emit_repair_batch_contiguous(ptr, count, out, outBytes, stride, hdrs)
 }
 
@@ -1540,7 +1828,7 @@ func cBridgeStreamDecoderReset(
 	fn C.serval_stream_recover_fn,
 	ctx unsafe.Pointer,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_stream_decoder_reset(ptr, cfg, fn, ctx)
 }
 
@@ -1550,7 +1838,7 @@ func cBridgeStreamDecoderAddRepairPacket(
 	data *C.uint8_t,
 	n C.size_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_stream_decoder_add_repair_packet(ptr, hdr, data, n)
 }
 
@@ -1562,29 +1850,29 @@ func cBridgeStreamDecoderAddRepairBatchContiguous(
 	stride C.size_t,
 	count C.uint32_t,
 ) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_stream_decoder_add_repair_batch_contiguous(ptr, hdrs, data, dataBytes, stride, count)
 }
 
 func cBridgeStreamDecoderStats(ptr *C.serval_stream_decoder_t, out *C.serval_stream_decoder_stats_t) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	return C.serval_stream_decoder_stats(ptr, out)
 }
 
 func cBridgeStreamConfigDefault(dst *C.serval_stream_config_t) {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	C.serval_stream_config_default(dst)
 }
 
 func cBridgeRepairHeaderSerialize(in *C.serval_stream_repair_header_t, dst []byte) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	st := C.serval_stream_repair_header_serialize(in, bytePtr(dst), C.size_t(len(dst)))
 	runtime.KeepAlive(dst)
 	return st
 }
 
 func cBridgeRepairHeaderDeserialize(src []byte, out *C.serval_stream_repair_header_t) C.serval_status_t {
-	testLayoutBridgeCalls.Add(1)
+	recordLayoutBridgeCall()
 	st := C.serval_stream_repair_header_deserialize(bytePtr(src), C.size_t(len(src)), out)
 	runtime.KeepAlive(src)
 	return st

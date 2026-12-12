@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +96,57 @@ LatencyStats run_timed_with_prep_cleanup(
     return compute_stats(std::move(samples));
 }
 
+template <typename PreFn, typename TimedFn, typename PostFn>
+LatencyStats run_timed_verified_guarded(
+    PreFn&& pre_fn,
+    TimedFn&& timed_fn,
+    PostFn&& post_fn,
+    const BenchBudget& budget)
+{
+    pre_fn();
+    auto t0 = Clock::now();
+    timed_fn();
+    auto t1 = Clock::now();
+    post_fn();
+    double first_us = elapsed_us(t0, t1);
+    double first_ms = first_us * 1e-3;
+
+    if (first_ms > 15000.0) {
+        return compute_stats({first_us});
+    }
+
+    int extra_warmup = (first_ms < 50.0) ? (budget.warmup_iters - 1)
+                     : (first_ms < 500.0 ? 1 : 0);
+    for (int w = 0; w < extra_warmup; ++w) {
+        pre_fn();
+        timed_fn();
+        post_fn();
+    }
+
+    int min_s = budget.min_samples;
+    if (first_ms > 1000.0) min_s = 3;
+    else if (first_ms > 200.0) min_s = 5;
+    else if (first_ms < 2.0) min_s = std::max(min_s, 101);
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(std::min(budget.max_samples, 512)));
+    double accum_ms = 0.0;
+
+    for (int i = 0; i < budget.max_samples; ++i) {
+        pre_fn();
+        auto s0 = Clock::now();
+        timed_fn();
+        auto s1 = Clock::now();
+        post_fn();
+        double us = elapsed_us(s0, s1);
+        samples.push_back(us);
+        accum_ms += us * 1e-3;
+        if (i + 1 >= min_s && accum_ms >= budget.target_total_ms) break;
+        if (i + 1 >= 3 && accum_ms >= budget.max_total_ms) break;
+    }
+    return compute_stats(std::move(samples));
+}
+
 struct CliArgs {
     std::string out_path;
     bool append = false;
@@ -109,16 +161,45 @@ CliArgs parse_cli(int argc, char** argv) {
     CliArgs a;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--out" && i + 1 < argc) {
+        if (arg == "--out") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[FATAL] Missing value for --out\n");
+                std::exit(2);
+            }
             a.out_path = argv[++i];
         } else if (arg == "--append") {
             a.append = true;
-        } else if (arg == "--mc-out" && i + 1 < argc) {
+        } else if (arg == "--mc-out") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[FATAL] Missing value for --mc-out\n");
+                std::exit(2);
+            }
             a.mc_out_path = argv[++i];
         } else if (arg == "--mc-append") {
             a.mc_append = true;
-        } else if (arg == "--mc-trials" && i + 1 < argc) {
-            a.mc_trials = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--mc-trials") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[FATAL] Missing value for --mc-trials\n");
+                std::exit(2);
+            }
+            const char* raw = argv[++i];
+            bool all_digits = (raw != nullptr && raw[0] != '\0');
+            for (const char* p = raw; all_digits && *p != '\0'; ++p) {
+                if (*p < '0' || *p > '9') all_digits = false;
+            }
+            if (!all_digits) {
+                std::fprintf(stderr, "[FATAL] Invalid --mc-trials value: %s (expected 1..10000000)\n",
+                             raw ? raw : "");
+                std::exit(2);
+            }
+            errno = 0;
+            char* end = nullptr;
+            unsigned long long v = std::strtoull(raw, &end, 10);
+            if (errno != 0 || end == raw || *end != '\0' || v < 1ULL || v > 10000000ULL) {
+                std::fprintf(stderr, "[FATAL] Invalid --mc-trials value: %s (expected 1..10000000)\n", raw);
+                std::exit(2);
+            }
+            a.mc_trials = static_cast<uint32_t>(v);
             a.mc_trials_set = true;
         } else if (arg == "--verify-only") {
             a.verify_only = true;
@@ -251,7 +332,8 @@ Mode1Row bench_single(
             int rc = fecal_encode(enc, &sym);
             if (rc != Fecal_Success) {
                 fecal_free(enc);
-                row.status = (horizon_start_id > 0) ? "unsupported_horizon" : "error";
+                row.status = (horizon_start_id > 0 && rc == Fecal_InvalidInput)
+                    ? "unsupported_horizon" : "error";
                 row.notes = "fecal_encode failed rc=" + std::to_string(rc);
                 return row;
             }
@@ -291,10 +373,12 @@ Mode1Row bench_single(
         } else {
             sym.Index = id - K;
             sym.Data = cal_scratch.data() + static_cast<size_t>(trace_to_repair[i]) * S;
-            if (fecal_decoder_add_recovery(dec, &sym) != Fecal_Success) {
+            int arc = fecal_decoder_add_recovery(dec, &sym);
+            if (arc != Fecal_Success) {
                 fecal_free(dec);
-                row.status = (horizon_start_id > 0) ? "unsupported_horizon" : "error";
-                row.notes = "fecal_decoder_add_recovery failed";
+                row.status = (horizon_start_id > 0 && arc == Fecal_InvalidInput)
+                    ? "unsupported_horizon" : "error";
+                row.notes = "fecal_decoder_add_recovery failed rc=" + std::to_string(arc);
                 return row;
             }
         }
@@ -306,7 +390,8 @@ Mode1Row bench_single(
             }
             if (drc != Fecal_NeedMoreData) {
                 fecal_free(dec);
-                row.status = (horizon_start_id > 0) ? "unsupported_horizon" : "error";
+                row.status = (horizon_start_id > 0 && drc == Fecal_InvalidInput)
+                    ? "unsupported_horizon" : "error";
                 row.notes = "fecal_decode failed rc=" + std::to_string(drc);
                 return row;
             }
@@ -315,7 +400,8 @@ Mode1Row bench_single(
 
     if (drc != Fecal_Success || needed < K) {
         fecal_free(dec);
-        row.status = (horizon_start_id > 0) ? "unsupported_horizon" : "error";
+        row.status = (horizon_start_id > 0 && drc == Fecal_NeedMoreData)
+            ? "unsupported_horizon" : "error";
         row.notes = "fecal_decode did not converge within K+64 packets";
         return row;
     }
@@ -376,10 +462,24 @@ Mode1Row bench_single(
         timed_enc = nullptr;
     }
 
-    // 4. Timed decode: fresh recovery scratch restored OUTSIDE timer since Fecal mutates it!
+    // 4. Timed decode: poison output + restore pristine recovery scratch BEFORE timer,
+    //    and free decoder + bit-exact memcmp AFTER timer on EVERY single warmup & timed iteration!
+    std::snprintf(ctx, sizeof(ctx), "fecal timed K=%u S=%u loss=%.1f hor=%u",
+                  K, S, loss_rate * 100.0, horizon_start_id);
     AlignedBuffer recovery_scratch(std::max<size_t>(1, needed_repair_ids.size()) * S);
     FecalDecoder timed_dec = nullptr;
-    LatencyStats dec_stats = run_timed_with_prep_cleanup(
+    LatencyStats dec_stats = run_timed_verified_guarded(
+        [&]() {
+            if (timed_dec) {
+                fecal_free(timed_dec);
+                timed_dec = nullptr;
+            }
+            std::memset(recovered.data(), 0xA5, msg_bytes);
+            if (!needed_repair_ids.empty()) {
+                std::memcpy(recovery_scratch.data(), pristine_repairs.data(),
+                            needed_repair_ids.size() * S);
+            }
+        },
         [&]() {
             timed_dec = fecal_decoder_create(K, msg_bytes);
             if (!timed_dec) std::abort();
@@ -415,21 +515,13 @@ Mode1Row bench_single(
                 fecal_free(timed_dec);
                 timed_dec = nullptr;
             }
-            // Restore pristine recovery buffers OUTSIDE timed region
-            if (!needed_repair_ids.empty()) {
-                std::memcpy(recovery_scratch.data(), pristine_repairs.data(),
-                            needed_repair_ids.size() * S);
-            }
+            verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
         },
         budget);
     if (timed_dec) {
         fecal_free(timed_dec);
         timed_dec = nullptr;
     }
-
-    std::snprintf(ctx, sizeof(ctx), "fecal timed K=%u S=%u loss=%.1f hor=%u",
-                  K, S, loss_rate * 100.0, horizon_start_id);
-    verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
 
     row.status = "ok";
     row.encode_us_p50 = enc_stats.p50_us;
@@ -493,22 +585,37 @@ Mode1Row bench_multistream(
         }
         AlignedBuffer cal_rep(std::max<size_t>(1, all_rep.size()) * S);
         FecalEncoder e = fecal_encoder_create(K, ptrs.data(), msg_bytes);
+        if (!e) {
+            row.status = "error";
+            row.notes = "fecal multistream calibration encoder_create failed";
+            return row;
+        }
         for (size_t i = 0; i < all_rep.size(); ++i) {
             FecalSymbol sym{cal_rep.data() + i * S, S, all_rep[i] - K};
-            if (fecal_encode(e, &sym) != Fecal_Success) std::abort();
+            if (fecal_encode(e, &sym) != Fecal_Success) {
+                fecal_free(e);
+                row.status = "error";
+                row.notes = "fecal multistream calibration encode failed";
+                return row;
+            }
         }
         fecal_free(e);
 
         FecalDecoder d = fecal_decoder_create(K, msg_bytes);
+        if (!d) {
+            row.status = "error";
+            row.notes = "fecal multistream calibration decoder_create failed";
+            return row;
+        }
         RecoveredSymbols rs{};
         for (size_t i = 0; i < trace.received_ids.size(); ++i) {
             uint32_t id = trace.received_ids[i];
             if (id < K) {
                 FecalSymbol sym{cal_src.data() + static_cast<size_t>(id) * S, S, id};
-                fecal_decoder_add_original(d, &sym);
+                if (fecal_decoder_add_original(d, &sym) != Fecal_Success) break;
             } else {
                 FecalSymbol sym{cal_rep.data() + static_cast<size_t>(t2r[i]) * S, S, id - K};
-                fecal_decoder_add_recovery(d, &sym);
+                if (fecal_decoder_add_recovery(d, &sym) != Fecal_Success) break;
             }
             if (i + 1 >= K && fecal_decode(d, &rs) == Fecal_Success) {
                 needed = i + 1;
@@ -529,6 +636,7 @@ Mode1Row bench_multistream(
         if (trace.received_ids[i] >= K) needed_repair_ids.push_back(trace.received_ids[i]);
     }
 
+    const std::vector<int> phys_cpus = discover_physical_cpus();
     SpinBarrier barrier_start(threads);
     SpinBarrier barrier_end(threads);
     std::atomic<int> enc_iters{0};
@@ -536,9 +644,12 @@ Mode1Row bench_multistream(
     std::vector<double> enc_samples;
     std::vector<double> dec_samples;
     std::atomic<int> verified_threads{0};
+    std::atomic<int> pinned_ok{0};
 
     auto worker = [&](int tid) {
-        pin_current_thread_to_cpu(tid);
+        if (pin_current_thread_to_cpu_checked(phys_cpus[static_cast<size_t>(tid) % phys_cpus.size()])) {
+            pinned_ok.fetch_add(1, std::memory_order_relaxed);
+        }
 
         AlignedBuffer src(msg_bytes);
         fill_deterministic_bytes(src.data(), msg_bytes, kSeedPayloadBase,
@@ -561,12 +672,10 @@ Mode1Row bench_multistream(
             fecal_free(e);
         };
 
-        // Synchronized encode
-        barrier_start.arrive_and_wait();
-        auto p0 = Clock::now();
+        // Synchronized encode using barrier-returned common timestamps (A-02)
+        const auto p0 = barrier_start.arrive_and_wait();
         do_encode_once();
-        barrier_end.arrive_and_wait();
-        auto p1 = Clock::now();
+        const auto p1 = barrier_end.arrive_and_wait();
         if (tid == 0) {
             double ms = elapsed_us(p0, p1) * 1e-3;
             int n = static_cast<int>(budget.target_total_ms / std::max(ms, 0.05));
@@ -580,11 +689,9 @@ Mode1Row bench_multistream(
         barrier_start.arrive_and_wait();
         int n_enc = enc_iters.load(std::memory_order_acquire);
         for (int i = 0; i < n_enc; ++i) {
-            barrier_start.arrive_and_wait();
-            auto s0 = Clock::now();
+            const auto s0 = barrier_start.arrive_and_wait();
             do_encode_once();
-            barrier_end.arrive_and_wait();
-            auto s1 = Clock::now();
+            const auto s1 = barrier_end.arrive_and_wait();
             if (tid == 0) enc_samples.push_back(elapsed_us(s0, s1));
         }
 
@@ -613,20 +720,24 @@ Mode1Row bench_multistream(
             fecal_free(d);
         };
 
-        auto restore_scratch = [&]() {
+        auto poison_and_restore = [&]() {
+            std::memset(recovered.data(), 0xA5, msg_bytes);
             if (!needed_repair_ids.empty()) {
                 std::memcpy(recovery_scratch.data(), pristine_repairs.data(),
                             needed_repair_ids.size() * S);
             }
         };
 
-        // Synchronized decode (restore scratch strictly before barrier_start!)
-        restore_scratch();
-        barrier_start.arrive_and_wait();
-        auto dp0 = Clock::now();
+        char ctx[160];
+        std::snprintf(ctx, sizeof(ctx), "fecal multistream t=%d/%d K=%u S=%u",
+                      tid, threads, K, S);
+
+        // Synchronized decode: poison+restore strictly before barrier_start, memcmp after barrier_end!
+        poison_and_restore();
+        const auto dp0 = barrier_start.arrive_and_wait();
         do_decode_once();
-        barrier_end.arrive_and_wait();
-        auto dp1 = Clock::now();
+        const auto dp1 = barrier_end.arrive_and_wait();
+        verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
         if (tid == 0) {
             double ms = elapsed_us(dp0, dp1) * 1e-3;
             int n = static_cast<int>(budget.target_total_ms / std::max(ms, 0.05));
@@ -640,19 +751,14 @@ Mode1Row bench_multistream(
         barrier_start.arrive_and_wait();
         int n_dec = dec_iters.load(std::memory_order_acquire);
         for (int i = 0; i < n_dec; ++i) {
-            restore_scratch();
-            barrier_start.arrive_and_wait();
-            auto s0 = Clock::now();
+            poison_and_restore();
+            const auto s0 = barrier_start.arrive_and_wait();
             do_decode_once();
-            barrier_end.arrive_and_wait();
-            auto s1 = Clock::now();
+            const auto s1 = barrier_end.arrive_and_wait();
+            verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
             if (tid == 0) dec_samples.push_back(elapsed_us(s0, s1));
         }
 
-        char ctx[160];
-        std::snprintf(ctx, sizeof(ctx), "fecal multistream t=%d/%d K=%u S=%u",
-                      tid, threads, K, S);
-        verify_memcmp_or_abort(src.data(), recovered.data(), msg_bytes, ctx);
         verified_threads.fetch_add(1, std::memory_order_relaxed);
     };
 
@@ -662,6 +768,16 @@ Mode1Row bench_multistream(
     for (auto& th : pool) th.join();
 
     if (verified_threads.load() != threads) std::abort();
+
+#ifdef __linux__
+    if (pinned_ok.load(std::memory_order_relaxed) != threads) {
+        row.status = "error";
+        row.verified = 0;
+        row.notes = "pin_failed=" + std::to_string(threads - pinned_ok.load(std::memory_order_relaxed)) +
+                    "/" + std::to_string(threads);
+        return row;
+    }
+#endif
 
     LatencyStats es = compute_stats(std::move(enc_samples));
     LatencyStats ds = compute_stats(std::move(dec_samples));
@@ -692,7 +808,9 @@ Mode1MonteCarloRow run_montecarlo(uint32_t K, uint32_t S, double loss_rate, uint
     mc.trials = trials;
 
     const uint64_t msg_bytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(S);
-    const int n_threads = std::min<int>(physical_core_count(), static_cast<int>(std::max<uint32_t>(1, trials)));
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+    const int n_threads = static_cast<int>(std::min<uint64_t>(
+        static_cast<uint64_t>(phys_cpus.size()), std::max<uint64_t>(1u, trials)));
 
     struct ThreadAgg {
         uint32_t fail_K = 0;
@@ -706,7 +824,7 @@ Mode1MonteCarloRow run_montecarlo(uint32_t K, uint32_t S, double loss_rate, uint
     std::atomic<uint32_t> next_trial{0};
 
     auto worker = [&](int tid) {
-        pin_current_thread_to_cpu(tid);
+        pin_current_thread_to_cpu_checked(phys_cpus[static_cast<size_t>(tid) % phys_cpus.size()]);
 
         AlignedBuffer src(msg_bytes);
         fill_deterministic_bytes(src.data(), msg_bytes, kSeedPayloadBase,
@@ -824,6 +942,8 @@ int main(int argc, char** argv) {
     if (!args.out_path.empty()) {
         writer.reset(new CsvWriter(args.out_path, Mode1Row::header(), args.append));
     }
+    bool had_error = false;
+    int verified_ok = 0;
     auto emit_row = [&](const Mode1Row& r) {
         if (writer) writer->write_row(r.to_csv());
         std::fprintf(stderr,
@@ -831,6 +951,18 @@ int main(int argc, char** argv) {
             r.codec.c_str(), r.variant.c_str(), r.threads, r.scale_mode.c_str(),
             r.K, r.S, r.loss_pct, r.horizon_start_id, r.status.c_str(),
             r.setup_us_p50, r.encode_gbps, r.decode_gbps, r.overhead_pkts, r.verified, r.notes.c_str());
+        if (r.status == "ok") {
+            if (r.verified == 1) {
+                ++verified_ok;
+            } else {
+                had_error = true;
+            }
+        } else if (r.status == "unsupported_K" || r.status == "unsupported_S" ||
+                   r.status == "unsupported_horizon" || r.status == "skipped_slow") {
+            if (r.verified != 0) had_error = true;
+        } else {
+            had_error = true;
+        }
     };
 
     BenchBudget budget;
@@ -842,7 +974,15 @@ int main(int argc, char** argv) {
         budget.max_total_ms = 50.0;
     }
 
-    pin_current_thread_to_cpu(0);
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+#ifdef __linux__
+    if (!pin_current_thread_to_cpu_checked(phys_cpus[0])) {
+        std::fprintf(stderr, "[FATAL] bench_fecal failed to pin main thread to CPU %d\n", phys_cpus[0]);
+        return 1;
+    }
+#else
+    (void)pin_current_thread_to_cpu_checked(phys_cpus[0]);
+#endif
 
     if (args.verify_only) {
         for (double loss : {0.05, 0.50, 0.99}) {
@@ -901,6 +1041,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::fprintf(stderr, "[bench_fecal] DONE (100%% memcmp verified)\n");
+    if (had_error || verified_ok == 0) {
+        std::fprintf(stderr, "[bench_fecal] FAILED (had_error=%d, verified_ok=%d)\n",
+                     had_error ? 1 : 0, verified_ok);
+        return 1;
+    }
+
+    std::fprintf(stderr, "[bench_fecal] DONE (100%% memcmp verified, %d ok configs)\n", verified_ok);
     return 0;
 }

@@ -6,8 +6,8 @@
 
 Demonstrates:
   1. Zero-buffering-delay causal systematic ingestion with odd payload S = 1409 bytes.
-  2. Mid-burst early causal recovery via pop_recovered_into() (poll FIFO; reuses one
-     packet-sized internal buffer plus one copy into the caller's buffer, losslessly).
+  2. Mid-burst early causal recovery via pop_recovered_into() (poll FIFO; pops each
+     recovered packet zero-copy straight into the caller's reusable buffer, losslessly).
   3. 32-byte little-endian RepairHeader wire serialization/deserialization.
   4. Receiver ACK window advancement (advance_window), batched repairs, asymmetric
      thread counts (T_enc = 2, T_dec = 1), and 100% bit-exact verification.
@@ -15,6 +15,7 @@ Demonstrates:
 
 from __future__ import annotations
 
+import struct
 from typing import Dict, List, Set
 
 import serval
@@ -56,9 +57,15 @@ def main() -> int:
     #   - Burst 2: [56..67]   (12 staggered packets)
     #   - Burst 3: [280..311] (32-packet contiguous burst)
     truth: List[bytes] = [
-        bytes(((seq * 97) ^ (b * 31) ^ 0xA5) & 0xFF for b in range(packet_bytes))
+        struct.pack("<Q", seq)
+        + bytes(
+            (((seq >> 8) * 131) ^ (seq * 97) ^ (b * 31) ^ 0xA5) & 0xFF
+            for b in range(8, packet_bytes)
+        )
         for seq in range(total_packets)
     ]
+    if len(set(truth)) != total_packets:
+        raise RuntimeError("stream_demo truth payloads must all be distinct")
     lost_seqs = set(range(40, 48)) | set(range(56, 68)) | set(range(280, 312))
     recovered: Dict[int, bytes] = {}
     # Receiver-side ledger filled only by successful systematic delivery or verified recovery.

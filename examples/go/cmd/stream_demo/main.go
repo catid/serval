@@ -12,6 +12,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 
@@ -51,6 +52,7 @@ func run() (retErr error) {
 		for b := 0; b < S; b++ {
 			pkt[b] = byte(((seq * 97) ^ (uint64(b) * 31) ^ 0xA5) & 0xFF)
 		}
+		binary.LittleEndian.PutUint64(pkt[:8], seq)
 		truth[seq] = pkt
 		if (seq >= 40 && seq < 48) || (seq >= 56 && seq < 68) || (seq >= 280 && seq < 312) {
 			dropped[seq] = true

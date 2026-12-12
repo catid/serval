@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +35,11 @@
 # include <sys/mman.h>
 # include <unistd.h>
 # define SERVAL_HAS_GUARD_PAGES 1
+#endif
+
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS) && defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && \
+    CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+# include "cheetah_rateless/workspace.hpp"
 #endif
 
 #if defined(SERVAL_C_ENABLE_TEST_HOOKS)
@@ -137,10 +143,16 @@ private:
     T* ptr_ = nullptr;
 };
 
+using ScopedThreadPool =
+    ScopedHandle<serval_thread_pool_t, &serval_thread_pool_destroy>;
 using ScopedFountainEncoder =
     ScopedHandle<serval_fountain_encoder_t, &serval_fountain_encoder_destroy>;
 using ScopedFountainDecoder =
     ScopedHandle<serval_fountain_decoder_t, &serval_fountain_decoder_destroy>;
+using ScopedFountainRandomRepairIndex =
+    ScopedHandle<serval_fountain_random_repair_index_t, &serval_fountain_random_repair_index_destroy>;
+using ScopedFountainDecodePlan =
+    ScopedHandle<serval_fountain_decode_plan_t, &serval_fountain_decode_plan_destroy>;
 using ScopedStreamEncoder =
     ScopedHandle<serval_stream_encoder_t, &serval_stream_encoder_destroy>;
 using ScopedStreamDecoder =
@@ -2019,11 +2031,19 @@ void test_stream_poll_eviction_and_callbacks() {
         std::memcpy(tampered_rep, pristine_rep, sizeof(tampered_rep));
         tampered_rep[0] ^= 0xFFu;
 
-        // Pristine degree-0 repair succeeds on dec_ptr; tampered fails cleanly on dec!
+        // Pristine degree-0 repair succeeds on dec_ptr; on dec, default trust-transport mode (0)
+        // drops the tampered redundant degree-0 repair in O(1), while opt-in strict mode (1)
+        // rejects it with SERVAL_STATUS_INVALID_ARGUMENT!
         CHECK(serval_stream_decoder_add_repair_packet(dec_ptr.get(), &fresh_hdr, pristine_rep, wire) ==
               SERVAL_STATUS_OK);
         CHECK(serval_stream_decoder_add_repair_packet(dec.get(), &fresh_hdr, tampered_rep, wire) ==
+              SERVAL_STATUS_OK);
+        CHECK(serval_stream_decoder_set_verify_wire_consistency(dec.get(), 1u) ==
+              SERVAL_STATUS_OK);
+        CHECK(serval_stream_decoder_add_repair_packet(dec.get(), &fresh_hdr, tampered_rep, wire) ==
               SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_decoder_set_verify_wire_consistency(dec.get(), 0u) ==
+              SERVAL_STATUS_OK);
         // Retained source bytes, empty FIFO, and subsequent valid recovery still work on dec!
         CHECK(serval_stream_decoder_recovered_count(dec.get()) == 0u);
         REQUIRE(serval_stream_decoder_copy_source_packet(dec.get(), 20u, tmp, S, &got) == SERVAL_STATUS_OK);
@@ -3303,8 +3323,9 @@ void test_whitebox_pool_injection_dispatch_and_k1_scratch() {
         CHECK(serval_c_test_fountain_encoder_ptrs_cleared(fenc.get()) == 1);
 
         // Pointer-form & contiguous emit_repair_set: verify scratch WAS used (last_scratch_hwm > 0),
-        // ALL touched scratch bytes were securely erased to 0, AND subsequent 1-packet emit matches
-        // an identical fresh encoder (strictly smaller than the 16-packet scattered call)!
+        // persistent handle-owned pointer arrays are cleared to 0 after every call (Go cgo safety),
+        // AND subsequent 1-packet emit matches an identical fresh encoder (strictly smaller than
+        // the 16-packet scattered call)!
         const uint32_t ridxs16[16] = {0u, 1u, 2u, 3u, 250u, 260u, 261u, 262u,
                                       65536u, 65537u, 70000u, 80000u, 90000u, 100000u, 110000u, 120000u};
         REQUIRE(serval_fountain_encoder_emit_repair_set(
@@ -3312,6 +3333,26 @@ void test_whitebox_pool_injection_dispatch_and_k1_scratch() {
         const size_t hwm_big = serval_c_test_fountain_encoder_last_scratch_hwm(fenc.get());
         CHECK(hwm_big > 0u);
         CHECK(serval_c_test_fountain_encoder_ptrs_cleared(fenc.get()) == 1);
+
+        // Exercise count > 256 (kStackPtrs) on contiguous batch & set to prove persistent
+        // enc->out_ptrs_buf is cleared on return!
+        {
+            constexpr uint32_t kBigCnt = 272u;
+            std::vector<uint8_t> big_out(static_cast<size_t>(kBigCnt) * mw, 0u);
+            std::vector<uint32_t> big_idxs(kBigCnt);
+            std::vector<size_t> big_lens(kBigCnt, 0u);
+            for (uint32_t i = 0u; i < kBigCnt; ++i) {
+                big_idxs[i] = i;
+            }
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        fenc.get(), 0u, kBigCnt, big_out.data(), big_out.size(), mw,
+                        big_lens.data()) == SERVAL_STATUS_OK);
+            CHECK(serval_c_test_fountain_encoder_ptrs_cleared(fenc.get()) == 1);
+            REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous(
+                        fenc.get(), big_idxs.data(), kBigCnt, big_out.data(), big_out.size(), mw,
+                        big_lens.data()) == SERVAL_STATUS_OK);
+            CHECK(serval_c_test_fountain_encoder_ptrs_cleared(fenc.get()) == 1);
+        }
 
         const uint32_t ridxs1[1] = {0u};
         REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous(
@@ -4814,6 +4855,4865 @@ void test_wave2_stream_compact_relative_and_multiplex_framing() {
     }
 }
 
+// ============================================================================
+// Test 14: Wave B-3B Runtime/Dispatcher/C-ABI Verification
+//   - W4-b: CThreadPool spin -> idle park -> re-wake Dekker stress, partial
+//     active-worker transitions, rapid create/destroy, concurrent independent handles.
+//   - W7: KernelTable tagged-sentinel cache invalidation across every supported
+//     ISA, unsupported-ISA rejection stability, and clear_forced_isa() toggles.
+//   - W10: Cached req_ws restore across repeated decode_block*, thread-count
+//     resets, and odd-S padded-source length parity on pid < K fast-path.
+// ============================================================================
+void test_wave_b3b_pool_isa_cache_and_fastpaths() {
+    // 1. W4-b: 8T CThreadPool spin-to-park-to-wake cycles + partial active-worker transitions
+    {
+        constexpr uint32_t K = 256u;
+        constexpr size_t S = 1409u;  // odd S exercises alignment/padding across 8T
+        const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+        REQUIRE(max_w == expected_fountain_max_wire(S));
+
+        std::vector<uint8_t> src(K * S);
+        fill_pattern(src.data(), src.size(), 0xB3B01u);
+
+        serval_fountain_config_t cfg8{};
+        serval_fountain_config_default(&cfg8);
+        cfg8.num_threads = 8u;
+
+        ScopedFountainEncoder enc;
+        ScopedFountainDecoder dec;
+        REQUIRE(serval_fountain_encoder_create(K, S, &cfg8, enc.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_decoder_create(K, S, &cfg8, dec.out()) == SERVAL_STATUS_OK);
+
+        std::vector<uint8_t> reps(64u * max_w);
+        std::vector<size_t> lens(64u, 0u);
+        std::vector<uint8_t> out(K * S, 0u);
+
+        // Interleave hot back-to-back dispatches (spin path) with 1 ms idle sleeps
+        // (forcing all 7 helpers into cold pthread_cond_wait park and re-waking cleanly).
+        for (int cycle = 0; cycle < 5; ++cycle) {
+            if (cycle > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            for (int burst = 0; burst < 4; ++burst) {
+                REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                            enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+                REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                            enc.get(), 0u, 64u, reps.data(), reps.size(), max_w, lens.data()) ==
+                        SERVAL_STATUS_OK);
+
+                const uint32_t e0 = (burst == 0) ? 0u : ((burst == 1) ? 12u : 48u);
+                std::vector<uint32_t> pids(K);
+                std::vector<uint8_t> rx(K * max_w, 0xA5u);
+                uint32_t idx = 0u;
+                for (uint32_t i = e0; i < K; ++i) {
+                    pids[idx] = i;
+                    std::memcpy(rx.data() + idx * max_w, src.data() + i * S, S);
+                    ++idx;
+                }
+                for (uint32_t r = 0u; r < e0; ++r) {
+                    pids[idx] = K + r;
+                    std::memcpy(rx.data() + idx * max_w, reps.data() + r * max_w, lens[r]);
+                    ++idx;
+                }
+                std::memset(out.data(), 0, out.size());
+                REQUIRE(serval_fountain_decoder_decode_block_contiguous(
+                            dec.get(), pids.data(), rx.data(), rx.size(), max_w, nullptr, K,
+                            out.data(), out.size(), S) == SERVAL_STATUS_OK);
+                CHECK(serval_fountain_decoder_can_decode(dec.get()) == 1);
+                CHECK(std::memcmp(src.data(), out.data(), src.size()) == 0);
+            }
+        }
+
+        // Partial active-worker dispatch (K=3 on an 8T pool) followed by full 8T reset:
+        // verifies independent per-slot target_epoch tracking across mixed active counts.
+        REQUIRE(serval_fountain_encoder_reset(enc.get(), 3u, S, &cfg8) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_decoder_reset(dec.get(), 3u, S, &cfg8) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                    enc.get(), src.data(), 3u * S, 0u) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                    enc.get(), 0u, 2u, reps.data(), 2u * max_w, max_w, lens.data()) ==
+                SERVAL_STATUS_OK);
+        const uint32_t p3[3] = {0u, 3u, 4u};
+        std::vector<uint8_t> rx3(3u * max_w, 0u);
+        std::memcpy(rx3.data() + 0u * max_w, src.data(), S);
+        std::memcpy(rx3.data() + 1u * max_w, reps.data() + 0u * max_w, lens[0]);
+        std::memcpy(rx3.data() + 2u * max_w, reps.data() + 1u * max_w, lens[1]);
+        std::vector<uint8_t> out3(3u * S, 0u);
+        REQUIRE(serval_fountain_decoder_decode_block_contiguous(
+                    dec.get(), p3, rx3.data(), rx3.size(), max_w, nullptr, 3u,
+                    out3.data(), out3.size(), S) == SERVAL_STATUS_OK);
+        CHECK(std::memcmp(src.data(), out3.data(), 3u * S) == 0);
+
+        // Transition back to K=256 on same 8T pool (exercises slots 3..6 waking after idle)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        REQUIRE(serval_fountain_encoder_reset(enc.get(), K, S, &cfg8) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_decoder_reset(dec.get(), K, S, &cfg8) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                    enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                    enc.get(), 0u, 16u, reps.data(), 16u * max_w, max_w, lens.data()) ==
+                SERVAL_STATUS_OK);
+        std::vector<uint32_t> pids(K);
+        std::vector<uint8_t> rx(K * max_w, 0u);
+        for (uint32_t i = 16u; i < K; ++i) {
+            pids[i - 16u] = i;
+            std::memcpy(rx.data() + (i - 16u) * max_w, src.data() + i * S, S);
+        }
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            pids[K - 16u + r] = K + r;
+            std::memcpy(rx.data() + (K - 16u + r) * max_w, reps.data() + r * max_w, lens[r]);
+        }
+        std::memset(out.data(), 0, out.size());
+        REQUIRE(serval_fountain_decoder_decode_block_contiguous(
+                    dec.get(), pids.data(), rx.data(), rx.size(), max_w, nullptr, K,
+                    out.data(), out.size(), S) == SERVAL_STATUS_OK);
+        CHECK(std::memcmp(src.data(), out.data(), src.size()) == 0);
+
+        // Rapid create -> immediate destroy (0 dispatches, stresses shutdown while workers spin/park)
+        for (int i = 0; i < 8; ++i) {
+            ScopedFountainEncoder tmp_enc;
+            REQUIRE(serval_fountain_encoder_create(16u, 64u, &cfg8, tmp_enc.out()) ==
+                    SERVAL_STATUS_OK);
+            if ((i & 1) != 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
+    }
+
+    // 2. W3 + W4-b: Concurrent multi-thread independent C handles (TSan + Workspace TLS ID batch)
+    {
+        std::atomic<int> failures{0};
+        std::vector<std::thread> workers;
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            workers.emplace_back([t, &failures]() {
+                constexpr uint32_t K = 32u;
+                constexpr size_t S = 137u;
+                const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+                std::vector<uint8_t> src(K * S);
+                fill_pattern(src.data(), src.size(), 0xB3B100u + t);
+
+                serval_fountain_config_t cfg4{};
+                serval_fountain_config_default(&cfg4);
+                cfg4.num_threads = 4u;
+                ScopedFountainEncoder enc;
+                ScopedFountainDecoder dec;
+                if (serval_fountain_encoder_create(K, S, &cfg4, enc.out()) != SERVAL_STATUS_OK ||
+                    serval_fountain_decoder_create(K, S, &cfg4, dec.out()) != SERVAL_STATUS_OK) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                std::vector<uint8_t> reps(8u * max_w);
+                std::vector<size_t> lens(8u, 0u);
+                std::vector<uint8_t> rx(K * max_w, 0u);
+                std::vector<uint32_t> pids(K);
+                std::vector<uint8_t> out(K * S, 0u);
+                for (int iter = 0; iter < 16; ++iter) {
+                    if (serval_fountain_encoder_encode_block_contiguous(
+                            enc.get(), src.data(), src.size(), 0u) != SERVAL_STATUS_OK ||
+                        serval_fountain_encoder_emit_repair_batch_contiguous(
+                            enc.get(), 0u, 8u, reps.data(), reps.size(), max_w, lens.data()) !=
+                            SERVAL_STATUS_OK) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    for (uint32_t i = 8u; i < K; ++i) {
+                        pids[i - 8u] = i;
+                        std::memcpy(rx.data() + (i - 8u) * max_w, src.data() + i * S, S);
+                    }
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        pids[K - 8u + r] = K + r;
+                        std::memcpy(rx.data() + (K - 8u + r) * max_w, reps.data() + r * max_w, lens[r]);
+                    }
+                    if (serval_fountain_decoder_decode_block_contiguous(
+                            dec.get(), pids.data(), rx.data(), rx.size(), max_w, nullptr, K,
+                            out.data(), out.size(), S) != SERVAL_STATUS_OK ||
+                        std::memcmp(src.data(), out.data(), src.size()) != 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+        for (std::thread& th : workers) {
+            th.join();
+        }
+        CHECK(failures.load() == 0);
+    }
+
+    // 3. W7: KernelTable tagged-sentinel cache invalidation across every supported ISA,
+    //        unsupported-ISA stability, and repeated clear_forced_isa() toggles.
+    {
+        struct IsaGuard {
+            ~IsaGuard() { serval_clear_forced_isa(); }
+        } isa_guard;
+
+        const serval_isa_t host_max = serval_host_max_isa();
+        const serval_isa_t all_isas[] = {
+            SERVAL_ISA_SCALAR,    SERVAL_ISA_NEON,      SERVAL_ISA_SSSE3,
+            SERVAL_ISA_AVX128,    SERVAL_ISA_AVX2,      SERVAL_ISA_AVX2_GFNI,
+            SERVAL_ISA_AVX512,    SERVAL_ISA_AVX512_GFNI,
+        };
+
+        constexpr uint32_t K = 32u;
+        constexpr size_t S = 139u;
+        const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+        std::vector<uint8_t> src(K * S);
+        fill_pattern(src.data(), src.size(), 0xB3B77u);
+        std::vector<uint8_t> ref_reps(8u * max_w, 0u);
+        std::vector<size_t> ref_lens(8u, 0u);
+
+        REQUIRE(serval_set_forced_isa(SERVAL_ISA_SCALAR) == SERVAL_STATUS_OK);
+        CHECK(serval_active_isa() == SERVAL_ISA_SCALAR);
+        {
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        enc.get(), 0u, 8u, ref_reps.data(), ref_reps.size(), max_w,
+                        ref_lens.data()) == SERVAL_STATUS_OK);
+        }
+
+        // Toggle every supported ISA + verify unsupported ISAs do not corrupt cached state
+        for (serval_isa_t isa : all_isas) {
+            if (!serval_isa_supported(isa)) {
+                const serval_isa_t before = serval_active_isa();
+                CHECK(serval_set_forced_isa(isa) == SERVAL_STATUS_UNSUPPORTED);
+                CHECK(serval_active_isa() == before);
+                continue;
+            }
+            REQUIRE(serval_set_forced_isa(isa) == SERVAL_STATUS_OK);
+            CHECK(serval_active_isa() == isa);
+
+            // Reject invalid enum without clobbering active ISA or cached table
+            CHECK(serval_set_forced_isa(static_cast<serval_isa_t>(99)) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_active_isa() == isa);
+
+            ScopedFountainEncoder enc;
+            ScopedFountainDecoder dec;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_decoder_create(K, S, nullptr, dec.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> reps(8u * max_w, 0u);
+            std::vector<size_t> lens(8u, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        enc.get(), 0u, 8u, reps.data(), reps.size(), max_w, lens.data()) ==
+                    SERVAL_STATUS_OK);
+            CHECK(lens == ref_lens);
+            CHECK(reps == ref_reps);
+
+            std::vector<uint32_t> pids(K);
+            std::vector<uint8_t> rx(K * max_w, 0u);
+            for (uint32_t i = 8u; i < K; ++i) {
+                pids[i - 8u] = i;
+                std::memcpy(rx.data() + (i - 8u) * max_w, src.data() + i * S, S);
+            }
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                pids[K - 8u + r] = K + r;
+                std::memcpy(rx.data() + (K - 8u + r) * max_w, reps.data() + r * max_w, lens[r]);
+            }
+            std::vector<uint8_t> out(K * S, 0u);
+            REQUIRE(serval_fountain_decoder_decode_block_contiguous(
+                        dec.get(), pids.data(), rx.data(), rx.size(), max_w, nullptr, K,
+                        out.data(), out.size(), S) == SERVAL_STATUS_OK);
+            CHECK(std::memcmp(src.data(), out.data(), src.size()) == 0);
+        }
+
+        // Rapid Scalar <-> host_max <-> clear_forced_isa toggles
+        for (int i = 0; i < 16; ++i) {
+            REQUIRE(serval_set_forced_isa(SERVAL_ISA_SCALAR) == SERVAL_STATUS_OK);
+            CHECK(serval_active_isa() == SERVAL_ISA_SCALAR);
+            REQUIRE(serval_set_forced_isa(host_max) == SERVAL_STATUS_OK);
+            CHECK(serval_active_isa() == host_max);
+            serval_clear_forced_isa();
+            CHECK(serval_active_isa() == host_max);
+        }
+    }
+
+    // 4. W10: Odd-S padded source admission parity on pid < K fast-path + cached req_ws
+    //         across repeated decode_block* and thread-count resets (1T -> 4T -> 1T).
+    {
+        constexpr uint32_t K = 10u;  // non-power-of-2
+        constexpr size_t S = 37u;    // odd S -> max_wire = 40
+        const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+        REQUIRE(max_w == 40u);
+
+        std::vector<uint8_t> src(K * S);
+        fill_pattern(src.data(), src.size(), 0xB3B10u);
+
+        ScopedFountainEncoder enc;
+        ScopedFountainDecoder dec;
+        REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_decoder_create(K, S, nullptr, dec.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                    enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+        // Emit 2 Tier-2 repairs (repair_idx = 250, 251 -> coord = 16+250 >= 256 -> 40 B wire)
+        const uint32_t ridxs[2] = {250u, 251u};
+        uint8_t rep_buf[2u * 40u]{};
+        size_t rep_lens[2]{};
+        REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous(
+                    enc.get(), ridxs, 2u, rep_buf, sizeof(rep_buf), max_w, rep_lens) ==
+                SERVAL_STATUS_OK);
+        REQUIRE(rep_lens[0] == max_w && rep_lens[1] == max_w);
+
+        // Build mixed source (even indices padded to 40B with 0xA5 slack, odd indices exact 37B)
+        // + 2 Tier-2 repairs replacing lost sources 0 and 1.
+        uint32_t pids[K]{};
+        uint8_t rx_flat[K * 40u];
+        std::memset(rx_flat, 0xA5, sizeof(rx_flat));
+        const uint8_t* rx_ptrs[K]{};
+        size_t rx_lens[K]{};
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t sid = i + 2u;
+            pids[i] = sid;
+            std::memcpy(rx_flat + i * max_w, src.data() + sid * S, S);
+            rx_ptrs[i] = rx_flat + i * max_w;
+            rx_lens[i] = ((i & 1u) == 0u) ? max_w : S;
+        }
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            pids[8u + r] = serval_fountain_repair_packet_id(K, ridxs[r]);
+            std::memcpy(rx_flat + (8u + r) * max_w, rep_buf + r * max_w, max_w);
+            rx_ptrs[8u + r] = rx_flat + (8u + r) * max_w;
+            rx_lens[8u + r] = max_w;
+        }
+
+        std::vector<uint8_t> out(K * S, 0u);
+        uint8_t* out_ptrs[K]{};
+        for (uint32_t i = 0u; i < K; ++i) {
+            out_ptrs[i] = out.data() + i * S;
+        }
+
+        // Cycle 1T -> 4T -> 1T resets, verifying repeated decode_block & decode_block_contiguous
+        const uint32_t thread_seq[3] = {1u, 4u, 1u};
+        for (uint32_t nt : thread_seq) {
+            serval_fountain_config_t cfg{};
+            serval_fountain_config_default(&cfg);
+            cfg.num_threads = nt;
+            REQUIRE(serval_fountain_decoder_reset(dec.get(), K, S, &cfg) == SERVAL_STATUS_OK);
+
+            // Both pointer-form and contiguous with mixed S/max_w source lengths
+            std::memset(out.data(), 0, out.size());
+            REQUIRE(serval_fountain_decoder_decode_block(
+                        dec.get(), pids, rx_ptrs, rx_lens, K, out_ptrs, K) == SERVAL_STATUS_OK);
+            CHECK(serval_fountain_decoder_can_decode(dec.get()) == 1);
+            CHECK(std::memcmp(src.data(), out.data(), src.size()) == 0);
+
+            std::memset(out.data(), 0, out.size());
+            REQUIRE(serval_fountain_decoder_decode_block_contiguous(
+                        dec.get(), pids, rx_flat, sizeof(rx_flat), max_w, rx_lens, K,
+                        out.data(), out.size(), S) == SERVAL_STATUS_OK);
+            CHECK(serval_fountain_decoder_can_decode(dec.get()) == 1);
+            CHECK(std::memcmp(src.data(), out.data(), src.size()) == 0);
+
+            // packet_lens == nullptr infers S for pid < K and canonical wire len for pid >= K
+            std::memset(out.data(), 0, out.size());
+            REQUIRE(serval_fountain_decoder_decode_block_contiguous(
+                        dec.get(), pids, rx_flat, sizeof(rx_flat), max_w, nullptr, K,
+                        out.data(), out.size(), S) == SERVAL_STATUS_OK);
+            CHECK(std::memcmp(src.data(), out.data(), src.size()) == 0);
+        }
+
+        // Negative checks on pid < K fast-path (must reject and leave decoder clean empty!)
+        for (size_t bad_len : {size_t{0u}, size_t{36u}, size_t{38u}, size_t{44u}}) {
+            size_t bad_lens[K];
+            std::memcpy(bad_lens, rx_lens, sizeof(rx_lens));
+            bad_lens[0] = bad_len;  // pids[0] == 2 < K
+            CHECK(serval_fountain_decoder_decode_block(
+                      dec.get(), pids, rx_ptrs, bad_lens, K, out_ptrs, K) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_decoder_received_count(dec.get()) == 0u);
+
+            CHECK(serval_fountain_decoder_decode_block_contiguous(
+                      dec.get(), pids, rx_flat, sizeof(rx_flat), max_w, bad_lens, K,
+                      out.data(), out.size(), S) == SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_decoder_received_count(dec.get()) == 0u);
+        }
+
+        // Padded source length (40) exceeding tight in_row_stride (38) must reject cleanly
+        CHECK(serval_fountain_decoder_decode_block_contiguous(
+                  dec.get(), pids, rx_flat, sizeof(rx_flat), 38u, rx_lens, K,
+                  out.data(), out.size(), S) == SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_fountain_decoder_received_count(dec.get()) == 0u);
+
+        // Out-of-horizon repair ID on pid >= K branch must return CAPACITY_EXCEEDED
+        uint32_t bad_pids[K];
+        std::memcpy(bad_pids, pids, sizeof(pids));
+        bad_pids[9] = std::numeric_limits<uint32_t>::max();  // invalid for non-pow2 K=10
+        CHECK(serval_fountain_decoder_decode_block(
+                  dec.get(), bad_pids, rx_ptrs, rx_lens, K, out_ptrs, K) ==
+              SERVAL_STATUS_CAPACITY_EXCEEDED);
+        CHECK(serval_fountain_decoder_received_count(dec.get()) == 0u);
+        CHECK(serval_fountain_decoder_decode_block_contiguous(
+                  dec.get(), bad_pids, rx_flat, sizeof(rx_flat), max_w, rx_lens, K,
+                  out.data(), out.size(), S) == SERVAL_STATUS_CAPACITY_EXCEEDED);
+        CHECK(serval_fountain_decoder_received_count(dec.get()) == 0u);
+    }
+}
+
+void test_wave_b3d_shared_pool_const_emit_and_stateless_decode() {
+    // ========================================================================
+    // 1. Shared serval_thread_pool_t lifecycle, intrusive refcount & overrides
+    // ========================================================================
+    {
+        CHECK(serval_thread_pool_destroy(nullptr) == SERVAL_STATUS_OK);
+        CHECK(serval_thread_pool_num_threads(nullptr) == 0u);
+        CHECK(serval_thread_pool_create(4u, nullptr) == SERVAL_STATUS_INVALID_ARGUMENT);
+        {
+            auto* wrap_out = reinterpret_cast<serval_thread_pool_t**>(
+                std::numeric_limits<uintptr_t>::max() - 1u);
+            CHECK(serval_thread_pool_create(1u, wrap_out) == SERVAL_STATUS_INVALID_SIZE);
+        }
+        {
+            ScopedSentinelOut<serval_thread_pool_t, &serval_thread_pool_destroy> bad_out;
+            CHECK(serval_thread_pool_create(SERVAL_MAX_THREADS + 1u, bad_out.arm()) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(bad_out.is_null());
+        }
+
+        // num_threads == 0 normalizes to 1 (0 OS workers); num_threads == 1 -> 1.
+        {
+            ScopedThreadPool p0;
+            ScopedThreadPool p1;
+            REQUIRE(serval_thread_pool_create(0u, p0.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_thread_pool_create(1u, p1.out()) == SERVAL_STATUS_OK);
+            CHECK(serval_thread_pool_num_threads(p0.get()) == 1u);
+            CHECK(serval_thread_pool_num_threads(p1.get()) == 1u);
+
+            // CABI-P1-2: 1T shared pool must remain distinct from unattached handles on reset()!
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+            uint64_t s0 = 0u, e0 = 0u, j0 = 0u;
+            serval_c_test_pool_worker_lifecycle_counts(&s0, &e0, &j0);
+#endif
+            serval_fountain_config_t fcfg4{};
+            serval_fountain_config_default(&fcfg4);
+            fcfg4.num_threads = 4u;
+            serval_stream_config_t scfg4{};
+            serval_stream_config_default(&scfg4);
+            scfg4.window_size = 32u;
+            scfg4.packet_bytes = 64u;
+            scfg4.num_threads = 4u;
+
+            ScopedFountainEncoder fe1;
+            ScopedFountainDecoder fd1;
+            ScopedStreamEncoder se1;
+            ScopedStreamDecoder sd1;
+            REQUIRE(serval_fountain_encoder_create_with_pool(
+                        16u, 64u, &fcfg4, SERVAL_FOUNTAIN_CACHE_FULL, p1.get(), fe1.out()) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_decoder_create_with_pool(
+                        16u, 64u, &fcfg4, p1.get(), fd1.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_encoder_create_with_pool(&scfg4, p1.get(), se1.out()) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_create_with_pool(
+                        &scfg4, nullptr, nullptr, p1.get(), sd1.out()) == SERVAL_STATUS_OK);
+
+            CHECK(serval_fountain_encoder_num_threads(fe1.get()) == 1u);
+            CHECK(serval_fountain_decoder_num_threads(fd1.get()) == 1u);
+            CHECK(serval_stream_encoder_num_threads(se1.get()) == 1u);
+            CHECK(serval_stream_decoder_num_threads(sd1.get()) == 1u);
+
+            // Reset with num_threads=4 must still stay 1T and spawn ZERO workers!
+            REQUIRE(serval_fountain_encoder_reset(fe1.get(), 16u, 64u, &fcfg4) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_decoder_reset(fd1.get(), 16u, 64u, &fcfg4) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_encoder_reset(se1.get(), &scfg4) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_reset(sd1.get(), &scfg4, nullptr, nullptr) ==
+                    SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_num_threads(fe1.get()) == 1u);
+            CHECK(serval_fountain_decoder_num_threads(fd1.get()) == 1u);
+            CHECK(serval_stream_encoder_num_threads(se1.get()) == 1u);
+            CHECK(serval_stream_decoder_num_threads(sd1.get()) == 1u);
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+            uint64_t s1 = 0u, e1 = 0u, j1 = 0u;
+            serval_c_test_pool_worker_lifecycle_counts(&s1, &e1, &j1);
+            CHECK(s1 == s0);
+            CHECK(e1 == e0);
+            CHECK(j1 == j0);
+#endif
+        }
+
+        // Refcount outliving caller serval_thread_pool_destroy() across all 4 handle types
+        // + exact worker count accounting + CABI-P1-3 reset override.
+        {
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+            uint64_t s0 = 0u, e0 = 0u, j0 = 0u;
+            serval_c_test_pool_worker_lifecycle_counts(&s0, &e0, &j0);
+#endif
+            ScopedThreadPool pool;
+            REQUIRE(serval_thread_pool_create(4u, pool.out()) == SERVAL_STATUS_OK);
+            CHECK(serval_thread_pool_num_threads(pool.get()) == 4u);
+
+            // Reject invalid cfg->num_threads > SERVAL_MAX_THREADS even when pool != NULL
+            serval_fountain_config_t bad_fcfg{};
+            serval_fountain_config_default(&bad_fcfg);
+            bad_fcfg.num_threads = SERVAL_MAX_THREADS + 1u;
+            {
+                ScopedSentinelOut<serval_fountain_encoder_t, &serval_fountain_encoder_destroy> fe_bad;
+                CHECK(serval_fountain_encoder_create_with_pool(
+                          16u, 64u, &bad_fcfg, SERVAL_FOUNTAIN_CACHE_FULL, pool.get(),
+                          fe_bad.arm()) == SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(fe_bad.is_null());
+            }
+            {
+                ScopedSentinelOut<serval_fountain_decoder_t, &serval_fountain_decoder_destroy> fd_bad;
+                CHECK(serval_fountain_decoder_create_with_pool(
+                          16u, 64u, &bad_fcfg, pool.get(), fd_bad.arm()) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(fd_bad.is_null());
+            }
+
+            // Reject out_* overlapping pool without clobbering pool
+            CHECK(serval_fountain_encoder_create_with_pool(
+                      16u, 64u, nullptr, SERVAL_FOUNTAIN_CACHE_FULL, pool.get(),
+                      reinterpret_cast<serval_fountain_encoder_t**>(pool.get())) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decoder_create_with_pool(
+                      16u, 64u, nullptr, pool.get(),
+                      reinterpret_cast<serval_fountain_decoder_t**>(pool.get())) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_thread_pool_num_threads(pool.get()) == 4u);
+
+            serval_fountain_config_t fcfg1{};
+            serval_fountain_config_default(&fcfg1);
+            fcfg1.num_threads = 1u;
+            serval_stream_config_t scfg1{};
+            serval_stream_config_default(&scfg1);
+            scfg1.window_size = 32u;
+            scfg1.packet_bytes = 64u;
+            scfg1.num_threads = 1u;
+
+            ScopedFountainEncoder fe;
+            ScopedFountainDecoder fd;
+            ScopedStreamEncoder se;
+            ScopedStreamDecoder sd;
+            REQUIRE(serval_fountain_encoder_create_with_pool(
+                        32u, 137u, &fcfg1, SERVAL_FOUNTAIN_CACHE_NO_DFS, pool.get(), fe.out()) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_decoder_create_with_pool(
+                        32u, 137u, &fcfg1, pool.get(), fd.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_encoder_create_with_pool(&scfg1, pool.get(), se.out()) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_create_with_pool(
+                        &scfg1, nullptr, nullptr, pool.get(), sd.out()) == SERVAL_STATUS_OK);
+
+            CHECK(serval_fountain_encoder_num_threads(fe.get()) == 4u);
+            CHECK(serval_fountain_decoder_num_threads(fd.get()) == 4u);
+            CHECK(serval_stream_encoder_num_threads(se.get()) == 4u);
+            CHECK(serval_stream_decoder_num_threads(sd.get()) == 4u);
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+            CHECK(serval_c_test_fountain_encoder_pool_workers(fe.get()) == 3u);
+            CHECK(serval_c_test_fountain_decoder_pool_workers(fd.get()) == 3u);
+            CHECK(serval_c_test_stream_encoder_pool_workers(se.get()) == 3u);
+            CHECK(serval_c_test_stream_decoder_pool_workers(sd.get()) == 3u);
+            {
+                uint64_t s1 = 0u, e1 = 0u, j1 = 0u;
+                serval_c_test_pool_worker_lifecycle_counts(&s1, &e1, &j1);
+                CHECK(s1 - s0 == 3u);  // EXACTLY ONE 4T pool (3 workers) shared by all 4 handles!
+            }
+#endif
+
+            // Destroy caller's pool reference IMMEDIATELY while all 4 handles remain live!
+            CHECK(pool.destroy_now() == SERVAL_STATUS_OK);
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+            {
+                uint64_t s1 = 0u, e1 = 0u, j1 = 0u;
+                serval_c_test_pool_worker_lifecycle_counts(&s1, &e1, &j1);
+                CHECK(j1 == j0);  // Workers MUST still be alive!
+            }
+#endif
+
+            // Exercise Mode 1 encode/emit/decode AND resets after caller dropped pool!
+            constexpr uint32_t K = 32u;
+            constexpr size_t S = 137u;
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            std::vector<uint8_t> src(K * S);
+            fill_pattern(src.data(), src.size(), 0xB3D1u);
+            std::vector<uint8_t> reps(8u * max_w, 0u);
+            std::vector<size_t> rlens(8u, 0u);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        fe.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        fe.get(), 0u, 8u, reps.data(), reps.size(), max_w, rlens.data()) ==
+                    SERVAL_STATUS_OK);
+
+            std::vector<uint32_t> pids(K);
+            std::vector<uint8_t> rx(K * max_w, 0u);
+            for (uint32_t i = 8u; i < K; ++i) {
+                pids[i - 8u] = i;
+                std::memcpy(rx.data() + (i - 8u) * max_w, src.data() + i * S, S);
+            }
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                pids[K - 8u + r] = K + r;
+                std::memcpy(rx.data() + (K - 8u + r) * max_w, reps.data() + r * max_w, rlens[r]);
+            }
+            std::vector<uint8_t> out(K * S, 0u);
+            REQUIRE(serval_fountain_decoder_decode_block_contiguous(
+                        fd.get(), pids.data(), rx.data(), rx.size(), max_w, nullptr, K,
+                        out.data(), out.size(), S) == SERVAL_STATUS_OK);
+            CHECK(std::memcmp(src.data(), out.data(), src.size()) == 0);
+
+            // Reset all 4 handles with cfg==NULL and with cfg.num_threads=8 -> pool's 4T wins!
+            serval_fountain_config_t fcfg8 = fcfg1;
+            fcfg8.num_threads = 8u;
+            serval_stream_config_t scfg8 = scfg1;
+            scfg8.num_threads = 8u;
+            REQUIRE(serval_fountain_encoder_reset(fe.get(), K, S, nullptr) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_reset(fe.get(), K, S, &fcfg8) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_decoder_reset(fd.get(), K, S, nullptr) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_decoder_reset(fd.get(), K, S, &fcfg8) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_encoder_reset(se.get(), nullptr) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_encoder_reset(se.get(), &scfg8) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_reset(sd.get(), nullptr, nullptr, nullptr) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_reset(sd.get(), &scfg8, nullptr, nullptr) ==
+                    SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_num_threads(fe.get()) == 4u);
+            CHECK(serval_fountain_decoder_num_threads(fd.get()) == 4u);
+            CHECK(serval_stream_encoder_num_threads(se.get()) == 4u);
+            CHECK(serval_stream_decoder_num_threads(sd.get()) == 4u);
+
+            // Exercise Mode 2 stream round-trip on the surviving shared pool!
+            std::vector<uint8_t> ssrc(32u * 64u);
+            fill_pattern(ssrc.data(), ssrc.size(), 0xB3D2u);
+            for (uint64_t seq = 0u; seq < 32u; ++seq) {
+                REQUIRE(serval_stream_encoder_add_source_packet(
+                            se.get(), seq, ssrc.data() + seq * 64u, 64u) == SERVAL_STATUS_OK);
+                if (seq < 5u || seq >= 8u) {
+                    REQUIRE(serval_stream_decoder_add_source_packet(
+                                sd.get(), seq, ssrc.data() + seq * 64u, 64u) == SERVAL_STATUS_OK);
+                }
+            }
+            const size_t srep_w = serval_stream_encoder_repair_wire_bytes(se.get());
+            std::vector<uint8_t> srep(3u * srep_w, 0u);
+            serval_stream_repair_header_t shdrs[3]{};
+            REQUIRE(serval_stream_encoder_emit_repair_batch_contiguous(
+                        se.get(), 3u, srep.data(), srep.size(), srep_w, shdrs) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_add_repair_batch_contiguous(
+                        sd.get(), shdrs, srep.data(), srep.size(), srep_w, 3u) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_decoder_recovered_count(sd.get()) == 3u);
+            for (uint32_t r = 0u; r < 3u; ++r) {
+                uint64_t rseq = 0u;
+                uint8_t rpkt[64]{};
+                size_t got = 0u;
+                REQUIRE(serval_stream_decoder_pop_recovered(
+                            sd.get(), &rseq, rpkt, sizeof(rpkt), &got) == SERVAL_STATUS_OK);
+                CHECK(got == 64u);
+                CHECK(rseq >= 5u && rseq < 8u);
+                CHECK(std::memcmp(rpkt, ssrc.data() + rseq * 64u, 64u) == 0);
+            }
+
+            // Destroy all 4 handles -> refcount drops to 0 and all 3 workers join cleanly!
+            fe.reset();
+            fd.reset();
+            se.reset();
+            sd.reset();
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+            {
+                uint64_t s2 = 0u, e2 = 0u, j2 = 0u;
+                serval_c_test_pool_worker_lifecycle_counts(&s2, &e2, &j2);
+                CHECK(s2 - s0 == 3u);
+                CHECK(e2 - e0 == 3u);
+                CHECK(j2 - j0 == 3u);
+            }
+#endif
+        }
+
+        // 4 concurrent caller threads sharing ONE 4T serval_thread_pool_t across handles (TSan)
+        {
+            ScopedThreadPool shared;
+            REQUIRE(serval_thread_pool_create(4u, shared.out()) == SERVAL_STATUS_OK);
+            std::atomic<int> failures{0};
+            std::vector<std::thread> threads;
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                threads.emplace_back([t, pool_ptr = shared.get(), &failures]() {
+                    constexpr uint32_t K = 32u;
+                    constexpr size_t S = 256u;
+                    const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+                    std::vector<uint8_t> src(K * S);
+                    fill_pattern(src.data(), src.size(), 0xB3D300u + t);
+                    ScopedFountainEncoder enc;
+                    ScopedFountainDecoder dec;
+                    if (serval_fountain_encoder_create_with_pool(
+                            K, S, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL, pool_ptr, enc.out()) !=
+                            SERVAL_STATUS_OK ||
+                        serval_fountain_decoder_create_with_pool(
+                            K, S, nullptr, pool_ptr, dec.out()) != SERVAL_STATUS_OK) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    std::vector<uint8_t> reps(8u * max_w);
+                    std::vector<size_t> lens(8u, 0u);
+                    std::vector<uint32_t> pids(K);
+                    std::vector<uint8_t> rx(K * max_w, 0u);
+                    std::vector<uint8_t> out(K * S, 0u);
+                    for (int iter = 0; iter < 8; ++iter) {
+                        if (serval_fountain_encoder_encode_block_contiguous(
+                                enc.get(), src.data(), src.size(), 0u) != SERVAL_STATUS_OK ||
+                            serval_fountain_encoder_emit_repair_batch_contiguous(
+                                enc.get(), 0u, 8u, reps.data(), reps.size(), max_w, lens.data()) !=
+                                SERVAL_STATUS_OK) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        for (uint32_t i = 8u; i < K; ++i) {
+                            pids[i - 8u] = i;
+                            std::memcpy(rx.data() + (i - 8u) * max_w, src.data() + i * S, S);
+                        }
+                        for (uint32_t r = 0u; r < 8u; ++r) {
+                            pids[K - 8u + r] = K + r;
+                            std::memcpy(rx.data() + (K - 8u + r) * max_w, reps.data() + r * max_w,
+                                        lens[r]);
+                        }
+                        if (serval_fountain_decoder_decode_block_contiguous(
+                                dec.get(), pids.data(), rx.data(), rx.size(), max_w, nullptr, K,
+                                out.data(), out.size(), S) != SERVAL_STATUS_OK ||
+                            std::memcmp(src.data(), out.data(), src.size()) != 0) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                });
+            }
+            for (std::thread& th : threads) {
+                th.join();
+            }
+            CHECK(failures.load() == 0);
+        }
+    }
+
+    // ========================================================================
+    // 2. Lock-free concurrent `const` Fountain emission (5 APIs + 3 sizing)
+    // ========================================================================
+    {
+        // Sizing helper edge cases
+        CHECK(serval_fountain_encoder_const_emit_scratch_bytes(0u, 64u, 1u) == 0u);
+        CHECK(serval_fountain_encoder_const_emit_scratch_bytes(16u, 0u, 1u) == 0u);
+        CHECK(serval_fountain_encoder_const_emit_scratch_bytes(
+                  16u, 64u, SERVAL_MAX_THREADS + 1u) == 0u);
+        CHECK(serval_fountain_encoder_const_emit_scratch_bytes(1u, 17u, 0u) >= 64u);
+        CHECK(serval_fountain_encoder_const_emit_batch_scratch_bytes(1u, 17u, 0u, 1u) >= 64u);
+        CHECK(serval_fountain_encoder_const_emit_batch_scratch_bytes(
+                  16u, 64u, 4u, SERVAL_MAX_THREADS + 1u) == 0u);
+        CHECK(serval_fountain_encoder_const_emit_set_scratch_bytes(16u, 64u, 0u, 1u) == 0u);
+        CHECK(serval_fountain_encoder_const_emit_set_scratch_bytes(1u, 17u, 1u, 0u) >= 64u);
+        CHECK(serval_fountain_encoder_const_emit_set_scratch_bytes(
+                  16u, 64u, 4u, SERVAL_MAX_THREADS + 1u) == 0u);
+        CHECK(serval_fountain_encoder_const_emit_set_scratch_bytes(64u, 137u, 16u, 4u) >=
+              serval_fountain_encoder_const_emit_set_scratch_bytes(64u, 137u, 8u, 1u));
+
+        ScopedThreadPool pool4;
+        REQUIRE(serval_thread_pool_create(4u, pool4.out()) == SERVAL_STATUS_OK);
+
+        // Bit-exact parity vs mutable emit across Full/NoDfs/Minimal + K=1 and K=32 odd S=37
+        const serval_fountain_cache_policy_t policies[3] = {
+            SERVAL_FOUNTAIN_CACHE_FULL,
+            SERVAL_FOUNTAIN_CACHE_NO_DFS,
+            SERVAL_FOUNTAIN_CACHE_MINIMAL,
+        };
+        const uint32_t ks[2] = {1u, 32u};
+        for (uint32_t K : ks) {
+            constexpr size_t S = 37u;
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            std::vector<uint8_t> src(K * S);
+            fill_pattern(src.data(), src.size(), 0xB3D400u + K);
+
+            // Reference mutable encoder (Full policy)
+            ScopedFountainEncoder ref_enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, ref_enc.out()) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        ref_enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+            const uint32_t set_idxs[6] = {0u, 1u, 224u, 225u, 65536u, 70000u};
+            std::vector<uint8_t> ref_batch(6u * max_w, 0u);
+            std::vector<size_t> ref_batch_lens(6u, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        ref_enc.get(), 0u, 6u, ref_batch.data(), ref_batch.size(), max_w,
+                        ref_batch_lens.data()) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> ref_set(6u * max_w, 0u);
+            std::vector<size_t> ref_set_lens(6u, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous(
+                        ref_enc.get(), set_idxs, 6u, ref_set.data(), ref_set.size(), max_w,
+                        ref_set_lens.data()) == SERVAL_STATUS_OK);
+
+            for (serval_fountain_cache_policy_t pol : policies) {
+                ScopedFountainEncoder enc;
+                REQUIRE(serval_fountain_encoder_create_with_policy(
+                            K, S, nullptr, pol, enc.out()) == SERVAL_STATUS_OK);
+                REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                            enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+                const serval_tier_t tier_before = serval_fountain_encoder_active_tier(enc.get());
+                CHECK(serval_fountain_encoder_emitted_repairs(enc.get()) == 0u);
+
+                const size_t sc1 = serval_fountain_encoder_const_emit_scratch_bytes(K, S, 1u);
+                const size_t scb =
+                    serval_fountain_encoder_const_emit_batch_scratch_bytes(K, S, 6u, 4u);
+                const size_t scs =
+                    serval_fountain_encoder_const_emit_set_scratch_bytes(K, S, 6u, 4u);
+                const size_t sc_max = std::max({sc1, scb, scs});
+                // Unaligned +1 offset verifies 63-byte slack across every alignment!
+                std::vector<uint8_t> scratch_buf(sc_max + 64u, 0xCCu);
+                uint8_t* unaligned_sc = scratch_buf.data() + 1u;
+
+                // 1) emit_repair_const (external unaligned + auto-alloc NULL)
+                for (int mode = 0; mode < 2; ++mode) {
+                    void* sc = (mode == 0) ? static_cast<void*>(unaligned_sc) : nullptr;
+                    const size_t sc_n = (mode == 0) ? sc1 : 0u;
+                    for (uint32_t j = 0u; j < 6u; ++j) {
+                        std::vector<uint8_t> pkt(max_w, 0u);
+                        size_t w = 0u;
+                        REQUIRE(serval_fountain_encoder_emit_repair_const(
+                                    enc.get(), set_idxs[j], pkt.data(), pkt.size(), &w, sc, sc_n) ==
+                                SERVAL_STATUS_OK);
+                        CHECK(w == ref_set_lens[j]);
+                        CHECK(std::memcmp(pkt.data(), ref_set.data() + j * max_w, w) == 0);
+                    }
+                }
+
+                // 2) emit_repair_batch_const (pointer-form)
+                for (int mode = 0; mode < 2; ++mode) {
+                    void* sc = (mode == 0) ? static_cast<void*>(unaligned_sc) : nullptr;
+                    const size_t sc_n = (mode == 0) ? scb : 0u;
+                    serval_thread_pool_t* tp = (mode == 0) ? pool4.get() : nullptr;
+                    std::vector<uint8_t> out_b(6u * max_w, 0u);
+                    uint8_t* ptrs[6];
+                    size_t caps[6];
+                    size_t lens[6]{};
+                    for (uint32_t j = 0u; j < 6u; ++j) {
+                        ptrs[j] = out_b.data() + j * max_w;
+                        caps[j] = max_w;
+                    }
+                    REQUIRE(serval_fountain_encoder_emit_repair_batch_const(
+                                enc.get(), 0u, 6u, ptrs, caps, lens, tp, sc, sc_n) ==
+                            SERVAL_STATUS_OK);
+                    for (uint32_t j = 0u; j < 6u; ++j) {
+                        CHECK(lens[j] == ref_batch_lens[j]);
+                        CHECK(std::memcmp(ptrs[j], ref_batch.data() + j * max_w, lens[j]) == 0);
+                    }
+                }
+
+                // 3) emit_repair_batch_contiguous_const (bit-exact parity; caller scratch is not zeroed)
+                {
+                    std::fill(scratch_buf.begin(), scratch_buf.end(), 0xCCu);
+                    std::vector<uint8_t> out_b(6u * max_w, 0u);
+                    size_t lens[6]{};
+                    REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                                enc.get(), 0u, 6u, out_b.data(), out_b.size(), max_w, lens,
+                                pool4.get(), unaligned_sc, scb) == SERVAL_STATUS_OK);
+                    for (uint32_t j = 0u; j < 6u; ++j) {
+                        CHECK(lens[j] == ref_batch_lens[j]);
+                        CHECK(std::memcmp(out_b.data() + j * max_w,
+                                          ref_batch.data() + j * max_w, lens[j]) == 0);
+                    }
+                }
+
+                // 4) emit_repair_set_const & emit_repair_set_contiguous_const (cross-tier!)
+                for (int mode = 0; mode < 2; ++mode) {
+                    void* sc = (mode == 0) ? static_cast<void*>(unaligned_sc) : nullptr;
+                    const size_t sc_n = (mode == 0) ? scs : 0u;
+                    serval_thread_pool_t* tp = (mode == 0) ? pool4.get() : nullptr;
+
+                    std::vector<uint8_t> out_s(6u * max_w, 0u);
+                    uint8_t* ptrs[6];
+                    size_t caps[6];
+                    size_t lens[6]{};
+                    for (uint32_t j = 0u; j < 6u; ++j) {
+                        ptrs[j] = out_s.data() + j * max_w;
+                        caps[j] = max_w;
+                    }
+                    REQUIRE(serval_fountain_encoder_emit_repair_set_const(
+                                enc.get(), set_idxs, 6u, ptrs, caps, lens, tp, sc, sc_n) ==
+                            SERVAL_STATUS_OK);
+                    for (uint32_t j = 0u; j < 6u; ++j) {
+                        CHECK(lens[j] == ref_set_lens[j]);
+                        CHECK(std::memcmp(ptrs[j], ref_set.data() + j * max_w, lens[j]) == 0);
+                    }
+
+                    std::fill(out_s.begin(), out_s.end(), 0u);
+                    std::memset(lens, 0, sizeof(lens));
+                    REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                                enc.get(), set_idxs, 6u, out_s.data(), out_s.size(), max_w, lens,
+                                tp, sc, sc_n) == SERVAL_STATUS_OK);
+                    for (uint32_t j = 0u; j < 6u; ++j) {
+                        CHECK(lens[j] == ref_set_lens[j]);
+                        CHECK(std::memcmp(out_s.data() + j * max_w,
+                                          ref_set.data() + j * max_w, lens[j]) == 0);
+                    }
+                }
+
+                // Immutability check: active_tier() and emitted_repairs() MUST be untouched!
+                CHECK(serval_fountain_encoder_active_tier(enc.get()) == tier_before);
+                CHECK(serval_fountain_encoder_emitted_repairs(enc.get()) == 0u);
+
+                // Subsequent mutable emit_repair still works cleanly!
+                std::vector<uint8_t> mut_pkt(max_w, 0u);
+                size_t mut_w = 0u;
+                REQUIRE(serval_fountain_encoder_emit_repair(
+                            enc.get(), 0u, mut_pkt.data(), mut_pkt.size(), &mut_w) ==
+                        SERVAL_STATUS_OK);
+                CHECK(mut_w == ref_batch_lens[0]);
+                CHECK(std::memcmp(mut_pkt.data(), ref_batch.data(), mut_w) == 0);
+                CHECK(serval_fountain_encoder_emitted_repairs(enc.get()) == 1u);
+            }
+        }
+
+        // Adversarial validation & Phase-0 non-destructive overlap on emit_*_const
+        {
+            constexpr uint32_t K = 16u;
+            constexpr size_t S = 37u;
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            std::vector<uint8_t> src(K * S);
+            fill_pattern(src.data(), src.size(), 0xB3D5u);
+
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+
+            // Unfinalized encoder rejected on all 5 const emit APIs
+            std::vector<uint8_t> buf(4u * max_w, 0xA5u);
+            uint8_t* ptrs[2] = {buf.data(), buf.data() + max_w};
+            const uint32_t ridxs[2] = {0u, 1u};
+            CHECK(serval_fountain_encoder_emit_repair_const(
+                      enc.get(), 0u, buf.data(), max_w, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                      enc.get(), 0u, 0u, nullptr, 0u, 0u, nullptr, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_set_const(
+                      enc.get(), nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                      enc.get(), nullptr, 0u, nullptr, 0u, 0u, nullptr, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            // Carbon #1240 #1: (NULL, nonzero) and wrapping scratch rejected EVEN when count == 0!
+            void* wrap_sc = reinterpret_cast<void*>(std::numeric_limits<uintptr_t>::max() - 4u);
+            CHECK(serval_fountain_encoder_emit_repair_const(
+                      enc.get(), 0u, buf.data(), max_w, nullptr, nullptr, 16u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_const(
+                      enc.get(), 0u, buf.data(), max_w, nullptr, wrap_sc, 16u) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 16u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 0u, nullptr, nullptr, nullptr, nullptr, wrap_sc, 16u) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                      enc.get(), 0u, 0u, nullptr, 0u, 0u, nullptr, nullptr, nullptr, 16u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                      enc.get(), 0u, 0u, nullptr, 0u, 0u, nullptr, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_emit_repair_set_const(
+                      enc.get(), nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 16u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_set_const(
+                      enc.get(), nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                      enc.get(), nullptr, 0u, nullptr, 0u, 0u, nullptr, nullptr, nullptr, 16u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                      enc.get(), nullptr, 0u, nullptr, 0u, 0u, nullptr, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_OK);
+
+            // Undersized external scratch -> WORKSPACE_TOO_SMALL (non-destructive)
+            std::vector<uint8_t> tiny_sc(32u, 0xA5u);
+            std::fill(buf.begin(), buf.end(), 0xA5u);
+            CHECK(serval_fountain_encoder_emit_repair_const(
+                      enc.get(), 0u, buf.data(), max_w, nullptr, tiny_sc.data(), tiny_sc.size()) ==
+                  SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 2u, ptrs, nullptr, nullptr, nullptr, tiny_sc.data(),
+                      tiny_sc.size()) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+            CHECK(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                      enc.get(), 0u, 2u, buf.data(), buf.size(), max_w, nullptr, nullptr,
+                      tiny_sc.data(), tiny_sc.size()) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+            CHECK(serval_fountain_encoder_emit_repair_set_const(
+                      enc.get(), ridxs, 2u, ptrs, nullptr, nullptr, nullptr, tiny_sc.data(),
+                      tiny_sc.size()) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+            CHECK(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                      enc.get(), ridxs, 2u, buf.data(), buf.size(), max_w, nullptr, nullptr,
+                      tiny_sc.data(), tiny_sc.size()) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+            // Verify zero bytes clobbered
+            for (uint8_t b : buf) { CHECK(b == 0xA5u); }
+            for (uint8_t b : tiny_sc) { CHECK(b == 0xA5u); }
+
+            // Phase-0 non-destructive overlap: scratch overlapping out_buf / out_ptrs[1] / lens
+            const size_t big_sc_n = std::max(
+                serval_fountain_encoder_const_emit_batch_scratch_bytes(K, S, 2u, 1u),
+                serval_fountain_encoder_const_emit_set_scratch_bytes(K, S, 2u, 1u));
+            std::vector<uint8_t> shared_region(big_sc_n + 2u * max_w, 0xA5u);
+            uint8_t* ov_out = shared_region.data() + 128u;
+            uint8_t* ov_ptrs[2] = {buf.data(), ov_out};
+            CHECK(serval_fountain_encoder_emit_repair_const(
+                      enc.get(), 0u, ov_out, max_w, nullptr, shared_region.data(), big_sc_n) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 2u, ov_ptrs, nullptr, nullptr, nullptr, shared_region.data(),
+                      big_sc_n) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                      enc.get(), 0u, 2u, ov_out, 2u * max_w, max_w, nullptr, nullptr,
+                      shared_region.data(), big_sc_n) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_set_const(
+                      enc.get(), ridxs, 2u, ov_ptrs, nullptr, nullptr, nullptr,
+                      shared_region.data(), big_sc_n) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                      enc.get(), ridxs, 2u, ov_out, 2u * max_w, max_w, nullptr, nullptr,
+                      shared_region.data(), big_sc_n) == SERVAL_STATUS_INVALID_ARGUMENT);
+            // Non-destructive guarantee: NOT ONE BYTE of shared_region was touched!
+            bool any_clobbered = false;
+            for (uint8_t b : shared_region) {
+                if (b != 0xA5u) {
+                    any_clobbered = true;
+                    break;
+                }
+            }
+            CHECK(!any_clobbered);
+
+            // Duplicate output pointers rejected
+            uint8_t* dup_ptrs[2] = {buf.data(), buf.data()};
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 2u, dup_ptrs, nullptr, nullptr, nullptr, shared_region.data(),
+                      big_sc_n) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_set_const(
+                      enc.get(), ridxs, 2u, dup_ptrs, nullptr, nullptr, nullptr,
+                      shared_region.data(), big_sc_n) == SERVAL_STATUS_INVALID_ARGUMENT);
+
+            // Out-of-horizon repair index -> CAPACITY_EXCEEDED
+            const uint32_t bad_idx = serval_fountain_max_repair_count(K);
+            CHECK(serval_fountain_encoder_emit_repair_const(
+                      enc.get(), bad_idx, buf.data(), max_w, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_CAPACITY_EXCEEDED);
+        }
+
+        // 8-thread concurrent `const` stress on ONE finalized encoder (TSan)
+        for (serval_fountain_cache_policy_t pol :
+             {SERVAL_FOUNTAIN_CACHE_FULL, SERVAL_FOUNTAIN_CACHE_MINIMAL}) {
+            constexpr uint32_t K = 64u;
+            constexpr size_t S = 137u;
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            std::vector<uint8_t> src(K * S);
+            fill_pattern(src.data(), src.size(), 0xB3D600u + static_cast<uint32_t>(pol));
+
+            ScopedFountainEncoder ref_enc;
+            ScopedFountainEncoder shared_enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, ref_enc.out()) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_create_with_policy(
+                        K, S, nullptr, pol, shared_enc.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        ref_enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        shared_enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            const uint32_t set_idxs[8] = {0u, 3u, 190u, 192u, 255u, 256u, 65536u, 70001u};
+            std::vector<uint8_t> golden_batch(8u * max_w, 0u);
+            std::vector<size_t> golden_batch_lens(8u, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        ref_enc.get(), 0u, 8u, golden_batch.data(), golden_batch.size(), max_w,
+                        golden_batch_lens.data()) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> golden_set(8u * max_w, 0u);
+            std::vector<size_t> golden_set_lens(8u, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous(
+                        ref_enc.get(), set_idxs, 8u, golden_set.data(), golden_set.size(), max_w,
+                        golden_set_lens.data()) == SERVAL_STATUS_OK);
+
+            const size_t sc1 = serval_fountain_encoder_const_emit_scratch_bytes(K, S, 1u);
+            const size_t scb =
+                serval_fountain_encoder_const_emit_batch_scratch_bytes(K, S, 8u, 4u);
+            const size_t scs =
+                serval_fountain_encoder_const_emit_set_scratch_bytes(K, S, 8u, 4u);
+            const size_t sc_max = std::max({sc1, scb, scs});
+
+            std::atomic<int> failures{0};
+            std::vector<std::thread> threads;
+            const serval_fountain_encoder_t* cenc_ptr = shared_enc.get();
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                threads.emplace_back([&, t, cenc_ptr]() {
+                    serval_thread_pool_t* tp = ((t & 1u) != 0u) ? pool4.get() : nullptr;
+                    std::vector<uint8_t> sc_buf(sc_max + 8u, 0u);
+                    uint8_t* sc_ptr = sc_buf.data() + (t % 7u);
+                    std::vector<uint8_t> out_b(8u * max_w, 0u);
+                    std::vector<uint8_t> out_s(8u * max_w, 0u);
+                    uint8_t* bptrs[8];
+                    uint8_t* sptrs[8];
+                    size_t lens[8]{};
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        bptrs[j] = out_b.data() + j * max_w;
+                        sptrs[j] = out_s.data() + j * max_w;
+                    }
+                    for (int iter = 0; iter < 6; ++iter) {
+                        const bool use_ext = ((iter + static_cast<int>(t)) & 1) == 0;
+                        void* sc = use_ext ? static_cast<void*>(sc_ptr) : nullptr;
+                        if (serval_fountain_encoder_finalized(cenc_ptr) != 1 ||
+                            serval_fountain_encoder_source_count(cenc_ptr) != K ||
+                            serval_fountain_encoder_packet_bytes(cenc_ptr) != S ||
+                            serval_fountain_encoder_emitted_repairs(cenc_ptr) != 0u) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        // Single const
+                        size_t w1 = 0u;
+                        if (serval_fountain_encoder_emit_repair_const(
+                                cenc_ptr, set_idxs[t], out_b.data(), max_w, &w1, sc,
+                                use_ext ? sc1 : 0u) != SERVAL_STATUS_OK ||
+                            w1 != golden_set_lens[t] ||
+                            std::memcmp(out_b.data(), golden_set.data() + t * max_w, w1) != 0) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        // Batch const (pointer + contiguous)
+                        if (serval_fountain_encoder_emit_repair_batch_const(
+                                cenc_ptr, 0u, 8u, bptrs, nullptr, lens, tp, sc,
+                                use_ext ? scb : 0u) != SERVAL_STATUS_OK) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            if (lens[j] != golden_batch_lens[j] ||
+                                std::memcmp(bptrs[j], golden_batch.data() + j * max_w, lens[j]) !=
+                                    0) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                        std::fill(out_b.begin(), out_b.end(), 0u);
+                        if (serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                                cenc_ptr, 0u, 8u, out_b.data(), out_b.size(), max_w, lens, tp, sc,
+                                use_ext ? scb : 0u) != SERVAL_STATUS_OK) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            if (lens[j] != golden_batch_lens[j] ||
+                                std::memcmp(out_b.data() + j * max_w,
+                                            golden_batch.data() + j * max_w, lens[j]) != 0) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                        // Set const (pointer + contiguous)
+                        if (serval_fountain_encoder_emit_repair_set_const(
+                                cenc_ptr, set_idxs, 8u, sptrs, nullptr, lens, tp, sc,
+                                use_ext ? scs : 0u) != SERVAL_STATUS_OK) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            if (lens[j] != golden_set_lens[j] ||
+                                std::memcmp(sptrs[j], golden_set.data() + j * max_w, lens[j]) !=
+                                    0) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                        std::fill(out_s.begin(), out_s.end(), 0u);
+                        if (serval_fountain_encoder_emit_repair_set_contiguous_const(
+                                cenc_ptr, set_idxs, 8u, out_s.data(), out_s.size(), max_w, lens, tp,
+                                sc, use_ext ? scs : 0u) != SERVAL_STATUS_OK) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            if (lens[j] != golden_set_lens[j] ||
+                                std::memcmp(out_s.data() + j * max_w,
+                                            golden_set.data() + j * max_w, lens[j]) != 0) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+            for (std::thread& th : threads) {
+                th.join();
+            }
+            CHECK(failures.load() == 0);
+            CHECK(serval_fountain_encoder_emitted_repairs(shared_enc.get()) == 0u);
+        }
+    }
+
+    // ========================================================================
+    // 3. Stateless zero-copy serval_fountain_decode_block[_contiguous]()
+    // ========================================================================
+    {
+        // Sizing helper edge cases
+        CHECK(serval_fountain_decode_block_scratch_bytes(0u, 64u, 0u, nullptr, 1u) == 0u);
+        CHECK(serval_fountain_decode_block_scratch_bytes(16u, 0u, 0u, nullptr, 1u) == 0u);
+        CHECK(serval_fountain_decode_block_scratch_bytes(
+                  16u, 64u, 0u, nullptr, SERVAL_MAX_THREADS + 1u) == 0u);
+        {
+            serval_fountain_config_t bad_cfg{};
+            serval_fountain_config_default(&bad_cfg);
+            bad_cfg.num_threads = SERVAL_MAX_THREADS + 1u;
+            CHECK(serval_fountain_decode_block_scratch_bytes(16u, 64u, 16u, &bad_cfg, 1u) == 0u);
+        }
+        {
+            const auto* wrap_cfg = reinterpret_cast<const serval_fountain_config_t*>(
+                std::numeric_limits<uintptr_t>::max() - 1u);
+            CHECK(serval_fountain_decode_block_scratch_bytes(16u, 64u, 16u, wrap_cfg, 1u) == 0u);
+        }
+        const size_t sc_def = serval_fountain_decode_block_scratch_bytes(16u, 64u, 0u, nullptr, 1u);
+        const size_t sc_eq = serval_fountain_decode_block_scratch_bytes(16u, 64u, 16u, nullptr, 1u);
+        const size_t sc_surp =
+            serval_fountain_decode_block_scratch_bytes(16u, 64u, 24u, nullptr, 1u);
+        CHECK(sc_def > 0u && sc_def == sc_eq);
+        CHECK(sc_surp >= sc_eq);
+
+        ScopedThreadPool pool4;
+        REQUIRE(serval_thread_pool_create(4u, pool4.out()) == SERVAL_STATUS_OK);
+
+        // Carbon #1240 #4: packet_count == 0 error precedence & out_stats untouched!
+        {
+            serval_fountain_decode_stats_t poison{};
+            std::memset(&poison, 0xCC, sizeof(poison));
+            const serval_fountain_decode_stats_t expected_poison = poison;
+            serval_fountain_config_t bad_cfg{};
+            serval_fountain_config_default(&bad_cfg);
+            bad_cfg.num_threads = SERVAL_MAX_THREADS + 1u;
+
+            CHECK(serval_fountain_decode_block(
+                      0u, 64u, nullptr, nullptr, nullptr, nullptr, 0u, nullptr, 0u, nullptr,
+                      nullptr, 0u, &poison) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decode_block(
+                      16u, 0u, nullptr, nullptr, nullptr, nullptr, 0u, nullptr, 16u, nullptr,
+                      nullptr, 0u, &poison) == SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_decode_block(
+                      16u, 64u, &bad_cfg, nullptr, nullptr, nullptr, 0u, nullptr, 16u, nullptr,
+                      nullptr, 0u, &poison) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decode_block(
+                      16u, 64u, nullptr, nullptr, nullptr, nullptr, 0u, nullptr, 16u, nullptr,
+                      nullptr, 16u, &poison) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decode_block(
+                      16u, 64u, nullptr, nullptr, nullptr, nullptr, 0u, nullptr, 15u, nullptr,
+                      nullptr, 0u, &poison) == SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_fountain_decode_block(
+                      16u, 64u, nullptr, nullptr, nullptr, nullptr, 0u, nullptr, 16u, nullptr,
+                      nullptr, 0u, &poison) == SERVAL_STATUS_NEED_MORE_PACKETS);
+
+            CHECK(serval_fountain_decode_block_contiguous(
+                      0u, 64u, nullptr, nullptr, nullptr, 0u, 0u, nullptr, 0u, nullptr, 0u, 0u,
+                      nullptr, nullptr, 0u, &poison) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decode_block_contiguous(
+                      16u, 64u, &bad_cfg, nullptr, nullptr, 0u, 0u, nullptr, 0u, nullptr, 0u, 0u,
+                      nullptr, nullptr, 0u, &poison) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decode_block_contiguous(
+                      16u, 64u, nullptr, nullptr, nullptr, 0u, 0u, nullptr, 0u, nullptr, 0u, 0u,
+                      nullptr, nullptr, 16u, &poison) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decode_block_contiguous(
+                      16u, 64u, nullptr, nullptr, nullptr, 0u, 0u, nullptr, 0u, nullptr, 0u, 0u,
+                      nullptr, nullptr, 0u, &poison) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            CHECK(std::memcmp(&poison, &expected_poison, sizeof(poison)) == 0);
+        }
+
+        // Functional parity: K=10 odd S=37 (mixed 40B padded & 37B unpadded sources, Tier 2/3,
+        // surplus packets packet_count = K + 3, surviving-source NULL skip, unaligned scratch +1,
+        // Phase-0 non-destructive overlap, and staged pointer-table scrub).
+        {
+            constexpr uint32_t K = 10u;
+            constexpr size_t S = 37u;
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            std::vector<uint8_t> src(K * S);
+            fill_pattern(src.data(), src.size(), 0xB3D7u);
+
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            // Emit 6 repairs across Tier 1, Tier 2, Tier 3
+            const uint32_t ridxs[6] = {0u, 1u, 250u, 251u, 65536u, 70000u};
+            std::vector<uint8_t> reps(6u * max_w, 0u);
+            size_t rlens[6]{};
+            REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous(
+                        enc.get(), ridxs, 6u, reps.data(), reps.size(), max_w, rlens) ==
+                    SERVAL_STATUS_OK);
+
+            // Build surplus packet_count = 13 (7 surviving sources + 6 repairs, lost {0, 1, 2})
+            constexpr uint32_t P = 13u;
+            uint32_t pids[P]{};
+            std::vector<uint8_t> rx_flat(P * max_w, 0xA5u);
+            const uint8_t* rx_ptrs[P]{};
+            size_t rx_lens[P]{};
+            for (uint32_t i = 0u; i < 7u; ++i) {
+                const uint32_t sid = i + 3u;
+                pids[i] = sid;
+                std::memcpy(rx_flat.data() + i * max_w, src.data() + sid * S, S);
+                rx_ptrs[i] = rx_flat.data() + i * max_w;
+                rx_lens[i] = ((i & 1u) == 0u) ? max_w : S;  // mixed padded & unpadded sources
+            }
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                pids[7u + r] = serval_fountain_repair_packet_id(K, ridxs[r]);
+                std::memcpy(rx_flat.data() + (7u + r) * max_w, reps.data() + r * max_w, rlens[r]);
+                rx_ptrs[7u + r] = rx_flat.data() + (7u + r) * max_w;
+                rx_lens[7u + r] = rlens[r];
+            }
+
+            const size_t sc_req =
+                serval_fountain_decode_block_scratch_bytes(K, S, P, nullptr, 4u);
+            std::vector<uint8_t> sc_buf(sc_req + 64u, 0xCCu);
+            uint8_t* unaligned_sc = sc_buf.data() + 1u;
+
+            // Pointer-form with surviving-source NULL skip (skip sources 4, 6, 8)
+            {
+                std::vector<uint8_t> out(K * S, 0x5Au);
+                uint8_t* out_ptrs[K]{};
+                for (uint32_t i = 0u; i < K; ++i) {
+                    out_ptrs[i] = (i == 4u || i == 6u || i == 8u) ? nullptr : (out.data() + i * S);
+                }
+                serval_fountain_decode_stats_t stats{};
+                std::memset(&stats, 0xCC, sizeof(stats));
+                REQUIRE(serval_fountain_decode_block(
+                            K, S, nullptr, pids, rx_ptrs, rx_lens, P, out_ptrs, K, pool4.get(),
+                            unaligned_sc, sc_req, &stats) == SERVAL_STATUS_OK);
+                CHECK(stats.k == K);
+                CHECK(stats.domain_t == 16u);
+                CHECK(stats.lost_source_count == 3u);
+                CHECK(stats.repair_used_count == 3u);
+                CHECK(stats.reserved == 0u);
+                for (uint32_t i = 0u; i < K; ++i) {
+                    if (out_ptrs[i] != nullptr) {
+                        CHECK(std::memcmp(out.data() + i * S, src.data() + i * S, S) == 0);
+                    }
+                }
+
+                // Lost source entry NULL must reject without touching out_stats!
+                out_ptrs[0] = nullptr;  // source 0 is lost!
+                serval_fountain_decode_stats_t poison{};
+                std::memset(&poison, 0xEE, sizeof(poison));
+                const serval_fountain_decode_stats_t expected_poison = poison;
+                CHECK(serval_fountain_decode_block(
+                          K, S, nullptr, pids, rx_ptrs, rx_lens, P, out_ptrs, K, nullptr,
+                          unaligned_sc, sc_req, &poison) == SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(std::memcmp(&poison, &expected_poison, sizeof(poison)) == 0);
+            }
+
+            // Contiguous-form with external unaligned scratch + auto-alloc NULL + ptr scrub check
+            for (int mode = 0; mode < 2; ++mode) {
+                std::fill(sc_buf.begin(), sc_buf.end(), 0xCCu);
+                std::vector<uint8_t> out(K * S, 0u);
+                serval_fountain_decode_stats_t stats{};
+                std::memset(&stats, 0xCC, sizeof(stats));
+                void* sc = (mode == 0) ? static_cast<void*>(unaligned_sc) : nullptr;
+                const size_t sc_n = (mode == 0) ? sc_req : 0u;
+                serval_thread_pool_t* tp = (mode == 0) ? pool4.get() : nullptr;
+                REQUIRE(serval_fountain_decode_block_contiguous(
+                            K, S, nullptr, pids, rx_flat.data(), rx_flat.size(), max_w,
+                            (mode == 0) ? rx_lens : nullptr, P, out.data(), out.size(), S, tp, sc,
+                            sc_n, (mode == 0) ? &stats : nullptr) == SERVAL_STATUS_OK);
+                CHECK(std::memcmp(out.data(), src.data(), src.size()) == 0);
+                if (mode == 0) {
+                    CHECK(stats.lost_source_count == 3u);
+                    CHECK(stats.reserved == 0u);
+                }
+            }
+
+            // Phase-0 non-destructive scratch overlap tests (both pointer-form & contiguous-form)
+            {
+                std::vector<uint8_t> region(sc_req + 4096u, 0xA5u);
+                uint8_t* sc_ov = region.data();
+                uint8_t* out_ov = region.data() + 128u;
+                serval_fountain_decode_stats_t* stats_ov =
+                    reinterpret_cast<serval_fountain_decode_stats_t*>(region.data() + 64u);
+                uint8_t* out_ptrs[K]{};
+                std::vector<uint8_t> clean_out(K * S, 0x5Au);
+                for (uint32_t i = 0u; i < K; ++i) {
+                    out_ptrs[i] = clean_out.data() + i * S;
+                }
+                // scratch overlaps out_stats
+                CHECK(serval_fountain_decode_block(
+                          K, S, nullptr, pids, rx_ptrs, rx_lens, P, out_ptrs, K, nullptr, sc_ov,
+                          sc_req, stats_ov) == SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(serval_fountain_decode_block_contiguous(
+                          K, S, nullptr, pids, rx_flat.data(), rx_flat.size(), max_w, rx_lens, P,
+                          clean_out.data(), clean_out.size(), S, nullptr, sc_ov, sc_req,
+                          stats_ov) == SERVAL_STATUS_INVALID_ARGUMENT);
+                // scratch overlaps output buffer
+                out_ptrs[2] = out_ov;
+                CHECK(serval_fountain_decode_block(
+                          K, S, nullptr, pids, rx_ptrs, rx_lens, P, out_ptrs, K, nullptr, sc_ov,
+                          sc_req, nullptr) == SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(serval_fountain_decode_block_contiguous(
+                          K, S, nullptr, pids, rx_flat.data(), rx_flat.size(), max_w, rx_lens, P,
+                          out_ov, K * S, S, nullptr, sc_ov, sc_req, nullptr) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                // Undersized scratch -> WORKSPACE_TOO_SMALL
+                out_ptrs[2] = clean_out.data() + 2u * S;
+                CHECK(serval_fountain_decode_block(
+                          K, S, nullptr, pids, rx_ptrs, rx_lens, P, out_ptrs, K, nullptr, sc_ov,
+                          32u, nullptr) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(serval_fountain_decode_block_contiguous(
+                          K, S, nullptr, pids, rx_flat.data(), rx_flat.size(), max_w, rx_lens, P,
+                          clean_out.data(), clean_out.size(), S, nullptr, sc_ov, 32u, nullptr) ==
+                      SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                // Verify ZERO bytes clobbered in region and clean_out!
+                bool clobbered = false;
+                for (uint8_t b : region) {
+                    if (b != 0xA5u) { clobbered = true; break; }
+                }
+                for (uint8_t b : clean_out) {
+                    if (b != 0x5Au) { clobbered = true; break; }
+                }
+                CHECK(!clobbered);
+            }
+        }
+
+        // K=1 stateless decode (source + repair)
+        {
+            constexpr uint32_t K = 1u;
+            constexpr size_t S = 29u;
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            std::vector<uint8_t> src(S);
+            fill_pattern(src.data(), src.size(), 0xB3D8u);
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> rep(max_w, 0u);
+            size_t rw = 0u;
+            REQUIRE(serval_fountain_encoder_emit_repair_const(
+                        enc.get(), 300u, rep.data(), rep.size(), &rw, nullptr, 0u) ==
+                    SERVAL_STATUS_OK);
+            const uint32_t pid = serval_fountain_repair_packet_id(K, 300u);
+            std::vector<uint8_t> out(S, 0u);
+            serval_fountain_decode_stats_t st{};
+            REQUIRE(serval_fountain_decode_block_contiguous(
+                        K, S, nullptr, &pid, rep.data(), rep.size(), max_w, &rw, 1u, out.data(),
+                        out.size(), S, nullptr, nullptr, 0u, &st) == SERVAL_STATUS_OK);
+            CHECK(std::memcmp(out.data(), src.data(), S) == 0);
+            CHECK(st.lost_source_count == 1u && st.reserved == 0u);
+        }
+
+        // 8-thread concurrent stateless decode stress across ZeroLoss/RegimeA/RegimeB/RegimeC (TSan)
+        {
+            constexpr uint32_t K = 64u;
+            constexpr size_t S = 137u;
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            std::vector<uint8_t> src(K * S);
+            fill_pattern(src.data(), src.size(), 0xB3D9u);
+
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            // Emit 24 consecutive repairs (0..23) + 8 sparse Tier-2 repairs (300..307)
+            std::vector<uint8_t> reps_dense(24u * max_w, 0u);
+            std::vector<size_t> lens_dense(24u, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        enc.get(), 0u, 24u, reps_dense.data(), reps_dense.size(), max_w,
+                        lens_dense.data()) == SERVAL_STATUS_OK);
+            uint32_t sparse_idxs[8];
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                sparse_idxs[i] = 300u + i * 71u;
+            }
+            std::vector<uint8_t> reps_sparse(8u * max_w, 0u);
+            std::vector<size_t> lens_sparse(8u, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous(
+                        enc.get(), sparse_idxs, 8u, reps_sparse.data(), reps_sparse.size(), max_w,
+                        lens_sparse.data()) == SERVAL_STATUS_OK);
+
+            const size_t sc_req = serval_fountain_decode_block_scratch_bytes(K, S, K, nullptr, 4u);
+            std::atomic<int> failures{0};
+            std::vector<std::thread> threads;
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                threads.emplace_back([&, t]() {
+                    serval_thread_pool_t* tp = ((t & 1u) != 0u) ? pool4.get() : nullptr;
+                    std::vector<uint8_t> sc_buf(sc_req + 8u, 0u);
+                    uint8_t* sc_ptr = sc_buf.data() + (t % 7u);
+                    const uint32_t e0_table[4] = {0u, 2u, 20u, 8u};
+                    std::vector<uint32_t> pids(K);
+                    std::vector<uint8_t> rx(K * max_w, 0u);
+                    std::vector<const uint8_t*> rx_ptrs(K);
+                    std::vector<size_t> rx_lens(K);
+                    std::vector<uint8_t> out(K * S, 0u);
+                    std::vector<uint8_t*> out_ptrs(K);
+                    for (uint32_t i = 0u; i < K; ++i) {
+                        out_ptrs[i] = out.data() + i * S;
+                    }
+
+                    for (int iter = 0; iter < 8; ++iter) {
+                        const uint32_t kind = static_cast<uint32_t>(iter + static_cast<int>(t)) & 3u;
+                        const uint32_t e0 = e0_table[kind];
+                        const bool use_sparse = (kind == 3u);
+                        uint32_t idx = 0u;
+                        for (uint32_t i = e0; i < K; ++i) {
+                            pids[idx] = i;
+                            std::memcpy(rx.data() + idx * max_w, src.data() + i * S, S);
+                            rx_ptrs[idx] = rx.data() + idx * max_w;
+                            rx_lens[idx] = S;
+                            ++idx;
+                        }
+                        for (uint32_t r = 0u; r < e0; ++r) {
+                            if (use_sparse) {
+                                pids[idx] = serval_fountain_repair_packet_id(K, sparse_idxs[r]);
+                                std::memcpy(rx.data() + idx * max_w,
+                                            reps_sparse.data() + r * max_w, lens_sparse[r]);
+                                rx_lens[idx] = lens_sparse[r];
+                            } else {
+                                pids[idx] = K + r;
+                                std::memcpy(rx.data() + idx * max_w,
+                                            reps_dense.data() + r * max_w, lens_dense[r]);
+                                rx_lens[idx] = lens_dense[r];
+                            }
+                            rx_ptrs[idx] = rx.data() + idx * max_w;
+                            ++idx;
+                        }
+
+                        const bool use_ext = ((iter & 1) == 0);
+                        void* sc = use_ext ? static_cast<void*>(sc_ptr) : nullptr;
+                        const size_t sc_n = use_ext ? sc_req : 0u;
+                        serval_fountain_decode_stats_t stats{};
+                        std::memset(&stats, 0xCC, sizeof(stats));
+                        std::fill(out.begin(), out.end(), 0u);
+                        serval_status_t st = SERVAL_STATUS_OK;
+                        if ((iter & 2) == 0) {
+                            st = serval_fountain_decode_block(
+                                K, S, nullptr, pids.data(), rx_ptrs.data(), rx_lens.data(), K,
+                                out_ptrs.data(), K, tp, sc, sc_n, &stats);
+                        } else {
+                            st = serval_fountain_decode_block_contiguous(
+                                K, S, nullptr, pids.data(), rx.data(), rx.size(), max_w,
+                                rx_lens.data(), K, out.data(), out.size(), S, tp, sc, sc_n, &stats);
+                        }
+                        if (st != SERVAL_STATUS_OK ||
+                            std::memcmp(out.data(), src.data(), src.size()) != 0 ||
+                            stats.lost_source_count != e0 || stats.reserved != 0u ||
+                            (e0 == 0u && stats.regime != SERVAL_FOUNTAIN_REGIME_ZERO_LOSS)) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                });
+            }
+            for (std::thread& th : threads) {
+                th.join();
+            }
+            CHECK(failures.load() == 0);
+        }
+    }
+}
+
+void test_wave_c25_short_and_relative_framing() {
+    constexpr uint64_t kMaxSeq = std::numeric_limits<uint64_t>::max() - 32u;
+
+    auto make_rh = [](uint64_t ws, uint64_t wl, uint32_t rc, bool gf32) {
+        serval_stream_repair_header_t rh{};
+        rh.win_start = ws;
+        rh.win_end_exclusive = ws + wl;
+        rh.repair_seq = 0xDEADBEEFCAFEBABEULL;
+        rh.repair_coord = rc;
+        rh.flags = gf32 ? static_cast<uint16_t>(SERVAL_STREAM_REPAIR_FLAG_GF32) : uint16_t{0u};
+        rh.reserved = 0u;
+        return rh;
+    };
+    auto snap_obj = [](const auto& obj, uint8_t* dst) {
+        std::memcpy(dst, static_cast<const void*>(&obj), sizeof(obj));
+    };
+    auto obj_eq_snap = [](const auto& obj, const uint8_t* snap) {
+        return std::memcmp(static_cast<const void*>(&obj), snap, sizeof(obj)) == 0;
+    };
+
+    // 0. Pin ALL 11 Wave C-2.5 framing macro constants in serval_c.h
+    CHECK(SERVAL_STREAM_FRAME_SHORT_MIN_BYTES == 2u);
+    CHECK(SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES == 6u);
+    CHECK(SERVAL_STREAM_FRAME_SHORT_MAX_BYTES == 14u);
+    CHECK(SERVAL_STREAM_FRAME_SHORT_MAX_WINDOW == 256u);
+    CHECK(SERVAL_STREAM_FRAME_RELATIVE_MIN_BYTES == 2u);
+    CHECK(SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES == 2u);
+    CHECK(SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES == 5u);
+    CHECK(SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES == 6u);
+    CHECK(SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES == 7u);
+    CHECK(SERVAL_STREAM_FRAME_RELATIVE_MAX_BYTES == 7u);
+    CHECK(SERVAL_STREAM_FRAME_RELATIVE_MAX_SPAN == UINT64_C(32768));
+
+    // 1. M2-Var StreamCompactFrame untouched regression guard (0xC4..0xFF rejected)
+    {
+        CHECK(SERVAL_STREAM_FRAME_COMPACT_MIN_BYTES == 5u);
+        CHECK(SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES == 14u);
+        CHECK(serval_stream_compact_frame_source_size(42u) == 5u);
+        for (uint32_t t = 0xC4u; t <= 0xFFu; ++t) {
+            uint8_t raw[16]{};
+            raw[0] = static_cast<uint8_t>(t);
+            CHECK(serval_stream_compact_frame_size_from_prefix(raw, 1u) == 0u);
+            serval_stream_compact_frame_t frame{};
+            std::memset(&frame, 0xCC, sizeof(frame));
+            uint8_t snap[sizeof(frame)]{};
+            snap_obj(frame, snap);
+            size_t c = 777u;
+            CHECK(serval_stream_compact_frame_deserialize(raw, sizeof(raw), &frame, &c) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(obj_eq_snap(frame, snap) && c == 777u);
+        }
+    }
+
+    // 1b. Indeterminate/uninitialized repair_seq MUST NOT be read by any of the 4 new repair C APIs
+    {
+        serval_stream_repair_header_t uninit_short;
+        uninit_short.win_start = 100u;
+        uninit_short.win_end_exclusive = 164u;
+        uninit_short.repair_coord = 0x8003u;
+        uninit_short.flags = 0u;
+        uninit_short.reserved = 0u;
+        // repair_seq intentionally left uninitialized!
+        CHECK(serval_stream_short_frame_repair_size(&uninit_short) == 6u);
+        CHECK(serval_stream_relative_frame_repair_size(&uninit_short) == 5u);
+        uint8_t tmp[16]{};
+        size_t n = 0u;
+        CHECK(serval_stream_short_frame_serialize_repair(&uninit_short, tmp, sizeof(tmp), &n) ==
+              SERVAL_STATUS_OK);
+        CHECK(n == 6u && tmp[0] == 0xC7u);
+        CHECK(serval_stream_relative_frame_serialize_repair(&uninit_short, tmp, sizeof(tmp), &n) ==
+              SERVAL_STATUS_OK);
+        CHECK(n == 5u && (tmp[0] & 0xC0u) == 0xC0u);
+
+        serval_stream_repair_header_t uninit_gf32;
+        uninit_gf32.win_start = 500u;
+        uninit_gf32.win_end_exclusive = 564u;
+        uninit_gf32.repair_coord = 0x812345u;
+        uninit_gf32.flags = static_cast<uint16_t>(SERVAL_STREAM_REPAIR_FLAG_GF32);
+        uninit_gf32.reserved = 0u;
+        // repair_seq intentionally left uninitialized!
+        CHECK(serval_stream_short_frame_repair_size(&uninit_gf32) == 9u);
+        CHECK(serval_stream_relative_frame_repair_size(&uninit_gf32) == 7u);
+        CHECK(serval_stream_short_frame_serialize_repair(&uninit_gf32, tmp, sizeof(tmp), &n) ==
+              SERVAL_STATUS_OK);
+        CHECK(n == 9u);
+        CHECK(serval_stream_relative_frame_serialize_repair(&uninit_gf32, tmp, sizeof(tmp), &n) ==
+              SERVAL_STATUS_OK);
+        CHECK(n == 7u);
+    }
+
+    const auto* wrap_in =
+        reinterpret_cast<const uint8_t*>(std::numeric_limits<uintptr_t>::max() - 1u);
+    auto* wrap_out = reinterpret_cast<uint8_t*>(std::numeric_limits<uintptr_t>::max() - 1u);
+    const auto* wrap_rh = reinterpret_cast<const serval_stream_repair_header_t*>(
+        std::numeric_limits<uintptr_t>::max() - 1u);
+    auto* wrap_frame = reinterpret_cast<serval_stream_compact_frame_t*>(
+        std::numeric_limits<uintptr_t>::max() - 1u);
+    auto* wrap_sz = reinterpret_cast<size_t*>(std::numeric_limits<uintptr_t>::max() - 1u);
+
+    // 2. F1 StreamShortFrame C ABI (all 6 symbols)
+    {
+        CHECK(serval_stream_short_frame_size_from_prefix(nullptr, 4u) == 0u);
+        uint8_t dummy = 0xC4u;
+        CHECK(serval_stream_short_frame_size_from_prefix(&dummy, 0u) == 0u);
+        CHECK(serval_stream_short_frame_repair_size(nullptr) == 0u);
+        CHECK(serval_stream_short_frame_size_from_prefix(wrap_in, 4u) == 0u);
+        CHECK(serval_stream_short_frame_repair_size(wrap_rh) == 0u);
+
+        // Exhaustive 256-tag prefix sweep through C ABI (incl. 0xC0 10B / 11B GF16 / 11B GF32)
+        for (uint32_t t = 0u; t <= 0xFFu; ++t) {
+            const uint8_t b = static_cast<uint8_t>(t);
+            const size_t sz1 = serval_stream_short_frame_size_from_prefix(&b, 1u);
+            if (t < 0xC0u) {
+                const uint32_t hi = t >> 6u;
+                const size_t meta_b = ((t & 0x20u) != 0u) ? 4u : 3u;
+                const size_t ws_b = (hi == 0u) ? 4u : ((hi == 1u) ? 6u : 8u);
+                CHECK(sz1 == 1u + meta_b + ws_b);
+            } else if (t == 0xC0u) {
+                CHECK(sz1 == 0u);
+                uint8_t c0[14]{};
+                c0[0] = 0xC0u;
+                for (size_t pl = 1u; pl <= 10u; ++pl) {
+                    CHECK(serval_stream_short_frame_size_from_prefix(c0, pl) == 0u);
+                }
+                c0[10] = 0x00u;
+                CHECK(serval_stream_short_frame_size_from_prefix(c0, 11u) == 13u);
+                c0[10] = 0x80u;
+                CHECK(serval_stream_short_frame_size_from_prefix(c0, 11u) == 14u);
+            } else if (t == 0xC1u) {
+                CHECK(sz1 == 5u);
+            } else if (t == 0xC2u) {
+                CHECK(sz1 == 7u);
+            } else if (t == 0xC3u) {
+                CHECK(sz1 == 9u);
+            } else if (t == 0xC4u) {
+                CHECK(sz1 == 2u);
+            } else if (t == 0xC5u) {
+                CHECK(sz1 == 3u);
+            } else if (t == 0xC6u) {
+                CHECK(sz1 == 4u);
+            } else if (t == 0xC7u) {
+                CHECK(sz1 == 6u);
+            } else if (t == 0xC8u) {
+                CHECK(sz1 == 7u);
+            } else if (t == 0xC9u) {
+                CHECK(sz1 == 8u);
+            } else {
+                CHECK(sz1 == 0u);
+                uint8_t raw[16]{};
+                raw[0] = b;
+                serval_stream_compact_frame_t poison{};
+                std::memset(&poison, 0xCC, sizeof(poison));
+                uint8_t psnap[sizeof(poison)]{};
+                snap_obj(poison, psnap);
+                size_t c = 444u;
+                CHECK(serval_stream_short_frame_deserialize(raw, 1u, &poison, &c) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(serval_stream_short_frame_deserialize(raw, sizeof(raw), &poison, &c) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(obj_eq_snap(poison, psnap) && c == 444u);
+            }
+        }
+
+        // Source boundaries across 0xC4/C5/C6/C1/C2/C3 + poisoned NULL-count + truncations
+        struct SrcCase {
+            uint64_t seq;
+            size_t sz;
+            uint8_t tag;
+        };
+        const SrcCase scs[] = {
+            {0u, 2u, 0xC4u},
+            {255u, 2u, 0xC4u},
+            {256u, 3u, 0xC5u},
+            {65535u, 3u, 0xC5u},
+            {65536u, 4u, 0xC6u},
+            {16777215u, 4u, 0xC6u},
+            {16777216u, 5u, 0xC1u},
+            {0xFFFFFFFFULL, 5u, 0xC1u},
+            {0x100000000ULL, 7u, 0xC2u},
+            {0xFFFFFFFFFFFFULL, 7u, 0xC2u},
+            {0x1000000000000ULL, 9u, 0xC3u},
+            {kMaxSeq, 9u, 0xC3u},
+        };
+        for (const SrcCase& sc : scs) {
+            CHECK(serval_stream_short_frame_source_size(sc.seq) == sc.sz);
+            uint8_t buf[16]{};
+            size_t w = 0u;
+            REQUIRE(serval_stream_short_frame_serialize_source(sc.seq, buf, sizeof(buf), &w) ==
+                    SERVAL_STATUS_OK);
+            CHECK(w == sc.sz && buf[0] == sc.tag);
+            CHECK(serval_stream_short_frame_size_from_prefix(buf, 1u) == sc.sz);
+
+            // Freshly 0xA5-poisoned NULL-count serialize & deserialize
+            uint8_t buf_null[16]{};
+            std::memset(buf_null, 0xA5, sizeof(buf_null));
+            CHECK(serval_stream_short_frame_serialize_source(sc.seq, buf_null, sizeof(buf_null),
+                                                             nullptr) == SERVAL_STATUS_OK);
+            CHECK(std::memcmp(buf_null, buf, w) == 0 && buf_null[w] == 0xA5u);
+
+            serval_stream_compact_frame_t frame{};
+            std::memset(&frame, 0xA5, sizeof(frame));
+            size_t c = 0u;
+            REQUIRE(serval_stream_short_frame_deserialize(buf, w, &frame, &c) == SERVAL_STATUS_OK);
+            CHECK(c == sc.sz && frame.kind == SERVAL_STREAM_FRAME_SOURCE &&
+                  frame.reserved == 0u && frame.source_seq == sc.seq &&
+                  frame.repair.win_start == 0u);
+
+            serval_stream_compact_frame_t frame_null{};
+            std::memset(&frame_null, 0xA5, sizeof(frame_null));
+            CHECK(serval_stream_short_frame_deserialize(buf, w, &frame_null, nullptr) ==
+                  SERVAL_STATUS_OK);
+            CHECK(frame_null.kind == SERVAL_STREAM_FRAME_SOURCE && frame_null.reserved == 0u &&
+                  frame_null.source_seq == sc.seq && frame_null.repair.win_start == 0u);
+
+            // Truncation check (0..w-1) with padding-safe byte snapshot
+            for (size_t tr = 0u; tr < w; ++tr) {
+                serval_stream_compact_frame_t poison{};
+                std::memset(&poison, 0xCC, sizeof(poison));
+                uint8_t psnap[sizeof(poison)]{};
+                snap_obj(poison, psnap);
+                size_t cp = 888u;
+                CHECK(serval_stream_short_frame_deserialize(buf, tr, &poison, &cp) ==
+                      SERVAL_STATUS_INVALID_SIZE);
+                CHECK(obj_eq_snap(poison, psnap) && cp == 888u);
+            }
+        }
+
+        // Short anchored GF16 repairs (0xC7/C8/C9), ALL M2-Var/0xC0 fallback widths (6..14 B),
+        // NULL-count, truncations [0..w-1], & canonicality
+        const serval_stream_repair_header_t rep_cases[] = {
+            make_rh(0u, 1u, 0x8000u, false),                     // 6 B (0xC7)
+            make_rh(65535u, 256u, 0xFFFFu, false),               // 6 B (0xC7)
+            make_rh(65536u, 64u, 0x8003u, false),                // 7 B (0xC8)
+            make_rh(16777216u, 256u, 0x8007u, false),            // 8 B (0xC9)
+            make_rh(0xFFFFFFFFULL, 128u, 0x8005u, false),        // 8 B (0xC9)
+            make_rh(100u, 257u, 0x8003u, false),                 // 8 B M2-Var GF16 (< 2^32)
+            make_rh(100u, 64u, 0x800003u, true),                 // 9 B M2-Var GF32 (< 2^32)
+            make_rh(0x100000000ULL, 64u, 0x8003u, false),        // 10 B M2-Var GF16 (< 2^48)
+            make_rh(0x100000000ULL, 64u, 0x800003u, true),       // 11 B M2-Var GF32 (< 2^48)
+            make_rh(0x1000000000000ULL, 64u, 0x8003u, false),    // 12 B M2-Var GF16 (>= 2^48)
+            make_rh(0x1000000000000ULL, 64u, 0x800003u, true),   // 13 B M2-Var GF32 (>= 2^48)
+            make_rh(50u, 0u, 0x8003u, false),                    // 13 B 0xC0 escape GF16
+            make_rh(50u, 0u, 0x800003u, true),                   // 14 B 0xC0 escape GF32
+        };
+        const size_t rep_exp[] = {6u, 6u, 7u, 8u, 8u, 8u, 9u, 10u, 11u, 12u, 13u, 13u, 14u};
+        for (size_t i = 0u; i < 13u; ++i) {
+            const serval_stream_repair_header_t& rh = rep_cases[i];
+            CHECK(serval_stream_short_frame_repair_size(&rh) == rep_exp[i]);
+            uint8_t buf[16]{};
+            size_t w = 0u;
+            REQUIRE(serval_stream_short_frame_serialize_repair(&rh, buf, sizeof(buf), &w) ==
+                    SERVAL_STATUS_OK);
+            CHECK(w == rep_exp[i]);
+
+            // Freshly 0xA5-poisoned NULL-count serialize & deserialize
+            uint8_t buf_null[16]{};
+            std::memset(buf_null, 0xA5, sizeof(buf_null));
+            CHECK(serval_stream_short_frame_serialize_repair(&rh, buf_null, sizeof(buf_null),
+                                                             nullptr) == SERVAL_STATUS_OK);
+            CHECK(std::memcmp(buf_null, buf, w) == 0 && buf_null[w] == 0xA5u);
+
+            if (i < 5u) {
+                uint8_t m2[16]{};
+                size_t m2w = 0u;
+                REQUIRE(serval_stream_repair_header_serialize_compact(&rh, m2, sizeof(m2), &m2w) ==
+                        SERVAL_STATUS_OK);
+                serval_stream_compact_frame_t rej{};
+                std::memset(&rej, 0xDD, sizeof(rej));
+                uint8_t rsnap[sizeof(rej)]{};
+                snap_obj(rej, rsnap);
+                size_t rc_bad = 666u;
+                CHECK(serval_stream_short_frame_deserialize(m2, m2w, &rej, &rc_bad) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(obj_eq_snap(rej, rsnap) && rc_bad == 666u);
+
+                uint8_t bad_meta[16]{};
+                std::memcpy(bad_meta, buf, w);
+                bad_meta[w - 1u] |= 0x80u;
+                CHECK(serval_stream_short_frame_deserialize(bad_meta, w, &rej, &rc_bad) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(obj_eq_snap(rej, rsnap) && rc_bad == 666u);
+            }
+            serval_stream_compact_frame_t frame{};
+            std::memset(&frame, 0xA5, sizeof(frame));
+            size_t c = 0u;
+            REQUIRE(serval_stream_short_frame_deserialize(buf, w, &frame, &c) == SERVAL_STATUS_OK);
+            CHECK(c == rep_exp[i] && frame.kind == SERVAL_STREAM_FRAME_REPAIR &&
+                  frame.reserved == 0u && frame.source_seq == 0u &&
+                  frame.repair.win_start == rh.win_start &&
+                  frame.repair.win_end_exclusive == rh.win_end_exclusive &&
+                  frame.repair.repair_coord == rh.repair_coord &&
+                  frame.repair.flags == rh.flags && frame.repair.reserved == 0u &&
+                  frame.repair.repair_seq == 0u);
+
+            serval_stream_compact_frame_t frame_null{};
+            std::memset(&frame_null, 0xA5, sizeof(frame_null));
+            CHECK(serval_stream_short_frame_deserialize(buf, w, &frame_null, nullptr) ==
+                  SERVAL_STATUS_OK);
+            CHECK(frame_null.kind == SERVAL_STREAM_FRAME_REPAIR &&
+                  frame_null.repair.win_start == rh.win_start &&
+                  frame_null.repair.win_end_exclusive == rh.win_end_exclusive &&
+                  frame_null.repair.repair_coord == rh.repair_coord &&
+                  frame_null.repair.flags == rh.flags && frame_null.repair.repair_seq == 0u);
+
+            // Truncations [0..w-1] for EVERY short & fallback repair width (incl. 0xC0 10B & 11B)
+            for (size_t tr = 0u; tr < w; ++tr) {
+                serval_stream_compact_frame_t poison{};
+                std::memset(&poison, 0xCC, sizeof(poison));
+                uint8_t psnap[sizeof(poison)]{};
+                snap_obj(poison, psnap);
+                size_t cp = 898u;
+                CHECK(serval_stream_short_frame_deserialize(buf, tr, &poison, &cp) ==
+                      SERVAL_STATUS_INVALID_SIZE);
+                CHECK(obj_eq_snap(poison, psnap) && cp == 898u);
+            }
+        }
+
+        // Error immutability, invalid headers, second-stage out_cap < need, size-before-validity,
+        // wrapped pointers across all 3 status-returning F1 wrappers, and full 3-way overlaps
+        {
+            uint8_t buf[16]{};
+            std::memset(buf, 0xA5, sizeof(buf));
+            uint8_t bsnap[sizeof(buf)]{};
+            std::memcpy(bsnap, buf, sizeof(buf));
+            size_t w = 555u;
+
+            CHECK(serval_stream_short_frame_source_size(kMaxSeq + 1u) == 0u);
+            CHECK(serval_stream_short_frame_serialize_source(kMaxSeq + 1u, buf, sizeof(buf), &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_short_frame_serialize_source(1u, nullptr, 16u, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            // Size-before-validity precedence: out_cap < min beats invalid seq / invalid hdr
+            CHECK(serval_stream_short_frame_serialize_source(kMaxSeq + 1u, buf, 1u, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_short_frame_serialize_source(256u, buf, 2u, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+
+            // Invalid repair headers
+            serval_stream_repair_header_t bad_flags = make_rh(10u, 16u, 0x8003u, false);
+            bad_flags.flags = 0x0002u;
+            serval_stream_repair_header_t bad_res = make_rh(10u, 16u, 0x8003u, false);
+            bad_res.reserved = 1u;
+            serval_stream_repair_header_t bad_inv = make_rh(10u, 16u, 0x8003u, false);
+            bad_inv.win_end_exclusive = 5u;
+            for (const auto& bh : {bad_flags, bad_res, bad_inv}) {
+                CHECK(serval_stream_short_frame_repair_size(&bh) == 0u);
+                CHECK(serval_stream_short_frame_serialize_repair(&bh, buf, 5u, &w) ==
+                      SERVAL_STATUS_INVALID_SIZE);
+                CHECK(serval_stream_short_frame_serialize_repair(&bh, buf, sizeof(buf), &w) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+            }
+            CHECK(serval_stream_short_frame_serialize_repair(nullptr, buf, sizeof(buf), &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_short_frame_serialize_repair(&rep_cases[0], nullptr, 16u, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+
+            // Second-stage out_cap = need - 1 across EVERY repair tier needing 7..14 B
+            for (size_t i = 2u; i < 13u; ++i) {
+                CHECK(serval_stream_short_frame_serialize_repair(
+                          &rep_cases[i], buf, rep_exp[i] - 1u, &w) == SERVAL_STATUS_INVALID_SIZE);
+            }
+            CHECK(std::memcmp(buf, bsnap, sizeof(buf)) == 0 && w == 555u);
+
+            // Wrapped pointers on every status-returning F1 wrapper
+            serval_stream_compact_frame_t cf{};
+            std::memset(&cf, 0xA5, sizeof(cf));
+            uint8_t csnap[sizeof(cf)]{};
+            snap_obj(cf, csnap);
+            const uint8_t valid_src[2] = {0xC4u, 0x07u};
+            CHECK(serval_stream_short_frame_serialize_source(1u, wrap_out, 16u, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_short_frame_serialize_source(1u, buf, sizeof(buf), wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_short_frame_serialize_repair(wrap_rh, buf, sizeof(buf), &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_short_frame_serialize_repair(&rep_cases[0], wrap_out, 16u, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_short_frame_serialize_repair(&rep_cases[0], buf, sizeof(buf),
+                                                             wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_short_frame_deserialize(wrap_in, 8u, &cf, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_short_frame_deserialize(valid_src, 2u, wrap_frame, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_short_frame_deserialize(valid_src, 2u, &cf, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_short_frame_deserialize(nullptr, 2u, &cf, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_short_frame_deserialize(valid_src, 2u, nullptr, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(buf, bsnap, sizeof(buf)) == 0 && obj_eq_snap(cf, csnap) && w == 555u);
+
+            // Full 3-way overlap checks with whole-union &ov byte-immutability snapshots
+            union OverlapU {
+                serval_stream_repair_header_t hdr;
+                serval_stream_compact_frame_t frame;
+                size_t sz;
+            };
+            OverlapU ov{};
+            auto* ov_raw = static_cast<uint8_t*>(static_cast<void*>(&ov));
+            uint8_t ov_snap[sizeof(ov)]{};
+
+            // out_buf overlaps out_written (active member: ov.sz == 0 -> byte 0 == 0x00, 8 B tag)
+            std::memset(&ov, 0x00, sizeof(ov));
+            ov.sz = 0u;
+            std::memcpy(ov_snap, &ov, sizeof(ov));
+            CHECK(serval_stream_short_frame_serialize_source(1u, ov_raw, 16u, &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_short_frame_serialize_repair(&rep_cases[0], ov_raw, 16u, &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_short_frame_deserialize(ov_raw, 8u, &cf, &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(&ov, ov_snap, sizeof(ov)) == 0 && obj_eq_snap(cf, csnap));
+
+            // hdr overlaps out_buf and hdr overlaps out_written (active member: ov.hdr)
+            std::memset(&ov, 0x77, sizeof(ov));
+            ov.hdr = make_rh(10u, 16u, 0x8003u, false);
+            std::memcpy(ov_snap, &ov, sizeof(ov));
+            CHECK(serval_stream_short_frame_serialize_repair(&ov.hdr, ov_raw, 16u, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_short_frame_serialize_repair(&ov.hdr, buf, sizeof(buf), &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(&ov, ov_snap, sizeof(ov)) == 0 &&
+                  std::memcmp(buf, bsnap, sizeof(buf)) == 0 && w == 555u);
+
+            // in overlaps out_frame and out_frame overlaps out_consumed (active member: ov.frame)
+            std::memset(&ov, 0x00, sizeof(ov));
+            ov.frame = serval_stream_compact_frame_t{};
+            std::memcpy(ov_snap, &ov, sizeof(ov));
+            CHECK(serval_stream_short_frame_deserialize(ov_raw, 8u, &ov.frame, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_short_frame_deserialize(valid_src, 2u, &ov.frame, &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(&ov, ov_snap, sizeof(ov)) == 0 && obj_eq_snap(cf, csnap) &&
+                  w == 555u);
+        }
+    }
+
+    // 3. F2 StreamRelativeFrame C ABI (all 6 symbols)
+    {
+        CHECK(serval_stream_relative_frame_size_from_prefix(nullptr, 4u) == 0u);
+        uint8_t dummy = 0x00u;
+        CHECK(serval_stream_relative_frame_size_from_prefix(&dummy, 0u) == 0u);
+        CHECK(serval_stream_relative_frame_repair_size(nullptr) == 0u);
+        CHECK(serval_stream_relative_frame_size_from_prefix(wrap_in, 4u) == 0u);
+        CHECK(serval_stream_relative_frame_repair_size(wrap_rh) == 0u);
+        CHECK(serval_stream_relative_frame_source_size(kMaxSeq) == 2u);
+        CHECK(serval_stream_relative_frame_source_size(kMaxSeq + 1u) == 0u);
+
+        // Exhaustive 256-tag 1-byte prefix sizing + reserved rejection (1001xxxx / 1011xxxx)
+        for (uint32_t t = 0u; t <= 0xFFu; ++t) {
+            const uint8_t b = static_cast<uint8_t>(t);
+            const size_t sz = serval_stream_relative_frame_size_from_prefix(&b, 1u);
+            if (t < 0x80u) {
+                CHECK(sz == 2u);
+            } else if (t < 0x90u) {
+                CHECK(sz == 6u);
+            } else if (t < 0xA0u) {
+                CHECK(sz == 0u);
+            } else if (t < 0xB0u) {
+                CHECK(sz == 7u);
+            } else if (t < 0xC0u) {
+                CHECK(sz == 0u);
+            } else {
+                CHECK(sz == 5u);
+            }
+            if (sz == 0u) {
+                uint8_t bad[8]{};
+                bad[0] = b;
+                serval_stream_compact_frame_t poison{};
+                std::memset(&poison, 0xCC, sizeof(poison));
+                uint8_t psnap[sizeof(poison)]{};
+                snap_obj(poison, psnap);
+                size_t cp = 777u;
+                CHECK(serval_stream_relative_frame_deserialize(bad, 1u, 0u, 100u, &poison, &cp) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(serval_stream_relative_frame_deserialize(bad, 8u, 0u, 100u, &poison, &cp) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(obj_eq_snap(poison, psnap) && cp == 777u);
+            }
+        }
+
+        // Source wraparound + poisoned NULL-count + truncations + max span 32767 ok / 32768 rejected
+        {
+            uint8_t buf[8]{};
+            size_t w = 0u;
+            REQUIRE(serval_stream_relative_frame_serialize_source(32775u, buf, sizeof(buf), &w) ==
+                    SERVAL_STATUS_OK);
+            CHECK(w == 2u && buf[0] == 0x00u && buf[1] == 0x07u);
+
+            uint8_t buf_null[8]{};
+            std::memset(buf_null, 0xA5, sizeof(buf_null));
+            CHECK(serval_stream_relative_frame_serialize_source(32775u, buf_null, sizeof(buf_null),
+                                                                nullptr) == SERVAL_STATUS_OK);
+            CHECK(std::memcmp(buf_null, buf, 2u) == 0 && buf_null[2] == 0xA5u);
+
+            serval_stream_compact_frame_t frame{};
+            std::memset(&frame, 0xA5, sizeof(frame));
+            size_t c = 0u;
+            REQUIRE(serval_stream_relative_frame_deserialize(
+                        buf, w, 20000u, 20000u + 32767u, &frame, &c) == SERVAL_STATUS_OK);
+            CHECK(c == 2u && frame.kind == SERVAL_STREAM_FRAME_SOURCE &&
+                  frame.reserved == 0u && frame.source_seq == 32775u);
+
+            serval_stream_compact_frame_t frame_null{};
+            std::memset(&frame_null, 0xA5, sizeof(frame_null));
+            CHECK(serval_stream_relative_frame_deserialize(
+                      buf, w, 20000u, 20000u + 32767u, &frame_null, nullptr) == SERVAL_STATUS_OK);
+            CHECK(frame_null.kind == SERVAL_STREAM_FRAME_SOURCE && frame_null.reserved == 0u &&
+                  frame_null.source_seq == 32775u);
+
+            // Source truncations (0, 1) + span/interval failures with byte-immutability snapshots
+            serval_stream_compact_frame_t poison{};
+            std::memset(&poison, 0xDD, sizeof(poison));
+            uint8_t psnap[sizeof(poison)]{};
+            snap_obj(poison, psnap);
+            size_t cp = 616u;
+            for (size_t tr = 0u; tr < 2u; ++tr) {
+                CHECK(serval_stream_relative_frame_deserialize(
+                          buf, tr, 20000u, 20000u + 32767u, &poison, &cp) ==
+                      SERVAL_STATUS_INVALID_SIZE);
+                CHECK(obj_eq_snap(poison, psnap) && cp == 616u);
+            }
+            CHECK(serval_stream_relative_frame_deserialize(
+                      buf, w, 20000u, 20000u + 32768u, &poison, &cp) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_relative_frame_deserialize(buf, w, 32776u, 32780u, &poison, &cp) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(obj_eq_snap(poison, psnap) && cp == 616u);
+        }
+
+        // Repair 5 B tiny GF16, 6 B full GF16, 7 B full GF32 + NULL-count + truncations + canonicality
+        {
+            const serval_stream_repair_header_t rh_tiny = make_rh(0u, 1u, 0x8000u, false);
+            const serval_stream_repair_header_t rh_full16 = make_rh(32765u, 257u, 0xFFFFu, false);
+            const serval_stream_repair_header_t rh_gf32 = make_rh(32765u, 64u, 0xFFFFFFu, true);
+            const serval_stream_repair_header_t rhs[3] = {rh_tiny, rh_full16, rh_gf32};
+            const size_t exp_sz[3] = {5u, 6u, 7u};
+            const uint64_t mins[3] = {0u, 32000u, 32000u};
+            const uint64_t maxs[3] = {100u, 33000u, 33000u};
+
+            for (size_t i = 0u; i < 3u; ++i) {
+                CHECK(serval_stream_relative_frame_repair_size(&rhs[i]) == exp_sz[i]);
+                uint8_t buf[8]{};
+                size_t w = 0u;
+                REQUIRE(serval_stream_relative_frame_serialize_repair(
+                            &rhs[i], buf, sizeof(buf), &w) == SERVAL_STATUS_OK);
+                CHECK(w == exp_sz[i]);
+                if (i == 0u) {
+                    CHECK(buf[0] == 0xC0u && buf[1] == 0u && buf[2] == 0u && buf[3] == 0u &&
+                          buf[4] == 0u);
+                }
+
+                // Freshly 0xA5-poisoned NULL-count serialize & deserialize
+                uint8_t buf_null[8]{};
+                std::memset(buf_null, 0xA5, sizeof(buf_null));
+                CHECK(serval_stream_relative_frame_serialize_repair(
+                          &rhs[i], buf_null, sizeof(buf_null), nullptr) == SERVAL_STATUS_OK);
+                CHECK(std::memcmp(buf_null, buf, w) == 0 && buf_null[w] == 0xA5u);
+
+                serval_stream_compact_frame_t frame{};
+                std::memset(&frame, 0xA5, sizeof(frame));
+                size_t c = 0u;
+                REQUIRE(serval_stream_relative_frame_deserialize(
+                            buf, w, mins[i], maxs[i], &frame, &c) == SERVAL_STATUS_OK);
+                CHECK(c == exp_sz[i] && frame.kind == SERVAL_STREAM_FRAME_REPAIR &&
+                      frame.reserved == 0u && frame.source_seq == 0u &&
+                      frame.repair.win_start == rhs[i].win_start &&
+                      frame.repair.win_end_exclusive == rhs[i].win_end_exclusive &&
+                      frame.repair.repair_coord == rhs[i].repair_coord &&
+                      frame.repair.flags == rhs[i].flags && frame.repair.repair_seq == 0u);
+
+                serval_stream_compact_frame_t frame_null{};
+                std::memset(&frame_null, 0xA5, sizeof(frame_null));
+                CHECK(serval_stream_relative_frame_deserialize(
+                          buf, w, mins[i], maxs[i], &frame_null, nullptr) == SERVAL_STATUS_OK);
+                CHECK(frame_null.kind == SERVAL_STREAM_FRAME_REPAIR &&
+                      frame_null.repair.win_start == rhs[i].win_start &&
+                      frame_null.repair.win_end_exclusive == rhs[i].win_end_exclusive &&
+                      frame_null.repair.repair_coord == rhs[i].repair_coord &&
+                      frame_null.repair.flags == rhs[i].flags && frame_null.repair.repair_seq == 0u);
+
+                // Truncations [0..w-1] across 5 B / 6 B / 7 B with byte-immutability snapshots
+                for (size_t tr = 0u; tr < w; ++tr) {
+                    serval_stream_compact_frame_t poison{};
+                    std::memset(&poison, 0xCC, sizeof(poison));
+                    uint8_t psnap[sizeof(poison)]{};
+                    snap_obj(poison, psnap);
+                    size_t cp = 717u;
+                    CHECK(serval_stream_relative_frame_deserialize(
+                              buf, tr, mins[i], maxs[i], &poison, &cp) ==
+                          SERVAL_STATUS_INVALID_SIZE);
+                    CHECK(obj_eq_snap(poison, psnap) && cp == 717u);
+                }
+            }
+
+            // Repair-specific out-of-interval rejection across ALL 3 widths (5/6/7 B, ws_low = 1 vs [32767, 32768])
+            {
+                const serval_stream_repair_header_t ooi_rhs[3] = {
+                    make_rh(1u, 16u, 0x8003u, false),      // 5 B tiny GF16
+                    make_rh(1u, 300u, 0x8003u, false),     // 6 B full GF16
+                    make_rh(1u, 16u, 0x800003u, true),     // 7 B full GF32
+                };
+                const size_t ooi_exp[3] = {5u, 6u, 7u};
+                for (size_t i = 0u; i < 3u; ++i) {
+                    uint8_t ooi_buf[8]{};
+                    size_t ooi_w = 0u;
+                    REQUIRE(serval_stream_relative_frame_serialize_repair(
+                                &ooi_rhs[i], ooi_buf, sizeof(ooi_buf), &ooi_w) == SERVAL_STATUS_OK);
+                    CHECK(ooi_w == ooi_exp[i]);
+                    serval_stream_compact_frame_t poison{};
+                    std::memset(&poison, 0x5C, sizeof(poison));
+                    uint8_t psnap[sizeof(poison)]{};
+                    snap_obj(poison, psnap);
+                    size_t cp = 818u;
+                    CHECK(serval_stream_relative_frame_deserialize(
+                              ooi_buf, ooi_w, 32767u, 32768u, &poison, &cp) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(obj_eq_snap(poison, psnap) && cp == 818u);
+                    // Positive sanity: [32767, 32769] accepts and reconstructs win_start == 32769
+                    CHECK(serval_stream_relative_frame_deserialize(
+                              ooi_buf, ooi_w, 32767u, 32769u, &poison, &cp) == SERVAL_STATUS_OK);
+                    CHECK(cp == ooi_exp[i] && poison.repair.win_start == 32769u);
+                }
+            }
+
+            // Reject non-canonical 6 B full GF16 for ALL win_len in [1..256]
+            for (uint32_t lm1 = 0u; lm1 <= 255u; ++lm1) {
+                const uint64_t v =
+                    (uint64_t{0x8u} << 44u) | (static_cast<uint64_t>(lm1) << 15u);
+                uint8_t raw[6] = {
+                    static_cast<uint8_t>((v >> 40u) & 0xFFu),
+                    static_cast<uint8_t>((v >> 32u) & 0xFFu),
+                    static_cast<uint8_t>((v >> 24u) & 0xFFu),
+                    static_cast<uint8_t>((v >> 16u) & 0xFFu),
+                    static_cast<uint8_t>((v >> 8u) & 0xFFu),
+                    static_cast<uint8_t>(v & 0xFFu),
+                };
+                serval_stream_compact_frame_t poison{};
+                std::memset(&poison, 0xEE, sizeof(poison));
+                uint8_t psnap[sizeof(poison)]{};
+                snap_obj(poison, psnap);
+                size_t cp = 919u;
+                CHECK(serval_stream_relative_frame_deserialize(raw, 6u, 0u, 100u, &poison, &cp) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(obj_eq_snap(poison, psnap) && cp == 919u);
+            }
+
+            // Error immutability, invalid headers, second-stage out_cap < need, size-before-validity,
+            // wrapped pointers across all 3 status-returning F2 wrappers, and full 3-way overlaps
+            uint8_t buf[8]{};
+            std::memset(buf, 0xA5, sizeof(buf));
+            uint8_t bsnap[sizeof(buf)]{};
+            std::memcpy(bsnap, buf, sizeof(buf));
+            size_t w = 654u;
+
+            CHECK(serval_stream_relative_frame_serialize_source(kMaxSeq + 1u, buf, sizeof(buf),
+                                                                &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_relative_frame_serialize_source(1u, nullptr, 8u, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            // Size-before-validity precedence
+            CHECK(serval_stream_relative_frame_serialize_source(kMaxSeq + 1u, buf, 1u, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+
+            // Invalid / non-anchored repair headers
+            serval_stream_repair_header_t bad_non_anc = make_rh(10u, 16u, 0x0001u, false);
+            serval_stream_repair_header_t bad_empty = make_rh(10u, 0u, 0x8003u, false);
+            serval_stream_repair_header_t bad_res = make_rh(10u, 16u, 0x8003u, false);
+            bad_res.reserved = 1u;
+            for (const auto& bh : {bad_non_anc, bad_empty, bad_res}) {
+                CHECK(serval_stream_relative_frame_repair_size(&bh) == 0u);
+                CHECK(serval_stream_relative_frame_serialize_repair(&bh, buf, 4u, &w) ==
+                      SERVAL_STATUS_INVALID_SIZE);
+                CHECK(serval_stream_relative_frame_serialize_repair(&bh, buf, sizeof(buf), &w) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+            }
+            CHECK(serval_stream_relative_frame_serialize_repair(nullptr, buf, sizeof(buf), &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_relative_frame_serialize_repair(&rh_tiny, nullptr, 8u, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+
+            // Second-stage out_cap < need where out_cap >= kTinyRepairBytes (5 B)
+            CHECK(serval_stream_relative_frame_serialize_repair(&rh_full16, buf, 5u, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);  // 6 B full GF16
+            CHECK(serval_stream_relative_frame_serialize_repair(&rh_gf32, buf, 6u, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);  // 7 B full GF32
+            CHECK(std::memcmp(buf, bsnap, sizeof(buf)) == 0 && w == 654u);
+
+            // Wrapped pointers on every status-returning F2 wrapper
+            serval_stream_compact_frame_t cf{};
+            std::memset(&cf, 0xA5, sizeof(cf));
+            uint8_t csnap[sizeof(cf)]{};
+            snap_obj(cf, csnap);
+            const uint8_t valid_src[2] = {0x00u, 0x05u};
+            CHECK(serval_stream_relative_frame_serialize_source(1u, wrap_out, 8u, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_relative_frame_serialize_source(1u, buf, sizeof(buf), wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_relative_frame_serialize_repair(wrap_rh, buf, sizeof(buf), &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_relative_frame_serialize_repair(&rh_tiny, wrap_out, 8u, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_relative_frame_serialize_repair(&rh_tiny, buf, sizeof(buf),
+                                                                wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_relative_frame_deserialize(wrap_in, 8u, 0u, 100u, &cf, &w) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_relative_frame_deserialize(valid_src, 2u, 0u, 100u, wrap_frame,
+                                                           &w) == SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_relative_frame_deserialize(valid_src, 2u, 0u, 100u, &cf, wrap_sz) ==
+                  SERVAL_STATUS_INVALID_SIZE);
+            CHECK(serval_stream_relative_frame_deserialize(nullptr, 2u, 0u, 100u, &cf, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_relative_frame_deserialize(valid_src, 2u, 0u, 100u, nullptr, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(buf, bsnap, sizeof(buf)) == 0 && obj_eq_snap(cf, csnap) && w == 654u);
+
+            // Full 3-way overlap checks on F2 C ABI with whole-union &ov byte-immutability snapshots
+            union OverlapU {
+                serval_stream_repair_header_t hdr;
+                serval_stream_compact_frame_t frame;
+                size_t sz;
+            };
+            OverlapU ov{};
+            auto* ov_raw = static_cast<uint8_t*>(static_cast<void*>(&ov));
+            uint8_t ov_snap[sizeof(ov)]{};
+
+            std::memset(&ov, 0x00, sizeof(ov));
+            ov.sz = 0u;
+            std::memcpy(ov_snap, &ov, sizeof(ov));
+            CHECK(serval_stream_relative_frame_serialize_source(1u, ov_raw, 8u, &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_relative_frame_serialize_repair(&rh_tiny, ov_raw, 8u, &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_relative_frame_deserialize(ov_raw, 2u, 0u, 100u, &cf, &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(&ov, ov_snap, sizeof(ov)) == 0 && obj_eq_snap(cf, csnap));
+
+            std::memset(&ov, 0x77, sizeof(ov));
+            ov.hdr = rh_tiny;
+            std::memcpy(ov_snap, &ov, sizeof(ov));
+            CHECK(serval_stream_relative_frame_serialize_repair(&ov.hdr, ov_raw, 8u, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_relative_frame_serialize_repair(&ov.hdr, buf, sizeof(buf),
+                                                                &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(&ov, ov_snap, sizeof(ov)) == 0 &&
+                  std::memcmp(buf, bsnap, sizeof(buf)) == 0 && w == 654u);
+
+            std::memset(&ov, 0x00, sizeof(ov));
+            ov.frame = serval_stream_compact_frame_t{};
+            std::memcpy(ov_snap, &ov, sizeof(ov));
+            CHECK(serval_stream_relative_frame_deserialize(ov_raw, 2u, 0u, 100u, &ov.frame, &w) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_stream_relative_frame_deserialize(valid_src, 2u, 0u, 100u, &ov.frame,
+                                                           &ov.sz) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(&ov, ov_snap, sizeof(ov)) == 0 && obj_eq_snap(cf, csnap) &&
+                  w == 654u);
+        }
+    }
+}
+
+void test_wave_c4_abi_and_perf_fixes() {
+    auto ptr_at_residue = [](std::vector<uint8_t>& storage, size_t residue) noexcept -> uint8_t* {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(storage.data());
+        const size_t cur = static_cast<size_t>(base & 63u);
+        const size_t delta = (residue + 64u - cur) & 63u;
+        return storage.data() + delta;
+    };
+
+    // 1. Deliverable 1: serval_stream_decoder_{set,get}_verify_wire_consistency
+    //    (default 0 = O(1) trust-transport mode, opt-in 1/nonzero = strict wire-consistency mode,
+    //     persistence across reset(NULL) & reset(cfg), NULL safety, 1A dup-source check, and
+    //     callback re-entrancy rejection).
+    {
+        CHECK(serval_stream_decoder_get_verify_wire_consistency(nullptr) == 0);
+        CHECK(serval_stream_decoder_set_verify_wire_consistency(nullptr, 0u) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_decoder_set_verify_wire_consistency(nullptr, 1u) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+
+        serval_stream_config_t cfg{};
+        serval_stream_config_default(&cfg);
+        cfg.window_size = 16u;
+        cfg.packet_bytes = 23u;
+        cfg.parity_field = SERVAL_STREAM_PARITY_GF16;
+        cfg.key_seed = 77u;
+
+        ScopedStreamEncoder enc;
+        ScopedStreamDecoder dec;
+        REQUIRE(serval_stream_encoder_create(&cfg, enc.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_stream_decoder_create(&cfg, nullptr, nullptr, dec.out()) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_decoder_get_verify_wire_consistency(dec.get()) == 0);
+
+        const size_t rwire = serval_stream_encoder_repair_wire_bytes(enc.get());
+        std::vector<uint8_t> src(16u * cfg.packet_bytes);
+        fill_pattern(src.data(), src.size(), 4401u);
+        for (uint64_t q = 0u; q < 16u; ++q) {
+            REQUIRE(serval_stream_encoder_add_source_packet(
+                        enc.get(), q, src.data() + q * cfg.packet_bytes, cfg.packet_bytes) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_add_source_packet(
+                        dec.get(), q, src.data() + q * cfg.packet_bytes, cfg.packet_bytes) ==
+                    SERVAL_STATUS_OK);
+        }
+        std::vector<uint8_t> rep(rwire, 0u);
+        serval_stream_repair_header_t rh{};
+        REQUIRE(serval_stream_encoder_emit_repair(enc.get(), rep.data(), rep.size(), &rh) ==
+                SERVAL_STATUS_OK);
+
+        // Corrupt repair on fully-known window & corrupt duplicate source packet (1A):
+        // default 0 (trust transport) accepts in O(1) while preserving original source bytes.
+        std::vector<uint8_t> bad_rep = rep;
+        bad_rep[0] ^= 0x5Au;
+        std::vector<uint8_t> bad_src0(src.begin(), src.begin() + static_cast<ptrdiff_t>(cfg.packet_bytes));
+        bad_src0[0] ^= 0xA5u;
+        std::vector<uint8_t> got_src0(cfg.packet_bytes, 0u);
+        size_t got_len = 0u;
+
+        CHECK(serval_stream_decoder_add_repair_packet(dec.get(), &rh, bad_rep.data(), bad_rep.size()) ==
+              SERVAL_STATUS_OK);
+        CHECK(serval_stream_decoder_add_source_packet(dec.get(), 0u, bad_src0.data(), bad_src0.size()) ==
+              SERVAL_STATUS_OK);
+        REQUIRE(serval_stream_decoder_copy_source_packet(
+                    dec.get(), 0u, got_src0.data(), got_src0.size(), &got_len) == SERVAL_STATUS_OK);
+        CHECK(got_len == cfg.packet_bytes && std::memcmp(got_src0.data(), src.data(), cfg.packet_bytes) == 0);
+
+        // Enable opt-in strict verification (arbitrary nonzero uint8_t -> canonical getter 1).
+        CHECK(serval_stream_decoder_set_verify_wire_consistency(dec.get(), 42u) ==
+              SERVAL_STATUS_OK);
+        CHECK(serval_stream_decoder_get_verify_wire_consistency(dec.get()) == 1);
+        CHECK(serval_stream_decoder_add_repair_packet(dec.get(), &rh, bad_rep.data(), bad_rep.size()) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_decoder_add_source_packet(dec.get(), 0u, bad_src0.data(), bad_src0.size()) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        REQUIRE(serval_stream_decoder_copy_source_packet(
+                    dec.get(), 0u, got_src0.data(), got_src0.size(), &got_len) == SERVAL_STATUS_OK);
+        CHECK(got_len == cfg.packet_bytes && std::memcmp(got_src0.data(), src.data(), cfg.packet_bytes) == 0);
+
+        // Persist strict verification across reset(NULL) and reset(&cfg2).
+        REQUIRE(serval_stream_decoder_reset(dec.get(), nullptr, nullptr, nullptr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_decoder_get_verify_wire_consistency(dec.get()) == 1);
+        for (uint64_t q = 0u; q < 16u; ++q) {
+            REQUIRE(serval_stream_decoder_add_source_packet(
+                        dec.get(), q, src.data() + q * cfg.packet_bytes, cfg.packet_bytes) ==
+                    SERVAL_STATUS_OK);
+        }
+        CHECK(serval_stream_decoder_add_repair_packet(dec.get(), &rh, bad_rep.data(), bad_rep.size()) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_decoder_add_source_packet(dec.get(), 0u, bad_src0.data(), bad_src0.size()) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+
+        serval_stream_config_t cfg2 = cfg;
+        cfg2.window_size = 32u;
+        REQUIRE(serval_stream_decoder_reset(dec.get(), &cfg2, nullptr, nullptr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_decoder_get_verify_wire_consistency(dec.get()) == 1);
+        for (uint64_t q = 0u; q < 16u; ++q) {
+            REQUIRE(serval_stream_decoder_add_source_packet(
+                        dec.get(), q, src.data() + q * cfg.packet_bytes, cfg.packet_bytes) ==
+                    SERVAL_STATUS_OK);
+        }
+        CHECK(serval_stream_decoder_add_repair_packet(dec.get(), &rh, bad_rep.data(), bad_rep.size()) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+
+        // Toggle back off -> default O(1) mode restored.
+        CHECK(serval_stream_decoder_set_verify_wire_consistency(dec.get(), 0u) ==
+              SERVAL_STATUS_OK);
+        CHECK(serval_stream_decoder_get_verify_wire_consistency(dec.get()) == 0);
+        CHECK(serval_stream_decoder_add_repair_packet(dec.get(), &rh, bad_rep.data(), bad_rep.size()) ==
+              SERVAL_STATUS_OK);
+        CHECK(serval_stream_decoder_add_source_packet(dec.get(), 0u, bad_src0.data(), bad_src0.size()) ==
+              SERVAL_STATUS_OK);
+
+        // Callback re-entrancy rejection: declare cb_ctx before ScopedStreamDecoder!
+        struct ReentCtx {
+            serval_stream_decoder_t* dec = nullptr;
+            serval_status_t toggle_st = SERVAL_STATUS_OK;
+            int got_inside = -1;
+            uint32_t calls = 0u;
+        } rctx{};
+        auto on_rec = [](void* u, uint64_t, const uint8_t*, size_t) {
+            auto* c = static_cast<ReentCtx*>(u);
+            ++c->calls;
+            c->toggle_st = serval_stream_decoder_set_verify_wire_consistency(c->dec, 1u);
+            c->got_inside = serval_stream_decoder_get_verify_wire_consistency(c->dec);
+        };
+        ScopedStreamDecoder cb_dec;
+        REQUIRE(serval_stream_decoder_create(&cfg, on_rec, &rctx, cb_dec.out()) == SERVAL_STATUS_OK);
+        rctx.dec = cb_dec.get();
+        REQUIRE(serval_stream_encoder_reset(enc.get(), nullptr) == SERVAL_STATUS_OK);
+        REQUIRE(serval_stream_encoder_add_source_packet(enc.get(), 0u, src.data(), cfg.packet_bytes) ==
+                SERVAL_STATUS_OK);
+        REQUIRE(serval_stream_encoder_emit_repair(enc.get(), rep.data(), rep.size(), &rh) ==
+                SERVAL_STATUS_OK);
+        REQUIRE(serval_stream_decoder_add_repair_packet(cb_dec.get(), &rh, rep.data(), rep.size()) ==
+                SERVAL_STATUS_OK);
+        CHECK(rctx.calls == 1u);
+        CHECK(rctx.toggle_st == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(rctx.got_inside == 0);
+        CHECK(serval_stream_decoder_get_verify_wire_consistency(cb_dec.get()) == 0);
+    }
+
+    // 2. 7A-P2-05: C stream decoder repair ingestion omits reading repair_seq.
+    {
+        serval_stream_config_t cfg{};
+        serval_stream_config_default(&cfg);
+        cfg.window_size = 16u;
+        cfg.packet_bytes = 18u;
+        cfg.parity_field = SERVAL_STREAM_PARITY_GF16;
+        cfg.key_seed = 19u;
+
+        ScopedStreamEncoder enc;
+        REQUIRE(serval_stream_encoder_create(&cfg, enc.out()) == SERVAL_STATUS_OK);
+        const size_t rwire = serval_stream_encoder_repair_wire_bytes(enc.get());
+        std::vector<uint8_t> src(4u * cfg.packet_bytes);
+        fill_pattern(src.data(), src.size(), 4402u);
+        for (uint64_t q = 0u; q < 4u; ++q) {
+            REQUIRE(serval_stream_encoder_add_source_packet(
+                        enc.get(), q, src.data() + q * cfg.packet_bytes, cfg.packet_bytes) ==
+                    SERVAL_STATUS_OK);
+        }
+        std::vector<uint8_t> reps(2u * rwire, 0u);
+        serval_stream_repair_header_t raw_hdrs[2]{};
+        REQUIRE(serval_stream_encoder_emit_repair_batch_contiguous(
+                    enc.get(), 2u, reps.data(), reps.size(), rwire, raw_hdrs) == SERVAL_STATUS_OK);
+
+        for (uint64_t bogus_rseq : {uint64_t{0u}, std::numeric_limits<uint64_t>::max(),
+                                    uint64_t{0xDEADBEEFCAFEBABEull}}) {
+            for (int form = 0; form < 3; ++form) {
+                ScopedStreamDecoder dec;
+                REQUIRE(serval_stream_decoder_create(&cfg, nullptr, nullptr, dec.out()) ==
+                        SERVAL_STATUS_OK);
+                REQUIRE(serval_stream_decoder_add_source_packet(
+                            dec.get(), 0u, src.data(), cfg.packet_bytes) == SERVAL_STATUS_OK);
+                REQUIRE(serval_stream_decoder_add_source_packet(
+                            dec.get(), 3u, src.data() + 3u * cfg.packet_bytes, cfg.packet_bytes) ==
+                        SERVAL_STATUS_OK);
+
+                serval_stream_repair_header_t h[2]{};
+                for (int i = 0; i < 2; ++i) {
+                    h[i].win_start = raw_hdrs[i].win_start;
+                    h[i].win_end_exclusive = raw_hdrs[i].win_end_exclusive;
+                    h[i].repair_seq = bogus_rseq ^ static_cast<uint64_t>(i);
+                    h[i].repair_coord = raw_hdrs[i].repair_coord;
+                    h[i].flags = raw_hdrs[i].flags;
+                    h[i].reserved = raw_hdrs[i].reserved;
+                }
+                if (form == 0) {
+                    REQUIRE(serval_stream_decoder_add_repair_packet(
+                                dec.get(), &h[0], reps.data(), rwire) == SERVAL_STATUS_OK);
+                    REQUIRE(serval_stream_decoder_add_repair_packet(
+                                dec.get(), &h[1], reps.data() + rwire, rwire) == SERVAL_STATUS_OK);
+                } else if (form == 1) {
+                    const uint8_t* ptrs[2] = {reps.data(), reps.data() + rwire};
+                    REQUIRE(serval_stream_decoder_add_repair_batch(
+                                dec.get(), h, ptrs, nullptr, 2u) == SERVAL_STATUS_OK);
+                } else {
+                    REQUIRE(serval_stream_decoder_add_repair_batch_contiguous(
+                                dec.get(), h, reps.data(), reps.size(), rwire, 2u) ==
+                            SERVAL_STATUS_OK);
+                }
+                CHECK(serval_stream_decoder_recovered_count(dec.get()) == 2u);
+                for (uint64_t lost : {uint64_t{1u}, uint64_t{2u}}) {
+                    std::vector<uint8_t> got(cfg.packet_bytes, 0u);
+                    size_t wn = 0u;
+                    CHECK(serval_stream_decoder_copy_source_packet(
+                              dec.get(), lost, got.data(), got.size(), &wn) == SERVAL_STATUS_OK);
+                    CHECK(wn == cfg.packet_bytes);
+                    CHECK(std::memcmp(got.data(), src.data() + lost * cfg.packet_bytes,
+                                      cfg.packet_bytes) == 0);
+                }
+            }
+        }
+
+        // Also leave `repair_seq` genuinely uninitialized (never assigned) across all 3 forms
+        // so MSan / static analysis / runtime confirm decoder ingestion never reads `repair_seq`.
+        for (int form = 0; form < 3; ++form) {
+            ScopedStreamDecoder dec;
+            REQUIRE(serval_stream_decoder_create(&cfg, nullptr, nullptr, dec.out()) ==
+                    SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_add_source_packet(
+                        dec.get(), 0u, src.data(), cfg.packet_bytes) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_add_source_packet(
+                        dec.get(), 3u, src.data() + 3u * cfg.packet_bytes, cfg.packet_bytes) ==
+                    SERVAL_STATUS_OK);
+
+            serval_stream_repair_header_t uninit_h[2];
+            for (int i = 0; i < 2; ++i) {
+                uninit_h[i].win_start = raw_hdrs[i].win_start;
+                uninit_h[i].win_end_exclusive = raw_hdrs[i].win_end_exclusive;
+                uninit_h[i].repair_coord = raw_hdrs[i].repair_coord;
+                uninit_h[i].flags = raw_hdrs[i].flags;
+                uninit_h[i].reserved = raw_hdrs[i].reserved;
+            }
+            if (form == 0) {
+                REQUIRE(serval_stream_decoder_add_repair_packet(
+                            dec.get(), &uninit_h[0], reps.data(), rwire) == SERVAL_STATUS_OK);
+                REQUIRE(serval_stream_decoder_add_repair_packet(
+                            dec.get(), &uninit_h[1], reps.data() + rwire, rwire) ==
+                        SERVAL_STATUS_OK);
+            } else if (form == 1) {
+                const uint8_t* ptrs[2] = {reps.data(), reps.data() + rwire};
+                REQUIRE(serval_stream_decoder_add_repair_batch(
+                            dec.get(), uninit_h, ptrs, nullptr, 2u) == SERVAL_STATUS_OK);
+            } else {
+                REQUIRE(serval_stream_decoder_add_repair_batch_contiguous(
+                            dec.get(), uninit_h, reps.data(), reps.size(), rwire, 2u) ==
+                        SERVAL_STATUS_OK);
+            }
+            CHECK(serval_stream_decoder_recovered_count(dec.get()) == 2u);
+            for (uint64_t lost : {uint64_t{1u}, uint64_t{2u}}) {
+                std::vector<uint8_t> got(cfg.packet_bytes, 0u);
+                size_t wn = 0u;
+                CHECK(serval_stream_decoder_copy_source_packet(
+                          dec.get(), lost, got.data(), got.size(), &wn) == SERVAL_STATUS_OK);
+                CHECK(wn == cfg.packet_bytes);
+                CHECK(std::memcmp(got.data(), src.data() + lost * cfg.packet_bytes,
+                                  cfg.packet_bytes) == 0);
+            }
+        }
+    }
+
+    // 3. 7A-P2-02: Read-only overlap preflight leaves sentinel-filled scratch untouched
+    //    for serval_fountain_decode_block, emit_repair_batch_const, and emit_repair_set_const
+    //    (including K=1/S=1 reproducer and non-monotone K=160 > 128 chunk boundary!).
+    {
+        // (a) Exact 7A-P2-02 minimal reproducer: K=1, S=1, input == output
+        {
+            uint8_t byte_buf = 0x42u;
+            uint32_t pid = 0u;
+            const uint8_t* in_p = &byte_buf;
+            uint8_t* out_p = &byte_buf;
+            const size_t sc_req = serval_fountain_decode_block_scratch_bytes(1u, 1u, 1u, nullptr, 1u);
+            std::vector<uint8_t> sc_raw(sc_req + 128u, 0xA5u);
+            uint8_t* sc = ptr_at_residue(sc_raw, 0u);
+            serval_fountain_decode_stats_t st{};
+            std::memset(&st, 0x5Au, sizeof(st));
+            serval_fountain_decode_stats_t st_snap = st;
+
+            CHECK(serval_fountain_decode_block(
+                      1u, 1u, nullptr, &pid, &in_p, nullptr, 1u, &out_p, 1u, nullptr, sc, sc_req, &st) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(byte_buf == 0x42u);
+            CHECK(std::memcmp(&st, &st_snap, sizeof(st)) == 0);
+            for (uint8_t b : sc_raw) CHECK(b == 0xA5u);
+        }
+
+        // (b) Large non-monotone shuffled K=160 (> kChunk=128) overlap hidden in second chunk!
+        {
+            constexpr uint32_t K = 160u;
+            constexpr size_t S = 17u;
+            std::vector<uint8_t> in_mem(K * S, 0x33u);
+            std::vector<uint8_t> out_mem(K * S, 0x77u);
+            std::vector<uint32_t> pids(K);
+            std::vector<const uint8_t*> in_ptrs(K);
+            std::vector<uint8_t*> out_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) {
+                const uint32_t perm = (i * 37u + 11u) % K;
+                pids[i] = i;
+                in_ptrs[i] = in_mem.data() + static_cast<size_t>(perm) * S;
+                out_ptrs[i] = out_mem.data() + static_cast<size_t>(perm) * S;
+            }
+            const size_t sc_req = serval_fountain_decode_block_scratch_bytes(K, S, K, nullptr, 1u);
+            std::vector<uint8_t> sc_raw(sc_req + 128u, 0xA5u);
+            uint8_t* sc = ptr_at_residue(sc_raw, 0u);
+
+            // Case 1: duplicate output across chunk boundary (index 155 aliases index 3).
+            uint8_t* saved155 = out_ptrs[155];
+            out_ptrs[155] = out_ptrs[3] + 5u;
+            CHECK(serval_fountain_decode_block(
+                      K, S, nullptr, pids.data(), in_ptrs.data(), nullptr, K, out_ptrs.data(), K,
+                      nullptr, sc, sc_req, nullptr) == SERVAL_STATUS_INVALID_ARGUMENT);
+            for (uint8_t b : sc_raw) CHECK(b == 0xA5u);
+            out_ptrs[155] = saved155;
+
+            // Case 2: output at index 159 aliases input at index 159.
+            uint8_t* saved159 = out_ptrs[159];
+            out_ptrs[159] = const_cast<uint8_t*>(in_ptrs[159]);
+            CHECK(serval_fountain_decode_block(
+                      K, S, nullptr, pids.data(), in_ptrs.data(), nullptr, K, out_ptrs.data(), K,
+                      nullptr, sc, sc_req, nullptr) == SERVAL_STATUS_INVALID_ARGUMENT);
+            for (uint8_t b : sc_raw) CHECK(b == 0xA5u);
+            out_ptrs[159] = saved159;
+
+            // Case 3: valid shuffled K=160 succeeds cleanly!
+            CHECK(serval_fountain_decode_block(
+                      K, S, nullptr, pids.data(), in_ptrs.data(), nullptr, K, out_ptrs.data(), K,
+                      nullptr, sc, sc_req, nullptr) == SERVAL_STATUS_OK);
+        }
+
+        // (c) emit_repair_batch_const & emit_repair_set_const read-only overlap preflight (count = 140)
+        {
+            constexpr uint32_t K = 8u;
+            constexpr size_t S = 20u;
+            constexpr uint32_t C = 140u;
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> src(K * S, 0x11u);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            std::vector<uint8_t> out_mem(C * max_w, 0x22u);
+            std::vector<uint8_t*> out_ptrs(C);
+            std::vector<uint32_t> ridxs(C);
+            for (uint32_t i = 0u; i < C; ++i) {
+                const uint32_t perm = (i * 29u + 7u) % C;
+                out_ptrs[i] = out_mem.data() + static_cast<size_t>(perm) * max_w;
+                ridxs[i] = i;
+            }
+            out_ptrs[135] = out_ptrs[4] + 3u;  // cross-chunk duplicate overlap!
+
+            const size_t sc_b =
+                serval_fountain_encoder_const_emit_batch_scratch_bytes(K, S, C, 1u);
+            const size_t sc_s =
+                serval_fountain_encoder_const_emit_set_scratch_bytes(K, S, C, 1u);
+            std::vector<uint8_t> sc_raw(std::max(sc_b, sc_s) + 128u, 0xA5u);
+            uint8_t* sc = ptr_at_residue(sc_raw, 0u);
+
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, C, out_ptrs.data(), nullptr, nullptr, nullptr, sc, sc_b) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            for (uint8_t b : sc_raw) CHECK(b == 0xA5u);
+
+            CHECK(serval_fountain_encoder_emit_repair_set_const(
+                      enc.get(), ridxs.data(), C, out_ptrs.data(), nullptr, nullptr, nullptr, sc,
+                      sc_s) == SERVAL_STATUS_INVALID_ARGUMENT);
+            for (uint8_t b : sc_raw) CHECK(b == 0xA5u);
+        }
+    }
+
+    // 4. Wave C-4.5 #2 & #3.1:
+    //    (a) Const arbitrary-set pointer/contiguous bit-exact parity across serial, 4T,
+    //        cross-tier, and transposed sparse (K=64, S=37, count > 16) paths.
+    //    (b) Reduced disjoint stateless decode scratch sizing (omitting the K*S overlap-stage
+    //        arena -> >1,000 MiB saved at K=16K, S=65536) plus live exact-fit / req-1 admission.
+    {
+        ScopedThreadPool pool4;
+        REQUIRE(serval_thread_pool_create(4u, pool4.out()) == SERVAL_STATUS_OK);
+
+        struct SetCase {
+            uint32_t k;
+            size_t s;
+            std::vector<uint32_t> idxs;
+            bool use_pool;
+        };
+        std::vector<uint32_t> sparse_idxs(24u);
+        for (uint32_t i = 0u; i < 24u; ++i) {
+            sparse_idxs[i] = 65536u + i * 3u;
+        }
+        const std::vector<SetCase> cases = {
+            {2u, 1u, {0u, 1u}, false},
+            {2u, 1u, {0u, 1u}, true},
+            {16u, 37u, {0u, 1u, 7u, 250u, 65536u, 65537u}, false},
+            {16u, 37u, {0u, 1u, 7u, 250u, 65536u, 65537u}, true},
+            {64u, 37u, sparse_idxs, false},
+            {64u, 37u, sparse_idxs, true},
+        };
+        for (const SetCase& tc : cases) {
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(tc.k, tc.s, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> src(static_cast<size_t>(tc.k) * tc.s);
+            fill_pattern(src.data(), src.size(), 4403u + tc.k);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            const uint32_t cnt = static_cast<uint32_t>(tc.idxs.size());
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(tc.s);
+            const uint32_t nt = tc.use_pool ? 4u : 1u;
+            const size_t sc_req =
+                serval_fountain_encoder_const_emit_set_scratch_bytes(tc.k, tc.s, cnt, nt);
+            std::vector<uint8_t> sc_raw(sc_req + 128u, 0x5Au);
+            uint8_t* sc = ptr_at_residue(sc_raw, 13u);
+
+            std::vector<uint8_t> out_p_mem(static_cast<size_t>(cnt) * max_w, 0u);
+            std::vector<uint8_t*> out_ptrs(cnt);
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                out_ptrs[i] = out_p_mem.data() + static_cast<size_t>(i) * max_w;
+            }
+            REQUIRE(serval_fountain_encoder_emit_repair_set_const(
+                        enc.get(), tc.idxs.data(), cnt, out_ptrs.data(), nullptr, nullptr,
+                        tc.use_pool ? pool4.get() : nullptr, sc, sc_req) == SERVAL_STATUS_OK);
+
+            std::fill(sc_raw.begin(), sc_raw.end(), 0x5Au);
+            std::vector<uint8_t> out_c_mem(static_cast<size_t>(cnt) * max_w, 0u);
+            REQUIRE(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                        enc.get(), tc.idxs.data(), cnt, out_c_mem.data(), out_c_mem.size(), max_w,
+                        nullptr, tc.use_pool ? pool4.get() : nullptr, sc, sc_req) ==
+                    SERVAL_STATUS_OK);
+            CHECK(std::memcmp(out_c_mem.data(), out_p_mem.data(), out_c_mem.size()) == 0);
+        }
+
+        // #3.1: Reduced disjoint stateless decode scratch sizing + live decode admission.
+        {
+            // P1-C1: const_emit_batch_scratch_bytes rejects impossible repair counts > max_repair_count(k)
+            // while preserving count == 0 returning the valid base bound!
+            CHECK(serval_fountain_encoder_const_emit_batch_scratch_bytes(2u, 64u, 0u, 1u) >= 64u);
+            CHECK(serval_fountain_encoder_const_emit_batch_scratch_bytes(2u, 64u, UINT32_MAX, 1u) == 0u);
+            CHECK(serval_fountain_encoder_const_emit_batch_scratch_bytes(
+                      64u, 64u, serval_fountain_max_repair_count(64u) + 1u, 1u) == 0u);
+
+            // P2 wrap guards on stream_decoder_add_{source,repair}_packet & stream_decoder_stats:
+            {
+                serval_stream_config_t wcfg{};
+                serval_stream_config_default(&wcfg);
+                wcfg.window_size = 16u;
+                wcfg.packet_bytes = 24u;
+                wcfg.parity_field = SERVAL_STREAM_PARITY_GF16;
+                ScopedStreamDecoder wdec;
+                REQUIRE(serval_stream_decoder_create(&wcfg, nullptr, nullptr, wdec.out()) ==
+                        SERVAL_STATUS_OK);
+                const size_t wwire = serval_stream_decoder_repair_wire_bytes(wdec.get());
+                const auto* wrap_u8 =
+                    reinterpret_cast<const uint8_t*>(std::numeric_limits<uintptr_t>::max() - 4u);
+                const auto* wrap_hdr = reinterpret_cast<const serval_stream_repair_header_t*>(
+                    std::numeric_limits<uintptr_t>::max() - 4u);
+                auto* wrap_stats = reinterpret_cast<serval_stream_decoder_stats_t*>(
+                    std::numeric_limits<uintptr_t>::max() - 4u);
+                serval_stream_repair_header_t ok_hdr{};
+                std::vector<uint8_t> ok_rep(wwire, 0u);
+                CHECK(serval_stream_decoder_add_source_packet(wdec.get(), 0u, wrap_u8, 24u) ==
+                      SERVAL_STATUS_INVALID_SIZE);
+                CHECK(serval_stream_decoder_add_repair_packet(wdec.get(), wrap_hdr, ok_rep.data(),
+                                                              wwire) == SERVAL_STATUS_INVALID_SIZE);
+                CHECK(serval_stream_decoder_add_repair_packet(wdec.get(), &ok_hdr, wrap_u8, wwire) ==
+                      SERVAL_STATUS_INVALID_SIZE);
+                CHECK(serval_stream_decoder_stats(wdec.get(), wrap_stats) ==
+                      SERVAL_STATUS_INVALID_SIZE);
+            }
+
+            // Pure sizing checks: K=1024, S=1408 (< 8 MiB vs ~8.7 MiB with K*S stage) and
+            // K=16384, S=65536 (~109 MiB vs >1,130 MiB with K*S=1 GiB stage -> >90% saved).
+            const size_t sc_1k = serval_fountain_decode_block_scratch_bytes(1024u, 1408u, 1024u, nullptr, 1u);
+            const size_t sc_16k =
+                serval_fountain_decode_block_scratch_bytes(16384u, 65536u, 16384u, nullptr, 1u);
+            CHECK(sc_1k > 0u && sc_1k < size_t{8u} * 1024u * 1024u);
+#if SIZE_MAX > UINT32_MAX
+            CHECK(sc_16k > 0u && sc_16k < size_t{128u} * 1024u * 1024u);
+#else
+            CHECK(sc_16k == 0u);
+#endif
+
+            // Live 1T & 4T disjoint decode at K=64, S=1408 (both pointer & contiguous) with exact
+            // reduced scratch AND req-1 rejection at alignment residue 1!
+            constexpr uint32_t K = 64u;
+            constexpr size_t S = 1408u;
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> src(static_cast<size_t>(K) * S);
+            fill_pattern(src.data(), src.size(), 4409u);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            constexpr uint32_t kLost = 8u;
+            std::vector<uint32_t> pids(K);
+            std::vector<uint8_t> rx_flat(static_cast<size_t>(K) * max_w, 0u);
+            std::vector<const uint8_t*> rx_ptrs(K);
+            std::vector<size_t> rx_lens(K, 0u);
+            for (uint32_t i = 0u; i < K - kLost; ++i) {
+                pids[i] = i + kLost;
+                std::memcpy(rx_flat.data() + static_cast<size_t>(i) * max_w,
+                            src.data() + static_cast<size_t>(pids[i]) * S, S);
+                rx_ptrs[i] = rx_flat.data() + static_cast<size_t>(i) * max_w;
+                rx_lens[i] = S;
+            }
+            for (uint32_t r = 0u; r < kLost; ++r) {
+                const uint32_t slot = (K - kLost) + r;
+                pids[slot] = K + r;
+                uint8_t* dst = rx_flat.data() + static_cast<size_t>(slot) * max_w;
+                size_t wl = 0u;
+                REQUIRE(serval_fountain_encoder_emit_repair(enc.get(), r, dst, max_w, &wl) ==
+                        SERVAL_STATUS_OK);
+                rx_ptrs[slot] = dst;
+                rx_lens[slot] = wl;
+            }
+
+            for (uint32_t nt : {uint32_t{1u}, uint32_t{4u}}) {
+                const size_t sc_req =
+                    serval_fountain_decode_block_scratch_bytes(K, S, K, nullptr, nt);
+                const size_t sc_cap = (nt == 1u) ? (size_t{700u} * 1024u) : (size_t{1100u} * 1024u);
+                REQUIRE(sc_req > 0u && sc_req < sc_cap);
+                std::vector<uint8_t> sc_raw(sc_req + 128u, 0xA5u);
+                uint8_t* sc1 = ptr_at_residue(sc_raw, 1u);
+                serval_thread_pool_t* tp = (nt > 1u) ? pool4.get() : nullptr;
+
+                std::vector<uint8_t> out_p(static_cast<size_t>(K) * S, 0xCCu);
+                std::vector<uint8_t*> out_ptrs(K);
+                for (uint32_t i = 0u; i < K; ++i) {
+                    out_ptrs[i] = out_p.data() + static_cast<size_t>(i) * S;
+                }
+                serval_fountain_decode_stats_t st{};
+                CHECK(serval_fountain_decode_block(
+                          K, S, nullptr, pids.data(), rx_ptrs.data(), rx_lens.data(), K,
+                          out_ptrs.data(), K, tp, sc1, sc_req - 1u, &st) ==
+                      SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                REQUIRE(serval_fountain_decode_block(
+                            K, S, nullptr, pids.data(), rx_ptrs.data(), rx_lens.data(), K,
+                            out_ptrs.data(), K, tp, sc1, sc_req, &st) == SERVAL_STATUS_OK);
+                CHECK(st.lost_source_count == kLost);
+                CHECK(std::memcmp(out_p.data(), src.data(), src.size()) == 0);
+
+                std::vector<uint8_t> out_c(static_cast<size_t>(K) * S, 0xCCu);
+                std::fill(sc_raw.begin(), sc_raw.end(), 0xA5u);
+                CHECK(serval_fountain_decode_block_contiguous(
+                          K, S, nullptr, pids.data(), rx_flat.data(), rx_flat.size(), max_w,
+                          rx_lens.data(), K, out_c.data(), out_c.size(), S, tp, sc1, sc_req - 1u,
+                          &st) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                REQUIRE(serval_fountain_decode_block_contiguous(
+                            K, S, nullptr, pids.data(), rx_flat.data(), rx_flat.size(), max_w,
+                            rx_lens.data(), K, out_c.data(), out_c.size(), S, tp, sc1, sc_req,
+                            &st) == SERVAL_STATUS_OK);
+                CHECK(st.lost_source_count == kLost);
+                CHECK(std::memcmp(out_c.data(), src.data(), src.size()) == 0);
+            }
+        }
+    }
+
+    // 5. 7A-P2-04: Const scratch & stateless decode admission enforces exact documented minimum
+    //    across ALL 64 address alignment residues (0..63), including 64-byte aligned residue 0!
+    {
+        for (uint32_t k_case : {uint32_t{1u}, uint32_t{8u}}) {
+            const size_t S = (k_case == 1u) ? 1u : 29u;
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(k_case, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> src(static_cast<size_t>(k_case) * S);
+            fill_pattern(src.data(), src.size(), 4404u + k_case);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            const size_t req_1 = serval_fountain_encoder_const_emit_scratch_bytes(k_case, S, 1u);
+            const size_t req_b =
+                serval_fountain_encoder_const_emit_batch_scratch_bytes(k_case, S, 2u, 1u);
+            const size_t req_s =
+                serval_fountain_encoder_const_emit_set_scratch_bytes(k_case, S, 2u, 1u);
+            const size_t req_d =
+                serval_fountain_decode_block_scratch_bytes(k_case, S, k_case, nullptr, 1u);
+            if (k_case == 1u) {
+                CHECK(req_1 == 127u);
+            }
+            // emit_repair_const() always executes 1T, so const_emit_scratch_bytes() MUST report
+            // the exact 1T minimum for all valid max_threads in [0, SERVAL_MAX_THREADS].
+            CHECK(serval_fountain_encoder_const_emit_scratch_bytes(2u, 1u, 0u) ==
+                  serval_fountain_encoder_const_emit_scratch_bytes(2u, 1u, 1u));
+            CHECK(serval_fountain_encoder_const_emit_scratch_bytes(2u, 1u, 2u) ==
+                  serval_fountain_encoder_const_emit_scratch_bytes(2u, 1u, 1u));
+            CHECK(serval_fountain_encoder_const_emit_scratch_bytes(
+                      2u, 1u, SERVAL_MAX_THREADS) ==
+                  serval_fountain_encoder_const_emit_scratch_bytes(2u, 1u, 1u));
+            CHECK(serval_fountain_encoder_const_emit_scratch_bytes(
+                      2u, 1u, SERVAL_MAX_THREADS + 1u) == 0u);
+            const size_t big = std::max(std::max(req_1, req_b), std::max(req_s, req_d));
+            std::vector<uint8_t> sc_raw(big + 128u, 0xA5u);
+
+            std::vector<uint32_t> pids(k_case);
+            std::vector<const uint8_t*> pptrs(k_case);
+            std::vector<uint8_t> dec_out(static_cast<size_t>(k_case) * S, 0xCCu);
+            std::vector<uint8_t*> doptrs(k_case);
+            for (uint32_t i = 0u; i < k_case; ++i) {
+                pids[i] = i;
+                pptrs[i] = src.data() + static_cast<size_t>(i) * S;
+                doptrs[i] = dec_out.data() + static_cast<size_t>(i) * S;
+            }
+            const uint32_t sidxs[2] = {0u, 1u};
+            std::vector<uint8_t> out2(2u * max_w, 0xEEu);
+            uint8_t* optrs2[2] = {out2.data(), out2.data() + max_w};
+
+            for (size_t res = 0u; res < 64u; ++res) {
+                uint8_t* sc = ptr_at_residue(sc_raw, res);
+                std::fill(sc_raw.begin(), sc_raw.end(), 0xA5u);
+                size_t w1 = 0x7777u;
+                size_t w2[2] = {0x1111u, 0x2222u};
+
+                CHECK(serval_fountain_encoder_emit_repair_const(
+                          enc.get(), 0u, out2.data(), max_w, &w1, sc, req_1 - 1u) ==
+                      SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(w1 == 0x7777u);
+                CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                          enc.get(), 0u, 2u, optrs2, nullptr, w2, nullptr, sc, req_b - 1u) ==
+                      SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                          enc.get(), 0u, 2u, out2.data(), out2.size(), max_w, w2, nullptr, sc,
+                          req_b - 1u) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(serval_fountain_encoder_emit_repair_set_const(
+                          enc.get(), sidxs, 2u, optrs2, nullptr, w2, nullptr, sc, req_s - 1u) ==
+                      SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                          enc.get(), sidxs, 2u, out2.data(), out2.size(), max_w, w2, nullptr, sc,
+                          req_s - 1u) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(serval_fountain_decode_block(
+                          k_case, S, nullptr, pids.data(), pptrs.data(), nullptr, k_case,
+                          doptrs.data(), k_case, nullptr, sc, req_d - 1u, nullptr) ==
+                      SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(serval_fountain_decode_block_contiguous(
+                          k_case, S, nullptr, pids.data(), src.data(), src.size(), S, nullptr,
+                          k_case, dec_out.data(), dec_out.size(), S, nullptr, sc, req_d - 1u,
+                          nullptr) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(w2[0] == 0x1111u && w2[1] == 0x2222u);
+                for (uint8_t b : sc_raw) CHECK(b == 0xA5u);
+
+                CHECK(serval_fountain_encoder_emit_repair_const(
+                          enc.get(), 0u, out2.data(), max_w, &w1, sc, req_1) == SERVAL_STATUS_OK);
+                CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                          enc.get(), 0u, 2u, optrs2, nullptr, w2, nullptr, sc, req_b) ==
+                      SERVAL_STATUS_OK);
+                CHECK(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                          enc.get(), 0u, 2u, out2.data(), out2.size(), max_w, w2, nullptr, sc,
+                          req_b) == SERVAL_STATUS_OK);
+                CHECK(serval_fountain_encoder_emit_repair_set_const(
+                          enc.get(), sidxs, 2u, optrs2, nullptr, w2, nullptr, sc, req_s) ==
+                      SERVAL_STATUS_OK);
+                CHECK(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                          enc.get(), sidxs, 2u, out2.data(), out2.size(), max_w, w2, nullptr, sc,
+                          req_s) == SERVAL_STATUS_OK);
+                CHECK(serval_fountain_decode_block(
+                          k_case, S, nullptr, pids.data(), pptrs.data(), nullptr, k_case,
+                          doptrs.data(), k_case, nullptr, sc, req_d, nullptr) == SERVAL_STATUS_OK);
+                CHECK(serval_fountain_decode_block_contiguous(
+                          k_case, S, nullptr, pids.data(), src.data(), src.size(), S, nullptr,
+                          k_case, dec_out.data(), dec_out.size(), S, nullptr, sc, req_d,
+                          nullptr) == SERVAL_STATUS_OK);
+            }
+        }
+
+        // Zero-work aliasing checks MUST execute BEFORE early OK / NEED_MORE_PACKETS returns,
+        // while preserving valid scratch == NULL / disjoint small scratch early returns.
+        {
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(2u, 1u, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            const uint8_t s2[2] = {0x11u, 0x22u};
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), s2, sizeof(s2), 0u) == SERVAL_STATUS_OK);
+            uint8_t tiny[4] = {0x5Au, 0x5Au, 0x5Au, 0x5Au};
+
+            // scratch overlapping enc handle rejected on count == 0 across all 4 const batch/set APIs
+            void* bad_enc_sc = const_cast<void*>(static_cast<const void*>(enc.get()));
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 0u, nullptr, nullptr, nullptr, nullptr, bad_enc_sc, 1u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                      enc.get(), 0u, 0u, nullptr, 0u, 0u, nullptr, nullptr, bad_enc_sc, 1u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_set_const(
+                      enc.get(), nullptr, 0u, nullptr, nullptr, nullptr, nullptr, bad_enc_sc, 1u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                      enc.get(), nullptr, 0u, nullptr, 0u, 0u, nullptr, nullptr, bad_enc_sc, 1u) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            // Disjoint NULL and non-NULL zero/small scratch succeed on count == 0 without touching tiny
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_emit_repair_batch_const(
+                      enc.get(), 0u, 0u, nullptr, nullptr, nullptr, nullptr, tiny, 0u) ==
+                  SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                      enc.get(), 0u, 0u, nullptr, 0u, 0u, nullptr, nullptr, tiny, 1u) ==
+                  SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_emit_repair_set_const(
+                      enc.get(), nullptr, 0u, nullptr, nullptr, nullptr, nullptr, tiny, 1u) ==
+                  SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_emit_repair_set_contiguous_const(
+                      enc.get(), nullptr, 0u, nullptr, 0u, 0u, nullptr, nullptr, tiny, 1u) ==
+                  SERVAL_STATUS_OK);
+            for (uint8_t b : tiny) CHECK(b == 0x5Au);
+
+            // Stateless decode packet_count == 0: reject scratch/out_stats/cfg overlap BEFORE NEED_MORE_PACKETS
+            serval_fountain_config_t fcfg{};
+            serval_fountain_config_default(&fcfg);
+            alignas(64) uint8_t ov_buf[256];
+            std::memset(ov_buf, 0xA5, sizeof(ov_buf));
+            auto* stats_in_sc = reinterpret_cast<serval_fountain_decode_stats_t*>(ov_buf + 64u);
+            auto* cfg_in_sc = reinterpret_cast<serval_fountain_config_t*>(ov_buf + 64u);
+            std::memcpy(cfg_in_sc, &fcfg, sizeof(fcfg));
+            serval_fountain_decode_stats_t sep_stats{};
+            CHECK(serval_fountain_decode_block(
+                      2u, 1u, &fcfg, nullptr, nullptr, nullptr, 0u, nullptr, 2u, nullptr,
+                      ov_buf, sizeof(ov_buf), stats_in_sc) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decode_block_contiguous(
+                      2u, 1u, &fcfg, nullptr, nullptr, 0u, 0u, nullptr, 0u, nullptr, 0u, 0u,
+                      nullptr, ov_buf, sizeof(ov_buf), stats_in_sc) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decode_block(
+                      2u, 1u, cfg_in_sc, nullptr, nullptr, nullptr, 0u, nullptr, 2u, nullptr,
+                      ov_buf, sizeof(ov_buf), &sep_stats) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_decode_block_contiguous(
+                      2u, 1u, cfg_in_sc, nullptr, nullptr, 0u, 0u, nullptr, 0u, nullptr, 0u, 0u,
+                      nullptr, ov_buf, sizeof(ov_buf), &sep_stats) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            // Valid disjoint NULL and non-NULL 0/small scratch return NEED_MORE_PACKETS (Go/Rust contract)
+            CHECK(serval_fountain_decode_block(
+                      2u, 1u, &fcfg, nullptr, nullptr, nullptr, 0u, nullptr, 2u, nullptr,
+                      nullptr, 0u, &sep_stats) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            CHECK(serval_fountain_decode_block_contiguous(
+                      2u, 1u, &fcfg, nullptr, nullptr, 0u, 0u, nullptr, 0u, nullptr, 0u, 0u,
+                      nullptr, nullptr, 0u, &sep_stats) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            CHECK(serval_fountain_decode_block(
+                      2u, 1u, &fcfg, nullptr, nullptr, nullptr, 0u, nullptr, 2u, nullptr,
+                      tiny, 0u, &sep_stats) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            CHECK(serval_fountain_decode_block_contiguous(
+                      2u, 1u, &fcfg, nullptr, nullptr, 0u, 0u, nullptr, 0u, nullptr, 0u, 0u,
+                      nullptr, tiny, 1u, &sep_stats) == SERVAL_STATUS_NEED_MORE_PACKETS);
+        }
+    }
+
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+    // 6. a63-6 P2-1: Single-repair parallel dispatch on mutable emit_repair AND count==1 const batch!
+    {
+        ScopedHooksCleanup cleanup;
+        static std::atomic<uint64_t> s_disp_events{0u};
+        auto obs = [](void*, uint64_t, uint32_t, size_t, size_t, size_t, size_t, uint64_t, int is_exit) {
+            if (is_exit == 0) {
+                s_disp_events.fetch_add(1u, std::memory_order_relaxed);
+            }
+        };
+
+        constexpr uint32_t K = 1024u;
+        constexpr size_t S = 1408u;
+        serval_fountain_config_t fcfg{};
+        serval_fountain_config_default(&fcfg);
+        fcfg.num_threads = 4u;
+
+        ScopedThreadPool pool4;
+        REQUIRE(serval_thread_pool_create(4u, pool4.out()) == SERVAL_STATUS_OK);
+        ScopedFountainEncoder enc;
+        REQUIRE(serval_fountain_encoder_create_with_pool(
+                    K, S, &fcfg, SERVAL_FOUNTAIN_CACHE_MINIMAL, pool4.get(), enc.out()) ==
+                SERVAL_STATUS_OK);
+        std::vector<uint8_t> src(static_cast<size_t>(K) * S);
+        fill_pattern(src.data(), src.size(), 4405u);
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                    enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+        const uint32_t r_idx = 65536u;
+        const size_t wire = serval_fountain_repair_wire_bytes_for_index(S, K, r_idx);
+        std::vector<uint8_t> ref(wire, 0u);
+        std::vector<uint8_t> out(wire, 0u);
+        size_t got_w = 0u;
+
+        serval_c_test_set_dispatch_observer(obs, nullptr);
+
+        s_disp_events.store(0u, std::memory_order_relaxed);
+        REQUIRE(serval_fountain_encoder_emit_repair_const(
+                    enc.get(), r_idx, ref.data(), ref.size(), &got_w, nullptr, 0u) ==
+                SERVAL_STATUS_OK);
+        CHECK(got_w == wire);
+        CHECK(s_disp_events.load(std::memory_order_relaxed) == 0u);
+
+        s_disp_events.store(0u, std::memory_order_relaxed);
+        REQUIRE(serval_fountain_encoder_emit_repair(
+                    enc.get(), r_idx, out.data(), out.size(), &got_w) == SERVAL_STATUS_OK);
+        CHECK(got_w == wire && std::memcmp(out.data(), ref.data(), wire) == 0);
+        CHECK(s_disp_events.load(std::memory_order_relaxed) > 0u);
+
+        const size_t sc_b1 =
+            serval_fountain_encoder_const_emit_batch_scratch_bytes(K, S, 1u, 4u);
+        std::vector<uint8_t> sc(sc_b1, 0u);
+        uint8_t* op[1] = {out.data()};
+        size_t ow[1] = {0u};
+        std::fill(out.begin(), out.end(), 0u);
+        s_disp_events.store(0u, std::memory_order_relaxed);
+        REQUIRE(serval_fountain_encoder_emit_repair_batch_const(
+                    enc.get(), r_idx, 1u, op, nullptr, ow, pool4.get(), sc.data(), sc.size()) ==
+                SERVAL_STATUS_OK);
+        CHECK(ow[0] == wire && std::memcmp(out.data(), ref.data(), wire) == 0);
+        CHECK(s_disp_events.load(std::memory_order_relaxed) > 0u);
+
+        std::fill(out.begin(), out.end(), 0u);
+        ow[0] = 0u;
+        s_disp_events.store(0u, std::memory_order_relaxed);
+        REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous_const(
+                    enc.get(), r_idx, 1u, out.data(), out.size(), wire, ow, pool4.get(), sc.data(),
+                    sc.size()) == SERVAL_STATUS_OK);
+        CHECK(ow[0] == wire && std::memcmp(out.data(), ref.data(), wire) == 0);
+        CHECK(s_disp_events.load(std::memory_order_relaxed) > 0u);
+
+        serval_c_test_set_dispatch_observer(nullptr, nullptr);
+    }
+#endif
+
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS) && defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && \
+    CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+    // 7. 7A-P1-01 + a63-3 A3 + a63-6 P1-2: Zero hot-path heap allocations across all 4 C handles
+    //    verified with AlignedAllocTestHooks armed to count AND hard-fail every allocation!
+    {
+        static std::atomic<uint64_t> s_alloc_attempts{0u};
+        struct ScopedDenyAllocs {
+            ScopedDenyAllocs() noexcept {
+                s_alloc_attempts.store(0u, std::memory_order_relaxed);
+                serval::detail::AlignedAllocTestHooks h{};
+                h.fail = [](size_t, size_t) noexcept -> bool {
+                    s_alloc_attempts.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                };
+                serval::detail::set_aligned_alloc_test_hooks(h);
+            }
+            ~ScopedDenyAllocs() noexcept {
+                serval::detail::set_aligned_alloc_test_hooks({});
+            }
+            uint64_t attempts() const noexcept {
+                return s_alloc_attempts.load(std::memory_order_relaxed);
+            }
+        };
+
+        // (a) Exact 7A-P1-01 minimal reproducer: K=1, S=1 first & repeated pointer-form decode
+        {
+            ScopedFountainDecoder fdec;
+            REQUIRE(serval_fountain_decoder_create(1u, 1u, nullptr, fdec.out()) == SERVAL_STATUS_OK);
+            const uint8_t pkt0 = 0x7Bu;
+            uint8_t out0 = 0u;
+            uint8_t* optr[1] = {&out0};
+            {
+                ScopedDenyAllocs deny;
+                CHECK(serval_fountain_decoder_add_packet(fdec.get(), 0u, &pkt0, 1u) ==
+                      SERVAL_STATUS_OK);
+                CHECK(serval_fountain_decoder_decode(fdec.get(), optr, 1u) == SERVAL_STATUS_OK);
+                CHECK(out0 == 0x7Bu);
+                out0 = 0u;
+                CHECK(serval_fountain_decoder_decode(fdec.get(), optr, 1u) == SERVAL_STATUS_OK);
+                CHECK(out0 == 0x7Bu);
+                CHECK(deny.attempts() == 0u);
+            }
+            REQUIRE(serval_fountain_decoder_reset(fdec.get(), 64u, 17u, nullptr) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> src64(64u * 17u);
+            fill_pattern(src64.data(), src64.size(), 4406u);
+            std::vector<uint8_t> rec64(64u * 17u, 0u);
+            std::vector<uint32_t> pids64(64u);
+            std::vector<const uint8_t*> in64(64u);
+            std::vector<uint8_t*> out64(64u);
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                pids64[i] = i;
+                in64[i] = src64.data() + static_cast<size_t>(i) * 17u;
+                out64[i] = rec64.data() + static_cast<size_t>(i) * 17u;
+            }
+            {
+                ScopedDenyAllocs deny;
+                CHECK(serval_fountain_decoder_reset(fdec.get(), 512u, 17u, nullptr) ==
+                      SERVAL_STATUS_OUT_OF_MEMORY);
+                CHECK(deny.attempts() > 0u);
+            }
+            CHECK(serval_fountain_decoder_source_count(fdec.get()) == 64u);
+            {
+                ScopedDenyAllocs deny;
+                CHECK(serval_fountain_decoder_reset(fdec.get(), 64u, 17u, nullptr) ==
+                      SERVAL_STATUS_OK);
+                CHECK(serval_fountain_decoder_decode_block(
+                          fdec.get(), pids64.data(), in64.data(), nullptr, 64u, out64.data(), 64u) ==
+                      SERVAL_STATUS_OK);
+                CHECK(std::memcmp(rec64.data(), src64.data(), src64.size()) == 0);
+                CHECK(deny.attempts() == 0u);
+            }
+            // Full fountain-decoder zero-allocation sweep across K in {1, 4, 16, 64, 256}
+            // (matching the {1, 4, 16, 64, 256} sweeps on the other 3 codec handles).
+            for (uint32_t k_cnt : {1u, 4u, 16u, 64u, 256u}) {
+                constexpr size_t kS = 19u;
+                ScopedFountainDecoder kd;
+                REQUIRE(serval_fountain_decoder_create(k_cnt, kS, nullptr, kd.out()) ==
+                        SERVAL_STATUS_OK);
+                std::vector<uint8_t> ksrc(static_cast<size_t>(k_cnt) * kS);
+                fill_pattern(ksrc.data(), ksrc.size(), 4450u + k_cnt);
+                std::vector<uint8_t> krec(static_cast<size_t>(k_cnt) * kS, 0u);
+                std::vector<uint32_t> kpids(k_cnt);
+                std::vector<const uint8_t*> kin(k_cnt);
+                std::vector<uint8_t*> kout(k_cnt);
+                for (uint32_t i = 0u; i < k_cnt; ++i) {
+                    kpids[i] = i;
+                    kin[i] = ksrc.data() + static_cast<size_t>(i) * kS;
+                    kout[i] = krec.data() + static_cast<size_t>(i) * kS;
+                }
+                ScopedDenyAllocs deny;
+                for (uint32_t i = 0u; i < k_cnt; ++i) {
+                    CHECK(serval_fountain_decoder_add_packet(kd.get(), kpids[i], kin[i], kS) ==
+                          SERVAL_STATUS_OK);
+                }
+                CHECK(serval_fountain_decoder_decode(kd.get(), kout.data(), k_cnt) ==
+                      SERVAL_STATUS_OK);
+                CHECK(std::memcmp(krec.data(), ksrc.data(), ksrc.size()) == 0);
+                std::fill(krec.begin(), krec.end(), 0u);
+                CHECK(serval_fountain_decoder_reset(kd.get(), k_cnt, kS, nullptr) ==
+                      SERVAL_STATUS_OK);
+                CHECK(serval_fountain_decoder_decode_block(
+                          kd.get(), kpids.data(), kin.data(), nullptr, k_cnt, kout.data(), k_cnt) ==
+                      SERVAL_STATUS_OK);
+                CHECK(std::memcmp(krec.data(), ksrc.data(), ksrc.size()) == 0);
+                CHECK(deny.attempts() == 0u);
+            }
+        }
+
+        // (b) Mode 1 encoder batch/batch_contiguous for counts {1, 4, 16, 64, 256, 16, 256}
+        {
+            constexpr uint32_t K = 16u;
+            constexpr size_t S = 24u;
+            ScopedFountainEncoder fenc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, fenc.out()) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> src(K * S);
+            fill_pattern(src.data(), src.size(), 4407u);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        fenc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            std::vector<uint8_t> out_buf(256u * max_w, 0u);
+            std::vector<uint8_t*> out_ptrs(256u);
+            std::vector<size_t> out_lens(256u, 0u);
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                out_ptrs[i] = out_buf.data() + static_cast<size_t>(i) * max_w;
+            }
+            {
+                ScopedDenyAllocs deny;
+                for (uint32_t cnt : {1u, 4u, 16u, 64u, 256u, 16u, 256u}) {
+                    CHECK(serval_fountain_encoder_emit_repair_batch(
+                              fenc.get(), 0u, cnt, out_ptrs.data(), nullptr, out_lens.data()) ==
+                          SERVAL_STATUS_OK);
+                    CHECK(serval_fountain_encoder_emit_repair_batch_contiguous(
+                              fenc.get(), 0u, cnt, out_buf.data(), cnt * max_w, max_w,
+                              out_lens.data()) == SERVAL_STATUS_OK);
+                }
+                CHECK(deny.attempts() == 0u);
+            }
+            CHECK(serval_c_test_fountain_encoder_ptrs_cleared(fenc.get()) == 1);
+        }
+
+        // (c) Mode 2 stream encoder & decoder batch wrappers for counts {1, 4, 16, 64, 256, 16, 256}
+        {
+            serval_stream_config_t scfg{};
+            serval_stream_config_default(&scfg);
+            scfg.window_size = 16u;
+            scfg.packet_bytes = 24u;
+            scfg.parity_field = SERVAL_STREAM_PARITY_GF16;
+
+            ScopedStreamEncoder senc;
+            ScopedStreamDecoder sdec;
+            REQUIRE(serval_stream_encoder_create(&scfg, senc.out()) == SERVAL_STATUS_OK);
+            REQUIRE(serval_stream_decoder_create(&scfg, nullptr, nullptr, sdec.out()) ==
+                    SERVAL_STATUS_OK);
+            const size_t rwire = serval_stream_encoder_repair_wire_bytes(senc.get());
+            std::vector<uint8_t> src(16u * scfg.packet_bytes);
+            fill_pattern(src.data(), src.size(), 4408u);
+            for (uint64_t q = 0u; q < 16u; ++q) {
+                REQUIRE(serval_stream_encoder_add_source_packet(
+                            senc.get(), q, src.data() + q * scfg.packet_bytes, scfg.packet_bytes) ==
+                        SERVAL_STATUS_OK);
+                REQUIRE(serval_stream_decoder_add_source_packet(
+                            sdec.get(), q, src.data() + q * scfg.packet_bytes, scfg.packet_bytes) ==
+                        SERVAL_STATUS_OK);
+            }
+
+            std::vector<uint8_t> rbuf(256u * rwire, 0u);
+            std::vector<uint8_t*> rptrs(256u);
+            std::vector<const uint8_t*> crptrs(256u);
+            std::vector<serval_stream_repair_header_t> rhdrs(256u);
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                rptrs[i] = rbuf.data() + static_cast<size_t>(i) * rwire;
+                crptrs[i] = rptrs[i];
+            }
+            {
+                ScopedDenyAllocs deny;
+                for (uint32_t cnt : {1u, 4u, 16u, 64u, 256u, 16u, 256u}) {
+                    CHECK(serval_stream_encoder_emit_repair_batch(
+                              senc.get(), cnt, rptrs.data(), nullptr, rhdrs.data()) ==
+                          SERVAL_STATUS_OK);
+                    CHECK(serval_stream_decoder_add_repair_batch(
+                              sdec.get(), rhdrs.data(), crptrs.data(), nullptr, cnt) ==
+                          SERVAL_STATUS_OK);
+                    CHECK(serval_stream_encoder_emit_repair_batch_contiguous(
+                              senc.get(), cnt, rbuf.data(), cnt * rwire, rwire, rhdrs.data()) ==
+                          SERVAL_STATUS_OK);
+                    CHECK(serval_stream_decoder_add_repair_batch_contiguous(
+                              sdec.get(), rhdrs.data(), rbuf.data(), cnt * rwire, rwire, cnt) ==
+                          SERVAL_STATUS_OK);
+                }
+                CHECK(deny.attempts() == 0u);
+            }
+            CHECK(serval_c_test_stream_encoder_ptrs_cleared(senc.get()) == 1);
+            CHECK(serval_c_test_stream_decoder_ptrs_cleared(sdec.get()) == 1);
+        }
+    }
+#endif
+}
+
+void test_wave_d_c_abi() {
+    std::printf("[Test 17] Wave D C99 ABI (F3-Alt, F2-A, 7.4a, 7.5a — Functional, Adversarial, TSan & Zero-Alloc)...\n");
+
+    // 1. Frozen ABI layout stability & mode naming
+    static_assert(sizeof(serval_fountain_config_t) == 24u,
+                  "serval_fountain_config_t MUST remain 24 B immutable");
+    static_assert(sizeof(serval_random_repair_index_mode_t) == 4u,
+                  "serval_random_repair_index_mode_t MUST be 32-bit");
+    CHECK_STR_EQ(serval_random_repair_index_mode_name(SERVAL_RANDOM_REPAIR_INDEX_BALANCED), "Balanced");
+    CHECK_STR_EQ(serval_random_repair_index_mode_name(SERVAL_RANDOM_REPAIR_INDEX_FAST), "Fast");
+    CHECK_STR_EQ(serval_random_repair_index_mode_name(SERVAL_RANDOM_REPAIR_INDEX_COMPACT), "Compact");
+    CHECK_STR_EQ(serval_random_repair_index_mode_name(3u), "Unknown");
+    CHECK_STR_EQ(serval_random_repair_index_mode_name(0xFFFFFFFFu), "Unknown");
+
+    // 2. F3-Alt: workspace_bytes_ex, create_ex, reset_ex, incremental_epoch_rebase
+    {
+        serval_fountain_config_t cfg{};
+        serval_fountain_config_default(&cfg);
+
+        // Invalid boolean values rejected strictly
+        CHECK(serval_fountain_encoder_workspace_bytes_ex(512u, 1408u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, -1) == 0u);
+        CHECK(serval_fountain_encoder_workspace_bytes_ex(512u, 1408u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 2) == 0u);
+        CHECK(serval_fountain_encoder_workspace_bytes_ex(512u, 1408u, &cfg, 99u, 1) == 0u);
+        CHECK(serval_fountain_encoder_workspace_bytes_ex(0u, 1408u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 1) == 0u);
+        CHECK(serval_fountain_encoder_workspace_bytes_ex(512u, 0u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 1) == 0u);
+
+        // +0 B parity when incremental_epoch_rebase == 0 across all 3 policies
+        for (serval_fountain_cache_policy_t pol :
+             {SERVAL_FOUNTAIN_CACHE_FULL, SERVAL_FOUNTAIN_CACHE_NO_DFS, SERVAL_FOUNTAIN_CACHE_MINIMAL}) {
+            const size_t base_ws = serval_fountain_encoder_workspace_bytes_with_policy(512u, 67u, &cfg, pol);
+            const size_t ex0_ws = serval_fountain_encoder_workspace_bytes_ex(512u, 67u, &cfg, pol, 0);
+            const size_t ex1_ws = serval_fountain_encoder_workspace_bytes_ex(512u, 67u, &cfg, pol, 1);
+            CHECK(base_ws > 0u);
+            CHECK(ex0_ws == base_ws);
+            if (pol == SERVAL_FOUNTAIN_CACHE_MINIMAL) {
+                CHECK(ex1_ws == base_ws);
+            } else {
+                CHECK(ex1_ws > base_ws);
+            }
+        }
+
+        // NULL-safe getter & adversarial create_ex / reset_ex
+        CHECK(serval_fountain_encoder_incremental_epoch_rebase(nullptr) == 0);
+        {
+            ScopedSentinelOut<serval_fountain_encoder_t, &serval_fountain_encoder_destroy> bad;
+            CHECK(serval_fountain_encoder_create_ex(
+                      16u, 32u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 2, nullptr, bad.arm()) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(bad.is_null());
+        }
+        {
+            ScopedSentinelOut<serval_fountain_encoder_t, &serval_fountain_encoder_destroy> bad;
+            CHECK(serval_fountain_encoder_create_ex(
+                      16u, 32u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, -1, nullptr, bad.arm()) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(bad.is_null());
+        }
+        CHECK(serval_fountain_encoder_create_ex(
+                  16u, 32u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 1, nullptr, nullptr) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        // Overlap between out_enc and cfg must leave underlying cfg bytes untouched (no strict-aliasing UB)
+        {
+            alignas(alignof(serval_fountain_encoder_t*)) serval_fountain_config_t ov_cfg = cfg;
+            uint8_t ov_snap[sizeof(ov_cfg)];
+            std::memcpy(ov_snap, &ov_cfg, sizeof(ov_cfg));
+            CHECK(serval_fountain_encoder_create_ex(
+                      16u, 32u, &ov_cfg, SERVAL_FOUNTAIN_CACHE_FULL, 1, nullptr,
+                      reinterpret_cast<serval_fountain_encoder_t**>(&ov_cfg)) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(&ov_cfg, ov_snap, sizeof(ov_cfg)) == 0);
+        }
+
+        // Full completed Tier-3 epoch + boundary-straddling batch (FULL and NO_DFS),
+        // legacy reset/reset_with_policy preservation (both 0 and 1), OOM rollback, and workspace shrink
+        constexpr uint32_t K = 512u;
+        constexpr size_t S = 67u;  // odd S
+        const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+        std::vector<uint8_t> src(K * S);
+        fill_pattern(src.data(), src.size(), 9001u);
+
+        ScopedThreadPool pool2;
+        REQUIRE(serval_thread_pool_create(2u, pool2.out()) == SERVAL_STATUS_OK);
+
+        ScopedFountainEncoder enc_ref;
+        REQUIRE(serval_fountain_encoder_create_ex(
+                    K, S, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 0, pool2.get(), enc_ref.out()) ==
+                SERVAL_STATUS_OK);
+        CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_ref.get()) == 0);
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                    enc_ref.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+        for (serval_fountain_cache_policy_t pol :
+             {SERVAL_FOUNTAIN_CACHE_FULL, SERVAL_FOUNTAIN_CACHE_NO_DFS}) {
+            ScopedFountainEncoder enc_inc;
+            REQUIRE(serval_fountain_encoder_create_ex(
+                        K, S, &cfg, pol, 1, pool2.get(), enc_inc.out()) == SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 1);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc_inc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            // Failed reset_ex (bad bool) leaves finalized encoder intact
+            CHECK(serval_fountain_encoder_reset_ex(enc_inc.get(), K, S, nullptr, pol, 5) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(serval_fountain_encoder_finalized(enc_inc.get()) == 1);
+            CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 1);
+
+            // Drive a FULL Tier-3 epoch 1 (coord 0x10000..0x1FFFB) in 256-packet batches so
+            // incremental background rebase completes epoch 2, then emit a boundary-straddling
+            // 8-packet batch (coord 0x1FFFC..0x20003) + single continuation (coord 0x20004),
+            // plus an epoch-3 verification probe!
+            std::vector<uint8_t> batch_buf(256u * max_w, 0u);
+            std::vector<uint8_t> ref_buf(max_w, 0u);
+            std::vector<uint8_t> got_buf(max_w, 0u);
+            const uint32_t ep1_base = 65536u - K;  // coord 0x10000
+            for (uint32_t off = 0u; off < 65280u; off += 256u) {
+                REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                            enc_inc.get(), ep1_base + off, 256u, batch_buf.data(), batch_buf.size(),
+                            max_w, nullptr) == SERVAL_STATUS_OK);
+                if (off == 0u || off == 32768u || off == 65024u) {
+                    for (uint32_t j : {0u, 127u, 255u}) {
+                        size_t rw = 0u;
+                        REQUIRE(serval_fountain_encoder_emit_repair_const(
+                                    enc_ref.get(), ep1_base + off + j, ref_buf.data(), max_w, &rw,
+                                    nullptr, 0u) == SERVAL_STATUS_OK);
+                        CHECK(rw == max_w);
+                        CHECK(std::memcmp(batch_buf.data() + j * max_w, ref_buf.data(), max_w) == 0);
+                    }
+                }
+            }
+            // Finish 0x1FF00..0x1FFFB (252 packets)
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        enc_inc.get(), ep1_base + 65280u, 252u, batch_buf.data(), 252u * max_w,
+                        max_w, nullptr) == SERVAL_STATUS_OK);
+            // Boundary-straddling batch: coord 0x1FFFC..0x20003 (4 in epoch 1, 4 in epoch 2)
+            const uint32_t straddle_r = ep1_base + 65532u;
+            REQUIRE(serval_fountain_encoder_emit_repair_batch_contiguous(
+                        enc_inc.get(), straddle_r, 8u, batch_buf.data(), 8u * max_w,
+                        max_w, nullptr) == SERVAL_STATUS_OK);
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                size_t rw = 0u;
+                REQUIRE(serval_fountain_encoder_emit_repair_const(
+                            enc_ref.get(), straddle_r + j, ref_buf.data(), max_w, &rw,
+                            nullptr, 0u) == SERVAL_STATUS_OK);
+                CHECK(rw == max_w);
+                CHECK(std::memcmp(batch_buf.data() + j * max_w, ref_buf.data(), max_w) == 0);
+            }
+            // Single-packet continuation right after boundary (coord 0x20004) + epoch 3 probe
+            for (uint32_t r_probe : {straddle_r + 8u, 3u * 65536u - K + 17u}) {
+                size_t gw = 0u, rw = 0u;
+                REQUIRE(serval_fountain_encoder_emit_repair(
+                            enc_inc.get(), r_probe, got_buf.data(), max_w, &gw) == SERVAL_STATUS_OK);
+                REQUIRE(serval_fountain_encoder_emit_repair_const(
+                            enc_ref.get(), r_probe, ref_buf.data(), max_w, &rw, nullptr, 0u) ==
+                        SERVAL_STATUS_OK);
+                CHECK(gw == rw);
+                CHECK(rw == max_w);
+                CHECK(std::memcmp(got_buf.data(), ref_buf.data(), rw) == 0);
+            }
+
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS) && defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && \
+    CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+            // Constant-(K, S, policy) OOM rollback on valid reset_ex(..., 0) + workspace shrink!
+            {
+                const size_t ws_cap_on = serval_c_test_fountain_encoder_ws_capacity(enc_inc.get());
+                REQUIRE(ws_cap_on > 0u);
+                {
+                    serval::detail::AlignedAllocTestHooks oom{};
+                    oom.fail = [](size_t, size_t) noexcept -> bool { return true; };
+                    serval::detail::set_aligned_alloc_test_hooks(oom);
+                    const serval_status_t oom_st = serval_fountain_encoder_reset_ex(
+                        enc_inc.get(), K, S, nullptr, pol, 0);
+                    serval::detail::set_aligned_alloc_test_hooks({});
+                    CHECK(oom_st == SERVAL_STATUS_OUT_OF_MEMORY);
+                }
+                // Prior finalized state, capacity, policy, flag, and emission stay 100% intact!
+                CHECK(serval_c_test_fountain_encoder_ws_capacity(enc_inc.get()) == ws_cap_on);
+                CHECK(serval_fountain_encoder_finalized(enc_inc.get()) == 1);
+                CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 1);
+                serval_fountain_cache_policy_t pol_after = SERVAL_FOUNTAIN_CACHE_MINIMAL;
+                CHECK(serval_fountain_encoder_cache_policy(enc_inc.get(), &pol_after) == SERVAL_STATUS_OK);
+                CHECK(pol_after == pol);
+                size_t gw = 0u, rw = 0u;
+                REQUIRE(serval_fountain_encoder_emit_repair(
+                            enc_inc.get(), straddle_r + 8u, got_buf.data(), max_w, &gw) ==
+                        SERVAL_STATUS_OK);
+                REQUIRE(serval_fountain_encoder_emit_repair_const(
+                            enc_ref.get(), straddle_r + 8u, ref_buf.data(), max_w, &rw,
+                            nullptr, 0u) == SERVAL_STATUS_OK);
+                CHECK(gw == rw);
+                CHECK(std::memcmp(got_buf.data(), ref_buf.data(), rw) == 0);
+
+                // Disabling rebase on constant (K, S, policy) strictly shrinks workspace capacity!
+                REQUIRE(serval_fountain_encoder_reset_ex(enc_inc.get(), K, S, nullptr, pol, 0) ==
+                        SERVAL_STATUS_OK);
+                CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 0);
+                const size_t ws_cap_off = serval_c_test_fountain_encoder_ws_capacity(enc_inc.get());
+                CHECK(ws_cap_off > 0u);
+                CHECK(ws_cap_off < ws_cap_on);
+                // Re-enable 0 -> 1 via reset_ex
+                REQUIRE(serval_fountain_encoder_reset_ex(enc_inc.get(), K, S, nullptr, pol, 1) ==
+                        SERVAL_STATUS_OK);
+                CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 1);
+                CHECK(serval_c_test_fountain_encoder_ws_capacity(enc_inc.get()) >= ws_cap_on);
+            }
+#endif
+
+            // reset() and reset_with_policy() preserve flag == 1, toggle 1 -> 0, preserve flag == 0,
+            // and toggle 0 -> 1 cleanly via reset_ex
+            REQUIRE(serval_fountain_encoder_reset(enc_inc.get(), 16u, 32u, nullptr) == SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 1);
+            REQUIRE(serval_fountain_encoder_reset_with_policy(
+                        enc_inc.get(), 16u, 32u, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL) ==
+                    SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 1);
+            REQUIRE(serval_fountain_encoder_reset_ex(
+                        enc_inc.get(), 16u, 32u, nullptr, pol, 0) == SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 0);
+            REQUIRE(serval_fountain_encoder_reset(enc_inc.get(), 16u, 32u, nullptr) == SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 0);
+            REQUIRE(serval_fountain_encoder_reset_with_policy(
+                        enc_inc.get(), 16u, 32u, nullptr, SERVAL_FOUNTAIN_CACHE_MINIMAL) ==
+                    SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 0);
+            REQUIRE(serval_fountain_encoder_reset_ex(
+                        enc_inc.get(), 16u, 32u, nullptr, pol, 1) == SERVAL_STATUS_OK);
+            CHECK(serval_fountain_encoder_incremental_epoch_rebase(enc_inc.get()) == 1);
+        }
+    }
+
+    // 3. F2-A: serval_fountain_random_repair_index_* (all 3 modes, K=1/17/512, adversarial & TSan)
+    {
+        CHECK(serval_fountain_random_repair_index_destroy(nullptr) == SERVAL_STATUS_OK);
+        CHECK(serval_fountain_random_repair_index_source_count(nullptr) == 0u);
+        CHECK(serval_fountain_random_repair_index_domain_size(nullptr) == 0u);
+        CHECK(serval_fountain_random_repair_index_packet_bytes(nullptr) == 0u);
+        {
+            serval_random_repair_index_mode_t m = SERVAL_RANDOM_REPAIR_INDEX_COMPACT;
+            CHECK(serval_fountain_random_repair_index_mode(nullptr, &m) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(m == SERVAL_RANDOM_REPAIR_INDEX_COMPACT);
+        }
+
+        // Sizing helper validation (invalid + valid non-zero across all 3 modes)
+        CHECK(serval_fountain_random_repair_index_workspace_bytes(0u, 64u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED) == 0u);
+        CHECK(serval_fountain_random_repair_index_workspace_bytes(16u, 0u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED) == 0u);
+        CHECK(serval_fountain_random_repair_index_workspace_bytes(16u, 64u, 3u) == 0u);
+        CHECK(serval_fountain_random_repair_index_workspace_bytes(512u, 67u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED) > 0u);
+        CHECK(serval_fountain_random_repair_index_workspace_bytes(512u, 67u, SERVAL_RANDOM_REPAIR_INDEX_FAST) > 0u);
+        CHECK(serval_fountain_random_repair_index_workspace_bytes(512u, 67u, SERVAL_RANDOM_REPAIR_INDEX_COMPACT) > 0u);
+        CHECK(serval_fountain_random_repair_index_init_scratch_bytes(16u, 64u, SERVAL_RANDOM_REPAIR_INDEX_FAST, 129u) == 0u);
+        CHECK(serval_fountain_random_repair_index_emit_scratch_bytes(16u, 64u, SERVAL_RANDOM_REPAIR_INDEX_COMPACT, 129u) == 0u);
+        CHECK(serval_fountain_random_repair_index_init_scratch_bytes(512u, 67u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, 0u) ==
+              serval_fountain_random_repair_index_init_scratch_bytes(512u, 67u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, 1u));
+        CHECK(serval_fountain_random_repair_index_emit_scratch_bytes(512u, 67u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, 0u) ==
+              serval_fountain_random_repair_index_emit_scratch_bytes(512u, 67u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, 1u));
+
+        // Adversarial create on unfinalized encoder, bad mode, bad scratch, overlap
+        ScopedFountainEncoder enc_unfin;
+        REQUIRE(serval_fountain_encoder_create(16u, 29u, nullptr, enc_unfin.out()) == SERVAL_STATUS_OK);
+        {
+            ScopedSentinelOut<serval_fountain_random_repair_index_t,
+                              &serval_fountain_random_repair_index_destroy>
+                bad;
+            CHECK(serval_fountain_random_repair_index_create(
+                      enc_unfin.get(), SERVAL_RANDOM_REPAIR_INDEX_BALANCED, nullptr, nullptr, 0u,
+                      bad.arm()) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(bad.is_null());
+        }
+        CHECK(serval_fountain_random_repair_index_create(
+                  enc_unfin.get(), SERVAL_RANDOM_REPAIR_INDEX_BALANCED, nullptr, nullptr, 0u,
+                  nullptr) == SERVAL_STATUS_INVALID_ARGUMENT);
+
+        ScopedThreadPool pool4;
+        REQUIRE(serval_thread_pool_create(4u, pool4.out()) == SERVAL_STATUS_OK);
+
+        // Test K=1 (direct fallback), K=17 (odd S=29), and K=512 (odd S=67, rational Hermite jets!)
+        struct KSCase { uint32_t k; size_t s; };
+        const KSCase cases[] = {{1u, 19u}, {17u, 29u}, {512u, 67u}};
+        for (const KSCase& tc : cases) {
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(tc.k, tc.s, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> src(static_cast<size_t>(tc.k) * tc.s);
+            fill_pattern(src.data(), src.size(), 9100u + tc.k);
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(tc.s);
+            const uint32_t max_rep = serval_fountain_max_repair_count(tc.k);
+            CHECK(serval_fountain_domain_size(tc.k) + (max_rep - 1u) == 0xFFFFFFFFu);
+            const uint32_t test_idxs[] = {
+                0u, 1u, 0x1234u, 0x10000u, 0x10001u, 0x234567u, max_rep - 1u
+            };
+
+            for (serval_random_repair_index_mode_t mode :
+                 {SERVAL_RANDOM_REPAIR_INDEX_BALANCED, SERVAL_RANDOM_REPAIR_INDEX_FAST,
+                  SERVAL_RANDOM_REPAIR_INDEX_COMPACT}) {
+                const size_t req_init = serval_fountain_random_repair_index_init_scratch_bytes(
+                    tc.k, tc.s, mode, 4u);
+                const size_t req_emit = serval_fountain_random_repair_index_emit_scratch_bytes(
+                    tc.k, tc.s, mode, 4u);
+                REQUIRE(req_init > 0u);
+                REQUIRE(req_emit > 0u);
+
+                // Undersized init_scratch -> WORKSPACE_TOO_SMALL touching 0 bytes
+                if (tc.k == 17u && mode == SERVAL_RANDOM_REPAIR_INDEX_BALANCED) {
+                    std::vector<uint8_t> tiny(req_init - 1u, 0x5Au);
+                    std::vector<uint8_t> snap = tiny;
+                    ScopedSentinelOut<serval_fountain_random_repair_index_t,
+                                      &serval_fountain_random_repair_index_destroy>
+                        bad;
+                    CHECK(serval_fountain_random_repair_index_create(
+                              enc.get(), mode, pool4.get(), tiny.data(), tiny.size(), bad.arm()) ==
+                          SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                    CHECK(bad.is_null());
+                    CHECK(tiny == snap);
+
+                    // Bad mode & non-zero scratch_bytes with NULL scratch
+                    CHECK(serval_fountain_random_repair_index_create(
+                              enc.get(), 77u, nullptr, nullptr, 0u, bad.arm()) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(bad.is_null());
+                    CHECK(serval_fountain_random_repair_index_create(
+                              enc.get(), mode, nullptr, nullptr, 64u, bad.arm()) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(bad.is_null());
+
+                    // out_index overlapping init_scratch leaves underlying bytes untouched (no strict-aliasing UB)
+                    std::vector<uint8_t> ov_buf(req_init + 64u, 0xA5u);
+                    std::vector<uint8_t> ov_snap = ov_buf;
+                    CHECK(serval_fountain_random_repair_index_create(
+                              enc.get(), mode, nullptr, ov_buf.data(), req_init,
+                              reinterpret_cast<serval_fountain_random_repair_index_t**>(ov_buf.data())) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(ov_buf == ov_snap);
+                }
+
+                // Unaligned (+1) external init_scratch
+                std::vector<uint8_t> init_sc(req_init + 1u, 0xCDu);
+                ScopedFountainRandomRepairIndex ridx;
+                REQUIRE(serval_fountain_random_repair_index_create(
+                            enc.get(), mode, pool4.get(), init_sc.data() + 1u, req_init, ridx.out()) ==
+                        SERVAL_STATUS_OK);
+                CHECK(serval_fountain_random_repair_index_source_count(ridx.get()) == tc.k);
+                CHECK(serval_fountain_random_repair_index_domain_size(ridx.get()) ==
+                      serval_fountain_domain_size(tc.k));
+                CHECK(serval_fountain_random_repair_index_packet_bytes(ridx.get()) == tc.s);
+                serval_random_repair_index_mode_t qm = 99u;
+                CHECK(serval_fountain_random_repair_index_mode(ridx.get(), &qm) == SERVAL_STATUS_OK);
+                CHECK(qm == mode);
+                CHECK(serval_fountain_random_repair_index_mode(ridx.get(), nullptr) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(serval_fountain_random_repair_index_mode(
+                          ridx.get(),
+                          reinterpret_cast<serval_random_repair_index_mode_t*>(ridx.get())) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                // P1-2: out_mode overlapping borrowed parent encoder must be rejected!
+                CHECK(serval_fountain_random_repair_index_mode(
+                          ridx.get(),
+                          reinterpret_cast<serval_random_repair_index_mode_t*>(enc.get())) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                if (tc.k == 17u) {
+                    // Raw UINT32_MAX exceeds max_rep on non-pow2 K=17 -> CAPACITY_EXCEEDED
+                    std::vector<uint8_t> tmp_out(max_w, 0u);
+                    CHECK(serval_fountain_random_repair_index_emit_repair(
+                              ridx.get(), 0xFFFFFFFFu, tmp_out.data(), max_w, nullptr, nullptr,
+                              nullptr, 0u) == SERVAL_STATUS_CAPACITY_EXCEEDED);
+                }
+
+                // Bit-exact vs serval_fountain_encoder_emit_repair_const across all test_idxs
+                std::vector<uint8_t> emit_sc(req_emit + 1u, 0xEEu);
+                std::vector<uint8_t> ref(max_w, 0u);
+                std::vector<uint8_t> got(max_w, 0u);
+                for (uint32_t r : test_idxs) {
+                    const size_t exp_w =
+                        serval_fountain_repair_wire_bytes_for_index(tc.s, tc.k, r);
+                    size_t w_ref = 0u, w_got = 0u;
+                    REQUIRE(serval_fountain_encoder_emit_repair_const(
+                                enc.get(), r, ref.data(), max_w, &w_ref, nullptr, 0u) ==
+                            SERVAL_STATUS_OK);
+                    REQUIRE(serval_fountain_random_repair_index_emit_repair(
+                                ridx.get(), r, got.data(), max_w, &w_got, pool4.get(),
+                                emit_sc.data() + 1u, req_emit) == SERVAL_STATUS_OK);
+                    CHECK(w_ref == exp_w);
+                    CHECK(w_got == exp_w);
+                    CHECK(std::memcmp(ref.data(), got.data(), exp_w) == 0);
+                }
+
+                // Adversarial emit_repair + 8-thread TSan concurrent stress on K=512 Balanced
+                if (tc.k == 512u && mode == SERVAL_RANDOM_REPAIR_INDEX_BALANCED) {
+                    size_t dummy_w = 123u;
+                    CHECK(serval_fountain_random_repair_index_emit_repair(
+                              nullptr, 0u, got.data(), max_w, &dummy_w, nullptr, nullptr, 0u) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(serval_fountain_random_repair_index_emit_repair(
+                              ridx.get(), 0u, nullptr, max_w, &dummy_w, nullptr, nullptr, 0u) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(serval_fountain_random_repair_index_emit_repair(
+                              ridx.get(), max_rep, got.data(), max_w, &dummy_w, nullptr, nullptr, 0u) ==
+                          SERVAL_STATUS_CAPACITY_EXCEEDED);
+                    CHECK(serval_fountain_random_repair_index_emit_repair(
+                              ridx.get(), 0u, got.data(), max_w - 1u, &dummy_w, nullptr, nullptr, 0u) ==
+                          SERVAL_STATUS_INVALID_SIZE);
+                    CHECK(serval_fountain_random_repair_index_emit_repair(
+                              ridx.get(), 0u, got.data(), max_w, &dummy_w, nullptr, nullptr, 16u) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                    // Undersized scratch leaves output & scratch untouched
+                    std::vector<uint8_t> bad_sc(req_emit - 1u, 0x33u);
+                    std::vector<uint8_t> bad_sc_snap = bad_sc;
+                    std::vector<uint8_t> out_snap(max_w, 0x77u);
+                    got = out_snap;
+                    CHECK(serval_fountain_random_repair_index_emit_repair(
+                              ridx.get(), 0u, got.data(), max_w, &dummy_w, pool4.get(),
+                              bad_sc.data(), bad_sc.size()) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                    CHECK(got == out_snap);
+                    CHECK(bad_sc == bad_sc_snap);
+                    CHECK(dummy_w == 123u);
+                    // Overlap between out_buf and out_written / scratch leaves actual aliased buffers untouched
+                    {
+                        std::vector<uint8_t> got_snap = got;
+                        CHECK(serval_fountain_random_repair_index_emit_repair(
+                                  ridx.get(), 0u, got.data(), max_w,
+                                  reinterpret_cast<size_t*>(got.data()), nullptr, nullptr, 0u) ==
+                              SERVAL_STATUS_INVALID_ARGUMENT);
+                        CHECK(got == got_snap);
+                    }
+                    {
+                        std::vector<uint8_t> sc_snap = emit_sc;
+                        CHECK(serval_fountain_random_repair_index_emit_repair(
+                                  ridx.get(), 0u, emit_sc.data() + 1u, max_w, &dummy_w, nullptr,
+                                  emit_sc.data() + 1u, req_emit) == SERVAL_STATUS_INVALID_ARGUMENT);
+                        CHECK(emit_sc == sc_snap);
+                        CHECK(dummy_w == 123u);
+                    }
+
+                    // 8-thread synchronized concurrent lock-free const emit_repair (TSan torture)
+                    std::atomic<uint32_t> ready{0u};
+                    std::atomic<uint32_t> go{0u};
+                    std::atomic<int> mt_fail{0};
+                    std::vector<std::thread> workers;
+                    for (uint32_t t = 0u; t < 8u; ++t) {
+                        workers.emplace_back([&, t]() {
+                            const size_t sc1 = serval_fountain_random_repair_index_emit_scratch_bytes(
+                                tc.k, tc.s, mode, 1u);
+                            std::vector<uint8_t> tsc(sc1 + 1u, 0u);
+                            std::vector<uint8_t> tout(max_w, 0u);
+                            std::vector<uint8_t> tref(max_w, 0u);
+                            ready.fetch_add(1u, std::memory_order_release);
+                            while (go.load(std::memory_order_acquire) == 0u) {
+                                std::this_thread::yield();
+                            }
+                            for (uint32_t iter = 0u; iter < 8u; ++iter) {
+                                const uint32_t r = 0x10000u + t * 37u + iter * 101u;
+                                size_t wt = 0u, wr = 0u;
+                                if (serval_fountain_random_repair_index_emit_repair(
+                                        ridx.get(), r, tout.data(), max_w, &wt,
+                                        (t & 1u) ? pool4.get() : nullptr,
+                                        (t & 1u) ? nullptr : (tsc.data() + 1u),
+                                        (t & 1u) ? 0u : sc1) != SERVAL_STATUS_OK ||
+                                    serval_fountain_encoder_emit_repair_const(
+                                        enc.get(), r, tref.data(), max_w, &wr, nullptr, 0u) !=
+                                        SERVAL_STATUS_OK ||
+                                    wt != wr || std::memcmp(tout.data(), tref.data(), wt) != 0) {
+                                    mt_fail.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                        });
+                    }
+                    while (ready.load(std::memory_order_acquire) < 8u) {
+                        std::this_thread::yield();
+                    }
+                    go.store(1u, std::memory_order_release);
+                    for (auto& th : workers) {
+                        th.join();
+                    }
+                    CHECK(mt_fail.load() == 0);
+                }
+            }
+        }
+    }
+
+    // 4. 7.4a: serval_fountain_decoder_verify_extra_scratch_bytes & verify_extra_packet
+    {
+        serval_fountain_config_t cfg{};
+        serval_fountain_config_default(&cfg);
+        CHECK(serval_fountain_decoder_verify_extra_scratch_bytes(0u, 29u, &cfg, 1u) == 0u);
+        CHECK(serval_fountain_decoder_verify_extra_scratch_bytes(16u, 0u, &cfg, 1u) == 0u);
+        CHECK(serval_fountain_decoder_verify_extra_scratch_bytes(16u, 29u, &cfg, 129u) == 0u);
+        {
+            serval_fountain_config_t bad_cfg = cfg;
+            bad_cfg.num_threads = 129u;
+            CHECK(serval_fountain_decoder_verify_extra_scratch_bytes(16u, 29u, &bad_cfg, 1u) == 0u);
+        }
+
+        constexpr uint32_t K = 20u;
+        constexpr size_t S = 29u;  // odd S (align_up == 32)
+        const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+        std::vector<uint8_t> src(K * S);
+        fill_pattern(src.data(), src.size(), 9200u);
+
+        ScopedFountainEncoder enc;
+        REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                    enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+        ScopedFountainDecoder dec;
+        REQUIRE(serval_fountain_decoder_create(K, S, nullptr, dec.out()) == SERVAL_STATUS_OK);
+        const size_t sc_ver = serval_fountain_decoder_verify_extra_scratch_bytes(K, S, nullptr, 2u);
+        REQUIRE(sc_ver > 0u);
+        std::vector<uint8_t> ver_sc(sc_ver + 1u, 0x44u);
+        uint8_t tiny_sc[4] = {0x99u, 0x99u, 0x99u, 0x99u};
+        const uint8_t tiny_sc_snap[4] = {0x99u, 0x99u, 0x99u, 0x99u};
+
+        // Preflight: < K packets -> NEED_MORE_PACKETS even with tiny scratch, sentinel & scratch untouched
+        int cons = 77;
+        CHECK(serval_fountain_decoder_verify_extra_packet(
+                  dec.get(), 0u, src.data(), S, &cons, nullptr, tiny_sc, sizeof(tiny_sc)) ==
+              SERVAL_STATUS_NEED_MORE_PACKETS);
+        CHECK(cons == 77);
+        CHECK(std::memcmp(tiny_sc, tiny_sc_snap, sizeof(tiny_sc)) == 0);
+
+        // Displaced surplus repair arrival-order invariance test (Order A vs Order B):
+        //   Order A (`dec`):   K repairs (0..K-1), then late source 0 (displacing repair K-1).
+        //   Order B (`dec_b`): source 0 first, then K repairs (0..K-1; repair K-1 ignored as surplus).
+        // Both decoders MUST yield identical results on every canonical/displaced/extra packet!
+        ScopedFountainDecoder dec_b;
+        REQUIRE(serval_fountain_decoder_create(K, S, nullptr, dec_b.out()) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_decoder_add_packet(dec_b.get(), 0u, src.data(), S) ==
+                SERVAL_STATUS_OK);
+
+        std::vector<std::vector<uint8_t>> reps(K + 4u, std::vector<uint8_t>(max_w, 0u));
+        std::vector<size_t> rep_lens(K + 4u, 0u);
+        const uint32_t extra_r_indices[4] = {
+            K,           // Tier 1
+            300u,        // Tier 2
+            70000u,      // Tier 3
+            serval_fountain_max_repair_count(K) - 1u  // max coord 0xFFFFFFFF
+        };
+        for (uint32_t i = 0u; i < K; ++i) {
+            REQUIRE(serval_fountain_encoder_emit_repair(
+                        enc.get(), i, reps[i].data(), max_w, &rep_lens[i]) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_decoder_add_packet(
+                        dec.get(), serval_fountain_repair_packet_id(K, i), reps[i].data(),
+                        rep_lens[i]) == SERVAL_STATUS_OK);
+            REQUIRE(serval_fountain_decoder_add_packet(
+                        dec_b.get(), serval_fountain_repair_packet_id(K, i), reps[i].data(),
+                        rep_lens[i]) == SERVAL_STATUS_OK);
+        }
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            REQUIRE(serval_fountain_encoder_emit_repair(
+                        enc.get(), extra_r_indices[j], reps[K + j].data(), max_w,
+                        &rep_lens[K + j]) == SERVAL_STATUS_OK);
+        }
+        // Late source 0 displaces physical slot of repair K-1 in Order A
+        REQUIRE(serval_fountain_decoder_add_packet(dec.get(), 0u, src.data(), S) == SERVAL_STATUS_OK);
+
+        // Both Order A and Order B MUST accept repair K-1 as distinct (K+1)-th packet, catch 1-bit
+        // tampering (both with non-NULL and NULL out_consistent), and reject canonical packets as DUPLICATE!
+        const uint32_t displaced_pid = serval_fountain_repair_packet_id(K, K - 1u);
+        for (const serval_fountain_decoder_t* d : {dec.get(), dec_b.get()}) {
+            cons = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      d, displaced_pid, reps[K - 1u].data(), rep_lens[K - 1u], &cons, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_OK);
+            CHECK(cons == 1);
+            reps[K - 1u][5] ^= 0x10u;
+            cons = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      d, displaced_pid, reps[K - 1u].data(), rep_lens[K - 1u], &cons, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(cons == 0);
+            // P1-8: out_consistent == NULL on tampered extra packet -> INVALID_ARGUMENT
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      d, displaced_pid, reps[K - 1u].data(), rep_lens[K - 1u], nullptr, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_INVALID_ARGUMENT);
+            reps[K - 1u][5] ^= 0x10u;
+
+            cons = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      d, 0u, src.data(), S, &cons, nullptr, tiny_sc, sizeof(tiny_sc)) ==
+                  SERVAL_STATUS_DUPLICATE_PACKET);
+            CHECK(cons == 77);
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      d, serval_fountain_repair_packet_id(K, 0u), reps[0].data(), rep_lens[0],
+                      &cons, nullptr, tiny_sc, sizeof(tiny_sc)) == SERVAL_STATUS_DUPLICATE_PACKET);
+            CHECK(cons == 77);
+            CHECK(std::memcmp(tiny_sc, tiny_sc_snap, sizeof(tiny_sc)) == 0);
+        }
+
+        // Out-of-horizon ID -> CAPACITY_EXCEEDED before WorkspaceTooSmall, sentinel untouched
+        const uint32_t bad_pid = K + serval_fountain_max_repair_count(K);
+        CHECK(serval_fountain_decoder_verify_extra_packet(
+                  dec.get(), bad_pid, reps[K].data(), max_w, &cons, nullptr,
+                  tiny_sc, sizeof(tiny_sc)) == SERVAL_STATUS_CAPACITY_EXCEEDED);
+        CHECK(cons == 77);
+
+        // Invalid wire size -> INVALID_SIZE before WorkspaceTooSmall, sentinel untouched
+        CHECK(serval_fountain_decoder_verify_extra_packet(
+                  dec.get(), serval_fountain_repair_packet_id(K, extra_r_indices[2]),
+                  reps[K + 2u].data(), S, &cons, nullptr, tiny_sc, sizeof(tiny_sc)) ==
+              SERVAL_STATUS_INVALID_SIZE);
+        CHECK(cons == 77);
+
+        // Undersized scratch on valid extra packet -> WORKSPACE_TOO_SMALL, sentinel & scratch untouched
+        std::vector<uint8_t> small_sc(sc_ver - 1u, 0x66u);
+        std::vector<uint8_t> small_snap = small_sc;
+        CHECK(serval_fountain_decoder_verify_extra_packet(
+                  dec.get(), serval_fountain_repair_packet_id(K, extra_r_indices[2]),
+                  reps[K + 2u].data(), rep_lens[K + 2u], &cons, nullptr,
+                  small_sc.data(), small_sc.size()) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+        CHECK(cons == 77);
+        CHECK(small_sc == small_snap);
+
+        // Overlap & NULL checks leave sentinel untouched
+        CHECK(serval_fountain_decoder_verify_extra_packet(
+                  nullptr, 1u, src.data(), S, &cons, nullptr, nullptr, 0u) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(cons == 77);
+        CHECK(serval_fountain_decoder_verify_extra_packet(
+                  dec.get(), 1u, nullptr, S, &cons, nullptr, nullptr, 0u) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(cons == 77);
+        CHECK(serval_fountain_decoder_verify_extra_packet(
+                  dec.get(), 1u, src.data() + S, S, &cons, nullptr, nullptr, 16u) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(cons == 77);
+        {
+            std::vector<uint8_t> ver_snap = ver_sc;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec.get(), 1u, src.data() + S, S,
+                      reinterpret_cast<int*>(ver_sc.data() + 4u), nullptr, ver_sc.data(), sc_ver) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(ver_sc == ver_snap);
+        }
+
+        // Odd-S source with non-zero slack bytes in [S, align_up(S,4)) accepted & verified
+        {
+            std::vector<uint8_t> src1_slack(max_w, 0xFFu);
+            std::memcpy(src1_slack.data(), src.data() + S, S);
+            cons = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec.get(), 1u, src1_slack.data(), max_w, &cons, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_OK);
+            CHECK(cons == 1);
+            // Single-bit flip in EVERY bit of byte 13 caught deterministically
+            for (uint32_t bit = 0u; bit < 8u; ++bit) {
+                src1_slack[13] ^= static_cast<uint8_t>(1u << bit);
+                cons = 77;
+                CHECK(serval_fountain_decoder_verify_extra_packet(
+                          dec.get(), 1u, src1_slack.data(), max_w, &cons, nullptr,
+                          ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(cons == 0);
+                src1_slack[13] ^= static_cast<uint8_t>(1u << bit);
+            }
+        }
+
+        // Corrupted retained source AND corrupted retained repair inside decoder caught against clean extra packet!
+        {
+            ScopedFountainDecoder dec_bad_src;
+            REQUIRE(serval_fountain_decoder_create(K, S, nullptr, dec_bad_src.out()) ==
+                    SERVAL_STATUS_OK);
+            for (uint32_t i = 0u; i < K; ++i) {
+                std::vector<uint8_t> row(src.data() + i * S, src.data() + (i + 1u) * S);
+                if (i == 7u) {
+                    row[11] ^= 0x04u;  // 1-bit silent corruption in retained source 7
+                }
+                REQUIRE(serval_fountain_decoder_add_packet(
+                            dec_bad_src.get(), i, row.data(), S) == SERVAL_STATUS_OK);
+            }
+            int c_bad = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec_bad_src.get(), serval_fountain_repair_packet_id(K, extra_r_indices[2]),
+                      reps[K + 2u].data(), rep_lens[K + 2u], &c_bad, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(c_bad == 0);
+
+            ScopedFountainDecoder dec_bad_rep;
+            REQUIRE(serval_fountain_decoder_create(K, S, nullptr, dec_bad_rep.out()) ==
+                    SERVAL_STATUS_OK);
+            for (uint32_t i = 0u; i < K - 1u; ++i) {
+                REQUIRE(serval_fountain_decoder_add_packet(
+                            dec_bad_rep.get(), i, src.data() + i * S, S) == SERVAL_STATUS_OK);
+            }
+            std::vector<uint8_t> bad_rep = reps[K + 2u];
+            bad_rep[9] ^= 0x20u;  // 1-bit silent corruption in retained Tier-3 repair
+            REQUIRE(serval_fountain_decoder_add_packet(
+                        dec_bad_rep.get(), serval_fountain_repair_packet_id(K, extra_r_indices[2]),
+                        bad_rep.data(), rep_lens[K + 2u]) == SERVAL_STATUS_OK);
+            c_bad = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec_bad_rep.get(), K - 1u, src.data() + (K - 1u) * S, S, &c_bad, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(c_bad == 0);
+        }
+
+        // P1-8: Post-decode_block[_contiguous] verify_extra_packet contract + failed decode_block reset!
+        {
+            ScopedFountainDecoder dec_blk;
+            REQUIRE(serval_fountain_decoder_create(K, S, nullptr, dec_blk.out()) ==
+                    SERVAL_STATUS_OK);
+            std::vector<uint32_t> blk_ids(K);
+            std::vector<uint8_t> blk_buf(K * max_w, 0u);
+            std::vector<const uint8_t*> blk_ptrs(K);
+            std::vector<size_t> blk_lens(K);
+            for (uint32_t i = 0u; i < K - 4u; ++i) {
+                blk_ids[i] = i;
+                std::memcpy(blk_buf.data() + i * max_w, src.data() + i * S, S);
+                blk_ptrs[i] = blk_buf.data() + i * max_w;
+                blk_lens[i] = S;
+            }
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                blk_ids[K - 4u + i] = serval_fountain_repair_packet_id(K, i);
+                std::memcpy(blk_buf.data() + (K - 4u + i) * max_w, reps[i].data(), rep_lens[i]);
+                blk_ptrs[K - 4u + i] = blk_buf.data() + (K - 4u + i) * max_w;
+                blk_lens[K - 4u + i] = rep_lens[i];
+            }
+            std::vector<uint8_t> out_b(K * S, 0u);
+            std::vector<uint8_t*> out_b_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) {
+                out_b_ptrs[i] = out_b.data() + i * S;
+            }
+            // Pointer-form decode_block -> verify_extra_packet succeeds & catches 1-bit flip
+            REQUIRE(serval_fountain_decoder_decode_block(
+                        dec_blk.get(), blk_ids.data(), blk_ptrs.data(), blk_lens.data(), K,
+                        out_b_ptrs.data(), K) == SERVAL_STATUS_OK);
+            CHECK(serval_fountain_decoder_can_decode(dec_blk.get()) == 1);
+            CHECK(std::memcmp(out_b.data(), src.data(), src.size()) == 0);
+            int cb = 77;
+            const uint32_t ex_pid = serval_fountain_repair_packet_id(K, extra_r_indices[2]);
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec_blk.get(), ex_pid, reps[K + 2u].data(), rep_lens[K + 2u], &cb, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_OK);
+            CHECK(cb == 1);
+            reps[K + 2u][3] ^= 0x08u;
+            cb = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec_blk.get(), ex_pid, reps[K + 2u].data(), rep_lens[K + 2u], &cb, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(cb == 0);
+            reps[K + 2u][3] ^= 0x08u;
+
+            // Contiguous decode_block_contiguous -> verify_extra_packet succeeds & catches 1-bit flip
+            std::fill(out_b.begin(), out_b.end(), 0u);
+            REQUIRE(serval_fountain_decoder_decode_block_contiguous(
+                        dec_blk.get(), blk_ids.data(), blk_buf.data(), blk_buf.size(), max_w,
+                        blk_lens.data(), K, out_b.data(), out_b.size(), S) == SERVAL_STATUS_OK);
+            CHECK(serval_fountain_decoder_can_decode(dec_blk.get()) == 1);
+            CHECK(std::memcmp(out_b.data(), src.data(), src.size()) == 0);
+            cb = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec_blk.get(), ex_pid, reps[K + 2u].data(), rep_lens[K + 2u], &cb, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_OK);
+            CHECK(cb == 1);
+            reps[K + 2u][4] ^= 0x80u;
+            cb = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec_blk.get(), ex_pid, reps[K + 2u].data(), rep_lens[K + 2u], &cb, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(cb == 0);
+            reps[K + 2u][4] ^= 0x80u;
+
+            // Failed decode_block restores empty decoder -> verify_extra_packet returns NEED_MORE_PACKETS
+            CHECK(serval_fountain_decoder_decode_block(
+                      dec_blk.get(), blk_ids.data(), blk_ptrs.data(), blk_lens.data(), K - 1u,
+                      out_b_ptrs.data(), K) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            CHECK(serval_fountain_decoder_can_decode(dec_blk.get()) == 0);
+            cb = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec_blk.get(), ex_pid, reps[K + 2u].data(), rep_lens[K + 2u], &cb, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            CHECK(cb == 77);
+        }
+
+        // Verify across Tier 1, Tier 2, Tier 3, and 0xFFFFFFFF + 8-thread synchronized concurrency (TSan)
+        ScopedThreadPool pool2;
+        REQUIRE(serval_thread_pool_create(2u, pool2.out()) == SERVAL_STATUS_OK);
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t pid = serval_fountain_repair_packet_id(K, extra_r_indices[j]);
+            cons = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec.get(), pid, reps[K + j].data(), rep_lens[K + j], &cons, pool2.get(),
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_OK);
+            CHECK(cons == 1);
+            // Also nullable out_consistent
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec.get(), pid, reps[K + j].data(), rep_lens[K + j], nullptr, nullptr,
+                      ver_sc.data() + 1u, sc_ver) == SERVAL_STATUS_OK);
+        }
+        {
+            std::atomic<uint32_t> ready{0u};
+            std::atomic<uint32_t> go{0u};
+            std::atomic<int> mt_fail{0};
+            std::vector<std::thread> workers;
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                workers.emplace_back([&, t]() {
+                    std::vector<uint8_t> tsc(sc_ver + 1u, 0u);
+                    const uint32_t j = t & 3u;
+                    const uint32_t pid = serval_fountain_repair_packet_id(K, extra_r_indices[j]);
+                    ready.fetch_add(1u, std::memory_order_release);
+                    while (go.load(std::memory_order_acquire) == 0u) {
+                        std::this_thread::yield();
+                    }
+                    for (uint32_t iter = 0u; iter < 6u; ++iter) {
+                        int c = 77;
+                        if (serval_fountain_decoder_verify_extra_packet(
+                                dec.get(), pid, reps[K + j].data(), rep_lens[K + j], &c,
+                                (t & 1u) ? pool2.get() : nullptr, tsc.data() + 1u, sc_ver) !=
+                                SERVAL_STATUS_OK ||
+                            c != 1) {
+                            mt_fail.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            while (ready.load(std::memory_order_acquire) < 8u) {
+                std::this_thread::yield();
+            }
+            go.store(1u, std::memory_order_release);
+            for (auto& th : workers) {
+                th.join();
+            }
+            CHECK(mt_fail.load() == 0);
+        }
+    }
+
+    // 5. 7.5a: serval_fountain_decode_plan_* (scan precedence, multi-stripe, nullable surviving, TSan)
+    {
+        CHECK(serval_fountain_decode_plan_destroy(nullptr) == SERVAL_STATUS_OK);
+        CHECK(serval_fountain_decode_plan_source_count(nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_domain_size(nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_input_packet_count(nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_lost_source_count(nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_dense_block_count(nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_sparse_repair_count(nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_active_tier(nullptr) == SERVAL_TIER_INVALID);
+        CHECK(serval_fountain_decode_plan_plan_stripe_scratch_bytes(nullptr, 64u, 1u) == 0u);
+
+        // Sizing helper validation & scan error precedence
+        const uint32_t ok_ids[4] = {0u, 1u, 2u, 3u};
+        const uint32_t dup_ids[4] = {0u, 1u, 1u, 2u};
+        const uint32_t short_ids[3] = {0u, 1u, 2u};
+        // Non-power-of-two K=3 (T=4): packet_id = 0xFFFFFFFF maps to coord = 2^32 (out of horizon).
+        const uint32_t bad_hor_ids[3] = {0u, 1u, 3u + serval_fountain_max_repair_count(3u)};
+        CHECK(serval_fountain_decode_plan_workspace_bytes(4u, nullptr, 4u, nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_workspace_bytes(0u, dup_ids, 4u, nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_workspace_bytes(4u, dup_ids, 4u, nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_workspace_bytes(4u, short_ids, 3u, nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_workspace_bytes(3u, bad_hor_ids, 3u, nullptr) == 0u);
+        CHECK(serval_fountain_decode_plan_init_scratch_bytes(4u, dup_ids, 4u, nullptr, 1u) == 0u);
+        CHECK(serval_fountain_decode_plan_init_scratch_bytes(4u, ok_ids, 4u, nullptr, 129u) == 0u);
+        CHECK(serval_fountain_decode_plan_stripe_scratch_bytes(0u, 64u, 4u, nullptr, 1u) == 0u);
+        CHECK(serval_fountain_decode_plan_stripe_scratch_bytes(4u, 0u, 4u, nullptr, 1u) == 0u);
+        CHECK(serval_fountain_decode_plan_stripe_scratch_bytes(4u, 64u, 4u, nullptr, 129u) == 0u);
+        {
+            serval_fountain_config_t bad_cfg{};
+            serval_fountain_config_default(&bad_cfg);
+            bad_cfg.num_threads = 129u;
+            CHECK(serval_fountain_decode_plan_workspace_bytes(4u, ok_ids, 4u, &bad_cfg) == 0u);
+            CHECK(serval_fountain_decode_plan_init_scratch_bytes(4u, ok_ids, 4u, &bad_cfg, 1u) == 0u);
+            CHECK(serval_fountain_decode_plan_stripe_scratch_bytes(4u, 64u, 4u, &bad_cfg, 1u) == 0u);
+            ScopedSentinelOut<serval_fountain_decode_plan_t, &serval_fountain_decode_plan_destroy> bad;
+            CHECK(serval_fountain_decode_plan_create(
+                      4u, ok_ids, 4u, &bad_cfg, nullptr, nullptr, 0u, bad.arm()) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(bad.is_null());
+        }
+
+        // Exact left-to-right scan precedence even with 4 B undersized init_scratch!
+        uint8_t tiny_init[4] = {0xABu, 0xABu, 0xABu, 0xABu};
+        const uint8_t tiny_init_snap[4] = {0xABu, 0xABu, 0xABu, 0xABu};
+        {
+            ScopedSentinelOut<serval_fountain_decode_plan_t, &serval_fountain_decode_plan_destroy> bad;
+            CHECK(serval_fountain_decode_plan_create(
+                      3u, bad_hor_ids, 3u, nullptr, nullptr, tiny_init, sizeof(tiny_init),
+                      bad.arm()) == SERVAL_STATUS_CAPACITY_EXCEEDED);
+            CHECK(bad.is_null());
+            CHECK(serval_fountain_decode_plan_create(
+                      4u, dup_ids, 4u, nullptr, nullptr, tiny_init, sizeof(tiny_init),
+                      bad.arm()) == SERVAL_STATUS_DUPLICATE_PACKET);
+            CHECK(bad.is_null());
+            CHECK(serval_fountain_decode_plan_create(
+                      4u, short_ids, 3u, nullptr, nullptr, tiny_init, sizeof(tiny_init),
+                      bad.arm()) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            CHECK(bad.is_null());
+            CHECK(serval_fountain_decode_plan_create(
+                      4u, short_ids, 0u, nullptr, nullptr, tiny_init, sizeof(tiny_init),
+                      bad.arm()) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            CHECK(bad.is_null());
+            CHECK(serval_fountain_decode_plan_create(
+                      4u, nullptr, 0u, nullptr, nullptr, nullptr, 0u, bad.arm()) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(bad.is_null());
+            CHECK(std::memcmp(tiny_init, tiny_init_snap, sizeof(tiny_init)) == 0);
+        }
+
+        // Overlap between out_plan and packet_ids leaves underlying bytes untouched (no strict-aliasing UB)
+        {
+            alignas(alignof(serval_fountain_decode_plan_t*)) uint32_t ov_ids[4] = {0u, 1u, 2u, 3u};
+            uint32_t ov_snap[4];
+            std::memcpy(ov_snap, ov_ids, sizeof(ov_ids));
+            CHECK(serval_fountain_decode_plan_create(
+                      4u, ov_ids, 4u, nullptr, nullptr, nullptr, 0u,
+                      reinterpret_cast<serval_fountain_decode_plan_t**>(ov_ids)) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
+            CHECK(std::memcmp(ov_ids, ov_snap, sizeof(ov_ids)) == 0);
+        }
+
+        // Multi-stripe test with K=32, surplus packet_count = 35 (20 surviving sources + 15 repairs
+        // spanning Tier 1/2/3), odd S=29 AND even S=128 stripes, plus packet_ids lifetime independence!
+        constexpr uint32_t K = 32u;
+        constexpr uint32_t P = 35u;
+        std::vector<uint32_t> pids_live;
+        for (uint32_t s_id = 0u; s_id < 20u; ++s_id) {
+            pids_live.push_back(s_id);
+        }
+        for (uint32_t j = 0u; j < 15u; ++j) {
+            const uint32_t r_idx = (j < 5u) ? j : (j < 10u ? (400u + j) : (70000u + j));
+            pids_live.push_back(serval_fountain_repair_packet_id(K, r_idx));
+        }
+        REQUIRE(pids_live.size() == P);
+
+        ScopedThreadPool pool4;
+        REQUIRE(serval_thread_pool_create(4u, pool4.out()) == SERVAL_STATUS_OK);
+
+        serval_fountain_config_t plan_cfg{};
+        serval_fountain_config_default(&plan_cfg);
+        plan_cfg.direct_cauchy_max_erasures = 0u;
+        plan_cfg.residual_fastpath_max_erasures = 0u;
+        plan_cfg.dense_block_min_packets = 4u;
+
+        const size_t req_pws =
+            serval_fountain_decode_plan_workspace_bytes(K, pids_live.data(), P, &plan_cfg);
+        const size_t req_pinit =
+            serval_fountain_decode_plan_init_scratch_bytes(K, pids_live.data(), P, &plan_cfg, 4u);
+        REQUIRE(req_pws > 0u);
+        REQUIRE(req_pinit > 0u);
+
+        // Undersized init_scratch on valid IDs -> WORKSPACE_TOO_SMALL touching 0 bytes
+        {
+            std::vector<uint8_t> small_is(req_pinit - 1u, 0x55u);
+            std::vector<uint8_t> snap = small_is;
+            ScopedSentinelOut<serval_fountain_decode_plan_t, &serval_fountain_decode_plan_destroy> bad;
+            CHECK(serval_fountain_decode_plan_create(
+                      K, pids_live.data(), P, &plan_cfg, pool4.get(), small_is.data(),
+                      small_is.size(), bad.arm()) == SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+            CHECK(bad.is_null());
+            CHECK(small_is == snap);
+        }
+
+        // Create plan from a temporary pids copy, then poison & discard the temporary pids array!
+        ScopedFountainDecodePlan plan;
+        {
+            std::vector<uint32_t> tmp_pids = pids_live;
+            std::vector<uint8_t> init_sc(req_pinit + 1u, 0x11u);
+            REQUIRE(serval_fountain_decode_plan_create(
+                        K, tmp_pids.data(), P, &plan_cfg, pool4.get(), init_sc.data() + 1u,
+                        req_pinit, plan.out()) == SERVAL_STATUS_OK);
+            std::fill(tmp_pids.begin(), tmp_pids.end(), 0xDEADBEEFu);
+        }
+
+        CHECK(serval_fountain_decode_plan_source_count(plan.get()) == K);
+        CHECK(serval_fountain_decode_plan_domain_size(plan.get()) == 32u);
+        CHECK(serval_fountain_decode_plan_input_packet_count(plan.get()) == P);
+        CHECK(serval_fountain_decode_plan_lost_source_count(plan.get()) == 12u);
+        CHECK(serval_fountain_decode_plan_active_tier(plan.get()) == SERVAL_TIER_32);
+        const uint32_t plan_dense = serval_fountain_decode_plan_dense_block_count(plan.get());
+        const uint32_t plan_sparse = serval_fountain_decode_plan_sparse_repair_count(plan.get());
+        CHECK(plan_dense + plan_sparse > 0u);
+
+        // Decode multiple stripes with DIFFERENT S (odd S=29 and even S=128) using the SAME plan!
+        for (size_t S : {size_t{29u}, size_t{128u}}) {
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+            const size_t sc_cons =
+                serval_fountain_decode_plan_stripe_scratch_bytes(K, S, P, &plan_cfg, 4u);
+            const size_t sc_tight =
+                serval_fountain_decode_plan_plan_stripe_scratch_bytes(plan.get(), S, 4u);
+            REQUIRE(sc_cons > 0u);
+            REQUIRE(sc_tight > 0u);
+            CHECK(sc_tight <= sc_cons);
+
+            ScopedFountainEncoder enc;
+            REQUIRE(serval_fountain_encoder_create(K, S, nullptr, enc.out()) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> src(K * S);
+            fill_pattern(src.data(), src.size(), 9300u + static_cast<uint32_t>(S));
+            REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                        enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+            // Build contiguous & pointer inputs (with non-zero odd-S slack bytes for source/T1!)
+            const size_t in_stride = max_w + 5u;
+            const size_t out_stride = S + 3u;
+            std::vector<uint8_t> rx_buf(P * in_stride, 0xFEu);
+            std::vector<const uint8_t*> rx_ptrs(P);
+            std::vector<size_t> rx_lens(P);
+            for (uint32_t i = 0u; i < P; ++i) {
+                const uint32_t pid = pids_live[i];
+                uint8_t* dst_row = rx_buf.data() + static_cast<size_t>(i) * in_stride;
+                rx_ptrs[i] = dst_row;
+                if (pid < K) {
+                    std::memcpy(dst_row, src.data() + static_cast<size_t>(pid) * S, S);
+                    rx_lens[i] = (i & 1u) ? max_w : S;  // exercise both S and align_up(S,4) slack!
+                } else {
+                    size_t w = 0u;
+                    REQUIRE(serval_fountain_encoder_emit_repair(
+                                enc.get(), pid - K, dst_row, max_w, &w) == SERVAL_STATUS_OK);
+                    rx_lens[i] = w;
+                }
+            }
+
+            std::vector<uint8_t> str_sc(sc_tight + 1u, 0x22u);
+            std::vector<uint8_t> out_buf(K * S, 0xA5u);
+            std::vector<uint8_t*> out_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) {
+                // Skip surviving sources 0 and 19 via NULL pointers!
+                out_ptrs[i] = (i == 0u || i == 19u) ? nullptr : (out_buf.data() + i * S);
+            }
+            serval_fountain_decode_stats_t dstats{};
+            std::memset(&dstats, 0xCC, sizeof(dstats));
+            REQUIRE(serval_fountain_decode_plan_decode_stripe(
+                        plan.get(), S, rx_ptrs.data(), rx_lens.data(), P, out_ptrs.data(), K,
+                        pool4.get(), str_sc.data() + 1u, sc_tight, &dstats) == SERVAL_STATUS_OK);
+            CHECK(dstats.k == K);
+            CHECK(dstats.lost_source_count == 12u);
+            CHECK(dstats.dense_block_count == plan_dense);
+            CHECK(dstats.sparse_repair_count == plan_sparse);
+            CHECK(dstats.reserved == 0u);
+            for (uint32_t i = 0u; i < K; ++i) {
+                if (i == 0u || i == 19u) {
+                    for (size_t b = 0u; b < S; ++b) {
+                        CHECK(out_buf[i * S + b] == 0xA5u);
+                    }
+                } else {
+                    CHECK(std::memcmp(out_buf.data() + i * S, src.data() + i * S, S) == 0);
+                }
+            }
+
+            // Contiguous decode_stripe_contiguous with custom strides + tight scratch
+            std::vector<uint8_t> out_contig(K * out_stride, 0x5Au);
+            std::memset(&dstats, 0xCC, sizeof(dstats));
+            REQUIRE(serval_fountain_decode_plan_decode_stripe_contiguous(
+                        plan.get(), S, rx_buf.data(), rx_buf.size(), in_stride, rx_lens.data(), P,
+                        out_contig.data(), out_contig.size(), out_stride, pool4.get(),
+                        str_sc.data() + 1u, sc_tight, &dstats) == SERVAL_STATUS_OK);
+            CHECK(dstats.k == K);
+            CHECK(dstats.lost_source_count == 12u);
+            CHECK(dstats.dense_block_count == plan_dense);
+            CHECK(dstats.sparse_repair_count == plan_sparse);
+            CHECK(dstats.reserved == 0u);
+            for (uint32_t i = 0u; i < K; ++i) {
+                CHECK(std::memcmp(out_contig.data() + i * out_stride, src.data() + i * S, S) == 0);
+            }
+
+            // Adversarial decode_stripe checks on S=29
+            if (S == 29u) {
+                serval_fountain_decode_stats_t st_snap{};
+                std::memset(&st_snap, 0x77, sizeof(st_snap));
+                dstats = st_snap;
+                // NULL lost-source output (source 20 is lost!) -> INVALID_ARGUMENT even BEFORE
+                // WORKSPACE_TOO_SMALL (with undersized scratch!), stats & full scratch untouched
+                out_ptrs[20] = nullptr;
+                {
+                    uint8_t tiny_ss[8] = {0x9Au, 0x9Au, 0x9Au, 0x9Au, 0x9Au, 0x9Au, 0x9Au, 0x9Au};
+                    const uint8_t tiny_ss_snap[8] = {
+                        0x9Au, 0x9Au, 0x9Au, 0x9Au, 0x9Au, 0x9Au, 0x9Au, 0x9Au};
+                    CHECK(serval_fountain_decode_plan_decode_stripe(
+                              plan.get(), S, rx_ptrs.data(), rx_lens.data(), P, out_ptrs.data(), K,
+                              pool4.get(), tiny_ss, sizeof(tiny_ss), &dstats) ==
+                          SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(std::memcmp(tiny_ss, tiny_ss_snap, sizeof(tiny_ss)) == 0);
+                    CHECK(std::memcmp(&dstats, &st_snap, sizeof(dstats)) == 0);
+                }
+                out_ptrs[20] = out_buf.data() + 20u * S;
+
+                // Mismatched packet_count / out_count -> INVALID_SIZE
+                CHECK(serval_fountain_decode_plan_decode_stripe(
+                          plan.get(), S, rx_ptrs.data(), nullptr, P - 1u, out_ptrs.data(), K,
+                          nullptr, nullptr, 0u, &dstats) == SERVAL_STATUS_INVALID_SIZE);
+                CHECK(serval_fountain_decode_plan_decode_stripe(
+                          plan.get(), S, rx_ptrs.data(), nullptr, P, out_ptrs.data(), K - 1u,
+                          nullptr, nullptr, 0u, &dstats) == SERVAL_STATUS_INVALID_SIZE);
+
+                // Undersized stripe_scratch -> WORKSPACE_TOO_SMALL touching 0 bytes
+                std::vector<uint8_t> small_ss(sc_tight - 1u, 0x88u);
+                std::vector<uint8_t> small_snap = small_ss;
+                CHECK(serval_fountain_decode_plan_decode_stripe(
+                          plan.get(), S, rx_ptrs.data(), rx_lens.data(), P, out_ptrs.data(), K,
+                          pool4.get(), small_ss.data(), small_ss.size(), &dstats) ==
+                      SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(small_ss == small_snap);
+                CHECK(std::memcmp(&dstats, &st_snap, sizeof(dstats)) == 0);
+
+                // Pointer-form overlaps: output/input, output/output, and output/metadata —
+                // verify ACTUAL aliased buffers & dstats remain untouched!
+                {
+                    std::vector<uint8_t> rx_snap = rx_buf;
+                    std::vector<uint8_t*> bad_out = out_ptrs;
+                    bad_out[20] = const_cast<uint8_t*>(rx_ptrs[0]);
+                    CHECK(serval_fountain_decode_plan_decode_stripe(
+                              plan.get(), S, rx_ptrs.data(), rx_lens.data(), P, bad_out.data(), K,
+                              nullptr, nullptr, 0u, &dstats) == SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(rx_buf == rx_snap);
+                    CHECK(std::memcmp(&dstats, &st_snap, sizeof(dstats)) == 0);
+
+                    // Output vs output overlap
+                    std::vector<uint8_t> ob_snap = out_buf;
+                    bad_out = out_ptrs;
+                    bad_out[20] = out_ptrs[21];
+                    CHECK(serval_fountain_decode_plan_decode_stripe(
+                              plan.get(), S, rx_ptrs.data(), rx_lens.data(), P, bad_out.data(), K,
+                              nullptr, nullptr, 0u, &dstats) == SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(out_buf == ob_snap);
+                    CHECK(std::memcmp(&dstats, &st_snap, sizeof(dstats)) == 0);
+
+                    // Output vs metadata (rx_lens) overlap
+                    std::vector<size_t> lens_snap = rx_lens;
+                    bad_out = out_ptrs;
+                    bad_out[20] = reinterpret_cast<uint8_t*>(rx_lens.data());
+                    CHECK(serval_fountain_decode_plan_decode_stripe(
+                              plan.get(), S, rx_ptrs.data(), rx_lens.data(), P, bad_out.data(), K,
+                              nullptr, nullptr, 0u, &dstats) == SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(rx_lens == lens_snap);
+                    CHECK(std::memcmp(&dstats, &st_snap, sizeof(dstats)) == 0);
+                }
+
+                // Contiguous adversarial: packet_count mismatch, undersized scratch, overlaps
+                // (checking ACTUAL aliased buffers!), and cfg.num_threads=2 + pool4 override!
+                CHECK(serval_fountain_decode_plan_decode_stripe_contiguous(
+                          plan.get(), S, rx_buf.data(), rx_buf.size(), in_stride, rx_lens.data(),
+                          P - 1u, out_contig.data(), out_contig.size(), out_stride, nullptr,
+                          nullptr, 0u, &dstats) == SERVAL_STATUS_INVALID_SIZE);
+                CHECK(serval_fountain_decode_plan_decode_stripe_contiguous(
+                          plan.get(), S, rx_buf.data(), rx_buf.size(), in_stride, rx_lens.data(), P,
+                          out_contig.data(), out_contig.size(), out_stride, pool4.get(),
+                          small_ss.data(), small_ss.size(), &dstats) ==
+                      SERVAL_STATUS_WORKSPACE_TOO_SMALL);
+                CHECK(small_ss == small_snap);
+                CHECK(std::memcmp(&dstats, &st_snap, sizeof(dstats)) == 0);
+                // Overlap out_data vs packets_data / stripe_scratch / out_stats (verify ACTUAL buffers!)
+                {
+                    std::vector<uint8_t> rx_snap = rx_buf;
+                    CHECK(serval_fountain_decode_plan_decode_stripe_contiguous(
+                              plan.get(), S, rx_buf.data(), rx_buf.size(), in_stride, rx_lens.data(),
+                              P, rx_buf.data(), out_contig.size(), out_stride, nullptr, nullptr, 0u,
+                              &dstats) == SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(rx_buf == rx_snap);
+                    CHECK(std::memcmp(&dstats, &st_snap, sizeof(dstats)) == 0);
+
+                    std::vector<uint8_t> sc_snap = str_sc;
+                    CHECK(serval_fountain_decode_plan_decode_stripe_contiguous(
+                              plan.get(), S, rx_buf.data(), rx_buf.size(), in_stride, rx_lens.data(),
+                              P, str_sc.data(), out_contig.size(), out_stride, nullptr,
+                              str_sc.data(), sc_tight, &dstats) == SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(str_sc == sc_snap);
+                    CHECK(std::memcmp(&dstats, &st_snap, sizeof(dstats)) == 0);
+
+                    std::vector<uint8_t> oc_snap = out_contig;
+                    CHECK(serval_fountain_decode_plan_decode_stripe_contiguous(
+                              plan.get(), S, rx_buf.data(), rx_buf.size(), in_stride, rx_lens.data(),
+                              P, out_contig.data(), out_contig.size(), out_stride, nullptr, nullptr,
+                              0u, reinterpret_cast<serval_fountain_decode_stats_t*>(
+                                      out_contig.data())) == SERVAL_STATUS_INVALID_ARGUMENT);
+                    CHECK(out_contig == oc_snap);
+                }
+                {
+                    serval_fountain_config_t cfg_2t{};
+                    serval_fountain_config_default(&cfg_2t);
+                    cfg_2t.num_threads = 2u;
+                    ScopedFountainDecodePlan plan_2t;
+                    REQUIRE(serval_fountain_decode_plan_create(
+                                K, pids_live.data(), P, &cfg_2t, pool4.get(), nullptr, 0u,
+                                plan_2t.out()) == SERVAL_STATUS_OK);
+                    const size_t sc_cons_4 = serval_fountain_decode_plan_stripe_scratch_bytes(
+                        K, S, P, &cfg_2t, 4u);
+                    const size_t sc_tight_4 = serval_fountain_decode_plan_plan_stripe_scratch_bytes(
+                        plan_2t.get(), S, 4u);
+                    CHECK(sc_tight_4 > 0u);
+                    CHECK(sc_tight_4 <= sc_cons_4);
+                    // Also check packet_count < K clamps safely to K
+                    CHECK(serval_fountain_decode_plan_stripe_scratch_bytes(
+                              K, S, 1u, &cfg_2t, 4u) ==
+                          serval_fountain_decode_plan_stripe_scratch_bytes(
+                              K, S, K, &cfg_2t, 4u));
+                    std::vector<uint8_t> sc4_buf(sc_tight_4, 0u);
+                    CHECK(serval_fountain_decode_plan_decode_stripe_contiguous(
+                              plan_2t.get(), S, rx_buf.data(), rx_buf.size(), in_stride,
+                              rx_lens.data(), P, out_contig.data(), out_contig.size(), out_stride,
+                              pool4.get(), sc4_buf.data(), sc4_buf.size(), nullptr) ==
+                          SERVAL_STATUS_OK);
+
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS)
+                    // P1-7: Prove cfg_2t.num_threads=2 does NOT cap pool4 on a large stripe above
+                    // parallel_min_work_bytes (K=32, S=16384 -> worker_id > 1 participates!)
+                    {
+                        constexpr size_t kBigS = 16384u;
+                        const size_t big_w = serval_fountain_max_repair_wire_bytes(kBigS);
+                        ScopedFountainEncoder big_enc;
+                        REQUIRE(serval_fountain_encoder_create(K, kBigS, nullptr, big_enc.out()) ==
+                                SERVAL_STATUS_OK);
+                        std::vector<uint8_t> big_src(K * kBigS);
+                        fill_pattern(big_src.data(), big_src.size(), 9377u);
+                        REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                                    big_enc.get(), big_src.data(), big_src.size(), 0u) ==
+                                SERVAL_STATUS_OK);
+                        std::vector<uint8_t> big_rx(P * big_w, 0u);
+                        for (uint32_t i = 0u; i < P; ++i) {
+                            const uint32_t pid = pids_live[i];
+                            uint8_t* row = big_rx.data() + static_cast<size_t>(i) * big_w;
+                            if (pid < K) {
+                                std::memcpy(row, big_src.data() + static_cast<size_t>(pid) * kBigS, kBigS);
+                            } else {
+                                size_t w = 0u;
+                                REQUIRE(serval_fountain_encoder_emit_repair(
+                                            big_enc.get(), pid - K, row, big_w, &w) ==
+                                        SERVAL_STATUS_OK);
+                            }
+                        }
+                        const size_t big_sc_sz = serval_fountain_decode_plan_plan_stripe_scratch_bytes(
+                            plan_2t.get(), kBigS, 4u);
+                        REQUIRE(big_sc_sz > 0u);
+                        std::vector<uint8_t> big_sc(big_sc_sz, 0u);
+                        std::vector<uint8_t> big_out(K * kBigS, 0u);
+                        struct ObsState {
+                            std::atomic<uint32_t> max_wid{0u};
+                            std::atomic<uint32_t> worker_mask{0u};
+                        } obs;
+                        auto obs_cb = [](void* ctx, uint64_t, uint32_t wid, size_t, size_t, size_t,
+                                         size_t, uint64_t, int is_exit) {
+                            if (is_exit == 0) {
+                                auto* st = static_cast<ObsState*>(ctx);
+                                st->worker_mask.fetch_or(
+                                    (wid < 32u) ? (uint32_t{1u} << wid) : 0u,
+                                    std::memory_order_relaxed);
+                                uint32_t cur = st->max_wid.load(std::memory_order_relaxed);
+                                while (wid > cur &&
+                                       !st->max_wid.compare_exchange_weak(
+                                           cur, wid, std::memory_order_relaxed)) {
+                                }
+                            }
+                        };
+                        serval_c_test_set_dispatch_observer(obs_cb, &obs);
+                        const serval_status_t big_st =
+                            serval_fountain_decode_plan_decode_stripe_contiguous(
+                                plan_2t.get(), kBigS, big_rx.data(), big_rx.size(), big_w, nullptr,
+                                P, big_out.data(), big_out.size(), kBigS, pool4.get(),
+                                big_sc.data(), big_sc.size(), nullptr);
+                        serval_c_test_set_dispatch_observer(nullptr, nullptr);
+                        CHECK(big_st == SERVAL_STATUS_OK);
+                        CHECK(std::memcmp(big_out.data(), big_src.data(), big_src.size()) == 0);
+                        CHECK(obs.max_wid.load() >= 2u);  // worker_id >= 2 proves pool4 > cfg_2t(2)!
+                    }
+#endif
+                }
+            }
+        }
+
+        // 8-thread synchronized concurrent lock-free decode_stripe & decode_stripe_contiguous (TSan)
+        // Pre-encode all 8 stripes BEFORE latching workers so all 8 hit decode_stripe simultaneously!
+        {
+            constexpr size_t kS = 67u;
+            const size_t max_w = serval_fountain_max_repair_wire_bytes(kS);
+            const size_t sc1 =
+                serval_fountain_decode_plan_plan_stripe_scratch_bytes(plan.get(), kS, 1u);
+            const size_t sc4 =
+                serval_fountain_decode_plan_plan_stripe_scratch_bytes(plan.get(), kS, 4u);
+            struct StripeWork {
+                std::vector<uint8_t> src;
+                std::vector<uint8_t> rx;
+                std::vector<const uint8_t*> ptrs;
+            };
+            std::vector<StripeWork> stripes(8u);
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                ScopedFountainEncoder tenc;
+                REQUIRE(serval_fountain_encoder_create(K, kS, nullptr, tenc.out()) ==
+                        SERVAL_STATUS_OK);
+                stripes[t].src.resize(K * kS);
+                fill_pattern(stripes[t].src.data(), stripes[t].src.size(), 9400u + t * 17u);
+                REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                            tenc.get(), stripes[t].src.data(), stripes[t].src.size(), 0u) ==
+                        SERVAL_STATUS_OK);
+                stripes[t].rx.assign(P * max_w, 0u);
+                stripes[t].ptrs.resize(P);
+                for (uint32_t i = 0u; i < P; ++i) {
+                    const uint32_t pid = pids_live[i];
+                    uint8_t* row = stripes[t].rx.data() + static_cast<size_t>(i) * max_w;
+                    stripes[t].ptrs[i] = row;
+                    if (pid < K) {
+                        std::memcpy(row, stripes[t].src.data() + static_cast<size_t>(pid) * kS, kS);
+                    } else {
+                        size_t w = 0u;
+                        REQUIRE(serval_fountain_encoder_emit_repair(
+                                    tenc.get(), pid - K, row, max_w, &w) == SERVAL_STATUS_OK);
+                    }
+                }
+            }
+            std::atomic<uint32_t> ready{0u};
+            std::atomic<uint32_t> go{0u};
+            std::atomic<int> mt_fail{0};
+            std::vector<std::thread> workers;
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                workers.emplace_back([&, t]() {
+                    std::vector<uint8_t> tout(K * kS, 0u);
+                    std::vector<uint8_t*> toptrs(K);
+                    for (uint32_t i = 0u; i < K; ++i) {
+                        toptrs[i] = tout.data() + static_cast<size_t>(i) * kS;
+                    }
+                    const bool use_pool = ((t & 1u) != 0u);
+                    const size_t sc_need = use_pool ? sc4 : sc1;
+                    std::vector<uint8_t> tsc(sc_need + 1u, 0u);
+                    ready.fetch_add(1u, std::memory_order_release);
+                    while (go.load(std::memory_order_acquire) == 0u) {
+                        std::this_thread::yield();
+                    }
+                    for (uint32_t iter = 0u; iter < 4u; ++iter) {
+                        std::fill(tout.begin(), tout.end(), 0u);
+                        serval_fountain_decode_stats_t ts{};
+                        const serval_status_t st =
+                            ((t & 2u) == 0u)
+                                ? serval_fountain_decode_plan_decode_stripe(
+                                      plan.get(), kS, stripes[t].ptrs.data(), nullptr, P,
+                                      toptrs.data(), K, use_pool ? pool4.get() : nullptr,
+                                      tsc.data() + 1u, sc_need, &ts)
+                                : serval_fountain_decode_plan_decode_stripe_contiguous(
+                                      plan.get(), kS, stripes[t].rx.data(), stripes[t].rx.size(),
+                                      max_w, nullptr, P, tout.data(), tout.size(), kS,
+                                      use_pool ? pool4.get() : nullptr, tsc.data() + 1u, sc_need,
+                                      &ts);
+                        if (st != SERVAL_STATUS_OK ||
+                            std::memcmp(tout.data(), stripes[t].src.data(),
+                                        stripes[t].src.size()) != 0 ||
+                            ts.lost_source_count != 12u || ts.reserved != 0u) {
+                            mt_fail.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            while (ready.load(std::memory_order_acquire) < 8u) {
+                std::this_thread::yield();
+            }
+            go.store(1u, std::memory_order_release);
+            for (auto& th : workers) {
+                th.join();
+            }
+            CHECK(mt_fail.load() == 0);
+        }
+    }
+
+#if defined(SERVAL_C_ENABLE_TEST_HOOKS) && defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && \
+    CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+    // 6. Zero hot-path heap allocations across ALL Wave-D C99 hot paths (F2-A direct K=16 AND
+    //    indexed K=512 across all 3 modes, 7.4a verify + OOM-active preflight precedence, 7.5a
+    //    decode_stripe + decode_stripe_contiguous) with AlignedAllocTestHooks armed!
+    {
+        static std::atomic<uint64_t> s_wd_allocs{0u};
+        struct ScopedDenyWaveDAllocs {
+            ScopedDenyWaveDAllocs() noexcept {
+                s_wd_allocs.store(0u, std::memory_order_relaxed);
+                serval::detail::AlignedAllocTestHooks h{};
+                h.fail = [](size_t, size_t) noexcept -> bool {
+                    s_wd_allocs.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                };
+                serval::detail::set_aligned_alloc_test_hooks(h);
+            }
+            ~ScopedDenyWaveDAllocs() noexcept {
+                serval::detail::set_aligned_alloc_test_hooks({});
+            }
+            uint64_t attempts() const noexcept {
+                return s_wd_allocs.load(std::memory_order_relaxed);
+            }
+        };
+
+        constexpr uint32_t K = 16u;
+        constexpr size_t S = 29u;
+        const size_t max_w = serval_fountain_max_repair_wire_bytes(S);
+        std::vector<uint8_t> src(K * S);
+        fill_pattern(src.data(), src.size(), 9500u);
+
+        ScopedFountainEncoder enc;
+        REQUIRE(serval_fountain_encoder_create_ex(
+                    K, S, nullptr, SERVAL_FOUNTAIN_CACHE_FULL, 1, nullptr, enc.out()) ==
+                SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                    enc.get(), src.data(), src.size(), 0u) == SERVAL_STATUS_OK);
+
+        // Emit ALL reference repairs BEFORE creating ridx (never mutate borrowed enc while ridx lives!)
+        std::vector<uint32_t> pids(K);
+        std::vector<uint8_t> rx_buf(K * max_w, 0u);
+        std::vector<const uint8_t*> rx_ptrs(K);
+        ScopedFountainDecoder dec;
+        REQUIRE(serval_fountain_decoder_create(K, S, nullptr, dec.out()) == SERVAL_STATUS_OK);
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            pids[i] = i;
+            std::memcpy(rx_buf.data() + i * max_w, src.data() + i * S, S);
+            rx_ptrs[i] = rx_buf.data() + i * max_w;
+            REQUIRE(serval_fountain_decoder_add_packet(dec.get(), i, rx_ptrs[i], S) ==
+                    SERVAL_STATUS_OK);
+        }
+        for (uint32_t i = 10u; i < K; ++i) {
+            const uint32_t r_idx = 65536u + i;
+            size_t w = 0u;
+            pids[i] = serval_fountain_repair_packet_id(K, r_idx);
+            REQUIRE(serval_fountain_encoder_emit_repair(
+                        enc.get(), r_idx, rx_buf.data() + i * max_w, max_w, &w) ==
+                    SERVAL_STATUS_OK);
+            rx_ptrs[i] = rx_buf.data() + i * max_w;
+            REQUIRE(serval_fountain_decoder_add_packet(dec.get(), pids[i], rx_ptrs[i], w) ==
+                    SERVAL_STATUS_OK);
+        }
+        std::vector<uint8_t> extra_rep(max_w, 0u);
+        size_t extra_w = 0u;
+        REQUIRE(serval_fountain_encoder_emit_repair(
+                    enc.get(), 70000u, extra_rep.data(), max_w, &extra_w) == SERVAL_STATUS_OK);
+
+        ScopedFountainRandomRepairIndex ridx;
+        REQUIRE(serval_fountain_random_repair_index_create(
+                    enc.get(), SERVAL_RANDOM_REPAIR_INDEX_BALANCED, nullptr, nullptr, 0u,
+                    ridx.out()) == SERVAL_STATUS_OK);
+
+        ScopedFountainDecodePlan plan;
+        REQUIRE(serval_fountain_decode_plan_create(
+                    K, pids.data(), K, nullptr, nullptr, nullptr, 0u, plan.out()) ==
+                SERVAL_STATUS_OK);
+
+        // Also prepare indexed F2-A (K=512, S=67, all 3 modes) exercising the Hermite-jet evaluator!
+        constexpr uint32_t K_idx = 512u;
+        constexpr size_t S_idx = 67u;
+        const size_t max_w_idx = serval_fountain_max_repair_wire_bytes(S_idx);
+        std::vector<uint8_t> src_idx(K_idx * S_idx);
+        fill_pattern(src_idx.data(), src_idx.size(), 9555u);
+        ScopedFountainEncoder enc_idx;
+        REQUIRE(serval_fountain_encoder_create(K_idx, S_idx, nullptr, enc_idx.out()) ==
+                SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_encoder_encode_block_contiguous(
+                    enc_idx.get(), src_idx.data(), src_idx.size(), 0u) == SERVAL_STATUS_OK);
+        std::vector<uint8_t> ref_idx_rep(max_w_idx, 0u);
+        size_t ref_idx_w = 0u;
+        REQUIRE(serval_fountain_encoder_emit_repair(
+                    enc_idx.get(), 70000u, ref_idx_rep.data(), max_w_idx, &ref_idx_w) ==
+                SERVAL_STATUS_OK);
+        const serval_random_repair_index_mode_t modes3[3] = {
+            SERVAL_RANDOM_REPAIR_INDEX_BALANCED,
+            SERVAL_RANDOM_REPAIR_INDEX_FAST,
+            SERVAL_RANDOM_REPAIR_INDEX_COMPACT,
+        };
+        ScopedFountainRandomRepairIndex ridx512[3];
+        std::vector<uint8_t> sc_e512[3];
+        size_t sc_emit512[3] = {0u, 0u, 0u};
+        for (size_t m = 0u; m < 3u; ++m) {
+            REQUIRE(serval_fountain_random_repair_index_create(
+                        enc_idx.get(), modes3[m], nullptr, nullptr, 0u, ridx512[m].out()) ==
+                    SERVAL_STATUS_OK);
+            sc_emit512[m] = serval_fountain_random_repair_index_emit_scratch_bytes(
+                K_idx, S_idx, modes3[m], 1u);
+            REQUIRE(sc_emit512[m] > 0u);
+            sc_e512[m].assign(sc_emit512[m] + 1u, 0u);
+        }
+
+        const size_t sc_emit = serval_fountain_random_repair_index_emit_scratch_bytes(
+            K, S, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, 1u);
+        const size_t sc_ver = serval_fountain_decoder_verify_extra_scratch_bytes(K, S, nullptr, 1u);
+        const size_t sc_str =
+            serval_fountain_decode_plan_plan_stripe_scratch_bytes(plan.get(), S, 1u);
+        std::vector<uint8_t> sc_e(sc_emit + 1u, 0u);
+        std::vector<uint8_t> sc_v(sc_ver + 1u, 0u);
+        std::vector<uint8_t> sc_s(sc_str + 1u, 0u);
+        std::vector<uint8_t> out_rep(max_w, 0u);
+        std::vector<uint8_t> out_rep512(max_w_idx, 0u);
+        std::vector<uint8_t> out_dec(K * S, 0u);
+        std::vector<uint8_t*> out_ptrs(K);
+        for (uint32_t i = 0u; i < K; ++i) {
+            out_ptrs[i] = out_dec.data() + i * S;
+        }
+        size_t w_got = 0u;
+        int cons = 0;
+        serval_fountain_decode_stats_t dstats{};
+
+        {
+            ScopedDenyWaveDAllocs deny;
+            CHECK(serval_fountain_random_repair_index_emit_repair(
+                      ridx.get(), 70000u, out_rep.data(), max_w, &w_got, nullptr,
+                      sc_e.data() + 1u, sc_emit) == SERVAL_STATUS_OK);
+            CHECK(w_got == extra_w);
+            CHECK(std::memcmp(out_rep.data(), extra_rep.data(), extra_w) == 0);
+
+            // P1-3: Indexed Hermite-jet evaluator K=512 across all 3 modes -> ZERO heap allocs!
+            for (size_t m = 0u; m < 3u; ++m) {
+                size_t w512 = 0u;
+                std::fill(out_rep512.begin(), out_rep512.end(), 0u);
+                CHECK(serval_fountain_random_repair_index_emit_repair(
+                          ridx512[m].get(), 70000u, out_rep512.data(), max_w_idx, &w512, nullptr,
+                          sc_e512[m].data() + 1u, sc_emit512[m]) == SERVAL_STATUS_OK);
+                CHECK(w512 == ref_idx_w);
+                CHECK(std::memcmp(out_rep512.data(), ref_idx_rep.data(), ref_idx_w) == 0);
+            }
+
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec.get(), serval_fountain_repair_packet_id(K, 70000u), extra_rep.data(),
+                      extra_w, &cons, nullptr, sc_v.data() + 1u, sc_ver) == SERVAL_STATUS_OK);
+            CHECK(cons == 1);
+
+            // P1-1 + P1-8: Under active OOM denial with (NULL, 0) scratch, DUPLICATE_PACKET and
+            // INVALID_SIZE MUST take zero-alloc preflight precedence before any internal allocation!
+            int c_oom = 77;
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec.get(), pids[0], rx_ptrs[0], S, &c_oom, nullptr, nullptr, 0u) ==
+                  SERVAL_STATUS_DUPLICATE_PACKET);
+            CHECK(c_oom == 77);
+            CHECK(serval_fountain_decoder_verify_extra_packet(
+                      dec.get(), serval_fountain_repair_packet_id(K, 70000u), extra_rep.data(), S,
+                      &c_oom, nullptr, nullptr, 0u) == SERVAL_STATUS_INVALID_SIZE);
+            CHECK(c_oom == 77);
+
+            CHECK(serval_fountain_decode_plan_decode_stripe(
+                      plan.get(), S, rx_ptrs.data(), nullptr, K, out_ptrs.data(), K, nullptr,
+                      sc_s.data() + 1u, sc_str, &dstats) == SERVAL_STATUS_OK);
+            CHECK(std::memcmp(out_dec.data(), src.data(), src.size()) == 0);
+
+            std::fill(out_dec.begin(), out_dec.end(), 0u);
+            CHECK(serval_fountain_decode_plan_decode_stripe_contiguous(
+                      plan.get(), S, rx_buf.data(), rx_buf.size(), max_w, nullptr, K,
+                      out_dec.data(), out_dec.size(), S, nullptr, sc_s.data() + 1u, sc_str,
+                      &dstats) == SERVAL_STATUS_OK);
+            CHECK(std::memcmp(out_dec.data(), src.data(), src.size()) == 0);
+
+            CHECK(deny.attempts() == 0u);
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -4834,6 +9734,11 @@ int main() {
     test_wave2_fountain_compact_and_session_framing();
     test_wave2_fountain_cache_policy();
     test_wave2_stream_compact_relative_and_multiplex_framing();
+    test_wave_b3b_pool_isa_cache_and_fastpaths();
+    test_wave_b3d_shared_pool_const_emit_and_stateless_decode();
+    test_wave_c25_short_and_relative_framing();
+    test_wave_c4_abi_and_perf_fixes();
+    test_wave_d_c_abi();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_c_api: FAILED (%d failures across %llu assertions)\n",

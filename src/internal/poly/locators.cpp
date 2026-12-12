@@ -173,6 +173,12 @@ std::atomic<uint32_t> g_k0_state_gf16[17]{};
 alignas(64) uint32_t g_ks1_hat_gf16[65568]{};    // t = 1..15 (T = 2..32768, shift = omega16(1<<t))
 std::atomic<uint32_t> g_ks1_state_gf16[16]{};
 
+// 4,096-entry s_4-quotiented GF(2^16) FWHT kernel (Wave D `4B.2`, 16 KiB L1d-resident):
+//   h_{s4}[0] = 0, h_{s4}[d] = (16 * log_g(s_4(omega16(d << 4)))) mod 65535  for d = 1..4095,
+//   pre-transformed via `fwht_mod65535` (4096^{-1} == 16 mod 65535 baked in!).
+alignas(64) uint32_t g_ks4_hat_gf16[4096]{};
+std::atomic<uint32_t> g_ks4_state_gf16[2]{};
+
 template <bool kNeedsGf16Tables, typename BuildFn>
 [[nodiscard]] const uint32_t* get_or_build_cached_kernel(uint32_t t,
                                                          uint32_t* pool,
@@ -288,7 +294,7 @@ struct LocTraits<uint16_t> {
     static inline uint16_t omega(uint32_t idx) noexcept { return omega16(static_cast<uint16_t>(idx)); }
     static inline uint16_t eval_s(uint32_t j, uint16_t x) noexcept { return eval_s_gf16(j, x); }
     static inline void batch_inv(const uint16_t* in, uint16_t* out, size_t n) noexcept {
-        batch_inv_gf16(in, out, n);
+        get_kernels().batch_inv_gf16(in, out, n);
     }
     static inline void fft(uint16_t* buf, uint32_t n, uint16_t shift) noexcept {
         lch_fft_scalar_gf16(buf, n, shift);
@@ -333,6 +339,20 @@ struct LocTraits<uint16_t> {
             build_locator_fwht_kernel_gf16(size_t{1u} << t, omega16(static_cast<uint16_t>(1u << t)), dst);
         });
     }
+    static inline const uint32_t* cached_ks4_hat() noexcept {
+        return get_or_build_cached_kernel<true>(1u, g_ks4_hat_gf16, g_ks4_state_gf16, [](uint32_t* dst) noexcept {
+            const auto& tbl = gf16_log_exp_tables();
+            // In Cantor's basis s_4 is monic of degree 16 with unit derivative s_4'(0) == 1,
+            // so log_g(s_4'(0)) == log_g(1) == 0 (`dst[0] = 0u` is algebraically exact).
+            // Multiplying by 16 pre-bakes 4096^-1 == 16 (mod 65535) for the inverse 4096-pt FWHT.
+            dst[0] = 0u;
+            for (uint32_t d = 1u; d < 4096u; ++d) {
+                const uint16_t s4v = eval_s_gf16(4u, omega16(static_cast<uint16_t>(d << 4u)));
+                dst[d] = canon_mod65535(static_cast<uint32_t>(tbl.log_table[s4v]) * 16u);
+            }
+            fwht_mod65535(dst, 4096u);
+        });
+    }
     static inline void fwht(uint32_t* d, size_t n) noexcept { fwht_mod65535(d, n); }
     static inline void mul_mod_arr(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
         mul_mod65535_array(dst, rhs, n);
@@ -349,7 +369,7 @@ struct LocTraits<uint32_t> {
     static inline uint32_t omega(uint32_t idx) noexcept { return omega32(idx); }
     static inline uint32_t eval_s(uint32_t j, uint32_t x) noexcept { return eval_s_gf32(j, x); }
     static inline void batch_inv(const uint32_t* in, uint32_t* out, size_t n) noexcept {
-        batch_inv_gf32(in, out, n);
+        get_kernels().batch_inv_gf32(in, out, n);
     }
     static inline void fft(uint32_t* buf, uint32_t n, uint32_t shift) noexcept {
         lch_fft_scalar_gf32(buf, n, shift);
@@ -1697,13 +1717,13 @@ bool compute_cauchy_burst_weights_t(const T* y_erased,
         return false;
     }
 
+    bool evaluated = false;
     if constexpr (!std::is_same_v<T, uint32_t>) {
         // Fast symmetric log-domain path for GF(2^8) (all valid E <= 128) and GF(2^16) (E <= 1024).
         // Exploits y[b]^x[a] == x[a]^y[b] and pairwise y[b]^y[k], x[a]^x[k] symmetry to compute
         // all 6 outputs directly in Z_{255} / Z_{65535} with ZERO SubproductTrees & ZERO batch_inv!
         // Max sum: 1024 * 65534 = 67,106,816 << 2^32 (no modular reduction inside inner loops).
-        constexpr uint32_t kLogDirectMaxE = std::is_same_v<T, uint8_t> ? 128u : 1024u;
-        if (E <= kLogDirectMaxE) {
+        auto run_log_direct = [&]() noexcept -> bool {
             Workspace::Scope log_scope(ws);
             uint32_t* sums = ws.alloc_zeroed<uint32_t>(static_cast<size_t>(4u) * E);
             if (!sums) {
@@ -1789,9 +1809,229 @@ bool compute_cauchy_burst_weights_t(const T* y_erased,
                 out.col_scale[i] = exp_tbl[lb + kMod - lad];
             }
             return true;
+        };
+
+        constexpr uint32_t kLogDirectSafeMaxE = std::is_same_v<T, uint8_t> ? 128u : 1024u;
+        const uint32_t log_direct_max_e =
+            (!std::is_same_v<T, uint8_t> &&
+             get_kernels().lch_fft_1d_gf16 != &::serval::detail::scalar_lch_fft_1d_gf16)
+                ? 512u
+                : kLogDirectSafeMaxE;
+        if (E <= log_direct_max_e) {
+            return run_log_direct();
+        }
+        // On GFNI with GF(2^16) E in (512, 1024], prefer the O(E log^2 E) tree + 1-FFT path,
+        // falling back cleanly to log-direct if a tight caller arena cannot fit the trees.
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            if (E <= kLogDirectSafeMaxE) {
+                bool tree_ok = false;
+                {
+                    Workspace::Scope scope(ws);
+                    SubproductTree<T> a_tree{};
+                    SubproductTree<T> b_tree{};
+                    tree_ok =
+                        LocTraits<T>::build_tree(x_repairs, E, a_tree, ws) &&
+                        LocTraits<T>::build_tree(y_erased, E, b_tree, ws) &&
+                        LocTraits<T>::eval_mp(a_tree.root_poly(), a_tree.root_poly_len(), b_tree, out.A_at_y, ws) &&
+                        LocTraits<T>::eval_deriv(a_tree, out.A_deriv_at_x, ws) &&
+                        LocTraits<T>::eval_mp(b_tree.root_poly(), b_tree.root_poly_len(), a_tree, out.B_at_x, ws) &&
+                        LocTraits<T>::eval_deriv(b_tree, out.B_deriv_at_y, ws);
+                }
+                if (!tree_ok) {
+                    return run_log_direct();
+                }
+                evaluated = true;
+            } else {
+                // Wave D `4B.2`: GF(2^16) E > 1,024 signed log-domain FWHT weights!
+                //   - Fastpath A (`rem_x <= 96 && rem_y <= 96 && (rem_x + rem_y) * E <= 262,144`,
+                //     e.g. aligned/unaligned bursts): 4,096-entry s_4-quotiented FWHT (16 KiB
+                //     L1d-resident kernel, 49,152 butterflies per convolution = 98,304 across warm
+                //     X & Y convolutions) + direct O(|rem| * E) boundary log-sum fixups, zero
+                //     SubproductTrees & zero batch_inv!
+                //   - Fastpath B (otherwise, e.g. scattered random E > 1,024):
+                //     2 sequential passes reusing ONE 256 KiB 65,536-entry FWHT buffer with `cached_k0_hat(16)`.
+                Workspace::Scope fwht_scope(ws);
+                uint16_t* y_mask = ws.alloc_zeroed<uint16_t>(4096u);
+                uint16_t* x_mask = ws.alloc_zeroed<uint16_t>(4096u);
+                if (y_mask != nullptr && x_mask != nullptr) {
+                    for (uint32_t b = 0u; b < E; ++b) {
+                        const uint16_t idx = omega16_index(y_erased[b]);
+                        const uint32_t q = static_cast<uint32_t>(idx) >> 4u;
+                        const uint16_t bit = static_cast<uint16_t>(1u << (idx & 15u));
+                        if ((y_mask[q] & bit) != 0u) {
+                            ws.rewind(start_mark);
+                            out = CauchyBurstWeights<T>{};
+                            return false;
+                        }
+                        y_mask[q] = static_cast<uint16_t>(y_mask[q] | bit);
+                    }
+                    for (uint32_t a = 0u; a < E; ++a) {
+                        const uint16_t idx = omega16_index(x_repairs[a]);
+                        const uint32_t q = static_cast<uint32_t>(idx) >> 4u;
+                        const uint16_t bit = static_cast<uint16_t>(1u << (idx & 15u));
+                        if (((x_mask[q] | y_mask[q]) & bit) != 0u) {
+                            ws.rewind(start_mark);
+                            out = CauchyBurstWeights<T>{};
+                            return false;
+                        }
+                        x_mask[q] = static_cast<uint16_t>(x_mask[q] | bit);
+                    }
+
+                    constexpr uint32_t kMaxRemPts = 96u;
+                    uint16_t rem_y[kMaxRemPts];
+                    uint16_t rem_x[kMaxRemPts];
+                    uint32_t rem_y_cnt = 0u;
+                    uint32_t rem_x_cnt = 0u;
+                    uint32_t full_y_cnt = 0u;
+                    uint32_t full_x_cnt = 0u;
+                    bool quot_ok = true;
+                    for (uint32_t q = 0u; q < 4096u; ++q) {
+                        const uint16_t ym = y_mask[q];
+                        if (ym == 0xFFFFu) {
+                            ++full_y_cnt;
+                        } else if (ym != 0u && quot_ok) {
+                            for (uint32_t t = 0u; t < 16u; ++t) {
+                                if (((ym >> t) & 1u) != 0u) {
+                                    if (rem_y_cnt >= kMaxRemPts) {
+                                        quot_ok = false;
+                                        break;
+                                    }
+                                    rem_y[rem_y_cnt++] =
+                                        omega16(static_cast<uint16_t>((q << 4u) | t));
+                                }
+                            }
+                        }
+                        const uint16_t xm = x_mask[q];
+                        if (xm == 0xFFFFu) {
+                            ++full_x_cnt;
+                        } else if (xm != 0u && quot_ok) {
+                            for (uint32_t t = 0u; t < 16u; ++t) {
+                                if (((xm >> t) & 1u) != 0u) {
+                                    if (rem_x_cnt >= kMaxRemPts) {
+                                        quot_ok = false;
+                                        break;
+                                    }
+                                    rem_x[rem_x_cnt++] =
+                                        omega16(static_cast<uint16_t>((q << 4u) | t));
+                                }
+                            }
+                        }
+                    }
+
+                    const uint16_t* const log_tbl = LocTraits<uint16_t>::log_table();
+                    const uint16_t* const exp_tbl = LocTraits<uint16_t>::exp_table();
+                    if (quot_ok &&
+                        static_cast<uint64_t>(rem_x_cnt + rem_y_cnt) * static_cast<uint64_t>(E) >
+                            262144ull) {
+                        quot_ok = false;
+                    }
+
+                    if (quot_ok) {
+                        uint32_t* conv_x = ws.alloc_zeroed<uint32_t>(4096u);
+                        uint32_t* conv_y = ws.alloc_zeroed<uint32_t>(4096u);
+                        if (conv_x != nullptr && conv_y != nullptr) {
+                            const uint32_t* const ks4_hat = LocTraits<uint16_t>::cached_ks4_hat();
+                            if (full_x_cnt > 0u) {
+                                for (uint32_t q = 0u; q < 4096u; ++q) {
+                                    conv_x[q] = (x_mask[q] == 0xFFFFu) ? 1u : 0u;
+                                }
+                                fwht_mod65535(conv_x, 4096u);
+                                mul_mod65535_array(conv_x, ks4_hat, 4096u);
+                                fwht_mod65535(conv_x, 4096u);
+                            }
+                            if (full_y_cnt > 0u) {
+                                for (uint32_t q = 0u; q < 4096u; ++q) {
+                                    conv_y[q] = (y_mask[q] == 0xFFFFu) ? 1u : 0u;
+                                }
+                                fwht_mod65535(conv_y, 4096u);
+                                mul_mod65535_array(conv_y, ks4_hat, 4096u);
+                                fwht_mod65535(conv_y, 4096u);
+                            }
+                            for (uint32_t b = 0u; b < E; ++b) {
+                                const uint16_t yb = y_erased[b];
+                                const uint32_t qb = static_cast<uint32_t>(omega16_index(yb)) >> 4u;
+                                uint32_t s_ay = conv_x[qb];
+                                uint32_t s_bd = conv_y[qb];
+                                for (uint32_t r = 0u; r < rem_x_cnt; ++r) {
+                                    s_ay += static_cast<uint32_t>(log_tbl[static_cast<uint16_t>(yb ^ rem_x[r])]);
+                                }
+                                for (uint32_t r = 0u; r < rem_y_cnt; ++r) {
+                                    // `log_tbl[0] == 0` automatically excludes the self-term `yb ^ yb == 0` for B'(y_b).
+                                    s_bd += static_cast<uint32_t>(log_tbl[static_cast<uint16_t>(yb ^ rem_y[r])]);
+                                }
+                                const uint32_t la = canon_mod65535(s_ay);
+                                const uint32_t lbd = canon_mod65535(s_bd);
+                                out.A_at_y[b] = exp_tbl[la];
+                                out.B_deriv_at_y[b] = exp_tbl[lbd];
+                                out.row_scale[b] = exp_tbl[la + kMod65535 - lbd];
+                            }
+                            for (uint32_t a = 0u; a < E; ++a) {
+                                const uint16_t xa = x_repairs[a];
+                                const uint32_t qa = static_cast<uint32_t>(omega16_index(xa)) >> 4u;
+                                uint32_t s_bx = conv_y[qa];
+                                uint32_t s_ad = conv_x[qa];
+                                for (uint32_t r = 0u; r < rem_y_cnt; ++r) {
+                                    s_bx += static_cast<uint32_t>(log_tbl[static_cast<uint16_t>(xa ^ rem_y[r])]);
+                                }
+                                for (uint32_t r = 0u; r < rem_x_cnt; ++r) {
+                                    // `log_tbl[0] == 0` automatically excludes the self-term `xa ^ xa == 0` for A'(x_a).
+                                    s_ad += static_cast<uint32_t>(log_tbl[static_cast<uint16_t>(xa ^ rem_x[r])]);
+                                }
+                                const uint32_t lb = canon_mod65535(s_bx);
+                                const uint32_t lad = canon_mod65535(s_ad);
+                                out.B_at_x[a] = exp_tbl[lb];
+                                out.A_deriv_at_x[a] = exp_tbl[lad];
+                                out.col_scale[a] = exp_tbl[lb + kMod65535 - lad];
+                            }
+                            return true;
+                        }
+                    } else {
+                        uint32_t* buf64k = ws.alloc_zeroed<uint32_t>(65536u);
+                        if (buf64k != nullptr) {
+                            const uint32_t* const k0_hat = LocTraits<uint16_t>::cached_k0_hat(16u);
+                            for (uint32_t a = 0u; a < E; ++a) {
+                                buf64k[omega16_index(x_repairs[a])] = 1u;
+                            }
+                            fwht_mod65535(buf64k, 65536u);
+                            mul_mod65535_array(buf64k, k0_hat, 65536u);
+                            fwht_mod65535(buf64k, 65536u);
+                            for (uint32_t b = 0u; b < E; ++b) {
+                                out.A_at_y[b] = exp_tbl[buf64k[omega16_index(y_erased[b])]];
+                            }
+                            for (uint32_t a = 0u; a < E; ++a) {
+                                out.A_deriv_at_x[a] = exp_tbl[buf64k[omega16_index(x_repairs[a])]];
+                            }
+
+                            std::memset(buf64k, 0, 65536u * sizeof(uint32_t));
+                            for (uint32_t b = 0u; b < E; ++b) {
+                                buf64k[omega16_index(y_erased[b])] = 1u;
+                            }
+                            fwht_mod65535(buf64k, 65536u);
+                            mul_mod65535_array(buf64k, k0_hat, 65536u);
+                            fwht_mod65535(buf64k, 65536u);
+                            for (uint32_t b = 0u; b < E; ++b) {
+                                const uint32_t lbd = buf64k[omega16_index(y_erased[b])];
+                                out.B_deriv_at_y[b] = exp_tbl[lbd];
+                                out.row_scale[b] =
+                                    exp_tbl[static_cast<uint32_t>(log_tbl[out.A_at_y[b]]) +
+                                            kMod65535 - lbd];
+                            }
+                            for (uint32_t a = 0u; a < E; ++a) {
+                                const uint32_t lb = buf64k[omega16_index(x_repairs[a])];
+                                out.B_at_x[a] = exp_tbl[lb];
+                                out.col_scale[a] =
+                                    exp_tbl[lb + kMod65535 -
+                                            static_cast<uint32_t>(log_tbl[out.A_deriv_at_x[a]])];
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
         }
     }
 
+    if (!evaluated) {
     if (E <= 32u) {
         if constexpr (std::is_same_v<T, uint32_t>) {
             const auto& tbl = gf16_log_exp_tables();
@@ -1868,6 +2108,7 @@ bool compute_cauchy_burst_weights_t(const T* y_erased,
             return false;
         }
     }
+    }  // if (!evaluated)
 
     // Exact O(E) singularity certificate BEFORE batch inversion:
     //   - A'(x_a) != 0 <-> x_repairs pairwise distinct

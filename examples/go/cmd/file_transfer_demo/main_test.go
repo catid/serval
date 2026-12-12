@@ -75,6 +75,15 @@ func TestFileTransferCLIValidationAndEmptyFileFlag(t *testing.T) {
 	if err := run([]string{"-size", "0"}); err != nil {
 		t.Fatalf("-size 0 failed: %v", err)
 	}
+	// Pass-2 P2-6: -h / --help prints usage and exits cleanly (nil error).
+	if err := run([]string{"-h"}); err != nil {
+		t.Fatalf("-h returned error %v, want nil", err)
+	}
+	// Pass-2 P2-5: Small packet size with huge payload MUST fail descriptor-budget
+	// preflight cleanly BEFORE allocating multi-GiB receiver tables!
+	if err := run([]string{"-size", strconv.Itoa(maxDemoPayloadBytes), "-packet-bytes", "1", "-loss-rate", "0"}); err == nil {
+		t.Fatal("expected -size 128MiB -packet-bytes 1 to fail descriptor budget preflight")
+	}
 
 	// Empty file on disk via -file flag.
 	emptyPath := filepath.Join(t.TempDir(), "empty.bin")
@@ -94,12 +103,58 @@ func TestFileTransferCLIValidationAndEmptyFileFlag(t *testing.T) {
 		t.Fatalf("burstStartProb formula mismatch: got steady-state %.6f want %.6f", gotRate, rate)
 	}
 
-	// Astra R2 P1-5: Top 8 int values must fail BEFORE allocating synthetic payload!
+	// Astra R2 P1-5 & BUG-34: Huge -size values (including MaxInt64-8 = maxFramedPayloadBytes
+	// and maxDemoPayloadBytes+1) MUST fail cleanly BEFORE allocating!
 	if err := run([]string{"-size", strconv.Itoa(maxInt)}); err == nil {
-		t.Fatal("expected -size maxInt to fail framing bound before allocation")
+		t.Fatal("expected -size maxInt to fail before allocation")
+	}
+	if err := run([]string{"-size", strconv.Itoa(maxFramedPayloadBytes)}); err == nil {
+		t.Fatal("expected -size maxFramedPayloadBytes (MaxInt-8) to fail demo cap before allocation")
 	}
 	if err := run([]string{"-size", strconv.Itoa(maxFramedPayloadBytes + 1)}); err == nil {
-		t.Fatal("expected -size maxFramedPayloadBytes+1 to fail framing bound before allocation")
+		t.Fatal("expected -size maxFramedPayloadBytes+1 to fail before allocation")
+	}
+	if err := run([]string{"-size", strconv.Itoa(maxDemoPayloadBytes + 1)}); err == nil {
+		t.Fatal("expected -size maxDemoPayloadBytes+1 to fail demo cap before allocation")
+	}
+	// Verify bounded file reading rejects files exceeding maxBytes cleanly.
+	smallPath := filepath.Join(t.TempDir(), "oversize.bin")
+	if err := os.WriteFile(smallPath, make([]byte, 32), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBoundedFile(smallPath, 16); err == nil {
+		t.Fatal("expected readBoundedFile to reject file > maxBytes")
+	}
+	if got, err := readBoundedFile(smallPath, 32); err != nil || len(got) != 32 {
+		t.Fatalf("readBoundedFile(exact limit) = (%d, %v), want (32, nil)", len(got), err)
+	}
+	// Non-regular stream (os.Pipe) bypasses Stat().Mode().IsRegular() and exercises
+	// the io.LimitReader cap check directly.
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		wantErr bool
+	}{
+		{"pipe_exact_limit", make([]byte, 32), false},
+		{"pipe_over_limit", make([]byte, 33), true},
+	} {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("%s os.Pipe: %v", tc.name, err)
+		}
+		go func(payload []byte) {
+			_, _ = w.Write(payload)
+			_ = w.Close()
+		}(tc.payload)
+		got, err := readBoundedFromFile(r, 32)
+		_ = r.Close()
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("%s: expected error for over-limit pipe stream", tc.name)
+			}
+		} else if err != nil || len(got) != len(tc.payload) {
+			t.Fatalf("%s: got (%d, %v), want (%d, nil)", tc.name, len(got), err, len(tc.payload))
+		}
 	}
 
 	// Astra R2 P2-2: Strict repair cap check (sent < budget) avoids off-by-one and MaxUint64 wrap.
@@ -218,6 +273,10 @@ func TestFileReceiverDecoupledWirePrefixAndFrontierValidation(t *testing.T) {
 		}
 		if c, err := receiverSlotCapacity(9, 8); err != nil || c != 16 {
 			t.Fatalf("receiverSlotCapacity(9, 8) = (%d, %v), want (16, nil)", c, err)
+		}
+		if uint64(maxReceiverSlots)*uint64(sliceHeaderBytes) > uint64(maxReceiverDescriptorBytes) {
+			t.Fatalf("maxReceiverSlots table (%d x %d B) exceeds maxReceiverDescriptorBytes (%d)",
+				maxReceiverSlots, sliceHeaderBytes, maxReceiverDescriptorBytes)
 		}
 		if uint64(maxReceiverSlots)*uint64(sliceHeaderBytes) > uint64(maxInt/4) {
 			t.Fatalf("maxReceiverSlots table (%d x %d B) exceeds maxInt/4", maxReceiverSlots, sliceHeaderBytes)

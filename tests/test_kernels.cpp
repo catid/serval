@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -1302,22 +1304,22 @@ void test_ifft_pruned(const std::vector<const KernelTable*>& kernels) {
                 // GF16 log_n=3 (GF8 shift) & log_n=2 (GF8 + GF16 shifts)
                 for (uint32_t ln : {2u, 3u}) {
                     const uint32_t nr = uint32_t{1u} << ln;
-                    const size_t pl = nr * L4k;
+                    const size_t pl_sub = nr * L4k;
                     const uint8_t* pm = (ln == 3u) ? m8 : m4;
-                    const uint16_t sh = (ln == 3u) ? uint16_t{0x004Bu} : uint16_t{0xB219u};
-                    std::vector<uint8_t> pois(2u * pl);
+                    const uint16_t sh_sub = (ln == 3u) ? uint16_t{0x004Bu} : uint16_t{0xB219u};
+                    std::vector<uint8_t> pois(2u * pl_sub);
                     fill_random(pois, rng);
-                    std::vector<uint8_t> pad(2u * pl, 0u);
+                    std::vector<uint8_t> pad(2u * pl_sub, 0u);
                     for (uint32_t r = 0u; r < nr; ++r) {
                         if (pm[r]) {
                             std::memcpy(pad.data() + r * L4k, pois.data() + r * L4k, L4k);
-                            std::memcpy(pad.data() + pl + r * L4k, pois.data() + pl + r * L4k, L4k);
+                            std::memcpy(pad.data() + pl_sub + r * L4k, pois.data() + pl_sub + r * L4k, L4k);
                         }
                     }
-                    ref_kt->ifft_gf16(make_slab2(pad.data(), pad.data() + pl, L4k), ln, sh, 0u, L4k);
+                    ref_kt->ifft_gf16(make_slab2(pad.data(), pad.data() + pl_sub, L4k), ln, sh_sub, 0u, L4k);
                     for (const KernelTable* kt : kernels) {
                         std::vector<uint8_t> w = pois;
-                        kt->ifft_pruned_gf16(make_slab2(w.data(), w.data() + pl, L4k), ln, sh, nr, pm,
+                        kt->ifft_pruned_gf16(make_slab2(w.data(), w.data() + pl_sub, L4k), ln, sh_sub, nr, pm,
                                              0u, L4k);
                         CHECK(w == pad);
                     }
@@ -1325,28 +1327,28 @@ void test_ifft_pruned(const std::vector<const KernelTable*>& kernels) {
                 // GF32 log_n=3 (GF8 shift) & log_n=2 (GF16 shift)
                 for (uint32_t ln : {2u, 3u}) {
                     const uint32_t nr = uint32_t{1u} << ln;
-                    const size_t pl = nr * L4k;
+                    const size_t pl_sub = nr * L4k;
                     const uint8_t* pm = (ln == 3u) ? m8 : m4;
-                    const uint32_t sh = (ln == 3u) ? uint32_t{0x0000004Bu} : uint32_t{0x00009142u};
-                    std::vector<uint8_t> pois(4u * pl);
+                    const uint32_t sh_sub = (ln == 3u) ? uint32_t{0x0000004Bu} : uint32_t{0x00009142u};
+                    std::vector<uint8_t> pois(4u * pl_sub);
                     fill_random(pois, rng);
-                    std::vector<uint8_t> pad(4u * pl, 0u);
+                    std::vector<uint8_t> pad(4u * pl_sub, 0u);
                     for (uint32_t r = 0u; r < nr; ++r) {
                         if (pm[r]) {
                             for (size_t q = 0u; q < 4u; ++q) {
-                                std::memcpy(pad.data() + q * pl + r * L4k,
-                                            pois.data() + q * pl + r * L4k, L4k);
+                                std::memcpy(pad.data() + q * pl_sub + r * L4k,
+                                            pois.data() + q * pl_sub + r * L4k, L4k);
                             }
                         }
                     }
-                    ref_kt->ifft_gf32(make_slab4(pad.data(), pad.data() + pl, pad.data() + 2u * pl,
-                                                 pad.data() + 3u * pl, L4k),
-                                      ln, sh, 0u, L4k);
+                    ref_kt->ifft_gf32(make_slab4(pad.data(), pad.data() + pl_sub, pad.data() + 2u * pl_sub,
+                                                 pad.data() + 3u * pl_sub, L4k),
+                                      ln, sh_sub, 0u, L4k);
                     for (const KernelTable* kt : kernels) {
                         std::vector<uint8_t> w = pois;
-                        kt->ifft_pruned_gf32(make_slab4(w.data(), w.data() + pl, w.data() + 2u * pl,
-                                                        w.data() + 3u * pl, L4k),
-                                             ln, sh, nr, pm, 0u, L4k);
+                        kt->ifft_pruned_gf32(make_slab4(w.data(), w.data() + pl_sub, w.data() + 2u * pl_sub,
+                                                        w.data() + 3u * pl_sub, L4k),
+                                             ln, sh_sub, nr, pm, 0u, L4k);
                         CHECK(w == pad);
                     }
                 }
@@ -1354,22 +1356,22 @@ void test_ifft_pruned(const std::vector<const KernelTable*>& kernels) {
                 {
                     const uint32_t nr = 1024u;
                     const size_t Lps = 1200u;
-                    const size_t pl = nr * Lps;
+                    const size_t pl_ps = nr * Lps;
                     std::vector<uint8_t> mask(nr, 0u);
                     for (uint32_t r = 0u; r < nr; ++r) mask[r] = static_cast<uint8_t>((r & 1u) ? 0u : 1u);
-                    std::vector<uint8_t> pois(2u * pl);
+                    std::vector<uint8_t> pois(2u * pl_ps);
                     fill_random(pois, rng);
-                    std::vector<uint8_t> pad(2u * pl, 0u);
+                    std::vector<uint8_t> pad(2u * pl_ps, 0u);
                     for (uint32_t r = 0u; r < nr; ++r) {
                         if (mask[r]) {
                             std::memcpy(pad.data() + r * Lps, pois.data() + r * Lps, Lps);
-                            std::memcpy(pad.data() + pl + r * Lps, pois.data() + pl + r * Lps, Lps);
+                            std::memcpy(pad.data() + pl_ps + r * Lps, pois.data() + pl_ps + r * Lps, Lps);
                         }
                     }
-                    ref_kt->ifft_gf16(make_slab2(pad.data(), pad.data() + pl, Lps), 10u, 0x2233u, 0u, Lps);
+                    ref_kt->ifft_gf16(make_slab2(pad.data(), pad.data() + pl_ps, Lps), 10u, 0x2233u, 0u, Lps);
                     for (const KernelTable* kt : kernels) {
                         std::vector<uint8_t> w = pois;
-                        kt->ifft_pruned_gf16(make_slab2(w.data(), w.data() + pl, Lps), 10u, 0x2233u, nr,
+                        kt->ifft_pruned_gf16(make_slab2(w.data(), w.data() + pl_ps, Lps), 10u, 0x2233u, nr,
                                              mask.data(), 0u, Lps);
                         CHECK(w == pad);
                     }
@@ -1377,22 +1379,22 @@ void test_ifft_pruned(const std::vector<const KernelTable*>& kernels) {
                 {
                     const uint32_t nr = 16384u;
                     const size_t Lzo = 513u;
-                    const size_t pl = nr * Lzo;
+                    const size_t pl_zo = nr * Lzo;
                     std::vector<uint8_t> mask(nr, 0u);
                     for (uint32_t r = 0u; r < nr; ++r) mask[r] = static_cast<uint8_t>((r & 1u) ? 0u : 1u);
-                    std::vector<uint8_t> pois(2u * pl);
+                    std::vector<uint8_t> pois(2u * pl_zo);
                     fill_random(pois, rng);
-                    std::vector<uint8_t> pad(2u * pl, 0u);
+                    std::vector<uint8_t> pad(2u * pl_zo, 0u);
                     for (uint32_t r = 0u; r < nr; ++r) {
                         if (mask[r]) {
                             std::memcpy(pad.data() + r * Lzo, pois.data() + r * Lzo, Lzo);
-                            std::memcpy(pad.data() + pl + r * Lzo, pois.data() + pl + r * Lzo, Lzo);
+                            std::memcpy(pad.data() + pl_zo + r * Lzo, pois.data() + pl_zo + r * Lzo, Lzo);
                         }
                     }
-                    ref_kt->ifft_gf16(make_slab2(pad.data(), pad.data() + pl, Lzo), 14u, 0x5577u, 0u, Lzo);
+                    ref_kt->ifft_gf16(make_slab2(pad.data(), pad.data() + pl_zo, Lzo), 14u, 0x5577u, 0u, Lzo);
                     for (const KernelTable* kt : kernels) {
                         std::vector<uint8_t> w = pois;
-                        kt->ifft_pruned_gf16(make_slab2(w.data(), w.data() + pl, Lzo), 14u, 0x5577u, nr,
+                        kt->ifft_pruned_gf16(make_slab2(w.data(), w.data() + pl_zo, Lzo), 14u, 0x5577u, nr,
                                              mask.data(), 0u, Lzo);
                         CHECK(w == pad);
                     }
@@ -2579,12 +2581,16 @@ void test_guard_bands_and_edge_cases(const std::vector<const KernelTable*>& kern
             }
         }
         const size_t h24 = n24 >> 1u;
-        std::vector<uint8_t> dst24(size_t{4u} * h24, 0u);
+        std::vector<uint8_t> dst24(size_t{4u} * h24, 0xCCu);
         const ConstPlaneSlab cs24 = make_const_slab4(
             src24.data(), src24.data() + n24, src24.data() + 2u * n24, src24.data() + 3u * n24, 1u);
         const PlaneSlab ds24 = make_slab4(
             dst24.data(), dst24.data() + h24, dst24.data() + 2u * h24, dst24.data() + 3u * h24, 1u);
         for (const KernelTable* kt : kernels) {
+            for (size_t q = 0u; q < 4u; ++q) {
+                dst24[q * h24] = static_cast<uint8_t>(
+                    gf32_byte(expected24, static_cast<uint32_t>(q)) ^ 0xA5u);
+            }
             kt->fft_subcoset_gf32(ds24, cs24, 24u, 0u, target24, sh24, 0u, 1u);
             const uint32_t got = gf32_pack4(dst24[0], dst24[h24], dst24[2u * h24], dst24[3u * h24]);
             CHECK(got == expected24);
@@ -2670,6 +2676,1756 @@ void test_guard_bands_and_edge_cases(const std::vector<const KernelTable*>& kern
 
     std::printf("[PASS] test_guard_bands_and_edge_cases (canaries, unaligned/odd/reversed, log_n=16/24)\n");
 }
+
+// ============================================================================
+// Element-wise 1D Field Kernels: batch_inv_gf{16,32} + lch_{fft,ifft}_1d_gf16
+// ============================================================================
+void test_elementwise_1d_kernels(const std::vector<const KernelTable*>& kernels) {
+    SplitMix64 rng(0x1D1D1D1DF00DBA5Eull);
+    // (1) batch_inv_gf16: all 65,536 elements, odd tails, unaligned offsets, out-of-place +
+    //     exact in-place alias, guard canaries around the written range.
+    std::vector<uint16_t> all16(65536u + 8u);
+    for (uint32_t i = 0u; i < 65536u; ++i) all16[i] = static_cast<uint16_t>(i);
+    for (uint32_t i = 65536u; i < all16.size(); ++i) all16[i] = static_cast<uint16_t>(rng.next16());
+    std::vector<uint16_t> inv16_ref(65536u);
+    for (uint32_t i = 0u; i < 65536u; ++i) inv16_ref[i] = gf16_inv(static_cast<uint16_t>(i));
+    const size_t tails16[] = {0u, 1u, 2u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 129u, 65536u};
+    for (const KernelTable* kt : kernels) {
+        CHECK(kt->batch_inv_gf16 != nullptr && kt->batch_inv_gf32 != nullptr);
+        CHECK(kt->lch_fft_1d_gf16 != nullptr && kt->lch_ifft_1d_gf16 != nullptr);
+        kt->batch_inv_gf16(nullptr, nullptr, 0u);  // n == 0 never dereferences
+        kt->batch_inv_gf32(nullptr, nullptr, 0u);
+        kt->lch_fft_1d_gf16(nullptr, 4u, 0u);
+        kt->lch_ifft_1d_gf16(nullptr, 4u, 0u);
+        for (size_t n : tails16) {
+            for (size_t off : {size_t{0u}, size_t{3u}}) {
+                if (off + n > 65536u) continue;
+                std::vector<uint16_t> out(65536u + 16u, 0xA5A5u);
+                kt->batch_inv_gf16(all16.data() + off, out.data() + 1u, n);
+                for (size_t i = 0u; i < out.size(); ++i) {
+                    const uint16_t exp = (i >= 1u && i < 1u + n) ? inv16_ref[all16[off + i - 1u]]
+                                                                  : static_cast<uint16_t>(0xA5A5u);
+                    CHECK(out[i] == exp);
+                }
+                std::vector<uint16_t> inplace(all16);
+                kt->batch_inv_gf16(inplace.data() + off, inplace.data() + off, n);
+                for (size_t i = 0u; i < inplace.size(); ++i) {
+                    const bool in_range = (i >= off && i < off + n);
+                    CHECK(inplace[i] == (in_range ? inv16_ref[all16[i]] : all16[i]));
+                }
+            }
+        }
+    }
+    // (2) batch_inv_gf32: random + subfield / imaginary / diagonal / zero / unit edge values.
+    const size_t n32 = 4099u;
+    std::vector<uint32_t> in32(n32);
+    for (size_t i = 0u; i < n32; ++i) {
+        uint32_t v = rng.next32();
+        switch (i % 11u) {
+            case 0u: v = 0u; break;
+            case 1u: v = 1u; break;
+            case 2u: v &= 0xFFu; break;
+            case 3u: v &= 0xFFFFu; break;
+            case 4u: v &= 0xFFFF0000u; break;
+            case 5u: v = (v & 0xFFFFu) * 0x10001u; break;
+            case 6u: v |= 0xFFFFFFFFu; break;
+            default: break;
+        }
+        in32[i] = v;
+    }
+    std::vector<uint32_t> inv32_ref(n32);
+    for (size_t i = 0u; i < n32; ++i) {
+        inv32_ref[i] = gf32_inv(in32[i]);
+        CHECK(in32[i] == 0u || gf32_mul(in32[i], inv32_ref[i]) == 1u);
+    }
+    const size_t tails32[] = {0u, 1u, 2u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 129u, 4096u, 4098u};
+    for (const KernelTable* kt : kernels) {
+        for (size_t n : tails32) {
+            std::vector<uint32_t> out(n32 + 4u, 0xDEADBEEFu);
+            kt->batch_inv_gf32(in32.data() + 1u, out.data() + 2u, n);
+            for (size_t i = 0u; i < out.size(); ++i) {
+                const uint32_t exp = (i >= 2u && i < 2u + n) ? inv32_ref[i - 1u] : 0xDEADBEEFu;
+                CHECK(out[i] == exp);
+            }
+            std::vector<uint32_t> inplace(in32);
+            kt->batch_inv_gf32(inplace.data() + 1u, inplace.data() + 1u, n);
+            for (size_t i = 0u; i < n32; ++i) {
+                const bool in_range = (i >= 1u && i < 1u + n);
+                CHECK(inplace[i] == (in_range ? inv32_ref[i] : in32[i]));
+            }
+        }
+    }
+    // (3) lch_{fft,ifft}_1d_gf16 == 2-plane fft_gf16 / ifft_gf16 (1-byte rows), log_n = 0..16,
+    //     several shifts, unaligned base, canaries; IFFT(FFT(x)) == x.
+    const KernelTable& scalar = detail::get_kernels_scalar();
+    for (uint32_t log_n = 0u; log_n <= 16u; ++log_n) {
+        const size_t n = size_t{1u} << log_n;
+        const uint16_t shifts[] = {0u, 1u, 0x00BCu, 0x5A3Cu, 0x8000u, 0xFFFFu, rng.next16()};
+        for (uint16_t sh : shifts) {
+            std::vector<uint16_t> src(n);
+            for (auto& v : src) v = rng.next16();
+            std::vector<uint8_t> p0(n), p1(n);
+            for (size_t i = 0u; i < n; ++i) {
+                p0[i] = static_cast<uint8_t>(src[i]);
+                p1[i] = static_cast<uint8_t>(src[i] >> 8u);
+            }
+            const PlaneSlab slab = make_slab2(p0.data(), p1.data(), 1u);
+            scalar.fft_gf16(slab, log_n, sh, 0u, 1u);
+            std::vector<uint16_t> fwd_ref(n);
+            for (size_t i = 0u; i < n; ++i) fwd_ref[i] = static_cast<uint16_t>(p0[i] | (p1[i] << 8u));
+            scalar.ifft_gf16(slab, log_n, sh, 0u, 1u);  // back to src (log_n > 0)
+            for (const KernelTable* kt : kernels) {
+                std::vector<uint16_t> buf(n + 3u, 0x7E7Eu);
+                std::memcpy(buf.data() + 1u, src.data(), n * sizeof(uint16_t));
+                kt->lch_fft_1d_gf16(buf.data() + 1u, log_n, sh);
+                CHECK(buf[0] == 0x7E7Eu && buf[n + 1u] == 0x7E7Eu && buf[n + 2u] == 0x7E7Eu);
+                for (size_t i = 0u; i < n; ++i) {
+                    CHECK(buf[1u + i] == (log_n == 0u ? src[i] : fwd_ref[i]));
+                }
+                kt->lch_ifft_1d_gf16(buf.data() + 1u, log_n, sh);
+                CHECK(buf[0] == 0x7E7Eu && buf[n + 1u] == 0x7E7Eu);
+                for (size_t i = 0u; i < n; ++i) CHECK(buf[1u + i] == src[i]);
+            }
+        }
+    }
+    // log_n > 16 is a no-op.
+    for (const KernelTable* kt : kernels) {
+        uint16_t tiny[4] = {1u, 2u, 3u, 4u};
+        kt->lch_fft_1d_gf16(tiny, 17u, 0u);
+        kt->lch_ifft_1d_gf16(tiny, 31u, 0u);
+        CHECK(tiny[0] == 1u && tiny[1] == 2u && tiny[2] == 3u && tiny[3] == 4u);
+    }
+    std::printf("[PASS] test_elementwise_1d_kernels (batch_inv_gf16 all 65536, batch_inv_gf32, "
+                "1D LCH-FFT/IFFT log_n 0..16 == fft_gf16)\n");
+}
+
+// ============================================================================
+// Phase 4B-Kernels: Dispatch Slot Check + Track W-1 / W-2 / W-3 / W-5 Matrix
+// ============================================================================
+
+// Compile-time verification that KernelTable stays pure-POD and matches the
+// canonical 51-slot manifest (zero silent trailing defaults).
+static_assert(kKernelTableSlotCount == 51u, "Expected 51 KernelTable function slots");
+static_assert(std::is_standard_layout_v<KernelTable>);
+static_assert(std::is_trivially_copyable_v<KernelTable>);
+static_assert(detail::verify_kernel_table_manifest());
+
+void verify_phase4b_dispatch_slots(const std::vector<const KernelTable*>& kernels,
+                                   bool require_native_simd) {
+    const KernelTable& scalar = detail::get_kernels_scalar();
+    auto is_allowlisted_scalar_slot = [](IsaLevel isa, const char* slot_name) -> bool {
+        if (isa == IsaLevel::Scalar) return true;
+        // Intentionally scalar-backed slots on non-GFNI backends:
+        const bool is_gfni = (isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx512Gfni);
+        if (!is_gfni &&
+            (std::strcmp(slot_name, "batch_inv_gf16") == 0 ||
+             std::strcmp(slot_name, "batch_inv_gf32") == 0 ||
+             std::strcmp(slot_name, "lch_fft_1d_gf16") == 0 ||
+             std::strcmp(slot_name, "lch_ifft_1d_gf16") == 0 ||
+             std::strcmp(slot_name, "mul_vec_gf32") == 0)) {
+            return true;
+        }
+        // Intentionally scalar-backed W-1 slots on 128-bit backends (encoder checks identity
+        // and routes to native SIMD subcoset paths):
+        const bool is_128bit =
+            (isa == IsaLevel::Ssse3 || isa == IsaLevel::Avx128 || isa == IsaLevel::Neon);
+        if (is_128bit &&
+            (std::strcmp(slot_name, "eval_point_gf8") == 0 ||
+             std::strcmp(slot_name, "eval_point_gf16") == 0 ||
+             std::strcmp(slot_name, "eval_point_gf32") == 0 ||
+             std::strcmp(slot_name, "eval_subcoset_small_gf8") == 0 ||
+             std::strcmp(slot_name, "eval_subcoset_small_gf16") == 0 ||
+             std::strcmp(slot_name, "eval_subcoset_small_gf32") == 0)) {
+            return true;
+        }
+        return false;
+    };
+
+    for (const KernelTable* kt : kernels) {
+        CHECK(kt != nullptr);
+        CHECK(kt->name != nullptr);
+        size_t checked_slots = 0u;
+#define SERVAL_TEST_CHECK_SLOT(slot)                                                           \
+        do {                                                                                   \
+            CHECK(kt->slot != nullptr);                                                        \
+            ++checked_slots;                                                                   \
+            if (require_native_simd && kt->isa != IsaLevel::Scalar &&                          \
+                !is_allowlisted_scalar_slot(kt->isa, #slot)) {                                 \
+                CHECK(kt->slot != scalar.slot);                                                \
+            }                                                                                  \
+        } while (false);
+        SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_TEST_CHECK_SLOT)
+#undef SERVAL_TEST_CHECK_SLOT
+        CHECK(checked_slots == kKernelTableSlotCount);
+
+        if (require_native_simd && kt->isa != IsaLevel::Scalar) {
+            // Explicit BUG-08 non-regression checks: EVERY SIMD ISA (including SSSE3, AVX128, NEON)
+            // MUST bind native SIMD implementations for all 4 Section 11 row-wise GF32 ops!
+            CHECK(kt->scale_rows_gf32 != scalar.scale_rows_gf32);
+            CHECK(kt->mul_add_rows_gf32 != scalar.mul_add_rows_gf32);
+            CHECK(kt->mac4_rows_gf32 != scalar.mac4_rows_gf32);
+            CHECK(kt->mac4_dual_rows_gf32 != scalar.mac4_dual_rows_gf32);
+            const bool is_wide_x86 =
+                (kt->isa == IsaLevel::Avx2 || kt->isa == IsaLevel::Avx2Gfni ||
+                 kt->isa == IsaLevel::Avx512 || kt->isa == IsaLevel::Avx512Gfni);
+            if (is_wide_x86) {
+                CHECK(kt->eval_point_gf8 != scalar.eval_point_gf8);
+                CHECK(kt->eval_point_gf16 != scalar.eval_point_gf16);
+                CHECK(kt->eval_point_gf32 != scalar.eval_point_gf32);
+                CHECK(kt->eval_subcoset_small_gf8 != scalar.eval_subcoset_small_gf8);
+                CHECK(kt->eval_subcoset_small_gf16 != scalar.eval_subcoset_small_gf16);
+                CHECK(kt->eval_subcoset_small_gf32 != scalar.eval_subcoset_small_gf32);
+            }
+            if (kt->isa == IsaLevel::Avx2Gfni || kt->isa == IsaLevel::Avx512Gfni) {
+                CHECK(kt->mul_vec_gf32 != scalar.mul_vec_gf32);
+            }
+        }
+    }
+    std::printf("[PASS] verify_phase4b_dispatch_slots (51-slot manifest, require_native_simd=%d)\n",
+                require_native_simd ? 1 : 0);
+}
+
+void test_w1_eval_point_and_small_subcoset(const std::vector<const KernelTable*>& kernels) {
+    SplitMix64 rng(0x5731503543414E44ull);
+    const KernelTable& scalar = detail::get_kernels_scalar();
+
+    // 1. Guard & null-pointer no-op checks (G2: checked before any shift or pointer arithmetic).
+    {
+        uint8_t guard[64];
+        std::memset(guard, 0xA5, sizeof(guard));
+        uint8_t expect[64];
+        std::memset(expect, 0xA5, sizeof(expect));
+        uint8_t src_dummy[64]{};
+        uint8_t* dst4[4] = {guard, guard, guard, guard};
+        uint8_t* dst4_p3null[4] = {guard, guard, guard, nullptr};
+        const PlaneSlab dslab2 = make_slab2(guard, guard, 16u);
+        const PlaneSlab dslab2_p1null = make_slab2(guard, nullptr, 16u);
+        const PlaneSlab dslab4 = make_slab4(guard, guard, guard, guard, 16u);
+        const PlaneSlab dslab4_p3null = make_slab4(guard, guard, guard, nullptr, 16u);
+        const ConstPlaneSlab sslab2 = make_const_slab2(src_dummy, src_dummy, 16u);
+        const ConstPlaneSlab sslab2_p1null = make_const_slab2(src_dummy, nullptr, 16u);
+        const ConstPlaneSlab sslab4 =
+            make_const_slab4(src_dummy, src_dummy, src_dummy, src_dummy, 16u);
+        const ConstPlaneSlab sslab4_p3null =
+            make_const_slab4(src_dummy, src_dummy, src_dummy, nullptr, 16u);
+        const ConstPlaneSlab null_slab{};
+        const PlaneSlab null_dslab{};
+        for (const KernelTable* kt : kernels) {
+            kt->eval_point_gf8(nullptr, nullptr, 16u, 4u, 0x33u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf8(guard, nullptr, 16u, 4u, 0x33u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf8(guard, src_dummy, 16u, 9u, 0x33u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf8(guard, src_dummy, 16u, 3u, 0x33u, kEvalNoShortening, 8u, 8u);
+            kt->eval_point_gf8(guard, src_dummy, 16u, 3u, 0x33u, kEvalNoShortening, 9u, 8u);
+            kt->eval_point_gf16(nullptr, guard, sslab2, 4u, 0x1234u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf16(guard, nullptr, sslab2, 4u, 0x1234u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf16(guard, guard, sslab2_p1null, 4u, 0x1234u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf16(guard, guard, null_slab, 4u, 0x1234u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf16(guard, guard, sslab2, 17u, 0x1234u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf32(nullptr, sslab4, 4u, 0x12345678u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf32(dst4_p3null, sslab4, 4u, 0x12345678u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf32(dst4, sslab4_p3null, 4u, 0x12345678u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf32(dst4, null_slab, 4u, 0x12345678u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf32(dst4, sslab4, 25u, 0x12345678u, kEvalNoShortening, 0u, 8u);
+            kt->eval_point_gf32(dst4, sslab4, 4u, 0x12345678u, kEvalNoShortening, 8u, 4u);
+
+            // Out-of-range sub_log_n > 4, sub_log_n > log_n, unaligned sub_offset, sub_offset >= n,
+            // plus isolated single-null-plane guards.
+            kt->eval_subcoset_small_gf8(guard, 16u, src_dummy, 16u, 6u, 5u, 0u, 0u,
+                                        kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf8(guard, 16u, src_dummy, 16u, 2u, 3u, 0u, 0u,
+                                        kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf8(guard, 16u, src_dummy, 16u, 4u, 2u, 2u, 0u,
+                                        kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf8(guard, 16u, src_dummy, 16u, 4u, 2u, 16u, 0u,
+                                        kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf8(guard, 16u, src_dummy, 16u, 32u, 0u, 0u, 0u,
+                                        kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf16(dslab2, sslab2, 6u, 5u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf16(dslab2, sslab2, 32u, 1u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf16(null_dslab, sslab2, 4u, 2u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf16(dslab2_p1null, sslab2, 4u, 2u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf16(dslab2, sslab2_p1null, 4u, 2u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf32(dslab4, sslab4, 6u, 5u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf32(dslab4, sslab4, 25u, 2u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf32(dslab4, sslab4, 4u, 2u, 3u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf32(dslab4, null_slab, 4u, 2u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf32(dslab4_p3null, sslab4, 4u, 2u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            kt->eval_subcoset_small_gf32(dslab4, sslab4_p3null, 4u, 2u, 0u, 0u, kEvalNoShortening, 0u, 8u);
+            CHECK(std::memcmp(guard, expect, sizeof(guard)) == 0);
+        }
+    }
+
+    // 2. GF8 eval_point (full Cand 1b + shortened Cand 1d) & eval_subcoset_small (Cand P5 + 1d+P5).
+    {
+        const size_t lens[] = {1u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 129u, 353u};
+        for (uint32_t log_n = 0u; log_n <= 8u; ++log_n) {
+            const uint32_t n = uint32_t{1u} << log_n;
+            const size_t L = lens[log_n % (sizeof(lens) / sizeof(lens[0]))];
+            const size_t bb = (log_n & 1u) ? size_t{3u} : size_t{0u};
+            const size_t stride = bb + L + 11u;
+            std::vector<uint8_t> poly(static_cast<size_t>(n) * stride);
+            fill_random(poly, rng);
+
+            const uint8_t shifts[] = {uint8_t{0u}, uint8_t{1u}, omega8(static_cast<uint8_t>(log_n * 19u + 7u))};
+            for (uint8_t sh : shifts) {
+                std::vector<uint8_t> fft_ref = poly;
+                if (log_n > 0u) {
+                    scalar.fft_gf8(fft_ref.data(), stride, log_n, sh, bb, bb + L);
+                }
+                const uint32_t pts[] = {0u, (n > 1u) ? 1u : 0u, (n > 3u) ? (n - 1u) : 0u};
+                for (uint32_t idx : pts) {
+                    const uint8_t x = static_cast<uint8_t>(sh ^ omega8(static_cast<uint8_t>(idx)));
+                    for (const KernelTable* kt : kernels) {
+                        std::vector<uint8_t> out(stride, 0xE7u);
+                        kt->eval_point_gf8(out.data(), poly.data(), stride, log_n, x,
+                                           kEvalNoShortening, bb, bb + L);
+                        for (size_t b = 0u; b < stride; ++b) {
+                            const uint8_t exp = (b >= bb && b < bb + L)
+                                                    ? fft_ref[static_cast<size_t>(idx) * stride + b]
+                                                    : uint8_t{0xE7u};
+                            CHECK(out[b] == exp);
+                        }
+                    }
+                }
+                for (uint32_t c = 0u; c <= std::min<uint32_t>(kEvalSmallSubcosetMaxLog, log_n); ++c) {
+                    const uint32_t m = uint32_t{1u} << c;
+                    const uint32_t sub_off = ((n > m) ? (n - m) : 0u);
+                    const size_t dstride = bb + L + 7u;
+                    for (const KernelTable* kt : kernels) {
+                        // Exact m-row heap allocation (G6: proves 0 writes past row m-1 under ASan).
+                        std::unique_ptr<uint8_t[]> exact_dst(new uint8_t[static_cast<size_t>(m) * dstride]);
+                        std::memset(exact_dst.get(), 0x5Au, static_cast<size_t>(m) * dstride);
+                        kt->eval_subcoset_small_gf8(exact_dst.get(), dstride, poly.data(), stride,
+                                                    log_n, c, sub_off, sh, kEvalNoShortening, bb, bb + L);
+                        for (uint32_t r = 0u; r < m; ++r) {
+                            for (size_t b = 0u; b < dstride; ++b) {
+                                const uint8_t exp =
+                                    (b >= bb && b < bb + L)
+                                        ? fft_ref[static_cast<size_t>(sub_off + r) * stride + b]
+                                        : uint8_t{0x5Au};
+                                CHECK(exact_dst[static_cast<size_t>(r) * dstride + b] == exp);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Cand 1d & gated 1d+P5 for log_n >= 2 (G6: K in {0, h, h+1, h+Q}, q in {0, 1, p-1}, c == q & c == q+1).
+            if (log_n >= 2u) {
+                const uint32_t p = log_n - 1u;
+                const uint32_t h = uint32_t{1u} << p;
+                for (uint32_t q = 0u; q < p; ++q) {
+                    if (p > 4u && q > 2u && q + 1u < p) continue;
+                    const uint32_t q_rows = uint32_t{1u} << q;
+                    const uint32_t ks[] = {0u, h, h + 1u, h + q_rows};
+                    for (uint32_t k_val : ks) {
+                        std::vector<uint8_t> time_buf(static_cast<size_t>(n) * stride, 0u);
+                        for (uint32_t r = 0u; r < k_val; ++r) {
+                            for (size_t b = bb; b < bb + L; ++b) {
+                                time_buf[static_cast<size_t>(r) * stride + b] = rng.next8();
+                            }
+                        }
+                        std::vector<uint8_t> coeffs = time_buf;
+                        scalar.ifft_pruned_gf8(coeffs.data(), stride, log_n, 0u, k_val, nullptr,
+                                               bb, bb + L);
+                        std::vector<uint8_t> poisoned = coeffs;
+                        for (uint32_t r = h; r < 2u * h - q_rows; ++r) {
+                            std::memset(poisoned.data() + static_cast<size_t>(r) * stride + bb, 0xCC, L);
+                        }
+                        const uint8_t eval_sh =
+                            (log_n < 8u) ? omega8(static_cast<uint8_t>(n)) : uint8_t{0x3Du};
+                        std::vector<uint8_t> fft_ref = coeffs;
+                        scalar.fft_gf8(fft_ref.data(), stride, log_n, eval_sh, bb, bb + L);
+                        // Point eval on systematic (0 -> time_buf[0]), x=1 -> time_buf[1], and
+                        // independent FFT-row repair point (all with poisoned middle rows!).
+                        for (const KernelTable* kt : kernels) {
+                            std::vector<uint8_t> out0(stride, 0x33u);
+                            kt->eval_point_gf8(out0.data(), poisoned.data(), stride, log_n, uint8_t{0u},
+                                               q, bb, bb + L);
+                            for (size_t b = 0u; b < stride; ++b) {
+                                const uint8_t exp = (b >= bb && b < bb + L) ? time_buf[b] : uint8_t{0x33u};
+                                CHECK(out0[b] == exp);
+                            }
+                            std::vector<uint8_t> out1(stride, 0x33u);
+                            kt->eval_point_gf8(out1.data(), poisoned.data(), stride, log_n, uint8_t{1u},
+                                               q, bb, bb + L);
+                            for (size_t b = 0u; b < stride; ++b) {
+                                const uint8_t exp = (b >= bb && b < bb + L) ? time_buf[stride + b] : uint8_t{0x33u};
+                                CHECK(out1[b] == exp);
+                            }
+                            const uint8_t x_rep = static_cast<uint8_t>(eval_sh ^ omega8(static_cast<uint8_t>(n - 1u)));
+                            std::vector<uint8_t> out_r(stride, 0x33u);
+                            kt->eval_point_gf8(out_r.data(), poisoned.data(), stride, log_n, x_rep,
+                                               q, bb, bb + L);
+                            for (size_t b = 0u; b < stride; ++b) {
+                                const uint8_t exp = (b >= bb && b < bb + L)
+                                                        ? fft_ref[static_cast<size_t>(n - 1u) * stride + b]
+                                                        : uint8_t{0x33u};
+                                CHECK(out_r[b] == exp);
+                            }
+                        }
+                        // Gated 1d+P5: c in {0, q, q+1} (c <= q uses poisoned middle rows; c > q falls back!).
+                        const uint32_t cs[] = {0u, q, q + 1u};
+                        for (uint32_t c : cs) {
+                            if (c > kEvalSmallSubcosetMaxLog || c > log_n) continue;
+                            const uint32_t m = uint32_t{1u} << c;
+                            const uint32_t sub_off = (n > m) ? m : 0u;
+                            const uint8_t* use_src = (c <= q) ? poisoned.data() : coeffs.data();
+                            for (const KernelTable* kt : kernels) {
+                                std::unique_ptr<uint8_t[]> dst(
+                                    new uint8_t[static_cast<size_t>(m) * stride]);
+                                std::memset(dst.get(), 0x77, static_cast<size_t>(m) * stride);
+                                kt->eval_subcoset_small_gf8(dst.get(), stride, use_src, stride,
+                                                            log_n, c, sub_off, eval_sh, q, bb, bb + L);
+                                for (uint32_t r = 0u; r < m; ++r) {
+                                    for (size_t b = 0u; b < stride; ++b) {
+                                        const uint8_t exp =
+                                            (b >= bb && b < bb + L)
+                                                ? fft_ref[static_cast<size_t>(sub_off + r) * stride + b]
+                                                : uint8_t{0x77u};
+                                        CHECK(dst[static_cast<size_t>(r) * stride + b] == exp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. GF16 eval_point & eval_subcoset_small (incl. Cand 1d K=1025/8193, c==q vs c==q+1, warm epoch_dual_ +L).
+    {
+        const uint32_t dims16[] = {0u, 1u, 2u, 3u, 4u, 5u, 8u, 9u, 11u, 14u};
+        const size_t lens16[] = {1u, 15u, 16u, 17u, 31u, 32u, 33u, 64u, 65u, 129u};
+        for (size_t di = 0u; di < sizeof(dims16) / sizeof(dims16[0]); ++di) {
+            const uint32_t log_n = dims16[di];
+            const uint32_t n = uint32_t{1u} << log_n;
+            const size_t L = (log_n >= 11u) ? size_t{65u} : lens16[di];
+            const size_t bb = (di & 1u) ? size_t{5u} : size_t{0u};
+            const size_t stride = bb + L + 9u;
+            std::vector<uint8_t> p0(static_cast<size_t>(n) * stride);
+            std::vector<uint8_t> p1(static_cast<size_t>(n) * stride);
+            fill_random(p0, rng);
+            fill_random(p1, rng);
+            const ConstPlaneSlab csrc = make_const_slab2(p0.data(), p1.data(), stride);
+
+            const uint16_t sh = (log_n < 16u)
+                                    ? static_cast<uint16_t>(omega16(static_cast<uint16_t>(n)) ^ 0x3A00u)
+                                    : uint16_t{0xA5C3u};
+            std::vector<uint8_t> r0 = p0;
+            std::vector<uint8_t> r1 = p1;
+            if (log_n > 0u) {
+                scalar.fft_gf16(make_slab2(r0.data(), r1.data(), stride), log_n, sh, bb, bb + L);
+            }
+            const uint32_t idx = (n > 5u) ? (n - 3u) : 0u;
+            const uint16_t x = static_cast<uint16_t>(sh ^ omega16(static_cast<uint16_t>(idx)));
+            for (const KernelTable* kt : kernels) {
+                std::vector<uint8_t> d0(stride, 0xD1u), d1(stride, 0xD2u);
+                kt->eval_point_gf16(d0.data(), d1.data(), csrc, log_n, x, kEvalNoShortening, bb, bb + L);
+                for (size_t b = 0u; b < stride; ++b) {
+                    const uint8_t e0 = (b >= bb && b < bb + L) ? r0[static_cast<size_t>(idx) * stride + b] : uint8_t{0xD1u};
+                    const uint8_t e1 = (b >= bb && b < bb + L) ? r1[static_cast<size_t>(idx) * stride + b] : uint8_t{0xD2u};
+                    CHECK(d0[b] == e0 && d1[b] == e1);
+                }
+            }
+            for (uint32_t c = 0u; c <= std::min<uint32_t>(kEvalSmallSubcosetMaxLog, log_n); ++c) {
+                if (log_n >= 11u && c != 0u && c != 4u) continue;
+                const uint32_t m = uint32_t{1u} << c;
+                const uint32_t sub_off = (n > m) ? (n - m) : 0u;
+                for (const KernelTable* kt : kernels) {
+                    std::unique_ptr<uint8_t[]> d0(new uint8_t[static_cast<size_t>(m) * stride]);
+                    std::unique_ptr<uint8_t[]> d1(new uint8_t[static_cast<size_t>(m) * stride]);
+                    std::memset(d0.get(), 0x41, static_cast<size_t>(m) * stride);
+                    std::memset(d1.get(), 0x42, static_cast<size_t>(m) * stride);
+                    kt->eval_subcoset_small_gf16(make_slab2(d0.get(), d1.get(), stride), csrc,
+                                                 log_n, c, sub_off, sh, kEvalNoShortening, bb, bb + L);
+                    for (uint32_t row = 0u; row < m; ++row) {
+                        for (size_t b = 0u; b < stride; ++b) {
+                            const uint8_t e0 =
+                                (b >= bb && b < bb + L) ? r0[static_cast<size_t>(sub_off + row) * stride + b] : uint8_t{0x41u};
+                            const uint8_t e1 =
+                                (b >= bb && b < bb + L) ? r1[static_cast<size_t>(sub_off + row) * stride + b] : uint8_t{0x42u};
+                            CHECK(d0[static_cast<size_t>(row) * stride + b] == e0);
+                            CHECK(d1[static_cast<size_t>(row) * stride + b] == e1);
+                        }
+                    }
+                }
+            }
+
+            // Cand 1d & gated 1d+P5 (G6: K in {0, h, h+1, h+Q}, direct eval_point_gf16 vs FFT oracle,
+            // K=1025 @ log_n=11, K=8193 @ log_n=14, q in {0, 1, 2}).
+            if (log_n == 2u || log_n == 3u || log_n == 5u || log_n == 11u || log_n == 14u) {
+                const uint32_t p = log_n - 1u;
+                const uint32_t h = uint32_t{1u} << p;
+                const uint32_t qs[] = {0u, 1u, 2u};
+                for (uint32_t q : qs) {
+                    if (q >= p) continue;
+                    const uint32_t q_rows = uint32_t{1u} << q;
+                    std::vector<uint32_t> ks;
+                    if (log_n <= 5u) {
+                        ks = {0u, h, h + 1u, h + q_rows};
+                    } else {
+                        ks = {(q == 0u) ? 0u : h, (q == 0u) ? (h + 1u) : (h + q_rows)};
+                    }
+                    for (uint32_t k_val : ks) {
+                        std::vector<uint8_t> t0(static_cast<size_t>(n) * stride, 0u);
+                        std::vector<uint8_t> t1(static_cast<size_t>(n) * stride, 0u);
+                        for (uint32_t row = 0u; row < k_val; ++row) {
+                            for (size_t b = bb; b < bb + L; ++b) {
+                                t0[static_cast<size_t>(row) * stride + b] = rng.next8();
+                                t1[static_cast<size_t>(row) * stride + b] = rng.next8();
+                            }
+                        }
+                        std::vector<uint8_t> c0 = t0, c1 = t1;
+                        scalar.ifft_pruned_gf16(make_slab2(c0.data(), c1.data(), stride), log_n, 0u,
+                                                k_val, nullptr, bb, bb + L);
+                        std::vector<uint8_t> po0 = c0, po1 = c1;
+                        for (uint32_t row = h; row < 2u * h - q_rows; ++row) {
+                            std::memset(po0.data() + static_cast<size_t>(row) * stride + bb, 0xCC, L);
+                            std::memset(po1.data() + static_cast<size_t>(row) * stride + bb, 0xCC, L);
+                        }
+                        const ConstPlaneSlab clean_s = make_const_slab2(c0.data(), c1.data(), stride);
+                        const ConstPlaneSlab pois_s = make_const_slab2(po0.data(), po1.data(), stride);
+                        const uint16_t eval_sh = omega16(static_cast<uint16_t>(n));
+                        std::vector<uint8_t> ref_f0 = c0, ref_f1 = c1;
+                        scalar.fft_gf16(make_slab2(ref_f0.data(), ref_f1.data(), stride), log_n, eval_sh,
+                                        bb, bb + L);
+                        // Direct shortened eval_point_gf16 vs independent FFT-row & systematic-0 oracle!
+                        const uint32_t rep_idx = n - 1u;
+                        const uint16_t x_rep =
+                            static_cast<uint16_t>(eval_sh ^ omega16(static_cast<uint16_t>(rep_idx)));
+                        for (const KernelTable* kt : kernels) {
+                            std::vector<uint8_t> pd0(stride, 0x71u), pd1(stride, 0x72u);
+                            kt->eval_point_gf16(pd0.data(), pd1.data(), pois_s, log_n, x_rep, q, bb, bb + L);
+                            for (size_t b = 0u; b < stride; ++b) {
+                                const uint8_t e0 = (b >= bb && b < bb + L)
+                                                       ? ref_f0[static_cast<size_t>(rep_idx) * stride + b]
+                                                       : uint8_t{0x71u};
+                                const uint8_t e1 = (b >= bb && b < bb + L)
+                                                       ? ref_f1[static_cast<size_t>(rep_idx) * stride + b]
+                                                       : uint8_t{0x72u};
+                                CHECK(pd0[b] == e0 && pd1[b] == e1);
+                            }
+                            std::vector<uint8_t> z0(stride, 0x73u), z1(stride, 0x74u);
+                            kt->eval_point_gf16(z0.data(), z1.data(), pois_s, log_n, uint16_t{0u}, q, bb, bb + L);
+                            for (size_t b = 0u; b < stride; ++b) {
+                                const uint8_t e0 = (b >= bb && b < bb + L) ? t0[b] : uint8_t{0x73u};
+                                const uint8_t e1 = (b >= bb && b < bb + L) ? t1[b] : uint8_t{0x74u};
+                                CHECK(z0[b] == e0 && z1[b] == e1);
+                            }
+                        }
+                        for (uint32_t c : {uint32_t{0u}, q, q + 1u}) {
+                            if (c > kEvalSmallSubcosetMaxLog || c > log_n) continue;
+                            const uint32_t m = uint32_t{1u} << c;
+                            const uint32_t sub_off = (n > m) ? m : 0u;
+                            const ConstPlaneSlab use_s = (c <= q) ? pois_s : clean_s;
+                            for (const KernelTable* kt : kernels) {
+                                std::unique_ptr<uint8_t[]> d0(new uint8_t[static_cast<size_t>(m) * stride]);
+                                std::unique_ptr<uint8_t[]> d1(new uint8_t[static_cast<size_t>(m) * stride]);
+                                std::memset(d0.get(), 0x61, static_cast<size_t>(m) * stride);
+                                std::memset(d1.get(), 0x62, static_cast<size_t>(m) * stride);
+                                kt->eval_subcoset_small_gf16(make_slab2(d0.get(), d1.get(), stride),
+                                                             use_s, log_n, c, sub_off, eval_sh, q,
+                                                             bb, bb + L);
+                                for (uint32_t row = 0u; row < m; ++row) {
+                                    for (size_t b = 0u; b < stride; ++b) {
+                                        const uint8_t e0 =
+                                            (b >= bb && b < bb + L) ? ref_f0[static_cast<size_t>(sub_off + row) * stride + b] : uint8_t{0x61u};
+                                        const uint8_t e1 =
+                                            (b >= bb && b < bb + L) ? ref_f1[static_cast<size_t>(sub_off + row) * stride + b] : uint8_t{0x62u};
+                                        CHECK(d0[static_cast<size_t>(row) * stride + b] == e0);
+                                        CHECK(d1[static_cast<size_t>(row) * stride + b] == e1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Warm epoch_dual_ unaligned +L (L = 353 odd) split with dst.row_stride != src.row_stride.
+        const uint32_t log_e = 6u;
+        const uint32_t n_e = uint32_t{1u} << log_e;
+        const size_t L_odd = 353u;
+        const size_t dual_stride = 768u;
+        const size_t cache_stride = 384u;
+        std::vector<uint8_t> ed0(static_cast<size_t>(n_e) * dual_stride);
+        std::vector<uint8_t> ed1(static_cast<size_t>(n_e) * dual_stride);
+        fill_random(ed0, rng);
+        fill_random(ed1, rng);
+        const uint16_t sh16 = 0x5B21u;
+        std::vector<uint8_t> ref_d0 = ed0, ref_d1 = ed1;
+        scalar.fft_gf16(make_slab2(ref_d0.data(), ref_d1.data(), dual_stride), log_e, sh16,
+                        0u, 2u * L_odd);
+        for (uint32_t c : {uint32_t{0u}, uint32_t{4u}}) {
+            const uint32_t m = uint32_t{1u} << c;
+            const uint32_t sub_off = 16u;
+            for (const KernelTable* kt : kernels) {
+                std::vector<uint8_t> cp0(static_cast<size_t>(m) * cache_stride, 0x91u);
+                std::vector<uint8_t> cp1(static_cast<size_t>(m) * cache_stride, 0x92u);
+                std::vector<uint8_t> cp2(static_cast<size_t>(m) * cache_stride, 0x93u);
+                std::vector<uint8_t> cp3(static_cast<size_t>(m) * cache_stride, 0x94u);
+                kt->eval_subcoset_small_gf16(make_slab2(cp0.data(), cp1.data(), cache_stride),
+                                             make_const_slab2(ed0.data(), ed1.data(), dual_stride),
+                                             log_e, c, sub_off, sh16, kEvalNoShortening, 0u, L_odd);
+                kt->eval_subcoset_small_gf16(
+                    make_slab2(cp2.data(), cp3.data(), cache_stride),
+                    make_const_slab2(ed0.data() + L_odd, ed1.data() + L_odd, dual_stride),
+                    log_e, c, sub_off, sh16, kEvalNoShortening, 0u, L_odd);
+                for (uint32_t row = 0u; row < m; ++row) {
+                    const size_t croff = static_cast<size_t>(row) * cache_stride;
+                    const size_t droff = static_cast<size_t>(sub_off + row) * dual_stride;
+                    CHECK(std::memcmp(cp0.data() + croff, ref_d0.data() + droff, L_odd) == 0);
+                    CHECK(std::memcmp(cp1.data() + croff, ref_d1.data() + droff, L_odd) == 0);
+                    CHECK(std::memcmp(cp2.data() + croff, ref_d0.data() + droff + L_odd, L_odd) == 0);
+                    CHECK(std::memcmp(cp3.data() + croff, ref_d1.data() + droff + L_odd, L_odd) == 0);
+                    for (size_t b = L_odd; b < cache_stride; ++b) {
+                        CHECK(cp0[croff + b] == 0x91u && cp1[croff + b] == 0x92u &&
+                              cp2[croff + b] == 0x93u && cp3[croff + b] == 0x94u);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. GF32 eval_point & eval_subcoset_small (incl. K=16385 c_log=4 > q=0 trap + log_n=17 s>=16 collapse!).
+    {
+        const uint32_t dims32[] = {0u, 1u, 2u, 3u, 4u, 5u, 9u, 15u, 17u};
+        for (uint32_t log_n : dims32) {
+            const uint32_t n = uint32_t{1u} << log_n;
+            const size_t L = (log_n >= 15u) ? size_t{17u} : ((log_n == 9u) ? size_t{65u} : size_t{33u});
+            const size_t bb = (log_n & 1u) ? size_t{3u} : size_t{0u};
+            const size_t stride = bb + L + 7u;
+            std::vector<uint8_t> p[4];
+            for (int q = 0; q < 4; ++q) {
+                p[q].resize(static_cast<size_t>(n) * stride);
+                fill_random(p[q], rng);
+            }
+            const ConstPlaneSlab csrc =
+                make_const_slab4(p[0].data(), p[1].data(), p[2].data(), p[3].data(), stride);
+            const uint32_t sh = (log_n >= 15u) ? 0x13579BDFu : 0x0013A75Cu;
+            // For log_n <= 15 check against full fft_gf32; for log_n == 17 check against fft_subcoset_gf32.
+            if (log_n <= 15u) {
+                std::vector<uint8_t> ref[4] = {p[0], p[1], p[2], p[3]};
+                if (log_n > 0u) {
+                    scalar.fft_gf32(make_slab4(ref[0].data(), ref[1].data(), ref[2].data(),
+                                               ref[3].data(), stride),
+                                    log_n, sh, bb, bb + L);
+                }
+                const uint32_t idx = (n > 7u) ? (n - 5u) : 0u;
+                const uint32_t x = sh ^ omega32(idx);
+                for (const KernelTable* kt : kernels) {
+                    std::vector<uint8_t> d[4];
+                    uint8_t* dp[4];
+                    for (int q = 0; q < 4; ++q) {
+                        d[q].assign(stride, static_cast<uint8_t>(0xB0u + q));
+                        dp[q] = d[q].data();
+                    }
+                    kt->eval_point_gf32(dp, csrc, log_n, x, kEvalNoShortening, bb, bb + L);
+                    for (int q = 0; q < 4; ++q) {
+                        for (size_t b = 0u; b < stride; ++b) {
+                            const uint8_t exp = (b >= bb && b < bb + L)
+                                                    ? ref[q][static_cast<size_t>(idx) * stride + b]
+                                                    : static_cast<uint8_t>(0xB0u + q);
+                            CHECK(d[q][b] == exp);
+                        }
+                    }
+                }
+                // Subcoset checks (c = 0..4 for small dims, c = 0, 4 for log_n = 15).
+                for (uint32_t c = 0u; c <= std::min<uint32_t>(kEvalSmallSubcosetMaxLog, log_n); ++c) {
+                    if (log_n >= 9u && c != 0u && c != 4u) continue;
+                    const uint32_t m = uint32_t{1u} << c;
+                    const uint32_t sub_off = (n > m) ? (n - m) : 0u;
+                    for (const KernelTable* kt : kernels) {
+                        std::unique_ptr<uint8_t[]> d[4];
+                        for (int q = 0; q < 4; ++q) {
+                            d[q].reset(new uint8_t[static_cast<size_t>(m) * stride]);
+                            std::memset(d[q].get(), 0xC0 + q, static_cast<size_t>(m) * stride);
+                        }
+                        kt->eval_subcoset_small_gf32(
+                            make_slab4(d[0].get(), d[1].get(), d[2].get(), d[3].get(), stride),
+                            csrc, log_n, c, sub_off, sh, kEvalNoShortening, bb, bb + L);
+                        for (uint32_t row = 0u; row < m; ++row) {
+                            for (int q = 0; q < 4; ++q) {
+                                for (size_t b = 0u; b < stride; ++b) {
+                                    const uint8_t exp =
+                                        (b >= bb && b < bb + L)
+                                            ? ref[q][static_cast<size_t>(sub_off + row) * stride + b]
+                                            : static_cast<uint8_t>(0xC0u + q);
+                                    CHECK(d[q][static_cast<size_t>(row) * stride + b] == exp);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // log_n == 17 (131,072 rows, hits s >= 16 GF16 subfield collapse!).
+                const uint32_t sub_off = 32768u;
+                std::vector<uint8_t> sc_ref[4];
+                for (int q = 0; q < 4; ++q) sc_ref[q].resize(static_cast<size_t>(n >> 1u) * stride);
+                scalar.fft_subcoset_gf32(
+                    make_slab4(sc_ref[0].data(), sc_ref[1].data(), sc_ref[2].data(), sc_ref[3].data(), stride),
+                    csrc, log_n, 4u, sub_off, sh, bb, bb + L);
+                const uint32_t x = sh ^ omega32(sub_off + 7u);
+                for (const KernelTable* kt : kernels) {
+                    std::vector<uint8_t> dp_buf[4];
+                    uint8_t* dp[4];
+                    for (int q = 0; q < 4; ++q) {
+                        dp_buf[q].assign(stride, 0x3Eu);
+                        dp[q] = dp_buf[q].data();
+                    }
+                    kt->eval_point_gf32(dp, csrc, log_n, x, kEvalNoShortening, bb, bb + L);
+                    for (int q = 0; q < 4; ++q) {
+                        for (size_t b = 0u; b < stride; ++b) {
+                            const uint8_t exp = (b >= bb && b < bb + L)
+                                                    ? sc_ref[q][size_t{7u} * stride + b]
+                                                    : uint8_t{0x3Eu};
+                            CHECK(dp_buf[q][b] == exp);
+                        }
+                    }
+                    std::unique_ptr<uint8_t[]> ds[4];
+                    for (int q = 0; q < 4; ++q) {
+                        ds[q].reset(new uint8_t[size_t{16u} * stride]);
+                        std::memset(ds[q].get(), 0x4Fu, size_t{16u} * stride);
+                    }
+                    kt->eval_subcoset_small_gf32(
+                        make_slab4(ds[0].get(), ds[1].get(), ds[2].get(), ds[3].get(), stride),
+                        csrc, log_n, 4u, sub_off, sh, kEvalNoShortening, bb, bb + L);
+                    for (uint32_t row = 0u; row < 16u; ++row) {
+                        for (int q = 0; q < 4; ++q) {
+                            for (size_t b = 0u; b < stride; ++b) {
+                                const uint8_t exp = (b >= bb && b < bb + L)
+                                                        ? sc_ref[q][static_cast<size_t>(row) * stride + b]
+                                                        : uint8_t{0x4Fu};
+                                CHECK(ds[q][static_cast<size_t>(row) * stride + b] == exp);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Explicit Cand 1d & K=16385 (q=0, sub_log_n=4 > q) guardrail witness + log_n=17 Cand 1d!
+            // G6: direct eval_point_gf32 vs FFT oracle, K in {0, h, h+1, h+Q}, q in {0, 1, 2, p-1}, c = q + 1!
+            if (log_n == 5u || log_n == 15u || log_n == 17u) {
+                const uint32_t p_dim = log_n - 1u;
+                const uint32_t h = uint32_t{1u} << p_dim;
+                std::vector<uint32_t> qs = {0u, 1u, 2u, p_dim - 1u};
+                for (uint32_t q_dim : qs) {
+                    const uint32_t q_rows = uint32_t{1u} << q_dim;
+                    std::vector<uint32_t> ks;
+                    if (log_n == 5u) {
+                        ks = {0u, h, h + 1u, h + q_rows};
+                    } else if (log_n == 15u && q_dim == 0u) {
+                        ks = {0u, h, h + 1u};
+                    } else {
+                        ks = {(q_dim == 0u) ? (h + 1u) : (h + q_rows)};
+                    }
+                    for (uint32_t k_val : ks) {
+                        std::vector<uint8_t> t_buf[4];
+                        for (int q = 0; q < 4; ++q) {
+                            t_buf[q].assign(static_cast<size_t>(n) * stride, 0u);
+                            for (uint32_t row = 0u; row < k_val; ++row) {
+                                for (size_t b = bb; b < bb + L; ++b) {
+                                    t_buf[q][static_cast<size_t>(row) * stride + b] = rng.next8();
+                                }
+                            }
+                        }
+                        std::vector<uint8_t> c_buf[4] = {t_buf[0], t_buf[1], t_buf[2], t_buf[3]};
+                        scalar.ifft_pruned_gf32(
+                            make_slab4(c_buf[0].data(), c_buf[1].data(), c_buf[2].data(), c_buf[3].data(), stride),
+                            log_n, 0u, k_val, nullptr, bb, bb + L);
+                        std::vector<uint8_t> po[4] = {c_buf[0], c_buf[1], c_buf[2], c_buf[3]};
+                        for (uint32_t row = h; row < 2u * h - q_rows; ++row) {
+                            for (int q = 0; q < 4; ++q) {
+                                std::memset(po[q].data() + static_cast<size_t>(row) * stride + bb, 0xCC, L);
+                            }
+                        }
+                        const ConstPlaneSlab clean4 = make_const_slab4(
+                            c_buf[0].data(), c_buf[1].data(), c_buf[2].data(), c_buf[3].data(), stride);
+                        const ConstPlaneSlab pois4 =
+                            make_const_slab4(po[0].data(), po[1].data(), po[2].data(), po[3].data(), stride);
+                        const uint32_t eval_sh = omega32(n) ^ 0x24680000u;
+                        const uint32_t sub_off = 16u;
+                        std::vector<uint8_t> sc_ref[4];
+                        for (int q = 0; q < 4; ++q) sc_ref[q].resize(static_cast<size_t>(n >> 1u) * stride);
+                        scalar.fft_subcoset_gf32(
+                            make_slab4(sc_ref[0].data(), sc_ref[1].data(), sc_ref[2].data(), sc_ref[3].data(), stride),
+                            clean4, log_n, 4u, sub_off, eval_sh, bb, bb + L);
+                        // Direct shortened eval_point_gf32 vs independent fft_subcoset row-5 & x=0 oracle!
+                        const uint32_t x_pt = eval_sh ^ omega32(sub_off + 5u);
+                        for (const KernelTable* kt : kernels) {
+                            std::vector<uint8_t> pd_buf[4], z_buf[4];
+                            uint8_t* pd[4];
+                            uint8_t* pz[4];
+                            for (int q = 0; q < 4; ++q) {
+                                pd_buf[q].assign(stride, static_cast<uint8_t>(0x80u + q));
+                                z_buf[q].assign(stride, static_cast<uint8_t>(0x84u + q));
+                                pd[q] = pd_buf[q].data();
+                                pz[q] = z_buf[q].data();
+                            }
+                            kt->eval_point_gf32(pd, pois4, log_n, x_pt, q_dim, bb, bb + L);
+                            kt->eval_point_gf32(pz, pois4, log_n, 0u, q_dim, bb, bb + L);
+                            for (int q = 0; q < 4; ++q) {
+                                for (size_t b = 0u; b < stride; ++b) {
+                                    const uint8_t ep = (b >= bb && b < bb + L)
+                                                           ? sc_ref[q][size_t{5u} * stride + b]
+                                                           : static_cast<uint8_t>(0x80u + q);
+                                    const uint8_t ez = (b >= bb && b < bb + L)
+                                                           ? t_buf[q][b]
+                                                           : static_cast<uint8_t>(0x84u + q);
+                                    CHECK(pd_buf[q][b] == ep && z_buf[q][b] == ez);
+                                }
+                            }
+                        }
+                        for (uint32_t c : {uint32_t{0u}, q_dim, q_dim + 1u, uint32_t{4u}}) {
+                            if (c > kEvalSmallSubcosetMaxLog || c > log_n) continue;
+                            const uint32_t m = uint32_t{1u} << c;
+                            const ConstPlaneSlab use4 = (c <= q_dim) ? pois4 : clean4;
+                            for (const KernelTable* kt : kernels) {
+                                std::unique_ptr<uint8_t[]> ds[4];
+                                for (int q = 0; q < 4; ++q) {
+                                    ds[q].reset(new uint8_t[static_cast<size_t>(m) * stride]);
+                                    std::memset(ds[q].get(), 0x55, static_cast<size_t>(m) * stride);
+                                }
+                                kt->eval_subcoset_small_gf32(
+                                    make_slab4(ds[0].get(), ds[1].get(), ds[2].get(), ds[3].get(), stride),
+                                    use4, log_n, c, sub_off, eval_sh, q_dim, bb, bb + L);
+                                for (uint32_t row = 0u; row < m; ++row) {
+                                    for (int q = 0; q < 4; ++q) {
+                                        for (size_t b = 0u; b < stride; ++b) {
+                                            const uint8_t exp =
+                                                (b >= bb && b < bb + L)
+                                                    ? sc_ref[q][static_cast<size_t>(row) * stride + b]
+                                                    : uint8_t{0x55u};
+                                            CHECK(ds[q][static_cast<size_t>(row) * stride + b] == exp);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Differential c > q full-fallback proof (GF8/GF16/GF32): two full polynomials differing
+        //    ONLY in a middle row r_mid in [h, 2h - Q) MUST yield distinct outputs matching their
+        //    respective full fft_subcoset oracles when called with c = q + 1 and shortened_log_q = q.
+        {
+            const uint32_t log_n = 5u;
+            const uint32_t n = 32u;
+            const uint32_t q_dim = 1u;
+            const uint32_t c_dim = 2u;  // c == q + 1 > q
+            const uint32_t m = 4u;
+            const uint32_t r_mid = 17u;  // strictly inside [h=16, 2h-Q=30)
+            const uint32_t sub_off = 4u;
+            const size_t L = 33u;
+            const size_t stride = 40u;
+
+            // GF8
+            {
+                std::vector<uint8_t> pa(n * stride), pb;
+                fill_random(pa, rng);
+                pb = pa;
+                for (size_t b = 0u; b < L; ++b) pb[r_mid * stride + b] ^= 0xFFu;
+                std::vector<uint8_t> ra((n >> 1u) * stride), rb((n >> 1u) * stride);
+                scalar.fft_subcoset_gf8(ra.data(), stride, pa.data(), stride, log_n, c_dim, sub_off, 0xA5u, 0u, L);
+                scalar.fft_subcoset_gf8(rb.data(), stride, pb.data(), stride, log_n, c_dim, sub_off, 0xA5u, 0u, L);
+                CHECK(std::memcmp(ra.data(), rb.data(), m * stride) != 0);
+                for (const KernelTable* kt : kernels) {
+                    std::vector<uint8_t> oa(m * stride, 0u), ob(m * stride, 0u);
+                    kt->eval_subcoset_small_gf8(oa.data(), stride, pa.data(), stride, log_n, c_dim, sub_off, 0xA5u, q_dim, 0u, L);
+                    kt->eval_subcoset_small_gf8(ob.data(), stride, pb.data(), stride, log_n, c_dim, sub_off, 0xA5u, q_dim, 0u, L);
+                    for (uint32_t r = 0u; r < m; ++r) {
+                        CHECK(std::memcmp(oa.data() + r * stride, ra.data() + r * stride, L) == 0);
+                        CHECK(std::memcmp(ob.data() + r * stride, rb.data() + r * stride, L) == 0);
+                    }
+                    CHECK(oa != ob);
+                }
+            }
+            // GF16
+            {
+                std::vector<uint8_t> pa0(n * stride), pa1(n * stride);
+                fill_random(pa0, rng);
+                fill_random(pa1, rng);
+                std::vector<uint8_t> pb0 = pa0, pb1 = pa1;
+                for (size_t b = 0u; b < L; ++b) pb0[r_mid * stride + b] ^= 0xFFu;
+                std::vector<uint8_t> ra0((n >> 1u) * stride), ra1((n >> 1u) * stride);
+                std::vector<uint8_t> rb0((n >> 1u) * stride), rb1((n >> 1u) * stride);
+                scalar.fft_subcoset_gf16(make_slab2(ra0.data(), ra1.data(), stride),
+                                         make_const_slab2(pa0.data(), pa1.data(), stride),
+                                         log_n, c_dim, sub_off, 0x5A3Cu, 0u, L);
+                scalar.fft_subcoset_gf16(make_slab2(rb0.data(), rb1.data(), stride),
+                                         make_const_slab2(pb0.data(), pb1.data(), stride),
+                                         log_n, c_dim, sub_off, 0x5A3Cu, 0u, L);
+                CHECK(std::memcmp(ra0.data(), rb0.data(), m * stride) != 0 ||
+                      std::memcmp(ra1.data(), rb1.data(), m * stride) != 0);
+                for (const KernelTable* kt : kernels) {
+                    std::vector<uint8_t> oa0(m * stride, 0u), oa1(m * stride, 0u);
+                    std::vector<uint8_t> ob0(m * stride, 0u), ob1(m * stride, 0u);
+                    kt->eval_subcoset_small_gf16(make_slab2(oa0.data(), oa1.data(), stride),
+                                                 make_const_slab2(pa0.data(), pa1.data(), stride),
+                                                 log_n, c_dim, sub_off, 0x5A3Cu, q_dim, 0u, L);
+                    kt->eval_subcoset_small_gf16(make_slab2(ob0.data(), ob1.data(), stride),
+                                                 make_const_slab2(pb0.data(), pb1.data(), stride),
+                                                 log_n, c_dim, sub_off, 0x5A3Cu, q_dim, 0u, L);
+                    for (uint32_t r = 0u; r < m; ++r) {
+                        CHECK(std::memcmp(oa0.data() + r * stride, ra0.data() + r * stride, L) == 0);
+                        CHECK(std::memcmp(oa1.data() + r * stride, ra1.data() + r * stride, L) == 0);
+                        CHECK(std::memcmp(ob0.data() + r * stride, rb0.data() + r * stride, L) == 0);
+                        CHECK(std::memcmp(ob1.data() + r * stride, rb1.data() + r * stride, L) == 0);
+                    }
+                    CHECK(oa0 != ob0 || oa1 != ob1);
+                }
+            }
+            // GF32
+            {
+                std::vector<uint8_t> pa[4], pb[4];
+                for (int q = 0; q < 4; ++q) { pa[q].resize(n * stride); fill_random(pa[q], rng); pb[q] = pa[q]; }
+                for (size_t b = 0u; b < L; ++b) pb[0][r_mid * stride + b] ^= 0xFFu;
+                std::vector<uint8_t> ra[4], rb[4];
+                for (int q = 0; q < 4; ++q) { ra[q].resize((n >> 1u) * stride); rb[q].resize((n >> 1u) * stride); }
+                scalar.fft_subcoset_gf32(make_slab4(ra[0].data(), ra[1].data(), ra[2].data(), ra[3].data(), stride),
+                                         make_const_slab4(pa[0].data(), pa[1].data(), pa[2].data(), pa[3].data(), stride),
+                                         log_n, c_dim, sub_off, 0x13579BDFu, 0u, L);
+                scalar.fft_subcoset_gf32(make_slab4(rb[0].data(), rb[1].data(), rb[2].data(), rb[3].data(), stride),
+                                         make_const_slab4(pb[0].data(), pb[1].data(), pb[2].data(), pb[3].data(), stride),
+                                         log_n, c_dim, sub_off, 0x13579BDFu, 0u, L);
+                bool diff_ref = false;
+                for (int q = 0; q < 4; ++q) if (std::memcmp(ra[q].data(), rb[q].data(), m * stride) != 0) diff_ref = true;
+                CHECK(diff_ref);
+                for (const KernelTable* kt : kernels) {
+                    std::vector<uint8_t> oa[4], ob[4];
+                    for (int q = 0; q < 4; ++q) { oa[q].assign(m * stride, 0u); ob[q].assign(m * stride, 0u); }
+                    kt->eval_subcoset_small_gf32(make_slab4(oa[0].data(), oa[1].data(), oa[2].data(), oa[3].data(), stride),
+                                                 make_const_slab4(pa[0].data(), pa[1].data(), pa[2].data(), pa[3].data(), stride),
+                                                 log_n, c_dim, sub_off, 0x13579BDFu, q_dim, 0u, L);
+                    kt->eval_subcoset_small_gf32(make_slab4(ob[0].data(), ob[1].data(), ob[2].data(), ob[3].data(), stride),
+                                                 make_const_slab4(pb[0].data(), pb[1].data(), pb[2].data(), pb[3].data(), stride),
+                                                 log_n, c_dim, sub_off, 0x13579BDFu, q_dim, 0u, L);
+                    bool diff_out = false;
+                    for (int q = 0; q < 4; ++q) {
+                        for (uint32_t r = 0u; r < m; ++r) {
+                            CHECK(std::memcmp(oa[q].data() + r * stride, ra[q].data() + r * stride, L) == 0);
+                            CHECK(std::memcmp(ob[q].data() + r * stride, rb[q].data() + r * stride, L) == 0);
+                        }
+                        if (oa[q] != ob[q]) diff_out = true;
+                    }
+                    CHECK(diff_out);
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] test_w1_eval_point_and_small_subcoset (GF8/16/32 Cand 1b + 1d + P5 + 1d+P5 + epoch_dual)\n");
+}
+
+void test_w2_sparse_and_decoupling_kernels(const std::vector<const KernelTable*>& kernels) {
+    SplitMix64 rng(0x5732535041525345ull);
+    const KernelTable& scalar = detail::get_kernels_scalar();
+
+    // 1. mul_vec_gf32: exact-sized heap allocations (`new uint32_t[n]`) for EVERY n = 1..65
+    //    (all rem = 1..63!) + 127/128/129/513/1025 + n = 0 + all 5 alias modes (ASan/UBSan P0-2 gate!).
+    {
+        std::vector<size_t> ns;
+        for (size_t n = 1u; n <= 65u; ++n) ns.push_back(n);
+        ns.push_back(127u);
+        ns.push_back(128u);
+        ns.push_back(129u);
+        ns.push_back(513u);
+        ns.push_back(1025u);
+        for (const KernelTable* kt : kernels) {
+            kt->mul_vec_gf32(nullptr, nullptr, nullptr, 0u);
+            uint32_t nz_dst[2] = {0xCAFEBABEu, 0xDEADBEEFu};
+            const uint32_t nz_a[2] = {0x11223344u, 0x55667788u};
+            const uint32_t nz_b[2] = {0x99AABBCCu, 0xDDEEFF01u};
+            kt->mul_vec_gf32(nz_dst, nz_a, nz_b, 0u);
+            CHECK(nz_dst[0] == 0xCAFEBABEu && nz_dst[1] == 0xDEADBEEFu);
+            uint32_t dummy = 0x12345678u;
+            kt->mul_vec_gf32(&dummy, nullptr, &dummy, 1u);
+            CHECK(dummy == 0x12345678u);
+            for (size_t n : ns) {
+                std::unique_ptr<uint32_t[]> a(new uint32_t[n]);
+                std::unique_ptr<uint32_t[]> b(new uint32_t[n]);
+                std::unique_ptr<uint32_t[]> dst(new uint32_t[n]);
+                std::unique_ptr<uint32_t[]> ref(new uint32_t[n]);
+                for (size_t i = 0u; i < n; ++i) {
+                    uint32_t av = rng.next32();
+                    uint32_t bv = rng.next32();
+                    if (i % 13u == 0u) av = 0u;
+                    else if (i % 13u == 1u) bv = 0u;
+                    else if (i % 13u == 2u) av = 1u;
+                    else if (i % 13u == 3u) av &= 0xFFu;
+                    else if (i % 13u == 4u) bv &= 0xFFFFu;
+                    a[i] = av;
+                    b[i] = bv;
+                    ref[i] = gf32_mul(av, bv);
+                }
+                // (a) Disjoint (pre-fill dst with ~ref[i] so skipped tail stores fail deterministically!)
+                for (size_t i = 0u; i < n; ++i) dst[i] = ~ref[i];
+                kt->mul_vec_gf32(dst.get(), a.get(), b.get(), n);
+                for (size_t i = 0u; i < n; ++i) CHECK(dst[i] == ref[i]);
+                // (b) dst == a
+                std::unique_ptr<uint32_t[]> alias_a(new uint32_t[n]);
+                std::memcpy(alias_a.get(), a.get(), n * sizeof(uint32_t));
+                kt->mul_vec_gf32(alias_a.get(), alias_a.get(), b.get(), n);
+                for (size_t i = 0u; i < n; ++i) CHECK(alias_a[i] == ref[i]);
+                // (c) dst == b
+                std::unique_ptr<uint32_t[]> alias_b(new uint32_t[n]);
+                std::memcpy(alias_b.get(), b.get(), n * sizeof(uint32_t));
+                kt->mul_vec_gf32(alias_b.get(), a.get(), alias_b.get(), n);
+                for (size_t i = 0u; i < n; ++i) CHECK(alias_b[i] == ref[i]);
+                // (d) a == b (disjoint dst, pre-filled with ~sq)
+                for (size_t i = 0u; i < n; ++i) dst[i] = ~gf32_mul(a[i], a[i]);
+                kt->mul_vec_gf32(dst.get(), a.get(), a.get(), n);
+                for (size_t i = 0u; i < n; ++i) CHECK(dst[i] == gf32_mul(a[i], a[i]));
+                // (e) dst == a == b
+                std::memcpy(alias_a.get(), a.get(), n * sizeof(uint32_t));
+                kt->mul_vec_gf32(alias_a.get(), alias_a.get(), alias_a.get(), n);
+                for (size_t i = 0u; i < n; ++i) CHECK(alias_a[i] == gf32_mul(a[i], a[i]));
+            }
+        }
+    }
+
+    // 2. scale_rows_gf32, mul_add_rows_gf32, mac4_rows_gf32 (disjoint + exact alias + P1-2 Scalar check).
+    {
+        const uint32_t row_counts[] = {0u, 1u, 2u, 3u, 7u, 16u, 33u};
+        const size_t lens[] = {0u, 1u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 129u, 352u};
+        for (size_t li = 0u; li < sizeof(lens) / sizeof(lens[0]); ++li) {
+            const size_t L = lens[li];
+            const uint32_t nr = row_counts[li % (sizeof(row_counts) / sizeof(row_counts[0]))];
+            const size_t bb = (li % 3u == 1u) ? size_t{3u} : ((li % 3u == 2u) ? size_t{17u} : size_t{0u});
+            const size_t dstride = bb + L + 13u;
+            const size_t sstride = bb + L + 29u;
+            const size_t alloc_rows = std::max<size_t>(size_t{1u}, nr);
+            std::vector<uint8_t> sbuf[4][4];
+            for (int k = 0; k < 4; ++k) {
+                for (int q = 0; q < 4; ++q) {
+                    sbuf[k][q].resize(alloc_rows * sstride);
+                    fill_random(sbuf[k][q], rng);
+                }
+            }
+            std::vector<uint32_t> c[4];
+            for (int k = 0; k < 4; ++k) {
+                c[k].resize(alloc_rows);
+                for (size_t r = 0u; r < alloc_rows; ++r) {
+                    uint32_t cv = rng.next32();
+                    switch ((r + static_cast<size_t>(k)) % 7u) {
+                        case 0u: cv = 0u; break;
+                        case 1u: cv = 1u; break;
+                        case 2u: cv &= 0xFFu; break;
+                        case 3u: cv &= 0xFFFFu; break;
+                        default: break;
+                    }
+                    c[k][r] = cv;
+                }
+            }
+            // Force an explicit all-zero row (c0=c1=c2=c3=0) and an all-one row when available.
+            if (nr >= 3u) {
+                for (int k = 0; k < 4; ++k) c[k][0] = 0u;
+                for (int k = 0; k < 4; ++k) c[k][1] = 1u;
+            }
+            auto make_cs = [&](int k) {
+                return make_const_slab4(sbuf[k][0].data(), sbuf[k][1].data(),
+                                        sbuf[k][2].data(), sbuf[k][3].data(), sstride);
+            };
+            std::vector<uint8_t> d_init[4];
+            for (int q = 0; q < 4; ++q) {
+                d_init[q].assign(alloc_rows * dstride, static_cast<uint8_t>(0xA0u + q));
+            }
+            // Compute scalar reference for scale_rows, mul_add_rows, mac4_rows.
+            std::vector<uint8_t> ref_sc[4] = {d_init[0], d_init[1], d_init[2], d_init[3]};
+            std::vector<uint8_t> ref_ma[4] = {d_init[0], d_init[1], d_init[2], d_init[3]};
+            std::vector<uint8_t> ref_m4[4] = {d_init[0], d_init[1], d_init[2], d_init[3]};
+            for (uint32_t r = 0u; r < nr; ++r) {
+                for (size_t b = bb; b < bb + L; ++b) {
+                    const size_t od = static_cast<size_t>(r) * dstride + b;
+                    const size_t os = static_cast<size_t>(r) * sstride + b;
+                    const uint32_t v0 = gf32_pack4(sbuf[0][0][os], sbuf[0][1][os], sbuf[0][2][os], sbuf[0][3][os]);
+                    const uint32_t v1 = gf32_pack4(sbuf[1][0][os], sbuf[1][1][os], sbuf[1][2][os], sbuf[1][3][os]);
+                    const uint32_t v2 = gf32_pack4(sbuf[2][0][os], sbuf[2][1][os], sbuf[2][2][os], sbuf[2][3][os]);
+                    const uint32_t v3 = gf32_pack4(sbuf[3][0][os], sbuf[3][1][os], sbuf[3][2][os], sbuf[3][3][os]);
+                    const uint32_t prev = gf32_pack4(d_init[0][od], d_init[1][od], d_init[2][od], d_init[3][od]);
+                    const uint32_t sc = gf32_mul(c[0][r], v0);
+                    const uint32_t ma = prev ^ sc;
+                    const uint32_t m4 = gf32_mul(c[0][r], v0) ^ gf32_mul(c[1][r], v1) ^
+                                        gf32_mul(c[2][r], v2) ^ gf32_mul(c[3][r], v3);
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        ref_sc[q][od] = gf32_byte(sc, q);
+                        ref_ma[q][od] = gf32_byte(ma, q);
+                        ref_m4[q][od] = gf32_byte(m4, q);
+                    }
+                }
+            }
+            for (const KernelTable* kt : kernels) {
+                // Disjoint scale_rows, mul_add_rows, mac4_rows
+                std::vector<uint8_t> dsc[4] = {d_init[0], d_init[1], d_init[2], d_init[3]};
+                std::vector<uint8_t> dma[4] = {d_init[0], d_init[1], d_init[2], d_init[3]};
+                std::vector<uint8_t> dm4[4] = {d_init[0], d_init[1], d_init[2], d_init[3]};
+                kt->scale_rows_gf32(make_slab4(dsc[0].data(), dsc[1].data(), dsc[2].data(), dsc[3].data(), dstride),
+                                    make_cs(0), nr, c[0].data(), bb, bb + L);
+                kt->mul_add_rows_gf32(make_slab4(dma[0].data(), dma[1].data(), dma[2].data(), dma[3].data(), dstride),
+                                      make_cs(0), nr, c[0].data(), bb, bb + L);
+                kt->mac4_rows_gf32(make_slab4(dm4[0].data(), dm4[1].data(), dm4[2].data(), dm4[3].data(), dstride),
+                                   make_cs(0), make_cs(1), make_cs(2), make_cs(3), nr,
+                                   c[0].data(), c[1].data(), c[2].data(), c[3].data(), bb, bb + L);
+                for (int q = 0; q < 4; ++q) {
+                    CHECK(dsc[q] == ref_sc[q]);
+                    CHECK(dma[q] == ref_ma[q]);
+                    CHECK(dm4[q] == ref_m4[q]);
+                }
+                // In-place exact alias: dst == src (scale/mul_add) and s0 == dst (mac4).
+                std::vector<uint8_t> ip_sc[4] = {sbuf[0][0], sbuf[0][1], sbuf[0][2], sbuf[0][3]};
+                std::vector<uint8_t> ip_ma[4] = {sbuf[0][0], sbuf[0][1], sbuf[0][2], sbuf[0][3]};
+                std::vector<uint8_t> ip_m4[4] = {sbuf[0][0], sbuf[0][1], sbuf[0][2], sbuf[0][3]};
+                const PlaneSlab sl_sc = make_slab4(ip_sc[0].data(), ip_sc[1].data(), ip_sc[2].data(), ip_sc[3].data(), sstride);
+                const PlaneSlab sl_ma = make_slab4(ip_ma[0].data(), ip_ma[1].data(), ip_ma[2].data(), ip_ma[3].data(), sstride);
+                const PlaneSlab sl_m4 = make_slab4(ip_m4[0].data(), ip_m4[1].data(), ip_m4[2].data(), ip_m4[3].data(), sstride);
+                kt->scale_rows_gf32(sl_sc, as_const_slab(sl_sc), nr, c[0].data(), bb, bb + L);
+                kt->mul_add_rows_gf32(sl_ma, as_const_slab(sl_ma), nr, c[0].data(), bb, bb + L);
+                kt->mac4_rows_gf32(sl_m4, as_const_slab(sl_m4), make_cs(1), make_cs(2), make_cs(3), nr,
+                                   c[0].data(), c[1].data(), c[2].data(), c[3].data(), bb, bb + L);
+                for (uint32_t r = 0u; r < nr; ++r) {
+                    for (size_t b = 0u; b < sstride; ++b) {
+                        const size_t os = static_cast<size_t>(r) * sstride + b;
+                        const size_t od = static_cast<size_t>(r) * dstride + b;
+                        if (b >= bb && b < bb + L) {
+                            const uint32_t v0 = gf32_pack4(sbuf[0][0][os], sbuf[0][1][os], sbuf[0][2][os], sbuf[0][3][os]);
+                            const uint32_t exp_ma = v0 ^ gf32_mul(c[0][r], v0);
+                            for (uint32_t q = 0u; q < 4u; ++q) {
+                                CHECK(ip_sc[q][os] == ref_sc[q][od]);
+                                CHECK(ip_ma[q][os] == gf32_byte(exp_ma, q));
+                                CHECK(ip_m4[q][os] == ref_m4[q][od]);
+                            }
+                        } else {
+                            for (int q = 0; q < 4; ++q) {
+                                CHECK(ip_sc[q][os] == sbuf[0][q][os]);
+                                CHECK(ip_ma[q][os] == sbuf[0][q][os]);
+                                CHECK(ip_m4[q][os] == sbuf[0][q][os]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Contract-conforming exact `s0 == dst` alias witness across ALL ISAs (`kernels.hpp:781-783`):
+        // `s0 == dst` with `s1..s3` and `c0..c3` strictly disjoint from written `dst` bytes must
+        // read all original `s0` planes before storing each strip/lane (vector + tail + canary).
+        for (const KernelTable* kt : kernels) {
+            for (size_t test_len : {size_t{7u}, size_t{16u}, size_t{23u}}) {
+                uint8_t p[4][32];
+                uint8_t zbuf[32]{};
+                const PlaneSlab d_al = make_slab4(p[0], p[1], p[2], p[3], 32u);
+                const ConstPlaneSlab z_sl = make_const_slab4(zbuf, zbuf, zbuf, zbuf, 32u);
+                const uint32_t c0_id[1] = {1u}, c_zero[1] = {0u};
+                for (int q = 0; q < 4; ++q) {
+                    std::memset(p[q], 0xB0 + q, 32u);
+                    std::memset(p[q], (q == 0) ? 1 : 0, test_len);
+                }
+                kt->mac4_rows_gf32(d_al, as_const_slab(d_al), z_sl, z_sl, z_sl, 1u, c0_id, c_zero,
+                                   c_zero, c_zero, 0u, test_len);
+                for (size_t i = 0u; i < test_len; ++i) {
+                    CHECK(p[0][i] == 1u && p[1][i] == 0u && p[2][i] == 0u && p[3][i] == 0u);
+                }
+                for (size_t i = test_len; i < 32u; ++i) {
+                    for (int q = 0; q < 4; ++q) CHECK(p[q][i] == static_cast<uint8_t>(0xB0 + q));
+                }
+
+                // Non-unit 4-way `s0 == dst` with strictly disjoint `s1..s3`.
+                uint8_t orig0[4][32];
+                uint8_t s1b[4][32];
+                uint8_t s2b[4][32];
+                uint8_t s3b[4][32];
+                for (int q = 0; q < 4; ++q) {
+                    for (size_t i = 0u; i < 32u; ++i) {
+                        orig0[q][i] = static_cast<uint8_t>((i * 13u + static_cast<size_t>(q) * 37u + 5u) & 0xFFu);
+                        p[q][i] = orig0[q][i];
+                        s1b[q][i] = static_cast<uint8_t>((i * 29u + static_cast<size_t>(q) * 19u + 11u) & 0xFFu);
+                        s2b[q][i] = static_cast<uint8_t>((i * 43u + static_cast<size_t>(q) * 7u + 17u) & 0xFFu);
+                        s3b[q][i] = static_cast<uint8_t>((i * 61u + static_cast<size_t>(q) * 53u + 23u) & 0xFFu);
+                    }
+                }
+                const ConstPlaneSlab s1_sl = make_const_slab4(s1b[0], s1b[1], s1b[2], s1b[3], 32u);
+                const ConstPlaneSlab s2_sl = make_const_slab4(s2b[0], s2b[1], s2b[2], s2b[3], 32u);
+                const ConstPlaneSlab s3_sl = make_const_slab4(s3b[0], s3b[1], s3b[2], s3b[3], 32u);
+                const uint32_t k0[1] = {0x13579BDFu};
+                const uint32_t k1[1] = {0x2468ACE1u};
+                const uint32_t k2[1] = {0x00000001u};
+                const uint32_t k3[1] = {0xCAFEBABEu};
+                kt->mac4_rows_gf32(d_al, as_const_slab(d_al), s1_sl, s2_sl, s3_sl, 1u,
+                                   k0, k1, k2, k3, 0u, test_len);
+                for (size_t i = 0u; i < 32u; ++i) {
+                    if (i < test_len) {
+                        const uint32_t v0 = gf32_pack4(orig0[0][i], orig0[1][i], orig0[2][i], orig0[3][i]);
+                        const uint32_t v1 = gf32_pack4(s1b[0][i], s1b[1][i], s1b[2][i], s1b[3][i]);
+                        const uint32_t v2 = gf32_pack4(s2b[0][i], s2b[1][i], s2b[2][i], s2b[3][i]);
+                        const uint32_t v3 = gf32_pack4(s3b[0][i], s3b[1][i], s3b[2][i], s3b[3][i]);
+                        const uint32_t exp_v = gf32_mul(k0[0], v0) ^ gf32_mul(k1[0], v1) ^
+                                               gf32_mul(k2[0], v2) ^ gf32_mul(k3[0], v3);
+                        const uint32_t got_v = gf32_pack4(p[0][i], p[1][i], p[2][i], p[3][i]);
+                        CHECK(got_v == exp_v);
+                    } else {
+                        for (int q = 0; q < 4; ++q) CHECK(p[q][i] == orig0[q][i]);
+                    }
+                }
+            }
+            // Defensive null-pointer & reversed-range no-op checks for Section 11 row ops.
+            uint8_t can[4][32];
+            uint8_t exp_can[4][32];
+            for (int q = 0; q < 4; ++q) {
+                std::memset(can[q], 0xCC - q, 32u);
+                std::memcpy(exp_can[q], can[q], 32u);
+            }
+            const PlaneSlab d_can = make_slab4(can[0], can[1], can[2], can[3], 32u);
+            const ConstPlaneSlab s_can = as_const_slab(d_can);
+            const PlaneSlab d_null = make_slab4(can[0], can[1], nullptr, can[3], 32u);
+            const ConstPlaneSlab s_null = make_const_slab4(can[0], nullptr, can[2], can[3], 32u);
+            const uint32_t k_nz[1] = {0x12345678u};
+            kt->scale_rows_gf32(d_can, s_can, 0u, k_nz, 0u, 32u);
+            kt->scale_rows_gf32(d_can, s_can, 1u, k_nz, 16u, 16u);
+            kt->scale_rows_gf32(d_can, s_can, 1u, k_nz, 20u, 16u);
+            kt->scale_rows_gf32(d_can, s_can, 1u, nullptr, 0u, 32u);
+            kt->scale_rows_gf32(d_null, s_can, 1u, k_nz, 0u, 32u);
+            kt->scale_rows_gf32(d_can, s_null, 1u, k_nz, 0u, 32u);
+            kt->mul_add_rows_gf32(d_can, s_can, 0u, k_nz, 0u, 32u);
+            kt->mul_add_rows_gf32(d_can, s_can, 1u, k_nz, 20u, 16u);
+            kt->mul_add_rows_gf32(d_can, s_can, 1u, nullptr, 0u, 32u);
+            kt->mul_add_rows_gf32(d_null, s_can, 1u, k_nz, 0u, 32u);
+            kt->mul_add_rows_gf32(d_can, s_null, 1u, k_nz, 0u, 32u);
+            kt->mac4_rows_gf32(d_can, s_can, s_can, s_can, s_can, 0u, k_nz, k_nz, k_nz, k_nz, 0u,
+                               32u);
+            kt->mac4_rows_gf32(d_can, s_can, s_can, s_can, s_can, 1u, k_nz, k_nz, k_nz, k_nz, 20u,
+                               16u);
+            kt->mac4_rows_gf32(d_can, s_can, s_can, s_can, s_can, 1u, k_nz, nullptr, k_nz, k_nz,
+                               0u, 32u);
+            kt->mac4_rows_gf32(d_null, s_can, s_can, s_can, s_can, 1u, k_nz, k_nz, k_nz, k_nz, 0u,
+                               32u);
+            kt->mac4_rows_gf32(d_can, s_can, s_can, s_null, s_can, 1u, k_nz, k_nz, k_nz, k_nz, 0u,
+                               32u);
+            kt->mac4_dual_rows_gf32(d_can, s_can, s_can, s_can, s_can, 1u, k_nz, k_nz, k_nz, k_nz,
+                                    k_nz, nullptr, k_nz, k_nz, 16u, 16u);
+            kt->mac4_dual_rows_gf32(d_null, s_can, s_can, s_can, s_can, 1u, k_nz, k_nz, k_nz, k_nz,
+                                    k_nz, k_nz, k_nz, k_nz, 16u, 16u);
+            kt->mac4_dual_rows_gf32(d_can, s_can, s_can, s_can, s_null, 1u, k_nz, k_nz, k_nz, k_nz,
+                                    k_nz, k_nz, k_nz, k_nz, 16u, 16u);
+            for (int q = 0; q < 4; ++q) CHECK(std::memcmp(can[q], exp_can[q], 32u) == 0);
+        }
+    }
+
+    // 3. mac4_dual_rows_gf32: exhaustive w=1..16 @ r_off=16, w=1..32 @ r_off=32, general r_off=48,
+    //    untouched [w, r_off) gap, s0 == dst, asymmetric-zero coeffs, w > r_off & overflow guards!
+    {
+        auto run_dual_case = [&](size_t r_off, size_t w, uint32_t nr, size_t dstride) {
+            const size_t alloc_rows = std::max<size_t>(size_t{1u}, nr);
+            const size_t d_row_bytes = (nr == 1u && dstride == 0u) ? (r_off + w) : dstride;
+            // Use distinct source stride (dstride + 16) when nr > 1 to exercise independent slab strides!
+            const size_t sstride = (nr == 1u && dstride == 0u) ? 0u : (dstride + 16u);
+            const size_t s_row_bytes = (nr == 1u && sstride == 0u) ? (r_off + w) : sstride;
+            const size_t d_total_bytes = alloc_rows * d_row_bytes;
+            const size_t s_total_bytes = alloc_rows * s_row_bytes;
+            CHECK(d_total_bytes > 0u && d_total_bytes <= size_t{65536u});
+            CHECK(s_total_bytes > 0u && s_total_bytes <= size_t{65536u});
+            std::vector<uint8_t> s[4][4];
+            for (int k = 0; k < 4; ++k) {
+                for (int q = 0; q < 4; ++q) {
+                    s[k][q].resize(s_total_bytes);
+                    fill_random(s[k][q], rng);
+                }
+            }
+            std::vector<uint32_t> cL[4], cR[4];
+            for (int k = 0; k < 4; ++k) {
+                cL[k].resize(alloc_rows);
+                cR[k].resize(alloc_rows);
+                for (size_t r = 0u; r < alloc_rows; ++r) {
+                    cL[k][r] = rng.next32();
+                    cR[k][r] = rng.next32();
+                }
+            }
+            // Force asymmetric-zero & all-zero rows on row 0..3 when available.
+            if (nr >= 1u) { cL[0][0] = 0u; cR[0][0] = 0x12345678u; cL[1][0] = 0x9ABCDEF1u; cR[1][0] = 0u; }
+            if (nr >= 2u) { cL[2][1] = 0u; cR[2][1] = 0u; cL[3][1] = 1u; cR[3][1] = 1u; }
+            auto make_cs = [&](int k) {
+                return make_const_slab4(s[k][0].data(), s[k][1].data(), s[k][2].data(), s[k][3].data(), sstride);
+            };
+            std::vector<uint8_t> ref_d[4];
+            for (int q = 0; q < 4; ++q) {
+                ref_d[q].resize(d_total_bytes);
+                std::memset(ref_d[q].data(), 0xD0 + q, d_total_bytes);
+            }
+            for (uint32_t r = 0u; r < nr; ++r) {
+                const size_t db = static_cast<size_t>(r) * dstride;
+                const size_t sb = static_cast<size_t>(r) * sstride;
+                for (size_t b = 0u; b < w; ++b) {
+                    uint32_t accL = 0u, accR = 0u;
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t vL = gf32_pack4(s[k][0][sb + b], s[k][1][sb + b],
+                                                       s[k][2][sb + b], s[k][3][sb + b]);
+                        const uint32_t vR = gf32_pack4(s[k][0][sb + r_off + b], s[k][1][sb + r_off + b],
+                                                       s[k][2][sb + r_off + b], s[k][3][sb + r_off + b]);
+                        accL ^= gf32_mul(cL[k][r], vL);
+                        accR ^= gf32_mul(cR[k][r], vR);
+                    }
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        ref_d[q][db + b] = gf32_byte(accL, q);
+                        ref_d[q][db + r_off + b] = gf32_byte(accR, q);
+                    }
+                }
+            }
+            for (const KernelTable* kt : kernels) {
+                // Disjoint (with distinct dst_stride != src_stride!)
+                std::vector<uint8_t> dst[4];
+                for (int q = 0; q < 4; ++q) {
+                    dst[q].resize(d_total_bytes);
+                    std::memset(dst[q].data(), 0xD0 + q, d_total_bytes);
+                }
+                kt->mac4_dual_rows_gf32(
+                    make_slab4(dst[0].data(), dst[1].data(), dst[2].data(), dst[3].data(), dstride),
+                    make_cs(0), make_cs(1), make_cs(2), make_cs(3), nr,
+                    cL[0].data(), cL[1].data(), cL[2].data(), cL[3].data(),
+                    cR[0].data(), cR[1].data(), cR[2].data(), cR[3].data(), w, r_off);
+                for (int q = 0; q < 4; ++q) CHECK(dst[q] == ref_d[q]);
+                // Exact s0 == dst alias (interior gap [w, r_off) must preserve original s0!)
+                std::vector<uint8_t> ip[4] = {s[0][0], s[0][1], s[0][2], s[0][3]};
+                const PlaneSlab sl_ip = make_slab4(ip[0].data(), ip[1].data(), ip[2].data(), ip[3].data(), sstride);
+                kt->mac4_dual_rows_gf32(
+                    sl_ip, as_const_slab(sl_ip), make_cs(1), make_cs(2), make_cs(3), nr,
+                    cL[0].data(), cL[1].data(), cL[2].data(), cL[3].data(),
+                    cR[0].data(), cR[1].data(), cR[2].data(), cR[3].data(), w, r_off);
+                for (uint32_t r = 0u; r < nr; ++r) {
+                    const size_t sb = static_cast<size_t>(r) * sstride;
+                    const size_t db = static_cast<size_t>(r) * dstride;
+                    for (size_t b = 0u; b < s_row_bytes; ++b) {
+                        const bool active = (b < w) || (b >= r_off && b < r_off + w);
+                        for (int q = 0; q < 4; ++q) {
+                            CHECK(ip[q][sb + b] == (active ? ref_d[q][db + b] : s[0][q][sb + b]));
+                        }
+                    }
+                }
+            }
+        };
+        for (size_t w = 1u; w <= 16u; ++w) run_dual_case(16u, w, (w == 16u) ? 7u : 2u, 48u);
+        for (size_t w = 1u; w <= 32u; ++w) run_dual_case(32u, w, (w == 32u) ? 7u : 2u, 80u);
+        for (size_t w : {size_t{1u}, size_t{15u}, size_t{16u}, size_t{17u}, size_t{32u}, size_t{48u}}) {
+            run_dual_case(48u, w, 3u, 112u);
+        }
+        // Single-row num_rows == 1 with row_stride == 0 and exact [0, r_off + w) allocation (G3!).
+        run_dual_case(16u, 13u, 1u, 0u);
+        run_dual_case(32u, 32u, 1u, 0u);
+
+        // Defensive no-op checks: num_rows == 0, w == 0, w > r_off (w=17, r_off=16), and r_off + w overflow!
+        uint8_t canary[4][64];
+        uint8_t expect[4][64];
+        for (int q = 0; q < 4; ++q) {
+            std::memset(canary[q], 0xEE - q, 64u);
+            std::memcpy(expect[q], canary[q], 64u);
+        }
+        const PlaneSlab d_can = make_slab4(canary[0], canary[1], canary[2], canary[3], 64u);
+        const ConstPlaneSlab s_can = as_const_slab(d_can);
+        const uint32_t k1[1] = {1u}, k0[1] = {0u};
+        for (const KernelTable* kt : kernels) {
+            kt->mac4_dual_rows_gf32(d_can, s_can, s_can, s_can, s_can, 0u,
+                                    k1, k0, k0, k0, k1, k0, k0, k0, 16u, 16u);
+            kt->mac4_dual_rows_gf32(d_can, s_can, s_can, s_can, s_can, 1u,
+                                    k0, k0, k0, k0, k1, k0, k0, k0, 0u, 16u);
+            kt->mac4_dual_rows_gf32(d_can, s_can, s_can, s_can, s_can, 1u,
+                                    k0, k0, k0, k0, k1, k0, k0, k0, 17u, 16u);
+            kt->mac4_dual_rows_gf32(d_can, s_can, s_can, s_can, s_can, 1u,
+                                    k0, k0, k0, k0, k1, k0, k0, k0, 8u,
+                                    std::numeric_limits<size_t>::max() - 4u);
+            for (int q = 0; q < 4; ++q) CHECK(std::memcmp(canary[q], expect[q], 64u) == 0);
+        }
+    }
+
+    // 4. Guarded GF(2^16) plane-pair decoupling in {fft,ifft}_gf32 (G6: log_n = 15, 16 with
+    //    shift in {0xFFFF, 0x10000} AND log_n = 17 with shift = 0!).
+    {
+        struct DecoupleCase { uint32_t log_n; uint32_t shift; size_t L; };
+        const DecoupleCase cases[] = {
+            {1u, 0x0000FFFFu, 65u},
+            {1u, 0x00010000u, 65u},
+            {8u, 0x0000BEEFu, 65u},
+            {8u, 0x12345678u, 65u},
+            {12u, 0x00000000u, 65u},
+            {12u, 0x00010000u, 65u},
+            {15u, 0x0000FFFFu, 65u},
+            {15u, 0x00010000u, 65u},
+            {16u, 0x0000FFFFu, 33u},
+            {16u, 0x00010000u, 33u},
+            {17u, 0x00000000u, 17u},
+        };
+        for (const auto& tc : cases) {
+            const uint32_t n = uint32_t{1u} << tc.log_n;
+            const size_t stride = tc.L + 5u;
+            std::vector<uint8_t> orig[4];
+            for (int q = 0; q < 4; ++q) {
+                orig[q].resize(static_cast<size_t>(n) * stride);
+                fill_random(orig[q], rng);
+            }
+            std::vector<uint8_t> ref_fwd[4] = {orig[0], orig[1], orig[2], orig[3]};
+            scalar.fft_gf32(make_slab4(ref_fwd[0].data(), ref_fwd[1].data(),
+                                       ref_fwd[2].data(), ref_fwd[3].data(), stride),
+                            tc.log_n, tc.shift, 2u, 2u + tc.L);
+            for (const KernelTable* kt : kernels) {
+                std::vector<uint8_t> buf[4] = {orig[0], orig[1], orig[2], orig[3]};
+                const PlaneSlab sl =
+                    make_slab4(buf[0].data(), buf[1].data(), buf[2].data(), buf[3].data(), stride);
+                kt->fft_gf32(sl, tc.log_n, tc.shift, 2u, 2u + tc.L);
+                for (int q = 0; q < 4; ++q) CHECK(buf[q] == ref_fwd[q]);
+                kt->ifft_gf32(sl, tc.log_n, tc.shift, 2u, 2u + tc.L);
+                for (int q = 0; q < 4; ++q) CHECK(buf[q] == orig[q]);
+                if (tc.log_n == 12u) {
+                    const uint32_t sub_off = 64u;
+                    const uint32_t half_rows = n >> 1u;
+                    std::vector<uint8_t> sc_out[4];
+                    for (int q = 0; q < 4; ++q) sc_out[q].assign(static_cast<size_t>(half_rows) * stride, 0x33u);
+                    kt->fft_subcoset_gf32(
+                        make_slab4(sc_out[0].data(), sc_out[1].data(), sc_out[2].data(), sc_out[3].data(), stride),
+                        make_const_slab4(orig[0].data(), orig[1].data(), orig[2].data(), orig[3].data(), stride),
+                        tc.log_n, 4u, sub_off, tc.shift, 2u, 2u + tc.L);
+                    for (uint32_t r = 0u; r < 16u; ++r) {
+                        for (int q = 0; q < 4; ++q) {
+                            CHECK(std::memcmp(sc_out[q].data() + static_cast<size_t>(r) * stride + 2u,
+                                              ref_fwd[q].data() + static_cast<size_t>(sub_off + r) * stride + 2u,
+                                              tc.L) == 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. [W2-AVX2-XMM] & < 32 B tail parity sweep: exhaustive nbytes = 0..65 across XOR, scale/MAC,
+    //    R2 fwd/inv (incl. w = 0, 1, 2, 0xBC!), FFT/IFFT, and MatMul on all 7 ISAs with canaries!
+    {
+        for (size_t nb = 0u; nb <= 65u; ++nb) {
+            const size_t cap = nb + 8u;
+            std::vector<uint8_t> src[4], dst_init[4];
+            for (int q = 0; q < 4; ++q) {
+                src[q].resize(cap);
+                dst_init[q].resize(cap);
+                fill_random(src[q], rng);
+                fill_random(dst_init[q], rng);
+            }
+            // xor_buf + GF8 scale/mul_add + GF8 R2 fwd/inv (w in {0, 1, 0xBC})
+            {
+                std::vector<uint8_t> rx_xor = dst_init[0];
+                scalar.xor_buf(rx_xor.data() + 3u, src[0].data() + 1u, nb);
+                for (const KernelTable* kt : kernels) {
+                    std::vector<uint8_t> xbuf = dst_init[0];
+                    kt->xor_buf(xbuf.data() + 3u, src[0].data() + 1u, nb);
+                    CHECK(xbuf == rx_xor);
+                }
+            }
+            const uint8_t ws8[] = {0u, 1u, 0xBCu};
+            for (uint8_t w8 : ws8) {
+                std::vector<uint8_t> rx_sc = dst_init[0], rx_ma = dst_init[0];
+                std::vector<uint8_t> rx_bf_x = dst_init[0], rx_bf_y = src[0];
+                std::vector<uint8_t> rx_bi_x = dst_init[0], rx_bi_y = src[0];
+                scalar.scale_gf8(rx_sc.data() + 3u, src[0].data() + 1u, w8, nb);
+                scalar.mul_add_gf8(rx_ma.data() + 3u, src[0].data() + 1u, w8, nb);
+                scalar.bfly_r2_fwd_gf8(rx_bf_x.data() + 3u, rx_bf_y.data() + 1u, w8, nb);
+                scalar.bfly_r2_inv_gf8(rx_bi_x.data() + 3u, rx_bi_y.data() + 1u, w8, nb);
+                for (const KernelTable* kt : kernels) {
+                    std::vector<uint8_t> a = dst_init[0], b = dst_init[0];
+                    kt->scale_gf8(a.data() + 3u, src[0].data() + 1u, w8, nb);
+                    kt->mul_add_gf8(b.data() + 3u, src[0].data() + 1u, w8, nb);
+                    CHECK(a == rx_sc && b == rx_ma);
+                    std::vector<uint8_t> fx = dst_init[0], fy = src[0];
+                    std::vector<uint8_t> ix = dst_init[0], iy = src[0];
+                    kt->bfly_r2_fwd_gf8(fx.data() + 3u, fy.data() + 1u, w8, nb);
+                    kt->bfly_r2_inv_gf8(ix.data() + 3u, iy.data() + 1u, w8, nb);
+                    CHECK(fx == rx_bf_x && fy == rx_bf_y);
+                    CHECK(ix == rx_bi_x && iy == rx_bi_y);
+                }
+            }
+            // GF16/GF32 scale/mul_add + R2 fwd/inv on every nb in 0..65
+            const uint16_t w16 = (nb & 1u) ? uint16_t{0x5A3Cu} : uint16_t{0x00BCu};
+            const uint32_t w32 = (nb & 1u) ? 0x3A5B7C9Du : 0x00005A3Cu;
+            std::vector<uint8_t> r16s0 = dst_init[0], r16s1 = dst_init[1];
+            std::vector<uint8_t> r16m0 = dst_init[0], r16m1 = dst_init[1];
+            scalar.scale_gf16(r16s0.data() + 1u, r16s1.data() + 1u, src[0].data() + 2u, src[1].data() + 2u, w16, nb);
+            scalar.mul_add_gf16(r16m0.data() + 1u, r16m1.data() + 1u, src[0].data() + 2u, src[1].data() + 2u, w16, nb);
+            std::vector<uint8_t> r32s[4] = {dst_init[0], dst_init[1], dst_init[2], dst_init[3]};
+            std::vector<uint8_t> r32m[4] = {dst_init[0], dst_init[1], dst_init[2], dst_init[3]};
+            uint8_t* r32sp[4] = {r32s[0].data() + 1u, r32s[1].data() + 1u, r32s[2].data() + 1u, r32s[3].data() + 1u};
+            uint8_t* r32mp[4] = {r32m[0].data() + 1u, r32m[1].data() + 1u, r32m[2].data() + 1u, r32m[3].data() + 1u};
+            const uint8_t* s32p[4] = {src[0].data() + 2u, src[1].data() + 2u, src[2].data() + 2u, src[3].data() + 2u};
+            scalar.scale_gf32(r32sp, s32p, w32, nb);
+            scalar.mul_add_gf32(r32mp, s32p, w32, nb);
+            std::vector<uint8_t> r16x0 = dst_init[0], r16x1 = dst_init[1], r16y0 = src[0], r16y1 = src[1];
+            scalar.bfly_r2_fwd_gf16(r16x0.data() + 1u, r16x1.data() + 1u,
+                                    r16y0.data() + 2u, r16y1.data() + 2u, w16, nb);
+            std::vector<uint8_t> r32x[4] = {dst_init[0], dst_init[1], dst_init[2], dst_init[3]};
+            std::vector<uint8_t> r32y[4] = {src[0], src[1], src[2], src[3]};
+            uint8_t* r32xp[4] = {r32x[0].data() + 1u, r32x[1].data() + 1u, r32x[2].data() + 1u, r32x[3].data() + 1u};
+            uint8_t* r32yp[4] = {r32y[0].data() + 2u, r32y[1].data() + 2u, r32y[2].data() + 2u, r32y[3].data() + 2u};
+            scalar.bfly_r2_fwd_gf32(r32xp, r32yp, w32, nb);
+            for (const KernelTable* kt : kernels) {
+                std::vector<uint8_t> s0 = dst_init[0], s1 = dst_init[1], m0 = dst_init[0], m1 = dst_init[1];
+                kt->scale_gf16(s0.data() + 1u, s1.data() + 1u, src[0].data() + 2u, src[1].data() + 2u, w16, nb);
+                kt->mul_add_gf16(m0.data() + 1u, m1.data() + 1u, src[0].data() + 2u, src[1].data() + 2u, w16, nb);
+                CHECK(s0 == r16s0 && s1 == r16s1 && m0 == r16m0 && m1 == r16m1);
+                std::vector<uint8_t> gs[4] = {dst_init[0], dst_init[1], dst_init[2], dst_init[3]};
+                std::vector<uint8_t> gm[4] = {dst_init[0], dst_init[1], dst_init[2], dst_init[3]};
+                uint8_t* gsp[4] = {gs[0].data() + 1u, gs[1].data() + 1u, gs[2].data() + 1u, gs[3].data() + 1u};
+                uint8_t* gmp[4] = {gm[0].data() + 1u, gm[1].data() + 1u, gm[2].data() + 1u, gm[3].data() + 1u};
+                kt->scale_gf32(gsp, s32p, w32, nb);
+                kt->mul_add_gf32(gmp, s32p, w32, nb);
+                for (int q = 0; q < 4; ++q) CHECK(gs[q] == r32s[q] && gm[q] == r32m[q]);
+
+                std::vector<uint8_t> x0 = dst_init[0], x1 = dst_init[1], y0 = src[0], y1 = src[1];
+                kt->bfly_r2_fwd_gf16(x0.data() + 1u, x1.data() + 1u, y0.data() + 2u, y1.data() + 2u, w16, nb);
+                CHECK(x0 == r16x0 && x1 == r16x1 && y0 == r16y0 && y1 == r16y1);
+                kt->bfly_r2_inv_gf16(x0.data() + 1u, x1.data() + 1u, y0.data() + 2u, y1.data() + 2u, w16, nb);
+                CHECK(x0 == dst_init[0] && x1 == dst_init[1] && y0 == src[0] && y1 == src[1]);
+
+                std::vector<uint8_t> gx[4] = {dst_init[0], dst_init[1], dst_init[2], dst_init[3]};
+                std::vector<uint8_t> gy[4] = {src[0], src[1], src[2], src[3]};
+                uint8_t* gxp[4] = {gx[0].data() + 1u, gx[1].data() + 1u, gx[2].data() + 1u, gx[3].data() + 1u};
+                uint8_t* gyp[4] = {gy[0].data() + 2u, gy[1].data() + 2u, gy[2].data() + 2u, gy[3].data() + 2u};
+                kt->bfly_r2_fwd_gf32(gxp, gyp, w32, nb);
+                for (int q = 0; q < 4; ++q) CHECK(gx[q] == r32x[q] && gy[q] == r32y[q]);
+                kt->bfly_r2_inv_gf32(gxp, gyp, w32, nb);
+                for (int q = 0; q < 4; ++q) CHECK(gx[q] == dst_init[q] && gy[q] == src[q]);
+            }
+            // FFT/IFFT (log_n = 3, GF8/16/32) & MatMul (4x4, GF8/16/32) on every nb in 0..65!
+            const size_t fstride = nb + 6u;
+            std::vector<uint8_t> f_orig[4];
+            for (int q = 0; q < 4; ++q) { f_orig[q].resize(size_t{8u} * fstride); fill_random(f_orig[q], rng); }
+            std::vector<uint8_t> f8_ref = f_orig[0];
+            std::vector<uint8_t> f16_ref0 = f_orig[0], f16_ref1 = f_orig[1];
+            std::vector<uint8_t> f32_ref[4] = {f_orig[0], f_orig[1], f_orig[2], f_orig[3]};
+            scalar.fft_gf8(f8_ref.data(), fstride, 3u, 0x3Bu, 2u, 2u + nb);
+            scalar.fft_gf16(make_slab2(f16_ref0.data(), f16_ref1.data(), fstride), 3u, 0x5A3Cu, 2u, 2u + nb);
+            scalar.fft_gf32(make_slab4(f32_ref[0].data(), f32_ref[1].data(), f32_ref[2].data(), f32_ref[3].data(), fstride),
+                            3u, 0x13579BDFu, 2u, 2u + nb);
+
+            uint8_t mat8[16];
+            uint16_t mat16[16];
+            uint32_t mat32[16];
+            for (int k = 0; k < 16; ++k) { mat8[k] = rng.next8(); mat16[k] = rng.next16(); mat32[k] = rng.next32(); }
+            const uint8_t* ms8[4];
+            const uint8_t* ms16_0[4];
+            const uint8_t* ms16_1[4];
+            const uint8_t* ms32[4][4];
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                ms8[r] = f_orig[0].data() + static_cast<size_t>(r) * fstride;
+                ms16_0[r] = f_orig[0].data() + static_cast<size_t>(r) * fstride;
+                ms16_1[r] = f_orig[1].data() + static_cast<size_t>(r) * fstride;
+                for (int q = 0; q < 4; ++q) ms32[q][r] = f_orig[q].data() + static_cast<size_t>(r) * fstride;
+            }
+            const ConstPlaneRows cm16 = make_const_plane_rows2(ms16_0, ms16_1);
+            const ConstPlaneRows cm32 = make_const_plane_rows4(ms32[0], ms32[1], ms32[2], ms32[3]);
+            std::vector<uint8_t> mm_init[4];
+            for (int q = 0; q < 4; ++q) { mm_init[q].resize(size_t{4u} * fstride); fill_random(mm_init[q], rng); }
+            const bool mm_acc = ((nb & 1u) != 0u);
+            std::vector<uint8_t> mm8_ref = mm_init[0];
+            std::vector<uint8_t> mm16_r0 = mm_init[0], mm16_r1 = mm_init[1];
+            std::vector<uint8_t> mm32_ref[4] = {mm_init[0], mm_init[1], mm_init[2], mm_init[3]};
+            uint8_t* md8[4];
+            uint8_t* md16_0[4];
+            uint8_t* md16_1[4];
+            uint8_t* md32[4][4];
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                md8[r] = mm8_ref.data() + static_cast<size_t>(r) * fstride;
+                md16_0[r] = mm16_r0.data() + static_cast<size_t>(r) * fstride;
+                md16_1[r] = mm16_r1.data() + static_cast<size_t>(r) * fstride;
+                for (int q = 0; q < 4; ++q) md32[q][r] = mm32_ref[q].data() + static_cast<size_t>(r) * fstride;
+            }
+            scalar.matmul_gf8(md8, 4u, ms8, 4u, mat8, 2u, 2u + nb, mm_acc);
+            scalar.matmul_gf16(make_plane_rows2(md16_0, md16_1), 4u, cm16, 4u, mat16, 2u, 2u + nb, mm_acc);
+            scalar.matmul_gf32(make_plane_rows4(md32[0], md32[1], md32[2], md32[3]), 4u, cm32, 4u, mat32, 2u, 2u + nb, mm_acc);
+
+            for (const KernelTable* kt : kernels) {
+                std::vector<uint8_t> g8 = f_orig[0];
+                kt->fft_gf8(g8.data(), fstride, 3u, 0x3Bu, 2u, 2u + nb);
+                CHECK(g8 == f8_ref);
+                kt->ifft_gf8(g8.data(), fstride, 3u, 0x3Bu, 2u, 2u + nb);
+                CHECK(g8 == f_orig[0]);
+
+                std::vector<uint8_t> g16_0 = f_orig[0], g16_1 = f_orig[1];
+                const PlaneSlab sl16 = make_slab2(g16_0.data(), g16_1.data(), fstride);
+                kt->fft_gf16(sl16, 3u, 0x5A3Cu, 2u, 2u + nb);
+                CHECK(g16_0 == f16_ref0 && g16_1 == f16_ref1);
+                kt->ifft_gf16(sl16, 3u, 0x5A3Cu, 2u, 2u + nb);
+                CHECK(g16_0 == f_orig[0] && g16_1 == f_orig[1]);
+
+                std::vector<uint8_t> g32[4] = {f_orig[0], f_orig[1], f_orig[2], f_orig[3]};
+                const PlaneSlab sl32 = make_slab4(g32[0].data(), g32[1].data(), g32[2].data(), g32[3].data(), fstride);
+                kt->fft_gf32(sl32, 3u, 0x13579BDFu, 2u, 2u + nb);
+                for (int q = 0; q < 4; ++q) CHECK(g32[q] == f32_ref[q]);
+                kt->ifft_gf32(sl32, 3u, 0x13579BDFu, 2u, 2u + nb);
+                for (int q = 0; q < 4; ++q) CHECK(g32[q] == f_orig[q]);
+
+                std::vector<uint8_t> o8 = mm_init[0];
+                std::vector<uint8_t> o16_0 = mm_init[0], o16_1 = mm_init[1];
+                std::vector<uint8_t> o32[4] = {mm_init[0], mm_init[1], mm_init[2], mm_init[3]};
+                uint8_t* od8[4];
+                uint8_t* od16_0[4];
+                uint8_t* od16_1[4];
+                uint8_t* od32[4][4];
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    od8[r] = o8.data() + static_cast<size_t>(r) * fstride;
+                    od16_0[r] = o16_0.data() + static_cast<size_t>(r) * fstride;
+                    od16_1[r] = o16_1.data() + static_cast<size_t>(r) * fstride;
+                    for (int q = 0; q < 4; ++q) od32[q][r] = o32[q].data() + static_cast<size_t>(r) * fstride;
+                }
+                kt->matmul_gf8(od8, 4u, ms8, 4u, mat8, 2u, 2u + nb, mm_acc);
+                kt->matmul_gf16(make_plane_rows2(od16_0, od16_1), 4u, cm16, 4u, mat16, 2u, 2u + nb, mm_acc);
+                kt->matmul_gf32(make_plane_rows4(od32[0], od32[1], od32[2], od32[3]), 4u, cm32, 4u, mat32, 2u, 2u + nb, mm_acc);
+                CHECK(o8 == mm8_ref);
+                CHECK(o16_0 == mm16_r0 && o16_1 == mm16_r1);
+                for (int q = 0; q < 4; ++q) CHECK(o32[q] == mm32_ref[q]);
+            }
+        }
+    }
+
+    std::printf("[PASS] test_w2_sparse_and_decoupling_kernels (mul_vec rem=1..63 exact alloc, row ops, "
+                "dual MAC, GF16 decoupling log_n=15..17, 0..65B XMM sweep)\n");
+}
+
+void test_w3f_and_w5k_matmul_gf16(const std::vector<const KernelTable*>& kernels) {
+    SplitMix64 rng(0x57334657354B4D4Dull);
+    const KernelTable& scalar = detail::get_kernels_scalar();
+
+    // 1. Track W-3 W3-F: tile<2u, 4u> 2x64B unroll boundary sweep (explicitly pairing
+    //    len in {127, 128, 129, 256} with nr in {4, 5, 12} in both accumulate modes!).
+    {
+        auto run_w3f_case = [&](uint32_t nr, uint32_t nc, size_t L, size_t bb) {
+            const size_t stride = bb + L + 11u;
+            std::vector<uint8_t> s0(static_cast<size_t>(nc) * stride);
+            std::vector<uint8_t> s1(static_cast<size_t>(nc) * stride);
+            std::vector<uint8_t> d_init0(static_cast<size_t>(nr) * stride);
+            std::vector<uint8_t> d_init1(static_cast<size_t>(nr) * stride);
+            fill_random(s0, rng);
+            fill_random(s1, rng);
+            fill_random(d_init0, rng);
+            fill_random(d_init1, rng);
+            std::vector<uint16_t> mat(static_cast<size_t>(nr) * nc);
+            for (size_t i = 0u; i < mat.size(); ++i) mat[i] = rng.next16();
+            std::vector<const uint8_t*> sp0(nc), sp1(nc);
+            for (uint32_t c = 0u; c < nc; ++c) {
+                sp0[c] = s0.data() + static_cast<size_t>(c) * stride;
+                sp1[c] = s1.data() + static_cast<size_t>(c) * stride;
+            }
+            const ConstPlaneRows spr = make_const_plane_rows2(sp0.data(), sp1.data());
+            for (bool acc : {false, true}) {
+                std::vector<uint8_t> r0 = d_init0, r1 = d_init1;
+                std::vector<uint8_t*> rp0(nr), rp1(nr);
+                for (uint32_t r = 0u; r < nr; ++r) {
+                    rp0[r] = r0.data() + static_cast<size_t>(r) * stride;
+                    rp1[r] = r1.data() + static_cast<size_t>(r) * stride;
+                }
+                scalar.matmul_gf16(make_plane_rows2(rp0.data(), rp1.data()), nr, spr, nc,
+                                   mat.data(), bb, bb + L, acc);
+                for (const KernelTable* kt : kernels) {
+                    std::vector<uint8_t> o0 = d_init0, o1 = d_init1;
+                    std::vector<uint8_t*> op0(nr), op1(nr);
+                    for (uint32_t r = 0u; r < nr; ++r) {
+                        op0[r] = o0.data() + static_cast<size_t>(r) * stride;
+                        op1[r] = o1.data() + static_cast<size_t>(r) * stride;
+                    }
+                    kt->matmul_gf16(make_plane_rows2(op0.data(), op1.data()), nr, spr, nc,
+                                    mat.data(), bb, bb + L, acc);
+                    CHECK(o0 == r0 && o1 == r1);
+                }
+            }
+        };
+        const uint32_t dsts[] = {4u, 5u, 8u, 12u, 17u};
+        const uint32_t srcs[] = {1u, 2u, 3u, 15u, 16u, 17u, 32u, 33u, 64u};
+        const size_t lens[] = {63u, 64u, 65u, 127u, 128u, 129u, 255u, 256u, 257u, 1280u};
+        for (size_t li = 0u; li < sizeof(lens) / sizeof(lens[0]); ++li) {
+            run_w3f_case(dsts[li % (sizeof(dsts) / sizeof(dsts[0]))],
+                         srcs[li % (sizeof(srcs) / sizeof(srcs[0]))],
+                         lens[li], (li & 1u) ? size_t{5u} : size_t{0u});
+        }
+        // Explicit W3-F 4-row tile_u<2, 4> exact unroll boundaries (127/128/129/256 x nr=4/5/12).
+        for (size_t L : {size_t{127u}, size_t{128u}, size_t{129u}, size_t{256u}}) {
+            for (uint32_t nr : {uint32_t{4u}, uint32_t{5u}, uint32_t{12u}}) {
+                run_w3f_case(nr, (L == 128u) ? 33u : 17u, L, (nr == 5u) ? size_t{3u} : size_t{0u});
+            }
+        }
+    }
+
+    // 2. Track W-5 +K: num_dst == 1, len in {31, 32, 33, 63, 64, 65}, odd num_src > 32 up to 513,
+    //    accumulate false/true, split & strided PlaneRows, unaligned ptrs, nonzero byte_begin, canaries!
+    {
+        const size_t lens[] = {31u, 32u, 33u, 63u, 64u, 65u};
+        const uint32_t nsrcs[] = {0u, 1u, 2u, 3u, 15u, 16u, 17u, 32u, 33u, 64u, 128u, 129u, 257u, 513u};
+        const size_t bbs[] = {0u, 7u, 33u};
+        for (size_t L : lens) {
+            for (uint32_t nc : nsrcs) {
+                const size_t bb = bbs[(L + nc) % (sizeof(bbs) / sizeof(bbs[0]))];
+                const size_t align_skew = (nc & 1u) ? size_t{3u} : size_t{1u};
+                const size_t pstride = bb + L + 19u;
+                const size_t alloc_nc = std::max<size_t>(size_t{1u}, nc);
+                std::vector<uint8_t> s_split0(alloc_nc * pstride + align_skew);
+                std::vector<uint8_t> s_split1(alloc_nc * pstride + align_skew);
+                std::vector<uint8_t> s_strided(alloc_nc * 2u * pstride + align_skew);
+                fill_random(s_split0, rng);
+                fill_random(s_split1, rng);
+                for (uint32_t c = 0u; c < nc; ++c) {
+                    std::memcpy(s_strided.data() + align_skew + static_cast<size_t>(c) * 2u * pstride,
+                                s_split0.data() + align_skew + static_cast<size_t>(c) * pstride, pstride);
+                    std::memcpy(s_strided.data() + align_skew + static_cast<size_t>(c) * 2u * pstride + pstride,
+                                s_split1.data() + align_skew + static_cast<size_t>(c) * pstride, pstride);
+                }
+                std::vector<uint16_t> mat(alloc_nc);
+                for (uint32_t c = 0u; c < nc; ++c) {
+                    mat[c] = (c % 11u == 0u) ? uint16_t{0u} : ((c % 11u == 1u) ? uint16_t{1u} : rng.next16());
+                }
+                std::vector<const uint8_t*> sp0(alloc_nc), sp1(alloc_nc), sp_st(alloc_nc);
+                for (uint32_t c = 0u; c < nc; ++c) {
+                    sp0[c] = s_split0.data() + align_skew + static_cast<size_t>(c) * pstride;
+                    sp1[c] = s_split1.data() + align_skew + static_cast<size_t>(c) * pstride;
+                    sp_st[c] = s_strided.data() + align_skew + static_cast<size_t>(c) * 2u * pstride;
+                }
+                const ConstPlaneRows spr_split = make_const_plane_rows2(sp0.data(), sp1.data());
+                const ConstPlaneRows spr_strided = make_const_plane_rows_strided(sp_st.data(), pstride);
+
+                std::vector<uint8_t> d_init0(pstride + align_skew, 0xA7u);
+                std::vector<uint8_t> d_init1(pstride + align_skew, 0xB8u);
+                // Distinct per-byte random values in active [bb, bb + L) so lane-broadcast bugs
+                // cannot hide under accumulate = true (fixed 0xA7/0xB8 canaries surround the range!).
+                for (size_t b = bb; b < bb + L; ++b) {
+                    d_init0[align_skew + b] = rng.next8();
+                    d_init1[align_skew + b] = rng.next8();
+                }
+                for (bool acc : {false, true}) {
+                    std::vector<uint8_t> r0 = d_init0, r1 = d_init1;
+                    uint8_t* rp0[1] = {r0.data() + align_skew};
+                    uint8_t* rp1[1] = {r1.data() + align_skew};
+                    scalar.matmul_gf16(make_plane_rows2(rp0, rp1), 1u, spr_split, nc,
+                                       mat.data(), bb, bb + L, acc);
+                    for (const KernelTable* kt : kernels) {
+                        // Split PlaneRows
+                        std::vector<uint8_t> o0 = d_init0, o1 = d_init1;
+                        uint8_t* op0[1] = {o0.data() + align_skew};
+                        uint8_t* op1[1] = {o1.data() + align_skew};
+                        kt->matmul_gf16(make_plane_rows2(op0, op1), 1u, spr_split, nc,
+                                        mat.data(), bb, bb + L, acc);
+                        CHECK(o0 == r0 && o1 == r1);
+                        // Strided PlaneRows
+                        std::vector<uint8_t> ost(2u * pstride + align_skew, 0x5Cu);
+                        std::memcpy(ost.data() + align_skew, d_init0.data() + align_skew, pstride);
+                        std::memcpy(ost.data() + align_skew + pstride, d_init1.data() + align_skew, pstride);
+                        uint8_t* ostp[1] = {ost.data() + align_skew};
+                        kt->matmul_gf16(make_plane_rows_strided(ostp, pstride), 1u, spr_strided, nc,
+                                        mat.data(), bb, bb + L, acc);
+                        CHECK(std::memcmp(ost.data() + align_skew, r0.data() + align_skew, pstride) == 0);
+                        CHECK(std::memcmp(ost.data() + align_skew + pstride, r1.data() + align_skew, pstride) == 0);
+                        for (size_t b = 0u; b < align_skew; ++b) CHECK(ost[b] == 0x5Cu);
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] test_w3f_and_w5k_matmul_gf16 (W3-F 127/128/129 unroll + W-5 +K num_dst=1 len=32/64 split/strided)\n");
+}
+
 
 // ============================================================================
 // Test 11: Single-Core Throughput Microbenchmark (GB/s)
@@ -2765,8 +4521,84 @@ void run_microbench(const std::vector<const KernelTable*>& kernels) {
             gbps_mm16 = (static_cast<double>(dst.size()) * iters) / (sec * 1e9);
         }
 
+        // 5. Element-wise 1D kernels: 65,536-element batch inversion + 1D GF(2^16) LCH-FFT (2^16)
+        double ginv16 = 0.0;
+        double ginv32 = 0.0;
+        double us_fft1d = 0.0;
+        {
+            const size_t n = 65536u;
+            std::vector<uint16_t> a16(n);
+            std::vector<uint32_t> a32(n);
+            for (size_t i = 0u; i < n; ++i) {
+                a16[i] = rng.next16();
+                a32[i] = rng.next32();
+            }
+            std::vector<uint16_t> o16(n);
+            std::vector<uint32_t> o32(n);
+            const int iters = (kt->isa == IsaLevel::Scalar) ? 4 : 64;
+            kt->batch_inv_gf16(a16.data(), o16.data(), n);
+            auto t0 = Clock::now();
+            for (int it = 0; it < iters; ++it) kt->batch_inv_gf16(a16.data(), o16.data(), n);
+            ginv16 = (static_cast<double>(n) * iters) /
+                     (std::chrono::duration<double>(Clock::now() - t0).count() * 1e9);
+            kt->batch_inv_gf32(a32.data(), o32.data(), n);
+            t0 = Clock::now();
+            for (int it = 0; it < iters; ++it) kt->batch_inv_gf32(a32.data(), o32.data(), n);
+            ginv32 = (static_cast<double>(n) * iters) /
+                     (std::chrono::duration<double>(Clock::now() - t0).count() * 1e9);
+            kt->lch_fft_1d_gf16(a16.data(), 16u, 0x1234u);
+            t0 = Clock::now();
+            for (int it = 0; it < iters; ++it) kt->lch_fft_1d_gf16(a16.data(), 16u, 0x1234u);
+            us_fft1d = std::chrono::duration<double, std::micro>(Clock::now() - t0).count() / iters;
+        }
+
         std::printf("  %-12s | GF8 FFT(256): %6.2f GB/s | PhiLCH16(4K): %5.2f GB/s | PhiLCH32(4K): %5.2f GB/s | MatMul16(32x32): %5.2f GB/s\n",
                     kt->name, gbps_gf8, gbps_gf16, gbps_gf32, gbps_mm16);
+        std::printf("  %-12s | inv16(64K): %6.2f Ginv/s | inv32(64K): %6.2f Ginv/s | FFT1D16(2^16): %8.2f us\n",
+                    kt->name, ginv16, ginv32, us_fft1d);
+    }
+}
+
+void test_baseline_ctz_and_tower_helpers() {
+    std::printf("[PASS2] Testing baseline_ctz{32,64,_size} & constexpr/runtime tower helpers...\n");
+    static_assert(baseline_ctz32(0u) == 32u);
+    static_assert(baseline_ctz32(1u) == 0u);
+    static_assert(baseline_ctz32(2u) == 1u);
+    static_assert(baseline_ctz32(0x80000000u) == 31u);
+    static_assert(baseline_ctz32(0xFFFF0000u) == 16u);
+    static_assert(baseline_ctz64(0ull) == 64u);
+    static_assert(baseline_ctz64(1ull) == 0u);
+    static_assert(baseline_ctz64(uint64_t{1u} << 31u) == 31u);
+    static_assert(baseline_ctz64(uint64_t{1u} << 32u) == 32u);
+    static_assert(baseline_ctz64(uint64_t{1u} << 63u) == 63u);
+    static_assert(baseline_ctz_size(0u) == sizeof(size_t) * 8u);
+    static_assert(inv_pow2_mod255(1u) == 1u && inv_pow2_mod255(2u) == 128u &&
+                  inv_pow2_mod255(256u) == 1u);
+    static_assert(inv_pow2_mod65535(1u) == 1u && inv_pow2_mod65535(2u) == 32768u &&
+                  inv_pow2_mod65535(65536u) == 1u);
+    static_assert(eval_s_omega(0u, 0x12345678u) == omega32(0x12345678u));
+
+    volatile uint32_t z32 = 0u;
+    CHECK(baseline_ctz32(z32) == 32u);
+    for (uint32_t b = 0u; b < 32u; ++b) {
+        volatile uint32_t v1 = uint32_t{1u} << b;
+        volatile uint32_t v2 = (uint32_t{0xA5A5A5A5u} << b) | (uint32_t{1u} << b);
+        CHECK(baseline_ctz32(v1) == b);
+        CHECK(baseline_ctz32(v2) == b);
+    }
+    volatile uint64_t z64 = 0ull;
+    CHECK(baseline_ctz64(z64) == 64u);
+    for (uint32_t b = 0u; b < 64u; ++b) {
+        volatile uint64_t v1 = uint64_t{1u} << b;
+        volatile uint64_t v2 = (uint64_t{0xA5A5A5A5A5A5A5A5ull} << b) | (uint64_t{1u} << b);
+        CHECK(baseline_ctz64(v1) == b);
+        CHECK(baseline_ctz64(v2) == b);
+    }
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        volatile size_t n = size_t{1u} << k;
+        CHECK(baseline_ctz_size(n) == k);
+        CHECK(mul_mod255(canon_mod255(static_cast<uint32_t>(n)), inv_pow2_mod255(n)) == 1u);
+        CHECK(mul_mod65535(canon_mod65535(static_cast<uint32_t>(n)), inv_pow2_mod65535(n)) == 1u);
     }
 }
 
@@ -2775,6 +4607,7 @@ void run_microbench(const std::vector<const KernelTable*>& kernels) {
 int main() {
     const auto kernels = collect_available_kernels();
     CHECK(!kernels.empty());
+    test_baseline_ctz_and_tower_helpers();
     test_dispatch(kernels);
     test_affine_and_gf8_primitives(kernels);
     test_vector_and_r2_primitives(kernels);
@@ -2785,6 +4618,11 @@ int main() {
     test_ifft_online(kernels);
     test_deriv_novel(kernels);
     test_guard_bands_and_edge_cases(kernels);
+    test_elementwise_1d_kernels(kernels);
+    verify_phase4b_dispatch_slots(kernels, /*require_native_simd=*/true);
+    test_w1_eval_point_and_small_subcoset(kernels);
+    test_w2_sparse_and_decoupling_kernels(kernels);
+    test_w3f_and_w5k_matmul_gf16(kernels);
     run_microbench(kernels);
     std::printf("\nALL KERNEL TESTS PASSED!\n");
     return 0;

@@ -21,29 +21,84 @@ struct CliOptions {
     bool append = false;
     bool verify_only = false;
     std::string prog_out_path;
+    bool has_prog_out = false;
     bool prog_append = false;
     bool prog_only = false;
+    bool copy_recovered = true;       // true -> copy_staged (matches serval); false -> ptr_only
+    std::string placement = "auto";   // auto | compact | ccd_spread | both
 };
+
+inline const char* copy_mode_str(bool copy_recovered) {
+    return copy_recovered ? "copy_staged" : "ptr_only";
+}
+
+inline bool should_run_compact(const std::string& placement) {
+    return placement == "auto" || placement == "compact" || placement == "both";
+}
+
+inline bool should_run_ccd_spread(const std::string& placement,
+                                  int threads,
+                                  const std::vector<int>& phys_cpus) {
+    if (threads <= 1) return false;
+    if (placement == "ccd_spread") {
+        // Explicit --placement ccd_spread always runs MT rows (never silently drops all MT rows)
+        return true;
+    }
+    if (placement != "auto" && placement != "both") {
+        return false;
+    }
+    if (static_cast<size_t>(threads) >= phys_cpus.size()) return false;
+    return discover_l3_ccd_groups(phys_cpus).size() > 1u;
+}
 
 inline CliOptions parse_cli(int argc, char** argv) {
     CliOptions opts;
+    auto require_val = [&](int& idx, const std::string& flag) -> std::string {
+        if (idx + 1 >= argc) {
+            std::fprintf(stderr, "[FATAL] Missing value for argument: %s\n", flag.c_str());
+            std::exit(1);
+        }
+        return argv[++idx];
+    };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--out" && i + 1 < argc) {
-            opts.out_path = argv[++i];
+        if (arg == "--out") {
+            opts.out_path = require_val(i, arg);
         } else if (arg == "--append") {
             opts.append = true;
         } else if (arg == "--verify-only") {
             opts.verify_only = true;
-        } else if (arg == "--progressive-out" && i + 1 < argc) {
-            opts.prog_out_path = argv[++i];
+        } else if (arg == "--progressive-out") {
+            opts.prog_out_path = require_val(i, arg);
+            opts.has_prog_out = true;
         } else if (arg == "--progressive-append") {
             opts.prog_append = true;
         } else if (arg == "--progressive-only") {
             opts.prog_only = true;
+        } else if (arg == "--no-copy") {
+            opts.copy_recovered = false;
+        } else if (arg == "--copy-mode" || arg == "--m2-copy-mode") {
+            std::string m = require_val(i, arg);
+            if (m == "copy_staged") opts.copy_recovered = true;
+            else if (m == "ptr_only") opts.copy_recovered = false;
+            else {
+                std::fprintf(stderr, "[FATAL] Invalid %s: %s (expected copy_staged|ptr_only)\n",
+                             arg.c_str(), m.c_str());
+                std::exit(1);
+            }
+        } else if (arg == "--placement") {
+            std::string p = require_val(i, arg);
+            if (p != "auto" && p != "compact" && p != "ccd_spread" && p != "both") {
+                std::fprintf(stderr, "[FATAL] Invalid --placement: %s (expected auto|compact|ccd_spread|both)\n", p.c_str());
+                std::exit(1);
+            }
+            opts.placement = p;
         } else if (arg == "--help" || arg == "-h") {
             std::fprintf(stderr,
-                "Usage: %s [--out <csv>] [--append] [--verify-only] [--progressive-out <csv>] [--progressive-append] [--progressive-only]\n",
+                "Usage: %s [--out <csv>] [--append] [--verify-only] "
+                "[--progressive-out <csv>] [--progressive-append] [--progressive-only] "
+                "[--no-copy | --m2-copy-mode <copy_staged|ptr_only> | --copy-mode <copy_staged|ptr_only>] "
+                "[--placement <auto|compact|ccd_spread|both>]\n",
                 argv[0]);
             std::exit(0);
         } else {
@@ -90,6 +145,7 @@ struct ProgressiveMode2Row {
     std::string isa;
     uint32_t W = 0;
     uint32_t S = 0;
+    double repair_rate_pct = 25.0;
     std::string status = "ok";
     double add_src_p50_us = 0.0;
     double add_src_p99_us = 0.0;
@@ -103,13 +159,24 @@ struct ProgressiveMode2Row {
     double staggered_first_recov_us = 0.0;
     size_t samples = 0;
     int verified = 0;
+    // Matched E=1 and 3-burst causal recovery metrics (B5 / Gap 3)
+    double e1_first_recov_p50_us = 0.0;
+    double e1_first_recov_p99_us = 0.0;
+    uint32_t burst3_e = 0;
+    double burst3_first_recov_p50_us = 0.0;
+    double burst3_first_recov_p99_us = 0.0;
+    double burst3_dec_gbps = 0.0;
+    std::string output_copy_mode = "copy_staged";
     std::string notes;
 
     static const char* header() {
-        return "codec,variant,isa,W,S,status,"
+        return "codec,variant,isa,W,S,repair_rate_pct,status,"
                "add_src_p50_us,add_src_p99_us,add_src_p999_us,add_src_gbps,"
                "emit_rep_p50_us,emit_rep_p99_us,emit_rep_p999_us,emit_rep_mpps,emit_rep_gbps,"
-               "staggered_first_recov_us,samples,verified,notes";
+               "staggered_first_recov_us,samples,verified,"
+               "e1_first_recov_p50_us,e1_first_recov_p99_us,"
+               "burst3_e,burst3_first_recov_p50_us,burst3_first_recov_p99_us,burst3_dec_gbps,"
+               "output_copy_mode,notes";
     }
 
     std::string to_csv() const {
@@ -119,6 +186,7 @@ struct ProgressiveMode2Row {
             << csv_escape(isa) << ','
             << W << ','
             << S << ','
+            << fmt_dbl(repair_rate_pct, 1) << ','
             << csv_escape(status) << ','
             << fmt_dbl(add_src_p50_us, 4) << ','
             << fmt_dbl(add_src_p99_us, 4) << ','
@@ -132,6 +200,13 @@ struct ProgressiveMode2Row {
             << fmt_dbl(staggered_first_recov_us, 3) << ','
             << samples << ','
             << verified << ','
+            << fmt_dbl(e1_first_recov_p50_us, 3) << ','
+            << fmt_dbl(e1_first_recov_p99_us, 3) << ','
+            << burst3_e << ','
+            << fmt_dbl(burst3_first_recov_p50_us, 3) << ','
+            << fmt_dbl(burst3_first_recov_p99_us, 3) << ','
+            << fmt_dbl(burst3_dec_gbps, 4) << ','
+            << csv_escape(output_copy_mode) << ','
             << csv_escape(notes);
         return oss.str();
     }
@@ -270,12 +345,74 @@ struct SourcePayloadStore {
         }
     }
 
+    // Exact matched payload initialization (no double-mixing of seed_salt; matches bench_rateless.cpp)
+    void init_exact(uint32_t count, uint32_t S, uint64_t exact_base_seed) {
+        num_pkts = count;
+        pkt_bytes = S;
+        stride = ((static_cast<size_t>(S) + 63u) / 64u) * 64u;
+        buf.allocate(static_cast<size_t>(count) * stride, 64);
+        for (uint32_t i = 0; i < count; ++i) {
+            fill_deterministic_bytes(buf.data() + static_cast<size_t>(i) * stride, S, exact_base_seed, i);
+        }
+    }
+
     uint8_t* ptr(uint32_t seq) {
         return buf.data() + static_cast<size_t>(seq) * stride;
     }
 
     const uint8_t* ptr(uint32_t seq) const {
         return buf.data() + static_cast<size_t>(seq) * stride;
+    }
+};
+
+// Shared pre-allocated recovered-packet staging buffer & post-timer memcmp gate (B6).
+// Matches Serval's Mode 2 timed decoder callback: pre-poisons with 0xA5 before the timer,
+// memcpy's each recovered dropped packet inside the callback (when copy_recovered==true),
+// and runs bit-exact memcmp strictly AFTER stopping the timer.
+struct RecoveryStage {
+    static constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+    std::vector<uint32_t> drop_slot;
+    std::vector<uint32_t> dropped_seqs;
+    AlignedBuffer stage_buf;
+    uint32_t pkt_bytes = 0;
+
+    void init(const Mode2Trace& tr, uint32_t S) {
+        pkt_bytes = S;
+        drop_slot.assign(tr.num_source_pkts, kNoSlot);
+        dropped_seqs.clear();
+        dropped_seqs.reserve(tr.dropped_source_pkts);
+        for (uint32_t s = 0u; s < tr.num_source_pkts; ++s) {
+            if (tr.source_dropped[s] != 0u) {
+                drop_slot[s] = static_cast<uint32_t>(dropped_seqs.size());
+                dropped_seqs.push_back(s);
+            }
+        }
+        const size_t bytes = std::max<size_t>(1u, dropped_seqs.size()) * static_cast<size_t>(S);
+        stage_buf.allocate(bytes, 64);
+    }
+
+    void poison() {
+        if (!dropped_seqs.empty()) {
+            std::memset(stage_buf.data(), 0xA5, dropped_seqs.size() * static_cast<size_t>(pkt_bytes));
+        }
+    }
+
+    inline uint32_t slot_for(uint32_t seq) const {
+        return (seq < drop_slot.size()) ? drop_slot[seq] : kNoSlot;
+    }
+
+    inline uint8_t* slot_ptr(uint32_t slot) {
+        return stage_buf.data() + static_cast<size_t>(slot) * static_cast<size_t>(pkt_bytes);
+    }
+
+    void verify_all(const SourcePayloadStore& payloads, const char* context_label) const {
+        for (size_t i = 0u; i < dropped_seqs.size(); ++i) {
+            verify_memcmp_or_abort(
+                payloads.ptr(dropped_seqs[i]),
+                stage_buf.data() + i * static_cast<size_t>(pkt_bytes),
+                pkt_bytes,
+                context_label);
+        }
     }
 };
 
@@ -290,7 +427,8 @@ inline Mode2Row make_status_row(
     const std::string& loss_pattern,
     uint32_t loss_param,
     const std::string& status,
-    const std::string& notes)
+    const std::string& notes,
+    bool copy_recovered = true)
 {
     Mode2Row row;
     row.codec = codec;
@@ -304,6 +442,7 @@ inline Mode2Row make_status_row(
     row.loss_param = loss_param;
     row.status = status;
     row.verified = 0;
+    row.output_copy_mode = copy_mode_str(copy_recovered);
     row.notes = notes;
     return row;
 }
@@ -343,8 +482,10 @@ inline uint32_t steady_burst_source_count(uint32_t W, double repair_rate, uint32
 }
 
 // Multi-stream thread counts (threads=1 is already captured in the 1-core matrix)
-inline std::vector<int> multi_stream_thread_counts() {
-    const int max_cores = physical_core_count();
+inline std::vector<int> multi_stream_thread_counts(int max_cores = 0) {
+    if (max_cores <= 0) {
+        max_cores = static_cast<int>(initial_cpu_topology().phys_cpus.size());
+    }
     std::vector<int> counts;
     for (int t : {8, 32, 64}) {
         if (t <= max_cores) {

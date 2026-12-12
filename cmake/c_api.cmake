@@ -95,7 +95,7 @@ function(_serval_c_toml_escape value out_var)
 endfunction()
 
 # ============================================================================
-# Exact v1 Exported C ABI Symbol Manifest (136 symbols: 108 base + 28 Wave-2 additive)
+# Exact v1 Exported C ABI Symbol Manifest (200 symbols: 168 immutable baseline + 32 Wave-D additive)
 # ============================================================================
 set(_serval_c_exported_symbols
     serval_abi_version
@@ -111,6 +111,9 @@ set(_serval_c_exported_symbols
     serval_set_forced_isa
     serval_clear_forced_isa
     serval_has_forced_isa
+    serval_thread_pool_create
+    serval_thread_pool_destroy
+    serval_thread_pool_num_threads
     serval_fountain_regime_name
     serval_fountain_config_default
     serval_fountain_domain_size
@@ -141,6 +144,7 @@ set(_serval_c_exported_symbols
     serval_fountain_encoder_emit_scratch_bytes_with_policy
     serval_fountain_encoder_create
     serval_fountain_encoder_create_with_policy
+    serval_fountain_encoder_create_with_pool
     serval_fountain_encoder_destroy
     serval_fountain_encoder_reset
     serval_fountain_encoder_reset_with_policy
@@ -153,6 +157,14 @@ set(_serval_c_exported_symbols
     serval_fountain_encoder_emit_repair_batch_contiguous
     serval_fountain_encoder_emit_repair_set
     serval_fountain_encoder_emit_repair_set_contiguous
+    serval_fountain_encoder_const_emit_scratch_bytes
+    serval_fountain_encoder_const_emit_batch_scratch_bytes
+    serval_fountain_encoder_const_emit_set_scratch_bytes
+    serval_fountain_encoder_emit_repair_const
+    serval_fountain_encoder_emit_repair_batch_const
+    serval_fountain_encoder_emit_repair_batch_contiguous_const
+    serval_fountain_encoder_emit_repair_set_const
+    serval_fountain_encoder_emit_repair_set_contiguous_const
     serval_fountain_encoder_finalized
     serval_fountain_encoder_source_count
     serval_fountain_encoder_domain_size
@@ -164,6 +176,7 @@ set(_serval_c_exported_symbols
     serval_fountain_encoder_num_threads
     serval_fountain_encoder_cache_policy
     serval_fountain_decoder_create
+    serval_fountain_decoder_create_with_pool
     serval_fountain_decoder_destroy
     serval_fountain_decoder_reset
     serval_fountain_decoder_add_packet
@@ -183,6 +196,9 @@ set(_serval_c_exported_symbols
     serval_fountain_decoder_last_regime
     serval_fountain_decoder_last_stats
     serval_fountain_decoder_num_threads
+    serval_fountain_decode_block_scratch_bytes
+    serval_fountain_decode_block
+    serval_fountain_decode_block_contiguous
     serval_stream_config_default
     serval_stream_repair_wire_bytes
     serval_stream_repair_header_serialize
@@ -199,7 +215,20 @@ set(_serval_c_exported_symbols
     serval_stream_compact_frame_serialize_source
     serval_stream_compact_frame_serialize_repair
     serval_stream_compact_frame_deserialize
+    serval_stream_short_frame_size_from_prefix
+    serval_stream_short_frame_source_size
+    serval_stream_short_frame_repair_size
+    serval_stream_short_frame_serialize_source
+    serval_stream_short_frame_serialize_repair
+    serval_stream_short_frame_deserialize
+    serval_stream_relative_frame_size_from_prefix
+    serval_stream_relative_frame_source_size
+    serval_stream_relative_frame_repair_size
+    serval_stream_relative_frame_serialize_source
+    serval_stream_relative_frame_serialize_repair
+    serval_stream_relative_frame_deserialize
     serval_stream_encoder_create
+    serval_stream_encoder_create_with_pool
     serval_stream_encoder_destroy
     serval_stream_encoder_reset
     serval_stream_encoder_add_source_packet
@@ -216,9 +245,12 @@ set(_serval_c_exported_symbols
     serval_stream_encoder_next_repair_seq
     serval_stream_encoder_num_threads
     serval_stream_decoder_create
+    serval_stream_decoder_create_with_pool
     serval_stream_decoder_destroy
     serval_stream_decoder_reset
     serval_stream_decoder_set_recover_callback
+    serval_stream_decoder_set_verify_wire_consistency
+    serval_stream_decoder_get_verify_wire_consistency
     serval_stream_decoder_add_source_packet
     serval_stream_decoder_add_repair_packet
     serval_stream_decoder_add_repair_batch
@@ -235,10 +267,50 @@ set(_serval_c_exported_symbols
     serval_stream_decoder_stats
     serval_stream_decoder_num_threads
 )
+list(LENGTH _serval_c_exported_symbols _serval_c_baseline_cnt)
+if(NOT _serval_c_baseline_cnt EQUAL 168)
+    message(FATAL_ERROR
+        "Immutable v1 baseline C ABI subset must remain exact 168 symbols (found ${_serval_c_baseline_cnt})")
+endif()
+# Wave-D additive v1 exports (32 symbols: 4 F3-Alt + 11 F2-A + 2 7.4a + 15 7.5a).
+list(APPEND _serval_c_exported_symbols
+    serval_random_repair_index_mode_name
+    serval_fountain_encoder_workspace_bytes_ex
+    serval_fountain_encoder_create_ex
+    serval_fountain_encoder_reset_ex
+    serval_fountain_encoder_incremental_epoch_rebase
+    serval_fountain_random_repair_index_workspace_bytes
+    serval_fountain_random_repair_index_init_scratch_bytes
+    serval_fountain_random_repair_index_emit_scratch_bytes
+    serval_fountain_random_repair_index_create
+    serval_fountain_random_repair_index_destroy
+    serval_fountain_random_repair_index_emit_repair
+    serval_fountain_random_repair_index_source_count
+    serval_fountain_random_repair_index_domain_size
+    serval_fountain_random_repair_index_packet_bytes
+    serval_fountain_random_repair_index_mode
+    serval_fountain_decoder_verify_extra_scratch_bytes
+    serval_fountain_decoder_verify_extra_packet
+    serval_fountain_decode_plan_workspace_bytes
+    serval_fountain_decode_plan_init_scratch_bytes
+    serval_fountain_decode_plan_stripe_scratch_bytes
+    serval_fountain_decode_plan_plan_stripe_scratch_bytes
+    serval_fountain_decode_plan_create
+    serval_fountain_decode_plan_destroy
+    serval_fountain_decode_plan_decode_stripe
+    serval_fountain_decode_plan_decode_stripe_contiguous
+    serval_fountain_decode_plan_source_count
+    serval_fountain_decode_plan_domain_size
+    serval_fountain_decode_plan_input_packet_count
+    serval_fountain_decode_plan_lost_source_count
+    serval_fountain_decode_plan_dense_block_count
+    serval_fountain_decode_plan_sparse_repair_count
+    serval_fountain_decode_plan_active_tier
+)
 
 # Configure-time parity check: strip comments & preprocessor lines, validate EVERY
 # SERVAL_C_API declaration matches `SERVAL_CALL serval_*(...)`, enforce v1 + Wave-2
-# count (136), and verify 1:1 equality with _serval_c_exported_symbols.
+# + Wave-B3D + Wave-C2.5 + Wave-C4 + Wave-D count (200), and verify 1:1 equality with _serval_c_exported_symbols.
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/serval/serval_c.h")
     message(FATAL_ERROR "Missing public C ABI header: ${CMAKE_CURRENT_SOURCE_DIR}/include/serval/serval_c.h")
 endif()
@@ -278,7 +350,7 @@ if(NOT _serval_c_hdr_api_len EQUAL _serval_c_hdr_call_len)
         "serval_c.h has ${_serval_c_hdr_call_len} SERVAL_CALL serval_* declarations but ${_serval_c_hdr_api_len} SERVAL_C_API declarations")
 endif()
 
-set(_serval_c_frozen_v1_symbol_count 136)
+set(_serval_c_frozen_v1_symbol_count 200)
 set(_serval_c_header_sorted ${_serval_c_header_symbols})
 set(_serval_c_manifest_sorted ${_serval_c_exported_symbols})
 list(SORT _serval_c_header_sorted)
@@ -314,13 +386,19 @@ set(_serval_c_cmake_runtime_dirs "")
 set(_serval_c_pc_sys_priv_list "")
 set(_serval_c_sidecar_rt_lines "")
 
+function(_serval_c_pc_escape val out_var)
+    string(REPLACE " " "\\ " _esc "${val}")
+    string(REPLACE "#" "\\#" _esc "${_esc}")
+    set(${out_var} "${_esc}" PARENT_SCOPE)
+endfunction()
+
 if(SERVAL_C_CXX_RUNTIME_LIBS)
     # Preserve exact user-specified order and any repetitions (e.g. cyclic static archives A;B;A).
     foreach(_ov_item IN LISTS SERVAL_C_CXX_RUNTIME_LIBS)
         if(_ov_item MATCHES "^-L(.+)$")
             set(_ov_dir "${CMAKE_MATCH_1}")
             list(APPEND _serval_c_cmake_runtime_dirs "${_ov_dir}")
-            string(REPLACE " " "\\ " _ov_dir_pc "${_ov_dir}")
+            _serval_c_pc_escape("${_ov_dir}" _ov_dir_pc)
             list(APPEND _serval_c_pc_sys_priv_list "-L${_ov_dir_pc}")
             list(APPEND _serval_c_sidecar_rt_lines "-L${_ov_dir}")
         elseif(_ov_item MATCHES "^-l(.+)$")
@@ -330,12 +408,12 @@ if(SERVAL_C_CXX_RUNTIME_LIBS)
             list(APPEND _serval_c_sidecar_rt_lines "${_ov_lib}")
         elseif(_ov_item MATCHES "^-")
             list(APPEND _serval_c_cmake_runtime_libs "${_ov_item}")
-            string(REPLACE " " "\\ " _ov_flag_pc "${_ov_item}")
+            _serval_c_pc_escape("${_ov_item}" _ov_flag_pc)
             list(APPEND _serval_c_pc_sys_priv_list "${_ov_flag_pc}")
             list(APPEND _serval_c_sidecar_rt_lines "${_ov_item}")
         elseif(IS_ABSOLUTE "${_ov_item}")
             list(APPEND _serval_c_cmake_runtime_libs "${_ov_item}")
-            string(REPLACE " " "\\ " _ov_abs_pc "${_ov_item}")
+            _serval_c_pc_escape("${_ov_item}" _ov_abs_pc)
             list(APPEND _serval_c_pc_sys_priv_list "${_ov_abs_pc}")
             list(APPEND _serval_c_sidecar_rt_lines "${_ov_item}")
         else()
@@ -496,7 +574,7 @@ elseif(NOT MSVC)
                _imp_lib MATCHES "(^|[/\\\\])(lib)?(stdc\\+\\+|c\\+\\+|c\\+\\+abi|supc\\+\\+|m|atomic)(\\.so(\\.[0-9]+)*|\\.a|\\.dylib|\\.tbd|\\.dll\\.a|\\.lib)?$")
             if(NOT "${_imp_lib}" IN_LIST _serval_c_auto_libs_cmake)
                 list(APPEND _serval_c_auto_libs_cmake "${_imp_lib}")
-                string(REPLACE " " "\\ " _imp_lib_pc "${_imp_lib}")
+                _serval_c_pc_escape("${_imp_lib}" _imp_lib_pc)
                 list(APPEND _serval_c_auto_libs_pc "${_imp_lib_pc}")
                 list(APPEND _serval_c_auto_libs_sidecar "${_imp_lib}")
             endif()
@@ -513,7 +591,7 @@ elseif(NOT MSVC)
             if("${_search_dir}" IN_LIST _serval_c_needed_cxx_dirs AND
                NOT "${_search_dir}" IN_LIST _serval_c_cmake_runtime_dirs)
                 list(APPEND _serval_c_cmake_runtime_dirs "${_search_dir}")
-                string(REPLACE " " "\\ " _cand_dir_pc "${_search_dir}")
+                _serval_c_pc_escape("${_search_dir}" _cand_dir_pc)
                 list(APPEND _serval_c_pc_sys_priv_list "-L${_cand_dir_pc}")
                 list(APPEND _serval_c_sidecar_rt_lines "-L${_search_dir}")
             endif()
@@ -768,55 +846,98 @@ add_dependencies(serval_c serval_c_static_deps)
 # share the same wrapper basename (in the same archive dir or install libdir) while
 # linking different core archive basenames, fail loudly rather than clobbering.
 if(_serval_c_is_multi_config)
+    # Resolve per-config generator expressions ($<CONFIG>, $<UPPER/LOWER_CASE:$<CONFIG>>,
+    # $<CONFIG:name>, and arbitrarily nested innermost $<IF:0/1,t,f>) cleanly (P1-B5 / R2-P1-2).
+    function(_serval_c_eval_config_genex expr cfg out_var)
+        string(TOUPPER "${cfg}" _ucfg)
+        string(TOLOWER "${cfg}" _lcfg)
+        set(_val "${expr}")
+        string(REPLACE "$<UPPER_CASE:$<CONFIG>>" "${_ucfg}" _val "${_val}")
+        string(REPLACE "$<LOWER_CASE:$<CONFIG>>" "${_lcfg}" _val "${_val}")
+        string(REPLACE "$<CONFIG>" "${cfg}" _val "${_val}")
+        set(_guard 0)
+        while(_val MATCHES "\\$<CONFIG:([^<>]+)>" AND _guard LESS 32)
+            math(EXPR _guard "${_guard} + 1")
+            set(_full_match "${CMAKE_MATCH_0}")
+            string(REPLACE "," ";" _cfg_list "${CMAKE_MATCH_1}")
+            set(_matched "0")
+            foreach(_cand IN LISTS _cfg_list)
+                string(TOUPPER "${_cand}" _cand_uc)
+                if(_cand_uc STREQUAL _ucfg)
+                    set(_matched "1")
+                    break()
+                endif()
+            endforeach()
+            string(REPLACE "${_full_match}" "${_matched}" _val "${_val}")
+        endwhile()
+        set(_guard 0)
+        while(_val MATCHES "\\$<IF:([01]),([^,<>]*),([^,<>]*)>" AND _guard LESS 32)
+            math(EXPR _guard "${_guard} + 1")
+            set(_full_match "${CMAKE_MATCH_0}")
+            if(CMAKE_MATCH_1 STREQUAL "1")
+                set(_branch "${CMAKE_MATCH_2}")
+            else()
+                set(_branch "${CMAKE_MATCH_3}")
+            endif()
+            string(REPLACE "${_full_match}" "${_branch}" _val "${_val}")
+        endwhile()
+        set(${out_var} "${_val}" PARENT_SCOPE)
+    endfunction()
+
     function(_serval_c_resolve_archive_basename tgt cfg out_var)
         string(TOUPPER "${cfg}" _ucfg)
-        get_target_property(_aon_cfg ${tgt} ARCHIVE_OUTPUT_NAME_${_ucfg})
-        if(_aon_cfg)
-            set(${out_var} "${_aon_cfg}" PARENT_SCOPE)
-            return()
-        endif()
-        get_target_property(_on_cfg ${tgt} OUTPUT_NAME_${_ucfg})
-        if(_on_cfg)
-            set(${out_var} "${_on_cfg}" PARENT_SCOPE)
-            return()
-        endif()
-        get_target_property(_base ${tgt} ARCHIVE_OUTPUT_NAME)
-        if(NOT _base)
-            get_target_property(_base ${tgt} OUTPUT_NAME)
-        endif()
-        if(NOT _base)
-            set(_base "${tgt}")
-        endif()
-        get_target_property(_pfx ${tgt} ${_ucfg}_POSTFIX)
-        if(NOT _pfx AND DEFINED CMAKE_${_ucfg}_POSTFIX)
-            set(_pfx "${CMAKE_${_ucfg}_POSTFIX}")
-        endif()
-        if(NOT _pfx)
-            set(_pfx "")
+        set(_base "${tgt}")
+        foreach(_prop ARCHIVE_OUTPUT_NAME_${_ucfg} ARCHIVE_OUTPUT_NAME OUTPUT_NAME_${_ucfg} OUTPUT_NAME)
+            get_property(_prop_set TARGET ${tgt} PROPERTY ${_prop} SET)
+            if(_prop_set)
+                get_target_property(_val ${tgt} ${_prop})
+                if(NOT _val STREQUAL "")
+                    set(_base "${_val}")
+                    break()
+                endif()
+            endif()
+        endforeach()
+        _serval_c_eval_config_genex("${_base}" "${cfg}" _base)
+        set(_pfx "")
+        get_property(_pfx_set TARGET ${tgt} PROPERTY ${_ucfg}_POSTFIX SET)
+        if(_pfx_set)
+            get_target_property(_pfx ${tgt} ${_ucfg}_POSTFIX)
         endif()
         set(${out_var} "${_base}${_pfx}" PARENT_SCOPE)
     endfunction()
 
-    function(_serval_c_resolve_archive_dir tgt cfg out_var)
+    function(_serval_c_resolve_archive_dir tgt cfg default_bin_dir out_var)
         string(TOUPPER "${cfg}" _ucfg)
+        get_target_property(_tgt_bin_dir ${tgt} BINARY_DIR)
+        if(NOT _tgt_bin_dir)
+            set(_tgt_bin_dir "${default_bin_dir}")
+        endif()
         get_target_property(_dir_cfg ${tgt} ARCHIVE_OUTPUT_DIRECTORY_${_ucfg})
         if(_dir_cfg)
-            set(${out_var} "${_dir_cfg}" PARENT_SCOPE)
-            return()
-        endif()
-        get_target_property(_dir ${tgt} ARCHIVE_OUTPUT_DIRECTORY)
-        if(_dir)
-            if(_dir MATCHES "\\$<")
-                set(${out_var} "${_dir}" PARENT_SCOPE)
+            set(_dir_eval "${_dir_cfg}")
+        else()
+            get_target_property(_dir ${tgt} ARCHIVE_OUTPUT_DIRECTORY)
+            if(_dir)
+                if(_dir MATCHES "\\$<")
+                    set(_dir_eval "${_dir}")
+                else()
+                    set(_dir_eval "${_dir}/${cfg}")
+                endif()
             else()
-                set(${out_var} "${_dir}/${cfg}" PARENT_SCOPE)
+                set(_dir_eval "${_tgt_bin_dir}/${cfg}")
             endif()
-            return()
         endif()
-        set(${out_var} "${CMAKE_CURRENT_BINARY_DIR}/${cfg}" PARENT_SCOPE)
+        _serval_c_eval_config_genex("${_dir_eval}" "${cfg}" _dir_eval)
+        if(NOT _dir_eval MATCHES "\\$<")
+            if(NOT IS_ABSOLUTE "${_dir_eval}")
+                set(_dir_eval "${_tgt_bin_dir}/${_dir_eval}")
+            endif()
+            cmake_path(NORMAL_PATH _dir_eval)
+        endif()
+        set(${out_var} "${_dir_eval}" PARENT_SCOPE)
     endfunction()
 
-    function(_serval_c_check_sidecar_collisions)
+    function(_serval_c_check_sidecar_collisions install_enabled default_bin_dir)
         set(_cfgs ${CMAKE_CONFIGURATION_TYPES})
         list(LENGTH _cfgs _n_cfgs)
         if(_n_cfgs LESS 2)
@@ -829,7 +950,7 @@ if(_serval_c_is_multi_config)
         foreach(_cfg IN LISTS _cfgs)
             _serval_c_resolve_archive_basename(serval_c "${_cfg}" _wb)
             _serval_c_resolve_archive_basename(cheetah_rateless "${_cfg}" _cb)
-            _serval_c_resolve_archive_dir(serval_c "${_cfg}" _wd)
+            _serval_c_resolve_archive_dir(serval_c "${_cfg}" "${default_bin_dir}" _wd)
             list(LENGTH _seen_cfgs _n_prev)
             if(_n_prev GREATER 0)
                 math(EXPR _last_i "${_n_prev} - 1")
@@ -839,7 +960,7 @@ if(_serval_c_is_multi_config)
                     list(GET _seen_cbase ${_i} _pcb)
                     list(GET _seen_wdir ${_i} _pwd)
                     if(_wb STREQUAL _pwb AND NOT _cb STREQUAL _pcb)
-                        if(CHEETAH_RATELESS_INSTALL)
+                        if(install_enabled)
                             message(FATAL_ERROR
                                 "Ambiguous installed static sidecar `${_wb}_static_deps.txt` across "
                                 "multi-config configurations `${_pcfg}` (core `${_pcb}`) and `${_cfg}` "
@@ -861,7 +982,8 @@ if(_serval_c_is_multi_config)
         endforeach()
     endfunction()
 
-    cmake_language(DEFER CALL _serval_c_check_sidecar_collisions)
+    cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _serval_c_check_sidecar_collisions
+        "${CHEETAH_RATELESS_INSTALL}" "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
 # ============================================================================
@@ -885,13 +1007,13 @@ if(CHEETAH_RATELESS_INSTALL)
         )
     endif()
 
-    string(REPLACE " " "\\ " _serval_c_libdir_esc "${CMAKE_INSTALL_LIBDIR}")
-    string(REPLACE " " "\\ " _serval_c_incdir_esc "${CMAKE_INSTALL_INCLUDEDIR}")
+    _serval_c_pc_escape("${CMAKE_INSTALL_LIBDIR}" _serval_c_libdir_esc)
+    _serval_c_pc_escape("${CMAKE_INSTALL_INCLUDEDIR}" _serval_c_incdir_esc)
     set(_serval_c_pc_needs_install_prefix_patch FALSE)
 
     if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
         if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
-            string(REPLACE " " "\\ " _serval_c_pc_prefix "${CMAKE_INSTALL_PREFIX}")
+            _serval_c_pc_escape("${CMAKE_INSTALL_PREFIX}" _serval_c_pc_prefix)
         else()
             # Mixed absolute LIBDIR + relative INCLUDEDIR: render from an immutable
             # per-config template at `cmake --install [--prefix ...]` time so even
@@ -901,10 +1023,24 @@ if(CHEETAH_RATELESS_INSTALL)
         endif()
         set(_serval_c_pc_libdir "${_serval_c_libdir_esc}")
     else()
-        file(RELATIVE_PATH _serval_c_pc_rel "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
-        string(REGEX REPLACE "/$" "" _serval_c_pc_rel "${_serval_c_pc_rel}")
-        string(REPLACE " " "\\ " _serval_c_pc_rel_esc "${_serval_c_pc_rel}")
-        set(_serval_c_pc_prefix "\${pcfiledir}/${_serval_c_pc_rel_esc}")
+        set(_serval_c_libdir_norm "${CMAKE_INSTALL_LIBDIR}")
+        cmake_path(NORMAL_PATH _serval_c_libdir_norm)
+        if(_serval_c_libdir_norm MATCHES "^\\.\\.(/|$)")
+            # Parent-relative LIBDIR (e.g. ../lib) escapes CMAKE_INSTALL_PREFIX, so
+            # ${pcfiledir} cannot reconstruct the prefix leaf name; stamp the effective
+            # install prefix at `cmake --install [--prefix ...]` time instead.
+            set(_serval_c_pc_prefix "@SERVAL_C_EFFECTIVE_INSTALL_PREFIX@")
+            set(_serval_c_pc_needs_install_prefix_patch TRUE)
+        else()
+            if(_serval_c_libdir_norm STREQUAL "." OR _serval_c_libdir_norm STREQUAL "")
+                set(_serval_c_pc_rel "..")
+            else()
+                file(RELATIVE_PATH _serval_c_pc_rel "/${_serval_c_libdir_norm}/pkgconfig" "/")
+                string(REGEX REPLACE "/$" "" _serval_c_pc_rel "${_serval_c_pc_rel}")
+            endif()
+            _serval_c_pc_escape("${_serval_c_pc_rel}" _serval_c_pc_rel_esc)
+            set(_serval_c_pc_prefix "\${pcfiledir}/${_serval_c_pc_rel_esc}")
+        endif()
         set(_serval_c_pc_libdir "\${exec_prefix}/${_serval_c_libdir_esc}")
     endif()
     if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
@@ -951,11 +1087,95 @@ Libs: ${_serval_c_pc_win_static_libs}
 Cflags: -I\${includedir} -DSERVAL_C_STATIC
 ")
 
+    function(_serval_c_resolve_linker_basename tgt cfg out_var)
+        get_target_property(_ttype ${tgt} TYPE)
+        string(TOUPPER "${cfg}" _ucfg)
+        set(_props "")
+        if(_ttype STREQUAL "SHARED_LIBRARY" AND NOT WIN32)
+            if(NOT _ucfg STREQUAL "")
+                list(APPEND _props "LIBRARY_OUTPUT_NAME_${_ucfg}")
+            endif()
+            list(APPEND _props "LIBRARY_OUTPUT_NAME")
+            if(NOT _ucfg STREQUAL "")
+                list(APPEND _props "OUTPUT_NAME_${_ucfg}")
+            endif()
+            list(APPEND _props "OUTPUT_NAME")
+        else()
+            if(NOT _ucfg STREQUAL "")
+                list(APPEND _props "ARCHIVE_OUTPUT_NAME_${_ucfg}")
+            endif()
+            list(APPEND _props "ARCHIVE_OUTPUT_NAME")
+            if(NOT _ucfg STREQUAL "")
+                list(APPEND _props "OUTPUT_NAME_${_ucfg}")
+            endif()
+            list(APPEND _props "OUTPUT_NAME")
+        endif()
+        set(_base "${tgt}")
+        foreach(_prop IN LISTS _props)
+            get_property(_prop_set TARGET ${tgt} PROPERTY ${_prop} SET)
+            if(_prop_set)
+                get_target_property(_val ${tgt} ${_prop})
+                if(NOT _val STREQUAL "")
+                    set(_base "${_val}")
+                    break()
+                endif()
+            endif()
+        endforeach()
+        set(_pfx "")
+        if(NOT _ucfg STREQUAL "")
+            get_property(_pfx_set TARGET ${tgt} PROPERTY ${_ucfg}_POSTFIX SET)
+            if(_pfx_set)
+                get_target_property(_pfx ${tgt} ${_ucfg}_POSTFIX)
+            endif()
+        endif()
+        set(${out_var} "${_base}${_pfx}" PARENT_SCOPE)
+    endfunction()
+
+    function(_serval_c_validate_pc_library_names)
+        get_property(_is_mc GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+        if(_is_mc)
+            set(_cfgs ${CMAKE_CONFIGURATION_TYPES})
+        elseif(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "")
+            set(_cfgs "${CMAKE_BUILD_TYPE}")
+        else()
+            set(_cfgs "")
+        endif()
+        foreach(_tgt serval_shared serval_c cheetah_rateless)
+            if(NOT _cfgs)
+                _serval_c_resolve_linker_basename(${_tgt} "" _lname)
+                if(_lname MATCHES "[ \t\r\n;#\"'\\\\]" OR (NOT _lname MATCHES "\\$<" AND _lname MATCHES "\\$"))
+                    message(FATAL_ERROR
+                        "Installed target '${_tgt}' has pkg-config linker basename '${_lname}' "
+                        "containing whitespace or pkg-config metacharacters, which cannot be safely "
+                        "emitted in -l<name>.")
+                endif()
+            else()
+                foreach(_cfg IN LISTS _cfgs)
+                    _serval_c_resolve_linker_basename(${_tgt} "${_cfg}" _lname)
+                    if(_lname MATCHES "[ \t\r\n;#\"'\\\\]" OR (NOT _lname MATCHES "\\$<" AND _lname MATCHES "\\$"))
+                        message(FATAL_ERROR
+                            "Installed target '${_tgt}' (config '${_cfg}') has pkg-config linker "
+                            "basename '${_lname}' containing whitespace or pkg-config metacharacters, "
+                            "which cannot be safely emitted in -l<name>.")
+                    endif()
+                endforeach()
+            endif()
+        endforeach()
+    endfunction()
+
+    cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _serval_c_validate_pc_library_names)
+
+    # Normalize install libdir and bind paths via CMake bracket literals inside generated
+    # install scripts so Windows backslashes (e.g. C:\serval\lib), quotes, or ${...} never
+    # trigger CMake parse/escape errors (R2-P1-3).
+    file(TO_CMAKE_PATH "${CMAKE_INSTALL_LIBDIR}" _serval_c_libdir_cmake)
+    file(TO_CMAKE_PATH "${CMAKE_CURRENT_BINARY_DIR}" _serval_c_bin_dir_cmake)
+
     if(_serval_c_pc_needs_install_prefix_patch)
         # Render from a $<CONFIG>-selected immutable template into a prefix-hashed
         # staging file, then install via file(INSTALL) so CMake records the installed
         # .pc file in install_manifest.txt and honors DESTDIR/SYMLINK safely.
-        set(_serval_c_pc_tmpl "${CMAKE_CURRENT_BINARY_DIR}/serval_c_$<CONFIG>.pc.in")
+        set(_serval_c_pc_tmpl "${_serval_c_bin_dir_cmake}/serval_c_$<CONFIG>.pc.in")
         file(GENERATE
             OUTPUT "${_serval_c_pc_tmpl}"
             CONTENT "${_serval_c_pc_content}"
@@ -964,12 +1184,16 @@ Cflags: -I\${includedir} -DSERVAL_C_STATIC
         set(_serval_c_pc_install_script "${CMAKE_CURRENT_BINARY_DIR}/serval_c_pc_install_$<CONFIG>.cmake")
         file(GENERATE
             OUTPUT "${_serval_c_pc_install_script}"
-            CONTENT "file(READ \"${_serval_c_pc_tmpl}\" _pc_txt)
+            CONTENT "set(_serval_inst_libdir [===[${_serval_c_libdir_cmake}]===])
+set(_serval_stage_base [===[${_serval_c_bin_dir_cmake}/_pc_stage_$<CONFIG>]===])
+set(_serval_tmpl_path [===[${_serval_c_pc_tmpl}]===])
+file(READ \"\${_serval_tmpl_path}\" _pc_txt)
 string(REPLACE \" \" \"\\\\ \" _serval_eff_prefix \"\${CMAKE_INSTALL_PREFIX}\")
+string(REPLACE \"#\" \"\\\\#\" _serval_eff_prefix \"\${_serval_eff_prefix}\")
 string(REPLACE \"@SERVAL_C_EFFECTIVE_INSTALL_PREFIX@\" \"\${_serval_eff_prefix}\" _pc_txt \"\${_pc_txt}\")
 string(SHA256 _pfx_sha \"\${CMAKE_INSTALL_PREFIX}\")
 string(SUBSTRING \"\${_pfx_sha}\" 0 12 _pfx_hash)
-set(_stage_dir \"${CMAKE_CURRENT_BINARY_DIR}/_pc_stage_$<CONFIG>_\${_pfx_hash}\")
+set(_stage_dir \"\${_serval_stage_base}_\${_pfx_hash}\")
 file(MAKE_DIRECTORY \"\${_stage_dir}\")
 set(_stage_file \"\${_stage_dir}/serval_c.pc\")
 set(_need_write TRUE)
@@ -982,20 +1206,25 @@ endif()
 if(_need_write)
     file(WRITE \"\${_stage_file}\" \"\${_pc_txt}\")
 endif()
-set(_dest_file \"\$ENV{DESTDIR}${CMAKE_INSTALL_LIBDIR}/pkgconfig/serval_c.pc\")
+if(IS_ABSOLUTE \"\${_serval_inst_libdir}\")
+    set(_dest_dir \"\${_serval_inst_libdir}/pkgconfig\")
+else()
+    set(_dest_dir \"\${CMAKE_INSTALL_PREFIX}/\${_serval_inst_libdir}/pkgconfig\")
+endif()
+set(_dest_file \"\$ENV{DESTDIR}\${_dest_dir}/serval_c.pc\")
 if(EXISTS \"\${_dest_file}\" AND NOT IS_SYMLINK \"\${_dest_file}\")
     file(READ \"\${_dest_file}\" _dest_old_txt)
     if(NOT _dest_old_txt STREQUAL _pc_txt)
         file(REMOVE \"\${_dest_file}\")
     endif()
 endif()
-file(INSTALL DESTINATION \"${CMAKE_INSTALL_LIBDIR}/pkgconfig\" TYPE FILE FILES \"\${_stage_file}\")
+file(INSTALL DESTINATION \"\${_dest_dir}\" TYPE FILE FILES \"\${_stage_file}\")
 "
             NEWLINE_STYLE LF
         )
         install(SCRIPT "${_serval_c_pc_install_script}")
         if(WIN32)
-            set(_serval_c_static_pc_tmpl "${CMAKE_CURRENT_BINARY_DIR}/serval_c_static_$<CONFIG>.pc.in")
+            set(_serval_c_static_pc_tmpl "${_serval_c_bin_dir_cmake}/serval_c_static_$<CONFIG>.pc.in")
             file(GENERATE
                 OUTPUT "${_serval_c_static_pc_tmpl}"
                 CONTENT "${_serval_c_static_pc_content}"
@@ -1004,12 +1233,16 @@ file(INSTALL DESTINATION \"${CMAKE_INSTALL_LIBDIR}/pkgconfig\" TYPE FILE FILES \
             set(_serval_c_static_pc_install_script "${CMAKE_CURRENT_BINARY_DIR}/serval_c_static_pc_install_$<CONFIG>.cmake")
             file(GENERATE
                 OUTPUT "${_serval_c_static_pc_install_script}"
-                CONTENT "file(READ \"${_serval_c_static_pc_tmpl}\" _pc_txt)
+                CONTENT "set(_serval_inst_libdir [===[${_serval_c_libdir_cmake}]===])
+set(_serval_stage_base [===[${_serval_c_bin_dir_cmake}/_pc_stage_$<CONFIG>]===])
+set(_serval_tmpl_path [===[${_serval_c_static_pc_tmpl}]===])
+file(READ \"\${_serval_tmpl_path}\" _pc_txt)
 string(REPLACE \" \" \"\\\\ \" _serval_eff_prefix \"\${CMAKE_INSTALL_PREFIX}\")
+string(REPLACE \"#\" \"\\\\#\" _serval_eff_prefix \"\${_serval_eff_prefix}\")
 string(REPLACE \"@SERVAL_C_EFFECTIVE_INSTALL_PREFIX@\" \"\${_serval_eff_prefix}\" _pc_txt \"\${_pc_txt}\")
 string(SHA256 _pfx_sha \"\${CMAKE_INSTALL_PREFIX}\")
 string(SUBSTRING \"\${_pfx_sha}\" 0 12 _pfx_hash)
-set(_stage_dir \"${CMAKE_CURRENT_BINARY_DIR}/_pc_stage_$<CONFIG>_\${_pfx_hash}\")
+set(_stage_dir \"\${_serval_stage_base}_\${_pfx_hash}\")
 file(MAKE_DIRECTORY \"\${_stage_dir}\")
 set(_stage_file \"\${_stage_dir}/serval_c_static.pc\")
 set(_need_write TRUE)
@@ -1022,41 +1255,87 @@ endif()
 if(_need_write)
     file(WRITE \"\${_stage_file}\" \"\${_pc_txt}\")
 endif()
-set(_dest_file \"\$ENV{DESTDIR}${CMAKE_INSTALL_LIBDIR}/pkgconfig/serval_c_static.pc\")
+if(IS_ABSOLUTE \"\${_serval_inst_libdir}\")
+    set(_dest_dir \"\${_serval_inst_libdir}/pkgconfig\")
+else()
+    set(_dest_dir \"\${CMAKE_INSTALL_PREFIX}/\${_serval_inst_libdir}/pkgconfig\")
+endif()
+set(_dest_file \"\$ENV{DESTDIR}\${_dest_dir}/serval_c_static.pc\")
 if(EXISTS \"\${_dest_file}\" AND NOT IS_SYMLINK \"\${_dest_file}\")
     file(READ \"\${_dest_file}\" _dest_old_txt)
     if(NOT _dest_old_txt STREQUAL _pc_txt)
         file(REMOVE \"\${_dest_file}\")
     endif()
 endif()
-file(INSTALL DESTINATION \"${CMAKE_INSTALL_LIBDIR}/pkgconfig\" TYPE FILE FILES \"\${_stage_file}\")
+file(INSTALL DESTINATION \"\${_dest_dir}\" TYPE FILE FILES \"\${_stage_file}\")
 "
                 NEWLINE_STYLE LF
             )
             install(SCRIPT "${_serval_c_static_pc_install_script}")
         endif()
     else()
-        set(_serval_c_pc_gen "${CMAKE_CURRENT_BINARY_DIR}/serval_c_$<CONFIG>.pc")
+        # Content-aware .pc install ensures sequential multi-config installs with matching
+        # timestamps (e.g. Debug then Release with different postfixes) always update
+        # destination metadata cleanly (P1-B8).
+        set(_serval_c_pc_gen "${_serval_c_bin_dir_cmake}/_serval_c_pc_$<CONFIG>/serval_c.pc")
         file(GENERATE
             OUTPUT "${_serval_c_pc_gen}"
             CONTENT "${_serval_c_pc_content}"
             NEWLINE_STYLE LF
         )
-        install(FILES "${_serval_c_pc_gen}"
-            DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
-            RENAME serval_c.pc
+        set(_serval_c_pc_install_script "${CMAKE_CURRENT_BINARY_DIR}/serval_c_pc_install_$<CONFIG>.cmake")
+        file(GENERATE
+            OUTPUT "${_serval_c_pc_install_script}"
+            CONTENT "set(_serval_inst_libdir [===[${_serval_c_libdir_cmake}]===])
+set(_serval_src_path [===[${_serval_c_pc_gen}]===])
+file(READ \"\${_serval_src_path}\" _pc_txt)
+if(IS_ABSOLUTE \"\${_serval_inst_libdir}\")
+    set(_dest_dir \"\${_serval_inst_libdir}/pkgconfig\")
+else()
+    set(_dest_dir \"\${CMAKE_INSTALL_PREFIX}/\${_serval_inst_libdir}/pkgconfig\")
+endif()
+set(_dest_file \"\$ENV{DESTDIR}\${_dest_dir}/serval_c.pc\")
+if(EXISTS \"\${_dest_file}\" AND NOT IS_SYMLINK \"\${_dest_file}\")
+    file(READ \"\${_dest_file}\" _dest_old_txt)
+    if(NOT _dest_old_txt STREQUAL _pc_txt)
+        file(REMOVE \"\${_dest_file}\")
+    endif()
+endif()
+file(INSTALL DESTINATION \"\${_dest_dir}\" TYPE FILE FILES \"\${_serval_src_path}\")
+"
+            NEWLINE_STYLE LF
         )
+        install(SCRIPT "${_serval_c_pc_install_script}")
         if(WIN32)
-            set(_serval_c_static_pc_gen "${CMAKE_CURRENT_BINARY_DIR}/serval_c_static_$<CONFIG>.pc")
+            set(_serval_c_static_pc_gen "${_serval_c_bin_dir_cmake}/_serval_c_pc_$<CONFIG>/serval_c_static.pc")
             file(GENERATE
                 OUTPUT "${_serval_c_static_pc_gen}"
                 CONTENT "${_serval_c_static_pc_content}"
                 NEWLINE_STYLE LF
             )
-            install(FILES "${_serval_c_static_pc_gen}"
-                DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
-                RENAME serval_c_static.pc
+            set(_serval_c_static_pc_install_script "${CMAKE_CURRENT_BINARY_DIR}/serval_c_static_pc_install_$<CONFIG>.cmake")
+            file(GENERATE
+                OUTPUT "${_serval_c_static_pc_install_script}"
+                CONTENT "set(_serval_inst_libdir [===[${_serval_c_libdir_cmake}]===])
+set(_serval_src_path [===[${_serval_c_static_pc_gen}]===])
+file(READ \"\${_serval_src_path}\" _pc_txt)
+if(IS_ABSOLUTE \"\${_serval_inst_libdir}\")
+    set(_dest_dir \"\${_serval_inst_libdir}/pkgconfig\")
+else()
+    set(_dest_dir \"\${CMAKE_INSTALL_PREFIX}/\${_serval_inst_libdir}/pkgconfig\")
+endif()
+set(_dest_file \"\$ENV{DESTDIR}\${_dest_dir}/serval_c_static.pc\")
+if(EXISTS \"\${_dest_file}\" AND NOT IS_SYMLINK \"\${_dest_file}\")
+    file(READ \"\${_dest_file}\" _dest_old_txt)
+    if(NOT _dest_old_txt STREQUAL _pc_txt)
+        file(REMOVE \"\${_dest_file}\")
+    endif()
+endif()
+file(INSTALL DESTINATION \"\${_dest_dir}\" TYPE FILE FILES \"\${_serval_src_path}\")
+"
+                NEWLINE_STYLE LF
             )
+            install(SCRIPT "${_serval_c_static_pc_install_script}")
         endif()
     endif()
 endif()
@@ -1147,6 +1426,9 @@ if(_serval_c_build_tests)
         endif()
     endfunction()
 
+    # Opt-in Mode 2 framing unit test (StreamShortFrame F1 + StreamRelativeFrame F2)
+    cheetah_rateless_add_test(test_headers tests/test_headers.cpp)
+
     # Shared-library C++20 adversarial test (verifies libserval.so symbol export & runtime)
     add_executable(test_c_api tests/test_c_api.cpp)
     set_target_properties(test_c_api PROPERTIES
@@ -1195,6 +1477,7 @@ if(_serval_c_build_tests)
     target_compile_definitions(test_c_api_whitebox PRIVATE
         SERVAL_C_STATIC
         SERVAL_C_ENABLE_TEST_HOOKS
+        CHEETAH_RATELESS_ENABLE_TEST_HOOKS=1
         ${CHEETAH_RATELESS_ISA_DEFINES}
     )
     target_compile_options(test_c_api_whitebox PRIVATE
@@ -1225,6 +1508,83 @@ typedef serval_status_t (SERVAL_CALL *serval_pin_stream_emit_batch_fn)(
     uint8_t* const*,
     const size_t*,
     serval_stream_repair_header_t*);
+/* Independently spelled prototypes pinning the Wave-D additive C99 ABI signatures. */
+typedef serval_status_t (SERVAL_CALL *serval_pin_fountain_create_ex_fn)(
+    uint32_t,
+    size_t,
+    const serval_fountain_config_t*,
+    serval_fountain_cache_policy_t,
+    int,
+    serval_thread_pool_t*,
+    serval_fountain_encoder_t**);
+typedef serval_status_t (SERVAL_CALL *serval_pin_fountain_reset_ex_fn)(
+    serval_fountain_encoder_t*,
+    uint32_t,
+    size_t,
+    const serval_fountain_config_t*,
+    serval_fountain_cache_policy_t,
+    int);
+typedef serval_status_t (SERVAL_CALL *serval_pin_rri_create_fn)(
+    const serval_fountain_encoder_t*,
+    serval_random_repair_index_mode_t,
+    serval_thread_pool_t*,
+    void*,
+    size_t,
+    serval_fountain_random_repair_index_t**);
+typedef serval_status_t (SERVAL_CALL *serval_pin_rri_emit_fn)(
+    const serval_fountain_random_repair_index_t*,
+    uint32_t,
+    uint8_t*,
+    size_t,
+    size_t*,
+    serval_thread_pool_t*,
+    void*,
+    size_t);
+typedef serval_status_t (SERVAL_CALL *serval_pin_verify_extra_fn)(
+    const serval_fountain_decoder_t*,
+    uint32_t,
+    const uint8_t*,
+    size_t,
+    int*,
+    serval_thread_pool_t*,
+    void*,
+    size_t);
+typedef serval_status_t (SERVAL_CALL *serval_pin_plan_create_fn)(
+    uint32_t,
+    const uint32_t*,
+    uint32_t,
+    const serval_fountain_config_t*,
+    serval_thread_pool_t*,
+    void*,
+    size_t,
+    serval_fountain_decode_plan_t**);
+typedef serval_status_t (SERVAL_CALL *serval_pin_plan_decode_stripe_fn)(
+    const serval_fountain_decode_plan_t*,
+    size_t,
+    const uint8_t* const*,
+    const size_t*,
+    uint32_t,
+    uint8_t* const*,
+    uint32_t,
+    serval_thread_pool_t*,
+    void*,
+    size_t,
+    serval_fountain_decode_stats_t*);
+typedef serval_status_t (SERVAL_CALL *serval_pin_plan_decode_stripe_contig_fn)(
+    const serval_fountain_decode_plan_t*,
+    size_t,
+    const uint8_t*,
+    size_t,
+    size_t,
+    const size_t*,
+    uint32_t,
+    uint8_t*,
+    size_t,
+    size_t,
+    serval_thread_pool_t*,
+    void*,
+    size_t,
+    serval_fountain_decode_stats_t*);
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(
     _Generic(&serval_stream_encoder_emit_repair,
@@ -1236,6 +1596,46 @@ _Static_assert(
              serval_pin_stream_emit_batch_fn: 1,
              default: 0),
     \"serval_stream_encoder_emit_repair_batch ABI signature mismatch\");
+_Static_assert(
+    _Generic(&serval_fountain_encoder_create_ex,
+             serval_pin_fountain_create_ex_fn: 1,
+             default: 0),
+    \"serval_fountain_encoder_create_ex ABI signature mismatch\");
+_Static_assert(
+    _Generic(&serval_fountain_encoder_reset_ex,
+             serval_pin_fountain_reset_ex_fn: 1,
+             default: 0),
+    \"serval_fountain_encoder_reset_ex ABI signature mismatch\");
+_Static_assert(
+    _Generic(&serval_fountain_random_repair_index_create,
+             serval_pin_rri_create_fn: 1,
+             default: 0),
+    \"serval_fountain_random_repair_index_create ABI signature mismatch\");
+_Static_assert(
+    _Generic(&serval_fountain_random_repair_index_emit_repair,
+             serval_pin_rri_emit_fn: 1,
+             default: 0),
+    \"serval_fountain_random_repair_index_emit_repair ABI signature mismatch\");
+_Static_assert(
+    _Generic(&serval_fountain_decoder_verify_extra_packet,
+             serval_pin_verify_extra_fn: 1,
+             default: 0),
+    \"serval_fountain_decoder_verify_extra_packet ABI signature mismatch\");
+_Static_assert(
+    _Generic(&serval_fountain_decode_plan_create,
+             serval_pin_plan_create_fn: 1,
+             default: 0),
+    \"serval_fountain_decode_plan_create ABI signature mismatch\");
+_Static_assert(
+    _Generic(&serval_fountain_decode_plan_decode_stripe,
+             serval_pin_plan_decode_stripe_fn: 1,
+             default: 0),
+    \"serval_fountain_decode_plan_decode_stripe ABI signature mismatch\");
+_Static_assert(
+    _Generic(&serval_fountain_decode_plan_decode_stripe_contiguous,
+             serval_pin_plan_decode_stripe_contig_fn: 1,
+             default: 0),
+    \"serval_fountain_decode_plan_decode_stripe_contiguous ABI signature mismatch\");
 #endif
 
 static int check_abi_and_fountain(void) {
@@ -1443,6 +1843,19 @@ static int check_stream(void) {
     if (serval_stream_repair_wire_bytes(19u, SERVAL_STREAM_PARITY_GF16) != 20u) { rc = 40; goto cleanup; }
     if (serval_stream_encoder_create(&cfg, &enc) != SERVAL_STATUS_OK) { rc = 41; goto cleanup; }
     if (serval_stream_decoder_create(&cfg, NULL, NULL, &dec) != SERVAL_STATUS_OK) { rc = 42; goto cleanup; }
+    if (serval_stream_decoder_get_verify_wire_consistency(NULL) != 0 ||
+        serval_stream_decoder_get_verify_wire_consistency(dec) != 0 ||
+        serval_stream_decoder_set_verify_wire_consistency(NULL, (uint8_t)1u) != SERVAL_STATUS_INVALID_ARGUMENT) {
+        rc = 155;
+        goto cleanup;
+    }
+    if (serval_stream_decoder_set_verify_wire_consistency(dec, (uint8_t)1u) != SERVAL_STATUS_OK ||
+        serval_stream_decoder_get_verify_wire_consistency(dec) != 1 ||
+        serval_stream_decoder_set_verify_wire_consistency(dec, (uint8_t)0u) != SERVAL_STATUS_OK ||
+        serval_stream_decoder_get_verify_wire_consistency(dec) != 0) {
+        rc = 156;
+        goto cleanup;
+    }
 
     for (seq = 0u; seq < 32u; ++seq) {
         for (b = 0u; b < 19u; ++b) {
@@ -1678,6 +2091,490 @@ cleanup:
     return rc;
 }
 
+static int check_wave_b3d_c99(void) {
+    serval_thread_pool_t* pool = NULL;
+    serval_fountain_encoder_t* fenc = NULL;
+    serval_fountain_decoder_t* fdec = NULL;
+    serval_stream_encoder_t* senc = NULL;
+    serval_stream_decoder_t* sdec = NULL;
+    serval_fountain_config_t fcfg;
+    serval_stream_config_t scfg;
+    uint8_t src[10 * 17];
+    uint8_t rep1[20];
+    uint8_t rep_batch[4 * 20];
+    uint8_t rep_set[4 * 20];
+    uint8_t rx_buf[10 * 20];
+    uint8_t out_buf[10 * 17];
+    uint8_t* batch_ptrs[4];
+    uint8_t* set_ptrs[4];
+    const uint8_t* rx_ptrs[10];
+    uint8_t* out_ptrs[10];
+    size_t out_caps[4] = { 20u, 20u, 20u, 20u };
+    size_t lens[4] = { 0u, 0u, 0u, 0u };
+    uint32_t pids[10];
+    const uint32_t set_idxs[4] = { 0u, 1u, 240u, 241u };
+    serval_fountain_decode_stats_t dstats;
+    uint8_t* scratch = NULL;
+    size_t sc_single = 0u;
+    size_t sc_batch = 0u;
+    size_t sc_set = 0u;
+    size_t sc_dec = 0u;
+    size_t sc_max = 0u;
+    size_t written = 0u;
+    size_t b;
+    uint32_t i;
+    int rc = 0;
+
+    if (serval_thread_pool_create(2u, &pool) != SERVAL_STATUS_OK ||
+        serval_thread_pool_num_threads(pool) != 2u) { rc = 110; goto cleanup; }
+
+    serval_fountain_config_default(&fcfg);
+    fcfg.num_threads = 1u;
+    if (serval_fountain_encoder_create_with_pool(
+            10u, 17u, &fcfg, SERVAL_FOUNTAIN_CACHE_MINIMAL, pool, &fenc) != SERVAL_STATUS_OK ||
+        serval_fountain_encoder_num_threads(fenc) != 2u) { rc = 111; goto cleanup; }
+    if (serval_fountain_decoder_create_with_pool(10u, 17u, &fcfg, pool, &fdec) != SERVAL_STATUS_OK ||
+        serval_fountain_decoder_num_threads(fdec) != 2u) { rc = 112; goto cleanup; }
+
+    serval_stream_config_default(&scfg);
+    scfg.window_size = 32u;
+    scfg.packet_bytes = 19u;
+    scfg.num_threads = 1u;
+    if (serval_stream_encoder_create_with_pool(&scfg, pool, &senc) != SERVAL_STATUS_OK ||
+        serval_stream_encoder_num_threads(senc) != 2u) { rc = 113; goto cleanup; }
+    if (serval_stream_decoder_create_with_pool(&scfg, NULL, NULL, pool, &sdec) != SERVAL_STATUS_OK ||
+        serval_stream_decoder_num_threads(sdec) != 2u) { rc = 114; goto cleanup; }
+
+    for (b = 0u; b < sizeof(src); ++b) {
+        src[b] = (uint8_t)((b * 41u + 13u) & 0xFFu);
+    }
+    if (serval_fountain_encoder_encode_block_contiguous(fenc, src, sizeof(src), 0u) != SERVAL_STATUS_OK) {
+        rc = 115;
+        goto cleanup;
+    }
+
+    sc_single = serval_fountain_encoder_const_emit_scratch_bytes(10u, 17u, 1u);
+    sc_batch = serval_fountain_encoder_const_emit_batch_scratch_bytes(10u, 17u, 4u, 2u);
+    sc_set = serval_fountain_encoder_const_emit_set_scratch_bytes(10u, 17u, 4u, 2u);
+    sc_dec = serval_fountain_decode_block_scratch_bytes(10u, 17u, 10u, &fcfg, 2u);
+    if (sc_single == 0u || sc_batch == 0u || sc_set == 0u || sc_dec == 0u) { rc = 116; goto cleanup; }
+    sc_max = sc_single;
+    if (sc_batch > sc_max) sc_max = sc_batch;
+    if (sc_set > sc_max) sc_max = sc_set;
+    if (sc_dec > sc_max) sc_max = sc_dec;
+    scratch = (uint8_t*)malloc(sc_max + 1u);
+    if (scratch == NULL) { rc = 117; goto cleanup; }
+
+    if (serval_fountain_encoder_emit_repair_const(
+            fenc, 0u, rep1, sizeof(rep1), &written, scratch + 1u, sc_single) != SERVAL_STATUS_OK ||
+        written != 17u) { rc = 118; goto cleanup; }
+
+    for (i = 0u; i < 4u; ++i) {
+        batch_ptrs[i] = rep_batch + i * 20u;
+        set_ptrs[i] = rep_set + i * 20u;
+    }
+    if (serval_fountain_encoder_emit_repair_batch_const(
+            fenc, 0u, 4u, batch_ptrs, out_caps, lens, pool, scratch + 1u, sc_batch) != SERVAL_STATUS_OK ||
+        memcmp(rep1, rep_batch, 17u) != 0) { rc = 119; goto cleanup; }
+    if (serval_fountain_encoder_emit_repair_batch_contiguous_const(
+            fenc, 0u, 4u, rep_batch, sizeof(rep_batch), 20u, lens, pool, scratch + 1u, sc_batch) !=
+            SERVAL_STATUS_OK ||
+        memcmp(rep1, rep_batch, 17u) != 0) { rc = 120; goto cleanup; }
+    if (serval_fountain_encoder_emit_repair_set_const(
+            fenc, set_idxs, 4u, set_ptrs, out_caps, lens, pool, scratch + 1u, sc_set) != SERVAL_STATUS_OK ||
+        lens[2] != 20u) { rc = 121; goto cleanup; }
+    if (serval_fountain_encoder_emit_repair_set_contiguous_const(
+            fenc, set_idxs, 4u, rep_set, sizeof(rep_set), 20u, lens, pool, scratch + 1u, sc_set) !=
+            SERVAL_STATUS_OK ||
+        lens[3] != 20u) { rc = 122; goto cleanup; }
+
+    /* Stateless zero-copy block decode (both pointer-form and contiguous-form). */
+    for (i = 0u; i < 6u; ++i) {
+        pids[i] = i + 4u;
+        memcpy(rx_buf + i * 20u, src + (i + 4u) * 17u, 17u);
+        rx_ptrs[i] = rx_buf + i * 20u;
+    }
+    for (i = 0u; i < 4u; ++i) {
+        pids[6u + i] = serval_fountain_repair_packet_id(10u, set_idxs[i]);
+        memcpy(rx_buf + (6u + i) * 20u, rep_set + i * 20u, lens[i]);
+        rx_ptrs[6u + i] = rx_buf + (6u + i) * 20u;
+    }
+    for (i = 0u; i < 10u; ++i) {
+        out_ptrs[i] = out_buf + i * 17u;
+    }
+    memset(out_buf, 0, sizeof(out_buf));
+    memset(&dstats, 0xCC, sizeof(dstats));
+    if (serval_fountain_decode_block(
+            10u, 17u, &fcfg, pids, rx_ptrs, NULL, 10u, out_ptrs, 10u,
+            pool, scratch + 1u, sc_dec, &dstats) != SERVAL_STATUS_OK ||
+        memcmp(src, out_buf, sizeof(src)) != 0 ||
+        dstats.lost_source_count != 4u || dstats.reserved != 0u) { rc = 123; goto cleanup; }
+
+    memset(out_buf, 0, sizeof(out_buf));
+    memset(&dstats, 0xCC, sizeof(dstats));
+    if (serval_fountain_decode_block_contiguous(
+            10u, 17u, &fcfg, pids, rx_buf, sizeof(rx_buf), 20u, NULL, 10u,
+            out_buf, sizeof(out_buf), 17u, pool, scratch + 1u, sc_dec, &dstats) != SERVAL_STATUS_OK ||
+        memcmp(src, out_buf, sizeof(src)) != 0 ||
+        dstats.lost_source_count != 4u || dstats.reserved != 0u) { rc = 124; goto cleanup; }
+
+cleanup:
+    free(scratch);
+    if (sdec != NULL && serval_stream_decoder_destroy(sdec) != SERVAL_STATUS_OK && rc == 0) { rc = 125; }
+    if (senc != NULL && serval_stream_encoder_destroy(senc) != SERVAL_STATUS_OK && rc == 0) { rc = 126; }
+    if (fdec != NULL && serval_fountain_decoder_destroy(fdec) != SERVAL_STATUS_OK && rc == 0) { rc = 127; }
+    if (fenc != NULL && serval_fountain_encoder_destroy(fenc) != SERVAL_STATUS_OK && rc == 0) { rc = 128; }
+    if (pool != NULL && serval_thread_pool_destroy(pool) != SERVAL_STATUS_OK && rc == 0) { rc = 129; }
+    return rc;
+}
+
+static int check_wave_c25_framing_c99(void) {
+    uint8_t buf[SERVAL_STREAM_FRAME_SHORT_MAX_BYTES];
+    serval_stream_repair_header_t rh;
+    serval_stream_compact_frame_t frame;
+    size_t w = 0u;
+    size_t c = 0u;
+
+    /* Pin all 11 Wave C-2.5 framing macro constants in pure C99 */
+    if (SERVAL_STREAM_FRAME_SHORT_MIN_BYTES != 2u ||
+        SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES != 6u ||
+        SERVAL_STREAM_FRAME_SHORT_MAX_BYTES != 14u ||
+        SERVAL_STREAM_FRAME_SHORT_MAX_WINDOW != 256u ||
+        SERVAL_STREAM_FRAME_RELATIVE_MIN_BYTES != 2u ||
+        SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES != 2u ||
+        SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES != 5u ||
+        SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES != 6u ||
+        SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES != 7u ||
+        SERVAL_STREAM_FRAME_RELATIVE_MAX_BYTES != 7u ||
+        SERVAL_STREAM_FRAME_RELATIVE_MAX_SPAN != UINT64_C(32768)) { return 129; }
+
+    /* F1 StreamShortFrame: 2 B source (0xC4) + 6 B short GF16 repair (0xC7) */
+    if (serval_stream_short_frame_source_size(42u) != SERVAL_STREAM_FRAME_SHORT_MIN_BYTES) { return 130; }
+    if (serval_stream_short_frame_serialize_source(42u, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
+        w != 2u || buf[0] != 0xC4u || buf[1] != 42u) { return 131; }
+    if (serval_stream_short_frame_size_from_prefix(buf, 1u) != 2u) { return 132; }
+    memset(&frame, 0xA5, sizeof(frame));
+    if (serval_stream_short_frame_deserialize(buf, w, &frame, &c) != SERVAL_STATUS_OK ||
+        c != 2u || frame.kind != SERVAL_STREAM_FRAME_SOURCE ||
+        frame.reserved != 0u || frame.source_seq != 42u) { return 133; }
+
+    rh.win_start = 100u;
+    rh.win_end_exclusive = 164u;
+    rh.repair_seq = 999u;
+    rh.repair_coord = 0x8003u;
+    rh.flags = 0u;
+    rh.reserved = 0u;
+    if (serval_stream_short_frame_repair_size(&rh) != SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES) { return 134; }
+    if (serval_stream_short_frame_serialize_repair(&rh, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
+        w != 6u || buf[0] != 0xC7u) { return 135; }
+    if (serval_stream_short_frame_size_from_prefix(buf, 1u) != 6u) { return 136; }
+    memset(&frame, 0xA5, sizeof(frame));
+    if (serval_stream_short_frame_deserialize(buf, w, &frame, &c) != SERVAL_STATUS_OK ||
+        c != 6u || frame.kind != SERVAL_STREAM_FRAME_REPAIR || frame.reserved != 0u ||
+        frame.source_seq != 0u || frame.repair.win_start != 100u ||
+        frame.repair.win_end_exclusive != 164u || frame.repair.repair_coord != 0x8003u ||
+        frame.repair.repair_seq != 0u || frame.repair.flags != 0u || frame.repair.reserved != 0u) { return 137; }
+
+    /* F2 StreamRelativeFrame: 2 B source + 5 B tiny GF16 + 6 B full GF16 + 7 B full GF32 */
+    if (serval_stream_relative_frame_source_size(12345u) != SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES) { return 138; }
+    if (serval_stream_relative_frame_serialize_source(12345u, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
+        w != 2u) { return 139; }
+    if (serval_stream_relative_frame_size_from_prefix(buf, 1u) != 2u) { return 140; }
+    memset(&frame, 0xA5, sizeof(frame));
+    if (serval_stream_relative_frame_deserialize(buf, w, 12000u, 13000u, &frame, &c) != SERVAL_STATUS_OK ||
+        c != 2u || frame.kind != SERVAL_STREAM_FRAME_SOURCE ||
+        frame.reserved != 0u || frame.source_seq != 12345u) { return 141; }
+
+    if (serval_stream_relative_frame_repair_size(&rh) != SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES) { return 142; }
+    if (serval_stream_relative_frame_serialize_repair(&rh, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
+        w != 5u) { return 143; }
+    if (serval_stream_relative_frame_size_from_prefix(buf, 1u) != 5u) { return 144; }
+    memset(&frame, 0xA5, sizeof(frame));
+    if (serval_stream_relative_frame_deserialize(buf, w, 50u, 200u, &frame, &c) != SERVAL_STATUS_OK ||
+        c != 5u || frame.kind != SERVAL_STREAM_FRAME_REPAIR ||
+        frame.repair.win_start != 100u || frame.repair.win_end_exclusive != 164u ||
+        frame.repair.repair_coord != 0x8003u || frame.repair.repair_seq != 0u) { return 145; }
+
+    /* 6 B full GF16 (W = 257) */
+    rh.win_start = 32765u;
+    rh.win_end_exclusive = 32765u + 257u;
+    rh.repair_coord = 0xFFFFu;
+    rh.flags = 0u;
+    if (serval_stream_relative_frame_repair_size(&rh) != SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES) { return 146; }
+    if (serval_stream_relative_frame_serialize_repair(&rh, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
+        w != 6u) { return 147; }
+    if (serval_stream_relative_frame_size_from_prefix(buf, 1u) != 6u) { return 148; }
+    memset(&frame, 0xA5, sizeof(frame));
+    if (serval_stream_relative_frame_deserialize(buf, w, 32700u, 32900u, &frame, &c) != SERVAL_STATUS_OK ||
+        c != 6u || frame.kind != SERVAL_STREAM_FRAME_REPAIR ||
+        frame.repair.win_start != 32765u || frame.repair.win_end_exclusive != 32765u + 257u ||
+        frame.repair.repair_coord != 0xFFFFu || frame.repair.flags != 0u ||
+        frame.repair.repair_seq != 0u) { return 149; }
+
+    /* 7 B full GF32 (W = 64) */
+    rh.win_start = 32765u;
+    rh.win_end_exclusive = 32765u + 64u;
+    rh.repair_coord = 0x812345u;
+    rh.flags = SERVAL_STREAM_REPAIR_FLAG_GF32;
+    if (serval_stream_relative_frame_repair_size(&rh) != SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES) { return 150; }
+    if (serval_stream_relative_frame_serialize_repair(&rh, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
+        w != 7u) { return 151; }
+    if (serval_stream_relative_frame_size_from_prefix(buf, 1u) != 7u) { return 152; }
+    memset(&frame, 0xA5, sizeof(frame));
+    if (serval_stream_relative_frame_deserialize(buf, w, 32700u, 32900u, &frame, &c) != SERVAL_STATUS_OK ||
+        c != 7u || frame.kind != SERVAL_STREAM_FRAME_REPAIR ||
+        frame.repair.win_start != 32765u || frame.repair.win_end_exclusive != 32765u + 64u ||
+        frame.repair.repair_coord != 0x812345u ||
+        frame.repair.flags != SERVAL_STREAM_REPAIR_FLAG_GF32 ||
+        frame.repair.repair_seq != 0u) { return 153; }
+
+    /* Reject non-canonical 6 B full GF16 with win_len == 1 (80 00 00 00 00 00) */
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x80u;
+    if (serval_stream_relative_frame_deserialize(buf, 6u, 0u, 100u, &frame, &c) != SERVAL_STATUS_INVALID_ARGUMENT) {
+        return 154;
+    }
+    return 0;
+}
+
+static int check_wave_d_c99(void) {
+    serval_fountain_config_t cfg;
+    serval_fountain_config_t plan_cfg;
+    serval_pin_fountain_create_ex_fn pin_create_ex = &serval_fountain_encoder_create_ex;
+    serval_pin_fountain_reset_ex_fn pin_reset_ex = &serval_fountain_encoder_reset_ex;
+    serval_pin_rri_create_fn pin_rri_create = &serval_fountain_random_repair_index_create;
+    serval_pin_rri_emit_fn pin_rri_emit = &serval_fountain_random_repair_index_emit_repair;
+    serval_pin_verify_extra_fn pin_verify_extra = &serval_fountain_decoder_verify_extra_packet;
+    serval_pin_plan_create_fn pin_plan_create = &serval_fountain_decode_plan_create;
+    serval_pin_plan_decode_stripe_fn pin_plan_decode = &serval_fountain_decode_plan_decode_stripe;
+    serval_pin_plan_decode_stripe_contig_fn pin_plan_decode_c = &serval_fountain_decode_plan_decode_stripe_contiguous;
+    serval_thread_pool_t* pool = NULL;
+    serval_fountain_encoder_t* enc_base = NULL;
+    serval_fountain_encoder_t* enc_inc = NULL;
+    serval_fountain_random_repair_index_t* ridx = NULL;
+    serval_fountain_decoder_t* dec = NULL;
+    serval_fountain_decode_plan_t* plan = NULL;
+    uint8_t* scratch = NULL;
+    uint8_t src[16u * 17u];
+    uint8_t rep_a[20u];
+    uint8_t rep_b[20u];
+    uint8_t rep_idx[20u];
+    uint8_t rep_extra[20u];
+    uint8_t rx_buf[16u * 20u];
+    const uint8_t* rx_ptrs[16u];
+    uint8_t out_buf[16u * 17u];
+    uint8_t* out_ptrs[16u];
+    uint32_t pids[16u];
+    size_t w_a = 0u, w_b = 0u, w_idx = 0u, w_ex = 0u;
+    size_t ws_off = 0u, ws_on = 0u;
+    size_t sc_idx_init = 0u, sc_idx_emit = 0u, sc_ver = 0u, sc_pinit = 0u, sc_pstr = 0u, sc_ptight = 0u, sc_max = 0u;
+    serval_random_repair_index_mode_t qmode = SERVAL_RANDOM_REPAIR_INDEX_COMPACT;
+    serval_fountain_decode_stats_t dstats;
+    int consistent = 77;
+    uint32_t i;
+    size_t b;
+    int rc = 0;
+
+    if (pin_create_ex == NULL || pin_reset_ex == NULL || pin_rri_create == NULL ||
+        pin_rri_emit == NULL || pin_verify_extra == NULL || pin_plan_create == NULL ||
+        pin_plan_decode == NULL || pin_plan_decode_c == NULL) { return 159; }
+    if (sizeof(serval_random_repair_index_mode_t) != 4u) { return 160; }
+    if (sizeof(serval_fountain_config_t) != 24u) { return 161; }
+    if (strcmp(serval_random_repair_index_mode_name(SERVAL_RANDOM_REPAIR_INDEX_BALANCED), \"Balanced\") != 0 ||
+        strcmp(serval_random_repair_index_mode_name(SERVAL_RANDOM_REPAIR_INDEX_FAST), \"Fast\") != 0 ||
+        strcmp(serval_random_repair_index_mode_name(SERVAL_RANDOM_REPAIR_INDEX_COMPACT), \"Compact\") != 0 ||
+        strcmp(serval_random_repair_index_mode_name(99u), \"Unknown\") != 0) { return 162; }
+
+    serval_fountain_config_default(&cfg);
+    serval_fountain_config_default(&plan_cfg);
+    plan_cfg.direct_cauchy_max_erasures = 0u;
+    plan_cfg.residual_fastpath_max_erasures = 0u;
+    plan_cfg.dense_block_min_packets = 4u;
+    ws_off = serval_fountain_encoder_workspace_bytes_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 0);
+    ws_on = serval_fountain_encoder_workspace_bytes_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 1);
+    if (ws_off == 0u || ws_on == 0u || ws_on <= ws_off ||
+        ws_off != serval_fountain_encoder_workspace_bytes_with_policy(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL) ||
+        serval_fountain_encoder_workspace_bytes_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 2) != 0u ||
+        serval_fountain_encoder_workspace_bytes_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, -1) != 0u) {
+        return 163;
+    }
+
+    if (serval_thread_pool_create(2u, &pool) != SERVAL_STATUS_OK) { rc = 164; goto cleanup; }
+    if (serval_fountain_encoder_create_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 0, pool, &enc_base) != SERVAL_STATUS_OK ||
+        serval_fountain_encoder_incremental_epoch_rebase(enc_base) != 0) { rc = 165; goto cleanup; }
+    if (serval_fountain_encoder_create_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 1, pool, &enc_inc) != SERVAL_STATUS_OK ||
+        serval_fountain_encoder_incremental_epoch_rebase(enc_inc) != 1) { rc = 166; goto cleanup; }
+    if (serval_fountain_encoder_incremental_epoch_rebase(NULL) != 0) { rc = 167; goto cleanup; }
+
+    /* Reset preserves flag via reset_with_policy, toggles 1 -> 0 -> 1 via reset_ex */
+    if (serval_fountain_encoder_reset_with_policy(enc_inc, 16u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_NO_DFS) != SERVAL_STATUS_OK ||
+        serval_fountain_encoder_incremental_epoch_rebase(enc_inc) != 1) { rc = 168; goto cleanup; }
+    if (serval_fountain_encoder_reset_ex(enc_inc, 16u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_FULL, 0) != SERVAL_STATUS_OK ||
+        serval_fountain_encoder_incremental_epoch_rebase(enc_inc) != 0) { rc = 169; goto cleanup; }
+    if (serval_fountain_encoder_reset_ex(enc_inc, 16u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_FULL, 1) != SERVAL_STATUS_OK ||
+        serval_fountain_encoder_incremental_epoch_rebase(enc_inc) != 1) { rc = 193; goto cleanup; }
+
+    for (b = 0u; b < sizeof(src); ++b) {
+        src[b] = (uint8_t)((b * 53u + 19u) & 0xFFu);
+    }
+    if (serval_fountain_encoder_encode_block_contiguous(enc_base, src, sizeof(src), 0u) != SERVAL_STATUS_OK ||
+        serval_fountain_encoder_encode_block_contiguous(enc_inc, src, sizeof(src), 0u) != SERVAL_STATUS_OK) {
+        rc = 170;
+        goto cleanup;
+    }
+
+    /* F3-Alt parity at Tier 3 repair index (also reused as reference for F2-A & 7.4a BEFORE creating ridx) */
+    if (serval_fountain_encoder_emit_repair(enc_base, 70000u, rep_a, sizeof(rep_a), &w_a) != SERVAL_STATUS_OK ||
+        serval_fountain_encoder_emit_repair(enc_inc, 70000u, rep_b, sizeof(rep_b), &w_b) != SERVAL_STATUS_OK ||
+        w_a != 20u || w_b != 20u || memcmp(rep_a, rep_b, 20u) != 0) {
+        rc = 171;
+        goto cleanup;
+    }
+
+    /* Build packet_ids (10 sources + 6 cross-tier repairs: 2 sparse T1 + 4 dense T3) BEFORE creating ridx */
+    for (i = 0u; i < 10u; ++i) {
+        pids[i] = i;
+        memcpy(rx_buf + i * 20u, src + i * 17u, 17u);
+        rx_ptrs[i] = rx_buf + i * 20u;
+    }
+    for (i = 0u; i < 6u; ++i) {
+        uint32_t ridx_id = (i < 2u) ? i : (65536u + (i - 2u));
+        size_t exp_w = serval_fountain_repair_wire_bytes_for_index(17u, 16u, ridx_id);
+        size_t wlen = 0u;
+        pids[10u + i] = serval_fountain_repair_packet_id(16u, ridx_id);
+        if (serval_fountain_encoder_emit_repair(enc_base, ridx_id, rx_buf + (10u + i) * 20u, 20u, &wlen) != SERVAL_STATUS_OK ||
+            wlen != exp_w) {
+            rc = 172;
+            goto cleanup;
+        }
+        rx_ptrs[10u + i] = rx_buf + (10u + i) * 20u;
+    }
+
+    /* Compute all scratch sizes + allocate 1 unaligned (+1) scratch buffer */
+    sc_idx_init = serval_fountain_random_repair_index_init_scratch_bytes(16u, 17u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, 2u);
+    sc_idx_emit = serval_fountain_random_repair_index_emit_scratch_bytes(16u, 17u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, 2u);
+    sc_ver = serval_fountain_decoder_verify_extra_scratch_bytes(16u, 17u, &cfg, 2u);
+    sc_pinit = serval_fountain_decode_plan_init_scratch_bytes(16u, pids, 16u, &plan_cfg, 2u);
+    sc_pstr = serval_fountain_decode_plan_stripe_scratch_bytes(16u, 17u, 16u, &plan_cfg, 2u);
+    if (serval_fountain_random_repair_index_workspace_bytes(16u, 17u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED) == 0u ||
+        serval_fountain_decode_plan_workspace_bytes(16u, pids, 16u, &plan_cfg) == 0u ||
+        sc_idx_init == 0u || sc_idx_emit == 0u || sc_ver == 0u || sc_pinit == 0u || sc_pstr == 0u) {
+        rc = 173;
+        goto cleanup;
+    }
+    sc_max = sc_idx_init;
+    if (sc_idx_emit > sc_max) sc_max = sc_idx_emit;
+    if (sc_ver > sc_max) sc_max = sc_ver;
+    if (sc_pinit > sc_max) sc_max = sc_pinit;
+    if (sc_pstr > sc_max) sc_max = sc_pstr;
+    scratch = (uint8_t*)malloc(sc_max + 1u);
+    if (scratch == NULL) { rc = 174; goto cleanup; }
+
+    /* F2-A: create + accessors + bit-exact emit_repair (enc_base stays strictly unmutated while ridx lives) */
+    if (serval_fountain_random_repair_index_create(
+            enc_base, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, pool, scratch + 1u, sc_idx_init, &ridx) != SERVAL_STATUS_OK ||
+        serval_fountain_random_repair_index_source_count(ridx) != 16u ||
+        serval_fountain_random_repair_index_domain_size(ridx) != 16u ||
+        serval_fountain_random_repair_index_packet_bytes(ridx) != 17u ||
+        serval_fountain_random_repair_index_mode(ridx, &qmode) != SERVAL_STATUS_OK ||
+        qmode != SERVAL_RANDOM_REPAIR_INDEX_BALANCED) {
+        rc = 175;
+        goto cleanup;
+    }
+    if (serval_fountain_random_repair_index_emit_repair(
+            ridx, 70000u, rep_idx, sizeof(rep_idx), &w_idx, pool, scratch + 1u, sc_idx_emit) != SERVAL_STATUS_OK ||
+        w_idx != 20u || memcmp(rep_a, rep_idx, 20u) != 0) {
+        rc = 176;
+        goto cleanup;
+    }
+
+    /* 7.4a: K+1 verify_extra_packet (valid, corrupted, duplicate canonical) reusing pre-emitted rep_a */
+    if (serval_fountain_decoder_create(16u, 17u, &cfg, &dec) != SERVAL_STATUS_OK) { rc = 177; goto cleanup; }
+    for (i = 0u; i < 16u; ++i) {
+        size_t plen = serval_fountain_packet_wire_bytes(17u, 16u, pids[i]);
+        if (serval_fountain_decoder_add_packet(dec, pids[i], rx_ptrs[i], plen) != SERVAL_STATUS_OK) {
+            rc = 178;
+            goto cleanup;
+        }
+    }
+    memcpy(rep_extra, rep_a, w_a);
+    w_ex = w_a;
+    consistent = 77;
+    if (serval_fountain_decoder_verify_extra_packet(
+            dec, serval_fountain_repair_packet_id(16u, 70000u), rep_extra, w_ex,
+            &consistent, pool, scratch + 1u, sc_ver) != SERVAL_STATUS_OK || consistent != 1) {
+        rc = 180;
+        goto cleanup;
+    }
+    rep_extra[3] ^= 0x04u;
+    consistent = 77;
+    if (serval_fountain_decoder_verify_extra_packet(
+            dec, serval_fountain_repair_packet_id(16u, 70000u), rep_extra, w_ex,
+            &consistent, pool, scratch + 1u, sc_ver) != SERVAL_STATUS_INVALID_ARGUMENT || consistent != 0) {
+        rc = 181;
+        goto cleanup;
+    }
+    consistent = 77;
+    if (serval_fountain_decoder_verify_extra_packet(
+            dec, pids[0], rx_ptrs[0], 17u, &consistent, NULL, scratch + 1u, sc_ver) != SERVAL_STATUS_DUPLICATE_PACKET ||
+        consistent != 77) {
+        rc = 182;
+        goto cleanup;
+    }
+
+    /* 7.5a: FountainDecodePlan create + accessors + decode_stripe (nullable surviving) + contiguous */
+    if (serval_fountain_decode_plan_create(
+            16u, pids, 16u, &plan_cfg, pool, scratch + 1u, sc_pinit, &plan) != SERVAL_STATUS_OK ||
+        serval_fountain_decode_plan_source_count(plan) != 16u ||
+        serval_fountain_decode_plan_domain_size(plan) != 16u ||
+        serval_fountain_decode_plan_input_packet_count(plan) != 16u ||
+        serval_fountain_decode_plan_lost_source_count(plan) != 6u ||
+        serval_fountain_decode_plan_active_tier(plan) != SERVAL_TIER_32) {
+        rc = 183;
+        goto cleanup;
+    }
+    sc_ptight = serval_fountain_decode_plan_plan_stripe_scratch_bytes(plan, 17u, 2u);
+    if (sc_ptight == 0u || sc_ptight > sc_pstr) { rc = 184; goto cleanup; }
+
+    memset(out_buf, 0xA5, sizeof(out_buf));
+    for (i = 0u; i < 16u; ++i) {
+        out_ptrs[i] = (i == 0u) ? NULL : (out_buf + i * 17u);
+    }
+    memset(&dstats, 0xCC, sizeof(dstats));
+    if (serval_fountain_decode_plan_decode_stripe(
+            plan, 17u, rx_ptrs, NULL, 16u, out_ptrs, 16u, pool, scratch + 1u, sc_ptight, &dstats) != SERVAL_STATUS_OK ||
+        memcmp(src + 17u, out_buf + 17u, 15u * 17u) != 0 ||
+        dstats.lost_source_count != 6u || dstats.reserved != 0u ||
+        serval_fountain_decode_plan_dense_block_count(plan) != dstats.dense_block_count ||
+        serval_fountain_decode_plan_sparse_repair_count(plan) != dstats.sparse_repair_count) {
+        rc = 185;
+        goto cleanup;
+    }
+
+    memset(out_buf, 0, sizeof(out_buf));
+    memset(&dstats, 0xCC, sizeof(dstats));
+    if (serval_fountain_decode_plan_decode_stripe_contiguous(
+            plan, 17u, rx_buf, sizeof(rx_buf), 20u, NULL, 16u,
+            out_buf, sizeof(out_buf), 17u, pool, scratch + 1u, sc_ptight, &dstats) != SERVAL_STATUS_OK ||
+        memcmp(src, out_buf, sizeof(src)) != 0 ||
+        dstats.lost_source_count != 6u || dstats.reserved != 0u ||
+        serval_fountain_decode_plan_dense_block_count(plan) != dstats.dense_block_count ||
+        serval_fountain_decode_plan_sparse_repair_count(plan) != dstats.sparse_repair_count) {
+        rc = 186;
+        goto cleanup;
+    }
+
+cleanup:
+    free(scratch);
+    if (plan != NULL && serval_fountain_decode_plan_destroy(plan) != SERVAL_STATUS_OK && rc == 0) { rc = 187; }
+    if (dec != NULL && serval_fountain_decoder_destroy(dec) != SERVAL_STATUS_OK && rc == 0) { rc = 188; }
+    if (ridx != NULL && serval_fountain_random_repair_index_destroy(ridx) != SERVAL_STATUS_OK && rc == 0) { rc = 189; }
+    if (enc_inc != NULL && serval_fountain_encoder_destroy(enc_inc) != SERVAL_STATUS_OK && rc == 0) { rc = 190; }
+    if (enc_base != NULL && serval_fountain_encoder_destroy(enc_base) != SERVAL_STATUS_OK && rc == 0) { rc = 191; }
+    if (pool != NULL && serval_thread_pool_destroy(pool) != SERVAL_STATUS_OK && rc == 0) { rc = 192; }
+    return rc;
+}
+
 int main(void) {
     int rc = check_abi_and_fountain();
     if (rc != 0) {
@@ -1692,6 +2589,21 @@ int main(void) {
     rc = check_wave2_c99();
     if (rc != 0) {
         fprintf(stderr, \"C smoke wave2 failed: %d\\n\", rc);
+        return rc;
+    }
+    rc = check_wave_b3d_c99();
+    if (rc != 0) {
+        fprintf(stderr, \"C smoke wave_b3d failed: %d\\n\", rc);
+        return rc;
+    }
+    rc = check_wave_c25_framing_c99();
+    if (rc != 0) {
+        fprintf(stderr, \"C smoke wave_c25_framing failed: %d\\n\", rc);
+        return rc;
+    }
+    rc = check_wave_d_c99();
+    if (rc != 0) {
+        fprintf(stderr, \"C smoke wave_d failed: %d\\n\", rc);
         return rc;
     }
     printf(\"serval C smoke: PASS (abi=%u, ver=%s, isa=%s)\\n\",
@@ -1720,6 +2632,14 @@ int main(void) {
         endif()
     endif()
 
+    # Derive C-compiler baseline flags from CMAKE_C_COMPILER_ID BEFORE architecture
+    # wrapping (handles mixed CXX=g++/CC=clang, CXX=clang++/CC=gcc, clang-cl/MSVC,
+    # _cr_x86_other, and Apple universal SHELL:-Xarch_* cleanly).
+    _cr_compute_baseline_flags("${CMAKE_C_COMPILER_ID}"
+        _serval_c_c_baseline_src_flags
+        _serval_c_c_baseline_flags
+    )
+
     # Strict C99 consumer test (shared library)
     add_executable(test_c_api_c99 "${_serval_c_smoke_src}")
     set_target_properties(test_c_api_c99 PROPERTIES
@@ -1729,7 +2649,7 @@ int main(void) {
     )
     target_compile_options(test_c_api_c99 PRIVATE
         ${_serval_c_warn_flags}
-        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
+        ${_serval_c_c_baseline_flags}
     )
     target_link_libraries(test_c_api_c99 PRIVATE serval_shared)
     add_test(NAME test_c_api_c99 COMMAND test_c_api_c99)
@@ -1745,7 +2665,7 @@ int main(void) {
     )
     target_compile_options(test_c_api_c99_static PRIVATE
         ${_serval_c_warn_flags}
-        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
+        ${_serval_c_c_baseline_flags}
     )
     target_link_libraries(test_c_api_c99_static PRIVATE serval_c)
     add_test(NAME test_c_api_c99_static COMMAND test_c_api_c99_static)
@@ -1759,7 +2679,7 @@ int main(void) {
     )
     target_compile_options(test_c_api_c11 PRIVATE
         ${_serval_c_warn_flags}
-        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
+        ${_serval_c_c_baseline_flags}
     )
     target_link_libraries(test_c_api_c11 PRIVATE serval_shared)
     add_test(NAME test_c_api_c11 COMMAND test_c_api_c11)
@@ -1776,7 +2696,7 @@ int main(void) {
         target_compile_options(test_c_api_c99_short_enums PRIVATE
             ${_serval_c_warn_flags}
             -fshort-enums
-            ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
+            ${_serval_c_c_baseline_flags}
         )
         target_link_libraries(test_c_api_c99_short_enums PRIVATE serval_shared)
         add_test(NAME test_c_api_c99_short_enums COMMAND test_c_api_c99_short_enums)

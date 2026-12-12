@@ -10,7 +10,34 @@
 
 #include "kernels/kernels.hpp"
 
+#include <atomic>
+#include <cstdint>
+
 namespace serval {
+
+namespace detail {
+extern std::atomic<uintptr_t> g_active_kernel_table;
+}  // namespace detail
+
+namespace {
+
+static_assert(alignof(KernelTable) >= 2u,
+              "KernelTable pointer low bit must be 0 for tagged-sentinel caching");
+static_assert(std::atomic<uintptr_t>::is_always_lock_free,
+              "KernelTable pointer cache requires lock-free std::atomic<uintptr_t>");
+
+[[nodiscard]] const KernelTable& resolve_and_cache_kernels(uintptr_t sentinel) noexcept {
+    const KernelTable& kt = get_kernels_for_isa(active_isa());
+    uintptr_t expected = sentinel;
+    (void)detail::g_active_kernel_table.compare_exchange_strong(
+        expected,
+        reinterpret_cast<uintptr_t>(&kt),
+        std::memory_order_release,
+        std::memory_order_relaxed);
+    return kt;
+}
+
+}  // namespace
 
 const KernelTable& get_kernels_for_isa(IsaLevel isa) noexcept {
     switch (isa) {
@@ -71,7 +98,11 @@ const KernelTable& get_kernels_for_isa(IsaLevel isa) noexcept {
 }
 
 const KernelTable& get_kernels() noexcept {
-    return get_kernels_for_isa(active_isa());
+    const uintptr_t raw = detail::g_active_kernel_table.load(std::memory_order_acquire);
+    if ((raw & uintptr_t{1u}) == 0u) [[likely]] {
+        return *reinterpret_cast<const KernelTable*>(raw);
+    }
+    return resolve_and_cache_kernels(raw);
 }
 
 }  // namespace serval

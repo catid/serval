@@ -465,7 +465,7 @@ fn run() -> Result<(), ServalError> {
     };
 
     // Overflow-safe ceil((original_len + 8) / CHUNK_BYTES) for every u64 length (never forms
-    // `original_len + 8`): (len % chunk) + 8 <= chunk + 6 cannot overflow.
+    // `original_len + 8`): (len % chunk) + 8 <= chunk + 7 cannot overflow.
     let chunk_u64 = CHUNK_BYTES as u64;
     let total_chunks =
         original_len / chunk_u64 + ((original_len % chunk_u64) + 8 + chunk_u64 - 1) / chunk_u64;

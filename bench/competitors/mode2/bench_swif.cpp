@@ -80,6 +80,9 @@ void on_decoded_verify(void* context, void* new_symbol_buf, esi_t esi) {
 
 struct TimedCallbackCtx {
     const Mode2Trace* trace = nullptr;
+    RecoveryStage* stage = nullptr;
+    uint32_t pkt_bytes = 0;
+    bool copy_recovered = true;
     bool measure_burst = false;
     uint32_t recovered_total = 0;
     uint32_t burst_recovered = 0;
@@ -87,15 +90,22 @@ struct TimedCallbackCtx {
 
 void on_decoded_timed(void* context, void* new_symbol_buf, esi_t esi) {
     auto* ctx = static_cast<TimedCallbackCtx*>(context);
-    do_not_optimize_ptr(new_symbol_buf);
     const uint32_t seq = static_cast<uint32_t>(esi);
-    if (seq < ctx->trace->num_source_pkts && ctx->trace->source_dropped[seq]) {
+    const uint32_t slot = ctx->stage ? ctx->stage->slot_for(seq) : RecoveryStage::kNoSlot;
+    if (slot != RecoveryStage::kNoSlot) {
+        if (ctx->copy_recovered) {
+            std::memcpy(ctx->stage->slot_ptr(slot), new_symbol_buf, ctx->pkt_bytes);
+        } else {
+            do_not_optimize_ptr(new_symbol_buf);
+        }
         ++ctx->recovered_total;
         if (ctx->measure_burst &&
             seq >= ctx->trace->burst_start_seq && seq < ctx->trace->burst_end_seq)
         {
             ++ctx->burst_recovered;
         }
+    } else {
+        do_not_optimize_ptr(new_symbol_buf);
     }
 }
 
@@ -343,6 +353,8 @@ LatencyStats measure_repair_emit_latency(
 double run_decode_once(
     const PreEncodedStream& stream,
     const SourcePayloadStore& payloads,
+    RecoveryStage& stage,
+    bool copy_recovered,
     bool measure_burst,
     double* burst_us_out)
 {
@@ -351,8 +363,15 @@ double run_decode_once(
     const uint32_t S = payloads.pkt_bytes;
     const uint32_t burst_len = tr.burst_end_seq - tr.burst_start_seq;
 
+    if (copy_recovered) {
+        stage.poison();
+    }
+
     TimedCallbackCtx tctx;
     tctx.trace = &tr;
+    tctx.stage = &stage;
+    tctx.pkt_bytes = S;
+    tctx.copy_recovered = copy_recovered;
     tctx.measure_burst = measure_burst;
 
     swif_decoder_t* dec = swif_decoder_create(
@@ -412,6 +431,9 @@ double run_decode_once(
         std::fprintf(stderr, "[FATAL] swif timed decode recovered %u != %u\n",
                      tctx.recovered_total, tr.dropped_source_pkts);
         std::abort();
+    }
+    if (copy_recovered) {
+        stage.verify_all(payloads, "swif_timed_dec_memcmp");
     }
     if (measure_burst && burst_us_out) {
         if (!burst_done) {
@@ -548,6 +570,11 @@ Mode2Row benchmark_encode_only_when_decode_slow(
     row.num_source_pkts = hit->actual_src;
     row.num_repair_pkts = hit->emitted;
     row.recovered_pkts = 0;
+    row.per_worker_source_pkts = hit->actual_src;
+    row.per_worker_repair_pkts = hit->emitted;
+    row.per_worker_recovered_pkts = 0;
+    row.placement = "compact";
+    row.output_copy_mode = "encode_only";
     row.encode_mpps = hit->enc_mpps;
     row.encode_gbps = hit->enc_gbps;
     row.repair_emit_p50_us = hit->rep_p50_us;
@@ -571,7 +598,8 @@ Mode2Row benchmark_single_config(
     Mode2LossKind kind,
     uint32_t loss_param,
     bool burst_tail_mode,
-    bool verify_only)
+    bool verify_only,
+    bool copy_recovered)
 {
     const std::string pat_str = (kind == Mode2LossKind::Uniform) ? "uniform" : "burst";
     std::ostringstream lbl;
@@ -630,6 +658,11 @@ Mode2Row benchmark_single_config(
     row.num_source_pkts = stream.trace.num_source_pkts;
     row.num_repair_pkts = stream.trace.num_repair_pkts;
     row.recovered_pkts = stream.trace.dropped_source_pkts;
+    row.per_worker_source_pkts = stream.trace.num_source_pkts;
+    row.per_worker_repair_pkts = stream.trace.num_repair_pkts;
+    row.per_worker_recovered_pkts = stream.trace.dropped_source_pkts;
+    row.placement = "compact";
+    row.output_copy_mode = copy_mode_str(copy_recovered);
     row.verified = 1;
 
     std::ostringstream notes;
@@ -643,9 +676,12 @@ Mode2Row benchmark_single_config(
     row.notes = notes.str();
 
     if (verify_only) {
-        std::fprintf(stderr, "  [PASS] %s (src=%u rep=%u rec=%u extra=%u)\n",
-                     label.c_str(), row.num_source_pkts, row.num_repair_pkts,
-                     row.recovered_pkts, stream.extra_flush_repairs);
+        std::fprintf(stderr, "  [PASS] %s (src=%llu rep=%llu rec=%llu extra=%u)\n",
+                     label.c_str(),
+                     static_cast<unsigned long long>(row.num_source_pkts),
+                     static_cast<unsigned long long>(row.num_repair_pkts),
+                     static_cast<unsigned long long>(row.recovered_pkts),
+                     stream.extra_flush_repairs);
         return row;
     }
 
@@ -676,12 +712,15 @@ Mode2Row benchmark_single_config(
     row.repair_emit_p99_us = rep_stats.p99_us;
 
     // 3. Clean decode throughput + burst recovery latency
+    RecoveryStage stage;
+    stage.init(stream.trace, S);
+
     const bool is_burst = (kind == Mode2LossKind::Burst);
     std::vector<double> dec_samples;
     std::vector<double> burst_samples;
 
     double probe_burst = 0.0;
-    double first_us = run_decode_once(stream, payloads, is_burst, &probe_burst);
+    double first_us = run_decode_once(stream, payloads, stage, copy_recovered, is_burst, &probe_burst);
     dec_samples.push_back(first_us);
     if (is_burst) burst_samples.push_back(probe_burst);
 
@@ -693,7 +732,7 @@ Mode2Row benchmark_single_config(
         if (i >= min_s && accum_ms >= 400.0) break;
         if (i >= 2 && accum_ms >= 3000.0) break;
         double b_us = 0.0;
-        double d_us = run_decode_once(stream, payloads, is_burst, &b_us);
+        double d_us = run_decode_once(stream, payloads, stage, copy_recovered, is_burst, &b_us);
         dec_samples.push_back(d_us);
         if (is_burst) burst_samples.push_back(b_us);
         accum_ms += d_us * 1e-3;
@@ -713,64 +752,123 @@ Mode2Row benchmark_single_config(
     return row;
 }
 
-Mode2Row benchmark_multi_stream(int threads) {
+Mode2Row benchmark_multi_stream(
+    int threads,
+    const std::string& placement,
+    bool copy_recovered)
+{
     const uint32_t W = 128;
     const uint32_t S = 1408;
     const double repair_rate = 0.10;
     const uint32_t drop_pct = 5;
     const uint32_t nsrc = uniform_source_count(W, S);
 
+    const std::vector<int> phys_cpus = discover_physical_cpus();
+    const std::vector<int> pinned_cpus = (placement == "ccd_spread")
+        ? select_cpus_ccd_spread(phys_cpus, threads)
+        : select_cpus_compact(phys_cpus, threads);
+
     const Mode2Trace base_trace =
         generate_mode2_trace(W, repair_rate, Mode2LossKind::Uniform, drop_pct, nsrc);
 
+    // Allocate per-thread state descriptors; initialize payloads/streams INSIDE
+    // each pinned worker thread for true worker-local NUMA/L3 first-touch (B8).
     struct ThreadState {
         SourcePayloadStore payloads;
         PreEncodedStream stream;
+        RecoveryStage stage;
     };
     std::vector<ThreadState> states(static_cast<size_t>(threads));
-    for (int t = 0; t < threads; ++t) {
-        states[t].payloads.init(nsrc, S, mix_seed(0x501F7777ULL, t, W));
-        std::string lbl = "swif_mt_t" + std::to_string(t);
-        states[t].stream = build_and_verify_stream(base_trace, states[t].payloads, 16, 0.0, lbl);
-    }
 
     const int num_batches = 5;
     SpinBarrier barrier(threads);
     std::vector<double> enc_batch_us(num_batches, 0.0);
     std::vector<double> dec_batch_us(num_batches, 0.0);
+    std::atomic<int> pinned_ok{0};
 
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(threads));
     for (int t = 0; t < threads; ++t) {
         workers.emplace_back([&, t]() {
-            pin_current_thread_to_cpu(t);
-            const auto& st = states[t];
+            if (pin_current_thread_to_cpu_checked(pinned_cpus[static_cast<size_t>(t) % pinned_cpus.size()])) {
+                pinned_ok.fetch_add(1, std::memory_order_relaxed);
+            }
+            auto& st = states[t];
+            st.payloads.init(nsrc, S, mix_seed(0x501F7777ULL, t, W));
+            std::string lbl = "swif_mt_t" + std::to_string(t);
+            st.stream = build_and_verify_stream(base_trace, st.payloads, 16, 0.0, lbl);
+            st.stage.init(st.stream.trace, S);
             AlignedBuffer rep_scratch(S, 64);
 
             // Warmup
             run_encode_once(st.stream.trace, st.payloads, rep_scratch);
-            run_decode_once(st.stream, st.payloads, false, nullptr);
+            run_decode_once(st.stream, st.payloads, st.stage, copy_recovered, false, nullptr);
 
             for (int b = 0; b < num_batches; ++b) {
-                barrier.arrive_and_wait();
-                auto t0 = Clock::now();
+                const auto t0 = barrier.arrive_and_wait();
                 run_encode_once(st.stream.trace, st.payloads, rep_scratch);
-                barrier.arrive_and_wait();
-                auto t1 = Clock::now();
+                const auto t1 = barrier.arrive_and_wait();
                 if (t == 0) enc_batch_us[b] = elapsed_us(t0, t1);
             }
 
+            // Timed decode batches (P1-1: create & poison before barrier; release & verify strictly after barrier)
             for (int b = 0; b < num_batches; ++b) {
-                barrier.arrive_and_wait();
-                auto t0 = Clock::now();
-                run_decode_once(st.stream, st.payloads, false, nullptr);
-                barrier.arrive_and_wait();
-                auto t1 = Clock::now();
+                if (copy_recovered) st.stage.poison();
+                const auto& tr = st.stream.trace;
+                TimedCallbackCtx tctx;
+                tctx.trace = &tr;
+                tctx.stage = &st.stage;
+                tctx.pkt_bytes = S;
+                tctx.copy_recovered = copy_recovered;
+                tctx.measure_burst = false;
+
+                swif_decoder_t* dec = swif_decoder_create(
+                    SWIF_CODEPOINT_RLC_GF_256_FULL_DENSITY_CODEC, 0, S, W, 2u * W);
+                if (!dec) std::abort();
+                if (swif_decoder_set_callback_functions(dec, nullptr, nullptr, &on_decoded_timed, &tctx) != SWIF_STATUS_OK) {
+                    std::abort();
+                }
+
+                const auto t0 = barrier.arrive_and_wait();
+                for (const auto& ev : tr.events) {
+                    if (!ev.is_repair) {
+                        if (!ev.dropped) {
+                            if (swif_decoder_decode_with_new_source_symbol(
+                                    dec, const_cast<uint8_t*>(st.payloads.ptr(ev.seq)), ev.seq) != SWIF_STATUS_OK) {
+                                std::abort();
+                            }
+                        }
+                    } else if (!ev.dropped) {
+                        const auto& pr = st.stream.repairs[ev.seq];
+                        feed_swif_repair_to_decoder(
+                            dec, pr, const_cast<uint8_t*>(st.stream.repair_arena.data() + pr.offset));
+                    }
+                }
+                if (tctx.recovered_total != tr.dropped_source_pkts) std::abort();
+                const auto t1 = barrier.arrive_and_wait();
+                swif_decoder_release(dec);
+                if (copy_recovered) {
+                    st.stage.verify_all(st.payloads, "swif_mt_dec_memcmp");
+                }
                 if (t == 0) dec_batch_us[b] = elapsed_us(t0, t1);
             }
         });
     }
     for (auto& w : workers) w.join();
+
+#ifdef __linux__
+    if (pinned_ok.load(std::memory_order_relaxed) != threads) {
+        Mode2Row err = make_status_row(
+            kCodecName, kVariantName, kIsaName, threads, W, S, repair_rate, "uniform", drop_pct,
+            "error",
+            "placement=" + placement + ";pin_failed=" +
+                std::to_string(threads - pinned_ok.load(std::memory_order_relaxed)) + "/" +
+                std::to_string(threads),
+            copy_recovered);
+        err.placement = placement;
+        return err;
+    }
+#endif
 
     LatencyStats enc_st = compute_stats(enc_batch_us);
     LatencyStats dec_st = compute_stats(dec_batch_us);
@@ -793,9 +891,14 @@ Mode2Row benchmark_multi_stream(int threads) {
     row.loss_pattern = "uniform";
     row.loss_param = drop_pct;
     row.status = "ok";
-    row.num_source_pkts = static_cast<uint32_t>(agg_src);
-    row.num_repair_pkts = static_cast<uint32_t>(agg_rep);
-    row.recovered_pkts = static_cast<uint32_t>(agg_rec);
+    row.num_source_pkts = agg_src;
+    row.num_repair_pkts = agg_rep;
+    row.recovered_pkts = agg_rec;
+    row.per_worker_source_pkts = states[0].stream.trace.num_source_pkts;
+    row.per_worker_repair_pkts = static_cast<uint32_t>(agg_rep / static_cast<uint64_t>(threads));
+    row.per_worker_recovered_pkts = states[0].stream.trace.dropped_source_pkts;
+    row.placement = placement;
+    row.output_copy_mode = copy_mode_str(copy_recovered);
     row.encode_mpps = (enc_st.p50_us > 0.0)
         ? (static_cast<double>(agg_src + agg_rep) / enc_st.p50_us) : 0.0;
     row.encode_gbps = payload_gbps(agg_src * S, enc_st.p50_us);
@@ -803,7 +906,7 @@ Mode2Row benchmark_multi_stream(int threads) {
     row.decode_gbps = payload_gbps(agg_src * S, dec_st.p50_us);
     row.samples = enc_st.samples;
     row.verified = 1;
-    row.notes = "multi_stream_pinned_cores_0_to_" + std::to_string(threads - 1);
+    row.notes = "placement=" + placement + ";cpus=" + format_cpu_list(pinned_cpus);
     return row;
 }
 
@@ -811,42 +914,69 @@ Mode2Row benchmark_multi_stream(int threads) {
 
 int main(int argc, char** argv) {
     CliOptions opts = parse_cli(argc, argv);
-    pin_current_thread_to_cpu(0);
+    if (opts.prog_only || opts.has_prog_out || !opts.prog_out_path.empty() || opts.prog_append) {
+        std::fprintf(stderr,
+            "[FATAL] bench_swif does not implement --progressive-only/--progressive-out/--progressive-append\n");
+        return 1;
+    }
+    // Capture process-initial topology ONCE BEFORE pinning the main thread (P0-1)!
+    const CpuTopology& topo = initial_cpu_topology();
+    const std::vector<int>& phys_cpus = topo.phys_cpus;
+    pin_current_thread_to_cpu_checked(phys_cpus[0]);
 
     if (opts.verify_only) {
         std::fprintf(stderr, "[bench_swif] Running --verify-only memcmp gate...\n");
-        benchmark_single_config(128,  1408,  0.10, Mode2LossKind::Uniform, 5,  false, true);
-        benchmark_single_config(128,  1408,  0.25, Mode2LossKind::Uniform, 15, false, true);
-        benchmark_single_config(128,  1408,  0.25, Mode2LossKind::Burst,   16, false, true);
-        benchmark_single_config(128,  1408,  0.10, Mode2LossKind::Burst,   32, true,  true);
-        benchmark_single_config(128,  1408,  0.25, Mode2LossKind::Burst,   32, true,  true);
-        benchmark_single_config(128,  65536, 0.10, Mode2LossKind::Uniform, 5,  false, true);
-        benchmark_single_config(128,  65536, 0.25, Mode2LossKind::Uniform, 15, false, true);
-        benchmark_single_config(128,  65536, 0.25, Mode2LossKind::Burst,   16, false, true);
-        benchmark_single_config(128,  65536, 0.25, Mode2LossKind::Burst,   32, true,  true);
-        benchmark_single_config(1024, 1408,  0.10, Mode2LossKind::Uniform, 5,  false, true);
-        benchmark_single_config(1024, 1408,  0.25, Mode2LossKind::Uniform, 15, false, true);
-        benchmark_single_config(1024, 1408,  0.10, Mode2LossKind::Burst,   32, false, true);
+        benchmark_single_config(128,  1408,  0.10, Mode2LossKind::Uniform, 5,  false, true, opts.copy_recovered);
+        benchmark_single_config(128,  1408,  0.25, Mode2LossKind::Uniform, 15, false, true, opts.copy_recovered);
+        benchmark_single_config(128,  1408,  0.25, Mode2LossKind::Burst,   16, false, true, opts.copy_recovered);
+        benchmark_single_config(128,  1408,  0.10, Mode2LossKind::Burst,   32, true,  true, opts.copy_recovered);
+        benchmark_single_config(128,  1408,  0.25, Mode2LossKind::Burst,   32, true,  true, opts.copy_recovered);
+        benchmark_single_config(128,  65536, 0.10, Mode2LossKind::Uniform, 5,  false, true, opts.copy_recovered);
+        benchmark_single_config(128,  65536, 0.25, Mode2LossKind::Uniform, 15, false, true, opts.copy_recovered);
+        benchmark_single_config(128,  65536, 0.25, Mode2LossKind::Burst,   16, false, true, opts.copy_recovered);
+        benchmark_single_config(128,  65536, 0.25, Mode2LossKind::Burst,   32, true,  true, opts.copy_recovered);
+        benchmark_single_config(1024, 1408,  0.10, Mode2LossKind::Uniform, 5,  false, true, opts.copy_recovered);
+        benchmark_single_config(1024, 1408,  0.25, Mode2LossKind::Uniform, 15, false, true, opts.copy_recovered);
+        benchmark_single_config(1024, 1408,  0.10, Mode2LossKind::Burst,   32, false, true, opts.copy_recovered);
         // Verify encode-only fallback path cleanly on W=4096, S=1408
         Mode2Row enc_only = benchmark_encode_only_when_decode_slow(
             4096, 1408, 0.10, "uniform", 5, "verify_encode_only_path");
         std::fprintf(stderr, "  [PASS] swif_W4096_S1408_enc_only (enc=%.4f GB/s rep_p50=%.1f us)\n",
                      enc_only.encode_gbps, enc_only.repair_emit_p50_us);
-        Mode2Row mt = benchmark_multi_stream(2);
-        std::fprintf(stderr, "  [PASS] swif_mt_t2 (enc=%.3f GB/s dec=%.3f GB/s rec=%u)\n",
-                     mt.encode_gbps, mt.decode_gbps, mt.recovered_pkts);
+        bool verify_err = false;
+        Mode2Row mt = benchmark_multi_stream(2, "compact", opts.copy_recovered);
+        if (mt.status != "ok") verify_err = true;
+        std::fprintf(stderr, "  [%s] swif_mt_t2_compact (enc=%.3f GB/s dec=%.3f GB/s rec=%llu)\n",
+                     (mt.status == "ok") ? "PASS" : "FAIL",
+                     mt.encode_gbps, mt.decode_gbps, static_cast<unsigned long long>(mt.recovered_pkts));
+        if (opts.placement != "compact" && phys_cpus.size() >= 2u && topo.ccd_groups.size() > 1u) {
+            Mode2Row mts = benchmark_multi_stream(2, "ccd_spread", opts.copy_recovered);
+            if (mts.status != "ok") verify_err = true;
+            std::fprintf(stderr, "  [%s] swif_mt_t2_spread (enc=%.3f GB/s dec=%.3f GB/s rec=%llu)\n",
+                         (mts.status == "ok") ? "PASS" : "FAIL",
+                         mts.encode_gbps, mts.decode_gbps, static_cast<unsigned long long>(mts.recovered_pkts));
+        }
+        if (verify_err) {
+            std::fprintf(stderr, "[bench_swif] --verify-only FAILED\n");
+            return 1;
+        }
         std::fprintf(stderr, "[bench_swif] --verify-only PASSED (100%% memcmp verified)\n");
         return 0;
     }
 
     RowSink sink(opts.out_path, opts.append);
+    bool had_error = false;
+    auto emit_row = [&](const Mode2Row& row) {
+        if (row.status == "error") had_error = true;
+        sink.write(row);
+    };
 
     for (uint32_t S : matrix_payload_sizes()) {
         for (uint32_t W : matrix_window_widths()) {
             for (double r : matrix_repair_rates()) {
                 // 1. Uniform drops
                 const uint32_t drop_pct = uniform_drop_pct_for_rate(r);
-                sink.write(benchmark_single_config(W, S, r, Mode2LossKind::Uniform, drop_pct, false, false));
+                sink.write(benchmark_single_config(W, S, r, Mode2LossKind::Uniform, drop_pct, false, false, opts.copy_recovered));
 
                 // 2. Contiguous bursts
                 const uint32_t steady_cap = steady_burst_capacity(W, r);
@@ -854,11 +984,11 @@ int main(int argc, char** argv) {
                     if (E >= W) {
                         sink.write(make_status_row(
                             kCodecName, kVariantName, kIsaName, 1, W, S, r, "burst", E,
-                            "infeasible_window", "E>=W"));
+                            "infeasible_window", "E>=W", opts.copy_recovered));
                     } else if (E <= steady_cap) {
-                        sink.write(benchmark_single_config(W, S, r, Mode2LossKind::Burst, E, false, false));
+                        sink.write(benchmark_single_config(W, S, r, Mode2LossKind::Burst, E, false, false, opts.copy_recovered));
                     } else {
-                        sink.write(benchmark_single_config(W, S, r, Mode2LossKind::Burst, E, true, false));
+                        sink.write(benchmark_single_config(W, S, r, Mode2LossKind::Burst, E, true, false, opts.copy_recovered));
                     }
                 }
             }
@@ -866,9 +996,18 @@ int main(int argc, char** argv) {
     }
 
     // Multi-stream scaling on representative config (W=128, S=1408, 10% repair, 5% uniform loss)
-    for (int t : multi_stream_thread_counts()) {
-        sink.write(benchmark_multi_stream(t));
+    for (int t : multi_stream_thread_counts(static_cast<int>(phys_cpus.size()))) {
+        if (should_run_compact(opts.placement)) {
+            emit_row(benchmark_multi_stream(t, "compact", opts.copy_recovered));
+        }
+        if (should_run_ccd_spread(opts.placement, t, phys_cpus)) {
+            emit_row(benchmark_multi_stream(t, "ccd_spread", opts.copy_recovered));
+        }
     }
 
+    if (had_error) {
+        std::fprintf(stderr, "[bench_swif] FAILED: one or more configurations emitted status=error\n");
+        return 1;
+    }
     return 0;
 }

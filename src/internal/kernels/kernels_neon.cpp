@@ -17,7 +17,8 @@
 //       * PhiLCH16 Fused R4 hoists every live Karatsuba LUT pair before the loop: 9 pairs
 //         (18 Q regs) in the general case, 7 with Sub02 (GF8 tw02), 6 with Zero02 -> 0
 //         inner-loop LUT loads (exactly 8 data ldr q + 8 str q per 16 B iteration).
-//       * PhiLCH32 R2 hoists tm0+tm1 (6 LUT pairs = 12 Q regs) and streams tm2 (3 pairs).
+//       * PhiLCH32 R2-family kernels (bfly fwd/inv/OOP, lo-only, zero-hi, scale, mul_add)
+//         hoist all 9 Karatsuba LUT pairs (tm0+tm1+tm2 = 18 Q regs) -> 0 inner-loop LUT loads.
 //       * Cauchy matmul uses mandatory ARMv8.0-A PMULL.P8 (NO +crypto flag) with
 //         deferred mod-0x11B reduction ONCE per column tile (8/4/2/1-row GF8 panels,
 //         5/4/2/1-row GF16 panels, 2/1-row GF32 panels with GF8/GF16 fast-paths).
@@ -645,37 +646,6 @@ CHEETAH_FORCE_INLINE void neon_gf16_mac_hoisted(uint8x16_t& u0,
     NEON_PIN_VEC(u1);
 }
 
-// Streamed-table Karatsuba GF(2^16) MAC: loads 1 NeonTbl pair at a time behind a LICM barrier
-// so outer 12-Q-reg hoisted twiddles stay 100% spill-free across 32 Q registers.
-CHEETAH_FORCE_INLINE void neon_gf16_mac_streamed(uint8x16_t& u0,
-                                                 uint8x16_t& u1,
-                                                 uint8x16_t x0,
-                                                 uint8x16_t x1,
-                                                 const LocalTw16& tw,
-                                                 const NibblePair* tbl_base,
-                                                 uint8x16_t mask_0f) noexcept {
-    {
-        const NibblePair* e0 = &tbl_base[tw.k0];
-        NEON_PIN_PTR(e0);
-        const NeonTbl t0{vld1q_u8(e0->lo), vld1q_u8(e0->hi)};
-        const uint8x16_t p0 = neon_gf_mul_vec(x0, t0, mask_0f);
-        u0 = veorq_u8(u0, p0);
-        u1 = veorq_u8(u1, p0);
-    }
-    {
-        const NibblePair* e1 = &tbl_base[tw.k1];
-        NEON_PIN_PTR(e1);
-        const NeonTbl t1{vld1q_u8(e1->lo), vld1q_u8(e1->hi)};
-        u0 = neon_gf_mul_xor_vec(u0, x1, t1, mask_0f);
-    }
-    {
-        const NibblePair* e2 = &tbl_base[tw.k2];
-        NEON_PIN_PTR(e2);
-        const NeonTbl t2{vld1q_u8(e2->lo), vld1q_u8(e2->hi)};
-        u1 = neon_gf_mul_xor_vec(u1, veorq_u8(x0, x1), t2, mask_0f);
-    }
-}
-
 // Baseline ARMv8.0-A PMULL.P8 (mandatory ASIMD, NO +crypto!) + Deferred 0x11B Reduction.
 CHEETAH_FORCE_INLINE poly8x16_t neon_dup_p8(uint8_t c) noexcept {
     return vreinterpretq_p8_u8(vdupq_n_u8(c));
@@ -961,28 +931,30 @@ CHEETAH_NOINLINE void neon_scale_gf32_general(uint8_t* d0,
                                               uint32_t raw_c,
                                               size_t nbytes) noexcept {
     const NibblePair* tbl_base = kNibbleTbl.entry;
-    const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
-    const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     size_t i = 0u;
-    for (; nbytes - i >= 16u; i += 16u) {
-        const uint8x16_t a0 = vld1q_u8(s0 + i);
-        const uint8x16_t a1 = vld1q_u8(s1 + i);
-        const uint8x16_t a2 = vld1q_u8(s2 + i);
-        const uint8x16_t a3 = vld1q_u8(s3 + i);
-        uint8x16_t p0_0, p0_1;
-        neon_gf16_mul_hoisted(a0, a1, tm0, mask_0f, p0_0, p0_1);
-        uint8x16_t c0 = p0_0;
-        uint8x16_t c1 = p0_1;
-        uint8x16_t c2 = p0_0;
-        uint8x16_t c3 = p0_1;
-        neon_gf16_mac_hoisted(c0, c1, a2, a3, tm1, mask_0f);
-        vst1q_u8(d0 + i, c0);
-        vst1q_u8(d1 + i, c1);
-        neon_gf16_mac_streamed(c2, c3, veorq_u8(a0, a2), veorq_u8(a1, a3), tw.m2, tbl_base,
-                               mask_0f);
-        vst1q_u8(d2 + i, c2);
-        vst1q_u8(d3 + i, c3);
+    if (nbytes >= 16u) {  // 1..15 B rows skip all 18 LUT loads and run the scalar tail
+        const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
+        const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
+        const NeonTw16Tbl tm2 = neon_load_tw16(tbl_base, tw.m2);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; nbytes - i >= 16u; i += 16u) {
+            const uint8x16_t a0 = vld1q_u8(s0 + i);
+            const uint8x16_t a1 = vld1q_u8(s1 + i);
+            const uint8x16_t a2 = vld1q_u8(s2 + i);
+            const uint8x16_t a3 = vld1q_u8(s3 + i);
+            uint8x16_t p0_0, p0_1;
+            neon_gf16_mul_hoisted(a0, a1, tm0, mask_0f, p0_0, p0_1);
+            uint8x16_t c0 = p0_0;
+            uint8x16_t c1 = p0_1;
+            uint8x16_t c2 = p0_0;
+            uint8x16_t c3 = p0_1;
+            neon_gf16_mac_hoisted(c0, c1, a2, a3, tm1, mask_0f);
+            vst1q_u8(d0 + i, c0);
+            vst1q_u8(d1 + i, c1);
+            neon_gf16_mac_hoisted(c2, c3, veorq_u8(a0, a2), veorq_u8(a1, a3), tm2, mask_0f);
+            vst1q_u8(d2 + i, c2);
+            vst1q_u8(d3 + i, c3);
+        }
     }
     for (; i < nbytes; ++i) {
         const uint32_t p = gf32_mul_lut(local_gf32_pack4(s0[i], s1[i], s2[i], s3[i]), raw_c);
@@ -1033,28 +1005,30 @@ CHEETAH_NOINLINE void neon_mul_add_gf32_general(uint8_t* d0,
                                                 uint32_t raw_c,
                                                 size_t nbytes) noexcept {
     const NibblePair* tbl_base = kNibbleTbl.entry;
-    const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
-    const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     size_t i = 0u;
-    for (; nbytes - i >= 16u; i += 16u) {
-        const uint8x16_t a0 = vld1q_u8(s0 + i);
-        const uint8x16_t a1 = vld1q_u8(s1 + i);
-        const uint8x16_t a2 = vld1q_u8(s2 + i);
-        const uint8x16_t a3 = vld1q_u8(s3 + i);
-        uint8x16_t p0_0, p0_1;
-        neon_gf16_mul_hoisted(a0, a1, tm0, mask_0f, p0_0, p0_1);
-        uint8x16_t c0 = p0_0;
-        uint8x16_t c1 = p0_1;
-        uint8x16_t c2 = p0_0;
-        uint8x16_t c3 = p0_1;
-        neon_gf16_mac_hoisted(c0, c1, a2, a3, tm1, mask_0f);
-        vst1q_u8(d0 + i, veorq_u8(vld1q_u8(d0 + i), c0));
-        vst1q_u8(d1 + i, veorq_u8(vld1q_u8(d1 + i), c1));
-        neon_gf16_mac_streamed(c2, c3, veorq_u8(a0, a2), veorq_u8(a1, a3), tw.m2, tbl_base,
-                               mask_0f);
-        vst1q_u8(d2 + i, veorq_u8(vld1q_u8(d2 + i), c2));
-        vst1q_u8(d3 + i, veorq_u8(vld1q_u8(d3 + i), c3));
+    if (nbytes >= 16u) {  // 1..15 B rows skip all 18 LUT loads and run the scalar tail
+        const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
+        const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
+        const NeonTw16Tbl tm2 = neon_load_tw16(tbl_base, tw.m2);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; nbytes - i >= 16u; i += 16u) {
+            const uint8x16_t a0 = vld1q_u8(s0 + i);
+            const uint8x16_t a1 = vld1q_u8(s1 + i);
+            const uint8x16_t a2 = vld1q_u8(s2 + i);
+            const uint8x16_t a3 = vld1q_u8(s3 + i);
+            uint8x16_t p0_0, p0_1;
+            neon_gf16_mul_hoisted(a0, a1, tm0, mask_0f, p0_0, p0_1);
+            uint8x16_t c0 = p0_0;
+            uint8x16_t c1 = p0_1;
+            uint8x16_t c2 = p0_0;
+            uint8x16_t c3 = p0_1;
+            neon_gf16_mac_hoisted(c0, c1, a2, a3, tm1, mask_0f);
+            vst1q_u8(d0 + i, veorq_u8(vld1q_u8(d0 + i), c0));
+            vst1q_u8(d1 + i, veorq_u8(vld1q_u8(d1 + i), c1));
+            neon_gf16_mac_hoisted(c2, c3, veorq_u8(a0, a2), veorq_u8(a1, a3), tm2, mask_0f);
+            vst1q_u8(d2 + i, veorq_u8(vld1q_u8(d2 + i), c2));
+            vst1q_u8(d3 + i, veorq_u8(vld1q_u8(d3 + i), c3));
+        }
     }
     for (; i < nbytes; ++i) {
         const uint32_t p = gf32_mul_lut(local_gf32_pack4(s0[i], s1[i], s2[i], s3[i]), raw_c);
@@ -1633,8 +1607,8 @@ void neon_r2_inv_zero_hi_gf16(uint8_t* x0,
     }
 }
 
-// GF(2^32) Radix-2 butterflies: hoist tm0+tm1 (6 Karatsuba LUT pairs = 12 Q regs) and stream
-// tm2 (3 pairs) per vector + staged loads.
+// GF(2^32) Radix-2 butterflies: hoist all 9 Karatsuba LUT pairs (tm0+tm1+tm2 = 18 Q regs) next
+// to mask_0f, up to 8 data and 2-3 scratch Q regs (<= 31/32) -> 0 inner-loop LUT loads.
 CHEETAH_NOINLINE void neon_bfly_r2_fwd_gf32_general(uint8_t* x0,
                                                     uint8_t* x1,
                                                     uint8_t* x2,
@@ -1647,36 +1621,38 @@ CHEETAH_NOINLINE void neon_bfly_r2_fwd_gf32_general(uint8_t* x0,
                                                     uint32_t raw_w,
                                                     size_t nbytes) noexcept {
     const NibblePair* tbl_base = kNibbleTbl.entry;
-    const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
-    const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     size_t i = 0u;
-    for (; nbytes - i >= 16u; i += 16u) {
-        const uint8x16_t vy0 = vld1q_u8(y0 + i);
-        const uint8x16_t vy1 = vld1q_u8(y1 + i);
-        const uint8x16_t vy2 = vld1q_u8(y2 + i);
-        const uint8x16_t vy3 = vld1q_u8(y3 + i);
-        uint8x16_t p0_0, p0_1;
-        neon_gf16_mul_hoisted(vy0, vy1, tm0, mask_0f, p0_0, p0_1);
-        uint8x16_t c0 = p0_0;
-        uint8x16_t c1 = p0_1;
-        uint8x16_t c2 = p0_0;
-        uint8x16_t c3 = p0_1;
-        neon_gf16_mac_hoisted(c0, c1, vy2, vy3, tm1, mask_0f);
-        const uint8x16_t nx0 = veorq_u8(vld1q_u8(x0 + i), c0);
-        vst1q_u8(x0 + i, nx0);
-        vst1q_u8(y0 + i, veorq_u8(vy0, nx0));
-        const uint8x16_t nx1 = veorq_u8(vld1q_u8(x1 + i), c1);
-        vst1q_u8(x1 + i, nx1);
-        vst1q_u8(y1 + i, veorq_u8(vy1, nx1));
-        neon_gf16_mac_streamed(c2, c3, veorq_u8(vy0, vy2), veorq_u8(vy1, vy3), tw.m2, tbl_base,
-                               mask_0f);
-        const uint8x16_t nx2 = veorq_u8(vld1q_u8(x2 + i), c2);
-        vst1q_u8(x2 + i, nx2);
-        vst1q_u8(y2 + i, veorq_u8(vy2, nx2));
-        const uint8x16_t nx3 = veorq_u8(vld1q_u8(x3 + i), c3);
-        vst1q_u8(x3 + i, nx3);
-        vst1q_u8(y3 + i, veorq_u8(vy3, nx3));
+    if (nbytes >= 16u) {  // 1..15 B rows skip all 18 LUT loads and run the scalar tail
+        const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
+        const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
+        const NeonTw16Tbl tm2 = neon_load_tw16(tbl_base, tw.m2);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; nbytes - i >= 16u; i += 16u) {
+            const uint8x16_t vy0 = vld1q_u8(y0 + i);
+            const uint8x16_t vy1 = vld1q_u8(y1 + i);
+            const uint8x16_t vy2 = vld1q_u8(y2 + i);
+            const uint8x16_t vy3 = vld1q_u8(y3 + i);
+            uint8x16_t p0_0, p0_1;
+            neon_gf16_mul_hoisted(vy0, vy1, tm0, mask_0f, p0_0, p0_1);
+            uint8x16_t c0 = p0_0;
+            uint8x16_t c1 = p0_1;
+            uint8x16_t c2 = p0_0;
+            uint8x16_t c3 = p0_1;
+            neon_gf16_mac_hoisted(c0, c1, vy2, vy3, tm1, mask_0f);
+            const uint8x16_t nx0 = veorq_u8(vld1q_u8(x0 + i), c0);
+            vst1q_u8(x0 + i, nx0);
+            vst1q_u8(y0 + i, veorq_u8(vy0, nx0));
+            const uint8x16_t nx1 = veorq_u8(vld1q_u8(x1 + i), c1);
+            vst1q_u8(x1 + i, nx1);
+            vst1q_u8(y1 + i, veorq_u8(vy1, nx1));
+            neon_gf16_mac_hoisted(c2, c3, veorq_u8(vy0, vy2), veorq_u8(vy1, vy3), tm2, mask_0f);
+            const uint8x16_t nx2 = veorq_u8(vld1q_u8(x2 + i), c2);
+            vst1q_u8(x2 + i, nx2);
+            vst1q_u8(y2 + i, veorq_u8(vy2, nx2));
+            const uint8x16_t nx3 = veorq_u8(vld1q_u8(x3 + i), c3);
+            vst1q_u8(x3 + i, nx3);
+            vst1q_u8(y3 + i, veorq_u8(vy3, nx3));
+        }
     }
     for (; i < nbytes; ++i) {
         const uint32_t vx = local_gf32_pack4(x0[i], x1[i], x2[i], x3[i]);
@@ -1726,32 +1702,44 @@ CHEETAH_NOINLINE void neon_bfly_r2_inv_gf32_general(uint8_t* x0,
                                                     uint32_t raw_w,
                                                     size_t nbytes) noexcept {
     const NibblePair* tbl_base = kNibbleTbl.entry;
-    const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
-    const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     size_t i = 0u;
-    for (; nbytes - i >= 16u; i += 16u) {
-        const uint8x16_t ny0 = veorq_u8(vld1q_u8(x0 + i), vld1q_u8(y0 + i));
-        const uint8x16_t ny1 = veorq_u8(vld1q_u8(x1 + i), vld1q_u8(y1 + i));
-        const uint8x16_t ny2 = veorq_u8(vld1q_u8(x2 + i), vld1q_u8(y2 + i));
-        const uint8x16_t ny3 = veorq_u8(vld1q_u8(x3 + i), vld1q_u8(y3 + i));
-        vst1q_u8(y0 + i, ny0);
-        vst1q_u8(y1 + i, ny1);
-        vst1q_u8(y2 + i, ny2);
-        vst1q_u8(y3 + i, ny3);
-        uint8x16_t p0_0, p0_1;
-        neon_gf16_mul_hoisted(ny0, ny1, tm0, mask_0f, p0_0, p0_1);
-        uint8x16_t c0 = p0_0;
-        uint8x16_t c1 = p0_1;
-        uint8x16_t c2 = p0_0;
-        uint8x16_t c3 = p0_1;
-        neon_gf16_mac_hoisted(c0, c1, ny2, ny3, tm1, mask_0f);
-        vst1q_u8(x0 + i, veorq_u8(vld1q_u8(x0 + i), c0));
-        vst1q_u8(x1 + i, veorq_u8(vld1q_u8(x1 + i), c1));
-        neon_gf16_mac_streamed(c2, c3, veorq_u8(ny0, ny2), veorq_u8(ny1, ny3), tw.m2, tbl_base,
-                               mask_0f);
-        vst1q_u8(x2 + i, veorq_u8(vld1q_u8(x2 + i), c2));
-        vst1q_u8(x3 + i, veorq_u8(vld1q_u8(x3 + i), c3));
+    if (nbytes >= 16u) {  // 1..15 B rows skip all 18 LUT loads and run the scalar tail
+        const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
+        const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
+        const NeonTw16Tbl tm2 = neon_load_tw16(tbl_base, tw.m2);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; nbytes - i >= 16u; i += 16u) {
+            uint8x16_t ny0 = veorq_u8(vld1q_u8(x0 + i), vld1q_u8(y0 + i));
+            uint8x16_t ny1 = veorq_u8(vld1q_u8(x1 + i), vld1q_u8(y1 + i));
+            uint8x16_t ny2 = veorq_u8(vld1q_u8(x2 + i), vld1q_u8(y2 + i));
+            uint8x16_t ny3 = veorq_u8(vld1q_u8(x3 + i), vld1q_u8(y3 + i));
+            NEON_PIN_VEC(ny0);
+            NEON_PIN_VEC(ny1);
+            NEON_PIN_VEC(ny2);
+            NEON_PIN_VEC(ny3);
+            vst1q_u8(y0 + i, ny0);
+            vst1q_u8(y1 + i, ny1);
+            vst1q_u8(y2 + i, ny2);
+            vst1q_u8(y3 + i, ny3);
+            // Form the Karatsuba middle operands first so ny0/ny1 and ny2/ny3 die right after
+            // their products: peak 6 live data Q regs next to the 18 hoisted LUT + mask_0f.
+            // The pins stop +sha3 builds from re-deriving ny via EOR3 on the raw x/y loads
+            // (which would keep all 8 loads live and spill hoisted LUT registers).
+            const uint8x16_t s0 = veorq_u8(ny0, ny2);
+            const uint8x16_t s1 = veorq_u8(ny1, ny3);
+            uint8x16_t p0_0, p0_1;
+            neon_gf16_mul_hoisted(ny0, ny1, tm0, mask_0f, p0_0, p0_1);
+            uint8x16_t c0 = p0_0;
+            uint8x16_t c1 = p0_1;
+            uint8x16_t c2 = p0_0;
+            uint8x16_t c3 = p0_1;
+            neon_gf16_mac_hoisted(c0, c1, ny2, ny3, tm1, mask_0f);
+            vst1q_u8(x0 + i, veorq_u8(vld1q_u8(x0 + i), c0));
+            vst1q_u8(x1 + i, veorq_u8(vld1q_u8(x1 + i), c1));
+            neon_gf16_mac_hoisted(c2, c3, s0, s1, tm2, mask_0f);
+            vst1q_u8(x2 + i, veorq_u8(vld1q_u8(x2 + i), c2));
+            vst1q_u8(x3 + i, veorq_u8(vld1q_u8(x3 + i), c3));
+        }
     }
     for (; i < nbytes; ++i) {
         const uint32_t vx = local_gf32_pack4(x0[i], x1[i], x2[i], x3[i]);
@@ -1828,40 +1816,42 @@ CHEETAH_NOINLINE void neon_bfly_r2_fwd_oop_gf32_slab(const PlaneSlab& dst,
     }
     const NibblePair* tbl_base = kNibbleTbl.entry;
     const LocalTw32 tw = make_local_tw32(w);
-    const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
-    const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     uint8_t* dx[4] = {dst.p[0] + odx, dst.p[1] + odx, dst.p[2] + odx, dst.p[3] + odx};
     uint8_t* dy[4] = {dst.p[0] + ody, dst.p[1] + ody, dst.p[2] + ody, dst.p[3] + ody};
     const uint8_t* sx[4] = {src.p[0] + osx, src.p[1] + osx, src.p[2] + osx, src.p[3] + osx};
     const uint8_t* sy[4] = {src.p[0] + osy, src.p[1] + osy, src.p[2] + osy, src.p[3] + osy};
     size_t i = 0u;
-    for (; nbytes - i >= 16u; i += 16u) {
-        const uint8x16_t vy0 = vld1q_u8(sy[0] + i);
-        const uint8x16_t vy1 = vld1q_u8(sy[1] + i);
-        const uint8x16_t vy2 = vld1q_u8(sy[2] + i);
-        const uint8x16_t vy3 = vld1q_u8(sy[3] + i);
-        uint8x16_t p0_0, p0_1;
-        neon_gf16_mul_hoisted(vy0, vy1, tm0, mask_0f, p0_0, p0_1);
-        uint8x16_t c0 = p0_0;
-        uint8x16_t c1 = p0_1;
-        uint8x16_t c2 = p0_0;
-        uint8x16_t c3 = p0_1;
-        neon_gf16_mac_hoisted(c0, c1, vy2, vy3, tm1, mask_0f);
-        const uint8x16_t nx0 = veorq_u8(vld1q_u8(sx[0] + i), c0);
-        vst1q_u8(dx[0] + i, nx0);
-        vst1q_u8(dy[0] + i, veorq_u8(vy0, nx0));
-        const uint8x16_t nx1 = veorq_u8(vld1q_u8(sx[1] + i), c1);
-        vst1q_u8(dx[1] + i, nx1);
-        vst1q_u8(dy[1] + i, veorq_u8(vy1, nx1));
-        neon_gf16_mac_streamed(c2, c3, veorq_u8(vy0, vy2), veorq_u8(vy1, vy3), tw.m2, tbl_base,
-                               mask_0f);
-        const uint8x16_t nx2 = veorq_u8(vld1q_u8(sx[2] + i), c2);
-        vst1q_u8(dx[2] + i, nx2);
-        vst1q_u8(dy[2] + i, veorq_u8(vy2, nx2));
-        const uint8x16_t nx3 = veorq_u8(vld1q_u8(sx[3] + i), c3);
-        vst1q_u8(dx[3] + i, nx3);
-        vst1q_u8(dy[3] + i, veorq_u8(vy3, nx3));
+    if (nbytes >= 16u) {  // 1..15 B rows skip all 18 LUT loads and run the scalar tail
+        const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
+        const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
+        const NeonTw16Tbl tm2 = neon_load_tw16(tbl_base, tw.m2);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; nbytes - i >= 16u; i += 16u) {
+            const uint8x16_t vy0 = vld1q_u8(sy[0] + i);
+            const uint8x16_t vy1 = vld1q_u8(sy[1] + i);
+            const uint8x16_t vy2 = vld1q_u8(sy[2] + i);
+            const uint8x16_t vy3 = vld1q_u8(sy[3] + i);
+            uint8x16_t p0_0, p0_1;
+            neon_gf16_mul_hoisted(vy0, vy1, tm0, mask_0f, p0_0, p0_1);
+            uint8x16_t c0 = p0_0;
+            uint8x16_t c1 = p0_1;
+            uint8x16_t c2 = p0_0;
+            uint8x16_t c3 = p0_1;
+            neon_gf16_mac_hoisted(c0, c1, vy2, vy3, tm1, mask_0f);
+            const uint8x16_t nx0 = veorq_u8(vld1q_u8(sx[0] + i), c0);
+            vst1q_u8(dx[0] + i, nx0);
+            vst1q_u8(dy[0] + i, veorq_u8(vy0, nx0));
+            const uint8x16_t nx1 = veorq_u8(vld1q_u8(sx[1] + i), c1);
+            vst1q_u8(dx[1] + i, nx1);
+            vst1q_u8(dy[1] + i, veorq_u8(vy1, nx1));
+            neon_gf16_mac_hoisted(c2, c3, veorq_u8(vy0, vy2), veorq_u8(vy1, vy3), tm2, mask_0f);
+            const uint8x16_t nx2 = veorq_u8(vld1q_u8(sx[2] + i), c2);
+            vst1q_u8(dx[2] + i, nx2);
+            vst1q_u8(dy[2] + i, veorq_u8(vy2, nx2));
+            const uint8x16_t nx3 = veorq_u8(vld1q_u8(sx[3] + i), c3);
+            vst1q_u8(dx[3] + i, nx3);
+            vst1q_u8(dy[3] + i, veorq_u8(vy3, nx3));
+        }
     }
     for (; i < nbytes; ++i) {
         const uint32_t vx = local_gf32_pack4(sx[0][i], sx[1][i], sx[2][i], sx[3][i]);
@@ -1904,31 +1894,33 @@ CHEETAH_NOINLINE void neon_r2_lo_only_oop_gf32_slab(const PlaneSlab& dst,
     }
     const NibblePair* tbl_base = kNibbleTbl.entry;
     const LocalTw32 tw = make_local_tw32(w);
-    const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
-    const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     uint8_t* dp[4] = {dst.p[0] + od, dst.p[1] + od, dst.p[2] + od, dst.p[3] + od};
     const uint8_t* lp[4] = {src.p[0] + olo, src.p[1] + olo, src.p[2] + olo, src.p[3] + olo};
     const uint8_t* hp[4] = {src.p[0] + ohi, src.p[1] + ohi, src.p[2] + ohi, src.p[3] + ohi};
     size_t i = 0u;
-    for (; nbytes - i >= 16u; i += 16u) {
-        const uint8x16_t h0 = vld1q_u8(hp[0] + i);
-        const uint8x16_t h1 = vld1q_u8(hp[1] + i);
-        const uint8x16_t h2 = vld1q_u8(hp[2] + i);
-        const uint8x16_t h3 = vld1q_u8(hp[3] + i);
-        uint8x16_t p0_0, p0_1;
-        neon_gf16_mul_hoisted(h0, h1, tm0, mask_0f, p0_0, p0_1);
-        uint8x16_t c0 = p0_0;
-        uint8x16_t c1 = p0_1;
-        uint8x16_t c2 = p0_0;
-        uint8x16_t c3 = p0_1;
-        neon_gf16_mac_hoisted(c0, c1, h2, h3, tm1, mask_0f);
-        vst1q_u8(dp[0] + i, veorq_u8(vld1q_u8(lp[0] + i), c0));
-        vst1q_u8(dp[1] + i, veorq_u8(vld1q_u8(lp[1] + i), c1));
-        neon_gf16_mac_streamed(c2, c3, veorq_u8(h0, h2), veorq_u8(h1, h3), tw.m2, tbl_base,
-                               mask_0f);
-        vst1q_u8(dp[2] + i, veorq_u8(vld1q_u8(lp[2] + i), c2));
-        vst1q_u8(dp[3] + i, veorq_u8(vld1q_u8(lp[3] + i), c3));
+    if (nbytes >= 16u) {  // 1..15 B rows skip all 18 LUT loads and run the scalar tail
+        const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
+        const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
+        const NeonTw16Tbl tm2 = neon_load_tw16(tbl_base, tw.m2);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; nbytes - i >= 16u; i += 16u) {
+            const uint8x16_t h0 = vld1q_u8(hp[0] + i);
+            const uint8x16_t h1 = vld1q_u8(hp[1] + i);
+            const uint8x16_t h2 = vld1q_u8(hp[2] + i);
+            const uint8x16_t h3 = vld1q_u8(hp[3] + i);
+            uint8x16_t p0_0, p0_1;
+            neon_gf16_mul_hoisted(h0, h1, tm0, mask_0f, p0_0, p0_1);
+            uint8x16_t c0 = p0_0;
+            uint8x16_t c1 = p0_1;
+            uint8x16_t c2 = p0_0;
+            uint8x16_t c3 = p0_1;
+            neon_gf16_mac_hoisted(c0, c1, h2, h3, tm1, mask_0f);
+            vst1q_u8(dp[0] + i, veorq_u8(vld1q_u8(lp[0] + i), c0));
+            vst1q_u8(dp[1] + i, veorq_u8(vld1q_u8(lp[1] + i), c1));
+            neon_gf16_mac_hoisted(c2, c3, veorq_u8(h0, h2), veorq_u8(h1, h3), tm2, mask_0f);
+            vst1q_u8(dp[2] + i, veorq_u8(vld1q_u8(lp[2] + i), c2));
+            vst1q_u8(dp[3] + i, veorq_u8(vld1q_u8(lp[3] + i), c3));
+        }
     }
     for (; i < nbytes; ++i) {
         const uint32_t lv = local_gf32_pack4(lp[0][i], lp[1][i], lp[2][i], lp[3][i]);
@@ -1965,34 +1957,36 @@ void neon_r2_inv_zero_hi_gf32_slab(const PlaneSlab& slab,
     const uint32_t c = w ^ 1u;
     const NibblePair* tbl_base = kNibbleTbl.entry;
     const LocalTw32 tw = make_local_tw32(c);
-    const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
-    const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     uint8_t* xp[4] = {slab.p[0] + ox, slab.p[1] + ox, slab.p[2] + ox, slab.p[3] + ox};
     uint8_t* yp[4] = {slab.p[0] + oy, slab.p[1] + oy, slab.p[2] + oy, slab.p[3] + oy};
     size_t i = 0u;
-    for (; nbytes - i >= 16u; i += 16u) {
-        const uint8x16_t a0 = vld1q_u8(xp[0] + i);
-        const uint8x16_t a1 = vld1q_u8(xp[1] + i);
-        const uint8x16_t a2 = vld1q_u8(xp[2] + i);
-        const uint8x16_t a3 = vld1q_u8(xp[3] + i);
-        vst1q_u8(yp[0] + i, a0);
-        vst1q_u8(yp[1] + i, a1);
-        vst1q_u8(yp[2] + i, a2);
-        vst1q_u8(yp[3] + i, a3);
-        uint8x16_t p0_0, p0_1;
-        neon_gf16_mul_hoisted(a0, a1, tm0, mask_0f, p0_0, p0_1);
-        uint8x16_t c0 = p0_0;
-        uint8x16_t c1 = p0_1;
-        uint8x16_t c2 = p0_0;
-        uint8x16_t c3 = p0_1;
-        neon_gf16_mac_hoisted(c0, c1, a2, a3, tm1, mask_0f);
-        vst1q_u8(xp[0] + i, c0);
-        vst1q_u8(xp[1] + i, c1);
-        neon_gf16_mac_streamed(c2, c3, veorq_u8(a0, a2), veorq_u8(a1, a3), tw.m2, tbl_base,
-                               mask_0f);
-        vst1q_u8(xp[2] + i, c2);
-        vst1q_u8(xp[3] + i, c3);
+    if (nbytes >= 16u) {  // 1..15 B rows skip all 18 LUT loads and run the scalar tail
+        const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
+        const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
+        const NeonTw16Tbl tm2 = neon_load_tw16(tbl_base, tw.m2);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; nbytes - i >= 16u; i += 16u) {
+            const uint8x16_t a0 = vld1q_u8(xp[0] + i);
+            const uint8x16_t a1 = vld1q_u8(xp[1] + i);
+            const uint8x16_t a2 = vld1q_u8(xp[2] + i);
+            const uint8x16_t a3 = vld1q_u8(xp[3] + i);
+            vst1q_u8(yp[0] + i, a0);
+            vst1q_u8(yp[1] + i, a1);
+            vst1q_u8(yp[2] + i, a2);
+            vst1q_u8(yp[3] + i, a3);
+            uint8x16_t p0_0, p0_1;
+            neon_gf16_mul_hoisted(a0, a1, tm0, mask_0f, p0_0, p0_1);
+            uint8x16_t c0 = p0_0;
+            uint8x16_t c1 = p0_1;
+            uint8x16_t c2 = p0_0;
+            uint8x16_t c3 = p0_1;
+            neon_gf16_mac_hoisted(c0, c1, a2, a3, tm1, mask_0f);
+            vst1q_u8(xp[0] + i, c0);
+            vst1q_u8(xp[1] + i, c1);
+            neon_gf16_mac_hoisted(c2, c3, veorq_u8(a0, a2), veorq_u8(a1, a3), tm2, mask_0f);
+            vst1q_u8(xp[2] + i, c2);
+            vst1q_u8(xp[3] + i, c3);
+        }
     }
     for (; i < nbytes; ++i) {
         const uint8_t a0 = xp[0][i];
@@ -6940,10 +6934,317 @@ void neon_deriv_novel_plane(uint8_t* p0,
 }
 
 // ============================================================================
-// Pure-POD KernelTable Export
+// 11. Sparse-Regime Row-Wise GF(2^32) Primitives (Track W-2, ARM64 NEON)
+//     - scale_rows_gf32 / mul_add_rows_gf32: hoisted 18-LUT Q-reg SIMD paths
+//     - mac4_rows_gf32 / mac4_dual_rows_gf32: baseline ARMv8.0-A vmull_p8
+//       deferred-reduction fusion (8 widened accs + 1 mod-0x11B reduction per
+//       plane after all 4 terms -> 0 inner-loop LUT loads, 0 Q-reg spills!)
 // ============================================================================
 
-const KernelTable kNeonKernelTable{
+CHEETAH_FORCE_INLINE bool neon_slab4_valid(const PlaneSlab& s) noexcept {
+    return s.p[0] != nullptr && s.p[1] != nullptr && s.p[2] != nullptr && s.p[3] != nullptr;
+}
+
+CHEETAH_FORCE_INLINE bool neon_slab4_valid(const ConstPlaneSlab& s) noexcept {
+    return s.p[0] != nullptr && s.p[1] != nullptr && s.p[2] != nullptr && s.p[3] != nullptr;
+}
+
+void neon_scale_rows_gf32(PlaneSlab dst,
+                          ConstPlaneSlab src,
+                          uint32_t num_rows,
+                          const uint32_t* coeffs,
+                          size_t byte_begin,
+                          size_t byte_end) noexcept {
+    if (num_rows == 0u || byte_begin >= byte_end || coeffs == nullptr || !neon_slab4_valid(dst) ||
+        !neon_slab4_valid(src)) {
+        return;
+    }
+    const size_t nbytes = byte_end - byte_begin;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const size_t doff = static_cast<size_t>(r) * dst.row_stride + byte_begin;
+        const size_t soff = static_cast<size_t>(r) * src.row_stride + byte_begin;
+        neon_scale_gf32_slab(dst, doff, src, soff, coeffs[r], nbytes);
+    }
+}
+
+void neon_mul_add_rows_gf32(PlaneSlab dst,
+                            ConstPlaneSlab src,
+                            uint32_t num_rows,
+                            const uint32_t* coeffs,
+                            size_t byte_begin,
+                            size_t byte_end) noexcept {
+    if (num_rows == 0u || byte_begin >= byte_end || coeffs == nullptr || !neon_slab4_valid(dst) ||
+        !neon_slab4_valid(src)) {
+        return;
+    }
+    const size_t nbytes = byte_end - byte_begin;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const uint32_t c = coeffs[r];
+        if (c == 0u) continue;
+        const size_t doff = static_cast<size_t>(r) * dst.row_stride + byte_begin;
+        const size_t soff = static_cast<size_t>(r) * src.row_stride + byte_begin;
+        neon_mul_add_gf32_slab(dst, doff, src, soff, c, nbytes);
+    }
+}
+
+// Accumulate one GF(2^32) term into 8 widened unreduced PMULL.P8 accumulators.
+// Handles k==0, k==1 (zero-extended 8->16 bit lanes, LE/BE exact), GF8, GF16, and general GF32.
+CHEETAH_FORCE_INLINE void neon_gf32_pmull_acc_term(uint8x16_t& c0_lo,
+                                                   uint8x16_t& c0_hi,
+                                                   uint8x16_t& c1_lo,
+                                                   uint8x16_t& c1_hi,
+                                                   uint8x16_t& c2_lo,
+                                                   uint8x16_t& c2_hi,
+                                                   uint8x16_t& c3_lo,
+                                                   uint8x16_t& c3_hi,
+                                                   uint8x16_t a0,
+                                                   uint8x16_t a1,
+                                                   uint8x16_t a2,
+                                                   uint8x16_t a3,
+                                                   uint32_t k,
+                                                   const LocalTw32& tw) noexcept {
+    if (k == 0u) return;
+    if (k == 1u) {
+        c0_lo = veorq_u8(c0_lo, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(a0))));
+        c0_hi = veorq_u8(c0_hi, vreinterpretq_u8_u16(vmovl_high_u8(a0)));
+        c1_lo = veorq_u8(c1_lo, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(a1))));
+        c1_hi = veorq_u8(c1_hi, vreinterpretq_u8_u16(vmovl_high_u8(a1)));
+        c2_lo = veorq_u8(c2_lo, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(a2))));
+        c2_hi = veorq_u8(c2_hi, vreinterpretq_u8_u16(vmovl_high_u8(a2)));
+        c3_lo = veorq_u8(c3_lo, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(a3))));
+        c3_hi = veorq_u8(c3_hi, vreinterpretq_u8_u16(vmovl_high_u8(a3)));
+        return;
+    }
+    if ((k >> 8u) == 0u) {
+        const poly8x16_t vk = neon_dup_p8(static_cast<uint8_t>(k));
+        neon_pmull_p8_acc(c0_lo, c0_hi, vreinterpretq_p8_u8(a0), vk);
+        neon_pmull_p8_acc(c1_lo, c1_hi, vreinterpretq_p8_u8(a1), vk);
+        neon_pmull_p8_acc(c2_lo, c2_hi, vreinterpretq_p8_u8(a2), vk);
+        neon_pmull_p8_acc(c3_lo, c3_hi, vreinterpretq_p8_u8(a3), vk);
+        return;
+    }
+    if ((k >> 16u) == 0u) {
+        {
+            const poly8x16_t pa0 = vreinterpretq_p8_u8(a0);
+            const poly8x16_t pa1 = vreinterpretq_p8_u8(a1);
+            const poly8x16_t pa01 = vreinterpretq_p8_u8(veorq_u8(a0, a1));
+            neon_pmull_k16_acc_lowreg(c0_lo, c0_hi, c1_lo, c1_hi, pa0, pa1, pa01, tw.m0.k0,
+                                      tw.m0.k1, tw.m0.k2);
+        }
+        NEON_SCHED_BARRIER();
+        {
+            const poly8x16_t pa2 = vreinterpretq_p8_u8(a2);
+            const poly8x16_t pa3 = vreinterpretq_p8_u8(a3);
+            const poly8x16_t pa23 = vreinterpretq_p8_u8(veorq_u8(a2, a3));
+            neon_pmull_k16_acc_lowreg(c2_lo, c2_hi, c3_lo, c3_hi, pa2, pa3, pa23, tw.m0.k0,
+                                      tw.m0.k1, tw.m0.k2);
+        }
+        return;
+    }
+    {
+        const poly8x16_t pa0 = vreinterpretq_p8_u8(a0);
+        const poly8x16_t pa1 = vreinterpretq_p8_u8(a1);
+        const poly8x16_t pa01 = vreinterpretq_p8_u8(veorq_u8(a0, a1));
+        neon_pmull_k16_acc_dual(c0_lo, c0_hi, c1_lo, c1_hi, c2_lo, c2_hi, c3_lo, c3_hi, pa0, pa1,
+                                pa01, tw.m0.k0, tw.m0.k1, tw.m0.k2);
+        NEON_PIN_VEC(c0_lo);
+        NEON_PIN_VEC(c2_lo);
+    }
+    NEON_SCHED_BARRIER();
+    {
+        const poly8x16_t pa2 = vreinterpretq_p8_u8(a2);
+        const poly8x16_t pa3 = vreinterpretq_p8_u8(a3);
+        const poly8x16_t pa23 = vreinterpretq_p8_u8(veorq_u8(a2, a3));
+        neon_pmull_k16_acc_lowreg(c0_lo, c0_hi, c1_lo, c1_hi, pa2, pa3, pa23, tw.m1.k0, tw.m1.k1,
+                                  tw.m1.k2);
+        NEON_PIN_VEC(c0_lo);
+    }
+    NEON_SCHED_BARRIER();
+    {
+        a0 = veorq_u8(a0, a2);
+        a1 = veorq_u8(a1, a3);
+        const poly8x16_t ps0 = vreinterpretq_p8_u8(a0);
+        const poly8x16_t ps1 = vreinterpretq_p8_u8(a1);
+        const poly8x16_t ps01 = vreinterpretq_p8_u8(veorq_u8(a0, a1));
+        neon_pmull_k16_acc_lowreg(c2_lo, c2_hi, c3_lo, c3_hi, ps0, ps1, ps01, tw.m2.k0, tw.m2.k1,
+                                  tw.m2.k2);
+        NEON_PIN_VEC(c2_lo);
+    }
+}
+
+// Fused 4-way GF(2^32) row MAC using baseline ARMv8.0-A vmull_p8 deferred reduction:
+// accumulates all 4 terms into 8 widened Q-regs, then reduces mod 0x11B ONCE per plane.
+// Reads all 4 original inputs before storing each 16 B strip / scalar byte -> exact s0 == dst safe.
+CHEETAH_NOINLINE void neon_mac4_row_slice_gf32(uint8_t* const dp[4],
+                                               const uint8_t* const p0[4],
+                                               const uint8_t* const p1[4],
+                                               const uint8_t* const p2[4],
+                                               const uint8_t* const p3[4],
+                                               uint32_t k0,
+                                               uint32_t k1,
+                                               uint32_t k2,
+                                               uint32_t k3,
+                                               size_t nbytes) noexcept {
+    if ((k0 | k1 | k2 | k3) == 0u) {
+        for (uint32_t q = 0u; q < 4u; ++q) std::memset(dp[q], 0, nbytes);
+        return;
+    }
+    size_t i = 0u;
+    if (nbytes >= 16u) {
+        const LocalTw32 tw0 = ((k0 >> 8u) != 0u) ? make_local_tw32(k0) : LocalTw32{};
+        const LocalTw32 tw1 = ((k1 >> 8u) != 0u) ? make_local_tw32(k1) : LocalTw32{};
+        const LocalTw32 tw2 = ((k2 >> 8u) != 0u) ? make_local_tw32(k2) : LocalTw32{};
+        const LocalTw32 tw3 = ((k3 >> 8u) != 0u) ? make_local_tw32(k3) : LocalTw32{};
+        const NibblePair* red_p = &kNibbleTbl.entry[0x1Bu];
+        NEON_PIN_PTR(red_p);
+        const uint8x16_t red_lo = vld1q_u8(red_p->lo);
+        const uint8x16_t red_hi = vld1q_u8(red_p->hi);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; nbytes - i >= 16u; i += 16u) {
+            uint8x16_t c0_lo = vdupq_n_u8(0u), c0_hi = vdupq_n_u8(0u);
+            uint8x16_t c1_lo = vdupq_n_u8(0u), c1_hi = vdupq_n_u8(0u);
+            uint8x16_t c2_lo = vdupq_n_u8(0u), c2_hi = vdupq_n_u8(0u);
+            uint8x16_t c3_lo = vdupq_n_u8(0u), c3_hi = vdupq_n_u8(0u);
+            if (k0 != 0u) {
+                neon_gf32_pmull_acc_term(c0_lo, c0_hi, c1_lo, c1_hi, c2_lo, c2_hi, c3_lo, c3_hi,
+                                         vld1q_u8(p0[0] + i), vld1q_u8(p0[1] + i),
+                                         vld1q_u8(p0[2] + i), vld1q_u8(p0[3] + i), k0, tw0);
+            }
+            if (k1 != 0u) {
+                neon_gf32_pmull_acc_term(c0_lo, c0_hi, c1_lo, c1_hi, c2_lo, c2_hi, c3_lo, c3_hi,
+                                         vld1q_u8(p1[0] + i), vld1q_u8(p1[1] + i),
+                                         vld1q_u8(p1[2] + i), vld1q_u8(p1[3] + i), k1, tw1);
+            }
+            if (k2 != 0u) {
+                neon_gf32_pmull_acc_term(c0_lo, c0_hi, c1_lo, c1_hi, c2_lo, c2_hi, c3_lo, c3_hi,
+                                         vld1q_u8(p2[0] + i), vld1q_u8(p2[1] + i),
+                                         vld1q_u8(p2[2] + i), vld1q_u8(p2[3] + i), k2, tw2);
+            }
+            if (k3 != 0u) {
+                neon_gf32_pmull_acc_term(c0_lo, c0_hi, c1_lo, c1_hi, c2_lo, c2_hi, c3_lo, c3_hi,
+                                         vld1q_u8(p3[0] + i), vld1q_u8(p3[1] + i),
+                                         vld1q_u8(p3[2] + i), vld1q_u8(p3[3] + i), k3, tw3);
+            }
+            NEON_SCHED_BARRIER();
+            vst1q_u8(dp[0] + i, neon_reduce_pmull_p8(c0_lo, c0_hi, red_lo, red_hi, mask_0f));
+            vst1q_u8(dp[1] + i, neon_reduce_pmull_p8(c1_lo, c1_hi, red_lo, red_hi, mask_0f));
+            vst1q_u8(dp[2] + i, neon_reduce_pmull_p8(c2_lo, c2_hi, red_lo, red_hi, mask_0f));
+            vst1q_u8(dp[3] + i, neon_reduce_pmull_p8(c3_lo, c3_hi, red_lo, red_hi, mask_0f));
+        }
+    }
+    for (; i < nbytes; ++i) {
+        const uint32_t v0 =
+            (k0 != 0u) ? local_gf32_pack4(p0[0][i], p0[1][i], p0[2][i], p0[3][i]) : 0u;
+        const uint32_t v1 =
+            (k1 != 0u) ? local_gf32_pack4(p1[0][i], p1[1][i], p1[2][i], p1[3][i]) : 0u;
+        const uint32_t v2 =
+            (k2 != 0u) ? local_gf32_pack4(p2[0][i], p2[1][i], p2[2][i], p2[3][i]) : 0u;
+        const uint32_t v3 =
+            (k3 != 0u) ? local_gf32_pack4(p3[0][i], p3[1][i], p3[2][i], p3[3][i]) : 0u;
+        uint32_t acc = 0u;
+        if (k0 != 0u) acc ^= gf32_mul_lut(v0, k0);
+        if (k1 != 0u) acc ^= gf32_mul_lut(v1, k1);
+        if (k2 != 0u) acc ^= gf32_mul_lut(v2, k2);
+        if (k3 != 0u) acc ^= gf32_mul_lut(v3, k3);
+        dp[0][i] = static_cast<uint8_t>(acc & 0xFFu);
+        dp[1][i] = static_cast<uint8_t>((acc >> 8u) & 0xFFu);
+        dp[2][i] = static_cast<uint8_t>((acc >> 16u) & 0xFFu);
+        dp[3][i] = static_cast<uint8_t>(acc >> 24u);
+    }
+}
+
+void neon_mac4_rows_gf32(PlaneSlab dst,
+                         ConstPlaneSlab s0,
+                         ConstPlaneSlab s1,
+                         ConstPlaneSlab s2,
+                         ConstPlaneSlab s3,
+                         uint32_t num_rows,
+                         const uint32_t* c0,
+                         const uint32_t* c1,
+                         const uint32_t* c2,
+                         const uint32_t* c3,
+                         size_t byte_begin,
+                         size_t byte_end) noexcept {
+    if (num_rows == 0u || byte_begin >= byte_end || !neon_slab4_valid(dst) ||
+        !neon_slab4_valid(s0) || !neon_slab4_valid(s1) || !neon_slab4_valid(s2) ||
+        !neon_slab4_valid(s3) || c0 == nullptr || c1 == nullptr || c2 == nullptr ||
+        c3 == nullptr) {
+        return;
+    }
+    const size_t nbytes = byte_end - byte_begin;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const size_t od = static_cast<size_t>(r) * dst.row_stride + byte_begin;
+        const size_t o0 = static_cast<size_t>(r) * s0.row_stride + byte_begin;
+        const size_t o1 = static_cast<size_t>(r) * s1.row_stride + byte_begin;
+        const size_t o2 = static_cast<size_t>(r) * s2.row_stride + byte_begin;
+        const size_t o3 = static_cast<size_t>(r) * s3.row_stride + byte_begin;
+        uint8_t* const dp[4] = {dst.p[0] + od, dst.p[1] + od, dst.p[2] + od, dst.p[3] + od};
+        const uint8_t* const p0[4] = {s0.p[0] + o0, s0.p[1] + o0, s0.p[2] + o0, s0.p[3] + o0};
+        const uint8_t* const p1[4] = {s1.p[0] + o1, s1.p[1] + o1, s1.p[2] + o1, s1.p[3] + o1};
+        const uint8_t* const p2[4] = {s2.p[0] + o2, s2.p[1] + o2, s2.p[2] + o2, s2.p[3] + o2};
+        const uint8_t* const p3[4] = {s3.p[0] + o3, s3.p[1] + o3, s3.p[2] + o3, s3.p[3] + o3};
+        neon_mac4_row_slice_gf32(dp, p0, p1, p2, p3, c0[r], c1[r], c2[r], c3[r], nbytes);
+    }
+}
+
+void neon_mac4_dual_rows_gf32(PlaneSlab dst,
+                              ConstPlaneSlab s0,
+                              ConstPlaneSlab s1,
+                              ConstPlaneSlab s2,
+                              ConstPlaneSlab s3,
+                              uint32_t num_rows,
+                              const uint32_t* cL0,
+                              const uint32_t* cL1,
+                              const uint32_t* cL2,
+                              const uint32_t* cL3,
+                              const uint32_t* cR0,
+                              const uint32_t* cR1,
+                              const uint32_t* cR2,
+                              const uint32_t* cR3,
+                              size_t w,
+                              size_t r_off) noexcept {
+    if (num_rows == 0u || w == 0u || w > r_off || r_off > (~size_t{0u} - w) ||
+        !neon_slab4_valid(dst) || !neon_slab4_valid(s0) || !neon_slab4_valid(s1) ||
+        !neon_slab4_valid(s2) || !neon_slab4_valid(s3) || cL0 == nullptr || cL1 == nullptr ||
+        cL2 == nullptr || cL3 == nullptr || cR0 == nullptr || cR1 == nullptr || cR2 == nullptr ||
+        cR3 == nullptr) {
+        return;
+    }
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const size_t od = static_cast<size_t>(r) * dst.row_stride;
+        const size_t o0 = static_cast<size_t>(r) * s0.row_stride;
+        const size_t o1 = static_cast<size_t>(r) * s1.row_stride;
+        const size_t o2 = static_cast<size_t>(r) * s2.row_stride;
+        const size_t o3 = static_cast<size_t>(r) * s3.row_stride;
+        {
+            uint8_t* const dp[4] = {dst.p[0] + od, dst.p[1] + od, dst.p[2] + od, dst.p[3] + od};
+            const uint8_t* const p0[4] = {s0.p[0] + o0, s0.p[1] + o0, s0.p[2] + o0, s0.p[3] + o0};
+            const uint8_t* const p1[4] = {s1.p[0] + o1, s1.p[1] + o1, s1.p[2] + o1, s1.p[3] + o1};
+            const uint8_t* const p2[4] = {s2.p[0] + o2, s2.p[1] + o2, s2.p[2] + o2, s2.p[3] + o2};
+            const uint8_t* const p3[4] = {s3.p[0] + o3, s3.p[1] + o3, s3.p[2] + o3, s3.p[3] + o3};
+            neon_mac4_row_slice_gf32(dp, p0, p1, p2, p3, cL0[r], cL1[r], cL2[r], cL3[r], w);
+        }
+        {
+            uint8_t* const dp[4] = {dst.p[0] + od + r_off, dst.p[1] + od + r_off,
+                                    dst.p[2] + od + r_off, dst.p[3] + od + r_off};
+            const uint8_t* const p0[4] = {s0.p[0] + o0 + r_off, s0.p[1] + o0 + r_off,
+                                          s0.p[2] + o0 + r_off, s0.p[3] + o0 + r_off};
+            const uint8_t* const p1[4] = {s1.p[0] + o1 + r_off, s1.p[1] + o1 + r_off,
+                                          s1.p[2] + o1 + r_off, s1.p[3] + o1 + r_off};
+            const uint8_t* const p2[4] = {s2.p[0] + o2 + r_off, s2.p[1] + o2 + r_off,
+                                          s2.p[2] + o2 + r_off, s2.p[3] + o2 + r_off};
+            const uint8_t* const p3[4] = {s3.p[0] + o3 + r_off, s3.p[1] + o3 + r_off,
+                                          s3.p[2] + o3 + r_off, s3.p[3] + o3 + r_off};
+            neon_mac4_row_slice_gf32(dp, p0, p1, p2, p3, cR0[r], cR1[r], cR2[r], cR3[r], w);
+        }
+    }
+}
+
+// ============================================================================
+// Pure-POD KernelTable Export (All 51 Slots Explicitly Initialized)
+// ============================================================================
+
+constexpr KernelTable kNeonKernelTable{
     IsaLevel::Neon,
     "NEON",
     &neon_xor_buf,
@@ -6982,7 +7283,30 @@ const KernelTable kNeonKernelTable{
     &neon_ifft_online_step_gf16,
     &neon_ifft_online_step_gf32,
     &neon_deriv_novel_plane,
+    &detail::scalar_batch_inv_gf16,
+    &detail::scalar_batch_inv_gf32,
+    &detail::scalar_lch_fft_1d_gf16,
+    &detail::scalar_lch_ifft_1d_gf16,
+    &detail::scalar_eval_point_gf8,
+    &detail::scalar_eval_point_gf16,
+    &detail::scalar_eval_point_gf32,
+    &detail::scalar_eval_subcoset_small_gf8,
+    &detail::scalar_eval_subcoset_small_gf16,
+    &detail::scalar_eval_subcoset_small_gf32,
+    &detail::scalar_mul_vec_gf32,
+    &neon_scale_rows_gf32,
+    &neon_mul_add_rows_gf32,
+    &neon_mac4_rows_gf32,
+    &neon_mac4_dual_rows_gf32,
 };
+
+static_assert(detail::kernel_table_slots_complete(kNeonKernelTable),
+              "kNeonKernelTable must explicitly initialize all 51 KernelTable slots");
+static_assert(kNeonKernelTable.scale_rows_gf32 != &detail::scalar_scale_rows_gf32 &&
+                  kNeonKernelTable.mul_add_rows_gf32 != &detail::scalar_mul_add_rows_gf32 &&
+                  kNeonKernelTable.mac4_rows_gf32 != &detail::scalar_mac4_rows_gf32 &&
+                  kNeonKernelTable.mac4_dual_rows_gf32 != &detail::scalar_mac4_dual_rows_gf32,
+              "kNeonKernelTable must bind native 128-bit SIMD Section 11 row kernels");
 
 }  // namespace
 

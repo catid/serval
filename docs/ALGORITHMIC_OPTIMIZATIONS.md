@@ -2,7 +2,10 @@
 
 **Authors:** `alg-optimizer` in collaboration with **Carbon** (`carbon-reviewer-2`, `#164`) and **Astra-6.2** (`astra-reviewer-3`, `gpt-6.2-astra` xhigh, `#165`)  
 **Scope:** Strictly read-only algebraic, algorithmic, and microarchitectural audit of `src/` and `include/` (zero library edits; all algebraic identities independently verified via Python oracles against the exact 32-dim `tower.hpp` Artin–Schreier Cantor tower up to `omega32(0xFFFFFFFF) = 0x93939393`).  
-**Baseline Anchor:** `results/serval_mode1_scaling.csv`, `bench/experiments/RESULTS.md`, and on-disk kernel state after `#162` (`kernels_avx2_gfni.cpp`), `#163` (`kernels_avx2.cpp`), and in-flight `kernels_avx512_gfni.cpp`.
+**Baseline Anchor:** Pre-optimization `results/baseline_pre_opt/serval_mode1_scaling.csv`, `bench/experiments/RESULTS.md`, and on-disk kernel state after `#162` (`kernels_avx2_gfni.cpp`), `#163` (`kernels_avx2.cpp`), and in-flight `kernels_avx512_gfni.cpp`.
+
+> [!NOTE]
+> **Historical Design Record:** This document is the pre-optimization subproblem roadmap (`#162`–`#165`). The Mode 1 baseline figures cited below are archived under [`../results/baseline_pre_opt/serval_mode1_scaling.csv`](../results/baseline_pre_opt/serval_mode1_scaling.csv) (`AVX2+GFNI`), and the Mode 2 baseline figures came from historical `bench/experiments/RESULTS.md`. Ranks #1–#6 shipped across Waves A–D, while Rank #7 shipped in simplified form as a disposable mutable RREF capped at `512` columns with pre-commit verification (`src/internal/stream/stream_decoder.cpp`, rather than the zero-mutation read-only proportionality scheme proposed below). Current locked Phase-IV idle-host measurements live in [`../BENCHMARKS.md`](../BENCHMARKS.md) and [`../results/serval_mode1_scaling.csv`](../results/serval_mode1_scaling.csv), and subsequent algorithm records live in [`FUNDAMENTAL_ALGORITHMS.md`](FUNDAMENTAL_ALGORITHMS.md).
 
 ---
 
@@ -36,26 +39,26 @@ Three independent mathematical audits (`alg-optimizer`, Carbon `#164`, Astra-6.2
 
 ### 1.1 Empirical Bottleneck Diagnosis
 
-Measured single-stream medians from `results/serval_mode1_scaling.csv`:
+Measured single-stream medians from `results/baseline_pre_opt/serval_mode1_scaling.csv` (`AVX2+GFNI`):
 
 | `K` | `T` | Loss | `e_0` | `S = 1408 B` Decode (1T / 64T) | `S = 65536 B` Decode (1T) | Inferred Scalar Locator Time |
 |---:|---:|---:|---:|---:|---:|---:|
 | 50,000 | 65,536 | 50% | 24,858 | `613.7 ms` (`0.115 GB/s`) | `9,366.8 ms` (`0.350 GB/s`) | **~412 ms (~67% of 1T)** |
-| 65,536 | 65,536 | 50% | 32,671 | `606.3 ms` / `586.6 ms` | `8,910.4 ms` | **~580 ms (95.7% of 1T!)** |
-| 262,144 | 262,144 | 50% | 130,896 | `4,229.6 ms` (`0.087 GB/s`) | `52,698 ms` | **~3,190 ms (~75% of 1T)** |
-| 1,024 | 1,024 | 50% (`horizon=1M`) | 508 | `3.71 ms` vs `0.52 ms` enc | — | **~3.1 ms (~83% of 1T)** |
+| 65,536 | 65,536 | 50% | 32,671 | `606.3 ms` / `586.6 ms` | `8,905.9 ms` | **~580 ms (95.7% of 1T!)** |
+| 262,144 | 262,144 | 50% | 130,896 | `4,229.6 ms` (`0.087 GB/s`) | `52,698.5 ms` | **~3,190 ms (~75% of 1T)** |
+| 1,024 | 1,024 | 50% (`horizon=1M`) | 1,024 | `3.71 ms` vs `0.52 ms` enc | — | **~3.1 ms (~83% of 1T)** |
 
 At `K = 65,536, S = 1408 B, 50%`, scaling from 1 thread to 64 threads barely moves decode time (`606.3 ms -> 586.6 ms`) because `compute_swap_ratio_locators_gf32` (`src/internal/poly/locators.cpp:640-815`) unconditionally constructs full scalar `GF(2^32)` `SubproductTree`s (`O(e_0 log^2 e_0)`) and executes `constexpr` `gf32_mul` (`tower.hpp:671`), which invokes 4× `gf16_mul` (~9 variable `gf8_mul`s = ~27 dependent table lookups per multiply). Furthermore, all six measured `5%` and `50%` traces at `K = 50,000, 65,536, 262,144` occupy **exactly one** aligned repair block (`B = 1`).
 
 ### 1.2 Exact Cantor Stage-Tier Collapse Theorem (Crucial Multiplier!)
 
-Let the Cantor basis be $`v_0, \dots, v_{31}`$ (`tower.hpp:889`), where $`s_0(x) = x`$, $`s_{r+1}(x) = s_r(x)^2 \oplus s_r(x)`$, and $`s_1(v_k) = v_{k-1}`$ for $`k \ge 1`$ ($`s_1(v_0) = 0`$).
+Let the Cantor basis be $`v_0, \dots, v_{31}`$ (`tower.hpp:889`), where $`s_0(x) = x`$, $`s_{r+1}(x) = s_r(x)^2 \oplus s_r(x)`$, and $`s_1(v_k) \in v_{k-1} \oplus V_{k-1}`$ for $`k \ge 1`$ ($`s_1(v_0) = 0`$, `math.md:275`).
 
 > **Theorem 1.0 (Exact Stage-Tier Collapse of Shifted LCH FFT):**  
-> For any shift $`\text{shift} = \omega_{32}(\text{idx})`$ with highest set bit $`h = \lfloor \log_2(\text{idx}) \rfloor \ge 16`$ and transform dimension $`t \le 16`$:
-> - Stages $`0 \le r \le h - 16`$: $`s_r(\text{shift}) \in \mathbb{F}_{2^{32}} \setminus \mathbb{F}_{2^{16}}`$ (**only $`h - 15`$ stages are `Tier32`!**).
-> - Stages $`h - 15 \le r \le h - 8`$: $`s_r(\text{shift}) \in \mathbb{F}_{2^{16}} \setminus \mathbb{F}_{2^8}`$ (**8 stages are `Tier16`**).
-> - Stages $`r \ge h - 7`$: $`s_r(\text{shift}) \in \mathbb{F}_{2^8}`$ (**remaining top stages are `Tier8`**).
+> For any shift $`\text{shift} = \omega_{32}(\text{idx})`$ with highest set bit $`h = \lfloor \log_2(\text{idx}) \rfloor \ge 16`$ and transform dimension $`t \le 16`$ (stages $`0 \le r < t`$):
+> - Stages $`0 \le r \le \min(t - 1,\, h - 16)`$: $`s_r(\text{shift}) \in \mathbb{F}_{2^{32}} \setminus \mathbb{F}_{2^{16}}`$ (**only $`\min(t,\, h - 15)`$ stages are `Tier32`!**).
+> - Stages $`h - 15 \le r \le \min(t - 1,\, h - 8)`$ (intersected with $`0 \le r < t`$): $`s_r(\text{shift}) \in \mathbb{F}_{2^{16}} \setminus \mathbb{F}_{2^8}`$ (**up to 8 stages are `Tier16`**).
+> - Stages $`h - 7 \le r < t`$ (when $`h - 7 < t`$): $`s_r(\text{shift}) \in \mathbb{F}_{2^8}`$ (**remaining top stages are `Tier8`**).
 >
 > **Consequence for Forward Scalar `lch_fft_scalar_gf32(Q_b, T, shift)` starting from $`Q_b \in \mathbb{F}_{2^{16}}[y]`$:**  
 > Forward LCH runs **top-down** ($`r = t-1`$ down to $`0`$). Therefore, for **every stage $`r > h - 16`$**, all twiddles AND all intermediate values remain **100% inside $`\mathbb{F}_{2^{16}}`$** (`uint16_t`)!  
@@ -275,7 +278,8 @@ Because Mode 2 emits repairs in **$`B_p = 16`$ keyed $`V_4`$-cosets** and burst 
 ### 3.5 Exact Arithmetic Speedup & Phase-2 Extension (`Stage 3b-Fast-B`, `V_11` Quotient Tree)
 
 > **Theorem 3C (Universal Flag Isomorphism — Python-Verified for ALL $`r = 1..28`$):**  
-> Although $`s_4(v_{4+k}) \ne v_k`$ elementwise (e.g. $`s_4(v_8) = \text{0x4f} \ne v_4 = \text{0xae}`$), `omega32_index(s_4(v_{4+k}))` is **strictly upper-triangular with bit $`k`$ as MSB**, proving **$`s_4(V_{4+r}) = V_r`$ identically for every $`r \in [1, 28]`$!**  
+> Although $`s_4(v_{4+k}) \ne v_k`$ elementwise (e.g. $`s_4(v_8) = \text{0x4f} \ne v_4 = \text{0xae}`$), `omega32_index(s_4(v_{4+k}))` is **unit upper-triangular with bit $`k`$ as MSB**, proving **$`s_4(V_{4+r}) = V_r`$ identically for every $`r \in [1, 28]`$!**
+>
 > Consequently, **$`s_4(V_{15}) = V_{11}`$ (size `2,048`)** in **BOTH `GF16` and `GF32`**, and every Mode 2 source coset key $`b_c = s_4(\delta_c)`$ lies on a fixed `2,048`-point `V_11` quotient grid (`omega16_index(b_c) < 2048`)!
 
 For massive bursts ($`E \ge 512..4096`$, $`K_x \ge 32..256`$), replace Step 2's $`K_y \times K_x`$ matmul with **`SparsePayloadTree`** (`poly_trees.cpp:1586`) on the $`K_x`$ quotient roots $`\{a_m\}`$ (reusing 1 scalar tree across all 16 channels!), evaluate each degree-$`< K_x`$ numerator $`N_j(t)`$ on $`V_{11}`$ via `fft_targets` / size-2048 FFT, and notice **`F_A(b_c)` in $`r_c`$ CANCELS `1/F_A(b_c)` from the rational sum identically** when repair cosets are full!

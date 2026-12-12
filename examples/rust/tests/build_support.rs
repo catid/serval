@@ -508,8 +508,21 @@ fn runtime_recognition_per_target() {
         classify_lib_file("libz.so.1.2.13", &linux),
         Some((FileClass::SharedObject, "libz".into()))
     );
+    assert_eq!(
+        classify_lib_file("libfoo.so.plugin.so.1", &linux),
+        Some((FileClass::SharedObject, "libfoo.so.plugin".into()))
+    );
+    assert_eq!(classify_lib_file(".so.1", &linux), None);
     assert_eq!(classify_lib_file("libsoap.so.x", &linux), None);
     assert_eq!(classify_lib_file("libatomic.lib", &linux), None);
+
+    // Sidecar accepts versioned ELF library whose stem itself contains `.so.`.
+    let f = fixture("versioned_so_rfind");
+    let lib_so = touch(&f, "libfoo.so.plugin.so.1");
+    let sc = f.join("serval_static_deps.txt");
+    let items = sidecar_items(&format!("serval\ncheetah_rateless\n{}\n", lib_so.display()));
+    let plan = plan_sidecar(&items, &sc, &linux, "serval", "cheetah_rateless", None).unwrap();
+    assert_eq!(plan, vec![PlanItem::File(lib_so, FileClass::SharedObject)]);
 }
 
 #[test]
@@ -550,6 +563,69 @@ fn name_path_and_directive_validation() {
     assert!(directive_path(Path::new("/x/f "), false).is_err());
     assert!(directive_path(Path::new("/x/a\u{1b}b"), true).is_err());
     assert_eq!(escape_single_line("a\nb\tc"), "a\\nb\\tc");
+
+    // Non-UTF-8 static-only library name env vars must remain deferred inside LibNames::statics
+    // so dynamic discovery succeeds when a valid shared library is present (a63-4 P1-RS1).
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_os = OsString::from_vec(vec![0xff]);
+        let bad_static = parse_lib_name_os("SERVAL_STATIC_LIB_NAME", Some(bad_os.clone()), &t);
+        assert!(
+            bad_static
+                .as_ref()
+                .unwrap_err()
+                .contains("SERVAL_STATIC_LIB_NAME contains invalid UTF-8"),
+            "unexpected error: {bad_static:?}"
+        );
+        let statics = bad_static.and_then(|w| {
+            parse_lib_name_os("SERVAL_CORE_LIB_NAME", None, &t).map(|c| {
+                (
+                    w.unwrap_or_else(|| default_wrapper_name(&t)),
+                    c.unwrap_or_else(default_core_name),
+                )
+            })
+        });
+        let names = LibNames {
+            shared: default_shared_name(),
+            statics,
+        };
+        let f = fixture("non_utf8_static_env_dynamic_ok");
+        touch(&f, "libserval.so");
+        let (_, sel) = discover(&[f.to_path_buf()], &t, &names, false).unwrap();
+        assert_eq!(sel.mode, LinkMode::Dynamic);
+
+        let err = discover(&[f.to_path_buf()], &t, &names, true).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|d| d.contains("SERVAL_STATIC_LIB_NAME contains invalid UTF-8")),
+            "expected deferred UTF-8 diagnostic in static mode, got {err:?}"
+        );
+
+        let bad_core_statics =
+            parse_lib_name_os("SERVAL_STATIC_LIB_NAME", None, &t).and_then(|w| {
+                parse_lib_name_os("SERVAL_CORE_LIB_NAME", Some(bad_os), &t).map(|c| {
+                    (
+                        w.unwrap_or_else(|| default_wrapper_name(&t)),
+                        c.unwrap_or_else(default_core_name),
+                    )
+                })
+            });
+        let core_names = LibNames {
+            shared: default_shared_name(),
+            statics: bad_core_statics,
+        };
+        let (_, sel2) = discover(&[f.to_path_buf()], &t, &core_names, false).unwrap();
+        assert_eq!(sel2.mode, LinkMode::Dynamic);
+        let err2 = discover(&[f.to_path_buf()], &t, &core_names, true).unwrap_err();
+        assert!(
+            err2.iter()
+                .any(|d| d.contains("SERVAL_CORE_LIB_NAME contains invalid UTF-8")),
+            "expected deferred core UTF-8 diagnostic in static mode, got {err2:?}"
+        );
+    }
 }
 
 #[test]

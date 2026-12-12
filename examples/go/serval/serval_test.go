@@ -132,7 +132,7 @@ func TestABIMismatchGate(t *testing.T) {
 	// ErrABIVersionMismatch and blocks every constructor, helper, and parity bridge
 	// BEFORE any layout-dependent C bridge entry occurs.
 	defer resetABIForTest(nil)
-	testLayoutBridgeCalls.Store(0)
+	resetLayoutBridgeCallsForTest()
 	var calls int
 	resetABIForTest(func() uint32 {
 		calls++
@@ -177,11 +177,68 @@ func TestABIMismatchGate(t *testing.T) {
 	if _, _, err := cRoundTripFountainHeader(FountainPacketHeader{}); !errors.Is(err, ErrABIVersionMismatch) {
 		t.Fatalf("cRoundTripFountainHeader err = %v, want ErrABIVersionMismatch", err)
 	}
+	if _, err := NewThreadPool(2); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("NewThreadPool err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := NewFountainEncoderWithPolicy(4, 16, nil, FountainCacheMinimal); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("NewFountainEncoderWithPolicy err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := NewFountainEncoderWithPool(4, 16, nil, FountainCacheFull, nil); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("NewFountainEncoderWithPool err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := NewFountainDecoderWithPool(4, 16, nil, nil); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("NewFountainDecoderWithPool err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := NewStreamEncoderWithPool(DefaultStreamConfig(), nil); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("NewStreamEncoderWithPool err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := NewStreamDecoderWithPool(DefaultStreamConfig(), nil); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("NewStreamDecoderWithPool err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, _, err := FountainDecodeBlock(4, 16, nil, nil, nil, nil, nil); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("FountainDecodeBlock err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := FountainDecodeBlockFlat(4, 16, nil, nil, nil, nil, nil, nil); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("FountainDecodeBlockFlat err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := FountainDecodeBlockContiguous(4, 16, nil, nil, nil, 0, nil, nil, 0, nil, nil); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("FountainDecodeBlockContiguous err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := NewFountainRandomRepairIndex(nil, RandomRepairIndexModeBalanced, nil, nil); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("NewFountainRandomRepairIndex err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := NewFountainDecodePlan(4, []uint32{0, 1, 2, 3}, nil, nil, nil); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("NewFountainDecodePlan err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := (FountainPacketHeader{K: 4, PayloadBytes: 16}).MarshalCompact(); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("FountainPacketHeader.MarshalCompact err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, _, err := UnmarshalFountainPacketHeaderCompact(make([]byte, 4)); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("UnmarshalFountainPacketHeaderCompact err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := (RepairHeader{WinEndExclusive: 4, RepairCoord: 32768}).MarshalCompact(); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("RepairHeader.MarshalCompact err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, _, err := UnmarshalRepairHeaderCompact(make([]byte, 8)); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("UnmarshalRepairHeaderCompact err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := MarshalStreamShortSource(0); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("MarshalStreamShortSource err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, _, err := UnmarshalStreamShortFrame(make([]byte, 2)); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("UnmarshalStreamShortFrame err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, err := MarshalStreamRelativeSource(0); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("MarshalStreamRelativeSource err = %v, want ErrABIVersionMismatch", err)
+	}
+	if _, _, err := UnmarshalStreamRelativeFrame(make([]byte, 2), 0, 10); !errors.Is(err, ErrABIVersionMismatch) {
+		t.Fatalf("UnmarshalStreamRelativeFrame err = %v, want ErrABIVersionMismatch", err)
+	}
 	if _, _, err := cRoundTripRepairHeader(RepairHeader{}); !errors.Is(err, ErrABIVersionMismatch) {
 		t.Fatalf("cRoundTripRepairHeader err = %v, want ErrABIVersionMismatch", err)
 	}
 	// Astra R2 P2-5: Observable check proving ZERO layout-dependent C bridges were entered!
-	if got := testLayoutBridgeCalls.Load(); got != 0 {
+	if got := layoutBridgeCallsForTest(); got != 0 {
 		t.Fatalf("layout-dependent C bridge entered %d times under ABI mismatch, want 0", got)
 	}
 
@@ -198,13 +255,43 @@ func TestABIMismatchGate(t *testing.T) {
 	if StreamRepairWireBytes(16, StreamParityGF16) != 0 {
 		t.Fatal("StreamRepairWireBytes did not return 0 on ABI mismatch")
 	}
+	validFH := FountainPacketHeader{K: 4, PayloadBytes: 16}
+	validRH := RepairHeader{WinEndExclusive: 4, RepairCoord: 32768}
+	if FountainHeaderValidateNative(validFH) || FountainHeaderCompactSizeFromTag(0) != 0 || validFH.CompactSize() != 0 {
+		t.Fatal("fountain framing helpers did not return false/0 on ABI mismatch")
+	}
+	if FountainEncoderWorkspaceBytesWithPolicy(4, 16, nil, FountainCacheFull) != 0 ||
+		FountainEncoderEmitScratchBytesWithPolicy(4, 16, 1, FountainCacheFull) != 0 ||
+		FountainEncoderConstEmitScratchBytes(4, 16, 1) != 0 ||
+		FountainEncoderConstEmitBatchScratchBytes(4, 16, 4, 1) != 0 ||
+		FountainEncoderConstEmitSetScratchBytes(4, 16, 4, 1) != 0 ||
+		FountainDecodeBlockScratchBytes(4, 16, 4, nil, 1) != 0 ||
+		RandomRepairIndexModeName(RandomRepairIndexModeBalanced) != "" ||
+		FountainRandomRepairIndexWorkspaceBytes(4, 16, RandomRepairIndexModeBalanced) != 0 ||
+		FountainRandomRepairIndexInitScratchBytes(4, 16, RandomRepairIndexModeBalanced, 1) != 0 ||
+		FountainRandomRepairIndexEmitScratchBytes(4, 16, RandomRepairIndexModeBalanced, 1) != 0 ||
+		FountainDecoderVerifyExtraScratchBytes(4, 16, nil, 1) != 0 ||
+		FountainDecodePlanWorkspaceBytes(4, []uint32{0, 1, 2, 3}, nil) != 0 ||
+		FountainDecodePlanInitScratchBytes(4, []uint32{0, 1, 2, 3}, nil, 1) != 0 ||
+		FountainDecodePlanStripeScratchBytes(4, 16, 4, nil, 1) != 0 {
+		t.Fatal("Wave C-2.5 / Wave D sizing helpers did not return 0/empty on ABI mismatch")
+	}
+	if validRH.IsCanonicalAnchored() || validRH.CompactSize() != 0 || validRH.RelativeSize() != 0 ||
+		StreamCompactFrameSourceSize(0) != 0 || StreamShortFrameSourceSize(0) != 0 ||
+		StreamRelativeFrameSourceSize(0) != 0 || StreamShortFrameRepairSize(validRH) != 0 ||
+		StreamRelativeFrameRepairSize(validRH) != 0 {
+		t.Fatal("stream framing helpers did not return false/0 on ABI mismatch")
+	}
+	if got := layoutBridgeCallsForTest(); got != 0 {
+		t.Fatalf("non-error helpers entered layout bridge %d times under ABI mismatch, want 0", got)
+	}
 }
 
 func TestDefaultConfigsAndHeaderParity(t *testing.T) {
-	// Positive control for Astra R2 P2-5: verify layout-dependent C bridges ARE
-	// counted when ABI matches (1 fountain default + 1 stream default + 2 fountain
-	// header round-trip + 2 stream header round-trip = 6 bridge calls).
-	testLayoutBridgeCalls.Store(0)
+	// Positive control for Astra R2 P2-5 / a63-6 P2-7: verify layout-dependent C
+	// bridges ARE counted under -tags serval_test_hooks (6 calls) and remain a
+	// zero-overhead no-op (0) in default production builds.
+	resetLayoutBridgeCallsForTest()
 
 	cFntDef, err := cDefaultFountainConfig()
 	if err != nil {
@@ -309,8 +396,13 @@ func TestDefaultConfigsAndHeaderParity(t *testing.T) {
 	if _, err := UnmarshalRepairHeader(goRWire[:StreamRepairHeaderBytes-1]); !errors.Is(err, ErrInvalidSize) {
 		t.Fatalf("short RepairHeader unmarshal err = %v, want ErrInvalidSize", err)
 	}
-	if got := testLayoutBridgeCalls.Load(); got != 6 {
-		t.Fatalf("expected 6 layout-dependent C bridge entries on matching ABI, got %d", got)
+	wantBridgeCalls := int64(0)
+	if layoutBridgeInstrumentationEnabled {
+		wantBridgeCalls = 6
+	}
+	if got := layoutBridgeCallsForTest(); got != wantBridgeCalls {
+		t.Fatalf("layout-dependent C bridge entries = %d, want %d (hooksEnabled=%v)",
+			got, wantBridgeCalls, layoutBridgeInstrumentationEnabled)
 	}
 }
 
@@ -1409,13 +1501,21 @@ func TestStreamCausalBurstsRolloverEvictionAndMalformedHeaders(t *testing.T) {
 			})
 		}
 
-		// Separate case: corrupted payload on a known window must be rejected!
+		// Separate case: default trust-transport mode drops redundant all-known
+		// repairs in O(1); opt-in SetVerifyWireConsistency(true) rejects corrupted
+		// degree-0 payloads!
 		t.Run("corrupted_degree0_payload", func(t *testing.T) {
 			d := newSeededDecoder(t, 999) // all 8 source packets present (degree 0)
 			corrupt := append([]byte(nil), validRep...)
 			corrupt[0] ^= 0xFF
-			if err := d.AddRepairPacket(validHdr, corrupt); err == nil {
-				t.Fatal("corrupted degree-0 repair payload unexpectedly accepted")
+			if err := d.AddRepairPacket(validHdr, corrupt); err != nil {
+				t.Fatalf("default trust-transport mode rejected redundant degree-0 repair: %v", err)
+			}
+			if err := d.SetVerifyWireConsistency(true); err != nil {
+				t.Fatalf("SetVerifyWireConsistency(true): %v", err)
+			}
+			if err := d.AddRepairPacket(validHdr, corrupt); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("strict verify mode corrupted degree-0 err = %v, want ErrInvalidArgument", err)
 			}
 		})
 
@@ -1450,17 +1550,23 @@ func TestStreamCausalBurstsRolloverEvictionAndMalformedHeaders(t *testing.T) {
 				}
 			}
 
-			// 1) Genuine partial commit: AddRepairBatch ([][]byte).
+			// 1) Genuine partial commit: AddRepairBatch ([][]byte) with strict wire-consistency verification.
 			d1 := newSeededDecoder(t, 3)
-			if err := d1.AddRepairBatch([]RepairHeader{validHdr, validHdr}, [][]byte{validRep, corruptRep}); err == nil {
-				t.Fatal("AddRepairBatch(valid, corrupt) unexpectedly succeeded")
+			if err := d1.SetVerifyWireConsistency(true); err != nil {
+				t.Fatal(err)
+			}
+			if err := d1.AddRepairBatch([]RepairHeader{validHdr, validHdr}, [][]byte{validRep, corruptRep}); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("AddRepairBatch(valid, corrupt) err = %v, want ErrInvalidArgument", err)
 			}
 			checkCommitted(t, "AddRepairBatch", d1)
 
-			// 2) Genuine partial commit: AddRepairBatchFlat (contiguous).
+			// 2) Genuine partial commit: AddRepairBatchFlat (contiguous) with strict wire-consistency verification.
 			d2 := newSeededDecoder(t, 3)
-			if err := d2.AddRepairBatchFlat([]RepairHeader{validHdr, validHdr}, flatOf(validRep, corruptRep), wireLen); err == nil {
-				t.Fatal("AddRepairBatchFlat(valid, corrupt) unexpectedly succeeded")
+			if err := d2.SetVerifyWireConsistency(true); err != nil {
+				t.Fatal(err)
+			}
+			if err := d2.AddRepairBatchFlat([]RepairHeader{validHdr, validHdr}, flatOf(validRep, corruptRep), wireLen); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("AddRepairBatchFlat(valid, corrupt) err = %v, want ErrInvalidArgument", err)
 			}
 			checkCommitted(t, "AddRepairBatchFlat", d2)
 
@@ -2099,6 +2205,12 @@ func TestClosedHandlePrecedenceCopiedHandleRaceAndFinalizer(t *testing.T) {
 		if err := sd.AddRepairBatch([]RepairHeader{{}}, nil); !errors.Is(err, ErrClosed) {
 			t.Fatalf("closed sd.AddRepairBatch(invalid) = %v, want ErrClosed", err)
 		}
+		if err := sd.SetVerifyWireConsistency(true); !errors.Is(err, ErrClosed) {
+			t.Fatalf("closed sd.SetVerifyWireConsistency = %v, want ErrClosed", err)
+		}
+		if got, err := sd.VerifyWireConsistency(); got || !errors.Is(err, ErrClosed) {
+			t.Fatalf("closed sd.VerifyWireConsistency = (%v, %v), want (false, ErrClosed)", got, err)
+		}
 	})
 
 	// Adversarial Mode 1 checks + copied-handle close via copy.
@@ -2259,18 +2371,21 @@ func TestClosedHandlePrecedenceCopiedHandleRaceAndFinalizer(t *testing.T) {
 		}
 	})
 
-	// Astra R2 P2-4: Observable finalizer destruction recording (kind, handleID, destroyStatus)
-	// for every expected handle (asserted StatusOk exactly once) + surviving outer copy test!
+	// Astra R2 P2-4 & Pass-2 P1-GO4: Observable finalizer destruction recording
+	// (kind, handleID, destroyStatus) runs when built with -tags serval_test_hooks;
+	// surviving outer copy GC safety is verified in all builds.
 	t.Run("observable_finalizer_and_surviving_copy", func(t *testing.T) {
 		var evMu sync.Mutex
 		eventsByID := make(map[uint64][]finalizeEvent)
-		hook := func(ev finalizeEvent) {
-			evMu.Lock()
-			eventsByID[ev.id] = append(eventsByID[ev.id], ev)
-			evMu.Unlock()
+		if finalizerInstrumentationEnabled {
+			hook := func(ev finalizeEvent) {
+				evMu.Lock()
+				eventsByID[ev.id] = append(eventsByID[ev.id], ev)
+				evMu.Unlock()
+			}
+			setTestOnFinalize(&hook)
+			defer setTestOnFinalize(nil)
 		}
-		testOnFinalize.Store(&hook)
-		defer testOnFinalize.Store(nil)
 
 		expected := make(map[uint64]string, 4)
 		var survivingID uint64
@@ -2312,40 +2427,45 @@ func TestClosedHandlePrecedenceCopiedHandleRaceAndFinalizer(t *testing.T) {
 		}()
 		registerClose(t, &survivingCopy)
 
-		allExpectedObserved := func() bool {
+		if finalizerInstrumentationEnabled {
+			allExpectedObserved := func() bool {
+				evMu.Lock()
+				defer evMu.Unlock()
+				for id := range expected {
+					if len(eventsByID[id]) == 0 {
+						return false
+					}
+				}
+				return true
+			}
+
+			deadline := time.Now().Add(3 * time.Second)
+			for !allExpectedObserved() && time.Now().Before(deadline) {
+				runtime.GC()
+				time.Sleep(10 * time.Millisecond)
+			}
+
 			evMu.Lock()
-			defer evMu.Unlock()
-			for id := range expected {
-				if len(eventsByID[id]) == 0 {
-					return false
+			for id, wantKind := range expected {
+				evs := eventsByID[id]
+				if len(evs) != 1 {
+					evMu.Unlock()
+					t.Fatalf("handle %s (id=%d) finalized %d times, want exactly 1", wantKind, id, len(evs))
+				}
+				if evs[0].kind != wantKind || evs[0].status != StatusOk {
+					evMu.Unlock()
+					t.Fatalf("handle id=%d finalize event = %+v, want kind=%s status=Ok", id, evs[0], wantKind)
 				}
 			}
-			return true
-		}
-
-		deadline := time.Now().Add(3 * time.Second)
-		for !allExpectedObserved() && time.Now().Before(deadline) {
-			runtime.GC()
-			time.Sleep(10 * time.Millisecond)
-		}
-
-		evMu.Lock()
-		for id, wantKind := range expected {
-			evs := eventsByID[id]
-			if len(evs) != 1 {
+			if len(eventsByID[survivingID]) != 0 {
 				evMu.Unlock()
-				t.Fatalf("handle %s (id=%d) finalized %d times, want exactly 1", wantKind, id, len(evs))
+				t.Fatalf("surviving handle (id=%d) was unexpectedly finalized: %+v", survivingID, eventsByID[survivingID])
 			}
-			if evs[0].kind != wantKind || evs[0].status != StatusOk {
-				evMu.Unlock()
-				t.Fatalf("handle id=%d finalize event = %+v, want kind=%s status=Ok", id, evs[0], wantKind)
-			}
-		}
-		if len(eventsByID[survivingID]) != 0 {
 			evMu.Unlock()
-			t.Fatalf("surviving handle (id=%d) was unexpectedly finalized: %+v", survivingID, eventsByID[survivingID])
+		} else {
+			runtime.GC()
+			runtime.GC()
 		}
-		evMu.Unlock()
 
 		// Surviving outer copy MUST still be alive and usable after liveOrig was collected!
 		rep, err := survivingCopy.EmitRepair(0)
@@ -2356,17 +2476,22 @@ func TestClosedHandlePrecedenceCopiedHandleRaceAndFinalizer(t *testing.T) {
 }
 
 func TestLayoutBridgeCoveragePerOperation(t *testing.T) {
-	// Astra R3 P2-3: Every struct-bearing (layout-dependent) C entry point on live
-	// handles is routed through a counted cBridge*; assert the exact per-operation
-	// delta on a matching ABI, and 0 for layout-free calls.
+	// Astra R3 P2-3 & a63-6 P2-7: Every struct-bearing (layout-dependent) C entry
+	// point on live handles is routed through a counted cBridge* when built with
+	// -tags serval_test_hooks, and compiles to a zero-contention no-op in
+	// production builds.
 	expect := func(t *testing.T, name string, want int64, op func() error) {
 		t.Helper()
-		before := testLayoutBridgeCalls.Load()
+		before := layoutBridgeCallsForTest()
 		if err := op(); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if got := testLayoutBridgeCalls.Load() - before; got != want {
-			t.Fatalf("%s: layout bridge delta = %d, want %d", name, got, want)
+		if !layoutBridgeInstrumentationEnabled {
+			want = 0
+		}
+		if got := layoutBridgeCallsForTest() - before; got != want {
+			t.Fatalf("%s: layout bridge delta = %d, want %d (hooksEnabled=%v)",
+				name, got, want, layoutBridgeInstrumentationEnabled)
 		}
 	}
 
@@ -2418,4 +2543,594 @@ func TestLayoutBridgeCoveragePerOperation(t *testing.T) {
 	expect(t, "StreamDecoder.AddRepairBatch", 1, func() error { return sd.AddRepairBatch(hdrs, pkts) })
 	expect(t, "StreamDecoder.Stats", 1, func() error { _, err := sd.Stats(); return err })
 	expect(t, "StreamDecoder.DrainRecovered", 0, func() error { _, err := sd.DrainRecovered(); return err })
+	expect(t, "StreamDecoder.SetVerifyWireConsistency", 0, func() error {
+		return sd.SetVerifyWireConsistency(true)
+	})
+	expect(t, "StreamDecoder.VerifyWireConsistency", 0, func() error {
+		got, err := sd.VerifyWireConsistency()
+		if err != nil {
+			return err
+		}
+		if !got {
+			return errors.New("expected verify_wire_consistency == true")
+		}
+		return nil
+	})
+	expect(t, "StreamDecoder.SetVerifyWireConsistency(false)", 0, func() error {
+		return sd.SetVerifyWireConsistency(false)
+	})
+
+	// Wave C-2.5 struct-bearing & layout-free bridge coverage.
+	var pool *ThreadPool
+	expect(t, "NewThreadPool", 0, func() (err error) { pool, err = NewThreadPool(2); return })
+	registerClose(t, pool)
+	var fePol *FountainEncoder
+	expect(t, "NewFountainEncoderWithPolicy", 1, func() (err error) {
+		fePol, err = NewFountainEncoderWithPolicy(K, S, nil, FountainCacheMinimal)
+		return
+	})
+	registerClose(t, fePol)
+	expect(t, "FountainEncoder.ResetWithPolicy", 1, func() error {
+		return fePol.ResetWithPolicy(K, S, nil, FountainCacheNoDFS)
+	})
+	expect(t, "FountainEncoder.CachePolicy", 0, func() error { _, err := fePol.CachePolicy(); return err })
+	var fePool *FountainEncoder
+	expect(t, "NewFountainEncoderWithPool", 1, func() (err error) {
+		fePool, err = NewFountainEncoderWithPool(K, S, nil, FountainCacheFull, pool)
+		return
+	})
+	registerClose(t, fePool)
+	expect(t, "fePool.EncodeBlockFlat", 0, func() error { return fePool.EncodeBlockFlat(make([]byte, int(K)*S)) })
+	expect(t, "fePool.EmitRepairConstTo", 0, func() error {
+		_, err := fePool.EmitRepairConstTo(0, make([]byte, S), nil)
+		return err
+	})
+	var fdPool *FountainDecoder
+	expect(t, "NewFountainDecoderWithPool", 1, func() (err error) {
+		fdPool, err = NewFountainDecoderWithPool(K, S, nil, pool)
+		return
+	})
+	registerClose(t, fdPool)
+	var sePool *StreamEncoder
+	expect(t, "NewStreamEncoderWithPool", 1, func() (err error) {
+		sePool, err = NewStreamEncoderWithPool(cfg, pool)
+		return
+	})
+	registerClose(t, sePool)
+	var sdPool *StreamDecoder
+	expect(t, "NewStreamDecoderWithPool", 1, func() (err error) {
+		sdPool, err = NewStreamDecoderWithPool(cfg, pool)
+		return
+	})
+	registerClose(t, sdPool)
+	expect(t, "FountainDecodeBlockScratchBytes", 1, func() error {
+		if FountainDecodeBlockScratchBytes(K, S, K, nil, 1) == 0 {
+			return errors.New("unexpected 0 scratch bytes")
+		}
+		return nil
+	})
+	expect(t, "FountainDecodeBlockContiguous", 1, func() error {
+		ids := []uint32{0, 1, 2, 3}
+		in := make([]byte, int(K)*S)
+		out := make([]byte, int(K)*S)
+		_, err := FountainDecodeBlockContiguous(K, S, nil, ids, in, S, nil, out, S, pool, nil)
+		return err
+	})
+	// Wave D struct-bearing & layout-free bridge coverage.
+	expect(t, "FountainEncoder.IncrementalEpochRebase", 0, func() error {
+		_ = fePool.IncrementalEpochRebase()
+		return nil
+	})
+	var rrIdx *FountainRandomRepairIndex
+	expect(t, "NewFountainRandomRepairIndex", 0, func() (err error) {
+		rrIdx, err = NewFountainRandomRepairIndex(fePool, RandomRepairIndexModeBalanced, pool, nil)
+		return
+	})
+	expect(t, "FountainRandomRepairIndex.EmitRepairTo", 0, func() error {
+		_, err := rrIdx.EmitRepairTo(0, make([]byte, S), pool, nil)
+		return err
+	})
+	expect(t, "FountainRandomRepairIndex.Close", 0, func() error { return rrIdx.Close() })
+	expect(t, "FountainDecoderVerifyExtraScratchBytes", 1, func() error {
+		if FountainDecoderVerifyExtraScratchBytes(K, S, nil, 1) == 0 {
+			return errors.New("unexpected 0 verify extra scratch bytes")
+		}
+		return nil
+	})
+	var dp *FountainDecodePlan
+	expect(t, "NewFountainDecodePlan", 1, func() (err error) {
+		dp, err = NewFountainDecodePlan(K, []uint32{0, 1, 2, 3}, nil, pool, nil)
+		return
+	})
+	registerClose(t, dp)
+	expect(t, "FountainDecodePlan.DecodeStripeContiguous", 1, func() error {
+		in := make([]byte, int(K)*S)
+		out := make([]byte, int(K)*S)
+		_, err := dp.DecodeStripeContiguous(S, in, S, nil, out, S, pool, nil)
+		return err
+	})
+	expect(t, "FountainDecodePlan.DecodeStripe", 1, func() error {
+		inRows := [][]byte{make([]byte, S), make([]byte, S), make([]byte, S), make([]byte, S)}
+		outRows := [][]byte{nil, nil, nil, nil}
+		_, err := dp.DecodeStripe(S, inRows, outRows, pool, nil)
+		return err
+	})
+	fhValid := FountainPacketHeader{BlockID: 1, PacketID: 0, K: K, PayloadBytes: S}
+	expect(t, "FountainHeaderValidateNative", 1, func() error {
+		if !FountainHeaderValidateNative(fhValid) {
+			return errors.New("expected valid header")
+		}
+		return nil
+	})
+	expect(t, "FountainPacketHeader.MarshalCompact", 1, func() error {
+		_, err := fhValid.MarshalCompact()
+		return err
+	})
+	expect(t, "RepairHeader.MarshalCompact", 1, func() error {
+		_, err := hdr.MarshalCompact()
+		return err
+	})
+	expect(t, "MarshalStreamShortRepair", 1, func() error {
+		_, err := MarshalStreamShortRepair(hdr)
+		return err
+	})
+	expect(t, "MarshalStreamRelativeRepair", 1, func() error {
+		_, err := MarshalStreamRelativeRepair(hdr)
+		return err
+	})
+}
+
+func TestScratchReuseSteadyStateRetentionAndScrub(t *testing.T) {
+	// Wave B-3C: convenience / scatter batches reuse mutex-protected handle-owned
+	// scratch (0 Go heap allocations in steady state), stay bit-exact when the
+	// reused buffers hold stale bytes, honor the retention cap, and zero + release
+	// retained scratch on Close.
+	const K uint32 = 64
+	const S = 257 // odd: max repair wire = 260, so padded rows leave stale slack
+	src := make([][]byte, K)
+	for i := range src {
+		src[i] = makePatternPacket(uint64(i)+3000, S)
+	}
+	flatSrc := make([]byte, int(K)*S)
+	for i, p := range src {
+		copy(flatSrc[i*S:], p)
+	}
+	maxWire := FountainMaxRepairWireBytes(S)
+
+	t.Run("fountain_encoder_stage_and_lens", func(t *testing.T) {
+		enc, err := NewFountainEncoder(K, S, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerClose(t, enc)
+		ref, err := NewFountainEncoder(K, S, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerClose(t, ref)
+
+		// Encode unrelated data first so the reused stage holds stale bytes.
+		other := make([][]byte, K)
+		for i := range other {
+			other[i] = makePatternPacket(uint64(i)+9000, S)
+		}
+		if err := enc.EncodeBlock(other); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.EncodeBlock(src); err != nil {
+			t.Fatal(err)
+		}
+		if err := ref.EncodeBlockFlat(flatSrc); err != nil {
+			t.Fatal(err)
+		}
+		got, err := enc.EmitRepairBatch(0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := ref.EmitRepairBatch(0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for r := range want {
+			if !bytes.Equal(got[r], want[r]) {
+				t.Fatalf("reused-stage EncodeBlock repair %d mismatch", r)
+			}
+		}
+
+		if a := testing.AllocsPerRun(20, func() {
+			if err := enc.EncodeBlock(src); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("EncodeBlock steady state allocated %.1f times/run, want 0", a)
+		}
+
+		const count = 100 // > 64 exercises the reusable lens table
+		dst := make([]byte, count*maxWire)
+		lens := make([]int, count)
+		if a := testing.AllocsPerRun(20, func() {
+			if err := enc.EmitRepairBatchTo(0, count, dst, maxWire, lens); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("EmitRepairBatchTo(100) allocated %.1f times/run, want 0", a)
+		}
+		for r := 0; r < count; r++ {
+			if lens[r] != len(want[r]) || !bytes.Equal(dst[r*maxWire:r*maxWire+lens[r]], want[r]) {
+				t.Fatalf("EmitRepairBatchTo(100)[%d] mismatch", r)
+			}
+		}
+		ids := make([]uint32, count)
+		for i := range ids {
+			ids[i] = uint32(count - 1 - i) // reversed order
+		}
+		if a := testing.AllocsPerRun(20, func() {
+			if err := enc.EmitRepairSetTo(ids, dst, maxWire, lens); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("EmitRepairSetTo(100) allocated %.1f times/run, want 0", a)
+		}
+		for i, id := range ids {
+			if lens[i] != len(want[id]) || !bytes.Equal(dst[i*maxWire:i*maxWire+lens[i]], want[id]) {
+				t.Fatalf("EmitRepairSetTo(100)[%d] mismatch", i)
+			}
+		}
+		// Owned-result batches allocate only what they return (payload slab + slice table).
+		if a := testing.AllocsPerRun(20, func() {
+			if _, err := enc.EmitRepairBatch(0, count); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 2 {
+			t.Fatalf("EmitRepairBatch(100) allocated %.1f times/run, want 2 (returned slab + slices)", a)
+		}
+
+		// Close zeroes and releases retained scratch.
+		st := enc.state
+		st.mu.Lock()
+		stage := st.stage[:cap(st.stage)]
+		lensBuf := st.lens[:cap(st.lens)]
+		st.mu.Unlock()
+		if len(stage) < int(K)*S || len(lensBuf) < count {
+			t.Fatalf("expected retained scratch: stage=%d lens=%d", len(stage), len(lensBuf))
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if st.stage != nil || st.lens != nil {
+			t.Fatal("Close did not release encoder scratch")
+		}
+		for i, b := range stage {
+			if b != 0 {
+				t.Fatalf("Close left stale staged payload byte at %d", i)
+			}
+		}
+		for i, l := range lensBuf {
+			if l != 0 {
+				t.Fatalf("Close left stale length at %d", i)
+			}
+		}
+	})
+
+	t.Run("fountain_encoder_retention_cap", func(t *testing.T) {
+		enc, err := NewFountainEncoder(K, S, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerClose(t, enc)
+		setScratchRetainLimitForTest(int64(K)*S - 1)
+		defer setScratchRetainLimitForTest(MaxRetainedScratchBytes)
+		if err := enc.EncodeBlock(src); err != nil {
+			t.Fatal(err)
+		}
+		if enc.state.stage != nil {
+			t.Fatalf("stage above retention cap was retained (cap=%d)", cap(enc.state.stage))
+		}
+		setScratchRetainLimitForTest(int64(K) * S)
+		if err := enc.EncodeBlock(src); err != nil {
+			t.Fatal(err)
+		}
+		if cap(enc.state.stage) < int(K)*S {
+			t.Fatalf("stage at retention cap not retained (cap=%d)", cap(enc.state.stage))
+		}
+	})
+
+	t.Run("fountain_decoder_stale_stage_and_lens", func(t *testing.T) {
+		enc, err := NewFountainEncoder(K, S, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerClose(t, enc)
+		if err := enc.EncodeBlockFlat(flatSrc); err != nil {
+			t.Fatal(err)
+		}
+		reps, err := enc.EmitRepairBatch(0, K)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec, err := NewFountainDecoder(K, S, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerClose(t, dec)
+
+		// Call 1: every source padded to max wire with 0xFF slack (fills stage with stale 0xFF).
+		ids1 := make([]uint32, K)
+		pkts1 := make([][]byte, K)
+		for i := uint32(0); i < K; i++ {
+			ids1[i] = i
+			p := bytes.Repeat([]byte{0xFF}, maxWire)
+			copy(p, src[i])
+			pkts1[i] = p
+		}
+		out := make([]byte, int(K)*S)
+		if err := dec.DecodeBlockFlat(ids1, pkts1, out); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(out, flatSrc) {
+			t.Fatal("padded-row DecodeBlockFlat mismatch")
+		}
+
+		// Call 2: exact-S sources + repairs for lost rows over the stale stage.
+		var ids2 []uint32
+		var pkts2 [][]byte
+		for i := uint32(0); i < K; i++ {
+			if i%3 == 0 {
+				continue
+			}
+			ids2 = append(ids2, i)
+			pkts2 = append(pkts2, src[i])
+		}
+		for r := uint32(0); uint32(len(ids2)) < K; r++ {
+			pid, ok := FountainRepairPacketID(K, r)
+			if !ok {
+				t.Fatal("FountainRepairPacketID failed")
+			}
+			ids2 = append(ids2, pid)
+			pkts2 = append(pkts2, reps[r])
+		}
+		clear(out)
+		if err := dec.DecodeBlockFlat(ids2, pkts2, out); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(out, flatSrc) {
+			t.Fatal("stale-stage DecodeBlockFlat mismatch")
+		}
+		rows, err := dec.DecodeBlock(ids2, pkts2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range rows {
+			if !bytes.Equal(rows[i], src[i]) {
+				t.Fatalf("stale-stage DecodeBlock row %d mismatch", i)
+			}
+		}
+		if a := testing.AllocsPerRun(20, func() {
+			if err := dec.DecodeBlockFlat(ids2, pkts2, out); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("DecodeBlockFlat steady state allocated %.1f times/run, want 0", a)
+		}
+
+		contig := make([]byte, len(pkts2)*maxWire)
+		lens := make([]int, len(pkts2))
+		for i, p := range pkts2 {
+			copy(contig[i*maxWire:], p)
+			lens[i] = len(p)
+		}
+		if a := testing.AllocsPerRun(20, func() {
+			if err := dec.DecodeBlockContiguous(ids2, contig, maxWire, lens, out); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("DecodeBlockContiguous(lens) steady state allocated %.1f times/run, want 0", a)
+		}
+		if !bytes.Equal(out, flatSrc) {
+			t.Fatal("DecodeBlockContiguous(lens) mismatch")
+		}
+
+		st := dec.state
+		st.mu.Lock()
+		stage := st.stage[:cap(st.stage)]
+		st.mu.Unlock()
+		if len(stage) == 0 {
+			t.Fatal("expected retained decoder stage")
+		}
+		if err := dec.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if st.stage != nil || st.lens != nil {
+			t.Fatal("Close did not release decoder scratch")
+		}
+		for i, b := range stage {
+			if b != 0 {
+				t.Fatalf("decoder Close left stale staged byte at %d", i)
+			}
+		}
+	})
+
+	t.Run("stream_batch_scratch", func(t *testing.T) {
+		const W = 64
+		const SS = 129
+		cfg := NewStreamConfig(W, SS)
+		enc, err := NewStreamEncoder(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerClose(t, enc)
+		dec, err := NewStreamDecoder(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerClose(t, dec)
+		truth := make([][]byte, 48)
+		lost := map[uint64]bool{3: true, 10: true, 40: true}
+		for seq := uint64(0); seq < 32; seq++ {
+			truth[seq] = makePatternPacket(seq+600, SS)
+			if err := enc.AddSourcePacket(seq, truth[seq]); err != nil {
+				t.Fatal(err)
+			}
+			if !lost[seq] {
+				if err := dec.AddSourcePacket(seq, truth[seq]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		// Larger first batch (4 repairs) fills the decoder stage/header scratch.
+		hdrs, reps, err := enc.EmitRepairBatch(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dec.AddRepairBatch(hdrs, reps); err != nil {
+			t.Fatal(err)
+		}
+		// Smaller second batch over stale scratch must still recover exactly.
+		for seq := uint64(32); seq < 48; seq++ {
+			truth[seq] = makePatternPacket(seq+600, SS)
+			if err := enc.AddSourcePacket(seq, truth[seq]); err != nil {
+				t.Fatal(err)
+			}
+			if !lost[seq] {
+				if err := dec.AddSourcePacket(seq, truth[seq]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		hdrs2, reps2, err := enc.EmitRepairBatch(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dec.AddRepairBatch(hdrs2, reps2); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := dec.DrainRecovered()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := map[uint64]bool{}
+		for _, p := range rec {
+			if !lost[p.Seq] || seen[p.Seq] || !bytes.Equal(p.Data, truth[p.Seq]) {
+				t.Fatalf("stale-scratch stream recovery mismatch at seq %d", p.Seq)
+			}
+			seen[p.Seq] = true
+		}
+		if len(seen) != len(lost) {
+			t.Fatalf("recovered %d of %d lost packets", len(seen), len(lost))
+		}
+
+		// Steady state over a fully known window (degree-0 re-ingestion is valid).
+		const count = 80
+		wire := enc.RepairWireBytes()
+		flat := make([]byte, count*wire)
+		var bh []RepairHeader
+		if a := testing.AllocsPerRun(20, func() {
+			if bh, err = enc.EmitRepairBatchFlat(count, flat, wire); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 1 {
+			t.Fatalf("EmitRepairBatchFlat(80) allocated %.1f times/run, want 1 (returned headers)", a)
+		}
+		rows := make([][]byte, count)
+		for i := range rows {
+			rows[i] = flat[i*wire : (i+1)*wire]
+		}
+		if a := testing.AllocsPerRun(20, func() {
+			if err := dec.AddRepairBatchFlat(bh, flat, wire); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("AddRepairBatchFlat(80) allocated %.1f times/run, want 0", a)
+		}
+		if a := testing.AllocsPerRun(20, func() {
+			if err := dec.AddRepairBatch(bh, rows); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("AddRepairBatch(80) allocated %.1f times/run, want 0", a)
+		}
+
+		est, dst := enc.state, dec.state
+		est.mu.Lock()
+		eh := est.hdrs[:cap(est.hdrs)]
+		est.mu.Unlock()
+		dst.mu.Lock()
+		dh := dst.hdrs[:cap(dst.hdrs)]
+		ds := dst.stage[:cap(dst.stage)]
+		dst.mu.Unlock()
+		if len(eh) < count || len(dh) < count || len(ds) < count*wire {
+			t.Fatalf("expected retained stream scratch: eh=%d dh=%d ds=%d", len(eh), len(dh), len(ds))
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := dec.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if est.hdrs != nil || dst.hdrs != nil || dst.stage != nil {
+			t.Fatal("Close did not release stream scratch")
+		}
+		zeroHdr := RepairHeader{}
+		for i := range eh {
+			if repairHeaderFromC(eh[i]) != zeroHdr || repairHeaderFromC(dh[i]) != zeroHdr {
+				t.Fatalf("Close left stale header at %d", i)
+			}
+		}
+		for i, b := range ds {
+			if b != 0 {
+				t.Fatalf("stream decoder Close left stale staged byte at %d", i)
+			}
+		}
+	})
+
+	t.Run("concurrent_shared_scratch_race", func(t *testing.T) {
+		enc, err := NewFountainEncoder(K, S, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerClose(t, enc)
+		encCopy := *enc
+		var wg sync.WaitGroup
+		errCh := make(chan error, 8)
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(g int) {
+				defer wg.Done()
+				h := enc
+				if g%2 == 1 {
+					h = &encCopy
+				}
+				lens := make([]int, 100)
+				dst := make([]byte, 100*maxWire)
+				for i := 0; i < 20; i++ {
+					if err := h.EncodeBlock(src); err != nil {
+						errCh <- err
+						return
+					}
+					if err := h.EmitRepairBatchTo(0, 100, dst, maxWire, lens); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent scratch use: %v", err)
+		}
+		ref, err := NewFountainEncoder(K, S, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerClose(t, ref)
+		if err := ref.EncodeBlockFlat(flatSrc); err != nil {
+			t.Fatal(err)
+		}
+		a, _ := enc.EmitRepair(7)
+		b, _ := ref.EmitRepair(7)
+		if !bytes.Equal(a, b) {
+			t.Fatal("encoder state corrupted after concurrent scratch use")
+		}
+	})
 }

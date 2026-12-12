@@ -46,12 +46,18 @@ namespace serval {
 class StreamEncoder;
 
 namespace detail {
-// Internal test hooks (not part of the stable public API).
+// Internal test-only hook declarations (definitions are compiled ONLY when
+// CHEETAH_RATELESS_ENABLE_TEST_HOOKS is enabled -> zero symbols in production builds;
+// declared unconditionally so `class StreamEncoder` keeps an identical ODR token sequence
+// across tests-enabled library builds and installed consumers).
 [[nodiscard]] Status stream_encoder_test_set_repair_seq(StreamEncoder& enc,
                                                         uint64_t next_repair_seq) noexcept;
 [[nodiscard]] Status stream_encoder_test_swap_to_next_bank(StreamEncoder& enc) noexcept;
 [[nodiscard]] uint64_t stream_encoder_test_get_metric(const StreamEncoder& enc,
                                                       uint32_t metric_id) noexcept;
+}  // namespace detail
+
+namespace detail {
 
 // Runtime single-range pointer wrap check (safe to call before reading bytes at `ptr`).
 [[nodiscard]] inline bool stream_range_wraps(const void* ptr, size_t len) noexcept {
@@ -162,6 +168,14 @@ struct StreamConfig {
     uint32_t key_seed = 0u;                                  // Deterministic seed for keyed parity coset bijection
     uint32_t decoder_history_windows = 2u;                   // Decoder source retention multiplier in [1, 4]
     uint32_t decoder_max_active_repairs = 0u;                // 0 -> auto (at least max(2*W, 256)), else <= 65536
+    // Wire consistency verification policy (default false: trust transport — drop redundant
+    // all-known repairs, retained duplicate sources, duplicate active repairs, and overdetermined
+    // newly-deg-0 / linearly-dependent equations without O(W) payload re-verification).
+    // Set to `true` for opt-in strict algebraic consistency verification on unauthenticated links
+    // or diagnostics (prospective when toggled mid-stream; does not retroactively authenticate prior
+    // state). Odd-S zero-padding, empty-window zero payload, and header/bounds checks remain always
+    // fail-closed regardless of this flag.
+    bool verify_wire_consistency = false;
 };
 
 [[nodiscard]] constexpr bool validate_stream_config(const StreamConfig& cfg) noexcept {
@@ -195,6 +209,9 @@ struct StreamConfig {
     return true;
 }
 
+// Configuration ceiling on chunk size (`min(cfg.max_chunk_size, floor_pow2(cfg.window_size))`,
+// clamped to [16, 256]). Note: internal encoder/decoder planners may choose a smaller runtime
+// chunk cap (or tiny-window direct-Cauchy mode) for optimal cache/latency behavior.
 [[nodiscard]] constexpr uint32_t stream_effective_max_chunk_size(const StreamConfig& cfg) noexcept {
     const uint32_t w_pow2 = uint32_t{1u} << floor_log2(cfg.window_size);
     uint32_t g = (cfg.max_chunk_size < w_pow2) ? cfg.max_chunk_size : w_pow2;
@@ -1095,6 +1112,705 @@ static_assert(std::is_trivially_copyable_v<StreamCompactFrame>,
 static_assert(std::is_standard_layout_v<StreamCompactFrame>,
               "StreamCompactFrame must remain standard-layout");
 
+// ============================================================================
+// Opt-In Stateless Absolute Short Frame (F1: 2..9 B Source, 6..14 B Repair)
+//   Extends the M2-Var tag space strictly with 0xC4..0xC9 (0xCA..0xFF reserved):
+//     - Source (2/3/4/5/7/9 B, canonical minimal width, seq <= kStreamMaxSequence):
+//         0xC4 + 1B LE seq (< 2^8),  0xC5 + 2B (< 2^16), 0xC6 + 3B (< 2^24),
+//         0xC1 + 4B (< 2^32),        0xC2 + 6B (< 2^48), 0xC3 + 8B (<= kStreamMaxSequence)
+//     - Short anchored GF16 repair (6/7/8 B for 1 <= W <= 256, win_start < 2^32):
+//         tag:u8 (0xC7=2B, 0xC8=3B, 0xC9=4B LE win_start) | ws:LE[n] | meta:LE24
+//         where meta = lm1:8 | (coord_low:15 << 8), bit 23 == 0 enforced.
+//     - Canonical fallback to M2-Var (0x00..0xC0, 8..14 B) for W > 256, win_start >= 2^32,
+//       GF32, or general 0xC0 escape (rejecting M2-Var when a 0xC7..0xC9 short form applies).
+// ============================================================================
+
+struct StreamShortFrame {
+    enum class Kind : uint8_t {
+        Source = 0u,
+        Repair = 1u,
+    };
+
+    static constexpr size_t kMinBytes = 2u;
+    static constexpr size_t kMinRepairBytes = 6u;
+    static constexpr size_t kMaxBytes = 14u;
+    static constexpr uint32_t kShortRepairMaxWindow = 256u;
+    static constexpr uint64_t kShortRepairMaxWinStart = uint64_t{1u} << 32u;
+
+    Kind kind = Kind::Source;
+    uint64_t source_seq = 0u;
+    RepairHeader repair{};
+
+    [[nodiscard]] constexpr bool count_aliases_self(const size_t& count) const noexcept {
+        const void* const cp = static_cast<const void*>(&count);
+        return cp == static_cast<const void*>(this) ||
+               cp == static_cast<const void*>(&kind) ||
+               cp == static_cast<const void*>(&source_seq) ||
+               repair.count_aliases_self(count);
+    }
+
+    // True iff `hdr` qualifies for the 0xC7..0xC9 short anchored GF16 repair encoding
+    // (canonical anchored GF16, 1 <= win_len <= 256, win_start < 2^32).
+    [[nodiscard]] static constexpr bool is_short_repair(const RepairHeader& hdr) noexcept {
+        if (!hdr.is_canonical_anchored_repair()) {
+            return false;
+        }
+        if ((hdr.flags & kRepairFlagParityGf32) != 0u) {
+            return false;
+        }
+        const uint64_t win_len = hdr.win_end_exclusive - hdr.win_start;
+        return win_len <= kShortRepairMaxWindow && hdr.win_start < kShortRepairMaxWinStart;
+    }
+
+    // Inspect wire prefix to determine exact total encoded frame size (2..14 B),
+    // or 0 on null/empty/wrap, reserved tag (0xCA..0xFF), or 0xC0 with < 11 prefix bytes.
+    [[nodiscard]] static constexpr size_t encoded_size_from_prefix(ConstByteSpan prefix) noexcept {
+        if (prefix.data() == nullptr || prefix.empty()) {
+            return 0u;
+        }
+        if (!std::is_constant_evaluated() && detail::stream_range_wraps(prefix.data(), prefix.size())) {
+            return 0u;
+        }
+        const uint8_t tag = prefix[0];
+        if (tag <= 0xC3u) {
+            return StreamCompactFrame::encoded_size_from_prefix(prefix);
+        }
+        switch (tag) {
+            case 0xC4u: return 2u;
+            case 0xC5u: return 3u;
+            case 0xC6u: return 4u;
+            case 0xC7u: return 6u;
+            case 0xC8u: return 7u;
+            case 0xC9u: return 8u;
+            default:    return 0u;
+        }
+    }
+
+    // Canonical source frame size (2/3/4/5/7/9 B), or 0 if `seq > kStreamMaxSequence`.
+    [[nodiscard]] static constexpr size_t source_serialized_size(uint64_t seq) noexcept {
+        if (seq > kStreamMaxSequence) {
+            return 0u;
+        }
+        if (seq < (uint64_t{1u} << 8u)) {
+            return 2u;
+        }
+        if (seq < (uint64_t{1u} << 16u)) {
+            return 3u;
+        }
+        if (seq < (uint64_t{1u} << 24u)) {
+            return 4u;
+        }
+        if (seq < (uint64_t{1u} << 32u)) {
+            return 5u;
+        }
+        if (seq < (uint64_t{1u} << 48u)) {
+            return 7u;
+        }
+        return 9u;
+    }
+
+    // Canonical repair frame size (6/7/8 B short GF16, else 8..14 B M2-Var), or 0 if `!hdr.validate()`.
+    [[nodiscard]] static constexpr size_t repair_serialized_size(const RepairHeader& hdr) noexcept {
+        if (!hdr.validate()) {
+            return 0u;
+        }
+        if (is_short_repair(hdr)) {
+            if (hdr.win_start < (uint64_t{1u} << 16u)) {
+                return 6u;
+            }
+            if (hdr.win_start < (uint64_t{1u} << 24u)) {
+                return 7u;
+            }
+            return 8u;
+        }
+        return hdr.compact_serialized_size();
+    }
+
+    // Serialize a stateless canonical F1 source frame (0xC4..0xC6 / 0xC1..0xC3 + LE seq).
+    // Mutates `out` and `out_written` ONLY on Status::Ok.
+    [[nodiscard]] static constexpr Status serialize_source(uint64_t seq,
+                                                           ByteSpan out,
+                                                           size_t& out_written) noexcept {
+        if (out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < kMinBytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            if (detail::stream_range_wraps(&out_written, sizeof(size_t)) ||
+                detail::stream_range_wraps(out.data(), out.size())) {
+                return Status::InvalidSize;
+            }
+        }
+        const size_t need = source_serialized_size(seq);
+        if (need == 0u) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < need) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::stream_check_disjoint_ranges(
+                out.data(), need, &out_written, sizeof(size_t));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        uint8_t tag = 0xC3u;
+        switch (need) {
+            case 2u: tag = 0xC4u; break;
+            case 3u: tag = 0xC5u; break;
+            case 4u: tag = 0xC6u; break;
+            case 5u: tag = 0xC1u; break;
+            case 7u: tag = 0xC2u; break;
+            default: tag = 0xC3u; break;
+        }
+        uint8_t* const dst = out.data();
+        dst[0] = tag;
+        const size_t seq_bytes = need - 1u;
+        for (size_t i = 0u; i < seq_bytes; ++i) {
+            dst[1u + i] = static_cast<uint8_t>((seq >> (i * 8u)) & 0xFFu);
+        }
+        out_written = need;
+        return Status::Ok;
+    }
+
+    // Serialize a stateless canonical F1 repair frame (0xC7..0xC9 short GF16, else M2-Var fallback).
+    // Drops `repair_seq` (decoded as 0u). Mutates `out` and `out_written` ONLY on Status::Ok.
+    [[nodiscard]] static constexpr Status serialize_repair(const RepairHeader& hdr,
+                                                           ByteSpan out,
+                                                           size_t& out_written) noexcept {
+        if (out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < kMinRepairBytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            if (detail::stream_range_wraps(&hdr, sizeof(RepairHeader)) ||
+                detail::stream_range_wraps(&out_written, sizeof(size_t)) ||
+                detail::stream_range_wraps(out.data(), out.size())) {
+                return Status::InvalidSize;
+            }
+        }
+        const size_t need = repair_serialized_size(hdr);
+        if (need == 0u) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < need) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::stream_check_disjoint_ranges3(
+                &hdr, sizeof(RepairHeader), out.data(), need, &out_written, sizeof(size_t));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        if (hdr.count_aliases_self(out_written)) {
+            return Status::InvalidArgument;
+        }
+        if (!is_short_repair(hdr)) {
+            return hdr.serialize_compact(out, out_written);
+        }
+
+        const uint64_t ws = hdr.win_start;
+        const uint32_t lm1 = static_cast<uint32_t>((hdr.win_end_exclusive - ws) - 1u);
+        const uint32_t coord_low = hdr.repair_coord & 0x7FFFu;
+        const uint32_t meta = (lm1 & 0xFFu) | (coord_low << 8u);
+        const size_t ws_bytes = need - 4u;  // 2, 3, or 4
+        const uint8_t tag = (ws_bytes == 2u) ? 0xC7u : ((ws_bytes == 3u) ? 0xC8u : 0xC9u);
+
+        uint8_t* const dst = out.data();
+        dst[0] = tag;
+        for (size_t i = 0u; i < ws_bytes; ++i) {
+            dst[1u + i] = static_cast<uint8_t>((ws >> (i * 8u)) & 0xFFu);
+        }
+        dst[1u + ws_bytes + 0u] = static_cast<uint8_t>(meta & 0xFFu);
+        dst[1u + ws_bytes + 1u] = static_cast<uint8_t>((meta >> 8u) & 0xFFu);
+        dst[1u + ws_bytes + 2u] = static_cast<uint8_t>((meta >> 16u) & 0xFFu);
+        out_written = need;
+        return Status::Ok;
+    }
+
+    // Deserialize a stateless canonical F1 frame (source 0xC4..0xC6/0xC1..0xC3, short GF16 repair
+    // 0xC7..0xC9, or M2-Var repair 0x00..0xC0). Enforces strict canonical minimal width (rejecting
+    // M2-Var encodings whenever 0xC7..0xC9 applies), meta bit 23 == 0, `seq <= kStreamMaxSequence`,
+    // and rejects reserved tags 0xCA..0xFF with Status::InvalidArgument.
+    // Mutates `out` and `out_consumed` ONLY on Status::Ok.
+    [[nodiscard]] static constexpr Status deserialize(ConstByteSpan in,
+                                                      StreamShortFrame& out,
+                                                      size_t& out_consumed) noexcept {
+        if (in.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (in.empty()) {
+            return Status::InvalidSize;
+        }
+        const uint8_t* const src = in.data();
+        if (!std::is_constant_evaluated()) {
+            if (detail::stream_range_wraps(src, in.size()) ||
+                detail::stream_range_wraps(&out, sizeof(StreamShortFrame)) ||
+                detail::stream_range_wraps(&out_consumed, sizeof(size_t))) {
+                return Status::InvalidSize;
+            }
+        }
+        const uint8_t tag = src[0];
+        if (tag == 0xC0u && in.size() < 11u) {
+            return Status::InvalidSize;
+        }
+        const size_t total = encoded_size_from_prefix(in);
+        if (total == 0u) {
+            return Status::InvalidArgument;
+        }
+        if (in.size() < total) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::stream_check_disjoint_ranges3(
+                src, total, &out, sizeof(StreamShortFrame), &out_consumed, sizeof(size_t));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        if (out.count_aliases_self(out_consumed)) {
+            return Status::InvalidArgument;
+        }
+
+        auto get_le = [](const uint8_t* p, size_t n) noexcept -> uint64_t {
+            uint64_t v = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                v |= static_cast<uint64_t>(p[i]) << (i * 8u);
+            }
+            return v;
+        };
+
+        // Source tags: 0xC4..0xC6 (1/2/3 B) and 0xC1..0xC3 (4/6/8 B)
+        if (tag >= 0xC1u && tag <= 0xC6u) {
+            const uint64_t seq = get_le(src + 1u, total - 1u);
+            if ((tag == 0xC5u && seq < (uint64_t{1u} << 8u)) ||
+                (tag == 0xC6u && seq < (uint64_t{1u} << 16u)) ||
+                (tag == 0xC1u && seq < (uint64_t{1u} << 24u)) ||
+                (tag == 0xC2u && seq < (uint64_t{1u} << 32u)) ||
+                (tag == 0xC3u && seq < (uint64_t{1u} << 48u)) ||
+                seq > kStreamMaxSequence) {
+                return Status::InvalidArgument;
+            }
+            StreamShortFrame parsed{};
+            parsed.kind = Kind::Source;
+            parsed.source_seq = seq;
+            parsed.repair = RepairHeader{};
+            out = parsed;
+            out_consumed = total;
+            return Status::Ok;
+        }
+
+        // Short anchored GF16 repair tags: 0xC7 (2B ws), 0xC8 (3B ws), 0xC9 (4B ws)
+        if (tag >= 0xC7u && tag <= 0xC9u) {
+            const size_t ws_bytes = total - 4u;
+            const uint64_t ws = get_le(src + 1u, ws_bytes);
+            if ((tag == 0xC8u && ws < (uint64_t{1u} << 16u)) ||
+                (tag == 0xC9u && ws < (uint64_t{1u} << 24u))) {
+                return Status::InvalidArgument;
+            }
+            const uint32_t meta = static_cast<uint32_t>(get_le(src + 1u + ws_bytes, 3u));
+            if ((meta & 0x800000u) != 0u) {
+                return Status::InvalidArgument;
+            }
+            const uint64_t win_len = static_cast<uint64_t>(meta & 0xFFu) + 1u;
+            const uint32_t coord_low = (meta >> 8u) & 0x7FFFu;
+            RepairHeader parsed_hdr{};
+            parsed_hdr.win_start = ws;
+            parsed_hdr.win_end_exclusive = ws + win_len;
+            parsed_hdr.repair_seq = 0u;
+            parsed_hdr.repair_coord = kStreamGf16AnchorBit | coord_low;
+            parsed_hdr.flags = 0u;
+            parsed_hdr.reserved = 0u;
+            if (!is_short_repair(parsed_hdr)) {
+                return Status::InvalidArgument;
+            }
+            StreamShortFrame parsed{};
+            parsed.kind = Kind::Repair;
+            parsed.source_seq = 0u;
+            parsed.repair = parsed_hdr;
+            out = parsed;
+            out_consumed = total;
+            return Status::Ok;
+        }
+
+        // Fallback M2-Var repair (0x00..0xC0): reject if short GF16 form applies!
+        RepairHeader parsed_hdr{};
+        size_t consumed = 0u;
+        const Status st = RepairHeader::deserialize_compact(in.first(total), parsed_hdr, consumed);
+        if (st != Status::Ok) {
+            return st;
+        }
+        if (is_short_repair(parsed_hdr)) {
+            return Status::InvalidArgument;
+        }
+        StreamShortFrame parsed{};
+        parsed.kind = Kind::Repair;
+        parsed.source_seq = 0u;
+        parsed.repair = parsed_hdr;
+        out = parsed;
+        out_consumed = consumed;
+        return Status::Ok;
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<StreamShortFrame>,
+              "StreamShortFrame must remain trivially copyable");
+static_assert(std::is_standard_layout_v<StreamShortFrame>,
+              "StreamShortFrame must remain standard-layout");
+
+// ============================================================================
+// Opt-In Transport-Authenticated Relative Multiplexed Frame (F2: b = 15)
+//   Completes M2-R for SRTP / DTLS 1.3 / QUIC DATAGRAM transports supplying an
+//   authenticated interval [min_seq, max_seq] with (max_seq - min_seq) < 32,768.
+//   1-byte encoded_size_from_prefix() for ALL tags (big-endian bit packing):
+//     - 0xxxxxxx (2 B Source)           : 0 | seq_low:15 (seq <= kStreamMaxSequence)
+//     - 11xxxxxx (5 B Tiny GF16 Repair) : 11 | ws_low:15 | coord_low:15 | lm1:8   (1 <= W <= 256)
+//     - 1000xxxx (6 B Full GF16 Repair) : 1000 | ws_low:15 | lm1:14 | coord_low:15 (257 <= W <= 16384)
+//     - 1010xxxx (7 B Full GF32 Repair) : 1010 | ws_low:15 | lm1:14 | coord_low:23 (1 <= W <= 16384)
+//     - 1001xxxx / 1011xxxx             : reserved / rejected (Status::InvalidArgument)
+//
+// SECURITY / ANTI-ALIASING WARNING:
+//   Because 2^15 = 32,768 == kStreamSourceDomainSize, an unauthenticated >= 32,768-packet
+//   outage aliases BOTH the low 15 sequence bits AND the V_15 source coordinate. Use F2 ONLY
+//   when the enclosing AEAD transport authenticates [min_seq, max_seq] with span < 32,768;
+//   for bare UDP / unauthenticated links / data diodes, ALWAYS use StreamShortFrame or M2-Var!
+// ============================================================================
+
+struct StreamRelativeFrame {
+    enum class Kind : uint8_t {
+        Source = 0u,
+        Repair = 1u,
+    };
+
+    static constexpr size_t kMinBytes = 2u;
+    static constexpr size_t kSourceBytes = 2u;
+    static constexpr size_t kTinyRepairBytes = 5u;
+    static constexpr size_t kFullGf16Bytes = 6u;
+    static constexpr size_t kFullGf32Bytes = 7u;
+    static constexpr size_t kMaxBytes = 7u;
+    static constexpr uint32_t kTinyRepairMaxWindow = 256u;
+    static constexpr uint64_t kMaxSpan = kStreamSourceDomainSize;  // 32,768 (exclusive)
+
+    Kind kind = Kind::Source;
+    uint64_t source_seq = 0u;
+    RepairHeader repair{};
+
+    [[nodiscard]] constexpr bool count_aliases_self(const size_t& count) const noexcept {
+        const void* const cp = static_cast<const void*>(&count);
+        return cp == static_cast<const void*>(this) ||
+               cp == static_cast<const void*>(&kind) ||
+               cp == static_cast<const void*>(&source_seq) ||
+               repair.count_aliases_self(count);
+    }
+
+    // Inspect first wire byte to determine exact total encoded frame size (2/5/6/7 B),
+    // or 0 on null/empty/wrap or reserved tag (1001xxxx / 1011xxxx). 1 byte suffices for ALL tags!
+    [[nodiscard]] static constexpr size_t encoded_size_from_prefix(ConstByteSpan prefix) noexcept {
+        if (prefix.data() == nullptr || prefix.empty()) {
+            return 0u;
+        }
+        if (!std::is_constant_evaluated() && detail::stream_range_wraps(prefix.data(), prefix.size())) {
+            return 0u;
+        }
+        const uint8_t tag = prefix[0];
+        if ((tag & 0x80u) == 0u) {
+            return kSourceBytes;
+        }
+        if ((tag & 0xC0u) == 0xC0u) {
+            return kTinyRepairBytes;
+        }
+        const uint8_t top4 = static_cast<uint8_t>(tag & 0xF0u);
+        if (top4 == 0x80u) {
+            return kFullGf16Bytes;
+        }
+        if (top4 == 0xA0u) {
+            return kFullGf32Bytes;
+        }
+        return 0u;  // 0x90..0x9F (1001xxxx) and 0xB0..0xBF (1011xxxx) reserved
+    }
+
+    // Source frame size: 2 B if `seq <= kStreamMaxSequence`, else 0.
+    [[nodiscard]] static constexpr size_t source_serialized_size(uint64_t seq) noexcept {
+        return (seq <= kStreamMaxSequence) ? kSourceBytes : 0u;
+    }
+
+    // Repair frame size: 5 B (GF16, 1..256), 6 B (GF16, 257..16384), 7 B (GF32, 1..16384),
+    // or 0 if `!hdr.is_canonical_anchored_repair()`.
+    [[nodiscard]] static constexpr size_t repair_serialized_size(const RepairHeader& hdr) noexcept {
+        if (!hdr.is_canonical_anchored_repair()) {
+            return 0u;
+        }
+        if ((hdr.flags & kRepairFlagParityGf32) != 0u) {
+            return kFullGf32Bytes;
+        }
+        const uint64_t win_len = hdr.win_end_exclusive - hdr.win_start;
+        return (win_len <= kTinyRepairMaxWindow) ? kTinyRepairBytes : kFullGf16Bytes;
+    }
+
+    // Serialize a 2-byte relative source frame (`0 | seq_low:15`, big-endian).
+    // Validates `seq <= kStreamMaxSequence`. Mutates `out` and `out_written` ONLY on Status::Ok.
+    [[nodiscard]] static constexpr Status serialize_source(uint64_t seq,
+                                                           ByteSpan out,
+                                                           size_t& out_written) noexcept {
+        if (out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < kSourceBytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            if (detail::stream_range_wraps(&out_written, sizeof(size_t)) ||
+                detail::stream_range_wraps(out.data(), out.size())) {
+                return Status::InvalidSize;
+            }
+        }
+        if (seq > kStreamMaxSequence) {
+            return Status::InvalidArgument;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::stream_check_disjoint_ranges(
+                out.data(), kSourceBytes, &out_written, sizeof(size_t));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        const uint32_t seq15 = static_cast<uint32_t>(seq & kStreamSourceCoordMask);
+        uint8_t* const dst = out.data();
+        dst[0] = static_cast<uint8_t>((seq15 >> 8u) & 0x7Fu);
+        dst[1] = static_cast<uint8_t>(seq15 & 0xFFu);
+        out_written = kSourceBytes;
+        return Status::Ok;
+    }
+
+    // Serialize a 5/6/7-byte canonical anchored relative repair frame (drops `repair_seq`).
+    // Mutates `out` and `out_written` ONLY on Status::Ok.
+    [[nodiscard]] static constexpr Status serialize_repair(const RepairHeader& hdr,
+                                                           ByteSpan out,
+                                                           size_t& out_written) noexcept {
+        if (out.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < kTinyRepairBytes) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            if (detail::stream_range_wraps(&hdr, sizeof(RepairHeader)) ||
+                detail::stream_range_wraps(&out_written, sizeof(size_t)) ||
+                detail::stream_range_wraps(out.data(), out.size())) {
+                return Status::InvalidSize;
+            }
+        }
+        const size_t need = repair_serialized_size(hdr);
+        if (need == 0u) {
+            return Status::InvalidArgument;
+        }
+        if (out.size() < need) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::stream_check_disjoint_ranges3(
+                &hdr, sizeof(RepairHeader), out.data(), need, &out_written, sizeof(size_t));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        if (hdr.count_aliases_self(out_written)) {
+            return Status::InvalidArgument;
+        }
+
+        const uint64_t ws15 = hdr.win_start & static_cast<uint64_t>(kStreamSourceCoordMask);
+        const uint64_t lm1 = (hdr.win_end_exclusive - hdr.win_start) - 1u;
+        uint8_t* const dst = out.data();
+
+        if (need == kTinyRepairBytes) {
+            const uint64_t coord15 = static_cast<uint64_t>(hdr.repair_coord & 0x7FFFu);
+            const uint64_t v =
+                (uint64_t{0x3u} << 38u) | (ws15 << 23u) | (coord15 << 8u) | (lm1 & 0xFFu);
+            dst[0] = static_cast<uint8_t>((v >> 32u) & 0xFFu);
+            dst[1] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+            dst[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            dst[3] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+            dst[4] = static_cast<uint8_t>(v & 0xFFu);
+        } else if (need == kFullGf16Bytes) {
+            const uint64_t coord15 = static_cast<uint64_t>(hdr.repair_coord & 0x7FFFu);
+            const uint64_t v =
+                (uint64_t{0x8u} << 44u) | (ws15 << 29u) | ((lm1 & 0x3FFFu) << 15u) | coord15;
+            dst[0] = static_cast<uint8_t>((v >> 40u) & 0xFFu);
+            dst[1] = static_cast<uint8_t>((v >> 32u) & 0xFFu);
+            dst[2] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+            dst[3] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            dst[4] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+            dst[5] = static_cast<uint8_t>(v & 0xFFu);
+        } else {
+            const uint64_t coord23 = static_cast<uint64_t>(hdr.repair_coord & 0x7FFFFFu);
+            const uint64_t v =
+                (uint64_t{0xAu} << 52u) | (ws15 << 37u) | ((lm1 & 0x3FFFu) << 23u) | coord23;
+            dst[0] = static_cast<uint8_t>((v >> 48u) & 0xFFu);
+            dst[1] = static_cast<uint8_t>((v >> 40u) & 0xFFu);
+            dst[2] = static_cast<uint8_t>((v >> 32u) & 0xFFu);
+            dst[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+            dst[4] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            dst[5] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+            dst[6] = static_cast<uint8_t>(v & 0xFFu);
+        }
+        out_written = need;
+        return Status::Ok;
+    }
+
+    // Deserialize a 2/5/6/7-byte relative frame against a mandatory caller-supplied authenticated
+    // interval `[min_seq, max_seq]` with `max_seq >= min_seq` and `(max_seq - min_seq) < 32,768`.
+    // Enforces strict canonicality (rejecting 6 B full GF16 when win_len <= 256), rejects reserved
+    // tags (1001xxxx / 1011xxxx), out-of-interval residues, source_seq > kStreamMaxSequence, and
+    // 64-bit window overflow with Status::InvalidArgument.
+    // Mutates `out` and `out_consumed` ONLY on Status::Ok.
+    [[nodiscard]] static constexpr Status deserialize(ConstByteSpan in,
+                                                      uint64_t min_seq,
+                                                      uint64_t max_seq,
+                                                      StreamRelativeFrame& out,
+                                                      size_t& out_consumed) noexcept {
+        if (in.data() == nullptr) {
+            return Status::InvalidArgument;
+        }
+        if (in.empty()) {
+            return Status::InvalidSize;
+        }
+        const uint8_t* const src = in.data();
+        if (!std::is_constant_evaluated()) {
+            if (detail::stream_range_wraps(src, in.size()) ||
+                detail::stream_range_wraps(&out, sizeof(StreamRelativeFrame)) ||
+                detail::stream_range_wraps(&out_consumed, sizeof(size_t))) {
+                return Status::InvalidSize;
+            }
+        }
+        const size_t total = encoded_size_from_prefix(in);
+        if (total == 0u) {
+            return Status::InvalidArgument;
+        }
+        if (in.size() < total) {
+            return Status::InvalidSize;
+        }
+        if (!std::is_constant_evaluated()) {
+            const Status ov = detail::stream_check_disjoint_ranges3(
+                src, total, &out, sizeof(StreamRelativeFrame), &out_consumed, sizeof(size_t));
+            if (ov != Status::Ok) {
+                return ov;
+            }
+        }
+        if (out.count_aliases_self(out_consumed)) {
+            return Status::InvalidArgument;
+        }
+        if (max_seq < min_seq) {
+            return Status::InvalidArgument;
+        }
+        const uint64_t span = max_seq - min_seq;
+        if (span >= kMaxSpan) {
+            return Status::InvalidArgument;
+        }
+        const uint32_t min_mod = static_cast<uint32_t>(min_seq & kStreamSourceCoordMask);
+
+        if (total == kSourceBytes) {
+            const uint32_t seq15 =
+                (static_cast<uint32_t>(src[0] & 0x7Fu) << 8u) | static_cast<uint32_t>(src[1]);
+            const uint32_t delta = (seq15 - min_mod) & kStreamSourceCoordMask;
+            if (static_cast<uint64_t>(delta) > span) {
+                return Status::InvalidArgument;
+            }
+            const uint64_t full_seq = min_seq + static_cast<uint64_t>(delta);
+            if (full_seq > kStreamMaxSequence) {
+                return Status::InvalidArgument;
+            }
+            StreamRelativeFrame parsed{};
+            parsed.kind = Kind::Source;
+            parsed.source_seq = full_seq;
+            parsed.repair = RepairHeader{};
+            out = parsed;
+            out_consumed = kSourceBytes;
+            return Status::Ok;
+        }
+
+        uint32_t ws15 = 0u;
+        uint32_t lm1 = 0u;
+        uint32_t coord_low = 0u;
+        bool is_gf32 = false;
+
+        if (total == kTinyRepairBytes) {
+            const uint64_t v = (static_cast<uint64_t>(src[0]) << 32u) |
+                               (static_cast<uint64_t>(src[1]) << 24u) |
+                               (static_cast<uint64_t>(src[2]) << 16u) |
+                               (static_cast<uint64_t>(src[3]) << 8u) |
+                               static_cast<uint64_t>(src[4]);
+            ws15 = static_cast<uint32_t>((v >> 23u) & 0x7FFFu);
+            coord_low = static_cast<uint32_t>((v >> 8u) & 0x7FFFu);
+            lm1 = static_cast<uint32_t>(v & 0xFFu);
+        } else if (total == kFullGf16Bytes) {
+            const uint64_t v = (static_cast<uint64_t>(src[0]) << 40u) |
+                               (static_cast<uint64_t>(src[1]) << 32u) |
+                               (static_cast<uint64_t>(src[2]) << 24u) |
+                               (static_cast<uint64_t>(src[3]) << 16u) |
+                               (static_cast<uint64_t>(src[4]) << 8u) |
+                               static_cast<uint64_t>(src[5]);
+            ws15 = static_cast<uint32_t>((v >> 29u) & 0x7FFFu);
+            lm1 = static_cast<uint32_t>((v >> 15u) & 0x3FFFu);
+            coord_low = static_cast<uint32_t>(v & 0x7FFFu);
+            if (static_cast<uint64_t>(lm1) + 1u <= kTinyRepairMaxWindow) {
+                return Status::InvalidArgument;
+            }
+        } else {
+            is_gf32 = true;
+            const uint64_t v = (static_cast<uint64_t>(src[0]) << 48u) |
+                               (static_cast<uint64_t>(src[1]) << 40u) |
+                               (static_cast<uint64_t>(src[2]) << 32u) |
+                               (static_cast<uint64_t>(src[3]) << 24u) |
+                               (static_cast<uint64_t>(src[4]) << 16u) |
+                               (static_cast<uint64_t>(src[5]) << 8u) |
+                               static_cast<uint64_t>(src[6]);
+            ws15 = static_cast<uint32_t>((v >> 37u) & 0x7FFFu);
+            lm1 = static_cast<uint32_t>((v >> 23u) & 0x3FFFu);
+            coord_low = static_cast<uint32_t>(v & 0x7FFFFFu);
+        }
+
+        const uint32_t delta = (ws15 - min_mod) & kStreamSourceCoordMask;
+        if (static_cast<uint64_t>(delta) > span) {
+            return Status::InvalidArgument;
+        }
+        const uint64_t ws = min_seq + static_cast<uint64_t>(delta);
+        const uint64_t win_len = static_cast<uint64_t>(lm1) + 1u;
+        if (ws > std::numeric_limits<uint64_t>::max() - win_len) {
+            return Status::InvalidArgument;
+        }
+
+        RepairHeader parsed_hdr{};
+        parsed_hdr.win_start = ws;
+        parsed_hdr.win_end_exclusive = ws + win_len;
+        parsed_hdr.repair_seq = 0u;
+        parsed_hdr.repair_coord =
+            (is_gf32 ? kStreamGf32AnchorBit : kStreamGf16AnchorBit) | coord_low;
+        parsed_hdr.flags = is_gf32 ? kRepairFlagParityGf32 : uint16_t{0u};
+        parsed_hdr.reserved = 0u;
+        if (!parsed_hdr.is_canonical_anchored_repair()) {
+            return Status::InvalidArgument;
+        }
+        StreamRelativeFrame parsed{};
+        parsed.kind = Kind::Repair;
+        parsed.source_seq = 0u;
+        parsed.repair = parsed_hdr;
+        out = parsed;
+        out_consumed = total;
+        return Status::Ok;
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<StreamRelativeFrame>,
+              "StreamRelativeFrame must remain trivially copyable");
+static_assert(std::is_standard_layout_v<StreamRelativeFrame>,
+              "StreamRelativeFrame must remain standard-layout");
+
 [[nodiscard]] constexpr StreamParityField repair_header_parity_field(const RepairHeader& hdr) noexcept {
     return ((hdr.flags & kRepairFlagParityGf32) != 0u)
                ? StreamParityField::GF32
@@ -1569,12 +2285,27 @@ public:
     // pull FIFO (`pop_recovered()`).
     void set_recover_callback(StreamRecoverCallback on_recover) noexcept;
 
+    // Toggle strict algebraic wire-consistency verification across redundant all-known repairs,
+    // retained duplicate sources, duplicate active repairs, and overdetermined equations.
+    // Default is `false` (trust transport). Enabling mid-stream is prospective only (it does not
+    // retroactively authenticate previously accepted packets). Odd-S zero-padding, empty-window
+    // zero payload, and header/bounds checks remain always fail-closed. Safe to toggle mid-stream
+    // outside an active `on_recover` callback; returns `Status::InvalidArgument` if uninitialized
+    // or invoked re-entrantly inside `on_recover`.
+    [[nodiscard]] Status set_verify_wire_consistency(bool enable) noexcept;
+    [[nodiscard]] bool verify_wire_consistency() const noexcept {
+        return config().verify_wire_consistency;
+    }
+
     // Ingest a received systematic source packet `seq` (`cfg.packet_bytes` bytes).
     // Immediately cancels `D[seq]` from any active unresolved repair equations covering
-    // `seq` and cascades Stage 3 peeling/solving. Duplicate arrivals for a retained sequence
-    // verify payload equality (returning Status::Ok on exact match or Status::InvalidArgument
-    // without mutating state on payload mismatch); arrivals for already-evicted sequences
-    // below the retention window return Status::Ok cleanly without perturbing state.
+    // `seq` and cascades Stage 3 peeling/solving. For duplicate arrivals of a retained
+    // sequence: when `verify_wire_consistency == false` (default trust-transport mode),
+    // returns Status::Ok in O(1) while leaving retained bytes untouched; when
+    // `verify_wire_consistency == true`, verifies payload equality (returning Status::Ok on
+    // exact match or Status::InvalidArgument without mutating state on mismatch). Arrivals
+    // for already-evicted sequences below the retention window return Status::Ok cleanly
+    // without perturbing state.
     [[nodiscard]] Status add_source_packet(uint64_t seq,
                                            const uint8_t* data,
                                            Workspace& scratch,

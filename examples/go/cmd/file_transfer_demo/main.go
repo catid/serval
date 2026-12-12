@@ -17,8 +17,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"time"
@@ -32,16 +34,69 @@ const (
 	maxLossRate           = 0.4
 	maxInt                = int(^uint(0) >> 1)
 	maxFramedPayloadBytes = maxInt - lengthPrefixBytes
+
+	// maxDemoPayloadBytes caps in-memory demo payloads at 128 MiB so the
+	// source buffer, framed copy, and receiver reassembly stay well within
+	// ordinary host RAM and impossible -size values (e.g., MaxInt64 - 8)
+	// return a clean CLI error instead of panicking inside make().
+	maxDemoPayloadBytes = 128 << 20
+
+	// maxReceiverDescriptorBytes caps the receiver's [][]byte descriptor table
+	// at 64 MiB so small -packet-bytes (e.g., S=1 with 128 MiB payload) cannot
+	// trigger multi-GiB descriptor allocations.
+	maxReceiverDescriptorBytes = 64 << 20
 )
 
 func validatePayloadLen(n int) error {
 	if n < 0 {
 		return fmt.Errorf("payload size must be >= 0")
 	}
+	if n > maxDemoPayloadBytes {
+		return fmt.Errorf("payload size %d exceeds in-memory demo limit %d bytes", n, maxDemoPayloadBytes)
+	}
 	if n > maxFramedPayloadBytes {
 		return fmt.Errorf("payload size %d exceeds maximum framed length %d", n, maxFramedPayloadBytes)
 	}
 	return nil
+}
+
+func validateTransferPacketCount(payloadLen, packetBytes int) (int, error) {
+	if packetBytes < 1 {
+		return 0, fmt.Errorf("packetBytes must be >= 1")
+	}
+	if err := validatePayloadLen(payloadLen); err != nil {
+		return 0, err
+	}
+	framedLen := lengthPrefixBytes + payloadLen
+	numPacketsInt := 1 + (framedLen-1)/packetBytes
+	if numPacketsInt > maxReceiverSlots {
+		return 0, fmt.Errorf("framed transfer requires %d packets (S=%d), exceeding in-memory demo limit %d packets",
+			numPacketsInt, packetBytes, maxReceiverSlots)
+	}
+	return numPacketsInt, nil
+}
+
+func readBoundedFromFile(f *os.File, maxBytes int) ([]byte, error) {
+	if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > int64(maxBytes) {
+		return nil, fmt.Errorf("file size %d exceeds in-memory demo limit %d bytes", info.Size(), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("file size exceeds in-memory demo limit %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+func readBoundedFile(path string, maxBytes int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readBoundedFromFile(f, maxBytes)
 }
 
 func canSendRepair(sent, budget uint64) bool {
@@ -118,12 +173,15 @@ func burstStartProb(rate float64, burstLen int) float64 {
 func run(args []string) error {
 	fs := flag.NewFlagSet("file_transfer_demo", flag.ContinueOnError)
 	filePath := fs.String("file", "", "optional input file path (defaults to synthetic in-memory payload)")
-	synthBytes := fs.Int("size", 1024*1024+317, "synthetic file size in bytes when -file is empty (>= 0)")
+	synthBytes := fs.Int("size", 1024*1024+317, "synthetic file size in bytes when -file is empty (0..134217728)")
 	packetBytes := fs.Int("packet-bytes", 1397, "payload bytes per packet (odd size supported)")
 	lossRate := fs.Float64("loss-rate", 0.08, "simulated source packet loss rate [0..0.4]")
 	burstLen := fs.Int("burst-len", 8, "fixed burst length in packets (>= 1)")
 	seed := fs.Uint64("seed", 0x20260401, "deterministic channel PRNG seed")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if fs.NArg() > 0 {
@@ -143,13 +201,16 @@ func run(args []string) error {
 	var err error
 	sourceLabel := "synthetic"
 	if *filePath != "" {
-		fileData, err = os.ReadFile(*filePath)
+		fileData, err = readBoundedFile(*filePath, maxDemoPayloadBytes)
 		if err != nil {
 			return fmt.Errorf("read -file %q: %w", *filePath, err)
 		}
+		if _, err := validateTransferPacketCount(len(fileData), *packetBytes); err != nil {
+			return fmt.Errorf("-file %q: %w", *filePath, err)
+		}
 		sourceLabel = *filePath
 	} else {
-		if err := validatePayloadLen(*synthBytes); err != nil {
+		if _, err := validateTransferPacketCount(*synthBytes, *packetBytes); err != nil {
 			return fmt.Errorf("-size: %w", err)
 		}
 		fileData = make([]byte, *synthBytes)
@@ -220,10 +281,9 @@ func (r *fileReceiver) has(seq uint64) bool {
 const sliceHeaderBytes = int(unsafe.Sizeof([]byte(nil)))
 
 // maxReceiverSlots bounds the receiver's [][]byte descriptor table so its
-// allocation stays within maxInt/4 bytes (mirroring serval.MaxBatchAllocBytes'
-// conservative headroom). Exceeding it returns an error instead of letting
-// make() panic (e.g. 32-bit S=1 with seq near 1<<29).
-const maxReceiverSlots = (maxInt / 4) / sliceHeaderBytes
+// allocation stays within maxReceiverDescriptorBytes (64 MiB, also <= maxInt/4).
+// Exceeding it returns an error instead of exhausting host RAM or panicking in make().
+const maxReceiverSlots = maxReceiverDescriptorBytes / sliceHeaderBytes
 
 // receiverSlotCapacity returns the descriptor-table capacity needed to address
 // idx: at least idx+1, doubled from curCap when possible, clamped to
@@ -339,10 +399,8 @@ func (r *fileReceiver) reassemble(totalPackets uint64) ([]byte, error) {
 }
 
 func runTransfer(cfg transferConfig) (res transferResult, retErr error) {
-	if cfg.packetBytes < 1 {
-		return res, fmt.Errorf("packetBytes must be >= 1")
-	}
-	if err := validatePayloadLen(len(cfg.fileData)); err != nil {
+	numPacketsInt, err := validateTransferPacketCount(len(cfg.fileData), cfg.packetBytes)
+	if err != nil {
 		return res, err
 	}
 
@@ -356,8 +414,6 @@ func runTransfer(cfg transferConfig) (res transferResult, retErr error) {
 	binary.LittleEndian.PutUint64(framedData[0:lengthPrefixBytes], uint64(len(cfg.fileData)))
 	copy(framedData[lengthPrefixBytes:], cfg.fileData)
 
-	// Overflow-safe ceiling division for framedLen >= 1: 1 + (framedLen - 1) / S.
-	numPacketsInt := 1 + (framedLen-1)/S
 	numPackets := uint64(numPacketsInt)
 
 	// Checked repair safety budget (avoids uint64 wrap on huge packet counts).
