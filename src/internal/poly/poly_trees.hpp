@@ -567,6 +567,38 @@ bool eval_full_product_deriv_multi_tree_gf32_par(
     ParallelForFn parallel_for,
     uint32_t eff_threads) noexcept;
 
+// On-Grid Adjoint Interpolation Weights (R2-1A §4) for m in [2, 4] disjoint GF(2^32)
+// SparsePayloadTrees covering U = S_0 U R (|U| = K <= T_domain = 2^t), for any partition
+// V_t = S_0 U L_0 U G into disjoint surviving systematic points S_0, missing points L_0
+// (|L_0| = |R| = e0), and shortened/ghost zeros G (|G| = T_domain - K).
+// Computes exact shortened Lagrange denominator derivatives H'(omega_u) = D_G(omega_u) * A'(omega_u)
+// directly on Block 0's natural grid V_t (sigma == 0 always; zero empty-coset search, zero
+// shifted GF32 FFTs, zero poly_rem_novel, zero off-grid D_G evaluation on repairs):
+//   - All-systematic (e0 == 0, R = empty): H(X) = D_G(X) A(X) = s_t(X) => H'(omega_u) = 1.
+//   - Repair u >= T_domain in tree i: H'(omega_u) = s_t(omega_u) * [Adjoint_i(eta * prod_{j!=i} A_j)(u)]^2
+//     where eta[z] = sqrt(D_G(omega_z) / A(omega_z)) for z in L0, 0 elsewhere.
+//   - Surviving source u < T_domain:  H'(omega_u) = FFT_0(deriv_novel(IFFT_0(H_eval)) ^ 1)[u].
+// Requires power-of-two T_domain >= (m == 2 ? 4 : 16) (<= FieldTraits<uint32_t>::kMaxFftSize),
+// 1 <= num_roots <= T_domain / (m == 2 ? 2 : 4), total K <= T_domain, omega32(u_coords[i][r]) ==
+// trees[i]->scalar_tree.roots[r], and |{u in U : u >= T_domain}| == e0.
+// `L0` and `dg_at_L0` may be nullptr when e0 == 0; when e0 > 0 and K < T_domain, `dg_at_L0`
+// must supply nonzero D_G(omega_{L0[a]}) for all a in [0, e0) (may be nullptr when K == T_domain).
+// Returns false (rewinding `ws`) on invalid/aliased arguments, duplicate L0, singular A(L0[a]) or
+// zero D_G(L0[a]), or tight scratch.
+bool eval_ongrid_adjoint_weights_gf32_par(
+    const SparsePayloadTree<uint32_t>* const* trees,
+    const uint32_t* const* u_coords,
+    uint32_t m,
+    uint32_t T_domain,
+    const uint32_t* const* fft_A,
+    const uint32_t* L0,
+    uint32_t e0,
+    const uint32_t* dg_at_L0,
+    uint32_t* const* out_H_deriv,
+    Workspace& ws,
+    ParallelForFn parallel_for,
+    uint32_t eff_threads) noexcept;
+
 // Reuse a caller-owned balanced SubproductTree (midpoint-split layout with leaf
 // degrees <= SparsePayloadTree::kMaxLeaf, e.g. `out_r_tree` from
 // `compute_swap_ratio_locators_gf*` in pure-sparse mode) without rebuilding it.

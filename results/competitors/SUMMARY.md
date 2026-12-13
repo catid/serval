@@ -7,12 +7,12 @@ All payload throughput numbers report effective payload GB/s (`payload_bytes / e
 
 | Key | Value |
 |---|---|
-| `timestamp_utc` | `2026-12-12T16:33:04Z` |
+| `timestamp_utc` | `2026-12-13T14:10:20Z` |
 | `hostname` | `work` |
 | `cpu_model` | `AMD Ryzen Threadripper 9980X 64-Cores` |
 | `cpu_cores` | `128` |
 | `kernel` | `Linux 6.8.0-151-generic x86_64` |
-| `gxx` | `g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0` |
+| `gxx` | `g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` |
 | `rustc` | `rustc 1.93.0 (254b59607 2026-01-19)` |
 | `commit_wirehair` | `c9f3d49` |
 | `commit_raptorq` | `3bec775` |
@@ -20,7 +20,7 @@ All payload throughput numbers report effective payload GB/s (`payload_bytes / e
 | `commit_siamese` | `e19e75d` |
 | `commit_CauchyCaterpillar` | `14b506a` |
 | `commit_swif-codec` | `5d86635` |
-| `commit_cheetah` | `d17904d` |
+| `commit_cheetah` | `38dd215` |
 | `commit_leopard` | `1f9ef77` |
 
 - **Certification gate (`memcmp` + schema + arithmetic):** PASS (`178` Mode 1 + `69` Mode 2 + `378` Fixed-Rate `ok` rows verified; `60000/60000` MC trials verified; 0 duplicates; 0 arithmetic mismatches)
@@ -32,75 +32,75 @@ All payload throughput numbers report effective payload GB/s (`payload_bytes / e
 
 | Codec | Variant | ISA | K | Loss % | Status | Setup p50 | Enc p50 / p99 | Enc GB/s | Dec p50 / p99 | Dec GB/s | Overhead | Notes |
 |---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---|
-| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 5.0 | ok | 3.2 us | 3.5 us / 3.5 us | **26.00** | 4.0 us / 4.3 us | **22.27** | +0 | E=1 erasures; repairs=1 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 5.0 | ok | 31.4 us | 15.9 us / 18.4 us | **5.655** | 49.9 us / 54.6 us | **1.808** | +0 | cached SourceBlockEncodingPlan; repairs=1;enc_samples=501;dec_samples=501;enc_max_us=20.171;dec_max_us=62.754 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 5.0 | ok | 22.2 us | 21.7 us / 24.2 us | **4.156** | 57.1 us / 59.9 us | **1.577** | +0 | reuseOpt steady-state; repairs=1;enc_samples=501;dec_samples=501;enc_max_us=44.236;dec_max_us=68.362 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 5.0 | ok | 36.2 us | 33.4 us / 35.1 us | **2.698** | 37.6 us / 38.9 us | **2.396** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1;enc_samples=501;dec_samples=501;enc_max_us=36.604;dec_max_us=40.170 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 50.0 | ok | 3.3 us | 12.5 us / 14.9 us | **7.198** | 34.8 us / 36.8 us | **2.589** | +0 | E=32 erasures; repairs=32 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 50.0 | ok | 31.4 us | 21.9 us / 23.8 us | **4.120** | 56.7 us / 59.1 us | **1.590** | +0 | cached SourceBlockEncodingPlan; repairs=32;enc_samples=501;dec_samples=501;enc_max_us=25.007;dec_max_us=86.810 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 50.0 | ok | 19.4 us | 21.1 us / 23.7 us | **4.271** | 52.6 us / 54.8 us | **1.712** | +0 | reuseOpt steady-state; repairs=32;enc_samples=501;dec_samples=501;enc_max_us=24.386;dec_max_us=60.471 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 50.0 | ok | 33.5 us | 37.8 us / 39.8 us | **2.385** | 44.5 us / 46.3 us | **2.025** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=32;enc_samples=501;dec_samples=501;enc_max_us=41.402;dec_max_us=47.291 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 99.0 | ok | 3.8 us | 22.9 us / 24.7 us | **3.938** | 109.0 us / 112.1 us | **0.827** | +0 | E=64 erasures; repairs=64 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 99.0 | ok | 31.4 us | 26.1 us / 27.2 us | **3.455** | 57.6 us / 59.5 us | **1.565** | +0 | cached SourceBlockEncodingPlan; repairs=64;enc_samples=501;dec_samples=501;enc_max_us=29.034;dec_max_us=64.636 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 99.0 | ok | 19.5 us | 24.3 us / 25.5 us | **3.712** | 54.4 us / 57.1 us | **1.656** | +0 | reuseOpt steady-state; repairs=64;enc_samples=501;dec_samples=501;enc_max_us=27.861;dec_max_us=80.310 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 99.0 | ok | 36.9 us | 43.3 us / 45.1 us | **2.081** | 43.8 us / 45.5 us | **2.058** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=64;enc_samples=501;dec_samples=501;enc_max_us=51.206;dec_max_us=66.619 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 5.0 | ok | 47.4 us | 142.5 us / 145.1 us | **10.12** | 256.0 us / 393.5 us | **5.633** | +0 | E=57 erasures; repairs=57 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 5.0 | ok | 659.0 us | 332.3 us / 342.0 us | **4.338** | 1089.3 us / 1095.2 us | **1.324** | +0 | cached SourceBlockEncodingPlan; repairs=57;enc_samples=501;dec_samples=230;enc_max_us=343.694;dec_max_us=1279.641 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 5.0 | ok | 333.4 us | 331.2 us / 379.7 us | **4.353** | 844.9 us / 869.7 us | **1.706** | +0 | reuseOpt steady-state; repairs=57;enc_samples=501;dec_samples=296;enc_max_us=382.762;dec_max_us=882.358 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 5.0 | ok | 553.9 us | 546.8 us / 571.6 us | **2.637** | 608.6 us / 620.0 us | **2.369** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=57;enc_samples=456;dec_samples=411;enc_max_us=579.465;dec_max_us=635.789 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 50.0 | ok | 52.9 us | 920.4 us / 1039.2 us | **1.567** | 8659.2 us / 8726.1 us | **0.167** | +0 | E=507 erasures; repairs=507 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 50.0 | ok | 0.0 us | 930.1 us / 973.9 us | **1.550** | 8703.5 us / 8737.3 us | **0.166** | +0 | aggregate across 1 pinned physical cores |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 50.0 | ok | 659.0 us | 438.5 us / 495.7 us | **3.288** | 1168.1 us / 1205.0 us | **1.234** | +0 | cached SourceBlockEncodingPlan; repairs=507;enc_samples=501;dec_samples=214;enc_max_us=507.368;dec_max_us=1516.214 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 50.0 | ok | 659.0 us | 435.8 us / 442.8 us | **3.308** | 1174.1 us / 1219.1 us | **1.228** | +0 | aggregate across 1 pinned physical cores;enc_samples=292;dec_samples=152;enc_max_us=463.452;dec_max_us=1348.413 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 50.0 | ok | 334.4 us | 390.8 us / 399.3 us | **3.689** | 891.4 us / 921.3 us | **1.617** | +0 | reuseOpt steady-state; repairs=507;enc_samples=501;dec_samples=281;enc_max_us=413.858;dec_max_us=932.082 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 50.0 | ok | 0.0 us | 391.3 us / 412.3 us | **3.685** | 884.2 us / 935.6 us | **1.631** | +0 | aggregate across 1 pinned physical cores;enc_samples=501;dec_samples=176;enc_max_us=437.864;dec_max_us=949.007 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 50.0 | ok | 544.8 us | 605.1 us / 628.1 us | **2.383** | 632.9 us / 661.1 us | **2.278** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=507;enc_samples=413;dec_samples=394;enc_max_us=636.480;dec_max_us=675.739 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 50.0 | ok | 0.0 us | 565.9 us / 609.0 us | **2.548** | 672.9 us / 701.8 us | **2.143** | +0 | aggregate across 1 pinned physical cores;enc_samples=386;dec_samples=341;enc_max_us=690.131;dec_max_us=727.216 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 99.0 | ok | 48.0 us | 1802.8 us / 1835.5 us | **0.800** | 29.47 ms / 29.55 ms | **0.049** | +0 | E=1018 erasures; repairs=1018 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 99.0 | ok | 659.0 us | 590.8 us / 597.2 us | **2.441** | 1207.6 us / 1242.5 us | **1.194** | +0 | cached SourceBlockEncodingPlan; repairs=1018;enc_samples=424;dec_samples=207;enc_max_us=616.721;dec_max_us=1350.356 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 99.0 | ok | 333.9 us | 449.9 us / 461.5 us | **3.205** | 922.3 us / 943.9 us | **1.563** | +0 | reuseOpt steady-state; repairs=1018;enc_samples=501;dec_samples=271;enc_max_us=477.474;dec_max_us=958.411 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 99.0 | ok | 554.2 us | 687.5 us / 712.3 us | **2.097** | 662.0 us / 736.8 us | **2.178** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1018;enc_samples=362;dec_samples=377;enc_max_us=722.689;dec_max_us=979.433 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 5.0 | ok | 194.9 us | 1725.6 us / 1743.2 us | **3.342** | 3230.1 us / 3248.3 us | **1.786** | +0 | E=198 erasures; repairs=198 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 5.0 | ok | 2876.7 us | 1487.7 us / 1550.0 us | **3.877** | 4948.4 us / 5545.2 us | **1.165** | +0 | cached SourceBlockEncodingPlan; repairs=198;enc_samples=170;dec_samples=51;enc_max_us=1570.555;dec_max_us=5783.216 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 5.0 | ok | 1780.5 us | 1772.7 us / 1796.4 us | **3.253** | 4060.4 us / 5139.9 us | **1.420** | +0 | reuseOpt steady-state; repairs=198;enc_samples=141;dec_samples=61;enc_max_us=1796.913;dec_max_us=5207.578 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 5.0 | ok | 2244.8 us | 2275.2 us / 2737.2 us | **2.535** | 2494.9 us / 3460.0 us | **2.312** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=198;enc_samples=109;dec_samples=98;enc_max_us=2993.230;dec_max_us=3486.357 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 50.0 | ok | 197.7 us | 15.89 ms / 15.95 ms | **0.363** | 176.07 ms / 177.28 ms | **0.033** | +0 | E=2044 erasures; repairs=2044 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 50.0 | ok | 0.0 us | 16.09 ms / 16.45 ms | **0.358** | 176.60 ms / 178.29 ms | **0.033** | +0 | aggregate across 1 pinned physical cores |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 50.0 | ok | 2876.7 us | 1994.5 us / 2010.4 us | **2.892** | 5349.8 us / 5446.2 us | **1.078** | +0 | cached SourceBlockEncodingPlan; repairs=2044;enc_samples=126;dec_samples=47;enc_max_us=2012.836;dec_max_us=5448.966 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 50.0 | ok | 2876.7 us | 1984.6 us / 2368.1 us | **2.906** | 5311.9 us / 5379.4 us | **1.086** | +0 | aggregate across 1 pinned physical cores;enc_samples=57;dec_samples=33;enc_max_us=2387.114;dec_max_us=5386.203 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 50.0 | ok | 1807.4 us | 2061.7 us / 2082.5 us | **2.797** | 4329.0 us / 4367.5 us | **1.332** | +0 | reuseOpt steady-state; repairs=2044;enc_samples=122;dec_samples=58;enc_max_us=2091.083;dec_max_us=4374.564 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 50.0 | ok | 0.0 us | 2051.3 us / 2367.9 us | **2.812** | 4263.3 us / 4340.4 us | **1.353** | +0 | aggregate across 1 pinned physical cores;enc_samples=98;dec_samples=38;enc_max_us=2477.980;dec_max_us=4344.788 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 50.0 | ok | 2245.5 us | 2604.2 us / 2889.6 us | **2.215** | 2815.4 us / 3526.1 us | **2.048** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=2044;enc_samples=96;dec_samples=88;enc_max_us=3311.706;dec_max_us=3647.318 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 50.0 | ok | 0.0 us | 2519.7 us / 2563.5 us | **2.289** | 2679.4 us / 3474.2 us | **2.152** | +0 | aggregate across 1 pinned physical cores;enc_samples=79;dec_samples=87;enc_max_us=2662.186;dec_max_us=3484.113 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 99.0 | ok | 194.2 us | 31.25 ms / 31.26 ms | **0.185** | 762.72 ms / 772.78 ms | **0.008** | +0 | E=4056 erasures; repairs=4056 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 99.0 | ok | 2876.7 us | 2816.3 us / 5285.0 us | **2.048** | 5639.2 us / 5820.0 us | **1.023** | +0 | cached SourceBlockEncodingPlan; repairs=4056;enc_samples=85;dec_samples=45;enc_max_us=5547.504;dec_max_us=5859.470 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 99.0 | ok | 1814.7 us | 2392.2 us / 2813.1 us | **2.411** | 4480.3 us / 4859.2 us | **1.287** | +0 | reuseOpt steady-state; repairs=4056;enc_samples=105;dec_samples=56;enc_max_us=2839.762;dec_max_us=4878.888 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 99.0 | ok | 2073.1 us | 2637.2 us / 3237.1 us | **2.187** | 3158.1 us / 3369.2 us | **1.826** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=4056;enc_samples=94;dec_samples=79;enc_max_us=3322.273;dec_max_us=3435.552 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 16384 | 5.0 | ok | 933.5 us | 33.83 ms / 34.06 ms | **0.682** | 60.95 ms / 61.13 ms | **0.379** | +0 | E=816 erasures; repairs=816 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 5.0 | ok | 14.52 ms | 10.14 ms / 10.30 ms | **2.274** | 34.66 ms / 41.30 ms | **0.665** | +0 | cached SourceBlockEncodingPlan; repairs=816;enc_samples=25;dec_samples=11;enc_max_us=10307.191;dec_max_us=41422.934 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 5.0 | ok | 15.26 ms | 15.37 ms / 16.33 ms | **1.501** | 26.93 ms / 28.03 ms | **0.857** | +0 | reuseOpt steady-state; repairs=816;enc_samples=17;dec_samples=11;enc_max_us=16501.045;dec_max_us=28142.994 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 5.0 | ok | 13.39 ms | 14.01 ms / 14.19 ms | **1.647** | 18.32 ms / 18.65 ms | **1.259** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=816;enc_samples=18;dec_samples=14;enc_max_us=14197.024;dec_max_us=18658.168 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 16384 | 50.0 | ok | 830.1 us | 298.90 ms / 303.36 ms | **0.077** | 9803.48 ms / 9902.82 ms | **0.002** | +0 | E=8078 erasures; repairs=8078 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 50.0 | ok | 14.52 ms | 14.02 ms / 14.33 ms | **1.646** | 38.18 ms / 42.45 ms | **0.604** | +0 | cached SourceBlockEncodingPlan; repairs=8078;enc_samples=18;dec_samples=11;enc_max_us=14342.987;dec_max_us=42754.292 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 50.0 | ok | 15.24 ms | 17.30 ms / 19.92 ms | **1.334** | 30.88 ms / 31.49 ms | **0.747** | +0 | reuseOpt steady-state; repairs=8078;enc_samples=15;dec_samples=11;enc_max_us=20097.117;dec_max_us=31489.602 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 50.0 | ok | 13.30 ms | 15.52 ms / 15.69 ms | **1.486** | 19.75 ms / 19.94 ms | **1.168** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=8078;enc_samples=17;dec_samples=13;enc_max_us=15713.119;dec_max_us=19942.195 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 5.0 | ok | 3.2 us | 3.5 us / 3.5 us | **25.85** | 4.1 us / 4.3 us | **21.84** | +0 | E=1 erasures; repairs=1 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 5.0 | ok | 31.2 us | 15.8 us / 18.0 us | **5.709** | 49.9 us / 54.5 us | **1.807** | +0 | cached SourceBlockEncodingPlan; repairs=1;enc_samples=501;dec_samples=501;enc_max_us=19.379;dec_max_us=63.244 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 5.0 | ok | 22.3 us | 21.7 us / 24.4 us | **4.162** | 50.5 us / 58.1 us | **1.784** | +0 | reuseOpt steady-state; repairs=1;enc_samples=501;dec_samples=501;enc_max_us=26.249;dec_max_us=61.592 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 5.0 | ok | 36.5 us | 33.4 us / 34.7 us | **2.699** | 37.9 us / 39.9 us | **2.375** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1;enc_samples=501;dec_samples=501;enc_max_us=36.584;dec_max_us=43.094 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 50.0 | ok | 3.5 us | 12.8 us / 14.3 us | **7.013** | 35.0 us / 37.3 us | **2.575** | +0 | E=32 erasures; repairs=32 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 50.0 | ok | 31.2 us | 21.8 us / 23.6 us | **4.129** | 55.9 us / 60.0 us | **1.611** | +0 | cached SourceBlockEncodingPlan; repairs=32;enc_samples=501;dec_samples=501;enc_max_us=25.428;dec_max_us=61.251 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 50.0 | ok | 19.4 us | 21.2 us / 22.1 us | **4.260** | 52.8 us / 54.9 us | **1.708** | +0 | reuseOpt steady-state; repairs=32;enc_samples=501;dec_samples=501;enc_max_us=22.583;dec_max_us=59.408 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 50.0 | ok | 33.9 us | 37.2 us / 39.3 us | **2.419** | 44.4 us / 46.5 us | **2.029** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=32;enc_samples=501;dec_samples=501;enc_max_us=40.330;dec_max_us=47.170 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 99.0 | ok | 3.7 us | 22.3 us / 23.9 us | **4.035** | 108.4 us / 112.1 us | **0.831** | +0 | E=64 erasures; repairs=64 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 99.0 | ok | 31.2 us | 25.4 us / 27.4 us | **3.548** | 57.5 us / 60.7 us | **1.568** | +0 | cached SourceBlockEncodingPlan; repairs=64;enc_samples=501;dec_samples=501;enc_max_us=29.304;dec_max_us=68.362 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 99.0 | ok | 19.4 us | 24.2 us / 25.5 us | **3.723** | 53.9 us / 55.8 us | **1.672** | +0 | reuseOpt steady-state; repairs=64;enc_samples=501;dec_samples=501;enc_max_us=34.231;dec_max_us=57.506 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 99.0 | ok | 34.1 us | 43.6 us / 45.0 us | **2.066** | 44.5 us / 46.0 us | **2.026** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=64;enc_samples=501;dec_samples=501;enc_max_us=45.909;dec_max_us=47.611 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 5.0 | ok | 47.6 us | 142.5 us / 145.7 us | **10.12** | 253.6 us / 257.0 us | **5.686** | +0 | E=57 erasures; repairs=57 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 5.0 | ok | 659.3 us | 335.9 us / 378.4 us | **4.292** | 1088.0 us / 1102.4 us | **1.325** | +0 | cached SourceBlockEncodingPlan; repairs=57;enc_samples=501;dec_samples=230;enc_max_us=383.122;dec_max_us=1285.720 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 5.0 | ok | 332.7 us | 331.6 us / 337.1 us | **4.348** | 841.1 us / 866.1 us | **1.714** | +0 | reuseOpt steady-state; repairs=57;enc_samples=501;dec_samples=297;enc_max_us=350.292;dec_max_us=880.384 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 5.0 | ok | 545.6 us | 543.0 us / 563.0 us | **2.655** | 596.2 us / 611.5 us | **2.418** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=57;enc_samples=460;dec_samples=419;enc_max_us=571.212;dec_max_us=624.852 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 50.0 | ok | 48.2 us | 926.2 us / 937.1 us | **1.557** | 8659.2 us / 8694.0 us | **0.167** | +0 | E=507 erasures; repairs=507 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 50.0 | ok | 0.0 us | 938.2 us / 1057.1 us | **1.537** | 8655.2 us / 8676.7 us | **0.167** | +0 | aggregate across 1 pinned physical cores |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 50.0 | ok | 659.3 us | 448.0 us / 461.8 us | **3.218** | 1165.9 us / 1236.3 us | **1.237** | +0 | cached SourceBlockEncodingPlan; repairs=507;enc_samples=501;dec_samples=215;enc_max_us=613.656;dec_max_us=1516.004 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 50.0 | ok | 659.3 us | 428.4 us / 431.4 us | **3.366** | 1174.2 us / 1183.5 us | **1.228** | +0 | aggregate across 1 pinned physical cores;enc_samples=303;dec_samples=154;enc_max_us=441.939;dec_max_us=1184.158 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 50.0 | ok | 335.2 us | 387.3 us / 393.4 us | **3.723** | 891.5 us / 922.6 us | **1.617** | +0 | reuseOpt steady-state; repairs=507;enc_samples=501;dec_samples=281;enc_max_us=413.077;dec_max_us=933.904 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 50.0 | ok | 0.0 us | 390.6 us / 421.2 us | **3.691** | 887.0 us / 935.6 us | **1.625** | +0 | aggregate across 1 pinned physical cores;enc_samples=486;dec_samples=173;enc_max_us=555.750;dec_max_us=950.999 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 50.0 | ok | 549.9 us | 607.4 us / 632.7 us | **2.374** | 634.9 us / 661.5 us | **2.271** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=507;enc_samples=412;dec_samples=393;enc_max_us=640.657;dec_max_us=672.954 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 50.0 | ok | 0.0 us | 563.8 us / 606.9 us | **2.557** | 653.9 us / 688.4 us | **2.205** | +0 | aggregate across 1 pinned physical cores;enc_samples=381;dec_samples=341;enc_max_us=629.900;dec_max_us=709.879 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 99.0 | ok | 48.0 us | 1801.2 us / 1849.0 us | **0.800** | 29.42 ms / 29.65 ms | **0.049** | +0 | E=1018 erasures; repairs=1018 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 99.0 | ok | 659.3 us | 592.8 us / 604.2 us | **2.432** | 1212.3 us / 1240.3 us | **1.189** | +0 | cached SourceBlockEncodingPlan; repairs=1018;enc_samples=422;dec_samples=208;enc_max_us=609.219;dec_max_us=1242.475 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 99.0 | ok | 332.6 us | 441.0 us / 453.9 us | **3.270** | 923.0 us / 1059.2 us | **1.562** | +0 | reuseOpt steady-state; repairs=1018;enc_samples=501;dec_samples=269;enc_max_us=471.083;dec_max_us=1069.606 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 99.0 | ok | 614.0 us | 685.3 us / 701.2 us | **2.104** | 654.5 us / 701.8 us | **2.203** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1018;enc_samples=365;dec_samples=380;enc_max_us=708.657;dec_max_us=754.306 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 5.0 | ok | 193.1 us | 1726.8 us / 1734.4 us | **3.340** | 3232.9 us / 3269.8 us | **1.784** | +0 | E=198 erasures; repairs=198 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 5.0 | ok | 2862.8 us | 1489.5 us / 1526.5 us | **3.872** | 5038.8 us / 5187.8 us | **1.145** | +0 | cached SourceBlockEncodingPlan; repairs=198;enc_samples=169;dec_samples=50;enc_max_us=1538.367;dec_max_us=5188.108 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 5.0 | ok | 1794.0 us | 1818.3 us / 1999.1 us | **3.172** | 4070.0 us / 9692.3 us | **1.417** | +0 | reuseOpt steady-state; repairs=198;enc_samples=137;dec_samples=58;enc_max_us=2078.072;dec_max_us=10305.201 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 5.0 | ok | 2216.6 us | 2252.9 us / 2259.9 us | **2.560** | 2437.2 us / 2459.9 us | **2.366** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=198;enc_samples=111;dec_samples=103;enc_max_us=2263.528;dec_max_us=2460.462 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 50.0 | ok | 198.9 us | 15.97 ms / 15.99 ms | **0.361** | 176.09 ms / 178.14 ms | **0.033** | +0 | E=2044 erasures; repairs=2044 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 50.0 | ok | 0.0 us | 16.22 ms / 18.15 ms | **0.355** | 177.22 ms / 177.94 ms | **0.033** | +0 | aggregate across 1 pinned physical cores |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 50.0 | ok | 2862.8 us | 2078.5 us / 2090.9 us | **2.775** | 5372.5 us / 5499.1 us | **1.073** | +0 | cached SourceBlockEncodingPlan; repairs=2044;enc_samples=121;dec_samples=47;enc_max_us=2100.467;dec_max_us=5539.392 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 50.0 | ok | 2862.8 us | 2027.0 us / 2399.4 us | **2.845** | 5423.5 us / 5744.1 us | **1.063** | +0 | aggregate across 1 pinned physical cores;enc_samples=59;dec_samples=33;enc_max_us=2471.900;dec_max_us=5850.245 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 50.0 | ok | 1795.1 us | 2072.0 us / 2108.2 us | **2.783** | 4359.3 us / 4376.3 us | **1.323** | +0 | reuseOpt steady-state; repairs=2044;enc_samples=121;dec_samples=58;enc_max_us=2123.219;dec_max_us=4381.109 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 50.0 | ok | 0.0 us | 2059.6 us / 2418.2 us | **2.800** | 4259.8 us / 5157.3 us | **1.354** | +0 | aggregate across 1 pinned physical cores;enc_samples=99;dec_samples=38;enc_max_us=2458.249;dec_max_us=5227.101 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 50.0 | ok | 2210.2 us | 2363.5 us / 2375.3 us | **2.440** | 2622.3 us / 2647.0 us | **2.199** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=2044;enc_samples=106;dec_samples=96;enc_max_us=2390.398;dec_max_us=2663.135 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 50.0 | ok | 0.0 us | 2515.6 us / 2891.1 us | **2.292** | 2592.9 us / 2697.8 us | **2.224** | +0 | aggregate across 1 pinned physical cores;enc_samples=81;dec_samples=88;enc_max_us=2893.128;dec_max_us=2718.648 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 99.0 | ok | 192.8 us | 31.70 ms / 31.83 ms | **0.182** | 769.82 ms / 774.02 ms | **0.007** | +0 | E=4056 erasures; repairs=4056 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 99.0 | ok | 2862.8 us | 2821.8 us / 2885.1 us | **2.044** | 5677.0 us / 6308.5 us | **1.016** | +0 | cached SourceBlockEncodingPlan; repairs=4056;enc_samples=89;dec_samples=44;enc_max_us=2888.954;dec_max_us=6624.673 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 99.0 | ok | 1780.4 us | 2315.4 us / 2332.8 us | **2.491** | 4355.3 us / 4555.1 us | **1.324** | +0 | reuseOpt steady-state; repairs=4056;enc_samples=108;dec_samples=58;enc_max_us=2342.847;dec_max_us=4749.419 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 99.0 | ok | 2215.1 us | 2677.3 us / 2742.2 us | **2.154** | 3023.7 us / 3285.2 us | **1.907** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=4056;enc_samples=94;dec_samples=83;enc_max_us=2822.452;dec_max_us=3388.017 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 16384 | 5.0 | ok | 936.0 us | 33.68 ms / 34.06 ms | **0.685** | 60.49 ms / 61.98 ms | **0.381** | +0 | E=816 erasures; repairs=816 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 5.0 | ok | 14.59 ms | 10.47 ms / 10.89 ms | **2.202** | 34.86 ms / 42.05 ms | **0.662** | +0 | cached SourceBlockEncodingPlan; repairs=816;enc_samples=24;dec_samples=11;enc_max_us=10940.247;dec_max_us=42363.974 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 5.0 | ok | 15.24 ms | 15.34 ms / 15.45 ms | **1.504** | 27.10 ms / 27.91 ms | **0.851** | +0 | reuseOpt steady-state; repairs=816;enc_samples=17;dec_samples=11;enc_max_us=15457.752;dec_max_us=27922.726 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 5.0 | ok | 13.48 ms | 13.94 ms / 14.11 ms | **1.655** | 18.25 ms / 18.52 ms | **1.264** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=816;enc_samples=18;dec_samples=14;enc_max_us=14110.821;dec_max_us=18529.056 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 16384 | 50.0 | ok | 845.6 us | 291.30 ms / 310.92 ms | **0.079** | 9865.27 ms / 10011.75 ms | **0.002** | +0 | E=8078 erasures; repairs=8078 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 50.0 | ok | 14.59 ms | 13.93 ms / 14.38 ms | **1.656** | 38.25 ms / 50.05 ms | **0.603** | +0 | cached SourceBlockEncodingPlan; repairs=8078;enc_samples=18;dec_samples=11;enc_max_us=14434.075;dec_max_us=50852.010 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 50.0 | ok | 15.48 ms | 17.86 ms / 17.95 ms | **1.291** | 31.28 ms / 31.74 ms | **0.738** | +0 | reuseOpt steady-state; repairs=8078;enc_samples=14;dec_samples=11;enc_max_us=17954.288;dec_max_us=31761.366 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 50.0 | ok | 13.40 ms | 15.76 ms / 16.00 ms | **1.464** | 19.62 ms / 19.87 ms | **1.176** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=8078;enc_samples=16;dec_samples=13;enc_max_us=16023.926;dec_max_us=19873.252 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 16384 | 99.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=16229 est_work=1842GB (>60s/iter) |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 99.0 | ok | 14.52 ms | 18.56 ms / 18.92 ms | **1.243** | 39.68 ms / 40.16 ms | **0.581** | +0 | cached SourceBlockEncodingPlan; repairs=16229;enc_samples=14;dec_samples=11;enc_max_us=18926.312;dec_max_us=40183.333 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 99.0 | ok | 15.39 ms | 19.98 ms / 21.50 ms | **1.155** | 28.52 ms / 29.33 ms | **0.809** | +0 | reuseOpt steady-state; repairs=16229;enc_samples=13;dec_samples=11;enc_max_us=21692.329;dec_max_us=29388.715 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 99.0 | ok | 13.33 ms | 17.71 ms / 18.05 ms | **1.303** | 19.10 ms / 20.70 ms | **1.208** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=16229;enc_samples=15;dec_samples=13;enc_max_us=18080.505;dec_max_us=20869.240 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 50000 | 5.0 | ok | 7050.8 us | 991.28 ms / 992.77 ms | **0.071** | 1328.44 ms / 1329.84 ms | **0.053** | +0 | E=2453 erasures; repairs=2453 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 5.0 | ok | 61.20 ms | 103.53 ms / 103.88 ms | **0.680** | 178.51 ms / 186.36 ms | **0.394** | +0 | cached SourceBlockEncodingPlan; repairs=2453;enc_samples=11;dec_samples=11;enc_max_us=103890.393;dec_max_us=186995.018 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 5.0 | ok | 94.61 ms | 83.34 ms / 83.64 ms | **0.845** | 119.36 ms / 120.31 ms | **0.590** | +0 | reuseOpt steady-state; repairs=2453;enc_samples=11;dec_samples=11;enc_max_us=83639.723;dec_max_us=120333.206 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 5.0 | ok | 77.39 ms | 78.52 ms / 79.23 ms | **0.897** | 101.65 ms / 112.31 ms | **0.693** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=2453;enc_samples=11;dec_samples=11;enc_max_us=79249.074;dec_max_us=113416.977 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 99.0 | ok | 14.59 ms | 18.46 ms / 18.98 ms | **1.250** | 40.06 ms / 40.90 ms | **0.576** | +0 | cached SourceBlockEncodingPlan; repairs=16229;enc_samples=14;dec_samples=11;enc_max_us=18992.663;dec_max_us=40928.160 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 99.0 | ok | 15.47 ms | 20.12 ms / 20.48 ms | **1.147** | 28.62 ms / 32.78 ms | **0.806** | +0 | reuseOpt steady-state; repairs=16229;enc_samples=13;dec_samples=11;enc_max_us=20491.455;dec_max_us=33128.246 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 99.0 | ok | 13.22 ms | 17.49 ms / 17.54 ms | **1.319** | 18.96 ms / 19.14 ms | **1.216** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=16229;enc_samples=15;dec_samples=14;enc_max_us=17547.150;dec_max_us=19143.452 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 50000 | 5.0 | ok | 7159.2 us | 996.10 ms / 1002.56 ms | **0.071** | 1326.67 ms / 1329.03 ms | **0.053** | +0 | E=2453 erasures; repairs=2453 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 5.0 | ok | 60.49 ms | 104.21 ms / 110.35 ms | **0.675** | 185.21 ms / 195.98 ms | **0.380** | +0 | cached SourceBlockEncodingPlan; repairs=2453;enc_samples=11;dec_samples=11;enc_max_us=110824.609;dec_max_us=196372.250 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 5.0 | ok | 95.51 ms | 83.61 ms / 83.88 ms | **0.842** | 120.06 ms / 120.53 ms | **0.586** | +0 | reuseOpt steady-state; repairs=2453;enc_samples=11;dec_samples=11;enc_max_us=83905.144;dec_max_us=120532.653 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 5.0 | ok | 76.89 ms | 78.30 ms / 78.74 ms | **0.899** | 101.36 ms / 101.54 ms | **0.695** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=2453;enc_samples=11;dec_samples=11;enc_max_us=78767.125;dec_max_us=101544.582 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 50000 | 50.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=24858 est_work=6209GB (>60s/iter) |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 50.0 | ok | 61.20 ms | 120.29 ms / 121.28 ms | **0.585** | 188.63 ms / 193.62 ms | **0.373** | +0 | cached SourceBlockEncodingPlan; repairs=24858;enc_samples=11;dec_samples=11;enc_max_us=121357.305;dec_max_us=193879.117 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 50.0 | ok | 94.07 ms | 96.28 ms / 97.02 ms | **0.731** | 133.16 ms / 134.30 ms | **0.529** | +0 | reuseOpt steady-state; repairs=24858;enc_samples=11;dec_samples=11;enc_max_us=97073.827;dec_max_us=134361.638 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 50.0 | ok | 77.16 ms | 90.12 ms / 92.30 ms | **0.781** | 111.39 ms / 112.42 ms | **0.632** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=24858;enc_samples=11;dec_samples=11;enc_max_us=92516.830;dec_max_us=112511.624 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 50.0 | ok | 60.49 ms | 122.52 ms / 125.02 ms | **0.575** | 188.09 ms / 189.61 ms | **0.374** | +0 | cached SourceBlockEncodingPlan; repairs=24858;enc_samples=11;dec_samples=11;enc_max_us=125222.979;dec_max_us=189650.771 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 50.0 | ok | 95.93 ms | 96.39 ms / 97.16 ms | **0.730** | 133.16 ms / 134.19 ms | **0.529** | +0 | reuseOpt steady-state; repairs=24858;enc_samples=11;dec_samples=11;enc_max_us=97185.275;dec_max_us=134253.513 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 50.0 | ok | 77.52 ms | 89.81 ms / 91.59 ms | **0.784** | 109.24 ms / 121.15 ms | **0.644** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=24858;enc_samples=11;dec_samples=11;enc_max_us=91747.329;dec_max_us=122428.072 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 50000 | 99.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=49498 est_work=44309GB (>60s/iter) |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 99.0 | ok | 61.20 ms | 142.28 ms / 155.17 ms | **0.495** | 202.42 ms / 204.59 ms | **0.348** | +0 | cached SourceBlockEncodingPlan; repairs=49498;enc_samples=11;dec_samples=5;enc_max_us=156533.811;dec_max_us=204675.549;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 99.0 | ok | 96.12 ms | 112.17 ms / 114.57 ms | **0.628** | 141.73 ms / 143.68 ms | **0.497** | +0 | reuseOpt steady-state; repairs=49498;enc_samples=11;dec_samples=11;enc_max_us=114799.541;dec_max_us=143837.330 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 99.0 | ok | 77.10 ms | 101.64 ms / 102.09 ms | **0.693** | 121.36 ms / 121.98 ms | **0.580** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=49498;enc_samples=11;dec_samples=11;enc_max_us=102112.901;dec_max_us=122008.306 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 65536 | 5.0 | ok | 9439.7 us | 1863.41 ms / 1864.48 ms | **0.050** | 2551.55 ms / 2561.73 ms | **0.036** | +0 | E=3218 erasures; repairs=3218 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 99.0 | ok | 60.49 ms | 154.99 ms / 158.15 ms | **0.454** | 208.53 ms / 217.31 ms | **0.338** | +0 | cached SourceBlockEncodingPlan; repairs=49498;enc_samples=11;dec_samples=5;enc_max_us=158381.155;dec_max_us=217371.525;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 99.0 | ok | 94.05 ms | 109.82 ms / 114.56 ms | **0.641** | 138.82 ms / 142.62 ms | **0.507** | +0 | reuseOpt steady-state; repairs=49498;enc_samples=11;dec_samples=11;enc_max_us=114591.695;dec_max_us=142953.698 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 99.0 | ok | 77.13 ms | 101.10 ms / 104.00 ms | **0.696** | 119.81 ms / 121.46 ms | **0.588** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=49498;enc_samples=11;dec_samples=11;enc_max_us=104217.011;dec_max_us=121608.158 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 65536 | 5.0 | ok | 9328.0 us | 1879.83 ms / 1887.33 ms | **0.049** | 2564.48 ms / 2590.00 ms | **0.036** | +0 | E=3218 erasures; repairs=3218 |
 | `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 65536 | 5.0 | `unsupported_K` | - | - | - | - | - | - | RFC 6330 / cberner/raptorq max K = 56403 |
 | `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 65536 | 5.0 | `unsupported_K` | - | - | - | - | - | - | Wirehair V1 supports 2 <= K <= 64000 (CAT_WIREHAIR_MAX_N) |
 | `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 65536 | 5.0 | `unsupported_K` | - | - | - | - | - | - | Wirehair V2 supports 2 <= K <= 64000 (CAT_WIREHAIR_MAX_N) |
@@ -129,74 +129,74 @@ All payload throughput numbers report effective payload GB/s (`payload_bytes / e
 
 | Codec | Variant | ISA | K | Loss % | Status | Setup p50 | Enc p50 / p99 | Enc GB/s | Dec p50 / p99 | Dec GB/s | Overhead | Notes |
 |---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---|
-| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 5.0 | ok | 181.5 us | 183.0 us / 203.7 us | **22.92** | 175.0 us / 177.8 us | **23.96** | +0 | E=1 erasures; repairs=1 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 5.0 | ok | 31.4 us | 1368.8 us / 1445.2 us | **3.064** | 1568.1 us / 1624.1 us | **2.675** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=1;enc_samples=183;dec_samples=160;enc_max_us=1656.584;dec_max_us=1722.122 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 5.0 | ok | 961.7 us | 938.1 us / 948.8 us | **4.471** | 2283.0 us / 2293.3 us | **1.837** | +0 | reuseOpt steady-state; repairs=1;enc_samples=267;dec_samples=110;enc_max_us=976.028;dec_max_us=2297.321 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 5.0 | ok | 1434.8 us | 1447.4 us / 1458.5 us | **2.898** | 1687.1 us / 1709.7 us | **2.486** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1;enc_samples=173;dec_samples=149;enc_max_us=1476.786;dec_max_us=1709.823 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 50.0 | ok | 181.5 us | 864.4 us / 868.4 us | **4.852** | 1558.2 us / 1578.0 us | **2.692** | +0 | E=32 erasures; repairs=32 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 50.0 | ok | 31.4 us | 1635.8 us / 1641.4 us | **2.564** | 1838.3 us / 1849.4 us | **2.281** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=32;enc_samples=153;dec_samples=136;enc_max_us=1643.995;dec_max_us=1850.423 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 50.0 | ok | 955.8 us | 1059.9 us / 1071.0 us | **3.957** | 2411.5 us / 2437.5 us | **1.739** | +0 | reuseOpt steady-state; repairs=32;enc_samples=236;dec_samples=104;enc_max_us=1376.736;dec_max_us=2439.523 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 50.0 | ok | 1429.1 us | 1643.9 us / 1660.7 us | **2.551** | 1837.4 us / 1848.8 us | **2.283** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=32;enc_samples=152;dec_samples=137;enc_max_us=1665.949;dec_max_us=1851.535 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 99.0 | ok | 164.4 us | 1515.4 us / 1526.5 us | **2.768** | 4448.9 us / 4619.7 us | **0.943** | +0 | E=64 erasures; repairs=64 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 99.0 | ok | 31.4 us | 1778.9 us / 1880.6 us | **2.358** | 1928.3 us / 1939.0 us | **2.175** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=64;enc_samples=140;dec_samples=130;enc_max_us=2489.027;dec_max_us=1944.204 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 99.0 | ok | 959.6 us | 1252.9 us / 1264.2 us | **3.348** | 2569.2 us / 2577.7 us | **1.633** | +0 | reuseOpt steady-state; repairs=64;enc_samples=200;dec_samples=98;enc_max_us=1279.451;dec_max_us=2578.631 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 99.0 | ok | 1433.8 us | 1767.0 us / 1776.3 us | **2.374** | 1963.0 us / 1978.1 us | **2.137** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=64;enc_samples=142;dec_samples=128;enc_max_us=2116.601;dec_max_us=1978.885 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 5.0 | ok | 3872.8 us | 14.56 ms / 14.76 ms | **4.609** | 21.98 ms / 22.70 ms | **3.053** | +0 | E=57 erasures; repairs=57 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 5.0 | ok | 659.0 us | 68.46 ms / 69.00 ms | **0.980** | 71.52 ms / 72.44 ms | **0.938** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=57;enc_samples=11;dec_samples=11;enc_max_us=69005.952;dec_max_us=72501.442 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 5.0 | ok | 34.42 ms | 25.64 ms / 25.87 ms | **2.618** | 52.09 ms / 55.65 ms | **1.288** | +0 | reuseOpt steady-state; repairs=57;enc_samples=11;dec_samples=11;enc_max_us=25878.130;dec_max_us=55777.637 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 5.0 | ok | 33.57 ms | 34.45 ms / 34.75 ms | **1.948** | 54.03 ms / 63.94 ms | **1.242** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=57;enc_samples=11;dec_samples=11;enc_max_us=34767.427;dec_max_us=64937.828 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 50.0 | ok | 3863.3 us | 99.07 ms / 99.85 ms | **0.677** | 336.21 ms / 338.21 ms | **0.200** | +0 | E=507 erasures; repairs=507 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 50.0 | ok | 0.0 us | 93.28 ms / 94.47 ms | **0.719** | 344.79 ms / 360.07 ms | **0.195** | +0 | aggregate across 1 pinned physical cores |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 50.0 | ok | 659.0 us | 74.99 ms / 76.56 ms | **0.895** | 77.48 ms / 78.94 ms | **0.866** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=507;enc_samples=11;dec_samples=11;enc_max_us=76658.629;dec_max_us=79021.588 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 50.0 | ok | 659.0 us | 73.24 ms / 73.41 ms | **0.916** | 77.01 ms / 79.08 ms | **0.871** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); aggregate across 1 cores;enc_samples=11;dec_samples=11;enc_max_us=73419.499;dec_max_us=79231.477 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 50.0 | ok | 34.41 ms | 31.41 ms / 31.99 ms | **2.136** | 56.44 ms / 56.68 ms | **1.189** | +0 | reuseOpt steady-state; repairs=507;enc_samples=11;dec_samples=11;enc_max_us=32039.142;dec_max_us=56687.035 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 50.0 | ok | 0.0 us | 31.40 ms / 31.58 ms | **2.137** | 56.32 ms / 58.02 ms | **1.192** | +0 | aggregate across 1 pinned physical cores;enc_samples=11;dec_samples=11;enc_max_us=31587.490;dec_max_us=58190.386 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 50.0 | ok | 33.62 ms | 40.15 ms / 40.44 ms | **1.671** | 59.03 ms / 59.59 ms | **1.137** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=507;enc_samples=11;dec_samples=11;enc_max_us=40452.367;dec_max_us=59595.308 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 50.0 | ok | 0.0 us | 41.17 ms / 42.59 ms | **1.630** | 56.66 ms / 57.20 ms | **1.184** | +0 | aggregate across 1 pinned physical cores;enc_samples=11;dec_samples=11;enc_max_us=42732.112;dec_max_us=57210.593 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 99.0 | ok | 3865.3 us | 194.57 ms / 197.09 ms | **0.345** | 2129.79 ms / 2136.02 ms | **0.032** | +0 | E=1018 erasures; repairs=1018 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 99.0 | ok | 659.0 us | 81.60 ms / 84.88 ms | **0.822** | 83.13 ms / 83.44 ms | **0.807** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=1018;enc_samples=11;dec_samples=11;enc_max_us=85134.916;dec_max_us=83457.351 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 99.0 | ok | 34.93 ms | 36.84 ms / 37.31 ms | **1.822** | 59.68 ms / 59.81 ms | **1.125** | +0 | reuseOpt steady-state; repairs=1018;enc_samples=11;dec_samples=11;enc_max_us=37316.584;dec_max_us=59820.564 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 99.0 | ok | 33.49 ms | 45.22 ms / 45.69 ms | **1.484** | 62.61 ms / 66.31 ms | **1.072** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1018;enc_samples=11;dec_samples=11;enc_max_us=45717.471;dec_max_us=66308.545 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 5.0 | ok | 17.14 ms | 176.16 ms / 187.87 ms | **1.524** | 239.34 ms / 253.43 ms | **1.122** | +0 | E=198 erasures; repairs=198 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 5.0 | ok | 2876.7 us | 317.18 ms / 319.81 ms | **0.846** | 345.84 ms / 350.16 ms | **0.776** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=198;enc_samples=5;dec_samples=5;enc_max_us=319863.100;dec_max_us=350339.718;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 5.0 | ok | 151.78 ms | 117.71 ms / 118.63 ms | **2.280** | 225.22 ms / 225.94 ms | **1.192** | +0 | reuseOpt steady-state; repairs=198;enc_samples=11;dec_samples=5;enc_max_us=118669.889;dec_max_us=225949.274;low_sample_p99 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 5.0 | ok | 141.26 ms | 143.77 ms / 146.62 ms | **1.867** | 222.95 ms / 224.88 ms | **1.204** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=198;enc_samples=11;dec_samples=5;enc_max_us=146771.789;dec_max_us=224888.318;low_sample_p99 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 50.0 | ok | 17.45 ms | 1666.23 ms / 1668.08 ms | **0.161** | 11308.55 ms / 11309.47 ms | **0.024** | +0 | E=2044 erasures; repairs=2044 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 50.0 | ok | 0.0 us | 1681.67 ms / 1693.38 ms | **0.160** | 11306.57 ms / 11313.45 ms | **0.024** | +0 | aggregate across 1 pinned physical cores |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 50.0 | ok | 2876.7 us | 344.85 ms / 349.35 ms | **0.778** | 372.32 ms / 373.38 ms | **0.721** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=2044;enc_samples=5;dec_samples=5;enc_max_us=349461.387;dec_max_us=373410.197;low_sample_p99 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 50.0 | ok | 2876.7 us | 343.24 ms / 345.52 ms | **0.782** | 343.77 ms / 354.57 ms | **0.781** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); aggregate across 1 cores;enc_samples=11;dec_samples=11;enc_max_us=345615.506;dec_max_us=355555.788 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 50.0 | ok | 151.86 ms | 145.69 ms / 147.27 ms | **1.843** | 246.76 ms / 248.66 ms | **1.088** | +0 | reuseOpt steady-state; repairs=2044;enc_samples=11;dec_samples=5;enc_max_us=147382.380;dec_max_us=248729.485;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 50.0 | ok | 0.0 us | 148.08 ms / 151.19 ms | **1.813** | 249.18 ms / 249.77 ms | **1.077** | +0 | aggregate across 1 pinned physical cores;enc_samples=11;dec_samples=11;enc_max_us=151473.663;dec_max_us=249790.778 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 50.0 | ok | 141.04 ms | 171.22 ms / 173.64 ms | **1.568** | 241.31 ms / 242.97 ms | **1.112** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=2044;enc_samples=11;dec_samples=5;enc_max_us=173842.287;dec_max_us=243007.307;low_sample_p99 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 50.0 | ok | 0.0 us | 170.93 ms / 177.79 ms | **1.570** | 227.95 ms / 228.61 ms | **1.178** | +0 | aggregate across 1 pinned physical cores;enc_samples=11;dec_samples=11;enc_max_us=178466.470;dec_max_us=228613.765 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 5.0 | ok | 175.9 us | 182.4 us / 185.4 us | **22.99** | 175.2 us / 195.9 us | **23.94** | +0 | E=1 erasures; repairs=1 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 5.0 | ok | 31.2 us | 1398.3 us / 1413.6 us | **2.999** | 1610.2 us / 1646.0 us | **2.605** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=1;enc_samples=179;dec_samples=156;enc_max_us=1690.034;dec_max_us=1649.263 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 5.0 | ok | 961.9 us | 936.0 us / 949.1 us | **4.481** | 2289.9 us / 2301.5 us | **1.832** | +0 | reuseOpt steady-state; repairs=1;enc_samples=267;dec_samples=110;enc_max_us=1247.602;dec_max_us=2305.411 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 5.0 | ok | 1443.8 us | 1454.3 us / 1526.5 us | **2.884** | 1698.1 us / 1719.1 us | **2.470** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1;enc_samples=172;dec_samples=147;enc_max_us=1565.236;dec_max_us=2040.015 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 50.0 | ok | 163.7 us | 806.2 us / 819.2 us | **5.203** | 1549.8 us / 1558.5 us | **2.706** | +0 | E=32 erasures; repairs=32 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 50.0 | ok | 31.2 us | 1673.1 us / 1687.9 us | **2.507** | 1885.8 us / 2010.4 us | **2.224** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=32;enc_samples=150;dec_samples=133;enc_max_us=1703.364;dec_max_us=2046.857 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 50.0 | ok | 957.6 us | 1060.8 us / 1064.0 us | **3.954** | 2415.4 us / 2428.0 us | **1.736** | +0 | reuseOpt steady-state; repairs=32;enc_samples=236;dec_samples=104;enc_max_us=1064.158;dec_max_us=2446.752 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 50.0 | ok | 1425.2 us | 1643.3 us / 1657.9 us | **2.552** | 1838.8 us / 1848.7 us | **2.281** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=32;enc_samples=152;dec_samples=136;enc_max_us=1973.175;dec_max_us=1862.199 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 64 | 99.0 | ok | 181.3 us | 1515.3 us / 1719.7 us | **2.768** | 4425.3 us / 4568.2 us | **0.948** | +0 | E=64 erasures; repairs=64 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 64 | 99.0 | ok | 31.2 us | 1823.3 us / 1846.0 us | **2.300** | 1977.0 us / 1993.0 us | **2.121** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=64;enc_samples=138;dec_samples=127;enc_max_us=2311.082;dec_max_us=2018.834 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 64 | 99.0 | ok | 957.9 us | 1251.1 us / 1268.3 us | **3.352** | 2573.4 us / 2995.6 us | **1.630** | +0 | reuseOpt steady-state; repairs=64;enc_samples=200;dec_samples=94;enc_max_us=1290.666;dec_max_us=2996.873 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 64 | 99.0 | ok | 1454.4 us | 1768.9 us / 1787.4 us | **2.371** | 2039.9 us / 2228.3 us | **2.056** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=64;enc_samples=142;dec_samples=123;enc_max_us=1931.253;dec_max_us=2303.798 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 5.0 | ok | 3904.8 us | 14.64 ms / 14.79 ms | **4.583** | 22.28 ms / 23.12 ms | **3.012** | +0 | E=57 erasures; repairs=57 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 5.0 | ok | 659.3 us | 68.80 ms / 69.38 ms | **0.975** | 71.62 ms / 73.49 ms | **0.937** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=57;enc_samples=11;dec_samples=11;enc_max_us=69411.433;dec_max_us=73530.705 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 5.0 | ok | 34.19 ms | 25.69 ms / 25.85 ms | **2.612** | 52.06 ms / 52.25 ms | **1.289** | +0 | reuseOpt steady-state; repairs=57;enc_samples=11;dec_samples=11;enc_max_us=25868.180;dec_max_us=52264.619 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 5.0 | ok | 32.71 ms | 34.37 ms / 34.80 ms | **1.952** | 54.03 ms / 54.62 ms | **1.242** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=57;enc_samples=11;dec_samples=11;enc_max_us=34809.405;dec_max_us=54667.535 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 50.0 | ok | 3923.8 us | 99.13 ms / 101.91 ms | **0.677** | 342.03 ms / 346.62 ms | **0.196** | +0 | E=507 erasures; repairs=507 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 50.0 | ok | 0.0 us | 93.91 ms / 95.85 ms | **0.715** | 342.64 ms / 379.06 ms | **0.196** | +0 | aggregate across 1 pinned physical cores |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 50.0 | ok | 659.3 us | 75.27 ms / 76.06 ms | **0.891** | 77.37 ms / 77.78 ms | **0.867** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=507;enc_samples=11;dec_samples=11;enc_max_us=76062.295;dec_max_us=77798.557 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 50.0 | ok | 659.3 us | 74.04 ms / 74.32 ms | **0.906** | 77.06 ms / 77.70 ms | **0.871** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); aggregate across 1 cores;enc_samples=11;dec_samples=11;enc_max_us=74328.964;dec_max_us=77742.190 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 50.0 | ok | 34.26 ms | 31.44 ms / 31.70 ms | **2.135** | 56.35 ms / 56.73 ms | **1.191** | +0 | reuseOpt steady-state; repairs=507;enc_samples=11;dec_samples=11;enc_max_us=31715.097;dec_max_us=56742.943 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 50.0 | ok | 0.0 us | 31.49 ms / 33.80 ms | **2.131** | 56.40 ms / 56.97 ms | **1.190** | +0 | aggregate across 1 pinned physical cores;enc_samples=11;dec_samples=11;enc_max_us=34049.239;dec_max_us=56990.531 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 50.0 | ok | 33.57 ms | 40.01 ms / 40.25 ms | **1.677** | 58.84 ms / 59.82 ms | **1.141** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=507;enc_samples=11;dec_samples=11;enc_max_us=40264.257;dec_max_us=59831.772 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 50.0 | ok | 0.0 us | 40.93 ms / 41.34 ms | **1.640** | 57.19 ms / 58.67 ms | **1.173** | +0 | aggregate across 1 pinned physical cores;enc_samples=11;dec_samples=11;enc_max_us=41340.442;dec_max_us=58702.856 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 1024 | 99.0 | ok | 3897.9 us | 196.47 ms / 200.57 ms | **0.342** | 2138.88 ms / 2146.00 ms | **0.031** | +0 | E=1018 erasures; repairs=1018 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 1024 | 99.0 | ok | 659.3 us | 82.12 ms / 84.16 ms | **0.817** | 82.55 ms / 83.34 ms | **0.813** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=1018;enc_samples=11;dec_samples=11;enc_max_us=84276.531;dec_max_us=83384.328 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 1024 | 99.0 | ok | 34.16 ms | 36.76 ms / 37.02 ms | **1.826** | 59.56 ms / 65.18 ms | **1.127** | +0 | reuseOpt steady-state; repairs=1018;enc_samples=11;dec_samples=11;enc_max_us=37024.010;dec_max_us=65580.062 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 1024 | 99.0 | ok | 33.74 ms | 45.61 ms / 46.14 ms | **1.471** | 62.15 ms / 62.96 ms | **1.080** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1018;enc_samples=11;dec_samples=11;enc_max_us=46174.388;dec_max_us=63020.092 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 5.0 | ok | 16.48 ms | 176.84 ms / 183.95 ms | **1.518** | 237.86 ms / 251.39 ms | **1.129** | +0 | E=198 erasures; repairs=198 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 5.0 | ok | 2862.8 us | 318.07 ms / 322.03 ms | **0.844** | 357.98 ms / 374.67 ms | **0.750** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=198;enc_samples=5;dec_samples=5;enc_max_us=322131.800;dec_max_us=375337.551;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 5.0 | ok | 150.54 ms | 118.62 ms / 121.11 ms | **2.263** | 226.07 ms / 227.04 ms | **1.187** | +0 | reuseOpt steady-state; repairs=198;enc_samples=11;dec_samples=5;enc_max_us=121160.139;dec_max_us=227066.732;low_sample_p99 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 5.0 | ok | 140.24 ms | 143.85 ms / 146.10 ms | **1.866** | 217.78 ms / 220.36 ms | **1.233** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=198;enc_samples=11;dec_samples=5;enc_max_us=146283.087;dec_max_us=220440.341;low_sample_p99 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 50.0 | ok | 16.38 ms | 1667.94 ms / 1673.87 ms | **0.161** | 11238.39 ms / 11307.94 ms | **0.024** | +0 | E=2044 erasures; repairs=2044 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 50.0 | ok | 0.0 us | 1661.74 ms / 1671.62 ms | **0.162** | 11386.43 ms / 11448.89 ms | **0.024** | +0 | aggregate across 1 pinned physical cores |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 50.0 | ok | 2862.8 us | 344.85 ms / 348.23 ms | **0.778** | 385.76 ms / 390.65 ms | **0.696** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=2044;enc_samples=5;dec_samples=5;enc_max_us=348244.822;dec_max_us=390838.665;low_sample_p99 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 50.0 | ok | 2862.8 us | 343.49 ms / 346.58 ms | **0.781** | 345.55 ms / 350.16 ms | **0.777** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); aggregate across 1 cores;enc_samples=11;dec_samples=11;enc_max_us=346679.093;dec_max_us=350595.719 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 50.0 | ok | 150.72 ms | 145.98 ms / 158.02 ms | **1.839** | 247.02 ms / 254.49 ms | **1.087** | +0 | reuseOpt steady-state; repairs=2044;enc_samples=11;dec_samples=5;enc_max_us=159278.483;dec_max_us=254717.952;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 50.0 | ok | 0.0 us | 148.22 ms / 149.06 ms | **1.811** | 248.45 ms / 251.28 ms | **1.081** | +0 | aggregate across 1 pinned physical cores;enc_samples=11;dec_samples=11;enc_max_us=149069.001;dec_max_us=251344.371 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 50.0 | ok | 140.24 ms | 172.29 ms / 179.15 ms | **1.558** | 236.32 ms / 236.48 ms | **1.136** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=2044;enc_samples=11;dec_samples=5;enc_max_us=179734.785;dec_max_us=236483.146;low_sample_p99 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 50.0 | ok | 0.0 us | 170.83 ms / 172.88 ms | **1.571** | 230.17 ms / 242.57 ms | **1.166** | +0 | aggregate across 1 pinned physical cores;enc_samples=11;dec_samples=11;enc_max_us=173021.661;dec_max_us=243772.689 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 4096 | 99.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=4056 est_work=1236GB (>60s/iter) |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 99.0 | ok | 2876.7 us | 372.94 ms / 382.22 ms | **0.720** | 399.24 ms / 401.40 ms | **0.672** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=4056;enc_samples=5;dec_samples=5;enc_max_us=382551.937;dec_max_us=401486.110;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 99.0 | ok | 152.01 ms | 173.08 ms / 178.39 ms | **1.551** | 266.76 ms / 274.20 ms | **1.006** | +0 | reuseOpt steady-state; repairs=4056;enc_samples=11;dec_samples=5;enc_max_us=178609.647;dec_max_us=274507.932;low_sample_p99 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 99.0 | ok | 141.51 ms | 202.51 ms / 203.23 ms | **1.326** | 262.30 ms / 262.68 ms | **1.023** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=4056;enc_samples=5;dec_samples=5;enc_max_us=203247.152;dec_max_us=262691.463;low_sample_p99 |
-| `fecal` | `fecal_siamese_block` | `avx2` | 16384 | 5.0 | ok | 73.70 ms | 2899.09 ms / 2906.19 ms | **0.370** | 4166.95 ms / 4179.01 ms | **0.258** | +0 | E=816 erasures; repairs=816 |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 5.0 | ok | 14.52 ms | 1375.11 ms / 1386.32 ms | **0.781** | 1377.95 ms / 1380.54 ms | **0.779** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=816;enc_samples=3;dec_samples=3;enc_max_us=1386543.823;dec_max_us=1380588.848;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 5.0 | ok | 664.49 ms | 540.88 ms / 543.02 ms | **1.985** | 974.51 ms / 979.18 ms | **1.102** | +0 | reuseOpt steady-state; repairs=816;enc_samples=5;dec_samples=4;enc_max_us=543100.313;dec_max_us=979227.399;low_sample_p99 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 5.0 | ok | 547.95 ms | 574.13 ms / 595.86 ms | **1.870** | 854.62 ms / 863.44 ms | **1.256** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=816;enc_samples=5;dec_samples=4;enc_max_us=596276.986;dec_max_us=863517.326;low_sample_p99 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 4096 | 99.0 | ok | 2862.8 us | 376.53 ms / 378.30 ms | **0.713** | 413.25 ms / 430.36 ms | **0.649** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=4056;enc_samples=5;dec_samples=5;enc_max_us=378327.841;dec_max_us=430937.059;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 4096 | 99.0 | ok | 150.65 ms | 172.89 ms / 174.02 ms | **1.553** | 264.81 ms / 267.58 ms | **1.014** | +0 | reuseOpt steady-state; repairs=4056;enc_samples=11;dec_samples=5;enc_max_us=174104.251;dec_max_us=267598.056;low_sample_p99 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 4096 | 99.0 | ok | 140.38 ms | 202.26 ms / 202.65 ms | **1.327** | 259.79 ms / 264.90 ms | **1.033** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=4056;enc_samples=5;dec_samples=5;enc_max_us=202661.635;dec_max_us=265078.976;low_sample_p99 |
+| `fecal` | `fecal_siamese_block` | `avx2` | 16384 | 5.0 | ok | 73.58 ms | 2891.84 ms / 2899.53 ms | **0.371** | 4169.32 ms / 4182.77 ms | **0.258** | +0 | E=816 erasures; repairs=816 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 5.0 | ok | 14.59 ms | 1383.67 ms / 1392.33 ms | **0.776** | 1389.00 ms / 1404.78 ms | **0.773** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=816;enc_samples=3;dec_samples=3;enc_max_us=1392504.898;dec_max_us=1405102.710;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 5.0 | ok | 656.60 ms | 566.61 ms / 571.00 ms | **1.895** | 980.42 ms / 981.88 ms | **1.095** | +0 | reuseOpt steady-state; repairs=816;enc_samples=5;dec_samples=4;enc_max_us=571097.918;dec_max_us=981909.147;low_sample_p99 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 5.0 | ok | 548.29 ms | 562.85 ms / 564.41 ms | **1.908** | 831.87 ms / 835.59 ms | **1.291** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=816;enc_samples=5;dec_samples=4;enc_max_us=564415.252;dec_max_us=835707.011;low_sample_p99 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 16384 | 50.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=8078 est_work=5536GB (>60s/iter) |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 50.0 | ok | 14.52 ms | 1497.68 ms / 1501.70 ms | **0.717** | 1465.27 ms / 1476.74 ms | **0.733** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=8078;enc_samples=3;dec_samples=3;enc_max_us=1501783.016;dec_max_us=1476972.996;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 50.0 | ok | 663.54 ms | 650.11 ms / 651.78 ms | **1.652** | 1062.91 ms / 1070.48 ms | **1.010** | +0 | reuseOpt steady-state; repairs=8078;enc_samples=5;dec_samples=3;enc_max_us=651833.011;dec_max_us=1070636.594;low_sample_p99 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 50.0 | ok | 550.62 ms | 679.71 ms / 684.90 ms | **1.580** | 924.86 ms / 939.03 ms | **1.161** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=8078;enc_samples=5;dec_samples=4;enc_max_us=685047.309;dec_max_us=939424.670;low_sample_p99 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 50.0 | ok | 14.59 ms | 1468.10 ms / 1510.85 ms | **0.731** | 1471.36 ms / 1474.42 ms | **0.730** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=8078;enc_samples=3;dec_samples=3;enc_max_us=1511718.767;dec_max_us=1474485.199;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 50.0 | ok | 660.40 ms | 648.76 ms / 650.67 ms | **1.655** | 1106.20 ms / 1111.78 ms | **0.971** | +0 | reuseOpt steady-state; repairs=8078;enc_samples=5;dec_samples=3;enc_max_us=650702.000;dec_max_us=1111889.879;low_sample_p99 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 50.0 | ok | 549.95 ms | 673.50 ms / 679.91 ms | **1.594** | 915.91 ms / 919.25 ms | **1.172** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=8078;enc_samples=5;dec_samples=4;enc_max_us=680136.301;dec_max_us=919328.789;low_sample_p99 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 16384 | 99.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=16229 est_work=20864GB (>60s/iter) |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 99.0 | ok | 14.52 ms | 1603.09 ms / 1606.70 ms | **0.670** | 1588.19 ms / 1600.69 ms | **0.676** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=16229;enc_samples=3;dec_samples=3;enc_max_us=1606774.444;dec_max_us=1600947.881;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 99.0 | ok | 661.71 ms | 768.37 ms / 771.15 ms | **1.397** | 1147.43 ms / 1165.62 ms | **0.936** | +0 | reuseOpt steady-state; repairs=16229;enc_samples=4;dec_samples=3;enc_max_us=771219.084;dec_max_us=1165993.502;low_sample_p99 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 99.0 | ok | 548.81 ms | 795.95 ms / 814.76 ms | **1.349** | 1009.97 ms / 1010.00 ms | **1.063** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=16229;enc_samples=4;dec_samples=3;enc_max_us=815290.375;dec_max_us=1010004.398;low_sample_p99 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 16384 | 99.0 | ok | 14.59 ms | 1620.68 ms / 1641.99 ms | **0.662** | 1599.95 ms / 1604.04 ms | **0.671** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=16229;enc_samples=3;dec_samples=3;enc_max_us=1642423.566;dec_max_us=1604125.441;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 16384 | 99.0 | ok | 663.89 ms | 768.78 ms / 771.36 ms | **1.397** | 1148.91 ms / 1154.33 ms | **0.935** | +0 | reuseOpt steady-state; repairs=16229;enc_samples=4;dec_samples=3;enc_max_us=771427.537;dec_max_us=1154441.136;low_sample_p99 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 16384 | 99.0 | ok | 548.78 ms | 792.78 ms / 792.98 ms | **1.354** | 1008.28 ms / 1013.19 ms | **1.065** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=16229;enc_samples=4;dec_samples=3;enc_max_us=792983.471;dec_max_us=1013290.480;low_sample_p99 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 50000 | 5.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=2453 est_work=1404GB (>60s/iter) |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 5.0 | ok | 61.20 ms | 4578.10 ms / 4592.68 ms | **0.716** | 4619.57 ms / 4638.98 ms | **0.709** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=2453;enc_samples=3;dec_samples=3;enc_max_us=4592975.987;dec_max_us=4639371.799;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 5.0 | ok | 2363.72 ms | 2012.00 ms / 2026.38 ms | **1.629** | 3374.50 ms / 3381.42 ms | **0.971** | +0 | reuseOpt steady-state; repairs=2453;enc_samples=3;dec_samples=3;enc_max_us=2026678.404;dec_max_us=3381565.619;low_sample_p99 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 5.0 | ok | 2084.13 ms | 2129.82 ms / 2133.40 ms | **1.538** | 3015.22 ms / 3018.86 ms | **1.087** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=2453;enc_samples=3;dec_samples=3;enc_max_us=2133473.913;dec_max_us=3018931.334;low_sample_p99 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 5.0 | ok | 60.49 ms | 4617.43 ms / 4654.76 ms | **0.710** | 4627.31 ms / 4638.93 ms | **0.708** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=2453;enc_samples=3;dec_samples=3;enc_max_us=4655522.715;dec_max_us=4639168.384;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 5.0 | ok | 2336.21 ms | 2029.50 ms / 2032.16 ms | **1.615** | 3366.52 ms / 3402.83 ms | **0.973** | +0 | reuseOpt steady-state; repairs=2453;enc_samples=3;dec_samples=3;enc_max_us=2032211.551;dec_max_us=3403568.771;low_sample_p99 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 5.0 | ok | 2068.99 ms | 2121.86 ms / 2134.46 ms | **1.544** | 2983.11 ms / 2996.19 ms | **1.099** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=2453;enc_samples=3;dec_samples=3;enc_max_us=2134715.788;dec_max_us=2996457.579;low_sample_p99 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 50000 | 50.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=24858 est_work=55798GB (>60s/iter) |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 50.0 | ok | 61.20 ms | 4936.26 ms / 5024.95 ms | **0.664** | 4968.74 ms / 4988.91 ms | **0.659** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=24858;enc_samples=3;dec_samples=3;enc_max_us=5026756.312;dec_max_us=4989324.194;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 50.0 | ok | 2353.52 ms | 2424.30 ms / 2427.07 ms | **1.352** | 3690.81 ms / 3800.02 ms | **0.888** | +0 | reuseOpt steady-state; repairs=24858;enc_samples=3;dec_samples=3;enc_max_us=2427125.910;dec_max_us=3802250.179;low_sample_p99 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 50.0 | ok | 2081.26 ms | 2495.07 ms / 2495.98 ms | **1.313** | 3159.00 ms / 3165.74 ms | **1.037** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=24858;enc_samples=3;dec_samples=3;enc_max_us=2495994.883;dec_max_us=3165875.037;low_sample_p99 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 50.0 | ok | 60.49 ms | 4993.37 ms / 5017.72 ms | **0.656** | 5005.93 ms / 5014.43 ms | **0.654** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=24858;enc_samples=3;dec_samples=3;enc_max_us=5018215.834;dec_max_us=5014600.765;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 50.0 | ok | 2324.94 ms | 2414.04 ms / 2419.92 ms | **1.357** | 3693.54 ms / 3731.57 ms | **0.887** | +0 | reuseOpt steady-state; repairs=24858;enc_samples=3;dec_samples=3;enc_max_us=2420043.738;dec_max_us=3732346.919;low_sample_p99 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 50.0 | ok | 2099.91 ms | 2499.82 ms / 2500.10 ms | **1.311** | 3149.16 ms / 3149.63 ms | **1.040** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=24858;enc_samples=3;dec_samples=3;enc_max_us=2500105.448;dec_max_us=3149640.476;low_sample_p99 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 50000 | 99.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=49498 est_work=221265GB (>60s/iter) |
-| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 99.0 | ok | 61.20 ms | 5429.17 ms / 5435.87 ms | **0.604** | 5411.15 ms / 5413.86 ms | **0.606** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=49498;enc_samples=3;dec_samples=3;enc_max_us=5436006.419;dec_max_us=5413913.791;low_sample_p99 |
-| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 99.0 | ok | 2372.60 ms | 2830.81 ms / 2833.81 ms | **1.157** | 4027.62 ms / 4032.09 ms | **0.814** | +0 | reuseOpt steady-state; repairs=49498;enc_samples=3;dec_samples=3;enc_max_us=2833871.981;dec_max_us=4032177.006;low_sample_p99 |
-| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 99.0 | ok | 2079.56 ms | 2920.15 ms / 2925.11 ms | **1.122** | 3475.83 ms / 3487.58 ms | **0.943** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=49498;enc_samples=3;dec_samples=3;enc_max_us=2925208.861;dec_max_us=3487821.356;low_sample_p99 |
+| `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 50000 | 99.0 | ok | 60.49 ms | 5438.16 ms / 5444.90 ms | **0.603** | 5410.09 ms / 5467.84 ms | **0.606** | +0 | effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); repairs=49498;enc_samples=3;dec_samples=3;enc_max_us=5445041.096;dec_max_us=5469022.835;low_sample_p99 |
+| `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 50000 | 99.0 | ok | 2351.18 ms | 2824.82 ms / 2840.38 ms | **1.160** | 4026.33 ms / 4038.31 ms | **0.814** | +0 | reuseOpt steady-state; repairs=49498;enc_samples=3;dec_samples=3;enc_max_us=2840697.081;dec_max_us=4038558.356;low_sample_p99 |
+| `wirehair` | `wirehair_v2_borrowed` | `avx512_gfni` | 50000 | 99.0 | ok | 2075.46 ms | 2922.61 ms / 2938.82 ms | **1.121** | 3441.38 ms / 3453.50 ms | **0.952** | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=49498;enc_samples=3;dec_samples=3;enc_max_us=2939151.231;dec_max_us=3453749.608;low_sample_p99 |
 | `fecal` | `fecal_siamese_block` | `avx2` | 65536 | 5.0 | `skipped_slow` | - | - | - | - | - | - | O(E^3)+O(E^2*S) dense GF(256) solver infeasible: E=3218 est_work=2417GB (>60s/iter) |
 | `raptorq` | `cberner_raptorq_plan` | `avx512_gfni` | 65536 | 5.0 | `unsupported_K` | - | - | - | - | - | - | RFC 6330 / cberner/raptorq max K = 56403 |
 | `wirehair` | `wirehair_v1_reuse` | `avx512_gfni` | 65536 | 5.0 | `unsupported_K` | - | - | - | - | - | - | Wirehair V1 supports 2 <= K <= 64000 (CAT_WIREHAIR_MAX_N) |
@@ -226,77 +226,77 @@ All payload throughput numbers report effective payload GB/s (`payload_bytes / e
 
 | Codec | Variant | K | S | Start ID | Status | Enc GB/s | Dec GB/s | Overhead | Notes |
 |---|---|---:|---:|---:|---|---:|---:|---:|---|
-| `wirehair` | `wirehair_v1_reuse` | 1024 | 1408 | 1000000 | `ok` | 3.201 | 1.549 | +0 | reuseOpt steady-state; repairs=1024;enc_samples=501;dec_samples=269;enc_max_us=526.626;dec_max_us=961.877 |
-| `wirehair` | `wirehair_v2_borrowed` | 1024 | 1408 | 1000000 | `ok` | 2.096 | 2.119 | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1024;enc_samples=363;dec_samples=367;enc_max_us=807.676;dec_max_us=712.143 |
-| `raptorq` | `cberner_raptorq_plan` | 1024 | 1408 | 1000000 | `ok` | 2.695 | 1.225 | +0 | cached SourceBlockEncodingPlan; repairs=1024;enc_samples=467;dec_samples=213;enc_max_us=689.579;dec_max_us=1206.251 |
-| `fecal` | `fecal_siamese_block` | 1024 | 1408 | 1000000 | `ok` | 0.793 | 0.049 | +0 | E=1024 erasures; repairs=1024 |
+| `wirehair` | `wirehair_v1_reuse` | 1024 | 1408 | 1000000 | `ok` | 3.216 | 1.538 | +0 | reuseOpt steady-state; repairs=1024;enc_samples=501;dec_samples=267;enc_max_us=615.108;dec_max_us=967.624 |
+| `wirehair` | `wirehair_v2_borrowed` | 1024 | 1408 | 1000000 | `ok` | 2.096 | 2.150 | +0 | V2 BorrowedImmutable cached profile (no reuseOpt); repairs=1024;enc_samples=363;dec_samples=372;enc_max_us=726.204;dec_max_us=704.602 |
+| `raptorq` | `cberner_raptorq_plan` | 1024 | 1408 | 1000000 | `ok` | 2.617 | 1.219 | +0 | cached SourceBlockEncodingPlan; repairs=1024;enc_samples=453;dec_samples=212;enc_max_us=583.301;dec_max_us=1205.320 |
+| `fecal` | `fecal_siamese_block` | 1024 | 1408 | 1000000 | `ok` | 0.799 | 0.049 | +0 | E=1024 erasures; repairs=1024 |
 
 ### Mode 1 Multi-Core Scaling (Multi-Stream across Physical Cores)
 
 | Codec | Variant | Threads | K | S | Loss % | Aggregate Enc GB/s | Aggregate Dec GB/s |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `fecal` | `fecal_siamese_block` | 1 | 1024 | 1408 | 50.0 | **1.550** | **0.166** |
-| `fecal` | `fecal_siamese_block` | 8 | 1024 | 1408 | 50.0 | **11.99** | **1.279** |
-| `fecal` | `fecal_siamese_block` | 32 | 1024 | 1408 | 50.0 | **38.99** | **4.447** |
-| `fecal` | `fecal_siamese_block` | 64 | 1024 | 1408 | 50.0 | **50.18** | **6.744** |
-| `fecal` | `fecal_siamese_block` | 1 | 1024 | 65536 | 50.0 | **0.719** | **0.195** |
-| `fecal` | `fecal_siamese_block` | 8 | 1024 | 65536 | 50.0 | **0.764** | **0.144** |
-| `fecal` | `fecal_siamese_block` | 32 | 1024 | 65536 | 50.0 | **2.181** | **0.340** |
-| `fecal` | `fecal_siamese_block` | 64 | 1024 | 65536 | 50.0 | **2.278** | **0.337** |
-| `fecal` | `fecal_siamese_block` | 1 | 4096 | 1408 | 50.0 | **0.358** | **0.033** |
-| `fecal` | `fecal_siamese_block` | 8 | 4096 | 1408 | 50.0 | **0.754** | **0.229** |
-| `fecal` | `fecal_siamese_block` | 32 | 4096 | 1408 | 50.0 | **2.192** | **0.796** |
-| `fecal` | `fecal_siamese_block` | 64 | 4096 | 1408 | 50.0 | **3.495** | **1.240** |
-| `fecal` | `fecal_siamese_block` | 1 | 4096 | 65536 | 50.0 | **0.160** | **0.024** |
-| `fecal` | `fecal_siamese_block` | 8 | 4096 | 65536 | 50.0 | **0.189** | **0.029** |
-| `raptorq` | `cberner_raptorq_plan` | 1 | 1024 | 1408 | 50.0 | **3.308** | **1.228** |
-| `raptorq` | `cberner_raptorq_plan` | 8 | 1024 | 1408 | 50.0 | **16.87** | **4.306** |
-| `raptorq` | `cberner_raptorq_plan` | 32 | 1024 | 1408 | 50.0 | **51.43** | **11.87** |
-| `raptorq` | `cberner_raptorq_plan` | 64 | 1024 | 1408 | 50.0 | **55.97** | **14.82** |
-| `raptorq` | `cberner_raptorq_plan` | 1 | 1024 | 65536 | 50.0 | **0.916** | **0.871** |
-| `raptorq` | `cberner_raptorq_plan` | 8 | 1024 | 65536 | 50.0 | **1.410** | **1.392** |
-| `raptorq` | `cberner_raptorq_plan` | 32 | 1024 | 65536 | 50.0 | **3.085** | **3.030** |
-| `raptorq` | `cberner_raptorq_plan` | 64 | 1024 | 65536 | 50.0 | **3.184** | **3.094** |
-| `raptorq` | `cberner_raptorq_plan` | 1 | 4096 | 1408 | 50.0 | **2.906** | **1.086** |
-| `raptorq` | `cberner_raptorq_plan` | 8 | 4096 | 1408 | 50.0 | **3.942** | **2.002** |
-| `raptorq` | `cberner_raptorq_plan` | 32 | 4096 | 1408 | 50.0 | **9.530** | **4.941** |
-| `raptorq` | `cberner_raptorq_plan` | 64 | 4096 | 1408 | 50.0 | **10.70** | **5.505** |
-| `raptorq` | `cberner_raptorq_plan` | 1 | 4096 | 65536 | 50.0 | **0.782** | **0.781** |
-| `raptorq` | `cberner_raptorq_plan` | 8 | 4096 | 65536 | 50.0 | **1.206** | **1.207** |
-| `raptorq` | `cberner_raptorq_plan` | 32 | 4096 | 65536 | 50.0 | **2.685** | **2.711** |
-| `raptorq` | `cberner_raptorq_plan` | 64 | 4096 | 65536 | 50.0 | **2.763** | **2.739** |
-| `wirehair` | `wirehair_v1_reuse` | 1 | 1024 | 1408 | 50.0 | **3.685** | **1.631** |
-| `wirehair` | `wirehair_v1_reuse` | 8 | 1024 | 1408 | 50.0 | **23.06** | **7.838** |
-| `wirehair` | `wirehair_v1_reuse` | 32 | 1024 | 1408 | 50.0 | **80.55** | **22.48** |
-| `wirehair` | `wirehair_v1_reuse` | 64 | 1024 | 1408 | 50.0 | **130.29** | **28.91** |
-| `wirehair` | `wirehair_v1_reuse` | 1 | 1024 | 65536 | 50.0 | **2.137** | **1.192** |
-| `wirehair` | `wirehair_v1_reuse` | 8 | 1024 | 65536 | 50.0 | **2.353** | **2.003** |
-| `wirehair` | `wirehair_v1_reuse` | 32 | 1024 | 65536 | 50.0 | **5.866** | **5.076** |
-| `wirehair` | `wirehair_v1_reuse` | 64 | 1024 | 65536 | 50.0 | **6.113** | **5.330** |
-| `wirehair` | `wirehair_v1_reuse` | 1 | 4096 | 1408 | 50.0 | **2.812** | **1.353** |
-| `wirehair` | `wirehair_v1_reuse` | 8 | 4096 | 1408 | 50.0 | **4.986** | **3.117** |
-| `wirehair` | `wirehair_v1_reuse` | 32 | 4096 | 1408 | 50.0 | **12.80** | **7.898** |
-| `wirehair` | `wirehair_v1_reuse` | 64 | 4096 | 1408 | 50.0 | **14.68** | **8.593** |
-| `wirehair` | `wirehair_v1_reuse` | 1 | 4096 | 65536 | 50.0 | **1.813** | **1.077** |
-| `wirehair` | `wirehair_v1_reuse` | 8 | 4096 | 65536 | 50.0 | **2.045** | **1.756** |
-| `wirehair` | `wirehair_v1_reuse` | 32 | 4096 | 65536 | 50.0 | **5.053** | **4.377** |
-| `wirehair` | `wirehair_v1_reuse` | 64 | 4096 | 65536 | 50.0 | **5.222** | **4.530** |
-| `wirehair` | `wirehair_v2_borrowed` | 1 | 1024 | 1408 | 50.0 | **2.548** | **2.143** |
-| `wirehair` | `wirehair_v2_borrowed` | 8 | 1024 | 1408 | 50.0 | **15.90** | **7.743** |
-| `wirehair` | `wirehair_v2_borrowed` | 32 | 1024 | 1408 | 50.0 | **53.79** | **21.70** |
-| `wirehair` | `wirehair_v2_borrowed` | 64 | 1024 | 1408 | 50.0 | **89.02** | **26.92** |
-| `wirehair` | `wirehair_v2_borrowed` | 1 | 1024 | 65536 | 50.0 | **1.630** | **1.184** |
-| `wirehair` | `wirehair_v2_borrowed` | 8 | 1024 | 65536 | 50.0 | **2.098** | **1.701** |
-| `wirehair` | `wirehair_v2_borrowed` | 32 | 1024 | 65536 | 50.0 | **5.596** | **4.190** |
-| `wirehair` | `wirehair_v2_borrowed` | 64 | 1024 | 65536 | 50.0 | **6.086** | **4.548** |
-| `wirehair` | `wirehair_v2_borrowed` | 1 | 4096 | 1408 | 50.0 | **2.289** | **2.152** |
-| `wirehair` | `wirehair_v2_borrowed` | 8 | 4096 | 1408 | 50.0 | **4.205** | **2.994** |
-| `wirehair` | `wirehair_v2_borrowed` | 32 | 4096 | 1408 | 50.0 | **10.78** | **7.394** |
-| `wirehair` | `wirehair_v2_borrowed` | 64 | 4096 | 1408 | 50.0 | **13.64** | **8.187** |
-| `wirehair` | `wirehair_v2_borrowed` | 1 | 4096 | 65536 | 50.0 | **1.570** | **1.178** |
-| `wirehair` | `wirehair_v2_borrowed` | 8 | 4096 | 65536 | 50.0 | **1.887** | **1.625** |
-| `wirehair` | `wirehair_v2_borrowed` | 32 | 4096 | 65536 | 50.0 | **5.022** | **4.043** |
-| `wirehair` | `wirehair_v2_borrowed` | 64 | 4096 | 65536 | 50.0 | **5.443** | **4.399** |
+| `fecal` | `fecal_siamese_block` | 1 | 1024 | 1408 | 50.0 | **1.537** | **0.167** |
+| `fecal` | `fecal_siamese_block` | 8 | 1024 | 1408 | 50.0 | **12.05** | **1.286** |
+| `fecal` | `fecal_siamese_block` | 32 | 1024 | 1408 | 50.0 | **39.13** | **4.427** |
+| `fecal` | `fecal_siamese_block` | 64 | 1024 | 1408 | 50.0 | **53.57** | **7.098** |
+| `fecal` | `fecal_siamese_block` | 1 | 1024 | 65536 | 50.0 | **0.715** | **0.196** |
+| `fecal` | `fecal_siamese_block` | 8 | 1024 | 65536 | 50.0 | **0.761** | **0.145** |
+| `fecal` | `fecal_siamese_block` | 32 | 1024 | 65536 | 50.0 | **2.187** | **0.339** |
+| `fecal` | `fecal_siamese_block` | 64 | 1024 | 65536 | 50.0 | **2.297** | **0.334** |
+| `fecal` | `fecal_siamese_block` | 1 | 4096 | 1408 | 50.0 | **0.355** | **0.033** |
+| `fecal` | `fecal_siamese_block` | 8 | 4096 | 1408 | 50.0 | **0.754** | **0.230** |
+| `fecal` | `fecal_siamese_block` | 32 | 4096 | 1408 | 50.0 | **2.185** | **0.799** |
+| `fecal` | `fecal_siamese_block` | 64 | 4096 | 1408 | 50.0 | **3.418** | **1.244** |
+| `fecal` | `fecal_siamese_block` | 1 | 4096 | 65536 | 50.0 | **0.162** | **0.024** |
+| `fecal` | `fecal_siamese_block` | 8 | 4096 | 65536 | 50.0 | **0.189** | **0.028** |
+| `raptorq` | `cberner_raptorq_plan` | 1 | 1024 | 1408 | 50.0 | **3.366** | **1.228** |
+| `raptorq` | `cberner_raptorq_plan` | 8 | 1024 | 1408 | 50.0 | **17.27** | **4.323** |
+| `raptorq` | `cberner_raptorq_plan` | 32 | 1024 | 1408 | 50.0 | **51.66** | **11.92** |
+| `raptorq` | `cberner_raptorq_plan` | 64 | 1024 | 1408 | 50.0 | **56.14** | **14.89** |
+| `raptorq` | `cberner_raptorq_plan` | 1 | 1024 | 65536 | 50.0 | **0.906** | **0.871** |
+| `raptorq` | `cberner_raptorq_plan` | 8 | 1024 | 65536 | 50.0 | **1.409** | **1.387** |
+| `raptorq` | `cberner_raptorq_plan` | 32 | 1024 | 65536 | 50.0 | **3.098** | **3.018** |
+| `raptorq` | `cberner_raptorq_plan` | 64 | 1024 | 65536 | 50.0 | **3.178** | **3.093** |
+| `raptorq` | `cberner_raptorq_plan` | 1 | 4096 | 1408 | 50.0 | **2.845** | **1.063** |
+| `raptorq` | `cberner_raptorq_plan` | 8 | 4096 | 1408 | 50.0 | **3.887** | **1.999** |
+| `raptorq` | `cberner_raptorq_plan` | 32 | 4096 | 1408 | 50.0 | **9.481** | **4.933** |
+| `raptorq` | `cberner_raptorq_plan` | 64 | 4096 | 1408 | 50.0 | **10.79** | **5.512** |
+| `raptorq` | `cberner_raptorq_plan` | 1 | 4096 | 65536 | 50.0 | **0.781** | **0.777** |
+| `raptorq` | `cberner_raptorq_plan` | 8 | 4096 | 65536 | 50.0 | **1.208** | **1.215** |
+| `raptorq` | `cberner_raptorq_plan` | 32 | 4096 | 65536 | 50.0 | **2.690** | **2.695** |
+| `raptorq` | `cberner_raptorq_plan` | 64 | 4096 | 65536 | 50.0 | **2.764** | **2.736** |
+| `wirehair` | `wirehair_v1_reuse` | 1 | 1024 | 1408 | 50.0 | **3.691** | **1.625** |
+| `wirehair` | `wirehair_v1_reuse` | 8 | 1024 | 1408 | 50.0 | **23.83** | **7.874** |
+| `wirehair` | `wirehair_v1_reuse` | 32 | 1024 | 1408 | 50.0 | **82.10** | **22.45** |
+| `wirehair` | `wirehair_v1_reuse` | 64 | 1024 | 1408 | 50.0 | **132.18** | **28.87** |
+| `wirehair` | `wirehair_v1_reuse` | 1 | 1024 | 65536 | 50.0 | **2.131** | **1.190** |
+| `wirehair` | `wirehair_v1_reuse` | 8 | 1024 | 65536 | 50.0 | **2.357** | **2.010** |
+| `wirehair` | `wirehair_v1_reuse` | 32 | 1024 | 65536 | 50.0 | **5.870** | **5.081** |
+| `wirehair` | `wirehair_v1_reuse` | 64 | 1024 | 65536 | 50.0 | **6.080** | **5.314** |
+| `wirehair` | `wirehair_v1_reuse` | 1 | 4096 | 1408 | 50.0 | **2.800** | **1.354** |
+| `wirehair` | `wirehair_v1_reuse` | 8 | 4096 | 1408 | 50.0 | **4.956** | **3.120** |
+| `wirehair` | `wirehair_v1_reuse` | 32 | 4096 | 1408 | 50.0 | **12.77** | **7.880** |
+| `wirehair` | `wirehair_v1_reuse` | 64 | 4096 | 1408 | 50.0 | **14.60** | **8.631** |
+| `wirehair` | `wirehair_v1_reuse` | 1 | 4096 | 65536 | 50.0 | **1.811** | **1.081** |
+| `wirehair` | `wirehair_v1_reuse` | 8 | 4096 | 65536 | 50.0 | **2.041** | **1.753** |
+| `wirehair` | `wirehair_v1_reuse` | 32 | 4096 | 65536 | 50.0 | **5.057** | **4.355** |
+| `wirehair` | `wirehair_v1_reuse` | 64 | 4096 | 65536 | 50.0 | **5.207** | **4.505** |
+| `wirehair` | `wirehair_v2_borrowed` | 1 | 1024 | 1408 | 50.0 | **2.557** | **2.205** |
+| `wirehair` | `wirehair_v2_borrowed` | 8 | 1024 | 1408 | 50.0 | **16.37** | **7.603** |
+| `wirehair` | `wirehair_v2_borrowed` | 32 | 1024 | 1408 | 50.0 | **53.27** | **21.68** |
+| `wirehair` | `wirehair_v2_borrowed` | 64 | 1024 | 1408 | 50.0 | **88.30** | **27.18** |
+| `wirehair` | `wirehair_v2_borrowed` | 1 | 1024 | 65536 | 50.0 | **1.640** | **1.173** |
+| `wirehair` | `wirehair_v2_borrowed` | 8 | 1024 | 65536 | 50.0 | **2.096** | **1.695** |
+| `wirehair` | `wirehair_v2_borrowed` | 32 | 1024 | 65536 | 50.0 | **5.586** | **4.156** |
+| `wirehair` | `wirehair_v2_borrowed` | 64 | 1024 | 65536 | 50.0 | **6.095** | **4.573** |
+| `wirehair` | `wirehair_v2_borrowed` | 1 | 4096 | 1408 | 50.0 | **2.292** | **2.224** |
+| `wirehair` | `wirehair_v2_borrowed` | 8 | 4096 | 1408 | 50.0 | **3.833** | **3.011** |
+| `wirehair` | `wirehair_v2_borrowed` | 32 | 4096 | 1408 | 50.0 | **10.81** | **7.398** |
+| `wirehair` | `wirehair_v2_borrowed` | 64 | 4096 | 1408 | 50.0 | **13.36** | **8.171** |
+| `wirehair` | `wirehair_v2_borrowed` | 1 | 4096 | 65536 | 50.0 | **1.571** | **1.166** |
+| `wirehair` | `wirehair_v2_borrowed` | 8 | 4096 | 65536 | 50.0 | **1.881** | **1.622** |
+| `wirehair` | `wirehair_v2_borrowed` | 32 | 4096 | 65536 | 50.0 | **5.014** | **4.044** |
+| `wirehair` | `wirehair_v2_borrowed` | 64 | 4096 | 65536 | 50.0 | **5.445** | **4.364** |
 
 ## 3. Mode 1 — 10,000-Trial Monte Carlo Reception Overhead (vs Exact MDS `0.000%`)
 
@@ -315,168 +315,168 @@ All payload throughput numbers report effective payload GB/s (`payload_bytes / e
 
 | Codec | Copy Mode | W | S | Repair % | Pattern | Param | Status | Enc Mpps | Enc GB/s | Repair p50 / p99 | Dec GB/s | Burst Recov p50 / p99 | Notes |
 |---|---|---:|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|
-| `ccat` | `copy_staged` | 128 | 1408 | 10.0 | burst | 32 | ok | 1.980 | **2.144** | 2.3 us / 2.4 us | **2.655** | 81.2 us / 82.6 us | burst_tail_repairs_at_window_W |
-| `siamese` | `copy_staged` | 128 | 1408 | 10.0 | burst | 32 | ok | 4.538 | **4.915** | 0.6 us / 1.3 us | **3.833** | 54.7 us / 59.2 us | burst_tail_repairs_at_window_W |
-| `swif` | `copy_staged` | 128 | 1408 | 10.0 | burst | 32 | ok | 0.139 | **0.151** | 35.4 us / 37.4 us | **0.054** | 2666.6 us / 2696.3 us | burst_tail_repairs_at_window_W |
+| `ccat` | `copy_staged` | 128 | 1408 | 10.0 | burst | 32 | ok | 1.980 | **2.144** | 2.3 us / 2.4 us | **2.672** | 80.7 us / 83.8 us | burst_tail_repairs_at_window_W |
+| `siamese` | `copy_staged` | 128 | 1408 | 10.0 | burst | 32 | ok | 4.569 | **4.948** | 0.6 us / 1.3 us | **3.845** | 54.6 us / 56.9 us | burst_tail_repairs_at_window_W |
+| `swif` | `copy_staged` | 128 | 1408 | 10.0 | burst | 32 | ok | 0.140 | **0.151** | 35.4 us / 36.4 us | **0.054** | 2674.1 us / 2704.3 us | burst_tail_repairs_at_window_W |
 | `ccat` | `copy_staged` | 128 | 1408 | 10.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `siamese` | `copy_staged` | 128 | 1408 | 10.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 128 | 1408 | 10.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `ccat` | `copy_staged` | 128 | 1408 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `siamese` | `copy_staged` | 128 | 1408 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 128 | 1408 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
-| `ccat` | `copy_staged` | 128 | 1408 | 10.0 | uniform | 5 | ok | 4.188 | **5.362** | 2.4 us / 2.4 us | **9.071** | - |  |
-| `siamese` | `copy_staged` | 128 | 1408 | 10.0 | uniform | 5 | ok | 5.214 | **6.676** | 1.3 us / 1.6 us | **9.665** | - |  |
-| `swif` | `copy_staged` | 128 | 1408 | 10.0 | uniform | 5 | ok | 0.327 | **0.418** | 37.4 us / 38.4 us | **0.036** | - |  |
-| `ccat` | `copy_staged` | 128 | 1408 | 25.0 | burst | 16 | ok | 2.483 | **2.797** | 2.4 us / 2.4 us | **8.555** | 42.5 us / 44.4 us |  |
-| `siamese` | `copy_staged` | 128 | 1408 | 25.0 | burst | 16 | ok | 4.716 | **5.312** | 0.9 us / 1.1 us | **10.39** | 31.2 us / 32.6 us |  |
-| `swif` | `copy_staged` | 128 | 1408 | 25.0 | burst | 16 | ok | 0.177 | **0.200** | 35.4 us / 36.4 us | **0.043** | 2816.2 us / 3212.7 us |  |
-| `ccat` | `copy_staged` | 128 | 1408 | 25.0 | burst | 32 | ok | 1.675 | **1.627** | 2.3 us / 2.4 us | **2.669** | 80.7 us / 82.0 us | burst_tail_repairs_at_window_W |
-| `siamese` | `copy_staged` | 128 | 1408 | 25.0 | burst | 32 | ok | 3.822 | **3.711** | 0.6 us / 1.0 us | **3.773** | 55.3 us / 57.9 us | burst_tail_repairs_at_window_W |
-| `swif` | `copy_staged` | 128 | 1408 | 25.0 | burst | 32 | ok | 0.116 | **0.113** | 35.4 us / 36.3 us | **0.046** | 2690.2 us / 2706.9 us | burst_tail_repairs_at_window_W |
+| `ccat` | `copy_staged` | 128 | 1408 | 10.0 | uniform | 5 | ok | 4.134 | **5.293** | 2.4 us / 2.4 us | **9.095** | - |  |
+| `siamese` | `copy_staged` | 128 | 1408 | 10.0 | uniform | 5 | ok | 5.186 | **6.641** | 1.4 us / 1.9 us | **9.568** | - |  |
+| `swif` | `copy_staged` | 128 | 1408 | 10.0 | uniform | 5 | ok | 0.339 | **0.434** | 36.1 us / 37.3 us | **0.036** | - |  |
+| `ccat` | `copy_staged` | 128 | 1408 | 25.0 | burst | 16 | ok | 2.486 | **2.800** | 2.4 us / 2.4 us | **8.603** | 42.3 us / 44.1 us |  |
+| `siamese` | `copy_staged` | 128 | 1408 | 25.0 | burst | 16 | ok | 4.766 | **5.369** | 0.9 us / 1.1 us | **10.47** | 31.0 us / 32.6 us |  |
+| `swif` | `copy_staged` | 128 | 1408 | 25.0 | burst | 16 | ok | 0.177 | **0.200** | 35.4 us / 36.5 us | **0.043** | 2826.0 us / 2840.5 us |  |
+| `ccat` | `copy_staged` | 128 | 1408 | 25.0 | burst | 32 | ok | 1.678 | **1.629** | 2.3 us / 2.4 us | **2.673** | 80.5 us / 82.5 us | burst_tail_repairs_at_window_W |
+| `siamese` | `copy_staged` | 128 | 1408 | 25.0 | burst | 32 | ok | 3.856 | **3.744** | 0.6 us / 1.0 us | **3.824** | 54.6 us / 56.6 us | burst_tail_repairs_at_window_W |
+| `swif` | `copy_staged` | 128 | 1408 | 25.0 | burst | 32 | ok | 0.116 | **0.113** | 35.4 us / 36.4 us | **0.046** | 2709.7 us / 2736.0 us | burst_tail_repairs_at_window_W |
 | `ccat` | `copy_staged` | 128 | 1408 | 25.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `siamese` | `copy_staged` | 128 | 1408 | 25.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 128 | 1408 | 25.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `ccat` | `copy_staged` | 128 | 1408 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `siamese` | `copy_staged` | 128 | 1408 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 128 | 1408 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
-| `ccat` | `copy_staged` | 128 | 1408 | 25.0 | uniform | 15 | ok | 2.079 | **2.342** | 2.4 us / 2.4 us | **3.643** | - |  |
-| `siamese` | `copy_staged` | 128 | 1408 | 25.0 | uniform | 15 | ok | 4.596 | **5.177** | 0.9 us / 1.2 us | **6.053** | - |  |
-| `swif` | `copy_staged` | 128 | 1408 | 25.0 | uniform | 15 | ok | 0.160 | **0.181** | 35.5 us / 36.5 us | **0.029** | - |  |
-| `siamese` | `copy_staged` | 1024 | 1408 | 10.0 | burst | 32 | ok | 3.428 | **4.387** | 3.2 us / 4.0 us | **10.60** | 221.2 us / 227.7 us |  |
-| `swif` | `copy_staged` | 1024 | 1408 | 10.0 | burst | 32 | ok | 0.050 | **0.065** | 284.9 us / 286.6 us | **0.007** | 89.35 ms / 89.37 ms |  |
+| `ccat` | `copy_staged` | 128 | 1408 | 25.0 | uniform | 15 | ok | 2.062 | **2.322** | 2.4 us / 2.4 us | **3.643** | - |  |
+| `siamese` | `copy_staged` | 128 | 1408 | 25.0 | uniform | 15 | ok | 4.644 | **5.231** | 0.9 us / 1.1 us | **6.042** | - |  |
+| `swif` | `copy_staged` | 128 | 1408 | 25.0 | uniform | 15 | ok | 0.161 | **0.181** | 35.5 us / 36.5 us | **0.029** | - |  |
+| `siamese` | `copy_staged` | 1024 | 1408 | 10.0 | burst | 32 | ok | 3.469 | **4.440** | 3.2 us / 4.0 us | **10.59** | 221.0 us / 225.5 us |  |
+| `swif` | `copy_staged` | 1024 | 1408 | 10.0 | burst | 32 | ok | 0.050 | **0.065** | 284.9 us / 286.4 us | **0.007** | 89.53 ms / 89.54 ms |  |
 | `siamese` | `copy_staged` | 1024 | 1408 | 10.0 | burst | 256 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `copy_staged` | 1024 | 1408 | 10.0 | burst | 256 | ok | 0.018 | **0.019** | 285.2 us / 286.8 us | **0.004** | 291.12 ms / 291.56 ms | burst_tail_repairs_at_window_W |
+| `swif` | `copy_staged` | 1024 | 1408 | 10.0 | burst | 256 | ok | 0.018 | **0.019** | 285.2 us / 287.0 us | **0.004** | 293.36 ms / 294.28 ms | burst_tail_repairs_at_window_W |
 | `siamese` | `copy_staged` | 1024 | 1408 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 1024 | 1408 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `ccat` | `copy_staged` | 1024 | 1408 | 10.0 | uniform | 5 | `unsupported_W` | - | - | - | - | - | CCAT_MAX_WINDOW_PACKETS=192 |
-| `siamese` | `copy_staged` | 1024 | 1408 | 10.0 | uniform | 5 | ok | 3.224 | **4.127** | 3.2 us / 3.9 us | **5.691** | - |  |
-| `swif` | `copy_staged` | 1024 | 1408 | 10.0 | uniform | 5 | ok | 0.058 | **0.074** | 284.9 us / 288.3 us | **0.009** | - |  |
-| `siamese` | `copy_staged` | 1024 | 1408 | 25.0 | burst | 32 | ok | 2.005 | **2.258** | 2.8 us / 3.6 us | **10.95** | 199.4 us / 202.1 us |  |
-| `swif` | `copy_staged` | 1024 | 1408 | 25.0 | burst | 32 | ok | 0.023 | **0.026** | 285.1 us / 287.6 us | **0.005** | 53.47 ms / 53.64 ms |  |
+| `siamese` | `copy_staged` | 1024 | 1408 | 10.0 | uniform | 5 | ok | 3.200 | **4.096** | 3.2 us / 3.9 us | **5.697** | - |  |
+| `swif` | `copy_staged` | 1024 | 1408 | 10.0 | uniform | 5 | ok | 0.058 | **0.074** | 284.9 us / 287.5 us | **0.009** | - |  |
+| `siamese` | `copy_staged` | 1024 | 1408 | 25.0 | burst | 32 | ok | 2.055 | **2.315** | 2.8 us / 3.3 us | **11.00** | 197.7 us / 202.6 us |  |
+| `swif` | `copy_staged` | 1024 | 1408 | 25.0 | burst | 32 | ok | 0.023 | **0.026** | 285.2 us / 331.3 us | **0.005** | 53.83 ms / 54.08 ms |  |
 | `siamese` | `copy_staged` | 1024 | 1408 | 25.0 | burst | 256 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `copy_staged` | 1024 | 1408 | 25.0 | burst | 256 | ok | 0.015 | **0.014** | 285.1 us / 287.8 us | **0.004** | 291.97 ms / 292.64 ms | burst_tail_repairs_at_window_W |
+| `swif` | `copy_staged` | 1024 | 1408 | 25.0 | burst | 256 | ok | 0.015 | **0.014** | 285.1 us / 287.0 us | **0.004** | 294.81 ms / 295.10 ms | burst_tail_repairs_at_window_W |
 | `siamese` | `copy_staged` | 1024 | 1408 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 1024 | 1408 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
-| `siamese` | `copy_staged` | 1024 | 1408 | 25.0 | uniform | 15 | ok | 1.802 | **2.030** | 2.9 us / 3.3 us | **2.620** | - |  |
-| `swif` | `copy_staged` | 1024 | 1408 | 25.0 | uniform | 15 | ok | 0.026 | **0.029** | 285.2 us / 287.3 us | **0.006** | - |  |
-| `siamese` | `copy_staged` | 4096 | 1408 | 10.0 | burst | 32 | ok | 1.114 | **1.426** | 12.1 us / 13.5 us | **10.68** | 787.8 us / 801.9 us |  |
-| `swif` | `encode_only` | 4096 | 1408 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0118,enc_mpps=0.0092,rep_p50_us=1183.0) |
+| `siamese` | `copy_staged` | 1024 | 1408 | 25.0 | uniform | 15 | ok | 1.842 | **2.075** | 2.8 us / 3.3 us | **2.582** | - |  |
+| `swif` | `copy_staged` | 1024 | 1408 | 25.0 | uniform | 15 | ok | 0.026 | **0.029** | 285.0 us / 286.7 us | **0.006** | - |  |
+| `siamese` | `copy_staged` | 4096 | 1408 | 10.0 | burst | 32 | ok | 1.139 | **1.458** | 12.2 us / 13.6 us | **10.81** | 785.7 us / 803.8 us |  |
+| `swif` | `encode_only` | 4096 | 1408 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0122,enc_mpps=0.0095,rep_p50_us=1142.9) |
 | `siamese` | `copy_staged` | 4096 | 1408 | 10.0 | burst | 256 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 4096 | 1408 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0118,enc_mpps=0.0092,rep_p50_us=1183.0) |
+| `swif` | `encode_only` | 4096 | 1408 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0122,enc_mpps=0.0095,rep_p50_us=1142.9) |
 | `siamese` | `copy_staged` | 4096 | 1408 | 10.0 | burst | 1024 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 4096 | 1408 | 10.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_reference_decoder_timeout_8s;encode_only_measured(enc_gbps=0.0118,enc_mpps=0.0092,rep_p50_us=1183.0) |
+| `swif` | `encode_only` | 4096 | 1408 | 10.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_reference_decoder_timeout_8s;encode_only_measured(enc_gbps=0.0122,enc_mpps=0.0095,rep_p50_us=1142.9) |
 | `ccat` | `copy_staged` | 4096 | 1408 | 10.0 | uniform | 5 | `unsupported_W` | - | - | - | - | - | CCAT_MAX_WINDOW_PACKETS=192 |
-| `siamese` | `copy_staged` | 4096 | 1408 | 10.0 | uniform | 5 | ok | 1.104 | **1.413** | 12.2 us / 13.7 us | **2.390** | - |  |
-| `swif` | `copy_staged` | 4096 | 1408 | 10.0 | uniform | 5 | ok | 0.017 | **0.022** | 1142.4 us / 1316.6 us | **0.002** | - |  |
-| `siamese` | `copy_staged` | 4096 | 1408 | 25.0 | burst | 32 | ok | 0.549 | **0.618** | 11.6 us / 12.9 us | **10.52** | 775.5 us / 812.0 us |  |
-| `swif` | `encode_only` | 4096 | 1408 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0047,enc_mpps=0.0042,rep_p50_us=1184.1) |
+| `siamese` | `copy_staged` | 4096 | 1408 | 10.0 | uniform | 5 | ok | 1.123 | **1.438** | 12.1 us / 13.7 us | **2.439** | - |  |
+| `swif` | `copy_staged` | 4096 | 1408 | 10.0 | uniform | 5 | ok | 0.017 | **0.022** | 1141.5 us / 1144.2 us | **0.002** | - |  |
+| `siamese` | `copy_staged` | 4096 | 1408 | 25.0 | burst | 32 | ok | 0.552 | **0.622** | 12.2 us / 16.1 us | **10.41** | 783.2 us / 833.6 us |  |
+| `swif` | `encode_only` | 4096 | 1408 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0049,enc_mpps=0.0044,rep_p50_us=1144.5) |
 | `siamese` | `copy_staged` | 4096 | 1408 | 25.0 | burst | 256 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 4096 | 1408 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0047,enc_mpps=0.0042,rep_p50_us=1184.1) |
+| `swif` | `encode_only` | 4096 | 1408 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0049,enc_mpps=0.0044,rep_p50_us=1144.5) |
 | `siamese` | `copy_staged` | 4096 | 1408 | 25.0 | burst | 1024 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 4096 | 1408 | 25.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_reference_decoder_timeout_8s;encode_only_measured(enc_gbps=0.0047,enc_mpps=0.0042,rep_p50_us=1184.1) |
-| `siamese` | `copy_staged` | 4096 | 1408 | 25.0 | uniform | 15 | ok | 0.548 | **0.617** | 12.0 us / 13.4 us | **0.914** | - |  |
-| `swif` | `copy_staged` | 4096 | 1408 | 25.0 | uniform | 15 | ok | 0.008 | **0.009** | 1142.4 us / 1145.4 us | **0.001** | - |  |
-| `swif` | `encode_only` | 16384 | 1408 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0031,enc_mpps=0.0024,rep_p50_us=4571.8) |
-| `swif` | `encode_only` | 16384 | 1408 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0031,enc_mpps=0.0024,rep_p50_us=4571.8) |
-| `swif` | `encode_only` | 16384 | 1408 | 10.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0031,enc_mpps=0.0024,rep_p50_us=4571.8) |
+| `swif` | `encode_only` | 4096 | 1408 | 25.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_reference_decoder_timeout_8s;encode_only_measured(enc_gbps=0.0049,enc_mpps=0.0044,rep_p50_us=1144.5) |
+| `siamese` | `copy_staged` | 4096 | 1408 | 25.0 | uniform | 15 | ok | 0.541 | **0.610** | 11.9 us / 13.5 us | **0.917** | - |  |
+| `swif` | `copy_staged` | 4096 | 1408 | 25.0 | uniform | 15 | ok | 0.008 | **0.009** | 1143.3 us / 1147.1 us | **0.001** | - |  |
+| `swif` | `encode_only` | 16384 | 1408 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0030,enc_mpps=0.0024,rep_p50_us=4580.8) |
+| `swif` | `encode_only` | 16384 | 1408 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0030,enc_mpps=0.0024,rep_p50_us=4580.8) |
+| `swif` | `encode_only` | 16384 | 1408 | 10.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0030,enc_mpps=0.0024,rep_p50_us=4580.8) |
 | `ccat` | `copy_staged` | 16384 | 1408 | 10.0 | uniform | 5 | `unsupported_W` | - | - | - | - | - | CCAT_MAX_WINDOW_PACKETS=192 |
 | `siamese` | `copy_staged` | 16384 | 1408 | 10.0 | uniform | 5 | `unsupported_W` | - | - | - | - | - | SIAMESE_MAX_PACKETS=16000 |
-| `swif` | `encode_only` | 16384 | 1408 | 10.0 | uniform | 5 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0031,enc_mpps=0.0024,rep_p50_us=4571.8) |
-| `swif` | `encode_only` | 16384 | 1408 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0011,rep_p50_us=4571.7) |
-| `swif` | `encode_only` | 16384 | 1408 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0011,rep_p50_us=4571.7) |
-| `swif` | `encode_only` | 16384 | 1408 | 25.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0011,rep_p50_us=4571.7) |
-| `swif` | `encode_only` | 16384 | 1408 | 25.0 | uniform | 15 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0011,rep_p50_us=4571.7) |
-| `ccat` | `copy_staged` | 128 | 65536 | 10.0 | burst | 32 | ok | 0.030 | **1.501** | 110.9 us / 120.1 us | **1.886** | 3930.7 us / 4346.7 us | burst_tail_repairs_at_window_W |
-| `siamese` | `copy_staged` | 128 | 65536 | 10.0 | burst | 32 | ok | 0.049 | **2.456** | 34.9 us / 67.8 us | **2.304** | 3060.7 us / 3189.2 us | burst_tail_repairs_at_window_W |
-| `swif` | `copy_staged` | 128 | 65536 | 10.0 | burst | 32 | ok | 0.003 | **0.156** | 1592.5 us / 1614.6 us | **0.106** | 68.00 ms / 68.10 ms | burst_tail_repairs_at_window_W |
+| `swif` | `encode_only` | 16384 | 1408 | 10.0 | uniform | 5 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0030,enc_mpps=0.0024,rep_p50_us=4580.8) |
+| `swif` | `encode_only` | 16384 | 1408 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0011,rep_p50_us=4579.3) |
+| `swif` | `encode_only` | 16384 | 1408 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0011,rep_p50_us=4579.3) |
+| `swif` | `encode_only` | 16384 | 1408 | 25.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0011,rep_p50_us=4579.3) |
+| `swif` | `encode_only` | 16384 | 1408 | 25.0 | uniform | 15 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0011,rep_p50_us=4579.3) |
+| `ccat` | `copy_staged` | 128 | 65536 | 10.0 | burst | 32 | ok | 0.030 | **1.503** | 110.8 us / 119.8 us | **1.887** | 3919.6 us / 7045.9 us | burst_tail_repairs_at_window_W |
+| `siamese` | `copy_staged` | 128 | 65536 | 10.0 | burst | 32 | ok | 0.051 | **2.546** | 32.1 us / 58.3 us | **2.321** | 3011.3 us / 3164.5 us | burst_tail_repairs_at_window_W |
+| `swif` | `copy_staged` | 128 | 65536 | 10.0 | burst | 32 | ok | 0.003 | **0.156** | 1594.6 us / 1600.3 us | **0.106** | 67.97 ms / 68.23 ms | burst_tail_repairs_at_window_W |
 | `ccat` | `copy_staged` | 128 | 65536 | 10.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `siamese` | `copy_staged` | 128 | 65536 | 10.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 128 | 65536 | 10.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `ccat` | `copy_staged` | 128 | 65536 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `siamese` | `copy_staged` | 128 | 65536 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 128 | 65536 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
-| `ccat` | `copy_staged` | 128 | 65536 | 10.0 | uniform | 5 | ok | 0.075 | **4.470** | 110.8 us / 115.7 us | **6.313** | - |  |
-| `siamese` | `copy_staged` | 128 | 65536 | 10.0 | uniform | 5 | ok | 0.092 | **5.465** | 52.6 us / 68.7 us | **6.942** | - |  |
-| `swif` | `copy_staged` | 128 | 65536 | 10.0 | uniform | 5 | ok | 0.009 | **0.551** | 1592.8 us / 1602.3 us | **0.153** | - |  |
-| `ccat` | `copy_staged` | 128 | 65536 | 25.0 | burst | 16 | ok | 0.041 | **2.131** | 108.9 us / 113.5 us | **3.721** | 2717.9 us / 2790.8 us |  |
-| `siamese` | `copy_staged` | 128 | 65536 | 25.0 | burst | 16 | ok | 0.055 | **2.865** | 41.2 us / 50.4 us | **3.829** | 2499.4 us / 2716.6 us |  |
-| `swif` | `copy_staged` | 128 | 65536 | 25.0 | burst | 16 | ok | 0.004 | **0.207** | 1593.2 us / 1596.1 us | **0.095** | 58.13 ms / 58.31 ms |  |
-| `ccat` | `copy_staged` | 128 | 65536 | 25.0 | burst | 32 | ok | 0.029 | **1.314** | 107.6 us / 110.9 us | **1.964** | 3884.1 us / 3955.0 us | burst_tail_repairs_at_window_W |
-| `siamese` | `copy_staged` | 128 | 65536 | 25.0 | burst | 32 | ok | 0.049 | **2.227** | 32.5 us / 48.3 us | **2.346** | 3015.1 us / 4951.4 us | burst_tail_repairs_at_window_W |
-| `swif` | `copy_staged` | 128 | 65536 | 25.0 | burst | 32 | ok | 0.003 | **0.117** | 1593.4 us / 1599.2 us | **0.089** | 68.09 ms / 68.35 ms | burst_tail_repairs_at_window_W |
+| `ccat` | `copy_staged` | 128 | 65536 | 10.0 | uniform | 5 | ok | 0.074 | **4.424** | 106.4 us / 118.5 us | **6.325** | - |  |
+| `siamese` | `copy_staged` | 128 | 65536 | 10.0 | uniform | 5 | ok | 0.089 | **5.327** | 52.7 us / 67.8 us | **7.041** | - |  |
+| `swif` | `copy_staged` | 128 | 65536 | 10.0 | uniform | 5 | ok | 0.009 | **0.550** | 1598.0 us / 1823.4 us | **0.153** | - |  |
+| `ccat` | `copy_staged` | 128 | 65536 | 25.0 | burst | 16 | ok | 0.041 | **2.128** | 109.4 us / 118.6 us | **3.677** | 2736.0 us / 5785.2 us |  |
+| `siamese` | `copy_staged` | 128 | 65536 | 25.0 | burst | 16 | ok | 0.053 | **2.786** | 41.2 us / 50.6 us | **3.806** | 2518.4 us / 2570.6 us |  |
+| `swif` | `copy_staged` | 128 | 65536 | 25.0 | burst | 16 | ok | 0.004 | **0.206** | 1593.8 us / 1601.0 us | **0.094** | 58.18 ms / 60.95 ms |  |
+| `ccat` | `copy_staged` | 128 | 65536 | 25.0 | burst | 32 | ok | 0.029 | **1.299** | 107.9 us / 111.6 us | **1.955** | 3888.2 us / 6937.0 us | burst_tail_repairs_at_window_W |
+| `siamese` | `copy_staged` | 128 | 65536 | 25.0 | burst | 32 | ok | 0.049 | **2.208** | 32.4 us / 48.2 us | **2.359** | 2990.6 us / 3062.9 us | burst_tail_repairs_at_window_W |
+| `swif` | `copy_staged` | 128 | 65536 | 25.0 | burst | 32 | ok | 0.003 | **0.113** | 1594.9 us / 4385.7 us | **0.086** | 70.97 ms / 71.58 ms | burst_tail_repairs_at_window_W |
 | `ccat` | `copy_staged` | 128 | 65536 | 25.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `siamese` | `copy_staged` | 128 | 65536 | 25.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 128 | 65536 | 25.0 | burst | 256 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `ccat` | `copy_staged` | 128 | 65536 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `siamese` | `copy_staged` | 128 | 65536 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 128 | 65536 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
-| `ccat` | `copy_staged` | 128 | 65536 | 25.0 | uniform | 15 | ok | 0.041 | **2.142** | 109.8 us / 111.5 us | **2.879** | - |  |
-| `siamese` | `copy_staged` | 128 | 65536 | 25.0 | uniform | 15 | ok | 0.081 | **4.263** | 40.2 us / 48.4 us | **4.742** | - |  |
-| `swif` | `copy_staged` | 128 | 65536 | 25.0 | uniform | 15 | ok | 0.004 | **0.217** | 1593.4 us / 1595.3 us | **0.102** | - |  |
-| `siamese` | `copy_staged` | 1024 | 65536 | 10.0 | burst | 32 | ok | 0.038 | **2.285** | 268.5 us / 295.9 us | **4.197** | 19.40 ms / 19.76 ms |  |
-| `swif` | `encode_only` | 1024 | 65536 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0491,enc_mpps=0.0008,rep_p50_us=13343.3) |
+| `ccat` | `copy_staged` | 128 | 65536 | 25.0 | uniform | 15 | ok | 0.041 | **2.140** | 110.0 us / 112.5 us | **2.843** | - |  |
+| `siamese` | `copy_staged` | 128 | 65536 | 25.0 | uniform | 15 | ok | 0.082 | **4.286** | 40.1 us / 47.9 us | **4.762** | - |  |
+| `swif` | `copy_staged` | 128 | 65536 | 25.0 | uniform | 15 | ok | 0.004 | **0.217** | 1595.0 us / 1598.2 us | **0.103** | - |  |
+| `siamese` | `copy_staged` | 1024 | 65536 | 10.0 | burst | 32 | ok | 0.037 | **2.215** | 265.0 us / 294.2 us | **4.194** | 19.51 ms / 22.62 ms |  |
+| `swif` | `encode_only` | 1024 | 65536 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0473,enc_mpps=0.0008,rep_p50_us=13370.5) |
 | `siamese` | `copy_staged` | 1024 | 65536 | 10.0 | burst | 256 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 1024 | 65536 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0491,enc_mpps=0.0008,rep_p50_us=13343.3) |
+| `swif` | `encode_only` | 1024 | 65536 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0473,enc_mpps=0.0008,rep_p50_us=13370.5) |
 | `siamese` | `copy_staged` | 1024 | 65536 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 1024 | 65536 | 10.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `ccat` | `copy_staged` | 1024 | 65536 | 10.0 | uniform | 5 | `unsupported_W` | - | - | - | - | - | CCAT_MAX_WINDOW_PACKETS=192 |
-| `siamese` | `copy_staged` | 1024 | 65536 | 10.0 | uniform | 5 | ok | 0.039 | **2.344** | 272.8 us / 309.4 us | **3.214** | - |  |
-| `swif` | `encode_only` | 1024 | 65536 | 10.0 | uniform | 5 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0491,enc_mpps=0.0008,rep_p50_us=13343.3) |
-| `siamese` | `copy_staged` | 1024 | 65536 | 25.0 | burst | 32 | ok | 0.023 | **1.214** | 244.3 us / 279.6 us | **4.377** | 16.98 ms / 26.61 ms |  |
-| `swif` | `encode_only` | 1024 | 65536 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0196,enc_mpps=0.0004,rep_p50_us=13385.9) |
+| `siamese` | `copy_staged` | 1024 | 65536 | 10.0 | uniform | 5 | ok | 0.039 | **2.307** | 275.3 us / 328.2 us | **3.212** | - |  |
+| `swif` | `encode_only` | 1024 | 65536 | 10.0 | uniform | 5 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0473,enc_mpps=0.0008,rep_p50_us=13370.5) |
+| `siamese` | `copy_staged` | 1024 | 65536 | 25.0 | burst | 32 | ok | 0.023 | **1.199** | 242.4 us / 260.1 us | **4.395** | 16.69 ms / 18.27 ms |  |
+| `swif` | `encode_only` | 1024 | 65536 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0188,enc_mpps=0.0004,rep_p50_us=13425.2) |
 | `siamese` | `copy_staged` | 1024 | 65536 | 25.0 | burst | 256 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 1024 | 65536 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0196,enc_mpps=0.0004,rep_p50_us=13385.9) |
+| `swif` | `encode_only` | 1024 | 65536 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0188,enc_mpps=0.0004,rep_p50_us=13425.2) |
 | `siamese` | `copy_staged` | 1024 | 65536 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
 | `swif` | `copy_staged` | 1024 | 65536 | 25.0 | burst | 1024 | `infeasible_window` | - | - | - | - | - | E>=W |
-| `siamese` | `copy_staged` | 1024 | 65536 | 25.0 | uniform | 15 | ok | 0.024 | **1.236** | 245.1 us / 264.7 us | **1.764** | - |  |
-| `swif` | `encode_only` | 1024 | 65536 | 25.0 | uniform | 15 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0196,enc_mpps=0.0004,rep_p50_us=13385.9) |
-| `siamese` | `copy_staged` | 4096 | 65536 | 10.0 | burst | 32 | ok | 0.012 | **0.718** | 1128.5 us / 1262.6 us | **4.169** | 72.60 ms / 84.09 ms |  |
-| `swif` | `encode_only` | 4096 | 65536 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0123,enc_mpps=0.0002,rep_p50_us=53169.7) |
+| `siamese` | `copy_staged` | 1024 | 65536 | 25.0 | uniform | 15 | ok | 0.023 | **1.193** | 261.2 us / 297.7 us | **1.752** | - |  |
+| `swif` | `encode_only` | 1024 | 65536 | 25.0 | uniform | 15 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0188,enc_mpps=0.0004,rep_p50_us=13425.2) |
+| `siamese` | `copy_staged` | 4096 | 65536 | 10.0 | burst | 32 | ok | 0.012 | **0.714** | 1117.4 us / 1149.6 us | **4.172** | 71.80 ms / 73.30 ms |  |
+| `swif` | `encode_only` | 4096 | 65536 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0119,enc_mpps=0.0002,rep_p50_us=56155.6) |
 | `siamese` | `copy_staged` | 4096 | 65536 | 10.0 | burst | 256 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 4096 | 65536 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0123,enc_mpps=0.0002,rep_p50_us=53169.7) |
+| `swif` | `encode_only` | 4096 | 65536 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0119,enc_mpps=0.0002,rep_p50_us=56155.6) |
 | `siamese` | `copy_staged` | 4096 | 65536 | 10.0 | burst | 1024 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 4096 | 65536 | 10.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0123,enc_mpps=0.0002,rep_p50_us=53169.7) |
+| `swif` | `encode_only` | 4096 | 65536 | 10.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0119,enc_mpps=0.0002,rep_p50_us=56155.6) |
 | `ccat` | `copy_staged` | 4096 | 65536 | 10.0 | uniform | 5 | `unsupported_W` | - | - | - | - | - | CCAT_MAX_WINDOW_PACKETS=192 |
-| `siamese` | `copy_staged` | 4096 | 65536 | 10.0 | uniform | 5 | ok | 0.013 | **0.779** | 1143.2 us / 1198.1 us | **1.375** | - |  |
-| `swif` | `encode_only` | 4096 | 65536 | 10.0 | uniform | 5 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0123,enc_mpps=0.0002,rep_p50_us=53169.7) |
-| `siamese` | `copy_staged` | 4096 | 65536 | 25.0 | burst | 32 | ok | 0.006 | **0.311** | 1056.2 us / 1102.4 us | **4.253** | 68.82 ms / 68.95 ms |  |
-| `swif` | `encode_only` | 4096 | 65536 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0049,enc_mpps=0.0001,rep_p50_us=53177.7) |
+| `siamese` | `copy_staged` | 4096 | 65536 | 10.0 | uniform | 5 | ok | 0.013 | **0.777** | 1118.7 us / 1171.4 us | **1.320** | - |  |
+| `swif` | `encode_only` | 4096 | 65536 | 10.0 | uniform | 5 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0119,enc_mpps=0.0002,rep_p50_us=56155.6) |
+| `siamese` | `copy_staged` | 4096 | 65536 | 25.0 | burst | 32 | ok | 0.006 | **0.314** | 1064.7 us / 1113.2 us | **4.264** | 68.71 ms / 73.52 ms |  |
+| `swif` | `encode_only` | 4096 | 65536 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0048,enc_mpps=0.0001,rep_p50_us=56169.2) |
 | `siamese` | `copy_staged` | 4096 | 65536 | 25.0 | burst | 256 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 4096 | 65536 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0049,enc_mpps=0.0001,rep_p50_us=53177.7) |
+| `swif` | `encode_only` | 4096 | 65536 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0048,enc_mpps=0.0001,rep_p50_us=56169.2) |
 | `siamese` | `copy_staged` | 4096 | 65536 | 25.0 | burst | 1024 | `unsupported_burst` | - | - | - | - | - | SIAMESE_kMaximumLossRecoveryCount=255 |
-| `swif` | `encode_only` | 4096 | 65536 | 25.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0049,enc_mpps=0.0001,rep_p50_us=53177.7) |
-| `siamese` | `copy_staged` | 4096 | 65536 | 25.0 | uniform | 15 | ok | 0.007 | **0.354** | 1078.8 us / 1231.8 us | **0.589** | - |  |
-| `swif` | `encode_only` | 4096 | 65536 | 25.0 | uniform | 15 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0049,enc_mpps=0.0001,rep_p50_us=53177.7) |
-| `swif` | `encode_only` | 16384 | 65536 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0031,enc_mpps=0.0001,rep_p50_us=212572.0) |
-| `swif` | `encode_only` | 16384 | 65536 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0031,enc_mpps=0.0001,rep_p50_us=212572.0) |
-| `swif` | `encode_only` | 16384 | 65536 | 10.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0031,enc_mpps=0.0001,rep_p50_us=212572.0) |
+| `swif` | `encode_only` | 4096 | 65536 | 25.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0048,enc_mpps=0.0001,rep_p50_us=56169.2) |
+| `siamese` | `copy_staged` | 4096 | 65536 | 25.0 | uniform | 15 | ok | 0.007 | **0.351** | 1062.4 us / 1112.5 us | **0.583** | - |  |
+| `swif` | `encode_only` | 4096 | 65536 | 25.0 | uniform | 15 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0048,enc_mpps=0.0001,rep_p50_us=56169.2) |
+| `swif` | `encode_only` | 16384 | 65536 | 10.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0030,enc_mpps=0.0000,rep_p50_us=219107.1) |
+| `swif` | `encode_only` | 16384 | 65536 | 10.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0030,enc_mpps=0.0000,rep_p50_us=219107.1) |
+| `swif` | `encode_only` | 16384 | 65536 | 10.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0030,enc_mpps=0.0000,rep_p50_us=219107.1) |
 | `ccat` | `copy_staged` | 16384 | 65536 | 10.0 | uniform | 5 | `unsupported_W` | - | - | - | - | - | CCAT_MAX_WINDOW_PACKETS=192 |
 | `siamese` | `copy_staged` | 16384 | 65536 | 10.0 | uniform | 5 | `unsupported_W` | - | - | - | - | - | SIAMESE_MAX_PACKETS=16000 |
-| `swif` | `encode_only` | 16384 | 65536 | 10.0 | uniform | 5 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0031,enc_mpps=0.0001,rep_p50_us=212572.0) |
-| `swif` | `encode_only` | 16384 | 65536 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0000,rep_p50_us=212654.2) |
-| `swif` | `encode_only` | 16384 | 65536 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0000,rep_p50_us=212654.2) |
-| `swif` | `encode_only` | 16384 | 65536 | 25.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0000,rep_p50_us=212654.2) |
-| `swif` | `encode_only` | 16384 | 65536 | 25.0 | uniform | 15 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0000,rep_p50_us=212654.2) |
+| `swif` | `encode_only` | 16384 | 65536 | 10.0 | uniform | 5 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0030,enc_mpps=0.0000,rep_p50_us=219107.1) |
+| `swif` | `encode_only` | 16384 | 65536 | 25.0 | burst | 32 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0000,rep_p50_us=221694.2) |
+| `swif` | `encode_only` | 16384 | 65536 | 25.0 | burst | 256 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0000,rep_p50_us=221694.2) |
+| `swif` | `encode_only` | 16384 | 65536 | 25.0 | burst | 1024 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0000,rep_p50_us=221694.2) |
+| `swif` | `encode_only` | 16384 | 65536 | 25.0 | uniform | 15 | `skipped_slow` | - | - | - | - | - | swif_O(W^3)+O(N^2*S)_no_eviction_decoder_exceeds_10s;encode_only_measured(enc_gbps=0.0012,enc_mpps=0.0000,rep_p50_us=221694.2) |
 
 ### Mode 2 Multi-Core Scaling (Multi-Stream across Physical Cores)
 
 | Codec | Threads | Placement | Copy Mode | W | S | Repair % | Aggregate Enc Mpps | Aggregate Enc GB/s | Aggregate Dec GB/s |
 |---|---:|---|---|---:|---:|---:|---:|---:|---:|
-| `ccat` | 8 | `ccd_spread` | `copy_staged` | 128 | 1408 | 10.0 | 31.199 | **39.95** | **77.33** |
-| `ccat` | 8 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 28.143 | **36.04** | **68.89** |
-| `ccat` | 32 | `ccd_spread` | `copy_staged` | 128 | 1408 | 10.0 | 53.215 | **68.14** | **138.71** |
-| `ccat` | 32 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 94.135 | **120.54** | **248.38** |
-| `ccat` | 64 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 73.992 | **94.74** | **186.31** |
-| `siamese` | 8 | `ccd_spread` | `copy_staged` | 1024 | 1408 | 10.0 | 23.728 | **30.38** | **41.21** |
-| `siamese` | 8 | `compact` | `copy_staged` | 1024 | 1408 | 10.0 | 18.558 | **23.76** | **31.13** |
-| `siamese` | 32 | `ccd_spread` | `copy_staged` | 1024 | 1408 | 10.0 | 71.740 | **91.84** | **127.19** |
-| `siamese` | 32 | `compact` | `copy_staged` | 1024 | 1408 | 10.0 | 62.389 | **79.87** | **102.20** |
-| `siamese` | 64 | `compact` | `copy_staged` | 1024 | 1408 | 10.0 | 97.370 | **124.65** | **134.10** |
-| `swif` | 8 | `ccd_spread` | `copy_staged` | 128 | 1408 | 10.0 | 2.514 | **3.220** | **0.177** |
-| `swif` | 8 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 2.685 | **3.438** | **0.190** |
-| `swif` | 32 | `ccd_spread` | `copy_staged` | 128 | 1408 | 10.0 | 9.168 | **11.74** | **0.655** |
-| `swif` | 32 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 9.280 | **11.88** | **0.650** |
-| `swif` | 64 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 17.236 | **22.07** | **1.244** |
+| `ccat` | 8 | `ccd_spread` | `copy_staged` | 128 | 1408 | 10.0 | 29.237 | **37.44** | **72.58** |
+| `ccat` | 8 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 25.782 | **33.01** | **65.74** |
+| `ccat` | 32 | `ccd_spread` | `copy_staged` | 128 | 1408 | 10.0 | 56.201 | **71.96** | **145.92** |
+| `ccat` | 32 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 102.033 | **130.65** | **246.02** |
+| `ccat` | 64 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 71.554 | **91.62** | **179.32** |
+| `siamese` | 8 | `ccd_spread` | `copy_staged` | 1024 | 1408 | 10.0 | 23.547 | **30.14** | **40.98** |
+| `siamese` | 8 | `compact` | `copy_staged` | 1024 | 1408 | 10.0 | 18.287 | **23.41** | **31.32** |
+| `siamese` | 32 | `ccd_spread` | `copy_staged` | 1024 | 1408 | 10.0 | 70.760 | **90.58** | **126.16** |
+| `siamese` | 32 | `compact` | `copy_staged` | 1024 | 1408 | 10.0 | 61.629 | **78.90** | **101.59** |
+| `siamese` | 64 | `compact` | `copy_staged` | 1024 | 1408 | 10.0 | 99.856 | **127.83** | **132.87** |
+| `swif` | 8 | `ccd_spread` | `copy_staged` | 128 | 1408 | 10.0 | 2.516 | **3.221** | **0.178** |
+| `swif` | 8 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 2.668 | **3.417** | **0.190** |
+| `swif` | 32 | `ccd_spread` | `copy_staged` | 128 | 1408 | 10.0 | 9.282 | **11.89** | **0.656** |
+| `swif` | 32 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 9.265 | **11.86** | **0.658** |
+| `swif` | 64 | `compact` | `copy_staged` | 128 | 1408 | 10.0 | 17.264 | **22.11** | **1.252** |
 
 ## 5. Fixed-Rate MDS Ceiling Baselines ("Rateless Tax" Sanity Check)
 

@@ -107,6 +107,8 @@ constexpr size_t kChunkParallelMinPlaneBytes = 4096u;
 constexpr uint32_t kMaxKnownWords = 1024u;  // 65536 / 64
 constexpr uint32_t kMaxChunkS1Banks = 4u;
 constexpr uint32_t kMaxS1Banks = 32u;
+constexpr uint32_t kHotEqCap = 64u;
+constexpr uint32_t kHotPrrefCap = 64u;
 
 // Precomputed F_2-linear offset table s_4(omega(16*u)) for u in [0, 15] (`a63-4 Item 3`).
 // Because 16*u < 256, omega(16*u) lies in embedded GF(2^8) and s_4 maps GF(2^8) -> GF(2^8),
@@ -679,6 +681,7 @@ struct EvictionTx {
     ClampedEq* clamped_eqs = nullptr;
     uint32_t num_clamped_eqs = 0u;
     uint32_t max_backups = 0u;
+    uint32_t max_reused_eqs = 0u;
     uint32_t* slot_backup_idx = nullptr;
     uint8_t* slot_backup_planes[4]{};
     uint32_t num_slot_backups = 0u;
@@ -687,10 +690,10 @@ struct EvictionTx {
     uint32_t num_reused_eqs = 0u;
 
     [[nodiscard]] uint32_t avail_reusable_slots() const noexcept {
-        if (!active || num_evicted_eqs == 0u || num_reused_eqs >= max_backups) {
+        if (!active || num_evicted_eqs == 0u || num_reused_eqs >= max_reused_eqs) {
             return 0u;
         }
-        const uint32_t rem = max_backups - num_reused_eqs;
+        const uint32_t rem = max_reused_eqs - num_reused_eqs;
         return (num_evicted_eqs < rem) ? num_evicted_eqs : rem;
     }
 };
@@ -1286,6 +1289,8 @@ struct StreamDecoder::Impl {
     uint32_t num_leaves = 0u;
     bool use_global_q_fold = false;
     uint32_t max_eqs = 0u;
+    uint32_t hot_eq_cap = 0u;
+    uint32_t cold_eq_cap = 0u;
     uint32_t max_s1_chunks = 0u;
     uint32_t s1_bank_count = 0u;
     uint32_t chunk_cache_slots = 0u;
@@ -1293,8 +1298,16 @@ struct StreamDecoder::Impl {
     uint32_t max_m_rref = 0u;
     uint32_t prref_col_cap = 0u;
     uint32_t prref_row_cap = 0u;
+    uint32_t hot_prref_col_cap = 0u;
+    uint32_t hot_prref_row_cap = 0u;
+    size_t hot_prref_a_stride = 0u;
+    size_t hot_prref_t_stride = 0u;
+    size_t cold_prref_a_stride = 0u;
+    size_t cold_prref_t_stride = 0u;
     size_t prref_a_stride = 0u;
     size_t prref_t_stride = 0u;
+    bool has_cold_prref = false;
+    bool prref_is_hot = true;
     size_t stage3_scratch_bytes = 0u;
     size_t min_evict_inner_scratch_bytes = 0u;
     size_t hankel_scratch_budget = 0u;
@@ -1328,11 +1341,18 @@ struct StreamDecoder::Impl {
     uint64_t* leaf_ifft_bits = nullptr;
     uint32_t leaf_ifft_count = 0u;
 
-    // Active equation pool (eq_planes[q] + eq_idx * plane_stride).
+    // NW-1 Hot/Cold split active equation pool:
+    //   [0 .. hot_eq_cap - 1]         -> hot_eq_planes[q] (L2/L3-hot contiguous prefix)
+    //   [hot_eq_cap .. max_eqs - 1]   -> cold_eq_planes[q] (untouched cold tail unless peak > 64)
     Equation* eqs = nullptr;
-    uint8_t* eq_planes[4]{};
+    uint8_t* hot_eq_planes[4]{};
+    uint8_t* cold_eq_planes[4]{};
     uint32_t* active_list = nullptr;
-    uint32_t* free_stack = nullptr;
+    uint32_t hot_free_stack[kHotEqCap]{};
+    uint32_t hot_free_count = 0u;
+    uint32_t* cold_free_stack = nullptr;
+    uint32_t cold_free_count = 0u;
+    uint32_t next_fresh_eq = 0u;
     uint32_t num_active = 0u;
     uint32_t num_free = 0u;
 
@@ -1342,6 +1362,7 @@ struct StreamDecoder::Impl {
     S1Bank s1_banks[kMaxS1Banks]{};
     uint32_t last_anchored_gamma = kInvalidCoord;
     uint32_t learned_coset_step = 0u;
+    bool coset_step_confirmed = false;
     uint32_t cold_direct_gamma = kInvalidCoord;
     uint64_t last_gamma_win_end = 0u;
     uint32_t ema_step_per_gamma = 0u;
@@ -1359,9 +1380,9 @@ struct StreamDecoder::Impl {
     // Pre-allocated S-byte unpack buffer for StreamRecoverCallback.
     uint8_t* unpack_buf = nullptr;
 
-    // Persistent Incremental Byte-Planar SIMD `[A | T]` RREF Cache (Wave B-2B `R2-U1`).
-    // Purely derivable cache of one committed active component (`<= prref_row_cap` independent
-    // pivot rows, `<= prref_col_cap` unknown columns); zero ground-truth state lives here!
+    // Persistent Incremental Byte-Planar SIMD `[A | T]` RREF Cache (Wave B-2B `R2-U1` + NW-1 Hot/Cold):
+    // Active `prref_*` pointers bind to `hot_prref_*` (`<= 64` cols/rows, 16 KiB GF16 / 32 KiB GF32
+    // L1d-hot) by default and promote losslessly to `cold_prref_*` (`<= 512` cols/rows) whenever `E > 64`.
     bool prref_valid = false;
     uint32_t prref_num_cols = 0u;
     uint32_t prref_num_basis = 0u;
@@ -1381,6 +1402,175 @@ struct StreamDecoder::Impl {
     uint32_t* prref_t_hi = nullptr;
     uint32_t* prref_basis_eq_idx = nullptr;
     uint64_t* prref_basis_eq_uid = nullptr;
+
+    uint8_t* hot_prref_A_p[4]{};
+    uint8_t* hot_prref_T_p[4]{};
+    uint64_t* hot_prref_col_seq = nullptr;
+    uint32_t* hot_prref_col_y = nullptr;
+    uint32_t* hot_prref_piv_row_for_col = nullptr;
+    uint32_t* hot_prref_piv_col = nullptr;
+    uint32_t* hot_prref_a_lo = nullptr;
+    uint32_t* hot_prref_a_hi = nullptr;
+    uint32_t* hot_prref_a_nnz = nullptr;
+    uint32_t* hot_prref_t_lo = nullptr;
+    uint32_t* hot_prref_t_hi = nullptr;
+    uint32_t* hot_prref_basis_eq_idx = nullptr;
+    uint64_t* hot_prref_basis_eq_uid = nullptr;
+
+    uint8_t* cold_prref_A_p[4]{};
+    uint8_t* cold_prref_T_p[4]{};
+    uint64_t* cold_prref_col_seq = nullptr;
+    uint32_t* cold_prref_col_y = nullptr;
+    uint32_t* cold_prref_piv_row_for_col = nullptr;
+    uint32_t* cold_prref_piv_col = nullptr;
+    uint32_t* cold_prref_a_lo = nullptr;
+    uint32_t* cold_prref_a_hi = nullptr;
+    uint32_t* cold_prref_a_nnz = nullptr;
+    uint32_t* cold_prref_t_lo = nullptr;
+    uint32_t* cold_prref_t_hi = nullptr;
+    uint32_t* cold_prref_basis_eq_idx = nullptr;
+    uint64_t* cold_prref_basis_eq_uid = nullptr;
+
+    [[nodiscard]] inline uint8_t* eq_plane_row(uint32_t eq_idx, uint32_t q) noexcept {
+        assert(eq_idx < max_eqs && q < q_count);
+        if (eq_idx < hot_eq_cap) [[likely]] {
+            return hot_eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+        }
+        return cold_eq_planes[q] + static_cast<size_t>(eq_idx - hot_eq_cap) * plane_stride;
+    }
+
+    [[nodiscard]] inline const uint8_t* eq_plane_row(uint32_t eq_idx, uint32_t q) const noexcept {
+        assert(eq_idx < max_eqs && q < q_count);
+        if (eq_idx < hot_eq_cap) [[likely]] {
+            return hot_eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+        }
+        return cold_eq_planes[q] + static_cast<size_t>(eq_idx - hot_eq_cap) * plane_stride;
+    }
+
+    [[nodiscard]] inline uint32_t pop_free_eq() noexcept {
+        assert(num_free > 0u);
+        --num_free;
+        if (hot_free_count > 0u) {
+            return hot_free_stack[--hot_free_count];
+        }
+        if (next_fresh_eq < hot_eq_cap) {
+            return next_fresh_eq++;
+        }
+        if (cold_free_count > 0u) {
+            return cold_free_stack[--cold_free_count];
+        }
+        assert(next_fresh_eq < max_eqs);
+        return next_fresh_eq++;
+    }
+
+    inline void push_free_eq(uint32_t idx) noexcept {
+        assert(idx < next_fresh_eq);
+        if (idx < hot_eq_cap) {
+            assert(hot_free_count < hot_eq_cap);
+            hot_free_stack[hot_free_count++] = idx;
+        } else {
+            assert(cold_free_count < cold_eq_cap);
+            cold_free_stack[cold_free_count++] = idx;
+        }
+        ++num_free;
+    }
+
+    inline void remove_free_eq_if_present(uint32_t idx) noexcept {
+        if (idx < hot_eq_cap) {
+            for (uint32_t f = 0u; f < hot_free_count; ++f) {
+                if (hot_free_stack[f] == idx) {
+                    hot_free_stack[f] = hot_free_stack[--hot_free_count];
+                    --num_free;
+                    return;
+                }
+            }
+        } else {
+            for (uint32_t f = 0u; f < cold_free_count; ++f) {
+                if (cold_free_stack[f] == idx) {
+                    cold_free_stack[f] = cold_free_stack[--cold_free_count];
+                    --num_free;
+                    return;
+                }
+            }
+        }
+    }
+
+    void bind_prref_storage(bool use_hot) noexcept {
+        const bool hot = use_hot || !has_cold_prref;
+        prref_is_hot = hot;
+        prref_a_stride = hot ? hot_prref_a_stride : cold_prref_a_stride;
+        prref_t_stride = hot ? hot_prref_t_stride : cold_prref_t_stride;
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            prref_A_p[q] = hot ? hot_prref_A_p[q] : cold_prref_A_p[q];
+            prref_T_p[q] = hot ? hot_prref_T_p[q] : cold_prref_T_p[q];
+        }
+        prref_col_seq = hot ? hot_prref_col_seq : cold_prref_col_seq;
+        prref_col_y = hot ? hot_prref_col_y : cold_prref_col_y;
+        prref_piv_row_for_col = hot ? hot_prref_piv_row_for_col : cold_prref_piv_row_for_col;
+        prref_piv_col = hot ? hot_prref_piv_col : cold_prref_piv_col;
+        prref_a_lo = hot ? hot_prref_a_lo : cold_prref_a_lo;
+        prref_a_hi = hot ? hot_prref_a_hi : cold_prref_a_hi;
+        prref_a_nnz = hot ? hot_prref_a_nnz : cold_prref_a_nnz;
+        prref_t_lo = hot ? hot_prref_t_lo : cold_prref_t_lo;
+        prref_t_hi = hot ? hot_prref_t_hi : cold_prref_t_hi;
+        prref_basis_eq_idx = hot ? hot_prref_basis_eq_idx : cold_prref_basis_eq_idx;
+        prref_basis_eq_uid = hot ? hot_prref_basis_eq_uid : cold_prref_basis_eq_uid;
+    }
+
+    void promote_hot_prref_to_cold() noexcept {
+        if (!prref_is_hot || !has_cold_prref) {
+            return;
+        }
+        assert(prref_num_cols <= hot_prref_col_cap);
+        assert(prref_rank <= hot_prref_row_cap);
+        assert(prref_num_basis <= hot_prref_row_cap);
+        for (uint32_t q = 0u; q < q_count; ++q) {
+            for (uint32_t r = 0u; r < prref_rank; ++r) {
+                uint8_t* dst_a = cold_prref_A_p[q] + static_cast<size_t>(r) * cold_prref_a_stride;
+                const uint8_t* src_a =
+                    hot_prref_A_p[q] + static_cast<size_t>(r) * hot_prref_a_stride;
+                std::memcpy(dst_a, src_a, hot_prref_a_stride);
+                if (cold_prref_a_stride > hot_prref_a_stride) {
+                    std::memset(dst_a + hot_prref_a_stride,
+                                0,
+                                cold_prref_a_stride - hot_prref_a_stride);
+                }
+                uint8_t* dst_t = cold_prref_T_p[q] + static_cast<size_t>(r) * cold_prref_t_stride;
+                const uint8_t* src_t =
+                    hot_prref_T_p[q] + static_cast<size_t>(r) * hot_prref_t_stride;
+                std::memcpy(dst_t, src_t, hot_prref_t_stride);
+                if (cold_prref_t_stride > hot_prref_t_stride) {
+                    std::memset(dst_t + hot_prref_t_stride,
+                                0,
+                                cold_prref_t_stride - hot_prref_t_stride);
+                }
+            }
+        }
+        if (prref_num_cols > 0u) {
+            std::memcpy(cold_prref_col_seq, hot_prref_col_seq, prref_num_cols * sizeof(uint64_t));
+            std::memcpy(cold_prref_col_y, hot_prref_col_y, prref_num_cols * sizeof(uint32_t));
+            std::memcpy(cold_prref_piv_row_for_col,
+                        hot_prref_piv_row_for_col,
+                        prref_num_cols * sizeof(uint32_t));
+        }
+        if (prref_rank > 0u) {
+            std::memcpy(cold_prref_piv_col, hot_prref_piv_col, prref_rank * sizeof(uint32_t));
+            std::memcpy(cold_prref_a_lo, hot_prref_a_lo, prref_rank * sizeof(uint32_t));
+            std::memcpy(cold_prref_a_hi, hot_prref_a_hi, prref_rank * sizeof(uint32_t));
+            std::memcpy(cold_prref_a_nnz, hot_prref_a_nnz, prref_rank * sizeof(uint32_t));
+            std::memcpy(cold_prref_t_lo, hot_prref_t_lo, prref_rank * sizeof(uint32_t));
+            std::memcpy(cold_prref_t_hi, hot_prref_t_hi, prref_rank * sizeof(uint32_t));
+        }
+        if (prref_num_basis > 0u) {
+            std::memcpy(cold_prref_basis_eq_idx,
+                        hot_prref_basis_eq_idx,
+                        prref_num_basis * sizeof(uint32_t));
+            std::memcpy(cold_prref_basis_eq_uid,
+                        hot_prref_basis_eq_uid,
+                        prref_num_basis * sizeof(uint64_t));
+        }
+        bind_prref_storage(false);
+    }
 
     // ------------------------------------------------------------------------
     // Ring-Buffer Bitset, Residual Consistency & Horizon Helpers
@@ -1474,8 +1664,8 @@ struct StreamDecoder::Impl {
         CHEETAH_STREAM_DECODER_DIAG_INC(kDiagLeafRawReversions);
     }
 
-    // Const-safe zero-mutation source unpack supporting both RAW and in-place IFFT4 leaves
-    // (both local GF(2^8) IFFT4 and Wave D `4B.4` global-coordinate GF(2^16)/GF(2^32) IFFT4).
+    // Const-safe zero-mutation source unpack supporting RAW and intact in-place IFFT4 leaves
+    // (both local GF(2^8) and Wave D `4B.4` global!).
     void unpack_slot_to_bytes(uint32_t slot, uint8_t* out_data) const noexcept {
         const uint32_t lf = slot >> kStreamCosetLogSize;
         if (!leaf_is_ifft(lf)) {
@@ -1511,9 +1701,9 @@ struct StreamDecoder::Impl {
             for (size_t pos = 0u; pos < l_bytes; pos += 256u) {
                 const size_t chunk = (l_bytes - pos < 256u) ? (l_bytes - pos) : 256u;
                 for (uint32_t j = 0u; j < kStreamCosetSize; ++j) {
-                    const size_t row_off = static_cast<size_t>(leaf_slot0 + j) * plane_stride + pos;
+                    const size_t roff = static_cast<size_t>(leaf_slot0 + j) * plane_stride + pos;
                     for (uint32_t q = 0u; q < q_count; ++q) {
-                        src_ptrs[q][j] = src_planes[q] + row_off;
+                        src_ptrs[q][j] = src_planes[q] + roff;
                     }
                 }
                 const ConstPlaneRows src_rows =
@@ -1565,9 +1755,8 @@ struct StreamDecoder::Impl {
     }
 
     [[nodiscard]] bool is_eq_residual_zero(uint32_t eq_idx) const noexcept {
-        const size_t off = static_cast<size_t>(eq_idx) * plane_stride;
         for (uint32_t q = 0u; q < q_count; ++q) {
-            if (!is_buffer_zero(eq_planes[q] + off, l_bytes)) {
+            if (!is_buffer_zero(eq_plane_row(eq_idx, q), l_bytes)) {
                 return false;
             }
         }
@@ -1575,10 +1764,8 @@ struct StreamDecoder::Impl {
     }
 
     [[nodiscard]] bool are_eq_residuals_equal(uint32_t eq_a, uint32_t eq_b) const noexcept {
-        const size_t off_a = static_cast<size_t>(eq_a) * plane_stride;
-        const size_t off_b = static_cast<size_t>(eq_b) * plane_stride;
         for (uint32_t q = 0u; q < q_count; ++q) {
-            if (std::memcmp(eq_planes[q] + off_a, eq_planes[q] + off_b, l_bytes) != 0) {
+            if (std::memcmp(eq_plane_row(eq_a, q), eq_plane_row(eq_b, q), l_bytes) != 0) {
                 return false;
             }
         }
@@ -1809,6 +1996,7 @@ struct StreamDecoder::Impl {
         prref_rank = 0u;
         prref_min_col_seq = 0u;
         prref_max_col_seq = 0u;
+        bind_prref_storage(true);
     }
 
     void assign_fresh_eq_uid(Equation& e) noexcept {
@@ -1825,7 +2013,7 @@ struct StreamDecoder::Impl {
         if (num_free == 0u) {
             return kInvalidCoord;
         }
-        const uint32_t idx = free_stack[--num_free];
+        const uint32_t idx = pop_free_eq();
         Equation& e = eqs[idx];
         e.active = 1u;
         e.in_deg1 = 0u;
@@ -1961,10 +2149,9 @@ struct StreamDecoder::Impl {
         }
         const uint32_t r_idx = ev.num_reused_eqs++;
         ev.reused_eqs[r_idx] = ReusedEqBackup{idx, eqs[idx]};
-        const size_t src_off = static_cast<size_t>(idx) * plane_stride;
         const size_t dst_off = static_cast<size_t>(r_idx) * plane_stride;
         for (uint32_t q = 0u; q < q_count; ++q) {
-            std::memcpy(ev.reused_eq_planes[q] + dst_off, eq_planes[q] + src_off, l_bytes);
+            std::memcpy(ev.reused_eq_planes[q] + dst_off, eq_plane_row(idx, q), l_bytes);
         }
         Equation& e = eqs[idx];
         e.active = 1u;
@@ -2006,7 +2193,7 @@ struct StreamDecoder::Impl {
             e.tentative = 0u;
             e.ev_clamped = 0u;
             e.tx_locked = 0u;
-            free_stack[num_free++] = idx;
+            push_free_eq(idx);
         }
         if (num_active == 0u && active_tx == nullptr) {
             max_active_win_end = 0u;
@@ -2196,7 +2383,7 @@ struct StreamDecoder::Impl {
             e.tmp_mark = 0u;
             e.ev_clamped = 0u;
             e.tx_locked = 0u;
-            free_stack[num_free++] = idx;
+            push_free_eq(idx);
         }
         ev.num_evicted_eqs = 0u;
         ev.num_clamped_eqs = 0u;
@@ -2242,18 +2429,12 @@ struct StreamDecoder::Impl {
         // 2. Restore any reused evicted equation slots (tentative users already retired).
         for (uint32_t k = ev.num_reused_eqs; k-- > 0u;) {
             const uint32_t idx = ev.reused_eqs[k].eq_idx;
-            // Remove idx from free_stack if tentative retirement pushed it there!
-            for (uint32_t f = 0u; f < num_free; ++f) {
-                if (free_stack[f] == idx) {
-                    free_stack[f] = free_stack[--num_free];
-                    break;
-                }
-            }
+            // Remove idx from free stack if tentative retirement pushed it there!
+            remove_free_eq_if_present(idx);
             eqs[idx] = ev.reused_eqs[k].meta;
-            const size_t dst_off = static_cast<size_t>(idx) * plane_stride;
             const size_t src_off = static_cast<size_t>(k) * plane_stride;
             for (uint32_t q = 0u; q < q_count; ++q) {
-                std::memcpy(eq_planes[q] + dst_off, ev.reused_eq_planes[q] + src_off, l_bytes);
+                std::memcpy(eq_plane_row(idx, q), ev.reused_eq_planes[q] + src_off, l_bytes);
             }
             eqs[idx].active = 1u;
             eqs[idx].in_deg1 = 0u;
@@ -2389,8 +2570,8 @@ struct StreamDecoder::Impl {
         }
 
         // 2. Evict ring slots in [old_min, new_min) (payloads stay intact unless backed up!).
-        //    Before partially evicting an intact IFFT4 leaf straddling `new_min`, revert that
-        //    leaf to RAW in-place so retained suffix packets stay exact and rollback-safe!
+        //    Before partially evicting an intact IFFT4 leaf straddling `new_min`, revert it to
+        //    RAW so remaining slots stay directly readable (`a63-4 Item 3`).
         if ((new_min & (kStreamCosetSize - 1u)) != 0u && (new_min - old_min) < ring_cap) {
             const uint32_t split_lf =
                 static_cast<uint32_t>((new_min & ring_mask) >> kStreamCosetLogSize);
@@ -3987,6 +4168,36 @@ struct StreamDecoder::Impl {
                         dst_b[q][0] = cur.planes[q];
                     }
                     fold_leaves_into_banks(dst_b, 1u, src_l, k_batch, lams);
+                    // NW-1c: When `src_planes` exceeds L2 (> 1 MiB) yet fits within a per-core L3
+                    // slice (<= 4 MiB, e.g. W = 512..1024 at S = 1200..1408), revert exiting intact
+                    // IFFT4 leaves (`rop.base < win_start`) to RAW immediately while all 16 rows are
+                    // L1d-hot from `fold_leaves_into_banks`, provided no predicted future bank still
+                    // holds `(rop.lf, rop.base)`. Below 1 MiB the ring stays L2-hot; above 4 MiB
+                    // dirtying exiting leaves early adds DRAM writebacks on multi-stream workloads
+                    // (`ring_cap - W` packets before `pack` overwrites).
+                    const size_t ring_bytes =
+                        static_cast<size_t>(ring_cap) * plane_stride *
+                        static_cast<size_t>(FieldOps<GF>::kPlanes);
+                    if (ring_bytes > (size_t{1u} << 20u) && ring_bytes <= (size_t{4u} << 20u)) {
+                        for (uint32_t rk = 0u; rk < k_batch; ++rk) {
+                            const GlobalLeafOp& rop = rem_ops[idx - k_batch + rk];
+                            if (rop.base < win_start && leaf_is_ifft(rop.lf)) {
+                                bool needed_by_future = false;
+                                for (uint32_t b = 1u; b < s1_bank_count; ++b) {
+                                    const S1Bank& sb = s1_banks[b];
+                                    if (sb.gamma_coord != kInvalidCoord &&
+                                        bank_has_lf(sb, rop.lf) &&
+                                        sb.leaf_base_seqs[rop.lf] == rop.base) {
+                                        needed_by_future = true;
+                                        break;
+                                    }
+                                }
+                                if (!needed_by_future) {
+                                    ensure_leaf_raw(rop.lf);
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 // Single damaged (or raw) eviction via `leaf_tmp`.
@@ -4369,29 +4580,51 @@ struct StreamDecoder::Impl {
             if (gamma_coord >= kAnchorBit && gamma_coord < (kAnchorBit << 1u)) {
                 const uint32_t cur_slot = (gamma_coord ^ kAnchorBit) >> kStreamCosetLogSize;
                 if (last_anchored_gamma != kInvalidCoord && gamma_coord != last_anchored_gamma) {
-                    const uint32_t prev_slot =
-                        (last_anchored_gamma ^ kAnchorBit) >> kStreamCosetLogSize;
-                    const uint32_t delta = (cur_slot - prev_slot) & kCosetMask;
-                    if ((delta & 1u) != 0u) {
-                        learned_coset_step = delta;
-                    }
-                    if (win_end > last_gamma_win_end) {
-                        const uint64_t step_we = win_end - last_gamma_win_end;
-                        if (step_we >= 16u && step_we <= cfg.window_size) {
-                            ema_step_per_gamma =
-                                (ema_step_per_gamma == 0u)
-                                    ? static_cast<uint32_t>(step_we)
-                                    : static_cast<uint32_t>(
-                                          (static_cast<uint64_t>(ema_step_per_gamma) * 3u +
-                                           step_we + 2u) >>
-                                          2u);
+                    // Ignore out-of-order regressing repairs (`win_end < last_gamma_win_end`)
+                    // so late packets from older cosets never corrupt learned step or EMA!
+                    if (win_end >= last_gamma_win_end) {
+                        const uint32_t prev_slot =
+                            (last_anchored_gamma ^ kAnchorBit) >> kStreamCosetLogSize;
+                        const uint32_t delta = (cur_slot - prev_slot) & kCosetMask;
+                        uint32_t skipped_cosets = 1u;
+                        if ((learned_coset_step & 1u) != 0u) {
+                            if (delta == learned_coset_step) {
+                                coset_step_confirmed = true;
+                            } else if (coset_step_confirmed || ((delta & 1u) == 0u)) {
+                                for (uint32_t k = 2u; k <= 8u; ++k) {
+                                    if (((k * learned_coset_step) & kCosetMask) == delta) {
+                                        skipped_cosets = k;
+                                        break;
+                                    }
+                                }
+                            }
                         }
+                        if (skipped_cosets == 1u && (delta & 1u) != 0u) {
+                            if (delta != learned_coset_step) {
+                                coset_step_confirmed = false;
+                            }
+                            learned_coset_step = delta;
+                        }
+                        if (win_end > last_gamma_win_end) {
+                            const uint64_t step_we =
+                                (win_end - last_gamma_win_end) / skipped_cosets;
+                            if (step_we >= 16u && step_we <= cfg.window_size) {
+                                ema_step_per_gamma =
+                                    (ema_step_per_gamma == 0u)
+                                        ? static_cast<uint32_t>(step_we)
+                                        : static_cast<uint32_t>(
+                                              (static_cast<uint64_t>(ema_step_per_gamma) * 3u +
+                                               step_we + 2u) >>
+                                              2u);
+                            }
+                        }
+                        last_gamma_win_end = win_end;
+                        last_anchored_gamma = gamma_coord;
                     }
-                    last_gamma_win_end = win_end;
                 } else if (last_anchored_gamma == kInvalidCoord) {
                     last_gamma_win_end = win_end;
+                    last_anchored_gamma = gamma_coord;
                 }
-                last_anchored_gamma = gamma_coord;
                 if ((learned_coset_step & 1u) != 0u) {
                     // `learned_coset_step` is odd and `s1_bank_count <= 32 < 2048 <= kCosetMask+1`,
                     // so `(cur_slot + s * learned_coset_step) & kCosetMask` is provably unique!
@@ -5175,7 +5408,7 @@ struct StreamDecoder::Impl {
                 const GF coeff = FieldOps<GF>::inv(FieldOps<GF>::add(x_e, y_seq));
                 uint8_t* dst_p[4]{};
                 for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                    dst_p[q] = eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                    dst_p[q] = eq_plane_row(eq_idx, q);
                 }
                 FieldOps<GF>::mul_add_row(kt, dst_p, src_p, coeff, l_bytes);
                 --e.deg;
@@ -5236,9 +5469,8 @@ struct StreamDecoder::Impl {
 #endif
             uint8_t* dst_ptrs[4][kEqBatch]{};
             for (uint32_t b = 0u; b < batch_n; ++b) {
-                const size_t off_eq = static_cast<size_t>(batch_eqs[b]) * plane_stride;
                 for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                    dst_ptrs[q][b] = eq_planes[q] + off_eq;
+                    dst_ptrs[q][b] = eq_plane_row(batch_eqs[b], q);
                 }
             }
             PlaneRows dst_rows =
@@ -5326,7 +5558,7 @@ struct StreamDecoder::Impl {
                 uint8_t* dst_p[4]{};
                 const uint8_t* src_p[4]{};
                 for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                    dst_p[q] = eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                    dst_p[q] = eq_plane_row(eq_idx, q);
                     src_p[q] = src_planes[q] + static_cast<size_t>(slot) * plane_stride;
                 }
                 FieldOps<GF>::mul_add_row(kt, dst_p, src_p, coeff, l_bytes);
@@ -5486,7 +5718,7 @@ struct StreamDecoder::Impl {
         const GF x_e = static_cast<GF>(e.x_elem);
         uint8_t* dst_single[4][1]{};
         for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-            dst_single[q][0] = eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+            dst_single[q][0] = eq_plane_row(eq_idx, q);
         }
 
         if (hit_count == 1u) {
@@ -5600,9 +5832,8 @@ struct StreamDecoder::Impl {
                 tmp_allocated = true;
             }
             CHEETAH_STREAM_DECODER_DIAG_INC(kDiagVerifyOuterEqChecked);
-            const size_t eq_off = static_cast<size_t>(eq_idx) * plane_stride;
             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                std::memcpy(tmp_p[q], eq_planes[q] + eq_off, l_bytes);
+                std::memcpy(tmp_p[q], eq_plane_row(eq_idx, q), l_bytes);
             }
 
             const GF x_e = static_cast<GF>(e.x_elem);
@@ -5670,6 +5901,7 @@ struct StreamDecoder::Impl {
     Status run_deg1_peeling(Deg1Queue& deg1_q,
                             uint64_t* newly_recovered,
                             uint32_t& num_newly_recovered,
+                            uint32_t newly_recovered_cap,
                             Workspace& scratch,
                             ParallelForFn parallel_for) noexcept {
         // Seed any live deg-1 equations in the current active set.
@@ -5712,7 +5944,7 @@ struct StreamDecoder::Impl {
             const uint8_t* src_p[4]{};
             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
                 dst_p[q] = src_planes[q] + static_cast<size_t>(dst_slot) * plane_stride;
-                src_p[q] = eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                src_p[q] = eq_plane_row(eq_idx, q);
             }
             FieldOps<GF>::scale_row(kt, dst_p, src_p, scale, l_bytes);
 
@@ -5750,7 +5982,8 @@ struct StreamDecoder::Impl {
             ++stats.stage3_deg1_peels;
             ++stats.packets_recovered;
             const uint32_t wave_start = num_newly_recovered;
-            if (num_newly_recovered < ring_cap) {
+            assert(num_newly_recovered < newly_recovered_cap);
+            if (num_newly_recovered < newly_recovered_cap) {
                 newly_recovered[num_newly_recovered++] = u_seq;
             }
             const uint32_t wave_cnt = num_newly_recovered - wave_start;
@@ -6494,13 +6727,11 @@ struct StreamDecoder::Impl {
                                                                 eqs[eq_idx].repair_coord & 0xFFu;
                                                             const size_t dst_off =
                                                                 row_off + static_cast<size_t>(slot) * r3_sw;
-                                                            const size_t src_off =
-                                                                static_cast<size_t>(eq_idx) * plane_stride + b0;
                                                             std::memcpy(r3_buf0 + dst_off,
-                                                                        eq_planes[0] + src_off,
+                                                                        eq_plane_row(eq_idx, 0u) + b0,
                                                                         slab_len);
                                                             std::memcpy(r3_buf1 + dst_off,
-                                                                        eq_planes[1] + src_off,
+                                                                        eq_plane_row(eq_idx, 1u) + b0,
                                                                         slab_len);
                                                         }
                                                         const uint16_t sc = r3_q_col_s[m4];
@@ -6525,16 +6756,15 @@ struct StreamDecoder::Impl {
                                                                 eqs[eq_idx].repair_coord & 0xFFu;
                                                             const size_t dst_off =
                                                                 row_off + static_cast<size_t>(slot) * r3_sw;
-                                                            const size_t src_off =
-                                                                static_cast<size_t>(eq_idx) * plane_stride + b0;
                                                             uint8_t* dp[4] = {r3_buf0 + dst_off,
                                                                               r3_buf1 + dst_off,
                                                                               nullptr,
                                                                               nullptr};
-                                                            const uint8_t* sp[4] = {eq_planes[0] + src_off,
-                                                                                    eq_planes[1] + src_off,
-                                                                                    nullptr,
-                                                                                    nullptr};
+                                                            const uint8_t* sp[4] = {
+                                                                eq_plane_row(eq_idx, 0u) + b0,
+                                                                eq_plane_row(eq_idx, 1u) + b0,
+                                                                nullptr,
+                                                                nullptr};
                                                             FieldOps<uint16_t>::scale_row(
                                                                 kt, dp, sp, r3_col_s[a], slab_len);
                                                         }
@@ -6946,9 +7176,6 @@ struct StreamDecoder::Impl {
                                                         const size_t dst_off =
                                                             m_off +
                                                             static_cast<size_t>(slot_q) * s_str;
-                                                        const size_t src_off =
-                                                            static_cast<size_t>(eq_idx) * plane_stride +
-                                                            b0;
                                                         const GF sc =
                                                             full_both_4 ? r2_q_col_s[m] : r2_col_s[a];
                                                         if (sc == GF{1u}) {
@@ -6956,7 +7183,7 @@ struct StreamDecoder::Impl {
                                                                  q < FieldOps<GF>::kPlanes;
                                                                  ++q) {
                                                                 std::memcpy(c_all[q] + dst_off,
-                                                                            eq_planes[q] + src_off,
+                                                                            eq_plane_row(eq_idx, q) + b0,
                                                                             slab_len);
                                                             }
                                                         } else {
@@ -6966,7 +7193,7 @@ struct StreamDecoder::Impl {
                                                                  q < FieldOps<GF>::kPlanes;
                                                                  ++q) {
                                                                 dst_r[q] = c_all[q] + dst_off;
-                                                                src_r[q] = eq_planes[q] + src_off;
+                                                                src_r[q] = eq_plane_row(eq_idx, q) + b0;
                                                             }
                                                             FieldOps<GF>::scale_row(
                                                                 kt, dst_r, src_r, sc, slab_len);
@@ -7481,12 +7708,10 @@ struct StreamDecoder::Impl {
                             const uint32_t slot_q = eqs[eq_idx].repair_coord & coset_mask;
                             const size_t dst_row_off =
                                 m_off + static_cast<size_t>(slot_q) * s_stride;
-                            const size_t src_row_off =
-                                static_cast<size_t>(eq_idx) * plane_stride + b0;
                             if (full_both) {
                                 for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
                                     std::memcpy(c_buf[q] + dst_row_off,
-                                                eq_planes[q] + src_row_off,
+                                                eq_plane_row(eq_idx, q) + b0,
                                                 slab_len);
                                 }
                             } else {
@@ -7494,7 +7719,7 @@ struct StreamDecoder::Impl {
                                 const uint8_t* src_r[4]{};
                                 for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
                                     dst_r[q] = c_buf[q] + dst_row_off;
-                                    src_r[q] = eq_planes[q] + src_row_off;
+                                    src_r[q] = eq_plane_row(eq_idx, q) + b0;
                                 }
                                 FieldOps<GF>::scale_row(kt, dst_r, src_r, col_scale[a], slab_len);
                             }
@@ -7755,7 +7980,7 @@ struct StreamDecoder::Impl {
                 for (uint32_t a = 0u; a < na; ++a) {
                     const uint32_t eq_idx = chosen_eqs[a0 + a];
                     for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                        src_ptrs[q][a] = eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                        src_ptrs[q][a] = eq_plane_row(eq_idx, q);
                     }
                 }
                 ConstPlaneRows src_rows =
@@ -7982,7 +8207,7 @@ struct StreamDecoder::Impl {
                     tile_vec[j] = planar_get_elem<GF>(T_p, t_off, j0 + j);
                     const uint32_t eq_idx = comp_eqs[j0 + j].eq_idx;
                     for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                        src_ptrs[q][j] = eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                        src_ptrs[q][j] = eq_plane_row(eq_idx, q);
                     }
                 }
                 ConstPlaneRows src_rows =
@@ -8015,16 +8240,29 @@ struct StreamDecoder::Impl {
                                          Deg1Queue& deg1_q,
                                          uint64_t* newly_recovered,
                                          uint32_t& num_newly_recovered,
+                                         uint32_t newly_recovered_cap,
                                          bool& made_progress,
                                          bool& retired_any,
                                          Workspace& scratch,
                                          ParallelForFn parallel_for,
                                          bool* out_deferred_dep = nullptr) noexcept {
+        assert(E > 0u);
         made_progress = false;
         retired_any = false;
         if (out_deferred_dep != nullptr) {
             *out_deferred_dep = false;
         }
+        // NW-1 Hot/Cold Persistent RREF storage routing:
+        //   - Keep `E <= 64` components in L1d-hot `hot_prref_*` (`16 KiB` GF16 / `32 KiB` GF32;
+        //     `0` cold pages touched!). Because `prref_rank <= min(E, m) <= min(hot_prref_col_cap,
+        //     prref_row_cap) == hot_prref_row_cap`, checking `E <= hot_prref_col_cap` keeps
+        //     `E <= 64` hot even when `max_active_repairs < 64`.
+        //   - Allocate scratch with target strides BEFORE any `prref` mutation so a
+        //     `WorkspaceTooSmall` or disjoint cache miss never dirties `cold_prref_*` pages, and
+        //     promote `hot -> cold` ONLY on a verified `cache_hit` (`kDiagPrrefRebuilds` preserved!).
+        const bool want_hot = !has_cold_prref || (E <= hot_prref_col_cap);
+        const size_t dst_a_stride = want_hot ? hot_prref_a_stride : cold_prref_a_stride;
+        const size_t dst_t_stride = want_hot ? hot_prref_t_stride : cold_prref_t_stride;
         Workspace::Scope scope(scratch);
 
         uint8_t* seen_u = scratch.alloc_zeroed<uint8_t>(E);
@@ -8046,8 +8284,8 @@ struct StreamDecoder::Impl {
              row_invs != nullptr && singleton_rows != nullptr && solved_seqs != nullptr &&
              sort_idx != nullptr && sorted_srows != nullptr);
         for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes && alloc_ok; ++q) {
-            wA_p[q] = scratch.alloc<uint8_t>(prref_a_stride, kWorkspaceAlignment);
-            wT_p[q] = scratch.alloc<uint8_t>(prref_t_stride, kWorkspaceAlignment);
+            wA_p[q] = scratch.alloc<uint8_t>(dst_a_stride, kWorkspaceAlignment);
+            wT_p[q] = scratch.alloc<uint8_t>(dst_t_stride, kWorkspaceAlignment);
             if (wA_p[q] == nullptr || wT_p[q] == nullptr) {
                 alloc_ok = false;
             }
@@ -8111,6 +8349,11 @@ struct StreamDecoder::Impl {
         }
 
         if (cache_hit) {
+            assert(!(!prref_is_hot && want_hot));
+            if (prref_is_hot && !want_hot) {
+                promote_hot_prref_to_cold();
+            }
+            assert(prref_a_stride == dst_a_stride && prref_t_stride == dst_t_stride);
             CHEETAH_STREAM_DECODER_DIAG_INC(kDiagPrrefHits);
             // Append newly seen unknown columns to the right of existing columns (all existing rows
             // already hold strictly zero bytes in `[old_num_cols, prref_a_stride)`!).
@@ -8127,6 +8370,7 @@ struct StreamDecoder::Impl {
             prref_max_col_seq = u_seqs[E - 1u];
         } else {
             invalidate_prref();
+            bind_prref_storage(want_hot);
             CHEETAH_STREAM_DECODER_DIAG_INC(kDiagPrrefRebuilds);
             prref_num_cols = E;
             prref_min_col_seq = u_seqs[0];
@@ -8172,9 +8416,7 @@ struct StreamDecoder::Impl {
                 if (check_p[q] == nullptr) {
                     return Status::WorkspaceTooSmall;
                 }
-                std::memcpy(check_p[q],
-                            eq_planes[q] + static_cast<size_t>(dep_eq) * plane_stride,
-                            l_bytes);
+                std::memcpy(check_p[q], eq_plane_row(dep_eq, q), l_bytes);
             }
             if (wT_lo < wT_hi) {
                 uint8_t* dst_single[4][1]{};
@@ -8194,7 +8436,7 @@ struct StreamDecoder::Impl {
                         tile_vec[j] = planar_get_elem<GF>(wT_p, 0u, j0 + j);
                         const uint32_t b_eq = prref_basis_eq_idx[j0 + j];
                         for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                            src_ptrs[q][j] = eq_planes[q] + static_cast<size_t>(b_eq) * plane_stride;
+                            src_ptrs[q][j] = eq_plane_row(b_eq, q);
                         }
                     }
                     ConstPlaneRows src_rows =
@@ -8488,8 +8730,7 @@ struct StreamDecoder::Impl {
                         for (uint32_t j = 0u; j < nj; ++j) {
                             const uint32_t eq_idx = prref_basis_eq_idx[j0 + j];
                             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                src_ptrs[q][j] =
-                                    eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                                src_ptrs[q][j] = eq_plane_row(eq_idx, q);
                             }
                         }
                         ConstPlaneRows src_rows =
@@ -8553,7 +8794,8 @@ struct StreamDecoder::Impl {
             for (uint32_t s = 0u; s < num_singletons; ++s) {
                 mark_slot_known(solved_seqs[s]);
                 ++stats.packets_recovered;
-                if (num_newly_recovered < ring_cap) {
+                assert(num_newly_recovered < newly_recovered_cap);
+                if (num_newly_recovered < newly_recovered_cap) {
                     newly_recovered[num_newly_recovered++] = solved_seqs[s];
                 }
             }
@@ -8595,6 +8837,7 @@ struct StreamDecoder::Impl {
                               Deg1Queue& deg1_q,
                               uint64_t* newly_recovered,
                               uint32_t& num_newly_recovered,
+                              uint32_t newly_recovered_cap,
                               bool& made_progress,
                               bool& retired_any,
                               Workspace& scratch,
@@ -8609,6 +8852,7 @@ struct StreamDecoder::Impl {
                                                      deg1_q,
                                                      newly_recovered,
                                                      num_newly_recovered,
+                                                     newly_recovered_cap,
                                                      made_progress,
                                                      retired_any,
                                                      scratch,
@@ -8779,7 +9023,7 @@ struct StreamDecoder::Impl {
                         for (uint32_t j = 0u; j < nj; ++j) {
                             const uint32_t eq_idx = comp_eqs[j0 + j].eq_idx;
                             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                src_ptrs[q][j] = eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                                src_ptrs[q][j] = eq_plane_row(eq_idx, q);
                             }
                         }
                         ConstPlaneRows src_rows =
@@ -8857,7 +9101,8 @@ struct StreamDecoder::Impl {
             for (uint32_t s = 0u; s < num_singletons; ++s) {
                 mark_slot_known(solved_seqs[s]);
                 ++stats.packets_recovered;
-                if (num_newly_recovered < ring_cap) {
+                assert(num_newly_recovered < newly_recovered_cap);
+                if (num_newly_recovered < newly_recovered_cap) {
                     newly_recovered[num_newly_recovered++] = solved_seqs[s];
                 }
             }
@@ -8906,6 +9151,7 @@ struct StreamDecoder::Impl {
                                        Deg1Queue& deg1_q,
                                        uint64_t* newly_recovered,
                                        uint32_t& num_newly_recovered,
+                                       uint32_t newly_recovered_cap,
                                        bool& made_progress,
                                        bool& retired_any,
                                        Workspace& scratch,
@@ -9293,7 +9539,7 @@ struct StreamDecoder::Impl {
                 for (uint32_t j = 0u; j < nj; ++j) {
                     const uint32_t eq_idx = r2_descs[j0 + j].eq_idx;
                     for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                        src_ptrs[q][j] = eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                        src_ptrs[q][j] = eq_plane_row(eq_idx, q);
                     }
                 }
                 ConstPlaneRows src_rows =
@@ -9418,8 +9664,7 @@ struct StreamDecoder::Impl {
                         for (uint32_t a = 0u; a < na; ++a) {
                             const uint32_t eq_idx = r1_eqs[r1_off + a0 + a];
                             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                src_ptrs[q][a] =
-                                    eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                                src_ptrs[q][a] = eq_plane_row(eq_idx, q);
                             }
                         }
                         ConstPlaneRows src_rows =
@@ -9636,8 +9881,7 @@ struct StreamDecoder::Impl {
                             c_diffs[a] = FieldOps<GF>::add(x1[r1_off + a0 + a], yi);
                             const uint32_t eq_idx = r1_eqs[r1_off + a0 + a];
                             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                src_ptrs[q][a] =
-                                    eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                                src_ptrs[q][a] = eq_plane_row(eq_idx, q);
                             }
                         }
                         FieldOps<GF>::batch_inv(c_diffs, c_invs, na);
@@ -9761,7 +10005,8 @@ struct StreamDecoder::Impl {
             for (uint32_t s = 0u; s < num_solved; ++s) {
                 mark_slot_known(solved_seqs[s]);
                 ++stats.packets_recovered;
-                if (num_newly_recovered < ring_cap) {
+                assert(num_newly_recovered < newly_recovered_cap);
+                if (num_newly_recovered < newly_recovered_cap) {
                     newly_recovered[num_newly_recovered++] = solved_seqs[s];
                 }
             }
@@ -10722,10 +10967,8 @@ struct StreamDecoder::Impl {
                         GF cur_local[kCauchyTileSize];
                         for (uint32_t a = 0u; a < na; ++a) {
                             cur_local[a] = x1_pow[a0 + a];
-                            const size_t eq_off =
-                                static_cast<size_t>(sel_eq1[a0 + a]) * plane_stride + cb;
                             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                src_ptrs[q][a] = eq_planes[q] + eq_off;
+                                src_ptrs[q][a] = eq_plane_row(sel_eq1[a0 + a], q) + cb;
                             }
                         }
                         for (uint32_t ii = 0u; ii < ni; ++ii) {
@@ -10763,10 +11006,8 @@ struct StreamDecoder::Impl {
                         GF cur_local[kCauchyTileSize];
                         for (uint32_t b = 0u; b < nb; ++b) {
                             cur_local[b] = q_cur[b0 + b];
-                            const size_t eq_off =
-                                static_cast<size_t>(sel_eq2[b0 + b]) * plane_stride + cb;
                             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                src_ptrs[q][b] = eq_planes[q] + eq_off;
+                                src_ptrs[q][b] = eq_plane_row(sel_eq2[b0 + b], q) + cb;
                             }
                         }
                         for (uint32_t ii = 0u; ii < ni; ++ii) {
@@ -10871,10 +11112,8 @@ struct StreamDecoder::Impl {
                     for (uint32_t b0 = 0u; b0 < m2; b0 += tile_dim) {
                         const uint32_t nb = (m2 - b0 < tile_dim) ? (m2 - b0) : tile_dim;
                         for (uint32_t b = 0u; b < nb; ++b) {
-                            const size_t eq_off =
-                                static_cast<size_t>(sel_eq2[b0 + b]) * plane_stride + cb;
                             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                src_ptrs[q][b] = eq_planes[q] + eq_off;
+                                src_ptrs[q][b] = eq_plane_row(sel_eq2[b0 + b], q) + cb;
                             }
                         }
                         if constexpr (sizeof(GF) == 2u) {
@@ -10977,9 +11216,9 @@ struct StreamDecoder::Impl {
                 // ---- Step 3: Reuse slab_buf[0..l-1] as r1_tilde, cancel D_C, invert T x L ----
                 for (uint32_t a = 0u; a < l; ++a) {
                     const size_t dst_off = static_cast<size_t>(a) * slab_stride;
-                    const size_t eq_off = static_cast<size_t>(sel_eq1[a]) * plane_stride + cb;
                     for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                        std::memcpy(slab_buf[q] + dst_off, eq_planes[q] + eq_off, slab_len);
+                        std::memcpy(
+                            slab_buf[q] + dst_off, eq_plane_row(sel_eq1[a], q) + cb, slab_len);
                     }
                 }
                 for (uint32_t a0 = 0u; a0 < l; a0 += tile_dim) {
@@ -11139,9 +11378,11 @@ struct StreamDecoder::Impl {
     Status run_stage3(Deg1Queue& deg1_q,
                       uint64_t* newly_recovered,
                       uint32_t& num_newly_recovered,
+                      uint32_t newly_recovered_cap,
                       Workspace& scratch,
                       ParallelForFn parallel_for,
-                      bool* out_retire_cert = nullptr) noexcept {
+                      bool* out_retire_cert = nullptr,
+                      bool bounded_hot_scratch = false) noexcept {
         if (out_retire_cert != nullptr) {
             *out_retire_cert = false;
         }
@@ -11150,8 +11391,12 @@ struct StreamDecoder::Impl {
         for (;;) {
             // 1. Always exhaust O(S) degree-1 peeling cascade first!
             {
-                const Status pst = run_deg1_peeling<GF>(
-                    deg1_q, newly_recovered, num_newly_recovered, scratch, parallel_for);
+                const Status pst = run_deg1_peeling<GF>(deg1_q,
+                                                        newly_recovered,
+                                                        num_newly_recovered,
+                                                        newly_recovered_cap,
+                                                        scratch,
+                                                        parallel_for);
                 if (!is_ok(pst)) {
                     return pst;
                 }
@@ -11166,14 +11411,6 @@ struct StreamDecoder::Impl {
 
             bool iter_retire_cert = true;
 
-            Workspace::Scope s3_scope(scratch);
-            uint64_t* U_all = scratch.alloc<uint64_t>(ring_cap);
-            EqDesc* eq_descs = scratch.alloc<EqDesc>(num_active);
-            uint32_t* chosen_eqs = scratch.alloc<uint32_t>(ring_cap);
-            if (U_all == nullptr || eq_descs == nullptr || chosen_eqs == nullptr) {
-                return Status::WorkspaceTooSmall;
-            }
-
             uint64_t u_min = std::numeric_limits<uint64_t>::max();
             uint64_t u_max = 0u;
             for (uint32_t i = 0u; i < num_active; ++i) {
@@ -11185,12 +11422,39 @@ struct StreamDecoder::Impl {
                     u_max = e.win_end;
                 }
             }
-            const uint32_t total_unk = collect_unknowns_in_range(u_min, u_max, U_all, ring_cap);
+
+            constexpr uint32_t kHotUnkCap = 128u;
+            uint32_t u_cap =
+                (bounded_hot_scratch && kHotUnkCap < ring_cap) ? kHotUnkCap : ring_cap;
+            const uint32_t chosen_cap =
+                (bounded_hot_scratch && num_active < ring_cap) ? num_active : ring_cap;
+
+            Workspace::Scope s3_scope(scratch);
+            const Workspace::Mark u_mark = scratch.mark();
+            uint64_t* U_all = scratch.alloc<uint64_t>(u_cap);
+            if (U_all == nullptr) {
+                return Status::WorkspaceTooSmall;
+            }
+            uint32_t total_unk = collect_unknowns_in_range(u_min, u_max, U_all, u_cap);
+            if (total_unk == u_cap && u_cap < ring_cap) {
+                scratch.rewind(u_mark);
+                u_cap = ring_cap;
+                U_all = scratch.alloc<uint64_t>(u_cap);
+                if (U_all == nullptr) {
+                    return Status::WorkspaceTooSmall;
+                }
+                total_unk = collect_unknowns_in_range(u_min, u_max, U_all, u_cap);
+            }
             if (total_unk == 0u) {
                 if (out_retire_cert != nullptr) {
                     *out_retire_cert = true;
                 }
                 return Status::Ok;
+            }
+            EqDesc* eq_descs = scratch.alloc<EqDesc>(num_active);
+            uint32_t* chosen_eqs = scratch.alloc<uint32_t>(chosen_cap);
+            if (eq_descs == nullptr || chosen_eqs == nullptr) {
+                return Status::WorkspaceTooSmall;
             }
 
             uint32_t desc_count = 0u;
@@ -11285,10 +11549,9 @@ struct StreamDecoder::Impl {
                                                  ec.win_start,
                                                  ec.win_end});
                         }
-                        const size_t off_dst = static_cast<size_t>(cur.eq_idx) * plane_stride;
-                        const size_t off_src = static_cast<size_t>(prev.eq_idx) * plane_stride;
                         for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                            kt.xor_buf(eq_planes[q] + off_dst, eq_planes[q] + off_src, l_bytes);
+                            kt.xor_buf(
+                                eq_plane_row(cur.eq_idx, q), eq_plane_row(prev.eq_idx, q), l_bytes);
                         }
                         const uint64_t old_we = ec.win_end;
                         ec.win_start = U_all[prev.col_hi];
@@ -11347,10 +11610,9 @@ struct StreamDecoder::Impl {
                                                  ec.win_start,
                                                  ec.win_end});
                         }
-                        const size_t off_dst = static_cast<size_t>(cur.eq_idx) * plane_stride;
-                        const size_t off_src = static_cast<size_t>(prev.eq_idx) * plane_stride;
                         for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                            kt.xor_buf(eq_planes[q] + off_dst, eq_planes[q] + off_src, l_bytes);
+                            kt.xor_buf(
+                                eq_plane_row(cur.eq_idx, q), eq_plane_row(prev.eq_idx, q), l_bytes);
                         }
                         const uint64_t old_we = ec.win_end;
                         ec.win_start = U_all[cur.col_lo];
@@ -11461,7 +11723,8 @@ struct StreamDecoder::Impl {
                             const uint64_t seq = sub_U[b];
                             mark_slot_known(seq);
                             ++stats.packets_recovered;
-                            if (num_newly_recovered < ring_cap) {
+                            assert(num_newly_recovered < newly_recovered_cap);
+                            if (num_newly_recovered < newly_recovered_cap) {
                                 newly_recovered[num_newly_recovered++] = seq;
                             }
                         }
@@ -11489,6 +11752,7 @@ struct StreamDecoder::Impl {
                                                              deg1_q,
                                                              newly_recovered,
                                                              num_newly_recovered,
+                                                             newly_recovered_cap,
                                                              prog,
                                                              retired,
                                                              scratch,
@@ -11517,6 +11781,7 @@ struct StreamDecoder::Impl {
                                                              deg1_q,
                                                              newly_recovered,
                                                              num_newly_recovered,
+                                                             newly_recovered_cap,
                                                              prog,
                                                              retired,
                                                              scratch,
@@ -11589,6 +11854,7 @@ struct StreamDecoder::Impl {
                                                                    deg1_q,
                                                                    newly_recovered,
                                                                    num_newly_recovered,
+                                                                   newly_recovered_cap,
                                                                    prog,
                                                                    retired,
                                                                    scratch,
@@ -11982,6 +12248,7 @@ struct StreamDecoder::Impl {
                                                                     deg1_q,
                                                                     newly_recovered,
                                                                     num_newly_recovered,
+                                                                    newly_recovered_cap,
                                                                     prog,
                                                                     retired,
                                                                     scratch,
@@ -12102,7 +12369,8 @@ struct StreamDecoder::Impl {
                             const uint64_t seq = U_all[g_lo + b];
                             mark_slot_known(seq);
                             ++stats.packets_recovered;
-                            if (num_newly_recovered < ring_cap) {
+                            assert(num_newly_recovered < newly_recovered_cap);
+                            if (num_newly_recovered < newly_recovered_cap) {
                                 newly_recovered[num_newly_recovered++] = seq;
                             }
                         }
@@ -12512,9 +12780,8 @@ struct StreamDecoder::Impl {
 
                         auto xor_tree_path = [&](uint32_t a, uint32_t b) noexcept {
                             auto xor_edge = [&](uint32_t eq_idx) noexcept {
-                                const size_t off = static_cast<size_t>(eq_idx) * plane_stride;
                                 for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                    kt.xor_buf(tmp_p[q], eq_planes[q] + off, l_bytes);
+                                    kt.xor_buf(tmp_p[q], eq_plane_row(eq_idx, q), l_bytes);
                                 }
                             };
                             while (depth[a] > depth[b]) {
@@ -12637,10 +12904,9 @@ struct StreamDecoder::Impl {
                                                 continue;
                                             }
                                             if (is_tree[eid] == 0u) {
-                                                const size_t off =
-                                                    static_cast<size_t>(d.eq_idx) * plane_stride;
                                                 for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                                    std::memcpy(tmp_p[q], eq_planes[q] + off, l_bytes);
+                                                    std::memcpy(
+                                                        tmp_p[q], eq_plane_row(d.eq_idx, q), l_bytes);
                                                 }
                                                 xor_tree_path(edge_u[eid], edge_v[eid]);
                                                 for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
@@ -12707,7 +12973,8 @@ struct StreamDecoder::Impl {
                     ++stats.stage3_deg1_peels;
                     ++stats.packets_recovered;
                     const uint32_t wave_start = num_newly_recovered;
-                    if (num_newly_recovered < ring_cap) {
+                    assert(num_newly_recovered < newly_recovered_cap);
+                    if (num_newly_recovered < newly_recovered_cap) {
                         newly_recovered[num_newly_recovered++] = cycle_seq;
                     }
                     const uint32_t wave_cnt = num_newly_recovered - wave_start;
@@ -12745,12 +13012,14 @@ struct StreamDecoder::Impl {
     Status run_stage3_transactional(Deg1Queue& deg1_q,
                                     uint64_t* newly_recovered,
                                     uint32_t& num_newly_recovered,
+                                    uint32_t newly_recovered_cap,
                                     uint32_t* comp_eq_order,
                                     uint32_t* comp_ends,
                                     uint32_t* other_active,
                                     uint8_t* was_committed,
                                     TxOp* tx_log_buf,
                                     uint32_t tx_log_cap,
+                                    uint32_t tx_max_xor,
                                     bool& committed_any_recovery,
                                     bool& skipped_committed_comp,
                                     uint64_t retiring_min_seq,
@@ -12758,7 +13027,8 @@ struct StreamDecoder::Impl {
                                     ParallelForFn parallel_for,
                                     bool* out_retire_cert = nullptr,
                                     bool* out_needs_post_commit_compact = nullptr,
-                                    bool allow_final_c2_commit = true) noexcept {
+                                    bool allow_final_c2_commit = true,
+                                    bool bounded_hot_scratch = false) noexcept {
         skipped_committed_comp = false;
         if (out_retire_cert != nullptr) {
             *out_retire_cert = false;
@@ -12792,8 +13062,14 @@ struct StreamDecoder::Impl {
         }
         if (!any_tentative) {
             const uint32_t before = num_newly_recovered;
-            const Status st = run_stage3<GF>(
-                deg1_q, newly_recovered, num_newly_recovered, scratch, parallel_for, out_retire_cert);
+            const Status st = run_stage3<GF>(deg1_q,
+                                             newly_recovered,
+                                             num_newly_recovered,
+                                             newly_recovered_cap,
+                                             scratch,
+                                             parallel_for,
+                                             out_retire_cert,
+                                             bounded_hot_scratch);
             if (num_newly_recovered > before) {
                 committed_any_recovery = true;
             }
@@ -12821,12 +13097,6 @@ struct StreamDecoder::Impl {
             // Partition ALL active equations (including deg == 1!) into connected components,
             // then unwind the partition Scope before invoking `run_stage3` so Stage 3 has 100%
             // of its budgeted scratch!
-            Workspace::Scope part_scope(scratch);
-            uint64_t* U_part = scratch.alloc<uint64_t>(ring_cap);
-            EqDesc* descs = scratch.alloc<EqDesc>(num_active);
-            if (U_part == nullptr || descs == nullptr) {
-                return Status::WorkspaceTooSmall;
-            }
             uint64_t u_min = std::numeric_limits<uint64_t>::max();
             uint64_t u_max = 0u;
             for (uint32_t i = 0u; i < num_active; ++i) {
@@ -12838,7 +13108,29 @@ struct StreamDecoder::Impl {
                     u_max = e.win_end;
                 }
             }
-            const uint32_t total_unk = collect_unknowns_in_range(u_min, u_max, U_part, ring_cap);
+            constexpr uint32_t kHotUnkCap = 128u;
+            uint32_t part_u_cap =
+                (bounded_hot_scratch && kHotUnkCap < ring_cap) ? kHotUnkCap : ring_cap;
+            Workspace::Scope part_scope(scratch);
+            const Workspace::Mark u_mark = scratch.mark();
+            uint64_t* U_part = scratch.alloc<uint64_t>(part_u_cap);
+            if (U_part == nullptr) {
+                return Status::WorkspaceTooSmall;
+            }
+            uint32_t total_unk = collect_unknowns_in_range(u_min, u_max, U_part, part_u_cap);
+            if (total_unk == part_u_cap && part_u_cap < ring_cap) {
+                scratch.rewind(u_mark);
+                part_u_cap = ring_cap;
+                U_part = scratch.alloc<uint64_t>(part_u_cap);
+                if (U_part == nullptr) {
+                    return Status::WorkspaceTooSmall;
+                }
+                total_unk = collect_unknowns_in_range(u_min, u_max, U_part, part_u_cap);
+            }
+            EqDesc* descs = scratch.alloc<EqDesc>(num_active);
+            if (descs == nullptr) {
+                return Status::WorkspaceTooSmall;
+            }
             uint32_t d_cnt = 0u;
             uint32_t i = 0u;
             while (i < num_active) {
@@ -12978,11 +13270,17 @@ struct StreamDecoder::Impl {
 
             const StreamDecoderStats saved_stats = stats;
             const uint32_t tx_rec_start = num_newly_recovered;
-            ComponentTx tx{tx_log_buf, 0u, tx_log_cap, 0u, max_eqs, false, false};
+            ComponentTx tx{tx_log_buf, 0u, tx_log_cap, 0u, tx_max_xor, false, false};
             active_tx = &tx;
             bool comp_cert = false;
-            const Status st = run_stage3<GF>(
-                deg1_q, newly_recovered, num_newly_recovered, scratch, parallel_for, &comp_cert);
+            const Status st = run_stage3<GF>(deg1_q,
+                                             newly_recovered,
+                                             num_newly_recovered,
+                                             newly_recovered_cap,
+                                             scratch,
+                                             parallel_for,
+                                             &comp_cert,
+                                             bounded_hot_scratch);
             deg1_q.clear(eqs);
             active_tx = nullptr;
 
@@ -13013,10 +13311,8 @@ struct StreamDecoder::Impl {
                             e.in_deg1 = 0u;
                             e.tmp_mark = 0u;
                         } else if (op.kind == TxOpKind::XorEq) {
-                            const size_t off_dst = static_cast<size_t>(op.a) * plane_stride;
-                            const size_t off_src = static_cast<size_t>(op.b) * plane_stride;
                             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                                kt.xor_buf(eq_planes[q] + off_dst, eq_planes[q] + off_src, l_bytes);
+                                kt.xor_buf(eq_plane_row(op.a, q), eq_plane_row(op.b, q), l_bytes);
                             }
                             Equation& e = eqs[op.a];
                             e.win_start = op.old_ws;
@@ -13056,7 +13352,7 @@ struct StreamDecoder::Impl {
                             eqs[r_idx].tentative = 0u;
                             eqs[r_idx].ev_clamped = 0u;
                             eqs[r_idx].tx_locked = 0u;
-                            free_stack[num_free++] = r_idx;
+                            push_free_eq(r_idx);
                         }
                     }
                     for (uint32_t j = 0u; j < num_active; ++j) {
@@ -13102,10 +13398,8 @@ struct StreamDecoder::Impl {
                             }
                         }
                     } else if (op.kind == TxOpKind::XorEq) {
-                        const size_t off_dst = static_cast<size_t>(op.a) * plane_stride;
-                        const size_t off_src = static_cast<size_t>(op.b) * plane_stride;
                         for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                            kt.xor_buf(eq_planes[q] + off_dst, eq_planes[q] + off_src, l_bytes);
+                            kt.xor_buf(eq_plane_row(op.a, q), eq_plane_row(op.b, q), l_bytes);
                         }
                         Equation& e = eqs[op.a];
                         e.win_start = op.old_ws;
@@ -13133,7 +13427,7 @@ struct StreamDecoder::Impl {
                         eqs[eq_idx].ev_clamped = 0u;
                         eqs[eq_idx].tmp_mark = 0u;
                         eqs[eq_idx].tx_locked = 0u;
-                        free_stack[num_free++] = eq_idx;
+                        push_free_eq(eq_idx);
                     }
                 }
                 // Rebuild `active_list` = disjoint components + restored committed equations of C.
@@ -13218,9 +13512,9 @@ struct StreamDecoder::Impl {
             for (size_t pos = 0u; pos < l_bytes; pos += 256u) {
                 const size_t chunk = (l_bytes - pos < 256u) ? (l_bytes - pos) : 256u;
                 for (uint32_t j = 0u; j < kStreamCosetSize; ++j) {
-                    const size_t row_off = static_cast<size_t>(leaf_slot0 + j) * plane_stride + pos;
+                    const size_t roff = static_cast<size_t>(leaf_slot0 + j) * plane_stride + pos;
                     for (uint32_t q = 0u; q < q_count; ++q) {
-                        src_ptrs[q][j] = src_planes[q] + row_off;
+                        src_ptrs[q][j] = src_planes[q] + roff;
                     }
                 }
                 const ConstPlaneRows src_rows =
@@ -13345,13 +13639,18 @@ struct StreamDecoder::Impl {
             return Status::WorkspaceTooSmall;
         }
 
+        const bool hot_src_outer = (num_active <= hot_eq_cap);
+        const uint32_t src_rec_cap =
+            hot_src_outer ? ((hot_eq_cap < ring_cap) ? hot_eq_cap : ring_cap) : ring_cap;
+        const uint32_t src_deg1_cap = hot_src_outer ? hot_eq_cap : max_eqs;
+
         Workspace::Scope call_scope(scratch);
-        uint64_t* newly_recovered = scratch.alloc<uint64_t>(ring_cap);
-        uint32_t* deg1_buf = scratch.alloc<uint32_t>(max_eqs);
+        uint64_t* newly_recovered = scratch.alloc<uint64_t>(src_rec_cap);
+        uint32_t* deg1_buf = scratch.alloc<uint32_t>(src_deg1_cap);
         if (newly_recovered == nullptr || deg1_buf == nullptr) {
             return Status::WorkspaceTooSmall;
         }
-        Deg1Queue deg1_q{deg1_buf, max_eqs, 0u, 0u};
+        Deg1Queue deg1_q{deg1_buf, src_deg1_cap, 0u, 0u};
         uint32_t num_newly_recovered = 0u;
 
         // Pre-eviction Stage 3 drain + flush whenever source-driven horizon advancement would
@@ -13362,8 +13661,14 @@ struct StreamDecoder::Impl {
                 CHEETAH_STREAM_DECODER_DIAG_INC(kDiagCertifiedRetireSkip);
             } else {
                 bool pre_cert = false;
-                const Status dst = run_stage3<GF>(
-                    deg1_q, newly_recovered, num_newly_recovered, scratch, parallel_for, &pre_cert);
+                const Status dst = run_stage3<GF>(deg1_q,
+                                                  newly_recovered,
+                                                  num_newly_recovered,
+                                                  src_rec_cap,
+                                                  scratch,
+                                                  parallel_for,
+                                                  &pre_cert,
+                                                  hot_src_outer);
                 deg1_q.clear(eqs);
                 flush_newly_recovered(newly_recovered, num_newly_recovered);
                 if (!is_ok(dst)) {
@@ -13420,8 +13725,14 @@ struct StreamDecoder::Impl {
         }
 
         bool stage3_cert = false;
-        const Status st = run_stage3<GF>(
-            deg1_q, newly_recovered, num_newly_recovered, scratch, parallel_for, &stage3_cert);
+        const Status st = run_stage3<GF>(deg1_q,
+                                         newly_recovered,
+                                         num_newly_recovered,
+                                         src_rec_cap,
+                                         scratch,
+                                         parallel_for,
+                                         &stage3_cert,
+                                         hot_src_outer);
         deg1_q.clear(eqs);
         // Always flush committed recoveries in causal order even if a later stage hit an error!
         flush_newly_recovered(newly_recovered, num_newly_recovered);
@@ -13499,19 +13810,28 @@ struct StreamDecoder::Impl {
         }
 
         const uint32_t chk_batch = compute_chk_batch(plane_stride);
-        const uint32_t tx_log_cap = (max_eqs * 2u) + ring_cap;
+        // NW-1 Bounded Hot Transient Scratch:
+        // When ingesting 1 repair with `num_active < hot_eq_cap`, total live equations <= hot_eq_cap
+        // (<= 64), total recoveries <= hot_eq_cap (rank bound), and `num_free >= 1` (`reused_eqs`
+        // never needed!), shrinking outer scratch from ~242 KiB -> ~7.75 KiB and lazy `ev_tx` from
+        // ~224 KiB -> ~1.7..22 KiB with 100% identical transactional rollback & worst-case fallback!
+        const bool hot_outer = (count == 1u) && (num_active < hot_eq_cap);
+        const uint32_t outer_eq_cap = hot_outer ? hot_eq_cap : max_eqs;
+        const uint32_t outer_rec_cap =
+            hot_outer ? ((hot_eq_cap < ring_cap) ? hot_eq_cap : ring_cap) : ring_cap;
+        const uint32_t tx_log_cap = hot_outer ? (hot_eq_cap * 3u) : ((max_eqs * 2u) + ring_cap);
+        const uint32_t tx_max_xor = hot_outer ? hot_eq_cap : max_eqs;
 
         Workspace::Scope call_scope(scratch);
-        uint64_t* newly_recovered = scratch.alloc<uint64_t>(ring_cap);
-        uint32_t* deg1_buf = scratch.alloc<uint32_t>(max_eqs);
-        uint32_t* tx_comp_order = scratch.alloc<uint32_t>(max_eqs);
-        uint32_t* tx_comp_ends = scratch.alloc<uint32_t>(max_eqs);
-        uint32_t* tx_other_active = scratch.alloc<uint32_t>(max_eqs);
-        uint8_t* tx_was_committed = scratch.alloc<uint8_t>(max_eqs);
+        uint64_t* newly_recovered = scratch.alloc<uint64_t>(outer_rec_cap);
+        uint32_t* deg1_buf = scratch.alloc<uint32_t>(outer_eq_cap);
+        uint32_t* tx_comp_order = scratch.alloc<uint32_t>(outer_eq_cap);
+        uint32_t* tx_comp_ends = scratch.alloc<uint32_t>(outer_eq_cap);
+        uint32_t* tx_other_active = scratch.alloc<uint32_t>(outer_eq_cap);
+        uint8_t* tx_was_committed = scratch.alloc<uint8_t>(outer_eq_cap);
         TxOp* tx_log_buf = scratch.alloc<TxOp>(tx_log_cap);
 
         EvictionTx ev_tx{};
-        ev_tx.max_backups = chk_batch;
 
         if (newly_recovered == nullptr || deg1_buf == nullptr || tx_comp_order == nullptr ||
             tx_comp_ends == nullptr || tx_other_active == nullptr ||
@@ -13519,34 +13839,60 @@ struct StreamDecoder::Impl {
             return Status::WorkspaceTooSmall;
         }
 
-        // D3c: Allocate heavy EvictionTx backup planes LAZILY only when an evicting horizon jump
-        // actually occurs (zero pointer-bump / page-touch overhead on non-evicting calls!).
+        // D3c + NW-1: Allocate EvictionTx backup planes LAZILY only when an evicting horizon jump
+        // actually occurs, sized tightly for bounded hot single-repair calls (`hot_outer`) and full
+        // worst-case for batch / cold overflow calls!
         auto ensure_ev_tx_buffers = [&]() noexcept -> bool {
             if (ev_tx.saved_known_bits != nullptr) {
                 return true;
             }
+            const uint32_t ev_eq_cap =
+                hot_outer ? ((num_active > 0u) ? num_active : 1u) : max_eqs;
+            const uint32_t ev_slot_cap =
+                hot_outer ? (((num_active + 1u) < chk_batch) ? (num_active + 1u) : chk_batch)
+                          : chk_batch;
+            const uint32_t ev_reuse_cap = hot_outer ? 0u : chk_batch;
+            ev_tx.max_backups = ev_slot_cap;
+            ev_tx.max_reused_eqs = ev_reuse_cap;
+
             ev_tx.saved_known_bits = scratch.alloc<uint64_t>(known_words);
-            ev_tx.evicted_eqs = scratch.alloc<uint32_t>(max_eqs);
-            ev_tx.clamped_eqs = scratch.alloc<ClampedEq>(max_eqs);
-            ev_tx.slot_backup_idx = scratch.alloc<uint32_t>(chk_batch);
-            ev_tx.reused_eqs = scratch.alloc<ReusedEqBackup>(chk_batch);
-            const size_t backup_plane_bytes = static_cast<size_t>(chk_batch) * plane_stride;
+            ev_tx.evicted_eqs = scratch.alloc<uint32_t>(ev_eq_cap);
+            ev_tx.clamped_eqs = scratch.alloc<ClampedEq>(ev_eq_cap);
+            ev_tx.slot_backup_idx = scratch.alloc<uint32_t>(ev_slot_cap);
+            const size_t slot_plane_bytes = static_cast<size_t>(ev_slot_cap) * plane_stride;
             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
                 ev_tx.slot_backup_planes[q] =
-                    scratch.alloc<uint8_t>(backup_plane_bytes, kWorkspaceAlignment);
-                ev_tx.reused_eq_planes[q] =
-                    scratch.alloc<uint8_t>(backup_plane_bytes, kWorkspaceAlignment);
+                    scratch.alloc<uint8_t>(slot_plane_bytes, kWorkspaceAlignment);
             }
-            if (ev_tx.saved_known_bits == nullptr || ev_tx.evicted_eqs == nullptr ||
-                ev_tx.clamped_eqs == nullptr || ev_tx.slot_backup_idx == nullptr ||
-                ev_tx.reused_eqs == nullptr || ev_tx.slot_backup_planes[0] == nullptr ||
-                ev_tx.reused_eq_planes[0] == nullptr ||
-                (FieldOps<GF>::kPlanes >= 2u &&
-                 (ev_tx.slot_backup_planes[1] == nullptr || ev_tx.reused_eq_planes[1] == nullptr)) ||
-                (FieldOps<GF>::kPlanes == 4u &&
-                 (ev_tx.slot_backup_planes[2] == nullptr || ev_tx.reused_eq_planes[2] == nullptr ||
-                  ev_tx.slot_backup_planes[3] == nullptr || ev_tx.reused_eq_planes[3] == nullptr))) {
+            if (ev_reuse_cap > 0u) {
+                ev_tx.reused_eqs = scratch.alloc<ReusedEqBackup>(ev_reuse_cap);
+                const size_t reuse_plane_bytes = static_cast<size_t>(ev_reuse_cap) * plane_stride;
+                for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
+                    ev_tx.reused_eq_planes[q] =
+                        scratch.alloc<uint8_t>(reuse_plane_bytes, kWorkspaceAlignment);
+                }
+            }
+            bool ok = (ev_tx.saved_known_bits != nullptr && ev_tx.evicted_eqs != nullptr &&
+                       ev_tx.clamped_eqs != nullptr && ev_tx.slot_backup_idx != nullptr);
+            for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes && ok; ++q) {
+                if (ev_tx.slot_backup_planes[q] == nullptr) {
+                    ok = false;
+                }
+            }
+            if (ok && ev_reuse_cap > 0u) {
+                if (ev_tx.reused_eqs == nullptr) {
+                    ok = false;
+                }
+                for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes && ok; ++q) {
+                    if (ev_tx.reused_eq_planes[q] == nullptr) {
+                        ok = false;
+                    }
+                }
+            }
+            if (!ok) {
                 ev_tx.saved_known_bits = nullptr;
+                ev_tx.max_backups = 0u;
+                ev_tx.max_reused_eqs = 0u;
                 return false;
             }
             CHEETAH_STREAM_DECODER_DIAG_INC(kDiagLazyEvTxAlloc);
@@ -13562,7 +13908,7 @@ struct StreamDecoder::Impl {
         } tx_guard{this};
         active_ev_tx = &ev_tx;
 
-        Deg1Queue deg1_q{deg1_buf, max_eqs, 0u, 0u};
+        Deg1Queue deg1_q{deg1_buf, outer_eq_cap, 0u, 0u};
         uint32_t num_newly_recovered = 0u;
         bool chunk_had_committed_recovery = false;
 
@@ -13574,12 +13920,14 @@ struct StreamDecoder::Impl {
             const Status st = run_stage3_transactional<GF>(deg1_q,
                                                            newly_recovered,
                                                            num_newly_recovered,
+                                                           outer_rec_cap,
                                                            tx_comp_order,
                                                            tx_comp_ends,
                                                            tx_other_active,
                                                            tx_was_committed,
                                                            tx_log_buf,
                                                            tx_log_cap,
+                                                           tx_max_xor,
                                                            chunk_had_committed_recovery,
                                                            out_skipped_committed,
                                                            retiring_min_seq,
@@ -13587,7 +13935,8 @@ struct StreamDecoder::Impl {
                                                            parallel_for,
                                                            out_retire_cert,
                                                            out_needs_compact,
-                                                           allow_final_c2_commit);
+                                                           allow_final_c2_commit,
+                                                           hot_outer);
             deg1_q.clear(eqs);
             // Only previously validated independent components remain in newly_recovered!
             flush_newly_recovered(newly_recovered, num_newly_recovered);
@@ -13656,9 +14005,8 @@ struct StreamDecoder::Impl {
             if (!is_ok(cst)) {
                 return cst;
             }
-            const size_t dup_off = static_cast<size_t>(dup_idx) * plane_stride;
             for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                if (std::memcmp(tmp_p[q], eq_planes[q] + dup_off, l_bytes) != 0) {
+                if (std::memcmp(tmp_p[q], eq_plane_row(dup_idx, q), l_bytes) != 0) {
                     return Status::InvalidArgument;
                 }
             }
@@ -14071,7 +14419,7 @@ struct StreamDecoder::Impl {
 
                 uint8_t* eq_p[4]{};
                 for (uint32_t q = 0u; q < FieldOps<GF>::kPlanes; ++q) {
-                    eq_p[q] = eq_planes[q] + static_cast<size_t>(eq_idx) * plane_stride;
+                    eq_p[q] = eq_plane_row(eq_idx, q);
                 }
                 stream_unpack_repair_wire_to_planes(
                     repair_ptrs[a], cfg.packet_bytes, cfg.parity_field, eq_p, plane_stride);
@@ -14663,15 +15011,30 @@ size_t StreamDecoder::required_workspace_bytes(const StreamConfig& cfg) noexcept
     const uint32_t num_leaves = ring_cap >> kStreamCosetLogSize;
     const bool use_global_q_fold = is_global_q_fold_config(cfg);
     const uint32_t max_eqs = compute_max_active_eqs(cfg);
+    const uint32_t hot_eq_cap = (max_eqs < kHotEqCap) ? max_eqs : kHotEqCap;
+    const uint32_t cold_eq_cap = max_eqs - hot_eq_cap;
     const uint32_t max_s1_chunks = (cfg.window_size / g_max) + 2u;
     const uint32_t s1_bank_count = compute_s1_bank_count(cfg, g_max, plane_stride);
     const uint32_t cache_slots = compute_chunk_cache_slots(cfg);
     const uint32_t prref_col_cap = compute_prref_col_cap(cfg);
     const uint32_t prref_row_cap = compute_prref_row_cap(cfg);
-    const size_t prref_a_stride = align_up(static_cast<size_t>(prref_col_cap), kWorkspaceAlignment);
-    const size_t prref_t_stride = align_up(static_cast<size_t>(prref_row_cap), kWorkspaceAlignment);
+    const uint32_t hot_prref_col_cap =
+        (prref_col_cap < kHotPrrefCap) ? prref_col_cap : kHotPrrefCap;
+    const uint32_t hot_prref_row_cap =
+        (prref_row_cap < kHotPrrefCap) ? prref_row_cap : kHotPrrefCap;
+    const bool has_cold_prref =
+        (prref_col_cap > hot_prref_col_cap) || (prref_row_cap > hot_prref_row_cap);
+    const size_t hot_prref_a_stride =
+        align_up(static_cast<size_t>(hot_prref_col_cap), kWorkspaceAlignment);
+    const size_t hot_prref_t_stride =
+        align_up(static_cast<size_t>(hot_prref_row_cap), kWorkspaceAlignment);
+    const size_t cold_prref_a_stride =
+        align_up(static_cast<size_t>(prref_col_cap), kWorkspaceAlignment);
+    const size_t cold_prref_t_stride =
+        align_up(static_cast<size_t>(prref_row_cap), kWorkspaceAlignment);
 
     // Reserve initial 64B alignment slack so Workspace::from_external works at any byte offset [0..63].
+    // NW-1 Contiguous Hot Prefix [0 .. eqs[hot_eq_cap - 1]] + Untouched Cold Tail:
     size_t total = kWorkspaceAlignment;
     total = bump_array<Impl>(total, 1u);
 
@@ -14683,14 +15046,6 @@ size_t StreamDecoder::required_workspace_bytes(const StreamConfig& cfg) noexcept
     total = bump_array<uint8_t>(total, ring_cap);
     total = bump_array<uint64_t>(total, known_words);
     total = bump_array<uint64_t>(total, leaf_words);
-
-    const size_t eq_plane_bytes = mul_size(max_eqs, plane_stride);
-    total = bump_array<Equation>(total, max_eqs);
-    for (uint32_t q = 0u; q < q_count; ++q) {
-        total = bump_size(total, eq_plane_bytes);
-    }
-    total = bump_array<uint32_t>(total, max_eqs);
-    total = bump_array<uint32_t>(total, max_eqs);
 
     const size_t coset_plane_bytes = mul_size(kStreamCosetSize, plane_stride);
     for (uint32_t b = 0u; b < s1_bank_count; ++b) {
@@ -14707,34 +15062,75 @@ size_t StreamDecoder::required_workspace_bytes(const StreamConfig& cfg) noexcept
         }
     }
 
-    total = bump_array<ChunkCosetCacheSlot>(total, cache_slots);
-    for (uint32_t s = 0u; s < cache_slots; ++s) {
-        for (uint32_t q = 0u; q < q_count; ++q) {
-            total = bump_size(total, coset_plane_bytes);
+    if (cache_slots > 0u) {
+        total = bump_array<ChunkCosetCacheSlot>(total, cache_slots);
+        for (uint32_t s = 0u; s < cache_slots; ++s) {
+            for (uint32_t q = 0u; q < q_count; ++q) {
+                total = bump_size(total, coset_plane_bytes);
+            }
         }
     }
 
     total = bump_array<uint64_t>(total, ring_cap);
     total = bump_size(total, cfg.packet_bytes);
 
-    if (prref_col_cap > 0u && prref_row_cap > 0u) {
-        const size_t prref_a_bytes = mul_size(prref_row_cap, prref_a_stride);
-        const size_t prref_t_bytes = mul_size(prref_row_cap, prref_t_stride);
+    const size_t hot_eq_plane_bytes = mul_size(hot_eq_cap, plane_stride);
+    for (uint32_t q = 0u; q < q_count; ++q) {
+        total = bump_size(total, hot_eq_plane_bytes);
+    }
+
+    if (hot_prref_col_cap > 0u && hot_prref_row_cap > 0u) {
+        const size_t hot_a_bytes = mul_size(hot_prref_row_cap, hot_prref_a_stride);
+        const size_t hot_t_bytes = mul_size(hot_prref_row_cap, hot_prref_t_stride);
         for (uint32_t q = 0u; q < q_count; ++q) {
-            total = bump_size(total, prref_a_bytes);
-            total = bump_size(total, prref_t_bytes);
+            total = bump_size(total, hot_a_bytes);
+            total = bump_size(total, hot_t_bytes);
         }
-        total = bump_array<uint64_t>(total, prref_col_cap);  // prref_col_seq
-        total = bump_array<uint32_t>(total, prref_col_cap);  // prref_col_y
-        total = bump_array<uint32_t>(total, prref_col_cap);  // prref_piv_row_for_col
-        total = bump_array<uint32_t>(total, prref_row_cap);  // prref_piv_col
-        total = bump_array<uint32_t>(total, prref_row_cap);  // prref_a_lo
-        total = bump_array<uint32_t>(total, prref_row_cap);  // prref_a_hi
-        total = bump_array<uint32_t>(total, prref_row_cap);  // prref_a_nnz
-        total = bump_array<uint32_t>(total, prref_row_cap);  // prref_t_lo
-        total = bump_array<uint32_t>(total, prref_row_cap);  // prref_t_hi
-        total = bump_array<uint32_t>(total, prref_row_cap);  // prref_basis_eq_idx
-        total = bump_array<uint64_t>(total, prref_row_cap);  // prref_basis_eq_uid
+        total = bump_array<uint64_t>(total, hot_prref_col_cap);  // hot_prref_col_seq
+        total = bump_array<uint32_t>(total, hot_prref_col_cap);  // hot_prref_col_y
+        total = bump_array<uint32_t>(total, hot_prref_col_cap);  // hot_prref_piv_row_for_col
+        total = bump_array<uint32_t>(total, hot_prref_row_cap);  // hot_prref_piv_col
+        total = bump_array<uint32_t>(total, hot_prref_row_cap);  // hot_prref_a_lo
+        total = bump_array<uint32_t>(total, hot_prref_row_cap);  // hot_prref_a_hi
+        total = bump_array<uint32_t>(total, hot_prref_row_cap);  // hot_prref_a_nnz
+        total = bump_array<uint32_t>(total, hot_prref_row_cap);  // hot_prref_t_lo
+        total = bump_array<uint32_t>(total, hot_prref_row_cap);  // hot_prref_t_hi
+        total = bump_array<uint32_t>(total, hot_prref_row_cap);  // hot_prref_basis_eq_idx
+        total = bump_array<uint64_t>(total, hot_prref_row_cap);  // hot_prref_basis_eq_uid
+    }
+
+    // Hot/cold boundary arrays: indices [0..hot_eq_cap-1] live in hot prefix, [hot_eq_cap..max_eqs-1]
+    // spill untouched into the cold tail!
+    total = bump_array<uint32_t>(total, max_eqs);  // active_list
+    total = bump_array<Equation>(total, max_eqs);  // eqs
+
+    // Cold Tail (zero writes in reset(), zero pages faulted when peak_active <= 64 & E <= 64):
+    if (cold_eq_cap > 0u) {
+        total = bump_array<uint32_t>(total, cold_eq_cap);  // cold_free_stack
+        const size_t cold_eq_plane_bytes = mul_size(cold_eq_cap, plane_stride);
+        for (uint32_t q = 0u; q < q_count; ++q) {
+            total = bump_size(total, cold_eq_plane_bytes);
+        }
+    }
+
+    if (has_cold_prref) {
+        const size_t cold_a_bytes = mul_size(prref_row_cap, cold_prref_a_stride);
+        const size_t cold_t_bytes = mul_size(prref_row_cap, cold_prref_t_stride);
+        for (uint32_t q = 0u; q < q_count; ++q) {
+            total = bump_size(total, cold_a_bytes);
+            total = bump_size(total, cold_t_bytes);
+        }
+        total = bump_array<uint64_t>(total, prref_col_cap);  // cold_prref_col_seq
+        total = bump_array<uint32_t>(total, prref_col_cap);  // cold_prref_col_y
+        total = bump_array<uint32_t>(total, prref_col_cap);  // cold_prref_piv_row_for_col
+        total = bump_array<uint32_t>(total, prref_row_cap);  // cold_prref_piv_col
+        total = bump_array<uint32_t>(total, prref_row_cap);  // cold_prref_a_lo
+        total = bump_array<uint32_t>(total, prref_row_cap);  // cold_prref_a_hi
+        total = bump_array<uint32_t>(total, prref_row_cap);  // cold_prref_a_nnz
+        total = bump_array<uint32_t>(total, prref_row_cap);  // cold_prref_t_lo
+        total = bump_array<uint32_t>(total, prref_row_cap);  // cold_prref_t_hi
+        total = bump_array<uint32_t>(total, prref_row_cap);  // cold_prref_basis_eq_idx
+        total = bump_array<uint64_t>(total, prref_row_cap);  // cold_prref_basis_eq_uid
     }
 
     if (total > std::numeric_limits<size_t>::max() - kWorkspaceAlignment) {
@@ -14787,13 +15183,27 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
     const uint32_t num_leaves = ring_cap >> kStreamCosetLogSize;
     const bool use_global_q_fold = is_global_q_fold_config(cfg_copy);
     const uint32_t max_eqs = compute_max_active_eqs(cfg_copy);
+    const uint32_t hot_eq_cap = (max_eqs < kHotEqCap) ? max_eqs : kHotEqCap;
+    const uint32_t cold_eq_cap = max_eqs - hot_eq_cap;
     const uint32_t max_s1_chunks = (cfg_copy.window_size / g_max) + 2u;
     const uint32_t s1_bank_count = compute_s1_bank_count(cfg_copy, g_max, plane_stride);
     const uint32_t chunk_cache_slots = compute_chunk_cache_slots(cfg_copy);
     const uint32_t prref_col_cap = compute_prref_col_cap(cfg_copy);
     const uint32_t prref_row_cap = compute_prref_row_cap(cfg_copy);
-    const size_t prref_a_stride = align_up(static_cast<size_t>(prref_col_cap), kWorkspaceAlignment);
-    const size_t prref_t_stride = align_up(static_cast<size_t>(prref_row_cap), kWorkspaceAlignment);
+    const uint32_t hot_prref_col_cap =
+        (prref_col_cap < kHotPrrefCap) ? prref_col_cap : kHotPrrefCap;
+    const uint32_t hot_prref_row_cap =
+        (prref_row_cap < kHotPrrefCap) ? prref_row_cap : kHotPrrefCap;
+    const bool has_cold_prref =
+        (prref_col_cap > hot_prref_col_cap) || (prref_row_cap > hot_prref_row_cap);
+    const size_t hot_prref_a_stride =
+        align_up(static_cast<size_t>(hot_prref_col_cap), kWorkspaceAlignment);
+    const size_t hot_prref_t_stride =
+        align_up(static_cast<size_t>(hot_prref_row_cap), kWorkspaceAlignment);
+    const size_t cold_prref_a_stride =
+        align_up(static_cast<size_t>(prref_col_cap), kWorkspaceAlignment);
+    const size_t cold_prref_t_stride =
+        align_up(static_cast<size_t>(prref_row_cap), kWorkspaceAlignment);
 
     // Exact byte-accurate arena preflight BEFORE placement-constructing `Impl` so a failed
     // same-arena `reset()` never clobbers a previously live decoder (`#428` P1-1)!
@@ -14820,7 +15230,8 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
             return true;
         };
         const size_t ring_plane_bytes = static_cast<size_t>(ring_cap) * plane_stride;
-        const size_t eq_plane_bytes = static_cast<size_t>(max_eqs) * plane_stride;
+        const size_t hot_eq_plane_bytes = static_cast<size_t>(hot_eq_cap) * plane_stride;
+        const size_t cold_eq_plane_bytes = static_cast<size_t>(cold_eq_cap) * plane_stride;
         const size_t coset_plane_bytes = static_cast<size_t>(kStreamCosetSize) * plane_stride;
 
         bool fits = preflight_step(sizeof(Impl));
@@ -14831,12 +15242,6 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
         fits = fits && preflight_step(static_cast<size_t>(ring_cap) * sizeof(uint8_t));
         fits = fits && preflight_step(static_cast<size_t>(known_words) * sizeof(uint64_t));
         fits = fits && preflight_step(static_cast<size_t>(leaf_words) * sizeof(uint64_t));
-        fits = fits && preflight_step(static_cast<size_t>(max_eqs) * sizeof(Equation));
-        for (uint32_t q = 0u; fits && q < q_count; ++q) {
-            fits = preflight_step(eq_plane_bytes);
-        }
-        fits = fits && preflight_step(static_cast<size_t>(max_eqs) * sizeof(uint32_t));
-        fits = fits && preflight_step(static_cast<size_t>(max_eqs) * sizeof(uint32_t));
         for (uint32_t b = 0u; fits && b < s1_bank_count; ++b) {
             if (use_global_q_fold) {
                 fits = preflight_step(static_cast<size_t>(num_leaves) * sizeof(uint16_t));
@@ -14862,12 +15267,42 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
         }
         fits = fits && preflight_step(static_cast<size_t>(ring_cap) * sizeof(uint64_t));
         fits = fits && preflight_step(cfg_copy.packet_bytes);
-        if (fits && prref_col_cap > 0u && prref_row_cap > 0u) {
-            const size_t prref_a_bytes = static_cast<size_t>(prref_row_cap) * prref_a_stride;
-            const size_t prref_t_bytes = static_cast<size_t>(prref_row_cap) * prref_t_stride;
+        for (uint32_t q = 0u; fits && q < q_count; ++q) {
+            fits = preflight_step(hot_eq_plane_bytes);
+        }
+        if (fits && hot_prref_col_cap > 0u && hot_prref_row_cap > 0u) {
+            const size_t hot_a_bytes = static_cast<size_t>(hot_prref_row_cap) * hot_prref_a_stride;
+            const size_t hot_t_bytes = static_cast<size_t>(hot_prref_row_cap) * hot_prref_t_stride;
             for (uint32_t q = 0u; fits && q < q_count; ++q) {
-                fits = preflight_step(prref_a_bytes);
-                fits = fits && preflight_step(prref_t_bytes);
+                fits = preflight_step(hot_a_bytes);
+                fits = fits && preflight_step(hot_t_bytes);
+            }
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_col_cap) * sizeof(uint64_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_col_cap) * sizeof(uint32_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_col_cap) * sizeof(uint32_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_row_cap) * sizeof(uint32_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_row_cap) * sizeof(uint32_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_row_cap) * sizeof(uint32_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_row_cap) * sizeof(uint32_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_row_cap) * sizeof(uint32_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_row_cap) * sizeof(uint32_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_row_cap) * sizeof(uint32_t));
+            fits = fits && preflight_step(static_cast<size_t>(hot_prref_row_cap) * sizeof(uint64_t));
+        }
+        fits = fits && preflight_step(static_cast<size_t>(max_eqs) * sizeof(uint32_t));
+        fits = fits && preflight_step(static_cast<size_t>(max_eqs) * sizeof(Equation));
+        if (fits && cold_eq_cap > 0u) {
+            fits = preflight_step(static_cast<size_t>(cold_eq_cap) * sizeof(uint32_t));
+            for (uint32_t q = 0u; fits && q < q_count; ++q) {
+                fits = preflight_step(cold_eq_plane_bytes);
+            }
+        }
+        if (fits && has_cold_prref) {
+            const size_t cold_a_bytes = static_cast<size_t>(prref_row_cap) * cold_prref_a_stride;
+            const size_t cold_t_bytes = static_cast<size_t>(prref_row_cap) * cold_prref_t_stride;
+            for (uint32_t q = 0u; fits && q < q_count; ++q) {
+                fits = preflight_step(cold_a_bytes);
+                fits = fits && preflight_step(cold_t_bytes);
             }
             fits = fits && preflight_step(static_cast<size_t>(prref_col_cap) * sizeof(uint64_t));
             fits = fits && preflight_step(static_cast<size_t>(prref_col_cap) * sizeof(uint32_t));
@@ -14911,6 +15346,8 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
     impl->num_leaves = num_leaves;
     impl->use_global_q_fold = use_global_q_fold;
     impl->max_eqs = max_eqs;
+    impl->hot_eq_cap = hot_eq_cap;
+    impl->cold_eq_cap = cold_eq_cap;
     impl->max_s1_chunks = max_s1_chunks;
     impl->s1_bank_count = s1_bank_count;
     impl->chunk_cache_slots = chunk_cache_slots;
@@ -14918,8 +15355,16 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
     impl->max_m_rref = compute_max_m_rref(cfg_copy);
     impl->prref_col_cap = prref_col_cap;
     impl->prref_row_cap = prref_row_cap;
-    impl->prref_a_stride = prref_a_stride;
-    impl->prref_t_stride = prref_t_stride;
+    impl->hot_prref_col_cap = hot_prref_col_cap;
+    impl->hot_prref_row_cap = hot_prref_row_cap;
+    impl->hot_prref_a_stride = hot_prref_a_stride;
+    impl->hot_prref_t_stride = hot_prref_t_stride;
+    impl->cold_prref_a_stride = cold_prref_a_stride;
+    impl->cold_prref_t_stride = cold_prref_t_stride;
+    impl->has_cold_prref = has_cold_prref;
+    impl->prref_is_hot = true;
+    impl->prref_a_stride = hot_prref_a_stride;
+    impl->prref_t_stride = hot_prref_t_stride;
     impl->stage3_scratch_bytes = stage3_scratch;
     impl->min_evict_inner_scratch_bytes = inner_max_scratch;
     impl->hankel_scratch_budget = hankel_budget;
@@ -14953,6 +15398,7 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
         }
     }
     impl->last_anchored_gamma = kInvalidCoord;
+    impl->coset_step_confirmed = false;
     impl->cold_direct_gamma = kInvalidCoord;
     impl->last_gamma_win_end = 0u;
     impl->ema_step_per_gamma = 0u;
@@ -14980,6 +15426,7 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
         return Status::WorkspaceTooSmall;
     };
 
+    // --- HOT PREFIX ---
     // W2 (`#1164`): `src_planes`, `slot_seq`, `s1_banks[*].planes`, and `fifo_seqs` are gated by
     // `slot_state`/`known_bits`, `s1_banks[*].gamma_coord`, and `fifo_count` respectively (with
     // `< plane_stride` tails zeroed in `stream_pack_source_to_planes` / `mark_slot_known` /
@@ -15000,28 +15447,6 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
     if (impl->slot_seq == nullptr || impl->slot_state == nullptr ||
         impl->known_bits == nullptr || impl->leaf_ifft_bits == nullptr) {
         return fail();
-    }
-
-    impl->eqs = ws.alloc<Equation>(impl->max_eqs);
-    if (impl->eqs == nullptr) {
-        return fail();
-    }
-    for (uint32_t q = 0u; q < impl->q_count; ++q) {
-        impl->eq_planes[q] =
-            ws.alloc<uint8_t>(static_cast<size_t>(impl->max_eqs) * impl->plane_stride, kWorkspaceAlignment);
-        if (impl->eq_planes[q] == nullptr) {
-            return fail();
-        }
-    }
-    impl->active_list = ws.alloc<uint32_t>(impl->max_eqs);
-    impl->free_stack = ws.alloc<uint32_t>(impl->max_eqs);
-    if (impl->active_list == nullptr || impl->free_stack == nullptr) {
-        return fail();
-    }
-    impl->num_active = 0u;
-    impl->num_free = impl->max_eqs;
-    for (uint32_t i = 0u; i < impl->max_eqs; ++i) {
-        impl->free_stack[i] = impl->max_eqs - 1u - i;
     }
 
     for (uint32_t b = 0u; b < impl->s1_bank_count; ++b) {
@@ -15081,36 +15506,123 @@ Status StreamDecoder::reset(const StreamConfig& cfg,
         return fail();
     }
 
-    if (impl->prref_col_cap > 0u && impl->prref_row_cap > 0u) {
-        const size_t prref_a_bytes = static_cast<size_t>(impl->prref_row_cap) * impl->prref_a_stride;
-        const size_t prref_t_bytes = static_cast<size_t>(impl->prref_row_cap) * impl->prref_t_stride;
-        for (uint32_t q = 0u; q < impl->q_count; ++q) {
-            impl->prref_A_p[q] = ws.alloc<uint8_t>(prref_a_bytes, kWorkspaceAlignment);
-            impl->prref_T_p[q] = ws.alloc<uint8_t>(prref_t_bytes, kWorkspaceAlignment);
-            if (impl->prref_A_p[q] == nullptr || impl->prref_T_p[q] == nullptr) {
-                return fail();
-            }
-        }
-        impl->prref_col_seq = ws.alloc<uint64_t>(impl->prref_col_cap);
-        impl->prref_col_y = ws.alloc<uint32_t>(impl->prref_col_cap);
-        impl->prref_piv_row_for_col = ws.alloc<uint32_t>(impl->prref_col_cap);
-        impl->prref_piv_col = ws.alloc<uint32_t>(impl->prref_row_cap);
-        impl->prref_a_lo = ws.alloc<uint32_t>(impl->prref_row_cap);
-        impl->prref_a_hi = ws.alloc<uint32_t>(impl->prref_row_cap);
-        impl->prref_a_nnz = ws.alloc<uint32_t>(impl->prref_row_cap);
-        impl->prref_t_lo = ws.alloc<uint32_t>(impl->prref_row_cap);
-        impl->prref_t_hi = ws.alloc<uint32_t>(impl->prref_row_cap);
-        impl->prref_basis_eq_idx = ws.alloc<uint32_t>(impl->prref_row_cap);
-        impl->prref_basis_eq_uid = ws.alloc<uint64_t>(impl->prref_row_cap);
-        if (impl->prref_col_seq == nullptr || impl->prref_col_y == nullptr ||
-            impl->prref_piv_row_for_col == nullptr || impl->prref_piv_col == nullptr ||
-            impl->prref_a_lo == nullptr || impl->prref_a_hi == nullptr ||
-            impl->prref_a_nnz == nullptr || impl->prref_t_lo == nullptr ||
-            impl->prref_t_hi == nullptr || impl->prref_basis_eq_idx == nullptr ||
-            impl->prref_basis_eq_uid == nullptr) {
+    for (uint32_t q = 0u; q < impl->q_count; ++q) {
+        impl->hot_eq_planes[q] = ws.alloc<uint8_t>(
+            static_cast<size_t>(impl->hot_eq_cap) * impl->plane_stride, kWorkspaceAlignment);
+        if (impl->hot_eq_planes[q] == nullptr) {
             return fail();
         }
     }
+
+    if (impl->hot_prref_col_cap > 0u && impl->hot_prref_row_cap > 0u) {
+        const size_t hot_a_bytes =
+            static_cast<size_t>(impl->hot_prref_row_cap) * impl->hot_prref_a_stride;
+        const size_t hot_t_bytes =
+            static_cast<size_t>(impl->hot_prref_row_cap) * impl->hot_prref_t_stride;
+        for (uint32_t q = 0u; q < impl->q_count; ++q) {
+            impl->hot_prref_A_p[q] = ws.alloc<uint8_t>(hot_a_bytes, kWorkspaceAlignment);
+            impl->hot_prref_T_p[q] = ws.alloc<uint8_t>(hot_t_bytes, kWorkspaceAlignment);
+            if (impl->hot_prref_A_p[q] == nullptr || impl->hot_prref_T_p[q] == nullptr) {
+                return fail();
+            }
+        }
+        impl->hot_prref_col_seq = ws.alloc<uint64_t>(impl->hot_prref_col_cap);
+        impl->hot_prref_col_y = ws.alloc<uint32_t>(impl->hot_prref_col_cap);
+        impl->hot_prref_piv_row_for_col = ws.alloc<uint32_t>(impl->hot_prref_col_cap);
+        impl->hot_prref_piv_col = ws.alloc<uint32_t>(impl->hot_prref_row_cap);
+        impl->hot_prref_a_lo = ws.alloc<uint32_t>(impl->hot_prref_row_cap);
+        impl->hot_prref_a_hi = ws.alloc<uint32_t>(impl->hot_prref_row_cap);
+        impl->hot_prref_a_nnz = ws.alloc<uint32_t>(impl->hot_prref_row_cap);
+        impl->hot_prref_t_lo = ws.alloc<uint32_t>(impl->hot_prref_row_cap);
+        impl->hot_prref_t_hi = ws.alloc<uint32_t>(impl->hot_prref_row_cap);
+        impl->hot_prref_basis_eq_idx = ws.alloc<uint32_t>(impl->hot_prref_row_cap);
+        impl->hot_prref_basis_eq_uid = ws.alloc<uint64_t>(impl->hot_prref_row_cap);
+        if (impl->hot_prref_col_seq == nullptr || impl->hot_prref_col_y == nullptr ||
+            impl->hot_prref_piv_row_for_col == nullptr || impl->hot_prref_piv_col == nullptr ||
+            impl->hot_prref_a_lo == nullptr || impl->hot_prref_a_hi == nullptr ||
+            impl->hot_prref_a_nnz == nullptr || impl->hot_prref_t_lo == nullptr ||
+            impl->hot_prref_t_hi == nullptr || impl->hot_prref_basis_eq_idx == nullptr ||
+            impl->hot_prref_basis_eq_uid == nullptr) {
+            return fail();
+        }
+    }
+
+    // Hot/cold boundary arrays (zero initialization loop in reset()!).
+    impl->active_list = ws.alloc<uint32_t>(impl->max_eqs);
+    impl->eqs = ws.alloc<Equation>(impl->max_eqs);
+    if (impl->active_list == nullptr || impl->eqs == nullptr) {
+        return fail();
+    }
+    impl->num_active = 0u;
+    impl->num_free = impl->max_eqs;
+    impl->next_fresh_eq = 0u;
+    impl->hot_free_count = 0u;
+    impl->cold_free_count = 0u;
+
+    // --- COLD TAIL (0 bytes written in reset(), 0 pages faulted when peak_active <= 64 & E <= 64) ---
+    if (impl->cold_eq_cap > 0u) {
+        impl->cold_free_stack = ws.alloc<uint32_t>(impl->cold_eq_cap);
+        if (impl->cold_free_stack == nullptr) {
+            return fail();
+        }
+        for (uint32_t q = 0u; q < impl->q_count; ++q) {
+            impl->cold_eq_planes[q] = ws.alloc<uint8_t>(
+                static_cast<size_t>(impl->cold_eq_cap) * impl->plane_stride, kWorkspaceAlignment);
+            if (impl->cold_eq_planes[q] == nullptr) {
+                return fail();
+            }
+        }
+    }
+
+    if (impl->has_cold_prref) {
+        const size_t cold_a_bytes =
+            static_cast<size_t>(impl->prref_row_cap) * impl->cold_prref_a_stride;
+        const size_t cold_t_bytes =
+            static_cast<size_t>(impl->prref_row_cap) * impl->cold_prref_t_stride;
+        for (uint32_t q = 0u; q < impl->q_count; ++q) {
+            impl->cold_prref_A_p[q] = ws.alloc<uint8_t>(cold_a_bytes, kWorkspaceAlignment);
+            impl->cold_prref_T_p[q] = ws.alloc<uint8_t>(cold_t_bytes, kWorkspaceAlignment);
+            if (impl->cold_prref_A_p[q] == nullptr || impl->cold_prref_T_p[q] == nullptr) {
+                return fail();
+            }
+        }
+        impl->cold_prref_col_seq = ws.alloc<uint64_t>(impl->prref_col_cap);
+        impl->cold_prref_col_y = ws.alloc<uint32_t>(impl->prref_col_cap);
+        impl->cold_prref_piv_row_for_col = ws.alloc<uint32_t>(impl->prref_col_cap);
+        impl->cold_prref_piv_col = ws.alloc<uint32_t>(impl->prref_row_cap);
+        impl->cold_prref_a_lo = ws.alloc<uint32_t>(impl->prref_row_cap);
+        impl->cold_prref_a_hi = ws.alloc<uint32_t>(impl->prref_row_cap);
+        impl->cold_prref_a_nnz = ws.alloc<uint32_t>(impl->prref_row_cap);
+        impl->cold_prref_t_lo = ws.alloc<uint32_t>(impl->prref_row_cap);
+        impl->cold_prref_t_hi = ws.alloc<uint32_t>(impl->prref_row_cap);
+        impl->cold_prref_basis_eq_idx = ws.alloc<uint32_t>(impl->prref_row_cap);
+        impl->cold_prref_basis_eq_uid = ws.alloc<uint64_t>(impl->prref_row_cap);
+        if (impl->cold_prref_col_seq == nullptr || impl->cold_prref_col_y == nullptr ||
+            impl->cold_prref_piv_row_for_col == nullptr || impl->cold_prref_piv_col == nullptr ||
+            impl->cold_prref_a_lo == nullptr || impl->cold_prref_a_hi == nullptr ||
+            impl->cold_prref_a_nnz == nullptr || impl->cold_prref_t_lo == nullptr ||
+            impl->cold_prref_t_hi == nullptr || impl->cold_prref_basis_eq_idx == nullptr ||
+            impl->cold_prref_basis_eq_uid == nullptr) {
+            return fail();
+        }
+    } else {
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            impl->cold_prref_A_p[q] = impl->hot_prref_A_p[q];
+            impl->cold_prref_T_p[q] = impl->hot_prref_T_p[q];
+        }
+        impl->cold_prref_col_seq = impl->hot_prref_col_seq;
+        impl->cold_prref_col_y = impl->hot_prref_col_y;
+        impl->cold_prref_piv_row_for_col = impl->hot_prref_piv_row_for_col;
+        impl->cold_prref_piv_col = impl->hot_prref_piv_col;
+        impl->cold_prref_a_lo = impl->hot_prref_a_lo;
+        impl->cold_prref_a_hi = impl->hot_prref_a_hi;
+        impl->cold_prref_a_nnz = impl->hot_prref_a_nnz;
+        impl->cold_prref_t_lo = impl->hot_prref_t_lo;
+        impl->cold_prref_t_hi = impl->hot_prref_t_hi;
+        impl->cold_prref_basis_eq_idx = impl->hot_prref_basis_eq_idx;
+        impl->cold_prref_basis_eq_uid = impl->hot_prref_basis_eq_uid;
+    }
+    impl->bind_prref_storage(true);
 
     // Transactional commit: only replace `impl_` after all validations and allocations succeed!
     impl_ = impl;

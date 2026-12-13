@@ -36,6 +36,7 @@
 #include <cstring>
 #include <limits>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -5490,10 +5491,965 @@ void test_r2_2a_sliding_window_poly_and_leaf_pacing() {
     std::printf("  -> PASS\n");
 }
 
+// ============================================================================
+// Test 14: [NW-1 / R2-2A-Dec] StreamDecoder Hot/Cold Working-Set Split,
+//          Bounded Hot Scratch, Hot<->Cold Equation & prref Promotion,
+//          Transactional Rollback Parity, 64-Offset Alignment, and 7-ISA/4T
+// ============================================================================
+void test_nw1_decoder_hot_cold_working_set() {
+    std::printf("[Test 14] [NW-1 / R2-2A-Dec] Hot/cold 0xA5 resident cap, cold overflow/return, prref promo, tx rollback, 7-ISA/4T...\n");
+
+    auto count_touched_pages = [](const uint8_t* buf, size_t nbytes, uint8_t poison) noexcept -> size_t {
+        size_t pages = 0u;
+        for (size_t off = 0u; off < nbytes; off += 4096u) {
+            const size_t lim = (off + 4096u < nbytes) ? (off + 4096u) : nbytes;
+            for (size_t i = off; i < lim; ++i) {
+                if (buf[i] != poison) {
+                    ++pages;
+                    break;
+                }
+            }
+        }
+        return pages;
+    };
+
+    auto range_all_equal = [](const uint8_t* buf, size_t begin, size_t end, uint8_t poison) noexcept -> bool {
+        for (size_t i = begin; i < end; ++i) {
+            if (buf[i] != poison) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto next_rng64 = [](uint64_t& st) noexcept -> uint64_t {
+        st ^= st << 13u;
+        st ^= st >> 7u;
+        st ^= st << 17u;
+        return st;
+    };
+
+    // 14A. Exact 0xA5 Hot Prefix / Untouched Cold Tail & Resident Page Budget Audit (seed = 987):
+    //      W = 1024, S in {1200, 1408}, GF16 & GF32, 10% (5% drop) & 25% (15% drop),
+    //      verifying both verify_wire_consistency = false & true, reset() <= 64 KiB,
+    //      dec_sc hwm <= 96/128 KiB, total touched pages <= 2.87 / 3.35 / 3.55 MiB,
+    //      and 100% untouched 0xA5 cold tail!
+    {
+        struct MemCase {
+            size_t S;
+            StreamParityField field;
+            uint32_t cad;
+            uint32_t drop_pct;
+            bool verify_wire;
+            size_t max_total_bytes;
+            size_t max_sc_hwm;
+            size_t cold_tail_bytes;
+        };
+        const MemCase mcases[] = {
+            {1200u, StreamParityField::GF16, 10u,  5u, false, 3009413u,  98304u, 3407872u},  // <= 2.87 MiB, >= 3.25 MiB cold tail
+            {1200u, StreamParityField::GF16,  4u, 15u, true,  3040870u,  98304u, 3407872u},  // <= 2.90 MiB
+            {1408u, StreamParityField::GF16, 10u,  5u, false, 3512729u,  98304u, 3932160u},  // <= 3.35 MiB, >= 3.75 MiB cold tail
+            {1408u, StreamParityField::GF16,  4u, 15u, true,  3512729u,  98304u, 3932160u},  // <= 3.35 MiB
+            {1408u, StreamParityField::GF32, 10u,  5u, false, 3722444u, 131072u, 4980736u},  // <= 3.55 MiB, >= 4.75 MiB cold tail
+        };
+
+        for (size_t ci = 0u; ci < sizeof(mcases) / sizeof(mcases[0]); ++ci) {
+            const MemCase& mc = mcases[ci];
+            StreamConfig cfg{};
+            cfg.window_size = 1024u;
+            cfg.packet_bytes = mc.S;
+            cfg.parity_field = mc.field;
+            cfg.key_seed = 987u;
+            cfg.verify_wire_consistency = mc.verify_wire;
+
+            const size_t ews_b = StreamEncoder::required_workspace_bytes(cfg);
+            const size_t esc_b = StreamEncoder::required_scratch_bytes(cfg);
+            const size_t dws_b = StreamDecoder::required_workspace_bytes(cfg);
+            const size_t dsc_b = StreamDecoder::required_scratch_bytes(cfg);
+            REQUIRE(dws_b > mc.cold_tail_bytes);
+
+            Workspace ews(ews_b);
+            Workspace esc(esc_b);
+            StreamEncoder enc;
+            REQUIRE(is_ok(enc.reset(cfg, ews)));
+
+            constexpr uint8_t kPoison = 0xA5u;
+            std::vector<uint8_t> dws_raw(dws_b + 64u, kPoison);
+            std::vector<uint8_t> dsc_raw(dsc_b + 64u, kPoison);
+            const uintptr_t dws_p = (reinterpret_cast<uintptr_t>(dws_raw.data()) + 63u) & ~uintptr_t{63u};
+            const uintptr_t dsc_p = (reinterpret_cast<uintptr_t>(dsc_raw.data()) + 63u) & ~uintptr_t{63u};
+            uint8_t* dws_buf = reinterpret_cast<uint8_t*>(dws_p);
+            uint8_t* dsc_buf = reinterpret_cast<uint8_t*>(dsc_p);
+
+            Workspace dws = Workspace::from_external(dws_buf, dws_b);
+            Workspace dsc = Workspace::from_external(dsc_buf, dsc_b);
+
+            const uint64_t salt = 0x14A0000000000000ull ^ (ci * 977ull);
+            RecoveryCheck rec{salt, mc.S, {}};
+            StreamDecoder dec;
+            REQUIRE(is_ok(dec.reset(cfg, dws, StreamRecoverCallback(&RecoveryCheck::callback, &rec))));
+
+            // Lazy reset invariant: reset() must touch <= 64 KiB (no O(max_eqs) zero/init loop!).
+            const size_t rst_pages = count_touched_pages(dws_buf, dws_b, kPoison);
+            REQUIRE(rst_pages * 4096u <= 65536u);
+
+            std::vector<uint8_t> pkt(mc.S);
+            const size_t rwire = enc.repair_wire_bytes();
+            std::vector<uint8_t> rbuf(rwire);
+            uint64_t rng = 987ull ^ (ci * 0x9E3779B97F4A7C15ull);
+            uint64_t expected_drops = 0u;
+            size_t max_sc_hwm = 0u;
+
+            // Stream 3,072 packets (crossing full ring_cap = 2,048 wraparound!) + up to 32 trailing repairs.
+            for (uint64_t s = 0u; s < 3072u; ++s) {
+                fill_packet(s, salt, pkt.data(), mc.S);
+                REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+                const bool drop = (s >= 64u) && (s < 3008u) && ((next_rng64(rng) % 100u) < mc.drop_pct);
+                if (!drop) {
+                    dsc.reset();
+                    REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+                    if (dsc.high_water_mark() > max_sc_hwm) {
+                        max_sc_hwm = dsc.high_water_mark();
+                    }
+                } else {
+                    ++expected_drops;
+                }
+                if (((s + 1u) % mc.cad) == 0u) {
+                    RepairHeader hdr{};
+                    esc.reset();
+                    REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+                    dsc.reset();
+                    REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+                    if (dsc.high_water_mark() > max_sc_hwm) {
+                        max_sc_hwm = dsc.high_water_mark();
+                    }
+                }
+            }
+            for (uint32_t tail_r = 0u; tail_r < 32u && dec.unresolved_erasure_count() > 0u; ++tail_r) {
+                RepairHeader hdr{};
+                esc.reset();
+                REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+                if (dsc.high_water_mark() > max_sc_hwm) {
+                    max_sc_hwm = dsc.high_water_mark();
+                }
+            }
+            REQUIRE(expected_drops > 50u);
+            REQUIRE(rec.recovered.size() == expected_drops);
+            REQUIRE(dec.active_equation_count() == 0u);
+            REQUIRE(dec.unresolved_erasure_count() == 0u);
+
+            const size_t ws_pages = count_touched_pages(dws_buf, dws_b, kPoison);
+            const size_t sc_pages = count_touched_pages(dsc_buf, dsc_b, kPoison);
+            REQUIRE(max_sc_hwm <= mc.max_sc_hwm);
+            REQUIRE((ws_pages + sc_pages) * 4096u <= mc.max_total_bytes);
+            // Every byte in the cold tail MUST remain 0xA5 untouched!
+            REQUIRE(range_all_equal(dws_buf, dws_b - mc.cold_tail_bytes, dws_b, kPoison));
+        }
+    }
+
+    // 14B. Hot -> Cold -> Hot Equation Pool Overflow (E = 128 > kHotEqCap = 64) & Priority Return:
+    //      Overflow into cold_eq_planes + cold_free_stack, recover bit-exact, re-poison cold tail
+    //      back to 0xA5 once active_equation_count() == 0, then stream 1,500 steady-state packets
+    //      and assert EVERY byte of the re-poisoned cold tail stays 0xA5 (proving hot_free_stack
+    //      priority immediately re-confines active equations to [0..63])!
+    for (StreamParityField field : {StreamParityField::GF16, StreamParityField::GF32}) {
+        StreamConfig cfg{};
+        cfg.window_size = 1024u;
+        cfg.packet_bytes = (field == StreamParityField::GF16) ? 1408u : 1409u;
+        cfg.parity_field = field;
+        cfg.key_seed = 0x14B0u + static_cast<uint32_t>(field);
+        cfg.verify_wire_consistency = true;
+
+        const size_t dws_b = StreamDecoder::required_workspace_bytes(cfg);
+        const size_t dsc_b = StreamDecoder::required_scratch_bytes(cfg);
+        const size_t cold_tail = (field == StreamParityField::GF16) ? 3932160u : 4980736u;
+        REQUIRE(dws_b > cold_tail);
+
+        Workspace ews(StreamEncoder::required_workspace_bytes(cfg));
+        Workspace esc(StreamEncoder::required_scratch_bytes(cfg));
+        StreamEncoder enc;
+        REQUIRE(is_ok(enc.reset(cfg, ews)));
+
+        constexpr uint8_t kPoison = 0xA5u;
+        std::vector<uint8_t> dws_raw(dws_b + 64u, kPoison);
+        uint8_t* dws_buf = reinterpret_cast<uint8_t*>(
+            (reinterpret_cast<uintptr_t>(dws_raw.data()) + 63u) & ~uintptr_t{63u});
+        Workspace dws = Workspace::from_external(dws_buf, dws_b);
+        Workspace dsc(dsc_b);
+
+        const uint64_t salt = 0x14B0000000000000ull ^ static_cast<uint64_t>(field);
+        RecoveryCheck rec{salt, cfg.packet_bytes, {}};
+        StreamDecoder dec;
+        REQUIRE(is_ok(dec.reset(cfg, dws, StreamRecoverCallback(&RecoveryCheck::callback, &rec))));
+
+        std::vector<uint8_t> pkt(cfg.packet_bytes);
+        const size_t rwire = enc.repair_wire_bytes();
+        std::vector<uint8_t> rbuf(rwire);
+
+        // Phase 1: Drop 128 contiguous packets [200..327] inside [0..1023], emit 128 repairs -> cold overflow!
+        for (uint64_t s = 0u; s < 1024u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+            if (s < 200u || s >= 328u) {
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+            }
+        }
+        for (uint32_t r = 0u; r < 128u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+            if (r == 80u) {
+                REQUIRE(dec.active_equation_count() > 64u);
+            }
+        }
+        REQUIRE(rec.recovered.size() == 128u);
+        REQUIRE(dec.active_equation_count() == 0u);
+        // Confirm cold_eq_planes WAS actually used during E = 128 (> 64)!
+        REQUIRE(!range_all_equal(dws_buf, dws_b - cold_tail, dws_b, kPoison));
+
+        // Phase 2: Re-poison cold tail back to 0xA5 and stream 1,500 steady-state packets (5% loss).
+        std::memset(dws_buf + (dws_b - cold_tail), kPoison, cold_tail);
+        uint64_t rng = 0x14B2987ull ^ static_cast<uint64_t>(field);
+        uint64_t phase2_drops = 0u;
+        for (uint64_t s = 1024u; s < 2524u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+            const bool drop = (s < 2480u) && ((next_rng64(rng) % 100u) < 5u);
+            if (!drop) {
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+            } else {
+                ++phase2_drops;
+            }
+            if (((s + 1u) % 10u) == 0u) {
+                RepairHeader hdr{};
+                esc.reset();
+                REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+            }
+        }
+        for (uint32_t tail_r = 0u; tail_r < 32u && dec.unresolved_erasure_count() > 0u; ++tail_r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        REQUIRE(phase2_drops > 20u);
+        REQUIRE(rec.recovered.size() == 128u + phase2_drops);
+        REQUIRE(dec.active_equation_count() == 0u);
+        // Priority hot_free_stack return: cold tail MUST stay 100% 0xA5 untouched!
+        REQUIRE(range_all_equal(dws_buf, dws_b - cold_tail, dws_b, kPoison));
+    }
+
+    // 14C. Hot -> Cold `prref` Lossless Promotion & Re-bind (E = 48 -> E = 96 Mid-Component
+    //      Staggered Staircase, then E = 24 Re-bind to hot_prref, GF16 & GF32, odd S = 1409):
+    for (StreamParityField field : {StreamParityField::GF16, StreamParityField::GF32}) {
+        StreamConfig cfg{};
+        cfg.window_size = 1024u;
+        cfg.packet_bytes = 1409u;
+        cfg.parity_field = field;
+        cfg.key_seed = 0x14C0u + static_cast<uint32_t>(field);
+        cfg.verify_wire_consistency = true;
+
+        const size_t dws_b = StreamDecoder::required_workspace_bytes(cfg);
+        const size_t dsc_b = StreamDecoder::required_scratch_bytes(cfg);
+        // `cold_prref` occupies the final >= 1.0 MiB (GF16) / >= 2.0 MiB (GF32) of dec_ws!
+        const size_t cold_prref_tail = (field == StreamParityField::GF16) ? 1048576u : 2097152u;
+        REQUIRE(dws_b > cold_prref_tail);
+
+        Workspace ews(StreamEncoder::required_workspace_bytes(cfg));
+        Workspace esc(StreamEncoder::required_scratch_bytes(cfg));
+        StreamEncoder enc;
+        REQUIRE(is_ok(enc.reset(cfg, ews)));
+
+        constexpr uint8_t kPoison = 0xA5u;
+        std::vector<uint8_t> dws_raw(dws_b + 64u, kPoison);
+        uint8_t* dws_buf = reinterpret_cast<uint8_t*>(
+            (reinterpret_cast<uintptr_t>(dws_raw.data()) + 63u) & ~uintptr_t{63u});
+        Workspace dws = Workspace::from_external(dws_buf, dws_b);
+        Workspace dsc(dsc_b);
+
+        const uint64_t salt = 0x14C0000000000000ull ^ static_cast<uint64_t>(field);
+        RecoveryCheck rec{salt, cfg.packet_bytes, {}};
+        StreamDecoder dec;
+        REQUIRE(is_ok(dec.reset(cfg, dws, StreamRecoverCallback(&RecoveryCheck::callback, &rec))));
+
+        std::vector<uint8_t> pkt(cfg.packet_bytes);
+        const size_t rwire = enc.repair_wire_bytes();
+        std::vector<uint8_t> rbuf(rwire);
+
+        // Staggered staircase part 1: sources [0..147] with [100..147] (48 pkts) dropped;
+        // emit 16 repairs spanning [0..124) and 16 repairs spanning [0..148) -> triggers hot_prref (E = 48 <= 64)!
+        for (uint64_t s = 0u; s < 124u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+            if (s < 100u) {
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+            }
+        }
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        for (uint64_t s = 124u; s < 148u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+        }
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        // At E = 48 <= 64, prref MUST still reside in hot_prref -> cold_prref tail 100% 0xA5!
+        REQUIRE(dec.active_equation_count() == 32u);
+        REQUIRE(range_all_equal(dws_buf, dws_b - cold_prref_tail, dws_b, kPoison));
+
+        // Part 2: Extend staircase by dropping [148..195] (total E = 96 > 64) and emitting 64 repairs
+        // over [0..196) -> promotes hot_prref -> cold_prref losslessly and solves all 96 packets!
+        for (uint64_t s = 148u; s < 196u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+        }
+        for (uint32_t r = 0u; r < 64u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        REQUIRE(rec.recovered.size() == 96u);
+        REQUIRE(dec.active_equation_count() == 0u);
+        REQUIRE(!range_all_equal(dws_buf, dws_b - cold_prref_tail, dws_b, kPoison));
+
+        // Part 3: Re-poison cold_prref tail back to 0xA5, run a small E = 24 staggered staircase
+        // over [300..323] -> recovers all 24 packets bit-exact while cold_prref stays 100% 0xA5!
+        std::memset(dws_buf + (dws_b - cold_prref_tail), kPoison, cold_prref_tail);
+        for (uint64_t s = 196u; s < 312u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+            if (s < 300u) {
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+            }
+        }
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        for (uint64_t s = 312u; s < 324u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+        }
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        REQUIRE(rec.recovered.size() == 120u);
+        REQUIRE(dec.active_equation_count() == 0u);
+        REQUIRE(range_all_equal(dws_buf, dws_b - cold_prref_tail, dws_b, kPoison));
+
+        // Part 4 (P1-1 regression): Coexisting live hot_prref component (E = 24 <= 64) + disjoint
+        // scratch-only staircase component (E = 534 > prref_col_cap = 512, <= rref_limit = 1024)
+        // MUST NOT fault or promote `cold_prref_*`!
+        for (uint64_t s = 324u; s < 412u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+            if (s < 400u) {
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+            }
+        }
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        for (uint64_t s = 412u; s < 424u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+        }
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        REQUIRE(dec.active_equation_count() == 8u);
+        REQUIRE(range_all_equal(dws_buf, dws_b - cold_prref_tail, dws_b, kPoison));
+
+        // Advance to disjoint component B [1440..1973] (E = 534 > prref_col_cap = 512) while
+        // component A [400..423] stays retained in ring_cap = 2048 (`min_retained = 0`).
+        for (uint64_t s = 424u; s < 1970u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+            if (s < 1440u) {
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+            }
+        }
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        for (uint64_t s = 1970u; s < 1974u; ++s) {
+            fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+            REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+        }
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            RepairHeader hdr{};
+            esc.reset();
+            REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+            dsc.reset();
+            REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+        }
+        REQUIRE(dec.active_equation_count() == 12u);
+        REQUIRE(range_all_equal(dws_buf, dws_b - cold_prref_tail, dws_b, kPoison));
+    }
+
+    // 14D. Bounded Hot Transient Scratch Transactional Rollback Parity (hot_outer vs cold_outer,
+    //      non-evicting & evicting EvictionTx, WorkspaceTooSmall retry) + 64-Offset Alignment Sweep:
+    {
+        // (1) Exact 64-offset external arena alignment sweep (offsets 0..63, req - 1 -> WorkspaceTooSmall):
+        for (StreamParityField field : {StreamParityField::GF16, StreamParityField::GF32}) {
+            StreamConfig cfg{};
+            cfg.window_size = 1024u;
+            cfg.packet_bytes = 1408u;
+            cfg.parity_field = field;
+            const size_t req_ws = StreamDecoder::required_workspace_bytes(cfg);
+            REQUIRE(req_ws > 0u);
+            if (field == StreamParityField::GF16) {
+                REQUIRE(req_ws < 7500000u);
+            } else {
+                REQUIRE(req_ws < 9200000u);
+            }
+            std::vector<uint8_t> arena(req_ws + 64u, 0xCCu);
+            StreamDecoder dec;
+            for (size_t off = 0u; off < 64u; ++off) {
+                uint8_t* ptr = arena.data() + off;
+                const size_t align_slack =
+                    (64u - (reinterpret_cast<uintptr_t>(ptr) & 63u)) & 63u;
+                Workspace ws_ok = Workspace::from_external(ptr, req_ws);
+                REQUIRE(is_ok(dec.reset(cfg, ws_ok)));
+                const size_t exact_used = ws_ok.used();
+                REQUIRE(exact_used > 0u && exact_used + align_slack <= req_ws);
+                Workspace ws_exact = Workspace::from_external(ptr, exact_used + align_slack);
+                REQUIRE(ws_exact.capacity() == exact_used);
+                REQUIRE(is_ok(dec.reset(cfg, ws_exact)));
+                Workspace ws_one_short =
+                    Workspace::from_external(ptr, exact_used + align_slack - 1u);
+                REQUIRE(ws_one_short.capacity() == exact_used - 1u);
+                REQUIRE(dec.reset(cfg, ws_one_short) == Status::WorkspaceTooSmall);
+            }
+        }
+
+        // (2) Corrupt-repair rollback under hot_outer (count == 1, num_active < 64) BOTH non-evicting
+        //     and evicting (EvictionTx across ring_cap = 512 wraparound), plus cold_outer batch (count == 4):
+        for (bool use_batch : {false, true}) {
+            StreamConfig cfg{};
+            cfg.window_size = 256u;
+            cfg.packet_bytes = 513u;
+            cfg.parity_field = StreamParityField::GF16;
+            cfg.key_seed = use_batch ? 0x14D2u : 0x14D1u;
+            cfg.verify_wire_consistency = true;
+
+            Workspace ews(StreamEncoder::required_workspace_bytes(cfg));
+            Workspace esc(StreamEncoder::required_scratch_bytes(cfg));
+            Workspace dws(StreamDecoder::required_workspace_bytes(cfg));
+            const size_t dsc_b = StreamDecoder::required_scratch_bytes(cfg);
+            Workspace dsc(dsc_b);
+
+            StreamEncoder enc;
+            StreamDecoder dec;
+            const uint64_t salt = use_batch ? 0x14D2000000000000ull : 0x14D1000000000000ull;
+            RecoveryCheck rec{salt, cfg.packet_bytes, {}};
+            REQUIRE(is_ok(enc.reset(cfg, ews)));
+            REQUIRE(is_ok(dec.reset(cfg, dws, StreamRecoverCallback(&RecoveryCheck::callback, &rec))));
+
+            std::vector<uint8_t> pkt(cfg.packet_bytes);
+            const size_t rwire = enc.repair_wire_bytes();
+            std::vector<uint8_t> rbuf(rwire);
+
+            // Feed [0..511] (fills ring_cap = 512), dropping [400..405] (6 pkts) and adding 5 valid repairs:
+            for (uint64_t s = 0u; s < 512u; ++s) {
+                fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+                REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+                if (s < 400u || s >= 406u) {
+                    dsc.reset();
+                    REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+                }
+            }
+            for (uint32_t r = 0u; r < 5u; ++r) {
+                RepairHeader hdr{};
+                esc.reset();
+                REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_repair_packet(hdr, rbuf.data(), rwire, dsc)));
+            }
+            REQUIRE(dec.active_equation_count() == 5u);
+            REQUIRE(rec.recovered.empty());
+
+            // Advance encoder by 20 packets [512..531] (which forces ring eviction of [0..19] when
+            // the repair arrives at decoder!) and emit 2 valid repairs + 1 corrupted copy.
+            for (uint64_t s = 512u; s < 532u; ++s) {
+                fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+                REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+            }
+            RepairHeader h_good[4]{};
+            std::vector<std::vector<uint8_t>> r_good(4u, std::vector<uint8_t>(rwire));
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                esc.reset();
+                REQUIRE(is_ok(enc.emit_repair(r_good[k].data(), &h_good[k], esc)));
+            }
+            // Verify ALL S bytes of a retained source packet via duplicate-source `matches_retained_source`
+            // (exact payload == Ok; 1-bit flipped first & last bytes == InvalidArgument).
+            auto verify_retained_payload = [&](uint64_t check_seq) {
+                REQUIRE(dec.has_source_packet(check_seq));
+                std::vector<uint8_t> exact_pkt(cfg.packet_bytes);
+                fill_packet(check_seq, salt, exact_pkt.data(), cfg.packet_bytes);
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_source_packet(check_seq, exact_pkt.data(), dsc)));
+                std::vector<uint8_t> flipped_first = exact_pkt;
+                flipped_first[0] ^= 0x01u;
+                dsc.reset();
+                REQUIRE(dec.add_source_packet(check_seq, flipped_first.data(), dsc) ==
+                        Status::InvalidArgument);
+                std::vector<uint8_t> flipped_last = exact_pkt;
+                flipped_last[cfg.packet_bytes - 1u] ^= 0x80u;
+                dsc.reset();
+                REQUIRE(dec.add_source_packet(check_seq, flipped_last.data(), dsc) ==
+                        Status::InvalidArgument);
+            };
+
+            // Corrupt closing repair and verify transactional rollback / retry parity!
+            std::vector<uint8_t> r_bad = r_good[1];
+            r_bad[0] ^= 0xFFu;
+            if (!use_batch) {
+                // Single-repair `hot_outer` (`count == 1 && num_active < 64`):
+                // (a) WorkspaceTooSmall preflight preserves state untouched;
+                // (b) Non-evicting failing `hot_outer` `ComponentTx` rollback (odd S = 513:
+                //     flipping last wire byte induces nonzero logical source padding on recovered
+                //     candidates -> ComponentTx rolls back all 5 committed equations untouched!);
+                // (c) Valid 6th repair closes [400..405], corrupt 7th redundant repair rejected;
+                // (d) Evicting failing `hot_outer` `EvictionTx + ComponentTx` rollback:
+                //     with 1 committed equation (win_start=44 < new_min=48, clamped by EvictionTx)
+                //     and occupied ring slot 47 (`seq = 47`), an evicting single repair (`win_end = 560`)
+                //     with corrupted padding backs up & overwrites slot 47 with bogus `seq = 559`,
+                //     fails `InvalidArgument`, and rolls back BOTH `ComponentTx` & `EvictionTx` —
+                //     verified bit-exact across ALL 513 bytes of restored `seq = 47`!
+                for (uint64_t s = 512u; s < 532u; ++s) {
+                    fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+                    dsc.reset();
+                    REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+                }
+                Workspace tiny_sc(4096u);
+                REQUIRE(dec.add_repair_packet(h_good[0], r_good[0].data(), rwire, tiny_sc) ==
+                        Status::WorkspaceTooSmall);
+                REQUIRE(dec.active_equation_count() == 5u);
+                REQUIRE(rec.recovered.empty());
+
+                // (b) Non-evicting failing `hot_outer` `ComponentTx` rollback:
+                std::vector<uint8_t> r_pad_bad0 = r_good[0];
+                r_pad_bad0[rwire - 1u] ^= 0x80u;
+                dsc.reset();
+                REQUIRE(dec.add_repair_packet(h_good[0], r_pad_bad0.data(), rwire, dsc) ==
+                        Status::InvalidArgument);
+                REQUIRE(dec.active_equation_count() == 5u);
+                REQUIRE(rec.recovered.empty());
+                REQUIRE(!dec.has_source_packet(400u));
+                verify_retained_payload(410u);
+
+                // (c) Valid 6th repair recovers [400..405]; corrupt 7th redundant repair rejected:
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_repair_packet(h_good[0], r_good[0].data(), rwire, dsc)));
+                REQUIRE(rec.recovered.size() == 6u);
+                REQUIRE(dec.active_equation_count() == 0u);
+                dsc.reset();
+                REQUIRE(dec.add_repair_packet(h_good[1], r_bad.data(), rwire, dsc) ==
+                        Status::InvalidArgument);
+                REQUIRE(dec.active_equation_count() == 0u);
+
+                // (d) Evicting failing `hot_outer` `EvictionTx + ComponentTx` rollback:
+                //     Set up a fresh decoder state with 1 committed active equation spanning
+                //     `[44, 300)` (clamped on eviction of 47!) and `seq = 559` unknown at
+                //     `slot = 559 & 511 == 47` (colliding with retained `seq = 47`!).
+                {
+                    Workspace ews_ev(StreamEncoder::required_workspace_bytes(cfg));
+                    Workspace esc_ev(StreamEncoder::required_scratch_bytes(cfg));
+                    Workspace dws_ev(StreamDecoder::required_workspace_bytes(cfg));
+                    StreamEncoder enc_ev;
+                    StreamDecoder dec_ev;
+                    const uint64_t salt_ev = 0x14D9000000000000ull;
+                    RecoveryCheck rec_ev{salt_ev, cfg.packet_bytes, {}};
+                    REQUIRE(is_ok(enc_ev.reset(cfg, ews_ev)));
+                    REQUIRE(is_ok(dec_ev.reset(
+                        cfg, dws_ev, StreamRecoverCallback(&RecoveryCheck::callback, &rec_ev))));
+
+                    // Feed [0..299], dropping {280, 281}; emit 1 repair over [44..300) -> 1 committed eq!
+                    for (uint64_t s = 0u; s < 300u; ++s) {
+                        fill_packet(s, salt_ev, pkt.data(), cfg.packet_bytes);
+                        REQUIRE(is_ok(enc_ev.add_source_packet(s, pkt.data())));
+                        if (s != 280u && s != 281u) {
+                            dsc.reset();
+                            REQUIRE(is_ok(dec_ev.add_source_packet(s, pkt.data(), dsc)));
+                        }
+                    }
+                    RepairHeader h_comm{};
+                    esc_ev.reset();
+                    REQUIRE(is_ok(enc_ev.emit_repair(rbuf.data(), &h_comm, esc_ev)));
+                    dsc.reset();
+                    REQUIRE(is_ok(dec_ev.add_repair_packet(h_comm, rbuf.data(), rwire, dsc)));
+                    REQUIRE(dec_ev.active_equation_count() == 1u);
+
+                    // Feed [300..558] to both encoder & decoder (`horizon = 558`, `min_retained = 47`);
+                    // feed 559 to encoder ONLY (`559 & 511 == 47` -> collides with retained `seq = 47`!).
+                    for (uint64_t s = 300u; s < 560u; ++s) {
+                        fill_packet(s, salt_ev, pkt.data(), cfg.packet_bytes);
+                        REQUIRE(is_ok(enc_ev.add_source_packet(s, pkt.data())));
+                        if (s < 559u) {
+                            dsc.reset();
+                            REQUIRE(is_ok(dec_ev.add_source_packet(s, pkt.data(), dsc)));
+                        }
+                    }
+                    REQUIRE(dec_ev.has_source_packet(47u));
+                    REQUIRE(dec_ev.active_equation_count() == 1u);
+
+                    RepairHeader h_ev{};
+                    std::vector<uint8_t> r_ev(rwire);
+                    esc_ev.reset();
+                    REQUIRE(is_ok(enc_ev.emit_repair(r_ev.data(), &h_ev, esc_ev)));
+                    std::vector<uint8_t> r_ev_bad = r_ev;
+                    r_ev_bad[rwire - 1u] ^= 0x80u;
+
+                    // Single-repair evicting call (`hot_outer == true`, `num_active == 1 < 64`):
+                    // backs up & overwrites slot 47 with bogus 559, fails padding check -> rolls back
+                    // BOTH ComponentTx & EvictionTx (restoring slot 47 AND clamped eq win_start=44)!
+                    dsc.reset();
+                    REQUIRE(dec_ev.add_repair_packet(h_ev, r_ev_bad.data(), rwire, dsc) ==
+                            Status::InvalidArgument);
+                    REQUIRE(dec_ev.has_source_packet(47u));
+                    REQUIRE(!dec_ev.has_source_packet(559u));
+                    REQUIRE(dec_ev.active_equation_count() == 1u);
+                    REQUIRE(rec_ev.recovered.empty());
+                    // Bit-exact verification of all 513 restored bytes in slot 47!
+                    std::vector<uint8_t> exact47(cfg.packet_bytes);
+                    fill_packet(47u, salt_ev, exact47.data(), cfg.packet_bytes);
+                    dsc.reset();
+                    REQUIRE(is_ok(dec_ev.add_source_packet(47u, exact47.data(), dsc)));
+                    std::vector<uint8_t> bad47 = exact47;
+                    bad47[0] ^= 0x01u;
+                    dsc.reset();
+                    REQUIRE(dec_ev.add_source_packet(47u, bad47.data(), dsc) ==
+                            Status::InvalidArgument);
+                    std::vector<uint8_t> bad47_end = exact47;
+                    bad47_end[cfg.packet_bytes - 1u] ^= 0x80u;
+                    dsc.reset();
+                    REQUIRE(dec_ev.add_source_packet(47u, bad47_end.data(), dsc) ==
+                            Status::InvalidArgument);
+
+                    // Clean retry with valid evicting single repair commits & recovers 559 bit-exact!
+                    dsc.reset();
+                    REQUIRE(is_ok(dec_ev.add_repair_packet(h_ev, r_ev.data(), rwire, dsc)));
+                    REQUIRE(rec_ev.recovered.size() == 1u);
+                    REQUIRE(rec_ev.recovered[0] == 559u);
+                    REQUIRE(dec_ev.has_source_packet(559u));
+                    REQUIRE(!dec_ev.has_source_packet(47u));
+                    REQUIRE(dec_ev.active_equation_count() == 1u);
+                }
+            } else {
+                // Batch (count == 4 -> cold_outer) evicting corrupt-repair rollback:
+                // Decoder horizon is 511 (`has_source_packet(0) == true`). Feed [512..530] (horizon = 530,
+                // `has_source_packet(19) == true`, `531` unknown), so 7 unknowns [400..405, 531] + 5 active eqs.
+                // Batch of 4 repairs spanning [276..532): repairs 0,1 close the 7x7 system, repair 2 is corrupted ->
+                // MUST reject whole evicting batch with InvalidArgument and roll back `slot 19` bit-exact!
+                for (uint64_t s = 512u; s < 531u; ++s) {
+                    fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+                    dsc.reset();
+                    REQUIRE(is_ok(dec.add_source_packet(s, pkt.data(), dsc)));
+                }
+                REQUIRE(dec.has_source_packet(19u));
+                std::vector<uint8_t> r_bad2 = r_good[2];
+                r_bad2[0] ^= 0x5Au;
+                const uint8_t* bad_ptrs[4] = {
+                    r_good[0].data(), r_good[1].data(), r_bad2.data(), r_good[3].data()};
+                const size_t batch_lens[4] = {rwire, rwire, rwire, rwire};
+                dsc.reset();
+                REQUIRE(dec.add_repair_batch(h_good, bad_ptrs, batch_lens, 4u, dsc) ==
+                        Status::InvalidArgument);
+                // Rollback MUST preserve slot 19 (all 513 bytes bit-exact!) AND exact 5 active eqs!
+                verify_retained_payload(19u);
+                REQUIRE(dec.active_equation_count() == 5u);
+                REQUIRE(rec.recovered.empty());
+                // Exact retry with valid batch MUST recover all 7 dropped packets [400..405, 531] bit-exact!
+                const uint8_t* good_ptrs[4] = {
+                    r_good[0].data(), r_good[1].data(), r_good[2].data(), r_good[3].data()};
+                dsc.reset();
+                REQUIRE(is_ok(dec.add_repair_batch(h_good, good_ptrs, batch_lens, 4u, dsc)));
+                REQUIRE(rec.recovered.size() == 7u);
+                REQUIRE(dec.active_equation_count() == 0u);
+            }
+        }
+    }
+
+    // 14E. NW-1c (L1d-Hot Exiting-Leaf RAW Reversion in (1 MiB, 4 MiB] Rings) + NW-1d
+    //      (`skipped_cosets` EMA Protection under 0%-loss Trust-Mode Gaps) + All Host ISAs
+    //      & 4T ThreadPool Parity + Boundary Windows (W = 128 <= 1 MiB, W = 4096 > 4 MiB):
+    {
+        const IsaLevel all_isas[] = {
+            IsaLevel::Scalar,
+            IsaLevel::Ssse3,
+            IsaLevel::Avx128,
+            IsaLevel::Avx2,
+            IsaLevel::Avx2Gfni,
+            IsaLevel::Avx512,
+            IsaLevel::Avx512Gfni,
+            IsaLevel::Neon,
+        };
+        std::vector<IsaLevel> host_isas;
+        for (IsaLevel isa : all_isas) {
+            if (isa_supported(isa)) {
+                host_isas.push_back(isa);
+            }
+        }
+        REQUIRE(!host_isas.empty());
+
+        // Pre-generate one deterministic W = 1024, S = 1408, GF16 stream crossing ring_cap = 2048
+        // with: normal 5% loss -> 512-pkt 0%-loss skipped-coset region (exercises NW-1d skipped_cosets!)
+        // -> E = 40 burst -> normal 5% loss (exercises NW-1c across full ring wraparound!).
+        {
+            StreamConfig cfg{};
+            cfg.window_size = 1024u;
+            cfg.packet_bytes = 1408u;
+            cfg.parity_field = StreamParityField::GF16;
+            cfg.key_seed = 0x14E1u;
+            cfg.verify_wire_consistency = false;  // Trust mode: unk_count == 0 skips cosets cleanly!
+
+            const uint64_t salt = 0x14E1000000000000ull;
+            const uint32_t total_src = 2800u;
+            Workspace ews(StreamEncoder::required_workspace_bytes(cfg));
+            Workspace esc(StreamEncoder::required_scratch_bytes(cfg));
+            StreamEncoder enc;
+            REQUIRE(is_ok(enc.reset(cfg, ews)));
+            const size_t rwire = enc.repair_wire_bytes();
+
+            struct Ev {
+                bool is_rep;
+                uint64_t seq;
+                RepairHeader hdr;
+                size_t rep_idx;
+            };
+            std::vector<Ev> events;
+            std::vector<std::vector<uint8_t>> rep_payloads;
+            std::vector<uint8_t> pkt(cfg.packet_bytes);
+            uint64_t rng = 0x14E1987ull;
+            uint64_t total_drops = 0u;
+            for (uint64_t s = 0u; s < total_src; ++s) {
+                fill_packet(s, salt, pkt.data(), cfg.packet_bytes);
+                REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+                bool drop = false;
+                if (s >= 100u && s < 1200u) {
+                    drop = ((next_rng64(rng) % 100u) < 5u);
+                } else if (s >= 1200u && s < 1712u) {
+                    drop = false;  // 0%-loss skipped-coset region (NW-1d)
+                } else if (s >= 1800u && s < 1840u) {
+                    drop = true;   // E = 40 burst
+                } else if (s >= 2100u && s < 2700u) {
+                    drop = ((next_rng64(rng) % 100u) < 5u);
+                }
+                if (!drop) {
+                    events.push_back(Ev{false, s, RepairHeader{}, 0u});
+                } else {
+                    ++total_drops;
+                }
+                if (((s + 1u) % 10u) == 0u) {
+                    RepairHeader hdr{};
+                    std::vector<uint8_t> rbuf(rwire);
+                    esc.reset();
+                    REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+                    const size_t ridx = rep_payloads.size();
+                    rep_payloads.push_back(std::move(rbuf));
+                    events.push_back(Ev{true, s, hdr, ridx});
+                }
+            }
+            for (uint32_t tr = 0u; tr < 48u; ++tr) {
+                RepairHeader hdr{};
+                std::vector<uint8_t> rbuf(rwire);
+                esc.reset();
+                REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+                const size_t ridx = rep_payloads.size();
+                rep_payloads.push_back(std::move(rbuf));
+                events.push_back(Ev{true, total_src, hdr, ridx});
+            }
+
+            std::vector<uint64_t> ref_recovered;
+            for (IsaLevel isa : host_isas) {
+                ScopedIsaOverride guard(isa);
+                REQUIRE(guard.applied());
+                Workspace dws(StreamDecoder::required_workspace_bytes(cfg));
+                Workspace dsc(StreamDecoder::required_scratch_bytes(cfg));
+                RecoveryCheck rec{salt, cfg.packet_bytes, {}};
+                StreamDecoder dec;
+                REQUIRE(is_ok(dec.reset(cfg, dws, StreamRecoverCallback(&RecoveryCheck::callback, &rec))));
+                for (const Ev& ev : events) {
+                    dsc.reset();
+                    if (!ev.is_rep) {
+                        fill_packet(ev.seq, salt, pkt.data(), cfg.packet_bytes);
+                        REQUIRE(is_ok(dec.add_source_packet(ev.seq, pkt.data(), dsc)));
+                    } else {
+                        REQUIRE(is_ok(dec.add_repair_packet(
+                            ev.hdr, rep_payloads[ev.rep_idx].data(), rwire, dsc)));
+                    }
+                }
+                REQUIRE(rec.recovered.size() == total_drops);
+                REQUIRE(dec.active_equation_count() == 0u);
+                if (isa == host_isas[0]) {
+                    ref_recovered = rec.recovered;
+                } else {
+                    REQUIRE(rec.recovered == ref_recovered);
+                }
+            }
+        }
+
+        // 4T-vs-1T ThreadPool determinism + cache-hierarchy boundary windows (W = 128, W = 1024@8320B,
+        // W = 1024@GF32, W = 4096 wrapping past ring_cap = 8192!):
+        ThreadPool pool(4u);
+        const ParallelForFn pf4 = pool.parallel_for_fn();
+        struct BoundCase {
+            uint32_t W;
+            size_t S;
+            StreamParityField field;
+            uint32_t total_src;
+            bool use_4t;
+        };
+        const BoundCase bcases[] = {
+            { 128u, 1408u, StreamParityField::GF16,  600u, false},  // ring_bytes = 352 KiB <= 1 MiB
+            {1024u, 8320u, StreamParityField::GF16, 2300u, true},   // 4T vs 1T determinism + large payload
+            {1024u, 1408u, StreamParityField::GF32, 2400u, true},   // ring_bytes = 3.00 MiB in (1, 4] MiB
+            {4096u, 1408u, StreamParityField::GF16, 9000u, false},  // ring_bytes = 11.0 MiB > 4 MiB, wraps 8192!
+        };
+        for (size_t bi = 0u; bi < sizeof(bcases) / sizeof(bcases[0]); ++bi) {
+            const BoundCase& bc = bcases[bi];
+            StreamConfig cfg{};
+            cfg.window_size = bc.W;
+            cfg.packet_bytes = bc.S;
+            cfg.parity_field = bc.field;
+            cfg.key_seed = 0x14E5u + static_cast<uint32_t>(bi);
+            cfg.verify_wire_consistency = false;
+
+            const uint64_t salt = 0x14E5000000000000ull ^ bi;
+            Workspace ews(StreamEncoder::required_workspace_bytes(cfg));
+            Workspace esc(StreamEncoder::required_scratch_bytes(cfg));
+            StreamEncoder enc;
+            REQUIRE(is_ok(enc.reset(cfg, ews)));
+            const size_t rwire = enc.repair_wire_bytes();
+
+            struct BoundEv {
+                bool is_rep;
+                uint64_t seq;
+                RepairHeader hdr;
+                size_t rep_idx;
+            };
+            std::vector<BoundEv> bevents;
+            std::vector<std::vector<uint8_t>> breps;
+            std::vector<uint8_t> pkt(bc.S);
+            uint64_t rng = 0x14E5987ull ^ bi;
+            uint64_t drops = 0u;
+            for (uint64_t s = 0u; s < bc.total_src; ++s) {
+                fill_packet(s, salt, pkt.data(), bc.S);
+                REQUIRE(is_ok(enc.add_source_packet(s, pkt.data())));
+                const bool drop =
+                    (s >= 32u) && (s + 64u < bc.total_src) && ((next_rng64(rng) % 100u) < 5u);
+                if (!drop) {
+                    bevents.push_back(BoundEv{false, s, RepairHeader{}, 0u});
+                } else {
+                    ++drops;
+                }
+                if (((s + 1u) % 10u) == 0u) {
+                    RepairHeader hdr{};
+                    std::vector<uint8_t> rbuf(rwire);
+                    esc.reset();
+                    REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+                    const size_t ridx = breps.size();
+                    breps.push_back(std::move(rbuf));
+                    bevents.push_back(BoundEv{true, s, hdr, ridx});
+                }
+            }
+            for (uint32_t tr = 0u; tr < 32u; ++tr) {
+                RepairHeader hdr{};
+                std::vector<uint8_t> rbuf(rwire);
+                esc.reset();
+                REQUIRE(is_ok(enc.emit_repair(rbuf.data(), &hdr, esc)));
+                const size_t ridx = breps.size();
+                breps.push_back(std::move(rbuf));
+                bevents.push_back(BoundEv{true, bc.total_src, hdr, ridx});
+            }
+            REQUIRE(drops > 10u);
+
+            auto run_bound_decode = [&](ParallelForFn pf, RecoveryCheck& out_rec) {
+                Workspace dws(StreamDecoder::required_workspace_bytes(cfg));
+                Workspace dsc(StreamDecoder::required_scratch_bytes(cfg));
+                StreamDecoder dec;
+                REQUIRE(is_ok(dec.reset(
+                    cfg, dws, StreamRecoverCallback(&RecoveryCheck::callback, &out_rec))));
+                for (const BoundEv& ev : bevents) {
+                    dsc.reset();
+                    if (!ev.is_rep) {
+                        fill_packet(ev.seq, salt, pkt.data(), bc.S);
+                        REQUIRE(is_ok(dec.add_source_packet(ev.seq, pkt.data(), dsc, pf)));
+                    } else {
+                        REQUIRE(is_ok(dec.add_repair_packet(
+                            ev.hdr, breps[ev.rep_idx].data(), rwire, dsc, pf)));
+                    }
+                }
+                REQUIRE(out_rec.recovered.size() == drops);
+                REQUIRE(dec.active_equation_count() == 0u);
+            };
+
+            RecoveryCheck rec_1t{salt, bc.S, {}};
+            run_bound_decode(ParallelForFn{}, rec_1t);
+            if (bc.use_4t) {
+                Wave4CountingPF cpf{pf4};
+                RecoveryCheck rec_4t{salt, bc.S, {}};
+                run_bound_decode(cpf.fn(), rec_4t);
+                REQUIRE(rec_4t.recovered == rec_1t.recovered);
+                if (bc.S >= 8320u) {
+                    REQUIRE(cpf.calls.load(std::memory_order_relaxed) > 0u);
+                }
+            }
+        }
+    }
+
+    std::printf("  -> PASS\n");
+}
+
 }  // namespace
 
 int main() {
-    std::printf("=== Track T2 + Phase 4A-2 + Wave C-4 + R2-2A Mode 2 StreamEncoder Verification Suite ===\n");
+    std::printf("=== Track T2 + Phase 4A-2 + Wave C-4 + R2-2A + NW-1 Mode 2 Stream Verification Suite ===\n");
     // Run Test 0 BEFORE active_isa() / any encoder call so TSan tests true first-publication race!
     test_concurrent_reset_first_init();
     std::printf("Host active ISA: %s\n", isa_level_name(active_isa()));
@@ -5510,6 +6466,7 @@ int main() {
     test_w5_e1_tiny_direct_cauchy();
     test_wave_c4_bug12_c2_c3_c5();
     test_r2_2a_sliding_window_poly_and_leaf_pacing();
-    std::printf("=== ALL 14 STREAM ENCODER ALGO UPGRADE TESTS PASSED ===\n");
+    test_nw1_decoder_hot_cold_working_set();
+    std::printf("=== ALL 15 STREAM ALGO UPGRADE TESTS PASSED ===\n");
     return 0;
 }

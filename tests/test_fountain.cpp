@@ -88,6 +88,8 @@ constexpr uint32_t kDiagRegbCompact = 2u;
 constexpr uint32_t kDiagRegbFullStride = 3u;
 constexpr uint32_t kDiagResidualLogDirect = 4u;
 constexpr uint32_t kDiagResidualTiledFallback = 5u;
+constexpr uint32_t kDiagFiberQuotient = 29u;
+constexpr uint32_t kDiagOnGridAdjoint = 30u;
 constexpr uint32_t kEncDiagRebaseC0 = 0u;
 constexpr uint32_t kEncDiagRebaseDirect = 1u;
 constexpr uint32_t kEncDiagWfRestore = 2u;
@@ -109,14 +111,31 @@ struct ScopedEncDiag {
     ~ScopedEncDiag() noexcept { serval::detail::fountain_enc_diag_set_enabled(false); }
 };
 
+struct ScopedDecDiag {
+    ScopedDecDiag() noexcept {
+        serval::detail::fountain_diag_reset();
+        serval::detail::fountain_diag_set_enabled(true);
+    }
+    ~ScopedDecDiag() noexcept { serval::detail::fountain_diag_set_enabled(false); }
+};
+
 # define REQUIRE_ENC_DIAG(cond) REQUIRE(cond)
+# define REQUIRE_DEC_DIAG(cond) REQUIRE(cond)
 #else
 struct ScopedEncDiag {
     ScopedEncDiag() noexcept {}
     ~ScopedEncDiag() noexcept {}
 };
 
+struct ScopedDecDiag {
+    ScopedDecDiag() noexcept {}
+    ~ScopedDecDiag() noexcept {}
+};
+
 # define REQUIRE_ENC_DIAG(cond) \
+     do {                       \
+     } while (false)
+# define REQUIRE_DEC_DIAG(cond) \
      do {                       \
      } while (false)
 #endif
@@ -16004,6 +16023,811 @@ void test_wave_d_f3_alt_and_f2_a() {
     }
 }
 
+// ============================================================================
+// Test 26: Next Wave NW-4 — R2-1A Mechanism 2A (On-Grid Adjoint Interpolation
+//          Weights in Midpoint 2-Way & Ragged Dyadic) and Mechanism 2B
+//          (Subspace-Fiber Quotient Interpolation across Tier8/16/32, pow2 &
+//          shortened K<T, Case A Cauchy & Case B Midpoint+On-Grid, b=4..256,
+//          all 3 entry points, odd S, 0xA5 exact WS, negative rejection, 7-ISA, 8T).
+// ============================================================================
+void test_nw4_ongrid_and_subspace_fiber() {
+    using namespace serval;
+    std::printf("[Test 26] Next Wave NW-4: R2-1A 2A On-Grid Adjoint & 2B Subspace-Fiber Quotient...\n");
+
+    const IsaLevel all_isas[] = {
+        IsaLevel::Scalar,
+        IsaLevel::Neon,
+        IsaLevel::Ssse3,
+        IsaLevel::Avx128,
+        IsaLevel::Avx2,
+        IsaLevel::Avx2Gfni,
+        IsaLevel::Avx512,
+        IsaLevel::Avx512Gfni,
+    };
+    std::vector<IsaLevel> active_isas;
+    for (IsaLevel isa : all_isas) {
+        if (isa_supported(isa)) {
+            active_isas.push_back(isa);
+        }
+    }
+    REQUIRE(!active_isas.empty());
+
+    ThreadPool pool8(8u);
+
+    auto encode_pkts = [&](const BlockFixture& fx,
+                           const std::vector<uint32_t>& keep_src,
+                           const std::vector<uint32_t>& ridx,
+                           std::vector<uint32_t>& ids,
+                           std::vector<uint8_t>& storage,
+                           std::vector<const uint8_t*>& ptrs,
+                           std::vector<size_t>& lens) {
+        const uint32_t K = fx.K;
+        const size_t S = fx.S;
+        Workspace enc_ws(FountainEncoder::required_workspace_bytes(K, S));
+        FountainEncoder enc;
+        REQUIRE(enc.reset(K, S, enc_ws) == Status::Ok);
+        REQUIRE(enc.encode_block(fx.src_ptrs.data(), pool8.parallel_for_fn()) == Status::Ok);
+
+        ids.clear();
+        storage.clear();
+        ptrs.clear();
+        lens.clear();
+        ids.reserve(keep_src.size() + ridx.size());
+        ptrs.reserve(keep_src.size() + ridx.size());
+        lens.reserve(keep_src.size() + ridx.size());
+
+        for (uint32_t s : keep_src) {
+            ids.push_back(s);
+            ptrs.push_back(fx.src_ptrs[s]);
+            lens.push_back(S);
+        }
+        if (!ridx.empty()) {
+            const uint32_t rc = static_cast<uint32_t>(ridx.size());
+            const size_t max_w = FountainEncoder::max_repair_wire_bytes(S);
+            REQUIRE(max_w > 0u && max_w <= (size_t{1u} << 24u));
+            storage.assign(static_cast<size_t>(rc) * max_w, 0xCCu);
+            std::vector<uint8_t*> rptrs(rc);
+            for (uint32_t i = 0u; i < rc; ++i) {
+                rptrs[i] = storage.data() + static_cast<size_t>(i) * max_w;
+            }
+            Workspace emit_ws(FountainEncoder::required_emit_set_scratch_bytes(K, S, rc, 8u));
+            REQUIRE(enc.emit_repair_set(ridx.data(), rc, rptrs.data(), emit_ws,
+                                        pool8.parallel_for_fn()) == Status::Ok);
+            for (uint32_t i = 0u; i < rc; ++i) {
+                const uint32_t pid = FountainEncoder::repair_packet_id(K, ridx[i]);
+                ids.push_back(pid);
+                ptrs.push_back(storage.data() + static_cast<size_t>(i) * max_w);
+                lens.push_back(FountainEncoder::packet_wire_bytes(S, K, pid));
+            }
+        }
+    };
+
+    // ------------------------------------------------------------------------
+    // Part A: R2-1A Mechanism 2A — End-to-end On-Grid Adjoint in Mode 1
+    //         FountainDecoder (stateless + member) & FountainDecodePlan (2-way
+    //         Midpoint + 3/4-way Ragged Dyadic), incl. pow2/non-pow2 & 0xFFFFFFFF.
+    // ------------------------------------------------------------------------
+    {
+        struct OnGridMode1Case {
+            uint32_t K;
+            size_t S;
+            uint32_t loss_pct;
+            bool top32;
+        };
+        const OnGridMode1Case cases[] = {
+            {64u,   137u,  100u, true},
+            {127u,  257u,   99u, false},
+            {128u,   65u,   99u, true},
+            {255u,  513u,   99u, false},
+            {256u, 1408u,  100u, true},
+            {257u, 1409u,   99u, true},
+            {1000u, 1408u,  99u, true},
+            {1024u, 1408u,  99u, true},
+            {4096u,  256u,  99u, true},
+            {4097u,  128u,  99u, false},
+        };
+        for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const OnGridMode1Case& tc = cases[ci];
+            const uint32_t K = tc.K;
+            const size_t S = tc.S;
+            const uint32_t T = next_pow2(K);
+            const uint32_t num_sys = (tc.loss_pct >= 100u) ? 0u : std::max<uint32_t>(1u, K / 100u);
+
+            BlockFixture fx;
+            fx.init(K, S, 0x2A000000ull ^ (uint64_t{K} << 16u) ^ S);
+            std::vector<uint32_t> keep_src;
+            keep_src.reserve(num_sys);
+            for (uint32_t i = 0u; i < num_sys; ++i) {
+                keep_src.push_back((i * 19u) % K);
+            }
+            std::sort(keep_src.begin(), keep_src.end());
+            keep_src.erase(std::unique(keep_src.begin(), keep_src.end()), keep_src.end());
+            const uint32_t real_e0 = K - static_cast<uint32_t>(keep_src.size());
+
+            // 1-per-block scattered Tier 3 repairs (avoiding aligned fibers)
+            std::vector<uint32_t> ridx;
+            ridx.reserve(real_e0);
+            const uint32_t base_blk = std::max<uint32_t>(200u, (65536u / T) + 2u);
+            for (uint32_t r = 0u; r < real_e0; ++r) {
+                const uint32_t blk = base_blk + r * 3u;
+                const uint32_t off = (r * 37u + 1u) & (T - 1u);
+                const uint32_t coord = (tc.top32 && r == real_e0 - 1u)
+                                           ? 0xFFFFFFFFu
+                                           : (blk * T + off);
+                ridx.push_back(coord - T);
+            }
+
+            std::vector<uint32_t> ids;
+            std::vector<uint8_t> rep_store;
+            std::vector<const uint8_t*> ptrs;
+            std::vector<size_t> lens;
+            encode_pkts(fx, keep_src, ridx, ids, rep_store, ptrs, lens);
+
+            const FountainConfig cfg{};
+            const size_t req1 = FountainDecoder::required_disjoint_decode_block_workspace_bytes(K, S, cfg, 1u);
+            const size_t req8 = FountainDecoder::required_disjoint_decode_block_workspace_bytes(K, S, cfg, 8u);
+            std::vector<uint8_t> raw1(req1 + 128u, 0xA5u);
+            std::vector<uint8_t> raw8(req8 + 128u, 0xA5u);
+            std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x5Au);
+            std::vector<uint8_t*> out_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+
+            // Stateless 1T + 8T with exact 0xA5-poisoned workspace
+            for (uint32_t nt : {1u, 8u}) {
+                auto& raw = (nt == 1u) ? raw1 : raw8;
+                const size_t req = (nt == 1u) ? req1 : req8;
+                std::memset(raw.data(), 0xA5, raw.size());
+                Workspace ws = Workspace::from_external(raw.data() + 64u, req);
+                std::memset(out.data(), 0x5A, out.size());
+                FountainDecodeStats st{};
+                const ParallelForFn pf = (nt > 1u) ? pool8.parallel_for_fn() : ParallelForFn{};
+                {
+                    ScopedDecDiag diag;
+                    REQUIRE(FountainDecoder::decode_block_stateless(
+                                K, S, ids.data(), ptrs.data(), lens.data(),
+                                static_cast<uint32_t>(ids.size()), out_ptrs.data(),
+                                ws, pf, cfg, &st) == Status::Ok);
+                    REQUIRE(st.active_tier == Tier::Tier32);
+                    REQUIRE(st.regime == FountainDecodeRegime::RegimeC_Sparse);
+                    REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagOnGridAdjoint) >= 1u);
+                    REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 0u);
+                }
+                REQUIRE(ws.used() == 0u);
+                REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+                for (size_t g = 0u; g < 64u; ++g) {
+                    REQUIRE(raw[g] == 0xA5u);
+                    REQUIRE(raw[64u + req + g] == 0xA5u);
+                }
+            }
+
+            // FountainDecodePlan::init + decode_stripe (exercises 2-way & 3/4-way Ragged Dyadic!)
+            if (K <= 1024u) {
+                const uint32_t pkt_cnt = static_cast<uint32_t>(ids.size());
+                const size_t pws_b = FountainDecodePlan::required_workspace_bytes(
+                    K, ids.data(), pkt_cnt, cfg);
+                const size_t init_b = FountainDecodePlan::required_init_scratch_bytes(
+                    K, ids.data(), pkt_cnt, cfg, 8u);
+                const size_t str_b = FountainDecodePlan::required_stripe_scratch_bytes(K, S, cfg, 8u);
+                Workspace pws(pws_b), iws(init_b), sws(str_b);
+                FountainDecodePlan plan;
+                {
+                    ScopedDecDiag diag;
+                    REQUIRE(plan.init(K, ids.data(), pkt_cnt, cfg, pws, iws,
+                                      pool8.parallel_for_fn()) == Status::Ok);
+                    REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagOnGridAdjoint) >= 1u);
+                }
+                std::memset(out.data(), 0x5A, out.size());
+                REQUIRE(plan.decode_stripe(S, ptrs.data(), out_ptrs.data(), sws,
+                                           pool8.parallel_for_fn(), lens.data()) == Status::Ok);
+                REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+            }
+
+            // 7-ISA parity on K=257 (shortened) and K=1024 (pow2)
+            if (K == 257u || K == 1024u) {
+                for (IsaLevel isa : active_isas) {
+                    ScopedIsaOverride guard(isa);
+                    std::memset(raw1.data(), 0xA5, raw1.size());
+                    Workspace ws = Workspace::from_external(raw1.data() + 64u, req1);
+                    std::memset(out.data(), 0x5A, out.size());
+                    ScopedDecDiag diag;
+                    REQUIRE(FountainDecoder::decode_block_stateless(
+                                K, S, ids.data(), ptrs.data(), lens.data(),
+                                static_cast<uint32_t>(ids.size()), out_ptrs.data(),
+                                ws, ParallelForFn{}, cfg) == Status::Ok);
+                    REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagOnGridAdjoint) >= 1u);
+                    REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+                }
+            }
+        }
+
+        // Part A-2: 4-way Ragged Dyadic regressions (P1-1 tight custom init_scratch & P1-4 max_parallel_threads=2)
+        {
+            // (i) P1-1 exact counterexample: K=41, T=64, 8 sys + 33 Tier32 repairs -> partition (16,16,8,1),
+            //     tight 1,728 B custom init_scratch must still succeed via clean dg_at_l0 rewind fallback!
+            const uint32_t K41 = 41u;
+            const uint32_t T64 = 64u;
+            const size_t S41 = 64u;
+            BlockFixture fx41;
+            fx41.init(K41, S41, 0x41414141ull);
+            std::vector<uint32_t> keep41 = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+            std::vector<uint32_t> ridx41;
+            ridx41.reserve(33u);
+            for (uint32_t r = 0u; r < 33u; ++r) {
+                ridx41.push_back((1024u + r) * T64 + (r & 63u) - T64);
+            }
+            std::vector<uint32_t> ids41;
+            std::vector<uint8_t> rep41;
+            std::vector<const uint8_t*> ptrs41;
+            std::vector<size_t> lens41;
+            encode_pkts(fx41, keep41, ridx41, ids41, rep41, ptrs41, lens41);
+
+            const FountainConfig cfg41{};
+            const uint32_t cnt41 = static_cast<uint32_t>(ids41.size());
+            const size_t pws41_b =
+                FountainDecodePlan::required_workspace_bytes(K41, ids41.data(), cnt41, cfg41);
+            const size_t sws41_b = FountainDecodePlan::required_stripe_scratch_bytes(K41, S41, cfg41, 1u);
+            std::vector<uint8_t> out41(static_cast<size_t>(K41) * S41, 0x5Au);
+            std::vector<uint8_t*> out41_ptrs(K41);
+            for (uint32_t i = 0u; i < K41; ++i) out41_ptrs[i] = out41.data() + static_cast<size_t>(i) * S41;
+
+            // Test BOTH tight 1,728 B custom init_scratch (fallback after dg_at_l0 rewind) AND full init_scratch!
+            const size_t full_iws41_b =
+                FountainDecodePlan::required_init_scratch_bytes(K41, ids41.data(), cnt41, cfg41, 1u);
+            for (size_t iws_cap : {size_t{1728u}, full_iws41_b}) {
+                Workspace pws(pws41_b);
+                Workspace sws(sws41_b);
+                std::vector<uint8_t> iraw(iws_cap + 128u, 0xA5u);
+                Workspace iws = Workspace::from_external(iraw.data() + 64u, iws_cap);
+                FountainDecodePlan plan;
+                REQUIRE(plan.init(K41, ids41.data(), cnt41, cfg41, pws, iws) == Status::Ok);
+                REQUIRE(iws.used() == 0u);
+                std::memset(out41.data(), 0x5A, out41.size());
+                REQUIRE(plan.decode_stripe(S41, ptrs41.data(), out41_ptrs.data(), sws,
+                                           ParallelForFn{}, lens41.data()) == Status::Ok);
+                REQUIRE(std::memcmp(out41.data(), fx41.src_storage.data(), out41.size()) == 0);
+                for (size_t g = 0u; g < 64u; ++g) {
+                    REQUIRE(iraw[g] == 0xA5u);
+                    REQUIRE(iraw[64u + iws_cap + g] == 0xA5u);
+                }
+            }
+
+            // (ii) P1-4 exact counterexample: K=1664 (m=4 ragged dyadic), max_parallel_threads=2 on 8T pool!
+            const uint32_t K1664 = 1664u;
+            const uint32_t T2048 = 2048u;
+            const size_t S1664 = 64u;
+            BlockFixture fx1664;
+            fx1664.init(K1664, S1664, 0x16641664ull);
+            std::vector<uint32_t> keep1664;
+            for (uint32_t i = 0u; i < 16u; ++i) keep1664.push_back(i * 100u);
+            std::vector<uint32_t> ridx1664;
+            const uint32_t e1664 = K1664 - static_cast<uint32_t>(keep1664.size());
+            ridx1664.reserve(e1664);
+            for (uint32_t r = 0u; r < e1664; ++r) {
+                ridx1664.push_back((40u + r * 3u) * T2048 + ((r * 37u + 1u) & (T2048 - 1u)) - T2048);
+            }
+            std::vector<uint32_t> ids1664;
+            std::vector<uint8_t> rep1664;
+            std::vector<const uint8_t*> ptrs1664;
+            std::vector<size_t> lens1664;
+            encode_pkts(fx1664, keep1664, ridx1664, ids1664, rep1664, ptrs1664, lens1664);
+
+            FountainConfig cfg_cap2{};
+            cfg_cap2.max_parallel_threads = 2u;
+            ObservingParallelFor obs2{};
+            obs2.pool = &pool8;
+            obs2.advertised_threads = 8u;
+            const uint32_t cnt1664 = static_cast<uint32_t>(ids1664.size());
+            Workspace pws2(FountainDecodePlan::required_workspace_bytes(K1664, ids1664.data(), cnt1664, cfg_cap2));
+            Workspace iws2(FountainDecodePlan::required_init_scratch_bytes(K1664, ids1664.data(), cnt1664, cfg_cap2, 8u));
+            Workspace sws2(FountainDecodePlan::required_stripe_scratch_bytes(K1664, S1664, cfg_cap2, 8u));
+            FountainDecodePlan plan2;
+            {
+                ScopedDecDiag diag;
+                REQUIRE(plan2.init(K1664, ids1664.data(), cnt1664, cfg_cap2, pws2, iws2, obs2.fn()) ==
+                        Status::Ok);
+                REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagOnGridAdjoint) >= 1u);
+            }
+            REQUIRE(obs2.calls.load() > 0u);
+            REQUIRE(obs2.max_count.load() <= 2u);
+            std::vector<uint8_t> out1664(static_cast<size_t>(K1664) * S1664, 0x5Au);
+            std::vector<uint8_t*> out1664_ptrs(K1664);
+            for (uint32_t i = 0u; i < K1664; ++i) out1664_ptrs[i] = out1664.data() + static_cast<size_t>(i) * S1664;
+            REQUIRE(plan2.decode_stripe(S1664, ptrs1664.data(), out1664_ptrs.data(), sws2,
+                                        obs2.fn(), lens1664.data()) == Status::Ok);
+            REQUIRE(obs2.max_count.load() <= 2u);
+            REQUIRE(std::memcmp(out1664.data(), fx1664.src_storage.data(), out1664.size()) == 0);
+
+            // (iii) R2 P1-1 witness: Tier16 4-way ragged legacy fallback (K=265, T=512, partition (128,128,8,1))
+            //       with dense_block_min_packets=266, max_parallel_threads=2 on 8T pool -> caps wave to <= 2!
+            const uint32_t K265 = 265u;
+            const size_t S265 = 64u;
+            BlockFixture fx265;
+            fx265.init(K265, S265, 0x26526526ull);
+            std::vector<uint32_t> keep265;
+            std::vector<uint32_t> ridx265(K265);
+            for (uint32_t r = 0u; r < K265; ++r) ridx265[r] = r;  // coords 512..776 (Tier16!)
+            std::vector<uint32_t> ids265;
+            std::vector<uint8_t> rep265;
+            std::vector<const uint8_t*> ptrs265;
+            std::vector<size_t> lens265;
+            encode_pkts(fx265, keep265, ridx265, ids265, rep265, ptrs265, lens265);
+
+            FountainConfig cfg265{};
+            cfg265.dense_block_min_packets = K265 + 1u;
+            cfg265.max_parallel_threads = 2u;
+            ObservingParallelFor obs265{};
+            obs265.pool = &pool8;
+            obs265.advertised_threads = 8u;
+            Workspace pws265(FountainDecodePlan::required_workspace_bytes(K265, ids265.data(), K265, cfg265));
+            Workspace iws265(FountainDecodePlan::required_init_scratch_bytes(K265, ids265.data(), K265, cfg265, 8u));
+            Workspace sws265(FountainDecodePlan::required_stripe_scratch_bytes(K265, S265, cfg265, 8u));
+            FountainDecodePlan plan265;
+            REQUIRE(plan265.init(K265, ids265.data(), K265, cfg265, pws265, iws265, obs265.fn()) ==
+                    Status::Ok);
+            REQUIRE(obs265.calls.load() > 0u);
+            REQUIRE(obs265.max_count.load() <= 2u);
+            std::vector<uint8_t> out265(static_cast<size_t>(K265) * S265, 0x5Au);
+            std::vector<uint8_t*> out265_ptrs(K265);
+            for (uint32_t i = 0u; i < K265; ++i) out265_ptrs[i] = out265.data() + static_cast<size_t>(i) * S265;
+            REQUIRE(plan265.decode_stripe(S265, ptrs265.data(), out265_ptrs.data(), sws265,
+                                          obs265.fn(), lens265.data()) == Status::Ok);
+            REQUIRE(obs265.max_count.load() <= 2u);
+            REQUIRE(std::memcmp(out265.data(), fx265.src_storage.data(), out265.size()) == 0);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: R2-1A Mechanism 2B — Subspace-Fiber Quotient Interpolation
+    //         Covers Tier8/Tier16/Tier32, b in {4,8,16,32,64,128,256},
+    //         Case A (C<=32 direct Cauchy) & Case B (C>32 midpoint+on-grid),
+    //         pow2 K & shortened K<T (b|K), 100% loss & mixed surviving fibers,
+    //         odd & large S (multi-chunk horizontal tiling), all 3 entry points,
+    //         negative near-miss / override rejection, 7-ISA & 8T parity!
+    // ------------------------------------------------------------------------
+    {
+        struct FiberCase {
+            uint32_t K;
+            size_t S;
+            uint32_t b;
+            uint32_t keep_fibers;  // surviving aligned fibers in Block 0
+            uint32_t blk_base;     // starting block index >= 1 for repair fibers
+            uint32_t blk_stride;   // block stride between consecutive repair fibers
+            Tier exp_tier;
+            bool include_top32;
+            bool test_all_isas;
+            bool test_staged;
+        };
+        const FiberCase fcases[] = {
+            // Tier 8 (max_coord < 256): b=4 & b=8, 100% loss & mixed
+            {32u,    17u,   4u, 0u,   1u,  1u, Tier::Tier8,  false, true,  true},
+            {32u,    65u,   4u, 2u,   1u,  1u, Tier::Tier8,  false, false, true},
+            {64u,   137u,   8u, 0u,   1u,  1u, Tier::Tier8,  false, false, false},
+            // Tier 16 (256 <= max_coord < 65536): Case A (C<=32) & Case B (C>32), pow2 & shortened!
+            {64u,     3u,   4u, 4u,   5u,  3u, Tier::Tier16, false, false, true},
+            {256u,  137u,  16u, 0u,   2u,  3u, Tier::Tier16, false, true,  true},
+            {192u,  257u,  16u, 3u,   2u,  5u, Tier::Tier16, false, true,  true},   // shortened K=192 (T=256), b=16
+            {768u, 1409u,  64u, 4u,   1u,  2u, Tier::Tier16, false, false, false},  // shortened K=768 (T=1024), b=64
+            {1024u, 128u,  16u, 1u,   1u,  1u, Tier::Tier16, false, false, false},  // Case B C=64 > 32 in Tier16 (blk 1..63 <= 65535)!
+            // Tier 32 (max_coord >= 65536): ALL b in {4, 8, 16, 32, 64, 128, 256}, pow2 & shortened & top32
+            // plus prefix-escaping shortened cases (K=272, 132, 260, 50000) & S in {2, 65536}!
+            {256u,    1u,   4u, 0u, 300u,  5u, Tier::Tier32, true,  false, true},   // Case B C=64, S=1, 0xFFFFFFFF!
+            {132u,    2u,   4u, 4u, 300u,  3u, Tier::Tier32, true,  false, true},   // shortened C=33 midpoint boundary, S=2!
+            {260u, 1408u,   4u, 8u, 200u,  3u, Tier::Tier32, true,  true,  false},  // shortened prefix-escape K=260, C=65 (L_Y=94>=C)!
+            {272u,  137u,  16u, 3u, 200u,  3u, Tier::Tier32, false, false, true},   // shortened prefix-escape K=272, C=17!
+            {256u,  513u,   8u, 8u, 300u,  7u, Tier::Tier32, false, false, false},  // C=32 boundary, mixed
+            {256u, 65536u, 16u, 4u, 300u,  5u, Tier::Tier32, false, false, false},  // large S=65536 multi-strip!
+            {512u, 1408u,  32u, 4u, 200u,  9u, Tier::Tier32, true,  false, false},  // b=32, C=16, mixed, top32
+            {1024u, 1408u, 16u, 0u, 100u,  3u, Tier::Tier32, true,  true,  false},  // Case B C=64 (on-grid adjoint!)
+            {1024u, 1408u, 64u, 0u, 100u,  5u, Tier::Tier32, false, true,  true},   // Case A C=16
+            {1024u, 4096u, 128u, 2u, 100u, 7u, Tier::Tier32, false, false, false},  // b=128, C=8, mixed, large S
+            {1024u, 16384u, 256u, 0u, 100u, 11u, Tier::Tier32, true, true, false},  // b=256, C=4, multi-chunk S=16K!
+            {3072u, 1408u, 64u, 12u, 100u, 3u, Tier::Tier32, true,  true,  false},  // shortened K=3072 (T=4096), Case B C=48!
+            {4096u, 1408u, 256u, 0u,  50u, 5u, Tier::Tier32, true,  false, false},  // K=4096, b=256, C=16
+            {50000u,  64u,  16u, 100u,  1u, 1u, Tier::Tier32, true, false, false},  // shortened prefix-escape K=50000, C=3125!
+        };
+
+        for (size_t ci = 0u; ci < sizeof(fcases) / sizeof(fcases[0]); ++ci) {
+            const FiberCase& fc = fcases[ci];
+            const uint32_t K = fc.K;
+            const size_t S = fc.S;
+            const uint32_t T = next_pow2(K);
+            const uint32_t b = fc.b;
+            REQUIRE((K % b) == 0u);
+            const uint32_t C = K / b;
+            REQUIRE(fc.keep_fibers < C);
+            const uint32_t rep_fibers = C - fc.keep_fibers;
+
+            BlockFixture fx;
+            fx.init(K, S, 0x2B000000ull ^ (uint64_t{K} << 16u) ^ (uint64_t{b} << 8u) ^ S);
+
+            // Pick surviving source fibers (spread non-contiguously across [0, C) when keep_fibers > 0)
+            std::vector<uint32_t> keep_src;
+            keep_src.reserve(static_cast<size_t>(fc.keep_fibers) * b);
+            for (uint32_t f = 0u; f < fc.keep_fibers; ++f) {
+                const uint32_t f_idx = (f * 2u) % C;
+                for (uint32_t off = 0u; off < b; ++off) {
+                    keep_src.push_back(f_idx * b + off);
+                }
+            }
+            std::sort(keep_src.begin(), keep_src.end());
+
+            // Build aligned repair fibers (each is a complete V_j-coset [coord_base, coord_base + b))
+            std::vector<uint32_t> ridx;
+            ridx.reserve(static_cast<size_t>(rep_fibers) * b);
+            for (uint32_t f = 0u; f < rep_fibers; ++f) {
+                uint32_t base_coord = 0u;
+                if (fc.include_top32 && f == rep_fibers - 1u) {
+                    base_coord = 0xFFFFFFFFu - (b - 1u);
+                } else {
+                    const uint32_t blk = fc.blk_base + f * fc.blk_stride;
+                    const uint32_t sub = ((f * 5u + 1u) % (T / b)) * b;
+                    base_coord = blk * T + sub;
+                }
+                REQUIRE((base_coord & (b - 1u)) == 0u);
+                REQUIRE(base_coord >= T);
+                for (uint32_t off = 0u; off < b; ++off) {
+                    ridx.push_back((base_coord + off) - T);
+                }
+            }
+            // Note: for Tier 8 (e.g. K=32, b=4, C=8), ensure all coords stay < 256!
+            if (fc.exp_tier == Tier::Tier8) {
+                ridx.clear();
+                for (uint32_t f = 0u; f < rep_fibers; ++f) {
+                    // Place fibers in distinct blocks [1..7] when possible (staying < 256).
+                    const uint32_t max_blks = (256u / T) - 1u;
+                    const uint32_t blk = 1u + (f % max_blks);
+                    const uint32_t slot = (f / max_blks) * b;
+                    const uint32_t base_coord = blk * T + slot;
+                    REQUIRE(base_coord + b <= 256u);
+                    for (uint32_t off = 0u; off < b; ++off) {
+                        ridx.push_back((base_coord + off) - T);
+                    }
+                }
+            }
+
+            std::vector<uint32_t> ids;
+            std::vector<uint8_t> rep_store;
+            std::vector<const uint8_t*> ptrs;
+            std::vector<size_t> lens;
+            encode_pkts(fx, keep_src, ridx, ids, rep_store, ptrs, lens);
+
+            const FountainConfig cfg{};
+            const size_t req1 = FountainDecoder::required_disjoint_decode_block_workspace_bytes(K, S, cfg, 1u);
+            const size_t req8 = FountainDecoder::required_disjoint_decode_block_workspace_bytes(K, S, cfg, 8u);
+            std::vector<uint8_t> raw1(req1 + 128u, 0xA5u);
+            std::vector<uint8_t> raw8(req8 + 128u, 0xA5u);
+            std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x5Au);
+            std::vector<uint8_t*> out_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+
+            // (i) Stateless 1T & 8T with exact 0xA5-poisoned workspace
+            for (uint32_t nt : {1u, 8u}) {
+                auto& raw = (nt == 1u) ? raw1 : raw8;
+                const size_t req = (nt == 1u) ? req1 : req8;
+                std::memset(raw.data(), 0xA5, raw.size());
+                Workspace ws = Workspace::from_external(raw.data() + 64u, req);
+                std::memset(out.data(), 0x5A, out.size());
+                FountainDecodeStats st{};
+                const ParallelForFn pf = (nt > 1u) ? pool8.parallel_for_fn() : ParallelForFn{};
+                {
+                    ScopedDecDiag diag;
+                    REQUIRE(FountainDecoder::decode_block_stateless(
+                                K, S, ids.data(), ptrs.data(), lens.data(),
+                                static_cast<uint32_t>(ids.size()), out_ptrs.data(),
+                                ws, pf, cfg, &st) == Status::Ok);
+                    REQUIRE(st.active_tier == fc.exp_tier);
+                    // Only assert fiber trigger when total_blocks >= 4 or num_dense_blocks == 0
+                    // (Tier8 K=64 has only 3 blocks [64..255], which is a 3-block dense Regime B trace).
+                    if (fc.exp_tier != Tier::Tier8 || K == 32u) {
+                        REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 1u);
+                        // For eligible Tier32 Case B (C > 32, Tb >= 4, deg_l/deg_r <= Tb/2),
+                        // verify On-Grid Adjoint ALSO fired inside Fiber Quotient!
+                        if (fc.exp_tier == Tier::Tier32 && C > 32u) {
+                            REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagOnGridAdjoint) >= 1u);
+                        }
+                    }
+                }
+                REQUIRE(ws.used() == 0u);
+                REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+                for (size_t g = 0u; g < 64u; ++g) {
+                    REQUIRE(raw[g] == 0xA5u);
+                    REQUIRE(raw[64u + req + g] == 0xA5u);
+                }
+            }
+
+            // (ii) Member decode_block() + staged add_packet()/decode() with explicit kDiagFiberQuotient == 1!
+            if (fc.test_staged) {
+                Workspace dec_ws(FountainDecoder::required_workspace_bytes(K, S, cfg, 8u));
+                FountainDecoder dec;
+                std::memset(out.data(), 0x5A, out.size());
+                {
+                    ScopedDecDiag diag;
+                    REQUIRE(dec.decode_block(K, S, ids.data(), ptrs.data(), lens.data(),
+                                             static_cast<uint32_t>(ids.size()), out_ptrs.data(),
+                                             dec_ws, pool8.parallel_for_fn(), cfg) == Status::Ok);
+                    if (fc.exp_tier != Tier::Tier8 || K == 32u) {
+                        REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 1u);
+                    }
+                }
+                REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+
+                dec_ws.reset();
+                REQUIRE(dec.reset(K, S, dec_ws, cfg) == Status::Ok);
+                for (size_t p = 0u; p < ids.size(); ++p) {
+                    REQUIRE(dec.add_packet(ids[p], ptrs[p], lens[p]) == Status::Ok);
+                }
+                std::memset(out.data(), 0x5A, out.size());
+                {
+                    ScopedDecDiag diag;
+                    REQUIRE(dec.decode(out_ptrs.data(), pool8.parallel_for_fn()) == Status::Ok);
+                    if (fc.exp_tier != Tier::Tier8 || K == 32u) {
+                        REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 1u);
+                    }
+                }
+                REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+            }
+
+            // (iii) 7-ISA parity across all host-supported ISAs
+            if (fc.test_all_isas) {
+                for (IsaLevel isa : active_isas) {
+                    ScopedIsaOverride guard(isa);
+                    std::memset(raw1.data(), 0xA5, raw1.size());
+                    Workspace ws = Workspace::from_external(raw1.data() + 64u, req1);
+                    std::memset(out.data(), 0x5A, out.size());
+                    ScopedDecDiag diag;
+                    REQUIRE(FountainDecoder::decode_block_stateless(
+                                K, S, ids.data(), ptrs.data(), lens.data(),
+                                static_cast<uint32_t>(ids.size()), out_ptrs.data(),
+                                ws, ParallelForFn{}, cfg) == Status::Ok);
+                    REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 1u);
+                    REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+                }
+            }
+        }
+
+        // Negative / rejection checks:
+        // (1) Near-miss unaligned fiber (1 repair shifted off fiber boundary) -> kDiagFiberQuotient == 0, bit-exact!
+        // (2) K not divisible by 4 (K = 102) -> kDiagFiberQuotient == 0, bit-exact!
+        // (3) Explicit cfg.dense_block_min_packets > 0 override -> respects caller (kDiagFiberQuotient == 0), bit-exact!
+        {
+            const uint32_t K = 256u;
+            const size_t S = 137u;
+            const uint32_t b = 16u;
+            BlockFixture fx;
+            fx.init(K, S, 0x2B4E6A71ull);
+            std::vector<uint32_t> keep_src;
+            std::vector<uint32_t> ridx;
+            for (uint32_t f = 0u; f < K / b; ++f) {
+                const uint32_t base_coord = (200u + f * 3u) * K;
+                for (uint32_t off = 0u; off < b; ++off) {
+                    ridx.push_back((base_coord + off) - K);
+                }
+            }
+            // Shift the very last repair packet by +16 (off its fiber!) -> breaks alignment!
+            std::vector<uint32_t> ridx_nearmiss = ridx;
+            ridx_nearmiss.back() += 16u;
+
+            std::vector<uint32_t> ids;
+            std::vector<uint8_t> rep_store;
+            std::vector<const uint8_t*> ptrs;
+            std::vector<size_t> lens;
+            encode_pkts(fx, keep_src, ridx_nearmiss, ids, rep_store, ptrs, lens);
+
+            std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x5Au);
+            std::vector<uint8_t*> out_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+
+            Workspace ws(FountainDecoder::required_disjoint_decode_block_workspace_bytes(K, S));
+            {
+                ScopedDecDiag diag;
+                REQUIRE(FountainDecoder::decode_block_stateless(
+                            K, S, ids.data(), ptrs.data(), lens.data(),
+                            static_cast<uint32_t>(ids.size()), out_ptrs.data(), ws) == Status::Ok);
+                REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 0u);
+            }
+            REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+
+            // Explicit dense_block_min_packets override on aligned fibers MUST bypass Fiber Quotient!
+            encode_pkts(fx, keep_src, ridx, ids, rep_store, ptrs, lens);
+            FountainConfig cfg_override{};
+            cfg_override.dense_block_min_packets = K + 1u;
+            cfg_override.sparse_direct_max_count = 0u;
+            Workspace ws_ov(FountainDecoder::required_disjoint_decode_block_workspace_bytes(K, S, cfg_override));
+            std::memset(out.data(), 0x5A, out.size());
+            {
+                ScopedDecDiag diag;
+                REQUIRE(FountainDecoder::decode_block_stateless(
+                            K, S, ids.data(), ptrs.data(), lens.data(),
+                            static_cast<uint32_t>(ids.size()), out_ptrs.data(),
+                            ws_ov, ParallelForFn{}, cfg_override) == Status::Ok);
+                REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 0u);
+            }
+            REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+        }
+        {
+            // K = 102 (4 does not divide K) -> Fiber Quotient never fires; decodes bit-exact!
+            const uint32_t K = 102u;
+            const uint32_t T = 128u;
+            const size_t S = 65u;
+            BlockFixture fx;
+            fx.init(K, S, 0x2B102102ull);
+            std::vector<uint32_t> keep_src;
+            std::vector<uint32_t> ridx;
+            for (uint32_t i = 0u; i < K; ++i) {
+                ridx.push_back((200u + (i / 16u) * 3u) * T + (i % 16u) - T);
+            }
+            std::vector<uint32_t> ids;
+            std::vector<uint8_t> rep_store;
+            std::vector<const uint8_t*> ptrs;
+            std::vector<size_t> lens;
+            encode_pkts(fx, keep_src, ridx, ids, rep_store, ptrs, lens);
+            std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x5Au);
+            std::vector<uint8_t*> out_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+            Workspace ws(FountainDecoder::required_disjoint_decode_block_workspace_bytes(K, S));
+            {
+                ScopedDecDiag diag;
+                REQUIRE(FountainDecoder::decode_block_stateless(
+                            K, S, ids.data(), ptrs.data(), lens.data(),
+                            static_cast<uint32_t>(ids.size()), out_ptrs.data(), ws) == Status::Ok);
+                REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 0u);
+            }
+            REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+        }
+
+        // Part B-2: Fiber step-down (P1-3 b=256->128 in tight scratch), >16 MiB Q_all shrink (P1-2),
+        //           max_parallel_threads=2 cap, and exact in-place survivor aliasing (Case A & Case B)!
+        {
+            // (i) P1-3 exact counterexample: K=1024, S=64, Tier32, b=256 aligned fibers inside tight
+            //     150 KiB custom workspace (~45,824 B scratch remaining: b=256 needs ~70,528 B and fails,
+            //     while stepped-down b=128 fits in ~42,304 B and succeeds!).
+            const uint32_t K = 1024u;
+            const size_t S = 64u;
+            const uint32_t b = 256u;
+            BlockFixture fx;
+            fx.init(K, S, 0x2B256128ull);
+            std::vector<uint32_t> keep_src;
+            std::vector<uint32_t> ridx;
+            for (uint32_t f = 0u; f < K / b; ++f) {
+                const uint32_t base_coord = (100u + f * 3u) * K;
+                for (uint32_t off = 0u; off < b; ++off) {
+                    ridx.push_back((base_coord + off) - K);
+                }
+            }
+            std::vector<uint32_t> ids;
+            std::vector<uint8_t> rep_store;
+            std::vector<const uint8_t*> ptrs;
+            std::vector<size_t> lens;
+            encode_pkts(fx, keep_src, ridx, ids, rep_store, ptrs, lens);
+
+            std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x5Au);
+            std::vector<uint8_t*> out_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+
+            // Choose tight workspace where decoder header + fiber b=256 exceeds remaining scratch,
+            // while stepped-down b=128 succeeds!
+            const size_t tight_cap = size_t{150u} * 1024u;
+            std::vector<uint8_t> raw(tight_cap + 128u, 0xA5u);
+            Workspace ws = Workspace::from_external(raw.data() + 64u, tight_cap);
+            {
+                ScopedDecDiag diag;
+                REQUIRE(FountainDecoder::decode_block_stateless(
+                            K, S, ids.data(), ptrs.data(), lens.data(),
+                            static_cast<uint32_t>(ids.size()), out_ptrs.data(), ws) == Status::Ok);
+                REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 1u);
+            }
+            REQUIRE(ws.used() == 0u);
+            REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+            for (size_t g = 0u; g < 64u; ++g) {
+                REQUIRE(raw[g] == 0xA5u);
+                REQUIRE(raw[64u + tight_cap + g] == 0xA5u);
+            }
+        }
+        {
+            // (ii) Exact in-place survivor aliasing (out_ptrs[s] == pkt_ptrs[idx]) + max_parallel_threads=2 cap
+            //      on BOTH Case A (K=256, b=16, C=16) and Case B (K=1024, b=16, C=64)!
+            for (uint32_t K : {256u, 1024u}) {
+                const uint32_t b = 16u;
+                const size_t S = (K == 256u) ? 137u : 1408u;
+                const uint32_t C = K / b;
+                const uint32_t keep_f = C / 4u;
+                BlockFixture fx;
+                fx.init(K, S, 0xA11A5000ull ^ K);
+
+                std::vector<uint32_t> keep_src;
+                for (uint32_t f = 0u; f < keep_f; ++f) {
+                    const uint32_t fi = f * 2u;
+                    for (uint32_t off = 0u; off < b; ++off) keep_src.push_back(fi * b + off);
+                }
+                std::vector<uint32_t> ridx;
+                for (uint32_t f = 0u; f < C - keep_f; ++f) {
+                    const uint32_t base_coord = (300u + f * 3u) * K;
+                    for (uint32_t off = 0u; off < b; ++off) ridx.push_back((base_coord + off) - K);
+                }
+                std::vector<uint32_t> ids;
+                std::vector<uint8_t> rep_store;
+                std::vector<const uint8_t*> ptrs;
+                std::vector<size_t> lens;
+                encode_pkts(fx, keep_src, ridx, ids, rep_store, ptrs, lens);
+
+                // Allocate output buffer with surviving packets pre-populated in place and aliased!
+                std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x5Au);
+                std::vector<uint8_t*> out_ptrs(K);
+                for (uint32_t i = 0u; i < K; ++i) out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+                for (size_t i = 0u; i < ids.size(); ++i) {
+                    if (ids[i] < K) {
+                        std::memcpy(out_ptrs[ids[i]], ptrs[i], S);
+                        ptrs[i] = out_ptrs[ids[i]];  // exact in-place survivor alias!
+                    }
+                }
+
+                FountainConfig cfg_cap2{};
+                cfg_cap2.max_parallel_threads = 2u;
+                ObservingParallelFor obs2{};
+                obs2.pool = &pool8;
+                obs2.advertised_threads = 8u;
+                Workspace ws(FountainDecoder::required_disjoint_decode_block_workspace_bytes(
+                    K, S, cfg_cap2, 8u));
+                {
+                    ScopedDecDiag diag;
+                    REQUIRE(FountainDecoder::decode_block_stateless(
+                                K, S, ids.data(), ptrs.data(), lens.data(),
+                                static_cast<uint32_t>(ids.size()), out_ptrs.data(),
+                                ws, obs2.fn(), cfg_cap2) == Status::Ok);
+                    REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 1u);
+                }
+                REQUIRE(obs2.max_count.load() <= 2u);
+                REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+            }
+        }
+        {
+            // (iii) P1-2 / P2-4 >16 MiB Q_all shrink witness: Tier32 K=65540, b=4, S=249 (L=63):
+            //       initial w=63 -> Q_all = 4 * 16385 * 256 = 16,778,240 B (>16 MiB) rejected by
+            //       check_fiber_fit, cleanly shrinking to w=31 -> Q_all = 8,389,120 B (<=16 MiB)!
+            const uint32_t K = 65540u;
+            const uint32_t T = 131072u;
+            const size_t S = 249u;
+            const uint32_t b = 4u;
+            const uint32_t C = K / b;  // 16385
+            const uint32_t rep_f = 10u;  // e0 = 40 > 32 across 10 distinct blocks
+            const uint32_t keep_f = C - rep_f;
+            BlockFixture fx;
+            fx.init(K, S, 0x65540249ull);
+            std::vector<uint32_t> keep_src;
+            keep_src.reserve(static_cast<size_t>(keep_f) * b);
+            for (uint32_t f = rep_f; f < C; ++f) {
+                for (uint32_t off = 0u; off < b; ++off) keep_src.push_back(f * b + off);
+            }
+            std::vector<uint32_t> ridx;
+            ridx.reserve(static_cast<size_t>(rep_f) * b);
+            for (uint32_t f = 0u; f < rep_f; ++f) {
+                const uint32_t base_coord = (10u + f * 3u) * T + f * b;
+                for (uint32_t off = 0u; off < b; ++off) ridx.push_back((base_coord + off) - T);
+            }
+            std::vector<uint32_t> ids;
+            std::vector<uint8_t> rep_store;
+            std::vector<const uint8_t*> ptrs;
+            std::vector<size_t> lens;
+            encode_pkts(fx, keep_src, ridx, ids, rep_store, ptrs, lens);
+
+            std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x5Au);
+            std::vector<uint8_t*> out_ptrs(K);
+            for (uint32_t i = 0u; i < K; ++i) out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+            Workspace ws(FountainDecoder::required_disjoint_decode_block_workspace_bytes(K, S));
+            {
+                ScopedDecDiag diag;
+                REQUIRE(FountainDecoder::decode_block_stateless(
+                            K, S, ids.data(), ptrs.data(), lens.data(),
+                            static_cast<uint32_t>(ids.size()), out_ptrs.data(), ws) == Status::Ok);
+                REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagFiberQuotient) == 1u);
+                REQUIRE_DEC_DIAG(detail::fountain_diag_get(kDiagOnGridAdjoint) >= 1u);
+            }
+            REQUIRE(ws.used() == 0u);
+            REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -16035,6 +16859,7 @@ int main() {
     test_wave_c4_m1_encoder_regressions();
     test_pass2_p1_and_p2_regressions();
     test_wave_d_f3_alt_and_f2_a();
+    test_nw4_ongrid_and_subspace_fiber();
 
     std::printf("ALL Mode 1 Fountain tests PASSED (%llu assertions).\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

@@ -7323,6 +7323,743 @@ void test_wave_c4() {
                 active_isas.size());
 }
 
+// ============================================================================
+// Next Wave NW-4 Verification:
+//   1. EXP-7 (S6): Blocked in-place Taylor / Lucas-Zeta basis conversion
+//      (GF8/16/32, N=1..65536, brute-force Lucas oracle, misaligned buffers,
+//       edge/non-pow2 guards, all host ISAs).
+//   2. SIMD contiguous recursive `deriv_novel_scalar_gf{8,16,32}` across
+//      non-pow2 & pow2 lengths (0..65536), misaligned buffers & all host ISAs.
+//   3. R2-1A Mechanism 2A: `eval_ongrid_adjoint_weights_gf32_par` across
+//      m in {2,3,4}, K==T & shortened K<T, num_sys=0/1/K/2/K-1, 0xFFFFFFFF,
+//      brute-force oracle, 1T/8T & 7-ISA parity, aliasing/singularity/tight-WS.
+// ============================================================================
+void test_nw4_exp7_and_ongrid_adjoint() {
+    using namespace serval;
+    using namespace serval::poly;
+
+    const IsaLevel all_isas[] = {
+        IsaLevel::Scalar,
+        IsaLevel::Neon,
+        IsaLevel::Ssse3,
+        IsaLevel::Avx128,
+        IsaLevel::Avx2,
+        IsaLevel::Avx2Gfni,
+        IsaLevel::Avx512,
+        IsaLevel::Avx512Gfni,
+    };
+    std::vector<IsaLevel> active_isas;
+    for (IsaLevel isa : all_isas) {
+        if (isa_supported(isa)) {
+            active_isas.push_back(isa);
+        }
+    }
+    REQUIRE(!active_isas.empty());
+
+    SplitMix64 rng(0x4E573401ull);
+    ThreadPool pool8(8u);
+
+    // 1. EXP-7 (S6): Blocked in-place Taylor / Lucas-Zeta basis conversion
+    auto verify_exp7_tier = [&]<typename T>() {
+        auto run_c2m = [](T* p, size_t n) noexcept {
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                novel_to_monomial_gf8(p, n);
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                novel_to_monomial_gf16(p, n);
+            } else {
+                novel_to_monomial_gf32(p, n);
+            }
+        };
+        auto run_m2c = [](T* p, size_t n) noexcept {
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                monomial_to_novel_gf8(p, n);
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                monomial_to_novel_gf16(p, n);
+            } else {
+                monomial_to_novel_gf32(p, n);
+            }
+        };
+
+        // Independent O(N log^2 N) non-blocked bottom-up Lucas-theorem reference oracle:
+        // At stage k (half = 2^k), s_k(x) = x^{2^k} ^ XOR_{r<k : (r & k)==r} x^{2^r}.
+        // Works for ALL powers of two 2^1..2^16 across GF8/16/32 (including GF8 past 256!).
+        auto oracle_c2m_lucas = [](const std::vector<T>& in) -> std::vector<T> {
+            std::vector<T> a = in;
+            const size_t n = a.size();
+            if (n <= 1u) {
+                return a;
+            }
+            const uint32_t log_n = static_cast<uint32_t>(std::countr_zero(n));
+            std::vector<T> hi_buf(n >> 1u);
+            for (uint32_t k = 0u; k < log_n; ++k) {
+                const size_t half = size_t{1u} << k;
+                const size_t step = half << 1u;
+                for (size_t base = 0u; base < n; base += step) {
+                    std::memcpy(hi_buf.data(), a.data() + base + half, half * sizeof(T));
+                    for (uint32_t r = 0u; r < k; ++r) {
+                        if ((r & k) == r) {
+                            const size_t sh = size_t{1u} << r;
+                            for (size_t i = 0u; i < half; ++i) {
+                                a[base + sh + i] = static_cast<T>(a[base + sh + i] ^ hi_buf[i]);
+                            }
+                        }
+                    }
+                }
+            }
+            return a;
+        };
+
+        // Edge / invalid-argument no-op guards
+        run_c2m(nullptr, 16u);
+        run_m2c(nullptr, 16u);
+        {
+            std::vector<T> canary(32u);
+            for (T& v : canary) v = TestField<T>::rand_elem(rng);
+            const std::vector<T> orig = canary;
+            for (size_t bad_n : {size_t{0u}, size_t{1u}, size_t{3u}, size_t{5u}, size_t{6u},
+                                 size_t{15u}, size_t{17u}, size_t{24u}}) {
+                run_c2m(canary.data(), bad_n);
+                REQUIRE(canary == orig);
+                run_m2c(canary.data(), bad_n);
+                REQUIRE(canary == orig);
+            }
+        }
+
+        // Sweep EVERY power of two 2^0..2^16 across ALL 3 tiers (including GF8 past 256!)
+        for (uint32_t p = 0u; p <= 16u; ++p) {
+            const size_t n = size_t{1u} << p;
+            std::vector<T> orig(n);
+            for (T& v : orig) v = TestField<T>::rand_elem(rng);
+
+            const std::vector<T> oracle_mon = oracle_c2m_lucas(orig);
+
+            // Reference Scalar run + exact independent Lucas oracle across ALL 2^0..2^16!
+            std::vector<T> mon_ref = orig;
+            std::vector<T> nov_ref = orig;
+            {
+                ScopedIsaOverride guard(IsaLevel::Scalar);
+                run_c2m(mon_ref.data(), n);
+                REQUIRE(mon_ref == oracle_mon);
+                std::vector<T> rt = mon_ref;
+                run_m2c(rt.data(), n);
+                REQUIRE(rt == orig);
+
+                run_m2c(nov_ref.data(), n);
+                REQUIRE(oracle_c2m_lucas(nov_ref) == orig);
+                std::vector<T> rt2 = nov_ref;
+                run_c2m(rt2.data(), n);
+                REQUIRE(rt2 == orig);
+            }
+
+            // Independent evaluation oracle: novel(x) == monomial(x) for random x in GF(2^b)!
+            if (n <= 512u && (!std::is_same_v<T, uint8_t> || n <= 256u)) {
+                for (uint32_t pt = 0u; pt < 6u; ++pt) {
+                    const T x = (pt == 0u) ? T{0}
+                              : (pt == 1u) ? T{1}
+                                           : TestField<T>::rand_elem(rng);
+                    REQUIRE(eval_novel_bruteforce(orig.data(), n, x) ==
+                            eval_monomial_horner(mon_ref.data(), n, x));
+                    REQUIRE(eval_monomial_horner(orig.data(), n, x) ==
+                            eval_novel_bruteforce(nov_ref.data(), n, x));
+                }
+            }
+
+            // Misaligned pointer check (byte offsets 1, 3, 7) on n <= 1024
+            if (n >= 16u && n <= 1024u) {
+                for (size_t off : {size_t{1u}, size_t{3u}, size_t{7u}}) {
+                    std::vector<uint8_t> raw(n * sizeof(T) + off + 16u, 0xA5u);
+                    // Use aligned T copy via raw byte offset only when sizeof(T) == 1,
+                    // or element-aligned odd offset (1, 3, 7 elements) for uint16_t/uint32_t
+                    // to avoid UB from misaligned T* while stressing non-64B/non-16B SIMD offsets!
+                    const size_t byte_off = (sizeof(T) == 1u) ? off : (off * sizeof(T));
+                    if (byte_off + n * sizeof(T) + 16u > raw.size()) {
+                        raw.assign(byte_off + n * sizeof(T) + 16u, 0xA5u);
+                    }
+                    std::memcpy(raw.data() + byte_off, orig.data(), n * sizeof(T));
+                    T* p_ptr = reinterpret_cast<T*>(raw.data() + byte_off);
+                    run_c2m(p_ptr, n);
+                    REQUIRE(std::memcmp(p_ptr, mon_ref.data(), n * sizeof(T)) == 0);
+                    run_m2c(p_ptr, n);
+                    REQUIRE(std::memcmp(p_ptr, orig.data(), n * sizeof(T)) == 0);
+                    for (size_t g = 0u; g < byte_off; ++g) {
+                        REQUIRE(raw[g] == 0xA5u);
+                    }
+                    for (size_t g = byte_off + n * sizeof(T); g < raw.size(); ++g) {
+                        REQUIRE(raw[g] == 0xA5u);
+                    }
+                }
+            }
+
+            // All host ISAs bit-exact parity
+            if (n <= 4096u || n == size_t{65536u}) {
+                for (size_t idx = 1u; idx < active_isas.size(); ++idx) {
+                    ScopedIsaOverride guard(active_isas[idx]);
+                    std::vector<T> c = orig;
+                    run_c2m(c.data(), n);
+                    REQUIRE(c == mon_ref);
+                    run_m2c(c.data(), n);
+                    REQUIRE(c == orig);
+
+                    std::vector<T> m = orig;
+                    run_m2c(m.data(), n);
+                    REQUIRE(m == nov_ref);
+                    run_c2m(m.data(), n);
+                    REQUIRE(m == orig);
+                }
+            }
+        }
+    };
+    verify_exp7_tier.template operator()<uint8_t>();
+    verify_exp7_tier.template operator()<uint16_t>();
+    verify_exp7_tier.template operator()<uint32_t>();
+
+    // 2. SIMD contiguous recursive `deriv_novel_scalar_gf{8,16,32}` across pow2 & non-pow2 lengths
+    auto verify_deriv_tier = [&]<typename T>() {
+        auto run_deriv = [](T* p, size_t len) noexcept {
+            if constexpr (std::is_same_v<T, uint8_t>) {
+                deriv_novel_scalar_gf8(p, len);
+            } else if constexpr (std::is_same_v<T, uint16_t>) {
+                deriv_novel_scalar_gf16(p, len);
+            } else {
+                deriv_novel_scalar_gf32(p, len);
+            }
+        };
+        auto oracle_deriv = [](const std::vector<T>& in) -> std::vector<T> {
+            const size_t len = in.size();
+            std::vector<T> out(len, T{0});
+            for (size_t k = 1u; k < len; ++k) {
+                const T ck = in[k];
+                if (ck == 0u) continue;
+                size_t bits = k;
+                while (bits != 0u) {
+                    const size_t lsb = bits & (~bits + 1u);
+                    out[k ^ lsb] = static_cast<T>(out[k ^ lsb] ^ ck);
+                    bits ^= lsb;
+                }
+            }
+            return out;
+        };
+
+        run_deriv(nullptr, 16u);
+        const size_t lens[] = {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 15u, 16u, 17u, 31u, 32u, 33u,
+                               63u, 64u, 65u, 127u, 128u, 129u, 255u, 256u, 257u, 1025u, 4097u,
+                               65535u, 65536u};
+        for (size_t len : lens) {
+            std::vector<T> orig(len);
+            for (T& v : orig) v = TestField<T>::rand_elem(rng);
+            const std::vector<T> expected = oracle_deriv(orig);
+
+            for (IsaLevel isa : active_isas) {
+                ScopedIsaOverride guard(isa);
+                std::vector<T> buf(len + 3u, T{0xA5u});
+                if (len > 0u) {
+                    std::memcpy(buf.data() + 1u, orig.data(), len * sizeof(T));
+                }
+                run_deriv(len > 0u ? (buf.data() + 1u) : nullptr, len);
+                REQUIRE(buf[0] == T{0xA5u});
+                REQUIRE(buf[len + 1u] == T{0xA5u});
+                REQUIRE(buf[len + 2u] == T{0xA5u});
+                for (size_t i = 0u; i < len; ++i) {
+                    REQUIRE(buf[i + 1u] == expected[i]);
+                }
+            }
+        }
+    };
+    verify_deriv_tier.template operator()<uint8_t>();
+    verify_deriv_tier.template operator()<uint16_t>();
+    verify_deriv_tier.template operator()<uint32_t>();
+
+    // 3. R2-1A Mechanism 2A: `eval_ongrid_adjoint_weights_gf32_par`
+    {
+        struct OnGridCase {
+            uint32_t T;
+            uint32_t K;
+            uint32_t m;
+            uint32_t num_sys;
+            bool include_top32;
+        };
+        const OnGridCase cases[] = {
+            {4u,    4u,    2u, 0u,   false},  // m=2 min T=4, K==T, 100% loss
+            {4u,    3u,    2u, 1u,   true},   // m=2 min T=4, shortened K=3, 0xFFFFFFFF
+            {8u,    8u,    2u, 4u,   true},   // m=2 T=8, mixed sys+rep
+            {16u,   12u,   3u, 0u,   true},   // m=3 min T=16, shortened K=12 <= 3*(T/4), 100% loss
+            {16u,   16u,   4u, 0u,   true},   // m=4 min T=16, K==T, 100% loss
+            {16u,   11u,   4u, 5u,   true},   // m=4 min T=16, shortened K=11, mixed
+            {32u,   32u,   4u, 31u,  false},  // m=4 T=32, single repair (e0=1)
+            {64u,   45u,   3u, 20u,  true},   // m=3 T=64, shortened K=45 <= 3*(T/4)
+            {256u,  256u,  2u, 0u,   true},   // m=2 T=256, K==T, 100% loss (R4 root)
+            {256u,  197u,  4u, 90u,  true},   // m=4 T=256, shortened K=197, mixed
+            {1024u, 1024u, 2u, 0u,   true},   // m=2 T=1024, 100% loss (8T R4 split)
+            {1024u, 768u,  3u, 100u, true},   // m=3 T=1024, shortened K=768 (8T R4 parallel m=3!)
+            {1024u, 1000u, 4u, 128u, true},   // m=4 T=1024, shortened K=1000, mixed (8T R4 split)
+            {4096u, 4000u, 2u, 200u, true},   // m=2 T=4096, shortened K=4000 (cross-check)
+        };
+
+        Workspace tree_ws(32u << 20u);
+        Workspace eval_ws(32u << 20u);
+        for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const OnGridCase& tc = cases[ci];
+            const uint32_t T = tc.T;
+            const uint32_t K = tc.K;
+            const uint32_t m = tc.m;
+            const uint32_t e0 = K - tc.num_sys;
+            REQUIRE(e0 >= 1u);
+
+            // Deterministic partition of [0, K) into S0 (size num_sys) and L0 (size e0).
+            std::vector<uint32_t> perm(K);
+            for (uint32_t i = 0u; i < K; ++i) perm[i] = i;
+            for (uint32_t i = K; i > 1u; --i) {
+                std::swap(perm[i - 1u], perm[rng.next_u32() % i]);
+            }
+            std::vector<uint32_t> S0(perm.begin(), perm.begin() + tc.num_sys);
+            std::vector<uint32_t> L0(perm.begin() + tc.num_sys, perm.end());
+            std::sort(S0.begin(), S0.end());
+            std::sort(L0.begin(), L0.end());
+
+            // Build U = S0 U R (size K), ensuring repairs are distinct & >= T.
+            std::vector<uint32_t> U;
+            U.reserve(K);
+            for (uint32_t s : S0) U.push_back(s);
+            for (uint32_t r = 0u; r < e0; ++r) {
+                uint32_t coord = (tc.include_top32 && r == e0 - 1u)
+                                     ? 0xFFFFFFFFu
+                                     : (T + 3u * T * (r + 1u) + ((r * 37u + ci * 13u) & (T - 1u)));
+                if (coord < T) coord = T + r;
+                U.push_back(coord);
+            }
+            // Interleave/distribute U across m balanced subtrees, each <= T / (m==2 ? 2 : 4).
+            const uint32_t child_cap = (m == 2u) ? (T >> 1u) : (T >> 2u);
+            std::vector<std::vector<uint32_t>> sub_u(m);
+            for (uint32_t i = 0u; i < K; ++i) {
+                sub_u[i % m].push_back(U[i]);
+            }
+            for (uint32_t i = 0u; i < m; ++i) {
+                REQUIRE(!sub_u[i].empty() && sub_u[i].size() <= child_cap);
+            }
+
+            tree_ws.reset();
+            SparsePayloadTree<uint32_t> trees[4]{};
+            const SparsePayloadTree<uint32_t>* tree_ptrs[4]{};
+            const uint32_t* coord_ptrs[4]{};
+            std::vector<std::vector<uint32_t>> fft_bufs(m, std::vector<uint32_t>(T, 0u));
+            const uint32_t* fft_ptrs[4]{};
+            for (uint32_t i = 0u; i < m; ++i) {
+                REQUIRE(build_sparse_payload_tree_gf32(
+                    sub_u[i].data(), static_cast<uint32_t>(sub_u[i].size()), trees[i], tree_ws));
+                REQUIRE(trees[i].valid());
+                tree_ptrs[i] = &trees[i];
+                coord_ptrs[i] = sub_u[i].data();
+                std::memcpy(fft_bufs[i].data(), trees[i].A_sp_poly(),
+                            trees[i].A_sp_len() * sizeof(uint32_t));
+                lch_fft_scalar_gf32(fft_bufs[i].data(), T, 0u);
+                fft_ptrs[i] = fft_bufs[i].data();
+            }
+
+            // Compute exact D_G(omega_x) = prod_{g=K}^{T-1} (x ^ omega_g) on L0 when K < T.
+            std::vector<uint32_t> dg_l0;
+            if (K < T) {
+                dg_l0.resize(e0, 1u);
+                for (uint32_t a = 0u; a < e0; ++a) {
+                    const uint32_t x = omega32(L0[a]);
+                    uint32_t prod = 1u;
+                    for (uint32_t g = K; g < T; ++g) {
+                        prod = gf32_mul(prod, x ^ omega32(g));
+                    }
+                    dg_l0[a] = prod;
+                }
+            }
+            const uint32_t* dg_ptr = (K < T) ? dg_l0.data() : nullptr;
+
+            // Reference 1T Scalar run
+            std::vector<std::vector<uint32_t>> ref_out(m);
+            uint32_t* ref_ptrs[4]{};
+            for (uint32_t i = 0u; i < m; ++i) {
+                ref_out[i].assign(sub_u[i].size(), 0xDEADBEEFu);
+                ref_ptrs[i] = ref_out[i].data();
+            }
+            {
+                ScopedIsaOverride guard(IsaLevel::Scalar);
+                eval_ws.reset();
+                REQUIRE(eval_ongrid_adjoint_weights_gf32_par(
+                    tree_ptrs, coord_ptrs, m, T, fft_ptrs, L0.data(), e0, dg_ptr,
+                    ref_ptrs, eval_ws, ParallelForFn{}, 1u));
+                REQUIRE(eval_ws.used() == 0u);
+            }
+
+            // Independent brute-force oracle for T <= 1024 (exact product over U\{u} and G=[K,T))!
+            if (T <= 1024u) {
+                for (uint32_t i = 0u; i < m; ++i) {
+                    for (uint32_t r = 0u; r < sub_u[i].size(); ++r) {
+                        const uint32_t xu = omega32(sub_u[i][r]);
+                        uint32_t expected = 1u;
+                        for (uint32_t g = K; g < T; ++g) {
+                            expected = gf32_mul(expected, xu ^ omega32(g));
+                        }
+                        for (uint32_t j = 0u; j < m; ++j) {
+                            for (uint32_t s = 0u; s < sub_u[j].size(); ++s) {
+                                if (j == i && s == r) continue;
+                                expected = gf32_mul(expected, xu ^ omega32(sub_u[j][s]));
+                            }
+                        }
+                        REQUIRE(ref_out[i][r] == expected);
+                    }
+                }
+            } else {
+                // For T=4096, cross-check against eval_deriv_and_cross_two_trees_gf32_par * D_G!
+                std::vector<uint32_t> dl(sub_u[0].size()), cl(sub_u[0].size());
+                std::vector<uint32_t> dr(sub_u[1].size()), cr(sub_u[1].size());
+                Workspace w1(16u << 20u), w2(16u << 20u);
+                REQUIRE(eval_deriv_and_cross_two_trees_gf32_par(
+                    trees[0], trees[1], dl.data(), cl.data(), dr.data(), cr.data(),
+                    0u, nullptr, nullptr, w1, w2, pool8.parallel_for_fn(), 8u));
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    for (uint32_t r = 0u; r < sub_u[i].size(); ++r) {
+                        const uint32_t xu = omega32(sub_u[i][r]);
+                        uint32_t dg = 1u;
+                        for (uint32_t g = K; g < T; ++g) {
+                            dg = gf32_mul(dg, xu ^ omega32(g));
+                        }
+                        const uint32_t ad = (i == 0u) ? gf32_mul(dl[r], cl[r])
+                                                      : gf32_mul(dr[r], cr[r]);
+                        REQUIRE(ref_out[i][r] == gf32_mul(dg, ad));
+                    }
+                }
+            }
+
+            // All host ISAs (1T + 8T ThreadPool) bit-exact parity!
+            for (IsaLevel isa : active_isas) {
+                ScopedIsaOverride guard(isa);
+                for (uint32_t nt : {1u, 8u}) {
+                    std::vector<std::vector<uint32_t>> got(m);
+                    uint32_t* got_ptrs[4]{};
+                    for (uint32_t i = 0u; i < m; ++i) {
+                        got[i].assign(sub_u[i].size(), 0x5A5A5A5Au);
+                        got_ptrs[i] = got[i].data();
+                    }
+                    eval_ws.reset();
+                    const ParallelForFn pf = (nt > 1u) ? pool8.parallel_for_fn() : ParallelForFn{};
+                    REQUIRE(eval_ongrid_adjoint_weights_gf32_par(
+                        tree_ptrs, coord_ptrs, m, T, fft_ptrs, L0.data(), e0, dg_ptr,
+                        got_ptrs, eval_ws, pf, nt));
+                    REQUIRE(eval_ws.used() == 0u);
+                    for (uint32_t i = 0u; i < m; ++i) {
+                        REQUIRE(got[i] == ref_out[i]);
+                    }
+                }
+                // Verify ParallelForFn{} (disabled) with eff_threads = 8 falls back cleanly to serial!
+                if (T == 1024u && isa == active_isas.front()) {
+                    std::vector<std::vector<uint32_t>> got_np(m);
+                    uint32_t* got_np_ptrs[4]{};
+                    for (uint32_t i = 0u; i < m; ++i) {
+                        got_np[i].assign(sub_u[i].size(), 0x3C3C3C3Cu);
+                        got_np_ptrs[i] = got_np[i].data();
+                    }
+                    eval_ws.reset();
+                    REQUIRE(eval_ongrid_adjoint_weights_gf32_par(
+                        tree_ptrs, coord_ptrs, m, T, fft_ptrs, L0.data(), e0, dg_ptr,
+                        got_np_ptrs, eval_ws, ParallelForFn{}, 8u));
+                    REQUIRE(eval_ws.used() == 0u);
+                    for (uint32_t i = 0u; i < m; ++i) {
+                        REQUIRE(got_np[i] == ref_out[i]);
+                    }
+                }
+            }
+        }
+
+        // 3a-bis. All-systematic e0 == 0 (both K == T and shortened K < T, m in {2, 3, 4},
+        //         L0 == nullptr, dg_at_L0 == nullptr -> H(X) == s_t(X) => H' == 1 everywhere!)
+        {
+            const struct { uint32_t T; uint32_t K; uint32_t m; } sys_cases[] = {
+                {4u, 4u, 2u}, {4u, 3u, 2u}, {16u, 12u, 3u}, {16u, 16u, 4u}, {64u, 50u, 4u},
+            };
+            Workspace tws(256u << 10u), ews(64u << 10u);
+            REQUIRE(ews.alloc_bytes(64u) != nullptr);
+            const size_t base_u = ews.used();
+            for (const auto& sc : sys_cases) {
+                std::vector<std::vector<uint32_t>> sub_u(sc.m);
+                for (uint32_t i = 0u; i < sc.K; ++i) sub_u[i % sc.m].push_back(i);
+                tws.reset();
+                SparsePayloadTree<uint32_t> trs[4]{};
+                const SparsePayloadTree<uint32_t>* tps[4]{};
+                const uint32_t* cps[4]{};
+                std::vector<std::vector<uint32_t>> ffs(sc.m, std::vector<uint32_t>(sc.T, 0u));
+                const uint32_t* fps[4]{};
+                std::vector<std::vector<uint32_t>> outs(sc.m);
+                uint32_t* ops[4]{};
+                for (uint32_t i = 0u; i < sc.m; ++i) {
+                    REQUIRE(build_sparse_payload_tree_gf32(
+                        sub_u[i].data(), static_cast<uint32_t>(sub_u[i].size()), trs[i], tws));
+                    tps[i] = &trs[i];
+                    cps[i] = sub_u[i].data();
+                    std::memcpy(ffs[i].data(), trs[i].A_sp_poly(), trs[i].A_sp_len() * sizeof(uint32_t));
+                    lch_fft_scalar_gf32(ffs[i].data(), sc.T, 0u);
+                    fps[i] = ffs[i].data();
+                    outs[i].assign(sub_u[i].size(), 0x77777777u);
+                    ops[i] = outs[i].data();
+                }
+                REQUIRE(eval_ongrid_adjoint_weights_gf32_par(
+                    tps, cps, sc.m, sc.T, fps, nullptr, 0u, nullptr, ops, ews, {}, 1u));
+                REQUIRE(ews.used() == base_u);
+                for (uint32_t i = 0u; i < sc.m; ++i) {
+                    for (uint32_t v : outs[i]) REQUIRE(v == 1u);
+                }
+            }
+        }
+
+        // 3b. Hardening: invalid arguments, duplicate L0, dg_at_L0==0, mismatched u_coords/e0,
+        //     full cross-tree backing-storage aliasing & nonzero-mark tight-WS boundary sweep!
+        {
+            const uint32_t T = 64u;
+            // Build 3 non-trivial internal-node trees (each >= 10 roots so freq_pool & leaf_mat_pool are live!)
+            std::vector<uint32_t> u0(16u), u1(16u), u2(12u);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                u0[i] = (i < 4u) ? i : (T + 100u + i);
+                u1[i] = (i < 4u) ? (4u + i) : (T + 200u + i);
+            }
+            for (uint32_t i = 0u; i < 12u; ++i) {
+                u2[i] = (i < 4u) ? (8u + i) : (T + 300u + i);
+            }
+            // Total K = 44 (12 sys [0..11], 32 repairs), L0 = [12..43] (e0 = 32), G = [44..63].
+            std::vector<uint32_t> L0_ok(32u), dg_ok(32u);
+            for (uint32_t a = 0u; a < 32u; ++a) {
+                L0_ok[a] = 12u + a;
+                const uint32_t x = omega32(L0_ok[a]);
+                uint32_t prod = 1u;
+                for (uint32_t g = 44u; g < T; ++g) prod = gf32_mul(prod, x ^ omega32(g));
+                dg_ok[a] = prod;
+            }
+            Workspace tws(512u << 10u);
+            SparsePayloadTree<uint32_t> tr0{}, tr1{}, tr2{};
+            REQUIRE(build_sparse_payload_tree_gf32(u0.data(), 16u, tr0, tws));
+            REQUIRE(build_sparse_payload_tree_gf32(u1.data(), 16u, tr1, tws));
+            REQUIRE(build_sparse_payload_tree_gf32(u2.data(), 12u, tr2, tws));
+            REQUIRE(tr0.freq_pool != nullptr && tr0.leaf_mat_pool != nullptr);
+            std::vector<uint32_t> f0(T, 0u), f1(T, 0u), f2(T, 0u);
+            std::memcpy(f0.data(), tr0.A_sp_poly(), tr0.A_sp_len() * sizeof(uint32_t));
+            std::memcpy(f1.data(), tr1.A_sp_poly(), tr1.A_sp_len() * sizeof(uint32_t));
+            std::memcpy(f2.data(), tr2.A_sp_poly(), tr2.A_sp_len() * sizeof(uint32_t));
+            lch_fft_scalar_gf32(f0.data(), T, 0u);
+            lch_fft_scalar_gf32(f1.data(), T, 0u);
+            lch_fft_scalar_gf32(f2.data(), T, 0u);
+
+            const SparsePayloadTree<uint32_t>* tps[3] = {&tr0, &tr1, &tr2};
+            const uint32_t* cps[3] = {u0.data(), u1.data(), u2.data()};
+            const uint32_t* fps[3] = {f0.data(), f1.data(), f2.data()};
+            std::vector<uint32_t> o0(16u), o1(16u), o2(12u);
+            uint32_t* ops[3] = {o0.data(), o1.data(), o2.data()};
+
+            Workspace ews(512u << 10u);
+            REQUIRE(ews.alloc_bytes(64u) != nullptr);
+            const size_t base_u = ews.used();
+
+            // Reference valid run
+            REQUIRE(eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops, ews, {}, 1u));
+            REQUIRE(ews.used() == base_u);
+            const std::vector<uint32_t> ref0 = o0, ref1 = o1, ref2 = o2;
+
+            // Invalid m, T, e0 mismatch (incl. e0==0 with repairs), nullptr dg_at_L0, OOB L0, singular L0
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 1u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops, ews, {}, 1u));
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 5u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops, ews, {}, 1u));
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, 8u, fps, L0_ok.data(), 32u, dg_ok.data(), ops, ews, {}, 1u));
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, 48u, fps, L0_ok.data(), 32u, dg_ok.data(), ops, ews, {}, 1u));
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, nullptr, 0u, nullptr, ops, ews, {}, 1u));  // repairs present!
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_ok.data(), 31u, dg_ok.data(), ops, ews, {}, 1u));
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_ok.data(), 33u, dg_ok.data(), ops, ews, {}, 1u));
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_ok.data(), 32u, nullptr, ops, ews, {}, 1u));
+
+            // Duplicate L0 rejection (incl. Astra's T=K=4 counterexample!)
+            std::vector<uint32_t> L0_dup = L0_ok;
+            L0_dup[31] = L0_dup[0];
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_dup.data(), 32u, dg_ok.data(), ops, ews, {}, 1u));
+            {
+                const uint32_t a4[2] = {0u, 4u}, b4[2] = {1u, 5u}, l4_dup[2] = {2u, 2u};
+                SparsePayloadTree<uint32_t> ta{}, tb{};
+                REQUIRE(build_sparse_payload_tree_gf32(a4, 2u, ta, tws));
+                REQUIRE(build_sparse_payload_tree_gf32(b4, 2u, tb, tws));
+                uint32_t fa[4]{}, fb[4]{}, oa[2]{}, ob[2]{};
+                std::memcpy(fa, ta.A_sp_poly(), ta.A_sp_len() * sizeof(uint32_t));
+                std::memcpy(fb, tb.A_sp_poly(), tb.A_sp_len() * sizeof(uint32_t));
+                lch_fft_scalar_gf32(fa, 4u, 0u);
+                lch_fft_scalar_gf32(fb, 4u, 0u);
+                const SparsePayloadTree<uint32_t>* tp4[2] = {&ta, &tb};
+                const uint32_t* cp4[2] = {a4, b4};
+                const uint32_t* fp4[2] = {fa, fb};
+                uint32_t* op4[2] = {oa, ob};
+                REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                    tp4, cp4, 2u, 4u, fp4, l4_dup, 2u, nullptr, op4, ews, {}, 1u));
+            }
+
+            // dg_at_L0[a] == 0 rejection
+            std::vector<uint32_t> dg_zero = dg_ok;
+            dg_zero[5] = 0u;
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_ok.data(), 32u, dg_zero.data(), ops, ews, {}, 1u));
+
+            // Mismatched u_coords (omega32(uc[r]) != scalar_tree.roots[r]) rejection
+            std::vector<uint32_t> u0_bad = u0;
+            u0_bad[5] ^= 1u;
+            const uint32_t* cps_bad[3] = {u0_bad.data(), u1.data(), u2.data()};
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps_bad, 3u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops, ews, {}, 1u));
+
+            // OOB L0 & singular A(L0) == 0 rejection
+            std::vector<uint32_t> L0_oob = L0_ok;
+            L0_oob[31] = T;
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_oob.data(), 32u, dg_ok.data(), ops, ews, {}, 1u));
+            std::vector<uint32_t> L0_sing = L0_ok;
+            L0_sing[0] = 0u;  // 0 in u0 -> A(0) == 0!
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_sing.data(), 32u, dg_ok.data(), ops, ews, {}, 1u));
+            REQUIRE(ews.used() == base_u);
+
+            // Pairwise output, input, scratch, AND full cross-tree metadata backing aliasing rejections!
+            uint32_t* ops_dup[3] = {o0.data(), o0.data() + 1u, o2.data()};
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops_dup, ews, {}, 1u));
+            uint32_t* ops_fft[3] = {f0.data(), o1.data(), o2.data()};
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops_fft, ews, {}, 1u));
+            uint32_t* ops_ws[3] = {reinterpret_cast<uint32_t*>(ews.data() + ews.used()),
+                                   o1.data(), o2.data()};
+            REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                tps, cps, 3u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops_ws, ews, {}, 1u));
+
+            // Cross-tree metadata backing overlaps: out_H_deriv[0] aliasing tr1's metadata/pools!
+            const void* const tr1_backing[] = {
+                tr1.scalar_tree.left_child,
+                tr1.scalar_tree.right_child,
+                tr1.scalar_tree.node_begin,
+                tr1.scalar_tree.node_end,
+                tr1.scalar_tree.poly_offset,
+                tr1.scalar_tree.poly_pool,
+                tr1.freq_left_offset,
+                tr1.freq_right_offset,
+                tr1.node_fft_size,
+                tr1.freq_pool,
+                tr1.leaf_mat_offset,
+                tr1.leaf_mat_pool,
+            };
+            for (const void* bk : tr1_backing) {
+                REQUIRE(bk != nullptr);
+                uint32_t* ops_meta[3] = {
+                    const_cast<uint32_t*>(reinterpret_cast<const uint32_t*>(bk)),
+                    o1.data(), o2.data()};
+                REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                    tps, cps, 3u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops_meta, ews, {}, 1u));
+                // Also reject ws_free overlapping tr1's backing storage!
+                Workspace bad_ws = Workspace::from_external(
+                    const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(bk)), 128u);
+                REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                    tps, cps, 3u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops, bad_ws, {}, 1u));
+                REQUIRE(bad_ws.used() == 0u);
+            }
+            // P2-2: Verify backing-storage ws_free overlap rejection on the zero-scratch e0 == 0
+            // fixture (with equal-size 128 B disjoint positive control proving failure is NOT OOM!).
+            {
+                std::vector<uint32_t> s0(16u), s1(16u), s2(12u);
+                for (uint32_t i = 0u; i < 16u; ++i) { s0[i] = i; s1[i] = 16u + i; }
+                for (uint32_t i = 0u; i < 12u; ++i) { s2[i] = 32u + i; }
+                SparsePayloadTree<uint32_t> st0{}, st1{}, st2{};
+                REQUIRE(build_sparse_payload_tree_gf32(s0.data(), 16u, st0, tws));
+                REQUIRE(build_sparse_payload_tree_gf32(s1.data(), 16u, st1, tws));
+                REQUIRE(build_sparse_payload_tree_gf32(s2.data(), 12u, st2, tws));
+                REQUIRE(st1.freq_pool != nullptr && st1.leaf_mat_pool != nullptr);
+                std::vector<uint32_t> sf0(T, 0u), sf1(T, 0u), sf2(T, 0u);
+                std::memcpy(sf0.data(), st0.A_sp_poly(), st0.A_sp_len() * sizeof(uint32_t));
+                std::memcpy(sf1.data(), st1.A_sp_poly(), st1.A_sp_len() * sizeof(uint32_t));
+                std::memcpy(sf2.data(), st2.A_sp_poly(), st2.A_sp_len() * sizeof(uint32_t));
+                lch_fft_scalar_gf32(sf0.data(), T, 0u);
+                lch_fft_scalar_gf32(sf1.data(), T, 0u);
+                lch_fft_scalar_gf32(sf2.data(), T, 0u);
+                const SparsePayloadTree<uint32_t>* stps[3] = {&st0, &st1, &st2};
+                const uint32_t* scps[3] = {s0.data(), s1.data(), s2.data()};
+                const uint32_t* sfps[3] = {sf0.data(), sf1.data(), sf2.data()};
+
+                // Equal-size 128 B disjoint positive control MUST succeed!
+                alignas(64) uint8_t ok_buf[128]{};
+                Workspace ok_ws = Workspace::from_external(ok_buf, sizeof(ok_buf));
+                std::fill(o0.begin(), o0.end(), 0u);
+                std::fill(o1.begin(), o1.end(), 0u);
+                std::fill(o2.begin(), o2.end(), 0u);
+                REQUIRE(eval_ongrid_adjoint_weights_gf32_par(
+                    stps, scps, 3u, T, sfps, nullptr, 0u, nullptr, ops, ok_ws, {}, 1u));
+                REQUIRE(ok_ws.used() == 0u);
+                for (uint32_t v : o0) REQUIRE(v == 1u);
+
+                // Same 128 B ws_free overlapping ANY backing array of st1 MUST fail cleanly!
+                const void* const st1_backing[] = {
+                    st1.scalar_tree.left_child, st1.scalar_tree.right_child,
+                    st1.scalar_tree.node_begin, st1.scalar_tree.node_end,
+                    st1.scalar_tree.poly_offset, st1.scalar_tree.poly_pool,
+                    st1.freq_left_offset, st1.freq_right_offset,
+                    st1.node_fft_size, st1.freq_pool,
+                    st1.leaf_mat_offset, st1.leaf_mat_pool,
+                };
+                for (const void* bk : st1_backing) {
+                    REQUIRE(bk != nullptr);
+                    Workspace alias_ws = Workspace::from_external(
+                        const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(bk)), 128u);
+                    REQUIRE(!eval_ongrid_adjoint_weights_gf32_par(
+                        stps, scps, 3u, T, sfps, nullptr, 0u, nullptr, ops, alias_ws, {}, 1u));
+                    REQUIRE(alias_ws.used() == 0u);
+                }
+            }
+            REQUIRE(ews.used() == base_u);
+
+            // Nonzero-mark tight-workspace boundary sweep: every failure MUST rewind to exact base_mark,
+            // and once sufficient capacity is reached, output MUST match exact oracle!
+            bool saw_fail = false;
+            bool saw_pass = false;
+            for (size_t cap = 128u; cap <= 16384u; cap += 256u) {
+                std::vector<uint8_t> raw(cap + 192u, 0xA5u);
+                const uintptr_t base_addr = reinterpret_cast<uintptr_t>(raw.data() + 64u);
+                const size_t align_pad = (64u - (base_addr & 63u)) & 63u;
+                uint8_t* const aligned_ptr = raw.data() + 64u + align_pad;
+                Workspace tw = Workspace::from_external(aligned_ptr, cap);
+                REQUIRE(tw.alloc_bytes(64u) != nullptr);
+                const size_t mark_u = tw.used();
+                std::fill(o0.begin(), o0.end(), 0x5Au);
+                std::fill(o1.begin(), o1.end(), 0x5Au);
+                std::fill(o2.begin(), o2.end(), 0x5Au);
+                const bool ok = eval_ongrid_adjoint_weights_gf32_par(
+                    tps, cps, 3u, T, fps, L0_ok.data(), 32u, dg_ok.data(), ops, tw, {}, 1u);
+                REQUIRE(tw.used() == mark_u);
+                for (size_t g = 0u; g < 64u + align_pad; ++g) {
+                    REQUIRE(raw[g] == 0xA5u);
+                }
+                for (size_t g = 64u + align_pad + cap; g < raw.size(); ++g) {
+                    REQUIRE(raw[g] == 0xA5u);
+                }
+                if (!ok) {
+                    saw_fail = true;
+                } else {
+                    saw_pass = true;
+                    REQUIRE(o0 == ref0 && o1 == ref1 && o2 == ref2);
+                }
+            }
+            REQUIRE(saw_fail && saw_pass);
+        }
+    }
+
+    REQUIRE(!has_forced_isa());
+    REQUIRE(get_kernels().isa == active_isa());
+    std::printf("[PASS] Next Wave NW-4: EXP-7 blocked Taylor/Lucas-Zeta (GF8/16/32, N=1..65536, %zu ISAs), "
+                "SIMD deriv_novel_scalar (pow2/non-pow2, %zu ISAs), "
+                "R2-1A 2A eval_ongrid_adjoint_weights_gf32_par (m=2..4, K==T/K<T, 1T/8T, %zu ISAs, hardening)\n",
+                active_isas.size(), active_isas.size(), active_isas.size());
+}
+
 int main() {
     test_poly_primitives_t<uint8_t>("GF(2^8)", 0x10101010ull);
     test_poly_primitives_t<uint16_t>("GF(2^16)", 0x20202020ull);
@@ -7367,6 +8104,7 @@ int main() {
     test_wave_b3a_w1_w5();
     test_wave_c25_w2();
     test_wave_c4();
+    test_nw4_exp7_and_ongrid_adjoint();
 
     std::printf("ALL POLY_TREES TESTS PASSED (%llu assertions verified).\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

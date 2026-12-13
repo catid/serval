@@ -15,8 +15,8 @@ Serval adds redundancy so a receiver can rebuild lost packets without asking for
 **Why Serval:**
 
 - **Exact, not probabilistic.** RaptorQ and Wirehair sometimes need one or more extra packets. Serval needs none. In 10,000 trials each at `K = 64` and `K = 1,024`, it never once needed more than `K` packets.
-- **Fast.** One AVX-512+GFNI core encodes and decodes a 1,024-packet block at 50% loss at 9.9 / 5.5 GB/s. That is 2.7× / 3.4× faster than Wirehair V1 and 3.0× / 4.5× faster than RaptorQ.
-- **Long-running links.** Each block has about 4.29 billion distinct repair IDs. With 1,408-byte packets, that is about 13 hours of fresh repairs on a 1 Gbit/s link. The sender does not slow down as IDs grow: at `K = 1,024`, one AVX-512+GFNI core keeps 17.8 GB/s full-epoch sustained throughput at packet ID 4,000,000,333 (406 GB/s across 64 cores), and opt-in incremental epoch rebase (`incremental_epoch_rebase`) cuts worst-batch epoch-crossing stalls by 33×–166×.
+- **Fast.** One AVX-512+GFNI core encodes and decodes a 1,024-packet block at 50% loss at 9.35 / 5.25 GB/s. That is 2.5× / 3.2× faster than Wirehair V1 and 2.9× / 4.2× faster than RaptorQ.
+- **Long-running links.** Each block has about 4.29 billion distinct repair IDs. With 1,408-byte packets, that is about 13 hours of fresh repairs on a 1 Gbit/s link. The sender does not slow down as IDs grow: at `K = 1,024`, one AVX-512+GFNI core keeps 16.68 GB/s full-epoch sustained throughput at packet ID 4,000,000,333 (446.6 GB/s across 64 cores; AVX-512 reaches 456.3 GB/s), and opt-in incremental epoch rebase (`incremental_epoch_rebase`) cuts worst-batch epoch-crossing stalls by 33×–166×.
 - **Small packets, small headers.** For VoIP and game traffic, the optional `StreamShortFrame` tags cost 2–9 bytes per source packet and 6–8 bytes per repair when each repair uses the default GF16 parity, covers at most 256 packets and starts below sequence number 2^32. In our real-UDP simulations with 64- and 128-byte packets, Serval sent fewer bytes in total and emitted repairs faster than both Siamese and CauchyCaterpillar.
 - **Portable.** One binary picks the best backend for the CPU at runtime: AVX-512+GFNI, AVX-512, AVX2+GFNI, AVX2, AVX-128, SSSE3, ARM64 NEON, or portable C++ `scalar`.
   - Tests confirm that every x86 SIMD backend and the portable C++ `scalar` backend produce identical bytes on the wire.
@@ -31,27 +31,27 @@ Serval adds redundancy so a receiver can rebuild lost packets without asking for
 **When to consider alternatives:** Serval is competitive with [`catid/wirehair`](https://github.com/catid/wirehair) and [`catid/siamese`](https://github.com/catid/siamese), but it does not beat them in every workload:
 
 - **[`catid/wirehair`](https://github.com/catid/wirehair) (block fountain alternative).** Consider Wirehair if:
-  - you generate isolated random repair IDs one at a time on one core. Serval is built for sequential or batched emission; its opt-in `FountainRandomRepairIndex` (5×–47× faster cold at `K = 4,096..65,536`) and parallel/`const` calls narrow the gap significantly, but Wirehair's O(1) sparse XOR combiner remains much faster (0.085–0.149 µs vs. 15.3–368 µs canonical at `K = 1,024..16,384`; `Fast`-indexed 35.7–112 µs at `K = 4,096..16,384` and 222–260 µs vs. 11.1–12.2 ms canonical at `K = 65,536`);
-  - you face extreme scattered loss (around 99%) on a single core with MTU-size packets at medium-to-large blocks. At `K = 1,024` with 1,408-byte packets, Wirehair V1 encodes 3.2× faster and Wirehair V2 decodes 1.6× faster (at `K = 64`, Serval's decoder still leads Wirehair V1/V2, 2.57 vs. 1.66 / 2.06 GB/s). With 64 KiB packets, Serval's decoder is faster at `K = 1,024..4,096` (1.62 / 1.11 vs. 1.07 / 1.02 GB/s). If you can give one block 8 threads, Serval's decoder (3.53 GB/s at `K = 1,024`) overtakes Wirehair's single-threaded decoders;
-  - you need maximum 64-stream small-block (`K = 1,024`) fountain encode throughput (Wirehair V1 reaches 130.3 GB/s and V2 89.0 GB/s vs. Serval's 69.5 GB/s, though Serval decodes 2.8×–3.0× faster) or a smaller memory footprint. With the default `Full` cache policy, a power-of-two `K = 1,024..65,536` and packets of 1,408 bytes or 64 KiB, Serval's encoder holds about 3× the block. That drops to about 2× with `NoDfs` and about 1.0–1.1× with `Minimal` (above `K = 65,536`, the epoch cache caps at 65,536 rows, so larger blocks take smaller multiples: at 64 KiB, 1.505× `Full` / 1.254× `NoDfs` at `K = 262,144` and 1.129× `Full` at `K = 1,048,576`; at 1,408 bytes, 1.592× `Full` / 1.342× `NoDfs` at `K = 262,144` and 1.217× `Full` at `K = 1,048,576`, while tiny `K = 16` takes 2.13×). Other shapes need more, because the encoder rounds `K` up to a power of two and pads each row to a 64-byte boundary. At `K = 1,025` with 1,408-byte packets, the three policies need about 6.2×, 4.2× and 2.2×; with 64-byte packets at `K = 1,024`, about 8×, 6× and 4×. Its stateful decoder workspace (`FountainDecoder::reset`) is about 6× the block with 1,408-byte packets (8.8 MiB at `K = 1,024`) and about 1.1× with 64 KiB packets;
+  - you generate isolated random repair IDs one at a time on one core. Serval is built for sequential or batched emission; its opt-in `FountainRandomRepairIndex` (5×–47× faster cold at `K = 4,096..65,536`) and parallel/`const` calls narrow the gap significantly, but Wirehair's O(1) sparse XOR combiner remains much faster (0.085–0.153 µs vs. 16.3–386 µs canonical at `K = 1,024..16,384`; `Fast`-indexed 35.7–112 µs at `K = 4,096..16,384` and 222–260 µs vs. 11.1–12.2 ms canonical at `K = 65,536`);
+  - you face extreme scattered loss (around 99%) on a single core with MTU-size packets at medium-to-large blocks. At `K = 1,024` with 1,408-byte packets, Wirehair V1 encodes 3.5× faster and Wirehair V2 decodes 1.6× faster (at `K = 64`, Serval's decoder still leads Wirehair V1/V2, 2.48 vs. 1.67 / 2.03 GB/s). With 64 KiB packets, Serval's decoder is faster at `K = 1,024..4,096` (1.54 / 1.05 vs. 1.13 / 1.01 GB/s for Wirehair V1 and 1.08 / 1.03 GB/s for V2). If you can give one block 8 threads, Serval's decoder (3.84 GB/s one-shot or 4.59 GB/s with `FountainDecodePlan` at `K = 1,024`) overtakes Wirehair's single-threaded decoders;
+  - you need maximum 64-stream small-block (`K = 1,024`) fountain encode throughput (Wirehair V1 reaches 132.2 GB/s and V2 88.3 GB/s vs. Serval AVX-512+GFNI 80.3 GB/s, while Serval AVX2+GFNI reaches 90.2 GB/s and Serval decodes 2.5×–2.7× faster) or a smaller memory footprint. With the default `Full` cache policy, a power-of-two `K = 1,024..65,536` and packets of 1,408 bytes or 64 KiB, Serval's encoder holds about 3× the block. That drops to about 2× with `NoDfs` and about 1.0–1.1× with `Minimal` (above `K = 65,536`, the epoch cache caps at 65,536 rows, so larger blocks take smaller multiples: at 64 KiB, 1.505× `Full` / 1.254× `NoDfs` at `K = 262,144` and 1.129× `Full` at `K = 1,048,576`; at 1,408 bytes, 1.592× `Full` / 1.342× `NoDfs` at `K = 262,144` and 1.217× `Full` at `K = 1,048,576`, while tiny `K = 16` takes 2.13×). Other shapes need more, because the encoder rounds `K` up to a power of two and pads each row to a 64-byte boundary. At `K = 1,025` with 1,408-byte packets, the three policies need about 6.2×, 4.2× and 2.2×; with 64-byte packets at `K = 1,024`, about 8×, 6× and 4×. Its stateful decoder workspace (`FountainDecoder::reset`) is about 6× the block on representative power-of-two blocks with 1,408-byte packets (8.8 MiB at `K = 1,024`, reaching 9.57× / 420.99 MiB on measured shortened `K = 32,769`, `BENCHMARKS.md §7.4`) and about 1.1× with 64 KiB packets;
   - you need exact, unpadded repair sizes for packet lengths that are not a multiple of 4.
-- **[`catid/siamese`](https://github.com/catid/siamese) and [`catid/CauchyCaterpillar`](https://github.com/catid/CauchyCaterpillar) (sliding-window alternatives).** On AVX-512+GFNI with 1,408-byte packets, Serval leads Siamese on single-core encode, decode and 99th-percentile repair time at the shared tested windows `W = 1,024` and `W = 4,096`, and on encode, stream decode and median burst recovery for `E = 32` bursts (Siamese retains a slight emit `p99` edge at `W = 128, E = 32`: 1.042 vs. 1.202 µs). Still consider Siamese (bursts `E <= 255`) or CauchyCaterpillar (windows `W <= 192`, 64-row cap) if:
-  - you want faster uniform-loss decode at small windows (`W = 128` at 10% repair / 5% loss: Siamese 9.67 GB/s and CauchyCaterpillar 9.07 GB/s vs. Serval 8.31 GB/s; at 25% repair / 15% loss Serval 4.16 GB/s beats CauchyCaterpillar 3.64 GB/s while Siamese reaches 6.05 GB/s), at `64 KiB` with `W = 1,024` (Siamese 3.21 vs. 2.67 GB/s decode and 309 vs. 601 µs emit `p99` at 10% repair), or on non-GFNI AVX2 CPUs at `W = 1,024` (Siamese 4.13 / 5.69 vs. Serval AVX2 2.63 / 3.01 GB/s);
-  - you need maximum 64-stream compact decode throughput at `W = 1,024` (Siamese 134.1 vs. Serval 82.3 GB/s, 1.63× — though Serval leads 64-stream encode 154.1 vs. 124.7 GB/s and 8-core CCD-spread on both encode and decode, 45.9 / 44.0 vs. 30.4 / 41.2 GB/s);
-  - you need a smaller Mode 2 decoder footprint. With 1,200-byte packets, Serval's decoder needs 1.7 MiB at `W = 128`, 11.6 MiB at `W = 1,024` and 29.0 MiB at `W = 4,096`.
+- **[`catid/siamese`](https://github.com/catid/siamese) and [`catid/CauchyCaterpillar`](https://github.com/catid/CauchyCaterpillar) (sliding-window alternatives).** On AVX-512+GFNI with 1,408-byte packets, Serval leads Siamese on single-core encode, decode and 99th-percentile repair time at the shared tested windows `W = 1,024` and `W = 4,096`, and on encode, stream decode and median burst recovery for `E = 32` bursts (Siamese retains an emit `p99` edge at `W = 128, E = 32`: 1.032 vs. 1.272 µs [1.23×] at 25% repair and 1.280 vs. 4.274 µs [3.34×] at 10% repair, plus 1.13 vs. 1.15 µs at `W = 128` 25% uniform). Still consider Siamese (bursts `E <= 255`) or CauchyCaterpillar (windows `W <= 192`, 64-row cap) if:
+  - you want faster uniform-loss decode at small windows (`W = 128` at 10% repair / 5% loss: Siamese 9.57 GB/s and CauchyCaterpillar 9.09 GB/s vs. Serval 7.98 GB/s; at 25% repair / 15% loss Serval 3.98 GB/s beats CauchyCaterpillar 3.64 GB/s while Siamese reaches 6.04 GB/s), at `64 KiB` with `W = 1,024` (Siamese 3.21 vs. 2.62 GB/s decode and 328 vs. 596 µs emit `p99` at 10% repair), or on non-GFNI AVX2 CPUs at `W = 1,024` (Siamese 4.10 / 5.70 vs. Serval AVX2 2.43 / 2.83 GB/s);
+  - you need maximum 64-stream compact decode throughput at `W = 1,024` (Siamese 132.9 vs. Serval 86.1 GB/s, 1.54× in the canonical sweep, or 235.9 vs. 176.5 GB/s in the dedicated paired Next-Wave sweep — though Serval leads 64-stream encode 162.9 vs. 127.8 GB/s canonical / 221.0 vs. 135.1 GB/s paired, 8-core CCD-spread on both encode and decode 44.8 / 45.5 vs. 30.1 / 41.0 GB/s, and 64-stream `W = 4,096` by 3.7×–5.0× encode and 2.1×–3.4× decode);
+  - you need a smaller Mode 2 decoder virtual reservation. With 1,200-byte packets (`GF16`), Serval reserves 1.7 MiB at `W = 128`, 11.65 MiB at `W = 1,024` and 29.05 MiB at `W = 4,096` for worst-case full-window blackouts — though Next-Wave `NW-1` hot/cold demand paging keeps steady-state resident RSS to just **2.79 MiB** (`4.17×` virtual-to-resident ratio) at `W = 1,024` and **10.63 MiB** (`2.73×` ratio) at `W = 4,096`.
 
 > [!IMPORTANT]
 > **Generate repair packets in order (`0, 1, 2, ...`). Both `emit_repair_batch` and sequential `emit_repair` calls are fast. Isolated random repair IDs, requested one at a time, are slow unless indexed.**
 >
 > - **Neighbouring repairs share almost all their math.** The encoder computes up to 256 neighbouring repairs together and keeps them in a cache.
-> - **Single calls work too.** If you call `emit_repair(0)`, `emit_repair(1)`, ... one packet at a time, the encoder notices the sequence and fills the next block automatically. With the default settings, sustained sequential single calls match `emit_repair_batch` across every Tier 2 and Tier 3 block size and horizon (including 64 KiB at `K = 16,384` and ID 1 billion: 10.60 GB/s single vs. 10.18 GB/s batch). One call fills each block of up to 256 repairs (256, or `K` rounded up to a power of two if that is smaller), and the rest of the block is read from cache.
+> - **Single calls work too.** If you call `emit_repair(0)`, `emit_repair(1)`, ... one packet at a time, the encoder notices the sequence and fills the next block automatically. With the default settings, sustained sequential single calls match `emit_repair_batch` across every Tier 2 and Tier 3 block size and horizon (including 64 KiB at `K = 16,384` and ID 1 billion: 7.78 GB/s single vs. 7.83 GB/s batch; Tier 2: 9.09 vs. 8.77 GB/s). One call fills each block of up to 256 repairs (256, or `K` rounded up to a power of two if that is smaller), and the rest of the block is read from cache.
 >   - For `K` above 128, this holds from the start.
 >   - For `K` from 17 to 128, it holds after the first 256 − P repairs, where P is `K` rounded up to a power of two.
 > - **When to prefer `emit_repair_batch`:**
 >   - You want several threads to share the work.
 >   - You want to avoid per-call overhead.
 >   - The block is small:
->     - For `K` from 17 to 128, those first 256 − P repairs are faster in a batch (about 1.9× in our `K = 64` measurement: 25.5 vs. 13.1 GB/s).
+>     - For `K` from 17 to 128, those first 256 − P repairs are faster in a batch (about 1.9× in our `K = 64` measurement: 25.4 vs. 13.1 GB/s).
 >     - For `K` from 2 to 16, single calls never use the 256-repair block cache. They can still reuse a separate cache for repair IDs above about 2.1 million.
 >     - For `K = 1`, every repair is a direct copy of the one source packet.
 > - **A lone random ID gets no reuse,** and its cost grows with the block size `K`.
@@ -60,14 +60,14 @@ Serval adds redundancy so a receiver can rebuild lost packets without asking for
 >
 > | Block size | `emit_repair_batch` (256 per call) | Sequential `emit_repair` (1 per call) | Random `emit_repair` (1 per call) |
 > |---|---:|---:|---:|
-> | `K = 1,024` | 0.096 µs per packet (14.7 GB/s) | 0.098 µs per packet (14.3 GB/s) | 16.3 µs per packet (0.09 GB/s) |
-> | `K = 16,384` | 0.127 µs per packet (11.1 GB/s) | 0.118 µs per packet (12.0 GB/s) | 368 µs per packet (0.004 GB/s) |
+> | `K = 1,024` | 0.102 µs per packet (13.8 GB/s) | 0.105 µs per packet (13.5 GB/s) | 17.5 µs per packet (0.08 GB/s) |
+> | `K = 16,384` | 0.125 µs per packet (11.3 GB/s) | 0.119 µs per packet (11.8 GB/s) | 386 µs per packet (0.004 GB/s) |
 >
 > - **If you must serve isolated random IDs,** three opt-in paths help:
 >   - **`FountainRandomRepairIndex`** (`Balanced`, `Fast` or `Compact` mode) precomputes an immutable index over a finalized encoder and cuts single-core isolated random-ID latency by **5.2×–46.8× cold** (**4.4×–49.8× warm**) across `K = 4,096..65,536` (`Fast` mode, 1,408 B: 49.0 / 112.2 / 259.5 µs cold and 35.7 / 80.2 / 222.2 µs warm, breaking even after 8–31 whole queries on 1 core or 4–15 whole queries on 8-core init).
 >   - A `const` `emit_repair` overload that any number of threads can call concurrently on one finalized encoder with caller-owned scratch (`required_const_emit_scratch_bytes`), plus `ParallelForFn` overloads that split a single repair across threads.
 > - If you must resend a specific list of packets (for example, after a NACK), pass the whole list to `emit_repair_set`. It groups the work for you.
-> - **Decoding does not have this problem.** Decode speed is set mainly by how many packets were lost and how scattered they are. Large packet IDs cost little: at `K = 1,024` and 50% loss, decoding runs at 5.5 GB/s with IDs near 2,000 and 5.0 GB/s with IDs near 4 billion.
+> - **Decoding does not have this problem.** Decode speed is set mainly by how many packets were lost and how scattered they are. Large packet IDs cost little: on the dense horizon sweep at `K = 1,024` and 50% loss, decoding runs at 5.2 GB/s with IDs near 2,000 and 4.7 GB/s with IDs near 4 billion.
 
 All numbers below come from one AMD Ryzen Threadripper 9980X (64 Zen 5 cores), built with GCC 13.3 (and `rustc 1.93` for RaptorQ) in Release mode. Every decoding benchmark checked the recovered data byte for byte.
 
@@ -90,12 +90,12 @@ Split a file into `K` packets and send them, followed by as many repair packets 
 
 | Packet loss | **Serval** (AVX-512+GFNI) | Wirehair V1 | Wirehair V2 | RaptorQ | Fecal |
 |---|---:|---:|---:|---:|---:|
-| 5% | **15.31 / 11.38** | 4.35 / 1.71 | 2.64 / 2.37 | 4.34 / 1.32 | 10.12 / 5.63 |
-| 50% | **9.89 / 5.54** | 3.69 / 1.62 | 2.38 / 2.28 | 3.29 / 1.23 | 1.57 / 0.17 |
-| 99% (scattered) | 0.99 / 1.38 | **3.20** / 1.56 | 2.10 / **2.18** | 2.44 / 1.19 | 0.80 / 0.05 |
-| 50%, 64 cores (64 independent streams) | 69.45 / **80.94** | **130.29** / 28.91 | 89.02 / 26.92 | 55.97 / 14.82 | 50.18 / 6.74 |
+| 5% | **15.13 / 10.85** | 4.35 / 1.71 | 2.66 / 2.42 | 4.29 / 1.33 | 10.12 / 5.69 |
+| 50% | **9.35 / 5.25** | 3.72 / 1.62 | 2.37 / 2.27 | 3.22 / 1.24 | 1.56 / 0.17 |
+| 99% (scattered) | 0.94 / 1.39 | **3.27** / 1.56 | 2.10 / **2.20** | 2.43 / 1.19 | 0.80 / 0.05 |
+| 50%, 64 cores (64 independent streams) | 80.34 / **72.15** | **132.18** / 28.87 | 88.30 / 27.18 | 56.14 / 14.89 | 53.57 / 7.10 |
 
-At 99% loss, one block can also use several threads (`BENCHMARKS.md §7.4`). With 1,408-byte packets, going from 1 to 8 threads raises Serval's decode speed from 1.36 to 3.53 GB/s at `K = 1,024`, from 0.92 to 2.85 GB/s at `K = 4,096`, and from 0.42 to 0.99 GB/s at non-power-of-two `K = 50,000`.
+At 99% loss, one block can also use several threads ([BENCHMARKS.md §7.5](BENCHMARKS.md#75-next-wave-v1-feature-benchmarks-nw-1--nw-4)). With 1,408-byte packets and Next-Wave `NW-4` on-grid squared-adjoint weights, going from 1 to 8 threads raises Serval's one-shot 99% decode speed from 1.41 to 3.84 GB/s (4.59 GB/s with `FountainDecodePlan`) at `K = 1,024`, from 0.96 to 2.88 GB/s at `K = 4,096`, and from 0.46 to 1.13 GB/s at non-power-of-two `K = 50,000`. When erasures arrive in aligned `V_j`-coset bursts (`b = 4..256`), Next-Wave `NW-4` Subspace-Fiber Quotient decoding accelerates `K = 4,096, b = 256` to **3.75 / 16.48 GB/s** (1 / 8 cores) at 100% loss and **5.48 / 20.88 GB/s** at 50% loss.
 
 **How often do you need more than `K` packets?** (10,000 trials per library at each `K`, 50% loss)
 
@@ -109,15 +109,15 @@ At 99% loss, one block can also use several threads (`BENCHMARKS.md §7.4`). Wit
 **Advantages:**
 
 - **Exact recovery** from any `K` packets. This matters most for small blocks and hard deadlines, where one extra round trip costs more than the data itself.
-- **Big blocks.** Wirehair stops at 64,000 packets per block and RaptorQ at 56,403. Serval handles up to 16,777,215. On one core, a 16 GiB block (`K = 262,144` packets of 64 KiB) encodes at 2.14 GB/s and decodes at 1.01 GB/s.
+- **Big blocks.** Wirehair stops at 64,000 packets per block and RaptorQ at 56,403. Serval handles up to 16,777,215. On one core, a 16 GiB block (`K = 262,144` packets of 64 KiB) encodes at 2.09 GB/s and decodes at 1.00 GB/s.
 - **Fast at everyday loss (1%–50%).**
-- **The first repair is ready sooner.** The encoder can do most of its work while the file is still being read in (`add_source_packet`). With 1,408-byte packets, this gets the first repair out 2.2–6.8× sooner after the last packet is read in (`K` from 256 to 16,384).
+- **The first repair is ready sooner.** The encoder can do most of its work while the file is still being read in (`add_source_packet`). With 1,408-byte packets, this gets the first repair out 2.2–6.4× sooner after the last packet is read in (`K` from 256 to 16,384).
 - **Optional corruption check and shared multi-stripe plans.** `FountainDecoder::verify_extra_packet` checks a `(K + 1)`-th packet against the decoded block in 5.5–132 µs (`K = 64..4,096`, rejecting 100% of single-bit flips). `FountainDecodePlan` shares scalar loss geometry across identical-loss stripes, cutting per-stripe scratch 4.1×–5.8× while allowing lock-free concurrent stripe decoding.
 
 **Limitations:**
 
-- **Very heavy scattered loss (around 99%) with MTU-size packets is slower than Wirehair on one core at medium-to-large blocks.** At `K = 64`, Serval's decoder still beats Wirehair V1/V2 (2.57 vs. 1.66 / 2.06 GB/s), and with 64 KiB packets Serval decodes faster at `K = 1,024..4,096`. If most of your traffic sees 99% scattered loss on MTU packets at `K >= 1,024`, you run single-threaded, and the occasional extra packet is acceptable, use [`catid/wirehair`](https://github.com/catid/wirehair).
-- **Wirehair encodes faster across 64 parallel streams** at this block size (Wirehair V1 130.3 GB/s and V2 89.0 GB/s vs. Serval 69.5 GB/s), though Serval decodes 2.8×–3.0× faster (80.9 vs. 28.9 / 26.9 GB/s).
+- **Very heavy scattered loss (around 99%) with MTU-size packets is slower than Wirehair on one core at medium-to-large blocks.** At `K = 64`, Serval's decoder still beats Wirehair V1/V2 (2.48 vs. 1.67 / 2.03 GB/s), and with 64 KiB packets Serval decodes faster at `K = 1,024..4,096`. If most of your traffic sees 99% scattered loss on MTU packets at `1,024 <= K <= 64,000`, you run single-threaded, and the occasional extra packet is acceptable, use [`catid/wirehair`](https://github.com/catid/wirehair).
+- **Wirehair V1 encodes faster across 64 parallel streams** at this block size (Wirehair V1 132.2 GB/s and V2 88.3 GB/s vs. Serval AVX-512+GFNI 80.3 GB/s, while Serval AVX2+GFNI reaches 90.2 GB/s — beating Wirehair V2 — and Serval decodes 2.5×–2.7× faster: 72.2 vs. 28.9 / 27.2 GB/s).
 - **Repairs can be up to 3 bytes larger than `S`.** If `S` is not a multiple of 4, repairs are rounded up to the next multiple of 4 bytes. This applies to every repair once `K > 128`. Originals are never padded. Choose `S` as a multiple of 4 to avoid it.
 - **Standards compliance.** If you need the IETF RFC 6330 wire format, use [`cberner/raptorq`](https://github.com/cberner/raptorq).
 
@@ -133,7 +133,7 @@ Satellite carousels, broadcast and one-way security links (data diodes) share a 
 
 | Starting packet ID | 1,024 | 1,000,000 | 4,000,000,333 |
 |---|---:|---:|---:|
-| Sustained sender speed (GB/s) | 14.83 | 17.76 | 17.75 |
+| Sustained sender speed (GB/s) | 14.06 | 16.69 | 16.68 |
 
 Each run sends 256 batches of 256 repairs (252 batches from ID 1,024). The runs from 1,000,000 and 4,000,000,333 each cross one of the cache refreshes that happen every 65,536 repairs, and the time for that refresh is included.
 
@@ -141,24 +141,24 @@ Each run sends 256 batches of 256 repairs (252 batches from ID 1,024). The runs 
 
 | CPU backend | Sender at ID ≈ 4 billion | Receiver: joined late, 50% loss | Receiver: packets span two cache epochs | 64 cores: sender / late-join receiver |
 |---|---:|---:|---:|---:|
-| AVX-512 + GFNI | **17.75** | **4.53** | **3.35** | **405.68 / 62.85** |
-| AVX-512 | 13.52 | 3.06 | 2.41 | 381.42 / 60.12 |
-| AVX2 + GFNI | 12.58 | 3.10 | 2.45 | 362.12 / 55.63 |
-| AVX2 | 8.09 | 1.91 | 1.62 | 282.10 / 47.57 |
-| AVX-128 | 4.27 | 1.12 | 0.98 | 192.81 / 35.85 |
-| SSSE3 | 3.82 | 0.99 | 0.86 | 173.87 / 34.82 |
+| AVX-512 + GFNI | **16.68** | **4.32** | **3.19** | 446.61 / **60.11** |
+| AVX-512 | 12.80 | 2.87 | 2.26 | **456.28** / 54.78 |
+| AVX2 + GFNI | 11.90 | 2.97 | 2.35 | 397.56 / 55.29 |
+| AVX2 | 7.64 | 1.79 | 1.51 | 304.18 / 38.40 |
+| AVX-128 | 3.97 | 1.04 | 0.91 | 192.98 / 36.23 |
+| SSSE3 | 3.56 | 0.92 | 0.80 | 164.35 / 34.55 |
 
-Smaller blocks run faster. At `K = 128`, one core sends at 22.66 GB/s and 64 cores at 815.32 GB/s (`K = 256`: 768.48 GB/s on 64 cores). [BENCHMARKS.md §2](BENCHMARKS.md#2-headline-optical-diode-steady-state-symbol_id--216--4b) covers 13 receiver scenarios: late joins, tier boundaries, epoch boundaries, and a non-power-of-two `K = 1,000`.
+Smaller blocks run faster. At `K = 128`, one core sends at 22.85 GB/s and 64 cores at 756.61 GB/s (`K = 256`: 680.14 GB/s on AVX-512+GFNI and 702.24 GB/s on AVX-512). [BENCHMARKS.md §2](BENCHMARKS.md#2-headline-optical-diode-steady-state-symbol_id--216--4b) covers 13 receiver scenarios: late joins, tier boundaries, epoch boundaries, and a non-power-of-two `K = 1,000`.
 
 **Advantages:**
 
 - **No repeated packet IDs** until a block's roughly 4.29 billion repairs are used up. The exact limit is `FountainEncoder::max_repair_count(K)`, which equals `2^32` minus `K` rounded up to a power of two.
 - **Late joiners are fine.** A receiver that tunes in mid-stream decodes from any `K` packets, with no extra overhead.
-- **Smooth pacing across epoch boundaries.** Setting `FountainConfig::incremental_epoch_rebase = true` spreads each 65,536-repair cache refresh across batches, cutting worst-batch epoch spikes by 33×–166× (`K = 16,384`, 1,408 B: 5.54 ms → 167 µs at a −27.2% sustained throughput tradeoff, 6.16 → 4.49 GB/s; `K = 262,144`, 64 KiB: 4.72 s → 28.5 ms while raising sustained throughput from 0.80 to 0.88 GB/s).
+- **Smooth pacing across epoch boundaries.** Setting `FountainConfig::incremental_epoch_rebase = true` spreads each 65,536-repair cache refresh across batches, cutting worst-batch epoch spikes by 33×–166× (`K = 16,384`, 1,408 B: 5.54 ms → 167 µs at a −27.1% sustained throughput tradeoff, 6.16 → 4.49 GB/s; `K = 262,144`, 64 KiB: 4.72 s → 28.5 ms while raising sustained throughput from 0.80 to 0.88 GB/s).
 
 **Limitations:**
 
-- **Default epoch refreshes spike latency on large blocks.** With the default single-shot refresh, a 65,536-repair epoch at `K = 16,384` (1,408 B) averages 5.91 GB/s overall, with a 4.7 µs median batch and a 5.24 ms spike on the refresh batch. Enable `incremental_epoch_rebase = true` when steady packet pacing matters.
+- **Default epoch refreshes spike latency on large blocks.** With the default single-shot refresh, a 65,536-repair epoch at `K = 16,384` (1,408 B) averages 5.86 GB/s overall, with a 5.0 µs median batch and a 5.29 ms spike on the refresh batch. Enable `incremental_epoch_rebase = true` when steady packet pacing matters.
 - **Send repairs in order.** See the performance note at the top.
 
 ---
@@ -177,10 +177,10 @@ For live media and real-time datagrams, waiting to fill a block adds delay you c
 
 | Window `W` | **Serval** (AVX-512+GFNI) | Siamese | CauchyCaterpillar | SWiF-Codec (RFC 8681) |
 |---:|---:|---:|---:|---:|
-| 128 | **8.39** / 8.31 (**1.56 µs**) | 6.68 / **9.67** (1.63 µs) | 5.36 / 9.07 (2.39 µs) | 0.42 / 0.036 (38.4 µs) |
-| 1,024 | **6.11 / 6.17** (**3.55 µs**) | 4.13 / 5.69 (3.86 µs) | max window 192 | 0.074 / 0.009 (288 µs) |
-| 4,096 | **3.82 / 4.95** (**10.88 µs**) | 1.41 / 2.39 (13.69 µs) | max window 192 | 0.022 / 0.002 (1,317 µs) |
-| 16,384 | **1.77 / 1.74** (**18.61 µs**) | max window 16,000 | max window 192 | 0.0031 / decode skipped (4,576 µs) |
+| 128 | **8.12** / 7.98 (**1.60 µs**) | 6.64 / **9.57** (1.86 µs) | 5.29 / 9.09 (2.38 µs) | 0.43 / 0.036 (37.3 µs) |
+| 1,024 | **5.65 / 6.14** (**3.83 µs**) | 4.10 / 5.70 (3.94 µs) | max window 192 | 0.074 / 0.009 (287 µs) |
+| 4,096 | **3.88 / 4.71** (**10.10 µs**) | 1.44 / 2.44 (13.66 µs) | max window 192 | 0.022 / 0.002 (1,144 µs) |
+| 16,384 | **1.72 / 1.65** (**19.33 µs**) | max window 16,000 | max window 192 | 0.0030 / decode skipped (5,283 µs) |
 
 SWiF-Codec is a portable reference implementation without SIMD, and its run time was kept bounded:
 
@@ -193,27 +193,27 @@ Repairs go out at a 25% rate. After the burst, the sender stops sending new pack
 
 | Burst | **Serval** | Siamese | CauchyCaterpillar | SWiF-Codec |
 |---|---:|---:|---:|---:|
-| `E = 32`, `W = 128` | **29 µs** | 55 µs | 81 µs | 2,690 µs |
-| `E = 256`, `W = 1,024` | **303 µs** | max burst 255 | max window 192 | 291,966 µs |
-| `E = 1,024`, `W = 4,096` | **2.60 ms** | max burst 255 | max window 192 | skipped (too slow) |
+| `E = 32`, `W = 128` | **31 µs** | 55 µs | 81 µs | 2,710 µs |
+| `E = 256`, `W = 1,024` | **331 µs** | max burst 255 | max window 192 | 294,814 µs |
+| `E = 1,024`, `W = 4,096` | **2.81 ms** | max burst 255 | max window 192 | skipped (too slow) |
 
 On full-window blackouts (`BENCHMARKS.md §7.4`), Serval also recovers `W = 16,384, E = 16,384` (23.1 MB lost consecutively) bit-exact in 89.6 ms.
 
-Across 64 cores (64 independent streams, `W = 1,024`, `compact`), Serval encodes at **154.14 GB/s** and decodes at 82.34 GB/s (85.93 GB/s zero-copy `ptr_only`), against Siamese's 124.65 GB/s encode and **134.10 GB/s** decode. Spread across all 8 CCDs (`8` cores, `ccd_spread`), Serval reaches **45.94 / 43.96 GB/s**, beating Siamese (30.38 / 41.21 GB/s) on both encode and decode.
+Across 64 cores (64 independent streams, `W = 1,024`, `compact`), Serval encodes at **162.93 GB/s** and decodes at 86.11 GB/s (85.77 GB/s zero-copy `ptr_only`), against Siamese's 127.83 GB/s encode and **132.87 GB/s** decode. Spread across all 8 CCDs (`8` cores, `ccd_spread`), Serval reaches **44.84 / 45.53 GB/s**, beating Siamese (30.14 / 40.98 GB/s) on both encode and decode. In the dedicated Next-Wave `NW-1` paired multi-core sweep ([BENCHMARKS.md §7.5](BENCHMARKS.md#75-next-wave-v1-feature-benchmarks-nw-1--nw-4)), Serval scales to **220.98 / 176.52 GB/s** (`ptr_only`: **246.52 / 206.41 GB/s**) at `W = 1,024` and sweeps Siamese across every thread count at `W = 4,096` (64 cores: **45.32 / 40.25** vs. 12.11 / 19.40 GB/s at 10% repair, and **28.74 / 27.30** vs. 5.79 / 8.14 GB/s — **4.97× / 3.35×** — at 25% repair).
 
 **Small packets.** With 64-byte packets and `W = 64` (10% or 25% repairs), one core emits a repair in 0.10 µs at the median and 0.11 µs at the 99th percentile (0.88–1.15 GB/s encode). For packets this small, the header matters as much as the codec. The optional `StreamShortFrame` tags (see [Packet headers](#packet-headers)) took 2.74–2.87 bytes per source packet and 6.0 bytes per repair in our VoIP and game simulations.
 
 **Advantages:**
 
 - **Wide windows and long bursts.** Up to 16,384 packets of window, and bursts well beyond Siamese's 255-packet limit. CauchyCaterpillar stops at a 192-packet window.
-- **Fast on both encode and decode at medium-to-wide windows.** On AVX-512+GFNI with 1,408-byte packets, Serval beats Siamese on encode, decode and 99th-percentile repair time at the shared tested windows `W = 1,024` and `W = 4,096`, and on encode, stream decode and median burst recovery for `E = 32` bursts (Siamese keeps emit `p99` at `W = 128, E = 32`: 1.042 vs. 1.202 µs).
+- **Fast on both encode and decode at medium-to-wide windows, with low hot resident RSS.** On AVX-512+GFNI with 1,408-byte packets, Serval beats Siamese on encode, decode and 99th-percentile repair time at the shared tested windows `W = 1,024` and `W = 4,096`, and on encode, stream decode and median burst recovery for `E = 32` bursts (Siamese keeps emit `p99` at `W = 128, E = 32`: 1.032 vs. 1.272 µs [1.23×] at 25% repair and 1.280 vs. 4.274 µs [3.34×] at 10% repair, plus `W = 128` 25% uniform: 1.13 vs. 1.15 µs). Next-Wave `NW-1` hot/cold demand paging also achieves a **2.37×–6.07×** virtual-to-resident RSS ratio (2.79 MiB resident out of 11.65 MiB virtual at `W = 1,024, 1,200 B` `GF16`).
 - **Predictable cost.**
   - Adding a packet to the encoder takes about 0.03–0.04 µs at the median for windows up to 4,096.
-  - Repair time grows slowly with the window. The 99th percentile is 3.55 µs at `W = 1,024` and 18.61 µs at `W = 16,384`, a 16× larger window.
+  - Repair time grows slowly with the window. The 99th percentile is 3.83 µs at `W = 1,024` and 19.33 µs at `W = 16,384`, a 16× larger window.
 
 **Limitations:**
 
-- **Siamese and CauchyCaterpillar still lead uniform-loss decode at `W = 128` (10% repair / 5% loss) and on some `64 KiB`, non-GFNI, or 64-stream setups.** At `W = 128` (1,408 B, 10% repair / 5% loss), Siamese (9.67 GB/s) and CauchyCaterpillar (9.07 GB/s) decode faster than Serval (8.31 GB/s, 8.43 zero-copy); at 25% repair / 15% loss Serval (4.16 GB/s) beats CauchyCaterpillar (3.64 GB/s) while Siamese reaches 6.05 GB/s. Siamese also leads `64 KiB` uniform loss at `W = 1,024` on decode (3.21 vs. 2.67 GB/s at 10%, 1.76 vs. 1.60 GB/s at 25%) and emit `p99` (309 vs. 601 µs at 10%, 265 vs. 456 µs at 25%), non-GFNI AVX2 at `W = 1,024` (4.13 / 5.69 vs. 2.63 / 3.01 GB/s), and 64-stream compact decode at `W = 1,024` (134.1 vs. 82.3 GB/s, 1.63×). If your window stays small, bursts stay short and decode throughput matters most, consider [`catid/siamese`](https://github.com/catid/siamese) or [`catid/CauchyCaterpillar`](https://github.com/catid/CauchyCaterpillar).
+- **Siamese and CauchyCaterpillar still lead uniform-loss decode at `W = 128` (10% repair / 5% loss) and on some `64 KiB`, non-GFNI, or 64-stream setups.** At `W = 128` (1,408 B, 10% repair / 5% loss), Siamese (9.57 GB/s) and CauchyCaterpillar (9.09 GB/s) decode faster than Serval (7.98 GB/s, 8.05 zero-copy); at 25% repair / 15% loss Serval (3.98 GB/s) beats CauchyCaterpillar (3.64 GB/s) while Siamese reaches 6.04 GB/s. Siamese also leads `64 KiB` uniform loss at `W = 1,024` on decode (3.21 vs. 2.62 GB/s at 10%, 1.75 vs. 1.56 GB/s at 25%) and emit `p99` (328 vs. 596 µs at 10%, 298 vs. 487 µs at 25%), non-GFNI AVX2 at `W = 1,024` (4.10 / 5.70 vs. 2.43 / 2.83 GB/s), and 64-stream compact decode at `W = 1,024` (132.9 vs. 86.1 GB/s, 1.54× canonical; 235.9 vs. 176.5 GB/s paired). If your window stays small, bursts stay short and decode throughput matters most, consider [`catid/siamese`](https://github.com/catid/siamese) or [`catid/CauchyCaterpillar`](https://github.com/catid/CauchyCaterpillar).
 - **Occasionally one more repair is needed.** Recovery needs enough distinct repairs covering the lost packets. In a test with overlapping bursts, about 2 in 100,000 trials stalled until one more covering repair arrived (57 of 2,700,000). Details are in [bench/experiments/RESULTS.md](bench/experiments/RESULTS.md) (Exp 1).
 - **Repairs may be 1 byte larger.** With the default settings, a packet size `S` that is odd makes repair packets 1 byte longer than `S`. Choose an even `S` to avoid it.
 
@@ -225,10 +225,10 @@ If you know the redundancy up front ("always add `R` repair packets"), a fixed-r
 
 | Setup | **Serval** (rateless) | [Cheetah](https://github.com/catid/cheetah) (fixed rate) | [Leopard](https://github.com/catid/leopard) (fixed rate) |
 |---|---:|---:|---:|
-| `K = 1,024`, heavy loss, 1 core | 9.89 / 5.54 | **11.08 / 10.82** | 8.04 / 6.08 |
-| `K = 1,024`, light loss, 1 core | 15.31 / 11.38 | **28.00 / 14.74** | 18.12 / 7.23 |
-| `K = 1,024`, heavy loss, 64 independent streams | 69.45 / 80.94 | **374.09 / 302.86** | 303.33 / 92.41 |
-| `K = 262,144` × 64 KiB (16 GiB), heavy loss, 1 core | **2.14** / 1.01 | 1.86 / **1.83** | not supported (`K + R` up to 65,536) |
+| `K = 1,024`, heavy loss, 1 core | 9.35 / 5.25 | **11.08 / 10.82** | 8.04 / 6.08 |
+| `K = 1,024`, light loss, 1 core | 15.13 / 10.85 | **28.00 / 14.74** | 18.12 / 7.23 |
+| `K = 1,024`, heavy loss, 64 independent streams | 80.34 / 72.15 | **374.09 / 302.86** | 303.33 / 92.41 |
+| `K = 262,144` × 64 KiB (16 GiB), heavy loss, 1 core | **2.09** / 1.00 | 1.86 / **1.83** | not supported (`K + R` up to 65,536) |
 
 All rows use 1,408-byte packets except the last, which uses 64 KiB packets.
 
@@ -239,12 +239,25 @@ The workloads are similar but not identical:
 
 Read the ratios as throughput on these workloads, not as a pure cost of being rateless.
 
-**Verdict:** On one core under heavy loss (`K = 1,024`), Serval encodes at about 89% and decodes at about 51% of Cheetah's speed. Under light loss, Cheetah is 1.3–1.8× faster on one core. Across 64 streams, Cheetah is 3.7–5.4× faster. **If your redundancy is fixed and known ahead of time, use [`catid/cheetah`](https://github.com/catid/cheetah) or [`catid/leopard`](https://github.com/catid/leopard).** Choose Serval when you need:
+**Verdict:** On one core under heavy loss (`K = 1,024`), Serval encodes at about 84% and decodes at about 49% of Cheetah's speed. Under light loss, Cheetah is 1.4–1.9× faster on one core. Across 64 streams, Cheetah is 4.2–4.7× faster. **If your redundancy is fixed and known ahead of time, use [`catid/cheetah`](https://github.com/catid/cheetah) or [`catid/leopard`](https://github.com/catid/leopard).** Choose Serval when you need:
 
 - to decide the repair count as you go, up to `max_repair_count(K)` per block;
 - late joiners;
 - different redundancy for different receivers;
 - streaming.
+
+---
+
+## Next-Wave `v1` Highlights
+
+Two drop-in algorithmic tracks (`+0 B` Mode 1 persistent/scratch workspace, `+0 B` Mode 2 `required_scratch_bytes` HWM, `0` ABI or wire changes; `NW-1a` adds `~16–32 KiB` of `hot_prref` in Mode 2 `dec_ws` while cutting steady-state resident RSS `2.37×–6.07×`; full `244`-row archive — `212` verified Serval `AVX-512+GFNI` + `24` verified Siamese `AVX2` + `8` `unsupported_W` Siamese `AVX2` rows — in [BENCHMARKS.md §7.5](BENCHMARKS.md#75-next-wave-v1-feature-benchmarks-nw-1--nw-4) and `results/next_wave_highlights.{json,csv}` under [`results/`](results/)):
+
+| Track | Feature | Headline Measured Result (Serval AVX-512+GFNI vs. Siamese AVX2, 100% `memcmp`-verified) |
+|---|---|---|
+| **`NW-1`** | Mode 2 `StreamDecoder` hot/cold working-set & scratch compaction (`mmap` + `mincore()`) | **2.79 / 11.65 MiB** resident RSS vs. virtual reservation (**4.17×** ratio) at `W = 1,024, 1,200 B` `GF16`; **2.82 / 17.10 MiB** (**6.07×** ratio) `GF32`; **10.63 / 29.05 MiB** (**2.73×** ratio) at `W = 4,096` |
+| **`NW-1`** | Paired Mode 2 multi-core scaling (`1T / 8T / 64T` vs. Siamese) | **220.98 / 176.52 GB/s** (`ptr_only`: **246.52 / 206.41 GB/s**) at `W = 1,024, 10% repair, 64T`; **45.32 / 40.25 GB/s** (**3.74× / 2.07×** Siamese) at `W = 4,096, 10%` and **28.74 / 27.30 GB/s** (**4.97× / 3.35×**) at `25%`; **19.05 / 18.27 GB/s** (`8T spread`) & **10.95 / 29.82 GB/s** (`64T`) at `W = 16,384, 10% repair` |
+| **`NW-4`** | `EXP-7` blocked in-place Taylor / Lucas-Zeta basis (`c2m` / `m2c`) | Cuts element XORs **34.8%–50.8%** across measured `N = 256..65,536` (`36.8%` at `256`, `50.8%` at `65,536`), reaching **2,254 M elems/s** (`GF(2^8)`), **1,711 → 1,252 M elems/s** (`GF(2^16)`), and **1,432 → 962 M elems/s** (`GF(2^32)`) |
+| **`NW-4`** | `R2-1A` 2A on-grid squared-adjoint `99%` decode & 2B Subspace-Fiber Quotient aligned bursts | 8-core `99%` scattered decode hits **3.84 / 4.59 GB/s** (`oneshot` / `plan_stripe`, `K = 1,024`); aligned `V_j`-coset bursts (`K = 4,096, b = 256, 1,408 B`) reach **3.75 / 16.48 GB/s** (1T/8T, `100%` loss) and **5.48 / 20.88 GB/s** (`50%` loss), and **1.49 / 7.10 GB/s** at `K = 16,384, b = 256` (`100%` aligned loss) |
 
 ---
 
@@ -425,7 +438,8 @@ After a longer outage on an unauthenticated link, a relative header can silently
 
 ### Memory use
 
-- **Decoder.** Size stateful decoders with `FountainDecoder::required_workspace_bytes(K, S, cfg, threads)`. On one thread, a 1 GiB block (`K = 16,384` × 64 KiB) needs 1.11 GiB. With 1,408-byte packets, stateful `FountainDecoder::reset` needs about 6× the block — 8.8 MiB at `K = 1,024`, whereas one-shot `decode_block` / `decode_block_stateless` with disjoint scratch (`required_disjoint_decode_block_workspace_bytes`) needs 7.3 MiB. For striped blocks sharing one loss pattern, `FountainDecodePlan` cuts per-stripe scratch by 4.1×–5.8× (`K = 256..4,096`).
+- **Mode 2 decoder hot resident RSS.** Virtual workspaces (`StreamDecoder::required_workspace_bytes` + scratch) reserve worst-case blackout headroom (11.65 MiB at `W = 1,024` and 29.05 MiB at `W = 4,096` for 1,200-byte `GF16` packets), while `NW-1` hot/cold demand paging keeps steady-state resident RSS to **2.79 MiB** (`4.17×` virtual-to-resident ratio) and **10.63 MiB** (`2.73×` ratio).
+- **Mode 1 decoder.** Size stateful decoders with `FountainDecoder::required_workspace_bytes(K, S, cfg, threads)`. On one thread, a 1 GiB block (`K = 16,384` × 64 KiB) needs 1.11 GiB. With 1,408-byte packets, stateful `FountainDecoder::reset` needs about 6× the block on representative power-of-two blocks (8.8 MiB at `K = 1,024`; measured shortened blocks reach 9.57× / 420.99 MiB at `K = 32,769`, `BENCHMARKS.md §7.4`), whereas one-shot `decode_block` / `decode_block_stateless` with disjoint scratch (`required_disjoint_decode_block_workspace_bytes`) needs 7.3 MiB at `K = 1,024`. For striped blocks sharing one loss pattern, `FountainDecodePlan` cuts per-stripe scratch by 4.1×–5.8× (`K = 256..4,096`).
 - **Encoder (opt-in).** Pass a `FountainCachePolicy` to `required_workspace_bytes(K, S, policy)`, `reset(K, S, ws, policy)` and `required_emit_scratch_bytes(K, S, threads, policy)`:
 
 | Policy | Encoder workspace, 1 GiB block (`K = 16,384` × 64 KiB) | Emission scratch, 1 thread | What it drops |
@@ -472,6 +486,7 @@ Each folder's README explains how to build each binding and find the library.
 | [docs/ALGORITHMIC_OPTIMIZATIONS.md](docs/ALGORITHMIC_OPTIMIZATIONS.md) | Profiling notes and the optimization roadmap |
 | [bench/experiments/RESULTS.md](bench/experiments/RESULTS.md) | Experiments used to choose internal thresholds |
 | [fuzz/README.md](fuzz/README.md) | The `libFuzzer` targets and how to run them |
+| [CHANGELOG.md](CHANGELOG.md) | Release history, ABI changes and upgrade notes |
 
 ---
 

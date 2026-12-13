@@ -353,7 +353,7 @@ Because $`s'_j \equiv 1`$ at every stage, the product rule gives $`\bar{X}'_k = 
 
 **Lemma 3.1 (Ascending in-place correctness).** *Every source index $`i \mid 2^j = i + 2^j`$ exceeds $`i`$. Therefore overwriting $`f[i] \leftarrow (Df)[i]`$ in ascending order of $`i`$, or in ascending aligned blocks of $`B`$ rows, is alias-free in place and needs no auxiliary buffer.*
 
-**Blocked algorithm.** Split $`i = 16b + r`$. For each ascending block $`b`$: (i) form the low-bit sums $`\mathrm{acc}[r] = \bigoplus_{j < 4,\; r_j = 0,\; 16b + (r \mid 2^j) < \mathrm{len}} f[16b + (r \mid 2^j)]`$, which read only rows $`1, \dots, 15`$ of the block and give $`\mathrm{acc}[15] = 0`$ (rows at or beyond $`\mathrm{len}`$ are virtual zeros and are not loaded, here and below); (ii) for each high bit $`k \ge 4`$ with $`b_{k-4} = 0`$, XOR the rows of the partner block $`b \mid 2^{k-4}`$ that lie below $`\mathrm{len}`$ into the corresponding accumulators (rows at or beyond $`\mathrm{len}`$ count as zero); (iii) store the rows of the block that lie below $`\mathrm{len}`$, once. The algorithm uses only XORs and writes each output row once in one ascending output pass; an input row may contribute to several outputs.
+**Blocked algorithm.** Split $`i = 16b + r`$. For each ascending block $`b`$: (i) form the low-bit sums $`\mathrm{acc}[r] = \bigoplus_{j < 4,\; r_j = 0,\; 16b + (r \mid 2^j) < \mathrm{len}} f[16b + (r \mid 2^j)]`$, which read only rows $`1, \dots, 15`$ of the block and give $`\mathrm{acc}[15] = 0`$ (rows at or beyond $`\mathrm{len}`$ are virtual zeros and are not loaded, here and below); (ii) for each high bit $`k \ge 4`$ with $`b_{k-4} = 0`$, XOR the rows of the partner block $`b \mid 2^{k-4}`$ that lie below $`\mathrm{len}`$ into the corresponding accumulators (rows at or beyond $`\mathrm{len}`$ count as zero); (iii) store the rows of the block that lie below $`\mathrm{len}`$, once. The algorithm uses only XORs and writes each output row once in one ascending output pass; an input row may contribute to several outputs. For scalar coefficient arrays of arbitrary length $`\mathrm{len} \ge 1`$, the base case $`\mathrm{len} = 1`$ sets $`(Df)[0] = 0`$, and for $`\mathrm{len} \ge 2`$ letting $`H = 2^{\lceil \log_2 \mathrm{len} \rceil - 1}`$ be the largest power of two strictly below $`\mathrm{len}`$ and $`u := \mathrm{len} - H \le H`$, the identical operator splits recursively in place without auxiliary memory as $`(Df)[0..u - 1] = (D f_{\mathrm{lo}})[0..u - 1] \oplus f_{\mathrm{hi}}`$, $`(Df)[u..H - 1] = (D f_{\mathrm{lo}})[u..H - 1]`$, and $`(Df)[H..\mathrm{len} - 1] = D f_{\mathrm{hi}}`$, applying the contiguous length-$`u`$ cross-term XOR with the original $`f_{\mathrm{hi}}`$ before overwriting $`f_{\mathrm{hi}} \leftarrow D f_{\mathrm{hi}}`$ in place.
 
 > **Shortened-block invariant ($`K < T`$).** Never truncate the derivative at $`K`$. The slots $`[K, T)`$ are zero in the *evaluation* domain, not the coefficient domain: the inverse transform yields a polynomial of full degree up to $`T - 1`$, and output row $`i < K`$ reads partners $`i \mid 2^j \in [K, T)`$. Always differentiate over the full length $`T`$, or $`T + 1`$ when $`e_0 = T`$.
 
@@ -373,7 +373,29 @@ followed by one size-$`B`$ transform — $`O(T + B \log B)`$ instead of $`O(T \l
 
 ### 3.5 Pure-XOR Basis Conversion, Newton Reciprocal, and Multipoint Evaluation
 
-Writing $`P = P_0 \oplus s_{q-1} P_1`$ with $`\deg P_0, \deg P_1 < 2^{q-1}`$ and expanding $`s_{q-1}`$ by Theorem 2.1(1) converts between the novel basis and monomials with XORs only (bottom-up in one direction, the exact reverse loop in the other).
+By Theorem 2.1(1) and Lucas's theorem over $`\mathbb{F}_2`$, each subspace polynomial expands in monomials strictly over bitwise submasks of its index:
+
+```math
+s_j(x) = \bigoplus_{r \preceq j} x^{2^r} \qquad \big(r \preceq j \iff (r \,\&\, j) = r\big),
+```
+
+which has exactly $`2^{\mathrm{popcount}(j)}`$ nonzero terms. Converting a degree-$`< N = 2^m`$ polynomial between the novel basis $`\{\bar{X}_k\}`$ and the monomial basis $`\{x^k\}`$ by direct bottom-up stage expansion of $`P = P_0 \oplus s_j P_1`$ ($`j = 0, \dots, m - 1`$) uses zero field multiplications but performs $`X_{\mathrm{direct}}(2^m) = 2^{m - 1}\sum_{j = 0}^{m - 1}\big(2^{\mathrm{popcount}(j)} - 1\big)`$ element XORs; at $`m = 2^k`$, this equals $`\frac{N}{2}(3^k - 2^k) = \Theta\!\big(N (\log_2 N)^{\log_2 3}\big)`$ ($`2{,}432`$ XORs at $`N = 256`$, $`2{,}129{,}920`$ at $`N = 65{,}536`$).
+
+**Proposition 3.2 (Blocked In-Place Binomial-Shift Basis Conversion).** *For $`N = 2^m`$ ($`m \ge 3`$), let $`L = 2^{\lceil \log_2 m \rceil - 1}`$ be the largest power of two strictly below $`m`$, and set $`D := 2^L`$, $`M_{\mathrm{out}} := N / D = 2^{m - L}`$. Because $`L`$ is a power of two, $`s_L(x) = x^D \oplus x`$ is a binomial, and the composition rule $`\bar{X}_{q D + r}(x) = \bar{X}_r(x)\,\bar{X}_q(s_L(x))`$ factors novel-to-monomial conversion in place with zero auxiliary storage into three steps:*
+
+1. *Convert each of the $`M_{\mathrm{out}}`$ contiguous length-$`D`$ inner blocks from $`\{\bar{X}_r(x)\}_{r < D}`$ to $`\{x^r\}_{r < D}`$.*
+2. *Treating each $`D`$-element block as a single vector coefficient, convert the length-$`M_{\mathrm{out}}`$ outer polynomial from $`\{\bar{X}_q(y)\}_{q < M_{\mathrm{out}}}`$ to $`\{y^q\}_{q < M_{\mathrm{out}}}`$, where $`y := s_L(x) = x^D \oplus x`$.*
+3. *Unexpand $`y = x^D \oplus x \mapsto x^D`$ across the $`m - L`$ halving levels $`n \in \{2D, 4D, \dots, N\}`$ bottom-up: at size $`n = 2h`$ ($`h = q D`$, $`q = 2^s`$), Freshman's Dream gives $`y^q = x^h \oplus x^q`$, so writing $`P = P_{\mathrm{lo}} \oplus y^q P_{\mathrm{hi}}`$ requires XORing $`P_{\mathrm{hi}}[0..h - q - 1]`$ into $`P_{\mathrm{lo}}[q..h - 1]`$ followed by XORing $`P_{\mathrm{hi}}[h - q..h - 1]`$ into $`P_{\mathrm{hi}}[0..q - 1]`$. Because $`L \ge 1 \implies D \ge 2 \implies q = h/D \le h/2 \le h - q`$, each contiguous XOR individually has strictly disjoint source and destination spans, and running the first before the second avoids overwriting $`P_{\mathrm{hi}}[0..q - 1]`$ prior to its read.*
+
+*Monomial-to-novel conversion executes the exact inverse in reverse order (top-down Taylor expansion, outer conversion, inner conversions). The total element-XOR count satisfies*
+
+```math
+X_{\mathrm{blk}}(2^m) = 2^{m - L} X_{\mathrm{blk}}(2^L) + 2^L X_{\mathrm{blk}}(2^{m - L}) + (m - L)\,2^{m - 1}, \qquad X_{\mathrm{blk}}(2) = 0,\; X_{\mathrm{blk}}(4) = 2,
+```
+
+*which for every power-of-two exponent $`m = 2^k`$ ($`k \ge 1`$) solves exactly to $`X_{\mathrm{blk}}(2^{2^k}) = \frac{N}{4}(\log_2 N)\log_2(\log_2 N)`$ — reducing element XORs to $`1{,}536`$ at $`N = 256`$ ($`-36.84\%`$) and $`1{,}048{,}576`$ at $`N = 65{,}536`$ ($`-50.77\%`$) while operating entirely on contiguous disjoint spans with zero scratch.*
+
+*Proof.* Because $`L`$ has Hamming weight 1, its only bitwise submasks are $`0`$ and $`L`$, giving $`s_L(x) = x^{2^L} \oplus x = x^D \oplus x`$. After steps (1) and (2), the array holds $`\sum_{q = 0}^{M_{\mathrm{out}} - 1} B_q(x)\, y^q`$ with $`\deg B_q < D`$. Inducting on $`n = 2h > D`$, once both halves $`P_{\mathrm{lo}}`$ and $`P_{\mathrm{hi}}`$ are unexpanded in $`x`$ (degree $`< h`$), multiplying $`P_{\mathrm{hi}}`$ by $`y^q = (x^D \oplus x)^q = x^{qD} \oplus x^q = x^h \oplus x^q`$ adds $`x^q P_{\mathrm{hi}}(x)`$ to $`P_{\mathrm{lo}}(x) \oplus x^h P_{\mathrm{hi}}(x)`$: degrees $`[q, h)`$ add $`P_{\mathrm{hi}}[0..h - q - 1]`$ into $`P_{\mathrm{lo}}[q..h - 1]`$ and degrees $`[h, h + q)`$ add $`P_{\mathrm{hi}}[h - q..h - 1]`$ into $`P_{\mathrm{hi}}[0..q - 1]`$. Since $`q \le h - q`$, executing the first XOR before overwriting $`P_{\mathrm{hi}}[0..q - 1]`$ is exact and alias-free in place. Each of the $`m - L`$ levels performs $`(q + (h - q)) = h`$ XORs per subproblem, summing to $`(m - L)\,2^{m - 1}`$. At $`m = 2^k`$ ($`L = m - L = 2^{k - 1}`$), setting $`f(2^k) := X_{\mathrm{blk}}(2^{2^k}) / 2^{2^k}`$ yields $`f(2^k) = 2 f(2^{k - 1}) + 2^{k - 2}`$ with $`f(2) = \frac{1}{2}`$, whose unique solution is $`f(2^k) = k \cdot 2^{k - 2} = \frac{m}{4}\log_2 m`$. ■
 
 For division $`A \bmod M`$ with $`M`$ monic of degree $`d`$, invert the reversal $`M_{\mathrm{rev}}(x) = x^d M(1/x)`$, whose constant term is $`1`$ (also for $`M = x`$). If $`M_{\mathrm{rev}} G_k \equiv 1 \pmod{x^k}`$, squaring in characteristic 2 gives $`M_{\mathrm{rev}}^2 G_k^2 \equiv 1 \pmod{x^{2k}}`$, so
 
@@ -839,6 +861,85 @@ R_{\mathrm{log}}(i) = \big\{\, r = p_j \ge K \;:\; j \lt i \;\land\; c(r) \le M_
 
 Consequently, exact admission scanning, duplicate detection, and the final $`\le 32`$-step binary search for $`M_{\mathrm{phys}}`$ run in fixed $`O(1)`$ stack space with zero heap allocations across the entire $`K \le 2^{24} - 1`$ domain.
 
+#### 4.9.6 On-Grid Adjoint Interpolation Weights on the Natural Coset (Theorem 4.11)
+
+In the midpoint two-way and ragged dyadic Regime C decoders (§4.9.3), scalar setup must evaluate the full shortened-locator derivative $`H'(\omega_u) = D_G(\omega_u) A'(\omega_u)`$ at every received coordinate $`u \in U = S_0 \sqcup R`$, where $`A(X) = \prod_{i = 0}^{m - 1} A_i(X)`$ ($`m \in \{2, 3, 4\}`$) and $`H(X) := D_G(X) A(X)`$ is monic of degree $`T`$. Standard transposed multipoint evaluation searches for an auxiliary root-free coset $`\sigma \oplus V_t`$ ($`\sigma \neq 0`$), builds a shifted root spectrum on $`\sigma \oplus V_t`$, and runs a dual-channel adjoint descent. Over $`\mathbb{F}_{2^{32}}`$, the characteristic-2 Freshman's Dream eliminates both the coset search and the dual channel by working **directly on the natural grid $`V_t`$ ($`\sigma = 0`$)**, reusing the shift-$`0`$ locator spectra $`A_i|_{V_t}`$ already computed for output combination.
+
+**Theorem 4.11 (On-Grid Squared-Adjoint Interpolation Weights).** *Partition $`V_t = S_0 \sqcup L_0 \sqcup G`$ with $`\lvert S_0 \rvert + \lvert R \rvert = K \le T = 2^t`$, $`\lvert L_0 \rvert = \lvert R \rvert = e_0`$, $`R \subset [T, 2^{32})`$, $`\lvert G \rvert = T - K`$, and $`D_G(X) := \prod_{g \in G}(X \oplus \omega_g)`$ ($`G = [K, T)`$ on the unquotiented grid, or $`G = G_Y`$ in Theorem 4.12), and let $`A(X) = \prod_{i = 0}^{m - 1} A_i(X) = \prod_{u \in S_0 \sqcup R}(X \oplus \omega_u)`$ ($`m \in \{2, 3, 4\}`$), $`B_i(X) := \prod_{j \neq i} A_j(X)`$, and $`H(X) := D_G(X) A(X)`$. Then:*
+
+1. *(All-systematic boundary.) If $`e_0 = 0`$, then $`H(X) = s_t(X)`$ and $`H'(\omega_u) = 1`$ for every $`u \in S_0`$ (including shortened $`K < T`$).*
+2. *(Surviving systematic points, $`e_0 > 0`$.) Evaluating $`H|_{V_t}`$ yields $`H(\omega_z) = D_G(\omega_z) A(\omega_z) \neq 0`$ on $`z \in L_0`$ and $`0`$ on $`S_0 \sqcup G`$. For every surviving systematic index $`s \in S_0`$,*
+
+```math
+H'(\omega_s) = \mathrm{FFT}_{V_t,\, 0}\!\Big(\mathrm{D}_{\mathrm{nov}}\!\big(\mathrm{IFFT}_{V_t,\, 0}(H|_{V_t})\big) \oplus 1\Big)[s].
+```
+
+3. *(Repair points via single-channel squared adjoint, $`e_0 > 0`$.) Define $`\eta : V_t \to \mathbb{F}_{2^{32}}`$ by*
+
+```math
+\eta(z) := \begin{cases} \sqrt{D_G(\omega_z) / A(\omega_z)} & z \in L_0, \\ 0 & z \in S_0 \sqcup G, \end{cases}
+```
+
+   *where $`\sqrt{x} = x^{2^{31}}`$ is the $`\mathbb{F}_2`$-linear Frobenius inverse in $`\mathbb{F}_{2^{32}}`$. Let $`\mathcal{M}_i^\top`$ denote the adjoint of tree $`i`$'s partial-fraction evaluation map on $`V_t`$, mapping $`\eta`$ to $`(\mathcal{M}_i^\top \eta)_r := \bigoplus_{z \in V_t} \eta(z)\, B_i(\omega_z)\, A_i(\omega_z) / (\omega_z \oplus \omega_r)`$. Then for every repair root $`r \in R`$ belonging to tree $`i`$ ($`s_t(\omega_r) \neq 0`$):*
+
+```math
+H'(\omega_r) = s_t(\omega_r)\,\big[(\mathcal{M}_i^\top \eta)_r\big]^2 .
+```
+
+*Proof.* (1) When $`e_0 = 0`$, $`S_0 \sqcup G = V_t`$, so monic $`H`$ has root set $`V_t`$ and equals $`s_t(X)`$; Theorem 2.1(1) gives $`s'_t \equiv 1`$. (2) Because $`L_0`$ is disjoint from $`S_0 \sqcup G \sqcup R`$, both $`A(\omega_z)`$ and $`D_G(\omega_z)`$ are nonzero on $`L_0`$, while $`H`$ vanishes on $`S_0 \sqcup G`$. Because $`H`$ and $`s_t`$ are both monic of degree $`T`$, $`H(X) \oplus s_t(X)`$ has degree $`< T`$ and coincides with $`H`$ on $`V_t`$ (where $`s_t \equiv 0`$), so $`H(X) = s_t(X) \oplus \mathrm{IFFT}_{V_t, 0}(H|_{V_t})(X)`$. Differentiating with $`s'_t \equiv 1`$ gives $`H'(X) = 1 \oplus \mathrm{D}_{\mathrm{nov}}(\mathrm{IFFT}_{V_t, 0}(H|_{V_t}))(X)`$, and evaluating on $`V_t`$ gives the stated identity. (3) Because $`s'_t \equiv 1`$, Lagrange interpolation on $`V_t`$ writes $`H(X) \oplus s_t(X) = s_t(X) \bigoplus_{z \in L_0} H(\omega_z) / (X \oplus \omega_z)`$, hence
+
+```math
+H(X) = s_t(X)\left(1 \oplus \bigoplus_{z \in L_0} \frac{H(\omega_z)}{X \oplus \omega_z}\right).
+```
+
+Differentiating in characteristic 2 with $`s'_t \equiv 1`$ and $`\frac{d}{dX}(X \oplus \omega_z)^{-1} = (X \oplus \omega_z)^{-2}`$ produces
+
+```math
+H'(X) = \left(1 \oplus \bigoplus_{z \in L_0} \frac{H(\omega_z)}{X \oplus \omega_z}\right) \oplus s_t(X) \bigoplus_{z \in L_0} \frac{H(\omega_z)}{(X \oplus \omega_z)^2}.
+```
+
+At any repair root $`r \in R`$, $`H(\omega_r) = 0`$ and $`s_t(\omega_r) \neq 0`$, so the first parenthesized sum vanishes identically. Because $`\eta(z)^2 A(\omega_z)^2 = \big(D_G(\omega_z)/A(\omega_z)\big) A(\omega_z)^2 = D_G(\omega_z) A(\omega_z) = H(\omega_z)`$ on $`L_0`$ and $`0`$ outside $`L_0`$, Freshman's Dream moves the square inside the XOR sum:
+
+```math
+s_t(\omega_r)\,\big[(\mathcal{M}_i^\top \eta)_r\big]^2 = s_t(\omega_r)\left(\bigoplus_{z \in L_0} \frac{\eta(z)\, A(\omega_z)}{\omega_r \oplus \omega_z}\right)^{\!2} = s_t(\omega_r) \bigoplus_{z \in L_0} \frac{H(\omega_z)}{(\omega_r \oplus \omega_z)^2} = H'(\omega_r). \quad \blacksquare
+```
+
+- **Frequency-mode half-0 / quarter-0 transform elision.** At the top level of the adjoint descent into child tree $`i`$ (capacity $`C = T/2`$ for $`m = 2`$ or $`C = T/4`$ for $`m \in \{3, 4\}`$), folding the $`r = T / C \in \{2, 4\}`$ sub-cosets $`P_q := (\eta \odot B_i)|_{\omega_{q C} \oplus V_{\log_2 C}}`$ computes $`\bigoplus_{q = 0}^{r - 1} \mathrm{IFFT}_{C, \omega_{q C}}(P_q)`$. Whenever child $`i`$'s root is a radix-4 spectral supernode matching capacity $`C`$, its first step applies $`\mathrm{FFT}_{C, 0}`$; by linearity and $`\mathrm{FFT}_{C, 0} \circ \mathrm{IFFT}_{C, 0} = \mathrm{Id}`$,
+
+```math
+\mathrm{FFT}_{C, 0}\!\left(\bigoplus_{q = 0}^{r - 1} \mathrm{IFFT}_{C, \omega_{q C}}(P_q)\right) = P_0 \oplus \mathrm{FFT}_{C, 0}\!\left(\bigoplus_{q = 1}^{r - 1} \mathrm{IFFT}_{C, \omega_{q C}}(P_q)\right),
+```
+
+  eliminating the $`q = 0`$ inverse transform and entering the supernode directly in frequency mode. Furthermore, both $`\sqrt{x} = x^{2^{31}}`$ and $`x \mapsto s_t(x)`$ are $`\mathbb{F}_2`$-linear on $`\mathbb{F}_{2^{32}}`$, so each reduces to four 256-entry byte-table lookups and three XORs.
+
+#### 4.9.7 Subspace-Fiber Quotient Interpolation for Aligned Coset Loss (Theorem 4.12)
+
+While independent Bernoulli scattered loss produces virtually no aligned multi-packet fibers (§6.3), bursty and strided erasures frequently preserve aligned $`V_j`$-cosets of size $`b = 2^j \in \{4, 8, \dots, 256\}`$. Factoring the code polynomial along the quotient map $`Y = s_j(X)`$ collapses a single degree-$`K`$ interpolation into $`b`$ independent quotient polynomials of degree $`< T / b`$ sharing **one** degree-$`C = K / b`$ scalar geometry.
+
+**Theorem 4.12 (Subspace-Fiber Quotient Factorization).** *Let $`b = 2^j`$ with $`2 \le j \le \min(8, t - 1)`$ divide $`K`$ ($`C := K / b \ge 2`$, $`T_b := T / b = 2^{t - j} \ge 2`$), let $`P(X) = \sum_{k = 0}^{T - 1} c_k \bar{X}_k(X)`$ be a shortened Mode 1 codeword polynomial vanishing on $`G = [K, T)`$ ($`P(\omega_g) = 0`$ for all $`g \in G`$), and suppose $`S_0 \subseteq [0, K)`$ and $`R_{\mathrm{set}} \subset [T, 2^{32})`$ satisfy $`\lvert S_0 \rvert + \lvert R_{\mathrm{set}} \rvert = K`$ and are each disjoint unions of complete aligned $`V_j`$-cosets $`[a, a + b)`$ ($`b \mid a`$), so $`L_0 = [0, K) \setminus S_0`$ consists of $`c_0 = e_0 / b`$ missing systematic fibers indexed by $`L_f \subseteq [0, C)`$ and $`G = [K, T)`$ consists of $`T_b - C`$ shortened ghost fibers. Define the quotient index map $`q_{\mathrm{idx}}(m) := \omega^{-1}\!\big(s_j(\omega_{m \cdot 2^j})\big)`$ for $`m \in [0, 2^{32 - j})`$. Then:*
+
+1. *(Flag bijection, tier closure, and shortened suffix preservation.) For every $`0 \le r \le 32 - j`$, $`s_j(V_{r + j}) = V_r`$ bijectively modulo $`V_j`$, so $`q_{\mathrm{idx}}([0, 2^r)) = [0, 2^r)`$. In particular: (i) if all received coordinates lie in tower tier $`\mathbb{F}_{2^B}`$ ($`B \in \{8, 16, 32\}`$, $`j < B`$), every quotient point $`\omega_{q_{\mathrm{idx}}(m)}`$ remains in the same tier $`\mathbb{F}_{2^B}`$; (ii) $`q_{\mathrm{idx}}(m) < T_b`$ for every systematic fiber ($`m < C`$) and $`q_{\mathrm{idx}}(m) \ge T_b`$ for every repair fiber ($`m \ge T_b`$); and (iii) writing $`[C, T_b)`$ as its maximal disjoint union of $`\mathrm{popcount}(T_b - C)`$ aligned dyadic blocks $`[u, u + 2^r)`$, each block maps onto the aligned dyadic coset $`\omega_{2^r \lfloor q_{\mathrm{idx}}(u) / 2^r \rfloor} \oplus V_r \subset V_{t - j}`$, giving the $`\mathrm{popcount}(T_b - C)`$-factor quotient ghost polynomial*
+
+```math
+D_{G_Y}(Y) := \prod_{m = C}^{T_b - 1} \big(Y \oplus \omega_{q_{\mathrm{idx}}(m)}\big) = \prod_{\text{max.\ blocks } [u,\, u + 2^r) \subseteq [C, T_b)} \Big(s_r(Y) \oplus s_r\!\big(\omega_{q_{\mathrm{idx}}(u)}\big)\Big).
+```
+
+2. *(Fiber polynomial decomposition.) Grouping $`k = q b + \ell`$ ($`0 \le \ell < b`$, $`0 \le q < T_b`$), the composition rule $`\bar{X}_{q b + \ell}(X) = \bar{X}_\ell(X)\,\bar{X}_q(s_j(X))`$ and $`P|_G \equiv 0`$ yield*
+
+```math
+P(X) = \sum_{\ell = 0}^{b - 1} \bar{X}_\ell(X)\, Q_\ell\!\big(s_j(X)\big), \qquad Q_\ell(Y) := \sum_{q = 0}^{T_b - 1} c_{q b + \ell}\, \bar{X}_q(Y) = D_{G_Y}(Y)\, R_\ell(Y),
+```
+
+   *with $`\deg R_\ell < C = K / b`$ and $`\deg Q_\ell < T_b = T / b`$ for every $`\ell \in \{0, \dots, b - 1\}`$ (for power-of-two $`K = T`$, $`D_{G_Y} \equiv 1`$ and $`\deg Q_\ell < C = T_b`$).*
+3. *(Three-stage shared-geometry recovery.)*
+   - *Stage 1 (Fiber extraction):* On every received fiber $`\gamma_m \oplus V_j`$ ($`\gamma_m := \omega_{m \cdot 2^j}`$, $`y_m := s_j(\gamma_m) = \omega_{q_{\mathrm{idx}}(m)}`$), $`s_j(X) \equiv y_m`$ is constant across all $`b`$ points, so a single shifted $`b`$-point inverse transform extracts all $`b`$ channel evaluations $`\big(Q_0(y_m), \dots, Q_{b - 1}(y_m)\big) = \mathrm{IFFT}_{V_j, \gamma_m}\!\big(P|_{\gamma_m \oplus V_j}\big)`$.
+   - *Stage 2 (Shared degree-$`C`$ quotient solve):* All $`b`$ polynomials $`Q_0, \dots, Q_{b - 1}`$ share the identical $`C`$ received quotient points $`U_Y`$, $`c_0`$ missing target quotient points $`L_Y`$, and ghost factor $`D_{G_Y}`$; one shared degree-$`C`$ scalar setup (direct $`c_0 \times C`$ Cauchy matrix for $`C \le 32`$, or midpoint two-way subproduct trees with Theorem 4.11 weights and root-spectrum bypass for $`C > 32`$) evaluates $`Q_\ell(y_m)`$ at every missing fiber $`m \in L_f`$ across all $`b`$ channels simultaneously.
+   - *Stage 3 (Fiber reconstruction):* For each missing systematic fiber $`m \in L_f`$, a single shifted $`b`$-point forward transform recovers all $`b`$ missing source packets: $`P|_{\gamma_m \oplus V_j} = \mathrm{FFT}_{V_j, \gamma_m}\!\big(Q_0(y_m), \dots, Q_{b - 1}(y_m)\big)`$.
+
+*Proof.* (1) By Theorem 2.1(1), $`s_r \circ s_j = s_{r + j}`$ and $`\ker s_j = V_j`$, so $`s_j(V_{r + j}) \subseteq \ker s_r = V_r`$ with $`\dim_{\mathbb{F}_2} s_j(V_{r + j}) = (r + j) - j = r = \dim_{\mathbb{F}_2} V_r`$; hence $`s_j(V_{r + j}) = V_r`$. Setting $`r = B - j`$ gives tier closure in $`\mathbb{F}_{2^B}`$; setting $`r = t - j`$ gives $`s_j(V_t) = V_{t - j}`$, preserving separation of systematic ($`V_t`$) and repair ($`\mathbb{F}_{2^{32}} \setminus V_t`$) coordinates. For any aligned dyadic block $`[u, u + 2^r) \subseteq [C, T_b)`$, the fiber bases $`\{\omega_{m \cdot 2^j} : u \le m < u + 2^r\}`$ form a set of coset representatives of $`(\omega_{u \cdot 2^j} \oplus V_{j + r}) / V_j`$, whose image under $`\mathbb{F}_2`$-linear $`s_j`$ is identically $`s_j(\omega_{u \cdot 2^j}) \oplus s_j(V_{j + r}) = \omega_{q_{\mathrm{idx}}(u)} \oplus V_r`$; since $`V_r`$ absorbs the low $`r`$ index bits, this equals $`\omega_{2^r \lfloor q_{\mathrm{idx}}(u) / 2^r \rfloor} \oplus V_r`$ with vanishing polynomial $`s_r(Y) \oplus s_r(\omega_{q_{\mathrm{idx}}(u)})`$. (2) Grouping indices $`k = q b + \ell`$ gives $`P(X) = \sum_{\ell = 0}^{b - 1} \bar{X}_\ell(X) Q_\ell(s_j(X))`$ with $`\deg Q_\ell < T_b`$. On any ghost fiber $`m \in [C, T_b)`$, $`P|_{\gamma_m \oplus V_j} \equiv 0`$ forces the unique degree-$`< b`$ interpolant $`\sum_{\ell = 0}^{b - 1} Q_\ell(y_m) \bar{X}_\ell(X)`$ on $`\gamma_m \oplus V_j`$ to vanish identically, so $`Q_\ell(y_m) = 0`$ for every $`\ell`$ and every $`m \in [C, T_b)`$; therefore $`D_{G_Y} \mid Q_\ell`$ with $`\deg R_\ell = \deg Q_\ell - (T_b - C) < C`$. (3) On any fiber $`\gamma_m \oplus V_j`$, $`s_j(\gamma_m \oplus v) = s_j(\gamma_m) = y_m`$ for all $`v \in V_j`$, so $`P(\gamma_m \oplus v) = \sum_{\ell = 0}^{b - 1} Q_\ell(y_m) \bar{X}_\ell(\gamma_m \oplus v)`$, establishing the exact inverse/forward transform pair of Stages 1 and 3; Stage 2 recovers $`Q_\ell`$ uniquely because $`D_{G_Y}`$ is nonvanishing on the $`C`$ distinct points $`U_Y`$ and $`\deg R_\ell < C`$. ■
+
+Scalar work shrinks from $`O(K \log^2 K)`$ to $`O(C \log^2 C)`$ (an up to $`b\times`$ reduction in subproduct-tree degree), while payload work shifts from full-block $`O(K S \log^2 K)`$ trees to L1-resident $`b`$-point transforms plus $`b`$ independent (or horizontally packed) degree-$`C`$ solves. Under tight transient memory budgets, any aligned $`V_j`$-coset decomposition is also an aligned $`V_{j - 1}`$-coset decomposition, allowing progressive fiber halving $`b \to b/2`$ down to $`b = 4`$ before falling back to the standard Regime B/C decoders.
+
 ---
 
 ## 5. Mode 2: Zero-Delay Causal Sliding-Window Coding
@@ -1044,6 +1145,17 @@ Q_\gamma(X) := \bigoplus_{\ell \in \mathcal{L}_\gamma} \frac{P_\ell(X)}{s_4(\gam
 ```
 
    By Theorem 5.3, cancelling every folded leaf $`\ell \in \mathcal{L}_\gamma`$ for any repair at $`x_r \in \gamma \oplus V_4`$ reduces to a single 16-row novel-basis evaluation $`Q_\gamma(x_r)`$, while newly completed, incrementally updated, or evicted 16-row leaves reconcile in $`O(W / 16)`$ bitset operations and remaining low-occupancy, edge, or $`s_4`$-colliding packets are cancelled directly.
+
+#### 5.5.2 Bounded Active-State Partitioning, Exiting-Leaf Reversion, and Multi-Step Modular Stride Learning
+
+Three structural invariants decouple steady-state causal decoding from worst-case window capacity without altering the wire equations or recovery semantics:
+
+1. **Two-tier hot/cold active-state partitioning with lossless tableau promotion.** Although worst-case buffer sizing scales with the configured equation limit ($`\max(2W, 256)`$) and persistent RREF column ceiling ($`\min(W, C_{\mathrm{ring}}, 512)`$), steady-state bursts typically keep at most a small frontier of active equations and unknowns simultaneously live. Partitioning the persistent equation payload planes and persistent RREF tableau into a compact contiguous hot prefix (capacity $`H = 64`$ active equations and a $`64 \times 64`$ augmented $`[A \mid T]`$ persistent RREF tableau — up to $`16`$ KiB in $`\mathbb{F}_{2^{16}}`$ or $`32`$ KiB in $`\mathbb{F}_{2^{32}}`$, capped by the configured row and column bounds) followed by a demand-paged cold tail preserves exact worst-case bounds while leaving cold pages untouched during normal operation:
+   - *Priority slot reclamation with lazy watermark:* A monotonic fresh-slot watermark allocates indices $`[0, H)`$ before ever addressing indices $`\ge H`$, and two segregated free stacks recycle hot slots strictly ahead of cold slots so newly admitted equations steer back into $`[0, H)`$ immediately after a transient overflow (existing cold equations remain at their assigned indices until retired, draining steady-state traffic back into the hot prefix).
+   - *Lossless hot-to-cold tableau promotion:* Whenever an active component fits within $`E \le H`$ unknowns, persistent RREF operates strictly inside the hot tableau. If a cached component with rank $`r \le H`$ expands across the $`E > H`$ threshold, its $`r`$ active pivot rows, column metadata, and basis-equation identifiers are copied losslessly into the wider cold tableau (zero-padding the newly exposed trailing columns) without losing accumulated Gaussian-elimination work; every invalidation immediately re-binds to the hot prefix so an invalid tableau never addresses cold storage at stable exits. Components exceeding the persistent tableau ceiling bypass the cold persistent tableau altogether via ephemeral scratch elimination.
+   - *Bounded transient scratch:* A single-repair ingestion starting with strictly fewer than $`H`$ active equations can hold at most $`H`$ live equations in total (hence at most $`H`$ recoveries by the rank bound, at least one free hot slot requiring zero equation-reuse backups, and at most $`3H`$ reversible transaction-log entries); likewise a single-source ingestion with at most $`H`$ active equations bounds its recovery and peeling queues to $`H`$. Both paths cap their initial Stage-3 unknown-index array at $`128`$ entries, rewinding and retrying at full ring capacity $`C_{\mathrm{ring}}`$ if the active span contains $`\ge 128`$ unknowns while preserving exact transactional rollback semantics.
+2. **Cache-bounded exiting-leaf reversion.** Under the global rolling survivor polynomial $`Q_\gamma(X)`$ (§5.5.1), intact 16-row leaves reside in-place in the history ring in shifted-IFFT form. When the history-ring byte footprint exceeds private L2 cache ($`> 1`$ MiB) yet remains within a per-core L3 slice ($`\le 4`$ MiB), reverting an exiting intact leaf (whose sequence base has fallen behind the active window start and which is no longer held by any predicted future coset bank) back to raw byte form immediately after its final eviction fold executes the 16-point forward transform while all 16 rows remain L1d-hot, avoiding cold cache misses when the ring later wraps.
+3. **Multi-step modular coset-stride learning under skipped windows.** In keyed parity-coset schedules (§5.4), consecutive anchored parity cosets advance by a fixed odd modular stride $`d \pmod{2^s}`$ ($`s = 11`$ in $`\mathbb{F}_{2^{16}}`$, $`s = 19`$ in $`\mathbb{F}_{2^{32}}`$). When $`k - 1`$ intermediate parity cosets are skipped (for example, all-known zero-unknown windows or dropped repairs), the observed modular gap between anchored cosets is $`\Delta \equiv k d \pmod{2^s}`$. Once an odd candidate stride $`d`$ has been observed, matching $`\Delta \equiv k d \pmod{2^s}`$ over $`k \in \{2, \dots, 8\}`$ whenever $`d`$ has already been confirmed by a prior single-step transition (or whenever $`\Delta`$ is even and therefore cannot represent a fresh odd stride) preserves $`d`$ and divides the window-advance difference $`(W_{\mathrm{end}} - W_{\mathrm{end,prev}}) / k`$ before updating the exponential moving average of per-coset window advance; strictly regressing out-of-order arrivals ($`W_{\mathrm{end}} < W_{\mathrm{end,prev}}`$) are ignored for stride, anchor, and EMA updates so delayed packets never distort lookahead estimates.
 
 ### 5.6 Memory and Deterministic Replay
 

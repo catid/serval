@@ -1,200 +1,200 @@
 codec,variant,isa,kind,K,S,file_bytes,scenario,start_id,status,latency_p50_us,latency_p99_us,us_per_symbol,mpps,gbps,overhead_pkts,samples,verified,effective_S,notes
-wirehair,wirehair_v1_cold,avx512_gfni,setup,64,1408,90112,cold_setup,0,ok,19.509,21.792,0.3048,0.0000,4.6190,0,501,1,1408,wirehair_encoder_create(nullptr)
-wirehair,wirehair_v1_reuse,avx512_gfni,setup,64,1408,90112,reuse_setup,0,ok,18.708,20.751,0.2923,0.0000,4.8168,0,501,1,1408,wirehair_encoder_create(reuseOpt)
-wirehair,wirehair_v2_borrowed,avx512_gfni,setup,64,1408,90112,reuse_setup,0,ok,37.056,38.998,0.5790,0.0000,2.4318,0,501,1,1408,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
-wirehair,wirehair_v1_cold,avx512_gfni,setup,1024,1408,1441792,cold_setup,0,ok,333.878,346.106,0.3261,0.0000,4.3183,0,501,1,1408,wirehair_encoder_create(nullptr)
-wirehair,wirehair_v1_reuse,avx512_gfni,setup,1024,1408,1441792,reuse_setup,0,ok,325.505,328.029,0.3179,0.0000,4.4294,0,501,1,1408,wirehair_encoder_create(reuseOpt)
-wirehair,wirehair_v2_borrowed,avx512_gfni,setup,1024,1408,1441792,reuse_setup,0,ok,538.774,570.158,0.5261,0.0000,2.6761,0,463,1,1408,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
-wirehair,wirehair_v1_cold,avx512_gfni,setup,4096,1408,5767168,cold_setup,0,ok,1783.990,2030.476,0.4355,0.0000,3.2327,0,140,1,1408,wirehair_encoder_create(nullptr)
-wirehair,wirehair_v1_reuse,avx512_gfni,setup,4096,1408,5767168,reuse_setup,0,ok,1750.921,1764.094,0.4275,0.0000,3.2938,0,143,1,1408,wirehair_encoder_create(reuseOpt)
-wirehair,wirehair_v2_borrowed,avx512_gfni,setup,4096,1408,5767168,reuse_setup,0,ok,2155.794,2170.387,0.5263,0.0000,2.6752,0,116,1,1408,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
-wirehair,wirehair_v1_cold,avx512_gfni,setup,16384,1408,23068672,cold_setup,0,ok,15428.426,15592.928,0.9417,0.0000,1.4952,0,17,1,1408,wirehair_encoder_create(nullptr)
-wirehair,wirehair_v1_reuse,avx512_gfni,setup,16384,1408,23068672,reuse_setup,0,ok,15283.610,17197.807,0.9328,0.0000,1.5094,0,17,1,1408,wirehair_encoder_create(reuseOpt)
-wirehair,wirehair_v2_borrowed,avx512_gfni,setup,16384,1408,23068672,reuse_setup,0,ok,14203.985,14295.939,0.8669,0.0000,1.6241,0,18,1,1408,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
+wirehair,wirehair_v1_cold,avx512_gfni,setup,64,1408,90112,cold_setup,0,ok,19.670,42.624,0.3073,0.0000,4.5812,0,501,1,1408,wirehair_encoder_create(nullptr)
+wirehair,wirehair_v1_reuse,avx512_gfni,setup,64,1408,90112,reuse_setup,0,ok,18.858,21.301,0.2947,0.0000,4.7784,0,501,1,1408,wirehair_encoder_create(reuseOpt)
+wirehair,wirehair_v2_borrowed,avx512_gfni,setup,64,1408,90112,reuse_setup,0,ok,36.294,38.588,0.5671,0.0000,2.4828,0,501,1,1408,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
+wirehair,wirehair_v1_cold,avx512_gfni,setup,1024,1408,1441792,cold_setup,0,ok,333.368,347.318,0.3256,0.0000,4.3249,0,501,1,1408,wirehair_encoder_create(nullptr)
+wirehair,wirehair_v1_reuse,avx512_gfni,setup,1024,1408,1441792,reuse_setup,0,ok,325.275,328.350,0.3177,0.0000,4.4325,0,501,1,1408,wirehair_encoder_create(reuseOpt)
+wirehair,wirehair_v2_borrowed,avx512_gfni,setup,1024,1408,1441792,reuse_setup,0,ok,534.954,571.960,0.5224,0.0000,2.6952,0,466,1,1408,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
+wirehair,wirehair_v1_cold,avx512_gfni,setup,4096,1408,5767168,cold_setup,0,ok,1764.714,1782.880,0.4308,0.0000,3.2680,0,142,1,1408,wirehair_encoder_create(nullptr)
+wirehair,wirehair_v1_reuse,avx512_gfni,setup,4096,1408,5767168,reuse_setup,0,ok,1742.951,1756.176,0.4255,0.0000,3.3089,0,144,1,1408,wirehair_encoder_create(reuseOpt)
+wirehair,wirehair_v2_borrowed,avx512_gfni,setup,4096,1408,5767168,reuse_setup,0,ok,2161.411,2169.542,0.5277,0.0000,2.6682,0,116,1,1408,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
+wirehair,wirehair_v1_cold,avx512_gfni,setup,16384,1408,23068672,cold_setup,0,ok,15220.488,15272.395,0.9290,0.0000,1.5156,0,17,1,1408,wirehair_encoder_create(nullptr)
+wirehair,wirehair_v1_reuse,avx512_gfni,setup,16384,1408,23068672,reuse_setup,0,ok,15069.453,15251.114,0.9198,0.0000,1.5308,0,17,1,1408,wirehair_encoder_create(reuseOpt)
+wirehair,wirehair_v2_borrowed,avx512_gfni,setup,16384,1408,23068672,reuse_setup,0,ok,14081.308,14245.344,0.8595,0.0000,1.6382,0,18,1,1408,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
 wirehair,wirehair_v1_reuse,avx512_gfni,setup,65536,1408,92274688,setup,0,unsupported_K,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,1408,Wirehair supports 2 <= K <= 64000
 wirehair,wirehair_v2_borrowed,avx512_gfni,setup,65536,1408,92274688,setup,0,unsupported_K,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,1408,Wirehair supports 2 <= K <= 64000
-wirehair,wirehair_v1_cold,avx512_gfni,setup,64,65536,4194304,cold_setup,0,ok,972.305,986.786,15.1923,0.0000,4.3138,0,258,1,65536,wirehair_encoder_create(nullptr)
-wirehair,wirehair_v1_reuse,avx512_gfni,setup,64,65536,4194304,reuse_setup,0,ok,941.684,945.700,14.7138,0.0000,4.4540,0,266,1,65536,wirehair_encoder_create(reuseOpt)
-wirehair,wirehair_v2_borrowed,avx512_gfni,setup,64,65536,4194304,reuse_setup,0,ok,1507.332,1555.167,23.5521,0.0000,2.7826,0,166,1,65536,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
-wirehair,wirehair_v1_cold,avx512_gfni,setup,1024,65536,67108864,cold_setup,0,ok,34116.844,34223.530,33.3172,0.0000,1.9670,0,11,1,65536,wirehair_encoder_create(nullptr)
-wirehair,wirehair_v1_reuse,avx512_gfni,setup,1024,65536,67108864,reuse_setup,0,ok,25563.369,27545.183,24.9642,0.0000,2.6252,0,11,1,65536,wirehair_encoder_create(reuseOpt)
-wirehair,wirehair_v2_borrowed,avx512_gfni,setup,1024,65536,67108864,reuse_setup,0,ok,33405.773,33904.666,32.6228,0.0000,2.0089,0,11,1,65536,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
-wirehair,wirehair_v1_cold,avx512_gfni,setup,4096,65536,268435456,cold_setup,0,ok,150439.670,154211.249,36.7284,0.0000,1.7843,0,11,1,65536,wirehair_encoder_create(nullptr)
-wirehair,wirehair_v1_reuse,avx512_gfni,setup,4096,65536,268435456,reuse_setup,0,ok,115193.863,116310.109,28.1235,0.0000,2.3303,0,11,1,65536,wirehair_encoder_create(reuseOpt)
-wirehair,wirehair_v2_borrowed,avx512_gfni,setup,4096,65536,268435456,reuse_setup,0,ok,141107.896,143715.015,34.4502,0.0000,1.9023,0,11,1,65536,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
-wirehair,wirehair_v1_cold,avx512_gfni,setup,16384,65536,1073741824,cold_setup,0,ok,675070.425,676301.500,41.2030,0.0000,1.5906,0,5,1,65536,wirehair_encoder_create(nullptr)
-wirehair,wirehair_v1_reuse,avx512_gfni,setup,16384,65536,1073741824,reuse_setup,0,ok,528462.763,529929.236,32.2548,0.0000,2.0318,0,5,1,65536,wirehair_encoder_create(reuseOpt)
-wirehair,wirehair_v2_borrowed,avx512_gfni,setup,16384,65536,1073741824,reuse_setup,0,ok,550557.874,555564.752,33.6034,0.0000,1.9503,0,5,1,65536,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
+wirehair,wirehair_v1_cold,avx512_gfni,setup,64,65536,4194304,cold_setup,0,ok,957.509,973.557,14.9611,0.0000,4.3804,0,261,1,65536,wirehair_encoder_create(nullptr)
+wirehair,wirehair_v1_reuse,avx512_gfni,setup,64,65536,4194304,reuse_setup,0,ok,920.303,923.471,14.3797,0.0000,4.5575,0,272,1,65536,wirehair_encoder_create(reuseOpt)
+wirehair,wirehair_v2_borrowed,avx512_gfni,setup,64,65536,4194304,reuse_setup,0,ok,1463.894,1475.505,22.8733,0.0000,2.8652,0,171,1,65536,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
+wirehair,wirehair_v1_cold,avx512_gfni,setup,1024,65536,67108864,cold_setup,0,ok,34499.144,35309.660,33.6906,0.0000,1.9452,0,11,1,65536,wirehair_encoder_create(nullptr)
+wirehair,wirehair_v1_reuse,avx512_gfni,setup,1024,65536,67108864,reuse_setup,0,ok,24989.871,25160.759,24.4042,0.0000,2.6854,0,11,1,65536,wirehair_encoder_create(reuseOpt)
+wirehair,wirehair_v2_borrowed,avx512_gfni,setup,1024,65536,67108864,reuse_setup,0,ok,33606.372,34027.652,32.8187,0.0000,1.9969,0,11,1,65536,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
+wirehair,wirehair_v1_cold,avx512_gfni,setup,4096,65536,268435456,cold_setup,0,ok,150937.463,154806.429,36.8500,0.0000,1.7785,0,11,1,65536,wirehair_encoder_create(nullptr)
+wirehair,wirehair_v1_reuse,avx512_gfni,setup,4096,65536,268435456,reuse_setup,0,ok,114717.811,115812.797,28.0073,0.0000,2.3400,0,11,1,65536,wirehair_encoder_create(reuseOpt)
+wirehair,wirehair_v2_borrowed,avx512_gfni,setup,4096,65536,268435456,reuse_setup,0,ok,140717.077,141696.698,34.3548,0.0000,1.9076,0,11,1,65536,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
+wirehair,wirehair_v1_cold,avx512_gfni,setup,16384,65536,1073741824,cold_setup,0,ok,673709.963,677744.690,41.1200,0.0000,1.5938,0,5,1,65536,wirehair_encoder_create(nullptr)
+wirehair,wirehair_v1_reuse,avx512_gfni,setup,16384,65536,1073741824,reuse_setup,0,ok,526763.448,528155.872,32.1511,0.0000,2.0384,0,5,1,65536,wirehair_encoder_create(reuseOpt)
+wirehair,wirehair_v2_borrowed,avx512_gfni,setup,16384,65536,1073741824,reuse_setup,0,ok,550754.697,552515.910,33.6154,0.0000,1.9496,0,5,1,65536,wirehair_v2_encoder_create_profile_with_options(BorrowedImmutable)
 wirehair,wirehair_v1_reuse,avx512_gfni,setup,65536,65536,4294967296,setup,0,unsupported_K,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,65536,Wirehair supports 2 <= K <= 64000
 wirehair,wirehair_v2_borrowed,avx512_gfni,setup,65536,65536,4294967296,setup,0,unsupported_K,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,65536,Wirehair supports 2 <= K <= 64000
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,64,1408,90112,tier1,64,ok,11.237,11.737,0.0878,11.3909,16.0384,0,501,1,1408,pure wirehair_encode() batch=128
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,64,1408,90112,tier1,64,ok,13.980,15.032,0.1092,9.1559,12.8916,0,501,1,1408,pure wirehair_v2_encode() batch=128
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,64,1408,90112,tier1,64,ok,5.398,5.449,0.0843,11.8562,16.6936,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,64,1408,90112,tier1,64,ok,7.571,7.631,0.1183,8.4533,11.9023,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,1408,1441792,tier2,1024,ok,57.946,59.829,0.1132,8.8358,12.4408,0,501,1,1408,pure wirehair_encode() batch=512
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,1408,1441792,tier2,1024,ok,68.302,69.865,0.1334,7.4961,10.5545,0,501,1,1408,pure wirehair_v2_encode() batch=512
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier2,1024,ok,5.428,5.618,0.0848,11.7907,16.6013,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier2,1024,ok,8.372,8.503,0.1308,7.6445,10.7635,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,4096,1408,5767168,tier2,4096,ok,67.650,69.333,0.1321,7.5684,10.6563,0,501,1,1408,pure wirehair_encode() batch=512
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,4096,1408,5767168,tier2,4096,ok,69.524,70.906,0.1358,7.3644,10.3690,0,501,1,1408,pure wirehair_v2_encode() batch=512
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,4096,1408,5767168,tier2,4096,ok,8.453,8.723,0.1321,7.5713,10.6604,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,4096,1408,5767168,tier2,4096,ok,7.111,7.251,0.1111,9.0001,12.6722,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,16384,1408,23068672,tier2,16384,ok,79.018,81.331,0.1543,6.4795,9.1232,0,501,1,1408,pure wirehair_encode() batch=512
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,16384,1408,23068672,tier2,16384,ok,80.651,82.523,0.1575,6.3483,8.9385,0,501,1,1408,pure wirehair_v2_encode() batch=512
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,16384,1408,23068672,tier2,16384,ok,9.254,9.935,0.1446,6.9159,9.7376,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,16384,1408,23068672,tier2,16384,ok,9.554,10.085,0.1493,6.6988,9.4319,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,1408,1441792,tier3,131072,ok,52.979,56.724,0.1035,9.6642,13.6072,0,501,1,1408,pure wirehair_encode() batch=512
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,1408,1441792,tier3,131072,ok,64.716,75.773,0.1264,7.9115,11.1394,0,501,1,1408,pure wirehair_v2_encode() batch=512
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier3,131072,ok,6.860,7.041,0.1072,9.3294,13.1359,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier3,131072,ok,7.151,7.231,0.1117,8.9498,12.6013,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,1408,1441792,horizon_1b,1000000000,ok,55.343,57.155,0.1081,9.2514,13.0260,0,501,1,1408,pure wirehair_encode() batch=512
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,1408,1441792,horizon_1b,1000000000,ok,65.318,67.671,0.1276,7.8386,11.0367,0,501,1,1408,pure wirehair_v2_encode() batch=512
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,1408,1441792,horizon_1b,1000000000,ok,6.220,6.409,0.0972,10.2894,14.4875,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,1408,1441792,horizon_1b,1000000000,ok,6.189,6.290,0.0967,10.3409,14.5600,0,501,1,1408,scattered random IDs count=64
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,65536,67108864,tier2,1024,ok,1167.271,1264.080,9.1193,0.1097,7.1865,0,213,1,65536,pure wirehair_encode() batch=128
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,65536,67108864,tier2,1024,ok,1334.790,1464.779,10.4280,0.0959,6.2846,0,187,1,65536,pure wirehair_v2_encode() batch=128
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,65536,67108864,tier2,1024,ok,87.641,106.609,5.4776,0.1826,11.9644,0,501,1,65536,scattered random IDs count=16
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,65536,67108864,tier2,1024,ok,88.472,94.111,5.5295,0.1808,11.8521,0,501,1,65536,scattered random IDs count=16
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,4096,65536,268435456,tier2,4096,ok,1596.621,3394.432,12.4736,0.0802,5.2540,0,151,1,65536,pure wirehair_encode() batch=128
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,4096,65536,268435456,tier2,4096,ok,1603.972,3395.568,12.5310,0.0798,5.2299,0,149,1,65536,pure wirehair_v2_encode() batch=128
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,4096,65536,268435456,tier2,4096,ok,125.737,146.939,7.8586,0.1272,8.3394,0,501,1,65536,scattered random IDs count=16
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,4096,65536,268435456,tier2,4096,ok,117.826,122.052,7.3641,0.1358,8.8994,0,501,1,65536,scattered random IDs count=16
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,65536,67108864,horizon_1b,1000000000,ok,1031.853,1146.431,8.0614,0.1240,8.1297,0,242,1,65536,pure wirehair_encode() batch=128
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,65536,67108864,horizon_1b,1000000000,ok,1199.724,1373.375,9.3728,0.1067,6.9921,0,208,1,65536,pure wirehair_v2_encode() batch=128
-wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,65536,67108864,horizon_1b,1000000000,ok,81.701,93.530,5.1063,0.1958,12.8343,0,501,1,65536,scattered random IDs count=16
-wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,65536,67108864,horizon_1b,1000000000,ok,100.129,116.434,6.2581,0.1598,10.4723,0,501,1,65536,scattered random IDs count=16
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,random_1pct,0,ok,833.633,950.662,0.8141,0.0000,1.7295,0,299,1,1408,erased_sys=4
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,random_1pct,0,ok,571.332,605.358,0.5579,0.0000,2.5236,0,437,1,1408,erased_sys=4
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,random_5pct,0,ok,841.115,868.592,0.8214,0.0000,1.7141,0,297,1,1408,erased_sys=57
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,random_5pct,0,ok,574.977,607.419,0.5615,0.0000,2.5076,0,434,1,1408,erased_sys=57
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,burst_20pct,0,ok,861.144,889.513,0.8410,0.0000,1.6743,0,290,1,1408,erased_sys=205
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,burst_20pct,0,ok,602.698,626.765,0.5886,0.0000,2.3922,0,414,1,1408,erased_sys=205
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,random_50pct,0,ok,889.036,920.671,0.8682,0.0000,1.6217,0,281,1,1408,erased_sys=507
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,random_50pct,0,ok,621.432,646.490,0.6069,0.0000,2.3201,0,402,1,1408,erased_sys=507
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,random_99pct,0,ok,917.448,930.478,0.8959,0.0000,1.5715,0,273,1,1408,erased_sys=1018
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,random_99pct,0,ok,708.307,728.826,0.6917,0.0000,2.0355,0,353,1,1408,erased_sys=1018
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,late_join_1m,1000000,ok,926.256,951.329,0.9045,0.0000,1.5566,0,270,1,1408,erased_sys=1024
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,late_join_1m,1000000,ok,1225.682,1245.790,1.1970,0.0000,1.1763,1,204,1,1408,erased_sys=1024
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,late_join_1b,1000000000,ok,929.706,960.424,0.9079,0.0000,1.5508,0,269,1,1408,erased_sys=1024
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,late_join_1b,1000000000,ok,729.167,748.649,0.7121,0.0000,1.9773,0,343,1,1408,erased_sys=1024
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,random_1pct,0,ok,3835.780,4049.655,0.9365,0.0000,1.5035,0,65,1,1408,erased_sys=31
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,random_1pct,0,ok,2508.040,2839.666,0.6123,0.0000,2.2995,0,99,1,1408,erased_sys=31
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,random_5pct,0,ok,3964.482,3990.338,0.9679,0.0000,1.4547,0,64,1,1408,erased_sys=198
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,random_5pct,0,ok,2543.343,2577.072,0.6209,0.0000,2.2676,0,99,1,1408,erased_sys=198
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,burst_20pct,0,ok,4038.267,4072.314,0.9859,0.0000,1.4281,0,62,1,1408,erased_sys=820
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,burst_20pct,0,ok,2533.173,5740.662,0.6185,0.0000,2.2767,0,94,1,1408,erased_sys=820
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,random_50pct,0,ok,4213.718,4247.481,1.0287,0.0000,1.3687,0,60,1,1408,erased_sys=2044
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,random_50pct,0,ok,2703.451,2762.842,0.6600,0.0000,2.1333,0,93,1,1408,erased_sys=2044
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,random_99pct,0,ok,4357.333,4839.047,1.0638,0.0000,1.3236,0,58,1,1408,erased_sys=4056
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,random_99pct,0,ok,3012.102,3037.557,0.7354,0.0000,1.9147,0,83,1,1408,erased_sys=4056
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,late_join_1m,1000000,ok,4415.064,4585.227,1.0779,0.0000,1.3062,0,57,1,1408,erased_sys=4096
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,late_join_1m,1000000,ok,3020.915,3052.352,0.7375,0.0000,1.9091,0,83,1,1408,erased_sys=4096
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,late_join_1b,1000000000,ok,4382.325,4416.724,1.0699,0.0000,1.3160,0,58,1,1408,erased_sys=4096
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,late_join_1b,1000000000,ok,3026.233,3051.464,0.7388,0.0000,1.9057,0,83,1,1408,erased_sys=4096
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,random_1pct,0,ok,25017.036,26095.364,1.5269,0.0000,0.9221,0,11,1,1408,erased_sys=154
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,random_1pct,0,ok,19593.458,19779.310,1.1959,0.0000,1.1774,0,13,1,1408,erased_sys=154
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,random_5pct,0,ok,26146.171,26346.105,1.5958,0.0000,0.8823,0,11,1,1408,erased_sys=816
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,random_5pct,0,ok,19918.604,20226.994,1.2157,0.0000,1.1581,0,13,1,1408,erased_sys=816
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,burst_20pct,0,ok,27067.374,27329.584,1.6521,0.0000,0.8523,0,11,1,1408,erased_sys=3277
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,burst_20pct,0,ok,18393.960,18524.475,1.1227,0.0000,1.2541,0,14,1,1408,erased_sys=3277
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,random_50pct,0,ok,30398.111,31645.192,1.8554,0.0000,0.7589,0,11,1,1408,erased_sys=8078
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,random_50pct,0,ok,20282.386,20480.296,1.2379,0.0000,1.1374,0,13,1,1408,erased_sys=8078
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,random_99pct,0,ok,29334.926,30737.504,1.7905,0.0000,0.7864,0,11,1,1408,erased_sys=16229
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,random_99pct,0,ok,20791.025,21481.502,1.2690,0.0000,1.1095,0,12,1,1408,erased_sys=16229
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,late_join_1m,1000000,ok,30315.848,30733.411,1.8503,0.0000,0.7609,0,11,1,1408,erased_sys=16384
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,late_join_1m,1000000,ok,20498.488,20816.728,1.2511,0.0000,1.1254,0,13,1,1408,erased_sys=16384
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,late_join_1b,1000000000,ok,29184.892,29458.880,1.7813,0.0000,0.7904,0,11,1,1408,erased_sys=16384
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,late_join_1b,1000000000,ok,20508.783,22651.560,1.2518,0.0000,1.1248,0,13,1,1408,erased_sys=16384
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,random_1pct,0,ok,51709.583,51936.234,50.4976,0.0000,1.2978,0,11,1,65536,erased_sys=4
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,random_1pct,0,ok,55237.734,55717.189,53.9431,0.0000,1.2149,0,11,1,65536,erased_sys=4
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,random_5pct,0,ok,52161.236,52465.410,50.9387,0.0000,1.2866,0,11,1,65536,erased_sys=57
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,random_5pct,0,ok,53431.071,62737.897,52.1788,0.0000,1.2560,0,11,1,65536,erased_sys=57
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,burst_20pct,0,ok,53751.018,56325.990,52.4912,0.0000,1.2485,0,11,1,65536,erased_sys=205
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,burst_20pct,0,ok,55601.628,57997.370,54.2985,0.0000,1.2070,0,11,1,65536,erased_sys=205
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,random_50pct,0,ok,56571.804,57174.718,55.2459,0.0000,1.1863,0,11,1,65536,erased_sys=507
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,random_50pct,0,ok,61298.603,62417.605,59.8619,0.0000,1.0948,0,11,1,65536,erased_sys=507
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,random_99pct,0,ok,59517.608,60049.656,58.1227,0.0000,1.1275,0,11,1,65536,erased_sys=1018
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,random_99pct,0,ok,62399.866,63368.257,60.9374,0.0000,1.0755,0,11,1,65536,erased_sys=1018
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,late_join_1m,1000000,ok,60192.925,60595.561,58.7822,0.0000,1.1149,0,11,1,65536,erased_sys=1024
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,late_join_1m,1000000,ok,63751.872,64246.301,62.2577,0.0000,1.0527,0,11,1,65536,erased_sys=1024
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,late_join_1b,1000000000,ok,59591.007,59764.302,58.1943,0.0000,1.1262,0,11,1,65536,erased_sys=1024
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,late_join_1b,1000000000,ok,63400.459,63891.607,61.9145,0.0000,1.0585,0,11,1,65536,erased_sys=1024
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,random_1pct,0,ok,223331.123,226386.840,54.5242,0.0000,1.2020,0,5,1,65536,erased_sys=31
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,random_1pct,0,ok,217114.023,229306.544,53.0064,0.0000,1.2364,0,5,1,65536,erased_sys=31
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,random_5pct,0,ok,225081.646,225553.919,54.9516,0.0000,1.1926,0,5,1,65536,erased_sys=198
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,random_5pct,0,ok,217506.260,218416.653,53.1021,0.0000,1.2342,0,5,1,65536,erased_sys=198
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,burst_20pct,0,ok,232101.257,233254.316,56.6653,0.0000,1.1565,0,5,1,65536,erased_sys=820
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,burst_20pct,0,ok,222128.766,225475.796,54.2307,0.0000,1.2085,0,5,1,65536,erased_sys=820
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,random_50pct,0,ok,248022.012,248093.287,60.5522,0.0000,1.0823,0,5,1,65536,erased_sys=2044
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,random_50pct,0,ok,237847.059,239669.901,58.0681,0.0000,1.1286,0,5,1,65536,erased_sys=2044
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,random_99pct,0,ok,266523.918,267075.788,65.0693,0.0000,1.0072,0,5,1,65536,erased_sys=4056
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,random_99pct,0,ok,260661.406,261311.846,63.6380,0.0000,1.0298,0,5,1,65536,erased_sys=4056
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,late_join_1m,1000000,ok,270330.006,271302.214,65.9985,0.0000,0.9930,0,5,1,65536,erased_sys=4096
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,late_join_1m,1000000,ok,259356.253,259799.714,63.3194,0.0000,1.0350,0,5,1,65536,erased_sys=4096
-wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,late_join_1b,1000000000,ok,266779.415,268430.887,65.1317,0.0000,1.0062,0,5,1,65536,erased_sys=4096
-wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,late_join_1b,1000000000,ok,261456.728,268410.378,63.8322,0.0000,1.0267,0,5,1,65536,erased_sys=4096
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,64,1408,90112,plan_gen,0,ok,31.767,31.767,0.4964,0.0000,2.8367,0,1,1,1408,one-time SourceBlockEncodingPlan::generate(K)
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,64,1408,90112,with_plan,0,ok,15.493,17.817,0.2421,0.0000,5.8163,0,501,1,1408,SourceBlockEncoder::with_encoding_plan
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,1024,1408,1441792,plan_gen,0,ok,664.641,664.641,0.6491,0.0000,2.1693,0,1,1,1408,one-time SourceBlockEncodingPlan::generate(K)
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,1024,1408,1441792,with_plan,0,ok,313.408,328.741,0.3061,0.0000,4.6004,0,501,1,1408,SourceBlockEncoder::with_encoding_plan
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,4096,1408,5767168,plan_gen,0,ok,2843.872,2843.872,0.6943,0.0000,2.0279,0,1,1,1408,one-time SourceBlockEncodingPlan::generate(K)
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,4096,1408,5767168,with_plan,0,ok,1415.882,1439.849,0.3457,0.0000,4.0732,0,177,1,1408,SourceBlockEncoder::with_encoding_plan
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,16384,1408,23068672,plan_gen,0,ok,14553.265,14553.265,0.8883,0.0000,1.5851,0,1,1,1408,one-time SourceBlockEncodingPlan::generate(K)
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,16384,1408,23068672,with_plan,0,ok,10123.098,15983.367,0.6179,0.0000,2.2788,0,23,1,1408,SourceBlockEncoder::with_encoding_plan
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,64,1408,90112,tier1,64,ok,11.226,11.698,0.0877,11.4021,16.0542,0,501,1,1408,pure wirehair_encode() batch=128
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,64,1408,90112,tier1,64,ok,14.011,15.032,0.1095,9.1357,12.8630,0,501,1,1408,pure wirehair_v2_encode() batch=128
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,64,1408,90112,tier1,64,ok,5.418,5.468,0.0847,11.8125,16.6320,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,64,1408,90112,tier1,64,ok,7.522,7.581,0.1175,8.5084,11.9798,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,1408,1441792,tier2,1024,ok,58.257,59.990,0.1138,8.7886,12.3744,0,501,1,1408,pure wirehair_encode() batch=512
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,1408,1441792,tier2,1024,ok,67.761,70.595,0.1323,7.5560,10.6388,0,501,1,1408,pure wirehair_v2_encode() batch=512
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier2,1024,ok,5.408,5.619,0.0845,11.8343,16.6627,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier2,1024,ok,8.433,8.633,0.1318,7.5892,10.6856,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,4096,1408,5767168,tier2,4096,ok,67.240,70.094,0.1313,7.6145,10.7212,0,501,1,1408,pure wirehair_encode() batch=512
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,4096,1408,5767168,tier2,4096,ok,72.218,73.861,0.1411,7.0896,9.9822,0,501,1,1408,pure wirehair_v2_encode() batch=512
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,4096,1408,5767168,tier2,4096,ok,8.723,9.214,0.1363,7.3369,10.3304,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,4096,1408,5767168,tier2,4096,ok,7.441,7.572,0.1163,8.6010,12.1102,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,16384,1408,23068672,tier2,16384,ok,79.228,82.333,0.1547,6.4624,9.0990,0,501,1,1408,pure wirehair_encode() batch=512
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,16384,1408,23068672,tier2,16384,ok,80.530,82.914,0.1573,6.3579,8.9519,0,501,1,1408,pure wirehair_v2_encode() batch=512
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,16384,1408,23068672,tier2,16384,ok,9.274,9.845,0.1449,6.9010,9.7166,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,16384,1408,23068672,tier2,16384,ok,9.815,10.165,0.1534,6.5206,9.1810,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,1408,1441792,tier3,131072,ok,52.528,55.853,0.1026,9.7472,13.7240,0,501,1,1408,pure wirehair_encode() batch=512
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,1408,1441792,tier3,131072,ok,64.747,67.200,0.1265,7.9077,11.1340,0,501,1,1408,pure wirehair_v2_encode() batch=512
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier3,131072,ok,6.981,7.101,0.1091,9.1677,12.9082,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier3,131072,ok,7.220,7.271,0.1128,8.8643,12.4809,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,1408,1441792,horizon_1b,1000000000,ok,55.963,58.057,0.1093,9.1489,12.8817,0,501,1,1408,pure wirehair_encode() batch=512
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,1408,1441792,horizon_1b,1000000000,ok,65.407,67.811,0.1277,7.8279,11.0217,0,501,1,1408,pure wirehair_v2_encode() batch=512
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,1408,1441792,horizon_1b,1000000000,ok,6.469,6.570,0.1011,9.8933,13.9298,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,1408,1441792,horizon_1b,1000000000,ok,6.240,6.340,0.0975,10.2564,14.4410,0,501,1,1408,scattered random IDs count=64
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,65536,67108864,tier2,1024,ok,1149.316,1227.365,8.9790,0.1114,7.2988,0,217,1,65536,pure wirehair_encode() batch=128
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,65536,67108864,tier2,1024,ok,1316.225,1511.298,10.2830,0.0972,6.3732,0,189,1,65536,pure wirehair_v2_encode() batch=128
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,65536,67108864,tier2,1024,ok,87.651,102.563,5.4782,0.1825,11.9631,0,501,1,65536,scattered random IDs count=16
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,65536,67108864,tier2,1024,ok,85.578,96.434,5.3486,0.1870,12.2529,0,501,1,65536,scattered random IDs count=16
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,4096,65536,268435456,tier2,4096,ok,1491.055,2518.954,11.6489,0.0858,5.6260,0,162,1,65536,pure wirehair_encode() batch=128
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,4096,65536,268435456,tier2,4096,ok,1564.881,1683.284,12.2256,0.0818,5.3605,0,160,1,65536,pure wirehair_v2_encode() batch=128
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,4096,65536,268435456,tier2,4096,ok,125.427,128.862,7.8392,0.1276,8.3601,0,501,1,65536,scattered random IDs count=16
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,4096,65536,268435456,tier2,4096,ok,117.786,120.881,7.3616,0.1358,8.9024,0,501,1,65536,scattered random IDs count=16
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol,1024,65536,67108864,horizon_1b,1000000000,ok,1018.776,1112.898,7.9592,0.1256,8.2340,0,242,1,65536,pure wirehair_encode() batch=128
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol,1024,65536,67108864,horizon_1b,1000000000,ok,1196.466,1601.398,9.3474,0.1070,7.0112,0,205,1,65536,pure wirehair_v2_encode() batch=128
+wirehair,wirehair_v1_reuse,avx512_gfni,emit_symbol_random,1024,65536,67108864,horizon_1b,1000000000,ok,81.532,96.604,5.0957,0.1962,12.8609,0,501,1,65536,scattered random IDs count=16
+wirehair,wirehair_v2_borrowed,avx512_gfni,emit_symbol_random,1024,65536,67108864,horizon_1b,1000000000,ok,100.050,117.996,6.2531,0.1599,10.4805,0,501,1,65536,scattered random IDs count=16
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,random_1pct,0,ok,833.299,859.923,0.8138,0.0000,1.7302,0,300,1,1408,erased_sys=4
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,random_1pct,0,ok,570.411,603.551,0.5570,0.0000,2.5276,0,437,1,1408,erased_sys=4
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,random_5pct,0,ok,835.137,870.468,0.8156,0.0000,1.7264,0,299,1,1408,erased_sys=57
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,random_5pct,0,ok,574.047,604.959,0.5606,0.0000,2.5116,0,435,1,1408,erased_sys=57
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,burst_20pct,0,ok,853.044,876.894,0.8331,0.0000,1.6902,0,293,1,1408,erased_sys=205
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,burst_20pct,0,ok,588.003,621.130,0.5742,0.0000,2.4520,0,424,1,1408,erased_sys=205
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,random_50pct,0,ok,885.557,915.307,0.8648,0.0000,1.6281,0,282,1,1408,erased_sys=507
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,random_50pct,0,ok,613.501,648.403,0.5991,0.0000,2.3501,0,406,1,1408,erased_sys=507
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,random_99pct,0,ok,920.980,937.722,0.8994,0.0000,1.5655,0,272,1,1408,erased_sys=1018
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,random_99pct,0,ok,698.253,727.259,0.6819,0.0000,2.0649,0,358,1,1408,erased_sys=1018
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,late_join_1m,1000000,ok,930.259,953.969,0.9085,0.0000,1.5499,0,269,1,1408,erased_sys=1024
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,late_join_1m,1000000,ok,1215.504,1385.430,1.1870,0.0000,1.1862,1,205,1,1408,erased_sys=1024
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,1408,1441792,late_join_1b,1000000000,ok,931.195,961.382,0.9094,0.0000,1.5483,0,268,1,1408,erased_sys=1024
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,1408,1441792,late_join_1b,1000000000,ok,712.699,739.297,0.6960,0.0000,2.0230,0,350,1,1408,erased_sys=1024
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,random_1pct,0,ok,3860.973,4421.178,0.9426,0.0000,1.4937,0,64,1,1408,erased_sys=31
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,random_1pct,0,ok,2624.517,2655.515,0.6408,0.0000,2.1974,0,96,1,1408,erased_sys=31
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,random_5pct,0,ok,4014.793,4039.040,0.9802,0.0000,1.4365,0,63,1,1408,erased_sys=198
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,random_5pct,0,ok,2518.529,2783.654,0.6149,0.0000,2.2899,0,99,1,1408,erased_sys=198
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,burst_20pct,0,ok,4081.502,4105.347,0.9965,0.0000,1.4130,0,62,1,1408,erased_sys=820
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,burst_20pct,0,ok,2587.502,2616.998,0.6317,0.0000,2.2289,0,97,1,1408,erased_sys=820
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,random_50pct,0,ok,4238.617,4261.030,1.0348,0.0000,1.3606,0,59,1,1408,erased_sys=2044
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,random_50pct,0,ok,2854.210,2933.075,0.6968,0.0000,2.0206,0,89,1,1408,erased_sys=2044
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,random_99pct,0,ok,4368.751,4413.438,1.0666,0.0000,1.3201,0,58,1,1408,erased_sys=4056
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,random_99pct,0,ok,3169.070,3189.875,0.7737,0.0000,1.8198,0,79,1,1408,erased_sys=4056
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,late_join_1m,1000000,ok,4463.888,4694.751,1.0898,0.0000,1.2920,0,56,1,1408,erased_sys=4096
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,late_join_1m,1000000,ok,3181.378,3967.162,0.7767,0.0000,1.8128,0,78,1,1408,erased_sys=4096
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,1408,5767168,late_join_1b,1000000000,ok,4272.688,4383.742,1.0431,0.0000,1.3498,0,59,1,1408,erased_sys=4096
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,1408,5767168,late_join_1b,1000000000,ok,3081.300,3109.337,0.7523,0.0000,1.8717,0,82,1,1408,erased_sys=4096
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,random_1pct,0,ok,25011.863,27337.440,1.5266,0.0000,0.9223,0,11,1,1408,erased_sys=154
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,random_1pct,0,ok,19582.789,19918.806,1.1952,0.0000,1.1780,0,13,1,1408,erased_sys=154
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,random_5pct,0,ok,26403.871,28294.332,1.6116,0.0000,0.8737,0,11,1,1408,erased_sys=816
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,random_5pct,0,ok,19963.397,20284.468,1.2185,0.0000,1.1555,0,13,1,1408,erased_sys=816
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,burst_20pct,0,ok,26950.897,27406.284,1.6450,0.0000,0.8560,0,11,1,1408,erased_sys=3277
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,burst_20pct,0,ok,18533.823,18629.777,1.1312,0.0000,1.2447,0,14,1,1408,erased_sys=3277
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,random_50pct,0,ok,30526.594,30774.548,1.8632,0.0000,0.7557,0,11,1,1408,erased_sys=8078
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,random_50pct,0,ok,20311.488,20581.047,1.2397,0.0000,1.1357,0,13,1,1408,erased_sys=8078
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,random_99pct,0,ok,29152.793,29330.852,1.7793,0.0000,0.7913,0,11,1,1408,erased_sys=16229
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,random_99pct,0,ok,20205.348,20709.038,1.2332,0.0000,1.1417,0,13,1,1408,erased_sys=16229
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,late_join_1m,1000000,ok,29931.215,30176.067,1.8269,0.0000,0.7707,0,11,1,1408,erased_sys=16384
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,late_join_1m,1000000,ok,20242.014,20497.246,1.2355,0.0000,1.1396,0,13,1,1408,erased_sys=16384
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,16384,1408,23068672,late_join_1b,1000000000,ok,28982.300,29316.354,1.7689,0.0000,0.7960,0,11,1,1408,erased_sys=16384
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,16384,1408,23068672,late_join_1b,1000000000,ok,20504.605,20530.821,1.2515,0.0000,1.1250,0,13,1,1408,erased_sys=16384
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,random_1pct,0,ok,51444.867,51556.711,50.2391,0.0000,1.3045,0,11,1,65536,erased_sys=4
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,random_1pct,0,ok,54222.023,54614.021,52.9512,0.0000,1.2377,0,11,1,65536,erased_sys=4
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,random_5pct,0,ok,52219.153,52606.090,50.9953,0.0000,1.2851,0,11,1,65536,erased_sys=57
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,random_5pct,0,ok,54508.991,54901.096,53.2314,0.0000,1.2312,0,11,1,65536,erased_sys=57
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,burst_20pct,0,ok,53468.558,53708.334,52.2154,0.0000,1.2551,0,11,1,65536,erased_sys=205
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,burst_20pct,0,ok,56094.707,56562.582,54.7800,0.0000,1.1963,0,11,1,65536,erased_sys=205
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,random_50pct,0,ok,56371.100,56587.385,55.0499,0.0000,1.1905,0,11,1,65536,erased_sys=507
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,random_50pct,0,ok,61549.129,62472.355,60.1066,0.0000,1.0903,0,11,1,65536,erased_sys=507
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,random_99pct,0,ok,59545.098,60031.781,58.1495,0.0000,1.1270,0,11,1,65536,erased_sys=1018
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,random_99pct,0,ok,62554.300,67248.306,61.0882,0.0000,1.0728,0,11,1,65536,erased_sys=1018
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,late_join_1m,1000000,ok,60194.127,60848.874,58.7833,0.0000,1.1149,0,11,1,65536,erased_sys=1024
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,late_join_1m,1000000,ok,63805.366,69655.154,62.3099,0.0000,1.0518,0,11,1,65536,erased_sys=1024
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,1024,65536,67108864,late_join_1b,1000000000,ok,59643.625,59717.151,58.2457,0.0000,1.1252,0,11,1,65536,erased_sys=1024
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,1024,65536,67108864,late_join_1b,1000000000,ok,63164.971,63916.122,61.6845,0.0000,1.0624,0,11,1,65536,erased_sys=1024
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,random_1pct,0,ok,222409.852,227539.573,54.2993,0.0000,1.2069,0,5,1,65536,erased_sys=31
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,random_1pct,0,ok,216117.940,216552.257,52.7632,0.0000,1.2421,0,5,1,65536,erased_sys=31
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,random_5pct,0,ok,225296.150,230292.555,55.0039,0.0000,1.1915,0,5,1,65536,erased_sys=198
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,random_5pct,0,ok,217913.731,217984.851,53.2016,0.0000,1.2318,0,5,1,65536,erased_sys=198
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,burst_20pct,0,ok,232298.742,232843.658,56.7136,0.0000,1.1556,0,5,1,65536,erased_sys=820
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,burst_20pct,0,ok,227285.869,233609.370,55.4897,0.0000,1.1810,0,5,1,65536,erased_sys=820
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,random_50pct,0,ok,247646.790,248927.770,60.4606,0.0000,1.0839,0,5,1,65536,erased_sys=2044
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,random_50pct,0,ok,239255.465,240148.226,58.4120,0.0000,1.1220,0,5,1,65536,erased_sys=2044
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,random_99pct,0,ok,266095.527,266576.511,64.9647,0.0000,1.0088,0,5,1,65536,erased_sys=4056
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,random_99pct,0,ok,261909.748,264086.284,63.9428,0.0000,1.0249,0,5,1,65536,erased_sys=4056
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,late_join_1m,1000000,ok,270797.575,271428.647,66.1127,0.0000,0.9913,0,5,1,65536,erased_sys=4096
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,late_join_1m,1000000,ok,261250.355,269156.317,63.7818,0.0000,1.0275,0,5,1,65536,erased_sys=4096
+wirehair,wirehair_v1_reuse,avx512_gfni,recovery,4096,65536,268435456,late_join_1b,1000000000,ok,276414.288,277826.245,67.4840,0.0000,0.9711,0,5,1,65536,erased_sys=4096
+wirehair,wirehair_v2_borrowed,avx512_gfni,recovery,4096,65536,268435456,late_join_1b,1000000000,ok,271413.413,273736.975,66.2630,0.0000,0.9890,0,5,1,65536,erased_sys=4096
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,64,1408,90112,plan_gen,0,ok,31.317,31.317,0.4893,0.0000,2.8774,0,1,1,1408,one-time SourceBlockEncodingPlan::generate(K)
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,64,1408,90112,with_plan,0,ok,15.593,18.097,0.2436,0.0000,5.7790,0,501,1,1408,SourceBlockEncoder::with_encoding_plan
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,1024,1408,1441792,plan_gen,0,ok,662.589,662.589,0.6471,0.0000,2.1760,0,1,1,1408,one-time SourceBlockEncodingPlan::generate(K)
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,1024,1408,1441792,with_plan,0,ok,312.957,329.662,0.3056,0.0000,4.6070,0,501,1,1408,SourceBlockEncoder::with_encoding_plan
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,4096,1408,5767168,plan_gen,0,ok,2830.084,2830.084,0.6909,0.0000,2.0378,0,1,1,1408,one-time SourceBlockEncodingPlan::generate(K)
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,4096,1408,5767168,with_plan,0,ok,1391.086,4393.195,0.3396,0.0000,4.1458,0,169,1,1408,SourceBlockEncoder::with_encoding_plan
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,16384,1408,23068672,plan_gen,0,ok,14430.689,14430.689,0.8808,0.0000,1.5986,0,1,1,1408,one-time SourceBlockEncodingPlan::generate(K)
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,16384,1408,23068672,with_plan,0,ok,10237.310,13378.713,0.6248,0.0000,2.2534,0,24,1,1408,SourceBlockEncoder::with_encoding_plan
 raptorq,cberner_raptorq_plan,avx512_gfni,setup,65536,1408,92274688,with_plan,0,unsupported_K,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,1408,RFC 6330 / cberner/raptorq max K = 56403
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,64,65536,4193792,with_plan,0,ok,1359.317,1379.121,21.2393,0.0000,3.0852,0,184,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); with_encoding_plan
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,1024,65536,67100672,with_plan,0,ok,62371.269,62670.095,60.9094,0.0000,1.0758,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); with_encoding_plan
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,4096,65536,268402688,with_plan,0,ok,293341.483,296943.346,71.6166,0.0000,0.9150,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); with_encoding_plan
-raptorq,cberner_raptorq_plan,avx512_gfni,setup,16384,65536,1073610752,with_plan,0,ok,1315132.421,1315960.456,80.2693,0.0000,0.8164,0,3,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); with_encoding_plan
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,64,65536,4193792,with_plan,0,ok,1356.255,4363.936,21.1915,0.0000,3.0922,0,178,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); with_encoding_plan
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,1024,65536,67100672,with_plan,0,ok,64932.038,65455.499,63.4102,0.0000,1.0334,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); with_encoding_plan
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,4096,65536,268402688,with_plan,0,ok,305596.455,318959.344,74.6085,0.0000,0.8783,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); with_encoding_plan
+raptorq,cberner_raptorq_plan,avx512_gfni,setup,16384,65536,1073610752,with_plan,0,ok,1342155.349,1382466.518,81.9187,0.0000,0.7999,0,3,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); with_encoding_plan
 raptorq,cberner_raptorq_plan,avx512_gfni,setup,65536,65536,4294967296,with_plan,0,unsupported_K,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,65536,RFC 6330 / cberner/raptorq max K = 56403
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,64,1408,90112,tier1,64,ok,20.301,21.632,0.1586,6.3051,8.8776,0,501,1,1408,pure repair_packets() batch=128
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,64,1408,90112,tier1,64,ok,10.706,11.687,0.1673,5.9780,8.4170,0,501,1,1408,scattered random ESIs count=64
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,1024,1408,1441792,tier2,1024,ok,101.251,104.565,0.1978,5.0567,7.1199,0,501,1,1408,pure repair_packets() batch=512
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier2,1024,ok,16.425,17.777,0.2566,3.8965,5.4863,0,501,1,1408,scattered random ESIs count=64
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,4096,1408,5767168,tier2,4096,ok,105.998,109.012,0.2070,4.8303,6.8010,0,501,1,1408,pure repair_packets() batch=512
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,4096,1408,5767168,tier2,4096,ok,25.268,26.830,0.3948,2.5328,3.5662,0,501,1,1408,scattered random ESIs count=64
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,16384,1408,23068672,tier2,16384,ok,126.529,145.848,0.2471,4.0465,5.6975,0,501,1,1408,pure repair_packets() batch=512
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,16384,1408,23068672,tier2,16384,ok,24.056,25.408,0.3759,2.6605,3.7459,0,501,1,1408,scattered random ESIs count=64
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,1024,1408,1441792,tier3,131072,ok,93.569,96.143,0.1828,5.4719,7.7044,0,501,1,1408,pure repair_packets() batch=512
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier3,131072,ok,16.094,17.536,0.2515,3.9766,5.5991,0,501,1,1408,scattered random ESIs count=64
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,64,1408,90112,tier1,64,ok,19.459,21.182,0.1520,6.5779,9.2617,0,501,1,1408,pure repair_packets() batch=128
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,64,1408,90112,tier1,64,ok,9.224,9.424,0.1441,6.9384,9.7693,0,501,1,1408,scattered random ESIs count=64
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,1024,1408,1441792,tier2,1024,ok,96.784,100.160,0.1890,5.2901,7.4485,0,501,1,1408,pure repair_packets() batch=512
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier2,1024,ok,14.932,16.174,0.2333,4.2861,6.0348,0,501,1,1408,scattered random ESIs count=64
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,4096,1408,5767168,tier2,4096,ok,103.344,106.639,0.2018,4.9543,6.9757,0,501,1,1408,pure repair_packets() batch=512
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,4096,1408,5767168,tier2,4096,ok,21.342,22.794,0.3335,2.9988,4.2223,0,501,1,1408,scattered random ESIs count=64
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,16384,1408,23068672,tier2,16384,ok,118.327,121.982,0.2311,4.3270,6.0924,0,501,1,1408,pure repair_packets() batch=512
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,16384,1408,23068672,tier2,16384,ok,22.373,23.826,0.3496,2.8606,4.0277,0,501,1,1408,scattered random ESIs count=64
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,1024,1408,1441792,tier3,131072,ok,89.293,93.259,0.1744,5.7339,8.0734,0,501,1,1408,pure repair_packets() batch=512
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,1024,1408,1441792,tier3,131072,ok,14.842,16.165,0.2319,4.3121,6.0714,0,501,1,1408,scattered random ESIs count=64
 raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,1024,1408,1441792,horizon_1b,1000000000,unsupported_horizon,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,1408,ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,1024,65536,67100672,tier2,1024,ok,1612.489,2098.903,12.5976,0.0794,5.2016,0,150,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); pure repair_packets() batch=128
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,1024,65536,67100672,tier2,1024,ok,109.554,111.817,6.8471,0.1460,9.5701,0,501,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); scattered random ESIs count=16
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,4096,65536,268402688,tier2,4096,ok,1753.084,1776.955,13.6960,0.0730,4.7845,0,143,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); pure repair_packets() batch=128
-raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,4096,65536,268402688,tier2,4096,ok,134.020,137.405,8.3763,0.1194,7.8231,0,501,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); scattered random ESIs count=16
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,1024,65536,67100672,tier2,1024,ok,1520.620,4551.305,11.8798,0.0842,5.5159,0,158,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); pure repair_packets() batch=128
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,1024,65536,67100672,tier2,1024,ok,111.456,131.486,6.9660,0.1436,9.4068,0,501,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); scattered random ESIs count=16
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,4096,65536,268402688,tier2,4096,ok,1884.849,4934.296,14.7254,0.0679,4.4500,0,128,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); pure repair_packets() batch=128
+raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol_random,4096,65536,268402688,tier2,4096,ok,132.948,153.569,8.3093,0.1203,7.8862,0,501,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); scattered random ESIs count=16
 raptorq,cberner_raptorq_plan,avx512_gfni,emit_symbol,1024,65536,67100672,horizon_1b,1000000000,unsupported_horizon,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,random_1pct,0,ok,1060.952,1077.230,1.0361,0.0000,1.3590,0,236,1,1408,erased_sys=4
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,random_5pct,0,ok,1070.186,1075.946,1.0451,0.0000,1.3472,0,234,1,1408,erased_sys=57
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,burst_20pct,0,ok,1082.590,1093.474,1.0572,0.0000,1.3318,0,232,1,1408,erased_sys=205
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,random_50pct,0,ok,1163.961,1172.364,1.1367,0.0000,1.2387,0,216,1,1408,erased_sys=507
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,random_99pct,0,ok,1208.468,1356.956,1.1801,0.0000,1.1931,0,208,1,1408,erased_sys=1018
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,late_join_1m,1000000,ok,1190.701,1197.449,1.1628,0.0000,1.2109,0,210,1,1408,erased_sys=1024
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,random_1pct,0,ok,1060.332,3344.816,1.0355,0.0000,1.3598,0,227,1,1408,erased_sys=4
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,random_5pct,0,ok,1069.817,3340.686,1.0447,0.0000,1.3477,0,226,1,1408,erased_sys=57
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,burst_20pct,0,ok,1067.879,3335.308,1.0429,0.0000,1.3501,0,226,1,1408,erased_sys=205
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,random_50pct,0,ok,1149.331,3903.144,1.1224,0.0000,1.2545,0,210,1,1408,erased_sys=507
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,random_99pct,0,ok,1206.901,4177.656,1.1786,0.0000,1.1946,0,201,1,1408,erased_sys=1018
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,late_join_1m,1000000,ok,1194.242,4137.359,1.1663,0.0000,1.2073,0,203,1,1408,erased_sys=1024
 raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,1408,1441792,late_join_1b,1000000000,unsupported_horizon,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,1408,ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,random_1pct,0,ok,4887.800,5817.091,1.1933,0.0000,1.1799,0,51,1,1408,erased_sys=31
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,random_5pct,0,ok,4925.306,5129.825,1.2025,0.0000,1.1709,0,51,1,1408,erased_sys=198
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,burst_20pct,0,ok,4951.545,5173.901,1.2089,0.0000,1.1647,0,51,1,1408,erased_sys=820
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,random_50pct,0,ok,5246.434,5301.839,1.2809,0.0000,1.0993,0,48,1,1408,erased_sys=2044
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,random_99pct,0,ok,5725.934,6582.290,1.3979,0.0000,1.0072,0,44,1,1408,erased_sys=4056
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,late_join_1m,1000000,ok,5556.026,5646.298,1.3565,0.0000,1.0380,0,46,1,1408,erased_sys=4096
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,random_1pct,0,ok,4968.646,8058.703,1.2130,0.0000,1.1607,0,49,1,1408,erased_sys=31
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,random_5pct,0,ok,4973.013,8020.877,1.2141,0.0000,1.1597,0,49,1,1408,erased_sys=198
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,burst_20pct,0,ok,5056.788,8129.906,1.2346,0.0000,1.1405,0,48,1,1408,erased_sys=820
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,random_50pct,0,ok,5276.340,8380.414,1.2882,0.0000,1.0930,0,46,1,1408,erased_sys=2044
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,random_99pct,0,ok,5766.913,8747.859,1.4079,0.0000,1.0000,0,42,1,1408,erased_sys=4056
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,late_join_1m,1000000,ok,5564.651,8740.939,1.3586,0.0000,1.0364,0,44,1,1408,erased_sys=4096
 raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,1408,5767168,late_join_1b,1000000000,unsupported_horizon,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,1408,ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,random_1pct,0,ok,33421.025,35009.664,2.0399,0.0000,0.6902,0,11,1,1408,erased_sys=154
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,random_5pct,0,ok,33399.102,33905.378,2.0385,0.0000,0.6907,0,11,1,1408,erased_sys=816
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,burst_20pct,0,ok,35198.435,35819.345,2.1483,0.0000,0.6554,0,11,1,1408,erased_sys=3277
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,random_50pct,0,ok,36812.893,37300.478,2.2469,0.0000,0.6266,0,11,1,1408,erased_sys=8078
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,random_99pct,0,ok,39829.402,40909.384,2.4310,0.0000,0.5792,0,11,1,1408,erased_sys=16229
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,late_join_1m,1000000,ok,40256.940,41017.754,2.4571,0.0000,0.5730,0,11,1,1408,erased_sys=16384
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,random_1pct,0,ok,34504.631,37668.435,2.1060,0.0000,0.6686,0,11,1,1408,erased_sys=154
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,random_5pct,0,ok,36358.830,37877.470,2.2192,0.0000,0.6345,0,11,1,1408,erased_sys=816
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,burst_20pct,0,ok,37189.950,40131.486,2.2699,0.0000,0.6203,0,11,1,1408,erased_sys=3277
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,random_50pct,0,ok,38005.077,41182.022,2.3196,0.0000,0.6070,0,11,1,1408,erased_sys=8078
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,random_99pct,0,ok,40816.573,43427.743,2.4912,0.0000,0.5652,0,11,1,1408,erased_sys=16229
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,late_join_1m,1000000,ok,40960.157,46996.491,2.5000,0.0000,0.5632,0,11,1,1408,erased_sys=16384
 raptorq,cberner_raptorq_plan,avx512_gfni,recovery,16384,1408,23068672,late_join_1b,1000000000,unsupported_horizon,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,1408,ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,random_1pct,0,ok,70737.940,76695.044,69.0800,0.0000,0.9486,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=4
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,random_5pct,0,ok,71298.036,72004.797,69.6270,0.0000,0.9411,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=57
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,burst_20pct,0,ok,73712.957,74260.566,71.9853,0.0000,0.9103,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=205
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,random_50pct,0,ok,77310.433,77612.303,75.4985,0.0000,0.8679,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=507
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,random_99pct,0,ok,82935.032,95667.691,80.9912,0.0000,0.8091,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=1018
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,late_join_1m,1000000,ok,82738.880,83464.488,80.7997,0.0000,0.8110,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=1024
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,random_1pct,0,ok,74358.448,75347.433,72.6157,0.0000,0.9024,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=4
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,random_5pct,0,ok,74912.535,75249.651,73.1568,0.0000,0.8957,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=57
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,burst_20pct,0,ok,77126.560,77273.832,75.3189,0.0000,0.8700,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=205
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,random_50pct,0,ok,80768.255,81188.414,78.8752,0.0000,0.8308,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=507
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,random_99pct,0,ok,83361.175,84043.274,81.4074,0.0000,0.8049,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=1018
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,late_join_1m,1000000,ok,82629.373,83436.062,80.6927,0.0000,0.8121,0,11,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=1024
 raptorq,cberner_raptorq_plan,avx512_gfni,recovery,1024,65536,67100672,late_join_1b,1000000000,unsupported_horizon,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,random_1pct,0,ok,318991.124,319789.031,77.8787,0.0000,0.8414,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=31
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,random_5pct,0,ok,310709.125,323449.320,75.8567,0.0000,0.8638,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=198
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,burst_20pct,0,ok,320944.122,331130.687,78.3555,0.0000,0.8363,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=820
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,random_50pct,0,ok,338281.893,347940.944,82.5884,0.0000,0.7934,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=2044
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,random_99pct,0,ok,363505.055,390181.659,88.7464,0.0000,0.7384,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=4056
-raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,late_join_1m,1000000,ok,359757.157,375425.105,87.8313,0.0000,0.7461,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=4096
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,random_1pct,0,ok,304798.743,306377.828,74.4138,0.0000,0.8806,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=31
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,random_5pct,0,ok,315012.819,323506.493,76.9074,0.0000,0.8520,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=198
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,burst_20pct,0,ok,325507.904,337941.052,79.4697,0.0000,0.8246,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=820
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,random_50pct,0,ok,338494.277,339574.902,82.6402,0.0000,0.7929,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=2044
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,random_99pct,0,ok,362724.914,378863.139,88.5559,0.0000,0.7400,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=4056
+raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,late_join_1m,1000000,ok,377694.397,379383.471,92.2105,0.0000,0.7106,0,5,1,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); erased_sys=4096
 raptorq,cberner_raptorq_plan,avx512_gfni,recovery,4096,65536,268402688,late_join_1b,1000000000,unsupported_horizon,0.000,0.000,0.0000,0.0000,0.0000,0,0,0,65528,effective_S=65528;RFC6330 u16 symbol_size cap: benchmarked at T=65528 (Al=8); ESI exceeds RFC 6330 24-bit limit (max_ESI=16777215)

@@ -219,7 +219,9 @@ static constexpr uint32_t kDiagLastBypassDualPacked = 26u;
 #if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
 static constexpr uint32_t kDiagDirectPacked = 27u;
 static constexpr uint32_t kDiagDirectPackedFallback = 28u;
-static constexpr uint32_t kFountainDiagCounterCount = 29u;
+static constexpr uint32_t kDiagFiberQuotient = 29u;
+static constexpr uint32_t kDiagOnGridAdjoint = 30u;
+static constexpr uint32_t kFountainDiagCounterCount = 31u;
 
 static std::atomic<bool> g_fountain_diag_enabled{false};
 static std::atomic<uint64_t> g_fountain_diag_counters[kFountainDiagCounterCount]{};
@@ -6355,7 +6357,7 @@ template <typename Traits>
                     built_par_trees = true;
                 } else {
                     uint8_t tok[4]{};
-                    parallel_for.run(static_cast<size_t>(m), [&](size_t cb, size_t ce) noexcept {
+                    capped_par_for.run(static_cast<size_t>(m), [&](size_t cb, size_t ce) noexcept {
                         for (size_t i = cb; i < ce; ++i) {
                             Workspace wsi = Workspace::from_external(t_buf[i], tree_need[i]);
                             tok[i] = poly::build_sparse_payload_tree_gf32_fused(
@@ -6379,7 +6381,7 @@ template <typename Traits>
                 }
             } else {
                 uint8_t tok[4]{};
-                parallel_for.run(static_cast<size_t>(m), [&](size_t cb, size_t ce) noexcept {
+                capped_par_for.run(static_cast<size_t>(m), [&](size_t cb, size_t ce) noexcept {
                     for (size_t i = cb; i < ce; ++i) {
                         Workspace wsi = Workspace::from_external(t_buf[i], tree_need[i]);
                         tok[i] = Traits::build_sparse_payload_tree(
@@ -6533,7 +6535,7 @@ template <typename Traits>
             Traits::lch_fft_scalar(fft_A[j], T, Elem{0u});
         };
         if (want_par && K >= 256u) {
-            parallel_for.run(static_cast<size_t>(m), [&](size_t cb, size_t ce) noexcept {
+            capped_par_for.run(static_cast<size_t>(m), [&](size_t cb, size_t ce) noexcept {
                 for (size_t j = cb; j < ce; ++j) {
                     eval_fft_a(static_cast<uint32_t>(j));
                 }
@@ -6544,11 +6546,21 @@ template <typename Traits>
             }
         }
 
+        const Workspace::Mark dg_mark = tmp_ws.mark();
+        uint32_t* dg_at_l0 = nullptr;
+        if constexpr (Traits::kTier == Tier::Tier32) {
+            if (num_ghost_blks > 0u) {
+                dg_at_l0 = tmp_ws.alloc<uint32_t>(e0);
+            }
+        }
         auto fill_c_range = [&](uint32_t a_begin, uint32_t a_end) noexcept {
             if constexpr (Traits::kTier == Tier::Tier32) {
                 for (uint32_t a = a_begin; a < a_end; ++a) {
                     const uint32_t l = L0[a];
                     const uint32_t dg = eval_ghost(l);
+                    if (dg_at_l0 != nullptr) {
+                        dg_at_l0[a] = dg;
+                    }
                     const uint32_t a0 = fft_A[0][l];
                     const uint32_t a1 = fft_A[1][l];
                     const uint32_t a2 = fft_A[2][l];
@@ -6599,7 +6611,7 @@ template <typename Traits>
         if (want_par && e0 >= 1024u) {
             const size_t chunks =
                 std::min<size_t>(static_cast<size_t>(eff_threads), static_cast<size_t>(e0));
-            parallel_for.run(chunks, [&](size_t cb, size_t ce) noexcept {
+            capped_par_for.run(chunks, [&](size_t cb, size_t ce) noexcept {
                 if (cb >= ce) return;
                 const size_t q = static_cast<size_t>(e0) / chunks;
                 const size_t r = static_cast<size_t>(e0) % chunks;
@@ -6613,60 +6625,114 @@ template <typename Traits>
 
         bool fast_full_deriv_done = false;
         if constexpr (Traits::kTier == Tier::Tier32) {
-            Workspace::Scope fd_scope(tmp_ws);
-            uint32_t* fd_out[4]{};
-            uint32_t* dg_tmp[4]{};
-            bool fd_alloc = true;
-            for (uint32_t i = 0u; i < m; ++i) {
-                fd_out[i] = tmp_ws.alloc<uint32_t>(d[i]);
-                dg_tmp[i] = (num_ghost_blks > 0u) ? tmp_ws.alloc<uint32_t>(d[i]) : nullptr;
-                if (!fd_out[i] || (num_ghost_blks > 0u && !dg_tmp[i])) {
-                    fd_alloc = false;
-                    break;
+            // R2-1A §4 On-Grid Adjoint Weights (sigma == 0 always; zero empty-coset search,
+            // zero shifted GF32 FFTs, zero off-grid eval_ghost on repairs).
+            if (num_ghost_blks == 0u || dg_at_l0 != nullptr) {
+                Workspace::Scope og_scope(tmp_ws);
+                uint32_t* fd_out[4]{};
+                bool og_alloc = true;
+                for (uint32_t i = 0u; i < m; ++i) {
+                    fd_out[i] = tmp_ws.alloc<uint32_t>(d[i]);
+                    if (!fd_out[i]) {
+                        og_alloc = false;
+                        break;
+                    }
+                }
+                if (og_alloc) {
+                    const poly::SparsePayloadTree<uint32_t>* tree_ptrs[4]{};
+                    const uint32_t* coord_ptrs[4]{};
+                    const uint32_t* fft_ptrs[4]{};
+                    for (uint32_t i = 0u; i < m; ++i) {
+                        tree_ptrs[i] = &out_trees[i];
+                        coord_ptrs[i] = u_coords + off[i];
+                        fft_ptrs[i] = fft_A[i];
+                    }
+                    if (poly::eval_ongrid_adjoint_weights_gf32_par(
+                            tree_ptrs, coord_ptrs, m, T, fft_ptrs, L0, e0, dg_at_l0, fd_out,
+                            tmp_ws, capped_par_for, eff_threads)) {
+                        if (want_par && K >= 1024u) {
+                            capped_par_for.run(static_cast<size_t>(m),
+                                               [&](size_t cb, size_t ce) noexcept {
+                                                   for (size_t i = cb; i < ce; ++i) {
+                                                       kt->batch_inv_gf32(fd_out[i], out_w_scale[i],
+                                                                          d[i]);
+                                                   }
+                                               });
+                        } else {
+                            for (uint32_t i = 0u; i < m; ++i) {
+                                kt->batch_inv_gf32(fd_out[i], out_w_scale[i], d[i]);
+                            }
+                        }
+                        if (want_par && K >= 256u) {
+                            out_ran_par_scalar = true;
+                        }
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+                        detail::fountain_diag_inc(detail::kDiagOnGridAdjoint);
+#endif
+                        fast_full_deriv_done = true;
+                    }
                 }
             }
-            if (fd_alloc) {
-                const poly::SparsePayloadTree<uint32_t>* tree_ptrs[4]{};
-                const uint32_t* fft_ptrs[4]{};
+            // Reclaim dg_at_l0 before legacy fallbacks so tight custom init_scratch never regresses.
+            tmp_ws.rewind(dg_mark);
+        }
+        if constexpr (Traits::kTier == Tier::Tier32) {
+            if (!fast_full_deriv_done) {
+                Workspace::Scope fd_scope(tmp_ws);
+                uint32_t* fd_out[4]{};
+                uint32_t* dg_tmp[4]{};
+                bool fd_alloc = true;
                 for (uint32_t i = 0u; i < m; ++i) {
-                    tree_ptrs[i] = &out_trees[i];
-                    fft_ptrs[i] = fft_A[i];
+                    fd_out[i] = tmp_ws.alloc<uint32_t>(d[i]);
+                    dg_tmp[i] = (num_ghost_blks > 0u) ? tmp_ws.alloc<uint32_t>(d[i]) : nullptr;
+                    if (!fd_out[i] || (num_ghost_blks > 0u && !dg_tmp[i])) {
+                        fd_alloc = false;
+                        break;
+                    }
                 }
-                if (poly::eval_full_product_deriv_multi_tree_gf32_par(
-                        tree_ptrs, m, T, fft_ptrs, fd_out, tmp_ws,
-                        capped_par_for, eff_threads)) {
-                    auto finish_one_fd = [&](uint32_t i) noexcept {
-                        const uint32_t di = d[i];
-                        if (num_ghost_blks > 0u) {
-                            const uint32_t* uc = u_coords + off[i];
-                            uint32_t* dg = dg_tmp[i];
-                            for (uint32_t r = 0u; r < di; ++r) {
-                                dg[r] = eval_ghost(uc[r]);
+                if (fd_alloc) {
+                    const poly::SparsePayloadTree<uint32_t>* tree_ptrs[4]{};
+                    const uint32_t* fft_ptrs[4]{};
+                    for (uint32_t i = 0u; i < m; ++i) {
+                        tree_ptrs[i] = &out_trees[i];
+                        fft_ptrs[i] = fft_A[i];
+                    }
+                    if (poly::eval_full_product_deriv_multi_tree_gf32_par(
+                            tree_ptrs, m, T, fft_ptrs, fd_out, tmp_ws,
+                            capped_par_for, eff_threads)) {
+                        auto finish_one_fd = [&](uint32_t i) noexcept {
+                            const uint32_t di = d[i];
+                            if (num_ghost_blks > 0u) {
+                                const uint32_t* uc = u_coords + off[i];
+                                uint32_t* dg = dg_tmp[i];
+                                for (uint32_t r = 0u; r < di; ++r) {
+                                    dg[r] = eval_ghost(uc[r]);
+                                }
+                                kt->mul_vec_gf32(fd_out[i], fd_out[i], dg, di);
                             }
-                            kt->mul_vec_gf32(fd_out[i], fd_out[i], dg, di);
-                        }
-                        kt->batch_inv_gf32(fd_out[i], out_w_scale[i], di);
-                    };
-                    if (want_par && K >= 256u) {
-                        if (K >= 1024u) {
-                            parallel_for.run(static_cast<size_t>(m),
-                                             [&](size_t cb, size_t ce) noexcept {
-                                                 for (size_t i = cb; i < ce; ++i) {
-                                                     finish_one_fd(static_cast<uint32_t>(i));
-                                                 }
-                                             });
+                            kt->batch_inv_gf32(fd_out[i], out_w_scale[i], di);
+                        };
+                        if (want_par && K >= 256u) {
+                            if (K >= 1024u) {
+                                capped_par_for.run(static_cast<size_t>(m),
+                                                   [&](size_t cb, size_t ce) noexcept {
+                                                       for (size_t i = cb; i < ce; ++i) {
+                                                           finish_one_fd(static_cast<uint32_t>(i));
+                                                       }
+                                                   });
+                            } else {
+                                for (uint32_t i = 0u; i < m; ++i) {
+                                    finish_one_fd(i);
+                                }
+                            }
+                            out_ran_par_scalar = true;
                         } else {
                             for (uint32_t i = 0u; i < m; ++i) {
                                 finish_one_fd(i);
                             }
                         }
-                        out_ran_par_scalar = true;
-                    } else {
-                        for (uint32_t i = 0u; i < m; ++i) {
-                            finish_one_fd(i);
-                        }
+                        fast_full_deriv_done = true;
                     }
-                    fast_full_deriv_done = true;
                 }
             }
         }
@@ -6805,8 +6871,8 @@ template <typename Traits>
                         for (uint32_t base = 0u; base < m && all_ok; base += par_wave) {
                             const uint32_t wcnt = std::min<uint32_t>(par_wave, m - base);
                             uint8_t wok[4]{};
-                            parallel_for.run(static_cast<size_t>(wcnt),
-                                             [&](size_t cb, size_t ce) noexcept {
+                            capped_par_for.run(static_cast<size_t>(wcnt),
+                                               [&](size_t cb, size_t ce) noexcept {
                                                  for (size_t s = cb; s < ce; ++s) {
                                                      const uint32_t idx =
                                                          base + static_cast<uint32_t>(s);
@@ -7463,7 +7529,7 @@ template <typename Traits>
                     built_par_trees = true;
                 } else {
                     uint8_t tree_ok[2] = {0u, 0u};
-                    parallel_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
+                    capped_par_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
                         for (size_t h = cb; h < ce; ++h) {
                             if (h == 0u) {
                                 Workspace ws_l = Workspace::from_external(lt_buf, lt_need);
@@ -7606,284 +7672,385 @@ template <typename Traits>
             }
         };
 
-        Elem* const A_L_deriv = tmp_ws.alloc<Elem>(deg_l);
-        Elem* const A_R_deriv = tmp_ws.alloc<Elem>(deg_r);
-        Elem* const A_R_at_L = tmp_ws.alloc<Elem>(deg_l);
-        Elem* const A_L_at_R = tmp_ws.alloc<Elem>(deg_r);
-        Elem* const den_L = tmp_ws.alloc<Elem>(deg_l);
-        Elem* const den_R = tmp_ws.alloc<Elem>(deg_r);
-        Elem* const eval_buf_L = tmp_ws.alloc<Elem>(T);
-        if (!A_L_deriv || !A_R_deriv || !A_R_at_L || !A_L_at_R ||
-            !den_L || !den_R || !eval_buf_L) {
-            return fail();
-        }
-
-        const size_t dpoly_l =
-            align_up((static_cast<size_t>(deg_l) + 1u) * sizeof(Elem), kWorkspaceAlignment);
-        const size_t dpoly_r =
-            align_up((static_cast<size_t>(deg_r) + 1u) * sizeof(Elem), kWorkspaceAlignment);
-        const size_t sub_l = poly::subproduct_tree_workspace_bytes(Traits::kTier, deg_l);
-        const size_t sub_r = poly::subproduct_tree_workspace_bytes(Traits::kTier, deg_r);
-        const size_t mp_deriv_l = poly::multipoint_eval_workspace_bytes(Traits::kTier, deg_l, deg_l);
-        const size_t mp_deriv_r = poly::multipoint_eval_workspace_bytes(Traits::kTier, deg_r, deg_r);
-        const size_t mp_cross_l = poly::multipoint_eval_workspace_bytes(
-            Traits::kTier, deg_l, static_cast<size_t>(deg_r) + 1u);
-        const size_t mp_cross_r = poly::multipoint_eval_workspace_bytes(
-            Traits::kTier, deg_r, static_cast<size_t>(deg_l) + 1u);
-        size_t deriv_need_l = 0u;
-        size_t deriv_need_r = 0u;
-        const bool par_sizes_ok =
-            !is_saturated_size(sub_l) && !is_saturated_size(sub_r) &&
-            !is_saturated_size(mp_deriv_l) && !is_saturated_size(mp_deriv_r) &&
-            !is_saturated_size(mp_cross_l) && !is_saturated_size(mp_cross_r) &&
-            add_checked(dpoly_l, mp_deriv_l, deriv_need_l) &&
-            add_checked(dpoly_r, mp_deriv_r, deriv_need_r);
-        size_t tmp_l = par_sizes_ok ? std::max({sub_l, mp_cross_l, deriv_need_l}) : size_t{0u};
-        size_t tmp_r = par_sizes_ok ? std::max({sub_r, mp_cross_r, deriv_need_r}) : size_t{0u};
+        bool ongrid_2way_done = false;
         if constexpr (Traits::kTier == Tier::Tier32) {
-            if (par_sizes_ok) {
-                const size_t min_8way_l = align_up(
-                    static_cast<size_t>(next_pow2(deg_l)) * size_t{10u} * sizeof(Elem) +
-                        size_t{8192u},
-                    kWorkspaceAlignment);
-                const size_t min_8way_r = align_up(
-                    static_cast<size_t>(next_pow2(deg_r)) * size_t{10u} * sizeof(Elem) +
-                        size_t{8192u},
-                    kWorkspaceAlignment);
-                tmp_l = std::max(tmp_l, min_8way_l);
-                tmp_r = std::max(tmp_r, min_8way_r);
+            if (T >= 4u && deg_l <= (T >> 1u) && deg_r <= (T >> 1u)) {
+                Workspace::Scope og_scope(tmp_ws);
+                uint32_t* const fft_l = tmp_ws.alloc<uint32_t>(T);
+                uint32_t* const fft_r = tmp_ws.alloc<uint32_t>(T);
+                uint32_t* const fd_l = tmp_ws.alloc<uint32_t>(deg_l);
+                uint32_t* const fd_r = tmp_ws.alloc<uint32_t>(deg_r);
+                uint32_t* const dg_l0 =
+                    (num_ghost_blks > 0u) ? tmp_ws.alloc<uint32_t>(e0) : nullptr;
+                if (fft_l && fft_r && fd_l && fd_r && (num_ghost_blks == 0u || dg_l0 != nullptr)) {
+                    auto eval_half_fft = [&](uint32_t h) noexcept {
+                        const auto& tr = (h == 0u) ? out_left_tree : out_right_tree;
+                        uint32_t* const dst = (h == 0u) ? fft_l : fft_r;
+                        const size_t len = tr.A_sp_len();
+                        std::memcpy(dst, tr.A_sp_poly(), len * sizeof(uint32_t));
+                        if (len < static_cast<size_t>(T)) {
+                            std::memset(dst + len, 0,
+                                        (static_cast<size_t>(T) - len) * sizeof(uint32_t));
+                        }
+                        Traits::lch_fft_scalar(dst, T, uint32_t{0u});
+                    };
+                    if (want_par && K >= 256u) {
+                        capped_par_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
+                            for (size_t h = cb; h < ce; ++h) {
+                                eval_half_fft(static_cast<uint32_t>(h));
+                            }
+                        });
+                    } else {
+                        eval_half_fft(0u);
+                        eval_half_fft(1u);
+                    }
+
+                    auto fill_2way_c = [&](uint32_t ab, uint32_t ae) noexcept {
+                        if (num_ghost_blks == 0u) {
+                            for (uint32_t a = ab; a < ae; ++a) {
+                                const uint32_t l = L0[a];
+                                c_L[a] = fft_r[l];
+                                c_R[a] = fft_l[l];
+                            }
+                        } else {
+                            for (uint32_t a = ab; a < ae; ++a) {
+                                const uint32_t l = L0[a];
+                                const uint32_t dg = eval_ghost(l);
+                                dg_l0[a] = dg;
+                                c_L[a] = gf32_mul_log_with_tables(dg, fft_r[l], *tbl16);
+                                c_R[a] = gf32_mul_log_with_tables(dg, fft_l[l], *tbl16);
+                            }
+                        }
+                    };
+                    if (want_par && e0 >= 1024u) {
+                        const size_t chunks = std::min<size_t>(static_cast<size_t>(eff_threads),
+                                                               static_cast<size_t>(e0));
+                        capped_par_for.run(chunks, [&](size_t cb, size_t ce) noexcept {
+                            if (cb >= ce) return;
+                            const size_t q = static_cast<size_t>(e0) / chunks;
+                            const size_t r = static_cast<size_t>(e0) % chunks;
+                            const uint32_t ab = static_cast<uint32_t>(cb * q + std::min(cb, r));
+                            const uint32_t ae = static_cast<uint32_t>(ce * q + std::min(ce, r));
+                            fill_2way_c(ab, ae);
+                        });
+                    } else {
+                        fill_2way_c(0u, e0);
+                    }
+
+                    const poly::SparsePayloadTree<uint32_t>* const tree_ptrs[2] = {
+                        &out_left_tree, &out_right_tree};
+                    const uint32_t* const coord_ptrs[2] = {u_coords, u_coords + deg_l};
+                    const uint32_t* const fft_ptrs[2] = {fft_l, fft_r};
+                    uint32_t* const fd_ptrs[2] = {fd_l, fd_r};
+                    if (poly::eval_ongrid_adjoint_weights_gf32_par(
+                            tree_ptrs, coord_ptrs, 2u, T, fft_ptrs, L0, e0, dg_l0, fd_ptrs,
+                            tmp_ws, capped_par_for, eff_threads)) {
+                        if (want_par && K >= 1024u) {
+                            capped_par_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
+                                for (size_t h = cb; h < ce; ++h) {
+                                    if (h == 0u) {
+                                        kt->batch_inv_gf32(fd_l, w_scale_L, deg_l);
+                                    } else {
+                                        kt->batch_inv_gf32(fd_r, w_scale_R, deg_r);
+                                    }
+                                }
+                            });
+                        } else {
+                            kt->batch_inv_gf32(fd_l, w_scale_L, deg_l);
+                            kt->batch_inv_gf32(fd_r, w_scale_R, deg_r);
+                        }
+                        if (want_par && K >= 256u) {
+                            out_ran_par_scalar = true;
+                        }
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+                        detail::fountain_diag_inc(detail::kDiagOnGridAdjoint);
+#endif
+                        ongrid_2way_done = true;
+                    }
+                }
             }
         }
-        if (want_par && K >= 256u && par_sizes_ok) {
-            Workspace::Scope par_eval_scope(tmp_ws);
-            size_t par_need = 0u;
-            if (aligned_add_checked(par_need, static_cast<size_t>(T) * sizeof(Elem)) &&
-                aligned_add_checked(par_need, tmp_l) &&
-                aligned_add_checked(par_need, tmp_r) &&
-                par_need <= aligned_remaining_bytes(tmp_ws)) {
-                Elem* const eval_buf_R = tmp_ws.alloc<Elem>(T);
-                uint8_t* const buf_l =
-                    static_cast<uint8_t*>(tmp_ws.alloc_bytes(tmp_l, kWorkspaceAlignment));
-                uint8_t* const buf_r =
-                    static_cast<uint8_t*>(tmp_ws.alloc_bytes(tmp_r, kWorkspaceAlignment));
-                if (eval_buf_R && buf_l && buf_r) {
-                    if constexpr (Traits::kTier == Tier::Tier32) {
-                        Workspace ws0 = Workspace::from_external(buf_l, tmp_l);
-                        Workspace ws1 = Workspace::from_external(buf_r, tmp_r);
-                        if (poly::eval_deriv_and_cross_two_trees_gf32_par(
-                                out_left_tree, out_right_tree, A_L_deriv, A_R_at_L, A_R_deriv,
-                                A_L_at_R, T, eval_buf_L, eval_buf_R, ws0, ws1, capped_par_for,
-                                eff_threads)) {
-                            if (K >= 1024u) {
-                                parallel_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
-                                    for (size_t h = cb; h < ce; ++h) {
-                                        if (h == 0u) {
-                                            finish_weight_denoms(den_L, A_L_deriv, A_R_at_L,
-                                                                 u_coords, deg_l, w_scale_L);
-                                        } else {
-                                            finish_weight_denoms(den_R, A_R_deriv, A_L_at_R,
-                                                                 u_coords + deg_l, deg_r,
-                                                                 w_scale_R);
+
+        if (!ongrid_2way_done) {
+            Elem* const A_L_deriv = tmp_ws.alloc<Elem>(deg_l);
+            Elem* const A_R_deriv = tmp_ws.alloc<Elem>(deg_r);
+            Elem* const A_R_at_L = tmp_ws.alloc<Elem>(deg_l);
+            Elem* const A_L_at_R = tmp_ws.alloc<Elem>(deg_r);
+            Elem* const den_L = tmp_ws.alloc<Elem>(deg_l);
+            Elem* const den_R = tmp_ws.alloc<Elem>(deg_r);
+            Elem* const eval_buf_L = tmp_ws.alloc<Elem>(T);
+            if (!A_L_deriv || !A_R_deriv || !A_R_at_L || !A_L_at_R ||
+                !den_L || !den_R || !eval_buf_L) {
+                return fail();
+            }
+
+            const size_t dpoly_l =
+                align_up((static_cast<size_t>(deg_l) + 1u) * sizeof(Elem), kWorkspaceAlignment);
+            const size_t dpoly_r =
+                align_up((static_cast<size_t>(deg_r) + 1u) * sizeof(Elem), kWorkspaceAlignment);
+            const size_t sub_l = poly::subproduct_tree_workspace_bytes(Traits::kTier, deg_l);
+            const size_t sub_r = poly::subproduct_tree_workspace_bytes(Traits::kTier, deg_r);
+            const size_t mp_deriv_l = poly::multipoint_eval_workspace_bytes(Traits::kTier, deg_l, deg_l);
+            const size_t mp_deriv_r = poly::multipoint_eval_workspace_bytes(Traits::kTier, deg_r, deg_r);
+            const size_t mp_cross_l = poly::multipoint_eval_workspace_bytes(
+                Traits::kTier, deg_l, static_cast<size_t>(deg_r) + 1u);
+            const size_t mp_cross_r = poly::multipoint_eval_workspace_bytes(
+                Traits::kTier, deg_r, static_cast<size_t>(deg_l) + 1u);
+            size_t deriv_need_l = 0u;
+            size_t deriv_need_r = 0u;
+            const bool par_sizes_ok =
+                !is_saturated_size(sub_l) && !is_saturated_size(sub_r) &&
+                !is_saturated_size(mp_deriv_l) && !is_saturated_size(mp_deriv_r) &&
+                !is_saturated_size(mp_cross_l) && !is_saturated_size(mp_cross_r) &&
+                add_checked(dpoly_l, mp_deriv_l, deriv_need_l) &&
+                add_checked(dpoly_r, mp_deriv_r, deriv_need_r);
+            size_t tmp_l = par_sizes_ok ? std::max({sub_l, mp_cross_l, deriv_need_l}) : size_t{0u};
+            size_t tmp_r = par_sizes_ok ? std::max({sub_r, mp_cross_r, deriv_need_r}) : size_t{0u};
+            if constexpr (Traits::kTier == Tier::Tier32) {
+                if (par_sizes_ok) {
+                    const size_t min_8way_l = align_up(
+                        static_cast<size_t>(next_pow2(deg_l)) * size_t{10u} * sizeof(Elem) +
+                            size_t{8192u},
+                        kWorkspaceAlignment);
+                    const size_t min_8way_r = align_up(
+                        static_cast<size_t>(next_pow2(deg_r)) * size_t{10u} * sizeof(Elem) +
+                            size_t{8192u},
+                        kWorkspaceAlignment);
+                    tmp_l = std::max(tmp_l, min_8way_l);
+                    tmp_r = std::max(tmp_r, min_8way_r);
+                }
+            }
+            if (want_par && K >= 256u && par_sizes_ok) {
+                Workspace::Scope par_eval_scope(tmp_ws);
+                size_t par_need = 0u;
+                if (aligned_add_checked(par_need, static_cast<size_t>(T) * sizeof(Elem)) &&
+                    aligned_add_checked(par_need, tmp_l) &&
+                    aligned_add_checked(par_need, tmp_r) &&
+                    par_need <= aligned_remaining_bytes(tmp_ws)) {
+                    Elem* const eval_buf_R = tmp_ws.alloc<Elem>(T);
+                    uint8_t* const buf_l =
+                        static_cast<uint8_t*>(tmp_ws.alloc_bytes(tmp_l, kWorkspaceAlignment));
+                    uint8_t* const buf_r =
+                        static_cast<uint8_t*>(tmp_ws.alloc_bytes(tmp_r, kWorkspaceAlignment));
+                    if (eval_buf_R && buf_l && buf_r) {
+                        if constexpr (Traits::kTier == Tier::Tier32) {
+                            Workspace ws0 = Workspace::from_external(buf_l, tmp_l);
+                            Workspace ws1 = Workspace::from_external(buf_r, tmp_r);
+                            if (poly::eval_deriv_and_cross_two_trees_gf32_par(
+                                    out_left_tree, out_right_tree, A_L_deriv, A_R_at_L, A_R_deriv,
+                                    A_L_at_R, T, eval_buf_L, eval_buf_R, ws0, ws1, capped_par_for,
+                                    eff_threads)) {
+                                if (K >= 1024u) {
+                                    capped_par_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
+                                        for (size_t h = cb; h < ce; ++h) {
+                                            if (h == 0u) {
+                                                finish_weight_denoms(den_L, A_L_deriv, A_R_at_L,
+                                                                     u_coords, deg_l, w_scale_L);
+                                            } else {
+                                                finish_weight_denoms(den_R, A_R_deriv, A_L_at_R,
+                                                                     u_coords + deg_l, deg_r,
+                                                                     w_scale_R);
+                                            }
                                         }
+                                    });
+                                } else {
+                                    finish_weight_denoms(den_L, A_L_deriv, A_R_at_L, u_coords, deg_l,
+                                                         w_scale_L);
+                                    finish_weight_denoms(den_R, A_R_deriv, A_L_at_R, u_coords + deg_l,
+                                                         deg_r, w_scale_R);
+                                }
+                                for (uint32_t a = 0u; a < e0; ++a) {
+                                    const uint32_t l = L0[a];
+                                    c_L[a] = eval_buf_R[l];
+                                    c_R[a] = eval_buf_L[l];
+                                }
+                                if (num_ghost_blks > 0u) {
+                                    for (uint32_t a = 0u; a < e0; ++a) {
+                                        eval_buf_L[a] = eval_ghost(L0[a]);
                                     }
-                                });
-                            } else {
-                                finish_weight_denoms(den_L, A_L_deriv, A_R_at_L, u_coords, deg_l,
-                                                     w_scale_L);
-                                finish_weight_denoms(den_R, A_R_deriv, A_L_at_R, u_coords + deg_l,
-                                                     deg_r, w_scale_R);
+                                    kt->mul_vec_gf32(c_L, c_L, eval_buf_L, e0);
+                                    kt->mul_vec_gf32(c_R, c_R, eval_buf_L, e0);
+                                }
+                                out_ran_par_scalar = true;
+                            }
+                        } else {
+                            uint8_t half_ok[2] = {1u, 1u};
+                            capped_par_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
+                                for (size_t h = cb; h < ce; ++h) {
+                                    if (h == 0u) {
+                                        Workspace ws0 = Workspace::from_external(buf_l, tmp_l);
+                                        {
+                                            Workspace::Scope s(ws0);
+                                            if (!Traits::eval_derivative_at_roots(
+                                                    out_left_tree.scalar_tree, A_L_deriv, ws0)) {
+                                                half_ok[0] = 0u;
+                                                continue;
+                                            }
+                                        }
+                                        {
+                                            Workspace::Scope s(ws0);
+                                            if (!Traits::eval_multipoint_with_tree(
+                                                    out_right_tree.A_sp_poly(),
+                                                    out_right_tree.A_sp_len(),
+                                                    out_left_tree.scalar_tree, A_R_at_L, ws0)) {
+                                                half_ok[0] = 0u;
+                                                continue;
+                                            }
+                                        }
+                                        const size_t len_l = out_left_tree.A_sp_len();
+                                        std::memcpy(eval_buf_L, out_left_tree.A_sp_poly(),
+                                                    len_l * sizeof(Elem));
+                                        if (len_l < static_cast<size_t>(T)) {
+                                            std::memset(eval_buf_L + len_l, 0,
+                                                        (static_cast<size_t>(T) - len_l) *
+                                                            sizeof(Elem));
+                                        }
+                                        Traits::lch_fft_scalar(eval_buf_L, T, Elem{0u});
+                                        finish_weight_denoms(den_L, A_L_deriv, A_R_at_L, u_coords,
+                                                             deg_l, w_scale_L);
+                                    } else {
+                                        Workspace ws1 = Workspace::from_external(buf_r, tmp_r);
+                                        {
+                                            Workspace::Scope s(ws1);
+                                            if (!Traits::eval_derivative_at_roots(
+                                                    out_right_tree.scalar_tree, A_R_deriv, ws1)) {
+                                                half_ok[1] = 0u;
+                                                continue;
+                                            }
+                                        }
+                                        {
+                                            Workspace::Scope s(ws1);
+                                            if (!Traits::eval_multipoint_with_tree(
+                                                    out_left_tree.A_sp_poly(),
+                                                    out_left_tree.A_sp_len(),
+                                                    out_right_tree.scalar_tree, A_L_at_R, ws1)) {
+                                                half_ok[1] = 0u;
+                                                continue;
+                                            }
+                                        }
+                                        const size_t len_r = out_right_tree.A_sp_len();
+                                        std::memcpy(eval_buf_R, out_right_tree.A_sp_poly(),
+                                                    len_r * sizeof(Elem));
+                                        if (len_r < static_cast<size_t>(T)) {
+                                            std::memset(eval_buf_R + len_r, 0,
+                                                        (static_cast<size_t>(T) - len_r) *
+                                                            sizeof(Elem));
+                                        }
+                                        Traits::lch_fft_scalar(eval_buf_R, T, Elem{0u});
+                                        finish_weight_denoms(den_R, A_R_deriv, A_L_at_R,
+                                                             u_coords + deg_l, deg_r, w_scale_R);
+                                    }
+                                }
+                            });
+                            if (half_ok[0] == 0u || half_ok[1] == 0u) {
+                                return fail();
                             }
                             for (uint32_t a = 0u; a < e0; ++a) {
                                 const uint32_t l = L0[a];
-                                c_L[a] = eval_buf_R[l];
-                                c_R[a] = eval_buf_L[l];
-                            }
-                            if (num_ghost_blks > 0u) {
-                                for (uint32_t a = 0u; a < e0; ++a) {
-                                    eval_buf_L[a] = eval_ghost(L0[a]);
-                                }
-                                kt->mul_vec_gf32(c_L, c_L, eval_buf_L, e0);
-                                kt->mul_vec_gf32(c_R, c_R, eval_buf_L, e0);
+                                const Elem dg_l = eval_ghost(l);
+                                c_L[a] = Traits::mul(dg_l, eval_buf_R[l]);
+                                c_R[a] = Traits::mul(dg_l, eval_buf_L[l]);
                             }
                             out_ran_par_scalar = true;
                         }
-                    } else {
-                        uint8_t half_ok[2] = {1u, 1u};
-                        parallel_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
-                            for (size_t h = cb; h < ce; ++h) {
-                                if (h == 0u) {
-                                    Workspace ws0 = Workspace::from_external(buf_l, tmp_l);
-                                    {
-                                        Workspace::Scope s(ws0);
-                                        if (!Traits::eval_derivative_at_roots(
-                                                out_left_tree.scalar_tree, A_L_deriv, ws0)) {
-                                            half_ok[0] = 0u;
-                                            continue;
-                                        }
-                                    }
-                                    {
-                                        Workspace::Scope s(ws0);
-                                        if (!Traits::eval_multipoint_with_tree(
-                                                out_right_tree.A_sp_poly(),
-                                                out_right_tree.A_sp_len(),
-                                                out_left_tree.scalar_tree, A_R_at_L, ws0)) {
-                                            half_ok[0] = 0u;
-                                            continue;
-                                        }
-                                    }
-                                    const size_t len_l = out_left_tree.A_sp_len();
-                                    std::memcpy(eval_buf_L, out_left_tree.A_sp_poly(),
-                                                len_l * sizeof(Elem));
-                                    if (len_l < static_cast<size_t>(T)) {
-                                        std::memset(eval_buf_L + len_l, 0,
-                                                    (static_cast<size_t>(T) - len_l) *
-                                                        sizeof(Elem));
-                                    }
-                                    Traits::lch_fft_scalar(eval_buf_L, T, Elem{0u});
-                                    finish_weight_denoms(den_L, A_L_deriv, A_R_at_L, u_coords,
-                                                         deg_l, w_scale_L);
-                                } else {
-                                    Workspace ws1 = Workspace::from_external(buf_r, tmp_r);
-                                    {
-                                        Workspace::Scope s(ws1);
-                                        if (!Traits::eval_derivative_at_roots(
-                                                out_right_tree.scalar_tree, A_R_deriv, ws1)) {
-                                            half_ok[1] = 0u;
-                                            continue;
-                                        }
-                                    }
-                                    {
-                                        Workspace::Scope s(ws1);
-                                        if (!Traits::eval_multipoint_with_tree(
-                                                out_left_tree.A_sp_poly(),
-                                                out_left_tree.A_sp_len(),
-                                                out_right_tree.scalar_tree, A_L_at_R, ws1)) {
-                                            half_ok[1] = 0u;
-                                            continue;
-                                        }
-                                    }
-                                    const size_t len_r = out_right_tree.A_sp_len();
-                                    std::memcpy(eval_buf_R, out_right_tree.A_sp_poly(),
-                                                len_r * sizeof(Elem));
-                                    if (len_r < static_cast<size_t>(T)) {
-                                        std::memset(eval_buf_R + len_r, 0,
-                                                    (static_cast<size_t>(T) - len_r) *
-                                                        sizeof(Elem));
-                                    }
-                                    Traits::lch_fft_scalar(eval_buf_R, T, Elem{0u});
-                                    finish_weight_denoms(den_R, A_R_deriv, A_L_at_R,
-                                                         u_coords + deg_l, deg_r, w_scale_R);
-                                }
-                            }
-                        });
-                        if (half_ok[0] == 0u || half_ok[1] == 0u) {
+                    }
+                }
+            }
+
+            if (!out_ran_par_scalar) {
+                if constexpr (Traits::kTier == Tier::Tier32) {
+                    {
+                        Workspace::Scope s(tmp_ws);
+                        if (!poly::eval_deriv_and_cross_with_sparse_tree_gf32(
+                                out_left_tree, out_right_tree.A_sp_poly(), out_right_tree.A_sp_len(),
+                                A_L_deriv, A_R_at_L, tmp_ws)) {
                             return fail();
                         }
-                        for (uint32_t a = 0u; a < e0; ++a) {
-                            const uint32_t l = L0[a];
-                            const Elem dg_l = eval_ghost(l);
-                            c_L[a] = Traits::mul(dg_l, eval_buf_R[l]);
-                            c_R[a] = Traits::mul(dg_l, eval_buf_L[l]);
+                    }
+                    {
+                        Workspace::Scope s(tmp_ws);
+                        if (!poly::eval_deriv_and_cross_with_sparse_tree_gf32(
+                                out_right_tree, out_left_tree.A_sp_poly(), out_left_tree.A_sp_len(),
+                                A_R_deriv, A_L_at_R, tmp_ws)) {
+                            return fail();
                         }
-                        out_ran_par_scalar = true;
+                    }
+                } else {
+                    {
+                        Workspace::Scope s(tmp_ws);
+                        if (!Traits::eval_derivative_at_roots(out_left_tree.scalar_tree, A_L_deriv,
+                                                              tmp_ws)) {
+                            return fail();
+                        }
+                    }
+                    {
+                        Workspace::Scope s(tmp_ws);
+                        if (!Traits::eval_derivative_at_roots(out_right_tree.scalar_tree, A_R_deriv,
+                                                              tmp_ws)) {
+                            return fail();
+                        }
+                    }
+                    {
+                        Workspace::Scope s(tmp_ws);
+                        if (!Traits::eval_multipoint_with_tree(out_right_tree.A_sp_poly(),
+                                                               out_right_tree.A_sp_len(),
+                                                               out_left_tree.scalar_tree, A_R_at_L,
+                                                               tmp_ws)) {
+                            return fail();
+                        }
+                    }
+                    {
+                        Workspace::Scope s(tmp_ws);
+                        if (!Traits::eval_multipoint_with_tree(out_left_tree.A_sp_poly(),
+                                                               out_left_tree.A_sp_len(),
+                                                               out_right_tree.scalar_tree, A_L_at_R,
+                                                               tmp_ws)) {
+                            return fail();
+                        }
                     }
                 }
-            }
-        }
 
-        if (!out_ran_par_scalar) {
-            if constexpr (Traits::kTier == Tier::Tier32) {
-                {
-                    Workspace::Scope s(tmp_ws);
-                    if (!poly::eval_deriv_and_cross_with_sparse_tree_gf32(
-                            out_left_tree, out_right_tree.A_sp_poly(), out_right_tree.A_sp_len(),
-                            A_L_deriv, A_R_at_L, tmp_ws)) {
-                        return fail();
-                    }
+                const size_t len_l = out_left_tree.A_sp_len();
+                std::memcpy(eval_buf_L, out_left_tree.A_sp_poly(), len_l * sizeof(Elem));
+                if (len_l < static_cast<size_t>(T)) {
+                    std::memset(eval_buf_L + len_l, 0,
+                                (static_cast<size_t>(T) - len_l) * sizeof(Elem));
                 }
-                {
-                    Workspace::Scope s(tmp_ws);
-                    if (!poly::eval_deriv_and_cross_with_sparse_tree_gf32(
-                            out_right_tree, out_left_tree.A_sp_poly(), out_left_tree.A_sp_len(),
-                            A_R_deriv, A_L_at_R, tmp_ws)) {
-                        return fail();
-                    }
-                }
-            } else {
-                {
-                    Workspace::Scope s(tmp_ws);
-                    if (!Traits::eval_derivative_at_roots(out_left_tree.scalar_tree, A_L_deriv,
-                                                          tmp_ws)) {
-                        return fail();
-                    }
-                }
-                {
-                    Workspace::Scope s(tmp_ws);
-                    if (!Traits::eval_derivative_at_roots(out_right_tree.scalar_tree, A_R_deriv,
-                                                          tmp_ws)) {
-                        return fail();
-                    }
-                }
-                {
-                    Workspace::Scope s(tmp_ws);
-                    if (!Traits::eval_multipoint_with_tree(out_right_tree.A_sp_poly(),
-                                                           out_right_tree.A_sp_len(),
-                                                           out_left_tree.scalar_tree, A_R_at_L,
-                                                           tmp_ws)) {
-                        return fail();
-                    }
-                }
-                {
-                    Workspace::Scope s(tmp_ws);
-                    if (!Traits::eval_multipoint_with_tree(out_left_tree.A_sp_poly(),
-                                                           out_left_tree.A_sp_len(),
-                                                           out_right_tree.scalar_tree, A_L_at_R,
-                                                           tmp_ws)) {
-                        return fail();
-                    }
-                }
-            }
-
-            const size_t len_l = out_left_tree.A_sp_len();
-            std::memcpy(eval_buf_L, out_left_tree.A_sp_poly(), len_l * sizeof(Elem));
-            if (len_l < static_cast<size_t>(T)) {
-                std::memset(eval_buf_L + len_l, 0,
-                            (static_cast<size_t>(T) - len_l) * sizeof(Elem));
-            }
-            Traits::lch_fft_scalar(eval_buf_L, T, Elem{0u});
-            for (uint32_t a = 0u; a < e0; ++a) {
-                c_R[a] = eval_buf_L[L0[a]];
-            }
-
-            const size_t len_r = out_right_tree.A_sp_len();
-            std::memcpy(eval_buf_L, out_right_tree.A_sp_poly(), len_r * sizeof(Elem));
-            if (len_r < static_cast<size_t>(T)) {
-                std::memset(eval_buf_L + len_r, 0,
-                            (static_cast<size_t>(T) - len_r) * sizeof(Elem));
-            }
-            Traits::lch_fft_scalar(eval_buf_L, T, Elem{0u});
-            if constexpr (Traits::kTier == Tier::Tier32) {
+                Traits::lch_fft_scalar(eval_buf_L, T, Elem{0u});
                 for (uint32_t a = 0u; a < e0; ++a) {
-                    c_L[a] = eval_buf_L[L0[a]];
+                    c_R[a] = eval_buf_L[L0[a]];
                 }
-                if (num_ghost_blks > 0u) {
+
+                const size_t len_r = out_right_tree.A_sp_len();
+                std::memcpy(eval_buf_L, out_right_tree.A_sp_poly(), len_r * sizeof(Elem));
+                if (len_r < static_cast<size_t>(T)) {
+                    std::memset(eval_buf_L + len_r, 0,
+                                (static_cast<size_t>(T) - len_r) * sizeof(Elem));
+                }
+                Traits::lch_fft_scalar(eval_buf_L, T, Elem{0u});
+                if constexpr (Traits::kTier == Tier::Tier32) {
                     for (uint32_t a = 0u; a < e0; ++a) {
-                        eval_buf_L[a] = eval_ghost(L0[a]);
+                        c_L[a] = eval_buf_L[L0[a]];
                     }
-                    kt->mul_vec_gf32(c_L, c_L, eval_buf_L, e0);
-                    kt->mul_vec_gf32(c_R, c_R, eval_buf_L, e0);
+                    if (num_ghost_blks > 0u) {
+                        for (uint32_t a = 0u; a < e0; ++a) {
+                            eval_buf_L[a] = eval_ghost(L0[a]);
+                        }
+                        kt->mul_vec_gf32(c_L, c_L, eval_buf_L, e0);
+                        kt->mul_vec_gf32(c_R, c_R, eval_buf_L, e0);
+                    }
+                } else {
+                    for (uint32_t a = 0u; a < e0; ++a) {
+                        const uint32_t l = L0[a];
+                        const Elem dg_l = eval_ghost(l);
+                        c_L[a] = Traits::mul(dg_l, eval_buf_L[l]);
+                        c_R[a] = Traits::mul(dg_l, c_R[a]);
+                    }
                 }
-            } else {
-                for (uint32_t a = 0u; a < e0; ++a) {
-                    const uint32_t l = L0[a];
-                    const Elem dg_l = eval_ghost(l);
-                    c_L[a] = Traits::mul(dg_l, eval_buf_L[l]);
-                    c_R[a] = Traits::mul(dg_l, c_R[a]);
-                }
-            }
 
-            finish_weight_denoms(den_L, A_L_deriv, A_R_at_L, u_coords, deg_l, w_scale_L);
-            finish_weight_denoms(den_R, A_R_deriv, A_L_at_R, u_coords + deg_l, deg_r, w_scale_R);
+                finish_weight_denoms(den_L, A_L_deriv, A_R_at_L, u_coords, deg_l, w_scale_L);
+                finish_weight_denoms(den_R, A_R_deriv, A_L_at_R, u_coords + deg_l, deg_r, w_scale_R);
+            }
         }
     }
 
@@ -9170,6 +9337,1014 @@ template <typename Traits>
     return true;
 }
 
+// R2-1A §5: Exact O(K) maximum aligned V_j-fiber detector (~3 ns early-exit on scattered/non-fiber).
+// Returns largest j in [2, 8] (b = 2^j in {4, 8, 16, 32, 64, 128, 256}) such that b divides K,
+// b <= T / 2, and BOTH S0 and sel_coords partition completely into aligned V_j-cosets [a, a + b).
+// Returns 0 immediately on any non-aligned run.
+[[nodiscard]] inline uint32_t detect_max_aligned_fiber_log(
+    uint32_t K,
+    uint32_t log_t,
+    const uint32_t* S0,
+    uint32_t num_sys,
+    const uint32_t* sel_coords,
+    uint32_t e0) noexcept {
+    if (log_t < 3u || (K & 3u) != 0u || (e0 & 3u) != 0u || (num_sys & 3u) != 0u || e0 < 4u) {
+        return 0u;
+    }
+    const uint32_t g_mask = K | e0 | num_sys;
+    uint32_t max_j = 0u;
+    while (((g_mask >> max_j) & 1u) == 0u && max_j < 8u && max_j + 1u < log_t) {
+        ++max_j;
+    }
+    if (max_j < 2u) {
+        return 0u;
+    }
+    uint32_t bad_bits = 0u;
+    auto scan_runs = [&](const uint32_t* arr, uint32_t n) noexcept -> bool {
+        uint32_t idx = 0u;
+        while (idx < n) {
+            const uint32_t start = arr[idx];
+            if ((start & 3u) != 0u) {
+                return false;
+            }
+            uint32_t end = idx + 1u;
+            while (end < n && arr[end] == arr[end - 1u] + 1u) {
+                ++end;
+            }
+            const uint32_t run_len = end - idx;
+            if ((run_len & 3u) != 0u) {
+                return false;
+            }
+            bad_bits |= start | run_len;
+            idx = end;
+        }
+        return true;
+    };
+    if (!scan_runs(S0, num_sys) || !scan_runs(sel_coords, e0)) {
+        return 0u;
+    }
+    uint32_t best_j = max_j;
+    while (best_j >= 2u && (bad_bits & ((uint32_t{1u} << best_j) - 1u)) != 0u) {
+        --best_j;
+    }
+    return (best_j >= 2u) ? best_j : 0u;
+}
+
+template <typename Traits>
+[[nodiscard]] inline uint32_t fiber_y_coord(uint32_t fiber_j, uint32_t coord) noexcept {
+    const uint32_t s_val = eval_s_omega_baseline(fiber_j, coord);
+    if constexpr (Traits::kTier == Tier::Tier8) {
+        return static_cast<uint32_t>(omega8_index(static_cast<uint8_t>(s_val)));
+    } else if constexpr (Traits::kTier == Tier::Tier16) {
+        return static_cast<uint32_t>(omega16_index(static_cast<uint16_t>(s_val)));
+    } else {
+        return omega32_index(s_val);
+    }
+}
+
+// R2-1A §5: Subspace-Fiber Quotient Interpolation for aligned V_j-coset burst traces (b = 2^j >= 4).
+// Writes P(X) = sum_{ell=0}^{b-1} X_bar_ell(X) * Q_ell(s_j(X)) with deg(Q_ell) < T / b
+// (where Q_ell = D_G * R_ell, deg(R_ell) < C = K / b; for pow2 K == T, D_G == 1 and deg(Q_ell) < C).
+// Since s_j(V_t) == V_{t-j} identically for every (j, t) and maps the shortening suffix [C, T/b)
+// to aligned dyadic blocks in V_{t-j}, the b polynomials Q_0..Q_{b-1} share ONE degree-C scalar
+// quotient solver (Direct Cauchy for C <= 32; Midpoint 2-Way + On-Grid Adjoint for C > 32)
+// bracketed by L1-hot b-point shifted IFFT (Stage 1) and FFT (Stage 3).
+// Rewinds ctx.scratch and returns false cleanly if workspace is insufficient.
+template <typename Traits>
+[[nodiscard]] bool decode_subspace_fiber_quotient(DecodeContext& ctx,
+                                                  uint32_t fiber_j) noexcept {
+    using Elem = typename Traits::Elem;
+    Workspace::Scope fiber_scope(*ctx.scratch);
+
+    const uint32_t K = ctx.st->k;
+    const uint32_t T = ctx.st->domain_t;
+    const uint32_t log_t = ctx.st->log_t;
+    const size_t L = ctx.st->plane_bytes;
+    const uint32_t e0 = ctx.e0;
+    const uint32_t num_sys = ctx.num_sys;
+
+    if (fiber_j < 2u || fiber_j > 8u || fiber_j >= log_t || L == 0u) {
+        return false;
+    }
+    const uint32_t b = uint32_t{1u} << fiber_j;
+    if ((K & (b - 1u)) != 0u || (e0 & (b - 1u)) != 0u || (num_sys & (b - 1u)) != 0u) {
+        return false;
+    }
+    const uint32_t C = K >> fiber_j;
+    const uint32_t Tb = T >> fiber_j;
+    const uint32_t log_tb = log_t - fiber_j;
+    const uint32_t c_sys = num_sys >> fiber_j;
+    const uint32_t c0 = e0 >> fiber_j;
+    if (C < 2u || Tb < 2u || c0 == 0u || c_sys + c0 != C) {
+        return false;
+    }
+
+    const uint64_t log_c = std::max<uint32_t>(1u, ceil_log2(C));
+    const uint64_t est_work = mul_sat_u64(
+        mul_sat_u64(static_cast<uint64_t>(K), static_cast<uint64_t>(L)),
+        mul_sat_u64(4ull, log_c * log_c + static_cast<uint64_t>(fiber_j) * 2ull));
+    const uint32_t eff_threads =
+        effective_sparse_parallel_threads(ctx, est_work, /*zero_barrier_slabs=*/true);
+    const bool want_par = (eff_threads > 1u);
+    CappedParallelFor capped_pf_adapter{ctx.parallel_for, eff_threads};
+    const ParallelForFn capped_par_for = capped_pf_adapter.fn();
+
+    // Assemble fiber descriptors and quotient coordinates in Y = s_j(X) space.
+    uint32_t* const S_f = (c_sys > 0u) ? ctx.scratch->alloc<uint32_t>(c_sys) : nullptr;
+    uint32_t* const L_f = ctx.scratch->alloc<uint32_t>(c0);
+    uint32_t* const R_base = ctx.scratch->alloc<uint32_t>(c0);
+    uint32_t* const U_Y = ctx.scratch->alloc<uint32_t>(C);
+    uint32_t* const L_Y = ctx.scratch->alloc<uint32_t>(c0);
+    if ((c_sys > 0u && !S_f) || !L_f || !R_base || !U_Y || !L_Y) {
+        return false;
+    }
+
+    for (uint32_t i = 0u; i < c_sys; ++i) {
+        const uint32_t base = ctx.S0[i * b];
+        S_f[i] = base >> fiber_j;
+        const uint32_t y_c = fiber_y_coord<Traits>(fiber_j, base);
+        if (y_c >= Tb) {
+            return false;
+        }
+        U_Y[i] = y_c;
+    }
+    for (uint32_t a = 0u; a < c0; ++a) {
+        const uint32_t base_l = ctx.L0[a * b];
+        L_f[a] = base_l >> fiber_j;
+        const uint32_t y_l = fiber_y_coord<Traits>(fiber_j, base_l);
+        if (y_l >= Tb) {
+            return false;
+        }
+        L_Y[a] = y_l;
+        const uint32_t base_r = ctx.sel_coords[a * b];
+        R_base[a] = base_r;
+        const uint32_t y_r = fiber_y_coord<Traits>(fiber_j, base_r);
+        if (y_r < Tb) {
+            return false;
+        }
+        U_Y[c_sys + a] = y_r;
+    }
+
+    // Aligned dyadic decomposition of shortened quotient zeros G_Y = q_idx([C, Tb)) subset V_{log_tb}.
+    uint32_t gy_b[32]{};
+    uint32_t gy_base[32]{};
+    uint32_t num_gy = 0u;
+    for (uint32_t cur = C; cur < Tb;) {
+        uint32_t r = 0u;
+        while (((cur & (uint32_t{1u} << r)) == 0u) && (cur + (uint32_t{2u} << r) <= Tb)) {
+            ++r;
+        }
+        const uint32_t q_cur = fiber_y_coord<Traits>(fiber_j, cur << fiber_j);
+        gy_b[num_gy] = r;
+        gy_base[num_gy] = q_cur & ~((uint32_t{1u} << r) - 1u);
+        ++num_gy;
+        cur += (uint32_t{1u} << r);
+    }
+
+    const Gf16LogExpTables* const tbl16 =
+        (Traits::kTier == Tier::Tier16 || Traits::kTier == Tier::Tier32)
+            ? &gf16_log_exp_tables()
+            : nullptr;
+    auto eval_ghost_y = [&](uint32_t y_coord) noexcept -> Elem {
+        if (num_gy == 0u) {
+            return Elem{1u};
+        }
+        if constexpr (Traits::kTier == Tier::Tier16 || Traits::kTier == Tier::Tier32) {
+            if (Tb <= 65536u && y_coord < 65536u) {
+                uint32_t log_sum = 0u;
+                for (uint32_t gi = 0u; gi < num_gy; ++gi) {
+                    const uint16_t f = static_cast<uint16_t>(
+                        eval_s_omega_baseline(gy_b[gi], y_coord ^ gy_base[gi]));
+                    if (f == 0u) {
+                        return Elem{0u};
+                    }
+                    log_sum += static_cast<uint32_t>(tbl16->log_table[f]);
+                }
+                return static_cast<Elem>(tbl16->exp_table[log_sum % kMod65535]);
+            }
+        }
+        if constexpr (Traits::kTier == Tier::Tier32) {
+            uint32_t prod = 1u;
+            for (uint32_t gi = 0u; gi < num_gy; ++gi) {
+                prod = gf32_mul_log_with_tables(
+                    prod, eval_s_omega_baseline(gy_b[gi], y_coord ^ gy_base[gi]), *tbl16);
+            }
+            return prod;
+        } else {
+            Elem prod = Elem{1u};
+            for (uint32_t gi = 0u; gi < num_gy; ++gi) {
+                prod = Traits::mul(prod, Traits::eval_s_coord(gy_b[gi], y_coord ^ gy_base[gi]));
+            }
+            return prod;
+        }
+    };
+
+    // Scalar Phase (degree C, amortized across all b fiber coefficients!).
+    const bool use_direct_cauchy = (C <= 32u);
+    Elem* mat_rm = nullptr;
+    const uint32_t deg_l = C >> 1u;
+    const uint32_t deg_r = C - deg_l;
+    poly::SparsePayloadTree<Elem> left_tree{};
+    poly::SparsePayloadTree<Elem> right_tree{};
+    Elem* w_scale_L = nullptr;
+    Elem* w_scale_R = nullptr;
+    Elem* c_L = nullptr;
+    Elem* c_R = nullptr;
+
+    if (use_direct_cauchy) {
+        const size_t mat_elems = static_cast<size_t>(c0) * static_cast<size_t>(C);
+        mat_rm = ctx.scratch->alloc<Elem>(mat_elems);
+        if (!mat_rm) {
+            return false;
+        }
+        Workspace::Scope sc_dir(*ctx.scratch);
+        Elem* const u_om = ctx.scratch->alloc<Elem>(C);
+        Elem* const l_om = ctx.scratch->alloc<Elem>(c0);
+        Elem* const hp_den = ctx.scratch->alloc<Elem>(C);
+        Elem* const inv_hp = ctx.scratch->alloc<Elem>(C);
+        Elem* const hy_l = ctx.scratch->alloc<Elem>(c0);
+        Elem* const diff_mat = ctx.scratch->alloc<Elem>(mat_elems);
+        if (!u_om || !l_om || !hp_den || !inv_hp || !hy_l || !diff_mat) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < C; ++i) {
+            u_om[i] = Traits::omega(U_Y[i]);
+        }
+        for (uint32_t a = 0u; a < c0; ++a) {
+            l_om[a] = Traits::omega(L_Y[a]);
+        }
+        for (uint32_t i = 0u; i < C; ++i) {
+            Elem p = eval_ghost_y(U_Y[i]);
+            const Elem ui = u_om[i];
+            for (uint32_t k = 0u; k < C; ++k) {
+                if (k == i) continue;
+                p = Traits::mul(p, static_cast<Elem>(ui ^ u_om[k]));
+            }
+            if (p == Elem{0u}) {
+                return false;
+            }
+            hp_den[i] = p;
+        }
+        Traits::batch_inv(hp_den, inv_hp, C);
+        for (uint32_t a = 0u; a < c0; ++a) {
+            const Elem la = l_om[a];
+            Elem p = eval_ghost_y(L_Y[a]);
+            Elem* const drow = diff_mat + static_cast<size_t>(a) * C;
+            for (uint32_t i = 0u; i < C; ++i) {
+                const Elem d_ai = static_cast<Elem>(la ^ u_om[i]);
+                if (d_ai == Elem{0u}) {
+                    return false;
+                }
+                drow[i] = d_ai;
+                p = Traits::mul(p, d_ai);
+            }
+            hy_l[a] = p;
+        }
+        Traits::batch_inv(diff_mat, mat_rm, mat_elems);
+        for (uint32_t a = 0u; a < c0; ++a) {
+            const Elem ha = hy_l[a];
+            Elem* const mrow = mat_rm + static_cast<size_t>(a) * C;
+            for (uint32_t i = 0u; i < C; ++i) {
+                mrow[i] = Traits::mul(mrow[i], Traits::mul(ha, inv_hp[i]));
+            }
+        }
+    } else {
+        if (deg_l == 0u || deg_r == 0u ||
+            static_cast<size_t>(deg_l) + 1u > static_cast<size_t>(Tb) ||
+            static_cast<size_t>(deg_r) + 1u > static_cast<size_t>(Tb)) {
+            return false;
+        }
+        const size_t lt_need = poly::sparse_payload_tree_workspace_bytes(Traits::kTier, deg_l);
+        const size_t rt_need = poly::sparse_payload_tree_workspace_bytes(Traits::kTier, deg_r);
+        bool built_par_trees = false;
+        if (want_par && C >= 256u && !is_saturated_size(lt_need) && !is_saturated_size(rt_need)) {
+            size_t both_need = 0u;
+            if (aligned_add_checked(both_need, lt_need) &&
+                aligned_add_checked(both_need, rt_need) &&
+                both_need + size_t{4096u} <= ctx.scratch->remaining()) {
+                const Workspace::Mark pm = ctx.scratch->mark();
+                uint8_t* const lb =
+                    static_cast<uint8_t*>(ctx.scratch->alloc_bytes(lt_need, kWorkspaceAlignment));
+                uint8_t* const rb =
+                    static_cast<uint8_t*>(ctx.scratch->alloc_bytes(rt_need, kWorkspaceAlignment));
+                if (lb && rb) {
+                    if constexpr (Traits::kTier == Tier::Tier32) {
+                        Workspace ws_l = Workspace::from_external(lb, lt_need);
+                        Workspace ws_r = Workspace::from_external(rb, rt_need);
+                        if (!poly::build_two_sparse_payload_trees_gf32_par(
+                                U_Y, deg_l, U_Y + deg_l, deg_r, left_tree, ws_l, right_tree, ws_r,
+                                capped_par_for, eff_threads)) {
+                            ctx.scratch->rewind(pm);
+                            return false;
+                        }
+                        built_par_trees = true;
+                    } else {
+                        uint8_t tok[2] = {0u, 0u};
+                        capped_par_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
+                            for (size_t h = cb; h < ce; ++h) {
+                                if (h == 0u) {
+                                    Workspace ws_l = Workspace::from_external(lb, lt_need);
+                                    tok[0] = Traits::build_sparse_payload_tree(U_Y, deg_l,
+                                                                               left_tree, ws_l)
+                                                 ? uint8_t{1u}
+                                                 : uint8_t{0u};
+                                } else {
+                                    Workspace ws_r = Workspace::from_external(rb, rt_need);
+                                    tok[1] = Traits::build_sparse_payload_tree(U_Y + deg_l, deg_r,
+                                                                               right_tree, ws_r)
+                                                 ? uint8_t{1u}
+                                                 : uint8_t{0u};
+                                }
+                            }
+                        });
+                        if (tok[0] == 0u || tok[1] == 0u) {
+                            ctx.scratch->rewind(pm);
+                            return false;
+                        }
+                        built_par_trees = true;
+                    }
+                } else {
+                    ctx.scratch->rewind(pm);
+                }
+            }
+        }
+        if (!built_par_trees) {
+            if constexpr (Traits::kTier == Tier::Tier32) {
+                if (!poly::build_sparse_payload_tree_gf32_fused(U_Y, deg_l, left_tree,
+                                                                *ctx.scratch) ||
+                    !poly::build_sparse_payload_tree_gf32_fused(U_Y + deg_l, deg_r, right_tree,
+                                                                *ctx.scratch)) {
+                    return false;
+                }
+            } else {
+                if (!Traits::build_sparse_payload_tree(U_Y, deg_l, left_tree, *ctx.scratch) ||
+                    !Traits::build_sparse_payload_tree(U_Y + deg_l, deg_r, right_tree,
+                                                       *ctx.scratch)) {
+                    return false;
+                }
+            }
+        }
+        if (!left_tree.valid() || !right_tree.valid() ||
+            left_tree.A_sp_len() != static_cast<size_t>(deg_l) + 1u ||
+            right_tree.A_sp_len() != static_cast<size_t>(deg_r) + 1u) {
+            return false;
+        }
+        w_scale_L = ctx.scratch->alloc<Elem>(deg_l);
+        w_scale_R = ctx.scratch->alloc<Elem>(deg_r);
+        c_L = ctx.scratch->alloc<Elem>(c0);
+        c_R = ctx.scratch->alloc<Elem>(c0);
+        if (!w_scale_L || !w_scale_R || !c_L || !c_R) {
+            return false;
+        }
+
+        // Transient scalar weight computation (reclaimed completely before Q_all allocation!).
+        Workspace::Scope sc_mid(*ctx.scratch);
+        Elem* const fft_l = ctx.scratch->alloc<Elem>(Tb);
+        Elem* const fft_r = ctx.scratch->alloc<Elem>(Tb);
+        if (!fft_l || !fft_r) {
+            return false;
+        }
+        auto fill_fft = [&](const poly::SparsePayloadTree<Elem>& tr, Elem* dst) noexcept {
+            const size_t len = tr.A_sp_len();
+            std::memcpy(dst, tr.A_sp_poly(), len * sizeof(Elem));
+            if (len < static_cast<size_t>(Tb)) {
+                std::memset(dst + len, 0, (static_cast<size_t>(Tb) - len) * sizeof(Elem));
+            }
+            Traits::lch_fft_scalar(dst, Tb, Elem{0u});
+        };
+        if (want_par && C >= 256u) {
+            capped_par_for.run(size_t{2u}, [&](size_t cb, size_t ce) noexcept {
+                for (size_t h = cb; h < ce; ++h) {
+                    if (h == 0u) {
+                        fill_fft(left_tree, fft_l);
+                    } else {
+                        fill_fft(right_tree, fft_r);
+                    }
+                }
+            });
+        } else {
+            fill_fft(left_tree, fft_l);
+            fill_fft(right_tree, fft_r);
+        }
+
+        Elem* dg_l0 = (num_gy > 0u) ? ctx.scratch->alloc<Elem>(c0) : nullptr;
+        if (num_gy > 0u && !dg_l0) {
+            return false;
+        }
+        for (uint32_t a = 0u; a < c0; ++a) {
+            const uint32_t ly = L_Y[a];
+            if (num_gy == 0u) {
+                c_L[a] = fft_r[ly];
+                c_R[a] = fft_l[ly];
+            } else {
+                const Elem dg = eval_ghost_y(ly);
+                dg_l0[a] = dg;
+                c_L[a] = Traits::mul(dg, fft_r[ly]);
+                c_R[a] = Traits::mul(dg, fft_l[ly]);
+            }
+        }
+
+        bool weights_done = false;
+        if constexpr (Traits::kTier == Tier::Tier32) {
+            if (Tb >= 4u && deg_l <= (Tb >> 1u) && deg_r <= (Tb >> 1u)) {
+                Workspace::Scope og_sc(*ctx.scratch);
+                uint32_t* const fd_l = ctx.scratch->alloc<uint32_t>(deg_l);
+                uint32_t* const fd_r = ctx.scratch->alloc<uint32_t>(deg_r);
+                if (fd_l && fd_r) {
+                    const poly::SparsePayloadTree<uint32_t>* const tps[2] = {
+                        &left_tree, &right_tree};
+                    const uint32_t* const cps[2] = {U_Y, U_Y + deg_l};
+                    const uint32_t* const fps[2] = {fft_l, fft_r};
+                    uint32_t* const ops[2] = {fd_l, fd_r};
+                    if (poly::eval_ongrid_adjoint_weights_gf32_par(
+                            tps, cps, 2u, Tb, fps, L_Y, c0, dg_l0, ops, *ctx.scratch,
+                            capped_par_for, eff_threads)) {
+                        ctx.kt->batch_inv_gf32(fd_l, w_scale_L, deg_l);
+                        ctx.kt->batch_inv_gf32(fd_r, w_scale_R, deg_r);
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+                        detail::fountain_diag_inc(detail::kDiagOnGridAdjoint);
+#endif
+                        weights_done = true;
+                    }
+                }
+            }
+        }
+        if (!weights_done) {
+            Elem* const d_l = ctx.scratch->alloc<Elem>(deg_l);
+            Elem* const d_r = ctx.scratch->alloc<Elem>(deg_r);
+            Elem* const c_at_l = ctx.scratch->alloc<Elem>(deg_l);
+            Elem* const c_at_r = ctx.scratch->alloc<Elem>(deg_r);
+            Elem* const den_l = ctx.scratch->alloc<Elem>(deg_l);
+            Elem* const den_r = ctx.scratch->alloc<Elem>(deg_r);
+            if (!d_l || !d_r || !c_at_l || !c_at_r || !den_l || !den_r) {
+                return false;
+            }
+            if constexpr (Traits::kTier == Tier::Tier32) {
+                {
+                    Workspace::Scope s(*ctx.scratch);
+                    if (!poly::eval_deriv_and_cross_with_sparse_tree_gf32(
+                            left_tree, right_tree.A_sp_poly(), right_tree.A_sp_len(), d_l, c_at_l,
+                            *ctx.scratch)) {
+                        return false;
+                    }
+                }
+                {
+                    Workspace::Scope s(*ctx.scratch);
+                    if (!poly::eval_deriv_and_cross_with_sparse_tree_gf32(
+                            right_tree, left_tree.A_sp_poly(), left_tree.A_sp_len(), d_r, c_at_r,
+                            *ctx.scratch)) {
+                        return false;
+                    }
+                }
+            } else {
+                {
+                    Workspace::Scope s(*ctx.scratch);
+                    if (!Traits::eval_derivative_at_roots(left_tree.scalar_tree, d_l, *ctx.scratch)) {
+                        return false;
+                    }
+                }
+                {
+                    Workspace::Scope s(*ctx.scratch);
+                    if (!Traits::eval_derivative_at_roots(right_tree.scalar_tree, d_r,
+                                                          *ctx.scratch)) {
+                        return false;
+                    }
+                }
+                {
+                    Workspace::Scope s(*ctx.scratch);
+                    if (!Traits::eval_multipoint_with_tree(
+                            right_tree.A_sp_poly(), right_tree.A_sp_len(), left_tree.scalar_tree,
+                            c_at_l, *ctx.scratch)) {
+                        return false;
+                    }
+                }
+                {
+                    Workspace::Scope s(*ctx.scratch);
+                    if (!Traits::eval_multipoint_with_tree(
+                            left_tree.A_sp_poly(), left_tree.A_sp_len(), right_tree.scalar_tree,
+                            c_at_r, *ctx.scratch)) {
+                        return false;
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < deg_l; ++i) {
+                den_l[i] = Traits::mul(eval_ghost_y(U_Y[i]), Traits::mul(d_l[i], c_at_l[i]));
+            }
+            for (uint32_t i = 0u; i < deg_r; ++i) {
+                den_r[i] =
+                    Traits::mul(eval_ghost_y(U_Y[deg_l + i]), Traits::mul(d_r[i], c_at_r[i]));
+            }
+            Traits::batch_inv(den_l, w_scale_L, deg_l);
+            Traits::batch_inv(den_r, w_scale_R, deg_r);
+        }
+    }
+
+    // Payload Phase: L3-hot column strips across [0, L) x plane group g in [0, kGroups).
+    constexpr uint32_t kGroups = Traits::kPlaneGroups;
+    constexpr size_t kPlanes = static_cast<size_t>(tier_planes(Traits::kTier));
+    constexpr size_t kPtrsPerLine =
+        std::max<size_t>(size_t{1u}, kWorkspaceAlignment / sizeof(uint8_t*));
+
+    const uint32_t half_tb = Tb >> 1u;
+    const uint32_t log_htb = (log_tb > 0u) ? (log_tb - 1u) : 0u;
+    bool need_upper_half_y = false;
+    for (uint32_t a = 0u; a < c0; ++a) {
+        if (L_Y[a] >= half_tb) {
+            need_upper_half_y = true;
+            break;
+        }
+    }
+    const bool use_rs_left = (!use_direct_cauchy) && (log_tb >= 1u) && (next_pow2(deg_l) == half_tb);
+    const bool use_rs_right =
+        (!use_direct_cauchy) && (log_tb >= 1u) && (next_pow2(deg_r) == half_tb);
+
+    // Choose L3-resident strip width (<= 16 MiB for Q_all) and horizontal packing factor `pack_b`.
+    constexpr size_t kTargetQAllBytes = size_t{16u} * 1024u * 1024u;
+    const size_t row_bytes_k = static_cast<size_t>(K) * kPlanes;
+    size_t w_strip = L;
+    if (row_bytes_k > 0u && L > kCacheLineBytes) {
+        const size_t l3_w = (kTargetQAllBytes / row_bytes_k) & ~size_t{63u};
+        w_strip = std::min<size_t>(L, std::max<size_t>(kCacheLineBytes, l3_w));
+    }
+
+    struct FiberLayout {
+        size_t w_strip = 0u;
+        size_t f_stride = 0u;
+        uint32_t pack_log = 0u;
+        uint32_t pack_b = 1u;
+        uint32_t num_chunks = 0u;
+        size_t pack_stride = 0u;
+        size_t q_plane_bytes = 0u;
+        size_t q_total_bytes = 0u;
+        size_t s13_plane_bytes = 0u;
+        size_t s2_buf_plane = 0u;
+        size_t s2_wr_plane = 0u;
+        size_t s2_acc_plane = 0u;
+        size_t per_merge_bytes = 0u;
+        size_t per_worker_data = 0u;
+        size_t workers = 1u;
+        size_t ptr_elems_per_w = 0u;
+        size_t all_ptr_elems = 0u;
+        size_t data_pool_bytes = 0u;
+    };
+
+    auto check_fiber_fit = [&](size_t cur_w, uint32_t cur_workers,
+                               FiberLayout& out) noexcept -> bool {
+        if (cur_w == 0u || cur_workers == 0u) {
+            return false;
+        }
+        const size_t f_stride = std::max<size_t>(kCacheLineBytes, align_up(cur_w, kCacheLineBytes));
+        uint32_t pack_log = 0u;
+        while (pack_log < fiber_j && (b >> (pack_log + 1u)) >= cur_workers &&
+               static_cast<size_t>(uint32_t{1u} << (pack_log + 1u)) * cur_w <= size_t{256u}) {
+            ++pack_log;
+        }
+        const uint32_t pack_b = uint32_t{1u} << pack_log;
+        const uint32_t num_chunks = b >> pack_log;
+        const size_t max_pack_w = static_cast<size_t>(pack_b) * cur_w;
+        const size_t pack_stride =
+            std::max<size_t>(kCacheLineBytes, align_up(max_pack_w, kCacheLineBytes));
+
+        size_t q_plane = 0u;
+        size_t q_total = 0u;
+        size_t s13_plane = 0u;
+        size_t s13_bytes = 0u;
+        if (!mul_checked(static_cast<size_t>(num_chunks) * static_cast<size_t>(C), pack_stride,
+                         q_plane) ||
+            !mul_checked(kPlanes, q_plane, q_total) ||
+            q_total > kTargetQAllBytes ||
+            !mul_checked(static_cast<size_t>(b), f_stride, s13_plane) ||
+            !mul_checked(kPlanes, s13_plane, s13_bytes)) {
+            return false;
+        }
+
+        size_t s2_buf_p = 0u;
+        size_t s2_wr_p = 0u;
+        size_t s2_acc_p = 0u;
+        size_t per_merge = 0u;
+        size_t s2_bytes = 0u;
+        size_t ptr_elems_w = 0u;
+        if (use_direct_cauchy) {
+            if (!mul_checked(static_cast<size_t>(c0), pack_stride, s2_acc_p) ||
+                !mul_checked(kPlanes, s2_acc_p, s2_bytes)) {
+                return false;
+            }
+            ptr_elems_w = align_up(kPlanes * (static_cast<size_t>(C) + static_cast<size_t>(c0)),
+                                   kPtrsPerLine);
+        } else {
+            const size_t rm_l =
+                poly::sparse_payload_merge_scratch_bytes(Traits::kTier, deg_l, max_pack_w);
+            const size_t rm_r =
+                poly::sparse_payload_merge_scratch_bytes(Traits::kTier, deg_r, max_pack_w);
+            if (is_saturated_size(rm_l) || is_saturated_size(rm_r)) {
+                return false;
+            }
+            const size_t rm = std::max(rm_l, rm_r);
+            if (rm > std::numeric_limits<size_t>::max() - (kWorkspaceAlignment - 1u)) {
+                return false;
+            }
+            per_merge = std::max<size_t>(kWorkspaceAlignment, align_up(rm, kWorkspaceAlignment));
+            size_t s2_planes_sum = 0u;
+            size_t s2_tile = 0u;
+            if (!mul_checked(static_cast<size_t>(Tb), pack_stride, s2_buf_p) ||
+                !mul_checked(static_cast<size_t>(deg_r), pack_stride, s2_wr_p) ||
+                !mul_checked(static_cast<size_t>(c0), pack_stride, s2_acc_p) ||
+                !add_checked(s2_buf_p, s2_wr_p, s2_planes_sum) ||
+                !add_checked(s2_planes_sum, s2_acc_p, s2_planes_sum) ||
+                !mul_checked(kPlanes, s2_planes_sum, s2_tile) ||
+                !aligned_add_checked(s2_bytes, s2_tile) ||
+                !aligned_add_checked(s2_bytes, per_merge)) {
+                return false;
+            }
+            ptr_elems_w = align_up(kPlanes * static_cast<size_t>(deg_r), kPtrsPerLine);
+        }
+
+        const size_t per_worker = align_up(std::max(s13_bytes, s2_bytes), kWorkspaceAlignment);
+        const size_t workers = static_cast<size_t>(cur_workers);
+        size_t data_pool = 0u;
+        size_t all_ptrs = 0u;
+        size_t ptr_bytes = 0u;
+        size_t total_req = 0u;
+        if (!mul_checked(workers, per_worker, data_pool) ||
+            !mul_checked(workers, ptr_elems_w, all_ptrs) ||
+            !mul_checked(all_ptrs, sizeof(uint8_t*), ptr_bytes) ||
+            !aligned_add_checked(total_req, q_total) ||
+            !aligned_add_checked(total_req, data_pool) ||
+            !aligned_add_checked(total_req, ptr_bytes) ||
+            !aligned_add_checked(total_req, workers) ||
+            !aligned_add_checked(total_req, size_t{256u}) ||
+            total_req > ctx.scratch->remaining()) {
+            return false;
+        }
+        out.w_strip = cur_w;
+        out.f_stride = f_stride;
+        out.pack_log = pack_log;
+        out.pack_b = pack_b;
+        out.num_chunks = num_chunks;
+        out.pack_stride = pack_stride;
+        out.q_plane_bytes = q_plane;
+        out.q_total_bytes = q_total;
+        out.s13_plane_bytes = s13_plane;
+        out.s2_buf_plane = s2_buf_p;
+        out.s2_wr_plane = s2_wr_p;
+        out.s2_acc_plane = s2_acc_p;
+        out.per_merge_bytes = per_merge;
+        out.per_worker_data = per_worker;
+        out.workers = workers;
+        out.ptr_elems_per_w = ptr_elems_w;
+        out.all_ptr_elems = all_ptrs;
+        out.data_pool_bytes = data_pool;
+        return true;
+    };
+
+    uint32_t cur_workers = want_par ? eff_threads : 1u;
+    FiberLayout lay{};
+    bool fits = check_fiber_fit(w_strip, cur_workers, lay);
+    while (!fits && w_strip > size_t{1u}) {
+        w_strip = (w_strip > kCacheLineBytes)
+                      ? std::max<size_t>(kCacheLineBytes, (w_strip / 2u) & ~size_t{63u})
+                      : (w_strip / 2u);
+        fits = check_fiber_fit(w_strip, cur_workers, lay);
+    }
+    while (!fits && cur_workers > 1u) {
+        cur_workers >>= 1u;
+        fits = check_fiber_fit(w_strip, cur_workers, lay);
+    }
+    if (!fits) {
+        return false;
+    }
+
+    // Pre-mutation infallibility check: once the strip loop begins, strip 0 writes into
+    // ctx.out_src_ptrs; verify every Stage 2 merge precondition up front so no strip can fail
+    // mid-flight (already guaranteed by check_fiber_fit + scalar tree validation).
+    if (!use_direct_cauchy) {
+        const size_t max_pack_w_chk = static_cast<size_t>(lay.pack_b) * lay.w_strip;
+        const size_t need_m_l =
+            poly::sparse_payload_merge_scratch_bytes(Traits::kTier, deg_l, max_pack_w_chk);
+        const size_t need_m_r =
+            poly::sparse_payload_merge_scratch_bytes(Traits::kTier, deg_r, max_pack_w_chk);
+        if (!left_tree.valid() || !right_tree.valid() ||
+            next_pow2(deg_l) > Tb || next_pow2(deg_r) > Tb ||
+            max_pack_w_chk > lay.pack_stride ||
+            lay.per_merge_bytes < std::max(need_m_l, need_m_r)) {
+            return false;
+        }
+    }
+
+    uint8_t* const q_pool =
+        static_cast<uint8_t*>(ctx.scratch->alloc_bytes(lay.q_total_bytes, kWorkspaceAlignment));
+    uint8_t* const worker_pool =
+        static_cast<uint8_t*>(ctx.scratch->alloc_bytes(lay.data_pool_bytes, kWorkspaceAlignment));
+    uint8_t** const ptr_pool = ctx.scratch->alloc<uint8_t*>(lay.all_ptr_elems);
+    uint8_t* const worker_ok = ctx.scratch->alloc<uint8_t>(lay.workers);
+    if (!q_pool || !worker_pool || !ptr_pool || !worker_ok) {
+        return false;
+    }
+
+    const size_t s2_tile_section =
+        align_up(kPlanes * (lay.s2_buf_plane + lay.s2_wr_plane + lay.s2_acc_plane),
+                 kWorkspaceAlignment);
+    const size_t chunk_stride_bytes = static_cast<size_t>(C) * lay.pack_stride;
+    const bool run_par = (lay.workers > 1u && want_par);
+
+    for (uint32_t g = 0u; g < kGroups; ++g) {
+        const uint32_t p0 = g * static_cast<uint32_t>(kPlanes);
+        uint8_t* q_all[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (size_t pl = 0u; pl < kPlanes; ++pl) {
+            q_all[p0 + pl] = q_pool + pl * lay.q_plane_bytes;
+        }
+
+        for (size_t sb = 0u; sb < L; sb += lay.w_strip) {
+            const size_t w = std::min<size_t>(lay.w_strip, L - sb);
+            const size_t pack_w_cur = static_cast<size_t>(lay.pack_b) * w;
+
+            // Stage 1: Shifted b-point IFFT on every received fiber i in [0, C).
+            auto run_stage1 = [&](size_t wid, uint32_t fi_begin, uint32_t fi_end) noexcept {
+                uint8_t* const wbase = worker_pool + wid * lay.per_worker_data;
+                uint8_t* fbuf[4] = {nullptr, nullptr, nullptr, nullptr};
+                for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                    fbuf[p0 + pl] = wbase + pl * lay.s13_plane_bytes;
+                }
+                for (uint32_t fi = fi_begin; fi < fi_end; ++fi) {
+                    uint32_t base_coord = 0u;
+                    if (fi < c_sys) {
+                        base_coord = S_f[fi] << fiber_j;
+                        for (uint32_t o = 0u; o < b; ++o) {
+                            load_src_tile<Traits>(ctx, fbuf, o, lay.f_stride, base_coord + o, g, sb,
+                                                  w);
+                        }
+                    } else {
+                        const uint32_t r_fi = fi - c_sys;
+                        base_coord = R_base[r_fi];
+                        const uint32_t sel_off = r_fi * b;
+                        for (uint32_t o = 0u; o < b; ++o) {
+                            load_rep_tile<Traits>(ctx, fbuf, o, lay.f_stride, sel_off + o, g, sb, w);
+                        }
+                    }
+                    Traits::ifft(*ctx.kt, fbuf, lay.f_stride, g, fiber_j, Traits::omega(base_coord),
+                                 0u, w);
+                    for (uint32_t ell = 0u; ell < b; ++ell) {
+                        const uint32_t ck = ell >> lay.pack_log;
+                        const uint32_t sub = ell & (lay.pack_b - 1u);
+                        const size_t q_off = static_cast<size_t>(ck) * chunk_stride_bytes +
+                                             static_cast<size_t>(fi) * lay.pack_stride +
+                                             static_cast<size_t>(sub) * w;
+                        const size_t f_off = static_cast<size_t>(ell) * lay.f_stride;
+                        for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                            std::memcpy(q_all[p0 + pl] + q_off, fbuf[p0 + pl] + f_off, w);
+                        }
+                    }
+                }
+            };
+
+            if (run_par && C > 1u) {
+                const size_t nthr = std::min<size_t>(lay.workers, static_cast<size_t>(C));
+                capped_par_for.run(nthr, [&](size_t cb, size_t ce) noexcept {
+                    if (cb >= ce) return;
+                    const size_t qq = static_cast<size_t>(C) / nthr;
+                    const size_t rr = static_cast<size_t>(C) % nthr;
+                    const uint32_t fb = static_cast<uint32_t>(cb * qq + std::min(cb, rr));
+                    const uint32_t fe = static_cast<uint32_t>(ce * qq + std::min(ce, rr));
+                    run_stage1(cb, fb, fe);
+                });
+            } else {
+                run_stage1(0u, 0u, C);
+            }
+
+            // Stage 2: Degree-C Quotient Interpolation across all `num_chunks` packed ell-chunks!
+            std::memset(worker_ok, 1, lay.workers);
+            auto run_stage2 = [&](size_t wid, uint32_t ck_begin, uint32_t ck_end) noexcept -> bool {
+                uint8_t* const wbase = worker_pool + wid * lay.per_worker_data;
+                uint8_t** const pbase = ptr_pool + wid * lay.ptr_elems_per_w;
+
+                if (use_direct_cauchy) {
+                    uint8_t* tmp_out[4] = {nullptr, nullptr, nullptr, nullptr};
+                    uint8_t** dptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                    const uint8_t** sptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                    uint8_t** pcur = pbase;
+                    for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                        tmp_out[p0 + pl] = wbase + pl * lay.s2_acc_plane;
+                        dptrs[p0 + pl] = pcur;
+                        pcur += c0;
+                        sptrs[p0 + pl] = const_cast<const uint8_t**>(pcur);
+                        pcur += C;
+                        for (uint32_t a = 0u; a < c0; ++a) {
+                            dptrs[p0 + pl][a] =
+                                tmp_out[p0 + pl] + static_cast<size_t>(a) * lay.pack_stride;
+                        }
+                    }
+                    for (uint32_t ck = ck_begin; ck < ck_end; ++ck) {
+                        const size_t ck_off = static_cast<size_t>(ck) * chunk_stride_bytes;
+                        for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                            const uint8_t* const qbase = q_all[p0 + pl] + ck_off;
+                            for (uint32_t i = 0u; i < C; ++i) {
+                                sptrs[p0 + pl][i] = qbase + static_cast<size_t>(i) * lay.pack_stride;
+                            }
+                        }
+                        Traits::matmul(*ctx.kt, dptrs, c0, sptrs, C, mat_rm, g, 0u, pack_w_cur,
+                                       false);
+                        for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                            uint8_t* const qbase = q_all[p0 + pl] + ck_off;
+                            for (uint32_t a = 0u; a < c0; ++a) {
+                                std::memcpy(qbase + static_cast<size_t>(a) * lay.pack_stride,
+                                            tmp_out[p0 + pl] +
+                                                static_cast<size_t>(a) * lay.pack_stride,
+                                            pack_w_cur);
+                            }
+                        }
+                    }
+                    return true;
+                }
+
+                // Case B: Midpoint 2-way SparsePayloadTree merge at degree C.
+                uint8_t* buf_Tb[4] = {nullptr, nullptr, nullptr, nullptr};
+                uint8_t* w_rows[4] = {nullptr, nullptr, nullptr, nullptr};
+                uint8_t* acc_out[4] = {nullptr, nullptr, nullptr, nullptr};
+                const uint8_t** w_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                uint8_t* cur = wbase;
+                for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                    buf_Tb[p0 + pl] = cur;
+                    cur += lay.s2_buf_plane;
+                }
+                for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                    w_rows[p0 + pl] = cur;
+                    cur += lay.s2_wr_plane;
+                }
+                for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                    acc_out[p0 + pl] = cur;
+                    cur += lay.s2_acc_plane;
+                }
+                for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                    w_ptrs[p0 + pl] =
+                        const_cast<const uint8_t**>(pbase + pl * static_cast<size_t>(deg_r));
+                    for (uint32_t r = 0u; r < deg_r; ++r) {
+                        w_ptrs[p0 + pl][r] = w_rows[p0 + pl] + static_cast<size_t>(r) * lay.pack_stride;
+                    }
+                }
+                Workspace merge_ws =
+                    Workspace::from_external(wbase + s2_tile_section, lay.per_merge_bytes);
+                const uint32_t dst_cap_tb = Tb;
+                const Elem shift_htb = Traits::omega(half_tb);
+                const size_t h_plane_bytes = static_cast<size_t>(half_tb) * lay.pack_stride;
+                uint8_t* up_Tb[4] = {nullptr, nullptr, nullptr, nullptr};
+                for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                    up_Tb[p0 + pl] = buf_Tb[p0 + pl] + h_plane_bytes;
+                }
+
+                auto eval_half = [&](const poly::SparsePayloadTree<Elem>& tr, uint32_t deg_h,
+                                     bool use_rs) noexcept -> bool {
+                    if (use_rs) {
+                        {
+                            Workspace::Scope ms(merge_ws);
+                            if (!Traits::merge_sparse_slab_root_spectrum(
+                                    *ctx.kt, tr, w_ptrs, buf_Tb, lay.pack_stride, g, 0u, pack_w_cur,
+                                    merge_ws, dst_cap_tb)) {
+                                return false;
+                            }
+                        }
+                        if (need_upper_half_y) {
+                            for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                                std::memcpy(up_Tb[p0 + pl], buf_Tb[p0 + pl], h_plane_bytes);
+                            }
+                            Traits::ifft(*ctx.kt, up_Tb, lay.pack_stride, g, log_htb, Elem{0u}, 0u,
+                                         pack_w_cur);
+                            Traits::fft(*ctx.kt, up_Tb, lay.pack_stride, g, log_htb, shift_htb, 0u,
+                                        pack_w_cur);
+                        }
+                    } else {
+                        {
+                            Workspace::Scope ms(merge_ws);
+                            if (!Traits::merge_sparse_slab(*ctx.kt, tr, w_ptrs, buf_Tb,
+                                                           lay.pack_stride, g, 0u, pack_w_cur,
+                                                           merge_ws, dst_cap_tb)) {
+                                return false;
+                            }
+                        }
+                        for (uint32_t r = deg_h; r < Tb; ++r) {
+                            Traits::zero_row(buf_Tb, r, lay.pack_stride, g, 0u, pack_w_cur);
+                        }
+                        Traits::fft(*ctx.kt, buf_Tb, lay.pack_stride, g, log_tb, Elem{0u}, 0u,
+                                    pack_w_cur);
+                    }
+                    return true;
+                };
+
+                const uint8_t* const cbuf[4] = {buf_Tb[0], buf_Tb[1], buf_Tb[2], buf_Tb[3]};
+                for (uint32_t ck = ck_begin; ck < ck_end; ++ck) {
+                    const size_t ck_off = static_cast<size_t>(ck) * chunk_stride_bytes;
+                    const uint8_t* q_ck[4] = {nullptr, nullptr, nullptr, nullptr};
+                    for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                        q_ck[p0 + pl] = q_all[p0 + pl] + ck_off;
+                    }
+                    // Left half
+                    for (uint32_t i = 0u; i < deg_l; ++i) {
+                        Traits::scale_row(*ctx.kt, w_rows, i, q_ck, i, lay.pack_stride, g,
+                                          w_scale_L[i], 0u, pack_w_cur);
+                    }
+                    if (!eval_half(left_tree, deg_l, use_rs_left)) {
+                        return false;
+                    }
+                    for (uint32_t a = 0u; a < c0; ++a) {
+                        Traits::scale_row(*ctx.kt, acc_out, a, cbuf, L_Y[a], lay.pack_stride, g,
+                                          c_L[a], 0u, pack_w_cur);
+                    }
+                    // Right half
+                    for (uint32_t i = 0u; i < deg_r; ++i) {
+                        Traits::scale_row(*ctx.kt, w_rows, i, q_ck, deg_l + i, lay.pack_stride, g,
+                                          w_scale_R[i], 0u, pack_w_cur);
+                    }
+                    if (!eval_half(right_tree, deg_r, use_rs_right)) {
+                        return false;
+                    }
+                    for (uint32_t a = 0u; a < c0; ++a) {
+                        Traits::mul_add_row(*ctx.kt, acc_out, a, cbuf, L_Y[a], lay.pack_stride, g,
+                                            c_R[a], 0u, pack_w_cur);
+                    }
+                    // Write c0 recovered quotient rows back into q_all[ck, 0..c0-1].
+                    for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                        uint8_t* const qbase = q_all[p0 + pl] + ck_off;
+                        for (uint32_t a = 0u; a < c0; ++a) {
+                            std::memcpy(qbase + static_cast<size_t>(a) * lay.pack_stride,
+                                        acc_out[p0 + pl] + static_cast<size_t>(a) * lay.pack_stride,
+                                        pack_w_cur);
+                        }
+                    }
+                }
+                return true;
+            };
+
+            if (run_par && lay.num_chunks > 1u) {
+                const size_t nthr =
+                    std::min<size_t>(lay.workers, static_cast<size_t>(lay.num_chunks));
+                capped_par_for.run(nthr, [&](size_t cb, size_t ce) noexcept {
+                    if (cb >= ce) return;
+                    const size_t qq = static_cast<size_t>(lay.num_chunks) / nthr;
+                    const size_t rr = static_cast<size_t>(lay.num_chunks) % nthr;
+                    const uint32_t ckb = static_cast<uint32_t>(cb * qq + std::min(cb, rr));
+                    const uint32_t cke = static_cast<uint32_t>(ce * qq + std::min(ce, rr));
+                    if (!run_stage2(cb, ckb, cke)) {
+                        worker_ok[cb] = 0u;
+                    }
+                });
+                for (size_t wi = 0u; wi < nthr; ++wi) {
+                    if (worker_ok[wi] == 0u) {
+                        return false;
+                    }
+                }
+            } else {
+                if (!run_stage2(0u, 0u, lay.num_chunks)) {
+                    return false;
+                }
+            }
+
+            // Stage 3: Shifted b-point FFT on every missing source fiber a in [0, c0) -> store out!
+            auto run_stage3 = [&](size_t wid, uint32_t fa_begin, uint32_t fa_end) noexcept {
+                uint8_t* const wbase = worker_pool + wid * lay.per_worker_data;
+                uint8_t* fbuf[4] = {nullptr, nullptr, nullptr, nullptr};
+                for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                    fbuf[p0 + pl] = wbase + pl * lay.s13_plane_bytes;
+                }
+                const uint8_t* const cfbuf[4] = {fbuf[0], fbuf[1], fbuf[2], fbuf[3]};
+                for (uint32_t fa = fa_begin; fa < fa_end; ++fa) {
+                    for (uint32_t ell = 0u; ell < b; ++ell) {
+                        const uint32_t ck = ell >> lay.pack_log;
+                        const uint32_t sub = ell & (lay.pack_b - 1u);
+                        const size_t q_off = static_cast<size_t>(ck) * chunk_stride_bytes +
+                                             static_cast<size_t>(fa) * lay.pack_stride +
+                                             static_cast<size_t>(sub) * w;
+                        const size_t f_off = static_cast<size_t>(ell) * lay.f_stride;
+                        for (size_t pl = 0u; pl < kPlanes; ++pl) {
+                            std::memcpy(fbuf[p0 + pl] + f_off, q_all[p0 + pl] + q_off, w);
+                        }
+                    }
+                    const uint32_t base_l = L_f[fa] << fiber_j;
+                    Traits::fft(*ctx.kt, fbuf, lay.f_stride, g, fiber_j, Traits::omega(base_l), 0u,
+                                w);
+                    for (uint32_t o = 0u; o < b; ++o) {
+                        store_out_tile<Traits>(ctx, ctx.out_src_ptrs[base_l + o], cfbuf, o,
+                                               lay.f_stride, g, sb, w);
+                    }
+                }
+            };
+
+            if (run_par && c0 > 1u) {
+                const size_t nthr = std::min<size_t>(lay.workers, static_cast<size_t>(c0));
+                capped_par_for.run(nthr, [&](size_t cb, size_t ce) noexcept {
+                    if (cb >= ce) return;
+                    const size_t qq = static_cast<size_t>(c0) / nthr;
+                    const size_t rr = static_cast<size_t>(c0) % nthr;
+                    const uint32_t fab = static_cast<uint32_t>(cb * qq + std::min(cb, rr));
+                    const uint32_t fae = static_cast<uint32_t>(ce * qq + std::min(ce, rr));
+                    run_stage3(cb, fab, fae);
+                });
+            } else {
+                run_stage3(0u, 0u, c0);
+            }
+        }
+    }
+    return true;
+}
+
 template <typename Traits>
 [[nodiscard]] bool build_swap_ratio_weights(
     uint32_t K,
@@ -9710,6 +10885,29 @@ template <typename Traits>
         }
         detail::fountain_diag_inc(detail::kDiagRegbFullFft);
         return Status::Ok;
+    }
+
+    // ------------------------------------------------------------------------
+    // R2-1A §5 Gate: Subspace-Fiber Quotient Interpolation for aligned V_j-coset
+    //                burst traces (b = 2^j >= 4 dividing K; ~3 ns early-exit on
+    //                uniform scattered / dense traces).
+    // ------------------------------------------------------------------------
+    if (ps == nullptr && !use_complete_block_fastpath &&
+        ctx.cfg->dense_block_min_packets == 0u &&
+        (ctx.num_dense_blocks == 0u || ctx.total_blocks >= 4u) &&
+        K >= 16u && e0 >= 4u) {
+        const uint32_t fiber_j = detect_max_aligned_fiber_log(
+            K, log_t, ctx.S0, num_sys, ctx.sel_coords, e0);
+        if (fiber_j >= 2u) {
+            for (uint32_t j = fiber_j; j >= 2u; --j) {
+                if (decode_subspace_fiber_quotient<Traits>(ctx, j)) {
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+                    detail::fountain_diag_inc(detail::kDiagFiberQuotient);
+#endif
+                    return Status::Ok;
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------------

@@ -55,6 +55,7 @@
 #include "cheetah_compiler.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1322,6 +1323,61 @@ void lch_ifft_scalar_t(T* buf, uint32_t size, T shift) noexcept {
     }
 }
 
+// Contiguous recursive zero-scratch in-place novel-basis formal derivative:
+// For H = floor_pow2(len - 1) < len <= 2*H, write P(X) = P_0(X) + s_k(X) P_1(X).
+// Since s_k'(X) == 1, P'(X) = (P_0'(X) ^ P_1(X)) + s_k(X) P_1'(X).
+// Every XOR span [0, tail) vs [H, H + tail) is strictly disjoint -> SIMD `kt.xor_buf`!
+template <typename T>
+inline void deriv_xor_elems_t(T* dst,
+                              const T* src,
+                              size_t count,
+                              const KernelTable& kt) noexcept {
+    static_assert(std::is_same_v<uint8_t, unsigned char>,
+                  "uint8_t must be unsigned char for byte-aliasing kt.xor_buf");
+    const size_t nbytes = count * sizeof(T);
+    if (nbytes >= 64u) {
+        kt.xor_buf(reinterpret_cast<uint8_t*>(dst),
+                   reinterpret_cast<const uint8_t*>(src), nbytes);
+        return;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        dst[i] = static_cast<T>(dst[i] ^ src[i]);
+    }
+}
+
+template <typename T>
+void deriv_novel_rec_t(T* poly, size_t len, const KernelTable& kt) noexcept {
+    if (len <= 1u) {
+        if (len == 1u) {
+            poly[0] = 0u;
+        }
+        return;
+    }
+    if (len == 2u) {
+        poly[0] = poly[1];
+        poly[1] = 0u;
+        return;
+    }
+    if (len == 4u) {
+        const T p1 = poly[1];
+        const T p2 = poly[2];
+        const T p3 = poly[3];
+        poly[0] = static_cast<T>(p1 ^ p2);
+        poly[1] = p3;
+        poly[2] = p3;
+        poly[3] = 0u;
+        return;
+    }
+    size_t H = size_t{1u};
+    while ((H << 1u) != 0u && (H << 1u) < len) {
+        H <<= 1u;
+    }
+    const size_t tail = len - H;
+    deriv_novel_rec_t(poly, H, kt);
+    deriv_xor_elems_t(poly, poly + H, tail, kt);
+    deriv_novel_rec_t(poly + H, tail, kt);
+}
+
 template <typename T>
 void deriv_novel_scalar_t(T* poly, size_t len) noexcept {
     if (!poly || len == 0u) {
@@ -1331,22 +1387,26 @@ void deriv_novel_scalar_t(T* poly, size_t len) noexcept {
         poly[0] = 0u;
         return;
     }
-    size_t max_bit = 1u;
-    while ((max_bit << 1u) != 0u && (max_bit << 1u) <= (len - 1u)) {
-        max_bit <<= 1u;
+    if (len == 2u) {
+        poly[0] = poly[1];
+        poly[1] = 0u;
+        return;
     }
-    for (size_t h = 0u; h < len; ++h) {
-        T acc = 0u;
-        for (size_t bit = 1u; bit != 0u && bit <= max_bit; bit <<= 1u) {
-            if ((h & bit) == 0u) {
-                const size_t idx = h | bit;
-                if (idx < len) {
-                    acc = static_cast<T>(acc ^ poly[idx]);
-                }
-            }
-        }
-        poly[h] = acc;
+    if (len == 4u) {
+        const T p1 = poly[1];
+        const T p2 = poly[2];
+        const T p3 = poly[3];
+        poly[0] = static_cast<T>(p1 ^ p2);
+        poly[1] = p3;
+        poly[2] = p3;
+        poly[3] = 0u;
+        return;
     }
+    if (len > std::numeric_limits<size_t>::max() / sizeof(T)) {
+        return;
+    }
+    const KernelTable& kt = get_kernels();
+    deriv_novel_rec_t(poly, len, kt);
 }
 
 template <typename T>
@@ -1396,172 +1456,522 @@ T eval_novel_single_t(const T* poly, size_t len, T x) noexcept {
     return acc;
 }
 
-// Pure-XOR in-place novel <-> monomial conversion via Lucas's theorem:
+// Pure-XOR in-place novel <-> monomial conversion via blocked Taylor / Lucas-Zeta
+// divide-and-conquer (EXP-7 / S6, +0 B scratch, -50.77% XOR count at N = 65,536):
 //   s_j(x) = x^{2^j} ^ XOR_{r < j : (r & j) == r} x^{2^r}.
+// Every span passed to `basis_xor_elems_t` is strictly disjoint (`L >= 1 => D >= 2 =>
+// q = half / D <= half / 2 <= shift = half - q`), so SIMD `KernelTable::xor_buf` is
+// 100% alias-free for contiguous spans >= 64 bytes while tiny leaf blocks (n <= 16)
+// run branchless register XORs with zero call overhead.
 template <typename T>
-void novel_to_monomial_t(T* c, size_t n) noexcept {
-    if (!c || n <= 2u || !is_pow2_size(n)) {
+inline void basis_xor_elems_t(T* dst,
+                              const T* src,
+                              size_t count,
+                              const KernelTable& kt) noexcept {
+    static_assert(std::is_same_v<uint8_t, unsigned char>,
+                  "uint8_t must be unsigned char for byte-aliasing kt.xor_buf");
+    const size_t nbytes = count * sizeof(T);
+    if (nbytes >= 64u) {
+        kt.xor_buf(reinterpret_cast<uint8_t*>(dst),
+                   reinterpret_cast<const uint8_t*>(src), nbytes);
         return;
     }
-    const uint32_t q = plain_ctz_size(n);
-    if (q > 32u) {
-        return;
+    for (size_t i = 0u; i < count; ++i) {
+        dst[i] = static_cast<T>(dst[i] ^ src[i]);
     }
-    for (uint32_t j = 1u; j < q; ++j) {
-        const size_t H = size_t{1u} << j;
-        const size_t step = H << 1u;
-        size_t shifts[32];
-        uint32_t cnt = 0u;
-        for (uint32_t r = 0u; r < j; ++r) {
-            if ((r & j) == r) {
-                shifts[cnt++] = size_t{1u} << r;
-            }
+}
+
+template <typename T>
+inline void c2m_leaf4_t(T* c) noexcept {
+    const T v2 = c[2];
+    const T v3 = c[3];
+    c[1] = static_cast<T>(c[1] ^ v2);
+    c[2] = static_cast<T>(v2 ^ v3);
+}
+
+template <typename T>
+inline void m2c_leaf4_t(T* c) noexcept {
+    const T v2 = static_cast<T>(c[2] ^ c[3]);
+    c[2] = v2;
+    c[1] = static_cast<T>(c[1] ^ v2);
+}
+
+template <typename T>
+inline void c2m_leaf8_t(T* c) noexcept {
+    c[1] = static_cast<T>(c[1] ^ c[2]);
+    c[2] = static_cast<T>(c[2] ^ c[3]);
+    c[5] = static_cast<T>(c[5] ^ c[6]);
+    c[6] = static_cast<T>(c[6] ^ c[7]);
+    c[1] = static_cast<T>(c[1] ^ c[4]);
+    c[2] = static_cast<T>(c[2] ^ c[5]);
+    c[3] = static_cast<T>(c[3] ^ c[6]);
+    c[4] = static_cast<T>(c[4] ^ c[7]);
+}
+
+template <typename T>
+inline void m2c_leaf8_t(T* c) noexcept {
+    c[4] = static_cast<T>(c[4] ^ c[7]);
+    c[1] = static_cast<T>(c[1] ^ c[4]);
+    c[2] = static_cast<T>(c[2] ^ c[5]);
+    c[3] = static_cast<T>(c[3] ^ c[6]);
+    c[2] = static_cast<T>(c[2] ^ c[3]);
+    c[1] = static_cast<T>(c[1] ^ c[2]);
+    c[6] = static_cast<T>(c[6] ^ c[7]);
+    c[5] = static_cast<T>(c[5] ^ c[6]);
+}
+
+template <typename T>
+inline void c2m_leaf16_t(T* c) noexcept {
+    if constexpr (std::endian::native == std::endian::little && sizeof(T) == 1u) {
+        uint64_t lo = 0u;
+        uint64_t hi = 0u;
+        std::memcpy(&lo, c, 8u);
+        std::memcpy(&hi, c + 8u, 8u);
+        lo ^= (lo >> 8u) & 0x0000FF000000FF00ull;
+        lo ^= (lo >> 8u) & 0x00FF000000FF0000ull;
+        hi ^= (hi >> 8u) & 0x0000FF000000FF00ull;
+        hi ^= (hi >> 8u) & 0x00FF000000FF0000ull;
+        lo ^= (hi << 32u);
+        hi ^= (hi >> 32u);
+        lo ^= ((lo >> 32u) << 8u);
+        hi ^= ((hi >> 32u) << 8u);
+        lo ^= (hi << 16u);
+        hi ^= (hi >> 48u);
+        std::memcpy(c, &lo, 8u);
+        std::memcpy(c + 8u, &hi, 8u);
+        return;
+    } else if constexpr (std::endian::native == std::endian::little && sizeof(T) == 2u) {
+        uint64_t w0 = 0u;
+        uint64_t w1 = 0u;
+        uint64_t w2 = 0u;
+        uint64_t w3 = 0u;
+        std::memcpy(&w0, c, 8u);
+        std::memcpy(&w1, c + 4u, 8u);
+        std::memcpy(&w2, c + 8u, 8u);
+        std::memcpy(&w3, c + 12u, 8u);
+        w0 ^= (w0 >> 16u) & 0x00000000FFFF0000ull;
+        w0 ^= (w0 >> 16u) & 0x0000FFFF00000000ull;
+        w1 ^= (w1 >> 16u) & 0x00000000FFFF0000ull;
+        w1 ^= (w1 >> 16u) & 0x0000FFFF00000000ull;
+        w2 ^= (w2 >> 16u) & 0x00000000FFFF0000ull;
+        w2 ^= (w2 >> 16u) & 0x0000FFFF00000000ull;
+        w3 ^= (w3 >> 16u) & 0x00000000FFFF0000ull;
+        w3 ^= (w3 >> 16u) & 0x0000FFFF00000000ull;
+        w1 ^= w2;
+        w2 ^= w3;
+        w0 ^= (w1 << 16u);
+        w1 ^= (w1 >> 48u);
+        w2 ^= (w3 << 16u);
+        w3 ^= (w3 >> 48u);
+        w0 ^= (w2 << 32u);
+        w1 ^= (w2 >> 32u) | (w3 << 32u);
+        w2 ^= (w3 >> 32u);
+        std::memcpy(c, &w0, 8u);
+        std::memcpy(c + 4u, &w1, 8u);
+        std::memcpy(c + 8u, &w2, 8u);
+        std::memcpy(c + 12u, &w3, 8u);
+        return;
+    } else if constexpr (std::endian::native == std::endian::little && sizeof(T) == 4u) {
+        uint64_t w0 = 0u;
+        uint64_t w1 = 0u;
+        uint64_t w2 = 0u;
+        uint64_t w3 = 0u;
+        uint64_t w4 = 0u;
+        uint64_t w5 = 0u;
+        uint64_t w6 = 0u;
+        uint64_t w7 = 0u;
+        std::memcpy(&w0, c, 8u);
+        std::memcpy(&w1, c + 2u, 8u);
+        std::memcpy(&w2, c + 4u, 8u);
+        std::memcpy(&w3, c + 6u, 8u);
+        std::memcpy(&w4, c + 8u, 8u);
+        std::memcpy(&w5, c + 10u, 8u);
+        std::memcpy(&w6, c + 12u, 8u);
+        std::memcpy(&w7, c + 14u, 8u);
+        w0 ^= (w1 << 32u);
+        w1 ^= (w1 >> 32u);
+        w2 ^= (w3 << 32u);
+        w3 ^= (w3 >> 32u);
+        w4 ^= (w5 << 32u);
+        w5 ^= (w5 >> 32u);
+        w6 ^= (w7 << 32u);
+        w7 ^= (w7 >> 32u);
+        w2 ^= w4;
+        w3 ^= w5;
+        w4 ^= w6;
+        w5 ^= w7;
+        w0 ^= (w2 << 32u);
+        w1 ^= (w2 >> 32u) | (w3 << 32u);
+        w2 ^= (w3 >> 32u);
+        w4 ^= (w6 << 32u);
+        w5 ^= (w6 >> 32u) | (w7 << 32u);
+        w6 ^= (w7 >> 32u);
+        w1 ^= w4;
+        w2 ^= w5;
+        w3 ^= w6;
+        w4 ^= w7;
+        std::memcpy(c, &w0, 8u);
+        std::memcpy(c + 2u, &w1, 8u);
+        std::memcpy(c + 4u, &w2, 8u);
+        std::memcpy(c + 6u, &w3, 8u);
+        std::memcpy(c + 8u, &w4, 8u);
+        std::memcpy(c + 10u, &w5, 8u);
+        std::memcpy(c + 12u, &w6, 8u);
+        std::memcpy(c + 14u, &w7, 8u);
+        return;
+    } else {
+        c2m_leaf4_t(c);
+        c2m_leaf4_t(c + 4u);
+        c2m_leaf4_t(c + 8u);
+        c2m_leaf4_t(c + 12u);
+        for (size_t i = 0u; i < 4u; ++i) {
+            c[4u + i] = static_cast<T>(c[4u + i] ^ c[8u + i]);
         }
-        if (cnt == 1u) {
-            // j is a power of 2 -> shifts[0] == 1; branchless and vectorizable on [0, H-1).
-            for (size_t base = 0u; base < n; base += step) {
-                T* blk = c + base;
-                for (size_t i = 0u; i + 1u < H; ++i) {
-                    blk[i + 1u] = static_cast<T>(blk[i + 1u] ^ blk[H + i]);
-                }
-                blk[H] = static_cast<T>(blk[H] ^ blk[H + H - 1u]);
-            }
-        } else if (cnt == 3u) {
-            const size_t s1 = shifts[1];
-            const size_t s2 = shifts[2];
-            for (size_t base = 0u; base < n; base += step) {
-                T* blk = c + base;
-                for (size_t i = 0u; i < H; ++i) {
-                    const T val = blk[H + i];
-                    if (val == 0u) {
-                        continue;
-                    }
-                    blk[i + 1u] = static_cast<T>(blk[i + 1u] ^ val);
-                    blk[i + s1] = static_cast<T>(blk[i + s1] ^ val);
-                    blk[i + s2] = static_cast<T>(blk[i + s2] ^ val);
-                }
-            }
-        } else if (cnt == 7u) {
-            const size_t s1 = shifts[1];
-            const size_t s2 = shifts[2];
-            const size_t s3 = shifts[3];
-            const size_t s4 = shifts[4];
-            const size_t s5 = shifts[5];
-            const size_t s6 = shifts[6];
-            for (size_t base = 0u; base < n; base += step) {
-                T* blk = c + base;
-                for (size_t i = 0u; i < H; ++i) {
-                    const T val = blk[H + i];
-                    if (val == 0u) {
-                        continue;
-                    }
-                    blk[i + 1u] = static_cast<T>(blk[i + 1u] ^ val);
-                    blk[i + s1] = static_cast<T>(blk[i + s1] ^ val);
-                    blk[i + s2] = static_cast<T>(blk[i + s2] ^ val);
-                    blk[i + s3] = static_cast<T>(blk[i + s3] ^ val);
-                    blk[i + s4] = static_cast<T>(blk[i + s4] ^ val);
-                    blk[i + s5] = static_cast<T>(blk[i + s5] ^ val);
-                    blk[i + s6] = static_cast<T>(blk[i + s6] ^ val);
-                }
-            }
-        } else {
-            for (size_t base = 0u; base < n; base += step) {
-                T* blk = c + base;
-                for (size_t i = 0u; i < H; ++i) {
-                    const T val = blk[H + i];
-                    if (val == 0u) {
-                        continue;
-                    }
-                    for (uint32_t m = 0u; m < cnt; ++m) {
-                        blk[i + shifts[m]] = static_cast<T>(blk[i + shifts[m]] ^ val);
-                    }
-                }
-            }
+        for (size_t i = 0u; i < 4u; ++i) {
+            c[8u + i] = static_cast<T>(c[8u + i] ^ c[12u + i]);
+        }
+        for (size_t i = 0u; i < 3u; ++i) {
+            c[1u + i] = static_cast<T>(c[1u + i] ^ c[4u + i]);
+        }
+        c[4] = static_cast<T>(c[4] ^ c[7]);
+        for (size_t i = 0u; i < 3u; ++i) {
+            c[9u + i] = static_cast<T>(c[9u + i] ^ c[12u + i]);
+        }
+        c[12] = static_cast<T>(c[12] ^ c[15]);
+        for (size_t i = 0u; i < 6u; ++i) {
+            c[2u + i] = static_cast<T>(c[2u + i] ^ c[8u + i]);
+        }
+        c[8] = static_cast<T>(c[8] ^ c[14]);
+        c[9] = static_cast<T>(c[9] ^ c[15]);
+    }
+}
+
+template <typename T>
+inline void m2c_leaf16_t(T* c) noexcept {
+    if constexpr (std::endian::native == std::endian::little && sizeof(T) == 1u) {
+        uint64_t lo = 0u;
+        uint64_t hi = 0u;
+        std::memcpy(&lo, c, 8u);
+        std::memcpy(&hi, c + 8u, 8u);
+        hi ^= (hi >> 48u);
+        lo ^= (hi << 16u);
+        lo ^= (lo >> 24u) & 0x000000FF00000000ull;
+        lo ^= (lo >> 24u) & 0x00000000FFFFFF00ull;
+        hi ^= (hi >> 24u) & 0x000000FF00000000ull;
+        hi ^= (hi >> 24u) & 0x00000000FFFFFF00ull;
+        hi ^= (hi >> 32u);
+        lo ^= (hi << 32u);
+        lo ^= (lo >> 8u) & 0x00FF000000FF0000ull;
+        lo ^= (lo >> 8u) & 0x0000FF000000FF00ull;
+        hi ^= (hi >> 8u) & 0x00FF000000FF0000ull;
+        hi ^= (hi >> 8u) & 0x0000FF000000FF00ull;
+        std::memcpy(c, &lo, 8u);
+        std::memcpy(c + 8u, &hi, 8u);
+        return;
+    } else if constexpr (std::endian::native == std::endian::little && sizeof(T) == 2u) {
+        uint64_t w0 = 0u;
+        uint64_t w1 = 0u;
+        uint64_t w2 = 0u;
+        uint64_t w3 = 0u;
+        std::memcpy(&w0, c, 8u);
+        std::memcpy(&w1, c + 4u, 8u);
+        std::memcpy(&w2, c + 8u, 8u);
+        std::memcpy(&w3, c + 12u, 8u);
+        w2 ^= (w3 >> 32u);
+        w1 ^= (w2 >> 32u) | (w3 << 32u);
+        w0 ^= (w2 << 32u);
+        w1 ^= (w1 >> 48u);
+        w0 ^= (w1 << 16u);
+        w3 ^= (w3 >> 48u);
+        w2 ^= (w3 << 16u);
+        w2 ^= w3;
+        w1 ^= w2;
+        w0 ^= (w0 >> 16u) & 0x0000FFFF00000000ull;
+        w0 ^= (w0 >> 16u) & 0x00000000FFFF0000ull;
+        w1 ^= (w1 >> 16u) & 0x0000FFFF00000000ull;
+        w1 ^= (w1 >> 16u) & 0x00000000FFFF0000ull;
+        w2 ^= (w2 >> 16u) & 0x0000FFFF00000000ull;
+        w2 ^= (w2 >> 16u) & 0x00000000FFFF0000ull;
+        w3 ^= (w3 >> 16u) & 0x0000FFFF00000000ull;
+        w3 ^= (w3 >> 16u) & 0x00000000FFFF0000ull;
+        std::memcpy(c, &w0, 8u);
+        std::memcpy(c + 4u, &w1, 8u);
+        std::memcpy(c + 8u, &w2, 8u);
+        std::memcpy(c + 12u, &w3, 8u);
+        return;
+    } else if constexpr (std::endian::native == std::endian::little && sizeof(T) == 4u) {
+        uint64_t w0 = 0u;
+        uint64_t w1 = 0u;
+        uint64_t w2 = 0u;
+        uint64_t w3 = 0u;
+        uint64_t w4 = 0u;
+        uint64_t w5 = 0u;
+        uint64_t w6 = 0u;
+        uint64_t w7 = 0u;
+        std::memcpy(&w0, c, 8u);
+        std::memcpy(&w1, c + 2u, 8u);
+        std::memcpy(&w2, c + 4u, 8u);
+        std::memcpy(&w3, c + 6u, 8u);
+        std::memcpy(&w4, c + 8u, 8u);
+        std::memcpy(&w5, c + 10u, 8u);
+        std::memcpy(&w6, c + 12u, 8u);
+        std::memcpy(&w7, c + 14u, 8u);
+        w4 ^= w7;
+        w3 ^= w6;
+        w2 ^= w5;
+        w1 ^= w4;
+        w2 ^= (w3 >> 32u);
+        w1 ^= (w2 >> 32u) | (w3 << 32u);
+        w0 ^= (w2 << 32u);
+        w6 ^= (w7 >> 32u);
+        w5 ^= (w6 >> 32u) | (w7 << 32u);
+        w4 ^= (w6 << 32u);
+        w4 ^= w6;
+        w5 ^= w7;
+        w2 ^= w4;
+        w3 ^= w5;
+        w1 ^= (w1 >> 32u);
+        w0 ^= (w1 << 32u);
+        w3 ^= (w3 >> 32u);
+        w2 ^= (w3 << 32u);
+        w5 ^= (w5 >> 32u);
+        w4 ^= (w5 << 32u);
+        w7 ^= (w7 >> 32u);
+        w6 ^= (w7 << 32u);
+        std::memcpy(c, &w0, 8u);
+        std::memcpy(c + 2u, &w1, 8u);
+        std::memcpy(c + 4u, &w2, 8u);
+        std::memcpy(c + 6u, &w3, 8u);
+        std::memcpy(c + 8u, &w4, 8u);
+        std::memcpy(c + 10u, &w5, 8u);
+        std::memcpy(c + 12u, &w6, 8u);
+        std::memcpy(c + 14u, &w7, 8u);
+        return;
+    } else {
+        c[8] = static_cast<T>(c[8] ^ c[14]);
+        c[9] = static_cast<T>(c[9] ^ c[15]);
+        for (size_t i = 0u; i < 6u; ++i) {
+            c[2u + i] = static_cast<T>(c[2u + i] ^ c[8u + i]);
+        }
+        c[4] = static_cast<T>(c[4] ^ c[7]);
+        for (size_t i = 0u; i < 3u; ++i) {
+            c[1u + i] = static_cast<T>(c[1u + i] ^ c[4u + i]);
+        }
+        c[12] = static_cast<T>(c[12] ^ c[15]);
+        for (size_t i = 0u; i < 3u; ++i) {
+            c[9u + i] = static_cast<T>(c[9u + i] ^ c[12u + i]);
+        }
+        for (size_t i = 0u; i < 4u; ++i) {
+            c[8u + i] = static_cast<T>(c[8u + i] ^ c[12u + i]);
+        }
+        for (size_t i = 0u; i < 4u; ++i) {
+            c[4u + i] = static_cast<T>(c[4u + i] ^ c[8u + i]);
+        }
+        m2c_leaf4_t(c);
+        m2c_leaf4_t(c + 4u);
+        m2c_leaf4_t(c + 8u);
+        m2c_leaf4_t(c + 12u);
+    }
+}
+
+template <typename T>
+void taylor_expand_blocked_t(T* base,
+                             size_t blk_elems,
+                             size_t n,
+                             size_t D,
+                             const KernelTable& kt) noexcept {
+    if (n <= D) {
+        return;
+    }
+    const size_t half = n >> 1u;
+    const size_t q = half / D;
+    const size_t shift = half - q;
+    basis_xor_elems_t(base + half * blk_elems, base + (half + shift) * blk_elems,
+                      q * blk_elems, kt);
+    basis_xor_elems_t(base + q * blk_elems, base + half * blk_elems,
+                      shift * blk_elems, kt);
+    if (half > D) {
+        taylor_expand_blocked_t(base, blk_elems, half, D, kt);
+        taylor_expand_blocked_t(base + half * blk_elems, blk_elems, half, D, kt);
+    }
+}
+
+template <typename T>
+void taylor_unexpand_blocked_t(T* base,
+                               size_t blk_elems,
+                               size_t n,
+                               size_t D,
+                               const KernelTable& kt) noexcept {
+    if (n <= D) {
+        return;
+    }
+    const size_t half = n >> 1u;
+    if (half > D) {
+        taylor_unexpand_blocked_t(base, blk_elems, half, D, kt);
+        taylor_unexpand_blocked_t(base + half * blk_elems, blk_elems, half, D, kt);
+    }
+    const size_t q = half / D;
+    const size_t shift = half - q;
+    basis_xor_elems_t(base + q * blk_elems, base + half * blk_elems,
+                      shift * blk_elems, kt);
+    basis_xor_elems_t(base + half * blk_elems, base + (half + shift) * blk_elems,
+                      q * blk_elems, kt);
+}
+
+template <typename T>
+void c2m_blocked_inplace_t(T* base,
+                           size_t blk_elems,
+                           size_t n,
+                           const KernelTable& kt) noexcept {
+    if (n <= 2u) {
+        return;
+    }
+    if (blk_elems == 1u) {
+        if (n == 4u) {
+            c2m_leaf4_t(base);
+            return;
+        }
+        if (n == 8u) {
+            c2m_leaf8_t(base);
+            return;
+        }
+        if (n == 16u) {
+            c2m_leaf16_t(base);
+            return;
+        }
+    } else if (n == 4u) {
+        basis_xor_elems_t(base + blk_elems, base + size_t{2u} * blk_elems, blk_elems, kt);
+        basis_xor_elems_t(base + size_t{2u} * blk_elems, base + size_t{3u} * blk_elems,
+                          blk_elems, kt);
+        return;
+    }
+    const uint32_t m = plain_ctz_size(n);
+    uint32_t L = 1u;
+    while ((L << 1u) < m) {
+        L <<= 1u;
+    }
+    const size_t D = size_t{1u} << L;
+    const size_t M_out = n >> L;
+    const size_t sub_elems = D * blk_elems;
+
+    if (blk_elems == 1u && D == 16u) {
+        for (size_t q = 0u; q < M_out; ++q) {
+            c2m_leaf16_t(base + q * sub_elems);
+        }
+    } else if (blk_elems == 1u && D == 4u) {
+        for (size_t q = 0u; q < M_out; ++q) {
+            c2m_leaf4_t(base + q * sub_elems);
+        }
+    } else {
+        for (size_t q = 0u; q < M_out; ++q) {
+            c2m_blocked_inplace_t(base + q * sub_elems, blk_elems, D, kt);
+        }
+    }
+    c2m_blocked_inplace_t(base, sub_elems, M_out, kt);
+    taylor_unexpand_blocked_t(base, blk_elems, n, D, kt);
+}
+
+template <typename T>
+void m2c_blocked_inplace_t(T* base,
+                           size_t blk_elems,
+                           size_t n,
+                           const KernelTable& kt) noexcept {
+    if (n <= 2u) {
+        return;
+    }
+    if (blk_elems == 1u) {
+        if (n == 4u) {
+            m2c_leaf4_t(base);
+            return;
+        }
+        if (n == 8u) {
+            m2c_leaf8_t(base);
+            return;
+        }
+        if (n == 16u) {
+            m2c_leaf16_t(base);
+            return;
+        }
+    } else if (n == 4u) {
+        basis_xor_elems_t(base + size_t{2u} * blk_elems, base + size_t{3u} * blk_elems,
+                          blk_elems, kt);
+        basis_xor_elems_t(base + blk_elems, base + size_t{2u} * blk_elems, blk_elems, kt);
+        return;
+    }
+    const uint32_t m = plain_ctz_size(n);
+    uint32_t L = 1u;
+    while ((L << 1u) < m) {
+        L <<= 1u;
+    }
+    const size_t D = size_t{1u} << L;
+    const size_t M_out = n >> L;
+    const size_t sub_elems = D * blk_elems;
+
+    taylor_expand_blocked_t(base, blk_elems, n, D, kt);
+    m2c_blocked_inplace_t(base, sub_elems, M_out, kt);
+    if (blk_elems == 1u && D == 16u) {
+        for (size_t q = 0u; q < M_out; ++q) {
+            m2c_leaf16_t(base + q * sub_elems);
+        }
+    } else if (blk_elems == 1u && D == 4u) {
+        for (size_t q = 0u; q < M_out; ++q) {
+            m2c_leaf4_t(base + q * sub_elems);
+        }
+    } else {
+        for (size_t q = 0u; q < M_out; ++q) {
+            m2c_blocked_inplace_t(base + q * sub_elems, blk_elems, D, kt);
         }
     }
 }
 
 template <typename T>
+void novel_to_monomial_t(T* c, size_t n) noexcept {
+    if (!c || n <= 2u || !is_pow2_size(n) ||
+        n > std::numeric_limits<size_t>::max() / sizeof(T)) {
+        return;
+    }
+    if (n == 4u) {
+        c2m_leaf4_t(c);
+        return;
+    }
+    if (n == 8u) {
+        c2m_leaf8_t(c);
+        return;
+    }
+    if (n == 16u) {
+        c2m_leaf16_t(c);
+        return;
+    }
+    if (plain_ctz_size(n) > 32u) {
+        return;
+    }
+    const KernelTable& kt = get_kernels();
+    c2m_blocked_inplace_t(c, size_t{1u}, n, kt);
+}
+
+template <typename T>
 void monomial_to_novel_t(T* c, size_t n) noexcept {
-    if (!c || n <= 2u || !is_pow2_size(n)) {
+    if (!c || n <= 2u || !is_pow2_size(n) ||
+        n > std::numeric_limits<size_t>::max() / sizeof(T)) {
         return;
     }
-    const uint32_t q = plain_ctz_size(n);
-    if (q > 32u) {
+    if (n == 4u) {
+        m2c_leaf4_t(c);
         return;
     }
-    for (uint32_t j = q; j-- > 1u;) {
-        const size_t H = size_t{1u} << j;
-        const size_t step = H << 1u;
-        size_t shifts[32];
-        uint32_t cnt = 0u;
-        for (uint32_t r = 0u; r < j; ++r) {
-            if ((r & j) == r) {
-                shifts[cnt++] = size_t{1u} << r;
-            }
-        }
-        if (cnt == 1u) {
-            // Exact reverse of forward pass: update blk[H] first, then [1, H-1] -> [2, H].
-            for (size_t base = 0u; base < n; base += step) {
-                T* blk = c + base;
-                blk[H] = static_cast<T>(blk[H] ^ blk[H + H - 1u]);
-                for (size_t i = H - 1u; i-- > 0u;) {
-                    blk[i + 1u] = static_cast<T>(blk[i + 1u] ^ blk[H + i]);
-                }
-            }
-        } else if (cnt == 3u) {
-            const size_t s1 = shifts[1];
-            const size_t s2 = shifts[2];
-            for (size_t base = 0u; base < n; base += step) {
-                T* blk = c + base;
-                for (size_t i = H; i-- > 0u;) {
-                    const T coeff = blk[H + i];
-                    if (coeff == 0u) {
-                        continue;
-                    }
-                    blk[i + 1u] = static_cast<T>(blk[i + 1u] ^ coeff);
-                    blk[i + s1] = static_cast<T>(blk[i + s1] ^ coeff);
-                    blk[i + s2] = static_cast<T>(blk[i + s2] ^ coeff);
-                }
-            }
-        } else if (cnt == 7u) {
-            const size_t s1 = shifts[1];
-            const size_t s2 = shifts[2];
-            const size_t s3 = shifts[3];
-            const size_t s4 = shifts[4];
-            const size_t s5 = shifts[5];
-            const size_t s6 = shifts[6];
-            for (size_t base = 0u; base < n; base += step) {
-                T* blk = c + base;
-                for (size_t i = H; i-- > 0u;) {
-                    const T coeff = blk[H + i];
-                    if (coeff == 0u) {
-                        continue;
-                    }
-                    blk[i + 1u] = static_cast<T>(blk[i + 1u] ^ coeff);
-                    blk[i + s1] = static_cast<T>(blk[i + s1] ^ coeff);
-                    blk[i + s2] = static_cast<T>(blk[i + s2] ^ coeff);
-                    blk[i + s3] = static_cast<T>(blk[i + s3] ^ coeff);
-                    blk[i + s4] = static_cast<T>(blk[i + s4] ^ coeff);
-                    blk[i + s5] = static_cast<T>(blk[i + s5] ^ coeff);
-                    blk[i + s6] = static_cast<T>(blk[i + s6] ^ coeff);
-                }
-            }
-        } else {
-            for (size_t base = 0u; base < n; base += step) {
-                T* blk = c + base;
-                for (size_t i = H; i-- > 0u;) {
-                    const T coeff = blk[H + i];
-                    if (coeff == 0u) {
-                        continue;
-                    }
-                    for (uint32_t m = 0u; m < cnt; ++m) {
-                        blk[i + shifts[m]] = static_cast<T>(blk[i + shifts[m]] ^ coeff);
-                    }
-                }
-            }
-        }
+    if (n == 8u) {
+        m2c_leaf8_t(c);
+        return;
     }
+    if (n == 16u) {
+        m2c_leaf16_t(c);
+        return;
+    }
+    if (plain_ctz_size(n) > 32u) {
+        return;
+    }
+    const KernelTable& kt = get_kernels();
+    m2c_blocked_inplace_t(c, size_t{1u}, n, kt);
 }
 
 template <typename T>
@@ -5426,6 +5836,37 @@ inline void r4_adjoint_quarter_fold_gf32(const uint32_t* work_freq,
     }
 }
 
+// Fast 4x256-entry stack LUT for F_2-linear `eval_s_gf32(root_q, x) ^ sq_sigma`.
+// Built once in <1 us per adjoint call; replaces up to 15 GF(2^32) squarings per root
+// (~560 cycles) with 4 L1 table loads + 4 XORs (~3 cycles).
+struct Gf32SValLut {
+    uint32_t t[4][256]{};
+    uint32_t sq_sigma = 0u;
+
+    void init(uint32_t root_q, uint32_t sigma_s) noexcept {
+        sq_sigma = sigma_s;
+        uint32_t basis[32]{};
+        for (uint32_t bit = 0u; bit < 32u; ++bit) {
+            basis[bit] = eval_s_gf32(root_q, uint32_t{1u} << bit);
+        }
+        for (uint32_t byte_idx = 0u; byte_idx < 4u; ++byte_idx) {
+            t[byte_idx][0] = 0u;
+            for (uint32_t v = 1u; v < 256u; ++v) {
+                const uint32_t lsb = v & (~v + 1u);
+                const uint32_t b = plain_ctz32(lsb);
+                t[byte_idx][v] = t[byte_idx][v ^ lsb] ^ basis[byte_idx * 8u + b];
+            }
+        }
+    }
+
+    [[nodiscard]] inline uint32_t eval(uint32_t x) const noexcept {
+        return t[0][x & 0xFFu] ^
+               t[1][(x >> 8u) & 0xFFu] ^
+               t[2][(x >> 16u) & 0xFFu] ^
+               t[3][x >> 24u] ^ sq_sigma;
+    }
+};
+
 // Simultaneous top-down adjoint descent on `SparsePayloadTree<uint32_t>` reusing cached
 // `b0..b3`, `fl, fr`, and `leaf_mat_pool` for BOTH `work_d -> out_deriv` and optional
 // `work_c -> out_cross` (when `work_c != nullptr`).
@@ -5441,7 +5882,9 @@ bool sparse_adjoint_dual_eval_rec_gf32(uint32_t u,
                                        uint32_t* out_cross,
                                        Workspace& ws,
                                        const KernelTable& kt,
-                                       const Gf16LogExpTables& tbl) noexcept {
+                                       const Gf16LogExpTables& tbl,
+                                       bool square_leaf = false,
+                                       const Gf32SValLut* s_lut = nullptr) noexcept {
     const auto& st = tree.scalar_tree;
     if (u >= st.num_nodes) {
         return false;
@@ -5459,8 +5902,17 @@ bool sparse_adjoint_dual_eval_rec_gf32(uint32_t u,
         if (work_mode != EvalWorkMode::ReversedSos) {
             return false;
         }
-        const uint32_t s_scale = eval_s_gf32(root_q, st.roots[lo]) ^ sq_sigma;
-        out_deriv[lo] = gf32_mul_log_with_tables(work_d[0], s_scale, tbl);
+        const uint32_t s_scale = s_lut ? s_lut->eval(st.roots[lo])
+                                       : (eval_s_gf32(root_q, st.roots[lo]) ^ sq_sigma);
+        if (square_leaf && s_scale == 0u) {
+            out_deriv[lo] = 0u;
+            if (work_c != nullptr) {
+                out_cross[lo] = 0u;
+            }
+            return true;
+        }
+        const uint32_t wd0 = square_leaf ? gf32_square(work_d[0]) : work_d[0];
+        out_deriv[lo] = gf32_mul_log_with_tables(wd0, s_scale, tbl);
         if (work_c != nullptr) {
             out_cross[lo] = gf32_mul_log_with_tables(work_c[0], s_scale, tbl);
         }
@@ -5478,7 +5930,15 @@ bool sparse_adjoint_dual_eval_rec_gf32(uint32_t u,
             return false;
         }
         for (uint32_t k = 0u; k < d; ++k) {
-            const uint32_t s_scale = eval_s_gf32(root_q, st.roots[lo + k]) ^ sq_sigma;
+            const uint32_t s_scale = s_lut ? s_lut->eval(st.roots[lo + k])
+                                           : (eval_s_gf32(root_q, st.roots[lo + k]) ^ sq_sigma);
+            if (square_leaf && s_scale == 0u) {
+                out_deriv[lo + k] = 0u;
+                if (work_c != nullptr) {
+                    out_cross[lo + k] = 0u;
+                }
+                continue;
+            }
             uint32_t acc_d = work_d[d - 1u];
             if (work_c != nullptr) {
                 uint32_t acc_c = work_c[d - 1u];
@@ -5495,7 +5955,8 @@ bool sparse_adjoint_dual_eval_rec_gf32(uint32_t u,
                         }
                     }
                 }
-                out_deriv[lo + k] = gf32_mul_log_with_tables(acc_d, s_scale, tbl);
+                const uint32_t val_d = square_leaf ? gf32_square(acc_d) : acc_d;
+                out_deriv[lo + k] = gf32_mul_log_with_tables(val_d, s_scale, tbl);
                 out_cross[lo + k] = gf32_mul_log_with_tables(acc_c, s_scale, tbl);
             } else {
                 for (uint32_t j = 0u; j + 1u < d; ++j) {
@@ -5505,7 +5966,8 @@ bool sparse_adjoint_dual_eval_rec_gf32(uint32_t u,
                         acc_d ^= gf32_mul_log_with_tables(mjk, wd, tbl);
                     }
                 }
-                out_deriv[lo + k] = gf32_mul_log_with_tables(acc_d, s_scale, tbl);
+                const uint32_t val_d = square_leaf ? gf32_square(acc_d) : acc_d;
+                out_deriv[lo + k] = gf32_mul_log_with_tables(val_d, s_scale, tbl);
             }
         }
         return true;
@@ -5600,7 +6062,7 @@ bool sparse_adjoint_dual_eval_rec_gf32(uint32_t u,
             }
             if (!sparse_adjoint_dual_eval_rec_gf32(gc, sub_d, sub_c, sub_cap, sub_mode, root_q,
                                                    sq_sigma, tree, out_deriv, out_cross, ws, kt,
-                                                   tbl)) {
+                                                   tbl, square_leaf, s_lut)) {
                 return false;
             }
         }
@@ -5677,9 +6139,11 @@ bool sparse_adjoint_dual_eval_rec_gf32(uint32_t u,
     }
 
     return sparse_adjoint_dual_eval_rec_gf32(lc, work_l_d, work_l_c, cap_l, mode_l, root_q,
-                                             sq_sigma, tree, out_deriv, out_cross, ws, kt, tbl) &&
+                                             sq_sigma, tree, out_deriv, out_cross, ws, kt, tbl,
+                                             square_leaf, s_lut) &&
            sparse_adjoint_dual_eval_rec_gf32(rc, work_r_d, work_r_c, cap_r, mode_r, root_q,
-                                             sq_sigma, tree, out_deriv, out_cross, ws, kt, tbl);
+                                             sq_sigma, tree, out_deriv, out_cross, ws, kt, tbl,
+                                             square_leaf, s_lut);
 }
 
 // Const-safe P0-1 Bostan-LS fallback for `eval_deriv_and_cross_with_sparse_tree_gf32`:
@@ -5889,9 +6353,15 @@ bool eval_deriv_and_cross_with_sparse_tree_gf32_impl(const SparsePayloadTree<uin
                             root_mode = EvalWorkMode::ReversedSos;
                         }
                     }
+                    Gf32SValLut s_lut{};
+                    const Gf32SValLut* s_lut_ptr = nullptr;
+                    if (root_q >= 4u) {
+                        s_lut.init(root_q, sq_sigma);
+                        s_lut_ptr = &s_lut;
+                    }
                     fast_ok = sparse_adjoint_dual_eval_rec_gf32(
                         0u, work_d, cross_zero ? nullptr : work_c, S0, root_mode, root_q, sq_sigma,
-                        tree, out_deriv, out_cross, ws, kt, tbl);
+                        tree, out_deriv, out_cross, ws, kt, tbl, false, s_lut_ptr);
                 }
             }
         }
@@ -6229,6 +6699,14 @@ bool eval_deriv_and_cross_two_trees_gf32_par_impl(const SparsePayloadTree<uint32
                             }
 
                             if (sub_ws_ok) {
+                                Gf32SValLut s_lut_h[2]{};
+                                const Gf32SValLut* s_lut_ptr[2]{};
+                                for (uint32_t h = 0u; h < 2u; ++h) {
+                                    if (root_q[h] >= 4u) {
+                                        s_lut_h[h].init(root_q[h], sq_sigma[h]);
+                                        s_lut_ptr[h] = &s_lut_h[h];
+                                    }
+                                }
                                 uint8_t gc_ok[8]{};
                                 parallel_for.run(size_t{8u}, [&](size_t b, size_t e) noexcept {
                                     for (size_t t = b; t < e; ++t) {
@@ -6287,7 +6765,8 @@ bool eval_deriv_and_cross_two_trees_gf32_par_impl(const SparsePayloadTree<uint32
                                         gc_ok[t] = sparse_adjoint_dual_eval_rec_gf32(
                                                        gc, sub_d, sub_c, sub_cap, sub_mode,
                                                        root_q[h], sq_sigma[h], *trees[h], out_d[h],
-                                                       out_c[h], sub_ws, kt, tbl)
+                                                       out_c[h], sub_ws, kt, tbl, false,
+                                                       s_lut_ptr[h])
                                                        ? uint8_t{1u}
                                                        : uint8_t{0u};
                                     }
@@ -6663,6 +7142,12 @@ bool eval_full_product_deriv_multi_tree_gf32_par_impl(
                 }
             }
             if (alloc_ok) {
+                Gf32SValLut s_lut{};
+                const Gf32SValLut* s_lut_ptr = nullptr;
+                if (log_t >= 4u) {
+                    s_lut.init(log_t, sq_sigma);
+                    s_lut_ptr = &s_lut;
+                }
                 uint8_t jok[16]{};
                 parallel_for.run(static_cast<size_t>(num_jobs), [&](size_t b, size_t e) noexcept {
                     for (size_t j = b; j < e; ++j) {
@@ -6708,7 +7193,8 @@ bool eval_full_product_deriv_multi_tree_gf32_par_impl(
                             }
                             jok[j] = sparse_adjoint_dual_eval_rec_gf32(
                                          gc, sub_d, nullptr, sub_cap, sub_mode, log_t, sq_sigma,
-                                         tr, out_full_deriv[ti], nullptr, sub_ws, kt, tbl)
+                                         tr, out_full_deriv[ti], nullptr, sub_ws, kt, tbl, false,
+                                         s_lut_ptr)
                                          ? uint8_t{1u}
                                          : uint8_t{0u};
                         } else {
@@ -6730,7 +7216,8 @@ bool eval_full_product_deriv_multi_tree_gf32_par_impl(
                             }
                             jok[j] = sparse_adjoint_dual_eval_rec_gf32(
                                          0u, sub_d, nullptr, sub_cap, sub_mode, log_t, sq_sigma,
-                                         tr, out_full_deriv[ti], nullptr, sub_ws, kt, tbl)
+                                         tr, out_full_deriv[ti], nullptr, sub_ws, kt, tbl, false,
+                                         s_lut_ptr)
                                          ? uint8_t{1u}
                                          : uint8_t{0u};
                         }
@@ -6752,6 +7239,12 @@ bool eval_full_product_deriv_multi_tree_gf32_par_impl(
     }
 
     // Serial descent across all m subtrees.
+    Gf32SValLut s_lut_ser{};
+    const Gf32SValLut* s_lut_ser_ptr = nullptr;
+    if (log_t >= 4u) {
+        s_lut_ser.init(log_t, sq_sigma);
+        s_lut_ser_ptr = &s_lut_ser;
+    }
     for (uint32_t i = 0u; i < m; ++i) {
         const auto& tr = *trees[i];
         const auto& st = tr.scalar_tree;
@@ -6772,8 +7265,751 @@ bool eval_full_product_deriv_multi_tree_gf32_par_impl(
         }
         if (!sparse_adjoint_dual_eval_rec_gf32(0u, sub_d, nullptr, sub_cap, sub_mode, log_t,
                                                sq_sigma, tr, out_full_deriv[i], nullptr, ws, kt,
-                                               tbl)) {
+                                               tbl, false, s_lut_ser_ptr)) {
             return false;
+        }
+    }
+    return true;
+}
+
+// Compile-time 4x256-entry GF(2^32) square-root lookup table (x -> x^{2^31}; pure .rodata,
+// zero runtime initialization, zero .init_array). Exploits F_2-linearity of Frobenius^{-1}.
+struct Gf32SqrtLut {
+    uint32_t t[4][256]{};
+};
+
+constexpr Gf32SqrtLut make_gf32_sqrt_lut() noexcept {
+    Gf32SqrtLut lut{};
+    uint32_t basis[32]{};
+    for (uint32_t bit = 0u; bit < 32u; ++bit) {
+        basis[bit] = gf32_pow(uint32_t{1u} << bit, uint64_t{1u} << 31u);
+    }
+    for (uint32_t byte_idx = 0u; byte_idx < 4u; ++byte_idx) {
+        for (uint32_t v = 1u; v < 256u; ++v) {
+            const uint32_t lsb = v & (~v + 1u);
+            uint32_t b = 0u;
+            while (((lsb >> b) & 1u) == 0u) {
+                ++b;
+            }
+            lut.t[byte_idx][v] = lut.t[byte_idx][v ^ lsb] ^ basis[byte_idx * 8u + b];
+        }
+    }
+    return lut;
+}
+
+inline constexpr Gf32SqrtLut kGf32SqrtLut = make_gf32_sqrt_lut();
+static_assert(gf32_square(kGf32SqrtLut.t[0][0x5Au] ^ kGf32SqrtLut.t[1][0xA5u] ^
+                          kGf32SqrtLut.t[2][0xC3u] ^ kGf32SqrtLut.t[3][0x3Cu]) == 0x3CC3A55Au,
+              "GF(2^32) sqrt LUT compile-time invariant failed");
+
+[[nodiscard]] inline uint32_t gf32_sqrt_fast(uint32_t x) noexcept {
+    return kGf32SqrtLut.t[0][x & 0xFFu] ^
+           kGf32SqrtLut.t[1][(x >> 8u) & 0xFFu] ^
+           kGf32SqrtLut.t[2][(x >> 16u) & 0xFFu] ^
+           kGf32SqrtLut.t[3][x >> 24u];
+}
+
+// Full backing-storage overlap guard for SparsePayloadTree<uint32_t> (covers descriptor,
+// scalar_tree metadata + poly_pool, frequency offset/size/pool arrays, and leaf matrix pool).
+[[nodiscard]] bool sparse_tree_overlaps_range_gf32(const SparsePayloadTree<uint32_t>& t,
+                                                   const void* p,
+                                                   size_t bytes) noexcept {
+    if (bytes == 0u || p == nullptr) {
+        return false;
+    }
+    const auto& st = t.scalar_tree;
+    const size_t n_nodes = static_cast<size_t>(st.num_nodes);
+    const size_t n_roots = static_cast<size_t>(st.num_roots);
+    constexpr size_t kMaxU32Elems = std::numeric_limits<size_t>::max() / sizeof(uint32_t);
+    constexpr size_t kMaxSzElems = std::numeric_limits<size_t>::max() / sizeof(size_t);
+    if (n_nodes > kMaxSzElems || n_roots > kMaxU32Elems ||
+        t.freq_pool_elems > kMaxU32Elems || t.leaf_mat_pool_elems > kMaxU32Elems) {
+        return true;
+    }
+    if (ranges_overlap(p, bytes, &t, sizeof(SparsePayloadTree<uint32_t>)) ||
+        ranges_overlap(p, bytes, st.roots, n_roots * sizeof(uint32_t)) ||
+        ranges_overlap(p, bytes, st.node_begin, n_nodes * sizeof(uint32_t)) ||
+        ranges_overlap(p, bytes, st.node_end, n_nodes * sizeof(uint32_t)) ||
+        ranges_overlap(p, bytes, st.left_child, n_nodes * sizeof(uint32_t)) ||
+        ranges_overlap(p, bytes, st.right_child, n_nodes * sizeof(uint32_t)) ||
+        ranges_overlap(p, bytes, st.poly_offset, n_nodes * sizeof(size_t))) {
+        return true;
+    }
+    if (st.poly_pool != nullptr) {
+        size_t max_poly_end = 0u;
+        for (uint32_t u = 0u; u < st.num_nodes; ++u) {
+            const uint32_t nb = st.node_begin[u];
+            const uint32_t ne = st.node_end[u];
+            if (ne < nb || ne > st.num_roots) {
+                return true;
+            }
+            const size_t deg_u = static_cast<size_t>(ne - nb);
+            if (st.poly_offset[u] > kMaxU32Elems - deg_u - 1u) {
+                return true;
+            }
+            const size_t end_u = st.poly_offset[u] + deg_u + 1u;
+            if (end_u > max_poly_end) {
+                max_poly_end = end_u;
+            }
+        }
+        if (max_poly_end > 0u &&
+            ranges_overlap(p, bytes, st.poly_pool, max_poly_end * sizeof(uint32_t))) {
+            return true;
+        }
+    }
+    if ((t.freq_left_offset != nullptr &&
+         ranges_overlap(p, bytes, t.freq_left_offset, n_nodes * sizeof(size_t))) ||
+        (t.freq_right_offset != nullptr &&
+         ranges_overlap(p, bytes, t.freq_right_offset, n_nodes * sizeof(size_t))) ||
+        (t.node_fft_size != nullptr &&
+         ranges_overlap(p, bytes, t.node_fft_size, n_nodes * sizeof(uint32_t))) ||
+        (t.freq_pool != nullptr && t.freq_pool_elems > 0u &&
+         ranges_overlap(p, bytes, t.freq_pool, t.freq_pool_elems * sizeof(uint32_t))) ||
+        (t.leaf_mat_offset != nullptr &&
+         ranges_overlap(p, bytes, t.leaf_mat_offset, n_nodes * sizeof(size_t))) ||
+        (t.leaf_mat_pool != nullptr && t.leaf_mat_pool_elems > 0u &&
+         ranges_overlap(p, bytes, t.leaf_mat_pool, t.leaf_mat_pool_elems * sizeof(uint32_t)))) {
+        return true;
+    }
+    return false;
+}
+
+// On-Grid Adjoint Interpolation Weights (R2-1A §4) for m in [2, 4] disjoint GF(2^32)
+// SparsePayloadTrees on Block 0's natural grid V_t (sigma == 0 always).
+bool eval_ongrid_adjoint_weights_gf32_par_impl(
+    const SparsePayloadTree<uint32_t>* const* trees,
+    const uint32_t* const* u_coords,
+    uint32_t m,
+    uint32_t T_domain,
+    const uint32_t* const* fft_A,
+    const uint32_t* L0,
+    uint32_t e0,
+    const uint32_t* dg_at_L0,
+    uint32_t* const* out_H_deriv,
+    Workspace& ws,
+    ParallelForFn parallel_for,
+    uint32_t eff_threads) noexcept {
+    const uint32_t min_t = (m == 2u) ? 4u : 16u;
+    if (!trees || !u_coords || !fft_A || !out_H_deriv ||
+        (e0 > 0u && !L0) ||
+        m < 2u || m > 4u ||
+        T_domain < min_t || !is_pow2(T_domain) || T_domain > FieldTraits<uint32_t>::kMaxFftSize) {
+        return false;
+    }
+    const uint32_t log_t = floor_log2(T_domain);
+    const uint32_t child_cap = (m == 2u) ? (T_domain >> 1u) : (T_domain >> 2u);
+
+    uint32_t d[4]{};
+    uint32_t total_k = 0u;
+    for (uint32_t i = 0u; i < m; ++i) {
+        if (!trees[i] || !trees[i]->valid() || !u_coords[i] || !fft_A[i] || !out_H_deriv[i]) {
+            return false;
+        }
+        const uint32_t di = trees[i]->scalar_tree.num_roots;
+        if (di == 0u || di > child_cap || total_k > T_domain - di) {
+            return false;
+        }
+        d[i] = di;
+        total_k += di;
+    }
+    if (total_k == 0u || total_k > T_domain || e0 > total_k) {
+        return false;
+    }
+    if (e0 > 0u && total_k < T_domain && dg_at_L0 == nullptr) {
+        return false;
+    }
+    const uint32_t* const active_dg = (e0 > 0u && total_k < T_domain) ? dg_at_L0 : nullptr;
+
+    // Full pairwise output/input/pointer-table/tree-backing/scratch disjointness validation.
+    {
+        const uint8_t* const ws_free = (ws.data() != nullptr) ? (ws.data() + ws.used()) : nullptr;
+        const size_t ws_rem = ws.remaining();
+        const size_t ptr_tbl_bytes = static_cast<size_t>(m) * sizeof(const void*);
+        const size_t fft_bytes = static_cast<size_t>(T_domain) * sizeof(uint32_t);
+        const size_t l0_bytes = static_cast<size_t>(e0) * sizeof(uint32_t);
+        if (ranges_overlap(ws_free, ws_rem, &ws, sizeof(Workspace)) ||
+            ranges_overlap(ws_free, ws_rem, trees, ptr_tbl_bytes) ||
+            ranges_overlap(ws_free, ws_rem, u_coords, ptr_tbl_bytes) ||
+            ranges_overlap(ws_free, ws_rem, fft_A, ptr_tbl_bytes) ||
+            ranges_overlap(ws_free, ws_rem, out_H_deriv, ptr_tbl_bytes) ||
+            (l0_bytes > 0u && L0 != nullptr && ranges_overlap(ws_free, ws_rem, L0, l0_bytes)) ||
+            (l0_bytes > 0u && active_dg != nullptr &&
+             ranges_overlap(ws_free, ws_rem, active_dg, l0_bytes))) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < m; ++i) {
+            const uint32_t* const out_i = out_H_deriv[i];
+            const size_t out_i_bytes = static_cast<size_t>(d[i]) * sizeof(uint32_t);
+            if (ranges_overlap(out_i, out_i_bytes, ws_free, ws_rem) ||
+                ranges_overlap(out_i, out_i_bytes, &ws, sizeof(Workspace)) ||
+                ranges_overlap(out_i, out_i_bytes, trees, ptr_tbl_bytes) ||
+                ranges_overlap(out_i, out_i_bytes, u_coords, ptr_tbl_bytes) ||
+                ranges_overlap(out_i, out_i_bytes, fft_A, ptr_tbl_bytes) ||
+                ranges_overlap(out_i, out_i_bytes, out_H_deriv, ptr_tbl_bytes) ||
+                (l0_bytes > 0u && L0 != nullptr &&
+                 ranges_overlap(out_i, out_i_bytes, L0, l0_bytes)) ||
+                (l0_bytes > 0u && active_dg != nullptr &&
+                 ranges_overlap(out_i, out_i_bytes, active_dg, l0_bytes))) {
+                return false;
+            }
+            for (uint32_t j = i + 1u; j < m; ++j) {
+                if (ranges_overlap(out_i, out_i_bytes, out_H_deriv[j],
+                                   static_cast<size_t>(d[j]) * sizeof(uint32_t))) {
+                    return false;
+                }
+            }
+            const size_t r_bytes = static_cast<size_t>(d[i]) * sizeof(uint32_t);
+            if (sparse_tree_overlaps_range_gf32(*trees[i], ws_free, ws_rem) ||
+                ranges_overlap(ws_free, ws_rem, u_coords[i], r_bytes) ||
+                ranges_overlap(ws_free, ws_rem, fft_A[i], fft_bytes)) {
+                return false;
+            }
+            for (uint32_t j = 0u; j < m; ++j) {
+                const size_t rj_bytes = static_cast<size_t>(d[j]) * sizeof(uint32_t);
+                if (sparse_tree_overlaps_range_gf32(*trees[j], out_i, out_i_bytes) ||
+                    ranges_overlap(out_i, out_i_bytes, u_coords[j], rj_bytes) ||
+                    ranges_overlap(out_i, out_i_bytes, fft_A[j], fft_bytes)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Scan u_coords: verify exact omega32(u_coords[i][r]) == trees[i]->scalar_tree.roots[r],
+    // classify trees with repair roots (>= T_domain), and verify |R| == e0.
+    bool need_tree[4]{};
+    bool has_any_sys = false;
+    bool has_any_rep = false;
+    uint32_t num_rep_roots = 0u;
+    for (uint32_t i = 0u; i < m; ++i) {
+        const uint32_t* const uc = u_coords[i];
+        const uint32_t* const tr_roots = trees[i]->scalar_tree.roots;
+        const uint32_t di = d[i];
+        for (uint32_t r = 0u; r < di; ++r) {
+            const uint32_t coord = uc[r];
+            if (omega32(coord) != tr_roots[r]) {
+                return false;
+            }
+            if (coord < T_domain) {
+                has_any_sys = true;
+            } else {
+                need_tree[i] = true;
+                has_any_rep = true;
+                ++num_rep_roots;
+            }
+        }
+    }
+    if (num_rep_roots != e0) {
+        return false;
+    }
+
+    // All-systematic case (e0 == 0, R = empty): V_t = S_0 U G => H(X) = D_G(X) A(X) = s_t(X)
+    // has constant formal derivative H'(X) == 1 everywhere (including shortened K < T_domain).
+    if (e0 == 0u) {
+        for (uint32_t i = 0u; i < m; ++i) {
+            const uint32_t di = d[i];
+            uint32_t* const dst = out_H_deriv[i];
+            for (uint32_t r = 0u; r < di; ++r) {
+                dst[r] = 1u;
+            }
+        }
+        return true;
+    }
+
+    Workspace::Scope scope(ws);
+    const KernelTable& kt = get_kernels();
+    const auto& tbl = gf16_log_exp_tables();
+    const bool want_par = (eff_threads > 1u && parallel_for.enabled());
+
+    uint32_t* child_d[4]{};
+    for (uint32_t i = 0u; i < m; ++i) {
+        if (need_tree[i]) {
+            child_d[i] = ws.alloc<uint32_t>(child_cap);
+            if (!child_d[i]) {
+                return false;
+            }
+        }
+    }
+    uint32_t* Hp_on_Vt = has_any_sys ? ws.alloc<uint32_t>(T_domain) : nullptr;
+    if (has_any_sys && !Hp_on_Vt) {
+        return false;
+    }
+
+    // Pre-detect which active trees have an R4 supernode root matching `child_cap` so Step 2
+    // can fold directly into Freq mode via quarter-0 / half-0 IFFT elision:
+    //   FFT_N(IFFT_N(P_0, 0) ^ XOR_{q>=1} IFFT_N(P_q, w_q), 0)
+    //     == P_0 ^ FFT_N(XOR_{q>=1} IFFT_N(P_q, w_q), 0).
+    R4SupernodeInfo<uint32_t> child_r4[4]{};
+    bool child_is_r4[4]{};
+    if (has_any_rep && child_cap >= kSparseMinR4Size) {
+        for (uint32_t i = 0u; i < m; ++i) {
+            if (!need_tree[i]) {
+                continue;
+            }
+            const auto& st = trees[i]->scalar_tree;
+            const uint32_t di = d[i];
+            if (di > 1u &&
+                st.left_child[0] != SubproductTree<uint32_t>::kNoChild &&
+                trees[i]->node_fft_size != nullptr && trees[i]->node_fft_size[0] == child_cap) {
+                const uint32_t lc = st.left_child[0];
+                const uint32_t rc = st.right_child[0];
+                if (rc != SubproductTree<uint32_t>::kNoChild && lc < st.num_nodes &&
+                    rc < st.num_nodes && lc != rc) {
+                    const uint32_t mid = st.node_end[lc];
+                    if (st.node_begin[lc] == 0u && st.node_begin[rc] == mid &&
+                        st.node_end[rc] == di && 0u < mid && mid < di && mid == (di >> 1u) &&
+                        inspect_sparse_internal_node(*trees[i], 0u, 0u, mid, di, lc, rc,
+                                                     child_cap, child_r4[i]) ==
+                            SparseNodeMode::Radix4) {
+                        child_is_r4[i] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 1 & 2: Compute eta[z] = sqrt(D_G(z) / A(z)) on z in L0 (0 elsewhere), fold eta * B_i
+    // into child_d[0..m-1] (Freq mode when child_is_r4[i], else UnreversedDomain), and
+    // (if has_any_sys) compute H'(V_t) in Hp_on_Vt.
+    {
+        Workspace::Scope root_sc(ws);
+        uint32_t* eta = ws.alloc<uint32_t>(T_domain);
+        uint32_t* a_at_l0 = ws.alloc<uint32_t>(e0);
+        uint32_t* tmp_l0 = ws.alloc<uint32_t>(e0);
+        if (!eta || !a_at_l0 || !tmp_l0) {
+            return false;
+        }
+        std::memset(eta, 0, static_cast<size_t>(T_domain) * sizeof(uint32_t));
+        if (has_any_sys) {
+            std::memset(Hp_on_Vt, 0, static_cast<size_t>(T_domain) * sizeof(uint32_t));
+        }
+
+        // Gather A(omega_{L0[a]}) = prod_{j=0}^{m-1} fft_A[j][L0[a]] using SIMD mul_vec_gf32,
+        // rejecting OOB, duplicate L0[a] (via zero-cost seen-marker in `eta`), singular A(L0[a]),
+        // or zero D_G(L0[a]).
+        const uint32_t* const f0 = fft_A[0];
+        for (uint32_t a = 0u; a < e0; ++a) {
+            const uint32_t l = L0[a];
+            if (l >= T_domain || eta[l] != 0u) {
+                return false;
+            }
+            eta[l] = 1u;
+            a_at_l0[a] = f0[l];
+        }
+        for (uint32_t j = 1u; j < m; ++j) {
+            const uint32_t* const fj = fft_A[j];
+            for (uint32_t a = 0u; a < e0; ++a) {
+                tmp_l0[a] = fj[L0[a]];
+            }
+            kt.mul_vec_gf32(a_at_l0, a_at_l0, tmp_l0, e0);
+        }
+        for (uint32_t a = 0u; a < e0; ++a) {
+            if (a_at_l0[a] == 0u || (active_dg != nullptr && active_dg[a] == 0u)) {
+                return false;
+            }
+        }
+        if (has_any_sys) {
+            if (active_dg != nullptr) {
+                kt.mul_vec_gf32(tmp_l0, a_at_l0, active_dg, e0);
+                for (uint32_t a = 0u; a < e0; ++a) {
+                    Hp_on_Vt[L0[a]] = tmp_l0[a];
+                }
+            } else {
+                for (uint32_t a = 0u; a < e0; ++a) {
+                    Hp_on_Vt[L0[a]] = a_at_l0[a];
+                }
+            }
+        }
+        kt.batch_inv_gf32(a_at_l0, tmp_l0, e0);
+        if (active_dg != nullptr) {
+            kt.mul_vec_gf32(tmp_l0, tmp_l0, active_dg, e0);
+        }
+        for (uint32_t a = 0u; a < e0; ++a) {
+            eta[L0[a]] = gf32_sqrt_fast(tmp_l0[a]);
+        }
+
+        auto finish_sys_hp = [&]() noexcept {
+            lch_ifft_scalar_gf32_impl(Hp_on_Vt, T_domain, 0u);
+            deriv_novel_scalar_gf32(Hp_on_Vt, static_cast<size_t>(T_domain));
+            Hp_on_Vt[0] ^= 1u;
+            lch_fft_scalar_gf32_impl(Hp_on_Vt, T_domain, 0u, false);
+        };
+
+        if (!has_any_rep) {
+            if (has_any_sys) {
+                finish_sys_hp();
+            }
+        } else if (m == 2u) {
+            const uint32_t H = child_cap;
+            const uint32_t shift_h = omega32(H);
+            auto fold_m2_one = [&](uint32_t i, uint32_t* tmp_h) noexcept {
+                const uint32_t other = 1u - i;
+                if (child_is_r4[i]) {
+                    // Half-0 IFFT elision: child_d[i] = P_lo ^ FFT_H(IFFT_H(P_hi, shift_h), 0)
+                    kt.mul_vec_gf32(child_d[i], eta + H, fft_A[other] + H, H);
+                    lch_ifft_scalar_gf32_impl(child_d[i], H, shift_h);
+                    lch_fft_scalar_gf32_impl(child_d[i], H, 0u, false);
+                    kt.mul_vec_gf32(tmp_h, eta, fft_A[other], H);
+                    kt.xor_buf(reinterpret_cast<uint8_t*>(child_d[i]),
+                               reinterpret_cast<const uint8_t*>(tmp_h),
+                               static_cast<size_t>(H) * sizeof(uint32_t));
+                } else {
+                    kt.mul_vec_gf32(child_d[i], eta, fft_A[other], H);
+                    lch_ifft_scalar_gf32_impl(child_d[i], H, 0u);
+                    kt.mul_vec_gf32(tmp_h, eta + H, fft_A[other] + H, H);
+                    lch_ifft_scalar_gf32_impl(tmp_h, H, shift_h);
+                    kt.xor_buf(reinterpret_cast<uint8_t*>(child_d[i]),
+                               reinterpret_cast<const uint8_t*>(tmp_h),
+                               static_cast<size_t>(H) * sizeof(uint32_t));
+                }
+            };
+
+            bool folded_par = false;
+            if (want_par && T_domain >= 1024u) {
+                const size_t need_b =
+                    size_t{2u} * align_up(static_cast<size_t>(H) * sizeof(uint32_t),
+                                          kWorkspaceAlignment) +
+                    size_t{256u};
+                if (need_b <= ws.remaining()) {
+                    Workspace::Scope f2_sc(ws);
+                    uint32_t* tmp_h[2]{};
+                    tmp_h[0] = need_tree[0] ? ws.alloc<uint32_t>(H) : nullptr;
+                    tmp_h[1] = need_tree[1] ? ws.alloc<uint32_t>(H) : nullptr;
+                    if ((!need_tree[0] || tmp_h[0] != nullptr) &&
+                        (!need_tree[1] || tmp_h[1] != nullptr)) {
+                        uint8_t tasks[3]{};  // 0=tree0, 1=tree1, 2=Hp_on_Vt
+                        uint32_t ntasks = 0u;
+                        if (need_tree[0]) tasks[ntasks++] = 0u;
+                        if (need_tree[1]) tasks[ntasks++] = 1u;
+                        if (has_any_sys) tasks[ntasks++] = 2u;
+                        parallel_for.run(static_cast<size_t>(ntasks),
+                                         [&](size_t b, size_t e) noexcept {
+                                             for (size_t t = b; t < e; ++t) {
+                                                 const uint8_t tk = tasks[t];
+                                                 if (tk == 2u) {
+                                                     finish_sys_hp();
+                                                 } else {
+                                                     fold_m2_one(tk, tmp_h[tk]);
+                                                 }
+                                             }
+                                         });
+                        folded_par = true;
+                    }
+                }
+            }
+            if (!folded_par) {
+                uint32_t* tmp_ser = ws.alloc<uint32_t>(H);
+                if (!tmp_ser) {
+                    return false;
+                }
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    if (need_tree[i]) {
+                        fold_m2_one(i, tmp_ser);
+                    }
+                }
+                if (has_any_sys) {
+                    finish_sys_hp();
+                }
+            }
+        } else {
+            // m in {3, 4}: R4 adjoint quarter-fold from T_domain into child_d[i] (size Q).
+            // When child_is_r4[i], elide quarter-0 IFFT and land directly in Freq mode!
+            const uint32_t Q = child_cap;
+            auto fold_one_child = [&](uint32_t i, uint32_t* b_buf, uint32_t* tmp_q) noexcept {
+                bool init = false;
+                for (uint32_t j = 0u; j < m; ++j) {
+                    if (j == i) continue;
+                    if (!init) {
+                        std::memcpy(b_buf, fft_A[j], static_cast<size_t>(T_domain) * sizeof(uint32_t));
+                        init = true;
+                    } else {
+                        kt.mul_vec_gf32(b_buf, b_buf, fft_A[j], T_domain);
+                    }
+                }
+                if (child_is_r4[i]) {
+                    kt.mul_vec_gf32(child_d[i], b_buf + Q, eta + Q, Q);
+                    lch_ifft_scalar_gf32_impl(child_d[i], Q, omega32(Q));
+                    for (uint32_t q = 2u; q < 4u; ++q) {
+                        const size_t q_off = static_cast<size_t>(q) * Q;
+                        kt.mul_vec_gf32(tmp_q, b_buf + q_off, eta + q_off, Q);
+                        lch_ifft_scalar_gf32_impl(tmp_q, Q, omega32(q * Q));
+                        kt.xor_buf(reinterpret_cast<uint8_t*>(child_d[i]),
+                                   reinterpret_cast<const uint8_t*>(tmp_q),
+                                   static_cast<size_t>(Q) * sizeof(uint32_t));
+                    }
+                    lch_fft_scalar_gf32_impl(child_d[i], Q, 0u, false);
+                    kt.mul_vec_gf32(tmp_q, b_buf, eta, Q);
+                    kt.xor_buf(reinterpret_cast<uint8_t*>(child_d[i]),
+                               reinterpret_cast<const uint8_t*>(tmp_q),
+                               static_cast<size_t>(Q) * sizeof(uint32_t));
+                } else {
+                    r4_adjoint_quarter_fold_gf32(eta, b_buf, Q, child_d[i], tmp_q, kt);
+                }
+            };
+
+            bool folded_par = false;
+            if (want_par && T_domain >= 1024u) {
+                uint32_t active_trees[4]{};
+                uint32_t n_act = 0u;
+                for (uint32_t i = 0u; i < m; ++i) {
+                    if (need_tree[i]) {
+                        active_trees[n_act++] = i;
+                    }
+                }
+                const size_t per_fold =
+                    align_up(static_cast<size_t>(T_domain) * sizeof(uint32_t), kWorkspaceAlignment) +
+                    align_up(static_cast<size_t>(Q) * sizeof(uint32_t), kWorkspaceAlignment);
+                if (static_cast<size_t>(n_act) * per_fold + 512u <= ws.remaining()) {
+                    Workspace::Scope fold_sc(ws);
+                    uint32_t* b_slot[4]{};
+                    uint32_t* tq_slot[4]{};
+                    bool ok = true;
+                    for (uint32_t k = 0u; k < n_act; ++k) {
+                        b_slot[k] = ws.alloc<uint32_t>(T_domain);
+                        tq_slot[k] = ws.alloc<uint32_t>(Q);
+                        if (!b_slot[k] || !tq_slot[k]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        const size_t ntasks = static_cast<size_t>(n_act) + (has_any_sys ? 1u : 0u);
+                        parallel_for.run(ntasks, [&](size_t b, size_t e) noexcept {
+                            for (size_t t = b; t < e; ++t) {
+                                if (t < static_cast<size_t>(n_act)) {
+                                    fold_one_child(active_trees[t], b_slot[t], tq_slot[t]);
+                                } else {
+                                    finish_sys_hp();
+                                }
+                            }
+                        });
+                        folded_par = true;
+                    }
+                }
+            }
+            if (!folded_par) {
+                uint32_t* b_buf = ws.alloc<uint32_t>(T_domain);
+                uint32_t* tmp_q = ws.alloc<uint32_t>(Q);
+                if (!b_buf || !tmp_q) {
+                    return false;
+                }
+                for (uint32_t i = 0u; i < m; ++i) {
+                    if (need_tree[i]) {
+                        fold_one_child(i, b_buf, tmp_q);
+                    }
+                }
+                if (has_any_sys) {
+                    finish_sys_hp();
+                }
+            }
+        }
+    }
+
+    // Step 3: Descend single-channel adjoint evaluation with square_leaf = true (sq_sigma = 0).
+    // Note: when child_is_r4[i] is true, child_d[i] is ALREADY in Freq mode from Step 2!
+    if (has_any_rep) {
+        Gf32SValLut s_lut{};
+        const Gf32SValLut* s_lut_ptr = nullptr;
+        if (log_t < 16u) {
+            s_lut.init(log_t, 0u);
+            s_lut_ptr = &s_lut;
+        }
+        bool descended_par = false;
+        if (want_par && T_domain >= 1024u) {
+            struct DescendJob {
+                uint32_t tree_idx = 0u;
+                uint32_t node = 0u;
+                uint32_t parent_q = 0u;
+                uint32_t gc_idx = 0u;
+                bool split_gc = false;
+            };
+            DescendJob jobs[16]{};
+            uint32_t num_jobs = 0u;
+            uint32_t active_cnt = 0u;
+            for (uint32_t i = 0u; i < m; ++i) {
+                if (need_tree[i]) ++active_cnt;
+            }
+            const bool try_split_r4 = (eff_threads > active_cnt && child_cap >= kSparseMinR4Size);
+            uint32_t max_job_q = 0u;
+            for (uint32_t i = 0u; i < m; ++i) {
+                if (!need_tree[i]) {
+                    continue;
+                }
+                if (try_split_r4 && child_is_r4[i]) {
+                    const uint32_t q2 = child_cap >> 2u;
+                    max_job_q = std::max(max_job_q, q2);
+                    for (uint32_t g = 0u; g < 4u; ++g) {
+                        jobs[num_jobs++] = {i, child_r4[i].c[g], q2, g, true};
+                    }
+                } else {
+                    max_job_q = std::max(max_job_q, child_cap);
+                    jobs[num_jobs++] = {i, 0u, child_cap, 0u, false};
+                }
+            }
+
+            const size_t min_per_job = align_up(
+                static_cast<size_t>(max_job_q) * size_t{4u} * sizeof(uint32_t) + size_t{2048u},
+                kWorkspaceAlignment);
+            const size_t avail = ws.remaining();
+            const size_t per_job =
+                (num_jobs > 0u) ? ((avail / static_cast<size_t>(num_jobs)) & ~(kWorkspaceAlignment - 1u))
+                                : size_t{0u};
+            if (num_jobs > 0u && per_job >= min_per_job) {
+                Workspace::Scope job_sc(ws);
+                uint8_t* job_buf[16]{};
+                bool alloc_ok = true;
+                for (uint32_t j = 0u; j < num_jobs; ++j) {
+                    job_buf[j] = static_cast<uint8_t*>(ws.alloc_bytes(per_job, kWorkspaceAlignment));
+                    if (!job_buf[j]) {
+                        alloc_ok = false;
+                        break;
+                    }
+                }
+                if (alloc_ok) {
+                    uint8_t jok[16]{};
+                    parallel_for.run(static_cast<size_t>(num_jobs), [&](size_t b, size_t e) noexcept {
+                        for (size_t j = b; j < e; ++j) {
+                            const DescendJob& jb = jobs[j];
+                            const uint32_t ti = jb.tree_idx;
+                            const auto& tr = *trees[ti];
+                            const auto& st = tr.scalar_tree;
+                            Workspace sub_ws = Workspace::from_external(job_buf[j], per_job);
+                            if (jb.split_gc) {
+                                const uint32_t Q2 = jb.parent_q;
+                                uint32_t* gc_d = sub_ws.alloc<uint32_t>(Q2);
+                                if (!gc_d) {
+                                    jok[j] = 0u;
+                                    continue;
+                                }
+                                {
+                                    Workspace::Scope q2_sc(sub_ws);
+                                    uint32_t* tmp_q2 = sub_ws.alloc<uint32_t>(Q2);
+                                    if (!tmp_q2) {
+                                        jok[j] = 0u;
+                                        continue;
+                                    }
+                                    r4_adjoint_quarter_fold_gf32(
+                                        child_d[ti], child_r4[ti].b_freq[jb.gc_idx], Q2, gc_d,
+                                        tmp_q2, kt);
+                                }
+                                const uint32_t gc = jb.node;
+                                const uint32_t d_gc = child_r4[ti].deg[jb.gc_idx];
+                                const uint32_t keep_gc = next_pow2(d_gc);
+                                const bool gc_internal =
+                                    (d_gc > 1u) &&
+                                    (st.left_child[gc] != SubproductTree<uint32_t>::kNoChild) &&
+                                    (keep_gc > 0u) && (keep_gc <= Q2);
+                                uint32_t* sub_d = gc_d;
+                                uint32_t sub_cap = Q2;
+                                EvalWorkMode sub_mode = EvalWorkMode::ReversedSos;
+                                if (gc_internal) {
+                                    sub_d = gc_d + (Q2 - keep_gc);
+                                    sub_cap = keep_gc;
+                                    sub_mode = EvalWorkMode::UnreversedDomain;
+                                } else {
+                                    scalar_reverse_and_sos_keep_t(gc_d, Q2, keep_gc);
+                                }
+                                jok[j] = sparse_adjoint_dual_eval_rec_gf32(
+                                             gc, sub_d, nullptr, sub_cap, sub_mode, log_t, 0u, tr,
+                                             out_H_deriv[ti], nullptr, sub_ws, kt, tbl,
+                                             /*square_leaf=*/true, s_lut_ptr)
+                                             ? uint8_t{1u}
+                                             : uint8_t{0u};
+                            } else if (child_is_r4[ti]) {
+                                jok[j] = sparse_adjoint_dual_eval_rec_gf32(
+                                             0u, child_d[ti], nullptr, child_cap,
+                                             EvalWorkMode::Freq, log_t, 0u, tr, out_H_deriv[ti],
+                                             nullptr, sub_ws, kt, tbl, /*square_leaf=*/true,
+                                             s_lut_ptr)
+                                             ? uint8_t{1u}
+                                             : uint8_t{0u};
+                            } else {
+                                const uint32_t di = d[ti];
+                                const uint32_t keep_i = next_pow2(di);
+                                const bool tr_internal =
+                                    (di > 1u) &&
+                                    (st.left_child[0] != SubproductTree<uint32_t>::kNoChild) &&
+                                    (keep_i > 0u) && (keep_i <= child_cap);
+                                uint32_t* sub_d = child_d[ti];
+                                uint32_t sub_cap = child_cap;
+                                EvalWorkMode sub_mode = EvalWorkMode::ReversedSos;
+                                if (tr_internal) {
+                                    sub_d = child_d[ti] + (child_cap - keep_i);
+                                    sub_cap = keep_i;
+                                    sub_mode = EvalWorkMode::UnreversedDomain;
+                                } else {
+                                    scalar_reverse_and_sos_keep_t(child_d[ti], child_cap, keep_i);
+                                }
+                                jok[j] = sparse_adjoint_dual_eval_rec_gf32(
+                                             0u, sub_d, nullptr, sub_cap, sub_mode, log_t, 0u, tr,
+                                             out_H_deriv[ti], nullptr, sub_ws, kt, tbl,
+                                             /*square_leaf=*/true, s_lut_ptr)
+                                             ? uint8_t{1u}
+                                             : uint8_t{0u};
+                            }
+                        }
+                    });
+                    for (uint32_t j = 0u; j < num_jobs; ++j) {
+                        if (jok[j] == 0u) {
+                            return false;
+                        }
+                    }
+                    descended_par = true;
+                }
+            }
+        }
+
+        if (!descended_par) {
+            for (uint32_t i = 0u; i < m; ++i) {
+                if (!need_tree[i]) {
+                    continue;
+                }
+                const auto& tr = *trees[i];
+                if (child_is_r4[i]) {
+                    if (!sparse_adjoint_dual_eval_rec_gf32(0u, child_d[i], nullptr, child_cap,
+                                                           EvalWorkMode::Freq, log_t, 0u, tr,
+                                                           out_H_deriv[i], nullptr, ws, kt, tbl,
+                                                           /*square_leaf=*/true, s_lut_ptr)) {
+                        return false;
+                    }
+                    continue;
+                }
+                const auto& st = tr.scalar_tree;
+                const uint32_t di = d[i];
+                const uint32_t keep_i = next_pow2(di);
+                const bool tr_internal =
+                    (di > 1u) && (st.left_child[0] != SubproductTree<uint32_t>::kNoChild) &&
+                    (keep_i > 0u) && (keep_i <= child_cap);
+                uint32_t* sub_d = child_d[i];
+                uint32_t sub_cap = child_cap;
+                EvalWorkMode sub_mode = EvalWorkMode::ReversedSos;
+                if (tr_internal) {
+                    sub_d = child_d[i] + (child_cap - keep_i);
+                    sub_cap = keep_i;
+                    sub_mode = EvalWorkMode::UnreversedDomain;
+                } else {
+                    scalar_reverse_and_sos_keep_t(child_d[i], child_cap, keep_i);
+                }
+                if (!sparse_adjoint_dual_eval_rec_gf32(0u, sub_d, nullptr, sub_cap, sub_mode, log_t,
+                                                       0u, tr, out_H_deriv[i], nullptr, ws, kt, tbl,
+                                                       /*square_leaf=*/true, s_lut_ptr)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Step 4: Fill exact H'(omega_s) for all surviving systematic roots s < T_domain from Hp_on_Vt.
+    if (has_any_sys) {
+        for (uint32_t i = 0u; i < m; ++i) {
+            const uint32_t* const uc = u_coords[i];
+            const uint32_t di = d[i];
+            uint32_t* const dst = out_H_deriv[i];
+            for (uint32_t r = 0u; r < di; ++r) {
+                if (uc[r] < T_domain) {
+                    dst[r] = Hp_on_Vt[uc[r]];
+                }
+            }
         }
     }
     return true;
@@ -10830,6 +12066,23 @@ bool eval_full_product_deriv_multi_tree_gf32_par(
     uint32_t eff_threads) noexcept {
     return eval_full_product_deriv_multi_tree_gf32_par_impl(
         trees, m, T_domain, fft_A, out_full_deriv, ws, parallel_for, eff_threads);
+}
+bool eval_ongrid_adjoint_weights_gf32_par(
+    const SparsePayloadTree<uint32_t>* const* trees,
+    const uint32_t* const* u_coords,
+    uint32_t m,
+    uint32_t T_domain,
+    const uint32_t* const* fft_A,
+    const uint32_t* L0,
+    uint32_t e0,
+    const uint32_t* dg_at_L0,
+    uint32_t* const* out_H_deriv,
+    Workspace& ws,
+    ParallelForFn parallel_for,
+    uint32_t eff_threads) noexcept {
+    return eval_ongrid_adjoint_weights_gf32_par_impl(
+        trees, u_coords, m, T_domain, fft_A, L0, e0, dg_at_L0, out_H_deriv, ws, parallel_for,
+        eff_threads);
 }
 bool build_sparse_payload_tree_from_tree_gf8(const SubproductTree<uint8_t>& scalar_tree,
                                              SparsePayloadTree<uint8_t>& out_tree,
