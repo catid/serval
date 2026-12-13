@@ -35,7 +35,7 @@ Full methodology, all 6 charts, 6-ISA sweeps, fixed-rate comparisons with [`cati
 - **4.29-Billion-Packet Optical Diode Horizon:** Streams unique repairs across `2^32` coordinates (up to coordinate `2^32 - 1`, ~`13 hours` continuous at `1 Gbit/s`) with flat steady-state speed and smooth incremental cache refreshes (`33x–166x` lower refresh latency spikes).
 - **Runtime Multi-ISA Dispatch & Zero Allocations:** Caller-sized `Workspace` slabs keep every hot path free of heap allocations and exceptions, producing bit-identical wire packets across every x86 SIMD backend, `Scalar`, and thread count.
 
-5-minute mathematical overview, full proofs, and wire/threshold architecture: **[math.md](math.md)** · **[math_details.md](math_details.md)** · **[code_math.md](code_math.md)**.
+5-minute mathematical overview, 8-chapter proof suite (Chapter Index & Notation Hub), and wire/threshold architecture: **[math.md](math.md)** · **[math_details.md](math_details.md)** (`docs/math/`) · **[code_math.md](code_math.md)**.
 
 ---
 
@@ -100,7 +100,7 @@ Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`)**, **Python 
 - **[docs/USAGE.md](docs/USAGE.md)** — Complete C++20 & C99 guide, Python/Rust/Go bindings, packet headers, memory sizing, and practical tips.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Full 1–64-core & 6-ISA benchmark report against 8 competitor libraries and reproduction commands.
 - **[simulations/README.md](simulations/README.md)** — Real-network UDP socket simulations across 17 loss, burst, reordering, VoIP, and diode scenarios.
-- **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[code_math.md](code_math.md)** — 5-minute math overview, full finite-field proofs, wire layouts, and Code-to-Math map.
+- **[math.md](math.md)**, **[math_details.md](math_details.md)** (`docs/math/01..08` Chapter Index & Notation Hub) & **[code_math.md](code_math.md)** — 5-minute math overview, full finite-field proofs across eight chapters, wire layouts, and Code-to-Math map.
 
 ## Credits
 
@@ -110,7 +110,7 @@ Serval builds on the finite-field tower transforms of [`catid/cheetah`](https://
 - **Reed & Solomon** (`1960`), **Luby, Shokrollahi, et al.** ([RFC 6330](https://datatracker.ietf.org/doc/html/rfc6330) RaptorQ, `2011`), and **Roca & Teibi** ([RFC 8681](https://datatracker.ietf.org/doc/html/rfc8681) Sliding-Window FEC / `irtf-nwcrg/swif-codec`, `2020`).
 - **Christopher A. Taylor (`catid`)** — [Cheetah](https://github.com/catid/cheetah), [Leopard](https://github.com/catid/leopard), [Wirehair](https://github.com/catid/wirehair), [Siamese](https://github.com/catid/siamese), [CauchyCaterpillar](https://github.com/catid/CauchyCaterpillar), and [Fecal](https://github.com/catid/fecal).
 
-Full bibliographic citations live in **[math.md](math.md)** and **[math_details.md](math_details.md)**.
+Full bibliographic citations live in **[math.md](math.md)** and **[Ch 8 §7](docs/math/08-calibration-references-and-map.md#7-primary-literature-and-references)** (indexed via **[math_details.md](math_details.md)**).
 
 ## License
 

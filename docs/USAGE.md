@@ -329,7 +329,7 @@ Serval does not beat every library in every regime (see [BENCHMARKS.md §8](../B
 | [BENCHMARKS.md](../BENCHMARKS.md) | Full benchmark report: all 6 x86 ISAs, 1–64 cores, 8 reference libraries, methodology, and reproduction |
 | [simulations/README.md](../simulations/README.md) | Real-UDP socket simulations of every use case and how to rerun them |
 | [math.md](../math.md) | 5-minute mathematical overview of both codecs and the finite-field tower |
-| [math_details.md](../math_details.md) | Complete first-principles theorems, proofs, worked examples, and lower bounds |
+| [math_details.md](../math_details.md) | Chapter Index & Notation Hub for the 8-chapter first-principles proof suite (`docs/math/01..08`) |
 | [code_math.md](../code_math.md) | Where each theorem lives in the code: wire formats, memory sizing, and thresholds |
 | [FUNDAMENTAL_ALGORITHMS.md](FUNDAMENTAL_ALGORITHMS.md) | Research notes on the core algorithms |
 | [ALGORITHMIC_OPTIMIZATIONS.md](ALGORITHMIC_OPTIMIZATIONS.md) | Profiling notes and the optimization roadmap |

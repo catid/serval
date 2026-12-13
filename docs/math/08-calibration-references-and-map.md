@@ -1,0 +1,87 @@
+# Chapter 8: Empirical Calibration, Impossibility Bounds & Primary References
+
+[← Ch 7: Mode 2 Causal Streaming](07-mode2-causal-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
+
+> [!NOTE]
+> **What you'll learn in this chapter:** The six Threadripper 9980X (Zen 5) calibration experiments fixing Serval's dispatch crossovers, the optimization ledger separating modeled counts from measured speedups, the seven algebraic bounds and performance barriers governing rateless and causal erasure codes, and complete bibliographic references (including available DOIs, arXiv identifiers, and RFCs) with code-mapping links.
+
+---
+
+## 6. Empirical Calibration and Optimization Ledger
+
+The dispatch thresholds referred to in §3–§5 were calibrated on an idle 64-core AMD Ryzen Threadripper 9980X (Zen 5; 8 CCDs of 8 cores; 32 MiB L3 per CCD; 1 MiB 16-way L2 and 48 KiB 12-way L1d per core) with an isolated experiment suite. Each timed suite runs representative correctness checks before its sweep. Raw logs, result files, and the threshold definitions are listed in [code_math.md §6](../../code_math.md#6-calibration-data-and-provenance).
+
+### 6.1 The Six Calibration Experiments
+
+| Exp | Question | Result and adopted rule |
+| :---: | :--- | :--- |
+| 1 | Mode 2 parity field and anchor placement at `B_p = 16` (13.8 M trials: 10.8 M staggered, 1.8 M continuous, 1.2 M hashing diagnostics) | Keep the two-plane `GF(2^16)` parity field as default for all `W`, with keyed period-unique anchors. Staggered: `57 / 2.7` M stalls at +0, `41 / 2.7` M with one ordinary extra repair, `0 / 2.7` M with one covering repair. Continuous at `B_p = 16`: `16 / 900` k at +0, `0 / 900` k with one covering repair; `GF(2^32)`: `0 / 900` k at +0. Random hashing stalled in 0.389–3.27 percent of the `E = 128` cells. `GF(2^32)` remains an option (`0 / 2.7` M staggered at +0). |
+| 2 | Non-power-of-two `K`: dyadic Newton interpolation versus a pruned size-`T` inverse transform | Calibration only (no production use). Dyadic wins for `popcount(K) <= 2` (1.05–1.57x on the transform; 1.89–3.68x on eligible 256-repair emission) and for `popcount(K) = 3` with `K/T <= 0.62` at `S >= 16` KiB; the pruned transform wins by 1.22–5.76x for `popcount(K) >= 4`. |
+| 3 | Conjugate-orbit additive FFT (0.50 multiplies per byte) versus the tower transforms $`\Phi_{16}`$ / $`\Phi_{32}`$ | Disable the orbit transform in every tier: $`\Phi_{16}`$ / $`\Phi_{32}`$ is faster by 1.54–2.56x (Tier 2) and 3.33–4.75x (Tier 3), because per-coset orbit folding consumed 43.8–80.3 percent of the orbit transform's time. |
+| 4 | Mode 1 decode crossovers among Regimes A-direct, A-residual, and B | A-direct for $`1 \le e_0 \le \tau_{\mathrm{direct}}`$ (`8 / 16 / 32` at `K = 1K / 4K / 16K`, `S = 1408` B; `8 / 32 / 32` at `S = 64` KiB, GFNI). A-residual beat B by 1.32–2.14x on the displayed `K = 4096`, `S = 1408` B, AVX2+GFNI slice (1.05–4.47x over all recorded residual-band cells) up to $`\tau_{\mathrm{residual}}`$. Production dispatch follows §4.4. |
+| 5 | Mode 2 schedule: flat 256-chunk ring versus a dyadic ramp `16 ... 1024` | Flat schedule by default for all `W`, with effective production encoder chunk caps (in packets) of 16 for `W <= 128` and $`\max(16, \min(g_{\mathrm{cfg}}, \mathrm{clamp}(2^{\lfloor \log_2 \lfloor W/4 \rfloor \rfloor}, 64, 256)))`$ for `W >= 129` (giving 64 for `129 <= W <= 511`, 128 for `512 <= W <= 1023`, and 256 for `W >= 1024` under the default cap `g_cfg = 256`). Across all six paired cells: +24 to +76 percent throughput; 13.03–58.0x lower source-add p99; 1.7–2.5x lower source-add p99.9; 1.03–5.85x lower full-tick p99. Full-tick p99.9 improved 1.47x, 1.02x, 1.74x at `W = 1024, 4096, 16384` on AVX2+GFNI, and 1.61x, 1.10x, 1.60x on AVX2. |
+| 6 | Partitioning one transform across CCDs and cores | Thread caps by footprint: 1 thread below 256 KiB, at most 8 (one CCD) below 16 MiB, 16 below 20 MiB, 32 below 48 MiB, up to 64 above. With enough 256-byte column slabs per worker, barrier-free column slabs win: at `K = 4096`, `S = 65,536`, 3.32x at 32 threads (256 B slabs, 26.12 GB/s) and 4.07x at 64 threads (512 B slabs) over coset blocks. For MTU packets, quarter-plane coset blocks win: at `K = 16,384`, `S = 1408`, 2.83x at 8 threads and 6.74x at 32 threads over 256 B slabs. |
+| — | Power-of-two row strides | Pad the 64-byte-rounded row stride by 64 bytes whenever it is a multiple of 1 KiB, mitigating set aliasing at 1, 2, 4, 16, and 32 KiB strides: 2.5–12x at `S = 65,536` (from 0.11 to 1.29 GB/s on one thread at `N = 65,536`). |
+
+### 6.2 Optimization Ledger
+
+Each entry separates modeled operation counts, projections, and measurements. Historical microbenchmark reports without checked-in raw rows are labeled as such; the final post-optimization sweep supersedes all of them.
+
+| Optimization | Mechanism | Modeled, projected, or measured effect |
+| :--- | :--- | :--- |
+| Tier-3 subfield locators | Theorems 4.3A–B, two-block log-domain FWHT linearity, three-log scalar arithmetic | *Measured, single core, `S = 1408` B, 50%:* decode `606.3 -> 166.9` ms (AVX2+GFNI, 3.63x) and 128.8 ms (AVX-512+GFNI, 4.71x against the AVX2+GFNI baseline) at `K = 65,536`; `4,229.6 -> 782.3 / 665.1` ms (`5.41x / 6.36x`) at `K = 262,144`. *Inferred:* locator share $`95.7\% \to 1.79\%`$ and $`75.4\% \to 5.25\%`$ (cross-run estimates: isolated locator time over measured end-to-end time); isolated locator time `~= 580 -> 2.3` ms and `~= 3,190 -> 34.9` ms (historical report). |
+| Mask-geometry partition and sparse tree | §4.4 modeled search, 8-point leaves, copy-free merge, transposed sparse emission | *Modeled:* 2.2–10x fewer operations and 27.7 GB less XOR traffic at `K = 65,536`, 99% loss. *Projected:* more than 6x end-to-end versus naive Regime B at `S = 64` KiB, 99% loss. |
+| Two-sided coset-compressed Cauchy | Theorem 5.3 | *Modeled operations:* `8.0x / 12.8x / 15.1x` at `E = 64 / 256 / 1024`. *Projected wall time:* about `3.5x / 9.6x / 14x` (about `24 -> 1.65` ms at `E = 1024`). |
+| Single-read weighted fold | Theorem 5.2 | *Modeled traffic:* 2.65x (`720 -> 272` rows per chunk; 38.5 MiB per rebuild at `W = 16,384`, `S = 1408` B). |
+| Memory-footprint wave (`K = 1024`, `S = 1408` B) | Ascending blocked derivative, guarded dense-subtree promotion, copy-eliding target transforms, direct emission into caller buffers, direct-pointer decode, log-domain inverse Cauchy construction | *Historical microbenchmark reports:* derivative 3.44x (`130.4 -> 37.9` µs), pruned interpolation 2.45x (`187.8 -> 76.8` µs), log-domain Cauchy setup 24.4x (`~= 66 -> 2.70` µs). |
+| Additive epoch rebase for emission | Theorem 4.4, Corollary 4.4a, Theorem 4.4b, Lemma 4.4c | *Research-prototype measurements before integration*, single core, `S = 1408` B, 256-repair batches near coordinate `4 x 10^9`: `6.20 -> 13.65` GB/s at `K = 1024` (AVX-512+GFNI, 2.20x) and `3.02 -> 6.19` GB/s (AVX2, 2.05x); persistent traversal raised `K = 16,384` from 0.211 to 2.22 GB/s. Rebase cost per epoch: about 30 µs (`K = 256`), 164 µs (`K = 1024`), 5.5 ms (`K = 16,384`), amortized over 65,536 repairs. |
+| Straddling late-join decode | Theorem 4.3C, Theorem 4.6 with Corollary 4.6a, Proposition 4.7 | *Research-prototype measurements before integration*, single core, `S = 1408` B, 50% loss, windows straddling `2^15`, `2^16`, `2^20`, or `0xFFFF0000`: locator time 4.5–14.7x lower; total decode 1.4–3.25x faster on AVX-512+GFNI; non-straddling high-epoch cases also gained 18–32 percent from removing per-block rebases. |
+
+The final, integrated measurements for every row are produced by the post-optimization benchmark sweep.
+
+### 6.3 Fundamental Impossibility Bounds and Algebraic Limits
+
+Several hard lower bounds and algebraic barriers separate what exact-MDS rateless or causal codes achieve from what requires redundant storage, relaxed overhead, or a wire-format change:
+
+| Limit | Proven bound or algebraic barrier | Consequence |
+| :--- | :--- | :--- |
+| Exact-MDS support & `K`-cell probe bound | *Proven bound:* Every systematic repair row of an exact-MDS code has Hamming weight `K`; storing strictly `K` static equal-capacity packet-sized cells forces mean probe count $`\bar{t} \ge K\big(1 - (K - 1)/R\big)`$ across `R > 0` distinct repair queries. | Sublinear isolated random-repair emission requires redundant preprocessed storage (`M > K` cells), as realized on `2^9 <= T <= 2^16` by Theorem 4.8. |
+| Sharp deterministic `h`-packet overhead frontier | *Proven bound:* Allowing guaranteed recovery from any `K + h` of `K + R` packets lowers minimum mean and worst-case raw-source weights only to `K(1 - h/R)` and `K - floor(K h / R)` (both sharp). | Over a `2^32` repair horizon, deterministic 1-packet overhead (`h = 1`) leaves nearly every repair row dense and cannot buy probabilistic LT sparsity. |
+| Gray-code epoch non-sparsity & gate rank | *Proven bound:* For `N = 2^m <= 65,536` (`m >= 1`) and any shift $`b \notin \mathbb{F}_{2^{16}}`$, the novel-basis translation matrix `U_b` has exactly `3^m` nonzero entries, and its non-subfield gate rank under conjugate difference is `N / 2`. | Reordering epochs by Gray code cannot make additive translation sparse (`3^16 = 43,046,721` nonzeros at `N = 65,536`); amortization relies on incremental pacing (§4.9.1). |
+| Unstructured 99% scattered-loss barrier | *Algorithmic/empirical barrier (not a proven universal lower bound):* Exact algebraic subproduct-tree interpolation over `K` unstructured coordinates takes `O(K log^2 K)` work; under independent Bernoulli reception at rate `p = 0.01`, aligned 4-point repair fibers occur with probability `p^4 = 10^-8` (zero observed in finite traces), and both radix-8/16 supernodes and direct leaves of size `>= 16` increase total byte products over radix-4 with small leaves. | Within current exact-MDS subproduct-tree decoders, scattered-loss speedups come from spectral reuse and ragged partitioning (§4.9.3), whereas existing linear-time scattered-loss fountains drop exact MDS. |
+| Staggered Mode 2 permutation limit | *Proven bound:* On two-window **nested** 3-erasure residual supports in `GF(2^16)` (two early trace-one repairs covering `{a, b, c}` and one later anchor covering `{b, c}`), an explicit three-erasure counterexample exists alongside a Kloosterman-sum bound ([Weil, 1948](#ref-weil1948)) proving 8,128–8,256 bad unordered early-row pairs per fixed later anchor. | No permutation of the full `GF(2^16)` anchor set prevents every staggered singularity under arbitrary skipped repairs; Stage 3c rank detection remains necessary. |
+| Short-payload horizon limit | *Proven bound:* Shortening any exact-MDS code over an `S`-byte symbol alphabet ($`A = 2^{8 S}`$) to dimension 2 gives `n <= A + K - 1` for `K >= 2`. | Unpadded 1–3-byte packets cannot sustain a `2^32` coordinate horizon without padding or aggregation (matching Theorem 4.1). |
+| Online materialization & `K`-packet integrity limits | *Proven bound:* Any `K - 1` MDS symbols leave every missing packet undetermined, so materializing `E` missing packets after the `K`-th arrival costs $`\Omega(E S)`$ writes; any `K` unrestricted symbols biject onto the message space. | Deterministic single-symbol corruption detection requires at least `K + 1` packets (Theorem 4.9), and authenticated integrity requires a cryptographic MAC. |
+
+---
+
+## 7. Primary Literature and References
+
+- <a id="ref-as1927"></a>**Artin–Schreier extensions in characteristic `p` (1927).** Emil Artin and Otto Schreier, "Eine Kennzeichnung der reell abgeschlossenen Körper," *Abhandlungen aus dem Mathematischen Seminar der Universität Hamburg*, 5:225–231, 1927. [DOI: 10.1007/BF02952522](https://doi.org/10.1007/BF02952522)
+- <a id="ref-weil1948"></a>**Kloosterman exponential-sum bound (1948).** André Weil, "On Some Exponential Sums," *Proceedings of the National Academy of Sciences*, 34(5):204–207, 1948. [DOI: 10.1073/pnas.34.5.204](https://doi.org/10.1073/pnas.34.5.204)
+- <a id="ref-schechter1959"></a>**Closed-form Cauchy matrix inversion (1959).** Samuel Schechter, "On the Inversion of Certain Matrices," *Mathematical Tables and Other Aids to Computation* (*Mathematics of Computation*), 13(66):73–77, 1959. [DOI: 10.1090/S0025-5718-1959-0105798-2](https://doi.org/10.1090/S0025-5718-1959-0105798-2)
+- <a id="ref-rs1960"></a>**Reed–Solomon codes (1960).** Irving S. Reed and Gustave Solomon, "Polynomial Codes over Certain Finite Fields," *Journal of the Society for Industrial and Applied Mathematics*, 8(2):300–304, 1960. [DOI: 10.1137/0108018](https://doi.org/10.1137/0108018)
+- <a id="ref-bs1980"></a>**Static-to-dynamic decomposable structures (1980).** Jon L. Bentley and James B. Saxe, "Decomposable Searching Problems I: Static-to-Dynamic Transformation," *Journal of Algorithms*, 1(4):301–358, 1980. [DOI: 10.1016/0196-6774(80)90015-2](https://doi.org/10.1016/0196-6774(80)90015-2)
+- <a id="ref-montgomery1987"></a>**Simultaneous batch inversion (1987).** Peter L. Montgomery, "Speeding the Pollard and Elliptic Curve Methods of Factorization," *Mathematics of Computation*, 48(177):243–264, 1987 (Section 10.3.1). [DOI: 10.1090/S0025-5718-1987-0866113-7](https://doi.org/10.1090/S0025-5718-1987-0866113-7)
+- <a id="ref-cantor1989"></a>**Cantor bases and additive polynomial arithmetic (1989).** David G. Cantor, "On Arithmetical Algorithms over Finite Fields," *Journal of Combinatorial Theory, Series A*, 50(2):285–300, 1989. [DOI: 10.1016/0097-3165(89)90020-4](https://doi.org/10.1016/0097-3165(89)90020-4)
+- <a id="ref-bls2003"></a>**Transposition principle and subproduct-tree evaluation (2003).** Alin Bostan, Grégoire Lecerf, and Éric Schost, "Tellegen's Principle into Practice," *Proc. ISSAC 2003*, pp. 37–44. [DOI: 10.1145/860854.860870](https://doi.org/10.1145/860854.860870)
+- <a id="ref-didier2009"></a>**Log-domain Walsh locator convolution (2009).** Frédéric Didier, "Efficient erasure decoding of Reed-Solomon codes," 2009. [arXiv:0901.1886](https://arxiv.org/abs/0901.1886)
+- <a id="ref-gm2010"></a>**Additive FFTs over binary fields (2010).** Shuhong Gao and Todd Mateer, "Additive Fast Fourier Transforms Over Finite Fields," *IEEE Transactions on Information Theory*, 56(12):6265–6272, 2010. [DOI: 10.1109/TIT.2010.2079016](https://doi.org/10.1109/TIT.2010.2079016)
+- <a id="ref-rfc6330"></a>**RaptorQ (RFC 6330, 2011).** Michael Luby, Amin Shokrollahi, Mark Watson, Thomas Stockhammer, and Lorenz Minder, "RaptorQ Forward Error Correction Scheme for Object Delivery," IETF RFC 6330, August 2011. [RFC 6330](https://datatracker.ietf.org/doc/html/rfc6330)
+- <a id="ref-lch2014"></a>**LCH novel polynomial basis (FOCS 2014).** Sian-Jheng Lin, Wei-Ho Chung, and Yunghsiang S. Han, "Novel Polynomial Basis and Its Application to Reed–Solomon Erasure Codes," *Proc. FOCS 2014*, pp. 316–325. [arXiv:1404.3458](https://arxiv.org/abs/1404.3458)
+- <a id="ref-lch2016"></a>**LCH-FFT erasure codes (IEEE TIT 2016).** Sian-Jheng Lin, Tareq Y. Al-Naffouri, Yunghsiang S. Han, and Wei-Ho Chung, "Novel Polynomial Basis With Fast Fourier Transform and Its Application to Reed–Solomon Erasure Codes," *IEEE Transactions on Information Theory*, 62(11):6284–6299, 2016. [DOI: 10.1109/TIT.2016.2608892](https://doi.org/10.1109/TIT.2016.2608892)
+- <a id="ref-rfc8681"></a>**Sliding-window RLC FEC (RFC 8681, 2020).** Vincent Roca and Belkacem Teibi, "Sliding Window Random Linear Code (RLC) Forward Erasure Correction (FEC) Schemes for FECFRAME," IETF RFC 8681, January 2020. [RFC 8681](https://datatracker.ietf.org/doc/html/rfc8681)
+- <a id="ref-bhargava2022"></a>**Fast multivariate multipoint evaluation over finite fields (FOCS 2022).** Vishwas Bhargava, Sumanta Ghosh, Zeyu Guo, Mrinal Kumar, and Chris Umans, "Fast Multivariate Multipoint Evaluation Over All Finite Fields," *Proc. FOCS 2022*. [arXiv:2205.00342](https://arxiv.org/abs/2205.00342)
+- <a id="ref-it2026"></a>**Fast LCH erasure decoding (IEEE TIT 2026).** Chao Chen, Sian-Jheng Lin, Nianqi Tang, Yunghsiang S. Han, Suihua Cai, Leilei Yu, Zhongwei Li, Baoming Bai, and Bo Bai, "Two Fast Erasure Decoding Algorithms for Reed–Solomon Codes Based on LCH-FFT," *IEEE Transactions on Information Theory*, 72(6):3784–3798, 2026. [DOI: 10.1109/TIT.2026.3685291](https://doi.org/10.1109/TIT.2026.3685291)
+- <a id="ref-thc2026"></a>**Vanishing polynomials via FWHT (2026).** Nianqi Tang, Yunghsiang S. Han, and Chao Chen, "Computing Vanishing Polynomials with Fast Walsh-Hadamard Transforms," 2026. [arXiv:2611.39008](https://arxiv.org/abs/2611.39008)
+- <a id="ref-cheetah"></a>**Cheetah-RS, Leopard-RS, Wirehair, Siamese.** Christopher A. Taylor: [Cheetah-RS](https://github.com/catid/cheetah) (subfield-collapsed tower LCH transforms), [Leopard-RS](https://github.com/catid/leopard), <a id="ref-wirehair"></a>[Wirehair](https://github.com/catid/wirehair), and [Siamese](https://github.com/catid/siamese).
+
+---
+
+## 8. Implementation Mapping
+
+The principal theorems, equations, and implemented algorithms across Chapters 1–8 are mapped to their C++ realization — public API names, internal functions, kernels, wire structures, thresholds, tests, and data files — in **[code_math.md](../../code_math.md)**, section by section.
+
+---
+
+[← Ch 7: Mode 2 Causal Streaming](07-mode2-causal-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
