@@ -101,6 +101,7 @@ Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`)**, **Python 
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Full 1–64-core & 6-ISA benchmark report against 8 competitor libraries and reproduction commands.
 - **[simulations/README.md](simulations/README.md)** — Real-network UDP socket simulations across 17 loss, burst, reordering, VoIP, and diode scenarios.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** (`docs/math/01..08` Chapter Index & Notation Hub) & **[code_math.md](code_math.md)** — 5-minute math overview, full finite-field proofs across eight chapters, wire layouts, and Code-to-Math map.
+- **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/)** — Machine-checked 22-theorem Lean 4 + Mathlib formalization (`Lean` + `nanoda` + `con-ron`), also published at root on orphan branch [`palomar/serval-v2-bounds`](https://github.com/catid/serval/tree/palomar/serval-v2-bounds) for Palomar Registry submission.
 
 ## Credits
 
