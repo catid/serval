@@ -1918,6 +1918,181 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_decoder_stats(
     serval_stream_decoder_stats_t* out_stats);
 SERVAL_C_API uint32_t SERVAL_CALL serval_stream_decoder_num_threads(const serval_stream_decoder_t* dec);
 
+/* ========================================================================== */
+/* Serval v2 Unified Opt-In C99 ABI (Additive, SERVAL_WIRE_V1 == 0 Preserved) */
+/* ========================================================================== */
+
+/* Additive status codes (SERVAL_STATUS_CAPACITY_EXCEEDED = -6 above) */
+enum {
+    SERVAL_STATUS_DEPENDENT_REPAIR       =   2,
+    SERVAL_STATUS_NEED_DRAIN             =   3,
+    SERVAL_STATUS_INCONSISTENT_EQUATION  = -10,
+    SERVAL_STATUS_EXPIRED_UNRECOVERABLE  = -11,
+    SERVAL_STATUS_AUTH_REQUIRED          = -12
+};
+
+/* Authoritative Serval wire profile IDs (SERVAL_WIRE_V1 = 0u permanent) */
+typedef uint32_t serval_wire_profile_t;
+enum {
+    SERVAL_WIRE_V1                      =   0u,
+    SERVAL_WIRE_V2_STREAM_R4            =   1u,
+    SERVAL_WIRE_V2_STREAM_T32           =   2u,
+    SERVAL_WIRE_V2_BLOCK_PC             =   3u,
+    SERVAL_WIRE_V2_BLOCK_P32            =   4u,
+    SERVAL_WIRE_V2_STREAM_T64           = 100u, /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
+    SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL   = 101u, /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
+    SERVAL_WIRE_V2_BLOCK_B32_HEAVY      = 102u, /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
+    SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT = 103u  /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
+};
+
+/* v2 AUTO ISA sentinel (live SERVAL_ISA_SCALAR == 0 is explicit scalar, NOT auto) */
+#define SERVAL_V2_ISA_AUTO UINT32_MAX
+
+typedef uint32_t serval_v2_role_t;
+enum {
+    SERVAL_V2_ROLE_UNSPECIFIED = 0u,
+    SERVAL_V2_ROLE_ENCODER     = 1u,
+    SERVAL_V2_ROLE_DECODER     = 2u
+};
+
+typedef uint32_t serval_v2_coding_law_t;
+enum {
+    SERVAL_V2_LAW_DEFAULT  = 0u, /* PC6/PC6-32 @ K=1024, PC5/PC5-32 @ K=4096/16384; R4 D=3; T32 W=64 */
+    SERVAL_V2_LAW_PC5      = 1u, /* explicit PC5 assertion: valid ONLY at K in {4096, 16384} on profiles 3 & 4 */
+    SERVAL_V2_LAW_R4_D5    = 2u, /* selects D=5 9-slot sender queue on STREAM_R4 (1) */
+    SERVAL_V2_LAW_R6_ORTHO = 3u  /* selects R6 6-moment witness law on STREAM_R4 (1) */
+};
+
+typedef uint32_t serval_v2_flags_t;
+enum {
+    SERVAL_V2_FLAG_BORROW_SOURCE  = 1u << 0,
+    SERVAL_V2_FLAG_BORROW_REPAIR  = 1u << 1,
+    SERVAL_V2_FLAG_LAZY_FULL_SCAN = 1u << 2,
+    SERVAL_V2_FLAG_REF_SHAKE128   = 1u << 3,
+    SERVAL_V2_FLAG_FULL_SPILL     = 1u << 4
+};
+
+typedef struct serval_stream_v2_encoder serval_stream_v2_encoder_t;
+typedef struct serval_stream_v2_decoder serval_stream_v2_decoder_t;
+
+/* Exact 160-byte unified v2 options record (fixed-width, -fshort-enums immune) */
+typedef struct serval_v2_options {
+    uint32_t struct_size, abi_version, profile, flags;          /*   0..15  */
+    uint32_t k, w, packet_bytes, stripe_group_count;            /*  16..31  */
+    uint32_t u_cap, v_max, reorder_capacity, pending_capacity;  /*  32..47  */
+    uint32_t role, isa, coding_law, attempt;                    /*  48..63  */
+    uint64_t session_epoch, block_id, source_id, repair_id;     /*  64..95  */
+    uint8_t  code_seed[32];                                     /*  96..127 */
+    uint8_t  reserved[32];                                      /* 128..159 */
+} serval_v2_options_t;
+
+typedef char serval_v2_c99_sizeof_options[(sizeof(serval_v2_options_t) == 160u) ? 1 : -1];
+
+/*
+ * Serval v2 Ownership & Aliasing Contract:
+ *   - stream_v2_{encoder,decoder}_create() borrows caller-owned, 64B-aligned
+ *     [workspace, workspace + workspace_bytes) exclusively from successful create
+ *     until destroy (preserved across transactional reset; destroy releases borrow
+ *     without calling free()). All create/workspace_bytes pointers (opts, workspace,
+ *     out_*) must be pairwise disjoint; no output pointer is mutated before
+ *     overlap validation succeeds. Packet inputs are copied/consumed synchronously
+ *     (BORROW_SOURCE | BORROW_REPAIR rejected on stream_v2_*).
+ *   - stream_v2_encoder_add_source() requires contiguous 0-based sequence numbers
+ *     starting at seq == 0 after create or reset (0, 1, 2, ...); non-zero initial
+ *     seq or non-contiguous seq returns SERVAL_STATUS_INVALID_ARGUMENT.
+ *   - fountain_v2_{encode,decode}_block() borrows are strictly call-scoped.
+ *     When (flags & (BORROW_SOURCE | BORROW_REPAIR)) == (BORROW_SOURCE | BORROW_REPAIR),
+ *     decode_block takes K + 2 exclusively borrowed, 64B-aligned, pairwise-disjoint
+ *     writable row_bytes slots in pkt_slots[0..K+1]: each surviving systematic
+ *     out_sources[i] may alias its matching surviving systematic slot (which is
+ *     never overwritten during elimination), whereas each missing out_sources[i]
+ *     may alias only a unique non-systematic (repair or spare) slot in
+ *     pkt_slots[0..K+1] (or a disjoint caller buffer) for <= 1.15x in-place
+ *     recovery. Without BORROW_SOURCE | BORROW_REPAIR, all out_sources[0..K-1]
+ *     buffers must be pairwise disjoint from each other, pkt_slots, and workspace.
+ *     All algebraic consistency checks complete prior to output publication.
+ */
+SERVAL_C_API const char* SERVAL_CALL serval_wire_profile_name(serval_wire_profile_t profile);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_config_default(
+    serval_v2_options_t* out_opts,
+    serval_wire_profile_t profile);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_encoder_workspace_bytes(
+    const serval_v2_options_t* opts,
+    size_t* out_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_encoder_create(
+    const serval_v2_options_t* opts,
+    void* workspace,
+    size_t workspace_bytes,
+    serval_stream_v2_encoder_t** out_enc);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_encoder_reset(
+    serval_stream_v2_encoder_t* enc,
+    uint64_t session_epoch);
+SERVAL_C_API void SERVAL_CALL serval_stream_v2_encoder_destroy(
+    serval_stream_v2_encoder_t* enc);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_encoder_add_source(
+    serval_stream_v2_encoder_t* enc,
+    uint64_t seq,
+    const uint8_t* data,
+    size_t data_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_encoder_emit_repair(
+    serval_stream_v2_encoder_t* enc,
+    uint64_t repair_ord,
+    uint8_t* out_wire,
+    size_t out_cap,
+    size_t* out_written);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_decoder_workspace_bytes(
+    const serval_v2_options_t* opts,
+    size_t* out_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_decoder_create(
+    const serval_v2_options_t* opts,
+    void* workspace,
+    size_t workspace_bytes,
+    serval_stream_v2_decoder_t** out_dec);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_decoder_reset(
+    serval_stream_v2_decoder_t* dec,
+    uint64_t session_epoch);
+SERVAL_C_API void SERVAL_CALL serval_stream_v2_decoder_destroy(
+    serval_stream_v2_decoder_t* dec);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_decoder_add_source(
+    serval_stream_v2_decoder_t* dec,
+    uint64_t seq,
+    const uint8_t* data,
+    size_t data_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_decoder_add_repair(
+    serval_stream_v2_decoder_t* dec,
+    uint64_t repair_ord,
+    uint64_t newest_seq,
+    const uint8_t* wire_data,
+    size_t wire_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_decoder_pop_recovered(
+    serval_stream_v2_decoder_t* dec,
+    uint64_t* out_seq,
+    uint8_t* out_data,
+    size_t out_cap,
+    size_t* out_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_v2_config_default(
+    serval_v2_options_t* out_opts,
+    serval_wire_profile_t profile);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_v2_workspace_bytes(
+    const serval_v2_options_t* opts,
+    size_t* out_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_v2_encode_block(
+    const serval_v2_options_t* opts,
+    const uint8_t* const* src_ptrs,
+    const uint32_t* repair_ids,
+    uint8_t* const* out_repairs,
+    size_t repair_count,
+    void* workspace,
+    size_t workspace_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_fountain_v2_decode_block(
+    const serval_v2_options_t* opts,
+    const uint32_t* pkt_ids,
+    uint8_t* const* pkt_slots,
+    size_t pkt_count,
+    uint8_t* const* out_sources,
+    void* workspace,
+    size_t workspace_bytes);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -25,3 +25,58 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/stream/stream_decoder.cpp")
         )
     endif()
 endif()
+
+# Serval v2 common primitives & Mode-2 streaming modules (baseline ISA pure)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_common/v2_primitives.cpp")
+    cheetah_rateless_add_sources(ISA BASELINE
+        src/internal/v2_common/v2_primitives.cpp
+    )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/m2_dec.cpp")
+    cheetah_rateless_add_sources(ISA BASELINE
+        src/internal/v2_stream/m2_dec.cpp
+    )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/r4_stream.cpp")
+    cheetah_rateless_add_sources(ISA BASELINE
+        src/internal/v2_stream/r4_stream.cpp
+    )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/t32_stream.cpp")
+    cheetah_rateless_add_sources(ISA BASELINE
+        src/internal/v2_stream/t32_stream.cpp
+    )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_dispatch.cpp")
+    cheetah_rateless_add_sources(ISA BASELINE
+        src/internal/v2_stream/v2_stream_dispatch.cpp
+    )
+endif()
+
+if(CHEETAH_RATELESS_BUILD_TESTS AND BUILD_TESTING AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serval_v2_stream.cpp")
+    add_executable(test_serval_v2_stream tests/test_serval_v2_stream.cpp)
+    set_target_properties(test_serval_v2_stream PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_include_directories(test_serval_v2_stream PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_compile_definitions(test_serval_v2_stream PRIVATE
+        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+        SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+    )
+    target_compile_options(test_serval_v2_stream PRIVATE
+        ${CHEETAH_RATELESS_COMMON_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
+    )
+    target_link_libraries(test_serval_v2_stream PRIVATE serval_c cheetah_rateless Threads::Threads)
+    add_test(NAME test_serval_v2_stream COMMAND test_serval_v2_stream)
+endif()

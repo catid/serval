@@ -259,11 +259,15 @@ def is_sse4_pextrw(raw: List[int]) -> bool:
 # Manifest Extraction (CMakeLists.txt + cmake/*.cmake + serval_c.h)
 # ---------------------------------------------------------------------------
 
-def parse_tu_manifest(source_dir: Path) -> Dict[str, str]:
-    """Return mapping of source basename (e.g. 'fountain_decoder.cpp') -> ISA tier."""
+def parse_tu_manifest(source_dir: Path) -> Tuple[Dict[str, str], Set[str]]:
+    """Return (normalized_source_relpath -> ISA tier, set of v2_fountain gated relpaths)."""
     cmake_files = [source_dir / "CMakeLists.txt"] + sorted((source_dir / "cmake").glob("*.cmake"))
     call_re = re.compile(r"cheetah_rateless_add_sources\s*\(([^)]*)\)", re.S)
-    manifest: Dict[str, str] = {"serval_c.cpp": "BASELINE"}
+    manifest: Dict[str, str] = {
+        "src/serval_c.cpp": "BASELINE",
+        "src/serval_v2_c.cpp": "BASELINE",
+    }
+    v2_fountain_tus: Set[str] = set()
 
     for cf in cmake_files:
         if not cf.is_file():
@@ -282,14 +286,16 @@ def parse_tu_manifest(source_dir: Path) -> Dict[str, str]:
             if tier not in VALID_TIERS:
                 continue
             for tok in tokens[idx:]:
-                tok = tok.strip('"').strip("'")
+                tok = tok.strip('"').strip("'").replace("\\", "/")
                 if not tok or tok.startswith("$") or not tok.endswith((".cpp", ".cc", ".c")):
                     continue
-                bn = os.path.basename(tok)
-                if bn in manifest and manifest[bn] != tier:
-                    raise RuntimeError(f"Conflicting ISA tier for {bn}: {manifest[bn]} vs {tier}")
-                manifest[bn] = tier
-    return manifest
+                rel = os.path.normpath(tok).replace("\\", "/")
+                if rel in manifest and manifest[rel] != tier:
+                    raise RuntimeError(f"Conflicting ISA tier for {rel}: {manifest[rel]} vs {tier}")
+                manifest[rel] = tier
+                if "v2_fountain/" in rel or os.path.basename(rel).startswith("v2_fountain_"):
+                    v2_fountain_tus.add(rel)
+    return manifest, v2_fountain_tus
 
 
 def parse_header_c_exports(header_path: Path) -> List[str]:
@@ -308,39 +314,128 @@ def parse_header_c_exports(header_path: Path) -> List[str]:
 
 
 def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
+    """Parse _serval_c_v1_exported_symbols (200), _serval_c_v2_exported_symbols (19),
+    and _serval_c_exported_symbols (219 union) in a single global source-order pass over
+    set() and list(APPEND ...) statements, rejecting unknown tokens, missing lists, or
+    duplicate entries before set() conversion."""
     text = cmake_path.read_text(encoding="utf-8")
     text = re.sub(r"#.*$", "", text, flags=re.M)
-    syms: Set[str] = set()
-    found_any = False
 
-    for m in re.finditer(r"set\s*\(\s*_serval_c_exported_symbols\b(.*?)\)", text, flags=re.S):
-        found_any = True
-        syms.update(re.findall(r"\b(serval_[A-Za-z0-9_]+)\b", m.group(1)))
+    tracked = (
+        "_serval_c_v1_exported_symbols",
+        "_serval_c_v2_exported_symbols",
+        "_serval_c_exported_symbols",
+    )
+    tracked_alt = "|".join(re.escape(v) for v in tracked)
+    stmt_re = re.compile(
+        rf"\b(?:(set)\s*\(\s*({tracked_alt})\b|(list)\s*\(\s*APPEND\s+({tracked_alt})\b)(.*?)\)",
+        flags=re.S,
+    )
+    var_ref_re = re.compile(r"^\$\{\s*([A-Za-z0-9_]+)\s*\}$")
+    sym_tok_re = re.compile(r"^serval_[A-Za-z0-9_]+$")
 
-    for m in re.finditer(
-        r"list\s*\(\s*APPEND\s+_serval_c_exported_symbols\b(.*?)\)", text, flags=re.S
-    ):
-        found_any = True
-        syms.update(re.findall(r"\b(serval_[A-Za-z0-9_]+)\b", m.group(1)))
+    vars_map: Dict[str, List[str]] = {}
+    for m in stmt_re.finditer(text):
+        is_set = m.group(1) is not None
+        var_name = m.group(2) if is_set else m.group(4)
+        body = m.group(5)
+        expanded: List[str] = []
+        for raw_tok in body.split():
+            tok = raw_tok.strip('"')
+            if not tok:
+                continue
+            vm = var_ref_re.match(tok)
+            if vm:
+                ref_name = vm.group(1)
+                if var_name != "_serval_c_exported_symbols":
+                    raise RuntimeError(
+                        f"Unexpected variable indirection '${{{ref_name}}}' in {var_name} in {cmake_path}"
+                    )
+                if ref_name not in vars_map:
+                    raise RuntimeError(
+                        f"Undefined variable reference '${{{ref_name}}}' in {var_name} in {cmake_path}"
+                    )
+                expanded.extend(vars_map[ref_name])
+            elif sym_tok_re.match(tok):
+                expanded.append(tok)
+            else:
+                raise RuntimeError(
+                    f"Unexpected non-serval token '{raw_tok}' in {var_name} in {cmake_path}"
+                )
+        if is_set or var_name not in vars_map:
+            vars_map[var_name] = expanded
+        else:
+            vars_map[var_name].extend(expanded)
 
-    if not found_any:
-        raise RuntimeError(f"Could not find _serval_c_exported_symbols in {cmake_path}")
-    return sorted(syms)
+    missing_vars = [v for v in tracked if v not in vars_map]
+    if missing_vars:
+        raise RuntimeError(
+            f"Missing required C ABI export manifest(s) in {cmake_path}: {missing_vars}"
+        )
+
+    def check_no_dups(var_name: str, items: List[str]) -> Set[str]:
+        seen: Set[str] = set()
+        dups: List[str] = []
+        for sym in items:
+            if sym in seen:
+                dups.append(sym)
+            seen.add(sym)
+        if dups:
+            raise RuntimeError(f"Duplicate symbols in {var_name} in {cmake_path}: {sorted(set(dups))}")
+        return seen
+
+    v1_syms = check_no_dups("_serval_c_v1_exported_symbols", vars_map["_serval_c_v1_exported_symbols"])
+    v2_syms = check_no_dups("_serval_c_v2_exported_symbols", vars_map["_serval_c_v2_exported_symbols"])
+    resolved = check_no_dups("_serval_c_exported_symbols", vars_map["_serval_c_exported_symbols"])
+
+    if len(v1_syms) != 200:
+        raise RuntimeError(
+            f"Expected exact 200 frozen v1 symbols in _serval_c_v1_exported_symbols "
+            f"(found {len(v1_syms)}) in {cmake_path}"
+        )
+    if len(v2_syms) != 19:
+        raise RuntimeError(
+            f"Expected exact 19 v2 symbols in _serval_c_v2_exported_symbols "
+            f"(found {len(v2_syms)}) in {cmake_path}"
+        )
+    if v1_syms & v2_syms:
+        raise RuntimeError(
+            f"Overlap between v1 and v2 C ABI manifests: {sorted(v1_syms & v2_syms)}"
+        )
+
+    expected_union = v1_syms | v2_syms
+    if resolved != expected_union or len(resolved) != 219:
+        only_exp = sorted(expected_union - resolved)
+        only_got = sorted(resolved - expected_union)
+        raise RuntimeError(
+            f"_serval_c_exported_symbols must equal exact 219-symbol v1|v2 union "
+            f"(found {len(resolved)}, missing={only_exp[:5]}, extra={only_got[:5]}) in {cmake_path}"
+        )
+    return sorted(resolved)
 
 
-def detect_hooks_off_from_cache(build_dir: Path) -> Optional[bool]:
+def detect_cmake_bool_from_cache(build_dir: Path, var_name: str) -> Optional[bool]:
     cache = build_dir / "CMakeCache.txt"
     if not cache.is_file():
         return None
     text = cache.read_text(encoding="utf-8", errors="replace")
-    m_tests = re.search(r"^CHEETAH_RATELESS_BUILD_TESTS:BOOL=(\w+)\s*$", text, re.M)
-    m_bt = re.search(r"^BUILD_TESTING:BOOL=(\w+)\s*$", text, re.M)
-    off_vals = {"OFF", "FALSE", "0", "NO"}
-    if m_tests and m_tests.group(1).upper() in off_vals:
+    m = re.search(rf"^{re.escape(var_name)}:BOOL=(\w+)\s*$", text, re.M)
+    if not m:
+        return None
+    val = m.group(1).upper()
+    if val in {"ON", "TRUE", "1", "YES", "Y"}:
         return True
-    if m_bt and m_bt.group(1).upper() in off_vals:
+    if val in {"OFF", "FALSE", "0", "NO", "N"}:
+        return False
+    return None
+
+
+def detect_hooks_off_from_cache(build_dir: Path) -> Optional[bool]:
+    bt_tests = detect_cmake_bool_from_cache(build_dir, "CHEETAH_RATELESS_BUILD_TESTS")
+    bt_global = detect_cmake_bool_from_cache(build_dir, "BUILD_TESTING")
+    if bt_tests is False or bt_global is False:
         return True
-    if m_tests:
+    if bt_tests is True:
         return False
     return None
 
@@ -393,6 +488,13 @@ def discover_objects(build_dir: Path, config: Optional[str]) -> List[Path]:
 def verify_x86_64_elf(path: Path) -> bool:
     hdr = run_cmd(["readelf", "-h", str(path)])
     return "Advanced Micro Devices X86-64" in hdr or "X86-64" in hdr
+
+
+def verify_x86_64_linked_elf(path: Path) -> bool:
+    hdr = run_cmd(["readelf", "-h", str(path)])
+    is_x86_64 = ("Advanced Micro Devices X86-64" in hdr) or ("X86-64" in hdr)
+    is_linked = bool(re.search(r"^\s*Type:\s+(?:EXEC|DYN)\b", hdr, re.M))
+    return is_x86_64 and is_linked
 
 
 # ---------------------------------------------------------------------------
@@ -596,18 +698,9 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path], errors: List[str]) -> int
 def audit_shared_library(
     so_path: Path,
     header_exports: List[str],
-    cmake_exports: List[str],
     errors: List[str],
     verbose: bool,
 ) -> int:
-    if header_exports != cmake_exports:
-        only_hdr = sorted(set(header_exports) - set(cmake_exports))
-        only_cm = sorted(set(cmake_exports) - set(header_exports))
-        errors.append(
-            f"serval_c.h ({len(header_exports)}) vs cmake/c_api.cmake ({len(cmake_exports)}) "
-            f"manifest drift! only_hdr={only_hdr[:5]} only_cmake={only_cm[:5]}"
-        )
-
     nm_dyn = run_cmd(["nm", "-D", "--defined-only", str(so_path)])
     defined_serval: List[str] = []
     non_serval: List[str] = []
@@ -742,9 +835,21 @@ def run_audit(args: argparse.Namespace) -> int:
         print(f"ERROR: build directory does not exist: {build_dir}", file=sys.stderr)
         return 2
 
-    manifest = parse_tu_manifest(source_dir)
-    expected_baseline = sorted(k for k, v in manifest.items() if v == "BASELINE")
-    expected_x86_simd = sorted(k for k, v in manifest.items() if v not in ("BASELINE", "NEON"))
+    manifest, v2_fountain_tus = parse_tu_manifest(source_dir)
+    v2_fountain_cache = detect_cmake_bool_from_cache(build_dir, "SERVAL_ENABLE_V2_FOUNTAIN")
+    if v2_fountain_cache is None:
+        print(
+            f"ERROR: SERVAL_ENABLE_V2_FOUNTAIN:BOOL missing or unrecognized in {build_dir}/CMakeCache.txt",
+            file=sys.stderr,
+        )
+        return 2
+    v2_fountain_enabled = v2_fountain_cache is True
+    active_manifest = {
+        k: v for k, v in manifest.items()
+        if v2_fountain_enabled or (k not in v2_fountain_tus)
+    }
+    expected_baseline = sorted(k for k, v in active_manifest.items() if v == "BASELINE")
+    expected_x86_simd = sorted(k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON"))
     if len(expected_baseline) < 13:
         print(
             f"ERROR: expected >=13 baseline TUs in CMake manifest, parsed {len(expected_baseline)}: {expected_baseline}",
@@ -774,11 +879,39 @@ def run_audit(args: argparse.Namespace) -> int:
     simd_obj_count = 0
     total_insns = 0
 
+    def object_source_relpath(obj: Path) -> str:
+        rel_parts = list(obj.relative_to(build_dir).parts)
+        # Strip leading CMakeFiles/<target>.dir/[<config>/]
+        if len(rel_parts) >= 2 and rel_parts[0] == "CMakeFiles" and rel_parts[1].endswith(".dir"):
+            rel_parts = rel_parts[2:]
+        if args.config and rel_parts and rel_parts[0] == args.config:
+            rel_parts = rel_parts[1:]
+        rel_str = "/".join(rel_parts)
+        if rel_str.endswith(".o"):
+            rel_str = rel_str[:-2]
+        elif rel_str.endswith(".obj"):
+            rel_str = rel_str[:-4]
+        return os.path.normpath(rel_str).replace("\\", "/")
+
+    seen_obj_paths: Set[Path] = set()
     for obj in objs:
-        src_bn = object_source_basename(obj)
-        tier = manifest.get(src_bn)
+        seen_obj_paths.add(obj.resolve())
+        src_rel = object_source_relpath(obj)
+        src_bn = os.path.basename(src_rel)
+        is_v2_fountain_obj = (
+            src_rel in v2_fountain_tus
+            or src_bn.startswith("v2_fountain_")
+            or "/v2_fountain/" in f"/{src_rel}/"
+        )
+        if not v2_fountain_enabled and is_v2_fountain_obj:
+            errors.append(
+                f"Stale disabled v2_fountain object file present while SERVAL_ENABLE_V2_FOUNTAIN=OFF "
+                f"(clean/reconfigure build dir): {obj}"
+            )
+            continue
+        tier = active_manifest.get(src_rel)
         if tier is None:
-            errors.append(f"Unclassified library object file (update CMake manifest): {obj}")
+            errors.append(f"Unclassified library object file (update CMake manifest): {obj} (rel={src_rel})")
             continue
         if tier == "NEON":
             errors.append(f"Unexpected NEON object in x86-64 build: {obj}")
@@ -787,11 +920,32 @@ def run_audit(args: argparse.Namespace) -> int:
         total_insns += insns
         if tier == "BASELINE":
             baseline_obj_count += 1
-            seen_baseline_sources.add(src_bn)
+            seen_baseline_sources.add(src_rel)
         else:
             simd_obj_count += 1
-            seen_simd_sources.add(src_bn)
+            seen_simd_sources.add(src_rel)
             simd_objs_by_tier.setdefault(tier, []).append(obj)
+
+    # Even when --config <CFG> narrows active object discovery, scan ALL of cheetah_rateless.dir
+    # recursively when SERVAL_ENABLE_V2_FOUNTAIN=OFF so stale disabled v2_fountain .o files in
+    # sibling/top-level directories can never slip past!
+    if not v2_fountain_enabled:
+        cr_dir = build_dir / "CMakeFiles" / "cheetah_rateless.dir"
+        if cr_dir.is_dir():
+            for cand in sorted(cr_dir.rglob("*.o")):
+                if cand.resolve() in seen_obj_paths:
+                    continue
+                cand_rel = object_source_relpath(cand)
+                cand_bn = os.path.basename(cand_rel)
+                if (
+                    cand_rel in v2_fountain_tus
+                    or cand_bn.startswith("v2_fountain_")
+                    or "/v2_fountain/" in f"/{cand_rel}/"
+                ):
+                    errors.append(
+                        f"Stale disabled v2_fountain object file present while SERVAL_ENABLE_V2_FOUNTAIN=OFF "
+                        f"(clean/reconfigure build dir): {cand}"
+                    )
 
     missing_baseline = sorted(set(expected_baseline) - seen_baseline_sources)
     if missing_baseline:
@@ -805,26 +959,59 @@ def run_audit(args: argparse.Namespace) -> int:
     check_hooks_off = args.hooks_off or (cache_hooks_off is True)
     hooks_checked_count = 0
     so_path = find_artifact(build_dir, "libserval.so", args.config)
+    extra_linked_elfs: List[Path] = [Path(p).resolve() for p in (args.linked_elf or [])]
     if check_hooks_off:
         artifacts: List[Path] = list(objs)
         for extra_name in ("libcheetah_rateless.a", "libserval.a", "libserval.so"):
             p = find_artifact(build_dir, extra_name, args.config)
             if p is not None:
                 artifacts.append(p)
+        for elf_p in extra_linked_elfs:
+            if elf_p.is_file():
+                artifacts.append(elf_p)
         hooks_checked_count = audit_hooks_off_symbols(artifacts, errors)
 
-    # Shared library C99 ABI audit
+    # Shared library C99 ABI audit (check header vs CMake manifest drift unconditionally!)
     header_exports = parse_header_c_exports(source_dir / "include" / "serval" / "serval_c.h")
     cmake_exports = parse_cmake_c_manifest(source_dir / "cmake" / "c_api.cmake")
+    if header_exports != cmake_exports:
+        only_hdr = sorted(set(header_exports) - set(cmake_exports))
+        only_cm = sorted(set(cmake_exports) - set(header_exports))
+        errors.append(
+            f"serval_c.h ({len(header_exports)}) vs cmake/c_api.cmake ({len(cmake_exports)}) "
+            f"manifest drift! only_hdr={only_hdr[:5]} only_cmake={only_cm[:5]}"
+        )
     shared_export_count = 0
+    linked_elfs_checked = 0
     if so_path is not None:
         shared_export_count = audit_shared_library(
-            so_path, header_exports, cmake_exports, errors, args.verbose
+            so_path, header_exports, errors, args.verbose
         )
-        if args.check_linked_elfs:
-            audit_linked_elf(so_path, simd_objs_by_tier, errors, args.verbose)
     elif args.require_shared:
         errors.append(f"Required shared library libserval.so not found under {build_dir}")
+
+    # Deduplicate libserval.so against explicit --linked-elf targets so combining
+    # --check-linked-elfs with --linked-elf <exe> audits BOTH libserval.so and <exe>!
+    linked_targets: List[Path] = []
+    seen_linked: Set[Path] = set()
+    if so_path is not None and args.check_linked_elfs:
+        so_resolved = so_path.resolve()
+        linked_targets.append(so_resolved)
+        seen_linked.add(so_resolved)
+    for elf_p in extra_linked_elfs:
+        if elf_p not in seen_linked:
+            linked_targets.append(elf_p)
+            seen_linked.add(elf_p)
+
+    for elf_p in linked_targets:
+        if not elf_p.is_file():
+            errors.append(f"Requested --linked-elf does not exist: {elf_p}")
+            continue
+        if not verify_x86_64_linked_elf(elf_p):
+            errors.append(f"Requested --linked-elf is not an x86-64 linked ELF (ET_EXEC/ET_DYN): {elf_p}")
+            continue
+        audit_linked_elf(elf_p, simd_objs_by_tier, errors, args.verbose)
+        linked_elfs_checked += 1
 
     if errors:
         print(f"FAIL: Serval ELF ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
@@ -834,12 +1021,13 @@ def run_audit(args: argparse.Namespace) -> int:
 
     hooks_msg = f"hooks_off=verified({hooks_checked_count} artifacts)" if check_hooks_off else "hooks_off=skipped(tests_enabled)"
     abi_msg = f"libserval.so={shared_export_count}/{len(header_exports)} exports" if so_path is not None else "libserval.so=not_built"
+    linked_msg = f", linked_elfs={linked_elfs_checked}" if linked_elfs_checked > 0 else ""
     print(
         f"PASS: Serval x86-64 ELF ISA audit clean ({build_dir}) — "
         f"baseline_TUs={len(seen_baseline_sources)}/{len(expected_baseline)} "
         f"({baseline_obj_count} objs, 0 tzcnt/f3-0f-bc, 0 VEX/EVEX/BMI/SIMD), "
         f"simd_leaves={simd_obj_count}/{len(expected_x86_simd)} (0 .text COMDAT, 0 weak FUNC), "
-        f"0 .init_array, {hooks_msg}, {abi_msg}, {total_insns:,} insns scanned."
+        f"0 .init_array, {hooks_msg}, {abi_msg}{linked_msg}, {total_insns:,} insns scanned."
     )
     return 0
 
@@ -875,6 +1063,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--check-linked-elfs",
         action="store_true",
         help="Also disassemble libserval.so to verify zero SIMD leakage outside leaf functions.",
+    )
+    parser.add_argument(
+        "--linked-elf",
+        action="append",
+        type=Path,
+        default=[],
+        help="Additional linked x86-64 ELF executable/shared object to audit for SIMD leakage.",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Print per-object details.")
     args = parser.parse_args(argv)

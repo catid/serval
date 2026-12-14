@@ -1,0 +1,74 @@
+#pragma once
+
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// S-1 Hardened M2-DEC Streaming Decoder:
+//   - Rectangular U x V GF(2^32) full Gauss-Jordan RREF (default U=256, V=512)
+//   - Private pivot RHS packets (zero aliasing with ring or receive buffers)
+//   - R = W + J + 128 source ring, Q = pending_capacity deferred pins
+//   - Single transient pivot + up-to-(U+1) synchronous delivery queue (257-source burst)
+//   - R4/R6 known-source cache + shadow cache for bidirectional symmetric-diff patching
+//   - Total workspace <= 3,078,912 B (<= 3.00 MiB) at W=1024, S=1408, U=256, V=512, J=64, Q=64
+//   - Zero hot-path heap allocations, baseline-ISA pure, < 4 KiB stack frames.
+
+#include <cstddef>
+#include <cstdint>
+
+#include "internal/v2_common/v2_primitives.hpp"
+#include "serval/serval_c.h"
+
+namespace serval::v2::stream {
+
+struct M2DecStats {
+    uint64_t cache_patches = 0u;
+    uint64_t cache_rebuilds = 0u;
+    uint64_t backward_endpoints = 0u;
+    uint64_t inconsistent_rejected = 0u;
+    uint64_t dependent_repairs = 0u;
+    uint64_t projected_vars = 0u;
+    uint64_t total_recovered = 0u;
+    uint32_t active_pivots = 0u;
+    uint32_t active_vars = 0u;
+    uint32_t deferred_count = 0u;
+    uint32_t pending_deliveries = 0u;
+};
+
+struct M2Decoder;
+
+[[nodiscard]] serval_status_t m2_decoder_workspace_bytes(const serval_v2_options_t* opts,
+                                                         size_t* out_bytes) noexcept;
+
+[[nodiscard]] serval_status_t m2_decoder_create(const serval_v2_options_t* opts,
+                                                void* workspace,
+                                                size_t workspace_bytes,
+                                                M2Decoder** out_dec) noexcept;
+
+[[nodiscard]] serval_status_t m2_decoder_reset(M2Decoder* dec, uint64_t session_epoch) noexcept;
+void m2_decoder_destroy(M2Decoder* dec) noexcept;
+
+[[nodiscard]] serval_status_t m2_decoder_add_source(M2Decoder* dec,
+                                                    uint64_t seq,
+                                                    const uint8_t* data,
+                                                    size_t data_bytes) noexcept;
+
+[[nodiscard]] serval_status_t m2_decoder_add_repair(M2Decoder* dec,
+                                                    uint64_t repair_ord,
+                                                    uint64_t newest_seq,
+                                                    const uint8_t* wire_data,
+                                                    size_t wire_bytes) noexcept;
+
+[[nodiscard]] serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
+                                                       uint64_t* out_seq,
+                                                       uint8_t* out_data,
+                                                       size_t out_cap,
+                                                       size_t* out_bytes) noexcept;
+
+// Internal diagnostic & witness helpers (for unit tests / G-S1a verification).
+[[nodiscard]] M2DecStats m2_decoder_stats(const M2Decoder* dec) noexcept;
+
+// Existentially project out any active variable strictly older than both retention floors
+// (`seq + R < high_end` and `seq + W + J < high_end`), returning count of projected variables.
+[[nodiscard]] uint32_t m2_decoder_project_expired(M2Decoder* dec) noexcept;
+
+}  // namespace serval::v2::stream

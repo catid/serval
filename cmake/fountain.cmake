@@ -23,3 +23,45 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fountain_decoder_ram.cpp" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_decoder.cpp")
     cheetah_rateless_add_test(test_fountain_decoder_ram tests/test_fountain_decoder_ram.cpp)
 endif()
+
+# ----------------------------------------------------------------------------
+# Serval v2 Mode-1 Fountain (PC6/PC5)
+# Strictly gated on SERVAL_ENABLE_V2_FOUNTAIN (defined in root CMakeLists.txt).
+# Fails closed at configure time if any required source TU is missing.
+# ----------------------------------------------------------------------------
+if(SERVAL_ENABLE_V2_FOUNTAIN)
+    foreach(_v2f_src IN ITEMS
+        src/internal/v2_fountain/v2_fountain_prf.cpp
+        src/internal/v2_fountain/v2_fountain_kernels_scalar.cpp
+        src/internal/v2_fountain/v2_fountain_solver.cpp
+    )
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v2f_src}")
+            message(FATAL_ERROR "SERVAL_ENABLE_V2_FOUNTAIN=ON requires missing baseline TU: ${_v2f_src}")
+        endif()
+    endforeach()
+    cheetah_rateless_add_sources(ISA BASELINE
+        src/internal/v2_fountain/v2_fountain_prf.cpp
+        src/internal/v2_fountain/v2_fountain_kernels_scalar.cpp
+        src/internal/v2_fountain/v2_fountain_solver.cpp
+    )
+
+    if(CHEETAH_RATELESS_ARCH_X86_64)
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_fountain/v2_fountain_kernels_avx2_gfni.cpp")
+            message(FATAL_ERROR "SERVAL_ENABLE_V2_FOUNTAIN=ON requires missing AVX2_GFNI TU: src/internal/v2_fountain/v2_fountain_kernels_avx2_gfni.cpp")
+        endif()
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_fountain/v2_fountain_kernels_avx512_gfni.cpp")
+            message(FATAL_ERROR "SERVAL_ENABLE_V2_FOUNTAIN=ON requires missing AVX512_GFNI TU: src/internal/v2_fountain/v2_fountain_kernels_avx512_gfni.cpp")
+        endif()
+        cheetah_rateless_add_sources(ISA AVX2_GFNI
+            src/internal/v2_fountain/v2_fountain_kernels_avx2_gfni.cpp
+        )
+        cheetah_rateless_add_sources(ISA AVX512_GFNI
+            src/internal/v2_fountain/v2_fountain_kernels_avx512_gfni.cpp
+        )
+    endif()
+
+    target_compile_definitions(cheetah_rateless PRIVATE
+        SERVAL_ENABLE_V2_FOUNTAIN=1
+        SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+    )
+endif()

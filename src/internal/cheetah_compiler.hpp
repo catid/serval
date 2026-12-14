@@ -13,6 +13,10 @@
 # endif
 #endif
 
+#if !defined(SERVAL_NOINLINE)
+# define SERVAL_NOINLINE CHEETAH_NOINLINE
+#endif
+
 #if !defined(CHEETAH_FORCE_INLINE)
 # if defined(_MSC_VER)
 #  define CHEETAH_FORCE_INLINE __forceinline

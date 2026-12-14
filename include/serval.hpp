@@ -21,3 +21,32 @@
 #if __has_include("cheetah_rateless/stream.hpp") && __has_include("serval/stream.hpp")
 # include "serval/stream.hpp"
 #endif
+
+#if __has_include("serval/serval_c.h")
+# include "serval/serval_c.h"
+
+namespace serval::v2 {
+
+using Options = ::serval_v2_options_t;
+using WireProfile = ::serval_wire_profile_t;
+using Role = ::serval_v2_role_t;
+using CodingLaw = ::serval_v2_coding_law_t;
+using Flags = ::serval_v2_flags_t;
+using Status = ::serval_status_t;
+
+inline constexpr uint32_t kIsaAuto = SERVAL_V2_ISA_AUTO;
+
+[[nodiscard]] inline const char* wire_profile_name(WireProfile profile) noexcept {
+    return ::serval_wire_profile_name(profile);
+}
+
+[[nodiscard]] inline Status stream_config_default(Options& out_opts, WireProfile profile) noexcept {
+    return ::serval_stream_v2_config_default(&out_opts, profile);
+}
+
+[[nodiscard]] inline Status fountain_config_default(Options& out_opts, WireProfile profile) noexcept {
+    return ::serval_fountain_v2_config_default(&out_opts, profile);
+}
+
+}  // namespace serval::v2
+#endif

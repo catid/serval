@@ -64,6 +64,30 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Local RAII ISA guard (avoids emitting weak ScopedIsaOverride symbols in Hooks-OFF builds).
+class BenchIsaGuard {
+public:
+    explicit BenchIsaGuard(IsaLevel level) noexcept
+        : had_prev_(has_forced_isa()), prev_(active_isa()), applied_(set_forced_isa(level)) {}
+
+    ~BenchIsaGuard() noexcept {
+        if (!applied_) return;
+        if (had_prev_) {
+            (void)set_forced_isa(prev_);
+        } else {
+            clear_forced_isa();
+        }
+    }
+
+    BenchIsaGuard(const BenchIsaGuard&) = delete;
+    BenchIsaGuard& operator=(const BenchIsaGuard&) = delete;
+
+private:
+    bool had_prev_ = false;
+    IsaLevel prev_ = IsaLevel::Scalar;
+    bool applied_ = false;
+};
+
 inline double elapsed_us(Clock::time_point a, Clock::time_point b) noexcept {
     return std::chrono::duration<double, std::micro>(b - a).count();
 }
@@ -4473,9 +4497,9 @@ StreamM2ProgressiveResult bench_stream_m2_progressive(IsaLevel isa,
         Mode2Trace str = tb.trace;
 
         AlignedBuf spay(static_cast<size_t>(str.num_source_pkts) * pkt_stride);
-        const uint64_t sb = mix_seed(kSeedPayloadBase, S, mix_seed(W, e_st, 0x57A9u));
+        const uint64_t seed_b = mix_seed(kSeedPayloadBase, S, mix_seed(W, e_st, 0x57A9u));
         for (uint32_t i = 0u; i < str.num_source_pkts; ++i) {
-            fill_deterministic_bytes(spay.data() + static_cast<size_t>(i) * pkt_stride, S, sb, i);
+            fill_deterministic_bytes(spay.data() + static_cast<size_t>(i) * pkt_stride, S, seed_b, i);
         }
         auto sptr = [&](uint32_t seq) -> const uint8_t* {
             return spay.data() + static_cast<size_t>(seq) * pkt_stride;
@@ -6064,7 +6088,7 @@ int main(int argc, char** argv) {
         };
 
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             if (!cli.full) {
                 for (uint32_t K : {64u, 1024u}) {
                     for (double loss : {0.05, 0.50, 0.99}) {
@@ -6129,7 +6153,7 @@ int main(int argc, char** argv) {
             : std::vector<uint32_t>{1408u};
 
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             for (uint32_t S : ss) {
                 for (uint32_t K : ks) {
                     const TtfrResult r = bench_ttfr_case(isa, K, S, budget, pin_cpu0);
@@ -6187,7 +6211,7 @@ int main(int argc, char** argv) {
             : std::vector<uint32_t>{2u * K, 100000u, 1000000000u};
 
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             // 3A. Loss rate sweep (1%..99.9%)
             for (double lr : loss_sweep) {
                 const Mode1Trace tr = generate_mode1_trace(K, lr, 0u, 0u);
@@ -6235,7 +6259,7 @@ int main(int argc, char** argv) {
 
         // Run Monte Carlo on the primary active ISA (all ISAs are bit-identical)
         const IsaLevel mc_isa = isas.front();
-        ScopedIsaOverride guard(mc_isa);
+        BenchIsaGuard guard(mc_isa);
         for (uint32_t K : {64u, 1024u}) {
             const McResult r = run_exact_mds_montecarlo(mc_isa, K, 1408u, 0.50, cli.mc_trials, phys_cpus);
             const double fail_pct = 100.0 * static_cast<double>(r.fail_at_K) /
@@ -6317,7 +6341,7 @@ int main(int argc, char** argv) {
         };
 
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             if (!cli.full) {
                 report_m2(bench_mode2_single(isa, 128u, 1408u, 0.25, Mode2LossKind::Uniform, 15u, true, true, budget, pin_cpu0, cli.m2_copy_recovered), true);
                 report_m2(bench_mode2_single(isa, 128u, 1408u, 0.25, Mode2LossKind::Burst, 32u, true, true, budget, pin_cpu0, cli.m2_copy_recovered), true);
@@ -6411,7 +6435,7 @@ int main(int argc, char** argv) {
             std::printf("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
 
             for (IsaLevel isa : isas) {
-                ScopedIsaOverride guard(isa);
+                BenchIsaGuard guard(isa);
                 for (uint32_t S : sf_ss) {
                     for (uint32_t K : sf_ks) {
                         const auto emit_setup = [&](int t) noexcept {
@@ -6462,7 +6486,7 @@ int main(int argc, char** argv) {
         std::printf("|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
 
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             for (uint32_t S : sf_ss) {
                 for (uint32_t K : rg_ks) {
                     const uint32_t T = next_pow2(K);
@@ -6508,7 +6532,7 @@ int main(int argc, char** argv) {
         std::printf("|---|---:|---:|---|---:|---:|---|---|---:|---:|---:|\n");
 
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             for (uint32_t S : sf_ss) {
                 for (uint32_t K : rg_ks) {
                     const uint32_t T = next_pow2(K);
@@ -6565,7 +6589,7 @@ int main(int argc, char** argv) {
             : std::vector<double>{0.25};
 
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             for (uint32_t S : sf_ss) {
                 for (uint32_t W : m2_ws) {
                     for (double rr : m2_rs) {
@@ -6611,7 +6635,7 @@ int main(int argc, char** argv) {
             ? std::vector<uint32_t>{16u, 32u, 128u, 256u, 1024u}
             : std::vector<uint32_t>{16u, 32u, 256u};
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             for (uint32_t S : sf_ss) {
                 for (uint32_t W : m2_ws) {
                     for (double rr : m2_rs) {
@@ -6678,7 +6702,7 @@ int main(int argc, char** argv) {
             return ps;
         };
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             for (int t : diode_threads) {
                 for (const std::string& pl : diode_placements_for(t)) {
                     for (uint32_t S : sender_ss) {
@@ -6726,7 +6750,7 @@ int main(int argc, char** argv) {
 
         const std::vector<uint32_t> recv_ss = {1408u, 65536u};
         for (IsaLevel isa : isas) {
-            ScopedIsaOverride guard(isa);
+            BenchIsaGuard guard(isa);
             for (int t : diode_threads) {
                 for (const std::string& pl : diode_placements_for(t)) {
                     for (uint32_t S : recv_ss) {

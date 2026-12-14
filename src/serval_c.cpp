@@ -2251,6 +2251,14 @@ SERVAL_C_API const char* SERVAL_CALL serval_version_string(void) {
 }
 
 SERVAL_C_API const char* SERVAL_CALL serval_status_string(serval_status_t status) {
+    switch (status) {
+        case SERVAL_STATUS_DEPENDENT_REPAIR:      return "DependentRepair";
+        case SERVAL_STATUS_NEED_DRAIN:            return "NeedDrain";
+        case SERVAL_STATUS_INCONSISTENT_EQUATION: return "InconsistentEquation";
+        case SERVAL_STATUS_EXPIRED_UNRECOVERABLE: return "ExpiredUnrecoverable";
+        case SERVAL_STATUS_AUTH_REQUIRED:         return "AuthRequired";
+        default: break;
+    }
     serval::Status st{};
     if (!to_cpp_status(status, st)) {
         return "UnknownStatus";

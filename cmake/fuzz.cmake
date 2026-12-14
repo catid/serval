@@ -360,9 +360,11 @@ endif()
 # ----------------------------------------------------------------------------
 if(_serval_fuzz_has_fountain AND _serval_fuzz_has_stream AND
    EXISTS "${_serval_fuzz_root}/src/serval_c.cpp")
-    add_library(serval_fuzz_c STATIC
-        "${_serval_fuzz_root}/src/serval_c.cpp"
-    )
+    set(_serval_fuzz_c_sources "${_serval_fuzz_root}/src/serval_c.cpp")
+    if(EXISTS "${_serval_fuzz_root}/src/serval_v2_c.cpp")
+        list(APPEND _serval_fuzz_c_sources "${_serval_fuzz_root}/src/serval_v2_c.cpp")
+    endif()
+    add_library(serval_fuzz_c STATIC ${_serval_fuzz_c_sources})
     target_compile_features(serval_fuzz_c PRIVATE cxx_std_20)
     set_target_properties(serval_fuzz_c PROPERTIES
         CXX_STANDARD 20
@@ -373,12 +375,16 @@ if(_serval_fuzz_has_fountain AND _serval_fuzz_has_stream AND
     target_include_directories(serval_fuzz_c
         PUBLIC
             "${_serval_fuzz_root}/include"
+        PRIVATE
+            "${_serval_fuzz_root}/src"
     )
     target_compile_definitions(serval_fuzz_c
         PUBLIC
             SERVAL_C_STATIC
         PRIVATE
             ${_serval_fuzz_core_defs}
+            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+            SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
     target_compile_options(serval_fuzz_c PRIVATE
         ${_serval_fuzz_common_flags}
@@ -456,6 +462,7 @@ endif()
 
 if(TARGET serval_fuzz_c)
     _serval_add_fuzzer(fuzz_c_api fuzz/fuzz_c_api.cpp serval_fuzz_c serval_fuzz_core)
+    _serval_add_fuzzer(fuzz_v2_stream fuzz/fuzz_v2_stream.cpp serval_fuzz_c serval_fuzz_core)
 endif()
 
 # ----------------------------------------------------------------------------

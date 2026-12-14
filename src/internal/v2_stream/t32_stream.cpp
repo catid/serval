@@ -1,0 +1,2693 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+
+#include "internal/v2_stream/t32_stream.hpp"
+
+#include <cstring>
+#include <limits>
+#include <new>
+#include <type_traits>
+
+namespace serval::v2::stream {
+
+namespace {
+
+template <typename T>
+[[nodiscard]] inline T* start_trivial_array(uint8_t* ptr, size_t count) noexcept {
+    static_assert(std::is_trivial_v<T>);
+    if (count == 0u) {
+        return nullptr;
+    }
+    return ::new (static_cast<void*>(ptr)) T[count];
+}
+
+inline constexpr uint16_t kInvalidU16 = 0xFFFFu;
+inline constexpr uint8_t  kInvalidU8  = 0xFFu;
+inline constexpr uint32_t kPendingBodySlots = 16u;
+
+inline constexpr uint8_t kVarActive      = 1u << 0;
+inline constexpr uint8_t kVarBodySolved  = 1u << 1;
+inline constexpr uint8_t kVarFlagSolved  = 1u << 2;
+inline constexpr uint8_t kVarFlagVal     = 1u << 3;
+
+enum class T32DelivKind : uint8_t {
+    Ring        = 0u,
+    PendingBody = 1u,
+};
+
+enum class T32PendingKind : uint8_t {
+    Free          = 0u,
+    WaitFlag      = 1u,
+    DeliveryPin   = 2u,
+};
+
+// 128-bit bitset helper (100% baseline-ISA pure: zero TZCNT/POPCNT/BMI/SIMD!).
+struct Bit128 {
+    uint64_t lo = 0u;
+    uint64_t hi = 0u;
+};
+
+[[nodiscard]] inline bool bit128_is_zero(const Bit128& b) noexcept {
+    return (b.lo | b.hi) == 0u;
+}
+
+[[nodiscard]] inline bool bit128_test(const Bit128& b, uint32_t idx) noexcept {
+    if (idx < 64u) {
+        return ((b.lo >> idx) & 1ULL) != 0u;
+    }
+    return ((b.hi >> (idx - 64u)) & 1ULL) != 0u;
+}
+
+inline void bit128_set(Bit128& b, uint32_t idx) noexcept {
+    if (idx < 64u) {
+        b.lo |= (1ULL << idx);
+    } else {
+        b.hi |= (1ULL << (idx - 64u));
+    }
+}
+
+inline void bit128_clear(Bit128& b, uint32_t idx) noexcept {
+    if (idx < 64u) {
+        b.lo &= ~(1ULL << idx);
+    } else {
+        b.hi &= ~(1ULL << (idx - 64u));
+    }
+}
+
+inline void bit128_set_val(Bit128& b, uint32_t idx, uint8_t val) noexcept {
+    if (val != 0u) {
+        bit128_set(b, idx);
+    } else {
+        bit128_clear(b, idx);
+    }
+}
+
+inline void bit128_xor_eq(Bit128& dst, const Bit128& src) noexcept {
+    dst.lo ^= src.lo;
+    dst.hi ^= src.hi;
+}
+
+[[nodiscard]] inline bool bit128_is_single_bit(const Bit128& b) noexcept {
+    if (b.hi == 0u) {
+        return b.lo != 0u && (b.lo & (b.lo - 1ULL)) == 0u;
+    }
+    if (b.lo == 0u) {
+        return (b.hi & (b.hi - 1ULL)) == 0u;
+    }
+    return false;
+}
+
+[[nodiscard]] inline uint32_t ctz64_baseline(uint64_t x) noexcept {
+    // Caller guarantees x != 0. Binary search compiles to baseline shifts/masks (zero TZCNT).
+    uint32_t n = 0u;
+    if ((x & 0x00000000FFFFFFFFULL) == 0u) { n += 32u; x >>= 32u; }
+    if ((x & 0x000000000000FFFFULL) == 0u) { n += 16u; x >>= 16u; }
+    if ((x & 0x00000000000000FFULL) == 0u) { n += 8u;  x >>= 8u;  }
+    if ((x & 0x000000000000000FULL) == 0u) { n += 4u;  x >>= 4u;  }
+    if ((x & 0x0000000000000003ULL) == 0u) { n += 2u;  x >>= 2u;  }
+    if ((x & 0x0000000000000001ULL) == 0u) { n += 1u; }
+    return n;
+}
+
+[[nodiscard]] inline uint32_t bit128_first_set(const Bit128& b) noexcept {
+    if (b.lo != 0u) {
+        return ctz64_baseline(b.lo);
+    }
+    return 64u + ctz64_baseline(b.hi);
+}
+
+[[nodiscard]] inline bool bytes_all_zero_64(const uint8_t p[64]) noexcept {
+    uint8_t acc = 0u;
+    for (size_t i = 0u; i < 64u; ++i) {
+        acc = static_cast<uint8_t>(acc | p[i]);
+    }
+    return acc == 0u;
+}
+
+inline void t32_pack_header(uint64_t repair_ord, uint64_t win_end, uint8_t out_hdr[2]) noexcept {
+    out_hdr[0] = static_cast<uint8_t>(0x80u | (repair_ord & 0x7Fu));
+    out_hdr[1] = static_cast<uint8_t>(win_end & 0xFFu);
+}
+
+[[nodiscard]] inline bool t32_check_header(const uint8_t hdr[2],
+                                           uint64_t repair_ord,
+                                           uint64_t newest_seq) noexcept {
+    return hdr[0] == static_cast<uint8_t>(0x80u | (repair_ord & 0x7Fu)) &&
+           hdr[1] == static_cast<uint8_t>((newest_seq + 1u) & 0xFFu);
+}
+
+// Trivial POD metadata structs (zero -Wclass-memaccess issues).
+struct alignas(16) T32EncRingTag {
+    uint64_t seq;
+    uint8_t  valid;
+    uint8_t  flag;
+    uint8_t  pad[6];
+};
+static_assert(sizeof(T32EncRingTag) == 16u && std::is_trivial_v<T32EncRingTag>);
+
+struct alignas(16) T32DecRingMeta {
+    uint64_t seq;
+    uint8_t  valid;
+    uint8_t  flag;
+    uint8_t  pkt_len;
+    uint8_t  pinned;
+    uint8_t  pad[4];
+};
+static_assert(sizeof(T32DecRingMeta) == 16u && std::is_trivial_v<T32DecRingMeta>);
+
+struct alignas(8) T32BodyPivMeta {
+    uint16_t piv_var;
+    uint8_t  valid;
+    uint8_t  pad[5];
+};
+static_assert(sizeof(T32BodyPivMeta) == 8u && std::is_trivial_v<T32BodyPivMeta>);
+
+struct alignas(16) T32VarMeta {
+    uint64_t seq;
+    uint16_t body_piv_row;
+    uint8_t  flags;
+    uint8_t  body_slot;
+    uint8_t  pad[4];
+};
+static_assert(sizeof(T32VarMeta) == 16u && std::is_trivial_v<T32VarMeta>);
+
+struct alignas(8) T32DefMeta {
+    uint64_t repair_ord;
+    uint64_t newest_seq;
+    uint8_t  marker;
+    uint8_t  valid;
+    uint8_t  pad[6];
+};
+static_assert(sizeof(T32DefMeta) == 24u && std::is_trivial_v<T32DefMeta>);
+
+struct alignas(16) T32DelivEntry {
+    uint64_t seq;
+    uint16_t slot;
+    uint8_t  kind;
+    uint8_t  pkt_len;
+    uint8_t  pad[4];
+};
+static_assert(sizeof(T32DelivEntry) == 16u && std::is_trivial_v<T32DelivEntry>);
+
+struct T32EncLayout {
+    size_t hdr_bytes = 0u;
+    size_t ring_bodies_off = 0u;
+    size_t ring_tags_off = 0u;
+    size_t total_bytes = 0u;
+    uint32_t w = 64u;
+};
+
+struct T32DecLayout {
+    size_t hdr_bytes = 0u;
+    size_t ring_data_off = 0u;
+    size_t ring_meta_off = 0u;
+    size_t body_mat_off = 0u;
+    size_t body_rhs_off = 0u;
+    size_t body_piv_off = 0u;
+    size_t var_meta_off = 0u;
+    size_t flag_mat_off = 0u;
+    size_t stage_flag_mat_off = 0u;
+    size_t pending_bodies_off = 0u;
+    size_t def_data_off = 0u;
+    size_t def_meta_off = 0u;
+    size_t deliv_off = 0u;
+    size_t stage_body_row_off = 0u;
+    size_t stage_body_rhs_off = 0u;
+    size_t stage_body_tmp_off = 0u;
+    size_t label_ord_off = 0u;
+    size_t total_bytes = 0u;
+
+    uint32_t w = 64u;
+    uint32_t ring_cap = 80u;
+    uint32_t u_cap = 32u;
+    uint32_t v_max = 64u;
+    uint32_t def_cap = 16u;
+    uint32_t deliv_cap = 65u;
+    uint32_t flag_row_words = 1u;  // 1 for v_max <= 64, 2 for 65..128
+};
+
+}  // namespace
+
+struct alignas(64) T32Encoder {
+    uint64_t magic = 0u;
+    serval_v2_options_t opts{};
+    const serval::KernelTable* kt = nullptr;
+
+    void*  workspace_base = nullptr;
+    size_t workspace_bytes = 0u;
+    uint32_t w = 64u;
+
+    uint8_t*       ring_bodies = nullptr;  // w * 64
+    T32EncRingTag* ring_tags = nullptr;    // w * 16
+
+    uint64_t base_seq = 0u;
+    uint64_t t_count = 0u;
+    uint64_t next_seq = 0u;
+    Bit128   used_labels{};
+    uint64_t min_repair_ord = 0u;
+    uint64_t max_repair_ord = 0u;
+    bool     has_repair_ord = false;
+};
+static_assert(offsetof(T32Encoder, magic) == 0u);
+
+struct alignas(64) T32Decoder {
+    uint64_t magic = 0u;
+    serval_v2_options_t opts{};
+    const serval::KernelTable* kt = nullptr;
+
+    void*  workspace_base = nullptr;
+    size_t workspace_bytes = 0u;
+
+    uint32_t w = 64u;
+    uint32_t ring_cap = 80u;
+    uint32_t u_cap = 32u;
+    uint32_t v_max = 64u;
+    uint32_t def_cap = 16u;
+    uint32_t deliv_cap = 65u;
+    uint32_t flag_row_words = 1u;
+
+    // Sub-arena pointers inside caller workspace.
+    uint8_t*        ring_data = nullptr;        // ring_cap * 64
+    T32DecRingMeta* ring_meta = nullptr;        // ring_cap * 16
+    uint32_t*       body_mat = nullptr;         // u_cap * v_max * 4
+    uint8_t*        body_rhs = nullptr;         // u_cap * 64
+    T32BodyPivMeta* body_piv = nullptr;         // u_cap * 8
+    T32VarMeta*     var_meta = nullptr;         // v_max * 16
+    uint64_t*       flag_mat = nullptr;         // v_max * flag_row_words * 8
+    uint64_t*       stage_flag_mat = nullptr;   // v_max * flag_row_words * 8
+    uint8_t*        pending_bodies = nullptr;   // 16 * 64
+    uint8_t*        def_data = nullptr;         // def_cap * 64
+    T32DefMeta*     def_meta = nullptr;         // def_cap * 24
+    T32DelivEntry*  deliv_q = nullptr;          // deliv_cap * 16
+    uint32_t*       stage_body_row = nullptr;   // v_max * 4
+    uint8_t*        stage_body_rhs = nullptr;   // 64
+    uint8_t*        stage_body_tmp = nullptr;   // 64
+    uint64_t*       label_ord = nullptr;        // 128 * 8
+
+    // Dynamic state.
+    Bit128 used_labels{};
+    Bit128 flag_active{};
+    Bit128 flag_rhs{};
+
+    uint8_t  pending_kind[kPendingBodySlots]{};
+    uint64_t high_end = 0u;
+    uint64_t min_repair_ord = 0u;
+    uint64_t max_repair_ord = 0u;
+    bool     has_any_event = false;
+    bool     has_repair_ord = false;
+
+    uint32_t active_body_pivots = 0u;
+    uint32_t active_flag_pivots = 0u;
+    uint32_t active_vars = 0u;
+    uint32_t def_count = 0u;
+    uint32_t deliv_head = 0u;
+    uint32_t deliv_count = 0u;
+
+    T32DecStats stats{};
+};
+static_assert(offsetof(T32Decoder, magic) == 0u);
+
+namespace {
+
+[[nodiscard]] bool compute_t32_enc_layout(const serval_v2_options_t& opts,
+                                          T32EncLayout& out) noexcept {
+    if (opts.profile != SERVAL_WIRE_V2_STREAM_T32 ||
+        (opts.w != 64u && opts.w != 128u) ||
+        opts.packet_bytes != kT32BodyBytes) {
+        return false;
+    }
+    out = T32EncLayout{};
+    out.w = opts.w;
+
+    size_t cur = 0u;
+    auto alloc64 = [&](size_t bytes, size_t& off) noexcept -> bool {
+        size_t aligned = 0u;
+        if (!align_up_64(bytes, aligned)) {
+            return false;
+        }
+        off = cur;
+        return checked_add_sz(cur, aligned, cur);
+    };
+
+    size_t hdr_off = 0u;
+    if (!alloc64(sizeof(T32Encoder), hdr_off)) {
+        return false;
+    }
+    out.hdr_bytes = cur;
+
+    size_t bodies_bytes = 0u;
+    size_t tags_bytes = 0u;
+    if (!checked_mul_sz(static_cast<size_t>(out.w), kT32BodyBytes, bodies_bytes) ||
+        !checked_mul_sz(static_cast<size_t>(out.w), sizeof(T32EncRingTag), tags_bytes)) {
+        return false;
+    }
+    if (!alloc64(bodies_bytes, out.ring_bodies_off) ||
+        !alloc64(tags_bytes, out.ring_tags_off)) {
+        return false;
+    }
+    out.total_bytes = cur;
+    return true;
+}
+
+[[nodiscard]] bool compute_t32_dec_layout(const serval_v2_options_t& opts,
+                                          T32DecLayout& out) noexcept {
+    if (opts.profile != SERVAL_WIRE_V2_STREAM_T32 ||
+        (opts.w != 64u && opts.w != 128u) ||
+        opts.packet_bytes != kT32BodyBytes ||
+        opts.u_cap == 0u || opts.u_cap > 64u ||
+        opts.v_max < opts.u_cap || opts.v_max > 128u ||
+        opts.reorder_capacity > 64u || opts.pending_capacity > 64u) {
+        return false;
+    }
+    out = T32DecLayout{};
+    out.w = opts.w;
+    out.ring_cap = opts.w + opts.reorder_capacity;
+    out.u_cap = opts.u_cap;
+    out.v_max = opts.v_max;
+    out.def_cap = opts.pending_capacity;
+    out.deliv_cap = opts.v_max + 1u;
+    out.flag_row_words = (opts.v_max <= 64u) ? 1u : 2u;
+
+    size_t cur = 0u;
+    auto alloc = [&](size_t bytes, size_t align, size_t& off) noexcept -> bool {
+        const size_t mask = align - 1u;
+        if (cur > std::numeric_limits<size_t>::max() - mask) {
+            return false;
+        }
+        cur = (cur + mask) & ~mask;
+        off = cur;
+        return checked_add_sz(cur, bytes, cur);
+    };
+
+    size_t hdr_off = 0u;
+    if (!alloc(sizeof(T32Decoder), 64u, hdr_off)) {
+        return false;
+    }
+    out.hdr_bytes = cur;
+
+    const size_t ring_data_b = static_cast<size_t>(out.ring_cap) * kT32BodyBytes;
+    const size_t ring_meta_b = static_cast<size_t>(out.ring_cap) * sizeof(T32DecRingMeta);
+    const size_t body_mat_b  = static_cast<size_t>(out.u_cap) * out.v_max * sizeof(uint32_t);
+    const size_t body_rhs_b  = static_cast<size_t>(out.u_cap) * kT32BodyBytes;
+    const size_t body_piv_b  = static_cast<size_t>(out.u_cap) * sizeof(T32BodyPivMeta);
+    const size_t var_meta_b  = static_cast<size_t>(out.v_max) * sizeof(T32VarMeta);
+    const size_t flag_mat_b  = static_cast<size_t>(out.v_max) * out.flag_row_words * sizeof(uint64_t);
+    const size_t pend_body_b = static_cast<size_t>(kPendingBodySlots) * kT32BodyBytes;
+    const size_t def_data_b  = static_cast<size_t>(out.def_cap) * kT32BodyBytes;
+    const size_t def_meta_b  = static_cast<size_t>(out.def_cap) * sizeof(T32DefMeta);
+    const size_t deliv_b     = static_cast<size_t>(out.deliv_cap) * sizeof(T32DelivEntry);
+    const size_t stage_row_b = static_cast<size_t>(out.v_max) * sizeof(uint32_t);
+    const size_t label_ord_b = 128u * sizeof(uint64_t);
+
+    if (!alloc(ring_data_b, 64u, out.ring_data_off) ||
+        !alloc(body_rhs_b, 64u, out.body_rhs_off) ||
+        !alloc(pend_body_b, 64u, out.pending_bodies_off) ||
+        !alloc(def_data_b, 64u, out.def_data_off) ||
+        !alloc(kT32BodyBytes, 64u, out.stage_body_rhs_off) ||
+        !alloc(kT32BodyBytes, 64u, out.stage_body_tmp_off) ||
+        !alloc(body_mat_b, 16u, out.body_mat_off) ||
+        !alloc(ring_meta_b, 16u, out.ring_meta_off) ||
+        !alloc(var_meta_b, 16u, out.var_meta_off) ||
+        !alloc(deliv_b, 16u, out.deliv_off) ||
+        !alloc(flag_mat_b, 8u, out.flag_mat_off) ||
+        !alloc(flag_mat_b, 8u, out.stage_flag_mat_off) ||
+        !alloc(body_piv_b, 8u, out.body_piv_off) ||
+        !alloc(def_meta_b, 8u, out.def_meta_off) ||
+        !alloc(stage_row_b, 8u, out.stage_body_row_off) ||
+        !alloc(label_ord_b, 8u, out.label_ord_off)) {
+        return false;
+    }
+
+    size_t final_bytes = 0u;
+    if (!align_up_64(cur, final_bytes)) {
+        return false;
+    }
+    out.total_bytes = final_bytes;
+    return true;
+}
+
+// Flag-matrix row accessors (1 word when v_max <= 64, 2 words when 65..128).
+[[nodiscard]] inline Bit128 load_flag_row(const uint64_t* mat,
+                                          uint32_t words,
+                                          uint32_t row) noexcept {
+    Bit128 b{};
+    const size_t off = static_cast<size_t>(row) * words;
+    b.lo = mat[off];
+    b.hi = (words > 1u) ? mat[off + 1u] : 0u;
+    return b;
+}
+
+inline void store_flag_row(uint64_t* mat,
+                           uint32_t words,
+                           uint32_t row,
+                           const Bit128& b) noexcept {
+    const size_t off = static_cast<size_t>(row) * words;
+    mat[off] = b.lo;
+    if (words > 1u) {
+        mat[off + 1u] = b.hi;
+    }
+}
+
+[[nodiscard]] inline uint8_t* dec_ring_ptr(T32Decoder* dec, uint32_t slot) noexcept {
+    return dec->ring_data + static_cast<size_t>(slot) * kT32BodyBytes;
+}
+
+[[nodiscard]] inline uint32_t* dec_body_row(T32Decoder* dec, uint32_t r) noexcept {
+    return dec->body_mat + static_cast<size_t>(r) * dec->v_max;
+}
+
+[[nodiscard]] inline uint8_t* dec_body_rhs(T32Decoder* dec, uint32_t r) noexcept {
+    return dec->body_rhs + static_cast<size_t>(r) * kT32BodyBytes;
+}
+
+[[nodiscard]] inline uint8_t* dec_pending_body(T32Decoder* dec, uint32_t slot) noexcept {
+    return dec->pending_bodies + static_cast<size_t>(slot) * kT32BodyBytes;
+}
+
+[[nodiscard]] inline uint8_t* dec_def_body(T32Decoder* dec, uint32_t slot) noexcept {
+    return dec->def_data + static_cast<size_t>(slot) * kT32BodyBytes;
+}
+
+[[nodiscard]] inline bool dec_ring_has_seq(const T32Decoder* dec,
+                                           uint64_t seq,
+                                           uint32_t& out_slot) noexcept {
+    const uint32_t slot = static_cast<uint32_t>(seq % static_cast<uint64_t>(dec->ring_cap));
+    if (dec->ring_meta[slot].valid != 0u && dec->ring_meta[slot].seq == seq) {
+        out_slot = slot;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] inline uint16_t dec_find_var(const T32Decoder* dec, uint64_t seq) noexcept {
+    for (uint32_t v = 0u; v < dec->v_max; ++v) {
+        if ((dec->var_meta[v].flags & kVarActive) != 0u && dec->var_meta[v].seq == seq) {
+            return static_cast<uint16_t>(v);
+        }
+    }
+    return kInvalidU16;
+}
+
+[[nodiscard]] inline uint32_t dec_count_free_pending(const T32Decoder* dec) noexcept {
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < kPendingBodySlots; ++i) {
+        if (dec->pending_kind[i] == static_cast<uint8_t>(T32PendingKind::Free)) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+[[nodiscard]] inline uint8_t dec_alloc_pending(T32Decoder* dec, T32PendingKind kind) noexcept {
+    for (uint32_t i = 0u; i < kPendingBodySlots; ++i) {
+        if (dec->pending_kind[i] == static_cast<uint8_t>(T32PendingKind::Free)) {
+            dec->pending_kind[i] = static_cast<uint8_t>(kind);
+            return static_cast<uint8_t>(i);
+        }
+    }
+    return kInvalidU8;
+}
+
+inline void dec_free_pending(T32Decoder* dec, uint8_t slot) noexcept {
+    if (slot < kPendingBodySlots) {
+        dec->pending_kind[slot] = static_cast<uint8_t>(T32PendingKind::Free);
+    }
+}
+
+// Insert one binary GF(2) equation (row_mask, rhs_bit) into staged flag RREF (indexed by pivot var).
+// Returns:
+//   1  : added new rank
+//   0  : consistent dependent (0 == 0)
+//  -1  : inconsistent contradiction (0 == 1)
+[[nodiscard]] int stage_flag_insert_eq(uint64_t* stage_mat,
+                                       uint32_t words,
+                                       uint32_t v_max,
+                                       Bit128& stage_active,
+                                       Bit128& stage_rhs,
+                                       Bit128 row_mask,
+                                       uint8_t rhs_bit) noexcept {
+    // Reduce against all active flag pivots.
+    for (uint32_t p = 0u; p < v_max; ++p) {
+        if (bit128_test(stage_active, p) && bit128_test(row_mask, p)) {
+            bit128_xor_eq(row_mask, load_flag_row(stage_mat, words, p));
+            rhs_bit = static_cast<uint8_t>(rhs_bit ^ (bit128_test(stage_rhs, p) ? 1u : 0u));
+        }
+    }
+    if (bit128_is_zero(row_mask)) {
+        return (rhs_bit != 0u) ? -1 : 0;
+    }
+    const uint32_t p_new = bit128_first_set(row_mask);
+    // Back-substitute new pivot p_new out of all already-active rows!
+    for (uint32_t u = 0u; u < v_max; ++u) {
+        if (bit128_test(stage_active, u)) {
+            Bit128 urow = load_flag_row(stage_mat, words, u);
+            if (bit128_test(urow, p_new)) {
+                bit128_xor_eq(urow, row_mask);
+                store_flag_row(stage_mat, words, u, urow);
+                const uint8_t cur_rhs = bit128_test(stage_rhs, u) ? 1u : 0u;
+                bit128_set_val(stage_rhs, u, static_cast<uint8_t>(cur_rhs ^ rhs_bit));
+            }
+        }
+    }
+    store_flag_row(stage_mat, words, p_new, row_mask);
+    bit128_set(stage_active, p_new);
+    bit128_set_val(stage_rhs, p_new, rhs_bit);
+    return 1;
+}
+
+[[nodiscard]] inline bool stage_flag_is_solved(const T32Decoder* dec,
+                                               const uint64_t* stage_mat,
+                                               const Bit128& stage_active,
+                                               const Bit128& stage_rhs,
+                                               uint32_t v,
+                                               uint8_t& out_flag) noexcept {
+    if ((dec->var_meta[v].flags & kVarActive) != 0u &&
+        (dec->var_meta[v].flags & kVarFlagSolved) != 0u) {
+        out_flag = ((dec->var_meta[v].flags & kVarFlagVal) != 0u) ? 1u : 0u;
+        return true;
+    }
+    if (bit128_test(stage_active, v)) {
+        const Bit128 r = load_flag_row(stage_mat, dec->flag_row_words, v);
+        if (bit128_is_single_bit(r)) {
+            out_flag = bit128_test(stage_rhs, v) ? 1u : 0u;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void reset_t32_enc_state(T32Encoder* enc, uint64_t session_epoch) noexcept {
+    enc->opts.session_epoch = session_epoch;
+    std::memset(enc->ring_tags, 0, static_cast<size_t>(enc->w) * sizeof(T32EncRingTag));
+    enc->base_seq = 0u;
+    enc->t_count = 0u;
+    enc->next_seq = 0u;
+    enc->used_labels = Bit128{};
+    enc->min_repair_ord = 0u;
+    enc->max_repair_ord = 0u;
+    enc->has_repair_ord = false;
+}
+
+inline void reset_t32_dec_state(T32Decoder* dec, uint64_t session_epoch) noexcept {
+    dec->opts.session_epoch = session_epoch;
+    std::memset(dec->ring_meta, 0, static_cast<size_t>(dec->ring_cap) * sizeof(T32DecRingMeta));
+    std::memset(dec->body_mat, 0,
+                static_cast<size_t>(dec->u_cap) * dec->v_max * sizeof(uint32_t));
+    std::memset(dec->body_piv, 0, static_cast<size_t>(dec->u_cap) * sizeof(T32BodyPivMeta));
+    for (uint32_t r = 0u; r < dec->u_cap; ++r) {
+        dec->body_piv[r].piv_var = kInvalidU16;
+    }
+    std::memset(dec->var_meta, 0, static_cast<size_t>(dec->v_max) * sizeof(T32VarMeta));
+    for (uint32_t v = 0u; v < dec->v_max; ++v) {
+        dec->var_meta[v].body_piv_row = kInvalidU16;
+        dec->var_meta[v].body_slot = kInvalidU8;
+    }
+    std::memset(dec->flag_mat, 0,
+                static_cast<size_t>(dec->v_max) * dec->flag_row_words * sizeof(uint64_t));
+    if (dec->def_cap > 0u) {
+        std::memset(dec->def_meta, 0, static_cast<size_t>(dec->def_cap) * sizeof(T32DefMeta));
+    }
+    std::memset(dec->label_ord, 0, 128u * sizeof(uint64_t));
+    std::memset(dec->pending_kind, 0, sizeof(dec->pending_kind));
+
+    dec->used_labels = Bit128{};
+    dec->flag_active = Bit128{};
+    dec->flag_rhs = Bit128{};
+    dec->high_end = 0u;
+    dec->min_repair_ord = 0u;
+    dec->max_repair_ord = 0u;
+    dec->has_any_event = false;
+    dec->has_repair_ord = false;
+    dec->active_body_pivots = 0u;
+    dec->active_flag_pivots = 0u;
+    dec->active_vars = 0u;
+    dec->def_count = 0u;
+    dec->deliv_head = 0u;
+    dec->deliv_count = 0u;
+    dec->stats = T32DecStats{};
+}
+
+[[nodiscard]] inline bool t32_ord_exceeds_128_horizon(bool has_ord,
+                                                      uint64_t min_ord,
+                                                      uint64_t max_ord,
+                                                      uint64_t cand_ord) noexcept {
+    if (!has_ord) {
+        return false;
+    }
+    const uint64_t lo = (cand_ord < min_ord) ? cand_ord : min_ord;
+    const uint64_t hi = (cand_ord > max_ord) ? cand_ord : max_ord;
+    return (hi - lo) >= 128u;
+}
+
+// Relocate a pinned delivery entry currently backed by ring slot `rslot` into a free pending_bodies slot.
+[[nodiscard]] bool relocate_pinned_ring_slot(T32Decoder* dec, uint32_t rslot) noexcept {
+    if (dec->ring_meta[rslot].pinned == 0u) {
+        return true;
+    }
+    const uint8_t pslot = dec_alloc_pending(dec, T32PendingKind::DeliveryPin);
+    if (pslot == kInvalidU8) {
+        return false;
+    }
+    std::memcpy(dec_pending_body(dec, pslot), dec_ring_ptr(dec, rslot), kT32BodyBytes);
+    for (uint32_t i = 0u; i < dec->deliv_count; ++i) {
+        const uint32_t idx = (dec->deliv_head + i) % dec->deliv_cap;
+        T32DelivEntry& e = dec->deliv_q[idx];
+        if (e.kind == static_cast<uint8_t>(T32DelivKind::Ring) && e.slot == rslot) {
+            e.kind = static_cast<uint8_t>(T32DelivKind::PendingBody);
+            e.slot = pslot;
+            break;
+        }
+    }
+    dec->ring_meta[rslot].pinned = 0u;
+    return true;
+}
+
+// Store known/recovered source into ring if its slot is empty or strictly older (relocating pin if needed).
+// Returns true if stored into ring (with `out_ring_slot`), false if kept out-of-ring because a newer
+// packet already occupies `seq % ring_cap`.
+[[nodiscard]] bool dec_ring_store_if_not_older(T32Decoder* dec,
+                                               uint64_t seq,
+                                               const uint8_t body[64],
+                                               uint8_t flag,
+                                               uint8_t pkt_len,
+                                               bool pin_for_delivery,
+                                               uint32_t& out_slot) noexcept {
+    const uint32_t slot = static_cast<uint32_t>(seq % static_cast<uint64_t>(dec->ring_cap));
+    out_slot = slot;
+    if (dec->ring_meta[slot].valid != 0u && dec->ring_meta[slot].seq > seq) {
+        return false;
+    }
+    if (dec->ring_meta[slot].valid != 0u && dec->ring_meta[slot].seq != seq &&
+        dec->ring_meta[slot].pinned != 0u) {
+        if (!relocate_pinned_ring_slot(dec, slot)) {
+            return false;
+        }
+    }
+    std::memcpy(dec_ring_ptr(dec, slot), body, kT32BodyBytes);
+    dec->ring_meta[slot].seq = seq;
+    dec->ring_meta[slot].valid = 1u;
+    dec->ring_meta[slot].flag = flag;
+    dec->ring_meta[slot].pkt_len = pkt_len;
+    dec->ring_meta[slot].pinned = pin_for_delivery ? 1u : 0u;
+    return true;
+}
+
+inline void dec_enqueue_delivery(T32Decoder* dec,
+                                 uint64_t seq,
+                                 uint16_t slot,
+                                 T32DelivKind kind,
+                                 uint8_t pkt_len) noexcept {
+    const uint32_t tail = (dec->deliv_head + dec->deliv_count) % dec->deliv_cap;
+    dec->deliv_q[tail].seq = seq;
+    dec->deliv_q[tail].slot = slot;
+    dec->deliv_q[tail].kind = static_cast<uint8_t>(kind);
+    dec->deliv_q[tail].pkt_len = pkt_len;
+    ++dec->deliv_count;
+    ++dec->stats.total_recovered;
+}
+
+// Recompute active_flag_pivots from flag_active bitset.
+[[nodiscard]] inline uint32_t count_active_bits(const Bit128& b, uint32_t v_max) noexcept {
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < v_max; ++i) {
+        if (bit128_test(b, i)) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+// Check if a body pivot row `r` is currently a singleton (only `piv_var` nonzero).
+[[nodiscard]] inline bool is_body_row_singleton(const T32Decoder* dec, uint32_t r) noexcept {
+    const uint16_t pv = dec->body_piv[r].piv_var;
+    const uint32_t* row = dec->body_mat + static_cast<size_t>(r) * dec->v_max;
+    for (uint32_t v = 0u; v < dec->v_max; ++v) {
+        if (v != pv && row[v] != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Sort the newly appended delivery range [start_offset .. deliv_count) by ascending seq.
+void sort_deliv_tail_by_seq(T32Decoder* dec, uint32_t start_offset) noexcept {
+    if (dec->deliv_count <= start_offset + 1u) {
+        return;
+    }
+    for (uint32_t i = start_offset + 1u; i < dec->deliv_count; ++i) {
+        const uint32_t idx_i = (dec->deliv_head + i) % dec->deliv_cap;
+        const T32DelivEntry key = dec->deliv_q[idx_i];
+        uint32_t j = i;
+        while (j > start_offset) {
+            const uint32_t idx_prev = (dec->deliv_head + j - 1u) % dec->deliv_cap;
+            if (dec->deliv_q[idx_prev].seq <= key.seq) {
+                break;
+            }
+            const uint32_t idx_cur = (dec->deliv_head + j) % dec->deliv_cap;
+            dec->deliv_q[idx_cur] = dec->deliv_q[idx_prev];
+            --j;
+        }
+        const uint32_t idx_dst = (dec->deliv_head + j) % dec->deliv_cap;
+        dec->deliv_q[idx_dst] = key;
+    }
+}
+
+// Harvest any newly body-solved or flag-solved variables and publish all jointly solved ones!
+// Strict 3-phase ordering guarantees all freed WaitFlag slots are released BEFORE any
+// ring-pin relocation, DeliveryPin, or new WaitFlag allocation (zero transient OOB!).
+void harvest_and_publish_joint(T32Decoder* dec, bool defensive_check = false) noexcept {
+    // Step 0: Harvest singleton flags from flag_mat into var_meta.
+    for (uint32_t v = 0u; v < dec->v_max; ++v) {
+        if ((dec->var_meta[v].flags & kVarActive) == 0u) {
+            continue;
+        }
+        if ((dec->var_meta[v].flags & kVarFlagSolved) == 0u &&
+            bit128_test(dec->flag_active, v)) {
+            const Bit128 r = load_flag_row(dec->flag_mat, dec->flag_row_words, v);
+            if (bit128_is_single_bit(r)) {
+                const uint8_t fval = bit128_test(dec->flag_rhs, v) ? 1u : 0u;
+                dec->var_meta[v].flags |= kVarFlagSolved;
+                if (fval != 0u) {
+                    dec->var_meta[v].flags |= kVarFlagVal;
+                } else {
+                    dec->var_meta[v].flags &= static_cast<uint8_t>(~kVarFlagVal);
+                }
+                bit128_clear(dec->flag_active, v);
+                bit128_clear(dec->flag_rhs, v);
+                store_flag_row(dec->flag_mat, dec->flag_row_words, v, Bit128{});
+            }
+        }
+    }
+    dec->active_flag_pivots = count_active_bits(dec->flag_active, dec->v_max);
+
+    const uint32_t prev_deliv_count = dec->deliv_count;
+
+    // Phase 1: Publish all ALREADY body-solved & now flag-solved vars FIRST!
+    // Copy held pending body -> stage_body_tmp and FREE held_slot BEFORE touching ring/pending!
+    for (uint32_t v = 0u; v < dec->v_max; ++v) {
+        T32VarMeta& vm = dec->var_meta[v];
+        if ((vm.flags & kVarActive) == 0u ||
+            (vm.flags & kVarBodySolved) == 0u ||
+            (vm.flags & kVarFlagSolved) == 0u) {
+            continue;
+        }
+        if (dec->deliv_count >= dec->deliv_cap) {
+            break;
+        }
+        const uint8_t held_slot = vm.body_slot;
+        if (held_slot >= kPendingBodySlots) {
+            continue;
+        }
+        const uint8_t fval = ((vm.flags & kVarFlagVal) != 0u) ? 1u : 0u;
+        size_t pkt_len = 0u;
+        if (!t32_decode_body(dec_pending_body(dec, held_slot), fval, pkt_len)) {
+            if (defensive_check) {
+                continue;
+            }
+            continue;
+        }
+        std::memcpy(dec->stage_body_tmp, dec_pending_body(dec, held_slot), kT32BodyBytes);
+        // CRITICAL: free WaitFlag slot BEFORE dec_ring_store_if_not_older / DeliveryPin alloc!
+        dec_free_pending(dec, held_slot);
+        vm.body_slot = kInvalidU8;
+
+        const uint64_t seq = vm.seq;
+        uint32_t rslot = 0u;
+        if (dec_ring_store_if_not_older(dec, seq, dec->stage_body_tmp, fval,
+                                        static_cast<uint8_t>(pkt_len), true, rslot)) {
+            dec_enqueue_delivery(dec, seq, static_cast<uint16_t>(rslot),
+                                 T32DelivKind::Ring, static_cast<uint8_t>(pkt_len));
+        } else {
+            const uint8_t dslot = dec_alloc_pending(dec, T32PendingKind::DeliveryPin);
+            if (dslot != kInvalidU8) {
+                std::memcpy(dec_pending_body(dec, dslot), dec->stage_body_tmp, kT32BodyBytes);
+                dec_enqueue_delivery(dec, seq, static_cast<uint16_t>(dslot),
+                                     T32DelivKind::PendingBody, static_cast<uint8_t>(pkt_len));
+            }
+        }
+        vm.seq = 0u;
+        vm.body_piv_row = kInvalidU16;
+        vm.flags = 0u;
+        vm.body_slot = kInvalidU8;
+        if (dec->active_vars > 0u) {
+            --dec->active_vars;
+        }
+    }
+
+    // Phase 2: Publish all NEWLY jointly-solved vars (body singleton && flag solved)!
+    for (uint32_t v = 0u; v < dec->v_max; ++v) {
+        T32VarMeta& vm = dec->var_meta[v];
+        if ((vm.flags & kVarActive) == 0u ||
+            (vm.flags & kVarBodySolved) != 0u ||
+            (vm.flags & kVarFlagSolved) == 0u) {
+            continue;
+        }
+        const uint16_t pr = vm.body_piv_row;
+        if (pr == kInvalidU16 || dec->body_piv[pr].valid == 0u || !is_body_row_singleton(dec, pr)) {
+            continue;
+        }
+        if (dec->deliv_count >= dec->deliv_cap) {
+            break;
+        }
+        const uint8_t fval = ((vm.flags & kVarFlagVal) != 0u) ? 1u : 0u;
+        size_t pkt_len = 0u;
+        if (!t32_decode_body(dec_body_rhs(dec, pr), fval, pkt_len)) {
+            continue;
+        }
+        const uint64_t seq = vm.seq;
+        const uint32_t probe_rslot =
+            static_cast<uint32_t>(seq % static_cast<uint64_t>(dec->ring_cap));
+        const bool needs_pending =
+            (dec->ring_meta[probe_rslot].valid != 0u && dec->ring_meta[probe_rslot].seq > seq) ||
+            (dec->ring_meta[probe_rslot].valid != 0u && dec->ring_meta[probe_rslot].seq != seq &&
+             dec->ring_meta[probe_rslot].pinned != 0u);
+        if (defensive_check && needs_pending && dec_count_free_pending(dec) == 0u) {
+            continue;
+        }
+
+        std::memcpy(dec->stage_body_tmp, dec_body_rhs(dec, pr), kT32BodyBytes);
+        dec->body_piv[pr].valid = 0u;
+        dec->body_piv[pr].piv_var = kInvalidU16;
+        std::memset(dec_body_row(dec, pr), 0, static_cast<size_t>(dec->v_max) * sizeof(uint32_t));
+        if (dec->active_body_pivots > 0u) {
+            --dec->active_body_pivots;
+        }
+
+        uint32_t rslot = 0u;
+        if (dec_ring_store_if_not_older(dec, seq, dec->stage_body_tmp, fval,
+                                        static_cast<uint8_t>(pkt_len), true, rslot)) {
+            dec_enqueue_delivery(dec, seq, static_cast<uint16_t>(rslot),
+                                 T32DelivKind::Ring, static_cast<uint8_t>(pkt_len));
+        } else {
+            const uint8_t dslot = dec_alloc_pending(dec, T32PendingKind::DeliveryPin);
+            if (dslot != kInvalidU8) {
+                std::memcpy(dec_pending_body(dec, dslot), dec->stage_body_tmp, kT32BodyBytes);
+                dec_enqueue_delivery(dec, seq, static_cast<uint16_t>(dslot),
+                                     T32DelivKind::PendingBody, static_cast<uint8_t>(pkt_len));
+            }
+        }
+        vm.seq = 0u;
+        vm.body_piv_row = kInvalidU16;
+        vm.flags = 0u;
+        vm.body_slot = kInvalidU8;
+        if (dec->active_vars > 0u) {
+            --dec->active_vars;
+        }
+    }
+
+    // Phase 3: ONLY LAST allocate WaitFlag slots for body-only singletons whose flag is still unknown!
+    for (uint32_t v = 0u; v < dec->v_max; ++v) {
+        T32VarMeta& vm = dec->var_meta[v];
+        if ((vm.flags & kVarActive) == 0u ||
+            (vm.flags & kVarBodySolved) != 0u ||
+            (vm.flags & kVarFlagSolved) != 0u) {
+            continue;
+        }
+        const uint16_t pr = vm.body_piv_row;
+        if (pr == kInvalidU16 || dec->body_piv[pr].valid == 0u || !is_body_row_singleton(dec, pr)) {
+            continue;
+        }
+        const uint8_t pslot = dec_alloc_pending(dec, T32PendingKind::WaitFlag);
+        if (pslot == kInvalidU8) {
+            // Keep singleton safely in its body pivot row if defensive_check hit full pending_bodies!
+            continue;
+        }
+        std::memcpy(dec_pending_body(dec, pslot), dec_body_rhs(dec, pr), kT32BodyBytes);
+        dec->body_piv[pr].valid = 0u;
+        dec->body_piv[pr].piv_var = kInvalidU16;
+        std::memset(dec_body_row(dec, pr), 0, static_cast<size_t>(dec->v_max) * sizeof(uint32_t));
+        if (dec->active_body_pivots > 0u) {
+            --dec->active_body_pivots;
+        }
+        vm.body_piv_row = kInvalidU16;
+        vm.flags |= kVarBodySolved;
+        vm.body_slot = pslot;
+    }
+
+    // Phase 4: Keep newly published delivery entries sorted by ascending seq!
+    sort_deliv_tail_by_seq(dec, prev_deliv_count);
+}
+
+// Forward declaration for deferred replay.
+serval_status_t ingest_t32_repair_core(T32Decoder* dec,
+                                       uint64_t repair_ord,
+                                       uint64_t newest_seq,
+                                       const uint8_t body[64],
+                                       uint8_t marker,
+                                       bool allow_defer,
+                                       bool* out_deferred = nullptr) noexcept;
+
+// Internal helper: existentially project active variables strictly older than `expire_floor`
+// out of BOTH body_mat (GF(2^32) RREF) and flag_mat (GF(2) RREF).
+uint32_t project_t32_before(T32Decoder* dec, uint64_t expire_floor) noexcept;
+
+[[nodiscard]] inline bool t32_has_expired_active_var(const T32Decoder* dec) noexcept {
+    if (!dec->has_any_event || dec->high_end <= static_cast<uint64_t>(dec->ring_cap)) {
+        return false;
+    }
+    const uint64_t expire_floor = dec->high_end - static_cast<uint64_t>(dec->ring_cap);
+    for (uint32_t v = 0u; v < dec->v_max; ++v) {
+        if ((dec->var_meta[v].flags & kVarActive) != 0u && dec->var_meta[v].seq < expire_floor) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Post-commit / post-drain automatic expiration projection (strictly transactional: NEVER called
+// during repair/source preflight or on rejected/deferred inputs! Eagerly projects < high_end - ring_cap
+// whenever deliv_count == 0u, matching M2-DEC semantics so partial-capacity stalls cannot occur!).
+void t32_auto_project_post_commit(T32Decoder* dec) noexcept {
+    if (!dec->has_any_event || dec->deliv_count > 0u) {
+        return;
+    }
+    if (dec->high_end > static_cast<uint64_t>(dec->ring_cap)) {
+        (void)project_t32_before(dec, dec->high_end - static_cast<uint64_t>(dec->ring_cap));
+    }
+}
+
+// Exact simulated ring-slot state mirroring dec_ring_store_if_not_older() + DeliveryPin fallback
+// in exact harvest order (zero undercounts AND zero false overcounts!).
+struct SimRingState {
+    uint64_t seq[192]{};
+    uint8_t  state[192]{};  // 0 = invalid, 1 = valid unpinned, 2 = valid pinned
+    uint32_t ring_cap = 0u;
+
+    void init_from(const T32Decoder* dec) noexcept {
+        ring_cap = dec->ring_cap;
+        for (uint32_t i = 0u; i < ring_cap; ++i) {
+            if (dec->ring_meta[i].valid != 0u) {
+                seq[i] = dec->ring_meta[i].seq;
+                state[i] = (dec->ring_meta[i].pinned != 0u) ? 2u : 1u;
+            } else {
+                seq[i] = 0u;
+                state[i] = 0u;
+            }
+        }
+    }
+
+    [[nodiscard]] uint32_t apply_store(uint64_t seq_in, bool pin_for_delivery) noexcept {
+        const uint32_t slot = static_cast<uint32_t>(seq_in % static_cast<uint64_t>(ring_cap));
+        if (state[slot] != 0u && seq[slot] > seq_in) {
+            return pin_for_delivery ? 1u : 0u;
+        }
+        uint32_t used_pending = 0u;
+        if (state[slot] == 2u && seq[slot] != seq_in) {
+            used_pending = 1u;
+        }
+        seq[slot] = seq_in;
+        state[slot] = pin_for_delivery ? 2u : 1u;
+        return used_pending;
+    }
+};
+
+void replay_t32_deferred(T32Decoder* dec) noexcept {
+    if (dec->def_count == 0u || dec->deliv_count > 0u) {
+        return;
+    }
+    bool progressed = true;
+    while (progressed && dec->def_count > 0u && dec->deliv_count == 0u) {
+        progressed = false;
+        // Order deferred entries by ascending (newest_seq, repair_ord) so earlier causal
+        // repairs advance high_end / recover packets that unlock later deferred repairs!
+        uint32_t order[64]{};
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < dec->def_cap && cnt < 64u; ++i) {
+            if (dec->def_meta[i].valid != 0u) {
+                order[cnt++] = i;
+            }
+        }
+        for (uint32_t a = 1u; a < cnt; ++a) {
+            const uint32_t key_idx = order[a];
+            const uint64_t key_seq = dec->def_meta[key_idx].newest_seq;
+            const uint64_t key_ord = dec->def_meta[key_idx].repair_ord;
+            uint32_t b = a;
+            while (b > 0u) {
+                const uint32_t prev_idx = order[b - 1u];
+                const uint64_t prev_seq = dec->def_meta[prev_idx].newest_seq;
+                const uint64_t prev_ord = dec->def_meta[prev_idx].repair_ord;
+                if (prev_seq < key_seq || (prev_seq == key_seq && prev_ord <= key_ord)) {
+                    break;
+                }
+                order[b] = prev_idx;
+                --b;
+            }
+            order[b] = key_idx;
+        }
+
+        for (uint32_t k = 0u; k < cnt; ++k) {
+            const uint32_t i = order[k];
+            if (dec->def_meta[i].valid == 0u) {
+                continue;
+            }
+            const uint64_t r_ord = dec->def_meta[i].repair_ord;
+            const uint64_t n_seq = dec->def_meta[i].newest_seq;
+            const uint8_t  mkr   = dec->def_meta[i].marker;
+            uint8_t body_copy[kT32BodyBytes];
+            std::memcpy(body_copy, dec_def_body(dec, i), kT32BodyBytes);
+
+            const serval_status_t st =
+                ingest_t32_repair_core(dec, r_ord, n_seq, body_copy, mkr, false, nullptr);
+            if (st == SERVAL_STATUS_OK ||
+                st == SERVAL_STATUS_DEPENDENT_REPAIR ||
+                st == SERVAL_STATUS_DUPLICATE_PACKET) {
+                dec->def_meta[i].valid = 0u;
+                if (dec->def_count > 0u) {
+                    --dec->def_count;
+                }
+                progressed = true;
+                break;
+            } else if (st == SERVAL_STATUS_NEED_DRAIN) {
+                return;
+            } else if (st == SERVAL_STATUS_INCONSISTENT_EQUATION ||
+                       st == SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
+                // Bad/expired deferred repair: discard without mutating live solver state.
+                dec->def_meta[i].valid = 0u;
+                if (dec->def_count > 0u) {
+                    --dec->def_count;
+                }
+            }
+        }
+    }
+}
+
+serval_status_t ingest_t32_repair_core(T32Decoder* dec,
+                                       uint64_t repair_ord,
+                                       uint64_t newest_seq,
+                                       const uint8_t body[64],
+                                       uint8_t marker,
+                                       bool allow_defer,
+                                       bool* out_deferred) noexcept {
+    if (out_deferred != nullptr) {
+        *out_deferred = false;
+    }
+    // 1. Continuous 128-repair used-label horizon check including projected/skipped label advances
+    //    (NEVER silently renewed on window motion; cleared only on reset()!).
+    const uint32_t lbl = static_cast<uint32_t>(repair_ord & 127u);
+    if (bit128_test(dec->used_labels, lbl)) {
+        if (dec->label_ord[lbl] == repair_ord) {
+            return SERVAL_STATUS_DUPLICATE_PACKET;
+        }
+        return SERVAL_STATUS_CAPACITY_EXCEEDED;
+    }
+    // Also check deferred queue for exact duplicate, label collision, or projected horizon exhaustion!
+    if (allow_defer && dec->def_count > 0u) {
+        for (uint32_t i = 0u; i < dec->def_cap; ++i) {
+            if (dec->def_meta[i].valid == 0u) {
+                continue;
+            }
+            const uint64_t def_ord = dec->def_meta[i].repair_ord;
+            if ((def_ord & 127u) == lbl) {
+                if (def_ord == repair_ord) {
+                    return SERVAL_STATUS_DUPLICATE_PACKET;
+                }
+                return SERVAL_STATUS_CAPACITY_EXCEEDED;
+            }
+            if (t32_ord_exceeds_128_horizon(true, def_ord, def_ord, repair_ord)) {
+                return SERVAL_STATUS_CAPACITY_EXCEEDED;
+            }
+        }
+    }
+    if (t32_ord_exceeds_128_horizon(dec->has_repair_ord, dec->min_repair_ord,
+                                    dec->max_repair_ord, repair_ord)) {
+        return SERVAL_STATUS_CAPACITY_EXCEEDED;
+    }
+
+    const uint32_t W = dec->w;
+    const uint32_t V = dec->v_max;
+    const uint32_t U = dec->u_cap;
+    const uint64_t win_end = newest_seq + 1u;
+    const uint64_t win_start = (win_end > static_cast<uint64_t>(W))
+                                   ? (win_end - static_cast<uint64_t>(W))
+                                   : 0u;
+
+    // Pre-scan free variable slots for tentative assignment (strictly non-mutating!).
+    uint64_t new_var_seqs[128]{};
+    uint16_t new_var_slots[128]{};
+    uint32_t new_var_cnt = 0u;
+    uint16_t flag_unk_vars[128]{};
+    uint8_t  flag_unk_coeff[128]{};
+    uint32_t flag_unk_cnt = 0u;
+    uint8_t  stage_marker = marker;
+    uint16_t p_body = kInvalidU16;
+    bool     body_adds_rank = false;
+
+    std::memset(dec->stage_body_row, 0, static_cast<size_t>(V) * sizeof(uint32_t));
+    std::memcpy(dec->stage_body_rhs, body, kT32BodyBytes);
+
+    uint16_t free_v_slots[128]{};
+    uint32_t free_v_cnt = 0u;
+    for (uint32_t v = 0u; v < V; ++v) {
+        if ((dec->var_meta[v].flags & kVarActive) == 0u) {
+            free_v_slots[free_v_cnt++] = static_cast<uint16_t>(v);
+        }
+    }
+
+    for (uint64_t s = win_start; s < win_end; ++s) {
+        const uint32_t y_s = static_cast<uint32_t>(s & static_cast<uint64_t>(W - 1u));
+        const uint32_t z = (lbl ^ y_s) & 127u;
+        const uint32_t c32 = kTinyTables.c32[z];
+        const uint8_t  c8  = kTinyTables.marker_inv_aes[z];
+
+        uint32_t rslot = 0u;
+        if (dec_ring_has_seq(dec, s, rslot)) {
+            packet_mul_add_gf32(*dec->kt, dec->stage_body_rhs, dec_ring_ptr(dec, rslot),
+                                c32, kT32BodyBytes);
+            if (dec->ring_meta[rslot].flag != 0u) {
+                stage_marker = static_cast<uint8_t>(stage_marker ^ c8);
+            }
+            continue;
+        }
+
+        const uint16_t v = dec_find_var(dec, s);
+        if (v != kInvalidU16) {
+            const T32VarMeta& vm = dec->var_meta[v];
+            if ((vm.flags & kVarBodySolved) != 0u) {
+                packet_mul_add_gf32(*dec->kt, dec->stage_body_rhs,
+                                    dec_pending_body(dec, vm.body_slot), c32, kT32BodyBytes);
+            } else {
+                dec->stage_body_row[v] ^= c32;
+            }
+            if ((vm.flags & kVarFlagSolved) != 0u) {
+                if ((vm.flags & kVarFlagVal) != 0u) {
+                    stage_marker = static_cast<uint8_t>(stage_marker ^ c8);
+                }
+            } else {
+                flag_unk_vars[flag_unk_cnt] = v;
+                flag_unk_coeff[flag_unk_cnt] = c8;
+                ++flag_unk_cnt;
+            }
+            continue;
+        }
+
+        // Neither in ring nor in var_meta: check if strictly expired past ring horizon!
+        if (dec->has_any_event &&
+            dec->high_end > static_cast<uint64_t>(dec->ring_cap) &&
+            s < dec->high_end - static_cast<uint64_t>(dec->ring_cap)) {
+            return SERVAL_STATUS_EXPIRED_UNRECOVERABLE;
+        }
+
+        // Brand-new missing variable!
+        if (new_var_cnt >= free_v_cnt) {
+            // If future out-of-order repair exceeds V right now, defer if Q allows (zero solver mutation!).
+            if (allow_defer && dec->has_any_event && win_end > dec->high_end &&
+                dec->def_count < dec->def_cap) {
+                for (uint32_t i = 0u; i < dec->def_cap; ++i) {
+                    if (dec->def_meta[i].valid == 0u) {
+                        std::memcpy(dec_def_body(dec, i), body, kT32BodyBytes);
+                        dec->def_meta[i].repair_ord = repair_ord;
+                        dec->def_meta[i].newest_seq = newest_seq;
+                        dec->def_meta[i].marker = marker;
+                        dec->def_meta[i].valid = 1u;
+                        ++dec->def_count;
+                        if (out_deferred != nullptr) {
+                            *out_deferred = true;
+                        }
+                        return SERVAL_STATUS_OK;
+                    }
+                }
+            }
+            if (dec->deliv_count > 0u && t32_has_expired_active_var(dec)) {
+                return SERVAL_STATUS_NEED_DRAIN;
+            }
+            return SERVAL_STATUS_CAPACITY_EXCEEDED;
+        }
+
+        const uint16_t slot_v = free_v_slots[new_var_cnt];
+        new_var_seqs[new_var_cnt] = s;
+        new_var_slots[new_var_cnt] = slot_v;
+        ++new_var_cnt;
+
+        dec->stage_body_row[slot_v] ^= c32;
+        flag_unk_vars[flag_unk_cnt] = slot_v;
+        flag_unk_coeff[flag_unk_cnt] = c8;
+        ++flag_unk_cnt;
+    }
+
+    // 3. Body GF(2^32) Reduction Preflight (NON-MUTATING on live body_mat / body_rhs!).
+    for (uint32_t r = 0u; r < U; ++r) {
+        if (dec->body_piv[r].valid == 0u) {
+            continue;
+        }
+        const uint16_t pv = dec->body_piv[r].piv_var;
+        const uint32_t fac = dec->stage_body_row[pv];
+        if (fac == 0u) {
+            continue;
+        }
+        const uint32_t* prow = dec_body_row(dec, r);
+        dec->stage_body_row[pv] = 0u;
+        for (uint32_t v = 0u; v < V; ++v) {
+            if (v != pv && prow[v] != 0u) {
+                dec->stage_body_row[v] ^= serval::gf32_mul_log(fac, prow[v]);
+            }
+        }
+        packet_mul_add_gf32(*dec->kt, dec->stage_body_rhs, dec_body_rhs(dec, r),
+                            fac, kT32BodyBytes);
+    }
+
+    for (uint32_t v = 0u; v < V; ++v) {
+        if (dec->stage_body_row[v] != 0u) {
+            p_body = static_cast<uint16_t>(v);
+            break;
+        }
+    }
+
+    if (p_body == kInvalidU16) {
+        if (!bytes_all_zero_64(dec->stage_body_rhs)) {
+            ++dec->stats.inconsistent_rejected;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
+    } else {
+        if (dec->active_body_pivots >= U) {
+            if (dec->deliv_count > 0u && t32_has_expired_active_var(dec)) {
+                return SERVAL_STATUS_NEED_DRAIN;
+            }
+            return SERVAL_STATUS_CAPACITY_EXCEEDED;
+        }
+        body_adds_rank = true;
+        const uint32_t inv_p = serval::gf32_inv(dec->stage_body_row[p_body]);
+        for (uint32_t v = 0u; v < V; ++v) {
+            if (dec->stage_body_row[v] != 0u) {
+                dec->stage_body_row[v] =
+                    (v == p_body) ? 1u : serval::gf32_mul_log(dec->stage_body_row[v], inv_p);
+            }
+        }
+        packet_scale_gf32(*dec->kt, dec->stage_body_rhs, dec->stage_body_rhs,
+                          inv_p, kT32BodyBytes);
+    }
+
+    // 4. 8-Equation GF(2) Flag Reduction Preflight on stage_flag_mat (NON-MUTATING!).
+    const size_t flag_mat_bytes =
+        static_cast<size_t>(V) * dec->flag_row_words * sizeof(uint64_t);
+    std::memcpy(dec->stage_flag_mat, dec->flag_mat, flag_mat_bytes);
+    Bit128 stage_flag_active = dec->flag_active;
+    Bit128 stage_flag_rhs = dec->flag_rhs;
+    bool flag_adds_rank = false;
+
+    for (uint32_t b = 0u; b < 8u; ++b) {
+        Bit128 row_mask{};
+        for (uint32_t k = 0u; k < flag_unk_cnt; ++k) {
+            if (((flag_unk_coeff[k] >> b) & 1u) != 0u) {
+                bit128_set(row_mask, flag_unk_vars[k]);
+            }
+        }
+        const uint8_t rhs_b = static_cast<uint8_t>((stage_marker >> b) & 1u);
+        const int res = stage_flag_insert_eq(dec->stage_flag_mat, dec->flag_row_words, V,
+                                             stage_flag_active, stage_flag_rhs, row_mask, rhs_b);
+        if (res < 0) {
+            ++dec->stats.inconsistent_rejected;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
+        if (res > 0) {
+            flag_adds_rank = true;
+        }
+    }
+
+    // 5. Joint 0x01 Framing Validation & Pending/Delivery Capacity Preflight BEFORE Commit!
+    // Identify every variable that will have a solved body after commit.
+    Bit128 post_body_solved{};
+    for (uint32_t v = 0u; v < V; ++v) {
+        if ((dec->var_meta[v].flags & kVarActive) != 0u &&
+            (dec->var_meta[v].flags & kVarBodySolved) != 0u) {
+            bit128_set(post_body_solved, v);
+        }
+    }
+    if (body_adds_rank) {
+        // Check if stage_body_row itself is a singleton!
+        bool stage_single = true;
+        for (uint32_t v = 0u; v < V; ++v) {
+            if (v != p_body && dec->stage_body_row[v] != 0u) {
+                stage_single = false;
+                break;
+            }
+        }
+        if (stage_single) {
+            bit128_set(post_body_solved, p_body);
+        }
+        // Check if back-substituting p_body makes any existing body pivot row a singleton!
+        for (uint32_t r = 0u; r < U; ++r) {
+            if (dec->body_piv[r].valid == 0u) {
+                continue;
+            }
+            const uint32_t* prow = dec_body_row(dec, r);
+            const uint32_t fac = prow[p_body];
+            if (fac == 0u) {
+                continue;
+            }
+            const uint16_t pv = dec->body_piv[r].piv_var;
+            bool becomes_single = true;
+            for (uint32_t v = 0u; v < V; ++v) {
+                if (v == pv || v == p_body) {
+                    continue;
+                }
+                const uint32_t nv =
+                    prow[v] ^ ((dec->stage_body_row[v] != 0u)
+                                   ? serval::gf32_mul_log(fac, dec->stage_body_row[v])
+                                   : 0u);
+                if (nv != 0u) {
+                    becomes_single = false;
+                    break;
+                }
+            }
+            if (becomes_single) {
+                bit128_set(post_body_solved, pv);
+            }
+        }
+    }
+
+    // Validate 0x01 framing on ALL jointly-solved variables AND run exact harvest-order
+    // ring/pending capacity simulation (Phase 1 WaitFlag releases -> Phase 2 new joints -> Phase 3 WaitFlags)!
+    uint32_t newly_publishable = 0u;
+    uint32_t extra_pending_wait_flag = 0u;
+    Bit128 post_phase1_pub{};
+    Bit128 post_phase2_pub{};
+
+    // Helper to look up sequence for active or newly introduced variable slot `v`.
+    auto seq_of_var = [&](uint32_t v) noexcept -> uint64_t {
+        if ((dec->var_meta[v].flags & kVarActive) != 0u) {
+            return dec->var_meta[v].seq;
+        }
+        for (uint32_t k = 0u; k < new_var_cnt; ++k) {
+            if (new_var_slots[k] == v) {
+                return new_var_seqs[k];
+            }
+        }
+        return 0u;
+    };
+
+    for (uint32_t v = 0u; v < V; ++v) {
+        if (!bit128_test(post_body_solved, v)) {
+            continue;
+        }
+        const bool was_body_solved =
+            (dec->var_meta[v].flags & kVarActive) != 0u &&
+            (dec->var_meta[v].flags & kVarBodySolved) != 0u;
+        uint8_t fval = 0u;
+        const bool has_flag = stage_flag_is_solved(dec, dec->stage_flag_mat,
+                                                   stage_flag_active, stage_flag_rhs, v, fval);
+        if (!has_flag) {
+            if (!was_body_solved) {
+                ++extra_pending_wait_flag;
+            }
+            continue;
+        }
+
+        // Obtain candidate 64B body WITHOUT mutating live state!
+        const uint8_t* cand_body = nullptr;
+        if (was_body_solved) {
+            cand_body = dec_pending_body(dec, dec->var_meta[v].body_slot);
+        } else if (body_adds_rank && v == p_body) {
+            cand_body = dec->stage_body_rhs;
+        } else {
+            const uint16_t pr = dec->var_meta[v].body_piv_row;
+            const uint32_t fac = dec_body_row(dec, pr)[p_body];
+            std::memcpy(dec->stage_body_tmp, dec_body_rhs(dec, pr), kT32BodyBytes);
+            packet_mul_add_gf32(*dec->kt, dec->stage_body_tmp, dec->stage_body_rhs,
+                                fac, kT32BodyBytes);
+            cand_body = dec->stage_body_tmp;
+        }
+
+        // Mandatory 0x01 framing validation BEFORE committing!
+        size_t dummy_len = 0u;
+        if (!t32_decode_body(cand_body, fval, dummy_len)) {
+            ++dec->stats.inconsistent_rejected;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
+
+        ++newly_publishable;
+        if (was_body_solved) {
+            bit128_set(post_phase1_pub, v);
+        } else {
+            bit128_set(post_phase2_pub, v);
+        }
+    }
+
+    if (dec->deliv_count + newly_publishable > dec->deliv_cap) {
+        return SERVAL_STATUS_NEED_DRAIN;
+    }
+
+    SimRingState sim_ring{};
+    sim_ring.init_from(dec);
+    int32_t sim_free = static_cast<int32_t>(dec_count_free_pending(dec));
+    bool used_deliv_pending = false;
+    bool pending_overflow = false;
+    for (uint32_t v = 0u; v < V; ++v) {
+        if (!bit128_test(post_phase1_pub, v)) {
+            continue;
+        }
+        ++sim_free;  // Phase 1 frees WaitFlag slot before dec_ring_store_if_not_older!
+        const uint32_t u_need = sim_ring.apply_store(seq_of_var(v), true);
+        if (u_need > 0u) {
+            used_deliv_pending = true;
+            sim_free -= static_cast<int32_t>(u_need);
+            if (sim_free < 0) {
+                pending_overflow = true;
+            }
+        }
+    }
+    for (uint32_t v = 0u; v < V; ++v) {
+        if (!bit128_test(post_phase2_pub, v)) {
+            continue;
+        }
+        const uint32_t u_need = sim_ring.apply_store(seq_of_var(v), true);
+        if (u_need > 0u) {
+            used_deliv_pending = true;
+            sim_free -= static_cast<int32_t>(u_need);
+            if (sim_free < 0) {
+                pending_overflow = true;
+            }
+        }
+    }
+    sim_free -= static_cast<int32_t>(extra_pending_wait_flag);
+    if (sim_free < 0) {
+        pending_overflow = true;
+    }
+    if (pending_overflow) {
+        if (used_deliv_pending && dec->deliv_count > 0u) {
+            return SERVAL_STATUS_NEED_DRAIN;
+        }
+        return SERVAL_STATUS_CAPACITY_EXCEEDED;
+    }
+
+    // 6. ATOMIC COMMIT (all preflights succeeded!).
+    bit128_set(dec->used_labels, lbl);
+    dec->label_ord[lbl] = repair_ord;
+    ++dec->stats.labels_used;
+    if (!dec->has_repair_ord) {
+        dec->has_repair_ord = true;
+        dec->min_repair_ord = repair_ord;
+        dec->max_repair_ord = repair_ord;
+    } else {
+        if (repair_ord < dec->min_repair_ord) dec->min_repair_ord = repair_ord;
+        if (repair_ord > dec->max_repair_ord) dec->max_repair_ord = repair_ord;
+    }
+
+    if (!dec->has_any_event || win_end > dec->high_end) {
+        dec->has_any_event = true;
+        dec->high_end = win_end;
+    }
+
+    // Register newly introduced variables.
+    for (uint32_t k = 0u; k < new_var_cnt; ++k) {
+        const uint16_t slot_v = new_var_slots[k];
+        dec->var_meta[slot_v].seq = new_var_seqs[k];
+        dec->var_meta[slot_v].body_piv_row = kInvalidU16;
+        dec->var_meta[slot_v].flags = kVarActive;
+        dec->var_meta[slot_v].body_slot = kInvalidU8;
+        ++dec->active_vars;
+    }
+
+    // Commit staged flag RREF.
+    std::memcpy(dec->flag_mat, dec->stage_flag_mat, flag_mat_bytes);
+    dec->flag_active = stage_flag_active;
+    dec->flag_rhs = stage_flag_rhs;
+    dec->active_flag_pivots = count_active_bits(dec->flag_active, V);
+
+    // Commit new body pivot + back-substitute out of all existing body pivot rows.
+    if (body_adds_rank) {
+        uint32_t r_new = U;
+        for (uint32_t r = 0u; r < U; ++r) {
+            if (dec->body_piv[r].valid == 0u) {
+                r_new = r;
+                break;
+            }
+        }
+        std::memcpy(dec_body_row(dec, r_new), dec->stage_body_row,
+                    static_cast<size_t>(V) * sizeof(uint32_t));
+        std::memcpy(dec_body_rhs(dec, r_new), dec->stage_body_rhs, kT32BodyBytes);
+        dec->body_piv[r_new].valid = 1u;
+        dec->body_piv[r_new].piv_var = p_body;
+        dec->var_meta[p_body].body_piv_row = static_cast<uint16_t>(r_new);
+        ++dec->active_body_pivots;
+
+        for (uint32_t r = 0u; r < U; ++r) {
+            if (r == r_new || dec->body_piv[r].valid == 0u) {
+                continue;
+            }
+            uint32_t* prow = dec_body_row(dec, r);
+            const uint32_t fac = prow[p_body];
+            if (fac == 0u) {
+                continue;
+            }
+            prow[p_body] = 0u;
+            for (uint32_t v = 0u; v < V; ++v) {
+                if (v != p_body && dec->stage_body_row[v] != 0u) {
+                    prow[v] ^= serval::gf32_mul_log(fac, dec->stage_body_row[v]);
+                }
+            }
+            packet_mul_add_gf32(*dec->kt, dec_body_rhs(dec, r), dec->stage_body_rhs,
+                                fac, kT32BodyBytes);
+        }
+    }
+
+    // Harvest & publish jointly solved packets, and run post-commit automatic expiration!
+    harvest_and_publish_joint(dec, false);
+    t32_auto_project_post_commit(dec);
+
+    if (!body_adds_rank && !flag_adds_rank) {
+        ++dec->stats.dependent_repairs;
+        return SERVAL_STATUS_DEPENDENT_REPAIR;
+    }
+    return SERVAL_STATUS_OK;
+}
+
+}  // namespace
+
+// ============================================================================
+// Pure Variable-Length 1-Byte Marker Framing
+// ============================================================================
+
+bool t32_encode_body(const uint8_t* raw,
+                     size_t raw_len,
+                     uint8_t out_body[64],
+                     uint8_t& out_flag) noexcept {
+    if (out_body == nullptr || raw_len > kT32BodyBytes) {
+        return false;
+    }
+    if (raw_len > 0u && raw == nullptr) {
+        return false;
+    }
+    if (raw_len == kT32BodyBytes) {
+        std::memcpy(out_body, raw, kT32BodyBytes);
+        out_flag = 1u;
+        return true;
+    }
+    if (raw_len > 0u) {
+        std::memcpy(out_body, raw, raw_len);
+    }
+    out_body[raw_len] = 0x01u;
+    if (raw_len + 1u < kT32BodyBytes) {
+        std::memset(out_body + raw_len + 1u, 0, kT32BodyBytes - 1u - raw_len);
+    }
+    out_flag = 0u;
+    return true;
+}
+
+bool t32_decode_body(const uint8_t body[64],
+                     uint8_t flag,
+                     size_t& out_len) noexcept {
+    if (body == nullptr) {
+        return false;
+    }
+    if (flag == 1u) {
+        out_len = kT32BodyBytes;
+        return true;
+    }
+    if (flag != 0u) {
+        return false;
+    }
+    for (int i = static_cast<int>(kT32BodyBytes) - 1; i >= 0; --i) {
+        const uint8_t b = body[i];
+        if (b != 0u) {
+            if (b == 0x01u) {
+                out_len = static_cast<size_t>(i);
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// T32 Encoder API
+// ============================================================================
+
+serval_status_t t32_encoder_workspace_bytes(const serval_v2_options_t* opts,
+                                            size_t* out_bytes) noexcept {
+    if (opts == nullptr || out_bytes == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_opts{}, sp_out{};
+    if (!make_span(opts, sizeof(*opts), sp_opts) ||
+        !make_span(out_bytes, sizeof(*out_bytes), sp_out) ||
+        spans_overlap(sp_opts, sp_out)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    T32EncLayout layout{};
+    if (!compute_t32_enc_layout(*opts, layout)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    *out_bytes = layout.total_bytes;
+    return SERVAL_STATUS_OK;
+}
+
+serval_status_t t32_encoder_create(const serval_v2_options_t* opts,
+                                   void* workspace,
+                                   size_t workspace_bytes,
+                                   T32Encoder** out_enc) noexcept {
+    if (opts == nullptr || out_enc == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_ws{}, sp_opts{}, sp_out{};
+    if (!make_span(opts, sizeof(*opts), sp_opts) ||
+        !make_span(out_enc, sizeof(*out_enc), sp_out) ||
+        spans_overlap(sp_opts, sp_out)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (workspace != nullptr) {
+        if (!make_span(workspace, workspace_bytes, sp_ws) ||
+            spans_overlap(sp_ws, sp_opts) ||
+            spans_overlap(sp_ws, sp_out)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    *out_enc = nullptr;
+
+    const serval::KernelTable* kt = nullptr;
+    const serval_status_t kst = resolve_v2_kernels(opts->isa, kt);
+    if (kst != SERVAL_STATUS_OK) {
+        return kst;
+    }
+
+    T32EncLayout layout{};
+    if (!compute_t32_enc_layout(*opts, layout)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (workspace == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (!is_aligned_64(workspace)) {
+        return SERVAL_STATUS_BAD_ALIGNMENT;
+    }
+    if (workspace_bytes < layout.total_bytes) {
+        return SERVAL_STATUS_WORKSPACE_TOO_SMALL;
+    }
+
+    auto* base = static_cast<uint8_t*>(workspace);
+    auto* enc = new (base) T32Encoder{};
+    enc->magic = kT32EncMagicTag;
+    enc->opts = *opts;
+    enc->kt = kt;
+    enc->workspace_base = workspace;
+    enc->workspace_bytes = workspace_bytes;
+    enc->w = layout.w;
+    enc->ring_bodies = start_trivial_array<uint8_t>(
+        base + layout.ring_bodies_off, static_cast<size_t>(layout.w) * kT32BodyBytes);
+    enc->ring_tags = start_trivial_array<T32EncRingTag>(base + layout.ring_tags_off, layout.w);
+
+    reset_t32_enc_state(enc, opts->session_epoch);
+    *out_enc = enc;
+    return SERVAL_STATUS_OK;
+}
+
+serval_status_t t32_encoder_reset(T32Encoder* enc, uint64_t session_epoch) noexcept {
+    if (enc == nullptr || enc->magic != kT32EncMagicTag) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    reset_t32_enc_state(enc, session_epoch);
+    return SERVAL_STATUS_OK;
+}
+
+void t32_encoder_destroy(T32Encoder* enc) noexcept {
+    if (enc == nullptr || enc->magic != kT32EncMagicTag) {
+        return;
+    }
+    enc->magic = 0u;
+    enc->workspace_base = nullptr;
+    enc->workspace_bytes = 0u;
+}
+
+serval_status_t t32_encoder_add_source(T32Encoder* enc,
+                                       uint64_t seq,
+                                       const uint8_t* data,
+                                       size_t data_bytes) noexcept {
+    if (enc == nullptr || enc->magic != kT32EncMagicTag ||
+        seq == std::numeric_limits<uint64_t>::max()) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (data_bytes > kT32BodyBytes) {
+        return SERVAL_STATUS_INVALID_SIZE;
+    }
+    if (data_bytes > 0u) {
+        if (data == nullptr) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        ByteSpan sp_ws{}, sp_in{};
+        if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
+            !make_span(data, data_bytes, sp_in) ||
+            spans_overlap(sp_ws, sp_in)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+    }
+
+    if (enc->t_count == 0u) {
+        if (seq != 0u) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        enc->base_seq = 0u;
+        enc->next_seq = 0u;
+    } else if (seq != enc->next_seq) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+
+    const uint32_t phys = static_cast<uint32_t>(seq & static_cast<uint64_t>(enc->w - 1u));
+    uint8_t flag = 0u;
+    if (!t32_encode_body(data, data_bytes,
+                         enc->ring_bodies + static_cast<size_t>(phys) * kT32BodyBytes, flag)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    enc->ring_tags[phys].seq = seq;
+    enc->ring_tags[phys].valid = 1u;
+    enc->ring_tags[phys].flag = flag;
+
+    ++enc->t_count;
+    enc->next_seq = enc->base_seq + enc->t_count;
+    return SERVAL_STATUS_OK;
+}
+
+serval_status_t t32_encoder_emit_repair(T32Encoder* enc,
+                                        uint64_t repair_ord,
+                                        uint8_t* out_wire,
+                                        size_t out_cap,
+                                        size_t* out_written) noexcept {
+    if (enc == nullptr || enc->magic != kT32EncMagicTag ||
+        out_wire == nullptr || out_written == nullptr ||
+        repair_ord == std::numeric_limits<uint64_t>::max()) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_ws{}, sp_out{}, sp_wr{};
+    if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
+        !make_span(out_wire, out_cap, sp_out) ||
+        !make_span(out_written, sizeof(*out_written), sp_wr) ||
+        spans_overlap(sp_out, sp_wr) ||
+        spans_overlap(sp_out, sp_ws) ||
+        spans_overlap(sp_wr, sp_ws)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (out_cap < kT32WireBytes) {
+        *out_written = kT32WireBytes;
+        return SERVAL_STATUS_INVALID_SIZE;
+    }
+
+    // Continuous 128-repair used-label horizon including projected/skipped advances
+    // (never silently renewed on move; cleared only on reset()!).
+    const uint32_t lbl = static_cast<uint32_t>(repair_ord & 127u);
+    if (bit128_test(enc->used_labels, lbl) ||
+        t32_ord_exceeds_128_horizon(enc->has_repair_ord, enc->min_repair_ord,
+                                    enc->max_repair_ord, repair_ord)) {
+        return SERVAL_STATUS_CAPACITY_EXCEEDED;
+    }
+
+    const uint64_t win_end = (enc->t_count == 0u) ? 0u : enc->next_seq;
+    t32_pack_header(repair_ord, win_end, out_wire);
+    std::memset(out_wire + 2u, 0, kT32BodyBytes);
+    uint8_t marker = 0u;
+
+    if (enc->t_count > 0u) {
+        const uint32_t W = enc->w;
+        const uint64_t win_lo = (enc->t_count > W) ? (enc->next_seq - W) : enc->base_seq;
+        for (uint64_t s = win_lo; s < enc->next_seq; ++s) {
+            const uint32_t phys = static_cast<uint32_t>(s & static_cast<uint64_t>(W - 1u));
+            const uint32_t z = (lbl ^ phys) & 127u;
+            packet_mul_add_gf32(*enc->kt, out_wire + 2u,
+                                enc->ring_bodies + static_cast<size_t>(phys) * kT32BodyBytes,
+                                kTinyTables.c32[z], kT32BodyBytes);
+            if (enc->ring_tags[phys].flag != 0u) {
+                marker = static_cast<uint8_t>(marker ^ kTinyTables.marker_inv_aes[z]);
+            }
+        }
+    }
+    out_wire[66] = marker;
+    bit128_set(enc->used_labels, lbl);
+    if (!enc->has_repair_ord) {
+        enc->has_repair_ord = true;
+        enc->min_repair_ord = repair_ord;
+        enc->max_repair_ord = repair_ord;
+    } else {
+        if (repair_ord < enc->min_repair_ord) enc->min_repair_ord = repair_ord;
+        if (repair_ord > enc->max_repair_ord) enc->max_repair_ord = repair_ord;
+    }
+    *out_written = kT32WireBytes;
+    return SERVAL_STATUS_OK;
+}
+
+// ============================================================================
+// T32 Decoder API
+// ============================================================================
+
+serval_status_t t32_decoder_workspace_bytes(const serval_v2_options_t* opts,
+                                            size_t* out_bytes) noexcept {
+    if (opts == nullptr || out_bytes == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_opts{}, sp_out{};
+    if (!make_span(opts, sizeof(*opts), sp_opts) ||
+        !make_span(out_bytes, sizeof(*out_bytes), sp_out) ||
+        spans_overlap(sp_opts, sp_out)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    T32DecLayout layout{};
+    if (!compute_t32_dec_layout(*opts, layout)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    *out_bytes = layout.total_bytes;
+    return SERVAL_STATUS_OK;
+}
+
+serval_status_t t32_decoder_create(const serval_v2_options_t* opts,
+                                   void* workspace,
+                                   size_t workspace_bytes,
+                                   T32Decoder** out_dec) noexcept {
+    if (opts == nullptr || out_dec == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_ws{}, sp_opts{}, sp_out{};
+    if (!make_span(opts, sizeof(*opts), sp_opts) ||
+        !make_span(out_dec, sizeof(*out_dec), sp_out) ||
+        spans_overlap(sp_opts, sp_out)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (workspace != nullptr) {
+        if (!make_span(workspace, workspace_bytes, sp_ws) ||
+            spans_overlap(sp_ws, sp_opts) ||
+            spans_overlap(sp_ws, sp_out)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    *out_dec = nullptr;
+
+    const serval::KernelTable* kt = nullptr;
+    const serval_status_t kst = resolve_v2_kernels(opts->isa, kt);
+    if (kst != SERVAL_STATUS_OK) {
+        return kst;
+    }
+
+    T32DecLayout layout{};
+    if (!compute_t32_dec_layout(*opts, layout)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (workspace == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (!is_aligned_64(workspace)) {
+        return SERVAL_STATUS_BAD_ALIGNMENT;
+    }
+    if (workspace_bytes < layout.total_bytes) {
+        return SERVAL_STATUS_WORKSPACE_TOO_SMALL;
+    }
+
+    auto* base = static_cast<uint8_t*>(workspace);
+    auto* dec = new (base) T32Decoder{};
+    dec->magic = kT32DecMagicTag;
+    dec->opts = *opts;
+    dec->kt = kt;
+    dec->workspace_base = workspace;
+    dec->workspace_bytes = workspace_bytes;
+    dec->w = layout.w;
+    dec->ring_cap = layout.ring_cap;
+    dec->u_cap = layout.u_cap;
+    dec->v_max = layout.v_max;
+    dec->def_cap = layout.def_cap;
+    dec->deliv_cap = layout.deliv_cap;
+    dec->flag_row_words = layout.flag_row_words;
+
+    dec->ring_data = start_trivial_array<uint8_t>(
+        base + layout.ring_data_off, static_cast<size_t>(layout.ring_cap) * kT32BodyBytes);
+    dec->ring_meta = start_trivial_array<T32DecRingMeta>(base + layout.ring_meta_off, layout.ring_cap);
+    dec->body_mat = start_trivial_array<uint32_t>(
+        base + layout.body_mat_off,
+        static_cast<size_t>(layout.u_cap) * static_cast<size_t>(layout.v_max));
+    dec->body_rhs = start_trivial_array<uint8_t>(
+        base + layout.body_rhs_off, static_cast<size_t>(layout.u_cap) * kT32BodyBytes);
+    dec->body_piv = start_trivial_array<T32BodyPivMeta>(base + layout.body_piv_off, layout.u_cap);
+    dec->var_meta = start_trivial_array<T32VarMeta>(base + layout.var_meta_off, layout.v_max);
+    dec->flag_mat = start_trivial_array<uint64_t>(
+        base + layout.flag_mat_off,
+        static_cast<size_t>(layout.v_max) * static_cast<size_t>(layout.flag_row_words));
+    dec->stage_flag_mat = start_trivial_array<uint64_t>(
+        base + layout.stage_flag_mat_off,
+        static_cast<size_t>(layout.v_max) * static_cast<size_t>(layout.flag_row_words));
+    dec->pending_bodies = start_trivial_array<uint8_t>(
+        base + layout.pending_bodies_off, static_cast<size_t>(kPendingBodySlots) * kT32BodyBytes);
+    dec->def_data = (layout.def_cap > 0u)
+                        ? start_trivial_array<uint8_t>(
+                              base + layout.def_data_off,
+                              static_cast<size_t>(layout.def_cap) * kT32BodyBytes)
+                        : nullptr;
+    dec->def_meta = (layout.def_cap > 0u)
+                        ? start_trivial_array<T32DefMeta>(base + layout.def_meta_off, layout.def_cap)
+                        : nullptr;
+    dec->deliv_q = start_trivial_array<T32DelivEntry>(base + layout.deliv_off, layout.deliv_cap);
+    dec->stage_body_row = start_trivial_array<uint32_t>(base + layout.stage_body_row_off, layout.v_max);
+    dec->stage_body_rhs = start_trivial_array<uint8_t>(base + layout.stage_body_rhs_off, kT32BodyBytes);
+    dec->stage_body_tmp = start_trivial_array<uint8_t>(base + layout.stage_body_tmp_off, kT32BodyBytes);
+    dec->label_ord = start_trivial_array<uint64_t>(base + layout.label_ord_off, 128u);
+
+    reset_t32_dec_state(dec, opts->session_epoch);
+    *out_dec = dec;
+    return SERVAL_STATUS_OK;
+}
+
+serval_status_t t32_decoder_reset(T32Decoder* dec, uint64_t session_epoch) noexcept {
+    if (dec == nullptr || dec->magic != kT32DecMagicTag) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    reset_t32_dec_state(dec, session_epoch);
+    return SERVAL_STATUS_OK;
+}
+
+void t32_decoder_destroy(T32Decoder* dec) noexcept {
+    if (dec == nullptr || dec->magic != kT32DecMagicTag) {
+        return;
+    }
+    reset_t32_dec_state(dec, 0u);
+    dec->magic = 0u;
+    dec->workspace_base = nullptr;
+    dec->workspace_bytes = 0u;
+}
+
+serval_status_t t32_decoder_add_source(T32Decoder* dec,
+                                       uint64_t seq,
+                                       const uint8_t* data,
+                                       size_t data_bytes) noexcept {
+    if (dec == nullptr || dec->magic != kT32DecMagicTag ||
+        seq == std::numeric_limits<uint64_t>::max()) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (data_bytes > kT32BodyBytes) {
+        return SERVAL_STATUS_INVALID_SIZE;
+    }
+    if (data_bytes > 0u) {
+        if (data == nullptr) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        ByteSpan sp_ws{}, sp_in{};
+        if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
+            !make_span(data, data_bytes, sp_in) ||
+            spans_overlap(sp_ws, sp_in)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+    }
+
+    uint8_t body[kT32BodyBytes];
+    uint8_t flag = 0u;
+    if (!t32_encode_body(data, data_bytes, body, flag)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+
+    // 1. Check duplicate/contradiction against known ring!
+    uint32_t rslot = 0u;
+    if (dec_ring_has_seq(dec, seq, rslot)) {
+        if (std::memcmp(dec_ring_ptr(dec, rslot), body, kT32BodyBytes) == 0 &&
+            dec->ring_meta[rslot].flag == flag) {
+            return SERVAL_STATUS_DUPLICATE_PACKET;
+        }
+        ++dec->stats.inconsistent_rejected;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
+
+    // 2. Check if seq is an active variable in the joint body+flag solver!
+    const uint16_t v = dec_find_var(dec, seq);
+    if (v != kInvalidU16) {
+        const uint32_t V = dec->v_max;
+        const uint32_t U = dec->u_cap;
+        const T32VarMeta& vm = dec->var_meta[v];
+        const size_t flag_mat_bytes =
+            static_cast<size_t>(V) * dec->flag_row_words * sizeof(uint64_t);
+
+        // 2a. Preflight flag substitution: flag(v) == flag!
+        std::memcpy(dec->stage_flag_mat, dec->flag_mat, flag_mat_bytes);
+        Bit128 stage_flag_active = dec->flag_active;
+        Bit128 stage_flag_rhs = dec->flag_rhs;
+        if ((vm.flags & kVarFlagSolved) != 0u) {
+            const uint8_t known_f = ((vm.flags & kVarFlagVal) != 0u) ? 1u : 0u;
+            if (known_f != flag) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+        } else {
+            Bit128 unit_v{};
+            bit128_set(unit_v, v);
+            const int fres = stage_flag_insert_eq(dec->stage_flag_mat, dec->flag_row_words, V,
+                                                  stage_flag_active, stage_flag_rhs, unit_v, flag);
+            if (fres < 0) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+        }
+
+        // 2b. Preflight body substitution: X_v == body!
+        const bool v_body_solved = (vm.flags & kVarBodySolved) != 0u;
+        const uint16_t pv_row = vm.body_piv_row;
+        bool piv_becomes_zero = false;
+        uint16_t new_piv_u = kInvalidU16;
+        Bit128 post_body_solved{};
+
+        for (uint32_t w_i = 0u; w_i < V; ++w_i) {
+            if (w_i != v && (dec->var_meta[w_i].flags & kVarActive) != 0u &&
+                (dec->var_meta[w_i].flags & kVarBodySolved) != 0u) {
+                bit128_set(post_body_solved, w_i);
+            }
+        }
+
+        if (v_body_solved) {
+            if (std::memcmp(dec_pending_body(dec, vm.body_slot), body, kT32BodyBytes) != 0) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+        } else if (pv_row != kInvalidU16) {
+            // Substitute X_v = body into pivot row pv_row (v appears nowhere else in body_mat!).
+            std::memcpy(dec->stage_body_row, dec_body_row(dec, pv_row),
+                        static_cast<size_t>(V) * sizeof(uint32_t));
+            dec->stage_body_row[v] = 0u;
+            std::memcpy(dec->stage_body_rhs, dec_body_rhs(dec, pv_row), kT32BodyBytes);
+            packet_xor(*dec->kt, dec->stage_body_rhs, body, kT32BodyBytes);
+
+            for (uint32_t col = 0u; col < V; ++col) {
+                if (dec->stage_body_row[col] != 0u) {
+                    new_piv_u = static_cast<uint16_t>(col);
+                    break;
+                }
+            }
+            if (new_piv_u == kInvalidU16) {
+                if (!bytes_all_zero_64(dec->stage_body_rhs)) {
+                    ++dec->stats.inconsistent_rejected;
+                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                }
+                piv_becomes_zero = true;
+            } else {
+                const uint32_t inv_u = serval::gf32_inv(dec->stage_body_row[new_piv_u]);
+                for (uint32_t col = 0u; col < V; ++col) {
+                    if (dec->stage_body_row[col] != 0u) {
+                        dec->stage_body_row[col] =
+                            (col == new_piv_u)
+                                ? 1u
+                                : serval::gf32_mul_log(dec->stage_body_row[col], inv_u);
+                    }
+                }
+                packet_scale_gf32(*dec->kt, dec->stage_body_rhs, dec->stage_body_rhs,
+                                  inv_u, kT32BodyBytes);
+
+                bool stage_single = true;
+                for (uint32_t col = 0u; col < V; ++col) {
+                    if (col != new_piv_u && dec->stage_body_row[col] != 0u) {
+                        stage_single = false;
+                        break;
+                    }
+                }
+                if (stage_single) {
+                    bit128_set(post_body_solved, new_piv_u);
+                }
+
+                for (uint32_t r = 0u; r < U; ++r) {
+                    if (r == pv_row || dec->body_piv[r].valid == 0u) {
+                        continue;
+                    }
+                    const uint32_t* prow = dec_body_row(dec, r);
+                    const uint32_t fac = prow[new_piv_u];
+                    if (fac == 0u) {
+                        continue;
+                    }
+                    const uint16_t pv_r = dec->body_piv[r].piv_var;
+                    bool becomes_single = true;
+                    for (uint32_t col = 0u; col < V; ++col) {
+                        if (col == pv_r || col == new_piv_u) {
+                            continue;
+                        }
+                        const uint32_t nv =
+                            prow[col] ^ ((dec->stage_body_row[col] != 0u)
+                                             ? serval::gf32_mul_log(fac, dec->stage_body_row[col])
+                                             : 0u);
+                        if (nv != 0u) {
+                            becomes_single = false;
+                            break;
+                        }
+                    }
+                    if (becomes_single) {
+                        bit128_set(post_body_solved, pv_r);
+                    }
+                }
+            }
+        } else {
+            // v is a free variable in body_mat! Check which rows become singletons when v is substituted.
+            for (uint32_t r = 0u; r < U; ++r) {
+                if (dec->body_piv[r].valid == 0u) {
+                    continue;
+                }
+                const uint32_t* prow = dec_body_row(dec, r);
+                if (prow[v] == 0u) {
+                    continue;
+                }
+                const uint16_t pv_r = dec->body_piv[r].piv_var;
+                bool becomes_single = true;
+                for (uint32_t col = 0u; col < V; ++col) {
+                    if (col != pv_r && col != v && prow[col] != 0u) {
+                        becomes_single = false;
+                        break;
+                    }
+                }
+                if (becomes_single) {
+                    bit128_set(post_body_solved, pv_r);
+                }
+            }
+        }
+
+        // 2c. Joint 0x01 framing & exact harvest-order ring/pending simulation on all OTHER vars w != v!
+        uint32_t newly_publishable = 0u;
+        uint32_t extra_pending_wait = 0u;
+        Bit128 post_phase1_pub{};
+        Bit128 post_phase2_pub{};
+
+        for (uint32_t w_i = 0u; w_i < V; ++w_i) {
+            if (w_i == v || !bit128_test(post_body_solved, w_i)) {
+                continue;
+            }
+            const bool was_bs = (dec->var_meta[w_i].flags & kVarBodySolved) != 0u;
+            uint8_t fval = 0u;
+            const bool has_f = stage_flag_is_solved(dec, dec->stage_flag_mat,
+                                                    stage_flag_active, stage_flag_rhs, w_i, fval);
+            if (!has_f) {
+                if (!was_bs) {
+                    ++extra_pending_wait;
+                }
+                continue;
+            }
+            const uint8_t* cand_body = nullptr;
+            if (was_bs) {
+                cand_body = dec_pending_body(dec, dec->var_meta[w_i].body_slot);
+            } else if (pv_row != kInvalidU16 && !piv_becomes_zero) {
+                if (w_i == new_piv_u) {
+                    cand_body = dec->stage_body_rhs;
+                } else {
+                    const uint16_t pr = dec->var_meta[w_i].body_piv_row;
+                    const uint32_t fac = dec_body_row(dec, pr)[new_piv_u];
+                    std::memcpy(dec->stage_body_tmp, dec_body_rhs(dec, pr), kT32BodyBytes);
+                    packet_mul_add_gf32(*dec->kt, dec->stage_body_tmp, dec->stage_body_rhs,
+                                        fac, kT32BodyBytes);
+                    cand_body = dec->stage_body_tmp;
+                }
+            } else {
+                const uint16_t pr = dec->var_meta[w_i].body_piv_row;
+                const uint32_t fac = dec_body_row(dec, pr)[v];
+                std::memcpy(dec->stage_body_tmp, dec_body_rhs(dec, pr), kT32BodyBytes);
+                packet_mul_add_gf32(*dec->kt, dec->stage_body_tmp, body, fac, kT32BodyBytes);
+                cand_body = dec->stage_body_tmp;
+            }
+
+            size_t dummy_len = 0u;
+            if (!t32_decode_body(cand_body, fval, dummy_len)) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+            ++newly_publishable;
+            if (was_bs) {
+                bit128_set(post_phase1_pub, w_i);
+            } else {
+                bit128_set(post_phase2_pub, w_i);
+            }
+        }
+
+        if (dec->deliv_count + newly_publishable > dec->deliv_cap) {
+            return SERVAL_STATUS_NEED_DRAIN;
+        }
+
+        SimRingState sim_ring{};
+        sim_ring.init_from(dec);
+        int32_t sim_free = static_cast<int32_t>(dec_count_free_pending(dec));
+        bool used_deliv_pending = false;
+        bool pending_overflow = false;
+        if (v_body_solved) {
+            ++sim_free;  // v's WaitFlag slot is freed before dec_ring_store_if_not_older(seq)!
+        }
+        const uint32_t in_used = sim_ring.apply_store(seq, false);
+        if (in_used > 0u) {
+            used_deliv_pending = true;
+            sim_free -= static_cast<int32_t>(in_used);
+            if (sim_free < 0) {
+                pending_overflow = true;
+            }
+        }
+        for (uint32_t w_i = 0u; w_i < V; ++w_i) {
+            if (!bit128_test(post_phase1_pub, w_i)) {
+                continue;
+            }
+            ++sim_free;
+            const uint32_t u_need = sim_ring.apply_store(dec->var_meta[w_i].seq, true);
+            if (u_need > 0u) {
+                used_deliv_pending = true;
+                sim_free -= static_cast<int32_t>(u_need);
+                if (sim_free < 0) {
+                    pending_overflow = true;
+                }
+            }
+        }
+        for (uint32_t w_i = 0u; w_i < V; ++w_i) {
+            if (!bit128_test(post_phase2_pub, w_i)) {
+                continue;
+            }
+            const uint32_t u_need = sim_ring.apply_store(dec->var_meta[w_i].seq, true);
+            if (u_need > 0u) {
+                used_deliv_pending = true;
+                sim_free -= static_cast<int32_t>(u_need);
+                if (sim_free < 0) {
+                    pending_overflow = true;
+                }
+            }
+        }
+        sim_free -= static_cast<int32_t>(extra_pending_wait);
+        if (sim_free < 0) {
+            pending_overflow = true;
+        }
+        if (pending_overflow) {
+            if (used_deliv_pending && dec->deliv_count > 0u) {
+                return SERVAL_STATUS_NEED_DRAIN;
+            }
+            return SERVAL_STATUS_CAPACITY_EXCEEDED;
+        }
+
+        // 2d. ATOMIC COMMIT!
+        // Commit flag RREF and retire flag row v (now singleton/solved).
+        std::memcpy(dec->flag_mat, dec->stage_flag_mat, flag_mat_bytes);
+        dec->flag_active = stage_flag_active;
+        dec->flag_rhs = stage_flag_rhs;
+        if (bit128_test(dec->flag_active, v)) {
+            bit128_clear(dec->flag_active, v);
+            bit128_clear(dec->flag_rhs, v);
+            store_flag_row(dec->flag_mat, dec->flag_row_words, v, Bit128{});
+        }
+        dec->active_flag_pivots = count_active_bits(dec->flag_active, V);
+
+        // Commit body substitution!
+        if (v_body_solved) {
+            dec_free_pending(dec, dec->var_meta[v].body_slot);
+        } else if (pv_row != kInvalidU16) {
+            if (piv_becomes_zero) {
+                dec->body_piv[pv_row].valid = 0u;
+                dec->body_piv[pv_row].piv_var = kInvalidU16;
+                std::memset(dec_body_row(dec, pv_row), 0, static_cast<size_t>(V) * sizeof(uint32_t));
+                if (dec->active_body_pivots > 0u) {
+                    --dec->active_body_pivots;
+                }
+            } else {
+                std::memcpy(dec_body_row(dec, pv_row), dec->stage_body_row,
+                            static_cast<size_t>(V) * sizeof(uint32_t));
+                std::memcpy(dec_body_rhs(dec, pv_row), dec->stage_body_rhs, kT32BodyBytes);
+                dec->body_piv[pv_row].piv_var = new_piv_u;
+                dec->var_meta[new_piv_u].body_piv_row = pv_row;
+                for (uint32_t r = 0u; r < U; ++r) {
+                    if (r == pv_row || dec->body_piv[r].valid == 0u) {
+                        continue;
+                    }
+                    uint32_t* prow = dec_body_row(dec, r);
+                    const uint32_t fac = prow[new_piv_u];
+                    if (fac == 0u) {
+                        continue;
+                    }
+                    prow[new_piv_u] = 0u;
+                    for (uint32_t col = 0u; col < V; ++col) {
+                        if (col != new_piv_u && dec->stage_body_row[col] != 0u) {
+                            prow[col] ^= serval::gf32_mul_log(fac, dec->stage_body_row[col]);
+                        }
+                    }
+                    packet_mul_add_gf32(*dec->kt, dec_body_rhs(dec, r), dec->stage_body_rhs,
+                                        fac, kT32BodyBytes);
+                }
+            }
+        } else {
+            for (uint32_t r = 0u; r < U; ++r) {
+                if (dec->body_piv[r].valid == 0u) {
+                    continue;
+                }
+                uint32_t* prow = dec_body_row(dec, r);
+                const uint32_t fac = prow[v];
+                if (fac != 0u) {
+                    prow[v] = 0u;
+                    packet_mul_add_gf32(*dec->kt, dec_body_rhs(dec, r), body, fac, kT32BodyBytes);
+                }
+            }
+        }
+
+        // Retire v and store incoming source in ring!
+        dec->var_meta[v].seq = 0u;
+        dec->var_meta[v].body_piv_row = kInvalidU16;
+        dec->var_meta[v].flags = 0u;
+        dec->var_meta[v].body_slot = kInvalidU8;
+        if (dec->active_vars > 0u) {
+            --dec->active_vars;
+        }
+
+        uint32_t stored_slot = 0u;
+        (void)dec_ring_store_if_not_older(dec, seq, body, flag,
+                                          static_cast<uint8_t>(data_bytes), false, stored_slot);
+        if (!dec->has_any_event || seq + 1u > dec->high_end) {
+            dec->has_any_event = true;
+            dec->high_end = seq + 1u;
+        }
+        harvest_and_publish_joint(dec, false);
+        t32_auto_project_post_commit(dec);
+        replay_t32_deferred(dec);
+        return SERVAL_STATUS_OK;
+    }
+
+    // 3. New systematic source not in ring and not in var_meta.
+    if (dec->has_any_event &&
+        dec->high_end > static_cast<uint64_t>(dec->ring_cap) &&
+        seq < dec->high_end - static_cast<uint64_t>(dec->ring_cap)) {
+        return SERVAL_STATUS_EXPIRED_UNRECOVERABLE;
+    }
+
+    const uint32_t in_rslot = static_cast<uint32_t>(seq % static_cast<uint64_t>(dec->ring_cap));
+    if (dec->ring_meta[in_rslot].valid != 0u && dec->ring_meta[in_rslot].seq < seq &&
+        dec->ring_meta[in_rslot].pinned != 0u && dec_count_free_pending(dec) == 0u) {
+        return SERVAL_STATUS_NEED_DRAIN;
+    }
+
+    uint32_t stored_slot = 0u;
+    (void)dec_ring_store_if_not_older(dec, seq, body, flag,
+                                      static_cast<uint8_t>(data_bytes), false, stored_slot);
+    if (!dec->has_any_event || seq + 1u > dec->high_end) {
+        dec->has_any_event = true;
+        dec->high_end = seq + 1u;
+    }
+    t32_auto_project_post_commit(dec);
+    replay_t32_deferred(dec);
+    return SERVAL_STATUS_OK;
+}
+
+serval_status_t t32_decoder_add_repair(T32Decoder* dec,
+                                       uint64_t repair_ord,
+                                       uint64_t newest_seq,
+                                       const uint8_t* wire_data,
+                                       size_t wire_bytes) noexcept {
+    if (dec == nullptr || dec->magic != kT32DecMagicTag ||
+        wire_data == nullptr ||
+        repair_ord == std::numeric_limits<uint64_t>::max() ||
+        newest_seq == std::numeric_limits<uint64_t>::max()) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (wire_bytes != kT32WireBytes) {
+        return SERVAL_STATUS_INVALID_SIZE;
+    }
+    ByteSpan sp_ws{}, sp_in{};
+    if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
+        !make_span(wire_data, wire_bytes, sp_in) ||
+        spans_overlap(sp_ws, sp_in)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+
+    // Cross-check compact 2 B BE header against caller-authenticated absolute (repair_ord, newest_seq)!
+    if (!t32_check_header(wire_data, repair_ord, newest_seq)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+
+    bool deferred = false;
+    const serval_status_t st = ingest_t32_repair_core(
+        dec, repair_ord, newest_seq, wire_data + 2u, wire_data[66], true, &deferred);
+    if (st == SERVAL_STATUS_OK && !deferred) {
+        replay_t32_deferred(dec);
+    }
+    return st;
+}
+
+serval_status_t t32_decoder_pop_recovered(T32Decoder* dec,
+                                          uint64_t* out_seq,
+                                          uint8_t* out_data,
+                                          size_t out_cap,
+                                          size_t* out_bytes) noexcept {
+    // 1. Metadata & overlap preflight BEFORE touching any output or cursor!
+    if (dec == nullptr || dec->magic != kT32DecMagicTag ||
+        out_seq == nullptr || out_bytes == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (out_cap > 0u && out_data == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_ws{}, sp_seq{}, sp_bytes{}, sp_data{};
+    if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
+        !make_span(out_seq, sizeof(*out_seq), sp_seq) ||
+        !make_span(out_bytes, sizeof(*out_bytes), sp_bytes) ||
+        !make_span(out_data, out_cap, sp_data) ||
+        spans_overlap(sp_seq, sp_bytes) ||
+        spans_overlap(sp_seq, sp_ws) ||
+        spans_overlap(sp_bytes, sp_ws) ||
+        spans_overlap(sp_data, sp_seq) ||
+        spans_overlap(sp_data, sp_bytes) ||
+        spans_overlap(sp_data, sp_ws)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+
+    if (dec->deliv_count == 0u) {
+        return SERVAL_STATUS_NEED_MORE_PACKETS;
+    }
+
+    // 2. Peek next delivery; report exact variable-length metadata BEFORE popping!
+    const T32DelivEntry& e = dec->deliv_q[dec->deliv_head];
+    *out_seq = e.seq;
+    *out_bytes = static_cast<size_t>(e.pkt_len);
+    if (out_data == nullptr || out_cap < static_cast<size_t>(e.pkt_len)) {
+        return SERVAL_STATUS_INVALID_SIZE;
+    }
+
+    const uint8_t* src_ptr = nullptr;
+    if (e.kind == static_cast<uint8_t>(T32DelivKind::Ring)) {
+        src_ptr = dec_ring_ptr(dec, e.slot);
+        dec->ring_meta[e.slot].pinned = 0u;
+    } else {
+        src_ptr = dec_pending_body(dec, e.slot);
+        dec_free_pending(dec, static_cast<uint8_t>(e.slot));
+    }
+
+    if (e.pkt_len > 0u) {
+        std::memcpy(out_data, src_ptr, static_cast<size_t>(e.pkt_len));
+    }
+
+    dec->deliv_head = (dec->deliv_head + 1u) % dec->deliv_cap;
+    --dec->deliv_count;
+    if (dec->deliv_count == 0u) {
+        dec->deliv_head = 0u;
+        t32_auto_project_post_commit(dec);
+        replay_t32_deferred(dec);
+    }
+    return SERVAL_STATUS_OK;
+}
+
+T32DecStats t32_decoder_stats(const T32Decoder* dec) noexcept {
+    if (dec == nullptr || dec->magic != kT32DecMagicTag) {
+        return T32DecStats{};
+    }
+    T32DecStats s = dec->stats;
+    s.active_body_pivots = dec->active_body_pivots;
+    s.active_flag_pivots = dec->active_flag_pivots;
+    s.active_vars = dec->active_vars;
+    s.deferred_count = dec->def_count;
+    s.pending_deliveries = dec->deliv_count;
+    uint32_t holds = 0u;
+    for (uint32_t i = 0u; i < kPendingBodySlots; ++i) {
+        if (dec->pending_kind[i] == static_cast<uint8_t>(T32PendingKind::WaitFlag)) {
+            ++holds;
+        }
+    }
+    s.pending_body_holds = holds;
+    return s;
+}
+
+namespace {
+
+uint32_t project_t32_before(T32Decoder* dec, uint64_t expire_floor) noexcept {
+    const uint32_t U = dec->u_cap;
+    const uint32_t V = dec->v_max;
+    uint32_t projected = 0u;
+
+    for (;;) {
+        uint16_t v_exp = kInvalidU16;
+        uint64_t min_seq = 0u;
+        for (uint32_t v = 0u; v < V; ++v) {
+            if ((dec->var_meta[v].flags & kVarActive) != 0u &&
+                dec->var_meta[v].seq < expire_floor) {
+                if (v_exp == kInvalidU16 || dec->var_meta[v].seq < min_seq) {
+                    v_exp = static_cast<uint16_t>(v);
+                    min_seq = dec->var_meta[v].seq;
+                }
+            }
+        }
+        if (v_exp == kInvalidU16) {
+            break;
+        }
+        ++projected;
+        ++dec->stats.projected_vars;
+
+        T32VarMeta& vm = dec->var_meta[v_exp];
+
+        // 1. Existential projection out of GF(2^32) body RREF (preserves exact RREF!).
+        if ((vm.flags & kVarBodySolved) != 0u) {
+            dec_free_pending(dec, vm.body_slot);
+            vm.body_slot = kInvalidU8;
+        } else if (vm.body_piv_row != kInvalidU16) {
+            const uint16_t p_exp = vm.body_piv_row;
+            dec->body_piv[p_exp].valid = 0u;
+            dec->body_piv[p_exp].piv_var = kInvalidU16;
+            std::memset(dec_body_row(dec, p_exp), 0, static_cast<size_t>(V) * sizeof(uint32_t));
+            if (dec->active_body_pivots > 0u) {
+                --dec->active_body_pivots;
+            }
+        } else {
+            // v_exp is Free in body_mat: pick oldest containing body pivot row p_sel,
+            // eliminate v_exp from all other body rows using p_sel, then drop p_sel!
+            uint16_t p_sel = kInvalidU16;
+            uint64_t best_p_seq = 0u;
+            for (uint32_t r = 0u; r < U; ++r) {
+                if (dec->body_piv[r].valid != 0u && dec_body_row(dec, r)[v_exp] != 0u) {
+                    const uint16_t pv = dec->body_piv[r].piv_var;
+                    if (p_sel == kInvalidU16 || dec->var_meta[pv].seq < best_p_seq) {
+                        p_sel = static_cast<uint16_t>(r);
+                        best_p_seq = dec->var_meta[pv].seq;
+                    }
+                }
+            }
+            if (p_sel != kInvalidU16) {
+                uint32_t* sel_row = dec_body_row(dec, p_sel);
+                const uint16_t v_psel = dec->body_piv[p_sel].piv_var;
+                const uint32_t inv_c = serval::gf32_inv(sel_row[v_exp]);
+                for (uint32_t col = 0u; col < V; ++col) {
+                    if (sel_row[col] != 0u) {
+                        sel_row[col] = (col == v_exp)
+                                           ? 1u
+                                           : serval::gf32_mul_log(sel_row[col], inv_c);
+                    }
+                }
+                packet_scale_gf32(*dec->kt, dec_body_rhs(dec, p_sel), dec_body_rhs(dec, p_sel),
+                                  inv_c, kT32BodyBytes);
+
+                for (uint32_t q = 0u; q < U; ++q) {
+                    if (q == p_sel || dec->body_piv[q].valid == 0u) {
+                        continue;
+                    }
+                    uint32_t* qrow = dec_body_row(dec, q);
+                    const uint32_t fac = qrow[v_exp];
+                    if (fac == 0u) {
+                        continue;
+                    }
+                    qrow[v_exp] = 0u;
+                    for (uint32_t col = 0u; col < V; ++col) {
+                        if (col != v_exp && sel_row[col] != 0u) {
+                            qrow[col] ^= serval::gf32_mul_log(fac, sel_row[col]);
+                        }
+                    }
+                    packet_mul_add_gf32(*dec->kt, dec_body_rhs(dec, q), dec_body_rhs(dec, p_sel),
+                                        fac, kT32BodyBytes);
+                }
+
+                // Drop p_sel; v_psel transitions back to Free in body_mat!
+                dec->var_meta[v_psel].body_piv_row = kInvalidU16;
+                dec->body_piv[p_sel].valid = 0u;
+                dec->body_piv[p_sel].piv_var = kInvalidU16;
+                std::memset(sel_row, 0, static_cast<size_t>(V) * sizeof(uint32_t));
+                if (dec->active_body_pivots > 0u) {
+                    --dec->active_body_pivots;
+                }
+            }
+        }
+
+        // 2. Existential projection out of GF(2) flag RREF (preserves exact RREF!).
+        if ((vm.flags & kVarFlagSolved) == 0u) {
+            if (bit128_test(dec->flag_active, v_exp)) {
+                bit128_clear(dec->flag_active, v_exp);
+                bit128_clear(dec->flag_rhs, v_exp);
+                store_flag_row(dec->flag_mat, dec->flag_row_words, v_exp, Bit128{});
+            } else {
+                uint16_t u_sel = kInvalidU16;
+                uint64_t best_u_seq = 0u;
+                for (uint32_t u = 0u; u < V; ++u) {
+                    if (!bit128_test(dec->flag_active, u)) {
+                        continue;
+                    }
+                    const Bit128 urow = load_flag_row(dec->flag_mat, dec->flag_row_words, u);
+                    if (bit128_test(urow, v_exp)) {
+                        if (u_sel == kInvalidU16 || dec->var_meta[u].seq < best_u_seq) {
+                            u_sel = static_cast<uint16_t>(u);
+                            best_u_seq = dec->var_meta[u].seq;
+                        }
+                    }
+                }
+                if (u_sel != kInvalidU16) {
+                    const Bit128 sel_mask = load_flag_row(dec->flag_mat, dec->flag_row_words, u_sel);
+                    const uint8_t sel_rhs = bit128_test(dec->flag_rhs, u_sel) ? 1u : 0u;
+                    for (uint32_t u = 0u; u < V; ++u) {
+                        if (u == u_sel || !bit128_test(dec->flag_active, u)) {
+                            continue;
+                        }
+                        Bit128 urow = load_flag_row(dec->flag_mat, dec->flag_row_words, u);
+                        if (bit128_test(urow, v_exp)) {
+                            bit128_xor_eq(urow, sel_mask);
+                            store_flag_row(dec->flag_mat, dec->flag_row_words, u, urow);
+                            const uint8_t cur_rhs = bit128_test(dec->flag_rhs, u) ? 1u : 0u;
+                            bit128_set_val(dec->flag_rhs, u, static_cast<uint8_t>(cur_rhs ^ sel_rhs));
+                        }
+                    }
+                    bit128_clear(dec->flag_active, u_sel);
+                    bit128_clear(dec->flag_rhs, u_sel);
+                    store_flag_row(dec->flag_mat, dec->flag_row_words, u_sel, Bit128{});
+                }
+            }
+            dec->active_flag_pivots = count_active_bits(dec->flag_active, V);
+        }
+
+        // 3. Retire v_exp completely, GC any newly unconstrained variables, and harvest!
+        vm.seq = 0u;
+        vm.body_piv_row = kInvalidU16;
+        vm.flags = 0u;
+        vm.body_slot = kInvalidU8;
+        if (dec->active_vars > 0u) {
+            --dec->active_vars;
+        }
+        // GC any remaining unexpired active variable with zero occurrences in BOTH body_mat and
+        // flag_mat (and neither body-solved nor flag-solved) so orphaned unconstrained vars don't
+        // leak V slots, while preserving unexpired kVarFlagSolved constraints and letting expired
+        // orphans be retired & accounted in projected_vars by the outer loop!
+        for (uint32_t w_i = 0u; w_i < V; ++w_i) {
+            T32VarMeta& wm = dec->var_meta[w_i];
+            if ((wm.flags & kVarActive) == 0u ||
+                (wm.flags & kVarBodySolved) != 0u ||
+                (wm.flags & kVarFlagSolved) != 0u ||
+                wm.seq < expire_floor ||
+                wm.body_piv_row != kInvalidU16 ||
+                bit128_test(dec->flag_active, w_i)) {
+                continue;
+            }
+            bool referenced = false;
+            for (uint32_t r = 0u; r < U; ++r) {
+                if (dec->body_piv[r].valid != 0u && dec_body_row(dec, r)[w_i] != 0u) {
+                    referenced = true;
+                    break;
+                }
+            }
+            if (!referenced) {
+                for (uint32_t u = 0u; u < V; ++u) {
+                    if (bit128_test(dec->flag_active, u) &&
+                        bit128_test(load_flag_row(dec->flag_mat, dec->flag_row_words, u), w_i)) {
+                        referenced = true;
+                        break;
+                    }
+                }
+            }
+            if (!referenced) {
+                wm.seq = 0u;
+                wm.body_piv_row = kInvalidU16;
+                wm.flags = 0u;
+                wm.body_slot = kInvalidU8;
+                if (dec->active_vars > 0u) {
+                    --dec->active_vars;
+                }
+            }
+        }
+        harvest_and_publish_joint(dec, true);
+    }
+
+    return projected;
+}
+
+}  // namespace
+
+uint32_t t32_decoder_project_expired(T32Decoder* dec) noexcept {
+    if (dec == nullptr || dec->magic != kT32DecMagicTag || !dec->has_any_event) {
+        return 0u;
+    }
+    const uint64_t floor_span = static_cast<uint64_t>(dec->ring_cap);
+    if (dec->high_end <= floor_span) {
+        return 0u;
+    }
+    return project_t32_before(dec, dec->high_end - floor_span);
+}
+
+}  // namespace serval::v2::stream

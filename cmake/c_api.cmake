@@ -95,9 +95,12 @@ function(_serval_c_toml_escape value out_var)
 endfunction()
 
 # ============================================================================
-# Exact v1 Exported C ABI Symbol Manifest (200 symbols: 168 immutable baseline + 32 Wave-D additive)
+# Exact v1 (200) + v2 (19) = 219 Exported C ABI Symbol Manifest
+#   - _serval_c_v1_exported_symbols: 168 immutable baseline + 32 Wave-D additive = 200 frozen v1
+#   - _serval_c_v2_exported_symbols: 19 additive Serval v2 entry points
+#   - _serval_c_exported_symbols   : 219 union exported by serval_c & serval_shared
 # ============================================================================
-set(_serval_c_exported_symbols
+set(_serval_c_v1_exported_symbols
     serval_abi_version
     serval_version_string
     serval_status_string
@@ -267,13 +270,13 @@ set(_serval_c_exported_symbols
     serval_stream_decoder_stats
     serval_stream_decoder_num_threads
 )
-list(LENGTH _serval_c_exported_symbols _serval_c_baseline_cnt)
+list(LENGTH _serval_c_v1_exported_symbols _serval_c_baseline_cnt)
 if(NOT _serval_c_baseline_cnt EQUAL 168)
     message(FATAL_ERROR
         "Immutable v1 baseline C ABI subset must remain exact 168 symbols (found ${_serval_c_baseline_cnt})")
 endif()
 # Wave-D additive v1 exports (32 symbols: 4 F3-Alt + 11 F2-A + 2 7.4a + 15 7.5a).
-list(APPEND _serval_c_exported_symbols
+list(APPEND _serval_c_v1_exported_symbols
     serval_random_repair_index_mode_name
     serval_fountain_encoder_workspace_bytes_ex
     serval_fountain_encoder_create_ex
@@ -306,6 +309,34 @@ list(APPEND _serval_c_exported_symbols
     serval_fountain_decode_plan_dense_block_count
     serval_fountain_decode_plan_sparse_repair_count
     serval_fountain_decode_plan_active_tier
+)
+
+# Serval v2 additive exports (exact 19 symbols).
+set(_serval_c_v2_exported_symbols
+    serval_wire_profile_name
+    serval_stream_v2_config_default
+    serval_stream_v2_encoder_workspace_bytes
+    serval_stream_v2_encoder_create
+    serval_stream_v2_encoder_reset
+    serval_stream_v2_encoder_destroy
+    serval_stream_v2_encoder_add_source
+    serval_stream_v2_encoder_emit_repair
+    serval_stream_v2_decoder_workspace_bytes
+    serval_stream_v2_decoder_create
+    serval_stream_v2_decoder_reset
+    serval_stream_v2_decoder_destroy
+    serval_stream_v2_decoder_add_source
+    serval_stream_v2_decoder_add_repair
+    serval_stream_v2_decoder_pop_recovered
+    serval_fountain_v2_config_default
+    serval_fountain_v2_workspace_bytes
+    serval_fountain_v2_encode_block
+    serval_fountain_v2_decode_block
+)
+
+set(_serval_c_exported_symbols
+    ${_serval_c_v1_exported_symbols}
+    ${_serval_c_v2_exported_symbols}
 )
 
 # Configure-time parity check: strip comments & preprocessor lines, validate EVERY
@@ -351,6 +382,38 @@ if(NOT _serval_c_hdr_api_len EQUAL _serval_c_hdr_call_len)
 endif()
 
 set(_serval_c_frozen_v1_symbol_count 200)
+set(_serval_c_frozen_v2_symbol_count 19)
+set(_serval_c_frozen_union_symbol_count 219)
+
+# 1. Preserve immutable 200-symbol v1 subset uniqueness & exact count check.
+set(_serval_c_v1_sorted ${_serval_c_v1_exported_symbols})
+list(SORT _serval_c_v1_sorted)
+set(_serval_c_v1_unique ${_serval_c_v1_sorted})
+list(REMOVE_DUPLICATES _serval_c_v1_unique)
+if(NOT "${_serval_c_v1_sorted}" STREQUAL "${_serval_c_v1_unique}")
+    message(FATAL_ERROR "Duplicate symbol in _serval_c_v1_exported_symbols manifest")
+endif()
+list(LENGTH _serval_c_v1_unique _serval_c_v1_cnt)
+if(NOT _serval_c_v1_cnt EQUAL ${_serval_c_frozen_v1_symbol_count})
+    message(FATAL_ERROR
+        "Frozen v1 C ABI subset must contain exact ${_serval_c_frozen_v1_symbol_count} symbols (found ${_serval_c_v1_cnt})")
+endif()
+
+# 2. Enforce exact 19-symbol v2 subset uniqueness & count check.
+set(_serval_c_v2_sorted ${_serval_c_v2_exported_symbols})
+list(SORT _serval_c_v2_sorted)
+set(_serval_c_v2_unique ${_serval_c_v2_sorted})
+list(REMOVE_DUPLICATES _serval_c_v2_unique)
+if(NOT "${_serval_c_v2_sorted}" STREQUAL "${_serval_c_v2_unique}")
+    message(FATAL_ERROR "Duplicate symbol in _serval_c_v2_exported_symbols manifest")
+endif()
+list(LENGTH _serval_c_v2_unique _serval_c_v2_cnt)
+if(NOT _serval_c_v2_cnt EQUAL ${_serval_c_frozen_v2_symbol_count})
+    message(FATAL_ERROR
+        "Serval v2 C ABI subset must contain exact ${_serval_c_frozen_v2_symbol_count} symbols (found ${_serval_c_v2_cnt})")
+endif()
+
+# 3. Enforce exact 219-symbol union uniqueness, count & 1:1 serval_c.h match.
 set(_serval_c_header_sorted ${_serval_c_header_symbols})
 set(_serval_c_manifest_sorted ${_serval_c_exported_symbols})
 list(SORT _serval_c_header_sorted)
@@ -358,12 +421,12 @@ list(SORT _serval_c_manifest_sorted)
 set(_serval_c_manifest_unique ${_serval_c_manifest_sorted})
 list(REMOVE_DUPLICATES _serval_c_manifest_unique)
 if(NOT "${_serval_c_manifest_sorted}" STREQUAL "${_serval_c_manifest_unique}")
-    message(FATAL_ERROR "Duplicate symbol in _serval_c_exported_symbols manifest")
+    message(FATAL_ERROR "Duplicate symbol in _serval_c_exported_symbols union manifest")
 endif()
 list(LENGTH _serval_c_manifest_unique _serval_c_man_cnt)
-if(NOT _serval_c_man_cnt EQUAL ${_serval_c_frozen_v1_symbol_count})
+if(NOT _serval_c_man_cnt EQUAL ${_serval_c_frozen_union_symbol_count})
     message(FATAL_ERROR
-        "Frozen v1 C ABI manifest must contain exact ${_serval_c_frozen_v1_symbol_count} symbols (found ${_serval_c_man_cnt})")
+        "Combined v1+v2 C ABI manifest must contain exact ${_serval_c_frozen_union_symbol_count} symbols (found ${_serval_c_man_cnt})")
 endif()
 if(NOT "${_serval_c_header_sorted}" STREQUAL "${_serval_c_manifest_sorted}")
     list(LENGTH _serval_c_header_sorted _hdr_len)
@@ -653,6 +716,7 @@ string(JOIN " " _serval_c_pc_sys_libs_private ${_serval_c_pc_sys_priv_list})
 # ============================================================================
 add_library(serval_c STATIC
     src/serval_c.cpp
+    src/serval_v2_c.cpp
 )
 add_library(serval::serval_c ALIAS serval_c)
 
@@ -674,12 +738,16 @@ target_include_directories(serval_c
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
 )
 target_compile_definitions(serval_c
     PUBLIC
         SERVAL_C_STATIC
     PRIVATE
         ${CHEETAH_RATELESS_ISA_DEFINES}
+        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+        SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
 )
 target_compile_options(serval_c PRIVATE
     ${CHEETAH_RATELESS_COMMON_FLAGS}
@@ -702,6 +770,7 @@ endif()
 # ============================================================================
 add_library(serval_shared SHARED
     src/serval_c.cpp
+    src/serval_v2_c.cpp
 )
 add_library(serval::serval_shared ALIAS serval_shared)
 
@@ -736,11 +805,15 @@ target_include_directories(serval_shared
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
 )
 target_compile_definitions(serval_shared
     PRIVATE
         SERVAL_C_BUILDING_SHARED
         ${CHEETAH_RATELESS_ISA_DEFINES}
+        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+        SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
 )
 target_compile_options(serval_shared PRIVATE
     ${CHEETAH_RATELESS_COMMON_FLAGS}
@@ -2701,6 +2774,71 @@ int main(void) {
         target_link_libraries(test_c_api_c99_short_enums PRIVATE serval_shared)
         add_test(NAME test_c_api_c99_short_enums COMMAND test_c_api_c99_short_enums)
         _serval_c_apply_shared_test_rpath(test_c_api_c99_short_enums)
+    endif()
+
+    # Strict -std=c99 Serval v2 ABI layout, offset, enum & stub/feature-toggle tests
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serval_v2_abi_c99.c")
+        add_executable(test_serval_v2_abi_c99 tests/test_serval_v2_abi_c99.c)
+        set_target_properties(test_serval_v2_abi_c99 PROPERTIES
+            C_STANDARD 99
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS OFF
+            LINKER_LANGUAGE C
+        )
+        target_compile_definitions(test_serval_v2_abi_c99 PRIVATE
+            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+            SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+        )
+        target_compile_options(test_serval_v2_abi_c99 PRIVATE
+            ${_serval_c_warn_flags}
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-pedantic>
+            ${_serval_c_c_baseline_flags}
+        )
+        target_link_libraries(test_serval_v2_abi_c99 PRIVATE serval_c)
+        add_test(NAME test_serval_v2_abi_c99 COMMAND test_serval_v2_abi_c99)
+
+        add_executable(test_serval_v2_abi_c99_shared tests/test_serval_v2_abi_c99.c)
+        set_target_properties(test_serval_v2_abi_c99_shared PROPERTIES
+            C_STANDARD 99
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS OFF
+            LINKER_LANGUAGE C
+        )
+        target_compile_definitions(test_serval_v2_abi_c99_shared PRIVATE
+            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+            SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+        )
+        target_compile_options(test_serval_v2_abi_c99_shared PRIVATE
+            ${_serval_c_warn_flags}
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-pedantic>
+            ${_serval_c_c_baseline_flags}
+        )
+        target_link_libraries(test_serval_v2_abi_c99_shared PRIVATE serval_shared)
+        add_test(NAME test_serval_v2_abi_c99_shared COMMAND test_serval_v2_abi_c99_shared)
+        _serval_c_apply_shared_test_rpath(test_serval_v2_abi_c99_shared)
+
+        if(NOT MSVC)
+            add_executable(test_serval_v2_abi_c99_short_enums tests/test_serval_v2_abi_c99.c)
+            set_target_properties(test_serval_v2_abi_c99_short_enums PROPERTIES
+                C_STANDARD 99
+                C_STANDARD_REQUIRED ON
+                C_EXTENSIONS OFF
+                LINKER_LANGUAGE C
+            )
+            target_compile_definitions(test_serval_v2_abi_c99_short_enums PRIVATE
+                SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+                SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+            )
+            target_compile_options(test_serval_v2_abi_c99_short_enums PRIVATE
+                ${_serval_c_warn_flags}
+                -pedantic
+                -fshort-enums
+                ${_serval_c_c_baseline_flags}
+            )
+            target_link_libraries(test_serval_v2_abi_c99_short_enums PRIVATE serval_shared)
+            add_test(NAME test_serval_v2_abi_c99_short_enums COMMAND test_serval_v2_abi_c99_short_enums)
+            _serval_c_apply_shared_test_rpath(test_serval_v2_abi_c99_short_enums)
+        endif()
     endif()
 
     # Fresh standalone installed pure-C consumer test (`project(... LANGUAGES C)`, NO C++ enabled!)

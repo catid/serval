@@ -826,6 +826,12 @@ if(SERVAL_CHEETAH_INCLUDE_DIR AND EXISTS "${SERVAL_CHEETAH_INCLUDE_DIR}/cheetah.
 endif()
 
 # ----------------------------------------------------------------------------
+# Serval v2 Feature Switches (must precede optional module includes below)
+# ----------------------------------------------------------------------------
+option(SERVAL_ENABLE_V2_FOUNTAIN "Enable Serval v2 Mode-1 Fountain module" ON)
+option(SERVAL_ENABLE_EXPERIMENTAL_V2 "Enable experimental Serval v2 profiles" OFF)
+
+# ----------------------------------------------------------------------------
 # Optional Modular Sub-Components
 # ----------------------------------------------------------------------------
 include(cmake/kernels.cmake OPTIONAL)
@@ -866,6 +872,39 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_api.cpp" AND
     if(TARGET test_adversarial_api AND TARGET serval_c)
         target_link_libraries(test_adversarial_api PRIVATE serval_c)
         target_compile_definitions(test_adversarial_api PRIVATE SERVAL_ADVERSARIAL_HAS_C_ABI=1)
+    endif()
+endif()
+
+if(SERVAL_ENABLE_V2_FOUNTAIN AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serval_v2_fountain.cpp" AND
+   TARGET serval_c)
+    cheetah_rateless_add_test(test_serval_v2_fountain tests/test_serval_v2_fountain.cpp)
+    if(TARGET test_serval_v2_fountain)
+        target_link_libraries(test_serval_v2_fountain PRIVATE serval_c)
+        target_compile_definitions(test_serval_v2_fountain PRIVATE
+            SERVAL_ENABLE_V2_FOUNTAIN=1
+            SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+        )
+    endif()
+    if(CHEETAH_RATELESS_BUILD_TESTS AND TARGET serval_shared)
+        add_executable(test_serval_v2_fountain_shared tests/test_serval_v2_fountain.cpp)
+        target_include_directories(test_serval_v2_fountain_shared PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        )
+        target_compile_definitions(test_serval_v2_fountain_shared PRIVATE
+            SERVAL_ENABLE_V2_FOUNTAIN=1
+            SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+            SERVAL_V2_FOUNTAIN_PUBLIC_API_ONLY=1
+        )
+        target_link_libraries(test_serval_v2_fountain_shared PRIVATE serval_shared)
+        if(COMMAND _serval_c_apply_shared_test_rpath)
+            _serval_c_apply_shared_test_rpath(test_serval_v2_fountain_shared)
+        elseif(UNIX AND NOT APPLE)
+            set_target_properties(test_serval_v2_fountain_shared PROPERTIES
+                BUILD_RPATH "$<TARGET_FILE_DIR:serval_shared>"
+            )
+        endif()
+        add_test(NAME test_serval_v2_fountain_shared COMMAND test_serval_v2_fountain_shared)
     endif()
 endif()
 

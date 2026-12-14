@@ -1,0 +1,412 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// LibFuzzer target for Serval v2 Streaming C99 API (SERVAL_WIRE_V2_STREAM_R4 Mode 2A/2B
+// & SERVAL_WIRE_V2_STREAM_T32 67-byte 1-byte variable-length marker codec).
+
+#include "serval/serval_c.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <vector>
+
+namespace {
+
+struct FuzzReader {
+    const uint8_t* ptr;
+    size_t rem;
+
+    uint8_t u8() noexcept {
+        if (rem == 0u) {
+            return 0u;
+        }
+        const uint8_t v = *ptr++;
+        --rem;
+        return v;
+    }
+
+    uint16_t u16() noexcept {
+        const uint16_t lo = u8();
+        const uint16_t hi = u8();
+        return static_cast<uint16_t>(lo | (hi << 8u));
+    }
+
+    void bytes(uint8_t* out, size_t n) noexcept {
+        const size_t take = (n < rem) ? n : rem;
+        if (take > 0u) {
+            std::memcpy(out, ptr, take);
+            ptr += take;
+            rem -= take;
+        }
+        if (take < n) {
+            std::memset(out + take, 0, n - take);
+        }
+    }
+};
+
+struct AlignedWorkspace {
+    void* ptr = nullptr;
+    size_t cap = 0u;
+
+    bool ensure(size_t n) noexcept {
+        const size_t need = ((n + 63u) / 64u) * 64u;
+        if (need <= cap && ptr != nullptr) {
+            return true;
+        }
+        std::free(ptr);
+        ptr = nullptr;
+        cap = 0u;
+        if (posix_memalign(&ptr, 64u, need == 0u ? 64u : need) != 0) {
+            ptr = nullptr;
+            return false;
+        }
+        cap = need;
+        return true;
+    }
+
+    ~AlignedWorkspace() {
+        std::free(ptr);
+    }
+};
+
+void fuzz_r4(FuzzReader& r) noexcept {
+    serval_v2_options_t opts{};
+    if (serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_R4) != SERVAL_STATUS_OK) {
+        std::abort();
+    }
+
+    const uint8_t cfg_b = r.u8();
+    const uint32_t w_choices[2] = {64u, 128u};
+    opts.w = w_choices[cfg_b & 1u];
+    const uint32_t s_choices[3] = {4u, 16u, 64u};
+    opts.packet_bytes = s_choices[(cfg_b >> 1u) % 3u];
+    opts.u_cap = 16u + ((cfg_b >> 3u) & 15u);
+    opts.v_max = opts.u_cap + 16u;
+    opts.reorder_capacity = 8u;
+    opts.pending_capacity = 8u;
+
+    const uint8_t law_sel = r.u8() % 3u;
+    if (law_sel == 0u) {
+        opts.coding_law = SERVAL_V2_LAW_DEFAULT;
+    } else if (law_sel == 1u) {
+        opts.coding_law = SERVAL_V2_LAW_R4_D5;
+    } else {
+        opts.coding_law = SERVAL_V2_LAW_R6_ORTHO;
+    }
+
+    const uint8_t flg = r.u8();
+    if ((flg & 1u) != 0u) {
+        opts.flags |= SERVAL_V2_FLAG_LAZY_FULL_SCAN;
+    }
+    if ((flg & 2u) != 0u) {
+        opts.flags |= SERVAL_V2_FLAG_REF_SHAKE128;
+    }
+    opts.session_epoch = r.u16();
+    r.bytes(opts.code_seed, 32u);
+    if ((opts.flags & SERVAL_V2_FLAG_REF_SHAKE128) == 0u) {
+        opts.code_seed[0] |= 1u;  // ensure non-zero seed in keyed mode
+    }
+
+    size_t esz = 0u, dsz = 0u;
+    if (serval_stream_v2_encoder_workspace_bytes(&opts, &esz) != SERVAL_STATUS_OK ||
+        serval_stream_v2_decoder_workspace_bytes(&opts, &dsz) != SERVAL_STATUS_OK) {
+        return;
+    }
+    if (esz > 1024u * 1024u || dsz > 1024u * 1024u) {
+        return;
+    }
+
+    static thread_local AlignedWorkspace ews;
+    static thread_local AlignedWorkspace dws;
+    if (!ews.ensure(esz) || !dws.ensure(dsz)) {
+        return;
+    }
+
+    serval_stream_v2_encoder_t* enc = nullptr;
+    serval_stream_v2_decoder_t* dec = nullptr;
+    if (serval_stream_v2_encoder_create(&opts, ews.ptr, esz, &enc) != SERVAL_STATUS_OK ||
+        serval_stream_v2_decoder_create(&opts, dws.ptr, dsz, &dec) != SERVAL_STATUS_OK) {
+        serval_stream_v2_encoder_destroy(enc);
+        serval_stream_v2_decoder_destroy(dec);
+        return;
+    }
+
+    const size_t S = opts.packet_bytes;
+    uint64_t next_src_seq = 0u;
+    uint64_t next_rep_ord = 0u;
+    bool injected_corruption = false;
+    std::map<uint64_t, std::vector<uint8_t>> truth;
+    std::vector<uint8_t> pkt(S);
+    std::vector<uint8_t> wire(S);
+    std::vector<uint8_t> rec(S);
+
+    auto drain_dec = [&]() {
+        for (uint32_t guard = 0u; guard < 128u; ++guard) {
+            uint64_t rseq = 0u;
+            size_t rlen = 0u;
+            const serval_status_t pst =
+                serval_stream_v2_decoder_pop_recovered(dec, &rseq, rec.data(), S, &rlen);
+            if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) {
+                break;
+            }
+            if (pst != SERVAL_STATUS_OK) {
+                std::abort();
+            }
+            if (rlen != S) {
+                std::abort();
+            }
+            if (!injected_corruption) {
+                const auto it = truth.find(rseq);
+                if (it == truth.end() || std::memcmp(it->second.data(), rec.data(), S) != 0) {
+                    std::abort();
+                }
+            }
+        }
+    };
+
+    const uint32_t ops = 1u + (r.u8() % 96u);
+    for (uint32_t op_i = 0u; op_i < ops && r.rem > 0u; ++op_i) {
+        const uint8_t kind = r.u8() % 7u;
+        if (kind <= 2u) {
+            // Add genuine source to encoder (and optionally deliver/drop to decoder).
+            r.bytes(pkt.data(), S);
+            if (serval_stream_v2_encoder_add_source(enc, next_src_seq, pkt.data(), S) != SERVAL_STATUS_OK) {
+                std::abort();
+            }
+            truth[next_src_seq] = pkt;
+            if ((r.u8() & 3u) != 0u) {
+                drain_dec();
+                const serval_status_t st =
+                    serval_stream_v2_decoder_add_source(dec, next_src_seq, pkt.data(), S);
+                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                    drain_dec();
+                    (void)serval_stream_v2_decoder_add_source(dec, next_src_seq, pkt.data(), S);
+                }
+            }
+            ++next_src_seq;
+        } else if (kind == 3u) {
+            // Emit genuine repair and deliver (possibly mutated!).
+            size_t wr = 0u;
+            if (serval_stream_v2_encoder_emit_repair(enc, next_rep_ord, wire.data(), S, &wr) ==
+                SERVAL_STATUS_OK) {
+                if (next_src_seq > 0u) {
+                    uint64_t newest = next_src_seq - 1u;
+                    const uint8_t mut = r.u8();
+                    if ((mut & 15u) == 0u) {
+                        wire[mut % S] ^= 0x5Au;
+                        injected_corruption = true;
+                    }
+                    drain_dec();
+                    const serval_status_t st =
+                        serval_stream_v2_decoder_add_repair(dec, next_rep_ord, newest, wire.data(), S);
+                    if (st == SERVAL_STATUS_NEED_DRAIN) {
+                        drain_dec();
+                        (void)serval_stream_v2_decoder_add_repair(dec, next_rep_ord, newest, wire.data(), S);
+                    }
+                    drain_dec();
+                }
+                ++next_rep_ord;
+            }
+        } else if (kind == 4u) {
+            // Arbitrary out-of-order/duplicate/corrupted repair probe.
+            const uint64_t ro = r.u16();
+            const uint64_t ns = (next_src_seq > 0u) ? (r.u16() % (next_src_seq + 8u)) : r.u8();
+            r.bytes(wire.data(), S);
+            injected_corruption = true;
+            drain_dec();
+            (void)serval_stream_v2_decoder_add_repair(dec, ro, ns, wire.data(), S);
+            drain_dec();
+        } else if (kind == 5u) {
+            // Late / duplicate source delivery.
+            if (!truth.empty()) {
+                const uint64_t pick = r.u16() % next_src_seq;
+                const auto it = truth.find(pick);
+                if (it != truth.end()) {
+                    drain_dec();
+                    (void)serval_stream_v2_decoder_add_source(dec, pick, it->second.data(), S);
+                    drain_dec();
+                }
+            }
+        } else {
+            // Transactional reset!
+            const uint64_t ep = r.u16();
+            if (serval_stream_v2_encoder_reset(enc, ep) != SERVAL_STATUS_OK ||
+                serval_stream_v2_decoder_reset(dec, ep) != SERVAL_STATUS_OK) {
+                std::abort();
+            }
+            next_src_seq = 0u;
+            next_rep_ord = 0u;
+            injected_corruption = false;
+            truth.clear();
+        }
+    }
+
+    drain_dec();
+    serval_stream_v2_encoder_destroy(enc);
+    serval_stream_v2_decoder_destroy(dec);
+}
+
+void fuzz_t32(FuzzReader& r) noexcept {
+    serval_v2_options_t opts{};
+    if (serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T32) != SERVAL_STATUS_OK) {
+        std::abort();
+    }
+    const uint8_t cfg_b = r.u8();
+    opts.w = ((cfg_b & 1u) != 0u) ? 128u : 64u;
+    opts.u_cap = (opts.w == 128u && (cfg_b & 2u) != 0u) ? 64u : 32u;
+    opts.v_max = opts.w;
+    opts.session_epoch = r.u16();
+
+    size_t esz = 0u, dsz = 0u;
+    if (serval_stream_v2_encoder_workspace_bytes(&opts, &esz) != SERVAL_STATUS_OK ||
+        serval_stream_v2_decoder_workspace_bytes(&opts, &dsz) != SERVAL_STATUS_OK) {
+        std::abort();
+    }
+
+    static thread_local AlignedWorkspace ews;
+    static thread_local AlignedWorkspace dws;
+    if (!ews.ensure(esz) || !dws.ensure(dsz)) {
+        return;
+    }
+
+    serval_stream_v2_encoder_t* enc = nullptr;
+    serval_stream_v2_decoder_t* dec = nullptr;
+    if (serval_stream_v2_encoder_create(&opts, ews.ptr, esz, &enc) != SERVAL_STATUS_OK ||
+        serval_stream_v2_decoder_create(&opts, dws.ptr, dsz, &dec) != SERVAL_STATUS_OK) {
+        std::abort();
+    }
+
+    uint64_t next_src_seq = 0u;
+    uint64_t next_rep_ord = r.u8() & 63u;
+    bool injected_corruption = false;
+    std::map<uint64_t, std::vector<uint8_t>> truth;
+
+    auto drain_dec = [&]() {
+        uint8_t rec[64]{};
+        for (uint32_t guard = 0u; guard < 128u; ++guard) {
+            uint64_t rseq = 0u;
+            size_t rlen = 0u;
+            const serval_status_t pst =
+                serval_stream_v2_decoder_pop_recovered(dec, &rseq, rec, 64u, &rlen);
+            if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) {
+                break;
+            }
+            if (pst != SERVAL_STATUS_OK || rlen > 64u) {
+                std::abort();
+            }
+            if (!injected_corruption) {
+                const auto it = truth.find(rseq);
+                if (it == truth.end() || it->second.size() != rlen) {
+                    std::abort();
+                }
+                if (rlen > 0u && std::memcmp(it->second.data(), rec, rlen) != 0) {
+                    std::abort();
+                }
+            }
+        }
+    };
+
+    const uint32_t ops = 1u + (r.u8() % 140u);
+    for (uint32_t op_i = 0u; op_i < ops && r.rem > 0u; ++op_i) {
+        const uint8_t kind = r.u8() % 7u;
+        if (kind <= 2u) {
+            const size_t len = r.u8() % 65u;
+            std::vector<uint8_t> pkt(len);
+            if (len > 0u) {
+                r.bytes(pkt.data(), len);
+            }
+            if (serval_stream_v2_encoder_add_source(
+                    enc, next_src_seq, len ? pkt.data() : nullptr, len) != SERVAL_STATUS_OK) {
+                std::abort();
+            }
+            truth[next_src_seq] = pkt;
+            if ((r.u8() & 3u) != 0u) {
+                (void)serval_stream_v2_decoder_add_source(
+                    dec, next_src_seq, len ? pkt.data() : nullptr, len);
+                drain_dec();
+            }
+            ++next_src_seq;
+        } else if (kind == 3u) {
+            uint8_t wire[67]{};
+            size_t wr = 0u;
+            const serval_status_t est =
+                serval_stream_v2_encoder_emit_repair(enc, next_rep_ord, wire, 67u, &wr);
+            if (est == SERVAL_STATUS_OK && next_src_seq > 0u) {
+                const uint64_t newest = next_src_seq - 1u;
+                const uint8_t mut = r.u8();
+                if ((mut & 15u) == 0u) {
+                    wire[mut % 67u] ^= 0x3Cu;
+                    injected_corruption = true;
+                }
+                (void)serval_stream_v2_decoder_add_repair(dec, next_rep_ord, newest, wire, 67u);
+                drain_dec();
+            }
+            ++next_rep_ord;
+        } else if (kind == 4u) {
+            // Raw fuzzed 67B repair packet (including valid/invalid headers & marker bytes!).
+            uint8_t wire[72]{};
+            const size_t wlen = (r.u8() & 7u) == 0u ? (r.u8() % 72u) : 67u;
+            r.bytes(wire, wlen);
+            const uint64_t ro = r.u16();
+            const uint64_t ns = (next_src_seq > 0u) ? (r.u16() % (next_src_seq + 4u)) : r.u8();
+            if ((r.u8() & 1u) != 0u && wlen == 67u) {
+                wire[0] = static_cast<uint8_t>(0x80u | (ro & 0x7Fu));
+                wire[1] = static_cast<uint8_t>((ns + 1u) & 0xFFu);
+            }
+            injected_corruption = true;
+            (void)serval_stream_v2_decoder_add_repair(dec, ro, ns, wire, wlen);
+            drain_dec();
+        } else if (kind == 5u) {
+            // Out-of-order late source arrival + retryable small-cap pop probe.
+            if (next_src_seq > 0u) {
+                const uint64_t pick = r.u16() % next_src_seq;
+                const auto it = truth.find(pick);
+                if (it != truth.end()) {
+                    (void)serval_stream_v2_decoder_add_source(
+                        dec, pick, it->second.empty() ? nullptr : it->second.data(), it->second.size());
+                    uint64_t rseq = 0u;
+                    uint8_t tiny[4]{};
+                    size_t rlen = 0u;
+                    (void)serval_stream_v2_decoder_pop_recovered(dec, &rseq, tiny, 2u, &rlen);
+                    drain_dec();
+                }
+            }
+        } else {
+            const uint64_t ep = r.u16();
+            if (serval_stream_v2_encoder_reset(enc, ep) != SERVAL_STATUS_OK ||
+                serval_stream_v2_decoder_reset(dec, ep) != SERVAL_STATUS_OK) {
+                std::abort();
+            }
+            next_src_seq = 0u;
+            next_rep_ord = 0u;
+            injected_corruption = false;
+            truth.clear();
+        }
+    }
+
+    drain_dec();
+    serval_stream_v2_encoder_destroy(enc);
+    serval_stream_v2_decoder_destroy(dec);
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    if (size < 4u) {
+        return 0;
+    }
+    FuzzReader r{data, size};
+    const uint8_t mode = r.u8();
+    (void)serval_wire_profile_name(static_cast<serval_wire_profile_t>(mode));
+    (void)serval_status_string(static_cast<serval_status_t>(static_cast<int8_t>(r.u8())));
+    if ((mode & 1u) == 0u) {
+        fuzz_r4(r);
+    } else {
+        fuzz_t32(r);
+    }
+    return 0;
+}

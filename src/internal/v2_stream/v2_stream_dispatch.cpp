@@ -1,0 +1,332 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// Dispatch layer routing Serval v2 streaming handles to M2-DEC (S-1),
+// Delayed-Pair R4/Mode-2B (S-2), and T32 67B 1-byte marker (S-3).
+
+#include "internal/v2_stream/v2_stream_api.hpp"
+
+#include <cstring>
+
+#include "internal/v2_common/v2_primitives.hpp"
+#include "internal/v2_stream/m2_dec.hpp"
+#include "internal/v2_stream/r4_stream.hpp"
+#include "internal/v2_stream/t32_stream.hpp"
+
+namespace {
+
+[[nodiscard]] inline uint64_t read_handle_magic(const void* ptr) noexcept {
+    uint64_t magic = 0u;
+    std::memcpy(&magic, ptr, sizeof(magic));
+    return magic;
+}
+
+}  // namespace
+
+namespace serval::v2::stream {
+
+serval_status_t encoder_workspace_bytes(const serval_v2_options_t* opts,
+                                        size_t* out_bytes,
+                                        bool experimental_enabled) noexcept {
+    if (opts == nullptr || out_bytes == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_opts{}, sp_out{};
+    if (!make_span(opts, sizeof(*opts), sp_opts) ||
+        !make_span(out_bytes, sizeof(*out_bytes), sp_out) ||
+        spans_overlap(sp_opts, sp_out)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const serval_status_t st = validate_stream_options(opts, SERVAL_V2_ROLE_ENCODER, experimental_enabled);
+    if (st != SERVAL_STATUS_OK) {
+        return st;
+    }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_R4) {
+        return r4_encoder_workspace_bytes(opts, out_bytes);
+    }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
+        return t32_encoder_workspace_bytes(opts, out_bytes);
+    }
+    *out_bytes = 0u;
+    return SERVAL_STATUS_UNSUPPORTED;
+}
+
+serval_status_t encoder_create(const serval_v2_options_t* opts,
+                               void* workspace,
+                               size_t workspace_bytes,
+                               serval_stream_v2_encoder_t** out_enc,
+                               bool experimental_enabled) noexcept {
+    if (opts == nullptr || out_enc == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_opts{}, sp_out{}, sp_ws{};
+    if (!make_span(opts, sizeof(*opts), sp_opts) ||
+        !make_span(out_enc, sizeof(*out_enc), sp_out) ||
+        spans_overlap(sp_opts, sp_out)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (workspace != nullptr) {
+        if (!make_span(workspace, workspace_bytes, sp_ws) ||
+            spans_overlap(sp_ws, sp_opts) ||
+            spans_overlap(sp_ws, sp_out)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    *out_enc = nullptr;
+    const serval_status_t st = validate_stream_options(opts, SERVAL_V2_ROLE_ENCODER, experimental_enabled);
+    if (st != SERVAL_STATUS_OK) {
+        return st;
+    }
+    if (workspace == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (!is_aligned_64(workspace)) {
+        return SERVAL_STATUS_BAD_ALIGNMENT;
+    }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_R4) {
+        R4Encoder* r4 = nullptr;
+        const serval_status_t cst = r4_encoder_create(opts, workspace, workspace_bytes, &r4);
+        if (cst != SERVAL_STATUS_OK) {
+            return cst;
+        }
+        *out_enc = reinterpret_cast<serval_stream_v2_encoder_t*>(r4);
+        return SERVAL_STATUS_OK;
+    }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
+        T32Encoder* t32 = nullptr;
+        const serval_status_t cst = t32_encoder_create(opts, workspace, workspace_bytes, &t32);
+        if (cst != SERVAL_STATUS_OK) {
+            return cst;
+        }
+        *out_enc = reinterpret_cast<serval_stream_v2_encoder_t*>(t32);
+        return SERVAL_STATUS_OK;
+    }
+    return SERVAL_STATUS_UNSUPPORTED;
+}
+
+serval_status_t encoder_reset(serval_stream_v2_encoder_t* enc, uint64_t session_epoch) noexcept {
+    if (enc == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const uint64_t magic = read_handle_magic(enc);
+    if (magic == kR4EncMagicTag) {
+        return r4_encoder_reset(reinterpret_cast<R4Encoder*>(enc), session_epoch);
+    }
+    if (magic == kT32EncMagicTag) {
+        return t32_encoder_reset(reinterpret_cast<T32Encoder*>(enc), session_epoch);
+    }
+    return SERVAL_STATUS_INVALID_ARGUMENT;
+}
+
+void encoder_destroy(serval_stream_v2_encoder_t* enc) noexcept {
+    if (enc == nullptr) {
+        return;
+    }
+    const uint64_t magic = read_handle_magic(enc);
+    if (magic == kR4EncMagicTag) {
+        r4_encoder_destroy(reinterpret_cast<R4Encoder*>(enc));
+    } else if (magic == kT32EncMagicTag) {
+        t32_encoder_destroy(reinterpret_cast<T32Encoder*>(enc));
+    }
+}
+
+serval_status_t encoder_add_source(serval_stream_v2_encoder_t* enc,
+                                   uint64_t seq,
+                                   const uint8_t* data,
+                                   size_t data_bytes) noexcept {
+    if (enc == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const uint64_t magic = read_handle_magic(enc);
+    if (magic == kR4EncMagicTag) {
+        return r4_encoder_add_source(reinterpret_cast<R4Encoder*>(enc), seq, data, data_bytes);
+    }
+    if (magic == kT32EncMagicTag) {
+        return t32_encoder_add_source(reinterpret_cast<T32Encoder*>(enc), seq, data, data_bytes);
+    }
+    return SERVAL_STATUS_INVALID_ARGUMENT;
+}
+
+serval_status_t encoder_emit_repair(serval_stream_v2_encoder_t* enc,
+                                    uint64_t repair_ord,
+                                    uint8_t* out_wire,
+                                    size_t out_cap,
+                                    size_t* out_written) noexcept {
+    if (enc == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const uint64_t magic = read_handle_magic(enc);
+    if (magic == kR4EncMagicTag) {
+        return r4_encoder_emit_repair(
+            reinterpret_cast<R4Encoder*>(enc), repair_ord, out_wire, out_cap, out_written);
+    }
+    if (magic == kT32EncMagicTag) {
+        return t32_encoder_emit_repair(
+            reinterpret_cast<T32Encoder*>(enc), repair_ord, out_wire, out_cap, out_written);
+    }
+    return SERVAL_STATUS_INVALID_ARGUMENT;
+}
+
+serval_status_t decoder_workspace_bytes(const serval_v2_options_t* opts,
+                                        size_t* out_bytes,
+                                        bool experimental_enabled) noexcept {
+    if (opts == nullptr || out_bytes == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_opts{}, sp_out{};
+    if (!make_span(opts, sizeof(*opts), sp_opts) ||
+        !make_span(out_bytes, sizeof(*out_bytes), sp_out) ||
+        spans_overlap(sp_opts, sp_out)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const serval_status_t st = validate_stream_options(opts, SERVAL_V2_ROLE_DECODER, experimental_enabled);
+    if (st != SERVAL_STATUS_OK) {
+        return st;
+    }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_R4) {
+        return m2_decoder_workspace_bytes(opts, out_bytes);
+    }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
+        return t32_decoder_workspace_bytes(opts, out_bytes);
+    }
+    *out_bytes = 0u;
+    return SERVAL_STATUS_UNSUPPORTED;
+}
+
+serval_status_t decoder_create(const serval_v2_options_t* opts,
+                               void* workspace,
+                               size_t workspace_bytes,
+                               serval_stream_v2_decoder_t** out_dec,
+                               bool experimental_enabled) noexcept {
+    if (opts == nullptr || out_dec == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_opts{}, sp_out{}, sp_ws{};
+    if (!make_span(opts, sizeof(*opts), sp_opts) ||
+        !make_span(out_dec, sizeof(*out_dec), sp_out) ||
+        spans_overlap(sp_opts, sp_out)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (workspace != nullptr) {
+        if (!make_span(workspace, workspace_bytes, sp_ws) ||
+            spans_overlap(sp_ws, sp_opts) ||
+            spans_overlap(sp_ws, sp_out)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    *out_dec = nullptr;
+    const serval_status_t st = validate_stream_options(opts, SERVAL_V2_ROLE_DECODER, experimental_enabled);
+    if (st != SERVAL_STATUS_OK) {
+        return st;
+    }
+    if (workspace == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (!is_aligned_64(workspace)) {
+        return SERVAL_STATUS_BAD_ALIGNMENT;
+    }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_R4) {
+        M2Decoder* m2 = nullptr;
+        const serval_status_t cst = m2_decoder_create(opts, workspace, workspace_bytes, &m2);
+        if (cst != SERVAL_STATUS_OK) {
+            return cst;
+        }
+        *out_dec = reinterpret_cast<serval_stream_v2_decoder_t*>(m2);
+        return SERVAL_STATUS_OK;
+    }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
+        T32Decoder* t32 = nullptr;
+        const serval_status_t cst = t32_decoder_create(opts, workspace, workspace_bytes, &t32);
+        if (cst != SERVAL_STATUS_OK) {
+            return cst;
+        }
+        *out_dec = reinterpret_cast<serval_stream_v2_decoder_t*>(t32);
+        return SERVAL_STATUS_OK;
+    }
+    return SERVAL_STATUS_UNSUPPORTED;
+}
+
+serval_status_t decoder_reset(serval_stream_v2_decoder_t* dec, uint64_t session_epoch) noexcept {
+    if (dec == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const uint64_t magic = read_handle_magic(dec);
+    if (magic == kM2DecMagicTag) {
+        return m2_decoder_reset(reinterpret_cast<M2Decoder*>(dec), session_epoch);
+    }
+    if (magic == kT32DecMagicTag) {
+        return t32_decoder_reset(reinterpret_cast<T32Decoder*>(dec), session_epoch);
+    }
+    return SERVAL_STATUS_INVALID_ARGUMENT;
+}
+
+void decoder_destroy(serval_stream_v2_decoder_t* dec) noexcept {
+    if (dec == nullptr) {
+        return;
+    }
+    const uint64_t magic = read_handle_magic(dec);
+    if (magic == kM2DecMagicTag) {
+        m2_decoder_destroy(reinterpret_cast<M2Decoder*>(dec));
+    } else if (magic == kT32DecMagicTag) {
+        t32_decoder_destroy(reinterpret_cast<T32Decoder*>(dec));
+    }
+}
+
+serval_status_t decoder_add_source(serval_stream_v2_decoder_t* dec,
+                                   uint64_t seq,
+                                   const uint8_t* data,
+                                   size_t data_bytes) noexcept {
+    if (dec == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const uint64_t magic = read_handle_magic(dec);
+    if (magic == kM2DecMagicTag) {
+        return m2_decoder_add_source(reinterpret_cast<M2Decoder*>(dec), seq, data, data_bytes);
+    }
+    if (magic == kT32DecMagicTag) {
+        return t32_decoder_add_source(reinterpret_cast<T32Decoder*>(dec), seq, data, data_bytes);
+    }
+    return SERVAL_STATUS_INVALID_ARGUMENT;
+}
+
+serval_status_t decoder_add_repair(serval_stream_v2_decoder_t* dec,
+                                   uint64_t repair_ord,
+                                   uint64_t newest_seq,
+                                   const uint8_t* wire_data,
+                                   size_t wire_bytes) noexcept {
+    if (dec == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const uint64_t magic = read_handle_magic(dec);
+    if (magic == kM2DecMagicTag) {
+        return m2_decoder_add_repair(
+            reinterpret_cast<M2Decoder*>(dec), repair_ord, newest_seq, wire_data, wire_bytes);
+    }
+    if (magic == kT32DecMagicTag) {
+        return t32_decoder_add_repair(
+            reinterpret_cast<T32Decoder*>(dec), repair_ord, newest_seq, wire_data, wire_bytes);
+    }
+    return SERVAL_STATUS_INVALID_ARGUMENT;
+}
+
+serval_status_t decoder_pop_recovered(serval_stream_v2_decoder_t* dec,
+                                      uint64_t* out_seq,
+                                      uint8_t* out_data,
+                                      size_t out_cap,
+                                      size_t* out_bytes) noexcept {
+    if (dec == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const uint64_t magic = read_handle_magic(dec);
+    if (magic == kM2DecMagicTag) {
+        return m2_decoder_pop_recovered(
+            reinterpret_cast<M2Decoder*>(dec), out_seq, out_data, out_cap, out_bytes);
+    }
+    if (magic == kT32DecMagicTag) {
+        return t32_decoder_pop_recovered(
+            reinterpret_cast<T32Decoder*>(dec), out_seq, out_data, out_cap, out_bytes);
+    }
+    return SERVAL_STATUS_INVALID_ARGUMENT;
+}
+
+}  // namespace serval::v2::stream
