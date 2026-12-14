@@ -34,6 +34,8 @@ if(SERVAL_ENABLE_V2_FOUNTAIN)
         src/internal/v2_fountain/v2_fountain_prf.cpp
         src/internal/v2_fountain/v2_fountain_kernels_scalar.cpp
         src/internal/v2_fountain/v2_fountain_solver.cpp
+        src/internal/v2_fountain/v2_fountain_p32.cpp
+        src/internal/v2_fountain/v2_fountain_s5.cpp
     )
         if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v2f_src}")
             message(FATAL_ERROR "SERVAL_ENABLE_V2_FOUNTAIN=ON requires missing baseline TU: ${_v2f_src}")
@@ -43,6 +45,8 @@ if(SERVAL_ENABLE_V2_FOUNTAIN)
         src/internal/v2_fountain/v2_fountain_prf.cpp
         src/internal/v2_fountain/v2_fountain_kernels_scalar.cpp
         src/internal/v2_fountain/v2_fountain_solver.cpp
+        src/internal/v2_fountain/v2_fountain_p32.cpp
+        src/internal/v2_fountain/v2_fountain_s5.cpp
     )
 
     if(CHEETAH_RATELESS_ARCH_X86_64)

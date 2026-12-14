@@ -139,6 +139,30 @@ int32_t sample_pc_support(const PcParams& pm,
                           uint8_t* out_deg,
                           uint32_t* out_retry_used = nullptr) noexcept;
 
+// Batched production support sampler using kt->siphash24_batch (8-way AVX-512 / 4-way AVX2).
+// If pkt_ids == nullptr, samples sequential IDs [id_base .. id_base + count - 1].
+// Writes stride = pm.max_supp_deg uint16_t entries per packet (sentinel 0xFFFFu in slot 5 when deg == 5 and max == 6).
+int32_t sample_pc_support_batch(const PcParams& pm,
+                                const PcPrfKeys& keys,
+                                const V2FountainKernelTable& kt,
+                                const uint32_t* pkt_ids,
+                                uint32_t id_base,
+                                size_t count,
+                                uint16_t* out_supp) noexcept;
+
+// Fast precode + tag builder using kt->siphash24_batch (bit-identical to build_pc_precode_and_tags).
+int32_t build_pc_precode_and_tags_kt(const PcParams& pm,
+                                     const PcPrfKeys& keys,
+                                     const V2FountainKernelTable& kt,
+                                     uint32_t* precode_offsets,
+                                     uint16_t* precode_cols,
+                                     uint32_t* out_nnz,
+                                     uint16_t* tag_coords_latin,
+                                     uint8_t* tag_coords_triple,
+                                     Tag96* tag_R,
+                                     void* scratch,
+                                     size_t scratch_bytes) noexcept;
+
 // Deterministic sparse precode CSR + compact Latin/Triple tag table generation.
 // Caller supplies pre-allocated buffers inside workspace:
 //   - precode_offsets[s + 1]
@@ -175,48 +199,6 @@ inline constexpr uint64_t kGf64Poly = 0x1Bu;
 
 uint64_t gf64_mul_scalar(uint64_t a, uint64_t b) noexcept;
 uint64_t gf64_inv_scalar(uint64_t a) noexcept;
-
-struct KrylovChain {
-    // Packed: bits [0..47] = dep_mask, bits [48..53] = start, bits [54..59] = length
-    uint64_t desc;
-    uint64_t p_theta_inv;  // inverse of monic characteristic poly p(theta) in GF(2^64)
-};
-static_assert(sizeof(KrylovChain) == 16u, "KrylovChain must be 16 bytes");
-
-// Exact 2,432-byte bounded compiled schedule for h <= 48 matrix pencil (A' + theta B') x = r
-// (128 B header + 2*48*8 maps + 2*48*8 upper masks + 48*16 chains).
-// Supports arbitrary f in [0, h], singular B' recursive pivots, and Krylov core.
-struct alignas(64) PencilSchedule {
-    static constexpr uint32_t kMaxH = 48u;
-
-    // 128-byte header & byte permutation maps
-    uint8_t  h_rows;       // original rows (48 for BLOCK_PC)
-    uint8_t  f_cols;       // original unknown cols (0 <= f <= h)
-    uint8_t  num_rec;      // recursive singular-B' pivot eliminations (0..f)
-    uint8_t  core_dim;     // Krylov core dimension m = f - num_rec
-    uint8_t  num_chains;   // cyclic Krylov blocks in core (0..core_dim)
-    uint8_t  valid;
-    uint16_t total_shifts; // diagnostic shift count (<= 94 for h=48 with pulled-out theta)
-    uint8_t  rec_piv_row[kMaxH];   // 48 B: original row index for recursive step k in [0, num_rec)
-    uint8_t  core_col_map[kMaxH];  // 48 B: original col index for core unknown j in [0, core_dim)
-    uint8_t  header_pad[24];       // 8 + 48 + 48 + 24 = 128 B exact
-
-    // 2 * 48 * 8 = 768 B: unified row & col transformation masks
-    //   [0 .. num_rec - 1]: recursive step k -> row_map[k] = elim_rows_mask, col_map[k] = vm
-    //   [num_rec .. f - 1]: core unknown j   -> row_map[num_rec + j] = core_L_rows[j],
-    //                                           col_map[num_rec + j] = core_W_rows[j]
-    uint64_t row_map[kMaxH];
-    uint64_t col_map[kMaxH];
-
-    // 2 * 48 * 8 = 768 B: recursive back-substitution masks over remaining cols [0..f-1]
-    //   [0 .. num_rec - 1]: upper_A[k] = rec_back_A[k], upper_B[k] = rec_back_B[k]
-    uint64_t upper_A[kMaxH];
-    uint64_t upper_B[kMaxH];
-
-    // 48 * 16 = 768 B: Krylov companion chain descriptors
-    KrylovChain chains[kMaxH];
-};
-static_assert(sizeof(PencilSchedule) == 2432u, "PencilSchedule must be exactly 2,432 bytes");
 
 // Compile h_rows x f_cols pencil (A_rows + theta * B_rows) into schedule.
 // Returns true iff pencil has full column rank f_cols over GF(2^64).
@@ -293,6 +275,69 @@ int32_t pc_measure_compiled_systematic_plan_bytes(const Options& opts,
                                                   void* workspace,
                                                   size_t workspace_bytes,
                                                   size_t* out_plan_bytes) noexcept;
+
+// S-4b BLOCK_P32 reference Mhash & compiled plan footprint test hooks.
+int32_t p32_verify_ref_mhash_for_verify(uint32_t k,
+                                        uint32_t isa,
+                                        char out_mhash_hex[25],
+                                        bool* out_hot_eq_ref,
+                                        size_t* out_plan_bytes,
+                                        void* workspace,
+                                        size_t workspace_bytes) noexcept;
+#endif
+
+// S-4b BLOCK_P32 (profile = 4, h = 32) internal entry points (v2_fountain_p32.cpp).
+bool get_p32_params(uint32_t k, PcParams* out) noexcept;
+
+int32_t p32_workspace_bytes_internal(const Options& opts,
+                                     size_t* out_bytes,
+                                     const void* caller_opts = nullptr) noexcept;
+
+int32_t p32_encode_block_internal(const Options& opts,
+                                  const uint8_t* const* src_ptrs,
+                                  const uint32_t* repair_ids,
+                                  uint8_t* const* out_repairs,
+                                  size_t repair_count,
+                                  void* workspace,
+                                  size_t workspace_bytes,
+                                  const void* caller_opts = nullptr) noexcept;
+
+int32_t p32_decode_block_internal(const Options& opts,
+                                  const uint32_t* pkt_ids,
+                                  uint8_t* const* pkt_slots,
+                                  size_t pkt_count,
+                                  uint8_t* const* out_sources,
+                                  void* workspace,
+                                  size_t workspace_bytes,
+                                  PcDecodeDiagnostics* opt_diag = nullptr,
+                                  const void* caller_opts = nullptr) noexcept;
+
+// S-5 experimental profiles (101 CAUCHY_SMALL, 102 B32_HEAVY, 103 CAUCHY32_EXACT; v2_fountain_s5.cpp).
+int32_t s5_workspace_bytes_internal(const Options& opts,
+                                    size_t* out_bytes,
+                                    const void* caller_opts = nullptr) noexcept;
+
+int32_t s5_encode_block_internal(const Options& opts,
+                                 const uint8_t* const* src_ptrs,
+                                 const uint32_t* repair_ids,
+                                 uint8_t* const* out_repairs,
+                                 size_t repair_count,
+                                 void* workspace,
+                                 size_t workspace_bytes,
+                                 const void* caller_opts = nullptr) noexcept;
+
+int32_t s5_decode_block_internal(const Options& opts,
+                                 const uint32_t* pkt_ids,
+                                 uint8_t* const* pkt_slots,
+                                 size_t pkt_count,
+                                 uint8_t* const* out_sources,
+                                 void* workspace,
+                                 size_t workspace_bytes,
+                                 const void* caller_opts = nullptr) noexcept;
+
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS && \
+    defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+bool s5_verify_gf16_gf32_inverses_for_verify() noexcept;
 #endif
 
 }  // namespace fountain

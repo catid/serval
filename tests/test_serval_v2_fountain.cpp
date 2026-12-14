@@ -677,6 +677,83 @@ void test_3_simd_kernel_parity() {
             REQUIRE(std::memcmp(r_cur.ptr, r_ref.ptr, 64u) == 0);
         }
     }
+
+    // 3d. [M1-C1-R1-P1-7] GF(2^16) & GF(2^32) odd-tail truncation & zero/one scalar parity
+    {
+        static constexpr size_t kOddLens[] = {0u, 1u, 2u, 3u, 4u, 5u, 7u, 15u, 31u, 33u, 63u, 65u, 67u, 129u};
+        static constexpr uint16_t kSc16[]  = {0u, 1u, 0x0002u, 0x2001u, 0xA55Au, 0xFFFFu};
+        static constexpr uint32_t kSc32[]  = {0u, 1u, 0x00000002u, 0x20000001u, 0xCAFEBABEu, 0xFFFFFFFFu};
+        AlignedBuf src_o, dst_init_o, dst_ref_o, dst_cur_o;
+        src_o.resize(192u); dst_init_o.resize(192u); dst_ref_o.resize(192u); dst_cur_o.resize(192u);
+        for (size_t i = 0u; i < 192u; ++i) {
+            src_o.ptr[i] = static_cast<uint8_t>(rng.next_u64());
+            dst_init_o.ptr[i] = static_cast<uint8_t>(rng.next_u64());
+        }
+        for (size_t len : kOddLens) {
+            for (uint16_t sc : kSc16) {
+                std::memcpy(dst_ref_o.ptr, dst_init_o.ptr, 192u);
+                ref->gf16_mul_add(dst_ref_o.ptr, src_o.ptr, len, sc);
+                // Trailing odd byte & sentinel beyond len must be untouched
+                for (size_t b = (len & ~size_t{1u}); b < 192u; ++b) {
+                    REQUIRE(dst_ref_o.ptr[b] == dst_init_o.ptr[b]);
+                }
+                for (uint32_t isa : isas) {
+                    const V2FountainKernelTable* kt = select_v2_fountain_kernels(isa);
+                    REQUIRE(kt != nullptr);
+                    std::memcpy(dst_cur_o.ptr, dst_init_o.ptr, 192u);
+                    kt->gf16_mul_add(dst_cur_o.ptr, src_o.ptr, len, sc);
+                    REQUIRE(std::memcmp(dst_cur_o.ptr, dst_ref_o.ptr, 192u) == 0);
+                }
+                std::memcpy(dst_ref_o.ptr, dst_init_o.ptr, 192u);
+                ref->gf16_scale(dst_ref_o.ptr, len, sc);
+                for (size_t b = (len & ~size_t{1u}); b < 192u; ++b) {
+                    REQUIRE(dst_ref_o.ptr[b] == dst_init_o.ptr[b]);
+                }
+                for (uint32_t isa : isas) {
+                    const V2FountainKernelTable* kt = select_v2_fountain_kernels(isa);
+                    std::memcpy(dst_cur_o.ptr, dst_init_o.ptr, 192u);
+                    kt->gf16_scale(dst_cur_o.ptr, len, sc);
+                    REQUIRE(std::memcmp(dst_cur_o.ptr, dst_ref_o.ptr, 192u) == 0);
+                }
+            }
+            for (uint32_t sc : kSc32) {
+                std::memcpy(dst_ref_o.ptr, dst_init_o.ptr, 192u);
+                ref->gf32_mul_add(dst_ref_o.ptr, src_o.ptr, len, sc);
+                for (size_t b = (len & ~size_t{3u}); b < 192u; ++b) {
+                    REQUIRE(dst_ref_o.ptr[b] == dst_init_o.ptr[b]);
+                }
+                for (uint32_t isa : isas) {
+                    const V2FountainKernelTable* kt = select_v2_fountain_kernels(isa);
+                    std::memcpy(dst_cur_o.ptr, dst_init_o.ptr, 192u);
+                    kt->gf32_mul_add(dst_cur_o.ptr, src_o.ptr, len, sc);
+                    REQUIRE(std::memcmp(dst_cur_o.ptr, dst_ref_o.ptr, 192u) == 0);
+                }
+                std::memcpy(dst_ref_o.ptr, dst_init_o.ptr, 192u);
+                ref->gf32_scale(dst_ref_o.ptr, len, sc);
+                for (size_t b = (len & ~size_t{3u}); b < 192u; ++b) {
+                    REQUIRE(dst_ref_o.ptr[b] == dst_init_o.ptr[b]);
+                }
+                for (uint32_t isa : isas) {
+                    const V2FountainKernelTable* kt = select_v2_fountain_kernels(isa);
+                    std::memcpy(dst_cur_o.ptr, dst_init_o.ptr, 192u);
+                    kt->gf32_scale(dst_cur_o.ptr, len, sc);
+                    REQUIRE(std::memcmp(dst_cur_o.ptr, dst_ref_o.ptr, 192u) == 0);
+                }
+            }
+        }
+    }
+
+    // 3e. [M1-C1-R1-P1-7] m4ri_nibble_sweep q==0 / blk_cnt==0 safe no-op across all ISAs
+    {
+        uint32_t dummy_cols[4] = {0u, 1u, 2u, 3u};
+        for (uint32_t isa : isas) {
+            const V2FountainKernelTable* kt = select_v2_fountain_kernels(isa);
+            REQUIRE(kt != nullptr);
+            kt->m4ri_nibble_sweep(nullptr, nullptr, 0u, 4u, 0u, 2u, dummy_cols);
+            kt->m4ri_nibble_sweep(nullptr, nullptr, 8u, 4u, 0u, 0u, dummy_cols);
+            kt->m4ri_nibble_sweep(nullptr, nullptr, 0u, 0u, 0u, 0u, nullptr);
+        }
+    }
 }
 
 // ============================================================================
@@ -1255,10 +1332,11 @@ void test_7_abi_contracts_and_corruption() {
     REQUIRE(o.flags == (SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR));
     REQUIRE(o.role == SERVAL_V2_ROLE_UNSPECIFIED && o.coding_law == SERVAL_V2_LAW_DEFAULT && o.attempt == 0u);
 
-    // P32 config_default works; workspace returns UNSUPPORTED in Wave 1
+    // P32 config_default & workspace_bytes both succeed in Cycle 1!
     REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_P32) == SERVAL_STATUS_OK);
-    REQUIRE(o.u_cap == 192u && o.k == 1024u);
-    REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_UNSUPPORTED);
+    REQUIRE(o.u_cap == 0u && o.k == 1024u);
+    REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+    REQUIRE(ws_sz > 0u);
 
     // Experimental profiles gated cleanly
 #if !defined(SERVAL_ENABLE_EXPERIMENTAL_V2) || !SERVAL_ENABLE_EXPERIMENTAL_V2
@@ -1768,6 +1846,1186 @@ void test_7_abi_contracts_and_corruption() {
 #endif
 }
 
+// ============================================================================
+// [Test 8] S-4b BLOCK_P32 (profile = 4, h = 32): Ref Mhashes, Prod KATs, RAM & Parity
+// ============================================================================
+
+void test_8_block_p32_kats_ram_and_parity() {
+    std::printf("[Test 8] S-4b BLOCK_P32 (h=32): pack_2b Mhashes, prod KATs, RAM budgets & ISA parity...\n");
+
+    std::vector<uint32_t> isas;
+    isas.push_back(SERVAL_ISA_SCALAR);
+    if (serval_isa_supported(SERVAL_ISA_AVX2_GFNI)) isas.push_back(SERVAL_ISA_AVX2_GFNI);
+    if (serval_isa_supported(SERVAL_ISA_AVX512_GFNI)) isas.push_back(SERVAL_ISA_AVX512_GFNI);
+
+#if !defined(SERVAL_V2_FOUNTAIN_PUBLIC_API_ONLY) && \
+    defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+    // 8a. Exact reproduction of ALL 3 pack_2b:670-674 reference Mhashes + compiled plan ceilings!
+    {
+        struct RefExpect { uint32_t k; const char* mhash; size_t plan_lim; };
+        const RefExpect refs[3] = {
+            { 1024u, "2d4d983f42996f5031141627",  23360u},
+            { 4096u, "d4306ed0a4f81a1f20c6ea5d",  95744u},
+            {16384u, "ea278ad40898e4fb29c3c7cd", 377792u},
+        };
+        for (const auto& re : refs) {
+            AlignedBuf ws;
+            ws.resize(size_t{4u} * 1024u * 1024u);
+            for (uint32_t isa : isas) {
+                char hex[25] = {};
+                bool hot_eq = false;
+                size_t plan_b = 0u;
+                const int32_t rc = serval::v2::fountain::p32_verify_ref_mhash_for_verify(
+                    re.k, isa, hex, &hot_eq, &plan_b, ws.ptr, ws.len);
+                REQUIRE(rc == 0);
+                REQUIRE(hot_eq);
+                REQUIRE(plan_b <= re.plan_lim);
+                if (std::strcmp(hex, re.mhash) != 0) {
+                    std::fprintf(stderr, "P32 ref Mhash mismatch K=%u isa=%u: got %s expected %s\n",
+                                 re.k, isa, hex, re.mhash);
+                    REQUIRE(false);
+                }
+            }
+            std::printf("  [OK] P32-REF K=%5u: Mhash=%s EXACT MATCH across %zu ISAs!\n",
+                        re.k, re.mhash, isas.size());
+        }
+    }
+#endif
+
+    // 8b. Exact decoder RAM budgets (<= 1,588,224 / 6,282,240 / 25,758,976 B) & Production HKDF+SipHash KATs!
+    struct ProdExpect {
+        uint32_t k;
+        uint32_t u_cap;
+        size_t   ram_limit;
+        uint32_t first_rep_id;
+        uint64_t first_rep_lane0;
+    };
+    const ProdExpect prods[3] = {
+        { 1024u, 192u,  1588224u,  1041u, UINT64_C(0x48504f4441c2be49)},
+        { 4096u, 416u,  6282240u,  4113u, UINT64_C(0x3631fc5339642955)},
+        {16384u, 800u, 25758976u, 16401u, UINT64_C(0xddc0e332b6565639)},
+    };
+
+    for (const auto& pe : prods) {
+        serval_v2_options_t o{};
+        REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_P32) == SERVAL_STATUS_OK);
+        o.k = pe.k;
+        o.packet_bytes = 1408u;
+        o.stripe_group_count = 1u;
+        o.u_cap = pe.u_cap;
+        o.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
+        o.session_epoch = 1u;
+        o.attempt = 0u;
+        for (uint32_t i = 0u; i < 32u; ++i) o.code_seed[i] = static_cast<uint8_t>(i);
+
+        size_t ws_1408 = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_1408) == SERVAL_STATUS_OK);
+        const size_t ord_ram = ws_1408 + (static_cast<size_t>(pe.k) + 2u) * 1408u;
+        std::printf("  P32 K=%5u u_cap=%3u: ws=%7zu B, total_ram=%8zu B (%.5fx <= %zu B)\n",
+                    pe.k, pe.u_cap, ws_1408, ord_ram,
+                    static_cast<double>(ord_ram) / static_cast<double>(static_cast<size_t>(pe.k) * 1408u),
+                    pe.ram_limit);
+        REQUIRE(ord_ram <= pe.ram_limit);
+
+        // Exact production HKDF+SipHash KAT (S=64 B, lane0 deterministic payload matching oracle_s4b_p32.py:1116!)
+        o.packet_bytes = 64u;
+        size_t ws_sz = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+        AlignedBuf ws, src_buf, rep_buf, slot_buf, out_buf;
+        ws.resize(ws_sz);
+        src_buf.resize(static_cast<size_t>(pe.k) * 64u, 0u);
+        std::vector<const uint8_t*> sp(pe.k);
+        for (uint32_t i = 0u; i < pe.k; ++i) {
+            const uint64_t v = (UINT64_C(0x9E3779B97F4A7C15) * (static_cast<uint64_t>(i) + 1u)) ^
+                               (static_cast<uint64_t>(pe.k) << 16u);
+            uint8_t* p = src_buf.ptr + static_cast<size_t>(i) * 64u;
+            for (uint32_t b = 0u; b < 8u; ++b) p[b] = static_cast<uint8_t>((v >> (8u * b)) & 0xFFu);
+            for (uint32_t b = 8u; b < 64u; ++b) p[b] = static_cast<uint8_t>((v >> (b & 56u)) ^ (i + b));
+            sp[i] = p;
+        }
+
+        // 1% surviving systematics (every 100th packet) + 99% repairs starting at pe.first_rep_id
+        std::vector<uint32_t> surv_ids;
+        for (uint32_t i = 0u; i < pe.k; i += 100u) surv_ids.push_back(i);
+        const uint32_t nrep = pe.k - static_cast<uint32_t>(surv_ids.size()) + 1u;  // +1 for corruption test
+        std::vector<uint32_t> rids(nrep);
+        rep_buf.resize(static_cast<size_t>(nrep) * 64u, 0u);
+        std::vector<uint8_t*> rptrs(nrep);
+        for (uint32_t r = 0u; r < nrep; ++r) {
+            rids[r] = pe.first_rep_id + 3u * r;
+            rptrs[r] = rep_buf.ptr + static_cast<size_t>(r) * 64u;
+        }
+
+        // Encode under every ISA and verify exact first_repair_lane0 KAT & cross-ISA bit identity!
+        AlignedBuf rep_ref;
+        rep_ref.resize(rep_buf.len, 0u);
+        for (size_t ii = 0u; ii < isas.size(); ++ii) {
+            o.isa = isas[ii];
+            std::memset(rep_buf.ptr, 0, rep_buf.len);
+            REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids.data(), rptrs.data(),
+                                                    nrep, ws.ptr, ws.len) == SERVAL_STATUS_OK);
+            uint64_t got_lane0 = 0u;
+            for (uint32_t b = 0u; b < 8u; ++b) got_lane0 |= static_cast<uint64_t>(rptrs[0][b]) << (8u * b);
+            if (got_lane0 != pe.first_rep_lane0) {
+                std::fprintf(stderr, "P32-PROD K=%u isa=%u rep0 mismatch: got 0x%016llx exp 0x%016llx\n",
+                             pe.k, o.isa, static_cast<unsigned long long>(got_lane0),
+                             static_cast<unsigned long long>(pe.first_rep_lane0));
+                REQUIRE(false);
+            }
+            if (ii == 0u) std::memcpy(rep_ref.ptr, rep_buf.ptr, rep_buf.len);
+            else REQUIRE(std::memcmp(rep_ref.ptr, rep_buf.ptr, rep_buf.len) == 0);
+        }
+
+        // Decode at +0 (exact K packets, 99% loss) across all ISAs!
+        const uint32_t m_plus0 = pe.k;
+        slot_buf.resize(static_cast<size_t>(pe.k + 2u) * 64u, 0u);
+        out_buf.resize(static_cast<size_t>(pe.k) * 64u, 0xCCu);
+        std::vector<uint32_t> pids(pe.k + 1u);
+        std::vector<uint8_t*> slots(pe.k + 2u), outs(pe.k);
+        for (uint32_t m = 0u; m < pe.k + 2u; ++m) slots[m] = slot_buf.ptr + static_cast<size_t>(m) * 64u;
+        for (uint32_t i = 0u; i < pe.k; ++i) outs[i] = out_buf.ptr + static_cast<size_t>(i) * 64u;
+
+        for (uint32_t isa : isas) {
+            o.isa = isa;
+            uint32_t cur = 0u;
+            for (uint32_t sid : surv_ids) {
+                pids[cur] = sid;
+                std::memcpy(slots[cur], sp[sid], 64u);
+                ++cur;
+            }
+            for (uint32_t r = 0u; r < nrep - 1u; ++r) {
+                pids[cur] = rids[r];
+                std::memcpy(slots[cur], rptrs[r], 64u);
+                ++cur;
+            }
+            REQUIRE(cur == m_plus0);
+            std::memset(out_buf.ptr, 0xCC, out_buf.len);
+            REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), m_plus0,
+                                                    outs.data(), ws.ptr, ws.len) == SERVAL_STATUS_OK);
+            for (uint32_t i = 0u; i < pe.k; ++i) {
+                REQUIRE(std::memcmp(outs[i], sp[i], 64u) == 0);
+            }
+        }
+
+        // 1-bit flip rejection at +1 packet (atomicity: out_buf untouched!)
+        {
+            o.isa = isas.back();
+            uint32_t cur = 0u;
+            for (uint32_t sid : surv_ids) { pids[cur] = sid; std::memcpy(slots[cur], sp[sid], 64u); ++cur; }
+            for (uint32_t r = 0u; r < nrep; ++r) { pids[cur] = rids[r]; std::memcpy(slots[cur], rptrs[r], 64u); ++cur; }
+            slots[cur - 1u][0] ^= 0x01u;
+            std::memset(out_buf.ptr, 0x5Au, out_buf.len);
+            REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), cur,
+                                                    outs.data(), ws.ptr, ws.len) == SERVAL_STATUS_INCONSISTENT_EQUATION);
+            for (size_t b = 0u; b < out_buf.len; ++b) REQUIRE(out_buf.ptr[b] == 0x5Au);
+        }
+    }
+
+    // 8c. Multi-strip S=1408 B + low-loss (10% loss) + non-borrowing round-trip @ K=1024
+    {
+        serval_v2_options_t o{};
+        REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_P32) == SERVAL_STATUS_OK);
+        o.k = 1024u;
+        o.packet_bytes = 1408u;
+        o.stripe_group_count = 1u;
+        o.flags = 0u;  // Non-borrowing!
+        o.session_epoch = 7u;
+        for (uint32_t i = 0u; i < 32u; ++i) o.code_seed[i] = static_cast<uint8_t>(i * 3u + 11u);
+        size_t ws_sz = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+        AlignedBuf ws, src_buf, rep_buf, out_buf;
+        ws.resize(ws_sz);
+        src_buf.resize(1024u * 1408u);
+        for (size_t i = 0u; i < src_buf.len; ++i) src_buf.ptr[i] = static_cast<uint8_t>(i * 73u + 5u);
+        std::vector<const uint8_t*> sp(1024u);
+        for (uint32_t i = 0u; i < 1024u; ++i) sp[i] = src_buf.ptr + static_cast<size_t>(i) * 1408u;
+        const uint32_t lost = 102u;
+        std::vector<uint32_t> rids(lost);
+        rep_buf.resize(static_cast<size_t>(lost) * 1408u);
+        std::vector<uint8_t*> rptrs(lost);
+        for (uint32_t r = 0u; r < lost; ++r) { rids[r] = 1024u + r; rptrs[r] = rep_buf.ptr + static_cast<size_t>(r) * 1408u; }
+        REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids.data(), rptrs.data(),
+                                                lost, ws.ptr, ws.len) == SERVAL_STATUS_OK);
+        std::vector<uint32_t> pids(1024u);
+        std::vector<uint8_t*> slots(1024u), outs(1024u);
+        out_buf.resize(1024u * 1408u, 0xEEu);
+        for (uint32_t i = 0u; i < 1024u; ++i) outs[i] = out_buf.ptr + static_cast<size_t>(i) * 1408u;
+        uint32_t cur = 0u;
+        for (uint32_t i = lost; i < 1024u; ++i) {
+            pids[cur] = i;
+            slots[cur] = const_cast<uint8_t*>(sp[i]);
+            ++cur;
+        }
+        for (uint32_t r = 0u; r < lost; ++r) { pids[cur] = rids[r]; slots[cur] = rptrs[r]; ++cur; }
+        REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), 1024u,
+                                                outs.data(), ws.ptr, ws.len) == SERVAL_STATUS_OK);
+        for (uint32_t i = 0u; i < 1024u; ++i) {
+            REQUIRE(std::memcmp(outs[i], sp[i], 1408u) == 0);
+        }
+    }
+}
+
+struct TestPyMt19937 {
+    static constexpr uint32_t N = 624u;
+    static constexpr uint32_t M = 397u;
+    uint32_t mt[N];
+    uint32_t idx;
+
+    void init_seed_u32(uint32_t seed) noexcept {
+        uint32_t key[1] = {seed};
+        mt[0] = 19650218u;
+        for (uint32_t mti = 1u; mti < N; ++mti) {
+            mt[mti] = 1812433253u * (mt[mti - 1u] ^ (mt[mti - 1u] >> 30u)) + mti;
+        }
+        uint32_t i = 1u, j = 0u;
+        for (uint32_t kk = N; kk > 0u; --kk) {
+            mt[i] = (mt[i] ^ ((mt[i - 1u] ^ (mt[i - 1u] >> 30u)) * 1664525u)) + key[j] + j;
+            ++i; ++j;
+            if (i >= N) { mt[0] = mt[N - 1u]; i = 1u; }
+            if (j >= 1u) j = 0u;
+        }
+        for (uint32_t kk = N - 1u; kk > 0u; --kk) {
+            mt[i] = (mt[i] ^ ((mt[i - 1u] ^ (mt[i - 1u] >> 30u)) * 1566083941u)) - i;
+            ++i;
+            if (i >= N) { mt[0] = mt[N - 1u]; i = 1u; }
+        }
+        mt[0] = 0x80000000u;
+        idx = N;
+    }
+
+    uint32_t next_u32() noexcept {
+        if (idx >= N) {
+            for (uint32_t kk = 0u; kk < N - M; ++kk) {
+                const uint32_t y = (mt[kk] & 0x80000000u) | (mt[kk + 1u] & 0x7FFFFFFFu);
+                mt[kk] = mt[kk + M] ^ (y >> 1u) ^ ((y & 1u) ? 0x9908B0DFu : 0u);
+            }
+            for (uint32_t kk = N - M; kk < N - 1u; ++kk) {
+                const uint32_t y = (mt[kk] & 0x80000000u) | (mt[kk + 1u] & 0x7FFFFFFFu);
+                mt[kk] = mt[kk + M - N] ^ (y >> 1u) ^ ((y & 1u) ? 0x9908B0DFu : 0u);
+            }
+            const uint32_t y = (mt[N - 1u] & 0x80000000u) | (mt[0] & 0x7FFFFFFFu);
+            mt[N - 1u] = mt[M - 1u] ^ (y >> 1u) ^ ((y & 1u) ? 0x9908B0DFu : 0u);
+            idx = 0u;
+        }
+        uint32_t y = mt[idx++];
+        y ^= (y >> 11u);
+        y ^= (y << 7u) & 0x9D2C5680u;
+        y ^= (y << 15u) & 0xEFC60000u;
+        y ^= (y >> 18u);
+        return y;
+    }
+
+    uint32_t getrandbits(uint32_t bits) noexcept {
+        return next_u32() >> (32u - bits);
+    }
+};
+
+void test_9_s5_experimental_profiles_and_g_batching() {
+    std::printf("[Test 9] S-5 Experimental Profiles (101/102/103) & g=1..32 Batching...\n");
+
+    // 9a. g in {1, 2, 4, 8, 16, 22, 32} @ S=64 B RAM accounting & bit-exact parity (always active!)
+    {
+        struct GBudget { uint32_t k; uint32_t g; size_t max_total; };
+        const GBudget kGBudgets[] = {
+            {1024u,  1u,  215296u}, {1024u,  8u,  674944u}, {1024u, 16u, 1200256u},
+            {1024u, 22u, 1594240u}, {1024u, 32u, 2250880u},
+            {4096u,  1u,  763904u}, {4096u,  8u, 2599808u}, {4096u, 16u, 4697984u},
+            {4096u, 22u, 6271616u}, {4096u, 32u, 8894336u},
+            {16384u, 1u, 3719296u}, {16384u, 8u, 11060224u}, {16384u, 16u, 19449856u},
+            {16384u, 22u, 25742080u}, {16384u, 32u, 36229120u},
+        };
+        for (const auto& gb : kGBudgets) {
+            serval_v2_options_t o{};
+            REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_PC) == SERVAL_STATUS_OK);
+            o.k = gb.k;
+            o.packet_bytes = 64u;
+            o.stripe_group_count = gb.g;
+            o.u_cap = 0u;
+            size_t ws = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws) == SERVAL_STATUS_OK);
+            const size_t total = ws + (static_cast<size_t>(gb.k) + 2u) * 64u * gb.g;
+            REQUIRE(total <= gb.max_total);
+        }
+        // Verify bit-exact g=22 @ S=64 B == g=1 @ S=1408 B on BLOCK_P32!
+        serval_v2_options_t o1{}, o22{};
+        REQUIRE(serval_fountain_v2_config_default(&o1, SERVAL_WIRE_V2_BLOCK_P32) == SERVAL_STATUS_OK);
+        o1.k = 1024u; o1.packet_bytes = 1408u; o1.stripe_group_count = 1u; o1.session_epoch = 3u;
+        o22 = o1; o22.packet_bytes = 64u; o22.stripe_group_count = 22u;
+        size_t ws1 = 0u, ws22 = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o1, &ws1) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o22, &ws22) == SERVAL_STATUS_OK);
+        REQUIRE(ws1 == ws22);
+        AlignedBuf wbuf, src_b, r1_b, r22_b;
+        wbuf.resize(ws1);
+        src_b.resize(1024u * 1408u);
+        for (size_t i = 0u; i < src_b.len; ++i) src_b.ptr[i] = static_cast<uint8_t>(i * 19u + 7u);
+        std::vector<const uint8_t*> sp(1024u);
+        for (uint32_t i = 0u; i < 1024u; ++i) sp[i] = src_b.ptr + static_cast<size_t>(i) * 1408u;
+        uint32_t rids[4] = {1024u, 1025u, 1026u, 1027u};
+        r1_b.resize(4u * 1408u); r22_b.resize(4u * 1408u);
+        uint8_t* rp1[4] = {r1_b.ptr, r1_b.ptr + 1408u, r1_b.ptr + 2816u, r1_b.ptr + 4224u};
+        uint8_t* rp22[4] = {r22_b.ptr, r22_b.ptr + 1408u, r22_b.ptr + 2816u, r22_b.ptr + 4224u};
+        REQUIRE(serval_fountain_v2_encode_block(&o1, sp.data(), rids, rp1, 4u, wbuf.ptr, wbuf.len) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_v2_encode_block(&o22, sp.data(), rids, rp22, 4u, wbuf.ptr, wbuf.len) == SERVAL_STATUS_OK);
+        REQUIRE(std::memcmp(r1_b.ptr, r22_b.ptr, 4u * 1408u) == 0);
+    }
+
+#if !(defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2)
+    // When SERVAL_ENABLE_EXPERIMENTAL_V2=OFF, profiles 101/102/103 MUST fail closed with UNSUPPORTED!
+    const uint32_t exp_profs[3] = {
+        SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL,
+        SERVAL_WIRE_V2_BLOCK_B32_HEAVY,
+        SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT,
+    };
+    for (uint32_t p : exp_profs) {
+        serval_v2_options_t o{};
+        REQUIRE(serval_fountain_v2_config_default(&o, p) == SERVAL_STATUS_UNSUPPORTED);
+        o.struct_size = sizeof(serval_v2_options_t);
+        o.abi_version = SERVAL_C_ABI_VERSION;
+        o.profile = p;
+        o.k = (p == SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL) ? 128u : 1024u;
+        o.packet_bytes = 64u;
+        o.stripe_group_count = 1u;
+        o.isa = SERVAL_V2_ISA_AUTO;
+        size_t ws = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws) == SERVAL_STATUS_UNSUPPORTED);
+        AlignedBuf dummy_ws; dummy_ws.resize(4096u);
+        REQUIRE(serval_fountain_v2_encode_block(&o, nullptr, nullptr, nullptr, 0u, dummy_ws.ptr, dummy_ws.len) == SERVAL_STATUS_UNSUPPORTED);
+        REQUIRE(serval_fountain_v2_decode_block(&o, nullptr, nullptr, 0u, nullptr, dummy_ws.ptr, dummy_ws.len) == SERVAL_STATUS_UNSUPPORTED);
+    }
+    std::printf("  [OK] Experimental S-5 profiles cleanly gated OFF (SERVAL_STATUS_UNSUPPORTED).\n");
+#else
+    const uint32_t kTestIsas[3] = {SERVAL_ISA_SCALAR, SERVAL_ISA_AVX2_GFNI, SERVAL_ISA_AVX512_GFNI};
+
+#if !defined(SERVAL_V2_FOUNTAIN_PUBLIC_API_ONLY) && \
+    defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+    // 9b. Exhaustive GF16 (all 65,535) + GF32 inverses + SIMD GF16/GF32 kernel parity!
+    REQUIRE(serval::v2::fountain::s5_verify_gf16_gf32_inverses_for_verify());
+    {
+        const auto& kSc = *serval::v2::fountain::select_v2_fountain_kernels(SERVAL_ISA_SCALAR);
+        const size_t lens[3] = {64u, 72u, 132u};
+        for (size_t len : lens) {
+            AlignedBuf src, dst_ref, dst_cur;
+            src.resize(256u); dst_ref.resize(256u); dst_cur.resize(256u);
+            for (size_t i = 0u; i < 256u; ++i) {
+                src.ptr[i] = static_cast<uint8_t>(i * 37u + 13u);
+                dst_ref.ptr[i] = static_cast<uint8_t>(i * 53u + 91u);
+            }
+            const uint16_t s16 = 0xA573u;
+            const uint32_t s32 = 0xDEADBEEFu;
+            AlignedBuf dst_ref2, dst_cur2;
+            dst_ref2.resize(256u); dst_cur2.resize(256u);
+            std::memcpy(dst_ref2.ptr, dst_ref.ptr, 256u);
+            kSc.gf16_mul_add(dst_ref.ptr, src.ptr, len, s16);
+            kSc.gf16_scale(dst_ref.ptr, len, 0x3C91u);
+            kSc.gf32_mul_add(dst_ref2.ptr, src.ptr, len, s32);
+            kSc.gf32_scale(dst_ref2.ptr, len, 0x7123CAFEu);
+
+            for (uint32_t isa : kTestIsas) {
+                if (!serval_isa_supported(isa)) continue;
+                const auto* kt = serval::v2::fountain::select_v2_fountain_kernels(isa);
+                REQUIRE(kt != nullptr);
+                for (size_t i = 0u; i < 256u; ++i) dst_cur.ptr[i] = static_cast<uint8_t>(i * 53u + 91u);
+                std::memcpy(dst_cur2.ptr, dst_cur.ptr, 256u);
+                kt->gf16_mul_add(dst_cur.ptr, src.ptr, len, s16);
+                kt->gf16_scale(dst_cur.ptr, len, 0x3C91u);
+                kt->gf32_mul_add(dst_cur2.ptr, src.ptr, len, s32);
+                kt->gf32_scale(dst_cur2.ptr, len, 0x7123CAFEu);
+                REQUIRE(std::memcmp(dst_cur.ptr, dst_ref.ptr, len) == 0);
+                REQUIRE(std::memcmp(dst_cur2.ptr, dst_ref2.ptr, len) == 0);
+            }
+        }
+    }
+    std::printf("  [OK] All 65,535 GF16 inverses + GF32 inverses + GFNI SIMD parity PASS.\n");
+#endif
+
+    // 9c. BLOCK_CAUCHY_SMALL (101): K in {64, 128, 200, 256}, exact KATs, <= 70*K + 512 B RAM!
+    {
+        struct SmallKat { uint32_t k; uint32_t rep0_id; uint16_t rep0_lane0; size_t ram_cap; };
+        const SmallKat kKats[4] = {
+            { 64u, 65283u, 0xc70cu,  4992u},
+            {128u, 65027u, 0x240cu,  9472u},
+            {200u, 64739u, 0x1560u, 14512u},
+            {256u, 64515u, 0x6011u, 18432u},
+        };
+        for (const auto& kc : kKats) {
+            serval_v2_options_t o{};
+            REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL) == SERVAL_STATUS_OK);
+            o.k = kc.k;
+            o.packet_bytes = 64u;
+            o.stripe_group_count = 1u;
+            size_t ws_sz = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+            const size_t total_ram = ws_sz + static_cast<size_t>(kc.k) * 64u;
+            REQUIRE(total_ram <= kc.ram_cap);
+            std::printf("  [CAUCHY_SMALL 101] K=%3u: ws=%5zu B, total=%5zu B (<= %5zu B)\n",
+                        kc.k, ws_sz, total_ram, kc.ram_cap);
+
+            // Reproduce exact oracle_s5_s64b.py MT19937 source vector & 100%-loss high-ID repairs!
+            TestPyMt19937 rng;
+            rng.init_seed_u32(101000u + kc.k);
+            AlignedBuf src_buf, rep_buf, out_buf, ws;
+            src_buf.resize(static_cast<size_t>(kc.k) * 64u);
+            rep_buf.resize(static_cast<size_t>(kc.k + 1u) * 64u);
+            out_buf.resize(static_cast<size_t>(kc.k) * 64u);
+            ws.resize(ws_sz);
+            std::vector<const uint8_t*> sp(kc.k);
+            for (uint32_t i = 0u; i < kc.k; ++i) {
+                uint8_t* p = src_buf.ptr + static_cast<size_t>(i) * 64u;
+                for (size_t b = 0u; b < 64u; ++b) p[b] = static_cast<uint8_t>((i * 17u + b * 11u) & 0xFFu);
+                const uint16_t lane0 = static_cast<uint16_t>(rng.getrandbits(16u));
+                p[0] = static_cast<uint8_t>(lane0 & 0xFFu);
+                p[1] = static_cast<uint8_t>(lane0 >> 8u);
+                sp[i] = p;
+            }
+            std::vector<uint32_t> rids(kc.k + 1u);
+            std::vector<uint8_t*> rptrs(kc.k + 1u);
+            for (uint32_t j = 0u; j < kc.k; ++j) {
+                rids[j] = 65535u - kc.k + 1u - 3u * (kc.k - 1u - j);
+                rptrs[j] = rep_buf.ptr + static_cast<size_t>(j) * 64u;
+            }
+            rids[kc.k] = kc.k + 7u;
+            rptrs[kc.k] = rep_buf.ptr + static_cast<size_t>(kc.k) * 64u;
+            REQUIRE(rids[0] == kc.rep0_id);
+
+            for (uint32_t isa : kTestIsas) {
+                if (!serval_isa_supported(isa)) continue;
+                o.isa = isa;
+                o.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
+                REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids.data(), rptrs.data(),
+                                                        kc.k + 1u, ws.ptr, ws.len) == SERVAL_STATUS_OK);
+                const uint16_t got_lane0 = static_cast<uint16_t>(rptrs[0][0]) |
+                                           (static_cast<uint16_t>(rptrs[0][1]) << 8u);
+                REQUIRE(got_lane0 == kc.rep0_lane0);
+
+                // 100% loss strictly in-place borrowing (out_sources[i] == slots[i])!
+                AlignedBuf work_slots;
+                work_slots.resize(static_cast<size_t>(kc.k) * 64u);
+                std::memcpy(work_slots.ptr, rep_buf.ptr, static_cast<size_t>(kc.k) * 64u);
+                std::vector<uint8_t*> slots(kc.k);
+                for (uint32_t j = 0u; j < kc.k; ++j) slots[j] = work_slots.ptr + static_cast<size_t>(j) * 64u;
+                REQUIRE(serval_fountain_v2_decode_block(&o, rids.data(), slots.data(), kc.k,
+                                                        slots.data(), ws.ptr, ws.len) == SERVAL_STATUS_OK);
+                for (uint32_t i = 0u; i < kc.k; ++i) {
+                    REQUIRE(std::memcmp(slots[i], sp[i], 64u) == 0);
+                }
+
+                // 50% loss +1 non-borrowing + 1-bit flip rejection atomicity!
+                o.flags = 0u;
+                size_t nb_ws_sz = 0u;
+                REQUIRE(serval_fountain_v2_workspace_bytes(&o, &nb_ws_sz) == SERVAL_STATUS_OK);
+                AlignedBuf nb_ws; nb_ws.resize(nb_ws_sz);
+                const uint32_t e = kc.k / 2u;
+                std::vector<uint32_t> pids;
+                std::vector<uint8_t*> pslots, outs(kc.k);
+                for (uint32_t i = 0u; i < kc.k; ++i) outs[i] = out_buf.ptr + static_cast<size_t>(i) * 64u;
+                for (uint32_t i = e; i < kc.k; ++i) { pids.push_back(i); pslots.push_back(const_cast<uint8_t*>(sp[i])); }
+                for (uint32_t j = 0u; j < e + 1u; ++j) { pids.push_back(rids[j]); pslots.push_back(rptrs[j]); }
+                REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), pslots.data(), pids.size(),
+                                                        outs.data(), nb_ws.ptr, nb_ws.len) == SERVAL_STATUS_OK);
+                for (uint32_t i = 0u; i < kc.k; ++i) REQUIRE(std::memcmp(outs[i], sp[i], 64u) == 0);
+                // Flip 1 bit in extra repair -> INCONSISTENT_EQUATION & untouched out_buf!
+                rptrs[e][17] ^= 0x04u;
+                std::memset(out_buf.ptr, 0x5Au, out_buf.len);
+                REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), pslots.data(), pids.size(),
+                                                        outs.data(), nb_ws.ptr, nb_ws.len) == SERVAL_STATUS_INCONSISTENT_EQUATION);
+                for (size_t b = 0u; b < out_buf.len; ++b) REQUIRE(out_buf.ptr[b] == 0x5Au);
+                rptrs[e][17] ^= 0x04u;
+            }
+        }
+    }
+
+    // 9d. BLOCK_CAUCHY32_EXACT (103): K=4096 exact 295,936 B (1.12890625x) + KAT 0xbc5f4120 + K=96 100% loss!
+    {
+        serval_v2_options_t o{};
+        REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT) == SERVAL_STATUS_OK);
+        REQUIRE(o.k == 4096u && o.packet_bytes == 64u);
+        size_t ws_sz = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+        REQUIRE(ws_sz == 33792u);
+        const size_t total_ram = ws_sz + 4096u * 64u;
+        REQUIRE(total_ram == 295936u);
+        std::printf("  [CAUCHY32_EXACT 103] K=4096: ws=%zu B, total=%zu B (1.12890625x EXACT!)\n",
+                    ws_sz, total_ram);
+
+        // Exact oracle_s5_s64b.py K=4096 e=64 KAT (rep_ids = 0xFFFF0000 + 7*j, lane0 = 0xbc5f4120!)
+        TestPyMt19937 rng;
+        rng.init_seed_u32(103000u);
+        AlignedBuf src_buf, rep_buf, work_buf, ws;
+        src_buf.resize(4096u * 64u);
+        rep_buf.resize(65u * 64u);
+        work_buf.resize(4096u * 64u);
+        ws.resize(ws_sz);
+        std::vector<const uint8_t*> sp(4096u);
+        for (uint32_t i = 0u; i < 4096u; ++i) {
+            uint8_t* p = src_buf.ptr + static_cast<size_t>(i) * 64u;
+            for (size_t b = 0u; b < 64u; ++b) p[b] = static_cast<uint8_t>((i * 29u + b * 7u) & 0xFFu);
+            const uint32_t lane0 = rng.next_u32();
+            std::memcpy(p, &lane0, 4u);
+            sp[i] = p;
+        }
+        uint32_t rids[65];
+        uint8_t* rptrs[65];
+        for (uint32_t j = 0u; j < 64u; ++j) {
+            rids[j] = 0xFFFF0000u + 7u * j;
+            rptrs[j] = rep_buf.ptr + static_cast<size_t>(j) * 64u;
+        }
+        rids[64] = 0xFFFFFFF0u;
+        rptrs[64] = rep_buf.ptr + 64u * 64u;
+
+        for (uint32_t isa : kTestIsas) {
+            if (!serval_isa_supported(isa)) continue;
+            o.isa = isa;
+            REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids, rptrs, 64u, ws.ptr, ws.len) == SERVAL_STATUS_OK);
+            uint32_t got0 = 0u;
+            std::memcpy(&got0, rptrs[0], 4u);
+            REQUIRE(got0 == 0xbc5f4120u);
+
+            // In-place borrowing decode (64 holes spread across 0..4095)
+            std::memcpy(work_buf.ptr, src_buf.ptr, 4096u * 64u);
+            std::vector<uint32_t> pids(4096u);
+            std::vector<uint8_t*> slots(4096u);
+            for (uint32_t i = 0u; i < 4096u; ++i) {
+                pids[i] = i;
+                slots[i] = work_buf.ptr + static_cast<size_t>(i) * 64u;
+            }
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                const uint32_t hole = j * 63u + 5u;
+                pids[hole] = rids[j];
+                std::memcpy(slots[hole], rptrs[j], 64u);
+            }
+            REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), 4096u,
+                                                    slots.data(), ws.ptr, ws.len) == SERVAL_STATUS_OK);
+            REQUIRE(std::memcmp(work_buf.ptr, src_buf.ptr, 4096u * 64u) == 0);
+        }
+
+        // Full 100% loss at K=96 with 2^32 horizon repair IDs
+        o.k = 96u; o.isa = SERVAL_V2_ISA_AUTO;
+        size_t ws96_sz = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws96_sz) == SERVAL_STATUS_OK);
+        AlignedBuf ws96, rep96, slot96;
+        ws96.resize(ws96_sz); rep96.resize(96u * 64u); slot96.resize(96u * 64u);
+        uint32_t r96[96]; uint8_t* rp96[96]; uint8_t* sl96[96];
+        for (uint32_t j = 0u; j < 96u; ++j) {
+            r96[j] = 0xFFFFFF00u + j;
+            rp96[j] = rep96.ptr + static_cast<size_t>(j) * 64u;
+            sl96[j] = slot96.ptr + static_cast<size_t>(j) * 64u;
+        }
+        REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), r96, rp96, 96u, ws96.ptr, ws96.len) == SERVAL_STATUS_OK);
+        std::memcpy(slot96.ptr, rep96.ptr, 96u * 64u);
+        REQUIRE(serval_fountain_v2_decode_block(&o, r96, sl96, 96u, sl96, ws96.ptr, ws96.len) == SERVAL_STATUS_OK);
+        REQUIRE(std::memcmp(slot96.ptr, src_buf.ptr, 96u * 64u) == 0);
+    }
+
+    // 9e. BLOCK_B32_HEAVY (102): K in {1024, 4096}, exact <= 92,160 / 391,680 B RAM,
+    //     99%-loss +0/+1/+2 decode, in-place cycle aliasing, 1-bit flip atomicity & ISA parity!
+    {
+        struct B32Case { uint32_t k; size_t ram_cap; };
+        const B32Case kCases[2] = {{1024u, 92160u}, {4096u, 391680u}};
+        for (const auto& bc : kCases) {
+            serval_v2_options_t o{};
+            REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_B32_HEAVY) == SERVAL_STATUS_OK);
+            o.k = bc.k;
+            o.packet_bytes = 64u;
+            o.stripe_group_count = 1u;
+            o.session_epoch = 11u;
+            for (uint32_t i = 0u; i < 32u; ++i) o.code_seed[i] = static_cast<uint8_t>(i * 9u + 5u);
+            size_t ws_sz = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+            const size_t total_ram = ws_sz + (static_cast<size_t>(bc.k) + 2u) * 64u;
+            REQUIRE(total_ram <= bc.ram_cap);
+            std::printf("  [B32_HEAVY 102] K=%4u: ws=%6zu B, total=%6zu B (%.5fx <= %6zu B)\n",
+                        bc.k, ws_sz, total_ram,
+                        static_cast<double>(total_ram) / static_cast<double>(static_cast<size_t>(bc.k) * 64u),
+                        bc.ram_cap);
+
+            AlignedBuf ws, src_buf, rep_buf, ref_rep;
+            ws.resize(ws_sz);
+            src_buf.resize(static_cast<size_t>(bc.k) * 64u);
+            for (size_t i = 0u; i < src_buf.len; ++i) src_buf.ptr[i] = static_cast<uint8_t>((i * 41u + 13u) & 0xFFu);
+            std::vector<const uint8_t*> sp(bc.k);
+            for (uint32_t i = 0u; i < bc.k; ++i) sp[i] = src_buf.ptr + static_cast<size_t>(i) * 64u;
+
+            const uint32_t surv = bc.k / 100u;  // 99% loss!
+            const uint32_t need_r = bc.k - surv + 2u;
+            rep_buf.resize(static_cast<size_t>(need_r) * 64u);
+            ref_rep.resize(static_cast<size_t>(need_r) * 64u);
+            std::vector<uint32_t> rids(need_r);
+            std::vector<uint8_t*> rptrs(need_r);
+            for (uint32_t r = 0u; r < need_r; ++r) {
+                rids[r] = bc.k + r;
+                rptrs[r] = rep_buf.ptr + static_cast<size_t>(r) * 64u;
+            }
+
+            bool have_ref = false;
+            for (uint32_t isa : kTestIsas) {
+                if (!serval_isa_supported(isa)) continue;
+                o.isa = isa;
+                o.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
+                REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids.data(), rptrs.data(),
+                                                        need_r, ws.ptr, ws.len) == SERVAL_STATUS_OK);
+                if (!have_ref) {
+                    std::memcpy(ref_rep.ptr, rep_buf.ptr, rep_buf.len);
+                    have_ref = true;
+                } else {
+                    REQUIRE(std::memcmp(rep_buf.ptr, ref_rep.ptr, rep_buf.len) == 0);
+                }
+
+                // Test +0, +1, +2 borrowing decode (with in-place aliased out_sources exercising cycle swaps!)
+                for (uint32_t ovh = 0u; ovh <= 2u; ++ovh) {
+                    const uint32_t pkt_cnt = bc.k + ovh;
+                    AlignedBuf slot_buf;
+                    slot_buf.resize(static_cast<size_t>(pkt_cnt) * 64u);
+                    std::vector<uint32_t> pids(pkt_cnt);
+                    std::vector<uint8_t*> slots(pkt_cnt);
+                    std::vector<uint8_t*> outs(bc.k);
+                    uint32_t cur = 0u;
+                    for (uint32_t i = 0u; i < surv; ++i) {
+                        pids[cur] = i;
+                        slots[cur] = slot_buf.ptr + static_cast<size_t>(cur) * 64u;
+                        std::memcpy(slots[cur], sp[i], 64u);
+                        outs[i] = slots[cur];  // surviving sys aliases its own slot
+                        ++cur;
+                    }
+                    for (uint32_t r = 0u; r < bc.k - surv + ovh; ++r) {
+                        pids[cur] = rids[r];
+                        slots[cur] = slot_buf.ptr + static_cast<size_t>(cur) * 64u;
+                        std::memcpy(slots[cur], rptrs[r], 64u);
+                        if (r < bc.k - surv) {
+                            // Alias missing sys in reverse order to force non-trivial cycle swaps!
+                            outs[bc.k - 1u - r] = slots[cur];
+                        }
+                        ++cur;
+                    }
+                    int32_t drc = serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), pkt_cnt,
+                                                                  outs.data(), ws.ptr, ws.len);
+                    if (ovh == 0u && drc == SERVAL_STATUS_NEED_MORE_PACKETS) {
+                        // Rare B32 +0 rank deficiency (0.1-0.9%) -> allowed at +0, must succeed by +1/+2
+                        continue;
+                    }
+                    REQUIRE(drc == SERVAL_STATUS_OK);
+                    for (uint32_t i = 0u; i < bc.k; ++i) {
+                        REQUIRE(std::memcmp(outs[i], sp[i], 64u) == 0);
+                    }
+                }
+            }
+
+            // Non-borrowing +2 1-bit flip rejection & atomic out_buf preservation + g=22 multi-strip!
+            {
+                o.isa = SERVAL_V2_ISA_AUTO;
+                o.flags = 0u;
+                size_t nb_ws_sz = 0u;
+                REQUIRE(serval_fountain_v2_workspace_bytes(&o, &nb_ws_sz) == SERVAL_STATUS_OK);
+                AlignedBuf nb_ws, out_buf;
+                nb_ws.resize(nb_ws_sz);
+                out_buf.resize(static_cast<size_t>(bc.k) * 64u, 0x5Au);
+                const uint32_t pkt_cnt = bc.k + 2u;
+                std::vector<uint32_t> pids(pkt_cnt);
+                std::vector<uint8_t*> slots(pkt_cnt), outs(bc.k);
+                for (uint32_t i = 0u; i < bc.k; ++i) outs[i] = out_buf.ptr + static_cast<size_t>(i) * 64u;
+                uint32_t cur = 0u;
+                for (uint32_t i = 0u; i < surv; ++i) { pids[cur] = i; slots[cur] = const_cast<uint8_t*>(sp[i]); ++cur; }
+                for (uint32_t r = 0u; r < bc.k - surv + 2u; ++r) { pids[cur] = rids[r]; slots[cur] = rptrs[r]; ++cur; }
+                // Flip 1 bit in last repair -> MUST return INCONSISTENT_EQUATION and leave out_buf == 0x5A!
+                rptrs[bc.k - surv + 1u][33] ^= 0x08u;
+                REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), pkt_cnt,
+                                                        outs.data(), nb_ws.ptr, nb_ws.len) == SERVAL_STATUS_INCONSISTENT_EQUATION);
+                for (size_t b = 0u; b < out_buf.len; ++b) REQUIRE(out_buf.ptr[b] == 0x5Au);
+                rptrs[bc.k - surv + 1u][33] ^= 0x08u;
+                REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), pkt_cnt,
+                                                        outs.data(), nb_ws.ptr, nb_ws.len) == SERVAL_STATUS_OK);
+                for (uint32_t i = 0u; i < bc.k; ++i) REQUIRE(std::memcmp(outs[i], sp[i], 64u) == 0);
+            }
+
+            // Explicit g=22 multi-strip round-trip on B32_HEAVY (K=1024, S=64, row=1408 B)
+            if (bc.k == 1024u) {
+                serval_v2_options_t og{};
+                REQUIRE(serval_fountain_v2_config_default(&og, SERVAL_WIRE_V2_BLOCK_B32_HEAVY) == SERVAL_STATUS_OK);
+                og.k = 1024u;
+                og.packet_bytes = 64u;
+                og.stripe_group_count = 22u;
+                og.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
+                og.session_epoch = 12u;
+                for (uint32_t i = 0u; i < 32u; ++i) og.code_seed[i] = static_cast<uint8_t>(i * 11u + 7u);
+                const size_t rb = size_t{64u} * 22u;
+                size_t gws_sz = 0u;
+                REQUIRE(serval_fountain_v2_workspace_bytes(&og, &gws_sz) == SERVAL_STATUS_OK);
+                AlignedBuf gws, gsrc, grep, gslot;
+                gws.resize(gws_sz);
+                gsrc.resize(size_t{1024u} * rb);
+                for (size_t i = 0u; i < gsrc.len; ++i) gsrc.ptr[i] = static_cast<uint8_t>((i * 53u + 19u) & 0xFFu);
+                std::vector<const uint8_t*> gsp(1024u);
+                for (uint32_t i = 0u; i < 1024u; ++i) gsp[i] = gsrc.ptr + static_cast<size_t>(i) * rb;
+                const uint32_t gsurv = 10u;  // 99% loss (matching B32_HEAVY design regime!)
+                const uint32_t gneed = 1024u - gsurv + 2u;
+                grep.resize(static_cast<size_t>(gneed) * rb);
+                std::vector<uint32_t> grids(gneed);
+                std::vector<uint8_t*> grptrs(gneed);
+                for (uint32_t r = 0u; r < gneed; ++r) {
+                    grids[r] = 1024u + r;
+                    grptrs[r] = grep.ptr + static_cast<size_t>(r) * rb;
+                }
+                REQUIRE(serval_fountain_v2_encode_block(&og, gsp.data(), grids.data(), grptrs.data(),
+                                                        gneed, gws.ptr, gws.len) == SERVAL_STATUS_OK);
+                const uint32_t gpkt = 1026u;
+                gslot.resize(static_cast<size_t>(gpkt) * rb);
+                std::vector<uint32_t> gpids(gpkt);
+                std::vector<uint8_t*> gslots(gpkt), gouts(1024u);
+                uint32_t cur = 0u;
+                for (uint32_t i = 0u; i < gsurv; ++i) {
+                    gpids[cur] = i;
+                    gslots[cur] = gslot.ptr + static_cast<size_t>(cur) * rb;
+                    std::memcpy(gslots[cur], gsp[i], rb);
+                    gouts[i] = gslots[cur];
+                    ++cur;
+                }
+                for (uint32_t r = 0u; r < gneed; ++r) {
+                    gpids[cur] = grids[r];
+                    gslots[cur] = gslot.ptr + static_cast<size_t>(cur) * rb;
+                    std::memcpy(gslots[cur], grptrs[r], rb);
+                    if (r < 1024u - gsurv) gouts[gsurv + r] = gslots[cur];
+                    ++cur;
+                }
+                REQUIRE(serval_fountain_v2_decode_block(&og, gpids.data(), gslots.data(), gpkt,
+                                                        gouts.data(), gws.ptr, gws.len) == SERVAL_STATUS_OK);
+                for (uint32_t i = 0u; i < 1024u; ++i) REQUIRE(std::memcmp(gouts[i], gsp[i], rb) == 0);
+            }
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// [Test 10] R2 Dual-Review Regression Suite (All 5 P0s + 11 P1s Verified)
+// ============================================================================
+
+void test_10_r2_audit_regressions() {
+    std::printf("[Test 10] R2 Audit Regressions (PC slack, single-flag borrow, P32 u_cap & mid-loss, S-5 P0/P1)...\n");
+
+    // 10a. [M1-C1-R1-P1-1] BLOCK_PC encode with non-64B-aligned workspace slack (+1..+63 B)
+    {
+        serval_v2_options_t o{};
+        REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_PC) == SERVAL_STATUS_OK);
+        o.k = 1024u;
+        o.packet_bytes = 64u;
+        o.role = SERVAL_V2_ROLE_ENCODER;
+        for (uint32_t i = 0u; i < 32u; ++i) o.code_seed[i] = static_cast<uint8_t>(i * 3u + 1u);
+        size_t ws_sz = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+
+        AlignedBuf ws, src, rep;
+        ws.resize(ws_sz + 128u);
+        src.resize(size_t{1024u} * 64u);
+        rep.resize(size_t{1024u} * 64u);
+        for (size_t i = 0u; i < src.len; ++i) src.ptr[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+        std::vector<const uint8_t*> sp(1024u);
+        std::vector<uint32_t> rids(1024u);
+        std::vector<uint8_t*> rp(1024u);
+        for (uint32_t i = 0u; i < 1024u; ++i) {
+            sp[i] = src.ptr + static_cast<size_t>(i) * 64u;
+            rids[i] = 1024u + i;
+            rp[i] = rep.ptr + static_cast<size_t>(i) * 64u;
+        }
+        // Test every slack residue mod 64 (specifically including 1..63!)
+        for (size_t extra : {size_t{0u}, size_t{1u}, size_t{12u}, size_t{31u}, size_t{56u}, size_t{63u}}) {
+            REQUIRE(serval_fountain_v2_encode_block(
+                &o, sp.data(), rids.data(), rp.data(), 1024u, ws.ptr, ws_sz + extra) == SERVAL_STATUS_OK);
+        }
+    }
+
+    // 10b. [M1-C1-R1-P0-3] Single-flag BORROW_SOURCE or BORROW_REPAIR must stay non-borrowing!
+    {
+        auto check_single_flag_non_borrow = [&](uint32_t profile, uint32_t K, uint32_t S) {
+            serval_v2_options_t base{};
+            REQUIRE(serval_fountain_v2_config_default(&base, profile) == SERVAL_STATUS_OK);
+            base.k = K;
+            base.packet_bytes = S;
+            base.stripe_group_count = 1u;
+            base.session_epoch = 5u;
+            for (uint32_t i = 0u; i < 32u; ++i) base.code_seed[i] = static_cast<uint8_t>(i * 7u + 3u);
+
+            size_t nb_ws = 0u, full_b_ws = 0u;
+            base.flags = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&base, &nb_ws) == SERVAL_STATUS_OK);
+            base.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&base, &full_b_ws) == SERVAL_STATUS_OK);
+            REQUIRE(nb_ws > full_b_ws);
+
+            AlignedBuf ws, src, rep, rep_snap, out;
+            ws.resize(nb_ws);
+            src.resize(static_cast<size_t>(K) * S);
+            for (size_t i = 0u; i < src.len; ++i) src.ptr[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+            std::vector<const uint8_t*> sp(K);
+            for (uint32_t i = 0u; i < K; ++i) sp[i] = src.ptr + static_cast<size_t>(i) * S;
+
+            const uint32_t surv = K / 2u;
+            const uint32_t nrep = K - surv + 2u;
+            rep.resize(static_cast<size_t>(nrep) * S);
+            rep_snap.resize(rep.len);
+            std::vector<uint32_t> rids(nrep);
+            std::vector<uint8_t*> rp(nrep);
+            for (uint32_t r = 0u; r < nrep; ++r) {
+                rids[r] = K + r;
+                rp[r] = rep.ptr + static_cast<size_t>(r) * S;
+            }
+            base.flags = 0u;
+            REQUIRE(serval_fountain_v2_encode_block(&base, sp.data(), rids.data(), rp.data(), nrep,
+                                                    ws.ptr, ws.len) == SERVAL_STATUS_OK);
+            std::memcpy(rep_snap.ptr, rep.ptr, rep.len);
+
+            for (uint32_t sflag : {uint32_t{SERVAL_V2_FLAG_BORROW_SOURCE}, uint32_t{SERVAL_V2_FLAG_BORROW_REPAIR}}) {
+                serval_v2_options_t o = base;
+                o.flags = sflag;
+                size_t sf_ws = 0u;
+                REQUIRE(serval_fountain_v2_workspace_bytes(&o, &sf_ws) == SERVAL_STATUS_OK);
+                REQUIRE(sf_ws == nb_ws);
+
+                // Pass exact pkt_count == K slots (NO K..K+1 spare slots — would ASan OOB if misclassified!)
+                const uint32_t pkt_cnt = (profile == SERVAL_WIRE_V2_BLOCK_B32_HEAVY) ? (K + 1u) : K;
+                std::vector<uint32_t> pids(pkt_cnt);
+                std::vector<uint8_t*> slots(pkt_cnt);
+                for (uint32_t i = 0u; i < surv; ++i) {
+                    pids[i] = i * 2u;
+                    slots[i] = const_cast<uint8_t*>(sp[i * 2u]);
+                }
+                for (uint32_t r = 0u; r < pkt_cnt - surv; ++r) {
+                    pids[surv + r] = rids[r];
+                    slots[surv + r] = rp[r];
+                }
+                out.resize(static_cast<size_t>(K) * S, 0xCCu);
+                std::vector<uint8_t*> outs(K);
+                for (uint32_t i = 0u; i < K; ++i) outs[i] = out.ptr + static_cast<size_t>(i) * S;
+                REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), pkt_cnt,
+                                                        outs.data(), ws.ptr, ws.len) == SERVAL_STATUS_OK);
+                for (uint32_t i = 0u; i < K; ++i) REQUIRE(std::memcmp(outs[i], sp[i], S) == 0);
+                // Repair buffers MUST remain 100% untouched (not borrowed)!
+                REQUIRE(std::memcmp(rep.ptr, rep_snap.ptr, rep.len) == 0);
+            }
+        };
+        check_single_flag_non_borrow(SERVAL_WIRE_V2_BLOCK_P32, 1024u, 64u);
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        check_single_flag_non_borrow(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, 64u, 64u);
+        check_single_flag_non_borrow(SERVAL_WIRE_V2_BLOCK_B32_HEAVY, 1024u, 64u);
+        check_single_flag_non_borrow(SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT, 128u, 64u);
+#endif
+    }
+
+    // 10c. [M1-C1-Carbon-P0-1] BLOCK_P32 K=1024 100% loss exact ws_bytes across u_cap sweep
+    {
+        serval_v2_options_t o{};
+        REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_P32) == SERVAL_STATUS_OK);
+        o.k = 1024u;
+        o.packet_bytes = 64u;
+        o.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
+        for (uint32_t i = 0u; i < 32u; ++i) o.code_seed[i] = static_cast<uint8_t>(i * 5u + 9u);
+
+        AlignedBuf src, rep;
+        src.resize(size_t{1024u} * 64u);
+        rep.resize(size_t{1026u} * 64u);
+        for (size_t i = 0u; i < src.len; ++i) src.ptr[i] = static_cast<uint8_t>((i * 17u + 3u) & 0xFFu);
+        std::vector<const uint8_t*> sp(1024u);
+        std::vector<uint32_t> rids(1026u);
+        std::vector<uint8_t*> rp(1026u);
+        for (uint32_t i = 0u; i < 1024u; ++i) sp[i] = src.ptr + static_cast<size_t>(i) * 64u;
+        for (uint32_t r = 0u; r < 1026u; ++r) { rids[r] = 1024u + r; rp[r] = rep.ptr + static_cast<size_t>(r) * 64u; }
+
+        size_t enc_ws_sz = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &enc_ws_sz) == SERVAL_STATUS_OK);
+        AlignedBuf enc_ws; enc_ws.resize(enc_ws_sz);
+        REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids.data(), rp.data(), 1026u,
+                                                enc_ws.ptr, enc_ws.len) == SERVAL_STATUS_OK);
+
+        for (uint32_t ucap : {0u, 144u, 160u, 176u, 192u, 256u, 512u}) {
+            o.u_cap = ucap;
+            size_t ws_sz = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+            AlignedBuf ws, slot_b;
+            ws.resize(ws_sz);
+            slot_b.resize(size_t{1026u} * 64u);
+            std::memcpy(slot_b.ptr, rep.ptr, size_t{1026u} * 64u);
+            std::vector<uint8_t*> slots(1026u), outs(1024u);
+            for (uint32_t i = 0u; i < 1026u; ++i) slots[i] = slot_b.ptr + static_cast<size_t>(i) * 64u;
+            for (uint32_t i = 0u; i < 1024u; ++i) outs[i] = slots[i];
+            const serval_status_t st = serval_fountain_v2_decode_block(
+                &o, rids.data(), slots.data(), 1026u, outs.data(), ws.ptr, ws.len);
+            REQUIRE(st == SERVAL_STATUS_OK);
+            for (uint32_t i = 0u; i < 1024u; ++i) REQUIRE(std::memcmp(outs[i], sp[i], 64u) == 0);
+        }
+    }
+
+    // 10d. [M1-C1-Carbon-P0-2] BLOCK_P32 mid-loss IID & alternating/interleaved matrix (K=1024, 4096, 16384)
+    {
+        struct MidCase { uint32_t k; uint32_t s; uint32_t u_cap; uint32_t loss_pct; bool interleaved; };
+        const MidCase cases[] = {
+            { 1024u,   64u,   0u, 50u, true  },  // Carbon exact K=1024 50% interleaved with config_default (u_cap=0)!
+            { 1024u,   64u,   0u, 10u, false },
+            { 1024u,   64u,   0u, 30u, false },
+            { 1024u,   64u,   0u, 50u, false },
+            { 1024u,   64u,   0u, 70u, false },
+            { 1024u,   64u,   0u, 90u, false },
+            { 1024u,   64u,   0u, 99u, false },
+            { 4096u, 1408u,   0u, 50u, false },  // Carbon exact bench_serval_v2 --suite p32 --k 4096 --s 1408 --loss 50!
+            { 4096u,   64u,   0u, 50u, true  },
+            { 4096u,   64u,   0u, 35u, false },
+            { 4096u,   64u,   0u, 65u, false },
+            {16384u,   64u,   0u, 50u, false },
+            {16384u,   64u,   0u, 50u, true  },
+        };
+        for (const auto& mc : cases) {
+            serval_v2_options_t o{};
+            REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_P32) == SERVAL_STATUS_OK);
+            o.k = mc.k;
+            o.packet_bytes = mc.s;
+            o.u_cap = mc.u_cap;
+            o.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
+            o.session_epoch = 1u;
+            for (uint32_t i = 0u; i < 32u; ++i) o.code_seed[i] = static_cast<uint8_t>(i * 13u + 1u);
+
+            size_t ws_sz = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+            const size_t stride = (static_cast<size_t>(mc.s) + 63u) & ~size_t{63u};
+            AlignedBuf ws, src, slot_b;
+            ws.resize(ws_sz);
+            src.resize(static_cast<size_t>(mc.k) * stride);
+            for (size_t i = 0u; i < src.len; ++i) src.ptr[i] = static_cast<uint8_t>((i * 43u + 17u) & 0xFFu);
+            std::vector<const uint8_t*> sp(mc.k);
+            for (uint32_t i = 0u; i < mc.k; ++i) sp[i] = src.ptr + static_cast<size_t>(i) * stride;
+
+            std::vector<uint8_t> lost(mc.k, 0u);
+            uint32_t lost_cnt = 0u;
+            if (mc.interleaved) {
+                for (uint32_t i = 0u; i < mc.k; i += 2u) { lost[i] = 1u; ++lost_cnt; }
+            } else {
+                const uint32_t want = (mc.k * mc.loss_pct + 50u) / 100u;
+                std::vector<uint32_t> perm(mc.k);
+                for (uint32_t i = 0u; i < mc.k; ++i) perm[i] = i;
+                TestRng prng(UINT64_C(0x53455256414C3030) ^ mc.k ^ (uint64_t{mc.loss_pct} << 20));
+                for (uint32_t i = 0u; i < want; ++i) {
+                    const uint32_t j = i + static_cast<uint32_t>(prng.next_u64() % (mc.k - i));
+                    const uint32_t t = perm[i]; perm[i] = perm[j]; perm[j] = t;
+                    lost[perm[i]] = 1u;
+                }
+                lost_cnt = want;
+            }
+            const uint32_t rep_cnt = lost_cnt;
+            std::vector<uint32_t> rids(rep_cnt);
+            AlignedBuf rep; rep.resize(static_cast<size_t>(rep_cnt) * stride);
+            std::vector<uint8_t*> rp(rep_cnt);
+            for (uint32_t r = 0u; r < rep_cnt; ++r) {
+                rids[r] = mc.k + r;
+                rp[r] = rep.ptr + static_cast<size_t>(r) * stride;
+            }
+            REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids.data(), rp.data(), rep_cnt,
+                                                    ws.ptr, ws.len) == SERVAL_STATUS_OK);
+
+            slot_b.resize(static_cast<size_t>(mc.k + 2u) * stride);
+            std::vector<uint32_t> pids(mc.k);
+            std::vector<uint8_t*> slots(mc.k + 2u), outs(mc.k);
+            for (uint32_t i = 0u; i < mc.k + 2u; ++i) slots[i] = slot_b.ptr + static_cast<size_t>(i) * stride;
+            uint32_t cur = 0u;
+            for (uint32_t i = 0u; i < mc.k; ++i) {
+                if (!lost[i]) {
+                    pids[cur] = i;
+                    std::memcpy(slots[cur], sp[i], mc.s);
+                    outs[i] = slots[cur];
+                    ++cur;
+                }
+            }
+            uint32_t r_cur = 0u;
+            for (uint32_t i = 0u; i < mc.k; ++i) {
+                if (lost[i]) {
+                    pids[cur] = rids[r_cur];
+                    std::memcpy(slots[cur], rp[r_cur], mc.s);
+                    outs[i] = slots[cur];
+                    ++cur;
+                    ++r_cur;
+                }
+            }
+            REQUIRE(cur == mc.k);
+            const serval_status_t st = serval_fountain_v2_decode_block(
+                &o, pids.data(), slots.data(), mc.k, outs.data(), ws.ptr, ws.len);
+            REQUIRE(st == SERVAL_STATUS_OK);
+            for (uint32_t i = 0u; i < mc.k; ++i) REQUIRE(std::memcmp(outs[i], sp[i], mc.s) == 0);
+        }
+        std::printf("  [OK] P32 mid-loss IID & interleaved matrix (K=1024, 4096@1408B, 16384): 13/13 PASS!\n");
+    }
+
+    // 10e. [M1-C1-Carbon-P1-1] & [M1-C1-R1-P1-3] Borrowing 64B alignment + metadata overlap rejection
+    {
+        auto check_align_and_meta = [&](uint32_t profile, uint32_t K, uint32_t S) {
+            serval_v2_options_t o{};
+            REQUIRE(serval_fountain_v2_config_default(&o, profile) == SERVAL_STATUS_OK);
+            o.k = K;
+            o.packet_bytes = S;
+            o.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
+            size_t ws_sz = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+            AlignedBuf ws, slot_b, out_b;
+            ws.resize(ws_sz);
+            const size_t nslots = static_cast<size_t>(K) + 2u;
+            slot_b.resize(nslots * 128u + 128u);
+            out_b.resize(static_cast<size_t>(K) * 128u + 128u);
+            std::vector<uint32_t> pids(K);
+            std::vector<uint8_t*> slots(nslots), outs(K);
+            for (uint32_t i = 0u; i < K; ++i) pids[i] = i;
+            for (size_t i = 0u; i < nslots; ++i) slots[i] = slot_b.ptr + i * 128u;
+            for (uint32_t i = 0u; i < K; ++i) outs[i] = out_b.ptr + static_cast<size_t>(i) * 128u;
+
+            // Unaligned pkt_slots[0] in borrowing mode -> BAD_ALIGNMENT
+            slots[0] = slot_b.ptr + 8u;
+            REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), K, outs.data(),
+                                                    ws.ptr, ws.len) == SERVAL_STATUS_BAD_ALIGNMENT);
+            slots[0] = slot_b.ptr;
+
+            // Unaligned out_sources[0] in borrowing mode -> BAD_ALIGNMENT
+            outs[0] = out_b.ptr + 8u;
+            REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), K, outs.data(),
+                                                    ws.ptr, ws.len) == SERVAL_STATUS_BAD_ALIGNMENT);
+            outs[0] = out_b.ptr;
+
+            // Metadata overlap: out_sources[0] overlapping pkt_ids -> INVALID_ARGUMENT (non-borrow too!)
+            o.flags = 0u;
+            size_t nb_ws_sz = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&o, &nb_ws_sz) == SERVAL_STATUS_OK);
+            AlignedBuf nb_ws; nb_ws.resize(nb_ws_sz);
+            outs[0] = reinterpret_cast<uint8_t*>(pids.data());
+            REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), K, outs.data(),
+                                                    nb_ws.ptr, nb_ws.len) == SERVAL_STATUS_INVALID_ARGUMENT);
+            outs[0] = out_b.ptr;
+
+            // Encode metadata overlap: out_repairs[0] overlapping repair_ids -> INVALID_ARGUMENT
+            std::vector<const uint8_t*> sp(K);
+            for (uint32_t i = 0u; i < K; ++i) sp[i] = slots[i];
+            std::vector<uint32_t> rids(16u, K);
+            for (uint32_t r = 0u; r < 16u; ++r) rids[r] = K + r;
+            uint8_t* rp_bad[1] = { reinterpret_cast<uint8_t*>(rids.data()) };
+            REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids.data(), rp_bad, 1u,
+                                                    nb_ws.ptr, nb_ws.len) == SERVAL_STATUS_INVALID_ARGUMENT);
+        };
+        check_align_and_meta(SERVAL_WIRE_V2_BLOCK_P32, 1024u, 64u);
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        check_align_and_meta(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, 64u, 64u);
+        check_align_and_meta(SERVAL_WIRE_V2_BLOCK_B32_HEAVY, 1024u, 64u);
+        check_align_and_meta(SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT, 64u, 64u);
+#endif
+    }
+
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    // 10f. [M1-C1-R1-P0-1] 102 BLOCK_B32_HEAVY sub-64B packet sizes (S = 8..56, 64, 72, 128 B)
+    {
+        for (uint32_t S : {8u, 16u, 24u, 32u, 40u, 48u, 56u, 64u, 72u, 128u}) {
+            serval_v2_options_t o{};
+            REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_B32_HEAVY) == SERVAL_STATUS_OK);
+            o.k = 1024u;
+            o.packet_bytes = S;
+            o.stripe_group_count = 1u;
+            o.session_epoch = 7u;
+            for (uint32_t i = 0u; i < 32u; ++i) o.code_seed[i] = static_cast<uint8_t>(i * 3u + S);
+
+            o.flags = 0u;
+            size_t nb_ws_sz = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&o, &nb_ws_sz) == SERVAL_STATUS_OK);
+            AlignedBuf ws, src, rep, out;
+            ws.resize(nb_ws_sz);
+            src.resize(size_t{1024u} * S);
+            for (size_t i = 0u; i < src.len; ++i) src.ptr[i] = static_cast<uint8_t>((i * 61u + S) & 0xFFu);
+            std::vector<const uint8_t*> sp(1024u);
+            for (uint32_t i = 0u; i < 1024u; ++i) sp[i] = src.ptr + static_cast<size_t>(i) * S;
+
+            const uint32_t surv = 16u;
+            const uint32_t nrep = 1024u - surv + 2u;
+            rep.resize(static_cast<size_t>(nrep) * S);
+            std::vector<uint32_t> rids(nrep);
+            std::vector<uint8_t*> rp(nrep);
+            for (uint32_t r = 0u; r < nrep; ++r) { rids[r] = 1024u + r; rp[r] = rep.ptr + static_cast<size_t>(r) * S; }
+            REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids.data(), rp.data(), nrep,
+                                                    ws.ptr, ws.len) == SERVAL_STATUS_OK);
+
+            std::vector<uint32_t> pids(1026u);
+            std::vector<uint8_t*> slots(1026u), outs(1024u);
+            out.resize(size_t{1024u} * S, 0x77u);
+            for (uint32_t i = 0u; i < 1024u; ++i) outs[i] = out.ptr + static_cast<size_t>(i) * S;
+            uint32_t cur = 0u;
+            for (uint32_t i = 0u; i < surv; ++i) { pids[cur] = i; slots[cur] = const_cast<uint8_t*>(sp[i]); ++cur; }
+            for (uint32_t r = 0u; r < nrep; ++r) { pids[cur] = rids[r]; slots[cur] = rp[r]; ++cur; }
+            REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), 1026u,
+                                                    outs.data(), ws.ptr, ws.len) == SERVAL_STATUS_OK);
+            for (uint32_t i = 0u; i < 1024u; ++i) REQUIRE(std::memcmp(outs[i], sp[i], S) == 0);
+        }
+        std::printf("  [OK] B32_HEAVY sub-64B & >64B sweep (S=8..128 B): 10/10 bit-exact!\n");
+    }
+
+    // 10g. [M1-C1-R1-P0-2] 101/102/103 borrowing mode must reject surviving out_sources[s] aliasing repair slot
+    {
+        for (uint32_t prof : {uint32_t{SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL},
+                              uint32_t{SERVAL_WIRE_V2_BLOCK_B32_HEAVY},
+                              uint32_t{SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT}}) {
+            const uint32_t K = (prof == SERVAL_WIRE_V2_BLOCK_B32_HEAVY) ? 1024u : 64u;
+            serval_v2_options_t o{};
+            REQUIRE(serval_fountain_v2_config_default(&o, prof) == SERVAL_STATUS_OK);
+            o.k = K;
+            o.packet_bytes = 64u;
+            o.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
+            size_t ws_sz = 0u;
+            REQUIRE(serval_fountain_v2_workspace_bytes(&o, &ws_sz) == SERVAL_STATUS_OK);
+            AlignedBuf ws, slot_b, out_b;
+            ws.resize(ws_sz);
+            slot_b.resize(static_cast<size_t>(K) * 64u);
+            out_b.resize(static_cast<size_t>(K) * 64u);
+            std::vector<uint32_t> pids(K);
+            std::vector<uint8_t*> slots(K), outs(K);
+            // Surviving: 0 and 2..K-1; missing: 1; repair K in slot 1!
+            for (uint32_t i = 0u; i < K; ++i) {
+                pids[i] = (i == 1u) ? K : i;
+                slots[i] = slot_b.ptr + static_cast<size_t>(i) * 64u;
+                outs[i] = out_b.ptr + static_cast<size_t>(i) * 64u;
+            }
+            // Surviving systematic output 0 aliases repair slot 1 -> MUST be rejected!
+            outs[0] = slots[1];
+            REQUIRE(serval_fountain_v2_decode_block(&o, pids.data(), slots.data(), K, outs.data(),
+                                                    ws.ptr, ws.len) == SERVAL_STATUS_INVALID_ARGUMENT);
+        }
+    }
+
+    // 10h. [M1-C1-R1-P1-9] Profile 103 non-borrowing RAM == 295,936 B (1.12890625x) exact & 100%-loss decode!
+    {
+        serval_v2_options_t o{};
+        REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT) == SERVAL_STATUS_OK);
+        o.k = 4096u;
+        o.packet_bytes = 64u;
+        o.stripe_group_count = 1u;
+        o.flags = 0u;
+        size_t nb_ws = 0u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &nb_ws) == SERVAL_STATUS_OK);
+        REQUIRE(nb_ws == 295936u);  // 33,792 + 4096*64 == 1.12890625x EXACT!
+
+        // Full 100%-loss non-borrowing decode at K=128 with exact k*row_bytes staging (no +2 slack)
+        o.k = 128u;
+        REQUIRE(serval_fountain_v2_workspace_bytes(&o, &nb_ws) == SERVAL_STATUS_OK);
+        AlignedBuf ws, src, rep, out;
+        ws.resize(nb_ws);
+        src.resize(size_t{128u} * 64u);
+        rep.resize(size_t{130u} * 64u);
+        out.resize(size_t{128u} * 64u);
+        for (size_t i = 0u; i < src.len; ++i) src.ptr[i] = static_cast<uint8_t>((i * 19u + 5u) & 0xFFu);
+        std::vector<const uint8_t*> sp(128u);
+        std::vector<uint32_t> rids(130u);
+        std::vector<uint8_t*> rp(130u), outs(128u);
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            sp[i] = src.ptr + static_cast<size_t>(i) * 64u;
+            outs[i] = out.ptr + static_cast<size_t>(i) * 64u;
+        }
+        for (uint32_t r = 0u; r < 130u; ++r) { rids[r] = 128u + r; rp[r] = rep.ptr + static_cast<size_t>(r) * 64u; }
+        REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids.data(), rp.data(), 130u,
+                                                ws.ptr, ws.len) == SERVAL_STATUS_OK);
+        REQUIRE(serval_fountain_v2_decode_block(&o, rids.data(), rp.data(), 130u, outs.data(),
+                                                ws.ptr, ws.len) == SERVAL_STATUS_OK);
+        for (uint32_t i = 0u; i < 128u; ++i) REQUIRE(std::memcmp(outs[i], sp[i], 64u) == 0);
+    }
+#endif
+    std::printf("  [OK] All R2 Audit Regressions PASSED!\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1777,10 +3035,13 @@ int main() {
     test_5_memory_budgets();
     test_6_e2e_public_api_matrix();
     test_7_abi_contracts_and_corruption();
+    test_8_block_p32_kats_ram_and_parity();
+    test_9_s5_experimental_profiles_and_g_batching();
+    test_10_r2_audit_regressions();
     std::printf("ALL SERVAL V2 FOUNTAIN SHARED-LIB TESTS PASSED (%llu assertions verified).\n",
                 static_cast<unsigned long long>(g_checks));
 #else
-    std::printf("=== Serval v2 Mode-1 Fountain (PC6/PC5 S-4a) Test Suite (host=%s) ===\n",
+    std::printf("=== Serval v2 Mode-1 Fountain (PC6/PC5 S-4a + P32 S-4b + S-5) Test Suite (host=%s) ===\n",
                 serval_host_max_isa_name());
     test_1_prf_and_precode_kats();
     test_2_krylov_pencil_corpus();
@@ -1789,6 +3050,9 @@ int main() {
     test_5_memory_budgets();
     test_6_e2e_public_api_matrix();
     test_7_abi_contracts_and_corruption();
+    test_8_block_p32_kats_ram_and_parity();
+    test_9_s5_experimental_profiles_and_g_batching();
+    test_10_r2_audit_regressions();
     std::printf("ALL SERVAL V2 FOUNTAIN TESTS PASSED (%llu assertions verified).\n",
                 static_cast<unsigned long long>(g_checks));
 #endif

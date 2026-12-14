@@ -19,6 +19,17 @@ option(CHEETAH_RATELESS_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_RATELESS_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 option(CHEETAH_RATELESS_NEON_TARGET_SPECIFIC
        "Compile NEON leaf TUs with the inherited target flags (e.g. +sha3) instead of the portable ARMv8.0-A baseline" OFF)
+set(SERVAL_PGO_MODE "OFF" CACHE STRING
+    "Deterministic Multi-ISA -fno-lto PGO mode: OFF, GENERATE (or GEN), or USE")
+set_property(CACHE SERVAL_PGO_MODE PROPERTY STRINGS OFF GENERATE GEN USE)
+set(SERVAL_PGO_DIR "${CMAKE_BINARY_DIR}/pgo_data" CACHE PATH
+    "Directory for GCC .gcda or Clang .profraw/merged.profdata PGO profiles")
+set(SERVAL_PGO_PROFILE "" CACHE FILEPATH
+    "Optional explicit Clang .profdata file for SERVAL_PGO_MODE=USE (defaults to ${SERVAL_PGO_DIR}/merged.profdata)")
+option(SERVAL_PGO_EXCLUDE_ZMM_LEAVES
+       "Exclude AVX-512 / AVX-512+GFNI ZMM leaf TUs from PGO instrumentation/use (prevents PGO ZMM stack spills)" ON)
+option(SERVAL_BUILD_PGO_TRAIN
+       "Build the deterministic multi-ISA PGO trainer (tools/pgo_train_serval.cpp)" OFF)
 
 # Single effective test switch: BUILD_TESTING=OFF (from include(CTest)) disables ALL
 # cheetah-rateless test targets, including those created by optional fragments
@@ -634,6 +645,22 @@ target_link_libraries(cheetah_rateless PUBLIC Threads::Threads)
 # ----------------------------------------------------------------------------
 # Modular Helpers for Sub-Components (zero edits to CMakeLists.txt needed)
 # ----------------------------------------------------------------------------
+set_property(GLOBAL PROPERTY _SERVAL_PGO_ALL_SOURCES "")
+set_property(GLOBAL PROPERTY _SERVAL_PGO_AVX512_SOURCES "")
+
+function(_serval_disable_ipo_all_configs target_name)
+    if(NOT TARGET "${target_name}")
+        return()
+    endif()
+    set_target_properties("${target_name}" PROPERTIES
+        INTERPROCEDURAL_OPTIMIZATION OFF
+        INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF
+        INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
+        INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF
+        INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL OFF
+    )
+endfunction()
+
 function(cheetah_rateless_add_sources)
     cmake_parse_arguments(ARG "" "ISA" "" ${ARGN})
     if(NOT ARG_ISA)
@@ -697,6 +724,10 @@ function(cheetah_rateless_add_sources)
     endif()
 
     target_sources(cheetah_rateless PRIVATE ${ARG_UNPARSED_ARGUMENTS})
+    set_property(GLOBAL APPEND PROPERTY _SERVAL_PGO_ALL_SOURCES ${ARG_UNPARSED_ARGUMENTS})
+    if(ARG_ISA STREQUAL "AVX512" OR ARG_ISA STREQUAL "AVX512_GFNI")
+        set_property(GLOBAL APPEND PROPERTY _SERVAL_PGO_AVX512_SOURCES ${ARG_UNPARSED_ARGUMENTS})
+    endif()
     if(_isa_flags)
         set_source_files_properties(${ARG_UNPARSED_ARGUMENTS} PROPERTIES
             COMPILE_OPTIONS "${_isa_flags}"
@@ -923,6 +954,236 @@ if(CHEETAH_RATELESS_BUILD_EXAMPLES)
     if(_cr_has_stream_impl)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/stream_example.cpp")
             cheetah_rateless_add_example(stream_example examples/stream_example.cpp)
+        endif()
+    endif()
+endif()
+
+# ----------------------------------------------------------------------------
+# Deterministic Multi-ISA -fno-lto PGO Configuration & PGO Trainer Target
+#   - Zero added compiler/linker flags when SERVAL_PGO_MODE=OFF (default).
+#   - Strict -fno-lto per-TU ISA isolation; GCC 13 (.gcda + -dumpbase) vs
+#     Clang 20 (.profraw / merged.profdata, zero GCC-only flags on Clang).
+#   - Optional SERVAL_PGO_EXCLUDE_ZMM_LEAVES=ON excludes AVX-512 ZMM leaves.
+# ----------------------------------------------------------------------------
+string(TOUPPER "${SERVAL_PGO_MODE}" _serval_pgo_mode)
+if(_serval_pgo_mode STREQUAL "GEN")
+    set(_serval_pgo_mode "GENERATE")
+endif()
+if(NOT _serval_pgo_mode MATCHES "^(OFF|GENERATE|USE)$")
+    message(FATAL_ERROR
+        "Invalid SERVAL_PGO_MODE='${SERVAL_PGO_MODE}'; expected OFF, GENERATE (or GEN), or USE")
+endif()
+
+if((SERVAL_BUILD_PGO_TRAIN OR _serval_pgo_mode STREQUAL "GENERATE") AND
+   TARGET serval_c AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pgo_train_serval.cpp")
+    add_executable(pgo_train_serval tools/pgo_train_serval.cpp)
+    set_target_properties(pgo_train_serval PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_definitions(pgo_train_serval PRIVATE
+        ${CHEETAH_RATELESS_ISA_DEFINES}
+        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+        SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+    )
+    target_compile_options(pgo_train_serval PRIVATE
+        ${CHEETAH_RATELESS_COMMON_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
+    )
+    target_link_libraries(pgo_train_serval PRIVATE serval::serval_c serval::serval)
+endif()
+
+if(NOT _serval_pgo_mode STREQUAL "OFF")
+    get_property(_serval_is_multiconfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(_serval_is_multiconfig)
+        message(FATAL_ERROR
+            "SERVAL_PGO_MODE=${_serval_pgo_mode} requires a single-config generator (e.g. Ninja or Unix Makefiles); "
+            "multi-config generators share one SERVAL_PGO_DIR across configs and collide profile data")
+    endif()
+
+    set(_serval_pgo_is_gcc FALSE)
+    set(_serval_pgo_is_clang FALSE)
+    if(MSVC)
+        message(FATAL_ERROR
+            "SERVAL_PGO_MODE=${_serval_pgo_mode} is supported only with GCC or Clang (not MSVC/clang-cl)")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(_serval_pgo_is_gcc TRUE)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
+        set(_serval_pgo_is_clang TRUE)
+    else()
+        message(FATAL_ERROR
+            "SERVAL_PGO_MODE=${_serval_pgo_mode} requires GCC or Clang (got CMAKE_CXX_COMPILER_ID='${CMAKE_CXX_COMPILER_ID}')")
+    endif()
+
+    set(_serval_pgo_dir "")
+    if(NOT "${SERVAL_PGO_DIR}" STREQUAL "")
+        set(_serval_pgo_dir "${SERVAL_PGO_DIR}")
+        cmake_path(ABSOLUTE_PATH _serval_pgo_dir BASE_DIRECTORY "${CMAKE_BINARY_DIR}" NORMALIZE)
+    endif()
+    set(_serval_pgo_profile "")
+
+    if(_serval_pgo_mode STREQUAL "GENERATE")
+        if("${_serval_pgo_dir}" STREQUAL "")
+            message(FATAL_ERROR
+                "SERVAL_PGO_MODE=GENERATE requires -DSERVAL_PGO_DIR=<path>")
+        endif()
+        file(MAKE_DIRECTORY "${_serval_pgo_dir}")
+    elseif(_serval_pgo_mode STREQUAL "USE")
+        if(_serval_pgo_is_gcc)
+            if("${_serval_pgo_dir}" STREQUAL "" OR NOT IS_DIRECTORY "${_serval_pgo_dir}")
+                message(FATAL_ERROR
+                    "SERVAL_PGO_MODE=USE (GCC) requires an existing -DSERVAL_PGO_DIR=<dir> containing .gcda files (got '${_serval_pgo_dir}')")
+            endif()
+            file(GLOB_RECURSE _serval_pgo_gcda_files CONFIGURE_DEPENDS "${_serval_pgo_dir}/*.gcda")
+            if(NOT _serval_pgo_gcda_files)
+                message(FATAL_ERROR
+                    "SERVAL_PGO_MODE=USE (GCC): no .gcda profile files found in '${_serval_pgo_dir}'. "
+                    "Run pgo_train_serval from a SERVAL_PGO_MODE=GENERATE build first.")
+            endif()
+        elseif(_serval_pgo_is_clang)
+            if(NOT "${SERVAL_PGO_PROFILE}" STREQUAL "")
+                set(_serval_pgo_profile "${SERVAL_PGO_PROFILE}")
+                cmake_path(ABSOLUTE_PATH _serval_pgo_profile BASE_DIRECTORY "${CMAKE_BINARY_DIR}" NORMALIZE)
+            elseif(NOT "${_serval_pgo_dir}" STREQUAL "")
+                set(_serval_pgo_profile "${_serval_pgo_dir}/merged.profdata")
+            else()
+                message(FATAL_ERROR
+                    "SERVAL_PGO_MODE=USE (Clang) requires -DSERVAL_PGO_DIR=<dir> (with merged.profdata) or -DSERVAL_PGO_PROFILE=<file.profdata>")
+            endif()
+            if(NOT EXISTS "${_serval_pgo_profile}" OR IS_DIRECTORY "${_serval_pgo_profile}")
+                message(FATAL_ERROR
+                    "SERVAL_PGO_MODE=USE (Clang): profile file not found: '${_serval_pgo_profile}'. "
+                    "Merge raw profiles first with: llvm-profdata-20 merge -output=\"${_serval_pgo_profile}\" \"${_serval_pgo_dir}\"/*.profraw")
+            endif()
+        endif()
+    endif()
+
+    get_property(_serval_pgo_sources GLOBAL PROPERTY _SERVAL_PGO_ALL_SOURCES)
+    if(_serval_pgo_sources)
+        list(REMOVE_DUPLICATES _serval_pgo_sources)
+    endif()
+    if(NOT SERVAL_ENABLE_EXPERIMENTAL_V2)
+        # Experimental-only TUs are unreachable when SERVAL_ENABLE_EXPERIMENTAL_V2=OFF
+        # and are excluded from PGO instrumentation so GCC -Werror=missing-profile stays strict.
+        list(REMOVE_ITEM _serval_pgo_sources
+            src/internal/v2_fountain/v2_fountain_s5.cpp
+            src/internal/v2_stream/t64_stream.cpp
+        )
+    endif()
+    if(SERVAL_PGO_EXCLUDE_ZMM_LEAVES)
+        get_property(_serval_pgo_avx512_sources GLOBAL PROPERTY _SERVAL_PGO_AVX512_SOURCES)
+        if(_serval_pgo_avx512_sources)
+            list(REMOVE_ITEM _serval_pgo_sources ${_serval_pgo_avx512_sources})
+        endif()
+    endif()
+
+    set(_serval_pgo_src_flags "")
+    set(_serval_pgo_runtime_link_flags "")
+    set(_serval_pgo_link_private_flags "")
+    if(_serval_pgo_is_gcc)
+        if(_serval_pgo_mode STREQUAL "GENERATE")
+            set(_serval_pgo_src_flags
+                "-fprofile-generate=${_serval_pgo_dir}"
+                "-fprofile-update=atomic"
+                "-fprofile-prefix-path=${CMAKE_BINARY_DIR}"
+            )
+            set(_serval_pgo_runtime_link_flags "-fprofile-generate=${_serval_pgo_dir}")
+            set(_serval_pgo_link_private_flags "-fno-lto" "${_serval_pgo_runtime_link_flags}")
+        else()
+            set(_serval_pgo_src_flags
+                "-fprofile-use=${_serval_pgo_dir}"
+                "-fprofile-correction"
+                "-fprofile-prefix-path=${CMAKE_BINARY_DIR}"
+                "-Werror=missing-profile"
+                "-Werror=coverage-mismatch"
+            )
+            set(_serval_pgo_link_private_flags "-fno-lto")
+        endif()
+    elseif(_serval_pgo_is_clang)
+        if(_serval_pgo_mode STREQUAL "GENERATE")
+            set(_serval_pgo_src_flags
+                "-fprofile-instr-generate=${_serval_pgo_dir}/%p_%m.profraw"
+                "-fprofile-update=atomic"
+            )
+            set(_serval_pgo_runtime_link_flags "-fprofile-instr-generate")
+            set(_serval_pgo_link_private_flags "-fno-lto" "${_serval_pgo_runtime_link_flags}")
+        else()
+            set(_serval_pgo_src_flags
+                "-fprofile-instr-use=${_serval_pgo_profile}"
+                "-Werror=profile-instr-out-of-date"
+            )
+            set(_serval_pgo_link_private_flags "-fno-lto")
+        endif()
+    endif()
+
+    # Scope source PGO flags strictly to cheetah_rateless (so test_stream compiling
+    # stream_decoder.cpp with CHEETAH_STREAM_DECODER_TEST_DIAG=1 never clashes).
+    set(_serval_pgo_genex_flags "")
+    foreach(_pgo_f IN LISTS _serval_pgo_src_flags)
+        list(APPEND _serval_pgo_genex_flags
+            "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,cheetah_rateless>:${_pgo_f}>"
+        )
+    endforeach()
+
+    if(_serval_pgo_is_gcc)
+        foreach(_pgo_src IN LISTS _serval_pgo_sources)
+            set_property(SOURCE "${_pgo_src}" APPEND PROPERTY COMPILE_OPTIONS
+                ${_serval_pgo_genex_flags}
+                "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,cheetah_rateless>:-dumpbase>"
+                "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,cheetah_rateless>:${_pgo_src}>"
+            )
+            if(_serval_pgo_mode STREQUAL "USE")
+                string(REPLACE "/" "#" _serval_gcda_rel "${_pgo_src}")
+                set(_serval_gcda_file "${_serval_pgo_dir}/${_serval_gcda_rel}.gcda")
+                if(NOT EXISTS "${_serval_gcda_file}")
+                    message(FATAL_ERROR
+                        "SERVAL_PGO_MODE=USE (GCC): missing required profile '${_serval_gcda_file}' for '${_pgo_src}'. "
+                        "Run pgo_train_serval from a SERVAL_PGO_MODE=GENERATE build first.")
+                endif()
+                set_property(SOURCE "${_pgo_src}" APPEND PROPERTY
+                    OBJECT_DEPENDS "${_serval_gcda_file}"
+                )
+            endif()
+        endforeach()
+    else()
+        set_property(SOURCE ${_serval_pgo_sources} APPEND PROPERTY
+            COMPILE_OPTIONS ${_serval_pgo_genex_flags}
+        )
+        if(_serval_pgo_mode STREQUAL "USE")
+            set_property(SOURCE ${_serval_pgo_sources} APPEND PROPERTY
+                OBJECT_DEPENDS "${_serval_pgo_profile}"
+            )
+        endif()
+    endif()
+
+    _serval_disable_ipo_all_configs(cheetah_rateless)
+    target_compile_options(cheetah_rateless PRIVATE -fno-lto)
+    if(_serval_pgo_mode STREQUAL "GENERATE")
+        target_link_options(cheetah_rateless INTERFACE
+            "$<BUILD_INTERFACE:${_serval_pgo_runtime_link_flags}>"
+        )
+    endif()
+    foreach(_pgo_tgt IN ITEMS serval_c serval_shared bench_rateless bench_serval_v2 pgo_train_serval)
+        if(TARGET "${_pgo_tgt}")
+            _serval_disable_ipo_all_configs("${_pgo_tgt}")
+            target_compile_options("${_pgo_tgt}" PRIVATE -fno-lto)
+            if("${_pgo_tgt}" STREQUAL "serval_shared")
+                target_link_options("${_pgo_tgt}" PRIVATE ${_serval_pgo_link_private_flags})
+            else()
+                target_link_options("${_pgo_tgt}" PRIVATE -fno-lto)
+            endif()
+        endif()
+    endforeach()
+
+    if(_serval_pgo_is_gcc)
+        message(STATUS "Serval PGO: mode=${_serval_pgo_mode} compiler=GNU dir=${_serval_pgo_dir} exclude_zmm=${SERVAL_PGO_EXCLUDE_ZMM_LEAVES}")
+    else()
+        if(_serval_pgo_mode STREQUAL "GENERATE")
+            message(STATUS "Serval PGO: mode=GENERATE compiler=Clang dir=${_serval_pgo_dir} exclude_zmm=${SERVAL_PGO_EXCLUDE_ZMM_LEAVES}")
+        else()
+            message(STATUS "Serval PGO: mode=USE compiler=Clang profile=${_serval_pgo_profile} exclude_zmm=${SERVAL_PGO_EXCLUDE_ZMM_LEAVES}")
         endif()
     endif()
 endif()

@@ -433,14 +433,63 @@ struct SipStream {
     }
 
     uint32_t next_uniform(uint32_t bound) noexcept {
-        // Exact 32-bit Lemire rejection on bound > 0.
-        const uint32_t threshold = static_cast<uint32_t>((uint64_t{1u} << 32u) % bound);
+        // Exact 32-bit Lemire rejection on bound > 0 (division-free fast path).
         for (;;) {
             const uint32_t x = static_cast<uint32_t>(next_u64());
             const uint64_t m = static_cast<uint64_t>(x) * static_cast<uint64_t>(bound);
-            if (static_cast<uint32_t>(m) >= threshold) {
-                return static_cast<uint32_t>(m >> 32u);
+            const uint32_t l = static_cast<uint32_t>(m);
+            if (l < bound) {
+                const uint32_t threshold = static_cast<uint32_t>((uint64_t{1u} << 32u) % bound);
+                if (l < threshold) {
+                    continue;
+                }
             }
+            return static_cast<uint32_t>(m >> 32u);
+        }
+    }
+};
+
+struct SipStreamBatch {
+    uint64_t k0;
+    uint64_t k1;
+    uint64_t ctr;
+    const V2FountainKernelTable* kt;
+    uint32_t pos;
+    uint64_t buf[64];
+
+    void init(uint64_t key0, uint64_t key1, const V2FountainKernelTable* table) noexcept {
+        k0 = key0;
+        k1 = key1;
+        ctr = 0u;
+        kt = table;
+        pos = 64u;
+    }
+
+    uint64_t next_u64() noexcept {
+        if (pos == 64u) {
+            uint64_t msgs[64];
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                msgs[i] = ctr + i;
+            }
+            ctr += 64u;
+            kt->siphash24_batch(k0, k1, msgs, buf, 64u);
+            pos = 0u;
+        }
+        return buf[pos++];
+    }
+
+    uint32_t next_uniform(uint32_t bound) noexcept {
+        for (;;) {
+            const uint32_t x = static_cast<uint32_t>(next_u64());
+            const uint64_t m = static_cast<uint64_t>(x) * static_cast<uint64_t>(bound);
+            const uint32_t l = static_cast<uint32_t>(m);
+            if (l < bound) {
+                const uint32_t threshold = static_cast<uint32_t>((uint64_t{1u} << 32u) % bound);
+                if (l < threshold) {
+                    continue;
+                }
+            }
+            return static_cast<uint32_t>(m >> 32u);
         }
     }
 };
@@ -799,7 +848,8 @@ int32_t sample_pc_support(const PcParams& pm,
 
                 const uint64_t R_t = static_cast<uint64_t>(j + 1u);
                 const uint64_t prod = x_t * R_t;
-                if ((prod & w_mask) < (w_pow % R_t)) {
+                const uint64_t rem = prod & w_mask;
+                if (rem < R_t && rem < (w_pow % R_t)) {
                     group_ok = false;
                 }
                 const uint32_t pos = base + static_cast<uint32_t>(prod >> w);
@@ -822,6 +872,130 @@ int32_t sample_pc_support(const PcParams& pm,
     }
 
     return kStatusInternalError;
+}
+
+int32_t sample_pc_support_batch(const PcParams& pm,
+                                const PcPrfKeys& keys,
+                                const V2FountainKernelTable& kt,
+                                const uint32_t* pkt_ids,
+                                uint32_t id_base,
+                                size_t count,
+                                uint16_t* out_supp) noexcept {
+    const uint32_t stride = pm.max_supp_deg;
+    if (keys.use_ref_shake128) {
+        for (size_t i = 0u; i < count; ++i) {
+            uint16_t tmp_cols[6] = {};
+            uint8_t deg = 0u;
+            const uint32_t id = (pkt_ids != nullptr) ? pkt_ids[i] : (id_base + static_cast<uint32_t>(i));
+            const int32_t rc = sample_pc_support(pm, keys, id, tmp_cols, &deg);
+            if (rc != kStatusOk) return rc;
+            uint16_t* dst = out_supp + i * stride;
+            for (uint32_t j = 0u; j < deg; ++j) dst[j] = tmp_cols[j];
+            if (stride == 6u && deg == 5u) dst[5] = 0xFFFFu;
+        }
+        return kStatusOk;
+    }
+
+    const uint32_t w = pm.draw_w;
+    const uint64_t w_pow = uint64_t{1u} << w;
+    const uint64_t w_mask = w_pow - 1u;
+    const uint32_t bases[2] = {0u, pm.a};
+    const uint32_t pops[2]  = {pm.a, pm.p};
+
+    constexpr size_t kChunk = 32u;
+    uint64_t msgs[kChunk * 2u];
+    uint64_t outs[kChunk * 2u];
+
+    size_t idx = 0u;
+    while (idx < count) {
+        const size_t n = (count - idx < kChunk) ? (count - idx) : kChunk;
+        for (size_t b = 0u; b < n; ++b) {
+            const uint32_t id = (pkt_ids != nullptr)
+                ? pkt_ids[idx + b]
+                : (id_base + static_cast<uint32_t>(idx + b));
+            msgs[2u * b + 0u] = static_cast<uint64_t>(id);
+            msgs[2u * b + 1u] = static_cast<uint64_t>(id) | (uint64_t{1u} << 32u);
+        }
+        kt.siphash24_batch(keys.sup_k0, keys.sup_k1, msgs, outs, 2u * n);
+
+        for (size_t b = 0u; b < n; ++b) {
+            const uint64_t lo = outs[2u * b + 0u];
+            const uint64_t hi = outs[2u * b + 1u];
+            const uint32_t sel = static_cast<uint32_t>(lo & 0x1Fu);
+            uint32_t d = 0u, hp = 0u;
+            if (pm.k == 1024u) {
+                if (sel < 17u)      { d = 2u; hp = 4u; }
+                else if (sel < 20u) { d = 3u; hp = 2u; }
+                else                { d = 6u; hp = 0u; }
+            } else if (pm.k == 4096u) {
+                if (sel < 15u)      { d = 2u; hp = 3u; }
+                else if (sel < 19u) { d = 3u; hp = 2u; }
+                else                { d = 5u; hp = 0u; }
+            } else {
+                if (sel < 15u)      { d = 2u; hp = 3u; }
+                else if (sel < 20u) { d = 3u; hp = 2u; }
+                else                { d = 5u; hp = 0u; }
+            }
+
+            uint16_t* dst = out_supp + (idx + b) * stride;
+            const uint32_t take[2] = {d, hp};
+            uint32_t cnt = 0u;
+            bool group_ok = true;
+
+            for (uint32_t seg = 0u; seg < 2u; ++seg) {
+                const uint32_t base = bases[seg];
+                const uint32_t m    = pops[seg];
+                const uint32_t t_cnt = take[seg];
+                for (uint32_t j = m - t_cnt; j < m; ++j) {
+                    const uint32_t bit_off = 5u + cnt * w;
+                    uint64_t x_t = 0u;
+                    if (bit_off < 64u) {
+                        x_t = lo >> bit_off;
+                        if (bit_off + w > 64u) {
+                            x_t |= hi << (64u - bit_off);
+                        }
+                    } else {
+                        x_t = hi >> (bit_off - 64u);
+                    }
+                    x_t &= w_mask;
+
+                    const uint64_t R_t = static_cast<uint64_t>(j + 1u);
+                    const uint64_t prod = x_t * R_t;
+                    const uint64_t rem = prod & w_mask;
+                    if (rem < R_t && rem < (w_pow % R_t)) {
+                        group_ok = false;
+                        break;
+                    }
+                    const uint16_t pos = static_cast<uint16_t>(base + static_cast<uint32_t>(prod >> w));
+                    bool exists = false;
+                    for (uint32_t prev = 0u; prev < cnt; ++prev) {
+                        if (dst[prev] == pos) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    dst[cnt++] = exists ? static_cast<uint16_t>(base + j) : pos;
+                }
+                if (!group_ok) break;
+            }
+
+            if (group_ok) {
+                if (stride == 6u && cnt == 5u) dst[5] = 0xFFFFu;
+            } else {
+                uint16_t tmp_cols[6] = {};
+                uint8_t deg = 0u;
+                const uint32_t id = (pkt_ids != nullptr)
+                    ? pkt_ids[idx + b]
+                    : (id_base + static_cast<uint32_t>(idx + b));
+                const int32_t rc = sample_pc_support(pm, keys, id, tmp_cols, &deg);
+                if (rc != kStatusOk) return rc;
+                for (uint32_t j = 0u; j < deg; ++j) dst[j] = tmp_cols[j];
+                if (stride == 6u && deg == 5u) dst[5] = 0xFFFFu;
+            }
+        }
+        idx += n;
+    }
+    return kStatusOk;
 }
 
 // ============================================================================
@@ -849,6 +1023,130 @@ size_t build_pc_precode_scratch_bytes(const PcParams& pm) noexcept {
         pass2 = align_up_64((pop + 7u) / 8u);
     }
     return (pass1 > pass2) ? pass1 : pass2;
+}
+
+int32_t build_pc_precode_and_tags_kt(const PcParams& pm,
+                                     const PcPrfKeys& keys,
+                                     const V2FountainKernelTable& kt,
+                                     uint32_t* precode_offsets,
+                                     uint16_t* precode_cols,
+                                     uint32_t* out_nnz,
+                                     uint16_t* tag_coords_latin,
+                                     uint8_t* tag_coords_triple,
+                                     Tag96* tag_R,
+                                     void* scratch,
+                                     size_t scratch_bytes) noexcept {
+    if (keys.use_ref_shake128) {
+        return build_pc_precode_and_tags(pm, keys, precode_offsets, precode_cols, out_nnz,
+                                         tag_coords_latin, tag_coords_triple, tag_R,
+                                         scratch, scratch_bytes);
+    }
+    if (scratch_bytes < build_pc_precode_scratch_bytes(pm)) {
+        return kStatusWorkspaceTooSmall;
+    }
+
+    uint8_t* base = static_cast<uint8_t*>(scratch);
+    const uint32_t max_d = pm.c0 + pm.c1;
+
+    size_t off = 0u;
+    uint8_t* col_deg = start_trivial_array<uint8_t>(base + off, static_cast<size_t>(pm.n));
+    off += align_up_64(static_cast<size_t>(pm.n));
+    uint16_t* col_rows = start_trivial_array<uint16_t>(
+        base + off, static_cast<size_t>(pm.n) * static_cast<size_t>(max_d));
+    off += align_up_64(static_cast<size_t>(pm.n) * static_cast<size_t>(max_d) * sizeof(uint16_t));
+    uint32_t* row_deg = start_trivial_array<uint32_t>(base + off, static_cast<size_t>(pm.s));
+    off += align_up_64(static_cast<size_t>(pm.s) * sizeof(uint32_t));
+    uint32_t* row_cur = start_trivial_array<uint32_t>(base + off, static_cast<size_t>(pm.s));
+
+    std::memset(row_deg, 0, static_cast<size_t>(pm.s) * sizeof(uint32_t));
+
+    SipStreamBatch rng;
+    rng.init(keys.chk_k0, keys.chk_k1, &kt);
+    const uint32_t c1_mask = (uint32_t{1u} << pm.c1) - 1u;
+    for (uint32_t i = 0u; i < pm.n; ++i) {
+        const uint32_t bits = static_cast<uint32_t>(rng.next_u64()) & c1_mask;
+        const uint32_t draws = pm.c0 + portable_popcount32(bits);
+        uint16_t chosen[8];
+        uint32_t cnt = 0u;
+        for (uint32_t t = 0u; t < draws; ++t) {
+            const uint16_t r = static_cast<uint16_t>(rng.next_uniform(pm.s));
+            bool removed = false;
+            for (uint32_t p = 0u; p < cnt; ++p) {
+                if (chosen[p] == r) {
+                    chosen[p] = chosen[--cnt];
+                    removed = true;
+                    break;
+                }
+            }
+            if (!removed) {
+                chosen[cnt++] = r;
+            }
+        }
+        col_deg[i] = static_cast<uint8_t>(cnt);
+        for (uint32_t p = 0u; p < cnt; ++p) {
+            col_rows[static_cast<size_t>(i) * max_d + p] = chosen[p];
+            row_deg[chosen[p]] += 1u;
+        }
+    }
+
+    uint32_t total_nnz = 0u;
+    for (uint32_t r = 0u; r < pm.s; ++r) {
+        precode_offsets[r] = total_nnz;
+        row_cur[r] = total_nnz;
+        total_nnz += row_deg[r];
+    }
+    precode_offsets[pm.s] = total_nnz;
+    *out_nnz = total_nnz;
+
+    for (uint32_t i = 0u; i < pm.n; ++i) {
+        const uint32_t cnt = col_deg[i];
+        for (uint32_t p = 0u; p < cnt; ++p) {
+            const uint16_t r = col_rows[static_cast<size_t>(i) * max_d + p];
+            precode_cols[row_cur[r]++] = static_cast<uint16_t>(i);
+        }
+    }
+
+    const uint32_t m = pm.tag_m;
+    const uint32_t m3 = 3u * m;
+    rng.init(keys.tag_k0, keys.tag_k1, &kt);
+    for (uint32_t i = 0u; i < m3; ++i) {
+        const uint64_t w0 = rng.next_u64();
+        const uint64_t w1 = rng.next_u64();
+        tag_R[i].a = w0 & kMask48;
+        tag_R[i].b = ((w0 >> 48u) | (w1 << 16u)) & kMask48;
+    }
+    if (pm.tag_dim == 2u) {
+        const uint32_t pop = m * m;
+        uint16_t* pool = start_trivial_array<uint16_t>(scratch, pop);
+        for (uint32_t i = 0u; i < pop; ++i) {
+            pool[i] = static_cast<uint16_t>(i);
+        }
+        for (uint32_t i = 0u; i < pm.n; ++i) {
+            const uint32_t j = rng.next_uniform(pop - i);
+            tag_coords_latin[i] = pool[j];
+            pool[j] = pool[pop - i - 1u];
+        }
+    } else {
+        const uint32_t pop = m * m * m;
+        const size_t bits_bytes = (static_cast<size_t>(pop) + 7u) / 8u;
+        uint8_t* seen = start_trivial_array<uint8_t>(scratch, bits_bytes);
+        std::memset(seen, 0, bits_bytes);
+        for (uint32_t i = 0u; i < pm.n; ++i) {
+            uint32_t j = rng.next_uniform(pop);
+            while ((seen[j >> 3u] & (uint8_t{1u} << (j & 7u))) != 0u) {
+                j = rng.next_uniform(pop);
+            }
+            seen[j >> 3u] |= static_cast<uint8_t>(uint8_t{1u} << (j & 7u));
+            const uint32_t x = j / (m * m);
+            const uint32_t rem = j - x * (m * m);
+            const uint32_t y = rem / m;
+            const uint32_t z = rem - y * m;
+            tag_coords_triple[static_cast<size_t>(i) * 3u + 0u] = static_cast<uint8_t>(x);
+            tag_coords_triple[static_cast<size_t>(i) * 3u + 1u] = static_cast<uint8_t>(y);
+            tag_coords_triple[static_cast<size_t>(i) * 3u + 2u] = static_cast<uint8_t>(z);
+        }
+    }
+    return kStatusOk;
 }
 
 int32_t build_pc_precode_and_tags(const PcParams& pm,

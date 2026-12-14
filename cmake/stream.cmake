@@ -51,9 +51,31 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/t32_stream.cpp")
     )
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/t64_stream.cpp")
+    cheetah_rateless_add_sources(ISA BASELINE
+        src/internal/v2_stream/t64_stream.cpp
+    )
+endif()
+
+if(CHEETAH_RATELESS_ARCH_X86_64)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp")
+        cheetah_rateless_add_sources(ISA AVX2_GFNI
+            src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp")
+        cheetah_rateless_add_sources(ISA AVX512_GFNI
+            src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp
+        )
+    endif()
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_dispatch.cpp")
     cheetah_rateless_add_sources(ISA BASELINE
         src/internal/v2_stream/v2_stream_dispatch.cpp
+    )
+    target_compile_definitions(cheetah_rateless PRIVATE
+        SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
 endif()
 

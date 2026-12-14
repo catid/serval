@@ -1017,12 +1017,20 @@ def evaluate_contamination(
         max_unobserved_cpu_busy_pct,
         max_smt_sibling_busy_pct,
     )
+    is_mt_run = len(pinned_sorted) > 1
     affinity_violation = sorted(set(observed_cpus) - pinned_set)
     affinity_unobserved = bool(require_affinity_check and observed_affinity is None)
-    affinity_mask_mismatch = bool(
-        affinity_seen_mismatch
-        or (observed_affinity is not None and sorted(observed_affinity) != pinned_sorted)
-    )
+    if observed_affinity is None:
+        obs_aff_mismatch = False
+    elif is_mt_run:
+        # MT pools (e.g. bench_rateless --placement compact on 63T/64T) intentionally pin
+        # individual worker threads to distinct CPUs strictly inside pinned_set.
+        obs_aff_mismatch = (len(observed_affinity) == 0) or (
+            not set(observed_affinity).issubset(pinned_set)
+        )
+    else:
+        obs_aff_mismatch = sorted(observed_affinity) != pinned_sorted
+    affinity_mask_mismatch = bool(affinity_seen_mismatch or obs_aff_mismatch)
     observed_cpus_empty = bool(require_observed_cpus and len(observed_cpus) == 0)
     contaminated = (
         zero_tick_sample
@@ -1069,6 +1077,7 @@ def run_monitored_command(
     clk_tck = float(os.sysconf("SC_CLK_TCK"))
     pinned_sorted = sorted(set(pinned_cpus))
     pinned_set = set(pinned_sorted)
+    is_mt_run = len(pinned_sorted) > 1
     exclude_base = own_ancestor_pids()
 
     target_set, smt_peers = expand_smt_monitored_cpus(pinned_sorted, smt_siblings_map)
@@ -1114,7 +1123,10 @@ def run_monitored_command(
                     try:
                         cur_aff = sorted(os.sched_getaffinity(child_pid))
                         observed_affinity = cur_aff
-                        if cur_aff != pinned_sorted:
+                        if is_mt_run:
+                            if not cur_aff or not set(cur_aff).issubset(pinned_set):
+                                affinity_seen_mismatch = True
+                        elif cur_aff != pinned_sorted:
                             affinity_seen_mismatch = True
                     except (ProcessLookupError, FileNotFoundError):
                         pass
@@ -1137,7 +1149,10 @@ def run_monitored_command(
                             tid_aff = sorted(os.sched_getaffinity(tid))
                             if observed_affinity is None:
                                 observed_affinity = tid_aff
-                            if tid_aff != pinned_sorted:
+                            if is_mt_run:
+                                if not tid_aff or not set(tid_aff).issubset(pinned_set):
+                                    affinity_seen_mismatch = True
+                            elif tid_aff != pinned_sorted:
                                 affinity_seen_mismatch = True
                         except (ProcessLookupError, FileNotFoundError):
                             pass
@@ -2349,6 +2364,47 @@ def run_self_test() -> int:
         ancestor_ticks_by_cpu={2: 6},
     )
     _require(not c_mt_anc["contaminated"], "MT ancestor credit + worker migration should not false-positive")
+    # MT compact per-thread subset pinning (e.g. [17] inside 1..63) passes; out-of-set ([0, 17]) fails!
+    c_mt_sub = evaluate_contamination(
+        cpus63, {17}, [17], j0, j1_q1, {}, {}, 0.0, 5.0,
+        require_affinity_check=True,
+    )
+    _require(
+        (not c_mt_sub["contaminated"]) and (not c_mt_sub["affinity_mask_mismatch"]),
+        "MT per-thread subset affinity inside pinned_set must not trigger affinity_mask_mismatch",
+    )
+    c_mt_esc = evaluate_contamination(
+        cpus63, {17}, [0, 17], j0, j1_q1, {}, {}, 0.0, 5.0,
+        require_affinity_check=True,
+    )
+    _require(
+        c_mt_esc["contaminated"] and c_mt_esc["affinity_mask_mismatch"],
+        "MT affinity escaping pinned_set must fail closed",
+    )
+    c_mt_empty = evaluate_contamination(
+        cpus63, {17}, [], j0, j1_q1, {}, {}, 0.0, 5.0,
+        require_affinity_check=True,
+    )
+    _require(
+        c_mt_empty["contaminated"] and c_mt_empty["affinity_mask_mismatch"],
+        "MT empty observed_affinity must fail closed",
+    )
+    c_mt_trans = evaluate_contamination(
+        cpus63, {17}, [17], j0, j1_q1, {}, {}, 0.0, 5.0,
+        require_affinity_check=True, affinity_seen_mismatch=True,
+    )
+    _require(
+        c_mt_trans["contaminated"] and c_mt_trans["affinity_mask_mismatch"],
+        "MT transient worker affinity_seen_mismatch must fail closed",
+    )
+    c_1t_esc = evaluate_contamination(
+        [16], {16}, [16, 17], {16: (10, 100)}, {16: (60, 200)},
+        {}, {}, 50.0, 5.0, require_affinity_check=True,
+    )
+    _require(
+        c_1t_esc["contaminated"] and c_1t_esc["affinity_mask_mismatch"],
+        "1T affinity widening beyond exact pinned_sorted must fail closed",
+    )
     # 1T stays 100% strict even if ancestor_ticks_by_cpu passed!
     smt_map = {16: [16, 80], 80: [16, 80]}
     c_1t_strict = evaluate_contamination(

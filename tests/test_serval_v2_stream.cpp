@@ -35,6 +35,7 @@
 #include "internal/v2_stream/m2_dec.hpp"
 #include "internal/v2_stream/r4_stream.hpp"
 #include "internal/v2_stream/t32_stream.hpp"
+#include "internal/v2_stream/t64_stream.hpp"
 
 namespace {
 
@@ -2893,6 +2894,919 @@ void test_r3_hardening_regressions() {
     std::printf("[PASS] [A-R4-P1-1] T32 replay_t32_deferred drain barrier & earliest-restart (Repro A & Repro B)\n");
 }
 
+void test_s3_t64_experimental() {
+    using namespace serval::v2;
+    using namespace serval::v2::stream;
+
+#if !SERVAL_ENABLE_EXPERIMENTAL_V2
+    {
+        serval_v2_options_t opts{};
+        CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T64) ==
+              SERVAL_STATUS_UNSUPPORTED);
+        CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T32) ==
+              SERVAL_STATUS_OK);
+        opts.profile = SERVAL_WIRE_V2_STREAM_T64;
+        size_t ws = 999u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &ws) == SERVAL_STATUS_UNSUPPORTED);
+        CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &ws) == SERVAL_STATUS_UNSUPPORTED);
+        AlignedBuf buf(65536u);
+        serval_stream_v2_encoder_t* enc = nullptr;
+        serval_stream_v2_decoder_t* dec = nullptr;
+        CHECK(serval_stream_v2_encoder_create(&opts, buf.ptr, buf.bytes, &enc) ==
+              SERVAL_STATUS_UNSUPPORTED);
+        CHECK(serval_stream_v2_decoder_create(&opts, buf.ptr, buf.bytes, &dec) ==
+              SERVAL_STATUS_UNSUPPORTED);
+        CHECK(enc == nullptr && dec == nullptr);
+
+        // [SM2-C1-R1-P1-4] Defense-in-depth: all 9 T64 handle ops also return UNSUPPORTED (destroy no-op).
+        alignas(64) uint8_t fake_enc[64]{};
+        alignas(64) uint8_t fake_dec[64]{};
+        std::memcpy(fake_enc, &serval::v2::stream::kT64EncMagicTag, sizeof(uint64_t));
+        std::memcpy(fake_dec, &serval::v2::stream::kT64DecMagicTag, sizeof(uint64_t));
+        auto* fenc = reinterpret_cast<serval_stream_v2_encoder_t*>(fake_enc);
+        auto* fdec = reinterpret_cast<serval_stream_v2_decoder_t*>(fake_dec);
+        uint8_t pkt[67]{};
+        uint64_t rseq = 0u;
+        size_t wr = 0u;
+        CHECK(serval_stream_v2_encoder_reset(fenc, 0u) == SERVAL_STATUS_UNSUPPORTED);
+        CHECK(serval_stream_v2_encoder_add_source(fenc, 0u, pkt, 64u) == SERVAL_STATUS_UNSUPPORTED);
+        CHECK(serval_stream_v2_encoder_emit_repair(fenc, 0u, pkt, 67u, &wr) == SERVAL_STATUS_UNSUPPORTED);
+        serval_stream_v2_encoder_destroy(fenc);
+        CHECK(serval_stream_v2_decoder_reset(fdec, 0u) == SERVAL_STATUS_UNSUPPORTED);
+        CHECK(serval_stream_v2_decoder_add_source(fdec, 0u, pkt, 64u) == SERVAL_STATUS_UNSUPPORTED);
+        CHECK(serval_stream_v2_decoder_add_repair(fdec, 0u, 0u, pkt, 67u) == SERVAL_STATUS_UNSUPPORTED);
+        CHECK(serval_stream_v2_decoder_pop_recovered(fdec, &rseq, pkt, 64u, &wr) == SERVAL_STATUS_UNSUPPORTED);
+        serval_stream_v2_decoder_destroy(fdec);
+    }
+    std::printf("[PASS] S-3 T64 EXPERIMENTAL_V2=OFF gate verified (all 14 entrypoints return UNSUPPORTED)\n");
+#else
+    // 1. Workspace budget (<= 45,248 B @ default W=64, U=32, V=64, J=16, Q=16) + option & overlap preflight!
+    {
+        serval_v2_options_t opts{};
+        CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T64) == SERVAL_STATUS_OK);
+        CHECK(opts.w == 64u && opts.packet_bytes == 64u && opts.u_cap == 32u &&
+              opts.v_max == 64u && opts.reorder_capacity == 16u && opts.pending_capacity == 16u);
+        size_t enc_ws = 0u, dec_ws = 0u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &enc_ws) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dec_ws) == SERVAL_STATUS_OK);
+        std::printf("[INFO] T64 WS: Enc(W=64)=%zu B, Dec(W=64,U=32,V=64)=%zu B, Combined=%zu B (<=45248)\n",
+                    enc_ws, dec_ws, enc_ws + dec_ws);
+        CHECK(enc_ws == 5440u && dec_ws == 33152u && enc_ws + dec_ws <= 45248u);
+
+        // Reject unsupported w=128 and bad packet_bytes.
+        serval_v2_options_t bad_w = opts;
+        bad_w.w = 128u;
+        size_t tmp_sz = 0u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&bad_w, &tmp_sz) == SERVAL_STATUS_INVALID_ARGUMENT);
+        serval_v2_options_t bad_s = opts;
+        bad_s.packet_bytes = 32u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&bad_s, &tmp_sz) == SERVAL_STATUS_INVALID_SIZE);
+
+        // Non-mutating overlap rejection on create.
+        AlignedBuf ews(enc_ws), dws(dec_ws);
+        auto* fake_enc_out = reinterpret_cast<serval_stream_v2_encoder_t**>(ews.ptr);
+        auto* sentinel_e = reinterpret_cast<serval_stream_v2_encoder_t*>(uintptr_t{0xDEAD0001u});
+        *fake_enc_out = sentinel_e;
+        CHECK(serval_stream_v2_encoder_create(&opts, ews.ptr, enc_ws, fake_enc_out) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(*fake_enc_out == sentinel_e);
+
+        auto* fake_dec_out = reinterpret_cast<serval_stream_v2_decoder_t**>(dws.ptr);
+        auto* sentinel_d = reinterpret_cast<serval_stream_v2_decoder_t*>(uintptr_t{0xDEAD0002u});
+        *fake_dec_out = sentinel_d;
+        CHECK(serval_stream_v2_decoder_create(&opts, dws.ptr, dec_ws, fake_dec_out) ==
+              SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(*fake_dec_out == sentinel_d);
+
+        // Non-zero initial seq rejected.
+        serval_stream_v2_encoder_t* enc = nullptr;
+        CHECK(serval_stream_v2_encoder_create(&opts, ews.ptr, enc_ws, &enc) == SERVAL_STATUS_OK);
+        uint8_t p1[16]{};
+        CHECK(serval_stream_v2_encoder_add_source(enc, 1u, p1, 16u) == SERVAL_STATUS_INVALID_ARGUMENT);
+        serval_stream_v2_encoder_destroy(enc);
+    }
+    std::printf("[PASS] T64 workspace budget <= 45,248 B, option validation & non-mutating overlap rejection\n");
+
+    // Helper: realize causal staircase (L, R) at W=64 via exact Bellman-Ford difference constraints.
+    // `min_span == true` computes the exact minimum-span realization (max block span 68 <= default ring_cap=80!);
+    // `min_span == false` computes the exact maximum-LP-span realization (up to span 125 for irreducible e=4!).
+    auto realize_staircase = [](const std::vector<uint32_t>& L,
+                                const std::vector<uint32_t>& R,
+                                uint32_t W,
+                                bool min_span,
+                                std::vector<uint64_t>& out_holes,
+                                std::vector<uint64_t>& out_rep_newest) -> bool {
+        const uint32_t e = static_cast<uint32_t>(L.size());
+        struct Edge { uint32_t v; uint32_t u; int w; };
+        std::vector<Edge> edges;
+        for (uint32_t j = 0u; j + 1u < e; ++j) {
+            edges.push_back({j, j + 1u, -1});
+        }
+        for (uint32_t i = 0u; i + 1u < e; ++i) {
+            edges.push_back({e + i, e + i + 1u, 0});
+        }
+        for (uint32_t i = 0u; i < e; ++i) {
+            edges.push_back({e + i, L[i], static_cast<int>(W)});
+            if (L[i] > 0u) {
+                edges.push_back({L[i] - 1u, e + i, -static_cast<int>(W) - 1});
+            }
+            edges.push_back({R[i], e + i, -1});
+            if (R[i] + 1u < e) {
+                edges.push_back({e + i, R[i] + 1u, 0});
+            }
+        }
+        const int kInf = 100000000;
+        std::vector<int> dist(2u * e, kInf);
+        dist[0] = 0;
+        for (uint32_t iter = 0u; iter < 2u * e; ++iter) {
+            bool changed = false;
+            for (const auto& ed : edges) {
+                if (min_span) {
+                    if (dist[ed.v] < kInf && dist[ed.v] + ed.w < dist[ed.u]) {
+                        dist[ed.u] = dist[ed.v] + ed.w;
+                        changed = true;
+                    }
+                } else {
+                    if (dist[ed.u] < kInf && dist[ed.u] + ed.w < dist[ed.v]) {
+                        dist[ed.v] = dist[ed.u] + ed.w;
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        std::vector<int> x(2u * e, 0);
+        for (uint32_t idx = 0u; idx < 2u * e; ++idx) {
+            if (dist[idx] >= kInf) return false;
+            x[idx] = min_span ? -dist[idx] : dist[idx];
+        }
+        int min_s = x[0];
+        for (uint32_t j = 0u; j < e; ++j) {
+            if (x[j] < min_s) min_s = x[j];
+        }
+        out_holes.resize(e);
+        out_rep_newest.resize(e);
+        for (uint32_t j = 0u; j < e; ++j) {
+            out_holes[j] = static_cast<uint64_t>(x[j] - min_s);
+        }
+        for (uint32_t i = 0u; i < e; ++i) {
+            const int t_i = x[e + i] - min_s;
+            if (t_i <= 0) return false;
+            out_rep_newest[i] = static_cast<uint64_t>(t_i - 1);
+            for (uint32_t j = 0u; j < e; ++j) {
+                const bool exp_v = (L[i] <= j && j <= R[i]);
+                const uint64_t win_end = out_rep_newest[i] + 1u;
+                const uint64_t win_lo = (win_end > W) ? (win_end - W) : 0u;
+                const bool act_v = (out_holes[j] >= win_lo && out_holes[j] < win_end);
+                if (act_v != exp_v) return false;
+            }
+        }
+        return true;
+    };
+
+    // 2. Exhaustive ALL 226 (1 + 4 + 25 + 196) e<=4 causal staircase shapes at W=64
+    //    + all 4 exceptional truncated-row/column T64 masks under XOR-cancelling labels!
+    {
+        serval_v2_options_t opts{};
+        CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T64) == SERVAL_STATUS_OK);
+        // Set reorder_capacity = 64 (ring_cap = 128 > max irreducible e=4 span 125 at W=64!)
+        // so early holes in long e=4 staircases remain live until the 4th repair completes the system!
+        opts.reorder_capacity = 64u;
+        size_t esz = 0u, dsz = 0u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &esz) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dsz) == SERVAL_STATUS_OK);
+        AlignedBuf ews(esz), dws(dsz);
+        serval_stream_v2_encoder_t* enc = nullptr;
+        serval_stream_v2_decoder_t* dec = nullptr;
+        CHECK(serval_stream_v2_encoder_create(&opts, ews.ptr, esz, &enc) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_create(&opts, dws.ptr, dsz, &dec) == SERVAL_STATUS_OK);
+
+        auto run_t64_staircase = [&](const std::vector<uint64_t>& holes,
+                                     const std::vector<uint64_t>& rep_newest,
+                                     const std::vector<uint64_t>& rep_ords,
+                                     uint64_t epoch) {
+            const uint32_t e = static_cast<uint32_t>(holes.size());
+            uint64_t max_seq = 0u;
+            for (uint64_t h : holes) if (h > max_seq) max_seq = h;
+            for (uint64_t rn : rep_newest) if (rn > max_seq) max_seq = rn;
+
+            CHECK(serval_stream_v2_encoder_reset(enc, epoch) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_reset(dec, epoch) == SERVAL_STATUS_OK);
+
+            const size_t n_src = static_cast<size_t>(max_seq + 1u);
+            std::vector<std::vector<uint8_t>> srcs(n_src);
+            const size_t hole_lens[4] = {0u, 64u, 29u, 63u};
+            for (size_t s = 0u; s < n_src; ++s) {
+                size_t len = (s * 17u + epoch) % 65u;
+                for (uint32_t k = 0u; k < e; ++k) {
+                    if (s == holes[k]) len = hole_lens[(k + epoch) % 4u];
+                }
+                srcs[s].resize(len);
+                if (len > 0u) {
+                    fill_source_packet(s, 0x7640ULL + epoch, srcs[s].data(), len);
+                    if (len == 64u) {
+                        srcs[s][19] = 0x01u;
+                        std::memset(srcs[s].data() + 20u, 0, 44u);
+                    }
+                }
+            }
+            std::vector<bool> is_hole(n_src, false);
+            for (uint64_t h : holes) is_hole[static_cast<size_t>(h)] = true;
+
+            std::map<uint64_t, std::vector<uint8_t>> recovered;
+            for (size_t s = 0u; s < n_src; ++s) {
+                CHECK(serval_stream_v2_encoder_add_source(
+                          enc, s, srcs[s].empty() ? nullptr : srcs[s].data(), srcs[s].size()) ==
+                      SERVAL_STATUS_OK);
+                if (!is_hole[s]) {
+                    CHECK(serval_stream_v2_decoder_add_source(
+                              dec, s, srcs[s].empty() ? nullptr : srcs[s].data(), srcs[s].size()) ==
+                          SERVAL_STATUS_OK);
+                }
+                for (uint32_t i = 0u; i < e; ++i) {
+                    if (rep_newest[i] == s) {
+                        uint8_t wire[67]{};
+                        size_t wr = 0u;
+                        CHECK(serval_stream_v2_encoder_emit_repair(enc, rep_ords[i], wire, 67u, &wr) ==
+                              SERVAL_STATUS_OK);
+                        CHECK(wr == 67u);
+                        CHECK(serval_stream_v2_decoder_add_repair(dec, rep_ords[i], s, wire, 67u) ==
+                              SERVAL_STATUS_OK);
+                    }
+                }
+                for (;;) {
+                    uint64_t rseq = 0u;
+                    uint8_t rbuf[64]{};
+                    size_t rlen = 0u;
+                    const serval_status_t pst =
+                        serval_stream_v2_decoder_pop_recovered(dec, &rseq, rbuf, 64u, &rlen);
+                    if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+                    CHECK(pst == SERVAL_STATUS_OK);
+                    CHECK(recovered.emplace(rseq, std::vector<uint8_t>(rbuf, rbuf + rlen)).second);
+                }
+            }
+            CHECK(recovered.size() == e);
+            for (const auto& kv : recovered) {
+                CHECK(kv.first < srcs.size());
+            }
+            for (uint64_t h : holes) {
+                CHECK(recovered.count(h) == 1u);
+                CHECK(recovered[h] == srcs[static_cast<size_t>(h)]);
+            }
+        };
+
+        uint32_t total_masks = 0u;
+        uint32_t count_by_e[5]{};
+        for (uint32_t e = 1u; e <= 4u; ++e) {
+            std::vector<std::vector<uint32_t>> Ls, Rs;
+            auto gen_L = [&](auto&& self, uint32_t idx, std::vector<uint32_t>& cur) -> void {
+                if (idx == e) { Ls.push_back(cur); return; }
+                const uint32_t lo = (idx == 0u) ? 0u : cur.back();
+                const uint32_t hi = (idx == 0u) ? 0u : idx;
+                for (uint32_t v = lo; v <= hi; ++v) {
+                    cur.push_back(v);
+                    self(self, idx + 1u, cur);
+                    cur.pop_back();
+                }
+            };
+            auto gen_R = [&](auto&& self, uint32_t idx, std::vector<uint32_t>& cur) -> void {
+                if (idx == e) { Rs.push_back(cur); return; }
+                const uint32_t lo = (idx == 0u) ? 0u : std::max(idx, cur.back());
+                const uint32_t hi = e - 1u;
+                const uint32_t start = (idx == e - 1u) ? (e - 1u) : lo;
+                for (uint32_t v = start; v <= hi; ++v) {
+                    cur.push_back(v);
+                    self(self, idx + 1u, cur);
+                    cur.pop_back();
+                }
+            };
+            std::vector<uint32_t> tmp;
+            gen_L(gen_L, 0u, tmp);
+            tmp.clear();
+            gen_R(gen_R, 0u, tmp);
+
+            for (const auto& L : Ls) {
+                for (const auto& R : Rs) {
+                    bool is_red = false;
+                    for (uint32_t k = 0u; k + 1u < e; ++k) {
+                        if (R[k] == k || L[k + 1u] == k + 1u) {
+                            is_red = true;
+                            break;
+                        }
+                    }
+                    std::vector<uint64_t> holes, rep_newest;
+                    // Min-span realization for all 226 masks (max block span 68 <= default ring_cap 80);
+                    // PLUS max-LP-span realization (up to exact span 125!) for all 25 irreducible e=4 masks!
+                    CHECK(realize_staircase(L, R, 64u, true, holes, rep_newest));
+                    const uint64_t shift = (total_masks * 7u) % 63u;
+                    for (auto& h : holes) h += shift;
+                    for (auto& rn : rep_newest) rn += shift;
+                    std::vector<uint64_t> rords(e);
+                    for (uint32_t i = 0u; i < e; ++i) rords[i] = ((total_masks * 3u) + i * 5u) & 127u;
+                    run_t64_staircase(holes, rep_newest, rords, 1000u + total_masks);
+
+                    if (e == 4u && !is_red) {
+                        std::vector<uint64_t> max_holes, max_rn;
+                        CHECK(realize_staircase(L, R, 64u, false, max_holes, max_rn));
+                        for (auto& h : max_holes) h += shift;
+                        for (auto& rn : max_rn) rn += shift;
+                        run_t64_staircase(max_holes, max_rn, rords, 1500u + total_masks);
+                    }
+                    ++total_masks;
+                    ++count_by_e[e];
+                }
+            }
+        }
+        CHECK(count_by_e[1] == 1u && count_by_e[2] == 4u &&
+              count_by_e[3] == 25u && count_by_e[4] == 196u);
+        CHECK(total_masks == 226u);
+
+        // Explicitly verify the 4 exceptional truncated-row/column T64 e=4 masks under
+        // XOR-cancelling repair labels xs={1,2,4,7} and hole coordinates ys={8,16,32,56}!
+        struct ExMask { std::vector<uint32_t> L; std::vector<uint32_t> R; };
+        const ExMask ex4[4] = {
+            {{0u, 0u, 0u, 0u}, {1u, 3u, 3u, 3u}},
+            {{0u, 0u, 0u, 0u}, {2u, 2u, 3u, 3u}},
+            {{0u, 0u, 0u, 2u}, {3u, 3u, 3u, 3u}},
+            {{0u, 0u, 1u, 1u}, {3u, 3u, 3u, 3u}},
+        };
+        const std::vector<uint64_t> xs_x0 = {1u, 2u, 4u, 7u};
+        const std::vector<uint64_t> ys_x0 = {8u, 16u, 32u, 56u};
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            std::vector<uint64_t> rep_newest(4u);
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint64_t lo_n = std::max<uint64_t>(
+                    ys_x0[ex4[m].R[i]],
+                    (ex4[m].L[i] > 0u) ? (ys_x0[ex4[m].L[i] - 1u] + 64u) : 0u);
+                rep_newest[i] = lo_n;
+            }
+            run_t64_staircase(ys_x0, rep_newest, xs_x0, 2000u + m);
+        }
+
+        // 3. Adversarial negative-control contrast: s_bad={0,2,3,64}, t_bad={4,5,65,66}
+        //    (a) Verify s % 64 coordinate mapping collapses to rank 3 < 4 in GF(2^64)!
+        //    (b) Verify live T64Encoder -> T64Decoder (using s % 128) recovers ALL 4 holes bit-exact!
+        {
+            const uint64_t s_bad[4] = {0u, 2u, 3u, 64u};
+            const uint64_t t_bad[4] = {4u, 5u, 65u, 66u};
+            uint64_t mat64[4][4]{};
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    const uint64_t win_lo = (t_bad[r] > 64u) ? (t_bad[r] - 64u) : 0u;
+                    if (s_bad[c] >= win_lo && s_bad[c] < t_bad[r]) {
+                        mat64[r][c] = kTinyTables.c64[(r ^ static_cast<uint32_t>(s_bad[c] % 64u)) & 127u];
+                    }
+                }
+            }
+            uint32_t rk_mod64 = 0u;
+            for (uint32_t col = 0u; col < 4u; ++col) {
+                uint32_t piv = 4u;
+                for (uint32_t r = rk_mod64; r < 4u; ++r) {
+                    if (mat64[r][col] != 0u) { piv = r; break; }
+                }
+                if (piv == 4u) continue;
+                if (piv != rk_mod64) {
+                    for (uint32_t k = 0u; k < 4u; ++k) std::swap(mat64[piv][k], mat64[rk_mod64][k]);
+                }
+                const uint64_t inv_p = gf64_inv(mat64[rk_mod64][col]);
+                for (uint32_t k = 0u; k < 4u; ++k) mat64[rk_mod64][k] = gf64_mul(mat64[rk_mod64][k], inv_p);
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    if (r != rk_mod64 && mat64[r][col] != 0u) {
+                        const uint64_t fac = mat64[r][col];
+                        for (uint32_t k = 0u; k < 4u; ++k) {
+                            mat64[r][k] ^= gf64_mul(fac, mat64[rk_mod64][k]);
+                        }
+                    }
+                }
+                ++rk_mod64;
+            }
+            CHECK(rk_mod64 == 3u);  // Negative control: s % 64 MUST be rank-deficient (rank 3)!
+
+            // Live T64 (y_s = s % 128) solves ALL 4 holes bit-exact!
+            run_t64_staircase({0u, 2u, 3u, 64u}, {3u, 4u, 64u, 65u}, {0u, 1u, 2u, 3u}, 3000u);
+        }
+
+        serval_stream_v2_encoder_destroy(enc);
+        serval_stream_v2_decoder_destroy(dec);
+        std::printf("[PASS] T64 causal masks: ALL %u (1+4+25+196) e<=4 shapes + 4 XOR-zero exceptional + s%%64 rank-3 contrast verified!\n",
+                    total_masks);
+    }
+
+    // 4. 678 T64 moving variable-length packet-system solves (90 T32 + 678 T64 = 768 combined!)
+    //    with e<=4 erasure bursts + transactional header/marker/0x01 rejection probes!
+    {
+        uint64_t rng = 0x76406780C0DE5678ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            rng ^= rng >> 12u;
+            rng ^= rng << 25u;
+            rng ^= rng >> 27u;
+            return rng * 2685821657736338717ULL;
+        };
+
+        serval_v2_options_t opts{};
+        CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T64) == SERVAL_STATUS_OK);
+        size_t esz = 0u, dsz = 0u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &esz) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dsz) == SERVAL_STATUS_OK);
+        AlignedBuf ews(esz), dws(dsz);
+        serval_stream_v2_encoder_t* enc = nullptr;
+        serval_stream_v2_decoder_t* dec = nullptr;
+        CHECK(serval_stream_v2_encoder_create(&opts, ews.ptr, esz, &enc) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_create(&opts, dws.ptr, dsz, &dec) == SERVAL_STATUS_OK);
+
+        uint32_t moving_solved = 0u;
+        uint32_t bad_marker_rejected = 0u;
+        uint32_t bad_header_rejected = 0u;
+
+        for (uint32_t trial = 0u; trial < 678u; ++trial) {
+            CHECK(serval_stream_v2_encoder_reset(enc, 10000u + trial) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_reset(dec, 10000u + trial) == SERVAL_STATUS_OK);
+
+            const uint32_t n_src = 96u + static_cast<uint32_t>(trial % 53u);
+            std::vector<std::vector<uint8_t>> srcs(n_src);
+            std::vector<bool> dropped(n_src, false);
+            for (uint32_t s = 0u; s < n_src; ++s) {
+                const uint32_t rlen_sel = static_cast<uint32_t>(next_u64() % 70u);
+                const size_t len = (rlen_sel >= 64u) ? 64u : static_cast<size_t>(rlen_sel);
+                srcs[s].resize(len);
+                if (len > 0u) {
+                    fill_source_packet(s, 0x6400ULL + trial, srcs[s].data(), len);
+                    if (len == 64u && (s % 4u) == 0u) {
+                        const size_t p = s % 63u;
+                        srcs[s][p] = 0x01u;
+                        std::memset(srcs[s].data() + p + 1u, 0, 63u - p);
+                    }
+                }
+            }
+
+            // Pick 1..3 moving bursts with up to e=4 holes per burst!
+            uint32_t total_dropped = 0u;
+            const uint32_t b_cnt = 1u + (trial % 3u);
+            for (uint32_t b = 0u; b < b_cnt; ++b) {
+                const uint32_t pos = 4u + b * 36u + static_cast<uint32_t>(next_u64() % 9u);
+                const uint32_t blen = 1u + static_cast<uint32_t>(next_u64() % 4u);  // e in {1,2,3,4}!
+                for (uint32_t k = 0u; k < blen && pos + k + 5u < n_src; ++k) {
+                    if (!dropped[pos + k]) {
+                        dropped[pos + k] = true;
+                        ++total_dropped;
+                    }
+                }
+            }
+
+            uint64_t r_ord = trial % 19u;
+            std::map<uint64_t, std::vector<uint8_t>> recovered;
+            uint32_t active_missing = 0u;
+
+            for (uint32_t s = 0u; s < n_src; ++s) {
+                CHECK(serval_stream_v2_encoder_add_source(
+                          enc, s, srcs[s].empty() ? nullptr : srcs[s].data(), srcs[s].size()) ==
+                      SERVAL_STATUS_OK);
+                if (!dropped[s]) {
+                    CHECK(serval_stream_v2_decoder_add_source(
+                              dec, s, srcs[s].empty() ? nullptr : srcs[s].data(), srcs[s].size()) ==
+                          SERVAL_STATUS_OK);
+                } else {
+                    ++active_missing;
+                }
+
+                bool should_emit = (active_missing > 0u && ((s % 3u) == 0u || s == n_src - 1u));
+                while (should_emit && r_ord < (trial % 19u) + 120u) {
+                    uint8_t wire[67]{};
+                    size_t wr = 0u;
+                    CHECK(serval_stream_v2_encoder_emit_repair(enc, r_ord, wire, 67u, &wr) ==
+                          SERVAL_STATUS_OK);
+                    CHECK(wr == 67u);
+
+                    if (trial % 13u == 0u && active_missing > 0u) {
+                        uint8_t bad_hdr[67];
+                        std::memcpy(bad_hdr, wire, 67u);
+                        bad_hdr[0] ^= 0x01u;
+                        CHECK(serval_stream_v2_decoder_add_repair(dec, r_ord, s, bad_hdr, 67u) ==
+                              SERVAL_STATUS_INVALID_ARGUMENT);
+                        ++bad_header_rejected;
+                    }
+                    if (trial % 11u == 0u && active_missing == 1u) {
+                        uint8_t bad_mkr[67];
+                        std::memcpy(bad_mkr, wire, 67u);
+                        bad_mkr[66] ^= 0xFFu;
+                        CHECK(serval_stream_v2_decoder_add_repair(dec, r_ord, s, bad_mkr, 67u) ==
+                              SERVAL_STATUS_INCONSISTENT_EQUATION);
+                        ++bad_marker_rejected;
+                    }
+
+                    const serval_status_t ast =
+                        serval_stream_v2_decoder_add_repair(dec, r_ord, s, wire, 67u);
+                    CHECK(ast == SERVAL_STATUS_OK || ast == SERVAL_STATUS_DEPENDENT_REPAIR);
+                    ++r_ord;
+
+                    for (;;) {
+                        uint64_t rseq = 0u;
+                        uint8_t rbuf[64]{};
+                        size_t rlen = 0u;
+                        const serval_status_t pst =
+                            serval_stream_v2_decoder_pop_recovered(dec, &rseq, rbuf, 64u, &rlen);
+                        if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+                        CHECK(pst == SERVAL_STATUS_OK);
+                        CHECK(recovered.emplace(rseq, std::vector<uint8_t>(rbuf, rbuf + rlen)).second);
+                        if (active_missing > 0u) --active_missing;
+                    }
+                    should_emit = (s == n_src - 1u && active_missing > 0u);
+                }
+            }
+
+            CHECK(recovered.size() == total_dropped);
+            for (const auto& kv : recovered) {
+                CHECK(kv.first < srcs.size());
+            }
+            for (uint32_t s = 0u; s < n_src; ++s) {
+                if (dropped[s]) {
+                    CHECK(recovered.count(s) == 1u);
+                    CHECK(recovered[s] == srcs[s]);
+                }
+            }
+            ++moving_solved;
+        }
+
+        CHECK(moving_solved == 678u && bad_marker_rejected > 0u && bad_header_rejected > 0u);
+        serval_stream_v2_encoder_destroy(enc);
+        serval_stream_v2_decoder_destroy(dec);
+        std::printf("[PASS] T64 moving solves: %u/678 solved bit-exact (90 T32 + 678 T64 = 768; tx_bad_mkr=%u, tx_bad_hdr=%u)\n",
+                    moving_solved, bad_marker_rejected, bad_header_rejected);
+    }
+
+    // 5. T64 128-repair horizon, existential expired-var projection & bit-exact cross-ISA parity!
+    {
+        const uint32_t isas[] = {
+            SERVAL_ISA_SCALAR,
+            SERVAL_ISA_SSSE3,
+            SERVAL_ISA_AVX128,
+            SERVAL_ISA_AVX2,
+            SERVAL_ISA_AVX2_GFNI,
+            SERVAL_ISA_AVX512,
+            SERVAL_ISA_AVX512_GFNI,
+        };
+        std::vector<std::array<uint8_t, 67>> ref_wires;
+        std::map<uint64_t, std::vector<uint8_t>> ref_rec;
+        uint32_t isas_tested = 0u;
+
+        // 130 packets (crosses s=64 and s=128!), 4-hole burst at {61, 62, 63, 64} + 4-hole burst at {100, 102, 105, 110}.
+        std::vector<std::vector<uint8_t>> srcs(130u);
+        for (uint32_t s = 0u; s < 130u; ++s) {
+            const size_t len = (s % 5u == 0u) ? 0u : ((s % 5u == 1u) ? 64u : static_cast<size_t>((s * 11u) % 63u + 1u));
+            srcs[s].resize(len);
+            if (len > 0u) fill_source_packet(s, 0x15A64ULL, srcs[s].data(), len);
+        }
+        auto is_drop = [](uint32_t s) -> bool {
+            return (s >= 61u && s <= 64u) || s == 100u || s == 102u || s == 105u || s == 110u;
+        };
+
+        for (uint32_t isa : isas) {
+            serval_v2_options_t opts{};
+            CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T64) == SERVAL_STATUS_OK);
+            opts.isa = isa;
+            size_t esz = 0u, dsz = 0u;
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &esz) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dsz) == SERVAL_STATUS_OK);
+            AlignedBuf ews(esz), dws(dsz);
+            serval_stream_v2_encoder_t* enc = nullptr;
+            serval_stream_v2_decoder_t* dec = nullptr;
+            const serval_status_t cst = serval_stream_v2_encoder_create(&opts, ews.ptr, esz, &enc);
+            if (cst == SERVAL_STATUS_UNSUPPORTED) continue;
+            CHECK(cst == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&opts, dws.ptr, dsz, &dec) == SERVAL_STATUS_OK);
+
+            std::vector<std::array<uint8_t, 67>> wires;
+            std::map<uint64_t, std::vector<uint8_t>> rec;
+            uint64_t r_ord = 0u;
+            for (uint32_t s = 0u; s < 130u; ++s) {
+                CHECK(serval_stream_v2_encoder_add_source(
+                          enc, s, srcs[s].empty() ? nullptr : srcs[s].data(), srcs[s].size()) ==
+                      SERVAL_STATUS_OK);
+                if (!is_drop(s)) {
+                    CHECK(serval_stream_v2_decoder_add_source(
+                              dec, s, srcs[s].empty() ? nullptr : srcs[s].data(), srcs[s].size()) ==
+                          SERVAL_STATUS_OK);
+                }
+                if (s == 65u || s == 67u || s == 70u || s == 75u ||
+                    s == 112u || s == 115u || s == 120u || s == 129u) {
+                    std::array<uint8_t, 67> w{};
+                    size_t wr = 0u;
+                    CHECK(serval_stream_v2_encoder_emit_repair(enc, r_ord, w.data(), 67u, &wr) ==
+                          SERVAL_STATUS_OK);
+                    CHECK(wr == 67u);
+                    wires.push_back(w);
+                    CHECK(serval_stream_v2_decoder_add_repair(dec, r_ord, s, w.data(), 67u) ==
+                          SERVAL_STATUS_OK);
+                    ++r_ord;
+                    for (;;) {
+                        uint64_t rseq = 0u;
+                        uint8_t rbuf[64]{};
+                        size_t rlen = 0u;
+                        const serval_status_t pst =
+                            serval_stream_v2_decoder_pop_recovered(dec, &rseq, rbuf, 64u, &rlen);
+                        if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+                        CHECK(pst == SERVAL_STATUS_OK);
+                        CHECK(rec.emplace(rseq, std::vector<uint8_t>(rbuf, rbuf + rlen)).second);
+                    }
+                }
+            }
+            CHECK(rec.size() == 8u);
+            for (const auto& kv : rec) {
+                CHECK(kv.first < srcs.size());
+                CHECK(kv.second == srcs[static_cast<size_t>(kv.first)]);
+            }
+            if (isas_tested == 0u) {
+                ref_wires = wires;
+                ref_rec = rec;
+            } else {
+                CHECK(wires == ref_wires);
+                CHECK(rec == ref_rec);
+            }
+            ++isas_tested;
+            serval_stream_v2_encoder_destroy(enc);
+            serval_stream_v2_decoder_destroy(dec);
+        }
+        CHECK(isas_tested >= 1u);
+
+        // 128-repair horizon (boundary 127 accepted, 128 & non-duplicate 129 rejected on enc+dec)
+        // & strengthened existential projection oracle (3 unknowns / 2 eqs -> expire 1 -> supply 1 -> recover 3rd)!
+        {
+            serval_v2_options_t opts{};
+            CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T64) == SERVAL_STATUS_OK);
+            opts.reorder_capacity = 0u;
+            size_t esz = 0u, dsz = 0u;
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &esz) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dsz) == SERVAL_STATUS_OK);
+            AlignedBuf ews(esz), dws(dsz);
+            serval_stream_v2_encoder_t* enc = nullptr;
+            serval_stream_v2_decoder_t* dec = nullptr;
+            CHECK(serval_stream_v2_encoder_create(&opts, ews.ptr, esz, &enc) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&opts, dws.ptr, dsz, &dec) == SERVAL_STATUS_OK);
+
+            // Drop {0, 10, 20}, emit 2 repairs (ord=0, ord=1) at newest=25 -> 2 eqs in 3 unknowns.
+            // Advance to s=64 (ring_cap=64) -> ONLY s=0 expires & is existentially projected out,
+            // leaving 1 exact reduced equation in {10, 20}. Supply s=10 -> s=20 recovered bit-exact!
+            std::vector<uint8_t> pkt10(24u), pkt20(24u);
+            for (uint32_t s = 0u; s <= 64u; ++s) {
+                uint8_t p[24]{};
+                fill_source_packet(s, 0x6499ULL, p, 24u);
+                if (s == 10u) std::memcpy(pkt10.data(), p, 24u);
+                if (s == 20u) std::memcpy(pkt20.data(), p, 24u);
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, p, 24u) == SERVAL_STATUS_OK);
+                if (s != 0u && s != 10u && s != 20u) {
+                    CHECK(serval_stream_v2_decoder_add_source(dec, s, p, 24u) == SERVAL_STATUS_OK);
+                }
+                if (s == 25u) {
+                    for (uint64_t ord = 0u; ord < 2u; ++ord) {
+                        uint8_t w[67]{};
+                        size_t wr = 0u;
+                        CHECK(serval_stream_v2_encoder_emit_repair(enc, ord, w, 67u, &wr) ==
+                              SERVAL_STATUS_OK);
+                        CHECK(serval_stream_v2_decoder_add_repair(dec, ord, 25u, w, 67u) ==
+                              SERVAL_STATUS_OK);
+                    }
+                }
+            }
+            const T64DecStats stp = t64_decoder_stats(reinterpret_cast<const T64Decoder*>(dec));
+            CHECK(stp.projected_vars == 1u);
+
+            // Supply survivor s=10 -> must recover s=20 bit-exact via the projected equation!
+            CHECK(serval_stream_v2_decoder_add_source(dec, 10u, pkt10.data(), 24u) == SERVAL_STATUS_OK);
+            uint64_t rseq = 0u;
+            uint8_t rbuf[64]{};
+            size_t rlen = 0u;
+            CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, rbuf, 64u, &rlen) == SERVAL_STATUS_OK);
+            CHECK(rseq == 20u && rlen == 24u && std::memcmp(rbuf, pkt20.data(), 24u) == 0);
+            CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, rbuf, 64u, &rlen) ==
+                  SERVAL_STATUS_NEED_MORE_PACKETS);
+
+            // Horizon boundary: ord=127 accepted (span 127-0 < 128) on BOTH enc & dec;
+            // ord=128 (duplicate lbl 0) AND ord=129 (non-duplicate lbl 1, span 129 >= 128) rejected on BOTH!
+            uint8_t w127[67]{}, w128[67]{};
+            size_t wr = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, 127u, w127, 67u, &wr) == SERVAL_STATUS_OK);
+            CHECK(wr == 67u);
+            const serval_status_t d127 = serval_stream_v2_decoder_add_repair(dec, 127u, 64u, w127, 67u);
+            CHECK(d127 == SERVAL_STATUS_OK || d127 == SERVAL_STATUS_DEPENDENT_REPAIR);
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, 128u, w128, 67u, &wr) ==
+                  SERVAL_STATUS_CAPACITY_EXCEEDED);
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, 129u, w128, 67u, &wr) ==
+                  SERVAL_STATUS_CAPACITY_EXCEEDED);
+            // Decoder horizon check on non-duplicate label (ord=129 -> lbl=1 vs min_ord=0):
+            // Craft valid header for ord=129, newest=64 -> decoder must reject with CAPACITY_EXCEEDED.
+            uint8_t w129[67]{};
+            w129[0] = static_cast<uint8_t>(0x80u | (129u & 0x7Fu));
+            w129[1] = static_cast<uint8_t>((64u + 1u) & 0xFFu);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, 129u, 64u, w129, 67u) ==
+                  SERVAL_STATUS_CAPACITY_EXCEEDED);
+            serval_stream_v2_encoder_destroy(enc);
+            serval_stream_v2_decoder_destroy(dec);
+        }
+        std::printf("[PASS] T64 cross-ISA bit-exact parity (%u host ISAs), 128-label horizon & existential projection!\n",
+                    isas_tested);
+    }
+#endif
+}
+
+void test_c1_r2_hardening_regressions() {
+    using namespace serval::v2::stream;
+    // 1. [SM2-C1-R1-P1-1] M2-DEC UINT64_MAX - 1 boundary (zero wrap/hang in bin-major cache rebuild).
+    for (uint32_t W : {64u, 1024u}) {
+        serval_v2_options_t opts{};
+        CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_OK);
+        opts.w = W;
+        opts.packet_bytes = 64u;
+        size_t dws = 0u;
+        CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dws) == SERVAL_STATUS_OK);
+        AlignedBuf dbuf(dws);
+        serval_stream_v2_decoder_t* dec = nullptr;
+        CHECK(serval_stream_v2_decoder_create(&opts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+        const uint64_t hi_seq = std::numeric_limits<uint64_t>::max() - 1u;
+        const uint64_t win_start = hi_seq + 1u - static_cast<uint64_t>(W);
+        uint8_t zero_pkt[64]{};
+        // Feed all sources in [win_start, hi_seq] except hi_seq - 1 (all zeros) + zero repair wire
+        // -> exercises bin-major cache rebuild at scan_hi == UINT64_MAX and recovers hi_seq - 1!
+        for (uint64_t s = win_start; s <= hi_seq; ++s) {
+            if (s == hi_seq - 1u) continue;
+            CHECK(serval_stream_v2_decoder_add_source(dec, s, zero_pkt, 64u) == SERVAL_STATUS_OK);
+        }
+        CHECK(serval_stream_v2_decoder_add_repair(dec, 0u, hi_seq, zero_pkt, 64u) == SERVAL_STATUS_OK);
+        uint64_t rseq = 0u;
+        uint8_t rbuf[64]{};
+        size_t rlen = 0u;
+        CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, rbuf, 64u, &rlen) == SERVAL_STATUS_OK);
+        CHECK(rseq == hi_seq - 1u && rlen == 64u && std::memcmp(rbuf, zero_pkt, 64u) == 0);
+
+        // Also test single-source hi_seq with small window span < L (exercises win_start + off wrap).
+        CHECK(serval_stream_v2_decoder_reset(dec, 1u) == SERVAL_STATUS_OK);
+        uint8_t nz_pkt[64]{};
+        fill_source_packet(hi_seq, 0xBEEFULL, nz_pkt, 64u);
+        CHECK(serval_stream_v2_decoder_add_source(dec, hi_seq, nz_pkt, 64u) == SERVAL_STATUS_OK);
+        const serval_status_t st = serval_stream_v2_decoder_add_repair(dec, 0u, hi_seq, zero_pkt, 64u);
+        CHECK(st == SERVAL_STATUS_OK || st == SERVAL_STATUS_CAPACITY_EXCEEDED);
+        serval_stream_v2_decoder_destroy(dec);
+    }
+    std::printf("[PASS] [SM2-C1-R1-P1-1] M2-DEC UINT64_MAX-1 bin-major cache rebuild (W=64,1024 zero hang/wrap)\n");
+
+    // 2. [SM2-C1-R1-P1-2] & [SM2-C1-R1-P1-3] T32 (+ T64 when EXP=ON):
+    //    (a) Drainable DeliveryPin pending-slot exhaustion returns NEED_DRAIN (not CAPACITY_EXCEEDED).
+    //    (b) Variable-capacity deferral & explicit project_expired() both enforce the deliv_count drain barrier.
+    auto check_tiny_drain_barriers = [&](uint32_t profile_id, const char* tag) {
+        // (a) DeliveryPin saturation -> NEED_DRAIN on extra_pending_wait_flag > 0!
+        {
+            serval_v2_options_t opts{};
+            CHECK(serval_stream_v2_config_default(&opts, profile_id) == SERVAL_STATUS_OK);
+            size_t ews = 0u, dws = 0u;
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &ews) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dws) == SERVAL_STATUS_OK);
+            AlignedBuf ebuf(ews), dbuf(dws);
+            serval_stream_v2_encoder_t* enc = nullptr;
+            serval_stream_v2_decoder_t* dec = nullptr;
+            CHECK(serval_stream_v2_encoder_create(&opts, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&opts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+            // Recover s = 0..15 one-by-one WITHOUT popping (16 pinned Ring deliveries in slots 0..15).
+            uint64_t r_ord = 0u;
+            for (uint32_t s = 0u; s < 16u; ++s) {
+                uint8_t p[24]{};
+                fill_source_packet(s, 0xC102ULL, p, 24u);
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, p, 24u) == SERVAL_STATUS_OK);
+                uint8_t w[67]{};
+                size_t wr = 0u;
+                CHECK(serval_stream_v2_encoder_emit_repair(enc, r_ord, w, 67u, &wr) == SERVAL_STATUS_OK);
+                CHECK(serval_stream_v2_decoder_add_repair(dec, r_ord, s, w, 67u) == SERVAL_STATUS_OK);
+                ++r_ord;
+            }
+            // Supply s = 16..95 (s = 80..95 wrap to ring[0..15] and relocate all 16 pins into
+            // pending_bodies[0..15] as DeliveryPin -> free_pending_now == 0, deliv_count == 16!).
+            for (uint32_t s = 16u; s <= 95u; ++s) {
+                uint8_t p[24]{};
+                fill_source_packet(s, 0xC102ULL, p, 24u);
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, p, 24u) == SERVAL_STATUS_OK);
+                CHECK(serval_stream_v2_decoder_add_source(dec, s, p, 24u) == SERVAL_STATUS_OK);
+            }
+            // Recover s=96 (pins ring slot 16), deliver s=97..175, then s=176 collides on pinned
+            // ring[16] while all 16 pending_bodies are occupied by DeliveryPin -> MUST return NEED_DRAIN!
+            uint8_t p96[64]{};
+            fill_source_packet(96u, 0xC102ULL, p96, 64u);
+            CHECK(serval_stream_v2_encoder_add_source(enc, 96u, p96, 64u) == SERVAL_STATUS_OK);
+            uint8_t w96[67]{};
+            size_t wr96 = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, r_ord, w96, 67u, &wr96) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, r_ord, 96u, w96, 67u) == SERVAL_STATUS_OK);
+            ++r_ord;
+            for (uint32_t s = 97u; s <= 175u; ++s) {
+                uint8_t p[24]{};
+                fill_source_packet(s, 0xC102ULL, p, 24u);
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, p, 24u) == SERVAL_STATUS_OK);
+                CHECK(serval_stream_v2_decoder_add_source(dec, s, p, 24u) == SERVAL_STATUS_OK);
+            }
+            uint8_t p176[24]{};
+            fill_source_packet(176u, 0xC102ULL, p176, 24u);
+            CHECK(serval_stream_v2_encoder_add_source(enc, 176u, p176, 24u) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_source(dec, 176u, p176, 24u) == SERVAL_STATUS_NEED_DRAIN);
+            // Drain all 17 deliveries -> retry s=176 -> succeeds!
+            uint32_t popped = 0u;
+            for (;;) {
+                uint64_t rseq = 0u;
+                uint8_t rbuf[64]{};
+                size_t rlen = 0u;
+                const serval_status_t pst =
+                    serval_stream_v2_decoder_pop_recovered(dec, &rseq, rbuf, 64u, &rlen);
+                if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+                CHECK(pst == SERVAL_STATUS_OK);
+                ++popped;
+            }
+            CHECK(popped == 17u);
+            CHECK(serval_stream_v2_decoder_add_source(dec, 176u, p176, 24u) == SERVAL_STATUS_OK);
+            serval_stream_v2_encoder_destroy(enc);
+            serval_stream_v2_decoder_destroy(dec);
+        }
+
+        // (b) [SM2-C1-R1-P1-3] Explicit project_expired() drain barrier + [A-R2-P1-1] deferral/NEED_DRAIN!
+        {
+            serval_v2_options_t opts{};
+            CHECK(serval_stream_v2_config_default(&opts, profile_id) == SERVAL_STATUS_OK);
+            opts.u_cap = 8u;
+            opts.v_max = 8u;
+            opts.reorder_capacity = 0u;   // ring_cap = 64
+            opts.pending_capacity = 0u;   // Q = 0 -> immediate NEED_DRAIN on full V behind deliv_count > 0
+            size_t ews = 0u, dws = 0u;
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &ews) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dws) == SERVAL_STATUS_OK);
+            AlignedBuf ebuf(ews), dbuf(dws);
+            serval_stream_v2_encoder_t* enc = nullptr;
+            serval_stream_v2_decoder_t* dec = nullptr;
+            CHECK(serval_stream_v2_encoder_create(&opts, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&opts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+            // Recover s=0 (leave unpopped -> deliv_count==1), drop s=1..8 (fill V=8), advance s=9..65
+            // -> high_end=66 (ring_cap=64) so s=1 is expired behind deliv_count==1!
+            for (uint32_t s = 0u; s <= 66u; ++s) {
+                uint8_t p[24]{};
+                fill_source_packet(s, 0xC103ULL, p, 24u);
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, p, 24u) == SERVAL_STATUS_OK);
+                if (s == 0u) {
+                    uint8_t w0[67]{};
+                    size_t wr = 0u;
+                    CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, w0, 67u, &wr) == SERVAL_STATUS_OK);
+                    CHECK(serval_stream_v2_decoder_add_repair(dec, 0u, 0u, w0, 67u) == SERVAL_STATUS_OK);
+                } else if (s >= 9u && s <= 65u) {
+                    CHECK(serval_stream_v2_decoder_add_source(dec, s, p, 24u) == SERVAL_STATUS_OK);
+                }
+                if (s == 10u) {
+                    uint8_t w1[67]{};
+                    size_t wr = 0u;
+                    CHECK(serval_stream_v2_encoder_emit_repair(enc, 1u, w1, 67u, &wr) == SERVAL_STATUS_OK);
+                    CHECK(serval_stream_v2_decoder_add_repair(dec, 1u, 10u, w1, 67u) == SERVAL_STATUS_OK);
+                }
+            }
+            // 1. Explicit project_expired() MUST return 0 while deliv_count > 0!
+            if (profile_id == SERVAL_WIRE_V2_STREAM_T32) {
+                CHECK(t32_decoder_project_expired(reinterpret_cast<T32Decoder*>(dec)) == 0u);
+                CHECK(t32_decoder_stats(reinterpret_cast<const T32Decoder*>(dec)).projected_vars == 0u);
+            }
+#if SERVAL_ENABLE_EXPERIMENTAL_V2
+            else {
+                CHECK(t64_decoder_project_expired(reinterpret_cast<T64Decoder*>(dec)) == 0u);
+                CHECK(t64_decoder_stats(reinterpret_cast<const T64Decoder*>(dec)).projected_vars == 0u);
+            }
+#endif
+            // 2. With Q=0 and expired s=1 behind deliv_count==1, future repair at newest=66 returns NEED_DRAIN!
+            uint8_t w2[67]{};
+            size_t wr2 = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, 2u, w2, 67u, &wr2) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, 2u, 66u, w2, 67u) == SERVAL_STATUS_NEED_DRAIN);
+
+            // 3. Drain s=0 -> auto-projection frees expired s=1 immediately and w2 succeeds!
+            uint64_t rseq = 0u;
+            uint8_t rbuf[64]{};
+            size_t rlen = 0u;
+            CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, rbuf, 64u, &rlen) == SERVAL_STATUS_OK);
+            CHECK(rseq == 0u && rlen == 24u);
+            if (profile_id == SERVAL_WIRE_V2_STREAM_T32) {
+                CHECK(t32_decoder_stats(reinterpret_cast<const T32Decoder*>(dec)).projected_vars >= 1u);
+            }
+#if SERVAL_ENABLE_EXPERIMENTAL_V2
+            else {
+                CHECK(t64_decoder_stats(reinterpret_cast<const T64Decoder*>(dec)).projected_vars >= 1u);
+            }
+#endif
+            CHECK(serval_stream_v2_decoder_add_repair(dec, 2u, 66u, w2, 67u) == SERVAL_STATUS_OK);
+            serval_stream_v2_encoder_destroy(enc);
+            serval_stream_v2_decoder_destroy(dec);
+        }
+        std::printf("[PASS] [SM2-C1-R1-P1-2/3] %s DeliveryPin NEED_DRAIN + deferral/project_expired drain barriers\n",
+                    tag);
+    };
+
+    check_tiny_drain_barriers(SERVAL_WIRE_V2_STREAM_T32, "T32");
+#if SERVAL_ENABLE_EXPERIMENTAL_V2
+    check_tiny_drain_barriers(SERVAL_WIRE_V2_STREAM_T64, "T64");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -2905,13 +3819,15 @@ int main() {
     test_m2_one_million_packet_fuzz();
     test_s2_delayed_pair_r4_and_mode2b();
     test_s3_t32_marker_codec();
+    test_s3_t64_experimental();
     test_r2_hardening_regressions();
     test_r3_hardening_regressions();
+    test_c1_r2_hardening_regressions();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "SERVAL V2 STREAM TEST FAILED (%d failure(s))\n", g_failures);
         return 1;
     }
-    std::printf("ALL G-S1a, S-2 R4, S-3 T32 & R2/R3 REGRESSION WITNESSES PASSED!\n");
+    std::printf("ALL G-S1a, S-2 R4, S-3 T32/T64 & R2/R3 REGRESSION WITNESSES PASSED!\n");
     return 0;
 }

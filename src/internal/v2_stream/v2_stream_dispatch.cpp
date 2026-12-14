@@ -12,6 +12,7 @@
 #include "internal/v2_stream/m2_dec.hpp"
 #include "internal/v2_stream/r4_stream.hpp"
 #include "internal/v2_stream/t32_stream.hpp"
+#include "internal/v2_stream/t64_stream.hpp"
 
 namespace {
 
@@ -47,6 +48,11 @@ serval_status_t encoder_workspace_bytes(const serval_v2_options_t* opts,
     if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
         return t32_encoder_workspace_bytes(opts, out_bytes);
     }
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_T64 && experimental_enabled) {
+        return t64_encoder_workspace_bytes(opts, out_bytes);
+    }
+#endif
     *out_bytes = 0u;
     return SERVAL_STATUS_UNSUPPORTED;
 }
@@ -101,6 +107,17 @@ serval_status_t encoder_create(const serval_v2_options_t* opts,
         *out_enc = reinterpret_cast<serval_stream_v2_encoder_t*>(t32);
         return SERVAL_STATUS_OK;
     }
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_T64 && experimental_enabled) {
+        T64Encoder* t64 = nullptr;
+        const serval_status_t cst = t64_encoder_create(opts, workspace, workspace_bytes, &t64);
+        if (cst != SERVAL_STATUS_OK) {
+            return cst;
+        }
+        *out_enc = reinterpret_cast<serval_stream_v2_encoder_t*>(t64);
+        return SERVAL_STATUS_OK;
+    }
+#endif
     return SERVAL_STATUS_UNSUPPORTED;
 }
 
@@ -115,6 +132,13 @@ serval_status_t encoder_reset(serval_stream_v2_encoder_t* enc, uint64_t session_
     if (magic == kT32EncMagicTag) {
         return t32_encoder_reset(reinterpret_cast<T32Encoder*>(enc), session_epoch);
     }
+    if (magic == kT64EncMagicTag) {
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        return t64_encoder_reset(reinterpret_cast<T64Encoder*>(enc), session_epoch);
+#else
+        return SERVAL_STATUS_UNSUPPORTED;
+#endif
+    }
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -127,6 +151,10 @@ void encoder_destroy(serval_stream_v2_encoder_t* enc) noexcept {
         r4_encoder_destroy(reinterpret_cast<R4Encoder*>(enc));
     } else if (magic == kT32EncMagicTag) {
         t32_encoder_destroy(reinterpret_cast<T32Encoder*>(enc));
+    } else if (magic == kT64EncMagicTag) {
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        t64_encoder_destroy(reinterpret_cast<T64Encoder*>(enc));
+#endif
     }
 }
 
@@ -143,6 +171,13 @@ serval_status_t encoder_add_source(serval_stream_v2_encoder_t* enc,
     }
     if (magic == kT32EncMagicTag) {
         return t32_encoder_add_source(reinterpret_cast<T32Encoder*>(enc), seq, data, data_bytes);
+    }
+    if (magic == kT64EncMagicTag) {
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        return t64_encoder_add_source(reinterpret_cast<T64Encoder*>(enc), seq, data, data_bytes);
+#else
+        return SERVAL_STATUS_UNSUPPORTED;
+#endif
     }
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
@@ -163,6 +198,14 @@ serval_status_t encoder_emit_repair(serval_stream_v2_encoder_t* enc,
     if (magic == kT32EncMagicTag) {
         return t32_encoder_emit_repair(
             reinterpret_cast<T32Encoder*>(enc), repair_ord, out_wire, out_cap, out_written);
+    }
+    if (magic == kT64EncMagicTag) {
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        return t64_encoder_emit_repair(
+            reinterpret_cast<T64Encoder*>(enc), repair_ord, out_wire, out_cap, out_written);
+#else
+        return SERVAL_STATUS_UNSUPPORTED;
+#endif
     }
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
@@ -189,6 +232,11 @@ serval_status_t decoder_workspace_bytes(const serval_v2_options_t* opts,
     if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
         return t32_decoder_workspace_bytes(opts, out_bytes);
     }
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_T64 && experimental_enabled) {
+        return t64_decoder_workspace_bytes(opts, out_bytes);
+    }
+#endif
     *out_bytes = 0u;
     return SERVAL_STATUS_UNSUPPORTED;
 }
@@ -243,6 +291,17 @@ serval_status_t decoder_create(const serval_v2_options_t* opts,
         *out_dec = reinterpret_cast<serval_stream_v2_decoder_t*>(t32);
         return SERVAL_STATUS_OK;
     }
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_T64 && experimental_enabled) {
+        T64Decoder* t64 = nullptr;
+        const serval_status_t cst = t64_decoder_create(opts, workspace, workspace_bytes, &t64);
+        if (cst != SERVAL_STATUS_OK) {
+            return cst;
+        }
+        *out_dec = reinterpret_cast<serval_stream_v2_decoder_t*>(t64);
+        return SERVAL_STATUS_OK;
+    }
+#endif
     return SERVAL_STATUS_UNSUPPORTED;
 }
 
@@ -257,6 +316,13 @@ serval_status_t decoder_reset(serval_stream_v2_decoder_t* dec, uint64_t session_
     if (magic == kT32DecMagicTag) {
         return t32_decoder_reset(reinterpret_cast<T32Decoder*>(dec), session_epoch);
     }
+    if (magic == kT64DecMagicTag) {
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        return t64_decoder_reset(reinterpret_cast<T64Decoder*>(dec), session_epoch);
+#else
+        return SERVAL_STATUS_UNSUPPORTED;
+#endif
+    }
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -269,6 +335,10 @@ void decoder_destroy(serval_stream_v2_decoder_t* dec) noexcept {
         m2_decoder_destroy(reinterpret_cast<M2Decoder*>(dec));
     } else if (magic == kT32DecMagicTag) {
         t32_decoder_destroy(reinterpret_cast<T32Decoder*>(dec));
+    } else if (magic == kT64DecMagicTag) {
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        t64_decoder_destroy(reinterpret_cast<T64Decoder*>(dec));
+#endif
     }
 }
 
@@ -285,6 +355,13 @@ serval_status_t decoder_add_source(serval_stream_v2_decoder_t* dec,
     }
     if (magic == kT32DecMagicTag) {
         return t32_decoder_add_source(reinterpret_cast<T32Decoder*>(dec), seq, data, data_bytes);
+    }
+    if (magic == kT64DecMagicTag) {
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        return t64_decoder_add_source(reinterpret_cast<T64Decoder*>(dec), seq, data, data_bytes);
+#else
+        return SERVAL_STATUS_UNSUPPORTED;
+#endif
     }
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
@@ -306,6 +383,14 @@ serval_status_t decoder_add_repair(serval_stream_v2_decoder_t* dec,
         return t32_decoder_add_repair(
             reinterpret_cast<T32Decoder*>(dec), repair_ord, newest_seq, wire_data, wire_bytes);
     }
+    if (magic == kT64DecMagicTag) {
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        return t64_decoder_add_repair(
+            reinterpret_cast<T64Decoder*>(dec), repair_ord, newest_seq, wire_data, wire_bytes);
+#else
+        return SERVAL_STATUS_UNSUPPORTED;
+#endif
+    }
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -325,6 +410,14 @@ serval_status_t decoder_pop_recovered(serval_stream_v2_decoder_t* dec,
     if (magic == kT32DecMagicTag) {
         return t32_decoder_pop_recovered(
             reinterpret_cast<T32Decoder*>(dec), out_seq, out_data, out_cap, out_bytes);
+    }
+    if (magic == kT64DecMagicTag) {
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        return t64_decoder_pop_recovered(
+            reinterpret_cast<T64Decoder*>(dec), out_seq, out_data, out_cap, out_bytes);
+#else
+        return SERVAL_STATUS_UNSUPPORTED;
+#endif
     }
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
