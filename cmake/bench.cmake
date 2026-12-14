@@ -30,3 +30,19 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/bench_rateless.cpp")
     cheetah_rateless_add_bench(bench_rateless bench/bench_rateless.cpp)
 endif()
+
+if(CHEETAH_RATELESS_BUILD_BENCHMARKS AND
+   TARGET serval_c AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/bench_serval_v2.cpp")
+    add_executable(bench_serval_v2 bench/bench_serval_v2.cpp)
+    set_target_properties(bench_serval_v2 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(bench_serval_v2 PRIVATE
+        ${CHEETAH_RATELESS_COMMON_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
+    )
+    target_link_libraries(bench_serval_v2 PRIVATE serval::serval_c)
+endif()
