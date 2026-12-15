@@ -24,6 +24,7 @@ struct Avx2NibbleOps {
     static constexpr size_t kW = 32u;
     static constexpr uint32_t kLanes16 = 2u;
     static constexpr bool kLargeRegFile = false;
+    static constexpr bool kHasMaskedTail = false;
 
     struct Lut {
         __m256i lo;
@@ -83,6 +84,11 @@ struct Avx2NibbleOps {
     }
     static CHEETAH_FORCE_INLINE Vec madd_split(Vec acc, const Split& s, const Lut& l) noexcept {
         return _mm256_xor_si256(acc, mul_split(s, l));
+    }
+    static CHEETAH_FORCE_INLINE void madd_split_both(Vec& a0, Vec& a1, const Split& s, const Lut& l) noexcept {
+        const Vec m = mul_split(s, l);
+        a0 = _mm256_xor_si256(a0, m);
+        a1 = _mm256_xor_si256(a1, m);
     }
     static CHEETAH_FORCE_INLINE void prefetch_r(const uint8_t* p) noexcept {
         _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0);

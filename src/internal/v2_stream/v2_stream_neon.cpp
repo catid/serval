@@ -38,6 +38,7 @@ struct NeonNibbleOps {
     static constexpr size_t kW = 16u;
     static constexpr uint32_t kLanes16 = 1u;
     static constexpr bool kLargeRegFile = true;  // AArch64 has 32 architectural v0..v31 registers!
+    static constexpr bool kHasMaskedTail = false;
 
     struct Lut {
         uint8x16_t lo;
@@ -78,6 +79,11 @@ struct NeonNibbleOps {
     }
     static CHEETAH_FORCE_INLINE Vec madd_split(Vec acc, const Split& s, const Lut& l) noexcept {
         return veorq_u8(acc, mul_split(s, l));
+    }
+    static CHEETAH_FORCE_INLINE void madd_split_both(Vec& a0, Vec& a1, const Split& s, const Lut& l) noexcept {
+        const Vec m = mul_split(s, l);
+        a0 = veorq_u8(a0, m);
+        a1 = veorq_u8(a1, m);
     }
     static CHEETAH_FORCE_INLINE void prefetch_r(const uint8_t* p) noexcept {
 #if defined(__GNUC__) || defined(__clang__)

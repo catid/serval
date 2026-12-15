@@ -24,6 +24,7 @@ struct Ssse3NibbleOps {
     static constexpr size_t kW = 16u;
     static constexpr uint32_t kLanes16 = 1u;
     static constexpr bool kLargeRegFile = false;
+    static constexpr bool kHasMaskedTail = false;
 
     struct Lut {
         __m128i lo;
@@ -76,6 +77,11 @@ struct Ssse3NibbleOps {
     }
     static CHEETAH_FORCE_INLINE Vec madd_split(Vec acc, const Split& s, const Lut& l) noexcept {
         return _mm_xor_si128(acc, mul_split(s, l));
+    }
+    static CHEETAH_FORCE_INLINE void madd_split_both(Vec& a0, Vec& a1, const Split& s, const Lut& l) noexcept {
+        const Vec m = mul_split(s, l);
+        a0 = _mm_xor_si128(a0, m);
+        a1 = _mm_xor_si128(a1, m);
     }
     static CHEETAH_FORCE_INLINE void prefetch_r(const uint8_t* p) noexcept {
         _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0);

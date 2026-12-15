@@ -25,6 +25,18 @@ struct Avx512NibbleOps {
     static constexpr size_t kW = 64u;
     static constexpr uint32_t kLanes16 = 4u;
     static constexpr bool kLargeRegFile = true;
+    static constexpr bool kHasMaskedTail = true;
+    using Mask = __mmask64;
+
+    static CHEETAH_FORCE_INLINE Mask tail_mask(size_t rem) noexcept {
+        return static_cast<__mmask64>((uint64_t{1ull} << rem) - 1ull);
+    }
+    static CHEETAH_FORCE_INLINE Vec maskz_loadu(Mask m, const uint8_t* p) noexcept {
+        return _mm512_maskz_loadu_epi8(m, p);
+    }
+    static CHEETAH_FORCE_INLINE void mask_storeu(uint8_t* p, Mask m, Vec v) noexcept {
+        _mm512_mask_storeu_epi8(p, m, v);
+    }
 
     struct Lut {
         __m512i lo;
@@ -86,6 +98,12 @@ struct Avx512NibbleOps {
     static CHEETAH_FORCE_INLINE Vec madd_split(Vec acc, const Split& s, const Lut& l) noexcept {
         return _mm512_ternarylogic_epi64(
             acc, _mm512_shuffle_epi8(l.lo, s.lo), _mm512_shuffle_epi8(l.hi, s.hi), 0x96);
+    }
+    static CHEETAH_FORCE_INLINE void madd_split_both(Vec& a0, Vec& a1, const Split& s, const Lut& l) noexcept {
+        const Vec p_lo = _mm512_shuffle_epi8(l.lo, s.lo);
+        const Vec p_hi = _mm512_shuffle_epi8(l.hi, s.hi);
+        a0 = _mm512_ternarylogic_epi64(a0, p_lo, p_hi, 0x96);
+        a1 = _mm512_ternarylogic_epi64(a1, p_lo, p_hi, 0x96);
     }
     static CHEETAH_FORCE_INLINE void prefetch_r(const uint8_t* p) noexcept {
         _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0);
