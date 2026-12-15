@@ -16150,10 +16150,10 @@ struct PlanScanSummary {
     return false;
 }
 
-// Zero-heap, bounded-stack (<= 15 KiB) exact left-to-right sequential scan matching
+// Zero-heap, bounded-stack (<= 24 KiB) exact left-to-right sequential scan matching
 // `FountainDecoder::decode_block()` 1:1 on every input for all K in [1, kMaxK]:
 //   - Fast Path 0 (O(N), 64 B stack): strictly increasing sources & strictly increasing repairs.
-//   - Fast Path 1 (O(N), 14.5 KiB stack): exact hash-table + max-heap for K <= 1024.
+//   - Fast Path 1 (O(N), 22.75 KiB stack): exact hash-table + max-heap for K <= 1024.
 //   - General Path 2 (<= 10 KiB stack, 0 heap): exact bitset + hash-stripe + exact monotonic-M
 //     characterization R(i) = {r = packet_ids[j] >= K : j < i && coord(r) <= M(i)}.
 [[nodiscard]] Status plan_scan_packet_ids_noheap(uint32_t K,
@@ -16236,14 +16236,20 @@ struct PlanScanSummary {
         return Status::Ok;
     }
 
-    // Fast Path 1: K <= 1024 exact O(N) decode_block() simulation on 14.5 KiB stack.
-    if (K <= 1024u) {
+    // Fast Path 1: K <= 1024 exact O(N) decode_block() simulation on 22.75 KiB stack.
+    // Note: repair_hash_capacity(1024) == next_pow2(2 * 1024 + 1) == 4096.
+    constexpr uint32_t kFastPathMaxK = 1024u;
+    constexpr uint32_t kFastPathHashCap = 4096u;
+    if (K <= kFastPathMaxK) {
         uint64_t src_bits[16]{};
-        uint32_t rep_coord[1024];
-        uint16_t rep_heap[1024];
-        uint32_t hash_keys[2048];
-        uint64_t hash_used[32]{};
+        uint32_t rep_coord[kFastPathMaxK];
+        uint16_t rep_heap[kFastPathMaxK];
+        uint32_t hash_keys[kFastPathHashCap];
+        uint64_t hash_used[kFastPathHashCap / 64u]{};
         const uint32_t hash_cap = repair_hash_capacity(K);
+        if (hash_cap > kFastPathHashCap) {
+            return Status::InternalError;
+        }
         const uint32_t hash_mask = hash_cap - 1u;
         uint32_t num_sys = 0u;
         uint32_t num_rep = 0u;

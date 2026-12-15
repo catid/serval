@@ -16828,6 +16828,81 @@ void test_nw4_ongrid_and_subspace_fiber() {
     }
 }
 
+void test_p0_plan_unordered_k1024() {
+    using namespace serval;
+    std::printf("[Test 27] P0-SERVAL-PLAN-1024: Unordered K={1023,1024,1025} FountainDecodePlan scan\n");
+    const size_t S = 64u;
+    const FountainConfig cfg{};
+
+    for (uint32_t K : {1023u, 1024u, 1025u}) {
+        BlockFixture fx;
+        fx.init(K, S, 0x10240000ULL ^ K);
+        FountainEncoder enc;
+        Workspace enc_ws(FountainEncoder::required_workspace_bytes(K, S, cfg));
+        Workspace emit_ws(FountainEncoder::required_emit_scratch_bytes(K, S, 1u));
+        REQUIRE(enc.reset(K, S, enc_ws, cfg) == Status::Ok);
+        REQUIRE(enc.encode_block(fx.src_ptrs.data()) == Status::Ok);
+
+        // Case 1: 100% repairs (K + 96 surplus repairs) in reversed + interleaved order.
+        // At K == 1024, repair_hash_capacity(1024) == 4096, exercising the full hash table
+        // plus max-heap eviction (h_erase + h_insert) in plan_scan_packet_ids_noheap.
+        const uint32_t extra = 96u;
+        const uint32_t total = K + extra;
+        std::vector<uint32_t> ids;
+        ids.reserve(total);
+        for (uint32_t i = 0u; i < total; ++i) {
+            const uint32_t ridx = (total - 1u - i) * 3u + 7u;
+            ids.push_back(FountainEncoder::repair_packet_id(K, ridx));
+        }
+        // Deterministic Fisher-Yates shuffle so packet_ids are strictly non-monotonic.
+        uint64_t rng = 0x9E3779B97F4A7C15ULL ^ K;
+        for (uint32_t i = total - 1u; i > 0u; --i) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            const uint32_t j = static_cast<uint32_t>((rng >> 33u) % (i + 1u));
+            std::swap(ids[i], ids[j]);
+        }
+
+        const size_t max_rep_b = FountainEncoder::max_repair_wire_bytes(S);
+        std::vector<uint8_t> rep_store(static_cast<size_t>(total) * max_rep_b, 0u);
+        std::vector<const uint8_t*> ptrs(total);
+        std::vector<size_t> lens(total);
+        for (uint32_t i = 0u; i < total; ++i) {
+            const uint32_t ridx = ids[i] - K;
+            uint8_t* dst = rep_store.data() + static_cast<size_t>(i) * max_rep_b;
+            size_t written = 0u;
+            emit_ws.reset();
+            REQUIRE(enc.emit_repair(ridx, dst, emit_ws, &written) == Status::Ok);
+            ptrs[i] = dst;
+            lens[i] = written;
+        }
+
+        const size_t pws_b = FountainDecodePlan::required_workspace_bytes(K, ids.data(), total, cfg);
+        const size_t iws_b = FountainDecodePlan::required_init_scratch_bytes(K, ids.data(), total, cfg, 1u);
+        const size_t sws_b = FountainDecodePlan::required_stripe_scratch_bytes(K, S, cfg, 1u);
+        REQUIRE(pws_b > 0u);
+        REQUIRE(iws_b > 0u);
+        REQUIRE(sws_b > 0u);
+
+        Workspace pws(pws_b), iws(iws_b), sws(sws_b);
+        FountainDecodePlan plan;
+        REQUIRE(plan.init(K, ids.data(), total, cfg, pws, iws) == Status::Ok);
+
+        std::vector<uint8_t> out(static_cast<size_t>(K) * S, 0x5Au);
+        std::vector<uint8_t*> out_ptrs(K);
+        for (uint32_t i = 0u; i < K; ++i) {
+            out_ptrs[i] = out.data() + static_cast<size_t>(i) * S;
+        }
+        REQUIRE(plan.decode_stripe(S, ptrs.data(), out_ptrs.data(), sws, ParallelForFn{}, lens.data()) == Status::Ok);
+        REQUIRE(std::memcmp(out.data(), fx.src_storage.data(), out.size()) == 0);
+
+        // Case 2: Duplicate repair inside unordered K-packet set must return DuplicatePacket cleanly.
+        std::vector<uint32_t> dup_ids(ids.begin(), ids.begin() + K);
+        dup_ids[K - 1u] = dup_ids[K / 2u];
+        REQUIRE(FountainDecodePlan::required_workspace_bytes(K, dup_ids.data(), K, cfg) == 0u);
+        REQUIRE(plan.init(K, dup_ids.data(), K, cfg, pws, iws) == Status::DuplicatePacket);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -16860,6 +16935,7 @@ int main() {
     test_pass2_p1_and_p2_regressions();
     test_wave_d_f3_alt_and_f2_a();
     test_nw4_ongrid_and_subspace_fiber();
+    test_p0_plan_unordered_k1024();
 
     std::printf("ALL Mode 1 Fountain tests PASSED (%llu assertions).\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));
