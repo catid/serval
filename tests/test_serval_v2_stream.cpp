@@ -5768,8 +5768,11 @@ void test_wave3_round2_phase0_regressions() {
             setup_latched(8106u, false);
             CHECK(m2_decoder_add_source(dec_c, 5u, pkts23.data() + 5u * S, S) == SERVAL_STATUS_INCONSISTENT_EQUATION);
             CHECK(m2_decoder_add_source(dec_c, 5u, pkts23.data() + 5u * S, S) == SERVAL_STATUS_DUPLICATE_PACKET);
-            // d3: Next-call add_repair(5, 20) surfaces INCONSISTENT_EQUATION BEFORE mutating -> retry returns DEPENDENT_REPAIR!
+            // d3: Invalid add_repair(..., UINT64_MAX, ...) returns INVALID_ARGUMENT WITHOUT consuming
+            //     the latched INCONSISTENT_EQUATION; next valid add_repair(5, 20) surfaces it -> retry returns DEPENDENT_REPAIR!
             setup_latched(8107u, false);
+            CHECK(m2_decoder_add_repair(dec_c, 5u, std::numeric_limits<uint64_t>::max(), r5_valid.data(), S) ==
+                  SERVAL_STATUS_INVALID_ARGUMENT);
             CHECK(m2_decoder_add_repair(dec_c, 5u, 20u, r5_valid.data(), S) == SERVAL_STATUS_INCONSISTENT_EQUATION);
             CHECK(m2_decoder_add_repair(dec_c, 5u, 20u, r5_valid.data(), S) == SERVAL_STATUS_DEPENDENT_REPAIR);
             // d4: Next-call flush_horizon() surfaces INCONSISTENT_EQUATION, then OK!

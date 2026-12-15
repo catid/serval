@@ -3932,7 +3932,7 @@ serval_status_t m2_decoder_add_repair(M2Decoder* dec,
     if (dec == nullptr || dec->magic != kM2DecMagic) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    if (wire_data == nullptr) {
+    if (wire_data == nullptr || newest_seq == std::numeric_limits<uint64_t>::max()) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (wire_bytes != static_cast<size_t>(dec->opts.packet_bytes)) {
@@ -3967,9 +3967,6 @@ serval_status_t m2_decoder_add_repair(M2Decoder* dec,
     }
 
     if (dec->lazy_horizon_enabled) {
-        if (newest_seq == std::numeric_limits<uint64_t>::max()) {
-            return SERVAL_STATUS_INVALID_ARGUMENT;
-        }
         const uint64_t win_end = newest_seq + 1u;
         if (dec->has_any_event) {
             const uint64_t min_allowed_end =
