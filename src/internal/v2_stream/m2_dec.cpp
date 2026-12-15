@@ -1331,6 +1331,7 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
                                                uint64_t q_r,
                                                uint64_t win_start,
                                                uint64_t win_end,
+                                               uint32_t expected_add_needed,
                                                bool bits_valid) noexcept {
     const size_t S = dec->coded_bytes;
     const uint32_t bmask = dec->bit_mask;
@@ -1364,35 +1365,89 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
     };
     if (bits_valid) {
         const uint64_t scan_hi = (win_end < dec->bit_hi) ? win_end : dec->bit_hi;
-        uint64_t cur = win_start;
-        while (cur < scan_hi) {
-            const uint32_t pos = static_cast<uint32_t>(cur) & bmask;
-            const uint32_t wi = pos >> 6u;
-            const uint32_t lo_b = pos & 63u;
-            const uint64_t rem = scan_hi - cur;
-            const uint32_t take = (rem < static_cast<uint64_t>(64u - lo_b))
-                                      ? static_cast<uint32_t>(rem)
-                                      : (64u - lo_b);
-            const uint64_t seg_mask = word_range_mask(lo_b, lo_b + take);
-            const uint64_t k_w = dec->known_bits[wi] & seg_mask;
-            if (k_w != 0u) {
-                uint64_t in_c_mask = 0u;
-                const uint64_t seg_hi = cur + take;
-                if (seg_hi > dec->cache_lo && cur < dec->cache_hi) {
-                    const uint64_t o_lo = (cur > dec->cache_lo) ? cur : dec->cache_lo;
-                    const uint64_t o_hi = (seg_hi < dec->cache_hi) ? seg_hi : dec->cache_hi;
-                    const uint32_t ob0 = lo_b + static_cast<uint32_t>(o_lo - cur);
-                    const uint32_t ob1 = lo_b + static_cast<uint32_t>(o_hi - cur);
-                    in_c_mask = dec->cache_bits[wi] & word_range_mask(ob0, ob1);
-                }
-                uint64_t add_w = (k_w & ~in_c_mask) >> lo_b;
-                while (add_w != 0u) {
-                    const uint32_t b = ctz64_baseline(add_w);
-                    add_w &= (add_w - 1ULL);
-                    rec_add(cur + static_cast<uint64_t>(b));
+        // Fast path: scan right edge [max(win_start, cache_hi), scan_hi) first (~1 word).
+        // When no mid-window recoveries/late sources occurred since the last repair
+        // (add_cnt == expected_add_needed), skip scanning all O(W/64) interior cache words!
+        const uint64_t right_lo = (win_start > dec->cache_hi) ? win_start : dec->cache_hi;
+        if (right_lo < scan_hi) {
+            for_each_set_in_range(dec->known_bits, bmask, right_lo, scan_hi, rec_add);
+        }
+        if (add_cnt < expected_add_needed) {
+            const uint32_t tail_cnt = add_cnt;
+            uint32_t rem_add = expected_add_needed - tail_cnt;
+            if (rem_add > 64u - tail_cnt) {
+                rem_add = 64u - tail_cnt;
+            }
+            if (tail_cnt > 0u) {
+                std::memmove(add_seqs + rem_add, add_seqs, static_cast<size_t>(tail_cnt) * sizeof(uint64_t));
+            }
+            uint32_t pre_cnt = 0u;
+            auto rec_pre = [&](uint64_t s) noexcept {
+                add_seqs[pre_cnt++] = s;
+                bit_set(dec->cache_bits, static_cast<uint32_t>(s) & bmask);
+                ++dec->cache_count;
+                ++dec->stats.cache_patches;
+            };
+            const uint64_t pre_hi = (scan_hi < dec->cache_hi) ? scan_hi : dec->cache_hi;
+            // 1. Left edge outside cache: [win_start, min(pre_hi, cache_lo))
+            if (win_start < dec->cache_lo && win_start < pre_hi && pre_cnt < rem_add) {
+                const uint64_t left_hi = (pre_hi < dec->cache_lo) ? pre_hi : dec->cache_lo;
+                uint64_t cur = win_start;
+                while (cur < left_hi && pre_cnt < rem_add) {
+                    const uint32_t pos = static_cast<uint32_t>(cur) & bmask;
+                    const uint32_t wi = pos >> 6u;
+                    const uint32_t lo_b = pos & 63u;
+                    const uint64_t rem = left_hi - cur;
+                    const uint32_t take = (rem < static_cast<uint64_t>(64u - lo_b))
+                                              ? static_cast<uint32_t>(rem)
+                                              : (64u - lo_b);
+                    uint64_t add_w = (dec->known_bits[wi] & word_range_mask(lo_b, lo_b + take)) >> lo_b;
+                    while (add_w != 0u && pre_cnt < rem_add) {
+                        const uint32_t b = ctz64_baseline(add_w);
+                        add_w &= (add_w - 1ULL);
+                        rec_pre(cur + static_cast<uint64_t>(b));
+                    }
+                    cur += take;
                 }
             }
-            cur += take;
+            // 2. Interior overlap [max(win_start, cache_lo), pre_hi): 5-insn aligned scan!
+            const uint64_t ov_lo = (win_start > dec->cache_lo) ? win_start : dec->cache_lo;
+            if (ov_lo < pre_hi && pre_cnt < rem_add) {
+                uint64_t cur = ov_lo;
+                while (cur < pre_hi && pre_cnt < rem_add) {
+                    const uint32_t pos = static_cast<uint32_t>(cur) & bmask;
+                    const uint32_t wi = pos >> 6u;
+                    const uint32_t lo_b = pos & 63u;
+                    const uint64_t rem = pre_hi - cur;
+                    if (lo_b == 0u && rem >= 64ULL) {
+                        uint64_t add_w = dec->known_bits[wi] & ~dec->cache_bits[wi];
+                        if (CHEETAH_UNLIKELY(add_w != 0u)) {
+                            do {
+                                const uint32_t b = ctz64_baseline(add_w);
+                                add_w &= (add_w - 1ULL);
+                                rec_pre(cur + static_cast<uint64_t>(b));
+                            } while (add_w != 0u && pre_cnt < rem_add);
+                        }
+                        cur += 64u;
+                    } else {
+                        const uint32_t take = (rem < static_cast<uint64_t>(64u - lo_b))
+                                                  ? static_cast<uint32_t>(rem)
+                                                  : (64u - lo_b);
+                        const uint64_t seg_mask = word_range_mask(lo_b, lo_b + take);
+                        uint64_t add_w = ((dec->known_bits[wi] & ~dec->cache_bits[wi]) & seg_mask) >> lo_b;
+                        while (add_w != 0u && pre_cnt < rem_add) {
+                            const uint32_t b = ctz64_baseline(add_w);
+                            add_w &= (add_w - 1ULL);
+                            rec_pre(cur + static_cast<uint64_t>(b));
+                        }
+                        cur += take;
+                    }
+                }
+            }
+            if (pre_cnt < rem_add && tail_cnt > 0u) {
+                std::memmove(add_seqs + pre_cnt, add_seqs + rem_add, static_cast<size_t>(tail_cnt) * sizeof(uint64_t));
+            }
+            add_cnt = pre_cnt + tail_cnt;
         }
     } else {
         uint32_t rs = ring_slot_fast(dec, win_start);
@@ -1672,13 +1727,14 @@ CHEETAH_NOINLINE void rebuild_cache_bank_transition(M2Decoder* dec,
     }
 
     // Rebuild ONLY the L frequency bins directly (1-write stream_dot_gf16_1dst, cap 65 covers W=16384/L=255).
+    const auto dot_fn = resolve_stream_dot_gf16_1dst(dec->kt->isa);
     const uint32_t start_mod_L = static_cast<uint32_t>(win_start % static_cast<uint64_t>(L));
     for (uint32_t bin = 0u; bin < L; ++bin) {
         const uint32_t off = (bin >= start_mod_L) ? (bin - start_mod_L) : (bin + L - start_mod_L);
         const uint32_t dst_slot = dec->cache_class_major ? ((bin % A) * 5u + (bin / A)) : bin;
-        uint8_t* b_dst[1] = {cache_slot_ptr(dec->cache_data, dst_slot, S)};
+        uint8_t* const b_dst = cache_slot_ptr(dec->cache_data, dst_slot, S);
         if (scan_hi <= win_start || static_cast<uint64_t>(off) >= scan_hi - win_start) {
-            std::memset(b_dst[0], 0, S);
+            std::memset(b_dst, 0, S);
             continue;
         }
         uint64_t s = win_start + static_cast<uint64_t>(off);
@@ -1697,7 +1753,7 @@ CHEETAH_NOINLINE void rebuild_cache_bank_transition(M2Decoder* dec,
                 b_c16[b_cnt] = tbl.exp_table[exp_idx];
                 ++b_cnt;
                 if (b_cnt == 65u) {
-                    batch_matmul_gf16(*dec->kt, b_dst, 1u, b_srcs, b_cnt, b_c16, S, b_accum);
+                    dot_fn(b_dst, b_srcs, b_c16, b_cnt, S, b_accum);
                     b_accum = true;
                     b_cnt = 0u;
                 }
@@ -1712,9 +1768,9 @@ CHEETAH_NOINLINE void rebuild_cache_bank_transition(M2Decoder* dec,
             if (exp_idx >= 65535u) exp_idx -= 65535u;
         }
         if (b_cnt > 0u) {
-            batch_matmul_gf16(*dec->kt, b_dst, 1u, b_srcs, b_cnt, b_c16, S, b_accum);
+            dot_fn(b_dst, b_srcs, b_c16, b_cnt, S, b_accum);
         } else if (!b_accum) {
-            std::memset(b_dst[0], 0, S);
+            std::memset(b_dst, 0, S);
         }
     }
     if (dec->cache_folded) {
@@ -1741,15 +1797,13 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
     const uint32_t w_mask = dec->r4.w - 1u;
     const uint32_t b_q = r4_bank_base_freq(dec->r4, q_r);
     const auto& tbl = serval::gf16_log_exp_tables();
-    const uint32_t step_exp = static_cast<uint32_t>((static_cast<uint64_t>(b_q) * L) % 65535ULL);
-    const uint32_t step_ring = L % ring_cap;
     const uint64_t scan_hi = bits_valid ? ((win_end < dec->bit_hi) ? win_end : dec->bit_hi) : win_end;
 
     std::memset(dec->cache_bits, 0, static_cast<size_t>(dec->bit_words) * sizeof(uint64_t));
 
     uint32_t cnt = 0u;
-    bool used_linear_rebuild = false;
     {
+        const auto rebuild_chunk_fn = resolve_stream_m2_rebuild_chunk(dec->kt->isa);
         std::memset(dec->cache_data, 0, static_cast<size_t>(L + m_mom) * S);
         dec->cache_mom_origin = 0u;
         uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L) * S;
@@ -1767,8 +1821,8 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
             if (cur_stripe != dec->cache_mom_origin) {
                 shift_cache_moment_origin(dec, cur_stripe);
             }
-            dispatch_stream_m2_rebuild_chunk(dec->kt->isa, dec->cache_data, mom_base, m_mom,
-                                             r_ptrs, r_bins, r_c16, r_z8, r_cnt, S);
+            rebuild_chunk_fn(dec->cache_data, mom_base, m_mom,
+                             r_ptrs, r_bins, r_c16, r_z8, r_cnt, S);
             r_cnt = 0u;
         };
 
@@ -1841,120 +1895,6 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
             dec->cache_folded = false;
             set_cache_folded_mode(dec, true);
         }
-        used_linear_rebuild = true;
-    }
-
-    if (!used_linear_rebuild) {
-        const uint32_t start_mod_L = static_cast<uint32_t>(win_start % static_cast<uint64_t>(L));
-        for (uint32_t bin = 0u; bin < L; ++bin) {
-            const uint32_t off = (bin >= start_mod_L) ? (bin - start_mod_L) : (bin + L - start_mod_L);
-            uint8_t* b_dst[1] = {cache_slot_ptr(dec->cache_data, bin, S)};
-            if (scan_hi <= win_start || static_cast<uint64_t>(off) >= scan_hi - win_start) {
-                std::memset(b_dst[0], 0, S);
-                continue;
-            }
-            uint64_t s = win_start + static_cast<uint64_t>(off);
-            uint32_t rs = static_cast<uint32_t>(s % static_cast<uint64_t>(ring_cap));
-            uint32_t exp_idx = static_cast<uint32_t>((static_cast<uint64_t>(b_q) * (s % 65535ULL)) % 65535ULL);
-            const uint8_t* b_srcs[65];
-            uint16_t b_c16[65];
-            uint32_t b_cnt = 0u;
-            bool b_accum = false;
-            while (s < scan_hi) {
-                const bool present = bits_valid
-                                         ? bit_test(dec->known_bits, static_cast<uint32_t>(s) & bmask)
-                                         : (dec->ring_tags[rs].valid != 0u && dec->ring_tags[rs].seq == s);
-                if (present) {
-                    b_srcs[b_cnt] = ring_slot_ptr(dec, rs);
-                    b_c16[b_cnt] = tbl.exp_table[exp_idx];
-                    ++b_cnt;
-                    bit_set(dec->cache_bits, static_cast<uint32_t>(s) & bmask);
-                    ++cnt;
-                    if (b_cnt == 65u) {
-                        batch_matmul_gf16(*dec->kt, b_dst, 1u, b_srcs, b_cnt, b_c16, S, b_accum);
-                        b_accum = true;
-                        b_cnt = 0u;
-                    }
-                }
-                if (scan_hi - s <= static_cast<uint64_t>(L)) {
-                    break;
-                }
-                s += L;
-                rs += step_ring;
-                if (rs >= ring_cap) rs -= ring_cap;
-                exp_idx += step_exp;
-                if (exp_idx >= 65535u) exp_idx -= 65535u;
-            }
-            if (b_cnt > 0u) {
-                batch_matmul_gf16(*dec->kt, b_dst, 1u, b_srcs, b_cnt, b_c16, S, b_accum);
-            } else if (!b_accum) {
-                std::memset(b_dst[0], 0, S);
-            }
-        }
-
-        uint8_t* mom_dsts[6];
-        for (uint32_t i = 0u; i < m_mom; ++i) {
-            mom_dsts[i] = cache_slot_ptr(dec->cache_data, L + i, S);
-            std::memset(mom_dsts[i], 0, S);
-        }
-        dec->cache_mom_origin = 0u;
-        const uint8_t* m_ptrs[64];
-        uint8_t m_zs[64];
-        uint32_t m_cnt = 0u;
-        uint16_t cur_stripe = 0u;
-        bool have_stripe = false;
-        auto flush_moms = [&]() noexcept {
-            if (m_cnt == 0u) return;
-            if (cur_stripe != dec->cache_mom_origin) {
-                shift_cache_moment_origin(dec, cur_stripe);
-            }
-            uint8_t mom_mat8[6u * 64u];
-            for (uint32_t j = 0u; j < m_cnt; ++j) {
-                const uint8_t z_s = m_zs[j];
-                uint8_t zp = 1u;
-                for (uint32_t i = 0u; i < m_mom; ++i) {
-                    mom_mat8[i * m_cnt + j] = zp;
-                    zp = serval::gf8_mul(zp, z_s);
-                }
-            }
-            dec->kt->matmul_gf8(mom_dsts, m_mom, m_ptrs, m_cnt, mom_mat8, 0u, S, /*accumulate=*/true);
-            m_cnt = 0u;
-        };
-        auto push_mom = [&](uint64_t s, uint32_t rs) noexcept {
-            const uint16_t y_s = static_cast<uint16_t>(s & static_cast<uint64_t>(w_mask));
-            const uint16_t st = (dec->r4.w >= 256u) ? static_cast<uint16_t>(y_s & 0xFF00u) : 0u;
-            if (have_stripe && st != cur_stripe) {
-                flush_moms();
-            }
-            cur_stripe = st;
-            have_stripe = true;
-            m_ptrs[m_cnt] = ring_slot_ptr(dec, rs);
-            m_zs[m_cnt] = static_cast<uint8_t>(y_s & 0xFFu);
-            ++m_cnt;
-            if (m_cnt == 64u) flush_moms();
-        };
-        uint32_t rs0 = static_cast<uint32_t>(win_start % static_cast<uint64_t>(ring_cap));
-        if (bits_valid) {
-            uint64_t prev_s = win_start;
-            for_each_set_in_range(dec->cache_bits, bmask, win_start, scan_hi, [&](uint64_t s) noexcept {
-                const uint64_t step = s - prev_s;
-                prev_s = s;
-                rs0 = (step < ring_cap)
-                          ? ((rs0 + static_cast<uint32_t>(step)) >= ring_cap
-                                 ? (rs0 + static_cast<uint32_t>(step) - ring_cap)
-                                 : (rs0 + static_cast<uint32_t>(step)))
-                          : static_cast<uint32_t>(s % static_cast<uint64_t>(ring_cap));
-                push_mom(s, rs0);
-            });
-        } else {
-            for (uint64_t s = win_start; s < scan_hi; ++s) {
-                if (dec->ring_tags[rs0].valid != 0u && dec->ring_tags[rs0].seq == s) {
-                    push_mom(s, rs0);
-                }
-                if (++rs0 == ring_cap) rs0 = 0u;
-            }
-        }
-        flush_moms();
     }
 
     dec->cache_valid = true;
@@ -2138,16 +2078,18 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
             } else {
                 dec->ema_diff_x8 = static_cast<uint16_t>((static_cast<uint32_t>(dec->ema_diff_x8) * 7u + clamped_d * 8u) >> 3u);
             }
-            if (!dec->cache_folded && dec->ema_diff_x8 <= 72u) {
+            const uint32_t fold_thresh_x8 = (dec->r4.A * 72u) / 17u;
+            const uint32_t unfold_thresh_x8 = (dec->r4.A * 104u) / 17u;
+            if (!dec->cache_folded && dec->ema_diff_x8 <= fold_thresh_x8) {
                 set_cache_folded_mode(dec, true);
-            } else if (dec->cache_folded && dec->ema_diff_x8 >= 104u) {
+            } else if (dec->cache_folded && dec->ema_diff_x8 >= unfold_thresh_x8) {
                 set_cache_folded_mode(dec, false);
             }
         }
         if (dec->m_mom == 4u &&
             remove_needed <= 64u && add_needed <= 64u &&
             remove_needed > 0u && add_needed > 0u) {
-            apply_paired_cache_patch(dec, q_r, win_start, win_end, bits_valid);
+            apply_paired_cache_patch(dec, q_r, win_start, win_end, add_needed, bits_valid);
             evaluate_cache_for_repair(dec, dec->cache_data, repair_ord, a_coef, out_known_sum);
             return;
         }
@@ -2741,31 +2683,71 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     };
 
     if (bits_valid) {
-        // Ultra-fast 64-bit word scan over [win_start, min(win_end, bit_hi)) (~16 words for W=1024!).
+        // Ultra-fast 64-bit word scan over [win_start, min(win_end, bit_hi)):
+        // aligned interior words inside [cache_lo, cache_hi) hit a 7-instruction
+        // zero-SWAR fastpath when (k_w & c_w) == ~0ULL (~95% of words at W=4096..16384!).
         const uint64_t known_hi = (win_end < dec->bit_hi) ? win_end : dec->bit_hi;
+        const bool c_valid = dec->cache_valid;
+        const uint64_t c_lo = dec->cache_lo;
+        const uint64_t c_hi = dec->cache_hi;
         uint64_t cur = win_start;
         while (cur < known_hi && !cap_exceeded) {
             const uint32_t pos = static_cast<uint32_t>(cur) & bmask;
             const uint32_t wi = pos >> 6u;
             const uint32_t lo_b = pos & 63u;
             const uint64_t rem = known_hi - cur;
+            if (lo_b == 0u && rem >= 64ULL) {
+                const uint64_t k_w = dec->known_bits[wi];
+                if (c_valid && cur >= c_lo && cur < c_hi && (c_hi - cur) >= 64ULL) {
+                    const uint64_t c_w = dec->cache_bits[wi];
+                    if (CHEETAH_LIKELY((k_w & c_w) == ~0ULL)) {
+                        known_in_win += 64u;
+                        overlap_present += 64u;
+                        cur += 64u;
+                        continue;
+                    }
+                    const uint64_t miss_w = ~k_w;
+                    const uint32_t k_cnt = (miss_w == 0u) ? 64u : (64u - popcount64_baseline(miss_w));
+                    known_in_win += k_cnt;
+                    const uint64_t add_w = k_w & ~c_w;
+                    const uint32_t a_cnt = (add_w == 0u) ? 0u : popcount64_baseline(add_w);
+                    add_needed += a_cnt;
+                    overlap_present += (k_cnt - a_cnt);
+                    uint64_t mw = miss_w;
+                    while (mw != 0u) {
+                        const uint32_t b = ctz64_baseline(mw);
+                        mw &= (mw - 1ULL);
+                        if (!record_missing(cur + static_cast<uint64_t>(b))) {
+                            break;
+                        }
+                    }
+                    cur += 64u;
+                    continue;
+                }
+                if (!c_valid && CHEETAH_LIKELY(k_w == ~0ULL)) {
+                    known_in_win += 64u;
+                    cur += 64u;
+                    continue;
+                }
+            }
             const uint32_t take = (rem < static_cast<uint64_t>(64u - lo_b))
                                       ? static_cast<uint32_t>(rem)
                                       : (64u - lo_b);
             const uint64_t seg_mask = word_range_mask(lo_b, lo_b + take);
             const uint64_t k_w = dec->known_bits[wi] & seg_mask;
-            const uint32_t k_cnt = popcount64_baseline(k_w);
+            const uint64_t miss_raw = (~k_w) & seg_mask;
+            const uint32_t k_cnt = (miss_raw == 0u) ? take : popcount64_baseline(k_w);
             known_in_win += k_cnt;
 
-            if (dec->cache_valid && k_w != 0u) {
+            if (c_valid && k_w != 0u) {
                 const uint64_t seg_hi = cur + take;
-                if (seg_hi > dec->cache_lo && cur < dec->cache_hi) {
-                    const uint64_t o_lo = (cur > dec->cache_lo) ? cur : dec->cache_lo;
-                    const uint64_t o_hi = (seg_hi < dec->cache_hi) ? seg_hi : dec->cache_hi;
+                if (seg_hi > c_lo && cur < c_hi) {
+                    const uint64_t o_lo = (cur > c_lo) ? cur : c_lo;
+                    const uint64_t o_hi = (seg_hi < c_hi) ? seg_hi : c_hi;
                     const uint32_t ob0 = lo_b + static_cast<uint32_t>(o_lo - cur);
                     const uint32_t ob1 = lo_b + static_cast<uint32_t>(o_hi - cur);
                     const uint64_t ov_w = k_w & dec->cache_bits[wi] & word_range_mask(ob0, ob1);
-                    const uint32_t ov_cnt = popcount64_baseline(ov_w);
+                    const uint32_t ov_cnt = (ov_w == k_w) ? k_cnt : popcount64_baseline(ov_w);
                     overlap_present += ov_cnt;
                     add_needed += (k_cnt - ov_cnt);
                 } else {
@@ -2773,7 +2755,7 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                 }
             }
 
-            uint64_t miss_w = ((~k_w) & seg_mask) >> lo_b;
+            uint64_t miss_w = miss_raw >> lo_b;
             while (miss_w != 0u) {
                 const uint32_t b = ctz64_baseline(miss_w);
                 miss_w &= (miss_w - 1ULL);
@@ -3045,6 +3027,26 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
             const uint32_t wi = pos >> 6u;
             const uint32_t lo_b = pos & 63u;
             const uint64_t rem = cur_hi - cur;
+            if (lo_b == 0u && rem >= 64ULL) {
+                uint64_t miss_bits = ~dec->known_bits[wi];
+                if (CHEETAH_LIKELY(miss_bits == 0u)) {
+                    cur += 64u;
+                    continue;
+                }
+                if (exclude_seq != std::numeric_limits<uint64_t>::max() &&
+                    exclude_seq >= cur && (exclude_seq - cur) < 64ULL) {
+                    miss_bits &= ~(1ULL << static_cast<uint32_t>(exclude_seq - cur));
+                }
+                while (miss_bits != 0u) {
+                    ++missing;
+                    if (missing >= stop_after) {
+                        return stop_after;
+                    }
+                    miss_bits &= (miss_bits - 1ULL);
+                }
+                cur += 64u;
+                continue;
+            }
             const uint32_t take = (rem < static_cast<uint64_t>(64u - lo_b))
                                       ? static_cast<uint32_t>(rem)
                                       : (64u - lo_b);
@@ -3500,11 +3502,12 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
     }
 
     if (dec->horizon_staged_count > 0u) {
+        const uint8_t prev_staged = dec->horizon_staged_count;
         const serval_status_t pre_st = replay_endangered_before_source(dec, seq, rslot);
         if (pre_st != SERVAL_STATUS_OK) {
             return pre_st;
         }
-        if (ring_has_seq(dec, seq, rslot)) {
+        if (dec->horizon_staged_count != prev_staged && ring_has_seq(dec, seq, rslot)) {
             if (std::memcmp(ring_slot_ptr(dec, rslot), data, dec->coded_bytes) == 0) {
                 observe_source_reorder_lag(dec, seq);
                 return SERVAL_STATUS_DUPLICATE_PACKET;
