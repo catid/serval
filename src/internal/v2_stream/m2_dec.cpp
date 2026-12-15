@@ -407,6 +407,7 @@ struct alignas(64) M2Decoder {
     uint8_t horizon_staged_count = 0u;
     uint8_t horizon_max_staged = 0u;
     bool pending_replay_inconsistent = false;
+    bool deferred_replay_pending = false;
 };
 static_assert((sizeof(void*) == 8u) ? (sizeof(M2Decoder) == 832u) : (sizeof(M2Decoder) <= 704u),
               "M2Decoder header size must remain exact +0 B across 64-bit and 32-bit ABIs");
@@ -839,6 +840,7 @@ inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch) noexcept 
     dec->horizon_staged_count = 0u;
     dec->horizon_max_staged = 0u;
     dec->pending_replay_inconsistent = false;
+    dec->deferred_replay_pending = false;
     dec->stats = M2DecCounters{};
 }
 
@@ -3391,6 +3393,9 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
             --dec->horizon_staged_count;
             inc_sat_u32(dec->stats.horizon_replayed);
             if (st == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                if (dec->deferred_count > 0u) {
+                    dec->deferred_replay_pending = true;
+                }
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
         }
@@ -3407,8 +3412,12 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
     bool pop_one_oldest_horizon = false,
     uint64_t arrived_src_seq = std::numeric_limits<uint64_t>::max()) noexcept {
     if (dec->deferred_count == 0u || dec->delivery_count > 0u) {
+        if (dec->deferred_count == 0u) {
+            dec->deferred_replay_pending = false;
+        }
         return SERVAL_STATUS_OK;
     }
+    dec->deferred_replay_pending = false;
     uint64_t cap_demoted_mask = 0ULL;
     bool progress = true;
     while (progress && dec->deferred_count > 0u && dec->delivery_count == 0u) {
@@ -3483,6 +3492,9 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
                     --dec->horizon_staged_count;
                     inc_sat_u32(dec->stats.horizon_replayed);
                     if (st == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                        if (dec->deferred_count > 0u) {
+                            dec->deferred_replay_pending = true;
+                        }
                         return SERVAL_STATUS_INCONSISTENT_EQUATION;
                     }
                 }
@@ -3528,6 +3540,9 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
                     --dec->deferred_count;
                     progress = true;
                     if (st == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                        if (dec->deferred_count > 0u) {
+                            dec->deferred_replay_pending = true;
+                        }
                         return SERVAL_STATUS_INCONSISTENT_EQUATION;
                     }
                     if (dec->delivery_count > 0u) {
@@ -3719,6 +3734,24 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
     if (dec->delivery_count > 0u) {
         return SERVAL_STATUS_NEED_DRAIN;
     }
+    if (CHEETAH_UNLIKELY(dec->pending_replay_inconsistent)) {
+        dec->pending_replay_inconsistent = false;
+        if (dec->deferred_replay_pending && dec->deferred_count > 0u) {
+            if (replay_deferred_repairs(dec) == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                dec->pending_replay_inconsistent = true;
+            }
+        }
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
+    if (CHEETAH_UNLIKELY(dec->deferred_replay_pending && dec->deferred_count > 0u)) {
+        const serval_status_t rst = replay_deferred_repairs(dec);
+        if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+            return rst;
+        }
+        if (dec->delivery_count > 0u) {
+            return SERVAL_STATUS_NEED_DRAIN;
+        }
+    }
 
     uint32_t rslot = 0u;
     if (ring_has_seq(dec, seq, rslot)) {
@@ -3800,15 +3833,7 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
                 (void)m2_decoder_project_expired(dec);
             }
             const serval_status_t rst = replay_deferred_repairs(dec);
-            if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
-                dec->pending_replay_inconsistent = false;
-                return rst;
-            }
-            if (dec->pending_replay_inconsistent) {
-                dec->pending_replay_inconsistent = false;
-                return SERVAL_STATUS_INCONSISTENT_EQUATION;
-            }
-            return SERVAL_STATUS_OK;
+            return (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) ? rst : SERVAL_STATUS_OK;
         }
 
         inc_sat_u32(dec->stats.late_piv_sources);
@@ -3836,15 +3861,7 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
                 (void)m2_decoder_project_expired(dec);
             }
             const serval_status_t rst = replay_deferred_repairs(dec);
-            if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
-                dec->pending_replay_inconsistent = false;
-                return rst;
-            }
-            if (dec->pending_replay_inconsistent) {
-                dec->pending_replay_inconsistent = false;
-                return SERVAL_STATUS_INCONSISTENT_EQUATION;
-            }
-            return SERVAL_STATUS_OK;
+            return (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) ? rst : SERVAL_STATUS_OK;
         }
 
         uint32_t* in_row = dec->scalar_scratch;
@@ -3877,15 +3894,7 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
             (void)m2_decoder_project_expired(dec);
         }
         const serval_status_t rst = replay_deferred_repairs(dec);
-        if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
-            dec->pending_replay_inconsistent = false;
-            return rst;
-        }
-        if (dec->pending_replay_inconsistent) {
-            dec->pending_replay_inconsistent = false;
-            return SERVAL_STATUS_INCONSISTENT_EQUATION;
-        }
-        return SERVAL_STATUS_OK;
+        return (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) ? rst : SERVAL_STATUS_OK;
     }
 
     if (dec->has_any_event &&
@@ -3909,13 +3918,8 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
     if (dec->deferred_count > 0u) {
         const serval_status_t rst = replay_deferred_repairs(dec, 0u, false, seq);
         if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
-            dec->pending_replay_inconsistent = false;
             return rst;
         }
-    }
-    if (dec->pending_replay_inconsistent) {
-        dec->pending_replay_inconsistent = false;
-        return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
     return SERVAL_STATUS_OK;
 }
@@ -3942,6 +3946,24 @@ serval_status_t m2_decoder_add_repair(M2Decoder* dec,
     }
     if (dec->delivery_count > 0u) {
         return SERVAL_STATUS_NEED_DRAIN;
+    }
+    if (CHEETAH_UNLIKELY(dec->pending_replay_inconsistent)) {
+        dec->pending_replay_inconsistent = false;
+        if (dec->deferred_replay_pending && dec->deferred_count > 0u) {
+            if (replay_deferred_repairs(dec) == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                dec->pending_replay_inconsistent = true;
+            }
+        }
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
+    if (CHEETAH_UNLIKELY(dec->deferred_replay_pending && dec->deferred_count > 0u)) {
+        const serval_status_t rst = replay_deferred_repairs(dec);
+        if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+            return rst;
+        }
+        if (dec->delivery_count > 0u) {
+            return SERVAL_STATUS_NEED_DRAIN;
+        }
     }
 
     if (dec->lazy_horizon_enabled) {
@@ -4045,15 +4067,7 @@ serval_status_t m2_decoder_add_repair(M2Decoder* dec,
                     }
                     const serval_status_t rst =
                         replay_deferred_repairs(dec, 0u, /*pop_one_oldest_horizon=*/false);
-                    if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
-                        dec->pending_replay_inconsistent = false;
-                        return rst;
-                    }
-                    if (dec->pending_replay_inconsistent) {
-                        dec->pending_replay_inconsistent = false;
-                        return SERVAL_STATUS_INCONSISTENT_EQUATION;
-                    }
-                    return SERVAL_STATUS_OK;
+                    return (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) ? rst : SERVAL_STATUS_OK;
                 }
             }
             if (dec->delivery_count > 0u) {
@@ -4077,13 +4091,8 @@ serval_status_t m2_decoder_add_repair(M2Decoder* dec,
         const serval_status_t rst =
             replay_deferred_repairs(dec, 0u, /*pop_one_oldest_horizon=*/false);
         if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
-            dec->pending_replay_inconsistent = false;
             return rst;
         }
-    }
-    if (st == SERVAL_STATUS_OK && dec->pending_replay_inconsistent) {
-        dec->pending_replay_inconsistent = false;
-        return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
     return st;
 }
@@ -4117,16 +4126,24 @@ serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
     }
 
     if (dec->delivery_count == 0u) {
-        if (dec->pending_replay_inconsistent) {
+        if (CHEETAH_UNLIKELY(dec->pending_replay_inconsistent)) {
             dec->pending_replay_inconsistent = false;
-            if (dec->deferred_count > 0u) {
+            if (dec->deferred_replay_pending && dec->deferred_count > 0u) {
                 if (replay_deferred_repairs(dec) == SERVAL_STATUS_INCONSISTENT_EQUATION) {
                     dec->pending_replay_inconsistent = true;
                 }
             }
             return SERVAL_STATUS_INCONSISTENT_EQUATION;
         }
-        return SERVAL_STATUS_NEED_MORE_PACKETS;
+        if (CHEETAH_UNLIKELY(dec->deferred_replay_pending && dec->deferred_count > 0u)) {
+            const serval_status_t rst = replay_deferred_repairs(dec);
+            if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                return rst;
+            }
+        }
+        if (dec->delivery_count == 0u) {
+            return SERVAL_STATUS_NEED_MORE_PACKETS;
+        }
     }
 
     const DeliveryEntry& e = dec->delivery_q[dec->delivery_head];
@@ -4175,20 +4192,22 @@ serval_status_t m2_decoder_flush_horizon(M2Decoder* dec) noexcept {
     if (dec->delivery_count > 0u) {
         return SERVAL_STATUS_NEED_DRAIN;
     }
-    const bool had_inconsistent = dec->pending_replay_inconsistent;
-    dec->pending_replay_inconsistent = false;
-    if (dec->horizon_staged_count == 0u) {
-        if (had_inconsistent) {
-            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    if (CHEETAH_UNLIKELY(dec->pending_replay_inconsistent)) {
+        dec->pending_replay_inconsistent = false;
+        if (dec->deferred_replay_pending && dec->deferred_count > 0u) {
+            if (replay_deferred_repairs(dec) == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                dec->pending_replay_inconsistent = true;
+            }
         }
-        return SERVAL_STATUS_OK;
-    }
-    const serval_status_t rst =
-        replay_deferred_repairs(dec, std::numeric_limits<uint64_t>::max(), false);
-    if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION || had_inconsistent) {
         return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
-    return rst;
+    if (dec->horizon_staged_count > 0u) {
+        return replay_deferred_repairs(dec, std::numeric_limits<uint64_t>::max(), false);
+    }
+    if (CHEETAH_UNLIKELY(dec->deferred_replay_pending && dec->deferred_count > 0u)) {
+        return replay_deferred_repairs(dec, 0u, false);
+    }
+    return SERVAL_STATUS_OK;
 }
 
 M2DecStats m2_decoder_stats(const M2Decoder* dec) noexcept {
