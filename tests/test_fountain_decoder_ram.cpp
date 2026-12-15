@@ -5914,6 +5914,46 @@ void test_wave_c4_track_3a() {
             }
         }
 
+        // Targeted log_t=18 (K=262144, m_top=10 outer 2-stage LCH split under 0x11D):
+        // dense-only (k_s==0), nonzero dense shift (coord 262144..393215), partial-width S=140 (L=35 < 64),
+        // verified with collab path diagnostics + 1T reference bit-exact comparison (B-P2-03).
+        {
+            const uint32_t K = 262144u;
+            const size_t S = 140u;  // L = 35 < 64 partial-width tail slice
+            const uint32_t e0 = 131072u;
+            BlockData blk;
+            blk.init(K, S, 0xC4041800ull);
+            std::vector<uint32_t> sys;
+            sys.reserve(K - e0);
+            for (uint32_t i = 0u; i < K; i += 2u) sys.push_back(i);
+            std::vector<uint32_t> reps;
+            reps.reserve(e0);
+            for (uint32_t j = 0u; j < e0; ++j) reps.push_back(j * 2u);  // block 1 -> coord 262144 + 2j (nonzero shift)
+            EncodedPackets pkts;
+            encode_selected_packets(blk, sys, reps, pkts, pool4.parallel_for_fn());
+
+            FountainConfig cfg{};
+            const size_t req4 = std::max<size_t>(
+                FountainDecoder::required_workspace_bytes(K, S, cfg, 4u),
+                size_t{160u} * 1024u * 1024u);
+            {
+                ScopedFountainDiag diag;
+                FountainDecodeStats st4{};
+                REQUIRE(run_stateless_a5(blk, pkts, cfg, req4, pool4.parallel_for_fn(),
+                                         FountainDecodeRegime::RegimeB_Dense, true, &st4) == Status::Ok);
+                REQUIRE(st4.active_tier == Tier::Tier32);
+                REQUIRE(st4.dense_block_count == 1u);
+                REQUIRE(st4.sparse_repair_count == 0u);
+                REQUIRE(diag.get(kDiagRegbCompact) == 1u);
+                REQUIRE(diag.get(kDiagLastCompactWSlab) == 64u);
+                REQUIRE(diag.get(kDiagLastCompactPlaneStagger) == 64u);
+            }
+            // Bit-exact comparison against 1T reference decode
+            const size_t req1 = FountainDecoder::required_workspace_bytes(K, S, cfg, 1u);
+            REQUIRE(run_stateless_a5(blk, pkts, cfg, req1, {},
+                                     FountainDecodeRegime::RegimeB_Dense) == Status::Ok);
+        }
+
         // Key-ISA parity on Tier-32 collab 2D-blocked dense path (K=32768, S=129 odd-S, 4T)
         {
             const uint32_t K = 32768u;

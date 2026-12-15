@@ -124,7 +124,14 @@ static CHEETAH_FORCE_INLINE __m128i iso128(__m128i v) noexcept {
 }
 
 static CHEETAH_FORCE_INLINE __m512i iso512(__m512i v) noexcept {
-    return _mm512_gf2p8affine_epi64_epi8(v, _mm512_set1_epi64(static_cast<long long>(kPascalIso11B11D)), 0);
+    // Allow EVEX {1to8} memory broadcast from .rodata instead of pinning a loop-carried ZMM
+    // across 32-ZMM-saturated GF64 dot-product inner loops on GCC.
+    static constexpr uint64_t kIsoMem = kPascalIso11B11D;
+    const uint64_t* p = &kIsoMem;
+#if defined(__GNUC__) && !defined(__clang__)
+    asm("" : "+r"(p));
+#endif
+    return _mm512_gf2p8affine_epi64_epi8(v, _mm512_set1_epi64(static_cast<long long>(*p)), 0);
 }
 
 consteval uint8_t gf8_mul_fast_ce(uint8_t a, uint8_t b) noexcept {
@@ -911,7 +918,7 @@ void tiny_scale_gf64_64b_avx512_gfni(uint8_t* dst,
         }
         return;
     }
-    // Exact factored shifted-Cauchy inverse fastpath: c64 == (1ULL << 63) ^ z (4 vgf2p8mulb, 0 spills/pushes!).
+    // Exact factored shifted-Cauchy inverse fastpath: c64 == (1ULL << 63) ^ z (4 vgf2p8affineqb, 0 spills/pushes!).
     if (CHEETAH_LIKELY((c64 & ~UINT64_C(0xFF)) == (UINT64_C(1) << 63u))) {
         const __m512i x = _mm512_loadu_si512(src);
         const __m256i a = _mm512_castsi512_si256(x);

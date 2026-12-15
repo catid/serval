@@ -114,6 +114,10 @@ struct FountainDecodePlanState;
 // Mode 1 Configuration, Regime Diagnostics & Stats
 // ============================================================================
 
+// Nominal Mode 1 decode regime classification derived deterministically from
+// (K, T, e_0, repair geometry, config). Preserved identically across 1T/MT,
+// stateful/borrowed APIs, and internal opportunistic fastpaths (such as narrow-q
+// aligned-grid acceleration or CCD-local collaborative dense blocking).
 enum class FountainDecodeRegime : uint8_t {
     None = 0,
     ZeroLoss = 1,          // e_0 == 0 (all K systematic packets received)
@@ -218,7 +222,7 @@ struct FountainConfig {
 };
 
 struct FountainDecodeStats {
-    FountainDecodeRegime regime = FountainDecodeRegime::None;
+    FountainDecodeRegime regime = FountainDecodeRegime::None;  // Nominal dispatch regime classification
     Tier active_tier = Tier::Tier8;
     uint32_t k = 0u;
     uint32_t domain_t = 0u;

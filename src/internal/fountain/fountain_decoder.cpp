@@ -221,8 +221,9 @@ static constexpr uint32_t kDiagDirectPacked = 27u;
 static constexpr uint32_t kDiagDirectPackedFallback = 28u;
 static constexpr uint32_t kDiagFiberQuotient = 29u;
 static constexpr uint32_t kDiagOnGridAdjoint = 30u;
-static constexpr uint32_t kDiagUnsplitGrid = 31u;
-static constexpr uint32_t kFountainDiagCounterCount = 32u;
+static constexpr uint32_t kDiagUnsplitGrid = 31u;    // h=1 single-run aligned grid
+static constexpr uint32_t kDiagUnsplitGridH2 = 32u;  // h=2 closed-form equal-2-run grid
+static constexpr uint32_t kFountainDiagCounterCount = 33u;
 
 static std::atomic<bool> g_fountain_diag_enabled{false};
 static std::atomic<uint64_t> g_fountain_diag_counters[kFountainDiagCounterCount]{};
@@ -285,6 +286,7 @@ void fountain_set_test_unsplit_grid_mode(int mode) noexcept {
 }
 #else
 static constexpr uint32_t kDiagUnsplitGrid = 31u;
+static constexpr uint32_t kDiagUnsplitGridH2 = 32u;
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((always_inline))
 #elif defined(_MSC_VER)
@@ -8770,8 +8772,10 @@ template <typename Traits>
 //   Splits T = M_top * 256 (log_t in [15, 18], i.e. T in {32K, 65K, 131K, 262K})
 //   into L2-hot 256-row bottom-8 subblocks and L2-hot top-m_top chunks across
 //   CCD-local teams (~32 MiB/CCD instead of 32-128 MiB/worker = 8x smaller L3
-//   footprint!). Uses exact Cantor split s_{8+k}(sh ^ omega(b<<8)) == s_k(s_8(sh)
-//   ^ omega(b)) and Leibniz derivation deriv_T = (I \otimes deriv_256) ^ (deriv_top \otimes I).
+//   footprint!). Uses exact Cantor splits s_8(v_{8+k}) = v_k (k < 8) and
+//   s_{16}(v_{16+k}) = v_k (k < 16) under 0x11D (splitting top stages 8..log_t-1
+//   into 8-stage inner blocks + outer (m_top - 8)-stage butterflies at s_{16}(sh)
+//   for log_t in {17, 18}) and Leibniz derivation deriv_T = (I \otimes deriv_256) ^ (deriv_top \otimes I).
 //   Opportunistic (+0 B required_workspace_bytes; falls back cleanly on tight scratch).
 // ============================================================================
 [[nodiscard]] bool try_tier32_collab_2d_dense(const DecodeContext& ctx,
@@ -13738,8 +13742,16 @@ inline void lch_fft_1d_gf32_small(uint32_t* data, uint32_t log_n, uint32_t shift
     }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CHEETAH_FOUNTAIN_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define CHEETAH_FOUNTAIN_NOINLINE __declspec(noinline)
+#else
+#define CHEETAH_FOUNTAIN_NOINLINE
+#endif
+
 template <typename Traits>
-[[nodiscard]] bool try_decode_unsplit_aligned_grid(DecodeContext& ctx) noexcept {
+[[nodiscard]] CHEETAH_FOUNTAIN_NOINLINE bool try_decode_unsplit_aligned_grid(DecodeContext& ctx) noexcept {
     static_assert(Traits::kTier == Tier::Tier16 || Traits::kTier == Tier::Tier32);
     using Elem = typename Traits::Elem;
 
@@ -13825,31 +13837,44 @@ template <typename Traits>
     if (inv_r_sys == nullptr) return false;
     Traits::batch_inv(loc.R_sys, inv_r_sys, K);
 
-    // 2. Compute u[j], den[j] = Lambda(l_j), g[j], and h=2 transport scalars via one batch_inv.
-    Elem u_vec[128], g_vec[128], den_vec[128], inv_in[257], inv_out[257];
+    // 2. Compute u[j], den[j] = Lambda(l_j), g[j], and h=2 scalars via Workspace (+0 B public ws, < 2 KiB stack).
+    Elem* const u_vec = ctx.scratch->alloc<Elem>(e);
+    Elem* const g_vec = ctx.scratch->alloc<Elem>(e);
+    Elem* const den_vec = ctx.scratch->alloc<Elem>(e);
+    Elem* const weight = ctx.scratch->alloc<Elem>(q);
+    int16_t* const col = ctx.scratch->alloc<int16_t>(q);
+    uint32_t* const other = ctx.scratch->alloc<uint32_t>(e);
+    uint32_t* const sub_idx = ctx.scratch->alloc<uint32_t>(e);
+    uint8_t** const out_rows = ctx.scratch->alloc<uint8_t*>(e);
+    if (!u_vec || !g_vec || !den_vec || !weight || !col || !other || !sub_idx || !out_rows) return false;
     const Elem root0 = Traits::eval_s_coord(d_run, grid_base[0]);
     const Elem root1 = (h_runs == 2u) ? Traits::eval_s_coord(d_run, grid_base[1]) : Elem{0u};
     const Elem diff01 = (h_runs == 2u) ? static_cast<Elem>(root0 ^ root1) : Elem{1u};
-    for (uint32_t j = 0u; j < e; ++j) {
-        const Elem sl = Traits::eval_s_coord(d_run, ctx.L0[j]);
-        const Elem d_l = (h_runs == 2u) ? Traits::mul(static_cast<Elem>(sl ^ root0), static_cast<Elem>(sl ^ root1))
-                                        : static_cast<Elem>(sl ^ root0);
-        den_vec[j] = d_l;
-        inv_in[j] = Traits::mul(Traits::eval_s_coord(log_t, ctx.sel_coords[j]), loc.R_deriv_rep[j]);
-        inv_in[e + j] = Traits::mul(loc.L_sys[ctx.L0[j]], d_l);
-    }
-    inv_in[2u * e] = diff01;
-    Traits::batch_inv(inv_in, inv_out, static_cast<size_t>(2u) * e + 1u);
-    const Elem inv_diff01 = inv_out[2u * e];
-    for (uint32_t j = 0u; j < e; ++j) {
-        u_vec[j] = Traits::mul(loc.L_rep[j], inv_out[j]);
-        g_vec[j] = Traits::mul(loc.R_sys[ctx.L0[j]], inv_out[e + j]);
+    Elem inv_diff01 = Elem{1u};
+    {
+        Workspace::Scope inv_scope(*ctx.scratch);
+        const size_t inv_cnt = static_cast<size_t>(2u) * e + 1u;
+        Elem* const inv_in = ctx.scratch->alloc<Elem>(inv_cnt);
+        Elem* const inv_out = ctx.scratch->alloc<Elem>(inv_cnt);
+        if (inv_in == nullptr || inv_out == nullptr) return false;
+        for (uint32_t j = 0u; j < e; ++j) {
+            const Elem sl = Traits::eval_s_coord(d_run, ctx.L0[j]);
+            const Elem d_l = (h_runs == 2u) ? Traits::mul(static_cast<Elem>(sl ^ root0), static_cast<Elem>(sl ^ root1))
+                                            : static_cast<Elem>(sl ^ root0);
+            den_vec[j] = d_l;
+            inv_in[j] = Traits::mul(Traits::eval_s_coord(log_t, ctx.sel_coords[j]), loc.R_deriv_rep[j]);
+            inv_in[e + j] = Traits::mul(loc.L_sys[ctx.L0[j]], d_l);
+        }
+        inv_in[2u * e] = diff01;
+        Traits::batch_inv(inv_in, inv_out, inv_cnt);
+        inv_diff01 = inv_out[2u * e];
+        for (uint32_t j = 0u; j < e; ++j) {
+            u_vec[j] = Traits::mul(loc.L_rep[j], inv_out[j]);
+            g_vec[j] = Traits::mul(loc.R_sys[ctx.L0[j]], inv_out[e + j]);
+        }
     }
 
     // 3. Partition selected repairs into grid slot col[0..q-1] vs unabsorbed other[0..n-1] & weight[0..q-1].
-    int16_t col[128];
-    uint32_t other[128];
-    Elem weight[128];
     for (uint32_t i = 0u; i < q; ++i) col[i] = -1;
     const uint32_t mask_m = m_run - 1u;
     uint32_t n = 0u;
@@ -13868,10 +13893,13 @@ template <typename Traits>
         }
     }
     if (covered < q) {
+        Workspace::Scope m_scope(*ctx.scratch);
         uint32_t p = 2u;
         while (p <= e) p <<= 1u;
         const uint32_t log_p = baseline_ctz32(p);
-        uint16_t m_coeff[256];
+        uint16_t* const m_coeff = ctx.scratch->alloc<uint16_t>(p);
+        Elem* const m_eval = ctx.scratch->alloc<Elem>(p);
+        if (m_coeff == nullptr || m_eval == nullptr) return false;
         for (uint32_t i = 0u; i < p; ++i) m_coeff[i] = static_cast<uint16_t>(loc.L_sys[i]);
         for (uint32_t j = 0u; j < e && ctx.L0[j] < p; ++j) m_coeff[ctx.L0[j]] = 0u;
         kt.lch_ifft_1d_gf16(m_coeff, log_p, 0u);
@@ -13880,34 +13908,39 @@ template <typename Traits>
             const uint32_t p_base = grid_base[g_i] & ~(p - 1u);
             const uint32_t sub_off = grid_base[g_i] - p_base;
             if constexpr (Traits::kTier == Tier::Tier16) {
-                uint16_t m_eval[256];
                 std::memcpy(m_eval, m_coeff, static_cast<size_t>(p) * sizeof(uint16_t));
                 kt.lch_fft_1d_gf16(m_eval, log_p, omega16(p_base));
-                for (uint32_t idx = 0u; idx < m_run; ++idx) weight[g_i * m_run + idx] = m_eval[sub_off + idx];
             } else {
-                uint32_t m32[256];
-                for (uint32_t i = 0u; i < p; ++i) m32[i] = static_cast<uint32_t>(m_coeff[i]);
-                lch_fft_1d_gf32_small(m32, log_p, omega32(p_base));
-                for (uint32_t idx = 0u; idx < m_run; ++idx) weight[g_i * m_run + idx] = m32[sub_off + idx];
+                for (uint32_t i = 0u; i < p; ++i) m_eval[i] = static_cast<uint32_t>(m_coeff[i]);
+                lch_fft_1d_gf32_small(m_eval, log_p, omega32(p_base));
             }
+            for (uint32_t idx = 0u; idx < m_run; ++idx) weight[g_i * m_run + idx] = m_eval[sub_off + idx];
         }
     }
 
-    // 4. Optional residual e x n Cauchy matrix for unabsorbed repairs.
+    // 4. Optional residual e x n Cauchy matrix & pointer tables (staged in scratch before tile sizing).
     Elem* res_mat = nullptr;
+    uint8_t** d_ptrs = nullptr;
+    const uint8_t** r_ptrs = nullptr;
     if (n > 0u) {
         const size_t en = static_cast<size_t>(e) * static_cast<size_t>(n);
         res_mat = ctx.scratch->alloc<Elem>(en);
-        Elem* const res_den = ctx.scratch->alloc<Elem>(en);
-        if (res_mat == nullptr || res_den == nullptr) return false;
-        for (uint32_t i = 0u; i < e; ++i) {
-            const Elem wl = Traits::omega(ctx.L0[i]);
-            Elem* const drow = res_den + static_cast<size_t>(i) * n;
-            for (uint32_t k = 0u; k < n; ++k) {
-                drow[k] = static_cast<Elem>(wl ^ Traits::omega(ctx.sel_coords[other[k]]));
+        d_ptrs = ctx.scratch->alloc<uint8_t*>(static_cast<size_t>(4u) * e);
+        r_ptrs = ctx.scratch->alloc<const uint8_t*>(static_cast<size_t>(4u) * n);
+        if (!res_mat || !d_ptrs || !r_ptrs) return false;
+        {
+            Workspace::Scope den_scope(*ctx.scratch);
+            Elem* const res_den = ctx.scratch->alloc<Elem>(en);
+            if (res_den == nullptr) return false;
+            for (uint32_t i = 0u; i < e; ++i) {
+                const Elem wl = Traits::omega(ctx.L0[i]);
+                Elem* const drow = res_den + static_cast<size_t>(i) * n;
+                for (uint32_t k = 0u; k < n; ++k) {
+                    drow[k] = static_cast<Elem>(wl ^ Traits::omega(ctx.sel_coords[other[k]]));
+                }
             }
+            Traits::batch_inv(res_den, res_mat, en);
         }
-        Traits::batch_inv(res_den, res_mat, en);
         for (uint32_t i = 0u; i < e; ++i) {
             const Elem dl = den_vec[i];
             Elem* const mrow = res_mat + static_cast<size_t>(i) * n;
@@ -13933,8 +13966,6 @@ template <typename Traits>
     uint8_t* const D_out = ctx.scratch->alloc<uint8_t>(static_cast<size_t>(e) * pitch);
     if (A == nullptr || T_buf == nullptr || D_out == nullptr) return false;
 
-    uint32_t sub_idx[128];
-    uint8_t* out_rows[128];
     for (uint32_t j = 0u; j < e; ++j) {
         sub_idx[j] = ctx.L0[j] & mask_q;
         out_rows[j] = D_out + static_cast<size_t>(j) * pitch;
@@ -14127,8 +14158,10 @@ template <typename Traits>
 
         // 6d. Partial-coverage native residual Cauchy multiply for the n unabsorbed repairs.
         if (n > 0u) {
-            uint8_t *d_p0[128], *d_p1[128], *d_p2[128], *d_p3[128];
-            const uint8_t *r_p0[128], *r_p1[128], *r_p2[128], *r_p3[128];
+            uint8_t** const d_p0 = d_ptrs; uint8_t** const d_p1 = d_ptrs + e;
+            uint8_t** const d_p2 = d_ptrs + size_t{2u} * e; uint8_t** const d_p3 = d_ptrs + size_t{3u} * e;
+            const uint8_t** const r_p0 = r_ptrs; const uint8_t** const r_p1 = r_ptrs + n;
+            const uint8_t** const r_p2 = r_ptrs + size_t{2u} * n; const uint8_t** const r_p3 = r_ptrs + size_t{3u} * n;
             for (uint32_t i = 0u; i < e; ++i) {
                 uint8_t* const row = D_out + static_cast<size_t>(i) * pitch;
                 d_p0[i] = row; d_p1[i] = row + H; d_p2[i] = row + tw; d_p3[i] = row + H + tw;
@@ -14164,10 +14197,13 @@ template <typename Traits>
         }
     }
 
-    detail::fountain_diag_inc(detail::kDiagUnsplitGrid);
+    detail::fountain_diag_inc((h_runs == 2u) ? detail::kDiagUnsplitGridH2 : detail::kDiagUnsplitGrid);
     return true;
 }
 
+// Note: `regime` is the deterministic nominal regime classification (preserved across 1T/MT,
+// stateful/borrowed, and opportunistic narrow-q aligned-grid acceleration; observed separately
+// via kDiagUnsplitGrid / kDiagUnsplitGridH2 under test hooks).
 template <typename Traits>
 [[nodiscard]] Status dispatch_tier_decode(DecodeContext& ctx,
                                           FountainDecodeRegime regime,
@@ -16673,12 +16709,194 @@ struct PlanScanSummary {
     return false;
 }
 
+// Extracted non-inlined Fast Path 1 helper (K <= 1024, 22.75 KiB stack): keeps the large
+// hash table completely off the stack during General Path 2 (K > 1024) calls to
+// `has_duplicate_repair_noheap` (~9 KiB), keeping all planner paths strictly <= 24 KiB.
+[[nodiscard]] CHEETAH_FOUNTAIN_NOINLINE
+Status plan_scan_packet_ids_fastpath_k1024(uint32_t K,
+                                                         uint32_t T,
+                                                         const uint32_t* packet_ids,
+                                                         uint32_t packet_count,
+                                                         PlanScanSummary& out) noexcept {
+    constexpr uint32_t kFastPathMaxK = 1024u;
+    constexpr uint32_t kFastPathHashCap = 4096u;
+    uint64_t src_bits[16]{};
+    uint32_t rep_coord[kFastPathMaxK];
+    uint16_t rep_heap[kFastPathMaxK];
+    uint32_t hash_keys[kFastPathHashCap];
+    uint64_t hash_used[kFastPathHashCap / 64u]{};
+    const uint32_t hash_cap = repair_hash_capacity(K);
+    if (hash_cap > kFastPathHashCap) {
+        return Status::InternalError;
+    }
+    const uint32_t hash_mask = hash_cap - 1u;
+    uint32_t num_sys = 0u;
+    uint32_t num_rep = 0u;
+    uint32_t max_rep_coord = 0u;
+    bool heap_built = false;
+
+    auto h_get = [&](uint32_t p) noexcept -> bool {
+        return (hash_used[p >> 6u] & (uint64_t{1u} << (p & 63u))) != 0u;
+    };
+    auto h_set = [&](uint32_t p) noexcept {
+        hash_used[p >> 6u] |= (uint64_t{1u} << (p & 63u));
+    };
+    auto h_clr = [&](uint32_t p) noexcept {
+        hash_used[p >> 6u] &= ~(uint64_t{1u} << (p & 63u));
+    };
+    auto h_erase = [&](uint32_t key) noexcept {
+        uint32_t pos = hash_u32(key) & hash_mask;
+        while (h_get(pos)) {
+            if (hash_keys[pos] == key) {
+                uint32_t hole = pos;
+                uint32_t cur = (hole + 1u) & hash_mask;
+                while (h_get(cur)) {
+                    const uint32_t k_cur = hash_keys[cur];
+                    const uint32_t home = hash_u32(k_cur) & hash_mask;
+                    const uint32_t d_cur = (cur - home) & hash_mask;
+                    const uint32_t d_hole = (hole - home) & hash_mask;
+                    if (d_hole < d_cur) {
+                        hash_keys[hole] = k_cur;
+                        hole = cur;
+                    }
+                    cur = (cur + 1u) & hash_mask;
+                }
+                h_clr(hole);
+                return;
+            }
+            pos = (pos + 1u) & hash_mask;
+        }
+    };
+    auto h_insert = [&](uint32_t key) noexcept {
+        uint32_t pos = hash_u32(key) & hash_mask;
+        while (h_get(pos)) {
+            pos = (pos + 1u) & hash_mask;
+        }
+        hash_keys[pos] = key;
+        h_set(pos);
+    };
+    auto sift_down16 = [&](uint32_t n, uint32_t root) noexcept {
+        for (;;) {
+            const uint32_t left = root * 2u + 1u;
+            if (left >= n) {
+                break;
+            }
+            uint32_t largest = root;
+            if (rep_coord[rep_heap[left]] > rep_coord[rep_heap[largest]]) {
+                largest = left;
+            }
+            const uint32_t right = left + 1u;
+            if (right < n && rep_coord[rep_heap[right]] > rep_coord[rep_heap[largest]]) {
+                largest = right;
+            }
+            if (largest == root) {
+                break;
+            }
+            std::swap(rep_heap[root], rep_heap[largest]);
+            root = largest;
+        }
+    };
+
+    for (uint32_t i = 0u; i < packet_count; ++i) {
+        const uint32_t pid = packet_ids[i];
+        if (!FountainEncoder::is_valid_packet_id(K, pid)) {
+            return Status::CapacityExceeded;
+        }
+        if (pid < K) {
+            const uint64_t bit = uint64_t{1u} << (pid & 63u);
+            if ((src_bits[pid >> 6u] & bit) != 0u) {
+                return Status::DuplicatePacket;
+            }
+            src_bits[pid >> 6u] |= bit;
+            ++num_sys;
+            continue;
+        }
+        const uint32_t coord = static_cast<uint32_t>(T + (pid - K));
+        uint32_t pos = hash_u32(pid) & hash_mask;
+        while (h_get(pos)) {
+            if (hash_keys[pos] == pid) {
+                return Status::DuplicatePacket;
+            }
+            pos = (pos + 1u) & hash_mask;
+        }
+        const bool already_enough = (num_sys + num_rep >= K);
+        if (already_enough && coord >= max_rep_coord) {
+            continue;
+        }
+        if (num_rep < K) {
+            const uint32_t slot = num_rep++;
+            rep_coord[slot] = coord;
+            hash_keys[pos] = pid;
+            h_set(pos);
+            if (slot == 0u || coord > max_rep_coord) {
+                max_rep_coord = coord;
+            }
+        } else {
+            if (!heap_built) {
+                for (uint32_t j = 0u; j < K; ++j) {
+                    rep_heap[j] = static_cast<uint16_t>(j);
+                }
+                for (uint32_t j = K / 2u; j-- > 0u;) {
+                    sift_down16(K, j);
+                }
+                heap_built = true;
+            }
+            const uint32_t evict_slot = rep_heap[0];
+            const uint32_t evict_pid = static_cast<uint32_t>(K + (rep_coord[evict_slot] - T));
+            h_erase(evict_pid);
+            h_insert(pid);
+            rep_coord[evict_slot] = coord;
+            sift_down16(K, 0u);
+            max_rep_coord = rep_coord[rep_heap[0]];
+        }
+    }
+    if (num_sys + num_rep < K) {
+        return Status::NeedMorePackets;
+    }
+    out.num_sys = num_sys;
+    out.e0 = K - num_sys;
+    if (out.e0 == 0u) {
+        out.max_retained_coord = K - 1u;
+    } else {
+        std::sort(rep_coord, rep_coord + num_rep);
+        out.max_retained_coord = std::max<uint32_t>(T - 1u, rep_coord[out.e0 - 1u]);
+    }
+    return Status::Ok;
+}
+
+// Extracted non-inlined 8 KiB chunked bitset scan so `src_chunk[1024]` is never live
+// simultaneously with `has_duplicate_repair_noheap` (~9 KiB) during General Path 2.
+[[nodiscard]] CHEETAH_FOUNTAIN_NOINLINE
+uint32_t plan_scan_earliest_src_dup_noheap(uint32_t K,
+                                                         const uint32_t* packet_ids,
+                                                         uint32_t first_oob_idx) noexcept {
+    uint32_t first_src_dup = first_oob_idx;
+    uint64_t src_chunk[1024];  // 65,536 bits = 8 KiB
+    for (uint32_t base = 0u; base < K && first_src_dup > 0u; base += 65536u) {
+        std::memset(src_chunk, 0, sizeof(src_chunk));
+        const uint32_t hi = (K - base < 65536u) ? K : (base + 65536u);
+        for (uint32_t i = 0u; i < first_src_dup; ++i) {
+            const uint32_t pid = packet_ids[i];
+            if (pid >= base && pid < hi) {
+                const uint32_t rel = pid - base;
+                const uint64_t bit = uint64_t{1u} << (rel & 63u);
+                if ((src_chunk[rel >> 6u] & bit) != 0u) {
+                    first_src_dup = i;
+                    break;
+                }
+                src_chunk[rel >> 6u] |= bit;
+            }
+        }
+    }
+    return first_src_dup;
+}
+
 // Zero-heap, bounded-stack (<= 24 KiB) exact left-to-right sequential scan matching
 // `FountainDecoder::decode_block()` 1:1 on every input for all K in [1, kMaxK]:
-//   - Fast Path 0 (O(N), 64 B stack): strictly increasing sources & strictly increasing repairs.
-//   - Fast Path 1 (O(N), 22.75 KiB stack): exact hash-table + max-heap for K <= 1024.
-//   - General Path 2 (<= 10 KiB stack, 0 heap): exact bitset + hash-stripe + exact monotonic-M
-//     characterization R(i) = {r = packet_ids[j] >= K : j < i && coord(r) <= M(i)}.
+//   - Fast Path 0 (O(N), < 512 B stack): strictly increasing sources & strictly increasing repairs.
+//   - Fast Path 1 (O(N), <= 23.5 KiB stack via noinline helper): exact hash-table + max-heap for K <= 1024.
+//   - General Path 2 (<= 10 KiB peak stack via noinline helpers, 0 heap): exact bitset + hash-stripe +
+//     exact monotonic-M characterization R(i) = {r = packet_ids[j] >= K : j < i && coord(r) <= M(i)}.
 [[nodiscard]] Status plan_scan_packet_ids_noheap(uint32_t K,
                                                  const uint32_t* packet_ids,
                                                  uint32_t packet_count,
@@ -16759,177 +16977,14 @@ struct PlanScanSummary {
         return Status::Ok;
     }
 
-    // Fast Path 1: K <= 1024 exact O(N) decode_block() simulation on 22.75 KiB stack.
-    // Note: repair_hash_capacity(1024) == next_pow2(2 * 1024 + 1) == 4096.
-    constexpr uint32_t kFastPathMaxK = 1024u;
-    constexpr uint32_t kFastPathHashCap = 4096u;
-    if (K <= kFastPathMaxK) {
-        uint64_t src_bits[16]{};
-        uint32_t rep_coord[kFastPathMaxK];
-        uint16_t rep_heap[kFastPathMaxK];
-        uint32_t hash_keys[kFastPathHashCap];
-        uint64_t hash_used[kFastPathHashCap / 64u]{};
-        const uint32_t hash_cap = repair_hash_capacity(K);
-        if (hash_cap > kFastPathHashCap) {
-            return Status::InternalError;
-        }
-        const uint32_t hash_mask = hash_cap - 1u;
-        uint32_t num_sys = 0u;
-        uint32_t num_rep = 0u;
-        uint32_t max_rep_coord = 0u;
-        bool heap_built = false;
-
-        auto h_get = [&](uint32_t p) noexcept -> bool {
-            return (hash_used[p >> 6u] & (uint64_t{1u} << (p & 63u))) != 0u;
-        };
-        auto h_set = [&](uint32_t p) noexcept {
-            hash_used[p >> 6u] |= (uint64_t{1u} << (p & 63u));
-        };
-        auto h_clr = [&](uint32_t p) noexcept {
-            hash_used[p >> 6u] &= ~(uint64_t{1u} << (p & 63u));
-        };
-        auto h_erase = [&](uint32_t key) noexcept {
-            uint32_t pos = hash_u32(key) & hash_mask;
-            while (h_get(pos)) {
-                if (hash_keys[pos] == key) {
-                    uint32_t hole = pos;
-                    uint32_t cur = (hole + 1u) & hash_mask;
-                    while (h_get(cur)) {
-                        const uint32_t k_cur = hash_keys[cur];
-                        const uint32_t home = hash_u32(k_cur) & hash_mask;
-                        const uint32_t d_cur = (cur - home) & hash_mask;
-                        const uint32_t d_hole = (hole - home) & hash_mask;
-                        if (d_hole < d_cur) {
-                            hash_keys[hole] = k_cur;
-                            hole = cur;
-                        }
-                        cur = (cur + 1u) & hash_mask;
-                    }
-                    h_clr(hole);
-                    return;
-                }
-                pos = (pos + 1u) & hash_mask;
-            }
-        };
-        auto h_insert = [&](uint32_t key) noexcept {
-            uint32_t pos = hash_u32(key) & hash_mask;
-            while (h_get(pos)) {
-                pos = (pos + 1u) & hash_mask;
-            }
-            hash_keys[pos] = key;
-            h_set(pos);
-        };
-        auto sift_down16 = [&](uint32_t n, uint32_t root) noexcept {
-            for (;;) {
-                const uint32_t left = root * 2u + 1u;
-                if (left >= n) {
-                    break;
-                }
-                uint32_t largest = root;
-                if (rep_coord[rep_heap[left]] > rep_coord[rep_heap[largest]]) {
-                    largest = left;
-                }
-                const uint32_t right = left + 1u;
-                if (right < n && rep_coord[rep_heap[right]] > rep_coord[rep_heap[largest]]) {
-                    largest = right;
-                }
-                if (largest == root) {
-                    break;
-                }
-                std::swap(rep_heap[root], rep_heap[largest]);
-                root = largest;
-            }
-        };
-
-        for (uint32_t i = 0u; i < packet_count; ++i) {
-            const uint32_t pid = packet_ids[i];
-            if (!FountainEncoder::is_valid_packet_id(K, pid)) {
-                return Status::CapacityExceeded;
-            }
-            if (pid < K) {
-                const uint64_t bit = uint64_t{1u} << (pid & 63u);
-                if ((src_bits[pid >> 6u] & bit) != 0u) {
-                    return Status::DuplicatePacket;
-                }
-                src_bits[pid >> 6u] |= bit;
-                ++num_sys;
-                continue;
-            }
-            const uint32_t coord = static_cast<uint32_t>(T + (pid - K));
-            uint32_t pos = hash_u32(pid) & hash_mask;
-            while (h_get(pos)) {
-                if (hash_keys[pos] == pid) {
-                    return Status::DuplicatePacket;
-                }
-                pos = (pos + 1u) & hash_mask;
-            }
-            const bool already_enough = (num_sys + num_rep >= K);
-            if (already_enough && coord >= max_rep_coord) {
-                continue;
-            }
-            if (num_rep < K) {
-                const uint32_t slot = num_rep++;
-                rep_coord[slot] = coord;
-                hash_keys[pos] = pid;
-                h_set(pos);
-                if (slot == 0u || coord > max_rep_coord) {
-                    max_rep_coord = coord;
-                }
-            } else {
-                if (!heap_built) {
-                    for (uint32_t j = 0u; j < K; ++j) {
-                        rep_heap[j] = static_cast<uint16_t>(j);
-                    }
-                    for (uint32_t j = K / 2u; j-- > 0u;) {
-                        sift_down16(K, j);
-                    }
-                    heap_built = true;
-                }
-                const uint32_t evict_slot = rep_heap[0];
-                const uint32_t evict_pid = static_cast<uint32_t>(K + (rep_coord[evict_slot] - T));
-                h_erase(evict_pid);
-                h_insert(pid);
-                rep_coord[evict_slot] = coord;
-                sift_down16(K, 0u);
-                max_rep_coord = rep_coord[rep_heap[0]];
-            }
-        }
-        if (num_sys + num_rep < K) {
-            return Status::NeedMorePackets;
-        }
-        out.num_sys = num_sys;
-        out.e0 = K - num_sys;
-        if (out.e0 == 0u) {
-            out.max_retained_coord = K - 1u;
-        } else {
-            std::sort(rep_coord, rep_coord + num_rep);
-            out.max_retained_coord = std::max<uint32_t>(T - 1u, rep_coord[out.e0 - 1u]);
-        }
-        return Status::Ok;
+    // Fast Path 1: K <= 1024 exact O(N) decode_block() simulation (non-inlined 22.75 KiB leaf).
+    if (K <= 1024u) {
+        return plan_scan_packet_ids_fastpath_k1024(K, T, packet_ids, packet_count, out);
     }
 
-    // General Path 2 (K > 1024, unsorted, zero heap, <= 10 KiB stack):
-    // Step 2.1: Exact earliest duplicate source in [0, first_oob_idx) via 8 KiB chunked bitset.
-    uint32_t first_src_dup = first_oob_idx;
-    {
-        uint64_t src_chunk[1024];  // 65,536 bits = 8 KiB
-        for (uint32_t base = 0u; base < K && first_src_dup > 0u; base += 65536u) {
-            std::memset(src_chunk, 0, sizeof(src_chunk));
-            const uint32_t hi = (K - base < 65536u) ? K : (base + 65536u);
-            for (uint32_t i = 0u; i < first_src_dup; ++i) {
-                const uint32_t pid = packet_ids[i];
-                if (pid >= base && pid < hi) {
-                    const uint32_t rel = pid - base;
-                    const uint64_t bit = uint64_t{1u} << (rel & 63u);
-                    if ((src_chunk[rel >> 6u] & bit) != 0u) {
-                        first_src_dup = i;
-                        break;
-                    }
-                    src_chunk[rel >> 6u] |= bit;
-                }
-            }
-        }
-    }
+    // General Path 2 (K > 1024, unsorted, zero heap, <= 10 KiB peak stack):
+    // Step 2.1: Exact earliest duplicate source in [0, first_oob_idx) via non-inlined 8 KiB bitset.
+    const uint32_t first_src_dup = plan_scan_earliest_src_dup_noheap(K, packet_ids, first_oob_idx);
 
     const uint32_t eff_limit = first_src_dup;
     uint32_t src_in_prefix = 0u;

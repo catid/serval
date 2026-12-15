@@ -187,19 +187,28 @@ VALID_TIERS = frozenset({
 })
 
 
-# ARMv8.0-A baseline NEON forbidden extensions (SHA3 / Crypto / PMULL / SVE / DotProd / I8MM / BF16 / LSE)
+# ARMv8.0-A baseline NEON forbidden extensions:
+# SHA3 / Crypto (AES, SHA, SM3/4, 64-bit PMULL.1q/.2d) / CRC32 / RCpc / FP16 / SVE / DotProd / I8MM / BF16 / LSE.
+# Note: 8-bit AdvSIMD `pmull v*.8h, v*.8b, v*.8b` and `pmull2 v*.8h, v*.16b, v*.16b` ARE mandatory ARMv8.0-A baseline.
 ARM64_FORBIDDEN_MNEMONIC_RE = re.compile(
     r"^(?:eor3|bcax|rax1|xar|"
     r"aese|aesd|aesmc|aesimc|"
     r"sha1[a-z0-9]*|sha256[a-z0-9]*|sha512[a-z0-9]*|sm3[a-z0-9]*|sm4[a-z0-9]*|"
-    r"pmull2?|"
+    r"crc32c?[bhwx]?|ldapr[bh]?|"
     r"sdot|udot|usdot|sudot|smmla|ummla|usmmla|bfdot|bfmmla|bfmlal[bt]?|bfcvt|"
     r"while(?:lo|ls|lt|le|hi|hs|gt|ge)|ptrue|pfalse|rdvl|cnt[bhwd]|addvl|addpl|"
-    r"ld(?:add|clr|eor|set|smax|smin|umax|umin)[al]?[bh]?|"
+    r"ld(?:add|clr|eor|set|smax|smin|umax|umin)(?:al|a|l)?[bh]?|"
     r"st(?:add|clr|eor|set|smax|smin|umax|umin)l?[bh]?|"
-    r"swp[al]?[bh]?|casp?[al]?[bh]?)$"
+    r"swp(?:al|a|l)?[bh]?|casp?(?:al|a|l)?[bh]?)$"
 )
-ARM64_SVE_REG_RE = re.compile(r"\b(?:z(?:[0-9]|[12][0-9]|3[01])|p(?:[0-9]|1[0-5])|za)\.[bhsdq]\b")
+ARM64_SVE_REG_RE = re.compile(
+    r"\b(?:z(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?|p(?:[0-9]|1[0-5])(?:\.[bhsdq])?|za(?:\.[bhsdq])?)\b"
+)
+ARM64_CRYPTO_PMULL_RE = re.compile(r"\.(?:1q|2d)\b")
+ARM64_BASE_PMULL_RE = re.compile(r"\.8h\b")
+ARM64_FP16_VEC_RE = re.compile(r"\.[48]h\b")
+ARM64_FP16_BASE_CVT = frozenset({"fcvtl", "fcvtl2", "fcvtn", "fcvtn2"})
+ARM64_COMMENT_STRIP_RE = re.compile(r"<[^>]*>|//.*|;.*")
 ARM64_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]{2}(?:\s*[0-9a-fA-F]{2}){3}\s+([A-Za-z][A-Za-z0-9_.]*)(.*)$")
 
 
@@ -254,7 +263,17 @@ def audit_arm64_neon_object(obj_path: Path, errors: List[str], verbose: bool) ->
         insn_count += 1
         mnem = im.group(1).lower()
         rest = im.group(2).lower()
-        if ARM64_FORBIDDEN_MNEMONIC_RE.match(mnem) or ARM64_SVE_REG_RE.search(rest):
+        operands = ARM64_COMMENT_STRIP_RE.sub("", rest)
+        bad_pmull = (
+            mnem in ("pmull", "pmull2")
+            and (ARM64_CRYPTO_PMULL_RE.search(operands) or not ARM64_BASE_PMULL_RE.search(operands))
+        )
+        bad_fp16 = (
+            mnem.startswith("f")
+            and mnem not in ARM64_FP16_BASE_CVT
+            and bool(ARM64_FP16_VEC_RE.search(operands))
+        )
+        if ARM64_FORBIDDEN_MNEMONIC_RE.match(mnem) or ARM64_SVE_REG_RE.search(operands) or bad_pmull or bad_fp16:
             if bad_count < 10:
                 errors.append(
                     f"ARMv8.0-A baseline violation in {obj_path} ({cur_fn}): '{mnem}{rest.rstrip()}'"
@@ -263,7 +282,10 @@ def audit_arm64_neon_object(obj_path: Path, errors: List[str], verbose: bool) ->
     if insn_count == 0:
         errors.append(f"ARM64 NEON object decoded 0 instructions: {obj_path}")
     elif verbose:
-        print(f"  [ARM64-NEON] {obj_path}: {insn_count:,} insns clean (0 EOR3/SHA3/AES/PMULL/SVE/LSE)")
+        print(
+            f"  [ARM64-NEON] {obj_path}: {insn_count:,} insns clean "
+            "(0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE)"
+        )
     return insn_count
 
 
@@ -1224,7 +1246,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 1
             print(
                 f"PASS: Serval ARMv8.0-A baseline NEON audit clean "
-                f"({len(args.arm64_obj)} obj(s), 0 EOR3/SHA3/AES/PMULL/SVE/LSE, 0 COMDAT/weak/.init_array, "
+                f"({len(args.arm64_obj)} obj(s), 0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE, 0 COMDAT/weak/.init_array, "
                 f"{arm_insns:,} insns scanned)."
             )
             return 0
@@ -1243,7 +1265,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 1
             print(
                 f"PASS: Serval ARMv8.0-A baseline NEON audit clean "
-                f"({len(args.arm64_obj)} obj(s), 0 EOR3/SHA3/AES/PMULL/SVE/LSE, 0 COMDAT/weak/.init_array, "
+                f"({len(args.arm64_obj)} obj(s), 0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE, 0 COMDAT/weak/.init_array, "
                 f"{arm_insns:,} insns scanned)."
             )
         return 0

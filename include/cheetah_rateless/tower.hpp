@@ -1138,7 +1138,7 @@ constexpr bool verify_tower_cantor32_constexpr() noexcept {
             }
         }
     }
-    // Every even stage pair (2r, 2r+1) for r = 0..15 is exact F_4-decoupled with w = 0xBC.
+    // Every even stage pair (2r, 2r+1) for r = 0..15 is exact F_4-decoupled with w = kF4_W (0xD7 under 0x11D).
     for (uint32_t j = 0u; j < kMaxTowerDim; j += 2u) {
         if (kTowerLchTables.s_basis[j][j + 1u] != kF4_W) {
             return false;

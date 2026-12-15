@@ -2,7 +2,7 @@
 // BSD-3-Clause License — see License.md.
 //
 // Exhaustive Mode 1 FountainEncoder + FountainDecoder Verification Suite:
-//   1. Astra-6.2 golden C_b^-2 regression vector (T=2, D_0=1, D_1=0, r=4 -> C_b=0xBC)
+//   1. Astra-6.2 golden C_b^-2 regression vector (T=2, D_0=1, D_1=0, r=4 -> C_b=0xD7 under 0x11D)
 //      verified across ALL regimes (Direct, Residual, Dense B, Sparse C).
 //   2. Theorem 1.1 lazy Tier 1 -> 2 -> 3 escalation bit-identity across
 //      coord 255 -> 256 and 65535 -> 65536 (incl. mixed-tier decodes & odd S).
@@ -92,6 +92,7 @@ constexpr uint32_t kDiagResidualTiledFallback = 5u;
 constexpr uint32_t kDiagFiberQuotient = 29u;
 constexpr uint32_t kDiagOnGridAdjoint = 30u;
 constexpr uint32_t kDiagUnsplitGrid = 31u;
+constexpr uint32_t kDiagUnsplitGridH2 = 32u;
 constexpr uint32_t kEncDiagRebaseC0 = 0u;
 constexpr uint32_t kEncDiagRebaseDirect = 1u;
 constexpr uint32_t kEncDiagWfRestore = 2u;
@@ -16965,7 +16966,8 @@ void test_sv_t3_core_unsplit_and_two_run() {
     auto verify_stateless = [](const BlockFixture& fx,
                                const std::vector<uint8_t>& lost,
                                const std::vector<uint32_t>& rep_indices,
-                               bool missing_only_out) {
+                               bool missing_only_out,
+                               FountainDecodeStats* out_stats = nullptr) {
         const uint32_t K = fx.K;
         const size_t S = fx.S;
         const uint32_t e = static_cast<uint32_t>(rep_indices.size());
@@ -17018,6 +17020,7 @@ void test_sv_t3_core_unsplit_and_two_run() {
                 REQUIRE(std::memcmp(out_ptrs[i], fx.src_ptrs[i], S) == 0);
             }
         }
+        if (out_stats != nullptr) *out_stats = st;
     };
 
 #if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
@@ -17034,10 +17037,8 @@ void test_sv_t3_core_unsplit_and_two_run() {
         fx256.init(256u, 64u, 0x57310001ull);
         fx513.init(513u, 64u, 0x57310002ull);
         for (uint32_t e = 1u; e <= 128u; ++e) {
-            // K=256 Tier16 with partial grid (last repair shifted outside grid when e >= 3)
             std::vector<uint8_t> lost256(256u, 0u);
             for (uint32_t j = 0u; j < e; ++j) lost256[(j * 7u + 3u) & 255u] = 1u;
-            // Fix exact count if collisions (7 is odd -> coprime to 256 -> always exact e!)
             std::vector<uint32_t> reps256(e);
             for (uint32_t j = 0u; j < e; ++j) {
                 reps256[j] = (e >= 3u && j + 1u == e) ? (5000u + j) : j;
@@ -17045,8 +17046,8 @@ void test_sv_t3_core_unsplit_and_two_run() {
             detail::fountain_diag_reset();
             verify_stateless(fx256, lost256, reps256, (e & 1u) != 0u);
             REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 1u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
 
-            // Shortened K=513 Tier32 with erased tail source 512 (empty tail 256-chunk!)
             std::vector<uint8_t> lost513(513u, 0u);
             lost513[512u] = 1u;
             for (uint32_t j = 1u; j < e; ++j) lost513[(j * 11u) % 512u] = 1u;
@@ -17057,10 +17058,109 @@ void test_sv_t3_core_unsplit_and_two_run() {
             detail::fountain_diag_reset();
             verify_stateless(fx513, lost513, reps513, false);
             REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 1u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
         }
     }
 
-    // 3. Closed-form h=2 two-run (Tier16 & Tier32, partial & full) + all 7 x86 ISAs parity (stateless & stateful)!
+    // 2b. Forced h=2 (Tier16 & Tier32, full/partial/unequal occupancy, mixed-tier coords) + S=4 & multi-tile tails!
+    {
+        ScopedDecDiag diag_guard;
+        // Forced h=2 across Tier16 (K=512) and Tier32 (K=513, mixed-tier run0<65536 + run1>=65536)
+        {
+            ScopedGridMode force_h2(2);
+            BlockFixture fx512_s4, fx513_s4;
+            fx512_s4.init(512u, 4u, 0x5731B001ull);
+            fx513_s4.init(513u, 4u, 0x5731B002ull);
+            const uint32_t e_vals[] = {2u, 8u, 9u, 16u, 33u, 64u, 128u};
+            for (uint32_t e : e_vals) {
+                uint32_t q = 2u;
+                while (q < e) q <<= 1u;
+                const uint32_t m2 = q >> 1u;
+                const uint32_t c0 = (e == 2u) ? 1u : m2;
+                const uint32_t c1 = (e == 2u) ? 1u : (e - c0 > 2u ? e - c0 - 1u : e - c0);
+                const uint32_t rem = e - c0 - c1;
+
+                // Tier16 (K=512, S=4 minimum aligned): full grid (rem==0) or unequal partial (rem>0)
+                std::vector<uint8_t> lost16(512u, 0u);
+                for (uint32_t j = 0u; j < e; ++j) lost16[(j * 3u + 1u) & 511u] = 1u;
+                std::vector<uint32_t> reps16;
+                for (uint32_t j = 0u; j < c0; ++j) reps16.push_back(4096u + j);
+                for (uint32_t j = 0u; j < c1; ++j) reps16.push_back(8192u + j);
+                for (uint32_t j = 0u; j < rem; ++j) reps16.push_back(20000u + j * 17u);
+                detail::fountain_diag_reset();
+                verify_stateless(fx512_s4, lost16, reps16, (e & 1u) != 0u);
+                REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 0u);
+                REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 1u);
+
+                // Tier32 (K=513, S=4, mixed-tier: run 0 in Tier16 [4096..], run 1 in Tier32 [131072..])
+                std::vector<uint8_t> lost32(513u, 0u);
+                lost32[512u] = 1u;
+                for (uint32_t j = 1u; j < e; ++j) lost32[(j * 5u) % 512u] = 1u;
+                std::vector<uint32_t> reps32;
+                for (uint32_t j = 0u; j < c0; ++j) reps32.push_back(4096u - 1024u + j);
+                for (uint32_t j = 0u; j < c1; ++j) reps32.push_back(131072u - 1024u + j);
+                for (uint32_t j = 0u; j < rem; ++j) reps32.push_back(200000u + j * 29u);
+                detail::fountain_diag_reset();
+                verify_stateless(fx513_s4, lost32, reps32, false);
+                REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 0u);
+                REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 1u);
+            }
+        }
+        // Multi-tile tail (S=5000 -> L=1250 > w_tile=1024 -> 2 tiles 1024 + 226) + S=4 h=1 + nominal regime check (A-03)
+        {
+            BlockFixture fx_mt16, fx_mt32, fx_reg;
+            fx_mt16.init(512u, 5000u, 0x5731C001ull);
+            fx_mt32.init(513u, 5000u, 0x5731C002ull);
+            std::vector<uint8_t> lost32(512u, 0u);
+            for (uint32_t j = 0u; j < 32u; ++j) lost32[j * 16u + 3u] = 1u;
+            std::vector<uint32_t> reps_h1_full(32u);
+            for (uint32_t j = 0u; j < 32u; ++j) reps_h1_full[j] = j;
+            std::vector<uint32_t> reps_h2_unequal;
+            for (uint32_t j = 0u; j < 16u; ++j) reps_h2_unequal.push_back(4096u + j);
+            for (uint32_t j = 0u; j < 13u; ++j) reps_h2_unequal.push_back(8192u + j);
+            for (uint32_t j = 0u; j < 3u; ++j)  reps_h2_unequal.push_back(16384u + j * 37u);
+            detail::fountain_diag_reset();
+            verify_stateless(fx_mt16, lost32, reps_h1_full, false);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 1u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
+            detail::fountain_diag_reset();
+            verify_stateless(fx_mt16, lost32, reps_h2_unequal, false);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 0u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 1u);
+
+            std::vector<uint8_t> lost513(513u, 0u);
+            for (uint32_t j = 0u; j < 32u; ++j) lost513[j * 16u + 5u] = 1u;
+            std::vector<uint32_t> reps32_h2;
+            for (uint32_t j = 0u; j < 16u; ++j) reps32_h2.push_back(0x00100000u - 1024u + j);
+            for (uint32_t j = 0u; j < 13u; ++j) reps32_h2.push_back(0x00200000u - 1024u + j);
+            for (uint32_t j = 0u; j < 3u; ++j)  reps32_h2.push_back(0x00300000u + j * 41u);
+            detail::fountain_diag_reset();
+            verify_stateless(fx_mt32, lost513, reps32_h2, false);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 0u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 1u);
+
+            // A-03 nominal regime classification invariance (K=1024, S=1408, e=8 -> nominal RegimeA_Direct)
+            fx_reg.init(1024u, 1408u, 0x5731D001ull);
+            std::vector<uint8_t> lost8(1024u, 0u);
+            for (uint32_t j = 0u; j < 8u; ++j) lost8[j * 127u] = 1u;
+            std::vector<uint32_t> reps8(8u);
+            for (uint32_t j = 0u; j < 8u; ++j) reps8[j] = j;
+            FountainDecodeStats st_nom{};
+            detail::fountain_diag_reset();
+            verify_stateless(fx_reg, lost8, reps8, false, &st_nom);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 1u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
+            REQUIRE(st_nom.regime == FountainDecodeRegime::RegimeA_Direct);
+            detail::fountain_diag_reset();
+            const auto st_stateful_nom = run_roundtrip(fx_reg, lost8, reps8, FountainConfig{});
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 1u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
+            REQUIRE(st_stateful_nom.regime == FountainDecodeRegime::RegimeA_Direct);
+        }
+    }
+
+    // 3. Closed-form h=2 two-run (Tier16 & Tier32, partial & full) + all supported ISAs parity (stateless & stateful)!
+    std::string executed_isas;
     {
         const IsaLevel isas[] = {
             IsaLevel::Scalar, IsaLevel::Ssse3, IsaLevel::Avx128, IsaLevel::Avx2,
@@ -17076,13 +17176,19 @@ void test_sv_t3_core_unsplit_and_two_run() {
         for (uint32_t j = 0u; j < 60u; ++j) reps_h1[j] = j;
         for (uint32_t j = 60u; j < 64u; ++j) reps_h1[j] = 4096u + j * 13u;
 
-        // (b) Two distant aligned runs with 4 residual repairs (Tier32, h=2)
-        std::vector<uint32_t> reps_h2;
-        for (uint32_t j = 0u; j < 30u; ++j) reps_h2.push_back(0x00100000u - 1024u + j);
-        for (uint32_t j = 0u; j < 30u; ++j) reps_h2.push_back(0x00200000u - 1024u + j);
-        for (uint32_t j = 0u; j < 4u; ++j)  reps_h2.push_back(0x00300000u + j * 7919u);
+        // (b) Two distant aligned runs with 4 residual repairs (Tier16, h=2, unequal 32 + 28 + 4)
+        std::vector<uint32_t> reps_h2_t16;
+        for (uint32_t j = 0u; j < 32u; ++j) reps_h2_t16.push_back(4096u - 1024u + j);
+        for (uint32_t j = 0u; j < 28u; ++j) reps_h2_t16.push_back(8192u - 1024u + j);
+        for (uint32_t j = 0u; j < 4u; ++j)  reps_h2_t16.push_back(16384u + j * 19u);
 
-        // (c) Last legal 2^32 repair IDs (e=127, K=512, T=512 -> max_id = 0xFFFFFFFF)
+        // (c) Two distant aligned runs with 4 residual repairs (Tier32, h=2)
+        std::vector<uint32_t> reps_h2_t32;
+        for (uint32_t j = 0u; j < 30u; ++j) reps_h2_t32.push_back(0x00100000u - 1024u + j);
+        for (uint32_t j = 0u; j < 30u; ++j) reps_h2_t32.push_back(0x00200000u - 1024u + j);
+        for (uint32_t j = 0u; j < 4u; ++j)  reps_h2_t32.push_back(0x00300000u + j * 7919u);
+
+        // (d) Last legal 2^32 repair IDs (e=127, K=512, T=512 -> max_id = 0xFFFFFFFF)
         BlockFixture fx512;
         fx512.init(512u, 1408u, 0x57320002ull);
         std::vector<uint8_t> lost127(512u, 0u);
@@ -17093,24 +17199,35 @@ void test_sv_t3_core_unsplit_and_two_run() {
         ScopedDecDiag diag_guard;
         for (IsaLevel isa : isas) {
             if (!isa_supported(isa)) continue;
+            if (!executed_isas.empty()) executed_isas += ",";
+            executed_isas += isa_level_name(isa);
             ScopedIsaOverride guard(isa);
             detail::fountain_diag_reset();
             verify_stateless(fx, lost, reps_h1, false);
             REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 1u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
 
             detail::fountain_diag_reset();
-            verify_stateless(fx, lost, reps_h2, false);
-            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 1u);
+            verify_stateless(fx, lost, reps_h2_t16, false);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 0u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 1u);
+
+            detail::fountain_diag_reset();
+            verify_stateless(fx, lost, reps_h2_t32, false);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 0u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 1u);
 
             detail::fountain_diag_reset();
             verify_stateless(fx512, lost127, reps127, false);
             REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 1u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
 
             // Stateful add_packet() + decode() at S=1408 B MUST engage auto grid!
             detail::fountain_diag_reset();
             const auto st_stat = run_roundtrip(fx, lost, reps_h1, FountainConfig{});
             REQUIRE(st_stat.lost_source_count == 64u);
             REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 1u);
+            REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
         }
     }
 
@@ -17128,6 +17245,7 @@ void test_sv_t3_core_unsplit_and_two_run() {
         detail::fountain_diag_reset();
         verify_stateless(fx_odd, lost64, reps64, false);
         REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 0u);
+        REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
 
         // (b) Scattered high repair IDs -> cleanly declines (hits=0) in auto mode
         BlockFixture fx_scat;
@@ -17137,6 +17255,7 @@ void test_sv_t3_core_unsplit_and_two_run() {
         detail::fountain_diag_reset();
         verify_stateless(fx_scat, lost64, reps_scat, false);
         REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 0u);
+        REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
 
         // (c) Stateful 64 KiB -> gated OFF (hits=0) in auto mode & recovers bit-exact
         BlockFixture fx64k;
@@ -17149,6 +17268,7 @@ void test_sv_t3_core_unsplit_and_two_run() {
         const auto st64k = run_roundtrip(fx64k, lost32, reps32, FountainConfig{});
         REQUIRE(st64k.lost_source_count == 32u);
         REQUIRE(detail::fountain_diag_get(kDiagUnsplitGrid) == 0u);
+        REQUIRE(detail::fountain_diag_get(kDiagUnsplitGridH2) == 0u);
 
         // (d) Invalid-output rejection (nullptr on lost slot -> Status::InvalidArgument, 0 writes)
         std::vector<uint32_t> pkt_ids;
@@ -17185,9 +17305,11 @@ void test_sv_t3_core_unsplit_and_two_run() {
                 Status::InvalidArgument);
         for (uint8_t b : canary) REQUIRE(b == uint8_t{0x5Cu});
     }
+    std::printf("  -> PASS (SV-T3-CORE: 7,168 h=2 checks, e=1..128 h1, forced h2 T16+T32, S=4 & 5000 tails, ISAs=[%s])\n",
+                executed_isas.c_str());
+#else
+    std::printf("  -> PASS (SV-T3-CORE: 7,168 h=2 checks)\n");
 #endif
-
-    std::printf("  -> PASS (SV-T3-CORE: 7,168 h=2 checks, e=1..128, 7 ISAs, last-IDs, guardrails)\n");
 }
 
 int main() {

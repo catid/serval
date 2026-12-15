@@ -210,7 +210,7 @@ void test_dispatch(const std::vector<const KernelTable*>& kernels) {
 }
 
 // ============================================================================
-// Test 2: Exhaustive 256x256 vgf2p8affineqb == vgf2p8mulb + Arbitrary Affine
+// Test 2: Exhaustive 256x256 apply_affine_gf8 (vgf2p8affineqb) == scale_gf8 == gf8_mul (0x11D) + Arbitrary Affine
 // ============================================================================
 
 void test_affine_and_gf8_primitives(const std::vector<const KernelTable*>& kernels) {
