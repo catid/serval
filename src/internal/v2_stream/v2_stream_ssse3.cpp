@@ -41,6 +41,9 @@ struct Ssse3NibbleOps {
         };
     }
     static CHEETAH_FORCE_INLINE Lut load_lut_streamed(const uint8_t* lo, const uint8_t* hi) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        asm("" : "+r"(lo), "+r"(hi));
+#endif
         return load_lut(lo, hi);
     }
     static CHEETAH_FORCE_INLINE Lut load_lut_lanes(const uint8_t* const lo_p[1],
