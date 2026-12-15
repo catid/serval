@@ -4,114 +4,172 @@
 // BSD-3-Clause License — see License.md.
 //
 // Unified runtime ISA dispatch wrappers for all 18 v2_stream compute leaves.
-// All helpers are `static inline` so every caller TU emits zero COMDAT/weak symbols.
+// All helpers are `static inline` with `static constexpr` 8-entry jump tables so
+// every caller TU emits zero COMDAT/weak symbols and zero `.init_array` entries.
 
 #include "cheetah_rateless/types.hpp"
+#include "internal/cheetah_compiler.hpp"
 #include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
 
 namespace serval::v2::stream {
 
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-# define SERVAL_V2_TRY_AVX512_GFNI(FN, ISA, ...) \
-    if ((ISA) == serval::IsaLevel::Avx512Gfni) { FN##_avx512_gfni(__VA_ARGS__); return; }
-#else
-# define SERVAL_V2_TRY_AVX512_GFNI(FN, ISA, ...)
-#endif
+static_assert(static_cast<uint32_t>(serval::IsaLevel::Scalar) == 0u);
+static_assert(static_cast<uint32_t>(serval::IsaLevel::Neon) == 1u);
+static_assert(static_cast<uint32_t>(serval::IsaLevel::Ssse3) == 2u);
+static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx128) == 3u);
+static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx2) == 4u);
+static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx2Gfni) == 5u);
+static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512) == 6u);
+static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
 
-#if defined(CHEETAH_RATELESS_HAS_AVX512_KERNELS)
-# define SERVAL_V2_TRY_AVX512(FN, ISA, ...) \
-    if ((ISA) == serval::IsaLevel::Avx512 || (ISA) == serval::IsaLevel::Avx512Gfni) { FN##_avx512(__VA_ARGS__); return; }
-#else
-# define SERVAL_V2_TRY_AVX512(FN, ISA, ...)
-#endif
+#define SERVAL_V2_SLOT_SCALAR(FN) (&FN##_scalar)
 
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-# define SERVAL_V2_TRY_AVX2_GFNI(FN, ISA, ...) \
-    if ((ISA) == serval::IsaLevel::Avx2Gfni || (ISA) == serval::IsaLevel::Avx512Gfni) { FN##_avx2_gfni(__VA_ARGS__); return; }
+#if defined(CHEETAH_RATELESS_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+# define SERVAL_V2_SLOT_NEON(FN) (&FN##_neon)
 #else
-# define SERVAL_V2_TRY_AVX2_GFNI(FN, ISA, ...)
-#endif
-
-#if defined(CHEETAH_RATELESS_HAS_AVX2_KERNELS)
-# define SERVAL_V2_TRY_AVX2(FN, ISA, ...) \
-    if ((ISA) == serval::IsaLevel::Avx2 || (ISA) == serval::IsaLevel::Avx2Gfni || \
-        (ISA) == serval::IsaLevel::Avx512 || (ISA) == serval::IsaLevel::Avx512Gfni) { FN##_avx2(__VA_ARGS__); return; }
-#else
-# define SERVAL_V2_TRY_AVX2(FN, ISA, ...)
+# define SERVAL_V2_SLOT_NEON(FN) SERVAL_V2_SLOT_SCALAR(FN)
 #endif
 
 #if defined(CHEETAH_RATELESS_HAS_SSSE3_KERNELS)
-# define SERVAL_V2_TRY_SSSE3(FN, ISA, ...) \
-    if ((ISA) == serval::IsaLevel::Ssse3 || (ISA) == serval::IsaLevel::Avx128 || \
-        (ISA) == serval::IsaLevel::Avx2 || (ISA) == serval::IsaLevel::Avx2Gfni || \
-        (ISA) == serval::IsaLevel::Avx512 || (ISA) == serval::IsaLevel::Avx512Gfni) { FN##_ssse3(__VA_ARGS__); return; }
+# define SERVAL_V2_SLOT_SSSE3(FN) (&FN##_ssse3)
 #else
-# define SERVAL_V2_TRY_SSSE3(FN, ISA, ...)
+# define SERVAL_V2_SLOT_SSSE3(FN) SERVAL_V2_SLOT_SCALAR(FN)
 #endif
 
-#if defined(CHEETAH_RATELESS_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
-# define SERVAL_V2_TRY_NEON(FN, ISA, ...) \
-    if ((ISA) == serval::IsaLevel::Neon) { FN##_neon(__VA_ARGS__); return; }
+#define SERVAL_V2_SLOT_AVX128(FN) SERVAL_V2_SLOT_SSSE3(FN)
+
+#if defined(CHEETAH_RATELESS_HAS_AVX2_KERNELS)
+# define SERVAL_V2_SLOT_AVX2(FN) (&FN##_avx2)
 #else
-# define SERVAL_V2_TRY_NEON(FN, ISA, ...)
+# define SERVAL_V2_SLOT_AVX2(FN) SERVAL_V2_SLOT_SSSE3(FN)
 #endif
 
-#define SERVAL_V2_DISPATCH_BODY(FN, ISA, ...)           \
-    do {                                                \
-        SERVAL_V2_TRY_AVX512_GFNI(FN, ISA, __VA_ARGS__) \
-        SERVAL_V2_TRY_AVX512(FN, ISA, __VA_ARGS__)      \
-        SERVAL_V2_TRY_AVX2_GFNI(FN, ISA, __VA_ARGS__)   \
-        SERVAL_V2_TRY_AVX2(FN, ISA, __VA_ARGS__)        \
-        SERVAL_V2_TRY_SSSE3(FN, ISA, __VA_ARGS__)       \
-        SERVAL_V2_TRY_NEON(FN, ISA, __VA_ARGS__)        \
-        FN##_scalar(__VA_ARGS__);                       \
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+# define SERVAL_V2_SLOT_AVX2_GFNI(FN) (&FN##_avx2_gfni)
+#else
+# define SERVAL_V2_SLOT_AVX2_GFNI(FN) SERVAL_V2_SLOT_AVX2(FN)
+#endif
+
+#if defined(CHEETAH_RATELESS_HAS_AVX512_KERNELS)
+# define SERVAL_V2_SLOT_AVX512(FN) (&FN##_avx512)
+#else
+# define SERVAL_V2_SLOT_AVX512(FN) SERVAL_V2_SLOT_AVX2(FN)
+#endif
+
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+# define SERVAL_V2_SLOT_AVX512_GFNI(FN) (&FN##_avx512_gfni)
+#elif defined(CHEETAH_RATELESS_HAS_AVX512_KERNELS)
+# define SERVAL_V2_SLOT_AVX512_GFNI(FN) (&FN##_avx512)
+#else
+# define SERVAL_V2_SLOT_AVX512_GFNI(FN) SERVAL_V2_SLOT_AVX2_GFNI(FN)
+#endif
+
+#define SERVAL_V2_RESOLVE_FN(FN)                                                    \
+    static inline decltype(&FN##_scalar) resolve_##FN(serval::IsaLevel isa) noexcept { \
+        using Fn = decltype(&FN##_scalar);                                          \
+        static constexpr Fn kTable[8] = {                                           \
+            SERVAL_V2_SLOT_SCALAR(FN),                                              \
+            SERVAL_V2_SLOT_NEON(FN),                                                \
+            SERVAL_V2_SLOT_SSSE3(FN),                                               \
+            SERVAL_V2_SLOT_AVX128(FN),                                              \
+            SERVAL_V2_SLOT_AVX2(FN),                                                \
+            SERVAL_V2_SLOT_AVX2_GFNI(FN),                                           \
+            SERVAL_V2_SLOT_AVX512(FN),                                              \
+            SERVAL_V2_SLOT_AVX512_GFNI(FN),                                         \
+        };                                                                          \
+        const uint32_t idx = static_cast<uint32_t>(isa);                            \
+        return kTable[(idx < 8u) ? idx : 0u];                                       \
+    }
+
+SERVAL_V2_RESOLVE_FN(tiny_dot_gf32_64b)
+SERVAL_V2_RESOLVE_FN(tiny_dot_gf32_64b_indexed)
+SERVAL_V2_RESOLVE_FN(tiny_scale_gf32_64b)
+SERVAL_V2_RESOLVE_FN(tiny_dot_gf64_64b)
+SERVAL_V2_RESOLVE_FN(tiny_dot_gf64_64b_indexed)
+SERVAL_V2_RESOLVE_FN(tiny_scale_gf64_64b)
+SERVAL_V2_RESOLVE_FN(stream_dot_gf16_1dst)
+SERVAL_V2_RESOLVE_FN(stream_m2_eval_cache)
+SERVAL_V2_RESOLVE_FN(stream_m2_eval_cache_cm_d5)
+SERVAL_V2_RESOLVE_FN(stream_batch_mul_add_gf16)
+SERVAL_V2_RESOLVE_FN(stream_r4_add_d_gf8)
+SERVAL_V2_RESOLVE_FN(stream_r4_fold_class_gf8)
+SERVAL_V2_RESOLVE_FN(stream_r4_add_src_fused)
+SERVAL_V2_RESOLVE_FN(stream_m2_rebuild_chunk)
+SERVAL_V2_RESOLVE_FN(stream_m2_patch_pair_unfolded)
+SERVAL_V2_RESOLVE_FN(stream_m2_patch_folded_d5)
+SERVAL_V2_RESOLVE_FN(stream_dot_gf32_1dst)
+SERVAL_V2_RESOLVE_FN(stream_mul_add_gf32_1src)
+
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+# define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
+    do {                                                                      \
+        if (CHEETAH_LIKELY((ISA) == serval::IsaLevel::Avx512Gfni)) {          \
+            FN##_avx512_gfni(__VA_ARGS__);                                    \
+            return;                                                           \
+        }                                                                     \
+        resolve_##FN(ISA)(__VA_ARGS__);                                       \
     } while (false)
+#elif defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+# define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
+    do {                                                                      \
+        if (CHEETAH_LIKELY((ISA) == serval::IsaLevel::Avx2Gfni)) {            \
+            FN##_avx2_gfni(__VA_ARGS__);                                      \
+            return;                                                           \
+        }                                                                     \
+        resolve_##FN(ISA)(__VA_ARGS__);                                       \
+    } while (false)
+#else
+# define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
+    do {                                                                      \
+        resolve_##FN(ISA)(__VA_ARGS__);                                       \
+    } while (false)
+#endif
 
 static inline void dispatch_tiny_dot_gf32_64b(serval::IsaLevel isa,
                                               uint8_t* dst, const uint8_t* const* srcs,
                                               const uint32_t* coeffs, uint32_t cnt,
                                               bool accumulate) noexcept {
-    SERVAL_V2_DISPATCH_BODY(tiny_dot_gf32_64b, isa, dst, srcs, coeffs, cnt, accumulate);
+    SERVAL_V2_DISPATCH_CALL(tiny_dot_gf32_64b, isa, dst, srcs, coeffs, cnt, accumulate);
 }
 
 static inline void dispatch_tiny_dot_gf32_64b_indexed(serval::IsaLevel isa,
                                                       uint8_t* dst, const uint8_t* const* srcs,
                                                       const uint8_t* z_idx, uint32_t cnt,
                                                       bool accumulate) noexcept {
-    SERVAL_V2_DISPATCH_BODY(tiny_dot_gf32_64b_indexed, isa, dst, srcs, z_idx, cnt, accumulate);
+    SERVAL_V2_DISPATCH_CALL(tiny_dot_gf32_64b_indexed, isa, dst, srcs, z_idx, cnt, accumulate);
 }
 
 static inline void dispatch_tiny_scale_gf32_64b(serval::IsaLevel isa,
                                                 uint8_t* dst, const uint8_t* src,
                                                 uint32_t c32, bool accumulate) noexcept {
-    SERVAL_V2_DISPATCH_BODY(tiny_scale_gf32_64b, isa, dst, src, c32, accumulate);
+    SERVAL_V2_DISPATCH_CALL(tiny_scale_gf32_64b, isa, dst, src, c32, accumulate);
 }
 
 static inline void dispatch_tiny_dot_gf64_64b(serval::IsaLevel isa,
                                               uint8_t* dst, const uint8_t* const* srcs,
                                               const uint64_t* coeffs, uint32_t cnt,
                                               bool accumulate) noexcept {
-    SERVAL_V2_DISPATCH_BODY(tiny_dot_gf64_64b, isa, dst, srcs, coeffs, cnt, accumulate);
+    SERVAL_V2_DISPATCH_CALL(tiny_dot_gf64_64b, isa, dst, srcs, coeffs, cnt, accumulate);
 }
 
 static inline void dispatch_tiny_dot_gf64_64b_indexed(serval::IsaLevel isa,
                                                       uint8_t* dst, const uint8_t* const* srcs,
                                                       const uint8_t* z_idx, uint32_t cnt,
                                                       bool accumulate) noexcept {
-    SERVAL_V2_DISPATCH_BODY(tiny_dot_gf64_64b_indexed, isa, dst, srcs, z_idx, cnt, accumulate);
+    SERVAL_V2_DISPATCH_CALL(tiny_dot_gf64_64b_indexed, isa, dst, srcs, z_idx, cnt, accumulate);
 }
 
 static inline void dispatch_tiny_scale_gf64_64b(serval::IsaLevel isa,
                                                 uint8_t* dst, const uint8_t* src,
                                                 uint64_t c64, bool accumulate) noexcept {
-    SERVAL_V2_DISPATCH_BODY(tiny_scale_gf64_64b, isa, dst, src, c64, accumulate);
+    SERVAL_V2_DISPATCH_CALL(tiny_scale_gf64_64b, isa, dst, src, c64, accumulate);
 }
 
 static inline void dispatch_stream_dot_gf16_1dst(serval::IsaLevel isa,
                                                  uint8_t* dst, const uint8_t* const* srcs,
                                                  const uint16_t* coeffs, uint32_t cnt,
                                                  size_t coded_bytes, bool accumulate) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_dot_gf16_1dst, isa, dst, srcs, coeffs, cnt, coded_bytes, accumulate);
+    SERVAL_V2_DISPATCH_CALL(stream_dot_gf16_1dst, isa, dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
 
 static inline void dispatch_stream_m2_eval_cache(serval::IsaLevel isa,
@@ -119,7 +177,7 @@ static inline void dispatch_stream_m2_eval_cache(serval::IsaLevel isa,
                                                  uint32_t A, uint32_t d,
                                                  const uint8_t* c8_vec, const uint16_t* w16_vec,
                                                  size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_m2_eval_cache, isa, dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes);
+    SERVAL_V2_DISPATCH_CALL(stream_m2_eval_cache, isa, dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes);
 }
 
 static inline void dispatch_stream_m2_eval_cache_cm_d5(serval::IsaLevel isa,
@@ -127,7 +185,7 @@ static inline void dispatch_stream_m2_eval_cache_cm_d5(serval::IsaLevel isa,
                                                        uint32_t A, const uint8_t* c8_vec,
                                                        const uint16_t* w16_vec,
                                                        size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_m2_eval_cache_cm_d5, isa, dst, cache_base, A, c8_vec, w16_vec, coded_bytes);
+    SERVAL_V2_DISPATCH_CALL(stream_m2_eval_cache_cm_d5, isa, dst, cache_base, A, c8_vec, w16_vec, coded_bytes);
 }
 
 static inline void dispatch_stream_batch_mul_add_gf16(serval::IsaLevel isa,
@@ -135,21 +193,21 @@ static inline void dispatch_stream_batch_mul_add_gf16(serval::IsaLevel isa,
                                                       const uint8_t* const* srcs,
                                                       const uint16_t* c16s, uint64_t init_mask,
                                                       uint32_t cnt, size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_batch_mul_add_gf16, isa, dsts, srcs, c16s, init_mask, cnt, coded_bytes);
+    SERVAL_V2_DISPATCH_CALL(stream_batch_mul_add_gf16, isa, dsts, srcs, c16s, init_mask, cnt, coded_bytes);
 }
 
 static inline void dispatch_stream_r4_add_d_gf8(serval::IsaLevel isa,
                                                 uint8_t* bank_base, const uint8_t* src,
                                                 const uint8_t* c8s, uint32_t init_mask,
                                                 uint32_t d, size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_r4_add_d_gf8, isa, bank_base, src, c8s, init_mask, d, coded_bytes);
+    SERVAL_V2_DISPATCH_CALL(stream_r4_add_d_gf8, isa, bank_base, src, c8s, init_mask, d, coded_bytes);
 }
 
 static inline void dispatch_stream_r4_fold_class_gf8(serval::IsaLevel isa,
                                                      uint8_t* class_base, uint32_t d,
                                                      const uint8_t* rho_pows,
                                                      size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_r4_fold_class_gf8, isa, class_base, d, rho_pows, coded_bytes);
+    SERVAL_V2_DISPATCH_CALL(stream_r4_fold_class_gf8, isa, class_base, d, rho_pows, coded_bytes);
 }
 
 static inline void dispatch_stream_r4_add_src_fused(serval::IsaLevel isa,
@@ -158,7 +216,7 @@ static inline void dispatch_stream_r4_add_src_fused(serval::IsaLevel isa,
                                                     const uint8_t* data, uint8_t z_s,
                                                     uint16_t ev_c16, uint16_t in_c16,
                                                     size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_r4_add_src_fused, isa, raw_p, mom_base, old_delay, new_delay,
+    SERVAL_V2_DISPATCH_CALL(stream_r4_add_src_fused, isa, raw_p, mom_base, old_delay, new_delay,
                             data, z_s, ev_c16, in_c16, coded_bytes);
 }
 
@@ -168,7 +226,7 @@ static inline void dispatch_stream_m2_rebuild_chunk(serval::IsaLevel isa,
                                                     const uint8_t* dst_bins, const uint16_t* c16s,
                                                     const uint8_t* z8s, uint32_t cnt,
                                                     size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_m2_rebuild_chunk, isa, cache_base, mom_base, m_mom, srcs,
+    SERVAL_V2_DISPATCH_CALL(stream_m2_rebuild_chunk, isa, cache_base, mom_base, m_mom, srcs,
                             dst_bins, c16s, z8s, cnt, coded_bytes);
 }
 
@@ -182,7 +240,7 @@ static inline void dispatch_stream_m2_patch_pair_unfolded(serval::IsaLevel isa,
                                                           const uint16_t* c16s_b,
                                                           const uint8_t* z8s, uint32_t pair_cnt,
                                                           size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_m2_patch_pair_unfolded, isa, cache_base, mom_base, srcs_a, srcs_b,
+    SERVAL_V2_DISPATCH_CALL(stream_m2_patch_pair_unfolded, isa, cache_base, mom_base, srcs_a, srcs_b,
                             dst_bins_a, dst_bins_b, c16s_a, c16s_b, z8s, pair_cnt, coded_bytes);
 }
 
@@ -194,7 +252,7 @@ static inline void dispatch_stream_m2_patch_folded_d5(serval::IsaLevel isa,
                                                       const uint16_t* c16s, const uint8_t* z8s,
                                                       uint32_t pair_cnt, uint32_t total_cnt,
                                                       size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_m2_patch_folded_d5, isa, cache_base, mom_base, rho_pows, srcs,
+    SERVAL_V2_DISPATCH_CALL(stream_m2_patch_folded_d5, isa, cache_base, mom_base, rho_pows, srcs,
                             dst_as, dst_ks, c16s, z8s, pair_cnt, total_cnt, coded_bytes);
 }
 
@@ -202,22 +260,25 @@ static inline void dispatch_stream_dot_gf32_1dst(serval::IsaLevel isa,
                                                  uint8_t* dst, const uint8_t* const* srcs,
                                                  const uint32_t* coeffs, uint32_t cnt,
                                                  size_t coded_bytes, bool accumulate) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_dot_gf32_1dst, isa, dst, srcs, coeffs, cnt, coded_bytes, accumulate);
+    SERVAL_V2_DISPATCH_CALL(stream_dot_gf32_1dst, isa, dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
 
 static inline void dispatch_stream_mul_add_gf32_1src(serval::IsaLevel isa,
                                                      uint8_t* const* dsts, uint32_t cnt,
                                                      const uint8_t* src, const uint32_t* coeffs,
                                                      size_t coded_bytes, bool accumulate) noexcept {
-    SERVAL_V2_DISPATCH_BODY(stream_mul_add_gf32_1src, isa, dsts, cnt, src, coeffs, coded_bytes, accumulate);
+    SERVAL_V2_DISPATCH_CALL(stream_mul_add_gf32_1src, isa, dsts, cnt, src, coeffs, coded_bytes, accumulate);
 }
 
-#undef SERVAL_V2_DISPATCH_BODY
-#undef SERVAL_V2_TRY_AVX512_GFNI
-#undef SERVAL_V2_TRY_AVX512
-#undef SERVAL_V2_TRY_AVX2_GFNI
-#undef SERVAL_V2_TRY_AVX2
-#undef SERVAL_V2_TRY_SSSE3
-#undef SERVAL_V2_TRY_NEON
+#undef SERVAL_V2_DISPATCH_CALL
+#undef SERVAL_V2_RESOLVE_FN
+#undef SERVAL_V2_SLOT_SCALAR
+#undef SERVAL_V2_SLOT_NEON
+#undef SERVAL_V2_SLOT_SSSE3
+#undef SERVAL_V2_SLOT_AVX128
+#undef SERVAL_V2_SLOT_AVX2
+#undef SERVAL_V2_SLOT_AVX2_GFNI
+#undef SERVAL_V2_SLOT_AVX512
+#undef SERVAL_V2_SLOT_AVX512_GFNI
 
 }  // namespace serval::v2::stream

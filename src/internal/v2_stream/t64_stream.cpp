@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 
+#include "internal/cheetah_compiler.hpp"
 #include "internal/v2_stream/t64_stream.hpp"
 #include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
 
@@ -90,15 +91,19 @@ consteval T64RingModRecipTable make_t64_ring_mod_recip_table() noexcept {
 
 static constexpr T64RingModRecipTable kT64RingModRecip = make_t64_ring_mod_recip_table();
 
+[[nodiscard]] SERVAL_NOINLINE uint32_t slow_mod_ring_cap(uint64_t seq, uint32_t cap) noexcept {
+    return static_cast<uint32_t>(seq % static_cast<uint64_t>(cap));
+}
+
 [[nodiscard]] inline uint32_t fast_mod_ring_cap(uint64_t seq, uint32_t cap) noexcept {
     assert(cap >= 2u);
 #if defined(__SIZEOF_INT128__)
-    if (seq < (uint64_t{1u} << 56u) && cap >= 2u && cap <= 192u) {
+    if (CHEETAH_LIKELY(seq < (uint64_t{1u} << 56u) && cap >= 2u && cap <= 192u)) {
         const uint64_t lowbits = kT64RingModRecip.recip[cap] * seq;
         return static_cast<uint32_t>((static_cast<unsigned __int128>(lowbits) * cap) >> 64u);
     }
 #endif
-    return static_cast<uint32_t>(seq % static_cast<uint64_t>(cap));
+    return slow_mod_ring_cap(seq, cap);
 }
 
 [[nodiscard]] constexpr uint16_t gf16_mul_beta_l1(uint16_t x) noexcept {
@@ -1269,6 +1274,132 @@ struct SimRingState {
     }
 };
 
+// Outlined rare pending-slot capacity simulation (keeps ~1.8 KB SimRingState off hot stack frames).
+SERVAL_NOINLINE serval_status_t sim_check_pending_overflow_repair(
+    const T64Decoder* dec,
+    uint32_t free_pending_now,
+    const Bit128& post_phase1_pub,
+    const Bit128& post_phase2_pub,
+    uint32_t extra_pending_wait_flag,
+    const uint64_t* new_var_seqs,
+    const uint16_t* new_var_slots,
+    uint32_t new_var_cnt) noexcept {
+    auto seq_of_var = [&](uint32_t v) noexcept -> uint64_t {
+        if ((dec->var_meta[v].flags & kVarActive) != 0u) {
+            return dec->var_meta[v].seq;
+        }
+        for (uint32_t k = 0u; k < new_var_cnt; ++k) {
+            if (new_var_slots[k] == v) {
+                return new_var_seqs[k];
+            }
+        }
+        return 0u;
+    };
+    SimRingState sim_ring{};
+    sim_ring.init_from(dec);
+    int32_t sim_free = static_cast<int32_t>(free_pending_now);
+    bool used_deliv_pending = false;
+    bool pending_overflow = false;
+    Bit128 p1 = post_phase1_pub;
+    while (!bit128_is_zero(p1)) {
+        const uint32_t v = bit128_first_set(p1);
+        bit128_clear(p1, v);
+        ++sim_free;
+        const uint32_t u_need = sim_ring.apply_store(seq_of_var(v), true);
+        if (u_need > 0u) {
+            used_deliv_pending = true;
+            sim_free -= static_cast<int32_t>(u_need);
+            if (sim_free < 0) {
+                pending_overflow = true;
+            }
+        }
+    }
+    Bit128 p2 = post_phase2_pub;
+    while (!bit128_is_zero(p2)) {
+        const uint32_t v = bit128_first_set(p2);
+        bit128_clear(p2, v);
+        const uint32_t u_need = sim_ring.apply_store(seq_of_var(v), true);
+        if (u_need > 0u) {
+            used_deliv_pending = true;
+            sim_free -= static_cast<int32_t>(u_need);
+            if (sim_free < 0) {
+                pending_overflow = true;
+            }
+        }
+    }
+    sim_free -= static_cast<int32_t>(extra_pending_wait_flag);
+    if (sim_free < 0) {
+        pending_overflow = true;
+    }
+    if (pending_overflow) {
+        if ((used_deliv_pending || dec_has_delivery_pin_pending(dec)) && dec->deliv_count > 0u) {
+            return SERVAL_STATUS_NEED_DRAIN;
+        }
+        return SERVAL_STATUS_CAPACITY_EXCEEDED;
+    }
+    return SERVAL_STATUS_OK;
+}
+
+SERVAL_NOINLINE serval_status_t sim_check_pending_overflow_source(
+    const T64Decoder* dec,
+    uint32_t free_after_v,
+    uint64_t seq,
+    const Bit128& post_phase1_pub,
+    const Bit128& post_phase2_pub,
+    uint32_t extra_pending_wait) noexcept {
+    SimRingState sim_ring{};
+    sim_ring.init_from(dec);
+    int32_t sim_free = static_cast<int32_t>(free_after_v);
+    bool used_deliv_pending = false;
+    bool pending_overflow = false;
+    const uint32_t in_used = sim_ring.apply_store(seq, false);
+    if (in_used > 0u) {
+        used_deliv_pending = true;
+        sim_free -= static_cast<int32_t>(in_used);
+        if (sim_free < 0) {
+            pending_overflow = true;
+        }
+    }
+    Bit128 p1 = post_phase1_pub;
+    while (!bit128_is_zero(p1)) {
+        const uint32_t w_i = bit128_first_set(p1);
+        bit128_clear(p1, w_i);
+        ++sim_free;
+        const uint32_t u_need = sim_ring.apply_store(dec->var_meta[w_i].seq, true);
+        if (u_need > 0u) {
+            used_deliv_pending = true;
+            sim_free -= static_cast<int32_t>(u_need);
+            if (sim_free < 0) {
+                pending_overflow = true;
+            }
+        }
+    }
+    Bit128 p2 = post_phase2_pub;
+    while (!bit128_is_zero(p2)) {
+        const uint32_t w_i = bit128_first_set(p2);
+        bit128_clear(p2, w_i);
+        const uint32_t u_need = sim_ring.apply_store(dec->var_meta[w_i].seq, true);
+        if (u_need > 0u) {
+            used_deliv_pending = true;
+            sim_free -= static_cast<int32_t>(u_need);
+            if (sim_free < 0) {
+                pending_overflow = true;
+            }
+        }
+    }
+    sim_free -= static_cast<int32_t>(extra_pending_wait);
+    if (sim_free < 0) {
+        pending_overflow = true;
+    }
+    if (pending_overflow) {
+        if ((used_deliv_pending || dec_has_delivery_pin_pending(dec)) && dec->deliv_count > 0u) {
+            return SERVAL_STATUS_NEED_DRAIN;
+        }
+        return SERVAL_STATUS_CAPACITY_EXCEEDED;
+    }
+    return SERVAL_STATUS_OK;
+}
+
 void replay_t64_deferred(T64Decoder* dec) noexcept {
     if (dec->def_count == 0u || dec->deliv_count > 0u) {
         return;
@@ -1956,48 +2087,12 @@ serval_status_t ingest_t64_repair_core(T64Decoder* dec,
 
     if (phase2_pub_cnt + extra_pending_wait_flag > 0u) {
         const uint32_t free_pending_now = dec_count_free_pending(dec);
-        if (free_pending_now < phase2_pub_cnt + extra_pending_wait_flag) {
-            SimRingState sim_ring{};
-            sim_ring.init_from(dec);
-            int32_t sim_free = static_cast<int32_t>(free_pending_now);
-            bool used_deliv_pending = false;
-            bool pending_overflow = false;
-            Bit128 p1 = post_phase1_pub;
-            while (!bit128_is_zero(p1)) {
-                const uint32_t v = bit128_first_set(p1);
-                bit128_clear(p1, v);
-                ++sim_free;
-                const uint32_t u_need = sim_ring.apply_store(seq_of_var(v), true);
-                if (u_need > 0u) {
-                    used_deliv_pending = true;
-                    sim_free -= static_cast<int32_t>(u_need);
-                    if (sim_free < 0) {
-                        pending_overflow = true;
-                    }
-                }
-            }
-            Bit128 p2 = post_phase2_pub;
-            while (!bit128_is_zero(p2)) {
-                const uint32_t v = bit128_first_set(p2);
-                bit128_clear(p2, v);
-                const uint32_t u_need = sim_ring.apply_store(seq_of_var(v), true);
-                if (u_need > 0u) {
-                    used_deliv_pending = true;
-                    sim_free -= static_cast<int32_t>(u_need);
-                    if (sim_free < 0) {
-                        pending_overflow = true;
-                    }
-                }
-            }
-            sim_free -= static_cast<int32_t>(extra_pending_wait_flag);
-            if (sim_free < 0) {
-                pending_overflow = true;
-            }
-            if (pending_overflow) {
-                if ((used_deliv_pending || dec_has_delivery_pin_pending(dec)) && dec->deliv_count > 0u) {
-                    return SERVAL_STATUS_NEED_DRAIN;
-                }
-                return SERVAL_STATUS_CAPACITY_EXCEEDED;
+        if (CHEETAH_UNLIKELY(free_pending_now < phase2_pub_cnt + extra_pending_wait_flag)) {
+            const serval_status_t sim_st = sim_check_pending_overflow_repair(
+                dec, free_pending_now, post_phase1_pub, post_phase2_pub,
+                extra_pending_wait_flag, new_var_seqs, new_var_slots, new_var_cnt);
+            if (sim_st != SERVAL_STATUS_OK) {
+                return sim_st;
             }
         }
     }
@@ -3012,56 +3107,11 @@ serval_status_t t64_decoder_add_source(T64Decoder* dec,
 
         const uint32_t free_pending_now = dec_count_free_pending(dec);
         const uint32_t free_after_v = free_pending_now + (v_body_solved ? 1u : 0u);
-        if (free_after_v < 1u + phase2_pub_cnt + extra_pending_wait) {
-            SimRingState sim_ring{};
-            sim_ring.init_from(dec);
-            int32_t sim_free = static_cast<int32_t>(free_after_v);
-            bool used_deliv_pending = false;
-            bool pending_overflow = false;
-            const uint32_t in_used = sim_ring.apply_store(seq, false);
-            if (in_used > 0u) {
-                used_deliv_pending = true;
-                sim_free -= static_cast<int32_t>(in_used);
-                if (sim_free < 0) {
-                    pending_overflow = true;
-                }
-            }
-            Bit128 p1 = post_phase1_pub;
-            while (!bit128_is_zero(p1)) {
-                const uint32_t w_i = bit128_first_set(p1);
-                bit128_clear(p1, w_i);
-                ++sim_free;
-                const uint32_t u_need = sim_ring.apply_store(dec->var_meta[w_i].seq, true);
-                if (u_need > 0u) {
-                    used_deliv_pending = true;
-                    sim_free -= static_cast<int32_t>(u_need);
-                    if (sim_free < 0) {
-                        pending_overflow = true;
-                    }
-                }
-            }
-            Bit128 p2 = post_phase2_pub;
-            while (!bit128_is_zero(p2)) {
-                const uint32_t w_i = bit128_first_set(p2);
-                bit128_clear(p2, w_i);
-                const uint32_t u_need = sim_ring.apply_store(dec->var_meta[w_i].seq, true);
-                if (u_need > 0u) {
-                    used_deliv_pending = true;
-                    sim_free -= static_cast<int32_t>(u_need);
-                    if (sim_free < 0) {
-                        pending_overflow = true;
-                    }
-                }
-            }
-            sim_free -= static_cast<int32_t>(extra_pending_wait);
-            if (sim_free < 0) {
-                pending_overflow = true;
-            }
-            if (pending_overflow) {
-                if ((used_deliv_pending || dec_has_delivery_pin_pending(dec)) && dec->deliv_count > 0u) {
-                    return SERVAL_STATUS_NEED_DRAIN;
-                }
-                return SERVAL_STATUS_CAPACITY_EXCEEDED;
+        if (CHEETAH_UNLIKELY(free_after_v < 1u + phase2_pub_cnt + extra_pending_wait)) {
+            const serval_status_t sim_st = sim_check_pending_overflow_source(
+                dec, free_after_v, seq, post_phase1_pub, post_phase2_pub, extra_pending_wait);
+            if (sim_st != SERVAL_STATUS_OK) {
+                return sim_st;
             }
         }
 

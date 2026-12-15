@@ -336,6 +336,43 @@ static inline void avx512_gfni_gf32_mac_4lanes_shuf(__m512i& p0, __m512i& p1,
 
 alignas(64) static constexpr uint8_t kZero64[64]{};
 
+struct alignas(64) ShiftedInvTables {
+    uint8_t k32_0[64]{};
+    uint8_t k32_1[64]{};
+    uint8_t k64_0[64]{};
+    uint8_t k64_1[64]{};
+    uint8_t k64_2_lo[32]{};
+};
+
+consteval ShiftedInvTables make_shifted_inv_tables_ce() noexcept {
+    ShiftedInvTables t{};
+    constexpr uint8_t c32_0[4] = {0xBCu, 0xABu, 0xABu, 0x80u};
+    constexpr uint8_t c32_1[4] = {0x00u, 0x00u, 0xBCu, 0x00u};
+    for (uint32_t lane = 0u; lane < 4u; ++lane) {
+        for (uint32_t b = 0u; b < 16u; ++b) {
+            t.k32_0[lane * 16u + b] = c32_0[lane];
+            t.k32_1[lane * 16u + b] = c32_1[lane];
+        }
+    }
+    constexpr uint8_t c64_0[8] = {0x6Au, 0xBCu, 0xD6u, 0xABu, 0xBCu, 0xABu, 0xABu, 0x80u};
+    constexpr uint8_t c64_1[8] = {0x85u, 0x6Au, 0xBCu, 0xD6u, 0x00u, 0x00u, 0xBCu, 0x00u};
+    constexpr uint8_t c64_2[4] = {0x00u, 0x85u, 0x00u, 0xBCu};
+    for (uint32_t lane = 0u; lane < 8u; ++lane) {
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            t.k64_0[lane * 8u + b] = c64_0[lane];
+            t.k64_1[lane * 8u + b] = c64_1[lane];
+        }
+    }
+    for (uint32_t lane = 0u; lane < 4u; ++lane) {
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            t.k64_2_lo[lane * 8u + b] = c64_2[lane];
+        }
+    }
+    return t;
+}
+
+static constexpr ShiftedInvTables kShiftedInv = make_shifted_inv_tables_ce();
+
 // 8-packet ZMM GF32 MAC (dual-accum into 8 ZMMs L0..L3 & H0..H3 for Karatsuba P0).
 static inline void avx512_gfni_gf32_mac_8lanes_dual(__m512i& L0, __m512i& L1, __m512i& L2, __m512i& L3,
                                                     __m512i& H0, __m512i& H1, __m512i& H2, __m512i& H3,
@@ -344,17 +381,14 @@ static inline void avx512_gfni_gf32_mac_8lanes_dual(__m512i& L0, __m512i& L1, __
     const __m512i m0 = _mm512_set4_epi32(0x08080808, 0x08080808, 0x00000000, 0x00000000);
     const __m512i v_one = _mm512_set1_epi8(1);
     __m512i mk = m0;
+    __m512i t0_a, t1_a;
     {
         const __m512i m = _mm512_gf2p8mul_epi8(v0, _mm512_shuffle_epi8(T, mk));
         mk = _mm512_add_epi8(mk, v_one);
-        const __m512i t0 = _mm512_xor_si512(m, _mm512_gf2p8mul_epi8(v1, _mm512_shuffle_epi8(T, mk)));
+        t0_a = _mm512_xor_si512(m, _mm512_gf2p8mul_epi8(v1, _mm512_shuffle_epi8(T, mk)));
         mk = _mm512_add_epi8(mk, v_one);
-        const __m512i t1 = _mm512_xor_si512(m, _mm512_gf2p8mul_epi8(_mm512_xor_si512(v0, v1), _mm512_shuffle_epi8(T, mk)));
+        t1_a = _mm512_xor_si512(m, _mm512_gf2p8mul_epi8(_mm512_xor_si512(v0, v1), _mm512_shuffle_epi8(T, mk)));
         mk = _mm512_add_epi8(mk, v_one);
-        L0 = _mm512_xor_si512(L0, t0); L2 = _mm512_xor_si512(L2, t0);
-        H0 = _mm512_xor_si512(H0, t0); H2 = _mm512_xor_si512(H2, t0);
-        L1 = _mm512_xor_si512(L1, t1); L3 = _mm512_xor_si512(L3, t1);
-        H1 = _mm512_xor_si512(H1, t1); H3 = _mm512_xor_si512(H3, t1);
     }
     {
         const __m512i m = _mm512_gf2p8mul_epi8(v2, _mm512_shuffle_epi8(T, mk));
@@ -363,8 +397,10 @@ static inline void avx512_gfni_gf32_mac_8lanes_dual(__m512i& L0, __m512i& L1, __
         mk = _mm512_add_epi8(mk, v_one);
         const __m512i t1 = _mm512_xor_si512(m, _mm512_gf2p8mul_epi8(_mm512_xor_si512(v2, v3), _mm512_shuffle_epi8(T, mk)));
         mk = _mm512_add_epi8(mk, v_one);
-        L0 = _mm512_xor_si512(L0, t0); H0 = _mm512_xor_si512(H0, t0);
-        L1 = _mm512_xor_si512(L1, t1); H1 = _mm512_xor_si512(H1, t1);
+        L0 = avx512_gfni_zmm_xor3(L0, t0_a, t0);
+        H0 = avx512_gfni_zmm_xor3(H0, t0_a, t0);
+        L1 = avx512_gfni_zmm_xor3(L1, t1_a, t1);
+        H1 = avx512_gfni_zmm_xor3(H1, t1_a, t1);
     }
     {
         const __m512i u0 = _mm512_xor_si512(v0, v2);
@@ -373,8 +409,10 @@ static inline void avx512_gfni_gf32_mac_8lanes_dual(__m512i& L0, __m512i& L1, __
         mk = _mm512_add_epi8(mk, v_one);
         const __m512i t0 = _mm512_xor_si512(m, _mm512_gf2p8mul_epi8(u1, _mm512_shuffle_epi8(T, mk)));
         const __m512i t1 = _mm512_xor_si512(m, _mm512_gf2p8mul_epi8(_mm512_xor_si512(u0, u1), _mm512_shuffle_epi8(T8, m0)));
-        L2 = _mm512_xor_si512(L2, t0); H2 = _mm512_xor_si512(H2, t0);
-        L3 = _mm512_xor_si512(L3, t1); H3 = _mm512_xor_si512(H3, t1);
+        L2 = avx512_gfni_zmm_xor3(L2, t0_a, t0);
+        H2 = avx512_gfni_zmm_xor3(H2, t0_a, t0);
+        L3 = avx512_gfni_zmm_xor3(L3, t1_a, t1);
+        H3 = avx512_gfni_zmm_xor3(H3, t1_a, t1);
     }
 }
 
@@ -649,32 +687,10 @@ static inline __m512i avx512_gfni_fold_d_zmm(const uint8_t* base_a,
     return acc;
 }
 
-}  // namespace
-
-namespace serval::v2::stream {
-
-// ============================================================================
-// 1. T32 (64B GF(2^32)) & T64 (64B GF(2^64)) Leaves (0 ZMM Spills!)
-// ============================================================================
-
-void tiny_scale_gf32_64b_avx512_gfni(uint8_t* dst,
-                                     const uint8_t* src,
-                                     uint32_t c32,
-                                     bool accumulate) noexcept {
-    if (c32 == 0u) {
-        if (!accumulate) {
-            std::memset(dst, 0, 64u);
-        }
-        return;
-    }
-    if (c32 == 1u) {
-        if (accumulate) {
-            _mm512_storeu_si512(dst, _mm512_xor_si512(_mm512_loadu_si512(dst), _mm512_loadu_si512(src)));
-        } else if (dst != src) {
-            _mm512_storeu_si512(dst, _mm512_loadu_si512(src));
-        }
-        return;
-    }
+static SERVAL_NOINLINE void avx512_gfni_scale_gf32_general(uint8_t* dst,
+                                                           const uint8_t* src,
+                                                           uint32_t c32,
+                                                           bool accumulate) noexcept {
     const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 0u));
     const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 16u));
     const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 32u));
@@ -694,24 +710,10 @@ void tiny_scale_gf32_64b_avx512_gfni(uint8_t* dst,
     _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 48u), y3);
 }
 
-void tiny_scale_gf64_64b_avx512_gfni(uint8_t* dst,
-                                     const uint8_t* src,
-                                     uint64_t c64,
-                                     bool accumulate) noexcept {
-    if (c64 == 0u) {
-        if (!accumulate) {
-            std::memset(dst, 0, 64u);
-        }
-        return;
-    }
-    if (c64 == 1u) {
-        if (accumulate) {
-            _mm512_storeu_si512(dst, _mm512_xor_si512(_mm512_loadu_si512(dst), _mm512_loadu_si512(src)));
-        } else if (dst != src) {
-            _mm512_storeu_si512(dst, _mm512_loadu_si512(src));
-        }
-        return;
-    }
+static SERVAL_NOINLINE void avx512_gfni_scale_gf64_general(uint8_t* dst,
+                                                           const uint8_t* src,
+                                                           uint64_t c64,
+                                                           bool accumulate) noexcept {
     // Single-pass 3-lane YMM Karatsuba GF(2^64): 9 vgf2p8mulb instead of 27!
     __m256i v0, v1, v2, v3, T, T8;
     avx512_gfni_pack_gf64_1pkt_ymm(src, v0, v1, v2, v3);
@@ -751,6 +753,110 @@ void tiny_scale_gf64_64b_avx512_gfni(uint8_t* dst,
                                       _mm256_xor_si256(p0, r0),
                                       _mm256_xor_si256(p1, r1),
                                       accumulate);
+}
+
+}  // namespace
+
+namespace serval::v2::stream {
+
+// ============================================================================
+// 1. T32 (64B GF(2^32)) & T64 (64B GF(2^64)) Leaves (0 ZMM Spills!)
+// ============================================================================
+
+void tiny_scale_gf32_64b_avx512_gfni(uint8_t* dst,
+                                     const uint8_t* src,
+                                     uint32_t c32,
+                                     bool accumulate) noexcept {
+    if (c32 == 0u) {
+        if (!accumulate) {
+            std::memset(dst, 0, 64u);
+        }
+        return;
+    }
+    if (c32 == 1u) {
+        if (accumulate) {
+            _mm512_storeu_si512(dst, _mm512_xor_si512(_mm512_loadu_si512(dst), _mm512_loadu_si512(src)));
+        } else if (dst != src) {
+            _mm512_storeu_si512(dst, _mm512_loadu_si512(src));
+        }
+        return;
+    }
+    // Exact factored shifted-Cauchy inverse fastpath: c32 == 0x80000000 ^ z (3 ZMM vgf2p8mulb, 0 spills/pushes!).
+    if (CHEETAH_LIKELY((c32 & ~0xFFu) == 0x80000000u)) {
+        const __m512i x = _mm512_loadu_si512(src);
+        const __m512i e3_b = _mm512_shuffle_i64x2(x, x, 0xFF);
+        const __m512i x_e3 = _mm512_xor_si512(x, e3_b);
+        const __m512i t = _mm512_xor_si512(x, _mm512_shuffle_i64x2(x, x, 0x4E));
+        const __m512i sall = _mm512_xor_si512(t, _mm512_shuffle_i64x2(t, t, 0xB1));
+        const __m512i W0 = _mm512_mask_mov_epi64(_mm512_shuffle_i64x2(x_e3, x_e3, 0x59), 0xC0u, sall);
+        const __m512i m0 = _mm512_gf2p8mul_epi8(x, _mm512_set1_epi8(static_cast<char>(c32 & 0xFFu)));
+        const __m512i m1 = _mm512_gf2p8mul_epi8(W0, _mm512_load_si512(kShiftedInv.k32_0));
+        const __m512i m2 = _mm512_gf2p8mul_epi8(e3_b, _mm512_load_si512(kShiftedInv.k32_1));
+        __m512i out = avx512_gfni_zmm_xor3(m0, m1, m2);
+        if (accumulate) {
+            out = _mm512_xor_si512(out, _mm512_loadu_si512(dst));
+        }
+        _mm512_storeu_si512(dst, out);
+        return;
+    }
+    avx512_gfni_scale_gf32_general(dst, src, c32, accumulate);
+}
+
+void tiny_scale_gf64_64b_avx512_gfni(uint8_t* dst,
+                                     const uint8_t* src,
+                                     uint64_t c64,
+                                     bool accumulate) noexcept {
+    if (c64 == 0u) {
+        if (!accumulate) {
+            std::memset(dst, 0, 64u);
+        }
+        return;
+    }
+    if (c64 == 1u) {
+        if (accumulate) {
+            _mm512_storeu_si512(dst, _mm512_xor_si512(_mm512_loadu_si512(dst), _mm512_loadu_si512(src)));
+        } else if (dst != src) {
+            _mm512_storeu_si512(dst, _mm512_loadu_si512(src));
+        }
+        return;
+    }
+    // Exact factored shifted-Cauchy inverse fastpath: c64 == (1ULL << 63) ^ z (4 vgf2p8mulb, 0 spills/pushes!).
+    if (CHEETAH_LIKELY((c64 & ~UINT64_C(0xFF)) == (UINT64_C(1) << 63u))) {
+        const __m512i x = _mm512_loadu_si512(src);
+        const __m256i a = _mm512_castsi512_si256(x);
+        const __m256i b = _mm512_extracti64x4_epi64(x, 1);
+        const __m256i s = _mm256_xor_si256(a, b);
+
+        const __m256i b_pair = _mm256_xor_si256(b, _mm256_shuffle_epi32(b, 0x4E));
+        const __m256i ball_4 = _mm256_xor_si256(b_pair, _mm256_permute4x64_epi64(b_pair, 0x4E));
+        const __m256i W0_lo = _mm256_unpacklo_epi64(_mm256_permute4x64_epi64(b_pair, 0x00), ball_4);
+        const __m256i W1_lo = _mm256_unpacklo_epi64(_mm256_permute4x64_epi64(b_pair, 0xAA),
+                                                    _mm256_permute4x64_epi64(b, 0x55));
+        const __m256i W2_lo = _mm256_permute4x64_epi64(b, 0x8C);
+
+        const __m256i s3_4 = _mm256_permute4x64_epi64(s, 0xFF);
+        const __m256i s_xor3 = _mm256_xor_si256(s, s3_4);
+        const __m256i s_pair = _mm256_xor_si256(s, _mm256_shuffle_epi32(s, 0x4E));
+        const __m256i sall_4 = _mm256_xor_si256(s_pair, _mm256_permute4x64_epi64(s_pair, 0x4E));
+        const __m256i W0_hi = _mm256_blend_epi32(_mm256_permute4x64_epi64(s_xor3, 0x59), sall_4, 0xC0);
+
+        const __m512i W0 = _mm512_inserti64x4(_mm512_castsi256_si512(W0_lo), W0_hi, 1);
+        const __m512i W1 = _mm512_inserti64x4(_mm512_castsi256_si512(W1_lo), s3_4, 1);
+
+        const __m512i m0 = _mm512_gf2p8mul_epi8(x, _mm512_set1_epi8(static_cast<char>(c64 & 0xFFu)));
+        const __m512i m1 = _mm512_gf2p8mul_epi8(W0, _mm512_load_si512(kShiftedInv.k64_0));
+        const __m512i m2 = _mm512_gf2p8mul_epi8(W1, _mm512_load_si512(kShiftedInv.k64_1));
+        const __m512i m3 = _mm512_zextsi256_si512(
+            _mm256_gf2p8mul_epi8(W2_lo, _mm256_load_si256(reinterpret_cast<const __m256i*>(kShiftedInv.k64_2_lo))));
+
+        const __m512i t012 = avx512_gfni_zmm_xor3(m0, m1, m2);
+        const __m512i out = accumulate
+                                ? avx512_gfni_zmm_xor3(t012, m3, _mm512_loadu_si512(dst))
+                                : _mm512_xor_si512(t012, m3);
+        _mm512_storeu_si512(dst, out);
+        return;
+    }
+    avx512_gfni_scale_gf64_general(dst, src, c64, accumulate);
 }
 
 void tiny_dot_gf32_64b_avx512_gfni(uint8_t* dst,
@@ -997,47 +1103,53 @@ static CHEETAH_FORCE_INLINE void avx512_gfni_gf64_step8_indexed(
     __m512i& H0, __m512i& H1, __m512i& H2, __m512i& H3,
     const uint8_t* const* srcs,
     const uint8_t* z_idx) noexcept {
-    const Tw64Entry& e0 = kTinyTw.tw64[z_idx[0] & 127u];
-    const Tw64Entry& e1 = kTinyTw.tw64[z_idx[1] & 127u];
-    const Tw64Entry& e2 = kTinyTw.tw64[z_idx[2] & 127u];
-    const Tw64Entry& e3 = kTinyTw.tw64[z_idx[3] & 127u];
-    const Tw64Entry& e4 = kTinyTw.tw64[z_idx[4] & 127u];
-    const Tw64Entry& e5 = kTinyTw.tw64[z_idx[5] & 127u];
-    const Tw64Entry& e6 = kTinyTw.tw64[z_idx[6] & 127u];
-    const Tw64Entry& e7 = kTinyTw.tw64[z_idx[7] & 127u];
-
-    __m512i T8 = avx512_gfni_pack8_u64(e0.q[3], e1.q[3], e4.q[3], e5.q[3],
-                                       e2.q[3], e3.q[3], e6.q[3], e7.q[3]);
+    // 4-ZMM pure-SIMD 8x4 twiddle transpose: 8 aligned 32B loads + 4 unpack + 4 shuffle, 0 GPR/stack!
+    __m512i u0, u1;
+    {
+        const __m512i r0 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_load_si256(reinterpret_cast<const __m256i*>(kTinyTw.tw64[z_idx[0] & 127u].q))),
+            _mm256_load_si256(reinterpret_cast<const __m256i*>(kTinyTw.tw64[z_idx[4] & 127u].q)), 1);
+        const __m512i r1 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_load_si256(reinterpret_cast<const __m256i*>(kTinyTw.tw64[z_idx[1] & 127u].q))),
+            _mm256_load_si256(reinterpret_cast<const __m256i*>(kTinyTw.tw64[z_idx[5] & 127u].q)), 1);
+        u0 = _mm512_unpacklo_epi64(r0, r1);
+        u1 = _mm512_unpackhi_epi64(r0, r1);
+    }
+    __m512i u2, u3;
+    {
+        const __m512i r2 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_load_si256(reinterpret_cast<const __m256i*>(kTinyTw.tw64[z_idx[2] & 127u].q))),
+            _mm256_load_si256(reinterpret_cast<const __m256i*>(kTinyTw.tw64[z_idx[6] & 127u].q)), 1);
+        const __m512i r3 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_load_si256(reinterpret_cast<const __m256i*>(kTinyTw.tw64[z_idx[3] & 127u].q))),
+            _mm256_load_si256(reinterpret_cast<const __m256i*>(kTinyTw.tw64[z_idx[7] & 127u].q)), 1);
+        u2 = _mm512_unpacklo_epi64(r2, r3);
+        u3 = _mm512_unpackhi_epi64(r2, r3);
+    }
+    const __m512i TA = _mm512_shuffle_i64x2(u0, u2, 0x88);
+    __m512i TS = _mm512_shuffle_i64x2(u0, u2, 0xDD);
+    __m512i TB = _mm512_shuffle_i64x2(u1, u3, 0x88);
+    __m512i T8 = _mm512_shuffle_i64x2(u1, u3, 0xDD);
 
     __m512i a0, a1, a2, a3;
     avx512_gfni_load_half_8x4_full(srcs, 0u, a0, a1, a2, a3);
-    {
-        const __m512i TA = avx512_gfni_pack8_u64(e0.q[0], e1.q[0], e4.q[0], e5.q[0],
-                                                 e2.q[0], e3.q[0], e6.q[0], e7.q[0]);
-        avx512_gfni_gf32_mac_8lanes_dual(L0, L1, L2, L3, H0, H1, H2, H3, a0, a1, a2, a3, TA, T8);
-    }
+    avx512_gfni_gf32_mac_8lanes_dual(L0, L1, L2, L3, H0, H1, H2, H3, a0, a1, a2, a3, TA, T8);
     STREAM_AVX512_SCHED_BARRIER("+v"(L0), "+v"(L1), "+v"(L2), "+v"(L3),
                                 "+v"(H0), "+v"(H1), "+v"(H2), "+v"(H3),
-                                "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3), "+v"(T8));
+                                "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3),
+                                "+v"(TB), "+v"(TS), "+v"(T8));
     __m512i b0, b1, b2, b3;
     avx512_gfni_load_half_8x4_full(srcs, 32u, b0, b1, b2, b3);
     a0 = _mm512_xor_si512(a0, b0);
     a1 = _mm512_xor_si512(a1, b1);
     a2 = _mm512_xor_si512(a2, b2);
     a3 = _mm512_xor_si512(a3, b3);
-    {
-        const __m512i TB = avx512_gfni_pack8_u64(e0.q[1], e1.q[1], e4.q[1], e5.q[1],
-                                                 e2.q[1], e3.q[1], e6.q[1], e7.q[1]);
-        avx512_gfni_gf32_mac_8lanes_one(L0, L1, L2, L3, b0, b1, b2, b3, TB, T8, 1);
-    }
+    avx512_gfni_gf32_mac_8lanes_one(L0, L1, L2, L3, b0, b1, b2, b3, TB, T8, 1);
     STREAM_AVX512_SCHED_BARRIER("+v"(L0), "+v"(L1), "+v"(L2), "+v"(L3),
                                 "+v"(H0), "+v"(H1), "+v"(H2), "+v"(H3),
-                                "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3), "+v"(T8));
-    {
-        const __m512i TS = avx512_gfni_pack8_u64(e0.q[2], e1.q[2], e4.q[2], e5.q[2],
-                                                 e2.q[2], e3.q[2], e6.q[2], e7.q[2]);
-        avx512_gfni_gf32_mac_8lanes_one(H0, H1, H2, H3, a0, a1, a2, a3, TS, T8, 2);
-    }
+                                "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3),
+                                "+v"(TS), "+v"(T8));
+    avx512_gfni_gf32_mac_8lanes_one(H0, H1, H2, H3, a0, a1, a2, a3, TS, T8, 2);
 }
 
 void tiny_dot_gf64_64b_indexed_avx512_gfni(uint8_t* dst,
@@ -1056,21 +1168,22 @@ void tiny_dot_gf64_64b_indexed_avx512_gfni(uint8_t* dst,
     __m512i L0 = z, L1 = z, L2 = z, L3 = z;
     __m512i H0 = z, H1 = z, H2 = z, H3 = z;
 
-    for (size_t i = 0u; i < static_cast<size_t>(cnt); i += 8u) {
-        const size_t rem = static_cast<size_t>(cnt) - i;
+    size_t i = 0u;
+    const size_t n = static_cast<size_t>(cnt);
+    for (; i + 8u <= n; i += 8u) {
+        avx512_gfni_gf64_step8_indexed(L0, L1, L2, L3, H0, H1, H2, H3, srcs + i, z_idx + i);
+    }
+    if (i < n) {
+        STREAM_AVX512_SCHED_BARRIER("+v"(L0), "+v"(L1), "+v"(L2), "+v"(L3),
+                                    "+v"(H0), "+v"(H1), "+v"(H2), "+v"(H3));
+        const size_t rem = n - i;
         const uint8_t* tsrcs[8];
         uint8_t tz[8];
-        const uint8_t* const* cur_srcs = srcs + i;
-        const uint8_t* cur_z = z_idx + i;
-        if (rem < 8u) {
-            for (size_t k = 0u; k < 8u; ++k) {
-                tsrcs[k] = (k < rem) ? srcs[i + k] : kZero64;
-                tz[k] = (k < rem) ? z_idx[i + k] : 0u;
-            }
-            cur_srcs = tsrcs;
-            cur_z = tz;
+        for (size_t k = 0u; k < 8u; ++k) {
+            tsrcs[k] = (k < rem) ? srcs[i + k] : kZero64;
+            tz[k] = (k < rem) ? z_idx[i + k] : uint8_t{0u};
         }
-        avx512_gfni_gf64_step8_indexed(L0, L1, L2, L3, H0, H1, H2, H3, cur_srcs, cur_z);
+        avx512_gfni_gf64_step8_indexed(L0, L1, L2, L3, H0, H1, H2, H3, tsrcs, tz);
     }
 
     avx512_gfni_finish_gf64_64b(dst, L0, L1, L2, L3, H0, H1, H2, H3, accumulate);
