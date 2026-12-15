@@ -4,7 +4,7 @@ This guide indexes the complete **first-principles mathematical theory behind Se
 
 > **Quick 5-minute overview.** For a concise architectural tour without full proofs, start with **[math.md](math.md)**.
 
-> **Implementation mapping.** v1 theorems and algorithms are mapped section-by-section to C++20/C99 sources, SIMD kernels, and tests in **[code_math.md](code_math.md)**; v2 engines live under `src/internal/v2_common/`, `src/internal/v2_stream/`, and `src/internal/v2_fountain/`.
+> **Implementation mapping.** Both v1 and v2 theorems, algorithms, SIMD kernels, and tests are mapped section-by-section to C++20/C99 sources in **[code_math.md](code_math.md)** (v1 in §1–§10; v2 engines under `src/internal/v2_common/`, `src/internal/v2_stream/`, and `src/internal/v2_fountain/` in §11).
 
 - **Serval v1 (`SERVAL_WIRE_V1 = 0`, [Ch. 1–7b](docs/math/01-paradigms-and-tower.md)):** Unconditional exact-MDS Mode 1 block fountain ($`1 \le K \le 2^{24} - 1`$, $`2^{32} - T`$ repair coordinates, shuffle-free lazy tier escalation, $`\mathbb{F}_{2^{16}}`$ epoch rebase, Hermite jets, $`(K + 1)`$ barycentric check, squared-adjoint weights, fiber quotients) plus v1 Mode 2 causal subspace-Cauchy sliding-window streaming ($`16 \le W \le 16{,}384`$).
 - **Serval v2 (opt-in additive profiles, [Ch. 9](docs/math/09-block-pencil-and-streaming-v2.md) & [Ch. 10](docs/math/10-serval-v2-formal-proofs.md)):** `STREAM_R4`/`R6` steady-state odd-DFT + polynomial-moment linear windows decoded by `M2-DEC` ($`U \times V`$ rectangular $`\mathbb{F}_{2^{32}}`$ RREF), `STREAM_T32`/`T64` 67-byte variable-length shifted-Cauchy burst codecs, and `BLOCK_PC` (`PC6`/`PC5`, $`h = 48`$) / `BLOCK_P32` ($`h = 32`$) conditional-rank Krylov matrix-pencil fountains over $`\mathbb{F}_2[x]/(x^{64}+x^4+x^3+x+1)`$ (`0x1B`, $`\theta = x`$), backed by **27 machine-checked Lean 4 theorems**.
@@ -29,7 +29,7 @@ Every chapter below is kept compact (`< 22 KiB`) for fast GitHub MathJax renderi
 | **7** | [**Ch. 7: v1 Mode 2 Causal Streaming**](docs/math/07-mode2-causal-streaming.md) | §5.1–§5.6: Subspace-Cauchy chunks (Thm. 5.1), single-read fold (Thm. 5.2), 3-stage causal decoder & coset-compressed burst solver (Thm. 5.3). | ~7 min |
 | **7b** | [**Ch. 7b: v1 Mode 2 Burst & State Details**](docs/math/07b-mode2-burst-and-state-details.md) | §5.3.1–§5.5.2 Proofs & Mechanics: Super-block pacing, 3-route Stage-3b bursts, global rolling survivor polynomials & hot/cold partitioning. | ~6 min |
 | **8** | [**Ch. 8: Calibration, Bounds & Refs**](docs/math/08-calibration-references-and-map.md) | §6–§8: Zen 5 calibration suite, optimization ledger, v1 + v2 impossibility bounds & 18 primary references. | ~6 min |
-| **9** | [**Ch. 9: Serval v2 Pencils & Streaming**](docs/math/09-block-pencil-and-streaming-v2.md) | §9: Dual $`\mathbb{F}_{2^{64}}`$ fields, `M2-DEC` RREF, `R4`/`R6` linear windows, `T32`/`T64` tiny codecs, `BLOCK_PC`/`BLOCK_P32` Krylov pencils & S-5 profiles. | ~8 min |
+| **9** | [**Ch. 9: Serval v2 Pencils & Streaming**](docs/math/09-block-pencil-and-streaming-v2.md) | §9: Dual $`\mathbb{F}_{2^{64}}`$ fields, `M2-DEC` RREF (`A`-scaled hysteresis, lazy replay), `R4`/`R6` linear windows (`W ≤ 16K`), `T32`/`T64` shifted-Cauchy fastpaths, `BLOCK_PC`/`P32` Krylov pencils & S-5. | ~8 min |
 | **10** | [**Ch. 10: Serval v2 Lean 4 Formalization**](docs/math/10-serval-v2-formal-proofs.md) | §10: Complete 27-theorem Palomar Lean 4 suite (8 constant-read MDS + 11 matrix-pencil/PC + 8 shifted-Cauchy trace-mismatch proofs) & scope boundaries. | ~6 min |
 
 ### Recommended Reading Paths

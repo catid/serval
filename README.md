@@ -2,7 +2,7 @@
 
 **Zero-dependency rateless & sliding-window erasure coding for lossy networks — exact zero-overhead recovery and up to 757 GB/s repair emission.**
 
-Serval rebuilds lost packets without retransmissions or backchannels, offering two core codec families behind `#include <serval.hpp>` and `#include <serval/serval_c.h>`: **Block Fountain** (exact-MDS **Mode 1** up to `16.7M` packets/block and `4.29 billion` unique **one-way optical diode** repairs, plus compact **`1.09x–1.11x`-RAM Serval v2 `BLOCK_PC` / `BLOCK_P32`** profiles that beat Wirehair even at `99%` loss) and **Sliding-Window Streaming** (**Mode 2** up to `W = 16,384` packets plus sub-microsecond **Serval v2 `R4` / `M2-DEC`** and `64 B` tiny-packet **`T32` / `T64`** profiles for VoIP, video, gaming, telemetry, and QUIC/UDP). A single binary auto-dispatches at runtime across **6 x86-64 SIMD ISAs** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` *(cross-compiled)*, and portable `Scalar` C++20 (`-fno-exceptions -fno-rtti`, `0` hot-path allocations) with **C99 (`219` ABI exports)**, **Python**, **Rust**, and **Go** bindings.
+Serval rebuilds lost packets without retransmissions or backchannels, offering two core codec families behind `#include <serval.hpp>` and `#include <serval/serval_c.h>`: **Block Fountain** (exact-MDS **Mode 1** up to `16.7M` packets/block and `4.29 billion` unique **one-way optical diode** repairs, plus compact **`1.09x–1.11x`-RAM Serval v2 `BLOCK_PC` / `BLOCK_P32`** profiles that beat Wirehair even at `99%` loss) and **Sliding-Window Streaming** (**Mode 2** up to `W = 16,384` packets plus sub-microsecond **Serval v2 `R4` / `M2-DEC`** and `64 B` tiny-packet **`T32` / `T64`** profiles for VoIP, video, gaming, telemetry, and QUIC/UDP). A single binary auto-dispatches at runtime across **6 x86-64 SIMD ISAs** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` *(cross-compiled)*, and portable `Scalar` C++20 (`-fno-exceptions -fno-rtti`, `0` hot-path allocations) with **C99 (`219` ABI exports, or `102` in `-DSERVAL_STREAM_ONLY=ON` streaming-only builds)**, **Python**, **Rust**, and **Go** bindings.
 
 ---
 
@@ -14,10 +14,10 @@ Measured on an idle **64-core AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `1
 | :--- | :--- | :--- |
 | **Block Fountain (`K = 1,024`, `5%` loss)** | **`15.1 GB/s` enc · `10.8 GB/s` dec (`1T`)** | **`3.5x / 6.3x` faster** than Wirehair V1 (**`3.5x / 8.2x`** vs RaptorQ); **`0` extra packets** |
 | **Block Fountain (`K = 1,024`, `50%` loss)** | **`9.3 / 80.3 GB/s` enc · `5.3 / 72.2 GB/s` dec** | **`2.5x / 3.2x` faster** (`1T`) than Wirehair V1 (**`2.9x / 4.2x`** vs RaptorQ); **`2.5x–2.7x`** faster `64T` decode; **`0 / 10,000`** exact-`K` failures |
-| **Compact Fountain (`BLOCK_PC` / `P32`, `99%` loss)** | **`5.10–6.02 GB/s` enc · `4.01–4.68 GB/s` dec (`1T`)** | **`1.09x–1.11x` RAM** (`1.05x` `B32_HEAVY`); **`1.95x–2.37x` faster** `99%`-loss decode than Wirehair V2 (**`2.78x–3.38x`** vs V1 across `K = 1K..16K`); non-GFNI `AVX2` (`2.27–2.35 GB/s`) beats `AVX-512+GFNI` Wirehair |
+| **Compact Fountain (`BLOCK_PC` / `P32`, `5%–99%` loss)** | **`5.21–6.05 GB/s` enc · `4.11–4.67 GB/s` dec (`1T`)** | **`1.09x–1.11x` RAM** (`1.05x` `B32_HEAVY`); **`1.99x–2.21x` faster** `99%`-loss decode than Wirehair V2 (**`2.84x–3.28x`** vs V1 across `K = 1K..16K`); non-GFNI `AVX2` (`2.24–2.34 GB/s`) beats `AVX-512+GFNI` Wirehair |
 | **One-Way Optical Diode (`K = 128..1,024`)** | **`16.7–22.9 GB/s` (`1T`) · `447–757 GB/s` (`64T`)** | Sustained unique repair stream past **`4 billion` packet IDs** (`60.1 GB/s` `64T` late-join decode at `K = 1,024`) |
 | **Sliding-Window Stream (`W = 1,024`, `10%` rep)** | **`5.6 / 221 GB/s` enc · `6.1 / 177 GB/s` dec** | **`3.8 us` `p99` repair time** (`1T`), **`2.8 MiB`** resident decoder RAM (`1,200 B`); **`3.7x–5.0x`** faster encode (**`2.1x–3.4x`** decode) than Siamese at `W = 4,096` (`64T`) |
-| **Sub-us Stream (`R4` / `M2-DEC` / `T32` / `T64`)** | **`390–681 ns` `R4` emit · `7.09 GB/s` `M2-DEC` (`1T`)** | **`4.5x–11.2x` faster** `p50` repair emit (**`37.7x` tighter `p99`** at `W = 4K`) than Siamese; **`110–190 ns`** emit & **`230–601 ns`** burst decode on `64 B` packets (`29.4–37.7 KiB` total RAM) |
+| **Sub-us Stream (`R4` / `M2-DEC` / `T32` / `T64`)** | **`381–681 ns` `R4` emit · `6.54–6.85 GB/s` `M2-DEC` (`1T`)** | **`2.7x–11.2x` faster** `p50` repair emit (**`38.3x` tighter `p99`** at `W = 4K`) than Siamese; plain `AVX-512` `6.18 GB/s` / `932 ns` emit; **`110–150 ns`** emit & **`160–451 ns`** burst decode on `64 B` packets (`29.4–37.7 KiB` RAM) |
 | **Burst & Blackout Recovery (`E = 32..1,024`)** | **`31 us` (`E = 32`) · `331 us` (`E = 256`) `1T` p50** | **`1.8x` faster** than Siamese (`55 us` at `E = 32`; Siamese caps at `E <= 255`); up to **`20.9 GB/s`** (`8T`) on aligned Mode 1 bursts |
 
 | Serval v2 Compact Fountain (`BLOCK_PC` & `BLOCK_P32`) vs Wirehair | Serval v2 Sub-Microsecond Streaming (`M2-DEC`, `R4`, `T32` & `T64`) |
@@ -39,10 +39,10 @@ Full methodology, all 8 charts, 6-ISA + `Scalar` sweeps, fixed-rate comparisons 
 - **Exact Algebraic Fountain (`0%` Decoding Overhead):** Evaluates systematic polynomials over binary additive-FFT tower domains (`GF(2^16)` & `GF(2^32)`) instead of random sparse graphs — **any `K` distinct packets** reconstruct the block deterministically up to `K = 16,777,215` (vs `64,000` in Wirehair and `56,403` in RaptorQ).
 - **Microsecond Sliding-Window Streaming (Mode 2):** Protects a rolling window of `W = 16..16,384` packets with compact `2–9 B` VoIP/gaming headers, demand-paged hot/cold decoder workspaces (**`2.4x–6.1x` lower resident RAM**), and instant on-the-fly recovery across bursts far beyond `255` packets.
 - **4.29-Billion-Packet Optical Diode Horizon:** Streams unique repairs across `2^32` coordinates (up to coordinate `2^32 - 1`, ~`13 hours` continuous at `1 Gbit/s`) with flat steady-state speed and smooth incremental cache refreshes (`33x–166x` lower refresh latency spikes).
-- **Compact-RAM Fountain & Sub-Microsecond Streaming (`Serval v2` Profiles):** Adds borrowed-slot **`1.09x–1.11x`-RAM** structured `PC6/PC5` block fountain profiles (`BLOCK_PC` up to `4.92 / 4.68 GB/s` and `4.24 / 4.01 GB/s` at `99%` loss; `BLOCK_P32` up to `6.02 GB/s` encode; `1.05x`-RAM `B32_HEAVY`), rolling **`R4` / `M2-DEC`** sliding-window profiles (`390 ns` emit at `W = 128`, `681 ns` at `W = 1,024`, `7.09 GB/s` decode), and `64 B` **`T32` / exact-MDS `GF(2^64)` `T64`** tiny-packet profiles (`110–190 ns` emit in `< 38 KiB` RAM).
+- **Compact-RAM Fountain & Sub-Microsecond Streaming (`Serval v2` Profiles):** Adds borrowed-slot **`1.09x–1.11x`-RAM** structured `PC6/PC5` block fountain profiles (`BLOCK_PC` up to `4.90 / 4.67 GB/s` and `4.22 / 4.11 GB/s` at `99%` loss; `BLOCK_P32` up to `6.05 GB/s` encode; `1.05x`-RAM `B32_HEAVY`), rolling **`R4` / `M2-DEC`** sliding-window profiles (`381 ns` emit at `W = 128`, `681 ns` at `W = 1,024`, `1.58 us` at `W = 8,192`, up to `6.54–6.85 GB/s` decode and `6.18 GB/s` on non-GFNI `AVX-512`), and `64 B` **`T32` / exact-MDS `GF(2^64)` `T64`** tiny-packet profiles (`110–150 ns` emit and `160–451 ns` burst decode in `< 38 KiB` RAM).
 - **Runtime Multi-ISA Dispatch & Zero Allocations:** Caller-sized `Workspace` slabs keep every hot path free of heap allocations and exceptions, producing bit-identical wire packets across every x86 SIMD backend, `Scalar`, and thread count.
 
-5-minute mathematical overview, 8-chapter proof suite (Chapter Index & Notation Hub), and wire/threshold architecture: **[math.md](math.md)** · **[math_details.md](math_details.md)** (`docs/math/`) · **[code_math.md](code_math.md)**.
+5-minute mathematical overview, 10-chapter proof suite (Chapter Index & Notation Hub), and wire/threshold architecture: **[math.md](math.md)** · **[math_details.md](math_details.md)** (`docs/math/`) · **[code_math.md](code_math.md)**.
 
 ---
 
@@ -51,6 +51,8 @@ Full methodology, all 8 charts, 6-ISA + `Scalar` sweeps, fixed-rate comparisons 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ctest --test-dir build --output-on-failure
+# Optional streaming-only build (omits fountain TUs, exports 102 C99 symbols instead of 219):
+# cmake -S . -B build-stream -DCMAKE_BUILD_TYPE=Release -DSERVAL_STREAM_ONLY=ON
 ```
 
 ```cmake
@@ -107,7 +109,7 @@ Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`)**, **Python 
 - **[docs/USAGE.md](docs/USAGE.md)** — Complete C++20 & C99 guide, Python/Rust/Go bindings, packet headers, memory sizing, and practical tips.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Full 1–64-core & 6-ISA benchmark report against 8 competitor libraries and reproduction commands.
 - **[simulations/README.md](simulations/README.md)** — Real-network UDP socket simulations across 17 loss, burst, reordering, VoIP, and diode scenarios.
-- **[math.md](math.md)**, **[math_details.md](math_details.md)** (`docs/math/01..08` Chapter Index & Notation Hub) & **[code_math.md](code_math.md)** — 5-minute math overview, full finite-field proofs across eight chapters, wire layouts, and Code-to-Math map.
+- **[math.md](math.md)**, **[math_details.md](math_details.md)** (`docs/math/01..10` Chapter Index & Notation Hub) & **[code_math.md](code_math.md)** — 5-minute math overview, full finite-field proofs across ten chapters, wire layouts, and Code-to-Math map.
 - **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/)** — Machine-checked 27-theorem Lean 4 + Mathlib formalization (`Lean` + `nanoda` + `con-ron`), also published at root on orphan branch [`palomar/serval-v2-bounds`](https://github.com/catid/serval/tree/palomar/serval-v2-bounds) for Palomar Registry submission.
 
 ## Credits

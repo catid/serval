@@ -44,13 +44,14 @@ For repair ordinal $`r`$, exclusive endpoint $`E`$, and causal window $`I = [\ma
 into a rectangular **$`U \times V`$ full Gauss–Jordan RREF tableau over $`\mathbb{F}_{2^{32}}`$** (defaults: $`U = 256, V = 512, W = 1024, J = 64, Q = 64`$, source ring capacity $`R = W + J + 128`$):
 
 - **Insertion & Capacity:** Each incoming equation reduces against active pivots; if nonzero, it normalizes a new pivot, eliminates that column from all existing rows, and harvests singleton variables immediately. A zero row with zero RHS is `DEPENDENT_REPAIR`; zero row with nonzero RHS is `INCONSISTENT_EQUATION`. One transient pivot enables synchronous bursts up to $`U + 1`$ recoveries (`257` at default $`U = 256`$), and proportional free-variable rows can reuse an occupied pivot slot without raising retained rank.
-- **Known-Source Cache & Paired Symmetric-Difference Patching:** Maintains `R4`/`R6` frequency bins and moving-origin moments over cached known sources $`K`$. On window motion $`K \to K'`$, `M2-DEC` applies the symmetric difference $`K \triangle K'`$. Whenever an exiting packet $`s`$ and arriving packet $`s + W`$ match, they share the same moment coordinate $`y_s = s \bmod W = (s + W) \bmod W`$, combining their moment update in one pass (gated on 4-moment `R4` + supported GFNI; `R6` uses general updates):
+- **Known-Source Cache, Paired Patching & $`A`$-Scaled Folding Hysteresis:** Maintains `R4`/`R6` frequency bins and moving-origin moments over cached known sources $`K`$. On window motion $`K \to K'`$, `M2-DEC` applies the symmetric difference $`K \triangle K'`$. Whenever an exiting packet $`s`$ and arriving packet $`s + W`$ match, they share the same moment coordinate $`y_s = s \bmod W = (s + W) \bmod W`$, combining their moment update in one pass across all 7 ISA backends (GFNI, hoisted-LUT non-GFNI SIMD, and Scalar; `R6` uses general updates):
 
 ```math
 \Delta M_i = (y_s \oplus h)^i (D_s \oplus D_{s + W}).
 ```
 
-  Frequency-bin updates keep individual exponents. Backward-endpoint repairs evaluate directly off a frozen primary cache without allocating shadow-data RAM.
+  Frequency-bin updates keep individual exponents. Because maintaining a folded class-major cache pays $`d`$ writes per patch while saving $`L - A`$ multiplies per repair evaluation, `M2-DEC` switches between unfolded ($`L`$ bins) and folded ($`A \times d`$) cache layouts via $`A`$-scaled hysteresis on the EWMA patch count $`\bar{\Delta}`$ (fold when $`8 \bar{\Delta} \le \lfloor 72 A / 17 \rfloor`$, unfold when $`8 \bar{\Delta} \ge \lfloor 104 A / 17 \rfloor`$, scaling cleanly from $`A = 17`$ at $`W = 1024`$ to $`A = 51`$ at $`W \in \{4096, 8192, 16384\}`$). Backward-endpoint repairs evaluate directly off a frozen primary cache without allocating shadow-data RAM.
+- **Amortized $`O(1)`$ Contiguous Frontier & `+0 B` Lazy Replay Horizon:** A monotonic frontier `known_contig_end` skips already-contiguous known prefixes in $`O(1)`$ alongside a zero-SWAR `~0ULL` bitmask scan on dense known spans. Under opt-in `SERVAL_V2_FLAG_M2_LAZY_HORIZON`, repairs whose trailing unknown lies within a bounded reorder horizon defer inside the existing fixed deferred ring (`+0 B` RAM) so late out-of-order sources cancel in $`O(1)`$ before RREF insertion.
 - **Existential Expiration Projection:** When high-water endpoint $`H`$ advances so an active variable satisfies $`s < H - R`$, `M2-DEC` projects $`x_s`$ out algebraically: picking any row $`p`$ with $`a_{p, s} \ne 0`$, applying $`R_i \leftarrow R_i \oplus (a_{i, s} / a_{p, s}) R_p`$ to all other rows, and discarding row $`p`$ and column $`s`$ preserves the exact constraint subspace on all surviving variables.
 - **Transactional Admission:** Window age, variable/pivot capacity, overlap, and delivery queue bounds are validated before mutating solver state (eligible future repairs defer cleanly).
 
@@ -64,7 +65,7 @@ Let $`g = \mathtt{0x0108}`$ be the primitive generator of $`\mathbb{F}_{2^{16}}^
 |---:|---:|---:|---:|---:|
 | 64, 128 | $`15 = 5 \cdot 3`$ | 257 | 16 | 12 |
 | 1024 | $`85 = 17 \cdot 5`$ | 1 | 24 | 76 |
-| 4096, 16384 | $`255 = 51 \cdot 5`$ | 1 | 68 | 229 |
+| 4096, 8192, 16384 | $`255 = 51 \cdot 5`$ | 1 | 68 | 229 |
 
 Define bank base frequency $`b_q = c(1 + (q \bmod B))`$, repair frequency $`f_r = b_q + j \frac{65535}{L}`$, and source residue $`y_s = s \bmod W`$ (packed into $`\mathbb{F}_{2^{16}}`$). The exact wire coefficient ($`m = 4`$ for `R4`, $`m = 6`$ for `R6`) is:
 
@@ -87,7 +88,7 @@ M_j(h') = \bigoplus_{i \preceq j} \delta^{j - i} M_i(h), \qquad a'_i = \bigoplus
 ```
 
    For `R4` ($`m = 4`$), shifting the 4 moments collapses to three Horner multiplies: $`M'_1 = M_1 \oplus \delta M_0`$, $`M'_3 = M_3 \oplus \delta(M_2 \oplus \delta M'_1)`$, and $`M'_2 = M_2 \oplus \delta^2 M_0`$.
-3. **Mode 2A (2-Bank Physical Cursor) vs. Mode 2B (Lazy Scan):** Mode 2A incrementally prepares bank $`q + 1`$ over $`N`$ scan steps (advancing physical cursor to $`\lfloor (j + 1) W / N \rfloor`$, then folding $`\le 2`$ classes/step, swapping banks in $`O(1)`$ via generation tags). When $`W \bmod L = 4`$ ($`W \in \{64, 1024\}`$), sources $`s - 4`$ and $`s - W`$ share the same residue mod $`L`$, so a 4-slot delay ring plus drain-before-enqueue FIFO ($`D \in \{3, 5\}`$) combines their scaled updates (reconstructing delayed entries cleanly at bank swap). Mode 2B (`LAZY_FULL_SCAN`) performs copy-only `add_source` and full-window folded `emit_repair`, producing bit-identical wire packets.
+3. **Mode 2A (2-Bank Physical Cursor) vs. Mode 2B (Lazy Scan) & Fused `r_delay = 0` Path:** Mode 2A incrementally prepares bank $`q + 1`$ over $`N`$ scan steps (advancing physical cursor to $`\lfloor (j + 1) W / N \rfloor`$, then folding $`\le 2`$ classes/step, swapping banks in $`O(1)`$ via generation tags). When $`W \bmod L = 4`$ ($`W \in \{64, 1024\}`$), sources $`s - 4`$ and $`s - W`$ share the same residue mod $`L`$, so a 4-slot delay ring plus drain-before-enqueue FIFO ($`D \in \{3, 5\}`$) combines their scaled updates (reconstructing delayed entries cleanly at bank swap). When $`W \bmod L \ne 4`$ ($`W \in \{128, 4096, 8192, 16384\}`$, $`r_{\mathrm{delay}} = 0`$), steady-state `R4` executes a 1-pass zero-copy fused `add_source` that updates raw parity, 4 shifted moments, and both evicted/incoming bin scales in one payload sweep. On non-GFNI 32-register `AVX-512`, hoisted-LUT ZMM kernels with masked `__mmask64` tails (`3-src`/`2-src` $`\mathbb{F}_{2^{16}}`$ dot, 1-pass $`d \in \{3, 5\}`$ folded-cache eval, alias-safe hoisted-9-LUT $`\mathbb{F}_{2^{32}}`$ dot/mul-add, and `vpternlogq` 3-input XOR fusion) execute with zero vector spills. Mode 2B (`LAZY_FULL_SCAN`) performs copy-only `add_source` and full-window folded `emit_repair`, producing bit-identical wire packets.
 
 ---
 
@@ -102,6 +103,13 @@ Both `T32` (profile `2`, body field $`\mathbb{F}_{2^{32}}`$, shift $`T_{32} = \m
 C_{r, s} = (T \oplus x_r \oplus y_s)^{-1}, \qquad B_r = \bigoplus_{s \in I} C_{r, s} B_s, \qquad m_r = \bigoplus_{s \in I} f_s (\mathtt{0x80} \oplus x_r \oplus y_s)^{-1}_{\mathbb{F}_{2^8}}.
 ```
 
+- **Factored Shifted-Cauchy Inverse Fastpath & Pure-SIMD Twiddle Transpose:** Because every wire coefficient has the exact form $`C_{r, s} = (T \oplus z)^{-1}`$ with $`z = x_r \oplus y_s \in \mathbb{F}_{2^8}`$, its exact inverse requires **zero field inversion** and factors linearly across byte lanes:
+
+```math
+C_{r, s}^{-1} = T \oplus z, \qquad (T \oplus z) \cdot X = z \cdot X \;\oplus\; T \cdot X,
+```
+
+  where $`z \cdot X`$ is a single broadcast $`\mathbb{F}_{2^8}`$ multiply across all 4 (`T32`) or 8 (`T64`) tower lanes and $`T \cdot X`$ is a fixed linear map evaluated by 2 (`T32`, 3 total `vgf2p8mulb`) or 3 (`T64`, 4 total `vgf2p8mulb`) constant ZMM products. Single-erasure windows solve directly in $`O(1)`$ without entering RREF, complete burst-closing solves commit straight from preflight-validated buffers without RREF write-then-erase roundtrips, and GFNI dot kernels pack 4/8 packet twiddles via pure-SIMD $`4 \times 4`$ YMM / $`8 \times 4`$ ZMM transposes with zero GPR/stack staging.
 - **Joint Body + Flag RREF & 128-Label Horizon:** Each repair inserts one extension-field body equation and 8 binary $`\mathbb{F}_2`$ flag equations under joint transactional preflight (checking contradictions, `0x01` padding, and pending capacity before commit). The 128-label horizon persists across moving windows until reset (admitted ordinal span $`< 128`$).
 - **Trace-Mismatch Nonsingularity:** For any causal staircase mask $`M`$, clearing denominators yields polynomial $`P_M(X) = \det[M_{i, j}/(X \oplus x_i \oplus y_j)] \prod_{M_{i, j} = 1}(X \oplus x_i \oplus y_j)`$. Whenever $`P_M \ne 0`$ and $`\deg P_M < D`$, or at critical degree $`\deg P_M = D`$ with $`[P_M]_{D-1} \ne [P_M]_D [\mu_T]_{D-1}`$, the masked Cauchy submatrix is unconditionally nonsingular. Both shifts $`T_{32}`$ and $`T_{64}`$ have relative trace `0x80` into $`\mathbb{F}_{2^8}`$, strictly outside the additive label subgroup $`\mathtt{0x00} \dots \mathtt{0x7F}`$ (formalized in [Ch. 10 §10.3](10-serval-v2-formal-proofs.md#103-shifted-cauchy-trace-mismatch-8-theorems)). *Important:* body rank and binary flag rank are distinct obligations — a 6-hole witness exists where all bodies solve while a nonzero flag nullspace remains.
 

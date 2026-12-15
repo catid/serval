@@ -2128,7 +2128,8 @@ def plot_v2_streaming_m2_r4_tiny():
     ax_m2_isa.legend(loc="upper right", fontsize=8.3, frameon=True)
 
     # ---- Panel C: R4 Repair Emit Latency (p50 & p99 band) vs Fresh Siamese (W=128..16,384) ----
-    r4_ws = [128, 1024, 4096, 16384]
+    r4_ws = [w for w in (128, 1024, 4096, 8192, 16384)
+             if ("avx512_gfni", w, 1408, 4) in r4_map and ("avx512_gfni", w, 1408, 10) in r4_map]
     siam_ws = [128, 256, 1024, 4096]
     r4_win_specs = [
         ("r4",   4,  "Serval v2 R4 (25% / cad=4, AVX-512+GFNI)",  OKABE_ITO["blue"],   "-",  "o"),
@@ -2186,7 +2187,7 @@ def plot_v2_streaming_m2_r4_tiny():
 
     style_log_axes(
         ax_r4_win,
-        xticks=[128, 256, 1024, 4096, 16384],
+        xticks=[128, 256, 1024, 4096, 8192, 16384],
         yticks=[0.3, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0],
         xfmt=fmt_count, yfmt=_fmt_us, xlog=True, ylog=True,
     )
