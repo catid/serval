@@ -95,6 +95,14 @@ if(CHEETAH_RATELESS_BUILD_TESTS AND BUILD_TESTING AND
         SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
+    if(CHEETAH_RATELESS_ARCH_X86_64)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/kernels/kernels_avx2_gfni.cpp")
+            target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS=1)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/kernels/kernels_avx512_gfni.cpp")
+            target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS=1)
+        endif()
+    endif()
     target_compile_options(test_serval_v2_stream PRIVATE
         ${CHEETAH_RATELESS_COMMON_FLAGS}
         ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}

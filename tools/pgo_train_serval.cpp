@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -168,6 +169,41 @@ struct AlignedBuf {
 
 uint64_t peak_rss_kib() noexcept {
 #if defined(__linux__)
+    // Prefer /proc/self/status VmHWM (current mm->hiwater_rss, reset cleanly on execve)
+    // over getrusage(RUSAGE_SELF).ru_maxrss, which on Linux can inherit a parent process's
+    // signal->maxrss across a shell tail-exec.
+    if (FILE* f = std::fopen("/proc/self/status", "r")) {
+        char line[256];
+        uint64_t hwm_kib = 0ull;
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            if (std::strncmp(line, "VmHWM:", 6u) == 0) {
+                const char* p = line + 6u;
+                while (*p == ' ' || *p == '\t') ++p;
+                errno = 0;
+                char* endp = nullptr;
+                const unsigned long long v = std::strtoull(p, &endp, 10);
+                if (errno == 0 && endp != p && v > 0ull) {
+                    const char* unit = endp;
+                    while (*unit == ' ' || *unit == '\t') ++unit;
+                    auto is_delim = [](char c) noexcept {
+                        return c == '\0' || c == '\n' || c == '\r' || c == ' ' || c == '\t';
+                    };
+                    if (std::strncmp(unit, "kB", 2u) == 0 && is_delim(unit[2])) {
+                        hwm_kib = static_cast<uint64_t>(v);
+                    } else if (std::strncmp(unit, "mB", 2u) == 0 && is_delim(unit[2])) {
+                        hwm_kib = static_cast<uint64_t>(v) * 1024ull;
+                    } else if (unit[0] == 'B' && is_delim(unit[1])) {
+                        hwm_kib = (static_cast<uint64_t>(v) + 1023ull) / 1024ull;
+                    }
+                }
+                break;
+            }
+        }
+        std::fclose(f);
+        if (hwm_kib > 0ull) {
+            return hwm_kib;
+        }
+    }
     struct rusage ru {};
     if (getrusage(RUSAGE_SELF, &ru) == 0) {
         return static_cast<uint64_t>(ru.ru_maxrss);
@@ -875,9 +911,9 @@ void run_driver_a(bool smoke) {
         PGO_CHECK(guard.ok());
         ++tiers_run;
         const uint64_t tseed = kSeedBase ^ (static_cast<uint64_t>(tier) << 8);
-        const bool is_v2_leaf = (tier == SERVAL_ISA_SCALAR ||
-                                 tier == SERVAL_ISA_AVX2_GFNI ||
-                                 tier == SERVAL_ISA_AVX512_GFNI);
+        const bool is_v2_stream_leaf = (tier == SERVAL_ISA_SCALAR ||
+                                        tier == SERVAL_ISA_AVX2_GFNI ||
+                                        tier == SERVAL_ISA_AVX512_GFNI);
 
         // 1. Serval v1 Mode 1 Fountain (all tiers -> hits all 7 SIMD kernel leaves + FWHT!)
         // Tier 1 (GF8, K=64 & K=256 Regime A/B + FWHT mod255)
@@ -897,8 +933,8 @@ void run_driver_a(bool smoke) {
 
         // 3. Serval v2 Stream R4 / M2-DEC (all tiers dispatch + full laws on leaf tiers)
         train_v2_r4_m2(tier, 128u, 1024u, SERVAL_V2_LAW_DEFAULT, 0u, 4u, 5u,
-                       is_v2_leaf, smoke, tseed ^ 0x20u);
-        if (is_v2_leaf) {
+                       is_v2_stream_leaf, smoke, tseed ^ 0x20u);
+        if (is_v2_stream_leaf) {
             train_v2_r4_m2(tier, 1024u, 1024u, SERVAL_V2_LAW_DEFAULT, 0u, 12u, 20u,
                            false, smoke, tseed ^ 0x21u);
             train_v2_r4_m2(tier, 128u, 1024u, SERVAL_V2_LAW_R4_D5, 0u, 3u, 5u,
@@ -911,15 +947,20 @@ void run_driver_a(bool smoke) {
         // 4. Serval v2 Tiny Stream T32 (+ experimental T64)
         train_v2_tiny_stream(SERVAL_WIRE_V2_STREAM_T32, tier, 3u, smoke, tseed ^ 0x30u);
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
-        if (is_v2_leaf) {
+        if (is_v2_stream_leaf) {
             train_v2_tiny_stream(SERVAL_WIRE_V2_STREAM_T64, tier, 4u, smoke, tseed ^ 0x31u);
         }
 #endif
 
-        // 5. Serval v2 Mode-1 Block Fountain (PC, P32, + experimental S-5 101/102/103)
+        // 5. Serval v2 Mode-1 Block Fountain (PC, P32, + experimental S-5 101/102/103 across ALL 5 leaf tiers)
 #if defined(SERVAL_ENABLE_V2_FOUNTAIN) && SERVAL_ENABLE_V2_FOUNTAIN
-        if (is_v2_leaf) {
-            // BLOCK_PC (K=1024 @ 1024 B: 50%, 90%, 99%, 100%, +0/+1/+2, retry attempt=0/1, FULL_SPILL)
+        const bool is_v2_fountain_leaf = (tier == SERVAL_ISA_SCALAR ||
+                                          tier == SERVAL_ISA_AVX2 ||
+                                          tier == SERVAL_ISA_AVX2_GFNI ||
+                                          tier == SERVAL_ISA_AVX512 ||
+                                          tier == SERVAL_ISA_AVX512_GFNI);
+        if (is_v2_fountain_leaf) {
+            // BLOCK_PC (K=1024 @ 1024 B & 1032 B odd-tail: 50%, 90%, 99%, 100%, +0/+1/+2, retry attempt=0/1, FULL_SPILL)
             train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 1024u, 1u,
                                 50u, 0u, 0u, 0u, true, tseed ^ 0x40u);
             train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 1024u, 1u,
@@ -928,6 +969,8 @@ void run_driver_a(bool smoke) {
                                 100u, 2u, 0u, 1u, true, tseed ^ 0x42u);
             train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 1024u, 1u,
                                 90u, 1u, SERVAL_V2_FLAG_FULL_SPILL, 0u, false, tseed ^ 0x43u);
+            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 1032u, 1u,
+                                50u, 0u, 0u, 0u, false, tseed ^ 0x4Du);
             // S=64 B g-batching (g in {1, 8, 16, 32})
             for (uint32_t g : {1u, 8u, 16u, 32u}) {
                 train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 64u, g,
@@ -939,7 +982,9 @@ void run_driver_a(bool smoke) {
                                     80u, 0u, 0u, 0u, true, tseed ^ 0x50u);
             }
 
-            // BLOCK_P32 (K=1024 @ 1024 B & K=4096 @ 512 B — disjoint from 1408 B 99% holdout!)
+            // BLOCK_P32 (K=1024 @ 64 B / 1024 B & K=4096 @ 512 B — disjoint from 1408 B 99% holdout!)
+            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_P32, tier, 1024u, 64u, 1u,
+                                95u, 1u, 0u, 0u, true, tseed ^ 0x5Fu);
             train_v2_block_case(SERVAL_WIRE_V2_BLOCK_P32, tier, 1024u, 1024u, 1u,
                                 50u, 0u, 0u, 0u, true, tseed ^ 0x60u);
             train_v2_block_case(SERVAL_WIRE_V2_BLOCK_P32, tier, 1024u, 1024u, 1u,
@@ -949,16 +994,20 @@ void run_driver_a(bool smoke) {
                                     80u, 0u, 0u, 0u, true, tseed ^ 0x62u);
             }
 
-            // Experimental S-5 profiles (101, 102, 103) when enabled
+            // Experimental S-5 profiles (101, 102, 103) when enabled — trains BOTH 64 B tails & >= 256 B main loops!
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
             train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, tier, 64u, 64u, 1u,
                                 50u, 0u, 0u, 0u, false, tseed ^ 0x70u);
             train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, tier, 192u, 64u, 1u,
                                 100u, 0u, 0u, 0u, true, tseed ^ 0x71u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, tier, 256u, 64u, 1u,
+            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, tier, 256u, 512u, 1u,
                                 50u, 0u, 0u, 0u, true, tseed ^ 0x72u);
             train_v2_block_case(SERVAL_WIRE_V2_BLOCK_B32_HEAVY, tier, 1024u, 64u, 1u,
                                 99u, 1u, 0u, 0u, true, tseed ^ 0x73u);
+            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_B32_HEAVY, tier, 1024u, 512u, 1u,
+                                50u, 1u, 0u, 0u, true, tseed ^ 0x75u);
+            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT, tier, 256u, 512u, 1u,
+                                25u, 0u, 0u, 0u, true, tseed ^ 0x76u);
             train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT, tier, 4096u, 64u, 1u,
                                 2u, 0u, 0u, 0u, true, tseed ^ 0x74u);
 #endif
@@ -968,10 +1017,16 @@ void run_driver_a(bool smoke) {
     PGO_CHECK(tiers_run >= 1u);
 
     const uint64_t rss_kib = peak_rss_kib();
-    std::printf("  [Driver A] tiers=%u checks=%zu peak_rss=%.2f MiB (cap %.0f MiB)\n",
-                tiers_run, g_checks.load(std::memory_order_relaxed),
-                static_cast<double>(rss_kib) / 1024.0,
-                static_cast<double>(kDriverARssCapKiB) / 1024.0);
+    if (rss_kib > 0u) {
+        std::printf("  [Driver A] tiers=%u checks=%zu peak_rss=%.2f MiB (cap %.0f MiB)\n",
+                    tiers_run, g_checks.load(std::memory_order_relaxed),
+                    static_cast<double>(rss_kib) / 1024.0,
+                    static_cast<double>(kDriverARssCapKiB) / 1024.0);
+    } else {
+        std::printf("  [Driver A] tiers=%u checks=%zu peak_rss=unavailable (cap %.0f MiB)\n",
+                    tiers_run, g_checks.load(std::memory_order_relaxed),
+                    static_cast<double>(kDriverARssCapKiB) / 1024.0);
+    }
 #if !SERVAL_PGO_UNDER_SANITIZER
     if (rss_kib > 0u) {
         PGO_CHECK(rss_kib <= kDriverARssCapKiB);
@@ -1066,10 +1121,16 @@ void run_driver_b(uint32_t num_threads, bool smoke, bool enforce_standalone_cap)
     }
 
     const uint64_t rss_kib = peak_rss_kib();
-    std::printf("  [Driver B] threads=%u checks=%zu peak_rss=%.2f MiB (standalone cap %.0f MiB)\n",
-                num_threads, g_checks.load(std::memory_order_relaxed),
-                static_cast<double>(rss_kib) / 1024.0,
-                static_cast<double>(kDriverBRssCapKiB) / 1024.0);
+    if (rss_kib > 0u) {
+        std::printf("  [Driver B] threads=%u checks=%zu peak_rss=%.2f MiB (standalone cap %.0f MiB)\n",
+                    num_threads, g_checks.load(std::memory_order_relaxed),
+                    static_cast<double>(rss_kib) / 1024.0,
+                    static_cast<double>(kDriverBRssCapKiB) / 1024.0);
+    } else {
+        std::printf("  [Driver B] threads=%u checks=%zu peak_rss=unavailable (standalone cap %.0f MiB)\n",
+                    num_threads, g_checks.load(std::memory_order_relaxed),
+                    static_cast<double>(kDriverBRssCapKiB) / 1024.0);
+    }
 #if !SERVAL_PGO_UNDER_SANITIZER
     if (enforce_standalone_cap && rss_kib > 0u) {
         PGO_CHECK(rss_kib <= kDriverBRssCapKiB);

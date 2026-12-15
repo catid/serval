@@ -450,32 +450,41 @@ struct SipStream {
 };
 
 struct SipStreamBatch {
+    static constexpr uint32_t kBufLen = 256u;
     uint64_t k0;
     uint64_t k1;
     uint64_t ctr;
     const V2FountainKernelTable* kt;
     uint32_t pos;
-    uint64_t buf[64];
+    uint64_t buf[kBufLen];
 
     void init(uint64_t key0, uint64_t key1, const V2FountainKernelTable* table) noexcept {
         k0 = key0;
         k1 = key1;
         ctr = 0u;
         kt = table;
-        pos = 64u;
+        pos = kBufLen;
     }
 
     uint64_t next_u64() noexcept {
-        if (pos == 64u) {
-            uint64_t msgs[64];
-            for (uint32_t i = 0u; i < 64u; ++i) {
-                msgs[i] = ctr + i;
-            }
-            ctr += 64u;
-            kt->siphash24_batch(k0, k1, msgs, buf, 64u);
+        if (pos == kBufLen) {
+            kt->siphash24_counter_batch(k0, k1, ctr, buf, kBufLen);
+            ctr += kBufLen;
             pos = 0u;
         }
         return buf[pos++];
+    }
+
+    uint32_t next_uniform_pre(uint32_t bound, uint32_t threshold) noexcept {
+        for (;;) {
+            const uint32_t x = static_cast<uint32_t>(next_u64());
+            const uint64_t m = static_cast<uint64_t>(x) * static_cast<uint64_t>(bound);
+            const uint32_t l = static_cast<uint32_t>(m);
+            if (l < threshold) {
+                continue;
+            }
+            return static_cast<uint32_t>(m >> 32u);
+        }
     }
 
     uint32_t next_uniform(uint32_t bound) noexcept {
@@ -527,6 +536,13 @@ uint32_t portable_ctz64(uint64_t x) noexcept {
 
 uint32_t portable_bit_length64(uint64_t x) noexcept {
     if (x == 0u) return 0u;
+#if !defined(_M_ARM64EC) && !defined(__arm64ec__) && \
+    (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    // Plain baseline x86-64 BSRQ (48 0f bd, NO f3 0f bd lzcnt!).
+    uint64_t r = 0u;
+    __asm__("{bsrq %1, %0|bsr %0, %1}" : "=r"(r) : "rm"(x));
+    return static_cast<uint32_t>(r) + 1u;
+#else
     uint32_t r = 1u;
     if (x >= (uint64_t{1u} << 32u)) { x >>= 32u; r += 32u; }
     if (x >= (uint64_t{1u} << 16u)) { x >>= 16u; r += 16u; }
@@ -535,6 +551,7 @@ uint32_t portable_bit_length64(uint64_t x) noexcept {
     if (x >= (uint64_t{1u} <<  2u)) { x >>=  2u; r +=  2u; }
     if (x >= (uint64_t{1u} <<  1u)) { r += 1u; }
     return r;
+#endif
 }
 
 uint32_t portable_popcount32(uint32_t x) noexcept {
@@ -896,102 +913,34 @@ int32_t sample_pc_support_batch(const PcParams& pm,
         return kStatusOk;
     }
 
-    const uint32_t w = pm.draw_w;
-    const uint64_t w_pow = uint64_t{1u} << w;
-    const uint64_t w_mask = w_pow - 1u;
-    const uint32_t bases[2] = {0u, pm.a};
-    const uint32_t pops[2]  = {pm.a, pm.p};
-
-    constexpr size_t kChunk = 32u;
-    uint64_t msgs[kChunk * 2u];
-    uint64_t outs[kChunk * 2u];
-
+    // Fast fused SIMD retry-0 batch sampler (handles 99.9%+ of packets directly in SIMD registers;
+    // falls back to full 16-attempt scalar sampler ONLY on the ~0.04% Lemire-rejected indices).
+    constexpr size_t kChunk = 256u;
+    uint32_t reject_indices[kChunk];
     size_t idx = 0u;
     while (idx < count) {
         const size_t n = (count - idx < kChunk) ? (count - idx) : kChunk;
-        for (size_t b = 0u; b < n; ++b) {
+        size_t rej_cnt = 0u;
+        kt.sample_pc_support_retry0(
+            keys.sup_k0, keys.sup_k1, pm.k, pm.a, pm.p, pm.draw_w, stride,
+            (pkt_ids != nullptr) ? (pkt_ids + idx) : nullptr,
+            id_base + static_cast<uint32_t>(idx),
+            n,
+            out_supp + idx * stride,
+            reject_indices,
+            &rej_cnt);
+        for (size_t r = 0u; r < rej_cnt; ++r) {
+            const size_t b = static_cast<size_t>(reject_indices[r]);
+            uint16_t tmp_cols[6] = {};
+            uint8_t deg = 0u;
             const uint32_t id = (pkt_ids != nullptr)
                 ? pkt_ids[idx + b]
                 : (id_base + static_cast<uint32_t>(idx + b));
-            msgs[2u * b + 0u] = static_cast<uint64_t>(id);
-            msgs[2u * b + 1u] = static_cast<uint64_t>(id) | (uint64_t{1u} << 32u);
-        }
-        kt.siphash24_batch(keys.sup_k0, keys.sup_k1, msgs, outs, 2u * n);
-
-        for (size_t b = 0u; b < n; ++b) {
-            const uint64_t lo = outs[2u * b + 0u];
-            const uint64_t hi = outs[2u * b + 1u];
-            const uint32_t sel = static_cast<uint32_t>(lo & 0x1Fu);
-            uint32_t d = 0u, hp = 0u;
-            if (pm.k == 1024u) {
-                if (sel < 17u)      { d = 2u; hp = 4u; }
-                else if (sel < 20u) { d = 3u; hp = 2u; }
-                else                { d = 6u; hp = 0u; }
-            } else if (pm.k == 4096u) {
-                if (sel < 15u)      { d = 2u; hp = 3u; }
-                else if (sel < 19u) { d = 3u; hp = 2u; }
-                else                { d = 5u; hp = 0u; }
-            } else {
-                if (sel < 15u)      { d = 2u; hp = 3u; }
-                else if (sel < 20u) { d = 3u; hp = 2u; }
-                else                { d = 5u; hp = 0u; }
-            }
-
+            const int32_t rc = sample_pc_support(pm, keys, id, tmp_cols, &deg);
+            if (rc != kStatusOk) return rc;
             uint16_t* dst = out_supp + (idx + b) * stride;
-            const uint32_t take[2] = {d, hp};
-            uint32_t cnt = 0u;
-            bool group_ok = true;
-
-            for (uint32_t seg = 0u; seg < 2u; ++seg) {
-                const uint32_t base = bases[seg];
-                const uint32_t m    = pops[seg];
-                const uint32_t t_cnt = take[seg];
-                for (uint32_t j = m - t_cnt; j < m; ++j) {
-                    const uint32_t bit_off = 5u + cnt * w;
-                    uint64_t x_t = 0u;
-                    if (bit_off < 64u) {
-                        x_t = lo >> bit_off;
-                        if (bit_off + w > 64u) {
-                            x_t |= hi << (64u - bit_off);
-                        }
-                    } else {
-                        x_t = hi >> (bit_off - 64u);
-                    }
-                    x_t &= w_mask;
-
-                    const uint64_t R_t = static_cast<uint64_t>(j + 1u);
-                    const uint64_t prod = x_t * R_t;
-                    const uint64_t rem = prod & w_mask;
-                    if (rem < R_t && rem < (w_pow % R_t)) {
-                        group_ok = false;
-                        break;
-                    }
-                    const uint16_t pos = static_cast<uint16_t>(base + static_cast<uint32_t>(prod >> w));
-                    bool exists = false;
-                    for (uint32_t prev = 0u; prev < cnt; ++prev) {
-                        if (dst[prev] == pos) {
-                            exists = true;
-                            break;
-                        }
-                    }
-                    dst[cnt++] = exists ? static_cast<uint16_t>(base + j) : pos;
-                }
-                if (!group_ok) break;
-            }
-
-            if (group_ok) {
-                if (stride == 6u && cnt == 5u) dst[5] = 0xFFFFu;
-            } else {
-                uint16_t tmp_cols[6] = {};
-                uint8_t deg = 0u;
-                const uint32_t id = (pkt_ids != nullptr)
-                    ? pkt_ids[idx + b]
-                    : (id_base + static_cast<uint32_t>(idx + b));
-                const int32_t rc = sample_pc_support(pm, keys, id, tmp_cols, &deg);
-                if (rc != kStatusOk) return rc;
-                for (uint32_t j = 0u; j < deg; ++j) dst[j] = tmp_cols[j];
-                if (stride == 6u && deg == 5u) dst[5] = 0xFFFFu;
-            }
+            for (uint32_t j = 0u; j < deg; ++j) dst[j] = tmp_cols[j];
+            if (stride == 6u && deg == 5u) dst[5] = 0xFFFFu;
         }
         idx += n;
     }
@@ -1063,13 +1012,17 @@ int32_t build_pc_precode_and_tags_kt(const PcParams& pm,
     SipStreamBatch rng;
     rng.init(keys.chk_k0, keys.chk_k1, &kt);
     const uint32_t c1_mask = (uint32_t{1u} << pm.c1) - 1u;
+    const uint32_t s_thresh = static_cast<uint32_t>((uint64_t{1u} << 32u) % pm.s);
     for (uint32_t i = 0u; i < pm.n; ++i) {
         const uint32_t bits = static_cast<uint32_t>(rng.next_u64()) & c1_mask;
-        const uint32_t draws = pm.c0 + portable_popcount32(bits);
+        const uint32_t extra = (pm.c1 <= 2u)
+            ? ((bits & 1u) + ((bits >> 1u) & 1u))
+            : portable_popcount32(bits);
+        const uint32_t draws = pm.c0 + extra;
         uint16_t chosen[8];
         uint32_t cnt = 0u;
         for (uint32_t t = 0u; t < draws; ++t) {
-            const uint16_t r = static_cast<uint16_t>(rng.next_uniform(pm.s));
+            const uint16_t r = static_cast<uint16_t>(rng.next_uniform_pre(pm.s, s_thresh));
             bool removed = false;
             for (uint32_t p = 0u; p < cnt; ++p) {
                 if (chosen[p] == r) {
@@ -1128,19 +1081,31 @@ int32_t build_pc_precode_and_tags_kt(const PcParams& pm,
         }
     } else {
         const uint32_t pop = m * m * m;
+        const uint32_t pop_thresh = static_cast<uint32_t>((uint64_t{1u} << 32u) % pop);
         const size_t bits_bytes = (static_cast<size_t>(pop) + 7u) / 8u;
         uint8_t* seen = start_trivial_array<uint8_t>(scratch, bits_bytes);
         std::memset(seen, 0, bits_bytes);
+        const bool m_is_80 = (m == 80u);
         for (uint32_t i = 0u; i < pm.n; ++i) {
-            uint32_t j = rng.next_uniform(pop);
+            uint32_t j = rng.next_uniform_pre(pop, pop_thresh);
             while ((seen[j >> 3u] & (uint8_t{1u} << (j & 7u))) != 0u) {
-                j = rng.next_uniform(pop);
+                j = rng.next_uniform_pre(pop, pop_thresh);
             }
             seen[j >> 3u] |= static_cast<uint8_t>(uint8_t{1u} << (j & 7u));
-            const uint32_t x = j / (m * m);
-            const uint32_t rem = j - x * (m * m);
-            const uint32_t y = rem / m;
-            const uint32_t z = rem - y * m;
+            uint32_t x, rem, y, z;
+            if (m_is_80) {
+                // Exact division-free reciprocal for m=80 (0 <= j < 512000, m^2 = 6400):
+                // 25*2622 = 65550 -> exact for j>>8 < 2000; 5*13108 = 65540 -> exact for rem>>4 < 400.
+                x = ((j >> 8u) * 2622u) >> 16u;
+                rem = j - x * 6400u;
+                y = ((rem >> 4u) * 13108u) >> 16u;
+                z = rem - y * 80u;
+            } else {
+                x = j / (m * m);
+                rem = j - x * (m * m);
+                y = rem / m;
+                z = rem - y * m;
+            }
             tag_coords_triple[static_cast<size_t>(i) * 3u + 0u] = static_cast<uint8_t>(x);
             tag_coords_triple[static_cast<size_t>(i) * 3u + 1u] = static_cast<uint8_t>(y);
             tag_coords_triple[static_cast<size_t>(i) * 3u + 2u] = static_cast<uint8_t>(z);

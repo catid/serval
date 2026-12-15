@@ -9,5 +9,5 @@ public section
 
 Imports and re-exports the complete zero-`sorry` proof development in
 `ServalV2Bounds` (`RatelessMdsBound`, `MatrixPencil`, `ShiftedCauchy`) for all
-`22` declarations advertised in `Challenge.lean` and `comparator.json`.
+`27` declarations advertised in `Challenge.lean` and `comparator.json`.
 -/

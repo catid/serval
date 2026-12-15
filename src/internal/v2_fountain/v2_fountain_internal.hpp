@@ -93,12 +93,6 @@ struct PcParams {
 
 bool get_pc_params(uint32_t k, PcParams* out) noexcept;
 
-// 96-bit heavy tag split into low 48 bits (A) and high 48 bits (B).
-struct Tag96 {
-    uint64_t a;  // low 48 bits (coeff 1)
-    uint64_t b;  // high 48 bits (coeff theta)
-};
-
 // Derived HKDF-SipHash keys for a (profile, K, session_epoch, attempt, code_seed) session.
 struct PcPrfKeys {
     uint64_t sup_k0, sup_k1;
@@ -207,6 +201,12 @@ bool compile_pencil_schedule(const uint64_t* A_rows,
                              uint32_t h_rows,
                              uint32_t f_cols,
                              PencilSchedule* out) noexcept;
+
+// Pack a compiled PencilSchedule + (orig_A, orig_B) into stack-resident 8x8 GFNI panels.
+void pack_pencil_gfni_panels(const PencilSchedule& sched,
+                             const uint64_t* orig_A,
+                             const uint64_t* orig_B,
+                             PencilGfniPanels* out) noexcept;
 
 // Execute compiled schedule on h_rows x 64-byte RHS strips -> f_cols x 64-byte solution strips.
 // Verifies ALL h_rows equations against (orig_A, orig_B) (including unused heavy equations when f < h).

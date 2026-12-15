@@ -14,6 +14,14 @@ namespace serval {
 namespace v2 {
 namespace fountain {
 
+// 96-bit heavy tag split into low 48 bits (A) and high 48 bits (B).
+struct Tag96 {
+    uint64_t a;  // low 48 bits (coeff 1)
+    uint64_t b;  // high 48 bits (coeff theta)
+};
+static_assert(sizeof(Tag96) == 16u && alignof(Tag96) == alignof(uint64_t),
+              "Tag96 must be 16 bytes with natural uint64_t alignment");
+
 struct KrylovChain {
     // Packed: bits [0..47] = dep_mask, bits [48..53] = start, bits [54..59] = length
     uint64_t desc;
@@ -52,6 +60,111 @@ struct alignas(64) PencilSchedule {
     KrylovChain chains[kMaxH];
 };
 static_assert(sizeof(PencilSchedule) == 2432u, "PencilSchedule must be exactly 2,432 bytes");
+
+// Stack-resident pre-packed 8x8 GFNI panel matrices for execute_pencil_64 (h <= 48 -> <= 6x6 blocks).
+// Kept outside PencilSchedule so sizeof(PencilSchedule) remains 2,432 B and workspace RAM is +0 B!
+struct alignas(64) PencilGfniPanels {
+    uint64_t L_panels[36];  // m_blk x h_blk: row_map[num_rec .. num_rec+m-1]
+    uint64_t W_panels[36];  // f_blk x m_blk: col_map[num_rec .. num_rec+m-1] placed in final 0..f-1 row order
+    uint64_t A_panels[36];  // h_blk x f_blk: orig_A[0 .. h-1]
+    uint64_t B_panels[36];  // h_blk x f_blk: orig_B[0 .. h-1]
+    uint8_t  h_blk;
+    uint8_t  m_blk;
+    uint8_t  f_blk;
+    uint8_t  valid;
+    uint32_t pad;
+};
+
+struct P32ForestEdge {
+    uint16_t child;
+    uint16_t parent;
+    uint16_t col;
+};
+
+struct P32EncodeStripPlan {
+    const uint16_t* L;
+    const uint16_t* P0;
+    const uint64_t* G_inv_gfni;
+    const uint64_t* PQT_gfni;
+    const uint64_t* U_D_gfni;
+    const PencilSchedule* enc_pencil;
+    const PencilGfniPanels* pencil_panels;
+    const uint64_t* orig_A;
+    const uint64_t* orig_B;
+    const uint32_t* non_c_off;
+    const uint16_t* non_c_cols;
+    const uint8_t*  root_num;
+    const uint16_t* D_cols;
+    const uint64_t* M_inv;
+    const uint32_t* d_col_adj_off;
+    const uint16_t* d_col_adj_rows;
+    const P32ForestEdge* order;
+    uint32_t k;
+    uint32_t s;
+    uint32_t n;
+    uint32_t q_ungrounded;
+    uint32_t order_len;
+};
+
+struct P32DecodeStripPlan {
+    const uint32_t* pkt_ids;
+    const uint16_t* rep_supp;        // [pkt_count * max_supp_deg]: repair cols, or [0]=(comb<<8)|gmask for sys
+    const uint16_t* out_to_slot;     // [k]: pkt row index for surviving sys
+    const uint32_t* pre_off;         // [s + 1]
+    const uint16_t* pre_cols;        // [pre_nnz]
+    const uint16_t* L;               // [k]
+    const uint16_t* P0;              // [k]
+    const uint64_t* xi_words;        // [(k+31+63)/64 + 1]
+    const uint16_t* C;               // [n]
+    const uint16_t* O;               // [M]
+    const uint16_t* piv_cols;        // [rank_r]
+    const uint16_t* free_cols;       // [free_f]
+    const uint8_t*  tag_coords;      // [tag_dim * n] (2*n if dim==2, 3*n if dim==3)
+    const uint64_t* Q_top_panels;
+    const uint64_t* Q_bot_panels;
+    const uint64_t* Y_panels;
+    const uint64_t* U_p_panels;
+    const uint64_t* R_panels;
+    const PencilSchedule* pencil;
+    const PencilGfniPanels* pencil_panels;
+    const uint64_t* orig_A;
+    const uint64_t* orig_B;
+    const uint64_t* opt_is_p0_col;   // non-null iff w_buf == nullptr (compact streamed mode)
+    const uint16_t* sys_leaf_pool;   // nullable; pre-flattened deduplicated L leaves for sys rows (p[3]=0x8000|cnt, p[4]=off);
+                                     // in compact streamed mode (w_buf == nullptr), residual-row entries are pre-filtered against opt_is_p0_col!
+    uint32_t k;
+    uint32_t n;
+    uint32_t J;
+    uint32_t pkt_count;
+    uint32_t num_surv_sys;
+    uint32_t max_supp_deg;
+    uint32_t tag_dim;
+    uint32_t tag_m;
+    uint32_t p0;
+    uint32_t u;
+    uint32_t q;
+    uint32_t rank_r;
+    uint32_t free_f;
+    uint32_t q_chk;
+    uint32_t r_blk;
+    uint32_t q_blk;
+    uint32_t f_blk;
+    uint32_t chk_blk;
+    uint32_t m3_blk;
+    size_t   shared_stage_bytes;
+};
+
+struct P32EmitSysPlan {
+    const uint16_t* L;
+    const uint16_t* P0;
+    const uint8_t*  G_blocks;        // [k] raw row bytes
+    const uint64_t* xi_words;
+    const uint64_t* opt_pqt_gfni;    // nullable; when non-null, precomputed [(k/8)*4] PQT GFNI panels
+    const uint8_t*  sys_present;     // [k/8]
+    const uint16_t* out_to_slot;     // [k]
+    uint32_t k;
+    uint32_t J;
+};
 
 // Pure-POD view of compiled sparse pivot / residual / heavy-tag plan for whole-strip execution.
 // Works identically for BLOCK_PC (h=48, fixed rx_supp stride) and BLOCK_P32 (h=32, variable rx CSR).
@@ -99,6 +212,10 @@ struct SparseStripPlan {
     const uint16_t* res5_cols;
     const uint16_t* piv_run_lens;
     uint32_t num_piv_runs;
+    // Cycle-2 extensions:
+    const PencilGfniPanels* pencil_panels;  // nullable; prepacked 8x8 GFNI pencil panels
+    uint8_t reindexed_d_stripe;             // 1 => d_stripe indexed in [0..p0-1, p0..p0+r-1, p0+r..n-1] & tag_coords_3 in step order
+    uint8_t pad_plan[7];
 };
 
 struct V2FountainKernelTable {
@@ -151,7 +268,10 @@ struct V2FountainKernelTable {
                             size_t count) noexcept;
 
     // Phase-2 symbolic F forward propagation + H_aug residual assembly (vectorized u64 rows).
-    // Precondition: F[0 .. n*u_words) and H_aug[0 .. q*row_words) MUST be zero-initialized by caller.
+    // Preconditions: F[0 .. n*u_words) MUST be zero-initialized on pivot columns C[0..p0-1] and
+    // identity-initialized on inactive columns F[C[p0 + i]] = e_i (i in 0..u-1); H_aug[0 .. q*row_words)
+    // MUST be zero-initialized by caller (this kernel sets the right-hand I_q identity bits).
+    // F and H_aug MUST NOT overlap.
     void (*symbolic_f_and_h)(const SparseStripPlan* plan,
                              uint64_t* F,
                              uint64_t* H_aug,
@@ -177,6 +297,8 @@ struct V2FountainKernelTable {
                               uint8_t* scratch64) noexcept;
 
     // Whole-strip 64-byte sparse/dense/heavy solver (Steps 1..6 in ONE coarse SIMD call!).
+    // Preconditions: 1 <= strip_len <= 64; d_stripe, w_buf, shared_stage, ab_buf MUST be 64B-aligned
+    // and mutually non-overlapping (and disjoint from input_ptrs payloads).
     bool (*solve_strip_64)(const SparseStripPlan* plan,
                            const uint8_t* const* input_ptrs,
                            size_t off,
@@ -210,13 +332,150 @@ struct V2FountainKernelTable {
     void (*gf16_scale)(uint8_t* dst, size_t bytes, uint16_t scalar) noexcept;
     void (*gf32_mul_add)(uint8_t* dst, const uint8_t* src, size_t bytes, uint32_t scalar) noexcept;
     void (*gf32_scale)(uint8_t* dst, size_t bytes, uint32_t scalar) noexcept;
+
+    // ---- Cycle-2 Coarse-Grained SIMD Leaves (PC, P32, S-5) ----
+
+    // Batched SipHash-2-4 over consecutive counters [ctr_start .. ctr_start + count - 1].
+    void (*siphash24_counter_batch)(uint64_t k0,
+                                    uint64_t k1,
+                                    uint64_t ctr_start,
+                                    uint64_t* outs,
+                                    size_t count) noexcept;
+
+    // Fused SIMD retry-0 PC6/PC5 support sampler (writes out_supp; appends any Lemire-rejected
+    // packet indices into out_reject_indices[0..*out_reject_count-1], capacity >= count).
+    void (*sample_pc_support_retry0)(uint64_t sup_k0,
+                                     uint64_t sup_k1,
+                                     uint32_t k,
+                                     uint32_t a,
+                                     uint32_t p,
+                                     uint32_t draw_w,
+                                     uint32_t max_supp_deg,
+                                     const uint32_t* pkt_ids,
+                                     uint32_t id_base,
+                                     size_t count,
+                                     uint16_t* out_supp,
+                                     uint32_t* out_reject_indices,
+                                     size_t* out_reject_count) noexcept;
+
+    // Whole-matrix M4RI RREF over [H | I_q] (block width dynamically clamped to 1..6 bits based on
+    // tbl_max_entries; fails closed returning 0 if q == 0, u == 0, tbl_max_entries < 2, or m4ri_tbl == nullptr).
+    // Preconditions: is_piv[0..u-1] MUST be zero-initialized by caller; H_aug and m4ri_tbl MUST NOT overlap.
+    // Returns binary rank_r; populates is_piv[0..u-1] and piv_cols[0..rank_r-1].
+    uint32_t (*m4ri_rref)(uint64_t* H_aug,
+                          uint64_t* m4ri_tbl,
+                          uint32_t tbl_max_entries,
+                          uint8_t* is_piv,
+                          uint16_t* piv_cols,
+                          uint32_t q,
+                          uint32_t u,
+                          uint32_t row_words) noexcept;
+
+    // Phase-3B heavy tag initialization + reverse pivot propagation over typed 128-bit Tag96 arrays.
+    // Precondition: tag_R (3*m entries) and TT (n entries) MUST NOT overlap.
+    void (*reverse_tag_prop_96)(const SparseStripPlan* plan,
+                                const Tag96* tag_R,
+                                Tag96* TT) noexcept;
+
+    // GFNI panel-accelerated Krylov pencil executor (falls back to execute_pencil_64 if panels == nullptr).
+    bool (*execute_pencil_64_panels)(const PencilSchedule* sched,
+                                     const PencilGfniPanels* panels,
+                                     const uint64_t* orig_A,
+                                     const uint64_t* orig_B,
+                                     const uint8_t* rhs_h_x64,
+                                     uint8_t* out_x_f_x64,
+                                     uint8_t* scratch64) noexcept;
+
+    // P32 coarse-grained SIMD leaves (zero indirect calls in hot decode/encode loops!).
+    // p32_symbolic_f_and_h runs BEFORE sys_leaf_pool packing (reads gmask from rep_supp[row][0] & 0xFF);
+    // caller MUST initialize F[0..n*sw) with identity bits on slab columns [w0*64..(w0+sw)*64) (zero elsewhere)
+    // and zero H_aug[0..q*row_words) (F and H_aug non-overlapping).
+    void (*p32_symbolic_f_and_h)(const P32DecodeStripPlan* plan,
+                                 uint64_t* F,
+                                 uint64_t* H_aug,
+                                 uint32_t w0,
+                                 uint32_t sw,
+                                 uint32_t u_words,
+                                 uint32_t row_words) noexcept;
+
+    bool (*p32_encode_strip_64)(const P32EncodeStripPlan* plan,
+                                const uint8_t* const* src_ptrs,
+                                size_t off,
+                                size_t strip_len,
+                                uint8_t* d_stripe,
+                                uint8_t* B_stripe,
+                                uint8_t* scratch16k) noexcept;
+
+    // Preconditions: 1 <= strip_len <= 64; d_stripe, w_buf (nullable for compact_w), shared_stage,
+    // ab_buf MUST be 64B-aligned and non-overlapping. Fails closed (returns false) if
+    // plan->num_surv_sys > 0 && plan->shared_stage_bytes < 8192 (required for Z_J 8 KiB LUT).
+    bool (*p32_solve_strip_64)(const P32DecodeStripPlan* plan,
+                               const uint8_t* const* input_ptrs,
+                               size_t off,
+                               size_t strip_len,
+                               uint8_t* d_stripe,
+                               uint8_t* w_buf,
+                               uint8_t* shared_stage,
+                               uint8_t* ab_buf) noexcept;
+
+    void (*p32_emit_sys_64)(const P32EmitSysPlan* plan,
+                            const uint8_t* d_stripe,
+                            bool borrow,
+                            uint8_t* const* pkt_slots,
+                            uint8_t* staging_base,
+                            size_t stage_stride,
+                            size_t off,
+                            size_t strip_len,
+                            uint8_t* ab_buf) noexcept;
+
+    // S-5 batched multi-destination Cauchy accumulation over one strip [off .. off + strip_len).
+    void (*gf16_cauchy_accum)(uint8_t* const* dst_ptrs,
+                              size_t dst_count,
+                              const uint8_t* const* src_ptrs,
+                              size_t src_count,
+                              const uint16_t* coeffs,
+                              size_t coeff_stride,
+                              size_t off,
+                              size_t strip_len,
+                              bool zero_dst) noexcept;
+
+    void (*gf32_cauchy_accum)(uint8_t* const* dst_ptrs,
+                              size_t dst_count,
+                              const uint8_t* const* src_ptrs,
+                              size_t src_count,
+                              const uint32_t* coeffs,
+                              size_t coeff_stride,
+                              size_t off,
+                              size_t strip_len,
+                              bool zero_dst) noexcept;
+
+    // S-5 B32_HEAVY batched 64-bit dense tag accumulation (32 A + 32 B checks) for one strip.
+    // rhs_a and rhs_b are 2,048 B (32 x 64 B) opaque accumulators between zero_first and finalize_xt.
+    void (*b32_dense_accum_64)(uint8_t* rhs_a,
+                               uint8_t* rhs_b,
+                               const uint64_t* tags,
+                               const uint8_t* const* ptrs,
+                               size_t count,
+                               size_t off,
+                               size_t strip_len,
+                               bool zero_first,
+                               bool finalize_xt) noexcept;
+
+    // Multi-source row XOR accumulation: dst[0..bytes) = (zero_dst ? 0 : dst) ^ XOR_i srcs[i].
+    void (*xor_many_rows)(uint8_t* dst,
+                          const uint8_t* const* srcs,
+                          size_t src_count,
+                          size_t bytes,
+                          bool zero_dst) noexcept;
 };
 
 // Leaf getters (defined in separate ISA-isolated TUs).
 const V2FountainKernelTable& get_v2_fountain_kernels_scalar() noexcept;
 
 #if defined(CHEETAH_RATELESS_HAS_X86_SIMD) && CHEETAH_RATELESS_HAS_X86_SIMD
+const V2FountainKernelTable& get_v2_fountain_kernels_avx2() noexcept;
 const V2FountainKernelTable& get_v2_fountain_kernels_avx2_gfni() noexcept;
+const V2FountainKernelTable& get_v2_fountain_kernels_avx512() noexcept;
 const V2FountainKernelTable& get_v2_fountain_kernels_avx512_gfni() noexcept;
 #endif
 

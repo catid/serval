@@ -430,7 +430,7 @@ bool compute_pc_arena_layout(const PcParams& pm,
 }
 
 // ============================================================================
-// In-Place Heapsort for O(N log N) Pointer Overlap & Aliasing Preflight
+// Fast Zero-Diff-Skipping LSD Radix Sort + Heapsort Fallback for Preflight
 // ============================================================================
 
 struct AddrEntry {
@@ -466,6 +466,59 @@ void heapsort_addr_entries(AddrEntry* a, size_t n) noexcept {
         a[end - 1u] = tmp;
         sift_down(0u, end - 1u);
     }
+}
+
+void sort_addr_entries_fast(AddrEntry* a, size_t n, BumpArena* arena) noexcept {
+    if (n < 2u) return;
+    // Radix bucket counts are uint32_t; fall back to heapsort if n exceeds UINT32_MAX.
+    if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
+        if (n > static_cast<size_t>(UINT32_MAX)) {
+            heapsort_addr_entries(a, n);
+            return;
+        }
+    }
+    if (n < 64u || arena == nullptr) {
+        heapsort_addr_entries(a, n);
+        return;
+    }
+    const size_t mark = arena->mark();
+    AddrEntry* tmp = arena->alloc<AddrEntry>(n);
+    if (tmp == nullptr) {
+        heapsort_addr_entries(a, n);
+        return;
+    }
+    const uintptr_t base0 = a[0].lo;
+    uintptr_t diff_or = 0u;
+    for (size_t i = 1u; i < n; ++i) {
+        diff_or |= (a[i].lo ^ base0);
+    }
+    AddrEntry* src = a;
+    AddrEntry* dst = tmp;
+    uint32_t counts[256];
+    for (uint32_t sh = 0u; sh < static_cast<uint32_t>(sizeof(uintptr_t) * 8u); sh += 8u) {
+        if (((diff_or >> sh) & uintptr_t{0xFFu}) == 0u) continue;
+        std::memset(counts, 0, sizeof(counts));
+        for (size_t i = 0u; i < n; ++i) {
+            ++counts[(src[i].lo >> sh) & uintptr_t{0xFFu}];
+        }
+        uint32_t sum = 0u;
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            const uint32_t c = counts[b];
+            counts[b] = sum;
+            sum += c;
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            const uint32_t bucket = static_cast<uint32_t>((src[i].lo >> sh) & uintptr_t{0xFFu});
+            dst[counts[bucket]++] = src[i];
+        }
+        AddrEntry* sw = src;
+        src = dst;
+        dst = sw;
+    }
+    if (src != a) {
+        std::memcpy(a, src, n * sizeof(AddrEntry));
+    }
+    arena->rewind(mark);
 }
 
 // ============================================================================
@@ -505,16 +558,112 @@ inline void get_row_cols(const PeelInput& in,
     }
 }
 
-struct PeelRowState {
-    uint16_t deg;
-    uint16_t xr;
-    uint32_t touch;
+struct PeelCtx {
+    const PeelInput* in;
+    const uint32_t*  col_head;
+    const uint16_t*  col_rows;
+    uint32_t*        rs_hot;       // (deg << 16) | xr
+    uint32_t*        rs_touch;
+    uint16_t*        deg1_stack;
+    int16_t*         dsu_parent;
+    uint8_t*         col_active;
+    int16_t*         dsu_next;
+    uint16_t*        dsu_val;
+    int16_t*         bucket_head;
+    const uint16_t*  rx_supp;
+    uint32_t         pkt_cnt;
+    uint32_t         deg1_top;
+    uint32_t         touch_clock;
+    uint32_t         dsu_pool_top;
+    uint32_t         peak;
+    bool             fixed_deg5;
 };
-static_assert(sizeof(PeelRowState) == 8u, "PeelRowState must be 8 bytes");
+
+inline void peel_kill_col(PeelCtx* ctx, uint32_t v) noexcept {
+    uint8_t* const        col_active = ctx->col_active;
+    const uint16_t* const col_rows   = ctx->col_rows;
+    uint32_t* const       rs_hot     = ctx->rs_hot;
+    uint32_t* const       rs_touch   = ctx->rs_touch;
+    uint16_t* const       deg1_stack = ctx->deg1_stack;
+    int16_t* const        dsu_p      = ctx->dsu_parent;
+    const uint16_t* const rx_supp    = ctx->rx_supp;
+    const uint32_t        pkt_cnt    = ctx->pkt_cnt;
+    const bool            fixed_deg5 = ctx->fixed_deg5;
+
+    uint32_t deg1_top    = ctx->deg1_top;
+    uint32_t touch_clock = ctx->touch_clock;
+
+    col_active[v] = 0u;
+    const uint32_t beg = ctx->col_head[v];
+    const uint32_t end = ctx->col_head[v + 1u];
+    for (uint32_t idx = beg; idx < end; ++idx) {
+        const uint16_t r = col_rows[idx];
+        const uint32_t st0 = rs_hot[r];
+        const uint32_t d = st0 >> 16u;
+        const uint32_t nd = d - 1u;
+        if (nd >= 0xFFFEu) continue;
+        const uint32_t st1 = (st0 - 0x10000u) ^ v;
+        rs_hot[r] = st1;
+        if (nd == 1u) {
+            deg1_stack[deg1_top++] = r;
+        } else if (nd >= 2u) {
+            rs_touch[r] = ++touch_clock;
+            if (nd == 2u) {
+                uint32_t a = 0u;
+                if (fixed_deg5 && r < pkt_cnt) {
+                    const uint16_t* p = rx_supp + static_cast<size_t>(r) * 5u;
+                    a = p[3];
+                    a = (col_active[p[2]] != 0u) ? static_cast<uint32_t>(p[2]) : a;
+                    a = (col_active[p[1]] != 0u) ? static_cast<uint32_t>(p[1]) : a;
+                    a = (col_active[p[0]] != 0u) ? static_cast<uint32_t>(p[0]) : a;
+                } else {
+                    const uint16_t* rcols = nullptr;
+                    uint32_t rlen = 0u;
+                    get_row_cols(*ctx->in, r, &rcols, &rlen);
+                    for (uint32_t t = 0u; t < rlen; ++t) {
+                        if (col_active[rcols[t]] != 0u) {
+                            a = rcols[t];
+                            break;
+                        }
+                    }
+                }
+                const uint32_t b = (st1 & 0xFFFFu) ^ a;
+                uint32_t ra = a;
+                while (dsu_p[ra] >= 0) {
+                    const int16_t pr = dsu_p[ra];
+                    if (dsu_p[pr] >= 0) dsu_p[ra] = dsu_p[pr];
+                    ra = static_cast<uint32_t>(dsu_p[ra]);
+                }
+                uint32_t rb = b;
+                while (dsu_p[rb] >= 0) {
+                    const int16_t pr = dsu_p[rb];
+                    if (dsu_p[pr] >= 0) dsu_p[rb] = dsu_p[pr];
+                    rb = static_cast<uint32_t>(dsu_p[rb]);
+                }
+                if (ra != rb) {
+                    if (dsu_p[ra] > dsu_p[rb]) {
+                        const uint32_t tmp = ra; ra = rb; rb = tmp;
+                    }
+                    dsu_p[ra] = static_cast<int16_t>(dsu_p[ra] + dsu_p[rb]);
+                    dsu_p[rb] = static_cast<int16_t>(ra);
+                    const uint32_t comp_sz = static_cast<uint32_t>(-static_cast<int32_t>(dsu_p[ra]));
+                    const uint32_t h = portable_bit_length64(comp_sz);
+                    const uint32_t node = ctx->dsu_pool_top++;
+                    ctx->dsu_val[node] = static_cast<uint16_t>(ra);
+                    ctx->dsu_next[node] = ctx->bucket_head[h];
+                    ctx->bucket_head[h] = static_cast<int16_t>(node);
+                    if (h > ctx->peak) ctx->peak = h;
+                }
+            }
+        }
+    }
+    ctx->deg1_top = deg1_top;
+    ctx->touch_clock = touch_clock;
+}
 
 // Executes inactivation peeling into C[0..n-1], O[0..M-1], *out_u.
-// Uses a flat deg-1 LIFO stack + monotonic touch clock for 100% bit-exact LIFO tie-breaking
-// without doubly-linked list pointer chasing in kill_col!
+// Packed 32-bit rs_hot = (deg << 16) | xr + flat PeelCtx + branchless deg-5 nd==2 lookup
+// keeps 100% bit-exact LIFO & newest-transition tie-breaking with zero closure indirection!
 bool run_inactivation_peel(const PeelInput& in,
                            uint16_t* C_out,
                            uint16_t* O_out,
@@ -526,15 +675,16 @@ bool run_inactivation_peel(const PeelInput& in,
     const uint32_t pre_nnz = in.pre_offsets[pm.s];
 
     const size_t mark = arena->mark();
-    uint32_t*     col_head     = arena->alloc<uint32_t>(static_cast<size_t>(n) + 1u);
-    uint16_t*     orig_col_deg = arena->alloc<uint16_t>(n);
-    uint32_t*     col_cur      = arena->alloc<uint32_t>(n);
-    PeelRowState* rs           = arena->alloc<PeelRowState>(M);
-    uint16_t*     deg1_stack   = arena->alloc<uint16_t>(M);
-    int32_t*      dsu_parent   = arena->alloc<int32_t>(n);
-    uint8_t*      col_active   = arena->alloc<uint8_t>(n);
-    int32_t*      dsu_next     = arena->alloc<int32_t>(n);
-    uint16_t*     dsu_val      = arena->alloc<uint16_t>(n);
+    uint32_t* col_head     = arena->alloc<uint32_t>(static_cast<size_t>(n) + 1u);
+    uint16_t* orig_col_deg = arena->alloc<uint16_t>(n);
+    uint32_t* col_cur      = arena->alloc<uint32_t>(n);
+    uint32_t* rs_hot       = arena->alloc<uint32_t>(M);
+    uint32_t* rs_touch     = arena->alloc<uint32_t>(M);
+    uint16_t* deg1_stack   = arena->alloc<uint16_t>(M);
+    int16_t*  dsu_parent   = arena->alloc<int16_t>(n);
+    uint8_t*  col_active   = arena->alloc<uint8_t>(n);
+    int16_t*  dsu_next     = arena->alloc<int16_t>(n);
+    uint16_t* dsu_val      = arena->alloc<uint16_t>(n);
 
     // Count exact edges E
     size_t total_edges = pre_nnz;
@@ -550,9 +700,9 @@ bool run_inactivation_peel(const PeelInput& in,
     }
     uint16_t* col_rows = arena->alloc<uint16_t>(total_edges > 0u ? total_edges : 1u);
     if (col_head == nullptr || orig_col_deg == nullptr || col_cur == nullptr ||
-        rs == nullptr || deg1_stack == nullptr || dsu_parent == nullptr ||
-        col_active == nullptr || dsu_next == nullptr || dsu_val == nullptr ||
-        col_rows == nullptr) {
+        rs_hot == nullptr || rs_touch == nullptr || deg1_stack == nullptr ||
+        dsu_parent == nullptr || col_active == nullptr || dsu_next == nullptr ||
+        dsu_val == nullptr || col_rows == nullptr) {
         arena->rewind(mark);
         return false;
     }
@@ -560,21 +710,21 @@ bool run_inactivation_peel(const PeelInput& in,
     std::memset(orig_col_deg, 0, static_cast<size_t>(n) * sizeof(uint16_t));
 
     uint32_t deg1_top = 0u;
-    uint32_t touch_clock = 0u;
+    const bool fixed_deg5 = (in.rx_offsets == nullptr && pm.max_supp_deg == 5u);
 
-    // Pass 1: count column degrees and initialize compact PeelRowState
-    if (in.rx_offsets == nullptr && pm.max_supp_deg == 5u) {
+    // Pass 1: count column degrees and initialize packed 32-bit rs_hot + cold rs_touch
+    if (fixed_deg5) {
+        const uint16_t* rx = in.rx_supp;
         for (uint32_t r = 0u; r < in.pkt_count; ++r) {
-            const uint16_t* p = in.rx_supp + static_cast<size_t>(r) * 5u;
+            const uint16_t* p = rx + static_cast<size_t>(r) * 5u;
             const uint16_t c0 = p[0], c1 = p[1], c2 = p[2], c3 = p[3], c4 = p[4];
             orig_col_deg[c0] = static_cast<uint16_t>(orig_col_deg[c0] + 1u);
             orig_col_deg[c1] = static_cast<uint16_t>(orig_col_deg[c1] + 1u);
             orig_col_deg[c2] = static_cast<uint16_t>(orig_col_deg[c2] + 1u);
             orig_col_deg[c3] = static_cast<uint16_t>(orig_col_deg[c3] + 1u);
             orig_col_deg[c4] = static_cast<uint16_t>(orig_col_deg[c4] + 1u);
-            rs[r].deg = 5u;
-            rs[r].xr = static_cast<uint16_t>(c0 ^ c1 ^ c2 ^ c3 ^ c4);
-            rs[r].touch = ++touch_clock;
+            rs_hot[r] = (uint32_t{5u} << 16u) | static_cast<uint32_t>(static_cast<uint16_t>(c0 ^ c1 ^ c2 ^ c3 ^ c4));
+            rs_touch[r] = r + 1u;
         }
         for (uint32_t r = in.pkt_count; r < M; ++r) {
             const uint32_t pr = r - in.pkt_count;
@@ -587,9 +737,8 @@ bool run_inactivation_peel(const PeelInput& in,
                 orig_col_deg[v] = static_cast<uint16_t>(orig_col_deg[v] + 1u);
                 xr = static_cast<uint16_t>(xr ^ v);
             }
-            rs[r].deg = static_cast<uint16_t>(len);
-            rs[r].xr = xr;
-            rs[r].touch = ++touch_clock;
+            rs_hot[r] = (len << 16u) | static_cast<uint32_t>(xr);
+            rs_touch[r] = r + 1u;
             if (len == 1u) {
                 deg1_stack[deg1_top++] = static_cast<uint16_t>(r);
             }
@@ -605,9 +754,8 @@ bool run_inactivation_peel(const PeelInput& in,
                 orig_col_deg[v] = static_cast<uint16_t>(orig_col_deg[v] + 1u);
                 xr = static_cast<uint16_t>(xr ^ v);
             }
-            rs[r].deg = static_cast<uint16_t>(len);
-            rs[r].xr = xr;
-            rs[r].touch = ++touch_clock;
+            rs_hot[r] = (len << 16u) | static_cast<uint32_t>(xr);
+            rs_touch[r] = r + 1u;
             if (len == 1u) {
                 deg1_stack[deg1_top++] = static_cast<uint16_t>(r);
             }
@@ -625,9 +773,10 @@ bool run_inactivation_peel(const PeelInput& in,
     col_head[n] = offset;
 
     // Pass 2: fill column-to-row CSR in exact row order 0..M-1
-    if (in.rx_offsets == nullptr && pm.max_supp_deg == 5u) {
+    if (fixed_deg5) {
+        const uint16_t* rx = in.rx_supp;
         for (uint32_t r = 0u; r < in.pkt_count; ++r) {
-            const uint16_t* p = in.rx_supp + static_cast<size_t>(r) * 5u;
+            const uint16_t* p = rx + static_cast<size_t>(r) * 5u;
             const uint16_t rr = static_cast<uint16_t>(r);
             col_rows[col_cur[p[0]]++] = rr;
             col_rows[col_cur[p[1]]++] = rr;
@@ -656,97 +805,40 @@ bool run_inactivation_peel(const PeelInput& in,
         }
     }
 
-    int32_t bucket_head[24];
+    int16_t bucket_head[24];
     for (uint32_t h = 0u; h < 24u; ++h) bucket_head[h] = -1;
-    uint32_t dsu_pool_top = 0u;
-    uint32_t peak = 0u;
 
-    auto leader = [&](uint32_t v) noexcept -> uint32_t {
-        while (dsu_parent[v] >= 0) {
-            const int32_t p = dsu_parent[v];
-            if (dsu_parent[p] >= 0) {
-                dsu_parent[v] = dsu_parent[p];
-            }
-            v = static_cast<uint32_t>(dsu_parent[v]);
-        }
-        return v;
-    };
-
-    auto kill_col = [&](uint32_t v) noexcept {
-        col_active[v] = 0u;
-        const uint32_t beg = col_head[v];
-        const uint32_t end = col_head[v + 1u];
-        for (uint32_t idx = beg; idx < end; ++idx) {
-            const uint16_t r = col_rows[idx];
-            PeelRowState& st = rs[r];
-            const uint16_t d = st.deg;
-            if (d == 0u || d == 0xFFFFu) continue;
-            const uint16_t nd = static_cast<uint16_t>(d - 1u);
-            st.deg = nd;
-            st.xr = static_cast<uint16_t>(st.xr ^ v);
-            st.touch = ++touch_clock;
-            if (nd == 1u) {
-                deg1_stack[deg1_top++] = r;
-            } else if (nd == 2u) {
-                const uint16_t* rcols = nullptr;
-                uint32_t rlen = 0u;
-                get_row_cols(in, r, &rcols, &rlen);
-                uint32_t a = 0u;
-                for (uint32_t t = 0u; t < rlen; ++t) {
-                    if (col_active[rcols[t]] != 0u) {
-                        a = rcols[t];
-                        break;
-                    }
-                }
-                const uint32_t b = static_cast<uint32_t>(st.xr ^ a);
-                uint32_t ra = leader(a);
-                uint32_t rb = leader(b);
-                if (ra != rb) {
-                    if (dsu_parent[ra] > dsu_parent[rb]) {
-                        const uint32_t tmp = ra; ra = rb; rb = tmp;
-                    }
-                    dsu_parent[ra] += dsu_parent[rb];
-                    dsu_parent[rb] = static_cast<int32_t>(ra);
-                    const uint32_t comp_sz = static_cast<uint32_t>(-dsu_parent[ra]);
-                    const uint32_t h = portable_bit_length64(comp_sz);
-                    const uint32_t node = dsu_pool_top++;
-                    dsu_val[node] = static_cast<uint16_t>(ra);
-                    dsu_next[node] = bucket_head[h];
-                    bucket_head[h] = static_cast<int32_t>(node);
-                    if (h > peak) peak = h;
-                }
-            }
-        }
+    PeelCtx ctx{
+        &in, col_head, col_rows, rs_hot, rs_touch, deg1_stack,
+        dsu_parent, col_active, dsu_next, dsu_val, bucket_head,
+        in.rx_supp, in.pkt_count, deg1_top, M, 0u, 0u, fixed_deg5
     };
 
     uint32_t piv_cnt = 0u;
     uint32_t inact_cnt = 0u;
-    auto push_inact = [&](uint16_t v) noexcept {
-        C_out[n - 1u - inact_cnt] = v;
-        ++inact_cnt;
-    };
 
     // 1. Kill permanent columns [n - p .. n - 1] in increasing order
     for (uint32_t v = n - pm.p; v < n; ++v) {
-        kill_col(v);
-        push_inact(static_cast<uint16_t>(v));
+        peel_kill_col(&ctx, v);
+        C_out[n - 1u - inact_cnt] = static_cast<uint16_t>(v);
+        ++inact_cnt;
     }
 
     // 2. Main peeling loop
     for (;;) {
         // (a) Degree-1 ripple stack (exact LIFO!)
         uint16_t deg1_row = 0xFFFFu;
-        while (deg1_top > 0u) {
-            const uint16_t r = deg1_stack[--deg1_top];
-            if (rs[r].deg == 1u) {
+        while (ctx.deg1_top > 0u) {
+            const uint16_t r = deg1_stack[--ctx.deg1_top];
+            if ((rs_hot[r] >> 16u) == 1u) {
                 deg1_row = r;
                 break;
             }
         }
         if (deg1_row != 0xFFFFu) {
-            const uint16_t piv_col = rs[deg1_row].xr;
-            rs[deg1_row].deg = 0xFFFFu;
-            kill_col(piv_col);
+            const uint16_t piv_col = static_cast<uint16_t>(rs_hot[deg1_row] & 0xFFFFu);
+            rs_hot[deg1_row] = 0xFFFF0000u;
+            peel_kill_col(&ctx, piv_col);
             C_out[piv_cnt] = piv_col;
             O_out[piv_cnt] = deg1_row;
             ++piv_cnt;
@@ -755,17 +847,18 @@ bool run_inactivation_peel(const PeelInput& in,
 
         // (b) Largest DSU component leader inactivation
         bool did_dsu = false;
-        while (peak > 0u) {
-            const int32_t node = bucket_head[peak];
+        while (ctx.peak > 0u) {
+            const int16_t node = bucket_head[ctx.peak];
             if (node < 0) {
-                --peak;
+                --ctx.peak;
                 continue;
             }
-            bucket_head[peak] = dsu_next[node];
+            bucket_head[ctx.peak] = dsu_next[node];
             const uint16_t v = dsu_val[node];
             if (col_active[v] == 0u || dsu_parent[v] >= 0) continue;
-            push_inact(v);
-            kill_col(v);
+            C_out[n - 1u - inact_cnt] = v;
+            ++inact_cnt;
+            peel_kill_col(&ctx, v);
             did_dsu = true;
             break;
         }
@@ -773,14 +866,14 @@ bool run_inactivation_peel(const PeelInput& in,
 
         // (c) Minimum live degree >= 2, newest-transition tie-break (runs ~1x per solve!)
         uint32_t best_row = M;
-        uint16_t best_deg = 0xFFFFu;
+        uint32_t best_deg = 0xFFFFu;
         uint32_t best_touch = 0u;
         for (uint32_t r = 0u; r < M; ++r) {
-            const uint16_t d = rs[r].deg;
+            const uint32_t d = rs_hot[r] >> 16u;
             if (d >= 2u && d != 0xFFFFu) {
-                if (d < best_deg || (d == best_deg && rs[r].touch > best_touch)) {
+                if (d < best_deg || (d == best_deg && rs_touch[r] > best_touch)) {
                     best_deg = d;
-                    best_touch = rs[r].touch;
+                    best_touch = rs_touch[r];
                     best_row = r;
                 }
             }
@@ -808,13 +901,14 @@ bool run_inactivation_peel(const PeelInput& in,
             }
             U[b] = key;
         }
-        rs[best_row].deg = 0xFFFFu;
+        rs_hot[best_row] = 0xFFFF0000u;
         for (uint32_t t = 1u; t < u_len; ++t) {
-            kill_col(U[t]);
+            peel_kill_col(&ctx, U[t]);
         }
-        kill_col(U[0]);
+        peel_kill_col(&ctx, U[0]);
         for (uint32_t t = 1u; t < u_len; ++t) {
-            push_inact(static_cast<uint16_t>(U[t]));
+            C_out[n - 1u - inact_cnt] = static_cast<uint16_t>(U[t]);
+            ++inact_cnt;
         }
         C_out[piv_cnt] = static_cast<uint16_t>(U[0]);
         O_out[piv_cnt] = static_cast<uint16_t>(best_row);
@@ -824,7 +918,8 @@ bool run_inactivation_peel(const PeelInput& in,
     // 3. Remaining isolated active columns -> Inact in increasing index order
     for (uint32_t v = 0u; v < n; ++v) {
         if (col_active[v] != 0u) {
-            push_inact(static_cast<uint16_t>(v));
+            C_out[n - 1u - inact_cnt] = static_cast<uint16_t>(v);
+            ++inact_cnt;
         }
     }
 
@@ -836,7 +931,7 @@ bool run_inactivation_peel(const PeelInput& in,
 
     uint32_t e_pos = piv_cnt;
     for (uint32_t r = 0u; r < M; ++r) {
-        if (rs[r].deg == 0u) {
+        if ((rs_hot[r] >> 16u) == 0u) {
             O_out[e_pos++] = static_cast<uint16_t>(r);
         }
     }
@@ -897,6 +992,70 @@ inline uint64_t pack_8x8_gfni_block_aligned(const uint64_t* rows_words,
     return mat;
 }
 
+inline void transpose_64x64(uint64_t a[64]) noexcept {
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const uint64_t t = ((a[i] >> 32u) ^ a[i + 32u]) & UINT64_C(0x00000000FFFFFFFF);
+        a[i] ^= (t << 32u);
+        a[i + 32u] ^= t;
+    }
+    for (uint32_t i = 0u; i < 64u; i += 32u) {
+        for (uint32_t j = i; j < i + 16u; ++j) {
+            const uint64_t t = ((a[j] >> 16u) ^ a[j + 16u]) & UINT64_C(0x0000FFFF0000FFFF);
+            a[j] ^= (t << 16u);
+            a[j + 16u] ^= t;
+        }
+    }
+    for (uint32_t i = 0u; i < 64u; i += 16u) {
+        for (uint32_t j = i; j < i + 8u; ++j) {
+            const uint64_t t = ((a[j] >> 8u) ^ a[j + 8u]) & UINT64_C(0x00FF00FF00FF00FF);
+            a[j] ^= (t << 8u);
+            a[j + 8u] ^= t;
+        }
+    }
+    for (uint32_t i = 0u; i < 64u; i += 8u) {
+        for (uint32_t j = i; j < i + 4u; ++j) {
+            const uint64_t t = ((a[j] >> 4u) ^ a[j + 4u]) & UINT64_C(0x0F0F0F0F0F0F0F0F);
+            a[j] ^= (t << 4u);
+            a[j + 4u] ^= t;
+        }
+    }
+    for (uint32_t i = 0u; i < 64u; i += 4u) {
+        for (uint32_t j = i; j < i + 2u; ++j) {
+            const uint64_t t = ((a[j] >> 2u) ^ a[j + 2u]) & UINT64_C(0x3333333333333333);
+            a[j] ^= (t << 2u);
+            a[j + 2u] ^= t;
+        }
+    }
+    for (uint32_t i = 0u; i < 64u; i += 2u) {
+        const uint64_t t = ((a[i] >> 1u) ^ a[i + 1u]) & UINT64_C(0x5555555555555555);
+        a[i] ^= (t << 1u);
+        a[i + 1u] ^= t;
+    }
+}
+
+inline void pack_u64_rows_to_gfni_panels(const uint64_t* rows,
+                                         uint32_t nrows,
+                                         uint32_t ncols,
+                                         uint64_t* panels) noexcept {
+    const uint32_t r_blk = (nrows + 7u) / 8u;
+    const uint32_t c_blk = (ncols + 7u) / 8u;
+    for (uint32_t bi = 0u; bi < r_blk; ++bi) {
+        const uint32_t r_base = bi * 8u;
+        const uint32_t r_lim = (r_base + 8u <= nrows) ? 8u : (nrows - r_base);
+        for (uint32_t bj = 0u; bj < c_blk; ++bj) {
+            const uint32_t sh = bj * 8u;
+            const uint32_t rem_c = (sh < ncols) ? (ncols - sh) : 0u;
+            const uint8_t cmask = (rem_c >= 8u) ? 0xFFu : static_cast<uint8_t>((1u << rem_c) - 1u);
+            uint64_t mat = 0u;
+            for (uint32_t ri = 0u; ri < r_lim; ++ri) {
+                const uint8_t byte_m = static_cast<uint8_t>((rows[r_base + ri] >> sh) & cmask);
+                mat |= static_cast<uint64_t>(byte_m) << ((7u - ri) * 8u);
+            }
+            panels[static_cast<size_t>(bi) * c_blk + bj] = mat;
+        }
+    }
+}
+
 }  // namespace
 
 uint64_t gf64_mul_scalar(uint64_t a, uint64_t b) noexcept {
@@ -951,27 +1110,32 @@ bool compile_pencil_schedule(const uint64_t* A_rows,
         return true;
     }
 
-    uint64_t cur_A[PencilSchedule::kMaxH];
-    uint64_t cur_B[PencilSchedule::kMaxH];
+    uint64_t cur_A[64] = {};
+    uint64_t cur_B[64] = {};
+    uint64_t A_cols[64] = {};
+    uint64_t B_cols[64] = {};
     for (uint32_t r = 0u; r < h_rows; ++r) {
         cur_A[r] = A_rows[r];
         cur_B[r] = B_rows[r];
+        A_cols[r] = A_rows[r];
+        B_cols[r] = B_rows[r];
     }
+    transpose_64x64(A_cols);
+    transpose_64x64(B_cols);
 
     uint64_t active_rows = (uint64_t{1u} << h_rows) - 1u;
     uint64_t active_cols = (uint64_t{1u} << f_cols) - 1u;
     uint32_t num_rec = 0u;
     uint32_t total_shifts = 0u;
 
-    // Step 1: Iterative singular-B' column-kernel elimination
+    // Step 1: Iterative singular-B' column-kernel elimination (column-form O(f) per pass!)
     for (;;) {
         if (active_cols == 0u) break;
 
         uint64_t piv_am[PencilSchedule::kMaxH];
         uint64_t piv_bm[PencilSchedule::kMaxH];
         uint64_t piv_vm[PencilSchedule::kMaxH];
-        uint8_t  piv_has[PencilSchedule::kMaxH];
-        std::memset(piv_has, 0, sizeof(piv_has));
+        uint64_t piv_mask = 0u;
 
         bool found_null = false;
         uint64_t null_am = 0u;
@@ -982,21 +1146,15 @@ bool compile_pencil_schedule(const uint64_t* A_rows,
             const uint32_t c = portable_ctz64(c_iter);
             c_iter &= (c_iter - 1u);
 
-            uint64_t am = 0u;
-            uint64_t bm = 0u;
-            uint64_t r_iter = active_rows;
-            while (r_iter != 0u) {
-                const uint32_t r = portable_ctz64(r_iter);
-                r_iter &= (r_iter - 1u);
-                if (((cur_A[r] >> c) & 1u) != 0u) am |= (uint64_t{1u} << r);
-                if (((cur_B[r] >> c) & 1u) != 0u) bm |= (uint64_t{1u} << r);
-            }
+            uint64_t am = A_cols[c] & active_rows;
+            uint64_t bm = B_cols[c] & active_rows;
             uint64_t vm = uint64_t{1u} << c;
 
             while (bm != 0u) {
                 const uint32_t lb = portable_bit_length64(bm) - 1u;
-                if (piv_has[lb] == 0u) {
-                    piv_has[lb] = 1u;
+                const uint64_t bit = uint64_t{1u} << lb;
+                if ((piv_mask & bit) == 0u) {
+                    piv_mask |= bit;
                     piv_am[lb] = am;
                     piv_bm[lb] = bm;
                     piv_vm[lb] = vm;
@@ -1040,12 +1198,27 @@ bool compile_pencil_schedule(const uint64_t* A_rows,
         out->upper_B[num_rec] = back_B;
         ++num_rec;
 
+        const uint64_t pa = cur_A[p_row];
+        const uint64_t pb = cur_B[p_row];
         uint64_t er = elim_rows;
         while (er != 0u) {
             const uint32_t r = portable_ctz64(er);
             er &= (er - 1u);
-            cur_A[r] ^= cur_A[p_row];
-            cur_B[r] ^= cur_B[p_row];
+            cur_A[r] ^= pa;
+            cur_B[r] ^= pb;
+        }
+        // Keep A_cols / B_cols in sync in O(popcount(back_A) + popcount(back_B))!
+        uint64_t ca = back_A;
+        while (ca != 0u) {
+            const uint32_t c = portable_ctz64(ca);
+            ca &= (ca - 1u);
+            A_cols[c] ^= elim_rows;
+        }
+        uint64_t cb = back_B;
+        while (cb != 0u) {
+            const uint32_t c = portable_ctz64(cb);
+            cb &= (cb - 1u);
+            B_cols[c] ^= elim_rows;
         }
 
         active_rows ^= (uint64_t{1u} << p_row);
@@ -1064,115 +1237,103 @@ bool compile_pencil_schedule(const uint64_t* A_rows,
     }
 
     // Step 2: Full-column-rank B_active -> find L_top * B_active = I_m, T = L_top * A_active
-    uint8_t core_cols[PencilSchedule::kMaxH];
-    uint32_t ci = 0u;
+    // Fast column-form pack + 64x64 SWAR transpose!
+    uint64_t A_pack[64] = {};
+    uint64_t B_pack[64] = {};
     {
+        uint32_t ci = 0u;
         uint64_t tmp = active_cols;
         while (tmp != 0u) {
             const uint32_t c = portable_ctz64(tmp);
             tmp &= (tmp - 1u);
-            core_cols[ci] = static_cast<uint8_t>(c);
             out->core_col_map[ci] = static_cast<uint8_t>(c);
+            A_pack[ci] = A_cols[c];
+            B_pack[ci] = B_cols[c];
             ++ci;
         }
     }
+    transpose_64x64(A_pack);  // A_pack[orig_r] has bit j = cur_A[orig_r] bit core_col_map[j]
+    transpose_64x64(B_pack);  // B_pack[orig_r] has bit j = cur_B[orig_r] bit core_col_map[j]
 
     uint32_t R_act = 0u;
-    uint64_t B_mat[PencilSchedule::kMaxH];
-    uint64_t A_mat[PencilSchedule::kMaxH];
+    uint64_t B_copy[PencilSchedule::kMaxH];
     uint64_t inv_L_orig[PencilSchedule::kMaxH];
     {
         uint64_t tmp = active_rows;
         while (tmp != 0u) {
             const uint32_t r = portable_ctz64(tmp);
             tmp &= (tmp - 1u);
-            uint64_t am = 0u;
-            uint64_t bm = 0u;
-            for (uint32_t j = 0u; j < m; ++j) {
-                const uint32_t oc = core_cols[j];
-                if (((cur_A[r] >> oc) & 1u) != 0u) am |= (uint64_t{1u} << j);
-                if (((cur_B[r] >> oc) & 1u) != 0u) bm |= (uint64_t{1u} << j);
-            }
-            A_mat[R_act] = am;
-            B_mat[R_act] = bm;
+            B_copy[R_act] = B_pack[r];
             inv_L_orig[R_act] = uint64_t{1u} << r;
             ++R_act;
         }
     }
 
-    // Gauss-Jordan on B_mat (R_act x m) to produce top m rows L_top with L_top * B = I_m
-    uint64_t B_copy[PencilSchedule::kMaxH];
-    for (uint32_t r = 0u; r < R_act; ++r) B_copy[r] = B_mat[r];
-
+    // Branchless Gauss-Jordan on B_copy (R_act x m) -> L_top * B = I_m
     for (uint32_t col = 0u; col < m; ++col) {
+        const uint64_t cbit = uint64_t{1u} << col;
         uint32_t piv = R_act;
         for (uint32_t r = col; r < R_act; ++r) {
-            if (((B_copy[r] >> col) & 1u) != 0u) {
+            if ((B_copy[r] & cbit) != 0u) {
                 piv = r;
                 break;
             }
         }
-        if (piv == R_act) return false;  // Should be impossible since B has full rank
+        if (piv == R_act) return false;
         if (piv != col) {
             const uint64_t tb = B_copy[col]; B_copy[col] = B_copy[piv]; B_copy[piv] = tb;
             const uint64_t tl = inv_L_orig[col]; inv_L_orig[col] = inv_L_orig[piv]; inv_L_orig[piv] = tl;
         }
-        for (uint32_t r = 0u; r < R_act; ++r) {
-            if (r != col && ((B_copy[r] >> col) & 1u) != 0u) {
-                B_copy[r] ^= B_copy[col];
-                inv_L_orig[r] ^= inv_L_orig[col];
-            }
+        const uint64_t pb = B_copy[col];
+        const uint64_t pl = inv_L_orig[col];
+        for (uint32_t r = 0u; r < col; ++r) {
+            const uint64_t mx = 0u - ((B_copy[r] >> col) & 1u);
+            B_copy[r] ^= (pb & mx);
+            inv_L_orig[r] ^= (pl & mx);
+        }
+        for (uint32_t r = col + 1u; r < R_act; ++r) {
+            const uint64_t mx = 0u - ((B_copy[r] >> col) & 1u);
+            B_copy[r] ^= (pb & mx);
+            inv_L_orig[r] ^= (pl & mx);
         }
     }
 
-    // Map original row index -> A_mat row index to compute T_rows = L_top * A_active
-    uint64_t orig_row_A[PencilSchedule::kMaxH];
-    std::memset(orig_row_A, 0, sizeof(orig_row_A));
-    {
-        uint32_t idx = 0u;
-        uint64_t tmp = active_rows;
-        while (tmp != 0u) {
-            const uint32_t r = portable_ctz64(tmp);
-            tmp &= (tmp - 1u);
-            orig_row_A[r] = A_mat[idx++];
-        }
-    }
-
-    uint64_t T_rows[PencilSchedule::kMaxH];
+    // Compute T_rows = L_top * A_active and transpose ONCE into T_cols (ZERO popcounts in Krylov!)
+    uint64_t T_cols[64] = {};
     for (uint32_t i = 0u; i < m; ++i) {
         uint64_t tr = 0u;
         uint64_t lm = inv_L_orig[i];
         while (lm != 0u) {
             const uint32_t r = portable_ctz64(lm);
             lm &= (lm - 1u);
-            tr ^= orig_row_A[r];
+            tr ^= A_pack[r];
         }
-        T_rows[i] = tr;
+        T_cols[i] = tr;
     }
+    transpose_64x64(T_cols);  // Now T_cols[c] = column c of T!
 
-    // Step 3: Cyclic Krylov decomposition of T_rows (m x m)
+    // Step 3: Cyclic Krylov decomposition of T using column-XOR matvec (8x faster than SWAR popcount!)
     auto mat_vec_f2 = [&](uint64_t v) noexcept -> uint64_t {
         uint64_t res = 0u;
-        for (uint32_t r = 0u; r < m; ++r) {
-            if ((portable_popcount64(T_rows[r] & v) & 1u) != 0u) {
-                res |= (uint64_t{1u} << r);
-            }
+        while (v != 0u) {
+            const uint32_t c = portable_ctz64(v);
+            v &= (v - 1u);
+            res ^= T_cols[c];
         }
         return res;
     };
 
-    uint64_t basis[PencilSchedule::kMaxH];
+    uint64_t basis[64] = {};
     uint64_t ech_rv[PencilSchedule::kMaxH];
     uint64_t ech_cm[PencilSchedule::kMaxH];
-    uint8_t  ech_has[PencilSchedule::kMaxH];
-    std::memset(ech_has, 0, sizeof(ech_has));
+    uint64_t ech_mask = 0u;
 
     auto sift = [&](uint64_t v, uint64_t* out_cm) noexcept -> uint64_t {
         uint64_t cm = 0u;
         uint64_t rem = v;
         while (rem != 0u) {
             const uint32_t lb = portable_bit_length64(rem) - 1u;
-            if (ech_has[lb] == 0u) break;
+            if (((ech_mask >> lb) & 1u) == 0u) break;
             rem ^= ech_rv[lb];
             cm ^= ech_cm[lb];
         }
@@ -1196,7 +1357,6 @@ bool compile_pencil_schedule(const uint64_t* A_rows,
             const uint64_t rem = sift(cur, &cm);
             if (rem == 0u) {
                 const uint32_t len = basis_len - start;
-                // Evaluate monic char poly p(theta) = theta^len + sum_{j=0}^{len-1} a_j theta^j
                 uint64_t p_val = 1u;
                 for (uint32_t j = len; j > 0u; --j) {
                     const uint64_t aj = (cm >> (start + j - 1u)) & 1u;
@@ -1215,33 +1375,27 @@ bool compile_pencil_schedule(const uint64_t* A_rows,
             const uint32_t idx = basis_len++;
             basis[idx] = cur;
             const uint32_t lb = portable_bit_length64(rem) - 1u;
-            ech_has[lb] = 1u;
+            ech_mask |= (uint64_t{1u} << lb);
             ech_rv[lb] = rem;
             ech_cm[lb] = cm ^ (uint64_t{1u} << idx);
             cur = mat_vec_f2(cur);
         }
     }
 
-    // Invert W (row r of W has bit c iff (basis[c] >> r) & 1)
-    uint64_t W_rows[PencilSchedule::kMaxH];
+    // Invert W via SWAR 64x64 transpose + branchless Gauss-Jordan
+    transpose_64x64(basis);  // basis[r] is now W_rows[r]!
     uint64_t W_copy[PencilSchedule::kMaxH];
     uint64_t W_inv[PencilSchedule::kMaxH];
     for (uint32_t r = 0u; r < m; ++r) {
-        uint64_t row_m = 0u;
-        for (uint32_t c = 0u; c < m; ++c) {
-            if (((basis[c] >> r) & 1u) != 0u) {
-                row_m |= (uint64_t{1u} << c);
-            }
-        }
-        W_rows[r] = row_m;
-        W_copy[r] = row_m;
+        W_copy[r] = basis[r];
         W_inv[r]  = uint64_t{1u} << r;
     }
 
     for (uint32_t col = 0u; col < m; ++col) {
+        const uint64_t cbit = uint64_t{1u} << col;
         uint32_t piv = m;
         for (uint32_t r = col; r < m; ++r) {
-            if (((W_copy[r] >> col) & 1u) != 0u) {
+            if ((W_copy[r] & cbit) != 0u) {
                 piv = r;
                 break;
             }
@@ -1251,11 +1405,17 @@ bool compile_pencil_schedule(const uint64_t* A_rows,
             const uint64_t tw = W_copy[col]; W_copy[col] = W_copy[piv]; W_copy[piv] = tw;
             const uint64_t ti = W_inv[col];  W_inv[col]  = W_inv[piv];  W_inv[piv]  = ti;
         }
-        for (uint32_t r = 0u; r < m; ++r) {
-            if (r != col && ((W_copy[r] >> col) & 1u) != 0u) {
-                W_copy[r] ^= W_copy[col];
-                W_inv[r]  ^= W_inv[col];
-            }
+        const uint64_t pw = W_copy[col];
+        const uint64_t pi = W_inv[col];
+        for (uint32_t r = 0u; r < col; ++r) {
+            const uint64_t mx = 0u - ((W_copy[r] >> col) & 1u);
+            W_copy[r] ^= (pw & mx);
+            W_inv[r]  ^= (pi & mx);
+        }
+        for (uint32_t r = col + 1u; r < m; ++r) {
+            const uint64_t mx = 0u - ((W_copy[r] >> col) & 1u);
+            W_copy[r] ^= (pw & mx);
+            W_inv[r]  ^= (pi & mx);
         }
     }
 
@@ -1269,13 +1429,44 @@ bool compile_pencil_schedule(const uint64_t* A_rows,
             fused_L ^= inv_L_orig[i];
         }
         out->row_map[num_rec + j] = fused_L;
-        out->col_map[num_rec + j] = W_rows[j];
+        out->col_map[num_rec + j] = basis[j];
     }
 
     out->num_chains = static_cast<uint8_t>(num_chains);
     out->total_shifts = static_cast<uint16_t>(total_shifts);
     out->valid = 1u;
     return true;
+}
+
+void pack_pencil_gfni_panels(const PencilSchedule& sched,
+                             const uint64_t* orig_A,
+                             const uint64_t* orig_B,
+                             PencilGfniPanels* out) noexcept {
+    if (out == nullptr) return;
+    if (sched.valid == 0u || sched.f_cols == 0u || sched.h_rows > PencilSchedule::kMaxH) {
+        out->valid = 0u;
+        return;
+    }
+    const uint32_t h = sched.h_rows;
+    const uint32_t f = sched.f_cols;
+    const uint32_t num_rec = sched.num_rec;
+    const uint32_t m = sched.core_dim;
+    out->h_blk = static_cast<uint8_t>((h + 7u) / 8u);
+    out->m_blk = static_cast<uint8_t>((m + 7u) / 8u);
+    out->f_blk = static_cast<uint8_t>((f + 7u) / 8u);
+    out->pad = 0u;
+
+    if (m > 0u) {
+        pack_u64_rows_to_gfni_panels(sched.row_map + num_rec, m, h, out->L_panels);
+        uint64_t w_final[PencilSchedule::kMaxH] = {};
+        for (uint32_t j = 0u; j < m; ++j) {
+            w_final[sched.core_col_map[j]] = sched.col_map[num_rec + j];
+        }
+        pack_u64_rows_to_gfni_panels(w_final, f, m, out->W_panels);
+    }
+    pack_u64_rows_to_gfni_panels(orig_A, h, f, out->A_panels);
+    pack_u64_rows_to_gfni_panels(orig_B, h, f, out->B_panels);
+    out->valid = 1u;
 }
 
 bool execute_pencil_schedule_64(const PencilSchedule& sched,
@@ -1334,48 +1525,53 @@ struct CompiledPcSystem {
     const uint16_t* res5_cols;
     const uint16_t* piv_run_lens;
     uint32_t num_piv_runs;
+    uint8_t  reindexed_d_stripe;
 };
 
-inline SparseStripPlan make_pc_strip_plan(const PcParams& pm, const CompiledPcSystem& sys) noexcept {
+inline SparseStripPlan make_pc_strip_plan(const PcParams& pm,
+                                          const CompiledPcSystem& sys,
+                                          const PencilGfniPanels* pen_panels = nullptr) noexcept {
     SparseStripPlan sp{};
-    sp.C            = sys.C;
-    sp.O            = sys.O;
-    sp.rx_offsets   = nullptr;
-    sp.rx_supp      = sys.rx_supp;
-    sp.pre_offsets  = sys.precode_offsets;
-    sp.pre_cols     = sys.precode_cols;
-    sp.piv_cols     = sys.piv_cols;
-    sp.free_cols    = sys.free_cols;
-    sp.tag_coords_3 = sys.tag_coords_3;
-    sp.Q_top_panels = sys.Q_top_panels;
-    sp.Q_bot_panels = sys.Q_bot_panels;
-    sp.Y_panels     = sys.Y_panels;
-    sp.U_p_panels   = sys.U_p_panels;
-    sp.R_panels     = sys.R_panels;
-    sp.pencil       = sys.pencil;
-    sp.orig_A       = sys.orig_A;
-    sp.orig_B       = sys.orig_B;
-    sp.n            = pm.n;
-    sp.pkt_count    = sys.pkt_count;
-    sp.max_supp_deg = pm.max_supp_deg;
-    sp.p0           = sys.p0;
-    sp.u            = sys.u;
-    sp.q            = sys.q;
-    sp.rank_r       = sys.rank_r;
-    sp.free_f       = sys.free_f;
-    sp.q_chk        = sys.q_chk;
-    sp.r_blk        = sys.r_blk;
-    sp.q_blk        = sys.q_blk;
-    sp.f_blk        = sys.f_blk;
-    sp.chk_blk      = sys.chk_blk;
-    sp.m            = pm.tag_m;
-    sp.m3_blk       = sys.m3_blk;
-    sp.h            = pm.h;
-    sp.h2_blk       = (2u * pm.h) / 8u;
-    sp.piv4_cols    = sys.piv4_cols;
-    sp.res5_cols    = sys.res5_cols;
-    sp.piv_run_lens = sys.piv_run_lens;
-    sp.num_piv_runs = sys.num_piv_runs;
+    sp.C                  = sys.C;
+    sp.O                  = sys.O;
+    sp.rx_offsets         = nullptr;
+    sp.rx_supp            = sys.rx_supp;
+    sp.pre_offsets        = sys.precode_offsets;
+    sp.pre_cols           = sys.precode_cols;
+    sp.piv_cols           = sys.piv_cols;
+    sp.free_cols          = sys.free_cols;
+    sp.tag_coords_3       = sys.tag_coords_3;
+    sp.Q_top_panels       = sys.Q_top_panels;
+    sp.Q_bot_panels       = sys.Q_bot_panels;
+    sp.Y_panels           = sys.Y_panels;
+    sp.U_p_panels         = sys.U_p_panels;
+    sp.R_panels           = sys.R_panels;
+    sp.pencil             = sys.pencil;
+    sp.orig_A             = sys.orig_A;
+    sp.orig_B             = sys.orig_B;
+    sp.n                  = pm.n;
+    sp.pkt_count          = sys.pkt_count;
+    sp.max_supp_deg       = pm.max_supp_deg;
+    sp.p0                 = sys.p0;
+    sp.u                  = sys.u;
+    sp.q                  = sys.q;
+    sp.rank_r             = sys.rank_r;
+    sp.free_f             = sys.free_f;
+    sp.q_chk              = sys.q_chk;
+    sp.r_blk              = sys.r_blk;
+    sp.q_blk              = sys.q_blk;
+    sp.f_blk              = sys.f_blk;
+    sp.chk_blk            = sys.chk_blk;
+    sp.m                  = pm.tag_m;
+    sp.m3_blk             = sys.m3_blk;
+    sp.h                  = pm.h;
+    sp.h2_blk             = (2u * pm.h) / 8u;
+    sp.piv4_cols          = sys.piv4_cols;
+    sp.res5_cols          = sys.res5_cols;
+    sp.piv_run_lens       = sys.piv_run_lens;
+    sp.num_piv_runs       = sys.num_piv_runs;
+    sp.pencil_panels      = pen_panels;
+    sp.reindexed_d_stripe = sys.reindexed_d_stripe;
     return sp;
 }
 
@@ -1441,15 +1637,41 @@ int32_t compile_pc_system(const PcParams& pm,
         if (sys->tag_coords_3 == nullptr) return kStatusWorkspaceTooSmall;
         if (pm.tag_dim == 2u) {
             const uint32_t m = pm.tag_m;
-            for (size_t c = 0u; c < n; ++c) {
-                const uint32_t x = static_cast<uint32_t>(latin_tmp[c]);
-                const uint32_t r0 = x / m;
-                const uint32_t r1 = x - r0 * m;
-                uint32_t r2 = r0 + r1;
-                if (r2 >= m) r2 -= m;
-                sys->tag_coords_3[c * 3u + 0u] = static_cast<uint8_t>(r0);
-                sys->tag_coords_3[c * 3u + 1u] = static_cast<uint8_t>(r1);
-                sys->tag_coords_3[c * 3u + 2u] = static_cast<uint8_t>(r2);
+            if (m == 87u) {
+                // Exact division-free reciprocal for m=87 (0 <= x < 7569): 87*6027 = 524288+61
+                for (size_t c = 0u; c < n; ++c) {
+                    const uint32_t x = static_cast<uint32_t>(latin_tmp[c]);
+                    const uint32_t r0 = (x * 6027u) >> 19u;
+                    const uint32_t r1 = x - r0 * 87u;
+                    uint32_t r2 = r0 + r1;
+                    if (r2 >= 87u) r2 -= 87u;
+                    sys->tag_coords_3[c * 3u + 0u] = static_cast<uint8_t>(r0);
+                    sys->tag_coords_3[c * 3u + 1u] = static_cast<uint8_t>(r1);
+                    sys->tag_coords_3[c * 3u + 2u] = static_cast<uint8_t>(r2);
+                }
+            } else if (m == 67u) {
+                // Exact division-free reciprocal for m=67 (0 <= x < 4489): 67*3913 = 262144+27
+                for (size_t c = 0u; c < n; ++c) {
+                    const uint32_t x = static_cast<uint32_t>(latin_tmp[c]);
+                    const uint32_t r0 = (x * 3913u) >> 18u;
+                    const uint32_t r1 = x - r0 * 67u;
+                    uint32_t r2 = r0 + r1;
+                    if (r2 >= 67u) r2 -= 67u;
+                    sys->tag_coords_3[c * 3u + 0u] = static_cast<uint8_t>(r0);
+                    sys->tag_coords_3[c * 3u + 1u] = static_cast<uint8_t>(r1);
+                    sys->tag_coords_3[c * 3u + 2u] = static_cast<uint8_t>(r2);
+                }
+            } else {
+                for (size_t c = 0u; c < n; ++c) {
+                    const uint32_t x = static_cast<uint32_t>(latin_tmp[c]);
+                    const uint32_t r0 = x / m;
+                    const uint32_t r1 = x - r0 * m;
+                    uint32_t r2 = r0 + r1;
+                    if (r2 >= m) r2 -= m;
+                    sys->tag_coords_3[c * 3u + 0u] = static_cast<uint8_t>(r0);
+                    sys->tag_coords_3[c * 3u + 1u] = static_cast<uint8_t>(r1);
+                    sys->tag_coords_3[c * 3u + 2u] = static_cast<uint8_t>(r2);
+                }
             }
         } else {
             sys->tag_coords_3 = static_cast<uint8_t*>(
@@ -1497,29 +1719,62 @@ int32_t compile_pc_system(const PcParams& pm,
     sys->m3_blk = m3_blk;
 
     // Pre-swap piv_col to the LAST slot of each pivot row (eliminates ALL `c != piv_col` branches!)
-    for (uint32_t step = 0u; step < p0; ++step) {
-        const uint16_t piv_col = sys->C[step];
-        const uint16_t row = sys->O[step];
-        uint16_t* cols_mut = nullptr;
-        uint32_t rlen = 0u;
-        if (row < pkt_count) {
-            cols_mut = sys->rx_supp + static_cast<size_t>(row) * pm.max_supp_deg;
-            rlen = (pm.max_supp_deg == 5u) ? 5u : ((cols_mut[5] == 0xFFFFu) ? 5u : 6u);
-        } else {
-            const uint32_t pr = row - pkt_count;
-            const uint32_t beg = sys->precode_offsets[pr];
-            const uint32_t end = sys->precode_offsets[pr + 1u];
-            cols_mut = sys->precode_cols + beg;
-            rlen = end - beg;
+    if (pm.max_supp_deg == 5u) {
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint16_t piv_col = sys->C[step];
+            const uint16_t row = sys->O[step];
+            if (row < pkt_count) {
+                uint16_t* cs = sys->rx_supp + static_cast<size_t>(row) * 5u;
+                const uint16_t last_v = cs[4];
+                if (last_v != piv_col) {
+                    if (cs[0] == piv_col)      { cs[0] = last_v; cs[4] = piv_col; }
+                    else if (cs[1] == piv_col) { cs[1] = last_v; cs[4] = piv_col; }
+                    else if (cs[2] == piv_col) { cs[2] = last_v; cs[4] = piv_col; }
+                    else                       { cs[3] = last_v; cs[4] = piv_col; }
+                }
+            } else {
+                const uint32_t pr = row - pkt_count;
+                const uint32_t beg = sys->precode_offsets[pr];
+                const uint32_t end = sys->precode_offsets[pr + 1u];
+                if (end > beg) {
+                    const uint32_t last = end - 1u;
+                    if (sys->precode_cols[last] != piv_col) {
+                        for (uint32_t idx = beg; idx < last; ++idx) {
+                            if (sys->precode_cols[idx] == piv_col) {
+                                sys->precode_cols[idx] = sys->precode_cols[last];
+                                sys->precode_cols[last] = piv_col;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if (rlen > 0u) {
-            const uint32_t last = rlen - 1u;
-            for (uint32_t t = 0u; t < last; ++t) {
-                if (cols_mut[t] == piv_col) {
-                    const uint16_t tmp = cols_mut[last];
-                    cols_mut[last] = piv_col;
-                    cols_mut[t] = tmp;
-                    break;
+    } else {
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint16_t piv_col = sys->C[step];
+            const uint16_t row = sys->O[step];
+            uint16_t* cols_mut = nullptr;
+            uint32_t rlen = 0u;
+            if (row < pkt_count) {
+                cols_mut = sys->rx_supp + static_cast<size_t>(row) * pm.max_supp_deg;
+                rlen = (cols_mut[5] == 0xFFFFu) ? 5u : 6u;
+            } else {
+                const uint32_t pr = row - pkt_count;
+                const uint32_t beg = sys->precode_offsets[pr];
+                const uint32_t end = sys->precode_offsets[pr + 1u];
+                cols_mut = sys->precode_cols + beg;
+                rlen = end - beg;
+            }
+            if (rlen > 0u) {
+                const uint32_t last = rlen - 1u;
+                for (uint32_t t = 0u; t < last; ++t) {
+                    if (cols_mut[t] == piv_col) {
+                        const uint16_t tmp = cols_mut[last];
+                        cols_mut[last] = piv_col;
+                        cols_mut[t] = tmp;
+                        break;
+                    }
                 }
             }
         }
@@ -1559,96 +1814,17 @@ int32_t compile_pc_system(const PcParams& pm,
         // Free F immediately! (H_aug remains live at after_prefix_mark.)
         arena->rewind(after_h_mark);
 
-        // M4RI 4-column nibble-sweep RREF on H_aug
-        uint64_t* m4ri_tbl = arena->alloc<uint64_t>(size_t{16u} * row_words);
+        // Coarse-grained SIMD M4RI RREF on H_aug (6-bit Gray code if 64 rows fit in slack, else 4-bit!)
+        const size_t need_64 = align_up_64(size_t{64u} * row_words * sizeof(uint64_t)) + align_up_64(u);
+        const uint32_t tbl_entries = (arena->remaining() >= need_64) ? 64u : 16u;
+        uint64_t* m4ri_tbl = arena->alloc<uint64_t>(static_cast<size_t>(tbl_entries) * row_words);
         uint8_t*  is_piv   = arena->alloc<uint8_t>(u);
         if (m4ri_tbl == nullptr || is_piv == nullptr) {
             arena->rewind(after_prefix_mark);
             return kStatusWorkspaceTooSmall;
         }
         std::memset(is_piv, 0, u);
-        rank_r = 0u;
-        uint32_t col = 0u;
-        const size_t row_bytes_u64 = static_cast<size_t>(row_words) * sizeof(uint64_t);
-        while (col < u && rank_r < q) {
-            uint32_t blk_cols[4] = {0u, 0u, 0u, 0u};
-            uint32_t blk_cnt = 0u;
-            const uint32_t blk_row_start = rank_r;
-
-            while (col < u && rank_r < q && blk_cnt < 4u) {
-                const uint32_t cw = col >> 6u;
-                const uint64_t cb = uint64_t{1u} << (col & 63u);
-
-                uint32_t piv = q;
-                for (uint32_t r = rank_r; r < q; ++r) {
-                    const uint64_t* rr = H_aug + static_cast<size_t>(r) * row_words;
-                    uint64_t bit_val = (rr[cw] & cb) ? 1u : 0u;
-                    for (uint32_t p = 0u; p < blk_cnt; ++p) {
-                        const uint32_t pc = blk_cols[p];
-                        if ((rr[pc >> 6u] & (uint64_t{1u} << (pc & 63u))) != 0u) {
-                            const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + p) * row_words;
-                            if ((pr[cw] & cb) != 0u) {
-                                bit_val ^= 1u;
-                            }
-                        }
-                    }
-                    if (bit_val != 0u) {
-                        piv = r;
-                        break;
-                    }
-                }
-                if (piv == q) {
-                    ++col;
-                    continue;
-                }
-                if (piv != rank_r) {
-                    uint64_t* ra = H_aug + static_cast<size_t>(rank_r) * row_words;
-                    uint64_t* rb = H_aug + static_cast<size_t>(piv) * row_words;
-                    for (uint32_t w = 0u; w < row_words; ++w) {
-                        const uint64_t t = ra[w]; ra[w] = rb[w]; rb[w] = t;
-                    }
-                }
-                uint64_t* cur = H_aug + static_cast<size_t>(rank_r) * row_words;
-                for (uint32_t p = 0u; p < blk_cnt; ++p) {
-                    const uint32_t pc = blk_cols[p];
-                    if ((cur[pc >> 6u] & (uint64_t{1u} << (pc & 63u))) != 0u) {
-                        const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + p) * row_words;
-                        kt.xor_row(reinterpret_cast<uint8_t*>(cur),
-                                   reinterpret_cast<const uint8_t*>(pr), row_bytes_u64);
-                    }
-                }
-                for (uint32_t p = 0u; p < blk_cnt; ++p) {
-                    uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + p) * row_words;
-                    if ((pr[cw] & cb) != 0u) {
-                        kt.xor_row(reinterpret_cast<uint8_t*>(pr),
-                                   reinterpret_cast<const uint8_t*>(cur), row_bytes_u64);
-                    }
-                }
-                blk_cols[blk_cnt] = col;
-                sys->piv_cols[rank_r] = static_cast<uint16_t>(col);
-                is_piv[col] = 1u;
-                ++blk_cnt;
-                ++rank_r;
-                ++col;
-            }
-
-            if (blk_cnt == 0u) break;
-
-            std::memset(m4ri_tbl, 0, row_bytes_u64);
-            for (uint32_t b = 0u; b < blk_cnt; ++b) {
-                const uint32_t bit = uint32_t{1u} << b;
-                const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + b) * row_words;
-                for (uint32_t idx = 0u; idx < bit; ++idx) {
-                    const uint64_t* prev_t = m4ri_tbl + static_cast<size_t>(idx) * row_words;
-                    uint64_t* dst_t = m4ri_tbl + static_cast<size_t>(idx | bit) * row_words;
-                    kt.xor_row_copy(reinterpret_cast<uint8_t*>(dst_t),
-                                    reinterpret_cast<const uint8_t*>(prev_t),
-                                    reinterpret_cast<const uint8_t*>(pr), row_bytes_u64);
-                }
-            }
-
-            kt.m4ri_nibble_sweep(H_aug, m4ri_tbl, q, row_words, blk_row_start, blk_cnt, blk_cols);
-        }
+        rank_r = kt.m4ri_rref(H_aug, m4ri_tbl, tbl_entries, is_piv, sys->piv_cols, q, u, row_words);
 
         free_f = u - rank_r;
         sys->rank_r = rank_r;
@@ -1820,7 +1996,7 @@ int32_t compile_pc_system(const PcParams& pm,
         }
     }
 
-    // 7. Phase 3B: Reverse heavy-tag propagation TT[n] -> U_p_panels & 48 x f pencil (orig_A, orig_B)
+    // 7. Phase 3B: SIMD Reverse heavy-tag propagation TT[n] -> U_p_panels & 48 x f pencil (orig_A, orig_B)
     {
         const size_t mark_tt = arena->mark();
         Tag96* TT = arena->alloc<Tag96>(n);
@@ -1829,56 +2005,8 @@ int32_t compile_pc_system(const PcParams& pm,
             arena->rewind(mark_tt);
             return kStatusWorkspaceTooSmall;
         }
-        const uint32_t m = pm.tag_m;
-        const uint8_t* tc = sys->tag_coords_3;
-        for (uint32_t c = 0u; c < pm.n; ++c) {
-            const Tag96& t0 = tag_R_stack[tc[0]];
-            const Tag96& t1 = tag_R_stack[m + tc[1]];
-            const Tag96& t2 = tag_R_stack[2u * m + tc[2]];
-            TT[c] = Tag96{t0.a ^ t1.a ^ t2.a, t0.b ^ t1.b ^ t2.b};
-            tc += 3u;
-        }
-        if (pin.rx_offsets == nullptr && pm.max_supp_deg == 5u) {
-            for (uint32_t step = p0; step > 0u; --step) {
-                const uint32_t k_idx = step - 1u;
-                const uint16_t piv_col = sys->C[k_idx];
-                const uint16_t row = sys->O[k_idx];
-                const Tag96 tj = TT[piv_col];
-                if (row < pkt_count) {
-                    const uint16_t* cs = sys->rx_supp + static_cast<size_t>(row) * 5u;
-                    TT[cs[0]].a ^= tj.a; TT[cs[0]].b ^= tj.b;
-                    TT[cs[1]].a ^= tj.a; TT[cs[1]].b ^= tj.b;
-                    TT[cs[2]].a ^= tj.a; TT[cs[2]].b ^= tj.b;
-                    TT[cs[3]].a ^= tj.a; TT[cs[3]].b ^= tj.b;
-                } else {
-                    const uint32_t pr = row - pkt_count;
-                    const uint32_t beg = sys->precode_offsets[pr];
-                    const uint32_t end = sys->precode_offsets[pr + 1u];
-                    const uint32_t last = (end > beg) ? (end - 1u) : beg;
-                    for (uint32_t idx = beg; idx < last; ++idx) {
-                        const uint16_t c = sys->precode_cols[idx];
-                        TT[c].a ^= tj.a;
-                        TT[c].b ^= tj.b;
-                    }
-                }
-            }
-        } else {
-            for (uint32_t step = p0; step > 0u; --step) {
-                const uint32_t k_idx = step - 1u;
-                const uint16_t piv_col = sys->C[k_idx];
-                const uint16_t row = sys->O[k_idx];
-                const Tag96 tj = TT[piv_col];
-                const uint16_t* rcols = nullptr;
-                uint32_t rlen = 0u;
-                get_row_cols(pin, row, &rcols, &rlen);
-                const uint32_t non_piv = (rlen > 0u) ? (rlen - 1u) : 0u;
-                for (uint32_t t = 0u; t < non_piv; ++t) {
-                    const uint16_t c = rcols[t];
-                    TT[c].a ^= tj.a;
-                    TT[c].b ^= tj.b;
-                }
-            }
-        }
+        const SparseStripPlan tag_plan = make_pc_strip_plan(pm, *sys);
+        kt.reverse_tag_prop_96(&tag_plan, tag_R_stack, TT);
 
         // Gather contiguous TT_piv[0..rank_r-1] once (L1D-resident!)
         for (uint32_t i = 0u; i < sys->rank_r; ++i) {
@@ -1917,9 +2045,12 @@ int32_t compile_pc_system(const PcParams& pm,
         }
 
         // Accumulate 48 x free_f pencil columns via contiguous TT_piv + row-outer Y_panels walk
-        Tag96 pen_cols[48];
+        uint64_t pen_a[64] = {};
+        uint64_t pen_b[64] = {};
         for (uint32_t c = 0u; c < sys->free_f; ++c) {
-            pen_cols[c] = TT[sys->C[p0 + sys->free_cols[c]]];
+            const Tag96& t = TT[sys->C[p0 + sys->free_cols[c]]];
+            pen_a[c] = t.a;
+            pen_b[c] = t.b;
         }
         const uint32_t f_blk = sys->f_blk;
         for (uint32_t bi = 0u; bi < sys->r_blk; ++bi) {
@@ -1933,27 +2064,24 @@ int32_t compile_pc_system(const PcParams& pm,
                 for (uint32_t ri = 0u; ri < r_lim; ++ri) {
                     uint32_t rmask = static_cast<uint32_t>((mat >> ((7u - ri) * 8u)) & 0xFFu);
                     if (rmask == 0u) continue;
-                    const Tag96& tp = TT_piv[r_base + ri];
+                    const uint64_t ta = TT_piv[r_base + ri].a;
+                    const uint64_t tb = TT_piv[r_base + ri].b;
                     while (rmask != 0u) {
                         const uint32_t cj = portable_ctz64(rmask);
                         rmask &= (rmask - 1u);
-                        pen_cols[c_base + cj].a ^= tp.a;
-                        pen_cols[c_base + cj].b ^= tp.b;
+                        pen_a[c_base + cj] ^= ta;
+                        pen_b[c_base + cj] ^= tb;
                     }
                 }
             }
         }
         arena->rewind(mark_tt);
 
+        transpose_64x64(pen_a);
+        transpose_64x64(pen_b);
         for (uint32_t r = 0u; r < 48u; ++r) {
-            uint64_t am = 0u;
-            uint64_t bm = 0u;
-            for (uint32_t c = 0u; c < sys->free_f; ++c) {
-                if (((pen_cols[c].a >> r) & 1u) != 0u) am |= (uint64_t{1u} << c);
-                if (((pen_cols[c].b >> r) & 1u) != 0u) bm |= (uint64_t{1u} << c);
-            }
-            sys->orig_A[r] = am;
-            sys->orig_B[r] = bm;
+            sys->orig_A[r] = pen_a[r];
+            sys->orig_B[r] = pen_b[r];
         }
     }
 
@@ -1962,66 +2090,113 @@ int32_t compile_pc_system(const PcParams& pm,
         return kStatusNeedMorePackets;
     }
 
-    // 9. In-place reorder of deg-5 rx_supp into sequential O[0..M-1] pivot/residual tape (+0 B RAM!).
-    //    Only build for multi-strip payloads (row_bytes > 128 B) where amortization beats the copy!
-    if (build_pivot_tape && pm.max_supp_deg == 5u && pkt_count > 0u) {
-        uint32_t n_piv_pkt = 0u;
-        for (uint32_t step = 0u; step < p0; ++step) {
-            if (sys->O[step] < pkt_count) ++n_piv_pkt;
-        }
-        const uint32_t n_pre_piv = p0 - n_piv_pkt;
-        const uint32_t num_runs = n_pre_piv + 1u;
-        const uint32_t n_res_pkt = pkt_count - n_piv_pkt;
-        const size_t cap_u16 = static_cast<size_t>(pkt_count) * 5u;
-        const size_t need_u16 =
-            static_cast<size_t>(n_piv_pkt) * 4u + static_cast<size_t>(n_res_pkt) * 5u + num_runs;
-        if (need_u16 <= cap_u16) {
-            const size_t mark_ord = arena->mark();
-            uint16_t* tmp_rx = arena->alloc<uint16_t>(cap_u16);
-            if (tmp_rx != nullptr) {
-                std::memcpy(tmp_rx, sys->rx_supp, cap_u16 * sizeof(uint16_t));
-                uint16_t* piv4_base = sys->rx_supp;
-                uint16_t* res5_base = piv4_base + static_cast<size_t>(n_piv_pkt) * 4u;
-                uint16_t* runs_base = res5_base + static_cast<size_t>(n_res_pkt) * 5u;
-                uint16_t* p4 = piv4_base;
-                uint32_t run_idx = 0u;
-                uint32_t cur_run = 0u;
-                for (uint32_t step = 0u; step < p0; ++step) {
-                    const uint16_t row = sys->O[step];
-                    if (row < pkt_count) {
-                        const uint16_t* src = tmp_rx + static_cast<size_t>(row) * 5u;
-                        p4[0] = src[0];
-                        p4[1] = src[1];
-                        p4[2] = src[2];
-                        p4[3] = src[3];
-                        p4 += 4u;
-                        ++cur_run;
-                    } else {
-                        runs_base[run_idx++] = static_cast<uint16_t>(cur_run);
-                        cur_run = 0u;
-                    }
-                }
-                runs_base[run_idx++] = static_cast<uint16_t>(cur_run);
-                uint16_t* r5 = res5_base;
-                for (uint32_t m_idx = 0u; m_idx < q; ++m_idx) {
-                    const uint16_t row = sys->O[p0 + m_idx];
-                    if (row < pkt_count) {
-                        const uint16_t* src = tmp_rx + static_cast<size_t>(row) * 5u;
-                        r5[0] = src[0];
-                        r5[1] = src[1];
-                        r5[2] = src[2];
-                        r5[3] = src[3];
-                        r5[4] = src[4];
-                        r5 += 5u;
-                    }
-                }
-                arena->rewind(mark_ord);
-                sys->piv4_cols    = piv4_base;
-                sys->res5_cols    = res5_base;
-                sys->piv_run_lens = runs_base;
-                sys->num_piv_runs = run_idx;
+    // 9. Pivot-order d_stripe reindexing + in-place ordered deg-5 pivot tape (+0 B RAM!).
+    //    Reindexes d_stripe so pivot writes [0..p0-1] are 100% SEQUENTIAL, tag_coords_3[step*3] is
+    //    SEQUENTIAL, and all u inactive symbols live contiguously in L1D at [p0..n-1]!
+    //    col_to_slot[0..n-1] overwrites dead sys->C in-place so emit_cols remapping costs +0 B RAM!
+    if (build_pivot_tape && pkt_count > 0u) {
+        const size_t mark_ord = arena->mark();
+        uint16_t* col_to_slot = arena->alloc<uint16_t>(n);
+        uint8_t*  tmp_tc      = arena->alloc<uint8_t>(static_cast<size_t>(p0) * 3u);
+        if (col_to_slot != nullptr && tmp_tc != nullptr) {
+            for (uint32_t step = 0u; step < p0; ++step) {
+                col_to_slot[sys->C[step]] = static_cast<uint16_t>(step);
             }
+            for (uint32_t i = 0u; i < sys->rank_r; ++i) {
+                col_to_slot[sys->C[p0 + sys->piv_cols[i]]] = static_cast<uint16_t>(p0 + i);
+            }
+            for (uint32_t c = 0u; c < sys->free_f; ++c) {
+                col_to_slot[sys->C[p0 + sys->free_cols[c]]] = static_cast<uint16_t>(p0 + sys->rank_r + c);
+            }
+
+            // Permute tag_coords_3 into sequential step order [0..p0-1]
+            for (uint32_t step = 0u; step < p0; ++step) {
+                const uint32_t c = sys->C[step];
+                tmp_tc[static_cast<size_t>(step) * 3u + 0u] = sys->tag_coords_3[static_cast<size_t>(c) * 3u + 0u];
+                tmp_tc[static_cast<size_t>(step) * 3u + 1u] = sys->tag_coords_3[static_cast<size_t>(c) * 3u + 1u];
+                tmp_tc[static_cast<size_t>(step) * 3u + 2u] = sys->tag_coords_3[static_cast<size_t>(c) * 3u + 2u];
+            }
+            std::memcpy(sys->tag_coords_3, tmp_tc, static_cast<size_t>(p0) * 3u);
+
+            // Remap all precode_cols once in-place
+            const uint32_t pre_nnz_all = sys->precode_offsets[pm.s];
+            for (uint32_t idx = 0u; idx < pre_nnz_all; ++idx) {
+                sys->precode_cols[idx] = col_to_slot[sys->precode_cols[idx]];
+            }
+
+            if (pm.max_supp_deg == 5u) {
+                uint32_t n_piv_pkt = 0u;
+                for (uint32_t step = 0u; step < p0; ++step) {
+                    if (sys->O[step] < pkt_count) ++n_piv_pkt;
+                }
+                const uint32_t n_pre_piv = p0 - n_piv_pkt;
+                const uint32_t num_runs = n_pre_piv + 1u;
+                const uint32_t n_res_pkt = pkt_count - n_piv_pkt;
+                const size_t cap_u16 = static_cast<size_t>(pkt_count) * 5u;
+                const size_t need_u16 =
+                    static_cast<size_t>(n_piv_pkt) * 4u + static_cast<size_t>(n_res_pkt) * 5u + num_runs;
+                uint16_t* tmp_rx = (need_u16 <= cap_u16) ? arena->alloc<uint16_t>(cap_u16) : nullptr;
+                if (tmp_rx != nullptr) {
+                    std::memcpy(tmp_rx, sys->rx_supp, cap_u16 * sizeof(uint16_t));
+                    uint16_t* piv4_base = sys->rx_supp;
+                    uint16_t* res5_base = piv4_base + static_cast<size_t>(n_piv_pkt) * 4u;
+                    uint16_t* runs_base = res5_base + static_cast<size_t>(n_res_pkt) * 5u;
+                    uint16_t* p4 = piv4_base;
+                    uint32_t run_idx = 0u;
+                    uint32_t cur_run = 0u;
+                    for (uint32_t step = 0u; step < p0; ++step) {
+                        const uint16_t row = sys->O[step];
+                        if (row < pkt_count) {
+                            const uint16_t* src = tmp_rx + static_cast<size_t>(row) * 5u;
+                            p4[0] = col_to_slot[src[0]];
+                            p4[1] = col_to_slot[src[1]];
+                            p4[2] = col_to_slot[src[2]];
+                            p4[3] = col_to_slot[src[3]];
+                            p4 += 4u;
+                            ++cur_run;
+                        } else {
+                            runs_base[run_idx++] = static_cast<uint16_t>(cur_run);
+                            cur_run = 0u;
+                        }
+                    }
+                    runs_base[run_idx++] = static_cast<uint16_t>(cur_run);
+                    uint16_t* r5 = res5_base;
+                    for (uint32_t m_idx = 0u; m_idx < q; ++m_idx) {
+                        const uint16_t row = sys->O[p0 + m_idx];
+                        if (row < pkt_count) {
+                            const uint16_t* src = tmp_rx + static_cast<size_t>(row) * 5u;
+                            r5[0] = col_to_slot[src[0]];
+                            r5[1] = col_to_slot[src[1]];
+                            r5[2] = col_to_slot[src[2]];
+                            r5[3] = col_to_slot[src[3]];
+                            r5[4] = col_to_slot[src[4]];
+                            r5 += 5u;
+                        }
+                    }
+                    sys->piv4_cols    = piv4_base;
+                    sys->res5_cols    = res5_base;
+                    sys->piv_run_lens = runs_base;
+                    sys->num_piv_runs = run_idx;
+                } else {
+                    for (size_t i = 0u; i < cap_u16; ++i) {
+                        sys->rx_supp[i] = col_to_slot[sys->rx_supp[i]];
+                    }
+                }
+            } else {
+                const size_t cap_u16 = static_cast<size_t>(pkt_count) * pm.max_supp_deg;
+                for (size_t i = 0u; i < cap_u16; ++i) {
+                    const uint16_t c = sys->rx_supp[i];
+                    if (c != 0xFFFFu) {
+                        sys->rx_supp[i] = col_to_slot[c];
+                    }
+                }
+            }
+
+            // Overwrite dead sys->C with col_to_slot[0..n-1] (+0 B RAM!)
+            std::memcpy(sys->C, col_to_slot, n * sizeof(uint16_t));
+            sys->reindexed_d_stripe = 1u;
         }
+        arena->rewind(mark_ord);
     }
 
     return kStatusOk;
@@ -2197,32 +2372,57 @@ int32_t pc_encode_block_internal(const Options& opts,
         }
     }
 
+    // Validate src_ptrs and out_repairs with O(1) bounding-box metadata checks + exact fallback
+    const uintptr_t max_valid_lo = UINTPTR_MAX - row_bytes;
+    uintptr_t s_min = UINTPTR_MAX, s_max = 0u;
     for (uint32_t i = 0u; i < pm.k; ++i) {
-        if (src_ptrs[i] == nullptr || !span_valid(src_ptrs[i], row_bytes) ||
-            ranges_overlap(workspace, workspace_bytes, src_ptrs[i], row_bytes)) {
-            return kStatusInvalidArgument;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(src_ptrs[i]);
+        if (lo == 0u || lo > max_valid_lo) return kStatusInvalidArgument;
+        if (lo < s_min) s_min = lo;
+        if (lo > s_max) s_max = lo;
+    }
+    if (s_min <= s_max &&
+        ranges_overlap(reinterpret_cast<const void*>(s_min), (s_max - s_min) + row_bytes,
+                       workspace, workspace_bytes)) {
+        for (uint32_t i = 0u; i < pm.k; ++i) {
+            if (ranges_overlap(workspace, workspace_bytes, src_ptrs[i], row_bytes)) {
+                return kStatusInvalidArgument;
+            }
         }
     }
+
+    uintptr_t r_min = UINTPTR_MAX, r_max = 0u;
     for (size_t r = 0u; r < repair_count; ++r) {
         if (repair_ids[r] < pm.k) return kStatusInvalidArgument;
-        if (out_repairs[r] == nullptr || !span_valid(out_repairs[r], row_bytes) ||
-            ranges_overlap(workspace, workspace_bytes, out_repairs[r], row_bytes)) {
-            return kStatusInvalidArgument;
-        }
-        // Output repair buffers must not alias opts, src_ptrs table, repair_ids, or out_repairs table
-        if (ranges_overlap(out_repairs[r], row_bytes, src_ptrs, src_tbl_bytes) ||
-            ranges_overlap(out_repairs[r], row_bytes, repair_ids, rid_bytes) ||
-            ranges_overlap(out_repairs[r], row_bytes, out_repairs, out_tbl_bytes) ||
-            (caller_opts != nullptr &&
-             ranges_overlap(out_repairs[r], row_bytes, caller_opts, kV2OptionsSize))) {
-            return kStatusInvalidArgument;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(out_repairs[r]);
+        if (lo == 0u || lo > max_valid_lo) return kStatusInvalidArgument;
+        if (lo < r_min) r_min = lo;
+        if (lo > r_max) r_max = lo;
+    }
+    if (repair_count == 0u) return kStatusOk;
+    {
+        const void* r_box = reinterpret_cast<const void*>(r_min);
+        const size_t r_box_len = (r_max - r_min) + row_bytes;
+        const bool chk_ws   = ranges_overlap(r_box, r_box_len, workspace, workspace_bytes);
+        const bool chk_src  = ranges_overlap(r_box, r_box_len, src_ptrs, src_tbl_bytes);
+        const bool chk_rid  = ranges_overlap(r_box, r_box_len, repair_ids, rid_bytes);
+        const bool chk_out  = ranges_overlap(r_box, r_box_len, out_repairs, out_tbl_bytes);
+        const bool chk_opts = (caller_opts != nullptr) &&
+                              ranges_overlap(r_box, r_box_len, caller_opts, kV2OptionsSize);
+        if (chk_ws || chk_src || chk_rid || chk_out || chk_opts) {
+            for (size_t r = 0u; r < repair_count; ++r) {
+                if ((chk_ws   && ranges_overlap(workspace, workspace_bytes, out_repairs[r], row_bytes)) ||
+                    (chk_src  && ranges_overlap(out_repairs[r], row_bytes, src_ptrs, src_tbl_bytes)) ||
+                    (chk_rid  && ranges_overlap(out_repairs[r], row_bytes, repair_ids, rid_bytes)) ||
+                    (chk_out  && ranges_overlap(out_repairs[r], row_bytes, out_repairs, out_tbl_bytes)) ||
+                    (chk_opts && ranges_overlap(out_repairs[r], row_bytes, caller_opts, kV2OptionsSize))) {
+                    return kStatusInvalidArgument;
+                }
+            }
         }
     }
 
-    if (repair_count == 0u) return kStatusOk;
-
-    // Pairwise-disjoint check on out_repairs and out_repairs vs src_ptrs (using workspace scratch,
-    // falling back unconditionally to exact quadratic scan if repair_count exceeds arena scratch).
+    // Pairwise-disjoint check on out_repairs and out_repairs vs src_ptrs (O(N) radix sort fast path!)
     {
         BumpArena pre_arena;
         pre_arena.init(workspace, workspace_bytes);
@@ -2245,27 +2445,31 @@ int32_t pc_encode_block_internal(const Options& opts,
                 rep_e[r] = AddrEntry{lo, static_cast<uint32_t>(r), 0u};
                 if (r > 0u && lo < rep_e[r - 1u].lo + row_bytes) r_sorted = false;
             }
-            if (!s_sorted) {
-                heapsort_addr_entries(src_e, pm.k);
-            }
             if (!r_sorted) {
-                heapsort_addr_entries(rep_e, repair_count);
+                sort_addr_entries_fast(rep_e, repair_count, &pre_arena);
                 for (size_t r = 1u; r < repair_count; ++r) {
                     if (rep_e[r].lo < rep_e[r - 1u].lo + row_bytes) {
                         return kStatusInvalidArgument;
                     }
                 }
             }
-            size_t si = 0u, ri = 0u;
-            while (si < pm.k && ri < repair_count) {
-                const uintptr_t s_lo = src_e[si].lo;
-                const uintptr_t r_lo = rep_e[ri].lo;
-                if (s_lo + row_bytes <= r_lo) {
-                    ++si;
-                } else if (r_lo + row_bytes <= s_lo) {
-                    ++ri;
-                } else {
-                    return kStatusInvalidArgument;
+            // Skip src sort + merge completely when src and repair bounding boxes are disjoint!
+            if (ranges_overlap(reinterpret_cast<const void*>(s_min), (s_max - s_min) + row_bytes,
+                               reinterpret_cast<const void*>(r_min), (r_max - r_min) + row_bytes)) {
+                if (!s_sorted) {
+                    sort_addr_entries_fast(src_e, pm.k, &pre_arena);
+                }
+                size_t si = 0u, ri = 0u;
+                while (si < pm.k && ri < repair_count) {
+                    const uintptr_t s_lo = src_e[si].lo;
+                    const uintptr_t r_lo = rep_e[ri].lo;
+                    if (s_lo + row_bytes <= r_lo) {
+                        ++si;
+                    } else if (r_lo + row_bytes <= s_lo) {
+                        ++ri;
+                    } else {
+                        return kStatusInvalidArgument;
+                    }
                 }
             }
         } else {
@@ -2292,7 +2496,7 @@ int32_t pc_encode_block_internal(const Options& opts,
 
     CompiledPcSystem sys{};
     const int32_t crc = compile_pc_system(pm, keys, *kt, eff_u_cap, nullptr, pm.k,
-                                          row_bytes > 128u, &arena, &sys);
+                                          row_bytes > 64u, &arena, &sys);
     if (crc != kStatusOk) {
         return (crc == kStatusNeedMorePackets) ? kStatusInternalError : crc;
     }
@@ -2333,6 +2537,18 @@ int32_t pc_encode_block_internal(const Options& opts,
     if (cached_cnt > 0u) {
         const int32_t src = sample_pc_support_batch(pm, keys, *kt, repair_ids, 0u, cached_cnt, emit_cols);
         if (src != kStatusOk) return src;
+        if (sys.reindexed_d_stripe != 0u) {
+            const uint16_t* c2s = sys.C;
+            const size_t total_u16 = cached_cnt * pm.max_supp_deg;
+            if (pm.max_supp_deg == 5u) {
+                for (size_t i = 0u; i < total_u16; ++i) emit_cols[i] = c2s[emit_cols[i]];
+            } else {
+                for (size_t i = 0u; i < total_u16; ++i) {
+                    const uint16_t c = emit_cols[i];
+                    if (c != 0xFFFFu) emit_cols[i] = c2s[c];
+                }
+            }
+        }
     }
     if (repair_count > cached_cnt) {
         constexpr size_t kChkChunk = 64u;
@@ -2346,8 +2562,16 @@ int32_t pc_encode_block_internal(const Options& opts,
         }
     }
 
+    // Pre-pack stack-resident 8x8 GFNI pencil panels (+0 B workspace RAM!) for multi-strip packets
+    PencilGfniPanels pen_panels{};
+    const PencilGfniPanels* pen_ptr = nullptr;
+    if (sys.free_f > 0u && row_bytes > 64u) {
+        pack_pencil_gfni_panels(*sys.pencil, sys.orig_A, sys.orig_B, &pen_panels);
+        if (pen_panels.valid != 0u) pen_ptr = &pen_panels;
+    }
+
     // Striped 64-byte solve + batched SIMD emit of all repair_count packets!
-    const SparseStripPlan sp = make_pc_strip_plan(pm, sys);
+    const SparseStripPlan sp = make_pc_strip_plan(pm, sys, pen_ptr);
     for (size_t off = 0u; off < row_bytes; off += 64u) {
         const size_t strip_len = (row_bytes - off < 64u) ? (row_bytes - off) : 64u;
         if (!kt->solve_strip_64(&sp, src_ptrs, off, strip_len,
@@ -2365,6 +2589,14 @@ int32_t pc_encode_block_internal(const Options& opts,
             while (pos < repair_count) {
                 const size_t cnt = (repair_count - pos < kEmitChunk) ? (repair_count - pos) : kEmitChunk;
                 (void)sample_pc_support_batch(pm, keys, *kt, repair_ids + pos, 0u, cnt, tmp_cols);
+                if (sys.reindexed_d_stripe != 0u) {
+                    const uint16_t* c2s = sys.C;
+                    const size_t total_u16 = cnt * pm.max_supp_deg;
+                    for (size_t i = 0u; i < total_u16; ++i) {
+                        const uint16_t c = tmp_cols[i];
+                        if (c != 0xFFFFu) tmp_cols[i] = c2s[c];
+                    }
+                }
                 kt->emit_sparse_64(d_stripe, tmp_cols, nullptr, cnt, pm.max_supp_deg,
                                    out_repairs + pos, nullptr, 0u, off, strip_len);
                 pos += cnt;
@@ -2456,48 +2688,70 @@ int32_t pc_decode_block_internal(const Options& opts,
         }
     }
 
-    // 3. Validate alignment, non-null, valid spans, and writable-buffer disjointness.
-    //    When !borrow, pkt_slots[0..pkt_count-1] are strictly read-only inputs: read/read overlap
-    //    with other pkt_slots, pkt_ids, descriptor tables, or opts is permitted (only writable
-    //    workspace and writable out_sources must remain disjoint from pkt_slots).
+    // 3. Validate alignment, non-null, valid spans, and writable-buffer disjointness
+    //    using O(1) bounding-box metadata checks + exact element fallback on box hit!
+    const uintptr_t max_valid_lo = UINTPTR_MAX - row_bytes;
+    uintptr_t s_min = UINTPTR_MAX, s_max = 0u;
     for (size_t m = 0u; m < num_slots; ++m) {
-        if (pkt_slots[m] == nullptr || !span_valid(pkt_slots[m], row_bytes)) {
-            return kStatusInvalidArgument;
-        }
-        if (borrow && !is_aligned_64(pkt_slots[m])) {
-            return kStatusBadAlignment;
-        }
-        if (ranges_overlap(pkt_slots[m], row_bytes, workspace, workspace_bytes)) {
-            return kStatusInvalidArgument;
-        }
-        if (borrow) {
-            if (ranges_overlap(pkt_slots[m], row_bytes, pkt_ids, pid_bytes) ||
-                ranges_overlap(pkt_slots[m], row_bytes, pkt_slots, pslot_tbl_bytes) ||
-                ranges_overlap(pkt_slots[m], row_bytes, out_sources, osrc_tbl_bytes) ||
-                (caller_opts != nullptr &&
-                 ranges_overlap(pkt_slots[m], row_bytes, caller_opts, kV2OptionsSize))) {
-                return kStatusInvalidArgument;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(pkt_slots[m]);
+        if (lo == 0u || lo > max_valid_lo) return kStatusInvalidArgument;
+        if (borrow && (lo & uintptr_t{63u}) != 0u) return kStatusBadAlignment;
+        if (lo < s_min) s_min = lo;
+        if (lo > s_max) s_max = lo;
+    }
+    {
+        const void* s_box = reinterpret_cast<const void*>(s_min);
+        const size_t s_box_len = (s_max - s_min) + row_bytes;
+        const bool chk_ws   = ranges_overlap(s_box, s_box_len, workspace, workspace_bytes);
+        const bool chk_pid  = borrow && ranges_overlap(s_box, s_box_len, pkt_ids, pid_bytes);
+        const bool chk_psl  = borrow && ranges_overlap(s_box, s_box_len, pkt_slots, pslot_tbl_bytes);
+        const bool chk_osr  = borrow && ranges_overlap(s_box, s_box_len, out_sources, osrc_tbl_bytes);
+        const bool chk_opts = borrow && (caller_opts != nullptr) &&
+                              ranges_overlap(s_box, s_box_len, caller_opts, kV2OptionsSize);
+        if (chk_ws || chk_pid || chk_psl || chk_osr || chk_opts) {
+            for (size_t m = 0u; m < num_slots; ++m) {
+                if ((chk_ws   && ranges_overlap(pkt_slots[m], row_bytes, workspace, workspace_bytes)) ||
+                    (chk_pid  && ranges_overlap(pkt_slots[m], row_bytes, pkt_ids, pid_bytes)) ||
+                    (chk_psl  && ranges_overlap(pkt_slots[m], row_bytes, pkt_slots, pslot_tbl_bytes)) ||
+                    (chk_osr  && ranges_overlap(pkt_slots[m], row_bytes, out_sources, osrc_tbl_bytes)) ||
+                    (chk_opts && ranges_overlap(pkt_slots[m], row_bytes, caller_opts, kV2OptionsSize))) {
+                    return kStatusInvalidArgument;
+                }
             }
         }
     }
+
+    uintptr_t o_min = UINTPTR_MAX, o_max = 0u;
     for (size_t i = 0u; i < k; ++i) {
-        if (out_sources[i] == nullptr || !span_valid(out_sources[i], row_bytes)) {
-            return kStatusInvalidArgument;
-        }
-        if (borrow && !is_aligned_64(out_sources[i])) {
-            return kStatusBadAlignment;
-        }
-        if (ranges_overlap(out_sources[i], row_bytes, workspace, workspace_bytes) ||
-            ranges_overlap(out_sources[i], row_bytes, pkt_ids, pid_bytes) ||
-            ranges_overlap(out_sources[i], row_bytes, pkt_slots, pslot_tbl_bytes) ||
-            ranges_overlap(out_sources[i], row_bytes, out_sources, osrc_tbl_bytes) ||
-            (caller_opts != nullptr &&
-             ranges_overlap(out_sources[i], row_bytes, caller_opts, kV2OptionsSize))) {
-            return kStatusInvalidArgument;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(out_sources[i]);
+        if (lo == 0u || lo > max_valid_lo) return kStatusInvalidArgument;
+        if (borrow && (lo & uintptr_t{63u}) != 0u) return kStatusBadAlignment;
+        if (lo < o_min) o_min = lo;
+        if (lo > o_max) o_max = lo;
+    }
+    {
+        const void* o_box = reinterpret_cast<const void*>(o_min);
+        const size_t o_box_len = (o_max - o_min) + row_bytes;
+        const bool chk_ws   = ranges_overlap(o_box, o_box_len, workspace, workspace_bytes);
+        const bool chk_pid  = ranges_overlap(o_box, o_box_len, pkt_ids, pid_bytes);
+        const bool chk_psl  = ranges_overlap(o_box, o_box_len, pkt_slots, pslot_tbl_bytes);
+        const bool chk_osr  = ranges_overlap(o_box, o_box_len, out_sources, osrc_tbl_bytes);
+        const bool chk_opts = (caller_opts != nullptr) &&
+                              ranges_overlap(o_box, o_box_len, caller_opts, kV2OptionsSize);
+        if (chk_ws || chk_pid || chk_psl || chk_osr || chk_opts) {
+            for (size_t i = 0u; i < k; ++i) {
+                if ((chk_ws   && ranges_overlap(out_sources[i], row_bytes, workspace, workspace_bytes)) ||
+                    (chk_pid  && ranges_overlap(out_sources[i], row_bytes, pkt_ids, pid_bytes)) ||
+                    (chk_psl  && ranges_overlap(out_sources[i], row_bytes, pkt_slots, pslot_tbl_bytes)) ||
+                    (chk_osr  && ranges_overlap(out_sources[i], row_bytes, out_sources, osrc_tbl_bytes)) ||
+                    (chk_opts && ranges_overlap(out_sources[i], row_bytes, caller_opts, kV2OptionsSize))) {
+                    return kStatusInvalidArgument;
+                }
+            }
         }
     }
 
-    // 4. O(N log N) pairwise-disjointness & exact borrow/alias contract verification
+    // 4. O(N) radix-sort pairwise-disjointness & exact borrow/alias contract verification
     // Reserve staging area at the TOP of workspace when !borrow so arena stays cleanly bounded.
     const size_t arena_cap = workspace_bytes - lay.staging_bytes;
     uint8_t* staging_base = static_cast<uint8_t*>(workspace) + arena_cap;
@@ -2536,7 +2790,7 @@ int32_t pc_decode_block_internal(const Options& opts,
             }
         }
         if (!s_sorted) {
-            heapsort_addr_entries(s_ent, num_slots);
+            sort_addr_entries_fast(s_ent, num_slots, &arena);
             if (borrow) {
                 for (size_t m = 1u; m < num_slots; ++m) {
                     if (s_ent[m].lo < s_ent[m - 1u].lo + row_bytes) {
@@ -2553,7 +2807,7 @@ int32_t pc_decode_block_internal(const Options& opts,
             if (i > 0u && lo < o_ent[i - 1u].lo + row_bytes) o_sorted = false;
         }
         if (!o_sorted) {
-            heapsort_addr_entries(o_ent, k);
+            sort_addr_entries_fast(o_ent, k, &arena);
             for (size_t i = 1u; i < k; ++i) {
                 if (o_ent[i].lo < o_ent[i - 1u].lo + row_bytes) {
                     return kStatusInvalidArgument;
@@ -2561,43 +2815,44 @@ int32_t pc_decode_block_internal(const Options& opts,
             }
         }
 
-        // Two-pointer sweep between sorted pkt_slots and sorted out_sources.
-        // Because every interval has identical width row_bytes, both left and right endpoints
-        // are non-decreasing even when !borrow allows read/read overlap among pkt_slots.
-        size_t si = 0u, oi = 0u;
-        while (si < num_slots && oi < k) {
-            const uintptr_t s_lo = s_ent[si].lo;
-            const uintptr_t o_lo = o_ent[oi].lo;
-            if (s_lo + row_bytes <= o_lo) {
-                ++si;
-            } else if (o_lo + row_bytes <= s_lo) {
-                ++oi;
-            } else {
-                // Overlap detected!
-                if (!borrow) {
-                    return kStatusInvalidArgument;  // Non-borrowing branch forbids ALL overlaps
-                }
-                if (s_lo != o_lo) {
-                    return kStatusInvalidArgument;  // Zero partial byte overlaps permitted
-                }
-                const uint32_t slot_m = s_ent[si].idx;
-                const uint32_t out_i  = o_ent[oi].idx;
-                const bool slot_is_surv_sys = (slot_m < pkt_count) && (pkt_ids[slot_m] < pm.k);
-                const bool out_is_surv_sys  = ((sys_present[out_i >> 3u] >> (out_i & 7u)) & 1u) != 0u;
-                if (slot_is_surv_sys) {
-                    // Rule 1: surviving systematic slot may ONLY alias its own identity out_sources[pkt_ids[slot_m]]
-                    if (pkt_ids[slot_m] != out_i) {
-                        return kStatusInvalidArgument;
-                    }
+        // Two-pointer sweep between sorted pkt_slots and sorted out_sources (skip if boxes disjoint!).
+        if (ranges_overlap(reinterpret_cast<const void*>(s_min), (s_max - s_min) + row_bytes,
+                           reinterpret_cast<const void*>(o_min), (o_max - o_min) + row_bytes)) {
+            size_t si = 0u, oi = 0u;
+            while (si < num_slots && oi < k) {
+                const uintptr_t s_lo = s_ent[si].lo;
+                const uintptr_t o_lo = o_ent[oi].lo;
+                if (s_lo + row_bytes <= o_lo) {
+                    ++si;
+                } else if (o_lo + row_bytes <= s_lo) {
+                    ++oi;
                 } else {
-                    // Rule 2: non-systematic (repair or spare) slot may ONLY alias a MISSING systematic source
-                    if (out_is_surv_sys) {
-                        return kStatusInvalidArgument;
+                    // Overlap detected!
+                    if (!borrow) {
+                        return kStatusInvalidArgument;  // Non-borrowing branch forbids ALL overlaps
                     }
+                    if (s_lo != o_lo) {
+                        return kStatusInvalidArgument;  // Zero partial byte overlaps permitted
+                    }
+                    const uint32_t slot_m = s_ent[si].idx;
+                    const uint32_t out_i  = o_ent[oi].idx;
+                    const bool slot_is_surv_sys = (slot_m < pkt_count) && (pkt_ids[slot_m] < pm.k);
+                    const bool out_is_surv_sys  = ((sys_present[out_i >> 3u] >> (out_i & 7u)) & 1u) != 0u;
+                    if (slot_is_surv_sys) {
+                        // Rule 1: surviving systematic slot may ONLY alias its own identity out_sources[pkt_ids[slot_m]]
+                        if (pkt_ids[slot_m] != out_i) {
+                            return kStatusInvalidArgument;
+                        }
+                    } else {
+                        // Rule 2: non-systematic (repair or spare) slot may ONLY alias a MISSING systematic source
+                        if (out_is_surv_sys) {
+                            return kStatusInvalidArgument;
+                        }
+                    }
+                    out_to_slot[out_i] = static_cast<uint16_t>(slot_m);
+                    ++si;
+                    ++oi;
                 }
-                out_to_slot[out_i] = static_cast<uint16_t>(slot_m);
-                ++si;
-                ++oi;
             }
         }
         arena.rewind(sort_mark);
@@ -2623,7 +2878,7 @@ int32_t pc_decode_block_internal(const Options& opts,
 
     CompiledPcSystem sys{};
     const int32_t crc = compile_pc_system(pm, keys, *kt, eff_u_cap, pkt_ids,
-                                          static_cast<uint32_t>(pkt_count), row_bytes > 128u, &arena, &sys);
+                                          static_cast<uint32_t>(pkt_count), row_bytes > 64u, &arena, &sys);
     if (crc != kStatusOk) return crc;
 
     // 6. Allocate Phase-4 striped workspace buffers
@@ -2707,7 +2962,7 @@ int32_t pc_decode_block_internal(const Options& opts,
 
     uint32_t first_uncached_sys = pm.k;
     {
-        constexpr size_t kBatch = 64u;
+        constexpr size_t kBatch = 256u;
         uint32_t id_buf[kBatch];
         uint16_t tmp_cols[kBatch * 6u];
         size_t b_len = 0u;
@@ -2733,27 +2988,57 @@ int32_t pc_decode_block_internal(const Options& opts,
             b_len = 0u;
             return kStatusOk;
         };
-        for (uint32_t i = 0u; i < pm.k; ++i) {
-            if (((sys_present[i >> 3u] >> (i & 7u)) & 1u) != 0u) continue;
-            if (seen_miss < cached_cnt) {
-                emit_dst[seen_miss] = out_to_slot[i];
-            } else if (first_uncached_sys == pm.k) {
-                first_uncached_sys = i;
+        const uint32_t n_bytes = (pm.k + 7u) >> 3u;
+        for (uint32_t bi = 0u; bi < n_bytes; ++bi) {
+            uint32_t miss_mask = static_cast<uint32_t>(static_cast<uint8_t>(~sys_present[bi]));
+            const uint32_t base_i = bi << 3u;
+            if (base_i + 8u > pm.k) {
+                miss_mask &= (uint32_t{1u} << (pm.k - base_i)) - 1u;
             }
-            id_buf[b_len++] = i;
-            ++seen_miss;
-            if (b_len == kBatch) {
-                const int32_t rc = flush_batch();
-                if (rc != kStatusOk) return rc;
+            while (miss_mask != 0u) {
+                const uint32_t bit = portable_ctz64(miss_mask);
+                miss_mask &= (miss_mask - 1u);
+                const uint32_t i = base_i + bit;
+                if (seen_miss < cached_cnt) {
+                    emit_dst[seen_miss] = out_to_slot[i];
+                } else if (first_uncached_sys == pm.k) {
+                    first_uncached_sys = i;
+                }
+                id_buf[b_len++] = i;
+                ++seen_miss;
+                if (b_len == kBatch) {
+                    const int32_t rc = flush_batch();
+                    if (rc != kStatusOk) return rc;
+                }
             }
         }
         const int32_t rc = flush_batch();
         if (rc != kStatusOk) return rc;
     }
+    if (cached_cnt > 0u && sys.reindexed_d_stripe != 0u) {
+        const uint16_t* c2s = sys.C;
+        const size_t total_u16 = cached_cnt * pm.max_supp_deg;
+        if (pm.max_supp_deg == 5u) {
+            for (size_t i = 0u; i < total_u16; ++i) emit_cols[i] = c2s[emit_cols[i]];
+        } else {
+            for (size_t i = 0u; i < total_u16; ++i) {
+                const uint16_t c = emit_cols[i];
+                if (c != 0xFFFFu) emit_cols[i] = c2s[c];
+            }
+        }
+    }
+
+    // Pre-pack stack-resident 8x8 GFNI pencil panels (+0 B workspace RAM!) for multi-strip packets
+    PencilGfniPanels pen_panels{};
+    const PencilGfniPanels* pen_ptr = nullptr;
+    if (sys.free_f > 0u && row_bytes > 64u) {
+        pack_pencil_gfni_panels(*sys.pencil, sys.orig_A, sys.orig_B, &pen_panels);
+        if (pen_panels.valid != 0u) pen_ptr = &pen_panels;
+    }
 
     // 8. Phase-2 Striped 64-Byte Payload Execution (ONE coarse SIMD solve + ONE batched SIMD emit per strip!)
     const uint8_t* const* const_pkt_slots = reinterpret_cast<const uint8_t* const*>(pkt_slots);
-    const SparseStripPlan sp = make_pc_strip_plan(pm, sys);
+    const SparseStripPlan sp = make_pc_strip_plan(pm, sys, pen_ptr);
     for (size_t off = 0u; off < row_bytes; off += 64u) {
         const size_t strip_len = (row_bytes - off < 64u) ? (row_bytes - off) : 64u;
         if (!kt->solve_strip_64(&sp, const_pkt_slots, off, strip_len,
@@ -2772,26 +3057,33 @@ int32_t pc_decode_block_internal(const Options& opts,
             uint16_t dst_buf[kEmitChunk];
             uint16_t tmp_cols[kEmitChunk * 6u];
             size_t b_len = 0u;
+            auto emit_uncached = [&]() noexcept {
+                (void)sample_pc_support_batch(pm, keys, *kt, id_buf, 0u, b_len, tmp_cols);
+                if (sys.reindexed_d_stripe != 0u) {
+                    const uint16_t* c2s = sys.C;
+                    const size_t total_u16 = b_len * pm.max_supp_deg;
+                    for (size_t idx = 0u; idx < total_u16; ++idx) {
+                        const uint16_t c = tmp_cols[idx];
+                        if (c != 0xFFFFu) tmp_cols[idx] = c2s[c];
+                    }
+                }
+                kt->emit_sparse_64(d_stripe, tmp_cols, dst_buf, b_len, pm.max_supp_deg,
+                                   borrow ? pkt_slots : nullptr,
+                                   borrow ? nullptr : staging_base,
+                                   stage_stride, off, strip_len);
+                b_len = 0u;
+            };
             for (uint32_t i = first_uncached_sys; i < pm.k; ++i) {
                 if (((sys_present[i >> 3u] >> (i & 7u)) & 1u) != 0u) continue;
                 id_buf[b_len] = i;
                 dst_buf[b_len] = out_to_slot[i];
                 ++b_len;
                 if (b_len == kEmitChunk) {
-                    (void)sample_pc_support_batch(pm, keys, *kt, id_buf, 0u, b_len, tmp_cols);
-                    kt->emit_sparse_64(d_stripe, tmp_cols, dst_buf, b_len, pm.max_supp_deg,
-                                       borrow ? pkt_slots : nullptr,
-                                       borrow ? nullptr : staging_base,
-                                       stage_stride, off, strip_len);
-                    b_len = 0u;
+                    emit_uncached();
                 }
             }
             if (b_len > 0u) {
-                (void)sample_pc_support_batch(pm, keys, *kt, id_buf, 0u, b_len, tmp_cols);
-                kt->emit_sparse_64(d_stripe, tmp_cols, dst_buf, b_len, pm.max_supp_deg,
-                                   borrow ? pkt_slots : nullptr,
-                                   borrow ? nullptr : staging_base,
-                                   stage_stride, off, strip_len);
+                emit_uncached();
             }
         }
     }

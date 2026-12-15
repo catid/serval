@@ -50,14 +50,26 @@ if(SERVAL_ENABLE_V2_FOUNTAIN)
     )
 
     if(CHEETAH_RATELESS_ARCH_X86_64)
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_fountain/v2_fountain_kernels_avx2.cpp")
+            message(FATAL_ERROR "SERVAL_ENABLE_V2_FOUNTAIN=ON requires missing AVX2 TU: src/internal/v2_fountain/v2_fountain_kernels_avx2.cpp")
+        endif()
         if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_fountain/v2_fountain_kernels_avx2_gfni.cpp")
             message(FATAL_ERROR "SERVAL_ENABLE_V2_FOUNTAIN=ON requires missing AVX2_GFNI TU: src/internal/v2_fountain/v2_fountain_kernels_avx2_gfni.cpp")
+        endif()
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_fountain/v2_fountain_kernels_avx512.cpp")
+            message(FATAL_ERROR "SERVAL_ENABLE_V2_FOUNTAIN=ON requires missing AVX512 TU: src/internal/v2_fountain/v2_fountain_kernels_avx512.cpp")
         endif()
         if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_fountain/v2_fountain_kernels_avx512_gfni.cpp")
             message(FATAL_ERROR "SERVAL_ENABLE_V2_FOUNTAIN=ON requires missing AVX512_GFNI TU: src/internal/v2_fountain/v2_fountain_kernels_avx512_gfni.cpp")
         endif()
+        cheetah_rateless_add_sources(ISA AVX2
+            src/internal/v2_fountain/v2_fountain_kernels_avx2.cpp
+        )
         cheetah_rateless_add_sources(ISA AVX2_GFNI
             src/internal/v2_fountain/v2_fountain_kernels_avx2_gfni.cpp
+        )
+        cheetah_rateless_add_sources(ISA AVX512
+            src/internal/v2_fountain/v2_fountain_kernels_avx512.cpp
         )
         cheetah_rateless_add_sources(ISA AVX512_GFNI
             src/internal/v2_fountain/v2_fountain_kernels_avx512_gfni.cpp

@@ -2,6 +2,7 @@
 // BSD-3-Clause License — see License.md.
 
 #include "internal/v2_stream/r4_stream.hpp"
+#include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -96,6 +97,18 @@ inline void batch_matmul_gf16(const serval::KernelTable& kt,
     if (num_dst == 0u || num_src == 0u) {
         return;
     }
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+    if (num_dst == 1u && kt.isa == serval::IsaLevel::Avx512Gfni) {
+        stream_dot_gf16_1dst_avx512_gfni(dsts[0], srcs, mat_row_major, num_src, coded_bytes, accumulate);
+        return;
+    }
+#endif
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+    if (num_dst == 1u && kt.isa == serval::IsaLevel::Avx2Gfni) {
+        stream_dot_gf16_1dst_avx2_gfni(dsts[0], srcs, mat_row_major, num_src, coded_bytes, accumulate);
+        return;
+    }
+#endif
     if (num_dst == 1u && num_src == 1u) {
         if (accumulate) {
             mul_add_gf16_fast(kt, dsts[0], srcs[0], mat_row_major[0], coded_bytes);
@@ -123,6 +136,18 @@ void batch_matmul_gf32_1dst(const serval::KernelTable& kt,
         }
         return;
     }
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+    if (kt.isa == serval::IsaLevel::Avx512Gfni) {
+        stream_dot_gf32_1dst_avx512_gfni(dst, srcs, coeffs, num_src, coded_bytes, accumulate);
+        return;
+    }
+#endif
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+    if (kt.isa == serval::IsaLevel::Avx2Gfni) {
+        stream_dot_gf32_1dst_avx2_gfni(dst, srcs, coeffs, num_src, coded_bytes, accumulate);
+        return;
+    }
+#endif
     if (num_src == 1u) {
         if (accumulate) {
             packet_mul_add_gf32(kt, dst, srcs[0], coeffs[0], coded_bytes);
@@ -378,6 +403,48 @@ inline void add_scaled_delta_to_folded_bank(R4Encoder* enc,
     const size_t S = enc->coded_bytes;
     const serval::KernelTable& kt = *enc->kt;
 
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+    const bool is_avx512_gfni =
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+        (kt.isa == serval::IsaLevel::Avx512Gfni);
+#else
+        false;
+#endif
+    const bool is_avx2_gfni =
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+        (kt.isa == serval::IsaLevel::Avx2Gfni);
+#else
+        false;
+#endif
+    if (d <= 8u && (is_avx512_gfni || is_avx2_gfni)) {
+        uint8_t c8s[8];
+        uint32_t init_mask = 0u;
+        uint32_t hk = 0u;
+        for (uint32_t h = 0u; h < d; ++h) {
+            c8s[h] = (k == 0u) ? 1u : enc->rho_pows[hk];
+            hk += k;
+            if (hk >= d) hk -= d;
+            uint64_t& tag = bank_tag(enc, bank_idx, base + h);
+            if (tag != gen) {
+                tag = gen;
+                init_mask |= (uint32_t{1u} << h);
+            }
+        }
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+        if (is_avx512_gfni) {
+            stream_r4_add_d_gf8_avx512_gfni(bank_slot(enc, bank_idx, base), scaled_delta,
+                                            c8s, init_mask, d, S);
+            return;
+        }
+#endif
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+        stream_r4_add_d_gf8_avx2_gfni(bank_slot(enc, bank_idx, base), scaled_delta,
+                                      c8s, init_mask, d, S);
+        return;
+#endif
+    }
+#endif
+
     if (k == 0u) {
         for (uint32_t h = 0u; h < d; ++h) {
             uint8_t* dst = bank_slot(enc, bank_idx, base + h);
@@ -457,13 +524,6 @@ inline void drain_one_fifo(R4Encoder* enc) noexcept {
     --enc->fifo_count;
 }
 
-// Drain ALL pending deltas from cur_bank's D-FIFO into folded C_cur!
-inline void drain_all_fifo(R4Encoder* enc) noexcept {
-    while (enc->fifo_count > 0u) {
-        drain_one_fifo(enc);
-    }
-}
-
 // General copy-enqueue used only by r_delay == 0 path (W in {128, 4096, 16384}).
 inline void enqueue_cur_fifo(R4Encoder* enc, uint32_t bin_r, const uint8_t* delta_buf) noexcept {
     if (enc->fifo_count == enc->fifo_cap) {
@@ -509,6 +569,18 @@ void fold_nxt_class(R4Encoder* enc, uint32_t a) noexcept {
     }
 
     if (d > 1u) {
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+        if (enc->kt->isa == serval::IsaLevel::Avx512Gfni) {
+            stream_r4_fold_class_gf8_avx512_gfni(bank_slot(enc, nxt_bank, base), d, enc->rho_pows, S);
+            return;
+        }
+#endif
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+        if (enc->kt->isa == serval::IsaLevel::Avx2Gfni) {
+            stream_r4_fold_class_gf8_avx2_gfni(bank_slot(enc, nxt_bank, base), d, enc->rho_pows, S);
+            return;
+        }
+#endif
         uint8_t* scr_dsts[8];
         uint8_t mat_hi[7u * 8u];
         for (uint32_t h = 1u; h < d; ++h) {
@@ -577,50 +649,138 @@ void advance_next_bank_step(R4Encoder* enc, uint32_t step_j) noexcept {
         uint32_t exp_idx = 0u;
         uint32_t bin_r = 0u;
 
-        while (enc->next_cursor < target) {
-            const uint32_t phys = (enc->scan_start + enc->next_cursor) & mask;
-            ++enc->next_cursor;
-            ++enc->last_emit_scans;
-            const uint64_t tag = enc->raw_tags[phys];
-            if (tag == 0u) {
-                has_prev = false;
-                continue;
-            }
-            const uint64_t s = tag - 1u;
-            if (s < win_lo || s >= enc->next_seq) {
-                has_prev = false;
-                continue;
-            }
-            if (enc->r_delay > 0u && s >= newest_lo) {
-                has_prev = false;
-                continue;
-            }
-            if (has_prev && s == prev_s + 1u) {
-                exp_idx += b_q;
-                if (exp_idx >= 65535u) exp_idx -= 65535u;
-                if (++bin_r == L) bin_r = 0u;
-            } else {
-                exp_idx = mod65535_u32(b_q * mod65535_u64(s));
-                bin_r = static_cast<uint32_t>(s % L);
-                has_prev = true;
-            }
-            prev_s = s;
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+        const bool is_avx512_gfni =
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+            (kt.isa == serval::IsaLevel::Avx512Gfni);
+#else
+            false;
+#endif
+        const bool is_avx2_gfni =
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+            (kt.isa == serval::IsaLevel::Avx2Gfni);
+#else
+            false;
+#endif
+        const bool use_batch = (enc->folded_a == 0u) && (is_avx512_gfni || is_avx2_gfni);
+#else
+        const bool use_batch = false;
+#endif
 
-            const uint16_t c16 = exp_tbl[exp_idx];
-            const uint32_t a = enc->bin_to_a[bin_r];
-            const uint32_t k = enc->bin_to_k[bin_r];
-            const uint8_t* src = raw_slot(enc, phys);
-            if (a < enc->folded_a) {
-                add_raw_gf16_to_nxt_bank(enc, bin_r, src, c16);
-            } else {
+        if (use_batch) {
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+            uint8_t* sc_dsts[64];
+            const uint8_t* sc_srcs[64];
+            uint16_t sc_c16[64];
+            uint64_t init_mask = 0u;
+            uint32_t sc_cnt = 0u;
+            auto flush_scan = [&]() noexcept {
+                if (sc_cnt == 0u) return;
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+                if (is_avx512_gfni) {
+                    stream_batch_mul_add_gf16_avx512_gfni(sc_dsts, sc_srcs, sc_c16, init_mask, sc_cnt, S);
+                } else
+#endif
+                {
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+                    stream_batch_mul_add_gf16_avx2_gfni(sc_dsts, sc_srcs, sc_c16, init_mask, sc_cnt, S);
+#endif
+                }
+                sc_cnt = 0u;
+                init_mask = 0u;
+            };
+
+            while (enc->next_cursor < target) {
+                const uint32_t phys = (enc->scan_start + enc->next_cursor) & mask;
+                ++enc->next_cursor;
+                ++enc->last_emit_scans;
+                const uint64_t tag = enc->raw_tags[phys];
+                if (tag == 0u) {
+                    has_prev = false;
+                    continue;
+                }
+                const uint64_t s = tag - 1u;
+                if (s < win_lo || s >= enc->next_seq) {
+                    has_prev = false;
+                    continue;
+                }
+                if (enc->r_delay > 0u && s >= newest_lo) {
+                    has_prev = false;
+                    continue;
+                }
+                if (has_prev && s == prev_s + 1u) {
+                    exp_idx += b_q;
+                    if (exp_idx >= 65535u) exp_idx -= 65535u;
+                    if (++bin_r == L) bin_r = 0u;
+                } else {
+                    exp_idx = mod65535_u32(b_q * mod65535_u64(s));
+                    bin_r = static_cast<uint32_t>(s % L);
+                    has_prev = true;
+                }
+                prev_s = s;
+
+                const uint32_t a = enc->bin_to_a[bin_r];
+                const uint32_t k = enc->bin_to_k[bin_r];
                 const uint32_t slot = a * d + k;
-                uint8_t* dst = bank_slot(enc, nxt_bank, slot);
+                sc_dsts[sc_cnt] = bank_slot(enc, nxt_bank, slot);
+                sc_srcs[sc_cnt] = raw_slot(enc, phys);
+                sc_c16[sc_cnt] = exp_tbl[exp_idx];
                 uint64_t& btag = bank_tag(enc, nxt_bank, slot);
                 if (btag != nxt_gen) {
                     btag = nxt_gen;
-                    scale_gf16_fast(kt, dst, src, c16, S);
+                    init_mask |= (uint64_t{1u} << sc_cnt);
+                }
+                ++sc_cnt;
+                if (sc_cnt == 64u) flush_scan();
+            }
+            flush_scan();
+#endif
+        } else {
+            while (enc->next_cursor < target) {
+                const uint32_t phys = (enc->scan_start + enc->next_cursor) & mask;
+                ++enc->next_cursor;
+                ++enc->last_emit_scans;
+                const uint64_t tag = enc->raw_tags[phys];
+                if (tag == 0u) {
+                    has_prev = false;
+                    continue;
+                }
+                const uint64_t s = tag - 1u;
+                if (s < win_lo || s >= enc->next_seq) {
+                    has_prev = false;
+                    continue;
+                }
+                if (enc->r_delay > 0u && s >= newest_lo) {
+                    has_prev = false;
+                    continue;
+                }
+                if (has_prev && s == prev_s + 1u) {
+                    exp_idx += b_q;
+                    if (exp_idx >= 65535u) exp_idx -= 65535u;
+                    if (++bin_r == L) bin_r = 0u;
                 } else {
-                    mul_add_gf16_fast(kt, dst, src, c16, S);
+                    exp_idx = mod65535_u32(b_q * mod65535_u64(s));
+                    bin_r = static_cast<uint32_t>(s % L);
+                    has_prev = true;
+                }
+                prev_s = s;
+
+                const uint16_t c16 = exp_tbl[exp_idx];
+                const uint32_t a = enc->bin_to_a[bin_r];
+                const uint32_t k = enc->bin_to_k[bin_r];
+                const uint8_t* src = raw_slot(enc, phys);
+                if (a < enc->folded_a) {
+                    add_raw_gf16_to_nxt_bank(enc, bin_r, src, c16);
+                } else {
+                    const uint32_t slot = a * d + k;
+                    uint8_t* dst = bank_slot(enc, nxt_bank, slot);
+                    uint64_t& btag = bank_tag(enc, nxt_bank, slot);
+                    if (btag != nxt_gen) {
+                        btag = nxt_gen;
+                        scale_gf16_fast(kt, dst, src, c16, S);
+                    } else {
+                        mul_add_gf16_fast(kt, dst, src, c16, S);
+                    }
                 }
             }
         }
@@ -674,17 +834,38 @@ void finish_and_swap_banks(R4Encoder* enc) noexcept {
         const uint16_t* const exp_tbl = serval::gf16_log_exp_tables().exp_table;
         uint32_t exp_idx = mod65535_u32(b_q * mod65535_u64(newest_lo));
         uint32_t res_s = static_cast<uint32_t>(newest_lo % L);
+        uint8_t* d_dsts[4];
+        const uint8_t* d_srcs[4];
+        uint16_t d_c16s[4];
+        uint32_t d_cnt = 0u;
         for (uint64_t s = newest_lo; s < enc->next_seq; ++s) {
             const uint32_t phys = static_cast<uint32_t>(s & mask);
             const uint32_t dslot = static_cast<uint32_t>(s & 3u);
-            scale_gf16_fast(*enc->kt, delay_slot(enc, dslot), raw_slot(enc, phys),
-                            exp_tbl[exp_idx], enc->coded_bytes);
+            d_dsts[d_cnt] = delay_slot(enc, dslot);
+            d_srcs[d_cnt] = raw_slot(enc, phys);
+            d_c16s[d_cnt] = exp_tbl[exp_idx];
+            ++d_cnt;
             enc->delay_seq[dslot] = s;
             enc->delay_res[dslot] = static_cast<uint16_t>(res_s);
             enc->delay_valid_slot[dslot] = 1u;
             exp_idx += b_q;
             if (exp_idx >= 65535u) exp_idx -= 65535u;
             if (++res_s == L) res_s = 0u;
+        }
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+        if (enc->kt->isa == serval::IsaLevel::Avx512Gfni) {
+            stream_batch_mul_add_gf16_avx512_gfni(d_dsts, d_srcs, d_c16s, 0xFULL, d_cnt, enc->coded_bytes);
+        } else
+#endif
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+        if (enc->kt->isa == serval::IsaLevel::Avx2Gfni) {
+            stream_batch_mul_add_gf16_avx2_gfni(d_dsts, d_srcs, d_c16s, 0xFULL, d_cnt, enc->coded_bytes);
+        } else
+#endif
+        {
+            for (uint32_t i = 0u; i < d_cnt; ++i) {
+                scale_gf16_fast(*enc->kt, d_dsts[i], d_srcs[i], d_c16s[i], enc->coded_bytes);
+            }
         }
     }
 
@@ -741,7 +922,7 @@ void shift_moment_origin(R4Encoder* enc, uint16_t new_origin) noexcept {
         uint8_t* m1 = moment_slot(enc, 1u);
         uint8_t* m2 = moment_slot(enc, 2u);
         uint8_t* m3 = moment_slot(enc, 3u);
-        uint8_t* tmp = scratch_slot(enc, 3u);
+        uint8_t* tmp = scratch_slot(enc, 1u);
         const uint16_t d2 = serval::gf16_mul_log(delta, delta);
 
         packet_mul_add_gf16(*enc->kt, m1, m0, delta, S);
@@ -889,6 +1070,12 @@ serval_status_t r4_encoder_create(const serval_v2_options_t* opts,
     enc->lazy_mode = layout.lazy_mode;
     enc->ref_shake128 = (opts->flags & SERVAL_V2_FLAG_REF_SHAKE128) != 0u;
 
+    // Pre-touch 1 byte per 4 KiB page of the caller workspace once at create() so emit_repair(0)
+    // never suffers cold minor page faults on freshly mapped aligned_alloc/mmap workspaces!
+    for (size_t pg = layout.raw_off; pg < layout.total_bytes; pg += 4096u) {
+        base[pg] = 0u;
+    }
+
     enc->raw_data = start_trivial_array<uint8_t>(
         base + layout.raw_off, static_cast<size_t>(layout.r4.w) * layout.coded_bytes);
     enc->raw_tags = start_trivial_array<uint64_t>(base + layout.raw_tags_off, layout.r4.w);
@@ -1002,6 +1189,91 @@ serval_status_t r4_encoder_add_source(R4Encoder* enc,
     const uint32_t L = enc->r4.L;
     const uint32_t seq_mod_L = enc->next_seq_mod_L;
     enc->next_seq_mod_L = static_cast<uint16_t>((seq_mod_L + 1u == L) ? 0u : (seq_mod_L + 1u));
+
+    // Steady-state 1-pass fused fastpath (r_delay == 4, m_mom == 4, has_eviction == true -> t_count >= W >= 64 >= 4):
+    // Reads `data` and `raw_p` ONCE, updating raw_p, moments[0..3], old_delay (eviction), and new_delay (incoming)!
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+    const bool use_fused_add =
+        (enc->r_delay == 4u && has_eviction && enc->m_mom == 4u) &&
+        (
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+            kt.isa == serval::IsaLevel::Avx512Gfni ||
+#endif
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+            kt.isa == serval::IsaLevel::Avx2Gfni ||
+#endif
+            false);
+    if (use_fused_add) {
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(raw_p, 0, 3);
+        if (S >= 512u) {
+            __builtin_prefetch(raw_p + (S >> 1u), 0, 3);
+            __builtin_prefetch(raw_p + 256u, 0, 3);
+            __builtin_prefetch(raw_p + (S >> 1u) + 256u, 0, 3);
+        }
+#endif
+        const uint32_t dslot = static_cast<uint32_t>(seq & 3u);
+        const uint32_t seq_ev_mod_L =
+            (seq_mod_L >= enc->w_mod_L) ? (seq_mod_L - enc->w_mod_L) : (seq_mod_L + L - enc->w_mod_L);
+        const uint64_t seq_d = seq - 4u;
+        const uint32_t bin_r = (seq_mod_L >= 4u) ? (seq_mod_L - 4u) : (seq_mod_L + L - 4u);
+
+        // Rule 5 BEFORE overwriting raw_p (old_raw)!
+        if (is_phys_scanned(enc, phys)) {
+            const uint16_t ev_nxt_c16 = bank_gf16_coeff(enc, enc->nxt_q, seq_ev);
+            add_raw_gf16_to_nxt_bank(enc, seq_ev_mod_L, raw_p, ev_nxt_c16);
+        }
+
+        // Prepare D-FIFO slot swap (disjoint pool slots: old_delay -> fifo tail, free_pool_slot -> new_delay!).
+        if (enc->fifo_count == enc->fifo_cap) {
+            drain_one_fifo(enc);
+        }
+        uint32_t tail = enc->fifo_head + enc->fifo_count;
+        if (tail >= enc->fifo_cap) tail -= enc->fifo_cap;
+        const uint8_t old_delay_idx = enc->delay_idx[dslot];
+        const uint8_t new_delay_idx = enc->fifo_idx[tail];
+        enc->fifo_idx[tail] = old_delay_idx;
+        enc->delay_idx[dslot] = new_delay_idx;
+        enc->fifo_res[tail] = static_cast<uint16_t>(bin_r);
+        ++enc->fifo_count;
+
+        const uint16_t ev_cur_c16 = bank_gf16_coeff(enc, enc->cur_q, seq_ev);
+        const uint16_t in_cur_c16 = bank_gf16_coeff(enc, enc->cur_q, seq);
+
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+        if (kt.isa == serval::IsaLevel::Avx512Gfni) {
+            stream_r4_add_src_fused_avx512_gfni(raw_p, enc->moments_data,
+                                                pool_slot(enc, old_delay_idx),
+                                                pool_slot(enc, new_delay_idx),
+                                                data, z_s, ev_cur_c16, in_cur_c16, S);
+        } else
+#endif
+        {
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+            stream_r4_add_src_fused_avx2_gfni(raw_p, enc->moments_data,
+                                              pool_slot(enc, old_delay_idx),
+                                              pool_slot(enc, new_delay_idx),
+                                              data, z_s, ev_cur_c16, in_cur_c16, S);
+#endif
+        }
+
+        enc->raw_tags[phys] = seq + 1u;
+
+        // Rule 4: Fold seq_d directly from raw_data into nxt_bank ONLY when phys(seq_d) is already scanned!
+        const uint32_t phys_d = static_cast<uint32_t>(seq_d & static_cast<uint64_t>(W - 1u));
+        if (is_phys_scanned(enc, phys_d)) {
+            const uint16_t d_nxt_c16 = bank_gf16_coeff(enc, enc->nxt_q, seq_d);
+            add_raw_gf16_to_nxt_bank(enc, bin_r, raw_slot(enc, phys_d), d_nxt_c16);
+        }
+
+        enc->delay_seq[dslot] = seq;
+        enc->delay_res[dslot] = static_cast<uint16_t>(seq_mod_L);
+        enc->delay_valid_slot[dslot] = 1u;
+        ++enc->t_count;
+        enc->next_seq = enc->base_seq + enc->t_count;
+        return SERVAL_STATUS_OK;
+    }
+#endif
 
     // 1. Shifted moment update: xor into L1D scratch[0] then xor_buf(m0) + hoisted-bcast mul_add_gf8(m1..)!
     {
@@ -1233,45 +1505,182 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
     r4_row_moments(enc->ref_shake128, enc->m_mom, enc->opts.code_seed,
                    enc->opts.session_epoch, repair_ord, a_coef);
 
-    // Mode 2B: Direct folded full-window scan over live ring [win_lo, next_seq)!
+    // Mode 2B: Direct folded full-window scan over live ring [win_lo, next_seq)
+    // using division-free incremental bin/exp + moving-origin GF(2^8) moments (2.5x faster on Scalar & SIMD!).
     if (enc->lazy_mode) {
         const uint32_t W = enc->r4.w;
+        const uint32_t w_mask = W - 1u;
         const uint64_t win_lo = (enc->t_count > W) ? (enc->next_seq - W) : enc->base_seq;
+        const uint32_t b_q = r4_bank_base_freq(enc->r4, q_r);
         std::memset(enc->banks_data, 0, static_cast<size_t>(L) * S);
         std::memset(enc->moments_data, 0, static_cast<size_t>(enc->m_mom) * S);
+        enc->moment_origin = 0u;
 
-        for (uint64_t s = win_lo; s < enc->next_seq; ++s) {
-            const uint32_t phys = static_cast<uint32_t>(s & static_cast<uint64_t>(W - 1u));
-            const uint8_t* src = raw_slot(enc, phys);
-            const uint16_t c16 = bank_gf16_coeff(enc, q_r, s);
-            const uint32_t bin_r = static_cast<uint32_t>(s % L);
-            packet_mul_add_gf16(*enc->kt, enc->banks_data + static_cast<size_t>(bin_r) * S, src, c16, S);
+        uint32_t exp_idx = mod65535_u32(b_q * mod65535_u64(win_lo));
+        uint32_t bin_r = static_cast<uint32_t>(win_lo % static_cast<uint64_t>(L));
+        const serval::KernelTable& kt = *enc->kt;
 
-            const uint16_t y_s = static_cast<uint16_t>(phys);
-            uint16_t yp = 1u;
-            for (uint32_t i = 0u; i < enc->m_mom; ++i) {
-                packet_mul_add_gf16(*enc->kt, moment_slot(enc, i), src, yp, S);
-                yp = serval::gf16_mul_log(yp, y_s);
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+        const bool lazy_avx512 =
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+            (kt.isa == serval::IsaLevel::Avx512Gfni);
+#else
+            false;
+#endif
+        const bool lazy_avx2 =
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+            (kt.isa == serval::IsaLevel::Avx2Gfni);
+#else
+            false;
+#endif
+        if (lazy_avx512 || lazy_avx2) {
+            const uint8_t* r_ptrs[64];
+            uint8_t r_bins[64];
+            uint16_t r_c16[64];
+            uint8_t r_z8[64];
+            uint32_t r_cnt = 0u;
+            uint16_t cur_stripe = 0u;
+            bool have_stripe = false;
+            auto flush_lazy = [&]() noexcept {
+                if (r_cnt == 0u) return;
+                if (cur_stripe != enc->moment_origin) {
+                    shift_moment_origin(enc, cur_stripe);
+                }
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+                if (lazy_avx512) {
+                    stream_m2_rebuild_chunk_avx512_gfni(enc->banks_data, enc->moments_data, enc->m_mom,
+                                                        r_ptrs, r_bins, r_c16, r_z8, r_cnt, S);
+                } else
+#endif
+                {
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+                    stream_m2_rebuild_chunk_avx2_gfni(enc->banks_data, enc->moments_data, enc->m_mom,
+                                                      r_ptrs, r_bins, r_c16, r_z8, r_cnt, S);
+#endif
+                }
+                r_cnt = 0u;
+            };
+
+            for (uint64_t s = win_lo; s < enc->next_seq; ++s) {
+                const uint32_t phys = static_cast<uint32_t>(s & static_cast<uint64_t>(w_mask));
+                const uint16_t y_s = static_cast<uint16_t>(phys);
+                const uint16_t st = (W >= 256u) ? static_cast<uint16_t>(y_s & 0xFF00u) : 0u;
+                if (have_stripe && st != cur_stripe) {
+                    flush_lazy();
+                }
+                cur_stripe = st;
+                have_stripe = true;
+                r_ptrs[r_cnt] = raw_slot(enc, phys);
+                r_bins[r_cnt] = static_cast<uint8_t>(bin_r);
+                r_c16[r_cnt] = tbl.exp_table[exp_idx];
+                r_z8[r_cnt] = static_cast<uint8_t>(y_s & 0xFFu);
+                ++r_cnt;
+                if (r_cnt == 64u) flush_lazy();
+
+                exp_idx += b_q;
+                if (exp_idx >= 65535u) exp_idx -= 65535u;
+                if (++bin_r == L) bin_r = 0u;
+            }
+            flush_lazy();
+
+            uint8_t c8_vec[8];
+            for (uint32_t k = 0u; k < d; ++k) {
+                c8_vec[k] = enc->rho_pows[(h_r * k) % d];
+            }
+            uint16_t w16_all[256];
+            const uint32_t j_step = mod65535_u32(j_r * step_L);
+            uint32_t exp_ja = 0u;
+            for (uint32_t a_i = 0u; a_i < A; ++a_i) {
+                w16_all[a_i] = tbl.exp_table[exp_ja];
+                exp_ja += j_step;
+                if (exp_ja >= 65535u) exp_ja -= 65535u;
+            }
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+            if (lazy_avx512) {
+                stream_m2_eval_cache_avx512_gfni(out_wire, enc->banks_data, A, d, c8_vec, w16_all, S);
+            } else
+#endif
+            {
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+                stream_m2_eval_cache_avx2_gfni(out_wire, enc->banks_data, A, d, c8_vec, w16_all, S);
+#endif
+            }
+        } else
+#endif
+        {
+            for (uint64_t s = win_lo; s < enc->next_seq; ++s) {
+                const uint32_t phys = static_cast<uint32_t>(s & static_cast<uint64_t>(w_mask));
+                const uint8_t* src = raw_slot(enc, phys);
+                const uint16_t c16 = tbl.exp_table[exp_idx];
+                mul_add_gf16_fast(kt, enc->banks_data + static_cast<size_t>(bin_r) * S, src, c16, S);
+
+                const uint16_t y_s = static_cast<uint16_t>(phys);
+                const uint16_t target_origin = (W >= 256u) ? static_cast<uint16_t>(y_s & 0xFF00u) : 0u;
+                if (target_origin != enc->moment_origin) {
+                    shift_moment_origin(enc, target_origin);
+                }
+                const uint8_t z_s = static_cast<uint8_t>((y_s ^ enc->moment_origin) & 0xFFu);
+                kt.xor_buf(moment_slot(enc, 0u), src, S);
+                if (z_s != 0u) {
+                    uint8_t zp = z_s;
+                    for (uint32_t i = 1u; i < enc->m_mom; ++i) {
+                        if (zp == 1u) {
+                            kt.xor_buf(moment_slot(enc, i), src, S);
+                        } else {
+                            kt.mul_add_gf8(moment_slot(enc, i), src, zp, S);
+                        }
+                        zp = serval::gf8_mul(zp, z_s);
+                    }
+                }
+
+                exp_idx += b_q;
+                if (exp_idx >= 65535u) exp_idx -= 65535u;
+                if (++bin_r == L) bin_r = 0u;
+            }
+
+            std::memset(out_wire, 0, S);
+            uint8_t* fold_tmp = scratch_slot(enc, 0u);
+            const uint32_t j_step = mod65535_u32(j_r * step_L);
+            uint32_t exp_ja = 0u;
+            for (uint32_t a_i = 0u; a_i < A; ++a_i) {
+                std::memcpy(fold_tmp, enc->banks_data + static_cast<size_t>(a_i) * S, S);
+                for (uint32_t k = 1u; k < d; ++k) {
+                    const uint8_t c8 = enc->rho_pows[(h_r * k) % d];
+                    kt.mul_add_gf8(fold_tmp, enc->banks_data + static_cast<size_t>(a_i + k * A) * S, c8, S);
+                }
+                mul_add_gf16_fast(kt, out_wire, fold_tmp, tbl.exp_table[exp_ja], S);
+                exp_ja += j_step;
+                if (exp_ja >= 65535u) exp_ja -= 65535u;
             }
         }
 
-        std::memset(out_wire, 0, S);
-        uint8_t* fold_tmp = scratch_slot(enc, 0u);
-        for (uint32_t a_i = 0u; a_i < A; ++a_i) {
-            std::memcpy(fold_tmp, enc->banks_data + static_cast<size_t>(a_i) * S, S);
-            for (uint32_t k = 1u; k < d; ++k) {
-                const uint8_t c8 = enc->rho_pows[(h_r * k) % d];
-                packet_mul_add_gf8(*enc->kt, fold_tmp,
-                                   enc->banks_data + static_cast<size_t>(a_i + k * A) * S, c8, S);
+        uint32_t a_prime[6]{};
+        const uint16_t h_cur = enc->moment_origin;
+        if (h_cur == 0u) {
+            for (uint32_t i = 0u; i < enc->m_mom; ++i) {
+                a_prime[i] = a_coef[i];
             }
-            const uint32_t exp_ja = mod65535_u32(j_r * a_i * step_L);
-            packet_mul_add_gf16(*enc->kt, out_wire, fold_tmp, tbl.exp_table[exp_ja], S);
+        } else {
+            uint16_t hpows[6]{};
+            hpows[0] = 1u;
+            for (uint32_t k = 1u; k < enc->m_mom && k < 6u; ++k) {
+                hpows[k] = serval::gf16_mul_log(hpows[k - 1u], h_cur);
+            }
+            for (uint32_t i = 0u; i < enc->m_mom; ++i) {
+                uint32_t acc = 0u;
+                for (uint32_t j = i; j < enc->m_mom; ++j) {
+                    if ((i & j) == i) {
+                        acc ^= gf32_mul_gf16(a_coef[j], hpows[j - i]);
+                    }
+                }
+                a_prime[i] = acc;
+            }
         }
         const uint8_t* mom_ptrs[6];
         for (uint32_t i = 0u; i < enc->m_mom; ++i) {
             mom_ptrs[i] = moment_slot(enc, i);
         }
-        batch_matmul_gf32_1dst(*enc->kt, out_wire, mom_ptrs, enc->m_mom, a_coef, S, /*accumulate=*/true);
+        batch_matmul_gf32_1dst(kt, out_wire, mom_ptrs, enc->m_mom, a_prime, S, /*accumulate=*/true);
         enc->has_emitted = true;
         enc->next_repair_ord = repair_ord + 1u;
         *out_written = S;
@@ -1323,19 +1732,26 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
     }
     batch_matmul_gf32_1dst(*enc->kt, out_wire, mom_ptrs, enc->m_mom, a_prime, S, /*accumulate=*/false);
 
-    // 2. Drain L1D-hot D-FIFO into folded cur_bank, then gather live A folded bins + valid delay_ring[0..3].
-    drain_all_fifo(enc);
-
+    // 2. Gather live A folded cur_bank bins + live L1D-hot D-FIFO slots + valid delay_ring[0..3]
+    //    directly into ONE GF16 dot-product (ZERO D-FIFO bank drains on emit_repair!).
     const uint8_t* gf16_srcs[64];
     uint16_t gf16_w[64];
     uint32_t cnt16 = 0u;
     const uint32_t j_step_L = mod65535_u32(j_r * step_L);
+    const bool fuse_ones =
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+        (enc->kt->isa == serval::IsaLevel::Avx512Gfni) ||
+#endif
+#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+        (enc->kt->isa == serval::IsaLevel::Avx2Gfni) ||
+#endif
+        false;
 
     uint32_t exp_ja = 0u;
     for (uint32_t a_i = 0u; a_i < A; ++a_i) {
         const uint32_t slot = a_i * d + h_r;
         if (bank_tag(enc, enc->cur_bank, slot) == enc->cur_gen) {
-            if (exp_ja == 0u) {
+            if (exp_ja == 0u && !fuse_ones) {
                 enc->kt->xor_buf(out_wire, bank_slot(enc, enc->cur_bank, slot), S);
             } else {
                 gf16_srcs[cnt16] = bank_slot(enc, enc->cur_bank, slot);
@@ -1346,6 +1762,21 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
         exp_ja += j_step_L;
         if (exp_ja >= 65535u) exp_ja -= 65535u;
     }
+    if (enc->fifo_count > 0u) {
+        uint32_t fslot = enc->fifo_head;
+        for (uint32_t f = 0u; f < enc->fifo_count; ++f) {
+            const uint32_t bin_r = enc->fifo_res[fslot];
+            const uint32_t exp_jf = mod65535_u32(bin_r * j_step_L);
+            if (exp_jf == 0u && !fuse_ones) {
+                enc->kt->xor_buf(out_wire, fifo_slot(enc, fslot), S);
+            } else {
+                gf16_srcs[cnt16] = fifo_slot(enc, fslot);
+                gf16_w[cnt16] = tbl.exp_table[exp_jf];
+                ++cnt16;
+            }
+            if (++fslot == enc->fifo_cap) fslot = 0u;
+        }
+    }
     if (enc->r_delay > 0u) {
         for (uint32_t i = 0u; i < 4u; ++i) {
             if (enc->delay_valid_slot[i] == 0u) {
@@ -1353,7 +1784,7 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
             }
             const uint32_t bin_r = enc->delay_res[i];
             const uint32_t exp_jb = mod65535_u32(bin_r * j_step_L);
-            if (exp_jb == 0u) {
+            if (exp_jb == 0u && !fuse_ones) {
                 enc->kt->xor_buf(out_wire, delay_slot(enc, i), S);
             } else {
                 gf16_srcs[cnt16] = delay_slot(enc, i);

@@ -287,6 +287,129 @@ void scalar_siphash24_batch(uint64_t k0,
     }
 }
 
+void scalar_siphash24_counter_batch(uint64_t k0,
+                                    uint64_t k1,
+                                    uint64_t ctr_start,
+                                    uint64_t* outs,
+                                    size_t count) noexcept {
+    const uint64_t iv0 = 0x736f6d6570736575ULL ^ k0;
+    const uint64_t iv1 = 0x646f72616e646f6dULL ^ k1;
+    const uint64_t iv2 = 0x6c7967656e657261ULL ^ k0;
+    const uint64_t iv3 = 0x7465646279746573ULL ^ k1;
+    const uint64_t b = uint64_t{8u} << 56u;
+
+    for (size_t i = 0u; i < count; ++i) {
+        const uint64_t m = ctr_start + i;
+        uint64_t v0 = iv0, v1 = iv1, v2 = iv2, v3 = iv3 ^ m;
+        sipround_local(v0, v1, v2, v3);
+        sipround_local(v0, v1, v2, v3);
+        v0 ^= m;
+        v3 ^= b;
+        sipround_local(v0, v1, v2, v3);
+        sipround_local(v0, v1, v2, v3);
+        v0 ^= b;
+        v2 ^= 0xFFULL;
+        sipround_local(v0, v1, v2, v3);
+        sipround_local(v0, v1, v2, v3);
+        sipround_local(v0, v1, v2, v3);
+        sipround_local(v0, v1, v2, v3);
+        outs[i] = v0 ^ v1 ^ v2 ^ v3;
+    }
+}
+
+void scalar_sample_pc_support_retry0(uint64_t sup_k0,
+                                     uint64_t sup_k1,
+                                     uint32_t k,
+                                     uint32_t a,
+                                     uint32_t p,
+                                     uint32_t draw_w,
+                                     uint32_t max_supp_deg,
+                                     const uint32_t* pkt_ids,
+                                     uint32_t id_base,
+                                     size_t count,
+                                     uint16_t* out_supp,
+                                     uint32_t* out_reject_indices,
+                                     size_t* out_reject_count) noexcept {
+    const uint64_t iv0 = 0x736f6d6570736575ULL ^ sup_k0;
+    const uint64_t iv1 = 0x646f72616e646f6dULL ^ sup_k1;
+    const uint64_t iv2 = 0x6c7967656e657261ULL ^ sup_k0;
+    const uint64_t iv3 = 0x7465646279746573ULL ^ sup_k1;
+    const uint64_t b = uint64_t{8u} << 56u;
+    const uint64_t w_pow = uint64_t{1u} << draw_w;
+    const uint64_t w_mask = w_pow - 1u;
+    const uint32_t bases[2] = {0u, a};
+    const uint32_t pops[2]  = {a, p};
+    uint64_t th_a[6], th_p[5];
+    for (uint32_t d = 0u; d < 6u; ++d) th_a[d] = w_pow % static_cast<uint64_t>(a - d);
+    for (uint32_t d = 0u; d < 5u; ++d) th_p[d] = (p > d) ? (w_pow % static_cast<uint64_t>(p - d)) : 0u;
+
+    auto sip1 = [&](uint64_t m) noexcept -> uint64_t {
+        uint64_t v0 = iv0, v1 = iv1, v2 = iv2, v3 = iv3 ^ m;
+        sipround_local(v0, v1, v2, v3); sipround_local(v0, v1, v2, v3); v0 ^= m;
+        v3 ^= b; sipround_local(v0, v1, v2, v3); sipround_local(v0, v1, v2, v3); v0 ^= b;
+        v2 ^= 0xFFULL;
+        sipround_local(v0, v1, v2, v3); sipround_local(v0, v1, v2, v3);
+        sipround_local(v0, v1, v2, v3); sipround_local(v0, v1, v2, v3);
+        return v0 ^ v1 ^ v2 ^ v3;
+    };
+
+    size_t rej_cnt = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const uint32_t id = (pkt_ids != nullptr) ? pkt_ids[i] : (id_base + static_cast<uint32_t>(i));
+        const uint64_t lo = sip1(static_cast<uint64_t>(id));
+        const uint64_t hi = sip1(static_cast<uint64_t>(id) | (uint64_t{1u} << 32u));
+        const uint32_t sel = static_cast<uint32_t>(lo & 0x1Fu);
+        uint32_t d = 0u, hp = 0u;
+        if (k == 1024u) {
+            if (sel < 17u)      { d = 2u; hp = 4u; }
+            else if (sel < 20u) { d = 3u; hp = 2u; }
+            else                { d = 6u; hp = 0u; }
+        } else if (k == 4096u) {
+            if (sel < 15u)      { d = 2u; hp = 3u; }
+            else if (sel < 19u) { d = 3u; hp = 2u; }
+            else                { d = 5u; hp = 0u; }
+        } else {
+            if (sel < 15u)      { d = 2u; hp = 3u; }
+            else if (sel < 20u) { d = 3u; hp = 2u; }
+            else                { d = 5u; hp = 0u; }
+        }
+        uint16_t* dst = out_supp + i * max_supp_deg;
+        const uint32_t take[2] = {d, hp};
+        uint32_t cnt = 0u;
+        bool ok = true;
+        for (uint32_t seg = 0u; seg < 2u; ++seg) {
+            const uint32_t base = bases[seg];
+            const uint32_t m_pop = pops[seg];
+            const uint32_t t_cnt = take[seg];
+            for (uint32_t j = m_pop - t_cnt; j < m_pop; ++j) {
+                const uint32_t bit_off = 5u + cnt * draw_w;
+                uint64_t x_t = (bit_off < 64u)
+                    ? ((lo >> bit_off) | ((bit_off + draw_w > 64u) ? (hi << (64u - bit_off)) : 0u))
+                    : (hi >> (bit_off - 64u));
+                x_t &= w_mask;
+                const uint64_t R_t = static_cast<uint64_t>(j + 1u);
+                const uint64_t prod = x_t * R_t;
+                const uint64_t r_mod = prod & w_mask;
+                const uint64_t th = (seg == 0u) ? th_a[a - 1u - j] : th_p[p - 1u - j];
+                if (r_mod < th) { ok = false; break; }
+                const uint16_t pos = static_cast<uint16_t>(base + static_cast<uint32_t>(prod >> draw_w));
+                bool exists = false;
+                for (uint32_t prev = 0u; prev < cnt; ++prev) {
+                    if (dst[prev] == pos) { exists = true; break; }
+                }
+                dst[cnt++] = exists ? static_cast<uint16_t>(base + j) : pos;
+            }
+            if (!ok) break;
+        }
+        if (ok) {
+            if (max_supp_deg == 6u && cnt == 5u) dst[5] = 0xFFFFu;
+        } else {
+            out_reject_indices[rej_cnt++] = static_cast<uint32_t>(i);
+        }
+    }
+    *out_reject_count = rej_cnt;
+}
+
 inline void get_plan_row(const SparseStripPlan& plan,
                          uint32_t row,
                          const uint16_t** out_ptr,
@@ -382,6 +505,172 @@ void scalar_m4ri_nibble_sweep(uint64_t* H_aug,
             for (uint32_t w = 0u; w < row_words; ++w) {
                 rr[w] ^= add_r[w];
             }
+        }
+    }
+}
+
+uint32_t scalar_m4ri_rref(uint64_t* H_aug,
+                          uint64_t* m4ri_tbl,
+                          uint32_t tbl_max_entries,
+                          uint8_t* is_piv,
+                          uint16_t* piv_cols,
+                          uint32_t q,
+                          uint32_t u,
+                          uint32_t row_words) noexcept {
+    if (q == 0u || u == 0u || tbl_max_entries < 2u || m4ri_tbl == nullptr) return 0u;
+    uint32_t max_k = 1u;
+    if (tbl_max_entries >= 64u && q >= 48u) max_k = 6u;
+    else if (tbl_max_entries >= 32u && q >= 32u) max_k = 5u;
+    else if (tbl_max_entries >= 16u) max_k = 4u;
+    else if (tbl_max_entries >= 8u)  max_k = 3u;
+    else if (tbl_max_entries >= 4u)  max_k = 2u;
+    uint32_t rank_r = 0u;
+    uint32_t col = 0u;
+    uint32_t first_free_word = (u + 63u) / 64u;
+
+    while (col < u && rank_r < q) {
+        uint32_t blk_cols[6] = {};
+        uint32_t blk_cnt = 0u;
+        const uint32_t blk_row_start = rank_r;
+        uint32_t w_start = (first_free_word < (col >> 6u)) ? first_free_word : (col >> 6u);
+
+        while (col < u && rank_r < q && blk_cnt < max_k) {
+            const uint32_t cw = col >> 6u;
+            const uint32_t cs = col & 63u;
+            const uint64_t cb = uint64_t{1u} << cs;
+            uint32_t piv_col_bits = 0u;
+            for (uint32_t p = 0u; p < blk_cnt; ++p) {
+                if ((H_aug[static_cast<size_t>(blk_row_start + p) * row_words + cw] & cb) != 0u) {
+                    piv_col_bits |= (uint32_t{1u} << p);
+                }
+            }
+            uint32_t piv = q;
+            for (uint32_t r = rank_r; r < q; ++r) {
+                const uint64_t* rr = H_aug + static_cast<size_t>(r) * row_words;
+                uint64_t bit_val = (rr[cw] >> cs) & 1u;
+                uint32_t pm = piv_col_bits;
+                while (pm != 0u) {
+                    const uint32_t p = scalar_ctz64(pm);
+                    pm &= (pm - 1u);
+                    const uint32_t pc = blk_cols[p];
+                    bit_val ^= ((rr[pc >> 6u] >> (pc & 63u)) & 1u);
+                }
+                if (bit_val != 0u) { piv = r; break; }
+            }
+            if (piv == q) {
+                if (cw < first_free_word) {
+                    first_free_word = cw;
+                    if (first_free_word < w_start) w_start = first_free_word;
+                }
+                ++col;
+                continue;
+            }
+            if (piv != rank_r) {
+                uint64_t* ra = H_aug + static_cast<size_t>(rank_r) * row_words;
+                uint64_t* rb = H_aug + static_cast<size_t>(piv) * row_words;
+                for (uint32_t w = w_start; w < row_words; ++w) {
+                    const uint64_t t = ra[w]; ra[w] = rb[w]; rb[w] = t;
+                }
+            }
+            uint64_t* cur = H_aug + static_cast<size_t>(rank_r) * row_words;
+            for (uint32_t p = 0u; p < blk_cnt; ++p) {
+                const uint32_t pc = blk_cols[p];
+                if ((cur[pc >> 6u] & (uint64_t{1u} << (pc & 63u))) != 0u) {
+                    const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + p) * row_words;
+                    for (uint32_t w = w_start; w < row_words; ++w) cur[w] ^= pr[w];
+                }
+            }
+            for (uint32_t p = 0u; p < blk_cnt; ++p) {
+                uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + p) * row_words;
+                if ((pr[cw] & cb) != 0u) {
+                    for (uint32_t w = w_start; w < row_words; ++w) pr[w] ^= cur[w];
+                }
+            }
+            blk_cols[blk_cnt] = col;
+            piv_cols[rank_r] = static_cast<uint16_t>(col);
+            is_piv[col] = 1u;
+            ++blk_cnt;
+            ++rank_r;
+            ++col;
+        }
+        if (blk_cnt == 0u) break;
+
+        const uint32_t rem_w = row_words - w_start;
+        const uint32_t tbl_sz = uint32_t{1u} << blk_cnt;
+        std::memset(m4ri_tbl, 0, static_cast<size_t>(rem_w) * sizeof(uint64_t));
+        uint32_t prev_g = 0u;
+        for (uint32_t idx = 1u; idx < tbl_sz; ++idx) {
+            const uint32_t cur_g = idx ^ (idx >> 1u);
+            const uint32_t bit = scalar_ctz64(idx);
+            const uint64_t* pr = H_aug + static_cast<size_t>(blk_row_start + bit) * row_words + w_start;
+            const uint64_t* pt = m4ri_tbl + static_cast<size_t>(prev_g) * rem_w;
+            uint64_t* dt = m4ri_tbl + static_cast<size_t>(cur_g) * rem_w;
+            for (uint32_t w = 0u; w < rem_w; ++w) dt[w] = pt[w] ^ pr[w];
+            prev_g = cur_g;
+        }
+
+        const uint32_t blk_row_end = blk_row_start + blk_cnt;
+        const bool contig = (blk_cols[blk_cnt - 1u] == blk_cols[0] + blk_cnt - 1u) &&
+                            ((blk_cols[0] >> 6u) == (blk_cols[blk_cnt - 1u] >> 6u));
+        const uint32_t cw0 = blk_cols[0] >> 6u;
+        const uint32_t cs0 = blk_cols[0] & 63u;
+        const uint32_t kmask = tbl_sz - 1u;
+        auto sweep_range = [&](uint32_t r_beg, uint32_t r_end) noexcept {
+            for (uint32_t r = r_beg; r < r_end; ++r) {
+                uint64_t* rr = H_aug + static_cast<size_t>(r) * row_words;
+                uint32_t nib = 0u;
+                if (contig) {
+                    nib = static_cast<uint32_t>((rr[cw0] >> cs0) & kmask);
+                } else {
+                    for (uint32_t b = 0u; b < blk_cnt; ++b) {
+                        nib |= static_cast<uint32_t>((rr[blk_cols[b] >> 6u] >> (blk_cols[b] & 63u)) & 1u) << b;
+                    }
+                }
+                if (nib != 0u) {
+                    const uint64_t* add_r = m4ri_tbl + static_cast<size_t>(nib) * rem_w;
+                    uint64_t* dst = rr + w_start;
+                    for (uint32_t w = 0u; w < rem_w; ++w) dst[w] ^= add_r[w];
+                }
+            }
+        };
+        sweep_range(0u, blk_row_start);
+        sweep_range(blk_row_end, q);
+    }
+    return rank_r;
+}
+
+void scalar_reverse_tag_prop_96(const SparseStripPlan* plan,
+                                const Tag96* tag_R,
+                                Tag96* TT) noexcept {
+    const uint32_t n = plan->n;
+    const uint32_t m = plan->m;
+    const uint32_t p0 = plan->p0;
+    const uint8_t* tc = plan->tag_coords_3;
+    const Tag96* r0_tbl = tag_R;
+    const Tag96* r1_tbl = tag_R + m;
+    const Tag96* r2_tbl = tag_R + static_cast<size_t>(2u * m);
+    for (uint32_t c = 0u; c < n; ++c) {
+        const Tag96& t0 = r0_tbl[tc[0]];
+        const Tag96& t1 = r1_tbl[tc[1]];
+        const Tag96& t2 = r2_tbl[tc[2]];
+        TT[c].a = t0.a ^ t1.a ^ t2.a;
+        TT[c].b = t0.b ^ t1.b ^ t2.b;
+        tc += 3u;
+    }
+    for (uint32_t step = p0; step > 0u; --step) {
+        const uint32_t k_idx = step - 1u;
+        const uint16_t piv_col = plan->C[k_idx];
+        const uint16_t row = plan->O[k_idx];
+        const uint64_t ta = TT[piv_col].a;
+        const uint64_t tb = TT[piv_col].b;
+        const uint16_t* rcols = nullptr;
+        uint32_t rlen = 0u;
+        get_plan_row(*plan, row, &rcols, &rlen);
+        const uint32_t non_piv = (rlen > 0u) ? (rlen - 1u) : 0u;
+        for (uint32_t t = 0u; t < non_piv; ++t) {
+            const uint16_t col = rcols[t];
+            TT[col].a ^= ta;
+            TT[col].b ^= tb;
         }
     }
 }
@@ -536,6 +825,16 @@ bool scalar_execute_pencil_64(const PencilSchedule* sched,
     return true;
 }
 
+bool scalar_execute_pencil_64_panels(const PencilSchedule* sched,
+                                     const PencilGfniPanels* /*panels*/,
+                                     const uint64_t* orig_A,
+                                     const uint64_t* orig_B,
+                                     const uint8_t* rhs_h_x64,
+                                     uint8_t* out_x_f_x64,
+                                     uint8_t* scratch64) noexcept {
+    return scalar_execute_pencil_64(sched, orig_A, orig_B, rhs_h_x64, out_x_f_x64, scratch64);
+}
+
 inline void scalar_load_rhs_64(const uint8_t* const* input_ptrs,
                                uint32_t pkt_count,
                                uint16_t row,
@@ -569,9 +868,14 @@ bool scalar_solve_strip_64(const SparseStripPlan* plan,
     const uint32_t m  = plan->m;
     const uint32_t h  = plan->h;
     const uint32_t h2_blk = plan->h2_blk;
+    const bool reidx = (plan->reindexed_d_stripe != 0u);
 
-    for (uint32_t i = 0u; i < u; ++i) {
-        std::memset(d_stripe + static_cast<size_t>(plan->C[p0 + i]) * 64u, 0, 64u);
+    if (reidx) {
+        std::memset(d_stripe + static_cast<size_t>(p0) * 64u, 0, static_cast<size_t>(u) * 64u);
+    } else {
+        for (uint32_t i = 0u; i < u; ++i) {
+            std::memset(d_stripe + static_cast<size_t>(plan->C[p0 + i]) * 64u, 0, 64u);
+        }
     }
     auto run_pivots_scalar = [&]() noexcept {
         if (plan->piv4_cols != nullptr) {
@@ -580,9 +884,9 @@ bool scalar_solve_strip_64(const SparseStripPlan* plan,
             for (uint32_t run = 0u; run < plan->num_piv_runs; ++run) {
                 const uint32_t end_step = step + plan->piv_run_lens[run];
                 for (; step < end_step; ++step) {
-                    const uint16_t piv_col = plan->C[step];
+                    const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan->C[step]);
                     const uint16_t row = plan->O[step];
-                    uint8_t* dst = d_stripe + static_cast<size_t>(piv_col) * 64u;
+                    uint8_t* dst = d_stripe + static_cast<size_t>(dst_slot) * 64u;
                     scalar_load_rhs_64(input_ptrs, plan->pkt_count, row, off, strip_len, dst);
                     scalar_xor_64(dst, d_stripe + static_cast<size_t>(p4[0]) * 64u);
                     scalar_xor_64(dst, d_stripe + static_cast<size_t>(p4[1]) * 64u);
@@ -591,9 +895,9 @@ bool scalar_solve_strip_64(const SparseStripPlan* plan,
                     p4 += 4u;
                 }
                 if (step < p0) {
-                    const uint16_t piv_col = plan->C[step];
+                    const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan->C[step]);
                     const uint32_t pr = static_cast<uint32_t>(plan->O[step]) - plan->pkt_count;
-                    uint8_t* dst = d_stripe + static_cast<size_t>(piv_col) * 64u;
+                    uint8_t* dst = d_stripe + static_cast<size_t>(dst_slot) * 64u;
                     std::memset(dst, 0, 64u);
                     const uint32_t beg = plan->pre_offsets[pr];
                     const uint32_t end = plan->pre_offsets[pr + 1u];
@@ -609,9 +913,9 @@ bool scalar_solve_strip_64(const SparseStripPlan* plan,
             return;
         }
         for (uint32_t step = 0u; step < p0; ++step) {
-            const uint16_t piv_col = plan->C[step];
+            const uint32_t dst_slot = reidx ? step : static_cast<uint32_t>(plan->C[step]);
             const uint16_t row = plan->O[step];
-            uint8_t* dst = d_stripe + static_cast<size_t>(piv_col) * 64u;
+            uint8_t* dst = d_stripe + static_cast<size_t>(dst_slot) * 64u;
             scalar_load_rhs_64(input_ptrs, plan->pkt_count, row, off, strip_len, dst);
             const uint16_t* rcols = nullptr;
             uint32_t rlen = 0u;
@@ -673,13 +977,24 @@ bool scalar_solve_strip_64(const SparseStripPlan* plan,
     uint8_t* b0 = shared_stage;
     uint8_t* b1 = shared_stage + static_cast<size_t>(m) * 64u;
     uint8_t* b2 = shared_stage + static_cast<size_t>(2u * m) * 64u;
-    const uint8_t* tc = plan->tag_coords_3;
-    for (uint32_t c = 0u; c < plan->n; ++c) {
-        const uint8_t* src = d_stripe + static_cast<size_t>(c) * 64u;
-        scalar_xor_64(b0 + static_cast<size_t>(tc[0]) * 64u, src);
-        scalar_xor_64(b1 + static_cast<size_t>(tc[1]) * 64u, src);
-        scalar_xor_64(b2 + static_cast<size_t>(tc[2]) * 64u, src);
-        tc += 3u;
+    const uint8_t* tag_coords_3 = plan->tag_coords_3;
+    if (reidx) {
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint8_t* src = d_stripe + static_cast<size_t>(step) * 64u;
+            const uint8_t* tc = tag_coords_3 + static_cast<size_t>(step) * 3u;
+            scalar_xor_64(b0 + static_cast<size_t>(tc[0]) * 64u, src);
+            scalar_xor_64(b1 + static_cast<size_t>(tc[1]) * 64u, src);
+            scalar_xor_64(b2 + static_cast<size_t>(tc[2]) * 64u, src);
+        }
+    } else {
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint32_t c = plan->C[step];
+            const uint8_t* src = d_stripe + static_cast<size_t>(c) * 64u;
+            const uint8_t* tc = tag_coords_3 + static_cast<size_t>(c) * 3u;
+            scalar_xor_64(b0 + static_cast<size_t>(tc[0]) * 64u, src);
+            scalar_xor_64(b1 + static_cast<size_t>(tc[1]) * 64u, src);
+            scalar_xor_64(b2 + static_cast<size_t>(tc[2]) * 64u, src);
+        }
     }
     for (uint32_t bj = 0u; bj < plan->m3_blk; ++bj) {
         scalar_transpose_8x64(shared_stage + static_cast<size_t>(bj) * 512u);
@@ -723,13 +1038,19 @@ bool scalar_solve_strip_64(const SparseStripPlan* plan,
         }
     }
 
-    for (uint32_t i = 0u; i < plan->rank_r; ++i) {
-        std::memcpy(d_stripe + static_cast<size_t>(plan->C[p0 + plan->piv_cols[i]]) * 64u,
-                    w_buf + static_cast<size_t>(i) * 64u, 64u);
-    }
-    for (uint32_t c = 0u; c < plan->free_f; ++c) {
-        std::memcpy(d_stripe + static_cast<size_t>(plan->C[p0 + plan->free_cols[c]]) * 64u,
-                    if_buf + static_cast<size_t>(c) * 64u, 64u);
+    if (reidx) {
+        std::memcpy(d_stripe + static_cast<size_t>(p0) * 64u, w_buf, static_cast<size_t>(plan->rank_r) * 64u);
+        std::memcpy(d_stripe + static_cast<size_t>(p0 + plan->rank_r) * 64u,
+                    if_buf, static_cast<size_t>(plan->free_f) * 64u);
+    } else {
+        for (uint32_t i = 0u; i < plan->rank_r; ++i) {
+            std::memcpy(d_stripe + static_cast<size_t>(plan->C[p0 + plan->piv_cols[i]]) * 64u,
+                        w_buf + static_cast<size_t>(i) * 64u, 64u);
+        }
+        for (uint32_t c = 0u; c < plan->free_f; ++c) {
+            std::memcpy(d_stripe + static_cast<size_t>(plan->C[p0 + plan->free_cols[c]]) * 64u,
+                        if_buf + static_cast<size_t>(c) * 64u, 64u);
+        }
     }
     run_pivots_scalar();
     return true;
@@ -762,7 +1083,14 @@ void scalar_emit_sparse_64(const uint8_t* d_stripe,
     }
 }
 
-uint8_t scalar_gf8_mul_byte(uint8_t a, uint8_t b) noexcept {
+struct ScalarGf8Tables {
+    uint16_t log_tbl[256];
+    uint8_t  exp_tbl[1025];
+    uint8_t  mul20[256];
+    uint8_t  mul6C[256];
+};
+
+constexpr uint8_t scalar_gf8_mul_ce(uint8_t a, uint8_t b) noexcept {
     uint8_t r = 0u;
     for (uint32_t bit = 0u; bit < 8u; ++bit) {
         if ((b & 1u) != 0u) r = static_cast<uint8_t>(r ^ a);
@@ -773,7 +1101,40 @@ uint8_t scalar_gf8_mul_byte(uint8_t a, uint8_t b) noexcept {
     return r;
 }
 
-uint16_t scalar_gf16_mul_word(uint16_t a, uint16_t b) noexcept {
+constexpr ScalarGf8Tables make_scalar_gf8_tables() noexcept {
+    ScalarGf8Tables t{};
+    t.log_tbl[0] = 512u;
+    uint8_t v = 1u;
+    for (uint32_t i = 0u; i < 255u; ++i) {
+        t.log_tbl[v] = static_cast<uint16_t>(i);
+        t.exp_tbl[i] = v;
+        t.exp_tbl[i + 255u] = v;
+        v = scalar_gf8_mul_ce(v, 0x03u);
+    }
+    for (uint32_t i = 510u; i < 1025u; ++i) {
+        t.exp_tbl[i] = 0u;
+    }
+    for (uint32_t x = 0u; x < 256u; ++x) {
+        t.mul20[x] = scalar_gf8_mul_ce(static_cast<uint8_t>(x), 0x20u);
+        t.mul6C[x] = scalar_gf8_mul_ce(static_cast<uint8_t>(x), 0x6Cu);
+    }
+    return t;
+}
+
+constexpr ScalarGf8Tables kScalarGf8 = make_scalar_gf8_tables();
+static_assert(kScalarGf8.exp_tbl[0] == 1u && kScalarGf8.exp_tbl[255] == 1u &&
+              kScalarGf8.exp_tbl[kScalarGf8.log_tbl[0x53u] + kScalarGf8.log_tbl[0xCAu]] == 1u &&
+              kScalarGf8.exp_tbl[kScalarGf8.log_tbl[0u] + kScalarGf8.log_tbl[0x53u]] == 0u &&
+              kScalarGf8.exp_tbl[kScalarGf8.log_tbl[0u] + kScalarGf8.log_tbl[0u]] == 0u &&
+              kScalarGf8.mul20[0x20u] == 0x6Cu,
+              "Scalar GF(2^8) log/exp/mul20 table sanity check");
+
+inline uint8_t scalar_gf8_mul_byte(uint8_t a, uint8_t b) noexcept {
+    return kScalarGf8.exp_tbl[static_cast<size_t>(kScalarGf8.log_tbl[a]) +
+                              static_cast<size_t>(kScalarGf8.log_tbl[b])];
+}
+
+inline uint16_t scalar_gf16_mul_word(uint16_t a, uint16_t b) noexcept {
     const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
     const uint8_t a1 = static_cast<uint8_t>(a >> 8u);
     const uint8_t b0 = static_cast<uint8_t>(b & 0xFFu);
@@ -781,22 +1142,47 @@ uint16_t scalar_gf16_mul_word(uint16_t a, uint16_t b) noexcept {
     const uint8_t p0 = scalar_gf8_mul_byte(a0, b0);
     const uint8_t p1 = scalar_gf8_mul_byte(a1, b1);
     const uint8_t ps = scalar_gf8_mul_byte(static_cast<uint8_t>(a0 ^ a1), static_cast<uint8_t>(b0 ^ b1));
-    const uint8_t lo = static_cast<uint8_t>(p0 ^ scalar_gf8_mul_byte(p1, 0x20u));
+    const uint8_t lo = static_cast<uint8_t>(p0 ^ kScalarGf8.mul20[p1]);
     const uint8_t hi = static_cast<uint8_t>(ps ^ p0);
     return static_cast<uint16_t>(lo | (static_cast<uint16_t>(hi) << 8u));
 }
 
-uint32_t scalar_gf32_mul_word(uint32_t a, uint32_t b) noexcept {
-    const uint16_t a0 = static_cast<uint16_t>(a & 0xFFFFu);
-    const uint16_t a1 = static_cast<uint16_t>(a >> 16u);
-    const uint16_t b0 = static_cast<uint16_t>(b & 0xFFFFu);
-    const uint16_t b1 = static_cast<uint16_t>(b >> 16u);
-    const uint16_t p0 = scalar_gf16_mul_word(a0, b0);
-    const uint16_t p1 = scalar_gf16_mul_word(a1, b1);
-    const uint16_t ps = scalar_gf16_mul_word(static_cast<uint16_t>(a0 ^ a1), static_cast<uint16_t>(b0 ^ b1));
-    const uint16_t lo = static_cast<uint16_t>(p0 ^ scalar_gf16_mul_word(p1, 0x2000u));
-    const uint16_t hi = static_cast<uint16_t>(ps ^ p0);
-    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16u);
+inline uint32_t scalar_gf32_mul_word(uint32_t a, uint32_t b) noexcept {
+    const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
+    const uint8_t a1 = static_cast<uint8_t>((a >> 8u) & 0xFFu);
+    const uint8_t a2 = static_cast<uint8_t>((a >> 16u) & 0xFFu);
+    const uint8_t a3 = static_cast<uint8_t>((a >> 24u) & 0xFFu);
+    const uint8_t b0 = static_cast<uint8_t>(b & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>((b >> 8u) & 0xFFu);
+    const uint8_t b2 = static_cast<uint8_t>((b >> 16u) & 0xFFu);
+    const uint8_t b3 = static_cast<uint8_t>((b >> 24u) & 0xFFu);
+    const uint8_t a01 = static_cast<uint8_t>(a0 ^ a1);
+    const uint8_t a23 = static_cast<uint8_t>(a2 ^ a3);
+    const uint8_t b01 = static_cast<uint8_t>(b0 ^ b1);
+    const uint8_t b23 = static_cast<uint8_t>(b2 ^ b3);
+    const uint8_t l0 = scalar_gf8_mul_byte(a0, b0);
+    const uint8_t l1 = scalar_gf8_mul_byte(a1, b1);
+    const uint8_t l2 = scalar_gf8_mul_byte(a01, b01);
+    const uint8_t h0 = scalar_gf8_mul_byte(a2, b2);
+    const uint8_t h1 = scalar_gf8_mul_byte(a3, b3);
+    const uint8_t h2 = scalar_gf8_mul_byte(a23, b23);
+    const uint8_t s0 = scalar_gf8_mul_byte(static_cast<uint8_t>(a0 ^ a2), static_cast<uint8_t>(b0 ^ b2));
+    const uint8_t s1 = scalar_gf8_mul_byte(static_cast<uint8_t>(a1 ^ a3), static_cast<uint8_t>(b1 ^ b3));
+    const uint8_t s2 = scalar_gf8_mul_byte(static_cast<uint8_t>(a01 ^ a23), static_cast<uint8_t>(b01 ^ b23));
+    const uint8_t lo0 = static_cast<uint8_t>(l0 ^ kScalarGf8.mul20[l1]);
+    const uint8_t lo1 = static_cast<uint8_t>(l2 ^ l0);
+    const uint8_t hi0 = static_cast<uint8_t>(h0 ^ kScalarGf8.mul20[h1]);
+    const uint8_t hi1 = static_cast<uint8_t>(h2 ^ h0);
+    const uint8_t sm0 = static_cast<uint8_t>(s0 ^ kScalarGf8.mul20[s1]);
+    const uint8_t sm1 = static_cast<uint8_t>(s2 ^ s0);
+    const uint8_t out0 = static_cast<uint8_t>(lo0 ^ kScalarGf8.mul6C[hi1]);
+    const uint8_t out1 = static_cast<uint8_t>(lo1 ^ kScalarGf8.mul20[static_cast<uint8_t>(hi0 ^ hi1)]);
+    const uint8_t out2 = static_cast<uint8_t>(sm0 ^ lo0);
+    const uint8_t out3 = static_cast<uint8_t>(sm1 ^ lo1);
+    return static_cast<uint32_t>(out0) |
+           (static_cast<uint32_t>(out1) << 8u) |
+           (static_cast<uint32_t>(out2) << 16u) |
+           (static_cast<uint32_t>(out3) << 24u);
 }
 
 uint32_t scalar_load_le32(const uint8_t* p) noexcept {
@@ -871,6 +1257,872 @@ void scalar_gf32_scale(uint8_t* dst, size_t bytes, uint32_t scalar) noexcept {
     }
 }
 
+// ============================================================================
+// Cycle-2 Coarse P32 Scalar Leaves (Pure ISA Baseline)
+// ============================================================================
+
+inline uint32_t scalar_p32_raw_toe(const uint64_t* xi, uint32_t pos) noexcept {
+    const uint32_t w = pos >> 6u;
+    const uint32_t b = pos & 63u;
+    const uint64_t lo = xi[w];
+    const uint64_t hi = xi[w + 1u];
+    return static_cast<uint32_t>((b == 0u) ? lo : ((lo >> b) | (hi << (64u - b))));
+}
+
+inline uint32_t scalar_p32_raw_qtoe(const uint64_t* xi, uint32_t pos) noexcept {
+    const uint32_t t = scalar_p32_raw_toe(xi, pos);
+    return (pos >= 8u) ? (t ^ scalar_p32_raw_toe(xi, pos - 8u)) : t;
+}
+
+inline uint32_t scalar_bitrev32(uint32_t x) noexcept {
+    x = ((x & 0x55555555u) << 1u) | ((x >> 1u) & 0x55555555u);
+    x = ((x & 0x33333333u) << 2u) | ((x >> 2u) & 0x33333333u);
+    x = ((x & 0x0F0F0F0Fu) << 4u) | ((x >> 4u) & 0x0F0F0F0Fu);
+    x = ((x & 0x00FF00FFu) << 8u) | ((x >> 8u) & 0x00FF00FFu);
+    return (x << 16u) | (x >> 16u);
+}
+
+void scalar_p32_symbolic_f_and_h(const P32DecodeStripPlan* plan,
+                                 uint64_t* F,
+                                 uint64_t* H_aug,
+                                 uint32_t w0,
+                                 uint32_t sw,
+                                 uint32_t u_words,
+                                 uint32_t row_words) noexcept {
+    const uint32_t p0 = plan->p0;
+    const uint32_t u  = plan->u;
+    const uint32_t q  = plan->q;
+    const uint32_t k  = plan->k;
+    const uint32_t J  = plan->J;
+    const uint32_t pkt_count = plan->pkt_count;
+    const uint32_t max_supp_deg = plan->max_supp_deg;
+    const uint16_t* C = plan->C;
+    const uint16_t* O = plan->O;
+    const uint32_t* pkt_ids = plan->pkt_ids;
+    const uint16_t* rep_supp = plan->rep_supp;
+    const uint32_t* pre_off = plan->pre_off;
+    const uint16_t* pre_cols = plan->pre_cols;
+    const uint16_t* L = plan->L;
+    const uint16_t* P0 = plan->P0;
+    const uint64_t* xi_words = plan->xi_words;
+
+    uint32_t zj_pos[32];
+    for (uint32_t b = 0u; b < 32u; ++b) zj_pos[b] = UINT32_MAX;
+    for (uint32_t i = 0u; i < u; ++i) {
+        const uint32_t c = C[p0 + i];
+        if (c >= J && c < J + 32u) zj_pos[c - J] = i;
+    }
+    const uint32_t slab_lo = w0 * 64u;
+    const uint32_t slab_hi = (w0 + sw) * 64u;
+    bool zj_in_slab = false;
+    for (uint32_t b = 0u; b < 32u; ++b) {
+        if (zj_pos[b] >= slab_lo && zj_pos[b] < slab_hi) { zj_in_slab = true; break; }
+    }
+    auto inject_zj_mask = [&](uint64_t* dst, uint32_t r_mask) noexcept {
+        uint32_t rm = r_mask;
+        while (rm != 0u) {
+            const uint32_t b = scalar_ctz64(rm);
+            rm &= (rm - 1u);
+            const uint32_t idx = zj_pos[b];
+            if (idx >= slab_lo && idx < slab_hi) {
+                dst[(idx >> 6u) - w0] ^= uint64_t{1u} << (idx & 63u);
+            }
+        }
+    };
+    auto xor_words = [](uint64_t* dst, const uint64_t* src, uint32_t words) noexcept {
+        for (uint32_t w = 0u; w < words; ++w) dst[w] ^= src[w];
+    };
+
+    for (uint32_t step = 0u; step < p0; ++step) {
+        const uint16_t piv_col = C[step];
+        const uint16_t row = O[step];
+        uint64_t* dst = F + static_cast<size_t>(piv_col) * sw;
+        if (row < pkt_count) {
+            const uint32_t pid = pkt_ids[row];
+            const uint16_t* p = rep_supp + static_cast<size_t>(row) * max_supp_deg;
+            if (pid < k) {
+                uint32_t gmask = static_cast<uint32_t>(p[0] & 0xFFu);
+                const uint32_t blk_base = pid & ~7u;
+                uint32_t raw_acc = 0u;
+                while (gmask != 0u) {
+                    const uint32_t bit_j = scalar_ctz64(gmask);
+                    gmask &= (gmask - 1u);
+                    const uint32_t pos = P0[blk_base + bit_j];
+                    const uint16_t c0 = L[pos];
+                    if (c0 != piv_col) xor_words(dst, F + static_cast<size_t>(c0) * sw, sw);
+                    if (pos >= 8u) {
+                        const uint16_t c1 = L[pos - 8u];
+                        if (c1 != piv_col) xor_words(dst, F + static_cast<size_t>(c1) * sw, sw);
+                    }
+                    if (zj_in_slab) raw_acc ^= scalar_p32_raw_qtoe(xi_words, pos);
+                }
+                if (zj_in_slab && raw_acc != 0u) inject_zj_mask(dst, scalar_bitrev32(raw_acc));
+            } else {
+                const uint32_t rlen = (max_supp_deg == 5u) ? 5u : ((p[5] == 0xFFFFu) ? 5u : 6u);
+                for (uint32_t t = 0u; t < rlen; ++t) {
+                    if (p[t] != piv_col) xor_words(dst, F + static_cast<size_t>(p[t]) * sw, sw);
+                }
+            }
+        } else {
+            const uint32_t pr = row - pkt_count;
+            for (uint32_t idx = pre_off[pr]; idx < pre_off[pr + 1u]; ++idx) {
+                if (pre_cols[idx] != piv_col) xor_words(dst, F + static_cast<size_t>(pre_cols[idx]) * sw, sw);
+            }
+        }
+    }
+
+    for (uint32_t m_idx = 0u; m_idx < q; ++m_idx) {
+        const uint16_t row = O[p0 + m_idx];
+        uint64_t* hrow = H_aug + static_cast<size_t>(m_idx) * row_words;
+        uint64_t* hdst = hrow + w0;
+        if (row < pkt_count) {
+            const uint32_t pid = pkt_ids[row];
+            const uint16_t* p = rep_supp + static_cast<size_t>(row) * max_supp_deg;
+            if (pid < k) {
+                uint32_t gmask = static_cast<uint32_t>(p[0] & 0xFFu);
+                const uint32_t blk_base = pid & ~7u;
+                uint32_t raw_acc = 0u;
+                while (gmask != 0u) {
+                    const uint32_t bit_j = scalar_ctz64(gmask);
+                    gmask &= (gmask - 1u);
+                    const uint32_t pos = P0[blk_base + bit_j];
+                    xor_words(hdst, F + static_cast<size_t>(L[pos]) * sw, sw);
+                    if (pos >= 8u) xor_words(hdst, F + static_cast<size_t>(L[pos - 8u]) * sw, sw);
+                    if (zj_in_slab) raw_acc ^= scalar_p32_raw_qtoe(xi_words, pos);
+                }
+                if (zj_in_slab && raw_acc != 0u) inject_zj_mask(hdst, scalar_bitrev32(raw_acc));
+            } else {
+                const uint32_t rlen = (max_supp_deg == 5u) ? 5u : ((p[5] == 0xFFFFu) ? 5u : 6u);
+                for (uint32_t t = 0u; t < rlen; ++t) xor_words(hdst, F + static_cast<size_t>(p[t]) * sw, sw);
+            }
+        } else {
+            const uint32_t pr = row - pkt_count;
+            for (uint32_t idx = pre_off[pr]; idx < pre_off[pr + 1u]; ++idx) {
+                xor_words(hdst, F + static_cast<size_t>(pre_cols[idx]) * sw, sw);
+            }
+        }
+        if (w0 == 0u) hrow[u_words + (m_idx >> 6u)] = uint64_t{1u} << (m_idx & 63u);
+    }
+}
+
+bool scalar_p32_encode_strip_64(const P32EncodeStripPlan* plan,
+                                const uint8_t* const* src_ptrs,
+                                size_t off,
+                                size_t strip_len,
+                                uint8_t* d_stripe,
+                                uint8_t* B_stripe,
+                                uint8_t* scratch16k) noexcept {
+    const uint32_t k = plan->k;
+    const uint32_t s = plan->s;
+    const uint32_t J = plan->n - 32u;
+    const uint32_t kb = k / 8u;
+    const uint16_t* L = plan->L;
+    const uint16_t* P0 = plan->P0;
+
+    uint8_t* r_hot   = scratch16k;
+    uint8_t* tmp8    = scratch16k + 4096u;
+    uint8_t* ginv_d  = scratch16k + 4608u;
+    uint8_t* zj_tr   = scratch16k + 5120u;
+    uint8_t* pen_scr = scratch16k + 7168u;
+    std::memset(r_hot, 0, 4096u);
+
+    for (uint32_t bj = 0u; bj < kb; ++bj) {
+        const uint32_t base = bj * 8u;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint8_t* dst = tmp8 + static_cast<size_t>(j) * 64u;
+            std::memcpy(dst, src_ptrs[base + j] + off, strip_len);
+            if (strip_len < 64u) std::memset(dst + strip_len, 0, 64u - strip_len);
+        }
+        scalar_transpose_8x64(tmp8);
+        scalar_panel_matvec_impl(r_hot, tmp8, plan->U_D_gfni + static_cast<size_t>(bj) * 8u, 8u, 1u, true);
+        scalar_panel_matvec_impl(ginv_d, tmp8, plan->G_inv_gfni + bj, 1u, 1u, false);
+        scalar_transpose_8x64(ginv_d);
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            std::memcpy(d_stripe + static_cast<size_t>(L[P0[base + j]]) * 64u,
+                        ginv_d + static_cast<size_t>(j) * 64u, 64u);
+        }
+    }
+
+    for (uint32_t bi = 0u; bi < 8u; ++bi) scalar_transpose_8x64(r_hot + static_cast<size_t>(bi) * 512u);
+    uint8_t* rhs32  = r_hot;
+    uint8_t* zj_out = r_hot + 2048u;
+    for (uint32_t r = 0u; r < 32u; ++r) {
+        scalar_gf64_xor_xt_64(rhs32 + static_cast<size_t>(r) * 64u, zj_out + static_cast<size_t>(r) * 64u);
+    }
+    if (!scalar_execute_pencil_64(plan->enc_pencil, plan->orig_A, plan->orig_B, rhs32, zj_out, pen_scr)) {
+        return false;
+    }
+
+    std::memcpy(d_stripe + static_cast<size_t>(J) * 64u, zj_out, 2048u);
+    std::memcpy(zj_tr, zj_out, 2048u);
+    for (uint32_t ub = 0u; ub < 4u; ++ub) scalar_transpose_8x64(zj_tr + static_cast<size_t>(ub) * 512u);
+
+    for (uint32_t bj = 0u; bj < kb; ++bj) {
+        scalar_panel_matvec_impl(ginv_d, zj_tr, plan->PQT_gfni + static_cast<size_t>(bj) * 4u, 1u, 4u, false);
+        scalar_transpose_8x64(ginv_d);
+        const uint32_t base = bj * 8u;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            scalar_xor_64(d_stripe + static_cast<size_t>(L[P0[base + j]]) * 64u,
+                          ginv_d + static_cast<size_t>(j) * 64u);
+        }
+    }
+
+    for (uint32_t i = 8u; i < k; ++i) {
+        scalar_xor_64(d_stripe + static_cast<size_t>(L[i]) * 64u,
+                      d_stripe + static_cast<size_t>(L[i - 8u]) * 64u);
+    }
+
+    for (uint32_t r = 0u; r < s; ++r) {
+        uint8_t* br = B_stripe + static_cast<size_t>(r) * 64u;
+        const uint32_t beg = plan->non_c_off[r];
+        const uint32_t end = plan->non_c_off[r + 1u];
+        if (beg < end) {
+            std::memcpy(br, d_stripe + static_cast<size_t>(plan->non_c_cols[beg]) * 64u, 64u);
+            for (uint32_t idx = beg + 1u; idx < end; ++idx) {
+                scalar_xor_64(br, d_stripe + static_cast<size_t>(plan->non_c_cols[idx]) * 64u);
+            }
+        } else {
+            std::memset(br, 0, 64u);
+        }
+    }
+    std::memset(B_stripe + static_cast<size_t>(s) * 64u, 0, 64u);
+
+    const uint32_t q_un = plan->q_ungrounded;
+    if (q_un > 0u) {
+        alignas(64) uint8_t b_vec[64u * 64u];
+        std::memset(b_vec, 0, static_cast<size_t>(q_un) * 64u);
+        for (uint32_t r = 0u; r < s; ++r) {
+            const uint8_t rn = plan->root_num[r];
+            if (rn != 0xFFu) scalar_xor_64(b_vec + static_cast<size_t>(rn) * 64u, B_stripe + static_cast<size_t>(r) * 64u);
+        }
+        for (uint32_t di = 0u; di < q_un; ++di) {
+            uint8_t* zj = d_stripe + static_cast<size_t>(plan->D_cols[di]) * 64u;
+            std::memset(zj, 0, 64u);
+            uint64_t mask = plan->M_inv[di];
+            while (mask != 0u) {
+                const uint32_t u = scalar_ctz64(mask);
+                mask &= (mask - 1u);
+                scalar_xor_64(zj, b_vec + static_cast<size_t>(u) * 64u);
+            }
+            for (uint32_t idx = plan->d_col_adj_off[di]; idx < plan->d_col_adj_off[di + 1u]; ++idx) {
+                scalar_xor_64(B_stripe + static_cast<size_t>(plan->d_col_adj_rows[idx]) * 64u, zj);
+            }
+        }
+    }
+
+    for (uint32_t idx = plan->order_len; idx > 0u; --idx) {
+        const P32ForestEdge& e = plan->order[idx - 1u];
+        const uint8_t* bc = B_stripe + static_cast<size_t>(e.child) * 64u;
+        std::memcpy(d_stripe + static_cast<size_t>(e.col) * 64u, bc, 64u);
+        scalar_xor_64(B_stripe + static_cast<size_t>(e.parent) * 64u, bc);
+    }
+    return true;
+}
+
+inline void scalar_p32_load_rhs(const P32DecodeStripPlan& plan,
+                                uint32_t row,
+                                const uint8_t* const* input_ptrs,
+                                size_t off,
+                                size_t strip_len,
+                                uint8_t* dst64) noexcept {
+    if (row >= plan.pkt_count) {
+        std::memset(dst64, 0, 64u);
+        return;
+    }
+    const uint32_t pid = plan.pkt_ids[row];
+    const size_t slen = (strip_len < 64u) ? strip_len : 64u;
+    if (pid >= plan.k) {
+        std::memcpy(dst64, input_ptrs[row] + off, slen);
+        if (slen < 64u) std::memset(dst64 + slen, 0, 64u - slen);
+        return;
+    }
+    uint32_t comb = static_cast<uint32_t>(plan.rep_supp[static_cast<size_t>(row) * plan.max_supp_deg] >> 8u);
+    const uint32_t blk_base = pid & ~7u;
+    const uint32_t s0 = scalar_ctz64(comb);
+    comb &= (comb - 1u);
+    std::memcpy(dst64, input_ptrs[plan.out_to_slot[blk_base + s0]] + off, slen);
+    if (slen < 64u) std::memset(dst64 + slen, 0, 64u - slen);
+    while (comb != 0u) {
+        const uint32_t si = scalar_ctz64(comb);
+        comb &= (comb - 1u);
+        if (slen == 64u) {
+            scalar_xor_64(dst64, input_ptrs[plan.out_to_slot[blk_base + si]] + off);
+        } else {
+            scalar_xor_row(dst64, input_ptrs[plan.out_to_slot[blk_base + si]] + off, slen);
+        }
+    }
+}
+
+void scalar_p32_run_pivots(const P32DecodeStripPlan& plan,
+                           const uint8_t* const* input_ptrs,
+                           size_t off,
+                           size_t strip_len,
+                           uint8_t* d_stripe,
+                           const uint8_t* zj_lut) noexcept {
+    const uint32_t p0 = plan.p0;
+    const uint32_t k  = plan.k;
+    const uint32_t pkt_count = plan.pkt_count;
+    const uint32_t max_supp_deg = plan.max_supp_deg;
+    for (uint32_t step = 0u; step < p0; ++step) {
+        const uint16_t piv_col = plan.C[step];
+        const uint16_t row = plan.O[step];
+        uint8_t* dst = d_stripe + static_cast<size_t>(piv_col) * 64u;
+        scalar_p32_load_rhs(plan, row, input_ptrs, off, strip_len, dst);
+        if (row < pkt_count) {
+            const uint32_t pid = plan.pkt_ids[row];
+            const uint16_t* p = plan.rep_supp + static_cast<size_t>(row) * max_supp_deg;
+            if (pid >= k) {
+                const uint32_t rlen = (max_supp_deg == 5u) ? 5u : ((p[5] == 0xFFFFu) ? 5u : 6u);
+                for (uint32_t t = 0u; t < rlen; ++t) {
+                    if (p[t] != piv_col) scalar_xor_64(dst, d_stripe + static_cast<size_t>(p[t]) * 64u);
+                }
+            } else {
+                // Parity-deduplicate systematic leaves mod 2 BEFORE touching d_stripe
+                // so cancelled duplicate future-pivot leaves are never read uninitialized.
+                uint32_t gmask = static_cast<uint32_t>(p[0] & 0xFFu);
+                const uint32_t blk_base = pid & ~7u;
+                uint32_t raw_acc = 0u;
+                uint16_t leaves[16];
+                uint32_t cnt = 0u;
+                while (gmask != 0u) {
+                    const uint32_t bit_j = scalar_ctz64(gmask);
+                    gmask &= (gmask - 1u);
+                    const uint32_t pos = plan.P0[blk_base + bit_j];
+                    const uint16_t c0 = plan.L[pos];
+                    bool f0 = false;
+                    for (uint32_t t = 0u; t < cnt; ++t) {
+                        if (leaves[t] == c0) { leaves[t] = leaves[--cnt]; f0 = true; break; }
+                    }
+                    if (!f0) leaves[cnt++] = c0;
+                    if (pos >= 8u) {
+                        const uint16_t c1 = plan.L[pos - 8u];
+                        bool f1 = false;
+                        for (uint32_t t = 0u; t < cnt; ++t) {
+                            if (leaves[t] == c1) { leaves[t] = leaves[--cnt]; f1 = true; break; }
+                        }
+                        if (!f1) leaves[cnt++] = c1;
+                    }
+                    if (zj_lut != nullptr) raw_acc ^= scalar_p32_raw_qtoe(plan.xi_words, pos);
+                }
+                for (uint32_t t = 0u; t < cnt; ++t) {
+                    if (leaves[t] != piv_col) scalar_xor_64(dst, d_stripe + static_cast<size_t>(leaves[t]) * 64u);
+                }
+                if (zj_lut != nullptr && raw_acc != 0u) {
+                    for (uint32_t nib = 0u; nib < 8u; ++nib) {
+                        const uint32_t v4 = (raw_acc >> (nib * 4u)) & 0xFu;
+                        scalar_xor_64(dst, zj_lut + static_cast<size_t>(nib * 16u + v4) * 64u);
+                    }
+                }
+            }
+        } else {
+            const uint32_t pr = row - pkt_count;
+            for (uint32_t idx = plan.pre_off[pr]; idx < plan.pre_off[pr + 1u]; ++idx) {
+                if (plan.pre_cols[idx] != piv_col) scalar_xor_64(dst, d_stripe + static_cast<size_t>(plan.pre_cols[idx]) * 64u);
+            }
+        }
+    }
+}
+
+void scalar_p32_eval_res_row(const P32DecodeStripPlan& plan,
+                             uint32_t row,
+                             const uint8_t* const* input_ptrs,
+                             size_t off,
+                             size_t strip_len,
+                             const uint8_t* d_stripe,
+                             bool check_p0,
+                             uint8_t* dst64) noexcept {
+    scalar_p32_load_rhs(plan, row, input_ptrs, off, strip_len, dst64);
+    const uint64_t* is_p0 = plan.opt_is_p0_col;
+    auto xor_col = [&](uint32_t v) noexcept {
+        if (!check_p0 || (((is_p0[v >> 6u] >> (v & 63u)) & 1u) != 0u)) {
+            scalar_xor_64(dst64, d_stripe + static_cast<size_t>(v) * 64u);
+        }
+    };
+    if (row < plan.pkt_count) {
+        const uint32_t pid = plan.pkt_ids[row];
+        const uint16_t* p = plan.rep_supp + static_cast<size_t>(row) * plan.max_supp_deg;
+        if (pid >= plan.k) {
+            const uint32_t rlen = (plan.max_supp_deg == 5u) ? 5u : ((p[5] == 0xFFFFu) ? 5u : 6u);
+            for (uint32_t t = 0u; t < rlen; ++t) xor_col(p[t]);
+        } else {
+            uint32_t gmask = static_cast<uint32_t>(p[0] & 0xFFu);
+            const uint32_t blk_base = pid & ~7u;
+            uint16_t leaves[16];
+            uint32_t cnt = 0u;
+            while (gmask != 0u) {
+                const uint32_t bit_j = scalar_ctz64(gmask);
+                gmask &= (gmask - 1u);
+                const uint32_t pos = plan.P0[blk_base + bit_j];
+                const uint16_t c0 = plan.L[pos];
+                bool f0 = false;
+                for (uint32_t t = 0u; t < cnt; ++t) {
+                    if (leaves[t] == c0) { leaves[t] = leaves[--cnt]; f0 = true; break; }
+                }
+                if (!f0) leaves[cnt++] = c0;
+                if (pos >= 8u) {
+                    const uint16_t c1 = plan.L[pos - 8u];
+                    bool f1 = false;
+                    for (uint32_t t = 0u; t < cnt; ++t) {
+                        if (leaves[t] == c1) { leaves[t] = leaves[--cnt]; f1 = true; break; }
+                    }
+                    if (!f1) leaves[cnt++] = c1;
+                }
+            }
+            for (uint32_t t = 0u; t < cnt; ++t) xor_col(leaves[t]);
+        }
+    } else {
+        const uint32_t pr = row - plan.pkt_count;
+        for (uint32_t idx = plan.pre_off[pr]; idx < plan.pre_off[pr + 1u]; ++idx) xor_col(plan.pre_cols[idx]);
+    }
+}
+
+bool scalar_p32_solve_strip_64(const P32DecodeStripPlan* plan,
+                               const uint8_t* const* input_ptrs,
+                               size_t off,
+                               size_t strip_len,
+                               uint8_t* d_stripe,
+                               uint8_t* w_buf,
+                               uint8_t* shared_stage,
+                               uint8_t* ab_buf) noexcept {
+    const uint32_t p0 = plan->p0;
+    const uint32_t u  = plan->u;
+    const uint32_t q  = plan->q;
+    const uint32_t rank_r = plan->rank_r;
+    const uint32_t free_f = plan->free_f;
+    const uint32_t r_blk  = plan->r_blk;
+    const uint32_t q_blk  = plan->q_blk;
+    const uint32_t f_blk  = plan->f_blk;
+    const uint32_t chk_blk = plan->chk_blk;
+    const uint32_t m3_blk  = plan->m3_blk;
+    const uint16_t* C = plan->C;
+    const uint16_t* O = plan->O;
+    const uint16_t* piv_cols = plan->piv_cols;
+    const uint16_t* free_cols = plan->free_cols;
+    const bool compact_w = (w_buf == nullptr);
+    if (plan->num_surv_sys > 0u && plan->shared_stage_bytes < 8192u) return false;
+
+    for (uint32_t i = 0u; i < u; ++i) std::memset(d_stripe + static_cast<size_t>(C[p0 + i]) * 64u, 0, 64u);
+    scalar_p32_run_pivots(*plan, input_ptrs, off, strip_len, d_stripe, nullptr);
+
+    alignas(64) uint8_t w_last[512];
+    if (compact_w) std::memset(w_last, 0, sizeof(w_last));
+
+    if (q > 0u) {
+        if (plan->q_chk > 0u && chk_blk > 8u) return false;
+        if (!compact_w) {
+            const size_t e_padded = static_cast<size_t>(q_blk) * 8u;
+            for (uint32_t m_idx = 0u; m_idx < q; ++m_idx) {
+                scalar_p32_eval_res_row(*plan, O[p0 + m_idx], input_ptrs, off, strip_len, d_stripe, false,
+                                        shared_stage + static_cast<size_t>(m_idx) * 64u);
+            }
+            for (size_t z = q; z < e_padded; ++z) std::memset(shared_stage + z * 64u, 0, 64u);
+            for (uint32_t bj = 0u; bj < q_blk; ++bj) scalar_transpose_8x64(shared_stage + static_cast<size_t>(bj) * 512u);
+            if (plan->q_chk > 0u) {
+                scalar_panel_matvec_impl(ab_buf, shared_stage, plan->Q_bot_panels, chk_blk, q_blk, false);
+                for (size_t i = 0u; i < static_cast<size_t>(chk_blk) * 8u; ++i) {
+                    if (scalar_or_reduce_64(ab_buf + i * 64u) != 0u) return false;
+                }
+            }
+            if (r_blk > 0u) scalar_panel_matvec_impl(w_buf, shared_stage, plan->Q_top_panels, r_blk, q_blk, false);
+        } else {
+            uint32_t max_chunk_b = static_cast<uint32_t>(plan->shared_stage_bytes / 512u);
+            if (max_chunk_b == 0u) max_chunk_b = 1u;
+            if (plan->q_chk > 0u) std::memset(ab_buf, 0, static_cast<size_t>(chk_blk) * 512u);
+            alignas(64) uint8_t w8[512];
+            for (uint32_t bj0 = 0u; bj0 < q_blk; bj0 += max_chunk_b) {
+                const uint32_t chunk_b = (q_blk - bj0 < max_chunk_b) ? (q_blk - bj0) : max_chunk_b;
+                const uint32_t m_base = bj0 * 8u;
+                const uint32_t m_end = (m_base + chunk_b * 8u < q) ? (m_base + chunk_b * 8u) : q;
+                const uint32_t m_cnt = m_end - m_base;
+                for (uint32_t ri = 0u; ri < m_cnt; ++ri) {
+                    scalar_p32_eval_res_row(*plan, O[p0 + m_base + ri], input_ptrs, off, strip_len, d_stripe, true,
+                                            shared_stage + static_cast<size_t>(ri) * 64u);
+                }
+                for (uint32_t ri = m_cnt; ri < chunk_b * 8u; ++ri) std::memset(shared_stage + static_cast<size_t>(ri) * 64u, 0, 64u);
+                for (uint32_t bj = 0u; bj < chunk_b; ++bj) scalar_transpose_8x64(shared_stage + static_cast<size_t>(bj) * 512u);
+                if (plan->q_chk > 0u) {
+                    for (uint32_t bi = 0u; bi < chk_blk; ++bi) {
+                        scalar_panel_matvec_impl(ab_buf + static_cast<size_t>(bi) * 512u, shared_stage,
+                                                 plan->Q_bot_panels + static_cast<size_t>(bi) * q_blk + bj0, 1u, chunk_b, true);
+                    }
+                }
+                for (uint32_t bi = 0u; bi < r_blk; ++bi) {
+                    const bool full_blk = (bi * 8u + 8u <= rank_r);
+                    const uint32_t b8 = bi * 8u;
+                    if (bj0 == 0u) {
+                        scalar_panel_matvec_impl(w8, shared_stage,
+                                                 plan->Q_top_panels + static_cast<size_t>(bi) * q_blk + bj0, 1u, chunk_b, false);
+                    } else {
+                        if (full_blk) {
+                            for (uint32_t ri = 0u; ri < 8u; ++ri) {
+                                std::memcpy(w8 + ri * 64u, d_stripe + static_cast<size_t>(C[p0 + piv_cols[b8 + ri]]) * 64u, 64u);
+                            }
+                        } else {
+                            std::memcpy(w8, w_last, 512u);
+                        }
+                        scalar_panel_matvec_impl(w8, shared_stage,
+                                                 plan->Q_top_panels + static_cast<size_t>(bi) * q_blk + bj0, 1u, chunk_b, true);
+                    }
+                    if (full_blk) {
+                        for (uint32_t ri = 0u; ri < 8u; ++ri) {
+                            std::memcpy(d_stripe + static_cast<size_t>(C[p0 + piv_cols[b8 + ri]]) * 64u, w8 + ri * 64u, 64u);
+                        }
+                    } else {
+                        std::memcpy(w_last, w8, 512u);
+                    }
+                }
+            }
+            if (plan->q_chk > 0u) {
+                for (size_t i = 0u; i < static_cast<size_t>(chk_blk) * 8u; ++i) {
+                    if (scalar_or_reduce_64(ab_buf + i * 64u) != 0u) return false;
+                }
+            }
+        }
+    }
+
+    std::memset(shared_stage, 0, static_cast<size_t>(m3_blk) * 512u);
+    const uint32_t m = plan->tag_m;
+    uint8_t* b0 = shared_stage;
+    uint8_t* b1 = shared_stage + static_cast<size_t>(m) * 64u;
+    uint8_t* b2 = shared_stage + static_cast<size_t>(2u * m) * 64u;
+    const uint8_t* tc = plan->tag_coords;
+    if (plan->tag_dim == 2u) {
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint32_t c = C[step];
+            const uint8_t* src = d_stripe + static_cast<size_t>(c) * 64u;
+            const uint32_t r0 = tc[static_cast<size_t>(c) * 2u + 0u];
+            const uint32_t r1 = tc[static_cast<size_t>(c) * 2u + 1u];
+            uint32_t r2 = r0 + r1;
+            if (r2 >= m) r2 -= m;
+            scalar_xor_64(b0 + static_cast<size_t>(r0) * 64u, src);
+            scalar_xor_64(b1 + static_cast<size_t>(r1) * 64u, src);
+            scalar_xor_64(b2 + static_cast<size_t>(r2) * 64u, src);
+        }
+    } else {
+        for (uint32_t step = 0u; step < p0; ++step) {
+            const uint32_t c = C[step];
+            const uint8_t* src = d_stripe + static_cast<size_t>(c) * 64u;
+            const uint8_t* t3 = tc + static_cast<size_t>(c) * 3u;
+            scalar_xor_64(b0 + static_cast<size_t>(t3[0]) * 64u, src);
+            scalar_xor_64(b1 + static_cast<size_t>(t3[1]) * 64u, src);
+            scalar_xor_64(b2 + static_cast<size_t>(t3[2]) * 64u, src);
+        }
+    }
+    for (uint32_t bj = 0u; bj < m3_blk; ++bj) scalar_transpose_8x64(shared_stage + static_cast<size_t>(bj) * 512u);
+    scalar_panel_matvec_impl(ab_buf, shared_stage, plan->R_panels, 8u, m3_blk, false);
+
+    if (r_blk > 0u) {
+        if (!compact_w) {
+            scalar_panel_matvec_impl(ab_buf, w_buf, plan->U_p_panels, 8u, r_blk, true);
+        } else {
+            uint32_t max_chunk_r = static_cast<uint32_t>(plan->shared_stage_bytes / 512u);
+            if (max_chunk_r == 0u) max_chunk_r = 1u;
+            for (uint32_t bi0 = 0u; bi0 < r_blk; bi0 += max_chunk_r) {
+                const uint32_t chunk_r = (r_blk - bi0 < max_chunk_r) ? (r_blk - bi0) : max_chunk_r;
+                for (uint32_t bj = 0u; bj < chunk_r; ++bj) {
+                    const uint32_t bi = bi0 + bj;
+                    uint8_t* dst = shared_stage + static_cast<size_t>(bj) * 512u;
+                    if (bi * 8u + 8u <= rank_r) {
+                        for (uint32_t ri = 0u; ri < 8u; ++ri) {
+                            std::memcpy(dst + ri * 64u, d_stripe + static_cast<size_t>(C[p0 + piv_cols[bi * 8u + ri]]) * 64u, 64u);
+                        }
+                    } else {
+                        std::memcpy(dst, w_last, 512u);
+                    }
+                }
+                for (uint32_t ui = 0u; ui < 8u; ++ui) {
+                    scalar_panel_matvec_impl(ab_buf + static_cast<size_t>(ui) * 512u, shared_stage,
+                                             plan->U_p_panels + static_cast<size_t>(ui) * r_blk + bi0, 1u, chunk_r, true);
+                }
+            }
+        }
+    }
+
+    for (uint32_t bi = 0u; bi < 8u; ++bi) scalar_transpose_8x64(ab_buf + static_cast<size_t>(bi) * 512u);
+    uint8_t* rh_buf = ab_buf;
+    uint8_t* if_buf = ab_buf + 2048u;
+    for (uint32_t r = 0u; r < 32u; ++r) {
+        scalar_gf64_xor_xt_64(rh_buf + static_cast<size_t>(r) * 64u, if_buf + static_cast<size_t>(r) * 64u);
+    }
+    if (!scalar_execute_pencil_64(plan->pencil, plan->orig_A, plan->orig_B, rh_buf, if_buf, shared_stage)) {
+        return false;
+    }
+
+    if (!compact_w) {
+        if (rank_r > 0u) {
+            if (free_f > 0u) {
+                for (size_t z = free_f; z < static_cast<size_t>(f_blk) * 8u; ++z) std::memset(if_buf + z * 64u, 0, 64u);
+                for (uint32_t bj = 0u; bj < f_blk; ++bj) scalar_transpose_8x64(if_buf + static_cast<size_t>(bj) * 512u);
+                scalar_panel_matvec_impl(w_buf, if_buf, plan->Y_panels, r_blk, f_blk, true);
+                for (uint32_t bj = 0u; bj < f_blk; ++bj) scalar_transpose_8x64(if_buf + static_cast<size_t>(bj) * 512u);
+            }
+            for (uint32_t bi = 0u; bi < r_blk; ++bi) scalar_transpose_8x64(w_buf + static_cast<size_t>(bi) * 512u);
+        }
+        for (uint32_t i = 0u; i < rank_r; ++i) {
+            std::memcpy(d_stripe + static_cast<size_t>(C[p0 + piv_cols[i]]) * 64u, w_buf + static_cast<size_t>(i) * 64u, 64u);
+        }
+    } else if (rank_r > 0u) {
+        if (free_f > 0u) {
+            for (size_t z = free_f; z < static_cast<size_t>(f_blk) * 8u; ++z) std::memset(if_buf + z * 64u, 0, 64u);
+            for (uint32_t bj = 0u; bj < f_blk; ++bj) scalar_transpose_8x64(if_buf + static_cast<size_t>(bj) * 512u);
+        }
+        alignas(64) uint8_t w8[512];
+        for (uint32_t bi = 0u; bi < r_blk; ++bi) {
+            const uint32_t r_base = bi * 8u;
+            const uint32_t r_lim = (r_base + 8u <= rank_r) ? 8u : (rank_r - r_base);
+            if (r_lim == 8u) {
+                for (uint32_t ri = 0u; ri < 8u; ++ri) {
+                    std::memcpy(w8 + ri * 64u, d_stripe + static_cast<size_t>(C[p0 + piv_cols[r_base + ri]]) * 64u, 64u);
+                }
+            } else {
+                std::memcpy(w8, w_last, 512u);
+            }
+            if (free_f > 0u) scalar_panel_matvec_impl(w8, if_buf, plan->Y_panels + static_cast<size_t>(bi) * f_blk, 1u, f_blk, true);
+            scalar_transpose_8x64(w8);
+            for (uint32_t ri = 0u; ri < r_lim; ++ri) {
+                std::memcpy(d_stripe + static_cast<size_t>(C[p0 + piv_cols[r_base + ri]]) * 64u, w8 + ri * 64u, 64u);
+            }
+        }
+        if (free_f > 0u) {
+            for (uint32_t bj = 0u; bj < f_blk; ++bj) scalar_transpose_8x64(if_buf + static_cast<size_t>(bj) * 512u);
+        }
+    }
+    for (uint32_t c = 0u; c < free_f; ++c) {
+        std::memcpy(d_stripe + static_cast<size_t>(C[p0 + free_cols[c]]) * 64u, if_buf + static_cast<size_t>(c) * 64u, 64u);
+    }
+
+    const uint8_t* zj_lut = nullptr;
+    if (plan->num_surv_sys > 0u) {
+        const uint8_t* zj_base = d_stripe + static_cast<size_t>(plan->J) * 64u;
+        for (uint32_t nib = 0u; nib < 8u; ++nib) {
+            uint8_t* lut = shared_stage + static_cast<size_t>(nib) * 1024u;
+            std::memset(lut, 0, 64u);
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                const uint32_t bit = uint32_t{1u} << b;
+                const uint8_t* eb = zj_base + static_cast<size_t>(31u - (nib * 4u + b)) * 64u;
+                for (uint32_t m4 = 0u; m4 < bit; ++m4) {
+                    scalar_xor_row_copy(lut + static_cast<size_t>(m4 | bit) * 64u,
+                                        lut + static_cast<size_t>(m4) * 64u, eb, 64u);
+                }
+            }
+        }
+        zj_lut = shared_stage;
+    }
+    scalar_p32_run_pivots(*plan, input_ptrs, off, strip_len, d_stripe, zj_lut);
+    return true;
+}
+
+void scalar_p32_emit_sys_64(const P32EmitSysPlan* plan,
+                            const uint8_t* d_stripe,
+                            bool borrow,
+                            uint8_t* const* pkt_slots,
+                            uint8_t* staging_base,
+                            size_t stage_stride,
+                            size_t off,
+                            size_t strip_len,
+                            uint8_t* ab_buf) noexcept {
+    const uint32_t k = plan->k;
+    const uint32_t J = plan->J;
+    const uint32_t kb = k / 8u;
+    const uint16_t* L = plan->L;
+    const uint16_t* P0 = plan->P0;
+    const uint8_t* G_blocks = plan->G_blocks;
+    const uint64_t* xi_words = plan->xi_words;
+    const uint64_t* opt_pqt = plan->opt_pqt_gfni;
+    const uint8_t* sys_present = plan->sys_present;
+    const uint16_t* out_to_slot = plan->out_to_slot;
+
+    uint8_t* zj_tr = ab_buf;
+    uint8_t* tmp8  = ab_buf + 2048u;
+    uint8_t* out8  = ab_buf + 2560u;
+
+    std::memcpy(zj_tr, d_stripe + static_cast<size_t>(J) * 64u, 2048u);
+    for (uint32_t ub = 0u; ub < 4u; ++ub) scalar_transpose_8x64(zj_tr + static_cast<size_t>(ub) * 512u);
+
+    for (uint32_t bj = 0u; bj < kb; ++bj) {
+        const uint8_t pres = sys_present[bj];
+        if (pres == 0xFFu) continue;
+        const uint32_t base = bj * 8u;
+        uint32_t pqt_rows[8];
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t pos = P0[base + j];
+            if (opt_pqt == nullptr) pqt_rows[j] = scalar_bitrev32(scalar_p32_raw_qtoe(xi_words, pos));
+            uint8_t* dst = tmp8 + static_cast<size_t>(j) * 64u;
+            std::memcpy(dst, d_stripe + static_cast<size_t>(L[pos]) * 64u, 64u);
+            if (pos >= 8u) scalar_xor_64(dst, d_stripe + static_cast<size_t>(L[pos - 8u]) * 64u);
+        }
+        scalar_transpose_8x64(tmp8);
+        uint64_t pqt_local[4];
+        const uint64_t* pqt_ptr = opt_pqt ? (opt_pqt + static_cast<size_t>(bj) * 4u) : pqt_local;
+        if (opt_pqt == nullptr) {
+            for (uint32_t ub = 0u; ub < 4u; ++ub) {
+                const uint32_t sh = ub * 8u;
+                pqt_local[ub] =
+                    (static_cast<uint64_t>((pqt_rows[0] >> sh) & 0xFFu) << 56u) |
+                    (static_cast<uint64_t>((pqt_rows[1] >> sh) & 0xFFu) << 48u) |
+                    (static_cast<uint64_t>((pqt_rows[2] >> sh) & 0xFFu) << 40u) |
+                    (static_cast<uint64_t>((pqt_rows[3] >> sh) & 0xFFu) << 32u) |
+                    (static_cast<uint64_t>((pqt_rows[4] >> sh) & 0xFFu) << 24u) |
+                    (static_cast<uint64_t>((pqt_rows[5] >> sh) & 0xFFu) << 16u) |
+                    (static_cast<uint64_t>((pqt_rows[6] >> sh) & 0xFFu) <<  8u) |
+                     static_cast<uint64_t>((pqt_rows[7] >> sh) & 0xFFu);
+            }
+        }
+        scalar_panel_matvec_impl(tmp8, zj_tr, pqt_ptr, 1u, 4u, true);
+        const uint8_t* gb = G_blocks + base;
+        const uint64_t g_blk =
+            (static_cast<uint64_t>(gb[0]) << 56u) | (static_cast<uint64_t>(gb[1]) << 48u) |
+            (static_cast<uint64_t>(gb[2]) << 40u) | (static_cast<uint64_t>(gb[3]) << 32u) |
+            (static_cast<uint64_t>(gb[4]) << 24u) | (static_cast<uint64_t>(gb[5]) << 16u) |
+            (static_cast<uint64_t>(gb[6]) <<  8u) |  static_cast<uint64_t>(gb[7]);
+        scalar_panel_matvec_impl(out8, tmp8, &g_blk, 1u, 1u, false);
+        scalar_transpose_8x64(out8);
+
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            if (((pres >> j) & 1u) != 0u) continue;
+            const uint16_t slot = out_to_slot[base + j];
+            uint8_t* dst = borrow ? pkt_slots[slot] : (staging_base + static_cast<size_t>(slot) * stage_stride);
+            std::memcpy(dst + off, out8 + static_cast<size_t>(j) * 64u, strip_len);
+        }
+    }
+}
+
+void scalar_gf16_cauchy_accum(uint8_t* const* dst_ptrs,
+                              size_t dst_count,
+                              const uint8_t* const* src_ptrs,
+                              size_t src_count,
+                              const uint16_t* coeffs,
+                              size_t coeff_stride,
+                              size_t off,
+                              size_t strip_len,
+                              bool zero_dst) noexcept {
+    const size_t n = strip_len & ~size_t{1u};
+    if (dst_count == 0u || n == 0u) return;
+    for (size_t d = 0u; d < dst_count; ++d) {
+        uint8_t* dst = dst_ptrs[d] + off;
+        if (zero_dst) std::memset(dst, 0, n);
+        const uint16_t* crow = coeffs + d * coeff_stride;
+        for (size_t s = 0u; s < src_count; ++s) {
+            scalar_gf16_mul_add(dst, src_ptrs[s] + off, n, crow[s]);
+        }
+    }
+}
+
+void scalar_gf32_cauchy_accum(uint8_t* const* dst_ptrs,
+                              size_t dst_count,
+                              const uint8_t* const* src_ptrs,
+                              size_t src_count,
+                              const uint32_t* coeffs,
+                              size_t coeff_stride,
+                              size_t off,
+                              size_t strip_len,
+                              bool zero_dst) noexcept {
+    const size_t n = strip_len & ~size_t{3u};
+    if (dst_count == 0u || n == 0u) return;
+    for (size_t d = 0u; d < dst_count; ++d) {
+        uint8_t* dst = dst_ptrs[d] + off;
+        if (zero_dst) std::memset(dst, 0, n);
+        const uint32_t* crow = coeffs + d * coeff_stride;
+        for (size_t s = 0u; s < src_count; ++s) {
+            scalar_gf32_mul_add(dst, src_ptrs[s] + off, n, crow[s]);
+        }
+    }
+}
+
+void scalar_b32_dense_accum_64(uint8_t* rhs_a,
+                               uint8_t* rhs_b,
+                               const uint64_t* tags,
+                               const uint8_t* const* ptrs,
+                               size_t count,
+                               size_t off,
+                               size_t strip_len,
+                               bool zero_first,
+                               bool finalize_xt) noexcept {
+    if (zero_first) {
+        std::memset(rhs_a, 0, 2048u);
+        std::memset(rhs_b, 0, 2048u);
+    }
+    alignas(64) uint8_t tmp[64];
+    for (size_t s = 0u; s < count; ++s) {
+        const uint64_t tag = tags[s];
+        if (tag == 0u) continue;
+        const uint8_t* sp = ptrs[s] + off;
+        if (strip_len < 64u) {
+            std::memcpy(tmp, sp, strip_len);
+            std::memset(tmp + strip_len, 0, 64u - strip_len);
+            sp = tmp;
+        }
+        uint32_t ma = static_cast<uint32_t>(tag);
+        while (ma != 0u) {
+            const uint32_t r = scalar_ctz64(ma);
+            ma &= (ma - 1u);
+            scalar_xor_64(rhs_a + static_cast<size_t>(r) * 64u, sp);
+        }
+        uint32_t mb = static_cast<uint32_t>(tag >> 32u);
+        while (mb != 0u) {
+            const uint32_t r = scalar_ctz64(mb);
+            mb &= (mb - 1u);
+            scalar_xor_64(rhs_b + static_cast<size_t>(r) * 64u, sp);
+        }
+    }
+    if (finalize_xt) {
+        for (uint32_t r = 0u; r < 32u; ++r) {
+            scalar_gf64_xor_xt_64(rhs_a + static_cast<size_t>(r) * 64u,
+                                  rhs_b + static_cast<size_t>(r) * 64u);
+        }
+    }
+}
+
+static void scalar_xor_many_rows(uint8_t* dst,
+                                 const uint8_t* const* srcs,
+                                 size_t src_count,
+                                 size_t bytes,
+                                 bool zero_dst) noexcept {
+    if (bytes == 0u) return;
+    if (src_count == 0u) {
+        if (zero_dst) std::memset(dst, 0, bytes);
+        return;
+    }
+    size_t off = 0u;
+    for (; off + 32u <= bytes; off += 32u) {
+        uint64_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+        if (!zero_dst) {
+            std::memcpy(&a0, dst + off,       8u);
+            std::memcpy(&a1, dst + off + 8u,  8u);
+            std::memcpy(&a2, dst + off + 16u, 8u);
+            std::memcpy(&a3, dst + off + 24u, 8u);
+        }
+        for (size_t i = 0u; i < src_count; ++i) {
+            const uint8_t* s = srcs[i] + off;
+            uint64_t v0, v1, v2, v3;
+            std::memcpy(&v0, s,       8u);
+            std::memcpy(&v1, s + 8u,  8u);
+            std::memcpy(&v2, s + 16u, 8u);
+            std::memcpy(&v3, s + 24u, 8u);
+            a0 ^= v0; a1 ^= v1; a2 ^= v2; a3 ^= v3;
+        }
+        std::memcpy(dst + off,       &a0, 8u);
+        std::memcpy(dst + off + 8u,  &a1, 8u);
+        std::memcpy(dst + off + 16u, &a2, 8u);
+        std::memcpy(dst + off + 24u, &a3, 8u);
+    }
+    for (; off + 8u <= bytes; off += 8u) {
+        uint64_t a0 = 0u;
+        if (!zero_dst) std::memcpy(&a0, dst + off, 8u);
+        for (size_t i = 0u; i < src_count; ++i) {
+            uint64_t v0;
+            std::memcpy(&v0, srcs[i] + off, 8u);
+            a0 ^= v0;
+        }
+        std::memcpy(dst + off, &a0, 8u);
+    }
+    for (; off < bytes; ++off) {
+        uint8_t a0 = zero_dst ? 0u : dst[off];
+        for (size_t i = 0u; i < src_count; ++i) a0 ^= srcs[i][off];
+        dst[off] = a0;
+    }
+}
+
 constexpr V2FountainKernelTable kScalarTable = {
     "Scalar",
     &scalar_xor_row,
@@ -894,6 +2146,19 @@ constexpr V2FountainKernelTable kScalarTable = {
     &scalar_gf16_scale,
     &scalar_gf32_mul_add,
     &scalar_gf32_scale,
+    &scalar_siphash24_counter_batch,
+    &scalar_sample_pc_support_retry0,
+    &scalar_m4ri_rref,
+    &scalar_reverse_tag_prop_96,
+    &scalar_execute_pencil_64_panels,
+    &scalar_p32_symbolic_f_and_h,
+    &scalar_p32_encode_strip_64,
+    &scalar_p32_solve_strip_64,
+    &scalar_p32_emit_sys_64,
+    &scalar_gf16_cauchy_accum,
+    &scalar_gf32_cauchy_accum,
+    &scalar_b32_dense_accum_64,
+    &scalar_xor_many_rows,
 };
 
 }  // namespace
@@ -919,8 +2184,14 @@ V2_FOUNTAIN_NOINLINE const V2FountainKernelTable* select_v2_fountain_kernels(uin
     if (level == IsaLevel::Avx512Gfni) {
         return &get_v2_fountain_kernels_avx512_gfni();
     }
+    if (level == IsaLevel::Avx512) {
+        return &get_v2_fountain_kernels_avx512();
+    }
     if (level == IsaLevel::Avx2Gfni) {
         return &get_v2_fountain_kernels_avx2_gfni();
+    }
+    if (level == IsaLevel::Avx2) {
+        return &get_v2_fountain_kernels_avx2();
     }
 #endif
     return &kScalarTable;
