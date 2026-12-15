@@ -2254,6 +2254,7 @@ void stream_r4_fold_class_gf8_avx512_gfni(uint8_t* class_base,
                                           const uint8_t* rho_pows,
                                           size_t coded_bytes) noexcept {
     if (d <= 1u || coded_bytes == 0u) return;
+    if (d > 8u) d = 8u;
 
     if (d == 5u) {
         uint8_t* const b0 = class_base + 0u * coded_bytes;
@@ -2352,14 +2353,14 @@ void stream_r4_fold_class_gf8_avx512_gfni(uint8_t* class_base,
     size_t off = 0u;
     for (; off + 32u <= coded_bytes; off += 32u) {
         __m256i x[8];
-        for (uint32_t k = 0u; k < d && k < 8u; ++k) {
+        for (uint32_t k = 0u; k < d; ++k) {
             x[k] = _mm256_loadu_si256(
                 reinterpret_cast<const __m256i*>(class_base + static_cast<size_t>(k) * coded_bytes + off));
         }
-        for (uint32_t h = 0u; h < d && h < 8u; ++h) {
+        for (uint32_t h = 0u; h < d; ++h) {
             __m256i fh = x[0];
             uint32_t hk = h;
-            for (uint32_t k = 1u; k < d && k < 8u; ++k) {
+            for (uint32_t k = 1u; k < d; ++k) {
                 fh = _mm256_xor_si256(
                     fh, (hk == 0u) ? x[k] : _mm256_gf2p8mul_epi8(x[k], _mm256_set1_epi8(static_cast<char>(rho_pows[hk]))));
                 hk += h;
@@ -2371,13 +2372,13 @@ void stream_r4_fold_class_gf8_avx512_gfni(uint8_t* class_base,
     }
     for (; off < coded_bytes; ++off) {
         uint8_t x[8];
-        for (uint32_t k = 0u; k < d && k < 8u; ++k) {
+        for (uint32_t k = 0u; k < d; ++k) {
             x[k] = class_base[static_cast<size_t>(k) * coded_bytes + off];
         }
-        for (uint32_t h = 0u; h < d && h < 8u; ++h) {
+        for (uint32_t h = 0u; h < d; ++h) {
             uint8_t fh = x[0];
             uint32_t hk = h;
-            for (uint32_t k = 1u; k < d && k < 8u; ++k) {
+            for (uint32_t k = 1u; k < d; ++k) {
                 fh = static_cast<uint8_t>(fh ^ ((hk == 0u) ? x[k] : avx512_gfni_gf8_mul_rt(x[k], rho_pows[hk])));
                 hk += h;
                 if (hk >= d) hk -= d;

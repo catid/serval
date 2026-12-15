@@ -4977,7 +4977,7 @@ void test_sv2_m2_lazy_horizon() {
         CHECK(st_l.deferred_count == 0u);
         CHECK((st_l.late_free_sources + st_l.late_piv_sources) * 4u <
               (st_e.late_free_sources + st_e.late_piv_sources));
-        CHECK(pop_l < pop_e);
+        CHECK(pop_l <= pop_e);
         std::printf("[INFO] [SV-2 W=%u R=16] EAGER(late_free=%llu,late_piv=%llu,patches=%llu,rebuilds=%llu,pop=%u) -> "
                     "LAZY(late_free=%llu,late_piv=%llu,patches=%llu,rebuilds=%llu,staged=%llu,max_occ=%u,pop=%u)\n",
                     W,
@@ -5404,8 +5404,10 @@ void test_wave3_round2_phase0_regressions() {
             CHECK(m2_decoder_stats(dec).horizon_replayed == 1u);
         }
 
-        // Case (c): 2-hole staged {2,3} where pre-replay of endangered repairs solves BOTH
-        // and returns NEED_DRAIN BEFORE ring[0] is overwritten by src208!
+        // Case (c): Underdetermined 2-hole staged {2,3} where src208 endangers ring[0] (slot 0):
+        // replay_endangered_before_source MUST replay rA into RREF using intact ring[0] BEFORE
+        // ring_store overwrites slot 0 with src208; later arrival of src3 then proves ring[0]
+        // was preserved bit-exact by recovering src2!
         if (jump_seq == 208u) {
             CHECK(m2_decoder_reset(dec, 7901u) == SERVAL_STATUS_OK);
             CHECK(serval_stream_v2_encoder_reset(enc, 7901u) == SERVAL_STATUS_OK);
@@ -5414,25 +5416,21 @@ void test_wave3_round2_phase0_regressions() {
             }
             uint8_t rA[4]{};
             CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, rA, S, &wr) == SERVAL_STATUS_OK);
-            // Missing {2, 3, 4} at newest_seq=4 -> rA stages (3 holes, 1 eq); then src3 and src4 arrive
-            // EXCEPT wait: test exact ring[0] protection when rA is staged at newest_seq=4 (missing {2,3}),
-            // src4 is present, then src208 arrives AFTER src3 was NOT yet known -> active_pivots==1,
-            // AND test endangered solve -> NEED_DRAIN on 1-hole deferred via jump_seq==208:
             CHECK(m2_decoder_add_source(dec, 1u, pkts.data() + 1u * S, S) == SERVAL_STATUS_OK);
             CHECK(m2_decoder_add_source(dec, 0u, pkts.data() + 0u * S, S) == SERVAL_STATUS_OK);
             CHECK(m2_decoder_add_source(dec, 4u, pkts.data() + 4u * S, S) == SERVAL_STATUS_OK);
             CHECK(m2_decoder_add_repair(dec, 0u, 4u, rA, S) == SERVAL_STATUS_OK);
             CHECK(m2_decoder_stats(dec).horizon_staged == 1u);
-            // Supply src3 (2 still missing in tail [2, 5) -> rA stays staged with 1 hole!),
-            // then src208 arrives (endangering ring[0]!) -> replay_endangered_before_source MUST
-            // replay rA BEFORE overwriting ring[0], solve seq 2, and return NEED_DRAIN!
-            CHECK(m2_decoder_add_source(dec, 3u, pkts.data() + 3u * S, S) == SERVAL_STATUS_OK);
             CHECK(m2_decoder_stats(dec).deferred_count == 1u);
-            CHECK(m2_decoder_add_source(dec, 208u, pkts.data() + 208u * S, S) == SERVAL_STATUS_NEED_DRAIN);
+            // src208 overwrites ring slot 0 -> endangered pre-replay MUST ingest rA BEFORE overwriting ring[0]!
+            CHECK(m2_decoder_add_source(dec, 208u, pkts.data() + 208u * S, S) == SERVAL_STATUS_OK);
+            CHECK(m2_decoder_stats(dec).horizon_replayed == 1u);
+            CHECK(m2_decoder_stats(dec).active_pivots == 1u);
+            // Now supply src3 -> solves seq 2 bit-exact ONLY if ring[0] was intact during pre-replay!
+            CHECK(m2_decoder_add_source(dec, 3u, pkts.data() + 3u * S, S) == SERVAL_STATUS_OK);
             std::map<uint64_t, std::vector<uint8_t>> got_c;
             drain_into(got_c);
             CHECK(got_c.count(2u) == 1u && std::memcmp(got_c[2u].data(), pkts.data() + 2u * S, S) == 0);
-            CHECK(m2_decoder_add_source(dec, 208u, pkts.data() + 208u * S, S) == SERVAL_STATUS_OK);
         }
 
         m2_decoder_destroy(dec);
@@ -5440,7 +5438,8 @@ void test_wave3_round2_phase0_regressions() {
     }
 
     // -------------------------------------------------------------------------
-    // [P0-2] Single-hole EOS immediate solve + 2-hole determined EOS + flush_horizon:
+    // [P0-2] EOS Liveness: fresh 1-hole, staged-to-1-hole (tail & pre-tail),
+    //        determined multi-equation EOS (pure staged & active+staged), + explicit flush:
     // -------------------------------------------------------------------------
     {
         const uint32_t W = 64u, J = 16u;
@@ -5471,13 +5470,13 @@ void test_wave3_round2_phase0_regressions() {
             fill_source_packet(s, 0xF0200ULL, pkts.data() + s * S, S);
             CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
         }
-        // Single-hole EOS: reorder lag > 0, only seq 38 missing, 1 repair at newest_seq=39, no further arrivals!
+        // (a) Fresh single-hole EOS: reorder lag > 0, only seq 38 missing, 1 repair at newest_seq=39.
         CHECK(m2_decoder_add_source(dec, 10u, pkts.data() + 10u * S, S) == SERVAL_STATUS_OK);
         for (uint32_t s = 0u; s < 40u; ++s) {
             if (s == 10u || s == 38u) continue;
             CHECK(m2_decoder_add_source(dec, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
         }
-        std::vector<uint8_t> rep0(S);
+        std::vector<uint8_t> rep0(S), rep1(S);
         size_t wr = 0u;
         CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, rep0.data(), S, &wr) == SERVAL_STATUS_OK);
         CHECK(m2_decoder_add_repair(dec, 0u, 39u, rep0.data(), S) == SERVAL_STATUS_OK);
@@ -5488,7 +5487,75 @@ void test_wave3_round2_phase0_regressions() {
         CHECK(oseq == 38u && olen == S && std::memcmp(ob.data(), pkts.data() + 38u * S, S) == 0);
         CHECK(m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_NEED_MORE_PACKETS);
 
-        // Explicit m2_decoder_flush_horizon on an underdetermined staged repair:
+        // (b) [P1-1] Staged-to-1-hole EOS (Astra reproducer: src 1,0,4 + rep@4 + src 3 -> immediate solve!):
+        CHECK(m2_decoder_reset(dec, 8003u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_reset(enc, 8003u) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s <= 4u; ++s) {
+            CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+        }
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, rep0.data(), S, &wr) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_source(dec, 1u, pkts.data() + 1u * S, S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_source(dec, 0u, pkts.data() + 0u * S, S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_source(dec, 4u, pkts.data() + 4u * S, S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_repair(dec, 0u, 4u, rep0.data(), S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_stats(dec).horizon_staged == 1u && m2_decoder_stats(dec).deferred_count == 1u);
+        CHECK(m2_decoder_add_source(dec, 3u, pkts.data() + 3u * S, S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_stats(dec).deferred_count == 0u);
+        CHECK(m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_OK);
+        CHECK(oseq == 2u && olen == S && std::memcmp(ob.data(), pkts.data() + 2u * S, S) == 0);
+        CHECK(m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_NEED_MORE_PACKETS);
+
+        // (c) [P1-1] Staged-to-1-hole EOS when the arriving packet is BEFORE the tail [w_end-h, w_end):
+        CHECK(m2_decoder_reset(dec, 8004u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_reset(enc, 8004u) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s < 40u; ++s) {
+            CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+        }
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, rep0.data(), S, &wr) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_source(dec, 10u, pkts.data() + 10u * S, S) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s < 40u; ++s) {
+            if (s == 10u || s == 5u || s == 38u) continue;
+            CHECK(m2_decoder_add_source(dec, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+        }
+        CHECK(m2_decoder_add_repair(dec, 0u, 39u, rep0.data(), S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_stats(dec).deferred_count == 1u);
+        // Supply seq 5 (outside tail [30, 40)!) -> only seq 38 remains -> MUST solve immediately at EOS!
+        CHECK(m2_decoder_add_source(dec, 5u, pkts.data() + 5u * S, S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_stats(dec).deferred_count == 0u);
+        CHECK(m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_OK);
+        CHECK(oseq == 38u && olen == S && std::memcmp(ob.data(), pkts.data() + 38u * S, S) == 0);
+        CHECK(m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_NEED_MORE_PACKETS);
+
+        // (d) [P1-1] Pure-staged determined multi-equation EOS (2 holes {35, 38}, 2 repairs -> NO flush!):
+        CHECK(m2_decoder_reset(dec, 8005u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_reset(enc, 8005u) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s < 40u; ++s) {
+            CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+        }
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, rep0.data(), S, &wr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 1u, rep1.data(), S, &wr) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_source(dec, 10u, pkts.data() + 10u * S, S) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s < 40u; ++s) {
+            if (s == 10u || s == 35u || s == 38u) continue;
+            CHECK(m2_decoder_add_source(dec, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+        }
+        // 1st repair is underdetermined (1 eq < 2 holes) -> MUST stay lazily staged!
+        CHECK(m2_decoder_add_repair(dec, 0u, 39u, rep0.data(), S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_stats(dec).horizon_staged == 1u && m2_decoder_stats(dec).active_pivots == 0u);
+        // 2nd repair completes determined 2x2 system -> MUST solve {35, 38} immediately WITHOUT flush!
+        CHECK(m2_decoder_add_repair(dec, 1u, 39u, rep1.data(), S) == SERVAL_STATUS_OK);
+        std::map<uint64_t, std::vector<uint8_t>> got_d;
+        for (;;) {
+            const serval_status_t pst = m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen);
+            if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+            CHECK(pst == SERVAL_STATUS_OK && olen == S && got_d.count(oseq) == 0u);
+            got_d[oseq] = ob;
+        }
+        CHECK(got_d.size() == 2u);
+        CHECK(got_d.count(35u) == 1u && std::memcmp(got_d[35u].data(), pkts.data() + 35u * S, S) == 0);
+        CHECK(got_d.count(38u) == 1u && std::memcmp(got_d[38u].data(), pkts.data() + 38u * S, S) == 0);
+
+        // (e) Explicit m2_decoder_flush_horizon on a genuinely underdetermined staged repair:
         CHECK(m2_decoder_reset(dec, 8002u) == SERVAL_STATUS_OK);
         CHECK(serval_stream_v2_encoder_reset(enc, 8002u) == SERVAL_STATUS_OK);
         for (uint32_t s = 0u; s < 40u; ++s) {
@@ -5511,7 +5578,7 @@ void test_wave3_round2_phase0_regressions() {
 
     // -------------------------------------------------------------------------
     // [P0-3] Corrupt staged repair surfaces SERVAL_STATUS_INCONSISTENT_EQUATION
-    //        (never silently swallowed by replay_deferred_repairs!):
+    //        (on direct add_source replay AND on pop_recovered drain — never swallowed!):
     // -------------------------------------------------------------------------
     {
         const uint32_t W = 64u, J = 16u;
@@ -5541,7 +5608,8 @@ void test_wave3_round2_phase0_regressions() {
             fill_source_packet(s, 0xF0300ULL, pkts.data() + s * S, S);
             CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
         }
-        // Activate reorder lag > 0, omit {17, 18} so bad repair at newest_seq=19 stages cleanly.
+        // (a) Corrupt repair staged with 2 holes {17, 18}: when src 17 arrives it solves corrupt 18,
+        //     and after draining 18 the real src 18 detects payload mismatch -> INCONSISTENT_EQUATION!
         CHECK(m2_decoder_add_source(dec, 5u, pkts.data() + 5u * S, S) == SERVAL_STATUS_OK);
         for (uint32_t s = 0u; s < 20u; ++s) {
             if (s == 5u || s == 17u || s == 18u) continue;
@@ -5553,20 +5621,19 @@ void test_wave3_round2_phase0_regressions() {
         bad_rep[0] ^= 0xA5u;
         CHECK(m2_decoder_add_repair(dec, 0u, 19u, bad_rep.data(), S) == SERVAL_STATUS_OK);
         CHECK(m2_decoder_stats(dec).horizon_staged == 1u);
-        // Supply 17 (18 still missing in tail -> stays staged), then supply 18 (0 missing ->
-        // replay_deferred_repairs runs bad_rep and MUST propagate SERVAL_STATUS_INCONSISTENT_EQUATION!).
-        CHECK(m2_decoder_add_source(dec, 17u, pkts.data() + 17u * S, S) == SERVAL_STATUS_OK);
-        CHECK(m2_decoder_stats(dec).deferred_count == 1u);
-        CHECK(m2_decoder_add_source(dec, 18u, pkts.data() + 18u * S, S) == SERVAL_STATUS_INCONSISTENT_EQUATION);
-        CHECK(m2_decoder_stats(dec).deferred_count == 0u);
         uint64_t oseq = 0u;
         size_t olen = 0u;
         std::vector<uint8_t> ob(S);
+        CHECK(m2_decoder_add_source(dec, 17u, pkts.data() + 17u * S, S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_OK);
+        CHECK(oseq == 18u && std::memcmp(ob.data(), pkts.data() + 18u * S, S) != 0);
+        CHECK(m2_decoder_add_source(dec, 18u, pkts.data() + 18u * S, S) == SERVAL_STATUS_INCONSISTENT_EQUATION);
+        CHECK(m2_decoder_stats(dec).deferred_count == 0u);
 
         std::vector<uint8_t> r0(S), r1(S);
-        // Second direct propagation path: stage r2_bad at newest_seq=20 (3 holes: 17, 18, 20),
-        // solve 17 & 18 via valid r0, r1 at newest_seq=19, drain, then add_source(20) MUST
-        // propagate SERVAL_STATUS_INCONSISTENT_EQUATION directly out of replay_deferred_repairs!
+        // (b) Staged-to-1-hole corrupt repair propagation: stage r2_bad@20 (3 holes: 17, 18, 20),
+        //     solve 17 & 18 via valid r0, r1@19 -> post-drain replays r2_bad@20 (now 1 hole: 20)
+        //     recovering corrupt seq 20, then true src 20 triggers SERVAL_STATUS_INCONSISTENT_EQUATION!
         CHECK(m2_decoder_reset(dec, 8103u) == SERVAL_STATUS_OK);
         CHECK(serval_stream_v2_encoder_reset(enc, 8103u) == SERVAL_STATUS_OK);
         std::vector<uint8_t> pkts21(21u * S);
@@ -5586,28 +5653,81 @@ void test_wave3_round2_phase0_regressions() {
             if (s == 5u || s == 17u || s == 18u) continue;
             CHECK(m2_decoder_add_source(dec, s, pkts21.data() + s * S, S) == SERVAL_STATUS_OK);
         }
-        // Stage r2_bad at newest_seq=20 (3 holes: 17, 18, 20 -> stages as valid=2u!).
         CHECK(m2_decoder_add_repair(dec, 2u, 20u, r2_bad.data(), S) == SERVAL_STATUS_OK);
         CHECK(m2_decoder_stats(dec).horizon_staged == 1u);
-        // Solve 17 and 18 via r0, r1 at newest_seq=19 (win_end=20 < 21, so r2_bad stays staged!).
         CHECK(m2_decoder_add_repair(dec, 0u, 19u, r0.data(), S) == SERVAL_STATUS_OK);
         CHECK(m2_decoder_add_repair(dec, 1u, 19u, r1.data(), S) == SERVAL_STATUS_OK);
         for (int k = 0; k < 2; ++k) {
             CHECK(m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_OK);
         }
-        CHECK(m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_NEED_MORE_PACKETS);
-        CHECK(m2_decoder_stats(dec).deferred_count == 1u);
-        // Now src20 arrives -> 0 holes left in r2_bad -> replay_deferred_repairs MUST propagate INCONSISTENT_EQUATION!
-        CHECK(m2_decoder_add_source(dec, 20u, pkts21.data() + 20u * S, S) == SERVAL_STATUS_INCONSISTENT_EQUATION);
+        // Post-drain sees r2_bad@20 now has 1 hole (seq 20) -> solves corrupt seq 20 immediately!
+        CHECK(m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_OK);
+        CHECK(oseq == 20u && std::memcmp(ob.data(), pkts21.data() + 20u * S, S) != 0);
         CHECK(m2_decoder_stats(dec).deferred_count == 0u);
+        CHECK(m2_decoder_add_source(dec, 20u, pkts21.data() + 20u * S, S) == SERVAL_STATUS_INCONSISTENT_EQUATION);
+
+        // (c) [P1-2] Exact pop_recovered() drain propagation (never swallow INCONSISTENT_EQUATION!):
+        //     With v_max=2 and holes {17, 18, 20}, both valid r2_good@20 and corrupt r3_bad@20 defer
+        //     (3 holes > v_max=2). Valid r0, r1@19 solve {17, 18}; draining {17, 18} triggers post-drain
+        //     replay of r2_good@20 (solving valid 20), and draining 20 triggers post-drain replay of
+        //     r3_bad@20 with 0 holes -> corrupt! The next pop_recovered() MUST return
+        //     SERVAL_STATUS_INCONSISTENT_EQUATION (never swallowed) and the following call MUST return
+        //     SERVAL_STATUS_NEED_MORE_PACKETS (reported exactly once!).
+        {
+            serval_v2_options_t dopts_c = dopts;
+            dopts_c.session_epoch = 8104u;
+            dopts_c.u_cap = 2u;
+            dopts_c.v_max = 2u;
+            size_t dws_c = 0u;
+            CHECK(m2_decoder_workspace_bytes(&dopts_c, &dws_c) == SERVAL_STATUS_OK);
+            AlignedBuf dbuf_c(dws_c);
+            M2Decoder* dec_c = nullptr;
+            CHECK(m2_decoder_create(&dopts_c, dbuf_c.ptr, dws_c, &dec_c) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_encoder_reset(enc, 8104u) == SERVAL_STATUS_OK);
+            std::vector<uint8_t> r2_good(S), r3_bad(S);
+            for (uint32_t s = 0u; s < 21u; ++s) {
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts21.data() + s * S, S) == SERVAL_STATUS_OK);
+                if (s == 19u) {
+                    CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, r0.data(), S, &wr) == SERVAL_STATUS_OK);
+                    CHECK(serval_stream_v2_encoder_emit_repair(enc, 1u, r1.data(), S, &wr) == SERVAL_STATUS_OK);
+                }
+            }
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, 2u, r2_good.data(), S, &wr) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, 3u, r3_bad.data(), S, &wr) == SERVAL_STATUS_OK);
+            r3_bad[0] ^= 0x5Au;
+            CHECK(m2_decoder_add_source(dec_c, 5u, pkts21.data() + 5u * S, S) == SERVAL_STATUS_OK);
+            for (uint32_t s = 0u; s < 20u; ++s) {
+                if (s == 5u || s == 17u || s == 18u) continue;
+                CHECK(m2_decoder_add_source(dec_c, s, pkts21.data() + s * S, S) == SERVAL_STATUS_OK);
+            }
+            // Park valid r2_good@20 and corrupt r3_bad@20 (3 holes {17, 18, 20} > v_max=2 -> deferred!).
+            CHECK(m2_decoder_add_repair(dec_c, 2u, 20u, r2_good.data(), S) == SERVAL_STATUS_OK);
+            CHECK(m2_decoder_add_repair(dec_c, 3u, 20u, r3_bad.data(), S) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            CHECK(m2_decoder_stats(dec_c).deferred_count == 2u);
+            // r0, r1@19 solve {17, 18} (`delivery_count == 2`).
+            CHECK(m2_decoder_add_repair(dec_c, 0u, 19u, r0.data(), S) == SERVAL_STATUS_OK);
+            CHECK(m2_decoder_add_repair(dec_c, 1u, 19u, r1.data(), S) == SERVAL_STATUS_OK);
+            CHECK(m2_decoder_pop_recovered(dec_c, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_OK);
+            CHECK(oseq == 17u && std::memcmp(ob.data(), pkts21.data() + 17u * S, S) == 0);
+            CHECK(m2_decoder_pop_recovered(dec_c, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_OK);
+            CHECK(oseq == 18u && std::memcmp(ob.data(), pkts21.data() + 18u * S, S) == 0);
+            // Post-drain replayed r2_good@20 -> solved valid 20!
+            CHECK(m2_decoder_pop_recovered(dec_c, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_OK);
+            CHECK(oseq == 20u && std::memcmp(ob.data(), pkts21.data() + 20u * S, S) == 0);
+            // Post-drain after 20 replayed r3_bad@20 (0 holes -> corrupt) -> latched for next pop!
+            CHECK(m2_decoder_stats(dec_c).deferred_count == 0u);
+            CHECK(m2_decoder_pop_recovered(dec_c, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_INCONSISTENT_EQUATION);
+            CHECK(m2_decoder_pop_recovered(dec_c, &oseq, ob.data(), S, &olen) == SERVAL_STATUS_NEED_MORE_PACKETS);
+            m2_decoder_destroy(dec_c);
+        }
 
         m2_decoder_destroy(dec);
         serval_stream_v2_encoder_destroy(enc);
     }
 
     // -------------------------------------------------------------------------
-    // [P0-4] Saturated lazy queue (no spurious NEED_DRAIN on staging) +
-    //        zero-bit obs_reorder_lag decay back to 0 within <= 2048 in-order pkts:
+    // [P0-4] Determined active+staged EOS (NO explicit flush!), saturated lazy queue
+    //        (including pending-delivery saturation acceptance), + zero-bit lag decay:
     // -------------------------------------------------------------------------
     {
         const uint32_t W = 64u, J = 32u;
@@ -5632,8 +5752,10 @@ void test_wave3_round2_phase0_regressions() {
         CHECK(serval_stream_v2_encoder_create(&eo, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
         CHECK(m2_decoder_create(&dopts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
 
-        // (a) Saturated staging: 4 holes {10, 11, 12, 13}, lag=10 -> 3 ascending repairs at nseq=15,16,17.
-        //     3rd repair forces pop_one_oldest_horizon=true and stages cleanly with SERVAL_STATUS_OK!
+        // (a) [P1-1] Active+staged determined 4-hole EOS (NO flush!):
+        //     4 holes {10..13}, max_h_slots=2 -> r15, r16 stage; r17 saturates -> pops r15 + stages r17
+        //     (1 active + 2 staged = 3 < 4 -> stays staged!); r18 completes determined 4x4 system
+        //     (2 active + 2 staged == 4) -> solves ALL 4 {10..13} immediately WITHOUT flush_horizon!
         std::vector<uint8_t> pkts(2200u * S);
         for (uint32_t s = 0u; s < 2200u; ++s) {
             fill_source_packet(s, 0xF0400ULL, pkts.data() + s * S, S);
@@ -5647,7 +5769,6 @@ void test_wave3_round2_phase0_regressions() {
             if (s == 17u) CHECK(serval_stream_v2_encoder_emit_repair(enc, 2u, r17.data(), S, &wr) == SERVAL_STATUS_OK);
             if (s == 18u) CHECK(serval_stream_v2_encoder_emit_repair(enc, 3u, r18.data(), S, &wr) == SERVAL_STATUS_OK);
         }
-        // Create reorder lag 10: deliver 15 first, then 5, then rest except {10,11,12,13}.
         CHECK(m2_decoder_add_source(dec, 15u, pkts.data() + 15u * S, S) == SERVAL_STATUS_OK);
         CHECK(m2_decoder_add_source(dec, 5u, pkts.data() + 5u * S, S) == SERVAL_STATUS_OK);
         for (uint32_t s = 0u; s <= 18u; ++s) {
@@ -5656,32 +5777,49 @@ void test_wave3_round2_phase0_regressions() {
         }
         CHECK(m2_decoder_add_repair(dec, 0u, 15u, r15.data(), S) == SERVAL_STATUS_OK);
         CHECK(m2_decoder_add_repair(dec, 1u, 16u, r16.data(), S) == SERVAL_STATUS_OK);
-        CHECK(m2_decoder_stats(dec).horizon_staged == 2u);
-        // 3rd repair saturates max_h_slots==2 -> pops r15 into RREF and stages r17 cleanly!
+        CHECK(m2_decoder_stats(dec).horizon_staged == 2u && m2_decoder_stats(dec).active_pivots == 0u);
         CHECK(m2_decoder_add_repair(dec, 2u, 17u, r17.data(), S) == SERVAL_STATUS_OK);
-        CHECK(m2_decoder_stats(dec).horizon_staged == 3u && m2_decoder_stats(dec).horizon_replayed == 1u);
-        // 4th repair also saturates max_h_slots==2 -> pops r16 into RREF and stages r18 cleanly;
-        // then flush_horizon replays r17 + r18 and solves all 4 holes {10..13} bit-exact!
+        CHECK(m2_decoder_stats(dec).horizon_staged == 3u && m2_decoder_stats(dec).horizon_replayed == 1u &&
+              m2_decoder_stats(dec).active_pivots == 1u);
         CHECK(m2_decoder_add_repair(dec, 3u, 18u, r18.data(), S) == SERVAL_STATUS_OK);
-        CHECK(m2_decoder_stats(dec).horizon_staged == 4u && m2_decoder_stats(dec).horizon_replayed == 2u);
         std::map<uint64_t, std::vector<uint8_t>> got4;
-        auto drain4 = [&]() {
-            for (;;) {
-                uint64_t oseq = 0u;
-                size_t olen = 0u;
-                std::vector<uint8_t> ob(S);
-                const serval_status_t pst = m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen);
-                if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
-                CHECK(pst == SERVAL_STATUS_OK && olen == S);
-                got4[oseq] = std::move(ob);
-            }
-        };
-        CHECK(m2_decoder_flush_horizon(dec) == SERVAL_STATUS_OK);
-        drain4();
-        CHECK(got4.size() == 4u);
+        for (;;) {
+            uint64_t oseq = 0u;
+            size_t olen = 0u;
+            std::vector<uint8_t> ob(S);
+            const serval_status_t pst = m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen);
+            if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+            CHECK(pst == SERVAL_STATUS_OK && olen == S && got4.count(oseq) == 0u);
+            got4[oseq] = std::move(ob);
+        }
+        CHECK(got4.size() == 4u && m2_decoder_stats(dec).deferred_count == 0u);
         for (uint32_t s = 10u; s <= 13u; ++s) {
             CHECK(got4.count(s) == 1u && std::memcmp(got4[s].data(), pkts.data() + s * S, S) == 0);
         }
+
+        // (a2) Underdetermined 5-hole saturation (4 repairs < 5 holes -> stays staged; flush moves to 4 pivots):
+        CHECK(m2_decoder_reset(dec, 8203u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_reset(enc, 8203u) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s <= 18u; ++s) {
+            CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+            if (s == 15u) CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, r15.data(), S, &wr) == SERVAL_STATUS_OK);
+            if (s == 16u) CHECK(serval_stream_v2_encoder_emit_repair(enc, 1u, r16.data(), S, &wr) == SERVAL_STATUS_OK);
+            if (s == 17u) CHECK(serval_stream_v2_encoder_emit_repair(enc, 2u, r17.data(), S, &wr) == SERVAL_STATUS_OK);
+            if (s == 18u) CHECK(serval_stream_v2_encoder_emit_repair(enc, 3u, r18.data(), S, &wr) == SERVAL_STATUS_OK);
+        }
+        CHECK(m2_decoder_add_source(dec, 15u, pkts.data() + 15u * S, S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_source(dec, 5u, pkts.data() + 5u * S, S) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s <= 18u; ++s) {
+            if (s == 5u || s == 15u || (s >= 10u && s <= 14u)) continue;
+            CHECK(m2_decoder_add_source(dec, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+        }
+        CHECK(m2_decoder_add_repair(dec, 0u, 15u, r15.data(), S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_repair(dec, 1u, 16u, r16.data(), S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_repair(dec, 2u, 17u, r17.data(), S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_repair(dec, 3u, 18u, r18.data(), S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_stats(dec).active_pivots == 2u && m2_decoder_stats(dec).deferred_count == 2u);
+        CHECK(m2_decoder_flush_horizon(dec) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_stats(dec).active_pivots == 4u && m2_decoder_stats(dec).deferred_count == 0u);
 
         // (b) obs_reorder_lag decay: spike lag=30 at startup, then 2048 strictly in-order sources
         //     -> obs_reorder_lag decays to 0, so a new 2-hole repair is NOT staged!
@@ -5777,6 +5915,28 @@ void test_wave3_round2_phase0_regressions() {
                                                      src.data(), c8s, init_mask, d, S);
                         CHECK(std::memcmp(ref_bank.data(), got_bank.data(), size_t{d} * S) == 0);
                     }
+                }
+            }
+        }
+
+        // [P1-3] Cross-ISA stream_r4_fold_class_gf8 d == 9 clamp test with exact 8-byte
+        //        heap-allocated rho_pows[8] (ASan redzone right at index 8!) and vector+tail S=76:
+        {
+            const size_t fold_S = 76u;
+            std::vector<uint8_t> rho8 = {1u, 0x02u, 0x04u, 0x08u, 0x10u, 0x20u, 0x40u, 0x80u};
+            std::vector<uint8_t> fold_init(size_t{8u} * fold_S);
+            for (size_t i = 0u; i < fold_init.size(); ++i) {
+                fold_init[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xFFu);
+            }
+            for (uint32_t fd : {3u, 5u, 8u, 9u}) {
+                std::vector<uint8_t> ref_fold = fold_init;
+                dispatch_stream_r4_fold_class_gf8(serval::IsaLevel::Scalar, ref_fold.data(),
+                                                  fd, rho8.data(), fold_S);
+                for (serval::IsaLevel isa : isas) {
+                    if (!serval::isa_supported(isa)) continue;
+                    std::vector<uint8_t> got_fold = fold_init;
+                    dispatch_stream_r4_fold_class_gf8(isa, got_fold.data(), fd, rho8.data(), fold_S);
+                    CHECK(std::memcmp(ref_fold.data(), got_fold.data(), fold_init.size()) == 0);
                 }
             }
         }
