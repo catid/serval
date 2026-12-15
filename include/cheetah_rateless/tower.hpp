@@ -4,7 +4,7 @@
 // BSD-3-Clause License — see License.md.
 //
 // Exact Artin-Schreier Finite-Field Tower Arithmetic & End-Around-Carry FWHT:
-//   - GF(2^8)  = F_2[x] / (x^8 + x^4 + x^3 + x + 1)            (AES 0x11B)
+//   - GF(2^8)  = F_2[x] / (x^8 + x^4 + x^3 + x^2 + 1)          (RS 0x11D, primitive)
 //   - GF(2^16) = GF(2^8)[u]  / (u^2 + u + 0x20)                 (alpha = 0x20)
 //   - GF(2^32) = GF(2^16)[v] / (v^2 + v + 0x2000)               (beta = 0x20*u)
 //   - 24-dim Frobenius-aligned Cantor subspace W_24 = span(v_0..v_23)
@@ -102,12 +102,12 @@ namespace serval {
 }
 
 // ============================================================================
-// 1. Base Field GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x + 1) (0x11B)
-//    Matches x86 VEX GFNI vgf2p8mulb (_mm256_gf2p8mul_epi8) bit-for-bit.
+// 1. Base Field GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x^2 + 1) (0x11D)
+//    Standard primitive RS polynomial (ord(0x02) = 255, Tr(0x20) = 1).
 // ============================================================================
 
-inline constexpr uint16_t kGf8Poly = 0x11Bu;
-inline constexpr uint8_t kGf8Generator = 0x03u;  // Primitive element (order 255)
+inline constexpr uint16_t kGf8Poly = 0x11Du;
+inline constexpr uint8_t kGf8Generator = 0x02u;  // Primitive element (order 255)
 inline constexpr uint32_t kMod255 = 255u;
 inline constexpr uint32_t kMod65535 = 65535u;
 
@@ -129,7 +129,7 @@ inline constexpr uint32_t kMod65535 = 65535u;
         const bool hi = (cur & 0x80u) != 0u;
         cur = static_cast<uint8_t>(cur << 1u);
         if (hi) {
-            cur = static_cast<uint8_t>(cur ^ 0x1Bu);
+            cur = static_cast<uint8_t>(cur ^ 0x1Du);
         }
     }
     return acc;
@@ -264,16 +264,17 @@ inline constexpr uint8_t kGf8TraceMask = kGf8Tables.trace_mask;
 }
 
 // ============================================================================
-// Subfield F_4 = {0x00, 0x01, 0xBC, 0xBD} & Canonical Cantor-8 Basis
+// Subfield F_4 = {0x00, 0x01, 0xD7, 0xD6} & Canonical Cantor-8 Basis
+//   Matches catid/cheetah Pascal-isomorphic T(0x11B) Cantor-8 chain bit-for-bit.
 // ============================================================================
 
 inline constexpr uint8_t kF4_0  = 0x00u;
 inline constexpr uint8_t kF4_1  = 0x01u;
-inline constexpr uint8_t kF4_W  = 0xBCu;  // 3^170 in GF(2^8) (0x11B)
-inline constexpr uint8_t kF4_W2 = 0xBDu;  // 3^85  in GF(2^8) (0x11B)
+inline constexpr uint8_t kF4_W  = 0xD7u;  // 2^170 in GF(2^8) (0x11D)
+inline constexpr uint8_t kF4_W2 = 0xD6u;  // 2^85  in GF(2^8) (0x11D)
 
 inline constexpr std::array<uint8_t, 8> kCantor8 = {
-    0x01u, 0xBCu, 0x5Cu, 0x0Cu, 0xAEu, 0x5Au, 0x0Eu, 0x84u
+    0x01u, 0xD7u, 0x4Eu, 0x0Au, 0xC5u, 0x48u, 0x09u, 0xFAu
 };
 
 static_assert(gf8_pow(kGf8Generator, 170u) == kF4_W);
@@ -358,9 +359,15 @@ inline constexpr uint64_t kGf8AffineIdentity = 0x0102040810204080ull;
     return gf8_cols_to_affine_mat(cols);
 }
 
+// Exact self-inverse Pascal shift ring isomorphism T: GF(2^8)/0x11D <-> GF(2^8)/0x11B
+// mapping x -> x ^ 1 (T^2 == I, verified over all 65,536 byte pairs and 256 inverses).
+inline constexpr uint64_t kPascalIso11B11D = 0xFFAACC88F0A0C080ull;
+
 static_assert(gf8_affine_matrix(0u) == 0ull);
 static_assert(gf8_affine_matrix(1u) == kGf8AffineIdentity);
-static_assert(gf8_affine_matrix(2u) == 0x8081028488102040ull);
+static_assert(gf8_affine_matrix(2u) == 0x8001828488102040ull);
+static_assert(gf8_affine_compose(kPascalIso11B11D, kPascalIso11B11D) == kGf8AffineIdentity);
+static_assert(gf8_inv(0x53u) == 0x8Cu);
 static_assert(gf8_affine_eval_scalar(0x57u, gf8_affine_matrix(0x83u)) == gf8_mul(0x83u, 0x57u));
 
 // Split-nibble 16-byte LUTs for AVX2 vpshufb:

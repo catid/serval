@@ -1095,7 +1095,7 @@ constexpr uint8_t scalar_gf8_mul_ce(uint8_t a, uint8_t b) noexcept {
     for (uint32_t bit = 0u; bit < 8u; ++bit) {
         if ((b & 1u) != 0u) r = static_cast<uint8_t>(r ^ a);
         const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
-        a = static_cast<uint8_t>((a << 1u) ^ (hi ? 0x1Bu : 0u));
+        a = static_cast<uint8_t>((a << 1u) ^ (hi ? 0x1Du : 0u));
         b = static_cast<uint8_t>(b >> 1u);
     }
     return r;
@@ -1109,24 +1109,25 @@ constexpr ScalarGf8Tables make_scalar_gf8_tables() noexcept {
         t.log_tbl[v] = static_cast<uint16_t>(i);
         t.exp_tbl[i] = v;
         t.exp_tbl[i + 255u] = v;
-        v = scalar_gf8_mul_ce(v, 0x03u);
+        v = scalar_gf8_mul_ce(v, 0x02u);
     }
     for (uint32_t i = 510u; i < 1025u; ++i) {
         t.exp_tbl[i] = 0u;
     }
+    const uint8_t alpha2 = scalar_gf8_mul_ce(0x20u, 0x20u);  // 0x74 mod 0x11D
     for (uint32_t x = 0u; x < 256u; ++x) {
         t.mul20[x] = scalar_gf8_mul_ce(static_cast<uint8_t>(x), 0x20u);
-        t.mul6C[x] = scalar_gf8_mul_ce(static_cast<uint8_t>(x), 0x6Cu);
+        t.mul6C[x] = scalar_gf8_mul_ce(static_cast<uint8_t>(x), alpha2);
     }
     return t;
 }
 
 constexpr ScalarGf8Tables kScalarGf8 = make_scalar_gf8_tables();
 static_assert(kScalarGf8.exp_tbl[0] == 1u && kScalarGf8.exp_tbl[255] == 1u &&
-              kScalarGf8.exp_tbl[kScalarGf8.log_tbl[0x53u] + kScalarGf8.log_tbl[0xCAu]] == 1u &&
+              kScalarGf8.exp_tbl[kScalarGf8.log_tbl[0x53u] + kScalarGf8.log_tbl[0x8Cu]] == 1u &&
               kScalarGf8.exp_tbl[kScalarGf8.log_tbl[0u] + kScalarGf8.log_tbl[0x53u]] == 0u &&
               kScalarGf8.exp_tbl[kScalarGf8.log_tbl[0u] + kScalarGf8.log_tbl[0u]] == 0u &&
-              kScalarGf8.mul20[0x20u] == 0x6Cu,
+              kScalarGf8.mul20[0x20u] == 0x74u,
               "Scalar GF(2^8) log/exp/mul20 table sanity check");
 
 inline uint8_t scalar_gf8_mul_byte(uint8_t a, uint8_t b) noexcept {

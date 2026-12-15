@@ -329,19 +329,20 @@ void lch_ifft_scalar_gf8_impl(uint8_t* buf, uint32_t size, uint8_t shift) noexce
     }
 }
 
-// Verify at compile time that 2D Cantor planar splits log_c in {4, 8, 12} satisfy
-// s_c(v_{c+j}) == v_j over GF(2^32) (0x11B / 0x20 / 0x2000), enabling exact row/column
+// Verify at compile time that 2D Cantor planar splits log_c in {4, 8, 12, 16} satisfy
+// s_c(v_{c+j}) == v_j over GF(2^32) (0x11D / 0x20 / 0x2000), enabling exact row/column
 // 2D decomposition for mixed high + low shifts:
 //   - log_c = 4:  j = 0..3  (log_m <= 4,  size <= 256)
-//   - log_c = 8:  j = 0..15 (log_m <= 16, size <= 2^24; used for size in [512..65536])
+//   - log_c = 8:  j = 0..7  (log_m <= 8,  size <= 65536; note s_8(v) = u + 1 under 0x11D/0x20)
 //   - log_c = 12: j = 0..3  (log_m <= 4,  size <= 65536)
+//   - log_c = 16: j = 0..15 (log_m <= 16, size <= 2^32)
 constexpr bool verify_2d_cantor_splits_constexpr() noexcept {
     for (uint32_t j = 0u; j < 4u; ++j) {
         if (eval_s_gf32(4u, kTowerBasis[4u + j]) != kTowerBasis[j]) {
             return false;
         }
     }
-    for (uint32_t j = 0u; j < 16u; ++j) {
+    for (uint32_t j = 0u; j < 8u; ++j) {
         if (eval_s_gf32(8u, kTowerBasis[8u + j]) != kTowerBasis[j]) {
             return false;
         }
@@ -351,10 +352,15 @@ constexpr bool verify_2d_cantor_splits_constexpr() noexcept {
             return false;
         }
     }
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        if (eval_s_gf32(16u, kTowerBasis[16u + j]) != kTowerBasis[j]) {
+            return false;
+        }
+    }
     return true;
 }
 static_assert(verify_2d_cantor_splits_constexpr(),
-              "2D Cantor planar splits log_c in {4, 8, 12} must satisfy s_c(v_{c+j}) == v_j");
+              "2D Cantor planar splits log_c in {4, 8, 12, 16} must satisfy s_c(v_{c+j}) == v_j");
 
 void lch_fft_scalar_gf16_loop(uint16_t* buf, uint32_t size, uint32_t q, uint16_t shift) noexcept {
     const auto& tbl = gf16_log_exp_tables();

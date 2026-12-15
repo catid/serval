@@ -9057,38 +9057,89 @@ template <typename Traits>
         }
     };
 
-    auto run_top_dense_chunk = [&](uint32_t d, uint8_t* t_lo, uint8_t* t_hi, size_t c,
-                                   size_t w) noexcept {
-        const uint32_t s8 = eval_s_gf32(8u, dense_shifts[d]);
+    // Exact top m_top stages (stages 8..log_t-1) on chunk c. For m_top <= 8, s_8(omega32(b<<8)) ==
+    // omega8(b) directly. For m_top in {9, 10} (log_t in {17, 18}), s_8(v_16) = u + 1 under 0x11D/0x20,
+    // so we split cleanly into exact 8-stage subblocks (shift = s_8(orig_shift ^ omega32(h<<16))) plus
+    // exact (m_top-8)-stage outer butterflies (shift = s_16(orig_shift), where s_16(v_{16+j}) == v_j).
+    auto run_top_lch_chunk = [&](uint8_t* t_lo, uint8_t* t_hi, uint32_t orig_shift, size_t c,
+                                 size_t w, bool inverse) noexcept {
         const size_t j0 = c * ch_rows;
         const size_t bo = j0 * dual_stride;
         const size_t be = bo + ch_len;
-        if (m_top <= 8u && (s8 >> 8u) == 0u) {
-            ctx.kt->ifft_gf8(t_lo, blk_stride, m_top, static_cast<uint8_t>(s8), bo, be);
-            ctx.kt->ifft_gf8(t_hi, blk_stride, m_top, static_cast<uint8_t>(s8), bo, be);
-        } else if ((s8 >> 16u) == 0u) {
-            ctx.kt->ifft_gf16(make_slab2(t_lo, t_hi, blk_stride), m_top, static_cast<uint16_t>(s8),
-                              bo, be);
+        auto run_stage_block = [&](uint8_t* b_lo, uint8_t* b_hi, size_t stride, uint32_t dim,
+                                   uint32_t sh) noexcept {
+            if (dim <= 8u && (sh >> 8u) == 0u) {
+                if (inverse) {
+                    ctx.kt->ifft_gf8(b_lo, stride, dim, static_cast<uint8_t>(sh), bo, be);
+                    ctx.kt->ifft_gf8(b_hi, stride, dim, static_cast<uint8_t>(sh), bo, be);
+                } else {
+                    ctx.kt->fft_gf8(b_lo, stride, dim, static_cast<uint8_t>(sh), bo, be);
+                    ctx.kt->fft_gf8(b_hi, stride, dim, static_cast<uint8_t>(sh), bo, be);
+                }
+            } else if ((sh >> 16u) == 0u) {
+                if (inverse) {
+                    ctx.kt->ifft_gf16(make_slab2(b_lo, b_hi, stride), dim,
+                                      static_cast<uint16_t>(sh), bo, be);
+                } else {
+                    ctx.kt->fft_gf16(make_slab2(b_lo, b_hi, stride), dim,
+                                     static_cast<uint16_t>(sh), bo, be);
+                }
+            } else {
+                for (size_t r = 0u; r < ch_rows; ++r) {
+                    const size_t ro = (j0 + r) * dual_stride;
+                    if (inverse) {
+                        ctx.kt->ifft_gf32(
+                            make_slab4(b_lo + ro, b_hi + ro, b_lo + ro + w, b_hi + ro + w, stride),
+                            dim, sh, 0u, w);
+                    } else {
+                        ctx.kt->fft_gf32(
+                            make_slab4(b_lo + ro, b_hi + ro, b_lo + ro + w, b_hi + ro + w, stride),
+                            dim, sh, 0u, w);
+                    }
+                }
+            }
+        };
+        if (m_top <= 8u) {
+            run_stage_block(t_lo, t_hi, blk_stride, m_top, eval_s_gf32(8u, orig_shift));
+            return;
+        }
+        const uint32_t m_hi = m_top - 8u;
+        const uint32_t H = uint32_t{1u} << m_hi;
+        const uint32_t s16 = eval_s_gf32(16u, orig_shift);
+        const size_t outer_stride = size_t{256u} * blk_stride;
+        if (!inverse) {
+            for (uint32_t r_in = 0u; r_in < 256u; ++r_in) {
+                const size_t roff = static_cast<size_t>(r_in) * blk_stride;
+                run_stage_block(t_lo + roff, t_hi + roff, outer_stride, m_hi, s16);
+            }
+            for (uint32_t h = 0u; h < H; ++h) {
+                const size_t hoff = static_cast<size_t>(h) * outer_stride;
+                const uint32_t sh_h = eval_s_gf32(8u, orig_shift ^ omega32(h << 16u));
+                run_stage_block(t_lo + hoff, t_hi + hoff, blk_stride, 8u, sh_h);
+            }
         } else {
-            for (size_t r = 0u; r < ch_rows; ++r) {
-                const size_t ro = (j0 + r) * dual_stride;
-                ctx.kt->ifft_gf32(
-                    make_slab4(t_lo + ro, t_hi + ro, t_lo + ro + w, t_hi + ro + w, blk_stride),
-                    m_top, s8, 0u, w);
+            for (uint32_t h = 0u; h < H; ++h) {
+                const size_t hoff = static_cast<size_t>(h) * outer_stride;
+                const uint32_t sh_h = eval_s_gf32(8u, orig_shift ^ omega32(h << 16u));
+                run_stage_block(t_lo + hoff, t_hi + hoff, blk_stride, 8u, sh_h);
+            }
+            for (uint32_t r_in = 0u; r_in < 256u; ++r_in) {
+                const size_t roff = static_cast<size_t>(r_in) * blk_stride;
+                run_stage_block(t_lo + roff, t_hi + roff, outer_stride, m_hi, s16);
             }
         }
     };
 
+    auto run_top_dense_chunk = [&](uint32_t d, uint8_t* t_lo, uint8_t* t_hi, size_t c,
+                                   size_t w) noexcept {
+        run_top_lch_chunk(t_lo, t_hi, dense_shifts[d], c, w, true);
+    };
+
     auto run_top_block0_deriv_xor_chunk = [&](uint8_t* g_lo, uint8_t* g_hi, uint8_t* y_lo,
-                                              uint8_t* y_hi, uint8_t* wtmp, size_t c) noexcept {
+                                              uint8_t* y_hi, uint8_t* wtmp, size_t c,
+                                              size_t w) noexcept {
         const size_t bo = c * ch_len;
-        const size_t be = bo + ch_len;
-        if (m_top <= 8u) {
-            ctx.kt->ifft_gf8(y_lo, blk_stride, m_top, uint8_t{0u}, bo, be);
-            ctx.kt->ifft_gf8(y_hi, blk_stride, m_top, uint8_t{0u}, bo, be);
-        } else {
-            ctx.kt->ifft_gf16(make_slab2(y_lo, y_hi, blk_stride), m_top, uint16_t{0u}, bo, be);
-        }
+        run_top_lch_chunk(y_lo, y_hi, 0u, c, w, true);
         uint8_t* const gp[2] = {g_lo, g_hi};
         uint8_t* const yp[2] = {y_lo, y_hi};
         for (uint32_t pl = 0u; pl < 2u; ++pl) {
@@ -9143,7 +9194,8 @@ template <typename Traits>
                                     size_t sb, w;
                                     get_team(t, g_lo, g_hi, y_lo, y_hi, sb, w);
                                     run_top_dense_chunk(0u, g_lo, g_hi, c, w);
-                                    run_top_block0_deriv_xor_chunk(g_lo, g_hi, y_lo, y_hi, wtmp, c);
+                                    run_top_block0_deriv_xor_chunk(g_lo, g_hi, y_lo, y_hi, wtmp, c,
+                                                                   w);
                                 }
                             });
             // Phase 3: deriv_bot(y[b]) ^= g[b] per 256-row subblock (L2-hot).
@@ -9242,7 +9294,7 @@ template <typename Traits>
                                         size_t sb, w;
                                         get_team(t, g_lo, g_hi, y_lo, y_hi, sb, w);
                                         run_top_block0_deriv_xor_chunk(g_lo, g_hi, y_lo, y_hi,
-                                                                       wtmp, c);
+                                                                       wtmp, c, w);
                                     }
                                 });
                 dispatch_collab(cur_G * static_cast<size_t>(M_top),
@@ -9275,15 +9327,7 @@ template <typename Traits>
                                 uint8_t *g_lo, *g_hi, *y_lo, *y_hi;
                                 size_t sb, w;
                                 get_team(t, g_lo, g_hi, y_lo, y_hi, sb, w);
-                                const size_t bo = c * ch_len;
-                                const size_t be = bo + ch_len;
-                                if (m_top <= 8u) {
-                                    ctx.kt->fft_gf8(g_lo, blk_stride, m_top, uint8_t{0u}, bo, be);
-                                    ctx.kt->fft_gf8(g_hi, blk_stride, m_top, uint8_t{0u}, bo, be);
-                                } else {
-                                    ctx.kt->fft_gf16(make_slab2(g_lo, g_hi, blk_stride), m_top,
-                                                     uint16_t{0u}, bo, be);
-                                }
+                                run_top_lch_chunk(g_lo, g_hi, 0u, c, w, false);
                             }
                         });
 

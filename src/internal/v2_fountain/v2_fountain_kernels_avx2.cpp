@@ -1910,7 +1910,7 @@ static uint8_t avx2_gf8_mul_byte(uint8_t a, uint8_t b) noexcept {
     for (uint32_t bit = 0u; bit < 8u; ++bit) {
         if ((b & 1u) != 0u) r = static_cast<uint8_t>(r ^ a);
         const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
-        a = static_cast<uint8_t>((a << 1u) ^ (hi ? 0x1Bu : 0u));
+        a = static_cast<uint8_t>((a << 1u) ^ (hi ? 0x1Du : 0u));
         b = static_cast<uint8_t>(b >> 1u);
     }
     return r;
@@ -1947,7 +1947,7 @@ struct Avx2Gf8NibbleTbl {
 };
 
 static constexpr uint8_t avx2_gf8_xtime_ce(uint8_t x) noexcept {
-    return static_cast<uint8_t>((x << 1u) ^ ((x & 0x80u) ? 0x1Bu : 0u));
+    return static_cast<uint8_t>((x << 1u) ^ ((x & 0x80u) ? 0x1Du : 0u));
 }
 
 static constexpr Avx2Gf8NibbleTbl make_avx2_gf8_nibble_tbl() noexcept {
@@ -2103,7 +2103,7 @@ static inline void avx2_gf32_karatsuba_128(uint8_t* dst, const uint8_t* src, uin
     const __m256i hi1 = _mm256_xor_si256(h2, h0);
     const __m256i sm0 = _mm256_xor_si256(s0, avx2_gf8_mul_vec(s1, 0x20u, m0F));
     const __m256i sm1 = _mm256_xor_si256(s2, s0);
-    const __m256i o0  = _mm256_xor_si256(lo0, avx2_gf8_mul_vec(hi1, 0x6Cu, m0F));
+    const __m256i o0  = _mm256_xor_si256(lo0, avx2_gf8_mul_vec(hi1, 0x74u, m0F));
     const __m256i o1  = _mm256_xor_si256(lo1, avx2_gf8_mul_vec(_mm256_xor_si256(hi0, hi1), 0x20u, m0F));
     const __m256i o2  = _mm256_xor_si256(sm0, lo0);
     const __m256i o3  = _mm256_xor_si256(sm1, lo1);
@@ -3339,7 +3339,7 @@ static void avx2_gf32_cauchy_accum(uint8_t* const* dst_ptrs,
                 const __m256i hi1 = _mm256_xor_si256(ah2, ah0);
                 const __m256i sm0 = _mm256_xor_si256(as0, avx2_gf8_mul_vec(as1, 0x20u, m0F));
                 const __m256i sm1 = _mm256_xor_si256(as2, as0);
-                const __m256i o0  = _mm256_xor_si256(lo0, avx2_gf8_mul_vec(hi1, 0x6Cu, m0F));
+                const __m256i o0  = _mm256_xor_si256(lo0, avx2_gf8_mul_vec(hi1, 0x74u, m0F));
                 const __m256i o1  = _mm256_xor_si256(lo1, avx2_gf8_mul_vec(_mm256_xor_si256(hi0, hi1), 0x20u, m0F));
                 const __m256i o2  = _mm256_xor_si256(sm0, lo0);
                 const __m256i o3  = _mm256_xor_si256(sm1, lo1);
@@ -3416,7 +3416,7 @@ static void avx2_gf32_cauchy_accum(uint8_t* const* dst_ptrs,
                     const __m128i hi1 = _mm_xor_si128(ah2, ah0);
                     const __m128i sm0 = _mm_xor_si128(as0, avx2_gf8_mul_vec_128(as1, 0x20u, m0F128));
                     const __m128i sm1 = _mm_xor_si128(as2, as0);
-                    const __m128i o0  = _mm_xor_si128(lo0, avx2_gf8_mul_vec_128(hi1, 0x6Cu, m0F128));
+                    const __m128i o0  = _mm_xor_si128(lo0, avx2_gf8_mul_vec_128(hi1, 0x74u, m0F128));
                     const __m128i o1  = _mm_xor_si128(lo1, avx2_gf8_mul_vec_128(_mm_xor_si128(hi0, hi1), 0x20u, m0F128));
                     const __m128i o2  = _mm_xor_si128(sm0, lo0);
                     const __m128i o3  = _mm_xor_si128(sm1, lo1);

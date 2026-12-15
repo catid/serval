@@ -108,7 +108,7 @@ constexpr uint8_t kLocalAlpha = 0x20u;
 constexpr uint16_t kLocalBeta = 0x2000u;
 
 constexpr uint8_t kLocalCantor8[8] = {
-    0x01u, 0xBCu, 0x5Cu, 0x0Cu, 0xAEu, 0x5Au, 0x0Eu, 0x84u,
+    0x01u, 0xD7u, 0x4Eu, 0x0Au, 0xC5u, 0x48u, 0x09u, 0xFAu,
 };
 
 constexpr uint8_t local_gf8_mul_slow(uint8_t a, uint8_t b) noexcept {
@@ -121,7 +121,7 @@ constexpr uint8_t local_gf8_mul_slow(uint8_t a, uint8_t b) noexcept {
         const bool hi = (cur & 0x80u) != 0u;
         cur = static_cast<uint8_t>(cur << 1u);
         if (hi) {
-            cur = static_cast<uint8_t>(cur ^ 0x1Bu);
+            cur = static_cast<uint8_t>(cur ^ 0x1Du);
         }
     }
     return acc;
@@ -142,7 +142,7 @@ constexpr LocalGf8Tables make_local_gf8_tables() noexcept {
         t.exp[i] = cur;
         t.exp[i + 255u] = cur;
         t.log[cur] = static_cast<uint8_t>(i);
-        cur = local_gf8_mul_slow(cur, 0x03u);
+        cur = local_gf8_mul_slow(cur, 0x02u);
     }
     t.exp[510] = t.exp[0];
     t.exp[511] = t.exp[1];

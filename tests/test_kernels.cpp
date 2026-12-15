@@ -4602,12 +4602,135 @@ void test_baseline_ctz_and_tower_helpers() {
     }
 }
 
+void test_gf8_0x11d_exhaustive_cross_isa(const std::vector<const KernelTable*>& kernels) {
+    std::printf("[0x11D] Exhaustive 65,536-pair GF(2^8) 0x11D algebraic, involution, PMULL & cross-ISA parity...\n");
+    // 1. Direct shift-and-XOR reference for 0x11D (x^8 + x^4 + x^3 + x^2 + 1) and 0x11B.
+    auto ref_mul_poly = [](uint8_t a, uint8_t b, uint8_t red) noexcept -> uint8_t {
+        uint8_t acc = 0u;
+        uint8_t cur = a;
+        for (int i = 0; i < 8; ++i) {
+            if (((b >> i) & 1u) != 0u) acc ^= cur;
+            const bool hi = (cur & 0x80u) != 0u;
+            cur = static_cast<uint8_t>(cur << 1u);
+            if (hi) cur ^= red;
+        }
+        return acc;
+    };
+    auto apply_mat = [](uint64_t mat, uint8_t x) noexcept -> uint8_t {
+        uint8_t out = 0u;
+        for (uint32_t row = 0u; row < 8u; ++row) {
+            const uint8_t m = static_cast<uint8_t>((mat >> (8u * (7u - row))) & 0xFFu);
+            uint8_t prod = static_cast<uint8_t>(m & x);
+            prod ^= static_cast<uint8_t>(prod >> 4u);
+            prod ^= static_cast<uint8_t>(prod >> 2u);
+            prod ^= static_cast<uint8_t>(prod >> 1u);
+            out = static_cast<uint8_t>(out | ((prod & 1u) << row));
+        }
+        return out;
+    };
+    // Exact NEON two-step carryless PMULL.P8 + 16-entry LUT reduction emulator for 0x1D.
+    uint8_t pmull_red_lut[16]{};
+    for (uint32_t hi = 0u; hi < 16u; ++hi) {
+        uint8_t r = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            if (((hi >> b) & 1u) != 0u) r ^= static_cast<uint8_t>(0x1Du << b);
+        }
+        pmull_red_lut[hi] = r;
+    }
+    auto emu_neon_pmull_11d = [&](uint8_t a, uint8_t b) noexcept -> uint8_t {
+        uint16_t p = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            if (((b >> i) & 1u) != 0u) p ^= static_cast<uint16_t>(uint16_t{a} << i);
+        }
+        const uint8_t p_lo = static_cast<uint8_t>(p & 0xFFu);
+        const uint8_t p_hi = static_cast<uint8_t>(p >> 8u);
+        const uint8_t mid = pmull_red_lut[p_hi >> 4u];
+        const uint8_t t = static_cast<uint8_t>((p_hi & 0x0Fu) ^ (mid >> 4u));
+        const uint8_t r_lo = pmull_red_lut[t];
+        const uint8_t mid_lo = static_cast<uint8_t>((mid & 0x0Fu) << 4u);
+        return static_cast<uint8_t>(p_lo ^ mid_lo ^ r_lo);
+    };
+
+    // 2. Algebraic invariants: ord(0x02) == 255, Tr(0x20) == 1, Tr_GF16(0x2000) == 1, 0x53^-1 == 0x8C.
+    uint8_t cur = 1u;
+    for (uint32_t i = 1u; i < 255u; ++i) {
+        cur = gf8_mul(cur, 0x02u);
+        CHECK(cur != 1u);
+    }
+    CHECK(gf8_mul(cur, 0x02u) == 1u);
+    uint8_t tr20 = 0u;
+    uint8_t sq = 0x20u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        tr20 ^= sq;
+        sq = gf8_mul(sq, sq);
+    }
+    CHECK(tr20 == 1u);
+    uint16_t tr16 = 0u;
+    uint16_t sq16 = 0x2000u;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        tr16 ^= sq16;
+        sq16 = gf16_mul(sq16, sq16);
+    }
+    CHECK(tr16 == 1u);
+    CHECK(gf8_inv(0x53u) == 0x8Cu);
+    CHECK(gf8_mul(0x57u, 0x83u) == 0x31u);
+
+    // 3. Exhaustive 256-entry inverse + Pascal involution T^2 = I + 65,536-pair checks.
+    for (uint32_t a = 0u; a < 256u; ++a) {
+        const uint8_t ua = static_cast<uint8_t>(a);
+        const uint8_t ta = apply_mat(kPascalIso11B11D, ua);
+        CHECK(apply_mat(kPascalIso11B11D, ta) == ua);
+        if (a == 0u) {
+            CHECK(gf8_inv(0u) == 0u);
+        } else {
+            CHECK(ref_mul_poly(ua, gf8_inv(ua), 0x1Du) == 1u);
+        }
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            const uint8_t ub = static_cast<uint8_t>(b);
+            const uint8_t want = ref_mul_poly(ua, ub, 0x1Du);
+            CHECK(gf8_mul(ua, ub) == want);
+            CHECK(emu_neon_pmull_11d(ua, ub) == want);
+            const uint8_t tb = apply_mat(kPascalIso11B11D, ub);
+            CHECK(apply_mat(kPascalIso11B11D, ref_mul_poly(ta, tb, 0x1Bu)) == want);
+        }
+    }
+
+    // 4. Exhaustive 65,536-pair SIMD parity across ALL available host ISAs (scale_gf8 & mul_add_gf8).
+    alignas(64) uint8_t all_bytes[256];
+    alignas(64) uint8_t base_acc[256];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        all_bytes[i] = static_cast<uint8_t>(i);
+        base_acc[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+    }
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        alignas(64) uint8_t ref_scale[256];
+        alignas(64) uint8_t ref_madd[256];
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            const uint8_t p = ref_mul_poly(static_cast<uint8_t>(i), static_cast<uint8_t>(c), 0x1Du);
+            ref_scale[i] = p;
+            ref_madd[i] = static_cast<uint8_t>(base_acc[i] ^ p);
+        }
+        for (const KernelTable* kt : kernels) {
+            alignas(64) uint8_t got_scale[256];
+            alignas(64) uint8_t got_madd[256];
+            std::memcpy(got_madd, base_acc, 256u);
+            kt->scale_gf8(got_scale, all_bytes, static_cast<uint8_t>(c), 256u);
+            kt->mul_add_gf8(got_madd, all_bytes, static_cast<uint8_t>(c), 256u);
+            CHECK(std::memcmp(got_scale, ref_scale, 256u) == 0);
+            CHECK(std::memcmp(got_madd, ref_madd, 256u) == 0);
+        }
+    }
+    std::printf("  -> PASS (65,536 pairs x %zu ISAs + Pascal T^2=I + NEON PMULL.P8 0x1D oracle)\n",
+                kernels.size());
+}
+
 }  // namespace
 
 int main() {
     const auto kernels = collect_available_kernels();
     CHECK(!kernels.empty());
     test_baseline_ctz_and_tower_helpers();
+    test_gf8_0x11d_exhaustive_cross_isa(kernels);
     test_dispatch(kernels);
     test_affine_and_gf8_primitives(kernels);
     test_vector_and_r2_primitives(kernels);

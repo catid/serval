@@ -149,7 +149,7 @@ void hkdf_sha256(const uint8_t* salt,
 
 // ============================================================================
 // 3. Artin-Schreier Tower GF(2^8) -> GF(2^16) -> GF(2^32) -> GF(2^64)
-//    Base GF(2^8) = 0x11B, GF(2^16) = u^2+u+0x20, GF(2^32) = v^2+v+0x2000,
+//    Base GF(2^8) = 0x11D, GF(2^16) = u^2+u+0x20, GF(2^32) = v^2+v+0x2000,
 //    GF(2^64) = w^2 + w + 0x20000000 (gamma = 0x20000000).
 // ============================================================================
 
@@ -185,7 +185,7 @@ inline constexpr uint64_t kT64ShiftT = uint64_t{1u} << 63u;
     return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
 }
 
-// Fast runtime GF(2^16) & GF(2^32) helpers using canonical g = 0x0108 exp/log table.
+// Fast runtime GF(2^16) & GF(2^32) helpers using canonical g = 0x0104 exp/log table.
 [[nodiscard]] inline uint16_t gf16_pow_fast(uint16_t base, uint32_t exp) noexcept {
     if (exp == 0u) {
         return 1u;

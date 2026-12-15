@@ -2265,10 +2265,10 @@ void test_9_s5_experimental_profiles_and_g_batching() {
     {
         struct SmallKat { uint32_t k; uint32_t rep0_id; uint16_t rep0_lane0; size_t ram_cap; };
         const SmallKat kKats[4] = {
-            { 64u, 65283u, 0xc70cu,  4992u},
-            {128u, 65027u, 0x240cu,  9472u},
-            {200u, 64739u, 0x1560u, 14512u},
-            {256u, 64515u, 0x6011u, 18432u},
+            { 64u, 65283u, 0x6236u,  4992u},
+            {128u, 65027u, 0xfb80u,  9472u},
+            {200u, 64739u, 0x6933u, 14512u},
+            {256u, 64515u, 0x6236u, 18432u},
         };
         for (const auto& kc : kKats) {
             serval_v2_options_t o{};
@@ -2357,7 +2357,7 @@ void test_9_s5_experimental_profiles_and_g_batching() {
         }
     }
 
-    // 9d. BLOCK_CAUCHY32_EXACT (103): K=4096 exact 295,936 B (1.12890625x) + KAT 0xbc5f4120 + K=96 100% loss!
+    // 9d. BLOCK_CAUCHY32_EXACT (103): K=4096 exact 295,936 B (1.12890625x) + KAT 0x4d9c8e6a + K=96 100% loss!
     {
         serval_v2_options_t o{};
         REQUIRE(serval_fountain_v2_config_default(&o, SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT) == SERVAL_STATUS_OK);
@@ -2370,7 +2370,7 @@ void test_9_s5_experimental_profiles_and_g_batching() {
         std::printf("  [CAUCHY32_EXACT 103] K=4096: ws=%zu B, total=%zu B (1.12890625x EXACT!)\n",
                     ws_sz, total_ram);
 
-        // Exact oracle_s5_s64b.py K=4096 e=64 KAT (rep_ids = 0xFFFF0000 + 7*j, lane0 = 0xbc5f4120!)
+        // Exact 0x11D K=4096 e=64 KAT (rep_ids = 0xFFFF0000 + 7*j, lane0 = 0x4d9c8e6a!)
         TestPyMt19937 rng;
         rng.init_seed_u32(103000u);
         AlignedBuf src_buf, rep_buf, work_buf, ws;
@@ -2401,7 +2401,7 @@ void test_9_s5_experimental_profiles_and_g_batching() {
             REQUIRE(serval_fountain_v2_encode_block(&o, sp.data(), rids, rptrs, 64u, ws.ptr, ws.len) == SERVAL_STATUS_OK);
             uint32_t got0 = 0u;
             std::memcpy(&got0, rptrs[0], 4u);
-            REQUIRE(got0 == 0xbc5f4120u);
+            REQUIRE(got0 == 0x4d9c8e6au);
 
             // In-place borrowing decode (64 holes spread across 0..4095)
             std::memcpy(work_buf.ptr, src_buf.ptr, 4096u * 64u);

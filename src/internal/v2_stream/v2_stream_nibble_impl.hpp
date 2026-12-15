@@ -27,7 +27,7 @@ consteval uint8_t gf8_mul_ce(uint8_t a, uint8_t b) noexcept {
         if ((b & 1u) != 0u) p ^= a;
         const bool hi = (a & 0x80u) != 0u;
         a = static_cast<uint8_t>(a << 1u);
-        if (hi) a ^= 0x1Bu;
+        if (hi) a ^= 0x1Du;
         b = static_cast<uint8_t>(b >> 1u);
     }
     return p;
@@ -45,7 +45,7 @@ consteval Gf8CeTables make_gf8_ce_tables() noexcept {
         t.exp[i] = cur;
         t.exp[i + 255u] = cur;
         t.log[cur] = static_cast<uint8_t>(i);
-        cur = gf8_mul_ce(cur, 0x03u);
+        cur = gf8_mul_ce(cur, 0x02u);
     }
     t.exp[510] = t.exp[0];
     t.exp[511] = t.exp[1];
@@ -148,7 +148,7 @@ consteval NibbleTable256 make_nibble_table_ce() noexcept {
     for (uint32_t c = 0u; c < 256u; ++c) {
         const uint8_t cb = static_cast<uint8_t>(c);
         t.a20[c] = gf8_mul_fast_ce(0x20u, cb);
-        t.a6c[c] = gf8_mul_fast_ce(0x6Cu, cb);
+        t.a6c[c] = gf8_mul_fast_ce(0x20u, t.a20[c]);  // alpha^2 * c (0x74 * c mod 0x11D)
         for (uint32_t nib = 0u; nib < 16u; ++nib) {
             t.entry[c].lo[nib] = gf8_mul_fast_ce(cb, static_cast<uint8_t>(nib));
             t.entry[c].hi[nib] = gf8_mul_fast_ce(cb, static_cast<uint8_t>(nib << 4u));

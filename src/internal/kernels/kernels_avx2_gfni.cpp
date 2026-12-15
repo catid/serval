@@ -63,6 +63,39 @@ constexpr AlphaMulTbl make_alpha_mul_tbl() noexcept {
 
 constexpr AlphaMulTbl kLocAlphaMul = make_alpha_mul_tbl();
 
+struct Gf8MulMatTbl {
+    uint64_t m[256]{};
+};
+
+constexpr Gf8MulMatTbl make_gf8_mul_mat_tbl() noexcept {
+    Gf8MulMatTbl t{};
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        t.m[c] = gf8_affine_matrix(static_cast<uint8_t>(c));
+    }
+    return t;
+}
+
+constexpr Gf8MulMatTbl kLocGf8MulMat = make_gf8_mul_mat_tbl();
+
+struct IsoByteTbl {
+    uint8_t b[256]{};
+};
+
+constexpr IsoByteTbl make_iso_byte_tbl() noexcept {
+    IsoByteTbl t{};
+    for (uint32_t x = 0u; x < 256u; ++x) {
+        t.b[x] = gf8_affine_eval_scalar(static_cast<uint8_t>(x), kPascalIso11B11D);
+    }
+    return t;
+}
+
+constexpr IsoByteTbl kLocIsoByte = make_iso_byte_tbl();
+
+constexpr uint16_t loc_iso16(uint16_t w) noexcept {
+    return static_cast<uint16_t>(kLocIsoByte.b[w & 0xFFu]) |
+           static_cast<uint16_t>(static_cast<uint16_t>(kLocIsoByte.b[w >> 8u]) << 8u);
+}
+
 // ============================================================================
 // Private Internal-Linkage Scalar Helpers (ZERO Weak COMDAT Exports even at -O0)
 // ============================================================================
@@ -334,11 +367,11 @@ CHEETAH_FORCE_INLINE __m256i vxor(__m256i a, __m256i b) noexcept {
 }
 
 CHEETAH_FORCE_INLINE __m256i vbcast8(uint8_t c) noexcept {
-    return _mm256_set1_epi8(static_cast<char>(c));
+    return _mm256_set1_epi64x(static_cast<long long>(kLocGf8MulMat.m[c]));
 }
 
 CHEETAH_FORCE_INLINE __m256i vgfmul(__m256i a, __m256i b) noexcept {
-    return _mm256_gf2p8mul_epi8(a, b);
+    return _mm256_gf2p8affine_epi64_epi8(a, b, 0);
 }
 
 CHEETAH_FORCE_INLINE __m256i vgfaff(__m256i x, __m256i mat) noexcept {
@@ -358,11 +391,11 @@ CHEETAH_FORCE_INLINE __m128i vxor128(__m128i a, __m128i b) noexcept {
 }
 
 CHEETAH_FORCE_INLINE __m128i vbcast8_128(uint8_t c) noexcept {
-    return _mm_set1_epi8(static_cast<char>(c));
+    return _mm_set1_epi64x(static_cast<long long>(kLocGf8MulMat.m[c]));
 }
 
 CHEETAH_FORCE_INLINE __m128i vgfmul128(__m128i a, __m128i b) noexcept {
-    return _mm_gf2p8mul_epi8(a, b);
+    return _mm_gf2p8affine_epi64_epi8(a, b, 0);
 }
 
 CHEETAH_FORCE_INLINE __m128i vgfaff128(__m128i x, __m128i mat) noexcept {
@@ -7590,17 +7623,34 @@ constexpr uint64_t loc_affine_mul_sq(uint8_t c) noexcept {
     return loc_affine_from_cols(cols);
 }
 
+constexpr uint64_t loc_affine_conj(uint64_t m_11d) noexcept {
+    uint8_t cols[8]{};
+    for (int k = 0; k < 8; ++k) {
+        const uint8_t e = static_cast<uint8_t>(1u << k);
+        cols[k] = kLocIsoByte.b[gf8_affine_eval_scalar(kLocIsoByte.b[e], m_11d)];
+    }
+    return loc_affine_from_cols(cols);
+}
+
 constexpr uint8_t kLocAlpha2 = gf8_mul(kTowerAlpha, kTowerAlpha);
 constexpr uint64_t kLocAffAlpha = gf8_affine_matrix(kTowerAlpha);
 constexpr uint64_t kLocAffAlphaSq = loc_affine_mul_sq(kTowerAlpha);
 constexpr uint64_t kLocAffAlpha2Sq = loc_affine_mul_sq(kLocAlpha2);
 constexpr uint64_t kLocAffAlpha2pASq = loc_affine_mul_sq(static_cast<uint8_t>(kLocAlpha2 ^ kTowerAlpha));
+constexpr uint64_t kLocAffAlphaConj = loc_affine_conj(kLocAffAlpha);
+constexpr uint64_t kLocAffAlpha2Conj = loc_affine_conj(gf8_affine_matrix(kLocAlpha2));
+constexpr uint64_t kLocAffAlphaSqConj = loc_affine_conj(kLocAffAlphaSq);
+constexpr uint64_t kLocAffAlpha2SqConj = loc_affine_conj(kLocAffAlpha2Sq);
+constexpr uint64_t kLocAffAlpha2pASqConj = loc_affine_conj(kLocAffAlpha2pASq);
 constexpr uint64_t kLocAffIdentity = 0x0102040810204080ull;
 
 static_assert(kLocAffIdentity == kGf8AffineIdentity, "identity affine matrix mismatch");
 static_assert(gf8_affine_eval_scalar(0x57u, kLocAffAlphaSq) ==
                   gf8_mul(kTowerAlpha, gf8_mul(0x57u, 0x57u)),
               "alpha*x^2 affine matrix mismatch");
+static_assert(kLocIsoByte.b[gf8_affine_eval_scalar(kLocIsoByte.b[0x57u], kLocAffAlphaSqConj)] ==
+                  gf8_mul(kTowerAlpha, gf8_mul(0x57u, 0x57u)),
+              "conjugated alpha*x^2 affine matrix mismatch");
 
 CHEETAH_FORCE_INLINE __m256i ymm_bcast64(uint64_t m) noexcept {
     return _mm256_set1_epi64x(static_cast<long long>(m));
@@ -7643,11 +7693,14 @@ CHEETAH_FORCE_INLINE void gf16_inv_planes_ymm(__m256i a0,
 CHEETAH_FORCE_INLINE void gf16_inv_regs_ymm(__m256i x, __m256i y, __m256i& xo, __m256i& yo) noexcept {
     const __m256i deint = ymm_deint16_mask();
     const __m256i inter = ymm_int16_mask();
-    const __m256i xs = _mm256_shuffle_epi8(x, deint);
-    const __m256i ys = _mm256_shuffle_epi8(y, deint);
+    const __m256i v_iso = ymm_bcast64(kPascalIso11B11D);
+    const __m256i xs = _mm256_shuffle_epi8(_mm256_gf2p8affine_epi64_epi8(x, v_iso, 0), deint);
+    const __m256i ys = _mm256_shuffle_epi8(_mm256_gf2p8affine_epi64_epi8(y, v_iso, 0), deint);
     __m256i r0, r1;
     gf16_inv_planes_ymm(_mm256_unpacklo_epi64(xs, ys), _mm256_unpackhi_epi64(xs, ys),
-                        ymm_bcast64(kLocAffAlphaSq), ymm_bcast64(kLocAffIdentity), r0, r1);
+                        ymm_bcast64(kLocAffAlphaSqConj), ymm_bcast64(kLocAffIdentity), r0, r1);
+    r0 = _mm256_gf2p8affine_epi64_epi8(r0, v_iso, 0);
+    r1 = _mm256_gf2p8affine_epi64_epi8(r1, v_iso, 0);
     xo = _mm256_shuffle_epi8(_mm256_unpacklo_epi64(r0, r1), inter);
     yo = _mm256_shuffle_epi8(_mm256_unpackhi_epi64(r0, r1), inter);
 }
@@ -7692,13 +7745,14 @@ CHEETAH_FORCE_INLINE void transpose4x4_epi32_ymm(__m256i& a, __m256i& b, __m256i
 
 CHEETAH_FORCE_INLINE void gf32_inv_regs_ymm(__m256i (&x)[4]) noexcept {
     const __m256i tr = ymm_tr4x4_mask();
-    __m256i b0 = _mm256_shuffle_epi8(x[0], tr);
-    __m256i b1 = _mm256_shuffle_epi8(x[1], tr);
-    __m256i b2 = _mm256_shuffle_epi8(x[2], tr);
-    __m256i b3 = _mm256_shuffle_epi8(x[3], tr);
+    const __m256i v_iso = ymm_bcast64(kPascalIso11B11D);
+    __m256i b0 = _mm256_shuffle_epi8(_mm256_gf2p8affine_epi64_epi8(x[0], v_iso, 0), tr);
+    __m256i b1 = _mm256_shuffle_epi8(_mm256_gf2p8affine_epi64_epi8(x[1], v_iso, 0), tr);
+    __m256i b2 = _mm256_shuffle_epi8(_mm256_gf2p8affine_epi64_epi8(x[2], v_iso, 0), tr);
+    __m256i b3 = _mm256_shuffle_epi8(_mm256_gf2p8affine_epi64_epi8(x[3], v_iso, 0), tr);
     transpose4x4_epi32_ymm(b0, b1, b2, b3);
-    const __m256i m_alpha = ymm_bcast64(kLocAffAlpha);
-    const __m256i m_alpha_sq = ymm_bcast64(kLocAffAlphaSq);
+    const __m256i m_alpha = ymm_bcast64(kLocAffAlphaConj);
+    const __m256i m_alpha_sq = ymm_bcast64(kLocAffAlphaSqConj);
     const __m256i d0 = _mm256_xor_si256(b0, b2);
     const __m256i d1 = _mm256_xor_si256(b1, b3);
     const __m256i dd = _mm256_xor_si256(d0, d1);
@@ -7706,11 +7760,11 @@ CHEETAH_FORCE_INLINE void gf32_inv_regs_ymm(__m256i (&x)[4]) noexcept {
     const __m256i p1 = _mm256_gf2p8mul_epi8(_mm256_gf2p8affine_epi64_epi8(b1, m_alpha, 0), d1);
     const __m256i p2 = _mm256_gf2p8mul_epi8(_mm256_xor_si256(b0, b1), dd);
     const __m256i n0 = _mm256_xor_si256(
-        _mm256_xor_si256(p0, p1), _mm256_gf2p8affine_epi64_epi8(b3, ymm_bcast64(kLocAffAlpha2Sq), 0));
+        _mm256_xor_si256(p0, p1), _mm256_gf2p8affine_epi64_epi8(b3, ymm_bcast64(kLocAffAlpha2SqConj), 0));
     const __m256i n1 = _mm256_xor_si256(
         _mm256_xor_si256(p0, p2),
         _mm256_xor_si256(_mm256_gf2p8affine_epi64_epi8(b2, m_alpha_sq, 0),
-                         _mm256_gf2p8affine_epi64_epi8(b3, ymm_bcast64(kLocAffAlpha2pASq), 0)));
+                         _mm256_gf2p8affine_epi64_epi8(b3, ymm_bcast64(kLocAffAlpha2pASqConj), 0)));
     __m256i i0, i1;
     gf16_inv_planes_ymm(n0, n1, m_alpha_sq, ymm_bcast64(kLocAffIdentity), i0, i1);
     const __m256i ai1 = _mm256_gf2p8affine_epi64_epi8(i1, m_alpha, 0);
@@ -7722,10 +7776,10 @@ CHEETAH_FORCE_INLINE void gf32_inv_regs_ymm(__m256i (&x)[4]) noexcept {
     __m256i r2 = _mm256_xor_si256(q10, _mm256_gf2p8mul_epi8(b3, ai1));
     __m256i r3 = _mm256_xor_si256(q10, _mm256_gf2p8mul_epi8(_mm256_xor_si256(b2, b3), si));
     transpose4x4_epi32_ymm(r0, r1, r2, r3);
-    x[0] = _mm256_shuffle_epi8(r0, tr);
-    x[1] = _mm256_shuffle_epi8(r1, tr);
-    x[2] = _mm256_shuffle_epi8(r2, tr);
-    x[3] = _mm256_shuffle_epi8(r3, tr);
+    x[0] = _mm256_gf2p8affine_epi64_epi8(_mm256_shuffle_epi8(r0, tr), v_iso, 0);
+    x[1] = _mm256_gf2p8affine_epi64_epi8(_mm256_shuffle_epi8(r1, tr), v_iso, 0);
+    x[2] = _mm256_gf2p8affine_epi64_epi8(_mm256_shuffle_epi8(r2, tr), v_iso, 0);
+    x[3] = _mm256_gf2p8affine_epi64_epi8(_mm256_shuffle_epi8(r3, tr), v_iso, 0);
 }
 
 void gfni_batch_inv_gf32(const uint32_t* in, uint32_t* out, size_t n) noexcept {
@@ -7791,8 +7845,8 @@ constexpr Lch1dYmmPatterns make_lch1d_ymm_patterns() noexcept {
                     dlt ^= kLocTowerLchTables.s_basis[st][st + 1u + b];
                 }
             }
-            t.pd[st][e] = loc_tw16i_p(static_cast<uint16_t>(dlt));
-            t.qd[st][e] = loc_tw16i_q(static_cast<uint16_t>(dlt));
+            t.pd[st][e] = loc_iso16(loc_tw16i_p(static_cast<uint16_t>(dlt)));
+            t.qd[st][e] = loc_iso16(loc_tw16i_q(static_cast<uint16_t>(dlt)));
         }
         uint32_t pref = 0u;
         for (uint32_t c = 0u; c < 16u && 4u + c < 16u; ++c) {
@@ -7811,17 +7865,23 @@ constexpr Lch1dYmmPatterns kLch1dYmm = make_lch1d_ymm_patterns();
 CHEETAH_FORCE_INLINE uint16_t tw16i_p_rt(uint16_t w) noexcept {
     const uint32_t w0 = w & 0xFFu;
     const uint32_t w1 = w >> 8u;
-    return static_cast<uint16_t>(w0 | ((w0 ^ w1) << 8u));
+    return loc_iso16(static_cast<uint16_t>(w0 | ((w0 ^ w1) << 8u)));
 }
 
 CHEETAH_FORCE_INLINE uint16_t tw16i_q_rt(uint16_t w) noexcept {
     const uint32_t w1 = w >> 8u;
-    return static_cast<uint16_t>(static_cast<uint32_t>(kLch1dYmm.alpha_mul[w1]) | (w1 << 8u));
+    return loc_iso16(static_cast<uint16_t>(static_cast<uint32_t>(kLch1dYmm.alpha_mul[w1]) | (w1 << 8u)));
 }
 
 CHEETAH_FORCE_INLINE __m256i gf16i_mul_ymm(__m256i y, __m256i p, __m256i q, __m256i swap8) noexcept {
     return _mm256_xor_si256(_mm256_gf2p8mul_epi8(y, p),
                             _mm256_gf2p8mul_epi8(_mm256_shuffle_epi8(y, swap8), q));
+}
+
+CHEETAH_FORCE_INLINE __m256i gf16i_mul_ymm_iso(__m256i y, __m256i p, __m256i q, __m256i swap8,
+                                               __m256i v_iso) noexcept {
+    const __m256i yi = _mm256_gf2p8affine_epi64_epi8(y, v_iso, 0);
+    return _mm256_gf2p8affine_epi64_epi8(gf16i_mul_ymm(yi, p, q, swap8), v_iso, 0);
 }
 
 template <uint32_t St>
@@ -7871,6 +7931,7 @@ CHEETAH_FORCE_INLINE __m256i lch1d_small_inv_ymm(__m256i v, uint16_t wbase, __m2
 CHEETAH_NOINLINE void lch1d_large_stage_ymm(uint16_t* data, uint32_t n, uint32_t st, uint16_t shift,
                                             bool inverse) noexcept {
     const __m256i swap8 = ymm_swap8_mask();
+    const __m256i v_iso = ymm_bcast64(kPascalIso11B11D);
     const uint32_t half = uint32_t{1u} << st;
     const uint32_t step = half << 1u;
     uint16_t tw = loc_eval_s_gf16(st, shift);
@@ -7886,7 +7947,7 @@ CHEETAH_NOINLINE void lch1d_large_stage_ymm(uint16_t* data, uint32_t n, uint32_t
             for (uint32_t j = 0u; j < half; j += 16u) {
                 const __m256i y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(yp + j));
                 const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + j)),
-                                                   gf16i_mul_ymm(y, p, q, swap8));
+                                                   gf16i_mul_ymm_iso(y, p, q, swap8, v_iso));
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(xp + j), x);
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(yp + j), _mm256_xor_si256(x, y));
             }
@@ -7897,7 +7958,7 @@ CHEETAH_NOINLINE void lch1d_large_stage_ymm(uint16_t* data, uint32_t n, uint32_t
                     _mm256_xor_si256(x, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(yp + j)));
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(yp + j), y);
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(xp + j),
-                                    _mm256_xor_si256(x, gf16i_mul_ymm(y, p, q, swap8)));
+                                    _mm256_xor_si256(x, gf16i_mul_ymm_iso(y, p, q, swap8, v_iso)));
             }
         }
     }
@@ -7906,6 +7967,7 @@ CHEETAH_NOINLINE void lch1d_large_stage_ymm(uint16_t* data, uint32_t n, uint32_t
 CHEETAH_NOINLINE void lch1d_small_stages_ymm(uint16_t* data, uint32_t n, uint16_t shift,
                                              bool inverse) noexcept {
     const __m256i swap8 = ymm_swap8_mask();
+    const __m256i v_iso = ymm_bcast64(kPascalIso11B11D);
     uint16_t wb[4];
     for (uint32_t st = 0u; st < 4u; ++st) {
         wb[st] = loc_eval_s_gf16(st, shift);
@@ -7919,7 +7981,8 @@ CHEETAH_NOINLINE void lch1d_small_stages_ymm(uint16_t* data, uint32_t n, uint16_
             }
         }
         uint16_t* p = data + (static_cast<size_t>(k) << 4u);
-        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+        __m256i v = _mm256_gf2p8affine_epi64_epi8(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), v_iso, 0);
         if (!inverse) {
             v = lch1d_small_fwd_ymm<3u>(v, wb[3], swap8);
             v = lch1d_small_fwd_ymm<2u>(v, wb[2], swap8);
@@ -7931,7 +7994,8 @@ CHEETAH_NOINLINE void lch1d_small_stages_ymm(uint16_t* data, uint32_t n, uint16_
             v = lch1d_small_inv_ymm<2u>(v, wb[2], swap8);
             v = lch1d_small_inv_ymm<3u>(v, wb[3], swap8);
         }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), v);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p),
+                            _mm256_gf2p8affine_epi64_epi8(v, v_iso, 0));
     }
 }
 
@@ -9594,12 +9658,12 @@ CHEETAH_FORCE_INLINE void gf16_mul_planes_ymm(__m256i a0,
                                               __m256i a1,
                                               __m256i b0,
                                               __m256i b1,
-                                              __m256i v_alpha,
+                                              __m256i m_alpha_conj,
                                               __m256i& r0,
                                               __m256i& r1) noexcept {
-    const __m256i p0 = vgfmul(a0, b0);
-    const __m256i p1 = vgfmul(vgfmul(a1, b1), v_alpha);
-    const __m256i p2 = vgfmul(vxor(a0, a1), vxor(b0, b1));
+    const __m256i p0 = _mm256_gf2p8mul_epi8(a0, b0);
+    const __m256i p1 = vgfaff(_mm256_gf2p8mul_epi8(a1, b1), m_alpha_conj);
+    const __m256i p2 = _mm256_gf2p8mul_epi8(vxor(a0, a1), vxor(b0, b1));
     r0 = vxor(p0, p1);
     r1 = vxor(p0, p2);
 }
@@ -9610,33 +9674,34 @@ CHEETAH_NOINLINE void gfni_mul_vec_gf32(uint32_t* dst,
                                         size_t n) noexcept {
     if (n == 0u || dst == nullptr || a == nullptr || b == nullptr) return;
     const __m256i tr = ymm_tr4x4_mask();
-    const __m256i v_alpha = vbcast8(kTowerAlpha);
-    const __m256i v_alpha2 = vbcast8(kLocAlpha2);
+    const __m256i v_iso = ymm_bcast64(kPascalIso11B11D);
+    const __m256i m_alpha = ymm_bcast64(kLocAffAlphaConj);
+    const __m256i m_alpha2 = ymm_bcast64(kLocAffAlpha2Conj);
     size_t i = 0u;
     for (; n - i >= 32u; i += 32u) {
         __m256i a0 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 0u)), tr);
+            vgfaff(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 0u)), v_iso), tr);
         __m256i a1 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8u)), tr);
+            vgfaff(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8u)), v_iso), tr);
         __m256i a2 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 16u)), tr);
+            vgfaff(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 16u)), v_iso), tr);
         __m256i a3 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 24u)), tr);
+            vgfaff(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 24u)), v_iso), tr);
         transpose4x4_epi32_ymm(a0, a1, a2, a3);
 
         __m256i b0 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 0u)), tr);
+            vgfaff(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 0u)), v_iso), tr);
         __m256i b1 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 8u)), tr);
+            vgfaff(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 8u)), v_iso), tr);
         __m256i b2 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 16u)), tr);
+            vgfaff(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 16u)), v_iso), tr);
         __m256i b3 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 24u)), tr);
+            vgfaff(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 24u)), v_iso), tr);
         transpose4x4_epi32_ymm(b0, b1, b2, b3);
 
         // P0 = A_lo * B_lo
         __m256i p00, p01;
-        gf16_mul_planes_ymm(a0, a1, b0, b1, v_alpha, p00, p01);
+        gf16_mul_planes_ymm(a0, a1, b0, b1, m_alpha, p00, p01);
         // S_A = A_lo ^ A_hi, S_B = B_lo ^ B_hi (in-place in a0,a1,b0,b1)
         a0 = vxor(a0, a2);
         a1 = vxor(a1, a3);
@@ -9644,20 +9709,24 @@ CHEETAH_NOINLINE void gfni_mul_vec_gf32(uint32_t* dst,
         b1 = vxor(b1, b3);
         // P1 = A_hi * B_hi -> fold beta * P1 = (alpha^2 * p11, alpha * (p10 ^ p11)) into C_lo
         __m256i p10, p11;
-        gf16_mul_planes_ymm(a2, a3, b2, b3, v_alpha, p10, p11);
-        __m256i c0 = vxor(p00, vgfmul(p11, v_alpha2));
-        __m256i c1 = vxor(p01, vgfmul(vxor(p10, p11), v_alpha));
+        gf16_mul_planes_ymm(a2, a3, b2, b3, m_alpha, p10, p11);
+        __m256i c0 = vxor(p00, vgfaff(p11, m_alpha2));
+        __m256i c1 = vxor(p01, vgfaff(vxor(p10, p11), m_alpha));
         // P2 = S_A * S_B -> C_hi = P0 ^ P2
         __m256i p20, p21;
-        gf16_mul_planes_ymm(a0, a1, b0, b1, v_alpha, p20, p21);
+        gf16_mul_planes_ymm(a0, a1, b0, b1, m_alpha, p20, p21);
         __m256i c2 = vxor(p00, p20);
         __m256i c3 = vxor(p01, p21);
 
         transpose4x4_epi32_ymm(c0, c1, c2, c3);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 0u), _mm256_shuffle_epi8(c0, tr));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8u), _mm256_shuffle_epi8(c1, tr));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 16u), _mm256_shuffle_epi8(c2, tr));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 24u), _mm256_shuffle_epi8(c3, tr));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 0u),
+                            vgfaff(_mm256_shuffle_epi8(c0, tr), v_iso));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8u),
+                            vgfaff(_mm256_shuffle_epi8(c1, tr), v_iso));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 16u),
+                            vgfaff(_mm256_shuffle_epi8(c2, tr), v_iso));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 24u),
+                            vgfaff(_mm256_shuffle_epi8(c3, tr), v_iso));
     }
     // P0-2 safe bounded scalar tail: zero out-of-range pointer formation for rem in 1..31.
     for (; i < n; ++i) {

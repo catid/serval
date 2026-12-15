@@ -325,7 +325,7 @@ struct V2FountainKernelTable {
                            size_t off,
                            size_t strip_len) noexcept;
 
-    // S-5 Tower GF(2^16) (0x11B, u^2+u+0x20) & GF(2^32) (v^2+v+0x2000) row MAC & scale primitives.
+    // S-5 Tower GF(2^16) (0x11D, u^2+u+0x20) & GF(2^32) (v^2+v+0x2000) row MAC & scale primitives.
     // Operates strictly on complete little-endian elements: bytes & ~1u (GF16), bytes & ~3u (GF32);
     // trailing partial bytes (< 2 B for GF16, < 4 B for GF32) are left untouched across all ISAs.
     void (*gf16_mul_add)(uint8_t* dst, const uint8_t* src, size_t bytes, uint16_t scalar) noexcept;

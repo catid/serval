@@ -773,7 +773,7 @@ struct KernelTable {
     // ------------------------------------------------------------------------
     // 11. Sparse-Regime 1D & Row-Wise GF(2^32) Primitives (Track W-2)
     //     - mul_vec_gf32: overwrites `dst[i] = a[i] * b[i]` for i in [0, n) in
-    //       GF(2^32) (`0x11B / 0x20 / 0x2000`). `n == 0` or null ptr -> no-op.
+    //       GF(2^32) (`0x11D / 0x20 / 0x2000`). `n == 0` or null ptr -> no-op.
     //       Naturally aligned `uint32_t*`. Exact alias (`dst==a`, `dst==b`, `a==b`,
     //       or all equal) or disjoint; partial overlap is UB.
     //     - scale_rows_gf32: overwrites `dst[r] = coeffs[r] * src[r]` on [byte_begin, byte_end).

@@ -191,9 +191,9 @@ constexpr uint16_t kGf16Generator = find_primitive_gf16();
 constexpr uint16_t kGf16GenPow8 = gf16_pow(kGf16Generator, 8u);
 constexpr uint16_t kGf16GenPow256 = gf16_pow(kGf16Generator, 256u);
 constexpr Tower16Twiddle kTwGenPow8 = make_gf16_twiddle(kGf16GenPow8);
-static_assert(kGf16Generator == 0x0108u);
-static_assert(kGf16GenPow8 == 0x0168u);
-static_assert(kGf16GenPow256 == 0x0109u);
+static_assert(kGf16Generator == 0x0104u);
+static_assert(kGf16GenPow8 == 0x01ACu);
+static_assert(kGf16GenPow256 == 0x0105u);
 
 using ScaleGf16Fn = void (*)(uint8_t*, uint8_t*, const uint8_t*, const uint8_t*, uint16_t, size_t) noexcept;
 

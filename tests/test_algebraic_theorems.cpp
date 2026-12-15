@@ -10,7 +10,7 @@
 //     with zero IFFT recomputation and zero byte shuffling across odd S and edge K.
 //   - Theorem 1.2: Horizon-Free Swap-Ratio vs Brute-Force Vandermonde/Lagrange
 //     across ALL regimes (A Direct, A Residual, B Dense, C Sparse, B+C Hybrid)
-//     over GF(2^8), GF(2^16), GF(2^32), including Astra's C_b = 0xBC vector,
+//     over GF(2^8), GF(2^16), GF(2^32), including Astra's C_b = 0xD7 vector,
 //     e_0 == K == T, and scattered 1-per-block repairs at packet_id = 5,000,000.
 //   - Theorem 2.1: Origin-Translated Subspace-Cauchy vs Brute-Force O(W) Cauchy
 //     across GF16 & GF32, Flat256 & DyadicRamp, G >= 16, seq = 32768 rollover,
@@ -78,7 +78,7 @@ void fill_random_bytes(uint8_t* dst, size_t n, SplitMix64& rng) noexcept {
 
 // ============================================================================
 // Independent First-Principles Mathematical Oracle
-//   Directly implements GF(2^8) (0x11B), GF(2^16) (u^2+u+0x20),
+//   Directly implements GF(2^8) (0x11D), GF(2^16) (u^2+u+0x20),
 //   GF(2^32) (v^2+v+0x2000), Cantor basis W_24, Lagrange interpolation,
 //   dense Vandermonde elimination, and O(W) Cauchy sums without sharing any
 //   library transform, locator, or polynomial tree code.
@@ -87,10 +87,10 @@ void fill_random_bytes(uint8_t* dst, size_t n, SplitMix64& rng) noexcept {
 namespace oracle {
 
 constexpr std::array<uint8_t, 8> kCb8 = {
-    0x01u, 0xBCu, 0x5Cu, 0x0Cu, 0xAEu, 0x5Au, 0x0Eu, 0x84u
+    0x01u, 0xD7u, 0x4Eu, 0x0Au, 0xC5u, 0x48u, 0x09u, 0xFAu
 };
 
-// Direct shift-and-XOR multiplication mod x^8 + x^4 + x^3 + x + 1 (0x11B).
+// Direct shift-and-XOR multiplication mod x^8 + x^4 + x^3 + x^2 + 1 (0x11D).
 constexpr uint8_t gf8_mul_raw(uint8_t a, uint8_t b) noexcept {
     uint8_t acc = 0u;
     uint8_t cur = a;
@@ -101,7 +101,7 @@ constexpr uint8_t gf8_mul_raw(uint8_t a, uint8_t b) noexcept {
         const bool hi = (cur & 0x80u) != 0u;
         cur = static_cast<uint8_t>(cur << 1u);
         if (hi) {
-            cur = static_cast<uint8_t>(cur ^ 0x1Bu);
+            cur = static_cast<uint8_t>(cur ^ 0x1Du);
         }
     }
     return acc;
@@ -480,7 +480,7 @@ void sanity_check_oracle_vs_tower() {
     // Independent proof of full 32-dim Artin-Schreier Cantor basis:
     //   v_{8*b + i} = cb8[i] << (8*b) for b in {0, 1, 2, 3}, i in {0..7}:
     //   1. s_j(v_k) == delta_{j,k} for ALL 0 <= k <= j < 32
-    //   2. s_{2r}(v_{2r+1}) == 0xBC (F_4 decoupling) for ALL r in 0..15
+    //   2. s_{2r}(v_{2r+1}) == 0xD7 (F_4 decoupling) for ALL r in 0..15
     //   3. s_24(x) == (x >> 24) in GF(2^8) for arbitrary 32-bit x
     //   4. omega32(omega32_index(x)) == x across [2^24, 2^32 - 1] incl. 0xFFFFFFFF
     //   5. eval_s_gf32(j, omega32(idx)) == serval::eval_s_omega(j, idx) across all 32 bits
@@ -498,7 +498,7 @@ void sanity_check_oracle_vs_tower() {
             REQUIRE(eval_s_gf32(j, v[k]) == 0u);
         }
         if ((j & 1u) == 0u) {
-            REQUIRE(eval_s_gf32(j, v[j + 1u]) == 0xBCu);
+            REQUIRE(eval_s_gf32(j, v[j + 1u]) == 0xD7u);
         }
     }
     const std::array<uint32_t, 8> edge_coords32 = {
@@ -928,7 +928,7 @@ Mode1OracleCheckResult verify_mode1_against_oracles(
 // THEOREM 1.2: Horizon-Free Swap-Ratio vs Brute-Force Vandermonde/Lagrange
 //   Verifies Mode 1 FountainDecoder (Regimes A, Residual, B, C, B+C) against
 //   independent Lagrange/Vandermonde interpolation over GF(2^8), GF(2^16),
-//   and GF(2^32), including Astra's C_b = 0xBC vector, e_0 == K == T, and
+//   and GF(2^32), including Astra's C_b = 0xD7 vector, e_0 == K == T, and
 //   scattered 1-per-block repairs at packet_id = 5,000,000.
 // ============================================================================
 
@@ -936,11 +936,11 @@ void test_theorem_1_2_swap_ratio_vs_lagrange_vandermonde() {
     using namespace serval;
 
     // 1. Astra-6.2 Golden Vector: T=2, K=2, D_0=1, D_1=0, erase D_0, repair coord=4
-    //    (omega_4 = 0x5C, C_b = s_1(0x5C) = 0xBC, R_4 = 0x5D).
-    //    Buggy C_b^-1 scaling yields 0xBC; exact C_b^-2 scaling yields 0x01!
+    //    (omega_4 = 0x4E, C_b = s_1(0x4E) = 0xD7, R_4 = 0x4F).
+    //    Buggy C_b^-1 scaling yields 0xD7; exact C_b^-2 scaling yields 0x01!
     {
-        REQUIRE(oracle::omega8(4u) == 0x5Cu);
-        REQUIRE(oracle::eval_s_gf32(1u, 0x5Cu) == 0xBCu);
+        REQUIRE(oracle::omega8(4u) == 0x4Eu);
+        REQUIRE(oracle::eval_s_gf32(1u, 0x4Eu) == 0xD7u);
 
         Mode1Block astra;
         astra.K = 2u;
@@ -949,7 +949,7 @@ void test_theorem_1_2_swap_ratio_vs_lagrange_vandermonde() {
         astra.ptrs = {&astra.storage[0], &astra.storage[1]};
 
         const auto exp4l = oracle::fountain_repair_oracle_4l(astra.ptrs, 2u, 1u, 4u);
-        REQUIRE(exp4l[0] == 0x5Du);
+        REQUIRE(exp4l[0] == 0x4Fu);
         REQUIRE(exp4l[1] == 0u && exp4l[2] == 0u && exp4l[3] == 0u);
 
         std::vector<uint8_t> lost = {1u, 0u};
@@ -972,7 +972,7 @@ void test_theorem_1_2_swap_ratio_vs_lagrange_vandermonde() {
             REQUIRE(res.stats.regime == FountainDecodeRegime::RegimeA_Residual);
             REQUIRE(res.stats.active_tier == Tier::Tier8);
         }
-        // Force RegimeB_Dense (specifically tests dense-block C_b^-2 = 0xBC^-2!)
+        // Force RegimeB_Dense (specifically tests dense-block C_b^-2 = 0xD7^-2!)
         {
             FountainConfig cfg{};
             cfg.direct_cauchy_max_erasures = 0u;
@@ -993,7 +993,7 @@ void test_theorem_1_2_swap_ratio_vs_lagrange_vandermonde() {
             REQUIRE(res.stats.active_tier == Tier::Tier8);
         }
 
-        // Odd-S extension of Astra's C_b = 0xBC vector (S=5 across all 4 quarter planes, GF(2^8), GF(2^16), GF(2^32)).
+        // Odd-S extension of Astra's C_b = 0xD7 vector (S=5 across all 4 quarter planes, GF(2^8), GF(2^16), GF(2^32)).
         Mode1Block astra_s5;
         astra_s5.init(2u, 5u, 0xA574A005ull);
         for (uint32_t coord : {4u, 256u + 4u, 65536u + 4u}) {
@@ -2568,17 +2568,17 @@ void test_theorem_2_1_origin_translated_cauchy_and_singular_staircase() {
     }
 
     // Part C: Astra-6.2 Exact Rank-2 Singular Staircase Counterexample (#16)!
-    //   Sources (0, 1, 2) -> omega = (0x00, 0x01, 0xBC).
-    //   Repairs (128, 132, 160) -> omega = (0x84, 0xD8, 0xDE) with supports {0,1}, {0,1,2}, {1,2}.
+    //   Sources (0, 1, 2) -> omega = (0x00, 0x01, 0xD7).
+    //   Repairs (128, 132, 160) -> omega = (0xFA, 0xB4, 0xB2) with supports {0,1}, {0,1,2}, {1,2}.
     //   First independently prove algebraically that the 3x3 masked Cauchy determinant == 0,
-    //   while replacing row 2 with repair 185 on {1,2} gives det == 0xE3 != 0!
+    //   while replacing row 2 with repair 185 on {1,2} gives det == 0x9B != 0!
     {
         REQUIRE(oracle::omega8(0u) == 0x00u);
         REQUIRE(oracle::omega8(1u) == 0x01u);
-        REQUIRE(oracle::omega8(2u) == 0xBCu);
-        REQUIRE(oracle::omega8(128u) == 0x84u);
-        REQUIRE(oracle::omega8(132u) == 0xD8u);
-        REQUIRE(oracle::omega8(160u) == 0xDEu);
+        REQUIRE(oracle::omega8(2u) == 0xD7u);
+        REQUIRE(oracle::omega8(128u) == 0xFAu);
+        REQUIRE(oracle::omega8(132u) == 0xB4u);
+        REQUIRE(oracle::omega8(160u) == 0xB2u);
 
         auto det3_gf32 = [](const std::array<std::array<uint32_t, 3>, 3>& M) noexcept -> uint32_t {
             const uint32_t m0 = oracle::gf32_mul(M[1][1], M[2][2]) ^ oracle::gf32_mul(M[1][2], M[2][1]);
@@ -2607,7 +2607,7 @@ void test_theorem_2_1_origin_translated_cauchy_and_singular_staircase() {
             {oracle::gf32_inv(r1 ^ y[0]), oracle::gf32_inv(r1 ^ y[1]), oracle::gf32_inv(r1 ^ y[2])},
             {0u,                          oracle::gf32_inv(r3 ^ y[1]), oracle::gf32_inv(r3 ^ y[2])},
         }};
-        REQUIRE(det3_gf32(M_full) == 0xE3u);  // Confirmed rank-3 restoration!
+        REQUIRE(det3_gf32(M_full) == 0x9Bu);  // Confirmed rank-3 restoration!
 
         // Feed exact brute-force oracle repairs into StreamDecoder across GF16 & GF32 and odd S!
         for (StreamParityField field : {StreamParityField::GF16, StreamParityField::GF32}) {

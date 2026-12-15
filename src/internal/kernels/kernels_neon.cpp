@@ -2,7 +2,7 @@
 // BSD-3-Clause License — see License.md.
 //
 // ARM64 NEON (AArch64 ASIMD: 32 x 128-bit Q registers, vqtbl1q_u8 split-nibble LUT,
-// baseline ARMv8.0-A PMULL.P8 + deferred 0x11B reduction Cauchy matmul, optional
+// baseline ARMv8.0-A PMULL.P8 + deferred 0x11D reduction Cauchy matmul, optional
 // __ARM_FEATURE_SHA3 veor3q_u8 3-way XOR) compute kernels for cheetah-rateless.
 //
 // Microarchitecture & ISA-isolation guarantees:
@@ -20,7 +20,7 @@
 //       * PhiLCH32 R2-family kernels (bfly fwd/inv/OOP, lo-only, zero-hi, scale, mul_add)
 //         hoist all 9 Karatsuba LUT pairs (tm0+tm1+tm2 = 18 Q regs) -> 0 inner-loop LUT loads.
 //       * Cauchy matmul uses mandatory ARMv8.0-A PMULL.P8 (NO +crypto flag) with
-//         deferred mod-0x11B reduction ONCE per column tile (8/4/2/1-row GF8 panels,
+//         deferred mod-0x11D reduction ONCE per column tile (8/4/2/1-row GF8 panels,
 //         5/4/2/1-row GF16 panels, 2/1-row GF32 panels with GF8/GF16 fast-paths).
 //       * "0 Q-reg spills" claims in this file mean 0 sp-relative Q loads/stores inside
 //         the innermost vector loops, measured with Clang 20.1.8 --target=aarch64-linux-gnu
@@ -88,7 +88,7 @@ inline constexpr uint8_t kLocalAlpha = 0x20u;
 inline constexpr uint16_t kLocalBeta = 0x2000u;
 inline constexpr uint64_t kLocalAffineId = 0x0102040810204080ull;
 inline constexpr uint8_t kLocalCantor8[8] = {
-    0x01u, 0xBCu, 0x5Cu, 0x0Cu, 0xAEu, 0x5Au, 0x0Eu, 0x84u,
+    0x01u, 0xD7u, 0x4Eu, 0x0Au, 0xC5u, 0x48u, 0x09u, 0xFAu,
 };
 
 static_assert(kLocalAlpha == kTowerAlpha);
@@ -117,7 +117,7 @@ constexpr uint8_t local_gf8_mul_slow(uint8_t a, uint8_t b) noexcept {
         const bool hi = (cur & 0x80u) != 0u;
         cur = static_cast<uint8_t>(cur << 1u);
         if (hi) {
-            cur = static_cast<uint8_t>(cur ^ 0x1Bu);
+            cur = static_cast<uint8_t>(cur ^ 0x1Du);
         }
     }
     return acc;
@@ -646,7 +646,7 @@ CHEETAH_FORCE_INLINE void neon_gf16_mac_hoisted(uint8x16_t& u0,
     NEON_PIN_VEC(u1);
 }
 
-// Baseline ARMv8.0-A PMULL.P8 (mandatory ASIMD, NO +crypto!) + Deferred 0x11B Reduction.
+// Baseline ARMv8.0-A PMULL.P8 (mandatory ASIMD, NO +crypto!) + Deferred 0x11D Reduction.
 CHEETAH_FORCE_INLINE poly8x16_t neon_dup_p8(uint8_t c) noexcept {
     return vreinterpretq_p8_u8(vdupq_n_u8(c));
 }
@@ -3103,7 +3103,7 @@ CHEETAH_NOINLINE void neon_gf16_r4_quarter_oop_group(uint8_t* dst_p0,
 }
 
 // ============================================================================
-// 4. L2-Tiled Pre-Packed PMULL.P8 + Deferred 0x11B Cauchy Matmul (GF8/16/32)
+// 4. L2-Tiled Pre-Packed PMULL.P8 + Deferred 0x11D Cauchy Matmul (GF8/16/32)
 // ============================================================================
 
 inline constexpr uint32_t kMatmulSrcBatch = 32u;
@@ -3245,8 +3245,8 @@ CHEETAH_NOINLINE void neon_matmul_gf8_panel(uint8_t* const* d,
                                             bool accumulate) noexcept {
     const NibblePair* tbl_base = kNibbleTbl.entry;
     const uint8x16_t zero = vdupq_n_u8(0u);
-    const uint8x16_t red_lo = vld1q_u8(tbl_base[0x1Bu].lo);
-    const uint8x16_t red_hi = vld1q_u8(tbl_base[0x1Bu].hi);
+    const uint8x16_t red_lo = vld1q_u8(tbl_base[0x1Du].lo);
+    const uint8x16_t red_hi = vld1q_u8(tbl_base[0x1Du].hi);
     const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
 
     size_t pos = 0u;
@@ -3512,7 +3512,7 @@ CHEETAH_NOINLINE void neon_matmul_gf16_panel(uint8_t* const* d0,
             }
         }
         NEON_SCHED_BARRIER();
-        const NibblePair* red_p = &tbl_base[0x1Bu];
+        const NibblePair* red_p = &tbl_base[0x1Du];
         NEON_PIN_PTR(red_p);
         const uint8x16_t red_lo = vld1q_u8(red_p->lo);
         const uint8x16_t red_hi = vld1q_u8(red_p->hi);
@@ -3793,7 +3793,7 @@ CHEETAH_NOINLINE void neon_matmul_gf32_panel(uint8_t* const* d0,
             }
         }
         NEON_SCHED_BARRIER();
-        const NibblePair* red_p = &tbl_base[0x1Bu];
+        const NibblePair* red_p = &tbl_base[0x1Du];
         NEON_PIN_PTR(red_p);
         const uint8x16_t red_lo = vld1q_u8(red_p->lo);
         const uint8x16_t red_hi = vld1q_u8(red_p->hi);
@@ -6937,7 +6937,7 @@ void neon_deriv_novel_plane(uint8_t* p0,
 // 11. Sparse-Regime Row-Wise GF(2^32) Primitives (Track W-2, ARM64 NEON)
 //     - scale_rows_gf32 / mul_add_rows_gf32: hoisted 18-LUT Q-reg SIMD paths
 //     - mac4_rows_gf32 / mac4_dual_rows_gf32: baseline ARMv8.0-A vmull_p8
-//       deferred-reduction fusion (8 widened accs + 1 mod-0x11B reduction per
+//       deferred-reduction fusion (8 widened accs + 1 mod-0x11D reduction per
 //       plane after all 4 terms -> 0 inner-loop LUT loads, 0 Q-reg spills!)
 // ============================================================================
 
@@ -7073,7 +7073,7 @@ CHEETAH_FORCE_INLINE void neon_gf32_pmull_acc_term(uint8x16_t& c0_lo,
 }
 
 // Fused 4-way GF(2^32) row MAC using baseline ARMv8.0-A vmull_p8 deferred reduction:
-// accumulates all 4 terms into 8 widened Q-regs, then reduces mod 0x11B ONCE per plane.
+// accumulates all 4 terms into 8 widened Q-regs, then reduces mod 0x11D ONCE per plane.
 // Reads all 4 original inputs before storing each 16 B strip / scalar byte -> exact s0 == dst safe.
 CHEETAH_NOINLINE void neon_mac4_row_slice_gf32(uint8_t* const dp[4],
                                                const uint8_t* const p0[4],
@@ -7095,7 +7095,7 @@ CHEETAH_NOINLINE void neon_mac4_row_slice_gf32(uint8_t* const dp[4],
         const LocalTw32 tw1 = ((k1 >> 8u) != 0u) ? make_local_tw32(k1) : LocalTw32{};
         const LocalTw32 tw2 = ((k2 >> 8u) != 0u) ? make_local_tw32(k2) : LocalTw32{};
         const LocalTw32 tw3 = ((k3 >> 8u) != 0u) ? make_local_tw32(k3) : LocalTw32{};
-        const NibblePair* red_p = &kNibbleTbl.entry[0x1Bu];
+        const NibblePair* red_p = &kNibbleTbl.entry[0x1Du];
         NEON_PIN_PTR(red_p);
         const uint8x16_t red_lo = vld1q_u8(red_p->lo);
         const uint8x16_t red_hi = vld1q_u8(red_p->hi);

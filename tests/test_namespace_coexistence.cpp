@@ -55,7 +55,7 @@ int main() {
     check(std::strcmp(serval::version_string(), cheetah_rateless::version_string()) == 0,
           "version_string parity");
     check(serval::active_isa() == cheetah_rateless::active_isa(), "active_isa parity");
-    check(serval::gf8_mul(0x57u, 0x83u) == 0xC1u, "serval::gf8_mul (AES field)");
+    check(serval::gf8_mul(0x57u, 0x83u) == 0x31u, "serval::gf8_mul (RS 0x11D field)");
 
     if (failures != 0) {
         return 1;

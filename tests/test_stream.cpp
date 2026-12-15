@@ -378,11 +378,11 @@ void test_theorem21_oracle() {
 
 // ============================================================================
 // Test 2: Astra-6.2 Exact Rank-2 Singular Staircase Counterexample (#16)
-//   Sources (0, 1, 2) -> coords (0x00, 0x01, 0xBC)
+//   Sources (0, 1, 2) -> coords (0x00, 0x01, 0xD7)
 //   Repairs:
-//     r0 = 128 (0x84) on {0, 1}    -> [0, 2)
-//     r1 = 132 (0xD8) on {0, 1, 2} -> [0, 3)
-//     r2 = 160 (0xDE) on {1, 2}    -> [1, 3)  --> EXACT RANK 2! MUST HOLD GRACEFULLY!
+//     r0 = 128 (0xFA) on {0, 1}    -> [0, 2)
+//     r1 = 132 (0xB4) on {0, 1, 2} -> [0, 3)
+//     r2 = 160 (0xB2) on {1, 2}    -> [1, 3)  --> EXACT RANK 2! MUST HOLD GRACEFULLY!
 //     r3 = 185        on {1, 2}    -> [1, 3)  --> RESTORES RANK 3! EXACT RECOVERY OF (0,1,2)!
 // ============================================================================
 void test_astra62_singular_staircase() {
@@ -391,10 +391,10 @@ void test_astra62_singular_staircase() {
     // Verify Astra-6.2's exact field element values first.
     REQUIRE(omega8(0u) == 0x00u);
     REQUIRE(omega8(1u) == 0x01u);
-    REQUIRE(omega8(2u) == 0xBCu);
-    REQUIRE(omega8(128u) == 0x84u);
-    REQUIRE(omega8(132u) == 0xD8u);
-    REQUIRE(omega8(160u) == 0xDEu);
+    REQUIRE(omega8(2u) == 0xD7u);
+    REQUIRE(omega8(128u) == 0xFAu);
+    REQUIRE(omega8(132u) == 0xB4u);
+    REQUIRE(omega8(160u) == 0xB2u);
 
     const StreamParityField fields[] = {StreamParityField::GF16, StreamParityField::GF32};
     const size_t sizes[] = {1u, 3u, 17u, 1408u};

@@ -950,16 +950,16 @@ void test_swap_ratio_locators() {
         }
     }
 
-    // 3d. End-to-end Astra-6.2 Golden Regression Vector (T=2, D0=1, D1=0, erase D0, repair r=4 -> C_b=0xBC)
+    // 3d. End-to-end Astra-6.2 Golden Regression Vector (T=2, D0=1, D1=0, erase D0, repair r=4 -> C_b=0xD7)
     {
         using namespace serval::poly;
         // Encode P(omega_0)=1, P(omega_1)=0 -> IFFT_0([1, 0]) = [1, 1] -> P(x) = 1 ^ x
         uint8_t poly0[2] = {1u, 0u};
         lch_ifft_scalar_gf8(poly0, 2u, 0u);
-        const uint8_t R_r = eval_novel_single_gf8(poly0, 2u, omega8(4u));  // 1 ^ 0x5C = 0x5D
-        REQUIRE(R_r == 0x5Du);
-        const uint8_t C_b = eval_s_gf8(1u, omega8(4u));  // s_1(0x5C) = 0xBC
-        REQUIRE(C_b == 0xBCu);
+        const uint8_t R_r = eval_novel_single_gf8(poly0, 2u, omega8(4u));  // 1 ^ 0x4E = 0x4F
+        REQUIRE(R_r == 0x4Fu);
+        const uint8_t C_b = eval_s_gf8(1u, omega8(4u));  // s_1(0x4E) = 0xD7
+        REQUIRE(C_b == 0xD7u);
 
         Workspace ws(4096u);
         uint32_t lost[1] = {0u};

@@ -389,15 +389,15 @@ serval::FountainDecodeStats run_roundtrip(
 // ============================================================================
 // Test 1: Astra-6.2 Golden C_b^-2 Regression Vector (#16)
 //   T=2, K=2, S=1, D_0=0x01, D_1=0x00, erase D_0, repair coord=4 (ridx=2):
-//   omega_4 = 0x5C, C_b = s_1(0x5C) = 0xBC, R_4 = 0x5D.
-//   Wrong C_b^-1 gives 0xBC; exact C_b^-2 gives 0x01!
+//   omega_4 = 0x4E, C_b = s_1(0x4E) = 0xD7, R_4 = 0x4F.
+//   Wrong C_b^-1 gives 0xD7; exact C_b^-2 gives 0x01!
 // ============================================================================
 void test_astra_cb_inv2_golden_vector() {
     using namespace serval;
     std::printf("[Test 1] Astra-6.2 golden C_b^-2 regression vector...\n");
 
-    REQUIRE(omega8(4u) == 0x5Cu);
-    REQUIRE(eval_s_omega(1u, 4u) == 0xBCu);
+    REQUIRE(omega8(4u) == 0x4Eu);
+    REQUIRE(eval_s_omega(1u, 4u) == 0xD7u);
 
     BlockFixture fx;
     fx.K = 2u;
@@ -405,7 +405,7 @@ void test_astra_cb_inv2_golden_vector() {
     fx.src_storage = {0x01u, 0x00u};
     fx.src_ptrs = {&fx.src_storage[0], &fx.src_storage[1]};
 
-    // Verify exact repair emission R_4 = 0x5D.
+    // Verify exact repair emission R_4 = 0x4F.
     Workspace enc_ws(FountainEncoder::required_workspace_bytes(2u, 1u));
     Workspace emit_ws(FountainEncoder::required_emit_scratch_bytes(2u, 1u));
     FountainEncoder enc;
@@ -417,7 +417,7 @@ void test_astra_cb_inv2_golden_vector() {
     // coord = T + repair_idx = 2 + 2 = 4.
     REQUIRE(enc.emit_repair(2u, &rep_byte, emit_ws, &written) == Status::Ok);
     REQUIRE(written == 1u);
-    REQUIRE(rep_byte == 0x5Du);
+    REQUIRE(rep_byte == 0x4Fu);
 
     const std::vector<uint8_t> lost = {1u, 0u};
     const std::vector<uint32_t> reps = {2u};

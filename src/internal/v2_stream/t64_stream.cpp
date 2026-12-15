@@ -57,7 +57,7 @@ consteval uint8_t t64_gf8_mul_ce(uint8_t a, uint8_t b) noexcept {
         if ((b & 1u) != 0u) p ^= a;
         const bool hi = (a & 0x80u) != 0u;
         a = static_cast<uint8_t>(a << 1u);
-        if (hi) a ^= 0x1Bu;
+        if (hi) a ^= 0x1Du;
         b = static_cast<uint8_t>(b >> 1u);
     }
     return p;
@@ -68,7 +68,7 @@ consteval T64AlphaTables make_t64_alpha_tables_ce() noexcept {
     for (uint32_t x = 0u; x < 256u; ++x) {
         const uint8_t xb = static_cast<uint8_t>(x);
         t.a20[x] = t64_gf8_mul_ce(0x20u, xb);
-        t.a6c[x] = t64_gf8_mul_ce(0x6Cu, xb);
+        t.a6c[x] = t64_gf8_mul_ce(0x20u, t.a20[x]);  // alpha^2 * x (0x74 * x mod 0x11D)
         t.sq8[x] = t64_gf8_mul_ce(xb, xb);
     }
     return t;

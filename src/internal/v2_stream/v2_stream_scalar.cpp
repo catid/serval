@@ -27,7 +27,7 @@ consteval uint8_t gf8_mul_ce(uint8_t a, uint8_t b) noexcept {
         if ((b & 1u) != 0u) p ^= a;
         const bool hi = (a & 0x80u) != 0u;
         a = static_cast<uint8_t>(a << 1u);
-        if (hi) a ^= 0x1Bu;
+        if (hi) a ^= 0x1Du;
         b = static_cast<uint8_t>(b >> 1u);
     }
     return p;
@@ -50,7 +50,7 @@ consteval Gf8Mul256Table make_gf8_mul256_ce() noexcept {
         exp_t[i] = cur;
         exp_t[i + 255u] = cur;
         log_t[cur] = static_cast<uint16_t>(i);
-        cur = gf8_mul_ce(cur, 0x03u);
+        cur = gf8_mul_ce(cur, 0x02u);
     }
     for (uint32_t c = 1u; c < 256u; ++c) {
         const uint32_t lc = log_t[c];
@@ -58,9 +58,10 @@ consteval Gf8Mul256Table make_gf8_mul256_ce() noexcept {
             t.row[c][x] = exp_t[lc + log_t[x]];
         }
     }
+    const uint8_t alpha2 = t.row[0x20u][0x20u];  // 0x74 mod 0x11D
     for (uint32_t c = 0u; c < 256u; ++c) {
         t.a20[c] = t.row[0x20u][c];
-        t.a6c[c] = t.row[0x6Cu][c];
+        t.a6c[c] = t.row[alpha2][c];
     }
     return t;
 }

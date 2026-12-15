@@ -702,10 +702,10 @@ void test_r4_r6_m1_orthogonality_witnesses() {
         std::vector<uint64_t> holes;
     };
     const std::vector<Witness> witnesses = {
-        {4u, 128u, 195u, 15u, {0u, 15u, 30u, 60u, 90u}},
-        {6u, 128u, 150u, 15u, {0u, 15u, 30u, 45u, 60u, 75u, 105u}},
-        {4u, 1024u, 1615u, 85u, {0u, 170u, 340u, 425u, 510u}},
-        {6u, 1024u, 1020u, 85u, {2u, 87u, 257u, 342u, 512u, 852u, 1022u}},
+        {4u, 128u, 60u, 15u, {0u, 15u, 30u, 75u, 105u}},
+        {6u, 128u, 210u, 15u, {1u, 16u, 31u, 46u, 61u, 91u, 121u}},
+        {4u, 1024u, 255u, 85u, {85u, 340u, 425u, 510u, 850u}},
+        {6u, 1024u, 340u, 85u, {85u, 255u, 425u, 510u, 595u, 680u, 1020u}},
     };
     uint8_t zero_seed[32]{};
     const auto& tbl = serval::gf16_log_exp_tables();
@@ -2672,13 +2672,13 @@ void test_r3_hardening_regressions() {
             fill_source_packet(s, 0xA311ULL, srcs[s].data(), 24u);
             CHECK(serval_stream_v2_encoder_add_source(enc, s, srcs[s].data(), 24u) == SERVAL_STATUS_OK);
             size_t wr = 0u;
-            if (s == 7u)  CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, w7,  67u, &wr) == SERVAL_STATUS_OK);
+            if (s == 7u)  CHECK(serval_stream_v2_encoder_emit_repair(enc, 8u, w7,  67u, &wr) == SERVAL_STATUS_OK);
             if (s == 92u) CHECK(serval_stream_v2_encoder_emit_repair(enc, 1u, w92, 67u, &wr) == SERVAL_STATUS_OK);
             if (s == 93u) CHECK(serval_stream_v2_encoder_emit_repair(enc, 2u, w93, 67u, &wr) == SERVAL_STATUS_OK);
         }
-        // Drop 0..6, feed 7 + repair (0, 7) -> 7/8 vars active, 1/4 pivots!
+        // Drop 0..6, feed 7 + repair (8, 7) -> 7/8 vars active (full rank-7 flags under 0x11D), 1/4 pivots!
         CHECK(serval_stream_v2_decoder_add_source(dec, 7u, srcs[7].data(), 24u) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_decoder_add_repair(dec, 0u, 7u, w7, 67u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_add_repair(dec, 8u, 7u, w7, 67u) == SERVAL_STATUS_OK);
         // Feed 8..89, drop 90 & 91, feed 92 & 93 -> eager post-commit projection clears {0..6}!
         for (uint32_t s = 8u; s <= 89u; ++s) {
             CHECK(serval_stream_v2_decoder_add_source(dec, s, srcs[s].data(), 24u) == SERVAL_STATUS_OK);
@@ -3772,10 +3772,10 @@ void test_c1_r2_hardening_regressions() {
 
             // (a2) Direct WaitFlag-exhaustion DeliveryPin witness (extra_pending_wait_flag == 6,
             //      phase2_pub_cnt == 0, used_deliv_pending == false, free_pending_now == 0 due to 16 DeliveryPins!):
-            //      Exact causal XOR-zero marker tuple (base=128 so s&63 == s&127 for BOTH T32 & T64!):
-            //      dropped offsets y = {0, 1, 2, 5, 14, 28}; every causal prefix has XOR c8(L, y) == 0
-            //      at labels {122, 123, 27, 48, 72, 100} -> (1,1,1,1,1,1) stays in GF(2) flag nullspace
-            //      while all 6 bodies solve simultaneously on repair ord=100!
+            //      Exact causal XOR-zero marker tuple under 0x11D (base=128 so s&63 == s&127 for BOTH T32 & T64!):
+            //      dropped offsets y = {0, 1, 10, 16, 21, 26}; every causal prefix has XOR c8(L, y) == 0
+            //      at labels {18, 64, 75, 109, 70, 126} -> (1,1,1,1,1,1) stays in GF(2) flag nullspace
+            //      while all 6 bodies solve simultaneously on repair ord=126!
             CHECK(serval_stream_v2_encoder_reset(enc, 99u) == SERVAL_STATUS_OK);
             CHECK(serval_stream_v2_decoder_reset(dec, 99u) == SERVAL_STATUS_OK);
             r_ord = 0u;
@@ -3796,12 +3796,12 @@ void test_c1_r2_hardening_regressions() {
                 CHECK(serval_stream_v2_decoder_add_source(dec, s, p, 24u) == SERVAL_STATUS_OK);
             }
             const auto is_wf_drop = [](uint32_t s) noexcept -> bool {
-                return s == 128u || s == 129u || s == 130u || s == 133u || s == 142u || s == 156u;
+                return s == 128u || s == 129u || s == 138u || s == 144u || s == 149u || s == 154u;
             };
             std::map<uint64_t, std::vector<uint8_t>> wf_expected;
-            uint8_t wf_w100[67]{};
-            for (uint32_t s = 128u; s <= 156u; ++s) {
-                const size_t plen = (s == 128u || s == 142u) ? 64u : 24u;
+            uint8_t wf_w_last[67]{};
+            for (uint32_t s = 128u; s <= 154u; ++s) {
+                const size_t plen = (s == 128u || s == 149u) ? 64u : 24u;
                 std::vector<uint8_t> p(plen);
                 fill_source_packet(s, 0xC199ULL, p.data(), plen);
                 CHECK(serval_stream_v2_encoder_add_source(enc, s, p.data(), plen) == SERVAL_STATUS_OK);
@@ -3816,21 +3816,21 @@ void test_c1_r2_hardening_regressions() {
                     CHECK(serval_stream_v2_encoder_emit_repair(enc, ord, w, 67u, &wr) == SERVAL_STATUS_OK);
                     CHECK(serval_stream_v2_decoder_add_repair(dec, ord, s, w, 67u) == SERVAL_STATUS_OK);
                 };
-                if (s == 130u) emit_and_feed(122u);
-                if (s == 133u) emit_and_feed(123u);
-                if (s == 142u) { emit_and_feed(27u); emit_and_feed(48u); }
-                if (s == 156u) {
-                    emit_and_feed(72u);
-                    size_t wr100 = 0u;
-                    CHECK(serval_stream_v2_encoder_emit_repair(enc, 100u, wf_w100, 67u, &wr100) == SERVAL_STATUS_OK);
+                if (s == 138u) emit_and_feed(18u);
+                if (s == 144u) emit_and_feed(64u);
+                if (s == 149u) { emit_and_feed(75u); emit_and_feed(109u); }
+                if (s == 154u) {
+                    emit_and_feed(70u);
+                    size_t wr_last = 0u;
+                    CHECK(serval_stream_v2_encoder_emit_repair(enc, 126u, wf_w_last, 67u, &wr_last) == SERVAL_STATUS_OK);
                 }
             }
-            // Repair ord=100 solves all 6 bodies simultaneously while all 6 flags stay unsolved
+            // Repair ord=126 solves all 6 bodies simultaneously while all 6 flags stay unsolved
             // (extra_pending_wait_flag == 6, phase2_pub_cnt == 0, free_pending_now == 0 due to 16 DeliveryPins)
             // -> MUST return SERVAL_STATUS_NEED_DRAIN (not CAPACITY_EXCEEDED)!
-            CHECK(serval_stream_v2_decoder_add_repair(dec, 100u, 156u, wf_w100, 67u) ==
+            CHECK(serval_stream_v2_decoder_add_repair(dec, 126u, 154u, wf_w_last, 67u) ==
                   SERVAL_STATUS_NEED_DRAIN);
-            // Drain all 16 DeliveryPins -> retry ord=100 -> succeeds into 6 WaitFlag pending_bodies slots!
+            // Drain all 16 DeliveryPins -> retry ord=126 -> succeeds into 6 WaitFlag pending_bodies slots!
             popped = 0u;
             for (;;) {
                 uint64_t rseq = 0u;
@@ -3843,7 +3843,7 @@ void test_c1_r2_hardening_regressions() {
                 ++popped;
             }
             CHECK(popped == 16u);
-            CHECK(serval_stream_v2_decoder_add_repair(dec, 100u, 156u, wf_w100, 67u) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, 126u, 154u, wf_w_last, 67u) == SERVAL_STATUS_OK);
             // Verify zero deliveries yet (all 6 are parked in WaitFlag awaiting flag resolution!).
             {
                 uint64_t rseq = 0u;
@@ -3852,9 +3852,9 @@ void test_c1_r2_hardening_regressions() {
                 CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, rbuf, 64u, &rlen) ==
                       SERVAL_STATUS_NEED_MORE_PACKETS);
             }
-            // Supply s=156 systematically -> breaks GF(2) flag nullspace and pops all 5 other WaitFlag packets bit-exact!
-            CHECK(serval_stream_v2_decoder_add_source(dec, 156u, wf_expected[156u].data(),
-                                                      wf_expected[156u].size()) == SERVAL_STATUS_OK);
+            // Supply s=154 systematically -> breaks GF(2) flag nullspace and pops all 5 other WaitFlag packets bit-exact!
+            CHECK(serval_stream_v2_decoder_add_source(dec, 154u, wf_expected[154u].data(),
+                                                      wf_expected[154u].size()) == SERVAL_STATUS_OK);
             {
                 std::map<uint64_t, std::vector<uint8_t>> wf_got;
                 for (;;) {
@@ -3868,7 +3868,7 @@ void test_c1_r2_hardening_regressions() {
                     wf_got[rseq] = std::vector<uint8_t>(rbuf, rbuf + rlen);
                 }
                 CHECK(wf_got.size() == 5u);
-                for (uint64_t eseq : {128u, 129u, 130u, 133u, 142u}) {
+                for (uint64_t eseq : {128u, 129u, 138u, 144u, 149u}) {
                     CHECK(wf_got.count(eseq) == 1u && wf_got[eseq] == wf_expected[eseq]);
                 }
             }
@@ -6099,7 +6099,13 @@ void test_wave3_round2_phase0_regressions() {
     // [P2-1a] T32 & T64 6-hole ambiguous variable-length (0B flag=1 vs 64B
     //         [0x01,0..0] flag=0) recovery check (no premature/corrupt length):
     // -------------------------------------------------------------------------
-    for (uint32_t prof : {uint32_t{SERVAL_WIRE_V2_STREAM_T32}, uint32_t{SERVAL_WIRE_V2_STREAM_T64}}) {
+    const std::vector<uint32_t> p2_1a_profs = {
+        uint32_t{SERVAL_WIRE_V2_STREAM_T32},
+#if SERVAL_ENABLE_EXPERIMENTAL_V2
+        uint32_t{SERVAL_WIRE_V2_STREAM_T64},
+#endif
+    };
+    for (uint32_t prof : p2_1a_profs) {
         serval_v2_options_t eo{}, dopts{};
         CHECK(serval_stream_v2_config_default(&eo, prof) == SERVAL_STATUS_OK);
         eo.w = 64u;
@@ -6171,14 +6177,14 @@ void test_wave3_round2_phase0_regressions() {
     }
 
     // -------------------------------------------------------------------------
-    // [P2-1b] SV-5A W=8192 5-hole same-residue mod 255 witness
-    //         (0, 510, 1275, 2295, 5865): single-bank rank <= 4, next-bank
-    //         repair at ord=4845 restores full rank 5 and recovers all 5 bit-exact!
+    // [P2-1b] SV-5A W=8192 5-hole same-residue mod 255 witness under 0x11D
+    //         (0, 255, 510, 3570, 7140): single-bank rank <= 4 in bank 44
+    //         (ord=11220..11224); next-bank repair at ord=11475 restores full rank 5!
     // -------------------------------------------------------------------------
     {
         const uint32_t W = 8192u;
         const size_t S = 16u;
-        const uint32_t holes[5] = {0u, 510u, 1275u, 2295u, 5865u};
+        const uint32_t holes[5] = {0u, 255u, 510u, 3570u, 7140u};
         serval_v2_options_t eo{}, dopts{};
         CHECK(serval_stream_v2_config_default(&eo, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_OK);
         eo.w = W;
@@ -6213,16 +6219,16 @@ void test_wave3_round2_phase0_regressions() {
         }
         uint8_t wire[16]{};
         size_t wr = 0u;
-        // 4 repairs in bank 19 (ord=4845..4848): linearly independent (rank 4); 5th in same bank (4849) is dependent!
-        for (uint64_t r = 4845u; r < 4849u; ++r) {
+        // 4 repairs in bank 44 (ord=11220..11223): linearly independent (rank 4); 5th in same bank (11224) is dependent!
+        for (uint64_t r = 11220u; r < 11224u; ++r) {
             CHECK(serval_stream_v2_encoder_emit_repair(enc, r, wire, S, &wr) == SERVAL_STATUS_OK);
             CHECK(serval_stream_v2_decoder_add_repair(dec, r, W - 1u, wire, S) == SERVAL_STATUS_OK);
         }
-        CHECK(serval_stream_v2_encoder_emit_repair(enc, 4849u, wire, S, &wr) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_decoder_add_repair(dec, 4849u, W - 1u, wire, S) == SERVAL_STATUS_DEPENDENT_REPAIR);
-        // Next bank (ord=5100 = 20 * 255) shifts the moving origin and recovers all 5 bit-exact!
-        CHECK(serval_stream_v2_encoder_emit_repair(enc, 5100u, wire, S, &wr) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_decoder_add_repair(dec, 5100u, W - 1u, wire, S) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 11224u, wire, S, &wr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_add_repair(dec, 11224u, W - 1u, wire, S) == SERVAL_STATUS_DEPENDENT_REPAIR);
+        // Next bank (ord=11475 = 45 * 255) shifts the moving origin and recovers all 5 bit-exact!
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 11475u, wire, S, &wr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_add_repair(dec, 11475u, W - 1u, wire, S) == SERVAL_STATUS_OK);
         std::map<uint64_t, std::vector<uint8_t>> got5;
         for (;;) {
             uint64_t oseq = 0u;

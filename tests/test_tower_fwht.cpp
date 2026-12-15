@@ -173,7 +173,7 @@ void test_gf16_tables_concurrent_first_init() {
     // Build exact serial reference via direct gf16_mul(cur, gen) and verify all
     // 65,536 log_table + 131,072 exp_table entries bit-for-bit (Astra #1300 Safeguard 1).
     auto ref = std::make_unique<Gf16LogExpTables>();
-    constexpr uint16_t kExpectedGen = 0x0108u;
+    constexpr uint16_t kExpectedGen = 0x0104u;
     ref->generator = kExpectedGen;
     ref->log_table[0] = 0u;
     uint16_t cur = 1u;
@@ -266,7 +266,7 @@ void test_cantor_basis_and_vanishing_polys() {
     using namespace serval;
 
     // Verify exact Cantor-8 constants matching catid/cheetah + full 32-dim extension.
-    constexpr uint8_t kExpectedCb8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+    constexpr uint8_t kExpectedCb8[8] = {0x01, 0xD7, 0x4E, 0x0A, 0xC5, 0x48, 0x09, 0xFA};
     static_assert(kMaxTowerDim == 32u);
     static_assert(kMaxTransformDim == 24u);
     static_assert(kMaxDomainSize == (uint32_t{1u} << 24u));
@@ -616,9 +616,12 @@ void test_field_axioms_and_tables() {
         const uint32_t hi_max2 = gf32_pack(0xABCDu, tbl16.exp_table[kMod65535 - 2u]);
         REQUIRE(gf32_mul_log(hi_max, hi_max) == gf32_mul(hi_max, hi_max));
         REQUIRE(gf32_mul_log(hi_max, hi_max2) == gf32_mul(hi_max, hi_max2));
-        // Exact 3-log sum == 131070 golden vector (Astra-6.2 #186).
-        REQUIRE(gf32_mul(0xF4150000u, 0x83B90000u) == 0x33330001u);
-        REQUIRE(gf32_mul_log(0xF4150000u, 0x83B90000u) == 0x33330001u);
+        // Exact 3-log sum == 131070 golden vector (Astra-6.2 #186, 0x11D generator 0x0104).
+        REQUIRE(static_cast<uint32_t>(tbl16.log_table[0xA40Eu]) +
+                static_cast<uint32_t>(tbl16.log_table[0x83EFu]) +
+                static_cast<uint32_t>(tbl16.log_table[0x2000u]) == 131070u);
+        REQUIRE(gf32_mul(0xA40E0000u, 0x83EF0000u) == 0xE9E90001u);
+        REQUIRE(gf32_mul_log(0xA40E0000u, 0x83EF0000u) == 0xE9E90001u);
         REQUIRE(gf32_mul_log(0xFFFFFFFFu, 0xFFFFFFFFu) == gf32_mul(0xFFFFFFFFu, 0xFFFFFFFFu));
         REQUIRE(gf32_mul_log(0x00010000u, 0xFFFF0000u) == gf32_mul(0x00010000u, 0xFFFF0000u));
         REQUIRE(gf32_inv_log(0u) == 0u);
