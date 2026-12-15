@@ -221,12 +221,14 @@ static constexpr uint32_t kDiagDirectPacked = 27u;
 static constexpr uint32_t kDiagDirectPackedFallback = 28u;
 static constexpr uint32_t kDiagFiberQuotient = 29u;
 static constexpr uint32_t kDiagOnGridAdjoint = 30u;
-static constexpr uint32_t kFountainDiagCounterCount = 31u;
+static constexpr uint32_t kDiagUnsplitGrid = 31u;
+static constexpr uint32_t kFountainDiagCounterCount = 32u;
 
 static std::atomic<bool> g_fountain_diag_enabled{false};
 static std::atomic<uint64_t> g_fountain_diag_counters[kFountainDiagCounterCount]{};
 static std::atomic<size_t> g_test_residual_step3_cap_bytes{0u};
 static std::atomic<size_t> g_test_cauchy_matmul_cap_bytes{0u};
+static std::atomic<int> g_test_unsplit_grid_mode{0};
 
 static inline void fountain_diag_inc(uint32_t id) noexcept {
     if (g_fountain_diag_enabled.load(std::memory_order_relaxed) &&
@@ -248,6 +250,10 @@ static inline void fountain_diag_set(uint32_t id, uint64_t val) noexcept {
 
 [[nodiscard]] static inline size_t fountain_test_cauchy_matmul_cap() noexcept {
     return g_test_cauchy_matmul_cap_bytes.load(std::memory_order_relaxed);
+}
+
+[[nodiscard]] static inline int fountain_test_unsplit_grid_mode() noexcept {
+    return g_test_unsplit_grid_mode.load(std::memory_order_relaxed);
 }
 
 void fountain_diag_set_enabled(bool enabled) noexcept {
@@ -273,7 +279,12 @@ void fountain_set_test_residual_step3_cap(size_t max_bytes) noexcept {
 void fountain_set_test_cauchy_matmul_cap(size_t max_bytes) noexcept {
     g_test_cauchy_matmul_cap_bytes.store(max_bytes, std::memory_order_relaxed);
 }
+
+void fountain_set_test_unsplit_grid_mode(int mode) noexcept {
+    g_test_unsplit_grid_mode.store(mode, std::memory_order_relaxed);
+}
 #else
+static constexpr uint32_t kDiagUnsplitGrid = 31u;
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((always_inline))
 #elif defined(_MSC_VER)
@@ -306,6 +317,16 @@ __forceinline
 #endif
 static inline size_t fountain_test_cauchy_matmul_cap() noexcept {
     return 0u;
+}
+
+[[nodiscard]]
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#elif defined(_MSC_VER)
+__forceinline
+#endif
+static inline int fountain_test_unsplit_grid_mode() noexcept {
+    return 0;
 }
 #endif
 
@@ -13694,10 +13715,468 @@ template <typename Traits>
     return Status::Ok;
 }
 
+// ============================================================================
+// SV-T3-CORE (Experiment A): Unsplit Narrow-q Contraction + Single Aligned
+// Repair-ID Grid with Partial-Coverage Native Residual Cauchy Multiply.
+//   - Works for BOTH Tier16 and Tier32 (K in [256, 65536], e in [1, 128]).
+//   - Consumes existing SwapRatioLocators, KernelTable, and Workspace (+0 B).
+//   - Strict baseline ISA (uses baseline_ctz32, zero tzcnt, zero heap allocs).
+//   - Falls back cleanly with zero mutation if workspace or geometry declines.
+// ============================================================================
+inline void lch_fft_1d_gf32_small(uint32_t* data, uint32_t log_n, uint32_t shift) noexcept {
+    const uint32_t n = uint32_t{1u} << log_n;
+    for (uint32_t s = log_n; s-- > 0u;) {
+        const uint32_t half = uint32_t{1u} << s, step = half << 1u;
+        const uint32_t s_shift = eval_s_gf32(s, shift);
+        for (uint32_t i = 0u; i < n; i += step) {
+            const uint32_t w = s_shift ^ eval_s_omega(s, i);
+            for (uint32_t j = i; j < i + half; ++j) {
+                if (w != 0u) data[j] ^= gf32_mul_log(w, data[j + half]);
+                data[j + half] ^= data[j];
+            }
+        }
+    }
+}
+
+template <typename Traits>
+[[nodiscard]] bool try_decode_unsplit_aligned_grid(DecodeContext& ctx) noexcept {
+    static_assert(Traits::kTier == Tier::Tier16 || Traits::kTier == Tier::Tier32);
+    using Elem = typename Traits::Elem;
+
+    const int mode = detail::fountain_test_unsplit_grid_mode();
+    if (mode < 0) return false;
+
+    const uint32_t K = ctx.st->k, T = ctx.st->domain_t, log_t = ctx.st->log_t, e = ctx.e0;
+    const size_t S = ctx.st->packet_bytes, L = ctx.st->plane_bytes, row_stride = ctx.st->row_stride;
+    if (e < 1u || e > 128u || K < 256u || K > 65536u || T < 256u || S < 4u || (S & size_t{3u}) != 0u) {
+        return false;
+    }
+    if (ctx.plan_scalars != nullptr ||
+        detail::fountain_test_residual_step3_cap() != 0u ||
+        detail::fountain_test_cauchy_matmul_cap() != 0u) {
+        return false;
+    }
+
+    uint32_t q = 2u;
+    while (q < e) q <<= 1u;
+    const uint32_t lg = baseline_ctz32(q), mask_q = q - 1u;
+
+    if (mode == 0) {
+        if (ctx.cfg->direct_cauchy_max_erasures != FountainConfig::kAutoThreshold ||
+            ctx.cfg->residual_fastpath_max_erasures != FountainConfig::kAutoThreshold ||
+            ctx.parallel_for.enabled()) {
+            return false;
+        }
+        // Independent stateful vs stateless gate: keep stateful 64 KiB OFF; avoid S=1200 q/2+1 dip.
+        if (!ctx.direct_wire && (S < size_t{1408u} || S > size_t{4096u})) return false;
+        if (ctx.direct_wire && (S < size_t{1200u} || (S < size_t{1408u} && e * 4u < 3u * q))) return false;
+        if (e < 8u) return false;
+    }
+
+    // O(e) scan of sorted sel_coords for best single aligned q-coset (h=1) and top-2 aligned (q/2)-cosets (h=2).
+    uint32_t best_base = 0u, best_cnt = 0u;
+    for (uint32_t i = 0u; i < e;) {
+        const uint32_t lo = ctx.sel_coords[i] & ~mask_q;
+        uint32_t j = i + 1u;
+        while (j < e && (ctx.sel_coords[j] & ~mask_q) == lo) ++j;
+        if (j - i > best_cnt) { best_cnt = j - i; best_base = lo; }
+        i = j;
+    }
+
+    uint32_t h_runs = 1u, m_run = q, d_run = lg;
+    uint32_t grid_base[2] = {best_base, 0u};
+    uint32_t grid_cnt[2] = {best_cnt, 0u};
+    uint32_t covered = best_cnt;
+    const bool h1_ok = (best_cnt * 4u >= 3u * e && (e - best_cnt) <= 24u);
+
+    if (mode == 2 || (mode == 0 && !h1_ok && q >= 8u)) {
+        const uint32_t m2 = q >> 1u, mask_m2 = m2 - 1u;
+        uint32_t b0 = 0u, c0 = 0u, b1 = 0u, c1 = 0u;
+        for (uint32_t i = 0u; i < e;) {
+            const uint32_t lo = ctx.sel_coords[i] & ~mask_m2;
+            uint32_t j = i + 1u;
+            while (j < e && (ctx.sel_coords[j] & ~mask_m2) == lo) ++j;
+            const uint32_t cnt = j - i;
+            if (cnt > c0) { b1 = b0; c1 = c0; b0 = lo; c0 = cnt; }
+            else if (cnt > c1) { b1 = lo; c1 = cnt; }
+            i = j;
+        }
+        const uint32_t cov2 = c0 + c1;
+        if (c1 > 0u && (mode == 2 || (cov2 > best_cnt && cov2 * 4u >= 3u * e && (e - cov2) <= 16u))) {
+            h_runs = 2u; m_run = m2; d_run = lg - 1u;
+            grid_base[0] = b0; grid_base[1] = b1;
+            grid_cnt[0] = c0; grid_cnt[1] = c1;
+            covered = cov2;
+        } else if (mode == 2) {
+            return false;
+        }
+    }
+    if (mode == 0 && !(covered * 4u >= 3u * e && (e - covered) <= 24u)) return false;
+
+    Workspace::Scope scope(*ctx.scratch);
+    const kernels::KernelTable& kt = *ctx.kt;
+
+    // 1. Reuse existing SwapRatioLocators and batch-invert R_sys[0..K-1].
+    poly::SwapRatioLocators<Elem> loc{};
+    if (!Traits::compute_swap_ratio_locators(T, ctx.L0, ctx.sel_coords, e, loc, *ctx.scratch, nullptr)) {
+        return false;
+    }
+    Elem* const inv_r_sys = ctx.scratch->alloc<Elem>(K);
+    if (inv_r_sys == nullptr) return false;
+    Traits::batch_inv(loc.R_sys, inv_r_sys, K);
+
+    // 2. Compute u[j], den[j] = Lambda(l_j), g[j], and h=2 transport scalars via one batch_inv.
+    Elem u_vec[128], g_vec[128], den_vec[128], inv_in[257], inv_out[257];
+    const Elem root0 = Traits::eval_s_coord(d_run, grid_base[0]);
+    const Elem root1 = (h_runs == 2u) ? Traits::eval_s_coord(d_run, grid_base[1]) : Elem{0u};
+    const Elem diff01 = (h_runs == 2u) ? static_cast<Elem>(root0 ^ root1) : Elem{1u};
+    for (uint32_t j = 0u; j < e; ++j) {
+        const Elem sl = Traits::eval_s_coord(d_run, ctx.L0[j]);
+        const Elem d_l = (h_runs == 2u) ? Traits::mul(static_cast<Elem>(sl ^ root0), static_cast<Elem>(sl ^ root1))
+                                        : static_cast<Elem>(sl ^ root0);
+        den_vec[j] = d_l;
+        inv_in[j] = Traits::mul(Traits::eval_s_coord(log_t, ctx.sel_coords[j]), loc.R_deriv_rep[j]);
+        inv_in[e + j] = Traits::mul(loc.L_sys[ctx.L0[j]], d_l);
+    }
+    inv_in[2u * e] = diff01;
+    Traits::batch_inv(inv_in, inv_out, static_cast<size_t>(2u) * e + 1u);
+    const Elem inv_diff01 = inv_out[2u * e];
+    for (uint32_t j = 0u; j < e; ++j) {
+        u_vec[j] = Traits::mul(loc.L_rep[j], inv_out[j]);
+        g_vec[j] = Traits::mul(loc.R_sys[ctx.L0[j]], inv_out[e + j]);
+    }
+
+    // 3. Partition selected repairs into grid slot col[0..q-1] vs unabsorbed other[0..n-1] & weight[0..q-1].
+    int16_t col[128];
+    uint32_t other[128];
+    Elem weight[128];
+    for (uint32_t i = 0u; i < q; ++i) col[i] = -1;
+    const uint32_t mask_m = m_run - 1u;
+    uint32_t n = 0u;
+    for (uint32_t j = 0u; j < e; ++j) {
+        const uint32_t lo = ctx.sel_coords[j] & ~mask_m;
+        if (lo == grid_base[0]) {
+            const uint32_t idx = ctx.sel_coords[j] & mask_m;
+            col[idx] = static_cast<int16_t>(j);
+            weight[idx] = loc.L_rep[j];
+        } else if (h_runs == 2u && lo == grid_base[1]) {
+            const uint32_t idx = m_run + (ctx.sel_coords[j] & mask_m);
+            col[idx] = static_cast<int16_t>(j);
+            weight[idx] = loc.L_rep[j];
+        } else {
+            other[n++] = j;
+        }
+    }
+    if (covered < q) {
+        uint32_t p = 2u;
+        while (p <= e) p <<= 1u;
+        const uint32_t log_p = baseline_ctz32(p);
+        uint16_t m_coeff[256];
+        for (uint32_t i = 0u; i < p; ++i) m_coeff[i] = static_cast<uint16_t>(loc.L_sys[i]);
+        for (uint32_t j = 0u; j < e && ctx.L0[j] < p; ++j) m_coeff[ctx.L0[j]] = 0u;
+        kt.lch_ifft_1d_gf16(m_coeff, log_p, 0u);
+        for (uint32_t g_i = 0u; g_i < h_runs; ++g_i) {
+            if (grid_cnt[g_i] == m_run) continue;
+            const uint32_t p_base = grid_base[g_i] & ~(p - 1u);
+            const uint32_t sub_off = grid_base[g_i] - p_base;
+            if constexpr (Traits::kTier == Tier::Tier16) {
+                uint16_t m_eval[256];
+                std::memcpy(m_eval, m_coeff, static_cast<size_t>(p) * sizeof(uint16_t));
+                kt.lch_fft_1d_gf16(m_eval, log_p, omega16(p_base));
+                for (uint32_t idx = 0u; idx < m_run; ++idx) weight[g_i * m_run + idx] = m_eval[sub_off + idx];
+            } else {
+                uint32_t m32[256];
+                for (uint32_t i = 0u; i < p; ++i) m32[i] = static_cast<uint32_t>(m_coeff[i]);
+                lch_fft_1d_gf32_small(m32, log_p, omega32(p_base));
+                for (uint32_t idx = 0u; idx < m_run; ++idx) weight[g_i * m_run + idx] = m32[sub_off + idx];
+            }
+        }
+    }
+
+    // 4. Optional residual e x n Cauchy matrix for unabsorbed repairs.
+    Elem* res_mat = nullptr;
+    if (n > 0u) {
+        const size_t en = static_cast<size_t>(e) * static_cast<size_t>(n);
+        res_mat = ctx.scratch->alloc<Elem>(en);
+        Elem* const res_den = ctx.scratch->alloc<Elem>(en);
+        if (res_mat == nullptr || res_den == nullptr) return false;
+        for (uint32_t i = 0u; i < e; ++i) {
+            const Elem wl = Traits::omega(ctx.L0[i]);
+            Elem* const drow = res_den + static_cast<size_t>(i) * n;
+            for (uint32_t k = 0u; k < n; ++k) {
+                drow[k] = static_cast<Elem>(wl ^ Traits::omega(ctx.sel_coords[other[k]]));
+            }
+        }
+        Traits::batch_inv(res_den, res_mat, en);
+        for (uint32_t i = 0u; i < e; ++i) {
+            const Elem dl = den_vec[i];
+            Elem* const mrow = res_mat + static_cast<size_t>(i) * n;
+            for (uint32_t k = 0u; k < n; ++k) mrow[k] = Traits::mul(Traits::mul(dl, u_vec[other[k]]), mrow[k]);
+        }
+    }
+
+    // 5. L2-friendly tile width W_tile strictly inside existing Workspace (+0 B).
+    size_t w_tile = std::min<size_t>(L, (q <= 64u) ? size_t{1024u} : size_t{512u});
+    size_t pitch = 0u;
+    const size_t total_rows = static_cast<size_t>(2u) * q + static_cast<size_t>(e);
+    const size_t avail = aligned_remaining_bytes(*ctx.scratch);
+    for (;;) {
+        pitch = alias_free_row_stride(align_up(size_t{4u} * w_tile, kCacheLineBytes), kCacheLineBytes);
+        size_t need = 0u;
+        if (pitch > 0u && mul_checked(total_rows, pitch, need) && need + size_t{192u} <= avail) break;
+        if (w_tile <= size_t{64u}) return false;
+        w_tile = std::min<size_t>(L, std::max<size_t>(size_t{64u}, (w_tile / 2u) & ~size_t{63u}));
+    }
+
+    uint8_t* const A = ctx.scratch->alloc<uint8_t>(static_cast<size_t>(q) * pitch);
+    uint8_t* const T_buf = ctx.scratch->alloc<uint8_t>(static_cast<size_t>(q) * pitch);
+    uint8_t* const D_out = ctx.scratch->alloc<uint8_t>(static_cast<size_t>(e) * pitch);
+    if (A == nullptr || T_buf == nullptr || D_out == nullptr) return false;
+
+    uint32_t sub_idx[128];
+    uint8_t* out_rows[128];
+    for (uint32_t j = 0u; j < e; ++j) {
+        sub_idx[j] = ctx.L0[j] & mask_q;
+        out_rows[j] = D_out + static_cast<size_t>(j) * pitch;
+    }
+
+    const uint32_t num_chunks = (K + 255u) >> 8u;
+    uint32_t gray_limit = 1u;
+    while (gray_limit < num_chunks) gray_limit <<= 1u;
+
+    auto load_planes = [&](bool is_rep, uint32_t idx, size_t b, const uint8_t* p[4]) noexcept {
+        if (ctx.direct_wire) {
+            const uint8_t* const base = (is_rep ? ctx.rep_wire_ptrs[ctx.sel_slots[idx]] : ctx.src_wire_ptrs[idx]) + b;
+            p[0] = base; p[1] = base + L; p[2] = base + size_t{2u} * L; p[3] = base + size_t{3u} * L;
+        } else {
+            const uint32_t slot = is_rep ? ctx.sel_slots[idx] : ctx.st->src_slot[idx];
+            const size_t roff = static_cast<size_t>(slot) * row_stride + b;
+            p[0] = ctx.st->pool_plane[0] + roff; p[1] = ctx.st->pool_plane[1] + roff;
+            p[2] = ctx.st->pool_plane[2] + roff; p[3] = ctx.st->pool_plane[3] + roff;
+        }
+    };
+
+    // 6. Tiled payload pass over [0, L): interleaved row layout [p0(tw) | p2(tw) | p1(tw) | p3(tw)].
+    for (size_t b = 0u; b < L; b += w_tile) {
+        const size_t tw = std::min<size_t>(w_tile, L - b);
+        const size_t H = size_t{2u} * tw, R = size_t{4u} * tw;
+
+        auto row_scale_in = [&](uint8_t* d, const uint8_t* s, Elem c) noexcept {
+            if constexpr (Traits::kTier == Tier::Tier16) {
+                kt.scale_gf16(d, d + H, s, s + H, c, H);
+            } else {
+                uint8_t* const dd[4] = {d, d + H, d + tw, d + H + tw};
+                const uint8_t* const ss[4] = {s, s + H, s + tw, s + H + tw};
+                kt.scale_gf32(dd, ss, c, tw);
+            }
+        };
+        auto row_madd_in = [&](uint8_t* d, const uint8_t* s, Elem c) noexcept {
+            if constexpr (Traits::kTier == Tier::Tier16) {
+                kt.mul_add_gf16(d, d + H, s, s + H, c, H);
+            } else {
+                uint8_t* const dd[4] = {d, d + H, d + tw, d + H + tw};
+                const uint8_t* const ss[4] = {s, s + H, s + tw, s + H + tw};
+                kt.mul_add_gf32(dd, ss, c, tw);
+            }
+        };
+        auto shift_A = [&](uint32_t delta_coord) noexcept {
+            const uint16_t delta16 = omega16(delta_coord);
+            for (uint32_t j = 0u; j < lg; ++j) {
+                const uint16_t w = eval_s_gf16(j, delta16);
+                if (w == 0u) continue;
+                const uint32_t h = uint32_t{1u} << j, step = h << 1u;
+                for (uint32_t i = 0u; i < q; i += step) {
+                    for (uint32_t v = i; v < i + h; ++v) {
+                        uint8_t* const lo = A + static_cast<size_t>(v) * pitch;
+                        const uint8_t* const up = lo + static_cast<size_t>(h) * pitch;
+                        if ((w >> 8u) != 0u) kt.mul_add_gf16(lo, lo + H, up, up + H, w, H);
+                        else kt.mul_add_gf8(lo, up, static_cast<uint8_t>(w), R);
+                    }
+                }
+            }
+        };
+
+        // 6a. Gray-code 256-chunk source contraction into q-element novel-basis accumulator A.
+        bool have_A = false;
+        uint32_t cur_origin = 0u;
+        for (uint32_t it = gray_limit; it-- > 0u;) {
+            const uint32_t hi = (it ^ (it >> 1u)) << 8u;
+            if (hi >= K) continue;
+            const uint32_t chunk_end = std::min<uint32_t>(hi + 256u, K);
+            for (uint32_t a = hi; a < chunk_end; a += q) {
+                bool any_v = false;
+                const uint32_t sub_end = std::min<uint32_t>(a + q, K);
+                for (uint32_t y = a; y < sub_end; ++y) {
+                    if (ctx.st->src_present[y] != 0u) { any_v = true; break; }
+                }
+                if (!any_v) continue;
+                uint8_t* const V = have_A ? T_buf : A;
+                for (uint32_t i = 0u; i < q; ++i) {
+                    const uint32_t y = a + i;
+                    uint8_t* const d = V + static_cast<size_t>(i) * pitch;
+                    if (y < K && ctx.st->src_present[y] != 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (y + 4u < sub_end && ctx.st->src_present[y + 4u] != 0u && ctx.direct_wire) {
+                            const uint8_t* const pf = ctx.src_wire_ptrs[y + 4u] + b;
+                            __builtin_prefetch(pf, 0, 3); __builtin_prefetch(pf + L, 0, 3);
+                            __builtin_prefetch(pf + size_t{2u} * L, 0, 3); __builtin_prefetch(pf + size_t{3u} * L, 0, 3);
+                        }
+#endif
+                        const uint8_t* sp[4];
+                        load_planes(false, y, b, sp);
+                        if constexpr (Traits::kTier == Tier::Tier16) {
+                            kt.scale_gf16(d, d + H, sp[0], sp[1], inv_r_sys[y], tw);
+                            kt.scale_gf16(d + tw, d + H + tw, sp[2], sp[3], inv_r_sys[y], tw);
+                        } else {
+                            uint8_t* const dd[4] = {d, d + H, d + tw, d + H + tw};
+                            kt.scale_gf32(dd, sp, inv_r_sys[y], tw);
+                        }
+                    } else {
+                        std::memset(d, 0, R);
+                    }
+                }
+                kt.ifft_gf8(V, pitch, lg, omega8(a & 255u), 0u, R);
+                if (!have_A) { have_A = true; cur_origin = hi; }
+                else {
+                    if (cur_origin != hi) { shift_A(hi ^ cur_origin); cur_origin = hi; }
+                    for (uint32_t i = 0u; i < q; ++i) {
+                        kt.xor_buf(A + static_cast<size_t>(i) * pitch, T_buf + static_cast<size_t>(i) * pitch, R);
+                    }
+                }
+            }
+        }
+        if (!have_A) {
+            for (uint32_t i = 0u; i < q; ++i) std::memset(A + static_cast<size_t>(i) * pitch, 0, R);
+        } else if (cur_origin != 0u) {
+            shift_A(cur_origin);
+        }
+
+        // 6b. Grid evaluation + repair injection + interpolation (h=1 identity, h=2 closed-form transport).
+        uint8_t* const Z = (h_runs == 2u) ? T_buf : A;
+        if (h_runs == 2u) {
+            const Elem c0 = static_cast<Elem>(root1 ^ Elem{1u});
+            const Elem c1 = static_cast<Elem>(root0 ^ Elem{1u});
+            for (uint32_t t = 0u; t < m_run; ++t) {
+                const uint8_t* const a0 = A + static_cast<size_t>(t) * pitch;
+                const uint8_t* const a1 = A + static_cast<size_t>(m_run + t) * pitch;
+                uint8_t* const z0 = Z + static_cast<size_t>(t) * pitch;
+                uint8_t* const z1 = Z + static_cast<size_t>(m_run + t) * pitch;
+                std::memcpy(z0, a0, R); row_madd_in(z0, a1, c0);
+                std::memcpy(z1, a0, R); row_madd_in(z1, a1, c1);
+            }
+        }
+        for (uint32_t g_i = 0u; g_i < h_runs; ++g_i) {
+            uint8_t* const g_ptr = Z + static_cast<size_t>(g_i * m_run) * pitch;
+            if (d_run > 0u) {
+                if constexpr (Traits::kTier == Tier::Tier16) {
+                    kt.fft_gf16(make_slab2(g_ptr, g_ptr + H, pitch), d_run, omega16(grid_base[g_i]), 0u, H);
+                } else {
+                    kt.fft_gf32(make_slab4(g_ptr, g_ptr + H, g_ptr + tw, g_ptr + H + tw, pitch),
+                                d_run, omega32(grid_base[g_i]), 0u, tw);
+                }
+            }
+            for (uint32_t r = 0u; r < m_run; ++r) {
+                const uint32_t slot_j = g_i * m_run + r;
+                uint8_t* const row = g_ptr + static_cast<size_t>(r) * pitch;
+                row_scale_in(row, row, weight[slot_j]);
+                if (col[slot_j] >= 0) {
+                    const uint32_t ridx = static_cast<uint32_t>(col[slot_j]);
+                    const Elem add_w = (h_runs == 2u) ? Traits::mul(u_vec[ridx], diff01) : u_vec[ridx];
+                    const uint8_t* rp[4];
+                    load_planes(true, ridx, b, rp);
+                    if constexpr (Traits::kTier == Tier::Tier16) {
+                        kt.mul_add_gf16(row, row + H, rp[0], rp[1], add_w, tw);
+                        kt.mul_add_gf16(row + tw, row + H + tw, rp[2], rp[3], add_w, tw);
+                    } else {
+                        uint8_t* const dd[4] = {row, row + H, row + tw, row + H + tw};
+                        kt.mul_add_gf32(dd, rp, add_w, tw);
+                    }
+                }
+            }
+            if (d_run > 0u) {
+                if constexpr (Traits::kTier == Tier::Tier16) {
+                    kt.ifft_gf16(make_slab2(g_ptr, g_ptr + H, pitch), d_run, omega16(grid_base[g_i]), 0u, H);
+                } else {
+                    kt.ifft_gf32(make_slab4(g_ptr, g_ptr + H, g_ptr + tw, g_ptr + H + tw, pitch),
+                                 d_run, omega32(grid_base[g_i]), 0u, tw);
+                }
+            }
+        }
+        if (h_runs == 2u) {
+            for (uint32_t t = 0u; t < m_run; ++t) {
+                const uint8_t* const y0 = Z + static_cast<size_t>(t) * pitch;
+                const uint8_t* const y1 = Z + static_cast<size_t>(m_run + t) * pitch;
+                uint8_t* const j0 = A + static_cast<size_t>(t) * pitch;
+                uint8_t* const j1 = A + static_cast<size_t>(m_run + t) * pitch;
+                std::memcpy(j1, y0, R); kt.xor_buf(j1, y1, R); row_scale_in(j1, j1, inv_diff01);
+                std::memcpy(j0, y0, R); row_madd_in(j0, j1, root0);
+            }
+        }
+
+        // 6c. Evaluate J(X) at L0[0..e-1] via subfield fft_targets_gf16.
+        const PlaneSlab work_t = make_slab2(T_buf, T_buf + H, pitch);
+        const ConstPlaneSlab src_a = make_const_slab2(A, A + H, pitch);
+        for (uint32_t i = 0u; i < e;) {
+            const uint32_t hblk = ctx.L0[i] >> lg;
+            uint32_t j = i + 1u;
+            while (j < e && (ctx.L0[j] >> lg) == hblk) ++j;
+            kt.fft_targets_gf16(work_t, src_a, lg, omega16(hblk << lg), sub_idx + i, j - i,
+                                PlaneRows{{out_rows + i, nullptr, nullptr, nullptr}, H}, 0u, H);
+            i = j;
+        }
+
+        // 6d. Partial-coverage native residual Cauchy multiply for the n unabsorbed repairs.
+        if (n > 0u) {
+            uint8_t *d_p0[128], *d_p1[128], *d_p2[128], *d_p3[128];
+            const uint8_t *r_p0[128], *r_p1[128], *r_p2[128], *r_p3[128];
+            for (uint32_t i = 0u; i < e; ++i) {
+                uint8_t* const row = D_out + static_cast<size_t>(i) * pitch;
+                d_p0[i] = row; d_p1[i] = row + H; d_p2[i] = row + tw; d_p3[i] = row + H + tw;
+            }
+            for (uint32_t k = 0u; k < n; ++k) {
+                const uint8_t* rp[4]; load_planes(true, other[k], b, rp);
+                r_p0[k] = rp[0]; r_p1[k] = rp[1]; r_p2[k] = rp[2]; r_p3[k] = rp[3];
+            }
+            if constexpr (Traits::kTier == Tier::Tier16) {
+                kt.matmul_gf16(PlaneRows{{d_p0, d_p1, nullptr, nullptr}, 0u}, e,
+                               ConstPlaneRows{{r_p0, r_p1, nullptr, nullptr}, 0u}, n, res_mat, 0u, tw, true);
+                kt.matmul_gf16(PlaneRows{{d_p2, d_p3, nullptr, nullptr}, 0u}, e,
+                               ConstPlaneRows{{r_p2, r_p3, nullptr, nullptr}, 0u}, n, res_mat, 0u, tw, true);
+            } else {
+                kt.matmul_gf32(PlaneRows{{d_p0, d_p1, d_p2, d_p3}, 0u}, e,
+                               ConstPlaneRows{{r_p0, r_p1, r_p2, r_p3}, 0u}, n, res_mat, 0u, tw, true);
+            }
+        }
+
+        // 6e. Final output scaling D_{l_j} = g[j] * out[j] directly to out_src_ptrs[L0[j]].
+        for (uint32_t j = 0u; j < e; ++j) {
+            uint8_t* const out_pkt = ctx.out_src_ptrs[ctx.L0[j]] + b;
+            const uint8_t* const row = D_out + static_cast<size_t>(j) * pitch;
+            if constexpr (Traits::kTier == Tier::Tier16) {
+                kt.scale_gf16(out_pkt, out_pkt + L, row, row + H, g_vec[j], tw);
+                kt.scale_gf16(out_pkt + size_t{2u} * L, out_pkt + size_t{3u} * L,
+                              row + tw, row + H + tw, g_vec[j], tw);
+            } else {
+                uint8_t* const dp[4] = {out_pkt, out_pkt + L, out_pkt + size_t{2u} * L, out_pkt + size_t{3u} * L};
+                const uint8_t* const ss[4] = {row, row + H, row + tw, row + H + tw};
+                kt.scale_gf32(dp, ss, g_vec[j], tw);
+            }
+        }
+    }
+
+    detail::fountain_diag_inc(detail::kDiagUnsplitGrid);
+    return true;
+}
+
 template <typename Traits>
 [[nodiscard]] Status dispatch_tier_decode(DecodeContext& ctx,
                                           FountainDecodeRegime regime,
                                           bool complete_block_fastpath) noexcept {
+    if constexpr (Traits::kTier == Tier::Tier16 || Traits::kTier == Tier::Tier32) {
+        if (!complete_block_fastpath && try_decode_unsplit_aligned_grid<Traits>(ctx)) {
+            return Status::Ok;
+        }
+    }
     switch (regime) {
         case FountainDecodeRegime::RegimeA_Direct:
             return decode_regime_a_direct<Traits>(ctx);
