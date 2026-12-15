@@ -339,6 +339,38 @@ set(_serval_c_exported_symbols
     ${_serval_c_v2_exported_symbols}
 )
 
+# Streaming-only C ABI export subset (when SERVAL_STREAM_ONLY=ON):
+# preserves all 16 common + 67 v1 stream + 19 v2 symbols = exact 102 symbols
+# (omitting all 117 v1 fountain symbols while keeping the full 219-symbol header/manifest
+# parity gate intact below).
+set(_serval_c_stream_only_exported_symbols "")
+foreach(_sym IN LISTS _serval_c_v1_exported_symbols)
+    if(NOT _sym MATCHES "^(serval_fountain_|serval_random_repair_index_)")
+        list(APPEND _serval_c_stream_only_exported_symbols "${_sym}")
+    endif()
+endforeach()
+list(APPEND _serval_c_stream_only_exported_symbols ${_serval_c_v2_exported_symbols})
+list(LENGTH _serval_c_stream_only_exported_symbols _serval_c_so_cnt)
+if(NOT _serval_c_so_cnt EQUAL 102)
+    message(FATAL_ERROR
+        "Streaming-only C ABI subset must contain exact 102 symbols (found ${_serval_c_so_cnt})")
+endif()
+if(SERVAL_STREAM_ONLY)
+    set(_serval_c_active_exported_symbols ${_serval_c_stream_only_exported_symbols})
+else()
+    set(_serval_c_active_exported_symbols ${_serval_c_exported_symbols})
+endif()
+
+if(DEFINED _serval_v2_fountain_enabled)
+    set(_serval_c_v2_fountain_enabled ${_serval_v2_fountain_enabled})
+else()
+    if(SERVAL_STREAM_ONLY)
+        set(_serval_c_v2_fountain_enabled OFF)
+    else()
+        set(_serval_c_v2_fountain_enabled ${SERVAL_ENABLE_V2_FOUNTAIN})
+    endif()
+endif()
+
 # Configure-time parity check: strip comments & preprocessor lines, validate EVERY
 # SERVAL_C_API declaration matches `SERVAL_CALL serval_*(...)`, enforce v1 + Wave-2
 # + Wave-B3D + Wave-C2.5 + Wave-C4 + Wave-D count (200), and verify 1:1 equality with _serval_c_exported_symbols.
@@ -714,10 +746,16 @@ string(JOIN " " _serval_c_pc_sys_libs_private ${_serval_c_pc_sys_priv_list})
 # ============================================================================
 # Static C ABI Wrapper Target: serval_c (libserval.a / serval_static.lib)
 # ============================================================================
-add_library(serval_c STATIC
+set(_serval_c_wrapper_sources
     src/serval_c.cpp
+    src/serval_c_stream.cpp
     src/serval_v2_c.cpp
 )
+if(NOT SERVAL_STREAM_ONLY)
+    list(APPEND _serval_c_wrapper_sources src/serval_c_fountain.cpp)
+endif()
+
+add_library(serval_c STATIC ${_serval_c_wrapper_sources})
 add_library(serval::serval_c ALIAS serval_c)
 
 if(WIN32)
@@ -746,7 +784,8 @@ target_compile_definitions(serval_c
         SERVAL_C_STATIC
     PRIVATE
         ${CHEETAH_RATELESS_ISA_DEFINES}
-        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+        SERVAL_STREAM_ONLY=$<BOOL:${SERVAL_STREAM_ONLY}>
+        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
 )
 target_compile_options(serval_c PRIVATE
@@ -768,10 +807,7 @@ endif()
 # Shared C ABI Library Target: serval_shared (libserval.so / libserval.dylib / serval.dll)
 # Self-contained; exports strictly the v1 serval_* symbol manifest.
 # ============================================================================
-add_library(serval_shared SHARED
-    src/serval_c.cpp
-    src/serval_v2_c.cpp
-)
+add_library(serval_shared SHARED ${_serval_c_wrapper_sources})
 add_library(serval::serval_shared ALIAS serval_shared)
 
 target_compile_features(serval_shared PRIVATE cxx_std_20)
@@ -812,7 +848,8 @@ target_compile_definitions(serval_shared
     PRIVATE
         SERVAL_C_BUILDING_SHARED
         ${CHEETAH_RATELESS_ISA_DEFINES}
-        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+        SERVAL_STREAM_ONLY=$<BOOL:${SERVAL_STREAM_ONLY}>
+        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
 )
 target_compile_options(serval_shared PRIVATE
@@ -829,7 +866,7 @@ target_link_libraries(serval_shared PRIVATE cheetah_rateless)
 
 if(APPLE)
     set(_serval_c_exp_content "")
-    foreach(_sym IN LISTS _serval_c_exported_symbols)
+    foreach(_sym IN LISTS _serval_c_active_exported_symbols)
         string(APPEND _serval_c_exp_content "_${_sym}\n")
     endforeach()
     string(SHA256 _serval_c_exp_sha "${_serval_c_exp_content}")
@@ -848,7 +885,7 @@ if(APPLE)
 elseif(UNIX)
     set(_serval_c_ver_file "${CMAKE_CURRENT_BINARY_DIR}/serval_c.ver")
     set(_serval_c_ver_content "{\n  global:\n")
-    foreach(_sym IN LISTS _serval_c_exported_symbols)
+    foreach(_sym IN LISTS _serval_c_active_exported_symbols)
         string(APPEND _serval_c_ver_content "    ${_sym};\n")
     endforeach()
     string(APPEND _serval_c_ver_content "  local:\n    *;\n};\n")
@@ -1499,7 +1536,8 @@ if(_serval_c_build_tests)
         endif()
     endfunction()
 
-    # Opt-in Mode 2 framing unit test (StreamShortFrame F1 + StreamRelativeFrame F2)
+    if(NOT SERVAL_STREAM_ONLY)
+    # Opt-in Mode 1+2 framing unit test (StreamShortFrame F1 + StreamRelativeFrame F2 + Fountain framing)
     cheetah_rateless_add_test(test_headers tests/test_headers.cpp)
 
     # Shared-library C++20 adversarial test (verifies libserval.so symbol export & runtime)
@@ -1538,6 +1576,8 @@ if(_serval_c_build_tests)
     add_executable(test_c_api_whitebox
         tests/test_c_api.cpp
         src/serval_c.cpp
+        src/serval_c_stream.cpp
+        src/serval_c_fountain.cpp
     )
     set_target_properties(test_c_api_whitebox PROPERTIES
         CXX_STANDARD 20
@@ -1546,6 +1586,7 @@ if(_serval_c_build_tests)
     )
     target_include_directories(test_c_api_whitebox PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     target_compile_definitions(test_c_api_whitebox PRIVATE
         SERVAL_C_STATIC
@@ -1560,6 +1601,7 @@ if(_serval_c_build_tests)
     )
     target_link_libraries(test_c_api_whitebox PRIVATE cheetah_rateless Threads::Threads)
     add_test(NAME test_c_api_whitebox COMMAND test_c_api_whitebox)
+    endif()
 
     set(_serval_c_smoke_src "${CMAKE_CURRENT_BINARY_DIR}/test_c_api_c_smoke.c")
     set(_serval_c_smoke_code "#include \"serval/serval_c.h\"
@@ -2684,6 +2726,79 @@ int main(void) {
     return 0;
 }
 ")
+    if(SERVAL_STREAM_ONLY)
+        set(_serval_c_smoke_code "#include \"serval/serval_c.h\"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    serval_stream_config_t scfg;
+    serval_stream_encoder_t* enc = NULL;
+    serval_stream_decoder_t* dec = NULL;
+    serval_thread_pool_t* pool = NULL;
+    uint8_t src[8][64];
+    uint8_t rep[256];
+    uint8_t rec[64];
+    serval_stream_repair_header_t rhdr;
+    uint64_t rseq = 0u;
+    size_t rwritten = 0u;
+    size_t i = 0u;
+    size_t j = 0u;
+
+    if (serval_abi_version() != SERVAL_C_ABI_VERSION) return 1;
+    if (serval_version_string() == NULL) return 2;
+    if (serval_active_isa_name() == NULL) return 3;
+    if (serval_thread_pool_create(2u, &pool) != SERVAL_STATUS_OK || pool == NULL) return 4;
+    if (serval_thread_pool_num_threads(pool) != 2u) {
+        (void)serval_thread_pool_destroy(pool);
+        return 5;
+    }
+
+    serval_stream_config_default(&scfg);
+    scfg.packet_bytes = 64u;
+    scfg.window_size = 16u;
+    scfg.parity_field = SERVAL_STREAM_PARITY_GF16;
+    if (serval_stream_encoder_create_with_pool(&scfg, pool, &enc) != SERVAL_STATUS_OK) return 6;
+    if (serval_stream_decoder_create_with_pool(&scfg, NULL, NULL, pool, &dec) != SERVAL_STATUS_OK) return 7;
+
+    for (i = 0u; i < 8u; ++i) {
+        for (j = 0u; j < 64u; ++j) {
+            src[i][j] = (uint8_t)((i * 37u + j * 13u + 5u) & 0xFFu);
+        }
+        if (serval_stream_encoder_add_source_packet(enc, (uint64_t)i, src[i], 64u) != SERVAL_STATUS_OK) return 8;
+        if (i != 3u) {
+            if (serval_stream_decoder_add_source_packet(dec, (uint64_t)i, src[i], 64u) != SERVAL_STATUS_OK) return 9;
+        }
+    }
+    if (serval_stream_encoder_emit_repair(enc, rep, sizeof(rep), &rhdr) != SERVAL_STATUS_OK) return 10;
+    if (serval_stream_decoder_add_repair_packet(dec, &rhdr, rep, serval_stream_encoder_repair_wire_bytes(enc)) != SERVAL_STATUS_OK) return 11;
+    if (serval_stream_decoder_recovered_count(dec) != 1u) return 12;
+    if (serval_stream_decoder_pop_recovered(dec, &rseq, rec, sizeof(rec), &rwritten) != SERVAL_STATUS_OK) return 13;
+    if (rseq != 3u || rwritten != 64u || memcmp(rec, src[3], 64u) != 0) return 14;
+
+    (void)serval_stream_decoder_destroy(dec);
+    (void)serval_stream_encoder_destroy(enc);
+    (void)serval_thread_pool_destroy(pool);
+
+    /* v2 stream & unsupported v2 fountain check */
+    {
+        serval_v2_options_t v2opts;
+        size_t ews_sz = 0u;
+        if (serval_stream_v2_config_default(&v2opts, SERVAL_WIRE_V2_STREAM_R4) != SERVAL_STATUS_OK) return 15;
+        if (serval_stream_v2_encoder_workspace_bytes(&v2opts, &ews_sz) != SERVAL_STATUS_OK || ews_sz == 0u) return 16;
+        if (serval_fountain_v2_config_default(&v2opts, SERVAL_WIRE_V2_BLOCK_PC) != SERVAL_STATUS_UNSUPPORTED) return 17;
+    }
+
+    printf(\"serval C stream-only smoke: PASS (abi=%u, ver=%s, isa=%s)\\n\",
+           (unsigned)serval_abi_version(), serval_version_string(), serval_active_isa_name());
+    return 0;
+}
+")
+    endif()
     file(CONFIGURE
         OUTPUT "${_serval_c_smoke_src}"
         CONTENT "@_serval_c_smoke_code@"
@@ -2786,7 +2901,7 @@ int main(void) {
             LINKER_LANGUAGE C
         )
         target_compile_definitions(test_serval_v2_abi_c99 PRIVATE
-            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
             SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
         )
         target_compile_options(test_serval_v2_abi_c99 PRIVATE
@@ -2805,7 +2920,7 @@ int main(void) {
             LINKER_LANGUAGE C
         )
         target_compile_definitions(test_serval_v2_abi_c99_shared PRIVATE
-            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
             SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
         )
         target_compile_options(test_serval_v2_abi_c99_shared PRIVATE
@@ -2826,7 +2941,7 @@ int main(void) {
                 LINKER_LANGUAGE C
             )
             target_compile_definitions(test_serval_v2_abi_c99_short_enums PRIVATE
-                SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+                SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
                 SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
             )
             target_compile_options(test_serval_v2_abi_c99_short_enums PRIVATE
@@ -2963,6 +3078,7 @@ int main(void) {
         _serval_c_append_meta(_serval_c_meta_txt _serval_meta_parent_binary_dir "${CMAKE_CURRENT_BINARY_DIR}")
         _serval_c_append_meta(_serval_c_meta_txt _serval_meta_stage_base "${CMAKE_CURRENT_BINARY_DIR}/_test_pure_c_install")
         _serval_c_append_meta(_serval_c_meta_txt _serval_meta_smoke_src "${_serval_c_smoke_src}")
+        _serval_c_append_meta(_serval_c_meta_txt _serval_meta_stream_only "${SERVAL_STREAM_ONLY}")
         _serval_c_append_meta(_serval_c_meta_txt _serval_meta_generator "${CMAKE_GENERATOR}")
         _serval_c_append_meta(_serval_c_meta_txt _serval_meta_platform "${CMAKE_GENERATOR_PLATFORM}")
         _serval_c_append_meta(_serval_c_meta_txt _serval_meta_toolset "${CMAKE_GENERATOR_TOOLSET}")
@@ -3932,6 +4048,7 @@ if(NOT _serval_meta_toolchain STREQUAL "")
             -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF
             -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF
             -DCHEETAH_RATELESS_INSTALL=ON
+            "-DSERVAL_STREAM_ONLY=${_serval_meta_stream_only}"
             "-DCMAKE_INSTALL_PREFIX=${_pfx_real}"
             -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_INSTALL_INCLUDEDIR=include
@@ -3954,6 +4071,7 @@ else()
             -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF
             -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF
             -DCHEETAH_RATELESS_INSTALL=ON
+            "-DSERVAL_STREAM_ONLY=${_serval_meta_stream_only}"
             "-DCMAKE_INSTALL_PREFIX=${_pfx_real}"
             -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_INSTALL_INCLUDEDIR=include

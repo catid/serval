@@ -245,6 +245,7 @@ private:
 // Serval v1 Mode 1 Fountain Training (Disjoint from K=1024 @ 1408 B holdout)
 // ============================================================================
 
+#if !defined(SERVAL_STREAM_ONLY) || !SERVAL_STREAM_ONLY
 void train_v1_mode1_case(uint32_t K,
                          size_t S,
                          uint32_t loss_count,
@@ -397,6 +398,8 @@ void train_v1_mode1_case(uint32_t K,
 // ============================================================================
 // Serval v1 Mode 2 Sliding-Window Stream Training
 // ============================================================================
+
+#endif  // !SERVAL_STREAM_ONLY
 
 void train_v1_mode2_case(uint32_t W, size_t S, serval::StreamParityField field, bool smoke, uint64_t seed) {
     using namespace serval;
@@ -916,6 +919,7 @@ void run_driver_a(bool smoke) {
                                         tier == SERVAL_ISA_AVX512_GFNI);
 
         // 1. Serval v1 Mode 1 Fountain (all tiers -> hits all 7 SIMD kernel leaves + FWHT!)
+#if !defined(SERVAL_STREAM_ONLY) || !SERVAL_STREAM_ONLY
         // Tier 1 (GF8, K=64 & K=256 Regime A/B + FWHT mod255)
         train_v1_mode1_case(64u, 512u, 16u, 0u, 1u, true, true, tseed ^ 0x01u);
         train_v1_mode1_case(256u, 512u, 128u, 0u, 1u, false, false, tseed ^ 0x02u);
@@ -926,6 +930,7 @@ void run_driver_a(bool smoke) {
         }
         // Tier 3 (GF32, Regime C scattered @ coord >= 1,000,000, k_s > 32)
         train_v1_mode1_case(128u, 512u, 48u, 1000000u, 257u, false, false, tseed ^ 0x05u);
+#endif
 
         // 2. Serval v1 Mode 2 Stream (GF16 + GF32 across all tiers)
         train_v1_mode2_case(64u, 256u, serval::StreamParityField::GF16, smoke, tseed ^ 0x10u);
@@ -1044,6 +1049,7 @@ void run_driver_b(uint32_t num_threads, bool smoke, bool enforce_standalone_cap)
     if (num_threads > 16u) num_threads = 16u;
 
     // 1. Serval v1 parallel Mode-1 with ThreadPool (K=2048 @ S=2048 B -> ~20 MiB)
+#if !defined(SERVAL_STREAM_ONLY) || !SERVAL_STREAM_ONLY
     {
         const uint32_t K = 2048u;
         const size_t S = 2048u;
@@ -1096,6 +1102,7 @@ void run_driver_b(uint32_t num_threads, bool smoke, bool enforce_standalone_cap)
         PGO_CHECK_CPP_OK(dec.decode(out_ptrs.data(), pfn));
         PGO_CHECK(std::memcmp(out_flat.data(), src_flat.data(), src_flat.size()) == 0);
     }
+#endif
 
     // 2. Concurrent independent v1 diode + v2 BLOCK_PC / STREAM_R4 / STREAM_T32 workers
     std::vector<std::thread> workers;
@@ -1104,8 +1111,10 @@ void run_driver_b(uint32_t num_threads, bool smoke, bool enforce_standalone_cap)
     for (uint32_t tid = 0u; tid < num_threads; ++tid) {
         workers.emplace_back([tid, smoke, host_isa]() {
             const uint64_t wseed = kSeedBase ^ UINT64_C(0xB100) ^ (static_cast<uint64_t>(tid) << 12);
+#if !defined(SERVAL_STREAM_ONLY) || !SERVAL_STREAM_ONLY
             // v1 optical-diode style block stream (K=256 @ S=1024 B)
             train_v1_mode1_case(256u, 1024u, 64u, 0u, 1u, false, false, wseed ^ 0x01u);
+#endif
             // v2 R4 stream + T32 stream
             train_v2_r4_m2(host_isa, 128u, 1024u, SERVAL_V2_LAW_DEFAULT, 0u, 4u, 5u,
                            false, smoke, wseed ^ 0x02u);

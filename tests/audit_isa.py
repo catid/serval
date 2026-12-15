@@ -187,6 +187,86 @@ VALID_TIERS = frozenset({
 })
 
 
+# ARMv8.0-A baseline NEON forbidden extensions (SHA3 / Crypto / PMULL / SVE / DotProd / I8MM / BF16 / LSE)
+ARM64_FORBIDDEN_MNEMONIC_RE = re.compile(
+    r"^(?:eor3|bcax|rax1|xar|"
+    r"aese|aesd|aesmc|aesimc|"
+    r"sha1[a-z0-9]*|sha256[a-z0-9]*|sha512[a-z0-9]*|sm3[a-z0-9]*|sm4[a-z0-9]*|"
+    r"pmull2?|"
+    r"sdot|udot|usdot|sudot|smmla|ummla|usmmla|bfdot|bfmmla|bfmlal[bt]?|bfcvt|"
+    r"while(?:lo|ls|lt|le|hi|hs|gt|ge)|ptrue|pfalse|rdvl|cnt[bhwd]|addvl|addpl|"
+    r"ld(?:add|clr|eor|set|smax|smin|umax|umin)[al]?[bh]?|"
+    r"st(?:add|clr|eor|set|smax|smin|umax|umin)l?[bh]?|"
+    r"swp[al]?[bh]?|casp?[al]?[bh]?)$"
+)
+ARM64_SVE_REG_RE = re.compile(r"\b(?:z(?:[0-9]|[12][0-9]|3[01])|p(?:[0-9]|1[0-5])|za)\.[bhsdq]\b")
+ARM64_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]{2}(?:\s*[0-9a-fA-F]{2}){3}\s+([A-Za-z][A-Za-z0-9_.]*)(.*)$")
+
+
+def find_arm64_objdump() -> Optional[str]:
+    for cand in ("llvm-objdump-20", "llvm-objdump", "aarch64-linux-gnu-objdump"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def audit_arm64_neon_object(obj_path: Path, errors: List[str], verbose: bool) -> int:
+    """Audit a single AArch64 baseline NEON ELF object for ARMv8.0-A purity,
+    zero SHA3/Crypto/PMULL/SVE/LSE extensions, zero .init_array, and zero COMDAT/weak FUNC."""
+    if not obj_path.is_file():
+        errors.append(f"Requested --arm64-obj does not exist: {obj_path}")
+        return 0
+    hdr = run_cmd(["readelf", "-h", str(obj_path)])
+    if "AArch64" not in hdr:
+        errors.append(f"Requested --arm64-obj is not an AArch64 ELF object: {obj_path}")
+        return 0
+    sec = run_cmd(["readelf", "-W", "-S", str(obj_path)])
+    if ".gnu.lto" in sec or ".llvm.lto" in sec:
+        errors.append(f"LTO IR section found in ARM64 NEON object: {obj_path}")
+    if re.search(r"\.(?:init_array|ctors)\b", sec):
+        errors.append(f"Forbidden .init_array/.ctors section in ARM64 NEON object: {obj_path}")
+    grp = run_cmd(["readelf", "-W", "-g", str(obj_path)])
+    if re.search(r"COMDAT group section.*\n(?:[^\n]*\n)*?[^\n]*\.text", grp):
+        errors.append(f"Executable .text COMDAT group in ARM64 NEON object: {obj_path}")
+    syms = run_cmd(["readelf", "-W", "-s", str(obj_path)])
+    for line in syms.splitlines():
+        toks = line.split()
+        if len(toks) >= 8 and toks[3] == "FUNC" and toks[4] in ("WEAK", "UNIQUE") and toks[6] != "UND":
+            errors.append(f"Defined {toks[4]} FUNC '{toks[7]}' in ARM64 NEON object: {obj_path}")
+
+    od = find_arm64_objdump()
+    if od is None:
+        errors.append("No AArch64 disassembler found (need llvm-objdump-20, llvm-objdump, or aarch64-linux-gnu-objdump)")
+        return 0
+    dis = run_cmd([od, "-d", str(obj_path)])
+    cur_fn = "<unknown>"
+    insn_count = 0
+    bad_count = 0
+    for line in dis.splitlines():
+        sm = SYM_HDR_RE.match(line.strip())
+        if sm:
+            cur_fn = sm.group(1)
+            continue
+        im = ARM64_INSN_RE.match(line)
+        if not im:
+            continue
+        insn_count += 1
+        mnem = im.group(1).lower()
+        rest = im.group(2).lower()
+        if ARM64_FORBIDDEN_MNEMONIC_RE.match(mnem) or ARM64_SVE_REG_RE.search(rest):
+            if bad_count < 10:
+                errors.append(
+                    f"ARMv8.0-A baseline violation in {obj_path} ({cur_fn}): '{mnem}{rest.rstrip()}'"
+                )
+            bad_count += 1
+    if insn_count == 0:
+        errors.append(f"ARM64 NEON object decoded 0 instructions: {obj_path}")
+    elif verbose:
+        print(f"  [ARM64-NEON] {obj_path}: {insn_count:,} insns clean (0 EOR3/SHA3/AES/PMULL/SVE/LSE)")
+    return insn_count
+
+
 def run_cmd(cmd: Sequence[str]) -> str:
     return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
 
@@ -259,14 +339,17 @@ def is_sse4_pextrw(raw: List[int]) -> bool:
 # Manifest Extraction (CMakeLists.txt + cmake/*.cmake + serval_c.h)
 # ---------------------------------------------------------------------------
 
-def parse_tu_manifest(source_dir: Path) -> Tuple[Dict[str, str], Set[str]]:
-    """Return (normalized_source_relpath -> ISA tier, set of v2_fountain gated relpaths)."""
+def parse_tu_manifest(source_dir: Path) -> Tuple[Dict[str, str], Set[str], Set[str]]:
+    """Return (normalized_source_relpath -> ISA tier, v1_fountain_tus, v2_fountain_tus)."""
     cmake_files = [source_dir / "CMakeLists.txt"] + sorted((source_dir / "cmake").glob("*.cmake"))
     call_re = re.compile(r"cheetah_rateless_add_sources\s*\(([^)]*)\)", re.S)
     manifest: Dict[str, str] = {
         "src/serval_c.cpp": "BASELINE",
+        "src/serval_c_stream.cpp": "BASELINE",
+        "src/serval_c_fountain.cpp": "BASELINE",
         "src/serval_v2_c.cpp": "BASELINE",
     }
+    v1_fountain_tus: Set[str] = {"src/serval_c_fountain.cpp"}
     v2_fountain_tus: Set[str] = set()
 
     for cf in cmake_files:
@@ -295,7 +378,9 @@ def parse_tu_manifest(source_dir: Path) -> Tuple[Dict[str, str], Set[str]]:
                 manifest[rel] = tier
                 if "v2_fountain/" in rel or os.path.basename(rel).startswith("v2_fountain_"):
                     v2_fountain_tus.add(rel)
-    return manifest, v2_fountain_tus
+                elif "/fountain/" in f"/{rel}/" or os.path.basename(rel).startswith("fountain_"):
+                    v1_fountain_tus.add(rel)
+    return manifest, v1_fountain_tus, v2_fountain_tus
 
 
 def parse_header_c_exports(header_path: Path) -> List[str]:
@@ -835,7 +920,9 @@ def run_audit(args: argparse.Namespace) -> int:
         print(f"ERROR: build directory does not exist: {build_dir}", file=sys.stderr)
         return 2
 
-    manifest, v2_fountain_tus = parse_tu_manifest(source_dir)
+    manifest, v1_fountain_tus, v2_fountain_tus = parse_tu_manifest(source_dir)
+    stream_only_cache = detect_cmake_bool_from_cache(build_dir, "SERVAL_STREAM_ONLY")
+    stream_only = stream_only_cache is True
     v2_fountain_cache = detect_cmake_bool_from_cache(build_dir, "SERVAL_ENABLE_V2_FOUNTAIN")
     if v2_fountain_cache is None:
         print(
@@ -843,22 +930,26 @@ def run_audit(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    v2_fountain_enabled = v2_fountain_cache is True
+    v1_fountain_enabled = not stream_only
+    v2_fountain_enabled = (not stream_only) and (v2_fountain_cache is True)
     active_manifest = {
         k: v for k, v in manifest.items()
-        if v2_fountain_enabled or (k not in v2_fountain_tus)
+        if (v1_fountain_enabled or (k not in v1_fountain_tus))
+        and (v2_fountain_enabled or (k not in v2_fountain_tus))
     }
     expected_baseline = sorted(k for k, v in active_manifest.items() if v == "BASELINE")
     expected_x86_simd = sorted(k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON"))
-    if len(expected_baseline) < 13:
+    min_baseline = 13
+    min_x86_simd = 8
+    if len(expected_baseline) < min_baseline:
         print(
-            f"ERROR: expected >=13 baseline TUs in CMake manifest, parsed {len(expected_baseline)}: {expected_baseline}",
+            f"ERROR: expected >={min_baseline} baseline TUs in CMake manifest, parsed {len(expected_baseline)}: {expected_baseline}",
             file=sys.stderr,
         )
         return 2
-    if len(expected_x86_simd) < 8:
+    if len(expected_x86_simd) < min_x86_simd:
         print(
-            f"ERROR: expected >=8 x86-64 SIMD TUs in CMake manifest, parsed {len(expected_x86_simd)}: {expected_x86_simd}",
+            f"ERROR: expected >={min_x86_simd} x86-64 SIMD TUs in CMake manifest, parsed {len(expected_x86_simd)}: {expected_x86_simd}",
             file=sys.stderr,
         )
         return 2
@@ -898,6 +989,18 @@ def run_audit(args: argparse.Namespace) -> int:
         seen_obj_paths.add(obj.resolve())
         src_rel = object_source_relpath(obj)
         src_bn = os.path.basename(src_rel)
+        is_v1_fountain_obj = (
+            src_rel in v1_fountain_tus
+            or src_bn.startswith("fountain_")
+            or src_bn == "serval_c_fountain.cpp"
+            or "/fountain/" in f"/{src_rel}/"
+        )
+        if not v1_fountain_enabled and is_v1_fountain_obj:
+            errors.append(
+                f"Stale disabled v1 fountain object file present while SERVAL_STREAM_ONLY=ON "
+                f"(clean/reconfigure build dir): {obj}"
+            )
+            continue
         is_v2_fountain_obj = (
             src_rel in v2_fountain_tus
             or src_bn.startswith("v2_fountain_")
@@ -929,15 +1032,27 @@ def run_audit(args: argparse.Namespace) -> int:
     # Even when --config <CFG> narrows active object discovery, scan ALL of cheetah_rateless.dir
     # recursively when SERVAL_ENABLE_V2_FOUNTAIN=OFF so stale disabled v2_fountain .o files in
     # sibling/top-level directories can never slip past!
-    if not v2_fountain_enabled:
-        cr_dir = build_dir / "CMakeFiles" / "cheetah_rateless.dir"
-        if cr_dir.is_dir():
+    if not v2_fountain_enabled or not v1_fountain_enabled:
+        for tgt_dir_name in ("cheetah_rateless.dir", "serval_c.dir", "serval_shared.dir"):
+            cr_dir = build_dir / "CMakeFiles" / tgt_dir_name
+            if not cr_dir.is_dir():
+                continue
             for cand in sorted(cr_dir.rglob("*.o")):
                 if cand.resolve() in seen_obj_paths:
                     continue
                 cand_rel = object_source_relpath(cand)
                 cand_bn = os.path.basename(cand_rel)
-                if (
+                if not v1_fountain_enabled and (
+                    cand_rel in v1_fountain_tus
+                    or cand_bn.startswith("fountain_")
+                    or cand_bn == "serval_c_fountain.cpp"
+                    or "/fountain/" in f"/{cand_rel}/"
+                ):
+                    errors.append(
+                        f"Stale disabled v1 fountain object file present while SERVAL_STREAM_ONLY=ON "
+                        f"(clean/reconfigure build dir): {cand}"
+                    )
+                if not v2_fountain_enabled and (
                     cand_rel in v2_fountain_tus
                     or cand_bn.startswith("v2_fountain_")
                     or "/v2_fountain/" in f"/{cand_rel}/"
@@ -981,11 +1096,18 @@ def run_audit(args: argparse.Namespace) -> int:
             f"serval_c.h ({len(header_exports)}) vs cmake/c_api.cmake ({len(cmake_exports)}) "
             f"manifest drift! only_hdr={only_hdr[:5]} only_cmake={only_cm[:5]}"
         )
+    expected_so_exports = header_exports
+    if stream_only:
+        expected_so_exports = sorted(
+            s for s in header_exports
+            if not (s.startswith("serval_fountain_") and not s.startswith("serval_fountain_v2_"))
+            and not s.startswith("serval_random_repair_index_")
+        )
     shared_export_count = 0
     linked_elfs_checked = 0
     if so_path is not None:
         shared_export_count = audit_shared_library(
-            so_path, header_exports, errors, args.verbose
+            so_path, expected_so_exports, errors, args.verbose
         )
     elif args.require_shared:
         errors.append(f"Required shared library libserval.so not found under {build_dir}")
@@ -1020,7 +1142,7 @@ def run_audit(args: argparse.Namespace) -> int:
         return 1
 
     hooks_msg = f"hooks_off=verified({hooks_checked_count} artifacts)" if check_hooks_off else "hooks_off=skipped(tests_enabled)"
-    abi_msg = f"libserval.so={shared_export_count}/{len(header_exports)} exports" if so_path is not None else "libserval.so=not_built"
+    abi_msg = f"libserval.so={shared_export_count}/{len(expected_so_exports)} exports" if so_path is not None else "libserval.so=not_built"
     linked_msg = f", linked_elfs={linked_elfs_checked}" if linked_elfs_checked > 0 else ""
     print(
         f"PASS: Serval x86-64 ELF ISA audit clean ({build_dir}) — "
@@ -1036,7 +1158,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Audit Serval x86-64 ELF baseline/SIMD ISA purity, Hooks-OFF hygiene & C99 ABI."
     )
-    parser.add_argument("--build-dir", required=True, type=Path, help="CMake build directory to audit.")
+    parser.add_argument(
+        "--build-dir",
+        required=False,
+        type=Path,
+        default=None,
+        help="CMake build directory to audit (required unless only --arm64-obj is passed).",
+    )
     parser.add_argument(
         "--source-dir",
         type=Path,
@@ -1071,11 +1199,54 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         help="Additional linked x86-64 ELF executable/shared object to audit for SIMD leakage.",
     )
+    parser.add_argument(
+        "--arm64-obj",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional AArch64 baseline NEON ELF object (.o) to audit for ARMv8.0-A purity.",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Print per-object details.")
     args = parser.parse_args(argv)
 
     try:
-        return run_audit(args)
+        if args.build_dir is None:
+            if not args.arm64_obj:
+                parser.error("either --build-dir or --arm64-obj is required")
+            arm_errors: List[str] = []
+            arm_insns = 0
+            for obj_p in args.arm64_obj:
+                arm_insns += audit_arm64_neon_object(obj_p.resolve(), arm_errors, args.verbose)
+            if arm_errors:
+                print(f"FAIL: Serval ARM64 NEON audit found {len(arm_errors)} violation(s):", file=sys.stderr)
+                for err in arm_errors:
+                    print(f"  - {err}", file=sys.stderr)
+                return 1
+            print(
+                f"PASS: Serval ARMv8.0-A baseline NEON audit clean "
+                f"({len(args.arm64_obj)} obj(s), 0 EOR3/SHA3/AES/PMULL/SVE/LSE, 0 COMDAT/weak/.init_array, "
+                f"{arm_insns:,} insns scanned)."
+            )
+            return 0
+        rc = run_audit(args)
+        if rc != 0:
+            return rc
+        if args.arm64_obj:
+            arm_errors = []
+            arm_insns = 0
+            for obj_p in args.arm64_obj:
+                arm_insns += audit_arm64_neon_object(obj_p.resolve(), arm_errors, args.verbose)
+            if arm_errors:
+                print(f"FAIL: Serval ARM64 NEON audit found {len(arm_errors)} violation(s):", file=sys.stderr)
+                for err in arm_errors:
+                    print(f"  - {err}", file=sys.stderr)
+                return 1
+            print(
+                f"PASS: Serval ARMv8.0-A baseline NEON audit clean "
+                f"({len(args.arm64_obj)} obj(s), 0 EOR3/SHA3/AES/PMULL/SVE/LSE, 0 COMDAT/weak/.init_array, "
+                f"{arm_insns:,} insns scanned)."
+            )
+        return 0
     except subprocess.CalledProcessError as exc:
         print(f"ERROR: command failed ({exc.returncode}): {' '.join(exc.cmd)}", file=sys.stderr)
         if exc.output:

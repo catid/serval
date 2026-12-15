@@ -358,9 +358,15 @@ endif()
 # ----------------------------------------------------------------------------
 # Fuzz-Instrumented Static C ABI Wrapper
 # ----------------------------------------------------------------------------
-if(_serval_fuzz_has_fountain AND _serval_fuzz_has_stream AND
+if(_serval_fuzz_has_stream AND (_serval_fuzz_has_fountain OR SERVAL_STREAM_ONLY) AND
    EXISTS "${_serval_fuzz_root}/src/serval_c.cpp")
-    set(_serval_fuzz_c_sources "${_serval_fuzz_root}/src/serval_c.cpp")
+    set(_serval_fuzz_c_sources
+        "${_serval_fuzz_root}/src/serval_c.cpp"
+        "${_serval_fuzz_root}/src/serval_c_stream.cpp"
+    )
+    if(_serval_fuzz_has_fountain AND EXISTS "${_serval_fuzz_root}/src/serval_c_fountain.cpp")
+        list(APPEND _serval_fuzz_c_sources "${_serval_fuzz_root}/src/serval_c_fountain.cpp")
+    endif()
     if(EXISTS "${_serval_fuzz_root}/src/serval_v2_c.cpp")
         list(APPEND _serval_fuzz_c_sources "${_serval_fuzz_root}/src/serval_v2_c.cpp")
     endif()
@@ -383,7 +389,8 @@ if(_serval_fuzz_has_fountain AND _serval_fuzz_has_stream AND
             SERVAL_C_STATIC
         PRIVATE
             ${_serval_fuzz_core_defs}
-            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+            SERVAL_STREAM_ONLY=$<BOOL:${SERVAL_STREAM_ONLY}>
+            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_v2_fountain_enabled}>
             SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
     target_compile_options(serval_fuzz_c PRIVATE
@@ -461,7 +468,9 @@ if(_serval_fuzz_has_stream)
 endif()
 
 if(TARGET serval_fuzz_c)
-    _serval_add_fuzzer(fuzz_c_api fuzz/fuzz_c_api.cpp serval_fuzz_c serval_fuzz_core)
+    if(_serval_fuzz_has_fountain)
+        _serval_add_fuzzer(fuzz_c_api fuzz/fuzz_c_api.cpp serval_fuzz_c serval_fuzz_core)
+    endif()
     _serval_add_fuzzer(fuzz_v2_stream fuzz/fuzz_v2_stream.cpp serval_fuzz_c serval_fuzz_core)
 endif()
 

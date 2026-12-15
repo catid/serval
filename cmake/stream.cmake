@@ -57,15 +57,44 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/t64_stream.cpp")
     )
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_scalar.cpp")
+    cheetah_rateless_add_sources(ISA BASELINE
+        src/internal/v2_stream/v2_stream_scalar.cpp
+    )
+endif()
+
 if(CHEETAH_RATELESS_ARCH_X86_64)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_ssse3.cpp")
+        cheetah_rateless_add_sources(ISA SSSE3
+            src/internal/v2_stream/v2_stream_ssse3.cpp
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_avx2.cpp")
+        cheetah_rateless_add_sources(ISA AVX2
+            src/internal/v2_stream/v2_stream_avx2.cpp
+        )
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp")
         cheetah_rateless_add_sources(ISA AVX2_GFNI
             src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_avx512.cpp")
+        cheetah_rateless_add_sources(ISA AVX512
+            src/internal/v2_stream/v2_stream_avx512.cpp
+        )
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp")
         cheetah_rateless_add_sources(ISA AVX512_GFNI
             src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp
+        )
+    endif()
+endif()
+
+if(CHEETAH_RATELESS_ARCH_ARM64)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_neon.cpp")
+        cheetah_rateless_add_sources(ISA NEON
+            src/internal/v2_stream/v2_stream_neon.cpp
         )
     endif()
 endif()
@@ -92,15 +121,29 @@ if(CHEETAH_RATELESS_BUILD_TESTS AND BUILD_TESTING AND
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
     target_compile_definitions(test_serval_v2_stream PRIVATE
-        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_v2_fountain_enabled}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
     if(CHEETAH_RATELESS_ARCH_X86_64)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/kernels/kernels_ssse3.cpp")
+            target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_SSSE3_KERNELS=1)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/kernels/kernels_avx2.cpp")
+            target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_AVX2_KERNELS=1)
+        endif()
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/kernels/kernels_avx2_gfni.cpp")
             target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS=1)
         endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/kernels/kernels_avx512.cpp")
+            target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_AVX512_KERNELS=1)
+        endif()
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/kernels/kernels_avx512_gfni.cpp")
             target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS=1)
+        endif()
+    endif()
+    if(CHEETAH_RATELESS_ARCH_ARM64)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/kernels/kernels_neon.cpp")
+            target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_NEON_KERNELS=1)
         endif()
     endif()
     target_compile_options(test_serval_v2_stream PRIVATE

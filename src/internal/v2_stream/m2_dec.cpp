@@ -3,7 +3,7 @@
 
 #include "internal/cheetah_compiler.hpp"
 #include "internal/v2_stream/m2_dec.hpp"
-#include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
+#include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
 
 #include <cstring>
 #include <limits>
@@ -255,21 +255,8 @@ inline void fast_scale_gf32(const serval::KernelTable& kt,
                             const uint8_t* src,
                             uint32_t coeff,
                             size_t coded_bytes) noexcept {
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-    if (kt.isa == serval::IsaLevel::Avx512Gfni) {
-        const uint8_t* srcs[1] = {src};
-        stream_dot_gf32_1dst_avx512_gfni(dst, srcs, &coeff, 1u, coded_bytes, /*accumulate=*/false);
-        return;
-    }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-    if (kt.isa == serval::IsaLevel::Avx2Gfni) {
-        const uint8_t* srcs[1] = {src};
-        stream_dot_gf32_1dst_avx2_gfni(dst, srcs, &coeff, 1u, coded_bytes, /*accumulate=*/false);
-        return;
-    }
-#endif
-    packet_scale_gf32(kt, dst, src, coeff, coded_bytes);
+    const uint8_t* srcs[1] = {src};
+    dispatch_stream_dot_gf32_1dst(kt.isa, dst, srcs, &coeff, 1u, coded_bytes, /*accumulate=*/false);
 }
 
 inline void batch_matmul_gf16(const serval::KernelTable& kt,
@@ -283,24 +270,8 @@ inline void batch_matmul_gf16(const serval::KernelTable& kt,
     if (num_dst == 0u || num_src == 0u) {
         return;
     }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-    if (num_dst == 1u && kt.isa == serval::IsaLevel::Avx512Gfni) {
-        stream_dot_gf16_1dst_avx512_gfni(dsts[0], srcs, mat_row_major, num_src, coded_bytes, accumulate);
-        return;
-    }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-    if (num_dst == 1u && kt.isa == serval::IsaLevel::Avx2Gfni) {
-        stream_dot_gf16_1dst_avx2_gfni(dsts[0], srcs, mat_row_major, num_src, coded_bytes, accumulate);
-        return;
-    }
-#endif
-    if (num_dst == 1u && num_src == 1u) {
-        if (accumulate) {
-            packet_mul_add_gf16(kt, dsts[0], srcs[0], mat_row_major[0], coded_bytes);
-        } else {
-            packet_scale_gf16(kt, dsts[0], srcs[0], mat_row_major[0], coded_bytes);
-        }
+    if (num_dst == 1u) {
+        dispatch_stream_dot_gf16_1dst(kt.isa, dsts[0], srcs, mat_row_major, num_src, coded_bytes, accumulate);
         return;
     }
     const size_t half = coded_bytes >> 1u;
@@ -316,55 +287,7 @@ void batch_matmul_gf32_1dst(const serval::KernelTable& kt,
                             const uint32_t* coeffs,
                             size_t coded_bytes,
                             bool accumulate) noexcept {
-    if (num_src == 0u) {
-        if (!accumulate) {
-            std::memset(dst, 0, coded_bytes);
-        }
-        return;
-    }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-    if (kt.isa == serval::IsaLevel::Avx512Gfni) {
-        stream_dot_gf32_1dst_avx512_gfni(dst, srcs, coeffs, num_src, coded_bytes, accumulate);
-        return;
-    }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-    if (kt.isa == serval::IsaLevel::Avx2Gfni) {
-        stream_dot_gf32_1dst_avx2_gfni(dst, srcs, coeffs, num_src, coded_bytes, accumulate);
-        return;
-    }
-#endif
-    if (num_src == 1u) {
-        if (accumulate) {
-            packet_mul_add_gf32(kt, dst, srcs[0], coeffs[0], coded_bytes);
-        } else {
-            packet_scale_gf32(kt, dst, srcs[0], coeffs[0], coded_bytes);
-        }
-        return;
-    }
-    const size_t q = coded_bytes >> 2u;
-    uint8_t* d0[1] = {dst};
-    uint8_t* d1[1] = {dst + 2u * q};
-    uint8_t* d2[1] = {dst + q};
-    uint8_t* d3[1] = {dst + 3u * q};
-    const serval::PlaneRows dst_pr = serval::make_plane_rows4(d0, d1, d2, d3);
-
-    for (uint32_t off = 0u; off < num_src; off += 32u) {
-        const uint32_t cnt = (num_src - off > 32u) ? 32u : (num_src - off);
-        const uint8_t* s0[32];
-        const uint8_t* s1[32];
-        const uint8_t* s2[32];
-        const uint8_t* s3[32];
-        for (uint32_t j = 0u; j < cnt; ++j) {
-            const uint8_t* p = srcs[off + j];
-            s0[j] = p;
-            s1[j] = p + 2u * q;
-            s2[j] = p + q;
-            s3[j] = p + 3u * q;
-        }
-        kt.matmul_gf32(dst_pr, 1u, serval::make_const_plane_rows4(s0, s1, s2, s3), cnt,
-                       coeffs + off, 0u, q, accumulate || (off > 0u));
-    }
+    dispatch_stream_dot_gf32_1dst(kt.isa, dst, srcs, coeffs, num_src, coded_bytes, accumulate);
 }
 
 void batch_matmul_gf32_1src(const serval::KernelTable& kt,
@@ -374,55 +297,27 @@ void batch_matmul_gf32_1src(const serval::KernelTable& kt,
                             const uint32_t* coeffs,
                             size_t coded_bytes,
                             bool accumulate) noexcept {
-    if (num_dst == 0u) {
-        return;
-    }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-    if (kt.isa == serval::IsaLevel::Avx512Gfni) {
-        stream_mul_add_gf32_1src_avx512_gfni(dsts, num_dst, src, coeffs, coded_bytes, accumulate);
-        return;
-    }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-    if (kt.isa == serval::IsaLevel::Avx2Gfni) {
-        stream_mul_add_gf32_1src_avx2_gfni(dsts, num_dst, src, coeffs, coded_bytes, accumulate);
-        return;
-    }
-#endif
-    if (num_dst == 1u) {
-        if (accumulate) {
-            packet_mul_add_gf32(kt, dsts[0], src, coeffs[0], coded_bytes);
-        } else {
-            packet_scale_gf32(kt, dsts[0], src, coeffs[0], coded_bytes);
-        }
-        return;
-    }
-    const size_t q = coded_bytes >> 2u;
-    const uint8_t* s0[1] = {src};
-    const uint8_t* s1[1] = {src + 2u * q};
-    const uint8_t* s2[1] = {src + q};
-    const uint8_t* s3[1] = {src + 3u * q};
-    const serval::ConstPlaneRows src_pr = serval::make_const_plane_rows4(s0, s1, s2, s3);
-
-    for (uint32_t off = 0u; off < num_dst; off += 32u) {
-        const uint32_t cnt = (num_dst - off > 32u) ? 32u : (num_dst - off);
-        uint8_t* d0[32];
-        uint8_t* d1[32];
-        uint8_t* d2[32];
-        uint8_t* d3[32];
-        for (uint32_t r = 0u; r < cnt; ++r) {
-            uint8_t* p = dsts[off + r];
-            d0[r] = p;
-            d1[r] = p + 2u * q;
-            d2[r] = p + q;
-            d3[r] = p + 3u * q;
-        }
-        kt.matmul_gf32(serval::make_plane_rows4(d0, d1, d2, d3), cnt, src_pr, 1u,
-                       coeffs + off, 0u, q, accumulate);
-    }
+    dispatch_stream_mul_add_gf32_1src(kt.isa, dsts, num_dst, src, coeffs, coded_bytes, accumulate);
 }
 
 }  // namespace
+
+// Compact 72 B counter block inside M2Decoder (replaces 16 B of dead stats padding so
+// sizeof(M2Decoder) stays exact +0 B on both 64-bit [832 B] and 32-bit [704 B]!).
+struct M2DecCounters {
+    uint64_t cache_patches = 0u;
+    uint64_t cache_rebuilds = 0u;
+    uint64_t backward_endpoints = 0u;
+    uint64_t inconsistent_rejected = 0u;
+    uint64_t dependent_repairs = 0u;
+    uint64_t projected_vars = 0u;
+    uint64_t total_recovered = 0u;
+    uint32_t late_free_sources = 0u;
+    uint32_t late_piv_sources = 0u;
+    uint32_t horizon_staged = 0u;
+    uint32_t horizon_replayed = 0u;
+};
+static_assert(sizeof(M2DecCounters) == 72u);
 
 // Grouped by descending alignment so sizeof(M2Decoder) stays exact +0 B across ALL 6 ABIs:
 //   - LP64 / LLP64 / AArch64: 832 B (<= 832 B CP1)
@@ -431,7 +326,7 @@ struct alignas(64) M2Decoder {
     // 8-byte aligned scalars, bitsets & embedded structs.
     uint64_t magic = 0u;
     serval_v2_options_t opts{};
-    M2DecStats stats{};
+    M2DecCounters stats{};
     uint64_t active_piv_mask[kMaxUWords]{};
     uint64_t free_piv_mask[kMaxUWords]{};
     uint64_t active_var_mask[kMaxVWords]{};
@@ -443,6 +338,7 @@ struct alignas(64) M2Decoder {
     uint64_t cache_lo = 0u;
     uint64_t cache_hi = 0u;
     uint64_t ring_anchor_seq = 0u;
+    uint64_t def_active_mask = 0u;
 
     // Pointer / size_t fields (8 B on 64-bit, 4 B on 32-bit).
     const serval::KernelTable* kt = nullptr;
@@ -504,7 +400,14 @@ struct alignas(64) M2Decoder {
     bool min_active_seq_valid = true;
     bool transient_pinned = false;
     bool cache_valid = false;
+    // Opt-in M2-LAZY-HORIZON state (4 B inside existing header tail padding -> +0 B WS!).
+    bool lazy_horizon_enabled = false;
+    uint8_t obs_reorder_lag = 0u;
+    uint8_t horizon_staged_count = 0u;
+    uint8_t horizon_max_staged = 0u;
 };
+static_assert((sizeof(void*) == 8u) ? (sizeof(M2Decoder) == 832u) : (sizeof(M2Decoder) <= 704u),
+              "M2Decoder header size must remain exact +0 B across 64-bit and 32-bit ABIs");
 
 namespace {
 
@@ -884,7 +787,11 @@ inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch) noexcept 
     dec->cache_mom_origin = 0u;
     dec->ring_anchor_seq = 0u;
     dec->ring_anchor_slot = 0u;
-    dec->stats = M2DecStats{};
+    dec->def_active_mask = 0u;
+    dec->obs_reorder_lag = 0u;
+    dec->horizon_staged_count = 0u;
+    dec->horizon_max_staged = 0u;
+    dec->stats = M2DecCounters{};
 }
 
 void unlink_pivot_row(M2Decoder* dec,
@@ -1027,20 +934,7 @@ inline void set_cache_folded_mode(M2Decoder* dec, bool want_folded) noexcept {
     const size_t S = dec->coded_bytes;
     for (uint32_t a = 0u; a < dec->r4.A; ++a) {
         uint8_t* const cls = dec->cache_data + static_cast<size_t>(a * 5u) * S;
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-        if (dec->kt->isa == serval::IsaLevel::Avx512Gfni) {
-            stream_r4_fold_class_gf8_avx512_gfni(cls, 5u, rp, S);
-            continue;
-        }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-        if (dec->kt->isa == serval::IsaLevel::Avx2Gfni) {
-            stream_r4_fold_class_gf8_avx2_gfni(cls, 5u, rp, S);
-            continue;
-        }
-#endif
-        (void)cls;
-        (void)rp;
+        dispatch_stream_r4_fold_class_gf8(dec->kt->isa, cls, 5u, rp, S);
     }
     dec->cache_folded = want_folded;
 }
@@ -1110,8 +1004,7 @@ void evaluate_cache_for_repair(M2Decoder* dec,
     }
 
     bool used_fused = false;
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-    if (dec->kt->isa == serval::IsaLevel::Avx512Gfni && A <= 255u) {
+    if (A <= 255u) {
         uint16_t w16_all[256];
         const uint32_t j_step = mod65535_u32(j_r * step_L);
         uint32_t exp_ja = 0u;
@@ -1125,39 +1018,14 @@ void evaluate_cache_for_repair(M2Decoder* dec,
             for (uint32_t a = 0u; a < A; ++a) {
                 f_ptrs[a] = cache_base + static_cast<size_t>(a * 5u + h_r) * S;
             }
-            stream_dot_gf16_1dst_avx512_gfni(out_known_sum, f_ptrs, w16_all, A, S, /*accumulate=*/false);
+            dispatch_stream_dot_gf16_1dst(dec->kt->isa, out_known_sum, f_ptrs, w16_all, A, S, /*accumulate=*/false);
         } else if (dec->cache_class_major) {
-            stream_m2_eval_cache_cm_d5_avx512_gfni(out_known_sum, cache_base, A, c8_vec, w16_all, S);
+            dispatch_stream_m2_eval_cache_cm_d5(dec->kt->isa, out_known_sum, cache_base, A, c8_vec, w16_all, S);
         } else {
-            stream_m2_eval_cache_avx512_gfni(out_known_sum, cache_base, A, d, c8_vec, w16_all, S);
+            dispatch_stream_m2_eval_cache(dec->kt->isa, out_known_sum, cache_base, A, d, c8_vec, w16_all, S);
         }
         used_fused = true;
     }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-    if (!used_fused && dec->kt->isa == serval::IsaLevel::Avx2Gfni && A <= 255u) {
-        uint16_t w16_all[256];
-        const uint32_t j_step = mod65535_u32(j_r * step_L);
-        uint32_t exp_ja = 0u;
-        for (uint32_t a = 0u; a < A; ++a) {
-            w16_all[a] = tbl.exp_table[exp_ja];
-            exp_ja += j_step;
-            if (exp_ja >= 65535u) exp_ja -= 65535u;
-        }
-        if (dec->cache_folded) {
-            const uint8_t* f_ptrs[64];
-            for (uint32_t a = 0u; a < A; ++a) {
-                f_ptrs[a] = cache_base + static_cast<size_t>(a * 5u + h_r) * S;
-            }
-            stream_dot_gf16_1dst_avx2_gfni(out_known_sum, f_ptrs, w16_all, A, S, /*accumulate=*/false);
-        } else if (dec->cache_class_major) {
-            stream_m2_eval_cache_cm_d5_avx2_gfni(out_known_sum, cache_base, A, c8_vec, w16_all, S);
-        } else {
-            stream_m2_eval_cache_avx2_gfni(out_known_sum, cache_base, A, d, c8_vec, w16_all, S);
-        }
-        used_fused = true;
-    }
-#endif
     if (!used_fused) {
         // Fold 4 classes/batch (33.8 KiB total -> 100% L1D resident on Zen 5!)
         for (uint32_t a0 = 0u; a0 < A; a0 += 4u) {
@@ -1252,23 +1120,10 @@ void cache_apply_patch_chunk(M2Decoder* dec,
         }
     }
 
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-    const bool is_avx512_gfni =
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-        (dec->kt->isa == serval::IsaLevel::Avx512Gfni);
-#else
-        false;
-#endif
-    const bool is_avx2_gfni =
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-        (dec->kt->isa == serval::IsaLevel::Avx2Gfni);
-#else
-        false;
-#endif
-    if (is_avx512_gfni || is_avx2_gfni) {
+    {
         uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L) * S;
         const uint32_t A = dec->r4.A;
-        auto run_gfni_slice = [&](uint32_t j0, uint32_t run_n) noexcept {
+        auto run_fused_slice = [&](uint32_t j0, uint32_t run_n) noexcept {
             uint8_t dst_bins[64];
             uint8_t dst_as[64];
             uint8_t dst_ks[64];
@@ -1309,33 +1164,12 @@ void cache_apply_patch_chunk(M2Decoder* dec,
                 z8_arr[k] = static_cast<uint8_t>((s & static_cast<uint64_t>(w_mask)) & 0xFFu);
             }
             if (dec->cache_folded) {
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512_gfni) {
-                    stream_m2_patch_folded_d5_avx512_gfni(dec->cache_data, mom_base, dec->rho_pows,
-                                                          ptrs + j0, dst_as, dst_ks, c16_arr, z8_arr,
-                                                          0u, run_n, S);
-                } else
-#endif
-                {
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                    stream_m2_patch_folded_d5_avx2_gfni(dec->cache_data, mom_base, dec->rho_pows,
-                                                        ptrs + j0, dst_as, dst_ks, c16_arr, z8_arr,
-                                                        0u, run_n, S);
-#endif
-                }
+                dispatch_stream_m2_patch_folded_d5(dec->kt->isa, dec->cache_data, mom_base, dec->rho_pows,
+                                                   ptrs + j0, dst_as, dst_ks, c16_arr, z8_arr,
+                                                   0u, run_n, S);
             } else {
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512_gfni) {
-                    stream_m2_rebuild_chunk_avx512_gfni(dec->cache_data, mom_base, m_mom,
-                                                        ptrs + j0, dst_bins, c16_arr, z8_arr, run_n, S);
-                } else
-#endif
-                {
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                    stream_m2_rebuild_chunk_avx2_gfni(dec->cache_data, mom_base, m_mom,
-                                                      ptrs + j0, dst_bins, c16_arr, z8_arr, run_n, S);
-#endif
-                }
+                dispatch_stream_m2_rebuild_chunk(dec->kt->isa, dec->cache_data, mom_base, m_mom,
+                                                 ptrs + j0, dst_bins, c16_arr, z8_arr, run_n, S);
             }
         };
 
@@ -1343,7 +1177,7 @@ void cache_apply_patch_chunk(M2Decoder* dec,
             if (stripe0 != dec->cache_mom_origin) {
                 shift_cache_moment_origin(dec, stripe0);
             }
-            run_gfni_slice(0u, cnt);
+            run_fused_slice(0u, cnt);
             return;
         }
         // Multi-stripe patch: emit contiguous same-stripe runs on the GF8 fused path!
@@ -1358,12 +1192,11 @@ void cache_apply_patch_chunk(M2Decoder* dec,
             if (st != dec->cache_mom_origin) {
                 shift_cache_moment_origin(dec, st);
             }
-            run_gfni_slice(j0, j1 - j0);
+            run_fused_slice(j0, j1 - j0);
             j0 = j1;
         }
         return;
     }
-#endif
 
     if (all_same_stripe && stripe0 != dec->cache_mom_origin) {
         shift_cache_moment_origin(dec, stripe0);
@@ -1491,7 +1324,6 @@ inline void for_each_set_in_range(const uint64_t* bits_arr,
     }
 }
 
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
 // Isolated NOINLINE paired-patch helper keeping both this frame and compute_known_window_sum < 4 KiB
 // per m2_dec.hpp's stack contract: overwrites rem_seqs/add_seqs in-place (pair_n <= ri, ai),
 // chunks pairs in <= 32-pair batches, and unions folded/unfolded/single staging arrays.
@@ -1499,8 +1331,7 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
                                                uint64_t q_r,
                                                uint64_t win_start,
                                                uint64_t win_end,
-                                               bool bits_valid,
-                                               bool is_avx512_p) noexcept {
+                                               bool bits_valid) noexcept {
     const size_t S = dec->coded_bytes;
     const uint32_t bmask = dec->bit_mask;
     const uint32_t ring_cap = dec->ring_cap;
@@ -1692,20 +1523,9 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
                 stg.f.z8[2u * t] = z8;
                 stg.f.z8[2u * t + 1u] = z8;
             }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-            if (is_avx512_p) {
-                stream_m2_patch_folded_d5_avx512_gfni(dec->cache_data, mom_base, dec->rho_pows,
-                                                      stg.f.srcs, stg.f.as, stg.f.ks, stg.f.c16,
-                                                      stg.f.z8, run_p, run_p * 2u, S);
-            } else
-#endif
-            {
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                stream_m2_patch_folded_d5_avx2_gfni(dec->cache_data, mom_base, dec->rho_pows,
-                                                    stg.f.srcs, stg.f.as, stg.f.ks, stg.f.c16,
-                                                    stg.f.z8, run_p, run_p * 2u, S);
-#endif
-            }
+            dispatch_stream_m2_patch_folded_d5(dec->kt->isa, dec->cache_data, mom_base, dec->rho_pows,
+                                               stg.f.srcs, stg.f.as, stg.f.ks, stg.f.c16,
+                                               stg.f.z8, run_p, run_p * 2u, S);
         } else {
             for (uint32_t t = 0u; t < run_p; ++t) {
                 const uint64_t sa = rem_seqs[pi + t];
@@ -1733,24 +1553,11 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
                 stg.u.c16_b[t] = tbl_p.exp_table[exp_b];
                 stg.u.z8[t] = static_cast<uint8_t>((sa & static_cast<uint64_t>(w_mask_p)) & 0xFFu);
             }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-            if (is_avx512_p) {
-                stream_m2_patch_pair_unfolded_avx512_gfni(dec->cache_data, mom_base,
-                                                          stg.u.srcs_a, stg.u.srcs_b,
-                                                          stg.u.bins_a, stg.u.bins_b,
-                                                          stg.u.c16_a, stg.u.c16_b,
-                                                          stg.u.z8, run_p, S);
-            } else
-#endif
-            {
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                stream_m2_patch_pair_unfolded_avx2_gfni(dec->cache_data, mom_base,
-                                                        stg.u.srcs_a, stg.u.srcs_b,
-                                                        stg.u.bins_a, stg.u.bins_b,
-                                                        stg.u.c16_a, stg.u.c16_b,
-                                                        stg.u.z8, run_p, S);
-#endif
-            }
+            dispatch_stream_m2_patch_pair_unfolded(dec->kt->isa, dec->cache_data, mom_base,
+                                                   stg.u.srcs_a, stg.u.srcs_b,
+                                                   stg.u.bins_a, stg.u.bins_b,
+                                                   stg.u.c16_a, stg.u.c16_b,
+                                                   stg.u.z8, run_p, S);
         }
         pi = pj;
     }
@@ -1766,7 +1573,6 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
     dec->cache_lo = win_start;
     dec->cache_hi = win_end;
 }
-#endif
 
 // Isolated NOINLINE bank-transition rebuild (keeps frame < 4 KiB per m2_dec.hpp contract):
 // diff-patches bank-independent moments M[0..m_mom-1] and rebuilds ONLY the L frequency bins.
@@ -1943,20 +1749,7 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
 
     uint32_t cnt = 0u;
     bool used_linear_rebuild = false;
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-    const bool is_avx512_gfni =
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-        (dec->kt->isa == serval::IsaLevel::Avx512Gfni);
-#else
-        false;
-#endif
-    const bool is_avx2_gfni =
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-        (dec->kt->isa == serval::IsaLevel::Avx2Gfni);
-#else
-        false;
-#endif
-    if (is_avx512_gfni || is_avx2_gfni) {
+    {
         std::memset(dec->cache_data, 0, static_cast<size_t>(L + m_mom) * S);
         dec->cache_mom_origin = 0u;
         uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L) * S;
@@ -1974,18 +1767,8 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
             if (cur_stripe != dec->cache_mom_origin) {
                 shift_cache_moment_origin(dec, cur_stripe);
             }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-            if (is_avx512_gfni) {
-                stream_m2_rebuild_chunk_avx512_gfni(dec->cache_data, mom_base, m_mom,
-                                                    r_ptrs, r_bins, r_c16, r_z8, r_cnt, S);
-            } else
-#endif
-            {
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                stream_m2_rebuild_chunk_avx2_gfni(dec->cache_data, mom_base, m_mom,
-                                                  r_ptrs, r_bins, r_c16, r_z8, r_cnt, S);
-#endif
-            }
+            dispatch_stream_m2_rebuild_chunk(dec->kt->isa, dec->cache_data, mom_base, m_mom,
+                                             r_ptrs, r_bins, r_c16, r_z8, r_cnt, S);
             r_cnt = 0u;
         };
 
@@ -2060,7 +1843,6 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
         }
         used_linear_rebuild = true;
     }
-#endif
 
     if (!used_linear_rebuild) {
         const uint32_t start_mod_L = static_cast<uint32_t>(win_start % static_cast<uint64_t>(L));
@@ -2362,27 +2144,13 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                 set_cache_folded_mode(dec, false);
             }
         }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-        const bool is_avx512_p =
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-            (dec->kt->isa == serval::IsaLevel::Avx512Gfni);
-#else
-            false;
-#endif
-        const bool is_avx2_p =
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-            (dec->kt->isa == serval::IsaLevel::Avx2Gfni);
-#else
-            false;
-#endif
-        if ((is_avx512_p || is_avx2_p) && dec->m_mom == 4u &&
+        if (dec->m_mom == 4u &&
             remove_needed <= 64u && add_needed <= 64u &&
             remove_needed > 0u && add_needed > 0u) {
-            apply_paired_cache_patch(dec, q_r, win_start, win_end, bits_valid, is_avx512_p);
+            apply_paired_cache_patch(dec, q_r, win_start, win_end, bits_valid);
             evaluate_cache_for_repair(dec, dec->cache_data, repair_ord, a_coef, out_known_sum);
             return;
         }
-#endif
         uint64_t p_seqs[64];
         const uint8_t* p_ptrs[64];
         uint32_t p_cnt = 0u;
@@ -2918,9 +2686,11 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     const bool is_backward = dec->has_any_event && (win_end < dec->high_end);
 
     if (!from_deferred && dec->deferred_count > 0u) {
-        for (uint32_t q = 0u; q < dec->def_cap; ++q) {
-            if (dec->def_tags[q].valid != 0u &&
-                dec->def_tags[q].repair_ord == repair_ord &&
+        uint64_t dm = dec->def_active_mask;
+        while (dm != 0u) {
+            const uint32_t q = ctz64_baseline(dm);
+            dm &= (dm - 1ULL);
+            if (dec->def_tags[q].repair_ord == repair_ord &&
                 dec->def_tags[q].newest_seq == newest_seq) {
                 if (std::memcmp(def_slot_ptr(dec, q), wire_data, dec->coded_bytes) == 0) {
                     return SERVAL_STATUS_DUPLICATE_PACKET;
@@ -3049,16 +2819,19 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     if (cap_exceeded) {
         if (!from_deferred && (!dec->has_any_event || win_end > dec->high_end) &&
             dec->deferred_count < dec->def_cap) {
-            for (uint32_t q = 0u; q < dec->def_cap; ++q) {
-                if (dec->def_tags[q].valid == 0u) {
-                    std::memcpy(def_slot_ptr(dec, q), wire_data, dec->coded_bytes);
-                    dec->def_tags[q].repair_ord = repair_ord;
-                    dec->def_tags[q].newest_seq = newest_seq;
-                    dec->def_tags[q].wire_bytes = dec->opts.packet_bytes;
-                    dec->def_tags[q].valid = 1u;
-                    ++dec->deferred_count;
-                    return SERVAL_STATUS_NEED_MORE_PACKETS;
-                }
+            const uint64_t cap_mask =
+                (dec->def_cap >= 64u) ? ~0ULL : ((1ULL << dec->def_cap) - 1ULL);
+            const uint64_t free_m = (~dec->def_active_mask) & cap_mask;
+            if (free_m != 0u) {
+                const uint32_t q = ctz64_baseline(free_m);
+                std::memcpy(def_slot_ptr(dec, q), wire_data, dec->coded_bytes);
+                dec->def_tags[q].repair_ord = repair_ord;
+                dec->def_tags[q].newest_seq = newest_seq;
+                dec->def_tags[q].wire_bytes = dec->opts.packet_bytes;
+                dec->def_tags[q].valid = 1u;
+                dec->def_active_mask |= (1ULL << q);
+                ++dec->deferred_count;
+                return SERVAL_STATUS_NEED_MORE_PACKETS;
             }
         }
         return SERVAL_STATUS_CAPACITY_EXCEEDED;
@@ -3191,39 +2964,207 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     return SERVAL_STATUS_OK;
 }
 
-void replay_deferred_repairs(M2Decoder* dec) noexcept {
+inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
+    if (!dec->lazy_horizon_enabled || !dec->has_any_event) {
+        return;
+    }
+    const uint64_t s_end = seq + 1u;
+    if (s_end < dec->high_end) {
+        const uint64_t lag = dec->high_end - s_end;
+        const uint32_t j_cap = dec->opts.reorder_capacity;
+        if (lag <= static_cast<uint64_t>(j_cap)) {
+            const uint32_t max_h = (j_cap < 32u) ? j_cap : 32u;
+            const uint8_t capped = static_cast<uint8_t>(
+                (lag < static_cast<uint64_t>(max_h)) ? lag : static_cast<uint64_t>(max_h));
+            if (capped > dec->obs_reorder_lag) {
+                dec->obs_reorder_lag = capped;
+            }
+        }
+    }
+}
+
+[[nodiscard]] inline uint32_t effective_lazy_horizon(const M2Decoder* dec) noexcept {
+    if (!dec->lazy_horizon_enabled || dec->def_cap < 2u ||
+        dec->opts.reorder_capacity == 0u || dec->obs_reorder_lag == 0u) {
+        return 0u;
+    }
+    const uint32_t max_h = (dec->opts.reorder_capacity < 32u) ? dec->opts.reorder_capacity : 32u;
+    const uint32_t h = static_cast<uint32_t>(dec->obs_reorder_lag) + 2u;
+    return (h < max_h) ? h : max_h;
+}
+
+[[nodiscard]] inline bool horizon_tail_has_missing(const M2Decoder* dec,
+                                                   uint64_t win_start,
+                                                   uint64_t win_end,
+                                                   uint32_t h) noexcept {
+    const uint64_t tail_lo = (win_end > static_cast<uint64_t>(h)) ? (win_end - static_cast<uint64_t>(h)) : 0u;
+    const uint64_t lo = (tail_lo > win_start) ? tail_lo : win_start;
+    if (lo >= win_end) {
+        return false;
+    }
+    if (win_end > dec->bit_hi) {
+        return true;
+    }
+    const bool bits_valid =
+        (dec->bit_hi <= static_cast<uint64_t>(dec->bit_cap)) ||
+        (lo >= dec->bit_hi - static_cast<uint64_t>(dec->bit_cap));
+    if (bits_valid) {
+        const uint32_t bmask = dec->bit_mask;
+        uint64_t cur = lo;
+        while (cur < win_end) {
+            const uint32_t pos = static_cast<uint32_t>(cur) & bmask;
+            const uint32_t wi = pos >> 6u;
+            const uint32_t lo_b = pos & 63u;
+            const uint64_t rem = win_end - cur;
+            const uint32_t take = (rem < static_cast<uint64_t>(64u - lo_b))
+                                      ? static_cast<uint32_t>(rem)
+                                      : (64u - lo_b);
+            const uint64_t seg_mask = word_range_mask(lo_b, lo_b + take);
+            if (((~dec->known_bits[wi]) & seg_mask) != 0u) {
+                return true;
+            }
+            cur += take;
+        }
+        return false;
+    }
+    for (uint64_t s = lo; s < win_end; ++s) {
+        uint32_t dummy = 0u;
+        if (!ring_has_seq(dec, s, dummy)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool horizon_slot_is_mature(const M2Decoder* dec,
+                                                 uint64_t n_seq,
+                                                 uint32_t h,
+                                                 uint64_t force_up_to_end,
+                                                 bool check_tail_bits = true) noexcept {
+    const uint64_t w_end = n_seq + 1u;
+    const uint64_t w_start =
+        (w_end > static_cast<uint64_t>(dec->r4.w)) ? (w_end - static_cast<uint64_t>(dec->r4.w)) : 0u;
+    if (h == 0u || w_end <= force_up_to_end) {
+        return true;
+    }
+    if (dec->has_any_event && dec->high_end >= w_end + static_cast<uint64_t>(h)) {
+        return true;
+    }
+    if (check_tail_bits && !horizon_tail_has_missing(dec, w_start, w_end, h)) {
+        return true;
+    }
+    if (dec->has_any_event &&
+        dec->high_end > static_cast<uint64_t>(dec->opts.reorder_capacity) &&
+        w_end <= dec->high_end - static_cast<uint64_t>(dec->opts.reorder_capacity) + 2u) {
+        return true;
+    }
+    if (dec->has_any_event &&
+        dec->high_end + 4u + static_cast<uint64_t>(h) >= w_start + static_cast<uint64_t>(dec->ring_cap)) {
+        return true;
+    }
+    return false;
+}
+
+void replay_deferred_repairs(M2Decoder* dec,
+                             uint64_t force_up_to_end = 0u,
+                             bool pop_one_oldest_horizon = false,
+                             uint64_t arrived_src_seq = std::numeric_limits<uint64_t>::max()) noexcept {
     if (dec->deferred_count == 0u || dec->delivery_count > 0u) {
         return;
     }
     bool progress = true;
     while (progress && dec->deferred_count > 0u && dec->delivery_count == 0u) {
         progress = false;
-        for (uint32_t q = 0u; q < dec->def_cap; ++q) {
-            if (dec->def_tags[q].valid == 0u) {
-                continue;
+
+        // Phase 1: Replay mature lazy-horizon-staged repairs (valid == 2u) in ascending
+        // (newest_seq, repair_ord) order using O(popcount(def_active_mask)) bitscan!
+        if (dec->horizon_staged_count > 0u) {
+            const uint32_t h = effective_lazy_horizon(dec);
+            uint32_t best_q = kInvalidIdx;
+            uint64_t best_nseq = 0u;
+            uint64_t best_rord = 0u;
+            uint64_t dm = dec->def_active_mask;
+            while (dm != 0u) {
+                const uint32_t q = ctz64_baseline(dm);
+                dm &= (dm - 1ULL);
+                if (dec->def_tags[q].valid != 2u) {
+                    continue;
+                }
+                const uint64_t n_seq = dec->def_tags[q].newest_seq;
+                const uint64_t r_ord = dec->def_tags[q].repair_ord;
+                const bool check_tail =
+                    (arrived_src_seq == std::numeric_limits<uint64_t>::max()) ||
+                    (arrived_src_seq <= n_seq && arrived_src_seq + static_cast<uint64_t>(h) > n_seq);
+                if (!pop_one_oldest_horizon &&
+                    !horizon_slot_is_mature(dec, n_seq, h, force_up_to_end, check_tail)) {
+                    continue;
+                }
+                if (best_q == kInvalidIdx || n_seq < best_nseq ||
+                    (n_seq == best_nseq && r_ord < best_rord)) {
+                    best_q = q;
+                    best_nseq = n_seq;
+                    best_rord = r_ord;
+                }
             }
-            const uint64_t r_ord = dec->def_tags[q].repair_ord;
-            const uint64_t n_seq = dec->def_tags[q].newest_seq;
-            const uint64_t w_end = n_seq + 1u;
-            if (dec->has_any_event &&
-                dec->high_end > static_cast<uint64_t>(dec->opts.reorder_capacity) &&
-                w_end < dec->high_end - static_cast<uint64_t>(dec->opts.reorder_capacity)) {
-                dec->def_tags[q].valid = 0u;
-                --dec->deferred_count;
-                progress = true;
-                continue;
-            }
-            const serval_status_t st =
-                process_repair_internal(dec, r_ord, n_seq, def_slot_ptr(dec, q), true);
-            if (st == SERVAL_STATUS_OK ||
-                st == SERVAL_STATUS_DEPENDENT_REPAIR ||
-                st == SERVAL_STATUS_INCONSISTENT_EQUATION ||
-                st == SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
-                dec->def_tags[q].valid = 0u;
-                --dec->deferred_count;
+            if (best_q != kInvalidIdx) {
+                const uint64_t r_ord = dec->def_tags[best_q].repair_ord;
+                const uint64_t n_seq = dec->def_tags[best_q].newest_seq;
+                const serval_status_t st =
+                    process_repair_internal(dec, r_ord, n_seq, def_slot_ptr(dec, best_q), true);
+                if (st == SERVAL_STATUS_CAPACITY_EXCEEDED) {
+                    dec->def_tags[best_q].valid = 1u;
+                    --dec->horizon_staged_count;
+                } else {
+                    dec->def_tags[best_q].valid = 0u;
+                    dec->def_active_mask &= ~(1ULL << best_q);
+                    --dec->deferred_count;
+                    --dec->horizon_staged_count;
+                    ++dec->stats.horizon_replayed;
+                }
+                pop_one_oldest_horizon = false;
+                arrived_src_seq = std::numeric_limits<uint64_t>::max();
                 progress = true;
                 if (dec->delivery_count > 0u) {
                     return;
+                }
+                continue;
+            }
+        }
+
+        // Phase 2: Existing eager retry for capacity-deferred repairs (valid == 1u).
+        if (dec->deferred_count > dec->horizon_staged_count) {
+            uint64_t dm = dec->def_active_mask;
+            while (dm != 0u) {
+                const uint32_t q = ctz64_baseline(dm);
+                dm &= (dm - 1ULL);
+                if (dec->def_tags[q].valid != 1u) {
+                    continue;
+                }
+                const uint64_t r_ord = dec->def_tags[q].repair_ord;
+                const uint64_t n_seq = dec->def_tags[q].newest_seq;
+                const uint64_t w_end = n_seq + 1u;
+                if (dec->has_any_event &&
+                    dec->high_end > static_cast<uint64_t>(dec->opts.reorder_capacity) &&
+                    w_end < dec->high_end - static_cast<uint64_t>(dec->opts.reorder_capacity)) {
+                    dec->def_tags[q].valid = 0u;
+                    dec->def_active_mask &= ~(1ULL << q);
+                    --dec->deferred_count;
+                    progress = true;
+                    continue;
+                }
+                const serval_status_t st =
+                    process_repair_internal(dec, r_ord, n_seq, def_slot_ptr(dec, q), true);
+                if (st == SERVAL_STATUS_OK ||
+                    st == SERVAL_STATUS_DEPENDENT_REPAIR ||
+                    st == SERVAL_STATUS_INCONSISTENT_EQUATION ||
+                    st == SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
+                    dec->def_tags[q].valid = 0u;
+                    dec->def_active_mask &= ~(1ULL << q);
+                    --dec->deferred_count;
+                    progress = true;
+                    if (dec->delivery_count > 0u) {
+                        return;
+                    }
                 }
             }
         }
@@ -3320,20 +3261,9 @@ serval_status_t m2_decoder_create(const serval_v2_options_t* opts,
     dec->m_mom = static_cast<uint8_t>(layout.m_mom);
     dec->cache_slots = static_cast<uint16_t>(layout.cache_slots);
     dec->ref_shake128 = (opts->flags & SERVAL_V2_FLAG_REF_SHAKE128) != 0u;
-    dec->cache_class_major = false;
+    dec->lazy_horizon_enabled = (opts->flags & SERVAL_V2_FLAG_M2_LAZY_HORIZON) != 0u;
+    dec->cache_class_major = (dec->r4.d == 5u && dec->r4.A <= 64u && dec->m_mom == 4u);
     dec->cache_folded = false;
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-    if (dec->kt->isa == serval::IsaLevel::Avx512Gfni &&
-        dec->r4.d == 5u && dec->r4.A <= 64u && dec->m_mom == 4u) {
-        dec->cache_class_major = true;
-    }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-    if (dec->kt->isa == serval::IsaLevel::Avx2Gfni &&
-        dec->r4.d == 5u && dec->r4.A <= 64u && dec->m_mom == 4u) {
-        dec->cache_class_major = true;
-    }
-#endif
 
     dec->ring_data = start_trivial_array<uint8_t>(
         base + layout.ring_off, static_cast<size_t>(layout.ring_cap) * layout.coded_bytes);
@@ -3424,6 +3354,7 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
     uint32_t rslot = 0u;
     if (ring_has_seq(dec, seq, rslot)) {
         if (std::memcmp(ring_slot_ptr(dec, rslot), data, dec->coded_bytes) == 0) {
+            observe_source_reorder_lag(dec, seq);
             return SERVAL_STATUS_DUPLICATE_PACKET;
         }
         ++dec->stats.inconsistent_rejected;
@@ -3432,8 +3363,10 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
 
     const uint16_t v = find_var(dec, seq);
     if (v != kInvalidIdx) {
+        observe_source_reorder_lag(dec, seq);
         const auto st_v = static_cast<VarState>(dec->var_meta[v].state);
         if (st_v == VarState::Free) {
+            ++dec->stats.late_free_sources;
             uint8_t* dst_ptrs[256];
             uint32_t coeffs[256];
             uint32_t cnt = 0u;
@@ -3485,6 +3418,7 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
             return SERVAL_STATUS_OK;
         }
 
+        ++dec->stats.late_piv_sources;
         const uint16_t pv_row = dec->var_meta[v].piv_row;
         const uint32_t* prow = rref_row_ptr(dec, pv_row);
         const uint64_t* rmask = row_mask_ptr(dec, pv_row);
@@ -3551,6 +3485,7 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
         return SERVAL_STATUS_EXPIRED_UNRECOVERABLE;
     }
 
+    observe_source_reorder_lag(dec, seq);
     ring_store_at_slot(dec, seq, rslot, data);
     if (!dec->has_any_event || seq + 1u > dec->high_end) {
         dec->has_any_event = true;
@@ -3563,7 +3498,7 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
         (void)m2_decoder_project_expired(dec);
     }
     if (dec->deferred_count > 0u) {
-        replay_deferred_repairs(dec);
+        replay_deferred_repairs(dec, 0u, false, seq);
     }
     return SERVAL_STATUS_OK;
 }
@@ -3592,10 +3527,94 @@ serval_status_t m2_decoder_add_repair(M2Decoder* dec,
         return SERVAL_STATUS_NEED_DRAIN;
     }
 
+    if (dec->lazy_horizon_enabled) {
+        if (newest_seq == std::numeric_limits<uint64_t>::max()) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        const uint64_t win_end = newest_seq + 1u;
+        if (dec->has_any_event) {
+            const uint64_t min_allowed_end =
+                (dec->high_end > static_cast<uint64_t>(dec->opts.reorder_capacity))
+                    ? (dec->high_end - static_cast<uint64_t>(dec->opts.reorder_capacity))
+                    : 0u;
+            if (win_end < min_allowed_end) {
+                return SERVAL_STATUS_EXPIRED_UNRECOVERABLE;
+            }
+        }
+        // Upfront dedup & contradiction check + max_staged_end in ONE O(popcount) bitscan!
+        uint64_t max_staged_end = 0u;
+        if (dec->deferred_count > 0u) {
+            uint64_t dm = dec->def_active_mask;
+            while (dm != 0u) {
+                const uint32_t q = ctz64_baseline(dm);
+                dm &= (dm - 1ULL);
+                if (dec->def_tags[q].repair_ord == repair_ord &&
+                    dec->def_tags[q].newest_seq == newest_seq) {
+                    if (std::memcmp(def_slot_ptr(dec, q), wire_data, dec->coded_bytes) == 0) {
+                        return SERVAL_STATUS_DUPLICATE_PACKET;
+                    }
+                    ++dec->stats.inconsistent_rejected;
+                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                }
+                if (dec->def_tags[q].valid == 2u) {
+                    const uint64_t se = dec->def_tags[q].newest_seq + 1u;
+                    if (se > max_staged_end) {
+                        max_staged_end = se;
+                    }
+                }
+            }
+        }
+
+        const uint32_t h = effective_lazy_horizon(dec);
+        const uint32_t max_h_slots = (dec->def_cap >= 2u) ? (dec->def_cap >> 1u) : 0u;
+
+        if (dec->horizon_staged_count > 0u && win_end <= max_staged_end) {
+            replay_deferred_repairs(dec, win_end, /*pop_one_oldest_horizon=*/false);
+            if (dec->delivery_count > 0u) {
+                return SERVAL_STATUS_NEED_DRAIN;
+            }
+        } else if (h > 0u && max_h_slots > 0u &&
+                   !horizon_slot_is_mature(dec, newest_seq, h, /*force_up_to_end=*/0u)) {
+            if (dec->horizon_staged_count >= max_h_slots || dec->deferred_count >= dec->def_cap) {
+                replay_deferred_repairs(dec, 0u, /*pop_one_oldest_horizon=*/true);
+                if (dec->delivery_count > 0u) {
+                    return SERVAL_STATUS_NEED_DRAIN;
+                }
+            }
+            if (dec->horizon_staged_count < max_h_slots && dec->deferred_count < dec->def_cap) {
+                const uint64_t cap_mask =
+                    (dec->def_cap >= 64u) ? ~0ULL : ((1ULL << dec->def_cap) - 1ULL);
+                const uint64_t free_m = (~dec->def_active_mask) & cap_mask;
+                if (free_m != 0u) {
+                    const uint32_t q = ctz64_baseline(free_m);
+                    std::memcpy(def_slot_ptr(dec, q), wire_data, dec->coded_bytes);
+                    dec->def_tags[q].repair_ord = repair_ord;
+                    dec->def_tags[q].newest_seq = newest_seq;
+                    dec->def_tags[q].wire_bytes = dec->opts.packet_bytes;
+                    dec->def_tags[q].valid = 2u;
+                    dec->def_active_mask |= (1ULL << q);
+                    ++dec->deferred_count;
+                    ++dec->horizon_staged_count;
+                    ++dec->stats.horizon_staged;
+                    if (dec->horizon_staged_count > dec->horizon_max_staged) {
+                        dec->horizon_max_staged = dec->horizon_staged_count;
+                    }
+                    replay_deferred_repairs(dec, 0u, /*pop_one_oldest_horizon=*/false);
+                    return SERVAL_STATUS_OK;
+                }
+            }
+        } else if (dec->horizon_staged_count > 0u) {
+            replay_deferred_repairs(dec, 0u, /*pop_one_oldest_horizon=*/false);
+            if (dec->delivery_count > 0u) {
+                return SERVAL_STATUS_NEED_DRAIN;
+            }
+        }
+    }
+
     const serval_status_t st =
         process_repair_internal(dec, repair_ord, newest_seq, wire_data, false);
     if (st == SERVAL_STATUS_OK && dec->delivery_count == 0u && dec->deferred_count > 0u) {
-        replay_deferred_repairs(dec);
+        replay_deferred_repairs(dec, 0u, /*pop_one_oldest_horizon=*/false);
     }
     return st;
 }
@@ -3673,7 +3692,19 @@ M2DecStats m2_decoder_stats(const M2Decoder* dec) noexcept {
     if (dec == nullptr || dec->magic != kM2DecMagic) {
         return M2DecStats{};
     }
-    M2DecStats s = dec->stats;
+    M2DecStats s{};
+    s.cache_patches = dec->stats.cache_patches;
+    s.cache_rebuilds = dec->stats.cache_rebuilds;
+    s.backward_endpoints = dec->stats.backward_endpoints;
+    s.inconsistent_rejected = dec->stats.inconsistent_rejected;
+    s.dependent_repairs = dec->stats.dependent_repairs;
+    s.projected_vars = dec->stats.projected_vars;
+    s.total_recovered = dec->stats.total_recovered;
+    s.late_free_sources = dec->stats.late_free_sources;
+    s.late_piv_sources = dec->stats.late_piv_sources;
+    s.horizon_staged = dec->stats.horizon_staged;
+    s.horizon_replayed = dec->stats.horizon_replayed;
+    s.horizon_max_staged = dec->horizon_max_staged;
     s.active_pivots = dec->active_pivots;
     s.active_vars = dec->active_vars;
     s.deferred_count = dec->deferred_count;

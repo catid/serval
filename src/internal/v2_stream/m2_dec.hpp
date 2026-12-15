@@ -28,6 +28,11 @@ struct M2DecStats {
     uint64_t dependent_repairs = 0u;
     uint64_t projected_vars = 0u;
     uint64_t total_recovered = 0u;
+    uint64_t late_free_sources = 0u;
+    uint64_t late_piv_sources = 0u;
+    uint64_t horizon_staged = 0u;
+    uint64_t horizon_replayed = 0u;
+    uint32_t horizon_max_staged = 0u;
     uint32_t active_pivots = 0u;
     uint32_t active_vars = 0u;
     uint32_t deferred_count = 0u;

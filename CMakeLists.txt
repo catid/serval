@@ -108,6 +108,7 @@ else()
         -Wextra
         -fno-exceptions
         -fno-rtti
+        -fno-lto
     )
     if(CHEETAH_RATELESS_WARNINGS_AS_ERRORS)
         list(APPEND CHEETAH_RATELESS_COMMON_FLAGS -Werror)
@@ -857,17 +858,26 @@ if(SERVAL_CHEETAH_INCLUDE_DIR AND EXISTS "${SERVAL_CHEETAH_INCLUDE_DIR}/cheetah.
 endif()
 
 # ----------------------------------------------------------------------------
-# Serval v2 Feature Switches (must precede optional module includes below)
+# Serval v2 & Modularity Feature Switches (must precede optional module includes)
 # ----------------------------------------------------------------------------
+option(SERVAL_STREAM_ONLY "Build streaming-only Serval (omit v1 and v2 fountain modules)" OFF)
 option(SERVAL_ENABLE_V2_FOUNTAIN "Enable Serval v2 Mode-1 Fountain module" ON)
 option(SERVAL_ENABLE_EXPERIMENTAL_V2 "Enable experimental Serval v2 profiles" OFF)
+
+if(SERVAL_STREAM_ONLY)
+    set(_serval_v2_fountain_enabled OFF)
+else()
+    set(_serval_v2_fountain_enabled ${SERVAL_ENABLE_V2_FOUNTAIN})
+endif()
 
 # ----------------------------------------------------------------------------
 # Optional Modular Sub-Components
 # ----------------------------------------------------------------------------
 include(cmake/kernels.cmake OPTIONAL)
 include(cmake/poly_trees.cmake OPTIONAL)
-include(cmake/fountain.cmake OPTIONAL)
+if(NOT SERVAL_STREAM_ONLY)
+    include(cmake/fountain.cmake OPTIONAL)
+endif()
 include(cmake/stream.cmake OPTIONAL)
 
 # Determine which optional codec modules actually registered their implementations
@@ -887,11 +897,11 @@ if(_cr_lib_sources)
     endif()
 endif()
 
-# The C ABI wraps both codecs: include it only when both implementations are registered.
-if(_cr_has_fountain_impl AND _cr_has_stream_impl)
+# The C ABI wraps stream (and fountain when enabled).
+if(_cr_has_stream_impl AND (_cr_has_fountain_impl OR SERVAL_STREAM_ONLY))
     include(cmake/c_api.cmake OPTIONAL)
 elseif(SERVAL_BUILD_PYTHON_EXAMPLES OR SERVAL_BUILD_RUST_EXAMPLES OR SERVAL_BUILD_GO_EXAMPLES)
-    message(FATAL_ERROR "SERVAL_BUILD_{PYTHON,RUST,GO}_EXAMPLES requires both fountain and stream codecs and cmake/c_api.cmake")
+    message(FATAL_ERROR "SERVAL_BUILD_{PYTHON,RUST,GO}_EXAMPLES requires stream (and fountain unless SERVAL_STREAM_ONLY=ON) and cmake/c_api.cmake")
 endif()
 include(cmake/bench.cmake OPTIONAL)
 include(cmake/fuzz.cmake OPTIONAL)
@@ -906,7 +916,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_api.cpp" AND
     endif()
 endif()
 
-if(SERVAL_ENABLE_V2_FOUNTAIN AND
+if(_serval_v2_fountain_enabled AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serval_v2_fountain.cpp" AND
    TARGET serval_c)
     cheetah_rateless_add_test(test_serval_v2_fountain tests/test_serval_v2_fountain.cpp)
@@ -985,7 +995,8 @@ if((SERVAL_BUILD_PGO_TRAIN OR _serval_pgo_mode STREQUAL "GENERATE") AND
     )
     target_compile_definitions(pgo_train_serval PRIVATE
         ${CHEETAH_RATELESS_ISA_DEFINES}
-        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+        SERVAL_STREAM_ONLY=$<BOOL:${SERVAL_STREAM_ONLY}>
+        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_v2_fountain_enabled}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
     target_compile_options(pgo_train_serval PRIVATE
@@ -994,6 +1005,22 @@ if((SERVAL_BUILD_PGO_TRAIN OR _serval_pgo_mode STREQUAL "GENERATE") AND
     )
     target_link_libraries(pgo_train_serval PRIVATE serval::serval_c serval::serval)
 endif()
+
+# Unconditionally enforce per-TU ISA isolation (-fno-lto / IPO OFF) on all
+# library and consumer targets regardless of SERVAL_PGO_MODE.
+_serval_disable_ipo_all_configs(cheetah_rateless)
+if(NOT MSVC)
+    target_compile_options(cheetah_rateless PRIVATE -fno-lto)
+endif()
+foreach(_serval_no_ipo_tgt IN ITEMS serval_c serval_shared bench_rateless bench_serval_v2 pgo_train_serval)
+    if(TARGET "${_serval_no_ipo_tgt}")
+        _serval_disable_ipo_all_configs("${_serval_no_ipo_tgt}")
+        if(NOT MSVC)
+            target_compile_options("${_serval_no_ipo_tgt}" PRIVATE -fno-lto)
+            target_link_options("${_serval_no_ipo_tgt}" PRIVATE -fno-lto)
+        endif()
+    endif()
+endforeach()
 
 if(NOT _serval_pgo_mode STREQUAL "OFF")
     get_property(_serval_is_multiconfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)

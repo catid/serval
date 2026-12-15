@@ -17,7 +17,7 @@
 //   - add_source() requires contiguous 0-based sequence numbers (0, 1, 2, ...) after create/reset.
 //   - emit_repair() requires strictly monotonic repair ordinals (repair_ord >= next_repair_ord,
 //     repair_ord != UINT64_MAX) after create/reset. The Mode 2A ceil(W / scan_steps) incremental
-//     scan bound (<= 14 for W <= 1024, 18 for W = 4096, 72 for W = 16384) applies to consecutive
+//     scan bound (<= 14 for W <= 1024, 18 for W = 4096, 36 for W = 8192, 72 for W = 16384) applies to consecutive
 //     sequential repair_ord emissions (non-contiguous ordinal jumps perform catch-up or rebuild).
 
 #include <cstddef>

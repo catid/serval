@@ -1,0 +1,159 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// Legacy 128-bit SSSE3 (`pshufb`) v2_stream compute leaves covering M2-DEC, R4, T32, and T64.
+// Strictly ZERO SSE4.1 / AVX / AVX2 / AVX-512 / GFNI / COMDAT / .init_array.
+
+#include "internal/cheetah_compiler.hpp"
+#include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
+
+#if defined(CHEETAH_RATELESS_HAS_SSSE3_KERNELS) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+
+#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__GFNI__)
+# error "v2_stream_ssse3.cpp must NOT be compiled with SSE4/AVX/AVX2/AVX-512/GFNI"
+#endif
+
+#include <cstring>
+#include <tmmintrin.h>
+
+namespace {
+
+struct Ssse3NibbleOps {
+    using Vec = __m128i;
+    using Vec16 = __m128i;
+    static constexpr size_t kW = 16u;
+    static constexpr uint32_t kLanes16 = 1u;
+    static constexpr bool kLargeRegFile = false;
+
+    struct Lut {
+        __m128i lo;
+        __m128i hi;
+    };
+    struct Split {
+        __m128i lo;
+        __m128i hi;
+    };
+
+    static CHEETAH_FORCE_INLINE Lut load_lut(const uint8_t* lo, const uint8_t* hi) noexcept {
+        return Lut{
+            _mm_load_si128(reinterpret_cast<const __m128i*>(lo)),
+            _mm_load_si128(reinterpret_cast<const __m128i*>(hi))
+        };
+    }
+    static CHEETAH_FORCE_INLINE Lut load_lut_streamed(const uint8_t* lo, const uint8_t* hi) noexcept {
+        return load_lut(lo, hi);
+    }
+    static CHEETAH_FORCE_INLINE Lut load_lut_lanes(const uint8_t* const lo_p[1],
+                                                   const uint8_t* const hi_p[1]) noexcept {
+        return load_lut(lo_p[0], hi_p[0]);
+    }
+    static CHEETAH_FORCE_INLINE Vec loadu(const uint8_t* p) noexcept {
+        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    }
+    static CHEETAH_FORCE_INLINE void storeu(uint8_t* p, Vec v) noexcept {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v);
+    }
+    static CHEETAH_FORCE_INLINE Vec zero() noexcept { return _mm_setzero_si128(); }
+    static CHEETAH_FORCE_INLINE Vec vxor(Vec a, Vec b) noexcept { return _mm_xor_si128(a, b); }
+    static CHEETAH_FORCE_INLINE Vec vxor3(Vec a, Vec b, Vec c) noexcept {
+        return _mm_xor_si128(_mm_xor_si128(a, b), c);
+    }
+    static CHEETAH_FORCE_INLINE Split split(Vec x) noexcept {
+        const Vec m0f = _mm_set1_epi8(0x0F);
+        return Split{
+            _mm_and_si128(x, m0f),
+            _mm_and_si128(_mm_srli_epi16(x, 4), m0f)
+        };
+    }
+    static CHEETAH_FORCE_INLINE Split split_xor(const Split& a, const Split& b) noexcept {
+        return Split{_mm_xor_si128(a.lo, b.lo), _mm_xor_si128(a.hi, b.hi)};
+    }
+    static CHEETAH_FORCE_INLINE Vec mul_split(const Split& s, const Lut& l) noexcept {
+        return _mm_xor_si128(_mm_shuffle_epi8(l.lo, s.lo), _mm_shuffle_epi8(l.hi, s.hi));
+    }
+    static CHEETAH_FORCE_INLINE Vec madd_split(Vec acc, const Split& s, const Lut& l) noexcept {
+        return _mm_xor_si128(acc, mul_split(s, l));
+    }
+    static CHEETAH_FORCE_INLINE void prefetch_r(const uint8_t* p) noexcept {
+        _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0);
+    }
+
+    static CHEETAH_FORCE_INLINE Vec load_pkt_lanes16(const uint8_t* const* srcs, uint32_t, size_t off) noexcept {
+        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcs[0] + off));
+    }
+    static CHEETAH_FORCE_INLINE Vec load_pkt_lanes8(const uint8_t* const* srcs, uint32_t, size_t off) noexcept {
+        return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(srcs[0] + off));
+    }
+    static CHEETAH_FORCE_INLINE Vec16 hsum_lanes16(Vec v) noexcept { return v; }
+    static CHEETAH_FORCE_INLINE Vec16 loadu16(const uint8_t* p) noexcept { return loadu(p); }
+    static CHEETAH_FORCE_INLINE void storeu16(uint8_t* p, Vec16 v) noexcept { storeu(p, v); }
+    static CHEETAH_FORCE_INLINE Vec16 pack_lo64(Vec16 a, Vec16 b) noexcept {
+        return _mm_unpacklo_epi64(a, b);
+    }
+    static CHEETAH_FORCE_INLINE Vec16 vxor16(Vec16 a, Vec16 b) noexcept { return _mm_xor_si128(a, b); }
+};
+
+#include "internal/v2_stream/v2_stream_nibble_impl.hpp"
+
+}  // namespace
+
+namespace serval::v2::stream {
+
+void tiny_dot_gf32_64b_ssse3(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, bool accumulate) noexcept {
+    impl_tiny_dot_gf32_64b<Ssse3NibbleOps>(dst, srcs, coeffs, cnt, accumulate);
+}
+void tiny_dot_gf32_64b_indexed_ssse3(uint8_t* dst, const uint8_t* const* srcs, const uint8_t* z_idx, uint32_t cnt, bool accumulate) noexcept {
+    impl_tiny_dot_gf32_64b_indexed<Ssse3NibbleOps>(dst, srcs, z_idx, cnt, accumulate);
+}
+void tiny_scale_gf32_64b_ssse3(uint8_t* dst, const uint8_t* src, uint32_t c32, bool accumulate) noexcept {
+    impl_tiny_scale_gf32_64b<Ssse3NibbleOps>(dst, src, c32, accumulate);
+}
+void tiny_dot_gf64_64b_ssse3(uint8_t* dst, const uint8_t* const* srcs, const uint64_t* coeffs, uint32_t cnt, bool accumulate) noexcept {
+    impl_tiny_dot_gf64_64b<Ssse3NibbleOps>(dst, srcs, coeffs, cnt, accumulate);
+}
+void tiny_dot_gf64_64b_indexed_ssse3(uint8_t* dst, const uint8_t* const* srcs, const uint8_t* z_idx, uint32_t cnt, bool accumulate) noexcept {
+    impl_tiny_dot_gf64_64b_indexed<Ssse3NibbleOps>(dst, srcs, z_idx, cnt, accumulate);
+}
+void tiny_scale_gf64_64b_ssse3(uint8_t* dst, const uint8_t* src, uint64_t c64, bool accumulate) noexcept {
+    impl_tiny_scale_gf64_64b<Ssse3NibbleOps>(dst, src, c64, accumulate);
+}
+void stream_dot_gf16_1dst_ssse3(uint8_t* dst, const uint8_t* const* srcs, const uint16_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_dot_gf16_1dst<Ssse3NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
+}
+void stream_m2_eval_cache_ssse3(uint8_t* dst, const uint8_t* cache_base, uint32_t A, uint32_t d, const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes) noexcept {
+    impl_stream_m2_eval_cache<Ssse3NibbleOps>(dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes);
+}
+void stream_m2_eval_cache_cm_d5_ssse3(uint8_t* dst, const uint8_t* cache_base, uint32_t A, const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes) noexcept {
+    impl_stream_m2_eval_cache_cm_d5<Ssse3NibbleOps>(dst, cache_base, A, c8_vec, w16_vec, coded_bytes);
+}
+void stream_batch_mul_add_gf16_ssse3(uint8_t* const* dsts, const uint8_t* const* srcs, const uint16_t* c16s, uint64_t init_mask, uint32_t cnt, size_t coded_bytes) noexcept {
+    impl_stream_batch_mul_add_gf16<Ssse3NibbleOps>(dsts, srcs, c16s, init_mask, cnt, coded_bytes);
+}
+void stream_r4_add_d_gf8_ssse3(uint8_t* bank_base, const uint8_t* src, const uint8_t* c8s, uint32_t init_mask, uint32_t d, size_t coded_bytes) noexcept {
+    impl_stream_r4_add_d_gf8<Ssse3NibbleOps>(bank_base, src, c8s, init_mask, d, coded_bytes);
+}
+void stream_r4_fold_class_gf8_ssse3(uint8_t* class_base, uint32_t d, const uint8_t* rho_pows, size_t coded_bytes) noexcept {
+    impl_stream_r4_fold_class_gf8<Ssse3NibbleOps>(class_base, d, rho_pows, coded_bytes);
+}
+void stream_r4_add_src_fused_ssse3(uint8_t* raw_p, uint8_t* mom_base, uint8_t* old_delay, uint8_t* new_delay, const uint8_t* data, uint8_t z_s, uint16_t ev_c16, uint16_t in_c16, size_t coded_bytes) noexcept {
+    impl_stream_r4_add_src_fused<Ssse3NibbleOps>(raw_p, mom_base, old_delay, new_delay, data, z_s, ev_c16, in_c16, coded_bytes);
+}
+void stream_m2_rebuild_chunk_ssse3(uint8_t* cache_base, uint8_t* mom_base, uint32_t m_mom, const uint8_t* const* srcs, const uint8_t* dst_bins, const uint16_t* c16s, const uint8_t* z8s, uint32_t cnt, size_t coded_bytes) noexcept {
+    impl_stream_m2_rebuild_chunk<Ssse3NibbleOps>(cache_base, mom_base, m_mom, srcs, dst_bins, c16s, z8s, cnt, coded_bytes);
+}
+void stream_m2_patch_pair_unfolded_ssse3(uint8_t* cache_base, uint8_t* mom_base, const uint8_t* const* srcs_a, const uint8_t* const* srcs_b, const uint8_t* dst_bins_a, const uint8_t* dst_bins_b, const uint16_t* c16s_a, const uint16_t* c16s_b, const uint8_t* z8s, uint32_t pair_cnt, size_t coded_bytes) noexcept {
+    impl_stream_m2_patch_pair_unfolded<Ssse3NibbleOps>(cache_base, mom_base, srcs_a, srcs_b, dst_bins_a, dst_bins_b, c16s_a, c16s_b, z8s, pair_cnt, coded_bytes);
+}
+void stream_m2_patch_folded_d5_ssse3(uint8_t* cache_base, uint8_t* mom_base, const uint8_t* rho_pows, const uint8_t* const* srcs, const uint8_t* dst_as, const uint8_t* dst_ks, const uint16_t* c16s, const uint8_t* z8s, uint32_t pair_cnt, uint32_t total_cnt, size_t coded_bytes) noexcept {
+    impl_stream_m2_patch_folded_d5<Ssse3NibbleOps>(cache_base, mom_base, rho_pows, srcs, dst_as, dst_ks, c16s, z8s, pair_cnt, total_cnt, coded_bytes);
+}
+void stream_dot_gf32_1dst_ssse3(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_dot_gf32_1dst<Ssse3NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
+}
+void stream_mul_add_gf32_1src_ssse3(uint8_t* const* dsts, uint32_t cnt, const uint8_t* src, const uint32_t* coeffs, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_mul_add_gf32_1src<Ssse3NibbleOps>(dsts, cnt, src, coeffs, coded_bytes, accumulate);
+}
+
+}  // namespace serval::v2::stream
+
+#endif

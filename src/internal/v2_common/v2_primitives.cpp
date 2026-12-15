@@ -393,6 +393,7 @@ bool r4_get_profile_params(uint32_t w, R4ProfileParams& out) noexcept {
             out.scan_steps = 76u;  // last 9 steps fold 2*8 + 1 = 17 classes
             break;
         case 4096u:
+        case 8192u:
         case 16384u:
             out.w = w;
             out.L = 255u;
@@ -772,7 +773,9 @@ serval_status_t validate_stream_options(const serval_v2_options_t* opts,
     }
 
     if (opts->profile == SERVAL_WIRE_V2_STREAM_R4) {
-        constexpr uint32_t kValidFlags = SERVAL_V2_FLAG_LAZY_FULL_SCAN | SERVAL_V2_FLAG_REF_SHAKE128;
+        constexpr uint32_t kValidFlags =
+            SERVAL_V2_FLAG_LAZY_FULL_SCAN | SERVAL_V2_FLAG_REF_SHAKE128 |
+            SERVAL_V2_FLAG_M2_LAZY_HORIZON;
         if ((opts->flags & ~kValidFlags) != 0u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }

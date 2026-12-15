@@ -390,6 +390,7 @@ static uint32_t r4_period_for_w(uint32_t w) {
         case 1024u:
             return 85u;
         case 4096u:
+        case 8192u:
         case 16384u:
             return 255u;
         default:
@@ -422,6 +423,7 @@ struct CliConfig {
     uint64_t    seed;
     bool        smoke;
     bool        verify;
+    bool        m2_lazy_horizon;
 };
 
 // ============================================================================
@@ -454,6 +456,9 @@ static int run_sweep_m2(const CliConfig& cfg) {
 
     dec_opts = enc_opts;
     dec_opts.role = SERVAL_V2_ROLE_DECODER;
+    if (cfg.m2_lazy_horizon) {
+        dec_opts.flags |= SERVAL_V2_FLAG_M2_LAZY_HORIZON;
+    }
     if (dec_opts.reorder_capacity < cfg.reorder) {
         dec_opts.reorder_capacity = cfg.reorder;
     }
@@ -917,7 +922,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
     }
     const uint32_t L_period = r4_period_for_w(cfg.w);
     if (L_period == 0u) {
-        std::fprintf(stderr, "[ERROR] r4 unsupported --w %u (expected 64|128|1024|4096|16384)\n", cfg.w);
+        std::fprintf(stderr, "[ERROR] r4 unsupported --w %u (expected 64|128|1024|4096|8192|16384)\n", cfg.w);
         return 2;
     }
 
@@ -1396,6 +1401,9 @@ static int run_sweep_tiny(const CliConfig& cfg, serval_wire_profile_t profile, c
 
     dec_opts = enc_opts;
     dec_opts.role = SERVAL_V2_ROLE_DECODER;
+    if (cfg.m2_lazy_horizon) {
+        dec_opts.flags |= SERVAL_V2_FLAG_M2_LAZY_HORIZON;
+    }
 
     size_t enc_ws_bytes = 0u, dec_ws_bytes = 0u;
     const serval_status_t ews_st = serval_stream_v2_encoder_workspace_bytes(&enc_opts, &enc_ws_bytes);
@@ -1975,7 +1983,7 @@ static void print_usage(const char* prog) {
     std::fprintf(stderr,
         "Usage: %s --suite <m2|r4|t32|t64|pc|p32|cauchy_small|b32_heavy|cauchy32|s5|all> [options]\n"
         "  --isa <auto|avx512_gfni|avx512|avx2_gfni|avx2|avx128|ssse3|neon|scalar>\n"
-        "  --w <u32>          Window size (m2/r4: 64|128|1024|4096|16384; t32: 64|128; t64: 64)\n"
+        "  --w <u32>          Window size (m2/r4: 64|128|1024|4096|8192|16384; t32: 64|128; t64: 64)\n"
         "  --s <u32>          Packet bytes (m2/r4: 4..65536 mult of 4; block: 1..65536; t32/t64: 64)\n"
         "  --k <u32>          Block K (pc/p32: 1024|4096|16384; cauchy_small: 64..256; b32_heavy: 1024|4096; cauchy32: 64..4096)\n"
         "  --g <u32>          Stripe group count for block profiles (1..32, default 1)\n"
@@ -2089,6 +2097,8 @@ int main(int argc, char** argv) {
             if (!parse_u64_strict(need_val(), &cfg.seed)) return 2;
         } else if (std::strcmp(a, "--smoke") == 0) {
             cfg.smoke = true;
+        } else if (std::strcmp(a, "--m2-lazy-horizon") == 0) {
+            cfg.m2_lazy_horizon = true;
         } else if (std::strcmp(a, "--no-verify") == 0) {
             cfg.verify = false;
         } else {

@@ -3963,9 +3963,32 @@ void test_c2_stream_simd_kernels() {
 
     uint32_t simd_suites_checked = 0u;
 
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-    // 1. Direct unit & differential parity tests for ALL AVX-512+GFNI & AVX2+GFNI stream leaves
-    //    across odd & aligned payload sizes (S = 4, 12, 64, 68, 128, 300, 1408) vs exact scalar oracles.
+    // 1. Direct unit & differential parity tests for ALL stream compute leaf suites
+    //    (Scalar, SSSE3, AVX2, AVX2+GFNI, AVX-512, AVX-512+GFNI, NEON) across odd & aligned
+    //    payload sizes (S = 4, 12, 64, 68, 128, 300, 1408) vs exact bytewise oracles.
+    struct StreamKernelSuite {
+        const char* name;
+        uint64_t seed;
+        void (*tiny_scale_gf32_64b)(uint8_t*, const uint8_t*, uint32_t, bool) noexcept;
+        void (*tiny_dot_gf32_64b)(uint8_t*, const uint8_t* const*, const uint32_t*, uint32_t, bool) noexcept;
+        void (*tiny_dot_gf32_64b_indexed)(uint8_t*, const uint8_t* const*, const uint8_t*, uint32_t, bool) noexcept;
+        void (*tiny_scale_gf64_64b)(uint8_t*, const uint8_t*, uint64_t, bool) noexcept;
+        void (*tiny_dot_gf64_64b)(uint8_t*, const uint8_t* const*, const uint64_t*, uint32_t, bool) noexcept;
+        void (*tiny_dot_gf64_64b_indexed)(uint8_t*, const uint8_t* const*, const uint8_t*, uint32_t, bool) noexcept;
+        void (*stream_dot_gf16_1dst)(uint8_t*, const uint8_t* const*, const uint16_t*, uint32_t, size_t, bool) noexcept;
+        void (*stream_m2_eval_cache)(uint8_t*, const uint8_t*, uint32_t, uint32_t, const uint8_t*, const uint16_t*, size_t) noexcept;
+        void (*stream_m2_eval_cache_cm_d5)(uint8_t*, const uint8_t*, uint32_t, const uint8_t*, const uint16_t*, size_t) noexcept;
+        void (*stream_batch_mul_add_gf16)(uint8_t* const*, const uint8_t* const*, const uint16_t*, uint64_t, uint32_t, size_t) noexcept;
+        void (*stream_r4_add_d_gf8)(uint8_t*, const uint8_t*, const uint8_t*, uint32_t, uint32_t, size_t) noexcept;
+        void (*stream_r4_fold_class_gf8)(uint8_t*, uint32_t, const uint8_t*, size_t) noexcept;
+        void (*stream_r4_add_src_fused)(uint8_t*, uint8_t*, uint8_t*, uint8_t*, const uint8_t*, uint8_t, uint16_t, uint16_t, size_t) noexcept;
+        void (*stream_m2_rebuild_chunk)(uint8_t*, uint8_t*, uint32_t, const uint8_t* const*, const uint8_t*, const uint16_t*, const uint8_t*, uint32_t, size_t) noexcept;
+        void (*stream_m2_patch_pair_unfolded)(uint8_t*, uint8_t*, const uint8_t* const*, const uint8_t* const*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*, const uint8_t*, uint32_t, size_t) noexcept;
+        void (*stream_m2_patch_folded_d5)(uint8_t*, uint8_t*, const uint8_t*, const uint8_t* const*, const uint8_t*, const uint8_t*, const uint16_t*, const uint8_t*, uint32_t, uint32_t, size_t) noexcept;
+        void (*stream_dot_gf32_1dst)(uint8_t*, const uint8_t* const*, const uint32_t*, uint32_t, size_t, bool) noexcept;
+        void (*stream_mul_add_gf32_1src)(uint8_t* const*, uint32_t, const uint8_t*, const uint32_t*, size_t, bool) noexcept;
+    };
+
     auto ref_gf16_mul_pkt = [](uint8_t* dst, const uint8_t* src, uint16_t c16, size_t S, bool acc) {
         const size_t half = S >> 1u;
         for (size_t i = 0u; i < half; ++i) {
@@ -4033,9 +4056,9 @@ void test_c2_stream_simd_kernels() {
         }
     };
 
-    auto verify_suite = [&](bool is_avx512) {
-        (void)is_avx512;
-        SplitMix64 rng(is_avx512 ? 0xC2512001ULL : 0xC2202001ULL);
+    auto verify_suite = [&](const StreamKernelSuite& fn) {
+        (void)fn.name;
+        SplitMix64 rng(fn.seed);
         serval::v2::R4ProfileParams r4p{};
         CHECK(serval::v2::r4_get_profile_params(1024u, r4p) && r4p.d == 5u);
         const uint8_t rho = r4p.rho;
@@ -4047,7 +4070,7 @@ void test_c2_stream_simd_kernels() {
         CHECK(serval::v2::r4_get_profile_params(128u, r4p_d3) && r4p_d3.d == 3u);
         uint8_t rho3_pows[3]{1u, r4p_d3.rho, serval::gf8_mul(r4p_d3.rho, r4p_d3.rho)};
 
-        // (0) All 6 planar 64-byte T32 & T64 SIMD leaves (direct scalar-oracle verification!).
+        // (0) All 6 planar 64-byte T32 & T64 leaves (direct scalar-oracle verification!).
         {
             std::vector<uint8_t> t_pool(20u * 64u);
             for (auto& b : t_pool) b = static_cast<uint8_t>(rng.next());
@@ -4062,29 +4085,17 @@ void test_c2_stream_simd_kernels() {
                 tz[i] = static_cast<uint8_t>((i * 7u + 3u) & 127u);
             }
             for (bool acc : {false, true}) {
-                // tiny_scale_gf32_64b & tiny_scale_gf64_64b (c in {0, 1, random})
                 for (uint32_t ci : {0u, 1u, 3u}) {
                     std::vector<uint8_t> r32(64u, 0xA5u), g32 = r32;
                     ref_gf32_mul_pkt(r32.data(), tptrs[2], tc32[ci], 64u, acc);
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                    if (is_avx512) tiny_scale_gf32_64b_avx512_gfni(g32.data(), tptrs[2], tc32[ci], acc);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                    if (!is_avx512) tiny_scale_gf32_64b_avx2_gfni(g32.data(), tptrs[2], tc32[ci], acc);
-#endif
+                    fn.tiny_scale_gf32_64b(g32.data(), tptrs[2], tc32[ci], acc);
                     CHECK(g32 == r32);
 
                     std::vector<uint8_t> r64(64u, 0x5Au), g64 = r64;
                     ref_gf64_mul_64b(r64.data(), tptrs[2], tc64[ci], acc);
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                    if (is_avx512) tiny_scale_gf64_64b_avx512_gfni(g64.data(), tptrs[2], tc64[ci], acc);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                    if (!is_avx512) tiny_scale_gf64_64b_avx2_gfni(g64.data(), tptrs[2], tc64[ci], acc);
-#endif
+                    fn.tiny_scale_gf64_64b(g64.data(), tptrs[2], tc64[ci], acc);
                     CHECK(g64 == r64);
                 }
-                // tiny_dot_gf{32,64}_64b & tiny_dot_gf{32,64}_64b_indexed across cnt in {0, 1, 5, 19}
                 for (uint32_t cnt : {0u, 1u, 5u, 19u}) {
                     std::vector<uint8_t> r32(64u, 0x33u), g32 = r32;
                     std::vector<uint8_t> r32i(64u, 0x44u), g32i = r32i;
@@ -4100,22 +4111,10 @@ void test_c2_stream_simd_kernels() {
                         ref_gf64_mul_64b(r64.data(), tptrs[i], tc64[i], true);
                         ref_gf64_mul_64b(r64i.data(), tptrs[i], serval::v2::kTinyTables.c64[tz[i]], true);
                     }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                    if (is_avx512) {
-                        tiny_dot_gf32_64b_avx512_gfni(g32.data(), tptrs, tc32, cnt, acc);
-                        tiny_dot_gf32_64b_indexed_avx512_gfni(g32i.data(), tptrs, tz, cnt, acc);
-                        tiny_dot_gf64_64b_avx512_gfni(g64.data(), tptrs, tc64, cnt, acc);
-                        tiny_dot_gf64_64b_indexed_avx512_gfni(g64i.data(), tptrs, tz, cnt, acc);
-                    }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                    if (!is_avx512) {
-                        tiny_dot_gf32_64b_avx2_gfni(g32.data(), tptrs, tc32, cnt, acc);
-                        tiny_dot_gf32_64b_indexed_avx2_gfni(g32i.data(), tptrs, tz, cnt, acc);
-                        tiny_dot_gf64_64b_avx2_gfni(g64.data(), tptrs, tc64, cnt, acc);
-                        tiny_dot_gf64_64b_indexed_avx2_gfni(g64i.data(), tptrs, tz, cnt, acc);
-                    }
-#endif
+                    fn.tiny_dot_gf32_64b(g32.data(), tptrs, tc32, cnt, acc);
+                    fn.tiny_dot_gf32_64b_indexed(g32i.data(), tptrs, tz, cnt, acc);
+                    fn.tiny_dot_gf64_64b(g64.data(), tptrs, tc64, cnt, acc);
+                    fn.tiny_dot_gf64_64b_indexed(g64i.data(), tptrs, tz, cnt, acc);
                     CHECK(g32 == r32);
                     CHECK(g32i == r32i);
                     CHECK(g64 == r64);
@@ -4139,15 +4138,9 @@ void test_c2_stream_simd_kernels() {
                 std::vector<uint8_t> got = ref;
                 if (!acc) std::memset(ref.data(), 0, S);
                 for (uint32_t i = 0u; i < 19u; ++i) ref_gf16_mul_pkt(ref.data(), sptrs[i], c16s[i], S, true);
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512) stream_dot_gf16_1dst_avx512_gfni(got.data(), sptrs, c16s, 19u, S, acc);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                if (!is_avx512) stream_dot_gf16_1dst_avx2_gfni(got.data(), sptrs, c16s, 19u, S, acc);
-#endif
+                fn.stream_dot_gf16_1dst(got.data(), sptrs, c16s, 19u, S, acc);
                 CHECK(got == ref);
             }
-            // Direct unit test for stream_batch_mul_add_gf16 with cnt = 70 > 64 & mixed init_mask!
             {
                 const uint32_t bcnt = 70u;
                 std::vector<uint8_t> bdst_ref(bcnt * S, 0x91u);
@@ -4163,22 +4156,14 @@ void test_c2_stream_simd_kernels() {
                     const bool is_init = (i < 64u) && (((imask >> i) & 1ULL) != 0u);
                     ref_gf16_mul_pkt(bdst_ref.data() + static_cast<size_t>(i) * S, bsptrs[i], bc16[i], S, !is_init);
                 }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512) stream_batch_mul_add_gf16_avx512_gfni(bdptrs, bsptrs, bc16, imask, bcnt, S);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                if (!is_avx512) stream_batch_mul_add_gf16_avx2_gfni(bdptrs, bsptrs, bc16, imask, bcnt, S);
-#endif
+                fn.stream_batch_mul_add_gf16(bdptrs, bsptrs, bc16, imask, bcnt, S);
                 CHECK(bdst_got == bdst_ref);
             }
 
-            // (b) stream_r4_fold_class_gf8 (independent scalar DFT oracle + inverse roundtrip for d=3 & d=5!)
-            //     + stream_m2_eval_cache_cm_d5 (independent scalar oracle!)
-            //     + stream_m2_eval_cache (d=0, d=1 with A=85 > 64, d=3, d=5 vs independent scalar oracle!)
+            // (b) stream_r4_fold_class_gf8 (d=3, d=5, & inverse roundtrip) + stream_m2_eval_cache*
             const uint32_t A = 7u;
             std::vector<uint8_t> cm_cache(A * 5u * S);
             for (auto& b : cm_cache) b = static_cast<uint8_t>(rng.next());
-            // Independent scalar DFT oracle for d=5
             std::vector<uint8_t> folded_ref(A * 5u * S, 0u);
             for (uint32_t a = 0u; a < A; ++a) {
                 for (uint32_t h = 0u; h < 5u; ++h) {
@@ -4192,15 +4177,9 @@ void test_c2_stream_simd_kernels() {
             }
             std::vector<uint8_t> folded = cm_cache;
             for (uint32_t a = 0u; a < A; ++a) {
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512) stream_r4_fold_class_gf8_avx512_gfni(folded.data() + a * 5u * S, 5u, rho_pows, S);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                if (!is_avx512) stream_r4_fold_class_gf8_avx2_gfni(folded.data() + a * 5u * S, 5u, rho_pows, S);
-#endif
+                fn.stream_r4_fold_class_gf8(folded.data() + a * 5u * S, 5u, rho_pows, S);
             }
             CHECK(folded == folded_ref);
-            // Also verify d=3 fold against independent scalar DFT oracle!
             {
                 std::vector<uint8_t> f3_in(3u * S);
                 for (auto& b : f3_in) b = static_cast<uint8_t>(rng.next());
@@ -4214,27 +4193,15 @@ void test_c2_stream_simd_kernels() {
                     }
                 }
                 std::vector<uint8_t> f3_got = f3_in;
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512) stream_r4_fold_class_gf8_avx512_gfni(f3_got.data(), 3u, rho3_pows, S);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                if (!is_avx512) stream_r4_fold_class_gf8_avx2_gfni(f3_got.data(), 3u, rho3_pows, S);
-#endif
+                fn.stream_r4_fold_class_gf8(f3_got.data(), 3u, rho3_pows, S);
                 CHECK(f3_got == f3_ref);
             }
-            // Inverse fold with rho_inv must recover cm_cache bit-exact!
             std::vector<uint8_t> unfolded = folded;
             for (uint32_t a = 0u; a < A; ++a) {
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512) stream_r4_fold_class_gf8_avx512_gfni(unfolded.data() + a * 5u * S, 5u, rho_inv, S);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                if (!is_avx512) stream_r4_fold_class_gf8_avx2_gfni(unfolded.data() + a * 5u * S, 5u, rho_inv, S);
-#endif
+                fn.stream_r4_fold_class_gf8(unfolded.data() + a * 5u * S, 5u, rho_inv, S);
             }
             CHECK(unfolded == cm_cache);
 
-            // Verify stream_m2_eval_cache_cm_d5 vs INDEPENDENT scalar GF oracle for BOTH h_r == 0 and h_r == 3!
             uint16_t w16[7] = {0u, 1u, 0x0042u, 0x1234u, 0xABCDu, 0x0001u, 0x7788u};
             for (uint32_t hr : {0u, 3u}) {
                 uint8_t c8[5];
@@ -4249,29 +4216,23 @@ void test_c2_stream_simd_kernels() {
                     ref_gf16_mul_pkt(ref_cm.data(), fold_a.data(), w16[a], S, true);
                 }
                 std::vector<uint8_t> got_cm(S, 0xFFu);
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512) stream_m2_eval_cache_cm_d5_avx512_gfni(got_cm.data(), cm_cache.data(), A, c8, w16, S);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                if (!is_avx512) stream_m2_eval_cache_cm_d5_avx2_gfni(got_cm.data(), cm_cache.data(), A, c8, w16, S);
-#endif
+                fn.stream_m2_eval_cache_cm_d5(got_cm.data(), cm_cache.data(), A, c8, w16, S);
                 CHECK(got_cm == ref_cm);
             }
-
-            // Direct scalar-oracle unit test for stream_m2_eval_cache across d in {0, 1 (A=85 > 64!), 3, 5}!
+            // Verify all-zero w16_vec clears dst on stream_m2_eval_cache_cm_d5!
             {
-                // d == 0 -> must zero dst
+                const uint16_t w16_zero[7]{};
+                std::vector<uint8_t> got_z(S, 0x99u), ref_z(S, 0u);
+                fn.stream_m2_eval_cache_cm_d5(got_z.data(), cm_cache.data(), A, rho_pows, w16_zero, S);
+                CHECK(got_z == ref_z);
+            }
+
+            {
                 std::vector<uint8_t> got_d0(S, 0xCCu), ref_d0(S, 0u);
                 uint8_t c8_dummy[1]{1u};
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512) stream_m2_eval_cache_avx512_gfni(got_d0.data(), cm_cache.data(), 1u, 0u, c8_dummy, w16, S);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                if (!is_avx512) stream_m2_eval_cache_avx2_gfni(got_d0.data(), cm_cache.data(), 1u, 0u, c8_dummy, w16, S);
-#endif
+                fn.stream_m2_eval_cache(got_d0.data(), cm_cache.data(), 1u, 0u, c8_dummy, w16, S);
                 CHECK(got_d0 == ref_d0);
 
-                // d == 1 with A = 85 (> 64!) directly verifies AVX2 & AVX-512 multi-chunk parity!
                 const uint32_t A_big = 85u;
                 std::vector<uint8_t> d1_cache(A_big * S);
                 for (auto& b : d1_cache) b = static_cast<uint8_t>(rng.next());
@@ -4282,15 +4243,9 @@ void test_c2_stream_simd_kernels() {
                     ref_gf16_mul_pkt(ref_d1.data(), d1_cache.data() + static_cast<size_t>(a) * S, w16_big[a], S, true);
                 }
                 std::vector<uint8_t> got_d1(S, 0xEEu);
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512) stream_m2_eval_cache_avx512_gfni(got_d1.data(), d1_cache.data(), A_big, 1u, c8_dummy, w16_big, S);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                if (!is_avx512) stream_m2_eval_cache_avx2_gfni(got_d1.data(), d1_cache.data(), A_big, 1u, c8_dummy, w16_big, S);
-#endif
+                fn.stream_m2_eval_cache(got_d1.data(), d1_cache.data(), A_big, 1u, c8_dummy, w16_big, S);
                 CHECK(got_d1 == ref_d1);
 
-                // d in {3, 5} (bin-major layout [k * A + a])
                 for (uint32_t d_eval : {3u, 5u}) {
                     std::vector<uint8_t> bm_cache(A * d_eval * S);
                     for (auto& b : bm_cache) b = static_cast<uint8_t>(rng.next());
@@ -4308,12 +4263,7 @@ void test_c2_stream_simd_kernels() {
                         ref_gf16_mul_pkt(ref_ev.data(), fa.data(), w16[a], S, true);
                     }
                     std::vector<uint8_t> got_ev(S, 0xDDu);
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                    if (is_avx512) stream_m2_eval_cache_avx512_gfni(got_ev.data(), bm_cache.data(), A, d_eval, c8_ev, w16, S);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                    if (!is_avx512) stream_m2_eval_cache_avx2_gfni(got_ev.data(), bm_cache.data(), A, d_eval, c8_ev, w16, S);
-#endif
+                    fn.stream_m2_eval_cache(got_ev.data(), bm_cache.data(), A, d_eval, c8_ev, w16, S);
                     CHECK(got_ev == ref_ev);
                 }
             }
@@ -4334,12 +4284,7 @@ void test_c2_stream_simd_kernels() {
                                 bp[bi] = is_init ? p : static_cast<uint8_t>(bp[bi] ^ p);
                             }
                         }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                        if (is_avx512) stream_r4_add_d_gf8_avx512_gfni(bank_got.data(), sptrs[3], c8_r4, imask, d_r4, S);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                        if (!is_avx512) stream_r4_add_d_gf8_avx2_gfni(bank_got.data(), sptrs[3], c8_r4, imask, d_r4, S);
-#endif
+                        fn.stream_r4_add_d_gf8(bank_got.data(), sptrs[3], c8_r4, imask, d_r4, S);
                         CHECK(bank_got == bank_ref);
                     }
                 }
@@ -4361,18 +4306,8 @@ void test_c2_stream_simd_kernels() {
                         }
                         zp = serval::gf8_mul(zp, z_test);
                     }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                    if (is_avx512) {
-                        stream_r4_add_src_fused_avx512_gfni(raw_got.data(), mom_got.data(), odel_got.data(),
-                                                            ndel_got.data(), in_data, z_test, ev_c, in_c, S);
-                    }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                    if (!is_avx512) {
-                        stream_r4_add_src_fused_avx2_gfni(raw_got.data(), mom_got.data(), odel_got.data(),
-                                                          ndel_got.data(), in_data, z_test, ev_c, in_c, S);
-                    }
-#endif
+                    fn.stream_r4_add_src_fused(raw_got.data(), mom_got.data(), odel_got.data(),
+                                               ndel_got.data(), in_data, z_test, ev_c, in_c, S);
                     CHECK(raw_got == raw_ref);
                     CHECK(mom_got == mom_ref);
                     CHECK(odel_got == odel_ref);
@@ -4392,9 +4327,9 @@ void test_c2_stream_simd_kernels() {
             for (uint32_t t = 0u; t < 4u; ++t) {
                 const uint8_t z = (t == 0u) ? 0u : static_cast<uint8_t>(1u + t * 37u);
                 const uint8_t aa = static_cast<uint8_t>(t % A);
-                const uint8_t ab = (t == 1u) ? aa : static_cast<uint8_t>((t + 2u) % A);  // t==1 aliases aa==ab!
+                const uint8_t ab = (t == 1u) ? aa : static_cast<uint8_t>((t + 2u) % A);
                 const uint8_t ka = static_cast<uint8_t>(t % 5u);
-                const uint8_t kb = (t == 1u) ? ka : static_cast<uint8_t>((t + 3u) % 5u); // t==1 aliases bin!
+                const uint8_t kb = (t == 1u) ? ka : static_cast<uint8_t>((t + 3u) % 5u);
                 p_srcs[2u * t] = sptrs[2u * t];
                 p_srcs[2u * t + 1u] = sptrs[2u * t + 1u];
                 pa_s[t] = p_srcs[2u * t];
@@ -4410,7 +4345,6 @@ void test_c2_stream_simd_kernels() {
                 p_z8[2u * t] = z; p_z8[2u * t + 1u] = z;
                 pair_z8[t] = z;
             }
-            // Add 2 unpaired singles (indices 8, 9)
             for (uint32_t t = 8u; t < 10u; ++t) {
                 p_srcs[t] = sptrs[t + 4u];
                 p_as[t] = static_cast<uint8_t>(t % A);
@@ -4419,7 +4353,6 @@ void test_c2_stream_simd_kernels() {
                 p_c16[t] = c16s[t + 4u];
                 p_z8[t] = (t == 8u) ? 0u : 0x7Bu;
             }
-            // Scalar oracle on c_ref (unfolded class-major [a*5+k] + moments at A*5)
             for (uint32_t i = 0u; i < 10u; ++i) {
                 ref_gf16_mul_pkt(c_ref.data() + static_cast<size_t>(p_bins[i]) * S, p_srcs[i], p_c16[i], S, true);
                 uint8_t zp = 1u;
@@ -4431,36 +4364,18 @@ void test_c2_stream_simd_kernels() {
                     zp = serval::gf8_mul(zp, p_z8[i]);
                 }
             }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-            if (is_avx512) {
-                stream_m2_patch_pair_unfolded_avx512_gfni(c_unfld.data(), c_unfld.data() + A * 5u * S,
-                                                          pa_s, pb_s, pa_b, pb_b, pa_c, pb_c, pair_z8, 4u, S);
-                stream_m2_rebuild_chunk_avx512_gfni(c_unfld.data(), c_unfld.data() + A * 5u * S, 4u,
-                                                    p_srcs + 8u, p_bins + 8u, p_c16 + 8u, p_z8 + 8u, 2u, S);
-                stream_m2_patch_folded_d5_avx512_gfni(c_fold.data(), c_fold.data() + A * 5u * S, rho_pows,
-                                                      p_srcs, p_as, p_ks, p_c16, p_z8, 4u, 10u, S);
-                for (uint32_t a = 0u; a < A; ++a) {
-                    stream_r4_fold_class_gf8_avx512_gfni(c_fold.data() + a * 5u * S, 5u, rho_inv, S);
-                }
+            fn.stream_m2_patch_pair_unfolded(c_unfld.data(), c_unfld.data() + A * 5u * S,
+                                             pa_s, pb_s, pa_b, pb_b, pa_c, pb_c, pair_z8, 4u, S);
+            fn.stream_m2_rebuild_chunk(c_unfld.data(), c_unfld.data() + A * 5u * S, 4u,
+                                       p_srcs + 8u, p_bins + 8u, p_c16 + 8u, p_z8 + 8u, 2u, S);
+            fn.stream_m2_patch_folded_d5(c_fold.data(), c_fold.data() + A * 5u * S, rho_pows,
+                                         p_srcs, p_as, p_ks, p_c16, p_z8, 4u, 10u, S);
+            for (uint32_t a = 0u; a < A; ++a) {
+                fn.stream_r4_fold_class_gf8(c_fold.data() + a * 5u * S, 5u, rho_inv, S);
             }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-            if (!is_avx512) {
-                stream_m2_patch_pair_unfolded_avx2_gfni(c_unfld.data(), c_unfld.data() + A * 5u * S,
-                                                        pa_s, pb_s, pa_b, pb_b, pa_c, pb_c, pair_z8, 4u, S);
-                stream_m2_rebuild_chunk_avx2_gfni(c_unfld.data(), c_unfld.data() + A * 5u * S, 4u,
-                                                  p_srcs + 8u, p_bins + 8u, p_c16 + 8u, p_z8 + 8u, 2u, S);
-                stream_m2_patch_folded_d5_avx2_gfni(c_fold.data(), c_fold.data() + A * 5u * S, rho_pows,
-                                                    p_srcs, p_as, p_ks, p_c16, p_z8, 4u, 10u, S);
-                for (uint32_t a = 0u; a < A; ++a) {
-                    stream_r4_fold_class_gf8_avx2_gfni(c_fold.data() + a * 5u * S, 5u, rho_inv, S);
-                }
-            }
-#endif
             CHECK(c_unfld == c_ref);
             CHECK(c_fold == c_ref);
 
-            // Also verify stream_m2_rebuild_chunk at m_mom in {2, 6} (tight moment buffer verifies [expr.add] safety!)
             for (uint32_t mm : {2u, 6u}) {
                 std::vector<uint8_t> rb_bins_ref(A * 5u * S, 0u), rb_bins_got = rb_bins_ref;
                 std::vector<uint8_t> rb_mom_ref(mm * S, 0u), rb_mom_got = rb_mom_ref;
@@ -4474,18 +4389,8 @@ void test_c2_stream_simd_kernels() {
                         zp = serval::gf8_mul(zp, p_z8[i]);
                     }
                 }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                if (is_avx512) {
-                    stream_m2_rebuild_chunk_avx512_gfni(rb_bins_got.data(), rb_mom_got.data(), mm,
-                                                        p_srcs, p_bins, p_c16, p_z8, 4u, S);
-                }
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                if (!is_avx512) {
-                    stream_m2_rebuild_chunk_avx2_gfni(rb_bins_got.data(), rb_mom_got.data(), mm,
-                                                      p_srcs, p_bins, p_c16, p_z8, 4u, S);
-                }
-#endif
+                fn.stream_m2_rebuild_chunk(rb_bins_got.data(), rb_mom_got.data(), mm,
+                                           p_srcs, p_bins, p_c16, p_z8, 4u, S);
                 CHECK(rb_bins_got == rb_bins_ref);
                 CHECK(rb_mom_got == rb_mom_ref);
             }
@@ -4504,12 +4409,7 @@ void test_c2_stream_simd_kernels() {
                         ref_gf32_mul_pkt(ref32.data(), sptrs[i], c32s[i + (cnt == 1u ? 2u : 0u)], S, true);
                     }
                     const uint32_t* cp = c32s + (cnt == 1u ? 2u : 0u);
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-                    if (is_avx512) stream_dot_gf32_1dst_avx512_gfni(got32.data(), sptrs, cp, cnt, S, acc);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-                    if (!is_avx512) stream_dot_gf32_1dst_avx2_gfni(got32.data(), sptrs, cp, cnt, S, acc);
-#endif
+                    fn.stream_dot_gf32_1dst(got32.data(), sptrs, cp, cnt, S, acc);
                     CHECK(got32 == ref32);
                 }
             }
@@ -4520,33 +4420,75 @@ void test_c2_stream_simd_kernels() {
                 dptrs[i] = dsts_got.data() + i * S;
                 ref_gf32_mul_pkt(dsts_ref.data() + i * S, sptrs[0], c32s[i], S, true);
             }
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-            if (is_avx512) stream_mul_add_gf32_1src_avx512_gfni(dptrs, 5u, sptrs[0], c32s, S, true);
-#endif
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
-            if (!is_avx512) stream_mul_add_gf32_1src_avx2_gfni(dptrs, 5u, sptrs[0], c32s, S, true);
-#endif
+            fn.stream_mul_add_gf32_1src(dptrs, 5u, sptrs[0], c32s, S, true);
             CHECK(dsts_got == dsts_ref);
         }
         ++simd_suites_checked;
     };
 
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
-    if (serval::isa_supported(serval::IsaLevel::Avx512Gfni)) {
-        verify_suite(true);
+#define SERVAL_MAKE_STREAM_SUITE(NAME, SEED, SUF)                          \
+    StreamKernelSuite{                                                     \
+        NAME, SEED,                                                        \
+        &tiny_scale_gf32_64b_##SUF,                                        \
+        &tiny_dot_gf32_64b_##SUF,                                          \
+        &tiny_dot_gf32_64b_indexed_##SUF,                                  \
+        &tiny_scale_gf64_64b_##SUF,                                        \
+        &tiny_dot_gf64_64b_##SUF,                                          \
+        &tiny_dot_gf64_64b_indexed_##SUF,                                  \
+        &stream_dot_gf16_1dst_##SUF,                                       \
+        &stream_m2_eval_cache_##SUF,                                       \
+        &stream_m2_eval_cache_cm_d5_##SUF,                                 \
+        &stream_batch_mul_add_gf16_##SUF,                                  \
+        &stream_r4_add_d_gf8_##SUF,                                        \
+        &stream_r4_fold_class_gf8_##SUF,                                   \
+        &stream_r4_add_src_fused_##SUF,                                    \
+        &stream_m2_rebuild_chunk_##SUF,                                    \
+        &stream_m2_patch_pair_unfolded_##SUF,                              \
+        &stream_m2_patch_folded_d5_##SUF,                                  \
+        &stream_dot_gf32_1dst_##SUF,                                       \
+        &stream_mul_add_gf32_1src_##SUF,                                   \
+    }
+
+    verify_suite(SERVAL_MAKE_STREAM_SUITE("scalar", 0xC2000001ULL, scalar));
+#if defined(CHEETAH_RATELESS_HAS_SSSE3_KERNELS)
+    if (serval::isa_supported(serval::IsaLevel::Ssse3)) {
+        verify_suite(SERVAL_MAKE_STREAM_SUITE("ssse3", 0xC2100001ULL, ssse3));
+    }
+#endif
+#if defined(CHEETAH_RATELESS_HAS_AVX2_KERNELS)
+    if (serval::isa_supported(serval::IsaLevel::Avx2)) {
+        verify_suite(SERVAL_MAKE_STREAM_SUITE("avx2", 0xC2200001ULL, avx2));
     }
 #endif
 #if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
     if (serval::isa_supported(serval::IsaLevel::Avx2Gfni)) {
-        verify_suite(false);
+        verify_suite(SERVAL_MAKE_STREAM_SUITE("avx2_gfni", 0xC2202001ULL, avx2_gfni));
     }
 #endif
-#endif  // CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS || CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS
+#if defined(CHEETAH_RATELESS_HAS_AVX512_KERNELS)
+    if (serval::isa_supported(serval::IsaLevel::Avx512)) {
+        verify_suite(SERVAL_MAKE_STREAM_SUITE("avx512", 0xC2500001ULL, avx512));
+    }
+#endif
+#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+    if (serval::isa_supported(serval::IsaLevel::Avx512Gfni)) {
+        verify_suite(SERVAL_MAKE_STREAM_SUITE("avx512_gfni", 0xC2512001ULL, avx512_gfni));
+    }
+#endif
+#if defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)
+    if (serval::isa_supported(serval::IsaLevel::Neon)) {
+        verify_suite(SERVAL_MAKE_STREAM_SUITE("neon", 0xC2A64001ULL, neon));
+    }
+#endif
+#undef SERVAL_MAKE_STREAM_SUITE
 
     // 2. End-to-End W=1024 M2-DEC Multi-ISA Parity crossing bank transitions (q_r: 0 -> 1 -> 2)
     //    AND dynamic adaptive cache_folded mode flips (sparse L5 -> dense L25 -> sparse L5)!
     {
-        const uint32_t isas[] = {SERVAL_ISA_SCALAR, SERVAL_ISA_AVX2_GFNI, SERVAL_ISA_AVX512_GFNI};
+        const uint32_t isas[] = {
+            SERVAL_ISA_SCALAR, SERVAL_ISA_SSSE3, SERVAL_ISA_AVX2,
+            SERVAL_ISA_AVX2_GFNI, SERVAL_ISA_AVX512, SERVAL_ISA_AVX512_GFNI, SERVAL_ISA_NEON,
+        };
         const uint32_t W = 1024u;
         const size_t S = 1408u;
         const uint32_t N = 1600u;
@@ -4840,6 +4782,478 @@ void test_c2_stream_simd_kernels() {
     }
 }
 
+void test_sv2_m2_lazy_horizon() {
+    using namespace serval::v2::stream;
+
+    // 1. Exact +0 B workspace lock vs eager across W in {64, 128, 1024} & S=1408.
+    for (uint32_t W : {64u, 128u, 1024u}) {
+        serval_v2_options_t oe{}, ol{};
+        CHECK(serval_stream_v2_config_default(&oe, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_OK);
+        oe.w = W;
+        oe.packet_bytes = 1408u;
+        ol = oe;
+        ol.flags |= SERVAL_V2_FLAG_M2_LAZY_HORIZON;
+        size_t wse = 0u, wsl = 0u;
+        CHECK(m2_decoder_workspace_bytes(&oe, &wse) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_workspace_bytes(&ol, &wsl) == SERVAL_STATUS_OK);
+        CHECK(wsl == wse);
+    }
+
+    // 2. Instrumented parity & churn reduction across W in {128, 1024}, L=10%, R=0 & R=16.
+    auto run_stream_case = [](uint32_t W, uint32_t N, uint32_t jitter, bool lazy_flag,
+                              uint32_t pending_cap, M2DecStats& out_stats,
+                              uint32_t& out_popped, uint32_t& out_lost) {
+        const size_t S = 256u;
+        std::vector<uint8_t> pkts(N * S);
+        for (uint32_t s = 0u; s < N; ++s) fill_source_packet(s, 0x562000ULL ^ W, pkts.data() + s * S, S);
+
+        serval_v2_options_t eo{};
+        CHECK(serval_stream_v2_config_default(&eo, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_OK);
+        eo.w = W;
+        eo.packet_bytes = static_cast<uint32_t>(S);
+        size_t ews = 0u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&eo, &ews) == SERVAL_STATUS_OK);
+        AlignedBuf ebuf(ews);
+        serval_stream_v2_encoder_t* enc = nullptr;
+        CHECK(serval_stream_v2_encoder_create(&eo, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
+
+        serval_v2_options_t dopts = eo;
+        dopts.role = SERVAL_V2_ROLE_DECODER;
+        dopts.pending_capacity = pending_cap;
+        if (lazy_flag) dopts.flags |= SERVAL_V2_FLAG_M2_LAZY_HORIZON;
+        size_t dws = 0u;
+        CHECK(m2_decoder_workspace_bytes(&dopts, &dws) == SERVAL_STATUS_OK);
+        AlignedBuf dbuf(dws);
+        M2Decoder* dec = nullptr;
+        CHECK(m2_decoder_create(&dopts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+        std::vector<bool> lost(N, false);
+        std::vector<bool> rec(N, false);
+        uint32_t total_lost = 0u, lost_rec = 0u, total_pop = 0u;
+        std::vector<uint8_t> wire(S), pop_buf(S);
+        auto drain = [&]() {
+            for (;;) {
+                uint64_t oseq = 0u;
+                size_t olen = 0u;
+                const serval_status_t pst = m2_decoder_pop_recovered(dec, &oseq, pop_buf.data(), S, &olen);
+                if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+                CHECK(pst == SERVAL_STATUS_OK && olen == S && oseq < N);
+                CHECK(!rec[oseq]);
+                CHECK(std::memcmp(pop_buf.data(), pkts.data() + oseq * S, S) == 0);
+                rec[oseq] = true;
+                ++total_pop;
+                if (lost[oseq]) ++lost_rec;
+            }
+        };
+        auto feed_src = [&](uint64_t seq) {
+            serval_status_t st = SERVAL_STATUS_NEED_DRAIN;
+            for (uint32_t t = 0u; t < 32u && st == SERVAL_STATUS_NEED_DRAIN; ++t) {
+                st = m2_decoder_add_source(dec, seq, pkts.data() + seq * S, S);
+                if (st == SERVAL_STATUS_NEED_DRAIN) drain();
+            }
+            CHECK(st == SERVAL_STATUS_OK || (st == SERVAL_STATUS_DUPLICATE_PACKET && rec[seq]));
+            drain();
+        };
+        auto feed_rep = [&](uint64_t rord, uint64_t nseq) {
+            size_t wr = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, rord, wire.data(), S, &wr) == SERVAL_STATUS_OK && wr == S);
+            serval_status_t st = SERVAL_STATUS_NEED_DRAIN;
+            for (uint32_t t = 0u; t < 32u && st == SERVAL_STATUS_NEED_DRAIN; ++t) {
+                st = m2_decoder_add_repair(dec, rord, nseq, wire.data(), S);
+                if (st == SERVAL_STATUS_NEED_DRAIN) drain();
+            }
+            CHECK(st == SERVAL_STATUS_OK || st == SERVAL_STATUS_DEPENDENT_REPAIR);
+            drain();
+        };
+
+        std::vector<uint64_t> rbuf;
+        SplitMix64 rng_loss(0xCAFEBABE12345678ULL ^ W);
+        SplitMix64 rng_reord(0xD00DFEED87654321ULL ^ W);
+        uint64_t rord = 0u;
+        uint32_t lost_since = 0u;
+        for (uint32_t s = 0u; s < N; ++s) {
+            CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+            if (jitter > 0u) {
+                while (!rbuf.empty()) {
+                    size_t oi = 0u;
+                    for (size_t k = 1u; k < rbuf.size(); ++k) if (rbuf[k] < rbuf[oi]) oi = k;
+                    if (s - rbuf[oi] >= jitter) {
+                        const uint64_t dseq = rbuf[oi];
+                        rbuf[oi] = rbuf.back();
+                        rbuf.pop_back();
+                        feed_src(dseq);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            const bool is_lost = (s + 16u < N) && ((rng_loss.next() % 100u) < 10u);
+            if (is_lost) {
+                lost[s] = true;
+                ++total_lost;
+                ++lost_since;
+            } else if (jitter == 0u) {
+                feed_src(s);
+            } else {
+                rbuf.push_back(s);
+                if (rbuf.size() == jitter || (rbuf.size() >= 2u && (rng_reord.next() & 1u) != 0u)) {
+                    const size_t pick = static_cast<size_t>(rng_reord.next() % rbuf.size());
+                    const uint64_t dseq = rbuf[pick];
+                    rbuf[pick] = rbuf.back();
+                    rbuf.pop_back();
+                    feed_src(dseq);
+                }
+            }
+            if (((s + 1u) % 7u) == 0u || lost_since >= 4u) {
+                const uint32_t bursts = (lost_since >= 4u) ? 2u : 1u;
+                for (uint32_t b = 0u; b < bursts; ++b) feed_rep(rord++, s);
+                lost_since = 0u;
+            }
+        }
+        while (!rbuf.empty()) {
+            size_t oi = 0u;
+            for (size_t k = 1u; k < rbuf.size(); ++k) if (rbuf[k] < rbuf[oi]) oi = k;
+            const uint64_t dseq = rbuf[oi];
+            rbuf[oi] = rbuf.back();
+            rbuf.pop_back();
+            feed_src(dseq);
+        }
+        for (uint32_t k = 0u; lost_rec < total_lost && k < 32u; ++k) {
+            feed_rep(rord++, N - 1u);
+        }
+        CHECK(lost_rec == total_lost);
+        out_stats = m2_decoder_stats(dec);
+        out_popped = total_pop;
+        out_lost = total_lost;
+        m2_decoder_destroy(dec);
+        serval_stream_v2_encoder_destroy(enc);
+    };
+
+    // R=0: lazy-horizon must never stage (horizon_staged == 0) & match eager recovery!
+    {
+        M2DecStats st_e{}, st_l{};
+        uint32_t pop_e = 0u, pop_l = 0u, lost_e = 0u, lost_l = 0u;
+        run_stream_case(128u, 512u, 0u, false, 64u, st_e, pop_e, lost_e);
+        run_stream_case(128u, 512u, 0u, true,  64u, st_l, pop_l, lost_l);
+        CHECK(pop_l == pop_e && lost_l == lost_e);
+        CHECK(st_l.horizon_staged == 0u);
+    }
+
+    // R=16: lazy-horizon slashes late_free + late_piv churn & false recoveries on W=128 & W=1024!
+    for (uint32_t W : {128u, 1024u}) {
+        const uint32_t N = (W == 128u) ? 512u : 2560u;
+        M2DecStats st_e{}, st_l{};
+        uint32_t pop_e = 0u, pop_l = 0u, lost_e = 0u, lost_l = 0u;
+        run_stream_case(W, N, 16u, false, 64u, st_e, pop_e, lost_e);
+        run_stream_case(W, N, 16u, true,  64u, st_l, pop_l, lost_l);
+        CHECK(lost_l == lost_e);
+        CHECK(st_l.horizon_staged > 0u);
+        CHECK(st_l.horizon_replayed == st_l.horizon_staged);
+        CHECK(st_l.deferred_count == 0u);
+        CHECK((st_l.late_free_sources + st_l.late_piv_sources) * 4u <
+              (st_e.late_free_sources + st_e.late_piv_sources));
+        CHECK(pop_l < pop_e);
+        std::printf("[INFO] [SV-2 W=%u R=16] EAGER(late_free=%llu,late_piv=%llu,patches=%llu,rebuilds=%llu,pop=%u) -> "
+                    "LAZY(late_free=%llu,late_piv=%llu,patches=%llu,rebuilds=%llu,staged=%llu,max_occ=%u,pop=%u)\n",
+                    W,
+                    static_cast<unsigned long long>(st_e.late_free_sources),
+                    static_cast<unsigned long long>(st_e.late_piv_sources),
+                    static_cast<unsigned long long>(st_e.cache_patches),
+                    static_cast<unsigned long long>(st_e.cache_rebuilds), pop_e,
+                    static_cast<unsigned long long>(st_l.late_free_sources),
+                    static_cast<unsigned long long>(st_l.late_piv_sources),
+                    static_cast<unsigned long long>(st_l.cache_patches),
+                    static_cast<unsigned long long>(st_l.cache_rebuilds),
+                    static_cast<unsigned long long>(st_l.horizon_staged),
+                    st_l.horizon_max_staged, pop_l);
+    }
+
+    // 3. Edge cases: Q=0 eager fallback, Q=4 slot saturation flush, duplicate & contradiction while staged,
+    //    and repeated-endpoint end-of-stream flush with a loss inside the final H packets!
+    {
+        M2DecStats st_q0{}, st_q4{};
+        uint32_t p0 = 0u, l0 = 0u, p4 = 0u, l4 = 0u;
+        run_stream_case(128u, 512u, 16u, true, 0u, st_q0, p0, l0);
+        CHECK(st_q0.horizon_staged == 0u);
+        run_stream_case(128u, 512u, 16u, true, 4u, st_q4, p4, l4);
+        CHECK(st_q4.horizon_max_staged <= 2u);
+        CHECK(st_q4.deferred_count == 0u);
+    }
+    {
+        const uint32_t W = 64u;
+        const size_t S = 64u;
+        serval_v2_options_t eo{};
+        CHECK(serval_stream_v2_config_default(&eo, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_OK);
+        eo.w = W;
+        eo.packet_bytes = static_cast<uint32_t>(S);
+        size_t ews = 0u, dws = 0u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&eo, &ews) == SERVAL_STATUS_OK);
+        serval_v2_options_t dopts = eo;
+        dopts.role = SERVAL_V2_ROLE_DECODER;
+        dopts.flags |= SERVAL_V2_FLAG_M2_LAZY_HORIZON;
+        CHECK(m2_decoder_workspace_bytes(&dopts, &dws) == SERVAL_STATUS_OK);
+        AlignedBuf ebuf(ews), dbuf(dws);
+        serval_stream_v2_encoder_t* enc = nullptr;
+        M2Decoder* dec = nullptr;
+        CHECK(serval_stream_v2_encoder_create(&eo, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_create(&dopts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+        std::vector<uint8_t> pkts(40u * S);
+        for (uint32_t s = 0u; s < 40u; ++s) {
+            fill_source_packet(s, 0x562E11ULL, pkts.data() + s * S, S);
+            CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+        }
+        for (uint32_t s = 0u; s < 10u; ++s) CHECK(m2_decoder_add_source(dec, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_source(dec, 20u, pkts.data() + 20u * S, S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_add_source(dec, 10u, pkts.data() + 10u * S, S) == SERVAL_STATUS_OK);
+        for (uint32_t s = 11u; s < 40u; ++s) {
+            if (s == 20u || s == 35u || s == 38u) continue;
+            CHECK(m2_decoder_add_source(dec, s, pkts.data() + s * S, S) == SERVAL_STATUS_OK);
+        }
+        std::vector<uint8_t> rep0(S), rep1(S), bad_rep0(S);
+        size_t wr = 0u;
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, rep0.data(), S, &wr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 1u, rep1.data(), S, &wr) == SERVAL_STATUS_OK);
+        bad_rep0 = rep0;
+        bad_rep0[0] ^= 0xFFu;
+
+        CHECK(m2_decoder_add_repair(dec, 0u, 39u, rep0.data(), S) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_stats(dec).horizon_staged == 1u);
+        CHECK(m2_decoder_stats(dec).deferred_count == 1u);
+        CHECK(m2_decoder_add_repair(dec, 0u, 39u, rep0.data(), S) == SERVAL_STATUS_DUPLICATE_PACKET);
+        CHECK(m2_decoder_add_repair(dec, 0u, 39u, bad_rep0.data(), S) == SERVAL_STATUS_INCONSISTENT_EQUATION);
+        serval_status_t st1 = m2_decoder_add_repair(dec, 1u, 39u, rep1.data(), S);
+        CHECK(st1 == SERVAL_STATUS_OK);
+        std::map<uint64_t, std::vector<uint8_t>> got;
+        for (;;) {
+            uint64_t oseq = 0u;
+            size_t olen = 0u;
+            std::vector<uint8_t> ob(S);
+            const serval_status_t pst = m2_decoder_pop_recovered(dec, &oseq, ob.data(), S, &olen);
+            if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+            CHECK(pst == SERVAL_STATUS_OK && olen == S);
+            got[oseq] = std::move(ob);
+        }
+        CHECK(got.size() == 2u && got.count(35u) == 1u && got.count(38u) == 1u);
+        CHECK(std::memcmp(got[35u].data(), pkts.data() + 35u * S, S) == 0);
+        CHECK(std::memcmp(got[38u].data(), pkts.data() + 38u * S, S) == 0);
+        m2_decoder_destroy(dec);
+        serval_stream_v2_encoder_destroy(enc);
+    }
+
+    std::printf("[PASS] [SV-2] M2-LAZY-HORIZON (+0 B WS, R=0 zero-stage, R=16 churn cut, Q=0/Q=4/dup/inconsistent/tail-flush) verified!\n");
+}
+
+void test_sv5a_wide_windows() {
+    using namespace serval::v2;
+    using namespace serval::v2::stream;
+    // [SV-5A] Wide-window R4 + M2-DEC validation across W in {4096, 8192, 16384}:
+    //   1. Exact R4ProfileParams (L=255, A=51, d=5, B_period=68, scan_steps=229) and
+    //      ceil(W / 229) == {18, 36, 72} sequential scan bound across a full L=255 bank rollover.
+    //   2. Mode 2A == Mode 2B (LAZY_FULL_SCAN) == Direct Scalar Oracle bit-exactness across bank 0 -> 1.
+    //   3. End-to-end M2-DEC recovery across > W packets with reorder=16 (Eager & M2-LAZY-HORIZON).
+    const uint32_t wide_ws[3] = {4096u, 8192u, 16384u};
+    const uint32_t expected_scan_bounds[3] = {18u, 36u, 72u};
+
+    for (size_t wi = 0u; wi < 3u; ++wi) {
+        const uint32_t W = wide_ws[wi];
+        const uint32_t max_scans = expected_scan_bounds[wi];
+
+        R4ProfileParams pp{};
+        CHECK(r4_get_profile_params(W, pp));
+        CHECK(pp.w == W && pp.L == 255u && pp.A == 51u && pp.d == 5u &&
+              pp.B_period == 68u && pp.base_scale == 1u && pp.scan_steps == 229u);
+
+        // 1 & 2. R4 Mode 2A == Mode 2B == Direct Oracle across full L=255 rollover (270 emissions, D=3 & D=5).
+        const size_t S = 32u;
+        const uint32_t n_src = W + 270u;
+        std::vector<std::array<uint8_t, 32>> srcs(n_src);
+        for (uint32_t s = 0u; s < n_src; ++s) {
+            fill_source_packet(s, 0x55A000ULL + W, srcs[s].data(), S);
+        }
+        auto get_src = [&](uint64_t s) -> const uint8_t* {
+            return srcs[static_cast<size_t>(s)].data();
+        };
+
+        for (uint32_t law : {uint32_t{SERVAL_V2_LAW_DEFAULT}, uint32_t{SERVAL_V2_LAW_R4_D5}}) {
+            serval_v2_options_t opts2a{}, opts2b{};
+            CHECK(serval_stream_v2_config_default(&opts2a, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_OK);
+            opts2a.w = W;
+            opts2a.packet_bytes = static_cast<uint32_t>(S);
+            opts2a.coding_law = law;
+            opts2a.session_epoch = 551u + W;
+            for (uint32_t i = 0u; i < 32u; ++i) opts2a.code_seed[i] = static_cast<uint8_t>(0x30u + i);
+            opts2b = opts2a;
+            opts2b.flags |= SERVAL_V2_FLAG_LAZY_FULL_SCAN;
+
+            size_t sz2a = 0u, sz2b = 0u;
+            CHECK(r4_encoder_workspace_bytes(&opts2a, &sz2a) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&opts2b, &sz2b) == SERVAL_STATUS_OK);
+            AlignedBuf b2a(sz2a), b2b(sz2b);
+            R4Encoder* e2a = nullptr;
+            serval_stream_v2_encoder_t* e2b = nullptr;
+            CHECK(r4_encoder_create(&opts2a, b2a.ptr, sz2a, &e2a) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_encoder_create(&opts2b, b2b.ptr, sz2b, &e2b) == SERVAL_STATUS_OK);
+
+            // Prefill W sources so window is full before crossing bank rollover!
+            for (uint32_t s = 0u; s < W; ++s) {
+                CHECK(r4_encoder_add_source(e2a, s, srcs[s].data(), S) == SERVAL_STATUS_OK);
+                CHECK(serval_stream_v2_encoder_add_source(e2b, s, srcs[s].data(), S) == SERVAL_STATUS_OK);
+            }
+            uint64_t r_ord = 0u;
+            uint32_t peak_scans = 0u;
+            for (uint32_t step = 0u; step < 270u; ++step) {
+                const uint32_t s = W + step;
+                CHECK(r4_encoder_add_source(e2a, s, srcs[s].data(), S) == SERVAL_STATUS_OK);
+                CHECK(serval_stream_v2_encoder_add_source(e2b, s, srcs[s].data(), S) == SERVAL_STATUS_OK);
+                uint8_t w2a[32]{}, w2b[32]{}, wor[32]{};
+                size_t n2a = 0u, n2b = 0u;
+                CHECK(r4_encoder_emit_repair(e2a, r_ord, w2a, S, &n2a) == SERVAL_STATUS_OK);
+                CHECK(serval_stream_v2_encoder_emit_repair(e2b, r_ord, w2b, S, &n2b) == SERVAL_STATUS_OK);
+                CHECK(n2a == S && n2b == S);
+                CHECK(std::memcmp(w2a, w2b, S) == 0);
+                const R4EncStats st = r4_encoder_stats(e2a);
+                if (st.last_emit_scans > peak_scans) peak_scans = st.last_emit_scans;
+                CHECK(st.last_emit_scans <= max_scans);
+                // Direct scalar oracle checks at bank start, mid-bank, rollover boundary (254..256), and post-rollover!
+                if (r_ord == 0u || r_ord == 127u || (r_ord >= 253u && r_ord <= 258u) || r_ord == 269u) {
+                    direct_r4_repair(opts2a, r_ord, s, get_src, wor);
+                    CHECK(std::memcmp(w2a, wor, S) == 0);
+                }
+                ++r_ord;
+            }
+            CHECK(peak_scans > 0u && peak_scans <= max_scans);
+            r4_encoder_destroy(e2a);
+            serval_stream_v2_encoder_destroy(e2b);
+        }
+
+        // 3. End-to-end M2-DEC recovery across W + 640 packets with reorder=16 (Eager & M2-LAZY-HORIZON)!
+        for (bool lazy_h : {false, true}) {
+            const size_t S_dec = 64u;
+            const uint32_t total_pkts = W + 640u;
+            const uint32_t J_reord = 16u;
+            serval_v2_options_t eo{}, dopts{};
+            CHECK(serval_stream_v2_config_default(&eo, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_OK);
+            eo.w = W;
+            eo.packet_bytes = static_cast<uint32_t>(S_dec);
+            eo.session_epoch = 900u + W;
+            for (uint32_t i = 0u; i < 32u; ++i) eo.code_seed[i] = static_cast<uint8_t>(0x71u + i);
+            dopts = eo;
+            dopts.role = SERVAL_V2_ROLE_DECODER;
+            dopts.u_cap = 64u;
+            dopts.v_max = 128u;
+            dopts.reorder_capacity = J_reord;
+            dopts.pending_capacity = 32u;
+            if (lazy_h) {
+                dopts.flags |= SERVAL_V2_FLAG_M2_LAZY_HORIZON;
+            }
+
+            size_t ews = 0u, dws = 0u;
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&eo, &ews) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&dopts, &dws) == SERVAL_STATUS_OK);
+            AlignedBuf ebuf(ews), dbuf(dws);
+            serval_stream_v2_encoder_t* enc = nullptr;
+            serval_stream_v2_decoder_t* dec = nullptr;
+            CHECK(serval_stream_v2_encoder_create(&eo, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&dopts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+            // Deterministic loss set: 2 bursts (size 4 and size 6) + scattered losses near & past W rollover!
+            std::vector<uint8_t> dropped(total_pkts, 0u);
+            for (uint32_t k = 0u; k < 4u; ++k) dropped[120u + k] = 1u;
+            for (uint32_t k = 0u; k < 6u; ++k) dropped[W - 20u + k] = 1u;
+            for (uint32_t s = W + 40u; s < W + 480u; s += 37u) dropped[s] = 1u;
+            uint32_t expected_lost = 0u;
+            for (uint8_t d : dropped) expected_lost += d;
+
+            // Pre-generate source payloads and build deterministic bounded reorder schedule (lag <= 16).
+            std::vector<uint8_t> all_src(static_cast<size_t>(total_pkts) * S_dec);
+            for (uint32_t s = 0u; s < total_pkts; ++s) {
+                fill_source_packet(s, 0x55ADECULL + W, all_src.data() + static_cast<size_t>(s) * S_dec, S_dec);
+            }
+            struct ArrEvt { uint32_t deliver_t; uint32_t seq; };
+            std::vector<std::vector<uint32_t>> arrive_at(total_pkts + J_reord + 1u);
+            for (uint32_t s = 0u; s < total_pkts; ++s) {
+                if (dropped[s]) continue;
+                const uint32_t lag = (s * 7u + 3u) % (J_reord + 1u);
+                arrive_at[s + lag].push_back(s);
+            }
+
+            std::map<uint64_t, std::vector<uint8_t>> recovered;
+            auto drain = [&]() {
+                for (;;) {
+                    uint64_t oseq = 0u;
+                    size_t olen = 0u;
+                    std::vector<uint8_t> ob(S_dec);
+                    const serval_status_t pst =
+                        serval_stream_v2_decoder_pop_recovered(dec, &oseq, ob.data(), S_dec, &olen);
+                    if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+                    CHECK(pst == SERVAL_STATUS_OK && olen == S_dec);
+                    CHECK(oseq < total_pkts);
+                    CHECK(std::memcmp(ob.data(), all_src.data() + static_cast<size_t>(oseq) * S_dec, S_dec) == 0);
+                    CHECK(recovered.emplace(oseq, std::move(ob)).second);
+                }
+            };
+
+            uint64_t r_ord = 0u;
+            std::vector<uint8_t> wire(S_dec);
+            for (uint32_t t = 0u; t < total_pkts; ++t) {
+                CHECK(serval_stream_v2_encoder_add_source(
+                          enc, t, all_src.data() + static_cast<size_t>(t) * S_dec, S_dec) == SERVAL_STATUS_OK);
+                for (uint32_t s_arr : arrive_at[t]) {
+                    const serval_status_t sst = serval_stream_v2_decoder_add_source(
+                        dec, s_arr, all_src.data() + static_cast<size_t>(s_arr) * S_dec, S_dec);
+                    CHECK(sst == SERVAL_STATUS_OK || sst == SERVAL_STATUS_DUPLICATE_PACKET);
+                    drain();
+                }
+                // Emit 1 repair every 16 packets near loss regions (plenty of rank margin for all bursts).
+                const bool need_rep = (t >= 115u && t <= 220u && (t % 8u) == 0u) ||
+                                      (t >= W - 30u && t <= W + 560u && (t % 16u) == 0u);
+                if (need_rep) {
+                    size_t wr = 0u;
+                    CHECK(serval_stream_v2_encoder_emit_repair(enc, r_ord, wire.data(), S_dec, &wr) == SERVAL_STATUS_OK);
+                    CHECK(wr == S_dec);
+                    const serval_status_t rst =
+                        serval_stream_v2_decoder_add_repair(dec, r_ord, t, wire.data(), S_dec);
+                    CHECK(rst == SERVAL_STATUS_OK || rst == SERVAL_STATUS_DEPENDENT_REPAIR);
+                    drain();
+                    ++r_ord;
+                }
+            }
+            // Deliver remaining reordered tail sources and flush end-of-stream.
+            for (uint32_t t = total_pkts; t < arrive_at.size(); ++t) {
+                for (uint32_t s_arr : arrive_at[t]) {
+                    const serval_status_t sst = serval_stream_v2_decoder_add_source(
+                        dec, s_arr, all_src.data() + static_cast<size_t>(s_arr) * S_dec, S_dec);
+                    CHECK(sst == SERVAL_STATUS_OK || sst == SERVAL_STATUS_DUPLICATE_PACKET);
+                    drain();
+                }
+            }
+            for (uint32_t tail = 0u; tail < 2u; ++tail) {
+                size_t wr = 0u;
+                CHECK(serval_stream_v2_encoder_emit_repair(enc, r_ord, wire.data(), S_dec, &wr) == SERVAL_STATUS_OK);
+                const serval_status_t rst =
+                    serval_stream_v2_decoder_add_repair(dec, r_ord, total_pkts - 1u, wire.data(), S_dec);
+                CHECK(rst == SERVAL_STATUS_OK || rst == SERVAL_STATUS_DEPENDENT_REPAIR);
+                drain();
+                ++r_ord;
+            }
+            uint32_t lost_recovered = 0u;
+            for (uint32_t s = 0u; s < total_pkts; ++s) {
+                if (dropped[s] != 0u) {
+                    CHECK(recovered.count(s) == 1u);
+                    ++lost_recovered;
+                }
+            }
+            CHECK(lost_recovered == expected_lost);
+
+            serval_stream_v2_decoder_destroy(dec);
+            serval_stream_v2_encoder_destroy(enc);
+        }
+    }
+
+    std::printf("[PASS] [SV-5A] Wide windows W={4096, 8192, 16384}: R4 L=255 rollover/oracle/scan-bounds (18/36/72) + M2-DEC R=16 (Eager & Lazy-Horizon) verified!\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4857,6 +5271,8 @@ int main() {
     test_r3_hardening_regressions();
     test_c1_r2_hardening_regressions();
     test_c2_stream_simd_kernels();
+    test_sv2_m2_lazy_horizon();
+    test_sv5a_wide_windows();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "SERVAL V2 STREAM TEST FAILED (%d failure(s))\n", g_failures);

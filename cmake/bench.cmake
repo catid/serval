@@ -4,7 +4,8 @@
 # Modular CMake fragment for Verification Suites & Benchmarks (owned by verifier).
 
 # === Verification Suites ===
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_algebraic_theorems.cpp" AND
+if(_cr_has_fountain_impl AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_algebraic_theorems.cpp" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_encoder.cpp" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_decoder.cpp")
     cheetah_rateless_add_test(test_algebraic_theorems tests/test_algebraic_theorems.cpp)
@@ -15,7 +16,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_algebraic_theorems.cpp" AND
     endif()
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fuzz_differential.cpp" AND
+if(_cr_has_fountain_impl AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fuzz_differential.cpp" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_encoder.cpp" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/fountain/fountain_decoder.cpp")
     cheetah_rateless_add_test(test_fuzz_differential tests/test_fuzz_differential.cpp)
@@ -27,7 +29,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fuzz_differential.cpp" AND
 endif()
 
 # === Benchmarks ===
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/bench_rateless.cpp")
+if(_cr_has_fountain_impl AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/bench_rateless.cpp")
     cheetah_rateless_add_bench(bench_rateless bench/bench_rateless.cpp)
 endif()
 
@@ -41,7 +43,7 @@ if(CHEETAH_RATELESS_BUILD_BENCHMARKS AND
         CXX_EXTENSIONS OFF
     )
     target_compile_definitions(bench_serval_v2 PRIVATE
-        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${SERVAL_ENABLE_V2_FOUNTAIN}>
+        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_v2_fountain_enabled}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
     target_compile_options(bench_serval_v2 PRIVATE

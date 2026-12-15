@@ -29,7 +29,12 @@ endif()
 # Strictly gated on SERVAL_ENABLE_V2_FOUNTAIN (defined in root CMakeLists.txt).
 # Fails closed at configure time if any required source TU is missing.
 # ----------------------------------------------------------------------------
-if(SERVAL_ENABLE_V2_FOUNTAIN)
+if(DEFINED _serval_v2_fountain_enabled)
+    set(_v2f_active ${_serval_v2_fountain_enabled})
+else()
+    set(_v2f_active ${SERVAL_ENABLE_V2_FOUNTAIN})
+endif()
+if(_v2f_active)
     foreach(_v2f_src IN ITEMS
         src/internal/v2_fountain/v2_fountain_prf.cpp
         src/internal/v2_fountain/v2_fountain_kernels_scalar.cpp

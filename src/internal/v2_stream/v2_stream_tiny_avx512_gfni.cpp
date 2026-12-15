@@ -292,13 +292,6 @@ static inline __m128i avx512_gfni_hxor_lanes128(__m512i z) noexcept {
     return _mm_xor_si128(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
 }
 
-static inline uint64_t avx512_gfni_hxor_lanes64(__m512i z) noexcept {
-    const __m128i x = avx512_gfni_hxor_lanes128(z);
-    const uint64_t lo = static_cast<uint64_t>(_mm_cvtsi128_si64(x));
-    const uint64_t hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(x, x)));
-    return lo ^ hi;
-}
-
 // 4-packet ZMM GF32 MAC where each 128-bit lane L of T holds Tw32Entry.k[0..8] for packet L.
 static inline void avx512_gfni_gf32_mac_4lanes_shuf(__m512i& p0, __m512i& p1,
                                                     __m512i& q0, __m512i& q1,
@@ -425,6 +418,12 @@ static inline void avx512_gfni_gf32_mac_8lanes_one(__m512i& y0, __m512i& y1, __m
     }
 }
 
+static inline __m128i avx512_gfni_hxor_pair64(__m512i z_lo, __m512i z_hi) noexcept {
+    const __m128i a = avx512_gfni_hxor_lanes128(z_lo);
+    const __m128i b = avx512_gfni_hxor_lanes128(z_hi);
+    return _mm_xor_si128(_mm_unpacklo_epi64(a, b), _mm_unpackhi_epi64(a, b));
+}
+
 static inline void avx512_gfni_load_half_8x4_full(const uint8_t* const* srcs,
                                                   size_t byte_off,
                                                   __m512i& out0, __m512i& out1,
@@ -462,19 +461,11 @@ static inline void avx512_gfni_finish_gf64_64b(uint8_t* dst,
                                                __m512i L0, __m512i L1, __m512i L2, __m512i L3,
                                                __m512i H0, __m512i H1, __m512i H2, __m512i H3,
                                                bool accumulate) noexcept {
-    const uint64_t r0 = avx512_gfni_hxor_lanes64(L0);  // off 0
-    const uint64_t r1 = avx512_gfni_hxor_lanes64(L2);  // off 8
-    const uint64_t r2 = avx512_gfni_hxor_lanes64(L1);  // off 16
-    const uint64_t r3 = avx512_gfni_hxor_lanes64(L3);  // off 24
-    const uint64_t r4 = avx512_gfni_hxor_lanes64(H0);  // off 32
-    const uint64_t r5 = avx512_gfni_hxor_lanes64(H2);  // off 40
-    const uint64_t r6 = avx512_gfni_hxor_lanes64(H1);  // off 48
-    const uint64_t r7 = avx512_gfni_hxor_lanes64(H3);  // off 56
-
-    const __m128i x0 = _mm_set_epi64x(static_cast<long long>(r1), static_cast<long long>(r0));
-    const __m128i x1 = _mm_set_epi64x(static_cast<long long>(r3), static_cast<long long>(r2));
-    const __m128i x2 = _mm_set_epi64x(static_cast<long long>(r5), static_cast<long long>(r4));
-    const __m128i x3 = _mm_set_epi64x(static_cast<long long>(r7), static_cast<long long>(r6));
+    // Pure-SIMD horizontal reduction: zero XMM->GPR->XMM round-trips!
+    const __m128i x0 = avx512_gfni_hxor_pair64(L0, L2);  // [off 0,  off 8]
+    const __m128i x1 = avx512_gfni_hxor_pair64(L1, L3);  // [off 16, off 24]
+    const __m128i x2 = avx512_gfni_hxor_pair64(H0, H2);  // [off 32, off 40]
+    const __m128i x3 = avx512_gfni_hxor_pair64(H1, H3);  // [off 48, off 56]
 
     if (accumulate) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 0u),
@@ -490,6 +481,83 @@ static inline void avx512_gfni_finish_gf64_64b(uint8_t* dst,
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16u), x1);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32u), x2);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 48u), x3);
+    }
+}
+
+// Pack 1 64-byte packet into 4 YMM registers with 64-bit lanes [A, B, A^B, ?] for 3-lane GF(2^64).
+static CHEETAH_FORCE_INLINE void avx512_gfni_pack_gf64_1pkt_ymm(const uint8_t* src,
+                                                                __m256i& v0, __m256i& v1,
+                                                                __m256i& v2, __m256i& v3) noexcept {
+    const __m128i a02 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 0u));
+    const __m128i a13 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 16u));
+    const __m128i b02 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 32u));
+    const __m128i b13 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 48u));
+    const __m128i s02 = _mm_xor_si128(a02, b02);
+    const __m128i s13 = _mm_xor_si128(a13, b13);
+    v0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(a02, b02)), s02, 1);
+    v2 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpackhi_epi64(a02, b02)),
+                                 _mm_unpackhi_epi64(s02, s02), 1);
+    v1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(a13, b13)), s13, 1);
+    v3 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpackhi_epi64(a13, b13)),
+                                 _mm_unpackhi_epi64(s13, s13), 1);
+}
+
+static CHEETAH_FORCE_INLINE void avx512_gfni_pack_gf64_tw_ymm(uint64_t c64,
+                                                              __m256i& out_T,
+                                                              __m256i& out_T8) noexcept {
+    const uint32_t c0 = static_cast<uint32_t>(c64);
+    const uint32_t c1 = static_cast<uint32_t>(c64 >> 32u);
+    const Tw32Entry twA = avx512_gfni_make_tw32(c0);
+    const Tw32Entry twB = avx512_gfni_make_tw32(avx512_gfni_gf32_mul_gamma(c1));
+    const Tw32Entry twS = avx512_gfni_make_tw32(c0 ^ c1);
+    out_T = _mm256_set_epi64x(0,
+                              static_cast<long long>(avx512_gfni_pack_tw8(twS)),
+                              static_cast<long long>(avx512_gfni_pack_tw8(twB)),
+                              static_cast<long long>(avx512_gfni_pack_tw8(twA)));
+    out_T8 = _mm256_set_epi64x(0,
+                               static_cast<long long>(twS.k[8]),
+                               static_cast<long long>(twB.k[8]),
+                               static_cast<long long>(twA.k[8]));
+}
+
+static CHEETAH_FORCE_INLINE void avx512_gfni_finish_gf64_3lane_ymm(uint8_t* dst,
+                                                                   __m256i y0, __m256i y1,
+                                                                   __m256i y2, __m256i y3,
+                                                                   bool accumulate) noexcept {
+    const __m128i y0_lo = _mm256_castsi256_si128(y0);
+    const __m128i y2_lo = _mm256_castsi256_si128(y2);
+    const __m128i y0_hi = _mm256_extracti128_si256(y0, 1);
+    const __m128i y2_hi = _mm256_extracti128_si256(y2, 1);
+    const __m128i p0_02 = _mm_unpacklo_epi64(y0_lo, y2_lo);
+    const __m128i p1_02 = _mm_unpackhi_epi64(y0_lo, y2_lo);
+    const __m128i p2_02 = _mm_unpacklo_epi64(y0_hi, y2_hi);
+    const __m128i lo0 = _mm_xor_si128(p0_02, p1_02);
+    const __m128i hi0 = _mm_xor_si128(p0_02, p2_02);
+
+    const __m128i y1_lo = _mm256_castsi256_si128(y1);
+    const __m128i y3_lo = _mm256_castsi256_si128(y3);
+    const __m128i y1_hi = _mm256_extracti128_si256(y1, 1);
+    const __m128i y3_hi = _mm256_extracti128_si256(y3, 1);
+    const __m128i p0_13 = _mm_unpacklo_epi64(y1_lo, y3_lo);
+    const __m128i p1_13 = _mm_unpackhi_epi64(y1_lo, y3_lo);
+    const __m128i p2_13 = _mm_unpacklo_epi64(y1_hi, y3_hi);
+    const __m128i lo1 = _mm_xor_si128(p0_13, p1_13);
+    const __m128i hi1 = _mm_xor_si128(p0_13, p2_13);
+
+    if (accumulate) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 0u),
+                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + 0u)), lo0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16u),
+                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + 16u)), lo1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32u),
+                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + 32u)), hi0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 48u),
+                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + 48u)), hi1));
+    } else {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 0u), lo0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16u), lo1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32u), hi0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 48u), hi1);
     }
 }
 
@@ -644,49 +712,45 @@ void tiny_scale_gf64_64b_avx512_gfni(uint8_t* dst,
         }
         return;
     }
-    // Load 8B planes into low 64 bits of XMM registers:
-    // A0 = [off0, off16, off8, off24], A1 = [off32, off48, off40, off56].
-    const __m128i a0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 0u));
-    const __m128i a2 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 8u));
-    const __m128i a1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 16u));
-    const __m128i a3 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 24u));
-    const __m128i b0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 32u));
-    const __m128i b2 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 40u));
-    const __m128i b1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 48u));
-    const __m128i b3 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 56u));
+    // Single-pass 3-lane YMM Karatsuba GF(2^64): 9 vgf2p8mulb instead of 27!
+    __m256i v0, v1, v2, v3, T, T8;
+    avx512_gfni_pack_gf64_1pkt_ymm(src, v0, v1, v2, v3);
+    avx512_gfni_pack_gf64_tw_ymm(c64, T, T8);
 
-    const uint32_t c0 = static_cast<uint32_t>(c64);
-    const uint32_t c1 = static_cast<uint32_t>(c64 >> 32u);
+    const __m256i m0 = _mm256_setr_epi32(0x00000000, 0x00000000, 0x08080808, 0x08080808,
+                                         0x00000000, 0x00000000, 0x08080808, 0x08080808);
+    const __m256i v_one = _mm256_set1_epi8(1);
+    __m256i mk = m0;
 
-    __m128i p0_0, p0_1, p0_2, p0_3;
-    __m128i p1_0, p1_1, p1_2, p1_3;
-    __m128i p2_0, p2_1, p2_2, p2_3;
-    avx512_gfni_gf32_mul_8b(a0, a1, a2, a3, c0, p0_0, p0_1, p0_2, p0_3);
-    avx512_gfni_gf32_mul_8b(b0, b1, b2, b3, avx512_gfni_gf32_mul_gamma(c1), p1_0, p1_1, p1_2, p1_3);
-    avx512_gfni_gf32_mul_8b(_mm_xor_si128(a0, b0), _mm_xor_si128(a1, b1),
-                            _mm_xor_si128(a2, b2), _mm_xor_si128(a3, b3),
-                            c0 ^ c1, p2_0, p2_1, p2_2, p2_3);
+    const __m256i k0 = _mm256_shuffle_epi8(T, mk); mk = _mm256_add_epi8(mk, v_one);
+    const __m256i k1 = _mm256_shuffle_epi8(T, mk); mk = _mm256_add_epi8(mk, v_one);
+    const __m256i k2 = _mm256_shuffle_epi8(T, mk); mk = _mm256_add_epi8(mk, v_one);
+    const __m256i m_a = _mm256_gf2p8mul_epi8(v0, k0);
+    const __m256i p0 = _mm256_xor_si256(m_a, _mm256_gf2p8mul_epi8(v1, k1));
+    const __m256i p1 = _mm256_xor_si256(m_a, _mm256_gf2p8mul_epi8(_mm256_xor_si256(v0, v1), k2));
 
-    const __m128i lo0 = _mm_unpacklo_epi64(_mm_xor_si128(p0_0, p1_0), _mm_xor_si128(p0_2, p1_2));
-    const __m128i lo1 = _mm_unpacklo_epi64(_mm_xor_si128(p0_1, p1_1), _mm_xor_si128(p0_3, p1_3));
-    const __m128i hi0 = _mm_unpacklo_epi64(_mm_xor_si128(p0_0, p2_0), _mm_xor_si128(p0_2, p2_2));
-    const __m128i hi1 = _mm_unpacklo_epi64(_mm_xor_si128(p0_1, p2_1), _mm_xor_si128(p0_3, p2_3));
+    const __m256i k3 = _mm256_shuffle_epi8(T, mk); mk = _mm256_add_epi8(mk, v_one);
+    const __m256i k4 = _mm256_shuffle_epi8(T, mk); mk = _mm256_add_epi8(mk, v_one);
+    const __m256i k5 = _mm256_shuffle_epi8(T, mk); mk = _mm256_add_epi8(mk, v_one);
+    const __m256i m_b = _mm256_gf2p8mul_epi8(v2, k3);
+    const __m256i q0 = _mm256_xor_si256(m_b, _mm256_gf2p8mul_epi8(v3, k4));
+    const __m256i q1 = _mm256_xor_si256(m_b, _mm256_gf2p8mul_epi8(_mm256_xor_si256(v2, v3), k5));
 
-    if (accumulate) {
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 0u),
-                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + 0u)), lo0));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16u),
-                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + 16u)), lo1));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32u),
-                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + 32u)), hi0));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 48u),
-                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + 48u)), hi1));
-    } else {
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 0u), lo0);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16u), lo1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32u), hi0);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 48u), hi1);
-    }
+    const __m256i k6 = _mm256_shuffle_epi8(T, mk); mk = _mm256_add_epi8(mk, v_one);
+    const __m256i k7 = _mm256_shuffle_epi8(T, mk);
+    const __m256i k8 = _mm256_shuffle_epi8(T8, m0);
+    const __m256i u0 = _mm256_xor_si256(v0, v2);
+    const __m256i u1 = _mm256_xor_si256(v1, v3);
+    const __m256i m_c = _mm256_gf2p8mul_epi8(u0, k6);
+    const __m256i r0 = _mm256_xor_si256(m_c, _mm256_gf2p8mul_epi8(u1, k7));
+    const __m256i r1 = _mm256_xor_si256(m_c, _mm256_gf2p8mul_epi8(_mm256_xor_si256(u0, u1), k8));
+
+    avx512_gfni_finish_gf64_3lane_ymm(dst,
+                                      _mm256_xor_si256(p0, q0),
+                                      _mm256_xor_si256(p1, q1),
+                                      _mm256_xor_si256(p0, r0),
+                                      _mm256_xor_si256(p1, r1),
+                                      accumulate);
 }
 
 void tiny_dot_gf32_64b_avx512_gfni(uint8_t* dst,
@@ -720,10 +784,10 @@ void tiny_dot_gf32_64b_avx512_gfni(uint8_t* dst,
         const __m512i t2 = _mm512_shuffle_i64x2(x2, x3, 0x44);
         const __m512i t3 = _mm512_shuffle_i64x2(x2, x3, 0xEE);
 
-        const __m512i v0 = _mm512_shuffle_i64x2(t0, t2, 0x88);  // plane 0 (off 0)
-        const __m512i v2 = _mm512_shuffle_i64x2(t0, t2, 0xDD);  // plane 2 (off 16)
-        const __m512i v1 = _mm512_shuffle_i64x2(t1, t3, 0x88);  // plane 1 (off 32)
-        const __m512i v3 = _mm512_shuffle_i64x2(t1, t3, 0xDD);  // plane 3 (off 48)
+        const __m512i v0 = _mm512_shuffle_i64x2(t0, t2, 0x88);
+        const __m512i v2 = _mm512_shuffle_i64x2(t0, t2, 0xDD);
+        const __m512i v1 = _mm512_shuffle_i64x2(t1, t3, 0x88);
+        const __m512i v3 = _mm512_shuffle_i64x2(t1, t3, 0xDD);
 
         const Tw32Entry tw0 = avx512_gfni_make_tw32(coeffs[i]);
         const Tw32Entry tw1 = (rem > 1u) ? avx512_gfni_make_tw32(coeffs[i + 1u]) : Tw32Entry{};
@@ -882,8 +946,11 @@ void tiny_dot_gf64_64b_avx512_gfni(uint8_t* dst,
         }
         return;
     }
-    if (cnt == 1u) {
+    if (cnt <= 3u) {
         tiny_scale_gf64_64b_avx512_gfni(dst, srcs[0], coeffs[0], accumulate);
+        for (uint32_t k = 1u; k < cnt; ++k) {
+            tiny_scale_gf64_64b_avx512_gfni(dst, srcs[k], coeffs[k], true);
+        }
         return;
     }
 
@@ -925,18 +992,19 @@ static CHEETAH_FORCE_INLINE void avx512_gfni_gf64_step8_indexed(
     const Tw64Entry& e6 = kTinyTw.tw64[z_idx[6] & 127u];
     const Tw64Entry& e7 = kTinyTw.tw64[z_idx[7] & 127u];
 
+    __m512i T8 = avx512_gfni_pack8_u64(e0.q[3], e1.q[3], e4.q[3], e5.q[3],
+                                       e2.q[3], e3.q[3], e6.q[3], e7.q[3]);
+
     __m512i a0, a1, a2, a3;
     avx512_gfni_load_half_8x4_full(srcs, 0u, a0, a1, a2, a3);
     {
-        const __m512i T8 = avx512_gfni_pack8_u64(e0.q[3], e1.q[3], e4.q[3], e5.q[3],
-                                                 e2.q[3], e3.q[3], e6.q[3], e7.q[3]);
         const __m512i TA = avx512_gfni_pack8_u64(e0.q[0], e1.q[0], e4.q[0], e5.q[0],
                                                  e2.q[0], e3.q[0], e6.q[0], e7.q[0]);
         avx512_gfni_gf32_mac_8lanes_dual(L0, L1, L2, L3, H0, H1, H2, H3, a0, a1, a2, a3, TA, T8);
     }
     STREAM_AVX512_SCHED_BARRIER("+v"(L0), "+v"(L1), "+v"(L2), "+v"(L3),
                                 "+v"(H0), "+v"(H1), "+v"(H2), "+v"(H3),
-                                "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3));
+                                "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3), "+v"(T8));
     __m512i b0, b1, b2, b3;
     avx512_gfni_load_half_8x4_full(srcs, 32u, b0, b1, b2, b3);
     a0 = _mm512_xor_si512(a0, b0);
@@ -944,18 +1012,14 @@ static CHEETAH_FORCE_INLINE void avx512_gfni_gf64_step8_indexed(
     a2 = _mm512_xor_si512(a2, b2);
     a3 = _mm512_xor_si512(a3, b3);
     {
-        const __m512i T8 = avx512_gfni_pack8_u64(e0.q[3], e1.q[3], e4.q[3], e5.q[3],
-                                                 e2.q[3], e3.q[3], e6.q[3], e7.q[3]);
         const __m512i TB = avx512_gfni_pack8_u64(e0.q[1], e1.q[1], e4.q[1], e5.q[1],
                                                  e2.q[1], e3.q[1], e6.q[1], e7.q[1]);
         avx512_gfni_gf32_mac_8lanes_one(L0, L1, L2, L3, b0, b1, b2, b3, TB, T8, 1);
     }
     STREAM_AVX512_SCHED_BARRIER("+v"(L0), "+v"(L1), "+v"(L2), "+v"(L3),
                                 "+v"(H0), "+v"(H1), "+v"(H2), "+v"(H3),
-                                "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3));
+                                "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3), "+v"(T8));
     {
-        const __m512i T8 = avx512_gfni_pack8_u64(e0.q[3], e1.q[3], e4.q[3], e5.q[3],
-                                                 e2.q[3], e3.q[3], e6.q[3], e7.q[3]);
         const __m512i TS = avx512_gfni_pack8_u64(e0.q[2], e1.q[2], e4.q[2], e5.q[2],
                                                  e2.q[2], e3.q[2], e6.q[2], e7.q[2]);
         avx512_gfni_gf32_mac_8lanes_one(H0, H1, H2, H3, a0, a1, a2, a3, TS, T8, 2);

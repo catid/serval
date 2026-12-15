@@ -1965,11 +1965,12 @@ enum {
 
 typedef uint32_t serval_v2_flags_t;
 enum {
-    SERVAL_V2_FLAG_BORROW_SOURCE  = 1u << 0,
-    SERVAL_V2_FLAG_BORROW_REPAIR  = 1u << 1,
-    SERVAL_V2_FLAG_LAZY_FULL_SCAN = 1u << 2,
-    SERVAL_V2_FLAG_REF_SHAKE128   = 1u << 3,
-    SERVAL_V2_FLAG_FULL_SPILL     = 1u << 4
+    SERVAL_V2_FLAG_BORROW_SOURCE   = 1u << 0,
+    SERVAL_V2_FLAG_BORROW_REPAIR   = 1u << 1,
+    SERVAL_V2_FLAG_LAZY_FULL_SCAN  = 1u << 2,
+    SERVAL_V2_FLAG_REF_SHAKE128    = 1u << 3,
+    SERVAL_V2_FLAG_FULL_SPILL      = 1u << 4,
+    SERVAL_V2_FLAG_M2_LAZY_HORIZON = 1u << 5
 };
 
 typedef struct serval_stream_v2_encoder serval_stream_v2_encoder_t;
