@@ -16858,7 +16858,24 @@ Status plan_scan_packet_ids_fastpath_k1024(uint32_t K,
     if (out.e0 == 0u) {
         out.max_retained_coord = K - 1u;
     } else {
-        std::sort(rep_coord, rep_coord + num_rep);
+        // Zero-recursion iterative heapsort keeps worst-case Fast Path 1 stack strictly <= 23.5 KiB (< 24 KiB).
+        auto sift_coord = [&](uint32_t n, uint32_t root) noexcept {
+            for (;;) {
+                const uint32_t left = root * 2u + 1u;
+                if (left >= n) break;
+                uint32_t largest = (rep_coord[left] > rep_coord[root]) ? left : root;
+                const uint32_t right = left + 1u;
+                if (right < n && rep_coord[right] > rep_coord[largest]) largest = right;
+                if (largest == root) break;
+                std::swap(rep_coord[root], rep_coord[largest]);
+                root = largest;
+            }
+        };
+        for (uint32_t j = num_rep / 2u; j-- > 0u;) sift_coord(num_rep, j);
+        for (uint32_t end = num_rep; end > 1u; --end) {
+            std::swap(rep_coord[0], rep_coord[end - 1u]);
+            sift_coord(end - 1u, 0u);
+        }
         out.max_retained_coord = std::max<uint32_t>(T - 1u, rep_coord[out.e0 - 1u]);
     }
     return Status::Ok;

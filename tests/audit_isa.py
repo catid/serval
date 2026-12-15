@@ -194,7 +194,7 @@ ARM64_FORBIDDEN_MNEMONIC_RE = re.compile(
     r"^(?:eor3|bcax|rax1|xar|"
     r"aese|aesd|aesmc|aesimc|"
     r"sha1[a-z0-9]*|sha256[a-z0-9]*|sha512[a-z0-9]*|sm3[a-z0-9]*|sm4[a-z0-9]*|"
-    r"crc32c?[bhwx]?|ldapr[bh]?|"
+    r"crc32c?[bhwx]?|ldapu?r(?:s?[bhw])?|stlur[bh]?|"
     r"sdot|udot|usdot|sudot|smmla|ummla|usmmla|bfdot|bfmmla|bfmlal[bt]?|bfcvt|"
     r"while(?:lo|ls|lt|le|hi|hs|gt|ge)|ptrue|pfalse|rdvl|cnt[bhwd]|addvl|addpl|"
     r"ld(?:add|clr|eor|set|smax|smin|umax|umin)(?:al|a|l)?[bh]?|"
@@ -269,7 +269,7 @@ def audit_arm64_neon_object(obj_path: Path, errors: List[str], verbose: bool) ->
             and (ARM64_CRYPTO_PMULL_RE.search(operands) or not ARM64_BASE_PMULL_RE.search(operands))
         )
         bad_fp16 = (
-            mnem.startswith("f")
+            (mnem.startswith("f") or mnem in ("scvtf", "ucvtf"))
             and mnem not in ARM64_FP16_BASE_CVT
             and bool(ARM64_FP16_VEC_RE.search(operands))
         )
