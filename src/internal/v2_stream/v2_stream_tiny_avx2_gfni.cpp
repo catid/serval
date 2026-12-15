@@ -1603,15 +1603,17 @@ void stream_r4_fold_class_gf8_avx2_gfni(uint8_t* class_base,
 // 7. Fused 1-Pass Steady-State R4 add_source (AVX2+GFNI)
 // ============================================================================
 
-void stream_r4_add_src_fused_avx2_gfni(uint8_t* raw_p,
-                                       uint8_t* mom_base,
-                                       uint8_t* old_delay,
-                                       uint8_t* new_delay,
-                                       const uint8_t* data,
-                                       uint8_t z_s,
-                                       uint16_t ev_c16,
-                                       uint16_t in_c16,
-                                       size_t coded_bytes) noexcept {
+template <bool AccumEv>
+static CHEETAH_FORCE_INLINE void stream_r4_add_src_fused_avx2_gfni_impl(
+    uint8_t* raw_p,
+    uint8_t* mom_base,
+    uint8_t* old_delay,
+    uint8_t* new_delay,
+    const uint8_t* data,
+    uint8_t z_s,
+    uint16_t ev_c16,
+    uint16_t in_c16,
+    size_t coded_bytes) noexcept {
     if (coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
 
@@ -1657,12 +1659,17 @@ void stream_r4_add_src_fused_avx2_gfni(uint8_t* raw_p,
         }
         {
             const __m256i mo = _mm256_gf2p8mul_epi8(o0, ev0);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(old_delay + off),
-                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(old_delay + off)),
-                                 _mm256_xor_si256(mo, _mm256_gf2p8mul_epi8(o1, ev1a))));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(old_delay + off_hi),
-                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(old_delay + off_hi)),
-                                 _mm256_xor_si256(mo, _mm256_gf2p8mul_epi8(_mm256_xor_si256(o0, o1), evs))));
+            const __m256i e0 = _mm256_xor_si256(mo, _mm256_gf2p8mul_epi8(o1, ev1a));
+            const __m256i e1 = _mm256_xor_si256(mo, _mm256_gf2p8mul_epi8(_mm256_xor_si256(o0, o1), evs));
+            if constexpr (AccumEv) {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(old_delay + off),
+                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(old_delay + off)), e0));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(old_delay + off_hi),
+                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(old_delay + off_hi)), e1));
+            } else {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(old_delay + off), e0);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(old_delay + off_hi), e1);
+            }
         }
         const __m256i d0 = _mm256_xor_si256(n0, o0);
         const __m256i d1 = _mm256_xor_si256(n1, o1);
@@ -1687,8 +1694,15 @@ void stream_r4_add_src_fused_avx2_gfni(uint8_t* raw_p,
         new_delay[off] = static_cast<uint8_t>(mn ^ avx2_gfni_gf8_mul_rt(n1, kAlpha.a20[ib1]));
         new_delay[off_hi] = static_cast<uint8_t>(mn ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(n0 ^ n1), static_cast<uint8_t>(ib0 ^ ib1)));
         const uint8_t mo = avx2_gfni_gf8_mul_rt(o0, eb0);
-        old_delay[off] = static_cast<uint8_t>(old_delay[off] ^ mo ^ avx2_gfni_gf8_mul_rt(o1, kAlpha.a20[eb1]));
-        old_delay[off_hi] = static_cast<uint8_t>(old_delay[off_hi] ^ mo ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(o0 ^ o1), static_cast<uint8_t>(eb0 ^ eb1)));
+        const uint8_t e0 = static_cast<uint8_t>(mo ^ avx2_gfni_gf8_mul_rt(o1, kAlpha.a20[eb1]));
+        const uint8_t e1 = static_cast<uint8_t>(mo ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(o0 ^ o1), static_cast<uint8_t>(eb0 ^ eb1)));
+        if constexpr (AccumEv) {
+            old_delay[off] ^= e0;
+            old_delay[off_hi] ^= e1;
+        } else {
+            old_delay[off] = e0;
+            old_delay[off_hi] = e1;
+        }
         const uint8_t d0 = static_cast<uint8_t>(n0 ^ o0), d1 = static_cast<uint8_t>(n1 ^ o1);
         m0[off] ^= d0; m0[off_hi] ^= d1;
         if (z1 != 0u) {
@@ -1697,6 +1711,32 @@ void stream_r4_add_src_fused_avx2_gfni(uint8_t* raw_p,
             m3[off] ^= avx2_gfni_gf8_mul_rt(d0, z3); m3[off_hi] ^= avx2_gfni_gf8_mul_rt(d1, z3);
         }
     }
+}
+
+void stream_r4_add_src_fused_avx2_gfni(uint8_t* raw_p,
+                                       uint8_t* mom_base,
+                                       uint8_t* old_delay,
+                                       uint8_t* new_delay,
+                                       const uint8_t* data,
+                                       uint8_t z_s,
+                                       uint16_t ev_c16,
+                                       uint16_t in_c16,
+                                       size_t coded_bytes) noexcept {
+    stream_r4_add_src_fused_avx2_gfni_impl<true>(raw_p, mom_base, old_delay, new_delay,
+                                                 data, z_s, ev_c16, in_c16, coded_bytes);
+}
+
+void stream_r4_add_src_r0_fused_avx2_gfni(uint8_t* raw_p,
+                                          uint8_t* mom_base,
+                                          uint8_t* ev_dst,
+                                          uint8_t* in_dst,
+                                          const uint8_t* data,
+                                          uint8_t z_s,
+                                          uint16_t ev_c16,
+                                          uint16_t in_c16,
+                                          size_t coded_bytes) noexcept {
+    stream_r4_add_src_fused_avx2_gfni_impl<false>(raw_p, mom_base, ev_dst, in_dst,
+                                                  data, z_s, ev_c16, in_c16, coded_bytes);
 }
 
 // ============================================================================

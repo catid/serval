@@ -961,11 +961,13 @@ void stream_r4_fold_class_gf8_scalar(uint8_t* class_base, uint32_t d,
     }
 }
 
-void stream_r4_add_src_fused_scalar(uint8_t* raw_p, uint8_t* mom_base,
-                                    uint8_t* old_delay, uint8_t* new_delay,
-                                    const uint8_t* data, uint8_t z_s,
-                                    uint16_t ev_c16, uint16_t in_c16,
-                                    size_t coded_bytes) noexcept {
+template <bool AccumEv>
+static CHEETAH_FORCE_INLINE void stream_r4_add_src_fused_scalar_impl(
+    uint8_t* raw_p, uint8_t* mom_base,
+    uint8_t* old_delay, uint8_t* new_delay,
+    const uint8_t* data, uint8_t z_s,
+    uint16_t ev_c16, uint16_t in_c16,
+    size_t coded_bytes) noexcept {
     if (coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
     uint8_t* const m0 = mom_base + 0u * coded_bytes;
@@ -975,7 +977,7 @@ void stream_r4_add_src_fused_scalar(uint8_t* raw_p, uint8_t* mom_base,
 
     // 3 low-GPR L1D-hot passes (<= 9 live GPRs per loop -> 0 GPR spills!)
     scalar_mul_gf16_c16_range(new_delay, new_delay + half, data, data + half, in_c16, half, false);
-    scalar_mul_gf16_c16_range(old_delay, old_delay + half, raw_p, raw_p + half, ev_c16, half, true);
+    scalar_mul_gf16_c16_range(old_delay, old_delay + half, raw_p, raw_p + half, ev_c16, half, AccumEv);
 
     const uint8_t z1 = z_s;
     if (z1 == 0u) {
@@ -1025,6 +1027,24 @@ void stream_r4_add_src_fused_scalar(uint8_t* raw_p, uint8_t* mom_base,
         m2[off] ^= tz2[d];
         m3[off] ^= tz3[d];
     }
+}
+
+void stream_r4_add_src_fused_scalar(uint8_t* raw_p, uint8_t* mom_base,
+                                    uint8_t* old_delay, uint8_t* new_delay,
+                                    const uint8_t* data, uint8_t z_s,
+                                    uint16_t ev_c16, uint16_t in_c16,
+                                    size_t coded_bytes) noexcept {
+    stream_r4_add_src_fused_scalar_impl<true>(raw_p, mom_base, old_delay, new_delay,
+                                              data, z_s, ev_c16, in_c16, coded_bytes);
+}
+
+void stream_r4_add_src_r0_fused_scalar(uint8_t* raw_p, uint8_t* mom_base,
+                                       uint8_t* ev_dst, uint8_t* in_dst,
+                                       const uint8_t* data, uint8_t z_s,
+                                       uint16_t ev_c16, uint16_t in_c16,
+                                       size_t coded_bytes) noexcept {
+    stream_r4_add_src_fused_scalar_impl<false>(raw_p, mom_base, ev_dst, in_dst,
+                                               data, z_s, ev_c16, in_c16, coded_bytes);
 }
 
 void stream_m2_rebuild_chunk_scalar(uint8_t* cache_base, uint8_t* mom_base, uint32_t m_mom,

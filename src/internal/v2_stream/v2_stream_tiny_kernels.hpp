@@ -70,6 +70,11 @@ namespace serval::v2::stream {
                                           const uint8_t* data, uint8_t z_s,                 \
                                           uint16_t ev_c16, uint16_t in_c16,                 \
                                           size_t coded_bytes) noexcept;                     \
+    void stream_r4_add_src_r0_fused_##SUFFIX(uint8_t* raw_p, uint8_t* mom_base,             \
+                                             uint8_t* ev_dst, uint8_t* in_dst,              \
+                                             const uint8_t* data, uint8_t z_s,              \
+                                             uint16_t ev_c16, uint16_t in_c16,              \
+                                             size_t coded_bytes) noexcept;                  \
     void stream_m2_rebuild_chunk_##SUFFIX(uint8_t* cache_base, uint8_t* mom_base,           \
                                           uint32_t m_mom, const uint8_t* const* srcs,       \
                                           const uint8_t* dst_bins, const uint16_t* c16s,    \

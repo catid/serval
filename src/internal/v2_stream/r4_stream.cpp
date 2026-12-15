@@ -843,6 +843,64 @@ void reset_r4_enc_state(R4Encoder* enc, uint64_t new_epoch) noexcept {
     }
 }
 
+// Outlined 1-pass zero-copy fused steady-state fastpath for r_delay == 0 (W in {128, 4096, 8192, 16384}, m_mom == 4).
+// Kept NOINLINE so r4_encoder_add_source's r_delay == 4 path retains its minimal register/stack footprint.
+CHEETAH_NOINLINE void r4_add_src_r0_fastpath(R4Encoder* enc,
+                                             uint64_t seq,
+                                             uint64_t seq_ev,
+                                             uint32_t phys,
+                                             uint32_t seq_mod_L,
+                                             uint8_t* raw_p,
+                                             const uint8_t* data,
+                                             uint8_t z_s) noexcept {
+    const size_t S = enc->coded_bytes;
+    const uint32_t L = enc->r4.L;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(raw_p, 0, 3);
+    if (S >= 512u) {
+        __builtin_prefetch(raw_p + (S >> 1u), 0, 3);
+        __builtin_prefetch(raw_p + 256u, 0, 3);
+        __builtin_prefetch(raw_p + (S >> 1u) + 256u, 0, 3);
+    }
+#endif
+    const uint32_t seq_ev_mod_L =
+        (seq_mod_L >= enc->w_mod_L) ? (seq_mod_L - enc->w_mod_L) : (seq_mod_L + L - enc->w_mod_L);
+    const bool phys_scanned = is_phys_scanned(enc, phys);
+
+    // Rule 5 BEFORE overwriting raw_p (old_raw)!
+    if (phys_scanned) {
+        const uint16_t ev_nxt_c16 = bank_gf16_coeff(enc, enc->nxt_q, seq_ev);
+        add_raw_gf16_to_nxt_bank(enc, seq_ev_mod_L, raw_p, ev_nxt_c16);
+    }
+
+    // Ensure 2 disjoint free FIFO slots upfront (fifo_cap in {3, 5} >= 2 always).
+    while (enc->fifo_count + 2u > enc->fifo_cap) {
+        drain_one_fifo(enc);
+    }
+    uint32_t tail0 = enc->fifo_head + enc->fifo_count;
+    if (tail0 >= enc->fifo_cap) tail0 -= enc->fifo_cap;
+    uint32_t tail1 = tail0 + 1u;
+    if (tail1 == enc->fifo_cap) tail1 = 0u;
+    enc->fifo_res[tail0] = static_cast<uint16_t>(seq_ev_mod_L);
+    enc->fifo_res[tail1] = static_cast<uint16_t>(seq_mod_L);
+    enc->fifo_count += 2u;
+
+    const uint16_t ev_cur_c16 = bank_gf16_coeff(enc, enc->cur_q, seq_ev);
+    const uint16_t in_cur_c16 = bank_gf16_coeff(enc, enc->cur_q, seq);
+    dispatch_stream_r4_add_src_r0_fused(enc->kt->isa, raw_p, enc->moments_data,
+                                        fifo_slot(enc, tail0),
+                                        fifo_slot(enc, tail1),
+                                        data, z_s, ev_cur_c16, in_cur_c16, S);
+    enc->raw_tags[phys] = seq + 1u;
+
+    if (phys_scanned) {
+        const uint16_t in_nxt_c16 = bank_gf16_coeff(enc, enc->nxt_q, seq);
+        add_raw_gf16_to_nxt_bank(enc, seq_mod_L, data, in_nxt_c16);
+    }
+    ++enc->t_count;
+    enc->next_seq = enc->base_seq + enc->t_count;
+}
+
 }  // namespace
 
 serval_status_t r4_encoder_workspace_bytes(const serval_v2_options_t* opts,
@@ -1099,6 +1157,11 @@ serval_status_t r4_encoder_add_source(R4Encoder* enc,
         enc->delay_valid_slot[dslot] = 1u;
         ++enc->t_count;
         enc->next_seq = enc->base_seq + enc->t_count;
+        return SERVAL_STATUS_OK;
+    }
+
+    if (enc->r_delay == 0u && has_eviction && enc->m_mom == 4u) {
+        r4_add_src_r0_fastpath(enc, seq, seq_ev, phys, seq_mod_L, raw_p, data, z_s);
         return SERVAL_STATUS_OK;
     }
 

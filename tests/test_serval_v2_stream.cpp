@@ -3983,6 +3983,7 @@ void test_c2_stream_simd_kernels() {
         void (*stream_r4_add_d_gf8)(uint8_t*, const uint8_t*, const uint8_t*, uint32_t, uint32_t, size_t) noexcept;
         void (*stream_r4_fold_class_gf8)(uint8_t*, uint32_t, const uint8_t*, size_t) noexcept;
         void (*stream_r4_add_src_fused)(uint8_t*, uint8_t*, uint8_t*, uint8_t*, const uint8_t*, uint8_t, uint16_t, uint16_t, size_t) noexcept;
+        void (*stream_r4_add_src_r0_fused)(uint8_t*, uint8_t*, uint8_t*, uint8_t*, const uint8_t*, uint8_t, uint16_t, uint16_t, size_t) noexcept;
         void (*stream_m2_rebuild_chunk)(uint8_t*, uint8_t*, uint32_t, const uint8_t* const*, const uint8_t*, const uint16_t*, const uint8_t*, uint32_t, size_t) noexcept;
         void (*stream_m2_patch_pair_unfolded)(uint8_t*, uint8_t*, const uint8_t* const*, const uint8_t* const*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*, const uint8_t*, uint32_t, size_t) noexcept;
         void (*stream_m2_patch_folded_d5)(uint8_t*, uint8_t*, const uint8_t*, const uint8_t* const*, const uint8_t*, const uint8_t*, const uint16_t*, const uint8_t*, uint32_t, uint32_t, size_t) noexcept;
@@ -4313,6 +4314,28 @@ void test_c2_stream_simd_kernels() {
                     CHECK(mom_got == mom_ref);
                     CHECK(odel_got == odel_ref);
                     CHECK(ndel_got == ndel_ref);
+
+                    // Also verify stream_r4_add_src_r0_fused (overwrites ev_dst instead of XOR-accumulating).
+                    std::vector<uint8_t> r0_raw_ref = old_raw, r0_raw_got = old_raw;
+                    std::vector<uint8_t> r0_mom_ref(4u * S, 0x3Cu), r0_mom_got = r0_mom_ref;
+                    std::vector<uint8_t> r0_ev_ref(S, 0x51u), r0_ev_got = r0_ev_ref;
+                    std::vector<uint8_t> r0_in_ref(S, 0xFFu), r0_in_got = r0_in_ref;
+                    r0_raw_ref.assign(in_data, in_data + S);
+                    ref_gf16_mul_pkt(r0_in_ref.data(), in_data, in_c, S, false);
+                    ref_gf16_mul_pkt(r0_ev_ref.data(), old_raw.data(), ev_c, S, false);
+                    uint8_t zp0 = 1u;
+                    for (uint32_t m = 0u; m < 4u; ++m) {
+                        for (size_t bi = 0u; bi < S; ++bi) {
+                            r0_mom_ref[m * S + bi] ^= serval::gf8_mul(static_cast<uint8_t>(in_data[bi] ^ old_raw[bi]), zp0);
+                        }
+                        zp0 = serval::gf8_mul(zp0, z_test);
+                    }
+                    fn.stream_r4_add_src_r0_fused(r0_raw_got.data(), r0_mom_got.data(), r0_ev_got.data(),
+                                                  r0_in_got.data(), in_data, z_test, ev_c, in_c, S);
+                    CHECK(r0_raw_got == r0_raw_ref);
+                    CHECK(r0_mom_got == r0_mom_ref);
+                    CHECK(r0_ev_got == r0_ev_ref);
+                    CHECK(r0_in_got == r0_in_ref);
                 }
             }
 
@@ -4443,6 +4466,7 @@ void test_c2_stream_simd_kernels() {
         &stream_r4_add_d_gf8_##SUF,                                        \
         &stream_r4_fold_class_gf8_##SUF,                                   \
         &stream_r4_add_src_fused_##SUF,                                    \
+        &stream_r4_add_src_r0_fused_##SUF,                                 \
         &stream_m2_rebuild_chunk_##SUF,                                    \
         &stream_m2_patch_pair_unfolded_##SUF,                              \
         &stream_m2_patch_folded_d5_##SUF,                                  \
@@ -4611,7 +4635,7 @@ void test_c2_stream_simd_kernels() {
             ++m2_isas;
         }
         CHECK(m2_isas >= 1u);
-        std::printf("[PASS] [C2-SIMD] %u SIMD kernel suite(s) (18/18 scalar-oracle) + %u-ISA W=1024 bank-transition/adaptive-fold + LAZY parity verified!\n",
+        std::printf("[PASS] [C2-SIMD] %u SIMD kernel suite(s) (19/19 scalar-oracle) + %u-ISA W=1024 bank-transition/adaptive-fold + LAZY parity verified!\n",
                     simd_suites_checked, m2_isas);
     }
 

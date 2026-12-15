@@ -2391,15 +2391,17 @@ void stream_r4_fold_class_gf8_avx512_gfni(uint8_t* class_base,
 // 7. Fused 1-Pass Steady-State R4 add_source (r_delay==4, m_mom==4, eviction)
 // ============================================================================
 
-void stream_r4_add_src_fused_avx512_gfni(uint8_t* raw_p,
-                                         uint8_t* mom_base,
-                                         uint8_t* old_delay,
-                                         uint8_t* new_delay,
-                                         const uint8_t* data,
-                                         uint8_t z_s,
-                                         uint16_t ev_c16,
-                                         uint16_t in_c16,
-                                         size_t coded_bytes) noexcept {
+template <bool AccumEv>
+static CHEETAH_FORCE_INLINE void stream_r4_add_src_fused_avx512_gfni_impl(
+    uint8_t* raw_p,
+    uint8_t* mom_base,
+    uint8_t* old_delay,
+    uint8_t* new_delay,
+    const uint8_t* data,
+    uint8_t z_s,
+    uint16_t ev_c16,
+    uint16_t in_c16,
+    size_t coded_bytes) noexcept {
     if (coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
 
@@ -2446,10 +2448,15 @@ void stream_r4_add_src_fused_avx512_gfni(uint8_t* raw_p,
         }
         {
             const __m512i mo = _mm512_gf2p8mul_epi8(o0, ev0);
-            _mm512_storeu_si512(old_delay + off,
-                avx512_gfni_zmm_xor3(_mm512_loadu_si512(old_delay + off), mo, _mm512_gf2p8mul_epi8(o1, ev1a)));
-            _mm512_storeu_si512(old_delay + off_hi,
-                avx512_gfni_zmm_xor3(_mm512_loadu_si512(old_delay + off_hi), mo, _mm512_gf2p8mul_epi8(_mm512_xor_si512(o0, o1), evs)));
+            if constexpr (AccumEv) {
+                _mm512_storeu_si512(old_delay + off,
+                    avx512_gfni_zmm_xor3(_mm512_loadu_si512(old_delay + off), mo, _mm512_gf2p8mul_epi8(o1, ev1a)));
+                _mm512_storeu_si512(old_delay + off_hi,
+                    avx512_gfni_zmm_xor3(_mm512_loadu_si512(old_delay + off_hi), mo, _mm512_gf2p8mul_epi8(_mm512_xor_si512(o0, o1), evs)));
+            } else {
+                _mm512_storeu_si512(old_delay + off, _mm512_xor_si512(mo, _mm512_gf2p8mul_epi8(o1, ev1a)));
+                _mm512_storeu_si512(old_delay + off_hi, _mm512_xor_si512(mo, _mm512_gf2p8mul_epi8(_mm512_xor_si512(o0, o1), evs)));
+            }
         }
 
         const __m512i d0 = _mm512_xor_si512(n0, o0);
@@ -2486,12 +2493,19 @@ void stream_r4_add_src_fused_avx512_gfni(uint8_t* raw_p,
         }
         {
             const __m512i mo = _mm512_gf2p8mul_epi8(o0, ev0);
-            _mm512_mask_storeu_epi8(old_delay + off, mk,
-                avx512_gfni_zmm_xor3(_mm512_maskz_loadu_epi8(mk, old_delay + off), mo,
-                                     _mm512_gf2p8mul_epi8(o1, ev1a)));
-            _mm512_mask_storeu_epi8(old_delay + off_hi, mk,
-                avx512_gfni_zmm_xor3(_mm512_maskz_loadu_epi8(mk, old_delay + off_hi), mo,
-                                     _mm512_gf2p8mul_epi8(_mm512_xor_si512(o0, o1), evs)));
+            if constexpr (AccumEv) {
+                _mm512_mask_storeu_epi8(old_delay + off, mk,
+                    avx512_gfni_zmm_xor3(_mm512_maskz_loadu_epi8(mk, old_delay + off), mo,
+                                         _mm512_gf2p8mul_epi8(o1, ev1a)));
+                _mm512_mask_storeu_epi8(old_delay + off_hi, mk,
+                    avx512_gfni_zmm_xor3(_mm512_maskz_loadu_epi8(mk, old_delay + off_hi), mo,
+                                         _mm512_gf2p8mul_epi8(_mm512_xor_si512(o0, o1), evs)));
+            } else {
+                _mm512_mask_storeu_epi8(old_delay + off, mk,
+                    _mm512_xor_si512(mo, _mm512_gf2p8mul_epi8(o1, ev1a)));
+                _mm512_mask_storeu_epi8(old_delay + off_hi, mk,
+                    _mm512_xor_si512(mo, _mm512_gf2p8mul_epi8(_mm512_xor_si512(o0, o1), evs)));
+            }
         }
 
         const __m512i d0 = _mm512_xor_si512(n0, o0);
@@ -2507,6 +2521,32 @@ void stream_r4_add_src_fused_avx512_gfni(uint8_t* raw_p,
             _mm512_mask_storeu_epi8(m3 + off_hi, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m3 + off_hi), _mm512_gf2p8mul_epi8(d1, vz3)));
         }
     }
+}
+
+void stream_r4_add_src_fused_avx512_gfni(uint8_t* raw_p,
+                                         uint8_t* mom_base,
+                                         uint8_t* old_delay,
+                                         uint8_t* new_delay,
+                                         const uint8_t* data,
+                                         uint8_t z_s,
+                                         uint16_t ev_c16,
+                                         uint16_t in_c16,
+                                         size_t coded_bytes) noexcept {
+    stream_r4_add_src_fused_avx512_gfni_impl<true>(raw_p, mom_base, old_delay, new_delay,
+                                                   data, z_s, ev_c16, in_c16, coded_bytes);
+}
+
+void stream_r4_add_src_r0_fused_avx512_gfni(uint8_t* raw_p,
+                                            uint8_t* mom_base,
+                                            uint8_t* ev_dst,
+                                            uint8_t* in_dst,
+                                            const uint8_t* data,
+                                            uint8_t z_s,
+                                            uint16_t ev_c16,
+                                            uint16_t in_c16,
+                                            size_t coded_bytes) noexcept {
+    stream_r4_add_src_fused_avx512_gfni_impl<false>(raw_p, mom_base, ev_dst, in_dst,
+                                                    data, z_s, ev_c16, in_c16, coded_bytes);
 }
 
 // ============================================================================

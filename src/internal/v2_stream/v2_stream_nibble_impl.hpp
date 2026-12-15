@@ -1759,12 +1759,13 @@ static inline void impl_stream_r4_fold_class_gf8(uint8_t* class_base, uint32_t d
 // 7. In-Register Fused Steady-State R4 add_source (ZERO stack buffers, ZERO spills!)
 // ============================================================================
 
-template <typename Ops>
-static inline void impl_stream_r4_add_src_fused(uint8_t* raw_p, uint8_t* mom_base,
-                                                uint8_t* old_delay, uint8_t* new_delay,
-                                                const uint8_t* data, uint8_t z_s,
-                                                uint16_t ev_c16, uint16_t in_c16,
-                                                size_t coded_bytes) noexcept {
+template <typename Ops, bool AccumEv>
+static CHEETAH_FORCE_INLINE void impl_stream_r4_add_src_fused_core(
+    uint8_t* raw_p, uint8_t* mom_base,
+    uint8_t* old_delay, uint8_t* new_delay,
+    const uint8_t* data, uint8_t z_s,
+    uint16_t ev_c16, uint16_t in_c16,
+    size_t coded_bytes) noexcept {
     if (coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
     uint8_t* const m0 = mom_base + 0u * coded_bytes;
@@ -1780,7 +1781,7 @@ static inline void impl_stream_r4_add_src_fused(uint8_t* raw_p, uint8_t* mom_bas
     vec_mul_gf16_c16_range<Ops>(new_delay, new_delay + half, data, data + half, in_c16, half, false);
 
     if constexpr (Ops::kLargeRegFile) {
-        // Step 2 (AVX-512 / NEON 32-reg): fuse old_delay ^= ev_c16 * raw_p + raw_p = data + moments[0..3]!
+        // Step 2 (AVX-512 / NEON 32-reg): fuse old_delay (accum or overwrite) + raw_p = data + moments[0..3]!
         // Total hoisted LUTs = 6 (ev) + 6 (z1..z3) = 12 regs -> 0 spills!
         const uint8_t eb0 = static_cast<uint8_t>(ev_c16 & 0xFFu);
         const uint8_t eb1 = static_cast<uint8_t>(ev_c16 >> 8u);
@@ -1804,8 +1805,13 @@ static inline void impl_stream_r4_add_src_fused(uint8_t* raw_p, uint8_t* mom_bas
                 const auto so0 = Ops::split(o0);
                 const auto so1 = Ops::split(o1);
                 const V mo = Ops::mul_split(so0, le0);
-                Ops::storeu(old_delay + off, Ops::madd_split(Ops::vxor(Ops::loadu(old_delay + off), mo), so1, le1));
-                Ops::storeu(old_delay + oh, Ops::madd_split(Ops::vxor(Ops::loadu(old_delay + oh), mo), Ops::split_xor(so0, so1), les));
+                if constexpr (AccumEv) {
+                    Ops::storeu(old_delay + off, Ops::madd_split(Ops::vxor(Ops::loadu(old_delay + off), mo), so1, le1));
+                    Ops::storeu(old_delay + oh, Ops::madd_split(Ops::vxor(Ops::loadu(old_delay + oh), mo), Ops::split_xor(so0, so1), les));
+                } else {
+                    Ops::storeu(old_delay + off, Ops::madd_split(mo, so1, le1));
+                    Ops::storeu(old_delay + oh, Ops::madd_split(mo, Ops::split_xor(so0, so1), les));
+                }
             }
             const V d0 = Ops::vxor(n0, o0);
             const V d1 = Ops::vxor(n1, o1);
@@ -1828,8 +1834,15 @@ static inline void impl_stream_r4_add_src_fused(uint8_t* raw_p, uint8_t* mom_bas
             const uint8_t o0 = raw_p[off], o1 = raw_p[oh];
             raw_p[off] = n0; raw_p[oh] = n1;
             const uint8_t mo = gf8_mul_rt(o0, eb0);
-            old_delay[off] = static_cast<uint8_t>(old_delay[off] ^ mo ^ gf8_mul_rt(o1, kNibble.a20[eb1]));
-            old_delay[oh] = static_cast<uint8_t>(old_delay[oh] ^ mo ^ gf8_mul_rt(static_cast<uint8_t>(o0 ^ o1), static_cast<uint8_t>(eb0 ^ eb1)));
+            const uint8_t e0 = static_cast<uint8_t>(mo ^ gf8_mul_rt(o1, kNibble.a20[eb1]));
+            const uint8_t e1 = static_cast<uint8_t>(mo ^ gf8_mul_rt(static_cast<uint8_t>(o0 ^ o1), static_cast<uint8_t>(eb0 ^ eb1)));
+            if constexpr (AccumEv) {
+                old_delay[off] ^= e0;
+                old_delay[oh] ^= e1;
+            } else {
+                old_delay[off] = e0;
+                old_delay[oh] = e1;
+            }
             const uint8_t d0 = static_cast<uint8_t>(n0 ^ o0);
             const uint8_t d1 = static_cast<uint8_t>(n1 ^ o1);
             m0[off] ^= d0; m0[oh] ^= d1;
@@ -1842,8 +1855,8 @@ static inline void impl_stream_r4_add_src_fused(uint8_t* raw_p, uint8_t* mom_bas
         return;
     }
 
-    // 16-reg ISAs (AVX2 / SSSE3): Step 2 = old_delay ^= ev_c16 * raw_p (6 LUT regs, 0 spills!)
-    vec_mul_gf16_c16_range<Ops>(old_delay, old_delay + half, raw_p, raw_p + half, ev_c16, half, true);
+    // 16-reg ISAs (AVX2 / SSSE3): Step 2 = old_delay (accum or overwrite) = ev_c16 * raw_p (6 LUT regs, 0 spills!)
+    vec_mul_gf16_c16_range<Ops>(old_delay, old_delay + half, raw_p, raw_p + half, ev_c16, half, AccumEv);
 
     // Step 3: fused raw_p = data + moments[0..3] with split-once delta (6 LUT regs, 0 spills!)
     if (z1 == 0u) {
@@ -1886,6 +1899,26 @@ static inline void impl_stream_r4_add_src_fused(uint8_t* raw_p, uint8_t* mom_bas
         m2[off] ^= gf8_mul_rt(d, z2);
         m3[off] ^= gf8_mul_rt(d, z3);
     }
+}
+
+template <typename Ops>
+static inline void impl_stream_r4_add_src_fused(uint8_t* raw_p, uint8_t* mom_base,
+                                                uint8_t* old_delay, uint8_t* new_delay,
+                                                const uint8_t* data, uint8_t z_s,
+                                                uint16_t ev_c16, uint16_t in_c16,
+                                                size_t coded_bytes) noexcept {
+    impl_stream_r4_add_src_fused_core<Ops, true>(raw_p, mom_base, old_delay, new_delay,
+                                                 data, z_s, ev_c16, in_c16, coded_bytes);
+}
+
+template <typename Ops>
+static inline void impl_stream_r4_add_src_r0_fused(uint8_t* raw_p, uint8_t* mom_base,
+                                                   uint8_t* ev_dst, uint8_t* in_dst,
+                                                   const uint8_t* data, uint8_t z_s,
+                                                   uint16_t ev_c16, uint16_t in_c16,
+                                                   size_t coded_bytes) noexcept {
+    impl_stream_r4_add_src_fused_core<Ops, false>(raw_p, mom_base, ev_dst, in_dst,
+                                                  data, z_s, ev_c16, in_c16, coded_bytes);
 }
 
 // ============================================================================

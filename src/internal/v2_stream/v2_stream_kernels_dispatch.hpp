@@ -94,6 +94,7 @@ SERVAL_V2_RESOLVE_FN(stream_batch_mul_add_gf16)
 SERVAL_V2_RESOLVE_FN(stream_r4_add_d_gf8)
 SERVAL_V2_RESOLVE_FN(stream_r4_fold_class_gf8)
 SERVAL_V2_RESOLVE_FN(stream_r4_add_src_fused)
+SERVAL_V2_RESOLVE_FN(stream_r4_add_src_r0_fused)
 SERVAL_V2_RESOLVE_FN(stream_m2_rebuild_chunk)
 SERVAL_V2_RESOLVE_FN(stream_m2_patch_pair_unfolded)
 SERVAL_V2_RESOLVE_FN(stream_m2_patch_folded_d5)
@@ -217,6 +218,16 @@ static inline void dispatch_stream_r4_add_src_fused(serval::IsaLevel isa,
                                                     uint16_t ev_c16, uint16_t in_c16,
                                                     size_t coded_bytes) noexcept {
     SERVAL_V2_DISPATCH_CALL(stream_r4_add_src_fused, isa, raw_p, mom_base, old_delay, new_delay,
+                            data, z_s, ev_c16, in_c16, coded_bytes);
+}
+
+static inline void dispatch_stream_r4_add_src_r0_fused(serval::IsaLevel isa,
+                                                       uint8_t* raw_p, uint8_t* mom_base,
+                                                       uint8_t* ev_dst, uint8_t* in_dst,
+                                                       const uint8_t* data, uint8_t z_s,
+                                                       uint16_t ev_c16, uint16_t in_c16,
+                                                       size_t coded_bytes) noexcept {
+    SERVAL_V2_DISPATCH_CALL(stream_r4_add_src_r0_fused, isa, raw_p, mom_base, ev_dst, in_dst,
                             data, z_s, ev_c16, in_c16, coded_bytes);
 }
 

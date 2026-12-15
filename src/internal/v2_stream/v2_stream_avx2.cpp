@@ -158,6 +158,9 @@ void stream_r4_fold_class_gf8_avx2(uint8_t* class_base, uint32_t d, const uint8_
 void stream_r4_add_src_fused_avx2(uint8_t* raw_p, uint8_t* mom_base, uint8_t* old_delay, uint8_t* new_delay, const uint8_t* data, uint8_t z_s, uint16_t ev_c16, uint16_t in_c16, size_t coded_bytes) noexcept {
     impl_stream_r4_add_src_fused<Avx2NibbleOps>(raw_p, mom_base, old_delay, new_delay, data, z_s, ev_c16, in_c16, coded_bytes);
 }
+void stream_r4_add_src_r0_fused_avx2(uint8_t* raw_p, uint8_t* mom_base, uint8_t* ev_dst, uint8_t* in_dst, const uint8_t* data, uint8_t z_s, uint16_t ev_c16, uint16_t in_c16, size_t coded_bytes) noexcept {
+    impl_stream_r4_add_src_r0_fused<Avx2NibbleOps>(raw_p, mom_base, ev_dst, in_dst, data, z_s, ev_c16, in_c16, coded_bytes);
+}
 void stream_m2_rebuild_chunk_avx2(uint8_t* cache_base, uint8_t* mom_base, uint32_t m_mom, const uint8_t* const* srcs, const uint8_t* dst_bins, const uint16_t* c16s, const uint8_t* z8s, uint32_t cnt, size_t coded_bytes) noexcept {
     impl_stream_m2_rebuild_chunk<Avx2NibbleOps>(cache_base, mom_base, m_mom, srcs, dst_bins, c16s, z8s, cnt, coded_bytes);
 }
