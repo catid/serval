@@ -19,6 +19,10 @@
 //     repair_ord != UINT64_MAX) after create/reset. The Mode 2A ceil(W / scan_steps) incremental
 //     scan bound (<= 14 for W <= 1024, 18 for W = 4096, 36 for W = 8192, 72 for W = 16384) applies to consecutive
 //     sequential repair_ord emissions (non-contiguous ordinal jumps perform catch-up or rebuild).
+//   - Wide-window (W in {4096, 8192, 16384}, L = 255) moment-rank note: within a single R4 bank
+//     (m = 4 moments), any set of > 4 erasures sharing the exact same residue mod 255 has
+//     single-bank moment rank <= 4 (resolved deterministically at the first repair of the next
+//     bank once the moving origin shifts).
 
 #include <cstddef>
 #include <cstdint>

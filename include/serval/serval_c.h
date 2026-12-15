@@ -7,7 +7,9 @@
  *
  * Zero-dependency C99 / C11 / C++20 FFI for Serval (cheetah-rateless):
  *   - Mode 1: Horizon-Free Exact-MDS Block Fountain
- *             (serval_fountain_encoder_t / serval_fountain_decoder_t)
+ *             (serval_fountain_encoder_t / serval_fountain_decoder_t; omitted from
+ *             linked exports when built with -DSERVAL_STREAM_ONLY=ON, leaving the
+ *             exact 102-symbol streaming + common + v2 C99 ABI surface)
  *   - Mode 2: Zero-Delay Causal Sliding-Window Streaming FEC
  *             (serval_stream_encoder_t / serval_stream_decoder_t)
  *
@@ -1970,6 +1972,14 @@ enum {
     SERVAL_V2_FLAG_LAZY_FULL_SCAN  = 1u << 2,
     SERVAL_V2_FLAG_REF_SHAKE128    = 1u << 3,
     SERVAL_V2_FLAG_FULL_SPILL      = 1u << 4,
+    /* Opt-in M2-DEC lazy reorder-horizon repair staging (+0 B workspace; ignored as
+     * a no-op on encoders). When active, add_source/add_repair may return
+     * SERVAL_STATUS_NEED_DRAIN before consuming the incoming packet if endangered or
+     * newly matured staged repairs recover packets (drain pop_recovered() and retry
+     * idempotently). Single-hole / determined repair sets solve immediately; to flush
+     * underdetermined multi-hole staged repairs at talkspurt/stream EOS without more
+     * source packets, send a repair covering the same/earlier endpoint or advancing
+     * past the reorder horizon. */
     SERVAL_V2_FLAG_M2_LAZY_HORIZON = 1u << 5
 };
 

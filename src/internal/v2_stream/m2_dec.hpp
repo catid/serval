@@ -76,4 +76,8 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept;
 // (`seq + R < high_end` and `seq + W + J < high_end`), returning count of projected variables.
 [[nodiscard]] uint32_t m2_decoder_project_expired(M2Decoder* dec) noexcept;
 
+// Explicitly replay all lazy-horizon-staged repairs (`valid == 2u`) in ascending
+// `(newest_seq, repair_ord)` order (e.g., at end-of-stream / talkspurt flush).
+[[nodiscard]] serval_status_t m2_decoder_flush_horizon(M2Decoder* dec) noexcept;
+
 }  // namespace serval::v2::stream

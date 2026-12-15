@@ -344,12 +344,12 @@ set(_serval_c_exported_symbols
 # (omitting all 117 v1 fountain symbols while keeping the full 219-symbol header/manifest
 # parity gate intact below).
 set(_serval_c_stream_only_exported_symbols "")
-foreach(_sym IN LISTS _serval_c_v1_exported_symbols)
-    if(NOT _sym MATCHES "^(serval_fountain_|serval_random_repair_index_)")
+foreach(_sym IN LISTS _serval_c_exported_symbols)
+    if(NOT ((_sym MATCHES "^serval_fountain_" AND NOT _sym MATCHES "^serval_fountain_v2_")
+            OR _sym MATCHES "^serval_random_repair_index_"))
         list(APPEND _serval_c_stream_only_exported_symbols "${_sym}")
     endif()
 endforeach()
-list(APPEND _serval_c_stream_only_exported_symbols ${_serval_c_v2_exported_symbols})
 list(LENGTH _serval_c_stream_only_exported_symbols _serval_c_so_cnt)
 if(NOT _serval_c_so_cnt EQUAL 102)
     message(FATAL_ERROR

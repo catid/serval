@@ -12,14 +12,15 @@
 #if (defined(__aarch64__) || defined(_M_ARM64))
 
 #if (!defined(CHEETAH_RATELESS_NEON_TARGET_SPECIFIC) || (CHEETAH_RATELESS_NEON_TARGET_SPECIFIC != 1)) && \
-    ((!defined(__APPLE__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_SHA2))) || \
+    ((!defined(__APPLE__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || \
+                              defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_ATOMICS))) || \
      (!(defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)) && \
       (defined(__ARM_FEATURE_SHA3) || defined(__ARM_FEATURE_SHA512) || defined(__ARM_FEATURE_DOTPROD) || \
        defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FEATURE_FP16_FML))) || \
      defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) || defined(__ARM_FEATURE_MATMUL_INT8) || \
      defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC) || defined(__ARM_FEATURE_SVE) || \
      defined(__ARM_FEATURE_SVE2) || defined(__ARM_FEATURE_SME))
-# error "v2_stream_neon.cpp: portable ARM64 builds must target baseline ARMv8.0-A ASIMD (no +sha3/+crypto/SVE/SME)"
+# error "v2_stream_neon.cpp: portable ARM64 builds must target baseline ARMv8.0-A ASIMD (no +sha3/+crypto/+lse/SVE/SME)"
 #endif
 
 #include <cstring>

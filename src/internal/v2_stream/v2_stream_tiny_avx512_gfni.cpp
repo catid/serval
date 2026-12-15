@@ -947,6 +947,20 @@ void tiny_dot_gf64_64b_avx512_gfni(uint8_t* dst,
         return;
     }
     if (cnt <= 3u) {
+        const bool alias_tail = (cnt >= 2u && srcs[1] == dst) || (cnt == 3u && srcs[2] == dst);
+        if (alias_tail) {
+            alignas(64) uint8_t tmp[64];
+            tiny_scale_gf64_64b_avx512_gfni(tmp, srcs[0], coeffs[0], false);
+            for (uint32_t k = 1u; k < cnt; ++k) {
+                tiny_scale_gf64_64b_avx512_gfni(tmp, srcs[k], coeffs[k], true);
+            }
+            if (accumulate) {
+                _mm512_storeu_si512(dst, _mm512_xor_si512(_mm512_loadu_si512(dst), _mm512_load_si512(tmp)));
+            } else {
+                std::memcpy(dst, tmp, 64u);
+            }
+            return;
+        }
         tiny_scale_gf64_64b_avx512_gfni(dst, srcs[0], coeffs[0], accumulate);
         for (uint32_t k = 1u; k < cnt; ++k) {
             tiny_scale_gf64_64b_avx512_gfni(dst, srcs[k], coeffs[k], true);
@@ -1654,6 +1668,7 @@ void stream_m2_eval_cache_avx512_gfni(uint8_t* dst,
     const size_t half = coded_bytes >> 1u;
     const size_t stride_A = static_cast<size_t>(A) * coded_bytes;
     uint8_t* const dst_hi = dst + half;
+    const uint32_t d_lim = (d < 8u) ? d : 8u;
 
     // General d != 1, 5 path (1x64B per iter -> 8 ZMMs, literal 0 ZMM spills!).
     for (size_t off = 0u; off < half; off += 64u) {
@@ -1664,8 +1679,8 @@ void stream_m2_eval_cache_avx512_gfni(uint8_t* dst,
             const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes;
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
-            const __m512i f0 = avx512_gfni_fold_d_zmm(base_a, stride_A, d, c8_vec, off, mk);
-            const __m512i f1 = avx512_gfni_fold_d_zmm(base_a, stride_A, d, c8_vec, half + off, mk);
+            const __m512i f0 = avx512_gfni_fold_d_zmm(base_a, stride_A, d_lim, c8_vec, off, mk);
+            const __m512i f1 = avx512_gfni_fold_d_zmm(base_a, stride_A, d_lim, c8_vec, half + off, mk);
             if (w == 1u) {
                 a0 = _mm512_xor_si512(a0, f0);
                 a1 = _mm512_xor_si512(a1, f1);
@@ -1985,13 +2000,14 @@ void stream_r4_add_d_gf8_avx512_gfni(uint8_t* bank_base,
                                      size_t coded_bytes) noexcept {
     if (d == 0u || coded_bytes == 0u) return;
 
-    if (d == 5u && init_mask == 0u) {
+    if (d == 5u && init_mask == 0u && c8s[0] == 1u) {
         uint8_t* const b0 = bank_base + 0u * coded_bytes;
         uint8_t* const b1 = bank_base + 1u * coded_bytes;
         uint8_t* const b2 = bank_base + 2u * coded_bytes;
         uint8_t* const b3 = bank_base + 3u * coded_bytes;
         uint8_t* const b4 = bank_base + 4u * coded_bytes;
-        const bool all_one = (c8s[1] == 1u && c8s[2] == 1u && c8s[3] == 1u && c8s[4] == 1u);
+        const bool all_one =
+            (c8s[0] == 1u && c8s[1] == 1u && c8s[2] == 1u && c8s[3] == 1u && c8s[4] == 1u);
         if (all_one) {
             size_t off = 0u;
             for (; off + 64u <= coded_bytes; off += 64u) {

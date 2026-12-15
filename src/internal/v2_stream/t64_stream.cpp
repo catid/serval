@@ -4,6 +4,7 @@
 #include "internal/v2_stream/t64_stream.hpp"
 #include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
 
+#include <cassert>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -90,8 +91,9 @@ consteval T64RingModRecipTable make_t64_ring_mod_recip_table() noexcept {
 static constexpr T64RingModRecipTable kT64RingModRecip = make_t64_ring_mod_recip_table();
 
 [[nodiscard]] inline uint32_t fast_mod_ring_cap(uint64_t seq, uint32_t cap) noexcept {
+    assert(cap >= 2u);
 #if defined(__SIZEOF_INT128__)
-    if (seq < (uint64_t{1u} << 56u) && cap <= 192u) {
+    if (seq < (uint64_t{1u} << 56u) && cap >= 2u && cap <= 192u) {
         const uint64_t lowbits = kT64RingModRecip.recip[cap] * seq;
         return static_cast<uint32_t>((static_cast<unsigned __int128>(lowbits) * cap) >> 64u);
     }

@@ -10,13 +10,16 @@
 //   - Baseline-ISA SWAR + Gray-LUT scalar leaf (`_scalar`, always compiled)
 //
 // Internal Preconditions (enforced by callers in v2_stream/*.cpp):
+//   - Disjointness (`__restrict` contract): dst must be disjoint from srcs[0..cnt-1] (and
+//     dsts[0..cnt-1] must be pairwise disjoint and disjoint from src in mul_add_1src),
+//     except tiny_scale_gf{32,64}_64b_* which explicitly supports in-place dst == src.
 //   - Planar GF(2^16) leaves: coded_bytes % 2 == 0 (layout [lo_half | hi_half]).
 //   - Planar GF(2^32) leaves: coded_bytes % 4 == 0 (layout [p0 | p2 | p1 | p3]).
 //   - 64-byte planar leaves (tiny_*_gf{32,64}_64b*): exact 64-byte buffers.
 //   - stream_m2_rebuild_chunk: m_mom <= 6 (typically 4 or 6).
-//   - stream_m2_eval_cache: d == 0 zeroes dst; general d >= 1 supported (typically 1, 3, 5).
+//   - stream_m2_eval_cache: d == 0 zeroes dst; 1 <= d <= 8 supported (d > 8 clamped to 8; c8_vec[0] == 1).
 //   - stream_m2_eval_cache_cm_d5 / stream_m2_patch_folded_d5: d == 5 class-major [a * 5 + k].
-//   - stream_r4_add_d_gf8 / stream_r4_fold_class_gf8: d <= 8 (typically 1, 3, 5).
+//   - stream_r4_add_d_gf8 / stream_r4_fold_class_gf8: 1 <= d <= 8 (d > 8 clamped to 8; arbitrary c8s[0..d-1]).
 //   - stream_batch_mul_add_gf16: init_mask bit i applies for i < 64 (for i >= 64, accumulate=true).
 
 #include <cstddef>
