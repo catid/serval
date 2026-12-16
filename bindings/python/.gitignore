@@ -1,0 +1,8 @@
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+serval/_libserval*.so
+serval/_libserval*.dylib
+serval/_libserval*.pyd

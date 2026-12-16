@@ -1,0 +1,515 @@
+package serval
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+)
+
+func makePacket(seq uint64, n int, tag uint64) []byte {
+	out := make([]byte, n)
+	x := 0xD1B54A32D192ED03 ^ (seq * 0x9E3779B97F4A7C15) ^ tag
+	for off := 0; off < n; off += 8 {
+		x += 0x9E3779B97F4A7C15
+		z := x
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+		z ^= z >> 31
+		var tmp [8]byte
+		binary.LittleEndian.PutUint64(tmp[:], z)
+		copy(out[off:], tmp[:])
+	}
+	return out
+}
+
+func TestCommonIntrospectionAndPool(t *testing.T) {
+	if ABIVersionRuntime() != ABIVersion {
+		t.Fatalf("ABI version mismatch: got %d want %d", ABIVersionRuntime(), ABIVersion)
+	}
+	if VersionString() == "" || StatusString(0) == "" || TierName(Tier16) == "" || ISAName(ISAScalar) == "" {
+		t.Fatal("empty introspection string")
+	}
+	if ActiveISAName() == "" || HostMaxISAName() == "" {
+		t.Fatal("empty ISA name")
+	}
+	if !ISASupported(ISAScalar) || !ISASupported(HostMaxISA()) {
+		t.Fatal("host max or scalar ISA unsupported")
+	}
+	if err := SetForcedISA(ISAScalar); err != nil {
+		t.Fatalf("SetForcedISA: %v", err)
+	}
+	if !HasForcedISA() || ActiveISA() != ISAScalar {
+		t.Fatal("forced ISA mismatch")
+	}
+	ClearForcedISA()
+	if HasForcedISA() {
+		t.Fatal("ClearForcedISA failed")
+	}
+
+	pool, err := NewThreadPool(4)
+	if err != nil {
+		t.Fatalf("NewThreadPool(4): %v", err)
+	}
+	defer pool.Close()
+	if pool.NumThreads() != 4 {
+		t.Fatalf("pool threads got %d want 4", pool.NumThreads())
+	}
+	if _, err := NewThreadPool(129); err != ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument for 129 threads, got %v", err)
+	}
+}
+
+func TestV1StreamingGF16GF32MTBatchCallbackAndFraming(t *testing.T) {
+	pool, err := NewThreadPool(4)
+	if err != nil {
+		t.Fatalf("NewThreadPool: %v", err)
+	}
+	defer pool.Close()
+
+	cases := []struct {
+		field ParityField
+		sched ChunkSchedule
+		mt    bool
+	}{
+		{ParityGF16, ChunkFlat256, false},
+		{ParityGF32, ChunkDyadicRamp, false},
+		{ParityGF16, ChunkFlat256, true},
+	}
+
+	for _, tc := range cases {
+		cfg := DefaultStreamConfig()
+		cfg.PacketBytes = 257
+		cfg.WindowSize = 64
+		cfg.ParityField = tc.field
+		cfg.ChunkSchedule = tc.sched
+		cfg.MaxChunkSize = 32
+		cfg.KeySeed = 0x1234
+
+		var enc *StreamEncoder
+		var dec *StreamDecoder
+		if tc.mt {
+			enc, err = NewStreamEncoderWithPool(cfg, pool)
+			if err != nil {
+				t.Fatalf("NewStreamEncoderWithPool: %v", err)
+			}
+			dec, err = NewStreamDecoderWithPool(cfg, pool)
+			if err != nil {
+				enc.Close()
+				t.Fatalf("NewStreamDecoderWithPool: %v", err)
+			}
+		} else {
+			enc, err = NewStreamEncoder(cfg)
+			if err != nil {
+				t.Fatalf("NewStreamEncoder: %v", err)
+			}
+			dec, err = NewStreamDecoder(cfg)
+			if err != nil {
+				enc.Close()
+				t.Fatalf("NewStreamDecoder: %v", err)
+			}
+		}
+
+		if enc.RepairWireBytes() != RepairWireBytes(257, tc.field) {
+			t.Fatalf("repair wire bytes mismatch")
+		}
+		if err := dec.SetVerifyWireConsistency(true); err != nil || !dec.VerifyWireConsistency() {
+			t.Fatalf("SetVerifyWireConsistency failed: %v", err)
+		}
+
+		var cbSeqs []uint64
+		if err := dec.SetRecoverCallback(func(seq uint64, payload []byte) {
+			if len(payload) == 257 {
+				cbSeqs = append(cbSeqs, seq)
+			}
+		}); err != nil {
+			t.Fatalf("SetRecoverCallback: %v", err)
+		}
+
+		const total = uint64(48)
+		dropped := map[uint64]bool{4: true, 5: true, 17: true, 29: true, 30: true, 31: true}
+		pkts := make([][]byte, total)
+		for seq := uint64(0); seq < total; seq++ {
+			pkts[seq] = makePacket(seq, 257, 77)
+			if err := enc.AddSourcePacket(seq, pkts[seq]); err != nil {
+				t.Fatalf("enc.AddSourcePacket: %v", err)
+			}
+			if !dropped[seq] {
+				if err := dec.AddSourcePacket(seq, pkts[seq]); err != nil {
+					t.Fatalf("dec.AddSourcePacket: %v", err)
+				}
+			}
+		}
+
+		if enc.WindowStart() != 0 || enc.WindowEndExclusive() != total || enc.ActiveWindowCount() != uint32(total) {
+			t.Fatalf("unexpected encoder window state")
+		}
+		if !dec.HasSourcePacket(0) || dec.HasSourcePacket(4) {
+			t.Fatalf("HasSourcePacket mismatch")
+		}
+		if cp, err := dec.CopySourcePacket(0); err != nil || !bytes.Equal(cp, pkts[0]) {
+			t.Fatalf("CopySourcePacket(0): err=%v", err)
+		}
+
+		h0, r0, err := enc.EmitRepair()
+		if err != nil || enc.NextRepairSeq() != 1 {
+			t.Fatalf("EmitRepair: err=%v next=%d", err, enc.NextRepairSeq())
+		}
+
+		// Exercise all framing profiles (32B, M2-Var compact, M2-R relative, F1 short, F2 relative).
+		wire32, err := h0.Serialize()
+		if err != nil {
+			t.Fatalf("Serialize 32B: %v", err)
+		}
+		if h32, err := DeserializeRepairHeader(wire32[:]); err != nil || h32 != h0 {
+			t.Fatalf("DeserializeRepairHeader: %v", err)
+		}
+		_ = h0.IsCanonicalAnchored()
+		if h0.CompactSize() > 0 {
+			cb, err := h0.SerializeCompact()
+			if err != nil {
+				t.Fatalf("SerializeCompact: %v", err)
+			}
+			if _, used, err := DeserializeRepairHeaderCompact(cb); err != nil || used != len(cb) {
+				t.Fatalf("DeserializeRepairHeaderCompact: %v", err)
+			}
+		}
+		if h0.RelativeSize() > 0 {
+			rb, err := h0.SerializeRelative()
+			if err != nil {
+				t.Fatalf("SerializeRelative: %v", err)
+			}
+			if _, used, err := DeserializeRepairHeaderRelative(rb, 0, 100); err != nil || used != len(rb) {
+				t.Fatalf("DeserializeRepairHeaderRelative: %v", err)
+			}
+		}
+		for _, fn := range []func() error{
+			func() error {
+				b, err := SerializeCompactFrameSource(17)
+				if err != nil || CompactFrameSourceSize(17) != len(b) || CompactFrameSizeFromPrefix(b) != len(b) {
+					return ErrInvalidSize
+				}
+				f, _, err := DeserializeCompactFrame(b)
+				if err != nil || f.Kind != FrameKindSource || f.SourceSeq != 17 {
+					return ErrInvalidArgument
+				}
+				b2, err := SerializeCompactFrameRepair(h0)
+				if err != nil {
+					return err
+				}
+				f2, _, err := DeserializeCompactFrame(b2)
+				if err != nil || f2.Kind != FrameKindRepair {
+					return ErrInvalidArgument
+				}
+				return nil
+			},
+			func() error {
+				b, err := SerializeShortFrameSource(17)
+				if err != nil || ShortFrameSourceSize(17) != len(b) || ShortFrameSizeFromPrefix(b) != len(b) {
+					return ErrInvalidSize
+				}
+				f, _, err := DeserializeShortFrame(b)
+				if err != nil || f.Kind != FrameKindSource || f.SourceSeq != 17 {
+					return ErrInvalidArgument
+				}
+				b2, err := SerializeShortFrameRepair(h0)
+				if err != nil || ShortFrameRepairSize(h0) != len(b2) {
+					return ErrInvalidSize
+				}
+				f2, _, err := DeserializeShortFrame(b2)
+				if err != nil || f2.Kind != FrameKindRepair {
+					return ErrInvalidArgument
+				}
+				return nil
+			},
+			func() error {
+				b, err := SerializeRelativeFrameSource(17)
+				if err != nil || RelativeFrameSourceSize(17) != len(b) || RelativeFrameSizeFromPrefix(b) != len(b) {
+					return ErrInvalidSize
+				}
+				f, _, err := DeserializeRelativeFrame(b, 0, 100)
+				if err != nil || f.Kind != FrameKindSource || f.SourceSeq != 17 {
+					return ErrInvalidArgument
+				}
+				b2, err := SerializeRelativeFrameRepair(h0)
+				if err != nil || RelativeFrameRepairSize(h0) != len(b2) {
+					return ErrInvalidSize
+				}
+				f2, _, err := DeserializeRelativeFrame(b2, 0, 100)
+				if err != nil || f2.Kind != FrameKindRepair {
+					return ErrInvalidArgument
+				}
+				return nil
+			},
+		} {
+			if err := fn(); err != nil {
+				t.Fatalf("framing roundtrip failed: %v", err)
+			}
+		}
+
+		// Ingest single + pointer batch (2) + contiguous batch (3) = 6 repairs.
+		if err := dec.AddRepairPacket(h0, r0); err != nil {
+			t.Fatalf("AddRepairPacket: %v", err)
+		}
+		if dec.ActiveEquationCount() == 0 || dec.UnresolvedErasureCount() == 0 {
+			t.Fatal("expected active equations & erasures")
+		}
+		hb, rb, err := enc.EmitRepairBatch(2)
+		if err != nil {
+			t.Fatalf("EmitRepairBatch: %v", err)
+		}
+		if err := dec.AddRepairBatch(hb, rb); err != nil {
+			t.Fatalf("AddRepairBatch: %v", err)
+		}
+		stride := enc.RepairWireBytes()
+		flat := make([]byte, 3*stride)
+		hc, err := enc.EmitRepairBatchContiguous(3, flat, stride)
+		if err != nil {
+			t.Fatalf("EmitRepairBatchContiguous: %v", err)
+		}
+		if err := dec.AddRepairBatchContiguous(hc, flat, stride); err != nil {
+			t.Fatalf("AddRepairBatchContiguous: %v", err)
+		}
+
+		if dec.RecoveredCount() != len(dropped) || len(cbSeqs) != len(dropped) {
+			t.Fatalf("recovered count mismatch: fifo=%d cb=%d want=%d", dec.RecoveredCount(), len(cbSeqs), len(dropped))
+		}
+		got := map[uint64][]byte{}
+		for {
+			seq, data, ok, err := dec.PopRecovered()
+			if err != nil {
+				t.Fatalf("PopRecovered: %v", err)
+			}
+			if !ok {
+				break
+			}
+			got[seq] = data
+		}
+		for d := range dropped {
+			if !bytes.Equal(got[d], pkts[d]) {
+				t.Fatalf("recovered packet %d mismatch", d)
+			}
+		}
+		st, err := dec.Stats()
+		if err != nil || st.PacketsRecovered != uint64(len(dropped)) {
+			t.Fatalf("Stats: %+v err=%v", st, err)
+		}
+
+		if err := enc.AdvanceWindow(20); err != nil || enc.WindowStart() != 20 {
+			t.Fatalf("AdvanceWindow failed: %v", err)
+		}
+		if err := enc.Reset(nil); err != nil || dec.Reset(nil) != nil {
+			t.Fatal("Reset failed")
+		}
+		_ = enc.Close()
+		_ = dec.Close()
+	}
+}
+
+func TestV2StreamingR4R6AndLazyHorizon(t *testing.T) {
+	if WireProfileName(WireV2StreamR4) == "" || WireProfileName(WireV2StreamT32) == "" {
+		t.Fatal("empty v2 profile name")
+	}
+	configs := []struct {
+		law   V2CodingLaw
+		flags V2Flags
+	}{
+		{V2LawDefault, 0},
+		{V2LawR4D5, 0},
+		{V2LawR6Ortho, 0},
+		{V2LawDefault, V2FlagM2LazyHorizon},
+	}
+
+	for _, c := range configs {
+		opts, err := DefaultV2Options(WireV2StreamR4)
+		if err != nil {
+			t.Fatalf("DefaultV2Options: %v", err)
+		}
+		opts.SetWindow(64)
+		opts.SetPacketBytes(192)
+		opts.SetUCap(32)
+		opts.SetVMax(64)
+		opts.SetCodingLaw(c.law)
+		opts.SetFlags(c.flags)
+		opts.SetSessionEpoch(1)
+		var seed [32]byte
+		for i := range seed {
+			seed[i] = byte(i + 1)
+		}
+		opts.SetCodeSeed(seed)
+
+		enc, err := NewStreamV2Encoder(opts)
+		if err != nil {
+			t.Fatalf("NewStreamV2Encoder: %v", err)
+		}
+		dec, err := NewStreamV2Decoder(opts)
+		if err != nil {
+			enc.Close()
+			t.Fatalf("NewStreamV2Decoder: %v", err)
+		}
+
+		const n = uint64(40)
+		dropped := map[uint64]bool{3: true, 4: true, 15: true, 22: true, 23: true}
+		pkts := make([][]byte, n)
+		got := map[uint64][]byte{}
+		drain := func() {
+			for {
+				s, d, ok, err := dec.PopRecovered()
+				if err != nil {
+					t.Fatalf("PopRecovered: %v", err)
+				}
+				if !ok {
+					break
+				}
+				got[s] = d
+			}
+		}
+
+		rOrd := uint64(0)
+		for seq := uint64(0); seq < n; seq++ {
+			pkts[seq] = makePacket(seq, 192, 0xABCD)
+			if err := enc.AddSource(seq, pkts[seq]); err != nil {
+				t.Fatalf("enc.AddSource: %v", err)
+			}
+			if !dropped[seq] {
+				for {
+					err := dec.AddSource(seq, pkts[seq])
+					if err == nil {
+						break
+					}
+					if err == ErrNeedDrain {
+						drain()
+						continue
+					}
+					t.Fatalf("dec.AddSource: %v", err)
+				}
+			}
+			if seq == 6 || seq == 16 || seq == 25 || seq == 39 {
+				for k := 0; k < 2; k++ {
+					wire, err := enc.EmitRepair(rOrd)
+					if err != nil || len(wire) != 192 {
+						t.Fatalf("EmitRepair: %v len=%d", err, len(wire))
+					}
+					for {
+						err := dec.AddRepair(rOrd, seq, wire)
+						if err == nil || err == ErrDependentRepair {
+							break
+						}
+						if err == ErrNeedDrain {
+							drain()
+							continue
+						}
+						t.Fatalf("dec.AddRepair: %v", err)
+					}
+					drain()
+					rOrd++
+				}
+			}
+		}
+
+		if c.flags&V2FlagM2LazyHorizon != 0 {
+			wire, err := enc.EmitRepair(rOrd)
+			if err != nil {
+				t.Fatalf("EOS EmitRepair: %v", err)
+			}
+			for {
+				err := dec.AddRepair(rOrd, n-1, wire)
+				if err == nil || err == ErrDependentRepair {
+					break
+				}
+				if err == ErrNeedDrain {
+					drain()
+					continue
+				}
+				t.Fatalf("EOS AddRepair: %v", err)
+			}
+			drain()
+		}
+
+		for d := range dropped {
+			if !bytes.Equal(got[d], pkts[d]) {
+				t.Fatalf("v2 recovered %d mismatch (law=%d flags=%d)", d, c.law, c.flags)
+			}
+		}
+
+		if err := enc.Reset(2); err != nil || dec.Reset(2) != nil {
+			t.Fatal("v2 Reset failed")
+		}
+		_ = enc.Close()
+		_ = dec.Close()
+	}
+}
+
+func TestV2StreamingT32VariableLength67B(t *testing.T) {
+	opts, err := DefaultV2Options(WireV2StreamT32)
+	if err != nil {
+		t.Fatalf("DefaultV2Options(T32): %v", err)
+	}
+	opts.SetReorderCapacity(32)
+	enc, err := NewStreamV2Encoder(opts)
+	if err != nil {
+		t.Fatalf("NewStreamV2Encoder(T32): %v", err)
+	}
+	defer enc.Close()
+	dec, err := NewStreamV2Decoder(opts)
+	if err != nil {
+		t.Fatalf("NewStreamV2Decoder(T32): %v", err)
+	}
+	defer dec.Close()
+
+	const n = uint64(36)
+	dropped := map[uint64]bool{0: true, 7: true, 8: true, 21: true}
+	pkts := make([][]byte, n)
+	got := map[uint64][]byte{}
+	rOrd := uint64(0)
+
+	for seq := uint64(0); seq < n; seq++ {
+		ln := int((seq * 13) % 65)
+		switch seq {
+		case 0:
+			ln = 0
+		case 7:
+			ln = 1
+		case 8:
+			ln = 64
+		case 21:
+			ln = 37
+		}
+		pkts[seq] = makePacket(seq, ln, 0x732)
+		if err := enc.AddSource(seq, pkts[seq]); err != nil {
+			t.Fatalf("t32 enc.AddSource(%d): %v", seq, err)
+		}
+		if !dropped[seq] {
+			if err := dec.AddSource(seq, pkts[seq]); err != nil {
+				t.Fatalf("t32 dec.AddSource(%d): %v", seq, err)
+			}
+		}
+		if seq == 2 || seq == 10 || seq == 24 || seq == n-1 {
+			for k := 0; k < 2; k++ {
+				wire, err := enc.EmitRepair(rOrd)
+				if err != nil || len(wire) != 67 {
+					t.Fatalf("t32 EmitRepair: err=%v len=%d", err, len(wire))
+				}
+				if err := dec.AddRepair(rOrd, seq, wire); err != nil && err != ErrDependentRepair {
+					t.Fatalf("t32 AddRepair: %v", err)
+				}
+				for {
+					s, d, ok, err := dec.PopRecovered()
+					if err != nil {
+						t.Fatalf("t32 PopRecovered: %v", err)
+					}
+					if !ok {
+						break
+					}
+					got[s] = d
+				}
+				rOrd++
+			}
+		}
+	}
+
+	for d := range dropped {
+		if !bytes.Equal(got[d], pkts[d]) {
+			t.Fatalf("t32 recovered packet %d mismatch", d)
+		}
+	}
+}

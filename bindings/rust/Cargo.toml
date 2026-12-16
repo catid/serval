@@ -1,0 +1,12 @@
+[package]
+name = "serval"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Safe, idiomatic Rust bindings for Serval (SERVAL_1.0) streaming erasure coding (v1 + v2 R4/R6/T32)"
+
+[workspace]
+members = ["serval-sys"]
+
+[dependencies]
+serval-sys = { path = "serval-sys" }

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "serval-fec"
+version = "0.1.0"
+description = "Python bindings for Serval (SERVAL_1.0) streaming erasure coding (v1 + v2 R4/R6/T32)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "BSD-3-Clause" }
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["serval*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

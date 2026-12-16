@@ -89,7 +89,34 @@ int main() {
 
 Available via `#include <serval.hpp>` (`namespace serval::v2` C++20 types & helpers) and `#include <serval/serval_c.h>` (`serval_stream_v2_*` C99 ABI). `R4`/`R6` + `M2-DEC` support `W in {64, 128, 1024, 4096, 8192, 16384}` with 4-byte-aligned fixed payloads (`4 <= S <= 65,536`, `S % 4 == 0`); `T32` supports variable `0..64 B` payloads; experimental `T64` is `OFF` by default and enabled via `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`.
 
-Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`, `98` exports)**, **Python / Rust / Go** bindings (wrapping the v1 streaming C99 ABI), compact packet-framing helpers, and real-UDP socket simulations: **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)**.
+Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`, `98` exports)**, compact packet-framing helpers, and real-UDP socket simulations: **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)**.
+
+---
+
+## Language Bindings (Rust, Go, Python)
+
+Zero-CMake, self-contained bindings for the full **`SERVAL_1.0`** C99 ABI (`98` exports: v1 causal sliding-window streaming + v2 `R4`/`R6`/`T32`) live strictly under `bindings/{rust,go,python}/` (zero non-C/C++ manifests in the repository root):
+
+- **Rust ([bindings/rust/](bindings/rust/README.md))** — `serval-sys` (`cc`-built directly from C++20 sources with per-TU SIMD isolation) + safe `serval` crate:
+  ```bash
+  cd bindings/rust
+  cargo test --release
+  cargo run --release --example demo
+  ```
+- **Go ([bindings/go/](bindings/go/README.md))** — zero-dependency cgo module with `//go:generate` native static build:
+  ```bash
+  cd bindings/go
+  go generate ./...
+  go test -race ./...
+  go run ./cmd/demo
+  ```
+- **Python ([bindings/python/](bindings/python/README.md))** — zero-runtime-dependency `ctypes` package (`pyproject.toml` strictly inside `bindings/python/`):
+  ```bash
+  cd bindings/python
+  python3 setup.py build_ext --inplace
+  python3 -B -m pytest -v
+  python3 -B demo.py
+  ```
 
 ---
 

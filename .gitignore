@@ -37,3 +37,13 @@ examples/rust/target/
 examples/rust/Cargo.lock
 bench/competitors/third_party/
 bench/competitors/raptorq_ffi/target/
+bindings/rust/target/
+bindings/rust/Cargo.lock
+bindings/go/native/
+bindings/python/build/
+bindings/python/dist/
+bindings/python/*.egg-info/
+bindings/python/.pytest_cache/
+bindings/python/serval/_libserval*.so
+bindings/python/serval/_libserval*.dylib
+bindings/python/serval/_libserval*.pyd

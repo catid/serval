@@ -1,0 +1,11 @@
+[package]
+name = "serval-sys"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+links = "serval"
+build = "build.rs"
+description = "Low-level C99 FFI bindings for Serval (SERVAL_1.0, 98 exports), compiled from source without CMake"
+
+[build-dependencies]
+cc = "1"
