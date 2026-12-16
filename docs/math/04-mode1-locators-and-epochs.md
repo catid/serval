@@ -17,7 +17,7 @@ Over $`\mathbb{F}_{2^w}`$ ($`w \in \{8, 16\}`$, $`M = 2^w - 1`$), discrete logar
 h_\gamma[m] = \sum_{e \in E} g_\gamma[m \oplus e] \pmod{M}
 ```
 
-evaluates $`L(\gamma \oplus \omega_m)`$ off roots and $`L'(\gamma \oplus \omega_m)`$ on roots (the sentinel $`0`$ skips the self-term) as $`g_w^{h_\gamma[m]}`$ ($`g_8 = \mathtt{0x03}`$, $`g_{16} = \mathtt{0x0108}`$) via Walsh–Hadamard transforms over $`\mathbb{Z}_M`$ ([Didier, 2009](08-calibration-references-and-map.md#ref-didier2009); [Tang–Han–Chen, 2026](08-calibration-references-and-map.md#ref-thc2026)).
+evaluates $`L(\gamma \oplus \omega_m)`$ off roots and $`L'(\gamma \oplus \omega_m)`$ on roots (the sentinel $`0`$ skips the self-term) as $`g_w^{h_\gamma[m]}`$ ($`g_8 = \mathtt{0x02}`$, $`g_{16} = \mathtt{0x0104}`$) via Walsh–Hadamard transforms over $`\mathbb{Z}_M`$ ([Didier, 2009](08-calibration-references-and-map.md#ref-didier2009); [Tang–Han–Chen, 2026](08-calibration-references-and-map.md#ref-thc2026)).
 
 - **Inverse of $`N`$:** $`N^{-1} \equiv 2^{(w - (k \bmod w)) \bmod w} \pmod{M}`$, folded into cached kernel spectra.
 - **Canonical end-around carry:** Keeping every butterfly output canonical in $`[0, M - 1]`$ avoids 32-bit overflow at $`N = 65{,}536`$ ($`s = x + y`$, $`d = (x - y) \bmod 2^{32}`$):

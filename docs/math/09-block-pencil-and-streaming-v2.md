@@ -3,7 +3,7 @@
 [← Ch. 8: Calibration, Bounds & Refs](08-calibration-references-and-map.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Ch. 10: Serval v2 Lean 4 Proofs →](10-serval-v2-formal-proofs.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter (§9.1–§9.6):** The exact algebraic definitions of all Serval v2 additive wire profiles — dual $`\mathbb{F}_{2^{64}}`$ field representations, `M2-DEC` rectangular $`\mathbb{F}_{2^{32}}`$ RREF decoding, `R4`/`R6` odd-DFT + polynomial-moment steady-state streaming, `T32`/`T64` 67-byte shifted-Cauchy tiny burst codecs with 1-byte AES-inv variable-length markers, `BLOCK_PC` (`PC6`/`PC5`, $`h = 48`$) and `BLOCK_P32` ($`h = 32`$) Krylov matrix-pencil fountains over $`\mathbb{F}_{2^{64}}`$, and experimental S-5 profiles (`101..103`).
+> **What you'll learn in this chapter (§9.1–§9.6):** The exact algebraic definitions of all Serval v2 additive wire profiles — dual $`\mathbb{F}_{2^{64}}`$ field representations, `M2-DEC` rectangular $`\mathbb{F}_{2^{32}}`$ RREF decoding, `R4`/`R6` odd-DFT + polynomial-moment steady-state streaming, `T32`/`T64` 67-byte shifted-Cauchy tiny burst codecs with 1-byte $`\mathbb{F}_{2^8}`$-inv variable-length markers, `BLOCK_PC` (`PC6`/`PC5`, $`h = 48`$) and `BLOCK_P32` ($`h = 32`$) Krylov matrix-pencil fountains over $`\mathbb{F}_{2^{64}}`$, and experimental S-5 profiles (`101..103`).
 
 ---
 
@@ -11,7 +11,7 @@
 
 Serval v2 preserves `SERVAL_WIRE_V1 = 0` untouched and introduces two isomorphic but **representationally distinct** 64-bit finite fields tuned to their respective engines:
 
-1. **Iterated Artin–Schreier Tower (Streaming `R4`/`R6`, `T32`, `T64`):** Extends v1's tower (`0x11B` $`\to \alpha = \mathtt{0x20} \to \beta = \mathtt{0x2000}`$) by one quadratic rung for `T64`:
+1. **Iterated Artin–Schreier Tower (Streaming `R4`/`R6`, `T32`, `T64`):** Extends v1's tower (`0x11D` $`\to \alpha = \mathtt{0x20} \to \beta = \mathtt{0x2000}`$) by one quadratic rung for `T64`:
 
 ```math
 \mathbb{F}_{2^{64}}^{\mathrm{tower}} = \mathbb{F}_{2^{32}}[w] / (w^2 + w + \gamma), \qquad \gamma = \mathtt{0x20000000}.
@@ -59,7 +59,7 @@ into a rectangular **$`U \times V`$ full Gauss–Jordan RREF tableau over $`\mat
 
 ## 9.3 `R4` & `R6`: Steady-State Linear-Window Repair Law
 
-Let $`g = \mathtt{0x0108}`$ be the primitive generator of $`\mathbb{F}_{2^{16}}^\times`$ (order $`65{,}535`$). Decompose repair ordinal $`r = q L + j`$ ($`0 \le j < L`$) with period $`L = A d`$:
+Let $`g = \mathtt{0x0104}`$ be the primitive generator of $`\mathbb{F}_{2^{16}}^\times`$ (order $`65{,}535`$). Decompose repair ordinal $`r = q L + j`$ ($`0 \le j < L`$) with period $`L = A d`$:
 
 | Window $`W`$ | Period $`L = A d`$ | Base Scale $`c`$ | Bank Period $`B`$ | Scan Steps $`N`$ |
 |---:|---:|---:|---:|---:|
@@ -97,7 +97,7 @@ M_j(h') = \bigoplus_{i \preceq j} \delta^{j - i} M_i(h), \qquad a'_i = \bigoplus
 Both `T32` (profile `2`, body field $`\mathbb{F}_{2^{32}}`$, shift $`T_{32} = \mathtt{0x80000000}`$, $`W \in \{64, 128\}`$, $`y_s = s \bmod W`$, degree $`D = 4`$ over $`\mathbb{F}_{2^8}`$) and experimental `T64` (profile `100`, body field $`\mathbb{F}_{2^{64}}^{\mathrm{tower}}`$, shift $`T_{64} = 2^{63}`$, $`W = 64`$, $`y_s = s \bmod 128`$, degree $`D = 8`$ over $`\mathbb{F}_{2^8}`$) emit **exact 67-byte repairs**:
 
 - **Variable-Length Source Framing ($`0 \dots 64`$ B):** Length $`\ell = 64`$ stores the unmodified 64 B body with flag $`f_s = 1`$; length $`\ell < 64`$ stores $`D_s \Vert \mathtt{0x01} \Vert \mathtt{0x00}^{63 - \ell}`$ with flag $`f_s = 0`$ (recovering $`f_s = 0`$ requires final nonzero byte `0x01`).
-- **Shifted-Cauchy Body & 1-Byte AES-Inv Marker:** With $`x_r = r \bmod 128`$, the 67-byte wire packet carries a 2-byte big-endian header $`\mathtt{0x8000} \mid ((r \mathbin{\&} 127) \ll 8) \mid (E \mathbin{\&} 255)`$, 64-byte shifted-Cauchy body $`B_r`$, and 1-byte $`\mathbb{F}_{2^8}`$ marker $`m_r`$:
+- **Shifted-Cauchy Body & 1-Byte $`\mathbb{F}_{2^8}`$-Inv Marker:** With $`x_r = r \bmod 128`$, the 67-byte wire packet carries a 2-byte big-endian header $`\mathtt{0x8000} \mid ((r \mathbin{\&} 127) \ll 8) \mid (E \mathbin{\&} 255)`$, 64-byte shifted-Cauchy body $`B_r`$, and 1-byte $`\mathbb{F}_{2^8}`$ marker $`m_r`$:
 
 ```math
 C_{r, s} = (T \oplus x_r \oplus y_s)^{-1}, \qquad B_r = \bigoplus_{s \in I} C_{r, s} B_s, \qquad m_r = \bigoplus_{s \in I} f_s (\mathtt{0x80} \oplus x_r \oplus y_s)^{-1}_{\mathbb{F}_{2^8}}.
@@ -109,7 +109,7 @@ C_{r, s} = (T \oplus x_r \oplus y_s)^{-1}, \qquad B_r = \bigoplus_{s \in I} C_{r
 C_{r, s}^{-1} = T \oplus z, \qquad (T \oplus z) \cdot X = z \cdot X \;\oplus\; T \cdot X,
 ```
 
-  where $`z \cdot X`$ is a single broadcast $`\mathbb{F}_{2^8}`$ multiply across all 4 (`T32`) or 8 (`T64`) tower lanes and $`T \cdot X`$ is a fixed linear map evaluated by 2 (`T32`, 3 total `vgf2p8mulb`) or 3 (`T64`, 4 total `vgf2p8mulb`) constant ZMM products. Single-erasure windows solve directly in $`O(1)`$ without entering RREF, complete burst-closing solves commit straight from preflight-validated buffers without RREF write-then-erase roundtrips, and GFNI dot kernels pack 4/8 packet twiddles via pure-SIMD $`4 \times 4`$ YMM / $`8 \times 4`$ ZMM transposes with zero GPR/stack staging.
+  where $`z \cdot X`$ is a single broadcast $`\mathbb{F}_{2^8}`$ multiply across all 4 (`T32`) or 8 (`T64`) tower lanes and $`T \cdot X`$ is a fixed linear map evaluated by 2 (`T32`, 3 total `vgf2p8affineqb`) or 3 (`T64`, 4 total `vgf2p8affineqb`) constant ZMM products over `0x11D`. Single-erasure windows solve directly in $`O(1)`$ without entering RREF, complete burst-closing solves commit straight from preflight-validated buffers without RREF write-then-erase roundtrips, and GFNI dot kernels pack 4/8 packet twiddles via pure-SIMD $`4 \times 4`$ YMM / $`8 \times 4`$ ZMM transposes with zero GPR/stack staging.
 - **Joint Body + Flag RREF & 128-Label Horizon:** Each repair inserts one extension-field body equation and 8 binary $`\mathbb{F}_2`$ flag equations under joint transactional preflight (checking contradictions, `0x01` padding, and pending capacity before commit). The 128-label horizon persists across moving windows until reset (admitted ordinal span $`< 128`$).
 - **Trace-Mismatch Nonsingularity:** For any causal staircase mask $`M`$, clearing denominators yields polynomial $`P_M(X) = \det[M_{i, j}/(X \oplus x_i \oplus y_j)] \prod_{M_{i, j} = 1}(X \oplus x_i \oplus y_j)`$. Whenever $`P_M \ne 0`$ and $`\deg P_M < D`$, or at critical degree $`\deg P_M = D`$ with $`[P_M]_{D-1} \ne [P_M]_D [\mu_T]_{D-1}`$, the masked Cauchy submatrix is unconditionally nonsingular. Both shifts $`T_{32}`$ and $`T_{64}`$ have relative trace `0x80` into $`\mathbb{F}_{2^8}`$, strictly outside the additive label subgroup $`\mathtt{0x00} \dots \mathtt{0x7F}`$ (formalized in [Ch. 10 §10.3](10-serval-v2-formal-proofs.md#103-shifted-cauchy-trace-mismatch-8-theorems)). *Important:* body rank and binary flag rank are distinct obligations — a 6-hole witness exists where all bodies solve while a nonzero flag nullspace remains.
 

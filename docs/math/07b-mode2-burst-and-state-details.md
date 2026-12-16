@@ -9,12 +9,12 @@
 
 ## 1. Super-Block Pacing, Straddling-Front Cancellation & Worked Examples
 
-### Worked Example of Theorems 5.1–5.2 ($`G = 32, B_p = 16, \gamma = v_{15} = \mathtt{0x8400}`$)
+### Worked Example of Theorems 5.1–5.2 ($`G = 32, B_p = 16, \gamma = v_{15} = \mathtt{0xFA00}`$)
 
-Take chunk $`[0, 32)`$ with byte values $`D_t = (37 t + 11) \bmod 256`$ and parity anchor $`\gamma = \omega_{\mathtt{0x8000}} = \mathtt{0x8400}`$.
+Take chunk $`[0, 32)`$ with byte values $`D_t = (37 t + 11) \bmod 256`$ and parity anchor $`\gamma = \omega_{\mathtt{0x8000}} = \mathtt{0xFA00}`$.
 1. Unshifted IFFT on $`V_5`$ uses pure-$`\mathbb{F}_{2^8}`$ twiddles, so all 32 coefficients of $`\tilde{D}`$ are bytes.
-2. In $`\mathbb{F}_{2^{16}}`$: $`s_4(\mathtt{0x8400}) = \mathtt{0x0CC2}`$ and $`s_5(\mathtt{0x8400}) = \mathtt{0x5C19}`$, yielding $`\lambda_0 = \mathtt{0x5C19}^{-1} = \mathtt{0xDE3A}`$ and $`\lambda_1 = \lambda_0 s_4(h) = \mathtt{0x12A0}`$.
-3. Folding $`p_j = \lambda_0 \tilde{D}_j \oplus \lambda_1 \tilde{D}_{16+j}`$ and transforming at shift $`\mathtt{0x8400}`$ yields $`P[0] = \mathtt{0x20B4}`$ and $`P[1] = \mathtt{0xD9BC}`$, matching direct Cauchy summation in all 16 slots.
+2. In $`\mathbb{F}_{2^{16}}`$: $`s_4(\mathtt{0xFA00}) = \mathtt{0x0A9F}`$ and $`s_5(\mathtt{0xFA00}) = \mathtt{0x4EAC}`$, yielding $`\lambda_0 = \mathtt{0x4EAC}^{-1} = \mathtt{0x2E41}`$ and $`\lambda_1 = \lambda_0 s_4(h) = \mathtt{0x62E5}`$.
+3. Folding $`p_j = \lambda_0 \tilde{D}_j \oplus \lambda_1 \tilde{D}_{16+j}`$ and transforming at shift $`\mathtt{0xFA00}`$ yields $`P[0] = \mathtt{0xE5DE}`$ and $`P[1] = \mathtt{0x9668}`$, matching direct Cauchy summation in all 16 slots.
 
 ### Super-Block Pacing & Deferred Straddling-Front Identities (§5.3.1)
 
@@ -35,8 +35,8 @@ Take chunk $`[0, 32)`$ with byte values $`D_t = (37 t + 11) \bmod 256`$ and pari
 
 ### Field-Independent $`8 \times 8`$ Syzygy & $`3 \times 3`$ Rank-Deficient Hall Witness
 
-- **$`8 \times 8`$ Syzygy (§5.4):** Erased sources `(2, 6, 9, 10, 11, 13, 14, 15)`, repairs `128..131` covering all eight, and repairs `144..147` covering the last six form an $`8 \times 8`$ masked Cauchy matrix of rank exactly `7` over every extension of $`\mathbb{F}_{2^8}`$, with right null vector `[0x81, 0x13, 0x7F, 0x43, 0x3C, 0x5C, 0x5D, 0x01]`.
-- **Rank-Deficient Hall Matching ($`W = 16`$, §5.5):** Sources `(0, 1, 2)` ($`y = (\mathtt{0x00}, \mathtt{0x01}, \mathtt{0xBC})`$, $`D = (\mathtt{0x01}, \mathtt{0x02}, \mathtt{0x03})`$) with three repairs at coordinates `(128, 132, 160)` ($`x = (\mathtt{0x84}, \mathtt{0xD8}, \mathtt{0xDE})`$) covering `[0, 2)`, `[0, 3)`, `[1, 3)` have distinct coordinates and a perfect Hall matching yet $`\det M_{\mathrm{sing}} = 0`$ (rank `2`); replacing row 3 with repair coordinate `185` ($`\omega_{185} = \mathtt{0x7D}`$) yields $`\det M_{\mathrm{full}} = \mathtt{0xE3} \ne 0`$.
+- **$`8 \times 8`$ Syzygy (§5.4):** Erased sources `(2, 6, 9, 10, 11, 13, 14, 15)`, repairs `128..131` covering all eight, and repairs `144..147` covering the last six form an $`8 \times 8`$ masked Cauchy matrix of rank exactly `7` over every extension of $`\mathbb{F}_{2^8}`$, with right null vector `[0xFE, 0x13, 0x7F, 0x57, 0x28, 0x4E, 0x4F, 0x01]`.
+- **Rank-Deficient Hall Matching ($`W = 16`$, §5.5):** Sources `(0, 1, 2)` ($`y = (\mathtt{0x00}, \mathtt{0x01}, \mathtt{0xD7})`$, $`D = (\mathtt{0x01}, \mathtt{0x02}, \mathtt{0x03})`$) with three repairs at coordinates `(128, 132, 160)` ($`x = (\mathtt{0xFA}, \mathtt{0xB4}, \mathtt{0xB2})`$) covering `[0, 2)`, `[0, 3)`, `[1, 3)` have distinct coordinates and a perfect Hall matching yet $`\det M_{\mathrm{sing}} = 0`$ (rank `2`); replacing row 3 with repair coordinate `185` ($`\omega_{185} = \mathtt{0x7C}`$) yields $`\det M_{\mathrm{full}} = \mathtt{0x9B} \ne 0`$.
 
 ---
 

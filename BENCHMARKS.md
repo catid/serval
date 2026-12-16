@@ -20,9 +20,9 @@ Every single number in this document and its **8 charts** comes directly from me
 | **Wave-D Epoch-Cliff Elimination (`F3-Alt`)** | `K = 16K..262K`, `1,408 B` & `64 KiB` | **33.1×–165.7×** lower max-batch cliff | — | `K = 262K, 64 KiB`: `4,720 ms → 28.48 ms` max batch, sustained `0.80 → 0.88 GB/s` (§7.4) |
 | **Next-Wave `v1` Mode 2 Hot RSS & Scaling (`NW-1`)** | `W = 1K..16K`, `1,200` / `1,408 B` | **2.79 / 11.65 MiB** (`4.17×` RSS cut; `GF32`: **6.07×**) | **220.98 / 176.52 GB/s** (`W=1K, 10%`); `W=4K, 25%`: **28.74 / 27.30** | Demand-paged cold tail (`+0 B` scratch HWM; `~16–32 KiB` `hot_prref` in `dec_ws`); `W=4K, 25%` 64T **4.97× / 3.35×** Siamese; `ptr_only` `W=1K`: **246.52 / 206.41 GB/s** (§7.5) |
 | **Next-Wave `v1` Subspace-Fiber & Basis (`NW-4`)** | `K = 4,096`, `S = 1,408 B`, `b = 256` | **3.75 GB/s** (`100%` loss; `50%`: **5.48 GB/s**) | **16.48 GB/s** *(8T CCD 1; `50%`: **20.88 GB/s**)* | `V_j`-aligned bursts (`K=16K, b=256`: **7.10 GB/s** 8T) + `EXP-7` `c2m` up to **2,254 M elems/s** (§7.5) |
-| **Serval v2 Compact Fountain (`BLOCK_PC` / `P32`)** | `K = 1K..16K`, `S = 1,408 B`, `5%..99%` loss | **6.05 GB/s** enc (`P32`); **4.22 / 4.11 GB/s** (`PC`, `1K, 99%`) | — *(1T focus)* | **`1.087×–1.107×` RAM** (`B32_HEAVY`: **`1.051×`**); **`1.99×–2.21×`** faster `99%` decode than fresh Wirehair V2 (**`2.84×–3.28×`** vs V1); non-GFNI `AVX2` `2.24–2.34 GB/s` beats `AVX-512+GFNI` Wirehair (§9.1) |
-| **Serval v2 Sliding-Window (`M2-DEC` & `R4`)** | `W = 128..16,384`, `S = 1,408 B` | **6.54 / 5.72 GB/s** `M2-DEC` (`AVX2+GFNI`: **6.85**; `AVX-512`: **6.18**); **381–681 ns** `R4` emit `p50` | — *(1T focus)* | `R4` emit **`2.71×–11.21×` faster** than fresh Siamese (`1.03–12.69 us`), **`38.26×` tighter `p99`** at `W = 4K` (`1.28` vs `49.05 us`), reaches `W = 8,192` in **`1.58 us`** & `W = 16,384` in **`3.02 us`** (§9.2) |
-| **Serval v2 Tiny-Packet (`T32` & `T64`)** | `W = 64`, `S = 64 B`, `burst = 1..4` | **110 ns** (`T32`) / **140–150 ns** (`T64`) emit `p50` | — *(1T focus)* | Burst decode **`160–260 ns`** (`T32`, `29.4 KiB` RAM) and **`190–451 ns`** (exact-MDS `GF(2^64)` `T64`, `37.7 KiB` RAM) across 6 backends (`AVX-512+GFNI` → `Scalar`) (§9.2) |
+| **Serval v2 Compact Fountain (`BLOCK_PC` / `P32`)** | `K = 1K..16K`, `S = 1,408 B`, `5%..99%` loss | **6.19 GB/s** enc (`P32`); **4.20 / 4.03 GB/s** (`PC`, `1K, 99%`) | — *(1T focus)* | **`1.087×–1.107×` RAM** (`B32_HEAVY`: **`1.051×`**); **`1.96×–2.20×`** faster `99%` decode than fresh Wirehair V2 (**`2.79×–3.34×`** vs V1); non-GFNI `AVX2` `2.22–2.34 GB/s` beats `AVX-512+GFNI` Wirehair (§9.1) |
+| **Serval v2 Sliding-Window (`M2-DEC` & `R4`)** | `W = 128..16,384`, `S = 1,408 B` | **6.97 / 5.75 GB/s** `M2-DEC` (`AVX2+GFNI`: **6.67**; `AVX-512`: **6.44**); **380–691 ns** `R4` emit `p50` | — *(1T focus)* | `R4` emit **`2.71×–11.19×` faster** than fresh Siamese (`1.03–13.12 us`), **`37.68×` tighter `p99`** at `W = 4K` (`1.30` vs `49.05 us`), reaches `W = 8,192` in **`1.60 us`** & `W = 16,384` in **`2.94 us`** (§9.2) |
+| **Serval v2 Tiny-Packet (`T32` & `T64`)** | `W = 64`, `S = 64 B`, `burst = 1..4` | **120 ns** (`T32`) / **141–160 ns** (`T64`) emit `p50` | — *(1T focus)* | Burst decode **`170–260 ns`** (`T32`, `29.4 KiB` RAM) and **`200–461 ns`** (exact-MDS `GF(2^64)` `T64`, `37.7 KiB` RAM) across 6 backends (`AVX-512+GFNI` → `Scalar`) (§9.2) |
 
 ### Contents
 
@@ -58,7 +58,7 @@ Host metadata and external commit SHAs are recorded in [`results/competitors/env
 
 | Library | Role | Git Commit | Built ISA / Backend | Architectural Limits Observed |
 |---|---|---:|---|---|
-| **Serval** (`cheetah-rateless`) | Mode 1, Mode 2 & v2 | `f357118` *(v2: `e95c7b3`)* | 6 x86-64 SIMD ISAs (`AVX-512+GFNI` → `SSSE3`) + portable C++ `scalar` (plus cross-compiled ARM64 NEON); **`219` C99 ABI exports** (`200` v1 + `19` v2; **`102`** in `-DSERVAL_STREAM_ONLY=ON`) | Mode 1 v1: `K ≤ 16,777,215`, `2^32 − next_pow2(K)` repairs; Mode 2 v1: `16 ≤ W ≤ 16,384`; v2 `BLOCK_PC`/`P32` (`1.09×–1.11×` RAM), `R4`/`M2-DEC` (`W ≤ 16,384`), `T32`/`T64` (`W = 64, S = 64 B`) |
+| **Serval** (`cheetah-rateless`) | Mode 1, Mode 2 & v2 | `f357118` *(v2 `0x11D`: `70152fc`)* | 6 x86-64 SIMD ISAs (`AVX-512+GFNI` → `SSSE3`, `VGF2P8AFFINEQB` planar GFNI + Pascal involution `0xFFAACC88F0A0C080`) + portable C++ `scalar` (plus cross-compiled ARM64 NEON `0x1D` `PMULL.P8` audited for `ARMv8.0-A`, `neoverse-v2` GB300, and `apple-m3`); **`219` C99 ABI exports** (`200` v1 + `19` v2; **`102`** in `-DSERVAL_STREAM_ONLY=ON`) | Default `GF(2^8)` base polynomial `0x11D` (keeping `GF(2^64)` `0x1B` in `BLOCK_PC`/`P32`); Mode 1 v1: `K ≤ 16,777,215`, `2^32 − next_pow2(K)` repairs + unsplit aligned-grid `h=1/2` fastpaths; Mode 2 v1: `16 ≤ W ≤ 16,384`; v2 `BLOCK_PC`/`P32` (`1.09×–1.11×` RAM), `R4`/`M2-DEC` (`W ≤ 16,384`), `T32`/`T64` (`W = 64, S = 64 B`) |
 | [`catid/wirehair`](https://github.com/catid/wirehair) | Mode 1 Fountain | `c9f3d49` | `-O3 -march=native` (`AVX-512+GFNI` XOR/GF256) | `K ≤ 64,000`; probabilistic exact-`K` overhead; both V1 (`reuse`) & V2 (`borrowed`) tested |
 | [`cberner/raptorq`](https://github.com/cberner/raptorq) | Mode 1 RFC 6330 | `3bec775` | Rust 1.93 `target-cpu=native` (`AVX-512+GFNI`) | `K ≤ 56,403`; 16-bit symbol size `T ≤ 65,528 B` **for `Al = 8`** (RFC 6330 §4.2); 24-bit ESI (`< 16,777,216`) |
 | [`catid/fecal`](https://github.com/catid/fecal) | Mode 1 Block GF(256) | `8327cce` | `-O3 -march=native` (`AVX2` GF256) | Dense `O(E^3)` Gaussian elimination; harness safety skip at `E ≥ ~60,000` (32-bit matrix bound) |
@@ -905,7 +905,7 @@ No single erasure code dominates every point in the `(K/W, S, loss, horizon, lat
 - **Large Fountain Blocks (`K > 64,000`, up to `16,777,215`):** Both `Wirehair` (`≤ 64,000`) and `RaptorQ` (`≤ 56,403`) cannot encode single blocks above `64K` packets; Serval encodes `K = 262,144` (`S = 64 KiB`, 16 GiB block) at `2.09 GB/s` and decodes at `1.00 GB/s` on 1 core.
 - **Fast Low-to-Moderate Loss (`1%–50%`) Block Recovery, Online Setup & Aligned Coset Bursts:** **`1.84×–11.2×`** faster file-recovery decode than Wirehair V1/V2 and RaptorQ across `1%–50%` loss (`1,408 B`, `K = 1K..16K`), **`1.86×–13.99×`** faster warm bulk setup (`1,408 B`, `K = 64..16K`), **`2.24×–6.37×`** (`1,408 B`) / **`1.56×–2.45×`** (`64 KiB`) lower post-last-packet TTFR via online `ctz` IFFT, and Next-Wave `NW-4` Subspace-Fiber Quotient decoding up to **`3.75 / 16.48 GB/s`** (1T/8T, `100%` loss) and **`5.48 / 20.88 GB/s`** (`50%` loss) on aligned `V_j`-coset bursts (`K = 4,096, b = 256`).
 - **Medium-to-Wide Causal Sliding Windows (`W = 256..16,384`), Low Hot RSS & Large Contiguous Bursts (`E > 255`):** `CauchyCaterpillar` caps at `W ≤ 192` and `Siamese` caps at `E ≤ 255` (`W ≤ 16,000`). On `AVX-512+GFNI` at `S = 1,408 B`, Serval beats Siamese on **encode, decode, AND emit `p99`** across shared tested windows `W = 1,024` (`5.65 / 6.14 GB/s`, `3.83 us`) and `W = 4,096` (`3.88 / 4.71 GB/s`, `10.10 us`), beats Siamese on `E = 32` bursts on **encode, stream decode goodput, AND median burst recovery latency** (`31 / 113 / 403 us` at `W = 128, 1,024, 4,096`, `1.75×–1.94×` faster recovery; Siamese keeps emit `p99` at `W = 128, E = 32`: `1.032` vs. `1.272 us` [`1.23×`] at `25%` repair and `1.280` vs. `4.274 us` [`3.34×`] at `10%` repair), survives `E = 256` (`331 us`), `E = 1,024` (`2.81 ms`), and full-window `W = 16,384, E = 16,384` blackouts (`89.58 ms`), cuts steady-state decoder hot resident RSS **`2.37×–6.07×`** (`2.79 / 11.65 MiB` at `W = 1,024, 1,200 B` `GF16`, `NW-1`), leads `64T` `W = 4,096` by **`3.74×–4.97×`** encode / **`2.07×–3.35×`** decode (`NW-1` §7.5), and runs up to **`35.20×`** faster than Direct `O(W)` SIMD Cauchy at `W = 16,384, 64 KiB`.
-- **Compact-RAM `99%`-Loss Block Fountain (`BLOCK_PC` / `BLOCK_P32`) & Sub-Microsecond Causal Streaming (`R4` / `M2-DEC` / `T32` / `T64`):** Opt-in Serval v2 profiles ([§9](#9-serval-v2-compact-ram-fountain--sub-microsecond-streaming)) deliver **`4.90 / 4.67 GB/s`** (`5%` loss) and **`4.22 / 4.11 GB/s`** (`99%` loss) at `K = 1,024` (`BLOCK_PC`, `1.087×–1.107×` RAM, beating fresh Wirehair V2 by **`1.99×–2.21×`** and Wirehair V1 by **`2.84×–3.28×`** on `99%`-loss decode across `K = 1,024..16,384`, even outperforming `AVX-512+GFNI` Wirehair when `BLOCK_PC` runs on non-GFNI `AVX2` at `2.24–2.34 GB/s`), **`6.05 GB/s`** peak encode on `BLOCK_P32` (`1.101×` RAM), **`1.051×` RAM** on `B32_HEAVY`, **`381–681 ns`** `R4` sliding-window repair emit (`2.71×–11.21×` faster than fresh Siamese across `W = 128..4,096`, `1.58 us` at `W = 8,192`, `3.02 us` at `W = 16,384`), **`6.54 / 5.72 / 3.68 / 2.97 GB/s`** `M2-DEC` decode (`W = 128 / 1,024 / 4,096 / 8,192`; `6.85 GB/s` on `AVX2+GFNI` and `6.18 GB/s` on non-GFNI `AVX-512`), and **`110–150 ns`** emit / **`160–451 ns`** burst decode on `64 B` VoIP/telemetry tiny packets (`T32` / exact-MDS `GF(2^64)` `T64`) in **`29.4–37.7 KiB`** total RAM.
+- **Compact-RAM `99%`-Loss Block Fountain (`BLOCK_PC` / `BLOCK_P32`) & Sub-Microsecond Causal Streaming (`R4` / `M2-DEC` / `T32` / `T64`):** Opt-in Serval v2 profiles ([§9](#9-serval-v2-compact-ram-fountain--sub-microsecond-streaming), refreshed under primitive RS `0x11D` with `0.997×` overall median parity vs. `0x11B`) deliver **`4.91 / 4.61 GB/s`** (`5%` loss) and **`4.20 / 4.03 GB/s`** (`99%` loss) at `K = 1,024` (`BLOCK_PC`, `1.087×–1.107×` RAM, beating fresh Wirehair V2 by **`1.96×–2.20×`** and Wirehair V1 by **`2.79×–3.34×`** on `99%`-loss decode across `K = 1,024..16,384`, even outperforming `AVX-512+GFNI` Wirehair when `BLOCK_PC` runs on non-GFNI `AVX2` at `2.22–2.34 GB/s`), **`6.19 GB/s`** peak encode on `BLOCK_P32` (`1.101×` RAM), **`1.051×` RAM** on `B32_HEAVY`, **`380–691 ns`** `R4` sliding-window repair emit (`2.71×–11.19×` faster than fresh Siamese across `W = 128..4,096`, `1.60 us` at `W = 8,192`, `2.94 us` at `W = 16,384`), **`6.97 / 5.75 / 4.13 / 2.99 GB/s`** `M2-DEC` decode (`W = 128 / 1,024 / 4,096 / 8,192`; `6.67 GB/s` on `AVX2+GFNI` and `6.44 GB/s` on non-GFNI `AVX-512`), and **`120–160 ns`** emit / **`170–461 ns`** burst decode on `64 B` VoIP/telemetry tiny packets (`T32` / exact-MDS `GF(2^64)` `T64`) in **`29.4–37.7 KiB`** total RAM.
 - **Zero-Dependency C++20 Single Library + 219-Symbol C99 ABI (`102` Stream-Only):** Ships Mode 1 + Mode 2 + Serval v2 profiles, 8 ISA backends, zero third-party deps, `-fno-exceptions -fno-rtti`, zero hot-path heap allocations, machine-checked Lean 4 `PC6/PC5` rank-bound proofs (`proofs/serval_v2_bounds/`), and Python / Rust / Go bindings over **`219`** C99 ABI functions (`200` v1 + `19` additive v2 exports, or **`102`** exports under `-DSERVAL_STREAM_ONLY=ON`).
 
 ### When to Choose Another Library Instead
@@ -913,7 +913,7 @@ No single erasure code dominates every point in the `(K/W, S, loss, horizon, lat
 | Use Case | Better Choice | Why (Measured Evidence) |
 |---|---|---|
 | **Fixed-rate storage / RAID / known max loss `R`** | **`catid/cheetah`** (or `catid/leopard` for `K+R ≤ 65K`, or `libisal` for `K+R ≤ 255`) | At 1 core (`1,408 B`), `catid/cheetah` (`R = 0.1K`) encodes **1.61×–3.86× faster** than Serval (`5%` loss) across `K = 64..50K` and decodes **1.35×–2.50× faster** for `K = 1,024..50,000` (reaching `2.83×` at `K = 262,144`; `K = 64` exception: Serval `37.96` vs. Cheetah `36.13 GB/s`); at 64T `K = 1K, R = K`, Cheetah reaches **4.66× / 4.20×** multi-stream (`374.09 / 302.86` vs. `80.34 / 72.15 GB/s`) and **5.13× / 1.21×** single-block `64 KiB` (`144.29 / 51.09` vs. `28.11 / 42.24 GB/s`). *(See §6 erasure-count disclosure.)* |
-| **Extreme scattered random loss (`99%`, `1,408 B`) for `16,384 < K ≤ 64,000`, or vs. exact-MDS Mode 1 v1 on 1 core** | **`catid/wirehair` (V2 or V1)** *(or Serval v2 `BLOCK_PC` for `K ∈ {1K, 4K, 16K}`)* | If you require **exact-MDS** Mode 1 v1 (`SERVAL_WIRE_V1`, `2^32` repair horizon) on 1 core under 99% uniform random loss at `1,408 B` (`K = 1K..50K`), `RegimeC_Sparse` decodes at `0.46–1.39 GB/s` vs. Wirehair V2 `0.57–2.20 GB/s`. However, for `K ∈ {1,024, 4,096, 16,384}`, Serval v2 **`BLOCK_PC`** ([§9.1](#91-block-fountain-block_pc--block_p32-vs-fresh-wirehair-v1--v2)) decodes `99%` loss at **`4.11 / 3.66 / 2.55 GB/s`** (`1.09×–1.11×` RAM, `0` extra packets), beating fresh Wirehair V2 (`2.06 / 1.66 / 1.18 GB/s`) by **`1.99×–2.21×`**. Choose Wirehair V2 when `16,384 < K ≤ 64,000` under 1-core `99%` random loss (`K = 50,000`: fresh Wirehair V2 `0.68 / 0.57 GB/s` vs. Mode 1 v1 `0.28 / 0.46 GB/s`; 8-core Mode 1 v1 reaches `1.13 GB/s`). |
+| **Extreme scattered random loss (`99%`, `1,408 B`) for `16,384 < K ≤ 64,000`, or vs. exact-MDS Mode 1 v1 on 1 core** | **`catid/wirehair` (V2 or V1)** *(or Serval v2 `BLOCK_PC` for `K ∈ {1K, 4K, 16K}`)* | If you require **exact-MDS** Mode 1 v1 (`SERVAL_WIRE_V1`, `2^32` repair horizon) on 1 core under 99% uniform random loss at `1,408 B` (`K = 1K..50K`), `RegimeC_Sparse` decodes at `0.46–1.39 GB/s` vs. Wirehair V2 `0.57–2.20 GB/s`. However, for `K ∈ {1,024, 4,096, 16,384}`, Serval v2 **`BLOCK_PC`** ([§9.1](#91-block-fountain-block_pc--block_p32-vs-fresh-wirehair-v1--v2)) decodes `99%` loss at **`4.03 / 3.64 / 2.60 GB/s`** (`1.09×–1.11×` RAM, `0` extra packets), beating fresh Wirehair V2 (`2.06 / 1.66 / 1.18 GB/s`) by **`1.96×–2.20×`**. Choose Wirehair V2 when `16,384 < K ≤ 64,000` under 1-core `99%` random loss (`K = 50,000`: fresh Wirehair V2 `0.68 / 0.57 GB/s` vs. Mode 1 v1 `0.28 / 0.46 GB/s`; 8-core Mode 1 v1 reaches `1.13 GB/s`). |
 | **Isolated random-ID single-packet `emit_repair()` calls (`K ≥ 1,024`)** | **`catid/wirehair`** | If your protocol must emit widely scattered non-sequential repair IDs one at a time without batching, Wirehair's `O(1)` sparse XOR combiner runs at **`0.085–0.153 us/sym` (`9.18–16.66 GB/s`)** on measured scattered IDs (`emit_symbol_random`, `1,408 B`, `K = 1K..16K`), whereas Serval's canonical `emit_repair()` costs `16.3–386 us/sym` (`0.0036–0.086 GB/s`). Wave-D `F2-A` `FountainRandomRepairIndex` (`Fast` mode, §7.4) narrows the gap dramatically (`35.7–112.2 us/sym` at `K = 4K..16K`, `222–260 us/sym` vs. `11.1–12.2 ms` canonical at `K = 64K`), still far slower than Wirehair's `O(1)` sparse XOR. By contrast, under the default `Full` policy (and epoch 0 under `NoDfs` for `512 ≤ T ≤ 32,768`), **sequential** single-packet `emit_repair(0, 1, 2, ...)` automatically promotes into `dfs_dual_` and matches `emit_repair_batch` at `0.085–0.139 us/sym` (`10.15–16.48 GB/s`) at `1,408 B`; for arbitrary NACK lists, pass the list to `emit_repair_set`. |
 | **64-core `multi_stream` small-block (`K = 1K`) fountain *encode* ceiling & tighter block RAM** | **`catid/wirehair` V1 / V2** | At `T = 64` independent `K = 1,024, 1,408 B` streams, Wirehair V1 (`132.18 GB/s`) and V2 (`88.30 GB/s`) encode faster than Serval `AVX-512+GFNI` (`80.34 GB/s`; `AVX2+GFNI` reaches `90.19 GB/s`) due to smaller per-stream working sets inside L3 (though Serval beats Wirehair V1/V2 by **2.50×–2.65×** on 64T decode: `72.15` vs. `28.87 / 27.18 GB/s`, and reaches `446.61 GB/s` / `AVX-512` `456.28 GB/s` full-epoch in 64T diode streaming). Also note Wirehair V1 leads consecutive `64 KiB` repair emission at `K = 1,024` (`7.30–8.23` vs. `6.23–6.55 GB/s`). |
 | **Strict IETF RFC 6330 wire standard / pure Rust** | **`cberner/raptorq`** | Standards compliance for 3GPP MBMS / ATSC 3.0 / DVB-H or native Rust without C++ FFI (`K ≤ 56,403`, `T ≤ 65,528 B` for `Al = 8`, `ESI < 2^24`). |
@@ -942,6 +942,9 @@ The refreshed `2026-12-13` Phase-IV sweeps behind §1–§7.3 and §7.5 were run
   - Mode 1 headers shrink from 16 B to 4–16 B self-describing (`M1-Var`: 6–9 B at `K = 1,024, S = 1,408 B` for packet IDs `< 65,536` and block IDs `≤ 65,535`) or 4/6/8 B session profiles (`M1-S4`/`M1-B6`/`M1-B8`).
   - Mode 2 repair headers shrink from 32 B to 8–14 B (`M2-Var`: 8 B GF16 / 9 B GF32 while `win_start < 2^32`), `StreamShortFrame` (2–9 B source, 6–8 B short GF16 repair for active span `≤ 256` and `win_start < 2^32`), and authenticated-transport-only `6/7 B` `M2-R` and `2 B / 5–7 B` `StreamRelativeFrame`. All goodput figures above count payload bytes only.
 - **Repair padding & GF16 frozen-window period:** Choosing `S` as a multiple of 4 (or even, for Mode 2 GF16) gives 0-byte repair padding. A frozen GF16 window yields up to `32,768` distinct repairs before repeating (`StreamParityField::GF32` allows `8,388,608`).
+- **Primitive RS `0x11D` Base-Field Migration & Mode 1 Unsplit Aligned-Grid Fastpaths (`70152fc`, `+0 B` workspace, `0` ABI changes):**
+  - Switched the default `GF(2^8)` tower base polynomial across Mode 1, Mode 2, and Serval v2 (`R4`/`M2-DEC`/`T32`/`T64`/`B32_HEAVY`) from AES `0x11B` to standard primitive Reed–Solomon **`0x11D`** ($`x^8 + x^4 + x^3 + x^2 + 1`$, generator `0x02`, Cantor-8 basis `{0x01, 0xD7, 0x4E, 0x0A, 0xC5, 0x48, 0x09, 0xFA}`, tower constants `alpha = 0x20`, `beta = 0x2000`, `gamma = 0x20000000`; standalone `GF(2^64)` `0x1B` in `BLOCK_PC`/`BLOCK_P32` preserved). Planar GFNI constant products use `VGF2P8AFFINEQB` directly over `0x11D` while dynamic GFNI products/inversions conjugate via the self-inverse Pascal involution `T = 0xFFAACC88F0A0C080`, maintaining `0.997×` median parity across all `160/160` verified Serval v2 rows (`M2-DEC` up `+6.5%..+12.2%` at `W = 128 / 4,096`; `BLOCK_PC` up `+6.2%` at `K = 16K, 99%`). ARM64 NEON uses deferred 2-step `0x1D` `PMULL.P8` reduction (cross-compiled and audited for `ARMv8.0-A`, `neoverse-v2` GB300, and `apple-m3`).
+  - Added a `+0 B`-workspace Mode 1 unsplit narrow-`q` single-run (`h = 1`) and closed-form equal-2-run (`h = 2`) aligned repair-grid fastpath with partial-coverage residual Cauchy multiply (`K ∈ [256, 65,536]`, `e ∈ [8, 128]`, 4-byte-aligned payloads, stateful `64 KiB` gated OFF), eliminating multi-block split overhead on contiguous and two-run repair distributions.
 - **219-Export C99 ABI (`v1` + `v2`; `102` in `SERVAL_STREAM_ONLY=ON`) & Fuzzing / Sanitizer Verification:** [`include/serval/serval_c.h`](include/serval/serval_c.h) exposes **`219`** `SERVAL_C_API` functions (`200` ABI-v1 exports preserved unchanged + `19` additive Serval v2 exports across `SERVAL_WIRE_V2_STREAM_R4`, `STREAM_T32`, `BLOCK_PC`, `BLOCK_P32`, and experimental `STREAM_T64`, `BLOCK_CAUCHY_SMALL`, `BLOCK_B32_HEAVY`, `BLOCK_CAUCHY32_EXACT`; `-DSERVAL_STREAM_ONLY=ON` omits fountain translation units and exports **`102`** streaming symbols) wrapped by Python 3.9+, Rust 1.75+, and Go 1.21+ bindings; `tests/audit_isa.py` verifies the exported symbol manifest, baseline ISA purity, and Hooks-OFF symbol isolation. Four Clang-20 `libFuzzer` targets (`fuzz_headers`, `fuzz_fountain`, `fuzz_stream`, `fuzz_c_api`; see [fuzz/README.md](fuzz/README.md)) completed **1.14 billion** ASan+UBSan+LSan executions plus **27,000** TSan corpus replays and **12.75 million** Go fuzz executions with **0 crashes, 0 data races, and 0 leaks**.
 
 ---
@@ -962,15 +965,15 @@ Every number in §9.1–§9.2 and Charts 7–8 comes directly from [`results/ser
 
 | `K` | Loss | `BLOCK_P32` (`Enc / Dec GB/s`) | `BLOCK_PC` (`Enc / Dec GB/s`) | Wirehair V1 (`reuse`) | Wirehair V2 (`borrowed`) | `BLOCK_PC` Decode Lead (`vs V2 / vs V1`) | `BLOCK_PC` Workspace (`Total RAM Ratio`) |
 |---:|---:|---:|---:|---:|---:|---|---:|
-| 1,024 | **5%** | **6.05** / 2.76 | 4.90 / **4.67** | 4.03 / 1.59 | 2.47 / 2.27 | **`2.06×` / `2.93×`** (`P32` enc: **`2.45×` V2**) | 145.3 KiB (`1.105×`) |
-| 1,024 | **50%** | **5.72** / 2.16 | 4.51 / **4.32** | 3.42 / 1.50 | 2.21 / 2.10 | **`2.06×` / `2.87×`** (`P32` enc: **`2.59×` V2**) | 145.3 KiB (`1.105×`) |
-| 1,024 | **99%** | **5.21** / 3.34 | 4.22 / **4.11** | 3.03 / 1.44 | 1.96 / 2.06 | **`1.99×` / `2.84×`** (`P32` dec: **`1.62×` V2**) | 145.3 KiB (`1.105×`) |
-| 4,096 | **5%** | **5.78** / 2.25 | 4.52 / **4.36** | 3.00 / 1.31 | 2.52 / 2.12 | **`2.05×` / `3.32×`** (`P32` enc: **`2.29×` V2**) | 488.5 KiB (`1.087×`) |
-| 4,096 | **50%** | **5.26** / 1.70 | 4.23 / **3.99** | 2.57 / 1.22 | 2.27 / 2.08 | **`1.92×` / `3.27×`** (`P32` enc: **`2.32×` V2**) | 488.5 KiB (`1.087×`) |
-| 4,096 | **99%** | **4.74** / 2.80 | 3.93 / **3.66** | 2.25 / 1.23 | 2.00 / 1.66 | **`2.21×` / `2.98×`** (`P32` dec: **`1.69×` V2**) | 488.5 KiB (`1.087×`) |
-| 16,384 | **5%** | — | **2.90 / 2.85** | 1.43 / 0.81 | 1.55 / 1.22 | **`2.33×` / `3.53×`** (enc: **`1.87×` V2**) | 2,412.4 KiB (`1.107×`) |
-| 16,384 | **50%** | — | **2.63 / 2.69** | 1.27 / 0.70 | 1.41 / 1.16 | **`2.32×` / `3.84×`** (enc: **`1.86×` V2**) | 2,412.4 KiB (`1.107×`) |
-| 16,384 | **99%** | — | **2.26 / 2.55** | 1.13 / 0.78 | 1.26 / 1.18 | **`2.17×` / `3.28×`** (enc: **`1.79×` V2**) | 2,412.4 KiB (`1.107×`) |
+| 1,024 | **5%** | **6.19** / 2.78 | 4.91 / **4.61** | 4.03 / 1.59 | 2.47 / 2.27 | **`2.03×` / `2.90×`** (`P32` enc: **`2.51×` V2**) | 145.3 KiB (`1.105×`) |
+| 1,024 | **50%** | **5.53** / 2.16 | 4.55 / **4.32** | 3.42 / 1.50 | 2.21 / 2.10 | **`2.06×` / `2.87×`** (`P32` enc: **`2.51×` V2**) | 145.3 KiB (`1.105×`) |
+| 1,024 | **99%** | **5.17** / 3.31 | 4.20 / **4.03** | 3.03 / 1.44 | 1.96 / 2.06 | **`1.96×` / `2.79×`** (`P32` dec: **`1.61×` V2**) | 145.3 KiB (`1.105×`) |
+| 4,096 | **5%** | **5.63** / 2.26 | 4.47 / **4.35** | 3.00 / 1.31 | 2.52 / 2.12 | **`2.05×` / `3.31×`** (`P32` enc: **`2.23×` V2**) | 488.5 KiB (`1.087×`) |
+| 4,096 | **50%** | **5.23** / 1.70 | 4.19 / **3.98** | 2.57 / 1.22 | 2.27 / 2.08 | **`1.91×` / `3.25×`** (`P32` enc: **`2.30×` V2**) | 488.5 KiB (`1.087×`) |
+| 4,096 | **99%** | **4.79** / 2.80 | 3.89 / **3.64** | 2.25 / 1.23 | 2.00 / 1.66 | **`2.20×` / `2.97×`** (`P32` dec: **`1.69×` V2**) | 488.5 KiB (`1.087×`) |
+| 16,384 | **5%** | — | **2.92 / 2.85** | 1.43 / 0.81 | 1.55 / 1.22 | **`2.33×` / `3.52×`** (enc: **`1.89×` V2**) | 2,412.4 KiB (`1.107×`) |
+| 16,384 | **50%** | — | **2.65 / 2.74** | 1.27 / 0.70 | 1.41 / 1.16 | **`2.35×` / `3.91×`** (enc: **`1.88×` V2**) | 2,412.4 KiB (`1.107×`) |
+| 16,384 | **99%** | — | **2.40 / 2.60** | 1.13 / 0.78 | 1.26 / 1.18 | **`2.20×` / `3.34×`** (enc: **`1.90×` V2**) | 2,412.4 KiB (`1.107×`) |
 
 *(Note: `BLOCK_P32` workspaces at `K = 1,024` and `K = 4,096` are `142,976 B` [`139.6 KiB`, `1.101×` RAM] and `506,944 B` [`495.1 KiB`, `1.088×` RAM]. In the same fresh `wirehair_fresh.csv` sweep, `K = 64, 1,408 B` Wirehair V1/V2 measure `3.94 / 1.59` and `2.21 / 1.93 GB/s` at `50%` loss [`3.42 / 1.54` and `1.94 / 1.89 GB/s` at `99%`]; `K = 50,000, 1,408 B` measure `0.70 / 0.51` and `0.77 / 0.62 GB/s` at `50%` [`0.62 / 0.49` and `0.68 / 0.57 GB/s` at `99%`]; `K = 1,024, 1,408 B, 50%` at `horizon = 1,000,000` measure `2.96 / 1.45` and `1.94 / 1.99 GB/s`; and `K ≥ 65,536` reports `unsupported_K`.)*
 
@@ -978,14 +981,14 @@ Every number in §9.1–§9.2 and Charts 7–8 comes directly from [`results/ser
 
 | Profile (`K`, `S`, Loss, RAM Ratio) | `AVX-512+GFNI` | `AVX-512` | `AVX2+GFNI` | `AVX2` | `AVX-128` | `SSSE3` | `Scalar` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`BLOCK_PC`** (`K = 1,024`, `1,408 B`, `99%`, `1.105×`) | **4.22 / 4.11** | 3.41 / 3.35 | 2.84 / 2.73 | 2.33 / 2.24 | 0.34 / 0.31 | 0.34 / 0.31 | 0.34 / 0.31 |
-| **`BLOCK_PC`** (`K = 4,096`, `1,408 B`, `99%`, `1.087×`) | **3.93 / 3.66** | 3.37 / 3.22 | 3.13 / 2.80 | 2.56 / 2.34 | 0.33 / 0.33 | 0.33 / 0.33 | 0.33 / 0.33 |
-| **`BLOCK_P32`** (`K = 4,096`, `1,408 B`, `99%`, `1.088×`) | **4.74 / 2.80** | 3.43 / 2.25 | 3.18 / 2.06 | 1.97 / 1.65 | — | — | 0.15 / 0.20 |
-| **`B32_HEAVY`** (`K = 1,024`, `1,408 B`, `50%`, **`1.051×`**) | **3.61 / 1.85** | — | 2.62 / 1.44 | — | — | — | 0.96 / 0.51 |
-| **`CAUCHY_SMALL`** (`K = 256`, `64 B`, `50%`, `1.125×`) | 0.0593 / 0.0343 | — | **0.0618 / 0.0351** | — | — | — | 0.0125 / 0.0108 |
-| **`CAUCHY32`** (`K = 4,096`, `64 B`, `2%`, `1.129×`) | 0.0450 / 0.0436 | — | **0.0463 / 0.0447** | — | — | — | 0.0125 / 0.0124 |
+| **`BLOCK_PC`** (`K = 1,024`, `1,408 B`, `99%`, `1.105×`) | **4.20 / 4.03** | 3.45 / 3.31 | 2.86 / 2.80 | 2.34 / 2.22 | 0.34 / 0.31 | 0.34 / 0.31 | 0.34 / 0.31 |
+| **`BLOCK_PC`** (`K = 4,096`, `1,408 B`, `99%`, `1.087×`) | **3.89 / 3.64** | 3.40 / 3.24 | 3.12 / 2.82 | 2.54 / 2.34 | 0.33 / 0.33 | 0.33 / 0.33 | 0.33 / 0.33 |
+| **`BLOCK_P32`** (`K = 4,096`, `1,408 B`, `99%`, `1.088×`) | **4.79 / 2.80** | 3.40 / 2.25 | 3.18 / 2.10 | 1.96 / 1.65 | — | — | 0.17 / 0.21 |
+| **`B32_HEAVY`** (`K = 1,024`, `1,408 B`, `50%`, **`1.051×`**) | **3.72 / 1.83** | — | 2.43 / 1.32 | — | — | — | 0.95 / 0.51 |
+| **`CAUCHY_SMALL`** (`K = 256`, `64 B`, `50%`, `1.125×`) | **0.0535 / 0.0318** | — | 0.0512 / 0.0304 | — | — | — | 0.0122 / 0.0105 |
+| **`CAUCHY32`** (`K = 4,096`, `64 B`, `2%`, `1.129×`) | 0.0411 / 0.0399 | — | **0.0447 / 0.0432** | — | — | — | 0.0123 / 0.0122 |
 
-Notice the non-GFNI portability highlight on **`BLOCK_PC`**: running purely on **`AVX2` without GFNI**, `BLOCK_PC` encodes and decodes `99%` loss at **`2.33 / 2.24 GB/s`** (`K = 1,024`) and **`2.56 / 2.34 GB/s`** (`K = 4,096`) — outperforming fresh **`AVX-512+GFNI` Wirehair V2** (`1.96 / 2.06 GB/s` at `K = 1,024`; `2.00 / 1.66 GB/s` at `K = 4,096`) and **`AVX-512+GFNI` Wirehair V1** (`3.03 / 1.44` and `2.25 / 1.23 GB/s` on decode)! Meanwhile, experimental `B32_HEAVY` trims workspace to **`70,464 B` (`68.8 KiB`, `1.05083×` total RAM)** while maintaining `3.61 / 1.85 GB/s` (`0.96 / 0.51 GB/s` in pure portable `Scalar` C++).
+Notice the non-GFNI portability highlight on **`BLOCK_PC`**: running purely on **`AVX2` without GFNI**, `BLOCK_PC` encodes and decodes `99%` loss at **`2.34 / 2.22 GB/s`** (`K = 1,024`) and **`2.54 / 2.34 GB/s`** (`K = 4,096`) — outperforming fresh **`AVX-512+GFNI` Wirehair V2** (`1.96 / 2.06 GB/s` at `K = 1,024`; `2.00 / 1.66 GB/s` at `K = 4,096`) and **`AVX-512+GFNI` Wirehair V1** (`3.03 / 1.44` and `2.25 / 1.23 GB/s` on decode)! Meanwhile, experimental `B32_HEAVY` trims workspace to **`70,464 B` (`68.8 KiB`, `1.05083×` total RAM)** while maintaining `3.72 / 1.83 GB/s` (`0.95 / 0.51 GB/s` in pure portable `Scalar` C++).
 
 ### 9.2 Causal Streaming: `M2-DEC`, `R4` vs. Fresh Siamese, and `T32` / `T64` Tiny-Packet
 
@@ -997,26 +1000,26 @@ Fixed workspaces span `W = 128` (`240.2 KiB` enc / `1.46 MiB` dec), `W = 1,024` 
 
 | Window & Reorder Depth | `Loss = 5%` | `Loss = 10%` | `Loss = 15%` | `Loss = 25%` | Decoder Workspace |
 |---|---:|---:|---:|---:|---:|
-| **`W = 128`, In-Order (`R = 0`)** | **6.54 GB/s** | **6.35 GB/s** | **5.01 GB/s** | **3.39 GB/s** | 1.46 MiB (`1,531,008 B`) |
-| **`W = 128`, Reorder `R = 16`** | 4.43 GB/s | 3.29 GB/s | 2.56 GB/s | 1.80 GB/s | 1.46 MiB (`1,531,008 B`) |
-| **`W = 1,024`, In-Order (`R = 0`)** | **5.72 GB/s** | **4.25 GB/s** | **3.41 GB/s** | **2.42 GB/s** | 2.77 MiB (`2,905,856 B`) |
-| **`W = 1,024`, Reorder `R = 16`** | 3.70 GB/s | 2.64 GB/s | 2.10 GB/s | 1.46 GB/s | 2.77 MiB (`2,905,856 B`) |
-| **`W = 4,096`, In-Order (`R = 0`)** | **3.68 GB/s** | **3.13 GB/s** | **2.52 GB/s** | **1.85 GB/s** | 7.17 MiB (`7,521,280 B`) |
-| **`W = 4,096`, Reorder `R = 16`** | 2.81 GB/s | 2.13 GB/s | 1.65 GB/s | 1.20 GB/s | 7.17 MiB (`7,521,280 B`) |
-| **`W = 8,192`, In-Order (`R = 0`)** | **2.97 GB/s** | **2.25 GB/s** | **1.81 GB/s** | **1.30 GB/s** | 12.74 MiB (`13,356,032 B`) |
-| **`W = 8,192`, Reorder `R = 16`** | 2.23 GB/s | 1.65 GB/s | 1.33 GB/s | 0.92 GB/s | 12.74 MiB (`13,356,032 B`) |
+| **`W = 128`, In-Order (`R = 0`)** | **6.97 GB/s** | **6.20 GB/s** | **4.85 GB/s** | **3.32 GB/s** | 1.46 MiB (`1,531,008 B`) |
+| **`W = 128`, Reorder `R = 16`** | 4.25 GB/s | 3.10 GB/s | 2.45 GB/s | 1.74 GB/s | 1.46 MiB (`1,531,008 B`) |
+| **`W = 1,024`, In-Order (`R = 0`)** | **5.75 GB/s** | **4.27 GB/s** | **3.32 GB/s** | **2.37 GB/s** | 2.77 MiB (`2,905,856 B`) |
+| **`W = 1,024`, Reorder `R = 16`** | 3.66 GB/s | 2.60 GB/s | 2.06 GB/s | 1.41 GB/s | 2.77 MiB (`2,905,856 B`) |
+| **`W = 4,096`, In-Order (`R = 0`)** | **4.13 GB/s** | **3.13 GB/s** | **2.51 GB/s** | **1.85 GB/s** | 7.17 MiB (`7,521,280 B`) |
+| **`W = 4,096`, Reorder `R = 16`** | 2.87 GB/s | 2.08 GB/s | 1.67 GB/s | 1.18 GB/s | 7.17 MiB (`7,521,280 B`) |
+| **`W = 8,192`, In-Order (`R = 0`)** | **2.99 GB/s** | **2.27 GB/s** | **1.78 GB/s** | **1.28 GB/s** | 12.74 MiB (`13,356,032 B`) |
+| **`W = 8,192`, Reorder `R = 16`** | 2.22 GB/s | 1.64 GB/s | 1.30 GB/s | 0.91 GB/s | 12.74 MiB (`13,356,032 B`) |
 
 **`M2-DEC` 7-Backend Portability (`S = 1,408 B`, 1 Core, Decode `GB/s`):**
 
 | Operating Point | `AVX-512+GFNI` | `AVX-512` | `AVX2+GFNI` | `AVX2` | `AVX-128` | `SSSE3` | `Scalar` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `W = 128`, `L = 5%`, `R = 0` | 6.54 | 6.18 | **6.85** | 5.07 | 2.93 | 3.00 | 0.556 |
-| `W = 1,024`, `L = 5%`, `R = 0` | **5.72** | 5.01 | 5.27 | 3.60 | 1.85 | 1.87 | 0.305 |
-| `W = 4,096`, `L = 5%`, `R = 0` | **3.68** | 3.57 | 3.49 | 2.63 | 1.45 | 1.45 | 0.248 |
-| `W = 1,024`, `L = 10%`, `R = 16` | **2.64** | 2.29 | 2.31 | 1.69 | 0.97 | 0.97 | 0.186 |
-| `W = 4,096`, `L = 10%`, `R = 16` | **2.13** | 1.84 | 1.80 | 1.37 | 0.81 | 0.80 | 0.162 |
+| `W = 128`, `L = 5%`, `R = 0` | **6.97** | 6.44 | 6.67 | 5.29 | 3.04 | 3.07 | 0.567 |
+| `W = 1,024`, `L = 5%`, `R = 0` | **5.75** | 5.03 | 5.11 | 3.62 | 1.84 | 1.87 | 0.318 |
+| `W = 4,096`, `L = 5%`, `R = 0` | **4.13** | 3.68 | 3.47 | 2.69 | 1.46 | 1.46 | 0.262 |
+| `W = 1,024`, `L = 10%`, `R = 16` | **2.60** | 2.28 | 2.26 | 1.71 | 0.97 | 0.97 | 0.187 |
+| `W = 4,096`, `L = 10%`, `R = 16` | **2.08** | 1.83 | 1.78 | 1.40 | 0.81 | 0.81 | 0.160 |
 
-Notice the hoisted-LUT plain **`AVX-512`** (`non-GFNI`) streaming kernels: `M2-DEC` reaches **`6.18 / 5.01 / 3.57 GB/s`** across `W = 128 / 1,024 / 4,096` (`87%–97%` of `AVX-512+GFNI` without `GFNI`, and matching or edging `AVX2+GFNI` at `W = 4,096`), while pure `Scalar` C++ reaches `0.556 GB/s` at `W = 128`.
+Notice the hoisted-LUT plain **`AVX-512`** (`non-GFNI`) streaming kernels: `M2-DEC` reaches **`6.44 / 5.03 / 3.68 GB/s`** across `W = 128 / 1,024 / 4,096` (`87%–92%` of `AVX-512+GFNI` without `GFNI`, and beating `AVX2+GFNI` at `W = 4,096`), while pure `Scalar` C++ reaches `0.567 GB/s` at `W = 128`.
 
 #### `R4` Sliding-Window Repair Emit Latency vs. Fresh Siamese (`S = 1,408 B`, 1 Core)
 
@@ -1024,27 +1027,27 @@ Notice the hoisted-LUT plain **`AVX-512`** (`non-GFNI`) streaming kernels: `M2-D
 
 | `W` | Rate (`Cadence`) | Serval v2 `R4` Emit `p50 / p99` | `R4` Amortized Combined / Pkt | Fresh Siamese Emit `p50 / p99 / p99.9` | `R4` Emit Speedup (`p50 / p99`) |
 |---:|---|---:|---:|---:|---|
-| 128 | 25% (`cad = 4`) | **381 ns / 431 ns** | 284.2 ns (`240.2 KiB` ws) | 1,031 ns / 1,291 ns / 4.52 us | **`2.71×` / `3.00×`** |
-| 128 | 10% (`cad = 10`) | **381 ns / 441 ns** | 238.3 ns (`240.2 KiB` ws) | 1,412 ns / 2,680 ns / 5.59 us | **`3.71×` / `6.08×`** |
+| 128 | 25% (`cad = 4`) | **380 ns / 440 ns** | 294.4 ns (`240.2 KiB` ws) | 1,031 ns / 1,291 ns / 4.52 us | **`2.71×` / `2.93×`** |
+| 128 | 10% (`cad = 10`) | **381 ns / 460 ns** | 251.0 ns (`240.2 KiB` ws) | 1,412 ns / 2,680 ns / 5.59 us | **`3.71×` / `5.83×`** |
 | 256 | 25% / 10% | *(interpolated by `128..1K`)* | — | 1,262 / 1,563 ns (`25%`); 1,652 / 4,289 ns (`10%`) | — |
-| 1,024 | 25% (`cad = 4`) | **681 ns / 771 ns** | 299.3 ns (`1.64 MiB` ws) | 3,085 ns / 3,763 ns / 33.37 us | **`4.53×` / `4.88×`** |
-| 1,024 | 10% (`cad = 10`) | **691 ns / 771 ns** | 215.4 ns (`1.64 MiB` ws) | 3,535 ns / 11,843 ns / 43.48 us | **`5.12×` / `15.36×`** |
-| 4,096 | 25% (`cad = 4`) | **1,132 ns / 1,231 ns** | 462.2 ns (`6.24 MiB` ws) | 12.69 us / 15.78 us / 172.68 us | **`11.21×` / `12.82×`** |
-| 4,096 | 10% (`cad = 10`) | **1,172 ns / 1,282 ns** | 318.8 ns (`6.24 MiB` ws) | 13.12 us / 49.05 us / 217.88 us | **`11.19×` / `38.26×`** |
-| 8,192 | 25% (`cad = 4`) | **1,583 ns / 1,732 ns** | 567.3 ns (`11.77 MiB` ws) | *(not swept in Siamese table)* | **`1.58 us` (`11.77 MiB` ws)** |
-| 8,192 | 10% (`cad = 10`) | **1,593 ns / 1,813 ns** | 357.9 ns (`11.77 MiB` ws) | *(not swept in Siamese table)* | **`1.59 us` (`11.77 MiB` ws)** |
-| 16,384 | 25% (`cad = 4`) | **3,024 ns / 5,228 ns** | 937.1 ns (`22.83 MiB` ws) | `unsupported_W` (`max 16,000`) | **Serval-only (`3.02 us`)** |
-| 16,384 | 10% (`cad = 10`) | **3,075 ns / 5,949 ns** | 518.5 ns (`22.83 MiB` ws) | `unsupported_W` (`max 16,000`) | **Serval-only (`3.08 us`)** |
+| 1,024 | 25% (`cad = 4`) | **691 ns / 792 ns** | 305.5 ns (`1.64 MiB` ws) | 3,085 ns / 3,763 ns / 33.37 us | **`4.46×` / `4.75×`** |
+| 1,024 | 10% (`cad = 10`) | **701 ns / 781 ns** | 223.6 ns (`1.64 MiB` ws) | 3,535 ns / 11,843 ns / 43.48 us | **`5.04×` / `15.16×`** |
+| 4,096 | 25% (`cad = 4`) | **1,152 ns / 1,242 ns** | 468.9 ns (`6.24 MiB` ws) | 12.69 us / 15.78 us / 172.68 us | **`11.01×` / `12.71×`** |
+| 4,096 | 10% (`cad = 10`) | **1,172 ns / 1,302 ns** | 325.2 ns (`6.24 MiB` ws) | 13.12 us / 49.05 us / 217.88 us | **`11.19×` / `37.68×`** |
+| 8,192 | 25% (`cad = 4`) | **1,602 ns / 1,993 ns** | 577.4 ns (`11.77 MiB` ws) | *(not swept in Siamese table)* | **`1.60 us` (`11.77 MiB` ws)** |
+| 8,192 | 10% (`cad = 10`) | **1,603 ns / 3,295 ns** | 369.3 ns (`11.77 MiB` ws) | *(not swept in Siamese table)* | **`1.60 us` (`11.77 MiB` ws)** |
+| 16,384 | 25% (`cad = 4`) | **2,944 ns / 5,077 ns** | 920.8 ns (`22.83 MiB` ws) | `unsupported_W` (`max 16,000`) | **Serval-only (`2.94 us`)** |
+| 16,384 | 10% (`cad = 10`) | **3,125 ns / 4,507 ns** | 524.7 ns (`22.83 MiB` ws) | `unsupported_W` (`max 16,000`) | **Serval-only (`3.13 us`)** |
 
 **`R4` 7-Backend Portability (`W = 1,024, S = 1,408 B, cadence = 4`, 1 Core):**
 
 | Metric | `AVX-512+GFNI` | `AVX-512` | `AVX2+GFNI` | `AVX2` | `AVX-128` | `SSSE3` | `Scalar` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Emit `p50` (`ns`)** | **681** | 932 | 851 | 1,302 | 2,794 | 2,774 | 14,712 (`14.71 us`) |
-| **Emit `p99` (`ns`)** | **771** | 1,092 | 1,222 | 1,403 | 3,035 | 3,015 | 16,925 (`16.93 us`) |
-| **Amortized Combined / Pkt (`ns`)** | **299.3** | 386.0 | 462.6 | 540.0 | 1,163.6 | 1,162.5 | 6,646.0 (`6.65 us`) |
+| **Emit `p50` (`ns`)** | **691** | 941 | 862 | 1,282 | 2,774 | 2,784 | 14,782 (`14.78 us`) |
+| **Emit `p99` (`ns`)** | **792** | 1,062 | 1,232 | 1,392 | 3,034 | 3,025 | 16,695 (`16.70 us`) |
+| **Amortized Combined / Pkt (`ns`)** | **305.5** | 384.5 | 480.8 | 531.5 | 1,160.3 | 1,163.0 | 6,692.0 (`6.69 us`) |
 
-Even when restricted to matched **non-GFNI `AVX2`** (`1,302 ns` `p50`, `1,403 ns` `p99`) — or **`SSSE3` 128-bit SIMD** (`2,774 ns` `p50`, `3,015 ns` `p99`) — Serval v2 `R4` at `W = 1,024` emits repairs faster than fresh **`AVX2` Siamese** (`3,085 ns` `p50`, `3,763 ns` `p99`) by **`2.37×`** on `AVX2` (`2.68×` tighter `p99`), and plain **`AVX-512` (non-GFNI)** emits in **`932 ns` `p50` / `1,092 ns` `p99`** (**`3.31×` / `3.45×`** faster than Siamese)!
+Even when restricted to matched **non-GFNI `AVX2`** (`1,282 ns` `p50`, `1,392 ns` `p99`) — or **`SSSE3` 128-bit SIMD** (`2,784 ns` `p50`, `3,025 ns` `p99`) — Serval v2 `R4` at `W = 1,024` emits repairs faster than fresh **`AVX2` Siamese** (`3,085 ns` `p50`, `3,763 ns` `p99`) by **`2.41×`** on `AVX2` (`2.70×` tighter `p99`), and plain **`AVX-512` (non-GFNI)** emits in **`941 ns` `p50` / `1,062 ns` `p99`** (**`3.28×` / `3.54×`** faster than Siamese)!
 
 #### `T32` & `T64` 64-Byte Tiny-Packet Streaming (`W = 64, S = 64 B`, 1 Core)
 
@@ -1052,13 +1055,13 @@ Designed for sub-microsecond VoIP frames, haptics, and industrial/robotic teleme
 
 | Profile | Burst | `AVX-512+GFNI` | `AVX-512` | `AVX2+GFNI` | `AVX2` | `SSSE3` | `Scalar` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`T32`** (`GF(2^32)`) | `1` | **110/231 · 160** | 250/391 · 310 | 130/230 · 190 | 300/380 · 370 | 330/420 · 381 | 1,362/1,633 · 1,442 |
-| **`T32`** (`GF(2^32)`) | `2` | **110/171 · 230** | 251/340 · 411 | 140/240 · 261 | 300/370 · 440 | 331/411 · 471 | 1,362/5,518 · 1,522 |
-| **`T32`** (`GF(2^32)`) | `3` | **110/181 · 260** | 250/330 · 431 | 140/210 · 300 | 300/361 · 500 | 331/431 · 491 | 1,372/1,522 · 1,552 |
-| **`T64`** (`GF(2^64)`) | `1` | **140/220 · 190** | 621/721 · 711 | 210/391 · 251 | 701/791 · 781 | 921/1,022 · 971 | 2,604/6,390 · 2,664 |
-| **`T64`** (`GF(2^64)`) | `2` | **150/231 · 310** | 621/691 · 801 | 211/271 · 360 | 711/781 · 851 | 932/1,032 · 1,081 | 2,614/2,774 · 2,774 |
-| **`T64`** (`GF(2^64)`) | `3` | **150/220 · 401** | 631/691 · 922 | 220/270 · 470 | 721/781 · 962 | 932/1,021 · 1,132 | 2,604/2,734 · 2,754 |
-| **`T64`** (`GF(2^64)`) | `4` | **150/181 · 451** | 631/671 · 941 | 220/250 · 511 | 721/742 · 1,012 | 961/1,101 · 1,222 | 2,804/2,874 · 3,074 |
+| **`T32`** (`GF(2^32)`) | `1` | **120/240 · 170** | 250/380 · 321 | 150/211 · 200 | 300/390 · 361 | 330/401 · 381 | 1,362/1,593 · 1,432 |
+| **`T32`** (`GF(2^32)`) | `2` | **120/170 · 230** | 250/331 · 410 | 150/200 · 261 | 300/361 · 441 | 331/391 · 451 | 1,372/1,562 · 1,532 |
+| **`T32`** (`GF(2^32)`) | `3` | **120/181 · 260** | 250/330 · 431 | 150/220 · 300 | 300/381 · 510 | 340/411 · 481 | 1,362/1,493 · 1,542 |
+| **`T64`** (`GF(2^64)`) | `1` | **141/230 · 200** | 621/711 · 711 | 221/400 · 270 | 691/761 · 771 | 922/1,001 · 971 | 2,614/2,794 · 2,674 |
+| **`T64`** (`GF(2^64)`) | `2` | **150/221 · 300** | 621/691 · 832 | 230/301 · 391 | 711/801 · 842 | 931/1,042 · 1,062 | 2,624/2,804 · 2,764 |
+| **`T64`** (`GF(2^64)`) | `3` | **160/230 · 401** | 621/691 · 901 | 230/281 · 490 | 711/781 · 951 | 931/1,052 · 1,112 | 2,634/2,744 · 2,764 |
+| **`T64`** (`GF(2^64)`) | `4` | **160/190 · 461** | 631/702 · 961 | 230/261 · 531 | 721/742 · 1,011 | 942/992 · 1,202 | 2,614/2,744 · 2,884 |
 
 ---
 

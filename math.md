@@ -19,17 +19,17 @@ All Serval profiles work over binary finite fields of characteristic $`2`$ (wher
 | **Mode 1 Block Fountain** | v1 (`0`) | Tower $`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$ | **Unconditional exact MDS:** any $`K`$ of $`2^{32} - (T - K)`$ packets succeed (`0` failure). |
 | **Mode 2 Causal Cauchy** | v1 (`0`) | Tower $`\mathbb{F}_{2^{16}}`$ (default) or $`\mathbb{F}_{2^{32}}`$ | Unique recovery whenever covering Cauchy rows have full column rank. |
 | **`STREAM_R4`/`R6` + `M2-DEC`** | v2 (`1`) | Tower $`\mathbb{F}_{2^{16}}`$ freq + $`\mathbb{F}_{2^{32}}`$ moments | Full Gauss–Jordan RREF over $`\mathbb{F}_{2^{32}}`$ ($`U \times V`$ tableau) on steady-state windows. |
-| **`STREAM_T32` / `T64`** | v2 (`2`, `100`) | Tower $`\mathbb{F}_{2^{32}}`$ / $`\mathbb{F}_{2^{64}}`$ ($`\gamma = \mathtt{0x20000000}`$) | Shifted-Cauchy trace-mismatch nonsingularity + 1-byte AES-inv flag marker (`67 B`). |
+| **`STREAM_T32` / `T64`** | v2 (`2`, `100`) | Tower $`\mathbb{F}_{2^{32}}`$ / $`\mathbb{F}_{2^{64}}`$ ($`\gamma = \mathtt{0x20000000}`$) | Shifted-Cauchy trace-mismatch nonsingularity + 1-byte $`\mathbb{F}_{2^8}`$-inv flag marker (`67 B`). |
 | **`BLOCK_PC` / `BLOCK_P32`** | v2 (`3`, `4`) | $`\mathbb{F}_2`$ sparse + $`\mathbb{F}_2[x]/(x^{64}+x^4+x^3+x+1)`$ | **Conditional full-rank** Krylov matrix-pencil over $`\mathbb{F}_{2^{64}}`$ (`0x1B`, $`\theta = x`$, $`h \in \{48, 32\}`$). |
 
 ---
 
 ## 2. The Iterated Artin–Schreier Tower & Subfield-Collapsed Additive FFT
 
-Serval stacks quadratic Artin–Schreier extensions over the AES byte field $`\mathbb{F}_{2^8}`$ (`0x11B`), adding a fourth rung for v2 `T64`:
+Serval stacks quadratic Artin–Schreier extensions over the primitive Reed–Solomon byte field $`\mathbb{F}_{2^8}`$ (`0x11D`), adding a fourth rung for v2 `T64`:
 
 ```math
-\mathbb{F}_{2^8} = \mathbb{F}_2[x]/(\mathtt{0x11B}), \quad
+\mathbb{F}_{2^8} = \mathbb{F}_2[x]/(\mathtt{0x11D}), \quad
 \mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \mathtt{0x20}), \quad
 \mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \mathtt{0x2000}), \quad
 \mathbb{F}_{2^{64}}^{\mathrm{tower}} = \mathbb{F}_{2^{32}}[w]/(w^2 + w + \mathtt{0x20000000}).
@@ -61,7 +61,7 @@ P(\omega_\ell) = \frac{R(\omega_\ell)}{L'(\omega_\ell)} \left[\,
 \right].
 ```
 
-  Decoder RAM stays $`O(T S)`$ independent of coordinate horizon. Adaptive dispatch routes small losses to tiled Cauchy (`A-direct`) or forward residual subtraction (`A-residual`, when at most two aligned blocks are touched), dense blocks to LCH transforms with eligible FWHT/multi-window subfield locators (falling back to subproduct trees), aligned $`V_j`$-coset bursts to shared quotient solves ([Theorem 4.12](docs/math/06-mode1-adjoint-and-fiber-interpolation.md#497-subspace-fiber-quotient-interpolation-for-aligned-coset-loss-theorem-412)), and heavy scattered loss to sparse trees with on-grid squared-adjoint weights ([Theorem 4.11](docs/math/06-mode1-adjoint-and-fiber-interpolation.md#496-on-grid-adjoint-interpolation-weights-on-the-natural-coset-theorem-411)). Adding one $`(K+1)`$-th packet yields an exact $`d_{\min} = 2`$ barycentric check ([Theorem 4.9](docs/math/05-mode1-jets-and-syndrome.md#494-exact-k1-packet-barycentric-syndrome-verification-theorem-49)).
+  Decoder RAM stays $`O(T S)`$ independent of coordinate horizon. Adaptive dispatch routes small losses to tiled Cauchy (`A-direct`), forward residual subtraction (`A-residual`, when at most two aligned blocks are touched), or narrow-$`q`$ unsplit aligned repair-grid contraction for $`1`$-run and closed-form equal-$`2`$-run losses ([Theorem 4.13](docs/math/06-mode1-adjoint-and-fiber-interpolation.md#498-unsplit-narrow-q-single-run-and-equal-2-run-aligned-repair-grid-decoding-theorem-413)), dense blocks to LCH transforms with eligible FWHT/multi-window subfield locators (falling back to subproduct trees), aligned $`V_j`$-coset bursts to shared quotient solves ([Theorem 4.12](docs/math/06-mode1-adjoint-and-fiber-interpolation.md#497-subspace-fiber-quotient-interpolation-for-aligned-coset-loss-theorem-412)), and heavy scattered loss to sparse trees with on-grid squared-adjoint weights ([Theorem 4.11](docs/math/06-mode1-adjoint-and-fiber-interpolation.md#496-on-grid-adjoint-interpolation-weights-on-the-natural-coset-theorem-411)). Adding one $`(K+1)`$-th packet yields an exact $`d_{\min} = 2`$ barycentric check ([Theorem 4.9](docs/math/05-mode1-jets-and-syndrome.md#494-exact-k1-packet-barycentric-syndrome-verification-theorem-49)).
 - **Optical-Diode Epoch Rebase ([Theorem 4.4](docs/math/04-mode1-locators-and-epochs.md#46-horizon-free-tier-2-emission-the-additive-epoch-rebase)):** Translating $`P_E(z) = P(b_E \oplus z)`$ once per 65,536-coordinate epoch via $`U_{b_E} = \mathrm{diag}(w)^{-1} Z_S \mathrm{diag}(w)`$ splits $`P_E(z) = A(z) + B(z) v`$ into two decoupled $`\mathbb{F}_{2^{16}}`$ polynomials (after an outer $`2^{t-16}`$-fold reduction when $`T > 65{,}536`$). Early small-domain epochs ($`T \le 256, E < 32`$) stay on direct transforms; for $`M = \min(T, 2^{16}) \ge 512`$, persistent traversal executes **outer** stages in $`\mathbb{F}_{2^8}`$ while shifted 256-point leaves use $`\mathbb{F}_{2^{16}}`$ twiddles, and opt-in incremental pacing smooths epoch transitions.
 
 ---
@@ -86,11 +86,11 @@ H_{\mathrm{pre}} Z = 0, \qquad P_{\mathrm{rx}} Z = Y, \qquad (A + \theta B) Z = 
 2. **`R4`/`R6` Linear-Window Streaming & `M2-DEC` Rectangular RREF:** Replaces Cauchy chunking with odd-order multiplicative DFTs ($`L = A d \in \{15, 85, 255\}`$, $`\omega, \rho \in \mathbb{F}_{2^8}`$) plus $`m \in \{4, 6\}`$ PRF-keyed $`\mathbb{F}_{2^{32}}`$ polynomial moments:
 
 ```math
-c_{r, s} = g^{f_r s \bmod 65535} \oplus \sum_{i=0}^{m-1} a_{r, i}\, y_s^i \qquad (y_s = s \bmod W,\;\; g = \mathtt{0x0108}),
+c_{r, s} = g^{f_r s \bmod 65535} \oplus \sum_{i=0}^{m-1} a_{r, i}\, y_s^i \qquad (y_s = s \bmod W,\;\; g = \mathtt{0x0104}),
 ```
 
    paired with moving-origin Horner moment shifts, Mode 2A 2-bank physical cursors (covering $`W \in \{64, 128, 1024, 4096, 8192, 16384\}`$ with a 1-pass fused `r_delay = 0` `add_source` and zero-spill hoisted-LUT `__mmask64` non-GFNI `AVX-512` kernels), and **`M2-DEC`**: a rectangular $`U \times V`$ full Gauss–Jordan RREF decoder over $`\mathbb{F}_{2^{32}}`$ with multi-ISA paired cache patching $`\Delta M_i = (y_s \oplus h)^i(D_s \oplus D_{s+W})`$, $`A`$-scaled folding hysteresis, `+0 B` lazy replay horizon with an amortized $`O(1)`$ contiguous-known frontier, existential variable expiration projection, and transactional preflight.
-3. **`T32` (67 B) & `T64` Tiny Burst Codecs:** Encode variable-length $`0\dots 64`$ B packets using shifted Cauchy weights $`(T \oplus x_r \oplus y_s)^{-1}`$ over $`\mathbb{F}_{2^{32}}`$ ($`T_{32} = \mathtt{0x80000000}`$, degree $`D = 4`$ over $`\mathbb{F}_{2^8}`$) or tower $`\mathbb{F}_{2^{64}}`$ ($`T_{64} = 2^{63}`$, $`D = 8`$) plus a 1-byte AES-inv flag marker $`m_r = \bigoplus_{s \in I} f_s (\mathtt{0x80} \oplus x_r \oplus y_s)^{-1}`$. Single-erasure windows invert directly via the factored identity $`(T \oplus z) X = z X \oplus T X`$ (zero field inversion) alongside pure-SIMD $`4 \times 4`$ / $`8 \times 4`$ twiddle transposes and zero-roundtrip burst commits. Because both shifts have relative trace $`\mathtt{0x80}`$ outside the additive label subgroup $`\mathtt{0x00}\dots\mathtt{0x7F}`$, Lean certifies trace-mismatch nonsingularity across all 30 `T32` causal staircase masks ($`e \le 3`$) and all 3 critical degree-8 `T64` 4-hole masks.
+3. **`T32` (67 B) & `T64` Tiny Burst Codecs:** Encode variable-length $`0\dots 64`$ B packets using shifted Cauchy weights $`(T \oplus x_r \oplus y_s)^{-1}`$ over $`\mathbb{F}_{2^{32}}`$ ($`T_{32} = \mathtt{0x80000000}`$, degree $`D = 4`$ over $`\mathbb{F}_{2^8}`$) or tower $`\mathbb{F}_{2^{64}}`$ ($`T_{64} = 2^{63}`$, $`D = 8`$) plus a 1-byte $`\mathbb{F}_{2^8}`$-inv flag marker $`m_r = \bigoplus_{s \in I} f_s (\mathtt{0x80} \oplus x_r \oplus y_s)^{-1}`$. Single-erasure windows invert directly via the factored identity $`(T \oplus z) X = z X \oplus T X`$ (zero field inversion) alongside pure-SIMD $`4 \times 4`$ / $`8 \times 4`$ twiddle transposes and zero-roundtrip burst commits. Because both shifts have relative trace $`\mathtt{0x80}`$ outside the additive label subgroup $`\mathtt{0x00}\dots\mathtt{0x7F}`$, Lean certifies trace-mismatch nonsingularity across all 30 `T32` causal staircase masks ($`e \le 3`$) and all 3 critical degree-8 `T64` 4-hole masks.
 
 ---
 

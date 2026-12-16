@@ -1,9 +1,9 @@
-# Chapter 6: Mode 1 Interpolation — On-Grid Squared-Adjoint Weights & Subspace-Fiber Quotients
+# Chapter 6: Mode 1 Interpolation — Adjoint Weights, Fiber Quotients & Unsplit Aligned Grids
 
 [← Ch. 5: Hermite Jets & (K+1) Check](05-mode1-jets-and-syndrome.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7: Mode 2 Causal Streaming →](07-mode2-causal-streaming.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** How Freshman's Dream in characteristic 2 computes subproduct-tree derivative weights directly on the unshifted grid $`V_t`$ ($`\sigma = 0`$) without root-free coset search, and how aligned $`V_j`$-coset burst patterns factor along $`Y = s_j(X)`$ into L1-resident $`b`$-point transforms plus a $`b`$-fold smaller quotient interpolation problem.
+> **What you'll learn in this chapter:** How Freshman's Dream in characteristic 2 computes subproduct-tree derivative weights directly on the unshifted grid $`V_t`$ ($`\sigma = 0`$) without root-free coset search (§4.9.6), how aligned $`V_j`$-coset burst patterns factor along $`Y = s_j(X)`$ into L1-resident $`b`$-point transforms plus a $`b`$-fold smaller quotient interpolation problem (§4.9.7), and how narrow-$`q`$ unsplit contraction collapses small-erasure repair sets lying in one or two aligned cosets into Gray-code $`\mathbb{F}_{2^8}`$ sweeps with closed-form equal-2-run transport (§4.9.8).
 
 ---
 
@@ -86,6 +86,55 @@ with $`\deg R_\ell < C = K / b`$ and $`\deg Q_\ell < T_b = T / b`$ for every $`\
 *Proof.* (1) By Theorem 2.1(1), $`s_r \circ s_j = s_{r + j}`$ and $`\ker s_j = V_j`$, so $`s_j(V_{r + j}) \subseteq \ker s_r = V_r`$ with $`\dim_{\mathbb{F}_2} s_j(V_{r + j}) = (r + j) - j = r = \dim_{\mathbb{F}_2} V_r`$; hence $`s_j(V_{r+j}) = V_r`$. Setting $`r = B - j`$ gives tier closure in $`\mathbb{F}_{2^B}`$; setting $`r = t - j`$ gives $`s_j(V_t) = V_{t-j}`$, preserving separation of systematic ($`V_t`$) and repair ($`\mathbb{F}_{2^{32}} \setminus V_t`$) coordinates. For any aligned dyadic block $`[u, u + 2^r) \subseteq [C, T_b)`$, the fiber bases $`\{\omega_{m \cdot 2^j} : u \le m < u + 2^r\}`$ form a set of coset representatives of $`(\omega_{u \cdot 2^j} \oplus V_{j + r}) / V_j`$, whose image under $`\mathbb{F}_2`$-linear $`s_j`$ is identically $`s_j(\omega_{u \cdot 2^j}) \oplus s_j(V_{j + r}) = \omega_{q_{\mathrm{idx}}(u)} \oplus V_r`$; since $`V_r`$ absorbs the low $`r`$ index bits, this equals $`\omega_{2^r \lfloor q_{\mathrm{idx}}(u) / 2^r \rfloor} \oplus V_r`$ with vanishing polynomial $`s_r(Y) \oplus s_r(\omega_{q_{\mathrm{idx}}(u)})`$. (2) Grouping indices $`k = q b + \ell`$ gives $`P(X) = \sum_{\ell = 0}^{b - 1} \bar{X}_\ell(X) Q_\ell(s_j(X))`$ with $`\deg Q_\ell < T_b`$. On any ghost fiber $`m \in [C, T_b)`$, $`P\vert_{\gamma_m \oplus V_j} \equiv 0`$ forces the unique degree-$`< b`$ interpolant $`\sum_{\ell = 0}^{b - 1} Q_\ell(y_m) \bar{X}_\ell(X)`$ on $`\gamma_m \oplus V_j`$ to vanish identically, so $`Q_\ell(y_m) = 0`$ for every $`\ell`$ and every $`m \in [C, T_b)`$; therefore $`D_{G_Y} \mid Q_\ell`$ with $`\deg R_\ell = \deg Q_\ell - (T_b - C) < C`$. (3) On any fiber $`\gamma_m \oplus V_j`$, $`s_j(\gamma_m \oplus v) = s_j(\gamma_m) = y_m`$ for all $`v \in V_j`$, so $`P(\gamma_m \oplus v) = \sum_{\ell = 0}^{b - 1} Q_\ell(y_m) \bar{X}_\ell(\gamma_m \oplus v)`$, establishing the exact inverse/forward transform pair of Stages 1 and 3; Stage 2 recovers $`Q_\ell`$ uniquely because $`D_{G_Y}`$ is nonvanishing on the $`C`$ distinct points $`U_Y`$ and $`\deg R_\ell < C`$. $`\blacksquare`$
 
 Scalar work shrinks from $`O(K \log^2 K)`$ to $`O(C \log^2 C)`$ (an up to $`b\times`$ reduction in subproduct-tree degree), while payload work shifts from full-block $`O(K S \log^2 K)`$ trees to L1-resident $`b`$-point transforms plus $`b`$ independent (or horizontally packed) dimension-$`C`$ solves. Under tight transient memory budgets, any aligned $`V_j`$-coset decomposition is also an aligned $`V_{j-1}`$-coset decomposition, allowing progressive fiber halving $`b \to b/2`$ down to $`b = 4`$ before falling back to the standard Regime B/C decoders.
+
+## 4.9.8 Unsplit Narrow-q Single-Run and Equal-2-Run Aligned Repair-Grid Decoding (Theorem 4.13)
+
+When a small erasure count $`e_0 \in [1, 128]`$ ($`K \in [256, 65{,}536]`$, $`T \ge 256`$, $`q = \max(2, \mathrm{next\_pow2}(e_0)) = 2^{\lg} \le 128`$) is repaired mostly by coordinates falling inside either a single aligned $`q`$-coset ($`h = 1`$) or two disjoint aligned $`(q / 2)`$-cosets ($`h = 2`$), standard Regime A-residual evaluates $`P_{\mathrm{known}}`$ via a full $`T`$-point forward transform over all $`K`$ sources. Instead, contracting surviving systematic packets directly into a **single $`q`$-row novel-basis accumulator** via Gray-code $`\mathbb{F}_{2^8}`$ sweeps avoids the $`O(T \log T)`$ full-domain transform altogether while allocating zero extra public workspace.
+
+**Theorem 4.13 (Unsplit Narrow-q Aligned Repair-Grid Contraction).** *Let $`q = 2^{\lg} \ge \max(2, e_0)`$ with $`e_0 \le 128 < 256 \le T = 2^t`$, and let $`\tilde{D}_y := P(\omega_y) / R(\omega_y)`$ ($`y \in S_0`$) and $`u_r := L(\omega_r) / \big(s_t(\omega_r) R'(\omega_r)\big)`$ ($`r \in R_{\mathrm{set}}`$). Choose a repair grid $`\mathcal{G} \subset \mathbb{F}_{2^B} \setminus V_t`$ ($`B \in \{16, 32\}`$) of size $`q`$ in one of two shapes, partitioning $`R_{\mathrm{set}} = R_{\mathrm{grid}} \sqcup R_{\mathrm{rem}}`$ ($`R_{\mathrm{grid}} = R_{\mathrm{set}} \cap \mathcal{G}`$):*
+
+- *Single aligned run ($`h = 1`$, $`m = q`$, $`d = \lg`$):* $`\mathcal{G} = \gamma_0 \oplus V_d`$, $`a := s_d(\gamma_0)`$, vanishing polynomial $`\Lambda(x) := s_d(x) \oplus a`$ ($`\Lambda'(x) \equiv 1`$).
+- *Equal-2-run union ($`h = 2`$, $`m = q / 2`$, $`d = \lg - 1`$, $`q \ge 8`$):* $`\mathcal{G} = (\gamma_0 \oplus V_d) \sqcup (\gamma_1 \oplus V_d)`$ (disjoint cosets), $`a := s_d(\gamma_0)`$, $`b := s_d(\gamma_1) \neq a`$, vanishing polynomial $`\Lambda(x) := (s_d(x) \oplus a)(s_d(x) \oplus b)`$ ($`\Lambda'(x) \equiv a \oplus b \neq 0`$).
+
+*Define the degree-$`< q`$ systematic contraction polynomial*
+
+```math
+A(x) := \bigoplus_{y \in S_0} \tilde{D}_y\,\frac{s_{\lg}(x) \oplus s_{\lg}(\omega_y)}{x \oplus \omega_y}
+     = \bigoplus_{\text{aligned } [c,\, c + q) \subseteq [0, T)} \mathrm{IFFT}_{q,\, \omega_c}\!\big(\tilde{D}\vert_{[c,\, c + q)}\big)(x),
+```
+
+*and the degree-$`< q`$ target polynomial*
+
+```math
+J(x) := \bigoplus_{y \in S_0} \tilde{D}_y\,\frac{\Lambda(x)\, L(\omega_y) \oplus \Lambda(\omega_y)\, L(x)}{x \oplus \omega_y}
+     \;\oplus\; \Lambda(x) \bigoplus_{r \in R_{\mathrm{grid}}} \frac{u_r\, P(\omega_r)}{x \oplus \omega_r}.
+```
+
+*Then:*
+
+1. *(Nonvanishing denominator.)* Because $`\mathcal{G} \cap V_t = \varnothing`$ and $`V_d \subset V_t`$, $`\Lambda(\omega_\ell) \neq 0`$ for every $`\ell \in L_0`$.
+2. *(Closed-form grid evaluation and interpolation.)* Writing $`A(x) = A_0(x) \oplus s_d(x) A_1(x)`$ and $`J(x) = J_0(x) \oplus s_d(x) J_1(x)`$ with $`\deg A_i, \deg J_i < m`$ when $`h = 2`$, define $`Z\vert_{\mathcal{G}}`$ by $`Z := A`$ ($`h = 1`$) or the closed-form pair
+
+```math
+Z_0 := A_0 \oplus (b \oplus 1) A_1 \quad \text{on } \gamma_0 \oplus V_d, \qquad
+Z_1 := A_0 \oplus (a \oplus 1) A_1 \quad \text{on } \gamma_1 \oplus V_d \qquad (h = 2).
+```
+
+   *At every grid point $`x \in \mathcal{G}`$, $`J(x) = L(x)\, Z(x) \oplus \mathbf{1}_{x = \omega_r \in R_{\mathrm{grid}}}\, \Lambda'(\omega_r)\, u_r\, P(\omega_r)`$. For $`h = 1`$, one $`q`$-point shifted IFFT on $`\mathcal{G}`$ recovers $`J`$; for $`h = 2`$, two $`m`$-point shifted IFFTs recover $`Y_0 = J_0 \oplus a J_1`$ and $`Y_1 = J_0 \oplus b J_1`$, inverting without pivoting via*
+
+```math
+J_1 = (a \oplus b)^{-1}\big(Y_0 \oplus Y_1\big), \qquad J_0 = Y_0 \oplus a J_1.
+```
+
+3. *(Exact recovery with partial-coverage residual.)* Evaluating $`J`$ on $`L_0`$ and adding the $`n = \lvert R_{\mathrm{rem}} \rvert`$ unabsorbed repairs recovers every lost source packet identically:
+
+```math
+P(\omega_\ell) = \frac{R(\omega_\ell)}{L'(\omega_\ell)\,\Lambda(\omega_\ell)}\left[\, J(\omega_\ell) \;\oplus\; \Lambda(\omega_\ell) \bigoplus_{r \in R_{\mathrm{rem}}} \frac{u_r\, P(\omega_r)}{\omega_\ell \oplus \omega_r} \right] \qquad (\forall\, \ell \in L_0).
+```
+
+*Proof.* (1) Any $`\omega_\ell \in V_t`$ and $`\gamma_i \notin V_t`$ satisfy $`\omega_\ell \oplus \gamma_i \notin V_t \supset V_d = \ker s_d`$, so $`s_d(\omega_\ell) \neq s_d(\gamma_i)`$ and $`\Lambda(\omega_\ell) \neq 0`$. (2) On every aligned block $`[c, c + q)`$, $`s_{\lg}`$ is constant on $`\omega_c \oplus V_{\lg}`$ with $`s'_{\lg} \equiv 1`$, so Lagrange interpolation gives $`\mathrm{IFFT}_{q, \omega_c}(\tilde{D}\vert_{[c, c+q)})(x) = \bigoplus_{y \in [c, c+q)} \tilde{D}_y (s_{\lg}(x) \oplus s_{\lg}(\omega_y)) / (x \oplus \omega_y)`; summing over all blocks yields $`A(x)`$. Because $`\deg \Lambda = q`$ and $`\deg L = e_0 \le q`$, every summand of $`J`$ is a polynomial of degree $`< q`$. For $`h = 1`$, evaluating at $`x \in \mathcal{G}`$ gives $`s_{\lg}(x) = a`$ and $`\Lambda(x) = 0`$, so $`A(x) = \bigoplus_{y \in S_0} \tilde{D}_y \Lambda(\omega_y) / (x \oplus \omega_y)`$. For $`h = 2`$, using $`s_{\lg}(x) = s_d(x)^2 \oplus s_d(x)`$ and $`K_y(x) := (s_d(x) \oplus s_d(\omega_y)) / (x \oplus \omega_y)`$ ($`\deg K_y < m`$) gives $`(s_{\lg}(x) \oplus s_{\lg}(\omega_y))/(x \oplus \omega_y) = (s_d(\omega_y) \oplus 1) K_y(x) \oplus s_d(x) K_y(x)`$, so $`A_0 = \bigoplus_y \tilde{D}_y (s_d(\omega_y) \oplus 1) K_y`$ and $`A_1 = \bigoplus_y \tilde{D}_y K_y`$. Therefore $`Z_0(x) = \bigoplus_y \tilde{D}_y (s_d(\omega_y) \oplus b) K_y(x)`$, which at $`x \in \gamma_0 \oplus V_d`$ ($`s_d(x) = a`$) equals $`\bigoplus_y \tilde{D}_y \Lambda(\omega_y) / (x \oplus \omega_y)`$; symmetry gives the identical expression for $`Z_1`$ on $`\gamma_1 \oplus V_d`$. At every $`x \in \mathcal{G}`$, $`\Lambda(x) = 0`$ leaves $`L(x) Z(x)`$ from the source sum, while the simple root at $`x = \omega_r \in R_{\mathrm{grid}}`$ contributes $`\Lambda'(\omega_r) u_r P(\omega_r)`$ (with $`\Lambda' \equiv 1`$ for $`h = 1`$ and $`\Lambda' = (s_d \oplus b) \oplus (s_d \oplus a) = a \oplus b \neq 0`$ for $`h = 2`$). Inverting the $`2 \times 2`$ system $`Y_0 = J_0 \oplus a J_1`$, $`Y_1 = J_0 \oplus b J_1`$ immediately yields $`J_1, J_0`$. (3) At every erasure $`x = \omega_\ell`$ ($`\ell \in L_0`$), $`L(\omega_\ell) = 0`$ annihilates the $`\Lambda(\omega_y) L(\omega_\ell)`$ term in $`J(\omega_\ell)`$, leaving $`\Lambda(\omega_\ell)`$ times the combined systematic and $`R_{\mathrm{grid}}`$ sums of Theorem 4.2(2); adding the $`R_{\mathrm{rem}}`$ residual and scaling by $`R(\omega_\ell) / (L'(\omega_\ell)\Lambda(\omega_\ell))`$ yields $`P(\omega_\ell)`$. $`\blacksquare`$
+
+- **Gray-code $`\mathbb{F}_{2^8}`$ contraction & partial-coverage gate:** Grouping $`[0, K)`$ into aligned 256-packet sub-blocks lets every local $`q`$-point transform run in pure $`\mathbb{F}_{2^8}`$ arithmetic (`ifft_gf8` at local offset $`\omega_{c \mathbin{\&} 255}`$); iterating 256-packet origins in reflected Gray-code order flips one bit per origin step so each novel-basis accumulator translation applies only the active $`s_j(\Delta)`$ butterfly stages. Missing grid weights $`L(x)`$ for unoccupied slots $`x \in \mathcal{G} \setminus R_{\mathrm{grid}}`$ evaluate via one small $`p`$-point transform ($`p = \mathrm{next\_pow2}(e_0 + 1)`$) from `L_sys`. Because $`J`$ lives in a $`q`$-row L2-tiled slab ($`2 q + e_0`$ rows total, strictly inside existing `Workspace` with `+0 B` overhead), the fastpath preserves deterministic nominal regime classification and activates when $`\lvert R_{\mathrm{grid}} \rvert \ge \frac{3}{4} e_0`$ with bounded residual $`n \le 24`$ ($`h = 1`$) or $`n \le 16`$ ($`h = 2`$).
 
 ---
 

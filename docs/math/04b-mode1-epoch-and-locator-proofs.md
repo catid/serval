@@ -11,8 +11,8 @@
 
 ### Worked Example of Theorem 4.3A ($`T = 4`$, Block 16,384)
 
-On $`V_2 = \{\mathtt{0x00}, \mathtt{0x01}, \mathtt{0xBC}, \mathtt{0xBD}\}`$ with block shift $`h_0 = \omega_{65536} = v = \mathtt{0x00010000}`$ and occupied offsets $`U_0 = \{0, 1\}`$ (coordinates `65,536` and `65,537`):
-1. $`Q_0(y) = y(y \oplus 1) = s_1(y)`$. The 4-point FWHT outputs $`[Q'_0(0), Q'_0(1), Q_0(\mathtt{0xBC}), Q_0(\mathtt{0xBD})] = [1, 1, 1, 1]`$; saved root derivatives are $`[1, 1]`$.
+On $`V_2 = \{\mathtt{0x00}, \mathtt{0x01}, \mathtt{0xD7}, \mathtt{0xD6}\}`$ with block shift $`h_0 = \omega_{65536} = v = \mathtt{0x00010000}`$ and occupied offsets $`U_0 = \{0, 1\}`$ (coordinates `65,536` and `65,537`):
+1. $`Q_0(y) = y(y \oplus 1) = s_1(y)`$. The 4-point FWHT outputs $`[Q'_0(0), Q'_0(1), Q_0(\mathtt{0xD7}), Q_0(\mathtt{0xD6})] = [1, 1, 1, 1]`$; saved root derivatives are $`[1, 1]`$.
 2. Zeroing $`U_0`$ gives $`[0, 0, 1, 1]`$, whose 4-point $`\mathbb{F}_{2^{16}}`$ IFFT yields novel coefficients $`[0, 0, 1, 0]`$, i.e., $`\bar{X}_2 = s_1`$.
 3. Evaluating at shift $`v`$: $`s_1(v \oplus \omega_m) = (v^2 \oplus v) \oplus s_1(\omega_m) = \beta \oplus s_1(\omega_m)`$, yielding $`[\mathtt{0x00002000}, \mathtt{0x00002000}, \mathtt{0x00002001}, \mathtt{0x00002001}]`$ on $`V_2`$, matching $`\prod_{u \in \{0, 1\}}(\omega_m \oplus v \oplus \omega_u)`$ identically.
 

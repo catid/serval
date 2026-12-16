@@ -18,7 +18,7 @@ This document records the two first-principles research reports commissioned in 
 > - **Memory figures.** Workspace means bytes the caller provides through `Workspace`. Resident memory also includes caller-owned packets. Figures quoted for the current code (`625a433`) are its own `required_workspace_bytes` estimates.
 
 > [!NOTE]
-> The status box above describes §1–§5. §6 records the landed Wave C-2.5 algorithms (after commit `c1c04e1`), §7 records the shipped Wave D tracks, honest `#987` No-Go verdicts, and the locked Phase-IV idle-host verification (including `R2-2A-Enc-Surgical`), and §8 summarizes the deferred Tier-B `v2` research frontier and hard impossibility bounds from Rounds 1 and 2.
+> The status box above describes §1–§5. §6 records the landed Wave C-2.5 algorithms (after commit `c1c04e1`), §7 records the shipped Wave D tracks, honest `#987` No-Go verdicts, and the locked Phase-IV idle-host verification (including `R2-2A-Enc-Surgical`), and §8 summarizes the deferred Tier-B `v2` research frontier and hard impossibility bounds from Rounds 1 and 2. Concrete hexadecimal examples and counterexamples in this historical research record reflect the original AES `0x11B` base polynomial used during the study; the production tower subsequently migrated to primitive Reed–Solomon `0x11D` (see [`../math.md`](../math.md) and [`../math_details.md`](../math_details.md)).
 
 **Contents**
 

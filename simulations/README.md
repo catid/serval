@@ -9,7 +9,7 @@ This folder contains four standalone, realistic Linux UDP applications and a rep
 | 3 | [`udp_live_video.cpp`](udp_live_video.cpp) | Mode 2 (Streaming) | Real-time 60 / 120 fps VBR live video over bursty Gilbert-Elliott Wi-Fi/5G loss, RF blackouts (`E = 32..2048`), and late-joining viewers | Siamese, CauchyCaterpillar (`ccat`) |
 | 4 | [`udp_voip_gaming.cpp`](udp_voip_gaming.cpp) | Mode 2 (Streaming) | 50–1000 Hz tiny-packet VoIP (64 B Opus) and multiplayer game state (64–128 B ticks) with strict capture-anchored playout deadlines (`20–50 ms`) | Siamese, CauchyCaterpillar (`ccat`) |
 
-See [`../README.md`](../README.md) for library overview, [`../BENCHMARKS.md`](../BENCHMARKS.md) for isolated microbenchmarks, [`../math.md`](../math.md) (5-minute overview) and [`../math_details.md`](../math_details.md) (Chapter Index & Notation Hub for the 8-chapter proof suite in `docs/math/`) for algebraic foundations, and [`../code_math.md`](../code_math.md) for wire framing and mathematical invariants.
+See [`../README.md`](../README.md) for library overview, [`../BENCHMARKS.md`](../BENCHMARKS.md) for isolated microbenchmarks, [`../math.md`](../math.md) (5-minute overview) and [`../math_details.md`](../math_details.md) (Chapter Index & Notation Hub for the chapter suite in `docs/math/`) for algebraic foundations, and [`../code_math.md`](../code_math.md) for wire framing and mathematical invariants.
 
 ---
 

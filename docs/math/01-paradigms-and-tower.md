@@ -3,7 +3,7 @@
 [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 2: Additive FFT Calculus →](02-additive-fft-calculus.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** Why polynomial evaluation gives **Serval v1 Mode 1** an exact-MDS ($`\varepsilon = 0`$, zero failure probability at $`K`$ packets) rateless fountain alongside causal streaming — contrasted with **Serval v2's** conditional-rank matrix-pencil fountains ([Ch. 9](09-block-pencil-and-streaming-v2.md)) — and how stacking two quadratic Artin–Schreier extensions ($`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$, `0x11B` / $`\alpha = \mathtt{0x20}`$ / $`\beta = \mathtt{0x2000}`$) unlocks a $`2^{32}`$ coordinate horizon with triple subfield collapse and zero-multiply Frobenius conjugation.
+> **What you'll learn in this chapter:** Why polynomial evaluation gives **Serval v1 Mode 1** an exact-MDS ($`\varepsilon = 0`$, zero failure probability at $`K`$ packets) rateless fountain alongside causal streaming — contrasted with **Serval v2's** conditional-rank matrix-pencil fountains ([Ch. 9](09-block-pencil-and-streaming-v2.md)) — and how stacking two quadratic Artin–Schreier extensions ($`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$, `0x11D` / $`\alpha = \mathtt{0x20}`$ / $`\beta = \mathtt{0x2000}`$) unlocks a $`2^{32}`$ coordinate horizon with triple subfield collapse and zero-multiply Frobenius conjugation.
 
 ---
 
@@ -64,8 +64,8 @@ In characteristic $`2`$, $`a + b = a - b = a \oplus b`$, $`(a \oplus b)^{2^k} = 
 ```mermaid
 flowchart BT
     F2["GF(2) = {0, 1}"]
-    F4["GF(4) = {0x00, 0x01, 0xBC, 0xBD}"]
-    F8["Tier 1: GF(2^8) = GF(2)[x] / (0x11B), 1 byte, 0.50 mul/B/stage"]
+    F4["GF(4) = {0x00, 0x01, 0xD7, 0xD6}"]
+    F8["Tier 1: GF(2^8) = GF(2)[x] / (0x11D), 1 byte, 0.50 mul/B/stage"]
     F16["Tier 2: GF(2^16) = GF(2^8)[u] / (u^2 + u + 0x20), 2 bytes, 0.75 mul/B/stage"]
     F32["Tier 3: GF(2^32) = GF(2^16)[v] / (v^2 + v + 0x2000), 4 bytes, 1.125 mul/B/stage"]
     F2 -->|"degree 2"| F4
@@ -77,16 +77,16 @@ flowchart BT
 ### 2.1 Tier 1: The Base Field, Its F4 Subfield, and the Cantor-8 Basis
 
 ```math
-\mathbb{F}_{2^8} = \mathbb{F}_2[x] / (x^8 + x^4 + x^3 + x + 1) \qquad (\mathtt{0x11B}).
+\mathbb{F}_{2^8} = \mathbb{F}_2[x] / (x^8 + x^4 + x^3 + x^2 + 1) \qquad (\mathtt{0x11D}).
 ```
 
-- **Primitive element:** $`g = \mathtt{0x03}`$ (order $`255 = 3 \cdot 5 \cdot 17`$).
-- **Subfield $`\mathbb{F}_4`$:** $`\{\mathtt{0x00}, \mathtt{0x01}, \zeta_4, \zeta_4^2\}`$ with $`\zeta_4 = \mathtt{0xBC} = g^{170}`$, $`\zeta_4^2 = \mathtt{0xBD} = g^{85}`$.
-- **Absolute trace:** $`\mathrm{Tr}(a) = \bigoplus_{r=0}^7 a^{2^r} \in \{0, 1\}`$ splits $`\mathbb{F}_{2^8}`$ into $`H_0 = \ker \mathrm{Tr}`$ and $`H_1`$; smallest nonzero trace-1 element is $`\alpha = x^5 = \mathtt{0x20}`$.
+- **Primitive element:** $`g = \mathtt{0x02}`$ (order $`255 = 3 \cdot 5 \cdot 17`$).
+- **Subfield $`\mathbb{F}_4`$:** $`\{\mathtt{0x00}, \mathtt{0x01}, \zeta_4, \zeta_4^2\}`$ with $`\zeta_4 = \mathtt{0xD7} = g^{170}`$, $`\zeta_4^2 = \mathtt{0xD6} = g^{85}`$.
+- **Absolute trace:** $`\mathrm{Tr}(a) = \bigoplus_{r=0}^7 a^{2^r} \in \{0, 1\}`$ splits $`\mathbb{F}_{2^8}`$ into $`H_0 = \ker \mathrm{Tr}`$ and $`H_1`$; $`\alpha = x^5 = \mathtt{0x20}`$ has $`\mathrm{Tr}(\alpha) = 1`$.
 - **Cantor-8 basis ([Cantor, 1989](08-calibration-references-and-map.md#ref-cantor1989)):** Solving $`e_0 = 1`$ and $`e_k^2 \oplus e_k = e_{k-1}`$ ($`k = 1 \dots 7`$) yields:
 
 ```math
-\mathrm{cb}_8 = [\,\mathtt{0x01},\; \mathtt{0xBC},\; \mathtt{0x5C},\; \mathtt{0x0C},\; \mathtt{0xAE},\; \mathtt{0x5A},\; \mathtt{0x0E},\; \mathtt{0x84}\,],
+\mathrm{cb}_8 = [\,\mathtt{0x01},\; \mathtt{0xD7},\; \mathtt{0x4E},\; \mathtt{0x0A},\; \mathtt{0xC5},\; \mathtt{0x48},\; \mathtt{0x09},\; \mathtt{0xFA}\,],
 ```
 
   with $`e_1 = \zeta_4`$, $`\mathrm{span}_{\mathbb{F}_2}(e_0, \dots, e_6) = H_0`$, and $`\mathrm{Tr}(e_7) = 1`$.
@@ -99,14 +99,14 @@ Since $`\mathrm{Tr}(\mathtt{0x20}) = 1`$, $`u^2 + u + \alpha`$ is irreducible ov
 \mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u] / (u^2 + u + \mathtt{0x20}), \qquad a = a_0 + a_1 u \longleftrightarrow a_0 + 2^8 a_1.
 ```
 
-- **Generator:** $`g_{16} = \mathtt{0x0108} = \mathtt{0x08} + u`$ (primitive of order $`65{,}535 = 3 \cdot 5 \cdot 17 \cdot 257`$).
+- **Generator:** $`g_{16} = \mathtt{0x0104} = \mathtt{0x04} + u`$ (primitive of order $`65{,}535 = 3 \cdot 5 \cdot 17 \cdot 257`$).
 - **Frobenius, trace, norm & inverse:** Iterating $`u^2 = u \oplus \alpha`$ gives $`u^{2^8} = u \oplus 1`$:
 
 ```math
 \phi_8(a_0 + a_1 u) = (a_0 \oplus a_1) + a_1 u, \qquad \mathrm{Tr}_{16/8}(a) = a_1, \qquad N_{16/8}(a) = a_0(a_0 \oplus a_1) \oplus \alpha a_1^2 \in \mathbb{F}_{2^8}, \qquad a^{-1} = \frac{\phi_8(a)}{N_{16/8}(a)}.
 ```
 
-- **Pre-folded 3-multiply Karatsuba:** With $`(K_0, K_1, K_2) = (w_0, \alpha w_1, w_0 \oplus w_1)`$, $`p_0 = a_0 K_0`$, $`p_1 = a_1 K_1`$, $`p_2 = (a_0 \oplus a_1) K_2`$ gives $`a w = (p_0 \oplus p_1) + (p_0 \oplus p_2) u`$ (`0.75` muls/B/stage generic; `0.50` when $`w_1 = 0`$). Exhaustive zero/unit patterns of $`(w_0, w_1, K_1, K_2)`$ yield 16 algebraic patterns grouped into 15 dispatch classes in [code_math.md §2](../../code_math.md#2-tower-arithmetic). *(Worked example: $`a = \mathtt{0x8357}`$, $`w = \mathtt{0xA431} \implies (K_0, K_1, K_2) = (\mathtt{0x31}, \mathtt{0x47}, \mathtt{0x95})`$, $`a w = \mathtt{0x2177}`$, $`a^{-1} = \mathtt{0xCC6A}`$.)*
+- **Pre-folded 3-multiply Karatsuba:** With $`(K_0, K_1, K_2) = (w_0, \alpha w_1, w_0 \oplus w_1)`$, $`p_0 = a_0 K_0`$, $`p_1 = a_1 K_1`$, $`p_2 = (a_0 \oplus a_1) K_2`$ gives $`a w = (p_0 \oplus p_1) + (p_0 \oplus p_2) u`$ (`0.75` muls/B/stage generic; `0.50` when $`w_1 = 0`$). Exhaustive zero/unit patterns of $`(w_0, w_1, K_1, K_2)`$ yield 16 algebraic patterns grouped into 15 dispatch classes in [code_math.md §2](../../code_math.md#2-tower-arithmetic). *(Worked example: $`a = \mathtt{0x8357}`$, $`w = \mathtt{0xA431} \implies (K_0, K_1, K_2) = (\mathtt{0x31}, \mathtt{0x39}, \mathtt{0x95})`$, $`a w = \mathtt{0x58E6}`$, $`a^{-1} = \mathtt{0x46AF}`$.)*
 
 ### 2.3 Tier 3: The Iterated Extension with Beta = 0x2000
 
@@ -117,7 +117,7 @@ Set $`\beta = \alpha u = \mathtt{0x2000}`$ ($`\mathrm{Tr}_{16/2}(\beta) = \mathr
 ```
 
 - **Sparse Frobenius & Recursive Norm Inverse:** $`\phi_8(v) = v \oplus u`$, $`\phi_{16}(v) = v \oplus 1`$, $`\phi_{16}(A_0 + A_1 v) = (A_0 \oplus A_1) + A_1 v`$, and $`N_{32/16}(A) = A_0(A_0 \oplus A_1) \oplus \beta A_1^2 \in \mathbb{F}_{2^{16}}`$ reduces $`\mathbb{F}_{2^{32}}`$ inversion to $`\mathbb{F}_{2^{16}} \to \mathbb{F}_{2^8}`$ (batchable via [Montgomery, 1987](08-calibration-references-and-map.md#ref-montgomery1987)).
-- **Two-Level Karatsuba & 3-Log Scalar Multiply:** Generic payload constants cost 9 byte multiplies (`1.125` muls/B/stage). Scalar multiplication folds $`\log_{g_{16}}(\beta) = 5{,}445`$ into three $`\mathbb{F}_{2^{16}}`$ log/exp products $`p = A_0 B_0`$, $`q = \beta A_1 B_1`$, $`r = (A_0 \oplus A_1)(B_0 \oplus B_1)`$. *(Example: $`A = \mathtt{0x05128357} \implies N_{32/16}(A) = \mathtt{0xEE56}`$, $`A^{-1} = \mathtt{0xC06B0B89}`$.)*
+- **Two-Level Karatsuba & 3-Log Scalar Multiply:** Generic payload constants cost 9 byte multiplies (`1.125` muls/B/stage). Scalar multiplication folds $`\log_{g_{16}}(\beta) = 52{,}470`$ into three $`\mathbb{F}_{2^{16}}`$ log/exp products $`p = A_0 B_0`$, $`q = \beta A_1 B_1`$, $`r = (A_0 \oplus A_1)(B_0 \oplus B_1)`$. *(Example: $`A = \mathtt{0x05128357} \implies N_{32/16}(A) = \mathtt{0x0CCC}`$, $`A^{-1} = \mathtt{0x51B0DA44}`$.)*
 
 ### 2.4 Theorem 2.1: Transform Subspace, Full Horizon, and Triple Subfield Collapse
 
@@ -133,7 +133,7 @@ Define $`s_0(x) = x`$ and $`s_{j+1}(x) = s_j(x)^2 \oplus s_j(x)`$.
 1. *(Lucas expansion.)* $`s_j(x) = \bigoplus_{0 \le r \le j,\, r \preceq j} x^{2^r}`$, so $`s_8(x) = x^{2^8} \oplus x`$, $`s_{16}(x) = x^{2^{16}} \oplus x`$, $`s_{24}(x) = x^{2^{24}} \oplus x^{2^{16}} \oplus x^{2^8} \oplus x`$, and $`s_{32}(x) = x^{2^{32}} \oplus x`$.
 2. *(Subfield projections & seam composition.)* $`s_8(a_0 + a_1 u) = a_1`$, $`s_{16}(A_0 + A_1 v) = A_1`$, $`s_{24}(A) = b_3`$, and $`s_{8+r} = s_r \circ s_8`$, $`s_{16+r} = s_r \circ s_{16}`$, $`s_{24+r} = s_r \circ s_{24}`$.
 3. *(Lower-triangular orthogonality & unit derivatives.)* For all 528 pairs $`0 \le k \le j < 32`$, $`s_j(v_k) = \delta_{j, k}`$. Thus $`\rho_j = s_j(v_j) = 1`$ ($`j < 32`$), $`s'_j(x) \equiv 1`$, and $`s_j(x) = \prod_{z \in V_j}(x \oplus z)`$ ($`j \le 32`$).
-4. *($`\mathbb{F}_4`$ pairing.)* For every even stage $`2r`$ ($`0 \le r < 16`$), $`s_{2r}(v_{2r+1}) = \zeta_4 = \mathtt{0xBC}`$.
+4. *($`\mathbb{F}_4`$ pairing.)* For every even stage $`2r`$ ($`0 \le r < 16`$), $`s_{2r}(v_{2r+1}) = \zeta_4 = \mathtt{0xD7}`$.
 
 **Proof.** (1) Induction via Pascal's rule and Lucas's theorem mod $`2`$. (2) Immediate from $`s_8 = \phi_8 \oplus \mathrm{Id}`$ on $`\mathbb{F}_{2^{16}}`$, $`s_{16} = \phi_{16} \oplus \mathrm{Id}`$ on $`\mathbb{F}_{2^{32}}`$, and iteration of $`y \mapsto y^2 \oplus y`$. (3) Direct check on $`\mathrm{cb}_8`$ combined with seam composition at $`j = 8q + r`$; differentiating the Lucas expansion leaves $`x^{2^0} \mapsto 1`$. (4) Seam composition reduces $`s_{8q+2m}(v_{8q+2m+1})`$ to $`s_{2m}(v_{2m+1}) = \zeta_4`$. $`\blacksquare`$
 
