@@ -18,9 +18,9 @@ report it privately via GitHub Security Advisories on
 issue.
 
 Please include:
-- Exact codec mode and parameters:
-  - **Mode 1:** `(K, packet_bytes)`, cache policy, packet IDs, and loss/arrival order.
-  - **Mode 2:** `(window_size, packet_bytes)`, field (`GF16`/`GF32`), policy, framing format, `verify_wire_consistency` setting, and sequence/repair trace.
+- Exact streaming codec profile and parameters:
+  - **v1 Mode 2:** `(window_size, packet_bytes)`, field (`GF16`/`GF32`), policy, framing format, `verify_wire_consistency` setting, and sequence/repair trace.
+  - **Serval v2 Streaming (`R4`/`R6` + `M2-DEC`, `T32`, experimental `T64`):** wire profile, `(w, packet_bytes)`, flags, reorder depth, and sequence/repair trace.
 - Minimal reproduction code, fuzz input (Base64 or hex), or test command.
 - Active ISA backend (`serval_active_isa_name()`), thread count, compiler, OS, and CPU architecture.
 
@@ -28,7 +28,7 @@ Please include:
 
 - **Erasure coding is not a cryptographic MAC:** Serval protects against packet
   erasures (drops and reordering), not adversarial packet forgery or tampering.
-  In Mode 2 `StreamDecoder`, `verify_wire_consistency` defaults to `false` under
+  In v1 Mode 2 `StreamDecoder`, `verify_wire_consistency` defaults to `false` under
   a trust-transport model (assuming an authenticated transport such as DTLS,
   QUIC, WireGuard, or SRTP rejects forged or bit-corrupted packets before FEC
   ingestion). If your application ingests unauthenticated or untrusted raw UDP
@@ -41,36 +41,32 @@ Please include:
      `StreamDecoder` so contradictory wire packets are rejected with
      component-scoped transactional rollback (zero partial-state corruption of
      the rejected component).
-- **External-context wire headers (`M2-R` / `F2` & Mode 1 session headers):**
-  Stateless headers (`M2-Var` `StreamCompactFrame`, `M2-Short` `StreamShortFrame`,
-  and fixed/compact Mode 1 `FountainPacketHeader`) are self-describing on the
-  wire. By contrast:
-  - Mode 2 anchor-relative headers (`M2-R` with `< 262,144` sequence span and
-    `F2` `StreamRelativeFrame` with `< 32,768` span) compress sequence offsets
-    against an external anchor and therefore require an authenticated,
-    replay-protected transport context spanning strictly within those intervals
-    to prevent sequence-number aliasing.
-  - Mode 1 session headers (4/6/8 B) omit `(K, packet_bytes)` from the packet
-    header — and the 4-byte variant additionally omits the block ID — so
-    callers must bind them to externally agreed, authenticated session and
-    block parameters.
+- **External-context wire headers (`M2-R` / `F2`):**
+  Stateless headers (`RepairHeader` 32 B, `M2-Var` `StreamCompactFrame`, and
+  `M2-Short` `StreamShortFrame`) are self-describing on the wire. By contrast,
+  Mode 2 anchor-relative headers (`M2-R` with `< 262,144` sequence span and
+  `F2` `StreamRelativeFrame` with `< 32,768` span) compress sequence offsets
+  against an external anchor and therefore require an authenticated,
+  replay-protected transport context spanning strictly within those intervals
+  to prevent sequence-number aliasing.
 - **Caller-sized memory & aliasing contracts:** The core library compiles with
   `-fno-exceptions -fno-rtti` and performs zero heap allocations on hot encode,
   emit, and decode paths once workspaces and scratch arenas are allocated. C/C++
   callers must provide valid, non-overlapping writable output buffers and obey
   the `Send`/`!Sync` handle concurrency contract documented in
-  [include/serval/serval_c.h](include/serval/serval_c.h) (distinct handles and
-  finalized `const` Mode 1 emit calls are thread-safe; concurrent mutations on
-  the same handle require external synchronization).
+  [include/serval/serval_c.h](include/serval/serval_c.h) (distinct handles are
+  thread-safe; concurrent mutations on the same handle require external
+  synchronization).
 - **Zero-`SIGILL` ISA isolation:** All baseline x86-64 translation units are
   strictly compiled for baseline SSE2 (literal `0 tzcnt`, `0` VEX/EVEX/BMI/SIMD
   leakage), while `SSSE3`, `AVX-128`, `AVX2`, `AVX2+GFNI`, `AVX-512`, and
   `AVX-512+GFNI` kernels are isolated inside pure leaf translation units gated
   behind runtime CPUID/XCR0 checks and audited automatically on x86-64 ELF
-  builds by `tests/audit_isa.py` (ARM64 NEON isolation is verified via native
-  ARM64 builds, using Linux `HWCAP` checks on Linux and mandatory ARMv8-A NEON
+  builds by `tests/audit_isa.py` (ARM64 NEON isolation is verified via
+  `tests/audit_isa.py --arm64-obj` across portable `ARMv8.0-A`, `neoverse-v2`,
+  and `apple-m3`, using Linux `HWCAP` checks on Linux and mandatory ARMv8-A NEON
   on non-Linux ARM64 targets).
-- **Fuzzing & sanitizer hardening:** Continuous verification covers Clang
-  `libFuzzer` harnesses under [fuzz/](fuzz/) (`fuzz_headers`, `fuzz_fountain`,
-  `fuzz_stream`, `fuzz_c_api`) alongside GCC `_GLIBCXX_DEBUG` + ASan/UBSan/LSan,
+- **Fuzzing & sanitizer hardening:** Continuous verification covers four Clang
+  `libFuzzer` harnesses under [fuzz/](fuzz/) (`fuzz_headers`, `fuzz_stream`,
+  `fuzz_v2_stream`, `fuzz_c_api`) alongside GCC `_GLIBCXX_DEBUG` + ASan/UBSan/LSan,
   Clang ASan/UBSan/LSan, Clang TSan, and Go `-race` / `cgocheck2` suites.

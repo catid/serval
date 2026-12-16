@@ -816,6 +816,15 @@ func (e *StreamEncoder) EmitRepairBatch(count uint32) ([]RepairHeader, [][]byte,
 	return hdrs, sliceFixedSlab(flat, countInt, wireInt), nil
 }
 
+func sliceFixedSlab(flat []byte, count, elemLen int) [][]byte {
+	res := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		off := i * elemLen
+		res[i] = flat[off : off+elemLen : off+elemLen]
+	}
+	return res
+}
+
 // PacketBytes returns the configured source packet size S in bytes (0 if closed).
 func (e *StreamEncoder) PacketBytes() int {
 	if e == nil || e.state == nil {

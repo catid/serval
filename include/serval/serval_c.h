@@ -93,6 +93,13 @@ extern "C" {
 
 /* ========================================================================== */
 /* Version & Global Constants                                                 */
+/*                                                                            */
+/* Pre-release 0.1.0 ABI reset notice: version 0.1.0 has not been formally    */
+/* distributed as a stable shared library. Stripping legacy block-fountain    */
+/* modes (archived on branch `archive/mode1-fountain`) intentionally resets   */
+/* the pre-release C99 ABI from 219 down to 98 pure-streaming exports         */
+/* (16 common/ISA/pool + 67 v1 Mode 2 streaming + 15 v2 streaming) while      */
+/* retaining SERVAL_C_ABI_VERSION == 1 / SOVERSION 1 prior to 1.0.0.          */
 /* ========================================================================== */
 
 #define SERVAL_C_ABI_VERSION 1u

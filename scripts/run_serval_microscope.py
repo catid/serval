@@ -22,7 +22,7 @@ contract (RECONCILED_SPEC.md R5 §§1.1 & 5.2):
   - Exact affinity & 63T-alongside-64T policy:
       * 1T runs pinned strictly to CPU 16 (or last non-CPU0 physical core on smaller hosts)
       * <= 63T runs exclude CPU 0 and its SMT sibling (CPU 64)
-      * 64T v1 diode runs ALWAYS paired with a 63T sibling excluding CPU 0/64
+      * 64T v1 Mode 2 runs ALWAYS paired with a 63T sibling excluding CPU 0/64
   - Strict result & artifact integrity:
       * Single-line, unknown-key-free, duplicate-free, finite-numeric, cross-field-verified
         bench_serval_v2 validation (exact M2/R4/T32/PC counts, reorder inversions, combined_ns, RAM)
@@ -65,7 +65,6 @@ DEFAULT_GROUPS: Tuple[str, ...] = (
     "m2_dec",
     "r4_sender",
     "t32_tiny",
-    "pc_block",
     "v1_nonreg",
 )
 
@@ -127,9 +126,6 @@ COMPUTE_PROCESS_NAMES: Set[str] = {
     "pgo_train_cheetah",
     "pgo_train_serval",
     "test_serval_v2_stream",
-    "test_serval_v2_fountain",
-    "test_serval_v2_fountain_shared",
-    "test_fountain",
     "test_stream",
     "test_c_api",
     "test_ec_candidate",
@@ -1352,39 +1348,12 @@ REQUIRED_V2_SCHEMA: Dict[str, Dict[str, str]] = {
         "pop_p50_ns": "float",
         "verified": "int",
     },
-    "pc": {
-        "suite": "str",
-        "isa": "str",
-        "K": "int",
-        "S": "int",
-        "g": "int",
-        "loss": "int",
-        "ovh": "int",
-        "lost_cnt": "int",
-        "enc_rep_cnt": "int",
-        "ws_bytes": "int",
-        "logical_ram_bytes": "int",
-        "padded_ram_bytes": "int",
-        "ram_ratio": "float",
-        "enc_p50_us": "float",
-        "enc_p99_us": "float",
-        "enc_gbs": "float",
-        "dec_p10_us": "float",
-        "dec_p50_us": "float",
-        "dec_p90_us": "float",
-        "dec_p99_us": "float",
-        "dec_gbs": "float",
-        "dec_cyc_per_pkt": "float_or_na",
-        "tsc_ghz": "float_or_na",
-        "verified": "int",
-    },
 }
 
 GROUP_TO_V2_SUITE: Dict[str, str] = {
     "m2_dec": "m2",
     "r4_sender": "r4",
     "t32_tiny": "t32",
-    "pc_block": "pc",
 }
 
 V2_LINE_RE = re.compile(r"^\s*bench_serval_v2(?:\s|$)")
@@ -1559,39 +1528,6 @@ def parse_and_validate_v2_output(
             return None, "t32 invalid emits or t32_wire_bytes_emitted"
         if parsed["len_mix_mask"] != 0x1F:
             return None, f"t32 len_mix_mask=0x{parsed['len_mix_mask']:x} != 0x1f"
-    elif expected_suite == "pc":
-        for ck, pk in (("K", "k"), ("S", "s"), ("g", "g"), ("loss", "loss"), ("ovh", "overhead")):
-            if parsed[ck] != p[pk]:
-                return None, f"pc {ck} mismatch: got {parsed[ck]}, expected {p[pk]}"
-        expected_lost = p["k"] if p["loss"] >= 100 else (p["k"] * p["loss"] + 50) // 100
-        expected_enc_rep = max(1, expected_lost + p["overhead"])
-        if parsed["lost_cnt"] != expected_lost:
-            return None, f"pc lost_cnt={parsed['lost_cnt']} != expected {expected_lost}"
-        if parsed["enc_rep_cnt"] != expected_enc_rep:
-            return None, f"pc enc_rep_cnt={parsed['enc_rep_cnt']} != expected {expected_enc_rep}"
-        row_bytes = p["s"] * p["g"]
-        slot_stride = (row_bytes + 63) & ~63
-        expected_logical = parsed["ws_bytes"] + (p["k"] + 2) * row_bytes
-        expected_padded = parsed["ws_bytes"] + (p["k"] + 2) * slot_stride
-        expected_ratio = float(expected_logical) / float(p["k"] * row_bytes)
-        if parsed["ws_bytes"] <= 0:
-            return None, "pc ws_bytes <= 0"
-        if parsed["logical_ram_bytes"] != expected_logical:
-            return None, f"pc logical_ram_bytes={parsed['logical_ram_bytes']} != {expected_logical}"
-        if parsed["padded_ram_bytes"] != expected_padded:
-            return None, f"pc padded_ram_bytes={parsed['padded_ram_bytes']} != {expected_padded}"
-        if abs(parsed["ram_ratio"] - expected_ratio) > 1e-4:
-            return None, f"pc ram_ratio={parsed['ram_ratio']:.5f} != expected {expected_ratio:.5f}"
-        if parsed["enc_gbs"] <= 0.0 or parsed["dec_gbs"] <= 0.0:
-            return None, "pc non-positive throughput"
-        if not allow_na_tsc:
-            if (
-                parsed["dec_cyc_per_pkt"] is None
-                or parsed["tsc_ghz"] is None
-                or parsed["dec_cyc_per_pkt"] <= 0.0
-                or parsed["tsc_ghz"] <= 0.0
-            ):
-                return None, "pc missing/non-positive dec_cyc_per_pkt or tsc_ghz in timed run"
 
     return parsed, None
 
@@ -1864,82 +1800,7 @@ def build_microscope_cases(
                     )
                 )
 
-    # Sweep 4: PC6 / PC5 BLOCK_PC (K=1024/4096/16384, S=1408 loss 5..100% +0..+2, + S=64 g=1 baseline)
-    if "pc_block" in wanted:
-        for k in (1024, 4096, 16384):
-            reps_k = (
-                reps_override
-                if reps_override is not None
-                else (7 if k == 16384 else pc_default_reps)
-            )
-            for loss in (5, 50, 95, 99, 100):
-                ovhs = (0, 1, 2) if loss == 99 else (0,)
-                for ovh in ovhs:
-                    cases.append(
-                        ServalBenchCase(
-                            case_id=f"pc_K{k}_S1408_g1_L{loss}_p{ovh}_avx512_gfni",
-                            group="pc_block",
-                            label=f"PC K={k} S=1408 loss={loss}% +{ovh} avx512_gfni",
-                            tool="bench_serval_v2",
-                            affinity_policy="1t_cpu16",
-                            threads=1,
-                            isa="avx512_gfni",
-                            extra_args=(
-                                "--suite", "pc", "--isa", "avx512_gfni",
-                                "--k", str(k), "--s", "1408", "--g", "1",
-                                "--loss", str(loss), "--overhead", str(ovh),
-                                "--reps", str(reps_k),
-                            ),
-                            params={"k": k, "s": 1408, "g": 1, "loss": loss, "overhead": ovh, "reps": reps_k},
-                            notes="Cycle-0 PC6/PC5 baseline toward <=477 ctrl cyc/pkt & 5 GB/s",
-                        )
-                    )
-            for isa in ("avx2_gfni", "scalar"):
-                reps_isa = (
-                    reps_override
-                    if reps_override is not None
-                    else (min(reps_k, 5) if isa == "scalar" else reps_k)
-                )
-                cases.append(
-                    ServalBenchCase(
-                        case_id=f"pc_K{k}_S1408_g1_L99_p0_{isa}",
-                        group="pc_block",
-                        label=f"PC K={k} S=1408 loss=99% +0 {isa}",
-                        tool="bench_serval_v2",
-                        affinity_policy="1t_cpu16",
-                        threads=1,
-                        isa=isa,
-                        extra_args=(
-                            "--suite", "pc", "--isa", isa,
-                            "--k", str(k), "--s", "1408", "--g", "1",
-                            "--loss", "99", "--overhead", "0",
-                            "--reps", str(reps_isa),
-                        ),
-                        params={"k": k, "s": 1408, "g": 1, "loss": 99, "overhead": 0, "reps": reps_isa},
-                        notes="Differential ISA anchor",
-                    )
-                )
-            cases.append(
-                ServalBenchCase(
-                    case_id=f"pc_K{k}_S64_g1_L99_p0_avx512_gfni",
-                    group="pc_block",
-                    label=f"PC K={k} S=64 g=1 loss=99% +0 avx512_gfni",
-                    tool="bench_serval_v2",
-                    affinity_policy="1t_cpu16",
-                    threads=1,
-                    isa="avx512_gfni",
-                    extra_args=(
-                        "--suite", "pc", "--isa", "avx512_gfni",
-                        "--k", str(k), "--s", "64", "--g", "1",
-                        "--loss", "99", "--overhead", "0",
-                        "--reps", str(reps_k),
-                    ),
-                    params={"k": k, "s": 64, "g": 1, "loss": 99, "overhead": 0, "reps": reps_k},
-                    notes="Cycle-0 S=64B g=1 baseline ahead of Cycle-1 g=2..32 batching",
-                )
-            )
-
-    # Sweep 5: Serval v1 Non-Regression (1T streaming_file + 1T/63T/64T optical diode)
+    # Sweep 4: Serval v1 Non-Regression (1T streaming_file + 1T/63T/64T Mode 2 streaming)
     if "v1_nonreg" in wanted:
         cases.append(
             ServalBenchCase(
@@ -1952,28 +1813,28 @@ def build_microscope_cases(
                 isa="avx512_gfni",
                 extra_args=("--suite", "streaming_file", "--isa", "avx512_gfni", "--threads", "1"),
                 params={"suite": "streaming_file", "threads": 1},
-                notes="v1 0.0% non-regression gate (1T setup + Mode 1/2)",
+                notes="v1 0.0% non-regression gate (1T Mode 2 progressive + burst)",
             )
         )
         for t_cnt, pol, note in (
-            (1, "1t_cpu16", "v1 1T diode baseline"),
-            (63, "mt_no_cpu0", "v1 63T diode excl. CPU 0/64 (paired with 64T)"),
-            (64, "mt_64t_full", "v1 64T full-chip diode (paired with 63T)"),
+            (1, "1t_cpu16", "v1 1T Mode 2 baseline"),
+            (63, "mt_no_cpu0", "v1 63T Mode 2 excl. CPU 0/64 (paired with 64T)"),
+            (64, "mt_64t_full", "v1 64T full-chip Mode 2 (paired with 63T)"),
         ):
             cases.append(
                 ServalBenchCase(
-                    case_id=f"v1_diode_{t_cnt}T_avx512_gfni",
+                    case_id=f"v1_mode2_{t_cnt}T_avx512_gfni",
                     group="v1_nonreg",
-                    label=f"Serval v1 optical diode {t_cnt}T avx512_gfni",
+                    label=f"Serval v1 Mode 2 {t_cnt}T avx512_gfni",
                     tool="bench_rateless",
                     affinity_policy=pol,
                     threads=t_cnt,
                     isa="avx512_gfni",
                     extra_args=(
-                        "--suite", "diode", "--isa", "avx512_gfni",
+                        "--suite", "mode2", "--isa", "avx512_gfni",
                         "--threads", str(t_cnt), "--placement", "compact",
                     ),
-                    params={"suite": "diode", "threads": t_cnt},
+                    params={"suite": "mode2", "threads": t_cnt},
                     notes=note,
                 )
             )
@@ -2116,25 +1977,6 @@ def summarize_primary_metrics(
             "p99_val": metrics.get("emit_p99_ns"),
             "max_metric_name": "emit_max_ns",
             "max_val": metrics.get("emit_max_ns"),
-            "verified": metrics.get("verified"),
-            "artifact_verified": None,
-        }
-    if case.group == "pc_block":
-        return {
-            "codec_ws_bytes": metrics.get("ws_bytes"),
-            "codec_logical_ram_bytes": metrics.get("logical_ram_bytes"),
-            "codec_padded_ram_bytes": metrics.get("padded_ram_bytes"),
-            "ram_ratio": metrics.get("ram_ratio"),
-            "primary_metric_name": "dec_gbs",
-            "primary_metric_val": metrics.get("dec_gbs"),
-            "secondary_metric_name": "dec_cyc_per_pkt",
-            "secondary_metric_val": metrics.get("dec_cyc_per_pkt"),
-            "p50_metric_name": "dec_p50_us",
-            "p50_val": metrics.get("dec_p50_us"),
-            "p99_metric_name": "dec_p99_us",
-            "p99_val": metrics.get("dec_p99_us"),
-            "max_metric_name": None,
-            "max_val": None,
             "verified": metrics.get("verified"),
             "artifact_verified": None,
         }
@@ -2323,8 +2165,8 @@ def run_self_test() -> int:
     _require(validate_args(parse_args(["--loadavg-max", "0.2"])) is not None, "must reject loadavg > 0.15")
     _require(validate_args(parse_args(["--quiet-seconds", "10"])) is not None, "must reject quiet < 30")
     _require(validate_args(parse_args(["--contamination-max-pct", "5.1"])) is not None, "must reject contam > 5")
-    _require(validate_args(parse_args(["--groups", "pc_block,pc_block"])) is not None, "must reject dup groups")
-    _require(validate_args(parse_args(["--groups", "m2_dec,,pc_block"])) is not None, "must reject empty group token")
+    _require(validate_args(parse_args(["--groups", "m2_dec,m2_dec"])) is not None, "must reject dup groups")
+    _require(validate_args(parse_args(["--groups", "m2_dec,,r4_sender"])) is not None, "must reject empty group token")
     _require(validate_args(parse_args(["--reps-override", "100001"])) is not None, "must cap reps-override at 100000")
     _require(validate_args(parse_args(["--rollovers-override", "100001"])) is not None, "must cap rollovers-override")
     _require(validate_args(parse_args(["--min-free-ram-gib", "0"])) is not None, "must reject 0 RAM")
@@ -2612,30 +2454,11 @@ def run_self_test() -> int:
     )
     _require(e_t32_smoke is not None, "T32 smoke-sized emits=60 must fail on reps=20 case")
 
-    # PC exact cross-field check (145856 + 1026 * 1408 = 1590464, ram_ratio = 1.10312)
-    s_pc = (
-        "bench_serval_v2 suite=pc isa=avx512_gfni K=1024 S=1408 g=1 loss=99 ovh=0 "
-        "lost_cnt=1014 enc_rep_cnt=1014 ws_bytes=145856 logical_ram_bytes=1590464 padded_ram_bytes=1590464 ram_ratio=1.10312 "
-        "enc_p50_us=285.10 enc_p99_us=295.00 enc_gbs=5.0571 "
-        "dec_p10_us=290.00 dec_p50_us=295.40 dec_p90_us=305.00 dec_p99_us=312.00 "
-        "dec_gbs=4.8808 dec_cyc_per_pkt=1298.50 tsc_ghz=4.5000 verified=1\n"
-    )
-    p_pc, e_pc = parse_and_validate_v2_output(s_pc, by_id["pc_K1024_S1408_g1_L99_p0_avx512_gfni"])
-    _require(e_pc is None and p_pc is not None and p_pc["logical_ram_bytes"] == 1590464, f"pc err: {e_pc}")
-    for bad_lbl, bad_pc in (
-        ("na_tsc", s_pc.replace("dec_cyc_per_pkt=1298.50", "dec_cyc_per_pkt=NA")),
-        ("bad_lost_cnt", s_pc.replace("lost_cnt=1014", "lost_cnt=999")),
-        ("bad_padded", s_pc.replace("padded_ram_bytes=1590464", "padded_ram_bytes=1590528")),
-        ("bad_ratio", s_pc.replace("ram_ratio=1.10312", "ram_ratio=1.25000")),
-    ):
-        _, e_b = parse_and_validate_v2_output(bad_pc, by_id["pc_K1024_S1408_g1_L99_p0_avx512_gfni"])
-        _require(e_b is not None, f"PC parser accepted {bad_lbl}")
-
     # 6. Case suite completeness, explicit 63T/64T existence & verbatim reps_override
     ids = [c.case_id for c in cases]
     _require(len(ids) == len(set(ids)), "duplicate case_id")
-    _require("v1_diode_63T_avx512_gfni" in by_id and "v1_diode_64T_avx512_gfni" in by_id, "missing 63T/64T pair")
-    ovr_cases = build_microscope_cases(["pc_block"], reps_override=25)
+    _require("v1_mode2_63T_avx512_gfni" in by_id and "v1_mode2_64T_avx512_gfni" in by_id, "missing 63T/64T pair")
+    ovr_cases = build_microscope_cases(["t32_tiny"], reps_override=25)
     _require(all(c.params["reps"] == 25 for c in ovr_cases), "explicit reps_override must not be silently capped")
     for c in cases:
         if c.threads == 64:
@@ -2695,10 +2518,10 @@ def run_self_test() -> int:
             "M2 must leave logical/padded RAM blank",
         )
         rec_sample = {
-            "case_id": "pc_K1024_S1408_g1_L99_p0_avx512_gfni",
-            "group": "pc_block",
+            "case_id": "t32_W64_S64_e3_avx512_gfni",
+            "group": "t32_tiny",
             "status": "ok",
-            **summarize_primary_metrics(by_id["pc_K1024_S1408_g1_L99_p0_avx512_gfni"], p_pc, None),
+            **summarize_primary_metrics(by_id["t32_W64_S64_e3_avx512_gfni"], p_t32, None),
         }
         digest = write_csv_report(csv_p, [rec_sample])
         _require(len(digest) == 64, "invalid CSV SHA-256")
@@ -2707,9 +2530,9 @@ def run_self_test() -> int:
         _require(len(rows) == 1, "expected 1 CSV data row")
         _require(
             rows[0]["case_id"] == rec_sample["case_id"]
-            and rows[0]["codec_logical_ram_bytes"] == "1590464"
-            and rows[0]["primary_metric_val"] == "4.8808"
-            and rows[0]["p50_metric_name"] == "dec_p50_us"
+            and rows[0]["codec_ws_bytes"] == "24448"
+            and rows[0]["primary_metric_val"] == "260.0"
+            and rows[0]["p50_metric_name"] == "emit_p50_ns"
             and rows[0]["verified"] == "1",
             f"CSV value round-trip mismatch: {rows[0]}",
         )

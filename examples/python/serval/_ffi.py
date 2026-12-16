@@ -2914,9 +2914,9 @@ def _finalize_handle_state_locked(state: HandleState, *, unlink_if_settled: bool
                 _unlink_retry_locked(state)
         return released
     if state.active_borrow_count() > 0:
-        # A dependent child handle (e.g. FountainRandomRepairIndex) still borrows this
-        # native handle (possible under arbitrary cyclic-GC finalizer order): defer
-        # destruction onto the retry queue until every dependent handle closes.
+        # A dependent child handle still borrows this native handle (possible under
+        # arbitrary cyclic-GC finalizer order): defer destruction onto the retry
+        # queue until every dependent handle closes.
         with _pending_destroy_lock:
             _enqueue_retry_locked(state)
         return False
@@ -3250,7 +3250,7 @@ class NativeHandle:
         interruption (e.g., ``KeyboardInterrupt``) can never trigger a second destroy or
         use-after-free. On a known non-``OK`` return, restores the slot and keeps the GC
         finalizer attached for retryability. Refuses to close a handle while dependent
-        borrowed handles (such as :class:`FountainRandomRepairIndex`) remain open.
+        borrowed handles remain open.
         Wrapper-held per-handle payloads are released (idempotently, on every ``close()``
         of a closed handle too) once the native handle is gone or its destroy outcome is
         uncertain.
@@ -3273,7 +3273,7 @@ class NativeHandle:
                 if n_borrows > 0:
                     raise ServalInvalidArgumentError(
                         f"cannot close {state.type_name} while {n_borrows} "
-                        "dependent handle(s) (e.g. FountainRandomRepairIndex) are still open; "
+                        "dependent handle(s) are still open; "
                         "close dependent handles first",
                         status=Status.INVALID_ARGUMENT,
                         operation=f"{state.type_name}.close",
@@ -3338,10 +3338,8 @@ class NativeHandle:
 class ThreadPool(NativeHandle):
     """Reusable shared worker pool (``serval_thread_pool_t``) safe to share across threads.
 
-    Attach to multiple independent :class:`FountainEncoder`, :class:`FountainDecoder`,
-    :class:`StreamEncoder`, or :class:`StreamDecoder` handles via ``pool=...`` (spawning
-    zero private per-handle worker threads), or pass directly to concurrent ``const``
-    repair emission and stateless ``fountain_decode_block*`` calls.
+    Attach to multiple independent :class:`StreamEncoder` or :class:`StreamDecoder`
+    handles via ``pool=...`` (spawning zero private per-handle worker threads).
 
     Lifetime & concurrency:
       - Concurrent calls borrowing the same ``ThreadPool`` acquire a shared read lock and

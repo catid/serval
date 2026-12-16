@@ -1,18 +1,13 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// Comprehensive Benchmark & Correctness Gate for cheetah-rateless (serval):
-//   1. Mode 1 Encode/Decode Scaling (1, 8, 32, 64 physical cores; single_stream & multi_stream)
-//   2. Mode 1 Time-to-First-Repair-Packet (Streaming Online ctz IFFT vs Bulk IFFT)
-//   3. Mode 1 Horizon-Independence Sweep (1%..99.9% loss & max_packet_id up to 4,000,000,000)
-//   4. Mode 1 10,000-Trial Exact-MDS Monte Carlo Audit (0 / 10,000 failure at exact K)
-//   5. Mode 2 Sliding-Window Throughput, p99 Repair Jitter & Burst Recovery vs Direct SIMD Cauchy
-//   6. Streaming & File-Transfer Benchmarks (--suite streaming_file: 6A-6E)
-//   7. Optical-Diode Steady-State Sender & Straddling Receiver (--suite diode: 7A-7B)
+// Comprehensive Streaming Benchmark & Correctness Gate for cheetah-rateless (serval):
+//   1. Mode 2 Sliding-Window Throughput, p99 Repair Jitter & Burst Recovery vs Direct SIMD Cauchy (--suite mode2)
+//   2. Mode 2 Progressive ("CauchyCaterpillar") & Burst Streaming Suite (--suite streaming_file)
 //
-// Mandatory bit-exact memcmp verification is enforced on EVERY timed configuration and MC trial.
-// Optional --competitor-csv-dir emits serval_mode1.csv, serval_mode1_mc.csv, and serval_mode2.csv
-// matching the exact bench/competitors/common/{common_traces.hpp,csv_schema.hpp} schemas.
+// Mandatory bit-exact memcmp verification is enforced on EVERY timed configuration.
+// Optional --competitor-csv-dir emits serval_mode2.csv matching the exact
+// bench/competitors/common/{common_traces.hpp,csv_schema.hpp} schemas.
 
 #if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__POPCNT__) || \
     defined(__PCLMUL__) || defined(__AVX__) || defined(__AVX2__) || defined(__GFNI__) || \
@@ -2265,10 +2260,7 @@ Mode2BenchResult bench_mode2_multistream(
 }
 
 // ============================================================================
-// Suite 6: File-Over-Time Streaming Delivery & Progressive "CauchyCaterpillar"
-//   6A. Mode 1 File Setup Time (Bulk encode_block vs Online add_source_packet)
-//   6B. Mode 1 Per-Symbol Repair Generation Ceiling (Tier 1 / 2 / 3 / 1B coord)
-//   6C. Mode 1 Real-World Loss Patterns (1%, 5%, 20% burst, 50%, 99%, 100% @ 1B)
+// Suite 6: Mode 2 Progressive ("CauchyCaterpillar") & Burst Streaming Breakdown
 //   6D. Mode 2 Progressive Streaming Breakdown (add_source_packet + emit_repair
 //       p50/p99/p99.9, uniform, staggered mid-burst first-recovery causal latency,
 struct StreamM2ProgressiveResult {

@@ -1,6 +1,6 @@
 # Serval Usage & Technical Reference
 
-Complete integration guide, C++20 examples, C99 ABI (`98` exports) and language bindings, compact wire framing, memory sizing, practical deployment tips, real-UDP simulation results, and codec-selection tradeoffs for **Serval** (`#include <serval.hpp>`, `namespace serval`, plus `#include <serval/serval_v2_stream.hpp>` for Serval v2 streaming profiles). For the overview and headline benchmarks, see [README.md](../README.md); for full multi-ISA and 1–64-core benchmark data, see [BENCHMARKS.md](../BENCHMARKS.md).
+Complete integration guide, C++20 examples, C99 ABI (`98` exports) and language bindings, compact wire framing, memory sizing, practical deployment tips, real-UDP simulation results, and codec-selection tradeoffs for **Serval** (`#include <serval.hpp>`, `namespace serval` and `namespace serval::v2`, plus `#include <serval/serval_c.h>` for the `98`-symbol C99 ABI). For the overview and headline benchmarks, see [README.md](../README.md); for full multi-ISA and 1–64-core benchmark data, see [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## Contents
 
@@ -21,13 +21,13 @@ Complete integration guide, C++20 examples, C99 ABI (`98` exports) and language 
 
 ## Streaming Profiles at a Glance
 
-Serval provides two complementary zero-delay sliding-window streaming FEC engines behind `#include <serval.hpp>` and `#include <serval/serval_v2_stream.hpp>`:
+Serval provides two complementary zero-delay sliding-window streaming FEC engines behind `#include <serval.hpp>` (C++20) and `#include <serval/serval_c.h>` (C99 ABI):
 
-| | **v1 Mode 2 (`StreamEncoder` / `StreamDecoder`)** | **v2 `R4` / `R6` + `M2-DEC`** | **v2 `T32` / `T64`** |
+| | **v1 Mode 2 (`StreamEncoder` / `StreamDecoder`)** | **v2 `R4` / `R6` + `M2-DEC`** | **v2 `T32` / Experimental `T64`** |
 |---|---|---|---|
 | **Use it for** | General live video, large bursts/blackouts (`E > 255`), late-join streams, arbitrary `S >= 1` | Sub-microsecond steady-state repair emission (`380 ns..2.94 us`) & high-throughput `M2-DEC` decoding | Tiny `0..64 B` VoIP, game-state, telemetry & interactive RPC packets |
-| **How it works** | Origin-translated subspace-Cauchy chunk transforms (`GF16` default or `GF32`) + 3-stage causal decoder | Odd-order multiplicative DFT (`L = 15, 85, 255`) + `4`/`6` moving-origin polynomial moments + rectangular `GF(2^32)` RREF | Shifted-Cauchy weights over `GF(2^32)` (`T32`) or exact-MDS `GF(2^64)` (`T64`) + 1-byte `GF(2^8)` variable-length marker (`67 B` repair) |
-| **Limits** | Window `W` from `16` to `16,384`; arbitrary bursts up to `W`; 64-bit sequence numbers | Windows `W in {64, 128, 1024, 4096, 8192, 16384}`; fixed `S >= 1` | `W = 64` (and `128` for `T32`); variable `0..64 B` payloads; `< 38 KiB` total RAM |
+| **How it works** | Origin-translated subspace-Cauchy chunk transforms (`GF16` default or `GF32`) + 3-stage causal decoder | Odd-order multiplicative DFT (`L = 15, 85, 255`) + `4`/`6` moving-origin polynomial moments + rectangular `GF(2^32)` RREF | Shifted-Cauchy weights over `GF(2^32)` (`T32`) or opt-in experimental exact-MDS `GF(2^64)` (`T64`) + 1-byte `GF(2^8)` variable-length marker (`67 B` repair) |
+| **Limits** | Window `W` from `16` to `16,384`; arbitrary bursts up to `W`; 64-bit sequence numbers | Windows `W in {64, 128, 1024, 4096, 8192, 16384}`; fixed 4-byte-aligned `4 <= S <= 65,536` (`S % 4 == 0`) | `W = 64` (and `128` for `T32`); variable `0..64 B` payloads; `< 38 KiB` total RAM (`T64` requires `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`, `OFF` by default) |
 
 One binary picks the best backend for the host CPU at runtime: `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`, `ARM64 NEON`, or portable C++ `Scalar`. Tests confirm that every x86 SIMD backend and the portable `Scalar` backend produce bit-identical bytes on the wire across arbitrary sender and receiver thread counts. (The ARM64 NEON backend is cross-compiled and ISA-audited across portable `ARMv8.0-A`, `neoverse-v2`, and `apple-m3`.)
 
@@ -110,11 +110,11 @@ int main() {
 
 ## Serval v2 Streaming (`R4` / `M2-DEC` / `T32` / `T64`)
 
-For sub-microsecond steady-state repair emission (`R4`/`R6` + `M2-DEC`) or tiny variable-length `0..64 B` packets (`T32`, or opt-in exact-MDS `T64` with `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`), include `#include <serval/serval_v2_stream.hpp>` in C++20 or use the `serval_stream_v2_*` C99 ABI functions in [`include/serval/serval_c.h`](../include/serval/serval_c.h):
+For sub-microsecond steady-state repair emission (`R4`/`R6` + `M2-DEC`) or tiny variable-length `0..64 B` packets (`T32`, or opt-in experimental exact-MDS `T64` with `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`, `OFF` by default), include `#include <serval.hpp>` (`namespace serval::v2`) in C++20 and call the `serval_stream_v2_*` C99 ABI functions declared in [`include/serval/serval_c.h`](../include/serval/serval_c.h):
 
-- `SERVAL_WIRE_V2_STREAM_R4` (`1`): Rolling odd-DFT + 4-moment encoder (`W in {64, 128, 1024, 4096, 8192, 16384}`) decoded by `M2-DEC` (`U x V` rectangular `GF(2^32)` RREF).
+- `SERVAL_WIRE_V2_STREAM_R4` (`1`): Rolling odd-DFT + 4-moment encoder (`W in {64, 128, 1024, 4096, 8192, 16384}`, fixed 4-byte-aligned `4 <= S <= 65,536`, `S % 4 == 0`) decoded by `M2-DEC` (`U x V` rectangular `GF(2^32)` RREF).
 - `SERVAL_WIRE_V2_STREAM_T32` (`2`): 67-byte shifted-Cauchy `GF(2^32)` codec for `0..64 B` variable-length packets (`W in {64, 128}`).
-- `SERVAL_WIRE_V2_STREAM_T64` (`100`, opt-in `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`): 67-byte shifted-Cauchy tower `GF(2^64)` codec for `0..64 B` variable-length packets (`W = 64`).
+- `SERVAL_WIRE_V2_STREAM_T64` (`100`, experimental — `OFF` by default, requires `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`): 67-byte shifted-Cauchy tower `GF(2^64)` codec for `0..64 B` variable-length packets (`W = 64`).
 
 See [`tests/test_serval_v2_stream.cpp`](../tests/test_serval_v2_stream.cpp) and [`tests/test_serval_v2_abi_c99.c`](../tests/test_serval_v2_abi_c99.c) for end-to-end C++20 and C99 usage.
 
@@ -138,7 +138,7 @@ See [`tests/test_serval_v2_stream.cpp`](../tests/test_serval_v2_stream.cpp) and 
 
 ## C99 ABI & Language Bindings (Python, Rust, Go)
 
-The language bindings wrap the C99/C11 interface [`include/serval/serval_c.h`](../include/serval/serval_c.h), which exports **98** streaming-only ABI v1 functions (`SERVAL_C_ABI_VERSION == 1`: 16 common/ISA/thread-pool + 67 v1 Mode 2 streaming + 15 v2 streaming symbols). None of the bindings is required to build the core C++ library.
+The language bindings wrap the v1 Mode 2 C99/C11 interface in [`include/serval/serval_c.h`](../include/serval/serval_c.h) (`82` v1 symbols in Python/Rust, `cgo`-safe v1 subset in Go), while C99 and C++20 callers directly access all **98** streaming-only ABI v1 exports (`SERVAL_C_ABI_VERSION == 1`: 16 common/ISA/thread-pool + 67 v1 Mode 2 streaming + 15 v2 streaming symbols). None of the bindings is required to build the core C++ library.
 
 | Language | Location | Requirements | Try it |
 |---|---|---|---|

@@ -78,7 +78,7 @@ Every application prints a clean human-readable summary table by default, or a s
   --window 4096 --repair-rate 0.25 \
   --loss-model blackout --blackout-start 500 --blackout-len 512 --seed 42
 
-# Extreme E=2048 datagram blackout (1,280 source erasures, ~5x Siamese's E <= 255 cap; Wave D 4B.1/4B.2/4B.4)
+# Extreme E=2048 datagram blackout (1,280 source erasures, ~5x Siamese's E <= 255 cap; 3-route burst solver)
 /tmp/build_sims/udp_live_video --codec serval --framing compact --field gf16 --fps 60 --bitrate-mbps 25 --packet-bytes 1200 --frames 240 --window 4096 --repair-rate 0.60 --loss-model blackout --blackout-start 500 --blackout-len 2048 --seed 42
 
 # Compare Siamese (hits E <= 255 burst ceiling) and CauchyCaterpillar (hits W <= 192 window ceiling)
@@ -140,7 +140,7 @@ python3 simulations/run_scenarios.py --build-dir /tmp/build_sims --suite all --s
 
 ### Real-Time Live Video (`udp_live_video`)
 
-All Use Case 3 runs use `S = 1200 B` (`r = 0.25` in `3a–3e`, `r = 0.60` in `3f`) with Serval's Wave-D default `verify_wire_consistency = false` (trust-transport mode). `Cond. G2G p99` is computed over delivered frames only (`ok/elig`), whereas `Uncond. G2G p99` treats permanently lost frames as `inf` (eliminating survivor bias when a codec drops frames). `Emit Repair` is sender-side per-repair encode time; `Decode-Feed` is receiver-side per-datagram decode time; `Total Wire Ovh` includes `28 B` IPv4+UDP headers with total sender UDP wire bytes in parentheses. **Configured vs. observed repair windows:** Serval and CauchyCaterpillar stay strictly within configured `W` (`observed_repair_window_max <= W`), whereas Siamese's un-ACKed encoder window grows past configured `W` on these one-way streams (`observed_repair_window_max` reaches `3,124` at `3b` configured `W = 128` [`24.4x`], `6,528–7,812` at `3a`/`3c`/`3e` configured `W = 1,024`, and `10,415–13,020` at `3d`/`3f` configured `W = 4,096`).
+All Use Case 3 runs use `S = 1200 B` (`r = 0.25` in `3a–3e`, `r = 0.60` in `3f`) with Serval's default `verify_wire_consistency = false` (trust-transport mode). `Cond. G2G p99` is computed over delivered frames only (`ok/elig`), whereas `Uncond. G2G p99` treats permanently lost frames as `inf` (eliminating survivor bias when a codec drops frames). `Emit Repair` is sender-side per-repair encode time; `Decode-Feed` is receiver-side per-datagram decode time; `Total Wire Ovh` includes `28 B` IPv4+UDP headers with total sender UDP wire bytes in parentheses. **Configured vs. observed repair windows:** Serval and CauchyCaterpillar stay strictly within configured `W` (`observed_repair_window_max <= W`), whereas Siamese's un-ACKed encoder window grows past configured `W` on these one-way streams (`observed_repair_window_max` reaches `3,124` at `3b` configured `W = 128` [`24.4x`], `6,528–7,812` at `3a`/`3c`/`3e` configured `W = 1,024`, and `10,415–13,020` at `3d`/`3f` configured `W = 4,096`).
 
 **3a — 60 fps, 25 Mbps over Bursty Wi-Fi (configured `W = 1024`, 180 frames, Gilbert 5% loss, `mean_burst = 5`, 3 ms jitter, 5% reorder):**
 
@@ -200,7 +200,7 @@ All Use Case 3 runs use `S = 1200 B` (`r = 0.25` in `3a–3e`, `r = 0.60` in `3f
 
 *(The late viewer recovers every eligible frame with Serval (`120/120`, unconditional G2G p99 `479.71 ms`, `99.2%` delivered within `500 ms`) versus `55/120` with Siamese (`inf` unconditional G2G p99, `45.8%` within `500 ms`). Serval beats Siamese on emit p50 (`1.322` vs `2.644 us`), while Siamese has lower emit p99 (`3.179` vs `8.010 us`), decode-feed p99 (`11.251` vs `57.923 us`), and bare-UDP wire bytes (`28.35%` vs `28.50%`).)*
 
-**3f (Wave D `4B.1/4B.2/4B.4`) — Extreme `E = 2,048` Datagram Blackout (configured `W = 4096`, `r = 0.60`, 240 frames, 60 fps, 25 Mbps, 2,048-datagram blackout at TX packet 500 dropping `1,280` consecutive source packets, ~5x Siamese's `E <= 255` cap):**
+**3f — Extreme `E = 2,048` Datagram Blackout (configured `W = 4096`, `r = 0.60`, 240 frames, 60 fps, 25 Mbps, 2,048-datagram blackout at TX packet 500 dropping `1,280` consecutive source packets, ~5x Siamese's `E <= 255` cap):**
 
 | Codec / Variant | Status | Raw -> Post-FEC Frame Loss | Blackout Recovery | Cond. G2G p99 (ok/elig) | Uncond. G2G p99 | Emit Repair p50 / p99 | Decode-Feed p99 | Header (src / rep) | Total Wire Ovh (bytes) | Byte-Exact |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |

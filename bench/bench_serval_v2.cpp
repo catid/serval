@@ -1769,6 +1769,7 @@ int main(int argc, char** argv) {
     t32_cfg.w_set = true;
     t32_cfg.s = 64u;
     t32_cfg.s_set = true;
+    t32_cfg.m2_lazy_horizon = false;
     if (t32_cfg.burst > 3u) t32_cfg.burst = 3u;
     rc |= run_sweep_tiny(t32_cfg, SERVAL_WIRE_V2_STREAM_T32, "t32");
     return (rc == 0) ? 0 : 1;

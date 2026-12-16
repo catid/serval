@@ -3,7 +3,7 @@
 [← Ch. 9: Serval v2 Streaming](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter (§10.1–§10.4):** The complete 27-theorem Lean 4 formalization in **[proofs/serval_v2_bounds/](../../proofs/serval_v2_bounds/README.md)** (Lean + Mathlib `v4.35.0-rc2`, zero solution `sorry`s, standard axioms `propext`, `Quot.sound`, `Classical.choice`). Section **§10.3** (`ShiftedCauchy.lean`, 8 theorems) directly certifies Serval's active `T32` and `T64` streaming burst codecs; Sections **§10.1–§10.2** (`RatelessMdsBound.lean` & `MatrixPencil.lean`, 19 theorems) are preserved intact inside the standalone formal proof package.
+> **What you'll learn in this chapter (§10.1–§10.4):** The complete 27-theorem Lean 4 formalization in **[proofs/serval_v2_bounds/](../../proofs/serval_v2_bounds/README.md)** (Lean + Mathlib `v4.35.0-rc2`, zero solution `sorry`s, standard axioms `propext`, `Quot.sound`, `Classical.choice`). Section **§10.3** (`ShiftedCauchy.lean`, 8 theorems) verifies the shifted-Cauchy trace-mismatch nonsingularity algebra behind `T32` ($`e \le 3`$) and critical `T64` ($`e = 4`$) staircase masks under explicit hypotheses (see §10.4 scope boundaries; `R4`/`M2-DEC` are not covered by Lean); Sections **§10.1–§10.2** (`RatelessMdsBound.lean` & `MatrixPencil.lean`, 19 theorems) are retained verbatim inside the standalone formal proof package.
 
 ---
 
@@ -38,7 +38,7 @@ File: `proofs/serval_v2_bounds/ServalV2Bounds/MatrixPencil.lean`.
 Whenever an $`m \times m`$ linear matrix pencil $`A + X B`$ over a base field $`F`$ is evaluated at an extension element $`\theta \in L`$ whose minimal polynomial has degree $`D \gt m`$, the degree-$`\le m`$ polynomial $`\det(A + X B) \in F[X]`$ cannot vanish at $`\theta`$ unless it is identically zero in $`F[X]`$:
 
 ```math
-m < \deg(\mathrm{minpoly}_F(\theta)) \implies \Big(\det(A + \theta B) = 0 \iff \det(A + X B) = 0 \text{ in } F[X]\Big), \qquad \det(\theta I_f + T) \neq 0 \;\; \forall T \in F^{f \times f}.
+m < \deg(\mathrm{minpoly}_F(\theta)) \implies \Big(\det(A + \theta B) = 0 \iff \det(A + X B) = 0 \text{ in } F[X]\Big), \qquad f < \deg(\mathrm{minpoly}_F(\theta)) \implies \det(\theta I_f + T) \neq 0 \;\; \forall T \in F^{f \times f}.
 ```
 
 | # | Lean Declaration (`ServalV2Bounds.*`) | Result |

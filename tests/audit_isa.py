@@ -196,7 +196,9 @@ ARM64_FORBIDDEN_MNEMONIC_RE = re.compile(
     r"sha1[a-z0-9]*|sha256[a-z0-9]*|sha512[a-z0-9]*|sm3[a-z0-9]*|sm4[a-z0-9]*|"
     r"crc32c?[bhwx]?|ldapu?r(?:s?[bhw])?|stlur[bh]?|"
     r"sdot|udot|usdot|sudot|smmla|ummla|usmmla|bfdot|bfmmla|bfmlal[bt]?|bfcvt|"
-    r"while(?:lo|ls|lt|le|hi|hs|gt|ge)|ptrue|pfalse|rdvl|cnt[bhwd]|addvl|addpl|"
+    r"while(?:lo|ls|lt|le|hi|hs|gt|ge)|ptrue|pfalse|rdvl|cnt[bhwdp]|addvl|addpl|"
+    r"(?:sq|uq)?(?:inc|dec)[bhwd]|setffr|wrffr|rdffr|ptest|punpk(?:hi|lo)|brk[abnp][as]?|"
+    r"cterm(?:eq|ne)|smstart|smstop|zero|"
     r"ld(?:add|clr|eor|set|smax|smin|umax|umin)(?:al|a|l)?[bh]?|"
     r"st(?:add|clr|eor|set|smax|smin|umax|umin)l?[bh]?|"
     r"swp(?:al|a|l)?[bh]?|casp?(?:al|a|l)?[bh]?)$"
@@ -209,7 +211,7 @@ ARM64_BASE_PMULL_RE = re.compile(r"\.8h\b")
 ARM64_FP16_VEC_RE = re.compile(r"\.[48]h\b")
 ARM64_FP16_BASE_CVT = frozenset({"fcvtl", "fcvtl2", "fcvtn", "fcvtn2"})
 ARM64_COMMENT_STRIP_RE = re.compile(r"<[^>]*>|//.*|;.*")
-ARM64_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]{2}(?:\s*[0-9a-fA-F]{2}){3}\s+([A-Za-z][A-Za-z0-9_.]*)(.*)$")
+ARM64_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]{2}(?:\s*[0-9a-fA-F]{2}){3}\s+([A-Za-z.<][A-Za-z0-9_.<>]*)(.*)$")
 
 
 def find_arm64_objdump() -> Optional[str]:
@@ -273,7 +275,8 @@ def audit_arm64_neon_object(obj_path: Path, errors: List[str], verbose: bool) ->
             and mnem not in ARM64_FP16_BASE_CVT
             and bool(ARM64_FP16_VEC_RE.search(operands))
         )
-        if ARM64_FORBIDDEN_MNEMONIC_RE.match(mnem) or ARM64_SVE_REG_RE.search(operands) or bad_pmull or bad_fp16:
+        bad_unknown = mnem in ("<unknown>", ".inst", ".word") or mnem.startswith("<")
+        if bad_unknown or ARM64_FORBIDDEN_MNEMONIC_RE.match(mnem) or ARM64_SVE_REG_RE.search(operands) or bad_pmull or bad_fp16:
             if bad_count < 10:
                 errors.append(
                     f"ARMv8.0-A baseline violation in {obj_path} ({cur_fn}): '{mnem}{rest.rstrip()}'"

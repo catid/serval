@@ -1456,6 +1456,18 @@ typedef serval_status_t (SERVAL_CALL *serval_pin_stream_emit_batch_fn)(
     uint8_t* const*,
     const size_t*,
     serval_stream_repair_header_t*);
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(
+    _Generic(&serval_stream_encoder_emit_repair,
+             serval_pin_stream_emit_fn: 1,
+             default: 0),
+    \"serval_stream_encoder_emit_repair ABI signature mismatch\");
+_Static_assert(
+    _Generic(&serval_stream_encoder_emit_repair_batch,
+             serval_pin_stream_emit_batch_fn: 1,
+             default: 0),
+    \"serval_stream_encoder_emit_repair_batch ABI signature mismatch\");
+#endif
 
 int main(void) {
     serval_pin_stream_emit_fn pin_emit = &serval_stream_encoder_emit_repair;
@@ -1470,6 +1482,7 @@ int main(void) {
     uint8_t fbuf[32];
     serval_stream_repair_header_t rhdr;
     serval_stream_compact_frame_t f_out;
+    serval_stream_decoder_stats_t dstats;
     uint64_t rseq = 0u;
     size_t rwritten = 0u;
     size_t fwritten = 0u;
@@ -1481,9 +1494,48 @@ int main(void) {
 
     if (sizeof(serval_status_t) != 4u || sizeof(serval_tier_t) != 4u || sizeof(serval_isa_t) != 4u) return 1;
     if (sizeof(serval_stream_parity_field_t) != 4u || sizeof(serval_stream_chunk_schedule_t) != 4u) return 2;
+    if (sizeof(serval_stream_compact_frame_kind_t) != 4u) return 30;
+    if (sizeof(serval_stream_compact_frame_t) != 48u ||
+        offsetof(serval_stream_compact_frame_t, kind) != 0u ||
+        offsetof(serval_stream_compact_frame_t, reserved) != 4u ||
+        offsetof(serval_stream_compact_frame_t, source_seq) != 8u ||
+        offsetof(serval_stream_compact_frame_t, repair) != 16u) return 31;
+    if (sizeof(serval_stream_config_t) != sizeof(size_t) + 32u ||
+        offsetof(serval_stream_config_t, packet_bytes) != 0u ||
+        offsetof(serval_stream_config_t, window_size) != sizeof(size_t) ||
+        offsetof(serval_stream_config_t, parity_field) != sizeof(size_t) + 4u ||
+        offsetof(serval_stream_config_t, chunk_schedule) != sizeof(size_t) + 8u ||
+        offsetof(serval_stream_config_t, max_chunk_size) != sizeof(size_t) + 12u ||
+        offsetof(serval_stream_config_t, key_seed) != sizeof(size_t) + 16u ||
+        offsetof(serval_stream_config_t, decoder_history_windows) != sizeof(size_t) + 20u ||
+        offsetof(serval_stream_config_t, decoder_max_active_repairs) != sizeof(size_t) + 24u ||
+        offsetof(serval_stream_config_t, num_threads) != sizeof(size_t) + 28u) return 32;
+    if (sizeof(serval_stream_repair_header_t) != 32u ||
+        offsetof(serval_stream_repair_header_t, win_start) != 0u ||
+        offsetof(serval_stream_repair_header_t, win_end_exclusive) != 8u ||
+        offsetof(serval_stream_repair_header_t, repair_seq) != 16u ||
+        offsetof(serval_stream_repair_header_t, repair_coord) != 24u ||
+        offsetof(serval_stream_repair_header_t, flags) != 28u ||
+        offsetof(serval_stream_repair_header_t, reserved) != 30u) return 33;
+    if (sizeof(serval_stream_decoder_stats_t) != 72u ||
+        offsetof(serval_stream_decoder_stats_t, source_received) != 0u ||
+        offsetof(serval_stream_decoder_stats_t, repairs_received) != 8u ||
+        offsetof(serval_stream_decoder_stats_t, packets_recovered) != 16u ||
+        offsetof(serval_stream_decoder_stats_t, stage1_chunk_cancellations) != 24u ||
+        offsetof(serval_stream_decoder_stats_t, stage2_chunk_cancellations) != 32u ||
+        offsetof(serval_stream_decoder_stats_t, stage3_deg1_peels) != 40u ||
+        offsetof(serval_stream_decoder_stats_t, stage3_dense_cauchy_solves) != 48u ||
+        offsetof(serval_stream_decoder_stats_t, stage3_staircase_pivots) != 56u ||
+        offsetof(serval_stream_decoder_stats_t, singular_holds) != 64u) return 34;
     if (sizeof(serval_v2_options_t) != 160u) return 3;
     if (serval_abi_version() != SERVAL_C_ABI_VERSION) return 4;
-    if (serval_version_string() == NULL || serval_active_isa_name() == NULL) return 5;
+    if (serval_version_string() == NULL || serval_active_isa_name() == NULL ||
+        serval_status_string(SERVAL_STATUS_OK) == NULL ||
+        serval_tier_name(SERVAL_TIER_INVALID) == NULL ||
+        serval_isa_name(serval_active_isa()) == NULL ||
+        serval_host_max_isa_name() == NULL ||
+        serval_isa_supported(SERVAL_ISA_SCALAR) != 1 ||
+        serval_isa_supported(256u) != 0) return 5;
     if (serval_thread_pool_create(2u, &pool) != SERVAL_STATUS_OK || pool == NULL) return 6;
     if (serval_thread_pool_num_threads(pool) != 2u) {
         (void)serval_thread_pool_destroy(pool);
@@ -1496,6 +1548,10 @@ int main(void) {
     scfg.parity_field = SERVAL_STREAM_PARITY_GF16;
     if (serval_stream_encoder_create_with_pool(&scfg, pool, &enc) != SERVAL_STATUS_OK) return 8;
     if (serval_stream_decoder_create_with_pool(&scfg, NULL, NULL, pool, &dec) != SERVAL_STATUS_OK) return 9;
+    if (serval_stream_decoder_set_verify_wire_consistency(dec, 1) != SERVAL_STATUS_OK ||
+        serval_stream_decoder_get_verify_wire_consistency(dec) != 1 ||
+        serval_stream_decoder_set_verify_wire_consistency(dec, 0) != SERVAL_STATUS_OK ||
+        serval_stream_decoder_get_verify_wire_consistency(dec) != 0) return 35;
 
     for (i = 0u; i < 8u; ++i) {
         for (j = 0u; j < 64u; ++j) {
@@ -1512,6 +1568,7 @@ int main(void) {
         fconsumed != fwritten || f_out.kind != SERVAL_STREAM_FRAME_REPAIR) return 14;
     if (serval_stream_decoder_add_repair_packet(dec, &f_out.repair, rep, serval_stream_encoder_repair_wire_bytes(enc)) != SERVAL_STATUS_OK) return 15;
     if (serval_stream_decoder_recovered_count(dec) != 1u) return 16;
+    if (serval_stream_decoder_stats(dec, &dstats) != SERVAL_STATUS_OK || dstats.packets_recovered != 1u) return 36;
     if (serval_stream_decoder_pop_recovered(dec, &rseq, rec, sizeof(rec), &rwritten) != SERVAL_STATUS_OK) return 17;
     if (rseq != 3u || rwritten != 64u || memcmp(rec, src[3], 64u) != 0) return 18;
 

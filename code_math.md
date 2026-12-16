@@ -2,7 +2,7 @@
 
 This document maps the implemented streaming algorithms and mathematical results of the [math_details.md](math_details.md) chapter suite (`docs/math/`, 5-minute overview in [math.md](math.md)) to their C++20/C99 realization: the public API, internal functions, SIMD kernels, wire structures, thresholds, tests, and data files. [math.md](math.md) and the [math_details.md](math_details.md) chapter suite (`docs/math/`) contain the mathematics; this file contains the implementation mapping and engineering details.
 
-**Namespaces.** The primary C++ namespace is `serval` (umbrella header `include/serval.hpp`). `cheetah_rateless` is an unconditional, permanent alias of `serval`. The legacy alias `cheetah` is defined only when both `CHEETAH_RS_H` and `SERVAL_NO_CHEETAH_ALIAS` are undefined; a translation unit that includes Cheetah-RS *after* Serval must define `SERVAL_NO_CHEETAH_ALIAS` (`include/cheetah_rateless/types.hpp`). The module headers `include/serval/{types,tower,dispatch,workspace,thread_pool,stream}.hpp` forward to the implementation headers under `include/cheetah_rateless/`, `include/serval/serval.hpp` forwards to the umbrella, `include/serval/serval_v2_stream.hpp` declares the v2 streaming C++20 API, and `include/serval/serval_c.h` holds the `98`-symbol C99 ABI declarations. Paths below name the implementation headers, where the declarations live.
+**Namespaces.** The primary C++ namespace is `serval` (umbrella header `include/serval.hpp`). `cheetah_rateless` is an unconditional, permanent alias of `serval`. The legacy alias `cheetah` is defined only when both `CHEETAH_RS_H` and `SERVAL_NO_CHEETAH_ALIAS` are undefined; a translation unit that includes Cheetah-RS *after* Serval must define `SERVAL_NO_CHEETAH_ALIAS` (`include/cheetah_rateless/types.hpp`). The module headers `include/serval/{types,tower,dispatch,workspace,thread_pool,stream}.hpp` forward to the implementation headers under `include/cheetah_rateless/`, `include/serval/serval.hpp` forwards to the umbrella, `include/serval.hpp` (`namespace serval::v2`) exposes C++20 aliases over the v2 streaming C99 types/helpers, and `include/serval/serval_c.h` holds the `98`-symbol C99 ABI declarations. Paths below name the implementation headers, where the declarations live.
 
 ---
 
@@ -26,7 +26,7 @@ This document maps the implemented streaming algorithms and mathematical results
 | Theory reference ([Ch 1 §1](docs/math/01-paradigms-and-tower.md#1-causal-streaming-erasure-coding-from-first-principles)) | Code |
 | :--- | :--- |
 | [§1.1–§1.2](docs/math/01-paradigms-and-tower.md#11-streaming-vs-block-erasure-coding) Mode 2 causal subspace-Cauchy streaming | `serval::StreamEncoder` / `serval::StreamDecoder` (`include/cheetah_rateless/stream.hpp`, `src/internal/stream/stream_{encoder,decoder}.cpp`) |
-| [§1.1](docs/math/01-paradigms-and-tower.md#11-streaming-vs-block-erasure-coding) Serval v2 streaming (`R4`/`R6` + `M2-DEC`, `T32`, `T64`) | `include/serval/serval_v2_stream.hpp`, `src/internal/v2_stream/{r4_stream,m2_dec,t32_stream,t64_stream}.cpp` |
+| [§1.1](docs/math/01-paradigms-and-tower.md#11-streaming-vs-block-erasure-coding) Serval v2 streaming (`R4`/`R6` + `M2-DEC`, `T32`, experimental `T64`) | `include/serval/serval_c.h` (`serval::v2` in `include/serval.hpp`), `src/internal/v2_stream/{r4_stream,m2_dec,t32_stream,t64_stream}.cpp` |
 | End-to-end algebraic & differential tests | `tests/test_stream.cpp`, `tests/test_stream_algo_upgrades.cpp`, `tests/test_serval_v2_stream.cpp`, `tests/test_algebraic_theorems.cpp`, `tests/test_fuzz_differential.cpp` |
 | Streaming competitor data | `results/serval_mode2_vs_cauchy.csv`, `results/competitors/mode2_streaming.csv`, `results/serval_v2_benchmarks.csv`, `results/competitors/siamese_progressive_fresh.csv`, `results/competitors/environment.txt` |
 
@@ -169,7 +169,7 @@ where `outer` covers admission buffers, the `ComponentTx` log, and the `Eviction
 
 | Path | Contents |
 | :--- | :--- |
-| `include/serval.hpp`, `include/serval/` | Public umbrella and per-module headers (C++20), `serval_v2_stream.hpp`, and the `98`-symbol C99 ABI header `serval_c.h` |
+| `include/serval.hpp`, `include/serval/` | Public umbrella (`serval.hpp`, incl. `namespace serval::v2`) and per-module headers (C++20), plus the `98`-symbol C99 ABI header `serval_c.h` |
 | `include/cheetah_rateless/` | Declarations: `types.hpp`, `tower.hpp`, `dispatch.hpp`, `workspace.hpp`, `thread_pool.hpp`, `stream.hpp` |
 | `src/internal/core/` | Tower tables, FWHTs, thresholds |
 | `src/internal/kernels/` | Eight SIMD/Scalar backends and runtime dispatch |
@@ -233,7 +233,7 @@ Implemented in `src/internal/poly/locators.cpp` and `src/internal/stream/stream_
 ### 8.2 Pure-Streaming C99 ABI (`98/98` Exports) & ELF / CI Governance
 
 - **Pure-Streaming C99 ABI (`include/serval/serval_c.h`, `src/serval_c.cpp`, `src/serval_c_stream.cpp`, `src/serval_v2_c.cpp`, `cmake/c_api.cmake`):** Exports exactly **`98`** `SERVAL_C_API` functions verified 1-to-1 across header, sources, linker version script, and `tests/audit_isa.py`:
-  - *Common / ISA / Thread Pool (`16` symbols):* `serval_abi_version`, `serval_version_string`, `serval_status_string`, `serval_tier_name`, `serval_isa_*` (8 functions), `serval_has_forced_isa`, and `serval_thread_pool_{create,destroy,thread_count}`.
+  - *Common / ISA / Thread Pool (`16` symbols):* `serval_abi_version`, `serval_version_string`, `serval_status_string`, `serval_tier_name`, `serval_isa_*` (8 functions), `serval_has_forced_isa`, and `serval_thread_pool_{create,destroy,num_threads}`.
   - *v1 Mode 2 Streaming (`67` symbols):* `serval_stream_config_default`, `serval_stream_{encoder,decoder}_*`, `serval_stream_repair_header_*`, `serval_stream_{compact,short,relative}_frame_*`, and `serval_stream_decoder_{set,get}_verify_wire_consistency`.
   - *v2 Streaming (`15` symbols):* `serval_wire_profile_name` plus `14` `serval_stream_v2_*` functions covering `R4`, `T32`, `T64`, and `M2-DEC`.
 - **ELF Purity Auditor & Governance:** `tests/audit_isa.py` parses `CMakeLists.txt` + `cmake/*.cmake` to audit all `20/20` baseline TUs (`0 tzcnt`, `0 f3 0f bc`, `0` VEX/EVEX/BMI/SSSE3/SSE4/AVX/`.init_array`, permitting baseline x86-64 SSE/SSE2), all `13/13` x86-64 SIMD leaves (`0` `.text` COMDAT, `0` weak `FUNC`), `0` Hooks-OFF symbol leaks across `.o`/`.a`/`.so`, exact `98/98` `libserval.so` exports, and `--arm64-obj` ARMv8.0-A NEON purity.

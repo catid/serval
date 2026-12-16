@@ -806,7 +806,7 @@ void test_workspace_and_thread_pool_abuse() {
         }
 
         // Adversarial synchronous ParallelForFn (1-element chunks & reversed chunks)
-        // exercised directly AND through Mode 1 + Mode 2 codecs!
+        // exercised directly AND through Mode 2 codecs!
         {
             AdversarialDispatchCtx ctx_fwd{0u, 8u};
             AdversarialDispatchCtx ctx_rev{0u, 8u};
@@ -1751,11 +1751,11 @@ void test_asymmetric_thread_counts() {
 }
 
 // ============================================================================
-// Section 7: 5,000-Step Stateful Adversarial Fuzz Loop (Mode 1 + Mode 2)
+// Section 7: 2,500-Step Stateful Adversarial Fuzz Loop (Mode 2)
 // ============================================================================
 
 void test_stateful_adversarial_fuzz() {
-    std::printf("[7/11] 5,000-Step Stateful Adversarial Fuzz Loop (2,500 Mode 1 + 2,500 Mode 2)...\n");
+    std::printf("[7/11] 2,500-Step Stateful Adversarial Fuzz Loop (Mode 2)...\n");
 
     const std::vector<IsaLevel> isas = host_supported_isas();
     SplitMix64 rng(0xBADF00D5EEDCAFEull);

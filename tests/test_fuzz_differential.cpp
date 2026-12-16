@@ -3,17 +3,8 @@
 //
 // Seeded Differential ISA & Multi-Core Fuzz Verification Suite:
 //   Forces Scalar, Avx2, and Avx2Gfni via ScopedIsaOverride on identical
-//   deterministic random payloads, asserting 100% bit-exact parity across:
-//   1. Mode 1 (FountainEncoder + FountainDecoder):
-//      - Edge K in {1, 2, 3, 127, 255, 256, 257, 4096, 4097, 16384}
-//        + native Tier-3 smoke checks at K = 65536 and K = 131072
-//      - Odd/large S in {1, 3, 17, 1408, 32768}
-//      - Loss patterns: 0%, 1%, 50%, 99% uniform, 99.95% 1-per-block scattered
-//        up to packet_id = 5,000,000, and e_0 = K all-systematic-lost
-//      - Randomized fuzz matrix across regimes (A Direct, A Residual, B Dense,
-//        C Sparse, B+C Hybrid) + streaming vs bulk parity
-//      - 1 / 8 / 32 / 64-core ThreadPool bit-exact parity
-//   2. Mode 2 (StreamEncoder + StreamDecoder, when CHEETAH_RATELESS_VERIFY_MODE2):
+//   deterministic random payloads, asserting 100% bit-exact parity across
+//   Mode 2 (StreamEncoder + StreamDecoder):
 //      - Long contiguous bursts E = 1..W (incl. E <= 64, E > 64, and E == W)
 //      - Periodic drops crossing seq = 32768 rollover
 //      - Random staggered multi-burst staircases verifying mid-burst early
