@@ -1600,111 +1600,7 @@ void test_wave_c4_public_header_fixes() {
         CHECK((stride % align) == 0u);
     }
 
-    // 2. a63-1 A6: FountainEncoder::emit_repair ByteSpan overloads reject out / out_bytes overlap
-    //    BEFORE touching out or *out_bytes, and accept tightly adjacent non-overlapping storage.
-    {
-        constexpr uint32_t kK = 4u;
-        constexpr size_t kS = 64u;
-        Workspace enc_ws(serval::FountainEncoder::required_workspace_bytes(kK, kS));
-        Workspace scr(serval::FountainEncoder::required_emit_scratch_bytes(kK, kS, 1u));
-        serval::FountainEncoder enc;
-        REQUIRE(enc.reset(kK, kS, enc_ws) == Status::Ok);
-        uint8_t src[kK][kS]{};
-        const uint8_t* sptrs[kK]{};
-        for (uint32_t i = 0u; i < kK; ++i) {
-            for (size_t b = 0u; b < kS; ++b) {
-                src[i][b] = static_cast<uint8_t>((i * 29u + b * 7u + 3u) & 0xFFu);
-            }
-            sptrs[i] = src[i];
-        }
-        REQUIRE(enc.encode_block(sptrs) == Status::Ok);
-        const serval::FountainEncoder& cenc = enc;
-        const size_t wire_len = serval::FountainEncoder::repair_wire_bytes_for_index(kS, kK, 0u);
-        REQUIRE(wire_len == kS);
-
-        // Allocate aligned storage holding both the wire buffer and an overlapping / adjacent size_t.
-        alignas(size_t) uint8_t buf[kS + 2u * sizeof(size_t)]{};
-        std::memset(buf, 0xA5, sizeof(buf));
-        auto* ob_inside = ::new (buf + sizeof(size_t)) size_t{0x12345678u};
-        uint8_t snap[sizeof(buf)]{};
-        std::memcpy(snap, buf, sizeof(buf));
-
-        const serval::ParallelForFn empty_pf{};
-        CHECK(enc.emit_repair(0u, ByteSpan{buf, wire_len}, scr, ob_inside) ==
-              Status::InvalidArgument);
-        CHECK(enc.emit_repair(0u, ByteSpan{buf, wire_len}, scr, ob_inside, empty_pf) ==
-              Status::InvalidArgument);
-        CHECK(cenc.emit_repair(0u, ByteSpan{buf, wire_len}, scr, ob_inside) ==
-              Status::InvalidArgument);
-        CHECK(cenc.emit_repair(0u, ByteSpan{buf, wire_len}, scr, ob_inside, empty_pf) ==
-              Status::InvalidArgument);
-        CHECK(std::memcmp(buf, snap, sizeof(buf)) == 0);
-
-        // Adjacent non-overlapping size_t right at buf + wire_len MUST succeed for all 4 overloads.
-        auto* ob_adj = ::new (buf + wire_len) size_t{0u};
-        uint8_t ref[kS]{};
-        REQUIRE(cenc.emit_repair(0u, ref, scr) == Status::Ok);
-
-        std::memset(buf, 0x33, wire_len);
-        *ob_adj = 0u;
-        CHECK(enc.emit_repair(0u, ByteSpan{buf, wire_len}, scr, ob_adj) == Status::Ok);
-        CHECK(*ob_adj == wire_len && std::memcmp(buf, ref, wire_len) == 0);
-
-        std::memset(buf, 0x33, wire_len);
-        *ob_adj = 0u;
-        CHECK(enc.emit_repair(0u, ByteSpan{buf, wire_len}, scr, ob_adj, empty_pf) == Status::Ok);
-        CHECK(*ob_adj == wire_len && std::memcmp(buf, ref, wire_len) == 0);
-
-        std::memset(buf, 0x33, wire_len);
-        *ob_adj = 0u;
-        CHECK(cenc.emit_repair(0u, ByteSpan{buf, wire_len}, scr, ob_adj) == Status::Ok);
-        CHECK(*ob_adj == wire_len && std::memcmp(buf, ref, wire_len) == 0);
-
-        std::memset(buf, 0x33, wire_len);
-        *ob_adj = 0u;
-        CHECK(cenc.emit_repair(0u, ByteSpan{buf, wire_len}, scr, ob_adj, empty_pf) == Status::Ok);
-        CHECK(*ob_adj == wire_len && std::memcmp(buf, ref, wire_len) == 0);
-
-        // Zero-UB address-wrap & disjointness checks directly on detail::fountain_check_out_bytes_disjoint
-        // (avoids violating C++20 [span.cons]/4 on std::span while testing both out_bytes == nullptr and
-        // non-null out_bytes across ALL builds including _GLIBCXX_DEBUG + UBSan).
-        {
-            const uintptr_t buf_addr = reinterpret_cast<uintptr_t>(buf);
-            const size_t max_no_wrap = std::numeric_limits<uintptr_t>::max() - buf_addr;
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(nullptr, wire_len, nullptr) ==
-                  Status::InvalidArgument);
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(buf, wire_len, nullptr) ==
-                  Status::Ok);
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(buf, wire_len, ob_inside) ==
-                  Status::InvalidArgument);
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(buf, wire_len, ob_adj) ==
-                  Status::Ok);
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(buf, max_no_wrap, nullptr) ==
-                  Status::Ok);
-            if (max_no_wrap < std::numeric_limits<size_t>::max()) {
-                CHECK(serval::detail::fountain_check_out_bytes_disjoint(
-                          buf, max_no_wrap + 1u, nullptr) == Status::InvalidSize);
-                CHECK(serval::detail::fountain_check_out_bytes_disjoint(
-                          buf, max_no_wrap + 1u, ob_adj) == Status::InvalidSize);
-            }
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(
-                      buf, std::numeric_limits<size_t>::max(), nullptr) == Status::InvalidSize);
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(
-                      buf, std::numeric_limits<size_t>::max(), ob_adj) == Status::InvalidSize);
-
-            volatile uintptr_t wrap_raw = std::numeric_limits<uintptr_t>::max() - 1u;
-            const auto* wrap_ptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(wrap_raw));
-            const auto* wrap_ob = reinterpret_cast<const size_t*>(static_cast<uintptr_t>(wrap_raw));
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(wrap_ptr, wire_len, nullptr) ==
-                  Status::InvalidSize);
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(wrap_ptr, wire_len, ob_adj) ==
-                  Status::InvalidSize);
-            CHECK(serval::detail::fountain_check_out_bytes_disjoint(buf, wire_len, wrap_ob) ==
-                  Status::InvalidSize);
-        }
-    }
-
-    // 3. StreamConfig::verify_wire_consistency + StreamDecoder setter/getter
+    // 2. StreamConfig::verify_wire_consistency + StreamDecoder setter/getter
     //    (covers both all-known repair checks and retained duplicate source mismatch 1A).
     {
         StreamConfig def_cfg{};
@@ -1788,39 +1684,7 @@ void test_wave_c4_public_header_fixes() {
         CHECK(std::memcmp(got0, pkt0, sizeof(pkt0)) == 0);
     }
 
-    // 3b. Wave C-4.5 #3.1: FountainDecoder::required_disjoint_decode_block_workspace_bytes
-    //     omits the K*S overlap-staging arena reserved by stateful required_workspace_bytes.
-    {
-        using serval::FountainConfig;
-        using serval::FountainDecoder;
-        CHECK(FountainDecoder::required_disjoint_decode_block_workspace_bytes(0u, 64u) == 0u);
-        CHECK(FountainDecoder::required_disjoint_decode_block_workspace_bytes(8u, 0u) == 0u);
-        FountainConfig bad_cfg{};
-        bad_cfg.parallel_min_slab_bytes = std::numeric_limits<size_t>::max();
-        CHECK(FountainDecoder::required_disjoint_decode_block_workspace_bytes(8u, 64u, bad_cfg) == 0u);
-
-        CHECK(FountainDecoder::required_disjoint_decode_block_workspace_bytes(64u, 1408u, FountainConfig{}, 0u) ==
-              FountainDecoder::required_disjoint_decode_block_workspace_bytes(64u, 1408u, FountainConfig{}, 1u));
-
-        const size_t full_1k = FountainDecoder::required_workspace_bytes(1024u, 1408u, FountainConfig{}, 1u);
-        const size_t disj_1k =
-            FountainDecoder::required_disjoint_decode_block_workspace_bytes(1024u, 1408u, FountainConfig{}, 1u);
-        CHECK(disj_1k > 0u && disj_1k < full_1k);
-        CHECK(full_1k - disj_1k >= size_t{1024u} * 1408u);
-
-        const size_t full_16k = FountainDecoder::required_workspace_bytes(16384u, 65536u, FountainConfig{}, 1u);
-        const size_t disj_16k =
-            FountainDecoder::required_disjoint_decode_block_workspace_bytes(16384u, 65536u, FountainConfig{}, 1u);
-#if SIZE_MAX > UINT32_MAX
-        CHECK(disj_16k > 0u && disj_16k < full_16k);
-        CHECK(full_16k - disj_16k >= size_t{16384u} * 65536u);
-#else
-        // On ILP32, 4 * 16384 * 4 * 16384 == 2^32 overflows size_t -> documented 0 sentinel.
-        CHECK(full_16k == 0u && disj_16k == 0u);
-#endif
-    }
-
-    // 3c. P1-H5: ParallelForFn::run passes prvalue (uint32_t, size_t, size_t) matching
+    // 3. P1-H5: ParallelForFn::run passes prvalue (uint32_t, size_t, size_t) matching
     //     std::is_invocable_v<Fn&, uint32_t, size_t, size_t> across inline AND pooled paths.
     {
         struct RvalueWorkerFn {

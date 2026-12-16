@@ -80,32 +80,22 @@ int main(void) {
     CHECK(strcmp(serval_status_string(SERVAL_STATUS_AUTH_REQUIRED), "UnknownStatus") != 0);
     CHECK(strcmp(serval_status_string(-999), "UnknownStatus") == 0);
 
-    /* 4. Authoritative profile IDs & names. */
+    /* 4. Authoritative streaming profile IDs & names. */
     CHECK(SERVAL_WIRE_V1 == 0u);
     CHECK(SERVAL_WIRE_V2_STREAM_R4 == 1u);
     CHECK(SERVAL_WIRE_V2_STREAM_T32 == 2u);
-    CHECK(SERVAL_WIRE_V2_BLOCK_PC == 3u);
-    CHECK(SERVAL_WIRE_V2_BLOCK_P32 == 4u);
     CHECK(SERVAL_WIRE_V2_STREAM_T64 == 100u);
-    CHECK(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL == 101u);
-    CHECK(SERVAL_WIRE_V2_BLOCK_B32_HEAVY == 102u);
-    CHECK(SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT == 103u);
 
     CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V1), "V1") == 0);
     CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_STREAM_R4), "V2_STREAM_R4") == 0);
     CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_STREAM_T32), "V2_STREAM_T32") == 0);
-    CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_BLOCK_PC), "V2_BLOCK_PC") == 0);
-    CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_BLOCK_P32), "V2_BLOCK_P32") == 0);
     CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_STREAM_T64), "V2_STREAM_T64") == 0);
-    CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL), "V2_BLOCK_CAUCHY_SMALL") == 0);
-    CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_BLOCK_B32_HEAVY), "V2_BLOCK_B32_HEAVY") == 0);
-    CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT), "V2_BLOCK_CAUCHY32_EXACT") == 0);
+    CHECK(strcmp(serval_wire_profile_name(3u), "UnknownProfile") == 0);
     CHECK(strcmp(serval_wire_profile_name(9999u), "UnknownProfile") == 0);
 
     /* 5. SERVAL_WIRE_V1 rejected with INVALID_ARGUMENT across all *_v2_* entry points. */
     CHECK(serval_stream_v2_config_default(NULL, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_INVALID_ARGUMENT);
     CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V1) == SERVAL_STATUS_INVALID_ARGUMENT);
-    CHECK(serval_fountain_v2_config_default(&opts, SERVAL_WIRE_V1) == SERVAL_STATUS_INVALID_ARGUMENT);
     memset(&opts, 0, sizeof(opts));
     opts.struct_size = (uint32_t)sizeof(opts);
     opts.abi_version = SERVAL_C_ABI_VERSION;
@@ -114,9 +104,6 @@ int main(void) {
     CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &ws_bytes) == SERVAL_STATUS_INVALID_ARGUMENT);
     CHECK(serval_stream_v2_encoder_create(&opts, NULL, 0u, &enc) == SERVAL_STATUS_INVALID_ARGUMENT);
     CHECK(serval_stream_v2_decoder_create(&opts, NULL, 0u, &dec) == SERVAL_STATUS_INVALID_ARGUMENT);
-    CHECK(serval_fountain_v2_workspace_bytes(&opts, &ws_bytes) == SERVAL_STATUS_INVALID_ARGUMENT);
-    CHECK(serval_fountain_v2_encode_block(&opts, NULL, NULL, NULL, 0u, NULL, 0u) == SERVAL_STATUS_INVALID_ARGUMENT);
-    CHECK(serval_fountain_v2_decode_block(&opts, NULL, NULL, 0u, NULL, NULL, 0u) == SERVAL_STATUS_INVALID_ARGUMENT);
 
     /* 6. Exact frozen stream_v2_config_default values for R4 and T32,
      *    and canonical config_default -> {encoder,decoder}_workspace_bytes (P1-2)
@@ -187,19 +174,10 @@ int main(void) {
     CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T64) == SERVAL_STATUS_UNSUPPORTED);
 #endif
 
-    /* 8. Fountain v2 stub vs enabled behavior. */
-#if !defined(SERVAL_ENABLE_V2_FOUNTAIN) || !SERVAL_ENABLE_V2_FOUNTAIN
-    CHECK(serval_fountain_v2_config_default(&opts, SERVAL_WIRE_V2_BLOCK_PC) == SERVAL_STATUS_UNSUPPORTED);
-    opts.profile = SERVAL_WIRE_V2_BLOCK_PC;
-    CHECK(serval_fountain_v2_workspace_bytes(&opts, &ws_bytes) == SERVAL_STATUS_UNSUPPORTED);
-    CHECK(serval_fountain_v2_encode_block(&opts, NULL, NULL, NULL, 0u, NULL, 0u) == SERVAL_STATUS_UNSUPPORTED);
-    CHECK(serval_fountain_v2_decode_block(&opts, NULL, NULL, 0u, NULL, NULL, 0u) == SERVAL_STATUS_UNSUPPORTED);
-#endif
-
-    /* 9. NULL-safe destroy calls. */
+    /* 8. NULL-safe destroy calls. */
     serval_stream_v2_encoder_destroy(NULL);
     serval_stream_v2_decoder_destroy(NULL);
 
-    printf("SERVAL V2 C99 ABI TEST PASSED (sizeof=160, ISA_AUTO=UINT32_MAX, 5 statuses, 219-sym ABI)\n");
+    printf("SERVAL V2 C99 ABI TEST PASSED (sizeof=160, ISA_AUTO=UINT32_MAX, 5 statuses, 98-sym ABI)\n");
     return 0;
 }

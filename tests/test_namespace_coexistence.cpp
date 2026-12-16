@@ -27,9 +27,6 @@ static_assert(!std::is_same_v<cheetah::Workspace, serval::Workspace>,
               "the user's own namespace cheetah must stay untouched");
 static_assert(std::is_same_v<cheetah_rateless::Workspace, serval::Workspace>);
 static_assert(std::is_same_v<cheetah_rateless::IsaLevel, serval::IsaLevel>);
-#if __has_include("cheetah_rateless/fountain.hpp")
-static_assert(std::is_same_v<cheetah_rateless::FountainEncoder, serval::FountainEncoder>);
-#endif
 #if __has_include("cheetah_rateless/stream.hpp")
 static_assert(std::is_same_v<cheetah_rateless::StreamDecoder, serval::StreamDecoder>);
 #endif

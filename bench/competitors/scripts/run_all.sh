@@ -2,12 +2,12 @@
 set -euo pipefail
 
 # Reproducible end-to-end build, memcmp verification gate, and serial benchmark
-# execution script for all serval competitor baselines.
+# execution script for Serval streaming competitor baselines (siamese,
+# CauchyCaterpillar, swif-codec).
 #
 # Usage:
-#   ./run_all.sh [--verify-only] [--skip-build] [--only all|mode1|mode2|fixed]
-#                [--mc-trials N] [--build-dir DIR] [--results-dir DIR]
-#   (Note: --only mode1 includes Mode 1 Monte Carlo.)
+#   ./run_all.sh [--verify-only] [--skip-build] [--only all|mode2]
+#                [--build-dir DIR] [--results-dir DIR]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -18,9 +18,7 @@ RESULTS_DIR="$REPO_ROOT/results/competitors"
 
 VERIFY_ONLY=0
 SKIP_BUILD=0
-ONLY_SUITE="all"
-MC_TRIALS=10000
-MC_TRIALS_SET=0
+ONLY_SUITE="mode2"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -29,9 +27,6 @@ while [[ $# -gt 0 ]]; do
         --only)
             if [[ $# -lt 2 ]]; then echo "ERROR: --only requires a value" >&2; exit 2; fi
             ONLY_SUITE="$2"; shift 2 ;;
-        --mc-trials)
-            if [[ $# -lt 2 ]]; then echo "ERROR: --mc-trials requires a value" >&2; exit 2; fi
-            MC_TRIALS="$2"; MC_TRIALS_SET=1; shift 2 ;;
         --build-dir)
             if [[ $# -lt 2 ]]; then echo "ERROR: --build-dir requires a value" >&2; exit 2; fi
             BUILD_DIR="$2"; shift 2 ;;
@@ -42,47 +37,28 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$VERIFY_ONLY" -eq 1 && "$MC_TRIALS_SET" -eq 0 ]]; then
-    MC_TRIALS=100
-fi
-
 case "$ONLY_SUITE" in
-    all|mode1|mode2|fixed) ;;
-    *) echo "ERROR: Invalid --only value '$ONLY_SUITE' (expected: all|mode1|mode2|fixed)" >&2; exit 2 ;;
+    all|mode2) ;;
+    *) echo "ERROR: Invalid --only value '$ONLY_SUITE' (expected: all|mode2)" >&2; exit 2 ;;
 esac
-
-if ! [[ "$MC_TRIALS" =~ ^[1-9][0-9]*$ ]] || (( ${#MC_TRIALS} > 8 )) || (( MC_TRIALS > 10000000 )); then
-    echo "ERROR: Invalid --mc-trials value '$MC_TRIALS' (expected integer 1..10000000)" >&2
-    exit 2
-fi
-
-RESOLVED_DEFAULT_BUILD_DIR="$(realpath -m "$DEFAULT_BUILD_DIR")"
-RESOLVED_BUILD_DIR="$(realpath -m "$BUILD_DIR")"
-if [[ "$SKIP_BUILD" -eq 0 && "$RESOLVED_BUILD_DIR" != "$RESOLVED_DEFAULT_BUILD_DIR" ]]; then
-    echo "ERROR: Custom --build-dir '$BUILD_DIR' requires --skip-build because bench/competitors/raptorq_ffi/Cargo.toml resolves raptorq relative to '$DEFAULT_BUILD_DIR/deps/raptorq'." >&2
-    exit 2
-fi
 
 mkdir -p "$BUILD_DIR" "$RESULTS_DIR"
 
-# Step 1 & 2: Fetch deps and configure/build unified competitor targets in Release
+# Step 1 & 2: Fetch streaming deps and configure/build Mode 2 competitor targets in Release
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     "$SCRIPT_DIR/fetch_deps.sh" "$BUILD_DIR"
-    echo "=== Configuring unified competitor build in $BUILD_DIR ==="
+    echo "=== Configuring streaming competitor build in $BUILD_DIR ==="
     cmake -S "$COMP_DIR" -B "$BUILD_DIR" \
         -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCOMPETITOR_DEPS_DIR="$BUILD_DIR/deps" \
-        -DCOMPETITOR_TOOLS_DIR="$BUILD_DIR/tools" \
-        -DCHEETAH_SOURCE_DIR=/home/catid/cheetah \
-        -DLEOPARD_SOURCE_DIR=/home/catid/leopard
-    echo "=== Building all competitor benchmark targets ==="
+        -DCOMPETITOR_DEPS_DIR="$BUILD_DIR/deps"
+    echo "=== Building streaming competitor benchmark targets ==="
     cmake --build "$BUILD_DIR" -j"$(nproc)"
 fi
 
 find_bin() {
     local name="$1"
-    for p in "$BUILD_DIR/$name" "$BUILD_DIR/mode1/$name" "$BUILD_DIR/mode2/$name" "$BUILD_DIR/fixed/$name"; do
+    for p in "$BUILD_DIR/$name" "$BUILD_DIR/mode2/$name"; do
         if [[ -x "$p" ]]; then
             echo "$p"
             return 0
@@ -102,12 +78,7 @@ require_bin() {
 }
 
 # Step 3: Mandatory fast memcmp verification gate across EVERY required binary
-case "$ONLY_SUITE" in
-    all)   VERIFY_BINS=(bench_wirehair bench_raptorq bench_fecal bench_siamese bench_ccat bench_swif bench_cheetah bench_leopard bench_isal) ;;
-    mode1) VERIFY_BINS=(bench_wirehair bench_raptorq bench_fecal) ;;
-    mode2) VERIFY_BINS=(bench_siamese bench_ccat bench_swif) ;;
-    fixed) VERIFY_BINS=(bench_cheetah bench_leopard bench_isal) ;;
-esac
+VERIFY_BINS=(bench_siamese bench_ccat bench_swif)
 
 echo "=== Running mandatory --verify-only memcmp gate (${#VERIFY_BINS[@]} required binaries) ==="
 VERIFIED_COUNT=0
@@ -134,7 +105,7 @@ if [[ "$MISSING_COUNT" -gt 0 || "$FAILED_COUNT" -gt 0 || "$VERIFIED_COUNT" -eq 0
 fi
 
 if [[ "$VERIFY_ONLY" -eq 1 ]]; then
-    echo "=== --verify-only PASSED (${VERIFIED_COUNT}/${#VERIFY_BINS[@]} required competitors verified) ==="
+    echo "=== --verify-only PASSED (${VERIFIED_COUNT}/${#VERIFY_BINS[@]} required streaming competitors verified) ==="
     exit 0
 fi
 
@@ -146,86 +117,33 @@ fi
     echo "cpu_cores=$(nproc)"
     echo "kernel=$(uname -srm)"
     echo "gxx=$(g++ --version | head -n 1)"
-    if [[ -x "$BUILD_DIR/tools/rust-1.93.0/bin/rustc" ]]; then
-        echo "rustc=$("$BUILD_DIR/tools/rust-1.93.0/bin/rustc" --version)"
-    else
-        echo "rustc=$(rustc --version)"
-    fi
-    for d in wirehair raptorq fecal siamese CauchyCaterpillar swif-codec; do
+    for d in siamese CauchyCaterpillar swif-codec; do
         if [[ -d "$BUILD_DIR/deps/$d/.git" ]]; then
             echo "commit_${d}=$(git -C "$BUILD_DIR/deps/$d" rev-parse --short HEAD)"
         fi
     done
-    echo "commit_cheetah=$(git -C /home/catid/cheetah rev-parse --short HEAD 2>/dev/null || echo unknown)"
-    echo "commit_leopard=$(git -C /home/catid/leopard rev-parse --short HEAD 2>/dev/null || echo unknown)"
 } > "$RESULTS_DIR/environment.txt"
 
-# Step 5: Run full benchmark matrix SERIALLY (zero cross-benchmark contention!)
-if [[ "$ONLY_SUITE" == "all" || "$ONLY_SUITE" == "mode1" ]]; then
-    echo "=== Running Mode 1 (Block Fountain) Matrix ==="
-    rm -f "$RESULTS_DIR/mode1_fountain.csv" "$RESULTS_DIR/mode1_montecarlo.csv"
-    bin="$(require_bin bench_wirehair)"
-    echo "  -> bench_wirehair (matrix + ${MC_TRIALS}-trial Monte Carlo)"
-    "$bin" --out "$RESULTS_DIR/mode1_fountain.csv" \
-           --mc-out "$RESULTS_DIR/mode1_montecarlo.csv" --mc-trials "$MC_TRIALS"
-    bin="$(require_bin bench_raptorq)"
-    echo "  -> bench_raptorq (matrix + ${MC_TRIALS}-trial Monte Carlo)"
-    "$bin" --out "$RESULTS_DIR/mode1_fountain.csv" --append \
-           --mc-out "$RESULTS_DIR/mode1_montecarlo.csv" --mc-append --mc-trials "$MC_TRIALS"
-    bin="$(require_bin bench_fecal)"
-    echo "  -> bench_fecal (matrix)"
-    "$bin" --out "$RESULTS_DIR/mode1_fountain.csv" --append
-    echo "=== Running Mode 1 Streaming-File Delivery Competitor Suite ==="
-    rm -f "$RESULTS_DIR/competitor_streaming_file.csv"
-    bin="$(require_bin bench_wirehair)"
-    "$bin" --streaming-file-only --streaming-file-out "$RESULTS_DIR/competitor_streaming_file.csv"
-    bin="$(require_bin bench_raptorq)"
-    "$bin" --streaming-file-only --streaming-file-out "$RESULTS_DIR/competitor_streaming_file.csv" --streaming-file-append
-fi
+# Step 5: Run full streaming benchmark matrix SERIALLY (zero cross-benchmark contention!)
+echo "=== Running Mode 2 (Causal Sliding-Window Streaming) Matrix ==="
+rm -f "$RESULTS_DIR/mode2_streaming.csv"
+first=1
+for b in bench_siamese bench_ccat bench_swif; do
+    bin="$(require_bin "$b")"
+    echo "  -> $b"
+    if [[ "$first" -eq 1 ]]; then
+        "$bin" --out "$RESULTS_DIR/mode2_streaming.csv"
+        first=0
+    else
+        "$bin" --out "$RESULTS_DIR/mode2_streaming.csv" --append
+    fi
+done
 
-if [[ "$ONLY_SUITE" == "all" || "$ONLY_SUITE" == "mode2" ]]; then
-    echo "=== Running Mode 2 (Causal Sliding-Window Streaming) Matrix ==="
-    rm -f "$RESULTS_DIR/mode2_streaming.csv"
-    first=1
-    for b in bench_siamese bench_ccat bench_swif; do
-        bin="$(require_bin "$b")"
-        echo "  -> $b"
-        if [[ "$first" -eq 1 ]]; then
-            "$bin" --out "$RESULTS_DIR/mode2_streaming.csv"
-            first=0
-        else
-            "$bin" --out "$RESULTS_DIR/mode2_streaming.csv" --append
-        fi
-    done
-    echo "=== Running Mode 2 Progressive ('CauchyCaterpillar Mode') Competitor Suite ==="
-    rm -f "$RESULTS_DIR/competitor_progressive_m2.csv"
-    bin="$(require_bin bench_ccat)"
-    "$bin" --progressive-only --progressive-out "$RESULTS_DIR/competitor_progressive_m2.csv"
-    bin="$(require_bin bench_siamese)"
-    "$bin" --progressive-only --progressive-out "$RESULTS_DIR/competitor_progressive_m2.csv" --progressive-append
-fi
+echo "=== Running Mode 2 Progressive ('CauchyCaterpillar Mode') Competitor Suite ==="
+rm -f "$RESULTS_DIR/competitor_progressive_m2.csv"
+bin="$(require_bin bench_ccat)"
+"$bin" --progressive-only --progressive-out "$RESULTS_DIR/competitor_progressive_m2.csv"
+bin="$(require_bin bench_siamese)"
+"$bin" --progressive-only --progressive-out "$RESULTS_DIR/competitor_progressive_m2.csv" --progressive-append
 
-if [[ "$ONLY_SUITE" == "all" || "$ONLY_SUITE" == "fixed" ]]; then
-    echo "=== Running Fixed-Rate MDS Ceiling ('Rateless Tax') Matrix ==="
-    rm -f "$RESULTS_DIR/fixed_rate_mds.csv"
-    first=1
-    for b in bench_cheetah bench_leopard bench_isal; do
-        bin="$(require_bin "$b")"
-        echo "  -> $b"
-        if [[ "$first" -eq 1 ]]; then
-            "$bin" --out "$RESULTS_DIR/fixed_rate_mds.csv"
-            first=0
-        else
-            "$bin" --out "$RESULTS_DIR/fixed_rate_mds.csv" --append
-        fi
-    done
-fi
-
-# Step 6: Generate SUMMARY.md (only for complete --only all runs so partial suites never mix stale CSVs)
-if [[ "$ONLY_SUITE" == "all" && -f "$SCRIPT_DIR/summarize_results.py" ]]; then
-    python3 -B "$SCRIPT_DIR/summarize_results.py" "$RESULTS_DIR" "$RESULTS_DIR/SUMMARY.md"
-elif [[ "$ONLY_SUITE" != "all" ]]; then
-    echo "=== Partial suite '--only $ONLY_SUITE' complete (skipping full 4-CSV SUMMARY.md generation) ==="
-fi
-
-echo "=== Competitor benchmarks complete! Results in $RESULTS_DIR ==="
+echo "=== Streaming competitor benchmarks complete! Results in $RESULTS_DIR ==="

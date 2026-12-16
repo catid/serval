@@ -47,7 +47,7 @@ func (st *threadPoolState) finalize() {
 // simultaneously without Go-side serialization. Calling Close() while attached
 // codec handles remain alive is memory-safe (C keeps workers alive until the
 // last attached handle closes), and Close() waits for any in-flight synchronous
-// borrowed call (Emit*Const*, FountainDecodeBlock*, New*WithPool) to return
+// borrowed call (New*WithPool) to return
 // before releasing the caller's pool reference. Always call Close() when done.
 type ThreadPool struct {
 	state *threadPoolState

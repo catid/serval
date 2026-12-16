@@ -661,12 +661,7 @@ const char* wire_profile_name_impl(serval_wire_profile_t profile) noexcept {
         case SERVAL_WIRE_V1:                      return "V1";
         case SERVAL_WIRE_V2_STREAM_R4:            return "V2_STREAM_R4";
         case SERVAL_WIRE_V2_STREAM_T32:           return "V2_STREAM_T32";
-        case SERVAL_WIRE_V2_BLOCK_PC:             return "V2_BLOCK_PC";
-        case SERVAL_WIRE_V2_BLOCK_P32:            return "V2_BLOCK_P32";
         case SERVAL_WIRE_V2_STREAM_T64:           return "V2_STREAM_T64";
-        case SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL:   return "V2_BLOCK_CAUCHY_SMALL";
-        case SERVAL_WIRE_V2_BLOCK_B32_HEAVY:      return "V2_BLOCK_B32_HEAVY";
-        case SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT: return "V2_BLOCK_CAUCHY32_EXACT";
         default:                                  return "UnknownProfile";
     }
 }
@@ -764,11 +759,6 @@ serval_status_t validate_stream_options(const serval_v2_options_t* opts,
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (opts->k != 0u) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-
-    // Stateful stream_v2_* rejects BORROW_SOURCE | BORROW_REPAIR.
-    if ((opts->flags & (SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR)) != 0u) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
 

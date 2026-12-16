@@ -1,53 +1,44 @@
 # Chapter 8: Empirical Calibration, Impossibility Bounds & Primary References
 
-[← Ch. 7b: v1 Mode 2 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Pencils & Streaming →](09-block-pencil-and-streaming-v2.md)
+[← Ch. 7b: v1 Mode 2 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Streaming →](09-serval-v2-streaming.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** The six Threadripper 9980X (Zen 5) calibration experiments fixing Serval v1 dispatch crossovers, the v1 optimization ledger, the expanded v1 + v2 algebraic impossibility bounds and barriers (including constant-read rateless MDS impossibility, matrix-pencil rank equivalence, and shifted-Cauchy trace mismatch formalized in **[Ch. 10](10-serval-v2-formal-proofs.md)**), and complete bibliographic references.
+> **What you'll learn in this chapter:** The Threadripper 9980X (Zen 5) calibration experiments fixing Serval's streaming dispatch crossovers, the streaming optimization ledger, the algebraic bounds governing causal streaming and shifted-Cauchy burst decoding (formalized in **[Ch. 10](10-serval-v2-formal-proofs.md)**), and complete bibliographic references.
 
 ---
 
 ## 6. Empirical Calibration and Optimization Ledger
 
-The v1 dispatch thresholds in §3–§5 were calibrated on an idle 64-core AMD Ryzen Threadripper 9980X (Zen 5; 8 CCDs of 8 cores; 32 MiB L3/CCD; 1 MiB L2 and 48 KiB L1d/core). Raw logs and threshold definitions live in [code_math.md §6](../../code_math.md#6-calibration-data-and-provenance).
+The streaming dispatch thresholds were calibrated on an idle 64-core AMD Ryzen Threadripper 9980X (Zen 5; 8 CCDs of 8 cores; 32 MiB L3/CCD; 1 MiB L2 and 48 KiB L1d/core). Raw logs and threshold definitions live in [code_math.md §5](../../code_math.md#5-calibration-data-and-provenance).
 
-### 6.1 The Six Calibration Experiments
+### 6.1 Streaming Calibration Experiments
 
 | Exp | Question | Result and Adopted Rule |
 | :---: | :--- | :--- |
 | 1 | v1 Mode 2 parity field & anchor placement at $`B_p = 16`$ (`13.8 M` trials) | Keep two-plane $`\mathbb{F}_{2^{16}}`$ default with keyed period-unique anchors: `57 / 2.7 M` staggered stalls at $`+0`$, `0 / 2.7 M` with $`+1`$ covering repair (`16 / 900 k` continuous at $`+0`$, `0 / 900 k` at $`+1`$). $`\mathbb{F}_{2^{32}}`$ option had `0 / 2.7 M` staggered and `0 / 900 k` continuous at $`+0`$. |
-| 2 | Non-power-of-two $`K`$: dyadic Newton vs. pruned size-$`T`$ IFFT | Calibration only: dyadic wins for $`\mathrm{popcount}(K) \le 2`$ (`1.05–1.57x`); pruned transform wins by `1.22–5.76x` for $`\mathrm{popcount}(K) \ge 4`$. |
 | 3 | Conjugate-orbit additive FFT vs. $`\Phi_{16}`$ / $`\Phi_{32}`$ | Disable orbit FFT: $`\Phi_{16}/\Phi_{32}`$ is `1.54–2.56x` (Tier 2) and `3.33–4.75x` (Tier 3) faster because orbit folding took `43.8–80.3%` of wall time. |
-| 4 | v1 Mode 1 decode crossovers (A-direct, A-residual, B) | A-direct for $`1 \le e_0 \le \tau_{\mathrm{direct}}`$ (`8 / 16 / 32` at $`K = 1\text{K}/4\text{K}/16\text{K}`$, $`S = 1408`$ B); A-residual beat B by `1.05–4.47x` across residual-band cells (at most 2 touched blocks). |
 | 5 | v1 Mode 2 schedule: flat 256-chunk ring vs. dyadic ramp `16..1024` | Flat schedule default with effective chunk cap $`16`$ ($`W \le 128`$) and $`\max(16, \min(g_{\mathrm{cfg}}, \mathrm{clamp}(2^{\lfloor \log_2 \lfloor W/4 \rfloor \rfloor}, 64, 256)))`$ ($`W \ge 129`$): `+24%` to `+76%` throughput and `13–58x` lower source-add p99. |
 | 6 | Multi-core CCD partitioning & row-stride padding | Thread caps by footprint (`1 / 8 / 16 / 32 / 64`); barrier-free column slabs win at $`S = 64`$ KiB (`3.32–4.07x`), quarter-plane coset blocks win at MTU (`2.83–6.74x`). Adding `64 B` to 1 KiB-multiple strides eliminates set aliasing (`2.5–12x` at $`S = 65{,}536`$). |
 
-### 6.2 Optimization Ledger
+### 6.2 Streaming Optimization Ledger
 
-| Optimization | Mechanism | Modeled, Projected, or Measured Effect |
+| Optimization | Mechanism | Modeled or Measured Effect |
 | :--- | :--- | :--- |
-| Tier-3 subfield locators | Thms. 4.3A–B, two-block FWHT linearity, 3-log scalar arithmetic | *Measured, 1T, $`S = 1408`$ B, 50%:* decode `606.3 -> 166.9 / 128.8` ms (`3.63x / 4.71x`) at $`K = 65{,}536`$; `4229.6 -> 782.3 / 665.1` ms (`5.41x / 6.36x`) at $`K = 262{,}144`$. |
-| Mask-geometry partition & sparse tree | §4.4 modeled search, 8-pt leaves, copy-free merge | *Modeled:* `2.2–10x` fewer ops and `27.7 GB` less XOR traffic at $`K = 65{,}536`$, 99% loss. |
-| Two-sided coset-compressed Cauchy | Thm. 5.3 | *Modeled ops:* `8.0x / 12.8x / 15.1x` at $`E = 64 / 256 / 1024`$. |
+| Two-sided coset-compressed Cauchy | Thm. 5.3 | *Modeled ops:* `8.0x / 12.8x / 15.1x` fewer payload MACs at $`E = 64 / 256 / 1024`$. |
 | Single-read weighted fold | Thm. 5.2 | *Modeled traffic:* `2.65x` (`720 -> 272` rows/chunk; `38.5 MiB` saved at $`W = 16{,}384`$). |
-| Additive epoch rebase & straddling decode | Thms. 4.3C, 4.4, 4.4b, 4.6, Lem. 4.4c, Prop. 4.7 | *Pre-integration prototype, 1T, $`S = 1408`$ B:* `2.05–2.20x` emission near $`4 \times 10^9`$; straddling locator `4.5–14.7x` faster, total decode `1.4–3.25x` faster. |
+| Folded odd-DFT + moving-origin Horner moments (`R4`) | Ch. 9 §9.3 | *Measured (`AVX-512+GFNI`, `1,408 B`):* `380 ns` (`W = 128`), `691 ns` (`W = 1,024`), `1.15 us` (`W = 4,096`) emit `p50` (`2.71x–11.19x` faster than Siamese). |
+| Factored shifted-Cauchy inverse + SIMD transpose (`T32`/`T64`) | Ch. 9 §9.4 | *Measured (`AVX-512+GFNI`, `64 B`):* `120–160 ns` emit `p50` and `170–461 ns` burst decode in `29.4–37.7 KiB` RAM. |
 
-### 6.3 Fundamental Impossibility Bounds and Algebraic Limits
+### 6.3 Fundamental Algebraic Limits
 
-Ten mathematical bounds and barriers govern Serval v1 and v2:
+Key mathematical bounds governing Serval's streaming architecture:
 
 | Limit | Proven Bound or Algebraic Barrier | Consequence |
 | :--- | :--- | :--- |
-| **Constant-read low-RAM rateless MDS impossibility** (Lean Thm. 10.1) | *Proven bound (linear & nonlinear):* Storing $`M`$ cells with $`\le d`$ predetermined reads/repair and guaranteed $`(K + t)`$-subset recovery forces $`R \binom{K - 1}{d} \le (K + t - 1)\binom{M}{d}`$ (exact `+0` linear ceilings: $`R \le 2{,}003 / 6{,}556 / 26{,}626 / 123{,}871`$ at $`K = 1\text{K}/4\text{K}/16\text{K}/64\text{K}`$). | Proves constant-read fountains (`BLOCK_PC`/`P32`) cannot be unconditionally exact MDS over $`2^{32}`$ repairs; v1 Mode 1 achieves exact MDS via dense transforms, while v2 achieves constant-read speed via conditional-rank $`\mathbb{F}_{2^{64}}`$ pencils. |
-| **Matrix-pencil rank equivalence** (Lean §10.2) | *Proven bound:* Over $`L / F`$ with $`\deg(\mathrm{minpoly}_F(\theta)) = D \gt f`$, $`\det(A + \theta B) = 0 \iff \det(A + X B) = 0`$ in $`F[X]`$ and $`\det(\theta I_f + T) \ne 0`$ for all $`T \in F^{f \times f}`$. | Guarantees zero algebraic rank loss when lifting binary $`f \le 48 \lt 64`$ Krylov pencils into $`\mathbb{F}_{2^{64}}`$. |
 | **Shifted-Cauchy trace-mismatch nonsingularity** (Lean §10.3) | *Proven bound:* When $`[X^{D-1}]\mu_T`$ lies outside the additive label subgroup $`W`$, cleared-determinant degree $`\le D`$ staircases with $`\deg P_M \lt D`$ or trace mismatch $`[P_M]_{D-1} \ne [P_M]_D [\mu_T]_{D-1}`$ are unconditionally nonsingular. | Certifies all 30 `T32` ($`e \le 3, D = 4`$) staircases and all 3 critical degree-8 `T64` ($`e = 4, D = 8`$) masks; binary flag rank remains a separate check. |
-| **Exact-MDS support & $`K`$-cell probe bound** | *Proven bound:* Every systematic exact-MDS repair has weight $`K`$; $`K`$ stored cells force mean probes $`\bar{t} \ge K(1 - (K - 1)/R)`$. | Sublinear isolated random-repair queries require redundant preprocessing ($`M \gt K`$, realized on finite band $`2^9 \le T \le 2^{16}`$ by Thm. 4.8). |
-| **Sharp deterministic $`h`$-packet overhead frontier** | *Proven bound (assuming an exact $`(K + h)`$-recoverable code exists over a sufficiently large field):* Allowing guaranteed recovery from any $`K + h`$ of $`K + R`$ packets lowers minimum mean and worst-case source weights only to $`K(1 - h/R)`$ and $`K - \lfloor K h / R \rfloor`$. | Over $`2^{32}`$ repairs, small deterministic overhead $`h`$ leaves nearly every row dense and cannot buy LT sparsity. |
-| **Gray-code epoch non-sparsity & gate rank** | *Proven bound:* For $`N = 2^m \le 65{,}536`$ and $`b \notin \mathbb{F}_{2^{16}}`$, $`U_b`$ has $`3^m`$ nonzeros and non-subfield gate rank $`N / 2`$. | Epoch reordering cannot make translation sparse; smoothing relies on incremental pacing (§4.9.1). |
-| **Unstructured 99% scattered-loss barrier** | *Algorithmic/empirical barrier:* Algebraic subproduct trees take $`O(K \log^2 K)`$ on unstructured 99% loss; aligned 4-point fibers occur with probability $`10^{-8}`$. | v1 optimizes scattered loss via spectral supernodes & ragged partitioning (§4.9.3); v2 `BLOCK_PC`/`P32` provide $`O(\bar{d})`$ scattered-loss speed. |
 | **Staggered v1 Mode 2 permutation limit** | *Proven bound:* Nested 3-erasure supports in $`\mathbb{F}_{2^{16}}`$ admit 8,128–8,256 bad early-row pairs per later anchor by Weil's Kloosterman bound ([Weil, 1948](#ref-weil1948)). | Stage-3c rank detection remains necessary under arbitrary skipped repairs. |
-| **Short-payload horizon limit** | *Proven bound:* Shortening any exact-MDS code over alphabet $`A = 2^{8S}`$ to dimension 2 gives $`n \le A + K - 1`$ ($`K \ge 2`$). | Unpadded 1–3 B packets cannot sustain a $`2^{32}`$ MDS horizon without framing/padding (Thm. 4.1). |
-| **Online materialization & $`K`$-packet integrity limits** | *Proven bound:* Materializing $`E`$ missing MDS packets costs $`\Omega(E S)`$ writes; any $`K`$ unrestricted MDS symbols biject onto messages. | Deterministic single-symbol detection requires $`K + 1`$ packets (Thm. 4.9); Byzantine integrity requires a cryptographic MAC. |
+| **Online materialization & cryptographic integrity limits** | *Proven bound:* Materializing $`E`$ missing packets costs $`\Omega(E S)`$ writes; linear erasure codes cannot authenticate hostile payloads without a cryptographic MAC. | Unauthenticated relative framing fails closed unless wrapped in an explicit authenticated transport anchor; Byzantine integrity requires a cryptographic MAC. |
+| **Archived block-coding bounds** (Lean §10.1–§10.2) | *Proven bounds:* Constant-read MDS ceiling $`R \binom{K - 1}{d} \le (K + t - 1)\binom{M}{d}`$ and matrix-pencil rank equivalence for $`f \lt \deg(\mathrm{minpoly}_F(\theta))`$. | Retained verbatim inside the self-contained 27-theorem `proofs/serval_v2_bounds/` Lean 4 suite ([Ch. 10](10-serval-v2-formal-proofs.md)). |
 
 ---
 
@@ -76,8 +67,8 @@ Ten mathematical bounds and barriers govern Serval v1 and v2:
 
 ## 8. Implementation Mapping
 
-The v1 theorems and algorithms across Chapters 1–8 map to C++20/C99 sources in **[code_math.md](../../code_math.md)**; v2 profiles (`M2-DEC`, `R4`/`R6`, `T32`/`T64`, `BLOCK_PC`, `BLOCK_P32`, S-5) are detailed in **[Ch. 9](09-block-pencil-and-streaming-v2.md)** and machine-checked in **[Ch. 10](10-serval-v2-formal-proofs.md)** (`proofs/serval_v2_bounds/`).
+The v1 streaming theorems and algorithms map to C++20/C99 sources in **[code_math.md](../../code_math.md)**; v2 streaming profiles (`M2-DEC`, `R4`/`R6`, `T32`, `T64`) are detailed in **[Ch. 9](09-serval-v2-streaming.md)** and backed by the machine-checked proofs in **[Ch. 10](10-serval-v2-formal-proofs.md)** (`proofs/serval_v2_bounds/`).
 
 ---
 
-[← Ch. 7b: v1 Mode 2 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Pencils & Streaming →](09-block-pencil-and-streaming-v2.md)
+[← Ch. 7b: v1 Mode 2 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Streaming →](09-serval-v2-streaming.md)

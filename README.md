@@ -1,8 +1,8 @@
 # Serval
 
-**Zero-dependency rateless & sliding-window erasure coding for lossy networks — exact zero-overhead recovery and up to 757 GB/s repair emission.**
+**Zero-dependency sliding-window streaming erasure coding for lossy networks — sub-microsecond repair emission, microsecond burst recovery, and up to 221 GB/s streaming throughput.**
 
-Serval rebuilds lost packets without retransmissions or backchannels, offering two core codec families behind `#include <serval.hpp>` and `#include <serval/serval_c.h>`: **Block Fountain** (exact-MDS **Mode 1** up to `16.7M` packets/block and `4.29 billion` unique **one-way optical diode** repairs, plus compact **`1.09x–1.11x`-RAM Serval v2 `BLOCK_PC` / `BLOCK_P32`** profiles that beat Wirehair even at `99%` loss) and **Sliding-Window Streaming** (**Mode 2** up to `W = 16,384` packets plus sub-microsecond **Serval v2 `R4` / `M2-DEC`** and `64 B` tiny-packet **`T32` / `T64`** profiles for VoIP, video, gaming, telemetry, and QUIC/UDP). A single binary auto-dispatches at runtime across **6 x86-64 SIMD ISAs** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` *(cross-compiled)*, and portable `Scalar` C++20 (`-fno-exceptions -fno-rtti`, `0` hot-path allocations) with **C99 (`219` ABI exports, or `102` in `-DSERVAL_STREAM_ONLY=ON` streaming-only builds)**, **Python**, **Rust**, and **Go** bindings.
+Serval rebuilds lost packets on the fly without block-buffering delay, retransmissions, or backchannels behind `#include <serval.hpp>` and `#include <serval/serval_c.h>`. It delivers two complementary streaming FEC engines sharing a primitive Reed–Solomon binary tower (`0x11D`): **Mode 2 Causal Sliding-Window Streaming** (`StreamEncoder` / `StreamDecoder`, `W = 16..16,384`, exact subspace-Cauchy recovery across bursts far beyond `255` packets) and **Serval v2 Low-Latency Streaming** (`R4`/`R6` rolling DFT+moment encoders paired with the `M2-DEC` rectangular RREF decoder, plus `64 B` tiny-packet `T32` and exact-MDS `GF(2^64)` `T64` burst profiles for VoIP, video, gaming, telemetry, and QUIC/UDP). A single binary auto-dispatches at runtime across **6 x86-64 SIMD ISAs** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` *(cross-compiled)*, and portable `Scalar` C++20 (`-fno-exceptions -fno-rtti`, `0` hot-path allocations) with **C99 (`98` ABI exports)**, **Python**, **Rust**, and **Go** bindings.
 
 ---
 
@@ -10,39 +10,31 @@ Serval rebuilds lost packets without retransmissions or backchannels, offering t
 
 Measured on an idle **64-core AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `1,408 B` packets unless noted, every decoded byte `memcmp`-verified):
 
-| Mode / Workload | Serval (`1T` / `64T`) | Headline |
+| Workload | Serval (`1T` / `64T`) | Headline |
 | :--- | :--- | :--- |
-| **Block Fountain (`K = 1,024`, `5%` loss)** | **`15.1 GB/s` enc · `10.8 GB/s` dec (`1T`)** | **`3.5x / 6.3x` faster** than Wirehair V1 (**`3.5x / 8.2x`** vs RaptorQ); **`0` extra packets** |
-| **Block Fountain (`K = 1,024`, `50%` loss)** | **`9.3 / 80.3 GB/s` enc · `5.3 / 72.2 GB/s` dec** | **`2.5x / 3.2x` faster** (`1T`) than Wirehair V1 (**`2.9x / 4.2x`** vs RaptorQ); **`2.5x–2.7x`** faster `64T` decode; **`0 / 10,000`** exact-`K` failures |
-| **Compact Fountain (`BLOCK_PC` / `P32`, `5%–99%` loss)** | **`5.17–6.19 GB/s` enc · `4.03–4.61 GB/s` dec (`1T`)** | **`1.09x–1.11x` RAM** (`1.05x` `B32_HEAVY`); **`1.96x–2.20x` faster** `99%`-loss decode than Wirehair V2 (**`2.79x–3.34x`** vs V1 across `K = 1K..16K`); non-GFNI `AVX2` (`2.22–2.34 GB/s`) beats `AVX-512+GFNI` Wirehair |
-| **One-Way Optical Diode (`K = 128..1,024`)** | **`16.7–22.9 GB/s` (`1T`) · `447–757 GB/s` (`64T`)** | Sustained unique repair stream past **`4 billion` packet IDs** (`60.1 GB/s` `64T` late-join decode at `K = 1,024`) |
-| **Sliding-Window Stream (`W = 1,024`, `10%` rep)** | **`5.6 / 221 GB/s` enc · `6.1 / 177 GB/s` dec** | **`3.8 us` `p99` repair time** (`1T`), **`2.8 MiB`** resident decoder RAM (`1,200 B`); **`3.7x–5.0x`** faster encode (**`2.1x–3.4x`** decode) than Siamese at `W = 4,096` (`64T`) |
-| **Sub-us Stream (`R4` / `M2-DEC` / `T32` / `T64`)** | **`380–691 ns` `R4` emit · `6.97 GB/s` `M2-DEC` (`1T`)** | **`2.71x–11.19x` faster** `p50` repair emit (**`37.7x` tighter `p99`** at `W = 4K`) than Siamese; plain `AVX-512` `6.44 GB/s` / `941 ns` emit; **`120–160 ns`** emit & **`170–461 ns`** burst decode on `64 B` packets (`29.4–37.7 KiB` RAM) |
-| **Burst & Blackout Recovery (`E = 32..1,024`)** | **`31 us` (`E = 32`) · `331 us` (`E = 256`) `1T` p50** | **`1.8x` faster** than Siamese (`55 us` at `E = 32`; Siamese caps at `E <= 255`); up to **`20.9 GB/s`** (`8T`) on aligned Mode 1 bursts |
+| **Sliding-Window Stream (`W = 1,024`, `10%` rep, `5%` loss)** | **`5.65 / 221 GB/s` enc · `6.14 / 177 GB/s` dec** | **`3.8 us` `p99` repair emit** (`1T`), **`2.8 MiB`** resident decoder RAM (`1,200 B`); **`3.7x–5.0x`** faster encode (**`2.1x–3.4x`** decode) than Siamese at `W = 4,096` (`64T`) |
+| **Sliding-Window Stream (`W = 1,024..16,384`, `25%` rep, `15%` loss)** | **`3.52 -> 0.81 GB/s` enc · `3.12 -> 0.82 GB/s` dec (`1T`)** | **`27.6x`** faster encode than direct SIMD Cauchy at `W = 16,384`; operates smoothly past CauchyCaterpillar (`W <= 192`) and Siamese (`W <= 16,000`) limits |
+| **Sub-us `R4` Repair Emission (`W = 128..16,384`, `10%–25%` rep)** | **`380 ns` (`W = 128`) · `691 ns` (`W = 1K`) · `1.15 us` (`W = 4K`) (`1T`)** | **`2.71x–11.19x` faster** `p50` repair emit (**`37.7x` tighter `p99`** at `W = 4K`: `1.30 us` vs `49.1 us`) than Siamese; **`941 ns`** on non-GFNI `AVX-512` (`W = 1K`) |
+| **`M2-DEC` Streaming Decode (`W = 128..8,192`, `5%–25%` loss)** | **`6.97 GB/s` (`W = 128`) · `5.75 GB/s` (`W = 1K`) (`1T`)** | **`6.44 GB/s`** on non-GFNI `AVX-512` (`W = 128`); handles `R = 16` packet reordering at **`4.25 GB/s`** (`W = 128`) in **`1.46–2.77 MiB`** fixed workspace |
+| **Tiny-Packet `T32` & Exact-MDS `T64` (`W = 64`, `S = 64 B`)** | **`120–160 ns` emit · `170–461 ns` burst dec (`1T`)** | Recovers `1–3` (`T32`) or `1–4` (`T64`) packet bursts on `64 B` VoIP/game frames in **`29.4–37.7 KiB`** total encoder + decoder RAM |
+| **Burst & Blackout Recovery (`E = 32..1,024`)** | **`31 us` (`E = 32`) · `331 us` (`E = 256`) `1T` p50** | **`1.8x` faster** than Siamese (`55 us` at `E = 32`; Siamese caps at `E <= 255`); **`100%`** recovery across `2,048`-datagram blackouts (`1,280` source erasures) |
 
-| Serval v2 Compact Fountain (`BLOCK_PC` & `BLOCK_P32`) vs Wirehair | Serval v2 Sub-Microsecond Streaming (`M2-DEC`, `R4`, `T32` & `T64`) |
+| Serval v2 Low-Latency Streaming (`M2-DEC`, `R4`, `T32` & `T64`) | Mode 2 Sliding Window Across 6 ISAs & vs Competitors |
 | :---: | :---: |
-| ![Serval v2 Compact Fountain vs Wirehair](docs/charts/v2_fountain_pc_p32_vs_wirehair.png) | ![Serval v2 Low-Latency Streaming](docs/charts/v2_streaming_m2_r4_tiny.png) |
+| ![Serval v2 Low-Latency Streaming](docs/charts/v2_streaming_m2_r4_tiny.png) | ![Mode 2 Sliding Window vs Competitors](docs/charts/mode2_isa_and_competitors.png) |
 
-| Mode 1 Block Fountain vs Wirehair, RaptorQ & Fecal | Mode 2 Sliding Window Across ISAs & vs Siamese |
-| :---: | :---: |
-| ![Mode 1 Block Fountain vs Competitors](docs/charts/mode1_vs_competitors.png) | ![Mode 2 Sliding Window vs Competitors](docs/charts/mode2_isa_and_competitors.png) |
-
-![One-Way Optical Diode Sender & Receiver Throughput Across CPU ISAs](docs/charts/diode_isa_throughput.png)
-
-Full methodology, all 8 charts, 6-ISA + `Scalar` sweeps, fixed-rate comparisons with [`catid/cheetah`](https://github.com/catid/cheetah), and workloads where Wirehair or Siamese leads: **[BENCHMARKS.md](BENCHMARKS.md)**.
+Full methodology, 6-ISA + `Scalar` sweeps, burst/blackout tables, and workloads where Siamese or CauchyCaterpillar leads: **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 ---
 
 ## How Serval Works
 
-- **Exact Algebraic Fountain (`0%` Decoding Overhead):** Evaluates systematic polynomials over primitive Reed–Solomon binary additive-FFT tower domains (default **`GF(2^8)` polynomial `0x11D`**, $`x^8 + x^4 + x^3 + x^2 + 1`$, generator `0x02`, stacked to `GF(2^16)` and `GF(2^32)`) instead of random sparse graphs — **any `K` distinct packets** reconstruct the block deterministically up to `K = 16,777,215` (vs `64,000` in Wirehair and `56,403` in RaptorQ), with unsplit narrow-`q` single-run and closed-form equal-2-run aligned repair-grid fastpaths for contiguous and partial-run erasures (`+0 B` workspace).
-- **Microsecond Sliding-Window Streaming (Mode 2):** Protects a rolling window of `W = 16..16,384` packets with compact `2–9 B` VoIP/gaming headers, demand-paged hot/cold decoder workspaces (**`2.4x–6.1x` lower resident RAM**), and instant on-the-fly recovery across bursts far beyond `255` packets.
-- **4.29-Billion-Packet Optical Diode Horizon:** Streams unique repairs across `2^32` coordinates (up to coordinate `2^32 - 1`, ~`13 hours` continuous at `1 Gbit/s`) with flat steady-state speed and smooth incremental cache refreshes (`33x–166x` lower refresh latency spikes).
-- **Compact-RAM Fountain & Sub-Microsecond Streaming (`Serval v2` Profiles):** Adds borrowed-slot **`1.09x–1.11x`-RAM** structured `PC6/PC5` block fountain profiles (`BLOCK_PC` up to `4.91 / 4.61 GB/s` and `4.20 / 4.03 GB/s` at `99%` loss, using standalone `GF(2^64)` `0x1B` in `BLOCK_PC` / `BLOCK_P32`; `BLOCK_P32` up to `6.19 GB/s` encode; `1.05x`-RAM `B32_HEAVY`), rolling **`R4` / `M2-DEC`** sliding-window profiles (`380 ns` emit at `W = 128`, `691 ns` at `W = 1,024`, `1.60 us` at `W = 8,192`, `2.94 us` at `W = 16,384`, up to `6.97 GB/s` decode and `6.44 GB/s` on non-GFNI `AVX-512`), and `64 B` **`T32` / exact-MDS `GF(2^64)` `T64`** tiny-packet profiles (`120–160 ns` emit and `170–461 ns` burst decode in `< 38 KiB` RAM).
-- **Runtime Multi-ISA Dispatch & Zero Allocations:** Caller-sized `Workspace` slabs keep every hot path free of heap allocations and exceptions, using zero-overhead `VGF2P8AFFINEQB` planar GFNI dispatch with self-inverse Pascal involution conjugation ($`T = \mathtt{0xFFAACC88F0A0C080}`$) and 2-step `0x1D` `PMULL.P8` ARM64 NEON kernels (audited across portable `ARMv8.0-A`, NVIDIA GB300 `neoverse-v2`, and Apple Silicon `apple-m3`) to produce bit-identical wire packets across every SIMD backend, `Scalar`, and thread count.
+- **Causal Subspace-Cauchy Streaming (`Mode 2`):** Maps sequence numbers into $`V_{15} \subset \mathbb{F}_{2^{16}}`$ over the primitive Reed–Solomon byte field **`GF(2^8)` polynomial `0x11D`** ($`x^8 + x^4 + x^3 + x^2 + 1`$, stacked to `GF(2^16)` and `GF(2^32)`). Aligned chunks precompute unshifted $`\mathbb{F}_{2^8}`$-twiddle additive transforms and fold into 16-repair micro-cosets via a single-read weighted fold ($`O(W / 16)`$ ops/repair), while the three-stage causal decoder combines progressive chunk cancellation, degree-1 peeling, coset-compressed burst inversion, and demand-paged hot/cold Gauss–Jordan elimination across `W = 16..16,384` with compact `2–9 B` VoIP/gaming headers.
+- **Sub-Microsecond Rolling Windows (`Serval v2` `R4`/`R6` + `M2-DEC`):** Replaces Cauchy chunking on steady-state windows (`W = 64..16,384`) with odd-order multiplicative DFTs (`L = 15, 85, 255`) plus `4` or `6` PRF-keyed $`\mathbb{F}_{2^{32}}`$ polynomial moments, moving-origin Horner shifts, 2-bank physical cursors, and a rectangular $`U \times V`$ Gauss–Jordan RREF decoder (`M2-DEC`) with lazy replay horizon and zero-allocation fixed workspaces.
+- **Tiny-Packet Shifted-Cauchy Burst Codecs (`Serval v2` `T32` & `T64`):** Protects variable-length `0..64 B` packets over `W = 64` using shifted Cauchy weights over tower $`\mathbb{F}_{2^{32}}`$ (`T32`) or exact-MDS tower $`\mathbb{F}_{2^{64}}`$ (`T64`) plus a 1-byte $`\mathbb{F}_{2^8}`$-inv flag marker (`67 B` repair payload), backed by machine-checked Lean 4 trace-mismatch nonsingularity proofs.
+- **Runtime Multi-ISA Dispatch & Zero Allocations:** Caller-sized `Workspace` slabs keep every hot path free of heap allocations, exceptions, and RTTI, using zero-overhead `VGF2P8AFFINEQB` planar GFNI dispatch with self-inverse Pascal involution conjugation ($`T = \mathtt{0xFFAACC88F0A0C080}`$) and 2-step `0x1D` `PMULL.P8` ARM64 NEON kernels (audited across portable `ARMv8.0-A`, NVIDIA GB300 `neoverse-v2`, and Apple Silicon `apple-m3`) to produce bit-identical wire packets across every SIMD backend, `Scalar`, and thread count.
 
-5-minute mathematical overview, 10-chapter proof suite (Chapter Index & Notation Hub), and wire/threshold architecture: **[math.md](math.md)** · **[math_details.md](math_details.md)** (`docs/math/`) · **[code_math.md](code_math.md)**.
+5-minute mathematical overview, proof chapters (Chapter Index & Notation Hub), and wire/threshold architecture: **[math.md](math.md)** · **[math_details.md](math_details.md)** (`docs/math/`) · **[code_math.md](code_math.md)**.
 
 ---
 
@@ -51,8 +43,6 @@ Full methodology, all 8 charts, 6-ISA + `Scalar` sweeps, fixed-rate comparisons 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ctest --test-dir build --output-on-failure
-# Optional streaming-only build (omits fountain TUs, exports 102 C99 symbols instead of 219):
-# cmake -S . -B build-stream -DCMAKE_BUILD_TYPE=Release -DSERVAL_STREAM_ONLY=ON
 ```
 
 ```cmake
@@ -60,27 +50,7 @@ find_package(serval CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE serval::serval)
 ```
 
-### Mode 1 — Block Fountain (`FountainEncoder` / `FountainDecoder`)
-
-```cpp
-#include <serval.hpp>
-using namespace serval;
-
-Workspace enc_ws(FountainEncoder::required_workspace_bytes(K, S));
-Workspace scratch(FountainEncoder::required_emit_scratch_bytes(K, S));
-FountainEncoder enc;
-enc.reset(K, S, enc_ws);
-enc.encode_block(src_ptrs);                         // K source packets of S bytes
-enc.emit_repair_batch(0, lost, repair_ptrs, scratch); // emit sequential repairs 0, 1, ...
-
-Workspace dec_ws(FountainDecoder::required_workspace_bytes(K, S));
-FountainDecoder dec;
-dec.reset(K, S, dec_ws);
-for (uint32_t id : surviving_ids) dec.add_packet(id, pkt_for(id), len_for(id)); // any K packets!
-dec.decode(dst_ptrs);                               // exact 0-overhead reconstruction
-```
-
-### Mode 2 — Low-Latency Streaming (`StreamEncoder` / `StreamDecoder`)
+### Causal Sliding-Window Streaming (`StreamEncoder` / `StreamDecoder`)
 
 ```cpp
 #include <serval.hpp>
@@ -89,6 +59,12 @@ using namespace serval;
 StreamConfig cfg{};
 cfg.window_size = 1024;
 cfg.packet_bytes = 1200;
+
+Workspace enc_ws(StreamEncoder::required_workspace_bytes(cfg));
+Workspace enc_scratch(StreamEncoder::required_emit_scratch_bytes(cfg));
+Workspace dec_ws(StreamDecoder::required_workspace_bytes(cfg));
+Workspace dec_scratch(StreamDecoder::required_decode_scratch_bytes(cfg));
+
 StreamEncoder enc; enc.reset(cfg, enc_ws);
 StreamDecoder dec; dec.reset(cfg, dec_ws);
 
@@ -100,25 +76,29 @@ dec.add_repair_packet(rx_hdr, rx_repair, dec_scratch);
 while (dec.pop_recovered(&lost_seq, recovered_pkt.data())) { /* deliver rebuilt packet */ }
 ```
 
-Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`)**, **Python / Rust / Go** bindings, compact packet-framing helpers, memory-policy tuning, and real-UDP socket simulations: **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)**.
+### Sub-Microsecond `Serval v2` Streaming (`R4` / `M2-DEC` / `T32` / `T64`)
+
+Available via `#include <serval/serval_v2_stream.hpp>` (C++20) and `#include <serval/serval_c.h>` (`serval_stream_v2_*` C99 ABI).
+
+Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`, `98` exports)**, **Python / Rust / Go** bindings, compact packet-framing helpers, and real-UDP socket simulations: **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)**.
 
 ---
 
 ## Documentation
 
-- **[docs/USAGE.md](docs/USAGE.md)** — Complete C++20 & C99 guide, Python/Rust/Go bindings, packet headers, memory sizing, and practical tips.
-- **[BENCHMARKS.md](BENCHMARKS.md)** — Full 1–64-core & 6-ISA benchmark report against 8 competitor libraries and reproduction commands.
-- **[simulations/README.md](simulations/README.md)** — Real-network UDP socket simulations across 17 loss, burst, reordering, VoIP, and diode scenarios.
-- **[math.md](math.md)**, **[math_details.md](math_details.md)** (`docs/math/01..10` Chapter Index & Notation Hub) & **[code_math.md](code_math.md)** — 5-minute math overview, full finite-field proofs across ten chapters, wire layouts, and Code-to-Math map.
-- **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/)** — Machine-checked 27-theorem Lean 4 + Mathlib formalization (`Lean` + `nanoda` + `con-ron`), also published at root on orphan branch [`palomar/serval-v2-bounds`](https://github.com/catid/serval/tree/palomar/serval-v2-bounds) for Palomar Registry submission.
+- **[docs/USAGE.md](docs/USAGE.md)** — Complete C++20 & C99 guide, Python/Rust/Go bindings, compact packet headers, memory sizing, and practical tips.
+- **[BENCHMARKS.md](BENCHMARKS.md)** — Full 1–64-core & 6-ISA + `Scalar` streaming benchmark report against Siamese, CauchyCaterpillar, and SWiF-Codec, plus reproduction commands.
+- **[simulations/README.md](simulations/README.md)** — Real-network AF_INET UDP socket simulations across 9 live-video, blackout, VoIP, and competitive gaming scenarios.
+- **[math.md](math.md)**, **[math_details.md](math_details.md)** (`docs/math/`) & **[code_math.md](code_math.md)** — 5-minute math overview, finite-field proofs, wire layouts, and Code-to-Math map.
+- **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/)** — Machine-checked 27-theorem Lean 4 + Mathlib formalization (`Lean` + `nanoda` + `con-ron`), including the 8 shifted-Cauchy trace-mismatch nonsingularity theorems backing `T32` and `T64`.
 
 ## Credits
 
 Serval builds on the finite-field tower transforms of [`catid/cheetah`](https://github.com/catid/cheetah) and foundational work in coding theory:
 - **Lin, Chung, Han, Al-Naffouri, Chen, Tang, et al.** (`2014–2026`) — Novel polynomial basis LCH-FFT and fast binary-field transforms.
 - **Artin & Schreier** (`1927`), **Cantor** (`1989`), **Bostan, Lecerf & Schost** (`2003`), **Didier** (`2009`), and **Gao & Mateer** (`2010`) — Artin–Schreier towers, additive FFTs, and subproduct-tree algorithms.
-- **Reed & Solomon** (`1960`), **Luby, Shokrollahi, et al.** ([RFC 6330](https://datatracker.ietf.org/doc/html/rfc6330) RaptorQ, `2011`), and **Roca & Teibi** ([RFC 8681](https://datatracker.ietf.org/doc/html/rfc8681) Sliding-Window FEC / `irtf-nwcrg/swif-codec`, `2020`).
-- **Christopher A. Taylor (`catid`)** — [Cheetah](https://github.com/catid/cheetah), [Leopard](https://github.com/catid/leopard), [Wirehair](https://github.com/catid/wirehair), [Siamese](https://github.com/catid/siamese), [CauchyCaterpillar](https://github.com/catid/CauchyCaterpillar), and [Fecal](https://github.com/catid/fecal).
+- **Reed & Solomon** (`1960`) and **Roca & Teibi** ([RFC 8681](https://datatracker.ietf.org/doc/html/rfc8681) Sliding-Window FEC / `irtf-nwcrg/swif-codec`, `2020`).
+- **Christopher A. Taylor (`catid`)** — [Cheetah](https://github.com/catid/cheetah), [Siamese](https://github.com/catid/siamese), and [CauchyCaterpillar](https://github.com/catid/CauchyCaterpillar).
 
 Full bibliographic citations live in **[math.md](math.md)** and **[Ch 8 §7](docs/math/08-calibration-references-and-map.md#7-primary-literature-and-references)** (indexed via **[math_details.md](math_details.md)**).
 

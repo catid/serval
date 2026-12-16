@@ -2,7 +2,7 @@
 // BSD-3-Clause License — see License.md.
 //
 // Shared internal baseline-ISA helpers for Serval C99/C11 FFI wrapper TUs
-// (src/serval_c.cpp, src/serval_c_stream.cpp, src/serval_c_fountain.cpp).
+// (src/serval_c.cpp, src/serval_c_stream.cpp).
 
 #pragma once
 
@@ -194,8 +194,8 @@ inline uint64_t get_le64(const uint8_t* p) noexcept {
            (static_cast<uint64_t>(get_le32(p + 4u)) << 32u);
 }
 
-// Fieldwise conversion between C and C++ FountainPacketHeader / RepairHeader (zero strict-aliasing UB).
-// Omitted fields (`block_id` for validate/session_id4; `repair_seq` for compact/relative Mode 2)
+// Fieldwise conversion between C and C++ RepairHeader (zero strict-aliasing UB).
+// Omitted fields (`repair_seq` for compact/relative Mode 2)
 
 inline bool range_wraps(const void* ptr, size_t len) noexcept {
     if (ptr == nullptr || len == 0u) {

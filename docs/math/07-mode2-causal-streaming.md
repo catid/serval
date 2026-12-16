@@ -1,9 +1,9 @@
 # Chapter 7: v1 Mode 2 — Zero-Delay Causal Sliding-Window Coding
 
-[← Ch. 6: Adjoint & Fiber Quotients](06-mode1-adjoint-and-fiber-interpolation.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7b: v1 Mode 2 Burst & State Details →](07b-mode2-burst-and-state-details.md)
+[← Ch. 2: Additive FFT Calculus](02-additive-fft-calculus.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7b: v1 Mode 2 Burst & State Details →](07b-mode2-burst-and-state-details.md)
 
 > [!NOTE]
-> **Scope (`SERVAL_WIRE_V1 = 0`):** This chapter covers **Serval v1 Mode 2** (causal subspace-Cauchy streaming up to $`W = 16{,}384`$, Theorems 5.1–5.3). For **Serval v2** streaming engines (`M2-DEC` rectangular $`\mathbb{F}_{2^{32}}`$ RREF, `R4`/`R6` odd-DFT + moment windows, and 67-byte `T32`/`T64` shifted-Cauchy burst codecs), see **[Chapter 9](09-block-pencil-and-streaming-v2.md)**.
+> **Scope (`SERVAL_WIRE_V1 = 0`):** This chapter covers **Serval v1 Mode 2** (causal subspace-Cauchy streaming up to $`W = 16{,}384`$, Theorems 5.1–5.3). For **Serval v2** streaming engines (`M2-DEC` rectangular $`\mathbb{F}_{2^{32}}`$ RREF, `R4`/`R6` odd-DFT + moment windows, and 67-byte `T32`/`T64` shifted-Cauchy burst codecs), see **[Chapter 9](09-serval-v2-streaming.md)**.
 
 ---
 
@@ -105,8 +105,8 @@ Steady-state decoding decouples from worst-case capacity via a cache-hot $`H = 6
 
 ### 5.6 Memory and Deterministic Replay
 
-Decoder memory is bounded by configuration ($`C_{\mathrm{ring}} = \mathrm{next\_pow2}(\mathrm{clamp}(h W, 256, 65536))`$, retained equations $`\max(2W, 256)`$, chunk/rolling caches, and scratch arena), independent of stream length, with bit-identical deterministic outputs across thread counts and ISAs ([code_math.md §5.6](../../code_math.md#56-mode-2-workspace)).
+Decoder memory is bounded by configuration ($`C_{\mathrm{ring}} = \mathrm{next\_pow2}(\mathrm{clamp}(h W, 256, 65536))`$, retained equations $`\max(2W, 256)`$, chunk/rolling caches, and scratch arena), independent of stream length, with bit-identical deterministic outputs across thread counts and ISAs ([code_math.md §4.6](../../code_math.md#46-mode-2-workspace)).
 
 ---
 
-[← Ch. 6: Adjoint & Fiber Quotients](06-mode1-adjoint-and-fiber-interpolation.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7b: v1 Mode 2 Burst & State Details →](07b-mode2-burst-and-state-details.md)
+[← Ch. 2: Additive FFT Calculus](02-additive-fft-calculus.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7b: v1 Mode 2 Burst & State Details →](07b-mode2-burst-and-state-details.md)

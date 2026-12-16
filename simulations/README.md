@@ -1,13 +1,11 @@
 # Real-UDP Application Simulations (`simulations/`)
 
-This folder contains four standalone, realistic Linux UDP applications and a reproducible scenario runner comparing **Serval** against the strongest open-source competitor in each domain under identical random seeds, real Linux loopback UDP sockets, and strict byte-exact payload verification.
+This folder contains two standalone, realistic Linux UDP streaming applications and a reproducible scenario runner comparing **Serval** against the strongest open-source streaming competitors under identical random seeds, real Linux loopback UDP sockets, and strict byte-exact payload verification.
 
 | # | Application | FEC Mode | Use Case | Competitors Included |
 | :---: | :--- | :--- | :--- | :--- |
-| 1 | [`udp_file_transfer.cpp`](udp_file_transfer.cpp) | Mode 1 (Fountain) | Multi-block reliable file / object delivery over lossy, reordered WAN & Wi-Fi UDP (plus opt-in `--verify-extra-packet` / `--inject-bitflip` single-packet corruption catch) | Wirehair V1, Wirehair V2, RaptorQ (RFC 6330) |
-| 2 | [`udp_data_diode.cpp`](udp_data_diode.cpp) | Mode 1 (Fountain) | One-way optical data diode / satellite broadcast carousel with staggered multi-receiver joins, epoch-boundary rebase (`--incremental-epoch-rebase`), and high-offset repair samples (`0`, `1M`, `4B`) | Wirehair V1, Wirehair V2, RaptorQ (RFC 6330) |
-| 3 | [`udp_live_video.cpp`](udp_live_video.cpp) | Mode 2 (Streaming) | Real-time 60 / 120 fps VBR live video over bursty Gilbert-Elliott Wi-Fi/5G loss, RF blackouts (`E = 32..2048`), and late-joining viewers | Siamese, CauchyCaterpillar (`ccat`) |
-| 4 | [`udp_voip_gaming.cpp`](udp_voip_gaming.cpp) | Mode 2 (Streaming) | 50–1000 Hz tiny-packet VoIP (64 B Opus) and multiplayer game state (64–128 B ticks) with strict capture-anchored playout deadlines (`20–50 ms`) | Siamese, CauchyCaterpillar (`ccat`) |
+| 1 | [`udp_live_video.cpp`](udp_live_video.cpp) | Mode 2 (Streaming) | Real-time 60 / 120 fps VBR live video over bursty Gilbert-Elliott Wi-Fi/5G loss, RF blackouts (`E = 32..2048`), and late-joining viewers | Siamese, CauchyCaterpillar (`ccat`) |
+| 2 | [`udp_voip_gaming.cpp`](udp_voip_gaming.cpp) | Mode 2 (Streaming) | 50–1000 Hz tiny-packet VoIP (64 B Opus) and multiplayer game state (64–128 B ticks) with strict capture-anchored playout deadlines (`20–50 ms`) | Siamese, CauchyCaterpillar (`ccat`) |
 
 See [`../README.md`](../README.md) for library overview, [`../BENCHMARKS.md`](../BENCHMARKS.md) for isolated microbenchmarks, [`../math.md`](../math.md) (5-minute overview) and [`../math_details.md`](../math_details.md) (Chapter Index & Notation Hub for the chapter suite in `docs/math/`) for algebraic foundations, and [`../code_math.md`](../code_math.md) for wire framing and mathematical invariants.
 
@@ -15,19 +13,19 @@ See [`../README.md`](../README.md) for library overview, [`../BENCHMARKS.md`](..
 
 ## Architecture & Fairness Guarantees
 
-All four applications share two clean building blocks:
+Both applications share two clean building blocks:
 
 - **[`common/udp_channel.hpp`](common/udp_channel.hpp) — Real Linux UDP Transport & Deterministic Channel Engine:**
   - Every surviving post-impairment, post-join datagram copy traverses real Linux `AF_INET` / `SOCK_DGRAM` loopback sockets (`127.0.0.1` ephemeral ports) via `::sendto()` and `::recvmsg(..., MSG_TRUNC)` under a single unified monotonic deadline.
   - **Submitted-Stream vs. Socket Wire Accounting:** Sender counters (`tx_submitted`, `tx_wire_bytes` / `total_udp_wire_bytes` / `udp_tx_wire_bytes`) account for every datagram emitted by the sender (including packets dropped by simulated loss or blackouts before hitting the loopback socket), adding the full `28 B` IPv4 + UDP header to every datagram. Actual socket counters (`udp_sent_datagrams`, `udp_recv_datagrams`, `rx_wire_bytes`) track every surviving copy that crosses loopback. Datagrams carry **only** authentic codec wire bytes (plus the explicit authenticated transport envelope when `--framing relative`, `--framing relative_f2`, or `--transport authenticated24` is requested; zero hidden simulator side-channel metadata).
   - Supports deterministic, seedable **random**, **Gilbert-Elliott** 2-state bursty loss (with loss RNG strictly isolated from survivor jitter/reorder/dup RNG and explicit-transition validation including absorbing states), single or periodic **blackouts**, **reordering**, **duplication**, **propagation delay + jitter**, fractional-precision **token-bucket bitrate pacing** (preserving sub-microsecond debt across the full virtual clock horizon), optional wall-clock **`--realtime`** pacing (including across terminal blackouts and late-join gates), and multi-receiver **arrival-time late-join gates** (`arrival_time_us >= join_delay_ms * 1000` applied consistently across originals, duplicates, and counterfactual dropped packets).
   - Every run reconciles expected post-impairment/post-join deliveries against verified `::recvmsg()` receives (`kernel_udp_drops == 0`) and fails closed if any silent loopback buffer drop occurs.
-- **[`adapters/sim_codecs.hpp`](adapters/sim_codecs.hpp), [`adapters/mode1_adapters.cpp`](adapters/mode1_adapters.cpp), [`adapters/mode2_adapters.cpp`](adapters/mode2_adapters.cpp):**
-  - Wraps Serval and every competitor behind uniform `IMode1Encoder`/`IMode1Decoder` and `IMode2Encoder`/`IMode2Decoder` interfaces.
-  - Gives the Mode 2 competitors their **steelman native compact framing**: Siamese uses its native `1..3 B` `SerializeHeader_PacketNum` varint (`0x00` + `1..3 B` source, `0x01` + native recovery footer); CauchyCaterpillar uses canonical LEB128 sequence numbers (`0x00` + LEB128 source, `0x80 | row` + `count` + LEB128 `SequenceStart` repair) plus a scoped virtual-clock interposition (`libsim_ccat.so`) so accelerated and realtime runs select identical repair windows. For Mode 1, Wirehair V1 and V2 have no native wire header, and the self-contained RaptorQ adapter (`raptorq_sim_ffi`) strips RFC 6330's 4 B FEC Payload ID; all three Mode 1 competitors therefore serialize a simulator-defined `GenericMode1Header` (`serialize_competitor_mode1_header` in `adapters/mode1_adapters.cpp`) whose byte widths match the Serval framing selected with `--framing` (e.g. `16 B` for `legacy16`, the same variable widths for `compact`).
+- **[`adapters/sim_codecs.hpp`](adapters/sim_codecs.hpp), [`adapters/mode2_adapters.cpp`](adapters/mode2_adapters.cpp):**
+  - Wraps Serval and every streaming competitor behind uniform `IMode2Encoder`/`IMode2Decoder` interfaces.
+  - Gives the streaming competitors their **steelman native compact framing**: Siamese uses its native `1..3 B` `SerializeHeader_PacketNum` varint (`0x00` + `1..3 B` source, `0x01` + native recovery footer); CauchyCaterpillar uses canonical LEB128 sequence numbers (`0x00` + LEB128 source, `0x80 | row` + `count` + LEB128 `SequenceStart` repair) plus a scoped virtual-clock interposition (`libsim_ccat.so`) so accelerated and realtime runs select identical repair windows.
   - Builds Siamese and CauchyCaterpillar as isolated shared libraries (`libsim_siamese.so`, `libsim_ccat.so`) with linker version scripts exporting only `siamese_*` and `ccat_*` so their internal `gf256.cpp` and `PacketAllocator.cpp` symbols never collide in the same binary.
-  - Surfaces real protocol ceilings cleanly as structured status codes (`unsupported_w`, `unsupported_horizon`, `unsupported_k`, `unsupported_s`, `unsupported_framing`) instead of crashing or silently clamping; decoder `InternalError` is strictly fatal for every codec.
-  - Every decoded block, frame, or packet is verified byte-for-byte (`memcmp == 0`, plus per-block and whole-object SHA-256 on Mode 1). Mode 2 media timelines anchor at packet/frame capture time, serialize single-decoder service (`max(arrival, decoder_free) + decode_cpu_us`), keep the raw uncoded baseline free of FEC CPU time and independent of anti-replay admission, aggregate observed repair window coverage (`observed_repair_window_min/max/samples`), report both `actual_tx_span_s` (`first_departure_us..last_departure_us`) and `nominal_duration_s`, and emit `null` (with `*_samples: 0`) for empty latency histograms, zero-span achieved bitrates, and opaque competitor `*_workspace_bytes`.
+  - Surfaces real protocol ceilings cleanly as structured status codes (`unsupported_w`, `unsupported_horizon`, `unsupported_s`, `unsupported_framing`) instead of crashing or silently clamping; decoder `InternalError` is strictly fatal for every codec.
+  - Every decoded frame or packet is verified byte-for-byte (`memcmp == 0`). Media timelines anchor at packet/frame capture time, serialize single-decoder service (`max(arrival, decoder_free) + decode_cpu_us`), keep the raw uncoded baseline free of FEC CPU time and independent of anti-replay admission, aggregate observed repair window coverage (`observed_repair_window_min/max/samples`), report both `actual_tx_span_s` (`first_departure_us..last_departure_us`) and `nominal_duration_s`, and emit `null` (with `*_samples: 0`) for empty latency histograms, zero-span achieved bitrates, and opaque competitor `*_workspace_bytes`.
 
 > [!NOTE]
 > **Mode 2 Framings (`--framing compact|short|legacy32|relative|relative_f2`) & Transport (`--transport auto|bare|authenticated24`):**
@@ -42,16 +40,16 @@ All four applications share two clean building blocks:
 
 `simulations/` has its own standalone [`CMakeLists.txt`](CMakeLists.txt) and never modifies the parent repository. Always build out-of-tree (for example under `/tmp/build_sims`):
 
-### Full Build (Serval + All Competitors)
+### Full Build (Serval + Streaming Competitors)
 
-If competitor sources live in `../build-competitors/deps` (or any custom root passed via `-DSIM_DEPS_DIR=<path>`, which is authoritative for Wirehair, Siamese, CauchyCaterpillar, and the self-contained [`adapters/raptorq_sim_ffi`](adapters/raptorq_sim_ffi) Rust FFI crate via a build-tree Cargo manifest; optional local Rust toolchains can be pointed via `-DSIM_TOOLS_DIR=<path>`):
+If competitor sources live in `../build-competitors/deps` (or any custom root passed via `-DSIM_DEPS_DIR=<path>`, used for Siamese and CauchyCaterpillar):
 
 ```bash
 cmake -S simulations -B /tmp/build_sims -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/build_sims -j"$(nproc)"
 ```
 
-`Debug` and `Release` builds match optimization profiles across all codecs (including Cargo `dev` vs. `--release`) and stamp `build_type` into every JSON output.
+`Debug` and `Release` builds match optimization profiles across all codecs and stamp `build_type` into every JSON output.
 
 ### Serval-Only Build (Zero Third-Party Dependencies)
 
@@ -68,51 +66,9 @@ cmake --build /tmp/build_sims -j"$(nproc)"
 
 ## Running Individual Applications
 
-Every application prints a clean human-readable summary table by default, or a single strict RFC 8259 JSON line when `--json` is passed (including full effective channel parameters, `build_type`, and per-app thresholds such as `max_playout_delay_ms`, `effective_window_packets`, and `deadline_ms`). All four accept the shared channel impairment flags (`--loss-model`, `--loss-rate`, `--mean-burst`, `--burst-len`, `--p-gb`, `--p-bg`, `--blackout-start`, `--blackout-len`, `--blackout-period`, `--reorder-prob`, `--reorder-max-delay-ms`, `--dup-prob`, `--base-delay-ms`, `--jitter-ms`, `--rate-mbps`, `--unicast-pacing`, `--realtime`, `--join-delay-ms`, `--join-after-packets`, `--seed`). In `udp_data_diode`, multi-receiver join times are specified with `--join-times` (which rejects conflicting `--join-delay-ms` explicitly with exit code `2`), while `--join-after-packets` applies across all receivers. Run any binary with `--help` for its complete flag list.
+Every application prints a clean human-readable summary table by default, or a single strict RFC 8259 JSON line when `--json` is passed (including full effective channel parameters, `build_type`, and per-app thresholds such as `max_playout_delay_ms`, `effective_window_packets`, and `deadline_ms`). Both accept the shared channel impairment flags (`--loss-model`, `--loss-rate`, `--mean-burst`, `--burst-len`, `--p-gb`, `--p-bg`, `--blackout-start`, `--blackout-len`, `--blackout-period`, `--reorder-prob`, `--reorder-max-delay-ms`, `--dup-prob`, `--base-delay-ms`, `--jitter-ms`, `--rate-mbps`, `--unicast-pacing`, `--realtime`, `--join-delay-ms`, `--join-after-packets`, `--seed`). Run any binary with `--help` for its complete flag list.
 
-### 1. Reliable UDP File Transfer (`udp_file_transfer`)
-
-```bash
-# Serval (compact M1-Var framing) over bursty 10% Gilbert-Elliott Wi-Fi loss
-/tmp/build_sims/udp_file_transfer \
-  --codec serval --framing compact --policy full \
-  --k 1024 --packet-bytes 1408 --blocks 4 \
-  --loss-model gilbert --loss-rate 0.10 --mean-burst 6 --jitter-ms 4 --seed 42
-
-# Opt-in Serval K+1 syndrome check (verify_extra_packet) + deterministic 1-bit payload-flip catch self-test (unchanged wire format; 1 extra distinct packet per block)
-/tmp/build_sims/udp_file_transfer \
-  --codec serval --framing compact --policy full \
-  --verify-extra-packet --inject-bitflip \
-  --k 1024 --packet-bytes 1408 --blocks 4 \
-  --loss-model random --loss-rate 0.05 --reorder-prob 0.05 --reorder-max-delay-ms 8 --seed 42
-
-# Compare directly against Wirehair V1, Wirehair V2, or RaptorQ on the identical trace
-/tmp/build_sims/udp_file_transfer --codec wirehair    --k 1024 --packet-bytes 1408 --blocks 4 --loss-model gilbert --loss-rate 0.10 --mean-burst 6 --jitter-ms 4 --seed 42
-/tmp/build_sims/udp_file_transfer --codec wirehair_v2 --k 1024 --packet-bytes 1408 --blocks 4 --loss-model gilbert --loss-rate 0.10 --mean-burst 6 --jitter-ms 4 --seed 42
-/tmp/build_sims/udp_file_transfer --codec raptorq     --k 1024 --packet-bytes 1408 --blocks 4 --loss-model gilbert --loss-rate 0.10 --mean-burst 6 --jitter-ms 4 --seed 42
-```
-
-### 2. One-Way Optical Data Diode / Carousel (`udp_data_diode`)
-
-```bash
-# Three asynchronous receivers joining at 0 ms, 200 ms, and 500 ms with 5% loss
-/tmp/build_sims/udp_data_diode \
-  --codec serval --framing compact --k 1024 --packet-bytes 1408 \
-  --start-repair-id 0 --rate-mbps 100 --join-times 0,200,500 \
-  --loss-model random --loss-rate 0.05 --seed 42
-
-# Opt-in Serval incremental epoch rebase across the 65,536-coordinate Epoch 0 -> Epoch 1 boundary
-/tmp/build_sims/udp_data_diode \
-  --codec serval --framing compact --incremental-epoch-rebase \
-  --k 16384 --packet-bytes 1408 --start-repair-id 0 --rate-mbps 1000 --join-times 0,400 \
-  --loss-model random --loss-rate 0.05 --seed 42
-
-# High-offset sample starting at repair offset 4,000,000,000 (first packet ID 4,000,001,024; past RaptorQ's 2^24 ESI cap)
-/tmp/build_sims/udp_data_diode --codec serval  --start-repair-id 4B --join-times 0,200 --loss-model random --loss-rate 0.05 --seed 42
-/tmp/build_sims/udp_data_diode --codec raptorq --start-repair-id 4B --join-times 0,200 --loss-model random --loss-rate 0.05 --seed 42
-```
-
-### 3. Real-Time Live Video (`udp_live_video`)
+### 1. Real-Time Live Video (`udp_live_video`)
 
 ```bash
 # 60 fps 25 Mbps live stream with a severe E=512 RF blackout (W=4096, r=0.25)
@@ -130,7 +86,7 @@ Every application prints a clean human-readable summary table by default, or a s
 /tmp/build_sims/udp_live_video --codec ccat    --fps 60 --bitrate-mbps 25 --packet-bytes 1200 --frames 300 --window 4096 --repair-rate 0.25 --loss-model blackout --blackout-start 500 --blackout-len 512 --seed 42
 ```
 
-### 4. Tiny-Packet VoIP & Multiplayer Game State (`udp_voip_gaming`)
+### 2. Tiny-Packet VoIP & Multiplayer Game State (`udp_voip_gaming`)
 
 ```bash
 # 128 Hz 64 B multiplayer game ticks with a 20 ms capture-anchored playout deadline
@@ -151,20 +107,20 @@ Every application prints a clean human-readable summary table by default, or a s
 
 ## Scenario Matrix Runner (`run_scenarios.py`)
 
-[`run_scenarios.py`](run_scenarios.py) runs all 17 curated scenarios (`84` runs per repeat; `--suite quick` runs `11` scenarios / `59` runs per repeat including the opt-in `file_verify_extra_74a`, `diode_epoch_rebase_f3alt`, and `video_blackout_e2048` showcases) across all four applications under identical seeds (with optional `--order fixed|reversed|counterbalanced|shuffled` and `--repeats N` order-bias controls), parses stdout with strict RFC 8259 JSON validation (rejecting duplicate keys at any nesting level and non-standard `NaN`/`Infinity` literals), binds every row to its invoked variant and scenario parameters (including framing, field, policy, seed, receiver count/identities/join times, and `first_tx_packet_id..final_tx_packet_id`), verifies `kernel_udp_drops == 0`, boolean `byte_exact_verified == true`, count-matched optional percentiles, and strict allow-listing of expected protocol-limit skips (any missing binary or unexpected status counts as an error). It prints Markdown comparison tables and optionally exports JSON, CSV, and Markdown reports:
+[`run_scenarios.py`](run_scenarios.py) runs all 9 curated streaming scenarios (`48` runs per repeat; `--suite quick` runs `6` scenarios / `35` runs per repeat including the `video_blackout_e2048` showcase) across both streaming applications under identical seeds (with optional `--order fixed|reversed|counterbalanced|shuffled` and `--repeats N` order-bias controls), parses stdout with strict RFC 8259 JSON validation (rejecting duplicate keys at any nesting level and non-standard `NaN`/`Infinity` literals), binds every row to its invoked variant and scenario parameters (including framing, field, transport mode, seed, and window/bitrate/deadline settings), verifies `kernel_udp_drops == 0`, boolean `byte_exact_verified == true`, count-matched optional percentiles, and strict allow-listing of expected protocol-limit skips (any missing binary or unexpected status counts as an error). It prints Markdown comparison tables and optionally exports JSON, CSV, and Markdown reports:
 
 ```bash
-# Build into a temporary directory (auto-cleaned) and run the full 17-scenario matrix
+# Build into a temporary directory (auto-cleaned) and run all 9 streaming scenarios
 python3 simulations/run_scenarios.py --auto-build --suite all --fail-fast --out-dir /tmp/sim_results
 
 # Or reuse an existing build directory and run the full matrix or a targeted subset
 python3 simulations/run_scenarios.py --build-dir /tmp/build_sims --suite all --seed 20260401 --require-competitors --fail-fast
 python3 simulations/run_scenarios.py --build-dir /tmp/build_sims --suite quick --fail-fast
-python3 simulations/run_scenarios.py --build-dir /tmp/build_sims --suite mode1 --fail-fast
-python3 simulations/run_scenarios.py --build-dir /tmp/build_sims --suite mode2 --fail-fast
+python3 simulations/run_scenarios.py --build-dir /tmp/build_sims --suite video --fail-fast
+python3 simulations/run_scenarios.py --build-dir /tmp/build_sims --suite voip --fail-fast
 ```
 
-Available `--suite` filters: `all`, `quick`, `mode1`, `mode2`, `file`, `diode`, `video`, `voip`.
+Available `--suite` filters: `all`, `quick`, `mode2`, `video`, `voip`.
 
 `--fail-fast` and `--require-competitors` are opt-in. Without `--fail-fast`, the runner records each error as a `runner_error` row, keeps going, and exits non-zero at the end. With it, the runner stops at the first error. Without `--require-competitors`, a competitor that was not built is counted as an unbuilt skip. With it, that competitor counts as an error.
 
@@ -172,105 +128,17 @@ Available `--suite` filters: `all`, `quick`, `mode1`, `mode2`, `file`, `diode`, 
 
 ## Measured Sample Results (`x86_64`, Linux Loopback UDP, Base Seed `20260401`)
 
-All numbers below come directly from the locked Phase-IV idle-host run of the full 17-scenario matrix (`84` runs), archived in `results/simulations_final/scenarios_report.md`, `results/simulations_final/scenarios_results.csv`, and `results/simulations_final/scenarios_results.json`:
+All streaming numbers below come directly from the idle-host run archived in `results/simulations_final/scenarios_report.md`, `results/simulations_final/scenarios_results.csv`, and `results/simulations_final/scenarios_results.json`:
 
 ```bash
 python3 simulations/run_scenarios.py --build-dir /tmp/build_sims --suite all --seed 20260401 --require-competitors --fail-fast --out-dir results/simulations_final
 ```
 
 - **Build:** GCC 13.3 `Release` production build with test hooks OFF (`-DSIM_REQUIRE_COMPETITORS=ON -DSIM_WARNINGS_AS_ERRORS=ON -DCHEETAH_RATELESS_BUILD_TESTS=OFF -DBUILD_TESTING=OFF`; zero test-hook symbols in `libcheetah_rateless.a`), running over real Linux `AF_INET` / `SOCK_DGRAM` loopback sockets (`--order fixed --repeats 1`) on an idle host.
-- **Outcome:** `84` runs = `79` verified passes + `5` expected protocol-limit skips (`2c` RaptorQ `unsupported_horizon`; `3a`, `3c`, `3d`, `3f` CauchyCaterpillar `unsupported_w`), `0` unbuilt-competitor skips, `0` errors, `0` kernel UDP drops, and `100%` byte-exact verification on every passing run.
-- **Seeds:** each scenario uses a fixed seed derived from base seed `20260401` (recorded per row in the CSV/JSON `seed` column), so every codec in a scenario sees the identical impairment trace. Bold highlights the best raw JSON value in each column (where values differ; in Use Case 3, `Cond. G2G p99` is only bolded when every passing variant delivers 100% of eligible frames so partial-delivery survivor bias is never bolded).
+- **Outcome (9 streaming scenarios):** `48` runs = `44` verified passes + `4` expected protocol-limit skips (`3a`, `3c`, `3d`, `3f` CauchyCaterpillar `unsupported_w`), `0` unbuilt-competitor skips, `0` errors, `0` kernel UDP drops, and `100%` byte-exact verification on every passing run.
+- **Seeds:** each scenario uses a fixed seed derived from base seed `20260401` (recorded per row in the CSV/JSON `seed` column), so every codec in a scenario sees the identical impairment trace. Bold highlights the best raw JSON value in each column (where values differ; in Live Video, `Cond. G2G p99` is only bolded when every passing variant delivers 100% of eligible frames so partial-delivery survivor bias is never bolded).
 
-### Use Case 1: WAN, Bursty Wi-Fi, Heavy-Loss & `K+1` Verified File Transfer (`udp_file_transfer`)
-
-`Wall Goodput` includes setup and whole-object SHA-256 / byte-exact verification (`~30 ms` on 4 blocks); `Transfer-Only Goodput` isolates `phase_codec_encode_ms + phase_channel_io_ms + phase_codec_decode_ms`.
-
-**1a — WAN (`K = 1024`, `S = 1408 B`, 4 blocks, 5% random loss + 5% reorder):**
-
-| Codec / Variant | Extra Pkts > K | Wire Overhead | Wall Goodput | Transfer-Only Goodput | Decode Solve p50 / p99 | Byte-Exact |
-| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| Serval (`compact` M1-Var) | `0.00` | `8.13%` | `76.7 MB/s` | `511.2 MB/s` | **`251.7 / 381.3 us`** | YES |
-| Serval (`legacy16`) | `0.00` | `8.76%` | **`81.9 MB/s`** | **`513.5 MB/s`** | `287.2 / 491.7 us` | YES |
-| Serval (`session6`) | `0.00` | **`8.02%`** | `79.1 MB/s` | `513.3 MB/s` | `269.8 / 425.7 us` | YES |
-| Wirehair V1 | `0.00` | `8.13%` | `77.3 MB/s` | `354.3 MB/s` | `577.0 / 792.3 us` | YES |
-| Wirehair V2 | `0.00` | `8.13%` | `72.2 MB/s` | `307.5 MB/s` | `1092.7 / 1205.8 us` | YES |
-| RaptorQ (RFC 6330) | `0.00` | `8.13%` | `72.4 MB/s` | `313.9 MB/s` | `1462.6 / 1755.8 us` | YES |
-
-*(Candidly: on total wall time, which includes loopback and ~30 ms verification overhead, default `compact` M1-Var (`76.7 MB/s`) trails Wirehair V1 (`77.3 MB/s`) slightly, while `legacy16` (`81.9 MB/s`) and `session6` (`79.1 MB/s`) lead. On `Transfer-Only Goodput`, Serval leads Wirehair V1/V2 and RaptorQ by `1.44x–1.66x` (`511.2` vs `354.3 / 307.5 / 313.9 MB/s`) and solves `2.29x–5.81x` faster at p50.)*
-
-**1b — Bursty Wi-Fi (`K = 1024`, `S = 1408 B`, 4 blocks, Gilbert 10% loss, `mean_burst = 6`, 4 ms jitter):**
-
-| Codec / Variant | Extra Pkts > K | Wire Overhead | Wall Goodput | Transfer-Only Goodput | Decode Solve p50 / p99 | Byte-Exact |
-| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| Serval (`compact` M1-Var) | `0.00` | `17.49%` | **`80.5 MB/s`** | **`470.1 MB/s`** | **`337.0 / 599.8 us`** | YES |
-| Wirehair V1 | `0.00` | `17.49%` | `74.4 MB/s` | `352.8 MB/s` | `450.2 / 931.4 us` | YES |
-| Wirehair V2 | `0.00` | `17.49%` | `72.7 MB/s` | `315.2 MB/s` | `1005.6 / 1324.2 us` | YES |
-| RaptorQ (RFC 6330) | `0.00` | `17.49%` | `72.8 MB/s` | `296.4 MB/s` | `1719.2 / 1960.8 us` | YES |
-
-**1c — Large-Block Heavy Loss (`K = 4096`, `S = 1408 B`, 2 blocks, 30% random loss):**
-
-| Codec / Variant | Extra Pkts > K | Wire Overhead | Wall Goodput | Transfer-Only Goodput | Decode Solve p50 / p99 | Byte-Exact |
-| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| Serval (`compact` M1-Var) | `0.00` | `46.82%` | **`77.0 MB/s`** | **`377.3 MB/s`** | **`2651.1 / 2898.8 us`** | YES |
-| Wirehair V1 | `0.00` | `46.82%` | `73.1 MB/s` | `289.4 MB/s` | `3381.6 / 3973.8 us` | YES |
-| Wirehair V2 | `0.00` | `46.82%` | `75.7 MB/s` | `317.9 MB/s` | `4044.0 / 4374.3 us` | YES |
-| RaptorQ (RFC 6330) | `0.00` | `46.82%` | `72.5 MB/s` | `257.4 MB/s` | `7721.1 / 8190.3 us` | YES |
-
-**1d (Wave D `7.4a`) — Single-Packet Corruption Catch via `K+1` Syndrome Check (`K = 1024`, `S = 1408 B`, 4 blocks, 5% random loss + 5% reorder):**
-
-| Codec / Variant | Decode Extras > K (excl. verify) | Wire Overhead | Wall Goodput | Transfer-Only Goodput | Decode Solve p50 / p99 | `7.4a` Verify / Flips Caught | Byte-Exact |
-| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| **Serval (Wave D `7.4a` K+1 verify + bitflip catch)** | `0.00` | `8.08%` | **`80.4 MB/s`** | `552.9 MB/s` | `139.6 /` **`265.6 us`** | **`4/4`** (`30.2 us` p50; flips **`4/4`**) | YES |
-| Serval (`compact` M1-Var baseline) | `0.00` | **`7.98%`** | `80.3 MB/s` | **`553.8 MB/s`** | **`139.1`** `/ 361.1 us` | — | YES |
-| Wirehair V1 | `0.00` | **`7.98%`** | `75.3 MB/s` | `368.6 MB/s` | `434.4 / 679.3 us` | — | YES |
-| Wirehair V2 | `0.00` | **`7.98%`** | `75.7 MB/s` | `331.3 MB/s` | `935.8 / 1149.4 us` | — | YES |
-| RaptorQ (RFC 6330) | `0.00` | **`7.98%`** | `72.2 MB/s` | `308.8 MB/s` | `1629.0 / 1896.8 us` | — | YES |
-
-*(With `--verify-extra-packet --inject-bitflip`, Serval checks the `(K+1)`-th distinct UDP packet per block via `FountainDecoder::verify_extra_packet()` with zero wire-format changes (`+0.10` percentage points wire overhead: `8.08%` vs `7.98%`), verifying `4/4` authentic blocks (`30.2 us` p50 / `278.0 us` p99) and deterministically catching `4/4` injected 1-bit payload flips at nearly identical transfer-only goodput (`552.9` vs `553.8 MB/s`). Wire overhead across `1a–1d` reflects `UdpChannel` wire bytes including `28 B` IPv4+UDP headers; Wirehair V2's out-of-band `32 B/block` canonical profile descriptor is tracked separately in `session_descriptor_bytes_total` and `wire_overhead_incl_descriptor_pct`.)*
-
-### Use Case 2: Optical Data Diode Carousel (`udp_data_diode`)
-
-**2a — Staggered Multi-Receiver Joins (`K = 1024`, `S = 1408 B`, 100 Mbps, 5% loss, joins at `0 / 200 / 500 ms`):**
-
-| Codec / Variant | Receivers Done | Packet IDs Tested | Join-to-Complete (ms) | Extra Pkts > K | RX Wire Ovh (to Done) | Emit p50 / p999 / max (us) | Decode Solve p50 / p99 | Byte-Exact |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Serval (`compact` M1-Var) | `3/3` | `1024..6480` | `118.3 / 123.3 / 124.7` | `0.00` | `2.49%` | **`0.15`** / `46.7` / `243.8` | **`393.0 / 441.0 us`** | YES |
-| Wirehair V1 | `3/3` | `1024..6480` | `118.3 / 123.3 / 124.7` | `0.00` | `2.49%` | `0.26` / `1.5` / `3.7` | `799.6 / 1058.9 us` | YES |
-| Wirehair V2 | `3/3` | `1024..6480` | `118.3 / 123.3 / 124.7` | `0.00` | `2.49%` | `0.29` / **`1.4`** / **`2.0`** | `1206.1 / 1247.6 us` | YES |
-| RaptorQ (RFC 6330) | `3/3` | `1024..6480` | `118.3 / 123.3 / 124.7` | `0.00` | `2.49%` | `0.46` / `1.7` / `4.9` | `1715.9 / 1933.2 us` | YES |
-
-**2b — Mid-Carousel High-Offset Sample (`start_repair_id = 1,000,000`, first packet ID `1,001,024`, ~116 s offset at 100 Mbps, joins at `0 / 200 ms`, 5% loss):**
-
-| Codec / Variant | Receivers Done | Packet IDs Tested | Join-to-Complete (ms) | Extra Pkts > K | RX Wire Ovh (to Done) | Emit p50 / p999 / max (us) | Decode Solve p50 / p99 | Byte-Exact |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Serval (`compact` M1-Var) | `2/2` | `1001024..1003881` | `118.4 / 124.9` | `0.00` | `2.56%` | **`0.17`** / `34.1` / `556.7` | **`471.4 / 505.8 us`** | YES |
-| Wirehair V1 | `2/2` | `1001024..1003881` | `118.4 / 124.9` | `0.00` | `2.56%` | `0.25` / `1.4` / `2.1` | `750.1 / 789.8 us` | YES |
-| Wirehair V2 | `2/2` | `1001024..1003881` | `118.4 / 124.9` | `0.00` | `2.56%` | `0.29` / **`1.4`** / **`1.9`** | `1212.2 / 1258.8 us` | YES |
-| RaptorQ (RFC 6330) | `2/2` | `1001024..1003881` | `118.4 / 124.9` | `0.00` | `2.56%` | `0.65` / `6.3` / `262.6` | `2375.2 / 2901.8 us` | YES |
-
-**2c — Deep-Offset Horizon Sample (`start_repair_id = 4,000,000,000`, first packet ID `4,000,001,024`, joins at `0 / 200 ms`, 5% loss):**
-
-| Codec / Variant | Status | Receivers Done | Packet IDs Tested | Join-to-Complete (ms) | Extra Pkts > K | RX Wire Ovh (to Done) | Emit p50 / p999 / max (us) | Decode Solve p50 / p99 | Byte-Exact |
-| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Serval (`compact` M1-Var) | `ok` | `2/2` | `4000001024..4000003877` | `118.9 / 124.7` | `0.00` | `2.63%` | **`0.18`** / `37.5` / `446.6` | **`516.0 / 528.5 us`** | YES |
-| Wirehair V1 | `ok` | `2/2` | `4000001024..4000003877` | `118.9 / 124.7` | `0.00` | `2.63%` | `0.24` / **`1.4`** / **`2.5`** | `797.4 / 826.0 us` | YES |
-| Wirehair V2 | `ok` | `2/2` | `4000001024..4000003877` | `118.9 / 124.7` | `0.00` | `2.63%` | `0.28` / `1.9` / `3.4` | `1208.3 / 1230.1 us` | YES |
-| RaptorQ (RFC 6330) | `unsupported_horizon` (24-bit ESI wall) | — | — | — | — | — | — | — | — |
-
-**2d (Wave D `F3-Alt`) — Epoch-Boundary Carousel Emit Tail (`K = 16384`, `S = 1408 B`, 1 Gbps, 5% loss, joins at `0 / 400 ms`, crosses Epoch 0 -> Epoch 1 at coordinate `65,536` with `rx1` epoch-straddling):**
-
-| Codec / Variant | Receivers Done | Packet IDs Tested | Join-to-Complete (ms) | Extra Pkts > K | RX Wire Ovh (to Done) | Emit p50 / p999 / max (us) | Epoch-Xing Max (us) | Decode Solve p50 / p99 | Byte-Exact |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **Serval (Wave D `F3-Alt` `inc_rebase`)** | `2/2` | `16384..68342` | `197.9 / 199.3` | `0.00` | `2.49%` | `0.19` / `48.0` / `2577.4` | `20.6` | `10313.9 / 11708.1 us` | YES |
-| Serval (`default` rebase) | `2/2` | `16384..68342` | `197.9 / 199.3` | `0.00` | `2.49%` | **`0.16`** / `14.3` / `5333.1` | `5333.1` | **`9933.4 / 11215.3 us`** | YES |
-| Wirehair V1 | `2/2` | `16384..68342` | `197.9 / 199.3` | `0.00` | `2.49%` | `0.35` / `5.6` / `24.9` | **`0.4`** | `27567.4 / 27825.5 us` | YES |
-| Wirehair V2 | `2/2` | `16384..68342` | `197.9 / 199.3` | `0.00` | `2.49%` | `0.35` / `4.8` / **`10.9`** | `0.4` | `23040.6 / 23337.2 us` | YES |
-| RaptorQ (RFC 6330) | `2/2` | `16384..68342` | `197.9 / 199.3` | `0.00` | `2.49%` | `0.75` / **`4.2`** / `278.8` | `0.6` | `46497.3 / 47153.2 us` | YES |
-
-*(Tradeoffs in Use Case 2: `RX Wire Ovh (to Done)` reports `mean_rx_wire_needed_overhead_pct` — received wire overhead through each receiver's completion, excluding post-completion carousel traffic (`mean_rx_wire_overhead_pct` across the full simulation window is `225.3%` in `2a`, `87.8%` in `2b`, `87.3%` in `2c`, and `105.7%` in `2d`). Serval leads all competitors on median per-packet emit (`0.15–0.19 us`) and receiver decode solve (`1.55x–5.04x` faster p50 across `2a–2d`: `1.55x–2.78x` vs Wirehair V1, `2.23x–3.07x` vs Wirehair V2, and `4.37x–5.04x` vs RaptorQ), and reaches repair offset `4,000,000,000` past RaptorQ's RFC 6330 24-bit ESI cap of `16,777,215` (Serval's full $`2^{32}`$ exact-MDS horizon follows from [Theorem 4.2 (Ch 3 §4.3, Horizon-Free Swap-Ratio Decoding)](../docs/math/03-mode1-core-and-swap-ratio.md#43-theorem-42-horizon-free-swap-ratio-decoding)). Candidly, Wirehair V1/V2 maintain much tighter per-packet emit tails (`p999 = 1.4–5.6 us`, `max = 1.9–24.9 us`) than Serval's periodic DFS leaf-fill and block-transition spikes. In `2d`, opt-in `--incremental-epoch-rebase` (`F3-Alt`) cuts the Epoch 0 -> Epoch 1 cliff by **`259.5x`** (`5,333.05 -> 20.55 us`; `5,333.1 -> 20.6 us` rounded) and cuts overall `emit_max` by `2.07x` (`5,333.1 -> 2,577.4 us`), trading a higher `emit_p999` (`14.3 -> 48.0 us`) from amortized pacing work while keeping `2.23x–4.51x` faster receiver decode (`10.3 ms` vs `23.0–46.5 ms`).)*
-
-### Use Case 3: Real-Time Live Video (`udp_live_video`)
+### Real-Time Live Video (`udp_live_video`)
 
 All Use Case 3 runs use `S = 1200 B` (`r = 0.25` in `3a–3e`, `r = 0.60` in `3f`) with Serval's Wave-D default `verify_wire_consistency = false` (trust-transport mode). `Cond. G2G p99` is computed over delivered frames only (`ok/elig`), whereas `Uncond. G2G p99` treats permanently lost frames as `inf` (eliminating survivor bias when a codec drops frames). `Emit Repair` is sender-side per-repair encode time; `Decode-Feed` is receiver-side per-datagram decode time; `Total Wire Ovh` includes `28 B` IPv4+UDP headers with total sender UDP wire bytes in parentheses. **Configured vs. observed repair windows:** Serval and CauchyCaterpillar stay strictly within configured `W` (`observed_repair_window_max <= W`), whereas Siamese's un-ACKed encoder window grows past configured `W` on these one-way streams (`observed_repair_window_max` reaches `3,124` at `3b` configured `W = 128` [`24.4x`], `6,528–7,812` at `3a`/`3c`/`3e` configured `W = 1,024`, and `10,415–13,020` at `3d`/`3f` configured `W = 4,096`).
 
@@ -343,7 +211,7 @@ All Use Case 3 runs use `S = 1200 B` (`r = 0.25` in `3a–3e`, `r = 0.60` in `3f
 
 *(Serval GF16 and GF32 both recover `100.0%` (`1,280/1,280` source packets, `240/240` frames, finite unconditional G2G p99 `1,281.91 / 1,282.29 ms`) in a single Stage-3b batched solve (`4B.1/4B.2/4B.4`), beating Siamese on blackout recovery (`100%` vs `0%`), emit p50 (`0.470` vs `10.375 us`, `22.1x`), emit p99 (`10.411` vs `12.894 us`), and decode-feed p99 (`3.325` / `2.013` vs `11.631 us`). Siamese drops `31/240` frames (`unconditional G2G p99 = inf`) while keeping `0.12` percentage points lower bare-UDP wire overhead (`64.43%` vs `64.54%`).)*
 
-### Use Case 4: Tiny-Packet VoIP & Multiplayer Game State (`udp_voip_gaming`)
+### Tiny-Packet VoIP & Multiplayer Game State (`udp_voip_gaming`)
 
 All Use Case 4 runs use `r = 0.25`. `Codec Hdr Ovh` is incremental FEC header bytes over raw payload bytes (relevant inside an already-authenticated transport for `relative`/`relative_f2`); `Total Wire Ovh` includes `28 B` IPv4+UDP headers (and the `24 B` authenticated envelope for `relative`/`relative_f2`), with total sender UDP wire bytes in parentheses. **Configured vs. observed repair windows:** all three codecs stay within configured `W = 64` in `4a` and `4b` (`observed_repair_window_max = 64`), whereas in `4c` (configured `W = 128`) Siamese's un-ACKed encoder window grows to `observed_repair_window_max = 2,000` (`15.6x` configured `W`) while Serval and CauchyCaterpillar stay at `128`.
 

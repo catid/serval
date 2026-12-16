@@ -3,63 +3,32 @@
 [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 2: Additive FFT Calculus →](02-additive-fft-calculus.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** Why polynomial evaluation gives **Serval v1 Mode 1** an exact-MDS ($`\varepsilon = 0`$, zero failure probability at $`K`$ packets) rateless fountain alongside causal streaming — contrasted with **Serval v2's** conditional-rank matrix-pencil fountains ([Ch. 9](09-block-pencil-and-streaming-v2.md)) — and how stacking two quadratic Artin–Schreier extensions ($`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$, `0x11D` / $`\alpha = \mathtt{0x20}`$ / $`\beta = \mathtt{0x2000}`$) unlocks a $`2^{32}`$ coordinate horizon with triple subfield collapse and zero-multiply Frobenius conjugation.
+> **What you'll learn in this chapter:** Why causal sliding-window erasure coding eliminates block-buffering delay for live streams — comparing **Serval v1 Mode 2** (subspace-Cauchy streaming) and **Serval v2** (`R4`/`R6` + `M2-DEC`, `T32`/`T64`, [Ch. 9](09-serval-v2-streaming.md)) against fixed-rate block codes — and how stacking quadratic Artin–Schreier extensions ($`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}} \subset \mathbb{F}_{2^{64}}^{\mathrm{tower}}`$, `0x11D` / $`\alpha = \mathtt{0x20}`$ / $`\beta = \mathtt{0x2000}`$) unlocks triple subfield collapse and zero-multiply Frobenius conjugation.
 
 ---
 
-## 1. Rateless and Causal Erasure Coding from First Principles
+## 1. Causal Streaming Erasure Coding from First Principles
 
-### 1.1 Three Paradigms: Fixed-Rate, Rateless Fountain, Causal Streaming
+### 1.1 Streaming vs. Block Erasure Coding
 
-A sender transmits equal-length $`S`$-byte packets $`D_0, D_1, \dots`$ over an erasure channel. Four architectural families serve distinct latency and overhead budgets:
+A sender transmits packets $`D_0, D_1, \dots`$ over an erasure channel. Block codes buffer an entire block of $`K`$ source packets before closing a coding window, whereas causal sliding-window streaming codes emit source packets immediately with zero buffering latency and protect a rolling window of the most recent $`W`$ packets:
 
-| Paradigm | Representative Codecs | Block Latency | Redundancy Horizon | Failure Probability at $`K`$ Packets | Typical Workload |
+| Paradigm | Representative Codecs | Block Latency | Redundancy Horizon | Recovery Guarantee | Typical Workload |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| Fixed-rate MDS | Cheetah, Leopard, ISA-L (MDS) | Full block | Fixed $`R`$, chosen up front | $`0`$ (MDS) | Storage stripes with fixed redundancy |
-| Sparse / matrix-pencil fountain | **Serval v2 `BLOCK_PC` / `P32`**, Wirehair, RaptorQ | Full block | $`2^{24}`$–$`2^{32}`$ | Conditional on full rank ([Ch. 9–10](09-block-pencil-and-streaming-v2.md)) | Constant-read broadcast & heavy scattered loss |
-| Exact-MDS algebraic fountain | **Serval v1 Mode 1** | Online or block | $`2^{32} - T`$ repairs | $`0`$, proven (§1.2) | File delivery, optical diode, NACK repair |
-| Zero-delay causal sliding window | **Serval v1 Mode 2**, **v2 `R4`/`T32`/`T64`**, Siamese, RFC 8681 | Zero (per-packet) | Unbounded stream ($`W \le 16{,}384`$) | Rank-dependent ([Ch. 7](07-mode2-causal-streaming.md), [Ch. 9](09-block-pencil-and-streaming-v2.md)) | Real-time media, interactive RPC |
+| Fixed-rate MDS | Cheetah, Leopard, ISA-L | Full block | Fixed $`R`$, chosen up front | $`0`$ failure (MDS) | Storage stripes with fixed redundancy |
+| Zero-delay causal sliding window | **Serval v1 Mode 2**, **Serval v2 `R4`/`R6`/`M2-DEC`/`T32`/`T64`**, Siamese, CauchyCaterpillar, RFC 8681 | Zero (per-packet) | Unbounded stream ($`W \le 16{,}384`$) | Full column rank ([Ch. 7](07-mode2-causal-streaming.md), [Ch. 9](09-serval-v2-streaming.md)) | Real-time video, VoIP, gaming, telemetry, QUIC/UDP |
 
-For v1 Mode 2, an unmasked common-support Cauchy block is MDS when repair and source coordinates are pairwise distinct and disjoint; a masked system recovers all unrestricted field unknowns if and only if it has full column rank (§5.5).
+For v1 Mode 2, an unmasked common-support Cauchy block is MDS whenever repair and source coordinates are pairwise distinct and disjoint; a masked staircase recovers all unrestricted field unknowns if and only if it has full column rank ([Ch. 7 §5.5](07-mode2-causal-streaming.md#55-the-three-stage-causal-decoder)). For v2 `T32`/`T64`, shifted-Cauchy trace-mismatch theorems machine-checked in Lean 4 certify nonsingularity across every `T32` ($`e \le 3`$) staircase and all critical degree-8 `T64` ($`e = 4`$) masks ([Ch. 10 §10.3](10-serval-v2-formal-proofs.md#103-shifted-cauchy-trace-mismatch-8-theorems)).
 
-### 1.2 Polynomial Evaluation and the Exact-MDS Rateless Guarantee
+### 1.2 Classical Reed–Solomon & Causal Cauchy Foundations
 
-A classical $`(N, K)`$ Reed–Solomon code ([Reed & Solomon, 1960](08-calibration-references-and-map.md#ref-rs1960)) interpolates a unique polynomial $`P \in \mathbb{F}[x]_{\lt K}`$ over distinct evaluation points $`\xi_0, \dots, \xi_{N-1}`$.
-
-**v1 Mode 1 code polynomial.** Let $`T = \mathrm{next\_pow2}(K)`$ ($`1 \le K \le 2^{24} - 1`$). The code polynomial $`P \in \mathbb{F}_{2^{32}}[x]`$ is the unique polynomial of degree $`\lt T`$ satisfying:
-
-```math
-P(\omega_k) = D_k \quad (0 \le k < K), \qquad P(\omega_m) = 0 \quad (K \le m < T).
-```
-
-Source packet $`k`$ is $`D_k`$; repair ordinal $`r \ge 0`$ evaluates $`P(\omega_{T + r})`$, occupying $`[T, 2^{32})`$ disjoint from the shortened ghost set $`G = [K, T)`$ ($`2^{32} - T`$ repair coordinates, $`2^{32} - (T - K)`$ usable total coordinates).
-
-**Theorem 1.1 (Shortened Exact-MDS Factorization, v1 Mode 1).** *Let $`G = \{\omega_K, \dots, \omega_{T-1}\}`$ and $`D_G(x) = \prod_{g \in G}(x \oplus g)`$. Then:*
-
-1. $`P(x) = D_G(x) F_0(x)`$ *for a unique $`F_0`$ of degree $`\lt K`$, so on each unrestricted field lane v1 Mode 1 is an ambient GRS code of dimension $`K`$ with column multipliers $`D_G(x_i)`$. Restricting messages to byte-plane values preserves recovery from any $`K`$ valid packets.*
-2. $`D_G`$ *factors into $`\mathrm{popcount}(T - K) \le t`$ affine linearized polynomials over the maximal aligned dyadic blocks $`[c, c + 2^j)`$ partitioning $`[K, T)`$:*
-
-```math
-D_G(x) = \prod_{\text{blocks } [c,\, c + 2^j)} \big(s_j(x) \oplus s_j(\omega_c)\big).
-```
-
-3. *Any $`K`$ distinct valid packets — sources in $`[0, K)`$ and repairs anywhere in $`[T, 2^{32})`$ — determine $`D_0, \dots, D_{K-1}`$ uniquely (`0` rank-failure probability).*
-
-**Proof.** (1) $`P`$ vanishes on $`G`$, so $`D_G \mid P`$ and $`\deg F_0 \lt K`$. (2) By $`\mathbb{F}_2`$-linearity of $`\omega`$, each aligned block $`[c, c + 2^j)`$ maps to $`\omega_c \oplus V_j`$, whose monic vanishing polynomial is $`s_j(x \oplus \omega_c) = s_j(x) \oplus s_j(\omega_c)`$ (Theorem 2.1). (3) Every received index avoids $`G`$, so $`D_G(x_i) \ne 0`$; dividing out $`D_G(x_i)`$ fixes $`F_0`$ at $`K`$ distinct points, uniquely determining $`F_0`$ and $`P`$. $`\blacksquare`$
-
-### 1.3 Block Setup, Per-Repair Work, and Measured Crossovers
-
-Sparse inactivation-peeling precodes (RaptorQ [RFC 6330](08-calibration-references-and-map.md#ref-rfc6330), Wirehair, and **Serval v2 `BLOCK_PC` / `BLOCK_P32`**) trade unconditional exact-MDS for $`O(\bar{d})`$ per-repair reads:
-
-1. **Exactness vs. Constant-Read Impossibility:** Receiving $`K`$ random repairs carries a nonzero rank-deficiency floor in probabilistic fountains (e.g., $`\le 10^{-2}`$ target in RFC 6330 §5.8), whereas v1 Mode 1 fails with probability `0` (Theorem 1.1). Conversely, Lean-proved Theorem 10.1 ([Ch. 10 §10.1](10-serval-v2-formal-proofs.md#101-constant-read-low-ram-rateless-mds-impossibility-8-theorems)) proves $`R \binom{K-1}{d} \le (K + t - 1)\binom{M}{d}`$, showing no constant-read low-RAM encoder can sustain billion-coordinate unconditional MDS — which is why v2 `BLOCK_PC`/`P32` use conditional-rank $`\mathbb{F}_{2^{64}}`$ pencils while v1 Mode 1 uses algebraic LCH transforms.
-2. **Ceilings:** RFC 6330 caps $`K \le 56{,}403`$ and ESIs $`\lt 2^{24}`$; Wirehair supports $`2 \le K \le 64{,}000`$; v1 Mode 1 supports $`1 \le K \le 2^{24} - 1`$ across $`2^{32} - (T - K)`$ usable coordinates.
-3. **The 99% Scattered-Loss Boundary:** Under independent 99% loss, $`K`$ received repairs span roughly $`99 K / T`$ disjoint aligned blocks at ~1% density. Sparse binary precodes (including v2 `BLOCK_PC`/`P32`) evaluate scattered rows in $`O(\bar{d})`$ ops regardless of span, whereas v1 Mode 1's algebraic subproduct-tree decoder pays $`O(k_s \log^2 k_s)`$ polynomial arithmetic (e.g., `0.1072 / 0.1757` GB/s vs. Wirehair V1's `2.2221 / 1.2300` GB/s at $`K = 4096, S = 1408`$ B, 99% loss; exact provenance in [code_math.md §1](../../code_math.md#1-rateless-and-causal-erasure-coding)).
+A classical $`(N, K)`$ Reed–Solomon code ([Reed & Solomon, 1960](08-calibration-references-and-map.md#ref-rs1960)) interpolates a unique polynomial $`P \in \mathbb{F}[x]_{\lt K}`$ over distinct evaluation points $`\xi_0, \dots, \xi_{N-1}`$. Expressing the evaluation at a repair coordinate $`x_r`$ via Lagrange interpolation yields a Cauchy linear combination of the covered source packets $`D_j`$ weighted by $`(x_r \oplus y_j)^{-1}`$. Serval v1 Mode 2 evaluates aligned $`G`$-packet chunks of this Cauchy sum via $`\mathbb{F}_{2^8}`$-collapsed Lin–Chung–Han additive FFTs ([Ch. 2](02-additive-fft-calculus.md), [Ch. 7](07-mode2-causal-streaming.md)), while Serval v2 `R4`/`R6` replaces chunk transforms on steady-state windows with odd-order multiplicative DFTs plus moving-origin polynomial moments ([Ch. 9](09-serval-v2-streaming.md)).
 
 ---
 
 ## 2. The 32-Dimensional Iterated Artin–Schreier Tower
 
-In characteristic $`2`$, $`a + b = a - b = a \oplus b`$, $`(a \oplus b)^{2^k} = a^{2^k} \oplus b^{2^k}`$ (Freshman's Dream), and $`\phi_k(x) = x^{2^k}`$ is a field automorphism. Serval shares Cheetah-RS's three-tier tower $`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$, extends its unit-normalized basis from 24 to 32 dimensions, and adds a fourth rung $`\mathbb{F}_{2^{64}}^{\mathrm{tower}}`$ for v2 `T64` ([Ch. 9 §9.1](09-block-pencil-and-streaming-v2.md#91-dual-gf264-finite-field-representations)).
+In characteristic $`2`$, $`a + b = a - b = a \oplus b`$, $`(a \oplus b)^{2^k} = a^{2^k} \oplus b^{2^k}`$ (Freshman's Dream), and $`\phi_k(x) = x^{2^k}`$ is a field automorphism. Serval shares Cheetah-RS's three-tier tower $`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$, extends its unit-normalized basis from 24 to 32 dimensions, and adds a fourth rung $`\mathbb{F}_{2^{64}}^{\mathrm{tower}}`$ for v2 `T64` ([Ch. 9 §9.1](09-serval-v2-streaming.md#91-tower-gf264-fourth-rung-for-t64)).
 
 ```mermaid
 flowchart BT

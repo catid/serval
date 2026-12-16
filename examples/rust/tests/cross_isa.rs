@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use serval::{
     active_isa, clear_forced_isa, has_forced_isa, host_max_isa, isa_supported, set_forced_isa,
-    FountainDecoder, FountainEncoder, IsaLevel, RepairHeader, ServalError, StreamConfig,
-    StreamDecoder, StreamEncoder, StreamParityField,
+    IsaLevel, RepairHeader, ServalError, StreamConfig, StreamDecoder, StreamEncoder,
+    StreamParityField,
 };
 
 struct ScopedIsaGuard {
@@ -82,66 +82,6 @@ fn cross_isa_scalar_and_host_max_parity_both_modes() {
                 Err(ServalError::Unsupported)
             );
         }
-    }
-
-    // --- Mode 1: Scalar encode <-> HostMax decode AND HostMax encode <-> Scalar decode ---
-    let k = 48u32;
-    let s = 317usize;
-    let srcs: Vec<Vec<u8>> = (0..k).map(|i| make_packet(100 + i as u64, s)).collect();
-    let r_indices = [
-        0u32, 1, 2, 3, 200, 201, 202, 203, 70_000, 70_001, 70_002, 70_003,
-    ];
-
-    let scalar_repairs = {
-        // SAFETY: Isolated single-test process.
-        let _guard = unsafe { ScopedIsaGuard::force(IsaLevel::Scalar).unwrap() };
-        assert_eq!(active_isa().unwrap(), IsaLevel::Scalar);
-        assert!(has_forced_isa().unwrap());
-        let mut enc = FountainEncoder::new(k, s).unwrap();
-        enc.encode_block(&srcs).unwrap();
-        enc.emit_repair_set(&r_indices).unwrap()
-    };
-    assert!(!has_forced_isa().unwrap());
-
-    let host_repairs = {
-        // SAFETY: Isolated single-test process.
-        let _guard = unsafe { ScopedIsaGuard::force(max_isa).unwrap() };
-        assert_eq!(active_isa().unwrap(), max_isa);
-        let mut enc = FountainEncoder::new(k, s).unwrap();
-        enc.encode_block(&srcs).unwrap();
-        let reps = enc.emit_repair_set(&r_indices).unwrap();
-
-        // Decode Scalar-encoded repairs under HostMax ISA!
-        let mut dec = FountainDecoder::new(k, s).unwrap();
-        for i in 0..k {
-            if (i % 4) != 0 {
-                dec.add_packet(i, &srcs[i as usize]).unwrap();
-            }
-        }
-        for (&r_idx, rep) in r_indices.iter().zip(scalar_repairs.iter()) {
-            let pid = FountainEncoder::repair_packet_id(k, r_idx).unwrap();
-            dec.add_packet(pid, rep).unwrap();
-        }
-        assert_eq!(dec.decode().unwrap(), srcs);
-        reps
-    };
-    assert_eq!(scalar_repairs, host_repairs);
-
-    // Decode HostMax-encoded repairs under Scalar ISA!
-    {
-        // SAFETY: Isolated single-test process.
-        let _guard = unsafe { ScopedIsaGuard::force(IsaLevel::Scalar).unwrap() };
-        let mut dec = FountainDecoder::new(k, s).unwrap();
-        for i in 0..k {
-            if (i % 4) != 0 {
-                dec.add_packet(i, &srcs[i as usize]).unwrap();
-            }
-        }
-        for (&r_idx, rep) in r_indices.iter().zip(host_repairs.iter()) {
-            let pid = FountainEncoder::repair_packet_id(k, r_idx).unwrap();
-            dec.add_packet(pid, rep).unwrap();
-        }
-        assert_eq!(dec.decode().unwrap(), srcs);
     }
 
     // --- Mode 2 (GF16 & GF32): Scalar <-> HostMax parity in both directions ---

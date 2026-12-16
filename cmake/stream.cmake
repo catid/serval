@@ -121,7 +121,6 @@ if(CHEETAH_RATELESS_BUILD_TESTS AND BUILD_TESTING AND
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
     target_compile_definitions(test_serval_v2_stream PRIVATE
-        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_v2_fountain_enabled}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
     if(CHEETAH_RATELESS_ARCH_X86_64)

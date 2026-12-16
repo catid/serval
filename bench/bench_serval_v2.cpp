@@ -5,7 +5,6 @@
 //   - Sweep 1 (m2) : M2-DEC (W in {128, 1024}, S=1408, loss 5..25%, reorder 0/16)
 //   - Sweep 2 (r4) : Delayed-Pair R4 (D=3, D=5, LAZY_FULL_SCAN, c=2..256, 300 rollovers)
 //   - Sweep 3 (t32): 67 B T32 variable-length framing (W=64, 0..64 B mix, e=1..3)
-//   - Sweep 4 (pc) : PC6/PC5 BLOCK_PC (K=1024/4096/16384, S=1408 & 64, loss 5..100%, +0..+2)
 //
 // Hard Binary-Audit Purity:
 //   - Strictly ISA BASELINE TU (0 SIMD/VEX/EVEX/BMI/tzcnt/popcnt, 0 .text COMDAT,
@@ -39,12 +38,6 @@ namespace {
 
 static size_t align_up_64(size_t n) {
     return (n + size_t{63u}) & ~size_t{63u};
-}
-
-static bool checked_add_sz(size_t a, size_t b, size_t* out) {
-    if (a > SIZE_MAX - b) return false;
-    *out = a + b;
-    return true;
 }
 
 static bool checked_mul_sz(size_t a, size_t b, size_t* out) {
@@ -111,74 +104,6 @@ static bool is_finite_double(double v) {
     uint64_t bits = 0u;
     std::memcpy(&bits, &v, sizeof(bits));
     return ((bits >> 52u) & UINT64_C(0x7FF)) != UINT64_C(0x7FF);
-}
-
-static bool has_hardware_tsc() {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    return true;
-#else
-    return false;
-#endif
-}
-
-static bool read_tsc_start(uint64_t* out_tsc) {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    uint32_t lo = 0u, hi = 0u;
-    // Strictly baseline SSE2 lfence + Pentium rdtsc (serialized start barrier)
-    __asm__ __volatile__("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-    *out_tsc = (static_cast<uint64_t>(hi) << 32u) | static_cast<uint64_t>(lo);
-    return true;
-#else
-    (void)out_tsc;
-    return false;
-#endif
-}
-
-static bool read_tsc_end(uint64_t* out_tsc) {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    uint32_t lo = 0u, hi = 0u;
-    // Strictly baseline SSE2 lfence + rdtsc + lfence (serialized end barrier)
-    __asm__ __volatile__("lfence\n\trdtsc\n\tlfence" : "=a"(lo), "=d"(hi) : : "memory");
-    *out_tsc = (static_cast<uint64_t>(hi) << 32u) | static_cast<uint64_t>(lo);
-    return true;
-#else
-    (void)out_tsc;
-    return false;
-#endif
-}
-
-static bool calibrate_tsc_ghz(double* out_ghz) {
-    if (!has_hardware_tsc()) {
-        *out_ghz = 0.0;
-        return false;
-    }
-    uint64_t t0 = 0u, c0 = 0u, t1 = 0u, c1 = 0u, cur = 0u;
-    if (!now_ns(&t0) || !read_tsc_start(&c0)) {
-        return false;
-    }
-    volatile uint64_t sink = 0u;
-    while (true) {
-        if (!now_ns(&cur) || cur < t0) {
-            return false;
-        }
-        if ((cur - t0) >= UINT64_C(20000000)) {
-            break;
-        }
-        sink = sink + 1u;
-    }
-    if (!read_tsc_end(&c1) || !now_ns(&t1)) {
-        return false;
-    }
-    (void)sink;
-    if (t1 <= t0 || c1 <= c0) {
-        return false;
-    }
-    const double ghz = static_cast<double>(c1 - c0) / static_cast<double>(t1 - t0);
-    if (!is_finite_double(ghz) || ghz <= 0.0) {
-        return false;
-    }
-    *out_ghz = ghz;
-    return true;
 }
 
 static void do_not_optimize_bytes(const void* p) {
@@ -406,17 +331,12 @@ struct CliConfig {
     bool        w_set;
     uint32_t    s;
     bool        s_set;
-    uint32_t    k;
-    bool        k_set;
-    uint32_t    g;
     uint32_t    loss_pct;
     bool        loss_set;
     uint32_t    reorder;
     const char* law_name;
     uint32_t    cadence;
     uint32_t    rollovers;
-    uint32_t    overhead;
-    bool        overhead_set;
     uint32_t    burst;
     uint32_t    warmup;
     uint32_t    reps;
@@ -1694,310 +1614,22 @@ static int run_sweep_tiny(const CliConfig& cfg, serval_wire_profile_t profile, c
     return rc;
 }
 
-// ============================================================================
-// Sweep 4+: Block Fountain (PC, P32, S-5 Experimental 101/102/103)
-// ============================================================================
-
-static int run_sweep_block_fountain(const CliConfig& cfg,
-                                    serval_wire_profile_t profile,
-                                    const char* suite_name,
-                                    bool have_tsc_ghz,
-                                    double tsc_ghz) {
-    serval_v2_options_t opts{};
-    const serval_status_t cdef_st = serval_fountain_v2_config_default(&opts, profile);
-    if (cdef_st == SERVAL_STATUS_UNSUPPORTED) {
-        std::fprintf(stderr, "[UNSUPPORTED] suite=%s requires -DSERVAL_ENABLE_EXPERIMENTAL_V2=ON\n",
-                     suite_name);
-        return 3;
-    }
-    if (cdef_st != SERVAL_STATUS_OK) {
-        std::fprintf(stderr, "[ERROR] %s config_default failed: %d (%s)\n",
-                     suite_name, cdef_st, serval_status_string(cdef_st));
-        return 1;
-    }
-    opts.k = cfg.k;
-    opts.packet_bytes = cfg.s;
-    opts.stripe_group_count = cfg.g;
-    opts.u_cap = 0u;  // canonical auto per K
-    opts.isa = cfg.isa;
-    opts.flags = SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
-    opts.session_epoch = 1u;
-    const uint64_t seed_mix = (profile == SERVAL_WIRE_V2_BLOCK_PC)
-        ? (cfg.seed ^ UINT64_C(0x4444))
-        : (cfg.seed ^ UINT64_C(0x4444) ^ (static_cast<uint64_t>(profile) << 40));
-    make_code_seed(opts.code_seed, seed_mix);
-
-    size_t ws_bytes = 0u;
-    serval_status_t st = serval_fountain_v2_workspace_bytes(&opts, &ws_bytes);
-    if (st != SERVAL_STATUS_OK) {
-        std::fprintf(stderr, "[ERROR] %s workspace_bytes(K=%u,S=%u,g=%u) failed: %d (%s)\n",
-                     suite_name, cfg.k, cfg.s, cfg.g, st, serval_status_string(st));
-        return 1;
-    }
-
-    const uint32_t K = cfg.k;
-    size_t row_bytes = 0u;
-    if (!checked_mul_sz(static_cast<size_t>(cfg.s), static_cast<size_t>(cfg.g), &row_bytes) ||
-        row_bytes > SIZE_MAX - size_t{64u}) {
-        std::fprintf(stderr, "[ERROR] pc row_bytes overflow\n");
-        return 2;
-    }
-    const size_t slot_stride = align_up_64(row_bytes);
-    const uint32_t ovh = cfg.overhead;
-    const uint32_t pkt_count = K + ovh;
-
-    const uint32_t lost_cnt = (cfg.loss_pct >= 100u) ? K :
-                              static_cast<uint32_t>((static_cast<uint64_t>(K) * cfg.loss_pct + 50u) / 100u);
-    const uint32_t surv_cnt = K - lost_cnt;
-    const uint32_t rep_cnt = lost_cnt + ovh;
-    const uint32_t enc_rep_cnt = (rep_cnt > 0u) ? rep_cnt : 1u;
-
-    const uint32_t reps = cfg.smoke ? 2u : cfg.reps;
-    const uint32_t warmup = cfg.smoke ? 1u : cfg.warmup;
-
-    size_t src_slab_bytes = 0u, rep_slab_bytes = 0u, slots_padded_bytes = 0u, slots_logical_bytes = 0u;
-    size_t logical_ram_bytes = 0u, padded_ram_bytes = 0u;
-    if (!checked_mul_sz(static_cast<size_t>(K), slot_stride, &src_slab_bytes) ||
-        !checked_mul_sz(static_cast<size_t>(enc_rep_cnt), slot_stride, &rep_slab_bytes) ||
-        !checked_mul_sz(static_cast<size_t>(K) + size_t{2u}, slot_stride, &slots_padded_bytes) ||
-        !checked_mul_sz(static_cast<size_t>(K) + size_t{2u}, row_bytes, &slots_logical_bytes) ||
-        !checked_add_sz(ws_bytes, slots_logical_bytes, &logical_ram_bytes) ||
-        !checked_add_sz(ws_bytes, slots_padded_bytes, &padded_ram_bytes)) {
-        std::fprintf(stderr, "[ERROR] pc slab/ram size overflow\n");
-        return 2;
-    }
-
-    uint8_t* ws = alloc_aligned_64(ws_bytes);
-    uint8_t* src_slab = alloc_aligned_64(src_slab_bytes);
-    uint8_t* rep_slab = alloc_aligned_64(rep_slab_bytes);
-    uint8_t* pristine_slots = alloc_aligned_64(slots_padded_bytes);
-    uint8_t* work_slots = alloc_aligned_64(slots_padded_bytes);
-
-    const uint8_t** src_ptrs = static_cast<const uint8_t**>(std::calloc(K, sizeof(uint8_t*)));
-    uint8_t** rep_ptrs = static_cast<uint8_t**>(std::calloc(enc_rep_cnt, sizeof(uint8_t*)));
-    uint32_t* rep_ids = static_cast<uint32_t*>(std::calloc(enc_rep_cnt, sizeof(uint32_t)));
-    uint32_t* pkt_ids = static_cast<uint32_t*>(std::calloc(K + 2u, sizeof(uint32_t)));
-    uint8_t** slot_ptrs = static_cast<uint8_t**>(std::calloc(K + 2u, sizeof(uint8_t*)));
-    uint8_t** out_ptrs = static_cast<uint8_t**>(std::calloc(K, sizeof(uint8_t*)));
-    uint8_t* is_lost = static_cast<uint8_t*>(std::calloc(K, 1u));
-    double* enc_us = static_cast<double*>(std::calloc(reps, sizeof(double)));
-    double* dec_us = static_cast<double*>(std::calloc(reps, sizeof(double)));
-    double* dec_cyc = static_cast<double*>(std::calloc(reps, sizeof(double)));
-
-    if (!ws || !src_slab || !rep_slab || !pristine_slots || !work_slots ||
-        !src_ptrs || !rep_ptrs || !rep_ids || !pkt_ids || !slot_ptrs || !out_ptrs ||
-        !is_lost || !enc_us || !dec_us || !dec_cyc) {
-        std::fprintf(stderr, "[ERROR] pc allocation failed\n");
-        free_aligned_64(ws); free_aligned_64(src_slab); free_aligned_64(rep_slab);
-        free_aligned_64(pristine_slots); free_aligned_64(work_slots);
-        std::free(src_ptrs); std::free(rep_ptrs); std::free(rep_ids);
-        std::free(pkt_ids); std::free(slot_ptrs); std::free(out_ptrs);
-        std::free(is_lost); std::free(enc_us); std::free(dec_us); std::free(dec_cyc);
-        return 1;
-    }
-
-    for (uint32_t i = 0u; i < K; ++i) {
-        src_ptrs[i] = src_slab + static_cast<size_t>(i) * slot_stride;
-        fill_deterministic(src_slab + static_cast<size_t>(i) * slot_stride, row_bytes,
-                           cfg.seed + static_cast<uint64_t>(i) * UINT64_C(0x517CC1B727220A95));
-    }
-
-    uint32_t* perm = static_cast<uint32_t*>(std::calloc(K, sizeof(uint32_t)));
-    if (!perm) {
-        free_aligned_64(ws); free_aligned_64(src_slab); free_aligned_64(rep_slab);
-        free_aligned_64(pristine_slots); free_aligned_64(work_slots);
-        std::free(src_ptrs); std::free(rep_ptrs); std::free(rep_ids);
-        std::free(pkt_ids); std::free(slot_ptrs); std::free(out_ptrs);
-        std::free(is_lost); std::free(enc_us); std::free(dec_us); std::free(dec_cyc);
-        return 1;
-    }
-    for (uint32_t i = 0u; i < K; ++i) perm[i] = i;
-    uint64_t rng = cfg.seed ^ (static_cast<uint64_t>(K) << 16u) ^ cfg.loss_pct;
-    for (uint32_t i = 0u; i < lost_cnt; ++i) {
-        const uint32_t j = i + static_cast<uint32_t>(splitmix64_next(&rng) % (K - i));
-        const uint32_t tmp = perm[i];
-        perm[i] = perm[j];
-        perm[j] = tmp;
-        is_lost[perm[i]] = 1u;
-    }
-    std::free(perm);
-
-    for (uint32_t r = 0u; r < enc_rep_cnt; ++r) {
-        rep_ids[r] = K + 19u + r * 3u;
-        rep_ptrs[r] = rep_slab + static_cast<size_t>(r) * slot_stride;
-    }
-
-    int rc = 0;
-
-    // 1. Single-shot stateless encode benchmark (compile_pc_system + repair emission)
-    for (uint32_t w = 0u; rc == 0 && w < warmup; ++w) {
-        opts.session_epoch = 1u;
-        st = serval_fountain_v2_encode_block(&opts, src_ptrs, rep_ids, rep_ptrs, enc_rep_cnt, ws, ws_bytes);
-        if (st != SERVAL_STATUS_OK) {
-            std::fprintf(stderr, "[ERROR] pc warmup encode failed: %d (%s)\n", st, serval_status_string(st));
-            rc = 1;
-        }
-    }
-    for (uint32_t r = 0u; rc == 0 && r < reps; ++r) {
-        opts.session_epoch = 1u;
-        uint64_t t0 = 0u, t1 = 0u, dt = 0u;
-        if (!now_ns(&t0)) { rc = 1; break; }
-        st = serval_fountain_v2_encode_block(&opts, src_ptrs, rep_ids, rep_ptrs, enc_rep_cnt, ws, ws_bytes);
-        if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
-        if (st != SERVAL_STATUS_OK) {
-            std::fprintf(stderr, "[ERROR] pc encode failed: %d (%s)\n", st, serval_status_string(st));
-            rc = 1;
-            break;
-        }
-        enc_us[r] = static_cast<double>(dt) * 1e-3;
-    }
-
-    // 2. Build pristine K + 2 borrowed slots + canonical in-place repair/spare aliasing
-    size_t n_cyc = 0u;
-    if (rc == 0) {
-        uint32_t idx = 0u;
-        for (uint32_t i = 0u; i < K; ++i) {
-            if (!is_lost[i]) {
-                pkt_ids[idx] = i;
-                std::memcpy(pristine_slots + static_cast<size_t>(idx) * slot_stride,
-                            src_ptrs[i], row_bytes);
-                ++idx;
-            }
-        }
-        for (uint32_t r = 0u; r < rep_cnt; ++r) {
-            pkt_ids[idx] = rep_ids[r];
-            std::memcpy(pristine_slots + static_cast<size_t>(idx) * slot_stride,
-                        rep_ptrs[r], row_bytes);
-            ++idx;
-        }
-        for (uint32_t m = pkt_count; m < K + 2u; ++m) {
-            std::memset(pristine_slots + static_cast<size_t>(m) * slot_stride, 0, row_bytes);
-        }
-
-        for (uint32_t m = 0u; m < K + 2u; ++m) {
-            slot_ptrs[m] = work_slots + static_cast<size_t>(m) * slot_stride;
-        }
-        uint32_t surv_cursor = 0u;
-        uint32_t nonsys_cursor = surv_cnt;
-        for (uint32_t i = 0u; i < K; ++i) {
-            if (!is_lost[i]) {
-                out_ptrs[i] = slot_ptrs[surv_cursor++];
-            } else {
-                out_ptrs[i] = slot_ptrs[nonsys_cursor++];
-            }
-        }
-
-        for (uint32_t w = 0u; w < warmup; ++w) {
-            std::memcpy(work_slots, pristine_slots, slots_padded_bytes);
-            st = serval_fountain_v2_decode_block(&opts, pkt_ids, slot_ptrs, pkt_count, out_ptrs, ws, ws_bytes);
-            if (st != SERVAL_STATUS_OK) {
-                std::fprintf(stderr, "[ERROR] pc warmup decode failed: %d (%s)\n",
-                             st, serval_status_string(st));
-                rc = 1;
-                break;
-            }
-        }
-        for (uint32_t r = 0u; rc == 0 && r < reps; ++r) {
-            std::memcpy(work_slots, pristine_slots, slots_padded_bytes);
-            uint64_t t0 = 0u, t1 = 0u, dt = 0u;
-            uint64_t c0 = 0u, c1 = 0u;
-            if (!now_ns(&t0)) { rc = 1; break; }
-            if (have_tsc_ghz && !read_tsc_start(&c0)) { rc = 1; break; }
-            st = serval_fountain_v2_decode_block(&opts, pkt_ids, slot_ptrs, pkt_count, out_ptrs, ws, ws_bytes);
-            if (have_tsc_ghz && !read_tsc_end(&c1)) { rc = 1; break; }
-            if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
-            if (st != SERVAL_STATUS_OK) {
-                std::fprintf(stderr, "[ERROR] pc decode failed on rep %u: %d (%s)\n",
-                             r, st, serval_status_string(st));
-                rc = 1;
-                break;
-            }
-            dec_us[r] = static_cast<double>(dt) * 1e-3;
-            if (have_tsc_ghz) {
-                if (c1 <= c0) {
-                    std::fprintf(stderr, "[ERROR] pc non-increasing serialized TSC on rep %u\n", r);
-                    rc = 1;
-                    break;
-                }
-                dec_cyc[n_cyc++] = static_cast<double>(c1 - c0) / static_cast<double>(K);
-            }
-
-            if (cfg.verify) {
-                for (uint32_t i = 0u; i < K; ++i) {
-                    if (std::memcmp(out_ptrs[i], src_ptrs[i], row_bytes) != 0) {
-                        std::fprintf(stderr, "[ERROR] pc decode memcmp mismatch on rep %u src %u\n", r, i);
-                        rc = 1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (rc == 0) {
-        const DistStats s_enc = compute_stats(enc_us, reps);
-        const DistStats s_dec = compute_stats(dec_us, reps);
-        const DistStats s_cyc = compute_stats(dec_cyc, n_cyc);
-        const double src_bytes = static_cast<double>(K) * static_cast<double>(row_bytes);
-        const double enc_gbs = (s_enc.p50 > 0.0) ? ((src_bytes / (s_enc.p50 * 1e-6)) / 1e9) : 0.0;
-        const double dec_gbs = (s_dec.p50 > 0.0) ? ((src_bytes / (s_dec.p50 * 1e-6)) / 1e9) : 0.0;
-        const double ram_ratio = static_cast<double>(logical_ram_bytes) / src_bytes;
-        const uint32_t verified_flag = cfg.verify ? 1u : 0u;
-
-        char cyc_s[32], ghz_s[32];
-        fmt_opt_double(cyc_s, sizeof(cyc_s), have_tsc_ghz && s_cyc.count > 0u, "%.2f", s_cyc.p50);
-        fmt_opt_double(ghz_s, sizeof(ghz_s), have_tsc_ghz, "%.4f", tsc_ghz);
-
-        std::printf(
-            "bench_serval_v2 suite=%s isa=%s K=%u S=%u g=%u loss=%u ovh=%u "
-            "lost_cnt=%u enc_rep_cnt=%u ws_bytes=%zu logical_ram_bytes=%zu padded_ram_bytes=%zu ram_ratio=%.5f "
-            "enc_p50_us=%.2f enc_p99_us=%.2f enc_gbs=%.4f "
-            "dec_p10_us=%.2f dec_p50_us=%.2f dec_p90_us=%.2f dec_p99_us=%.2f "
-            "dec_gbs=%.4f dec_cyc_per_pkt=%s tsc_ghz=%s verified=%u\n",
-            suite_name, cfg.isa_name, K, cfg.s, cfg.g, cfg.loss_pct, ovh,
-            lost_cnt, enc_rep_cnt, ws_bytes, logical_ram_bytes, padded_ram_bytes, ram_ratio,
-            s_enc.p50, s_enc.p99, enc_gbs,
-            s_dec.p10, s_dec.p50, s_dec.p90, s_dec.p99,
-            dec_gbs, cyc_s, ghz_s, verified_flag);
-    }
-
-    free_aligned_64(ws);
-    free_aligned_64(src_slab);
-    free_aligned_64(rep_slab);
-    free_aligned_64(pristine_slots);
-    free_aligned_64(work_slots);
-    std::free(src_ptrs);
-    std::free(rep_ptrs);
-    std::free(rep_ids);
-    std::free(pkt_ids);
-    std::free(slot_ptrs);
-    std::free(out_ptrs);
-    std::free(is_lost);
-    std::free(enc_us);
-    std::free(dec_us);
-    std::free(dec_cyc);
-    return rc;
-}
-
 static void print_usage(const char* prog) {
     std::fprintf(stderr,
-        "Usage: %s --suite <m2|r4|t32|t64|pc|p32|cauchy_small|b32_heavy|cauchy32|s5|all> [options]\n"
+        "Usage: %s --suite <m2|r4|t32|t64|all> [options]\n"
         "  --isa <auto|avx512_gfni|avx512|avx2_gfni|avx2|avx128|ssse3|neon|scalar>\n"
         "  --w <u32>          Window size (m2/r4: 64|128|1024|4096|8192|16384; t32: 64|128; t64: 64)\n"
-        "  --s <u32>          Packet bytes (m2/r4: 4..65536 mult of 4; block: 1..65536; t32/t64: 64)\n"
-        "  --k <u32>          Block K (pc/p32: 1024|4096|16384; cauchy_small: 64..256; b32_heavy: 1024|4096; cauchy32: 64..4096)\n"
-        "  --g <u32>          Stripe group count for block profiles (1..32, default 1)\n"
+        "  --s <u32>          Packet bytes (m2/r4: 4..65536 mult of 4; t32/t64: 64)\n"
         "  --loss <u32>       Loss percentage (0..100)\n"
         "  --reorder <u32>    Reorder jitter window for m2 (0..32)\n"
         "  --law <name>       R4 law: default | r4_d5 | lazy_full_scan\n"
         "  --cadence <u32>    R4 sources per repair (1..65536, default 4)\n"
         "  --rollovers <u32>  R4 full L-period bank rollovers (1..100000, default 300)\n"
-        "  --overhead <u32>   Block repair overhead (0|1|2)\n"
         "  --burst <u32>      T32/T64 contiguous burst erasures (t32: 1..3; t64: 1..4)\n"
         "  --warmup <u32>     Warmup iterations (0..10000, default 2)\n"
         "  --reps <u32>       Timed repetitions (1..100000, default 15)\n"
         "  --seed <u64>       Deterministic seed (decimal unsigned 64-bit)\n"
-        "  --smoke            Fast functional verification (no long timing loops; TSC=NA)\n"
+        "  --smoke            Fast functional verification (no long timing loops)\n"
         "  --no-verify        Skip bit-exact verification (sets verified=0)\n",
         prog);
 }
@@ -2019,17 +1651,12 @@ int main(int argc, char** argv) {
     cfg.w_set = false;
     cfg.s = 1408u;
     cfg.s_set = false;
-    cfg.k = 1024u;
-    cfg.k_set = false;
-    cfg.g = 1u;
     cfg.loss_pct = 10u;
     cfg.loss_set = false;
     cfg.reorder = 0u;
     cfg.law_name = "default";
     cfg.cadence = 4u;
     cfg.rollovers = 300u;
-    cfg.overhead = 0u;
-    cfg.overhead_set = false;
     cfg.burst = 3u;
     cfg.warmup = 2u;
     cfg.reps = 15u;
@@ -2062,11 +1689,6 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(a, "--s") == 0) {
             if (!parse_u32_strict(need_val(), &cfg.s) || cfg.s == 0u || cfg.s > 65536u) return 2;
             cfg.s_set = true;
-        } else if (std::strcmp(a, "--k") == 0) {
-            if (!parse_u32_strict(need_val(), &cfg.k) || cfg.k == 0u || cfg.k > 65536u) return 2;
-            cfg.k_set = true;
-        } else if (std::strcmp(a, "--g") == 0) {
-            if (!parse_u32_strict(need_val(), &cfg.g) || cfg.g < 1u || cfg.g > 32u) return 2;
         } else if (std::strcmp(a, "--loss") == 0) {
             if (!parse_u32_strict(need_val(), &cfg.loss_pct) || cfg.loss_pct > 100u) return 2;
             cfg.loss_set = true;
@@ -2084,9 +1706,6 @@ int main(int argc, char** argv) {
             if (!parse_u32_strict(need_val(), &cfg.cadence) || cfg.cadence == 0u || cfg.cadence > 65536u) return 2;
         } else if (std::strcmp(a, "--rollovers") == 0) {
             if (!parse_u32_strict(need_val(), &cfg.rollovers) || cfg.rollovers == 0u || cfg.rollovers > 100000u) return 2;
-        } else if (std::strcmp(a, "--overhead") == 0) {
-            if (!parse_u32_strict(need_val(), &cfg.overhead) || cfg.overhead > 2u) return 2;
-            cfg.overhead_set = true;
         } else if (std::strcmp(a, "--burst") == 0) {
             if (!parse_u32_strict(need_val(), &cfg.burst) || cfg.burst < 1u || cfg.burst > 4u) return 2;
         } else if (std::strcmp(a, "--warmup") == 0) {
@@ -2111,22 +1730,14 @@ int main(int argc, char** argv) {
     const bool is_r4 = (std::strcmp(cfg.suite, "r4") == 0);
     const bool is_t32 = (std::strcmp(cfg.suite, "t32") == 0);
     const bool is_t64 = (std::strcmp(cfg.suite, "t64") == 0);
-    const bool is_pc = (std::strcmp(cfg.suite, "pc") == 0);
-    const bool is_p32 = (std::strcmp(cfg.suite, "p32") == 0);
-    const bool is_cauchy_small = (std::strcmp(cfg.suite, "cauchy_small") == 0);
-    const bool is_b32_heavy = (std::strcmp(cfg.suite, "b32_heavy") == 0);
-    const bool is_cauchy32 = (std::strcmp(cfg.suite, "cauchy32") == 0);
-    const bool is_s5 = (std::strcmp(cfg.suite, "s5") == 0);
     const bool is_all = (std::strcmp(cfg.suite, "all") == 0);
-    const bool is_block = is_pc || is_p32 || is_cauchy_small || is_b32_heavy || is_cauchy32 || is_s5;
-    if (!is_m2 && !is_r4 && !is_t32 && !is_t64 && !is_block && !is_all) {
+    if (!is_m2 && !is_r4 && !is_t32 && !is_t64 && !is_all) {
         std::fprintf(stderr,
-            "[FATAL] Unknown --suite '%s' (expected m2|r4|t32|t64|pc|p32|cauchy_small|b32_heavy|cauchy32|s5|all)\n",
+            "[FATAL] Unknown --suite '%s' (expected m2|r4|t32|t64|all)\n",
             cfg.suite);
         return 2;
     }
 
-    // Preflight active/requested ISA strictly via public C99 API
     if (cfg.isa == SERVAL_V2_ISA_AUTO) {
         const serval_isa_t active = serval_active_isa();
         if (serval_isa_supported(active) == 0) {
@@ -2144,64 +1755,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Only calibrate hardware TSC on x86-64 block/all non-smoke runs (emit NA on non-x86 or --smoke!)
-    bool have_tsc_ghz = false;
-    double tsc_ghz = 0.0;
-    if ((is_block || is_all) && !cfg.smoke && has_hardware_tsc()) {
-        if (!calibrate_tsc_ghz(&tsc_ghz)) {
-            std::fprintf(stderr, "[FATAL] Failed to calibrate serialized TSC frequency\n");
-            return 1;
-        }
-        have_tsc_ghz = true;
-    }
-
     if (is_m2) return run_sweep_m2(cfg);
     if (is_r4) return run_sweep_r4(cfg);
     if (is_t32) return run_sweep_tiny(cfg, SERVAL_WIRE_V2_STREAM_T32, "t32");
     if (is_t64) return run_sweep_tiny(cfg, SERVAL_WIRE_V2_STREAM_T64, "t64");
-    if (is_pc) return run_sweep_block_fountain(cfg, SERVAL_WIRE_V2_BLOCK_PC, "pc", have_tsc_ghz, tsc_ghz);
-    if (is_p32) return run_sweep_block_fountain(cfg, SERVAL_WIRE_V2_BLOCK_P32, "p32", have_tsc_ghz, tsc_ghz);
-    if (is_cauchy_small) {
-        CliConfig c = cfg;
-        if (!c.k_set) c.k = 256u;
-        if (!c.s_set) c.s = 64u;
-        if (!c.loss_set) c.loss_pct = 50u;
-        return run_sweep_block_fountain(c, SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, "cauchy_small",
-                                        have_tsc_ghz, tsc_ghz);
-    }
-    if (is_b32_heavy) {
-        CliConfig c = cfg;
-        if (!c.s_set) c.s = 64u;
-        if (!c.loss_set) c.loss_pct = 99u;
-        if (!c.overhead_set) c.overhead = 1u;
-        return run_sweep_block_fountain(c, SERVAL_WIRE_V2_BLOCK_B32_HEAVY, "b32_heavy",
-                                        have_tsc_ghz, tsc_ghz);
-    }
-    if (is_cauchy32) {
-        CliConfig c = cfg;
-        if (!c.s_set) c.s = 64u;
-        if (!c.loss_set) c.loss_pct = 2u;
-        return run_sweep_block_fountain(c, SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT, "cauchy32",
-                                        have_tsc_ghz, tsc_ghz);
-    }
-    if (is_s5) {
-        CliConfig c1 = cfg;
-        c1.k = 256u; c1.s = 64u; c1.g = 1u; c1.loss_pct = 50u; c1.overhead = 0u;
-        const int r1 = run_sweep_block_fountain(c1, SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, "cauchy_small",
-                                                have_tsc_ghz, tsc_ghz);
-        if (r1 == 3) return 3;
-        CliConfig c2 = cfg;
-        c2.k = 1024u; c2.s = 64u; c2.g = 1u; c2.loss_pct = 99u; c2.overhead = 1u;
-        const int r2 = run_sweep_block_fountain(c2, SERVAL_WIRE_V2_BLOCK_B32_HEAVY, "b32_heavy",
-                                                have_tsc_ghz, tsc_ghz);
-        CliConfig c3 = cfg;
-        c3.k = 4096u; c3.s = 64u; c3.g = 1u; c3.loss_pct = 2u; c3.overhead = 0u;
-        const int r3 = run_sweep_block_fountain(c3, SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT, "cauchy32",
-                                                have_tsc_ghz, tsc_ghz);
-        return (r1 == 0 && r2 == 0 && r3 == 0) ? 0 : 1;
-    }
 
-    // --suite all (all 5 non-experimental v2 suites)
+    // --suite all (all streaming v2 suites: M2-DEC, R4, T32)
     int rc = 0;
     rc |= run_sweep_m2(cfg);
     rc |= run_sweep_r4(cfg);
@@ -2212,7 +1771,5 @@ int main(int argc, char** argv) {
     t32_cfg.s_set = true;
     if (t32_cfg.burst > 3u) t32_cfg.burst = 3u;
     rc |= run_sweep_tiny(t32_cfg, SERVAL_WIRE_V2_STREAM_T32, "t32");
-    rc |= run_sweep_block_fountain(cfg, SERVAL_WIRE_V2_BLOCK_PC, "pc", have_tsc_ghz, tsc_ghz);
-    rc |= run_sweep_block_fountain(cfg, SERVAL_WIRE_V2_BLOCK_P32, "p32", have_tsc_ghz, tsc_ghz);
     return (rc == 0) ? 0 : 1;
 }

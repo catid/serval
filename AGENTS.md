@@ -45,5 +45,5 @@ Do **not** declare a documentation update complete until this command exits `0` 
 
 ## 2. Build, ISA Isolation & Push Hygiene
 - **Non-interactive shell commands:** Always pass `-f` / `-rf` for `cp`/`mv`/`rm` and `-o BatchMode=yes` for `ssh`/`scp`.
-- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and verify per-TU SIMD isolation (`0` baseline SIMD leaks, `-fno-exceptions -fno-rtti -fno-lto`, `219` C99 ABI exports when fountain+streaming are enabled, `0` hot-path allocations). Keep PGO OFF by default.
+- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and verify per-TU SIMD isolation (`0` baseline SIMD leaks, `-fno-exceptions -fno-rtti -fno-lto`, `98` C99 ABI exports, `0` hot-path allocations). Keep PGO OFF by default.
 - **Forwarded SSH agent for GitHub push:** If the inherited `SSH_AUTH_SOCK` is stale, locate the live agent under `/tmp/ssh-*/agent.*`, validate with `ssh-add -l` and `ssh -o BatchMode=yes -T git@github.com`, and export it only for the push command.

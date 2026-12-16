@@ -8,10 +8,10 @@
 #                        preserving strict per-TU ISA isolation across baseline
 #                        and SIMD leaf translation units
 #   - serval_fuzz_c    : fuzz- and sanitizer-instrumented static C ABI library
-#   - fuzz_headers     : Mode 1 & Mode 2 wire header parser/serializer fuzzer
-#   - fuzz_fountain    : Mode 1 FountainEncoder + FountainDecoder end-to-end fuzzer
+#   - fuzz_headers     : Mode 2 wire header parser/serializer fuzzer
 #   - fuzz_stream      : Mode 2 StreamEncoder + StreamDecoder end-to-end fuzzer
 #   - fuzz_c_api       : C99 ABI (serval_c.h) + C++20 wire identity fuzzer
+#   - fuzz_v2_stream   : Serval v2 streaming (R4/M2-DEC, T32, T64) fuzzer
 #   - fuzz_smoke       : custom target executing smoke iterations across all fuzzers
 #   - CTest *_smoke tests (when BUILD_TESTING=ON and libFuzzer driver is active)
 
@@ -344,12 +344,7 @@ target_compile_options(serval_fuzz_core PRIVATE
 target_link_libraries(serval_fuzz_core PUBLIC Threads::Threads)
 
 string(JOIN ";" _serval_fuzz_src_joined ${_serval_fuzz_core_sources})
-set(_serval_fuzz_has_fountain OFF)
 set(_serval_fuzz_has_stream OFF)
-if(_serval_fuzz_src_joined MATCHES "fountain_encoder\\.cpp" AND
-   _serval_fuzz_src_joined MATCHES "fountain_decoder\\.cpp")
-    set(_serval_fuzz_has_fountain ON)
-endif()
 if(_serval_fuzz_src_joined MATCHES "stream_encoder\\.cpp" AND
    _serval_fuzz_src_joined MATCHES "stream_decoder\\.cpp")
     set(_serval_fuzz_has_stream ON)
@@ -358,15 +353,12 @@ endif()
 # ----------------------------------------------------------------------------
 # Fuzz-Instrumented Static C ABI Wrapper
 # ----------------------------------------------------------------------------
-if(_serval_fuzz_has_stream AND (_serval_fuzz_has_fountain OR SERVAL_STREAM_ONLY) AND
+if(_serval_fuzz_has_stream AND
    EXISTS "${_serval_fuzz_root}/src/serval_c.cpp")
     set(_serval_fuzz_c_sources
         "${_serval_fuzz_root}/src/serval_c.cpp"
         "${_serval_fuzz_root}/src/serval_c_stream.cpp"
     )
-    if(_serval_fuzz_has_fountain AND EXISTS "${_serval_fuzz_root}/src/serval_c_fountain.cpp")
-        list(APPEND _serval_fuzz_c_sources "${_serval_fuzz_root}/src/serval_c_fountain.cpp")
-    endif()
     if(EXISTS "${_serval_fuzz_root}/src/serval_v2_c.cpp")
         list(APPEND _serval_fuzz_c_sources "${_serval_fuzz_root}/src/serval_v2_c.cpp")
     endif()
@@ -389,8 +381,6 @@ if(_serval_fuzz_has_stream AND (_serval_fuzz_has_fountain OR SERVAL_STREAM_ONLY)
             SERVAL_C_STATIC
         PRIVATE
             ${_serval_fuzz_core_defs}
-            SERVAL_STREAM_ONLY=$<BOOL:${SERVAL_STREAM_ONLY}>
-            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_v2_fountain_enabled}>
             SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
     target_compile_options(serval_fuzz_c PRIVATE
@@ -453,24 +443,15 @@ function(_serval_add_fuzzer target_name src_rel)
 endfunction()
 
 # ----------------------------------------------------------------------------
-# Register All 4 Fuzz Targets
+# Register All 4 Streaming Fuzz Targets
 # ----------------------------------------------------------------------------
-if(_serval_fuzz_has_fountain AND _serval_fuzz_has_stream)
-    _serval_add_fuzzer(fuzz_headers fuzz/fuzz_headers.cpp serval_fuzz_core)
-endif()
-
-if(_serval_fuzz_has_fountain)
-    _serval_add_fuzzer(fuzz_fountain fuzz/fuzz_fountain.cpp serval_fuzz_core)
-endif()
-
 if(_serval_fuzz_has_stream)
+    _serval_add_fuzzer(fuzz_headers fuzz/fuzz_headers.cpp serval_fuzz_core)
     _serval_add_fuzzer(fuzz_stream fuzz/fuzz_stream.cpp serval_fuzz_core)
 endif()
 
 if(TARGET serval_fuzz_c)
-    if(_serval_fuzz_has_fountain)
-        _serval_add_fuzzer(fuzz_c_api fuzz/fuzz_c_api.cpp serval_fuzz_c serval_fuzz_core)
-    endif()
+    _serval_add_fuzzer(fuzz_c_api fuzz/fuzz_c_api.cpp serval_fuzz_c serval_fuzz_core)
     _serval_add_fuzzer(fuzz_v2_stream fuzz/fuzz_v2_stream.cpp serval_fuzz_c serval_fuzz_core)
 endif()
 

@@ -4,8 +4,6 @@
 // Package serval provides idiomatic, memory-safe Go (cgo) bindings for the
 // Serval (cheetah-rateless) erasure coding library:
 //
-//   - Mode 1 (FountainEncoder / FountainDecoder): Horizon-free exact-MDS block
-//     fountain coding across a 2^32 coordinate space with zero reception overhead.
 //   - Mode 2 (StreamEncoder / StreamDecoder): Zero-delay causal sliding-window
 //     streaming erasure coding with poll-based causal recovery.
 //
@@ -63,16 +61,6 @@ const (
 	VersionMinor uint32 = C.SERVAL_VERSION_MINOR
 	VersionPatch uint32 = C.SERVAL_VERSION_PATCH
 	MaxThreads   uint32 = C.SERVAL_MAX_THREADS
-
-	FountainMaxK                       uint32 = C.SERVAL_FOUNTAIN_MAX_K
-	FountainAutoThreshold              uint32 = C.SERVAL_FOUNTAIN_AUTO_THRESHOLD
-	FountainInvalidCoord               uint64 = C.SERVAL_FOUNTAIN_INVALID_COORD
-	FountainHeaderBytes                int    = int(C.SERVAL_FOUNTAIN_HEADER_BYTES)
-	FountainHeaderCompactMinBytes      int    = int(C.SERVAL_FOUNTAIN_HEADER_COMPACT_MIN_BYTES)
-	FountainHeaderCompactMaxBytes      int    = int(C.SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES)
-	FountainHeaderSessionID4Bytes      int    = int(C.SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES)
-	FountainHeaderSessionBlk16ID4Bytes int    = int(C.SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES)
-	FountainHeaderSessionBlk32ID4Bytes int    = int(C.SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES)
 
 	StreamMinWindow                  uint32 = C.SERVAL_STREAM_MIN_WINDOW
 	StreamMaxWindow                  uint32 = C.SERVAL_STREAM_MAX_WINDOW
@@ -349,32 +337,6 @@ func Version() string {
 	return C.GoString(C.serval_version_string())
 }
 
-// Tier identifies the Artin-Schreier field tier for Mode 1 coordinates.
-type Tier uint32
-
-const (
-	TierInvalid Tier = C.SERVAL_TIER_INVALID
-	Tier8       Tier = C.SERVAL_TIER_8
-	Tier16      Tier = C.SERVAL_TIER_16
-	Tier32      Tier = C.SERVAL_TIER_32
-)
-
-// String returns the human-readable name of the field tier.
-func (t Tier) String() string {
-	switch t {
-	case TierInvalid:
-		return "Invalid"
-	case Tier8:
-		return "Tier8(GF256)"
-	case Tier16:
-		return "Tier16(GF65536)"
-	case Tier32:
-		return "Tier32(GF2^32)"
-	default:
-		return fmt.Sprintf("UnknownTier(%d)", uint32(t))
-	}
-}
-
 // ISALevel identifies the runtime SIMD ISA dispatch level.
 type ISALevel uint32
 
@@ -629,13 +591,6 @@ func uint32sRange(s []uint32) (uintptr, uintptr) {
 		return 0, 0
 	}
 	return uintptr(unsafe.Pointer(&s[0])), uintptr(len(s)) * unsafe.Sizeof(uint32(0))
-}
-
-func fountainConfigRange(cfg *FountainConfig) (uintptr, uintptr) {
-	if cfg == nil {
-		return 0, 0
-	}
-	return uintptr(unsafe.Pointer(cfg)), unsafe.Sizeof(FountainConfig{})
 }
 
 func nextPow2Uint64(k uint32) uint64 {

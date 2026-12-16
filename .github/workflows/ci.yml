@@ -85,9 +85,7 @@ jobs:
         if: ${{ matrix.run_examples }}
         run: |
           set -euo pipefail
-          ./build/fountain_example
           ./build/stream_example
-          ./build/multithreaded_example
 
       - name: Build Production Hooks-OFF (Release + Debug) & Audit x86-64 ELF ISA Purity
         if: ${{ matrix.audit_elf }}
@@ -163,33 +161,34 @@ jobs:
 
           int main(void) {
               if (serval_abi_version() != SERVAL_C_ABI_VERSION) return 1;
-              serval_fountain_config_t cfg;
-              serval_fountain_config_default(&cfg);
-              serval_fountain_encoder_t* enc = NULL;
-              if (serval_fountain_encoder_create(8u, 64u, &cfg, &enc) != SERVAL_STATUS_OK || !enc) return 2;
+              serval_stream_config_t cfg;
+              serval_stream_config_default(&cfg);
+              cfg.window_size = 32u;
+              cfg.packet_bytes = 64u;
+              cfg.parity_field = SERVAL_STREAM_PARITY_GF16;
+              serval_stream_encoder_t* enc = NULL;
+              if (serval_stream_encoder_create(&cfg, &enc) != SERVAL_STATUS_OK || !enc) return 2;
+              serval_stream_decoder_t* dec = NULL;
+              if (serval_stream_decoder_create(&cfg, NULL, NULL, &dec) != SERVAL_STATUS_OK || !dec) return 3;
               uint8_t src[8u * 64u];
-              const uint8_t* src_ptrs[8];
-              for (uint32_t i = 0; i < 8u; ++i) {
+              for (uint64_t i = 0; i < 8u; ++i) {
                   memset(src + (size_t)i * 64u, (int)(i + 1u), 64u);
-                  src_ptrs[i] = src + (size_t)i * 64u;
+                  if (serval_stream_encoder_add_source_packet(enc, i, src + (size_t)i * 64u, 64u) != SERVAL_STATUS_OK) return 4;
+                  if (i != 3u) {
+                      if (serval_stream_decoder_add_source_packet(dec, i, src + (size_t)i * 64u, 64u) != SERVAL_STATUS_OK) return 5;
+                  }
               }
-              if (serval_fountain_encoder_encode_block(enc, src_ptrs, 8u) != SERVAL_STATUS_OK) return 3;
               uint8_t rep[64];
-              size_t written = 0u;
-              if (serval_fountain_encoder_emit_repair(enc, 0u, rep, sizeof(rep), &written) != SERVAL_STATUS_OK || written != 64u) return 4;
-              serval_fountain_decoder_t* dec = NULL;
-              if (serval_fountain_decoder_create(8u, 64u, &cfg, &dec) != SERVAL_STATUS_OK || !dec) return 5;
-              for (uint32_t i = 1; i < 8u; ++i) {
-                  if (serval_fountain_decoder_add_packet(dec, i, src_ptrs[i], 64u) != SERVAL_STATUS_OK) return 6;
-              }
-              if (serval_fountain_decoder_add_packet(dec, serval_fountain_repair_packet_id(8u, 0u), rep, written) != SERVAL_STATUS_OK) return 7;
-              uint8_t out[8u * 64u];
-              uint8_t* out_ptrs[8];
-              for (uint32_t i = 0; i < 8u; ++i) out_ptrs[i] = out + (size_t)i * 64u;
-              if (serval_fountain_decoder_decode(dec, out_ptrs, 8u) != SERVAL_STATUS_OK) return 8;
-              if (memcmp(src, out, sizeof(src)) != 0) return 9;
-              serval_fountain_decoder_destroy(dec);
-              serval_fountain_encoder_destroy(enc);
+              serval_stream_repair_header_t hdr;
+              if (serval_stream_encoder_emit_repair(enc, rep, sizeof(rep), &hdr) != SERVAL_STATUS_OK) return 6;
+              if (serval_stream_decoder_add_repair_packet(dec, &hdr, rep, sizeof(rep)) != SERVAL_STATUS_OK) return 7;
+              uint64_t rec_seq = 0u;
+              uint8_t out[64];
+              size_t out_len = 0u;
+              if (serval_stream_decoder_pop_recovered(dec, &rec_seq, out, sizeof(out), &out_len) != SERVAL_STATUS_OK) return 8;
+              if (rec_seq != 3u || out_len != 64u || memcmp(out, src + 3u * 64u, 64u) != 0) return 9;
+              serval_stream_decoder_destroy(dec);
+              serval_stream_encoder_destroy(enc);
               printf("serval pure-C smoke PASS (abi=%u, ver=%s, isa=%s)\n",
                      serval_abi_version(), serval_version_string(), serval_active_isa_name());
               return 0;
@@ -362,7 +361,7 @@ jobs:
             -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
             -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
             -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
-          cmake --build build-fuzz --target fuzz_headers fuzz_fountain fuzz_stream fuzz_c_api -j
+          cmake --build build-fuzz --target fuzz_headers fuzz_stream fuzz_v2_stream fuzz_c_api -j
 
       - name: Run 4/4 libFuzzer Smoke Tests
         env:
@@ -370,7 +369,7 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           ctest --test-dir build-fuzz \
-            -R "^fuzz_(headers|fountain|stream|c_api)_smoke$" \
+            -R "^fuzz_(headers|stream|v2_stream|c_api)_smoke$" \
             --no-tests=error \
             --output-on-failure
 
@@ -544,7 +543,7 @@ jobs:
           REPO: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          for cmd in fountain_demo stream_demo file_transfer_demo; do
+          for cmd in stream_demo; do
             CGO_CFLAGS="-I$REPO/include" \
             CGO_LDFLAGS="-L$HOOKS -Wl,-rpath,$HOOKS -lserval" \
             go build -tags serval_custom_cgo -o "/tmp/go_prod_${cmd}" "./cmd/${cmd}"

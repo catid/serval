@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-Realistic Real-UDP Application Scenario Matrix Runner for Serval vs. Competitors.
+Realistic Real-UDP Streaming Application Scenario Matrix Runner for Serval vs. Competitors.
 
-Executes all 4 real-UDP simulation applications:
-  1. udp_file_transfer  (Mode 1: reliable object/file delivery)
-  2. udp_data_diode     (Mode 1: one-way optical diode / staggered multi-receiver carousel)
-  3. udp_live_video     (Mode 2: 60/120 fps real-time live video with Gilbert loss & blackouts)
-  4. udp_voip_gaming    (Mode 2: 50-500 Hz tiny-packet VoIP & multiplayer game state)
+Executes both real-UDP streaming simulation applications:
+  1. udp_live_video     (60/120 fps real-time live video with Gilbert loss & blackouts)
+  2. udp_voip_gaming    (50-500 Hz tiny-packet VoIP & multiplayer game state)
 
-Compares Serval against the best available competitor (Wirehair V1/V2, RaptorQ,
-Siamese, CauchyCaterpillar) under identical random seeds and real Linux AF_INET /
+Compares Serval against the best available streaming competitors (Siamese,
+CauchyCaterpillar) under identical random seeds and real Linux AF_INET /
 SOCK_DGRAM loopback UDP datagrams, verifying zero kernel drops, exact app/codec
 identity, required table metrics, and 100% byte-exact recovery on every decoded
-file/frame/packet.
+frame/packet.
 """
 
 from __future__ import annotations
@@ -51,8 +49,6 @@ MAX_SIMULATED_FRAMES = 5_000_000
 MAX_SIMULATED_PACKETS = 10_000_000
 
 BINARY_TO_USE_CASE: dict[str, str] = {
-    "udp_file_transfer": "file",
-    "udp_data_diode": "diode",
     "udp_live_video": "video",
     "udp_voip_gaming": "voip",
 }
@@ -69,7 +65,7 @@ class VariantSpec:
 @dataclasses.dataclass(frozen=True)
 class ScenarioSpec:
     scenario_id: str
-    use_case: str       # "file" | "diode" | "video" | "voip"
+    use_case: str       # "video" | "voip"
     binary: str         # executable filename
     title: str
     description: str
@@ -88,253 +84,7 @@ def build_scenario_matrix(seed: int) -> list[ScenarioSpec]:
 
     return [
         # =====================================================================
-        # Use Case 1: Reliable UDP File / Object Transfer (Mode 1)
-        # =====================================================================
-        ScenarioSpec(
-            scenario_id="file_wan_5pct",
-            use_case="file",
-            binary="udp_file_transfer",
-            title="Use Case 1a: WAN File Transfer (K=1024, S=1408 B, 5% random loss + 5% reorder)",
-            description="4 blocks (~5.5 MiB) over lossy, reordered WAN UDP.",
-            seed_offset=0,
-            base_args=[
-                "--k", "1024",
-                "--packet-bytes", "1408",
-                "--blocks", "4",
-                "--loss-model", "random",
-                "--loss-rate", "0.05",
-                "--reorder-prob", "0.05",
-                "--reorder-max-delay-ms", "8",
-                "--seed", seed_str(0),
-                "--json",
-            ],
-            variants=[
-                VariantSpec("Serval (compact M1-Var)", "serval", ["--codec", "serval", "--framing", "compact", "--policy", "full"]),
-                VariantSpec("Serval (legacy16)", "serval", ["--codec", "serval", "--framing", "legacy16", "--policy", "full"]),
-                VariantSpec("Serval (session6)", "serval", ["--codec", "serval", "--framing", "session6", "--policy", "full"]),
-                VariantSpec("Wirehair V1", "wirehair", ["--codec", "wirehair"]),
-                VariantSpec("Wirehair V2", "wirehair_v2", ["--codec", "wirehair_v2"]),
-                VariantSpec("RaptorQ (RFC 6330)", "raptorq", ["--codec", "raptorq"]),
-            ],
-            quick=True,
-        ),
-        ScenarioSpec(
-            scenario_id="file_wifi_gilbert",
-            use_case="file",
-            binary="udp_file_transfer",
-            title="Use Case 1b: Bursty Wi-Fi File Transfer (K=1024, S=1408 B, Gilbert 10% loss, burst=6)",
-            description="4 blocks over correlated Wi-Fi burst loss + jitter.",
-            seed_offset=1,
-            base_args=[
-                "--k", "1024",
-                "--packet-bytes", "1408",
-                "--blocks", "4",
-                "--loss-model", "gilbert",
-                "--loss-rate", "0.10",
-                "--mean-burst", "6",
-                "--jitter-ms", "4",
-                "--seed", seed_str(1),
-                "--json",
-            ],
-            variants=[
-                VariantSpec("Serval (compact M1-Var)", "serval", ["--codec", "serval", "--framing", "compact", "--policy", "full"]),
-                VariantSpec("Wirehair V1", "wirehair", ["--codec", "wirehair"]),
-                VariantSpec("Wirehair V2", "wirehair_v2", ["--codec", "wirehair_v2"]),
-                VariantSpec("RaptorQ (RFC 6330)", "raptorq", ["--codec", "raptorq"]),
-            ],
-            quick=False,
-        ),
-        ScenarioSpec(
-            scenario_id="file_heavy_loss_4k",
-            use_case="file",
-            binary="udp_file_transfer",
-            title="Use Case 1c: Large-Block Heavy Loss (K=4096, S=1408 B, 30% random loss)",
-            description="2 large 5.5 MiB blocks under severe 30% packet loss.",
-            seed_offset=2,
-            base_args=[
-                "--k", "4096",
-                "--packet-bytes", "1408",
-                "--blocks", "2",
-                "--loss-model", "random",
-                "--loss-rate", "0.30",
-                "--seed", seed_str(2),
-                "--json",
-            ],
-            variants=[
-                VariantSpec("Serval (compact M1-Var)", "serval", ["--codec", "serval", "--framing", "compact", "--policy", "full"]),
-                VariantSpec("Wirehair V1", "wirehair", ["--codec", "wirehair"]),
-                VariantSpec("Wirehair V2", "wirehair_v2", ["--codec", "wirehair_v2"]),
-                VariantSpec("RaptorQ (RFC 6330)", "raptorq", ["--codec", "raptorq"]),
-            ],
-            quick=False,
-        ),
-        ScenarioSpec(
-            scenario_id="file_verify_extra_74a",
-            use_case="file",
-            binary="udp_file_transfer",
-            title="Use Case 1d (Wave D 7.4a): Single-Packet Corruption Catch via K+1 Syndrome Check (K=1024, S=1408 B)",
-            description=(
-                "4 blocks over 5% loss + 5% reordered WAN UDP; Serval verifies the (K+1)-th UDP packet via "
-                "FountainDecoder::verify_extra_packet() and catches an injected 1-bit payload flip per block "
-                "with zero wire-format changes, benchmarked alongside fair baselines without K+1 syndrome verification."
-            ),
-            seed_offset=3,
-            base_args=[
-                "--k", "1024",
-                "--packet-bytes", "1408",
-                "--blocks", "4",
-                "--loss-model", "random",
-                "--loss-rate", "0.05",
-                "--reorder-prob", "0.05",
-                "--reorder-max-delay-ms", "8",
-                "--seed", seed_str(3),
-                "--json",
-            ],
-            variants=[
-                VariantSpec(
-                    "Serval (Wave D 7.4a K+1 verify + bitflip catch)",
-                    "serval",
-                    ["--codec", "serval", "--framing", "compact", "--policy", "full", "--verify-extra-packet", "--inject-bitflip"],
-                ),
-                VariantSpec("Serval (compact M1-Var baseline)", "serval", ["--codec", "serval", "--framing", "compact", "--policy", "full"]),
-                VariantSpec("Wirehair V1", "wirehair", ["--codec", "wirehair"]),
-                VariantSpec("Wirehair V2", "wirehair_v2", ["--codec", "wirehair_v2"]),
-                VariantSpec("RaptorQ (RFC 6330)", "raptorq", ["--codec", "raptorq"]),
-            ],
-            quick=True,
-        ),
-
-        # =====================================================================
-        # Use Case 2: One-Way Optical Data Diode / Asynchronous Carousel (Mode 1)
-        # =====================================================================
-        ScenarioSpec(
-            scenario_id="diode_staggered_join",
-            use_case="diode",
-            binary="udp_data_diode",
-            title="Use Case 2a: Optical Data Diode Staggered Joins (K=1024, S=1408 B, joins 0/200/500 ms)",
-            description="3 asynchronous receivers joining a 100 Mbps one-way UDP carousel at 0, 200, and 500 ms with 5% loss.",
-            seed_offset=10,
-            base_args=[
-                "--k", "1024",
-                "--packet-bytes", "1408",
-                "--start-repair-id", "0",
-                "--rate-mbps", "100",
-                "--join-times", "0,200,500",
-                "--loss-model", "random",
-                "--loss-rate", "0.05",
-                "--seed", seed_str(10),
-                "--json",
-            ],
-            variants=[
-                VariantSpec("Serval (compact M1-Var)", "serval", ["--codec", "serval", "--framing", "compact"]),
-                VariantSpec("Wirehair V1", "wirehair", ["--codec", "wirehair"]),
-                VariantSpec("Wirehair V2", "wirehair_v2", ["--codec", "wirehair_v2"]),
-                VariantSpec("RaptorQ (RFC 6330)", "raptorq", ["--codec", "raptorq"]),
-            ],
-            quick=True,
-        ),
-        ScenarioSpec(
-            scenario_id="diode_horizon_1m",
-            use_case="diode",
-            binary="udp_data_diode",
-            title="Use Case 2b: Mid-Carousel High-Offset Sample (start_repair_id=1,000,000, joins 0/200 ms)",
-            description=(
-                "Short sample from a fresh encoder starting at repair offset 1,000,000 "
-                "(first packet ID 1,001,024; ~116 s offset at 100 Mbps, 5% loss)."
-            ),
-            seed_offset=11,
-            base_args=[
-                "--k", "1024",
-                "--packet-bytes", "1408",
-                "--start-repair-id", "1000000",
-                "--rate-mbps", "100",
-                "--join-times", "0,200",
-                "--loss-model", "random",
-                "--loss-rate", "0.05",
-                "--seed", seed_str(11),
-                "--json",
-            ],
-            variants=[
-                VariantSpec("Serval (compact M1-Var)", "serval", ["--codec", "serval", "--framing", "compact"]),
-                VariantSpec("Wirehair V1", "wirehair", ["--codec", "wirehair"]),
-                VariantSpec("Wirehair V2", "wirehair_v2", ["--codec", "wirehair_v2"]),
-                VariantSpec("RaptorQ (RFC 6330)", "raptorq", ["--codec", "raptorq"]),
-            ],
-            quick=False,
-        ),
-        ScenarioSpec(
-            scenario_id="diode_horizon_4b",
-            use_case="diode",
-            binary="udp_data_diode",
-            title="Use Case 2c: Deep-Offset Horizon Sample (start_repair_id=4,000,000,000 — beyond RaptorQ 2^24)",
-            description=(
-                "Short high-offset sample starting at repair offset 4,000,000,000 "
-                "(first packet ID 4,000,001,024; 5% loss), past RaptorQ's RFC 6330 24-bit ESI cap; "
-                "Serval's full 2^32 exact-MDS horizon follows from its GF(2^32) domain."
-            ),
-            seed_offset=12,
-            base_args=[
-                "--k", "1024",
-                "--packet-bytes", "1408",
-                "--start-repair-id", "4000000000",
-                "--rate-mbps", "100",
-                "--join-times", "0,200",
-                "--loss-model", "random",
-                "--loss-rate", "0.05",
-                "--seed", seed_str(12),
-                "--json",
-            ],
-            variants=[
-                VariantSpec("Serval (compact M1-Var)", "serval", ["--codec", "serval", "--framing", "compact"]),
-                VariantSpec("Wirehair V1", "wirehair", ["--codec", "wirehair"]),
-                VariantSpec("Wirehair V2", "wirehair_v2", ["--codec", "wirehair_v2"]),
-                VariantSpec(
-                    "RaptorQ (RFC 6330)",
-                    "raptorq",
-                    ["--codec", "raptorq"],
-                    expected_skip_statuses=frozenset({"unsupported_horizon"}),
-                ),
-            ],
-            quick=True,
-        ),
-        ScenarioSpec(
-            scenario_id="diode_epoch_rebase_f3alt",
-            use_case="diode",
-            binary="udp_data_diode",
-            title="Use Case 2d (Wave D F3-Alt): Epoch-Boundary Carousel Emit Tail Latency (K=16384, S=1408 B, crosses 65,536)",
-            description=(
-                "2 staggered receivers (0 / 400 ms) on a 1 Gbps one-way carousel starting at repair offset 0 "
-                "(packet ID 16,384 -> crosses Epoch 0/1 boundary at 65,536 with rx1 epoch-straddling under 5% loss), "
-                "comparing Serval opt-in F3-Alt incremental epoch rebase vs. default rebase and Wirehair V1/V2 + RaptorQ."
-            ),
-            seed_offset=13,
-            base_args=[
-                "--k", "16384",
-                "--packet-bytes", "1408",
-                "--start-repair-id", "0",
-                "--rate-mbps", "1000",
-                "--join-times", "0,400",
-                "--loss-model", "random",
-                "--loss-rate", "0.05",
-                "--seed", seed_str(13),
-                "--json",
-            ],
-            variants=[
-                VariantSpec(
-                    "Serval (Wave D F3-Alt inc_rebase)",
-                    "serval",
-                    ["--codec", "serval", "--framing", "compact", "--incremental-epoch-rebase"],
-                ),
-                VariantSpec("Serval (default rebase)", "serval", ["--codec", "serval", "--framing", "compact"]),
-                VariantSpec("Wirehair V1", "wirehair", ["--codec", "wirehair"]),
-                VariantSpec("Wirehair V2", "wirehair_v2", ["--codec", "wirehair_v2"]),
-                VariantSpec("RaptorQ (RFC 6330)", "raptorq", ["--codec", "raptorq"]),
-            ],
-            quick=True,
-        ),
-
-        # =====================================================================
-        # Use Case 3: Live Video / Real-Time Media over Lossy UDP (Mode 2)
+        # Use Case 1: Live Video / Real-Time Media over Lossy UDP (Streaming)
         # =====================================================================
         ScenarioSpec(
             scenario_id="video_60fps_wifi_gilbert",
@@ -732,44 +482,11 @@ SHARED_CHANNEL_VALUE_FLAGS = frozenset({
 })
 
 APP_BOOL_FLAGS: dict[str, frozenset[str]] = {
-    "file": SHARED_CHANNEL_BOOL_FLAGS | {
-        "--json",
-        "--incremental-epoch-rebase",
-        "--verify-extra-packet",
-        "--inject-bitflip",
-    },
-    "diode": SHARED_CHANNEL_BOOL_FLAGS | {
-        "--json",
-        "--shared-loss",
-        "--include-systematic",
-        "--incremental-epoch-rebase",
-    },
     "video": SHARED_CHANNEL_BOOL_FLAGS | {"--json"},
     "voip": SHARED_CHANNEL_BOOL_FLAGS | {"--json"},
 }
 
 APP_VALUE_FLAGS: dict[str, frozenset[str]] = {
-    "file": SHARED_CHANNEL_VALUE_FLAGS | {
-        "--codec",
-        "--framing",
-        "--policy",
-        "--k",
-        "--packet-bytes",
-        "--blocks",
-        "--start-repair-id",
-        "--max-tx-per-block",
-    },
-    "diode": SHARED_CHANNEL_VALUE_FLAGS | {
-        "--codec",
-        "--framing",
-        "--policy",
-        "--k",
-        "--packet-bytes",
-        "--start-repair-id",
-        "--join-times",
-        "--join-times-ms",
-        "--max-packets",
-    },
     "video": SHARED_CHANNEL_VALUE_FLAGS | {
         "--codec",
         "--framing",
@@ -809,16 +526,13 @@ APP_VALUE_FLAGS: dict[str, frozenset[str]] = {
 BOOLEAN_CLI_FLAGS = frozenset().union(*APP_BOOL_FLAGS.values())
 ALL_VALUE_CLI_FLAGS = frozenset().union(*APP_VALUE_FLAGS.values())
 
-FLAG_ALIASES: dict[str, str] = {
-    "--join-times-ms": "--join-times",
-}
+FLAG_ALIASES: dict[str, str] = {}
 
 _CPP_DEC_FLOAT_RE = re.compile(r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
 _CPP_HEX_FLOAT_RE = re.compile(
     r"\A[+-]?0[xX](?:[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]+)?\Z"
 )
 _CPP_UINT_RE = re.compile(r"\A[0-9]+\Z")
-_CPP_U64_SUFFIX_RE = re.compile(r"\A([0-9]+)([kKmMbBgG])?\Z")
 
 
 def _load_libc_strtod() -> Any | None:
@@ -954,14 +668,6 @@ def _normalize_loss_model(raw: str) -> str:
 def _normalize_codec(use_case: str, raw: str) -> str:
     if raw in ("serval", "cheetah", "cheetah-rateless"):
         return "serval"
-    if use_case in ("file", "diode"):
-        if raw in ("wirehair", "wirehair_v1", "wirehair-v1"):
-            return "wirehair"
-        if raw in ("wirehair_v2", "wirehair-v2", "whv2"):
-            return "wirehair_v2"
-        if raw in ("raptorq", "rq"):
-            return "raptorq"
-        raise AssertionError(f"Invalid Mode 1 --codec: {raw!r} (expected serval|wirehair|wirehair_v2|raptorq)")
     if use_case in ("video", "voip"):
         if raw == "siamese":
             return "siamese"
@@ -969,20 +675,6 @@ def _normalize_codec(use_case: str, raw: str) -> str:
             return "ccat"
         raise AssertionError(f"Invalid Mode 2 --codec: {raw!r} (expected serval|siamese|ccat)")
     raise AssertionError(f"Unknown use_case={use_case!r} for --codec={raw!r}")
-
-
-def _normalize_mode1_framing(raw: str) -> str:
-    if raw in ("legacy16", "compact", "session4", "session6", "session8"):
-        return raw
-    raise AssertionError(
-        f"Invalid Mode 1 --framing: {raw!r} (expected legacy16|compact|session4|session6|session8)"
-    )
-
-
-def _normalize_mode1_policy(raw: str) -> str:
-    if raw in ("full", "nodfs", "minimal"):
-        return raw
-    raise AssertionError(f"Invalid Mode 1 --policy: {raw!r} (expected full|nodfs|minimal)")
 
 
 def _normalize_mode2_framing(raw: str) -> str:
@@ -1019,51 +711,11 @@ def _normalize_mode2_field(raw: str) -> str:
     raise AssertionError(f"Invalid Mode 2 --field: {raw!r} (expected gf16|gf32)")
 
 
-def _parse_u64_suffix(raw: str, flag_name: str = "--start-repair-id") -> int:
-    """Mirror C++ parse_u64_with_suffix() (strict ASCII digits + optional single K/M/B/G suffix)."""
-    if not isinstance(raw, str):
-        raise AssertionError(f"Invalid {flag_name}: {raw!r}")
-    m = _CPP_U64_SUFFIX_RE.fullmatch(raw)
-    if not m:
-        raise AssertionError(f"Invalid {flag_name}: {raw!r}")
-    digits = m.group(1).lstrip("0") or "0"
-    if len(digits) > 20:
-        raise AssertionError(f"Unsigned 64-bit overflow for {flag_name}: {raw!r}")
-    base = int(digits)
-    suf = m.group(2)
-    mult = 1
-    if suf in ("k", "K"):
-        mult = 1_000
-    elif suf in ("m", "M"):
-        mult = 1_000_000
-    elif suf in ("b", "B", "g", "G"):
-        mult = 1_000_000_000
-    val = base * mult
-    if val > MAX_U64:
-        raise AssertionError(f"Unsigned 64-bit overflow for {flag_name}: {raw!r}")
-    return val
-
-
-def _parse_join_times_str(raw: str) -> list[float]:
-    """Mirror udp_data_diode.cpp parse_join_times_ms() (strict comma-separated finite [0, 1e9] floats)."""
-    if not isinstance(raw, str) or raw == "":
-        raise AssertionError("Empty --join-times value")
-    out: list[float] = []
-    for part in raw.split(","):
-        ms = _parse_cpp_double(part, "--join-times")
-        if ms < 0.0 or ms > MAX_DELAY_MS:
-            raise AssertionError(f"Invalid join time ms in --join-times (must be in [0, 1e9]): {part!r}")
-        out.append(ms)
-    return out
-
-
 def parse_invocation_flags(args: list[str], use_case: str | None = None) -> dict[str, str]:
     """Normalize and parse ordered CLI flags, validating parse-time grammar/enums/ranges as consumed."""
     norm_args = normalize_cli_args(use_case, args)
     bool_flags = APP_BOOL_FLAGS[use_case] if use_case is not None else BOOLEAN_CLI_FLAGS
     flags: dict[str, str] = {}
-    saw_join_times = False
-    saw_join_delay = False
 
     i = 0
     while i < len(norm_args):
@@ -1104,27 +756,10 @@ def parse_invocation_flags(args: list[str], use_case: str | None = None) -> dict
             "--join-delay-ms",
         ):
             _parse_cpp_double(v, raw_k)
-            if k == "--join-delay-ms":
-                saw_join_delay = True
         elif use_case is not None:
             # Validate app-specific parse-time grammar & ranges identically to each binary's parse_cli().
             if k == "--codec":
                 _normalize_codec(use_case, v)
-            elif use_case in ("file", "diode"):
-                if k == "--framing":
-                    _normalize_mode1_framing(v)
-                elif k == "--policy":
-                    _normalize_mode1_policy(v)
-                elif k in ("--k", "--packet-bytes", "--blocks"):
-                    if _parse_cpp_u32(v, raw_k) == 0:
-                        raise AssertionError(f"Invalid {raw_k} (must be >= 1): {v!r}")
-                elif k == "--start-repair-id":
-                    _parse_u64_suffix(v, raw_k)
-                elif k in ("--max-tx-per-block", "--max-packets"):
-                    _parse_cpp_u64(v, raw_k)
-                elif k == "--join-times":
-                    _parse_join_times_str(v)
-                    saw_join_times = True
             else:
                 if k == "--framing":
                     _normalize_mode2_framing(v)
@@ -1191,12 +826,6 @@ def parse_invocation_flags(args: list[str], use_case: str | None = None) -> dict
         else:
             flags[k] = v
 
-    if use_case == "diode" and saw_join_times and saw_join_delay:
-        raise AssertionError(
-            "Cannot specify both --join-times and --join-delay-ms; use --join-times for per-receiver delays"
-        )
-    if use_case == "file" and ("--inject-bitflip" in flags) and ("--verify-extra-packet" not in flags):
-        raise AssertionError("--inject-bitflip requires --verify-extra-packet")
     return flags
 
 
@@ -1317,18 +946,8 @@ class ExpectedInvocationConfig:
     join_delay_ms: float
     join_after_packets: int
     packet_bytes: int
-    # Mode 1
-    k: int | None = None
+    # Streaming (Mode 2)
     framing: str | None = None
-    policy: str | None = None
-    incremental_epoch_rebase: bool = False
-    verify_extra_packet: bool = False
-    inject_bitflip: bool = False
-    blocks: int | None = None
-    start_repair_id: int | None = None
-    include_systematic: bool = False
-    join_times_ms: tuple[float, ...] = ()
-    # Mode 2
     window: int | None = None
     repair_rate: float | None = None
     tail_flush_repairs: int | None = None
@@ -1432,13 +1051,12 @@ def build_expected_config(sc: ScenarioSpec, var: VariantSpec | None = None) -> E
     if jitter_ms < 0.0 or jitter_ms > MAX_DELAY_MS:
         raise AssertionError(f"jitter_ms must be in [0, 1e9], got {jitter_ms!r}")
 
-    default_rate = 100.0 if sc.use_case == "diode" else 0.0
-    rate_mbps = _parse_cpp_double(flags["--rate-mbps"], "--rate-mbps") if "--rate-mbps" in flags else default_rate
+    rate_mbps = _parse_cpp_double(flags["--rate-mbps"], "--rate-mbps") if "--rate-mbps" in flags else 0.0
     if rate_mbps < 0.0 or (rate_mbps > 0.0 and (rate_mbps < MIN_PACING_RATE_MBPS or rate_mbps > MAX_PACING_RATE_MBPS)):
         raise AssertionError(f"rate_mbps must be 0 or in [1e-6, 1e9], got {rate_mbps!r}")
     pacing_mode = "unicast" if "--unicast-pacing" in flags else "multicast"
     realtime_pacing = "--realtime" in flags
-    independent_loss_per_rx = ("--shared-loss" not in flags) if sc.use_case == "diode" else False
+    independent_loss_per_rx = False
     join_delay_ms = (
         _parse_cpp_double(flags["--join-delay-ms"], "--join-delay-ms") if "--join-delay-ms" in flags else 0.0
     )
@@ -1450,92 +1068,6 @@ def build_expected_config(sc: ScenarioSpec, var: VariantSpec | None = None) -> E
         else 0
     )
     seed = _parse_cpp_u64(flags["--seed"], "--seed") if "--seed" in flags else 0x5E4BA12026
-
-    if sc.use_case in ("file", "diode"):
-        packet_bytes = _parse_cpp_u32(flags["--packet-bytes"], "--packet-bytes") if "--packet-bytes" in flags else 1408
-        k = _parse_cpp_u32(flags["--k"], "--k") if "--k" in flags else 1024
-        framing = _normalize_mode1_framing(flags.get("--framing", "compact"))
-        policy = _normalize_mode1_policy(flags.get("--policy", "full"))
-        incremental_epoch_rebase = "--incremental-epoch-rebase" in flags
-        start_repair_id = _parse_u64_suffix(flags.get("--start-repair-id", "0"), "--start-repair-id")
-        if sc.use_case == "file":
-            blocks = _parse_cpp_u32(flags["--blocks"], "--blocks") if "--blocks" in flags else 4
-            verify_extra_packet = "--verify-extra-packet" in flags
-            inject_bitflip = "--inject-bitflip" in flags
-            return ExpectedInvocationConfig(
-                app=sc.binary,
-                codec=codec,
-                seed=seed,
-                loss_model=loss_model,
-                loss_rate_cfg=loss_rate_cfg,
-                mean_burst_cfg=mean_burst_cfg,
-                gilbert_p_gb=g_p_gb,
-                gilbert_p_bg=g_p_bg,
-                gilbert_effective_loss_rate=g_eff_loss,
-                blackout_start=blackout_start,
-                blackout_len=blackout_len,
-                blackout_period=blackout_period,
-                reorder_prob=reorder_prob,
-                reorder_max_delay_ms=reorder_max_delay_ms,
-                dup_prob=dup_prob,
-                base_delay_ms=base_delay_ms,
-                jitter_ms=jitter_ms,
-                rate_mbps=rate_mbps,
-                pacing_mode=pacing_mode,
-                realtime_pacing=realtime_pacing,
-                independent_loss_per_rx=independent_loss_per_rx,
-                join_delay_ms=join_delay_ms,
-                join_after_packets=join_after_packets,
-                packet_bytes=packet_bytes,
-                k=k,
-                framing=framing,
-                policy=policy,
-                incremental_epoch_rebase=incremental_epoch_rebase,
-                verify_extra_packet=verify_extra_packet,
-                inject_bitflip=inject_bitflip,
-                blocks=blocks,
-                start_repair_id=start_repair_id,
-            )
-        include_systematic = "--include-systematic" in flags
-        if "--join-times" in flags:
-            join_times_ms = tuple(_parse_join_times_str(flags["--join-times"]))
-        elif "--join-delay-ms" in flags:
-            join_times_ms = (join_delay_ms,)
-        else:
-            join_times_ms = (0.0, 200.0, 500.0)
-        return ExpectedInvocationConfig(
-            app=sc.binary,
-            codec=codec,
-            seed=seed,
-            loss_model=loss_model,
-            loss_rate_cfg=loss_rate_cfg,
-            mean_burst_cfg=mean_burst_cfg,
-            gilbert_p_gb=g_p_gb,
-            gilbert_p_bg=g_p_bg,
-            gilbert_effective_loss_rate=g_eff_loss,
-            blackout_start=blackout_start,
-            blackout_len=blackout_len,
-            blackout_period=blackout_period,
-            reorder_prob=reorder_prob,
-            reorder_max_delay_ms=reorder_max_delay_ms,
-            dup_prob=dup_prob,
-            base_delay_ms=base_delay_ms,
-            jitter_ms=jitter_ms,
-            rate_mbps=rate_mbps,
-            pacing_mode=pacing_mode,
-            realtime_pacing=realtime_pacing,
-            independent_loss_per_rx=independent_loss_per_rx,
-            join_delay_ms=join_delay_ms,
-            join_after_packets=join_after_packets,
-            packet_bytes=packet_bytes,
-            k=k,
-            framing=framing,
-            policy=policy,
-            incremental_epoch_rebase=incremental_epoch_rebase,
-            start_repair_id=start_repair_id,
-            include_systematic=include_systematic,
-            join_times_ms=join_times_ms,
-        )
 
     tail_flush_repairs = (
         _parse_cpp_u32(flags["--tail-flush-repairs"], "--tail-flush-repairs")
@@ -1753,61 +1285,6 @@ def build_expected_config(sc: ScenarioSpec, var: VariantSpec | None = None) -> E
     )
 
 
-def parse_expected_join_times(sc: ScenarioSpec, var: VariantSpec | None = None) -> list[float]:
-    return list(build_expected_config(sc, var).join_times_ms)
-
-
-def mode1_max_packet_id(codec: str, k: int) -> int:
-    if codec == "raptorq":
-        return (1 << 24) - 1
-    if codec == "serval":
-        t = 1
-        while t < k:
-            t <<= 1
-        return 0xFFFFFFFF - (t - k)
-    return 0xFFFFFFFF
-
-
-def _mode1_coord(codec: str, k: int, pid: int) -> int:
-    if codec != "serval" or pid < k:
-        return pid
-    t = (1 << (k - 1).bit_length()) if k > 1 else 1
-    return t + (pid - k)
-
-
-def _expected_diode_epoch_crossings(codec: str, k: int, first_pid: int, final_pid: int) -> int:
-    """Exact mid-stream 65,536-coordinate epoch crossings for contiguous packet IDs [first_pid, final_pid]."""
-    if final_pid <= first_pid:
-        return 0
-    if codec != "serval":
-        return (final_pid >> 16) - (first_pid >> 16)
-    crossings = 0
-    if first_pid < k:
-        sys_end = min(final_pid, k - 1)
-        crossings += (_mode1_coord(codec, k, sys_end) >> 16) - (_mode1_coord(codec, k, first_pid) >> 16)
-        if final_pid >= k:
-            if (_mode1_coord(codec, k, k) >> 16) != (_mode1_coord(codec, k, k - 1) >> 16):
-                crossings += 1
-    if final_pid >= k:
-        rep_start = max(first_pid, k)
-        crossings += (_mode1_coord(codec, k, final_pid) >> 16) - (_mode1_coord(codec, k, rep_start) >> 16)
-    return crossings
-
-
-def _expected_mode1_variant(exp: ExpectedInvocationConfig) -> str:
-    assert exp.framing is not None and exp.policy is not None
-    if exp.codec == "serval":
-        suffix = "+inc_rebase" if exp.incremental_epoch_rebase else ""
-        return f"{exp.policy}/{exp.framing}{suffix}"
-    if exp.codec == "wirehair":
-        return f"v1/{exp.framing}"
-    if exp.codec == "wirehair_v2":
-        return f"v2_borrowed/{exp.framing}"
-    if exp.codec == "raptorq":
-        return f"rfc6330/{exp.framing}"
-    raise AssertionError(f"Unknown Mode 1 codec for variant binding: {exp.codec!r}")
-
-
 def resolve_executable(build_dir: Path, binary: str) -> Path:
     exe = (build_dir.resolve() / binary).resolve()
     if not exe.is_file() or not os.access(exe, os.X_OK):
@@ -2012,35 +1489,7 @@ def _verify_invocation_binding(
     _require_exact_float(ctx, row, "join_delay_ms", exp.join_delay_ms)
     _require_eq_int(ctx, row, "join_after_packets", exp.join_after_packets)
 
-    if sc.use_case in ("file", "diode"):
-        assert exp.k is not None and exp.framing is not None and exp.policy is not None
-        assert exp.start_repair_id is not None
-        _require_eq_int(ctx, row, "k", exp.k)
-        _require_eq_str(ctx, row, "framing", exp.framing)
-        _require_eq_str(ctx, row, "policy", exp.policy)
-        _require_eq_bool(ctx, row, "incremental_epoch_rebase", exp.incremental_epoch_rebase)
-        _require_eq_int(ctx, row, "start_repair_id", exp.start_repair_id)
-        if sc.use_case == "file":
-            assert exp.blocks is not None
-            _require_eq_int(ctx, row, "blocks", exp.blocks)
-            _require_eq_bool(ctx, row, "verify_extra_packet", exp.verify_extra_packet)
-            _require_eq_bool(ctx, row, "inject_bitflip", exp.inject_bitflip)
-        else:
-            _require_eq_bool(ctx, row, "include_systematic", exp.include_systematic)
-            _require_eq_int(ctx, row, "num_receivers", len(exp.join_times_ms))
-            if "join_times_ms" not in row:
-                raise AssertionError(f"{ctx} Missing required diode field 'join_times_ms'")
-            jt = row["join_times_ms"]
-            if not isinstance(jt, list) or len(jt) != len(exp.join_times_ms):
-                raise AssertionError(
-                    f"{ctx} join_times_ms mismatch: expected {list(exp.join_times_ms)!r}, got {jt!r}"
-                )
-            for idx, (got_j, exp_j) in enumerate(zip(jt, exp.join_times_ms)):
-                if not _is_finite_num(got_j) or got_j != float(exp_j):
-                    raise AssertionError(
-                        f"{ctx} join_times_ms[{idx}] exact mismatch: expected {exp_j!r}, got {got_j!r}"
-                    )
-    elif sc.use_case in ("video", "voip"):
+    if sc.use_case in ("video", "voip"):
         assert exp.window is not None and exp.repair_rate is not None
         assert exp.tail_flush_repairs is not None
         assert exp.framing is not None and exp.field is not None
@@ -2136,285 +1585,7 @@ def verify_row_invariants(
         _require_eq_bool(ctx, row, "sha256_match", True)
 
     # Validate required per-application metrics and arithmetic invariants (S10, D-10, D-11, S3, S1).
-    if sc.use_case == "file":
-        assert exp.blocks is not None and exp.k is not None
-        if exp.packet_bytes < 1:
-            raise AssertionError(f"{ctx} Status 'ok' impossible with packet_bytes={exp.packet_bytes}")
-        _require_eq_str(ctx, row, "variant", _expected_mode1_variant(exp))
-        _require_eq_bool(ctx, row, "sha256_match", True)
-        _require_eq_int(ctx, row, "blocks_completed", exp.blocks)
-        exp_src_bytes = exp.blocks * exp.k * exp.packet_bytes
-        _require_eq_int(ctx, row, "total_source_bytes", exp_src_bytes)
-        tx_pkts = _require_int(ctx, row, "tx_packets", exp.blocks * exp.k)
-        tx_hdr_b = _require_int(ctx, row, "tx_codec_header_bytes", 0)
-        tx_pay_wire_b = _require_int(ctx, row, "tx_payload_wire_bytes", 0)
-        tx_udp_pay_b = _require_int(ctx, row, "tx_udp_payload_bytes", 0)
-        if tx_udp_pay_b != tx_hdr_b + tx_pay_wire_b:
-            raise AssertionError(
-                f"{ctx} tx_udp_payload_bytes={tx_udp_pay_b} != tx_codec_header_bytes ({tx_hdr_b}) + "
-                f"tx_payload_wire_bytes ({tx_pay_wire_b})"
-            )
-        exp_tx_wire = tx_udp_pay_b + 28 * tx_pkts
-        _require_eq_int(ctx, row, "tx_wire_bytes", exp_tx_wire)
-        desc_b = _require_int(ctx, row, "session_descriptor_bytes_total", 0)
-        exp_tx_wire_desc = exp_tx_wire + desc_b
-        _require_eq_int(ctx, row, "tx_wire_bytes_incl_descriptor", exp_tx_wire_desc)
-
-        _require_approx(
-            ctx, row, "wire_overhead_pct",
-            100.0 * (exp_tx_wire - exp_src_bytes) / float(exp_src_bytes), 4,
-        )
-        _require_approx(
-            ctx, row, "wire_overhead_incl_descriptor_pct",
-            100.0 * (exp_tx_wire_desc - exp_src_bytes) / float(exp_src_bytes), 4,
-        )
-        _require_approx(
-            ctx, row, "udp_payload_overhead_pct",
-            100.0 * (tx_udp_pay_b - exp_src_bytes) / float(exp_src_bytes), 4,
-        )
-        _require_approx(
-            ctx, row, "udp_payload_overhead_incl_descriptor_pct",
-            100.0 * (tx_udp_pay_b + desc_b - exp_src_bytes) / float(exp_src_bytes), 4,
-        )
-
-        tot_extra = _require_int(ctx, row, "total_extra_packets_above_k", 0)
-        _require_approx(ctx, row, "mean_extra_packets_above_k", tot_extra / float(exp.blocks), 4)
-
-        wall_ms = _require_num(ctx, row, "wall_elapsed_ms", min_val=0.0)
-        wall_mbs = _require_ratio_with_denom_rounding(
-            ctx, row, "wall_goodput_mbs", float(exp_src_bytes) / 1000.0, wall_ms, 3, 3
-        )
-        _require_ratio_with_denom_rounding(
-            ctx, row, "wall_goodput_mbps", 8.0 * float(exp_src_bytes) / 1000.0, wall_ms, 3, 3
-        )
-        _require_approx(ctx, row, "wall_goodput_mbps", 8.0 * wall_mbs, 3, extra_tol=8.0 * 0.00055)
-
-        p_gen = _require_num(ctx, row, "phase_payload_gen_ms", min_val=0.0)
-        p_enc = _require_num(ctx, row, "phase_codec_encode_ms", min_val=0.0)
-        p_io = _require_num(ctx, row, "phase_channel_io_ms", min_val=0.0)
-        p_dec = _require_num(ctx, row, "phase_codec_decode_ms", min_val=0.0)
-        p_ver = _require_num(ctx, row, "phase_verify_ms", min_val=0.0)
-        phase_sum = p_gen + p_enc + p_io + p_dec + p_ver
-        if phase_sum > wall_ms + 0.01:
-            raise AssertionError(
-                f"{ctx} Sum of disjoint phase timers ({phase_sum:.3f} ms) exceeds wall_elapsed_ms ({wall_ms:.3f} ms)"
-            )
-        xfer_ms = _require_approx(
-            ctx, row, "transfer_only_wall_ms", p_enc + p_io + p_dec, 3, extra_tol=0.002
-        )
-        _require_ratio_with_denom_rounding(
-            ctx, row, "transfer_only_goodput_mbs", float(exp_src_bytes) / 1000.0, xfer_ms, 3, 3
-        )
-
-        _require_num(ctx, row, "encode_setup_total_us", min_val=0.0)
-        _require_num(ctx, row, "emit_cpu_total_us", min_val=0.0)
-        ep50 = _require_num(ctx, row, "emit_p50_us", min_val=0.0)
-        ep99 = _require_num(ctx, row, "emit_p99_us", min_val=0.0)
-        epmax = _require_num(ctx, row, "emit_max_us", min_val=0.0)
-        if ep50 > ep99 + 1e-6 or ep99 > epmax + 1e-6:
-            raise AssertionError(
-                f"{ctx} Non-monotone file emit latencies: p50={ep50}, p99={ep99}, max={epmax}"
-            )
-        _require_num(ctx, row, "decode_cpu_total_us", min_val=0.0)
-        s50 = _require_num(ctx, row, "decode_solve_p50_us", min_val=0.0)
-        s99 = _require_num(ctx, row, "decode_solve_p99_us", min_val=0.0)
-        if s50 > s99 + 1e-6:
-            raise AssertionError(f"{ctx} decode_solve_p50_us={s50} > decode_solve_p99_us={s99}")
-        c50 = _require_num(ctx, row, "decode_cpu_p50_us", min_val=0.0)
-        c99 = _require_num(ctx, row, "decode_cpu_p99_us", min_val=0.0)
-        if c50 > c99 + 1e-6:
-            raise AssertionError(f"{ctx} decode_cpu_p50_us={c50} > decode_cpu_p99_us={c99}")
-        exp_ver_blocks = exp.blocks if exp.verify_extra_packet else 0
-        exp_flips = exp.blocks if exp.inject_bitflip else 0
-        _require_eq_int(ctx, row, "verify_extra_blocks_checked", exp_ver_blocks)
-        _require_eq_int(ctx, row, "verify_extra_bitflips_injected", exp_flips)
-        _require_eq_int(ctx, row, "verify_extra_bitflips_caught", exp_flips)
-        _require_num(ctx, row, "verify_extra_cpu_total_us", min_val=0.0)
-        _require_opt_num(ctx, row, "verify_extra_cpu_p50_us", "verify_extra_blocks_checked")
-        _require_opt_num(ctx, row, "verify_extra_cpu_p99_us", "verify_extra_blocks_checked")
-        if exp_ver_blocks > 0:
-            if tx_pkts < exp.blocks * (exp.k + 1):
-                raise AssertionError(
-                    f"{ctx} verify_extra_packet requires tx_packets >= blocks*(k+1) "
-                    f"({exp.blocks * (exp.k + 1)}), got {tx_pkts}"
-                )
-            vp50 = float(row["verify_extra_cpu_p50_us"])
-            vp99 = float(row["verify_extra_cpu_p99_us"])
-            if vp50 > vp99 + 1e-6:
-                raise AssertionError(f"{ctx} verify_extra_cpu_p50_us={vp50} > verify_extra_cpu_p99_us={vp99}")
-    elif sc.use_case == "diode":
-        assert exp.k is not None and exp.start_repair_id is not None
-        if exp.packet_bytes < 1:
-            raise AssertionError(f"{ctx} Status 'ok' impossible with packet_bytes={exp.packet_bytes}")
-        _require_eq_str(ctx, row, "variant", _expected_mode1_variant(exp))
-        exp_joins = exp.join_times_ms
-        exp_n_rx = len(exp_joins)
-        exp_obj_bytes = exp.k * exp.packet_bytes
-        _require_eq_int(ctx, row, "object_bytes", exp_obj_bytes)
-        _require_eq_int(ctx, row, "completed_receivers", exp_n_rx)
-        total_tx = _require_int(ctx, row, "total_tx_packets", 1)
-        total_tx_wire = _require_int(ctx, row, "total_tx_wire_bytes", 28 * total_tx)
-        desc_b = _require_int(ctx, row, "session_descriptor_bytes", 0)
-        _require_eq_int(ctx, row, "total_tx_wire_bytes_incl_descriptor", total_tx_wire + desc_b)
-
-        rxs = row.get("receivers")
-        if not isinstance(rxs, list) or len(rxs) != exp_n_rx:
-            raise AssertionError(
-                f"{ctx} Expected {exp_n_rx} receiver entries, got {len(rxs) if isinstance(rxs, list) else type(rxs).__name__}"
-            )
-        sum_j2c = 0.0
-        max_j2c = 0.0
-        sum_extra = 0
-        sum_ov = 0.0
-        sum_ov_desc = 0.0
-        sum_need_ov = 0.0
-        sum_need_ov_desc = 0.0
-        for idx, (rx, exp_j) in enumerate(zip(rxs, exp_joins)):
-            rctx = f"{ctx} receivers[{idx}]"
-            if not isinstance(rx, dict):
-                raise AssertionError(f"{rctx} is not an object")
-            _require_eq_str(rctx, rx, "name", f"rx{idx}")
-            _require_exact_float(rctx, rx, "join_ms", float(exp_j))
-            _require_eq_int(rctx, rx, "join_after_packets", exp.join_after_packets)
-            _require_eq_bool(rctx, rx, "completed", True)
-            _require_eq_bool(rctx, rx, "verified", True)
-            j2c = _require_num(rctx, rx, "join_to_complete_ms", min_val=0.0)
-            sum_j2c += j2c
-            max_j2c = max(max_j2c, j2c)
-
-            rx_recvd = _require_int(rctx, rx, "rx_packets_received", exp.k)
-            rx_need_pkts = _require_int(rctx, rx, "rx_packets_needed", exp.k)
-            uniq = _require_int(rctx, rx, "unique_packets_used", exp.k)
-            if uniq > total_tx:
-                raise AssertionError(
-                    f"{rctx} unique_packets_used={uniq} exceeds total_tx_packets={total_tx}"
-                )
-            if rx_recvd > 2 * total_tx:
-                raise AssertionError(
-                    f"{rctx} rx_packets_received={rx_recvd} exceeds 2 * total_tx_packets ({2 * total_tx})"
-                )
-            if rx_need_pkts > rx_recvd:
-                raise AssertionError(
-                    f"{rctx} rx_packets_needed={rx_need_pkts} exceeds rx_packets_received={rx_recvd}"
-                )
-            if uniq > rx_need_pkts:
-                raise AssertionError(
-                    f"{rctx} unique_packets_used={uniq} exceeds rx_packets_needed={rx_need_pkts}"
-                )
-            extra = _require_eq_int(rctx, rx, "extra_packets_above_k", uniq - exp.k)
-            _ = extra
-            sum_extra += uniq - exp.k
-
-            rx_wire = _require_int(rctx, rx, "rx_wire_bytes", 0)
-            rx_wire_desc = rx_wire + desc_b
-            _require_eq_int(rctx, rx, "rx_wire_bytes_incl_descriptor", rx_wire_desc)
-            rx_need = _require_int(rctx, rx, "rx_wire_bytes_needed", 0)
-            if rx_need > rx_wire:
-                raise AssertionError(
-                    f"{rctx} rx_wire_bytes_needed={rx_need} exceeds rx_wire_bytes={rx_wire}"
-                )
-            rx_need_desc = rx_need + desc_b
-            _require_eq_int(rctx, rx, "rx_wire_bytes_needed_incl_descriptor", rx_need_desc)
-
-            ov = 100.0 * (rx_wire - exp_obj_bytes) / float(exp_obj_bytes)
-            ov_d = 100.0 * (rx_wire_desc - exp_obj_bytes) / float(exp_obj_bytes)
-            nov = 100.0 * (rx_need - exp_obj_bytes) / float(exp_obj_bytes)
-            nov_d = 100.0 * (rx_need_desc - exp_obj_bytes) / float(exp_obj_bytes)
-            _require_approx(rctx, rx, "rx_wire_overhead_pct", ov, 4)
-            _require_approx(rctx, rx, "rx_wire_overhead_incl_descriptor_pct", ov_d, 4)
-            _require_approx(rctx, rx, "rx_wire_needed_overhead_pct", nov, 4)
-            _require_approx(rctx, rx, "rx_wire_needed_overhead_incl_descriptor_pct", nov_d, 4)
-            sum_ov += ov
-            sum_ov_desc += ov_d
-            sum_need_ov += nov
-            sum_need_ov_desc += nov_d
-
-        first_pid = _require_int(ctx, row, "first_tx_packet_id", 0)
-        final_pid = _require_int(ctx, row, "final_tx_packet_id", first_pid)
-        exp_first_pid = (
-            0 if (exp.include_systematic and exp.start_repair_id == 0) else (exp.start_repair_id + exp.k)
-        )
-        exp_final_pid = first_pid + total_tx - 1
-        max_pid = mode1_max_packet_id(exp.codec, exp.k)
-        if first_pid != exp_first_pid:
-            raise AssertionError(
-                f"{ctx} first_tx_packet_id mismatch: expected {exp_first_pid}, got {first_pid}"
-            )
-        if final_pid != exp_final_pid:
-            raise AssertionError(
-                f"{ctx} final_tx_packet_id={final_pid} != first_tx_packet_id + total_tx_packets - 1 ({exp_final_pid})"
-            )
-        if final_pid > max_pid:
-            raise AssertionError(
-                f"{ctx} final_tx_packet_id={final_pid} exceeds {exp.codec} max_packet_id={max_pid}"
-            )
-        _require_approx(ctx, row, "mean_join_to_complete_ms", sum_j2c / float(exp_n_rx), 3, extra_tol=0.001)
-        _require_approx(ctx, row, "max_join_to_complete_ms", max_j2c, 3)
-        _require_approx(ctx, row, "mean_extra_packets_above_k", sum_extra / float(exp_n_rx), 4)
-        _require_approx(ctx, row, "mean_rx_wire_overhead_pct", sum_ov / float(exp_n_rx), 4)
-        _require_approx(ctx, row, "mean_rx_wire_overhead_incl_descriptor_pct", sum_ov_desc / float(exp_n_rx), 4)
-        _require_approx(ctx, row, "mean_rx_wire_needed_overhead_pct", sum_need_ov / float(exp_n_rx), 4)
-        _require_approx(
-            ctx, row, "mean_rx_wire_needed_overhead_incl_descriptor_pct", sum_need_ov_desc / float(exp_n_rx), 4
-        )
-        ep50 = _require_num(ctx, row, "emit_p50_us", min_val=0.0)
-        ep99 = _require_num(ctx, row, "emit_p99_us", min_val=0.0)
-        ep999 = _require_num(ctx, row, "emit_p999_us", min_val=0.0)
-        epmax = _require_num(ctx, row, "emit_max_us", min_val=0.0)
-        if ep50 > ep99 + 1e-6 or ep99 > ep999 + 1e-6 or ep999 > epmax + 1e-6:
-            raise AssertionError(
-                f"{ctx} Non-monotone diode emit latencies: p50={ep50}, p99={ep99}, p999={ep999}, max={epmax}"
-            )
-        ep_xings = _require_int(ctx, row, "epoch_crossings", 0)
-        exp_ep_xings = _expected_diode_epoch_crossings(exp.codec, exp.k, first_pid, final_pid)
-        if ep_xings != exp_ep_xings:
-            raise AssertionError(
-                f"{ctx} epoch_crossings={ep_xings} != expected {exp_ep_xings} "
-                f"for pid range [{first_pid}..{final_pid}] (codec={exp.codec}, k={exp.k})"
-            )
-        _require_opt_num(ctx, row, "epoch_crossing_emit_max_us", "epoch_crossings")
-        if ep_xings > 0:
-            ep_x_max = float(row["epoch_crossing_emit_max_us"])
-            if ep_x_max > epmax + 1e-6:
-                raise AssertionError(
-                    f"{ctx} epoch_crossing_emit_max_us={ep_x_max} > emit_max_us={epmax}"
-                )
-        rx_straddle_count = 0
-        for idx, rx in enumerate(rxs):
-            rctx = f"{ctx} receivers[{idx}]"
-            st_flag = rx.get("straddled_epoch")
-            if not isinstance(st_flag, bool):
-                raise AssertionError(f"{rctx} Missing or non-bool 'straddled_epoch': {st_flag!r}")
-            if exp.reorder_prob == 0.0:
-                rx_fp = _require_int(rctx, rx, "first_packet_id", 0)
-                rx_lp = _require_int(rctx, rx, "last_packet_id", rx_fp)
-                exp_rx_straddle = (
-                    (_mode1_coord(exp.codec, exp.k, rx_fp) >> 16)
-                    != (_mode1_coord(exp.codec, exp.k, rx_lp) >> 16)
-                )
-                if st_flag != exp_rx_straddle:
-                    raise AssertionError(
-                        f"{rctx} straddled_epoch={st_flag} != expected {exp_rx_straddle} "
-                        f"for pids [{rx_fp}..{rx_lp}]"
-                    )
-            if st_flag:
-                rx_straddle_count += 1
-        _require_eq_int(ctx, row, "epoch_straddle_receivers", rx_straddle_count)
-        if sc.scenario_id == "diode_epoch_rebase_f3alt":
-            if ep_xings < 1 or row["epoch_crossing_emit_max_us"] is None:
-                raise AssertionError(
-                    f"{ctx} diode_epoch_rebase_f3alt must cross >= 1 epoch boundary with non-null "
-                    f"epoch_crossing_emit_max_us, got crossings={ep_xings}"
-                )
-            if len(rxs) < 2 or rxs[1].get("straddled_epoch") is not True:
-                raise AssertionError(
-                    f"{ctx} diode_epoch_rebase_f3alt requires receivers[1]['straddled_epoch'] == True"
-                )
-        s50 = _require_num(ctx, row, "decode_solve_p50_us", min_val=0.0)
-        s99 = _require_num(ctx, row, "decode_solve_p99_us", min_val=0.0)
-        if s50 > s99 + 1e-6:
-            raise AssertionError(f"{ctx} decode_solve_p50_us={s50} > decode_solve_p99_us={s99}")
-    elif sc.use_case == "video":
+    if sc.use_case == "video":
         assert exp.ccat_window_msec is not None and exp.frames_total is not None
         assert exp.max_playout_delay_ms is not None
         if exp.packet_bytes < 1:
@@ -3002,112 +2173,7 @@ def render_scenario_markdown(
         matched = next((v for v in sc.variants if v.label == ident), None)
         return ident, matched, r
 
-    if sc.use_case == "file":
-        has_74a = any(r.get("verify_extra_packet") is True for _ident, r in rows)
-        if has_74a:
-            out.append(
-                "| Codec / Variant | Status | Extra Pkts > K | Wire Overhead | Wall Goodput | Transfer-Only Goodput | Decode Solve p50 / p99 | 7.4a Verify / Flips Caught | Exact |"
-            )
-            out.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |")
-        else:
-            out.append(
-                "| Codec / Variant | Status | Extra Pkts > K | Wire Overhead | Wall Goodput | Transfer-Only Goodput | Decode Solve p50 / p99 | Exact |"
-            )
-            out.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |")
-        for item in rows:
-            label, _var, r = _unpack(item)
-            if r.get("status") != "ok":
-                if has_74a:
-                    out.append(f"| {label} | {fmt_status_cell(r)} | — | — | — | — | — | — | — |")
-                else:
-                    out.append(f"| {label} | {fmt_status_cell(r)} | — | — | — | — | — | — |")
-                continue
-            extra = r["mean_extra_packets_above_k"]
-            ovh = r["wire_overhead_pct"]
-            gp = r["wall_goodput_mbs"]
-            xgp = r.get("transfer_only_goodput_mbs")
-            p50 = r["decode_solve_p50_us"]
-            p99 = r["decode_solve_p99_us"]
-            exact = "YES" if r["byte_exact_verified"] is True else "NO"
-            if has_74a:
-                if r.get("verify_extra_packet") is True:
-                    vb = r.get("verify_extra_blocks_checked", 0)
-                    blks = r.get("blocks_completed", 0)
-                    fc = r.get("verify_extra_bitflips_caught", 0)
-                    fi = r.get("verify_extra_bitflips_injected", 0)
-                    vp50 = r.get("verify_extra_cpu_p50_us")
-                    v_str = (
-                        f"{vb}/{blks} ({fmt_num(vp50, 1)} us; flips {fc}/{fi})"
-                        if _is_int(fi) and fi > 0
-                        else f"{vb}/{blks} ({fmt_num(vp50, 1)} us)"
-                    )
-                else:
-                    v_str = "—"
-                out.append(
-                    f"| {label} | ok | {fmt_num(extra, 2)} | {fmt_num(ovh, 2, '%')} | "
-                    f"{fmt_num(gp, 1, ' MB/s')} | {fmt_num(xgp, 1, ' MB/s')} | "
-                    f"{fmt_num(p50, 1)} / {fmt_num(p99, 1)} us | {v_str} | {exact} |"
-                )
-            else:
-                out.append(
-                    f"| {label} | ok | {fmt_num(extra, 2)} | {fmt_num(ovh, 2, '%')} | "
-                    f"{fmt_num(gp, 1, ' MB/s')} | {fmt_num(xgp, 1, ' MB/s')} | "
-                    f"{fmt_num(p50, 1)} / {fmt_num(p99, 1)} us | {exact} |"
-                )
-
-    elif sc.use_case == "diode":
-        has_ep_xing = any(_is_int(r.get("epoch_crossings")) and r["epoch_crossings"] > 0 for _ident, r in rows)
-        if has_ep_xing:
-            out.append(
-                "| Codec / Variant | Status | Receivers Done | Packet IDs Tested | Join-to-Complete (ms) | Avg Extra Pkts | RX Wire Ovh | Emit p50 / p999 / max (us) | Epoch-Xing Max (us) | Solve p50 (us) | Exact |"
-            )
-            out.append("| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |")
-        else:
-            out.append(
-                "| Codec / Variant | Status | Receivers Done | Packet IDs Tested | Join-to-Complete (ms) | Avg Extra Pkts | RX Wire Ovh | Emit p50 / p999 / max (us) | Solve p50 (us) | Exact |"
-            )
-            out.append("| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |")
-        for item in rows:
-            label, var, r = _unpack(item)
-            if r.get("status") != "ok":
-                if has_ep_xing:
-                    out.append(f"| {label} | {fmt_status_cell(r)} | — | — | — | — | — | — | — | — | — |")
-                else:
-                    out.append(f"| {label} | {fmt_status_cell(r)} | — | — | — | — | — | — | — | — |")
-                continue
-            exp_n_rx = len(build_expected_config(sc, var).join_times_ms)
-            rxs = r["receivers"]
-            done_cnt = sum(1 for rx in rxs if rx.get("completed") is True and rx.get("verified") is True)
-            rx_str = f"{done_cnt}/{exp_n_rx}"
-            pid_range = f"{r['first_tx_packet_id']}..{r['final_tx_packet_id']}"
-            j2c_vals = [rx["join_to_complete_ms"] for rx in rxs]
-            j2c_str = " / ".join(f"{v:.1f}" for v in j2c_vals)
-            avg_extra = r["mean_extra_packets_above_k"]
-            ovh = (
-                r["mean_rx_wire_needed_overhead_pct"]
-                if "mean_rx_wire_needed_overhead_pct" in r
-                else r["mean_rx_wire_overhead_pct"]
-            )
-            emit_str = (
-                f"{fmt_num(r.get('emit_p50_us'), 2)} / "
-                f"{fmt_num(r.get('emit_p999_us'), 1)} / "
-                f"{fmt_num(r.get('emit_max_us'), 1)}"
-            )
-            solve_p50 = r["decode_solve_p50_us"]
-            exact = "YES" if r["byte_exact_verified"] is True else "NO"
-            if has_ep_xing:
-                ep_str = fmt_num(r.get("epoch_crossing_emit_max_us"), 1)
-                out.append(
-                    f"| {label} | ok | {rx_str} | {pid_range} | {j2c_str} | {fmt_num(avg_extra, 2)} | "
-                    f"{fmt_num(ovh, 2, '%')} | {emit_str} | {ep_str} | {fmt_num(solve_p50, 1)} | {exact} |"
-                )
-            else:
-                out.append(
-                    f"| {label} | ok | {rx_str} | {pid_range} | {j2c_str} | {fmt_num(avg_extra, 2)} | "
-                    f"{fmt_num(ovh, 2, '%')} | {emit_str} | {fmt_num(solve_p50, 1)} | {exact} |"
-                )
-
-    elif sc.use_case == "video":
+    if sc.use_case == "video":
         out.append(
             "| Codec / Variant | Status | Raw -> Post-FEC Frame Loss | Blackout Recov | Cond. G2G p99 (ok/elig) | Uncond. G2G p99 | Uncond. CDF <=50/200/500ms | Emit Repair p99 | Header (src/rep) | Total Wire Ovh | Exact |"
         )
@@ -3196,31 +2262,8 @@ DETERMINISTIC_REPEAT_KEYS = frozenset({
     "framing",
     "field",
     "transport_mode",
-    "incremental_epoch_rebase",
-    "verify_extra_packet",
-    "inject_bitflip",
-    "verify_extra_blocks_checked",
-    "verify_extra_bitflips_injected",
-    "verify_extra_bitflips_caught",
     "byte_exact_verified",
     "kernel_udp_drops",
-    "blocks_completed",
-    "total_source_bytes",
-    "tx_packets",
-    "tx_wire_bytes",
-    "total_extra_packets_above_k",
-    "stale_datagrams_ignored",
-    "object_bytes",
-    "completed_receivers",
-    "total_tx_packets",
-    "total_tx_wire_bytes",
-    "total_tx_wire_bytes_incl_descriptor",
-    "session_descriptor_bytes",
-    "epoch_crossings",
-    "epoch_straddle_receivers",
-    "active_tier",
-    "first_tx_packet_id",
-    "final_tx_packet_id",
     "source_packets_sent",
     "repair_packets_sent",
     "emit_repair_need_more",
@@ -3251,28 +2294,6 @@ DETERMINISTIC_REPEAT_KEYS = frozenset({
     "backpressure_pre_drains",
     "backpressure_retries",
     "decode_feed_samples",
-})
-
-DETERMINISTIC_RECEIVER_KEYS = frozenset({
-    "name",
-    "join_ms",
-    "join_after_packets",
-    "completed",
-    "verified",
-    "rx_packets_received",
-    "rx_packets_needed",
-    "unique_packets_used",
-    "extra_packets_above_k",
-    "rx_wire_bytes",
-    "rx_wire_bytes_needed",
-    "rx_wire_bytes_incl_descriptor",
-    "rx_wire_bytes_needed_incl_descriptor",
-    "stale_datagrams_ignored",
-    "first_packet_id",
-    "last_packet_id",
-    "straddled_epoch",
-    "active_regime",
-    "active_tier",
 })
 
 _MISSING = object()
@@ -3329,56 +2350,6 @@ def _aggregate_repeat_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     all_keys = list(dict.fromkeys(k for r in rows for k in r.keys()))
     agg: dict[str, Any] = dict(rows[0])
     for key in all_keys:
-        if key == "receivers":
-            first_val = rows[0].get("receivers", _MISSING)
-            if not isinstance(first_val, list):
-                raise AssertionError(
-                    f"Deterministic repeat invariant mismatch on 'receivers': "
-                    f"repeat 0 had {_fmt_repeat_val(first_val)}"
-                )
-            for ridx, rr in enumerate(rows[1:], start=1):
-                r_rxs = rr.get("receivers", _MISSING)
-                if not isinstance(r_rxs, list) or len(r_rxs) != len(first_val):
-                    raise AssertionError(
-                        f"Deterministic repeat invariant mismatch on 'receivers' length: "
-                        f"repeat 0 had {len(first_val)}, repeat {ridx} had "
-                        f"{len(r_rxs) if isinstance(r_rxs, list) else _fmt_repeat_val(r_rxs)}"
-                    )
-            agg_rxs: list[dict[str, Any]] = []
-            for ridx in range(len(first_val)):
-                rx_dicts = [r["receivers"][ridx] for r in rows]
-                for rep_i, rxd in enumerate(rx_dicts):
-                    if not isinstance(rxd, dict):
-                        raise AssertionError(
-                            f"Deterministic repeat invariant mismatch on receivers[{ridx}]: "
-                            f"repeat {rep_i} had non-object {type(rxd).__name__}"
-                        )
-                for rkey in DETERMINISTIC_RECEIVER_KEYS:
-                    if any(rkey in rxd for rxd in rx_dicts):
-                        rref = rx_dicts[0].get(rkey, _MISSING)
-                        for rep_i, rxd in enumerate(rx_dicts[1:], start=1):
-                            rgot = rxd.get(rkey, _MISSING)
-                            if not _repeat_values_equal(rref, rgot):
-                                raise AssertionError(
-                                    f"Deterministic repeat invariant mismatch on receivers[{ridx}][{rkey!r}]: "
-                                    f"repeat 0 had {_fmt_repeat_val(rref)}, repeat {rep_i} had {_fmt_repeat_val(rgot)}"
-                                )
-                rx_base = dict(rx_dicts[0])
-                rx_keys = list(dict.fromkeys(rk for rxd in rx_dicts for rk in rxd.keys()))
-                for rkey in rx_keys:
-                    if rkey in DETERMINISTIC_RECEIVER_KEYS:
-                        continue
-                    if any(isinstance(rxd.get(rkey), float) for rxd in rx_dicts):
-                        rvals = [float(rxd[rkey]) for rxd in rx_dicts if _is_finite_num(rxd.get(rkey))]
-                        if len(rvals) != len(rx_dicts):
-                            raise AssertionError(
-                                f"Repeat invariant mismatch on receivers[{ridx}][{rkey!r}]: "
-                                f"mixed finite and null/missing values across repeats"
-                            )
-                        rx_base[rkey] = float(statistics.median(rvals))
-                agg_rxs.append(rx_base)
-            agg[key] = agg_rxs
-            continue
         first_val = rows[0].get(key, _MISSING)
         if isinstance(first_val, bool):
             agg[key] = all(bool(r.get(key)) for r in rows)
@@ -3435,7 +2406,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--suite",
-        choices=["all", "mode1", "mode2", "file", "diode", "video", "voip", "quick"],
+        choices=["all", "mode2", "video", "voip", "quick"],
         default="all",
         help="Scenario subset to run (default: all)",
     )
@@ -3519,11 +2490,9 @@ def main(argv: list[str] | None = None) -> int:
         scenarios = build_scenario_matrix(args.seed)
         if args.suite == "quick":
             scenarios = [s for s in scenarios if s.quick]
-        elif args.suite == "mode1":
-            scenarios = [s for s in scenarios if s.use_case in ("file", "diode")]
         elif args.suite == "mode2":
             scenarios = [s for s in scenarios if s.use_case in ("video", "voip")]
-        elif args.suite in ("file", "diode", "video", "voip"):
+        elif args.suite in ("video", "voip"):
             scenarios = [s for s in scenarios if s.use_case == args.suite]
 
         all_records: list[dict[str, Any]] = []

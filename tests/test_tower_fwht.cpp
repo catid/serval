@@ -29,10 +29,6 @@ static_assert(std::is_same_v<cheetah::Tier, serval::Tier>);
 static_assert(std::is_same_v<cheetah::Status, serval::Status>);
 static_assert(std::is_same_v<cheetah::Workspace, serval::Workspace>);
 static_assert(std::is_same_v<cheetah::ThreadPool, serval::ThreadPool>);
-#if __has_include("cheetah_rateless/fountain.hpp")
-static_assert(std::is_same_v<cheetah::FountainEncoder, serval::FountainEncoder>);
-static_assert(std::is_same_v<cheetah::FountainDecoder, serval::FountainDecoder>);
-#endif
 #if __has_include("cheetah_rateless/stream.hpp")
 static_assert(std::is_same_v<cheetah::StreamEncoder, serval::StreamEncoder>);
 static_assert(std::is_same_v<cheetah::StreamDecoder, serval::StreamDecoder>);

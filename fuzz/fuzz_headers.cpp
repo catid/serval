@@ -1,10 +1,8 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// libFuzzer target: Mode 1 & Mode 2 wire header parsers & serializers.
+// libFuzzer target: Mode 2 streaming wire header parsers & serializers.
 // Covers:
-//   - Mode 1: legacy 16 B FountainPacketHeader, M1-Var (4..16 B),
-//             M1-S4 (4 B), M1-B6 (6 B), M1-B8 (8 B)
 //   - Mode 2: legacy 32 B RepairHeader (span & raw-pointer overloads),
 //             M2-Var (8..14 B + 0xC0 general escape),
 //             StreamCompactFrame (5..14 B + 0xC4..0xFF reserved rejection),
@@ -54,15 +52,6 @@ static_assert(std::is_same_v<uint8_t, unsigned char>);
 constexpr size_t kSizeSentinel = static_cast<size_t>(0x5A5A5A5Au);
 constexpr uint8_t kBufSentinel = 0xA5u;
 
-serval::FountainPacketHeader make_m1_sentinel() noexcept {
-    serval::FountainPacketHeader h{};
-    h.block_id = 0x11223344u;
-    h.packet_id = 0x55667788u;
-    h.k = 0x99AABBCCu;
-    h.payload_bytes = 0xDDEEFF00u;
-    return h;
-}
-
 serval::RepairHeader make_m2_sentinel() noexcept {
     serval::RepairHeader h{};
     h.win_start = 0x1122334455667788ull;
@@ -96,14 +85,6 @@ serval::StreamRelativeFrame make_rel_frame_sentinel() noexcept {
     f.source_seq = 0xFEDCBA9876543210ull;
     f.repair = make_m2_sentinel();
     return f;
-}
-
-bool m1_equal(const serval::FountainPacketHeader& a,
-              const serval::FountainPacketHeader& b) noexcept {
-    return a.block_id == b.block_id &&
-           a.packet_id == b.packet_id &&
-           a.k == b.k &&
-           a.payload_bytes == b.payload_bytes;
 }
 
 bool m2_equal(const serval::RepairHeader& a,
@@ -207,158 +188,12 @@ uint64_t consume_interesting_u64(FuzzedDataProvider& fdp) noexcept {
 }
 
 // ----------------------------------------------------------------------------
-// 1. Raw Untrusted Byte Parsing Across ALL Mode 1 & Mode 2 Parsers
+// 1. Raw Untrusted Byte Parsing Across ALL Mode 2 Streaming Parsers
 // ----------------------------------------------------------------------------
 void fuzz_raw_parsers(serval::ConstByteSpan raw,
-                      uint32_t session_blk,
-                      uint32_t session_k,
-                      uint32_t session_s,
                       uint64_t min_ws,
                       uint64_t max_ws) noexcept {
     using namespace serval;
-
-    // --- Mode 1: Legacy 16 B ---
-    {
-        const FountainPacketHeader sentinel = make_m1_sentinel();
-        FountainPacketHeader h = sentinel;
-        const bool ok = FountainPacketHeader::deserialize(raw, h);
-        if (raw.size() < FountainPacketHeader::kEncodedBytes) {
-            FUZZ_CHECK(!ok);
-            FUZZ_CHECK(m1_equal(h, sentinel));
-        } else {
-            FUZZ_CHECK(ok);
-            uint8_t rebuf[FountainPacketHeader::kEncodedBytes];
-            h.serialize(rebuf);
-            FUZZ_CHECK(std::memcmp(rebuf, raw.data(), FountainPacketHeader::kEncodedBytes) == 0);
-
-            FountainPacketHeader mk{};
-            const bool mk_ok = FountainPacketHeader::make(
-                h.block_id, h.packet_id, h.k, static_cast<size_t>(h.payload_bytes), mk);
-            if constexpr (sizeof(size_t) >= 8u) {
-                FUZZ_CHECK(mk_ok == h.validate());
-            } else if (h.payload_bytes <= 0xFFFFFFFCu) {
-                FUZZ_CHECK(mk_ok == h.validate());
-            }
-            if (mk_ok) {
-                FUZZ_CHECK(m1_equal(mk, h));
-            }
-            const bool wire_ok =
-                (h.k > 0u && h.k <= FountainEncoder::kMaxK &&
-                 h.payload_bytes > 0u &&
-                 FountainEncoder::packet_wire_bytes(h.payload_bytes, h.k, h.packet_id) != 0u);
-            FUZZ_CHECK(h.validate() == wire_ok);
-        }
-    }
-
-    // --- Mode 1: M1-Var Compact ---
-    {
-        const FountainPacketHeader sentinel = make_m1_sentinel();
-        FountainPacketHeader h = sentinel;
-        size_t consumed = kSizeSentinel;
-        const Status st = FountainPacketHeader::deserialize_compact(raw, h, consumed);
-
-        if (raw.data() == nullptr) {
-            FUZZ_CHECK(st == Status::InvalidArgument);
-        } else if (raw.size() < FountainPacketHeader::kMinCompactBytes) {
-            FUZZ_CHECK(st == Status::InvalidSize);
-        } else {
-            const size_t tag_sz = FountainPacketHeader::compact_encoded_size_from_tag(raw[0]);
-            if (tag_sz == 0u) {
-                FUZZ_CHECK(st == Status::InvalidArgument);
-            } else if (raw.size() < tag_sz) {
-                FUZZ_CHECK(st == Status::InvalidSize);
-            }
-        }
-
-        if (st == Status::Ok) {
-            FUZZ_CHECK(h.validate());
-            FUZZ_CHECK(consumed >= FountainPacketHeader::kMinCompactBytes);
-            FUZZ_CHECK(consumed <= FountainPacketHeader::kMaxCompactBytes);
-            FUZZ_CHECK(consumed <= raw.size());
-            FUZZ_CHECK(consumed == FountainPacketHeader::compact_encoded_size_from_tag(raw[0]));
-            FUZZ_CHECK(consumed == h.compact_serialized_size());
-
-            std::array<uint8_t, FountainPacketHeader::kMaxCompactBytes + 4u> rebuf{};
-            rebuf.fill(kBufSentinel);
-            size_t written = kSizeSentinel;
-            FUZZ_CHECK(h.serialize_compact(ByteSpan{rebuf.data(), rebuf.size()}, written) == Status::Ok);
-            FUZZ_CHECK(written == consumed);
-            FUZZ_CHECK(std::memcmp(rebuf.data(), raw.data(), consumed) == 0);
-            check_buf_filled(rebuf.data() + written, rebuf.size() - written, kBufSentinel);
-
-            // Truncated serialize must fail with InvalidSize and leave outputs untouched.
-            std::array<uint8_t, FountainPacketHeader::kMaxCompactBytes> short_buf{};
-            short_buf.fill(kBufSentinel);
-            size_t short_written = kSizeSentinel;
-            FUZZ_CHECK(h.serialize_compact(ByteSpan{short_buf.data(), written - 1u}, short_written) ==
-                       Status::InvalidSize);
-            check_buf_filled(short_buf.data(), short_buf.size(), kBufSentinel);
-            FUZZ_CHECK(short_written == kSizeSentinel);
-
-            // Truncated deserialize must fail with InvalidSize and leave sentinels untouched.
-            FountainPacketHeader h2 = sentinel;
-            size_t c2 = kSizeSentinel;
-            FUZZ_CHECK(FountainPacketHeader::deserialize_compact(raw.first(consumed - 1u), h2, c2) ==
-                       Status::InvalidSize);
-            FUZZ_CHECK(m1_equal(h2, sentinel));
-            FUZZ_CHECK(c2 == kSizeSentinel);
-        } else {
-            FUZZ_CHECK(m1_equal(h, sentinel));
-            FUZZ_CHECK(consumed == kSizeSentinel);
-        }
-    }
-
-    // --- Mode 1: Session Profiles (M1-S4 / M1-B6 / M1-B8) ---
-    {
-        const FountainPacketHeader sentinel = make_m1_sentinel();
-        FountainPacketHeader h = sentinel;
-        const Status s4 = FountainPacketHeader::deserialize_session_id4(
-            raw, session_blk, session_k, session_s, h);
-        if (s4 == Status::Ok) {
-            FUZZ_CHECK(raw.size() >= FountainPacketHeader::kSessionId4Bytes);
-            FUZZ_CHECK(h.validate());
-            FUZZ_CHECK(h.block_id == session_blk && h.k == session_k && h.payload_bytes == session_s);
-            std::array<uint8_t, 8u> rebuf{};
-            rebuf.fill(kBufSentinel);
-            FUZZ_CHECK(h.serialize_session_id4(ByteSpan{rebuf.data(), rebuf.size()}) == Status::Ok);
-            FUZZ_CHECK(std::memcmp(rebuf.data(), raw.data(), FountainPacketHeader::kSessionId4Bytes) == 0);
-            check_buf_filled(rebuf.data() + 4u, 4u, kBufSentinel);
-        } else {
-            FUZZ_CHECK(m1_equal(h, sentinel));
-        }
-
-        h = sentinel;
-        const Status s6 = FountainPacketHeader::deserialize_session_blk16_id4(
-            raw, session_k, session_s, h);
-        if (s6 == Status::Ok) {
-            FUZZ_CHECK(raw.size() >= FountainPacketHeader::kSessionBlk16Id4Bytes);
-            FUZZ_CHECK(h.validate());
-            FUZZ_CHECK(h.block_id <= 0xFFFFu && h.k == session_k && h.payload_bytes == session_s);
-            std::array<uint8_t, 8u> rebuf{};
-            rebuf.fill(kBufSentinel);
-            FUZZ_CHECK(h.serialize_session_blk16_id4(ByteSpan{rebuf.data(), rebuf.size()}) == Status::Ok);
-            FUZZ_CHECK(std::memcmp(rebuf.data(), raw.data(), FountainPacketHeader::kSessionBlk16Id4Bytes) == 0);
-            check_buf_filled(rebuf.data() + 6u, 2u, kBufSentinel);
-        } else {
-            FUZZ_CHECK(m1_equal(h, sentinel));
-        }
-
-        h = sentinel;
-        const Status s8 = FountainPacketHeader::deserialize_session_blk32_id4(
-            raw, session_k, session_s, h);
-        if (s8 == Status::Ok) {
-            FUZZ_CHECK(raw.size() >= FountainPacketHeader::kSessionBlk32Id4Bytes);
-            FUZZ_CHECK(h.validate());
-            FUZZ_CHECK(h.k == session_k && h.payload_bytes == session_s);
-            std::array<uint8_t, 12u> rebuf{};
-            rebuf.fill(kBufSentinel);
-            FUZZ_CHECK(h.serialize_session_blk32_id4(ByteSpan{rebuf.data(), rebuf.size()}) == Status::Ok);
-            FUZZ_CHECK(std::memcmp(rebuf.data(), raw.data(), FountainPacketHeader::kSessionBlk32Id4Bytes) == 0);
-            check_buf_filled(rebuf.data() + 8u, 4u, kBufSentinel);
-        } else {
-            FUZZ_CHECK(m1_equal(h, sentinel));
-        }
-    }
 
     // --- Mode 2: Legacy 32 B RepairHeader (span & raw-pointer overloads) ---
     {
@@ -731,102 +566,6 @@ void fuzz_raw_parsers(serval::ConstByteSpan raw,
             FUZZ_CHECK(consumed == kSizeSentinel);
         }
     }
-}
-
-// ----------------------------------------------------------------------------
-// 2. Structured Mode 1 Header Round-Trip & Overlap/Null Checks
-// ----------------------------------------------------------------------------
-void fuzz_structured_mode1(FuzzedDataProvider& fdp) noexcept {
-    using namespace serval;
-
-    FountainPacketHeader h{};
-    h.block_id = consume_interesting_u32(fdp);
-    h.k = consume_interesting_u32(fdp);
-    h.packet_id = consume_interesting_u32(fdp);
-    h.payload_bytes = consume_interesting_u32(fdp);
-
-    const bool valid = h.validate();
-    const size_t csz = h.compact_serialized_size();
-    FUZZ_CHECK((csz != 0u) == valid);
-
-    std::array<uint8_t, 20u> buf{};
-    buf.fill(kBufSentinel);
-    size_t written = kSizeSentinel;
-    const Status st = h.serialize_compact(ByteSpan{buf.data(), buf.size()}, written);
-    if (valid) {
-        FUZZ_CHECK(st == Status::Ok);
-        FUZZ_CHECK(written == csz);
-        FUZZ_CHECK(written >= FountainPacketHeader::kMinCompactBytes &&
-                   written <= FountainPacketHeader::kMaxCompactBytes);
-        FUZZ_CHECK(FountainPacketHeader::compact_encoded_size_from_tag(buf[0]) == written);
-
-        FountainPacketHeader out = make_m1_sentinel();
-        size_t consumed = kSizeSentinel;
-        FUZZ_CHECK(FountainPacketHeader::deserialize_compact(
-                       ConstByteSpan{buf.data(), buf.size()}, out, consumed) == Status::Ok);
-        FUZZ_CHECK(consumed == written);
-        FUZZ_CHECK(m1_equal(out, h));
-
-        // Overlap rejection (placement-constructed inside a real C++20 byte array — zero UB!).
-        alignas(FountainPacketHeader) uint8_t raw_h[sizeof(FountainPacketHeader)]{};
-        auto* ph = new (raw_h) FountainPacketHeader(h);
-        size_t w_ov = kSizeSentinel;
-        FUZZ_CHECK(ph->serialize_compact(ByteSpan{raw_h, sizeof(raw_h)}, w_ov) ==
-                   Status::InvalidArgument);
-        FUZZ_CHECK(w_ov == kSizeSentinel);
-        FUZZ_CHECK(m1_equal(*ph, h));
-        ph->~FountainPacketHeader();
-
-        // Session round-trips.
-        std::array<uint8_t, 12u> sbuf{};
-        sbuf.fill(kBufSentinel);
-        FUZZ_CHECK(h.serialize_session_id4(ByteSpan{sbuf.data(), sbuf.size()}) == Status::Ok);
-        FountainPacketHeader s_out = make_m1_sentinel();
-        FUZZ_CHECK(FountainPacketHeader::deserialize_session_id4(
-                       ConstByteSpan{sbuf.data(), 4u}, h.block_id, h.k, h.payload_bytes, s_out) ==
-                   Status::Ok);
-        FUZZ_CHECK(m1_equal(s_out, h));
-
-        sbuf.fill(kBufSentinel);
-        const Status b16_st = h.serialize_session_blk16_id4(ByteSpan{sbuf.data(), sbuf.size()});
-        if (h.block_id <= 0xFFFFu) {
-            FUZZ_CHECK(b16_st == Status::Ok);
-            s_out = make_m1_sentinel();
-            FUZZ_CHECK(FountainPacketHeader::deserialize_session_blk16_id4(
-                           ConstByteSpan{sbuf.data(), 6u}, h.k, h.payload_bytes, s_out) ==
-                       Status::Ok);
-            FUZZ_CHECK(m1_equal(s_out, h));
-        } else {
-            FUZZ_CHECK(b16_st == Status::InvalidArgument);
-            check_buf_filled(sbuf.data(), sbuf.size(), kBufSentinel);
-        }
-
-        sbuf.fill(kBufSentinel);
-        FUZZ_CHECK(h.serialize_session_blk32_id4(ByteSpan{sbuf.data(), sbuf.size()}) == Status::Ok);
-        s_out = make_m1_sentinel();
-        FUZZ_CHECK(FountainPacketHeader::deserialize_session_blk32_id4(
-                       ConstByteSpan{sbuf.data(), 8u}, h.k, h.payload_bytes, s_out) == Status::Ok);
-        FUZZ_CHECK(m1_equal(s_out, h));
-    } else {
-        FUZZ_CHECK(st == Status::InvalidArgument);
-        check_buf_filled(buf.data(), buf.size(), kBufSentinel);
-        FUZZ_CHECK(written == kSizeSentinel);
-        FUZZ_CHECK(h.serialize_session_id4(ByteSpan{buf.data(), buf.size()}) ==
-                   Status::InvalidArgument);
-        FUZZ_CHECK(h.serialize_session_blk16_id4(ByteSpan{buf.data(), buf.size()}) ==
-                   Status::InvalidArgument);
-        FUZZ_CHECK(h.serialize_session_blk32_id4(ByteSpan{buf.data(), buf.size()}) ==
-                   Status::InvalidArgument);
-    }
-
-    // Null/empty span rejection checks.
-    size_t null_w = kSizeSentinel;
-    FUZZ_CHECK(h.serialize_compact(ByteSpan{}, null_w) == Status::InvalidArgument);
-    FUZZ_CHECK(null_w == kSizeSentinel);
-    FountainPacketHeader null_h = make_m1_sentinel();
-    FUZZ_CHECK(FountainPacketHeader::deserialize_compact(ConstByteSpan{}, null_h, null_w) ==
-               Status::InvalidArgument);
-    FUZZ_CHECK(m1_equal(null_h, make_m1_sentinel()));
 }
 
 // ----------------------------------------------------------------------------
@@ -1632,34 +1371,28 @@ void fuzz_structured_short_and_relative_frames(FuzzedDataProvider& fdp) noexcept
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (size == 0u) {
-        // Exercise both null-empty (InvalidArgument) and non-null-empty (InvalidSize) edge cases.
-        fuzz_raw_parsers(serval::ConstByteSpan{}, 0u, 1u, 1u, 0u, 100u);
+        fuzz_raw_parsers(serval::ConstByteSpan{}, 0u, 100u);
         static constexpr uint8_t kEmptyAnchor = 0u;
-        fuzz_raw_parsers(serval::ConstByteSpan{&kEmptyAnchor, 0u}, 0u, 1u, 1u, 0u, 100u);
+        fuzz_raw_parsers(serval::ConstByteSpan{&kEmptyAnchor, 0u}, 0u, 100u);
         return 0;
     }
 
-    const uint8_t selector = data[0] % 6u;
+    const uint8_t selector = data[0] % 5u;
     if (selector == 0u) {
         const serval::ConstByteSpan raw{data + 1u, size - 1u};
-        fuzz_raw_parsers(raw, 7u, 64u, 1408u, 0u, 4096u);
+        fuzz_raw_parsers(raw, 0u, 4096u);
     } else if (selector == 1u) {
         FuzzedDataProvider fdp(data + 1u, size - 1u);
-        const uint32_t s_blk = consume_interesting_u32(fdp);
-        const uint32_t s_k = consume_interesting_u32(fdp);
-        const uint32_t s_s = consume_interesting_u32(fdp);
         const uint64_t min_ws = consume_interesting_u64(fdp);
         uint64_t max_ws = 0u;
         const uint8_t span_mode = fdp.ConsumeIntegralInRange<uint8_t>(0u, 2u);
         if (span_mode == 0u) {
-            // Targets F2 (StreamRelativeFrame, kMaxSpan = 32,768) boundary!
             const uint64_t span = fdp.ConsumeIntegralInRange<uint64_t>(
                 0u, serval::StreamRelativeFrame::kMaxSpan + 16u);
             max_ws = (min_ws <= std::numeric_limits<uint64_t>::max() - span)
                          ? (min_ws + span)
                          : std::numeric_limits<uint64_t>::max();
         } else if (span_mode == 1u) {
-            // Targets M2-R (RepairHeader::kRelativeMaxSpan = 262,144) boundary!
             const uint64_t span = fdp.ConsumeIntegralInRange<uint64_t>(
                 0u, serval::RepairHeader::kRelativeMaxSpan + 16u);
             max_ws = (min_ws <= std::numeric_limits<uint64_t>::max() - span)
@@ -1671,14 +1404,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         const std::vector<uint8_t> rem = fdp.ConsumeRemainingBytes<uint8_t>();
         const serval::ConstByteSpan raw =
             rem.empty() ? serval::ConstByteSpan{} : serval::ConstByteSpan{rem.data(), rem.size()};
-        fuzz_raw_parsers(raw, s_blk, s_k, s_s, min_ws, max_ws);
+        fuzz_raw_parsers(raw, min_ws, max_ws);
     } else if (selector == 2u) {
         FuzzedDataProvider fdp(data + 1u, size - 1u);
-        fuzz_structured_mode1(fdp);
-    } else if (selector == 3u) {
-        FuzzedDataProvider fdp(data + 1u, size - 1u);
         fuzz_structured_mode2(fdp);
-    } else if (selector == 4u) {
+    } else if (selector == 3u) {
         FuzzedDataProvider fdp(data + 1u, size - 1u);
         fuzz_escape_and_overflow_edges(fdp);
     } else {

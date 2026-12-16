@@ -11,10 +11,6 @@
 #include "cheetah_rateless/thread_pool.hpp"
 #include "cheetah_rateless/tower.hpp"
 
-#if __has_include("cheetah_rateless/fountain.hpp")
-# include "cheetah_rateless/fountain.hpp"
-#endif
-
 #if __has_include("cheetah_rateless/stream.hpp")
 # include "cheetah_rateless/stream.hpp"
 #endif

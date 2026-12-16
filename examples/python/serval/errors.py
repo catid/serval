@@ -81,7 +81,7 @@ class ServalCapacityExceededError(ServalError, OverflowError):
 
 
 class ServalDuplicatePacketError(ServalError):
-    """Raised when a currently retained packet ID is added again to FountainDecoder."""
+    """Raised when a duplicate packet status is returned by the native library."""
 
 
 class ServalUnsupportedError(ServalError, NotImplementedError):

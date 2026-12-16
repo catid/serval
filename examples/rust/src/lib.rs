@@ -3,57 +3,36 @@
 
 //! Safe, idiomatic, zero-dependency Rust bindings for **Serval** (`cheetah-rateless`).
 //!
-//! Serval provides two exact-MDS / causal erasure coding modes over a 32-dimensional
-//! Artin–Schreier tower (`GF(2^8) ⊂ GF(2^16) ⊂ GF(2^32)`):
-//!
-//! - **Mode 1 — Horizon-Free Block Fountain** ([`FountainEncoder`], [`FountainDecoder`]):
-//!   exact-`K` (`0.000%` reception overhead) rateless fountain coding out to `2^32`
-//!   coordinates with lazy `Tier8 -> Tier16 -> Tier32` escalation.
-//! - **Mode 2 — Zero-Delay Causal Sliding-Window FEC** ([`StreamEncoder`], [`StreamDecoder`]):
-//!   causal streaming erasure coding over a sliding window `W in [16, 16384]` with
-//!   poll-based recovery FIFO ([`StreamDecoder::pop_recovered`], [`StreamDecoder::drain_recovered`]).
+//! Serval provides zero-delay causal sliding-window streaming erasure coding
+//! ([`StreamEncoder`], [`StreamDecoder`]) over a 32-dimensional Artin–Schreier tower
+//! (`GF(2^8) ⊂ GF(2^16) ⊂ GF(2^32)`) across windows `W in [16, 16384]` with a bounded
+//! poll-based recovery FIFO ([`StreamDecoder::pop_recovered`],
+//! [`StreamDecoder::drain_recovered`]).
 //!
 //! # Concurrency & Thread-Count Independence
-//! - Stateful codec handles ([`FountainEncoder`], [`FountainDecoder`], [`StreamEncoder`],
-//!   [`StreamDecoder`]) implement [`Send`] and are intentionally **`!Sync`**: move handles freely
-//!   between threads, but do not share a mutable handle concurrently without external
-//!   synchronization.
-//! - [`ThreadPool`], finalized [`SharedFountainEncoder`], borrowed [`FountainRandomRepairIndex`],
-//!   and immutable [`FountainDecodePlan`] implement both [`Send`] and [`Sync`]: share one
-//!   [`ThreadPool`] across independent handles or concurrent stateless / `const` calls, share a
-//!   [`SharedFountainEncoder`] or [`FountainRandomRepairIndex`] lock-free across reader threads,
-//!   and reuse a single [`FountainDecodePlan`] concurrently across multiple stripes and packet
-//!   sizes.
-//! - Stateless borrowed zero-copy Mode 1 decoding ([`FountainDecoder::decode_block_stateless`],
-//!   [`FountainDecoder::decode_block_stateless_into`], [`FountainDecoder::decode_block_stateless_flat_into`])
-//!   holds no shared decoder state and executes freely in parallel across threads.
-//! - Encoder and decoder thread counts (`num_threads` in [`FountainConfig`] / [`StreamConfig`],
-//!   or an attached [`ThreadPool`]) are strictly local and independent (`T_enc != T_dec`): wire
-//!   packets are bit-identical regardless of thread count.
+//! - Stateful codec handles ([`StreamEncoder`], [`StreamDecoder`]) implement [`Send`] and are
+//!   intentionally **`!Sync`**: move handles freely between threads, but do not share a mutable
+//!   handle concurrently without external synchronization.
+//! - [`ThreadPool`] implements both [`Send`] and [`Sync`]: share one [`ThreadPool`] across
+//!   independent handles via [`StreamEncoder::with_pool`] and [`StreamDecoder::with_pool`].
+//! - Encoder and decoder thread counts (`num_threads` in [`StreamConfig`], or an attached
+//!   [`ThreadPool`]) are strictly local and independent (`T_enc != T_dec`): wire packets are
+//!   bit-identical regardless of thread count.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 #![warn(missing_docs)]
 
 mod error;
-mod fountain;
 mod stream;
 mod sys;
 
-use std::ffi::{c_void, CStr};
+use std::ffi::CStr;
 use std::fmt;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
 pub use crate::error::{Result, ServalError};
-pub use crate::fountain::{
-    FountainCachePolicy, FountainConfig, FountainDecodePlan, FountainDecodeRegime,
-    FountainDecodeStats, FountainDecoder, FountainEncoder, FountainPacketHeader,
-    FountainRandomRepairIndex, RandomRepairIndexMode, SharedFountainEncoder,
-    FOUNTAIN_AUTO_THRESHOLD, FOUNTAIN_HEADER_COMPACT_MAX_BYTES, FOUNTAIN_HEADER_COMPACT_MIN_BYTES,
-    FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES, FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES,
-    FOUNTAIN_HEADER_SESSION_ID4_BYTES, FOUNTAIN_MAX_K, MAX_THREADS,
-};
 pub use crate::stream::{
     stream_repair_wire_bytes, RecoveredIter, RecoveredPacket, RepairHeader, StreamChunkSchedule,
     StreamCompactFrame, StreamConfig, StreamDecoder, StreamDecoderStats, StreamEncoder,
@@ -70,6 +49,9 @@ pub use crate::stream::{
     STREAM_MAX_CHUNK_SIZE, STREAM_MAX_WINDOW, STREAM_MIN_CHUNK_SIZE, STREAM_MIN_WINDOW,
     STREAM_REPAIR_FLAG_GF32,
 };
+
+/// Maximum per-handle or thread-pool thread count accepted by the C ABI (`128`).
+pub const MAX_THREADS: u32 = sys::SERVAL_MAX_THREADS;
 
 /// C ABI version expected by this crate (`1`).
 pub const EXPECTED_C_ABI_VERSION: u32 = sys::SERVAL_C_ABI_VERSION;
@@ -133,14 +115,12 @@ pub(crate) fn reserve_scratch<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
 #[derive(Default)]
 pub(crate) struct FfiScratch {
     pub(crate) ptrs: Vec<*mut u8>,
-    pub(crate) ptrs2: Vec<*mut u8>,
     pub(crate) lens: Vec<usize>,
 }
 
 impl FfiScratch {
     pub(crate) fn clear(&mut self) {
         self.ptrs.clear();
-        self.ptrs2.clear();
         self.lens.clear();
     }
 }
@@ -160,24 +140,6 @@ pub(crate) struct ClearVecGuard<'a, T>(pub(crate) &'a mut Vec<T>);
 impl<T> Drop for ClearVecGuard<'_, T> {
     fn drop(&mut self) {
         self.0.clear();
-    }
-}
-
-/// Unpacks an optional caller-supplied scratch buffer for dual-mode C ABI calls.
-///
-/// - `None` -> `(NULL, 0)` (native library auto-allocates call-scoped scratch).
-/// - `Some(buf)` -> `(buf.as_mut_ptr().cast(), buf.len())`, reading `len()` before `as_mut_ptr()`
-///   for Stacked Borrows soundness. An empty `Some(&mut [])` passes a non-null dangling pointer
-///   with length `0`, so native code rejects non-zero work with `WorkspaceTooSmall` rather than
-///   silently falling back to heap allocation.
-#[inline]
-pub(crate) fn unpack_scratch(scratch: Option<&mut [u8]>) -> (*mut c_void, usize) {
-    match scratch {
-        Some(buf) => {
-            let len = buf.len();
-            (buf.as_mut_ptr().cast::<c_void>(), len)
-        }
-        None => (ptr::null_mut(), 0),
     }
 }
 
@@ -301,43 +263,6 @@ unsafe fn c_static_str(ptr: *const std::ffi::c_char) -> Result<&'static str> {
     unsafe { CStr::from_ptr(ptr) }
         .to_str()
         .map_err(|_| ServalError::InternalError)
-}
-
-/// Artin–Schreier field escalation tier for Mode 1 fountain packets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Tier {
-    /// `GF(2^8)` (coordinates `< 256`, 1 byte plane).
-    Tier8 = 1,
-    /// `GF(2^16)` (coordinates `< 65,536`, 2 byte planes).
-    Tier16 = 2,
-    /// `GF(2^32)` (coordinates up to `2^32 - 1`, 4 byte planes).
-    Tier32 = 3,
-}
-
-impl Tier {
-    pub(crate) const fn from_raw(raw: sys::serval_tier_t) -> Option<Self> {
-        match raw {
-            sys::SERVAL_TIER_8 => Some(Self::Tier8),
-            sys::SERVAL_TIER_16 => Some(Self::Tier16),
-            sys::SERVAL_TIER_32 => Some(Self::Tier32),
-            _ => None,
-        }
-    }
-
-    /// Human-readable static tier name.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Tier8 => "Tier8(GF256)",
-            Self::Tier16 => "Tier16(GF65536)",
-            Self::Tier32 => "Tier32(GF2^32)",
-        }
-    }
-}
-
-impl fmt::Display for Tier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
 }
 
 /// Runtime SIMD instruction-set architecture dispatch level.
@@ -524,58 +449,6 @@ mod tests {
     fn c_defaults_and_pure_helpers_match_rust_const_fns() {
         check_abi().expect("ABI v1 match");
 
-        // Verify FountainConfig::default() matches serval_fountain_config_default() 1:1
-        let mut c_fcfg = sys::serval_fountain_config_t {
-            direct_cauchy_max_erasures: 0,
-            residual_fastpath_max_erasures: 0,
-            dense_block_min_packets: 99,
-            sparse_direct_max_count: 99,
-            single_emit_cache_rows: 99,
-            num_threads: 99,
-        };
-        // SAFETY: Valid stack pointer for C default initializer.
-        unsafe { sys::serval_fountain_config_default(&mut c_fcfg) };
-        let r_fcfg_full = FountainConfig::default();
-        assert!(!r_fcfg_full.incremental_epoch_rebase);
-        let r_fcfg = r_fcfg_full.to_raw();
-        assert_eq!(
-            c_fcfg.direct_cauchy_max_erasures,
-            r_fcfg.direct_cauchy_max_erasures
-        );
-        assert_eq!(
-            c_fcfg.residual_fastpath_max_erasures,
-            r_fcfg.residual_fastpath_max_erasures
-        );
-        assert_eq!(
-            c_fcfg.dense_block_min_packets,
-            r_fcfg.dense_block_min_packets
-        );
-        assert_eq!(
-            c_fcfg.sparse_direct_max_count,
-            r_fcfg.sparse_direct_max_count
-        );
-        assert_eq!(c_fcfg.single_emit_cache_rows, r_fcfg.single_emit_cache_rows);
-        assert_eq!(c_fcfg.num_threads, r_fcfg.num_threads);
-
-        // Cross-check RandomRepairIndexMode names against serval_random_repair_index_mode_name
-        for mode in [
-            RandomRepairIndexMode::Balanced,
-            RandomRepairIndexMode::Fast,
-            RandomRepairIndexMode::Compact,
-        ] {
-            // SAFETY: Pure C helper returning a static NUL-terminated ASCII literal.
-            let c_name =
-                unsafe { c_static_str(sys::serval_random_repair_index_mode_name(mode.to_raw())) }
-                    .expect("valid static mode name");
-            assert_eq!(mode.name(), c_name);
-            assert_eq!(mode.to_string(), c_name);
-        }
-        // SAFETY: Pure C helper returning `"Unknown"` on out-of-range enum value.
-        let unknown_mode_name =
-            unsafe { c_static_str(sys::serval_random_repair_index_mode_name(99)) }
-                .expect("valid unknown mode name");
-        assert_eq!(unknown_mode_name, "Unknown");
-
         // Verify StreamConfig::default() matches serval_stream_config_default() 1:1
         let mut c_scfg = sys::serval_stream_config_t {
             packet_bytes: 0,
@@ -607,94 +480,7 @@ mod tests {
         );
         assert_eq!(c_scfg.num_threads, r_scfg.num_threads);
 
-        // Cross-check Rust const math helpers against C exports across edge cases
-        let ks = [
-            0u32,
-            1,
-            2,
-            3,
-            100,
-            255,
-            256,
-            257,
-            1024,
-            FOUNTAIN_MAX_K,
-            FOUNTAIN_MAX_K + 1,
-            u32::MAX,
-        ];
-        for &k in &ks {
-            // SAFETY: Pure C helper calls with value arguments.
-            unsafe {
-                assert_eq!(
-                    FountainEncoder::domain_size_for(k),
-                    sys::serval_fountain_domain_size(k)
-                );
-                assert_eq!(
-                    FountainEncoder::max_repair_count(k),
-                    sys::serval_fountain_max_repair_count(k)
-                );
-            }
-        }
-
-        let ids = [
-            0u32,
-            1,
-            2,
-            3,
-            254,
-            255,
-            256,
-            65535,
-            65536,
-            0xFFFF_FFFE,
-            u32::MAX,
-        ];
-        for &k in &[1u32, 3, 100, 256, 257, FOUNTAIN_MAX_K] {
-            for &id in &ids {
-                // SAFETY: Pure C helper calls with value arguments.
-                unsafe {
-                    assert_eq!(
-                        FountainEncoder::is_source_packet(k, id),
-                        sys::serval_fountain_is_source_packet(k, id) != 0
-                    );
-                    assert_eq!(
-                        FountainEncoder::is_valid_packet_id(k, id),
-                        sys::serval_fountain_is_valid_packet_id(k, id) != 0
-                    );
-                    let c_coord = sys::serval_fountain_packet_id_to_coord(k, id);
-                    let r_coord = FountainEncoder::packet_id_to_coord(k, id)
-                        .map(u64::from)
-                        .unwrap_or(sys::SERVAL_FOUNTAIN_INVALID_COORD);
-                    assert_eq!(r_coord, c_coord, "k={k}, id={id}");
-                    assert_eq!(
-                        FountainEncoder::packet_tier(k, id),
-                        Tier::from_raw(sys::serval_fountain_packet_tier(k, id)),
-                        "tier k={k}, id={id}"
-                    );
-                    for &s in &[
-                        0usize,
-                        1,
-                        2,
-                        3,
-                        4,
-                        5,
-                        1408,
-                        1409,
-                        usize::MAX - 2,
-                        usize::MAX - 1,
-                        usize::MAX,
-                    ] {
-                        assert_eq!(
-                            FountainEncoder::packet_wire_bytes(s, k, id),
-                            sys::serval_fountain_packet_wire_bytes(s, k, id),
-                            "wire s={s}, k={k}, id={id}"
-                        );
-                    }
-                }
-            }
-        }
-
-        // Cross-check max_repair_wire_bytes & stream_repair_wire_bytes (GF16 & GF32)
+        // Cross-check stream_repair_wire_bytes (GF16 & GF32)
         // Note: GF16 max_pad is 1 (`usize::MAX - 2` -> `usize::MAX - 1`, `usize::MAX - 1` -> `usize::MAX - 1`),
         // while GF32 max_pad is 3 (`usize::MAX - 3` -> `usize::MAX - 3`, `> usize::MAX - 3` -> `0`).
         assert_eq!(
@@ -736,10 +522,6 @@ mod tests {
             // SAFETY: Pure C helper calls with value arguments.
             unsafe {
                 assert_eq!(
-                    FountainEncoder::max_repair_wire_bytes(s),
-                    sys::serval_fountain_max_repair_wire_bytes(s)
-                );
-                assert_eq!(
                     stream_repair_wire_bytes(s, StreamParityField::Gf16),
                     sys::serval_stream_repair_wire_bytes(s, sys::SERVAL_STREAM_PARITY_GF16)
                 );
@@ -749,38 +531,6 @@ mod tests {
                 );
             }
         }
-
-        // Cross-check structurally valid FountainPacketHeader serialize & deserialize vs C
-        let fh = FountainPacketHeader::new(0x1122_3344, 123, 100, 1409).unwrap();
-        let mut r_fh_bytes = [0u8; 16];
-        assert_eq!(fh.write_to(&mut r_fh_bytes), Ok(16));
-        assert_eq!(FountainPacketHeader::from_slice(&r_fh_bytes), Ok(fh));
-
-        let mut c_fh_bytes = [0u8; 16];
-        let c_fh = sys::serval_fountain_packet_header_t {
-            block_id: fh.block_id,
-            packet_id: fh.packet_id,
-            k: fh.k,
-            payload_bytes: fh.payload_bytes,
-        };
-        // SAFETY: Valid disjoint pointers and 16-byte buffer.
-        assert_eq!(
-            unsafe { sys::serval_fountain_header_serialize(&c_fh, c_fh_bytes.as_mut_ptr(), 16) },
-            sys::SERVAL_STATUS_OK
-        );
-        assert_eq!(r_fh_bytes, c_fh_bytes);
-        let mut c_fh_out = sys::serval_fountain_packet_header_t::default();
-        // SAFETY: Valid disjoint pointers and 16-byte buffer.
-        assert_eq!(
-            unsafe {
-                sys::serval_fountain_header_deserialize(c_fh_bytes.as_ptr(), 16, &mut c_fh_out)
-            },
-            sys::SERVAL_STATUS_OK
-        );
-        assert_eq!(c_fh_out.block_id, fh.block_id);
-        assert_eq!(c_fh_out.packet_id, fh.packet_id);
-        assert_eq!(c_fh_out.k, fh.k);
-        assert_eq!(c_fh_out.payload_bytes, fh.payload_bytes);
 
         // Cross-check structurally valid RepairHeader serialize & deserialize vs C (distinct high bytes for endianness)
         let rh = RepairHeader {
@@ -918,78 +668,5 @@ mod tests {
             unsafe { sys::serval_stream_repair_header_serialize(&c_collide, out.as_mut_ptr(), 32) },
             sys::SERVAL_STATUS_INVALID_ARGUMENT
         );
-
-        // Invalid FountainPacketHeader (k = 0) must be rejected identically by Rust and C.
-        let bad_fh = sys::serval_fountain_packet_header_t {
-            block_id: 1,
-            packet_id: 0,
-            k: 0,
-            payload_bytes: 16,
-        };
-        let mut bad_fh_bytes = [0u8; 16];
-        // SAFETY: Valid disjoint pointers and 16-byte buffer.
-        assert_ne!(
-            unsafe {
-                sys::serval_fountain_header_serialize(&bad_fh, bad_fh_bytes.as_mut_ptr(), 16)
-            },
-            sys::SERVAL_STATUS_OK
-        );
-        assert!(FountainPacketHeader::new(1, 0, 0, 16).is_err());
-
-        // Cross-check Rust `FountainPacketHeader::validate()` against C `serval_fountain_header_validate()`
-        let fh_cases = [
-            FountainPacketHeader {
-                block_id: 0,
-                packet_id: 0,
-                k: 1,
-                payload_bytes: 1,
-            },
-            FountainPacketHeader {
-                block_id: u32::MAX,
-                packet_id: u32::MAX,
-                k: 1,
-                payload_bytes: 1408,
-            },
-            FountainPacketHeader {
-                block_id: 1,
-                packet_id: 0,
-                k: 0,
-                payload_bytes: 16,
-            },
-            FountainPacketHeader {
-                block_id: 1,
-                packet_id: 0,
-                k: FOUNTAIN_MAX_K + 1,
-                payload_bytes: 16,
-            },
-            FountainPacketHeader {
-                block_id: 1,
-                packet_id: 0,
-                k: 4,
-                payload_bytes: 0,
-            },
-            FountainPacketHeader {
-                block_id: 1,
-                packet_id: u32::MAX,
-                k: 3, // T = 4, max_repair = 2^32 - 4, max valid packet_id = 3 + (2^32 - 5) = u32::MAX - 1
-                payload_bytes: 16,
-            },
-            FountainPacketHeader {
-                block_id: 1,
-                packet_id: u32::MAX - 1,
-                k: 3,
-                payload_bytes: 16,
-            },
-        ];
-        for (i, hdr) in fh_cases.iter().enumerate() {
-            let raw = hdr.to_raw();
-            // SAFETY: Valid aligned stack pointer.
-            let c_valid = unsafe { sys::serval_fountain_header_validate(&raw) != 0 };
-            assert_eq!(
-                hdr.validate().is_ok(),
-                c_valid,
-                "fh_case #{i}: Rust validate() vs C serval_fountain_header_validate()"
-            );
-        }
     }
 }

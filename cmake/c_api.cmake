@@ -95,10 +95,10 @@ function(_serval_c_toml_escape value out_var)
 endfunction()
 
 # ============================================================================
-# Exact v1 (200) + v2 (19) = 219 Exported C ABI Symbol Manifest
-#   - _serval_c_v1_exported_symbols: 168 immutable baseline + 32 Wave-D additive = 200 frozen v1
-#   - _serval_c_v2_exported_symbols: 19 additive Serval v2 entry points
-#   - _serval_c_exported_symbols   : 219 union exported by serval_c & serval_shared
+# Exact v1 Streaming (83) + v2 Streaming (15) = 98 Exported C ABI Symbol Manifest
+#   - _serval_c_v1_exported_symbols: 16 common + 67 Mode 2 streaming = 83 v1
+#   - _serval_c_v2_exported_symbols: 15 additive Serval v2 streaming entry points
+#   - _serval_c_exported_symbols   : 98 union exported by serval_c & serval_shared
 # ============================================================================
 set(_serval_c_v1_exported_symbols
     serval_abi_version
@@ -117,91 +117,6 @@ set(_serval_c_v1_exported_symbols
     serval_thread_pool_create
     serval_thread_pool_destroy
     serval_thread_pool_num_threads
-    serval_fountain_regime_name
-    serval_fountain_config_default
-    serval_fountain_domain_size
-    serval_fountain_max_repair_count
-    serval_fountain_is_source_packet
-    serval_fountain_is_valid_packet_id
-    serval_fountain_repair_packet_id
-    serval_fountain_repair_coord
-    serval_fountain_packet_id_to_coord
-    serval_fountain_packet_tier
-    serval_fountain_max_repair_wire_bytes
-    serval_fountain_packet_wire_bytes
-    serval_fountain_repair_wire_bytes_for_index
-    serval_fountain_header_serialize
-    serval_fountain_header_deserialize
-    serval_fountain_header_validate
-    serval_fountain_header_compact_size_from_tag
-    serval_fountain_header_compact_size
-    serval_fountain_header_serialize_compact
-    serval_fountain_header_deserialize_compact
-    serval_fountain_header_serialize_session_id4
-    serval_fountain_header_deserialize_session_id4
-    serval_fountain_header_serialize_session_blk16_id4
-    serval_fountain_header_deserialize_session_blk16_id4
-    serval_fountain_header_serialize_session_blk32_id4
-    serval_fountain_header_deserialize_session_blk32_id4
-    serval_fountain_encoder_workspace_bytes_with_policy
-    serval_fountain_encoder_emit_scratch_bytes_with_policy
-    serval_fountain_encoder_create
-    serval_fountain_encoder_create_with_policy
-    serval_fountain_encoder_create_with_pool
-    serval_fountain_encoder_destroy
-    serval_fountain_encoder_reset
-    serval_fountain_encoder_reset_with_policy
-    serval_fountain_encoder_add_source_packet
-    serval_fountain_encoder_finalize_source
-    serval_fountain_encoder_encode_block
-    serval_fountain_encoder_encode_block_contiguous
-    serval_fountain_encoder_emit_repair
-    serval_fountain_encoder_emit_repair_batch
-    serval_fountain_encoder_emit_repair_batch_contiguous
-    serval_fountain_encoder_emit_repair_set
-    serval_fountain_encoder_emit_repair_set_contiguous
-    serval_fountain_encoder_const_emit_scratch_bytes
-    serval_fountain_encoder_const_emit_batch_scratch_bytes
-    serval_fountain_encoder_const_emit_set_scratch_bytes
-    serval_fountain_encoder_emit_repair_const
-    serval_fountain_encoder_emit_repair_batch_const
-    serval_fountain_encoder_emit_repair_batch_contiguous_const
-    serval_fountain_encoder_emit_repair_set_const
-    serval_fountain_encoder_emit_repair_set_contiguous_const
-    serval_fountain_encoder_finalized
-    serval_fountain_encoder_source_count
-    serval_fountain_encoder_domain_size
-    serval_fountain_encoder_packet_bytes
-    serval_fountain_encoder_added_source_count
-    serval_fountain_encoder_base_tier
-    serval_fountain_encoder_active_tier
-    serval_fountain_encoder_emitted_repairs
-    serval_fountain_encoder_num_threads
-    serval_fountain_encoder_cache_policy
-    serval_fountain_decoder_create
-    serval_fountain_decoder_create_with_pool
-    serval_fountain_decoder_destroy
-    serval_fountain_decoder_reset
-    serval_fountain_decoder_add_packet
-    serval_fountain_decoder_can_decode
-    serval_fountain_decoder_decode
-    serval_fountain_decoder_decode_contiguous
-    serval_fountain_decoder_decode_block
-    serval_fountain_decoder_decode_block_contiguous
-    serval_fountain_decoder_source_count
-    serval_fountain_decoder_domain_size
-    serval_fountain_decoder_packet_bytes
-    serval_fountain_decoder_received_source_count
-    serval_fountain_decoder_received_repair_count
-    serval_fountain_decoder_received_count
-    serval_fountain_decoder_missing_source_count
-    serval_fountain_decoder_active_tier
-    serval_fountain_decoder_last_regime
-    serval_fountain_decoder_last_stats
-    serval_fountain_decoder_num_threads
-    serval_fountain_decode_block_scratch_bytes
-    serval_fountain_decode_block
-    serval_fountain_decode_block_contiguous
     serval_stream_config_default
     serval_stream_repair_wire_bytes
     serval_stream_repair_header_serialize
@@ -270,48 +185,8 @@ set(_serval_c_v1_exported_symbols
     serval_stream_decoder_stats
     serval_stream_decoder_num_threads
 )
-list(LENGTH _serval_c_v1_exported_symbols _serval_c_baseline_cnt)
-if(NOT _serval_c_baseline_cnt EQUAL 168)
-    message(FATAL_ERROR
-        "Immutable v1 baseline C ABI subset must remain exact 168 symbols (found ${_serval_c_baseline_cnt})")
-endif()
-# Wave-D additive v1 exports (32 symbols: 4 F3-Alt + 11 F2-A + 2 7.4a + 15 7.5a).
-list(APPEND _serval_c_v1_exported_symbols
-    serval_random_repair_index_mode_name
-    serval_fountain_encoder_workspace_bytes_ex
-    serval_fountain_encoder_create_ex
-    serval_fountain_encoder_reset_ex
-    serval_fountain_encoder_incremental_epoch_rebase
-    serval_fountain_random_repair_index_workspace_bytes
-    serval_fountain_random_repair_index_init_scratch_bytes
-    serval_fountain_random_repair_index_emit_scratch_bytes
-    serval_fountain_random_repair_index_create
-    serval_fountain_random_repair_index_destroy
-    serval_fountain_random_repair_index_emit_repair
-    serval_fountain_random_repair_index_source_count
-    serval_fountain_random_repair_index_domain_size
-    serval_fountain_random_repair_index_packet_bytes
-    serval_fountain_random_repair_index_mode
-    serval_fountain_decoder_verify_extra_scratch_bytes
-    serval_fountain_decoder_verify_extra_packet
-    serval_fountain_decode_plan_workspace_bytes
-    serval_fountain_decode_plan_init_scratch_bytes
-    serval_fountain_decode_plan_stripe_scratch_bytes
-    serval_fountain_decode_plan_plan_stripe_scratch_bytes
-    serval_fountain_decode_plan_create
-    serval_fountain_decode_plan_destroy
-    serval_fountain_decode_plan_decode_stripe
-    serval_fountain_decode_plan_decode_stripe_contiguous
-    serval_fountain_decode_plan_source_count
-    serval_fountain_decode_plan_domain_size
-    serval_fountain_decode_plan_input_packet_count
-    serval_fountain_decode_plan_lost_source_count
-    serval_fountain_decode_plan_dense_block_count
-    serval_fountain_decode_plan_sparse_repair_count
-    serval_fountain_decode_plan_active_tier
-)
 
-# Serval v2 additive exports (exact 19 symbols).
+# Serval v2 streaming additive exports (exact 15 symbols).
 set(_serval_c_v2_exported_symbols
     serval_wire_profile_name
     serval_stream_v2_config_default
@@ -328,52 +203,17 @@ set(_serval_c_v2_exported_symbols
     serval_stream_v2_decoder_add_source
     serval_stream_v2_decoder_add_repair
     serval_stream_v2_decoder_pop_recovered
-    serval_fountain_v2_config_default
-    serval_fountain_v2_workspace_bytes
-    serval_fountain_v2_encode_block
-    serval_fountain_v2_decode_block
 )
 
 set(_serval_c_exported_symbols
     ${_serval_c_v1_exported_symbols}
     ${_serval_c_v2_exported_symbols}
 )
-
-# Streaming-only C ABI export subset (when SERVAL_STREAM_ONLY=ON):
-# preserves all 16 common + 67 v1 stream + 19 v2 symbols = exact 102 symbols
-# (omitting all 117 v1 fountain symbols while keeping the full 219-symbol header/manifest
-# parity gate intact below).
-set(_serval_c_stream_only_exported_symbols "")
-foreach(_sym IN LISTS _serval_c_exported_symbols)
-    if(NOT ((_sym MATCHES "^serval_fountain_" AND NOT _sym MATCHES "^serval_fountain_v2_")
-            OR _sym MATCHES "^serval_random_repair_index_"))
-        list(APPEND _serval_c_stream_only_exported_symbols "${_sym}")
-    endif()
-endforeach()
-list(LENGTH _serval_c_stream_only_exported_symbols _serval_c_so_cnt)
-if(NOT _serval_c_so_cnt EQUAL 102)
-    message(FATAL_ERROR
-        "Streaming-only C ABI subset must contain exact 102 symbols (found ${_serval_c_so_cnt})")
-endif()
-if(SERVAL_STREAM_ONLY)
-    set(_serval_c_active_exported_symbols ${_serval_c_stream_only_exported_symbols})
-else()
-    set(_serval_c_active_exported_symbols ${_serval_c_exported_symbols})
-endif()
-
-if(DEFINED _serval_v2_fountain_enabled)
-    set(_serval_c_v2_fountain_enabled ${_serval_v2_fountain_enabled})
-else()
-    if(SERVAL_STREAM_ONLY)
-        set(_serval_c_v2_fountain_enabled OFF)
-    else()
-        set(_serval_c_v2_fountain_enabled ${SERVAL_ENABLE_V2_FOUNTAIN})
-    endif()
-endif()
+set(_serval_c_active_exported_symbols ${_serval_c_exported_symbols})
 
 # Configure-time parity check: strip comments & preprocessor lines, validate EVERY
-# SERVAL_C_API declaration matches `SERVAL_CALL serval_*(...)`, enforce v1 + Wave-2
-# + Wave-B3D + Wave-C2.5 + Wave-C4 + Wave-D count (200), and verify 1:1 equality with _serval_c_exported_symbols.
+# SERVAL_C_API declaration matches `SERVAL_CALL serval_*(...)`, enforce v1 streaming
+# count (83), and verify 1:1 equality with _serval_c_exported_symbols (98).
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/serval/serval_c.h")
     message(FATAL_ERROR "Missing public C ABI header: ${CMAKE_CURRENT_SOURCE_DIR}/include/serval/serval_c.h")
 endif()
@@ -413,11 +253,11 @@ if(NOT _serval_c_hdr_api_len EQUAL _serval_c_hdr_call_len)
         "serval_c.h has ${_serval_c_hdr_call_len} SERVAL_CALL serval_* declarations but ${_serval_c_hdr_api_len} SERVAL_C_API declarations")
 endif()
 
-set(_serval_c_frozen_v1_symbol_count 200)
-set(_serval_c_frozen_v2_symbol_count 19)
-set(_serval_c_frozen_union_symbol_count 219)
+set(_serval_c_frozen_v1_symbol_count 83)
+set(_serval_c_frozen_v2_symbol_count 15)
+set(_serval_c_frozen_union_symbol_count 98)
 
-# 1. Preserve immutable 200-symbol v1 subset uniqueness & exact count check.
+# 1. Preserve immutable 83-symbol v1 streaming subset uniqueness & exact count check.
 set(_serval_c_v1_sorted ${_serval_c_v1_exported_symbols})
 list(SORT _serval_c_v1_sorted)
 set(_serval_c_v1_unique ${_serval_c_v1_sorted})
@@ -431,7 +271,7 @@ if(NOT _serval_c_v1_cnt EQUAL ${_serval_c_frozen_v1_symbol_count})
         "Frozen v1 C ABI subset must contain exact ${_serval_c_frozen_v1_symbol_count} symbols (found ${_serval_c_v1_cnt})")
 endif()
 
-# 2. Enforce exact 19-symbol v2 subset uniqueness & count check.
+# 2. Enforce exact 15-symbol v2 streaming subset uniqueness & count check.
 set(_serval_c_v2_sorted ${_serval_c_v2_exported_symbols})
 list(SORT _serval_c_v2_sorted)
 set(_serval_c_v2_unique ${_serval_c_v2_sorted})
@@ -445,7 +285,7 @@ if(NOT _serval_c_v2_cnt EQUAL ${_serval_c_frozen_v2_symbol_count})
         "Serval v2 C ABI subset must contain exact ${_serval_c_frozen_v2_symbol_count} symbols (found ${_serval_c_v2_cnt})")
 endif()
 
-# 3. Enforce exact 219-symbol union uniqueness, count & 1:1 serval_c.h match.
+# 3. Enforce exact 98-symbol union uniqueness, count & 1:1 serval_c.h match.
 set(_serval_c_header_sorted ${_serval_c_header_symbols})
 set(_serval_c_manifest_sorted ${_serval_c_exported_symbols})
 list(SORT _serval_c_header_sorted)
@@ -751,9 +591,7 @@ set(_serval_c_wrapper_sources
     src/serval_c_stream.cpp
     src/serval_v2_c.cpp
 )
-if(NOT SERVAL_STREAM_ONLY)
-    list(APPEND _serval_c_wrapper_sources src/serval_c_fountain.cpp)
-endif()
+
 
 add_library(serval_c STATIC ${_serval_c_wrapper_sources})
 add_library(serval::serval_c ALIAS serval_c)
@@ -784,8 +622,6 @@ target_compile_definitions(serval_c
         SERVAL_C_STATIC
     PRIVATE
         ${CHEETAH_RATELESS_ISA_DEFINES}
-        SERVAL_STREAM_ONLY=$<BOOL:${SERVAL_STREAM_ONLY}>
-        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
 )
 target_compile_options(serval_c PRIVATE
@@ -848,8 +684,6 @@ target_compile_definitions(serval_shared
     PRIVATE
         SERVAL_C_BUILDING_SHARED
         ${CHEETAH_RATELESS_ISA_DEFINES}
-        SERVAL_STREAM_ONLY=$<BOOL:${SERVAL_STREAM_ONLY}>
-        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
 )
 target_compile_options(serval_shared PRIVATE
@@ -1177,7 +1011,7 @@ libdir=${_serval_c_pc_libdir}
 includedir=${_serval_c_pc_includedir}
 
 Name: serval_c
-Description: Serval C99/C11 FFI (Horizon-Free Fountain and Causal Sliding-Window FEC)
+Description: Serval C99/C11 FFI (Zero-Delay Causal Sliding-Window Streaming FEC)
 Version: ${PROJECT_VERSION}
 URL: https://github.com/catid/serval
 Libs: -L\${libdir} -l${_serval_c_shared_lname}
@@ -1536,8 +1370,7 @@ if(_serval_c_build_tests)
         endif()
     endfunction()
 
-    if(NOT SERVAL_STREAM_ONLY)
-    # Opt-in Mode 1+2 framing unit test (StreamShortFrame F1 + StreamRelativeFrame F2 + Fountain framing)
+    # Mode 2 framing unit test (StreamShortFrame F1 + StreamRelativeFrame F2 + StreamCompactFrame)
     cheetah_rateless_add_test(test_headers tests/test_headers.cpp)
 
     # Shared-library C++20 adversarial test (verifies libserval.so symbol export & runtime)
@@ -1577,7 +1410,7 @@ if(_serval_c_build_tests)
         tests/test_c_api.cpp
         src/serval_c.cpp
         src/serval_c_stream.cpp
-        src/serval_c_fountain.cpp
+        src/serval_v2_c.cpp
     )
     set_target_properties(test_c_api_whitebox PROPERTIES
         CXX_STANDARD 20
@@ -1601,17 +1434,17 @@ if(_serval_c_build_tests)
     )
     target_link_libraries(test_c_api_whitebox PRIVATE cheetah_rateless Threads::Threads)
     add_test(NAME test_c_api_whitebox COMMAND test_c_api_whitebox)
-    endif()
 
     set(_serval_c_smoke_src "${CMAKE_CURRENT_BINARY_DIR}/test_c_api_c_smoke.c")
     set(_serval_c_smoke_code "#include \"serval/serval_c.h\"
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Independently spelled prototypes pinning the frozen Stream emit ABI signatures. */
+/* Independently spelled prototypes pinning frozen streaming C99 ABI signatures. */
 typedef serval_status_t (SERVAL_CALL *serval_pin_stream_emit_fn)(
     serval_stream_encoder_t*,
     uint8_t*,
@@ -1623,1119 +1456,10 @@ typedef serval_status_t (SERVAL_CALL *serval_pin_stream_emit_batch_fn)(
     uint8_t* const*,
     const size_t*,
     serval_stream_repair_header_t*);
-/* Independently spelled prototypes pinning the Wave-D additive C99 ABI signatures. */
-typedef serval_status_t (SERVAL_CALL *serval_pin_fountain_create_ex_fn)(
-    uint32_t,
-    size_t,
-    const serval_fountain_config_t*,
-    serval_fountain_cache_policy_t,
-    int,
-    serval_thread_pool_t*,
-    serval_fountain_encoder_t**);
-typedef serval_status_t (SERVAL_CALL *serval_pin_fountain_reset_ex_fn)(
-    serval_fountain_encoder_t*,
-    uint32_t,
-    size_t,
-    const serval_fountain_config_t*,
-    serval_fountain_cache_policy_t,
-    int);
-typedef serval_status_t (SERVAL_CALL *serval_pin_rri_create_fn)(
-    const serval_fountain_encoder_t*,
-    serval_random_repair_index_mode_t,
-    serval_thread_pool_t*,
-    void*,
-    size_t,
-    serval_fountain_random_repair_index_t**);
-typedef serval_status_t (SERVAL_CALL *serval_pin_rri_emit_fn)(
-    const serval_fountain_random_repair_index_t*,
-    uint32_t,
-    uint8_t*,
-    size_t,
-    size_t*,
-    serval_thread_pool_t*,
-    void*,
-    size_t);
-typedef serval_status_t (SERVAL_CALL *serval_pin_verify_extra_fn)(
-    const serval_fountain_decoder_t*,
-    uint32_t,
-    const uint8_t*,
-    size_t,
-    int*,
-    serval_thread_pool_t*,
-    void*,
-    size_t);
-typedef serval_status_t (SERVAL_CALL *serval_pin_plan_create_fn)(
-    uint32_t,
-    const uint32_t*,
-    uint32_t,
-    const serval_fountain_config_t*,
-    serval_thread_pool_t*,
-    void*,
-    size_t,
-    serval_fountain_decode_plan_t**);
-typedef serval_status_t (SERVAL_CALL *serval_pin_plan_decode_stripe_fn)(
-    const serval_fountain_decode_plan_t*,
-    size_t,
-    const uint8_t* const*,
-    const size_t*,
-    uint32_t,
-    uint8_t* const*,
-    uint32_t,
-    serval_thread_pool_t*,
-    void*,
-    size_t,
-    serval_fountain_decode_stats_t*);
-typedef serval_status_t (SERVAL_CALL *serval_pin_plan_decode_stripe_contig_fn)(
-    const serval_fountain_decode_plan_t*,
-    size_t,
-    const uint8_t*,
-    size_t,
-    size_t,
-    const size_t*,
-    uint32_t,
-    uint8_t*,
-    size_t,
-    size_t,
-    serval_thread_pool_t*,
-    void*,
-    size_t,
-    serval_fountain_decode_stats_t*);
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(
-    _Generic(&serval_stream_encoder_emit_repair,
-             serval_pin_stream_emit_fn: 1,
-             default: 0),
-    \"serval_stream_encoder_emit_repair ABI signature mismatch\");
-_Static_assert(
-    _Generic(&serval_stream_encoder_emit_repair_batch,
-             serval_pin_stream_emit_batch_fn: 1,
-             default: 0),
-    \"serval_stream_encoder_emit_repair_batch ABI signature mismatch\");
-_Static_assert(
-    _Generic(&serval_fountain_encoder_create_ex,
-             serval_pin_fountain_create_ex_fn: 1,
-             default: 0),
-    \"serval_fountain_encoder_create_ex ABI signature mismatch\");
-_Static_assert(
-    _Generic(&serval_fountain_encoder_reset_ex,
-             serval_pin_fountain_reset_ex_fn: 1,
-             default: 0),
-    \"serval_fountain_encoder_reset_ex ABI signature mismatch\");
-_Static_assert(
-    _Generic(&serval_fountain_random_repair_index_create,
-             serval_pin_rri_create_fn: 1,
-             default: 0),
-    \"serval_fountain_random_repair_index_create ABI signature mismatch\");
-_Static_assert(
-    _Generic(&serval_fountain_random_repair_index_emit_repair,
-             serval_pin_rri_emit_fn: 1,
-             default: 0),
-    \"serval_fountain_random_repair_index_emit_repair ABI signature mismatch\");
-_Static_assert(
-    _Generic(&serval_fountain_decoder_verify_extra_packet,
-             serval_pin_verify_extra_fn: 1,
-             default: 0),
-    \"serval_fountain_decoder_verify_extra_packet ABI signature mismatch\");
-_Static_assert(
-    _Generic(&serval_fountain_decode_plan_create,
-             serval_pin_plan_create_fn: 1,
-             default: 0),
-    \"serval_fountain_decode_plan_create ABI signature mismatch\");
-_Static_assert(
-    _Generic(&serval_fountain_decode_plan_decode_stripe,
-             serval_pin_plan_decode_stripe_fn: 1,
-             default: 0),
-    \"serval_fountain_decode_plan_decode_stripe ABI signature mismatch\");
-_Static_assert(
-    _Generic(&serval_fountain_decode_plan_decode_stripe_contiguous,
-             serval_pin_plan_decode_stripe_contig_fn: 1,
-             default: 0),
-    \"serval_fountain_decode_plan_decode_stripe_contiguous ABI signature mismatch\");
-#endif
 
-static int check_abi_and_fountain(void) {
-    serval_fountain_config_t cfg;
-    serval_fountain_encoder_t* enc = NULL;
-    serval_fountain_decoder_t* dec = NULL;
-    serval_fountain_decode_stats_t stats;
-    serval_fountain_packet_header_t hdr;
-    serval_fountain_packet_header_t hdr2;
-    uint8_t hdr_bytes[SERVAL_FOUNTAIN_HEADER_BYTES];
-    const uint8_t golden_fh[SERVAL_FOUNTAIN_HEADER_BYTES] = {
-        0x07u, 0x00u, 0x00u, 0x00u,
-        0x7Bu, 0x00u, 0x00u, 0x00u,
-        0x0Au, 0x00u, 0x00u, 0x00u,
-        0x11u, 0x00u, 0x00u, 0x00u
-    };
-    uint8_t src[10 * 17];
-    uint8_t repairs[6 * 20];
-    uint8_t recovered[10 * 17];
-    size_t written[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-    const size_t expected_written[6] = { 17u, 17u, 20u, 20u, 20u, 20u };
-    const uint32_t indices[6] = { 0u, 1u, 240u, 241u, 65536u, 100000u };
+int main(void) {
     serval_pin_stream_emit_fn pin_emit = &serval_stream_encoder_emit_repair;
     serval_pin_stream_emit_batch_fn pin_batch = &serval_stream_encoder_emit_repair_batch;
-    uint32_t i;
-    size_t b;
-    int rc = 0;
-
-    if (pin_emit == NULL || pin_batch == NULL) { rc = 1; goto cleanup; }
-    if (serval_abi_version() != SERVAL_C_ABI_VERSION) { rc = 2; goto cleanup; }
-    if (serval_version_string() == NULL || serval_version_string()[0] == '\\0') { rc = 3; goto cleanup; }
-    if (serval_status_string(SERVAL_STATUS_OK) == NULL) { rc = 4; goto cleanup; }
-    if (serval_tier_name(SERVAL_TIER_INVALID) == NULL) { rc = 5; goto cleanup; }
-    if (serval_isa_name(serval_active_isa()) == NULL) { rc = 6; goto cleanup; }
-    if (serval_active_isa_name() == NULL || serval_host_max_isa_name() == NULL) { rc = 7; goto cleanup; }
-    if (serval_isa_supported(SERVAL_ISA_SCALAR) != 1) { rc = 8; goto cleanup; }
-    if (serval_isa_supported(256u) != 0) { rc = 9; goto cleanup; }
-
-    /* Fixed-width ABI checks (must hold even under -fshort-enums). */
-    if (sizeof(serval_status_t) != 4u) { rc = 10; goto cleanup; }
-    if (sizeof(serval_isa_t) != 4u) { rc = 11; goto cleanup; }
-    if (sizeof(serval_tier_t) != 4u) { rc = 12; goto cleanup; }
-    if (sizeof(serval_fountain_decode_regime_t) != 4u) { rc = 13; goto cleanup; }
-    if (sizeof(serval_stream_parity_field_t) != 4u) { rc = 14; goto cleanup; }
-    if (sizeof(serval_stream_chunk_schedule_t) != 4u) { rc = 15; goto cleanup; }
-    if (sizeof(serval_fountain_cache_policy_t) != 4u) { rc = 100; goto cleanup; }
-    if (sizeof(serval_stream_compact_frame_kind_t) != 4u) { rc = 101; goto cleanup; }
-    if (sizeof(serval_stream_compact_frame_t) != 48u ||
-        offsetof(serval_stream_compact_frame_t, kind) != 0u ||
-        offsetof(serval_stream_compact_frame_t, reserved) != 4u ||
-        offsetof(serval_stream_compact_frame_t, source_seq) != 8u ||
-        offsetof(serval_stream_compact_frame_t, repair) != 16u) {
-        rc = 102;
-        goto cleanup;
-    }
-
-    if (sizeof(serval_fountain_config_t) != 24u ||
-        offsetof(serval_fountain_config_t, direct_cauchy_max_erasures) != 0u ||
-        offsetof(serval_fountain_config_t, residual_fastpath_max_erasures) != 4u ||
-        offsetof(serval_fountain_config_t, dense_block_min_packets) != 8u ||
-        offsetof(serval_fountain_config_t, sparse_direct_max_count) != 12u ||
-        offsetof(serval_fountain_config_t, single_emit_cache_rows) != 16u ||
-        offsetof(serval_fountain_config_t, num_threads) != 20u) {
-        rc = 16;
-        goto cleanup;
-    }
-    if (sizeof(serval_fountain_decode_stats_t) != 40u ||
-        offsetof(serval_fountain_decode_stats_t, regime) != 0u ||
-        offsetof(serval_fountain_decode_stats_t, active_tier) != 4u ||
-        offsetof(serval_fountain_decode_stats_t, k) != 8u ||
-        offsetof(serval_fountain_decode_stats_t, domain_t) != 12u ||
-        offsetof(serval_fountain_decode_stats_t, lost_source_count) != 16u ||
-        offsetof(serval_fountain_decode_stats_t, repair_used_count) != 20u ||
-        offsetof(serval_fountain_decode_stats_t, dense_block_count) != 24u ||
-        offsetof(serval_fountain_decode_stats_t, sparse_repair_count) != 28u ||
-        offsetof(serval_fountain_decode_stats_t, max_coord) != 32u ||
-        offsetof(serval_fountain_decode_stats_t, reserved) != 36u) {
-        rc = 17;
-        goto cleanup;
-    }
-    if (sizeof(serval_fountain_packet_header_t) != 16u ||
-        offsetof(serval_fountain_packet_header_t, block_id) != 0u ||
-        offsetof(serval_fountain_packet_header_t, packet_id) != 4u ||
-        offsetof(serval_fountain_packet_header_t, k) != 8u ||
-        offsetof(serval_fountain_packet_header_t, payload_bytes) != 12u) {
-        rc = 18;
-        goto cleanup;
-    }
-    if (sizeof(serval_stream_config_t) != sizeof(size_t) + 32u ||
-        offsetof(serval_stream_config_t, packet_bytes) != 0u ||
-        offsetof(serval_stream_config_t, window_size) != sizeof(size_t) ||
-        offsetof(serval_stream_config_t, parity_field) != sizeof(size_t) + 4u ||
-        offsetof(serval_stream_config_t, chunk_schedule) != sizeof(size_t) + 8u ||
-        offsetof(serval_stream_config_t, max_chunk_size) != sizeof(size_t) + 12u ||
-        offsetof(serval_stream_config_t, key_seed) != sizeof(size_t) + 16u ||
-        offsetof(serval_stream_config_t, decoder_history_windows) != sizeof(size_t) + 20u ||
-        offsetof(serval_stream_config_t, decoder_max_active_repairs) != sizeof(size_t) + 24u ||
-        offsetof(serval_stream_config_t, num_threads) != sizeof(size_t) + 28u) {
-        rc = 19;
-        goto cleanup;
-    }
-    if (sizeof(serval_stream_repair_header_t) != 32u ||
-        offsetof(serval_stream_repair_header_t, win_start) != 0u ||
-        offsetof(serval_stream_repair_header_t, win_end_exclusive) != 8u ||
-        offsetof(serval_stream_repair_header_t, repair_seq) != 16u ||
-        offsetof(serval_stream_repair_header_t, repair_coord) != 24u ||
-        offsetof(serval_stream_repair_header_t, flags) != 28u ||
-        offsetof(serval_stream_repair_header_t, reserved) != 30u) {
-        rc = 20;
-        goto cleanup;
-    }
-    if (sizeof(serval_stream_decoder_stats_t) != 72u ||
-        offsetof(serval_stream_decoder_stats_t, source_received) != 0u ||
-        offsetof(serval_stream_decoder_stats_t, repairs_received) != 8u ||
-        offsetof(serval_stream_decoder_stats_t, packets_recovered) != 16u ||
-        offsetof(serval_stream_decoder_stats_t, stage1_chunk_cancellations) != 24u ||
-        offsetof(serval_stream_decoder_stats_t, stage2_chunk_cancellations) != 32u ||
-        offsetof(serval_stream_decoder_stats_t, stage3_deg1_peels) != 40u ||
-        offsetof(serval_stream_decoder_stats_t, stage3_dense_cauchy_solves) != 48u ||
-        offsetof(serval_stream_decoder_stats_t, stage3_staircase_pivots) != 56u ||
-        offsetof(serval_stream_decoder_stats_t, singular_holds) != 64u) {
-        rc = 21;
-        goto cleanup;
-    }
-
-    hdr.block_id = 7u;
-    hdr.packet_id = 123u;
-    hdr.k = 10u;
-    hdr.payload_bytes = 17u;
-    if (serval_fountain_header_serialize(&hdr, hdr_bytes, sizeof(hdr_bytes)) != SERVAL_STATUS_OK) { rc = 22; goto cleanup; }
-    if (memcmp(hdr_bytes, golden_fh, sizeof(golden_fh)) != 0) { rc = 23; goto cleanup; }
-    if (serval_fountain_header_deserialize(hdr_bytes, sizeof(hdr_bytes), &hdr2) != SERVAL_STATUS_OK) { rc = 24; goto cleanup; }
-    if (hdr2.block_id != 7u || hdr2.packet_id != 123u || hdr2.k != 10u || hdr2.payload_bytes != 17u) { rc = 25; goto cleanup; }
-
-    for (i = 0u; i < 10u; ++i) {
-        for (b = 0u; b < 17u; ++b) {
-            src[i * 17u + b] = (uint8_t)(((i * 37u) ^ (b * 13u) ^ 0x5Au) & 0xFFu);
-        }
-    }
-
-    serval_fountain_config_default(&cfg);
-    if (serval_fountain_encoder_create(10u, 17u, &cfg, &enc) != SERVAL_STATUS_OK) { rc = 26; goto cleanup; }
-    if (serval_fountain_encoder_encode_block_contiguous(enc, src, sizeof(src), 0u) != SERVAL_STATUS_OK) { rc = 27; goto cleanup; }
-    if (serval_fountain_encoder_emit_repair_set_contiguous(
-            enc, indices, 6u, repairs, sizeof(repairs), 0u, written) != SERVAL_STATUS_OK) {
-        rc = 28;
-        goto cleanup;
-    }
-    for (i = 0u; i < 6u; ++i) {
-        if (written[i] != expected_written[i]) { rc = 29; goto cleanup; }
-    }
-
-    if (serval_fountain_decoder_create(10u, 17u, NULL, &dec) != SERVAL_STATUS_OK) { rc = 30; goto cleanup; }
-    for (i = 0u; i < 4u; ++i) {
-        if (serval_fountain_decoder_add_packet(dec, i, src + i * 17u, 17u) != SERVAL_STATUS_OK) { rc = 31; goto cleanup; }
-    }
-    for (i = 0u; i < 6u; ++i) {
-        const uint32_t pid = serval_fountain_repair_packet_id(10u, indices[i]);
-        if (serval_fountain_decoder_add_packet(dec, pid, repairs + i * 20u, written[i]) != SERVAL_STATUS_OK) {
-            rc = 32;
-            goto cleanup;
-        }
-    }
-    if (serval_fountain_decoder_can_decode(dec) != 1) { rc = 33; goto cleanup; }
-    memset(recovered, 0, sizeof(recovered));
-    if (serval_fountain_decoder_decode_contiguous(dec, recovered, sizeof(recovered), 0u) != SERVAL_STATUS_OK) {
-        rc = 34;
-        goto cleanup;
-    }
-    if (memcmp(src, recovered, sizeof(src)) != 0) { rc = 35; goto cleanup; }
-    if (serval_fountain_decoder_last_stats(dec, &stats) != SERVAL_STATUS_OK) { rc = 36; goto cleanup; }
-    if (stats.lost_source_count != 6u || stats.repair_used_count != 6u) { rc = 37; goto cleanup; }
-
-cleanup:
-    if (dec != NULL && serval_fountain_decoder_destroy(dec) != SERVAL_STATUS_OK && rc == 0) { rc = 38; }
-    if (enc != NULL && serval_fountain_encoder_destroy(enc) != SERVAL_STATUS_OK && rc == 0) { rc = 39; }
-    return rc;
-}
-
-static int check_stream(void) {
-    serval_stream_config_t cfg;
-    serval_stream_encoder_t* enc = NULL;
-    serval_stream_decoder_t* dec = NULL;
-    serval_stream_repair_header_t hdrs[4];
-    serval_stream_repair_header_t hdr_rt;
-    uint8_t hdr_wire[SERVAL_STREAM_REPAIR_HEADER_BYTES];
-    uint8_t src[32 * 19];
-    uint8_t rep[4 * 20];
-    uint8_t out_pkt[19];
-    serval_stream_decoder_stats_t st;
-    uint64_t seq;
-    size_t got = 0u;
-    size_t recovered_cnt = 0u;
-    unsigned seen_mask = 0u;
-    serval_status_t pop_st = SERVAL_STATUS_OK;
-    size_t b;
-    int rc = 0;
-
-    serval_stream_config_default(&cfg);
-    cfg.window_size = 32u;
-    cfg.packet_bytes = 19u;
-    cfg.parity_field = SERVAL_STREAM_PARITY_GF16;
-    cfg.key_seed = 42u;
-
-    if (serval_stream_repair_wire_bytes(19u, SERVAL_STREAM_PARITY_GF16) != 20u) { rc = 40; goto cleanup; }
-    if (serval_stream_encoder_create(&cfg, &enc) != SERVAL_STATUS_OK) { rc = 41; goto cleanup; }
-    if (serval_stream_decoder_create(&cfg, NULL, NULL, &dec) != SERVAL_STATUS_OK) { rc = 42; goto cleanup; }
-    if (serval_stream_decoder_get_verify_wire_consistency(NULL) != 0 ||
-        serval_stream_decoder_get_verify_wire_consistency(dec) != 0 ||
-        serval_stream_decoder_set_verify_wire_consistency(NULL, (uint8_t)1u) != SERVAL_STATUS_INVALID_ARGUMENT) {
-        rc = 155;
-        goto cleanup;
-    }
-    if (serval_stream_decoder_set_verify_wire_consistency(dec, (uint8_t)1u) != SERVAL_STATUS_OK ||
-        serval_stream_decoder_get_verify_wire_consistency(dec) != 1 ||
-        serval_stream_decoder_set_verify_wire_consistency(dec, (uint8_t)0u) != SERVAL_STATUS_OK ||
-        serval_stream_decoder_get_verify_wire_consistency(dec) != 0) {
-        rc = 156;
-        goto cleanup;
-    }
-
-    for (seq = 0u; seq < 32u; ++seq) {
-        for (b = 0u; b < 19u; ++b) {
-            src[seq * 19u + b] = (uint8_t)(((seq * 53u) ^ (b * 11u) ^ 0xA5u) & 0xFFu);
-        }
-        if (serval_stream_encoder_add_source_packet(enc, seq, src + seq * 19u, 19u) != SERVAL_STATUS_OK) {
-            rc = 43;
-            goto cleanup;
-        }
-        if (seq < 10u || seq >= 14u) {
-            if (serval_stream_decoder_add_source_packet(dec, seq, src + seq * 19u, 19u) != SERVAL_STATUS_OK) {
-                rc = 44;
-                goto cleanup;
-            }
-        }
-    }
-
-    if (serval_stream_encoder_emit_repair_batch_contiguous(
-            enc, 4u, rep, sizeof(rep), 0u, hdrs) != SERVAL_STATUS_OK) {
-        rc = 45;
-        goto cleanup;
-    }
-    if (serval_stream_repair_header_serialize(&hdrs[0], hdr_wire, sizeof(hdr_wire)) != SERVAL_STATUS_OK) {
-        rc = 46;
-        goto cleanup;
-    }
-    if (serval_stream_repair_header_deserialize(hdr_wire, sizeof(hdr_wire), &hdr_rt) != SERVAL_STATUS_OK) {
-        rc = 47;
-        goto cleanup;
-    }
-    if (hdr_rt.win_start != hdrs[0].win_start ||
-        hdr_rt.win_end_exclusive != hdrs[0].win_end_exclusive ||
-        hdr_rt.repair_seq != hdrs[0].repair_seq ||
-        hdr_rt.repair_coord != hdrs[0].repair_coord ||
-        hdr_rt.flags != hdrs[0].flags ||
-        hdr_rt.reserved != hdrs[0].reserved) {
-        rc = 48;
-        goto cleanup;
-    }
-
-    if (serval_stream_decoder_add_repair_batch_contiguous(
-            dec, hdrs, rep, sizeof(rep), 0u, 4u) != SERVAL_STATUS_OK) {
-        rc = 49;
-        goto cleanup;
-    }
-    if (serval_stream_decoder_recovered_count(dec) != 4u) { rc = 50; goto cleanup; }
-    for (;;) {
-        got = 999u;
-        pop_st = serval_stream_decoder_pop_recovered(dec, &seq, out_pkt, sizeof(out_pkt), &got);
-        if (pop_st != SERVAL_STATUS_OK) {
-            break;
-        }
-        if (got != 19u || seq < 10u || seq >= 14u) { rc = 51; goto cleanup; }
-        if ((seen_mask & (1u << (unsigned)(seq - 10u))) != 0u) { rc = 52; goto cleanup; }
-        seen_mask |= (1u << (unsigned)(seq - 10u));
-        if (memcmp(out_pkt, src + seq * 19u, 19u) != 0) { rc = 53; goto cleanup; }
-        ++recovered_cnt;
-        if (recovered_cnt > 4u) { rc = 54; goto cleanup; }
-    }
-    if (pop_st != SERVAL_STATUS_NEED_MORE_PACKETS || got != 0u) { rc = 55; goto cleanup; }
-    if (recovered_cnt != 4u || seen_mask != 0xFu) { rc = 56; goto cleanup; }
-    if (serval_stream_decoder_stats(dec, &st) != SERVAL_STATUS_OK || st.packets_recovered != 4u) {
-        rc = 57;
-        goto cleanup;
-    }
-
-cleanup:
-    if (dec != NULL && serval_stream_decoder_destroy(dec) != SERVAL_STATUS_OK && rc == 0) { rc = 58; }
-    if (enc != NULL && serval_stream_encoder_destroy(enc) != SERVAL_STATUS_OK && rc == 0) { rc = 59; }
-    return rc;
-}
-
-static int check_wave2_c99(void) {
-    serval_fountain_packet_header_t fh;
-    serval_fountain_packet_header_t fh_rt;
-    uint8_t fbuf[SERVAL_FOUNTAIN_HEADER_COMPACT_MAX_BYTES];
-    size_t fw = 0u;
-    size_t fc = 0u;
-    size_t ws_full = 0u;
-    size_t ws_nodfs = 0u;
-    size_t ws_min = 0u;
-    size_t sc_full = 0u;
-    size_t sc_nodfs = 0u;
-    size_t sc_min = 0u;
-    serval_fountain_encoder_t* enc = NULL;
-    serval_fountain_cache_policy_t pol = SERVAL_FOUNTAIN_CACHE_FULL;
-    uint8_t src[10 * 17];
-    uint8_t rep[20];
-    size_t rep_w = 0u;
-    serval_stream_repair_header_t rh;
-    serval_stream_repair_header_t rh_rt;
-    serval_stream_compact_frame_t frame;
-    uint8_t sbuf[SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES];
-    size_t sw = 0u;
-    size_t sc = 0u;
-    size_t i;
-    int rc = 0;
-
-    /* Mode 1 compact & session framing (11 symbols) */
-    fh.block_id = 7u;
-    fh.packet_id = 123u;
-    fh.k = 10u;
-    fh.payload_bytes = 17u;
-    if (serval_fountain_header_validate(&fh) != 1) { rc = 60; goto cleanup; }
-    if (serval_fountain_header_compact_size(&fh) != 5u) { rc = 61; goto cleanup; }
-    if (serval_fountain_header_serialize_compact(&fh, fbuf, sizeof(fbuf), &fw) != SERVAL_STATUS_OK ||
-        fw != 5u) { rc = 62; goto cleanup; }
-    if (serval_fountain_header_compact_size_from_tag(fbuf[0]) != 5u) { rc = 63; goto cleanup; }
-    memset(&fh_rt, 0xA5, sizeof(fh_rt));
-    if (serval_fountain_header_deserialize_compact(fbuf, fw, &fh_rt, &fc) != SERVAL_STATUS_OK ||
-        fc != 5u || fh_rt.block_id != 7u || fh_rt.packet_id != 123u ||
-        fh_rt.k != 10u || fh_rt.payload_bytes != 17u) { rc = 64; goto cleanup; }
-
-    if (serval_fountain_header_serialize_session_id4(&fh, fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES) !=
-        SERVAL_STATUS_OK) { rc = 65; goto cleanup; }
-    memset(&fh_rt, 0xA5, sizeof(fh_rt));
-    if (serval_fountain_header_deserialize_session_id4(
-            fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_ID4_BYTES, 7u, 10u, 17u, &fh_rt) != SERVAL_STATUS_OK ||
-        fh_rt.block_id != 7u || fh_rt.packet_id != 123u ||
-        fh_rt.k != 10u || fh_rt.payload_bytes != 17u) { rc = 66; goto cleanup; }
-
-    if (serval_fountain_header_serialize_session_blk16_id4(
-            &fh, fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES) != SERVAL_STATUS_OK) { rc = 67; goto cleanup; }
-    memset(&fh_rt, 0xA5, sizeof(fh_rt));
-    if (serval_fountain_header_deserialize_session_blk16_id4(
-            fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_BLK16_ID4_BYTES, 10u, 17u, &fh_rt) != SERVAL_STATUS_OK ||
-        fh_rt.block_id != 7u || fh_rt.packet_id != 123u ||
-        fh_rt.k != 10u || fh_rt.payload_bytes != 17u) { rc = 68; goto cleanup; }
-
-    fh.block_id = 0x01020304u;
-    if (serval_fountain_header_serialize_session_blk32_id4(
-            &fh, fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES) != SERVAL_STATUS_OK) { rc = 69; goto cleanup; }
-    memset(&fh_rt, 0xA5, sizeof(fh_rt));
-    if (serval_fountain_header_deserialize_session_blk32_id4(
-            fbuf, SERVAL_FOUNTAIN_HEADER_SESSION_BLK32_ID4_BYTES, 10u, 17u, &fh_rt) != SERVAL_STATUS_OK ||
-        fh_rt.block_id != 0x01020304u || fh_rt.packet_id != 123u ||
-        fh_rt.k != 10u || fh_rt.payload_bytes != 17u) { rc = 70; goto cleanup; }
-
-    /* Mode 1 cache policy (5 symbols) */
-    ws_full = serval_fountain_encoder_workspace_bytes_with_policy(256u, 1408u, NULL, SERVAL_FOUNTAIN_CACHE_FULL);
-    ws_nodfs = serval_fountain_encoder_workspace_bytes_with_policy(256u, 1408u, NULL, SERVAL_FOUNTAIN_CACHE_NO_DFS);
-    ws_min = serval_fountain_encoder_workspace_bytes_with_policy(256u, 1408u, NULL, SERVAL_FOUNTAIN_CACHE_MINIMAL);
-    if (ws_min == 0u || !(ws_min < ws_nodfs && ws_nodfs < ws_full)) { rc = 71; goto cleanup; }
-    sc_full = serval_fountain_encoder_emit_scratch_bytes_with_policy(256u, 1408u, 1u, SERVAL_FOUNTAIN_CACHE_FULL);
-    sc_nodfs = serval_fountain_encoder_emit_scratch_bytes_with_policy(256u, 1408u, 1u, SERVAL_FOUNTAIN_CACHE_NO_DFS);
-    sc_min = serval_fountain_encoder_emit_scratch_bytes_with_policy(256u, 1408u, 1u, SERVAL_FOUNTAIN_CACHE_MINIMAL);
-    if (sc_full == 0u || sc_nodfs == 0u || sc_min == 0u) { rc = 72; goto cleanup; }
-
-    for (i = 0u; i < sizeof(src); ++i) {
-        src[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
-    }
-    if (serval_fountain_encoder_create_with_policy(
-            10u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_MINIMAL, &enc) != SERVAL_STATUS_OK) { rc = 73; goto cleanup; }
-    if (serval_fountain_encoder_cache_policy(enc, &pol) != SERVAL_STATUS_OK ||
-        pol != SERVAL_FOUNTAIN_CACHE_MINIMAL) { rc = 74; goto cleanup; }
-    if (serval_fountain_encoder_encode_block_contiguous(enc, src, sizeof(src), 0u) != SERVAL_STATUS_OK) {
-        rc = 75;
-        goto cleanup;
-    }
-    if (serval_fountain_encoder_emit_repair(enc, 0u, rep, sizeof(rep), &rep_w) != SERVAL_STATUS_OK ||
-        rep_w != 17u) { rc = 76; goto cleanup; }
-    if (serval_fountain_encoder_reset_with_policy(
-            enc, 10u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_NO_DFS) != SERVAL_STATUS_OK) { rc = 77; goto cleanup; }
-    if (serval_fountain_encoder_cache_policy(enc, &pol) != SERVAL_STATUS_OK ||
-        pol != SERVAL_FOUNTAIN_CACHE_NO_DFS) { rc = 78; goto cleanup; }
-
-    /* Mode 2 compact, relative & multiplexed framing (12 symbols) */
-    rh.win_start = 100u;
-    rh.win_end_exclusive = 132u;
-    rh.repair_seq = 55u;
-    rh.repair_coord = 0x8003u;
-    rh.flags = 0u;
-    rh.reserved = 0u;
-    if (serval_stream_repair_header_is_canonical_anchored(&rh) != 1) { rc = 79; goto cleanup; }
-    if (serval_stream_repair_header_compact_size(&rh) != SERVAL_STREAM_HEADER_COMPACT_MIN_BYTES) {
-        rc = 80;
-        goto cleanup;
-    }
-    if (serval_stream_repair_header_serialize_compact(&rh, sbuf, sizeof(sbuf), &sw) != SERVAL_STATUS_OK ||
-        sw != 8u) { rc = 81; goto cleanup; }
-    memset(&rh_rt, 0xA5, sizeof(rh_rt));
-    if (serval_stream_repair_header_deserialize_compact(sbuf, sw, &rh_rt, &sc) != SERVAL_STATUS_OK ||
-        sc != 8u || rh_rt.win_start != 100u || rh_rt.win_end_exclusive != 132u ||
-        rh_rt.repair_seq != 0u || rh_rt.repair_coord != 0x8003u ||
-        rh_rt.flags != 0u || rh_rt.reserved != 0u) { rc = 82; goto cleanup; }
-
-    if (serval_stream_repair_header_relative_size(&rh) != SERVAL_STREAM_HEADER_RELATIVE_GF16_BYTES) {
-        rc = 83;
-        goto cleanup;
-    }
-    if (serval_stream_repair_header_serialize_relative(&rh, sbuf, sizeof(sbuf), &sw) != SERVAL_STATUS_OK ||
-        sw != 6u) { rc = 84; goto cleanup; }
-    memset(&rh_rt, 0xA5, sizeof(rh_rt));
-    if (serval_stream_repair_header_deserialize_relative(sbuf, sw, 50u, 200u, &rh_rt, &sc) != SERVAL_STATUS_OK ||
-        sc != 6u || rh_rt.win_start != 100u || rh_rt.win_end_exclusive != 132u ||
-        rh_rt.repair_seq != 0u || rh_rt.repair_coord != 0x8003u ||
-        rh_rt.flags != 0u || rh_rt.reserved != 0u) { rc = 85; goto cleanup; }
-
-    if (serval_stream_compact_frame_source_size(1234u) != SERVAL_STREAM_FRAME_COMPACT_MIN_BYTES) {
-        rc = 86;
-        goto cleanup;
-    }
-    if (serval_stream_compact_frame_serialize_source(1234u, sbuf, sizeof(sbuf), &sw) != SERVAL_STATUS_OK ||
-        sw != 5u) { rc = 87; goto cleanup; }
-    if (serval_stream_compact_frame_size_from_prefix(sbuf, sw) != 5u) { rc = 88; goto cleanup; }
-    memset(&frame, 0xA5, sizeof(frame));
-    if (serval_stream_compact_frame_deserialize(sbuf, sw, &frame, &sc) != SERVAL_STATUS_OK ||
-        sc != 5u || frame.kind != SERVAL_STREAM_FRAME_SOURCE ||
-        frame.reserved != 0u || frame.source_seq != 1234u ||
-        frame.repair.win_start != 0u || frame.repair.win_end_exclusive != 0u ||
-        frame.repair.repair_seq != 0u || frame.repair.repair_coord != 0u ||
-        frame.repair.flags != 0u || frame.repair.reserved != 0u) {
-        rc = 89;
-        goto cleanup;
-    }
-
-    if (serval_stream_compact_frame_serialize_repair(&rh, sbuf, sizeof(sbuf), &sw) != SERVAL_STATUS_OK ||
-        sw != 8u) { rc = 90; goto cleanup; }
-    if (serval_stream_compact_frame_size_from_prefix(sbuf, sw) != 8u) { rc = 91; goto cleanup; }
-    memset(&frame, 0xA5, sizeof(frame));
-    if (serval_stream_compact_frame_deserialize(sbuf, sw, &frame, &sc) != SERVAL_STATUS_OK ||
-        sc != 8u || frame.kind != SERVAL_STREAM_FRAME_REPAIR ||
-        frame.reserved != 0u || frame.source_seq != 0u ||
-        frame.repair.win_start != 100u ||
-        frame.repair.win_end_exclusive != 132u || frame.repair.repair_coord != 0x8003u ||
-        frame.repair.repair_seq != 0u || frame.repair.flags != 0u || frame.repair.reserved != 0u) {
-        rc = 92;
-        goto cleanup;
-    }
-
-cleanup:
-    if (enc != NULL && serval_fountain_encoder_destroy(enc) != SERVAL_STATUS_OK && rc == 0) { rc = 93; }
-    return rc;
-}
-
-static int check_wave_b3d_c99(void) {
-    serval_thread_pool_t* pool = NULL;
-    serval_fountain_encoder_t* fenc = NULL;
-    serval_fountain_decoder_t* fdec = NULL;
-    serval_stream_encoder_t* senc = NULL;
-    serval_stream_decoder_t* sdec = NULL;
-    serval_fountain_config_t fcfg;
-    serval_stream_config_t scfg;
-    uint8_t src[10 * 17];
-    uint8_t rep1[20];
-    uint8_t rep_batch[4 * 20];
-    uint8_t rep_set[4 * 20];
-    uint8_t rx_buf[10 * 20];
-    uint8_t out_buf[10 * 17];
-    uint8_t* batch_ptrs[4];
-    uint8_t* set_ptrs[4];
-    const uint8_t* rx_ptrs[10];
-    uint8_t* out_ptrs[10];
-    size_t out_caps[4] = { 20u, 20u, 20u, 20u };
-    size_t lens[4] = { 0u, 0u, 0u, 0u };
-    uint32_t pids[10];
-    const uint32_t set_idxs[4] = { 0u, 1u, 240u, 241u };
-    serval_fountain_decode_stats_t dstats;
-    uint8_t* scratch = NULL;
-    size_t sc_single = 0u;
-    size_t sc_batch = 0u;
-    size_t sc_set = 0u;
-    size_t sc_dec = 0u;
-    size_t sc_max = 0u;
-    size_t written = 0u;
-    size_t b;
-    uint32_t i;
-    int rc = 0;
-
-    if (serval_thread_pool_create(2u, &pool) != SERVAL_STATUS_OK ||
-        serval_thread_pool_num_threads(pool) != 2u) { rc = 110; goto cleanup; }
-
-    serval_fountain_config_default(&fcfg);
-    fcfg.num_threads = 1u;
-    if (serval_fountain_encoder_create_with_pool(
-            10u, 17u, &fcfg, SERVAL_FOUNTAIN_CACHE_MINIMAL, pool, &fenc) != SERVAL_STATUS_OK ||
-        serval_fountain_encoder_num_threads(fenc) != 2u) { rc = 111; goto cleanup; }
-    if (serval_fountain_decoder_create_with_pool(10u, 17u, &fcfg, pool, &fdec) != SERVAL_STATUS_OK ||
-        serval_fountain_decoder_num_threads(fdec) != 2u) { rc = 112; goto cleanup; }
-
-    serval_stream_config_default(&scfg);
-    scfg.window_size = 32u;
-    scfg.packet_bytes = 19u;
-    scfg.num_threads = 1u;
-    if (serval_stream_encoder_create_with_pool(&scfg, pool, &senc) != SERVAL_STATUS_OK ||
-        serval_stream_encoder_num_threads(senc) != 2u) { rc = 113; goto cleanup; }
-    if (serval_stream_decoder_create_with_pool(&scfg, NULL, NULL, pool, &sdec) != SERVAL_STATUS_OK ||
-        serval_stream_decoder_num_threads(sdec) != 2u) { rc = 114; goto cleanup; }
-
-    for (b = 0u; b < sizeof(src); ++b) {
-        src[b] = (uint8_t)((b * 41u + 13u) & 0xFFu);
-    }
-    if (serval_fountain_encoder_encode_block_contiguous(fenc, src, sizeof(src), 0u) != SERVAL_STATUS_OK) {
-        rc = 115;
-        goto cleanup;
-    }
-
-    sc_single = serval_fountain_encoder_const_emit_scratch_bytes(10u, 17u, 1u);
-    sc_batch = serval_fountain_encoder_const_emit_batch_scratch_bytes(10u, 17u, 4u, 2u);
-    sc_set = serval_fountain_encoder_const_emit_set_scratch_bytes(10u, 17u, 4u, 2u);
-    sc_dec = serval_fountain_decode_block_scratch_bytes(10u, 17u, 10u, &fcfg, 2u);
-    if (sc_single == 0u || sc_batch == 0u || sc_set == 0u || sc_dec == 0u) { rc = 116; goto cleanup; }
-    sc_max = sc_single;
-    if (sc_batch > sc_max) sc_max = sc_batch;
-    if (sc_set > sc_max) sc_max = sc_set;
-    if (sc_dec > sc_max) sc_max = sc_dec;
-    scratch = (uint8_t*)malloc(sc_max + 1u);
-    if (scratch == NULL) { rc = 117; goto cleanup; }
-
-    if (serval_fountain_encoder_emit_repair_const(
-            fenc, 0u, rep1, sizeof(rep1), &written, scratch + 1u, sc_single) != SERVAL_STATUS_OK ||
-        written != 17u) { rc = 118; goto cleanup; }
-
-    for (i = 0u; i < 4u; ++i) {
-        batch_ptrs[i] = rep_batch + i * 20u;
-        set_ptrs[i] = rep_set + i * 20u;
-    }
-    if (serval_fountain_encoder_emit_repair_batch_const(
-            fenc, 0u, 4u, batch_ptrs, out_caps, lens, pool, scratch + 1u, sc_batch) != SERVAL_STATUS_OK ||
-        memcmp(rep1, rep_batch, 17u) != 0) { rc = 119; goto cleanup; }
-    if (serval_fountain_encoder_emit_repair_batch_contiguous_const(
-            fenc, 0u, 4u, rep_batch, sizeof(rep_batch), 20u, lens, pool, scratch + 1u, sc_batch) !=
-            SERVAL_STATUS_OK ||
-        memcmp(rep1, rep_batch, 17u) != 0) { rc = 120; goto cleanup; }
-    if (serval_fountain_encoder_emit_repair_set_const(
-            fenc, set_idxs, 4u, set_ptrs, out_caps, lens, pool, scratch + 1u, sc_set) != SERVAL_STATUS_OK ||
-        lens[2] != 20u) { rc = 121; goto cleanup; }
-    if (serval_fountain_encoder_emit_repair_set_contiguous_const(
-            fenc, set_idxs, 4u, rep_set, sizeof(rep_set), 20u, lens, pool, scratch + 1u, sc_set) !=
-            SERVAL_STATUS_OK ||
-        lens[3] != 20u) { rc = 122; goto cleanup; }
-
-    /* Stateless zero-copy block decode (both pointer-form and contiguous-form). */
-    for (i = 0u; i < 6u; ++i) {
-        pids[i] = i + 4u;
-        memcpy(rx_buf + i * 20u, src + (i + 4u) * 17u, 17u);
-        rx_ptrs[i] = rx_buf + i * 20u;
-    }
-    for (i = 0u; i < 4u; ++i) {
-        pids[6u + i] = serval_fountain_repair_packet_id(10u, set_idxs[i]);
-        memcpy(rx_buf + (6u + i) * 20u, rep_set + i * 20u, lens[i]);
-        rx_ptrs[6u + i] = rx_buf + (6u + i) * 20u;
-    }
-    for (i = 0u; i < 10u; ++i) {
-        out_ptrs[i] = out_buf + i * 17u;
-    }
-    memset(out_buf, 0, sizeof(out_buf));
-    memset(&dstats, 0xCC, sizeof(dstats));
-    if (serval_fountain_decode_block(
-            10u, 17u, &fcfg, pids, rx_ptrs, NULL, 10u, out_ptrs, 10u,
-            pool, scratch + 1u, sc_dec, &dstats) != SERVAL_STATUS_OK ||
-        memcmp(src, out_buf, sizeof(src)) != 0 ||
-        dstats.lost_source_count != 4u || dstats.reserved != 0u) { rc = 123; goto cleanup; }
-
-    memset(out_buf, 0, sizeof(out_buf));
-    memset(&dstats, 0xCC, sizeof(dstats));
-    if (serval_fountain_decode_block_contiguous(
-            10u, 17u, &fcfg, pids, rx_buf, sizeof(rx_buf), 20u, NULL, 10u,
-            out_buf, sizeof(out_buf), 17u, pool, scratch + 1u, sc_dec, &dstats) != SERVAL_STATUS_OK ||
-        memcmp(src, out_buf, sizeof(src)) != 0 ||
-        dstats.lost_source_count != 4u || dstats.reserved != 0u) { rc = 124; goto cleanup; }
-
-cleanup:
-    free(scratch);
-    if (sdec != NULL && serval_stream_decoder_destroy(sdec) != SERVAL_STATUS_OK && rc == 0) { rc = 125; }
-    if (senc != NULL && serval_stream_encoder_destroy(senc) != SERVAL_STATUS_OK && rc == 0) { rc = 126; }
-    if (fdec != NULL && serval_fountain_decoder_destroy(fdec) != SERVAL_STATUS_OK && rc == 0) { rc = 127; }
-    if (fenc != NULL && serval_fountain_encoder_destroy(fenc) != SERVAL_STATUS_OK && rc == 0) { rc = 128; }
-    if (pool != NULL && serval_thread_pool_destroy(pool) != SERVAL_STATUS_OK && rc == 0) { rc = 129; }
-    return rc;
-}
-
-static int check_wave_c25_framing_c99(void) {
-    uint8_t buf[SERVAL_STREAM_FRAME_SHORT_MAX_BYTES];
-    serval_stream_repair_header_t rh;
-    serval_stream_compact_frame_t frame;
-    size_t w = 0u;
-    size_t c = 0u;
-
-    /* Pin all 11 Wave C-2.5 framing macro constants in pure C99 */
-    if (SERVAL_STREAM_FRAME_SHORT_MIN_BYTES != 2u ||
-        SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES != 6u ||
-        SERVAL_STREAM_FRAME_SHORT_MAX_BYTES != 14u ||
-        SERVAL_STREAM_FRAME_SHORT_MAX_WINDOW != 256u ||
-        SERVAL_STREAM_FRAME_RELATIVE_MIN_BYTES != 2u ||
-        SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES != 2u ||
-        SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES != 5u ||
-        SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES != 6u ||
-        SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES != 7u ||
-        SERVAL_STREAM_FRAME_RELATIVE_MAX_BYTES != 7u ||
-        SERVAL_STREAM_FRAME_RELATIVE_MAX_SPAN != UINT64_C(32768)) { return 129; }
-
-    /* F1 StreamShortFrame: 2 B source (0xC4) + 6 B short GF16 repair (0xC7) */
-    if (serval_stream_short_frame_source_size(42u) != SERVAL_STREAM_FRAME_SHORT_MIN_BYTES) { return 130; }
-    if (serval_stream_short_frame_serialize_source(42u, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
-        w != 2u || buf[0] != 0xC4u || buf[1] != 42u) { return 131; }
-    if (serval_stream_short_frame_size_from_prefix(buf, 1u) != 2u) { return 132; }
-    memset(&frame, 0xA5, sizeof(frame));
-    if (serval_stream_short_frame_deserialize(buf, w, &frame, &c) != SERVAL_STATUS_OK ||
-        c != 2u || frame.kind != SERVAL_STREAM_FRAME_SOURCE ||
-        frame.reserved != 0u || frame.source_seq != 42u) { return 133; }
-
-    rh.win_start = 100u;
-    rh.win_end_exclusive = 164u;
-    rh.repair_seq = 999u;
-    rh.repair_coord = 0x8003u;
-    rh.flags = 0u;
-    rh.reserved = 0u;
-    if (serval_stream_short_frame_repair_size(&rh) != SERVAL_STREAM_FRAME_SHORT_MIN_REPAIR_BYTES) { return 134; }
-    if (serval_stream_short_frame_serialize_repair(&rh, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
-        w != 6u || buf[0] != 0xC7u) { return 135; }
-    if (serval_stream_short_frame_size_from_prefix(buf, 1u) != 6u) { return 136; }
-    memset(&frame, 0xA5, sizeof(frame));
-    if (serval_stream_short_frame_deserialize(buf, w, &frame, &c) != SERVAL_STATUS_OK ||
-        c != 6u || frame.kind != SERVAL_STREAM_FRAME_REPAIR || frame.reserved != 0u ||
-        frame.source_seq != 0u || frame.repair.win_start != 100u ||
-        frame.repair.win_end_exclusive != 164u || frame.repair.repair_coord != 0x8003u ||
-        frame.repair.repair_seq != 0u || frame.repair.flags != 0u || frame.repair.reserved != 0u) { return 137; }
-
-    /* F2 StreamRelativeFrame: 2 B source + 5 B tiny GF16 + 6 B full GF16 + 7 B full GF32 */
-    if (serval_stream_relative_frame_source_size(12345u) != SERVAL_STREAM_FRAME_RELATIVE_SOURCE_BYTES) { return 138; }
-    if (serval_stream_relative_frame_serialize_source(12345u, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
-        w != 2u) { return 139; }
-    if (serval_stream_relative_frame_size_from_prefix(buf, 1u) != 2u) { return 140; }
-    memset(&frame, 0xA5, sizeof(frame));
-    if (serval_stream_relative_frame_deserialize(buf, w, 12000u, 13000u, &frame, &c) != SERVAL_STATUS_OK ||
-        c != 2u || frame.kind != SERVAL_STREAM_FRAME_SOURCE ||
-        frame.reserved != 0u || frame.source_seq != 12345u) { return 141; }
-
-    if (serval_stream_relative_frame_repair_size(&rh) != SERVAL_STREAM_FRAME_RELATIVE_TINY_GF16_BYTES) { return 142; }
-    if (serval_stream_relative_frame_serialize_repair(&rh, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
-        w != 5u) { return 143; }
-    if (serval_stream_relative_frame_size_from_prefix(buf, 1u) != 5u) { return 144; }
-    memset(&frame, 0xA5, sizeof(frame));
-    if (serval_stream_relative_frame_deserialize(buf, w, 50u, 200u, &frame, &c) != SERVAL_STATUS_OK ||
-        c != 5u || frame.kind != SERVAL_STREAM_FRAME_REPAIR ||
-        frame.repair.win_start != 100u || frame.repair.win_end_exclusive != 164u ||
-        frame.repair.repair_coord != 0x8003u || frame.repair.repair_seq != 0u) { return 145; }
-
-    /* 6 B full GF16 (W = 257) */
-    rh.win_start = 32765u;
-    rh.win_end_exclusive = 32765u + 257u;
-    rh.repair_coord = 0xFFFFu;
-    rh.flags = 0u;
-    if (serval_stream_relative_frame_repair_size(&rh) != SERVAL_STREAM_FRAME_RELATIVE_FULL_GF16_BYTES) { return 146; }
-    if (serval_stream_relative_frame_serialize_repair(&rh, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
-        w != 6u) { return 147; }
-    if (serval_stream_relative_frame_size_from_prefix(buf, 1u) != 6u) { return 148; }
-    memset(&frame, 0xA5, sizeof(frame));
-    if (serval_stream_relative_frame_deserialize(buf, w, 32700u, 32900u, &frame, &c) != SERVAL_STATUS_OK ||
-        c != 6u || frame.kind != SERVAL_STREAM_FRAME_REPAIR ||
-        frame.repair.win_start != 32765u || frame.repair.win_end_exclusive != 32765u + 257u ||
-        frame.repair.repair_coord != 0xFFFFu || frame.repair.flags != 0u ||
-        frame.repair.repair_seq != 0u) { return 149; }
-
-    /* 7 B full GF32 (W = 64) */
-    rh.win_start = 32765u;
-    rh.win_end_exclusive = 32765u + 64u;
-    rh.repair_coord = 0x812345u;
-    rh.flags = SERVAL_STREAM_REPAIR_FLAG_GF32;
-    if (serval_stream_relative_frame_repair_size(&rh) != SERVAL_STREAM_FRAME_RELATIVE_FULL_GF32_BYTES) { return 150; }
-    if (serval_stream_relative_frame_serialize_repair(&rh, buf, sizeof(buf), &w) != SERVAL_STATUS_OK ||
-        w != 7u) { return 151; }
-    if (serval_stream_relative_frame_size_from_prefix(buf, 1u) != 7u) { return 152; }
-    memset(&frame, 0xA5, sizeof(frame));
-    if (serval_stream_relative_frame_deserialize(buf, w, 32700u, 32900u, &frame, &c) != SERVAL_STATUS_OK ||
-        c != 7u || frame.kind != SERVAL_STREAM_FRAME_REPAIR ||
-        frame.repair.win_start != 32765u || frame.repair.win_end_exclusive != 32765u + 64u ||
-        frame.repair.repair_coord != 0x812345u ||
-        frame.repair.flags != SERVAL_STREAM_REPAIR_FLAG_GF32 ||
-        frame.repair.repair_seq != 0u) { return 153; }
-
-    /* Reject non-canonical 6 B full GF16 with win_len == 1 (80 00 00 00 00 00) */
-    memset(buf, 0, sizeof(buf));
-    buf[0] = 0x80u;
-    if (serval_stream_relative_frame_deserialize(buf, 6u, 0u, 100u, &frame, &c) != SERVAL_STATUS_INVALID_ARGUMENT) {
-        return 154;
-    }
-    return 0;
-}
-
-static int check_wave_d_c99(void) {
-    serval_fountain_config_t cfg;
-    serval_fountain_config_t plan_cfg;
-    serval_pin_fountain_create_ex_fn pin_create_ex = &serval_fountain_encoder_create_ex;
-    serval_pin_fountain_reset_ex_fn pin_reset_ex = &serval_fountain_encoder_reset_ex;
-    serval_pin_rri_create_fn pin_rri_create = &serval_fountain_random_repair_index_create;
-    serval_pin_rri_emit_fn pin_rri_emit = &serval_fountain_random_repair_index_emit_repair;
-    serval_pin_verify_extra_fn pin_verify_extra = &serval_fountain_decoder_verify_extra_packet;
-    serval_pin_plan_create_fn pin_plan_create = &serval_fountain_decode_plan_create;
-    serval_pin_plan_decode_stripe_fn pin_plan_decode = &serval_fountain_decode_plan_decode_stripe;
-    serval_pin_plan_decode_stripe_contig_fn pin_plan_decode_c = &serval_fountain_decode_plan_decode_stripe_contiguous;
-    serval_thread_pool_t* pool = NULL;
-    serval_fountain_encoder_t* enc_base = NULL;
-    serval_fountain_encoder_t* enc_inc = NULL;
-    serval_fountain_random_repair_index_t* ridx = NULL;
-    serval_fountain_decoder_t* dec = NULL;
-    serval_fountain_decode_plan_t* plan = NULL;
-    uint8_t* scratch = NULL;
-    uint8_t src[16u * 17u];
-    uint8_t rep_a[20u];
-    uint8_t rep_b[20u];
-    uint8_t rep_idx[20u];
-    uint8_t rep_extra[20u];
-    uint8_t rx_buf[16u * 20u];
-    const uint8_t* rx_ptrs[16u];
-    uint8_t out_buf[16u * 17u];
-    uint8_t* out_ptrs[16u];
-    uint32_t pids[16u];
-    size_t w_a = 0u, w_b = 0u, w_idx = 0u, w_ex = 0u;
-    size_t ws_off = 0u, ws_on = 0u;
-    size_t sc_idx_init = 0u, sc_idx_emit = 0u, sc_ver = 0u, sc_pinit = 0u, sc_pstr = 0u, sc_ptight = 0u, sc_max = 0u;
-    serval_random_repair_index_mode_t qmode = SERVAL_RANDOM_REPAIR_INDEX_COMPACT;
-    serval_fountain_decode_stats_t dstats;
-    int consistent = 77;
-    uint32_t i;
-    size_t b;
-    int rc = 0;
-
-    if (pin_create_ex == NULL || pin_reset_ex == NULL || pin_rri_create == NULL ||
-        pin_rri_emit == NULL || pin_verify_extra == NULL || pin_plan_create == NULL ||
-        pin_plan_decode == NULL || pin_plan_decode_c == NULL) { return 159; }
-    if (sizeof(serval_random_repair_index_mode_t) != 4u) { return 160; }
-    if (sizeof(serval_fountain_config_t) != 24u) { return 161; }
-    if (strcmp(serval_random_repair_index_mode_name(SERVAL_RANDOM_REPAIR_INDEX_BALANCED), \"Balanced\") != 0 ||
-        strcmp(serval_random_repair_index_mode_name(SERVAL_RANDOM_REPAIR_INDEX_FAST), \"Fast\") != 0 ||
-        strcmp(serval_random_repair_index_mode_name(SERVAL_RANDOM_REPAIR_INDEX_COMPACT), \"Compact\") != 0 ||
-        strcmp(serval_random_repair_index_mode_name(99u), \"Unknown\") != 0) { return 162; }
-
-    serval_fountain_config_default(&cfg);
-    serval_fountain_config_default(&plan_cfg);
-    plan_cfg.direct_cauchy_max_erasures = 0u;
-    plan_cfg.residual_fastpath_max_erasures = 0u;
-    plan_cfg.dense_block_min_packets = 4u;
-    ws_off = serval_fountain_encoder_workspace_bytes_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 0);
-    ws_on = serval_fountain_encoder_workspace_bytes_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 1);
-    if (ws_off == 0u || ws_on == 0u || ws_on <= ws_off ||
-        ws_off != serval_fountain_encoder_workspace_bytes_with_policy(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL) ||
-        serval_fountain_encoder_workspace_bytes_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 2) != 0u ||
-        serval_fountain_encoder_workspace_bytes_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, -1) != 0u) {
-        return 163;
-    }
-
-    if (serval_thread_pool_create(2u, &pool) != SERVAL_STATUS_OK) { rc = 164; goto cleanup; }
-    if (serval_fountain_encoder_create_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 0, pool, &enc_base) != SERVAL_STATUS_OK ||
-        serval_fountain_encoder_incremental_epoch_rebase(enc_base) != 0) { rc = 165; goto cleanup; }
-    if (serval_fountain_encoder_create_ex(16u, 17u, &cfg, SERVAL_FOUNTAIN_CACHE_FULL, 1, pool, &enc_inc) != SERVAL_STATUS_OK ||
-        serval_fountain_encoder_incremental_epoch_rebase(enc_inc) != 1) { rc = 166; goto cleanup; }
-    if (serval_fountain_encoder_incremental_epoch_rebase(NULL) != 0) { rc = 167; goto cleanup; }
-
-    /* Reset preserves flag via reset_with_policy, toggles 1 -> 0 -> 1 via reset_ex */
-    if (serval_fountain_encoder_reset_with_policy(enc_inc, 16u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_NO_DFS) != SERVAL_STATUS_OK ||
-        serval_fountain_encoder_incremental_epoch_rebase(enc_inc) != 1) { rc = 168; goto cleanup; }
-    if (serval_fountain_encoder_reset_ex(enc_inc, 16u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_FULL, 0) != SERVAL_STATUS_OK ||
-        serval_fountain_encoder_incremental_epoch_rebase(enc_inc) != 0) { rc = 169; goto cleanup; }
-    if (serval_fountain_encoder_reset_ex(enc_inc, 16u, 17u, NULL, SERVAL_FOUNTAIN_CACHE_FULL, 1) != SERVAL_STATUS_OK ||
-        serval_fountain_encoder_incremental_epoch_rebase(enc_inc) != 1) { rc = 193; goto cleanup; }
-
-    for (b = 0u; b < sizeof(src); ++b) {
-        src[b] = (uint8_t)((b * 53u + 19u) & 0xFFu);
-    }
-    if (serval_fountain_encoder_encode_block_contiguous(enc_base, src, sizeof(src), 0u) != SERVAL_STATUS_OK ||
-        serval_fountain_encoder_encode_block_contiguous(enc_inc, src, sizeof(src), 0u) != SERVAL_STATUS_OK) {
-        rc = 170;
-        goto cleanup;
-    }
-
-    /* F3-Alt parity at Tier 3 repair index (also reused as reference for F2-A & 7.4a BEFORE creating ridx) */
-    if (serval_fountain_encoder_emit_repair(enc_base, 70000u, rep_a, sizeof(rep_a), &w_a) != SERVAL_STATUS_OK ||
-        serval_fountain_encoder_emit_repair(enc_inc, 70000u, rep_b, sizeof(rep_b), &w_b) != SERVAL_STATUS_OK ||
-        w_a != 20u || w_b != 20u || memcmp(rep_a, rep_b, 20u) != 0) {
-        rc = 171;
-        goto cleanup;
-    }
-
-    /* Build packet_ids (10 sources + 6 cross-tier repairs: 2 sparse T1 + 4 dense T3) BEFORE creating ridx */
-    for (i = 0u; i < 10u; ++i) {
-        pids[i] = i;
-        memcpy(rx_buf + i * 20u, src + i * 17u, 17u);
-        rx_ptrs[i] = rx_buf + i * 20u;
-    }
-    for (i = 0u; i < 6u; ++i) {
-        uint32_t ridx_id = (i < 2u) ? i : (65536u + (i - 2u));
-        size_t exp_w = serval_fountain_repair_wire_bytes_for_index(17u, 16u, ridx_id);
-        size_t wlen = 0u;
-        pids[10u + i] = serval_fountain_repair_packet_id(16u, ridx_id);
-        if (serval_fountain_encoder_emit_repair(enc_base, ridx_id, rx_buf + (10u + i) * 20u, 20u, &wlen) != SERVAL_STATUS_OK ||
-            wlen != exp_w) {
-            rc = 172;
-            goto cleanup;
-        }
-        rx_ptrs[10u + i] = rx_buf + (10u + i) * 20u;
-    }
-
-    /* Compute all scratch sizes + allocate 1 unaligned (+1) scratch buffer */
-    sc_idx_init = serval_fountain_random_repair_index_init_scratch_bytes(16u, 17u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, 2u);
-    sc_idx_emit = serval_fountain_random_repair_index_emit_scratch_bytes(16u, 17u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, 2u);
-    sc_ver = serval_fountain_decoder_verify_extra_scratch_bytes(16u, 17u, &cfg, 2u);
-    sc_pinit = serval_fountain_decode_plan_init_scratch_bytes(16u, pids, 16u, &plan_cfg, 2u);
-    sc_pstr = serval_fountain_decode_plan_stripe_scratch_bytes(16u, 17u, 16u, &plan_cfg, 2u);
-    if (serval_fountain_random_repair_index_workspace_bytes(16u, 17u, SERVAL_RANDOM_REPAIR_INDEX_BALANCED) == 0u ||
-        serval_fountain_decode_plan_workspace_bytes(16u, pids, 16u, &plan_cfg) == 0u ||
-        sc_idx_init == 0u || sc_idx_emit == 0u || sc_ver == 0u || sc_pinit == 0u || sc_pstr == 0u) {
-        rc = 173;
-        goto cleanup;
-    }
-    sc_max = sc_idx_init;
-    if (sc_idx_emit > sc_max) sc_max = sc_idx_emit;
-    if (sc_ver > sc_max) sc_max = sc_ver;
-    if (sc_pinit > sc_max) sc_max = sc_pinit;
-    if (sc_pstr > sc_max) sc_max = sc_pstr;
-    scratch = (uint8_t*)malloc(sc_max + 1u);
-    if (scratch == NULL) { rc = 174; goto cleanup; }
-
-    /* F2-A: create + accessors + bit-exact emit_repair (enc_base stays strictly unmutated while ridx lives) */
-    if (serval_fountain_random_repair_index_create(
-            enc_base, SERVAL_RANDOM_REPAIR_INDEX_BALANCED, pool, scratch + 1u, sc_idx_init, &ridx) != SERVAL_STATUS_OK ||
-        serval_fountain_random_repair_index_source_count(ridx) != 16u ||
-        serval_fountain_random_repair_index_domain_size(ridx) != 16u ||
-        serval_fountain_random_repair_index_packet_bytes(ridx) != 17u ||
-        serval_fountain_random_repair_index_mode(ridx, &qmode) != SERVAL_STATUS_OK ||
-        qmode != SERVAL_RANDOM_REPAIR_INDEX_BALANCED) {
-        rc = 175;
-        goto cleanup;
-    }
-    if (serval_fountain_random_repair_index_emit_repair(
-            ridx, 70000u, rep_idx, sizeof(rep_idx), &w_idx, pool, scratch + 1u, sc_idx_emit) != SERVAL_STATUS_OK ||
-        w_idx != 20u || memcmp(rep_a, rep_idx, 20u) != 0) {
-        rc = 176;
-        goto cleanup;
-    }
-
-    /* 7.4a: K+1 verify_extra_packet (valid, corrupted, duplicate canonical) reusing pre-emitted rep_a */
-    if (serval_fountain_decoder_create(16u, 17u, &cfg, &dec) != SERVAL_STATUS_OK) { rc = 177; goto cleanup; }
-    for (i = 0u; i < 16u; ++i) {
-        size_t plen = serval_fountain_packet_wire_bytes(17u, 16u, pids[i]);
-        if (serval_fountain_decoder_add_packet(dec, pids[i], rx_ptrs[i], plen) != SERVAL_STATUS_OK) {
-            rc = 178;
-            goto cleanup;
-        }
-    }
-    memcpy(rep_extra, rep_a, w_a);
-    w_ex = w_a;
-    consistent = 77;
-    if (serval_fountain_decoder_verify_extra_packet(
-            dec, serval_fountain_repair_packet_id(16u, 70000u), rep_extra, w_ex,
-            &consistent, pool, scratch + 1u, sc_ver) != SERVAL_STATUS_OK || consistent != 1) {
-        rc = 180;
-        goto cleanup;
-    }
-    rep_extra[3] ^= 0x04u;
-    consistent = 77;
-    if (serval_fountain_decoder_verify_extra_packet(
-            dec, serval_fountain_repair_packet_id(16u, 70000u), rep_extra, w_ex,
-            &consistent, pool, scratch + 1u, sc_ver) != SERVAL_STATUS_INVALID_ARGUMENT || consistent != 0) {
-        rc = 181;
-        goto cleanup;
-    }
-    consistent = 77;
-    if (serval_fountain_decoder_verify_extra_packet(
-            dec, pids[0], rx_ptrs[0], 17u, &consistent, NULL, scratch + 1u, sc_ver) != SERVAL_STATUS_DUPLICATE_PACKET ||
-        consistent != 77) {
-        rc = 182;
-        goto cleanup;
-    }
-
-    /* 7.5a: FountainDecodePlan create + accessors + decode_stripe (nullable surviving) + contiguous */
-    if (serval_fountain_decode_plan_create(
-            16u, pids, 16u, &plan_cfg, pool, scratch + 1u, sc_pinit, &plan) != SERVAL_STATUS_OK ||
-        serval_fountain_decode_plan_source_count(plan) != 16u ||
-        serval_fountain_decode_plan_domain_size(plan) != 16u ||
-        serval_fountain_decode_plan_input_packet_count(plan) != 16u ||
-        serval_fountain_decode_plan_lost_source_count(plan) != 6u ||
-        serval_fountain_decode_plan_active_tier(plan) != SERVAL_TIER_32) {
-        rc = 183;
-        goto cleanup;
-    }
-    sc_ptight = serval_fountain_decode_plan_plan_stripe_scratch_bytes(plan, 17u, 2u);
-    if (sc_ptight == 0u || sc_ptight > sc_pstr) { rc = 184; goto cleanup; }
-
-    memset(out_buf, 0xA5, sizeof(out_buf));
-    for (i = 0u; i < 16u; ++i) {
-        out_ptrs[i] = (i == 0u) ? NULL : (out_buf + i * 17u);
-    }
-    memset(&dstats, 0xCC, sizeof(dstats));
-    if (serval_fountain_decode_plan_decode_stripe(
-            plan, 17u, rx_ptrs, NULL, 16u, out_ptrs, 16u, pool, scratch + 1u, sc_ptight, &dstats) != SERVAL_STATUS_OK ||
-        memcmp(src + 17u, out_buf + 17u, 15u * 17u) != 0 ||
-        dstats.lost_source_count != 6u || dstats.reserved != 0u ||
-        serval_fountain_decode_plan_dense_block_count(plan) != dstats.dense_block_count ||
-        serval_fountain_decode_plan_sparse_repair_count(plan) != dstats.sparse_repair_count) {
-        rc = 185;
-        goto cleanup;
-    }
-
-    memset(out_buf, 0, sizeof(out_buf));
-    memset(&dstats, 0xCC, sizeof(dstats));
-    if (serval_fountain_decode_plan_decode_stripe_contiguous(
-            plan, 17u, rx_buf, sizeof(rx_buf), 20u, NULL, 16u,
-            out_buf, sizeof(out_buf), 17u, pool, scratch + 1u, sc_ptight, &dstats) != SERVAL_STATUS_OK ||
-        memcmp(src, out_buf, sizeof(src)) != 0 ||
-        dstats.lost_source_count != 6u || dstats.reserved != 0u ||
-        serval_fountain_decode_plan_dense_block_count(plan) != dstats.dense_block_count ||
-        serval_fountain_decode_plan_sparse_repair_count(plan) != dstats.sparse_repair_count) {
-        rc = 186;
-        goto cleanup;
-    }
-
-cleanup:
-    free(scratch);
-    if (plan != NULL && serval_fountain_decode_plan_destroy(plan) != SERVAL_STATUS_OK && rc == 0) { rc = 187; }
-    if (dec != NULL && serval_fountain_decoder_destroy(dec) != SERVAL_STATUS_OK && rc == 0) { rc = 188; }
-    if (ridx != NULL && serval_fountain_random_repair_index_destroy(ridx) != SERVAL_STATUS_OK && rc == 0) { rc = 189; }
-    if (enc_inc != NULL && serval_fountain_encoder_destroy(enc_inc) != SERVAL_STATUS_OK && rc == 0) { rc = 190; }
-    if (enc_base != NULL && serval_fountain_encoder_destroy(enc_base) != SERVAL_STATUS_OK && rc == 0) { rc = 191; }
-    if (pool != NULL && serval_thread_pool_destroy(pool) != SERVAL_STATUS_OK && rc == 0) { rc = 192; }
-    return rc;
-}
-
-int main(void) {
-    int rc = check_abi_and_fountain();
-    if (rc != 0) {
-        fprintf(stderr, \"C smoke fountain failed: %d\\n\", rc);
-        return rc;
-    }
-    rc = check_stream();
-    if (rc != 0) {
-        fprintf(stderr, \"C smoke stream failed: %d\\n\", rc);
-        return rc;
-    }
-    rc = check_wave2_c99();
-    if (rc != 0) {
-        fprintf(stderr, \"C smoke wave2 failed: %d\\n\", rc);
-        return rc;
-    }
-    rc = check_wave_b3d_c99();
-    if (rc != 0) {
-        fprintf(stderr, \"C smoke wave_b3d failed: %d\\n\", rc);
-        return rc;
-    }
-    rc = check_wave_c25_framing_c99();
-    if (rc != 0) {
-        fprintf(stderr, \"C smoke wave_c25_framing failed: %d\\n\", rc);
-        return rc;
-    }
-    rc = check_wave_d_c99();
-    if (rc != 0) {
-        fprintf(stderr, \"C smoke wave_d failed: %d\\n\", rc);
-        return rc;
-    }
-    printf(\"serval C smoke: PASS (abi=%u, ver=%s, isa=%s)\\n\",
-           (unsigned)serval_abi_version(), serval_version_string(), serval_active_isa_name());
-    return 0;
-}
-")
-    if(SERVAL_STREAM_ONLY)
-        set(_serval_c_smoke_code "#include \"serval/serval_c.h\"
-
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-int main(void) {
     serval_stream_config_t scfg;
     serval_stream_encoder_t* enc = NULL;
     serval_stream_decoder_t* dec = NULL;
@@ -2743,62 +1467,75 @@ int main(void) {
     uint8_t src[8][64];
     uint8_t rep[256];
     uint8_t rec[64];
+    uint8_t fbuf[32];
     serval_stream_repair_header_t rhdr;
+    serval_stream_compact_frame_t f_out;
     uint64_t rseq = 0u;
     size_t rwritten = 0u;
+    size_t fwritten = 0u;
+    size_t fconsumed = 0u;
     size_t i = 0u;
     size_t j = 0u;
+    (void)pin_emit;
+    (void)pin_batch;
 
-    if (serval_abi_version() != SERVAL_C_ABI_VERSION) return 1;
-    if (serval_version_string() == NULL) return 2;
-    if (serval_active_isa_name() == NULL) return 3;
-    if (serval_thread_pool_create(2u, &pool) != SERVAL_STATUS_OK || pool == NULL) return 4;
+    if (sizeof(serval_status_t) != 4u || sizeof(serval_tier_t) != 4u || sizeof(serval_isa_t) != 4u) return 1;
+    if (sizeof(serval_stream_parity_field_t) != 4u || sizeof(serval_stream_chunk_schedule_t) != 4u) return 2;
+    if (sizeof(serval_v2_options_t) != 160u) return 3;
+    if (serval_abi_version() != SERVAL_C_ABI_VERSION) return 4;
+    if (serval_version_string() == NULL || serval_active_isa_name() == NULL) return 5;
+    if (serval_thread_pool_create(2u, &pool) != SERVAL_STATUS_OK || pool == NULL) return 6;
     if (serval_thread_pool_num_threads(pool) != 2u) {
         (void)serval_thread_pool_destroy(pool);
-        return 5;
+        return 7;
     }
 
     serval_stream_config_default(&scfg);
     scfg.packet_bytes = 64u;
     scfg.window_size = 16u;
     scfg.parity_field = SERVAL_STREAM_PARITY_GF16;
-    if (serval_stream_encoder_create_with_pool(&scfg, pool, &enc) != SERVAL_STATUS_OK) return 6;
-    if (serval_stream_decoder_create_with_pool(&scfg, NULL, NULL, pool, &dec) != SERVAL_STATUS_OK) return 7;
+    if (serval_stream_encoder_create_with_pool(&scfg, pool, &enc) != SERVAL_STATUS_OK) return 8;
+    if (serval_stream_decoder_create_with_pool(&scfg, NULL, NULL, pool, &dec) != SERVAL_STATUS_OK) return 9;
 
     for (i = 0u; i < 8u; ++i) {
         for (j = 0u; j < 64u; ++j) {
             src[i][j] = (uint8_t)((i * 37u + j * 13u + 5u) & 0xFFu);
         }
-        if (serval_stream_encoder_add_source_packet(enc, (uint64_t)i, src[i], 64u) != SERVAL_STATUS_OK) return 8;
+        if (serval_stream_encoder_add_source_packet(enc, (uint64_t)i, src[i], 64u) != SERVAL_STATUS_OK) return 10;
         if (i != 3u) {
-            if (serval_stream_decoder_add_source_packet(dec, (uint64_t)i, src[i], 64u) != SERVAL_STATUS_OK) return 9;
+            if (serval_stream_decoder_add_source_packet(dec, (uint64_t)i, src[i], 64u) != SERVAL_STATUS_OK) return 11;
         }
     }
-    if (serval_stream_encoder_emit_repair(enc, rep, sizeof(rep), &rhdr) != SERVAL_STATUS_OK) return 10;
-    if (serval_stream_decoder_add_repair_packet(dec, &rhdr, rep, serval_stream_encoder_repair_wire_bytes(enc)) != SERVAL_STATUS_OK) return 11;
-    if (serval_stream_decoder_recovered_count(dec) != 1u) return 12;
-    if (serval_stream_decoder_pop_recovered(dec, &rseq, rec, sizeof(rec), &rwritten) != SERVAL_STATUS_OK) return 13;
-    if (rseq != 3u || rwritten != 64u || memcmp(rec, src[3], 64u) != 0) return 14;
+    if (serval_stream_encoder_emit_repair(enc, rep, sizeof(rep), &rhdr) != SERVAL_STATUS_OK) return 12;
+    if (serval_stream_short_frame_serialize_repair(&rhdr, fbuf, sizeof(fbuf), &fwritten) != SERVAL_STATUS_OK) return 13;
+    if (serval_stream_short_frame_deserialize(fbuf, fwritten, &f_out, &fconsumed) != SERVAL_STATUS_OK ||
+        fconsumed != fwritten || f_out.kind != SERVAL_STREAM_FRAME_REPAIR) return 14;
+    if (serval_stream_decoder_add_repair_packet(dec, &f_out.repair, rep, serval_stream_encoder_repair_wire_bytes(enc)) != SERVAL_STATUS_OK) return 15;
+    if (serval_stream_decoder_recovered_count(dec) != 1u) return 16;
+    if (serval_stream_decoder_pop_recovered(dec, &rseq, rec, sizeof(rec), &rwritten) != SERVAL_STATUS_OK) return 17;
+    if (rseq != 3u || rwritten != 64u || memcmp(rec, src[3], 64u) != 0) return 18;
 
     (void)serval_stream_decoder_destroy(dec);
     (void)serval_stream_encoder_destroy(enc);
     (void)serval_thread_pool_destroy(pool);
 
-    /* v2 stream & unsupported v2 fountain check */
+    /* v2 streaming ABI check (R4 + T32) */
     {
         serval_v2_options_t v2opts;
         size_t ews_sz = 0u;
-        if (serval_stream_v2_config_default(&v2opts, SERVAL_WIRE_V2_STREAM_R4) != SERVAL_STATUS_OK) return 15;
-        if (serval_stream_v2_encoder_workspace_bytes(&v2opts, &ews_sz) != SERVAL_STATUS_OK || ews_sz == 0u) return 16;
-        if (serval_fountain_v2_config_default(&v2opts, SERVAL_WIRE_V2_BLOCK_PC) != SERVAL_STATUS_UNSUPPORTED) return 17;
+        size_t dws_sz = 0u;
+        if (serval_stream_v2_config_default(&v2opts, SERVAL_WIRE_V2_STREAM_R4) != SERVAL_STATUS_OK) return 19;
+        if (serval_stream_v2_encoder_workspace_bytes(&v2opts, &ews_sz) != SERVAL_STATUS_OK || ews_sz == 0u) return 20;
+        if (serval_stream_v2_decoder_workspace_bytes(&v2opts, &dws_sz) != SERVAL_STATUS_OK || dws_sz == 0u) return 21;
+        if (serval_stream_v2_config_default(&v2opts, SERVAL_WIRE_V2_STREAM_T32) != SERVAL_STATUS_OK) return 22;
+        if (serval_stream_v2_encoder_workspace_bytes(&v2opts, &ews_sz) != SERVAL_STATUS_OK || ews_sz == 0u) return 23;
     }
 
-    printf(\"serval C stream-only smoke: PASS (abi=%u, ver=%s, isa=%s)\\n\",
+    printf(\"serval C streaming smoke: PASS (abi=%u, ver=%s, isa=%s)\\n\",
            (unsigned)serval_abi_version(), serval_version_string(), serval_active_isa_name());
     return 0;
 }
 ")
-    endif()
     file(CONFIGURE
         OUTPUT "${_serval_c_smoke_src}"
         CONTENT "@_serval_c_smoke_code@"
@@ -2901,7 +1638,6 @@ int main(void) {
             LINKER_LANGUAGE C
         )
         target_compile_definitions(test_serval_v2_abi_c99 PRIVATE
-            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
             SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
         )
         target_compile_options(test_serval_v2_abi_c99 PRIVATE
@@ -2920,7 +1656,6 @@ int main(void) {
             LINKER_LANGUAGE C
         )
         target_compile_definitions(test_serval_v2_abi_c99_shared PRIVATE
-            SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
             SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
         )
         target_compile_options(test_serval_v2_abi_c99_shared PRIVATE
@@ -2941,8 +1676,7 @@ int main(void) {
                 LINKER_LANGUAGE C
             )
             target_compile_definitions(test_serval_v2_abi_c99_short_enums PRIVATE
-                SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_c_v2_fountain_enabled}>
-                SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+                    SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
             )
             target_compile_options(test_serval_v2_abi_c99_short_enums PRIVATE
                 ${_serval_c_warn_flags}

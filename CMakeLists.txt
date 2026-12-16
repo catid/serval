@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 project(cheetah_rateless
     VERSION 0.1.0
-    DESCRIPTION "Cheetah-Rateless: Horizon-Free Artin-Schreier Tower-LCH Rateless Fountain & Streaming Erasure Coding"
+    DESCRIPTION "Serval: Zero-Delay Causal Sliding-Window Streaming Erasure Coding"
     LANGUAGES CXX
 )
 
@@ -859,93 +859,47 @@ endif()
 
 # ----------------------------------------------------------------------------
 # Serval v2 & Modularity Feature Switches (must precede optional module includes)
+#   Serval is streaming-only; SERVAL_STREAM_ONLY is retained as a harmless ON
+#   compatibility alias for downstream build scripts.
 # ----------------------------------------------------------------------------
-option(SERVAL_STREAM_ONLY "Build streaming-only Serval (omit v1 and v2 fountain modules)" OFF)
-option(SERVAL_ENABLE_V2_FOUNTAIN "Enable Serval v2 Mode-1 Fountain module" ON)
-option(SERVAL_ENABLE_EXPERIMENTAL_V2 "Enable experimental Serval v2 profiles" OFF)
-
-if(SERVAL_STREAM_ONLY)
-    set(_serval_v2_fountain_enabled OFF)
-else()
-    set(_serval_v2_fountain_enabled ${SERVAL_ENABLE_V2_FOUNTAIN})
-endif()
+option(SERVAL_STREAM_ONLY "Streaming-only Serval (compatibility alias; always streaming-only)" ON)
+option(SERVAL_ENABLE_EXPERIMENTAL_V2 "Enable experimental Serval v2 streaming profiles (T64)" OFF)
 
 # ----------------------------------------------------------------------------
 # Optional Modular Sub-Components
 # ----------------------------------------------------------------------------
 include(cmake/kernels.cmake OPTIONAL)
 include(cmake/poly_trees.cmake OPTIONAL)
-if(NOT SERVAL_STREAM_ONLY)
-    include(cmake/fountain.cmake OPTIONAL)
-endif()
 include(cmake/stream.cmake OPTIONAL)
 
 # Determine which optional codec modules actually registered their implementations
 # into `cheetah_rateless` (avoids registering consumers on partial source trees).
 get_target_property(_cr_lib_sources cheetah_rateless SOURCES)
-set(_cr_has_fountain_impl OFF)
 set(_cr_has_stream_impl OFF)
 if(_cr_lib_sources)
     string(JOIN ";" _cr_lib_sources_str ${_cr_lib_sources})
-    if(_cr_lib_sources_str MATCHES "fountain_encoder\\.cpp" AND
-       _cr_lib_sources_str MATCHES "fountain_decoder\\.cpp")
-        set(_cr_has_fountain_impl ON)
-    endif()
     if(_cr_lib_sources_str MATCHES "stream_encoder\\.cpp" AND
        _cr_lib_sources_str MATCHES "stream_decoder\\.cpp")
         set(_cr_has_stream_impl ON)
     endif()
 endif()
 
-# The C ABI wraps stream (and fountain when enabled).
-if(_cr_has_stream_impl AND (_cr_has_fountain_impl OR SERVAL_STREAM_ONLY))
+# The C ABI wraps v1 Mode 2 and v2 streaming codecs (exact 98 exports).
+if(_cr_has_stream_impl)
     include(cmake/c_api.cmake OPTIONAL)
 elseif(SERVAL_BUILD_PYTHON_EXAMPLES OR SERVAL_BUILD_RUST_EXAMPLES OR SERVAL_BUILD_GO_EXAMPLES)
-    message(FATAL_ERROR "SERVAL_BUILD_{PYTHON,RUST,GO}_EXAMPLES requires stream (and fountain unless SERVAL_STREAM_ONLY=ON) and cmake/c_api.cmake")
+    message(FATAL_ERROR "SERVAL_BUILD_{PYTHON,RUST,GO}_EXAMPLES requires stream and cmake/c_api.cmake")
 endif()
 include(cmake/bench.cmake OPTIONAL)
 include(cmake/fuzz.cmake OPTIONAL)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_api.cpp" AND
-   _cr_has_fountain_impl AND _cr_has_stream_impl)
+   _cr_has_stream_impl)
     cheetah_rateless_add_test(test_adversarial_api tests/test_adversarial_api.cpp)
-    # Hostile C ABI coverage (all serval_* symbols) when the C ABI targets are registered.
+    # Hostile C ABI coverage (all serval_* streaming symbols) when the C ABI targets are registered.
     if(TARGET test_adversarial_api AND TARGET serval_c)
         target_link_libraries(test_adversarial_api PRIVATE serval_c)
         target_compile_definitions(test_adversarial_api PRIVATE SERVAL_ADVERSARIAL_HAS_C_ABI=1)
-    endif()
-endif()
-
-if(_serval_v2_fountain_enabled AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serval_v2_fountain.cpp" AND
-   TARGET serval_c)
-    cheetah_rateless_add_test(test_serval_v2_fountain tests/test_serval_v2_fountain.cpp)
-    if(TARGET test_serval_v2_fountain)
-        target_link_libraries(test_serval_v2_fountain PRIVATE serval_c)
-        target_compile_definitions(test_serval_v2_fountain PRIVATE
-            SERVAL_ENABLE_V2_FOUNTAIN=1
-            SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
-        )
-    endif()
-    if(CHEETAH_RATELESS_BUILD_TESTS AND TARGET serval_shared)
-        add_executable(test_serval_v2_fountain_shared tests/test_serval_v2_fountain.cpp)
-        target_include_directories(test_serval_v2_fountain_shared PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        )
-        target_compile_definitions(test_serval_v2_fountain_shared PRIVATE
-            SERVAL_ENABLE_V2_FOUNTAIN=1
-            SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
-            SERVAL_V2_FOUNTAIN_PUBLIC_API_ONLY=1
-        )
-        target_link_libraries(test_serval_v2_fountain_shared PRIVATE serval_shared)
-        if(COMMAND _serval_c_apply_shared_test_rpath)
-            _serval_c_apply_shared_test_rpath(test_serval_v2_fountain_shared)
-        elseif(UNIX AND NOT APPLE)
-            set_target_properties(test_serval_v2_fountain_shared PROPERTIES
-                BUILD_RPATH "$<TARGET_FILE_DIR:serval_shared>"
-            )
-        endif()
-        add_test(NAME test_serval_v2_fountain_shared COMMAND test_serval_v2_fountain_shared)
     endif()
 endif()
 
@@ -953,14 +907,6 @@ endif()
 # Optional Usage Examples (public API only)
 # ----------------------------------------------------------------------------
 if(CHEETAH_RATELESS_BUILD_EXAMPLES)
-    if(_cr_has_fountain_impl)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/fountain_example.cpp")
-            cheetah_rateless_add_example(fountain_example examples/fountain_example.cpp)
-        endif()
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/multithreaded_example.cpp")
-            cheetah_rateless_add_example(multithreaded_example examples/multithreaded_example.cpp)
-        endif()
-    endif()
     if(_cr_has_stream_impl)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/stream_example.cpp")
             cheetah_rateless_add_example(stream_example examples/stream_example.cpp)
@@ -995,8 +941,6 @@ if((SERVAL_BUILD_PGO_TRAIN OR _serval_pgo_mode STREQUAL "GENERATE") AND
     )
     target_compile_definitions(pgo_train_serval PRIVATE
         ${CHEETAH_RATELESS_ISA_DEFINES}
-        SERVAL_STREAM_ONLY=$<BOOL:${SERVAL_STREAM_ONLY}>
-        SERVAL_ENABLE_V2_FOUNTAIN=$<BOOL:${_serval_v2_fountain_enabled}>
         SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
     )
     target_compile_options(pgo_train_serval PRIVATE
@@ -1095,7 +1039,6 @@ if(NOT _serval_pgo_mode STREQUAL "OFF")
         # Experimental-only TUs are unreachable when SERVAL_ENABLE_EXPERIMENTAL_V2=OFF
         # and are excluded from PGO instrumentation so GCC -Werror=missing-profile stays strict.
         list(REMOVE_ITEM _serval_pgo_sources
-            src/internal/v2_fountain/v2_fountain_s5.cpp
             src/internal/v2_stream/t64_stream.cpp
         )
     endif()
@@ -1248,14 +1191,11 @@ if(CHEETAH_RATELESS_INSTALL)
         License.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR}
     )
-    # Single header-install rule: serval_c.h only with the C ABI targets (#423), and the
-    # serval/{fountain,stream}.hpp forwarding shims only when the codec is registered.
+    # Single header-install rule: serval_c.h only with the C ABI targets (#423), and
+    # stream.hpp forwarding shims only when the stream codec is registered.
     set(_cr_hdr_patterns PATTERN "*.hpp")
     if(TARGET serval_c OR TARGET serval_shared)
         list(APPEND _cr_hdr_patterns PATTERN "*.h")
-    endif()
-    if(NOT _cr_has_fountain_impl)
-        list(APPEND _cr_hdr_patterns PATTERN "fountain.hpp" EXCLUDE)
     endif()
     if(NOT _cr_has_stream_impl)
         list(APPEND _cr_hdr_patterns PATTERN "stream.hpp" EXCLUDE)
@@ -1419,7 +1359,7 @@ libdir=${CHEETAH_RATELESS_PC_LIBDIR}
 includedir=${CHEETAH_RATELESS_PC_INCLUDEDIR}
 
 Name: cheetah_rateless
-Description: Horizon-Free Artin-Schreier Tower-LCH Rateless Fountain and Streaming Erasure Coding
+Description: Zero-Delay Causal Sliding-Window Streaming Erasure Coding
 Version: ${PROJECT_VERSION}
 URL: https://github.com/catid/serval
 Libs: -L\${libdir} -l${_cr_core_lname}
@@ -1432,7 +1372,7 @@ libdir=${CHEETAH_RATELESS_PC_LIBDIR}
 includedir=${CHEETAH_RATELESS_PC_INCLUDEDIR}
 
 Name: serval
-Description: Serval (cheetah-rateless): Horizon-Free Artin-Schreier Tower-LCH Rateless Fountain and Sliding-Window Erasure Coding
+Description: Serval: Zero-Delay Causal Sliding-Window Streaming Erasure Coding
 Version: ${PROJECT_VERSION}
 URL: https://github.com/catid/serval
 Libs: -L\${libdir} -l${_cr_core_lname}

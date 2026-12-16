@@ -361,18 +361,15 @@ def is_sse4_pextrw(raw: List[int]) -> bool:
 # Manifest Extraction (CMakeLists.txt + cmake/*.cmake + serval_c.h)
 # ---------------------------------------------------------------------------
 
-def parse_tu_manifest(source_dir: Path) -> Tuple[Dict[str, str], Set[str], Set[str]]:
-    """Return (normalized_source_relpath -> ISA tier, v1_fountain_tus, v2_fountain_tus)."""
+def parse_tu_manifest(source_dir: Path) -> Dict[str, str]:
+    """Return normalized_source_relpath -> ISA tier for all streaming library TUs."""
     cmake_files = [source_dir / "CMakeLists.txt"] + sorted((source_dir / "cmake").glob("*.cmake"))
     call_re = re.compile(r"cheetah_rateless_add_sources\s*\(([^)]*)\)", re.S)
     manifest: Dict[str, str] = {
         "src/serval_c.cpp": "BASELINE",
         "src/serval_c_stream.cpp": "BASELINE",
-        "src/serval_c_fountain.cpp": "BASELINE",
         "src/serval_v2_c.cpp": "BASELINE",
     }
-    v1_fountain_tus: Set[str] = {"src/serval_c_fountain.cpp"}
-    v2_fountain_tus: Set[str] = set()
 
     for cf in cmake_files:
         if not cf.is_file():
@@ -398,11 +395,7 @@ def parse_tu_manifest(source_dir: Path) -> Tuple[Dict[str, str], Set[str], Set[s
                 if rel in manifest and manifest[rel] != tier:
                     raise RuntimeError(f"Conflicting ISA tier for {rel}: {manifest[rel]} vs {tier}")
                 manifest[rel] = tier
-                if "v2_fountain/" in rel or os.path.basename(rel).startswith("v2_fountain_"):
-                    v2_fountain_tus.add(rel)
-                elif "/fountain/" in f"/{rel}/" or os.path.basename(rel).startswith("fountain_"):
-                    v1_fountain_tus.add(rel)
-    return manifest, v1_fountain_tus, v2_fountain_tus
+    return manifest
 
 
 def parse_header_c_exports(header_path: Path) -> List[str]:
@@ -421,8 +414,8 @@ def parse_header_c_exports(header_path: Path) -> List[str]:
 
 
 def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
-    """Parse _serval_c_v1_exported_symbols (200), _serval_c_v2_exported_symbols (19),
-    and _serval_c_exported_symbols (219 union) in a single global source-order pass over
+    """Parse _serval_c_v1_exported_symbols (83), _serval_c_v2_exported_symbols (15),
+    and _serval_c_exported_symbols (98 union) in a single global source-order pass over
     set() and list(APPEND ...) statements, rejecting unknown tokens, missing lists, or
     duplicate entries before set() conversion."""
     text = cmake_path.read_text(encoding="utf-8")
@@ -495,14 +488,14 @@ def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
     v2_syms = check_no_dups("_serval_c_v2_exported_symbols", vars_map["_serval_c_v2_exported_symbols"])
     resolved = check_no_dups("_serval_c_exported_symbols", vars_map["_serval_c_exported_symbols"])
 
-    if len(v1_syms) != 200:
+    if len(v1_syms) != 83:
         raise RuntimeError(
-            f"Expected exact 200 frozen v1 symbols in _serval_c_v1_exported_symbols "
+            f"Expected exact 83 streaming v1 symbols in _serval_c_v1_exported_symbols "
             f"(found {len(v1_syms)}) in {cmake_path}"
         )
-    if len(v2_syms) != 19:
+    if len(v2_syms) != 15:
         raise RuntimeError(
-            f"Expected exact 19 v2 symbols in _serval_c_v2_exported_symbols "
+            f"Expected exact 15 v2 streaming symbols in _serval_c_v2_exported_symbols "
             f"(found {len(v2_syms)}) in {cmake_path}"
         )
     if v1_syms & v2_syms:
@@ -511,11 +504,11 @@ def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
         )
 
     expected_union = v1_syms | v2_syms
-    if resolved != expected_union or len(resolved) != 219:
+    if resolved != expected_union or len(resolved) != 98:
         only_exp = sorted(expected_union - resolved)
         only_got = sorted(resolved - expected_union)
         raise RuntimeError(
-            f"_serval_c_exported_symbols must equal exact 219-symbol v1|v2 union "
+            f"_serval_c_exported_symbols must equal exact 98-symbol streaming v1|v2 union "
             f"(found {len(resolved)}, missing={only_exp[:5]}, extra={only_got[:5]}) in {cmake_path}"
         )
     return sorted(resolved)
@@ -942,27 +935,11 @@ def run_audit(args: argparse.Namespace) -> int:
         print(f"ERROR: build directory does not exist: {build_dir}", file=sys.stderr)
         return 2
 
-    manifest, v1_fountain_tus, v2_fountain_tus = parse_tu_manifest(source_dir)
-    stream_only_cache = detect_cmake_bool_from_cache(build_dir, "SERVAL_STREAM_ONLY")
-    stream_only = stream_only_cache is True
-    v2_fountain_cache = detect_cmake_bool_from_cache(build_dir, "SERVAL_ENABLE_V2_FOUNTAIN")
-    if v2_fountain_cache is None:
-        print(
-            f"ERROR: SERVAL_ENABLE_V2_FOUNTAIN:BOOL missing or unrecognized in {build_dir}/CMakeCache.txt",
-            file=sys.stderr,
-        )
-        return 2
-    v1_fountain_enabled = not stream_only
-    v2_fountain_enabled = (not stream_only) and (v2_fountain_cache is True)
-    active_manifest = {
-        k: v for k, v in manifest.items()
-        if (v1_fountain_enabled or (k not in v1_fountain_tus))
-        and (v2_fountain_enabled or (k not in v2_fountain_tus))
-    }
+    active_manifest = parse_tu_manifest(source_dir)
     expected_baseline = sorted(k for k, v in active_manifest.items() if v == "BASELINE")
     expected_x86_simd = sorted(k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON"))
     min_baseline = 13
-    min_x86_simd = 8
+    min_x86_simd = 10
     if len(expected_baseline) < min_baseline:
         print(
             f"ERROR: expected >={min_baseline} baseline TUs in CMake manifest, parsed {len(expected_baseline)}: {expected_baseline}",
@@ -1011,27 +988,15 @@ def run_audit(args: argparse.Namespace) -> int:
         seen_obj_paths.add(obj.resolve())
         src_rel = object_source_relpath(obj)
         src_bn = os.path.basename(src_rel)
-        is_v1_fountain_obj = (
-            src_rel in v1_fountain_tus
-            or src_bn.startswith("fountain_")
+        if (
+            src_bn.startswith("fountain_")
+            or src_bn.startswith("v2_fountain_")
             or src_bn == "serval_c_fountain.cpp"
             or "/fountain/" in f"/{src_rel}/"
-        )
-        if not v1_fountain_enabled and is_v1_fountain_obj:
-            errors.append(
-                f"Stale disabled v1 fountain object file present while SERVAL_STREAM_ONLY=ON "
-                f"(clean/reconfigure build dir): {obj}"
-            )
-            continue
-        is_v2_fountain_obj = (
-            src_rel in v2_fountain_tus
-            or src_bn.startswith("v2_fountain_")
             or "/v2_fountain/" in f"/{src_rel}/"
-        )
-        if not v2_fountain_enabled and is_v2_fountain_obj:
+        ):
             errors.append(
-                f"Stale disabled v2_fountain object file present while SERVAL_ENABLE_V2_FOUNTAIN=OFF "
-                f"(clean/reconfigure build dir): {obj}"
+                f"Unexpected removed fountain object file present (clean/reconfigure build dir): {obj}"
             )
             continue
         tier = active_manifest.get(src_rel)
@@ -1051,38 +1016,25 @@ def run_audit(args: argparse.Namespace) -> int:
             seen_simd_sources.add(src_rel)
             simd_objs_by_tier.setdefault(tier, []).append(obj)
 
-    # Even when --config <CFG> narrows active object discovery, scan ALL of cheetah_rateless.dir
-    # recursively when SERVAL_ENABLE_V2_FOUNTAIN=OFF so stale disabled v2_fountain .o files in
-    # sibling/top-level directories can never slip past!
-    if not v2_fountain_enabled or not v1_fountain_enabled:
-        for tgt_dir_name in ("cheetah_rateless.dir", "serval_c.dir", "serval_shared.dir"):
-            cr_dir = build_dir / "CMakeFiles" / tgt_dir_name
-            if not cr_dir.is_dir():
+    for tgt_dir_name in ("cheetah_rateless.dir", "serval_c.dir", "serval_shared.dir"):
+        cr_dir = build_dir / "CMakeFiles" / tgt_dir_name
+        if not cr_dir.is_dir():
+            continue
+        for cand in sorted(cr_dir.rglob("*.o")):
+            if cand.resolve() in seen_obj_paths:
                 continue
-            for cand in sorted(cr_dir.rglob("*.o")):
-                if cand.resolve() in seen_obj_paths:
-                    continue
-                cand_rel = object_source_relpath(cand)
-                cand_bn = os.path.basename(cand_rel)
-                if not v1_fountain_enabled and (
-                    cand_rel in v1_fountain_tus
-                    or cand_bn.startswith("fountain_")
-                    or cand_bn == "serval_c_fountain.cpp"
-                    or "/fountain/" in f"/{cand_rel}/"
-                ):
-                    errors.append(
-                        f"Stale disabled v1 fountain object file present while SERVAL_STREAM_ONLY=ON "
-                        f"(clean/reconfigure build dir): {cand}"
-                    )
-                if not v2_fountain_enabled and (
-                    cand_rel in v2_fountain_tus
-                    or cand_bn.startswith("v2_fountain_")
-                    or "/v2_fountain/" in f"/{cand_rel}/"
-                ):
-                    errors.append(
-                        f"Stale disabled v2_fountain object file present while SERVAL_ENABLE_V2_FOUNTAIN=OFF "
-                        f"(clean/reconfigure build dir): {cand}"
-                    )
+            cand_rel = object_source_relpath(cand)
+            cand_bn = os.path.basename(cand_rel)
+            if (
+                cand_bn.startswith("fountain_")
+                or cand_bn.startswith("v2_fountain_")
+                or cand_bn == "serval_c_fountain.cpp"
+                or "/fountain/" in f"/{cand_rel}/"
+                or "/v2_fountain/" in f"/{cand_rel}/"
+            ):
+                errors.append(
+                    f"Stale removed fountain object file present (clean/reconfigure build dir): {cand}"
+                )
 
     missing_baseline = sorted(set(expected_baseline) - seen_baseline_sources)
     if missing_baseline:
@@ -1119,12 +1071,6 @@ def run_audit(args: argparse.Namespace) -> int:
             f"manifest drift! only_hdr={only_hdr[:5]} only_cmake={only_cm[:5]}"
         )
     expected_so_exports = header_exports
-    if stream_only:
-        expected_so_exports = sorted(
-            s for s in header_exports
-            if not (s.startswith("serval_fountain_") and not s.startswith("serval_fountain_v2_"))
-            and not s.startswith("serval_random_repair_index_")
-        )
     shared_export_count = 0
     linked_elfs_checked = 0
     if so_path is not None:

@@ -8,11 +8,10 @@
 //     builds cleanly with CHEETAH_RATELESS_BUILD_TESTS=OFF.
 //   - Driver A (1T, <= 512 MiB RSS): sweeps all host-supported x86 tiers
 //     {SCALAR, SSSE3, AVX128, AVX2, AVX2_GFNI, AVX512, AVX512_GFNI} (or
-//     ARM64 {SCALAR, NEON}) across v1 Mode-1/Mode-2 and v2 R4/M2-DEC/T32/
-//     BLOCK_PC/BLOCK_P32 (plus experimental T64 + S-5 101/102/103 when
-//     SERVAL_ENABLE_EXPERIMENTAL_V2=1).
-//   - Driver B (MT, 8T default, <= 128 MiB RSS): v1 ThreadPool Mode-1 +
-//     v1 multi-stream diode + concurrent independent v2 PC/R4/T32 workers.
+//     ARM64 {SCALAR, NEON}) across v1 Mode-2 and v2 R4/M2-DEC/T32
+//     (plus experimental T64 when SERVAL_ENABLE_EXPERIMENTAL_V2=1).
+//   - Driver B (MT, 8T default, <= 128 MiB RSS): concurrent independent
+//     v1 Mode-2 + v2 R4/T32 streaming workers.
 //   - Strictly disjoint parameters & seeds from all 6 frozen PGO holdouts.
 
 #if !defined(_M_ARM64EC) && \
@@ -242,164 +241,8 @@ private:
 };
 
 // ============================================================================
-// Serval v1 Mode 1 Fountain Training (Disjoint from K=1024 @ 1408 B holdout)
-// ============================================================================
-
-#if !defined(SERVAL_STREAM_ONLY) || !SERVAL_STREAM_ONLY
-void train_v1_mode1_case(uint32_t K,
-                         size_t S,
-                         uint32_t loss_count,
-                         uint32_t repair_start_idx,
-                         uint32_t repair_stride,
-                         bool use_streaming,
-                         bool test_plan_and_index,
-                         uint64_t seed) {
-    using namespace serval;
-    PGO_CHECK(loss_count <= K);
-
-    std::vector<uint8_t> src_flat(static_cast<size_t>(K) * S);
-    fill_bytes(src_flat.data(), src_flat.size(), seed);
-    std::vector<const uint8_t*> src_ptrs(K);
-    for (uint32_t i = 0u; i < K; ++i) {
-        src_ptrs[i] = src_flat.data() + static_cast<size_t>(i) * S;
-    }
-
-    const size_t enc_ws_sz = FountainEncoder::required_workspace_bytes(K, S);
-    const size_t enc_sc_sz = FountainEncoder::required_emit_scratch_bytes(K, S);
-    PGO_CHECK(enc_ws_sz > 0u && enc_sc_sz > 0u);
-    AlignedBuf enc_ws_buf, enc_sc_buf;
-    Workspace enc_ws = Workspace::from_external(enc_ws_buf.ensure(enc_ws_sz), enc_ws_sz);
-    Workspace enc_sc = Workspace::from_external(enc_sc_buf.ensure(enc_sc_sz), enc_sc_sz);
-
-    FountainEncoder enc;
-    PGO_CHECK_CPP_OK(enc.reset(K, S, enc_ws));
-    if (use_streaming) {
-        for (uint32_t i = 0u; i < K; ++i) {
-            PGO_CHECK_CPP_OK(enc.add_source_packet(i, src_ptrs[i]));
-        }
-        PGO_CHECK_CPP_OK(enc.finalize_source());
-    } else {
-        PGO_CHECK_CPP_OK(enc.encode_block(src_ptrs.data()));
-    }
-
-    // Build deterministic lost set & received packet list
-    std::vector<uint32_t> perm(K);
-    for (uint32_t i = 0u; i < K; ++i) perm[i] = i;
-    uint64_t rng = seed ^ UINT64_C(0xA5A5A5A5A5A5A5A5);
-    for (uint32_t i = K; i > 1u; --i) {
-        const uint32_t j = static_cast<uint32_t>(splitmix64_next(rng) % i);
-        std::swap(perm[i - 1u], perm[j]);
-    }
-    std::vector<uint8_t> is_lost(K, 0u);
-    for (uint32_t i = 0u; i < loss_count; ++i) {
-        is_lost[perm[i]] = 1u;
-    }
-
-    const size_t max_wire = FountainEncoder::max_repair_wire_bytes(S);
-    const uint32_t extra_repairs = test_plan_and_index ? 1u : 0u;
-    const uint32_t total_repairs = loss_count + extra_repairs;
-    std::vector<uint8_t> rep_flat(static_cast<size_t>(total_repairs) * max_wire);
-    std::vector<uint32_t> rep_ids(total_repairs);
-    std::vector<size_t> rep_lens(total_repairs);
-
-    for (uint32_t r = 0u; r < total_repairs; ++r) {
-        const uint32_t ridx = repair_start_idx + r * repair_stride;
-        rep_ids[r] = FountainEncoder::repair_packet_id(K, ridx);
-        uint8_t* dst = rep_flat.data() + static_cast<size_t>(r) * max_wire;
-        size_t written = 0u;
-        PGO_CHECK_CPP_OK(enc.emit_repair(ridx, dst, enc_sc, &written));
-        rep_lens[r] = written;
-    }
-
-    if (test_plan_and_index && total_repairs > 0u) {
-        const size_t idx_ws_sz = FountainRandomRepairIndex::required_workspace_bytes(K, S);
-        const size_t idx_in_sz = FountainRandomRepairIndex::required_init_scratch_bytes(K, S);
-        const size_t idx_em_sz = FountainRandomRepairIndex::required_emit_scratch_bytes(K, S);
-        AlignedBuf idx_ws_b, idx_in_b, idx_em_b;
-        Workspace idx_ws = Workspace::from_external(idx_ws_b.ensure(idx_ws_sz), idx_ws_sz);
-        Workspace idx_in = Workspace::from_external(idx_in_b.ensure(idx_in_sz), idx_in_sz);
-        Workspace idx_em = Workspace::from_external(idx_em_b.ensure(idx_em_sz), idx_em_sz);
-        FountainRandomRepairIndex rindex;
-        PGO_CHECK_CPP_OK(rindex.init(enc, idx_ws, idx_in));
-        std::vector<uint8_t> check_rep(max_wire);
-        size_t chk_written = 0u;
-        PGO_CHECK_CPP_OK(rindex.emit_repair(repair_start_idx, check_rep.data(), idx_em, &chk_written));
-        PGO_CHECK(chk_written == rep_lens[0]);
-        PGO_CHECK(std::memcmp(check_rep.data(), rep_flat.data(), chk_written) == 0);
-    }
-
-    // Standard FountainDecoder path
-    const size_t dec_ws_sz = FountainDecoder::required_workspace_bytes(K, S);
-    AlignedBuf dec_ws_buf;
-    Workspace dec_ws = Workspace::from_external(dec_ws_buf.ensure(dec_ws_sz), dec_ws_sz);
-    FountainDecoder dec;
-    PGO_CHECK_CPP_OK(dec.reset(K, S, dec_ws));
-
-    std::vector<uint32_t> rx_ids;
-    std::vector<const uint8_t*> rx_ptrs;
-    std::vector<size_t> rx_lens;
-    rx_ids.reserve(K);
-    rx_ptrs.reserve(K);
-    rx_lens.reserve(K);
-
-    for (uint32_t i = 0u; i < K; ++i) {
-        if (!is_lost[i]) {
-            PGO_CHECK_CPP_OK(dec.add_packet(i, src_ptrs[i], S));
-            rx_ids.push_back(i);
-            rx_ptrs.push_back(src_ptrs[i]);
-            rx_lens.push_back(S);
-        }
-    }
-    for (uint32_t r = 0u; r < loss_count; ++r) {
-        const uint8_t* rp = rep_flat.data() + static_cast<size_t>(r) * max_wire;
-        PGO_CHECK_CPP_OK(dec.add_packet(rep_ids[r], rp, rep_lens[r]));
-        rx_ids.push_back(rep_ids[r]);
-        rx_ptrs.push_back(rp);
-        rx_lens.push_back(rep_lens[r]);
-    }
-    PGO_CHECK(dec.can_decode());
-
-    std::vector<uint8_t> out_flat(static_cast<size_t>(K) * S, 0u);
-    std::vector<uint8_t*> out_ptrs(K);
-    for (uint32_t i = 0u; i < K; ++i) {
-        out_ptrs[i] = out_flat.data() + static_cast<size_t>(i) * S;
-    }
-    PGO_CHECK_CPP_OK(dec.decode(out_ptrs.data()));
-    PGO_CHECK(std::memcmp(out_flat.data(), src_flat.data(), src_flat.size()) == 0);
-
-    // Extra packet algebraic verification + reusable FountainDecodePlan
-    if (test_plan_and_index && extra_repairs > 0u) {
-        const size_t ver_sc_sz = FountainDecoder::required_verify_extra_scratch_bytes(K, S);
-        AlignedBuf ver_sc_buf;
-        Workspace ver_sc = Workspace::from_external(ver_sc_buf.ensure(ver_sc_sz), ver_sc_sz);
-        bool consistent = false;
-        const uint8_t* extra_p = rep_flat.data() + static_cast<size_t>(loss_count) * max_wire;
-        PGO_CHECK_CPP_OK(dec.verify_extra_packet(
-            rep_ids[loss_count], extra_p, rep_lens[loss_count], ver_sc, &consistent));
-        PGO_CHECK(consistent);
-
-        const size_t plan_ws_sz = FountainDecodePlan::required_workspace_bytes(
-            K, rx_ids.data(), static_cast<uint32_t>(rx_ids.size()));
-        const size_t plan_in_sz = FountainDecodePlan::required_init_scratch_bytes(
-            K, rx_ids.data(), static_cast<uint32_t>(rx_ids.size()));
-        AlignedBuf pws_b, pin_b, pst_b;
-        Workspace pws = Workspace::from_external(pws_b.ensure(plan_ws_sz), plan_ws_sz);
-        Workspace pin = Workspace::from_external(pin_b.ensure(plan_in_sz), plan_in_sz);
-        FountainDecodePlan plan;
-        PGO_CHECK_CPP_OK(plan.init(K, rx_ids.data(), static_cast<uint32_t>(rx_ids.size()), pws, pin));
-        const size_t st_sc_sz = plan.stripe_scratch_bytes(S);
-        Workspace pst = Workspace::from_external(pst_b.ensure(st_sc_sz), st_sc_sz);
-        std::memset(out_flat.data(), 0, out_flat.size());
-        PGO_CHECK_CPP_OK(plan.decode_stripe(S, rx_ptrs.data(), out_ptrs.data(), pst, {}, rx_lens.data()));
-        PGO_CHECK(std::memcmp(out_flat.data(), src_flat.data(), src_flat.size()) == 0);
-    }
-}
-
-// ============================================================================
 // Serval v1 Mode 2 Sliding-Window Stream Training
 // ============================================================================
-
-#endif  // !SERVAL_STREAM_ONLY
 
 void train_v1_mode2_case(uint32_t W, size_t S, serval::StreamParityField field, bool smoke, uint64_t seed) {
     using namespace serval;
@@ -753,137 +596,6 @@ void train_v2_tiny_stream(serval_wire_profile_t profile,
 }
 
 // ============================================================================
-// Serval v2 Block Fountain Training: BLOCK_PC, BLOCK_P32, S-5 (101/102/103)
-//   (Strictly disjoint from K=4096 @ 1408 B 95%/99% holdouts!)
-// ============================================================================
-
-#if defined(SERVAL_ENABLE_V2_FOUNTAIN) && SERVAL_ENABLE_V2_FOUNTAIN
-void train_v2_block_case(serval_wire_profile_t profile,
-                         serval_isa_t isa,
-                         uint32_t K,
-                         uint32_t S,
-                         uint32_t g,
-                         uint32_t loss_pct,
-                         uint32_t overhead,
-                         uint32_t flags,
-                         uint32_t attempt,
-                         bool borrow,
-                         uint64_t seed) {
-    serval_v2_options_t enc_opts{};
-    PGO_CHECK_C_OK(serval_fountain_v2_config_default(&enc_opts, profile));
-    enc_opts.k = K;
-    enc_opts.u_cap = 0u;  // canonical auto per K (192 / 416 / 800)
-    enc_opts.packet_bytes = S;
-    enc_opts.stripe_group_count = g;
-    enc_opts.isa = static_cast<uint32_t>(isa);
-    enc_opts.role = SERVAL_V2_ROLE_ENCODER;
-    enc_opts.flags = flags;
-    enc_opts.attempt = attempt;
-    enc_opts.block_id = (seed & 0xFFFFu) + 1u;
-    make_code_seed(enc_opts.code_seed, seed);
-
-    serval_v2_options_t dec_opts = enc_opts;
-    dec_opts.role = SERVAL_V2_ROLE_DECODER;
-    if (borrow) {
-        dec_opts.flags |= SERVAL_V2_FLAG_BORROW_SOURCE | SERVAL_V2_FLAG_BORROW_REPAIR;
-    }
-
-    size_t ews_sz = 0u, dws_sz = 0u;
-    PGO_CHECK_C_OK(serval_fountain_v2_workspace_bytes(&enc_opts, &ews_sz));
-    PGO_CHECK_C_OK(serval_fountain_v2_workspace_bytes(&dec_opts, &dws_sz));
-    AlignedBuf ews_b, dws_b;
-    void* ews = ews_b.ensure(ews_sz);
-    void* dws = dws_b.ensure(dws_sz);
-
-    const size_t row_bytes = static_cast<size_t>(S) * static_cast<size_t>(g);
-    const size_t slot_stride = (row_bytes + size_t{63u}) & ~size_t{63u};
-
-    AlignedBuf src_buf, slot_buf, out_buf;
-    uint8_t* src_mem = src_buf.ensure(static_cast<size_t>(K) * slot_stride);
-    fill_bytes(src_mem, static_cast<size_t>(K) * slot_stride, seed ^ UINT64_C(0xCAFEBABE));
-
-    std::vector<const uint8_t*> src_ptrs(K);
-    for (uint32_t i = 0u; i < K; ++i) {
-        src_ptrs[i] = src_mem + static_cast<size_t>(i) * slot_stride;
-    }
-
-    uint32_t lost = (K * loss_pct) / 100u;
-    if (loss_pct > 0u && lost == 0u) lost = 1u;
-    if (lost > K) lost = K;
-    const uint32_t surv = K - lost;
-    const uint32_t nrep = lost + overhead;
-
-    const size_t nslots = borrow ? static_cast<size_t>(K + 2u) : static_cast<size_t>(surv + nrep);
-    uint8_t* slot_mem = slot_buf.ensure(nslots * slot_stride);
-    std::vector<uint32_t> rep_ids(nrep);
-    std::vector<uint8_t*> rep_ptrs(nrep);
-    for (uint32_t r = 0u; r < nrep; ++r) {
-        rep_ids[r] = K + r;
-        rep_ptrs[r] = slot_mem + static_cast<size_t>(surv + r) * slot_stride;
-    }
-
-    const serval_status_t est = serval_fountain_v2_encode_block(
-        &enc_opts, src_ptrs.data(), rep_ids.data(), rep_ptrs.data(), nrep, ews, ews_sz);
-    if (est != SERVAL_STATUS_OK) {
-        std::fprintf(stderr, "pgo_train_serval: encode_block FAILED profile=%u isa=%u K=%u S=%u g=%u loss=%u ovh=%u flags=0x%x att=%u st=%d (%s)\n",
-                     static_cast<unsigned>(profile), static_cast<unsigned>(isa), K, S, g, loss_pct,
-                     overhead, flags, attempt, static_cast<int>(est), serval_status_string(est));
-        std::exit(1);
-    }
-    g_checks.fetch_add(1u, std::memory_order_relaxed);
-
-    // Assemble packet slots: surviving systematics in [0..surv), repairs in [surv..surv+nrep)
-    std::vector<uint32_t> pkt_ids(nslots, 0u);
-    std::vector<uint8_t*> pkt_slots(nslots, nullptr);
-    for (uint32_t i = 0u; i < surv; ++i) {
-        pkt_ids[i] = i;
-        pkt_slots[i] = slot_mem + static_cast<size_t>(i) * slot_stride;
-        std::memcpy(pkt_slots[i], src_ptrs[i], row_bytes);
-    }
-    for (uint32_t r = 0u; r < nrep; ++r) {
-        pkt_ids[surv + r] = rep_ids[r];
-        pkt_slots[surv + r] = rep_ptrs[r];
-    }
-    for (size_t s = surv + nrep; s < nslots; ++s) {
-        pkt_slots[s] = slot_mem + s * slot_stride;
-    }
-
-    std::vector<uint8_t*> out_ptrs(K, nullptr);
-    uint8_t* out_mem = nullptr;
-    if (borrow) {
-        for (uint32_t i = 0u; i < surv; ++i) {
-            out_ptrs[i] = pkt_slots[i];
-        }
-        for (uint32_t i = surv; i < K; ++i) {
-            out_ptrs[i] = pkt_slots[i];
-        }
-    } else {
-        out_mem = out_buf.ensure(static_cast<size_t>(K) * slot_stride);
-        for (uint32_t i = 0u; i < K; ++i) {
-            out_ptrs[i] = out_mem + static_cast<size_t>(i) * slot_stride;
-        }
-    }
-
-    const serval_status_t st = serval_fountain_v2_decode_block(
-        &dec_opts, pkt_ids.data(), pkt_slots.data(),
-        static_cast<size_t>(surv + nrep), out_ptrs.data(), dws, dws_sz);
-    const bool is_exact_mds = (profile == SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL) ||
-                              (profile == SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT);
-    if (is_exact_mds) {
-        PGO_CHECK_C_OK(st);
-    }
-    if (st == SERVAL_STATUS_OK) {
-        for (uint32_t i = 0u; i < K; ++i) {
-            PGO_CHECK(std::memcmp(out_ptrs[i], src_ptrs[i], row_bytes) == 0);
-        }
-    } else {
-        // Rare rank-fail on random low-overhead B32/P32/PC is acceptable only if retryable
-        PGO_CHECK(st == SERVAL_STATUS_NEED_MORE_PACKETS || st == SERVAL_STATUS_CAPACITY_EXCEEDED);
-    }
-}
-#endif
-
-// ============================================================================
 // Driver A: Deterministic 7-Tier Multi-ISA Single-Threaded Training (<= 512 MiB)
 // ============================================================================
 
@@ -918,25 +630,11 @@ void run_driver_a(bool smoke) {
                                         tier == SERVAL_ISA_AVX2_GFNI ||
                                         tier == SERVAL_ISA_AVX512_GFNI);
 
-        // 1. Serval v1 Mode 1 Fountain (all tiers -> hits all 7 SIMD kernel leaves + FWHT!)
-#if !defined(SERVAL_STREAM_ONLY) || !SERVAL_STREAM_ONLY
-        // Tier 1 (GF8, K=64 & K=256 Regime A/B + FWHT mod255)
-        train_v1_mode1_case(64u, 512u, 16u, 0u, 1u, true, true, tseed ^ 0x01u);
-        train_v1_mode1_case(256u, 512u, 128u, 0u, 1u, false, false, tseed ^ 0x02u);
-        // Tier 2 (GF16, K=768 Regime B + FWHT mod65535, K=2048 Regime B + e_0 == K)
-        train_v1_mode1_case(768u, 1024u, 384u, 0u, 1u, false, true, tseed ^ 0x03u);
-        if (!smoke) {
-            train_v1_mode1_case(2048u, 1024u, 2048u, 0u, 1u, false, false, tseed ^ 0x04u);
-        }
-        // Tier 3 (GF32, Regime C scattered @ coord >= 1,000,000, k_s > 32)
-        train_v1_mode1_case(128u, 512u, 48u, 1000000u, 257u, false, false, tseed ^ 0x05u);
-#endif
-
-        // 2. Serval v1 Mode 2 Stream (GF16 + GF32 across all tiers)
+        // 1. Serval v1 Mode 2 Stream (GF16 + GF32 across all tiers)
         train_v1_mode2_case(64u, 256u, serval::StreamParityField::GF16, smoke, tseed ^ 0x10u);
         train_v1_mode2_case(256u, 1024u, serval::StreamParityField::GF32, smoke, tseed ^ 0x11u);
 
-        // 3. Serval v2 Stream R4 / M2-DEC (all tiers dispatch + full laws on leaf tiers)
+        // 2. Serval v2 Stream R4 / M2-DEC (all tiers dispatch + full laws on leaf tiers)
         train_v2_r4_m2(tier, 128u, 1024u, SERVAL_V2_LAW_DEFAULT, 0u, 4u, 5u,
                        is_v2_stream_leaf, smoke, tseed ^ 0x20u);
         if (is_v2_stream_leaf) {
@@ -949,73 +647,11 @@ void run_driver_a(bool smoke) {
                            false, smoke, tseed ^ 0x23u);
         }
 
-        // 4. Serval v2 Tiny Stream T32 (+ experimental T64)
+        // 3. Serval v2 Tiny Stream T32 (+ experimental T64)
         train_v2_tiny_stream(SERVAL_WIRE_V2_STREAM_T32, tier, 3u, smoke, tseed ^ 0x30u);
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
         if (is_v2_stream_leaf) {
             train_v2_tiny_stream(SERVAL_WIRE_V2_STREAM_T64, tier, 4u, smoke, tseed ^ 0x31u);
-        }
-#endif
-
-        // 5. Serval v2 Mode-1 Block Fountain (PC, P32, + experimental S-5 101/102/103 across ALL 5 leaf tiers)
-#if defined(SERVAL_ENABLE_V2_FOUNTAIN) && SERVAL_ENABLE_V2_FOUNTAIN
-        const bool is_v2_fountain_leaf = (tier == SERVAL_ISA_SCALAR ||
-                                          tier == SERVAL_ISA_AVX2 ||
-                                          tier == SERVAL_ISA_AVX2_GFNI ||
-                                          tier == SERVAL_ISA_AVX512 ||
-                                          tier == SERVAL_ISA_AVX512_GFNI);
-        if (is_v2_fountain_leaf) {
-            // BLOCK_PC (K=1024 @ 1024 B & 1032 B odd-tail: 50%, 90%, 99%, 100%, +0/+1/+2, retry attempt=0/1, FULL_SPILL)
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 1024u, 1u,
-                                50u, 0u, 0u, 0u, true, tseed ^ 0x40u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 1024u, 1u,
-                                99u, 0u, 0u, 0u, true, tseed ^ 0x41u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 1024u, 1u,
-                                100u, 2u, 0u, 1u, true, tseed ^ 0x42u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 1024u, 1u,
-                                90u, 1u, SERVAL_V2_FLAG_FULL_SPILL, 0u, false, tseed ^ 0x43u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 1032u, 1u,
-                                50u, 0u, 0u, 0u, false, tseed ^ 0x4Du);
-            // S=64 B g-batching (g in {1, 8, 16, 32})
-            for (uint32_t g : {1u, 8u, 16u, 32u}) {
-                train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 1024u, 64u, g,
-                                    99u, 0u, 0u, 0u, true, tseed ^ (0x44u + g));
-            }
-            // K=4096 @ S=512 B (80% loss — strictly disjoint from K=4096 @ 1408 B 95% holdout!)
-            if (!smoke || tier == SERVAL_ISA_AVX512_GFNI) {
-                train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, tier, 4096u, 512u, 1u,
-                                    80u, 0u, 0u, 0u, true, tseed ^ 0x50u);
-            }
-
-            // BLOCK_P32 (K=1024 @ 64 B / 1024 B & K=4096 @ 512 B — disjoint from 1408 B 99% holdout!)
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_P32, tier, 1024u, 64u, 1u,
-                                95u, 1u, 0u, 0u, true, tseed ^ 0x5Fu);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_P32, tier, 1024u, 1024u, 1u,
-                                50u, 0u, 0u, 0u, true, tseed ^ 0x60u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_P32, tier, 1024u, 1024u, 1u,
-                                95u, 1u, 0u, 0u, true, tseed ^ 0x61u);
-            if (!smoke || tier == SERVAL_ISA_AVX512_GFNI) {
-                train_v2_block_case(SERVAL_WIRE_V2_BLOCK_P32, tier, 4096u, 512u, 1u,
-                                    80u, 0u, 0u, 0u, true, tseed ^ 0x62u);
-            }
-
-            // Experimental S-5 profiles (101, 102, 103) when enabled — trains BOTH 64 B tails & >= 256 B main loops!
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, tier, 64u, 64u, 1u,
-                                50u, 0u, 0u, 0u, false, tseed ^ 0x70u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, tier, 192u, 64u, 1u,
-                                100u, 0u, 0u, 0u, true, tseed ^ 0x71u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY_SMALL, tier, 256u, 512u, 1u,
-                                50u, 0u, 0u, 0u, true, tseed ^ 0x72u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_B32_HEAVY, tier, 1024u, 64u, 1u,
-                                99u, 1u, 0u, 0u, true, tseed ^ 0x73u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_B32_HEAVY, tier, 1024u, 512u, 1u,
-                                50u, 1u, 0u, 0u, true, tseed ^ 0x75u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT, tier, 256u, 512u, 1u,
-                                25u, 0u, 0u, 0u, true, tseed ^ 0x76u);
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_CAUCHY32_EXACT, tier, 4096u, 64u, 1u,
-                                2u, 0u, 0u, 0u, true, tseed ^ 0x74u);
-#endif
         }
 #endif
     }
@@ -1040,7 +676,7 @@ void run_driver_a(bool smoke) {
 }
 
 // ============================================================================
-// Driver B: Multi-Threaded Training (<= 128 MiB RSS standalone)
+// Driver B: Multi-Threaded Streaming Training (<= 128 MiB RSS standalone)
 // ============================================================================
 
 void run_driver_b(uint32_t num_threads, bool smoke, bool enforce_standalone_cap) {
@@ -1048,81 +684,17 @@ void run_driver_b(uint32_t num_threads, bool smoke, bool enforce_standalone_cap)
     if (num_threads < 1u) num_threads = 1u;
     if (num_threads > 16u) num_threads = 16u;
 
-    // 1. Serval v1 parallel Mode-1 with ThreadPool (K=2048 @ S=2048 B -> ~20 MiB)
-#if !defined(SERVAL_STREAM_ONLY) || !SERVAL_STREAM_ONLY
-    {
-        const uint32_t K = 2048u;
-        const size_t S = 2048u;
-        const uint32_t loss = 512u;
-        ThreadPool pool(num_threads);
-        ParallelForFn pfn = pool.parallel_for_fn();
-
-        std::vector<uint8_t> src_flat(static_cast<size_t>(K) * S);
-        fill_bytes(src_flat.data(), src_flat.size(), kSeedBase ^ UINT64_C(0xB001));
-        std::vector<const uint8_t*> src_ptrs(K);
-        for (uint32_t i = 0u; i < K; ++i) {
-            src_ptrs[i] = src_flat.data() + static_cast<size_t>(i) * S;
-        }
-
-        const size_t enc_ws_sz = FountainEncoder::required_workspace_bytes(K, S);
-        const size_t enc_sc_sz = FountainEncoder::required_emit_scratch_bytes(K, S, num_threads);
-        AlignedBuf ews_b, esc_b;
-        Workspace ews = Workspace::from_external(ews_b.ensure(enc_ws_sz), enc_ws_sz);
-        Workspace esc = Workspace::from_external(enc_sc_sz ? esc_b.ensure(enc_sc_sz) : nullptr, enc_sc_sz);
-        FountainEncoder enc;
-        PGO_CHECK_CPP_OK(enc.reset(K, S, ews));
-        PGO_CHECK_CPP_OK(enc.encode_block(src_ptrs.data(), pfn));
-
-        const size_t max_wire = FountainEncoder::max_repair_wire_bytes(S);
-        std::vector<uint8_t> rep_flat(static_cast<size_t>(loss) * max_wire);
-        std::vector<uint8_t*> rep_ptrs(loss);
-        for (uint32_t r = 0u; r < loss; ++r) {
-            rep_ptrs[r] = rep_flat.data() + static_cast<size_t>(r) * max_wire;
-        }
-        PGO_CHECK_CPP_OK(enc.emit_repair_batch(0u, loss, rep_ptrs.data(), esc, pfn));
-
-        const size_t dec_ws_sz = FountainDecoder::required_workspace_bytes(K, S, FountainConfig{}, num_threads);
-        AlignedBuf dws_b;
-        Workspace dws = Workspace::from_external(dws_b.ensure(dec_ws_sz), dec_ws_sz);
-        FountainDecoder dec;
-        PGO_CHECK_CPP_OK(dec.reset(K, S, dws));
-        for (uint32_t i = loss; i < K; ++i) {
-            PGO_CHECK_CPP_OK(dec.add_packet(i, src_ptrs[i], S));
-        }
-        for (uint32_t r = 0u; r < loss; ++r) {
-            const uint32_t pid = FountainEncoder::repair_packet_id(K, r);
-            const size_t wlen = FountainEncoder::repair_wire_bytes_for_index(S, K, r);
-            PGO_CHECK_CPP_OK(dec.add_packet(pid, rep_ptrs[r], wlen));
-        }
-        std::vector<uint8_t> out_flat(static_cast<size_t>(K) * S, 0u);
-        std::vector<uint8_t*> out_ptrs(K);
-        for (uint32_t i = 0u; i < K; ++i) {
-            out_ptrs[i] = out_flat.data() + static_cast<size_t>(i) * S;
-        }
-        PGO_CHECK_CPP_OK(dec.decode(out_ptrs.data(), pfn));
-        PGO_CHECK(std::memcmp(out_flat.data(), src_flat.data(), src_flat.size()) == 0);
-    }
-#endif
-
-    // 2. Concurrent independent v1 diode + v2 BLOCK_PC / STREAM_R4 / STREAM_T32 workers
+    // 1. Concurrent independent v1 Mode-2 + v2 STREAM_R4 / STREAM_T32 workers
     std::vector<std::thread> workers;
     workers.reserve(num_threads);
     const serval_isa_t host_isa = serval_host_max_isa();
     for (uint32_t tid = 0u; tid < num_threads; ++tid) {
         workers.emplace_back([tid, smoke, host_isa]() {
             const uint64_t wseed = kSeedBase ^ UINT64_C(0xB100) ^ (static_cast<uint64_t>(tid) << 12);
-#if !defined(SERVAL_STREAM_ONLY) || !SERVAL_STREAM_ONLY
-            // v1 optical-diode style block stream (K=256 @ S=1024 B)
-            train_v1_mode1_case(256u, 1024u, 64u, 0u, 1u, false, false, wseed ^ 0x01u);
-#endif
-            // v2 R4 stream + T32 stream
+            train_v1_mode2_case(128u, 1024u, StreamParityField::GF16, smoke, wseed ^ 0x01u);
             train_v2_r4_m2(host_isa, 128u, 1024u, SERVAL_V2_LAW_DEFAULT, 0u, 4u, 5u,
                            false, smoke, wseed ^ 0x02u);
             train_v2_tiny_stream(SERVAL_WIRE_V2_STREAM_T32, host_isa, 3u, smoke, wseed ^ 0x03u);
-#if defined(SERVAL_ENABLE_V2_FOUNTAIN) && SERVAL_ENABLE_V2_FOUNTAIN
-            train_v2_block_case(SERVAL_WIRE_V2_BLOCK_PC, host_isa, 1024u, 1024u, 1u,
-                                90u, 0u, 0u, 0u, true, wseed ^ 0x04u);
-#endif
         });
     }
     for (std::thread& th : workers) {

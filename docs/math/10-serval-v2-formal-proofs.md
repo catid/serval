@@ -1,9 +1,9 @@
 # Chapter 10: Serval v2 Machine-Checked Lean 4 Formalization (27 Theorems)
 
-[← Ch. 9: Serval v2 Pencils & Streaming](09-block-pencil-and-streaming-v2.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
+[← Ch. 9: Serval v2 Streaming](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter (§10.1–§10.4):** The complete 27-theorem Palomar Option-A Lean 4 formalization in **[proofs/serval_v2_bounds/](../../proofs/serval_v2_bounds/README.md)** (Lean + Mathlib `v4.35.0-rc2`, zero solution `sorry`s, standard axioms `propext`, `Quot.sound`, `Classical.choice`): 8 constant-read MDS impossibility theorems, 11 matrix-pencil and `PC6`/`PC5` recovery theorems, and 8 shifted-Cauchy trace-mismatch nonsingularity theorems — along with exact formalization scope boundaries.
+> **What you'll learn in this chapter (§10.1–§10.4):** The complete 27-theorem Lean 4 formalization in **[proofs/serval_v2_bounds/](../../proofs/serval_v2_bounds/README.md)** (Lean + Mathlib `v4.35.0-rc2`, zero solution `sorry`s, standard axioms `propext`, `Quot.sound`, `Classical.choice`). Section **§10.3** (`ShiftedCauchy.lean`, 8 theorems) directly certifies Serval's active `T32` and `T64` streaming burst codecs; Sections **§10.1–§10.2** (`RatelessMdsBound.lean` & `MatrixPencil.lean`, 19 theorems) are preserved intact inside the standalone formal proof package.
 
 ---
 
@@ -90,4 +90,4 @@ Whenever $`P_M \ne 0`$ and $`\deg P_M \lt D`$, $`P_M(T) \ne 0`$ immediately; at 
 
 ---
 
-[← Ch. 9: Serval v2 Pencils & Streaming](09-block-pencil-and-streaming-v2.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
+[← Ch. 9: Serval v2 Streaming](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
