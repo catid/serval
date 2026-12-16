@@ -17,7 +17,7 @@ v1 Mode 2 protects a stream $`D_0, D_1, \dots`$ (sequence numbers $`\le 2^{64} -
 y(\mathrm{seq}) = \omega_{\mathrm{seq} \bmod 2^{15}} \in V_{15}.
 ```
 
-Since $`W \le 16{,}384 < 32{,}768 = \lvert V_{15} \rvert`$, source coordinates inside any window are pairwise distinct. Encoder repair coordinates $`x_r`$ lie outside $`V_{15}`$ (below $`2^{16}`$ in $`\mathbb{F}_{2^{16}}`$ or $`2^{24}`$ in $`\mathbb{F}_{2^{32}}`$). A repair at $`x_r`$ covering $`[L_r, U_r)`$ is
+Since $`W \le 16{,}384 \lt 32{,}768 = \lvert V_{15} \rvert`$, source coordinates inside any window are pairwise distinct. Encoder repair coordinates $`x_r`$ lie outside $`V_{15}`$ (below $`2^{16}`$ in $`\mathbb{F}_{2^{16}}`$ or $`2^{24}`$ in $`\mathbb{F}_{2^{32}}`$). A repair at $`x_r`$ covering $`[L_r, U_r)`$ is
 
 ```math
 P_r = \bigoplus_{j = L_r}^{U_r - 1} \frac{D_j}{x_r \oplus y(j)},
@@ -35,13 +35,13 @@ Direct accumulation costs $`O(W)`$ vector multiplies per repair. Mode 2 instead 
 \bigoplus_{t=0}^{G-1} \frac{D_{\beta_0 + t}}{x_r \oplus y(\beta_0 + t)} = \bigoplus_{t=0}^{G-1} \frac{D_{\beta_0 + t}}{Z \oplus \omega_t} = \frac{\tilde{D}(Z)}{s_g(Z)}.
 ```
 
-**Proof.** $`\tilde{D}`$ is the unique degree-$`< G`$ interpolant on $`V_g`$, and $`s_g = \prod_{z \in V_g}(x \oplus z)`$ has $`s'_g \equiv 1`$. Lagrange interpolation gives $`\tilde{D}(Z) = s_g(Z)\bigoplus_t D_{\beta_0 + t}/(Z \oplus \omega_t)`$ with $`s_g(Z) \ne 0`$. $`\blacksquare`$
+**Proof.** $`\tilde{D}`$ is the unique degree-$`\lt G`$ interpolant on $`V_g`$, and $`s_g = \prod_{z \in V_g}(x \oplus z)`$ has $`s'_g \equiv 1`$. Lagrange interpolation gives $`\tilde{D}(Z) = s_g(Z)\bigoplus_t D_{\beta_0 + t}/(Z \oplus \omega_t)`$ with $`s_g(Z) \ne 0`$. $`\blacksquare`$
 
 Repairs emit in aligned 16-repair micro-cosets $`\gamma_m \oplus V_4`$ ($`B_p = 16`$, $`h = \gamma_m \oplus o`$). Whenever $`g \ge 4`$, $`s_g(\omega_q) = 0`$ on $`V_4`$, so all 16 parities share the single constant denominator $`s_g(h) \ne 0`$ (committing chunks for $`G \ge 16`$ leaves $`\le 15`$ edge packets per side for direct accumulation).
 
 ### 5.3 Theorem 5.2: The Single-Read Weighted Fold
 
-**Theorem 5.2 (Single-Read Weighted Fold).** *For a committed chunk of size $`G = 2^g`$ ($`4 \le g \le 8`$) with coefficients $`d_0, \dots, d_{G-1}`$ and coset shift $`h = \gamma_m \oplus o`$, since $`s_i(h \oplus \omega_u) = s_i(h)`$ for all $`i \ge 4`$ and $`u < 16`$:*
+**Theorem 5.2 (Single-Read Weighted Fold).** *For a committed chunk of size $`G = 2^g`$ ($`4 \le g \le 8`$) with coefficients $`d_0, \dots, d_{G-1}`$ and coset shift $`h = \gamma_m \oplus o`$, since $`s_i(h \oplus \omega_u) = s_i(h)`$ for all $`i \ge 4`$ and $`u \lt 16`$:*
 
 ```math
 \lambda_t = s_g(h)^{-1} \prod_{i=4}^{g-1} s_i(h)^{t_{i-4}} \quad (0 \le t < G/16), \qquad p_j = \bigoplus_{t=0}^{G/16 - 1} \lambda_t d_{16 t + j} \quad (0 \le j < 16),
@@ -97,7 +97,7 @@ D_b = r_{y_b} \bigoplus_{a=0}^{E-1} \frac{d_{x_a} R_a}{y_b \oplus x_a}, \qquad r
 
 #### 5.5.1 Quotiented Log-Domain Burst Weights, Three-Route Burst Solving, and Global Rolling Survivor Polynomials
 
-Large-window v1 Mode 2 decoding combines $`s_4`$-quotiented 4,096-point FWHT burst weights ($`E > 1{,}024`$), a three-route Stage-3b burst solver (adaptive $`V_b`$-coset compression + pure-XOR shared-coset derivative $`F'_u(y_j)`$, $`s_4`$-quotient sparse payload trees, and factored $`V_{15} = V_8(\mathbb{F}_{2^{16}}) \times V_7(\mathbb{F}_{2^8})`$ transforms), and global rolling 16-row survivor polynomials $`Q_\gamma(X) := \bigoplus_{\ell \in \mathcal{L}_\gamma} P_\ell(X)/(s_4(\gamma) \oplus s_4(u_\ell))`$. (*Full derivations in [Ch. 7b §2](07b-mode2-burst-and-state-details.md#2-proof-of-theorem-53-three-route-burst-solver--rolling-survivors).*)
+Large-window v1 Mode 2 decoding combines $`s_4`$-quotiented 4,096-point FWHT burst weights ($`E \gt 1{,}024`$), a three-route Stage-3b burst solver (adaptive $`V_b`$-coset compression + pure-XOR shared-coset derivative $`F'_u(y_j)`$, $`s_4`$-quotient sparse payload trees, and factored $`V_{15} = V_8(\mathbb{F}_{2^{16}}) \times V_7(\mathbb{F}_{2^8})`$ transforms), and global rolling 16-row survivor polynomials $`Q_\gamma(X) := \bigoplus_{\ell \in \mathcal{L}_\gamma} P_\ell(X)/(s_4(\gamma) \oplus s_4(u_\ell))`$. (*Full derivations in [Ch. 7b §2](07b-mode2-burst-and-state-details.md#2-proof-of-theorem-53-three-route-burst-solver--rolling-survivors).*)
 
 #### 5.5.2 Bounded Active-State Partitioning, Exiting-Leaf Reversion, and Multi-Step Modular Stride Learning
 

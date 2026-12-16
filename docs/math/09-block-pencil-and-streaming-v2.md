@@ -52,14 +52,14 @@ into a rectangular **$`U \times V`$ full Gauss–Jordan RREF tableau over $`\mat
 
   Frequency-bin updates keep individual exponents. Because maintaining a folded class-major cache pays $`d`$ writes per patch while saving $`L - A`$ multiplies per repair evaluation, `M2-DEC` switches between unfolded ($`L`$ bins) and folded ($`A \times d`$) cache layouts via $`A`$-scaled hysteresis on the EWMA patch count $`\bar{\Delta}`$ (fold when $`8 \bar{\Delta} \le \lfloor 72 A / 17 \rfloor`$, unfold when $`8 \bar{\Delta} \ge \lfloor 104 A / 17 \rfloor`$, scaling cleanly from $`A = 17`$ at $`W = 1024`$ to $`A = 51`$ at $`W \in \{4096, 8192, 16384\}`$). Backward-endpoint repairs evaluate directly off a frozen primary cache without allocating shadow-data RAM.
 - **Amortized $`O(1)`$ Contiguous Frontier & `+0 B` Lazy Replay Horizon:** A monotonic frontier `known_contig_end` skips already-contiguous known prefixes in $`O(1)`$ alongside a zero-SWAR `~0ULL` bitmask scan on dense known spans. Under opt-in `SERVAL_V2_FLAG_M2_LAZY_HORIZON`, repairs whose trailing unknown lies within a bounded reorder horizon defer inside the existing fixed deferred ring (`+0 B` RAM) so late out-of-order sources cancel in $`O(1)`$ before RREF insertion.
-- **Existential Expiration Projection:** When high-water endpoint $`H`$ advances so an active variable satisfies $`s < H - R`$, `M2-DEC` projects $`x_s`$ out algebraically: picking any row $`p`$ with $`a_{p, s} \ne 0`$, applying $`R_i \leftarrow R_i \oplus (a_{i, s} / a_{p, s}) R_p`$ to all other rows, and discarding row $`p`$ and column $`s`$ preserves the exact constraint subspace on all surviving variables.
+- **Existential Expiration Projection:** When high-water endpoint $`H`$ advances so an active variable satisfies $`s \lt H - R`$, `M2-DEC` projects $`x_s`$ out algebraically: picking any row $`p`$ with $`a_{p, s} \ne 0`$, applying $`R_i \leftarrow R_i \oplus (a_{i, s} / a_{p, s}) R_p`$ to all other rows, and discarding row $`p`$ and column $`s`$ preserves the exact constraint subspace on all surviving variables.
 - **Transactional Admission:** Window age, variable/pivot capacity, overlap, and delivery queue bounds are validated before mutating solver state (eligible future repairs defer cleanly).
 
 ---
 
 ## 9.3 `R4` & `R6`: Steady-State Linear-Window Repair Law
 
-Let $`g = \mathtt{0x0104}`$ be the primitive generator of $`\mathbb{F}_{2^{16}}^\times`$ (order $`65{,}535`$). Decompose repair ordinal $`r = q L + j`$ ($`0 \le j < L`$) with period $`L = A d`$:
+Let $`g = \mathtt{0x0104}`$ be the primitive generator of $`\mathbb{F}_{2^{16}}^\times`$ (order $`65{,}535`$). Decompose repair ordinal $`r = q L + j`$ ($`0 \le j \lt L`$) with period $`L = A d`$:
 
 | Window $`W`$ | Period $`L = A d`$ | Base Scale $`c`$ | Bank Period $`B`$ | Scan Steps $`N`$ |
 |---:|---:|---:|---:|---:|
@@ -96,7 +96,7 @@ M_j(h') = \bigoplus_{i \preceq j} \delta^{j - i} M_i(h), \qquad a'_i = \bigoplus
 
 Both `T32` (profile `2`, body field $`\mathbb{F}_{2^{32}}`$, shift $`T_{32} = \mathtt{0x80000000}`$, $`W \in \{64, 128\}`$, $`y_s = s \bmod W`$, degree $`D = 4`$ over $`\mathbb{F}_{2^8}`$) and experimental `T64` (profile `100`, body field $`\mathbb{F}_{2^{64}}^{\mathrm{tower}}`$, shift $`T_{64} = 2^{63}`$, $`W = 64`$, $`y_s = s \bmod 128`$, degree $`D = 8`$ over $`\mathbb{F}_{2^8}`$) emit **exact 67-byte repairs**:
 
-- **Variable-Length Source Framing ($`0 \dots 64`$ B):** Length $`\ell = 64`$ stores the unmodified 64 B body with flag $`f_s = 1`$; length $`\ell < 64`$ stores $`D_s \Vert \mathtt{0x01} \Vert \mathtt{0x00}^{63 - \ell}`$ with flag $`f_s = 0`$ (recovering $`f_s = 0`$ requires final nonzero byte `0x01`).
+- **Variable-Length Source Framing ($`0 \dots 64`$ B):** Length $`\ell = 64`$ stores the unmodified 64 B body with flag $`f_s = 1`$; length $`\ell \lt 64`$ stores $`D_s \Vert \mathtt{0x01} \Vert \mathtt{0x00}^{63 - \ell}`$ with flag $`f_s = 0`$ (recovering $`f_s = 0`$ requires final nonzero byte `0x01`).
 - **Shifted-Cauchy Body & 1-Byte $`\mathbb{F}_{2^8}`$-Inv Marker:** With $`x_r = r \bmod 128`$, the 67-byte wire packet carries a 2-byte big-endian header $`\mathtt{0x8000} \mid ((r \mathbin{\&} 127) \ll 8) \mid (E \mathbin{\&} 255)`$, 64-byte shifted-Cauchy body $`B_r`$, and 1-byte $`\mathbb{F}_{2^8}`$ marker $`m_r`$:
 
 ```math
@@ -110,8 +110,8 @@ C_{r, s}^{-1} = T \oplus z, \qquad (T \oplus z) \cdot X = z \cdot X \;\oplus\; T
 ```
 
   where $`z \cdot X`$ is a single broadcast $`\mathbb{F}_{2^8}`$ multiply across all 4 (`T32`) or 8 (`T64`) tower lanes and $`T \cdot X`$ is a fixed linear map evaluated by 2 (`T32`, 3 total `vgf2p8affineqb`) or 3 (`T64`, 4 total `vgf2p8affineqb`) constant ZMM products over `0x11D`. Single-erasure windows solve directly in $`O(1)`$ without entering RREF, complete burst-closing solves commit straight from preflight-validated buffers without RREF write-then-erase roundtrips, and GFNI dot kernels pack 4/8 packet twiddles via pure-SIMD $`4 \times 4`$ YMM / $`8 \times 4`$ ZMM transposes with zero GPR/stack staging.
-- **Joint Body + Flag RREF & 128-Label Horizon:** Each repair inserts one extension-field body equation and 8 binary $`\mathbb{F}_2`$ flag equations under joint transactional preflight (checking contradictions, `0x01` padding, and pending capacity before commit). The 128-label horizon persists across moving windows until reset (admitted ordinal span $`< 128`$).
-- **Trace-Mismatch Nonsingularity:** For any causal staircase mask $`M`$, clearing denominators yields polynomial $`P_M(X) = \det[M_{i, j}/(X \oplus x_i \oplus y_j)] \prod_{M_{i, j} = 1}(X \oplus x_i \oplus y_j)`$. Whenever $`P_M \ne 0`$ and $`\deg P_M < D`$, or at critical degree $`\deg P_M = D`$ with $`[P_M]_{D-1} \ne [P_M]_D [\mu_T]_{D-1}`$, the masked Cauchy submatrix is unconditionally nonsingular. Both shifts $`T_{32}`$ and $`T_{64}`$ have relative trace `0x80` into $`\mathbb{F}_{2^8}`$, strictly outside the additive label subgroup $`\mathtt{0x00} \dots \mathtt{0x7F}`$ (formalized in [Ch. 10 §10.3](10-serval-v2-formal-proofs.md#103-shifted-cauchy-trace-mismatch-8-theorems)). *Important:* body rank and binary flag rank are distinct obligations — a 6-hole witness exists where all bodies solve while a nonzero flag nullspace remains.
+- **Joint Body + Flag RREF & 128-Label Horizon:** Each repair inserts one extension-field body equation and 8 binary $`\mathbb{F}_2`$ flag equations under joint transactional preflight (checking contradictions, `0x01` padding, and pending capacity before commit). The 128-label horizon persists across moving windows until reset (admitted ordinal span $`\lt 128`$).
+- **Trace-Mismatch Nonsingularity:** For any causal staircase mask $`M`$, clearing denominators yields polynomial $`P_M(X) = \det[M_{i, j}/(X \oplus x_i \oplus y_j)] \prod_{M_{i, j} = 1}(X \oplus x_i \oplus y_j)`$. Whenever $`P_M \ne 0`$ and $`\deg P_M \lt D`$, or at critical degree $`\deg P_M = D`$ with $`[P_M]_{D-1} \ne [P_M]_D [\mu_T]_{D-1}`$, the masked Cauchy submatrix is unconditionally nonsingular. Both shifts $`T_{32}`$ and $`T_{64}`$ have relative trace `0x80` into $`\mathbb{F}_{2^8}`$, strictly outside the additive label subgroup $`\mathtt{0x00} \dots \mathtt{0x7F}`$ (formalized in [Ch. 10 §10.3](10-serval-v2-formal-proofs.md#103-shifted-cauchy-trace-mismatch-8-theorems)). *Important:* body rank and binary flag rank are distinct obligations — a 6-hole witness exists where all bodies solve while a nonzero flag nullspace remains.
 
 ---
 
@@ -135,22 +135,22 @@ H_{\mathrm{pre}} Z = 0, \qquad P_{\mathrm{rx}} Z = Y, \qquad (A + \theta B) Z = 
 
 ### Two-Stage Binary Nullspace Lifting & Krylov Companion-Chain Solver
 
-1. **Stage 1 (Pure Binary Inactivation Peeling + M4RI RREF):** Solving the binary equations $`H_{\mathrm{pre}} Z = 0`$ and $`P_{\mathrm{rx}} Z = Y`$ over $`\mathbb{F}_2`$ parameterizes all solutions as $`Z = Z_0 + G_{\mathrm{free}} u`$, where $`G_{\mathrm{free}} \in \mathbb{F}_2^{n \times f}`$ and $`f = \dim u \le h < 64`$ is required for unique recovery.
+1. **Stage 1 (Pure Binary Inactivation Peeling + M4RI RREF):** Solving the binary equations $`H_{\mathrm{pre}} Z = 0`$ and $`P_{\mathrm{rx}} Z = Y`$ over $`\mathbb{F}_2`$ parameterizes all solutions as $`Z = Z_0 + G_{\mathrm{free}} u`$, where $`G_{\mathrm{free}} \in \mathbb{F}_2^{n \times f}`$ and $`f = \dim u \le h \lt 64`$ is required for unique recovery.
 2. **Stage 2 (Recursive Singular-$`B'`$ + Krylov Companion Pencil over $`L`$):** Substituting $`Z = Z_0 + G_{\mathrm{free}} u`$ into $`(A + \theta B) Z = 0`$ gives the $`h \times f`$ binary matrix pencil
 
 ```math
 (A' + \theta B') u = (A + \theta B) Z_0, \qquad A' = A G_{\mathrm{free}},\;\; B' = B G_{\mathrm{free}} \in \mathbb{F}_2^{h \times f}.
 ```
 
-   Since $`f \le h < \deg(\mathrm{minpoly}_{\mathbb{F}_2}(\theta)) = 64`$, evaluating at $`\theta`$ preserves rank identically against $`\mathbb{F}_2[X]`$ ([Ch. 10 §10.2](10-serval-v2-formal-proofs.md#102-matrix-pencil-rank--pc6pc5-recovery-11-theorems)). Whenever $`B'`$ is column-rank-deficient, pick $`v \ne 0 \in \ker B'`$: if $`A' v = 0`$, the pencil fails rank; otherwise $`A' v`$ forms a constant pivot and recursion shrinks dimension. On the full-column-rank core $`B'`$, choosing left inverse $`C B' = I`$ produces $`(\theta I + T) u = C b`$ ($`T = C A'`$). Decomposing $`T`$ into Krylov companion chains $`v, T v, \dots, T^{\ell - 1} v`$ ($`\ell \le f < 64`$) reduces inversion to scalar polynomials $`p(X) = X^\ell + \sum_{i < \ell} a_i X^i`$, where $`p(\theta) \ne 0`$ unconditionally! Reverse chain substitution, recursive back-substitution, and full verification of all $`h`$ heavy checks complete recovery with at most $`2h - 2`$ $`\theta`$-shifts ($`\le 94`$ for `BLOCK_PC`, $`\le 62`$ for `BLOCK_P32`).
+   Since $`f \le h \lt \deg(\mathrm{minpoly}_{\mathbb{F}_2}(\theta)) = 64`$, evaluating at $`\theta`$ preserves rank identically against $`\mathbb{F}_2[X]`$ ([Ch. 10 §10.2](10-serval-v2-formal-proofs.md#102-matrix-pencil-rank--pc6pc5-recovery-11-theorems)). Whenever $`B'`$ is column-rank-deficient, pick $`v \ne 0 \in \ker B'`$: if $`A' v = 0`$, the pencil fails rank; otherwise $`A' v`$ forms a constant pivot and recursion shrinks dimension. On the full-column-rank core $`B'`$, choosing left inverse $`C B' = I`$ produces $`(\theta I + T) u = C b`$ ($`T = C A'`$). Decomposing $`T`$ into Krylov companion chains $`v, T v, \dots, T^{\ell - 1} v`$ ($`\ell \le f \lt 64`$) reduces inversion to scalar polynomials $`p(X) = X^\ell + \sum_{i \lt \ell} a_i X^i`$, where $`p(\theta) \ne 0`$ unconditionally! Reverse chain substitution, recursive back-substitution, and full verification of all $`h`$ heavy checks complete recovery with at most $`2h - 2`$ $`\theta`$-shifts ($`\le 94`$ for `BLOCK_PC`, $`\le 62`$ for `BLOCK_P32`).
 
 ### `BLOCK_P32` Grounded Spanning-Forest Precode & Experimental S-5 Profiles
 
 - **`BLOCK_P32` ($`h = 32`$):** Builds an invertible precode $`H_C`$ on $`[0, n - 33]`$ by grounding degree-1 checks, connecting degree-2 check edges, and completing a spanning forest with higher-degree columns projected onto ungrounded components, yielding the fast systematic transform $`D = G P Q(Z_L + T_{\mathrm{toe}} Z_J)`$ ($`8 \times 8`$ invertible binary blocks $`G`$, permutation $`P`$, lag-8 XOR $`Q`$, binary Toeplitz $`T_{\mathrm{toe}}`$, final 32 coordinates $`J`$).
 - **Experimental S-5 Profiles (opt-in, disabled by default):**
-  - `101` (`CAUCHY_SMALL`): $`64 \le K \le 256`$, $`\mathbb{F}_{2^{16}}`$, $`P_r = \bigoplus_{i < K} D_i / (r \oplus i)`$, MDS for $`K \le r < 2^{16}`$.
+  - `101` (`CAUCHY_SMALL`): $`64 \le K \le 256`$, $`\mathbb{F}_{2^{16}}`$, $`P_r = \bigoplus_{i \lt K} D_i / (r \oplus i)`$, MDS for $`K \le r \lt 2^{16}`$.
   - `102` (`B32_HEAVY`): $`K \in \{1024, 4096\}`$, $`n = K + 32`$, 32 dense binary-pencil checks over $`L`$, circular binary repair bands of width $`104`$ or $`224`$ (rank-dependent).
-  - `103` (`CAUCHY32_EXACT`): $`64 \le K \le 4096`$, $`\mathbb{F}_{2^{32}}`$, same Cauchy law, MDS for $`K \le r < 2^{32}`$.
+  - `103` (`CAUCHY32_EXACT`): $`64 \le K \le 4096`$, $`\mathbb{F}_{2^{32}}`$, same Cauchy law, MDS for $`K \le r \lt 2^{32}`$.
 
 ---
 

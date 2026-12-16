@@ -55,13 +55,13 @@ At `K = 65,536, S = 1408 B, 50%`, scaling from 1 thread to 64 threads barely mov
 Let the Cantor basis be $`v_0, \dots, v_{31}`$ (`tower.hpp:889`), where $`s_0(x) = x`$, $`s_{r+1}(x) = s_r(x)^2 \oplus s_r(x)`$, and $`s_1(v_k) \in v_{k-1} \oplus V_{k-1}`$ for $`k \ge 1`$ ($`s_1(v_0) = 0`$, [Ch 1 §2.4](math/01-paradigms-and-tower.md#24-theorem-21-transform-subspace-full-horizon-and-triple-subfield-collapse)).
 
 > **Theorem 1.0 (Exact Stage-Tier Collapse of Shifted LCH FFT):**  
-> For any shift $`\text{shift} = \omega_{32}(\text{idx})`$ with highest set bit $`h = \lfloor \log_2(\text{idx}) \rfloor \ge 16`$ and transform dimension $`t \le 16`$ (stages $`0 \le r < t`$):
+> For any shift $`\text{shift} = \omega_{32}(\text{idx})`$ with highest set bit $`h = \lfloor \log_2(\text{idx}) \rfloor \ge 16`$ and transform dimension $`t \le 16`$ (stages $`0 \le r \lt t`$):
 > - Stages $`0 \le r \le \min(t - 1,\, h - 16)`$: $`s_r(\text{shift}) \in \mathbb{F}_{2^{32}} \setminus \mathbb{F}_{2^{16}}`$ (**only $`\min(t,\, h - 15)`$ stages are `Tier32`!**).
-> - Stages $`h - 15 \le r \le \min(t - 1,\, h - 8)`$ (intersected with $`0 \le r < t`$): $`s_r(\text{shift}) \in \mathbb{F}_{2^{16}} \setminus \mathbb{F}_{2^8}`$ (**up to 8 stages are `Tier16`**).
-> - Stages $`h - 7 \le r < t`$ (when $`h - 7 < t`$): $`s_r(\text{shift}) \in \mathbb{F}_{2^8}`$ (**remaining top stages are `Tier8`**).
+> - Stages $`h - 15 \le r \le \min(t - 1,\, h - 8)`$ (intersected with $`0 \le r \lt t`$): $`s_r(\text{shift}) \in \mathbb{F}_{2^{16}} \setminus \mathbb{F}_{2^8}`$ (**up to 8 stages are `Tier16`**).
+> - Stages $`h - 7 \le r \lt t`$ (when $`h - 7 \lt t`$): $`s_r(\text{shift}) \in \mathbb{F}_{2^8}`$ (**remaining top stages are `Tier8`**).
 >
 > **Consequence for Forward Scalar `lch_fft_scalar_gf32(Q_b, T, shift)` starting from $`Q_b \in \mathbb{F}_{2^{16}}[y]`$:**  
-> Forward LCH runs **top-down** ($`r = t-1`$ down to $`0`$). Therefore, for **every stage $`r > h - 16`$**, all twiddles AND all intermediate values remain **100% inside $`\mathbb{F}_{2^{16}}`$** (`uint16_t`)!  
+> Forward LCH runs **top-down** ($`r = t-1`$ down to $`0`$). Therefore, for **every stage $`r \gt h - 16`$**, all twiddles AND all intermediate values remain **100% inside $`\mathbb{F}_{2^{16}}`$** (`uint16_t`)!  
 > - For **`blk = 1`** ($`h = 16`$, `T = 65536` — covering `K = 50,000` and `K = 65,536` at `5%` & `50%` loss): **7 stages are `GF8` × `GF16`, 8 stages are `GF16` × `GF16`, and ONLY the single final stage `r = 0` widens `GF16` -> `GF32` via `GF32 × GF16` (2 `gf16_mul_log`s — ZERO full `gf32_mul`s!!)** Total time in pure portable scalar C++: **`~0.43 ms`** per `65,536`-pt FFT!
 > - For **`blk = 2, 3`** ($`h = 17`$): 6 `GF8` stages + 8 `GF16` stages + 1 widening `GF32 × GF16` stage (`r = 1`) + 1 full `GF32` stage (`r = 0`) = **`~0.65 ms`**!
 
@@ -79,12 +79,12 @@ Because $`(h_b \oplus \omega_u) \oplus (h_b \oplus \omega_v) = \omega_u \oplus \
 1. **Self Evaluation ($`R'_b`$ on $`U_b`$, $`Q_b`$ off $`U_b`$):**  
    - If $`c_b == 0`$: $`Q_b \equiv 1`$ (skip).
    - If $`c_b == T`$ (**Full-Coset Edge Case**): $`Q_b(y) = s_t(y)`$, so $`R'_b(h_b \oplus \omega_u) \equiv 1`$, and for any other block shift $`d \notin V_t`$, $`Q_b(d \oplus \omega_m) = s_t(d)`$ (**computed in `GF32` via `eval_s_gf32(t, d)`**, NEVER `eval_s_gf16`, which returns `0` when $`t = 16`$!). Zero FWHTs, zero IFFTs, zero FFTs!
-   - If $`0 < c_b < T`$: Run **one** zero-shift `eval_locator_gf16_fwht(mask_b, T, /*shift=*/0)` reusing a single shared normalized zero-shift kernel $`\widehat{K}_0`$.
+   - If $`0 \lt c_b \lt T`$: Run **one** zero-shift `eval_locator_gf16_fwht(mask_b, T, /*shift=*/0)` reusing a single shared normalized zero-shift kernel $`\widehat{K}_0`$.
      - For $`u \in U_b`$, output holds $`Q'_b(\omega_u) = R'_b(h_b \oplus \omega_u) \in \mathbb{F}_{2^{16}}`$. **Save derivatives immediately.**
      - For $`u \notin U_b`$, output holds $`Q_b(\omega_u) \in \mathbb{F}_{2^{16}}`$.
 2. **Interpolation in $`\mathbb{F}_{2^{16}}`$:**  
    - **MANDATORY TRAP GUARD #1:** **Zero every occupied slot $`u \in U_b`$** before running `lch_ifft_scalar_gf16(q_poly16, T, 0)`! The raw FWHT holds derivatives on roots; forgetting to zero $`U_b`$ interpolates the wrong polynomial.
-   - Because $`\deg Q_b = c_b < T`$, `lch_ifft_scalar_gf16` recovers the exact novel-basis coefficients of $`Q_b(y)`$ in $`\mathbb{F}_{2^{16}}`$.
+   - Because $`\deg Q_b = c_b \lt T`$, `lch_ifft_scalar_gf16` recovers the exact novel-basis coefficients of $`Q_b(y)`$ in $`\mathbb{F}_{2^{16}}`$.
 3. **Cross-Block Evaluation in $`\mathbb{F}_{2^{32}}`$:**  
    - **MANDATORY TRAP GUARD #2:** NEVER narrow $`h_a \oplus h_b`$ to 16 bits! Always pass the full 32-bit `uint32_t rel_shift = h_a ^ h_b` to `lch_fft_scalar_gf32_from_gf16(q_poly16, out32, T, rel_shift)`:
      - `R_b` on Block 0 ($`\omega_m \in V_t`$): evaluate $`Q_b`$ at `rel_shift = h_b`.
@@ -95,7 +95,7 @@ Because $`(h_b \oplus \omega_u) \oplus (h_b \oplus \omega_v) = \omega_u \oplus \
 4. **Cost Gate (Small $`e_0`$ Guard):**  
    - Dispatch before building `r_tree` using **all selected repairs** to check $`B \in \{1, 2\}`$.
    - At $`T = 65,536, e_0 = 32,671`$ (`50%`, `B = 1`): 2 shifted subfield-collapsed FFTs take `~0.9 ms` (`1.05M` mostly `GF8`/`GF16` muls) vs `4.97M` `GF32` muls for `r_tree` build alone (`~580 ms` total with deriv + 3 multipoint evals!).
-   - For very tiny $`e_0`$ (e.g. $`e_0 \le 256`$ or $`e_0 < T / 64`$ when $`B = 2`$ with high `h`), keep the `SubproductTree` fallback via a direct mul-cost comparison: `enable_1a = (B <= 2) && (e_0 >= std::max<uint32_t>(64u, T >> 6u))` (even at `5%` loss `e_0 = 3218`, `3218 > 1024`, so 1A fires and still beats `SubproductTree` by **>4×** once subfield-collapse is active!).
+   - For very tiny $`e_0`$ (e.g. $`e_0 \le 256`$ or $`e_0 \lt T / 64`$ when $`B = 2`$ with high `h`), keep the `SubproductTree` fallback via a direct mul-cost comparison: `enable_1a = (B <= 2) && (e_0 >= std::max<uint32_t>(64u, T >> 6u))` (even at `5%` loss `e_0 = 3218`, `3218 > 1024`, so 1A fires and still beats `SubproductTree` by **>4×** once subfield-collapse is active!).
    - Retain the existing complete-single-block shortcut (`fountain_decoder.cpp:3084`) and duplicate-coordinate rejection before building binary masks.
 
 ### 1.4 Theorem 1B: `T = 131,072 .. 262,144` (`C = 2, 4` `V_16`-Coset Decomposition)
@@ -282,7 +282,7 @@ Because Mode 2 emits repairs in **$`B_p = 16`$ keyed $`V_4`$-cosets** and burst 
 >
 > Consequently, **$`s_4(V_{15}) = V_{11}`$ (size `2,048`)** in **BOTH `GF16` and `GF32`**, and every Mode 2 source coset key $`b_c = s_4(\delta_c)`$ lies on a fixed `2,048`-point `V_11` quotient grid (`omega16_index(b_c) < 2048`)!
 
-For massive bursts ($`E \ge 512..4096`$, $`K_x \ge 32..256`$), replace Step 2's $`K_y \times K_x`$ matmul with **`SparsePayloadTree`** (`poly_trees.cpp:1586`) on the $`K_x`$ quotient roots $`\{a_m\}`$ (reusing 1 scalar tree across all 16 channels!), evaluate each degree-$`< K_x`$ numerator $`N_j(t)`$ on $`V_{11}`$ via `fft_targets` / size-2048 FFT, and notice **`F_A(b_c)` in $`r_c`$ CANCELS `1/F_A(b_c)` from the rational sum identically** when repair cosets are full!
+For massive bursts ($`E \ge 512..4096`$, $`K_x \ge 32..256`$), replace Step 2's $`K_y \times K_x`$ matmul with **`SparsePayloadTree`** (`poly_trees.cpp:1586`) on the $`K_x`$ quotient roots $`\{a_m\}`$ (reusing 1 scalar tree across all 16 channels!), evaluate each degree-$`\lt K_x`$ numerator $`N_j(t)`$ on $`V_{11}`$ via `fft_targets` / size-2048 FFT, and notice **`F_A(b_c)` in $`r_c`$ CANCELS `1/F_A(b_c)` from the rational sum identically** when repair cosets are full!
 
 | $`E`$ (Full Cosets) | Direct $`E^2`$ MACs | Fast-A Separate Scales | Fast-A Absorbed Scales (**Speedup**) | Fast-B `V_11` Quotient Tree (**Speedup**) |
 |---:|---:|---:|---:|---:|
@@ -301,7 +301,7 @@ For massive bursts ($`E \ge 512..4096`$, $`K_x \ge 32..256`$), replace Step 2's 
 
 In Experiment 5 (`bench/experiments/RESULTS.md:146`), Flat256 AVX2+GFNI throughput drops from **`1.07 GB/s`** (`W = 1024`) → **`0.55 GB/s`** (`W = 4096`) → **`0.16 GB/s`** (`W = 16384`, `add_source` p99 is only `0.42 us` while anchor rebuild p99.9 hits `807 us`!).
 - At `W = 16,384, S = 1408 B`, every 16 repairs `rebuild_coset_accum` (`stream_encoder.cpp:349`) walks all `64` committed `256`-chunks (`22 MiB` of `xform_planes`), calling `toggle_chunk_in_coset_slab` (`stream_encoder.cpp:244`).
-- Each `256`-chunk currently runs `fft_subcoset` (`256 -> 128 -> 64 -> 32 -> 16`) + separate `inv_sg` scaling = **`720` logical row reads/writes per chunk** (`256+128` + `3*(64+32+16)`). *(Cantor trap verified by Carbon `#164`: $`s_r(v_k) = 0`$ for $`k < r`$, NOT $`r < k`$, so $`h_i = \gamma \oplus \omega_{256i}`$ DOES vary across chunks.)*
+- Each `256`-chunk currently runs `fft_subcoset` (`256 -> 128 -> 64 -> 32 -> 16`) + separate `inv_sg` scaling = **`720` logical row reads/writes per chunk** (`256+128` + `3*(64+32+16)`). *(Cantor trap verified by Carbon `#164`: $`s_r(v_k) = 0`$ for $`k \lt r`$, NOT $`r \lt k`$, so $`h_i = \gamma \oplus \omega_{256i}`$ DOES vary across chunks.)*
 
 > **Theorem 4A (Single-Read Weighted `Flat256` Fold — Astra `#165`, Python-Verified for $`G \in \{16, 32, 64, 128, 256\}`$ in Both `GF16` & `GF32`):**  
 > Let a chunk of size $`G = 2^g`$ ($`4 \le g \le 8`$) have existing unshifted IFFT coefficients $`d_0, \dots, d_{G-1}`$ and shift $`h = \gamma \oplus \omega_{\text{base}}`$. Because $`s_i(h \oplus \omega_u) = s_i(h)`$ is constant across $`u \in [0, 16)`$ for all $`i \ge 4`$, factoring $`\bar{X}_{16t+j}(h \oplus \omega_u) = \bar{X}_j(h \oplus \omega_u) \prod_{i=4}^{g-1} s_i(h)^{t_{i-4}}`$ collapses all $`g - 4`$ upper folding stages AND the final $`s_g(h)^{-1}`$ division into **one single-read linear combination**:
@@ -326,7 +326,7 @@ Currently, `run_staircase_rref` (`stream_decoder.cpp:2098`) re-eliminates $`A_{m
    - If $`u \ne 0`$ with leading nonzero $`u_{c^*}`$: normalize $`\tilde{u} = u_{c^*}^{-1} u`$. Then **predict EVERY newly created singleton WITHOUT mutating `A_piv`:**
      - Column $`c^*`$ becomes a singleton iff $`\tilde{u}`$ has support $`\{c^*\}`$.
      - Existing pivot row $`r`$ becomes a singleton iff its free-column row $`A_{\text{piv}}[r, \text{FreeCols}]`$ is an exact scalar multiple of $`\tilde{u}`$ (namely $`A_{\text{piv}}[r, c^*] \cdot \tilde{u}`$), checked in $`O(\text{rank} \cdot f)`$!
-   - Run `verify_candidates_before_commit` on predicted singletons BEFORE mutating `A_piv` — giving **`O(1)` rollback** on `InvalidArgument`, and total burst scalar work $`\sum_{r=1}^{E} r(E - r) = \mathbf{E^3 / 6}`$ (`21.7×` / `85.7×` / `341.7×` reduction at $`E = 64 / 256 / 1024`$)! (For multi-row tentative batches $`b > 1`$, use Astra's preflighted scratch shadow of `A_piv`.)
+   - Run `verify_candidates_before_commit` on predicted singletons BEFORE mutating `A_piv` — giving **`O(1)` rollback** on `InvalidArgument`, and total burst scalar work $`\sum_{r=1}^{E} r(E - r) = \mathbf{E^3 / 6}`$ (`21.7×` / `85.7×` / `341.7×` reduction at $`E = 64 / 256 / 1024`$)! (For multi-row tentative batches $`b \gt 1`$, use Astra's preflighted scratch shadow of `A_piv`.)
    - **Late known source $`z_j = v`$:** Substitute into RHS and delete col $`j`$ in $`O(\text{rank})`$; if $`j`$ was a pivot column, remove its pivot row and reinsert the residual in $`O(\text{rank} \cdot f)`$.
    - **Strict Linear Memory Cap (`Workspace`-carved, zero heap):** Budget $`c \cdot W`$ cells ($`c = 64 \implies B = \min(1024, \lfloor \sqrt{cW} \rfloor) = 256`$ at $`W = 1024`$, $`1024`$ at $`W = 16384`$); larger components fall back cleanly to existing `run_staircase_rref`.
 
@@ -406,7 +406,7 @@ Astra `#165` proved a crucial structural fact: at `T = 65,536, m = 650`, `650` *
 | **Bostan–Lecerf–Schost (BLS) Transposed Multipoint Eval** | **DEFER** | Novel-basis reversal $`\ne`$ monomial reversal; requires monomial conversion for only ~`1.2–1.5×` paper speedup. Revisit only if scattered scalar locators remain >10% of wall time *after* Ranks #1 & #2 land. |
 | **Naive REF Backward-Taint Singleton Detection** | **REJECTED** | Disproved by `[1,1,1] + [0,1,1] -> [1,0,0]` cancellation counterexample. Use true committed RREF + read-only proportionality check (Rank #7). |
 | **Unconditional `C >= 8` (`T >= 524K`) Cross-Coset Locators** | **REJECTED** | Quadratic $`D(D-1)`$ cross-FFTs (`240` at `C=8`, `992` at `C=16`) lose to `SubproductTree` with 3-log `gf32_mul_log`. Cap 1B at `C <= 4` and cost-gate on $`e_0`$. |
-| **Future Wire-Protocol Option A: Theorem 5B In-Domain `[K, T)` Systematic RS for Non-Pow2 `K`** | **OPT-IN / v2 ONLY** | **Changes wire format** (not drop-in!). Emitting true degree-$`< K`$ systematic RS repairs on the $`T - K`$ unused `GF16` coordinates `[K, T)` (`15,536` slots at `K = 50,000`!) keeps `K = 50,000` **100% in single-block `GF(2^16)` Tier-2** up to **`31.1%` loss** (`4×–12×` faster!) with exact Swap-Ratio spillover ($`\lvert L_0\rvert  - \lvert R_{\text{out}}\rvert  = T - K`$) beyond `31.1%` (Python-verified bit-exact at `K=50, T=64`). |
+| **Future Wire-Protocol Option A: Theorem 5B In-Domain `[K, T)` Systematic RS for Non-Pow2 `K`** | **OPT-IN / v2 ONLY** | **Changes wire format** (not drop-in!). Emitting true degree-$`\lt K`$ systematic RS repairs on the $`T - K`$ unused `GF16` coordinates `[K, T)` (`15,536` slots at `K = 50,000`!) keeps `K = 50,000` **100% in single-block `GF(2^16)` Tier-2** up to **`31.1%` loss** (`4×–12×` faster!) with exact Swap-Ratio spillover ($`\lvert L_0\rvert  - \lvert R_{\text{out}}\rvert  = T - K`$) beyond `31.1%` (Python-verified bit-exact at `K=50, T=64`). |
 | **Future Wire-Protocol Option B: `V_8` Super-Coset `StreamEncoder` Schedule (Carbon `#164`)** | **RESEARCH / OPT-IN** | Stepping 16 consecutive `batch_id`s across the 16 $`V_4`$-subcosets of a keyed $`V_8`$-coset reduces `StreamEncoder` rebuilds **`8×–10×`** at `W = 16,384` (zero decoder changes, same `RepairHeader`), **provided** Exp 1 confirms `+0` overhead stall rate remains acceptable with `B_p = 256` spans. |
 
 ---

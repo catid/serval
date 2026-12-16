@@ -106,7 +106,7 @@ Notation follows [math.md](../math.md):
 - On those grids, stages 8 and above lie in $`\mathbb{F}_{2^8}`$, because $`s_8(V_{16}) = V_8`$. On larger grids this fails: for example $`s_8(v_{16}) = \mathtt{0x0100}`$.
 - On those same grids ($`n \le 2^{16}`$), only two kinds of product multiply in $`\mathbb{F}_{2^{32}}`$: the leaf products (degree 8 or less) and two pointwise products per frequency per internal node. At $`n = 131{,}072`$, the stage-0 butterfly at base 65,536 already has twiddle $`\mathtt{0x10000}`$, outside $`\mathbb{F}_{2^{16}}`$.
 
-**Shortened Lagrange with root-spectrum bypass (Report B, upgrade U2).** Serval treats the shortened positions as zeros: $`P(\omega_j) = 0`$ for $`j \in [K, T)`$, with $`G = T - K \le K - 1`$. Then $`P = D_G \cdot Q`$, with $`\deg Q < K`$, where
+**Shortened Lagrange with root-spectrum bypass (Report B, upgrade U2).** Serval treats the shortened positions as zeros: $`P(\omega_j) = 0`$ for $`j \in [K, T)`$, with $`G = T - K \le K - 1`$. Then $`P = D_G \cdot Q`$, with $`\deg Q \lt K`$, where
 
 ```math
 D_G(x) = \prod_{j=K}^{T-1} (x \oplus \omega_j).
@@ -220,7 +220,7 @@ Moving it to twiddle $`w_2`$ in place takes one differential butterfly:
   - Block 1's root, left-child and right-child twiddles are $`(188, 92, 224)`$.
   - A fresh transform under block 1 gives the correct $`(176, 12, 237, 80)`$. Applying the root differential to the expanded state and then changing the child twiddles gives the wrong $`(13, 177, 237, 80)`$.
 - **The exact rule.** Restore the expanded non-root outer levels bottom-up, then retwiddle the root.
-  - With $`d = \log_2 M - 8`$ for $`M > 256`$, a block wrap costs at most $`(2d - 1) M / 2`$ outer pairs: restoring $`d - 1`$ levels, one root change, and re-expanding $`d - 1`$ levels.
+  - With $`d = \log_2 M - 8`$ for $`M \gt 256`$, a block wrap costs at most $`(2d - 1) M / 2`$ outer pairs: restoring $`d - 1`$ levels, one root change, and re-expanding $`d - 1`$ levels.
   - It costs nothing within a block, and at $`M = 65{,}536`$ there are no block wraps. The ordinary traversal and epoch-rebase work remain in both cases.
 - **Report A's result.** Deleting `dfs_dual_` cuts persistent workspace by 1.00 GiB at `K = 16,384`, `S = 64 KiB` (3.01× → 2.01×). About 1 GiB of emission scratch is budgeted separately.
 - **Wave A plan (T4).** The current tests require three things:
@@ -259,17 +259,17 @@ The existing two-stage paired kernel already matches or beats standalone radix-8
 
 **Non-sparsity of the translation (Report B).** Take two different epochs $`E \ne F`$ and the shift $`\Delta b = \omega_{32}\big((E \oplus F) \ll 16\big)`$.
 
-- $`\Delta b`$ does not lie in $`V_{16}`$, whereas $`\ker s_j = V_j \subseteq V_{16}`$ for every $`j < 16`$.
+- $`\Delta b`$ does not lie in $`V_{16}`$, whereas $`\ker s_j = V_j \subseteq V_{16}`$ for every $`j \lt 16`$.
 - So none of the 16 translation multipliers $`s_j(\Delta b)`$ vanish, even under Gray-code epoch order.
 - When $`E \oplus F = 1`$, stages 9 to 15 do fall in $`\mathbb{F}_{2^8}`$.
-- More generally, for a step $`E \to E + 1`$ with $`c = \mathrm{ctz}(E + 1)`$, stages $`i > c`$ lie in $`\mathbb{F}_{2^{16}}`$ and stages $`i > c + 8`$ lie in $`\mathbb{F}_{2^8}`$. For example, $`E = 1 \to 2`$ has $`E \oplus F = 3`$, which leaves only stages 10 to 15 in $`\mathbb{F}_{2^8}`$.
+- More generally, for a step $`E \to E + 1`$ with $`c = \mathrm{ctz}(E + 1)`$, stages $`i \gt c`$ lie in $`\mathbb{F}_{2^{16}}`$ and stages $`i \gt c + 8`$ lie in $`\mathbb{F}_{2^8}`$. For example, $`E = 1 \to 2`$ has $`E \oplus F = 3`$, which leaves only stages 10 to 15 in $`\mathbb{F}_{2^8}`$.
 
 **Incremental tensor-split rebase (Report A, Theorem 3.1, upgrade U6).** Let $`T \le 65{,}536`$, $`\Delta_E = b_E \oplus b_{E+1}`$ and $`c = \mathrm{ctz}(E + 1)`$.
 
-- For every $`i > c`$, $`s_{16}(s_i(\Delta_E)) = s_{16+i}(\Delta_E) = 0`$.
+- For every $`i \gt c`$, $`s_{16}(s_i(\Delta_E)) = s_{16+i}(\Delta_E) = 0`$.
 - So $`U_{\Delta_E} = U^{(0..c)}_{\mathrm{lo}} \circ \big(D_{\mathrm{hi}}^{-1} Z_{\mathrm{hi}} D_{\mathrm{hi}}\big)`$, with $`D_{\mathrm{hi}}^{\pm 1}`$ running entirely in $`\mathbb{F}_{2^{16}}`$.
 - At $`c = 0`$, which covers half of all transitions, this costs 3.25 instead of 4.50 multiplies per byte.
-- With $`t = \log_2 T`$, only stages $`0 \le i < t`$ exist, so the number of full-width stages is $`\min(t, c + 1)`$. The low set is $`i \le \min(c, t - 1)`$ and the high set is $`c < i < t`$.
+- With $`t = \log_2 T`$, only stages $`0 \le i \lt t`$ exist, so the number of full-width stages is $`\min(t, c + 1)`$. The low set is $`i \le \min(c, t - 1)`$ and the high set is $`c \lt i \lt t`$.
 - Averaged over all 65,535 transitions, that count is 1.99976 at $`T = 65{,}536`$ (where it equals $`c + 1`$) and 1.99969 at $`T = 16{,}384`$.
 
 Measurements:
@@ -302,7 +302,7 @@ The algorithmic fix is upgrade U13: a fused `encode_and_emit` working on 64-byte
 **Power-of-two chunk cap (Report B, upgrade U10).**
 
 - **Today (`625a433`).** `max_chunk_size` must be a power of two in `[16, 256]`, and its default is 256, so an explicit 256 cannot be told apart from the default.
-  - The encoder uses 16-packet chunks when `W` is 128 or less, and $`\min(\text{cap}, \mathrm{floor\_pow2}(W/2))`$ when $`128 < W < 512`$ (128 at `W = 256`).
+  - The encoder uses 16-packet chunks when `W` is 128 or less, and $`\min(\text{cap}, \mathrm{floor\_pow2}(W/2))`$ when $`128 \lt W \lt 512`$ (128 at `W = 256`).
   - The decoder uses $`\min(\text{cap}, \mathrm{floor\_pow2}(W))`$, which is 256 at `W = 256`.
 - **Proposal.** On every valid `GF(2^16)` configuration, additionally cap chunks at $`\max(64, \mathrm{floor\_pow2}(W/4))`$, keeping the existing clamps. At `W = 256` and the default cap of 256, this moves the encoder from 128 to 64 and the decoder from 256 to 64. For `W` of 1,024 or more, nothing changes.
 - **Rationale.** Under independent 10% loss at `W = 256`, an intact 256-packet chunk has probability $`0.9^{256} \approx 1.9 \times 10^{-12}`$. That motivates smaller chunks but is not a performance guarantee.
@@ -323,8 +323,8 @@ The algorithmic fix is upgrade U13: a fused `encode_and_emit` working on 64-byte
 Then:
 
 1. Writing $`N_i = I_i \oplus X_i H_i`$ turns the condition $`R N_1 \equiv L N_2 \pmod{C}`$ into $`H_1 \oplus G H_2 \equiv B \pmod{C}`$. Here $`G = L X_2 / (R X_1) \bmod C`$ and $`B = (L I_2 \oplus R I_1) / (R X_1) \bmod C`$.
-2. Label the windows so that $`h_2 \le h_1`$, exchanging all window labels if necessary. Equivalently, when $`h_1 < h_2`$, solve the same system with $`(G^{-1},\, G^{-1} B,\, H_1,\, h_1)`$ in place of $`(G,\, B,\, H_2,\, h_2)`$.
-3. Take degree-below-$`c`$ representatives of $`G`$ and $`B`$, and define $`g_k = [z^{-k-1}]\,(G / C)`$ and $`b_k = [z^{-k-1}]\,(B / C)`$, the Laurent coefficients at infinity. With $`(H_2)_j`$ the ascending monomial coefficients of $`H_2`$, they form a scalar Hankel system of order $`h = h_2`$ with the same nullity, for $`0 \le i < h`$:
+2. Label the windows so that $`h_2 \le h_1`$, exchanging all window labels if necessary. Equivalently, when $`h_1 \lt h_2`$, solve the same system with $`(G^{-1},\, G^{-1} B,\, H_1,\, h_1)`$ in place of $`(G,\, B,\, H_2,\, h_2)`$.
+3. Take degree-below-$`c`$ representatives of $`G`$ and $`B`$, and define $`g_k = [z^{-k-1}]\,(G / C)`$ and $`b_k = [z^{-k-1}]\,(B / C)`$, the Laurent coefficients at infinity. With $`(H_2)_j`$ the ascending monomial coefficients of $`H_2`$, they form a scalar Hankel system of order $`h = h_2`$ with the same nullity, for $`0 \le i \lt h`$:
 
 ```math
 \sum_{j=0}^{h-1} g_{i+j}\,(H_2)_j = b_i .
@@ -339,7 +339,7 @@ Then:
 
   On a singular system, keep the existing residual consistency check.
 
-**`GF(2^32)` parities from `V_5` minus `V_4` (Report A, Theorem 4.2; deferred).** Choose every chunk coefficient $`c_m`$ in $`V_5 \setminus V_4`$. Its Cantor index then satisfies $`16 \le \mathrm{index}(c_m) < 32`$: bit 4 is set and all higher bits are clear, since bit 4 alone would also admit, for example, `0x30`. Equivalently, bit 20 of the coordinate index of $`c_m v \oplus z`$ is set and all higher bits are clear. The parity points then lie in $`(V_5 \setminus V_4)\,v \oplus V_{16}`$.
+**`GF(2^32)` parities from `V_5` minus `V_4` (Report A, Theorem 4.2; deferred).** Choose every chunk coefficient $`c_m`$ in $`V_5 \setminus V_4`$. Its Cantor index then satisfies $`16 \le \mathrm{index}(c_m) \lt 32`$: bit 4 is set and all higher bits are clear, since bit 4 alone would also admit, for example, `0x30`. Equivalently, bit 20 of the coordinate index of $`c_m v \oplus z`$ is set and all higher bits are clear. The parity points then lie in $`(V_5 \setminus V_4)\,v \oplus V_{16}`$.
 
 - **Stage collapse.** Report A described seven of eight fold stages collapsing to $`\mathbb{F}_{2^{16}}`$. Astra's check found fewer. For $`c = \omega_{16} = \mathtt{0xae}`$ and $`x = c v`$, the upper 16-bit limbs of $`s_0(x), \dots, s_7(x)`$ are `ae, 0c, 5c, bc, 01, 00, 00, 00`. Only stages 5–7 lie in $`\mathbb{F}_{2^{16}}`$: three of the four stages (4–7) used by the 256-to-16 fold.
 - **Measured speedup.** The prototype reported a 1.25× faster $`\mathbb{F}_{2^{32}}`$ fold. The exact operation measured still needs to be identified.
@@ -402,7 +402,7 @@ For $`S \le 3`$, at most $`2^{24} - 1`$ repairs are possible. So for $`K \ge 2`$
 
 ### 2.7 Non-Power-of-Two Quotient Factoring and Online Arrival Decode
 
-**Wire-exact dyadic quotient factoring (Report A, Theorem 6.1, upgrade U7).** The theorem covers $`K = 2^p + 2^q`$ with $`q < p`$. A general $`K`$ decomposes into $`\mathrm{popcount}(K)`$ dyadic cosets (for example $`7 = 4 + 2 + 1`$) and needs either that general decomposition or the existing path. For the two-coset case, write the occupied prefix as $`U = V_p \sqcup (v_p \oplus V_q)`$, with vanishing polynomial $`W(x) = s_p(x)\, s_q(x \oplus v_p)`$ and $`W' = s_p \oplus s_q(\cdot \oplus v_p)`$. Factor the codeword polynomial as $`P(x) = D_{[\lvert U \rvert, T)}(x)\, F_0(x)`$. Report A's two-coset Swap-Ratio decode then recovers $`F_0`$ from unchanged V1 packets, where $`F_0(a) = P(a) / D_{[K, T)}(a)`$. The sets involved are:
+**Wire-exact dyadic quotient factoring (Report A, Theorem 6.1, upgrade U7).** The theorem covers $`K = 2^p + 2^q`$ with $`q \lt p`$. A general $`K`$ decomposes into $`\mathrm{popcount}(K)`$ dyadic cosets (for example $`7 = 4 + 2 + 1`$) and needs either that general decomposition or the existing path. For the two-coset case, write the occupied prefix as $`U = V_p \sqcup (v_p \oplus V_q)`$, with vanishing polynomial $`W(x) = s_p(x)\, s_q(x \oplus v_p)`$ and $`W' = s_p \oplus s_q(\cdot \oplus v_p)`$. Factor the codeword polynomial as $`P(x) = D_{[\lvert U \rvert, T)}(x)\, F_0(x)`$. Report A's two-coset Swap-Ratio decode then recovers $`F_0`$ from unchanged V1 packets, where $`F_0(a) = P(a) / D_{[K, T)}(a)`$. The sets involved are:
 
 - $`D \subset U`$, the field points of the erased sources;
 - $`M = U \setminus D`$, the surviving source points;
@@ -540,7 +540,7 @@ Track W-1 replaces the cold single-repair path of the Mode 1 encoder with kernel
 
 **Cand 1b, the single-point fold.** Splitting $`P = P_{\mathrm{lo}} \oplus s_{n-1} P_{\mathrm{hi}}`$ at the top stage and recursing gives $`P(x)`$ from $`2^n - 1`$ steps of the form $`a \oplus w_s b`$. That is the same multiply count as one aligned coset of size 1 in [Ch 2 §3.4](math/02-additive-fft-calculus.md#34-subtree-skipping-evaluation-and-dense-subtree-promotion), but the intermediate values live in a carry stack of at most 22 strips in L1 instead of $`T/2`$ scratch rows.
 
-**Cand 2, row splitting.** Write a coefficient index as $`k = a 2^m + j`$ with $`j < 2^m`$. The low and high bits select disjoint factors of $`\bar{X}_k`$, and $`s_{m+b} = s_b \circ s_m`$, so
+**Cand 2, row splitting.** Write a coefficient index as $`k = a 2^m + j`$ with $`j \lt 2^m`$. The low and high bits select disjoint factors of $`\bar{X}_k`$, and $`s_{m+b} = s_b \circ s_m`$, so
 
 ```math
 \bar{X}_{a 2^m + j}(x) = \bar{X}_j(x)\, \bar{X}_a\big(s_m(x)\big), \qquad P(x) = \bigoplus_{a} \bar{X}_a\big(s_m(x)\big)\, P_a(x),
@@ -548,7 +548,7 @@ Track W-1 replaces the cold single-repair path of the Mode 1 encoder with kernel
 
 where $`P_a`$ is the polynomial formed by rows $`[a 2^m, (a+1) 2^m)`$. Each chunk is an independent single-point evaluation, scaled by $`\prod_{b : a_b = 1} w_{m+b}`$. With a thread pool, the encoder splits wide planes into column slabs and uses at most 16 row chunks when a plane is at most 384 bytes. The same identity blocks large polynomials into L2-sized row groups on one thread.
 
-**Cand 1d, the shortened contraction.** For $`K < T`$ the encoder's polynomial interpolates the source packets with zeros at the shortened positions $`[K, T)`$. Let $`p = n - 1`$, $`h = 2^p`$, and let $`Q = 2^q`$ be the smallest power of two with $`K \le h + Q`$. When $`Q \le T/4`$,
+**Cand 1d, the shortened contraction.** For $`K \lt T`$ the encoder's polynomial interpolates the source packets with zeros at the shortened positions $`[K, T)`$. Let $`p = n - 1`$, $`h = 2^p`$, and let $`Q = 2^q`$ be the smallest power of two with $`K \le h + Q`$. When $`Q \le T/4`$,
 
 ```math
 P(x) = (1 \oplus w_p)\, P_{\mathrm{lo}}(x) \oplus \gamma\, R_{\mathrm{tail}}(x), \qquad \gamma = w_p \prod_{s=q}^{p-1} \big(1 \oplus s_s(v_p) \oplus w_s\big),
@@ -556,11 +556,11 @@ P(x) = (1 \oplus w_p)\, P_{\mathrm{lo}}(x) \oplus \gamma\, R_{\mathrm{tail}}(x),
 
 where $`P_{\mathrm{lo}}`$ has the coefficients $`c_0, \dots, c_{h-1}`$ and $`R_{\mathrm{tail}}`$ has the $`Q`$ coefficients $`c_{h-Q+k} \oplus c_{2h-Q+k}`$. Only $`h + Q`$ rows are read; rows $`[h, 2h - Q)`$ are never touched.
 
-*Proof.* Let $`R = P_{\mathrm{lo}} \oplus P_{\mathrm{hi}}`$, of degree below $`h`$. On the upper half $`v_p \oplus V_p`$ we have $`s_p = 1`$, so $`P = R`$ there. The shortened positions $`h + Q \le i < 2h`$ give $`P(v_p \oplus \omega_j) = 0`$ for $`Q \le j < h`$, so $`R`$ vanishes on $`v_p \oplus (V_p \setminus V_q)`$. That set is the disjoint union of the cosets $`v_p \oplus v_s \oplus V_s`$ for $`q \le s < p`$, each of which is the zero set of $`s_s(x \oplus v_p \oplus v_s) = w_s \oplus s_s(v_p) \oplus 1`$ (linearity and $`s_s(v_s) = 1`$). Hence $`R = L \tilde{R}`$, where $`L = \prod_{s=q}^{p-1} (w_s \oplus s_s(v_p) \oplus 1)`$ and $`\deg \tilde{R} < Q`$. Expanding $`L`$ gives $`\bar{X}_{h-Q}`$ plus terms $`\bar{X}_m`$ whose index $`m`$ uses only bits $`q, \dots, p - 1`$. Multiplying by $`\bar{X}_k`$, $`k < Q`$, uses disjoint bits, so the top $`Q`$ coefficients of $`R`$ are exactly those of $`\tilde{R}`$, which is $`R_{\mathrm{tail}}`$. Finally, $`P = P_{\mathrm{lo}} \oplus w_p (P_{\mathrm{lo}} \oplus R) = (1 \oplus w_p) P_{\mathrm{lo}} \oplus w_p L R_{\mathrm{tail}}`$. ■
+*Proof.* Let $`R = P_{\mathrm{lo}} \oplus P_{\mathrm{hi}}`$, of degree below $`h`$. On the upper half $`v_p \oplus V_p`$ we have $`s_p = 1`$, so $`P = R`$ there. The shortened positions $`h + Q \le i \lt 2h`$ give $`P(v_p \oplus \omega_j) = 0`$ for $`Q \le j \lt h`$, so $`R`$ vanishes on $`v_p \oplus (V_p \setminus V_q)`$. That set is the disjoint union of the cosets $`v_p \oplus v_s \oplus V_s`$ for $`q \le s \lt p`$, each of which is the zero set of $`s_s(x \oplus v_p \oplus v_s) = w_s \oplus s_s(v_p) \oplus 1`$ (linearity and $`s_s(v_s) = 1`$). Hence $`R = L \tilde{R}`$, where $`L = \prod_{s=q}^{p-1} (w_s \oplus s_s(v_p) \oplus 1)`$ and $`\deg \tilde{R} \lt Q`$. Expanding $`L`$ gives $`\bar{X}_{h-Q}`$ plus terms $`\bar{X}_m`$ whose index $`m`$ uses only bits $`q, \dots, p - 1`$. Multiplying by $`\bar{X}_k`$, $`k \lt Q`$, uses disjoint bits, so the top $`Q`$ coefficients of $`R`$ are exactly those of $`\tilde{R}`$, which is $`R_{\mathrm{tail}}`$. Finally, $`P = P_{\mathrm{lo}} \oplus w_p (P_{\mathrm{lo}} \oplus R) = (1 \oplus w_p) P_{\mathrm{lo}} \oplus w_p L R_{\mathrm{tail}}`$. ■
 
 The contraction needs the unrebased polynomial; rebased `epoch_dual_` slabs and row-split chunks evaluate all rows. For the sub-coset kernel (Cand P5, at most 16 outputs) the contraction applies when the sub-coset has at most $`Q`$ points.
 
-**Low in-epoch offsets.** If $`u = \mathrm{coord} \bmod 2^{16}`$ satisfies $`u < 2^d`$, then $`\omega_u \in V_d`$ and $`s_j(\omega_u) = s_{j-d}(s_d(\omega_u)) = 0`$ for $`j \ge d`$, so every $`\bar{X}_k`$ with $`k \ge 2^d`$ vanishes at $`\omega_u`$. A single repair at in-epoch offset $`u > 0`$ therefore reads only $`\min(M, 2^{\lfloor \log_2 u \rfloor + 1})`$ rows of the epoch-rebased planes, where $`M = \min(T, 65{,}536)`$; at $`u = 0`$ it copies row 0.
+**Low in-epoch offsets.** If $`u = \mathrm{coord} \bmod 2^{16}`$ satisfies $`u \lt 2^d`$, then $`\omega_u \in V_d`$ and $`s_j(\omega_u) = s_{j-d}(s_d(\omega_u)) = 0`$ for $`j \ge d`$, so every $`\bar{X}_k`$ with $`k \ge 2^d`$ vanishes at $`\omega_u`$. A single repair at in-epoch offset $`u \gt 0`$ therefore reads only $`\min(M, 2^{\lfloor \log_2 u \rfloor + 1})`$ rows of the epoch-rebased planes, where $`M = \min(T, 65{,}536)`$; at $`u = 0`$ it copies row 0.
 
 **Measured: isolated random `emit_repair`** (hooks-off probe, Tier 3, coordinate near $`10^9`$, `S = 1,408 B`, µs per repair). The `const` overloads read only the immutable planes; "8T single call" is the `ParallelForFn` overload; "8T shared `const`" is eight threads each making single-thread `const` calls on one encoder, reported as the effective time per repair across all eight.
 
@@ -605,13 +605,13 @@ Against the CSVs committed at `c1c04e1`, Wave C-3 one-thread 99% decode at `S = 
 
 ### 6.3 Mode 2 Encoder Fold (Track W-3)
 
-**Shifted-origin fold ("Theorem 4A").** [Theorem 5.2 (Ch 7 §5.3)](math/07-mode2-causal-streaming.md#53-theorem-52-the-single-read-weighted-fold) folds one chunk at a time. Place a chunk of $`G = 2^g`$ sources at offset $`\delta`$ (a multiple of $`G`$) inside an aligned super-block of $`B`$ sources with origin $`o_B`$, and take its inverse transform $`\hat{D}`$ at shift $`\omega_{\delta}`$, so that $`\hat{D}(\omega_{\delta} \oplus \omega_t) = D_t`$. For a repair coset with $`h_B = \gamma_m \oplus o_B`$ and $`h_c = h_B \oplus \omega_{\delta}`$, Lagrange interpolation over $`\omega_{\delta} \oplus V_g`$ (vanishing polynomial $`s_g(x \oplus \omega_{\delta})`$, derivative 1) and $`s_i(h_B \oplus \omega_u) = s_i(h_B)`$ for $`i \ge 4`$, $`u < 16`$ give
+**Shifted-origin fold ("Theorem 4A").** [Theorem 5.2 (Ch 7 §5.3)](math/07-mode2-causal-streaming.md#53-theorem-52-the-single-read-weighted-fold) folds one chunk at a time. Place a chunk of $`G = 2^g`$ sources at offset $`\delta`$ (a multiple of $`G`$) inside an aligned super-block of $`B`$ sources with origin $`o_B`$, and take its inverse transform $`\hat{D}`$ at shift $`\omega_{\delta}`$, so that $`\hat{D}(\omega_{\delta} \oplus \omega_t) = D_t`$. For a repair coset with $`h_B = \gamma_m \oplus o_B`$ and $`h_c = h_B \oplus \omega_{\delta}`$, Lagrange interpolation over $`\omega_{\delta} \oplus V_g`$ (vanishing polynomial $`s_g(x \oplus \omega_{\delta})`$, derivative 1) and $`s_i(h_B \oplus \omega_u) = s_i(h_B)`$ for $`i \ge 4`$, $`u \lt 16`$ give
 
 ```math
 \bigoplus_{i=0}^{2^g - 1} \frac{D_i}{Z_u \oplus \omega_{\delta} \oplus \omega_i} = \bigoplus_{j=0}^{15} p_j\, \bar{X}_j(Z_u), \qquad p_j = \bigoplus_{t=0}^{2^{g-4}-1} \lambda_t\, \hat{d}_{16t+j}, \qquad \lambda_t = s_g(h_c)^{-1} \prod_{r=0}^{g-5} s_{4+r}(h_B)^{t_r},
 ```
 
-with $`4 \le g \le 8`$, $`0 \le i < 2^g`$, $`0 \le t < 2^{g-4}`$ ($`t_r`$ its bits), $`0 \le u < 16`$ and $`Z_u = h_B \oplus \omega_u`$. The final 16-point transform is at shift $`h_B`$ for every chunk of the super-block. That is what lets the encoder fuse them.
+with $`4 \le g \le 8`$, $`0 \le i \lt 2^g`$, $`0 \le t \lt 2^{g-4}`$ ($`t_r`$ its bits), $`0 \le u \lt 16`$ and $`Z_u = h_B \oplus \omega_u`$. The final 16-point transform is at shift $`h_B`$ for every chunk of the super-block. That is what lets the encoder fuse them.
 
 - **`W3-E`, fused super-block fold.** The $`p_j`$ of all chunks in a contiguous run inside one super-block add up before the transform, so a run costs one matrix product of (anchors × 16-row groups) and one 16-point transform per anchor.
 - **`W3-ZM`, zero merge.** Taking $`g = 4`$ for every leaf removes all merge butterflies: each 16-row leaf $`u`$ is transformed alone at shift $`\omega_{16u}`$, and its weight is $`1 / s_4(h_B \oplus \omega_{16u}) = 1 / (s_4(h_B) \oplus s_4(\omega_{16u}))`$ by linearity. Since $`s_4(\omega_{16u})`$ is a byte, the same 16-entry offset table serves $`\mathbb{F}_{2^{16}}`$ and $`\mathbb{F}_{2^{32}}`$, and all weights of a run come from one batched inversion. The encoder uses this on one thread and merges to full chunk size when it has a thread pool.
@@ -644,7 +644,7 @@ Throughput is sequential 256-repair batches on one thread. The workspace column 
 
 **Exact transform-cache slots (`A1_fast_GO`, retired Wave C-2.5 history).** In Wave C-2.5, the Mode 2 decoder cached the transformed $`\tilde{d}`$ of whole $`g_{\max}`$-row chunks and sized the cache to the window, $`\lfloor W / g_{\max} \rfloor + 2`$ slots (6 at $`W = 1024`$, 18 at $`W = 4096`$, against 4 and 16 before). That cache sizing was subsequently superseded in Wave D `4B.4` (§7.1) by the zero-slot global rolling survivor polynomial $`Q_\gamma(X)`$ for `W >= 1,024` with `plane_stride <= 8,192 B` (`chunk_cache_slots = 0`, as do tiny-direct configs with `W <= 128` and `stream_plane_bytes <= 64`; remaining smaller-window / jumbo configs use `8`, `12`, or `clamp(W / g_max + 12, 16, 80)` slots). Indexing modulo a non-power-of-two slot count $`d`$ used $`r = \lfloor (2^{64} - 1)/d \rfloor`$ to compute $`q = \lfloor i r / 2^{64} \rfloor`$ with one 64 × 64 → 128-bit multiply and then $`i - qd`$, corrected by at most one subtraction of $`d`$.
 
-*Proof that one correction suffices.* Write $`2^{64} - 1 = rd + e`$ with $`0 \le e < d`$. Then $`i r / 2^{64} = i/d - i(1 + e)/(d\, 2^{64})`$, and for $`i < 2^{64}`$ the subtracted term lies in $`[0, 1)`$. So $`q \in \{\lfloor i/d \rfloor - 1, \lfloor i/d \rfloor\}`$ and $`0 \le i - qd < 2d`$ for every 64-bit index. ■
+*Proof that one correction suffices.* Write $`2^{64} - 1 = rd + e`$ with $`0 \le e \lt d`$. Then $`i r / 2^{64} = i/d - i(1 + e)/(d\, 2^{64})`$, and for $`i \lt 2^{64}`$ the subtracted term lies in $`[0, 1)`$. So $`q \in \{\lfloor i/d \rfloor - 1, \lfloor i/d \rfloor\}`$ and $`0 \le i - qd \lt 2d`$ for every 64-bit index. ■
 
 ### 6.5 Tiny Windows, Frames and the C ABI (Track W-5)
 

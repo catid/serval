@@ -24,9 +24,9 @@ For v1 Mode 2, an unmasked common-support Cauchy block is MDS when repair and so
 
 ### 1.2 Polynomial Evaluation and the Exact-MDS Rateless Guarantee
 
-A classical $`(N, K)`$ Reed–Solomon code ([Reed & Solomon, 1960](08-calibration-references-and-map.md#ref-rs1960)) interpolates a unique polynomial $`P \in \mathbb{F}[x]_{< K}`$ over distinct evaluation points $`\xi_0, \dots, \xi_{N-1}`$.
+A classical $`(N, K)`$ Reed–Solomon code ([Reed & Solomon, 1960](08-calibration-references-and-map.md#ref-rs1960)) interpolates a unique polynomial $`P \in \mathbb{F}[x]_{\lt K}`$ over distinct evaluation points $`\xi_0, \dots, \xi_{N-1}`$.
 
-**v1 Mode 1 code polynomial.** Let $`T = \mathrm{next\_pow2}(K)`$ ($`1 \le K \le 2^{24} - 1`$). The code polynomial $`P \in \mathbb{F}_{2^{32}}[x]`$ is the unique polynomial of degree $`< T`$ satisfying:
+**v1 Mode 1 code polynomial.** Let $`T = \mathrm{next\_pow2}(K)`$ ($`1 \le K \le 2^{24} - 1`$). The code polynomial $`P \in \mathbb{F}_{2^{32}}[x]`$ is the unique polynomial of degree $`\lt T`$ satisfying:
 
 ```math
 P(\omega_k) = D_k \quad (0 \le k < K), \qquad P(\omega_m) = 0 \quad (K \le m < T).
@@ -36,7 +36,7 @@ Source packet $`k`$ is $`D_k`$; repair ordinal $`r \ge 0`$ evaluates $`P(\omega_
 
 **Theorem 1.1 (Shortened Exact-MDS Factorization, v1 Mode 1).** *Let $`G = \{\omega_K, \dots, \omega_{T-1}\}`$ and $`D_G(x) = \prod_{g \in G}(x \oplus g)`$. Then:*
 
-1. $`P(x) = D_G(x) F_0(x)`$ *for a unique $`F_0`$ of degree $`< K`$, so on each unrestricted field lane v1 Mode 1 is an ambient GRS code of dimension $`K`$ with column multipliers $`D_G(x_i)`$. Restricting messages to byte-plane values preserves recovery from any $`K`$ valid packets.*
+1. $`P(x) = D_G(x) F_0(x)`$ *for a unique $`F_0`$ of degree $`\lt K`$, so on each unrestricted field lane v1 Mode 1 is an ambient GRS code of dimension $`K`$ with column multipliers $`D_G(x_i)`$. Restricting messages to byte-plane values preserves recovery from any $`K`$ valid packets.*
 2. $`D_G`$ *factors into $`\mathrm{popcount}(T - K) \le t`$ affine linearized polynomials over the maximal aligned dyadic blocks $`[c, c + 2^j)`$ partitioning $`[K, T)`$:*
 
 ```math
@@ -45,14 +45,14 @@ D_G(x) = \prod_{\text{blocks } [c,\, c + 2^j)} \big(s_j(x) \oplus s_j(\omega_c)\
 
 3. *Any $`K`$ distinct valid packets — sources in $`[0, K)`$ and repairs anywhere in $`[T, 2^{32})`$ — determine $`D_0, \dots, D_{K-1}`$ uniquely (`0` rank-failure probability).*
 
-**Proof.** (1) $`P`$ vanishes on $`G`$, so $`D_G \mid P`$ and $`\deg F_0 < K`$. (2) By $`\mathbb{F}_2`$-linearity of $`\omega`$, each aligned block $`[c, c + 2^j)`$ maps to $`\omega_c \oplus V_j`$, whose monic vanishing polynomial is $`s_j(x \oplus \omega_c) = s_j(x) \oplus s_j(\omega_c)`$ (Theorem 2.1). (3) Every received index avoids $`G`$, so $`D_G(x_i) \ne 0`$; dividing out $`D_G(x_i)`$ fixes $`F_0`$ at $`K`$ distinct points, uniquely determining $`F_0`$ and $`P`$. $`\blacksquare`$
+**Proof.** (1) $`P`$ vanishes on $`G`$, so $`D_G \mid P`$ and $`\deg F_0 \lt K`$. (2) By $`\mathbb{F}_2`$-linearity of $`\omega`$, each aligned block $`[c, c + 2^j)`$ maps to $`\omega_c \oplus V_j`$, whose monic vanishing polynomial is $`s_j(x \oplus \omega_c) = s_j(x) \oplus s_j(\omega_c)`$ (Theorem 2.1). (3) Every received index avoids $`G`$, so $`D_G(x_i) \ne 0`$; dividing out $`D_G(x_i)`$ fixes $`F_0`$ at $`K`$ distinct points, uniquely determining $`F_0`$ and $`P`$. $`\blacksquare`$
 
 ### 1.3 Block Setup, Per-Repair Work, and Measured Crossovers
 
 Sparse inactivation-peeling precodes (RaptorQ [RFC 6330](08-calibration-references-and-map.md#ref-rfc6330), Wirehair, and **Serval v2 `BLOCK_PC` / `BLOCK_P32`**) trade unconditional exact-MDS for $`O(\bar{d})`$ per-repair reads:
 
 1. **Exactness vs. Constant-Read Impossibility:** Receiving $`K`$ random repairs carries a nonzero rank-deficiency floor in probabilistic fountains (e.g., $`\le 10^{-2}`$ target in RFC 6330 §5.8), whereas v1 Mode 1 fails with probability `0` (Theorem 1.1). Conversely, Lean-proved Theorem 10.1 ([Ch. 10 §10.1](10-serval-v2-formal-proofs.md#101-constant-read-low-ram-rateless-mds-impossibility-8-theorems)) proves $`R \binom{K-1}{d} \le (K + t - 1)\binom{M}{d}`$, showing no constant-read low-RAM encoder can sustain billion-coordinate unconditional MDS — which is why v2 `BLOCK_PC`/`P32` use conditional-rank $`\mathbb{F}_{2^{64}}`$ pencils while v1 Mode 1 uses algebraic LCH transforms.
-2. **Ceilings:** RFC 6330 caps $`K \le 56{,}403`$ and ESIs $`< 2^{24}`$; Wirehair supports $`2 \le K \le 64{,}000`$; v1 Mode 1 supports $`1 \le K \le 2^{24} - 1`$ across $`2^{32} - (T - K)`$ usable coordinates.
+2. **Ceilings:** RFC 6330 caps $`K \le 56{,}403`$ and ESIs $`\lt 2^{24}`$; Wirehair supports $`2 \le K \le 64{,}000`$; v1 Mode 1 supports $`1 \le K \le 2^{24} - 1`$ across $`2^{32} - (T - K)`$ usable coordinates.
 3. **The 99% Scattered-Loss Boundary:** Under independent 99% loss, $`K`$ received repairs span roughly $`99 K / T`$ disjoint aligned blocks at ~1% density. Sparse binary precodes (including v2 `BLOCK_PC`/`P32`) evaluate scattered rows in $`O(\bar{d})`$ ops regardless of span, whereas v1 Mode 1's algebraic subproduct-tree decoder pays $`O(k_s \log^2 k_s)`$ polynomial arithmetic (e.g., `0.1072 / 0.1757` GB/s vs. Wirehair V1's `2.2221 / 1.2300` GB/s at $`K = 4096, S = 1408`$ B, 99% loss; exact provenance in [code_math.md §1](../../code_math.md#1-rateless-and-causal-erasure-coding)).
 
 ---
@@ -132,8 +132,8 @@ Define $`s_0(x) = x`$ and $`s_{j+1}(x) = s_j(x)^2 \oplus s_j(x)`$.
 **Theorem 2.1 (32-Dimensional Artin–Schreier Vanishing & Triple Subfield Collapse).**
 1. *(Lucas expansion.)* $`s_j(x) = \bigoplus_{0 \le r \le j,\, r \preceq j} x^{2^r}`$, so $`s_8(x) = x^{2^8} \oplus x`$, $`s_{16}(x) = x^{2^{16}} \oplus x`$, $`s_{24}(x) = x^{2^{24}} \oplus x^{2^{16}} \oplus x^{2^8} \oplus x`$, and $`s_{32}(x) = x^{2^{32}} \oplus x`$.
 2. *(Subfield projections & seam composition.)* $`s_8(a_0 + a_1 u) = a_1`$, $`s_{16}(A_0 + A_1 v) = A_1`$, $`s_{24}(A) = b_3`$, and $`s_{8+r} = s_r \circ s_8`$, $`s_{16+r} = s_r \circ s_{16}`$, $`s_{24+r} = s_r \circ s_{24}`$.
-3. *(Lower-triangular orthogonality & unit derivatives.)* For all 528 pairs $`0 \le k \le j < 32`$, $`s_j(v_k) = \delta_{j, k}`$. Thus $`\rho_j = s_j(v_j) = 1`$ ($`j < 32`$), $`s'_j(x) \equiv 1`$, and $`s_j(x) = \prod_{z \in V_j}(x \oplus z)`$ ($`j \le 32`$).
-4. *($`\mathbb{F}_4`$ pairing.)* For every even stage $`2r`$ ($`0 \le r < 16`$), $`s_{2r}(v_{2r+1}) = \zeta_4 = \mathtt{0xD7}`$.
+3. *(Lower-triangular orthogonality & unit derivatives.)* For all 528 pairs $`0 \le k \le j \lt 32`$, $`s_j(v_k) = \delta_{j, k}`$. Thus $`\rho_j = s_j(v_j) = 1`$ ($`j \lt 32`$), $`s'_j(x) \equiv 1`$, and $`s_j(x) = \prod_{z \in V_j}(x \oplus z)`$ ($`j \le 32`$).
+4. *($`\mathbb{F}_4`$ pairing.)* For every even stage $`2r`$ ($`0 \le r \lt 16`$), $`s_{2r}(v_{2r+1}) = \zeta_4 = \mathtt{0xD7}`$.
 
 **Proof.** (1) Induction via Pascal's rule and Lucas's theorem mod $`2`$. (2) Immediate from $`s_8 = \phi_8 \oplus \mathrm{Id}`$ on $`\mathbb{F}_{2^{16}}`$, $`s_{16} = \phi_{16} \oplus \mathrm{Id}`$ on $`\mathbb{F}_{2^{32}}`$, and iteration of $`y \mapsto y^2 \oplus y`$. (3) Direct check on $`\mathrm{cb}_8`$ combined with seam composition at $`j = 8q + r`$; differentiating the Lucas expansion leaves $`x^{2^0} \mapsto 1`$. (4) Seam composition reduces $`s_{8q+2m}(v_{8q+2m+1})`$ to $`s_{2m}(v_{2m+1}) = \zeta_4`$. $`\blacksquare`$
 

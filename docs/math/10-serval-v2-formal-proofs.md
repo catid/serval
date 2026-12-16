@@ -13,7 +13,7 @@ File: `proofs/serval_v2_bounds/ServalV2Bounds/RatelessMdsBound.lean`.
 
 Why cannot constant-read low-RAM fountain profiles like `BLOCK_PC` / `BLOCK_P32` provide v1 Mode 1's unconditional billion-repair exact-MDS guarantee? Double-counting $`d`$-subsets of $`M`$ stored packet-sized cells against $`K`$-symbol recovery proves an exact combinatorial ceiling:
 
-**Theorem 10.1 (Constant-Read Rateless MDS Impossibility).** *Any encoder (linear over an arbitrary field $`\mathbb{F}`$, or arbitrary/nonlinear over any finite alphabet $`\mathcal{A}`$ with $`\lvert\mathcal{A}\rvert > 1`$) storing $`M`$ packet-sized cells ($`1 \le K`$, $`K - 1 \le M`$) whose $`R`$ repair maps each read at most $`d`$ predetermined cells and guarantee exact $`K`$-symbol recovery from every $`(K + t)`$-subset of repairs must satisfy:*
+**Theorem 10.1 (Constant-Read Rateless MDS Impossibility).** *Any encoder (linear over an arbitrary field $`\mathbb{F}`$, or arbitrary/nonlinear over any finite alphabet $`\mathcal{A}`$ with $`\lvert\mathcal{A}\rvert \gt 1`$) storing $`M`$ packet-sized cells ($`1 \le K`$, $`K - 1 \le M`$) whose $`R`$ repair maps each read at most $`d`$ predetermined cells and guarantee exact $`K`$-symbol recovery from every $`(K + t)`$-subset of repairs must satisfy:*
 
 ```math
 R \binom{K - 1}{d} \le (K + t - 1) \binom{M}{d}.
@@ -22,7 +22,7 @@ R \binom{K - 1}{d} \le (K + t - 1) \binom{M}{d}.
 | # | Lean Declaration (`ServalV2Bounds.*`) | Result |
 |---:|---|---|
 | 1–2 | `rateless_constant_read_mds_bound`, `..._div_bound` | Arbitrary-field linear bound and integer floor-division ceiling ($`d \le K - 1`$). |
-| 3 | `rateless_constant_read_nonlinear_mds_bound` | Information-theoretic finite-alphabet nonlinear generalization ($`\lvert\alpha\rvert > 1`$). |
+| 3 | `rateless_constant_read_nonlinear_mds_bound` | Information-theoretic finite-alphabet nonlinear generalization ($`\lvert\alpha\rvert \gt 1`$). |
 | 4 | `rateless_mds_ceiling_k1024_m1144_d6` | Exact `+0` ($`t = 0`$) linear ceiling: $`K = 1024, M = 1144, d = 6 \implies R \le \mathbf{2{,}003}`$. |
 | 5 | `rateless_mds_ceiling_k4096_m4499_d5` | Exact `+0` linear ceiling: $`K = 4096, M = 4499, d = 5 \implies R \le \mathbf{6{,}556}`$. |
 | 6 | `rateless_mds_ceiling_k16384_m18054_d5` | Exact `+0` linear ceiling: $`K = 16384, M = 18054, d = 5 \implies R \le \mathbf{26{,}626}`$. |
@@ -35,7 +35,7 @@ R \binom{K - 1}{d} \le (K + t - 1) \binom{M}{d}.
 
 File: `proofs/serval_v2_bounds/ServalV2Bounds/MatrixPencil.lean`.
 
-Whenever an $`m \times m`$ linear matrix pencil $`A + X B`$ over a base field $`F`$ is evaluated at an extension element $`\theta \in L`$ whose minimal polynomial has degree $`D > m`$, the degree-$`\le m`$ polynomial $`\det(A + X B) \in F[X]`$ cannot vanish at $`\theta`$ unless it is identically zero in $`F[X]`$:
+Whenever an $`m \times m`$ linear matrix pencil $`A + X B`$ over a base field $`F`$ is evaluated at an extension element $`\theta \in L`$ whose minimal polynomial has degree $`D \gt m`$, the degree-$`\le m`$ polynomial $`\det(A + X B) \in F[X]`$ cannot vanish at $`\theta`$ unless it is identically zero in $`F[X]`$:
 
 ```math
 m < \deg(\mathrm{minpoly}_F(\theta)) \implies \Big(\det(A + \theta B) = 0 \iff \det(A + X B) = 0 \text{ in } F[X]\Big), \qquad \det(\theta I_f + T) \neq 0 \;\; \forall T \in F^{f \times f}.
@@ -43,9 +43,9 @@ m < \deg(\mathrm{minpoly}_F(\theta)) \implies \Big(\det(A + \theta B) = 0 \iff \
 
 | # | Lean Declaration (`ServalV2Bounds.*`) | Result |
 |---:|---|---|
-| 9–10 | `matrix_pencil_det_eq_zero_iff`, `..._of_irreducible` | Square pencil determinant equivalence over field extensions and nontrivial commutative $`F`$-algebras ($`m < D`$). |
-| 11 | `rectangular_matrix_pencil_full_col_rank_iff` | Rectangular $`r \times f`$ full-column-rank preservation via maximal polynomial minors ($`f < D`$). |
-| 12 | `krylov_reduced_pencil_det_ne_zero` | Unconditional nonsingularity $`\det(\theta I_f + T) \ne 0`$ for every $`T \in F^{f \times f}`$ when $`f < D`$. |
+| 9–10 | `matrix_pencil_det_eq_zero_iff`, `..._of_irreducible` | Square pencil determinant equivalence over field extensions and nontrivial commutative $`F`$-algebras ($`m \lt D`$). |
+| 11 | `rectangular_matrix_pencil_full_col_rank_iff` | Rectangular $`r \times f`$ full-column-rank preservation via maximal polynomial minors ($`f \lt D`$). |
+| 12 | `krylov_reduced_pencil_det_ne_zero` | Unconditional nonsingularity $`\det(\theta I_f + T) \ne 0`$ for every $`T \in F^{f \times f}`$ when $`f \lt D`$. |
 | 13–14 | `pc6_binary_pencil_48_deg64_nonsingular_iff`, `nonvacuous_pc6_...` | Binary $`\mathbb{F}_2`$ specialization ($`f \le 48, D = 64`$) and finite $`\mathbb{F}_{2^{64}}`$ ($`\lvert L \rvert = 2^{64}`$) non-vacuity witness. |
 | 15 | `pc_two_stage_unique_recovery_iff` | Scalar-extension lifting of any binary Stage-1 nullspace basis $`G_{\mathrm{free}}`$ ($`f \le 48`$): triviality of the joint $`(H_{\mathrm{pre}}, P_{\mathrm{rx}}, A + \theta B)`$ kernel over $`L`$ iff $`(A G_{\mathrm{free}}) + X(B G_{\mathrm{free}})`$ has full column rank over $`\mathbb{F}_2[X]`$. |
 | 16 | `pc_singular_b_krylov_schedule_rank_and_recovery` | Proves that any block-upper-triangular recursive singular-$`B'`$ + Krylov-core reduction certificate (`num_rec <= f`) guarantees full pencil rank and unique block recovery. |
@@ -59,13 +59,13 @@ m < \deg(\mathrm{minpoly}_F(\theta)) \implies \Big(\det(A + \theta B) = 0 \iff \
 
 File: `proofs/serval_v2_bounds/ServalV2Bounds/ShiftedCauchy.lean`.
 
-For an $`e \times e`$ masked shifted-Cauchy matrix $`G_{i, j} = M_{i, j} (T \oplus x_i \oplus y_j)^{-1}`$ over $`L / K`$ with $`[K(T) : K] = D \ge 2`$ and separately injective label families $`x, y`$ inside an additive subgroup $`W < K`$, clearing denominators produces the polynomial
+For an $`e \times e`$ masked shifted-Cauchy matrix $`G_{i, j} = M_{i, j} (T \oplus x_i \oplus y_j)^{-1}`$ over $`L / K`$ with $`[K(T) : K] = D \ge 2`$ and separately injective label families $`x, y`$ inside an additive subgroup $`W \lt K`$, clearing denominators produces the polynomial
 
 ```math
 P_M(X) := \det\!\left[\frac{M_{i, j}}{X \oplus x_i \oplus y_j}\right] \prod_{M_{i, j} = 1} (X \oplus x_i \oplus y_j) \in K[X].
 ```
 
-Whenever $`P_M \ne 0`$ and $`\deg P_M < D`$, $`P_M(T) \ne 0`$ immediately; at critical degree $`\deg P_M = D`$, $`P_M(T) \ne 0`$ holds whenever the sub-leading trace coefficient mismatches the minimal polynomial:
+Whenever $`P_M \ne 0`$ and $`\deg P_M \lt D`$, $`P_M(T) \ne 0`$ immediately; at critical degree $`\deg P_M = D`$, $`P_M(T) \ne 0`$ holds whenever the sub-leading trace coefficient mismatches the minimal polynomial:
 
 ```math
 [X^{D - 1}] P_M \neq \big([X^D] P_M\big) \cdot \big([X^{D - 1}] \mathrm{minpoly}_K(T)\big).
