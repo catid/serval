@@ -54,26 +54,35 @@ target_link_libraries(my_app PRIVATE serval::serval)
 
 ```cpp
 #include <serval.hpp>
-using namespace serval;
+#include <cstdint>
+#include <vector>
 
-StreamConfig cfg{};
-cfg.window_size = 1024;
-cfg.packet_bytes = 1200;
+int main() {
+    using namespace serval;
+    StreamConfig cfg{};
+    cfg.window_size = 1024;
+    cfg.packet_bytes = 1200;
 
-Workspace enc_ws(StreamEncoder::required_workspace_bytes(cfg));
-Workspace enc_scratch(StreamEncoder::required_scratch_bytes(cfg));
-Workspace dec_ws(StreamDecoder::required_workspace_bytes(cfg));
-Workspace dec_scratch(StreamDecoder::required_scratch_bytes(cfg));
+    Workspace enc_ws(StreamEncoder::required_workspace_bytes(cfg));
+    Workspace enc_scratch(StreamEncoder::required_scratch_bytes(cfg));
+    Workspace dec_ws(StreamDecoder::required_workspace_bytes(cfg));
+    Workspace dec_scratch(StreamDecoder::required_scratch_bytes(cfg));
 
-StreamEncoder enc; if (enc.reset(cfg, enc_ws) != Status::Ok) return 1;
-StreamDecoder dec; if (dec.reset(cfg, dec_ws) != Status::Ok) return 1;
+    StreamEncoder enc; if (enc.reset(cfg, enc_ws) != Status::Ok) return 1;
+    StreamDecoder dec; if (dec.reset(cfg, dec_ws) != Status::Ok) return 1;
 
-if (enc.add_source_packet(seq, ConstByteSpan(pkt)) != Status::Ok) return 1; // 0 block delay
-if (enc.emit_repair(repair_payload, hdr, enc_scratch) != Status::Ok) return 1;
+    std::vector<uint8_t> pkt(cfg.packet_bytes), repair(cfg.packet_bytes), out(cfg.packet_bytes);
+    uint64_t seq = 0, lost_seq = 0;
+    RepairHeader hdr{};
 
-if (dec.add_source_packet(rx_seq, rx_pkt, dec_scratch) != Status::Ok) return 1;
-if (dec.add_repair_packet(rx_hdr, rx_repair, dec_scratch) != Status::Ok) return 1;
-while (dec.pop_recovered(&lost_seq, recovered_pkt.data())) { /* deliver rebuilt packet */ }
+    if (enc.add_source_packet(seq, ConstByteSpan(pkt)) != Status::Ok) return 1; // 0 block delay
+    if (enc.emit_repair(repair, hdr, enc_scratch) != Status::Ok) return 1;
+
+    if (dec.add_source_packet(seq, ConstByteSpan(pkt), dec_scratch) != Status::Ok) return 1;
+    if (dec.add_repair_packet(hdr, ConstByteSpan(repair), dec_scratch) != Status::Ok) return 1;
+    while (dec.pop_recovered(&lost_seq, out.data())) { /* deliver rebuilt packet */ }
+    return 0;
+}
 ```
 
 ### Sub-Microsecond `Serval v2` Streaming (`R4` / `M2-DEC` / `T32` / Experimental `T64`)

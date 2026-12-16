@@ -250,20 +250,33 @@ def audit_arm64_neon_object(obj_path: Path, errors: List[str], verbose: bool) ->
     if od is None:
         errors.append("No AArch64 disassembler found (need llvm-objdump-20, llvm-objdump, or aarch64-linux-gnu-objdump)")
         return 0
-    dis = run_cmd([od, "-d", str(obj_path)])
+    od_flag = "--show-all-symbols" if "llvm-objdump" in Path(od).name else "--special-syms"
+    dis = run_cmd([od, "-d", od_flag, str(obj_path)])
     cur_fn = "<unknown>"
+    in_data_pool = False
     insn_count = 0
     bad_count = 0
     for line in dis.splitlines():
+        if line.startswith("Disassembly of section "):
+            in_data_pool = False
+            continue
         sm = SYM_HDR_RE.match(line.strip())
         if sm:
-            cur_fn = sm.group(1)
+            sym = sm.group(1)
+            if sym == "$d" or sym.startswith("$d."):
+                in_data_pool = True
+            elif sym == "$x" or sym.startswith("$x."):
+                in_data_pool = False
+            else:
+                cur_fn = sym
             continue
         im = ARM64_INSN_RE.match(line)
         if not im:
             continue
-        insn_count += 1
         mnem = im.group(1).lower()
+        if in_data_pool and mnem in (".byte", ".short", ".hword", ".word", ".long", ".quad", ".xword"):
+            continue
+        insn_count += 1
         rest = im.group(2).lower()
         operands = ARM64_COMMENT_STRIP_RE.sub("", rest)
         bad_pmull = (

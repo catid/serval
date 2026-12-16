@@ -1757,8 +1757,14 @@ int main(int argc, char** argv) {
 
     if (is_m2) return run_sweep_m2(cfg);
     if (is_r4) return run_sweep_r4(cfg);
-    if (is_t32) return run_sweep_tiny(cfg, SERVAL_WIRE_V2_STREAM_T32, "t32");
-    if (is_t64) return run_sweep_tiny(cfg, SERVAL_WIRE_V2_STREAM_T64, "t64");
+    if (is_t32) {
+        cfg.m2_lazy_horizon = false;
+        return run_sweep_tiny(cfg, SERVAL_WIRE_V2_STREAM_T32, "t32");
+    }
+    if (is_t64) {
+        cfg.m2_lazy_horizon = false;
+        return run_sweep_tiny(cfg, SERVAL_WIRE_V2_STREAM_T64, "t64");
+    }
 
     // --suite all (all streaming v2 suites: M2-DEC, R4, T32)
     int rc = 0;
