@@ -1,8 +1,8 @@
 # How Serval Works — A 5-Minute Mathematical Tour
 
-Serval is a versioned dual-generation **causal sliding-window streaming erasure-coding** library spanning **Serval v1 Mode 2 (`SERVAL_WIRE_V1 = 0`, frozen wire format)** and opt-in **Serval v2** streaming profiles:
+Serval is a versioned dual-generation **causal sliding-window streaming erasure-coding** library spanning **Serval v1 (`SERVAL_WIRE_V1 = 0`, frozen wire format)** and opt-in **Serval v2** streaming profiles:
 
-- **v1 Mode 2 — Causal Subspace-Cauchy Sliding-Window Streaming:** Protects a live stream across a rolling window $`16 \le W \le 16{,}384`$ with **zero block-buffering delay** via origin-translated subspace-Cauchy chunk transforms and a three-stage causal decoder (`GF(2^16)` default or `GF(2^32)`).
+- **Serval v1 — Causal Subspace-Cauchy Sliding-Window Streaming:** Protects a live stream across a rolling window $`16 \le W \le 16{,}384`$ with **zero block-buffering delay** via origin-translated subspace-Cauchy chunk transforms and a three-stage causal decoder (`GF(2^16)` default or `GF(2^32)`).
 - **v2 Streaming (`R4`/`R6` + `M2-DEC`, `T32`, `T64`):** Adds linear-window steady-state odd-DFT + polynomial-moment streaming (`R4`/`R6` decoded by rectangular RREF `M2-DEC`), plus 67-byte variable-length tiny-packet burst codecs (`T32` / exact-MDS `GF(2^64)` `T64`) backed by machine-checked Lean 4 trace-mismatch nonsingularity proofs within the **27-theorem Lean 4 formalization** ([proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)).
 
 > **Where to go deeper.** Full theorem statements, proofs, hexadecimal examples, and v2 derivations live in **[math_details.md](math_details.md)** (`docs/math/`). Exact C++20/C99 symbols, wire headers, SIMD kernels, and memory formulas live in **[code_math.md](code_math.md)**.
@@ -15,7 +15,7 @@ All Serval streaming profiles work over binary finite fields of characteristic $
 
 | Profile Family | Generation | Active Field(s) | Core Recovery Guarantee |
 | :--- | :---: | :--- | :--- |
-| **v1 Mode 2 Causal Cauchy** | v1 (`0`) | Tower $`\mathbb{F}_{2^{16}}`$ (default) or $`\mathbb{F}_{2^{32}}`$ | Unique recovery whenever covering Cauchy rows have full column rank; supports arbitrary burst lengths $`E \le W`$. |
+| **Serval v1 Causal Cauchy** | v1 (`0`) | Tower $`\mathbb{F}_{2^{16}}`$ (default) or $`\mathbb{F}_{2^{32}}`$ | Unique recovery whenever covering Cauchy rows have full column rank; supports arbitrary burst lengths $`E \le W`$. |
 | **`STREAM_R4`/`R6` + `M2-DEC`** | v2 (`1`) | Tower $`\mathbb{F}_{2^{16}}`$ freq + $`\mathbb{F}_{2^{32}}`$ moments | Full Gauss–Jordan RREF over $`\mathbb{F}_{2^{32}}`$ ($`U \times V`$ tableau) on steady-state rolling windows ($`W \in \{64..16{,}384\}`$). |
 | **`STREAM_T32` / `T64`** | v2 (`2`, `100`) | Tower $`\mathbb{F}_{2^{32}}`$ / $`\mathbb{F}_{2^{64}}^{\mathrm{tower}}`$ ($`\gamma = \mathtt{0x20000000}`$) | Shifted-Cauchy trace-mismatch nonsingularity + 1-byte $`\mathbb{F}_{2^8}`$-inv flag marker (`67 B`, `0..64 B` variable payloads). |
 
@@ -32,7 +32,7 @@ Serval stacks quadratic Artin–Schreier extensions over the primitive Reed–So
 \mathbb{F}_{2^{64}}^{\mathrm{tower}} = \mathbb{F}_{2^{32}}[w]/(w^2 + w + \mathtt{0x20000000}).
 ```
 
-Because $`\lvert \mathbb{F}_{2^b}^* \rvert = 2^b - 1`$ is odd, multiplicative FFTs cannot use nontrivial **power-of-two-order** roots of unity in characteristic $`2`$ (odd-order multiplicative DFTs still exist and power v2 `R4`/`R6`). For power-of-two chunk transforms in v1 Mode 2, Serval evaluates polynomials on $`\mathbb{F}_2`$-linear subspaces $`V_g`$ in the **Lin–Chung–Han (LCH) novel basis**:
+Because $`\lvert \mathbb{F}_{2^b}^* \rvert = 2^b - 1`$ is odd, multiplicative FFTs cannot use nontrivial **power-of-two-order** roots of unity in characteristic $`2`$ (odd-order multiplicative DFTs still exist and power v2 `R4`/`R6`). For power-of-two chunk transforms in Serval v1, Serval evaluates polynomials on $`\mathbb{F}_2`$-linear subspaces $`V_g`$ in the **Lin–Chung–Han (LCH) novel basis**:
 
 ```math
 P(x) = \sum_{k=0}^{G-1} c_k\, \bar{X}_k(x), \qquad \bar{X}_k(x) = \prod_{j : k_j = 1} s_j(x), \qquad s_0(x) = x,\;\; s_{j+1}(x) = s_j(x)^2 \oplus s_j(x).
@@ -42,9 +42,9 @@ Extending Cantor's 8-bit basis across all 32 dimensions ([Ch. 1 §2](docs/math/0
 
 ---
 
-## 3. v1 Mode 2: Zero-Delay Causal Sliding-Window Streaming
+## 3. Serval v1: Zero-Delay Causal Sliding-Window Streaming
 
-v1 Mode 2 ([Ch. 7](docs/math/07-mode2-causal-streaming.md) & [Ch. 7b](docs/math/07b-mode2-burst-and-state-details.md)) maps packet sequence numbers into the lower half-space $`V_{15} \subset \mathbb{F}_{2^{16}}`$ ($`y(\mathrm{seq}) = \omega_{\mathrm{seq} \bmod 32768}`$) and emits Cauchy sums from keyed upper-half parity cosets of size $`B_p = 16`$:
+Serval v1 ([Ch. 7](docs/math/07-mode2-causal-streaming.md) & [Ch. 7b](docs/math/07b-mode2-burst-and-state-details.md)) maps packet sequence numbers into the lower half-space $`V_{15} \subset \mathbb{F}_{2^{16}}`$ ($`y(\mathrm{seq}) = \omega_{\mathrm{seq} \bmod 32768}`$) and emits Cauchy sums from keyed upper-half parity cosets of size $`B_p = 16`$:
 
 ```math
 P_r = \bigoplus_{j = L_r}^{U_r - 1} \frac{D_j}{x_r \oplus y(j)}, \qquad x_r \in \mathbb{F}_{2^{16}} \setminus V_{15}\;\; (\text{or } \mathbb{F}_{2^{32}} \setminus V_{15}).
@@ -81,7 +81,7 @@ c_{r, s} = g^{f_r s \bmod 65535} \oplus \sum_{i=0}^{m-1} a_{r, i}\, y_s^i \qquad
 | :--- | :--- | :--- |
 | Paradigms & 32-dim / 64-dim Artin–Schreier tower | [Ch. 1 (§1–§2)](docs/math/01-paradigms-and-tower.md) | [code_math.md §1–§2](code_math.md#1-causal-streaming-erasure-coding) |
 | Subfield-collapsed LCH-FFT, XOR derivative & basis conversion | [Ch. 2 (§3)](docs/math/02-additive-fft-calculus.md) | [code_math.md §3](code_math.md#3-additive-ffts) |
-| v1 Mode 2 subspace-Cauchy chunks, burst solver & hot/cold state | [Ch. 7](docs/math/07-mode2-causal-streaming.md) · [Ch. 7b](docs/math/07b-mode2-burst-and-state-details.md) | [code_math.md §4](code_math.md#4-mode-2-sliding-window) |
+| Serval v1 subspace-Cauchy chunks, burst solver & hot/cold state | [Ch. 7](docs/math/07-mode2-causal-streaming.md) · [Ch. 7b](docs/math/07b-mode2-burst-and-state-details.md) | [code_math.md §4](code_math.md#4-v1-causal-sliding-window) |
 | **v2 `M2-DEC`, `R4`/`R6` & `T32`/`T64` Streaming** | **[Ch. 9 (§9)](docs/math/09-serval-v2-streaming.md)** | [code_math.md §10](code_math.md#10-serval-v2-streaming-engines-and-kernel-map) |
 | **Lean 4 Formalization (27 Theorems incl. 8 `ShiftedCauchy` Streaming Proofs)** | **[Ch. 10 (§10)](docs/math/10-serval-v2-formal-proofs.md)** | [proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md) |
 | Zen 5 calibration, algebraic bounds & primary references | [Ch. 8 (§6–§8)](docs/math/08-calibration-references-and-map.md) | [code_math.md §5](code_math.md#5-calibration-data-and-provenance) |

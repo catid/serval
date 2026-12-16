@@ -1,6 +1,6 @@
 # Serval Streaming Competitor Benchmark & Reproducibility Harness
 
-Isolated, fair-benchmarking harness comparing `serval` (`cheetah-rateless`) against state-of-the-art Mode 2 Causal Sliding-Window Streaming FEC baselines.
+Isolated, fair-benchmarking harness comparing `serval` (`cheetah-rateless`) against state-of-the-art Causal Sliding-Window Streaming FEC baselines.
 
 ## Streaming Competitors Included
 
@@ -14,7 +14,7 @@ Isolated, fair-benchmarking harness comparing `serval` (`cheetah-rateless`) agai
 - Lookup tables and reusable contexts/workspaces are pre-initialized outside timed loops.
 - All buffers are 64-byte aligned and pre-faulted; threads are pinned via `sched_setaffinity` to discovered physical cores (`phys_cpus[0]` for 1-core; `phys_cpus[0..T-1]` for 8/32/64-core scaling).
 - Deterministic SplitMix64/Xoshiro256** payload and loss traces live in [`common_traces.hpp`](common_traces.hpp) (`common/common_traces.hpp`) so `serval` executes on the **exact same bytes and drop patterns**.
-- Bit-exact `memcmp` verification (`verify_memcmp_or_abort`) is enforced strictly outside timing across every timed `copy_staged` Mode 2 run (optional `ptr_only` runs verify calibration/warmup passes).
+- Bit-exact `memcmp` verification (`verify_memcmp_or_abort`) is enforced strictly outside timing across every timed `copy_staged` streaming run (optional `ptr_only` runs verify calibration/warmup passes).
 
 ## Quick Reproduction
 

@@ -51,9 +51,9 @@ Do **not** declare a documentation update complete until this command exits `0` 
 ## 3. Spec Fidelity, Performance Non-Regression & Release Gates
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Core Invariants:** 100% pure streaming FEC (`v1 Mode 2` sliding-window + `v2` `M2-DEC`/`R4`/`R6`/`T32` over primitive RS `0x11D`, 8 ISAs incl. baseline `ARMv8.0-A` NEON); block-fountain modes live strictly in `Wirehair V3` (`archive/mode1-fountain` historical only).
+- **Core Invariants:** 100% pure streaming FEC (`v1` causal sliding-window + `v2` `M2-DEC`/`R4`/`R6`/`T32` over primitive RS `0x11D`, 8 ISAs incl. baseline `ARMv8.0-A` NEON); block-fountain modes live strictly in `Wirehair V3` (`archive/mode1-fountain` historical only).
 - **Banned Regressions:** Zero block-fountain reintroduction, zero hot-path heap allocations, zero `%zmm` or ARM64 Q-register spills in hot loops, zero SVE/Crypto-PMULL64/SHA3 leaks in baseline `ARMv8.0-A` NEON TUs, zero exceptions/RTTI/LTO.
-- **Primary Floors:** Streaming `1T` & `MT` encode/decode `>=` pinned `results/*.csv` `main` floors across `Mode 2` and `R4`/`T32`; exact `98`-symbol `SERVAL_1.0` C99 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
+- **Primary Floors:** Streaming `1T` & `MT` encode/decode `>=` pinned `results/*.csv` `main` floors across `v1` streaming and `v2` `R4`/`T32`; exact `98`-symbol `SERVAL_1.0` C99 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
 
 ### Mandatory Anti-Regression Rules (No Exceptions)
 1. **Machine-Checked Spec Anchor:** Keep the `Repo Spec Anchor` above synchronized in `AGENTS.md` (auto-loaded across `/compact` and all subagents) and mechanically enforced via `scripts/verify_perf_gates.py --check-source` (`0` banned symbols, `0` dead kernel-table slots, `>= 1` non-test production caller for every documented algorithm or fastpath). Never document an algorithm without verifying it is called in the compiled binary.

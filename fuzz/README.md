@@ -1,15 +1,15 @@
 # Serval `libFuzzer` Suite
 
-This directory contains four OSS-Fuzz-ready `libFuzzer` targets covering Serval's v1 Mode 2 Streaming codec, Serval v2 Streaming codecs (`M2-DEC`, `R4`/`R6`, `T32`/`T64`), wire framing parsers, and pure-streaming C99 ABI.
+This directory contains four OSS-Fuzz-ready `libFuzzer` targets covering Serval's v1 Causal Streaming codec, Serval v2 Streaming codecs (`M2-DEC`, `R4`/`R6`, `T32`/`T64`), wire framing parsers, and pure-streaming C99 ABI.
 
 ## Targets
 
 | Target | Source | Coverage |
 | --- | --- | --- |
-| `fuzz_headers` | [fuzz_headers.cpp](fuzz_headers.cpp) | Mode 2 (`RepairHeader` legacy 32 B, `M2-Var`, `StreamCompactFrame`, `M2-R` relative, `StreamShortFrame`, `StreamRelativeFrame`) wire parsers and canonical round-trip bijections |
-| `fuzz_stream` | [fuzz_stream.cpp](fuzz_stream.cpp) | Mode 2 `StreamEncoder` + `StreamDecoder` across `W in [16, 4096]`, `S in [1, 32768]`, `GF16`/`GF32`, `verify_wire_consistency` (`false` & `true`), global rolling `Q_gamma` (`W >= 1024`, out-of-order, live toggle, `EvictionTx` rollback), Stage 3b fast Cauchy burst & `s_4`-FWHT, tiny zero-cache, IFFT4 leaves, scratch-exhaustion rollback, Hankel/Schur bursts, and Scalar-vs-host ISA differential parity |
+| `fuzz_headers` | [fuzz_headers.cpp](fuzz_headers.cpp) | v1 streaming (`RepairHeader` legacy 32 B, `M2-Var`, `StreamCompactFrame`, `M2-R` relative, `StreamShortFrame`, `StreamRelativeFrame`) wire parsers and canonical round-trip bijections |
+| `fuzz_stream` | [fuzz_stream.cpp](fuzz_stream.cpp) | v1 `StreamEncoder` + `StreamDecoder` across `W in [16, 4096]`, `S in [1, 32768]`, `GF16`/`GF32`, `verify_wire_consistency` (`false` & `true`), global rolling `Q_gamma` (`W >= 1024`, out-of-order, live toggle, `EvictionTx` rollback), Stage 3b fast Cauchy burst & `s_4`-FWHT, tiny zero-cache, IFFT4 leaves, scratch-exhaustion rollback, Hankel/Schur bursts, and Scalar-vs-host ISA differential parity |
 | `fuzz_v2_stream` | [fuzz_v2_stream.cpp](fuzz_v2_stream.cpp) | Serval v2 streaming profiles (`M2-DEC`, `R4`/`R6`, `T32`, and experimental `T64`) across arbitrary packet sizes, burst/random loss, reorder jitter, rollover bursts, and cross-ISA parity |
-| `fuzz_c_api` | [fuzz_c_api.cpp](fuzz_c_api.cpp) | Streaming C99 ABI (`serval/serval_c.h`) across Mode 2 (`verify_wire_consistency`, tiny zero-cache, `W=1024`), shared `serval_thread_pool_t`, header serdes, C ABI vs C++20 wire identity, and adversarial inputs |
+| `fuzz_c_api` | [fuzz_c_api.cpp](fuzz_c_api.cpp) | Streaming C99 ABI (`serval/serval_c.h`) across v1 streaming (`verify_wire_consistency`, tiny zero-cache, `W=1024`), shared `serval_thread_pool_t`, header serdes, C ABI vs C++20 wire identity, and adversarial inputs |
 
 All targets are wired through [cmake/fuzz.cmake](../cmake/fuzz.cmake) using dedicated fuzz-instrumented static libraries (`serval_fuzz_core` and `serval_fuzz_c`) that preserve strict per-TU x86-64/ARM64 ISA isolation without altering the normal production `cheetah_rateless` or `serval_c` libraries.
 

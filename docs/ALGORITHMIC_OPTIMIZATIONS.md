@@ -5,7 +5,7 @@
 **Baseline Anchor:** Pre-optimization `results/baseline_pre_opt/serval_mode1_scaling.csv`, `bench/experiments/RESULTS.md`, and on-disk kernel state after `#162` (`kernels_avx2_gfni.cpp`), `#163` (`kernels_avx2.cpp`), and in-flight `kernels_avx512_gfni.cpp`.
 
 > [!NOTE]
-> **Historical Design Record:** This document is the pre-optimization subproblem roadmap (`#162`–`#165`), originally evaluated against the historical AES `0x11B` base polynomial (`omega32(0xFFFFFFFF) = 0x93939393`); the production tower subsequently migrated to primitive Reed–Solomon `0x11D` (`omega32(0xFFFFFFFF) = 0xECECECEC`, retaining all subfield-collapse and coset-compression identities verbatim). **Repository scope note:** Legacy Mode 1 block-fountain code (Subproblems 1, 2, and 5 below) was subsequently removed from this pure-streaming repository and archived separately; Subproblems 3, 4, and 6 remain directly applicable to the active v1 Mode 2 streaming engine and SIMD kernels. Ranks #1–#6 shipped across Waves A–D, while Rank #7 shipped in simplified form as a disposable mutable RREF capped at `512` columns with pre-commit verification (`src/internal/stream/stream_decoder.cpp`, rather than the zero-mutation read-only proportionality scheme proposed below). Subsequent streaming upgrades — blocked `+0 B` in-place Taylor/Lucas-Zeta basis conversion (`EXP-7`), hot/cold demand-paged persistent working-set partitioning, bounded hot transient scratch, cache-bounded exiting-leaf RAW reversion, and multi-step modular coset-stride EMA learning (`NW-1` / `R2-2A-Dec`) — are documented in the [`../math_details.md`](../math_details.md) chapter suite (`docs/math/`, 5-minute overview in [`../math.md`](../math.md)) and mapped line-by-line in [`../code_math.md`](../code_math.md). Current locked streaming measurements live in [`../BENCHMARKS.md`](../BENCHMARKS.md), and earlier research derivations live in [`FUNDAMENTAL_ALGORITHMS.md`](FUNDAMENTAL_ALGORITHMS.md).
+> **Historical Design Record:** This document is the pre-optimization subproblem roadmap (`#162`–`#165`), originally evaluated against the historical AES `0x11B` base polynomial (`omega32(0xFFFFFFFF) = 0x93939393`); the production tower subsequently migrated to primitive Reed–Solomon `0x11D` (`omega32(0xFFFFFFFF) = 0xECECECEC`, retaining all subfield-collapse and coset-compression identities verbatim). **Repository scope note:** Legacy Mode 1 block-fountain code (Subproblems 1, 2, and 5 below) was subsequently removed from this pure-streaming repository and archived separately; Subproblems 3, 4, and 6 remain directly applicable to the active Serval v1 streaming engine and SIMD kernels. Ranks #1–#6 shipped across Waves A–D, while Rank #7 shipped in simplified form as a disposable mutable RREF capped at `512` columns with pre-commit verification (`src/internal/stream/stream_decoder.cpp`, rather than the zero-mutation read-only proportionality scheme proposed below). Subsequent streaming upgrades — blocked `+0 B` in-place Taylor/Lucas-Zeta basis conversion (`EXP-7`), hot/cold demand-paged persistent working-set partitioning, bounded hot transient scratch, cache-bounded exiting-leaf RAW reversion, and multi-step modular coset-stride EMA learning (`NW-1` / `R2-2A-Dec`) — are documented in the [`../math_details.md`](../math_details.md) chapter suite (`docs/math/`, 5-minute overview in [`../math.md`](../math.md)) and mapped line-by-line in [`../code_math.md`](../code_math.md). Current locked streaming measurements live in [`../BENCHMARKS.md`](../BENCHMARKS.md), and earlier research derivations live in [`FUNDAMENTAL_ALGORITHMS.md`](FUNDAMENTAL_ALGORITHMS.md).
 
 ---
 
@@ -15,8 +15,8 @@ Three independent mathematical audits (`alg-optimizer`, Carbon `#164`, Astra-6.2
 
 1. **At `S = 1408 B`, `K = 50,000..262,144`, `50%` loss:** `67%`–`95.7%` of single-thread Mode 1 decode wall time (`580 ms` of `606 ms` at `K = 65,536`; `3.19 s` of `4.23 s` at `K = 262,144`) is spent in scalar `GF(2^32)` `SubproductTree` locator construction and multipoint evaluation — which collapses **58×–230×** via shifted `GF(2^16)` FWHT + `GF(2^16)` IFFT + subfield-collapsed hoisted-twiddle `GF(2^32)` FFT.
 2. **At `99%` loss (`K = 4,096..65,536`):** `fountain_decoder.cpp:3036` sets `tau_dense = max(4, log_t/2) = 7..8`, misclassifying all ~100 sparse blocks (`~1%` occupancy) as dense and running 100 full-width Tier-3 IFFTs (`> 60 s` single-thread at `S = 64 KiB`, forcing `skipped_slow`). Replacing `tau_dense` with a mask-geometry cost selector + `SparsePayloadTree` `max_leaf = 8` + pure-sparse `r_tree` reuse cuts payload work **`2.2×`–`10×`**, eliminates **`27.7 GB`** of XOR traffic at `K = 65,536`, and delivers **`6×`–`65×`** wall-clock speedups on `99%` loss.
-3. **In Mode 2 Stage 3b (`solve_dense_cauchy_block`, `E = 64..1024`):** Two-sided `V_4`-coset compression collapses the `O(E^2)` Cauchy apply **`16×`** in payload MACs and **`256×`** in scalar inversions (**`3.5×`–`15.1×`** speedup at `E = 64..1024`) using **100% existing `matmul_gf{16,32}` and `fft/ifft` kernels**, while full-coset `s_4`-compression cuts `CauchyBurstWeights` **`>100×`**.
-4. **In Mode 2 `StreamEncoder` / `StreamDecoder` (`W = 4096..16384`):** Replacing `fft_subcoset` with a **single-read weighted `Flat256` fold** + outer L1d column-slab tiling cuts upper-fold row traffic **`2.65×`** (`720 -> 272` row transfers/chunk, `-38.5 MiB`/rebuild at `W = 16,384`) with **zero wire changes**.
+3. **In Causal Streaming Stage 3b (`solve_dense_cauchy_block`, `E = 64..1024`):** Two-sided `V_4`-coset compression collapses the `O(E^2)` Cauchy apply **`16×`** in payload MACs and **`256×`** in scalar inversions (**`3.5×`–`15.1×`** speedup at `E = 64..1024`) using **100% existing `matmul_gf{16,32}` and `fft/ifft` kernels**, while full-coset `s_4`-compression cuts `CauchyBurstWeights` **`>100×`**.
+4. **In Causal Streaming `StreamEncoder` / `StreamDecoder` (`W = 4096..16384`):** Replacing `fft_subcoset` with a **single-read weighted `Flat256` fold** + outer L1d column-slab tiling cuts upper-fold row traffic **`2.65×`** (`720 -> 272` row transfers/chunk, `-38.5 MiB`/rebuild at `W = 16,384`) with **zero wire changes**.
 5. **In Mode 1 `emit_repair_set` & Pure-B Column-Slab + `post_scale` Fusion:** `emit_repair_set` cuts `K = 4,096, 99%` packed rows **`95.2×`** (`-538 MB`) and transform work **`1.80×`** for selective-retransmission / NACK workloads; compact pure-B column-slab + `post_scale` fusion fixes Zen 5 L2-DTLB thrashing at `S = 64 KiB` (`1.8×`–`2.6×` on large-packet Regime B).
 
 ### Master Ranked Roadmap (`Projected Speedup × Safety / Cleanliness`)
@@ -25,11 +25,11 @@ Three independent mathematical audits (`alg-optimizer`, Carbon `#164`, Astra-6.2
 |---:|---|---|---|---|---|---|
 | **#1** | **Tier-3 Shifted-`GF16` FWHT + Subfield-Collapsed `GF32` FFT Locators (1A + 1B `C=2,4` + 1C `27->13` FWHT + 3-log `gf32_mul_log`)** | `locators.cpp`, `poly_trees.cpp`, `tower.hpp` (`arch-tower` / `mode1-decoder`) | Mode 1 `K = 50K..262K`, `5%`–`50%`, `S = 1408 B` | **58×–230×** locators (**17×–24×** end-to-end `65K/1408B` decode: `606 ms -> ~25 ms` 1T) | ~180 LOC, **Very Safe** (bit-exact oracle, cost-gated) | **100% identical** |
 | **#2** | **Mode 1 Mask-Geometry `tau_dense` Cost Selector + `SparsePayloadTree` `max_leaf = 8` & Pure-Sparse `r_tree` Reuse** | `fountain_decoder.cpp`, `poly_trees.{hpp,cpp}` (`mode1-decoder`) | Mode 1 `K = 4K..65K`, `99%` loss (unblocks `64 KiB` `skipped_slow`) | **2.2×–10×** ops + `-27.7 GB` XOR (**6×–65×** wall clock on `50K/64K` `99%`) | ~110 LOC, **Very Safe** (preserves `dense_block_min_packets` override) | **100% identical** |
-| **#3** | **Mode 2 Stage 3b Two-Sided `V_4`-Coset Cauchy Apply + Full-Coset `s_4`-Compressed Weights & Scale Absorption** | `stream_decoder.cpp`, `locators.cpp` (`mode2-decoder`) | Mode 2 bursts `E = 48..1024+` (`GF16` & `GF32`) | **3.5×–15.1×** burst payload apply (**>100×** full-coset weights); `~24 ms -> ~1.65 ms` at `E=1024` | ~140 LOC, **Safe** (mandatory `a_m != b_c` fallback guard!) | **100% identical** |
-| **#4** | **Mode 2 Single-Read Weighted `Flat256` Fold + Outer `512 B` L1d Slab Tiling** | `stream_encoder.cpp`, `stream_decoder.cpp` (`mode2-encoder`, `mode2-decoder`) | Mode 2 streaming `W = 4096..16384` encode & Stage 1/2 decode | **2.1×–2.65×** chunk-fold traffic (`720 -> 272` row transfers; `-38.5 MiB`/rebuild at `W=16384`) | ~90 LOC, **Very Safe** (zero wire change; reuses existing matmul/FFT) | **100% identical** |
+| **#3** | **Streaming Stage 3b Two-Sided `V_4`-Coset Cauchy Apply + Full-Coset `s_4`-Compressed Weights & Scale Absorption** | `stream_decoder.cpp`, `locators.cpp` (`mode2-decoder`) | Streaming bursts `E = 48..1024+` (`GF16` & `GF32`) | **3.5×–15.1×** burst payload apply (**>100×** full-coset weights); `~24 ms -> ~1.65 ms` at `E=1024` | ~140 LOC, **Safe** (mandatory `a_m != b_c` fallback guard!) | **100% identical** |
+| **#4** | **Streaming Single-Read Weighted `Flat256` Fold + Outer `512 B` L1d Slab Tiling** | `stream_encoder.cpp`, `stream_decoder.cpp` (`mode2-encoder`, `mode2-decoder`) | Causal streaming `W = 4096..16384` encode & Stage 1/2 decode | **2.1×–2.65×** chunk-fold traffic (`720 -> 272` row transfers; `-38.5 MiB`/rebuild at `W=16384`) | ~90 LOC, **Very Safe** (zero wire change; reuses existing matmul/FFT) | **100% identical** |
 | **#5** | **Mode 1 `emit_repair_set` API (`fft_targets`) + Pure-B Bounded Column-Slab & `post_scale` Fusion + 256-bit GFNI Partial-Mask Leaf Fusion / Cross-Slab Panel Hoisting** | `fountain_encoder.cpp`, `fountain_decoder.cpp`, `kernels_avx2_gfni.cpp` (`mode1-encoder`, `mode1-decoder`, `simd-kernels`) | Selective NACK `99%` encode; `S = 64 KiB` Regime B decode (DTLB fix) | **95.2×** less packing / **1.80×** `99%` encode; **1.8×–2.6×** `S = 64 KiB` Regime B; **1.10×** `64 KiB` matmul | ~200 LOC across 3 independent PRs, **Safe** | **100% identical** (additive API) |
-| **#6** | **Mode 2 Stage 3b-Fast-B `V_11` Quotient Payload Tree (`E >= 512..4096`)** | `stream_decoder.cpp`, `poly_trees.cpp` (`mode2-decoder`) | Huge Mode 2 bursts `E = 512..16384` | **23×–94×** payload ops vs direct `O(E^2)` | ~130 LOC, **Moderate** (workspace-budgeted fallback to Fast-A) | **100% identical** |
-| **#7** | **Mode 2 Stage 3c Bounded Disposable Incremental RREF + Read-Only Tentative Proportionality Check** | `stream_decoder.cpp` (`mode2-decoder`) | Long staggered single-arrival bursts (`m = 1..E`) | **21×–340×** scalar RREF (`O(E^4) -> E^3/6`) on stable staggered components | ~240 LOC, **Higher Risk** (strict expiry/rollback invariants) | **100% identical** |
+| **#6** | **Streaming Stage 3b-Fast-B `V_11` Quotient Payload Tree (`E >= 512..4096`)** | `stream_decoder.cpp`, `poly_trees.cpp` (`mode2-decoder`) | Huge streaming bursts `E = 512..16384` | **23×–94×** payload ops vs direct `O(E^2)` | ~130 LOC, **Moderate** (workspace-budgeted fallback to Fast-A) | **100% identical** |
+| **#7** | **Streaming Stage 3c Bounded Disposable Incremental RREF + Read-Only Tentative Proportionality Check** | `stream_decoder.cpp` (`mode2-decoder`) | Long staggered single-arrival bursts (`m = 1..E`) | **21×–340×** scalar RREF (`O(E^4) -> E^3/6`) on stable staggered components | ~240 LOC, **Higher Risk** (strict expiry/rollback invariants) | **100% identical** |
 
 > **Recommended Immediate Execution Order (right after `#138` finishes):** Land **#1, #2, #3, #4, and #5** in parallel across owning agents (`arch-tower`/`mode1-decoder`, `mode2-decoder`, `mode2-encoder`, `mode1-encoder`, `simd-kernels`). They touch disjoint files, preserve 100% wire compatibility, and attack every empirically verified bottleneck in the suite.
 
@@ -221,11 +221,11 @@ Status emit_repair_set(const uint32_t* repair_indices,
 
 ---
 
-## Subproblem 3 — Mode 2 Stage 3b Fast Two-Sided `V_4`-Coset Cauchy Apply & `V_11` Quotient Tree
+## Subproblem 3 — Causal Streaming Stage 3b Fast Two-Sided `V_4`-Coset Cauchy Apply & `V_11` Quotient Tree
 
 ### 3.1 Exact Algebraic Foundation (Python-Verified in Both `GF16` and `GF32`)
 
-In Mode 2 (`stream_decoder.cpp:1948-2091`), `solve_dense_cauchy_block` recovers $`E`$ erased source packets $`\{y_b = \delta_c \oplus \omega_u\}`$ from $`E`$ repair packets $`\{x_a = \gamma_m \oplus \omega_q\}`$ via the inverse Cauchy formula:
+In the causal streaming decoder (`stream_decoder.cpp:1948-2091`), `solve_dense_cauchy_block` recovers $`E`$ erased source packets $`\{y_b = \delta_c \oplus \omega_u\}`$ from $`E`$ repair packets $`\{x_a = \gamma_m \oplus \omega_q\}`$ via the inverse Cauchy formula:
 
 ```math
 D_b = r_{y_b} \sum_{a=0}^{E-1} \frac{d_{x_a} R_a}{y_b \oplus x_a}, \qquad r_y = \frac{A(y)}{B'(y)}, \qquad d_x = \frac{B(x)}{A'(x)}.
@@ -233,7 +233,7 @@ D_b = r_{y_b} \sum_{a=0}^{E-1} \frac{d_{x_a} R_a}{y_b \oplus x_a}, \qquad r_y = 
 
 Currently, Stage 3b computes $`r_y, d_x`$ in $`O(E \log^2 E)`$ (`CauchyBurstWeights`) and STILL executes the matrix apply as a dense $`E \times E`$ `matmul` ($`1,048,576`$ field muls and $`1,048,576`$ inversions at $`E = 1024`$!).
 
-Because Mode 2 emits repairs in **$`B_p = 16`$ keyed $`V_4`$-cosets** and burst losses remove contiguous source runs inside $`V_{15}`$, group the $`E`$ repairs into $`K_x`$ occupied $`V_4`$-cosets $`C_m = \gamma_m \oplus V_4`$ (using Cantor coordinate with low 4 bits cleared: `gamma_m = omega(coord & ~15u)` — **NEVER clear bits of the packed field element!**) and the $`E`$ erased sources into $`K_y`$ occupied $`V_4`$-cosets $`\tilde{C}_c = \delta_c \oplus V_4`$.
+Because `StreamEncoder` emits repairs in **$`B_p = 16`$ keyed $`V_4`$-cosets** and burst losses remove contiguous source runs inside $`V_{15}`$, group the $`E`$ repairs into $`K_x`$ occupied $`V_4`$-cosets $`C_m = \gamma_m \oplus V_4`$ (using Cantor coordinate with low 4 bits cleared: `gamma_m = omega(coord & ~15u)` — **NEVER clear bits of the packed field element!**) and the $`E`$ erased sources into $`K_y`$ occupied $`V_4`$-cosets $`\tilde{C}_c = \delta_c \oplus V_4`$.
 
 > **Theorem 3A (Two-Sided $`V_4`$-Coset Compressed Cauchy Apply — Full & Partial Cosets):**  
 > In our Cantor tower, $`s_4(z) = z^{16} \oplus z`$ is additive with $`\ker(s_4) = V_4`$ and formal derivative $`s'_4(z) \equiv 1`$. Therefore, for every coset $`C_m = \gamma_m \oplus V_4`$, its vanishing polynomial is $`L_m(z) = \prod_{q=0}^{15}(z \oplus \gamma_m \oplus \omega_q) = s_4(z) \oplus s_4(\gamma_m)`$ with $`L'_m \equiv 1`$.  
@@ -273,14 +273,14 @@ Because Mode 2 emits repairs in **$`B_p = 16`$ keyed $`V_4`$-cosets** and burst 
   const uint64_t comp_ops = 16ull * K_x * K_y + 64ull * (K_x + K_y) + (full_both ? 0ull : 2ull * E);
   const bool use_fast_a = (E >= 48u) && (comp_ops * 4ull < 3ull * uint64_t{E} * E) && cosets_disjoint;
   ```
-  *(Re-calibrate `E_min` and factor `3/4` per ISA/plane-width once Mode 2 benchmarks run.)*
+  *(Re-calibrate `E_min` and factor `3/4` per ISA/plane-width once streaming benchmarks run.)*
 
 ### 3.5 Exact Arithmetic Speedup & Phase-2 Extension (`Stage 3b-Fast-B`, `V_11` Quotient Tree)
 
 > **Theorem 3C (Universal Flag Isomorphism — Python-Verified for ALL $`r = 1..28`$):**  
 > Although $`s_4(v_{4+k}) \ne v_k`$ elementwise (e.g. $`s_4(v_8) = \text{0x4f} \ne v_4 = \text{0xae}`$), `omega32_index(s_4(v_{4+k}))` is **unit upper-triangular with bit $`k`$ as MSB**, proving **$`s_4(V_{4+r}) = V_r`$ identically for every $`r \in [1, 28]`$!**
 >
-> Consequently, **$`s_4(V_{15}) = V_{11}`$ (size `2,048`)** in **BOTH `GF16` and `GF32`**, and every Mode 2 source coset key $`b_c = s_4(\delta_c)`$ lies on a fixed `2,048`-point `V_11` quotient grid (`omega16_index(b_c) < 2048`)!
+> Consequently, **$`s_4(V_{15}) = V_{11}`$ (size `2,048`)** in **BOTH `GF16` and `GF32`**, and every streaming source coset key $`b_c = s_4(\delta_c)`$ lies on a fixed `2,048`-point `V_11` quotient grid (`omega16_index(b_c) < 2048`)!
 
 For massive bursts ($`E \ge 512..4096`$, $`K_x \ge 32..256`$), replace Step 2's $`K_y \times K_x`$ matmul with **`SparsePayloadTree`** (`poly_trees.cpp:1586`) on the $`K_x`$ quotient roots $`\{a_m\}`$ (reusing 1 scalar tree across all 16 channels!), evaluate each degree-$`\lt K_x`$ numerator $`N_j(t)`$ on $`V_{11}`$ via `fft_targets` / size-2048 FFT, and notice **`F_A(b_c)` in $`r_c`$ CANCELS `1/F_A(b_c)` from the rational sum identically** when repair cosets are full!
 
@@ -295,7 +295,7 @@ For massive bursts ($`E \ge 512..4096`$, $`K_x \ge 32..256`$), replace Step 2's 
 
 ---
 
-## Subproblem 4 — Mode 2 `StreamEncoder` `W = 16384` Bottleneck & Stage 3c Incremental RREF
+## Subproblem 4 — `StreamEncoder` `W = 16384` Bottleneck & Stage 3c Incremental RREF
 
 ### 4.1 Why `StreamEncoder` Drops to `0.16 GB/s` at `W = 16384` — Single-Read Weighted `Flat256` Fold
 

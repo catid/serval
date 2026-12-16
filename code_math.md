@@ -11,11 +11,11 @@ This document maps the implemented streaming algorithms and mathematical results
 1. [Causal Streaming Erasure Coding](#1-causal-streaming-erasure-coding)
 2. [Tower Arithmetic](#2-tower-arithmetic)
 3. [Additive FFTs](#3-additive-ffts)
-4. [Mode 2 Sliding Window](#4-mode-2-sliding-window)
+4. [v1 Causal Sliding Window](#4-v1-causal-sliding-window)
 5. [Calibration Data and Provenance](#5-calibration-data-and-provenance)
 6. [Source Layout Summary](#6-source-layout-summary)
 7. [Super-Block Folding, Tiny Windows & Short/Relative Frames](#7-super-block-folding-tiny-windows--shortrelative-frames)
-8. [Large-Burst Mode 2 Upgrades, 98-Export C99 ABI & Governance](#8-large-burst-mode-2-upgrades-98-export-c99-abi--governance)
+8. [Large-Burst v1 Streaming Upgrades, 98-Export C99 ABI & Governance](#8-large-burst-v1-streaming-upgrades-98-export-c99-abi--governance)
 9. [Hot/Cold Working-Set Split & Blocked Basis Conversion](#9-hotcold-working-set-split--blocked-basis-conversion)
 10. [Serval v2 Streaming Engines and Kernel Map](#10-serval-v2-streaming-engines-and-kernel-map)
 
@@ -25,7 +25,7 @@ This document maps the implemented streaming algorithms and mathematical results
 
 | Theory reference ([Ch 1 §1](docs/math/01-paradigms-and-tower.md#1-causal-streaming-erasure-coding-from-first-principles)) | Code |
 | :--- | :--- |
-| [§1.1–§1.2](docs/math/01-paradigms-and-tower.md#11-streaming-vs-block-erasure-coding) Mode 2 causal subspace-Cauchy streaming | `serval::StreamEncoder` / `serval::StreamDecoder` (`include/cheetah_rateless/stream.hpp`, `src/internal/stream/stream_{encoder,decoder}.cpp`) |
+| [§1.1–§1.2](docs/math/01-paradigms-and-tower.md#11-streaming-vs-block-erasure-coding) Serval v1 causal subspace-Cauchy streaming | `serval::StreamEncoder` / `serval::StreamDecoder` (`include/cheetah_rateless/stream.hpp`, `src/internal/stream/stream_{encoder,decoder}.cpp`) |
 | [§1.1](docs/math/01-paradigms-and-tower.md#11-streaming-vs-block-erasure-coding) Serval v2 streaming (`R4`/`R6` + `M2-DEC`, `T32`, experimental `T64`) | `include/serval/serval_c.h` (`serval::v2` in `include/serval.hpp`), `src/internal/v2_stream/{r4_stream,m2_dec,t32_stream,t64_stream}.cpp` |
 | End-to-end algebraic & differential tests | `tests/test_stream.cpp`, `tests/test_stream_algo_upgrades.cpp`, `tests/test_serval_v2_stream.cpp`, `tests/test_algebraic_theorems.cpp`, `tests/test_fuzz_differential.cpp` |
 | Streaming competitor data | `results/serval_mode2_vs_cauchy.csv`, `results/competitors/mode2_streaming.csv`, `results/serval_v2_benchmarks.csv`, `results/competitors/siamese_progressive_fresh.csv`, `results/competitors/environment.txt` |
@@ -96,7 +96,7 @@ The historical design analysis in [`docs/ALGORITHMIC_OPTIMIZATIONS.md`](docs/ALG
 
 ---
 
-## 4. Mode 2 Sliding Window
+## 4. v1 Causal Sliding Window
 
 ### 4.1 Wire Format and Validation
 
@@ -142,9 +142,9 @@ Compact and relative forms (`include/cheetah_rateless/stream.hpp`; all omit `rep
 | Stage 3c & [§5.5.2](docs/math/07-mode2-causal-streaming.md#552-bounded-active-state-partitioning-exiting-leaf-reversion-and-multi-step-modular-stride-learning) | `run_staircase_rref` (general bound $`\min(\mathrm{ring\_cap}, 1024)`$ via `compute_rref_limit`; persistent tableau $`\min(W, \mathrm{rref\_lim}, 512)`$ via `compute_prref_col_cap` / `compute_prref_row_cap`, `stream_decoder.cpp:492-518`, partitioned into `kHotEqCap = 64` / `kHotPrrefCap = 64` hot prefix + demand-paged cold tail, §9.1), the multi-block Schur path, the same-coordinate spanning forest and opt-in cycle check |
 | Transactions, integrity & trust-transport default | `ComponentTx`, `EvictionTx`, `verify_candidates_before_commit`; `StreamConfig::verify_wire_consistency` (`include/cheetah_rateless/stream.hpp:178`, default `false` — trusts authenticated transport, skipping redundant all-known repair / duplicate source / duplicate active repair / overdetermined / fundamental-cycle payload re-verification in $`O(1)`$; toggle prospectively via `StreamDecoder::set_verify_wire_consistency` at `include/cheetah_rateless/stream.hpp:2295` / `stream_decoder.cpp:15645`; odd-$`S`$ zero-padding, empty-window zero payload, and header/bounds checks remain always fail-closed) |
 | Recovery delivery | `StreamRecoverCallback` or `StreamDecoder::pop_recovered` |
-| Rank-deficiency trace ([Ch 7 §5.5](docs/math/07-mode2-causal-streaming.md#55-the-three-stage-causal-decoder)) | The singular and full-rank determinants are checked in `tests/test_algebraic_theorems.cpp` (its stream payloads come from a seeded generator, so the literal right-hand sides and the [Ch 7 §5.3](docs/math/07-mode2-causal-streaming.md#53-theorem-52-the-single-read-weighted-fold) fold values `0x20B4` / `0xD9BC` are not asserted there); Mode 2 behavior in `tests/test_stream.cpp` |
+| Rank-deficiency trace ([Ch 7 §5.5](docs/math/07-mode2-causal-streaming.md#55-the-three-stage-causal-decoder)) | The singular and full-rank determinants are checked in `tests/test_algebraic_theorems.cpp` (its stream payloads come from a seeded generator, so the literal right-hand sides and the [Ch 7 §5.3](docs/math/07-mode2-causal-streaming.md#53-theorem-52-the-single-read-weighted-fold) fold values `0x20B4` / `0xD9BC` are not asserted there); v1 streaming behavior in `tests/test_stream.cpp` |
 
-### 4.6 Mode 2 Workspace
+### 4.6 v1 Streaming Workspace
 
 The exact totals are `StreamEncoder::required_workspace_bytes`, `StreamEncoder::required_scratch_bytes`, `StreamDecoder::required_workspace_bytes`, and `StreamDecoder::required_scratch_bytes`. `StreamDecoder::required_workspace_bytes` sizes the history ring with `compute_ring_capacity` ($`\mathrm{next\_pow2}(\mathrm{clamp}(hW, 256, 65536))`$, $`h`$ = `decoder_history_windows`, default 2) and the equation store with `compute_max_active_eqs`: with $`c =`$ `decoder_max_active_repairs`, $`c = 0`$ selects $`\max(2W, 256)`$, $`1 \le c \le 65{,}536`$ selects $`\max(16, c)`$, and larger values are invalid. It also budgets the chunk transform caches and the recovery FIFO. On Linux, owned `Workspace` allocations of at least 2 MiB first try 2 MiB alignment and `madvise(MADV_HUGEPAGE)`, falling back to ordinary alignment (`src/workspace.cpp`). `required_scratch_bytes` comes from `compute_scratch_breakdown`:
 
@@ -174,9 +174,9 @@ where `outer` covers admission buffers, the `ComponentTx` log, and the `Eviction
 | `src/internal/core/` | Tower tables, FWHTs, thresholds |
 | `src/internal/kernels/` | Eight SIMD/Scalar backends and runtime dispatch |
 | `src/internal/poly/` | Subproduct trees, sparse trees, locators, basis conversion |
-| `src/internal/stream/` | v1 Mode 2 causal sliding-window encoder and decoder |
+| `src/internal/stream/` | Serval v1 causal sliding-window encoder and decoder |
 | `src/internal/v2_common/`, `src/internal/v2_stream/` | Serval v2 streaming engines (`M2-DEC`, `R4`/`R6`, `T32`, `T64`) and per-ISA streaming kernels |
-| `src/serval_c.cpp`, `src/serval_c_stream.cpp`, `src/serval_v2_c.cpp`, `cmake/c_api.cmake` | Pure-streaming C99 ABI implementation (`SERVAL_C_ABI_VERSION == 1`; exact **`98`** exported `serval_*` functions: `16` common/ISA/thread-pool + `67` v1 Mode 2 stream + `15` v2 streaming symbols) |
+| `src/serval_c.cpp`, `src/serval_c_stream.cpp`, `src/serval_v2_c.cpp`, `cmake/c_api.cmake` | Pure-streaming C99 ABI implementation (`SERVAL_C_ABI_VERSION == 1`; exact **`98`** exported `serval_*` functions: `16` common/ISA/thread-pool + `67` v1 stream + `15` v2 streaming symbols) |
 | `tests/`, `.github/workflows/ci.yml` | Unit, theorem, differential, adversarial, C99/C11 ABI tests, manifest-driven ELF/ABI/ARM64 auditor `tests/audit_isa.py`, and CI workflow `.github/workflows/ci.yml` |
 
 ---
@@ -185,7 +185,7 @@ where `outer` covers admission buffers, the `ComponentTx` log, and the `Eviction
 
 Throughout, $`w_s = s_s(x)`$ denotes the subspace polynomials at the evaluation point, computed as $`w_0 = x`$, $`w_{s+1} = w_s^2 \oplus w_s`$, and `kTowerLchTables.s_basis[s][p]` $`= s_s(v_p)`$.
 
-### 7.1 Mode 2 Encoder Super-Block Fold
+### 7.1 v1 Encoder Super-Block Fold
 
 The encoder's weighted fold is [Theorem 5.2](docs/math/07-mode2-causal-streaming.md#53-theorem-52-the-single-read-weighted-fold) with a shifted chunk origin, called "Theorem 4A" in the sources. A chunk of $`G = 2^g`$ rows at `base` lies in the aligned super-block of $`B`$ = `eff_max_chunk` rows that contains it, and its inverse transform $`\hat{d}`$ is taken at the shift $`\omega_{\mathrm{base} \bmod B}`$ (an $`\mathbb{F}_{2^8}`$ element). With $`h_c`$ the anchor relative to the chunk origin and $`h_B`$ the anchor relative to the super-block origin, the weights are
 
@@ -216,9 +216,9 @@ and every chunk of the super-block shares the same final 16-point forward transf
 
 ---
 
-## 8. Large-Burst Mode 2 Upgrades, 98-Export C99 ABI & Governance
+## 8. Large-Burst v1 Streaming Upgrades, 98-Export C99 ABI & Governance
 
-### 8.1 Mode 2 Decoder: `4B.2`, `4B.1` Three-Route Burst Solver & `4B.4` Global Rolling `Q_gamma`
+### 8.1 v1 Decoder: `4B.2`, `4B.1` Three-Route Burst Solver & `4B.4` Global Rolling `Q_gamma`
 
 Implemented in `src/internal/poly/locators.cpp` and `src/internal/stream/stream_decoder.cpp` (`+0 B` scratch HWM; `-75..-272 KiB` net workspace RAM on eligible moderate-stride `is_global_q_fold_config` configs with `W >= 1,024` and `plane_stride <= 8,192 B`):
 
@@ -234,11 +234,11 @@ Implemented in `src/internal/poly/locators.cpp` and `src/internal/stream/stream_
 
 - **Pure-Streaming C99 ABI (`include/serval/serval_c.h`, `src/serval_c.cpp`, `src/serval_c_stream.cpp`, `src/serval_v2_c.cpp`, `cmake/c_api.cmake`):** Exports exactly **`98`** `SERVAL_C_API` functions verified 1-to-1 across header, sources, linker version script, and `tests/audit_isa.py`:
   - *Common / ISA / Thread Pool (`16` symbols):* `serval_abi_version`, `serval_version_string`, `serval_status_string`, `serval_tier_name`, `serval_isa_*` (8 functions), `serval_has_forced_isa`, and `serval_thread_pool_{create,destroy,num_threads}`.
-  - *v1 Mode 2 Streaming (`67` symbols):* `serval_stream_config_default`, `serval_stream_{encoder,decoder}_*`, `serval_stream_repair_header_*`, `serval_stream_{compact,short,relative}_frame_*`, and `serval_stream_decoder_{set,get}_verify_wire_consistency`.
+  - *Serval v1 Streaming (`67` symbols):* `serval_stream_config_default`, `serval_stream_{encoder,decoder}_*`, `serval_stream_repair_header_*`, `serval_stream_{compact,short,relative}_frame_*`, and `serval_stream_decoder_{set,get}_verify_wire_consistency`.
   - *v2 Streaming (`15` symbols):* `serval_wire_profile_name` plus `14` `serval_stream_v2_*` functions covering `R4`, `T32`, `T64`, and `M2-DEC`.
 - **ELF Purity Auditor & Governance:** `tests/audit_isa.py` parses `CMakeLists.txt` + `cmake/*.cmake` to audit all `20/20` baseline TUs (`0 tzcnt`, `0 f3 0f bc`, `0` VEX/EVEX/BMI/SSSE3/SSE4/AVX/`.init_array`, permitting baseline x86-64 SSE/SSE2), all `13/13` x86-64 SIMD leaves (`0` `.text` COMDAT, `0` weak `FUNC`), `0` Hooks-OFF symbol leaks across `.o`/`.a`/`.so`, exact `98/98` `libserval.so` exports, and `--arm64-obj` ARMv8.0-A NEON purity.
 
-### 8.3 Mode 2 Encoder: Polynomial-Domain Super-Block Pacing & Multi-Leaf Fusion (`src/internal/stream/stream_encoder.cpp`)
+### 8.3 v1 Encoder: Polynomial-Domain Super-Block Pacing & Multi-Leaf Fusion (`src/internal/stream/stream_encoder.cpp`)
 
 All upgrades below preserve `+0 B` workspace/scratch (`sizeof(CosetBank) == 176` at `:620-621`, `sizeof(Impl) == 768` at `:6813-6815`, with `bank_right_rows` + `kBankSlidBit` / `kBankRightRowsMask` packed into `Impl`'s existing 2 B padding at `:908-910` and partial-block state packed into `CosetBank`'s 4 B tail at `:573-576`) and `0` wire/ABI changes:
 
@@ -252,7 +252,7 @@ All upgrades below preserve `+0 B` workspace/scratch (`sizeof(CosetBank) == 176`
 
 ## 9. Hot/Cold Working-Set Split & Blocked Basis Conversion
 
-### 9.1 Mode 2 Decoder: Hot/Cold Working-Set Split, Bounded Scratch, Exiting-Leaf Reversion & Multi-Step EMA
+### 9.1 v1 Decoder: Hot/Cold Working-Set Split, Bounded Scratch, Exiting-Leaf Reversion & Multi-Step EMA
 
 Implemented in `src/internal/stream/stream_decoder.cpp` (`0` wire/ABI changes, `+0 B` `required_scratch_bytes` HWM, zero heap allocations, `reset()` writes zero bytes in the cold tail):
 
@@ -285,7 +285,7 @@ This section maps the **Serval v2** streaming engines ([Ch. 9](docs/math/09-serv
 | Algorithm / Mechanism | Math Link | Symbols (`src/internal/v2_*`) |
 | :--- | :--- | :--- |
 | `R4`/`R6` profile table (`W in {64, 128, 1024, 4096, 8192, 16384}`) | [§9.3](docs/math/09-serval-v2-streaming.md#93-r4--r6-steady-state-linear-window-repair-law) | `v2_common/v2_primitives.cpp` (`W in {4096, 8192, 16384}` share $`L = 255 = 51 \cdot 5`$, $`B = 68`$, $`N = 229`$, `r4_bank_base_freq`) |
-| `R4`/`R6` Mode 2A 2-bank cursor, fused `r_delay == 0` 1-pass `add_source` & Mode 2B lazy scan | [§9.3 (1)–(3)](docs/math/09-serval-v2-streaming.md#93-r4--r6-steady-state-linear-window-repair-law) | `v2_stream/r4_stream.cpp`: `r4_encoder_add_source`, `r_delay == 4` fused steady-state, outlined 1-pass zero-copy `r_delay == 0` steady-state (`stream_r4_add_src_r0_fused`), `r4_encoder_emit_repair`, Mode 2B `SERVAL_V2_FLAG_LAZY_FULL_SCAN` |
+| `R4`/`R6` 2-bank physical cursor, fused `r_delay == 0` 1-pass `add_source` & lazy full-scan | [§9.3 (1)–(3)](docs/math/09-serval-v2-streaming.md#93-r4--r6-steady-state-linear-window-repair-law) | `v2_stream/r4_stream.cpp`: `r4_encoder_add_source`, `r_delay == 4` fused steady-state, outlined 1-pass zero-copy `r_delay == 0` steady-state (`stream_r4_add_src_r0_fused`), `r4_encoder_emit_repair`, lazy full-scan `SERVAL_V2_FLAG_LAZY_FULL_SCAN` |
 | `M2-DEC` rectangular $`\mathbb{F}_{2^{32}}`$ RREF, $`A`$-scaled folding hysteresis, `known_contig_end` & `+0 B` lazy replay horizon | [§9.2](docs/math/09-serval-v2-streaming.md#92-m2-dec-rectangular-gf232-sliding-window-decoder) | `v2_stream/m2_dec.cpp`: `known_contig_end` / `advance_known_contig_end`, $`A`$-scaled fold/unfold hysteresis `fold_thresh_x8 = (A * 72) / 17` / `unfold_thresh_x8 = (A * 104) / 17`, zero-SWAR `~0ULL` known-mask scan, `+0 B` `SERVAL_V2_FLAG_M2_LAZY_HORIZON` / `effective_lazy_horizon` / maturity replay, `m2_decoder_add_source` |
 | `T32` & `T64` factored shifted-Cauchy inverse fastpath & zero-roundtrip complete-burst commit | [§9.4](docs/math/09-serval-v2-streaming.md#94-t32-67-b--t64-tiny-variable-length-burst-codecs) | `v2_stream/t32_stream.cpp` (direct 0/1-unknown solve via `kT32ShiftT ^ min_body_z`, complete-burst direct commit) & `v2_stream/t64_stream.cpp` (direct 0/1-unknown solve via `(1ULL << 63) ^ min_body_z`, complete-burst direct commit) |
 

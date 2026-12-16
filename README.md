@@ -2,13 +2,13 @@
 
 **Zero-dependency sliding-window streaming erasure coding for lossy networks — sub-microsecond repair emission, microsecond burst recovery, and up to 221 GB/s streaming throughput.**
 
-Serval rebuilds lost packets on the fly without block-buffering delay, retransmissions, or backchannels behind `#include <serval.hpp>` and `#include <serval/serval_c.h>`. It delivers two complementary streaming FEC engines sharing a primitive Reed–Solomon binary tower (`0x11D`): **Mode 2 Causal Sliding-Window Streaming** (`StreamEncoder` / `StreamDecoder`, `W = 16..16,384`, exact subspace-Cauchy recovery across bursts far beyond `255` packets) and **Serval v2 Low-Latency Streaming** (`R4`/`R6` rolling DFT+moment encoders paired with the `M2-DEC` rectangular RREF decoder, plus `64 B` tiny-packet `T32` and exact-MDS `GF(2^64)` `T64` burst profiles for VoIP, video, gaming, telemetry, and QUIC/UDP). A single binary auto-dispatches at runtime across **6 x86-64 SIMD ISAs** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` *(cross-compiled)*, and portable `Scalar` C++20 (`-fno-exceptions -fno-rtti`, `0` hot-path allocations) with **C99 (`98` ABI exports)**, **Python**, **Rust**, and **Go** bindings.
+Serval rebuilds lost packets on the fly without block-buffering delay, retransmissions, or backchannels behind `#include <serval.hpp>` and `#include <serval/serval_c.h>`. It delivers two complementary streaming FEC engines sharing a primitive Reed–Solomon binary tower (`0x11D`): **Serval v1 Causal Sliding-Window Streaming** (`StreamEncoder` / `StreamDecoder`, `W = 16..16,384`, exact subspace-Cauchy recovery across bursts far beyond `255` packets) and **Serval v2 Low-Latency Streaming** (`R4`/`R6` rolling DFT+moment encoders paired with the `M2-DEC` rectangular RREF decoder, plus `64 B` tiny-packet `T32` and exact-MDS `GF(2^64)` `T64` burst profiles for VoIP, video, gaming, telemetry, and QUIC/UDP). A single binary auto-dispatches at runtime across **6 x86-64 SIMD ISAs** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` *(cross-compiled)*, and portable `Scalar` C++20 (`-fno-exceptions -fno-rtti`, `0` hot-path allocations) with **C99 (`98` ABI exports)**, **Python**, **Rust**, and **Go** bindings.
 
 ---
 
 ## Benchmarks at a Glance
 
-Measured on an idle **64-core AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `1,408 B` packets unless noted, every decoded byte `memcmp`-verified; Serval v2 `R4`/`M2-DEC`/`T32`/`T64` rows measured on primitive RS `0x11D`, v1 Mode 2 rows archived from the pre-migration `0x11B` sweep — see [BENCHMARKS.md](BENCHMARKS.md) for full provenance):
+Measured on an idle **64-core AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `1,408 B` packets unless noted, every decoded byte `memcmp`-verified; Serval v2 `R4`/`M2-DEC`/`T32`/`T64` rows measured on primitive RS `0x11D`, v1 streaming rows archived from the pre-migration `0x11B` sweep — see [BENCHMARKS.md](BENCHMARKS.md) for full provenance):
 
 | Workload | Serval (`1T` / `64T`) | Headline |
 | :--- | :--- | :--- |
@@ -19,9 +19,9 @@ Measured on an idle **64-core AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `1
 | **Tiny-Packet `T32` & Exact-MDS `T64` (`W = 64`, `S = 64 B`)** | **`120–160 ns` emit · `170–461 ns` burst dec (`1T`)** | Recovers `1–3` (`T32`) or `1–4` (`T64`) packet bursts on `64 B` VoIP/game frames in **`29.4–37.7 KiB`** total encoder + decoder RAM |
 | **Burst & Blackout Recovery (`E = 32..1,024`)** | **`31 us` (`E = 32`) · `331 us` (`E = 256`) `1T` p50** | **`1.8x` faster** than Siamese (`55 us` at `E = 32`; Siamese caps at `E <= 255`); **`100%`** recovery across `2,048`-datagram blackouts (`1,280` source erasures) |
 
-| Serval v2 Low-Latency Streaming (`M2-DEC`, `R4`, `T32` & `T64`) | Mode 2 Sliding Window Across 6 ISAs & vs Competitors |
+| Serval v2 Low-Latency Streaming (`M2-DEC`, `R4`, `T32` & `T64`) | Serval v1 Causal Sliding Window Across 6 ISAs & vs Competitors |
 | :---: | :---: |
-| ![Serval v2 Low-Latency Streaming](docs/charts/v2_streaming_m2_r4_tiny.png) | ![Mode 2 Sliding Window vs Competitors](docs/charts/mode2_isa_and_competitors.png) |
+| ![Serval v2 Low-Latency Streaming](docs/charts/v2_streaming_m2_r4_tiny.png) | ![Serval v1 Causal Sliding Window vs Competitors](docs/charts/mode2_isa_and_competitors.png) |
 
 Full methodology, 6-ISA + `Scalar` sweeps, burst/blackout tables, and workloads where Siamese or CauchyCaterpillar leads: **[BENCHMARKS.md](BENCHMARKS.md)**.
 
@@ -29,7 +29,7 @@ Full methodology, 6-ISA + `Scalar` sweeps, burst/blackout tables, and workloads 
 
 ## How Serval Works
 
-- **Causal Subspace-Cauchy Streaming (`Mode 2`):** Maps sequence numbers into $`V_{15} \subset \mathbb{F}_{2^{16}}`$ over the primitive Reed–Solomon byte field **`GF(2^8)` polynomial `0x11D`** ($`x^8 + x^4 + x^3 + x^2 + 1`$, stacked to `GF(2^16)` and `GF(2^32)`). Aligned chunks precompute unshifted $`\mathbb{F}_{2^8}`$-twiddle additive transforms and fold into 16-repair micro-cosets via a single-read weighted fold ($`O(W / 16)`$ ops/repair), while the three-stage causal decoder combines progressive chunk cancellation, degree-1 peeling, coset-compressed burst inversion, and demand-paged hot/cold Gauss–Jordan elimination across `W = 16..16,384` with compact `2–9 B` VoIP/gaming headers.
+- **Causal Subspace-Cauchy Streaming (`Serval v1`):** Maps sequence numbers into $`V_{15} \subset \mathbb{F}_{2^{16}}`$ over the primitive Reed–Solomon byte field **`GF(2^8)` polynomial `0x11D`** ($`x^8 + x^4 + x^3 + x^2 + 1`$, stacked to `GF(2^16)` and `GF(2^32)`). Aligned chunks precompute unshifted $`\mathbb{F}_{2^8}`$-twiddle additive transforms and fold into 16-repair micro-cosets via a single-read weighted fold ($`O(W / 16)`$ ops/repair), while the three-stage causal decoder combines progressive chunk cancellation, degree-1 peeling, coset-compressed burst inversion, and demand-paged hot/cold Gauss–Jordan elimination across `W = 16..16,384` with compact `2–9 B` VoIP/gaming headers.
 - **Sub-Microsecond Rolling Windows (`Serval v2` `R4`/`R6` + `M2-DEC`):** Replaces Cauchy chunking on steady-state windows (`W = 64..16,384`, fixed `4 <= S <= 65,536`, `S % 4 == 0`) with odd-order multiplicative DFTs (`L = 15, 85, 255`) plus `4` or `6` PRF-keyed $`\mathbb{F}_{2^{32}}`$ polynomial moments, moving-origin Horner shifts, 2-bank physical cursors, and a rectangular $`U \times V`$ Gauss–Jordan RREF decoder (`M2-DEC`) with lazy replay horizon and zero-allocation fixed workspaces.
 - **Tiny-Packet Shifted-Cauchy Burst Codecs (`Serval v2` `T32` & Experimental `T64`):** Protects variable-length `0..64 B` packets over `W = 64` (and `W = 128` for `T32`) using shifted Cauchy weights over tower $`\mathbb{F}_{2^{32}}`$ (`T32`) or opt-in experimental exact-MDS tower $`\mathbb{F}_{2^{64}}`$ (`T64`, requires `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`, `OFF` by default) plus a 1-byte $`\mathbb{F}_{2^8}`$-inv flag marker (`67 B` repair payload), with `T32` ($`e \le 3`$) and critical `T64` ($`e = 4`$) staircase trace-mismatch nonsingularity verified in Lean 4.
 - **Runtime Multi-ISA Dispatch & Zero Allocations:** Caller-sized `Workspace` slabs keep every hot path free of heap allocations, exceptions, and RTTI, using zero-overhead `VGF2P8AFFINEQB` planar GFNI dispatch with self-inverse Pascal involution conjugation ($`T = \mathtt{0xFFAACC88F0A0C080}`$) and 2-step `0x1D` `PMULL.P8` ARM64 NEON kernels (audited across portable `ARMv8.0-A`, NVIDIA GB300 `neoverse-v2`, and Apple Silicon `apple-m3`) to produce bit-identical wire packets across every SIMD backend, `Scalar`, and thread count.
@@ -89,7 +89,7 @@ int main() {
 
 Available via `#include <serval.hpp>` (`namespace serval::v2` C++20 types & helpers) and `#include <serval/serval_c.h>` (`serval_stream_v2_*` C99 ABI). `R4`/`R6` + `M2-DEC` support `W in {64, 128, 1024, 4096, 8192, 16384}` with 4-byte-aligned fixed payloads (`4 <= S <= 65,536`, `S % 4 == 0`); `T32` supports variable `0..64 B` payloads; experimental `T64` is `OFF` by default and enabled via `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`.
 
-Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`, `98` exports)**, **Python / Rust / Go** bindings (wrapping the v1 Mode 2 C99 ABI), compact packet-framing helpers, and real-UDP socket simulations: **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)**.
+Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`, `98` exports)**, **Python / Rust / Go** bindings (wrapping the v1 streaming C99 ABI), compact packet-framing helpers, and real-UDP socket simulations: **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)**.
 
 ---
 

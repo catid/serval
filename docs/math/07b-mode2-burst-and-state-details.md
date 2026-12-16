@@ -1,6 +1,6 @@
-# Chapter 7b: v1 Mode 2 — Burst Solver Derivations, Pacing & Hot/Cold State Invariants
+# Chapter 7b: Serval v1 — Burst Solver Derivations, Pacing & Hot/Cold State Invariants
 
-[← Ch. 7: v1 Mode 2 Causal Streaming](07-mode2-causal-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 8: Calibration, Bounds & Refs →](08-calibration-references-and-map.md)
+[← Ch. 7: Serval v1 Causal Streaming](07-mode2-causal-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 8: Calibration, Bounds & Refs →](08-calibration-references-and-map.md)
 
 > [!NOTE]
 > **Companion details & proofs for Chapter 7 (§5.3–§5.5):** Super-block pacing and straddling-front cancellation identities, worked hexadecimal examples (Theorems 5.1–5.2 and rank-deficient Hall-matching staircase), proof of Theorem 5.3, three-route Stage-3b burst solvers, global rolling survivor polynomials $`Q_\gamma(X)`$, and hot/cold active-state partitioning invariants.
@@ -76,4 +76,4 @@ Q_\gamma(X) := \bigoplus_{\ell \in \mathcal{L}_\gamma} \frac{P_\ell(X)}{s_4(\gam
 
 ---
 
-[← Ch. 7: v1 Mode 2 Causal Streaming](07-mode2-causal-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 8: Calibration, Bounds & Refs →](08-calibration-references-and-map.md)
+[← Ch. 7: Serval v1 Causal Streaming](07-mode2-causal-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 8: Calibration, Bounds & Refs →](08-calibration-references-and-map.md)

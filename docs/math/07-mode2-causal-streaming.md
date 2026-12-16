@@ -1,17 +1,17 @@
-# Chapter 7: v1 Mode 2 — Zero-Delay Causal Sliding-Window Coding
+# Chapter 7: Serval v1 — Zero-Delay Causal Sliding-Window Coding
 
-[← Ch. 2: Additive FFT Calculus](02-additive-fft-calculus.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7b: v1 Mode 2 Burst & State Details →](07b-mode2-burst-and-state-details.md)
+[← Ch. 2: Additive FFT Calculus](02-additive-fft-calculus.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7b: Serval v1 Burst & State Details →](07b-mode2-burst-and-state-details.md)
 
 > [!NOTE]
-> **Scope (`SERVAL_WIRE_V1 = 0`):** This chapter covers **Serval v1 Mode 2** (causal subspace-Cauchy streaming up to $`W = 16{,}384`$, Theorems 5.1–5.3). For **Serval v2** streaming engines (`M2-DEC` rectangular $`\mathbb{F}_{2^{32}}`$ RREF, `R4`/`R6` odd-DFT + moment windows, and 67-byte `T32`/`T64` shifted-Cauchy burst codecs), see **[Chapter 9](09-serval-v2-streaming.md)**.
+> **Scope (`SERVAL_WIRE_V1 = 0`):** This chapter covers **Serval v1** (causal subspace-Cauchy streaming up to $`W = 16{,}384`$, Theorems 5.1–5.3). For **Serval v2** streaming engines (`M2-DEC` rectangular $`\mathbb{F}_{2^{32}}`$ RREF, `R4`/`R6` odd-DFT + moment windows, and 67-byte `T32`/`T64` shifted-Cauchy burst codecs), see **[Chapter 9](09-serval-v2-streaming.md)**.
 
 ---
 
-## 5. Mode 2: Zero-Delay Causal Sliding-Window Coding
+## 5. Serval v1: Zero-Delay Causal Sliding-Window Coding
 
 ### 5.1 The Causal Cauchy Parity Model
 
-v1 Mode 2 protects a stream $`D_0, D_1, \dots`$ (sequence numbers $`\le 2^{64} - 33`$) over a causal window $`[W_{\mathrm{start}}, W_{\mathrm{end}})`$ of width $`W \le 16{,}384`$ with zero block-buffering delay. Sequence numbers map cyclically into the 15-dimensional subspace $`V_{15} \subset \mathbb{F}_{2^{16}}`$ through the 15-bit index:
+Serval v1 protects a stream $`D_0, D_1, \dots`$ (sequence numbers $`\le 2^{64} - 33`$) over a causal window $`[W_{\mathrm{start}}, W_{\mathrm{end}})`$ of width $`W \le 16{,}384`$ with zero block-buffering delay. Sequence numbers map cyclically into the 15-dimensional subspace $`V_{15} \subset \mathbb{F}_{2^{16}}`$ through the 15-bit index:
 
 ```math
 y(\mathrm{seq}) = \omega_{\mathrm{seq} \bmod 2^{15}} \in V_{15}.
@@ -27,7 +27,7 @@ packed into $`n_p \lceil S / n_p \rceil`$ bytes ($`n_p = 2`$ half-planes for $`\
 
 ### 5.2 Theorem 5.1: Origin-Translated Subspace-Cauchy Chunk Factorization
 
-Direct accumulation costs $`O(W)`$ vector multiplies per repair. Mode 2 instead commits dyadically aligned chunks of size $`G = 2^g \in [16, 256]`$ whose unshifted inverse transforms use pure-$`\mathbb{F}_{2^8}`$ twiddles (`0.50` muls/B/stage).
+Direct accumulation costs $`O(W)`$ vector multiplies per repair. Serval v1 instead commits dyadically aligned chunks of size $`G = 2^g \in [16, 256]`$ whose unshifted inverse transforms use pure-$`\mathbb{F}_{2^8}`$ twiddles (`0.50` muls/B/stage).
 
 **Theorem 5.1 (Origin-Translated Subspace-Cauchy Factorization).** *Let $`[\beta_0, \beta_0 + G)`$ ($`G \mid \beta_0`$) be an aligned chunk not crossing a multiple of $`2^{15}`$, so $`y(\beta_0 + t) = o \oplus \omega_t`$ with $`o = \omega_{\beta_0 \bmod 2^{15}}`$. Let $`\tilde{D}`$ be the unshifted inverse LCH transform of $`(D_{\beta_0}, \dots, D_{\beta_0 + G - 1})`$ on $`V_g`$. For every parity coordinate $`x_r \notin o \oplus V_g`$, setting $`Z = x_r \oplus o`$:*
 
@@ -97,7 +97,7 @@ D_b = r_{y_b} \bigoplus_{a=0}^{E-1} \frac{d_{x_a} R_a}{y_b \oplus x_a}, \qquad r
 
 #### 5.5.1 Quotiented Log-Domain Burst Weights, Three-Route Burst Solving, and Global Rolling Survivor Polynomials
 
-Large-window v1 Mode 2 decoding combines $`s_4`$-quotiented 4,096-point FWHT burst weights ($`E \gt 1{,}024`$), a three-route Stage-3b burst solver (adaptive $`V_b`$-coset compression + pure-XOR shared-coset derivative $`F'_u(y_j)`$, $`s_4`$-quotient sparse payload trees, and factored $`V_{15} = V_8(\mathbb{F}_{2^{16}}) \times V_7(\mathbb{F}_{2^8})`$ transforms), and global rolling 16-row survivor polynomials $`Q_\gamma(X) := \bigoplus_{\ell \in \mathcal{L}_\gamma} P_\ell(X)/(s_4(\gamma) \oplus s_4(u_\ell))`$. (*Full derivations in [Ch. 7b §2](07b-mode2-burst-and-state-details.md#2-proof-of-theorem-53-three-route-burst-solver--rolling-survivors).*)
+Large-window Serval v1 decoding combines $`s_4`$-quotiented 4,096-point FWHT burst weights ($`E \gt 1{,}024`$), a three-route Stage-3b burst solver (adaptive $`V_b`$-coset compression + pure-XOR shared-coset derivative $`F'_u(y_j)`$, $`s_4`$-quotient sparse payload trees, and factored $`V_{15} = V_8(\mathbb{F}_{2^{16}}) \times V_7(\mathbb{F}_{2^8})`$ transforms), and global rolling 16-row survivor polynomials $`Q_\gamma(X) := \bigoplus_{\ell \in \mathcal{L}_\gamma} P_\ell(X)/(s_4(\gamma) \oplus s_4(u_\ell))`$. (*Full derivations in [Ch. 7b §2](07b-mode2-burst-and-state-details.md#2-proof-of-theorem-53-three-route-burst-solver--rolling-survivors).*)
 
 #### 5.5.2 Bounded Active-State Partitioning, Exiting-Leaf Reversion, and Multi-Step Modular Stride Learning
 
@@ -105,8 +105,8 @@ Steady-state decoding decouples from worst-case capacity via a cache-hot $`H = 6
 
 ### 5.6 Memory and Deterministic Replay
 
-Decoder memory is bounded by configuration ($`C_{\mathrm{ring}} = \mathrm{next\_pow2}(\mathrm{clamp}(h W, 256, 65536))`$, retained equations $`\max(2W, 256)`$, chunk/rolling caches, and scratch arena), independent of stream length, with bit-identical deterministic outputs across thread counts and ISAs ([code_math.md §4.6](../../code_math.md#46-mode-2-workspace)).
+Decoder memory is bounded by configuration ($`C_{\mathrm{ring}} = \mathrm{next\_pow2}(\mathrm{clamp}(h W, 256, 65536))`$, retained equations $`\max(2W, 256)`$, chunk/rolling caches, and scratch arena), independent of stream length, with bit-identical deterministic outputs across thread counts and ISAs ([code_math.md §4.6](../../code_math.md#46-v1-streaming-workspace)).
 
 ---
 
-[← Ch. 2: Additive FFT Calculus](02-additive-fft-calculus.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7b: v1 Mode 2 Burst & State Details →](07b-mode2-burst-and-state-details.md)
+[← Ch. 2: Additive FFT Calculus](02-additive-fft-calculus.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7b: Serval v1 Burst & State Details →](07b-mode2-burst-and-state-details.md)

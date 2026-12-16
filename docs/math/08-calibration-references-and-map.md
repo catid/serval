@@ -1,6 +1,6 @@
 # Chapter 8: Empirical Calibration, Impossibility Bounds & Primary References
 
-[← Ch. 7b: v1 Mode 2 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Streaming →](09-serval-v2-streaming.md)
+[← Ch. 7b: Serval v1 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Streaming →](09-serval-v2-streaming.md)
 
 > [!NOTE]
 > **What you'll learn in this chapter:** The Threadripper 9980X (Zen 5) calibration experiments fixing Serval's streaming dispatch crossovers, the streaming optimization ledger, the algebraic bounds governing causal streaming and shifted-Cauchy burst decoding (formalized in **[Ch. 10](10-serval-v2-formal-proofs.md)**), and complete bibliographic references.
@@ -15,9 +15,9 @@ The streaming dispatch thresholds were calibrated on an idle 64-core AMD Ryzen T
 
 | Exp | Question | Result and Adopted Rule |
 | :---: | :--- | :--- |
-| 1 | v1 Mode 2 parity field & anchor placement at $`B_p = 16`$ (`13.8 M` trials) | Keep two-plane $`\mathbb{F}_{2^{16}}`$ default with keyed period-unique anchors: `57 / 2.7 M` staggered stalls at $`+0`$, `0 / 2.7 M` with $`+1`$ covering repair (`16 / 900 k` continuous at $`+0`$, `0 / 900 k` at $`+1`$). $`\mathbb{F}_{2^{32}}`$ option had `0 / 2.7 M` staggered and `0 / 900 k` continuous at $`+0`$. |
+| 1 | Serval v1 parity field & anchor placement at $`B_p = 16`$ (`13.8 M` trials) | Keep two-plane $`\mathbb{F}_{2^{16}}`$ default with keyed period-unique anchors: `57 / 2.7 M` staggered stalls at $`+0`$, `0 / 2.7 M` with $`+1`$ covering repair (`16 / 900 k` continuous at $`+0`$, `0 / 900 k` at $`+1`$). $`\mathbb{F}_{2^{32}}`$ option had `0 / 2.7 M` staggered and `0 / 900 k` continuous at $`+0`$. |
 | 3 | Conjugate-orbit additive FFT vs. $`\Phi_{16}`$ / $`\Phi_{32}`$ | Disable orbit FFT: $`\Phi_{16}/\Phi_{32}`$ is `1.54–2.56x` (Tier 2) and `3.33–4.75x` (Tier 3) faster because orbit folding took `43.8–80.3%` of wall time. |
-| 5 | v1 Mode 2 schedule: flat 256-chunk ring vs. dyadic ramp `16..1024` | Flat schedule default with effective chunk cap $`16`$ ($`W \le 128`$) and $`\max(16, \min(g_{\mathrm{cfg}}, \mathrm{clamp}(2^{\lfloor \log_2 \lfloor W/4 \rfloor \rfloor}, 64, 256)))`$ ($`W \ge 129`$): `+24%` to `+76%` throughput and `13–58x` lower source-add p99. |
+| 5 | Serval v1 schedule: flat 256-chunk ring vs. dyadic ramp `16..1024` | Flat schedule default with effective chunk cap $`16`$ ($`W \le 128`$) and $`\max(16, \min(g_{\mathrm{cfg}}, \mathrm{clamp}(2^{\lfloor \log_2 \lfloor W/4 \rfloor \rfloor}, 64, 256)))`$ ($`W \ge 129`$): `+24%` to `+76%` throughput and `13–58x` lower source-add p99. |
 | 6 | Multi-core CCD partitioning & row-stride padding | Thread caps by footprint (`1 / 8 / 16 / 32 / 64`); barrier-free column slabs win at $`S = 64`$ KiB (`3.32–4.07x`), quarter-plane coset blocks win at MTU (`2.83–6.74x`). Adding `64 B` to 1 KiB-multiple strides eliminates set aliasing (`2.5–12x` at $`S = 65{,}536`$). |
 
 ### 6.2 Streaming Optimization Ledger
@@ -36,7 +36,7 @@ Key mathematical bounds governing Serval's streaming architecture:
 | Limit | Proven Bound or Algebraic Barrier | Consequence |
 | :--- | :--- | :--- |
 | **Shifted-Cauchy trace-mismatch nonsingularity** (Lean §10.3) | *Proven bound:* When $`[X^{D-1}]\mu_T`$ lies outside the additive label subgroup $`W`$, cleared-determinant degree $`\le D`$ staircases with $`P_M \ne 0`$ and either $`\deg P_M \lt D`$ or trace mismatch $`[P_M]_{D-1} \ne [P_M]_D [\mu_T]_{D-1}`$ are unconditionally nonsingular. | Certifies all 30 `T32` ($`e \le 3, D = 4`$) staircases and all 3 critical degree-8 `T64` ($`e = 4, D = 8`$) masks; binary flag rank remains a separate check. |
-| **Staggered v1 Mode 2 permutation limit** | *Proven bound:* Nested 3-erasure supports in $`\mathbb{F}_{2^{16}}`$ admit 8,128–8,256 bad early-row pairs per later anchor by Weil's Kloosterman bound ([Weil, 1948](#ref-weil1948)). | Stage-3c rank detection remains necessary under arbitrary skipped repairs. |
+| **Staggered Serval v1 permutation limit** | *Proven bound:* Nested 3-erasure supports in $`\mathbb{F}_{2^{16}}`$ admit 8,128–8,256 bad early-row pairs per later anchor by Weil's Kloosterman bound ([Weil, 1948](#ref-weil1948)). | Stage-3c rank detection remains necessary under arbitrary skipped repairs. |
 | **Online materialization & cryptographic integrity limits** | *Proven bound:* Materializing $`E`$ missing packets costs $`\Omega(E S)`$ writes; linear erasure codes cannot authenticate hostile payloads without a cryptographic MAC. | Unauthenticated relative framing fails closed unless wrapped in an explicit authenticated transport anchor; Byzantine integrity requires a cryptographic MAC. |
 | **Archived block-coding bounds** (Lean §10.1–§10.2) | *Proven bounds:* Constant-read MDS ceiling $`R \binom{K - 1}{d} \le (K + t - 1)\binom{M}{d}`$ and matrix-pencil rank equivalence for $`f \lt \deg(\mathrm{minpoly}_F(\theta))`$. | Retained verbatim inside the self-contained 27-theorem `proofs/serval_v2_bounds/` Lean 4 suite ([Ch. 10](10-serval-v2-formal-proofs.md)). |
 
@@ -71,4 +71,4 @@ The v1 streaming theorems and algorithms map to C++20/C99 sources in **[code_mat
 
 ---
 
-[← Ch. 7b: v1 Mode 2 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Streaming →](09-serval-v2-streaming.md)
+[← Ch. 7b: Serval v1 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Streaming →](09-serval-v2-streaming.md)

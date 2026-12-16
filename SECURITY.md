@@ -19,7 +19,7 @@ issue.
 
 Please include:
 - Exact streaming codec profile and parameters:
-  - **v1 Mode 2:** `(window_size, packet_bytes)`, field (`GF16`/`GF32`), policy, framing format, `verify_wire_consistency` setting, and sequence/repair trace.
+  - **Serval v1 Streaming:** `(window_size, packet_bytes)`, field (`GF16`/`GF32`), policy, framing format, `verify_wire_consistency` setting, and sequence/repair trace.
   - **Serval v2 Streaming (`R4`/`R6` + `M2-DEC`, `T32`, experimental `T64`):** wire profile, `(w, packet_bytes)`, flags, reorder depth, and sequence/repair trace.
 - Minimal reproduction code, fuzz input (Base64 or hex), or test command.
 - Active ISA backend (`serval_active_isa_name()`), thread count, compiler, OS, and CPU architecture.
@@ -28,7 +28,7 @@ Please include:
 
 - **Erasure coding is not a cryptographic MAC:** Serval protects against packet
   erasures (drops and reordering), not adversarial packet forgery or tampering.
-  In v1 Mode 2 `StreamDecoder`, `verify_wire_consistency` defaults to `false` under
+  In Serval v1 `StreamDecoder`, `verify_wire_consistency` defaults to `false` under
   a trust-transport model (assuming an authenticated transport such as DTLS,
   QUIC, WireGuard, or SRTP rejects forged or bit-corrupted packets before FEC
   ingestion). If your application ingests unauthenticated or untrusted raw UDP
@@ -37,14 +37,14 @@ Please include:
      ChaCha20-Poly1305, AES-GCM, or HMAC-SHA256) before feeding packets into the
      decoder.
   2. When defending against accidental corruption or untrusted repair metadata on
-     unauthenticated links, enable `set_verify_wire_consistency(true)` on Mode 2
+     unauthenticated links, enable `set_verify_wire_consistency(true)` on v1
      `StreamDecoder` so contradictory wire packets are rejected with
      component-scoped transactional rollback (zero partial-state corruption of
      the rejected component).
 - **External-context wire headers (`M2-R` / `F2`):**
   Stateless headers (`RepairHeader` 32 B, `M2-Var` `StreamCompactFrame`, and
   `M2-Short` `StreamShortFrame`) are self-describing on the wire. By contrast,
-  Mode 2 anchor-relative headers (`M2-R` with `< 262,144` sequence span and
+  Anchor-relative v1 streaming headers (`M2-R` with `< 262,144` sequence span and
   `F2` `StreamRelativeFrame` with `< 32,768` span) compress sequence offsets
   against an external anchor and therefore require an authenticated,
   replay-protected transport context spanning strictly within those intervals

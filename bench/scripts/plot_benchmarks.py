@@ -106,7 +106,7 @@ def resolve_codec_label(ck, isa_map, ctx=""):
 # ============================================================================
 def load_csv(path, required_cols=None, require_m2_c4_group=False):
     """Strict CSV loader rejecting strict-CSV syntax errors, embedded newlines, duplicate/blank headers,
-    mismatched row widths, missing required columns, and partial Wave C-4 Mode 2 column groups."""
+    mismatched row widths, missing required columns, and partial Wave C-4 streaming column groups."""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Required benchmark CSV not found: {path}")
     bname = os.path.basename(path)
@@ -139,7 +139,7 @@ def load_csv(path, required_cols=None, require_m2_c4_group=False):
                 c4_present = [c for c in WAVE_C4_M2_COLS if c in seen]
                 if 0 < len(c4_present) < len(WAVE_C4_M2_COLS):
                     raise ValueError(
-                        f"{bname}: partial Wave C-4 Mode 2 columns present ({c4_present}); "
+                        f"{bname}: partial Wave C-4 streaming columns present ({c4_present}); "
                         f"expected all 5 of {list(WAVE_C4_M2_COLS)} or none"
                     )
             rows = []
@@ -339,7 +339,7 @@ def save_fig(fig, filename):
 
 
 # ============================================================================
-# Chart 5: Mode 2 Sliding-Window Streaming (Left: 6 ISAs, Right: vs Competitors)
+# Chart 5: Serval v1 Causal Sliding-Window Streaming (Left: 6 ISAs, Right: vs Competitors)
 # ============================================================================
 def plot_mode2_isa_and_competitors():
     s_rows = load_csv(
@@ -469,8 +469,8 @@ def plot_mode2_isa_and_competitors():
     # Left column: All 6 CPU ISAs (require all 6 ISAs to be present)
     isa_handles, isa_labels = [], []
     for row_idx, (ax, dct, metric) in enumerate([
-        (axes[0, 0], isa_enc, "Mode 2 Encode — All 6 CPU ISAs (25% Repair, 15% Loss)"),
-        (axes[1, 0], isa_dec, "Mode 2 Decode — All 6 CPU ISAs (25% Repair, 15% Loss)"),
+        (axes[0, 0], isa_enc, "Serval v1 Encode — All 6 CPU ISAs (25% Repair, 15% Loss)"),
+        (axes[1, 0], isa_dec, "Serval v1 Decode — All 6 CPU ISAs (25% Repair, 15% Loss)"),
     ]):
         missing_isas = [isa for isa in ISA_ORDER if not dct.get(isa)]
         if missing_isas:
@@ -499,8 +499,8 @@ def plot_mode2_isa_and_competitors():
     comp_order_enc = ["serval_512", "serval_256", "siamese", "ccat", "swif", "cauchy_ref"]
     comp_order_dec = ["serval_512", "serval_256", "siamese", "ccat", "swif"]
     for row_idx, (ax, dct, order, metric) in enumerate([
-        (axes[0, 1], comp_enc, comp_order_enc, "Mode 2 Encode — Serval vs. Competitors (25% Repair, 15% Loss)"),
-        (axes[1, 1], comp_dec, comp_order_dec, "Mode 2 Decode — Serval vs. Competitors (25% Repair, 15% Loss)"),
+        (axes[0, 1], comp_enc, comp_order_enc, "Serval v1 Encode vs. Competitors (25% Repair, 15% Loss)"),
+        (axes[1, 1], comp_dec, comp_order_dec, "Serval v1 Decode vs. Competitors (25% Repair, 15% Loss)"),
     ]):
         missing_comp = [
             ck for ck in order
@@ -562,7 +562,7 @@ def plot_mode2_isa_and_competitors():
                   bbox_to_anchor=None if row_idx == 0 else (0.012, 0.49),
                   ncol=2, fontsize=8.1, frameon=True)
 
-    fig.suptitle("Mode 2 (Causal Sliding-Window Streaming, S = 1,408 B, 1 Core): Multi-ISA Scaling & Competitors",
+    fig.suptitle("Serval v1 Causal Sliding-Window Streaming (S = 1,408 B, 1 Core): Multi-ISA Scaling & Competitors",
                  fontsize=13.5, fontweight="bold", y=0.99)
     # B10 / P1-14 / P2-6: Dynamic annotations strictly from CSV rows
     if cauchy_enc_slice:

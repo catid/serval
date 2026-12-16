@@ -1,6 +1,6 @@
 # Chapter 2: Subfield-Collapsed Additive FFTs & Zero-Multiply Calculus
 
-[← Ch. 1: Paradigms & Tower](01-paradigms-and-tower.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7: v1 Mode 2 Causal Streaming →](07-mode2-causal-streaming.md)
+[← Ch. 1: Paradigms & Tower](01-paradigms-and-tower.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7: Serval v1 Causal Streaming →](07-mode2-causal-streaming.md)
 
 > [!NOTE]
 > **What you'll learn in this chapter:** How Lin–Chung–Han (LCH) novel-basis butterflies evaluate and interpolate polynomials over power-of-two additive subspaces, why unit-normalized vanishing polynomials collapse upper stages of $`\Phi_{16}`$ and $`\Phi_{32}`$ into decoupled $`\mathbb{F}_{2^8}`$ and $`\mathbb{F}_{2^{16}}`$ arithmetic, and how formal derivatives and novel-to-monomial basis conversions reduce to pure XOR sweeps with zero field multiplications.
@@ -145,4 +145,4 @@ These are scheduled generic-twiddle costs per processed byte: a stage whose twid
 
 ---
 
-[← Ch. 1: Paradigms & Tower](01-paradigms-and-tower.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7: v1 Mode 2 Causal Streaming →](07-mode2-causal-streaming.md)
+[← Ch. 1: Paradigms & Tower](01-paradigms-and-tower.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 7: Serval v1 Causal Streaming →](07-mode2-causal-streaming.md)
