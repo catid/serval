@@ -1040,6 +1040,7 @@ if(NOT _serval_pgo_mode STREQUAL "OFF")
         # and are excluded from PGO instrumentation so GCC -Werror=missing-profile stays strict.
         list(REMOVE_ITEM _serval_pgo_sources
             src/internal/v2_stream/t64_stream.cpp
+            src/internal/v2_stream/uep_stream.cpp
         )
     endif()
     if(SERVAL_PGO_EXCLUDE_ZMM_LEAVES)

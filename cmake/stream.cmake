@@ -57,6 +57,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/t64_stream.cpp")
     )
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/uep_stream.cpp")
+    cheetah_rateless_add_sources(ISA BASELINE
+        src/internal/v2_stream/uep_stream.cpp
+    )
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_scalar.cpp")
     cheetah_rateless_add_sources(ISA BASELINE
         src/internal/v2_stream/v2_stream_scalar.cpp

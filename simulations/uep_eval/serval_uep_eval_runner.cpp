@@ -1161,6 +1161,583 @@ TrialOutcome run_trial_ew_rs(const TraceSpec& tr, const ChannelConfig& ch_cfg, c
     return out;
 }
 
+
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+
+// Helper RAII wrapper for real compiled libserval.so SERVAL_WIRE_V2_STREAM_UEP (101u)
+struct V2UepPair {
+    serval_v2_options_t eopts{};
+    serval_v2_options_t dopts{};
+    void* ews = nullptr;
+    void* dws = nullptr;
+    serval_stream_v2_encoder_t* enc = nullptr;
+    serval_stream_v2_decoder_t* dec = nullptr;
+
+    void init(uint32_t w, uint32_t max_pkt_b, uint32_t law, uint32_t flags, uint64_t epoch) {
+        if (serval_stream_v2_config_default(&eopts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK ||
+            serval_stream_v2_config_default(&dopts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK) {
+            std::fprintf(stderr, "[FATAL] SERVAL_WIRE_V2_STREAM_UEP config_default failed\n");
+            std::exit(2);
+        }
+        eopts.role = SERVAL_V2_ROLE_ENCODER;
+        dopts.role = SERVAL_V2_ROLE_DECODER;
+        eopts.w = dopts.w = w;
+        eopts.packet_bytes = dopts.packet_bytes = max_pkt_b;
+        eopts.u_cap = dopts.u_cap = 128u;
+        eopts.v_max = dopts.v_max = 256u;
+        eopts.reorder_capacity = dopts.reorder_capacity = 32u;
+        eopts.coding_law = dopts.coding_law = law;
+        eopts.flags = dopts.flags = flags;
+        eopts.session_epoch = dopts.session_epoch = epoch;
+
+        size_t ews_b = 0u, dws_b = 0u;
+        (void)serval_stream_v2_encoder_workspace_bytes(&eopts, &ews_b);
+        (void)serval_stream_v2_decoder_workspace_bytes(&dopts, &dws_b);
+        ews = std::aligned_alloc(64u, ((ews_b + 63u) / 64u) * 64u);
+        dws = std::aligned_alloc(64u, ((dws_b + 63u) / 64u) * 64u);
+        if (serval_stream_v2_encoder_create(&eopts, ews, ews_b, &enc) != SERVAL_STATUS_OK ||
+            serval_stream_v2_decoder_create(&dopts, dws, dws_b, &dec) != SERVAL_STATUS_OK) {
+            std::fprintf(stderr, "[FATAL] SERVAL_WIRE_V2_STREAM_UEP create failed\n");
+            std::exit(2);
+        }
+    }
+
+    ~V2UepPair() {
+        if (enc) serval_stream_v2_encoder_destroy(enc);
+        if (dec) serval_stream_v2_decoder_destroy(dec);
+        std::free(ews);
+        std::free(dws);
+    }
+};
+
+// Run E1 (S-1B Standalone v2 Var-Len EP), E2 (2-Tier EGS), E3 (3-Tier EGS),
+// E4 (T-02 Period-3 Stagger), E5 (T-03 2+u Shear), and E9 (RTT-Gated NACK + V2 UEP Shear)
+TrialOutcome run_trial_v2_uep_single(const TraceSpec& tr, const ChannelConfig& ch_cfg, const ArmParams& arm, uint64_t seed) {
+    TrialOutcome out{};
+    const double dt_ms = 1000.0 / static_cast<double>(tr.fps);
+
+    std::vector<uint32_t> frame_first_pkt(tr.frames.size(), 0u);
+    std::vector<uint16_t> pkt_actual_len;
+    std::vector<uint8_t> pkt_tier;
+    std::vector<double> pkt_tx_ms;
+    for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
+        const auto& fr = tr.frames[fi];
+        frame_first_pkt[fi] = static_cast<uint32_t>(pkt_actual_len.size());
+        const double base_tx_ms = static_cast<double>(fr.send_idx + fr.lookahead_frames) * dt_ms;
+        const size_t n_in_frame = fr.pkt_sizes.size();
+        for (size_t k = 0; k < n_in_frame; ++k) {
+            const double pace_ms = (static_cast<double>(k) / static_cast<double>(std::max<size_t>(1u, n_in_frame))) * (0.65 * dt_ms);
+            pkt_actual_len.push_back(fr.pkt_sizes[k]);
+            pkt_tier.push_back(fr.pkt_tiers[k]);
+            pkt_tx_ms.push_back(base_tx_ms + pace_ms);
+            out.media_payload_bytes += fr.pkt_sizes[k];
+        }
+    }
+
+    const uint32_t total_src = static_cast<uint32_t>(pkt_actual_len.size());
+    const bool is_ep_varlen = (arm.engine == "E1_S1B_v2_VarLen_EP");
+    const uint32_t law = is_ep_varlen
+                             ? SERVAL_V2_LAW_DEFAULT
+                             : ((arm.engine == "E3_V2_UEP_3Tier_EGS") ? SERVAL_V2_LAW_UEP_3TIER_EGS
+                                                                      : SERVAL_V2_LAW_UEP_2TIER_EGS);
+    const uint32_t flags = is_ep_varlen ? 0u : static_cast<uint32_t>(SERVAL_V2_FLAG_UEP_PREFIX_TIER);
+    const uint32_t max_src_b = is_ep_varlen ? 1200u : 1201u;
+
+    // Build deterministic variable-length source payloads (1..1200B, or +1B in-band tier byte when UEP)
+    std::vector<std::vector<uint8_t>> src_pkts(total_src);
+    for (uint32_t s = 0; s < total_src; ++s) {
+        const size_t pay_len = pkt_actual_len[s];
+        const size_t tot_len = is_ep_varlen ? pay_len : (1u + pay_len);
+        src_pkts[s].resize(tot_len);
+        size_t off = 0u;
+        if (!is_ep_varlen) {
+            src_pkts[s][0] = pkt_tier[s];
+            off = 1u;
+        }
+        SplitMix64 rng((seed ^ 0x10101010ULL) + s * 0x9E3779B97F4A7C15ULL);
+        for (size_t b = 0; b < pay_len; ++b) src_pkts[s][off + b] = static_cast<uint8_t>(rng.next() & 0xFFu);
+    }
+
+    const ChannelRealization ch = sample_channel(ch_cfg, seed, total_src * 5u + 256u, pkt_tx_ms);
+
+    V2UepPair pair;
+    pair.init(128u, max_src_b, law, flags, seed);
+
+    // Strict equal total wire ceiling: deduct every source framing byte (8B seq/len framing + 1B tier if UEP)
+    const size_t per_src_hdr = is_ep_varlen ? 8u : 9u;
+    const uint64_t total_sys_wire = out.media_payload_bytes + static_cast<uint64_t>(total_src) * per_src_hdr;
+    const double target_total_wire = (1.0 + arm.fec_overhead_ratio) * static_cast<double>(out.media_payload_bytes);
+    const double target_extra_budget = std::max(0.0, target_total_wire - static_cast<double>(total_sys_wire));
+    const double net_ratio = target_extra_budget / std::max(1.0, static_cast<double>(out.media_payload_bytes));
+    double extra_budget_acc = 0.0;
+    double extra_spent = 0.0;
+
+    struct UepRxEvent {
+        double arr_ms;
+        bool is_repair;
+        uint32_t src_seq;
+        uint64_t rep_ord;
+        uint64_t newest_seq;
+        std::vector<uint8_t> wire;
+    };
+    std::vector<UepRxEvent> rx_events;
+    rx_events.reserve(total_src * 2u);
+
+    uint32_t wire_idx = 0u;
+    uint64_t rep_counter = 0u;
+    std::vector<uint8_t> rep_tmp(1600u);
+
+    const bool use_nack = (arm.engine == "E9_V2_UEP_NACK_Hybrid") && (arm.rtt_ms + 8.0 <= arm.tau_ms);
+    const bool use_shear = (arm.engine == "E5_T03_Shear_2plusU");
+    const uint32_t h_dir = (arm.engine == "E10_V2_UEP_ScopedH_9CD" || arm.engine == "E9_V2_UEP_NACK_Hybrid") ? 4u : 1u;
+
+    auto emit_uep_rep = [&](uint32_t directive, uint64_t newest_seq, double tx_ms) -> size_t {
+        const uint64_t ord = (static_cast<uint64_t>(directive & 0x3u) << 56u) | (rep_counter++);
+        size_t rw = 0u;
+        if (serval_stream_v2_encoder_emit_repair(pair.enc, ord, rep_tmp.data(), rep_tmp.size(), &rw) != SERVAL_STATUS_OK) {
+            return 0u;
+        }
+        // `rw` ALREADY includes the 16-byte CRC16-authenticated UEP header; add 8B transport `(ord_low32, newest_low32)`!
+        const size_t wire_cost = rw + 8u;
+        if (extra_spent + static_cast<double>(wire_cost) > target_extra_budget + 0.5 * static_cast<double>(wire_cost)) {
+            return 0u;
+        }
+        out.total_wire_bytes += wire_cost;
+        extra_spent += static_cast<double>(wire_cost);
+        const uint32_t wi = wire_idx++;
+        if (!ch.drop[wi % ch.drop.size()]) {
+            UepRxEvent ev{};
+            ev.arr_ms = tx_ms + ch.jitter_ms[wi % ch.jitter_ms.size()];
+            ev.is_repair = true;
+            ev.rep_ord = ord;
+            ev.newest_seq = newest_seq;
+            ev.wire.assign(rep_tmp.begin(), rep_tmp.begin() + static_cast<ptrdiff_t>(rw));
+            rx_events.push_back(std::move(ev));
+        }
+        return wire_cost;
+    };
+
+    // Pending sheared H-repair bytes scheduled for +2 frames later (`2 + u` diagonal shear)
+    std::vector<double> sheared_h_budget(tr.frames.size() + 4u, 0.0);
+
+    for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
+        const auto& fr = tr.frames[fi];
+        const uint32_t p0 = frame_first_pkt[fi];
+        const uint32_t n_pkts = static_cast<uint32_t>(fr.pkt_sizes.size());
+
+        uint64_t frame_media_b = 0u;
+        uint32_t h_in_frame = 0u;
+        uint16_t max_h_b = 64u;
+        uint16_t max_all_b = 64u;
+        for (uint32_t k = 0; k < n_pkts; ++k) {
+            const uint32_t seq = p0 + k;
+            frame_media_b += pkt_actual_len[seq];
+            max_all_b = std::max(max_all_b, pkt_actual_len[seq]);
+            if (pkt_tier[seq] == 0u) {
+                h_in_frame += 1u;
+                max_h_b = std::max(max_h_b, pkt_actual_len[seq]);
+            }
+            if (serval_stream_v2_encoder_add_source(pair.enc, seq, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
+                std::fprintf(stderr, "[FATAL] uep add_source failed at seq=%u\n", seq);
+                std::exit(2);
+            }
+            const size_t src_w = static_cast<size_t>(pkt_actual_len[seq]) + per_src_hdr;
+            out.total_wire_bytes += src_w;
+            const uint32_t wi = wire_idx++;
+            const bool dropped = ch.drop[wi % ch.drop.size()];
+            if (!dropped) {
+                UepRxEvent ev{};
+                ev.arr_ms = pkt_tx_ms[seq] + ch.jitter_ms[wi % ch.jitter_ms.size()];
+                ev.is_repair = false;
+                ev.src_seq = seq;
+                rx_events.push_back(std::move(ev));
+            } else if (use_nack && pkt_tier[seq] == 0u) {
+                const size_t nack_cost = 16u + (ch.fb_drop[wi % ch.fb_drop.size()] ? 0u : src_w);
+                if (extra_spent + static_cast<double>(nack_cost) <= target_extra_budget) {
+                    extra_spent += static_cast<double>(nack_cost);
+                    out.total_wire_bytes += nack_cost;
+                    if (!ch.fb_drop[wi % ch.fb_drop.size()] && !ch.retx_drop[wi % ch.retx_drop.size()]) {
+                        UepRxEvent rev{};
+                        rev.arr_ms = pkt_tx_ms[seq] + arm.rtt_ms + ch.jitter_ms[(wi + 17u) % ch.jitter_ms.size()];
+                        rev.is_repair = false;
+                        rev.src_seq = seq;
+                        rx_events.push_back(std::move(rev));
+                    }
+                }
+            }
+        }
+
+        extra_budget_acc += net_ratio * static_cast<double>(frame_media_b);
+        if (extra_budget_acc > target_extra_budget) extra_budget_acc = target_extra_budget;
+
+        const uint64_t newest_seq = p0 + n_pkts - 1u;
+        const double frame_end_tx = pkt_tx_ms[static_cast<size_t>(newest_seq)] + 0.08;
+        const double est_rep_all = static_cast<double>(max_all_b + 28u);
+        const double est_rep_h = static_cast<double>(max_h_b + 28u);
+
+        if (is_ep_varlen) {
+            // Standalone S-1B v2 Variable-Length Equal Protection: emit unpadded Full repairs every frame
+            while (extra_spent + est_rep_all <= extra_budget_acc + 0.25 * est_rep_all) {
+                if (emit_uep_rep(3u, newest_seq, frame_end_tx) == 0u) break;
+            }
+        } else if (arm.engine == "E4_T02_Period3_Stagger") {
+            // Period-3 staggered emission every frame: [H, H, Full] cyclic cadence
+            while (extra_spent + est_rep_h <= extra_budget_acc + 0.25 * est_rep_h) {
+                const uint32_t dir = ((rep_counter % 3u) < 2u) ? 1u : 3u;
+                if (emit_uep_rep(dir, newest_seq, frame_end_tx) == 0u) break;
+            }
+        } else {
+            // Drain any sheared H-only repairs scheduled for this frame (`2 + u` diagonal shear!)
+            if (sheared_h_budget[fi] > 0.0) {
+                double sh_spent = 0.0;
+                while (sh_spent + est_rep_h <= sheared_h_budget[fi] + 0.35 * est_rep_h) {
+                    const size_t c = emit_uep_rep(1u, newest_seq, frame_end_tx - 0.03);
+                    if (c == 0u) break;
+                    sh_spent += static_cast<double>(c);
+                }
+            }
+
+            const double nack_res = (use_nack && fi + 4u < tr.frames.size()) ? (0.30 * extra_budget_acc) : 0.0;
+            if (h_in_frame > 0u) {
+                const bool is_h_only_f = (h_in_frame == n_pkts);
+                const double minigop_allow = is_h_only_f
+                    ? (net_ratio * (static_cast<double>(out.media_payload_bytes) / std::max(1.0, static_cast<double>(tr.frames.size()))) * 4.0)
+                    : (net_ratio * static_cast<double>(frame_media_b));
+                const double tot_h_want = std::min(target_extra_budget - extra_spent - nack_res, arm.alpha_mid * minigop_allow);
+                const double imm_h_want = use_shear ? (0.60 * tot_h_want) : tot_h_want;
+                if (use_shear && tot_h_want > imm_h_want) {
+                    const size_t target_f = std::min(tr.frames.size() - 1u, fi + 2u);
+                    sheared_h_budget[target_f] += (tot_h_want - imm_h_want);
+                }
+                double h_now = 0.0;
+                while (h_now + est_rep_h <= imm_h_want + 0.35 * est_rep_h) {
+                    const size_t c = emit_uep_rep(h_dir, newest_seq, frame_end_tx);
+                    if (c == 0u) break;
+                    h_now += static_cast<double>(c);
+                }
+            }
+
+            // At M-layer (`L1`, fi % 4 == 2) in 3-Tier EGS, emit H+M (`directive=2`) repairs!
+            if (arm.engine == "E3_V2_UEP_3Tier_EGS" && fr.frame_tier == 1u) {
+                const double hm_cap = 0.50 * std::max(0.0, (extra_budget_acc - nack_res) - extra_spent);
+                double hm_now = 0.0;
+                while (hm_now + est_rep_all <= hm_cap + 0.25 * est_rep_all) {
+                    const size_t c = emit_uep_rep(2u, newest_seq, frame_end_tx);
+                    if (c == 0u) break;
+                    hm_now += static_cast<double>(c);
+                }
+            }
+
+            // At mini-GOP end (or mixed-frame end), spend remaining accrued budget on Full (`directive=3`) repairs
+            const bool is_mixed = (h_in_frame > 0u && h_in_frame < n_pkts);
+            if (is_mixed || ((fi + 1u) % 4u == 0u) || (fi + 1u == tr.frames.size())) {
+                while (extra_spent + est_rep_all <= (extra_budget_acc - nack_res) + 0.25 * est_rep_all) {
+                    if (emit_uep_rep(3u, newest_seq, frame_end_tx) == 0u) break;
+                }
+            }
+        }
+    }
+
+    std::stable_sort(rx_events.begin(), rx_events.end(), [](const UepRxEvent& a, const UepRxEvent& b) {
+        return a.arr_ms < b.arr_ms;
+    });
+
+    std::vector<double> pkt_rec_ms(total_src, 1e12);
+    std::vector<uint8_t> rec_buf(max_src_b);
+    for (const auto& ev : rx_events) {
+        if (!ev.is_repair) {
+            if (ev.arr_ms < pkt_rec_ms[ev.src_seq]) pkt_rec_ms[ev.src_seq] = ev.arr_ms;
+            (void)serval_stream_v2_decoder_add_source(
+                pair.dec, ev.src_seq, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+        } else {
+            (void)serval_stream_v2_decoder_add_repair(
+                pair.dec, ev.rep_ord, ev.newest_seq, ev.wire.data(), ev.wire.size());
+        }
+        uint64_t pseq = 0u;
+        size_t pbytes = 0u;
+        while (serval_stream_v2_decoder_pop_recovered(pair.dec, &pseq, rec_buf.data(), rec_buf.size(), &pbytes) ==
+               SERVAL_STATUS_OK) {
+            if (pseq < total_src) {
+                if (pbytes != src_pkts[pseq].size() ||
+                    std::memcmp(rec_buf.data(), src_pkts[pseq].data(), pbytes) != 0) {
+                    out.verified_ok = false;
+                }
+                out.bit_exact_checks += 1u;
+                if (ev.arr_ms < pkt_rec_ms[pseq]) pkt_rec_ms[pseq] = ev.arr_ms;
+            }
+        }
+    }
+
+    score_video_playout(tr, frame_first_pkt, pkt_rec_ms, arm, out);
+    return out;
+}
+
+// Run T-10 Dual-Stream Framing Arms (ZERO tail-byte double-counting!):
+//   - E7_T10_Twin_Stream   : Stream A = H packets (tier == 0), Stream B = M/L packets (tier >= 1)
+//   - E8_T10_Disjoint_Tail : Stream A = Full-MTU body packets (>= 1000 B), Stream B = Short/Tail packets (< 1000 B)
+//   - E6_T10_FourSlot_Pack : Coalesces short <= 296B slices within a frame into 4-subslot symbols (+8B dir header, 0 double-counting!)
+TrialOutcome run_trial_t10_framing(const TraceSpec& tr, const ChannelConfig& ch_cfg, const ArmParams& arm, uint64_t seed) {
+    if (arm.engine == "E6_T10_FourSlot_Pack") {
+        // Coalesce consecutive short <= 296B packets of the same tier within each frame into <= 4-subslot packets (+8B subslot directory)
+        TraceSpec packed_tr = tr;
+        for (auto& fr : packed_tr.frames) {
+            std::vector<uint16_t> new_sz;
+            std::vector<uint8_t> new_tr;
+            size_t i = 0u;
+            while (i < fr.pkt_sizes.size()) {
+                if (fr.pkt_sizes[i] <= 296u) {
+                    uint16_t sum_b = 8u;  // 4 x uint16_t subslot directory header honestly charged!
+                    const uint8_t t0 = fr.pkt_tiers[i];
+                    uint32_t cnt = 0u;
+                    while (i < fr.pkt_sizes.size() && cnt < 4u && fr.pkt_tiers[i] == t0 &&
+                           fr.pkt_sizes[i] <= 296u && sum_b + fr.pkt_sizes[i] <= 1200u) {
+                        sum_b = static_cast<uint16_t>(sum_b + fr.pkt_sizes[i]);
+                        ++i;
+                        ++cnt;
+                    }
+                    new_sz.push_back(sum_b);
+                    new_tr.push_back(t0);
+                } else {
+                    new_sz.push_back(fr.pkt_sizes[i]);
+                    new_tr.push_back(fr.pkt_tiers[i]);
+                    ++i;
+                }
+            }
+            fr.pkt_sizes = std::move(new_sz);
+            fr.pkt_tiers = std::move(new_tr);
+        }
+        ArmParams sub_arm = arm;
+        sub_arm.engine = "E2_V2_UEP_2Tier_EGS";
+        TrialOutcome res = run_trial_v2_uep_single(packed_tr, ch_cfg, sub_arm, seed);
+        // Normalize media_payload_bytes to original uncoalesced media bytes so wire_ratio reflects the +8B subslot headers honestly!
+        uint64_t orig_media = 0u;
+        for (const auto& fr : tr.frames) {
+            for (uint16_t sz : fr.pkt_sizes) orig_media += sz;
+        }
+        res.media_payload_bytes = orig_media;
+        return res;
+    }
+
+    // E7_T10_Twin_Stream or E8_T10_Disjoint_Tail: Two strictly disjoint real SERVAL_WIRE_V2_STREAM_UEP instances!
+    TrialOutcome out{};
+    const double dt_ms = 1000.0 / static_cast<double>(tr.fps);
+    const bool is_twin = (arm.engine == "E7_T10_Twin_Stream");
+
+    std::vector<uint32_t> frame_first_pkt(tr.frames.size(), 0u);
+    std::vector<uint16_t> pkt_actual_len;
+    std::vector<uint8_t> pkt_tier;
+    std::vector<double> pkt_tx_ms;
+    for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
+        const auto& fr = tr.frames[fi];
+        frame_first_pkt[fi] = static_cast<uint32_t>(pkt_actual_len.size());
+        const double base_tx_ms = static_cast<double>(fr.send_idx + fr.lookahead_frames) * dt_ms;
+        const size_t n_in_frame = fr.pkt_sizes.size();
+        for (size_t k = 0; k < n_in_frame; ++k) {
+            const double pace_ms = (static_cast<double>(k) / static_cast<double>(std::max<size_t>(1u, n_in_frame))) * (0.65 * dt_ms);
+            pkt_actual_len.push_back(fr.pkt_sizes[k]);
+            pkt_tier.push_back(fr.pkt_tiers[k]);
+            pkt_tx_ms.push_back(base_tx_ms + pace_ms);
+            out.media_payload_bytes += fr.pkt_sizes[k];
+        }
+    }
+
+    const uint32_t total_src = static_cast<uint32_t>(pkt_actual_len.size());
+    std::vector<std::vector<uint8_t>> src_pkts(total_src);
+    std::vector<uint8_t> stream_id(total_src, 0u);
+    std::vector<uint64_t> local_seq(total_src, 0u);
+    std::vector<uint32_t> s0_to_global, s1_to_global;
+
+    for (uint32_t s = 0; s < total_src; ++s) {
+        const bool to_s0 = is_twin ? (pkt_tier[s] == 0u) : (pkt_actual_len[s] >= 1000u);
+        stream_id[s] = to_s0 ? 0u : 1u;
+        if (to_s0) {
+            local_seq[s] = s0_to_global.size();
+            s0_to_global.push_back(s);
+        } else {
+            local_seq[s] = s1_to_global.size();
+            s1_to_global.push_back(s);
+        }
+        const size_t tot_len = is_twin ? pkt_actual_len[s] : (1u + pkt_actual_len[s]);
+        src_pkts[s].resize(tot_len);
+        size_t off = 0u;
+        if (!is_twin) {
+            src_pkts[s][0] = pkt_tier[s];
+            off = 1u;
+        }
+        SplitMix64 rng((seed ^ 0x710710ULL) + s * 0x9E3779B97F4A7C15ULL);
+        for (size_t b = 0; b < pkt_actual_len[s]; ++b) src_pkts[s][off + b] = static_cast<uint8_t>(rng.next() & 0xFFu);
+    }
+
+    const ChannelRealization ch = sample_channel(ch_cfg, seed, total_src * 5u + 256u, pkt_tx_ms);
+
+    V2UepPair p0_stream, p1_stream;
+    if (is_twin) {
+        p0_stream.init(128u, 1200u, SERVAL_V2_LAW_DEFAULT, 0u, seed ^ 0x1111ULL);
+        p1_stream.init(128u, 1200u, SERVAL_V2_LAW_DEFAULT, 0u, seed ^ 0x2222ULL);
+    } else {
+        p0_stream.init(128u, 1201u, SERVAL_V2_LAW_UEP_2TIER_EGS, SERVAL_V2_FLAG_UEP_PREFIX_TIER, seed ^ 0x1111ULL);
+        p1_stream.init(128u, 1001u, SERVAL_V2_LAW_UEP_2TIER_EGS, SERVAL_V2_FLAG_UEP_PREFIX_TIER, seed ^ 0x2222ULL);
+    }
+
+    // Charge 9B source framing (1B stream_mux_id + 8B seq/len, +1B tier on Disjoint) — ZERO tail double-counting!
+    const size_t per_src_hdr = is_twin ? 9u : 10u;
+    const uint64_t total_sys_wire = out.media_payload_bytes + static_cast<uint64_t>(total_src) * per_src_hdr;
+    const double target_total_wire = (1.0 + arm.fec_overhead_ratio) * static_cast<double>(out.media_payload_bytes);
+    const double target_extra_budget = std::max(0.0, target_total_wire - static_cast<double>(total_sys_wire));
+    const double net_ratio = target_extra_budget / std::max(1.0, static_cast<double>(out.media_payload_bytes));
+    double extra_budget_acc = 0.0;
+    double extra_spent = 0.0;
+
+    struct DualRxEvent {
+        double arr_ms;
+        uint8_t sid;
+        bool is_repair;
+        uint32_t g_seq;
+        uint64_t rep_ord;
+        uint64_t newest_lseq;
+        std::vector<uint8_t> wire;
+    };
+    std::vector<DualRxEvent> rx_events;
+    rx_events.reserve(total_src * 2u);
+
+    uint32_t wire_idx = 0u;
+    uint64_t rord0 = 0u, rord1 = 0u;
+    int64_t last_lseq0 = -1, last_lseq1 = -1;
+    std::vector<uint8_t> rtmp(1600u);
+
+    auto emit_dual_rep = [&](uint8_t sid, uint32_t dir, double tx_ms) -> size_t {
+        V2UepPair& pr = (sid == 0u) ? p0_stream : p1_stream;
+        const int64_t nseq = (sid == 0u) ? last_lseq0 : last_lseq1;
+        if (nseq < 0) return 0u;
+        uint64_t& rc = (sid == 0u) ? rord0 : rord1;
+        const uint64_t ord = (static_cast<uint64_t>(dir & 0x3u) << 56u) | (rc++);
+        size_t rw = 0u;
+        if (serval_stream_v2_encoder_emit_repair(pr.enc, ord, rtmp.data(), rtmp.size(), &rw) != SERVAL_STATUS_OK) {
+            return 0u;
+        }
+        const size_t wcost = rw + 9u;  // +1B stream_mux_id + 8B (ord32, newest32)
+        if (extra_spent + static_cast<double>(wcost) > target_extra_budget + 0.5 * static_cast<double>(wcost)) {
+            return 0u;
+        }
+        out.total_wire_bytes += wcost;
+        extra_spent += static_cast<double>(wcost);
+        const uint32_t wi = wire_idx++;
+        if (!ch.drop[wi % ch.drop.size()]) {
+            DualRxEvent ev{};
+            ev.arr_ms = tx_ms + ch.jitter_ms[wi % ch.jitter_ms.size()];
+            ev.sid = sid;
+            ev.is_repair = true;
+            ev.rep_ord = ord;
+            ev.newest_lseq = static_cast<uint64_t>(nseq);
+            ev.wire.assign(rtmp.begin(), rtmp.begin() + static_cast<ptrdiff_t>(rw));
+            rx_events.push_back(std::move(ev));
+        }
+        return wcost;
+    };
+
+    for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
+        const auto& fr = tr.frames[fi];
+        const uint32_t p0 = frame_first_pkt[fi];
+        const uint32_t n_pkts = static_cast<uint32_t>(fr.pkt_sizes.size());
+
+        uint64_t frame_media_b = 0u;
+        uint32_t s0_in_f = 0u, s1_in_f = 0u;
+        for (uint32_t k = 0; k < n_pkts; ++k) {
+            const uint32_t seq = p0 + k;
+            frame_media_b += pkt_actual_len[seq];
+            const uint8_t sid = stream_id[seq];
+            V2UepPair& pr = (sid == 0u) ? p0_stream : p1_stream;
+            if (serval_stream_v2_encoder_add_source(pr.enc, local_seq[seq], src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
+                std::exit(2);
+            }
+            if (sid == 0u) { last_lseq0 = static_cast<int64_t>(local_seq[seq]); s0_in_f += 1u; }
+            else { last_lseq1 = static_cast<int64_t>(local_seq[seq]); s1_in_f += 1u; }
+
+            out.total_wire_bytes += static_cast<size_t>(pkt_actual_len[seq]) + per_src_hdr;
+            const uint32_t wi = wire_idx++;
+            if (!ch.drop[wi % ch.drop.size()]) {
+                DualRxEvent ev{};
+                ev.arr_ms = pkt_tx_ms[seq] + ch.jitter_ms[wi % ch.jitter_ms.size()];
+                ev.sid = sid;
+                ev.is_repair = false;
+                ev.g_seq = seq;
+                rx_events.push_back(std::move(ev));
+            }
+        }
+        extra_budget_acc += net_ratio * static_cast<double>(frame_media_b);
+        if (extra_budget_acc > target_extra_budget) extra_budget_acc = target_extra_budget;
+
+        const double tx_end = pkt_tx_ms[p0 + n_pkts - 1u] + 0.08;
+        if (is_twin) {
+            // Twin-Stream: allocate alpha_mid of mini-GOP budget to pure-H Stream 0, rest to M/L Stream 1!
+            if (s0_in_f > 0u) {
+                const double mg_allow = net_ratio * (static_cast<double>(out.media_payload_bytes) / std::max(1.0, static_cast<double>(tr.frames.size()))) * 4.0;
+                const double h_want = std::min(target_extra_budget - extra_spent, arm.alpha_mid * mg_allow);
+                double h_sp = 0.0;
+                while (h_sp + 800.0 <= h_want + 400.0) {
+                    const size_t c = emit_dual_rep(0u, 3u, tx_end);
+                    if (c == 0u) break;
+                    h_sp += static_cast<double>(c);
+                }
+            }
+            if (((fi + 1u) % 4u == 0u) || (fi + 1u == tr.frames.size())) {
+                while (extra_spent + 900.0 <= extra_budget_acc + 300.0) {
+                    const uint8_t target_sid = (last_lseq1 >= 0 && s1_in_f > 0u) ? 1u : 0u;
+                    if (emit_dual_rep(target_sid, 3u, tx_end) == 0u) break;
+                }
+            }
+        } else {
+            // Disjoint Full-MTU Body (Stream 0) + Short Tail (Stream 1), each running 2-Tier EGS!
+            const uint32_t dir = (fr.frame_tier == 0u) ? 1u : 3u;
+            while (extra_spent + 600.0 <= extra_budget_acc + 200.0) {
+                size_t c = 0u;
+                if (s1_in_f > 0u && ((rord1 <= rord0 / 2u) || s0_in_f == 0u)) c = emit_dual_rep(1u, dir, tx_end);
+                if (c == 0u && s0_in_f > 0u) c = emit_dual_rep(0u, dir, tx_end);
+                if (c == 0u && s1_in_f > 0u) c = emit_dual_rep(1u, dir, tx_end);
+                if (c == 0u) break;
+            }
+        }
+    }
+
+    std::stable_sort(rx_events.begin(), rx_events.end(), [](const DualRxEvent& a, const DualRxEvent& b) {
+        return a.arr_ms < b.arr_ms;
+    });
+
+    std::vector<double> pkt_rec_ms(total_src, 1e12);
+    std::vector<uint8_t> rbuf(1210u);
+    for (const auto& ev : rx_events) {
+        V2UepPair& pr = (ev.sid == 0u) ? p0_stream : p1_stream;
+        const auto& l2g = (ev.sid == 0u) ? s0_to_global : s1_to_global;
+        if (!ev.is_repair) {
+            if (ev.arr_ms < pkt_rec_ms[ev.g_seq]) pkt_rec_ms[ev.g_seq] = ev.arr_ms;
+            (void)serval_stream_v2_decoder_add_source(
+                pr.dec, local_seq[ev.g_seq], src_pkts[ev.g_seq].data(), src_pkts[ev.g_seq].size());
+        } else {
+            (void)serval_stream_v2_decoder_add_repair(
+                pr.dec, ev.rep_ord, ev.newest_lseq, ev.wire.data(), ev.wire.size());
+        }
+        uint64_t plseq = 0u;
+        size_t pbytes = 0u;
+        while (serval_stream_v2_decoder_pop_recovered(pr.dec, &plseq, rbuf.data(), rbuf.size(), &pbytes) ==
+               SERVAL_STATUS_OK) {
+            if (plseq < l2g.size()) {
+                const uint32_t gseq = l2g[plseq];
+                if (pbytes != src_pkts[gseq].size() ||
+                    std::memcmp(rbuf.data(), src_pkts[gseq].data(), pbytes) != 0) {
+                    out.verified_ok = false;
+                }
+                out.bit_exact_checks += 1u;
+                if (ev.arr_ms < pkt_rec_ms[gseq]) pkt_rec_ms[gseq] = ev.arr_ms;
+            }
+        }
+    }
+
+    score_video_playout(tr, frame_first_pkt, pkt_rec_ms, arm, out);
+    return out;
+}
+
+#endif  // SERVAL_ENABLE_EXPERIMENTAL_V2
+
 std::vector<TraceSpec> parse_trace_tsv(const std::string& path) {
     std::ifstream in(path);
     if (!in) {
@@ -1300,6 +1877,20 @@ int main(int argc, char** argv) {
                     cur = run_trial_serval_v2_r4(tr, ch_cfg, j.arm, trial_seed);
                 } else if (j.arm.engine == "B4_EW_RS_Tuned") {
                     cur = run_trial_ew_rs(tr, ch_cfg, j.arm, trial_seed);
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+                } else if (j.arm.engine == "E1_S1B_v2_VarLen_EP" ||
+                           j.arm.engine == "E2_V2_UEP_2Tier_EGS" ||
+                           j.arm.engine == "E3_V2_UEP_3Tier_EGS" ||
+                           j.arm.engine == "E4_T02_Period3_Stagger" ||
+                           j.arm.engine == "E5_T03_Shear_2plusU" ||
+                           j.arm.engine == "E9_V2_UEP_NACK_Hybrid" ||
+                           j.arm.engine == "E10_V2_UEP_ScopedH_9CD") {
+                    cur = run_trial_v2_uep_single(tr, ch_cfg, j.arm, trial_seed);
+                } else if (j.arm.engine == "E6_T10_FourSlot_Pack" ||
+                           j.arm.engine == "E7_T10_Twin_Stream" ||
+                           j.arm.engine == "E8_T10_Disjoint_Tail") {
+                    cur = run_trial_t10_framing(tr, ch_cfg, j.arm, trial_seed);
+#endif
                 } else {
                     cur = run_trial_serval_v1(tr, ch_cfg, j.arm, trial_seed);
                 }

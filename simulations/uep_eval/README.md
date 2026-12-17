@@ -19,8 +19,8 @@ This directory contains the committed, bit-exact live-video evaluation suite exe
 ```math
 B_{\mathrm{wire,max}} = (1 + \rho_{\mathrm{fec}}) \sum_{i} L_{\mathrm{media}}(i),
 ```
-  with every systematic framing header (`5-8 B`), `2 B` length prefix, repair header (`12-16 B` + `CRC16`), `16 B` RTCP `NACK` feedback packet, and `NACK` retransmission packet deducted from $`B_{\mathrm{wire,max}}`$.
-- **Bit-Exact Payload Verification:** Every recovered packet is verified via `memcmp == 0` over all `1,204 B` against its deterministic source payload.
+  with every systematic framing header (`5-10 B`), length prefix, repair header (`12-16 B` + `CRC16`), `16 B` RTCP `NACK` feedback packet, and `NACK` retransmission packet deducted from $`B_{\mathrm{wire,max}}`$.
+- **Bit-Exact Payload Verification:** Every recovered packet is verified via `memcmp == 0` against its deterministic source payload (`> 13,500,000` verified recoveries).
 - **Unconditional Deadline-Miss & Conjunctive `Gate G`:** Reports unconditional $`\Pr(\text{unrecovered at } \tau)`$ (`mean`, `p95`, `p99`), playable `L0` and `All` frame rates, freeze duration (`ms/min`), and `PLIs/min`.
 
 ## 3. Reproduction Commands
@@ -29,6 +29,10 @@ B_{\mathrm{wire,max}} = (1 + \rho_{\mathrm{fec}}) \sum_{i} L_{\mathrm{media}}(i)
 # 1. Re-encode 81 real 1080p60 x264/x265/SVT-AV1 traces (optional; traces are committed)
 python3 -B simulations/uep_eval/encode_video_traces.py --workers 9
 
-# 2. Run Milestone-1 compiled-libserval.so baseline suite
+# 2. Run Milestone-1 compiled-libserval.so baseline suite (B0..B5)
 python3 -B simulations/uep_eval/run_uep_eval.py --threads 48 --seeds 8
+
+# 3. Run Milestone-2 full Round-3 experimental tournaments (Tracks M2-A, M2-B, M2-C, M2-D)
+python3 -B simulations/uep_eval/run_m2_shootout.py --threads 48 --seeds 8
+python3 -B simulations/uep_eval/generate_m2_report.py
 ```

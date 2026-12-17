@@ -6253,6 +6253,151 @@ void test_wave3_round2_phase0_regressions() {
 
 }  // namespace
 
+
+void test_uep_varlen_and_multitier_experimental() {
+    serval_v2_options_t eo{}, do_opts{};
+#if !SERVAL_ENABLE_EXPERIMENTAL_V2
+    CHECK(serval_stream_v2_config_default(&eo, SERVAL_WIRE_V2_STREAM_UEP) == SERVAL_STATUS_UNSUPPORTED);
+    (void)do_opts;
+#else
+    // A. Standalone v2 Variable-Length Datagrams across odd/non-multiple-of-4 S_max (S % 4 != 0!)
+    const uint32_t odd_max_sizes[] = {1u, 3u, 63u, 513u, 923u, 987u, 1199u, 1200u, 1316u, 1408u};
+    for (uint32_t smax : odd_max_sizes) {
+        CHECK(serval_stream_v2_config_default(&eo, SERVAL_WIRE_V2_STREAM_UEP) == SERVAL_STATUS_OK);
+        eo.role = SERVAL_V2_ROLE_ENCODER;
+        eo.w = 64u;
+        eo.packet_bytes = smax;
+        eo.session_epoch = 0x7700u + smax;
+        do_opts = eo;
+        do_opts.role = SERVAL_V2_ROLE_DECODER;
+
+        size_t ews = 0u, dws = 0u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&eo, &ews) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_workspace_bytes(&do_opts, &dws) == SERVAL_STATUS_OK);
+        AlignedBuf ebuf(ews), dbuf(dws);
+        serval_stream_v2_encoder_t* enc = nullptr;
+        serval_stream_v2_decoder_t* dec = nullptr;
+        CHECK(serval_stream_v2_encoder_create(&eo, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_create(&do_opts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+        std::vector<std::vector<uint8_t>> pkts(12u);
+        for (uint32_t s = 0u; s < 12u; ++s) {
+            const uint32_t len = 1u + ((s * 137u) % smax);
+            pkts[s].resize(len);
+            for (uint32_t b = 0u; b < len; ++b) pkts[s][b] = static_cast<uint8_t>((s * 31u + b * 17u + smax) & 0xFFu);
+            CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts[s].data(), pkts[s].size()) == SERVAL_STATUS_OK);
+            // Drop seqs {2, 5, 9}
+            if (s != 2u && s != 5u && s != 9u) {
+                CHECK(serval_stream_v2_decoder_add_source(dec, s, pkts[s].data(), pkts[s].size()) == SERVAL_STATUS_OK);
+            }
+        }
+
+        std::vector<uint8_t> rep_wire(smax + 256u);
+        for (uint64_t r = 0u; r < 3u; ++r) {
+            size_t rw = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, r, rep_wire.data(), rep_wire.size(), &rw) == SERVAL_STATUS_OK);
+            CHECK(rw >= 16u && rw <= 16u + ((smax + 2u + 3u) / 4u) * 4u);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, r, 11u, rep_wire.data(), rw) == SERVAL_STATUS_OK);
+        }
+
+        uint32_t rec_cnt = 0u;
+        uint64_t pseq = 0u;
+        size_t pbytes = 0u;
+        std::vector<uint8_t> out_buf(smax);
+        while (serval_stream_v2_decoder_pop_recovered(dec, &pseq, out_buf.data(), out_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
+            CHECK(pseq < 12u);
+            CHECK(pbytes == pkts[pseq].size());
+            CHECK(std::memcmp(out_buf.data(), pkts[pseq].data(), pbytes) == 0);
+            rec_cnt += 1u;
+        }
+        CHECK(rec_cnt == 3u);
+
+        // Verify CRC16 & epoch-skew tamper rejection
+        size_t rw = 0u;
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 99u, rep_wire.data(), rep_wire.size(), &rw) == SERVAL_STATUS_OK);
+        rep_wire[14] ^= 0x01u;  // Flip 1 bit of CRC16
+        CHECK(serval_stream_v2_decoder_add_repair(dec, 99u, 11u, rep_wire.data(), rw) == SERVAL_STATUS_INVALID_ARGUMENT);
+        rep_wire[14] ^= 0x01u;
+        // Wrong repair_ord (desync) rejected by CRC16
+        CHECK(serval_stream_v2_decoder_add_repair(dec, 100u, 11u, rep_wire.data(), rw) == SERVAL_STATUS_INVALID_ARGUMENT);
+
+        serval_stream_v2_encoder_destroy(enc);
+        serval_stream_v2_decoder_destroy(dec);
+    }
+
+    // B. 3-Tier Causal UEP Zero-Prior-L-Pollution Witness (`SERVAL_V2_LAW_UEP_3TIER_EGS`, W=128)
+    CHECK(serval_stream_v2_config_default(&eo, SERVAL_WIRE_V2_STREAM_UEP) == SERVAL_STATUS_OK);
+    eo.role = SERVAL_V2_ROLE_ENCODER;
+    eo.w = 128u;
+    eo.packet_bytes = 1201u;  // Odd S_max!
+    eo.coding_law = SERVAL_V2_LAW_UEP_3TIER_EGS;
+    eo.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+    eo.session_epoch = 0x20261217ULL;
+    do_opts = eo;
+    do_opts.role = SERVAL_V2_ROLE_DECODER;
+
+    size_t ews = 0u, dws = 0u;
+    CHECK(serval_stream_v2_encoder_workspace_bytes(&eo, &ews) == SERVAL_STATUS_OK);
+    CHECK(serval_stream_v2_decoder_workspace_bytes(&do_opts, &dws) == SERVAL_STATUS_OK);
+    AlignedBuf ebuf(ews), dbuf(dws);
+    serval_stream_v2_encoder_t* enc = nullptr;
+    serval_stream_v2_decoder_t* dec = nullptr;
+    CHECK(serval_stream_v2_encoder_create(&eo, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
+    CHECK(serval_stream_v2_decoder_create(&do_opts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+    // Send 80 packets across 2 cohorts: ONLY 3 H packets lost AND 20 L packets lost!
+    // Just 3 H-only repairs (`directive=1` in top byte of repair_ord) MUST recover all 3 lost H packets
+    // despite 20 unresolved prior & current L erasures in the window!
+    std::vector<std::vector<uint8_t>> upkts(80u);
+    uint32_t lost_h = 0u;
+    for (uint32_t s = 0u; s < 80u; ++s) {
+        const uint8_t tier = (s % 16u < 3u) ? 0u : ((s % 16u < 6u) ? 1u : 2u);
+        const size_t len = (tier == 0u) ? 180u : 1199u;  // Small H packets, large L packets!
+        upkts[s].resize(len);
+        upkts[s][0] = tier;
+        for (size_t b = 1u; b < len; ++b) upkts[s][b] = static_cast<uint8_t>((s * 19u + b) & 0xFFu);
+        CHECK(serval_stream_v2_encoder_add_source(enc, s, upkts[s].data(), upkts[s].size()) == SERVAL_STATUS_OK);
+
+        bool drop = false;
+        if (tier == 0u && (s == 17u || s == 32u || s == 65u)) {
+            drop = true;
+            lost_h += 1u;
+        } else if (tier == 2u && (s % 3u == 0u)) {
+            drop = true;  // Many lost L packets across entire window!
+        }
+        if (!drop) {
+            CHECK(serval_stream_v2_decoder_add_source(dec, s, upkts[s].data(), upkts[s].size()) == SERVAL_STATUS_OK);
+        }
+    }
+    CHECK(lost_h == 3u);
+
+    std::vector<uint8_t> rwire(2048u);
+    for (uint64_t r = 0u; r < 3u; ++r) {
+        const uint64_t h_ord = (uint64_t{1u} << 56u) | r;  // Explicit H-only repair directive
+        size_t rw = 0u;
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, h_ord, rwire.data(), rwire.size(), &rw) == SERVAL_STATUS_OK);
+        // Unpadded H-only repair must shrink to ~180B + 16B header (<< 1199B L packet size!)
+        CHECK(rw <= 212u);
+        CHECK(serval_stream_v2_decoder_add_repair(dec, h_ord, 79u, rwire.data(), rw) == SERVAL_STATUS_OK);
+    }
+
+    uint32_t rec_h = 0u;
+    uint64_t pseq = 0u;
+    size_t pbytes = 0u;
+    std::vector<uint8_t> obuf(1201u);
+    while (serval_stream_v2_decoder_pop_recovered(dec, &pseq, obuf.data(), obuf.size(), &pbytes) == SERVAL_STATUS_OK) {
+        CHECK(pseq == 17u || pseq == 32u || pseq == 65u);
+        CHECK(pbytes == 180u);
+        CHECK(std::memcmp(obuf.data(), upkts[pseq].data(), pbytes) == 0);
+        rec_h += 1u;
+    }
+    CHECK(rec_h == 3u);
+
+    serval_stream_v2_encoder_destroy(enc);
+    serval_stream_v2_decoder_destroy(dec);
+#endif
+}
+
 int main() {
     test_prf_kats();
     test_m2_workspace_budget();
@@ -6271,6 +6416,7 @@ int main() {
     test_sv2_m2_lazy_horizon();
     test_sv5a_wide_windows();
     test_wave3_round2_phase0_regressions();
+    test_uep_varlen_and_multitier_experimental();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "SERVAL V2 STREAM TEST FAILED (%d failure(s))\n", g_failures);

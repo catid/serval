@@ -811,7 +811,8 @@ enum {
     SERVAL_WIRE_V1                      =   0u,
     SERVAL_WIRE_V2_STREAM_R4            =   1u,
     SERVAL_WIRE_V2_STREAM_T32           =   2u,
-    SERVAL_WIRE_V2_STREAM_T64           = 100u  /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
+    SERVAL_WIRE_V2_STREAM_T64           = 100u, /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
+    SERVAL_WIRE_V2_STREAM_UEP           = 101u  /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
 };
 
 /* v2 AUTO ISA sentinel (live SERVAL_ISA_SCALAR == 0 is explicit scalar, NOT auto) */
@@ -827,8 +828,10 @@ enum {
 typedef uint32_t serval_v2_coding_law_t;
 enum {
     SERVAL_V2_LAW_DEFAULT  = 0u, /* R4 D=3 (default); T32 W=64 (default) */
-    SERVAL_V2_LAW_R4_D5    = 2u, /* selects D=5 9-slot sender queue on STREAM_R4 (1) */
-    SERVAL_V2_LAW_R6_ORTHO = 3u  /* selects R6 6-moment witness law on STREAM_R4 (1) */
+    SERVAL_V2_LAW_R4_D5         =  2u, /* selects D=5 9-slot sender queue on STREAM_R4 (1) */
+    SERVAL_V2_LAW_R6_ORTHO      =  3u, /* selects R6 6-moment witness law on STREAM_R4 (1) */
+    SERVAL_V2_LAW_UEP_2TIER_EGS = 10u, /* 2-tier causal EGS UEP on STREAM_UEP (101) */
+    SERVAL_V2_LAW_UEP_3TIER_EGS = 11u  /* 3-tier causal EGS UEP on STREAM_UEP (101) */
 };
 
 typedef uint32_t serval_v2_flags_t;
@@ -843,7 +846,8 @@ enum {
      * underdetermined multi-hole staged repairs at talkspurt/stream EOS without more
      * source packets, send a repair covering the same/earlier endpoint or advancing
      * past the reorder horizon. */
-    SERVAL_V2_FLAG_M2_LAZY_HORIZON = 1u << 5
+    SERVAL_V2_FLAG_M2_LAZY_HORIZON = 1u << 5,
+    SERVAL_V2_FLAG_UEP_PREFIX_TIER = 1u << 6
 };
 
 typedef struct serval_stream_v2_encoder serval_stream_v2_encoder_t;
