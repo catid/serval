@@ -20,6 +20,7 @@
 
 #include "serval/serval_c.h"
 #include "serval_uep_channel.hpp"
+#include "serval_uep_scheduler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -442,7 +443,9 @@ TrialOutcome run_trial_serval_v1(
 
     CausalWireBudget budget{};
     budget.init(arm.fec_overhead_ratio);
-    const uint64_t pli_headroom_b = arm.closed_loop_pli ? (10ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL;
+    const uint64_t pli_headroom_b =
+        (arm.closed_loop_pli ? (24ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL) +
+        (arm.udp_ip_overhead_b > 0u ? (16ULL * arm.udp_ip_overhead_b) : 0ULL);
 
     struct WireEvent {
         double arr_ms;
@@ -772,7 +775,9 @@ TrialOutcome run_trial_serval_v2_r4(
 
     CausalWireBudget budget{};
     budget.init(arm.fec_overhead_ratio);
-    const uint64_t pli_headroom_b = arm.closed_loop_pli ? (10ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL;
+    const uint64_t pli_headroom_b =
+        (arm.closed_loop_pli ? (24ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL) +
+        (arm.udp_ip_overhead_b > 0u ? (16ULL * arm.udp_ip_overhead_b) : 0ULL);
 
     struct V2Event {
         double arr_ms;
@@ -916,7 +921,9 @@ TrialOutcome run_trial_h_dup_only(
 
     CausalWireBudget budget{};
     budget.init(arm.fec_overhead_ratio);
-    const uint64_t pli_headroom_b = arm.closed_loop_pli ? (10ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL;
+    const uint64_t pli_headroom_b =
+        (arm.closed_loop_pli ? (24ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL) +
+        (arm.udp_ip_overhead_b > 0u ? (16ULL * arm.udp_ip_overhead_b) : 0ULL);
 
     std::vector<double> pkt_rec_ms(ft.total_src, 1e12);
     uint64_t dup_id = 0u;
@@ -990,7 +997,9 @@ TrialOutcome run_trial_ew_rs(
 
     CausalWireBudget budget{};
     budget.init(arm.fec_overhead_ratio);
-    const uint64_t pli_headroom_b = arm.closed_loop_pli ? (10ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL;
+    const uint64_t pli_headroom_b =
+        (arm.closed_loop_pli ? (24ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL) +
+        (arm.udp_ip_overhead_b > 0u ? (16ULL * arm.udp_ip_overhead_b) : 0ULL);
     const uint8_t session_ep8 = static_cast<uint8_t>((seed >> 8u) & 0xFFu);
 
     struct EwWirePacket {
@@ -1457,7 +1466,9 @@ TrialOutcome run_trial_v2_uep_single(
 
     CausalWireBudget budget{};
     budget.init(arm.fec_overhead_ratio);
-    const uint64_t pli_headroom_b = arm.closed_loop_pli ? (10ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL;
+    const uint64_t pli_headroom_b =
+        (arm.closed_loop_pli ? (24ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL) +
+        (arm.udp_ip_overhead_b > 0u ? (16ULL * arm.udp_ip_overhead_b) : 0ULL);
     const size_t per_src_hdr = (is_ep_varlen ? 8u : 9u) + arm.udp_ip_overhead_b;
 
     struct UepRxEvent {
@@ -1841,7 +1852,9 @@ TrialOutcome run_trial_t10_framing(
 
     CausalWireBudget budget{};
     budget.init(arm.fec_overhead_ratio);
-    const uint64_t pli_headroom_b = arm.closed_loop_pli ? (10ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL;
+    const uint64_t pli_headroom_b =
+        (arm.closed_loop_pli ? (24ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL) +
+        (arm.udp_ip_overhead_b > 0u ? (16ULL * arm.udp_ip_overhead_b) : 0ULL);
     const size_t per_src_hdr = (is_twin ? 9u : 10u) + arm.udp_ip_overhead_b;
 
     struct DualRxEvent {
@@ -2025,6 +2038,528 @@ TrialOutcome run_trial_t10_framing(
     return out;
 }
 
+// ============================================================================
+// 7. Round-4 Stage-2 Causal Video Recovery Breakthroughs (`R4-A1..A8` & `E11`)
+// ============================================================================
+TrialOutcome run_trial_r4_breakthrough(
+    const TraceSpec& tr,
+    const ChannelConfig& ch_cfg,
+    const ArmParams& arm,
+    uint64_t seed) {
+    using serval_uep_eval::R4SchedulerFeatures;
+    using serval_uep_eval::compute_live_deadline_span;
+    using serval_uep_eval::features_for_r4_engine;
+    using serval_uep_eval::kCanonicalLenClasses;
+    using serval_uep_eval::len_class_to_qwire_cap;
+
+    TrialOutcome out{};
+    const FlattenedTrace ft = flatten_trace(tr, arm);
+    const CrnTimeChannel ch(ch_cfg, seed, ft.max_tx_ms, ft.mean_gap_ms);
+    const R4SchedulerFeatures feat = features_for_r4_engine(arm.engine);
+
+    const uint32_t law =
+        feat.use_gf8_m1_schur
+            ? SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY
+            : (feat.ref_layer_3tier ? SERVAL_V2_LAW_UEP_3TIER_EGS : SERVAL_V2_LAW_UEP_2TIER_EGS);
+    const uint32_t flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+    const uint32_t max_src_b = 1201u;
+    const uint32_t max_w_cap = feat.use_gf8_m1_schur ? 240u : 256u;
+    const uint32_t win_w = std::clamp<uint32_t>(std::max<uint32_t>(128u, ft.causal_win_w), 64u, max_w_cap);
+
+    std::vector<std::vector<uint8_t>> src_pkts(ft.total_src);
+    std::vector<bool> sys_dropped(ft.total_src, false);
+    std::vector<double> sys_arr_ms(ft.total_src, 1e12);
+    for (uint32_t s = 0; s < ft.total_src; ++s) {
+        const size_t pay_len = ft.pkt_actual_len[s];
+        src_pkts[s].resize(1u + pay_len);
+        src_pkts[s][0] = ft.pkt_tier[s];
+        SplitMix64 rng((seed ^ 0x44114411ULL) + s * 0x9E3779B97F4A7C15ULL);
+        for (size_t b = 0; b < pay_len; ++b) src_pkts[s][1u + b] = static_cast<uint8_t>(rng.next() & 0xFFu);
+
+        sys_dropped[s] = ch.drop_source(s, ft.pkt_tx_ms[s]);
+        if (!sys_dropped[s]) sys_arr_ms[s] = ft.pkt_tx_ms[s] + ch.jitter_source_ms(s);
+    }
+    const std::vector<double> gap_detect_ms =
+        compute_causal_gap_detect_ms(ft.pkt_tx_ms, sys_dropped, sys_arr_ms, 3.0);
+
+    // Increase u_cap/v_max to 192/384 so deep intra-IDR sliding parity windows never hit premature pivot eviction!
+    V2UepPair pair;
+    if (serval_stream_v2_config_default(&pair.eopts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK ||
+        serval_stream_v2_config_default(&pair.dopts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK) {
+        std::exit(2);
+    }
+    pair.eopts.role = SERVAL_V2_ROLE_ENCODER;
+    pair.dopts.role = SERVAL_V2_ROLE_DECODER;
+    pair.eopts.w = pair.dopts.w = win_w;
+    pair.eopts.packet_bytes = pair.dopts.packet_bytes = max_src_b;
+    pair.eopts.u_cap = pair.dopts.u_cap = 192u;
+    pair.eopts.v_max = pair.dopts.v_max = 384u;
+    pair.eopts.reorder_capacity = pair.dopts.reorder_capacity = 32u;
+    pair.eopts.coding_law = pair.dopts.coding_law = law;
+    pair.eopts.flags = pair.dopts.flags = flags;
+    pair.eopts.session_epoch = pair.dopts.session_epoch = seed;
+    {
+        size_t ews_b = 0u, dws_b = 0u;
+        (void)serval_stream_v2_encoder_workspace_bytes(&pair.eopts, &ews_b);
+        (void)serval_stream_v2_decoder_workspace_bytes(&pair.dopts, &dws_b);
+        pair.ews = std::aligned_alloc(64u, ((ews_b + 63u) / 64u) * 64u);
+        pair.dws = std::aligned_alloc(64u, ((dws_b + 63u) / 64u) * 64u);
+        if (serval_stream_v2_encoder_create(&pair.eopts, pair.ews, ews_b, &pair.enc) != SERVAL_STATUS_OK ||
+            serval_stream_v2_decoder_create(&pair.dopts, pair.dws, dws_b, &pair.dec) != SERVAL_STATUS_OK) {
+            std::exit(2);
+        }
+    }
+
+    CausalWireBudget budget{};
+    budget.init(arm.fec_overhead_ratio);
+    const uint64_t pli_headroom_b =
+        (arm.closed_loop_pli ? (24ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL) +
+        (arm.udp_ip_overhead_b > 0u ? (16ULL * arm.udp_ip_overhead_b) : 0ULL);
+    const size_t per_src_hdr = 9u + arm.udp_ip_overhead_b;
+
+    struct UepRxEvent {
+        double arr_ms;
+        bool is_repair;
+        uint32_t src_seq;
+        uint64_t rep_ord31;
+        uint64_t newest_seq;
+        std::vector<uint8_t> wire;
+    };
+    std::vector<UepRxEvent> rx_events;
+    rx_events.reserve(ft.total_src * 2u);
+
+    uint32_t rep_counter = 0u;
+    std::vector<uint8_t> rep_tmp(1600u);
+    std::vector<uint8_t> nack_handled(ft.total_src, 0u);
+
+    // R4-A2: Exact ARQ slack gate s_arq = tau - RTT - 5.5 ms
+    const double arq_slack_ms = arm.closed_loop_pli ? (arm.tau_ms - arm.rtt_ms - 5.5) : -1e9;
+    const bool nack_active = feat.adaptive_rtt_nack && (arq_slack_ms > 0.0);
+    const uint8_t max_nack_tier = (arq_slack_ms >= 16.0) ? 1u : 0u;  // L0 + L1 ref when slack >= 16 ms!
+    const double est_extra_per_frame =
+        0.23 * ((tr.bitrate_mbps * 1e6 / 8.0) / static_cast<double>(std::max(1u, tr.fps)));
+    const uint64_t base_nack_pool_b =
+        nack_active
+            ? std::clamp<uint64_t>(static_cast<uint64_t>(3.0 * est_extra_per_frame), 6u * 1220u, 28u * 1220u)
+            : 0u;
+
+    auto current_nack_reserve = [&](double now_tx_ms) noexcept -> uint64_t {
+        if (!nack_active) return 0u;
+        const double rem_trace_ms = std::max(0.0, ft.max_tx_ms - now_tx_ms);
+        if (rem_trace_ms <= arm.rtt_ms) return 0u;  // Flush reserve in final RTT!
+        const uint64_t avail = (budget.available_extra() > pli_headroom_b)
+                                   ? (budget.available_extra() - pli_headroom_b)
+                                   : 0u;
+        return std::min<uint64_t>(base_nack_pool_b, static_cast<uint64_t>(0.45 * static_cast<double>(avail)));
+    };
+
+    auto service_causal_nacks_up_to = [&](double now_sender_ms) {
+        if (!nack_active) return;
+        for (uint32_t s = 0; s < ft.total_src; ++s) {
+            if (nack_handled[s] != 0u) continue;
+            if (ft.pkt_tx_ms[s] > now_sender_ms) break;
+            if (!sys_dropped[s] || ft.pkt_tier[s] > max_nack_tier) {
+                nack_handled[s] = 1u;
+                continue;
+            }
+            const double nack_tx_ms = gap_detect_ms[s];
+            const double sender_rx_ms = nack_tx_ms + 0.5 * arm.rtt_ms;
+            if (sender_rx_ms > now_sender_ms) continue;
+            nack_handled[s] = 1u;
+            if (nack_tx_ms + arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) continue;
+
+            const uint64_t rtcp_cost = 16u + arm.udp_ip_overhead_b;
+            if (!budget.can_spend_extra(rtcp_cost + pli_headroom_b) || !budget.try_spend_extra(rtcp_cost)) continue;
+            out.nack_sent_count += 1u;
+            if (ch.drop_feedback(s, nack_tx_ms)) continue;
+
+            const uint64_t retx_cost = static_cast<uint64_t>(ft.pkt_actual_len[s]) + per_src_hdr;
+            if (!budget.can_spend_extra(retx_cost + pli_headroom_b) || !budget.try_spend_extra(retx_cost)) continue;
+            if (!ch.drop_retransmit(s, sender_rx_ms)) {
+                UepRxEvent rev{};
+                rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
+                rev.is_repair = false;
+                rev.src_seq = s;
+                rx_events.push_back(std::move(rev));
+            }
+        }
+    };
+
+    auto emit_r4_rep = [&](uint32_t directive, uint8_t cspan, uint16_t qcap, uint64_t newest_seq,
+                           double tx_ms, uint64_t extra_guard_b = 0u) -> size_t {
+        const uint32_t ord31 = rep_counter;
+        const uint64_t ord =
+            (static_cast<uint64_t>(directive & 0x7u) << 56u) |
+            (static_cast<uint64_t>(cspan) << 48u) |
+            (static_cast<uint64_t>(qcap) << 32u) |
+            static_cast<uint64_t>(ord31);
+        size_t rw = 0u;
+        if (serval_stream_v2_encoder_emit_repair(pair.enc, ord, rep_tmp.data(), rep_tmp.size(), &rw) != SERVAL_STATUS_OK) {
+            return 0u;
+        }
+        const size_t wire_cost = rw + 8u + arm.udp_ip_overhead_b;
+        if (!budget.can_spend_extra(wire_cost + pli_headroom_b + extra_guard_b) || !budget.try_spend_extra(wire_cost)) {
+            return 0u;
+        }
+        rep_counter += 1u;
+        if (!ch.drop_repair(ord31, tx_ms)) {
+            UepRxEvent ev{};
+            ev.arr_ms = tx_ms + ch.jitter_repair_ms(ord31);
+            ev.is_repair = true;
+            ev.rep_ord31 = ord31;
+            ev.newest_seq = newest_seq;
+            ev.wire.assign(rep_tmp.begin(), rep_tmp.begin() + static_cast<ptrdiff_t>(rw));
+            rx_events.push_back(std::move(ev));
+        }
+        return wire_cost;
+    };
+
+    // R4-A3: Try 7-class variable-length tail reinvestment when remaining budget < full-MTU repair!
+    auto try_reinvest_varlen_7class = [&](uint32_t base_tier_dir, uint8_t live_span, uint64_t newest_seq,
+                                          double tx_ms, uint64_t nack_res, uint64_t extra_guard_b) -> size_t {
+        if (!feat.varlen_7class_reinvest) return 0u;
+        const uint64_t tot_guard = pli_headroom_b + nack_res + extra_guard_b;
+        const uint64_t avail = (budget.available_extra() > tot_guard)
+                                   ? (budget.available_extra() - tot_guard)
+                                   : 0u;
+        if (avail < 96u) return 0u;
+        const uint8_t eff_span = (live_span > 0u) ? live_span : static_cast<uint8_t>(std::min<uint64_t>(newest_seq + 1ULL, win_w));
+        const uint64_t w_start = newest_seq + 1ULL - eff_span;
+        const uint8_t max_t = (base_tier_dir == 5u) ? 0u : ((base_tier_dir == 6u) ? 1u : 2u);
+
+        for (int ci = 6; ci >= 0; --ci) {
+            const uint16_t cls_b = kCanonicalLenClasses[ci];
+            if (static_cast<uint64_t>(cls_b) + 28ULL + arm.udp_ip_overhead_b > avail) continue;
+            bool any_elig = false;
+            for (uint64_t s = w_start; s <= newest_seq; ++s) {
+                if (ft.pkt_tier[static_cast<size_t>(s)] <= max_t &&
+                    ft.pkt_actual_len[static_cast<size_t>(s)] <= cls_b) {
+                    any_elig = true;
+                    break;
+                }
+            }
+            if (!any_elig) continue;
+            const uint16_t qcap = len_class_to_qwire_cap(cls_b, feat.use_gf8_m1_schur);
+            const size_t c = emit_r4_rep(base_tier_dir, eff_span, qcap, newest_seq, tx_ms, extra_guard_b);
+            if (c > 0u) return c;
+        }
+        return 0u;
+    };
+
+    // Cross-frame + inter-frame-gap live burst-bridging queue (`0` stale newest_seq, `0` ring eviction!):
+    //   - IDR frames emit 100% of their accrued budget immediately (`sub_block_cap = 176` + end-of-IDR -> `0` eviction!).
+    //   - Non-IDR reference frames (`L0` / `L1`) emit `pace_imm_frac` immediately at `t_0`, and schedule `(1 - pace_imm_frac)`
+    //     onto `fi + 1` (`t_0 + dt`), split between `frame_end_tx(fi + 1)` (`+16.7 ms`) and the pre-`fi + 2` inter-frame gap
+    //     (`t_0 + min(25.8, tau - 6.2) < t(fi + 2)`!) so repairs escape `25.0 ms` blackouts AND arrive before `33.3 ms`!
+    const double frame_dt_ms = 1000.0 / static_cast<double>(std::max(1u, tr.fps));
+    const bool pacing_slack_ok = feat.cross_frame_pacing && (arm.tau_ms >= frame_dt_ms + 11.0);
+    const double pace_imm_frac = (arm.tau_ms < 40.0) ? 0.58 : 0.64;
+    const uint32_t sub_block_cap = std::min<uint32_t>(win_w - 68u, 168u);
+
+    std::vector<uint64_t> paced_ref_budget(tr.frames.size() + 2u, 0u);
+    std::vector<uint32_t> paced_ref_dir(tr.frames.size() + 2u, 5u);
+    std::vector<double> paced_origin_tx_ms(tr.frames.size() + 2u, 0.0);
+
+    for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
+        const auto& fr = tr.frames[fi];
+        const uint32_t p0 = ft.frame_first_pkt[fi];
+        const uint32_t n_pkts = static_cast<uint32_t>(fr.pkt_sizes.size());
+        // Guard cushion for tiny trailing <36B OBU source headers on non-final frames (`0` overshoot guarantee!)
+        const uint64_t tail_hdr_guard = (fi + 1u < tr.frames.size()) ? (96ULL + 8ULL * per_src_hdr) : 0ULL;
+
+        uint32_t h_in_frame = 0u;
+        uint32_t m_in_frame = 0u;
+        for (uint32_t k = 0; k < n_pkts; ++k) {
+            if (ft.pkt_tier[p0 + k] == 0u) ++h_in_frame;
+            else if (ft.pkt_tier[p0 + k] == 1u) ++m_in_frame;
+        }
+
+        uint32_t intra_pkts_since_emit = 0u;
+        bool emitted_mid_mixed = false;
+
+        for (uint32_t k = 0; k < n_pkts; ++k) {
+            const uint32_t seq = p0 + k;
+            service_causal_nacks_up_to(ft.pkt_tx_ms[seq]);
+
+            if (serval_stream_v2_encoder_add_source(
+                    pair.enc, seq, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
+                out.decoder_errors += 1u;
+            }
+            const size_t src_w = static_cast<size_t>(ft.pkt_actual_len[seq]) + per_src_hdr;
+            budget.release_media(ft.pkt_actual_len[seq]);
+            budget.charge_mandatory_source(src_w);
+
+            if (!sys_dropped[seq]) {
+                UepRxEvent ev{};
+                ev.arr_ms = sys_arr_ms[seq];
+                ev.is_repair = false;
+                ev.src_seq = seq;
+                rx_events.push_back(std::move(ev));
+            }
+
+            // R4-A4: Sub-Window Block-Pooled Intra-IDR Streaming Parity ONLY when `n_pkts > sub_block_cap`!
+            // Emits 100% of IDR sub-window budget IMMEDIATELY (`0` pacing delay -> `0%` ring eviction!)
+            if (feat.intra_idr_parity && n_pkts > sub_block_cap && ft.pkt_tier[seq] <= 1u) {
+                ++intra_pkts_since_emit;
+                if (intra_pkts_since_emit >= sub_block_cap && (k + 20u < n_pkts)) {
+                    const double tx_now = ft.pkt_tx_ms[seq] + 0.02;
+                    const uint64_t nres = current_nack_reserve(tx_now);
+                    const uint64_t chunk_avail =
+                        (budget.available_extra() > pli_headroom_b + nres + tail_hdr_guard)
+                            ? (budget.available_extra() - pli_headroom_b - nres - tail_hdr_guard)
+                            : 0u;
+                    const double chunk_share = fr.is_idr ? 1.00 : arm.alpha_mid;
+                    const uint64_t chunk_target =
+                        static_cast<uint64_t>(std::llround(chunk_share * static_cast<double>(chunk_avail)));
+                    const uint8_t chunk_sp = static_cast<uint8_t>(std::min<uint32_t>(intra_pkts_since_emit, 240u));
+                    const uint32_t idir = (ft.pkt_tier[seq] == 0u) ? 5u : 6u;
+                    uint64_t c_sp = 0u;
+                    uint32_t step = 0u;
+                    while (c_sp < chunk_target) {
+                        const size_t c = emit_r4_rep(idir, chunk_sp, 0u, seq, tx_now + 0.02 * step, tail_hdr_guard);
+                        if (c == 0u) break;
+                        c_sp += c;
+                        ++step;
+                    }
+                    if (c_sp > 0u) {
+                        intra_pkts_since_emit = 0u;
+                    }
+                }
+            }
+
+            // Mid-frame H emit on mixed-tier frames (`IPPP` / `IBBP`) right after the H slice prefix!
+            const bool is_mixed_frame = (h_in_frame > 0u && h_in_frame < n_pkts);
+            const bool next_is_non_h = (k + 1u == n_pkts) || (ft.pkt_tier[p0 + k + 1u] != 0u);
+            if (is_mixed_frame && !emitted_mid_mixed && ft.pkt_tier[seq] == 0u && next_is_non_h) {
+                emitted_mid_mixed = true;
+                const double tx_mid = ft.pkt_tx_ms[seq] + 0.04;
+                const uint64_t nres = current_nack_reserve(tx_mid);
+                const uint64_t spendable =
+                    (budget.available_extra() > pli_headroom_b + nres + tail_hdr_guard)
+                        ? (budget.available_extra() - pli_headroom_b - nres - tail_hdr_guard)
+                        : 0u;
+                const uint64_t h_target =
+                    static_cast<uint64_t>(std::llround(arm.alpha_mid * static_cast<double>(spendable)));
+                const uint64_t imm_target =
+                    (pacing_slack_ok && fi + 1u < tr.frames.size())
+                        ? static_cast<uint64_t>(pace_imm_frac * static_cast<double>(h_target))
+                        : h_target;
+                if (pacing_slack_ok && h_target > imm_target && fi + 1u < tr.frames.size()) {
+                    paced_ref_budget[fi + 1u] += (h_target - imm_target);
+                    paced_ref_dir[fi + 1u] = feat.deadline_scoped_span ? 5u : 4u;
+                    paced_origin_tx_ms[fi + 1u] = tx_mid;
+                }
+                uint64_t sp = 0u;
+                uint32_t step = 0u;
+                while (sp < imm_target) {
+                    const double t_em = tx_mid + 0.04 * step;
+                    const uint8_t lsp =
+                        feat.deadline_scoped_span
+                            ? compute_live_deadline_span(seq, win_w, t_em, ft.pkt_deadline_ms)
+                            : 0u;
+                    const uint32_t d_use = feat.deadline_scoped_span ? 5u : 4u;
+                    const size_t c = emit_r4_rep(d_use, lsp, 0u, seq, t_em, tail_hdr_guard);
+                    if (c == 0u) break;
+                    sp += c;
+                    ++step;
+                }
+            }
+        }
+
+        const uint64_t newest_seq = p0 + n_pkts - 1u;
+        const double frame_end_tx = ft.pkt_tx_ms[static_cast<size_t>(newest_seq)] + 0.08;
+        const double next_frame_start_tx =
+            (fi + 1u < tr.frames.size()) ? ft.pkt_tx_ms[ft.frame_first_pkt[fi + 1u]] : (frame_end_tx + frame_dt_ms);
+        service_causal_nacks_up_to(frame_end_tx);
+
+        // 1. Drain live burst-bridging repairs scheduled from `fi - 1` across `frame_end_tx` AND the pre-`fi+1` gap
+        //    (`t_gap = min(next_frame_start_tx - 0.35, origin_tx + min(25.8, tau - 6.2))` -> escapes 25ms blackouts!)
+        const double t_gap_leaf = std::max(
+            frame_end_tx + 0.10,
+            std::min(next_frame_start_tx - 0.35,
+                     ((paced_origin_tx_ms[fi] > 0.0) ? paced_origin_tx_ms[fi] : (frame_end_tx - frame_dt_ms)) +
+                         std::clamp(arm.tau_ms - 6.2, 6.0, 25.8)));
+        if (paced_ref_budget[fi] > 0u) {
+            const uint32_t p_dir = paced_ref_dir[fi];
+            // Under tight <40ms deadline, concentrate 80% of bridged L0 repairs at `t_gap_leaf` (+25.8ms > 25ms outage!)
+            const uint64_t wave_a_cap = (arm.tau_ms < 40.0) ? (paced_ref_budget[fi] / 5u) : (paced_ref_budget[fi] / 2u);
+            uint64_t p_sp = 0u;
+            uint32_t step = 0u;
+            while (p_sp < paced_ref_budget[fi]) {
+                const bool in_gap_wave = (p_sp >= wave_a_cap) && (t_gap_leaf > frame_end_tx + 0.25);
+                const double t_em = in_gap_wave ? (t_gap_leaf + 0.03 * step) : (frame_end_tx - 0.03 + 0.03 * step);
+                const uint64_t nres = current_nack_reserve(t_em);
+                if (budget.available_extra() <= pli_headroom_b + nres + tail_hdr_guard) break;
+                const uint8_t lsp =
+                    feat.deadline_scoped_span
+                        ? compute_live_deadline_span(newest_seq, win_w, t_em, ft.pkt_deadline_ms)
+                        : 0u;
+                const size_t c = emit_r4_rep(p_dir, lsp, 0u, newest_seq, t_em, tail_hdr_guard);
+                if (c == 0u) break;
+                p_sp += c;
+                ++step;
+            }
+        }
+
+        const uint64_t nres = current_nack_reserve(frame_end_tx);
+        const uint64_t spendable =
+            (budget.available_extra() > pli_headroom_b + nres + tail_hdr_guard)
+                ? (budget.available_extra() - pli_headroom_b - nres - tail_hdr_guard)
+                : 0u;
+
+        const bool is_pure_h_frame = (h_in_frame == n_pkts && n_pkts > 0u);
+        const bool is_pure_m_ref_frame = (h_in_frame == 0u && m_in_frame > 0u && fr.is_ref);
+        const bool is_mixed_frame = (h_in_frame > 0u && h_in_frame < n_pkts);
+        const bool tight_leaf_flush = (!fr.is_ref) && (2.0 * frame_dt_ms >= arm.tau_ms - 3.0);
+
+        if (is_pure_h_frame && spendable > 0u) {
+            // Pure IDR spends 100% of its own accrued budget immediately (`0` ring eviction);
+            // Non-IDR L0 spends alpha_mid, pacing `(1 - pace_imm_frac)` across `fi + 1` & `+25.8ms` inter-frame gap!
+            const double h_share = (fr.is_idr && feat.intra_idr_parity) ? 1.00 : arm.alpha_mid;
+            const uint64_t h_want =
+                static_cast<uint64_t>(std::llround(h_share * static_cast<double>(spendable)));
+            const bool can_pace_next = pacing_slack_ok && (fi + 1u < tr.frames.size()) && !fr.is_idr;
+            const uint64_t imm_want =
+                can_pace_next ? static_cast<uint64_t>(pace_imm_frac * static_cast<double>(h_want)) : h_want;
+            if (can_pace_next && h_want > imm_want) {
+                paced_ref_budget[fi + 1u] += (h_want - imm_want);
+                paced_ref_dir[fi + 1u] = feat.deadline_scoped_span ? 5u : 4u;
+                paced_origin_tx_ms[fi + 1u] = frame_end_tx;
+            }
+            uint64_t h_sp = 0u;
+            uint32_t step = 0u;
+            while (h_sp < imm_want) {
+                const double t_em = frame_end_tx + 0.04 * step;
+                const uint8_t lsp =
+                    feat.deadline_scoped_span
+                        ? compute_live_deadline_span(newest_seq, win_w, t_em, ft.pkt_deadline_ms)
+                        : 0u;
+                const uint32_t d_use = feat.deadline_scoped_span ? 5u : 4u;
+                const size_t c = emit_r4_rep(d_use, lsp, 0u, newest_seq, t_em, tail_hdr_guard);
+                if (c == 0u) break;
+                h_sp += c;
+                ++step;
+            }
+            const uint8_t tail_sp =
+                feat.deadline_scoped_span
+                    ? compute_live_deadline_span(newest_seq, win_w, frame_end_tx + 0.2, ft.pkt_deadline_ms)
+                    : 0u;
+            if (fr.is_idr && feat.intra_idr_parity) {
+                (void)try_reinvest_varlen_7class(5u, tail_sp, newest_seq, frame_end_tx + 0.2, nres, tail_hdr_guard);
+            }
+        } else if (feat.ref_layer_3tier && is_pure_m_ref_frame && spendable > 0u) {
+            // L1 Reference Frame (`fi % 4 == 2` in TL3_0B, `is_ref == true`!):
+            const uint64_t hm_want =
+                static_cast<uint64_t>(std::llround(0.60 * arm.alpha_mid * static_cast<double>(spendable)));
+            const bool can_pace_next = pacing_slack_ok && (fi + 1u < tr.frames.size());
+            const uint64_t imm_want =
+                can_pace_next ? static_cast<uint64_t>(pace_imm_frac * static_cast<double>(hm_want)) : hm_want;
+            if (can_pace_next && hm_want > imm_want) {
+                paced_ref_budget[fi + 1u] += (hm_want - imm_want);
+                paced_ref_dir[fi + 1u] = 6u;
+                paced_origin_tx_ms[fi + 1u] = frame_end_tx;
+            }
+            uint64_t hm_sp = 0u;
+            uint32_t step = 0u;
+            while (hm_sp < imm_want) {
+                const double t_em = frame_end_tx + 0.04 * step;
+                const uint8_t lsp =
+                    feat.deadline_scoped_span
+                        ? compute_live_deadline_span(newest_seq, win_w, t_em, ft.pkt_deadline_ms)
+                        : 0u;
+                const size_t c = emit_r4_rep(6u, lsp, 0u, newest_seq, t_em, tail_hdr_guard);
+                if (c == 0u) break;
+                hm_sp += c;
+                ++step;
+            }
+        } else if (is_mixed_frame || tight_leaf_flush || ((fi + 1u) % 4u == 0u) || (fi + 1u == tr.frames.size())) {
+            // End of mixed frame (`IPPP`/`IBBP`) or end of mini-GOP (`TL3_0B`):
+            // Emit deadline-scoped `Full` (`directive = 7` / `3`) repairs + 7-class tail reinvestment!
+            const double base_full_tx = (tight_leaf_flush && feat.cross_frame_pacing) ? t_gap_leaf : frame_end_tx;
+            uint32_t step = 0u;
+            while (budget.available_extra() > pli_headroom_b + nres + tail_hdr_guard) {
+                const double t_em = base_full_tx + 0.04 * step;
+                const uint8_t lsp =
+                    feat.deadline_scoped_span
+                        ? compute_live_deadline_span(newest_seq, win_w, t_em, ft.pkt_deadline_ms)
+                        : 0u;
+                const uint32_t d_use = feat.deadline_scoped_span ? 7u : 3u;
+                const size_t c = emit_r4_rep(d_use, lsp, 0u, newest_seq, t_em, tail_hdr_guard);
+                if (c == 0u) break;
+                ++step;
+            }
+            const uint8_t tail_sp =
+                feat.deadline_scoped_span
+                    ? compute_live_deadline_span(newest_seq, win_w, base_full_tx + 0.25, ft.pkt_deadline_ms)
+                    : 0u;
+            (void)try_reinvest_varlen_7class(7u, tail_sp, newest_seq, base_full_tx + 0.25, nres, tail_hdr_guard);
+        }
+    }
+
+    service_causal_nacks_up_to(ft.max_tx_ms + arm.tau_ms);
+
+    std::stable_sort(rx_events.begin(), rx_events.end(), [](const UepRxEvent& a, const UepRxEvent& b) {
+        return a.arr_ms < b.arr_ms;
+    });
+
+    std::vector<double> pkt_rec_ms(ft.total_src, 1e12);
+    std::vector<uint8_t> unique_verified(ft.total_src, 0u);
+    std::vector<uint8_t> rec_buf(max_src_b);
+
+    auto drain_uep = [&](double now_ms) {
+        uint64_t pseq = 0u;
+        size_t pbytes = 0u;
+        while (serval_stream_v2_decoder_pop_recovered(
+                   pair.dec, &pseq, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
+            if (pseq < ft.total_src) {
+                if (pbytes != src_pkts[pseq].size() ||
+                    std::memcmp(rec_buf.data(), src_pkts[pseq].data(), pbytes) != 0) {
+                    out.verified_ok = false;
+                    out.decoder_errors += 1u;
+                } else if (unique_verified[pseq] == 0u) {
+                    unique_verified[pseq] = 1u;
+                    out.libserval_verified_pkts += 1u;
+                }
+                if (now_ms < pkt_rec_ms[pseq]) pkt_rec_ms[pseq] = now_ms;
+            }
+        }
+    };
+
+    for (const auto& ev : rx_events) {
+        if (!ev.is_repair) {
+            if (ev.arr_ms < pkt_rec_ms[ev.src_seq]) pkt_rec_ms[ev.src_seq] = ev.arr_ms;
+            serval_status_t st = serval_stream_v2_decoder_add_source(
+                pair.dec, ev.src_seq, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+            if (st == SERVAL_STATUS_NEED_DRAIN) {
+                drain_uep(ev.arr_ms);
+                st = serval_stream_v2_decoder_add_source(
+                    pair.dec, ev.src_seq, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+            }
+            if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
+                st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
+                out.decoder_errors += 1u;
+            }
+        } else {
+            serval_status_t st = serval_stream_v2_decoder_add_repair(
+                pair.dec, ev.rep_ord31, ev.newest_seq, ev.wire.data(), ev.wire.size());
+            if (st == SERVAL_STATUS_NEED_DRAIN) {
+                drain_uep(ev.arr_ms);
+                st = serval_stream_v2_decoder_add_repair(
+                    pair.dec, ev.rep_ord31, ev.newest_seq, ev.wire.data(), ev.wire.size());
+            }
+            if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_NEED_MORE_PACKETS &&
+                st != SERVAL_STATUS_DEPENDENT_REPAIR && st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE &&
+                st != SERVAL_STATUS_DUPLICATE_PACKET && st != SERVAL_STATUS_CAPACITY_EXCEEDED) {
+                out.decoder_errors += 1u;
+            }
+        }
+        drain_uep(ev.arr_ms);
+    }
+
+    score_video_playout(tr, ft, pkt_rec_ms, ch, budget, arm, out);
+    return out;
+}
+
 #endif  // SERVAL_ENABLE_EXPERIMENTAL_V2
 
 std::vector<TraceSpec> parse_trace_tsv(const std::string& path) {
@@ -2183,6 +2718,9 @@ int main(int argc, char** argv) {
                            j.arm.engine == "E7_T10_Twin_Stream" ||
                            j.arm.engine == "E8_T10_Disjoint_Tail") {
                     cur = run_trial_t10_framing(tr, ch_cfg, j.arm, trial_seed);
+                } else if (j.arm.engine.rfind("R4_A", 0) == 0 ||
+                           j.arm.engine.rfind("E11_R4_", 0) == 0) {
+                    cur = run_trial_r4_breakthrough(tr, ch_cfg, j.arm, trial_seed);
 #endif
                 } else {
                     cur = run_trial_serval_v1(tr, ch_cfg, j.arm, trial_seed);
