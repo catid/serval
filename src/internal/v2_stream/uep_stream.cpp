@@ -2,15 +2,24 @@
 // BSD-3-Clause License — see License.md.
 //
 // Experimental Serval v2 Variable-Length & Causal Multi-Tier UEP Streaming Profile
-// (SERVAL_WIRE_V2_STREAM_UEP = 101u, compiled only when SERVAL_ENABLE_EXPERIMENTAL_V2=ON).
-// Strictly baseline-ISA pure, zero hot-path heap allocations, < 4 KiB stack frames.
+// (SERVAL_WIRE_V2_STREAM_UEP = 101u, compiled when SERVAL_ENABLE_EXPERIMENTAL_V2=ON).
+// Strictly baseline-ISA pure, zero hot-path heap allocations, < 2 KiB stack frames.
+//
+// Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule
+// (`SERVAL_V2_LAW_UEP_GF8_SR_COHORT`):
+// Correspondence with Jeff Reid <jeffareid@jeffareid.net>
 
 #include "internal/v2_stream/uep_stream.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <limits>
+#include <new>
+#include <type_traits>
 
 #include "internal/kernels/kernels.hpp"
+#include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
 #include "serval/tower.hpp"
 
 namespace serval::v2::stream {
@@ -19,9 +28,62 @@ namespace serval::v2::stream {
 
 namespace {
 
-inline constexpr uint8_t kUepHdrModeAll = 0xA0u;
-inline constexpr uint8_t kUepHdrModeMask64 = 0xA1u;
-inline constexpr uint8_t kUepHdrModeRuns4 = 0xA2u;
+template <typename T>
+[[nodiscard]] inline T* start_trivial_array(uint8_t* ptr, size_t count) noexcept {
+    static_assert(std::is_trivial_v<T>);
+    if (count == 0u) return nullptr;
+    return ::new (static_cast<void*>(ptr)) T[count];
+}
+
+// Header mode nibbles:
+//   hi-nibble = field/law family (`0xA0`=GF32, `0xB0`=GF8 NormCauchy, `0xC0`=GF16, `0xD0`=GF8 SR)
+//   lo-nibble = canonical active-support descriptor (`0`=All, `1`=Mask64, `2`=Runs4, `3`=AnchorMask48)
+inline constexpr uint8_t kUepFamilyGf32 = 0xA0u;
+inline constexpr uint8_t kUepFamilyGf8Cauchy = 0xB0u;
+inline constexpr uint8_t kUepFamilyGf16 = 0xC0u;
+inline constexpr uint8_t kUepFamilyGf8Sr = 0xD0u;
+
+inline constexpr uint8_t kUepSubAll = 0x00u;
+inline constexpr uint8_t kUepSubMask64 = 0x01u;
+inline constexpr uint8_t kUepSubRuns4 = 0x02u;
+inline constexpr uint8_t kUepSubAnchor48 = 0x03u;
+
+inline constexpr uint32_t kMaxVWords = 8u;  // v_max <= 512
+
+enum class UepFieldKind : uint8_t {
+    Gf32 = 0u,
+    Gf16 = 1u,
+    Gf8Cauchy = 2u,
+    Gf8Sr = 3u,
+};
+
+[[nodiscard]] inline UepFieldKind law_to_field_kind(uint32_t coding_law) noexcept {
+    if (coding_law == SERVAL_V2_LAW_UEP_GF16_CAUCHY) return UepFieldKind::Gf16;
+    if (coding_law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) return UepFieldKind::Gf8Cauchy;
+    if (coding_law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT) return UepFieldKind::Gf8Sr;
+    return UepFieldKind::Gf32;
+}
+
+[[nodiscard]] inline uint8_t field_kind_to_family(UepFieldKind fk) noexcept {
+    switch (fk) {
+        case UepFieldKind::Gf16: return kUepFamilyGf16;
+        case UepFieldKind::Gf8Cauchy: return kUepFamilyGf8Cauchy;
+        case UepFieldKind::Gf8Sr: return kUepFamilyGf8Sr;
+        default: return kUepFamilyGf32;
+    }
+}
+
+[[nodiscard]] inline size_t field_kind_unit_bytes(UepFieldKind fk) noexcept {
+    if (fk == UepFieldKind::Gf32) return 4u;
+    if (fk == UepFieldKind::Gf16) return 2u;
+    return 1u;
+}
+
+[[nodiscard]] inline uint32_t round_up_pow2_u32(uint32_t v) noexcept {
+    uint32_t p = 16u;
+    while (p < v) p <<= 1u;
+    return p;
+}
 
 [[nodiscard]] inline uint16_t load_le16_u(const uint8_t* p) noexcept {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u);
@@ -40,6 +102,151 @@ inline void store_le16_u(uint8_t* p, uint16_t v) noexcept {
     return v;
 }
 
+[[nodiscard]] inline bool is_all_zero_bytes(const uint8_t* p, size_t n) noexcept {
+    uint8_t acc = 0u;
+    for (size_t i = 0u; i < n; ++i) acc |= p[i];
+    return acc == 0u;
+}
+
+inline void bit_set(uint64_t* mask, uint32_t idx) noexcept {
+    mask[idx >> 6u] |= (uint64_t{1u} << (idx & 63u));
+}
+
+inline void bit_clear(uint64_t* mask, uint32_t idx) noexcept {
+    mask[idx >> 6u] &= ~(uint64_t{1u} << (idx & 63u));
+}
+
+// ============================================================================
+// 1. Compile-Time GF(2^8) (0x11D) Tables for M1 NormCauchy & Jeff Reid SR-RS
+// ============================================================================
+
+[[nodiscard]] constexpr uint8_t gf8_mul_const(uint8_t a, uint8_t b) noexcept {
+    uint8_t p = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if ((b & 1u) != 0u) p ^= a;
+        const bool hi = (a & 0x80u) != 0u;
+        a = static_cast<uint8_t>(a << 1u);
+        if (hi) a ^= 0x1Du;
+        b >>= 1u;
+    }
+    return p;
+}
+
+
+struct Gf8InvTable {
+    std::array<uint8_t, 256> inv{};
+    std::array<uint8_t, 512> exp{};
+    std::array<uint8_t, 256> log{};
+};
+
+[[nodiscard]] constexpr Gf8InvTable make_gf8_inv_table() noexcept {
+    Gf8InvTable t{};
+    uint32_t x = 1u;
+    for (uint32_t i = 0u; i < 255u; ++i) {
+        t.exp[i] = static_cast<uint8_t>(x);
+        t.exp[i + 255u] = static_cast<uint8_t>(x);
+        t.log[x] = static_cast<uint8_t>(i);
+        x <<= 1u;
+        if ((x & 0x100u) != 0u) x ^= 0x11Du;
+    }
+    t.inv[0] = 0u;
+    for (uint32_t a = 1u; a < 256u; ++a) {
+        t.inv[a] = t.exp[255u - t.log[a]];
+    }
+    return t;
+}
+
+alignas(64) inline constexpr Gf8InvTable kGf8Inv = make_gf8_inv_table();
+
+[[nodiscard]] constexpr uint8_t gf8_mul_fast_const(uint8_t a, uint8_t b) noexcept {
+    if (a == 0u || b == 0u) return 0u;
+    return kGf8Inv.exp[static_cast<uint32_t>(kGf8Inv.log[a]) + static_cast<uint32_t>(kGf8Inv.log[b])];
+}
+
+// M1 Normalized Cauchy 4x24 canonical 96-byte .rodata block (Row 0 = all-1s XOR!)
+// and full 15x240 table over GF(2^8) (0x11D): C_{i,j} = (0xF0 ^ j) / ((0xF0 + i) ^ j).
+struct NormCauchy24x4Table {
+    std::array<std::array<uint8_t, 24>, 4> c{};
+};
+
+[[nodiscard]] constexpr NormCauchy24x4Table make_norm_cauchy_24x4() noexcept {
+    NormCauchy24x4Table t{};
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint8_t xi = static_cast<uint8_t>(240u + i);
+        for (uint32_t j = 0u; j < 24u; ++j) {
+            const uint8_t yj = static_cast<uint8_t>(j);
+            t.c[i][j] = (i == 0u) ? 1u : gf8_mul_fast_const(static_cast<uint8_t>(240u ^ yj),
+                                                            kGf8Inv.inv[static_cast<uint8_t>(xi ^ yj)]);
+        }
+    }
+    return t;
+}
+
+struct NormCauchy15x240Table {
+    std::array<std::array<uint8_t, 240>, 15> c{};
+};
+
+[[nodiscard]] constexpr NormCauchy15x240Table make_norm_cauchy_15x240() noexcept {
+    NormCauchy15x240Table t{};
+    for (uint32_t i = 0u; i < 15u; ++i) {
+        const uint8_t xi = static_cast<uint8_t>(240u + i);
+        for (uint32_t j = 0u; j < 240u; ++j) {
+            const uint8_t yj = static_cast<uint8_t>(j);
+            t.c[i][j] = (i == 0u) ? 1u : gf8_mul_fast_const(static_cast<uint8_t>(240u ^ yj),
+                                                            kGf8Inv.inv[static_cast<uint8_t>(xi ^ yj)]);
+        }
+    }
+    return t;
+}
+
+alignas(64) inline constexpr NormCauchy24x4Table kNormCauchy24x4 = make_norm_cauchy_24x4();
+alignas(64) inline constexpr NormCauchy15x240Table kNormCauchy15x240 = make_norm_cauchy_15x240();
+
+// Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
+// Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+//   r = 4: g_4(x) = x^4 + 0x38*x^3 + 0xCF*x^2 + 0x38*x + 1 (roots alpha^{126..129})
+//   r = 6: g_6(x) = x^6 + 0x25*x^5 + 0x6C*x^4 + 0x8E*x^3 + 0x6C*x^2 + 0x25*x + 1 (roots alpha^{125..130})
+struct SrRemainderTables {
+    std::array<std::array<uint8_t, 240>, 4> g4{};
+    std::array<std::array<uint8_t, 240>, 6> g6{};
+};
+
+[[nodiscard]] constexpr SrRemainderTables make_sr_remainder_tables() noexcept {
+    SrRemainderTables t{};
+    uint8_t rem4[4] = {1u, 0x38u, 0xCFu, 0x38u};
+    for (uint32_t d = 0u; d < 240u; ++d) {
+        for (uint32_t j = 0u; j < 4u; ++j) t.g4[j][d] = rem4[j];
+        const uint8_t f = rem4[3];
+        const uint8_t a = gf8_mul_const(f, 0x38u);
+        const uint8_t b = gf8_mul_const(f, 0xCFu);
+        rem4[3] = static_cast<uint8_t>(rem4[2] ^ a);
+        rem4[2] = static_cast<uint8_t>(rem4[1] ^ b);
+        rem4[1] = static_cast<uint8_t>(rem4[0] ^ a);
+        rem4[0] = f;
+    }
+    uint8_t rem6[6] = {1u, 0x25u, 0x6Cu, 0x8Eu, 0x6Cu, 0x25u};
+    for (uint32_t d = 0u; d < 240u; ++d) {
+        for (uint32_t j = 0u; j < 6u; ++j) t.g6[j][d] = rem6[j];
+        const uint8_t f = rem6[5];
+        const uint8_t a = gf8_mul_const(f, 0x25u);
+        const uint8_t b = gf8_mul_const(f, 0x6Cu);
+        const uint8_t c = gf8_mul_const(f, 0x8Eu);
+        rem6[5] = static_cast<uint8_t>(rem6[4] ^ a);
+        rem6[4] = static_cast<uint8_t>(rem6[3] ^ b);
+        rem6[3] = static_cast<uint8_t>(rem6[2] ^ c);
+        rem6[2] = static_cast<uint8_t>(rem6[1] ^ b);
+        rem6[1] = static_cast<uint8_t>(rem6[0] ^ a);
+        rem6[0] = f;
+    }
+    return t;
+}
+
+alignas(64) inline constexpr SrRemainderTables kSrRem = make_sr_remainder_tables();
+
+// ============================================================================
+// 2. CRC-16/CCITT & Bijective + Dyadic-Paired Coordinate Maps (P0-1, B7, S8)
+// ============================================================================
+
 [[nodiscard]] uint16_t uep_crc16_step(uint16_t crc, const uint8_t* data, size_t len) noexcept {
     for (size_t i = 0u; i < len; ++i) {
         crc ^= static_cast<uint16_t>(data[i]) << 8u;
@@ -52,170 +259,93 @@ inline void store_le16_u(uint8_t* p, uint16_t v) noexcept {
 }
 
 [[nodiscard]] uint16_t compute_uep_hdr_crc16(const uint8_t hdr14[14],
+                                             uint32_t coding_law,
                                              uint64_t session_epoch,
                                              uint64_t repair_ord,
                                              uint64_t newest_seq) noexcept {
     uint16_t crc = uep_crc16_step(0xFFFFu, hdr14, 14u);
-    uint8_t aux[24]{};
-    store_le64(aux + 0u, session_epoch);
-    store_le64(aux + 8u, repair_ord);
-    store_le64(aux + 16u, newest_seq);
+    uint8_t aux[28]{};
+    store_le32(aux + 0u, coding_law);
+    store_le64(aux + 4u, session_epoch);
+    store_le64(aux + 12u, repair_ord & 0x7FFFFFFFULL);
+    store_le64(aux + 20u, newest_seq);
     return uep_crc16_step(crc, aux, sizeof(aux));
 }
 
-// Disjoint Cauchy evaluation coordinate over GF(2^32):
-//   - X_r has bit 31 == 1 via odd multiplicative bijection mod 2^31.
-//   - Y_s has bit 31 == 0 (seq & 0x7FFFFFFFu).
-// Guarantees X_r != Y_s, pairwise distinct X_r across 2^31 repairs, and
-// 100% non-singular Cauchy minors over GF(2^32) (ShiftedCauchy.lean).
-[[nodiscard]] uint32_t uep_cauchy_coeff(uint64_t session_epoch,
-                                        uint64_t repair_ord,
-                                        uint64_t source_seq) noexcept {
-    const uint64_t r_mix = ((repair_ord ^ (session_epoch * 0x9E3779B97F4A7C15ULL)) * 0x5851F42D4C957F2DULL) +
-                           (session_epoch ^ 0x14057B7EF767814FULL);
-    const uint32_t x_r = 0x80000000u | static_cast<uint32_t>((r_mix >> 17u) & 0x7FFFFFFFu);
-    const uint32_t y_s = static_cast<uint32_t>(source_seq & 0x7FFFFFFFu);
-    return serval::gf32_inv(x_r ^ y_s);
-}
-
-// Fixed-stride 4-byte word-interleaved planar SIMD helpers:
-//   plane[0] = base + 0*P  (byte 4k + 0)
-//   plane[1] = base + 2*P  (byte 4k + 2, tower hi-half of pair A)
-//   plane[2] = base + 1*P  (byte 4k + 1, tower lo-half of pair B)
-//   plane[3] = base + 3*P  (byte 4k + 3, tower hi-half of pair B)
-// Every plane base is 64B-aligned (`P % 64 == 0`), and `q_simd` (`<= P`, multiple of 64)
-// clamps SIMD work to the active high-water mark!
-void pack_logical_to_planar(uint8_t* slot_base,
-                            size_t plane_stride,
-                            const uint8_t* data,
-                            uint16_t actual_len,
-                            uint16_t& out_qwire) noexcept {
-    uint8_t* p0 = slot_base;
-    uint8_t* p2 = slot_base + plane_stride;
-    uint8_t* p1 = slot_base + 2u * plane_stride;
-    uint8_t* p3 = slot_base + 3u * plane_stride;
-    std::memset(slot_base, 0, 4u * plane_stride);
-
-    const size_t total_logical = 2u + static_cast<size_t>(actual_len);
-    const uint16_t qw = static_cast<uint16_t>((total_logical + 3u) >> 2u);
-    out_qwire = qw;
-
-    for (size_t b = 0u; b < total_logical; ++b) {
-        const uint8_t val = (b == 0u)
-                                ? static_cast<uint8_t>(actual_len & 0xFFu)
-                                : ((b == 1u) ? static_cast<uint8_t>((actual_len >> 8u) & 0xFFu)
-                                             : data[b - 2u]);
-        const size_t k = b >> 2u;
-        switch (b & 3u) {
-            case 0u: p0[k] = val; break;
-            case 1u: p2[k] = val; break;
-            case 2u: p1[k] = val; break;
-            default: p3[k] = val; break;
-        }
-    }
-}
-
-[[nodiscard]] bool unpack_planar_to_logical(const uint8_t* slot_base,
-                                            size_t plane_stride,
-                                            uint32_t max_packet_bytes,
-                                            uint8_t* out_data,
-                                            size_t out_cap,
-                                            size_t& out_actual_len) noexcept {
-    const uint8_t* p0 = slot_base;
-    const uint8_t* p2 = slot_base + plane_stride;
-    const uint8_t* p1 = slot_base + 2u * plane_stride;
-    const uint8_t* p3 = slot_base + 3u * plane_stride;
-
-    const uint16_t actual_len = static_cast<uint16_t>(p0[0]) | (static_cast<uint16_t>(p2[0]) << 8u);
-    if (actual_len == 0u || actual_len > max_packet_bytes) {
+[[nodiscard]] inline bool validate_and_split_repair_ord(uint64_t repair_ord,
+                                                        uint32_t& out_ord31,
+                                                        uint32_t& out_directive,
+                                                        uint8_t& out_custom_span,
+                                                        uint16_t& out_qwire_cap) noexcept {
+    // Bit 31 (counter overflow >= 2^31) and bits 59..63 MUST be 0 (also rejects UINT64_MAX!).
+    if ((repair_ord & 0xF800000080000000ULL) != 0ULL) {
         return false;
     }
-    out_actual_len = actual_len;
-    if (out_data == nullptr) {
-        return true;
-    }
-    if (out_cap < actual_len) {
+    const uint32_t dir = static_cast<uint32_t>((repair_ord >> 56u) & 0x7u);
+    if (dir <= 4u && (repair_ord & 0x00FFFFFF00000000ULL) != 0ULL) {
         return false;
     }
-    for (size_t i = 0u; i < actual_len; ++i) {
-        const size_t b = i + 2u;
-        const size_t k = b >> 2u;
-        switch (b & 3u) {
-            case 0u: out_data[i] = p0[k]; break;
-            case 1u: out_data[i] = p2[k]; break;
-            case 2u: out_data[i] = p1[k]; break;
-            default: out_data[i] = p3[k]; break;
-        }
-    }
+    out_ord31 = static_cast<uint32_t>(repair_ord & 0x7FFFFFFFu);
+    out_directive = dir;
+    out_custom_span = (dir >= 5u) ? static_cast<uint8_t>((repair_ord >> 48u) & 0xFFu) : 0u;
+    out_qwire_cap = (dir >= 5u) ? static_cast<uint16_t>((repair_ord >> 32u) & 0xFFFFu) : 0u;
     return true;
 }
 
-inline void planar_mul_add_gf32(const serval::KernelTable& kt,
-                                uint8_t* dst_base,
-                                const uint8_t* src_base,
-                                size_t plane_stride,
-                                uint32_t c,
-                                size_t q_simd) noexcept {
-    if (c == 0u || q_simd == 0u) return;
-    uint8_t* const d[4] = {
-        dst_base,
-        dst_base + 2u * plane_stride,
-        dst_base + plane_stride,
-        dst_base + 3u * plane_stride,
-    };
-    const uint8_t* const s[4] = {
-        src_base,
-        src_base + 2u * plane_stride,
-        src_base + plane_stride,
-        src_base + 3u * plane_stride,
-    };
-    if (c == 1u) {
-        for (uint32_t p = 0u; p < 4u; ++p) kt.xor_buf(d[p], s[p], q_simd);
-        return;
-    }
-    if (c < 256u) {
-        const uint8_t c8 = static_cast<uint8_t>(c);
-        for (uint32_t p = 0u; p < 4u; ++p) kt.mul_add_gf8(d[p], s[p], c8, q_simd);
-        return;
-    }
-    if (c < 65536u) {
-        const uint16_t c16 = static_cast<uint16_t>(c);
-        kt.mul_add_gf16(d[0], d[1], s[0], s[1], c16, q_simd);
-        kt.mul_add_gf16(d[2], d[3], s[2], s[3], c16, q_simd);
-        return;
-    }
-    kt.mul_add_gf32(d, s, c, q_simd);
+// True bijection on [0 .. 2^31 - 1] with bit 31 == 1 AND dyadic pairing x(2k ^ 1) == x(2k) ^ 1:
+//   ord30 = (ord31 >> 1) in [0 .. 2^30 - 1]
+//   perm30 = (0x2C957F2Du * ord30 + b30) mod 2^30  (odd multiplier -> exact bijection!)
+//   x_r = 0x80000000u | (perm30 << 1) | (ord31 & 1)
+[[nodiscard]] inline uint32_t uep_cauchy_x_r_impl(uint64_t session_epoch, uint32_t ord31) noexcept {
+    const uint64_t emix = (session_epoch * 0x9E3779B97F4A7C15ULL) ^ 0x14057B7EF767814FULL;
+    const uint32_t b30 = static_cast<uint32_t>((emix ^ (emix >> 32u)) & 0x3FFFFFFFu);
+    const uint32_t ord30 = (ord31 & 0x7FFFFFFFu) >> 1u;
+    const uint32_t perm30 = (0x2C957F2Du * ord30 + b30) & 0x3FFFFFFFu;
+    return 0x80000000u | (perm30 << 1u) | (ord31 & 1u);
 }
 
-inline void planar_scale_gf32(const serval::KernelTable& kt,
-                              uint8_t* dst_base,
-                              size_t plane_stride,
-                              uint32_t c,
-                              size_t q_simd) noexcept {
-    if (c == 1u || q_simd == 0u) return;
-    if (c == 0u) {
-        std::memset(dst_base, 0, 4u * plane_stride);
-        return;
+[[nodiscard]] inline uint32_t uep_cauchy_coeff_gf32(uint64_t session_epoch,
+                                                    uint32_t ord31,
+                                                    uint64_t source_seq) noexcept {
+    const uint32_t x_r = uep_cauchy_x_r_impl(session_epoch, ord31);
+    const uint32_t y_s = static_cast<uint32_t>(source_seq & 0x7FFFFFFFu);
+    return serval::gf32_inv_log(x_r ^ y_s);
+}
+
+[[nodiscard]] inline uint16_t uep_cauchy_coeff_gf16(uint64_t session_epoch,
+                                                    uint32_t ord31,
+                                                    uint64_t source_seq) noexcept {
+    const uint64_t emix = (session_epoch * 0x9E3779B97F4A7C15ULL) ^ 0x2545F4914F6CDD1DULL;
+    const uint16_t b14 = static_cast<uint16_t>((emix ^ (emix >> 16u)) & 0x3FFFu);
+    const uint16_t ord14 = static_cast<uint16_t>((ord31 & 0x7FFFu) >> 1u);
+    const uint16_t perm14 = static_cast<uint16_t>((0x2F2Du * ord14 + b14) & 0x3FFFu);
+    const uint16_t x_r = static_cast<uint16_t>(0x8000u | (perm14 << 1u) | (ord31 & 1u));
+    const uint16_t y_s = static_cast<uint16_t>(source_seq & 0x7FFFu);
+    return serval::gf16_inv_log(static_cast<uint16_t>(x_r ^ y_s));
+}
+
+[[nodiscard]] inline uint8_t uep_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq) noexcept {
+    const uint32_t col = static_cast<uint32_t>(source_seq % 240ULL);
+    if (row_label < 4u && col < 24u) {
+        return kNormCauchy24x4.c[row_label][col];
     }
-    uint8_t* const d[4] = {
-        dst_base,
-        dst_base + 2u * plane_stride,
-        dst_base + plane_stride,
-        dst_base + 3u * plane_stride,
-    };
-    const uint8_t* const s[4] = {d[0], d[1], d[2], d[3]};
-    if (c < 256u) {
-        const uint8_t c8 = static_cast<uint8_t>(c);
-        for (uint32_t p = 0u; p < 4u; ++p) kt.scale_gf8(d[p], s[p], c8, q_simd);
-        return;
-    }
-    if (c < 65536u) {
-        const uint16_t c16 = static_cast<uint16_t>(c);
-        kt.scale_gf16(d[0], d[1], s[0], s[1], c16, q_simd);
-        kt.scale_gf16(d[2], d[3], s[2], s[3], c16, q_simd);
-        return;
-    }
-    kt.scale_gf32(d, s, c, q_simd);
+    return kNormCauchy15x240.c[row_label % 15u][col];
+}
+
+// ============================================================================
+// 3. Multi-Field Logical <-> Slot Packing, Validation & SIMD Primitives
+// ============================================================================
+
+[[nodiscard]] inline uint16_t max_legal_qwire(UepFieldKind fk, uint32_t max_packet_bytes) noexcept {
+    const size_t tot = 2u + static_cast<size_t>(max_packet_bytes);
+    const size_t ub = field_kind_unit_bytes(fk);
+    return static_cast<uint16_t>((tot + ub - 1u) / ub);
+}
+
+[[nodiscard]] inline uint16_t min_legal_qwire(UepFieldKind fk) noexcept {
+    if (fk == UepFieldKind::Gf32) return 1u;
+    if (fk == UepFieldKind::Gf16) return 2u;
+    return 3u;
 }
 
 [[nodiscard]] inline size_t round_qwire_to_qsimd(uint16_t q_wire, size_t plane_stride) noexcept {
@@ -223,14 +353,500 @@ inline void planar_scale_gf32(const serval::KernelTable& kt,
     return (q == 0u) ? 64u : std::min(q, plane_stride);
 }
 
+void pack_logical_to_slot(UepFieldKind fk,
+                          uint8_t* slot_base,
+                          size_t plane_stride,
+                          uint16_t& prev_qsimd,
+                          const uint8_t* data,
+                          uint16_t actual_len,
+                          uint16_t& out_qwire) noexcept {
+    const size_t total_logical = 2u + static_cast<size_t>(actual_len);
+    if (fk == UepFieldKind::Gf32) {
+        const uint16_t qw = static_cast<uint16_t>((total_logical + 3u) >> 2u);
+        const uint16_t qs = static_cast<uint16_t>(round_qwire_to_qsimd(qw, plane_stride));
+        const uint16_t clr_q = std::max(qs, prev_qsimd);
+        uint8_t* p0 = slot_base;
+        uint8_t* p2 = slot_base + plane_stride;
+        uint8_t* p1 = slot_base + 2u * plane_stride;
+        uint8_t* p3 = slot_base + 3u * plane_stride;
+        std::memset(p0, 0, clr_q);
+        std::memset(p2, 0, clr_q);
+        std::memset(p1, 0, clr_q);
+        std::memset(p3, 0, clr_q);
+        prev_qsimd = qs;
+        out_qwire = qw;
+
+        p0[0] = static_cast<uint8_t>(actual_len & 0xFFu);
+        p2[0] = static_cast<uint8_t>((actual_len >> 8u) & 0xFFu);
+        for (size_t i = 0u; i < actual_len; ++i) {
+            const size_t b = i + 2u;
+            const size_t k = b >> 2u;
+            switch (b & 3u) {
+                case 0u: p0[k] = data[i]; break;
+                case 1u: p2[k] = data[i]; break;
+                case 2u: p1[k] = data[i]; break;
+                default: p3[k] = data[i]; break;
+            }
+        }
+    } else if (fk == UepFieldKind::Gf16) {
+        const uint16_t qw = static_cast<uint16_t>((total_logical + 1u) >> 1u);
+        const uint16_t qs = static_cast<uint16_t>(round_qwire_to_qsimd(qw, plane_stride));
+        const uint16_t clr_q = std::max(qs, prev_qsimd);
+        uint8_t* p0 = slot_base;
+        uint8_t* p1 = slot_base + plane_stride;
+        std::memset(p0, 0, clr_q);
+        std::memset(p1, 0, clr_q);
+        prev_qsimd = qs;
+        out_qwire = qw;
+
+        p0[0] = static_cast<uint8_t>(actual_len & 0xFFu);
+        p1[0] = static_cast<uint8_t>((actual_len >> 8u) & 0xFFu);
+        for (size_t i = 0u; i < actual_len; ++i) {
+            const size_t b = i + 2u;
+            if ((b & 1u) == 0u) p0[b >> 1u] = data[i];
+            else p1[b >> 1u] = data[i];
+        }
+    } else {
+        const uint16_t qw = static_cast<uint16_t>(total_logical);
+        const uint16_t qs = static_cast<uint16_t>(round_qwire_to_qsimd(qw, plane_stride));
+        const uint16_t clr_q = std::max(qs, prev_qsimd);
+        store_le16_u(slot_base, actual_len);
+        std::memcpy(slot_base + 2u, data, actual_len);
+        if (clr_q > qw) {
+            std::memset(slot_base + qw, 0, static_cast<size_t>(clr_q) - qw);
+        }
+        prev_qsimd = qs;
+        out_qwire = qw;
+    }
+}
+
+[[nodiscard]] bool validate_and_unpack_slot(UepFieldKind fk,
+                                            const uint8_t* slot_base,
+                                            size_t plane_stride,
+                                            uint16_t active_qsimd,
+                                            uint32_t max_packet_bytes,
+                                            bool check_prefix_tier,
+                                            uint8_t* out_data,
+                                            size_t out_cap,
+                                            size_t& out_actual_len) noexcept {
+    if (fk == UepFieldKind::Gf32) {
+        const uint8_t* p0 = slot_base;
+        const uint8_t* p2 = slot_base + plane_stride;
+        const uint8_t* p1 = slot_base + 2u * plane_stride;
+        const uint8_t* p3 = slot_base + 3u * plane_stride;
+        const uint16_t actual_len = static_cast<uint16_t>(p0[0]) | (static_cast<uint16_t>(p2[0]) << 8u);
+        if (actual_len == 0u || actual_len > max_packet_bytes) return false;
+        const size_t total_logical = 2u + static_cast<size_t>(actual_len);
+        if (total_logical > 4u * static_cast<size_t>(active_qsimd)) return false;
+        if (check_prefix_tier && p1[0] > 2u) return false;
+
+        for (size_t b = total_logical; (b & 3u) != 0u; ++b) {
+            const size_t k = b >> 2u;
+            const uint8_t v = ((b & 3u) == 1u) ? p2[k] : (((b & 3u) == 2u) ? p1[k] : p3[k]);
+            if (v != 0u) return false;
+        }
+        const size_t k_full = (total_logical + 3u) >> 2u;
+        if (k_full < active_qsimd) {
+            const size_t rem = static_cast<size_t>(active_qsimd) - k_full;
+            if (!is_all_zero_bytes(p0 + k_full, rem) ||
+                !is_all_zero_bytes(p2 + k_full, rem) ||
+                !is_all_zero_bytes(p1 + k_full, rem) ||
+                !is_all_zero_bytes(p3 + k_full, rem)) {
+                return false;
+            }
+        }
+        out_actual_len = actual_len;
+        if (out_data == nullptr) return true;
+        if (out_cap < actual_len) return false;
+        for (size_t i = 0u; i < actual_len; ++i) {
+            const size_t b = i + 2u;
+            const size_t k = b >> 2u;
+            switch (b & 3u) {
+                case 0u: out_data[i] = p0[k]; break;
+                case 1u: out_data[i] = p2[k]; break;
+                case 2u: out_data[i] = p1[k]; break;
+                default: out_data[i] = p3[k]; break;
+            }
+        }
+        return true;
+    }
+    if (fk == UepFieldKind::Gf16) {
+        const uint8_t* p0 = slot_base;
+        const uint8_t* p1 = slot_base + plane_stride;
+        const uint16_t actual_len = static_cast<uint16_t>(p0[0]) | (static_cast<uint16_t>(p1[0]) << 8u);
+        if (actual_len == 0u || actual_len > max_packet_bytes) return false;
+        const size_t total_logical = 2u + static_cast<size_t>(actual_len);
+        if (total_logical > 2u * static_cast<size_t>(active_qsimd)) return false;
+        if (check_prefix_tier && p0[1] > 2u) return false;
+
+        if ((total_logical & 1u) != 0u) {
+            if (p1[total_logical >> 1u] != 0u) return false;
+        }
+        const size_t k_full = (total_logical + 1u) >> 1u;
+        if (k_full < active_qsimd) {
+            const size_t rem = static_cast<size_t>(active_qsimd) - k_full;
+            if (!is_all_zero_bytes(p0 + k_full, rem) || !is_all_zero_bytes(p1 + k_full, rem)) {
+                return false;
+            }
+        }
+        out_actual_len = actual_len;
+        if (out_data == nullptr) return true;
+        if (out_cap < actual_len) return false;
+        for (size_t i = 0u; i < actual_len; ++i) {
+            const size_t b = i + 2u;
+            out_data[i] = ((b & 1u) == 0u) ? p0[b >> 1u] : p1[b >> 1u];
+        }
+        return true;
+    }
+
+    const uint16_t actual_len = load_le16_u(slot_base);
+    if (actual_len == 0u || actual_len > max_packet_bytes) return false;
+    const size_t total_logical = 2u + static_cast<size_t>(actual_len);
+    if (total_logical > active_qsimd) return false;
+    if (check_prefix_tier && slot_base[2] > 2u) return false;
+    if (total_logical < active_qsimd &&
+        !is_all_zero_bytes(slot_base + total_logical, static_cast<size_t>(active_qsimd) - total_logical)) {
+        return false;
+    }
+    out_actual_len = actual_len;
+    if (out_data == nullptr) return true;
+    if (out_cap < actual_len) return false;
+    std::memcpy(out_data, slot_base + 2u, actual_len);
+    return true;
+}
+
+[[nodiscard]] bool is_slot_all_zero(UepFieldKind fk,
+                                    const uint8_t* slot_base,
+                                    size_t plane_stride,
+                                    uint16_t active_qsimd) noexcept {
+    if (fk == UepFieldKind::Gf32) {
+        return is_all_zero_bytes(slot_base + 0u * plane_stride, active_qsimd) &&
+               is_all_zero_bytes(slot_base + 1u * plane_stride, active_qsimd) &&
+               is_all_zero_bytes(slot_base + 2u * plane_stride, active_qsimd) &&
+               is_all_zero_bytes(slot_base + 3u * plane_stride, active_qsimd);
+    }
+    if (fk == UepFieldKind::Gf16) {
+        return is_all_zero_bytes(slot_base + 0u * plane_stride, active_qsimd) &&
+               is_all_zero_bytes(slot_base + 1u * plane_stride, active_qsimd);
+    }
+    return is_all_zero_bytes(slot_base, active_qsimd);
+}
+
+inline void ensure_slot_watermark(UepFieldKind fk,
+                                  uint8_t* dst_base,
+                                  size_t plane_stride,
+                                  uint16_t& dst_qsimd,
+                                  uint16_t need_qsimd) noexcept {
+    if (dst_qsimd >= need_qsimd) return;
+    const size_t delta = static_cast<size_t>(need_qsimd - dst_qsimd);
+    if (fk == UepFieldKind::Gf32) {
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            std::memset(dst_base + p * plane_stride + dst_qsimd, 0, delta);
+        }
+    } else if (fk == UepFieldKind::Gf16) {
+        std::memset(dst_base + 0u * plane_stride + dst_qsimd, 0, delta);
+        std::memset(dst_base + 1u * plane_stride + dst_qsimd, 0, delta);
+    } else {
+        std::memset(dst_base + dst_qsimd, 0, delta);
+    }
+    dst_qsimd = need_qsimd;
+}
+
+inline void copy_slot_active(UepFieldKind fk,
+                             uint8_t* dst_base,
+                             const uint8_t* src_base,
+                             size_t plane_stride,
+                             uint16_t active_qsimd) noexcept {
+    if (fk == UepFieldKind::Gf32) {
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            std::memcpy(dst_base + p * plane_stride, src_base + p * plane_stride, active_qsimd);
+        }
+    } else if (fk == UepFieldKind::Gf16) {
+        std::memcpy(dst_base + 0u * plane_stride, src_base + 0u * plane_stride, active_qsimd);
+        std::memcpy(dst_base + 1u * plane_stride, src_base + 1u * plane_stride, active_qsimd);
+    } else {
+        std::memcpy(dst_base, src_base, active_qsimd);
+    }
+}
+
+void fused_dot_1dst_gf32(const serval::KernelTable& kt,
+                         uint8_t* dst_base,
+                         const uint8_t* const* srcs,
+                         const uint32_t* coeffs,
+                         uint32_t cnt,
+                         size_t plane_stride,
+                         size_t q_simd,
+                         bool accumulate) noexcept {
+    if (q_simd == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) {
+            for (uint32_t p = 0u; p < 4u; ++p) std::memset(dst_base + p * plane_stride, 0, q_simd);
+        }
+        return;
+    }
+    if (q_simd == plane_stride) {
+        dispatch_stream_dot_gf32_1dst(kt.isa, dst_base, srcs, coeffs, cnt, 4u * plane_stride, accumulate);
+        return;
+    }
+    uint8_t* d0 = dst_base;
+    uint8_t* d1 = dst_base + 2u * plane_stride;
+    uint8_t* d2 = dst_base + 1u * plane_stride;
+    uint8_t* d3 = dst_base + 3u * plane_stride;
+    serval::PlaneRows drows{};
+    drows.rows[0] = &d0;
+    drows.rows[1] = &d1;
+    drows.rows[2] = &d2;
+    drows.rows[3] = &d3;
+
+    const uint8_t* s0[16];
+    const uint8_t* s1[16];
+    const uint8_t* s2[16];
+    const uint8_t* s3[16];
+    for (uint32_t i0 = 0u; i0 < cnt; i0 += 16u) {
+        const uint32_t n = (cnt - i0 > 16u) ? 16u : (cnt - i0);
+        for (uint32_t k = 0u; k < n; ++k) {
+            const uint8_t* b = srcs[i0 + k];
+            s0[k] = b;
+            s1[k] = b + 2u * plane_stride;
+            s2[k] = b + 1u * plane_stride;
+            s3[k] = b + 3u * plane_stride;
+        }
+        serval::ConstPlaneRows srows{};
+        srows.rows[0] = s0;
+        srows.rows[1] = s1;
+        srows.rows[2] = s2;
+        srows.rows[3] = s3;
+        kt.matmul_gf32(drows, 1u, srows, n, coeffs + i0, 0u, q_simd, accumulate || (i0 > 0u));
+    }
+}
+
+void fused_dot_1dst_gf16(const serval::KernelTable& kt,
+                         uint8_t* dst_base,
+                         const uint8_t* const* srcs,
+                         const uint16_t* coeffs,
+                         uint32_t cnt,
+                         size_t plane_stride,
+                         size_t q_simd,
+                         bool accumulate) noexcept {
+    if (q_simd == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) {
+            std::memset(dst_base, 0, q_simd);
+            std::memset(dst_base + plane_stride, 0, q_simd);
+        }
+        return;
+    }
+    if (q_simd == plane_stride) {
+        dispatch_stream_dot_gf16_1dst(kt.isa, dst_base, srcs, coeffs, cnt, 2u * plane_stride, accumulate);
+        return;
+    }
+    uint8_t* d0 = dst_base;
+    uint8_t* d1 = dst_base + plane_stride;
+    serval::PlaneRows drows{};
+    drows.rows[0] = &d0;
+    drows.rows[1] = &d1;
+    const uint8_t* s0[16];
+    const uint8_t* s1[16];
+    for (uint32_t i0 = 0u; i0 < cnt; i0 += 16u) {
+        const uint32_t n = (cnt - i0 > 16u) ? 16u : (cnt - i0);
+        for (uint32_t k = 0u; k < n; ++k) {
+            s0[k] = srcs[i0 + k];
+            s1[k] = srcs[i0 + k] + plane_stride;
+        }
+        serval::ConstPlaneRows srows{};
+        srows.rows[0] = s0;
+        srows.rows[1] = s1;
+        kt.matmul_gf16(drows, 1u, srows, n, coeffs + i0, 0u, q_simd, accumulate || (i0 > 0u));
+    }
+}
+
+void fused_dot_1dst_gf8(const serval::KernelTable& kt,
+                        uint8_t* dst_base,
+                        const uint8_t* const* srcs,
+                        const uint8_t* coeffs,
+                        uint32_t cnt,
+                        size_t q_simd,
+                        bool accumulate,
+                        bool all_ones_xor = false) noexcept {
+    if (q_simd == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) std::memset(dst_base, 0, q_simd);
+        return;
+    }
+    if (all_ones_xor) {
+        uint32_t start = 0u;
+        if (!accumulate) {
+            std::memcpy(dst_base, srcs[0], q_simd);
+            start = 1u;
+        }
+        for (uint32_t i = start; i < cnt; ++i) {
+            kt.xor_buf(dst_base, srcs[i], q_simd);
+        }
+        return;
+    }
+    uint8_t* d0 = dst_base;
+    kt.matmul_gf8(&d0, 1u, srcs, cnt, coeffs, 0u, q_simd, accumulate);
+}
+
+inline void slot_mul_add_1(UepFieldKind fk,
+                           const serval::KernelTable& kt,
+                           uint8_t* dst_base,
+                           const uint8_t* src_base,
+                           size_t plane_stride,
+                           uint32_t c,
+                           size_t q_simd) noexcept {
+    if (c == 0u || q_simd == 0u) return;
+    if (fk == UepFieldKind::Gf32) {
+        uint8_t* const d[4] = {
+            dst_base,
+            dst_base + 2u * plane_stride,
+            dst_base + plane_stride,
+            dst_base + 3u * plane_stride,
+        };
+        const uint8_t* const s[4] = {
+            src_base,
+            src_base + 2u * plane_stride,
+            src_base + plane_stride,
+            src_base + 3u * plane_stride,
+        };
+        if (c == 1u) {
+            for (uint32_t p = 0u; p < 4u; ++p) kt.xor_buf(d[p], s[p], q_simd);
+        } else if (c < 256u) {
+            const uint8_t c8 = static_cast<uint8_t>(c);
+            for (uint32_t p = 0u; p < 4u; ++p) kt.mul_add_gf8(d[p], s[p], c8, q_simd);
+        } else if (c < 65536u) {
+            const uint16_t c16 = static_cast<uint16_t>(c);
+            kt.mul_add_gf16(d[0], d[1], s[0], s[1], c16, q_simd);
+            kt.mul_add_gf16(d[2], d[3], s[2], s[3], c16, q_simd);
+        } else {
+            kt.mul_add_gf32(d, s, c, q_simd);
+        }
+    } else if (fk == UepFieldKind::Gf16) {
+        if (c == 1u) {
+            kt.xor_buf(dst_base, src_base, q_simd);
+            kt.xor_buf(dst_base + plane_stride, src_base + plane_stride, q_simd);
+        } else {
+            kt.mul_add_gf16(dst_base, dst_base + plane_stride,
+                            src_base, src_base + plane_stride,
+                            static_cast<uint16_t>(c), q_simd);
+        }
+    } else {
+        if (c == 1u) kt.xor_buf(dst_base, src_base, q_simd);
+        else kt.mul_add_gf8(dst_base, src_base, static_cast<uint8_t>(c), q_simd);
+    }
+}
+
+inline void slot_scale_inplace(UepFieldKind fk,
+                               const serval::KernelTable& kt,
+                               uint8_t* dst_base,
+                               size_t plane_stride,
+                               uint32_t c,
+                               size_t q_simd) noexcept {
+    if (c == 1u || q_simd == 0u) return;
+    if (fk == UepFieldKind::Gf32) {
+        uint8_t* const d[4] = {
+            dst_base,
+            dst_base + 2u * plane_stride,
+            dst_base + plane_stride,
+            dst_base + 3u * plane_stride,
+        };
+        const uint8_t* const s[4] = {d[0], d[1], d[2], d[3]};
+        if (c < 256u) {
+            const uint8_t c8 = static_cast<uint8_t>(c);
+            for (uint32_t p = 0u; p < 4u; ++p) kt.scale_gf8(d[p], s[p], c8, q_simd);
+        } else if (c < 65536u) {
+            const uint16_t c16 = static_cast<uint16_t>(c);
+            kt.scale_gf16(d[0], d[1], s[0], s[1], c16, q_simd);
+            kt.scale_gf16(d[2], d[3], s[2], s[3], c16, q_simd);
+        } else {
+            kt.scale_gf32(d, s, c, q_simd);
+        }
+    } else if (fk == UepFieldKind::Gf16) {
+        kt.scale_gf16(dst_base, dst_base + plane_stride,
+                      dst_base, dst_base + plane_stride,
+                      static_cast<uint16_t>(c), q_simd);
+    } else {
+        kt.scale_gf8(dst_base, dst_base, static_cast<uint8_t>(c), q_simd);
+    }
+}
+
+[[nodiscard]] inline uint32_t field_mul(UepFieldKind fk, uint32_t a, uint32_t b) noexcept {
+    if (a == 0u || b == 0u) return 0u;
+    if (a == 1u) return b;
+    if (b == 1u) return a;
+    if (fk == UepFieldKind::Gf32) return serval::gf32_mul_log(a, b);
+    if (fk == UepFieldKind::Gf16) return serval::gf16_mul_log(static_cast<uint16_t>(a), static_cast<uint16_t>(b));
+    return serval::gf8_mul(static_cast<uint8_t>(a), static_cast<uint8_t>(b));
+}
+
+[[nodiscard]] inline uint32_t field_inv(UepFieldKind fk, uint32_t a) noexcept {
+    if (a <= 1u) return a;
+    if (fk == UepFieldKind::Gf32) return serval::gf32_inv_log(a);
+    if (fk == UepFieldKind::Gf16) return serval::gf16_inv_log(static_cast<uint16_t>(a));
+    return kGf8Inv.inv[a & 0xFFu];
+}
+
+// ============================================================================
+// 4. Workspace Layouts (`UepEncoder` & `UepDecoder`)
+// ============================================================================
+
 struct EncLayout {
+    UepFieldKind fk = UepFieldKind::Gf32;
     size_t plane_stride = 0u;
     size_t slot_bytes = 0u;
     uint32_t ring_cap = 0u;
+    uint32_t ring_mask = 0u;
+    uint32_t sr_r = 0u;
     size_t off_planar = 0u;
     size_t off_work = 0u;
+    size_t off_sr_cache = 0u;
     size_t off_qwire = 0u;
+    size_t off_qsimd = 0u;
     size_t off_tier = 0u;
+    size_t off_src_ptrs = 0u;
+    size_t off_coeffs32 = 0u;
+    size_t total_bytes = 0u;
+};
+
+struct DecLayout {
+    UepFieldKind fk = UepFieldKind::Gf32;
+    size_t plane_stride = 0u;
+    size_t slot_bytes = 0u;
+    uint32_t ring_cap = 0u;
+    uint32_t ring_mask = 0u;
+    uint32_t u_cap = 0u;
+    uint32_t v_max = 0u;
+    uint32_t v_words = 0u;
+    uint32_t deliv_cap = 0u;
+    size_t off_ring_planar = 0u;
+    size_t off_piv_planar = 0u;
+    size_t off_work_planar = 0u;
+    size_t off_ring_seq = 0u;
+    size_t off_ring_qwire = 0u;
+    size_t off_ring_qsimd = 0u;
+    size_t off_ring_state = 0u;
+    size_t off_ring_pinned = 0u;
+    size_t off_var_seq = 0u;
+    size_t off_var_piv = 0u;
+    size_t off_var_used = 0u;
+    size_t off_var_is_h = 0u;
+    size_t off_piv_coeffs = 0u;
+    size_t off_piv_row_mask = 0u;
+    size_t off_piv_lead = 0u;
+    size_t off_piv_nnz = 0u;
+    size_t off_piv_qsimd = 0u;
+    size_t off_piv_used = 0u;
+    size_t off_piv_stage = 0u;
+    size_t off_piv_is_xor = 0u;
+    size_t off_work_coeffs = 0u;
+    size_t off_active_seqs = 0u;
+    size_t off_known_slots = 0u;
+    size_t off_known_coeffs = 0u;
+    size_t off_known_ptrs = 0u;
+    size_t off_unk_seqs = 0u;
+    size_t off_unk_coeffs = 0u;
+    size_t off_newly_bound = 0u;
+    size_t off_deliv_seq = 0u;
     size_t total_bytes = 0u;
 };
 
@@ -238,162 +854,210 @@ struct EncLayout {
 
 struct UepEncoder {
     uint64_t magic = kUepEncMagicTag;
+    void* workspace_base = nullptr;
+    size_t workspace_bytes = 0u;
     serval_v2_options_t opts{};
     const serval::KernelTable* kt = nullptr;
     EncLayout layout{};
     uint64_t session_epoch = 0u;
     uint64_t next_seq = 0u;
+
+    bool gf8_ctx_valid = false;
+    uint64_t gf8_ctx_newest = 0u;
+    uint8_t gf8_ctx_mode = 0u;
+    uint16_t gf8_ctx_span = 0u;
+    uint64_t gf8_ctx_mask = 0u;
+    uint32_t gf8_used_rows_mask = 0u;
+    uint16_t sr_cached_qwire = 0u;
+    bool sr_cache_ready = false;
+
     uint8_t* ring_planar = nullptr;
     uint8_t* work_planar = nullptr;
+    uint8_t* sr_cache = nullptr;
     uint16_t* ring_qwire = nullptr;
+    uint16_t* ring_qsimd = nullptr;
     uint8_t* ring_tier = nullptr;
+    const uint8_t** src_ptrs = nullptr;
+    uint32_t* coeffs32 = nullptr;
 };
-
-namespace {
-
-[[nodiscard]] bool compute_enc_layout(const serval_v2_options_t& opts, EncLayout& out) noexcept {
-    if (opts.w < 16u || opts.w > 256u || opts.packet_bytes == 0u || opts.packet_bytes > 16384u) {
-        return false;
-    }
-    out.plane_stride = ((static_cast<size_t>(opts.packet_bytes) + 2u + 255u) / 256u) * 64u;
-    out.slot_bytes = 4u * out.plane_stride;
-    out.ring_cap = opts.w;
-
-    size_t cur = 0u;
-    if (!align_up_64(sizeof(UepEncoder), cur)) return false;
-    out.off_planar = cur;
-    size_t ring_planar_b = 0u;
-    if (!checked_mul_sz(out.ring_cap, out.slot_bytes, ring_planar_b)) return false;
-    if (!checked_add_sz(cur, ring_planar_b, cur) || !align_up_64(cur, cur)) return false;
-
-    out.off_work = cur;
-    if (!checked_add_sz(cur, out.slot_bytes, cur) || !align_up_64(cur, cur)) return false;
-
-    out.off_qwire = cur;
-    if (!checked_add_sz(cur, static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), cur) ||
-        !align_up_64(cur, cur)) {
-        return false;
-    }
-    out.off_tier = cur;
-    if (!checked_add_sz(cur, static_cast<size_t>(out.ring_cap), cur) || !align_up_64(cur, cur)) {
-        return false;
-    }
-    out.total_bytes = cur;
-    return true;
-}
-
-}  // namespace
-
-namespace {
-
-struct DecLayout {
-    size_t plane_stride = 0u;
-    size_t slot_bytes = 0u;
-    uint32_t ring_cap = 0u;
-    uint32_t u_cap = 0u;
-    uint32_t v_max = 0u;
-    size_t off_ring_planar = 0u;
-    size_t off_piv_planar = 0u;
-    size_t off_work_planar = 0u;
-    size_t off_ring_seq = 0u;
-    size_t off_ring_qwire = 0u;
-    size_t off_ring_state = 0u;
-    size_t off_var_seq = 0u;
-    size_t off_var_piv = 0u;
-    size_t off_var_used = 0u;
-    size_t off_piv_coeffs = 0u;
-    size_t off_piv_lead = 0u;
-    size_t off_piv_qsimd = 0u;
-    size_t off_piv_used = 0u;
-    size_t off_work_coeffs = 0u;
-    size_t off_active_seqs = 0u;
-    size_t off_deliv_seq = 0u;
-    size_t total_bytes = 0u;
-};
-
-}  // namespace
 
 struct UepDecoder {
     uint64_t magic = kUepDecMagicTag;
+    void* workspace_base = nullptr;
+    size_t workspace_bytes = 0u;
     serval_v2_options_t opts{};
     const serval::KernelTable* kt = nullptr;
     DecLayout layout{};
     uint64_t session_epoch = 0u;
     uint64_t highest_seq_seen = 0u;
     bool has_seen_any = false;
+    uint32_t active_vars_cnt = 0u;
+    uint32_t active_pivots_cnt = 0u;
     uint32_t deliv_head = 0u;
     uint32_t deliv_count = 0u;
+    uint16_t work_prev_qsimd = 0u;
+    UepDecoderStats stats{};
 
     uint8_t* ring_planar = nullptr;
     uint8_t* piv_planar = nullptr;
     uint8_t* work_planar = nullptr;
     uint64_t* ring_seq = nullptr;
     uint16_t* ring_qwire = nullptr;
+    uint16_t* ring_qsimd = nullptr;
     uint8_t* ring_state = nullptr;
+    uint8_t* ring_pinned = nullptr;
 
     uint64_t* var_seq = nullptr;
     int32_t* var_piv = nullptr;
     uint8_t* var_used = nullptr;
+    uint8_t* var_is_h = nullptr;
 
     uint32_t* piv_coeffs = nullptr;
+    uint64_t* piv_row_mask = nullptr;
     int32_t* piv_lead = nullptr;
+    uint16_t* piv_nnz = nullptr;
     uint16_t* piv_qsimd = nullptr;
     uint8_t* piv_used = nullptr;
+    uint8_t* piv_stage = nullptr;
+    uint8_t* piv_is_xor = nullptr;
 
     uint32_t* work_coeffs = nullptr;
     uint64_t* active_seqs = nullptr;
+    uint32_t* known_slots = nullptr;
+    uint32_t* known_coeffs = nullptr;
+    const uint8_t** known_ptrs = nullptr;
+    uint64_t* unk_seqs = nullptr;
+    uint32_t* unk_coeffs = nullptr;
+    uint16_t* newly_bound = nullptr;
     uint64_t* deliv_seq = nullptr;
 };
 
 namespace {
 
-[[nodiscard]] bool compute_dec_layout(const serval_v2_options_t& opts, DecLayout& out) noexcept {
-    if (opts.w < 16u || opts.w > 256u || opts.packet_bytes == 0u || opts.packet_bytes > 16384u) {
+[[nodiscard]] bool compute_slot_geometry(const serval_v2_options_t& opts,
+                                         UepFieldKind& out_fk,
+                                         size_t& out_plane_stride,
+                                         size_t& out_slot_bytes) noexcept {
+    out_fk = law_to_field_kind(opts.coding_law);
+    const uint32_t max_w = (out_fk == UepFieldKind::Gf8Cauchy || out_fk == UepFieldKind::Gf8Sr) ? 240u : 256u;
+    if (opts.w < 16u || opts.w > max_w || opts.packet_bytes == 0u || opts.packet_bytes > 16384u) {
         return false;
     }
-    if (opts.u_cap == 0u || opts.u_cap > 256u || opts.v_max < opts.u_cap || opts.v_max > 512u ||
-        opts.reorder_capacity > 64u) {
-        return false;
+    const size_t tot = static_cast<size_t>(opts.packet_bytes) + 2u;
+    if (out_fk == UepFieldKind::Gf32) {
+        out_plane_stride = ((tot + 255u) / 256u) * 64u;
+        out_slot_bytes = 4u * out_plane_stride;
+    } else if (out_fk == UepFieldKind::Gf16) {
+        out_plane_stride = ((tot + 127u) / 128u) * 64u;
+        out_slot_bytes = 2u * out_plane_stride;
+    } else {
+        out_plane_stride = ((tot + 63u) / 64u) * 64u;
+        out_slot_bytes = out_plane_stride;
     }
-    out.plane_stride = ((static_cast<size_t>(opts.packet_bytes) + 2u + 255u) / 256u) * 64u;
-    out.slot_bytes = 4u * out.plane_stride;
-    out.ring_cap = opts.w + opts.reorder_capacity + 64u;
-    out.u_cap = opts.u_cap;
-    out.v_max = opts.v_max;
+    return true;
+}
 
-    size_t cur = 0u;
+[[nodiscard]] bool compute_enc_layout(const serval_v2_options_t& opts, EncLayout& out) noexcept {
+    if (!compute_slot_geometry(opts, out.fk, out.plane_stride, out.slot_bytes)) return false;
+    out.ring_cap = round_up_pow2_u32(opts.w);
+    out.ring_mask = out.ring_cap - 1u;
+    out.sr_r = (out.fk == UepFieldKind::Gf8Sr) ? ((opts.attempt == 6u) ? 6u : 4u) : 0u;
+
+    size_t cur = sizeof(UepEncoder);
     auto bump = [&](size_t bytes, size_t& off_out) noexcept -> bool {
         if (!align_up_64(cur, cur)) return false;
         off_out = cur;
         return checked_add_sz(cur, bytes, cur);
     };
 
-    cur = sizeof(UepDecoder);
+    size_t sz = 0u;
+    if (!checked_mul_sz(out.ring_cap, out.slot_bytes, sz) || !bump(sz, out.off_planar)) return false;
+    if (!bump(out.slot_bytes, out.off_work)) return false;
+    if (out.sr_r > 0u) {
+        if (!checked_mul_sz(out.sr_r, out.slot_bytes, sz) || !bump(sz, out.off_sr_cache)) return false;
+    }
+    if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_qwire)) return false;
+    if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_qsimd)) return false;
+    if (!bump(static_cast<size_t>(out.ring_cap), out.off_tier)) return false;
+    if (!bump(256u * sizeof(const uint8_t*), out.off_src_ptrs)) return false;
+    if (!bump(256u * sizeof(uint32_t), out.off_coeffs32)) return false;
+    return align_up_64(cur, out.total_bytes);
+}
+
+[[nodiscard]] bool compute_dec_layout(const serval_v2_options_t& opts, DecLayout& out) noexcept {
+    if (!compute_slot_geometry(opts, out.fk, out.plane_stride, out.slot_bytes)) return false;
+    if (opts.u_cap == 0u || opts.u_cap > 256u || opts.v_max < opts.u_cap || opts.v_max > 512u ||
+        opts.reorder_capacity > 64u) {
+        return false;
+    }
+    out.ring_cap = round_up_pow2_u32(opts.w + opts.reorder_capacity + 64u);
+    out.ring_mask = out.ring_cap - 1u;
+    out.u_cap = opts.u_cap;
+    out.v_max = opts.v_max;
+    out.v_words = (opts.v_max + 63u) >> 6u;
+    out.deliv_cap = opts.v_max + opts.u_cap + 16u;
+
+    size_t cur = sizeof(UepDecoder);
+    auto bump = [&](size_t bytes, size_t& off_out) noexcept -> bool {
+        if (!align_up_64(cur, cur)) return false;
+        off_out = cur;
+        return checked_add_sz(cur, bytes, cur);
+    };
+
     size_t sz = 0u;
     if (!checked_mul_sz(out.ring_cap, out.slot_bytes, sz) || !bump(sz, out.off_ring_planar)) return false;
     if (!checked_mul_sz(out.u_cap, out.slot_bytes, sz) || !bump(sz, out.off_piv_planar)) return false;
     if (!bump(out.slot_bytes, out.off_work_planar)) return false;
     if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint64_t), out.off_ring_seq)) return false;
     if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_ring_qwire)) return false;
+    if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_ring_qsimd)) return false;
     if (!bump(static_cast<size_t>(out.ring_cap), out.off_ring_state)) return false;
+    if (!bump(static_cast<size_t>(out.ring_cap), out.off_ring_pinned)) return false;
     if (!bump(static_cast<size_t>(out.v_max) * sizeof(uint64_t), out.off_var_seq)) return false;
     if (!bump(static_cast<size_t>(out.v_max) * sizeof(int32_t), out.off_var_piv)) return false;
     if (!bump(static_cast<size_t>(out.v_max), out.off_var_used)) return false;
+    if (!bump(static_cast<size_t>(out.v_max), out.off_var_is_h)) return false;
     if (!checked_mul_sz(static_cast<size_t>(out.u_cap) * out.v_max, sizeof(uint32_t), sz) ||
         !bump(sz, out.off_piv_coeffs)) {
         return false;
     }
+    if (!bump(static_cast<size_t>(out.u_cap) * kMaxVWords * sizeof(uint64_t), out.off_piv_row_mask)) return false;
     if (!bump(static_cast<size_t>(out.u_cap) * sizeof(int32_t), out.off_piv_lead)) return false;
+    if (!bump(static_cast<size_t>(out.u_cap) * sizeof(uint16_t), out.off_piv_nnz)) return false;
     if (!bump(static_cast<size_t>(out.u_cap) * sizeof(uint16_t), out.off_piv_qsimd)) return false;
     if (!bump(static_cast<size_t>(out.u_cap), out.off_piv_used)) return false;
+    if (!bump(static_cast<size_t>(out.u_cap), out.off_piv_stage)) return false;
+    if (!bump(static_cast<size_t>(out.u_cap), out.off_piv_is_xor)) return false;
     if (!bump(static_cast<size_t>(out.v_max) * sizeof(uint32_t), out.off_work_coeffs)) return false;
     if (!bump(256u * sizeof(uint64_t), out.off_active_seqs)) return false;
-    if (!bump((static_cast<size_t>(out.v_max) + 16u) * sizeof(uint64_t), out.off_deliv_seq)) return false;
-    if (!align_up_64(cur, out.total_bytes)) return false;
-    return true;
+    if (!bump(256u * sizeof(uint32_t), out.off_known_slots)) return false;
+    if (!bump(256u * sizeof(uint32_t), out.off_known_coeffs)) return false;
+    if (!bump(256u * sizeof(const uint8_t*), out.off_known_ptrs)) return false;
+    if (!bump(256u * sizeof(uint64_t), out.off_unk_seqs)) return false;
+    if (!bump(256u * sizeof(uint32_t), out.off_unk_coeffs)) return false;
+    if (!bump(256u * sizeof(uint16_t), out.off_newly_bound)) return false;
+    if (!bump(static_cast<size_t>(out.deliv_cap) * sizeof(uint64_t), out.off_deliv_seq)) return false;
+    return align_up_64(cur, out.total_bytes);
 }
 
 }  // namespace
+
+uint32_t uep_test_cauchy_x_r(uint64_t session_epoch, uint32_t ord31) noexcept {
+    return uep_cauchy_x_r_impl(session_epoch, ord31);
+}
+
+UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept {
+    if (dec == nullptr || dec->magic != kUepDecMagicTag) return {};
+    UepDecoderStats s = dec->stats;
+    s.active_vars = dec->active_vars_cnt;
+    s.active_pivots = dec->active_pivots_cnt;
+    s.pending_deliveries = dec->deliv_count;
+    return s;
+}
+
+// ============================================================================
+// 5. Encoder Implementation
+// ============================================================================
 
 serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t* opts,
                                             size_t* out_bytes) noexcept {
@@ -423,17 +1087,27 @@ serval_status_t uep_encoder_create(const serval_v2_options_t* opts,
 
     auto* base = static_cast<uint8_t*>(workspace);
     std::memset(base, 0, lay.total_bytes);
-    auto* enc = reinterpret_cast<UepEncoder*>(base);
+    auto* enc = ::new (static_cast<void*>(base)) UepEncoder{};
     enc->magic = kUepEncMagicTag;
+    enc->workspace_base = workspace;
+    enc->workspace_bytes = workspace_bytes;
     enc->opts = *opts;
     enc->kt = kt;
     enc->layout = lay;
     enc->session_epoch = opts->session_epoch;
     enc->next_seq = 0u;
-    enc->ring_planar = base + lay.off_planar;
-    enc->work_planar = base + lay.off_work;
-    enc->ring_qwire = reinterpret_cast<uint16_t*>(base + lay.off_qwire);
-    enc->ring_tier = base + lay.off_tier;
+    enc->ring_planar = start_trivial_array<uint8_t>(base + lay.off_planar,
+                                                    static_cast<size_t>(lay.ring_cap) * lay.slot_bytes);
+    enc->work_planar = start_trivial_array<uint8_t>(base + lay.off_work, lay.slot_bytes);
+    enc->sr_cache = (lay.sr_r > 0u)
+                        ? start_trivial_array<uint8_t>(base + lay.off_sr_cache,
+                                                       static_cast<size_t>(lay.sr_r) * lay.slot_bytes)
+                        : nullptr;
+    enc->ring_qwire = start_trivial_array<uint16_t>(base + lay.off_qwire, lay.ring_cap);
+    enc->ring_qsimd = start_trivial_array<uint16_t>(base + lay.off_qsimd, lay.ring_cap);
+    enc->ring_tier = start_trivial_array<uint8_t>(base + lay.off_tier, lay.ring_cap);
+    enc->src_ptrs = start_trivial_array<const uint8_t*>(base + lay.off_src_ptrs, 256u);
+    enc->coeffs32 = start_trivial_array<uint32_t>(base + lay.off_coeffs32, 256u);
 
     *out_enc = enc;
     return SERVAL_STATUS_OK;
@@ -443,6 +1117,9 @@ serval_status_t uep_encoder_reset(UepEncoder* enc, uint64_t session_epoch) noexc
     if (enc == nullptr || enc->magic != kUepEncMagicTag) return SERVAL_STATUS_INVALID_ARGUMENT;
     enc->session_epoch = session_epoch;
     enc->next_seq = 0u;
+    enc->gf8_ctx_valid = false;
+    enc->gf8_used_rows_mask = 0u;
+    enc->sr_cache_ready = false;
     std::memset(enc->ring_qwire, 0, static_cast<size_t>(enc->layout.ring_cap) * sizeof(uint16_t));
     std::memset(enc->ring_tier, 0, enc->layout.ring_cap);
     return SERVAL_STATUS_OK;
@@ -461,28 +1138,42 @@ serval_status_t uep_encoder_add_source(UepEncoder* enc,
     if (enc == nullptr || enc->magic != kUepEncMagicTag || data == nullptr) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
+    if (seq == std::numeric_limits<uint64_t>::max() || seq != enc->next_seq) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
     if (data_bytes == 0u || data_bytes > enc->opts.packet_bytes) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
-    if (seq != enc->next_seq) {
+    ByteSpan sp_ws{}, sp_in{};
+    if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
+        !make_span(data, data_bytes, sp_in) ||
+        spans_overlap(sp_ws, sp_in)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
 
-    const uint32_t slot = static_cast<uint32_t>(seq % enc->layout.ring_cap);
     uint8_t tier = 0u;
     if ((enc->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) {
-        tier = (data[0] <= 2u) ? data[0] : 2u;
+        if (data[0] > 2u) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        tier = data[0];
     }
+
+    const uint32_t slot = static_cast<uint32_t>(seq) & enc->layout.ring_mask;
     uint16_t qw = 0u;
-    pack_logical_to_planar(
+    pack_logical_to_slot(
+        enc->layout.fk,
         enc->ring_planar + static_cast<size_t>(slot) * enc->layout.slot_bytes,
         enc->layout.plane_stride,
+        enc->ring_qsimd[slot],
         data,
         static_cast<uint16_t>(data_bytes),
         qw);
     enc->ring_qwire[slot] = qw;
     enc->ring_tier[slot] = tier;
     enc->next_seq = seq + 1u;
+    enc->gf8_ctx_valid = false;
+    enc->sr_cache_ready = false;
     return SERVAL_STATUS_OK;
 }
 
@@ -494,196 +1185,360 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
     if (enc == nullptr || enc->magic != kUepEncMagicTag || out_wire == nullptr || out_written == nullptr) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
+    ByteSpan sp_ws{}, sp_out{}, sp_wr{};
+    if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
+        !make_span(out_wire, out_cap, sp_out) ||
+        !make_span(out_written, sizeof(*out_written), sp_wr) ||
+        spans_overlap(sp_ws, sp_out) ||
+        spans_overlap(sp_ws, sp_wr) ||
+        spans_overlap(sp_out, sp_wr)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    uint32_t ord31 = 0u;
+    uint32_t directive = 0u;
+    uint8_t custom_span = 0u;
+    uint16_t qwire_cap = 0u;
+    if (!validate_and_split_repair_ord(repair_ord, ord31, directive, custom_span, qwire_cap)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
     *out_written = 0u;
     if (enc->next_seq == 0u) {
         return SERVAL_STATUS_NEED_MORE_PACKETS;
     }
 
     const uint64_t newest_seq = enc->next_seq - 1u;
-    const uint32_t avail = static_cast<uint32_t>(
-        std::min<uint64_t>(enc->next_seq, enc->layout.ring_cap));
+    uint32_t avail = static_cast<uint32_t>(std::min<uint64_t>(enc->next_seq, enc->opts.w));
+    if (custom_span > 0u && custom_span < avail) {
+        avail = custom_span;
+    }
     const uint64_t win_start = newest_seq + 1u - avail;
 
-    // Determine target maximum priority tier included in this repair equation:
-    //   directive = (repair_ord >> 56) & 0x3:
-    //     1 -> H only (tier <= 0)
-    //     2 -> H + M  (tier <= 1)
-    //     3 -> Full   (tier <= 2)
-    //     0 -> law default:
-    //            LAW_DEFAULT       -> Full (tier <= 2)
-    //            LAW_UEP_2TIER_EGS -> even ord: H-only (0), odd ord: Full (2)
-    //            LAW_UEP_3TIER_EGS -> mod 3 == 0: H (0), mod 3 == 1: H+M (1), mod 3 == 2: Full (2)
-    const uint32_t directive = static_cast<uint32_t>((repair_ord >> 56u) & 0x7u);
     const bool scoped_single_h_run = (directive == 4u);
     uint8_t max_tier = 2u;
-    if (directive == 1u || directive == 4u) {
+    if (directive == 1u || directive == 4u || directive == 5u) {
         max_tier = 0u;
-    } else if (directive == 2u) {
+    } else if (directive == 2u || directive == 6u) {
         max_tier = 1u;
-    } else if (directive == 3u) {
+    } else if (directive == 3u || directive == 7u) {
         max_tier = 2u;
-    } else if (enc->opts.coding_law == SERVAL_V2_LAW_UEP_2TIER_EGS) {
-        max_tier = ((repair_ord & 1u) == 0u) ? 0u : 2u;
     } else if (enc->opts.coding_law == SERVAL_V2_LAW_UEP_3TIER_EGS) {
-        const uint32_t m3 = static_cast<uint32_t>(repair_ord % 3u);
+        const uint32_t m3 = ord31 % 3u;
         max_tier = (m3 == 0u) ? 0u : ((m3 == 1u) ? 1u : 2u);
+    } else if (enc->opts.coding_law != SERVAL_V2_LAW_DEFAULT) {
+        max_tier = ((ord31 & 1u) == 0u) ? 0u : 2u;
     }
 
-    // Build active column set & select exact stateless header representation
-    uint8_t hdr_mode = kUepHdrModeAll;
-    uint64_t mask_or_runs = 0u;
-    uint16_t max_qwire = 0u;
-    uint32_t active_cnt = 0u;
+    const bool has_tier_filter =
+        ((enc->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) && (max_tier < 2u);
+    const bool has_len_filter = (qwire_cap > 0u);
 
-    if (max_tier >= 2u || (enc->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) == 0u) {
-        hdr_mode = kUepHdrModeAll;
-        for (uint32_t i = 0u; i < avail; ++i) {
-            const uint32_t sl = static_cast<uint32_t>((win_start + i) % enc->layout.ring_cap);
-            if (enc->ring_qwire[sl] > max_qwire) max_qwire = enc->ring_qwire[sl];
-            active_cnt += 1u;
-        }
-    } else if (avail <= 64u && !scoped_single_h_run) {
-        hdr_mode = kUepHdrModeMask64;
-        uint64_t mask64 = 0u;
-        for (uint32_t i = 0u; i < avail; ++i) {
-            const uint32_t sl = static_cast<uint32_t>((win_start + i) % enc->layout.ring_cap);
-            if (enc->ring_tier[sl] <= max_tier) {
-                mask64 |= (uint64_t{1u} << i);
-                if (enc->ring_qwire[sl] > max_qwire) max_qwire = enc->ring_qwire[sl];
-                active_cnt += 1u;
+    auto pos_eligible = [&](uint32_t rel_i) noexcept -> bool {
+        const uint32_t sl = static_cast<uint32_t>(win_start + rel_i) & enc->layout.ring_mask;
+        if (has_tier_filter && enc->ring_tier[sl] > max_tier) return false;
+        if (has_len_filter && enc->ring_qwire[sl] > qwire_cap) return false;
+        return true;
+    };
+
+    uint8_t elig[256]{};
+    uint32_t n_elig = 0u;
+    if (!has_tier_filter && !has_len_filter && !scoped_single_h_run) {
+        for (uint32_t i = 0u; i < avail; ++i) elig[i] = 1u;
+        n_elig = avail;
+    } else if (scoped_single_h_run) {
+        int32_t i = static_cast<int32_t>(avail) - 1;
+        while (i >= 0 && !pos_eligible(static_cast<uint32_t>(i))) --i;
+        if (i >= 0) {
+            const int32_t end_i = i;
+            while (i >= 0 && pos_eligible(static_cast<uint32_t>(i))) --i;
+            const uint32_t start_i = static_cast<uint32_t>(i + 1);
+            for (uint32_t k = start_i; k <= static_cast<uint32_t>(end_i); ++k) {
+                elig[k] = 1u;
+                ++n_elig;
             }
-        }
-        if (active_cnt == 0u) {
-            // Fallback to full window if no H packets exist in current window
-            hdr_mode = kUepHdrModeAll;
-            for (uint32_t i = 0u; i < avail; ++i) {
-                const uint32_t sl = static_cast<uint32_t>((win_start + i) % enc->layout.ring_cap);
-                if (enc->ring_qwire[sl] > max_qwire) max_qwire = enc->ring_qwire[sl];
-                active_cnt += 1u;
-            }
-        } else {
-            mask_or_runs = mask64;
         }
     } else {
-        // Mode 2: pack up to 4 most-recent contiguous runs of (tier <= max_tier) across W <= 256
-        struct RunDesc { uint8_t off; uint8_t len; };
-        RunDesc runs[4]{};
-        uint32_t n_runs = 0u;
-        int32_t i = static_cast<int32_t>(avail) - 1;
-        const uint32_t max_runs_cap = scoped_single_h_run ? 1u : 4u;
-        while (i >= 0 && n_runs < max_runs_cap) {
-            const uint32_t sl = static_cast<uint32_t>((win_start + static_cast<uint32_t>(i)) % enc->layout.ring_cap);
-            if (enc->ring_tier[sl] <= max_tier) {
-                const int32_t end_i = i;
-                while (i >= 0) {
-                    const uint32_t sl2 = static_cast<uint32_t>((win_start + static_cast<uint32_t>(i)) % enc->layout.ring_cap);
-                    if (enc->ring_tier[sl2] > max_tier) break;
-                    --i;
-                }
-                const uint32_t start_i = static_cast<uint32_t>(i + 1);
-                const uint32_t rlen = std::min<uint32_t>(255u, static_cast<uint32_t>(end_i) - start_i + 1u);
-                runs[n_runs++] = {static_cast<uint8_t>(start_i), static_cast<uint8_t>(rlen)};
-            } else {
-                --i;
+        for (uint32_t i = 0u; i < avail; ++i) {
+            if (pos_eligible(i)) {
+                elig[i] = 1u;
+                ++n_elig;
             }
         }
-        if (n_runs == 0u) {
-            hdr_mode = kUepHdrModeAll;
-            for (uint32_t k = 0u; k < avail; ++k) {
-                const uint32_t sl = static_cast<uint32_t>((win_start + k) % enc->layout.ring_cap);
-                if (enc->ring_qwire[sl] > max_qwire) max_qwire = enc->ring_qwire[sl];
-                active_cnt += 1u;
+    }
+
+    if (n_elig == 0u) {
+        for (uint32_t i = 0u; i < avail; ++i) elig[i] = 1u;
+        n_elig = avail;
+    }
+
+    uint8_t sub_mode = kUepSubAll;
+    uint64_t mask_or_runs = 0u;
+    uint32_t active_rel[256];
+    uint32_t active_cnt = 0u;
+
+    if (n_elig == avail) {
+        sub_mode = kUepSubAll;
+        for (uint32_t i = 0u; i < avail; ++i) active_rel[active_cnt++] = i;
+    } else if (avail <= 64u) {
+        sub_mode = kUepSubMask64;
+        uint64_t m64 = 0u;
+        for (uint32_t i = 0u; i < avail; ++i) {
+            if (elig[i] != 0u) {
+                m64 |= (uint64_t{1u} << i);
+                active_rel[active_cnt++] = i;
             }
-        } else {
-            hdr_mode = kUepHdrModeRuns4;
+        }
+        mask_or_runs = m64;
+    } else {
+        struct RunDesc { uint8_t off; uint8_t len; };
+        RunDesc all_runs[128]{};
+        uint32_t total_runs = 0u;
+        uint32_t first_act = 256u, last_act = 0u;
+        uint32_t idx = 0u;
+        while (idx < avail) {
+            if (elig[idx] != 0u) {
+                const uint32_t st = idx;
+                while (idx < avail && elig[idx] != 0u) ++idx;
+                const uint32_t ln = idx - st;
+                all_runs[total_runs++] = {static_cast<uint8_t>(st), static_cast<uint8_t>(ln)};
+                if (st < first_act) first_act = st;
+                last_act = idx - 1u;
+            } else {
+                ++idx;
+            }
+        }
+        if (total_runs <= 4u) {
+            sub_mode = kUepSubRuns4;
             uint8_t rbytes[8]{};
-            for (uint32_t r = 0u; r < n_runs; ++r) {
-                rbytes[2u * r + 0u] = runs[r].off;
-                rbytes[2u * r + 1u] = runs[r].len;
-                for (uint32_t k = 0u; k < runs[r].len; ++k) {
-                    const uint32_t idx = static_cast<uint32_t>(runs[r].off) + k;
-                    const uint32_t sl = static_cast<uint32_t>((win_start + idx) % enc->layout.ring_cap);
-                    if (enc->ring_qwire[sl] > max_qwire) max_qwire = enc->ring_qwire[sl];
-                    active_cnt += 1u;
+            for (uint32_t r = 0u; r < total_runs; ++r) {
+                rbytes[2u * r + 0u] = all_runs[r].off;
+                rbytes[2u * r + 1u] = all_runs[r].len;
+                for (uint32_t k = 0u; k < all_runs[r].len; ++k) {
+                    active_rel[active_cnt++] = static_cast<uint32_t>(all_runs[r].off) + k;
                 }
             }
             mask_or_runs = load_le64_u(rbytes);
+        } else if (last_act - first_act + 1u <= 48u) {
+            sub_mode = kUepSubAnchor48;
+            const uint8_t span48 = static_cast<uint8_t>(last_act - first_act + 1u);
+            uint64_t m48 = 0u;
+            for (uint32_t k = 0u; k < span48; ++k) {
+                if (elig[first_act + k] != 0u) {
+                    m48 |= (uint64_t{1u} << k);
+                    active_rel[active_cnt++] = first_act + k;
+                }
+            }
+            mask_or_runs = static_cast<uint64_t>(first_act) |
+                           (static_cast<uint64_t>(span48) << 8u) |
+                           (m48 << 16u);
+        } else {
+            const uint32_t anch = (last_act >= 47u) ? (last_act - 47u) : 0u;
+            uint32_t eff_first = last_act;
+            uint32_t cnt_m48 = 0u;
+            for (uint32_t p = anch; p <= last_act; ++p) {
+                if (elig[p] != 0u) {
+                    if (p < eff_first) eff_first = p;
+                    ++cnt_m48;
+                }
+            }
+            uint32_t cnt_r4 = 0u;
+            const uint32_t r0 = total_runs - 4u;
+            for (uint32_t r = r0; r < total_runs; ++r) cnt_r4 += all_runs[r].len;
+
+            if (cnt_m48 >= cnt_r4) {
+                sub_mode = kUepSubAnchor48;
+                const uint8_t span48 = static_cast<uint8_t>(last_act - eff_first + 1u);
+                uint64_t m48 = 0u;
+                for (uint32_t k = 0u; k < span48; ++k) {
+                    if (elig[eff_first + k] != 0u) {
+                        m48 |= (uint64_t{1u} << k);
+                        active_rel[active_cnt++] = eff_first + k;
+                    }
+                }
+                mask_or_runs = static_cast<uint64_t>(eff_first) |
+                               (static_cast<uint64_t>(span48) << 8u) |
+                               (m48 << 16u);
+            } else {
+                sub_mode = kUepSubRuns4;
+                uint8_t rbytes[8]{};
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const auto& rd = all_runs[r0 + r];
+                    rbytes[2u * r + 0u] = rd.off;
+                    rbytes[2u * r + 1u] = rd.len;
+                    for (uint32_t k = 0u; k < rd.len; ++k) {
+                        active_rel[active_cnt++] = static_cast<uint32_t>(rd.off) + k;
+                    }
+                }
+                mask_or_runs = load_le64_u(rbytes);
+            }
         }
     }
 
-    const size_t total_wire = kUepWireHeaderBytes + 4u * static_cast<size_t>(max_qwire);
+    const UepFieldKind fk = enc->layout.fk;
+    const uint8_t hdr_mode = static_cast<uint8_t>(field_kind_to_family(fk) | sub_mode);
+
+    uint16_t max_qwire = 0u;
+    for (uint32_t i = 0u; i < active_cnt; ++i) {
+        const uint32_t sl = static_cast<uint32_t>(win_start + active_rel[i]) & enc->layout.ring_mask;
+        if (enc->ring_qwire[sl] > max_qwire) max_qwire = enc->ring_qwire[sl];
+        enc->src_ptrs[i] = enc->ring_planar + static_cast<size_t>(sl) * enc->layout.slot_bytes;
+    }
+
+    const size_t unit_b = field_kind_unit_bytes(fk);
+    const size_t total_wire = kUepWireHeaderBytes + unit_b * static_cast<size_t>(max_qwire);
     if (out_cap < total_wire) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
 
-    const size_t q_simd = round_qwire_to_qsimd(max_qwire, enc->layout.plane_stride);
-    std::memset(enc->work_planar, 0, 4u * enc->layout.plane_stride);
-
-    auto accum_offset = [&](uint32_t rel_idx) noexcept {
-        const uint64_t s_seq = win_start + rel_idx;
-        const uint32_t sl = static_cast<uint32_t>(s_seq % enc->layout.ring_cap);
-        const uint32_t coef = uep_cauchy_coeff(enc->session_epoch, repair_ord, s_seq);
-        planar_mul_add_gf32(
-            *enc->kt,
-            enc->work_planar,
-            enc->ring_planar + static_cast<size_t>(sl) * enc->layout.slot_bytes,
-            enc->layout.plane_stride,
-            coef,
-            q_simd);
-    };
-
-    if (hdr_mode == kUepHdrModeAll) {
-        for (uint32_t i = 0u; i < avail; ++i) accum_offset(i);
-    } else if (hdr_mode == kUepHdrModeMask64) {
-        for (uint32_t i = 0u; i < avail; ++i) {
-            if ((mask_or_runs >> i) & 1ULL) accum_offset(i);
-        }
-    } else {
-        uint8_t rbytes[8]{};
-        store_le64(rbytes, mask_or_runs);
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            const uint32_t roff = rbytes[2u * r + 0u];
-            const uint32_t rlen = rbytes[2u * r + 1u];
-            for (uint32_t k = 0u; k < rlen; ++k) accum_offset(roff + k);
+    const uint32_t max_gf8_rows =
+        (fk == UepFieldKind::Gf8Cauchy) ? 15u : ((fk == UepFieldKind::Gf8Sr) ? enc->layout.sr_r : 0u);
+    uint32_t gf8_row_label = 0u;
+    bool same_gf8_ctx = false;
+    if (max_gf8_rows > 0u) {
+        gf8_row_label = ord31 % max_gf8_rows;
+        same_gf8_ctx = enc->gf8_ctx_valid &&
+                       enc->gf8_ctx_newest == newest_seq &&
+                       enc->gf8_ctx_mode == hdr_mode &&
+                       enc->gf8_ctx_span == static_cast<uint16_t>(avail) &&
+                       enc->gf8_ctx_mask == mask_or_runs;
+        if (same_gf8_ctx && ((enc->gf8_used_rows_mask >> gf8_row_label) & 1u) != 0u) {
+            return SERVAL_STATUS_CAPACITY_EXCEEDED;
         }
     }
 
-    // Serialize 16B authenticated header + 4 * max_qwire unpadded planes
+    const size_t P = enc->layout.plane_stride;
+    const size_t q_simd = round_qwire_to_qsimd(max_qwire, P);
+
+    if (fk == UepFieldKind::Gf32) {
+        for (uint32_t i = 0u; i < active_cnt; ++i) {
+            enc->coeffs32[i] = uep_cauchy_coeff_gf32(enc->session_epoch, ord31, win_start + active_rel[i]);
+        }
+        fused_dot_1dst_gf32(*enc->kt, enc->work_planar, enc->src_ptrs, enc->coeffs32,
+                            active_cnt, P, q_simd, /*accumulate=*/false);
+    } else if (fk == UepFieldKind::Gf16) {
+        auto* c16 = reinterpret_cast<uint16_t*>(enc->coeffs32);
+        for (uint32_t i = 0u; i < active_cnt; ++i) {
+            c16[i] = uep_cauchy_coeff_gf16(enc->session_epoch, ord31, win_start + active_rel[i]);
+        }
+        fused_dot_1dst_gf16(*enc->kt, enc->work_planar, enc->src_ptrs, c16,
+                            active_cnt, P, q_simd, /*accumulate=*/false);
+    } else if (fk == UepFieldKind::Gf8Cauchy) {
+        auto* c8 = reinterpret_cast<uint8_t*>(enc->coeffs32);
+        if (gf8_row_label > 0u) {
+            for (uint32_t i = 0u; i < active_cnt; ++i) {
+                c8[i] = uep_norm_cauchy_coeff_gf8(gf8_row_label, win_start + active_rel[i]);
+            }
+        }
+        fused_dot_1dst_gf8(*enc->kt, enc->work_planar, enc->src_ptrs, c8,
+                           active_cnt, q_simd, /*accumulate=*/false,
+                           /*all_ones_xor=*/(gf8_row_label == 0u));
+    } else {
+        // Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
+        // Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+        const uint32_t r_sr = enc->layout.sr_r;
+        const size_t sb = enc->layout.slot_bytes;
+        if (!same_gf8_ctx || !enc->sr_cache_ready) {
+            for (uint32_t j = 0u; j < r_sr; ++j) {
+                std::memset(enc->sr_cache + static_cast<size_t>(j) * sb, 0, q_simd);
+            }
+            uint8_t* f_buf = enc->work_planar;
+            if (r_sr == 4u) {
+                uint8_t* p0 = enc->sr_cache + 0u * sb;
+                uint8_t* p1 = enc->sr_cache + 1u * sb;
+                uint8_t* p2 = enc->sr_cache + 2u * sb;
+                uint8_t* p3 = enc->sr_cache + 3u * sb;
+                for (uint32_t t = 0u; t < active_cnt; ++t) {
+                    std::memcpy(f_buf, p3, q_simd);
+                    enc->kt->xor_buf(f_buf, enc->src_ptrs[t], q_simd);
+                    std::memcpy(p3, p2, q_simd);
+                    enc->kt->mul_add_gf8(p3, f_buf, 0x38u, q_simd);
+                    std::memcpy(p2, p1, q_simd);
+                    enc->kt->mul_add_gf8(p2, f_buf, 0xCFu, q_simd);
+                    std::memcpy(p1, p0, q_simd);
+                    enc->kt->mul_add_gf8(p1, f_buf, 0x38u, q_simd);
+                    std::memcpy(p0, f_buf, q_simd);
+                }
+            } else {
+                uint8_t* p0 = enc->sr_cache + 0u * sb;
+                uint8_t* p1 = enc->sr_cache + 1u * sb;
+                uint8_t* p2 = enc->sr_cache + 2u * sb;
+                uint8_t* p3 = enc->sr_cache + 3u * sb;
+                uint8_t* p4 = enc->sr_cache + 4u * sb;
+                uint8_t* p5 = enc->sr_cache + 5u * sb;
+                for (uint32_t t = 0u; t < active_cnt; ++t) {
+                    std::memcpy(f_buf, p5, q_simd);
+                    enc->kt->xor_buf(f_buf, enc->src_ptrs[t], q_simd);
+                    std::memcpy(p5, p4, q_simd);
+                    enc->kt->mul_add_gf8(p5, f_buf, 0x25u, q_simd);
+                    std::memcpy(p4, p3, q_simd);
+                    enc->kt->mul_add_gf8(p4, f_buf, 0x6Cu, q_simd);
+                    std::memcpy(p3, p2, q_simd);
+                    enc->kt->mul_add_gf8(p3, f_buf, 0x8Eu, q_simd);
+                    std::memcpy(p2, p1, q_simd);
+                    enc->kt->mul_add_gf8(p2, f_buf, 0x6Cu, q_simd);
+                    std::memcpy(p1, p0, q_simd);
+                    enc->kt->mul_add_gf8(p1, f_buf, 0x25u, q_simd);
+                    std::memcpy(p0, f_buf, q_simd);
+                }
+            }
+            enc->sr_cached_qwire = max_qwire;
+            enc->sr_cache_ready = true;
+        }
+        std::memcpy(enc->work_planar,
+                    enc->sr_cache + static_cast<size_t>(gf8_row_label) * sb,
+                    max_qwire);
+    }
+
+    if (max_gf8_rows > 0u) {
+        if (!same_gf8_ctx) {
+            enc->gf8_ctx_valid = true;
+            enc->gf8_ctx_newest = newest_seq;
+            enc->gf8_ctx_mode = hdr_mode;
+            enc->gf8_ctx_span = static_cast<uint16_t>(avail);
+            enc->gf8_ctx_mask = mask_or_runs;
+            enc->gf8_used_rows_mask = (1u << gf8_row_label);
+        } else {
+            enc->gf8_used_rows_mask |= (1u << gf8_row_label);
+        }
+    }
+
     out_wire[0] = hdr_mode;
     out_wire[1] = static_cast<uint8_t>(enc->session_epoch & 0xFFu);
     store_le16_u(out_wire + 2u, max_qwire);
     store_le16_u(out_wire + 4u, static_cast<uint16_t>(avail));
     store_le64(out_wire + 6u, mask_or_runs);
-    const uint16_t crc = compute_uep_hdr_crc16(out_wire, enc->session_epoch, repair_ord, newest_seq);
+    const uint16_t crc = compute_uep_hdr_crc16(
+        out_wire, enc->opts.coding_law, enc->session_epoch, repair_ord, newest_seq);
     store_le16_u(out_wire + 14u, crc);
 
     uint8_t* body = out_wire + kUepWireHeaderBytes;
-    const size_t P = enc->layout.plane_stride;
-    std::memcpy(body + 0u * max_qwire, enc->work_planar + 0u * P, max_qwire);
-    std::memcpy(body + 1u * max_qwire, enc->work_planar + 1u * P, max_qwire);
-    std::memcpy(body + 2u * max_qwire, enc->work_planar + 2u * P, max_qwire);
-    std::memcpy(body + 3u * max_qwire, enc->work_planar + 3u * P, max_qwire);
+    if (fk == UepFieldKind::Gf32) {
+        std::memcpy(body + 0u * max_qwire, enc->work_planar + 0u * P, max_qwire);
+        std::memcpy(body + 1u * max_qwire, enc->work_planar + 1u * P, max_qwire);
+        std::memcpy(body + 2u * max_qwire, enc->work_planar + 2u * P, max_qwire);
+        std::memcpy(body + 3u * max_qwire, enc->work_planar + 3u * P, max_qwire);
+    } else if (fk == UepFieldKind::Gf16) {
+        std::memcpy(body + 0u * max_qwire, enc->work_planar + 0u * P, max_qwire);
+        std::memcpy(body + 1u * max_qwire, enc->work_planar + 1u * P, max_qwire);
+    } else {
+        std::memcpy(body, enc->work_planar, max_qwire);
+    }
 
     *out_written = total_wire;
     return SERVAL_STATUS_OK;
 }
 
 // ============================================================================
-// UEP Rectangular GF(2^32) RREF Decoder
+// 6. Transactional RREF & 2-Stage Incremental H-First Schur Decoder
 // ============================================================================
 
 namespace {
 
-void enqueue_delivery(UepDecoder* dec, uint64_t seq) noexcept {
-    const uint32_t cap = dec->layout.v_max + 16u;
-    if (dec->deliv_count >= cap) return;
-    const uint32_t tail = (dec->deliv_head + dec->deliv_count) % cap;
-    dec->deliv_seq[tail] = seq;
-    dec->deliv_count += 1u;
+[[nodiscard]] inline uint64_t* piv_mask_row(UepDecoder* dec, uint32_t r) noexcept {
+    return dec->piv_row_mask + static_cast<size_t>(r) * kMaxVWords;
 }
 
-[[nodiscard]] bool ring_has_seq(const UepDecoder* dec, uint64_t seq, uint32_t& out_slot) noexcept {
-    const uint32_t sl = static_cast<uint32_t>(seq % dec->layout.ring_cap);
+[[nodiscard]] inline bool ring_has_seq(const UepDecoder* dec, uint64_t seq, uint32_t& out_slot) noexcept {
+    const uint32_t sl = static_cast<uint32_t>(seq) & dec->layout.ring_mask;
     if (dec->ring_state[sl] != 0u && dec->ring_seq[sl] == seq) {
         out_slot = sl;
         return true;
@@ -700,11 +1555,171 @@ void enqueue_delivery(UepDecoder* dec, uint64_t seq) noexcept {
     return -1;
 }
 
-// Existentially project out expired variables strictly older than `min_keep_seq`
+[[nodiscard]] inline bool ring_slot_blocked_by_pin(const UepDecoder* dec, uint64_t seq) noexcept {
+    const uint32_t sl = static_cast<uint32_t>(seq) & dec->layout.ring_mask;
+    return (dec->ring_state[sl] != 0u && dec->ring_pinned[sl] != 0u && dec->ring_seq[sl] != seq);
+}
+
+void enqueue_delivery(UepDecoder* dec, uint64_t seq, uint32_t rslot) noexcept {
+    const uint32_t cap = dec->layout.deliv_cap;
+    if (dec->deliv_count >= cap) return;
+    dec->ring_pinned[rslot] = 1u;
+    const uint32_t tail = (dec->deliv_head + dec->deliv_count) % cap;
+    dec->deliv_seq[tail] = seq;
+    dec->deliv_count += 1u;
+}
+
+inline void piv_set_coeff(UepDecoder* dec, uint32_t r, uint32_t v, uint32_t val) noexcept {
+    uint32_t& slot = dec->piv_coeffs[r * dec->layout.v_max + v];
+    uint64_t* rm = piv_mask_row(dec, r);
+    const bool had = (slot != 0u);
+    const bool has = (val != 0u);
+    slot = val;
+    if (!had && has) {
+        bit_set(rm, v);
+        dec->piv_nnz[r] += 1u;
+    } else if (had && !has) {
+        bit_clear(rm, v);
+        if (dec->piv_nnz[r] > 0u) dec->piv_nnz[r] -= 1u;
+    }
+}
+
+inline void piv_clear_row(UepDecoder* dec, uint32_t r) noexcept {
+    const uint32_t V = dec->layout.v_max;
+    uint64_t* rm = piv_mask_row(dec, r);
+    for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+        uint64_t w = rm[wi];
+        rm[wi] = 0u;
+        const uint32_t base = wi << 6u;
+        while (w != 0u) {
+            const uint32_t v = base + serval::baseline_ctz64(w);
+            w &= (w - 1ULL);
+            dec->piv_coeffs[r * V + v] = 0u;
+        }
+    }
+    const int32_t ld = dec->piv_lead[r];
+    if (ld >= 0 && static_cast<uint32_t>(ld) < V && dec->var_piv[ld] == static_cast<int32_t>(r)) {
+        dec->var_piv[ld] = -1;
+    }
+    if (dec->piv_used[r] != 0u && dec->active_pivots_cnt > 0u) {
+        dec->active_pivots_cnt -= 1u;
+    }
+    dec->piv_used[r] = 0u;
+    dec->piv_lead[r] = -1;
+    dec->piv_nnz[r] = 0u;
+    dec->piv_stage[r] = 0u;
+    dec->piv_is_xor[r] = 0u;
+}
+
+inline void free_var_entry(UepDecoder* dec, uint32_t v) noexcept {
+    if (dec->var_used[v] != 0u) {
+        dec->var_used[v] = 0u;
+        dec->var_piv[v] = -1;
+        dec->var_is_h[v] = 0u;
+        if (dec->active_vars_cnt > 0u) dec->active_vars_cnt -= 1u;
+    }
+}
+
+[[nodiscard]] int32_t select_pivot_col_schur(const UepDecoder* dec,
+                                             const uint32_t* coeffs,
+                                             bool is_h_scoped) noexcept {
+    const uint32_t V = dec->layout.v_max;
+    const uint8_t pref_h = is_h_scoped ? 1u : 0u;
+    int32_t fallback = -1;
+    for (uint32_t v = 0u; v < V; ++v) {
+        if (coeffs[v] != 0u) {
+            if (dec->var_is_h[v] == pref_h) return static_cast<int32_t>(v);
+            if (fallback < 0) fallback = static_cast<int32_t>(v);
+        }
+    }
+    return fallback;
+}
+
+// Re-pivot a Stage-2 (`Full`) row off a newly-promoted H variable `vi` onto an available L free variable
+// so out-of-order Full equations arriving before H equations never pollute Stage-1 H pivots with L unknowns!
+void try_repivot_stage2_off_h(UepDecoder* dec, uint32_t vi) noexcept {
+    const int32_t pr_s = dec->var_piv[vi];
+    if (pr_s < 0) return;
+    const uint32_t pr = static_cast<uint32_t>(pr_s);
+    if (dec->piv_used[pr] == 0u || dec->piv_stage[pr] != 2u) return;
+
+    const uint32_t V = dec->layout.v_max;
+    const uint32_t U = dec->layout.u_cap;
+    const size_t P = dec->layout.plane_stride;
+    const UepFieldKind fk = dec->layout.fk;
+
+    int32_t alt_l = -1;
+    uint64_t* prm = piv_mask_row(dec, pr);
+    for (uint32_t wi = 0u; wi < dec->layout.v_words && alt_l < 0; ++wi) {
+        uint64_t w = prm[wi];
+        const uint32_t base = wi << 6u;
+        while (w != 0u) {
+            const uint32_t u = base + serval::baseline_ctz64(w);
+            w &= (w - 1ULL);
+            if (u != vi && dec->var_is_h[u] == 0u && dec->var_piv[u] < 0) {
+                alt_l = static_cast<int32_t>(u);
+                break;
+            }
+        }
+    }
+    if (alt_l < 0) {
+        // Row `pr` has zero L variables left -> it is a pure-H equation! Promote it to Stage-1!
+        dec->piv_stage[pr] = 1u;
+        return;
+    }
+
+    const uint32_t nl = static_cast<uint32_t>(alt_l);
+    dec->var_piv[vi] = -1;
+    const uint32_t cf = dec->piv_coeffs[pr * V + nl];
+    if (cf != 1u) {
+        const uint32_t inv = field_inv(fk, cf);
+        for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+            uint64_t w = prm[wi];
+            const uint32_t base = wi << 6u;
+            while (w != 0u) {
+                const uint32_t u = base + serval::baseline_ctz64(w);
+                w &= (w - 1ULL);
+                dec->piv_coeffs[pr * V + u] = field_mul(fk, dec->piv_coeffs[pr * V + u], inv);
+            }
+        }
+        dec->piv_is_xor[pr] = 0u;
+        slot_scale_inplace(fk, *dec->kt,
+                           dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes,
+                           P, inv, dec->piv_qsimd[pr]);
+    }
+    for (uint32_t r2 = 0u; r2 < U; ++r2) {
+        if (r2 == pr || dec->piv_used[r2] == 0u) continue;
+        const uint32_t f = dec->piv_coeffs[r2 * V + nl];
+        if (f != 0u) {
+            for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+                uint64_t w = prm[wi];
+                const uint32_t base = wi << 6u;
+                while (w != 0u) {
+                    const uint32_t u = base + serval::baseline_ctz64(w);
+                    w &= (w - 1ULL);
+                    const uint32_t prod = (dec->piv_is_xor[pr] != 0u)
+                                              ? f
+                                              : field_mul(fk, f, dec->piv_coeffs[pr * V + u]);
+                    piv_set_coeff(dec, r2, u, dec->piv_coeffs[r2 * V + u] ^ prod);
+                }
+            }
+            dec->piv_is_xor[r2] = 0u;
+            uint8_t* p2 = dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes;
+            ensure_slot_watermark(fk, p2, P, dec->piv_qsimd[r2], dec->piv_qsimd[pr]);
+            slot_mul_add_1(fk, *dec->kt, p2,
+                           dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes,
+                           P, f, dec->piv_qsimd[pr]);
+        }
+    }
+    dec->piv_lead[pr] = alt_l;
+    dec->var_piv[nl] = static_cast<int32_t>(pr);
+}
+
 void project_expired_vars(UepDecoder* dec, uint64_t min_keep_seq) noexcept {
     const uint32_t U = dec->layout.u_cap;
     const uint32_t V = dec->layout.v_max;
     const size_t P = dec->layout.plane_stride;
+    const UepFieldKind fk = dec->layout.fk;
 
     for (uint32_t v = 0u; v < V; ++v) {
         if (dec->var_used[v] == 0u || dec->var_seq[v] >= min_keep_seq) continue;
@@ -720,218 +1735,263 @@ void project_expired_vars(UepDecoder* dec, uint64_t min_keep_seq) noexcept {
         }
         if (elim_r >= 0) {
             const uint32_t er = static_cast<uint32_t>(elim_r);
-            const uint32_t inv = serval::gf32_inv(dec->piv_coeffs[er * V + v]);
-            for (uint32_t j = 0u; j < V; ++j) {
-                dec->piv_coeffs[er * V + j] = serval::gf32_mul(dec->piv_coeffs[er * V + j], inv);
+            const uint32_t inv = field_inv(fk, dec->piv_coeffs[er * V + v]);
+            uint64_t* erm = piv_mask_row(dec, er);
+            for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+                uint64_t w = erm[wi];
+                const uint32_t base = wi << 6u;
+                while (w != 0u) {
+                    const uint32_t j = base + serval::baseline_ctz64(w);
+                    w &= (w - 1ULL);
+                    dec->piv_coeffs[er * V + j] = field_mul(fk, dec->piv_coeffs[er * V + j], inv);
+                }
             }
-            planar_scale_gf32(
-                *dec->kt,
-                dec->piv_planar + static_cast<size_t>(er) * dec->layout.slot_bytes,
-                P,
-                inv,
-                dec->piv_qsimd[er]);
 
             for (uint32_t r2 = 0u; r2 < U; ++r2) {
                 if (r2 == er || dec->piv_used[r2] == 0u) continue;
                 const uint32_t f = dec->piv_coeffs[r2 * V + v];
                 if (f != 0u) {
-                    for (uint32_t j = 0u; j < V; ++j) {
-                        dec->piv_coeffs[r2 * V + j] ^= serval::gf32_mul(f, dec->piv_coeffs[er * V + j]);
+                    for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+                        uint64_t w = erm[wi];
+                        const uint32_t base = wi << 6u;
+                        while (w != 0u) {
+                            const uint32_t j = base + serval::baseline_ctz64(w);
+                            w &= (w - 1ULL);
+                            const uint32_t nv =
+                                dec->piv_coeffs[r2 * V + j] ^ field_mul(fk, f, dec->piv_coeffs[er * V + j]);
+                            piv_set_coeff(dec, r2, j, nv);
+                        }
                     }
-                    const uint16_t q_max = std::max(dec->piv_qsimd[r2], dec->piv_qsimd[er]);
-                    dec->piv_qsimd[r2] = q_max;
-                    planar_mul_add_gf32(
-                        *dec->kt,
-                        dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes,
-                        dec->piv_planar + static_cast<size_t>(er) * dec->layout.slot_bytes,
-                        P,
-                        f,
-                        q_max);
+                    dec->piv_is_xor[r2] = 0u;
+                    uint8_t* dst2 = dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes;
+                    ensure_slot_watermark(fk, dst2, P, dec->piv_qsimd[r2], dec->piv_qsimd[er]);
+                    const uint32_t f_scaled = field_mul(fk, f, inv);
+                    slot_mul_add_1(fk, *dec->kt, dst2,
+                                   dec->piv_planar + static_cast<size_t>(er) * dec->layout.slot_bytes,
+                                   P, f_scaled, dec->piv_qsimd[er]);
                 }
             }
-            const int32_t old_lead = dec->piv_lead[er];
-            if (old_lead >= 0 && static_cast<uint32_t>(old_lead) < V) {
-                dec->var_piv[old_lead] = -1;
-            }
-            dec->piv_used[er] = 0u;
-            dec->piv_lead[er] = -1;
+            piv_clear_row(dec, er);
         }
-        dec->var_used[v] = 0u;
-        dec->var_piv[v] = -1;
+        free_var_entry(dec, v);
+        dec->stats.projected_vars += 1u;
     }
 }
 
-void harvest_determined_variables(UepDecoder* dec) noexcept {
+[[nodiscard]] serval_status_t harvest_determined_variables(UepDecoder* dec) noexcept {
     const uint32_t U = dec->layout.u_cap;
     const uint32_t V = dec->layout.v_max;
     const size_t P = dec->layout.plane_stride;
+    const UepFieldKind fk = dec->layout.fk;
+    const bool chk_tier = ((dec->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u);
 
     bool progress = true;
     while (progress) {
         progress = false;
-        for (uint32_t r = 0u; r < U; ++r) {
-            if (dec->piv_used[r] == 0u) continue;
-            uint32_t nnz = 0u;
-            int32_t sole_v = -1;
-            for (uint32_t v = 0u; v < V; ++v) {
-                if (dec->piv_coeffs[r * V + v] != 0u) {
-                    nnz += 1u;
-                    sole_v = static_cast<int32_t>(v);
-                    if (nnz > 1u) break;
+        for (uint32_t stage_pass = 0u; stage_pass < 2u; ++stage_pass) {
+            for (uint32_t r = 0u; r < U; ++r) {
+                if (dec->piv_used[r] == 0u) continue;
+                if (stage_pass == 0u && dec->piv_stage[r] != 1u) continue;
+
+                if (dec->piv_nnz[r] == 0u) {
+                    const uint8_t* row_pl = dec->piv_planar + static_cast<size_t>(r) * dec->layout.slot_bytes;
+                    if (!is_slot_all_zero(fk, row_pl, P, dec->piv_qsimd[r])) {
+                        dec->stats.inconsistent_rejected += 1u;
+                        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                    }
+                    piv_clear_row(dec, r);
+                    continue;
                 }
-            }
-            if (nnz == 0u) {
-                const int32_t ld = dec->piv_lead[r];
-                if (ld >= 0) dec->var_piv[ld] = -1;
-                dec->piv_used[r] = 0u;
-                dec->piv_lead[r] = -1;
-                continue;
-            }
-            if (nnz == 1u && sole_v >= 0) {
+
+                if (dec->piv_nnz[r] != 1u) continue;
+
+                int32_t sole_v = -1;
+                const uint64_t* rm = piv_mask_row(dec, r);
+                for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+                    if (rm[wi] != 0u) {
+                        sole_v = static_cast<int32_t>((wi << 6u) + serval::baseline_ctz64(rm[wi]));
+                        break;
+                    }
+                }
+                if (sole_v < 0 || static_cast<uint32_t>(sole_v) >= V) continue;
+
                 const uint32_t sv = static_cast<uint32_t>(sole_v);
+                const uint64_t gseq = dec->var_seq[sv];
+                if (ring_slot_blocked_by_pin(dec, gseq) || dec->deliv_count >= dec->layout.deliv_cap) {
+                    return SERVAL_STATUS_NEED_DRAIN;
+                }
+
                 const uint32_t cf = dec->piv_coeffs[r * V + sv];
                 uint8_t* row_pl = dec->piv_planar + static_cast<size_t>(r) * dec->layout.slot_bytes;
                 if (cf != 1u) {
-                    planar_scale_gf32(*dec->kt, row_pl, P, serval::gf32_inv(cf), dec->piv_qsimd[r]);
+                    slot_scale_inplace(fk, *dec->kt, row_pl, P, field_inv(fk, cf), dec->piv_qsimd[r]);
                     dec->piv_coeffs[r * V + sv] = 1u;
                 }
 
-                // Commit recovered packet into source ring
-                const uint64_t gseq = dec->var_seq[sv];
-                const uint32_t rslot = static_cast<uint32_t>(gseq % dec->layout.ring_cap);
-                uint8_t* dst_pl = dec->ring_planar + static_cast<size_t>(rslot) * dec->layout.slot_bytes;
-                std::memcpy(dst_pl, row_pl, dec->layout.slot_bytes);
                 size_t actual_b = 0u;
-                if (unpack_planar_to_logical(dst_pl, P, dec->opts.packet_bytes, nullptr, 0u, actual_b)) {
-                    dec->ring_seq[rslot] = gseq;
-                    dec->ring_qwire[rslot] = static_cast<uint16_t>((actual_b + 2u + 3u) >> 2u);
-                    dec->ring_state[rslot] = 1u;
-                    enqueue_delivery(dec, gseq);
+                if (!validate_and_unpack_slot(fk, row_pl, P, dec->piv_qsimd[r],
+                                              dec->opts.packet_bytes, chk_tier,
+                                              nullptr, 0u, actual_b)) {
+                    dec->stats.inconsistent_rejected += 1u;
+                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
                 }
 
-                // Back-substitute into all other active pivot rows
+                const uint8_t was_h = dec->var_is_h[sv];
+                const uint8_t was_stage1 = dec->piv_stage[r];
+                const size_t ub = field_kind_unit_bytes(fk);
+                const uint16_t rec_qw = static_cast<uint16_t>((2u + actual_b + ub - 1u) / ub);
+                const uint16_t rec_qs = static_cast<uint16_t>(round_qwire_to_qsimd(rec_qw, P));
+
+                const uint32_t rslot = static_cast<uint32_t>(gseq) & dec->layout.ring_mask;
+                uint8_t* dst_pl = dec->ring_planar + static_cast<size_t>(rslot) * dec->layout.slot_bytes;
+                const uint16_t clr_qs = std::max(rec_qs, dec->ring_qsimd[rslot]);
+                copy_slot_active(fk, dst_pl, row_pl, P, rec_qs);
+                if (clr_qs > rec_qs) {
+                    uint16_t tmp_q = rec_qs;
+                    ensure_slot_watermark(fk, dst_pl, P, tmp_q, clr_qs);
+                }
+                dec->ring_seq[rslot] = gseq;
+                dec->ring_qwire[rslot] = rec_qw;
+                dec->ring_qsimd[rslot] = rec_qs;
+                dec->ring_state[rslot] = 1u;
+                enqueue_delivery(dec, gseq, rslot);
+                dec->stats.total_recoveries += 1u;
+                if (was_h != 0u || was_stage1 == 1u) {
+                    dec->stats.schur_h_early_recoveries += 1u;
+                }
+
                 for (uint32_t r2 = 0u; r2 < U; ++r2) {
                     if (r2 == r || dec->piv_used[r2] == 0u) continue;
                     const uint32_t f = dec->piv_coeffs[r2 * V + sv];
                     if (f != 0u) {
-                        const uint16_t qm = std::max(dec->piv_qsimd[r2], dec->piv_qsimd[r]);
-                        dec->piv_qsimd[r2] = qm;
-                        planar_mul_add_gf32(
-                            *dec->kt,
-                            dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes,
-                            dst_pl,
-                            P,
-                            f,
-                            qm);
-                        dec->piv_coeffs[r2 * V + sv] = 0u;
+                        uint8_t* p2 = dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes;
+                        ensure_slot_watermark(fk, p2, P, dec->piv_qsimd[r2], rec_qs);
+                        slot_mul_add_1(fk, *dec->kt, p2, dst_pl, P, f, rec_qs);
+                        piv_set_coeff(dec, r2, sv, 0u);
                     }
                 }
 
-                dec->piv_coeffs[r * V + sv] = 0u;
-                dec->piv_used[r] = 0u;
-                dec->piv_lead[r] = -1;
-                dec->var_used[sv] = 0u;
-                dec->var_piv[sv] = -1;
+                piv_clear_row(dec, r);
+                free_var_entry(dec, sv);
                 progress = true;
             }
         }
     }
+    return SERVAL_STATUS_OK;
 }
 
-void substitute_known_source_into_pivots(UepDecoder* dec, uint32_t var_idx, const uint8_t* src_planar, uint16_t src_qsimd) noexcept {
+[[nodiscard]] serval_status_t substitute_known_source_into_pivots(UepDecoder* dec,
+                                                                  uint32_t var_idx,
+                                                                  const uint8_t* src_planar,
+                                                                  uint16_t src_qsimd) noexcept {
     const uint32_t U = dec->layout.u_cap;
     const uint32_t V = dec->layout.v_max;
     const size_t P = dec->layout.plane_stride;
+    const UepFieldKind fk = dec->layout.fk;
 
     for (uint32_t r = 0u; r < U; ++r) {
         if (dec->piv_used[r] == 0u) continue;
         const uint32_t f = dec->piv_coeffs[r * V + var_idx];
         if (f != 0u) {
-            const uint16_t qm = std::max(dec->piv_qsimd[r], src_qsimd);
-            dec->piv_qsimd[r] = qm;
-            planar_mul_add_gf32(
-                *dec->kt,
-                dec->piv_planar + static_cast<size_t>(r) * dec->layout.slot_bytes,
-                src_planar,
-                P,
-                f,
-                qm);
-            dec->piv_coeffs[r * V + var_idx] = 0u;
+            uint8_t* pr_pl = dec->piv_planar + static_cast<size_t>(r) * dec->layout.slot_bytes;
+            ensure_slot_watermark(fk, pr_pl, P, dec->piv_qsimd[r], src_qsimd);
+            slot_mul_add_1(fk, *dec->kt, pr_pl, src_planar, P, f, src_qsimd);
+            piv_set_coeff(dec, r, var_idx, 0u);
         }
     }
 
     const int32_t old_piv = dec->var_piv[var_idx];
-    dec->var_used[var_idx] = 0u;
-    dec->var_piv[var_idx] = -1;
+    free_var_entry(dec, var_idx);
 
-    // Re-pivot row `old_piv` onto its next non-zero non-pivot column if any remains
     if (old_piv >= 0) {
         const uint32_t pr = static_cast<uint32_t>(old_piv);
         dec->piv_lead[pr] = -1;
-        int32_t new_lead = -1;
+
         for (uint32_t j = 0u; j < V; ++j) {
-            if (dec->piv_coeffs[pr * V + j] != 0u) {
-                if (dec->var_piv[j] >= 0 && static_cast<uint32_t>(dec->var_piv[j]) != pr) {
-                    const uint32_t er = static_cast<uint32_t>(dec->var_piv[j]);
-                    const uint32_t f = dec->piv_coeffs[pr * V + j];
-                    for (uint32_t u = 0u; u < V; ++u) {
-                        dec->piv_coeffs[pr * V + u] ^= serval::gf32_mul(f, dec->piv_coeffs[er * V + u]);
+            const uint32_t f = dec->piv_coeffs[pr * V + j];
+            if (f != 0u && dec->var_piv[j] >= 0 && static_cast<uint32_t>(dec->var_piv[j]) != pr) {
+                const uint32_t er = static_cast<uint32_t>(dec->var_piv[j]);
+                uint64_t* erm = piv_mask_row(dec, er);
+                for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+                    uint64_t w = erm[wi];
+                    const uint32_t base = wi << 6u;
+                    while (w != 0u) {
+                        const uint32_t u = base + serval::baseline_ctz64(w);
+                        w &= (w - 1ULL);
+                        const uint32_t nv =
+                            dec->piv_coeffs[pr * V + u] ^ field_mul(fk, f, dec->piv_coeffs[er * V + u]);
+                        piv_set_coeff(dec, pr, u, nv);
                     }
-                    const uint16_t qm = std::max(dec->piv_qsimd[pr], dec->piv_qsimd[er]);
-                    dec->piv_qsimd[pr] = qm;
-                    planar_mul_add_gf32(
-                        *dec->kt,
-                        dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes,
-                        dec->piv_planar + static_cast<size_t>(er) * dec->layout.slot_bytes,
-                        P,
-                        f,
-                        qm);
                 }
+                dec->piv_is_xor[pr] = 0u;
+                uint8_t* pr_pl = dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes;
+                ensure_slot_watermark(fk, pr_pl, P, dec->piv_qsimd[pr], dec->piv_qsimd[er]);
+                slot_mul_add_1(fk, *dec->kt, pr_pl,
+                               dec->piv_planar + static_cast<size_t>(er) * dec->layout.slot_bytes,
+                               P, f, dec->piv_qsimd[er]);
             }
         }
-        for (uint32_t j = 0u; j < V; ++j) {
-            if (dec->piv_coeffs[pr * V + j] != 0u) {
-                new_lead = static_cast<int32_t>(j);
-                break;
-            }
-        }
+
+        const int32_t new_lead = select_pivot_col_schur(
+            dec, dec->piv_coeffs + static_cast<size_t>(pr) * V, dec->piv_stage[pr] == 1u);
         if (new_lead < 0) {
-            dec->piv_used[pr] = 0u;
+            const uint8_t* pr_pl = dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes;
+            const bool zero_rhs = is_slot_all_zero(fk, pr_pl, P, dec->piv_qsimd[pr]);
+            piv_clear_row(dec, pr);
+            if (!zero_rhs) {
+                dec->stats.inconsistent_rejected += 1u;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
         } else {
             const uint32_t nl = static_cast<uint32_t>(new_lead);
-            const uint32_t inv = serval::gf32_inv(dec->piv_coeffs[pr * V + nl]);
-            for (uint32_t u = 0u; u < V; ++u) {
-                dec->piv_coeffs[pr * V + u] = serval::gf32_mul(dec->piv_coeffs[pr * V + u], inv);
+            const uint32_t lead_cf = dec->piv_coeffs[pr * V + nl];
+            if (lead_cf != 1u) {
+                const uint32_t inv = field_inv(fk, lead_cf);
+                uint64_t* prm = piv_mask_row(dec, pr);
+                for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+                    uint64_t w = prm[wi];
+                    const uint32_t base = wi << 6u;
+                    while (w != 0u) {
+                        const uint32_t u = base + serval::baseline_ctz64(w);
+                        w &= (w - 1ULL);
+                        dec->piv_coeffs[pr * V + u] = field_mul(fk, dec->piv_coeffs[pr * V + u], inv);
+                    }
+                }
+                dec->piv_is_xor[pr] = 0u;
+                slot_scale_inplace(fk, *dec->kt,
+                                   dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes,
+                                   P, inv, dec->piv_qsimd[pr]);
             }
-            planar_scale_gf32(
-                *dec->kt,
-                dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes,
-                P,
-                inv,
-                dec->piv_qsimd[pr]);
+            uint64_t* prm = piv_mask_row(dec, pr);
             for (uint32_t r2 = 0u; r2 < U; ++r2) {
                 if (r2 == pr || dec->piv_used[r2] == 0u) continue;
                 const uint32_t f = dec->piv_coeffs[r2 * V + nl];
                 if (f != 0u) {
-                    for (uint32_t u = 0u; u < V; ++u) {
-                        dec->piv_coeffs[r2 * V + u] ^= serval::gf32_mul(f, dec->piv_coeffs[pr * V + u]);
+                    for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+                        uint64_t w = prm[wi];
+                        const uint32_t base = wi << 6u;
+                        while (w != 0u) {
+                            const uint32_t u = base + serval::baseline_ctz64(w);
+                            w &= (w - 1ULL);
+                            const uint32_t prod = (dec->piv_is_xor[pr] != 0u)
+                                                      ? f
+                                                      : field_mul(fk, f, dec->piv_coeffs[pr * V + u]);
+                            piv_set_coeff(dec, r2, u, dec->piv_coeffs[r2 * V + u] ^ prod);
+                        }
                     }
-                    const uint16_t qm = std::max(dec->piv_qsimd[r2], dec->piv_qsimd[pr]);
-                    dec->piv_qsimd[r2] = qm;
-                    planar_mul_add_gf32(
-                        *dec->kt,
-                        dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes,
-                        dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes,
-                        P,
-                        f,
-                        qm);
+                    dec->piv_is_xor[r2] = 0u;
+                    uint8_t* p2 = dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes;
+                    ensure_slot_watermark(fk, p2, P, dec->piv_qsimd[r2], dec->piv_qsimd[pr]);
+                    slot_mul_add_1(fk, *dec->kt, p2,
+                                   dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes,
+                                   P, f, dec->piv_qsimd[pr]);
                 }
             }
             dec->piv_lead[pr] = new_lead;
             dec->var_piv[nl] = static_cast<int32_t>(pr);
         }
     }
-    harvest_determined_variables(dec);
+    return harvest_determined_variables(dec);
 }
 
 }  // namespace
@@ -964,28 +2024,51 @@ serval_status_t uep_decoder_create(const serval_v2_options_t* opts,
 
     auto* base = static_cast<uint8_t*>(workspace);
     std::memset(base, 0, lay.total_bytes);
-    auto* dec = reinterpret_cast<UepDecoder*>(base);
+    auto* dec = ::new (static_cast<void*>(base)) UepDecoder{};
     dec->magic = kUepDecMagicTag;
+    dec->workspace_base = workspace;
+    dec->workspace_bytes = workspace_bytes;
     dec->opts = *opts;
     dec->kt = kt;
     dec->layout = lay;
     dec->session_epoch = opts->session_epoch;
-    dec->ring_planar = base + lay.off_ring_planar;
-    dec->piv_planar = base + lay.off_piv_planar;
-    dec->work_planar = base + lay.off_work_planar;
-    dec->ring_seq = reinterpret_cast<uint64_t*>(base + lay.off_ring_seq);
-    dec->ring_qwire = reinterpret_cast<uint16_t*>(base + lay.off_ring_qwire);
-    dec->ring_state = base + lay.off_ring_state;
-    dec->var_seq = reinterpret_cast<uint64_t*>(base + lay.off_var_seq);
-    dec->var_piv = reinterpret_cast<int32_t*>(base + lay.off_var_piv);
-    dec->var_used = base + lay.off_var_used;
-    dec->piv_coeffs = reinterpret_cast<uint32_t*>(base + lay.off_piv_coeffs);
-    dec->piv_lead = reinterpret_cast<int32_t*>(base + lay.off_piv_lead);
-    dec->piv_qsimd = reinterpret_cast<uint16_t*>(base + lay.off_piv_qsimd);
-    dec->piv_used = base + lay.off_piv_used;
-    dec->work_coeffs = reinterpret_cast<uint32_t*>(base + lay.off_work_coeffs);
-    dec->active_seqs = reinterpret_cast<uint64_t*>(base + lay.off_active_seqs);
-    dec->deliv_seq = reinterpret_cast<uint64_t*>(base + lay.off_deliv_seq);
+
+    dec->ring_planar = start_trivial_array<uint8_t>(base + lay.off_ring_planar,
+                                                    static_cast<size_t>(lay.ring_cap) * lay.slot_bytes);
+    dec->piv_planar = start_trivial_array<uint8_t>(base + lay.off_piv_planar,
+                                                   static_cast<size_t>(lay.u_cap) * lay.slot_bytes);
+    dec->work_planar = start_trivial_array<uint8_t>(base + lay.off_work_planar, lay.slot_bytes);
+    dec->ring_seq = start_trivial_array<uint64_t>(base + lay.off_ring_seq, lay.ring_cap);
+    dec->ring_qwire = start_trivial_array<uint16_t>(base + lay.off_ring_qwire, lay.ring_cap);
+    dec->ring_qsimd = start_trivial_array<uint16_t>(base + lay.off_ring_qsimd, lay.ring_cap);
+    dec->ring_state = start_trivial_array<uint8_t>(base + lay.off_ring_state, lay.ring_cap);
+    dec->ring_pinned = start_trivial_array<uint8_t>(base + lay.off_ring_pinned, lay.ring_cap);
+
+    dec->var_seq = start_trivial_array<uint64_t>(base + lay.off_var_seq, lay.v_max);
+    dec->var_piv = start_trivial_array<int32_t>(base + lay.off_var_piv, lay.v_max);
+    dec->var_used = start_trivial_array<uint8_t>(base + lay.off_var_used, lay.v_max);
+    dec->var_is_h = start_trivial_array<uint8_t>(base + lay.off_var_is_h, lay.v_max);
+
+    dec->piv_coeffs = start_trivial_array<uint32_t>(base + lay.off_piv_coeffs,
+                                                    static_cast<size_t>(lay.u_cap) * lay.v_max);
+    dec->piv_row_mask = start_trivial_array<uint64_t>(base + lay.off_piv_row_mask,
+                                                      static_cast<size_t>(lay.u_cap) * kMaxVWords);
+    dec->piv_lead = start_trivial_array<int32_t>(base + lay.off_piv_lead, lay.u_cap);
+    dec->piv_nnz = start_trivial_array<uint16_t>(base + lay.off_piv_nnz, lay.u_cap);
+    dec->piv_qsimd = start_trivial_array<uint16_t>(base + lay.off_piv_qsimd, lay.u_cap);
+    dec->piv_used = start_trivial_array<uint8_t>(base + lay.off_piv_used, lay.u_cap);
+    dec->piv_stage = start_trivial_array<uint8_t>(base + lay.off_piv_stage, lay.u_cap);
+    dec->piv_is_xor = start_trivial_array<uint8_t>(base + lay.off_piv_is_xor, lay.u_cap);
+
+    dec->work_coeffs = start_trivial_array<uint32_t>(base + lay.off_work_coeffs, lay.v_max);
+    dec->active_seqs = start_trivial_array<uint64_t>(base + lay.off_active_seqs, 256u);
+    dec->known_slots = start_trivial_array<uint32_t>(base + lay.off_known_slots, 256u);
+    dec->known_coeffs = start_trivial_array<uint32_t>(base + lay.off_known_coeffs, 256u);
+    dec->known_ptrs = start_trivial_array<const uint8_t*>(base + lay.off_known_ptrs, 256u);
+    dec->unk_seqs = start_trivial_array<uint64_t>(base + lay.off_unk_seqs, 256u);
+    dec->unk_coeffs = start_trivial_array<uint32_t>(base + lay.off_unk_coeffs, 256u);
+    dec->newly_bound = start_trivial_array<uint16_t>(base + lay.off_newly_bound, 256u);
+    dec->deliv_seq = start_trivial_array<uint64_t>(base + lay.off_deliv_seq, lay.deliv_cap);
 
     for (uint32_t v = 0u; v < lay.v_max; ++v) dec->var_piv[v] = -1;
     for (uint32_t r = 0u; r < lay.u_cap; ++r) dec->piv_lead[r] = -1;
@@ -999,11 +2082,18 @@ serval_status_t uep_decoder_reset(UepDecoder* dec, uint64_t session_epoch) noexc
     dec->session_epoch = session_epoch;
     dec->highest_seq_seen = 0u;
     dec->has_seen_any = false;
+    dec->active_vars_cnt = 0u;
+    dec->active_pivots_cnt = 0u;
     dec->deliv_head = 0u;
     dec->deliv_count = 0u;
+    dec->stats = {};
     std::memset(dec->ring_state, 0, dec->layout.ring_cap);
+    std::memset(dec->ring_pinned, 0, dec->layout.ring_cap);
     std::memset(dec->var_used, 0, dec->layout.v_max);
+    std::memset(dec->var_is_h, 0, dec->layout.v_max);
     std::memset(dec->piv_used, 0, dec->layout.u_cap);
+    std::memset(dec->piv_nnz, 0, static_cast<size_t>(dec->layout.u_cap) * sizeof(uint16_t));
+    std::memset(dec->piv_row_mask, 0, static_cast<size_t>(dec->layout.u_cap) * kMaxVWords * sizeof(uint64_t));
     for (uint32_t v = 0u; v < dec->layout.v_max; ++v) dec->var_piv[v] = -1;
     for (uint32_t r = 0u; r < dec->layout.u_cap; ++r) dec->piv_lead[r] = -1;
     return SERVAL_STATUS_OK;
@@ -1019,44 +2109,92 @@ serval_status_t uep_decoder_add_source(UepDecoder* dec,
                                        uint64_t seq,
                                        const uint8_t* data,
                                        size_t data_bytes) noexcept {
-    if (dec == nullptr || dec->magic != kUepDecMagicTag || data == nullptr) {
+    if (dec == nullptr || dec->magic != kUepDecMagicTag ||
+        data == nullptr || seq == std::numeric_limits<uint64_t>::max()) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (data_bytes == 0u || data_bytes > dec->opts.packet_bytes) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
+    ByteSpan sp_ws{}, sp_in{};
+    if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
+        !make_span(data, data_bytes, sp_in) ||
+        spans_overlap(sp_ws, sp_in)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if ((dec->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u && data[0] > 2u) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
 
-    if (!dec->has_seen_any || seq > dec->highest_seq_seen) {
-        dec->highest_seq_seen = seq;
-        dec->has_seen_any = true;
-        const uint64_t keep_span = static_cast<uint64_t>(dec->opts.w) + dec->opts.reorder_capacity;
-        if (seq > keep_span) {
-            project_expired_vars(dec, seq - keep_span);
-        }
-    } else {
-        const uint64_t keep_span = static_cast<uint64_t>(dec->opts.w) + dec->opts.reorder_capacity;
-        if (dec->highest_seq_seen > keep_span && seq < dec->highest_seq_seen - keep_span) {
-            return SERVAL_STATUS_OK;  // Late packet outside active horizon
-        }
+    const uint64_t max_jump = std::max<uint64_t>(4096ULL, 16ULL * dec->opts.w);
+    if (dec->has_seen_any && seq > dec->highest_seq_seen && (seq - dec->highest_seq_seen) > max_jump) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
     }
 
     uint32_t existing_slot = 0u;
     if (ring_has_seq(dec, seq, existing_slot)) {
-        return SERVAL_STATUS_OK;  // Duplicate source
+        uint16_t tmp_qw = 0u;
+        pack_logical_to_slot(dec->layout.fk, dec->work_planar, dec->layout.plane_stride,
+                             dec->work_prev_qsimd, data, static_cast<uint16_t>(data_bytes), tmp_qw);
+        const uint16_t eqs = dec->ring_qsimd[existing_slot];
+        const uint8_t* eslot =
+            dec->ring_planar + static_cast<size_t>(existing_slot) * dec->layout.slot_bytes;
+        bool same = (dec->ring_qwire[existing_slot] == tmp_qw);
+        if (same) {
+            if (dec->layout.fk == UepFieldKind::Gf32) {
+                const size_t P = dec->layout.plane_stride;
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    if (std::memcmp(eslot + p * P, dec->work_planar + p * P, eqs) != 0) same = false;
+                }
+            } else if (dec->layout.fk == UepFieldKind::Gf16) {
+                const size_t P = dec->layout.plane_stride;
+                same = (std::memcmp(eslot, dec->work_planar, eqs) == 0) &&
+                       (std::memcmp(eslot + P, dec->work_planar + P, eqs) == 0);
+            } else {
+                same = (std::memcmp(eslot, dec->work_planar, eqs) == 0);
+            }
+        }
+        if (!same) {
+            dec->stats.inconsistent_rejected += 1u;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
+        return SERVAL_STATUS_DUPLICATE_PACKET;
     }
 
-    const uint32_t sl = static_cast<uint32_t>(seq % dec->layout.ring_cap);
+    const uint64_t keep_span = static_cast<uint64_t>(dec->opts.w) + dec->opts.reorder_capacity;
+    if (dec->has_seen_any && seq <= dec->highest_seq_seen) {
+        if (dec->highest_seq_seen > keep_span && seq < dec->highest_seq_seen - keep_span) {
+            return SERVAL_STATUS_OK;
+        }
+    }
+
+    if (ring_slot_blocked_by_pin(dec, seq) ||
+        (dec->deliv_count > 0u && dec->deliv_count + dec->layout.u_cap >= dec->layout.deliv_cap)) {
+        return SERVAL_STATUS_NEED_DRAIN;
+    }
+
+    if (!dec->has_seen_any || seq > dec->highest_seq_seen) {
+        dec->highest_seq_seen = seq;
+        dec->has_seen_any = true;
+        if (seq > keep_span) {
+            project_expired_vars(dec, seq - keep_span);
+        }
+    }
+
+    const uint32_t sl = static_cast<uint32_t>(seq) & dec->layout.ring_mask;
     uint8_t* dst_pl = dec->ring_planar + static_cast<size_t>(sl) * dec->layout.slot_bytes;
     uint16_t qw = 0u;
-    pack_logical_to_planar(dst_pl, dec->layout.plane_stride, data, static_cast<uint16_t>(data_bytes), qw);
+    pack_logical_to_slot(
+        dec->layout.fk, dst_pl, dec->layout.plane_stride, dec->ring_qsimd[sl],
+        data, static_cast<uint16_t>(data_bytes), qw);
     dec->ring_seq[sl] = seq;
     dec->ring_qwire[sl] = qw;
     dec->ring_state[sl] = 1u;
 
     const int32_t v_idx = find_var_slot(dec, seq);
     if (v_idx >= 0) {
-        const uint16_t qs = static_cast<uint16_t>(round_qwire_to_qsimd(qw, dec->layout.plane_stride));
-        substitute_known_source_into_pivots(dec, static_cast<uint32_t>(v_idx), dst_pl, qs);
+        return substitute_known_source_into_pivots(
+            dec, static_cast<uint32_t>(v_idx), dst_pl, dec->ring_qsimd[sl]);
     }
     return SERVAL_STATUS_OK;
 }
@@ -1066,18 +2204,39 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                                        uint64_t newest_seq,
                                        const uint8_t* wire_data,
                                        size_t wire_bytes) noexcept {
-    if (dec == nullptr || dec->magic != kUepDecMagicTag || wire_data == nullptr) {
+    if (dec == nullptr || dec->magic != kUepDecMagicTag || wire_data == nullptr ||
+        newest_seq == std::numeric_limits<uint64_t>::max()) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
+    ByteSpan sp_ws{}, sp_in{};
+    if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
+        !make_span(wire_data, wire_bytes, sp_in) ||
+        spans_overlap(sp_ws, sp_in)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    uint32_t ord31 = 0u;
+    uint32_t directive = 0u;
+    uint8_t custom_span = 0u;
+    uint16_t qwire_cap = 0u;
+    if (!validate_and_split_repair_ord(repair_ord, ord31, directive, custom_span, qwire_cap)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    (void)directive;
+    (void)custom_span;
+    (void)qwire_cap;
+
     if (wire_bytes < kUepWireHeaderBytes) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
 
+    const UepFieldKind fk = dec->layout.fk;
+    const uint8_t expected_family = field_kind_to_family(fk);
     const uint8_t hdr_mode = wire_data[0];
-    const uint8_t epoch8 = wire_data[1];
-    if (hdr_mode != kUepHdrModeAll && hdr_mode != kUepHdrModeMask64 && hdr_mode != kUepHdrModeRuns4) {
+    const uint8_t sub_mode = static_cast<uint8_t>(hdr_mode & 0x0Fu);
+    if ((hdr_mode & 0xF0u) != expected_family || sub_mode > kUepSubAnchor48) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
+    const uint8_t epoch8 = wire_data[1];
     if (epoch8 != static_cast<uint8_t>(dec->session_epoch & 0xFFu)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
@@ -1086,138 +2245,368 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     const uint16_t win_span = load_le16_u(wire_data + 4u);
     const uint64_t mask_or_runs = load_le64_u(wire_data + 6u);
     const uint16_t got_crc = load_le16_u(wire_data + 14u);
-    const uint16_t exp_crc = compute_uep_hdr_crc16(wire_data, dec->session_epoch, repair_ord, newest_seq);
+    const uint16_t exp_crc = compute_uep_hdr_crc16(
+        wire_data, dec->opts.coding_law, dec->session_epoch, repair_ord, newest_seq);
     if (got_crc != exp_crc) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
 
-    if (win_span == 0u || win_span > dec->opts.w || win_span > newest_seq + 1u) {
+    if (win_span == 0u || win_span > dec->opts.w || static_cast<uint64_t>(win_span - 1u) > newest_seq) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    if (q_wire > dec->layout.plane_stride ||
-        wire_bytes != kUepWireHeaderBytes + 4u * static_cast<size_t>(q_wire)) {
+    const uint16_t q_min = min_legal_qwire(fk);
+    const uint16_t q_max = max_legal_qwire(fk, dec->opts.packet_bytes);
+    const size_t unit_b = field_kind_unit_bytes(fk);
+    if (q_wire < q_min || q_wire > q_max ||
+        wire_bytes != kUepWireHeaderBytes + unit_b * static_cast<size_t>(q_wire)) {
         return SERVAL_STATUS_INVALID_SIZE;
+    }
+
+    const uint64_t max_jump = std::max<uint64_t>(4096ULL, 16ULL * dec->opts.w);
+    if (dec->has_seen_any && newest_seq > dec->highest_seq_seen &&
+        (newest_seq - dec->highest_seq_seen) > max_jump) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+
+    const uint64_t win_start = newest_seq - static_cast<uint64_t>(win_span - 1u);
+    uint32_t n_active = 0u;
+    if (sub_mode == kUepSubAll) {
+        if (mask_or_runs != 0ULL) return SERVAL_STATUS_INVALID_ARGUMENT;
+        for (uint32_t i = 0u; i < win_span; ++i) dec->active_seqs[n_active++] = win_start + i;
+    } else if (sub_mode == kUepSubMask64) {
+        if (win_span > 64u || mask_or_runs == 0ULL) return SERVAL_STATUS_INVALID_ARGUMENT;
+        if (win_span < 64u && (mask_or_runs >> win_span) != 0ULL) return SERVAL_STATUS_INVALID_ARGUMENT;
+        for (uint32_t i = 0u; i < win_span; ++i) {
+            if (((mask_or_runs >> i) & 1ULL) != 0ULL) {
+                dec->active_seqs[n_active++] = win_start + i;
+            }
+        }
+    } else if (sub_mode == kUepSubRuns4) {
+        uint8_t rbytes[8]{};
+        store_le64(rbytes, mask_or_runs);
+        bool saw_empty = false;
+        uint32_t prev_end = 0u;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint32_t roff = rbytes[2u * r + 0u];
+            const uint32_t rlen = rbytes[2u * r + 1u];
+            if (rlen == 0u) {
+                if (roff != 0u) return SERVAL_STATUS_INVALID_ARGUMENT;
+                saw_empty = true;
+                continue;
+            }
+            if (saw_empty) return SERVAL_STATUS_INVALID_ARGUMENT;
+            if (r > 0u && roff <= prev_end) return SERVAL_STATUS_INVALID_ARGUMENT;
+            if (roff + rlen > win_span || n_active + rlen > 256u) return SERVAL_STATUS_INVALID_ARGUMENT;
+            for (uint32_t k = 0u; k < rlen; ++k) {
+                dec->active_seqs[n_active++] = win_start + roff + k;
+            }
+            prev_end = roff + rlen;
+        }
+        if (n_active == 0u) return SERVAL_STATUS_INVALID_ARGUMENT;
+    } else {
+        const uint32_t anchor_off = static_cast<uint32_t>(mask_or_runs & 0xFFu);
+        const uint32_t span48 = static_cast<uint32_t>((mask_or_runs >> 8u) & 0xFFu);
+        const uint64_t mask48 = mask_or_runs >> 16u;
+        if (span48 == 0u || span48 > 48u || anchor_off + span48 > win_span) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        if (mask48 == 0ULL || (span48 < 48u && (mask48 >> span48) != 0ULL)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        if ((mask48 & 1ULL) == 0ULL || ((mask48 >> (span48 - 1u)) & 1ULL) == 0ULL) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        for (uint32_t k = 0u; k < span48; ++k) {
+            if (((mask48 >> k) & 1ULL) != 0ULL) {
+                dec->active_seqs[n_active++] = win_start + anchor_off + k;
+            }
+        }
+    }
+
+    if (dec->deliv_count > 0u && dec->deliv_count + dec->layout.u_cap >= dec->layout.deliv_cap) {
+        return SERVAL_STATUS_NEED_DRAIN;
+    }
+
+    const uint64_t keep_span = static_cast<uint64_t>(dec->opts.w) + dec->opts.reorder_capacity;
+    const uint64_t cand_highest =
+        (!dec->has_seen_any || newest_seq > dec->highest_seq_seen) ? newest_seq : dec->highest_seq_seen;
+    const uint64_t cand_min_keep = (cand_highest > keep_span) ? (cand_highest - keep_span) : 0u;
+
+    uint32_t n_known = 0u;
+    uint32_t n_unk = 0u;
+    uint32_t new_vars_needed = 0u;
+    const uint32_t r_sr = (fk == UepFieldKind::Gf8Sr) ? ((dec->opts.attempt == 6u) ? 6u : 4u) : 0u;
+    const uint32_t gf8_row_label =
+        (fk == UepFieldKind::Gf8Cauchy) ? (ord31 % 15u) : ((fk == UepFieldKind::Gf8Sr) ? (ord31 % r_sr) : 0u);
+
+    for (uint32_t i = 0u; i < n_active; ++i) {
+        const uint64_t s_seq = dec->active_seqs[i];
+        uint32_t coef = 0u;
+        if (fk == UepFieldKind::Gf32) {
+            coef = uep_cauchy_coeff_gf32(dec->session_epoch, ord31, s_seq);
+        } else if (fk == UepFieldKind::Gf16) {
+            coef = uep_cauchy_coeff_gf16(dec->session_epoch, ord31, s_seq);
+        } else if (fk == UepFieldKind::Gf8Cauchy) {
+            coef = uep_norm_cauchy_coeff_gf8(gf8_row_label, s_seq);
+        } else {
+            const uint32_t deg_d = (n_active - 1u) - i;
+            coef = (r_sr == 4u) ? kSrRem.g4[gf8_row_label][deg_d] : kSrRem.g6[gf8_row_label][deg_d];
+        }
+
+        uint32_t rsl = 0u;
+        if (ring_has_seq(dec, s_seq, rsl)) {
+            if (dec->ring_qwire[rsl] > q_wire) {
+                dec->stats.inconsistent_rejected += 1u;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+            dec->known_slots[n_known] = rsl;
+            dec->known_ptrs[n_known] =
+                dec->ring_planar + static_cast<size_t>(rsl) * dec->layout.slot_bytes;
+            dec->known_coeffs[n_known] = coef;
+            ++n_known;
+        } else {
+            if (s_seq < cand_min_keep) {
+                if (!dec->has_seen_any || newest_seq > dec->highest_seq_seen) {
+                    dec->highest_seq_seen = newest_seq;
+                    dec->has_seen_any = true;
+                    if (cand_min_keep > 0u) project_expired_vars(dec, cand_min_keep);
+                }
+                return SERVAL_STATUS_EXPIRED_UNRECOVERABLE;
+            }
+            if (ring_slot_blocked_by_pin(dec, s_seq)) {
+                return SERVAL_STATUS_NEED_DRAIN;
+            }
+            if (find_var_slot(dec, s_seq) < 0) {
+                ++new_vars_needed;
+            }
+            dec->unk_seqs[n_unk] = s_seq;
+            dec->unk_coeffs[n_unk] = coef;
+            ++n_unk;
+        }
+    }
+
+    const bool strict_known = ((dec->opts.flags & SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK) != 0u);
+    if (n_unk == 0u && !strict_known) {
+        if (!dec->has_seen_any || newest_seq > dec->highest_seq_seen) {
+            dec->highest_seq_seen = newest_seq;
+            dec->has_seen_any = true;
+            if (cand_min_keep > 0u) project_expired_vars(dec, cand_min_keep);
+        }
+        dec->stats.early_out_zero_unknown += 1u;
+        dec->stats.dependent_repairs += 1u;
+        return SERVAL_STATUS_DEPENDENT_REPAIR;
+    }
+
+    uint32_t expiring_vars = 0u;
+    if (cand_min_keep > 0u) {
+        for (uint32_t v = 0u; v < dec->layout.v_max; ++v) {
+            if (dec->var_used[v] != 0u && dec->var_seq[v] < cand_min_keep) ++expiring_vars;
+        }
+    }
+    const uint32_t surviving_vars =
+        (dec->active_vars_cnt > expiring_vars) ? (dec->active_vars_cnt - expiring_vars) : 0u;
+    if (surviving_vars + new_vars_needed > dec->layout.v_max) {
+        return SERVAL_STATUS_CAPACITY_EXCEEDED;
     }
 
     if (!dec->has_seen_any || newest_seq > dec->highest_seq_seen) {
         dec->highest_seq_seen = newest_seq;
         dec->has_seen_any = true;
     }
-    const uint64_t keep_span = static_cast<uint64_t>(dec->opts.w) + dec->opts.reorder_capacity;
-    if (dec->highest_seq_seen > keep_span) {
-        project_expired_vars(dec, dec->highest_seq_seen - keep_span);
+    if (cand_min_keep > 0u) {
+        project_expired_vars(dec, cand_min_keep);
     }
 
-    const uint64_t win_start = newest_seq + 1u - win_span;
-    uint32_t n_active = 0u;
-    if (hdr_mode == kUepHdrModeAll) {
-        for (uint32_t i = 0u; i < win_span; ++i) dec->active_seqs[n_active++] = win_start + i;
-    } else if (hdr_mode == kUepHdrModeMask64) {
-        if (win_span > 64u) return SERVAL_STATUS_INVALID_ARGUMENT;
-        for (uint32_t i = 0u; i < win_span; ++i) {
-            if ((mask_or_runs >> i) & 1ULL) dec->active_seqs[n_active++] = win_start + i;
+    const size_t P = dec->layout.plane_stride;
+    uint16_t cur_qsimd = static_cast<uint16_t>(round_qwire_to_qsimd(q_wire, P));
+    for (uint32_t i = 0u; i < n_known; ++i) {
+        const uint16_t sqs = dec->ring_qsimd[dec->known_slots[i]];
+        if (sqs > cur_qsimd) cur_qsimd = sqs;
+    }
+
+    const uint8_t* body = wire_data + kUepWireHeaderBytes;
+    if (fk == UepFieldKind::Gf32) {
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            std::memcpy(dec->work_planar + p * P, body + p * q_wire, q_wire);
+            if (cur_qsimd > q_wire) {
+                std::memset(dec->work_planar + p * P + q_wire, 0, static_cast<size_t>(cur_qsimd - q_wire));
+            }
+        }
+        if (n_known > 0u) {
+            fused_dot_1dst_gf32(*dec->kt, dec->work_planar, dec->known_ptrs, dec->known_coeffs,
+                                n_known, P, cur_qsimd, /*accumulate=*/true);
+        }
+    } else if (fk == UepFieldKind::Gf16) {
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            std::memcpy(dec->work_planar + p * P, body + p * q_wire, q_wire);
+            if (cur_qsimd > q_wire) {
+                std::memset(dec->work_planar + p * P + q_wire, 0, static_cast<size_t>(cur_qsimd - q_wire));
+            }
+        }
+        if (n_known > 0u) {
+            auto* c16 = reinterpret_cast<uint16_t*>(dec->known_coeffs);
+            for (uint32_t i = 0u; i < n_known; ++i) c16[i] = static_cast<uint16_t>(dec->known_coeffs[i]);
+            fused_dot_1dst_gf16(*dec->kt, dec->work_planar, dec->known_ptrs, c16,
+                                n_known, P, cur_qsimd, /*accumulate=*/true);
         }
     } else {
-        uint8_t rbytes[8]{};
-        store_le64(rbytes, mask_or_runs);
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            const uint32_t roff = rbytes[2u * r + 0u];
-            const uint32_t rlen = rbytes[2u * r + 1u];
-            if (rlen == 0u) continue;
-            if (roff + rlen > win_span || n_active + rlen > 256u) return SERVAL_STATUS_INVALID_ARGUMENT;
-            for (uint32_t k = 0u; k < rlen; ++k) {
-                dec->active_seqs[n_active++] = win_start + roff + k;
+        std::memcpy(dec->work_planar, body, q_wire);
+        if (cur_qsimd > q_wire) {
+            std::memset(dec->work_planar + q_wire, 0, static_cast<size_t>(cur_qsimd - q_wire));
+        }
+        if (n_known > 0u) {
+            const bool is_xor_row = (fk == UepFieldKind::Gf8Cauchy && gf8_row_label == 0u);
+            auto* c8 = reinterpret_cast<uint8_t*>(dec->known_coeffs);
+            if (!is_xor_row) {
+                for (uint32_t i = 0u; i < n_known; ++i) c8[i] = static_cast<uint8_t>(dec->known_coeffs[i]);
             }
+            fused_dot_1dst_gf8(*dec->kt, dec->work_planar, dec->known_ptrs, c8,
+                               n_known, cur_qsimd, /*accumulate=*/true, is_xor_row);
         }
     }
+    dec->work_prev_qsimd = cur_qsimd;
 
-    // If any referenced active column is already older than our retention floor and NOT in ring, drop stale equation
-    const uint64_t min_keep = (dec->highest_seq_seen > keep_span) ? (dec->highest_seq_seen - keep_span) : 0u;
-    for (uint32_t i = 0u; i < n_active; ++i) {
-        uint32_t rsl = 0u;
-        if (!ring_has_seq(dec, dec->active_seqs[i], rsl) && dec->active_seqs[i] < min_keep) {
-            return SERVAL_STATUS_OK;
+    if (n_unk == 0u) {
+        if (!is_slot_all_zero(fk, dec->work_planar, P, cur_qsimd)) {
+            dec->stats.inconsistent_rejected += 1u;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
         }
+        dec->stats.dependent_repairs += 1u;
+        return SERVAL_STATUS_DEPENDENT_REPAIR;
     }
 
-    // Unpack wire planes into `work_planar`
-    const size_t P = dec->layout.plane_stride;
-    std::memset(dec->work_planar, 0, dec->layout.slot_bytes);
-    const uint8_t* body = wire_data + kUepWireHeaderBytes;
-    std::memcpy(dec->work_planar + 0u * P, body + 0u * q_wire, q_wire);
-    std::memcpy(dec->work_planar + 1u * P, body + 1u * q_wire, q_wire);
-    std::memcpy(dec->work_planar + 2u * P, body + 2u * q_wire, q_wire);
-    std::memcpy(dec->work_planar + 3u * P, body + 3u * q_wire, q_wire);
-
-    uint16_t cur_qsimd = static_cast<uint16_t>(round_qwire_to_qsimd(q_wire, P));
     const uint32_t V = dec->layout.v_max;
     const uint32_t U = dec->layout.u_cap;
+    const bool is_h_scoped = (sub_mode != kUepSubAll);
     std::memset(dec->work_coeffs, 0, static_cast<size_t>(V) * sizeof(uint32_t));
 
-    // Subtract known sources and bind unknown variable slots
-    for (uint32_t i = 0u; i < n_active; ++i) {
-        const uint64_t s_seq = dec->active_seqs[i];
-        const uint32_t coef = uep_cauchy_coeff(dec->session_epoch, repair_ord, s_seq);
-        uint32_t rsl = 0u;
-        if (ring_has_seq(dec, s_seq, rsl)) {
-            const uint16_t sqs = static_cast<uint16_t>(round_qwire_to_qsimd(dec->ring_qwire[rsl], P));
-            if (sqs > cur_qsimd) cur_qsimd = sqs;
-            planar_mul_add_gf32(
-                *dec->kt,
-                dec->work_planar,
-                dec->ring_planar + static_cast<size_t>(rsl) * dec->layout.slot_bytes,
-                P,
-                coef,
-                cur_qsimd);
-        } else {
-            int32_t vi = find_var_slot(dec, s_seq);
-            if (vi < 0) {
-                for (uint32_t v = 0u; v < V; ++v) {
-                    if (dec->var_used[v] == 0u) {
-                        dec->var_used[v] = 1u;
-                        dec->var_seq[v] = s_seq;
-                        dec->var_piv[v] = -1;
-                        vi = static_cast<int32_t>(v);
-                        break;
-                    }
+    uint32_t n_newly_bound = 0u;
+    for (uint32_t i = 0u; i < n_unk; ++i) {
+        const uint64_t s_seq = dec->unk_seqs[i];
+        int32_t vi = find_var_slot(dec, s_seq);
+        if (vi < 0) {
+            for (uint32_t v = 0u; v < V; ++v) {
+                if (dec->var_used[v] == 0u) {
+                    dec->var_used[v] = 1u;
+                    dec->var_seq[v] = s_seq;
+                    dec->var_piv[v] = -1;
+                    dec->var_is_h[v] = is_h_scoped ? 1u : 0u;
+                    dec->active_vars_cnt += 1u;
+                    dec->newly_bound[n_newly_bound++] = static_cast<uint16_t>(v);
+                    vi = static_cast<int32_t>(v);
+                    break;
                 }
-                if (vi < 0) return SERVAL_STATUS_CAPACITY_EXCEEDED;
             }
-            dec->work_coeffs[vi] ^= coef;
+            if (vi < 0) {
+                for (uint32_t k = 0u; k < n_newly_bound; ++k) free_var_entry(dec, dec->newly_bound[k]);
+                return SERVAL_STATUS_CAPACITY_EXCEEDED;
+            }
+        } else if (is_h_scoped && dec->var_is_h[vi] == 0u) {
+            dec->var_is_h[vi] = 1u;
+            try_repivot_stage2_off_h(dec, static_cast<uint32_t>(vi));
         }
+        dec->work_coeffs[vi] ^= dec->unk_coeffs[i];
     }
 
-    // Eliminate existing pivots
-    for (uint32_t v = 0u; v < V; ++v) {
-        const uint32_t f = dec->work_coeffs[v];
-        if (f != 0u && dec->var_piv[v] >= 0) {
+    auto rollback_new_vars = [&]() noexcept {
+        for (uint32_t k = 0u; k < n_newly_bound; ++k) {
+            free_var_entry(dec, dec->newly_bound[k]);
+        }
+    };
+
+    bool row_still_xor = (fk == UepFieldKind::Gf8Cauchy && gf8_row_label == 0u);
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t v = 0u; v < V; ++v) {
+            const uint32_t f = dec->work_coeffs[v];
+            if (f == 0u || dec->var_piv[v] < 0) continue;
             const uint32_t pr = static_cast<uint32_t>(dec->var_piv[v]);
-            for (uint32_t u = 0u; u < V; ++u) {
-                dec->work_coeffs[u] ^= serval::gf32_mul(f, dec->piv_coeffs[pr * V + u]);
+            if (pass == 0u && dec->piv_stage[pr] != 1u) continue;
+            if (pass == 1u && dec->piv_stage[pr] == 1u) continue;
+
+            uint64_t* prm = piv_mask_row(dec, pr);
+            for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+                uint64_t w = prm[wi];
+                const uint32_t base = wi << 6u;
+                while (w != 0u) {
+                    const uint32_t u = base + serval::baseline_ctz64(w);
+                    w &= (w - 1ULL);
+                    const uint32_t prod = (dec->piv_is_xor[pr] != 0u)
+                                              ? f
+                                              : field_mul(fk, f, dec->piv_coeffs[pr * V + u]);
+                    dec->work_coeffs[u] ^= prod;
+                }
             }
-            if (dec->piv_qsimd[pr] > cur_qsimd) cur_qsimd = dec->piv_qsimd[pr];
-            planar_mul_add_gf32(
-                *dec->kt,
-                dec->work_planar,
-                dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes,
-                P,
-                f,
-                cur_qsimd);
+            row_still_xor = false;
+            ensure_slot_watermark(fk, dec->work_planar, P, cur_qsimd, dec->piv_qsimd[pr]);
+            slot_mul_add_1(fk, *dec->kt, dec->work_planar,
+                           dec->piv_planar + static_cast<size_t>(pr) * dec->layout.slot_bytes,
+                           P, f, dec->piv_qsimd[pr]);
         }
     }
 
-    int32_t lead_v = -1;
+    const int32_t lead_v = select_pivot_col_schur(dec, dec->work_coeffs, is_h_scoped);
+    if (lead_v < 0) {
+        rollback_new_vars();
+        if (!is_slot_all_zero(fk, dec->work_planar, P, cur_qsimd)) {
+            dec->stats.inconsistent_rejected += 1u;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
+        dec->stats.dependent_repairs += 1u;
+        return SERVAL_STATUS_DEPENDENT_REPAIR;
+    }
+
+    uint32_t work_nnz = 0u;
+    bool work_has_l = false;
     for (uint32_t v = 0u; v < V; ++v) {
         if (dec->work_coeffs[v] != 0u) {
-            lead_v = static_cast<int32_t>(v);
-            break;
+            ++work_nnz;
+            if (dec->var_is_h[v] == 0u) work_has_l = true;
         }
     }
-    if (lead_v < 0) {
-        return SERVAL_STATUS_OK;  // Dependent repair equation
+    if (work_nnz == 1u) {
+        const uint32_t lv = static_cast<uint32_t>(lead_v);
+        const uint64_t gseq = dec->var_seq[lv];
+        if (ring_slot_blocked_by_pin(dec, gseq) || dec->deliv_count >= dec->layout.deliv_cap) {
+            rollback_new_vars();
+            return SERVAL_STATUS_NEED_DRAIN;
+        }
+        const uint32_t cf = dec->work_coeffs[lv];
+        if (cf != 1u) {
+            slot_scale_inplace(fk, *dec->kt, dec->work_planar, P, field_inv(fk, cf), cur_qsimd);
+        }
+        size_t actual_b = 0u;
+        const bool chk_tier = ((dec->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u);
+        if (!validate_and_unpack_slot(fk, dec->work_planar, P, cur_qsimd,
+                                      dec->opts.packet_bytes, chk_tier,
+                                      nullptr, 0u, actual_b)) {
+            rollback_new_vars();
+            dec->stats.inconsistent_rejected += 1u;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
+
+        const uint8_t was_h = dec->var_is_h[lv];
+        const uint16_t rec_qw = static_cast<uint16_t>((2u + actual_b + unit_b - 1u) / unit_b);
+        const uint16_t rec_qs = static_cast<uint16_t>(round_qwire_to_qsimd(rec_qw, P));
+        const uint32_t rslot = static_cast<uint32_t>(gseq) & dec->layout.ring_mask;
+        uint8_t* dst_pl = dec->ring_planar + static_cast<size_t>(rslot) * dec->layout.slot_bytes;
+        const uint16_t clr_qs = std::max(rec_qs, dec->ring_qsimd[rslot]);
+        copy_slot_active(fk, dst_pl, dec->work_planar, P, rec_qs);
+        if (clr_qs > rec_qs) {
+            uint16_t tmp_q = rec_qs;
+            ensure_slot_watermark(fk, dst_pl, P, tmp_q, clr_qs);
+        }
+        dec->ring_seq[rslot] = gseq;
+        dec->ring_qwire[rslot] = rec_qw;
+        dec->ring_qsimd[rslot] = rec_qs;
+        dec->ring_state[rslot] = 1u;
+        enqueue_delivery(dec, gseq, rslot);
+        dec->stats.total_recoveries += 1u;
+        if (was_h != 0u || is_h_scoped) {
+            dec->stats.schur_h_early_recoveries += 1u;
+        }
+        return substitute_known_source_into_pivots(dec, lv, dst_pl, rec_qs);
     }
 
-    // Find a free pivot row slot
     int32_t free_r = -1;
     for (uint32_t r = 0u; r < U; ++r) {
         if (dec->piv_used[r] == 0u) {
@@ -1226,45 +2615,61 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         }
     }
     if (free_r < 0) {
+        rollback_new_vars();
         return SERVAL_STATUS_CAPACITY_EXCEEDED;
     }
 
     const uint32_t nr = static_cast<uint32_t>(free_r);
     const uint32_t lv = static_cast<uint32_t>(lead_v);
-    const uint32_t inv = serval::gf32_inv(dec->work_coeffs[lv]);
-    for (uint32_t u = 0u; u < V; ++u) {
-        dec->piv_coeffs[nr * V + u] = serval::gf32_mul(dec->work_coeffs[u], inv);
-    }
-    uint8_t* nr_pl = dec->piv_planar + static_cast<size_t>(nr) * dec->layout.slot_bytes;
-    std::memcpy(nr_pl, dec->work_planar, dec->layout.slot_bytes);
-    planar_scale_gf32(*dec->kt, nr_pl, P, inv, cur_qsimd);
+    const uint32_t lead_cf = dec->work_coeffs[lv];
+    const uint32_t inv = (lead_cf == 1u) ? 1u : field_inv(fk, lead_cf);
+
     dec->piv_used[nr] = 1u;
+    dec->active_pivots_cnt += 1u;
     dec->piv_lead[nr] = lead_v;
     dec->piv_qsimd[nr] = cur_qsimd;
+    dec->piv_stage[nr] = (is_h_scoped || !work_has_l) ? 1u : 2u;
+    dec->piv_is_xor[nr] = (row_still_xor && lead_cf == 1u) ? 1u : 0u;
     dec->var_piv[lv] = free_r;
 
-    // Back-reduce all existing pivot rows on column `lv` (maintaining full RREF!)
+    for (uint32_t u = 0u; u < V; ++u) {
+        if (dec->work_coeffs[u] != 0u) {
+            const uint32_t sc = (inv == 1u) ? dec->work_coeffs[u] : field_mul(fk, dec->work_coeffs[u], inv);
+            piv_set_coeff(dec, nr, u, sc);
+        }
+    }
+    uint8_t* nr_pl = dec->piv_planar + static_cast<size_t>(nr) * dec->layout.slot_bytes;
+    copy_slot_active(fk, nr_pl, dec->work_planar, P, cur_qsimd);
+    if (inv != 1u) {
+        slot_scale_inplace(fk, *dec->kt, nr_pl, P, inv, cur_qsimd);
+    }
+
+    // Back-reduce all existing pivot rows on column `lv` (maintaining 100% unconditional RREF!)
+    uint64_t* nrm = piv_mask_row(dec, nr);
     for (uint32_t r2 = 0u; r2 < U; ++r2) {
         if (r2 == nr || dec->piv_used[r2] == 0u) continue;
         const uint32_t f = dec->piv_coeffs[r2 * V + lv];
         if (f != 0u) {
-            for (uint32_t u = 0u; u < V; ++u) {
-                dec->piv_coeffs[r2 * V + u] ^= serval::gf32_mul(f, dec->piv_coeffs[nr * V + u]);
+            for (uint32_t wi = 0u; wi < dec->layout.v_words; ++wi) {
+                uint64_t w = nrm[wi];
+                const uint32_t base = wi << 6u;
+                while (w != 0u) {
+                    const uint32_t u = base + serval::baseline_ctz64(w);
+                    w &= (w - 1ULL);
+                    const uint32_t prod = (dec->piv_is_xor[nr] != 0u)
+                                              ? f
+                                              : field_mul(fk, f, dec->piv_coeffs[nr * V + u]);
+                    piv_set_coeff(dec, r2, u, dec->piv_coeffs[r2 * V + u] ^ prod);
+                }
             }
-            const uint16_t qm = std::max(dec->piv_qsimd[r2], cur_qsimd);
-            dec->piv_qsimd[r2] = qm;
-            planar_mul_add_gf32(
-                *dec->kt,
-                dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes,
-                nr_pl,
-                P,
-                f,
-                qm);
+            dec->piv_is_xor[r2] = 0u;
+            uint8_t* p2 = dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes;
+            ensure_slot_watermark(fk, p2, P, dec->piv_qsimd[r2], cur_qsimd);
+            slot_mul_add_1(fk, *dec->kt, p2, nr_pl, P, f, cur_qsimd);
         }
     }
 
-    harvest_determined_variables(dec);
-    return SERVAL_STATUS_OK;
+    return harvest_determined_variables(dec);
 }
 
 serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
@@ -1272,10 +2677,31 @@ serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
                                           uint8_t* out_data,
                                           size_t out_cap,
                                           size_t* out_bytes) noexcept {
-    if (dec == nullptr || dec->magic != kUepDecMagicTag || out_seq == nullptr || out_bytes == nullptr) {
+    if (dec == nullptr || dec->magic != kUepDecMagicTag ||
+        out_seq == nullptr || out_bytes == nullptr ||
+        (out_cap > 0u && out_data == nullptr)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    const uint32_t cap = dec->layout.v_max + 16u;
+    ByteSpan sp_ws{}, sp_seq{}, sp_len{}, sp_out{};
+    if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
+        !make_span(out_seq, sizeof(*out_seq), sp_seq) ||
+        !make_span(out_bytes, sizeof(*out_bytes), sp_len) ||
+        spans_overlap(sp_ws, sp_seq) ||
+        spans_overlap(sp_ws, sp_len) ||
+        spans_overlap(sp_seq, sp_len)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (out_cap > 0u) {
+        if (!make_span(out_data, out_cap, sp_out) ||
+            spans_overlap(sp_ws, sp_out) ||
+            spans_overlap(sp_seq, sp_out) ||
+            spans_overlap(sp_len, sp_out)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+    }
+
+    const uint32_t cap = dec->layout.deliv_cap;
+    const bool chk_tier = ((dec->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u);
     while (dec->deliv_count > 0u) {
         const uint64_t seq = dec->deliv_seq[dec->deliv_head];
         uint32_t rsl = 0u;
@@ -1286,20 +2712,25 @@ serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
         }
         const uint8_t* slot_pl = dec->ring_planar + static_cast<size_t>(rsl) * dec->layout.slot_bytes;
         size_t actual_len = 0u;
-        if (!unpack_planar_to_logical(slot_pl, dec->layout.plane_stride, dec->opts.packet_bytes, nullptr, 0u, actual_len)) {
+        if (!validate_and_unpack_slot(dec->layout.fk, slot_pl, dec->layout.plane_stride,
+                                      dec->ring_qsimd[rsl], dec->opts.packet_bytes, chk_tier,
+                                      nullptr, 0u, actual_len)) {
+            dec->ring_pinned[rsl] = 0u;
             dec->deliv_head = (dec->deliv_head + 1u) % cap;
             dec->deliv_count -= 1u;
             continue;
         }
-        if (out_data != nullptr && out_cap < actual_len) {
+        if (out_data == nullptr || out_cap < actual_len) {
+            *out_seq = seq;
+            *out_bytes = actual_len;
             return SERVAL_STATUS_INVALID_SIZE;
         }
-        if (out_data != nullptr) {
-            (void)unpack_planar_to_logical(
-                slot_pl, dec->layout.plane_stride, dec->opts.packet_bytes, out_data, out_cap, actual_len);
-        }
+        (void)validate_and_unpack_slot(dec->layout.fk, slot_pl, dec->layout.plane_stride,
+                                       dec->ring_qsimd[rsl], dec->opts.packet_bytes, chk_tier,
+                                       out_data, out_cap, actual_len);
         *out_seq = seq;
-        *out_bytes = (out_data != nullptr) ? actual_len : 0u;
+        *out_bytes = actual_len;
+        dec->ring_pinned[rsl] = 0u;
         dec->deliv_head = (dec->deliv_head + 1u) % cap;
         dec->deliv_count -= 1u;
         return SERVAL_STATUS_OK;
@@ -1308,8 +2739,10 @@ serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
     return SERVAL_STATUS_NEED_MORE_PACKETS;
 }
 
-
 #else  // !SERVAL_ENABLE_EXPERIMENTAL_V2
+
+uint32_t uep_test_cauchy_x_r(uint64_t, uint32_t) noexcept { return 0u; }
+UepDecoderStats uep_decoder_get_stats(const UepDecoder*) noexcept { return {}; }
 
 serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t*, size_t* out_bytes) noexcept {
     if (out_bytes != nullptr) *out_bytes = 0u;

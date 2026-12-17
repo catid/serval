@@ -10,16 +10,30 @@
 //       * `add_source` accepts any `data_bytes in [1 .. S_max]`; `pop_recovered`
 //         restores exact original `actual_bytes`.
 //       * Internal 64B-aligned planar stride (`P % 64 == 0`), 64B-clamped active
-//         row watermarks, and unpadded 4B-granular wire repairs.
-//   - Causal 2-Tier & 3-Tier Expanding-Generator-Submatrix UEP
-//     (`SERVAL_V2_LAW_UEP_2TIER_EGS`, `SERVAL_V2_LAW_UEP_3TIER_EGS`):
-//       * Optional 1-byte priority prefix (`SERVAL_V2_FLAG_UEP_PREFIX_TIER`:
-//         `data[0] in {0=H, 1=M, 2=L}`) or repair-time tier directive
-//         (`(repair_ord >> 56) & 0x3`: `0=auto`, `1=H-only`, `2=H+M`, `3=Full`).
-//       * 16-byte CRC-16/CCITT-authenticated wire header carrying `epoch8`,
-//         `q_wire16`, `win_span`, and exact 64-bit active column mask (`W <= 64`)
-//         or 4-run multi-cohort H-interval descriptor (`64 < W <= 256`).
-//   - Zero hot-path heap allocations, baseline-ISA pure, < 4 KiB stack frames,
+//         row watermarks, and unpadded wire repairs.
+//   - Causal Multi-Tier Expanding-Generator-Submatrix UEP Laws:
+//       * `SERVAL_V2_LAW_UEP_2TIER_EGS` (10u) / `SERVAL_V2_LAW_UEP_3TIER_EGS` (11u):
+//         GF(2^32) bijective + dyadic-paired Cauchy coordinates across 2^31 repairs.
+//       * `SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY` (12u):
+//         GF(2^8) (0x11D) Row-0-XOR Normalized Cauchy (`W <= 240`, `R <= 15` per
+//         frozen support) paired with a genuine 2-Stage Incremental H-First Schur Decoder.
+//       * `SERVAL_V2_LAW_UEP_GF16_CAUCHY` (13u):
+//         GF(2^16) 2-plane Cauchy UEP (`W <= 256`).
+//       * `SERVAL_V2_LAW_UEP_GF8_SR_COHORT` (14u):
+//         GF(2^8) (0x11D) self-reciprocal cyclic RS cohort profile (`g_4 = [01,38,CF,38,01]`,
+//         `g_6 = [01,25,6C,8E,6C,25,01]`, `W <= 240`).
+//         Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
+//         Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+//   - Repair-time 3-bit tier & scope directive (`(repair_ord >> 56) & 0x7`):
+//       `0 = law default`, `1 = H-only`, `2 = H+M`, `3 = Full`,
+//       `4 = scoped single latest H run`,
+//       `5 = scoped H (custom_span in bits 48..55, qwire_cap in bits 32..47)`,
+//       `6 = scoped H+M (custom_span in bits 48..55, qwire_cap in bits 32..47)`,
+//       `7 = scoped Full (custom_span in bits 48..55, qwire_cap in bits 32..47)`.
+//   - 16-byte CRC-16/CCITT error-checked wire header carrying mode+law family, `epoch8`,
+//     `q_wire16`, `win_span`, and canonical `All` / `Mask64` / `Runs4` / `AnchorMask48`
+//     active support descriptors.
+//   - Zero hot-path heap allocations, baseline-ISA pure, < 2 KiB stack frames,
 //     0 new C99 ABI symbol exports (98/98 SERVAL_1.0 preserved).
 
 #include <cstddef>
@@ -37,6 +51,31 @@ inline constexpr size_t kUepWireHeaderBytes = 16u;
 
 struct UepEncoder;
 struct UepDecoder;
+
+struct UepDecoderStats {
+    uint64_t early_out_zero_unknown = 0u;
+    uint64_t dependent_repairs = 0u;
+    uint64_t inconsistent_rejected = 0u;
+    uint64_t projected_vars = 0u;
+    uint64_t schur_h_early_recoveries = 0u;
+    uint64_t total_recoveries = 0u;
+    uint32_t active_vars = 0u;
+    uint32_t active_pivots = 0u;
+    uint32_t pending_deliveries = 0u;
+};
+
+[[nodiscard]] inline constexpr uint64_t uep_make_repair_ord(uint32_t ord31,
+                                                            uint32_t directive = 0u,
+                                                            uint8_t custom_span = 0u,
+                                                            uint16_t qwire_cap = 0u) noexcept {
+    return (static_cast<uint64_t>(directive & 0x7u) << 56u) |
+           (static_cast<uint64_t>(custom_span) << 48u) |
+           (static_cast<uint64_t>(qwire_cap) << 32u) |
+           static_cast<uint64_t>(ord31 & 0x7FFFFFFFu);
+}
+
+[[nodiscard]] uint32_t uep_test_cauchy_x_r(uint64_t session_epoch, uint32_t ord31) noexcept;
+[[nodiscard]] UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t* opts,
                                                           size_t* out_bytes) noexcept;

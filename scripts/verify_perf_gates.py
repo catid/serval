@@ -55,7 +55,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 FROZEN_MAX_NOISE_PCT = 5.0
 FROZEN_LOSS_CLIFF_MIN_RATIO = 0.70
-M2_DEC_MAX_STACK_BYTES_EXCLUSIVE = 4096  # Strictly < 4096 B (< 4 KiB)
+M2_DEC_MAX_STACK_BYTES_EXCLUSIVE = 2049  # Tightened R4-K08 bound: <= 2048 B (<= 2 KiB)
+UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE = 4096  # Strictly < 4096 B (< 4 KiB) on uep_stream.cpp
 EXPECTED_ABI_EXPORTS = 98
 DEFAULT_TEXT_MAX_BYTES = 4_600_000
 DEFAULT_RODATA_MAX_BYTES = 320_000
@@ -708,10 +709,18 @@ def check_build_dir(
     exports_n = parse_audit_isa_abi_count(proc_isa.stdout, EXPECTED_ABI_EXPORTS)
     notes.append(f"audit_isa.py clean ({exports_n}/{EXPECTED_ABI_EXPORTS} SERVAL_1.0 exports)")
 
-    # 2. Enforce M2-DEC stack frame < 4096 B
+    # 2. Enforce M2-DEC stack frame <= 2048 B and UEP stack frame < 4096 B (R4-K08, B15)
     su_files = sorted(build_dir.rglob("*m2_dec*.su"))
-    worst_stack, worst_fn = check_m2_dec_stack_usage(su_files, M2_DEC_MAX_STACK_BYTES_EXCLUSIVE)
-    notes.append(f"M2-DEC stack frame max={worst_stack} B < {M2_DEC_MAX_STACK_BYTES_EXCLUSIVE} B")
+    worst_stack, _worst_fn = check_m2_dec_stack_usage(su_files, M2_DEC_MAX_STACK_BYTES_EXCLUSIVE)
+    notes.append(f"M2-DEC stack frame max={worst_stack} B < {M2_DEC_MAX_STACK_BYTES_EXCLUSIVE} B (<= 2048 B)")
+
+    uep_su_files = sorted(build_dir.rglob("*uep_stream*.su"))
+    worst_uep_stack, _worst_uep_fn = check_m2_dec_stack_usage(
+        uep_su_files, UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE
+    )
+    notes.append(
+        f"UEP-STREAM stack frame max={worst_uep_stack} B < {UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE} B"
+    )
 
     # 3. Enforce .text / .rodata budgets on libserval.so
     so_candidates = sorted(p for p in build_dir.glob("libserval.so*") if not p.is_symlink() and p.is_file())
@@ -828,11 +837,25 @@ def check_results_dir(
 ) -> List[str]:
     notes: List[str] = []
     total_rows = 0
-    for fname, _keys, req_cols, _tput_cols in CANONICAL_CSV_SPECS:
+    for fname, key_cols, req_cols, tput_cols in CANONICAL_CSV_SPECS:
         cpath = results_dir / fname
         rows = load_csv_rows(cpath, req_cols)
         total_rows += len(rows)
+        seen_keys = set()
         for idx, r in enumerate(rows, 1):
+            rk = tuple((r.get(k) or "").strip() for k in key_cols)
+            if rk in seen_keys:
+                raise GateFailure(f"Duplicate key row {rk} at {fname} row {idx}")
+            seen_keys.add(rk)
+            for mc in tput_cols:
+                ms = (r.get(mc) or "").strip()
+                if ms:
+                    try:
+                        mv = float(ms)
+                    except ValueError as exc:
+                        raise GateFailure(f"Non-numeric metric {mc}={ms!r} at {fname} row {idx}") from exc
+                    if not math.isfinite(mv):
+                        raise GateFailure(f"Non-finite (NaN/Inf) metric {mc}={ms!r} at {fname} row {idx}")
             st = (r.get("status") or "").strip()
             if st.lower() in ("error", "oom", "fail", "failed", "corrupt", "mismatch"):
                 raise GateFailure(f"{fname} row {idx} has failure status={st!r}")
@@ -883,7 +906,12 @@ def compare_results_dirs(
     for fname, key_cols, req_cols, tput_cols in CANONICAL_CSV_SPECS:
         b_rows = load_csv_rows(base_dir / fname, req_cols)
         c_rows = load_csv_rows(cand_dir / fname, req_cols)
-        c_map = {tuple(r.get(k, "").strip() for k in key_cols): r for r in c_rows}
+        c_map: Dict[Tuple[str, ...], Dict[str, str]] = {}
+        for cr_item in c_rows:
+            ck = tuple((cr_item.get(k) or "").strip() for k in key_cols)
+            if ck in c_map:
+                raise GateFailure(f"Duplicate candidate row key {ck} in {fname}")
+            c_map[ck] = cr_item
         for br in b_rows:
             k = tuple(br.get(col, "").strip() for col in key_cols)
             if k not in c_map:
@@ -898,6 +926,8 @@ def compare_results_dirs(
                     raise GateFailure(f"Candidate blanked metric {metric} on row {k} in {fname}")
                 b_val = float(bs)
                 c_val = float(cs)
+                if not math.isfinite(b_val) or not math.isfinite(c_val):
+                    raise GateFailure(f"Non-finite metric {metric} on row {k} in {fname}: base={bs!r}, cand={cs!r}")
                 if b_val > 0.0:
                     floor = b_val * (1.0 - max_noise_pct / 100.0)
                     if c_val < floor:
@@ -1011,16 +1041,32 @@ def run_self_tests(repo_root: Path) -> List[str]:
             cp.write_text(txt08, encoding="utf-8")
         passed.append("08_missing_documented_caller_rejected")
 
-        # Case 9: Seeded M2-DEC stack frame >= 4096 B fails closed (4048 B passes)
+        # Case 9: Seeded M2-DEC stack frame > 2048 B and UEP stack >= 4096 B fail closed
         su_ok = Path(tmp) / "m2_dec_ok.su"
         su_bad = Path(tmp) / "m2_dec_bad.su"
-        su_ok.write_text("m2_dec.cpp:4234:10:fn\t4048\tstatic\n", encoding="utf-8")
-        su_bad.write_text("m2_dec.cpp:4234:10:fn\t4096\tstatic\n", encoding="utf-8")
-        w, _ = check_m2_dec_stack_usage([su_ok])
-        if w != 4048:
-            raise GateFailure(f"Expected 4048, got {w}")
-        expect_gate_failure("09_m2_stack_4096", lambda: check_m2_dec_stack_usage([su_bad]), "4096 B")
-        passed.append("09_m2_dec_stack_4096_rejected")
+        su_ok.write_text("m2_dec.cpp:1298:10:fn\t1872\tstatic\n", encoding="utf-8")
+        su_bad.write_text("m2_dec.cpp:4234:10:fn\t2064\tstatic\n", encoding="utf-8")
+        w, _ = check_m2_dec_stack_usage([su_ok], M2_DEC_MAX_STACK_BYTES_EXCLUSIVE)
+        if w != 1872:
+            raise GateFailure(f"Expected 1872, got {w}")
+        expect_gate_failure(
+            "09_m2_stack_2064",
+            lambda: check_m2_dec_stack_usage([su_bad], M2_DEC_MAX_STACK_BYTES_EXCLUSIVE),
+            "2064 B",
+        )
+        uep_ok = Path(tmp) / "uep_stream_ok.su"
+        uep_bad = Path(tmp) / "uep_stream_bad.su"
+        uep_ok.write_text("uep_stream.cpp:1176:10:fn\t1824\tdynamic,bounded\n", encoding="utf-8")
+        uep_bad.write_text("uep_stream.cpp:1176:10:fn\t4096\tstatic\n", encoding="utf-8")
+        wu, _ = check_m2_dec_stack_usage([uep_ok], UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE)
+        if wu != 1824:
+            raise GateFailure(f"Expected 1824, got {wu}")
+        expect_gate_failure(
+            "09b_uep_stack_4096",
+            lambda: check_m2_dec_stack_usage([uep_bad], UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE),
+            "4096 B",
+        )
+        passed.append("09_m2_dec_2048_and_uep_4096_stack_bounds_enforced")
 
         # Case 10: Seeded .text / .rodata budget or EP growth overflow fails closed
         base_sec = {".text": 4198899, ".rodata": 248320}
@@ -1121,6 +1167,21 @@ def run_self_tests(repo_root: Path) -> List[str]:
             "Throughput regression",
         )
         passed.append("16_loss_cliff_and_throughput_regression_rejected")
+
+        # Case 17: Seeded NaN metric and duplicate key row in candidate CSV fail closed
+        v2_csv = fix / "results/serval_v2_benchmarks.csv"
+        orig_v2_csv = v2_csv.read_text(encoding="utf-8")
+        v2_lines = orig_v2_csv.splitlines()
+        v2_csv.write_text("\n".join(v2_lines + [v2_lines[-1]]) + "\n", encoding="utf-8")
+        expect_gate_failure("17a_dup_csv_key", lambda: check_results_dir(fix / "results"), "Duplicate key row")
+        hdr_cols = v2_lines[0].split(",")
+        enc_idx = hdr_cols.index("enc_gbs")
+        nan_row = v2_lines[-1].split(",")
+        nan_row[enc_idx] = "nan"
+        v2_csv.write_text("\n".join(v2_lines[:-1] + [",".join(nan_row)]) + "\n", encoding="utf-8")
+        expect_gate_failure("17b_nan_csv_metric", lambda: check_results_dir(fix / "results"), "Non-finite")
+        v2_csv.write_text(orig_v2_csv, encoding="utf-8")
+        passed.append("17_duplicate_key_and_nan_csv_rejected")
 
     return passed
 

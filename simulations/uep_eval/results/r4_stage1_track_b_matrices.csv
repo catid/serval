@@ -1,0 +1,9 @@
+candidate,field,status,total_minors_checked,singular_minors,row0_xor,rodata_bytes,max_cohort_n,micro_enc_gbps,micro_dec_gbps,libserval_enc_gbps,libserval_dec_gbps,git_sha
+M0a_Round3_Matrix_A,GF(2^8)_0x11D,RETIRED_SINGULAR,20474,77,1,96,24,0.0,0.0,0.0,0.0,e7aec11bb6e7
+M0b_Round3_Matrix_B,GF(2^8)_0x11D,RETIRED_WT1_COL0,20474,399,1,96,24,0.0,0.0,0.0,0.0,e7aec11bb6e7
+M1_GF8_NormCauchy_XORRow0,GF(2^8)_0x11D,VALID_FULL_MDS,20474,0,1,3696,240,18.5663,15.38,11.9913,7.42884,e7aec11bb6e7
+M2_GF8_PreTab_4x24_RoData,GF(2^8)_0x11D,VALID_LOCKED_N24,20474,0,1,170112,24,18.5663,15.7119,11.9913,7.42884,e7aec11bb6e7
+M3_GF16_Cauchy,GF(2^16)_Tower,VALID_FULL_MDS,20474,0,0,0,32768,0.0,0.0,2.92307,2.38114,e7aec11bb6e7
+M4_GF32_ServalV2_ShiftedCauchy,GF(2^32)_LeanProved,VALID_FULL_MDS,20474,0,0,0,2147483647,0.0,0.0,1.95876,1.6634,e7aec11bb6e7
+SR4_JeffReid_SelfReciprocal_24p4,GF(2^8)_0x11D_SR_g4,VALID_FULL_MDS,20474,0,0,960,240,7.35556,0.0,9.68915,7.31643,e7aec11bb6e7
+SR6_JeffReid_SelfReciprocal_16p6,GF(2^8)_0x11D_SR_g6,VALID_FULL_MDS,74612,0,0,1440,240,0.0,0.0,5.87364,4.25269,e7aec11bb6e7

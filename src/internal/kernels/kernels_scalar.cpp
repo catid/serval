@@ -2578,6 +2578,9 @@ CHEETAH_NOINLINE void scalar_eval_subcoset_small_gf8_impl(uint8_t* dst,
         scalar_fft_gf8(dst, dst_stride, sub_log_n, z, byte_begin, byte_end);
         return;
     }
+    if (log_n == 0u || log_n > 8u || sub_log_n > log_n) {
+        return;
+    }
     uint8_t w_all[8]{};
     w_all[0] = z;
     for (uint32_t s = 0u; s + 1u < log_n; ++s) {

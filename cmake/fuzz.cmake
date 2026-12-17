@@ -453,6 +453,9 @@ endif()
 if(TARGET serval_fuzz_c)
     _serval_add_fuzzer(fuzz_c_api fuzz/fuzz_c_api.cpp serval_fuzz_c serval_fuzz_core)
     _serval_add_fuzzer(fuzz_v2_stream fuzz/fuzz_v2_stream.cpp serval_fuzz_c serval_fuzz_core)
+    target_compile_definitions(fuzz_v2_stream PRIVATE
+        SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+    )
 endif()
 
 # ----------------------------------------------------------------------------

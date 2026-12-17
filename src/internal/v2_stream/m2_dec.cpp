@@ -1063,7 +1063,7 @@ void evaluate_cache_for_repair(M2Decoder* dec,
             exp_ja += j_step;
             if (exp_ja >= 65535u) exp_ja -= 65535u;
         }
-        if (dec->cache_folded) {
+        if (dec->cache_folded && A <= 64u) {
             const uint8_t* f_ptrs[64];
             for (uint32_t a = 0u; a < A; ++a) {
                 f_ptrs[a] = cache_base + static_cast<size_t>(a * 5u + h_r) * S;
@@ -1246,88 +1246,6 @@ void cache_apply_patch_chunk(M2Decoder* dec,
             j0 = j1;
         }
         return;
-    }
-
-    if (all_same_stripe && stripe0 != dec->cache_mom_origin) {
-        shift_cache_moment_origin(dec, stripe0);
-    }
-
-    uint8_t* mom_dsts[6];
-    for (uint32_t i = 0u; i < m_mom; ++i) {
-        mom_dsts[i] = cache_slot_ptr(dec->cache_data, L + i, S);
-    }
-    const uint16_t h_cur = dec->cache_mom_origin;
-    bool all_gf8 = all_same_stripe;
-    if (!all_gf8) {
-        all_gf8 = true;
-        for (uint32_t j = 0u; j < cnt; ++j) {
-            const uint16_t z16 = static_cast<uint16_t>(
-                (static_cast<uint16_t>(seqs[j] & static_cast<uint64_t>(w_mask))) ^ h_cur);
-            if (z16 >= 256u) {
-                all_gf8 = false;
-                break;
-            }
-        }
-    }
-    if (all_gf8) {
-        uint8_t mom_mat8[6u * 64u];
-        for (uint32_t j = 0u; j < cnt; ++j) {
-            const uint8_t z_s = static_cast<uint8_t>(
-                ((seqs[j] & static_cast<uint64_t>(w_mask)) ^ h_cur) & 0xFFu);
-            uint8_t zp = 1u;
-            for (uint32_t i = 0u; i < m_mom; ++i) {
-                mom_mat8[i * cnt + j] = zp;
-                zp = serval::gf8_mul(zp, z_s);
-            }
-        }
-        dec->kt->matmul_gf8(mom_dsts, m_mom, ptrs, cnt, mom_mat8, 0u, S, /*accumulate=*/true);
-    } else {
-        uint16_t mom_mat16[6u * 64u];
-        for (uint32_t j = 0u; j < cnt; ++j) {
-            const uint16_t z_s = static_cast<uint16_t>(
-                (static_cast<uint16_t>(seqs[j] & static_cast<uint64_t>(w_mask))) ^ h_cur);
-            uint16_t zp = 1u;
-            for (uint32_t i = 0u; i < m_mom; ++i) {
-                mom_mat16[i * cnt + j] = zp;
-                zp = serval::gf16_mul_log(zp, z_s);
-            }
-        }
-        batch_matmul_gf16(*dec->kt, mom_dsts, m_mom, ptrs, cnt, mom_mat16, S, /*accumulate=*/true);
-    }
-
-    // 2. Bucket frequency-bin updates by bin_idx = seq % L (single modulo per seq!).
-    uint8_t bin_head[256];
-    uint8_t touched_bins[64];
-    uint32_t touched_cnt = 0u;
-    uint8_t next_idx[64];
-    uint16_t c16_arr[64];
-    uint64_t bin_seen[4] = {0u, 0u, 0u, 0u};
-
-    for (uint32_t j = 0u; j < cnt; ++j) {
-        const uint32_t bin = static_cast<uint32_t>(seqs[j] % static_cast<uint64_t>(L));
-        const uint32_t exp_idx = mod65535_u32(b_q * mod65535_u64(seqs[j]));
-        c16_arr[j] = tbl.exp_table[exp_idx];
-        if (!bit_test(bin_seen, bin)) {
-            bit_set(bin_seen, bin);
-            bin_head[bin] = 0xFFu;
-            touched_bins[touched_cnt++] = static_cast<uint8_t>(bin);
-        }
-        next_idx[j] = bin_head[bin];
-        bin_head[bin] = static_cast<uint8_t>(j);
-    }
-
-    for (uint32_t bi = 0u; bi < touched_cnt; ++bi) {
-        const uint32_t bin = touched_bins[bi];
-        const uint8_t* b_srcs[64];
-        uint16_t b_c16[64];
-        uint32_t b_cnt = 0u;
-        for (uint8_t idx = bin_head[bin]; idx != 0xFFu; idx = next_idx[idx]) {
-            b_srcs[b_cnt] = ptrs[idx];
-            b_c16[b_cnt] = c16_arr[idx];
-            ++b_cnt;
-        }
-        uint8_t* b_dst[1] = {cache_slot_ptr(dec->cache_data, bin, S)};
-        batch_matmul_gf16(*dec->kt, b_dst, 1u, b_srcs, b_cnt, b_c16, S, /*accumulate=*/true);
     }
 }
 
@@ -1521,160 +1439,154 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
     const auto& tbl_p = serval::gf16_log_exp_tables();
     uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L_p) * S;
 
-    uint64_t single_s[128];
+    uint64_t rem_paired = 0u;
+    uint64_t add_paired = 0u;
     uint32_t pair_n = 0u;
-    uint32_t single_n = 0u;
     uint32_t ri = 0u;
     uint32_t ai = 0u;
     while (ri < rem_cnt && ai < add_cnt) {
         const uint64_t sr = rem_seqs[ri];
         const uint64_t sa = add_seqs[ai];
-        if (sr + w64 == sa) {
-            rem_seqs[pair_n] = sr;
-            add_seqs[pair_n] = sa;
-            ++pair_n;
-            ++ri;
-            ++ai;
-        } else if (sr + w64 < sa) {
-            single_s[single_n++] = sr;
-            ++ri;
+        if (sa >= sr) {
+            const uint64_t delta = sa - sr;
+            if (delta == w64) {
+                rem_paired |= (uint64_t{1u} << ri);
+                add_paired |= (uint64_t{1u} << ai);
+                ++pair_n;
+                ++ri;
+                ++ai;
+            } else if (delta > w64) {
+                ++ri;
+            } else {
+                ++ai;
+            }
         } else {
-            single_s[single_n++] = sa;
             ++ai;
         }
     }
-    while (ri < rem_cnt) {
-        single_s[single_n++] = rem_seqs[ri++];
-    }
-    while (ai < add_cnt) {
-        single_s[single_n++] = add_seqs[ai++];
-    }
+    (void)pair_n;
 
-    // Shared <= 832 B staging union for folded pairs, unfolded pairs, and single-chunk pointers.
+    // Shared <= 416 B staging union for 16-pair folded/unfolded batches and 32-single pointer chunks.
     union {
         struct {
-            const uint8_t* srcs[64];
-            uint16_t c16[64];
-            uint8_t as[64];
-            uint8_t ks[64];
-            uint8_t z8[64];
+            const uint8_t* srcs[32];
+            uint16_t c16[32];
+            uint8_t as[32];
+            uint8_t ks[32];
+            uint8_t z8[32];
         } f;
         struct {
-            const uint8_t* srcs_a[32];
-            const uint8_t* srcs_b[32];
-            uint16_t c16_a[32];
-            uint16_t c16_b[32];
-            uint8_t bins_a[32];
-            uint8_t bins_b[32];
-            uint8_t z8[32];
+            const uint8_t* srcs_a[16];
+            const uint8_t* srcs_b[16];
+            uint16_t c16_a[16];
+            uint16_t c16_b[16];
+            uint8_t bins_a[16];
+            uint8_t bins_b[16];
+            uint8_t z8[16];
         } u;
-        const uint8_t* single_ptrs[64];
+        const uint8_t* single_ptrs[32];
     } stg;
 
     const uint32_t w_mod_L_p = dec->r4.w % L_p;
     const uint32_t b_q_w_p = mod65535_u32(b_q_p * (dec->r4.w % 65535u));
 
-    // Apply matched pairs stripe-by-stripe in chunks of <= 32 pairs (incremental step when
-    // consecutive, falling back to modulo on sparse jumps).
-    uint32_t pi = 0u;
-    while (pi < pair_n) {
+    // Apply matched pairs stripe-by-stripe in chunks of <= 16 pairs without mutating rem_seqs/add_seqs.
+    uint64_t rp_iter = rem_paired;
+    uint64_t ap_iter = add_paired;
+    while (rp_iter != 0u) {
+        const uint32_t r0 = ctz64_baseline(rp_iter);
         const uint16_t st = (dec->r4.w >= 256u)
-                                ? static_cast<uint16_t>((rem_seqs[pi] & static_cast<uint64_t>(w_mask_p)) & 0xFF00u)
+                                ? static_cast<uint16_t>((rem_seqs[r0] & static_cast<uint64_t>(w_mask_p)) & 0xFF00u)
                                 : 0u;
-        uint32_t pj = pi + 1u;
-        if (dec->r4.w >= 256u) {
-            while (pj < pair_n && (pj - pi) < 32u &&
-                   static_cast<uint16_t>((rem_seqs[pj] & static_cast<uint64_t>(w_mask_p)) & 0xFF00u) == st) {
-                ++pj;
-            }
-        } else {
-            pj = (pair_n - pi > 32u) ? (pi + 32u) : pair_n;
-        }
         if (st != dec->cache_mom_origin) {
             shift_cache_moment_origin(dec, st);
         }
-        const uint32_t run_p = pj - pi;
-        uint64_t prev_sa = rem_seqs[pi];
+        uint32_t run_p = 0u;
+        uint64_t prev_sa = rem_seqs[r0];
         uint32_t bina = static_cast<uint32_t>(prev_sa % static_cast<uint64_t>(L_p));
         uint32_t exp_a = mod65535_u32(b_q_p * mod65535_u64(prev_sa));
-        if (dec->cache_folded) {
-            for (uint32_t t = 0u; t < run_p; ++t) {
-                const uint64_t sa = rem_seqs[pi + t];
-                const uint64_t sb = add_seqs[pi + t];
-                if (t > 0u) {
-                    if (sa == prev_sa + 1u) {
-                        if (++bina == L_p) bina = 0u;
-                        exp_a += b_q_p;
-                        if (exp_a >= 65535u) exp_a -= 65535u;
-                    } else {
-                        bina = static_cast<uint32_t>(sa % static_cast<uint64_t>(L_p));
-                        exp_a = mod65535_u32(b_q_p * mod65535_u64(sa));
-                    }
-                    prev_sa = sa;
-                }
-                uint32_t binb = bina + w_mod_L_p;
-                if (binb >= L_p) binb -= L_p;
-                uint32_t exp_b = exp_a + b_q_w_p;
-                if (exp_b >= 65535u) exp_b -= 65535u;
-                const uint8_t z8 = static_cast<uint8_t>((sa & static_cast<uint64_t>(w_mask_p)) & 0xFFu);
-                stg.f.srcs[2u * t] = ring_slot_ptr(dec, ring_slot_fast(dec, sa));
-                stg.f.srcs[2u * t + 1u] = ring_slot_ptr(dec, ring_slot_fast(dec, sb));
-                stg.f.as[2u * t] = static_cast<uint8_t>(bina % A_p);
-                stg.f.ks[2u * t] = static_cast<uint8_t>(bina / A_p);
-                stg.f.as[2u * t + 1u] = static_cast<uint8_t>(binb % A_p);
-                stg.f.ks[2u * t + 1u] = static_cast<uint8_t>(binb / A_p);
-                stg.f.c16[2u * t] = tbl_p.exp_table[exp_a];
-                stg.f.c16[2u * t + 1u] = tbl_p.exp_table[exp_b];
-                stg.f.z8[2u * t] = z8;
-                stg.f.z8[2u * t + 1u] = z8;
+        while (rp_iter != 0u && run_p < 16u) {
+            const uint32_t r_idx = ctz64_baseline(rp_iter);
+            const uint32_t a_idx = ctz64_baseline(ap_iter);
+            const uint64_t sa = rem_seqs[r_idx];
+            if (dec->r4.w >= 256u &&
+                static_cast<uint16_t>((sa & static_cast<uint64_t>(w_mask_p)) & 0xFF00u) != st) {
+                break;
             }
+            rp_iter &= (rp_iter - 1ULL);
+            ap_iter &= (ap_iter - 1ULL);
+            const uint64_t sb = add_seqs[a_idx];
+            if (run_p > 0u) {
+                if (sa == prev_sa + 1u) {
+                    if (++bina == L_p) bina = 0u;
+                    exp_a += b_q_p;
+                    if (exp_a >= 65535u) exp_a -= 65535u;
+                } else {
+                    bina = static_cast<uint32_t>(sa % static_cast<uint64_t>(L_p));
+                    exp_a = mod65535_u32(b_q_p * mod65535_u64(sa));
+                }
+                prev_sa = sa;
+            }
+            uint32_t binb = bina + w_mod_L_p;
+            if (binb >= L_p) binb -= L_p;
+            uint32_t exp_b = exp_a + b_q_w_p;
+            if (exp_b >= 65535u) exp_b -= 65535u;
+            const uint8_t z8 = static_cast<uint8_t>((sa & static_cast<uint64_t>(w_mask_p)) & 0xFFu);
+            if (dec->cache_folded) {
+                stg.f.srcs[2u * run_p] = ring_slot_ptr(dec, ring_slot_fast(dec, sa));
+                stg.f.srcs[2u * run_p + 1u] = ring_slot_ptr(dec, ring_slot_fast(dec, sb));
+                stg.f.as[2u * run_p] = static_cast<uint8_t>(bina % A_p);
+                stg.f.ks[2u * run_p] = static_cast<uint8_t>(bina / A_p);
+                stg.f.as[2u * run_p + 1u] = static_cast<uint8_t>(binb % A_p);
+                stg.f.ks[2u * run_p + 1u] = static_cast<uint8_t>(binb / A_p);
+                stg.f.c16[2u * run_p] = tbl_p.exp_table[exp_a];
+                stg.f.c16[2u * run_p + 1u] = tbl_p.exp_table[exp_b];
+                stg.f.z8[2u * run_p] = z8;
+                stg.f.z8[2u * run_p + 1u] = z8;
+            } else {
+                stg.u.srcs_a[run_p] = ring_slot_ptr(dec, ring_slot_fast(dec, sa));
+                stg.u.srcs_b[run_p] = ring_slot_ptr(dec, ring_slot_fast(dec, sb));
+                stg.u.bins_a[run_p] = static_cast<uint8_t>(dec->cache_class_major ? ((bina % A_p) * 5u + (bina / A_p)) : bina);
+                stg.u.bins_b[run_p] = static_cast<uint8_t>(dec->cache_class_major ? ((binb % A_p) * 5u + (binb / A_p)) : binb);
+                stg.u.c16_a[run_p] = tbl_p.exp_table[exp_a];
+                stg.u.c16_b[run_p] = tbl_p.exp_table[exp_b];
+                stg.u.z8[run_p] = z8;
+            }
+            ++run_p;
+        }
+        if (dec->cache_folded) {
             dispatch_stream_m2_patch_folded_d5(dec->kt->isa, dec->cache_data, mom_base, dec->rho_pows,
                                                stg.f.srcs, stg.f.as, stg.f.ks, stg.f.c16,
                                                stg.f.z8, run_p, run_p * 2u, S);
         } else {
-            for (uint32_t t = 0u; t < run_p; ++t) {
-                const uint64_t sa = rem_seqs[pi + t];
-                const uint64_t sb = add_seqs[pi + t];
-                if (t > 0u) {
-                    if (sa == prev_sa + 1u) {
-                        if (++bina == L_p) bina = 0u;
-                        exp_a += b_q_p;
-                        if (exp_a >= 65535u) exp_a -= 65535u;
-                    } else {
-                        bina = static_cast<uint32_t>(sa % static_cast<uint64_t>(L_p));
-                        exp_a = mod65535_u32(b_q_p * mod65535_u64(sa));
-                    }
-                    prev_sa = sa;
-                }
-                uint32_t binb = bina + w_mod_L_p;
-                if (binb >= L_p) binb -= L_p;
-                uint32_t exp_b = exp_a + b_q_w_p;
-                if (exp_b >= 65535u) exp_b -= 65535u;
-                stg.u.srcs_a[t] = ring_slot_ptr(dec, ring_slot_fast(dec, sa));
-                stg.u.srcs_b[t] = ring_slot_ptr(dec, ring_slot_fast(dec, sb));
-                stg.u.bins_a[t] = static_cast<uint8_t>(dec->cache_class_major ? ((bina % A_p) * 5u + (bina / A_p)) : bina);
-                stg.u.bins_b[t] = static_cast<uint8_t>(dec->cache_class_major ? ((binb % A_p) * 5u + (binb / A_p)) : binb);
-                stg.u.c16_a[t] = tbl_p.exp_table[exp_a];
-                stg.u.c16_b[t] = tbl_p.exp_table[exp_b];
-                stg.u.z8[t] = static_cast<uint8_t>((sa & static_cast<uint64_t>(w_mask_p)) & 0xFFu);
-            }
             dispatch_stream_m2_patch_pair_unfolded(dec->kt->isa, dec->cache_data, mom_base,
                                                    stg.u.srcs_a, stg.u.srcs_b,
                                                    stg.u.bins_a, stg.u.bins_b,
                                                    stg.u.c16_a, stg.u.c16_b,
                                                    stg.u.z8, run_p, S);
         }
-        pi = pj;
     }
 
-    // Apply remaining unpaired singles in chunks of <= 64.
-    for (uint32_t si = 0u; si < single_n; si += 64u) {
-        const uint32_t sn = (single_n - si > 64u) ? 64u : (single_n - si);
-        for (uint32_t k = 0u; k < sn; ++k) {
-            stg.single_ptrs[k] = ring_slot_ptr(dec, ring_slot_fast(dec, single_s[si + k]));
+    // Compact remaining unpaired singles in-place inside rem_seqs / add_seqs and flush in <= 32 chunks.
+    auto flush_unpaired = [&](uint64_t* seq_arr, uint32_t total_n, uint64_t paired_mask) noexcept {
+        const uint64_t valid_m = (total_n >= 64u) ? ~0ULL : ((uint64_t{1u} << total_n) - 1ULL);
+        uint64_t um = (~paired_mask) & valid_m;
+        uint32_t un = 0u;
+        while (um != 0u) {
+            const uint32_t idx = ctz64_baseline(um);
+            um &= (um - 1ULL);
+            seq_arr[un++] = seq_arr[idx];
         }
-        cache_apply_patch_chunk(dec, q_r, single_s + si, stg.single_ptrs, sn);
-    }
+        for (uint32_t si = 0u; si < un; si += 32u) {
+            const uint32_t sn = (un - si > 32u) ? 32u : (un - si);
+            for (uint32_t k = 0u; k < sn; ++k) {
+                stg.single_ptrs[k] = ring_slot_ptr(dec, ring_slot_fast(dec, seq_arr[si + k]));
+            }
+            cache_apply_patch_chunk(dec, q_r, seq_arr + si, stg.single_ptrs, sn);
+        }
+    };
+    flush_unpaired(rem_seqs, rem_cnt, rem_paired);
+    flush_unpaired(add_seqs, add_cnt, add_paired);
     dec->cache_lo = win_start;
     dec->cache_hi = win_end;
 }
@@ -2279,12 +2191,12 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     // (flushed in 128-entry chunks) so insert_reduced_equation_tx stays < 4 KiB on GCC & Clang (-O3/-O0).
     union {
         struct {
-            const uint8_t* ptrs[128];
-            uint32_t c32[128];
+            const uint8_t* ptrs[64];
+            uint32_t c32[64];
         } down;
         struct {
-            uint8_t* ptrs[128];
-            uint32_t facs[128];
+            uint8_t* ptrs[64];
+            uint32_t facs[64];
         } up;
     } elim_stg;
 
@@ -2307,7 +2219,7 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                 elim_stg.down.ptrs[piv_cnt] = rhs_slot_ptr(dec, p);
                 elim_stg.down.c32[piv_cnt] = c;
                 ++piv_cnt;
-                if (piv_cnt == 128u) {
+                if (piv_cnt == 64u) {
                     batch_matmul_gf32_1dst(*dec->kt, in_rhs, elim_stg.down.ptrs, piv_cnt,
                                            elim_stg.down.c32, S, /*accumulate=*/true);
                     piv_cnt = 0u;
@@ -2519,8 +2431,8 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
         }
     }
 
-    uint16_t det_pivs[256];
-    uint32_t det_cnt = 0u;
+    uint64_t det_mask[kMaxUWords]{};
+    bool any_det = false;
     uint64_t maybe_gc_mask[kMaxVWords]{};
     bool any_maybe_gc = false;
 
@@ -2544,7 +2456,7 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                 elim_stg.up.ptrs[elim_cnt] = rhs_slot_ptr(dec, p);
                 elim_stg.up.facs[elim_cnt] = fac;
                 ++elim_cnt;
-                if (elim_cnt == 128u) {
+                if (elim_cnt == 64u) {
                     batch_matmul_gf32_1src(*dec->kt, elim_stg.up.ptrs, elim_cnt, in_rhs,
                                            elim_stg.up.facs, S, /*accumulate=*/true);
                     elim_cnt = 0u;
@@ -2581,7 +2493,8 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                     }
                 }
                 if (dec->piv_meta[p].free_nnz == 0u) {
-                    det_pivs[det_cnt++] = static_cast<uint16_t>(p);
+                    bit_set(det_mask, p);
+                    any_det = true;
                 }
             }
         }
@@ -2592,8 +2505,16 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
         }
     }
 
-    for (uint32_t i = 0u; i < det_cnt; ++i) {
-        harvest_one_determined_pivot(dec, det_pivs[i]);
+    if (any_det) {
+        for (uint32_t ui = 0u; ui < u_words; ++ui) {
+            uint64_t dm = det_mask[ui];
+            const uint32_t p_base = ui << 6u;
+            while (dm != 0u) {
+                const uint32_t p = p_base + ctz64_baseline(dm);
+                dm &= (dm - 1ULL);
+                harvest_one_determined_pivot(dec, static_cast<uint16_t>(p));
+            }
+        }
     }
 
     if (nnz_free == 1u) {
@@ -2710,8 +2631,7 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     uint32_t new_vars_needed = 0u;
     uint32_t total_unknowns = 0u;
 
-    uint16_t miss_off[512];
-    uint16_t miss_var[512];
+    uint32_t* const miss_packed = dec->scalar_scratch + 2u * v_max;
     bool cap_exceeded = false;
 
     auto record_missing = [&](uint64_t s) noexcept -> bool {
@@ -2724,8 +2644,8 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
             }
         }
         if (total_unknowns < v_max) {
-            miss_off[total_unknowns] = static_cast<uint16_t>(s - win_start);
-            miss_var[total_unknowns] = ev;
+            miss_packed[total_unknowns] =
+                (static_cast<uint32_t>(ev) << 16u) | static_cast<uint32_t>(s - win_start);
             ++total_unknowns;
             return true;
         }
@@ -2926,8 +2846,9 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     }
 
     for (uint32_t k = 0u; k < total_unknowns; ++k) {
-        const uint64_t s = win_start + static_cast<uint64_t>(miss_off[k]);
-        uint16_t v = miss_var[k];
+        const uint32_t mp = miss_packed[k];
+        const uint64_t s = win_start + static_cast<uint64_t>(mp & 0xFFFFu);
+        uint16_t v = static_cast<uint16_t>(mp >> 16u);
         if (v == kInvalidIdx) {
             v = alloc_free_var(dec, s);
             if (v == kInvalidIdx) {
@@ -3785,11 +3706,11 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
         const auto st_v = static_cast<VarState>(dec->var_meta[v].state);
         if (st_v == VarState::Free) {
             inc_sat_u32(dec->stats.late_free_sources);
-            uint8_t* dst_ptrs[256];
-            uint32_t coeffs[256];
+            uint8_t* dst_ptrs[64];
+            uint32_t coeffs[64];
             uint32_t cnt = 0u;
-            uint16_t det_pivs[256];
-            uint32_t det_cnt = 0u;
+            uint64_t det_mask[kMaxUWords]{};
+            bool any_det = false;
 
             uint64_t* cm = col_mask_ptr(dec, v);
             for (uint32_t ui = 0u; ui < dec->u_words; ++ui) {
@@ -3807,8 +3728,14 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
                     dst_ptrs[cnt] = rhs_slot_ptr(dec, p);
                     coeffs[cnt] = c;
                     ++cnt;
+                    if (cnt == 64u) {
+                        batch_matmul_gf32_1src(*dec->kt, dst_ptrs, cnt, data, coeffs, dec->coded_bytes,
+                                               /*accumulate=*/true);
+                        cnt = 0u;
+                    }
                     if (dec->piv_meta[p].free_nnz == 0u) {
-                        det_pivs[det_cnt++] = static_cast<uint16_t>(p);
+                        bit_set(det_mask, p);
+                        any_det = true;
                     }
                 }
             }
@@ -3819,8 +3746,16 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
 
             ring_store_if_not_older(dec, seq, data);
             free_var_slot(dec, v);
-            for (uint32_t i = 0u; i < det_cnt; ++i) {
-                harvest_one_determined_pivot(dec, det_pivs[i]);
+            if (any_det) {
+                for (uint32_t ui = 0u; ui < dec->u_words; ++ui) {
+                    uint64_t dm = det_mask[ui];
+                    const uint32_t p_base = ui << 6u;
+                    while (dm != 0u) {
+                        const uint32_t p = p_base + ctz64_baseline(dm);
+                        dm &= (dm - 1ULL);
+                        harvest_one_determined_pivot(dec, static_cast<uint16_t>(p));
+                    }
+                }
             }
             if (dec->delivery_count > 1u) {
                 sort_deliveries_by_seq(dec);
@@ -3932,7 +3867,9 @@ serval_status_t m2_decoder_add_repair(M2Decoder* dec,
     if (dec == nullptr || dec->magic != kM2DecMagic) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    if (wire_data == nullptr || newest_seq == std::numeric_limits<uint64_t>::max()) {
+    if (wire_data == nullptr ||
+        newest_seq == std::numeric_limits<uint64_t>::max() ||
+        repair_ord == std::numeric_limits<uint64_t>::max()) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (wire_bytes != static_cast<size_t>(dec->opts.packet_bytes)) {
@@ -4353,14 +4290,12 @@ uint32_t m2_decoder_project_expired(M2Decoder* dec) noexcept {
         }
         sel_row[v_exp] = 0u;
 
-        uint16_t det_pivs[256];
-        uint32_t det_cnt = 0u;
+        uint64_t det_mask[kMaxUWords]{};
+        bool any_det = false;
 
         if (any_others) {
-            packet_scale_gf32(*dec->kt, rhs_slot_ptr(dec, p_sel), rhs_slot_ptr(dec, p_sel),
-                              inv_c, S);
-            uint8_t* elim_dsts[256];
-            uint32_t elim_facs[256];
+            uint8_t* elim_dsts[64];
+            uint32_t elim_facs[64];
             uint32_t elim_cnt = 0u;
 
             for (uint32_t ui = 0u; ui < u_words; ++ui) {
@@ -4377,8 +4312,13 @@ uint32_t m2_decoder_project_expired(M2Decoder* dec) noexcept {
                     --dec->piv_meta[q].free_nnz;
 
                     elim_dsts[elim_cnt] = rhs_slot_ptr(dec, q);
-                    elim_facs[elim_cnt] = fac;
+                    elim_facs[elim_cnt] = serval::gf32_mul_log(fac, inv_c);
                     ++elim_cnt;
+                    if (elim_cnt == 64u) {
+                        batch_matmul_gf32_1src(*dec->kt, elim_dsts, elim_cnt, rhs_slot_ptr(dec, p_sel),
+                                               elim_facs, S, /*accumulate=*/true);
+                        elim_cnt = 0u;
+                    }
 
                     for (uint32_t wi = 0u; wi < v_words; ++wi) {
                         uint64_t sw = sel_other_mask[wi];
@@ -4404,12 +4344,15 @@ uint32_t m2_decoder_project_expired(M2Decoder* dec) noexcept {
                         }
                     }
                     if (dec->piv_meta[q].free_nnz == 0u) {
-                        det_pivs[det_cnt++] = static_cast<uint16_t>(q);
+                        bit_set(det_mask, q);
+                        any_det = true;
                     }
                 }
             }
-            batch_matmul_gf32_1src(*dec->kt, elim_dsts, elim_cnt, rhs_slot_ptr(dec, p_sel),
-                                   elim_facs, S, /*accumulate=*/true);
+            if (elim_cnt > 0u) {
+                batch_matmul_gf32_1src(*dec->kt, elim_dsts, elim_cnt, rhs_slot_ptr(dec, p_sel),
+                                       elim_facs, S, /*accumulate=*/true);
+            }
         }
 
         for (uint32_t wi = 0u; wi < v_words; ++wi) {
@@ -4445,8 +4388,16 @@ uint32_t m2_decoder_project_expired(M2Decoder* dec) noexcept {
             }
         }
 
-        for (uint32_t i = 0u; i < det_cnt; ++i) {
-            harvest_one_determined_pivot(dec, det_pivs[i]);
+        if (any_det) {
+            for (uint32_t ui = 0u; ui < u_words; ++ui) {
+                uint64_t dm = det_mask[ui];
+                const uint32_t p_base = ui << 6u;
+                while (dm != 0u) {
+                    const uint32_t q = p_base + ctz64_baseline(dm);
+                    dm &= (dm - 1ULL);
+                    harvest_one_determined_pivot(dec, static_cast<uint16_t>(q));
+                }
+            }
         }
     }
 

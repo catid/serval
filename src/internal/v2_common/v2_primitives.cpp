@@ -795,16 +795,24 @@ serval_status_t validate_stream_options(const serval_v2_options_t* opts,
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
     } else if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP) {
-        constexpr uint32_t kValidUepFlags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+        constexpr uint32_t kValidUepFlags =
+            SERVAL_V2_FLAG_UEP_PREFIX_TIER | SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK;
         if ((opts->flags & ~kValidUepFlags) != 0u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
+        const bool is_gf8_law =
+            (opts->coding_law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY ||
+             opts->coding_law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT);
         if (opts->coding_law != SERVAL_V2_LAW_DEFAULT &&
             opts->coding_law != SERVAL_V2_LAW_UEP_2TIER_EGS &&
-            opts->coding_law != SERVAL_V2_LAW_UEP_3TIER_EGS) {
+            opts->coding_law != SERVAL_V2_LAW_UEP_3TIER_EGS &&
+            opts->coding_law != SERVAL_V2_LAW_UEP_GF16_CAUCHY &&
+            !is_gf8_law) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        if (opts->w < 16u || opts->w > 256u) {
+        const uint32_t max_w = is_gf8_law ? 240u : 256u;
+        if (opts->w < 16u || opts->w > max_w) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
         if (opts->packet_bytes == 0u || opts->packet_bytes > 16384u) {
@@ -815,6 +823,9 @@ serval_status_t validate_stream_options(const serval_v2_options_t* opts,
             opts->reorder_capacity > 64u || opts->pending_capacity > 64u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
+#else
+        return SERVAL_STATUS_UNSUPPORTED;
+#endif
     } else {
         // STREAM_T32 (or experimental STREAM_T64)
         if (opts->flags != 0u) {
