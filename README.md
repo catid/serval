@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" alt="Serval logo" width="96" height="96" align="right">
+
 # Serval
 
 **Zero-dependency sliding-window streaming erasure coding for lossy networks — sub-microsecond repair emission, microsecond burst recovery, and up to 221 GB/s streaming throughput.**
