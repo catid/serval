@@ -1,0 +1,1214 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+# BSD-3-Clause License — see License.md.
+"""Fail-closed Performance Non-Regression, ISA/ABI/Stack & Spec-Anchor Gate for Serval.
+
+Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regression & Release Gates):
+  1. `--self-test`:
+       Runs 16 deterministic in-memory positive & negative self-tests proving seeded
+       instruction-count, paired-A/B throughput, M2-DEC stack-usage (>= 4096 B),
+       .text/.rodata budget, 98-symbol SERVAL_1.0 ABI, banned 0x11B / block-fountain /
+       exception / RTTI symbols, hot-path heap allocations, dead v2_stream kernel-dispatch
+       slots, nullptr KernelTable bindings, missing documented-engine callers, deleted CSV
+       rows, unverified CSV rows, >5% CSV regressions, and <0.70x L99 loss cliffs all
+       FAIL CLOSED.
+  2. `--check-source [repo_root]`:
+       Enforces AGENTS.md Repo Spec Anchor synchronization, 0 banned symbols / exceptions /
+       RTTI, 0 hot-path heap allocations in SIMD leaves & v2 streaming engines, 0 nullptr
+       slots across all 8 ISA 51-slot KernelTable initializers, 0 dead dispatch_* slots in
+       v2_stream_kernels_dispatch.hpp, and >= 1 non-test production caller in src/ for
+       every documented engine & fastpath.
+  3. `--check-build <build_dir>` (and optional `--baseline-build <base_dir>`):
+       - Invokes `tests/audit_isa.py --build-dir <build_dir> --hooks-off --require-shared --check-linked-elfs`
+         and verifies `98/98` `SERVAL_1.0` exports.
+       - Enforces `-fstack-usage < 4,096 B` across every function in `*m2_dec*.su`.
+       - Enforces `.text` and `.rodata` section budgets on `libserval.so` (and 0-byte EP growth
+         vs `--baseline-build` when `SERVAL_ENABLE_EXPERIMENTAL_V2=OFF`).
+       - Enforces user-space instruction parity on EP v1 & v2 (`R4`, `M2-DEC`, `T32`):
+         * Static ELF `objdump -d` disassembled instruction-count parity across EP v1/v2 TUs
+           vs `--baseline-build` (`<= --max-insn-drift-pct`), AND
+         * Dynamic `perf stat -e instructions:u -x,` parity when Linux PMU access is open
+           (`perf_event_paranoid <= 2`, or required via `--require-pmu`).
+       - Runs paired interleaved ABBA throughput comparison on `bench_serval_v2` (`r4`, `m2`, `t32`)
+         when `--baseline-build` and `--run-ab` are supplied (`<= --ab-max-regression-pct`, 95% CI).
+  4. `--results-dir <dir>` / `--baseline-dir <base> --candidate-dir <cand>`:
+       Validates canonical `results/*.csv` schemas, `100%` `verified == 1`, loss-cliff
+       non-collapse (`L99 >= 0.70 * L5` and `L99 >= 0.70 * L50`), ratchet-only row
+       preservation (`0` deleted rows), and `<= 5.0%` noise band vs pinned baseline CSVs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+FROZEN_MAX_NOISE_PCT = 5.0
+FROZEN_LOSS_CLIFF_MIN_RATIO = 0.70
+M2_DEC_MAX_STACK_BYTES_EXCLUSIVE = 4096  # Strictly < 4096 B (< 4 KiB)
+EXPECTED_ABI_EXPORTS = 98
+DEFAULT_TEXT_MAX_BYTES = 4_600_000
+DEFAULT_RODATA_MAX_BYTES = 320_000
+DEFAULT_MAX_INSN_DRIFT_PCT = 0.5
+DEFAULT_AB_MAX_REGRESSION_PCT = 2.0
+
+CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = (
+    (
+        "serval_v2_benchmarks.csv",
+        ("suite", "isa", "K", "W", "S", "loss", "reorder", "cadence", "burst"),
+        ("suite", "isa", "S", "verified"),
+        ("enc_gbs", "dec_gbs"),
+    ),
+    (
+        "serval_stream_m2_progressive.csv",
+        ("isa", "W", "S", "repair_rate_pct", "output_copy_mode"),
+        ("isa", "W", "S", "repair_rate_pct", "add_src_gbps", "emit_rep_gbps", "uniform_dec_gbps", "verified"),
+        ("add_src_gbps", "emit_rep_gbps", "uniform_dec_gbps", "staggered_dec_gbps"),
+    ),
+    (
+        "serval_stream_m2_bursts.csv",
+        ("isa", "W", "S", "repair_rate_pct", "burst_e", "output_copy_mode"),
+        ("isa", "W", "S", "repair_rate_pct", "burst_e", "status", "decode_gbps", "verified"),
+        ("decode_gbps",),
+    ),
+    (
+        "serval_mode2_vs_cauchy.csv",
+        ("isa", "threads", "W", "S", "repair_rate_pct", "loss_pattern", "loss_param", "placement", "output_copy_mode"),
+        ("isa", "threads", "W", "S", "encode_gbps", "decode_gbps", "verified"),
+        ("encode_gbps", "decode_gbps"),
+    ),
+    (
+        "serval_stream_m1_recovery.csv",
+        ("isa", "K", "S", "pattern", "e0", "max_coord"),
+        ("isa", "K", "S", "pattern", "dec_gbps", "verified"),
+        ("dec_gbps",),
+    ),
+    (
+        "serval_stream_m1_repair_gen.csv",
+        ("isa", "K", "S", "tier_label"),
+        ("isa", "K", "S", "tier_label", "seq_single_gbps", "seq_batch_gbps", "verified"),
+        ("seq_single_gbps", "seq_batch_gbps", "rand_single_gbps"),
+    ),
+    (
+        "serval_stream_m1_setup.csv",
+        ("isa", "threads", "K", "S"),
+        ("isa", "threads", "K", "S", "bulk_gbps", "prog_total_gbps", "verified"),
+        ("bulk_gbps", "prog_total_gbps"),
+    ),
+    (
+        "serval_ttfr.csv",
+        ("isa", "K", "S"),
+        ("isa", "K", "S", "speedup", "verified"),
+        ("speedup",),
+    ),
+    (
+        "serval_diode.csv",
+        ("isa", "role", "threads", "scale_mode", "K", "S", "scenario", "start_coord", "batch_or_e0", "placement"),
+        ("isa", "role", "threads", "K", "S", "steady_gbps", "sustained_gbps", "verified"),
+        ("steady_gbps", "sustained_gbps"),
+    ),
+    (
+        "serval_horizon.csv",
+        ("isa", "kind", "K", "S", "loss_pct", "e0", "max_packet_id"),
+        ("isa", "kind", "K", "S", "decode_gbps", "verified"),
+        ("decode_gbps",),
+    ),
+    (
+        "serval_scalar_portability.csv",
+        ("suite", "isa", "threads", "K_or_W", "S", "param"),
+        ("suite", "isa", "K_or_W", "S", "encode_gbps", "decode_gbps", "verified"),
+        ("encode_gbps", "decode_gbps"),
+    ),
+    (
+        "next_wave_highlights.csv",
+        ("feature", "subpath", "codec", "isa", "threads", "placement", "K_or_W", "S", "param", "op"),
+        ("feature", "subpath", "codec", "isa", "K_or_W", "S", "param", "op", "verified"),
+        ("encode_gbps", "decode_gbps", "throughput_metric"),
+    ),
+    (
+        "wave_d_r2_highlights.csv",
+        ("feature", "label"),
+        ("feature", "label", "primary_metric", "verified"),
+        ("primary_metric",),
+    ),
+)
+
+BANNED_V2_0X11B_RE = re.compile(r"\b0[xX]0*11[bB](?:[uUlL]+)?\b")
+BANNED_FOUNTAIN_RE = re.compile(
+    r"\b(?:mode1_fountain|fountain_block_encode|fountain_block_decode|lt_luby_degree_sample)\b"
+)
+BANNED_EXC_RTTI_RE = re.compile(r"\b(?:throw|try|catch|dynamic_cast|typeid)\b")
+
+HOT_ALLOC_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    (
+        "C heap allocation",
+        re.compile(r"\b(?:malloc|calloc|realloc|aligned_alloc|posix_memalign|_aligned_malloc)\s*\("),
+    ),
+    ("C++ operator new", re.compile(r"\bnew\s+(?!\()([a-zA-Z_][a-zA-Z0-9_:<>*\s]*)\b")),
+    (
+        "STL dynamic container growth",
+        re.compile(r"\.(?:resize|reserve|push_back|emplace_back|assign)\s*\("),
+    ),
+    ("std::make_unique / make_shared", re.compile(r"\bstd::make_(?:unique|shared)\b")),
+)
+
+EP_OBJECT_SUFFIXES: Tuple[str, ...] = (
+    "src/internal/stream/stream_encoder.cpp.o",
+    "src/internal/stream/stream_decoder.cpp.o",
+    "src/internal/kernels/kernels_avx512_gfni.cpp.o",
+    "src/internal/v2_stream/r4_stream.cpp.o",
+    "src/internal/v2_stream/m2_dec.cpp.o",
+    "src/internal/v2_stream/t32_stream.cpp.o",
+    "src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp.o",
+)
+
+
+class GateFailure(RuntimeError):
+    """Raised when any fail-closed verification check fails."""
+
+
+# ---------------------------------------------------------------------------
+# 1. C/C++ Comment, String & `#if 0` Stripping
+# ---------------------------------------------------------------------------
+
+
+def strip_comments_and_strings(src: str) -> str:
+    """Replace C/C++ comments and string/char literals with spaces, preserving newlines."""
+    out: List[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    out.append("\n" if src[i + 1] == "\n" else "  ")
+                    i += 2
+                    continue
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == quote:
+                    break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def strip_if0_blocks(code: str) -> str:
+    """Blank out `#if 0 ... #endif` blocks while keeping line numbers intact."""
+    lines = code.splitlines(keepends=True)
+    out: List[str] = []
+    depth = 0
+    if0_depth: Optional[int] = None
+    if_re = re.compile(r"^\s*#\s*(if|ifdef|ifndef)\b(.*)$")
+    elif_else_re = re.compile(r"^\s*#\s*(elif|else)\b")
+    endif_re = re.compile(r"^\s*#\s*endif\b")
+    for line in lines:
+        m_if = if_re.match(line)
+        if m_if:
+            depth += 1
+            if if0_depth is None and m_if.group(1) == "if" and m_if.group(2).strip() == "0":
+                if0_depth = depth
+        elif if0_depth is not None and depth == if0_depth and elif_else_re.match(line):
+            # Conservative: `#if 0 ... #else` restores active code on `#else`
+            if line.lstrip().startswith("#") and re.match(r"^\s*#\s*else\b", line):
+                if0_depth = None
+                out.append("\n" if line.endswith("\n") else "")
+                continue
+        elif endif_re.match(line):
+            if if0_depth is not None and depth == if0_depth:
+                if0_depth = None
+                depth -= 1
+                out.append("\n" if line.endswith("\n") else "")
+                continue
+            if depth > 0:
+                depth -= 1
+        if if0_depth is not None:
+            out.append("\n" if line.endswith("\n") else "")
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+def clean_cpp_source(raw: str) -> str:
+    return strip_if0_blocks(strip_comments_and_strings(raw))
+
+
+# ---------------------------------------------------------------------------
+# 2. Source Spec-Anchor Audit (`--check-source`)
+# ---------------------------------------------------------------------------
+
+
+def check_source_tree(repo_root: Path) -> List[str]:
+    """Verify AGENTS.md Spec Anchor, banned symbols, zero hot allocs, and kernel callers."""
+    notes: List[str] = []
+    agents_md = repo_root / "AGENTS.md"
+    if not agents_md.is_file():
+        raise GateFailure(f"Missing AGENTS.md at {agents_md}")
+    agents_txt = agents_md.read_text(encoding="utf-8")
+    required_anchor_tokens = (
+        "### Repo Spec Anchor",
+        "Core Invariants:",
+        "Banned Regressions:",
+        "Primary Floors:",
+        "0x11D",
+        "98",
+        "SERVAL_1.0",
+        "### Mandatory Anti-Regression Rules",
+        "1. **Machine-Checked Spec Anchor:**",
+        "2. **Fail-Closed Pre-Push Gates",
+        "3. **No Zero-Payload Pivots",
+        "4. **Separation of Powers",
+        "5. **Hard Stop-and-Ask on Tradeoffs",
+    )
+    for tok in required_anchor_tokens:
+        if tok not in agents_txt:
+            raise GateFailure(f"AGENTS.md missing required Spec Anchor token: {tok!r}")
+    notes.append("AGENTS.md Spec Anchor & 5 Mandatory Rules verified")
+
+    inc_dir = repo_root / "include"
+    src_dir = repo_root / "src"
+    if not inc_dir.is_dir() or not src_dir.is_dir():
+        raise GateFailure(f"Missing include/ or src/ under {repo_root}")
+
+    cpp_files = sorted(
+        p for p in list(inc_dir.rglob("*")) + list(src_dir.rglob("*"))
+        if p.is_file() and p.suffix in (".h", ".hpp", ".c", ".cpp")
+    )
+    if not cpp_files:
+        raise GateFailure("No C/C++ files found under include/ or src/")
+
+    cleaned: Dict[Path, str] = {}
+    for p in cpp_files:
+        rel = p.relative_to(repo_root).as_posix()
+        code = clean_cpp_source(p.read_text(encoding="utf-8"))
+        cleaned[p] = code
+
+        # 1. Zero block-fountain reintroductions anywhere in include/ or src/
+        m_fountain = BANNED_FOUNTAIN_RE.search(code)
+        if m_fountain:
+            raise GateFailure(f"Banned block-fountain symbol {m_fountain.group(0)!r} in {rel}")
+
+        # 2. Zero C++ exceptions or RTTI tokens anywhere in include/ or src/
+        m_exc = BANNED_EXC_RTTI_RE.search(code)
+        if m_exc:
+            raise GateFailure(f"Banned exception/RTTI token {m_exc.group(0)!r} in {rel}")
+
+        # 3. Zero 0x11B polynomial literals in v2 sources/headers or serval_c.h
+        if rel.startswith("src/internal/v2_") or rel in ("src/serval_v2_c.cpp", "include/serval/serval_c.h"):
+            m_11b = BANNED_V2_0X11B_RE.search(code)
+            if m_11b:
+                raise GateFailure(f"Banned 0x11B polynomial literal {m_11b.group(0)!r} in {rel}")
+
+        # 4. Zero hot-path heap allocations in SIMD leaves and v2 streaming engines
+        is_hot_leaf = (
+            rel.startswith("src/internal/kernels/kernels_")
+            or rel.startswith("src/internal/core/fwht_")
+            or rel.startswith("src/internal/v2_stream/")
+        )
+        if is_hot_leaf and p.suffix == ".cpp":
+            for label, pat in HOT_ALLOC_PATTERNS:
+                m_alloc = pat.search(code)
+                if m_alloc:
+                    raise GateFailure(
+                        f"Hot-path allocation ({label}: {m_alloc.group(0).strip()!r}) in {rel}"
+                    )
+
+    # 5. Verify all 51 KernelTable slots have 0 nullptr bindings across all 8 ISA TUs
+    kh_path = repo_root / "src/internal/kernels/kernels.hpp"
+    if not kh_path.is_file():
+        raise GateFailure("Missing src/internal/kernels/kernels.hpp")
+    kh_clean = cleaned[kh_path]
+    kt_slots = [s for s in re.findall(r"\bX\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)", kh_clean) if s != "slot"]
+    if len(kt_slots) < 51:
+        raise GateFailure(f"Expected >= 51 KernelTable slots in kernels.hpp, found {len(kt_slots)}")
+    isa_kernel_tus = sorted((repo_root / "src/internal/kernels").glob("kernels_*.cpp"))
+    isa_table_tus = [p for p in isa_kernel_tus if p.name != "kernels_dispatch.cpp"]
+    if len(isa_table_tus) < 8:
+        raise GateFailure(f"Expected 8 ISA kernel TUs, found {len(isa_table_tus)}")
+    for p in isa_table_tus:
+        rel = p.relative_to(repo_root).as_posix()
+        code = cleaned[p]
+        m_tbl = re.search(r"constexpr\s+KernelTable\s+[a-zA-Z0-9_]+\s*\{([^}]*)\}", code, re.DOTALL)
+        if not m_tbl:
+            raise GateFailure(f"Missing constexpr KernelTable initializer in {rel}")
+        if re.search(r"\b(?:nullptr|NULL)\b", m_tbl.group(1)):
+            raise GateFailure(f"Nullptr slot binding inside KernelTable initializer in {rel}")
+
+    # 6. Verify 0 dead dispatch_* slots in v2_stream_kernels_dispatch.hpp
+    v2_disp_hdr = repo_root / "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp"
+    if not v2_disp_hdr.is_file():
+        raise GateFailure("Missing src/internal/v2_stream/v2_stream_kernels_dispatch.hpp")
+    dispatch_fns = re.findall(
+        r"\bstatic\s+inline\s+void\s+(dispatch_[a-zA-Z0-9_]+)\s*\(",
+        cleaned[v2_disp_hdr],
+    )
+    if not dispatch_fns:
+        raise GateFailure("No dispatch_* functions parsed in v2_stream_kernels_dispatch.hpp")
+    non_disp_srcs = [
+        code for p, code in cleaned.items()
+        if p.is_relative_to(src_dir)
+        and p.suffix == ".cpp"
+        and p.name != "v2_stream_dispatch.cpp"
+    ]
+    for fn in dispatch_fns:
+        call_re = re.compile(r"\b" + re.escape(fn) + r"\s*\(")
+        if not any(call_re.search(c) for c in non_disp_srcs):
+            raise GateFailure(f"Dead v2_stream kernel dispatch slot with 0 production callers: {fn}")
+
+    # 7. Verify >= 1 non-test production caller in src/ for every documented engine & fastpath
+    all_src_cpp = "\n".join(
+        code for p, code in cleaned.items() if p.is_relative_to(src_dir) and p.suffix == ".cpp"
+    )
+    required_callers: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+        ("v1 StreamEncoder", re.compile(r"\bStreamEncoder\b")),
+        ("v1 StreamDecoder", re.compile(r"\bStreamDecoder\b")),
+        ("v2 M2-DEC create", re.compile(r"\bm2_decoder_create\s*\(")),
+        ("v2 M2-DEC add_repair", re.compile(r"\bm2_decoder_add_repair\s*\(")),
+        ("v2 R4/stream encoder_emit_repair", re.compile(r"\bencoder_emit_repair\s*\(")),
+        ("v2 T32 t32_encoder_emit_repair", re.compile(r"\bt32_encoder_emit_repair\s*\(")),
+        ("v2 T64 t64_encoder_emit_repair", re.compile(r"\bt64_encoder_emit_repair\s*\(")),
+        ("v2 planar SIMD packet_mul_add_gf32", re.compile(r"\bpacket_mul_add_gf32\s*\(")),
+        ("v2 R4 moments r4_row_moments", re.compile(r"\br4_row_moments\s*\(")),
+        ("v1 GF32 row SIMD fastpath", re.compile(r"(?:\.|->)mac4_rows_gf32\b")),
+    )
+    for label, pat in required_callers:
+        if not pat.search(all_src_cpp):
+            raise GateFailure(f"Documented engine/fastpath has 0 production callers in src/: {label}")
+
+    notes.append(
+        f"Source clean ({len(cpp_files)} files, {len(isa_table_tus)} ISA tables x {len(kt_slots)} slots, "
+        f"{len(dispatch_fns)}/19+ v2 dispatch slots live)"
+    )
+    return notes
+
+
+# ---------------------------------------------------------------------------
+# 3. Stack Usage, ELF Sections, Instruction Parity & Paired A/B (`--check-build`)
+# ---------------------------------------------------------------------------
+
+
+def parse_su_lines(su_text: str, source_label: str = "<su>") -> List[Tuple[str, int, str]]:
+    """Parse GCC/Clang `-fstack-usage` `.su` output into `(func_loc, frame_bytes, qualifier)`."""
+    entries: List[Tuple[str, int, str]] = []
+    for lineno, raw in enumerate(su_text.splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 3:
+            raise GateFailure(f"Malformed .su entry at {source_label}:{lineno}: {raw!r}")
+        func_loc = parts[0]
+        try:
+            frame_bytes = int(parts[1].strip())
+        except ValueError as exc:
+            raise GateFailure(f"Invalid stack byte count at {source_label}:{lineno}: {parts[1]!r}") from exc
+        qual = parts[2].strip()
+        entries.append((func_loc, frame_bytes, qual))
+    return entries
+
+
+def check_m2_dec_stack_usage(
+    su_files: Sequence[Path],
+    max_bytes_exclusive: int = M2_DEC_MAX_STACK_BYTES_EXCLUSIVE,
+) -> Tuple[int, str]:
+    """Fail closed if no m2_dec `.su` file exists or any function has stack >= max_bytes_exclusive."""
+    if not su_files:
+        raise GateFailure(
+            "No *m2_dec*.su stack-usage file found in build directory (compile with -fstack-usage)"
+        )
+    worst_bytes = -1
+    worst_fn = ""
+    total_fns = 0
+    for su in su_files:
+        entries = parse_su_lines(su.read_text(encoding="utf-8", errors="replace"), str(su))
+        for fn, b, qual in entries:
+            total_fns += 1
+            if "unbounded" in qual:
+                raise GateFailure(f"Unbounded dynamic stack allocation in M2-DEC: {fn} ({b} B, {qual})")
+            if b >= max_bytes_exclusive:
+                raise GateFailure(
+                    f"M2-DEC stack frame {b} B >= {max_bytes_exclusive} B limit (< 4 KiB) in {fn}"
+                )
+            if b > worst_bytes:
+                worst_bytes = b
+                worst_fn = fn
+    if total_fns == 0:
+        raise GateFailure("M2-DEC .su file(s) contained 0 parsed functions")
+    return worst_bytes, worst_fn
+
+
+def parse_elf_sections_size_a(size_output: str) -> Dict[str, int]:
+    """Parse `size -A` output into `{section_name: size_bytes}`."""
+    secs: Dict[str, int] = {}
+    for raw in size_output.splitlines():
+        parts = raw.split()
+        if len(parts) >= 2 and parts[0].startswith("."):
+            try:
+                secs[parts[0]] = int(parts[1])
+            except ValueError:
+                continue
+    return secs
+
+
+def check_section_budgets(
+    secs: Dict[str, int],
+    max_text: int = DEFAULT_TEXT_MAX_BYTES,
+    max_rodata: int = DEFAULT_RODATA_MAX_BYTES,
+    baseline_secs: Optional[Dict[str, int]] = None,
+    experimental_v2_on: bool = False,
+    max_ep_growth_bytes: int = 0,
+) -> str:
+    if ".text" not in secs or ".rodata" not in secs:
+        raise GateFailure(f"ELF section map missing .text or .rodata: {secs}")
+    text_b = secs[".text"]
+    ro_b = secs[".rodata"]
+    if text_b > max_text:
+        raise GateFailure(f"libserval.so .text {text_b} B exceeds budget {max_text} B")
+    if ro_b > max_rodata:
+        raise GateFailure(f"libserval.so .rodata {ro_b} B exceeds budget {max_rodata} B")
+    if baseline_secs is not None and not experimental_v2_on:
+        b_text = baseline_secs.get(".text", text_b)
+        b_ro = baseline_secs.get(".rodata", ro_b)
+        if text_b - b_text > max_ep_growth_bytes:
+            raise GateFailure(
+                f"EP-only build .text grew by +{text_b - b_text} B vs baseline ({b_text} -> {text_b} B) "
+                f"exceeding +{max_ep_growth_bytes} B limit"
+            )
+        if ro_b - b_ro > max_ep_growth_bytes:
+            raise GateFailure(
+                f"EP-only build .rodata grew by +{ro_b - b_ro} B vs baseline ({b_ro} -> {ro_b} B) "
+                f"exceeding +{max_ep_growth_bytes} B limit"
+            )
+    return f".text={text_b} B (<= {max_text}), .rodata={ro_b} B (<= {max_rodata})"
+
+
+def parse_audit_isa_abi_count(audit_stdout: str, expected_exports: int = EXPECTED_ABI_EXPORTS) -> int:
+    m = re.search(r"libserval\.so=(\d+)/(\d+)\s+exports", audit_stdout)
+    if not m:
+        raise GateFailure(f"audit_isa.py output missing libserval.so=N/M exports token: {audit_stdout!r}")
+    got, exp = int(m.group(1)), int(m.group(2))
+    if got != expected_exports or exp != expected_exports:
+        raise GateFailure(
+            f"ABI export count mismatch: got {got}/{exp}, required {expected_exports}/{expected_exports}"
+        )
+    return got
+
+
+def parse_perf_stat_instructions_csv(perf_stderr: str) -> int:
+    """Parse `perf stat -e instructions:u -x,` CSV stderr and return retired user-space instructions."""
+    for raw in perf_stderr.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split(",")
+        if len(cols) >= 3 and "instructions" in cols[2]:
+            val_s = cols[0].strip()
+            if val_s in ("<not supported>", "<not counted>", ""):
+                raise GateFailure(f"perf stat did not count instructions:u: {raw!r}")
+            try:
+                return int(float(val_s))
+            except ValueError as exc:
+                raise GateFailure(f"Unparseable perf stat count in {raw!r}") from exc
+    raise GateFailure(f"No instructions event found in perf stat output: {perf_stderr!r}")
+
+
+def compare_instruction_counts(
+    base_insns: Dict[str, int],
+    cand_insns: Dict[str, int],
+    max_drift_pct: float = DEFAULT_MAX_INSN_DRIFT_PCT,
+) -> List[str]:
+    notes: List[str] = []
+    for key, b_val in sorted(base_insns.items()):
+        if key not in cand_insns:
+            raise GateFailure(f"Candidate missing instruction-parity target {key!r}")
+        c_val = cand_insns[key]
+        if b_val <= 0:
+            raise GateFailure(f"Invalid baseline instruction count {b_val} for {key!r}")
+        drift_pct = 100.0 * (c_val - b_val) / float(b_val)
+        if drift_pct > max_drift_pct:
+            raise GateFailure(
+                f"Instruction count regression on {key}: baseline={b_val}, candidate={c_val} "
+                f"(+{drift_pct:.3f}% > +{max_drift_pct:.3f}% max)"
+            )
+        notes.append(f"{key}: {b_val} -> {c_val} ({drift_pct:+.3f}%)")
+    return notes
+
+
+def count_objdump_instructions(obj_path: Path) -> int:
+    proc = subprocess.run(
+        ["objdump", "-d", "--no-show-raw-insn", str(obj_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    insn_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+\S")
+    return sum(1 for line in proc.stdout.splitlines() if insn_re.match(line))
+
+
+def collect_ep_object_insns(build_dir: Path) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    base = build_dir / "CMakeFiles/cheetah_rateless.dir"
+    for suffix in EP_OBJECT_SUFFIXES:
+        obj = base / suffix
+        if not obj.is_file():
+            raise GateFailure(f"Missing EP object file {obj}")
+        out[Path(suffix).name] = count_objdump_instructions(obj)
+    return out
+
+
+def evaluate_paired_ab_samples(
+    label: str,
+    base_gbs: Sequence[float],
+    cand_gbs: Sequence[float],
+    max_regression_pct: float = DEFAULT_AB_MAX_REGRESSION_PCT,
+) -> str:
+    """Evaluate paired ABBA throughput samples (`cand / base`) with 95% CI and median gate."""
+    if len(base_gbs) != len(cand_gbs) or len(base_gbs) < 3:
+        raise GateFailure(f"Paired A/B {label} requires >= 3 matched pairs, got {len(base_gbs)}")
+    log_ratios: List[float] = []
+    for b, c in zip(base_gbs, cand_gbs):
+        if b <= 0.0 or c <= 0.0:
+            raise GateFailure(f"Non-positive throughput sample in {label}: base={b}, cand={c}")
+        log_ratios.append(math.log(c / b))
+    n = len(log_ratios)
+    mean_lr = statistics.mean(log_ratios)
+    sd_lr = statistics.stdev(log_ratios) if n > 1 else 0.0
+    half_ci = 1.96 * sd_lr / math.sqrt(n)
+    med_b = statistics.median(base_gbs)
+    med_c = statistics.median(cand_gbs)
+    delta_med_pct = 100.0 * (med_c - med_b) / med_b
+    lcb_pct = 100.0 * (math.exp(mean_lr - half_ci) - 1.0)
+    ucb_pct = 100.0 * (math.exp(mean_lr + half_ci) - 1.0)
+    if delta_med_pct < -max_regression_pct:
+        raise GateFailure(
+            f"Paired A/B median regression on {label}: base={med_b:.4f} GB/s, cand={med_c:.4f} GB/s "
+            f"({delta_med_pct:+.2f}% < -{max_regression_pct:.2f}%, 95% CI [{lcb_pct:+.2f}%, {ucb_pct:+.2f}%])"
+        )
+    return (
+        f"{label}: base_med={med_b:.4f} GB/s, cand_med={med_c:.4f} GB/s "
+        f"(delta={delta_med_pct:+.2f}%, 95% CI [{lcb_pct:+.2f}%, {ucb_pct:+.2f}%])"
+    )
+
+
+def parse_bench_v2_gbs(stdout_txt: str) -> float:
+    """Extract verified GB/s from bench_serval_v2 key=value or CSV stdout."""
+    for raw in stdout_txt.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("["):
+            continue
+        if "verified=" in line:
+            kv = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+            if kv.get("verified") != "1":
+                raise GateFailure(f"bench_serval_v2 unverified output: {line}")
+            for gbs_key in ("dec_gbs", "enc_gbs"):
+                if gbs_key in kv and float(kv[gbs_key]) > 0.0:
+                    return float(kv[gbs_key])
+            s_bytes = float(kv.get("S", "1408"))
+            for ns_key in ("combined_ns", "dec_rep_p50_ns", "dec_p50_ns", "emit_p50_ns"):
+                if ns_key in kv and float(kv[ns_key]) > 0.0:
+                    return s_bytes / float(kv[ns_key])
+    raise GateFailure(f"Could not parse verified throughput row from bench_serval_v2 output: {stdout_txt!r}")
+
+
+def detect_experimental_v2_flag(build_dir: Path) -> bool:
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return False
+    txt = cache.read_text(encoding="utf-8", errors="replace")
+    return bool(re.search(r"^SERVAL_ENABLE_EXPERIMENTAL_V2:BOOL=(?:ON|TRUE|1)\s*$", txt, re.MULTILINE))
+
+
+def pmu_instructions_available() -> bool:
+    if shutil.which("perf") is None:
+        return False
+    paranoid = Path("/proc/sys/kernel/perf_event_paranoid")
+    if paranoid.is_file():
+        try:
+            if int(paranoid.read_text().strip()) > 2:
+                return False
+        except ValueError:
+            return False
+    proc = subprocess.run(
+        ["perf", "stat", "-e", "instructions:u", "-x,", "true"],
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
+def check_build_dir(
+    repo_root: Path,
+    build_dir: Path,
+    baseline_build: Optional[Path] = None,
+    require_pmu: bool = False,
+    run_ab: bool = False,
+    ab_rounds: int = 5,
+    ab_cpu: int = 58,
+    max_insn_drift_pct: float = DEFAULT_MAX_INSN_DRIFT_PCT,
+    ab_max_regression_pct: float = DEFAULT_AB_MAX_REGRESSION_PCT,
+) -> List[str]:
+    notes: List[str] = []
+    if not build_dir.is_dir():
+        raise GateFailure(f"Build directory does not exist: {build_dir}")
+
+    # 1. Invoke tests/audit_isa.py --hooks-off --require-shared --check-linked-elfs
+    audit_py = repo_root / "tests/audit_isa.py"
+    if not audit_py.is_file():
+        raise GateFailure(f"Missing {audit_py}")
+    proc_isa = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(audit_py),
+            "--build-dir",
+            str(build_dir),
+            "--hooks-off",
+            "--require-shared",
+            "--check-linked-elfs",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc_isa.returncode != 0:
+        raise GateFailure(
+            f"audit_isa.py failed (rc={proc_isa.returncode}):\n{proc_isa.stdout}\n{proc_isa.stderr}"
+        )
+    exports_n = parse_audit_isa_abi_count(proc_isa.stdout, EXPECTED_ABI_EXPORTS)
+    notes.append(f"audit_isa.py clean ({exports_n}/{EXPECTED_ABI_EXPORTS} SERVAL_1.0 exports)")
+
+    # 2. Enforce M2-DEC stack frame < 4096 B
+    su_files = sorted(build_dir.rglob("*m2_dec*.su"))
+    worst_stack, worst_fn = check_m2_dec_stack_usage(su_files, M2_DEC_MAX_STACK_BYTES_EXCLUSIVE)
+    notes.append(f"M2-DEC stack frame max={worst_stack} B < {M2_DEC_MAX_STACK_BYTES_EXCLUSIVE} B")
+
+    # 3. Enforce .text / .rodata budgets on libserval.so
+    so_candidates = sorted(p for p in build_dir.glob("libserval.so*") if not p.is_symlink() and p.is_file())
+    if not so_candidates:
+        raise GateFailure(f"No real libserval.so* binary found in {build_dir}")
+    proc_sz = subprocess.run(["size", "-A", str(so_candidates[0])], capture_output=True, text=True, check=True)
+    cand_secs = parse_elf_sections_size_a(proc_sz.stdout)
+    base_secs: Optional[Dict[str, int]] = None
+    if baseline_build is not None:
+        base_so = sorted(p for p in baseline_build.glob("libserval.so*") if not p.is_symlink() and p.is_file())
+        if not base_so:
+            raise GateFailure(f"No real libserval.so* binary found in baseline {baseline_build}")
+        proc_bsz = subprocess.run(["size", "-A", str(base_so[0])], capture_output=True, text=True, check=True)
+        base_secs = parse_elf_sections_size_a(proc_bsz.stdout)
+    exp_v2_on = detect_experimental_v2_flag(build_dir)
+    sec_note = check_section_budgets(
+        cand_secs,
+        baseline_secs=base_secs,
+        experimental_v2_on=exp_v2_on,
+        max_ep_growth_bytes=0,
+    )
+    notes.append(f"ELF sections clean ({sec_note}, EXPERIMENTAL_V2={'ON' if exp_v2_on else 'OFF'})")
+
+    # 4. Static & PMU user-space instruction parity vs baseline_build
+    has_pmu = pmu_instructions_available()
+    if require_pmu and not has_pmu:
+        raise GateFailure("Hardware PMU instructions:u unavailable (perf_event_paranoid > 2) with --require-pmu")
+
+    if baseline_build is not None:
+        base_obj_insns = collect_ep_object_insns(baseline_build)
+        cand_obj_insns = collect_ep_object_insns(build_dir)
+        allowed_static_drift = max_insn_drift_pct if exp_v2_on else 0.0
+        insn_notes = compare_instruction_counts(base_obj_insns, cand_obj_insns, allowed_static_drift)
+        notes.append(f"Static EP object instruction parity PASS ({len(insn_notes)} TUs)")
+
+        if has_pmu:
+            base_bin = baseline_build / "bench_serval_v2"
+            cand_bin = build_dir / "bench_serval_v2"
+            if not base_bin.is_file() or not cand_bin.is_file():
+                raise GateFailure("Missing bench_serval_v2 in baseline or candidate build for PMU parity")
+            workloads = {
+                "v2_r4": ["--suite", "r4", "--w", "1024", "--s", "1408", "--loss", "10", "--cadence", "4", "--warmup", "0", "--reps", "3"],
+                "v2_m2": ["--suite", "m2", "--w", "128", "--s", "1408", "--loss", "10", "--reorder", "0", "--warmup", "0", "--reps", "3"],
+                "v2_t32": ["--suite", "t32", "--w", "64", "--s", "64", "--burst", "2", "--warmup", "0", "--reps", "3"],
+            }
+            pmu_base: Dict[str, int] = {}
+            pmu_cand: Dict[str, int] = {}
+            for wname, wargs in workloads.items():
+                pb = subprocess.run(
+                    ["perf", "stat", "-e", "instructions:u", "-x,", str(base_bin), *wargs],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                pc = subprocess.run(
+                    ["perf", "stat", "-e", "instructions:u", "-x,", str(cand_bin), *wargs],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                pmu_base[wname] = parse_perf_stat_instructions_csv(pb.stderr)
+                pmu_cand[wname] = parse_perf_stat_instructions_csv(pc.stderr)
+            compare_instruction_counts(pmu_base, pmu_cand, max_insn_drift_pct)
+            notes.append("Dynamic PMU instructions:u parity PASS (v2_r4, v2_m2, v2_t32)")
+
+        if run_ab:
+            base_bin = baseline_build / "bench_serval_v2"
+            cand_bin = build_dir / "bench_serval_v2"
+            if not base_bin.is_file() or not cand_bin.is_file():
+                raise GateFailure("Missing bench_serval_v2 for --run-ab paired shootout")
+            ab_workloads = (
+                ("v2_r4_W1024_S1408", ["--suite", "r4", "--w", "1024", "--s", "1408", "--loss", "10", "--cadence", "4", "--warmup", "2", "--reps", "15"]),
+                ("v2_m2_W128_S1408", ["--suite", "m2", "--w", "128", "--s", "1408", "--loss", "10", "--reorder", "0", "--warmup", "3", "--reps", "35"]),
+                ("v2_t32_W64_S64", ["--suite", "t32", "--w", "64", "--s", "64", "--burst", "2", "--warmup", "3", "--reps", "35"]),
+            )
+            for wname, wargs in ab_workloads:
+                b_samples: List[float] = []
+                c_samples: List[float] = []
+                for r in range(ab_rounds):
+                    order = ((base_bin, b_samples), (cand_bin, c_samples)) if (r % 2 == 0) else ((cand_bin, c_samples), (base_bin, b_samples))
+                    for exe, bucket in order:
+                        cmd_prefix = ["taskset", "-c", str(ab_cpu)] if (ab_cpu >= 0 and shutil.which("taskset")) else []
+                        proc = subprocess.run([*cmd_prefix, str(exe), *wargs], capture_output=True, text=True, check=True)
+                        bucket.append(parse_bench_v2_gbs(proc.stdout))
+                notes.append(evaluate_paired_ab_samples(wname, b_samples, c_samples, ab_max_regression_pct))
+
+    return notes
+
+
+# ---------------------------------------------------------------------------
+# 4. CSV Schema, Verification, Loss-Cliff & Non-Regression (`--results-dir`)
+# ---------------------------------------------------------------------------
+
+
+def load_csv_rows(csv_path: Path, required_cols: Sequence[str]) -> List[Dict[str, str]]:
+    if not csv_path.is_file():
+        raise GateFailure(f"Missing canonical benchmark CSV: {csv_path}")
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if reader.fieldnames is None:
+            raise GateFailure(f"Empty CSV header in {csv_path}")
+        missing = [c for c in required_cols if c not in reader.fieldnames]
+        if missing:
+            raise GateFailure(f"CSV {csv_path.name} missing required columns: {missing}")
+        rows = list(reader)
+    if not rows:
+        raise GateFailure(f"CSV {csv_path.name} contains 0 data rows")
+    return rows
+
+
+def check_results_dir(
+    results_dir: Path,
+    loss_cliff_min_ratio: float = FROZEN_LOSS_CLIFF_MIN_RATIO,
+) -> List[str]:
+    notes: List[str] = []
+    total_rows = 0
+    for fname, _keys, req_cols, _tput_cols in CANONICAL_CSV_SPECS:
+        cpath = results_dir / fname
+        rows = load_csv_rows(cpath, req_cols)
+        total_rows += len(rows)
+        for idx, r in enumerate(rows, 1):
+            st = (r.get("status") or "").strip()
+            if st.lower() in ("error", "oom", "fail", "failed", "corrupt", "mismatch"):
+                raise GateFailure(f"{fname} row {idx} has failure status={st!r}")
+            if fname == "serval_stream_m2_bursts.csv" and st != "ok":
+                raise GateFailure(f"{fname} row {idx} has status={st!r} != 'ok'")
+            if "verified" in r and st in ("", "ok") and r["verified"].strip() != "1":
+                raise GateFailure(f"{fname} row {idx} (status={st or 'ok'!r}) has verified={r['verified']!r} != '1'")
+
+        if fname == "serval_v2_benchmarks.csv":
+            # Enforce L99 >= 0.70 * L5 and L99 >= 0.70 * L50 across (suite, isa, K, S) loss curves
+            by_group: Dict[Tuple[str, str, str, str], Dict[int, Tuple[float, float]]] = {}
+            for r in rows:
+                loss_s = (r.get("loss") or "").strip()
+                enc_s = (r.get("enc_gbs") or "").strip()
+                dec_s = (r.get("dec_gbs") or "").strip()
+                if not loss_s or not enc_s or not dec_s:
+                    continue
+                gkey = (r["suite"].strip(), r["isa"].strip(), (r.get("K") or "").strip(), r["S"].strip())
+                by_group.setdefault(gkey, {})[int(loss_s)] = (float(enc_s), float(dec_s))
+            for gkey, lmap in by_group.items():
+                if 99 in lmap:
+                    enc99, dec99 = lmap[99]
+                    for ref_loss in (5, 10, 50):
+                        if ref_loss in lmap:
+                            enc_ref, dec_ref = lmap[ref_loss]
+                            if enc_ref > 0 and enc99 < loss_cliff_min_ratio * enc_ref:
+                                raise GateFailure(
+                                    f"Encode loss cliff on {gkey}: L99={enc99:.4f} < "
+                                    f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={enc_ref:.4f}"
+                                )
+                            if dec_ref > 0 and dec99 < loss_cliff_min_ratio * dec_ref:
+                                raise GateFailure(
+                                    f"Decode loss cliff on {gkey}: L99={dec99:.4f} < "
+                                    f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={dec_ref:.4f}"
+                                )
+    notes.append(f"Validated {len(CANONICAL_CSV_SPECS)} canonical CSVs ({total_rows} verified rows, 0 loss cliffs)")
+    return notes
+
+
+def compare_results_dirs(
+    base_dir: Path,
+    cand_dir: Path,
+    max_noise_pct: float = FROZEN_MAX_NOISE_PCT,
+) -> List[str]:
+    check_results_dir(base_dir)
+    check_results_dir(cand_dir)
+    compared_cells = 0
+    for fname, key_cols, req_cols, tput_cols in CANONICAL_CSV_SPECS:
+        b_rows = load_csv_rows(base_dir / fname, req_cols)
+        c_rows = load_csv_rows(cand_dir / fname, req_cols)
+        c_map = {tuple(r.get(k, "").strip() for k in key_cols): r for r in c_rows}
+        for br in b_rows:
+            k = tuple(br.get(col, "").strip() for col in key_cols)
+            if k not in c_map:
+                raise GateFailure(f"Ratchet violation: deleted baseline row {k} from {fname}")
+            cr = c_map[k]
+            for metric in tput_cols:
+                bs = (br.get(metric) or "").strip()
+                cs = (cr.get(metric) or "").strip()
+                if not bs:
+                    continue
+                if not cs:
+                    raise GateFailure(f"Candidate blanked metric {metric} on row {k} in {fname}")
+                b_val = float(bs)
+                c_val = float(cs)
+                if b_val > 0.0:
+                    floor = b_val * (1.0 - max_noise_pct / 100.0)
+                    if c_val < floor:
+                        reg_pct = 100.0 * (b_val - c_val) / b_val
+                        raise GateFailure(
+                            f"Throughput regression in {fname} {k} {metric}: "
+                            f"base={b_val:.4f}, cand={c_val:.4f} (-{reg_pct:.2f}% > {max_noise_pct:.2f}%)"
+                        )
+                    compared_cells += 1
+    return [f"Baseline vs candidate CSV comparison PASS ({compared_cells} metric cells within {max_noise_pct:.1f}%)"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Deterministic 16-Case Self-Test Suite (`--self-test`)
+# ---------------------------------------------------------------------------
+
+
+def expect_gate_failure(name: str, fn: Callable[[], object], substr: str) -> None:
+    try:
+        fn()
+    except GateFailure as exc:
+        if substr.lower() not in str(exc).lower():
+            raise GateFailure(
+                f"Self-test {name!r} raised GateFailure({exc!s}), expected substring {substr!r}"
+            ) from exc
+        return
+    raise GateFailure(f"Self-test {name!r} DID NOT FAIL CLOSED (expected {substr!r})!")
+
+
+def copy_minimal_repo_fixture(src_repo: Path, dst_repo: Path) -> None:
+    shutil.copy2(src_repo / "AGENTS.md", dst_repo / "AGENTS.md")
+    shutil.copytree(src_repo / "include", dst_repo / "include")
+    shutil.copytree(src_repo / "src", dst_repo / "src")
+    shutil.copytree(src_repo / "results", dst_repo / "results")
+
+
+def run_self_tests(repo_root: Path) -> List[str]:
+    passed: List[str] = []
+
+    # Case 1: Clean live source & live results directory pass
+    check_source_tree(repo_root)
+    check_results_dir(repo_root / "results")
+    compare_results_dirs(repo_root / "results", repo_root / "results")
+    passed.append("01_clean_live_source_and_results_pass")
+
+    with tempfile.TemporaryDirectory(prefix="serval_gate_selftest_") as tmp:
+        fix = Path(tmp) / "repo"
+        fix.mkdir()
+        copy_minimal_repo_fixture(repo_root, fix)
+
+        # Case 2: Seeded 0x11B polynomial in v2 source fails closed
+        r4_cpp = fix / "src/internal/v2_stream/r4_stream.cpp"
+        orig_r4 = r4_cpp.read_text(encoding="utf-8")
+        r4_cpp.write_text(orig_r4 + "\nstatic constexpr unsigned kBadPoly = 0x11Bu;\n", encoding="utf-8")
+        expect_gate_failure("02_banned_0x11b", lambda: check_source_tree(fix), "0x11B")
+        r4_cpp.write_text(orig_r4, encoding="utf-8")
+        passed.append("02_banned_0x11b_rejected")
+
+        # Case 3: Seeded block-fountain symbol fails closed
+        r4_cpp.write_text(orig_r4 + "\nvoid mode1_fountain() {}\n", encoding="utf-8")
+        expect_gate_failure("03_banned_fountain", lambda: check_source_tree(fix), "block-fountain")
+        r4_cpp.write_text(orig_r4, encoding="utf-8")
+        passed.append("03_banned_block_fountain_rejected")
+
+        # Case 4: Seeded exception/RTTI token fails closed
+        r4_cpp.write_text(orig_r4 + "\nvoid bad_exc() { try {} catch (...) {} }\n", encoding="utf-8")
+        expect_gate_failure("04_banned_exception", lambda: check_source_tree(fix), "exception/RTTI")
+        r4_cpp.write_text(orig_r4, encoding="utf-8")
+        passed.append("04_banned_exception_rtti_rejected")
+
+        # Case 5: Seeded hot-path heap allocation in SIMD leaf / v2 engine fails closed
+        r4_cpp.write_text(orig_r4 + "\nvoid* bad_alloc() { return malloc(64); }\n", encoding="utf-8")
+        expect_gate_failure("05_hot_alloc", lambda: check_source_tree(fix), "Hot-path allocation")
+        r4_cpp.write_text(orig_r4, encoding="utf-8")
+        passed.append("05_hot_path_heap_alloc_rejected")
+
+        # Case 6: Seeded dead v2_stream dispatch_* slot fails closed
+        disp_h = fix / "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp"
+        orig_disp = disp_h.read_text(encoding="utf-8")
+        disp_h.write_text(
+            orig_disp + "\nstatic inline void dispatch_dead_gf4_shift_slot(int) {}\n",
+            encoding="utf-8",
+        )
+        expect_gate_failure("06_dead_v2_slot", lambda: check_source_tree(fix), "Dead v2_stream")
+        disp_h.write_text(orig_disp, encoding="utf-8")
+        passed.append("06_dead_v2_dispatch_slot_rejected")
+
+        # Case 7: Seeded nullptr KernelTable binding fails closed
+        k_sc = fix / "src/internal/kernels/kernels_scalar.cpp"
+        orig_ksc = k_sc.read_text(encoding="utf-8")
+        mut_ksc = re.sub(
+            r"(constexpr\s+KernelTable\s+kScalarKernelTable\s*\{[^,]+,[^,]+,\s*)([a-zA-Z0-9_:&]+)",
+            r"\1nullptr",
+            orig_ksc,
+            count=1,
+        )
+        k_sc.write_text(mut_ksc, encoding="utf-8")
+        expect_gate_failure("07_nullptr_kt", lambda: check_source_tree(fix), "Nullptr slot")
+        k_sc.write_text(orig_ksc, encoding="utf-8")
+        passed.append("07_nullptr_kernel_table_slot_rejected")
+
+        # Case 8: Seeded missing documented-engine production caller fails closed
+        saved_08 = {}
+        for cp in (fix / "src").rglob("*.cpp"):
+            txt08 = cp.read_text(encoding="utf-8")
+            if "t32_encoder_emit_repair" in txt08:
+                saved_08[cp] = txt08
+                cp.write_text(txt08.replace("t32_encoder_emit_repair", "t32_enc_renamed"), encoding="utf-8")
+        expect_gate_failure("08_missing_caller", lambda: check_source_tree(fix), "0 production callers")
+        for cp, txt08 in saved_08.items():
+            cp.write_text(txt08, encoding="utf-8")
+        passed.append("08_missing_documented_caller_rejected")
+
+        # Case 9: Seeded M2-DEC stack frame >= 4096 B fails closed (4048 B passes)
+        su_ok = Path(tmp) / "m2_dec_ok.su"
+        su_bad = Path(tmp) / "m2_dec_bad.su"
+        su_ok.write_text("m2_dec.cpp:4234:10:fn\t4048\tstatic\n", encoding="utf-8")
+        su_bad.write_text("m2_dec.cpp:4234:10:fn\t4096\tstatic\n", encoding="utf-8")
+        w, _ = check_m2_dec_stack_usage([su_ok])
+        if w != 4048:
+            raise GateFailure(f"Expected 4048, got {w}")
+        expect_gate_failure("09_m2_stack_4096", lambda: check_m2_dec_stack_usage([su_bad]), "4096 B")
+        passed.append("09_m2_dec_stack_4096_rejected")
+
+        # Case 10: Seeded .text / .rodata budget or EP growth overflow fails closed
+        base_sec = {".text": 4198899, ".rodata": 248320}
+        check_section_budgets(base_sec, baseline_secs=base_sec, experimental_v2_on=False)
+        expect_gate_failure(
+            "10_ep_text_growth",
+            lambda: check_section_budgets(
+                {".text": 4198963, ".rodata": 248320},
+                baseline_secs=base_sec,
+                experimental_v2_on=False,
+                max_ep_growth_bytes=0,
+            ),
+            "EP-only build .text grew",
+        )
+        passed.append("10_ep_section_growth_rejected")
+
+        # Case 11: Seeded ABI symbol export mismatch (97/98 or 99/99) fails closed
+        if parse_audit_isa_abi_count("PASS: libserval.so=98/98 exports") != 98:
+            raise GateFailure("Expected 98 exports")
+        expect_gate_failure(
+            "11_abi_99",
+            lambda: parse_audit_isa_abi_count("PASS: libserval.so=99/99 exports"),
+            "ABI export count mismatch",
+        )
+        passed.append("11_abi_export_mismatch_rejected")
+
+        # Case 12: Seeded perf stat instructions:u regression fails closed
+        b_ins = parse_perf_stat_instructions_csv("10000000,,instructions:u,4123456,100.00,,\n")
+        c_ok = parse_perf_stat_instructions_csv("10002000,,instructions:u,4123456,100.00,,\n")
+        c_bad = parse_perf_stat_instructions_csv("10150000,,instructions:u,4123456,100.00,,\n")
+        compare_instruction_counts({"r4": b_ins}, {"r4": c_ok}, max_drift_pct=0.5)
+        expect_gate_failure(
+            "12_insn_reg",
+            lambda: compare_instruction_counts({"r4": b_ins}, {"r4": c_bad}, max_drift_pct=0.5),
+            "Instruction count regression",
+        )
+        passed.append("12_instructions_retired_regression_rejected")
+
+        # Case 13: Seeded paired interleaved A/B throughput regression fails closed
+        evaluate_paired_ab_samples("r4", [5.00, 5.02, 4.99, 5.01], [5.01, 5.00, 5.00, 5.02], 2.0)
+        expect_gate_failure(
+            "13_ab_reg",
+            lambda: evaluate_paired_ab_samples("r4", [5.00, 5.02, 4.99, 5.01], [4.80, 4.81, 4.79, 4.80], 2.0),
+            "Paired A/B median regression",
+        )
+        passed.append("13_paired_ab_regression_rejected")
+
+        # Case 14: Seeded deleted CSV row (ratchet violation) fails closed
+        cand_res = Path(tmp) / "cand_results"
+        shutil.copytree(fix / "results", cand_res)
+        v2_csv = cand_res / "serval_v2_benchmarks.csv"
+        orig_lines = v2_csv.read_text(encoding="utf-8").splitlines(keepends=True)
+        v2_csv.write_text("".join(orig_lines[:-1]), encoding="utf-8")
+        expect_gate_failure(
+            "14_deleted_row",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Ratchet violation",
+        )
+        v2_csv.write_text("".join(orig_lines), encoding="utf-8")
+        passed.append("14_deleted_csv_row_rejected")
+
+        # Case 15: Seeded verified=0 CSV row fails closed
+        bad_ver = orig_lines[:-1] + [re.sub(r",1(\r?\n)$", r",0\1", orig_lines[-1])]
+        v2_csv.write_text("".join(bad_ver), encoding="utf-8")
+        expect_gate_failure("15_unverified", lambda: check_results_dir(cand_res), "verified=")
+        v2_csv.write_text("".join(orig_lines), encoding="utf-8")
+        passed.append("15_unverified_csv_row_rejected")
+
+        # Case 16: Seeded >5% throughput regression AND <0.70x L99 loss cliff fail closed
+        mut_rows: List[str] = [orig_lines[0]]
+        mutated = False
+        for ln in orig_lines[1:]:
+            if ln.startswith("pc,avx512_gfni,1024,,1408,99,") and not mutated:
+                cols = ln.rstrip("\r\n").split(",")
+                # Drop enc_gbs from 4.2008 -> 2.5000 (triggers BOTH <0.70*L5 cliff AND >5% regression)
+                cols[9] = "2.5000"
+                mut_rows.append(",".join(cols) + "\n")
+                mutated = True
+            else:
+                mut_rows.append(ln)
+        if not mutated:
+            raise GateFailure("Failed to locate pc L99 row")
+        v2_csv.write_text("".join(mut_rows), encoding="utf-8")
+        expect_gate_failure("16a_loss_cliff", lambda: check_results_dir(cand_res), "loss cliff")
+        # Also test pure 8% regression above 0.70 cliff
+        mut_rows2: List[str] = [orig_lines[0]]
+        for ln in orig_lines[1:]:
+            if ln.startswith("m2,avx512_gfni,,128,1408,5,0,"):
+                cols = ln.rstrip("\r\n").split(",")
+                cols[10] = f"{float(cols[10]) * 0.91:.4f}"
+                mut_rows2.append(",".join(cols) + "\n")
+            else:
+                mut_rows2.append(ln)
+        v2_csv.write_text("".join(mut_rows2), encoding="utf-8")
+        expect_gate_failure(
+            "16b_tput_reg",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Throughput regression",
+        )
+        passed.append("16_loss_cliff_and_throughput_regression_rejected")
+
+    return passed
+
+
+# ---------------------------------------------------------------------------
+# 6. CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Serval fail-closed Spec-Anchor & Performance Gate")
+    ap.add_argument("--self-test", action="store_true", help="Run 16 positive & negative fail-closed self-tests")
+    ap.add_argument("--check-source", nargs="?", const=".", metavar="REPO_ROOT", help="Audit source Spec Anchor")
+    ap.add_argument("--check-build", metavar="BUILD_DIR", help="Audit hooks-off shared build, ABI, stack & sections")
+    ap.add_argument("--baseline-build", metavar="BASE_BUILD_DIR", help="Baseline build for static/PMU insn & A/B parity")
+    ap.add_argument("--run-ab", action="store_true", help="Run paired interleaved ABBA microbenchmark vs --baseline-build")
+    ap.add_argument("--ab-rounds", type=int, default=5, help="Paired ABBA rounds per suite (default: 5)")
+    ap.add_argument("--ab-cpu", type=int, default=58, help="CPU core to pin paired A/B runs via taskset (-1 to disable)")
+    ap.add_argument("--ab-max-regression-pct", type=float, default=DEFAULT_AB_MAX_REGRESSION_PCT)
+    ap.add_argument("--max-insn-drift-pct", type=float, default=DEFAULT_MAX_INSN_DRIFT_PCT)
+    ap.add_argument("--require-pmu", action="store_true", help="Fail closed if Linux PMU instructions:u is blocked")
+    ap.add_argument("--results-dir", metavar="DIR", help="Validate canonical results/*.csv directory")
+    ap.add_argument("--baseline-dir", metavar="DIR", help="Pinned baseline results/*.csv directory")
+    ap.add_argument("--candidate-dir", metavar="DIR", help="Candidate results/*.csv directory")
+    ap.add_argument("--max-noise-pct", type=float, default=FROZEN_MAX_NOISE_PCT)
+    args = ap.parse_args(argv)
+
+    script_repo_root = Path(__file__).resolve().parent.parent
+    ran_any = False
+
+    try:
+        if args.self_test:
+            ran_any = True
+            tests = run_self_tests(script_repo_root)
+            print(f"[PASS] --self-test: {len(tests)}/{len(tests)} positive & negative fail-closed gates passed")
+
+        if args.check_source is not None:
+            ran_any = True
+            root = Path(args.check_source).resolve()
+            for note in check_source_tree(root):
+                print(f"[PASS] --check-source: {note}")
+
+        if args.results_dir is not None:
+            ran_any = True
+            for note in check_results_dir(Path(args.results_dir).resolve()):
+                print(f"[PASS] --results-dir: {note}")
+
+        if args.baseline_dir is not None or args.candidate_dir is not None:
+            if not args.baseline_dir or not args.candidate_dir:
+                raise GateFailure("Both --baseline-dir and --candidate-dir must be provided together")
+            ran_any = True
+            for note in compare_results_dirs(
+                Path(args.baseline_dir).resolve(),
+                Path(args.candidate_dir).resolve(),
+                args.max_noise_pct,
+            ):
+                print(f"[PASS] --compare-results: {note}")
+
+        if args.check_build is not None:
+            ran_any = True
+            bdir = Path(args.check_build).resolve()
+            base_bdir = Path(args.baseline_build).resolve() if args.baseline_build else None
+            for note in check_build_dir(
+                script_repo_root,
+                bdir,
+                baseline_build=base_bdir,
+                require_pmu=args.require_pmu,
+                run_ab=args.run_ab,
+                ab_rounds=args.ab_rounds,
+                ab_cpu=args.ab_cpu,
+                max_insn_drift_pct=args.max_insn_drift_pct,
+                ab_max_regression_pct=args.ab_max_regression_pct,
+            ):
+                print(f"[PASS] --check-build: {note}")
+
+        if not ran_any:
+            # Default invocation with no flags validates live repo source + results/*.csv
+            for note in check_source_tree(script_repo_root):
+                print(f"[PASS] --check-source: {note}")
+            for note in check_results_dir(script_repo_root / "results"):
+                print(f"[PASS] --results-dir: {note}")
+
+    except GateFailure as exc:
+        print(f"[FAIL] verify_perf_gates.py: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
