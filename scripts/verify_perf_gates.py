@@ -5,13 +5,16 @@
 
 Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regression & Release Gates):
   1. `--self-test`:
-       Runs 20 deterministic in-memory positive & negative self-tests proving seeded
+       Runs 29 deterministic in-memory positive & negative self-tests proving seeded
        instruction-count, paired-A/B throughput, M2-DEC stack-usage (> 2,048 B),
-       .text/.rodata budget, 98-symbol SERVAL_1.0 ABI, banned 0x11B / block-fountain /
-       exception / RTTI symbols, hot-path heap allocations, dead v2_stream kernel-dispatch
-       slots, nullptr KernelTable bindings, missing documented-engine callers, deleted CSV
-       rows, unverified CSV rows, >5% CSV regressions, and <0.70x L99 loss cliffs all
-       FAIL CLOSED.
+       .text/.rodata budget, 98-symbol SERVAL_1.0 ABI, strict `.gnu.version_d` section
+       matching, banned 0x11B / block-fountain / exception / RTTI symbols, hot-path heap
+       allocations, dead v2_stream kernel-dispatch slots, nullptr KernelTable bindings,
+       missing documented-engine callers, deleted CSV rows, duplicate/malformed CSV headers,
+       disallowed/unverified CSV row statuses, row-specific active/inactive zero parity,
+       7.4a verification-latency direction, pinned historical portability L99 exemptions,
+       normalized duplicate numeric losses, >5% CSV regressions, and <0.70x L99 loss cliffs
+       all FAIL CLOSED.
   2. `--check-source [repo_root]`:
        Enforces AGENTS.md Repo Spec Anchor synchronization, 0 banned symbols / exceptions /
        RTTI, 0 hot-path heap allocations in SIMD leaves & v2 streaming engines, 0 nullptr
@@ -32,10 +35,13 @@ Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regres
        - Runs paired interleaved ABBA throughput comparison on `bench_serval_v2` (`r4`, `m2`, `t32`)
          when `--baseline-build` and `--run-ab` are supplied (`<= --ab-max-regression-pct`, 95% CI).
   4. `--results-dir <dir>` / `--baseline-dir <base> --candidate-dir <cand>`:
-       Validates canonical `results/*.csv` schemas, `100%` `verified == 1`, strictly positive
-       populated latency cells (`> 0 ns`), multi-loss `L99` non-collapse (`L99 >= 0.70 * L_ref`
-       across all `L5`/`L10`/`L50` reference points, including decoder-only rows), ratchet-only
-       row preservation (`0` deleted rows), and finite `[0.0, 5.0]%` noise band vs baseline CSVs.
+       Validates canonical `results/*.csv` schemas (unique headers, exact complete registered
+       columns, exact per-row width), per-schema allowed active (`verified == 1`) vs historical
+       inactive (`verified == 0`) statuses, row-specific active (`> 0`) vs inactive (`== 0.0`)
+       metric parity, multi-loss `L99` non-collapse (`L99 >= 0.70 * L_ref` across all usable
+       `L5`/`L10`/`L50` reference points, with single-point exemptions restricted strictly to
+       the 16 pinned historical portability rows), ratchet-only row preservation (`0` deleted
+       or de-verified rows), and finite `[0.0, 5.0]%` noise band vs baseline CSVs.
 """
 
 from __future__ import annotations
@@ -52,7 +58,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 FROZEN_MAX_NOISE_PCT = 5.0
 FROZEN_LOSS_CLIFF_MIN_RATIO = 0.70
@@ -67,11 +73,11 @@ DEFAULT_AB_MAX_REGRESSION_PCT = 2.0
 # Complete per-schema metric registries across ALL 15 canonical results/*.csv files (incl. serval_montecarlo.csv):
 #   - CANONICAL_CSV_SPECS defines (fname, key_cols, req_cols, tput_cols) [higher-is-better]
 #   - CANONICAL_CSV_LATENCY_COLS defines lower-is-better latency/cycle/workspace/RAM columns
-#   - CANONICAL_CSV_COND_ZERO_COLS enumerates historical multi-mode columns that legitimately store exact +0.0
-#     when a sub-mode is inactive/infeasible/skipped (while ALWAYS rejecting -0.0, < 0, NaN, Inf, and enforcing
-#     directional regression checks on every positive baseline cell and exact 0.0 parity on inactive cells).
-#   - CANONICAL_CSV_META_COLS enumerates non-metric metadata/count columns so --self-test mechanically verifies
-#     100% column accounting (key_cols | meta_cols | tput_cols | lat_cols == CSV header) on every canonical CSV!
+#   - _expected_zero_metric_columns(fname, row, row_idx) defines the exact row-specific inactive/submode-off
+#     metric cells that MUST equal +0.0 (while requiring > 0.0 on every other populated metric cell and ALWAYS
+#     rejecting -0.0, < 0, NaN, Inf, and any 0 -> nonzero or nonzero -> 0 drift across throughput and latency).
+#   - CANONICAL_CSV_META_COLS enumerates non-metric metadata/count columns so load_csv_rows mechanically verifies
+#     100% exact schema equality (key_cols | meta_cols | tput_cols | lat_cols == CSV header) on every canonical CSV!
 CANONICAL_CSV_LATENCY_COLS: Dict[str, Tuple[str, ...]] = {
     "serval_v2_benchmarks.csv": (
         "enc_p50_us",
@@ -177,58 +183,83 @@ CANONICAL_CSV_LATENCY_COLS: Dict[str, Tuple[str, ...]] = {
     ),
 }
 
-# wave_d_r2_highlights.csv secondary_metric is throughput (GB/s) on {"7.5a", "F3-Alt"} and latency/overhead% on all others
-WAVE_D_SECONDARY_TPUT_FEATURES = frozenset({"7.5a", "F3-Alt"})
+# wave_d_r2_highlights.csv metric directions per feature:
+#   - feature "7.4a" stores `verify_p50_us` in `primary_metric` (lower-is-better latency; R44-P0-1)
+#   - features {"7.5a", "F3-Alt"} store throughput (GB/s) in `secondary_metric` (higher-is-better)
+#   - all other features store higher-is-better throughput/speedup in `primary_metric` and
+#     lower-is-better latency/overhead% in `secondary_metric`.
+WAVE_D_KNOWN_FEATURES: FrozenSet[str] = frozenset({
+    "F3-Alt",
+    "F2-A",
+    "F1-A1/A2/C",
+    "7.4a",
+    "7.5a",
+    "4B.1/4B.2/4B.4",
+    "R2-2A-Enc-Surgical",
+})
+WAVE_D_PRIMARY_LAT_FEATURES: FrozenSet[str] = frozenset({"7.4a"})
+WAVE_D_SECONDARY_TPUT_FEATURES: FrozenSet[str] = frozenset({"7.5a", "F3-Alt"})
 
-CANONICAL_CSV_COND_ZERO_COLS: Dict[str, Tuple[str, ...]] = {
-    "serval_mode2_vs_cauchy.csv": (
-        "encode_mpps",
-        "encode_gbps",
-        "decode_gbps",
-        "cauchy_enc_gbps",
-        "enc_speedup_vs_cauchy",
-        "rep_p99_speedup_vs_cauchy",
-        "repair_emit_p50_us",
-        "repair_emit_p99_us",
-        "burst_rec_p50_us",
-        "burst_rec_p99_us",
-        "cauchy_rep_p50_us",
-        "cauchy_rep_p99_us",
-    ),
-    "serval_stream_m1_setup.csv": (
-        "prog_total_gbps",
-        "prog_add_p50_us",
-        "prog_add_p99_us",
-        "prog_add_p999_us",
-        "prog_post_last_p50_us",
-        "prog_post_last_p99_us",
-        "prog_total_p50_us",
-    ),
-    "serval_diode.csv": (
-        "setup_us",
-        "rebase_us",
-        "cold_first_batch_us",
-    ),
-    "serval_mode1_scaling.csv": (
-        "encode_gbps",
-        "decode_gbps",
-        "setup_us_p50",
-        "encode_us_p50",
-        "encode_us_p99",
-        "decode_us_p50",
-        "decode_us_p99",
-    ),
-    "next_wave_highlights.csv": (
-        "encode_gbps",
-        "decode_gbps",
-        "throughput_metric",
-        "median_us",
-        "p10_us",
-        "p90_us",
-        "virtual_bytes",
-        "resident_bytes",
-    ),
+# Per-schema allowed `(active_statuses, inactive_statuses)` (R44-P1-2).
+# Schemas without a `status` column map to `(frozenset({""}), frozenset())`.
+CANONICAL_CSV_ALLOWED_STATUSES: Dict[str, Tuple[FrozenSet[str], FrozenSet[str]]] = {
+    "serval_v2_benchmarks.csv": (frozenset({""}), frozenset()),
+    "serval_stream_m2_progressive.csv": (frozenset({""}), frozenset()),
+    "serval_stream_m2_bursts.csv": (frozenset({"ok"}), frozenset()),
+    "serval_mode2_vs_cauchy.csv": (frozenset({"ok"}), frozenset({"infeasible_window"})),
+    "serval_stream_m1_recovery.csv": (frozenset({""}), frozenset()),
+    "serval_stream_m1_repair_gen.csv": (frozenset({""}), frozenset()),
+    "serval_stream_m1_setup.csv": (frozenset({""}), frozenset()),
+    "serval_ttfr.csv": (frozenset({""}), frozenset()),
+    "serval_diode.csv": (frozenset({"ok"}), frozenset()),
+    "serval_horizon.csv": (frozenset({""}), frozenset()),
+    "serval_mode1_scaling.csv": (frozenset({"ok"}), frozenset({"skipped_slow"})),
+    "serval_scalar_portability.csv": (frozenset({""}), frozenset()),
+    "next_wave_highlights.csv": (frozenset({"ok"}), frozenset({"unsupported_W"})),
+    "wave_d_r2_highlights.csv": (frozenset({""}), frozenset()),
+    "serval_montecarlo.csv": (frozenset({""}), frozenset()),
 }
+
+# Integer-valued key columns normalized before duplicate-key and loss-curve checks (R44-P2-3).
+CANONICAL_CSV_INT_KEY_COLS: Dict[str, FrozenSet[str]] = {
+    "serval_v2_benchmarks.csv": frozenset({"K", "W", "S", "loss", "reorder", "cadence", "burst"}),
+    "serval_stream_m2_progressive.csv": frozenset({"W", "S"}),
+    "serval_stream_m2_bursts.csv": frozenset({"W", "S", "burst_e"}),
+    "serval_mode2_vs_cauchy.csv": frozenset({"threads", "W", "S", "loss_param"}),
+    "serval_stream_m1_recovery.csv": frozenset({"K", "S", "e0", "max_coord"}),
+    "serval_stream_m1_repair_gen.csv": frozenset({"K", "S"}),
+    "serval_stream_m1_setup.csv": frozenset({"threads", "K", "S"}),
+    "serval_ttfr.csv": frozenset({"K", "S"}),
+    "serval_diode.csv": frozenset({"threads", "K", "S", "start_coord", "batch_or_e0"}),
+    "serval_horizon.csv": frozenset({"K", "S", "e0", "max_packet_id"}),
+    "serval_mode1_scaling.csv": frozenset({"threads", "K", "S", "horizon_start_id"}),
+    "serval_scalar_portability.csv": frozenset({"threads", "K_or_W", "S"}),
+    "next_wave_highlights.csv": frozenset({"threads", "K_or_W", "S"}),
+    "wave_d_r2_highlights.csv": frozenset(),
+    "serval_montecarlo.csv": frozenset({"K", "S", "threads"}),
+}
+
+# Exact 16 historical non-primary portability single-point L99 spot-check groups in serval_v2_benchmarks.csv
+# (`(suite, isa, K, W, S, reorder, cadence, burst)`). Every other L99 group MUST provide >= 1 usable
+# reference loss in {5, 10, 50} covering the exact same throughput metric(s) (R44-P2-2).
+HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS: FrozenSet[Tuple[str, ...]] = frozenset({
+    ("p32", "avx2", "4096", "", "1408", "", "", ""),
+    ("p32", "avx2_gfni", "4096", "", "1408", "", "", ""),
+    ("p32", "avx512", "4096", "", "1408", "", "", ""),
+    ("p32", "scalar", "4096", "", "1408", "", "", ""),
+    ("pc", "avx128", "1024", "", "1408", "", "", ""),
+    ("pc", "avx128", "4096", "", "1408", "", "", ""),
+    ("pc", "avx2", "1024", "", "1408", "", "", ""),
+    ("pc", "avx2", "4096", "", "1408", "", "", ""),
+    ("pc", "avx2_gfni", "1024", "", "1408", "", "", ""),
+    ("pc", "avx2_gfni", "4096", "", "1408", "", "", ""),
+    ("pc", "avx512", "1024", "", "1408", "", "", ""),
+    ("pc", "avx512", "4096", "", "1408", "", "", ""),
+    ("pc", "scalar", "1024", "", "1408", "", "", ""),
+    ("pc", "scalar", "4096", "", "1408", "", "", ""),
+    ("pc", "ssse3", "1024", "", "1408", "", "", ""),
+    ("pc", "ssse3", "4096", "", "1408", "", "", ""),
+})
 
 CANONICAL_CSV_META_COLS: Dict[str, Tuple[str, ...]] = {
     "serval_v2_benchmarks.csv": ("verified",),
@@ -1023,20 +1054,132 @@ def check_build_dir(
 # ---------------------------------------------------------------------------
 
 
-def load_csv_rows(csv_path: Path, required_cols: Sequence[str]) -> List[Dict[str, str]]:
+def _known_schema_columns(
+    fname: str,
+    key_cols: Tuple[str, ...],
+    tput_cols: Tuple[str, ...],
+) -> FrozenSet[str]:
+    lat_cols_base = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
+    meta_cols = CANONICAL_CSV_META_COLS.get(fname, ())
+    return frozenset(key_cols) | frozenset(meta_cols) | frozenset(tput_cols) | frozenset(lat_cols_base)
+
+
+def load_csv_rows(
+    csv_path: Path,
+    required_cols: Sequence[str],
+    expected_schema_cols: Optional[FrozenSet[str]] = None,
+) -> List[Dict[str, str]]:
+    """Parse canonical CSV strictly via `csv.reader`, rejecting duplicate/blank headers,
+    unregistered or missing registered schema columns, and any row width mismatch (R44-P1-1)."""
     if not csv_path.is_file():
         raise GateFailure(f"Missing canonical benchmark CSV: {csv_path}")
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh)
-        if reader.fieldnames is None:
+        raw_reader = csv.reader(fh)
+        try:
+            raw_header = next(raw_reader)
+        except StopIteration as exc:
+            raise GateFailure(f"Empty CSV header in {csv_path}") from exc
+        if not raw_header:
             raise GateFailure(f"Empty CSV header in {csv_path}")
-        missing = [c for c in required_cols if c not in reader.fieldnames]
-        if missing:
-            raise GateFailure(f"CSV {csv_path.name} missing required columns: {missing}")
-        rows = list(reader)
+
+        header: List[str] = []
+        seen_hdr: Set[str] = set()
+        dup_hdr: List[str] = []
+        for col_i, raw_h in enumerate(raw_header, 1):
+            h = raw_h.strip()
+            if not h:
+                raise GateFailure(f"Blank CSV header column #{col_i} in {csv_path.name}")
+            if h in seen_hdr:
+                dup_hdr.append(h)
+            else:
+                seen_hdr.add(h)
+            header.append(h)
+        if dup_hdr:
+            raise GateFailure(f"Duplicate CSV header column(s) in {csv_path.name}: {dup_hdr}")
+
+        hdr_set = frozenset(header)
+        if expected_schema_cols is not None:
+            unregistered = sorted(hdr_set - expected_schema_cols)
+            if unregistered:
+                raise GateFailure(f"Unregistered columns in {csv_path.name} escaping gate registry: {unregistered}")
+        missing_req = [c for c in required_cols if c not in hdr_set]
+        if missing_req:
+            raise GateFailure(f"CSV {csv_path.name} missing required columns: {missing_req}")
+        if expected_schema_cols is not None:
+            missing_reg = sorted(expected_schema_cols - hdr_set)
+            if missing_reg:
+                raise GateFailure(f"CSV {csv_path.name} missing registered schema columns: {missing_reg}")
+
+        ncols = len(header)
+        rows: List[Dict[str, str]] = []
+        for lineno, raw_row in enumerate(raw_reader, 2):
+            if len(raw_row) != ncols:
+                raise GateFailure(
+                    f"Row width mismatch in {csv_path.name} line {lineno}: "
+                    f"got {len(raw_row)} columns, expected {ncols}"
+                )
+            rows.append({header[i]: raw_row[i] for i in range(ncols)})
     if not rows:
         raise GateFailure(f"CSV {csv_path.name} contains 0 data rows")
     return rows
+
+
+def _canonicalize_key_token(fname: str, col: str, raw_val: str, row_idx: int) -> str:
+    val = (raw_val or "").strip()
+    if not val:
+        return ""
+    if col in CANONICAL_CSV_INT_KEY_COLS.get(fname, frozenset()):
+        if not re.match(r"^[+]?\d+$", val):
+            raise GateFailure(f"Non-integer key token {col}={raw_val!r} at {fname} row {row_idx}")
+        return str(int(val, 10))
+    return val
+
+
+def _canonical_row_key(
+    fname: str,
+    key_cols: Sequence[str],
+    row: Dict[str, str],
+    row_idx: int,
+) -> Tuple[str, ...]:
+    return tuple(_canonicalize_key_token(fname, col, row.get(col, ""), row_idx) for col in key_cols)
+
+
+def _validate_row_status_and_verified(
+    fname: str,
+    row: Dict[str, str],
+    row_idx: int,
+) -> Tuple[str, bool]:
+    """Enforce per-schema allowed active/inactive statuses and verified==1/0 parity (R44-P1-2)."""
+    if fname not in CANONICAL_CSV_ALLOWED_STATUSES:
+        raise GateFailure(f"Missing allowed-status registry for {fname}")
+    active_st, inactive_st = CANONICAL_CSV_ALLOWED_STATUSES[fname]
+    has_status_col = "status" in row
+    st = (row.get("status") or "").strip() if has_status_col else ""
+    if st not in active_st and st not in inactive_st:
+        raise GateFailure(
+            f"Disallowed status={st!r} at {fname} row {row_idx} "
+            f"(allowed active={sorted(active_st)}, inactive={sorted(inactive_st)})"
+        )
+    is_active = st in active_st
+    if "verified" in row:
+        ver = (row.get("verified") or "").strip()
+        if is_active and ver != "1":
+            raise GateFailure(f"{fname} row {row_idx} (status={st or 'ok'!r}) has verified={ver!r} != '1'")
+        if (not is_active) and ver != "0":
+            raise GateFailure(f"{fname} inactive row {row_idx} (status={st!r}) has verified={ver!r} != '0'")
+    if fname == "serval_montecarlo.csv":
+        try:
+            trials_v = int((row.get("trials") or "0").strip())
+            fail_v = int((row.get("fail_at_K") or "-1").strip())
+            ver_v = int((row.get("verified_trials") or "0").strip())
+        except ValueError as exc:
+            raise GateFailure(f"Non-integer verification counter in {fname} row {row_idx}") from exc
+        if trials_v <= 0 or fail_v != 0 or ver_v != trials_v:
+            raise GateFailure(
+                f"serval_montecarlo.csv row {row_idx} failed verification: "
+                f"trials={trials_v}, fail_at_K={fail_v}, verified_trials={ver_v}"
+            )
+    return st, is_active
 
 
 def _row_metric_columns(
@@ -1044,13 +1187,136 @@ def _row_metric_columns(
     row: Dict[str, str],
     tput_cols: Tuple[str, ...],
     lat_cols: Tuple[str, ...],
+    row_idx: int = 0,
 ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
     if fname == "wave_d_r2_highlights.csv":
         feat = (row.get("feature") or "").strip()
-        if feat in WAVE_D_SECONDARY_TPUT_FEATURES:
-            return tput_cols + ("secondary_metric",), lat_cols
-        return tput_cols, lat_cols + ("secondary_metric",)
+        if feat not in WAVE_D_KNOWN_FEATURES:
+            raise GateFailure(f"Unregistered feature={feat!r} in {fname} row {row_idx}")
+        p_tput: Tuple[str, ...] = () if feat in WAVE_D_PRIMARY_LAT_FEATURES else ("primary_metric",)
+        p_lat: Tuple[str, ...] = ("primary_metric",) if feat in WAVE_D_PRIMARY_LAT_FEATURES else ()
+        s_tput: Tuple[str, ...] = ("secondary_metric",) if feat in WAVE_D_SECONDARY_TPUT_FEATURES else ()
+        s_lat: Tuple[str, ...] = () if feat in WAVE_D_SECONDARY_TPUT_FEATURES else ("secondary_metric",)
+        return p_tput + s_tput, p_lat + s_lat
     return tput_cols, lat_cols
+
+
+def _expected_zero_metric_columns(
+    fname: str,
+    row: Dict[str, str],
+    row_idx: int,
+) -> FrozenSet[str]:
+    """Exact deterministic row-specific inactive/submode-off zero-metric bijection (R44-P2-1).
+
+    Every metric column in the returned set MUST equal +0.0 on this row; every other populated
+    metric column on this row MUST be strictly positive (> 0.0).
+    """
+    st = (row.get("status") or "").strip()
+    if fname == "serval_mode2_vs_cauchy.csv":
+        if st == "infeasible_window":
+            return frozenset({
+                "encode_mpps",
+                "encode_gbps",
+                "decode_gbps",
+                "cauchy_enc_gbps",
+                "enc_speedup_vs_cauchy",
+                "rep_p99_speedup_vs_cauchy",
+                "repair_emit_p50_us",
+                "repair_emit_p99_us",
+                "burst_rec_p50_us",
+                "burst_rec_p99_us",
+                "cauchy_rep_p50_us",
+                "cauchy_rep_p99_us",
+            })
+        threads = int(_canonicalize_key_token(fname, "threads", row.get("threads", ""), row_idx) or "0")
+        if threads > 1:
+            return frozenset({
+                "cauchy_enc_gbps",
+                "enc_speedup_vs_cauchy",
+                "rep_p99_speedup_vs_cauchy",
+                "repair_emit_p50_us",
+                "repair_emit_p99_us",
+                "burst_rec_p50_us",
+                "burst_rec_p99_us",
+                "cauchy_rep_p50_us",
+                "cauchy_rep_p99_us",
+            })
+        lp = (row.get("loss_pattern") or "").strip()
+        if lp == "uniform":
+            return frozenset({"burst_rec_p50_us", "burst_rec_p99_us"})
+        if lp == "burst":
+            return frozenset({
+                "cauchy_enc_gbps",
+                "enc_speedup_vs_cauchy",
+                "rep_p99_speedup_vs_cauchy",
+                "cauchy_rep_p50_us",
+                "cauchy_rep_p99_us",
+            })
+        raise GateFailure(f"Unregistered loss_pattern={lp!r} in {fname} row {row_idx}")
+
+    if fname == "serval_stream_m1_setup.csv":
+        threads = int(_canonicalize_key_token(fname, "threads", row.get("threads", ""), row_idx) or "0")
+        if threads > 1:
+            return frozenset({
+                "prog_total_gbps",
+                "prog_add_p50_us",
+                "prog_add_p99_us",
+                "prog_add_p999_us",
+                "prog_post_last_p50_us",
+                "prog_post_last_p99_us",
+                "prog_total_p50_us",
+            })
+        return frozenset()
+
+    if fname == "serval_diode.csv":
+        role = (row.get("role") or "").strip()
+        if role == "receiver":
+            return frozenset({"setup_us", "rebase_us", "cold_first_batch_us"})
+        if role == "sender":
+            return frozenset()
+        raise GateFailure(f"Unregistered role={role!r} in {fname} row {row_idx}")
+
+    if fname == "serval_mode1_scaling.csv":
+        if st == "skipped_slow":
+            return frozenset({
+                "encode_gbps",
+                "decode_gbps",
+                "setup_us_p50",
+                "encode_us_p50",
+                "encode_us_p99",
+                "decode_us_p50",
+                "decode_us_p99",
+            })
+        return frozenset()
+
+    if fname == "next_wave_highlights.csv":
+        if st == "unsupported_W":
+            return frozenset({
+                "encode_gbps",
+                "decode_gbps",
+                "throughput_metric",
+                "median_us",
+                "p10_us",
+                "p90_us",
+                "virtual_bytes",
+                "resident_bytes",
+            })
+        feat = (row.get("feature") or "").strip()
+        op = (row.get("op") or "").strip()
+        if feat == "NW-1_M2_Scale" and op == "enc_dec_stream":
+            return frozenset({"virtual_bytes", "resident_bytes"})
+        if feat == "NW-1_RSS" and op == "hot_rss":
+            return frozenset({"encode_gbps", "decode_gbps", "median_us", "p10_us", "p90_us"})
+        if feat in ("NW-4_2A", "NW-4_2B"):
+            if op == "plan_init":
+                return frozenset({"encode_gbps", "decode_gbps", "resident_bytes"})
+            if op in ("oneshot_decode", "plan_stripe"):
+                return frozenset({"encode_gbps", "resident_bytes"})
+        if feat == "NW-4_EXP7" and op in ("c2m", "m2c"):
+            return frozenset({"decode_gbps", "virtual_bytes", "resident_bytes"})
+        raise GateFailure(f"Unregistered feature/op ({feat!r}/{op!r}) in {fname} row {row_idx}")
+
+    return frozenset()
 
 
 def _parse_and_validate_metric_cell(
@@ -1058,7 +1324,7 @@ def _parse_and_validate_metric_cell(
     row_idx: int,
     mc: str,
     ms: str,
-    allow_cond_zero: bool,
+    expect_exact_zero: bool,
     kind_label: str,
 ) -> float:
     try:
@@ -1069,7 +1335,12 @@ def _parse_and_validate_metric_cell(
         raise GateFailure(f"Non-finite (NaN/Inf) {kind_label} metric {mc}={ms!r} at {fname} row {row_idx}")
     if math.copysign(1.0, mv) < 0.0:
         raise GateFailure(f"Non-positive {kind_label} metric {mc}={ms!r} at {fname} row {row_idx}")
-    if mv < 0.0 or (not allow_cond_zero and mv <= 0.0):
+    if expect_exact_zero:
+        if mv != 0.0:
+            raise GateFailure(
+                f"Unexpected nonzero {kind_label} metric {mc}={ms!r} on inactive cell at {fname} row {row_idx}"
+            )
+    elif mv <= 0.0:
         raise GateFailure(f"Non-positive {kind_label} metric {mc}={ms!r} at {fname} row {row_idx}")
     return mv
 
@@ -1080,120 +1351,121 @@ def check_results_dir(
 ) -> List[str]:
     notes: List[str] = []
     total_rows = 0
+    active_verified_rows = 0
+    verified_flag_rows = 0
+    montecarlo_rows = 0
+    inactive_rows = 0
+    checked_loss_pairs = 0
+    single_point_l99_groups = 0
     for fname, key_cols, req_cols, tput_cols in CANONICAL_CSV_SPECS:
         cpath = results_dir / fname
-        if not cpath.is_file():
-            # Optional historical CSVs in minimal self-test fixtures that only populate a subset;
-            # Wait: load_csv_rows fails closed when cpath is missing! Keep fail-closed!
-            pass
-        rows = load_csv_rows(cpath, req_cols)
+        known_cols = _known_schema_columns(fname, key_cols, tput_cols)
+        rows = load_csv_rows(cpath, req_cols, expected_schema_cols=known_cols)
         total_rows += len(rows)
         lat_cols_base = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
-        cond_zero_set = frozenset(CANONICAL_CSV_COND_ZERO_COLS.get(fname, ()))
-        meta_cols = frozenset(CANONICAL_CSV_META_COLS.get(fname, ()))
 
-        # Fail closed if any column in the CSV header is unaccounted for by (key | meta | tput | lat)!
-        hdr_cols = frozenset(rows[0].keys())
-        known_cols = frozenset(key_cols) | meta_cols | frozenset(tput_cols) | frozenset(lat_cols_base)
-        unregistered = sorted(hdr_cols - known_cols)
-        if unregistered:
-            raise GateFailure(f"Unregistered columns in {fname} escaping gate registry: {unregistered}")
-
-        seen_keys = set()
+        seen_keys: Set[Tuple[str, ...]] = set()
         for idx, r in enumerate(rows, 1):
-            rk = tuple((r.get(k) or "").strip() for k in key_cols)
+            rk = _canonical_row_key(fname, key_cols, r, idx)
             if rk in seen_keys:
                 raise GateFailure(f"Duplicate key row {rk} at {fname} row {idx}")
             seen_keys.add(rk)
 
-            st = (r.get("status") or "").strip()
-            if st.lower() in ("error", "oom", "fail", "failed", "corrupt", "mismatch"):
-                raise GateFailure(f"{fname} row {idx} has failure status={st!r}")
-            if fname == "serval_stream_m2_bursts.csv" and st != "ok":
-                raise GateFailure(f"{fname} row {idx} has status={st!r} != 'ok'")
-            if "verified" in r and st in ("", "ok") and (r.get("verified") or "").strip() != "1":
-                raise GateFailure(f"{fname} row {idx} (status={st or 'ok'!r}) has verified={r['verified']!r} != '1'")
+            _st, is_active = _validate_row_status_and_verified(fname, r, idx)
+            if is_active:
+                active_verified_rows += 1
+                if fname == "serval_montecarlo.csv":
+                    montecarlo_rows += 1
+                else:
+                    verified_flag_rows += 1
+            else:
+                inactive_rows += 1
 
-            if fname == "serval_montecarlo.csv":
-                trials_v = int((r.get("trials") or "0").strip())
-                fail_v = int((r.get("fail_at_K") or "-1").strip())
-                ver_v = int((r.get("verified_trials") or "0").strip())
-                if trials_v <= 0 or fail_v != 0 or ver_v != trials_v:
-                    raise GateFailure(
-                        f"serval_montecarlo.csv row {idx} failed verification: "
-                        f"trials={trials_v}, fail_at_K={fail_v}, verified_trials={ver_v}"
-                    )
-
-            row_tput_cols, row_lat_cols = _row_metric_columns(fname, r, tput_cols, lat_cols_base)
+            row_tput_cols, row_lat_cols = _row_metric_columns(fname, r, tput_cols, lat_cols_base, idx)
+            exp_zeros = _expected_zero_metric_columns(fname, r, idx)
             has_positive_metric = False
             for mc in row_tput_cols:
                 ms = (r.get(mc) or "").strip()
                 if ms:
                     mv = _parse_and_validate_metric_cell(
-                        fname, idx, mc, ms, mc in cond_zero_set, "throughput"
+                        fname, idx, mc, ms, mc in exp_zeros, "throughput"
                     )
                     if mv > 0.0:
                         has_positive_metric = True
+                elif fname != "serval_v2_benchmarks.csv":
+                    raise GateFailure(f"Blank throughput metric {mc} at {fname} row {idx}")
             for mc in row_lat_cols:
                 ms = (r.get(mc) or "").strip()
                 if ms:
                     mv = _parse_and_validate_metric_cell(
-                        fname, idx, mc, ms, mc in cond_zero_set, "latency"
+                        fname, idx, mc, ms, mc in exp_zeros, "latency"
                     )
                     if mv > 0.0:
                         has_positive_metric = True
+                elif fname != "serval_v2_benchmarks.csv":
+                    raise GateFailure(f"Blank latency metric {mc} at {fname} row {idx}")
 
-            # Active rows (status in {"", "ok"}) MUST have at least one strictly positive (> 0.0) metric!
-            if st in ("", "ok") and not has_positive_metric:
+            if is_active and not has_positive_metric:
                 raise GateFailure(f"{fname} row {idx} ({rk}) has zero strictly positive throughput or latency metrics")
 
         if fname == "serval_v2_benchmarks.csv":
             # Enforce L99 >= 0.70 * L_ref across all multi-point (suite, isa, K, W, S, reorder, cadence, burst)
-            # loss curves (including decoder-only rows where enc_gbs is blank), and fail closed if any
-            # multi-loss curve containing L99 (or any primary avx512_gfni L99 group) lacks {5, 10, 50} (R43-P2-6).
+            # loss curves (including decoder-only rows where enc_gbs is blank), pin reference-free L99 exemptions
+            # strictly to HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS (R44-P2-2), and reject duplicate numeric losses
+            # within any group (R44-P2-3).
             by_group: Dict[Tuple[str, ...], Dict[int, Tuple[float, float]]] = {}
-            for r in rows:
-                loss_s = (r.get("loss") or "").strip()
+            for r_idx, r in enumerate(rows, 1):
+                loss_s = _canonicalize_key_token(fname, "loss", r.get("loss", ""), r_idx)
+                if not loss_s:
+                    continue
                 enc_s = (r.get("enc_gbs") or "").strip()
                 dec_s = (r.get("dec_gbs") or "").strip()
-                if not loss_s or (not enc_s and not dec_s):
-                    continue
+                if not enc_s and not dec_s:
+                    raise GateFailure(
+                        f"Loss-indexed row {r_idx} (loss={loss_s}) in {fname} missing both enc_gbs and dec_gbs"
+                    )
                 gkey = (
                     r["suite"].strip(),
                     r["isa"].strip(),
-                    (r.get("K") or "").strip(),
-                    (r.get("W") or "").strip(),
-                    r["S"].strip(),
-                    (r.get("reorder") or "").strip(),
-                    (r.get("cadence") or "").strip(),
-                    (r.get("burst") or "").strip(),
+                    _canonicalize_key_token(fname, "K", r.get("K", ""), r_idx),
+                    _canonicalize_key_token(fname, "W", r.get("W", ""), r_idx),
+                    _canonicalize_key_token(fname, "S", r.get("S", ""), r_idx),
+                    _canonicalize_key_token(fname, "reorder", r.get("reorder", ""), r_idx),
+                    _canonicalize_key_token(fname, "cadence", r.get("cadence", ""), r_idx),
+                    _canonicalize_key_token(fname, "burst", r.get("burst", ""), r_idx),
                 )
-                by_group.setdefault(gkey, {})[int(loss_s)] = (
+                loss_int = int(loss_s, 10)
+                grp_map = by_group.setdefault(gkey, {})
+                if loss_int in grp_map:
+                    raise GateFailure(f"Duplicate numeric loss={loss_int} in group {gkey} at {fname} row {r_idx}")
+                grp_map[loss_int] = (
                     float(enc_s) if enc_s else 0.0,
                     float(dec_s) if dec_s else 0.0,
                 )
-            checked_loss_pairs = 0
-            single_point_l99_groups = 0
             for gkey, lmap in by_group.items():
                 if 99 in lmap:
+                    enc99, dec99 = lmap[99]
                     refs_present = [rl for rl in (5, 10, 50) if rl in lmap]
                     if not refs_present:
-                        if len(lmap) >= 2 or gkey[1] == "avx512_gfni":
-                            raise GateFailure(
-                                f"L99 group {gkey} (losses={sorted(lmap)}) missing required reference loss in {{5, 10, 50}}"
-                            )
-                        single_point_l99_groups += 1
-                        continue
-                    enc99, dec99 = lmap[99]
+                        if len(lmap) == 1 and gkey in HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS:
+                            single_point_l99_groups += 1
+                            continue
+                        raise GateFailure(
+                            f"L99 group {gkey} (losses={sorted(lmap)}) missing required reference loss in {{5, 10, 50}}"
+                        )
                     for ref_loss in refs_present:
-                        checked_loss_pairs += 1
                         enc_ref, dec_ref = lmap[ref_loss]
-                        if enc_ref > 0 and enc99 < loss_cliff_min_ratio * enc_ref:
+                        if (enc99 > 0.0 and enc_ref <= 0.0) or (dec99 > 0.0 and dec_ref <= 0.0):
+                            raise GateFailure(
+                                f"L99 group {gkey} reference L{ref_loss} missing usable throughput metric matching L99"
+                            )
+                        checked_loss_pairs += 1
+                        if enc_ref > 0.0 and enc99 < loss_cliff_min_ratio * enc_ref:
                             raise GateFailure(
                                 f"Encode loss cliff on {gkey}: L99={enc99:.4f} < "
                                 f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={enc_ref:.4f}"
                             )
-                        if dec_ref > 0 and dec99 < loss_cliff_min_ratio * dec_ref:
+                        if dec_ref > 0.0 and dec99 < loss_cliff_min_ratio * dec_ref:
                             raise GateFailure(
                                 f"Decode loss cliff on {gkey}: L99={dec99:.4f} < "
                                 f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={dec_ref:.4f}"
@@ -1201,8 +1473,11 @@ def check_results_dir(
             if checked_loss_pairs == 0:
                 raise GateFailure("serval_v2_benchmarks.csv contains 0 multi-loss L99 reference pairs")
     notes.append(
-        f"Validated {len(CANONICAL_CSV_SPECS)} canonical CSVs ({total_rows} verified rows, "
-        f"{checked_loss_pairs} L99 ref pairs + {single_point_l99_groups} single-point portability L99 spot checks, 0 loss cliffs)"
+        f"Validated {len(CANONICAL_CSV_SPECS)} canonical CSVs "
+        f"({total_rows} total rows: {active_verified_rows} active verified "
+        f"[{verified_flag_rows} verified=1 + {montecarlo_rows} montecarlo] + "
+        f"{inactive_rows} historical inactive verified=0; "
+        f"{checked_loss_pairs} L99 ref pairs + {single_point_l99_groups} pinned portability L99 rows, 0 loss cliffs)"
     )
     return notes
 
@@ -1220,34 +1495,48 @@ def compare_results_dirs(
     check_results_dir(cand_dir)
     compared_cells = 0
     for fname, key_cols, req_cols, tput_cols in CANONICAL_CSV_SPECS:
-        b_rows = load_csv_rows(base_dir / fname, req_cols)
-        c_rows = load_csv_rows(cand_dir / fname, req_cols)
-        c_map: Dict[Tuple[str, ...], Dict[str, str]] = {}
-        for cr_item in c_rows:
-            ck = tuple((cr_item.get(k) or "").strip() for k in key_cols)
+        known_cols = _known_schema_columns(fname, key_cols, tput_cols)
+        b_rows = load_csv_rows(base_dir / fname, req_cols, expected_schema_cols=known_cols)
+        c_rows = load_csv_rows(cand_dir / fname, req_cols, expected_schema_cols=known_cols)
+        c_map: Dict[Tuple[str, ...], Tuple[int, Dict[str, str]]] = {}
+        for c_idx, cr_item in enumerate(c_rows, 1):
+            ck = _canonical_row_key(fname, key_cols, cr_item, c_idx)
             if ck in c_map:
                 raise GateFailure(f"Duplicate candidate row key {ck} in {fname}")
-            c_map[ck] = cr_item
+            c_map[ck] = (c_idx, cr_item)
         lat_cols_base = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
-        cond_zero_set = frozenset(CANONICAL_CSV_COND_ZERO_COLS.get(fname, ()))
         for row_i, br in enumerate(b_rows, 1):
-            k = tuple(br.get(col, "").strip() for col in key_cols)
+            k = _canonical_row_key(fname, key_cols, br, row_i)
             if k not in c_map:
                 raise GateFailure(f"Ratchet violation: deleted baseline row {k} from {fname}")
-            cr = c_map[k]
-            row_tput_cols, row_lat_cols = _row_metric_columns(fname, br, tput_cols, lat_cols_base)
+            c_idx, cr = c_map[k]
+
+            st_b, b_active = _validate_row_status_and_verified(fname, br, row_i)
+            st_c, c_active = _validate_row_status_and_verified(fname, cr, c_idx)
+            if b_active and not c_active:
+                raise GateFailure(
+                    f"Candidate downgraded active baseline row {k} in {fname}: status {st_b or 'ok'!r} -> {st_c!r}"
+                )
+            if st_c != st_b:
+                raise GateFailure(
+                    f"Candidate altered row status on {k} in {fname}: base={st_b!r}, cand={st_c!r}"
+                )
+
+            row_tput_cols, row_lat_cols = _row_metric_columns(fname, br, tput_cols, lat_cols_base, row_i)
+            b_exp_zeros = _expected_zero_metric_columns(fname, br, row_i)
+            c_exp_zeros = _expected_zero_metric_columns(fname, cr, c_idx)
             row_compared = 0
             for metric in row_tput_cols:
                 bs = (br.get(metric) or "").strip()
                 cs = (cr.get(metric) or "").strip()
                 if not bs:
                     if cs:
-                        _parse_and_validate_metric_cell(fname, row_i, metric, cs, metric in cond_zero_set, "throughput")
+                        _parse_and_validate_metric_cell(fname, c_idx, metric, cs, metric in c_exp_zeros, "throughput")
                     continue
                 if not cs:
                     raise GateFailure(f"Candidate blanked throughput metric {metric} on row {k} in {fname}")
-                b_val = _parse_and_validate_metric_cell(fname, row_i, metric, bs, metric in cond_zero_set, "throughput")
-                c_val = _parse_and_validate_metric_cell(fname, row_i, metric, cs, metric in cond_zero_set, "throughput")
+                b_val = _parse_and_validate_metric_cell(fname, row_i, metric, bs, metric in b_exp_zeros, "throughput")
+                c_val = _parse_and_validate_metric_cell(fname, c_idx, metric, cs, metric in c_exp_zeros, "throughput")
                 if b_val > 0.0:
                     if c_val <= 0.0:
                         raise GateFailure(
@@ -1263,17 +1552,22 @@ def compare_results_dirs(
                         )
                     compared_cells += 1
                     row_compared += 1
+                elif c_val != 0.0:
+                    raise GateFailure(
+                        f"Unexpected nonzero throughput metric {metric} on inactive cell {k} in {fname}: "
+                        f"base=0.0, cand={c_val:.4f}"
+                    )
             for metric in row_lat_cols:
                 bs = (br.get(metric) or "").strip()
                 cs = (cr.get(metric) or "").strip()
                 if not bs:
                     if cs:
-                        _parse_and_validate_metric_cell(fname, row_i, metric, cs, metric in cond_zero_set, "latency")
+                        _parse_and_validate_metric_cell(fname, c_idx, metric, cs, metric in c_exp_zeros, "latency")
                     continue
                 if not cs:
                     raise GateFailure(f"Candidate blanked latency metric {metric} on row {k} in {fname}")
-                b_val = _parse_and_validate_metric_cell(fname, row_i, metric, bs, metric in cond_zero_set, "latency")
-                c_val = _parse_and_validate_metric_cell(fname, row_i, metric, cs, metric in cond_zero_set, "latency")
+                b_val = _parse_and_validate_metric_cell(fname, row_i, metric, bs, metric in b_exp_zeros, "latency")
+                c_val = _parse_and_validate_metric_cell(fname, c_idx, metric, cs, metric in c_exp_zeros, "latency")
                 if b_val > 0.0:
                     if c_val <= 0.0:
                         raise GateFailure(
@@ -1294,14 +1588,13 @@ def compare_results_dirs(
                         f"Unexpected nonzero latency metric {metric} on inactive row {k} in {fname}: "
                         f"base=0.0, cand={c_val:.4f}"
                     )
-            st_b = (br.get("status") or "").strip()
-            if st_b in ("", "ok") and row_compared == 0:
+            if b_active and row_compared == 0:
                 raise GateFailure(f"Uncovered canonical row {k} in {fname}: 0 metrics compared")
     return [f"Baseline vs candidate CSV comparison PASS ({compared_cells} metric cells within {max_noise_pct:.1f}%)"]
 
 
 # ---------------------------------------------------------------------------
-# 5. Deterministic 22-Case Self-Test Suite (`--self-test`)
+# 5. Deterministic 29-Case Self-Test Suite (`--self-test`)
 # ---------------------------------------------------------------------------
 
 
@@ -1695,8 +1988,9 @@ def run_self_tests(repo_root: Path) -> List[str]:
             encoding="utf-8",
         )
         expect_gate_failure("22a_unregistered_col", lambda: check_results_dir(cand_res), "Unregistered columns")
+        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
         with cand_v2.open("r", encoding="utf-8", newline="") as fh:
-            v2_fnames = list(csv.DictReader(fh).fieldnames or [])
+            v2_fnames = list(next(csv.reader(fh)))
         orphan_row = {fn_k: "" for fn_k in v2_fnames}
         orphan_row.update({"suite": "m2", "isa": "avx512_gfni", "W": "9999", "S": "1408", "loss": "99", "reorder": "0", "cadence": "10", "burst": "1", "dec_gbs": "2.5000", "verified": "1"})
         cand_v2.write_text(
@@ -1711,6 +2005,242 @@ def run_self_tests(repo_root: Path) -> List[str]:
         cand_v2.write_text(orig_v2_csv, encoding="utf-8")
         passed.append("22_unregistered_column_and_orphan_l99_rejected")
 
+        # Case 23: R44-P0-1 — wave_d_r2_highlights.csv feature "7.4a" primary_metric (`verify_p50_us`) is lower-is-better latency
+        cand_wd = cand_res / "wave_d_r2_highlights.csv"
+        orig_wd_csv = cand_wd.read_text(encoding="utf-8")
+        for lbl_74a in ("K=64", "K=1024", "K=4096"):
+            # Doubling latency MUST fail closed
+            _mutate_csv_cell(
+                cand_wd,
+                lambda r_it, lb=lbl_74a: r_it.get("feature") == "7.4a" and r_it.get("label") == lb,
+                "primary_metric",
+                "9999.0",
+            )
+            expect_gate_failure(
+                f"23a_74a_double_{lbl_74a}",
+                lambda: compare_results_dirs(fix / "results", cand_res),
+                "Latency regression in wave_d_r2_highlights.csv",
+            )
+            cand_wd.write_text(orig_wd_csv, encoding="utf-8")
+            # Halving latency MUST pass
+            with cand_wd.open("r", encoding="utf-8", newline="") as fh:
+                wd_rdr = csv.DictReader(fh)
+                wd_fnames = list(wd_rdr.fieldnames or [])
+                wd_rows = list(wd_rdr)
+            for r_it in wd_rows:
+                if r_it.get("feature") == "7.4a" and r_it.get("label") == lbl_74a:
+                    r_it["primary_metric"] = f"{float(r_it['primary_metric']) * 0.5:.6f}"
+            with cand_wd.open("w", encoding="utf-8", newline="") as fh:
+                wr = csv.DictWriter(fh, fieldnames=wd_fnames, lineterminator="\n")
+                wr.writeheader()
+                wr.writerows(wd_rows)
+            compare_results_dirs(fix / "results", cand_res)
+            cand_wd.write_text(orig_wd_csv, encoding="utf-8")
+        _mutate_csv_cell(cand_wd, lambda _r: True, "feature", "UNKNOWN_WAVE_D_FEAT")
+        expect_gate_failure("23b_unknown_waved_feat", lambda: check_results_dir(cand_res), "Unregistered feature=")
+        cand_wd.write_text(orig_wd_csv, encoding="utf-8")
+        passed.append("23_wave_d_74a_verification_latency_direction_enforced")
+
+        # Case 24: R44-P1-1 — Duplicate CSV headers, missing registered non-required columns, and row-width mismatches fail closed
+        cand_v2.write_text(
+            v2_lines[0] + ",emit_p99_ns\n"
+            + "\n".join(ln.replace(",120.0,", ",NaN,") + ",120.0" for ln in v2_lines[1:]) + "\n",
+            encoding="utf-8",
+        )
+        expect_gate_failure("24a_dup_header_check", lambda: check_results_dir(cand_res), "Duplicate CSV header")
+        expect_gate_failure(
+            "24b_dup_header_cmp",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Duplicate CSV header",
+        )
+        # Drop registered non-required column `emit_p99_ns`
+        ep99_idx = v2_fnames.index("emit_p99_ns")
+        stripped_lines = [
+            ",".join(col for ci, col in enumerate(ln.split(",")) if ci != ep99_idx)
+            for ln in v2_lines
+        ]
+        cand_v2.write_text("\n".join(stripped_lines) + "\n", encoding="utf-8")
+        expect_gate_failure(
+            "24c_missing_registered_col",
+            lambda: check_results_dir(cand_res),
+            "missing registered schema columns",
+        )
+        # Extra trailing field on one data row
+        cand_v2.write_text(v2_lines[0] + "\n" + v2_lines[1] + ",EXTRA_CELL\n" + "\n".join(v2_lines[2:]) + "\n", encoding="utf-8")
+        expect_gate_failure("24d_row_width_wide", lambda: check_results_dir(cand_res), "Row width mismatch")
+        # Short row missing trailing field
+        cand_v2.write_text(v2_lines[0] + "\n" + ",".join(v2_lines[1].split(",")[:-1]) + "\n" + "\n".join(v2_lines[2:]) + "\n", encoding="utf-8")
+        expect_gate_failure("24e_row_width_short", lambda: check_results_dir(cand_res), "Row width mismatch")
+        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+        passed.append("24_duplicate_header_missing_schema_col_and_row_width_rejected")
+
+        # Case 25: R44-P1-2 — Unknown status with verified=0 and candidate de-verification of active baseline keys fail closed
+        cand_diode = cand_res / "serval_diode.csv"
+        orig_diode_csv = cand_diode.read_text(encoding="utf-8")
+        diode_lines = orig_diode_csv.splitlines()
+        diode_hdr = diode_lines[0].split(",")
+        d_st_idx = diode_hdr.index("status")
+        d_ver_idx = diode_hdr.index("verified")
+        d_row1 = diode_lines[1].split(",")
+        d_row1[d_st_idx] = "unknown_custom_status"
+        d_row1[d_ver_idx] = "0"
+        cand_diode.write_text("\n".join([diode_lines[0], ",".join(d_row1)] + diode_lines[2:]) + "\n", encoding="utf-8")
+        expect_gate_failure("25a_diode_unknown_status_check", lambda: check_results_dir(cand_res), "Disallowed status=")
+        expect_gate_failure(
+            "25b_diode_unknown_status_cmp",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Disallowed status=",
+        )
+        cand_diode.write_text(orig_diode_csv, encoding="utf-8")
+
+        # Downgrading an active `ok`/`verified=1` row in serval_mode1_scaling.csv to `skipped_slow`/`verified=0` fails compare_results_dirs
+        cand_m1s = cand_res / "serval_mode1_scaling.csv"
+        orig_m1s_csv = cand_m1s.read_text(encoding="utf-8")
+        with cand_m1s.open("r", encoding="utf-8", newline="") as fh:
+            m1s_rdr = csv.DictReader(fh)
+            m1s_fnames = list(m1s_rdr.fieldnames or [])
+            m1s_rows = list(m1s_rdr)
+        for r_it in m1s_rows:
+            if r_it.get("status") == "ok":
+                r_it["status"] = "skipped_slow"
+                r_it["verified"] = "0"
+                for zc in ("encode_gbps", "decode_gbps", "setup_us_p50", "encode_us_p50", "encode_us_p99", "decode_us_p50", "decode_us_p99"):
+                    r_it[zc] = "0"
+                break
+        with cand_m1s.open("w", encoding="utf-8", newline="") as fh:
+            wr = csv.DictWriter(fh, fieldnames=m1s_fnames, lineterminator="\n")
+            wr.writeheader()
+            wr.writerows(m1s_rows)
+        expect_gate_failure(
+            "25c_downgraded_active_baseline_key",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Candidate downgraded active baseline row",
+        )
+        cand_m1s.write_text(orig_m1s_csv, encoding="utf-8")
+        passed.append("25_allowed_statuses_and_active_key_verification_enforced")
+
+        # Case 26: R44-P2-1 — Row-specific zero bijection rejects zeroing active cells AND rejects inactive 0 -> 777 throughput mutation
+        _mutate_csv_cell(cand_diode, lambda r_it: r_it.get("role") == "sender", "setup_us", "0")
+        expect_gate_failure("26a_diode_sender_setup_zero", lambda: check_results_dir(cand_res), "Non-positive latency metric setup_us")
+        cand_diode.write_text(orig_diode_csv, encoding="utf-8")
+
+        cand_m2c = cand_res / "serval_mode2_vs_cauchy.csv"
+        orig_m2c_csv = cand_m2c.read_text(encoding="utf-8")
+        _mutate_csv_cell(
+            cand_m2c,
+            lambda r_it: r_it.get("status") == "ok" and r_it.get("threads") == "1" and r_it.get("loss_pattern") == "uniform",
+            "cauchy_enc_gbps",
+            "0",
+        )
+        expect_gate_failure(
+            "26b_m2c_active_cauchy_zero",
+            lambda: check_results_dir(cand_res),
+            "Non-positive throughput metric cauchy_enc_gbps",
+        )
+        cand_m2c.write_text(orig_m2c_csv, encoding="utf-8")
+
+        # Mutate inactive cauchy_enc_gbps from 0 -> 777 on row 3 (`1T` `burst` `status=ok`)
+        _mutate_csv_cell(
+            cand_m2c,
+            lambda r_it: r_it.get("status") == "ok" and r_it.get("threads") == "1" and r_it.get("loss_pattern") == "burst",
+            "cauchy_enc_gbps",
+            "777",
+        )
+        expect_gate_failure(
+            "26c_m2c_inactive_cauchy_nonzero_check",
+            lambda: check_results_dir(cand_res),
+            "Unexpected nonzero throughput metric cauchy_enc_gbps",
+        )
+        expect_gate_failure(
+            "26d_m2c_inactive_cauchy_nonzero_cmp",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Unexpected nonzero throughput metric cauchy_enc_gbps",
+        )
+        cand_m2c.write_text(orig_m2c_csv, encoding="utf-8")
+
+        cand_setup = cand_res / "serval_stream_m1_setup.csv"
+        orig_setup_csv = cand_setup.read_text(encoding="utf-8")
+        _mutate_csv_cell(cand_setup, lambda r_it: r_it.get("threads") == "1", "prog_total_gbps", "0")
+        expect_gate_failure(
+            "26e_m1_setup_1t_prog_zero",
+            lambda: check_results_dir(cand_res),
+            "Non-positive throughput metric prog_total_gbps",
+        )
+        cand_setup.write_text(orig_setup_csv, encoding="utf-8")
+        passed.append("26_row_specific_zero_bijection_and_inactive_tput_parity_enforced")
+
+        # Case 27: R44-P2-2 — Non-primary unpinned single-point L99 group and blank-metric L99 row fail closed
+        non_primary_l99 = {fn_k: "" for fn_k in v2_fnames}
+        non_primary_l99.update({
+            "suite": "m2", "isa": "avx2", "W": "9999", "S": "1408", "loss": "99",
+            "reorder": "0", "cadence": "10", "burst": "1", "dec_gbs": "2.5000", "verified": "1",
+        })
+        cand_v2.write_text(
+            orig_v2_csv + ",".join(non_primary_l99[fn_k] for fn_k in v2_fnames) + "\n",
+            encoding="utf-8",
+        )
+        expect_gate_failure(
+            "27a_nonprimary_unpinned_l99",
+            lambda: check_results_dir(cand_res),
+            "missing required reference loss",
+        )
+        blank_tput_l99 = dict(non_primary_l99)
+        blank_tput_l99["dec_gbs"] = ""
+        blank_tput_l99["dec_rep_p50_ns"] = "250.0"
+        cand_v2.write_text(
+            orig_v2_csv + ",".join(blank_tput_l99[fn_k] for fn_k in v2_fnames) + "\n",
+            encoding="utf-8",
+        )
+        expect_gate_failure(
+            "27b_blank_tput_l99",
+            lambda: check_results_dir(cand_res),
+            "missing both enc_gbs and dec_gbs",
+        )
+        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+        passed.append("27_pinned_historical_l99_allowlist_enforced")
+
+        # Case 28: R44-P2-3 — Numerically duplicate losses ("99" and "099") cannot overwrite a collapsed L99 cliff
+        if m2_ref_cols is None:
+            raise GateFailure("Missing m2_ref_cols for Case 28")
+        m2_l99_collapsed = list(m2_ref_cols)
+        m2_l99_collapsed[loss_idx] = "99"
+        m2_l99_collapsed[dec_idx] = f"{float(m2_ref_cols[dec_idx]) * 0.40:.4f}"
+        m2_l099_healthy = list(m2_ref_cols)
+        m2_l099_healthy[loss_idx] = "099"
+        m2_l099_healthy[dec_idx] = m2_ref_cols[dec_idx]
+        cand_v2.write_text(
+            "\n".join(v2_lines + [",".join(m2_l99_collapsed), ",".join(m2_l099_healthy)]) + "\n",
+            encoding="utf-8",
+        )
+        expect_gate_failure("28_dup_numeric_loss_099", lambda: check_results_dir(cand_res), "Duplicate key row")
+        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+        passed.append("28_normalized_numeric_loss_duplicate_rejected")
+
+        # Case 29: R44-P2-4 — Strict exact `.gnu.version_d` section matching in audit_isa.py rejects `.gnu.version_d.extra`
+        import importlib.util
+        audit_spec = importlib.util.spec_from_file_location("audit_isa_mod", repo_root / "tests/audit_isa.py")
+        if audit_spec is None or audit_spec.loader is None:
+            raise GateFailure("Could not load tests/audit_isa.py for self-test 29")
+        audit_mod = importlib.util.module_from_spec(audit_spec)
+        audit_spec.loader.exec_module(audit_mod)
+        good_ver = (
+            "Version definition section '.gnu.version_d' contains 2 entries:\n"
+            "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libserval.so.1\n"
+            "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: SERVAL_1.0\n"
+        )
+        ok_has, ok_cnt, ok_bad = audit_mod.parse_verdef_readelf_output(good_ver)
+        if not (ok_has and ok_cnt == 1 and not ok_bad):
+            raise GateFailure(f"Expected valid .gnu.version_d parse, got {(ok_has, ok_cnt, ok_bad)}")
+        bad_extra_ver = good_ver.replace("'.gnu.version_d'", "'.gnu.version_d.extra'")
+        b_has, b_cnt, b_bad = audit_mod.parse_verdef_readelf_output(bad_extra_ver)
+        if b_has or b_cnt != 0 or "section:.gnu.version_d.extra" not in b_bad:
+            raise GateFailure(f"Failed to reject .gnu.version_d.extra: {(b_has, b_cnt, b_bad)}")
+        bad_sym_hdr = good_ver.replace("Version definition section", "Version symbols section")
+        s_has, s_cnt, _s_bad = audit_mod.parse_verdef_readelf_output(bad_sym_hdr)
+        if s_has or s_cnt != 0:
+            raise GateFailure(f"Failed to reject non-definition section heading: {(s_has, s_cnt)}")
+        passed.append("29_exact_gnu_version_d_section_name_enforced")
+
     return passed
 
 
@@ -1721,7 +2251,7 @@ def run_self_tests(repo_root: Path) -> List[str]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Serval fail-closed Spec-Anchor & Performance Gate")
-    ap.add_argument("--self-test", action="store_true", help="Run 22 positive & negative fail-closed self-tests")
+    ap.add_argument("--self-test", action="store_true", help="Run 29 positive & negative fail-closed self-tests")
     ap.add_argument("--check-source", nargs="?", const=".", metavar="REPO_ROOT", help="Audit source Spec Anchor")
     ap.add_argument("--check-build", metavar="BUILD_DIR", help="Audit hooks-off shared build, ABI, stack & sections")
     ap.add_argument("--baseline-build", metavar="BASE_BUILD_DIR", help="Baseline build for static/PMU insn & A/B parity")

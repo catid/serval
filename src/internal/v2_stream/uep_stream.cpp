@@ -37,7 +37,10 @@ template <typename T>
 
 // Header mode nibbles:
 //   hi-nibble = field/law family (`0xA0`=GF32, `0xB0`=GF8 NormCauchy, `0xC0`=GF16, `0xD0`=GF8 SR)
-//   lo-nibble = canonical active-support descriptor (`0`=All, `1`=Mask64, `2`=Runs4, `3`=AnchorMask48)
+//   lo-nibble:
+//     bits 1..0 = canonical active-support descriptor (`0`=All, `1`=Mask64, `2`=Runs4, `3`=AnchorMask48)
+//     bit  2    = `kUepHdrExplicitHOnly` (`0x04`: CRC-16-authenticated explicit all-H support under PREFIX_TIER)
+//     bit  3    = `kUepHdrFallbackNonH`  (`0x08`: CRC-16-authenticated non-H / fallback support under PREFIX_TIER)
 inline constexpr uint8_t kUepFamilyGf32 = 0xA0u;
 inline constexpr uint8_t kUepFamilyGf8Cauchy = 0xB0u;
 inline constexpr uint8_t kUepFamilyGf16 = 0xC0u;
@@ -47,6 +50,7 @@ inline constexpr uint8_t kUepSubAll = 0x00u;
 inline constexpr uint8_t kUepSubMask64 = 0x01u;
 inline constexpr uint8_t kUepSubRuns4 = 0x02u;
 inline constexpr uint8_t kUepSubAnchor48 = 0x03u;
+inline constexpr uint8_t kUepHdrExplicitHOnly = 0x04u;
 inline constexpr uint8_t kUepHdrFallbackNonH = 0x08u;
 
 inline constexpr uint32_t kMaxVWords = 8u;  // v_max <= 512
@@ -1457,8 +1461,12 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
     const UepFieldKind fk = enc->layout.fk;
     const bool has_prefix_tier_enc = ((enc->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u);
     const bool non_h_scope_enc = has_prefix_tier_enc && (max_tier > 0u || fell_back_any);
+    const bool explicit_h_only_enc = has_prefix_tier_enc && !non_h_scope_enc;
     const uint8_t hdr_mode = static_cast<uint8_t>(
-        field_kind_to_family(fk) | (non_h_scope_enc ? kUepHdrFallbackNonH : 0u) | sub_mode);
+        field_kind_to_family(fk) |
+        (non_h_scope_enc ? kUepHdrFallbackNonH : 0u) |
+        (explicit_h_only_enc ? kUepHdrExplicitHOnly : 0u) |
+        sub_mode);
 
     uint16_t max_qwire = 0u;
     for (uint32_t i = 0u; i < active_cnt; ++i) {
@@ -1478,7 +1486,7 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
         gf8_row_label = ord31 % max_gf8_rows;
         same_gf8_ctx = enc->gf8_ctx_valid &&
                        enc->gf8_ctx_newest == newest_seq &&
-                       ((enc->gf8_ctx_mode & 0xF7u) == (hdr_mode & 0xF7u)) &&
+                       ((enc->gf8_ctx_mode & 0xF3u) == (hdr_mode & 0xF3u)) &&
                        enc->gf8_ctx_span == static_cast<uint16_t>(avail) &&
                        enc->gf8_ctx_mask == mask_or_runs;
         if (same_gf8_ctx && ((enc->gf8_used_rows_mask >> gf8_row_label) & 1u) != 0u) {
@@ -2393,9 +2401,12 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     const bool has_prefix_tier = ((dec->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u);
     const uint8_t hdr_mode = wire_data[0];
     const bool non_h_scope = ((hdr_mode & kUepHdrFallbackNonH) != 0u);
-    const uint8_t sub_mode = static_cast<uint8_t>(hdr_mode & 0x07u);
-    if ((hdr_mode & 0xF0u) != expected_family || sub_mode > kUepSubAnchor48 ||
-        (non_h_scope && !has_prefix_tier)) {
+    const bool explicit_h_only = ((hdr_mode & kUepHdrExplicitHOnly) != 0u);
+    const uint8_t sub_mode = static_cast<uint8_t>(hdr_mode & 0x03u);
+    if ((hdr_mode & 0xF0u) != expected_family ||
+        sub_mode > kUepSubAnchor48 ||
+        (explicit_h_only && non_h_scope) ||
+        ((explicit_h_only || non_h_scope) && !has_prefix_tier)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     const uint8_t epoch8 = wire_data[1];
@@ -2552,6 +2563,10 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     }
 
     (void)new_vars_needed;
+    if (explicit_h_only && any_known_non_h) {
+        dec->stats.inconsistent_rejected += 1u;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
     auto commit_frontier = [&](const uint32_t* preserve_coeffs = nullptr) noexcept {
         if (!dec->has_seen_any || newest_seq > dec->highest_seq_seen) {
             dec->highest_seq_seen = newest_seq;
@@ -2606,11 +2621,13 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     }();
     const uint8_t* body = wire_data + kUepWireHeaderBytes;
 
-    // R43-P2-4: Derive H-only scope strictly from CRC-16-authenticated wire hdr_mode (0 unauthenticated directive bits!),
-    // and conservatively treat all-window (`kUepSubAll`) equations with 0 known witnesses as Full stage so legacy unflagged
-    // all-L fallback inputs are never misclassified as H-only.
-    const bool is_h_scoped =
-        has_prefix_tier && !non_h_scope && !any_known_non_h && !(sub_mode == kUepSubAll && n_known == 0u);
+    // R43-P2-4 & R44-P1-3: Derive H-only scope strictly from CRC-16-authenticated wire hdr_mode
+    // (`kUepHdrExplicitHOnly = 0x04u`), while keeping conservative Full classification for legacy unmarked
+    // multi-variable `kUepSubAll && n_known == 0` descriptors (and resolving unmarked `n_unk == 1` singletons
+    // from their validated raw singleton tier in the precheck below BEFORE Stage-2 repivoting!).
+    bool is_h_scoped =
+        has_prefix_tier &&
+        (explicit_h_only || (!non_h_scope && !any_known_non_h && !(sub_mode == kUepSubAll && n_known == 0u)));
 
     const uint32_t U_all = dec->layout.u_cap;
     const uint32_t V_all = dec->layout.v_max;
@@ -2683,8 +2700,10 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             return SERVAL_STATUS_DEPENDENT_REPAIR;
         }
 
-        // R43-P1-1 & R43-P2-4: Raw n_unk == 1 self-consistency precheck BEFORE touching any pivot!
-        // A malformed raw singleton fails on its own and NEVER attributes strikes or evicts valid pivots.
+        // R43-P1-1, R43-P2-4 & R44-P1-3: Raw n_unk == 1 self-consistency precheck BEFORE touching any pivot!
+        // A malformed raw singleton fails on its own (never attributing strikes or evicting valid pivots), and
+        // for legacy unmarked singletons (`!non_h_scope && !explicit_h_only`) its validated raw tier resolves
+        // ambiguous all-window `n_known == 0` H-only scope BEFORE Stage-2 repivoting!
         if (evict_attempt == 0u && n_unk == 1u) {
             copy_slot_active(fk, dec->scratch_planar, dec->work_planar, P, cur_qsimd);
             if (dec->unk_coeffs[0] != 1u) {
@@ -2693,10 +2712,19 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             size_t raw_actual_b = 0u;
             if (!validate_and_unpack_slot(fk, dec->scratch_planar, P, cur_qsimd,
                                           dec->opts.packet_bytes, has_prefix_tier,
-                                          nullptr, 0u, raw_actual_b) ||
-                (is_h_scoped && extract_packed_slot_tier(fk, dec->scratch_planar, P) != 0u)) {
+                                          nullptr, 0u, raw_actual_b)) {
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+            if (has_prefix_tier) {
+                const uint8_t raw_tier = extract_packed_slot_tier(fk, dec->scratch_planar, P);
+                if (is_h_scoped && raw_tier != 0u) {
+                    dec->stats.inconsistent_rejected += 1u;
+                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                }
+                if (!non_h_scope && !any_known_non_h && raw_tier == 0u) {
+                    is_h_scoped = true;
+                }
             }
         }
 

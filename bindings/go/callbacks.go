@@ -27,6 +27,7 @@ type callbackEntry struct {
 }
 
 var callbackPanicHook atomic.Value // stores func(any)
+var testGoroutineIDHook atomic.Pointer[func() int64]
 
 // SetCallbackPanicHandler installs an optional hook invoked whenever a RecoverCallback panics
 // (panics are always recovered at the cgo boundary so they never unwind across C++ frames).
@@ -35,6 +36,9 @@ func SetCallbackPanicHandler(fn func(any)) {
 }
 
 func currentGoroutineID() int64 {
+	if fnPtr := testGoroutineIDHook.Load(); fnPtr != nil && *fnPtr != nil {
+		return (*fnPtr)()
+	}
 	var buf [64]byte
 	n := runtime.Stack(buf[:], false)
 	const prefix = "goroutine "

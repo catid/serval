@@ -459,27 +459,44 @@ func NewStreamDecoderWithPool(cfg StreamConfig, pool *ThreadPool) (*StreamDecode
 	return d, nil
 }
 
-func (st *decoderState) isCallbackOwner() bool {
+type callbackAccessKind uint8
+
+const (
+	cbAccessExternal  callbackAccessKind = iota // safe to acquire opMu.Lock()
+	cbAccessOwner                               // current goroutine is verified callback owner
+	cbAccessAmbiguous                           // callback active, but owner or current GID parse failed (<= 0)
+)
+
+// classifyCallbackAccess classifies caller callback ownership while sampling currentGoroutineID()
+// AT MOST ONCE per operation (R44-P3-1), preventing any split-observation fallthrough into opMu.Lock()
+// if a transient parse failure occurs while cbGID holds a positive owner ID.
+func (st *decoderState) classifyCallbackAccess() callbackAccessKind {
+	depth := st.cbDepth.Load()
 	owner := st.cbGID.Load()
+	if depth <= 0 && owner == 0 {
+		return cbAccessExternal
+	}
 	if owner <= 0 {
-		return false
+		if depth > 0 {
+			return cbAccessAmbiguous
+		}
+		return cbAccessExternal
 	}
 	gid := currentGoroutineID()
-	return gid > 0 && owner == gid
+	if gid <= 0 {
+		if depth > 0 || st.cbDepth.Load() > 0 || st.cbGID.Load() != 0 {
+			return cbAccessAmbiguous
+		}
+		return cbAccessExternal
+	}
+	if gid == owner {
+		return cbAccessOwner
+	}
+	return cbAccessExternal
 }
 
-// hasAmbiguousActiveCallback returns true when a callback is currently in flight (cbDepth > 0)
-// and goroutine-ID parsing failed (<= 0), in which case blocking on opMu.Lock() could deadlock
-// a synchronous reentrant callback or panic-hook call on the mutex-holding goroutine (R43-P2-2).
-func (st *decoderState) hasAmbiguousActiveCallback() bool {
-	if st.cbDepth.Load() <= 0 {
-		return false
-	}
-	owner := st.cbGID.Load()
-	if owner <= 0 {
-		return true
-	}
-	return currentGoroutineID() <= 0
+func (st *decoderState) isCallbackOwner() bool {
+	return st.classifyCallbackAccess() == cbAccessOwner
 }
 
 func (st *decoderState) enterCallback() int64 {
@@ -532,13 +549,13 @@ func (d *StreamDecoder) beginExclusive(allowInCallback bool) (*decoderState, *C.
 		return nil, nil, false, false
 	}
 	st := d.st
-	if st.isCallbackOwner() {
+	switch st.classifyCallbackAccess() {
+	case cbAccessOwner:
 		if !allowInCallback || st.raw == nil {
 			return nil, nil, false, true
 		}
 		return st, st.raw, true, true
-	}
-	if st.hasAmbiguousActiveCallback() {
+	case cbAccessAmbiguous:
 		return nil, nil, false, true
 	}
 	st.opMu.Lock()
@@ -561,7 +578,7 @@ func (d *StreamDecoder) Close() error {
 		return nil
 	}
 	st := d.st
-	if st.isCallbackOwner() || st.hasAmbiguousActiveCallback() {
+	if st.classifyCallbackAccess() != cbAccessExternal {
 		return ErrInvalidArgument
 	}
 	st.opMu.Lock()

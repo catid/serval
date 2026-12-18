@@ -3559,7 +3559,9 @@ void build_canonical_prod_uep_pkt20(const Mask256& m,
     }
 
     std::memset(out_pkt20, 0, 20u);
-    out_pkt20[0] = static_cast<uint8_t>(0xA0u | sub_mode);
+    const bool has_any_h = (m.popcount(avail) > 0u);
+    const uint8_t scope_bit = has_any_h ? 0x04u : 0x08u;
+    out_pkt20[0] = static_cast<uint8_t>(0xA0u | scope_bit | sub_mode);
     out_pkt20[1] = static_cast<uint8_t>(session_epoch & 0xFFu);
     const uint16_t qw = 1u;
     const uint16_t sp = static_cast<uint16_t>(avail);
@@ -3579,8 +3581,12 @@ void run_track_c_priority_map_tournament(
     out << "scheme,wire_bytes_per_rep,n_cohort,surviving_reps,interleaved_rec_pct,contiguous_rec_pct,"
            "decode_ns,desync_trials_executed,raw_desync_fa_pct,crc16_epoch8_desync_fa_pct,crc16_epoch32_desync_fa_pct,"
            "prod_16b_any_ep_hdr_accept_pct,prod_16b_same_ep8_hdr_accept_pct,"
-           "prod_16b_any_ep_fa_pct,prod_16b_same_ep8_fa_pct,"
+           "prod_16b_any_ep_enc_sup_mismatch_pct,prod_16b_same_ep8_enc_sup_mismatch_pct,"
            "prod_16b_any_ep_overlap_erased,prod_16b_same_ep8_overlap_erased,"
+           "uncond_any_b_rej_inconsistent,uncond_any_b_dep,uncond_any_b_admitted_ok,"
+           "uncond_any_stalled_incomplete,uncond_any_clean_exact_rec,uncond_any_exact_rec_pkts,"
+           "uncond_same_ep8_b_rej_inconsistent,uncond_same_ep8_b_dep,uncond_same_ep8_b_admitted_ok,"
+           "uncond_same_ep8_stalled_incomplete,uncond_same_ep8_clean_exact_rec,uncond_same_ep8_exact_rec_pkts,"
            "prod_16b_any_ep_corrupt_pop_pct,prod_16b_same_ep8_corrupt_pop_pct,"
            "ctrl_overlap_trials,ctrl_b_rej_inconsistent,ctrl_b_dep,ctrl_b_admitted_ok,"
            "ctrl_stalled_incomplete,ctrl_clean_exact_rec,ctrl_corrupt_pop,git_sha,bin_sha256\n";
@@ -3637,16 +3643,28 @@ void run_track_c_priority_map_tournament(
         double ep32_fa_pct;
         uint64_t prod16_any_hdr_acc;
         uint64_t prod16_same_ep8_hdr_acc;
-        uint64_t prod16_any_fa;
-        uint64_t prod16_same_ep8_fa;
+        uint64_t prod16_any_enc_sup_mismatch;
+        uint64_t prod16_same_ep8_enc_sup_mismatch;
         uint64_t prod16_any_overlap_erased;
         uint64_t prod16_same_ep8_overlap_erased;
+        uint64_t uncond_any_b_rej_inconsistent;
+        uint64_t uncond_any_b_dep;
+        uint64_t uncond_any_b_admitted_ok;
+        uint64_t uncond_any_stalled_incomplete;
+        uint64_t uncond_any_clean_exact_rec;
+        uint64_t uncond_any_exact_rec_pkts;
+        uint64_t uncond_same_ep8_b_rej_inconsistent;
+        uint64_t uncond_same_ep8_b_dep;
+        uint64_t uncond_same_ep8_b_admitted_ok;
+        uint64_t uncond_same_ep8_stalled_incomplete;
+        uint64_t uncond_same_ep8_clean_exact_rec;
+        uint64_t uncond_same_ep8_exact_rec_pkts;
         uint64_t prod16_any_corrupt_pop;
         uint64_t prod16_same_ep8_corrupt_pop;
         double prod16_any_hdr_accept_pct;
         double prod16_same_ep8_hdr_accept_pct;
-        double prod16_any_fa_pct;
-        double prod16_same_ep8_fa_pct;
+        double prod16_any_enc_sup_mismatch_pct;
+        double prod16_same_ep8_enc_sup_mismatch_pct;
         double prod16_any_corrupt_pop_pct;
         double prod16_same_ep8_corrupt_pop_pct;
         uint64_t ctrl_overlap_trials;
@@ -3675,6 +3693,7 @@ void run_track_c_priority_map_tournament(
         do_opts.u_cap = 16u;
         do_opts.v_max = 256u;
         do_opts.reorder_capacity = 16u;
+        do_opts.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
         do_opts.session_epoch = 0x2026121700000000ULL;
 
         eo_solve = do_opts;
@@ -3900,7 +3919,7 @@ void run_track_c_priority_map_tournament(
             // the `n_unk == 0` early-out (`SERVAL_STATUS_DEPENDENT_REPAIR`) without mutating RREF state!
             const uint64_t sess64_a = 0x2026121700000000ULL | (0x10000ULL + static_cast<uint64_t>(idx) * 9973ULL);
             if (serval_stream_v2_decoder_reset(prod_dec, sess64_a) != SERVAL_STATUS_OK) std::exit(1);
-            const uint8_t dummy_src[2] = {0x11u, 0x22u};
+            const uint8_t dummy_src[2] = {0x00u, 0x22u};  // Tier 0 (H) so explicit_h_only (0x04) matches known witness!
             for (uint64_t s = 0ULL; s <= 255ULL; ++s) {
                 if (serval_stream_v2_decoder_add_source(prod_dec, s, dummy_src, sizeof(dummy_src)) != SERVAL_STATUS_OK) {
                     std::exit(1);
@@ -4012,10 +4031,22 @@ void run_track_c_priority_map_tournament(
 
             uint64_t prod16_any_hdr_acc = 0u;
             uint64_t prod16_same_ep8_hdr_acc = 0u;
-            uint64_t prod16_any_fa = 0u;
-            uint64_t prod16_same_ep8_fa = 0u;
+            uint64_t prod16_any_enc_sup_mismatch = 0u;
+            uint64_t prod16_same_ep8_enc_sup_mismatch = 0u;
             uint64_t prod16_any_overlap_erased = 0u;
             uint64_t prod16_same_ep8_overlap_erased = 0u;
+            uint64_t uncond_any_b_rej_inc = 0u;
+            uint64_t uncond_any_b_dep = 0u;
+            uint64_t uncond_any_b_ok = 0u;
+            uint64_t uncond_any_incomplete = 0u;
+            uint64_t uncond_any_clean_exact = 0u;
+            uint64_t uncond_any_exact_rec_pkts = 0u;
+            uint64_t uncond_same_b_rej_inc = 0u;
+            uint64_t uncond_same_b_dep = 0u;
+            uint64_t uncond_same_b_ok = 0u;
+            uint64_t uncond_same_incomplete = 0u;
+            uint64_t uncond_same_clean_exact = 0u;
+            uint64_t uncond_same_exact_rec_pkts = 0u;
             uint64_t prod16_any_corrupt_pop = 0u;
             uint64_t prod16_same_ep8_corrupt_pop = 0u;
             for (uint32_t tr = 0u; tr < kDesyncTrialsPerCell; ++tr) {
@@ -4133,21 +4164,43 @@ void run_track_c_priority_map_tournament(
                 }
                 if (prod16_any_ok) {
                     ++prod16_any_hdr_acc;
-                    if (prod16_any_wrong_map) ++prod16_any_fa;
+                    if (prod16_any_wrong_map) ++prod16_any_enc_sup_mismatch;
                     const auto ures = run_missing_source_prod_solve(
                         m_a, m_b, n_coh, k_surv, sess64_a, sess64_b_any,
                         /*inject_b=*/true, /*force_b_crc_collision=*/false);
                     if (ures.b_overlaps_erased) ++prod16_any_overlap_erased;
+                    if (ures.b_add_status == SERVAL_STATUS_INCONSISTENT_EQUATION) ++uncond_any_b_rej_inc;
+                    else if (ures.b_add_status == SERVAL_STATUS_DEPENDENT_REPAIR) ++uncond_any_b_dep;
+                    else if (ures.b_add_status == SERVAL_STATUS_OK) ++uncond_any_b_ok;
+                    else {
+                        std::fprintf(stderr, "[FATAL] Unexpected uncond_any b_add_status=%d\n",
+                                     static_cast<int>(ures.b_add_status));
+                        std::exit(1);
+                    }
+                    uncond_any_exact_rec_pkts += ures.exact_rec;
                     if (ures.silent_corrupt) ++prod16_any_corrupt_pop;
+                    else if (ures.all_recovered) ++uncond_any_clean_exact;
+                    else ++uncond_any_incomplete;
                 }
                 if (prod16_same_ok) {
                     ++prod16_same_ep8_hdr_acc;
-                    if (prod16_same_wrong_map) ++prod16_same_ep8_fa;
+                    if (prod16_same_wrong_map) ++prod16_same_ep8_enc_sup_mismatch;
                     const auto ures = run_missing_source_prod_solve(
                         m_a, m_b, n_coh, k_surv, sess64_a, sess64_b_same_ep8,
                         /*inject_b=*/true, /*force_b_crc_collision=*/false);
                     if (ures.b_overlaps_erased) ++prod16_same_ep8_overlap_erased;
+                    if (ures.b_add_status == SERVAL_STATUS_INCONSISTENT_EQUATION) ++uncond_same_b_rej_inc;
+                    else if (ures.b_add_status == SERVAL_STATUS_DEPENDENT_REPAIR) ++uncond_same_b_dep;
+                    else if (ures.b_add_status == SERVAL_STATUS_OK) ++uncond_same_b_ok;
+                    else {
+                        std::fprintf(stderr, "[FATAL] Unexpected uncond_same b_add_status=%d\n",
+                                     static_cast<int>(ures.b_add_status));
+                        std::exit(1);
+                    }
+                    uncond_same_exact_rec_pkts += ures.exact_rec;
                     if (ures.silent_corrupt) ++prod16_same_ep8_corrupt_pop;
+                    else if (ures.all_recovered) ++uncond_same_clean_exact;
+                    else ++uncond_same_incomplete;
                 }
             }
 
@@ -4238,6 +4291,15 @@ void run_track_c_priority_map_tournament(
                 }
             }
 
+            if ((uncond_any_b_rej_inc + uncond_any_b_dep + uncond_any_b_ok != prod16_any_hdr_acc) ||
+                (uncond_any_incomplete + uncond_any_clean_exact + prod16_any_corrupt_pop != prod16_any_hdr_acc) ||
+                (uncond_same_b_rej_inc + uncond_same_b_dep + uncond_same_b_ok != prod16_same_ep8_hdr_acc) ||
+                (uncond_same_incomplete + uncond_same_clean_exact + prod16_same_ep8_corrupt_pop !=
+                 prod16_same_ep8_hdr_acc)) {
+                std::fprintf(stderr, "[FATAL] Unconditional Track-C outcome partition mismatch on cell %u!\n", idx);
+                std::exit(1);
+            }
+
             rows[idx] = {
                 sc,
                 plen,
@@ -4252,16 +4314,28 @@ void run_track_c_priority_map_tournament(
                 100.0 * static_cast<double>(ep32_fa) / static_cast<double>(kDesyncTrialsPerCell),
                 prod16_any_hdr_acc,
                 prod16_same_ep8_hdr_acc,
-                prod16_any_fa,
-                prod16_same_ep8_fa,
+                prod16_any_enc_sup_mismatch,
+                prod16_same_ep8_enc_sup_mismatch,
                 prod16_any_overlap_erased,
                 prod16_same_ep8_overlap_erased,
+                uncond_any_b_rej_inc,
+                uncond_any_b_dep,
+                uncond_any_b_ok,
+                uncond_any_incomplete,
+                uncond_any_clean_exact,
+                uncond_any_exact_rec_pkts,
+                uncond_same_b_rej_inc,
+                uncond_same_b_dep,
+                uncond_same_b_ok,
+                uncond_same_incomplete,
+                uncond_same_clean_exact,
+                uncond_same_exact_rec_pkts,
                 prod16_any_corrupt_pop,
                 prod16_same_ep8_corrupt_pop,
                 100.0 * static_cast<double>(prod16_any_hdr_acc) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(prod16_same_ep8_hdr_acc) / static_cast<double>(kDesyncTrialsPerCell),
-                100.0 * static_cast<double>(prod16_any_fa) / static_cast<double>(kDesyncTrialsPerCell),
-                100.0 * static_cast<double>(prod16_same_ep8_fa) / static_cast<double>(kDesyncTrialsPerCell),
+                100.0 * static_cast<double>(prod16_any_enc_sup_mismatch) / static_cast<double>(kDesyncTrialsPerCell),
+                100.0 * static_cast<double>(prod16_same_ep8_enc_sup_mismatch) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(prod16_any_corrupt_pop) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(prod16_same_ep8_corrupt_pop) / static_cast<double>(kDesyncTrialsPerCell),
                 kCtrlOverlapTrialsPerCell,
@@ -4292,15 +4366,19 @@ void run_track_c_priority_map_tournament(
     uint64_t total_desync_per_scheme[6]{};
     uint64_t tot_any_hdr[6]{}, tot_same_hdr[6]{}, tot_any_fa[6]{}, tot_same_fa[6]{};
     uint64_t tot_any_ov[6]{}, tot_same_ov[6]{}, tot_any_pop[6]{}, tot_same_pop[6]{};
+    uint64_t tot_same_rej[6]{}, tot_same_inc[6]{}, tot_same_clean[6]{};
     uint64_t tot_ctrl_tr[6]{}, tot_ctrl_rej[6]{}, tot_ctrl_inc[6]{}, tot_ctrl_ok[6]{}, tot_ctrl_cor[6]{};
     for (const auto& r : rows) {
         total_desync_per_scheme[r.sc] += r.desync_n;
         tot_any_hdr[r.sc] += r.prod16_any_hdr_acc;
         tot_same_hdr[r.sc] += r.prod16_same_ep8_hdr_acc;
-        tot_any_fa[r.sc] += r.prod16_any_fa;
-        tot_same_fa[r.sc] += r.prod16_same_ep8_fa;
+        tot_any_fa[r.sc] += r.prod16_any_enc_sup_mismatch;
+        tot_same_fa[r.sc] += r.prod16_same_ep8_enc_sup_mismatch;
         tot_any_ov[r.sc] += r.prod16_any_overlap_erased;
         tot_same_ov[r.sc] += r.prod16_same_ep8_overlap_erased;
+        tot_same_rej[r.sc] += r.uncond_same_ep8_b_rej_inconsistent;
+        tot_same_inc[r.sc] += r.uncond_same_ep8_stalled_incomplete;
+        tot_same_clean[r.sc] += r.uncond_same_ep8_clean_exact_rec;
         tot_any_pop[r.sc] += r.prod16_any_corrupt_pop;
         tot_same_pop[r.sc] += r.prod16_same_ep8_corrupt_pop;
         tot_ctrl_tr[r.sc] += r.ctrl_overlap_trials;
@@ -4312,8 +4390,12 @@ void run_track_c_priority_map_tournament(
             << r.inter_pct << "," << r.contig_pct << "," << r.decode_ns << "," << r.desync_n << ","
             << r.raw_fa_pct << "," << r.ep8_fa_pct << "," << r.ep32_fa_pct << ","
             << r.prod16_any_hdr_accept_pct << "," << r.prod16_same_ep8_hdr_accept_pct << ","
-            << r.prod16_any_fa_pct << "," << r.prod16_same_ep8_fa_pct << ","
+            << r.prod16_any_enc_sup_mismatch_pct << "," << r.prod16_same_ep8_enc_sup_mismatch_pct << ","
             << r.prod16_any_overlap_erased << "," << r.prod16_same_ep8_overlap_erased << ","
+            << r.uncond_any_b_rej_inconsistent << "," << r.uncond_any_b_dep << "," << r.uncond_any_b_admitted_ok << ","
+            << r.uncond_any_stalled_incomplete << "," << r.uncond_any_clean_exact_rec << "," << r.uncond_any_exact_rec_pkts << ","
+            << r.uncond_same_ep8_b_rej_inconsistent << "," << r.uncond_same_ep8_b_dep << "," << r.uncond_same_ep8_b_admitted_ok << ","
+            << r.uncond_same_ep8_stalled_incomplete << "," << r.uncond_same_ep8_clean_exact_rec << "," << r.uncond_same_ep8_exact_rec_pkts << ","
             << r.prod16_any_corrupt_pop_pct << "," << r.prod16_same_ep8_corrupt_pop_pct << ","
             << r.ctrl_overlap_trials << "," << r.ctrl_b_rej_inconsistent << "," << r.ctrl_b_dep << ","
             << r.ctrl_b_admitted_ok << "," << r.ctrl_stalled_incomplete << "," << r.ctrl_clean_exact_rec << ","
@@ -4322,7 +4404,7 @@ void run_track_c_priority_map_tournament(
     }
     for (int sc = 0; sc < 6; ++sc) {
         const double denom = static_cast<double>(total_desync_per_scheme[sc]);
-        std::printf("[Track M2-C] %-28s %llu trials | any_ep: acc=%llu ov_er=%llu cor=%llu | same_ep8: acc=%llu (%.6f%%) ov_er=%llu cor=%llu | ctrl_ov(%llu): b_rej=%llu inc=%llu clean=%llu cor=%llu\n",
+        std::printf("[Track M2-C] %-28s %llu trials | any_ep: acc=%llu ov_er=%llu cor=%llu | same_ep8: acc=%llu (%.6f%%) ov_er=%llu rej=%llu inc=%llu clean=%llu cor=%llu | ctrl_ov(%llu): b_rej=%llu inc=%llu clean=%llu cor=%llu\n",
                     scheme_names[sc],
                     static_cast<unsigned long long>(total_desync_per_scheme[sc]),
                     static_cast<unsigned long long>(tot_any_hdr[sc]),
@@ -4331,6 +4413,9 @@ void run_track_c_priority_map_tournament(
                     static_cast<unsigned long long>(tot_same_hdr[sc]),
                     100.0 * static_cast<double>(tot_same_hdr[sc]) / denom,
                     static_cast<unsigned long long>(tot_same_ov[sc]),
+                    static_cast<unsigned long long>(tot_same_rej[sc]),
+                    static_cast<unsigned long long>(tot_same_inc[sc]),
+                    static_cast<unsigned long long>(tot_same_clean[sc]),
                     static_cast<unsigned long long>(tot_same_pop[sc]),
                     static_cast<unsigned long long>(tot_ctrl_tr[sc]),
                     static_cast<unsigned long long>(tot_ctrl_rej[sc]),

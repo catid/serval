@@ -22,18 +22,143 @@ import argparse
 import csv
 import math
 import random
+import re
 import statistics
 import subprocess
 import sys
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from run_uep_eval import CHANNELS, export_traces_tsv, percentile
 
 T_CRIT_DF7_95 = 2.3646242515927844  # Exact two-sided 95% Student-t critical value for 8 clips (df = 7)
 UNIFIED_ALPHA_GRID: Tuple[float, ...] = (0.30, 0.45, 0.55, 0.65, 0.75, 0.85, 1.00)
+CLEAN_GIT_SHA_RE = re.compile(r"^[0-9a-f]{12}$")
+BIN_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+SHARED_REQUIRED_RAW_COLS = {
+    "arm_id", "engine", "channel", "gop_mode", "trace_id", "seeds", "media_bytes", "wire_bytes", "wire_ratio",
+    "max_seed_wire_ratio", "overshoot_trials", "chrono_overshoot_trials", "max_chrono_excess_bytes",
+    "backdated_events", "pli_sent", "pli_wire_bytes", "nack_sent", "retx_sent", "retx_wire_bytes",
+    "libserval_verified_pkts", "sim_verified_pkts", "capacity_exceeded", "decoder_errors",
+    "seed_receipts", "verified", "git_sha", "bin_sha256",
+}
+
+
+def validate_and_extract_dataset_provenance(
+    rows: Sequence[Dict[str, str]],
+    source_label: str,
+    expected_tuple: Optional[Tuple[str, str]] = None,
+) -> Tuple[str, str]:
+    """Validate clean 12-hex `git_sha` + 64-hex `bin_sha256` on EVERY row and enforce a single dataset tuple (`R44-P2-8`)."""
+    if not rows:
+        raise RuntimeError(f"Empty dataset for provenance validation: {source_label}")
+    seen: set[Tuple[str, str]] = set()
+    for idx, r in enumerate(rows, 1):
+        gsha = (r.get("git_sha") or "").strip()
+        bsha = (r.get("bin_sha256") or "").strip()
+        if not CLEAN_GIT_SHA_RE.fullmatch(gsha):
+            raise RuntimeError(
+                f"Invalid or dirty git_sha={gsha!r} at {source_label} row {idx} (require clean 12-hex ^[0-9a-f]{{12}}$)"
+            )
+        if not BIN_SHA256_RE.fullmatch(bsha):
+            raise RuntimeError(
+                f"Invalid bin_sha256={bsha!r} at {source_label} row {idx} (require 64-hex ^[0-9a-f]{{64}}$)"
+            )
+        seen.add((gsha, bsha))
+    if len(seen) != 1:
+        raise RuntimeError(f"Mixed provenance tuples in {source_label}: {sorted(seen)}")
+    sole = next(iter(seen))
+    if expected_tuple is not None and sole != expected_tuple:
+        raise RuntimeError(f"Provenance mismatch in {source_label}: got {sole}, expected {expected_tuple}")
+    return sole
+
+
+def load_and_audit_raw_eval_csv(
+    csv_path: Path,
+    expected_prov: Optional[Tuple[str, str]] = None,
+) -> Tuple[List[Dict[str, str]], Tuple[str, str]]:
+    """Fail-closed raw CSV loader verifying schema, per-row clean provenance, 4W<=5M, 0 backdated admissions,
+    and per-seed chronological receipts across every individual seed run (`R44-P1-4`, `R44-P2-8`)."""
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        rdr = csv.DictReader(fh)
+        missing = SHARED_REQUIRED_RAW_COLS - set(rdr.fieldnames or ())
+        if missing:
+            raise RuntimeError(f"Missing required raw CSV columns in {csv_path}: {sorted(missing)}")
+        rows = list(rdr)
+    if not rows:
+        raise RuntimeError(f"Empty raw CSV: {csv_path}")
+    prov = validate_and_extract_dataset_provenance(rows, str(csv_path), expected_tuple=expected_prov)
+
+    for idx, r in enumerate(rows, 1):
+        n_seeds = int(r["seeds"])
+        media_tot = int(r["media_bytes"])
+        wire_tot = int(r["wire_bytes"])
+        if n_seeds <= 0 or (media_tot % n_seeds) != 0:
+            raise RuntimeError(f"Invalid seeds/media_bytes at {csv_path}:{idx}: seeds={n_seeds}, media={media_tot}")
+        media_per_seed = media_tot // n_seeds
+        if (
+            int(r["verified"]) != 1
+            or int(r["overshoot_trials"]) != 0
+            or int(r["chrono_overshoot_trials"]) != 0
+            or int(r["max_chrono_excess_bytes"]) != 0
+            or int(r["backdated_events"]) != 0
+            or int(r["decoder_errors"]) != 0
+        ):
+            raise RuntimeError(
+                f"Audit failure in {csv_path}:{idx} on {r['arm_id']} {r['trace_id']}: "
+                f"overshoots={r['overshoot_trials']}, chrono_overshoots={r['chrono_overshoot_trials']}, "
+                f"max_excess={r['max_chrono_excess_bytes']}, backdated={r['backdated_events']}, "
+                f"dec_errs={r['decoder_errors']}"
+            )
+        if wire_tot * 1000 > media_tot * 1250:
+            raise RuntimeError(f"Aggregate 4W<=5M violation in {csv_path}:{idx} on {r['arm_id']} {r['trace_id']}")
+        pli_n = int(r["pli_sent"])
+        pli_b = int(r["pli_wire_bytes"])
+        if (pli_n == 0) != (pli_b == 0):
+            raise RuntimeError(f"PLI count/bytes mismatch in {csv_path}:{idx}: pli_sent={pli_n}, pli_wire_bytes={pli_b}")
+        retx_n = int(r["retx_sent"])
+        retx_b = int(r["retx_wire_bytes"])
+        if (retx_n == 0) != (retx_b == 0):
+            raise RuntimeError(f"Retx count/bytes mismatch in {csv_path}:{idx}: retx_sent={retx_n}, retx_wire_bytes={retx_b}")
+
+        # Verify independent per-seed receipts (`wire_b:nack_n:retx_n:retx_b:pli_n:pli_b:ex_b:bd_n` x n_seeds)
+        rec_str = (r.get("seed_receipts") or "").strip()
+        parts = [p for p in rec_str.split(";") if p]
+        if len(parts) != n_seeds:
+            raise RuntimeError(f"Expected {n_seeds} per-seed receipts at {csv_path}:{idx}, got {len(parts)}")
+        sum_w = sum_nack = sum_retx = sum_retx_b = sum_pli = sum_pli_b = 0
+        for si, tok in enumerate(parts):
+            fields = tok.split(":")
+            if len(fields) != 8:
+                raise RuntimeError(f"Malformed seed receipt {tok!r} at {csv_path}:{idx} seed {si}")
+            sw, snack, sretx, sretx_b, spli, spli_b, sex, sbd = (int(v) for v in fields)
+            if sw * 1000 > media_per_seed * 1250:
+                raise RuntimeError(
+                    f"Per-seed 4W<=5M ceiling violation at {csv_path}:{idx} seed {si}: wire={sw}, media={media_per_seed}"
+                )
+            if sex != 0 or sbd != 0:
+                raise RuntimeError(
+                    f"Per-seed chronological/backdate violation at {csv_path}:{idx} seed {si}: ex={sex}, bd={sbd}"
+                )
+            sum_w += sw
+            sum_nack += snack
+            sum_retx += sretx
+            sum_retx_b += sretx_b
+            sum_pli += spli
+            sum_pli_b += spli_b
+        if (
+            sum_w != wire_tot
+            or sum_nack != int(r["nack_sent"])
+            or sum_retx != retx_n
+            or sum_retx_b != retx_b
+            or sum_pli != pli_n
+            or sum_pli_b != pli_b
+        ):
+            raise RuntimeError(f"Per-seed receipt sum mismatch at {csv_path}:{idx} on {r['arm_id']} {r['trace_id']}")
+    return rows, prov
 
 
 def student_t7_cdf(t_val: float) -> float:
@@ -300,10 +425,10 @@ def main() -> int:
             check=True,
         )
 
+        tune_rows, tune_prov = load_and_audit_raw_eval_csv(tune_csv)
         tscores: Dict[Tuple[str, float], List[float]] = defaultdict(list)
-        with tune_csv.open("r", encoding="utf-8") as fh:
-            for r in csv.DictReader(fh):
-                tscores[(r["engine"], float(r["alpha_mid"]))].append(unified_tune_objective(r))
+        for r in tune_rows:
+            tscores[(r["engine"], float(r["alpha_mid"]))].append(unified_tune_objective(r))
 
         best_alpha: Dict[str, float] = {}
         for eng in tunable_engines:
@@ -394,54 +519,17 @@ def main() -> int:
             check=True,
         )
 
-    # 3. Audit every single raw row for strict causal wire ceiling (final & chronological) & 0 decoder errors!
-    REQUIRED_RAW_COLS = {
-        "arm_id", "engine", "gop_mode", "trace_id", "media_bytes", "wire_bytes", "wire_ratio",
-        "overshoot_trials", "chrono_overshoot_trials", "max_chrono_excess_bytes",
-        "nack_sent", "retx_sent", "retx_wire_bytes", "libserval_verified_pkts", "sim_verified_pkts",
-        "capacity_exceeded", "decoder_errors", "verified", "git_sha", "bin_sha256",
-    }
-    with raw_csv.open("r", encoding="utf-8") as rfh:
-        rdr = csv.DictReader(rfh)
-        missing_cols = REQUIRED_RAW_COLS - set(rdr.fieldnames or ())
-        if missing_cols:
-            raise RuntimeError(f"Missing required raw CSV columns in {raw_csv}: {sorted(missing_cols)}")
-        raw_rows = list(rdr)
-    if not raw_rows:
-        raise RuntimeError(f"Empty raw CSV: {raw_csv}")
+    # 3. Audit every single raw row & per-seed receipt for strict causal wire ceiling, clean provenance & 0 decoder errors!
+    raw_rows, (git_sha, bin_sha) = load_and_audit_raw_eval_csv(raw_csv, expected_prov=tune_prov)
 
-    max_wire_ratio = 0.0
-    tot_overshoots = 0
-    tot_chrono_overshoots = 0
-    max_chrono_excess = 0
-    tot_dec_errs = 0
-    tot_cap_exc = 0
-    git_sha = raw_rows[0]["git_sha"]
-    bin_sha = raw_rows[0]["bin_sha256"]
-    if git_sha in ("", "unknown") or bin_sha in ("", "unavailable"):
-        raise RuntimeError(f"Invalid provenance in {raw_csv}: git_sha={git_sha}, bin_sha256={bin_sha}")
-    for r in raw_rows:
-        wr = float(r["wire_ratio"])
-        if wr > max_wire_ratio:
-            max_wire_ratio = wr
-        tot_overshoots += int(r["overshoot_trials"])
-        tot_chrono_overshoots += int(r["chrono_overshoot_trials"])
-        max_chrono_excess = max(max_chrono_excess, int(r["max_chrono_excess_bytes"]))
-        tot_dec_errs += int(r["decoder_errors"])
-        tot_cap_exc += int(r["capacity_exceeded"])
-        if (
-            int(r["verified"]) != 1
-            or int(r["overshoot_trials"]) != 0
-            or int(r["chrono_overshoot_trials"]) != 0
-            or int(r["max_chrono_excess_bytes"]) != 0
-            or int(r["decoder_errors"]) != 0
-        ):
-            raise RuntimeError(
-                f"Audit failure on row {r['arm_id']} {r['trace_id']}: wr={wr}, "
-                f"chrono_overshoots={r['chrono_overshoot_trials']}, max_excess={r['max_chrono_excess_bytes']}"
-            )
-        if int(r["wire_bytes"]) * 1000 > int(r["media_bytes"]) * 1250:
-            raise RuntimeError(f"Exact 4W<=5M violation on {r['arm_id']} {r['trace_id']}")
+    max_wire_ratio = max(float(r["wire_ratio"]) for r in raw_rows)
+    max_seed_wr = max(float(r["max_seed_wire_ratio"]) for r in raw_rows)
+    tot_overshoots = sum(int(r["overshoot_trials"]) for r in raw_rows)
+    tot_chrono_overshoots = sum(int(r["chrono_overshoot_trials"]) for r in raw_rows)
+    max_chrono_excess = max(int(r["max_chrono_excess_bytes"]) for r in raw_rows)
+    tot_backdated = sum(int(r["backdated_events"]) for r in raw_rows)
+    tot_dec_errs = sum(int(r["decoder_errors"]) for r in raw_rows)
+    tot_cap_exc = sum(int(r["capacity_exceeded"]) for r in raw_rows)
 
     grouped: Dict[Tuple[str, str, str], List[Dict[str, str]]] = defaultdict(list)
     for r in raw_rows:
@@ -463,9 +551,11 @@ def main() -> int:
                 "cells": len(rows),
                 "wire_ratio": round(tot_wire / max(1, tot_media), 6),
                 "max_cell_wire_ratio": round(max(float(r["wire_ratio"]) for r in rows), 6),
+                "max_seed_wire_ratio": round(max(float(r["max_seed_wire_ratio"]) for r in rows), 6),
                 "overshoot_trials": sum(int(r["overshoot_trials"]) for r in rows),
                 "chrono_overshoot_trials": sum(int(r["chrono_overshoot_trials"]) for r in rows),
                 "max_chrono_excess_bytes": max(int(r["max_chrono_excess_bytes"]) for r in rows),
+                "backdated_events": sum(int(r["backdated_events"]) for r in rows),
                 "uncond_miss_h_mean_pct": round(statistics.mean(mh), 3),
                 "uncond_miss_h_p95_pct": round(percentile(mh, 0.95), 3),
                 "uncond_miss_h_p99_pct": round(percentile(mh, 0.99), 3),
@@ -478,6 +568,8 @@ def main() -> int:
                 "dag_freeze_ms_per_min": round(statistics.mean(float(r["dag_freeze_ms_per_min"]) for r in rows), 1),
                 "freeze_pct": round(statistics.mean(float(r["freeze_pct"]) for r in rows), 3),
                 "pli_per_min": round(statistics.mean(float(r["pli_per_min"]) for r in rows), 2),
+                "pli_sent": sum(int(r["pli_sent"]) for r in rows),
+                "pli_wire_bytes": sum(int(r["pli_wire_bytes"]) for r in rows),
                 "nack_sent": sum(int(r["nack_sent"]) for r in rows),
                 "retx_sent": sum(int(r["retx_sent"]) for r in rows),
                 "retx_wire_bytes": sum(int(r["retx_wire_bytes"]) for r in rows),
@@ -516,9 +608,10 @@ def main() -> int:
         w.writerows(gate_rows)
 
     print(
-        f"[OK] {args.prefix} complete! rows={len(raw_rows)}, max_wire_ratio={max_wire_ratio:.6f} (<=1.250000), "
-        f"overshoots={tot_overshoots}, chrono_overshoots={tot_chrono_overshoots}, max_chrono_excess={max_chrono_excess}, "
-        f"cap_exceeded={tot_cap_exc}, dec_errs={tot_dec_errs}"
+        f"[OK] {args.prefix} complete! rows={len(raw_rows)}, max_wire_ratio={max_wire_ratio:.6f}, "
+        f"max_seed_wire_ratio={max_seed_wr:.6f} (<=1.250000), overshoots={tot_overshoots}, "
+        f"chrono_overshoots={tot_chrono_overshoots}, max_chrono_excess={max_chrono_excess}, "
+        f"backdated_events={tot_backdated}, cap_exceeded={tot_cap_exc}, dec_errs={tot_dec_errs}"
     )
     return 0
 

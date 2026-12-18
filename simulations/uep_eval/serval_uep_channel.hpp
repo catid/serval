@@ -62,6 +62,10 @@ struct CausalWireBudget {
     uint64_t released_media_bytes = 0u;
     uint64_t spent_wire_bytes = 0u;
     uint64_t extra_spent_bytes = 0u;
+    bool has_last_event_ = false;
+    double last_event_t_ms_ = -1e18;
+    uint8_t last_event_is_extra_ = 0u;
+    uint64_t backdated_events = 0u;
     std::vector<LedgerEvent> events_;
 
     void init(double fec_overhead_ratio) noexcept {
@@ -70,8 +74,16 @@ struct CausalWireBudget {
         released_media_bytes = 0u;
         spent_wire_bytes = 0u;
         extra_spent_bytes = 0u;
+        has_last_event_ = false;
+        last_event_t_ms_ = -1e18;
+        last_event_is_extra_ = 0u;
+        backdated_events = 0u;
         events_.clear();
         events_.reserve(2048u);
+    }
+
+    double last_event_time_ms() const noexcept {
+        return has_last_event_ ? last_event_t_ms_ : 0.0;
     }
 
     static bool event_less(double a_t, uint8_t a_ex, const LedgerEvent& b) noexcept {
@@ -113,6 +125,20 @@ struct CausalWireBudget {
     }
 
     void release_source_at(double t_ms, uint64_t media_bytes, uint64_t src_wire_bytes) {
+        if (has_last_event_ && (t_ms + 1e-9 < last_event_t_ms_)) {
+            backdated_events += 1u;
+            std::abort();
+        }
+        if (has_last_event_ && t_ms < last_event_t_ms_) {
+            t_ms = last_event_t_ms_;
+        }
+        if (!events_.empty() && event_less(t_ms, 0u, events_.back())) {
+            backdated_events += 1u;
+            std::abort();
+        }
+        has_last_event_ = true;
+        last_event_t_ms_ = t_ms;
+        last_event_is_extra_ = 0u;
         released_media_bytes += media_bytes;
         spent_wire_bytes += src_wire_bytes;
         insert_event(t_ms, 0u, media_bytes, src_wire_bytes);
@@ -160,9 +186,23 @@ struct CausalWireBudget {
     }
 
     bool try_spend_extra_at(double t_ms, uint64_t extra_bytes, uint64_t reserve_bytes = 0u) {
+        if (has_last_event_ && (t_ms + 1e-9 < last_event_t_ms_)) {
+            backdated_events += 1u;
+            std::abort();
+        }
+        if (has_last_event_ && t_ms < last_event_t_ms_) {
+            t_ms = last_event_t_ms_;
+        }
+        if (!events_.empty() && event_less(t_ms, 1u, events_.back())) {
+            backdated_events += 1u;
+            std::abort();
+        }
         if (!can_spend_extra_at(t_ms, extra_bytes, reserve_bytes)) {
             return false;
         }
+        has_last_event_ = true;
+        last_event_t_ms_ = t_ms;
+        last_event_is_extra_ = 1u;
         spent_wire_bytes += extra_bytes;
         extra_spent_bytes += extra_bytes;
         insert_event(t_ms, 1u, 0u, extra_bytes);
@@ -447,6 +487,64 @@ public:
         });
     }
 
+    double peek_next_time_ms() const noexcept {
+        if (!enabled_) return 1e18;
+        double best = 1e18;
+        if (tx_head_ < pending_tx_.size() && pending_tx_[tx_head_].t_ms < best) {
+            best = pending_tx_[tx_head_].t_ms;
+        }
+        if (rx_head_ < pending_rx_.size() && pending_rx_[rx_head_].t_ms < best) {
+            best = pending_rx_[rx_head_].t_ms;
+        }
+        return best;
+    }
+
+    template <typename GuardFn, typename CostFn, typename OnRetxFn>
+    void step_one(
+        CausalWireBudget& budget,
+        const CrnTimeChannel& ch,
+        GuardFn&& guard_at_fn,
+        uint64_t& nack_sent_count,
+        uint64_t& retx_sent_count,
+        uint64_t& retx_wire_bytes,
+        CostFn&& get_retx_cost,
+        OnRetxFn&& on_retx) {
+        if (!enabled_) return;
+        const bool has_tx = (tx_head_ < pending_tx_.size());
+        const bool has_rx = (rx_head_ < pending_rx_.size());
+        if (!has_tx && !has_rx) return;
+
+        if (has_tx && (!has_rx || pending_tx_[tx_head_].t_ms <= pending_rx_[rx_head_].t_ms)) {
+            const SchedItem item = pending_tx_[tx_head_++];
+            const double eff_t = std::max(item.t_ms, budget.last_event_time_ms());
+            if (!budget.try_spend_extra_at(item.t_ms, rtcp_cost_b_, guard_at_fn(eff_t))) {
+                return;
+            }
+            nack_sent_count += 1u;
+            if (ch.drop_feedback(item.seq, eff_t)) {
+                return;
+            }
+            pending_rx_.push_back({item.t_ms + 0.5 * rtt_ms_, item.seq});
+        } else {
+            const SchedItem item = pending_rx_[rx_head_++];
+            const double eff_t = std::max(item.t_ms, budget.last_event_time_ms());
+            if (pkt_tier_[item.seq] > max_nack_tier_ ||
+                (eff_t + 0.5 * rtt_ms_ + 2.0) > pkt_deadline_ms_[item.seq]) {
+                return;
+            }
+            const uint64_t retx_cost = static_cast<uint64_t>(get_retx_cost(item.seq));
+            if (retx_cost == 0u) {
+                std::abort();
+            }
+            if (!budget.try_spend_extra_at(item.t_ms, retx_cost, guard_at_fn(eff_t))) {
+                return;
+            }
+            retx_sent_count += 1u;
+            retx_wire_bytes += retx_cost;
+            on_retx(item.seq, eff_t);
+        }
+    }
+
     template <typename CostFn, typename OnRetxFn>
     void advance_up_to(
         double now_ms,
@@ -459,38 +557,11 @@ public:
         CostFn&& get_retx_cost,
         OnRetxFn&& on_retx) {
         if (!enabled_) return;
-        while (true) {
-            const bool has_tx = (tx_head_ < pending_tx_.size() && pending_tx_[tx_head_].t_ms <= now_ms);
-            const bool has_rx = (rx_head_ < pending_rx_.size() && pending_rx_[rx_head_].t_ms <= now_ms);
-            if (!has_tx && !has_rx) break;
-
-            if (has_tx && (!has_rx || pending_tx_[tx_head_].t_ms <= pending_rx_[rx_head_].t_ms)) {
-                const SchedItem item = pending_tx_[tx_head_++];
-                if (!budget.try_spend_extra_at(item.t_ms, rtcp_cost_b_, reserve_b)) {
-                    continue;
-                }
-                nack_sent_count += 1u;
-                if (ch.drop_feedback(item.seq, item.t_ms)) {
-                    continue;
-                }
-                pending_rx_.push_back({item.t_ms + 0.5 * rtt_ms_, item.seq});
-            } else {
-                const SchedItem item = pending_rx_[rx_head_++];
-                if (pkt_tier_[item.seq] > max_nack_tier_ ||
-                    (item.t_ms + 0.5 * rtt_ms_ + 2.0) > pkt_deadline_ms_[item.seq]) {
-                    continue;
-                }
-                const uint64_t retx_cost = static_cast<uint64_t>(get_retx_cost(item.seq));
-                if (retx_cost == 0u) {
-                    std::abort();
-                }
-                if (!budget.try_spend_extra_at(item.t_ms, retx_cost, reserve_b)) {
-                    continue;
-                }
-                retx_sent_count += 1u;
-                retx_wire_bytes += retx_cost;
-                on_retx(item.seq, item.t_ms);
-            }
+        while (peek_next_time_ms() <= now_ms) {
+            step_one(
+                budget, ch, [&](double) noexcept { return reserve_b; },
+                nack_sent_count, retx_sent_count, retx_wire_bytes,
+                get_retx_cost, on_retx);
         }
     }
 

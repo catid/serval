@@ -811,6 +811,47 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path], errors: List[str]) -> int
     return checked
 
 
+VERDEF_SECTION_HDR_RE = re.compile(r"^Version definition section '([^']+)'\s+contains\b")
+
+
+def parse_verdef_readelf_output(ver_info: str) -> Tuple[bool, int, List[str]]:
+    """Parse `readelf -V -W` output strictly for exact `Version definition section '.gnu.version_d'`.
+
+    Rejects suffix/non-canonical version-definition section names (e.g. `.gnu.version_d.extra`),
+    non-definition headings (e.g. `Version symbols section`), and unexpected non-BASE version names.
+    Returns `(has_serval_verdef, verdef_section_count, bad_verdefs)`.
+    """
+    in_verdef = False
+    verdef_section_count = 0
+    has_serval_verdef = False
+    bad_verdefs: List[str] = []
+    for vline in ver_info.splitlines():
+        sline = vline.strip()
+        if sline.startswith("Version ") and " section " in sline:
+            in_verdef = False
+            m_vdef = VERDEF_SECTION_HDR_RE.match(sline)
+            if m_vdef is not None:
+                sec_name = m_vdef.group(1)
+                if sec_name == ".gnu.version_d":
+                    in_verdef = True
+                    verdef_section_count += 1
+                else:
+                    bad_verdefs.append(f"section:{sec_name}")
+            elif sline.startswith("Version definition section"):
+                bad_verdefs.append(f"malformed_section:{sline}")
+            continue
+        if in_verdef:
+            m_name = re.search(r"\bName:\s+(\S+)", sline)
+            if m_name:
+                vname = m_name.group(1)
+                is_base = bool(re.search(r"\bFlags:\s+BASE\b", sline))
+                if vname == "SERVAL_1.0" and not is_base:
+                    has_serval_verdef = True
+                elif not is_base:
+                    bad_verdefs.append(vname)
+    return has_serval_verdef, verdef_section_count, bad_verdefs
+
+
 def audit_shared_library(
     so_path: Path,
     header_exports: List[str],
@@ -851,27 +892,11 @@ def audit_shared_library(
     # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 98 exports)
     if so_path.is_file() and so_path.read_bytes()[:4] == b"\x7fELF":
         ver_info = run_cmd(["readelf", "-V", "-W", str(so_path)])
-        in_verdef = False
-        has_serval_verdef = False
-        bad_verdefs: List[str] = []
-        for vline in ver_info.splitlines():
-            sline = vline.strip()
-            if sline.startswith("Version ") and " section " in sline:
-                in_verdef = ".gnu.version_d" in sline
-                continue
-            if in_verdef:
-                m_name = re.search(r"\bName:\s+(\S+)", sline)
-                if m_name:
-                    vname = m_name.group(1)
-                    is_base = bool(re.search(r"\bFlags:\s+BASE\b", sline))
-                    if vname == "SERVAL_1.0" and not is_base:
-                        has_serval_verdef = True
-                    elif not is_base:
-                        bad_verdefs.append(vname)
-        if not has_serval_verdef or bad_verdefs:
+        has_serval_verdef, verdef_sec_count, bad_verdefs = parse_verdef_readelf_output(ver_info)
+        if verdef_sec_count != 1 or not has_serval_verdef or bad_verdefs:
             errors.append(
                 f"{so_path.name}: invalid .gnu.version_d version definitions "
-                f"(has_SERVAL_1.0={has_serval_verdef}, unexpected={bad_verdefs})"
+                f"(sections={verdef_sec_count}, has_SERVAL_1.0={has_serval_verdef}, unexpected={bad_verdefs})"
             )
         dynsyms = run_cmd(["readelf", "--dyn-syms", "-W", str(so_path)])
         versioned_serval: List[str] = []

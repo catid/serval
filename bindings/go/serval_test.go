@@ -743,6 +743,56 @@ func TestCallbackOwnerSentinelAndPanickingHookCleanup(t *testing.T) {
 		t.Fatalf("isCallbackOwner matched 0 idle sentinel")
 	}
 
+	// (1b) R44-P3-1: With a positive stored owner (cbGID == realGID), cbDepth == 1, and opMu held,
+	//      a failed currentGoroutineID() parse (-1 on call 1, even if call 2 would have returned realGID)
+	//      must sample currentGoroutineID() AT MOST ONCE per operation and refuse/fail-closed without deadlocking!
+	realGID := currentGoroutineID()
+	if realGID <= 0 {
+		t.Fatalf("expected positive currentGoroutineID() in normal test goroutine, got %d", realGID)
+	}
+	dec.st.opMu.Lock()
+	dec.st.cbGID.Store(realGID)
+	dec.st.cbDepth.Store(1)
+	var sampleCalls int
+	flakyHook := func() int64 {
+		sampleCalls++
+		if sampleCalls == 1 {
+			return -1
+		}
+		// Under old double-sampling, call 1 (-1) made isCallbackOwner()==false and call 2 (realGID > 0)
+		// made hasAmbiguousActiveCallback()==false, falling through into opMu.Lock() deadlock!
+		return realGID
+	}
+	testGoroutineIDHook.Store(&flakyHook)
+	sampleCalls = 0
+	if err := dec.Close(); err != ErrInvalidArgument || sampleCalls != 1 {
+		testGoroutineIDHook.Store(nil)
+		dec.st.cbDepth.Store(0)
+		dec.st.cbGID.Store(0)
+		dec.st.opMu.Unlock()
+		t.Fatalf("Close() under transient failed currentGoroutineID: err=%v sampleCalls=%d (want ErrInvalidArgument, 1)", err, sampleCalls)
+	}
+	sampleCalls = 0
+	if err := dec.AddSourcePacket(0, make([]byte, cfg.PacketBytes)); err != ErrInvalidArgument || sampleCalls != 1 {
+		testGoroutineIDHook.Store(nil)
+		dec.st.cbDepth.Store(0)
+		dec.st.cbGID.Store(0)
+		dec.st.opMu.Unlock()
+		t.Fatalf("AddSourcePacket() under transient failed currentGoroutineID: err=%v sampleCalls=%d (want ErrInvalidArgument, 1)", err, sampleCalls)
+	}
+	sampleCalls = 0
+	if _, err := dec.Stats(); err != ErrInvalidArgument || sampleCalls != 1 {
+		testGoroutineIDHook.Store(nil)
+		dec.st.cbDepth.Store(0)
+		dec.st.cbGID.Store(0)
+		dec.st.opMu.Unlock()
+		t.Fatalf("Stats() under transient failed currentGoroutineID: err=%v sampleCalls=%d (want ErrInvalidArgument, 1)", err, sampleCalls)
+	}
+	testGoroutineIDHook.Store(nil)
+	dec.st.cbDepth.Store(0)
+	dec.st.cbGID.Store(0)
+	dec.st.opMu.Unlock()
+
 	// (2) R42-P1-4b: Even if SetCallbackPanicHandler hook itself panics, exitCallback MUST still run
 	//     (restoring cbDepth == 0 and cbGID == 0) and the panic MUST NOT unwind across cgo!
 	hookCalled := false
