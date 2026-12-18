@@ -1049,6 +1049,47 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx512(copy.data(), 3u);
             REQUIRE(copy == guard);
         }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (isa_supported(IsaLevel::Neon)) {
+            fwht_mod255_neon(copy.data(), 3u);
+            fwht_mod65535_neon(copy.data(), 3u);
+            REQUIRE(copy == guard);
+            for (uint32_t k = 0u; k <= 14u; ++k) {
+                const size_t n = size_t{1u} << k;
+                std::vector<uint32_t> s8(n), n8(n), s16(n), n16(n), rhs(n);
+                for (size_t i = 0u; i < n; ++i) {
+                    const uint32_t v = (i % 13u == 0u) ? 0xFFFFFFFFu : rng.next_u32();
+                    s8[i] = n8[i] = s16[i] = n16[i] = v;
+                    rhs[i] = rng.next_u32();
+                }
+                fwht_mod255_scalar(s8.data(), n);
+                fwht_mod255_neon(n8.data(), n);
+                REQUIRE(s8 == n8);
+                fwht_mod65535_scalar(s16.data(), n);
+                fwht_mod65535_neon(n16.data(), n);
+                REQUIRE(s16 == n16);
+                mul_mod255_array_scalar(s8.data(), rhs.data(), n);
+                mul_mod255_array_neon(n8.data(), rhs.data(), n);
+                REQUIRE(s8 == n8);
+                mul_mod65535_array_scalar(s16.data(), rhs.data(), n);
+                mul_mod65535_array_neon(n16.data(), rhs.data(), n);
+                REQUIRE(s16 == n16);
+            }
+            // Right-shifted & left-shifted overlap parity for mul_mod*_array_neon
+            for (size_t shift : {size_t{1}, size_t{3}, size_t{4}, size_t{7}}) {
+                std::vector<uint32_t> r8_s(32u), r8_n(32u), r16_s(32u), r16_n(32u);
+                for (size_t i = 0u; i < 32u; ++i) {
+                    r8_s[i] = r8_n[i] = rng.next_u32();
+                    r16_s[i] = r16_n[i] = rng.next_u32();
+                }
+                mul_mod255_array_scalar(r8_s.data() + shift, r8_s.data(), 19u);
+                mul_mod255_array_neon(r8_n.data() + shift, r8_n.data(), 19u);
+                REQUIRE(r8_s == r8_n);
+                mul_mod65535_array_scalar(r16_s.data() + shift, r16_s.data(), 19u);
+                mul_mod65535_array_neon(r16_n.data() + shift, r16_n.data(), 19u);
+                REQUIRE(r16_s == r16_n);
+            }
+        }
 #endif
     }
 

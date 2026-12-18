@@ -22,6 +22,9 @@
 # include <dirent.h>
 # include <pthread.h>
 # include <sched.h>
+#elif defined(__APPLE__)
+# include <pthread.h>
+# include <pthread/qos.h>
 #endif
 
 #include "cheetah_rateless/types.hpp"
@@ -143,7 +146,14 @@ public:
     }
 
 private:
-    struct alignas(kCacheLineBytes) WorkerSlot {
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    // Apple Silicon L1d/L2 coherence granule is 128 bytes; prevent false sharing across adjacent slots.
+    static constexpr size_t kPoolCoherenceBytes = 128u;
+#else
+    static constexpr size_t kPoolCoherenceBytes = kCacheLineBytes;
+#endif
+
+    struct alignas(kPoolCoherenceBytes) WorkerSlot {
         std::atomic<uint32_t> wake_epoch{0u};
         std::atomic<uint32_t> done_epoch{0u};
         std::atomic<uint32_t> sleeping{0u};
@@ -413,6 +423,11 @@ private:
     }
 
     void worker_main(uint32_t slot_idx, uint32_t worker_id, int pin_cpu) noexcept {
+#if defined(__APPLE__)
+        // Prioritize Performance/Super cores on hybrid Apple Silicon so E-core stragglers
+        // do not bottleneck equal-partitioned synchronous parallel_for barriers.
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         if (pin_cpu >= 0) {
             (void)pin_current_thread(pin_cpu);
         }
@@ -496,8 +511,8 @@ private:
 
     ParallelRangeFn current_task_ = nullptr;
     void* current_ctx_ = nullptr;
-    alignas(kCacheLineBytes) std::atomic<bool> dispatch_active_{false};
-    alignas(kCacheLineBytes) std::atomic<bool> stop_{false};
+    alignas(kPoolCoherenceBytes) std::atomic<bool> dispatch_active_{false};
+    alignas(kPoolCoherenceBytes) std::atomic<bool> stop_{false};
 };
 
 }  // namespace serval

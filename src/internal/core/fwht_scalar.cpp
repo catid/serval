@@ -53,6 +53,9 @@
 #ifndef CHEETAH_RATELESS_HAS_FWHT_AVX512
 # define CHEETAH_RATELESS_HAS_FWHT_AVX512 0
 #endif
+#ifndef CHEETAH_RATELESS_HAS_FWHT_NEON
+# define CHEETAH_RATELESS_HAS_FWHT_NEON 0
+#endif
 
 #include "cheetah_rateless/dispatch.hpp"
 #include "cheetah_rateless/tower.hpp"
@@ -218,6 +221,26 @@ void mul_mod65535_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noe
 #endif
 #endif  // x86_64 / x86
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#if !CHEETAH_RATELESS_HAS_FWHT_NEON
+void fwht_mod255_neon(uint32_t* data, size_t n) noexcept {
+    fwht_mod255_scalar(data, n);
+}
+
+void fwht_mod65535_neon(uint32_t* data, size_t n) noexcept {
+    fwht_mod65535_scalar(data, n);
+}
+
+void mul_mod255_array_neon(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    mul_mod255_array_scalar(dst, rhs, n);
+}
+
+void mul_mod65535_array_neon(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
+    mul_mod65535_array_scalar(dst, rhs, n);
+}
+#endif
+#endif  // aarch64
+
 void fwht_mod255(uint32_t* data, size_t n) noexcept {
     if (!data || n == 0u || !is_pow2_size(n)) {
         return;
@@ -234,6 +257,11 @@ void fwht_mod255(uint32_t* data, size_t n) noexcept {
     if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512 ||
         isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx2) {
         fwht_mod255_avx2(data, n);
+        return;
+    }
+#elif CHEETAH_RATELESS_HAS_FWHT_NEON && (defined(__aarch64__) || defined(_M_ARM64))
+    if (active_isa() == IsaLevel::Neon) {
+        fwht_mod255_neon(data, n);
         return;
     }
 #endif
@@ -258,6 +286,11 @@ void fwht_mod65535(uint32_t* data, size_t n) noexcept {
         fwht_mod65535_avx2(data, n);
         return;
     }
+#elif CHEETAH_RATELESS_HAS_FWHT_NEON && (defined(__aarch64__) || defined(_M_ARM64))
+    if (active_isa() == IsaLevel::Neon) {
+        fwht_mod65535_neon(data, n);
+        return;
+    }
 #endif
     fwht_mod65535_scalar(data, n);
 }
@@ -280,6 +313,11 @@ void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
         mul_mod255_array_avx2(dst, rhs, n);
         return;
     }
+#elif CHEETAH_RATELESS_HAS_FWHT_NEON && (defined(__aarch64__) || defined(_M_ARM64))
+    if (active_isa() == IsaLevel::Neon) {
+        mul_mod255_array_neon(dst, rhs, n);
+        return;
+    }
 #endif
     mul_mod255_array_scalar(dst, rhs, n);
 }
@@ -300,6 +338,11 @@ void mul_mod65535_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept {
     if (isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Avx512 ||
         isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx2) {
         mul_mod65535_array_avx2(dst, rhs, n);
+        return;
+    }
+#elif CHEETAH_RATELESS_HAS_FWHT_NEON && (defined(__aarch64__) || defined(_M_ARM64))
+    if (active_isa() == IsaLevel::Neon) {
+        mul_mod65535_array_neon(dst, rhs, n);
         return;
     }
 #endif

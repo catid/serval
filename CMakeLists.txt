@@ -827,6 +827,14 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
         target_compile_definitions(cheetah_rateless PRIVATE CHEETAH_RATELESS_HAS_FWHT_AVX512=1)
         list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_FWHT_AVX512=1)
     endif()
+elseif(CHEETAH_RATELESS_ARCH_ARM64)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/core/fwht_neon.cpp")
+        cheetah_rateless_add_sources(ISA NEON
+            src/internal/core/fwht_neon.cpp
+        )
+        target_compile_definitions(cheetah_rateless PRIVATE CHEETAH_RATELESS_HAS_FWHT_NEON=1)
+        list(APPEND CHEETAH_RATELESS_ISA_DEFINES CHEETAH_RATELESS_HAS_FWHT_NEON=1)
+    endif()
 endif()
 
 cheetah_rateless_add_test(test_tower_fwht tests/test_tower_fwht.cpp)
@@ -898,7 +906,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_api.cpp" AND
     cheetah_rateless_add_test(test_adversarial_api tests/test_adversarial_api.cpp)
     # Hostile C ABI coverage (all serval_* streaming symbols) when the C ABI targets are registered.
     if(TARGET test_adversarial_api AND TARGET serval_c)
-        target_link_libraries(test_adversarial_api PRIVATE serval_c)
+        get_target_property(_adv_libs test_adversarial_api LINK_LIBRARIES)
+        if(_adv_libs)
+            set_property(TARGET test_adversarial_api PROPERTY LINK_LIBRARIES serval_c ${_adv_libs})
+        else()
+            target_link_libraries(test_adversarial_api PRIVATE serval_c)
+        endif()
         target_compile_definitions(test_adversarial_api PRIVATE SERVAL_ADVERSARIAL_HAS_C_ABI=1)
     endif()
 endif()

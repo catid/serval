@@ -278,8 +278,13 @@ class ServalBuildExt(build_ext):
                 leaf_jobs.append(("avx512g_v2", src_root / "src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp", fl))
         elif arch in ("aarch64", "arm64"):
             baseline_flags = filter_supported(cxx, ["-march=armv8-a"])
-            core_defs.extend(["-DCHEETAH_RATELESS_HAS_NEON=1", "-DCHEETAH_RATELESS_HAS_NEON_KERNELS=1"])
+            core_defs.extend([
+                "-DCHEETAH_RATELESS_HAS_NEON=1",
+                "-DCHEETAH_RATELESS_HAS_NEON_KERNELS=1",
+                "-DCHEETAH_RATELESS_HAS_FWHT_NEON=1",
+            ])
             fl = ["-DCHEETAH_RATELESS_TU_NEON=1", *baseline_flags]
+            leaf_jobs.append(("neon_fwht", src_root / "src/internal/core/fwht_neon.cpp", fl))
             leaf_jobs.append(("neon_k", src_root / "src/internal/kernels/kernels_neon.cpp", fl))
             leaf_jobs.append(("neon_v2", src_root / "src/internal/v2_stream/v2_stream_neon.cpp", fl))
 

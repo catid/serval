@@ -427,9 +427,13 @@ fn main() {
         core_global_defs.push("CHEETAH_RATELESS_HAS_NEON");
         leaves.push(LeafGroup {
             lib_name: "serval_isa_neon",
-            core_defs: &["CHEETAH_RATELESS_HAS_NEON_KERNELS"],
+            core_defs: &[
+                "CHEETAH_RATELESS_HAS_NEON_KERNELS",
+                "CHEETAH_RATELESS_HAS_FWHT_NEON",
+            ],
             tu_defs: &["CHEETAH_RATELESS_TU_NEON"],
             files: &[
+                "src/internal/core/fwht_neon.cpp",
                 "src/internal/kernels/kernels_neon.cpp",
                 "src/internal/v2_stream/v2_stream_neon.cpp",
             ],

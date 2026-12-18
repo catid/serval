@@ -19,6 +19,9 @@
 # include <windows.h>
 #else
 # include <pthread.h>
+# if defined(__APPLE__)
+#  include <pthread/qos.h>
+# endif
 #endif
 
 namespace serval::c_api_detail {
@@ -137,7 +140,7 @@ public:
         }
 #endif
 
-        void* raw = serval::aligned_alloc_bytes(sizeof(CThreadPool), serval::kCacheLineBytes);
+        void* raw = serval::aligned_alloc_bytes(sizeof(CThreadPool), kPoolCoherenceBytes);
         if (raw == nullptr) {
             out_status = SERVAL_STATUS_OUT_OF_MEMORY;
             return nullptr;
@@ -174,7 +177,13 @@ public:
     }
 
 private:
-    struct alignas(serval::kCacheLineBytes) Slot {
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    static constexpr size_t kPoolCoherenceBytes = 128u;
+#else
+    static constexpr size_t kPoolCoherenceBytes = serval::kCacheLineBytes;
+#endif
+
+    struct alignas(kPoolCoherenceBytes) Slot {
         std::atomic<uint32_t> wake_epoch{0u};
         std::atomic<uint32_t> done_epoch{0u};
         std::atomic<uint32_t> sleeping{0u};
@@ -559,6 +568,9 @@ private:
     }
 
     void worker_main(uint32_t slot_idx) noexcept {
+#if defined(__APPLE__)
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         const uint32_t worker_id = slot_idx + 1u;
         Slot& slot = slots_[slot_idx];
         uint32_t seen_epoch = 0u;
@@ -664,8 +676,8 @@ private:
     size_t current_total_begin_ = 0u;
     size_t current_total_end_ = 0u;
 #endif
-    alignas(serval::kCacheLineBytes) std::atomic<bool> dispatch_active_{false};
-    alignas(serval::kCacheLineBytes) std::atomic<bool> stop_{false};
+    alignas(kPoolCoherenceBytes) std::atomic<bool> dispatch_active_{false};
+    alignas(kPoolCoherenceBytes) std::atomic<bool> stop_{false};
 };
 
 

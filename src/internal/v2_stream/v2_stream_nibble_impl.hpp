@@ -1242,7 +1242,7 @@ static inline void impl_stream_dot_gf16_1dst(uint8_t* dst, const uint8_t* const*
         // 32-reg ISAs (AVX-512, NEON): i-outer 3-source / 2-source fused L1D-slab sweep!
         // Hoists each source's LUTs strictly ONCE, streams each source linearly ONCE,
         // and cuts dst L1D R/W by 3x (<= 27/32 regs -> 0 spills!).
-        static constexpr size_t kSlab = 2048u;
+        static constexpr size_t kSlab = (sizeof(typename Ops::Vec) == 16u) ? 8192u : 2048u;
         for (size_t sl = 0u; sl < half; sl += kSlab) {
             const size_t sl_len = (half - sl > kSlab) ? kSlab : (half - sl);
             uint8_t* const d0 = dst + sl;
@@ -1331,7 +1331,8 @@ static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d1(uint8_t* dst, const ui
                                                           size_t coded_bytes) noexcept {
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
-    static constexpr size_t kSlab = 2048u;
+    static constexpr size_t kSlab =
+        (Ops::kLargeRegFile && sizeof(typename Ops::Vec) == 16u) ? 8192u : 2048u;
     if constexpr (Ops::kLargeRegFile) {
         for (size_t sl = 0u; sl < half; sl += kSlab) {
             const size_t sl_len = (half - sl > kSlab) ? kSlab : (half - sl);
@@ -1436,7 +1437,7 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
             const bool all_one = (c8_vec[1] == 1u && c8_vec[2] == 1u);
             const auto lc1 = lut_of<Ops>(c8_vec[1]);
             const auto lc2 = lut_of<Ops>(c8_vec[2]);
-            static constexpr size_t kSlab = 2048u;
+            static constexpr size_t kSlab = (sizeof(typename Ops::Vec) == 16u) ? 8192u : 2048u;
             for (size_t sl = 0u; sl < half; sl += kSlab) {
                 const size_t sl_len = (half - sl > kSlab) ? kSlab : (half - sl);
                 uint8_t* const d0 = dst + sl;
@@ -1533,6 +1534,168 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
                             const uint8_t r0 = static_cast<uint8_t>(m ^ gf8_mul_rt(f1, kNibble.a20[b1]));
                             const uint8_t r1 = static_cast<uint8_t>(m ^ gf8_mul_rt(static_cast<uint8_t>(f0 ^ f1),
                                                                                    static_cast<uint8_t>(b0 ^ b1)));
+                            d0[off] = acc_a ? static_cast<uint8_t>(d0[off] ^ r0) : r0;
+                            d1[off] = acc_a ? static_cast<uint8_t>(d1[off] ^ r1) : r1;
+                        }
+                    }
+                }
+                if (!acc_cur) {
+                    vec_zero_range<Ops>(d0, sl_len);
+                    vec_zero_range<Ops>(d1, sl_len);
+                }
+            }
+            return;
+        }
+        if (d_lim == 5u) {
+            // 32-reg ISAs (AVX-512, NEON): fused 1-pass d=5 fold+scale across stride_A banks
+            // (14 hoisted LUT regs -> 0 stack buffers, 0 memcpy, 0 spills!).
+            using V = typename Ops::Vec;
+            const size_t s1 = stride_A;
+            const size_t s2 = stride_A * 2u;
+            const size_t s3 = stride_A * 3u;
+            const size_t s4 = stride_A * 4u;
+            const bool all_one =
+                (c8_vec[1] == 1u && c8_vec[2] == 1u && c8_vec[3] == 1u && c8_vec[4] == 1u);
+            const auto lc1 = lut_of<Ops>(c8_vec[1]);
+            const auto lc2 = lut_of<Ops>(c8_vec[2]);
+            const auto lc3 = lut_of<Ops>(c8_vec[3]);
+            const auto lc4 = lut_of<Ops>(c8_vec[4]);
+            static constexpr size_t kSlab = (sizeof(typename Ops::Vec) == 16u) ? 8192u : 2048u;
+            for (size_t sl = 0u; sl < half; sl += kSlab) {
+                const size_t sl_len = (half - sl > kSlab) ? kSlab : (half - sl);
+                uint8_t* const d0 = dst + sl;
+                uint8_t* const d1 = dst_hi + sl;
+                bool acc_cur = false;
+                for (uint32_t a = 0u; a < A; ++a) {
+                    const uint16_t w = w16_vec[a];
+                    if (w == 0u) continue;
+                    const uint8_t* const p0 = cache_base + static_cast<size_t>(a) * coded_bytes + sl;
+                    const uint8_t* const p0h = p0 + half;
+                    const bool acc_a = acc_cur;
+                    acc_cur = true;
+                    const uint8_t b0 = static_cast<uint8_t>(w & 0xFFu);
+                    const uint8_t b1 = static_cast<uint8_t>(w >> 8u);
+                    const auto l0 = lut_of<Ops>(b0);
+                    const auto l1 = lut_of<Ops>(kNibble.a20[b1]);
+                    const auto l2 = lut_of<Ops>(static_cast<uint8_t>(b0 ^ b1));
+                    size_t off = 0u;
+                    for (; off + Ops::kW <= sl_len; off += Ops::kW) {
+                        V f0, f1;
+                        if (all_one) {
+                            f0 = Ops::vxor3(
+                                Ops::vxor3(Ops::loadu(p0 + off), Ops::loadu(p0 + s1 + off),
+                                           Ops::loadu(p0 + s2 + off)),
+                                Ops::loadu(p0 + s3 + off), Ops::loadu(p0 + s4 + off));
+                            f1 = Ops::vxor3(
+                                Ops::vxor3(Ops::loadu(p0h + off), Ops::loadu(p0h + s1 + off),
+                                           Ops::loadu(p0h + s2 + off)),
+                                Ops::loadu(p0h + s3 + off), Ops::loadu(p0h + s4 + off));
+                        } else {
+                            f0 = Ops::loadu(p0 + off);
+                            f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s1 + off)), lc1);
+                            f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s2 + off)), lc2);
+                            f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s3 + off)), lc3);
+                            f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s4 + off)), lc4);
+                            f1 = Ops::loadu(p0h + off);
+                            f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s1 + off)), lc1);
+                            f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s2 + off)), lc2);
+                            f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s3 + off)), lc3);
+                            f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s4 + off)), lc4);
+                        }
+                        if (w == 1u) {
+                            Ops::storeu(d0 + off, acc_a ? Ops::vxor(Ops::loadu(d0 + off), f0) : f0);
+                            Ops::storeu(d1 + off, acc_a ? Ops::vxor(Ops::loadu(d1 + off), f1) : f1);
+                        } else {
+                            const auto sp0 = Ops::split(f0);
+                            const auto sp1 = Ops::split(f1);
+                            const auto sps = Ops::split_xor(sp0, sp1);
+                            if (acc_a) {
+                                V a0 = Ops::loadu(d0 + off);
+                                V a1 = Ops::loadu(d1 + off);
+                                Ops::madd_split_both(a0, a1, sp0, l0);
+                                Ops::storeu(d0 + off, Ops::madd_split(a0, sp1, l1));
+                                Ops::storeu(d1 + off, Ops::madd_split(a1, sps, l2));
+                            } else {
+                                const V m = Ops::mul_split(sp0, l0);
+                                Ops::storeu(d0 + off, Ops::madd_split(m, sp1, l1));
+                                Ops::storeu(d1 + off, Ops::madd_split(m, sps, l2));
+                            }
+                        }
+                    }
+                    if constexpr (Ops::kHasMaskedTail) {
+                        if (off < sl_len) {
+                            const auto mk = Ops::tail_mask(sl_len - off);
+                            V f0, f1;
+                            if (all_one) {
+                                f0 = Ops::vxor3(Ops::vxor3(Ops::maskz_loadu(mk, p0 + off),
+                                                           Ops::maskz_loadu(mk, p0 + s1 + off),
+                                                           Ops::maskz_loadu(mk, p0 + s2 + off)),
+                                                Ops::maskz_loadu(mk, p0 + s3 + off),
+                                                Ops::maskz_loadu(mk, p0 + s4 + off));
+                                f1 = Ops::vxor3(Ops::vxor3(Ops::maskz_loadu(mk, p0h + off),
+                                                           Ops::maskz_loadu(mk, p0h + s1 + off),
+                                                           Ops::maskz_loadu(mk, p0h + s2 + off)),
+                                                Ops::maskz_loadu(mk, p0h + s3 + off),
+                                                Ops::maskz_loadu(mk, p0h + s4 + off));
+                            } else {
+                                f0 = Ops::maskz_loadu(mk, p0 + off);
+                                f0 = Ops::madd_split(
+                                    f0, Ops::split(Ops::maskz_loadu(mk, p0 + s1 + off)), lc1);
+                                f0 = Ops::madd_split(
+                                    f0, Ops::split(Ops::maskz_loadu(mk, p0 + s2 + off)), lc2);
+                                f0 = Ops::madd_split(
+                                    f0, Ops::split(Ops::maskz_loadu(mk, p0 + s3 + off)), lc3);
+                                f0 = Ops::madd_split(
+                                    f0, Ops::split(Ops::maskz_loadu(mk, p0 + s4 + off)), lc4);
+                                f1 = Ops::maskz_loadu(mk, p0h + off);
+                                f1 = Ops::madd_split(
+                                    f1, Ops::split(Ops::maskz_loadu(mk, p0h + s1 + off)), lc1);
+                                f1 = Ops::madd_split(
+                                    f1, Ops::split(Ops::maskz_loadu(mk, p0h + s2 + off)), lc2);
+                                f1 = Ops::madd_split(
+                                    f1, Ops::split(Ops::maskz_loadu(mk, p0h + s3 + off)), lc3);
+                                f1 = Ops::madd_split(
+                                    f1, Ops::split(Ops::maskz_loadu(mk, p0h + s4 + off)), lc4);
+                            }
+                            if (w == 1u) {
+                                Ops::mask_storeu(
+                                    d0 + off, mk,
+                                    acc_a ? Ops::vxor(Ops::maskz_loadu(mk, d0 + off), f0) : f0);
+                                Ops::mask_storeu(
+                                    d1 + off, mk,
+                                    acc_a ? Ops::vxor(Ops::maskz_loadu(mk, d1 + off), f1) : f1);
+                            } else {
+                                const auto sp0 = Ops::split(f0);
+                                const auto sp1 = Ops::split(f1);
+                                const auto sps = Ops::split_xor(sp0, sp1);
+                                if (acc_a) {
+                                    V a0 = Ops::maskz_loadu(mk, d0 + off);
+                                    V a1 = Ops::maskz_loadu(mk, d1 + off);
+                                    Ops::madd_split_both(a0, a1, sp0, l0);
+                                    Ops::mask_storeu(d0 + off, mk, Ops::madd_split(a0, sp1, l1));
+                                    Ops::mask_storeu(d1 + off, mk, Ops::madd_split(a1, sps, l2));
+                                } else {
+                                    const V m = Ops::mul_split(sp0, l0);
+                                    Ops::mask_storeu(d0 + off, mk, Ops::madd_split(m, sp1, l1));
+                                    Ops::mask_storeu(d1 + off, mk, Ops::madd_split(m, sps, l2));
+                                }
+                            }
+                        }
+                    } else {
+                        for (; off < sl_len; ++off) {
+                            uint8_t f0 = p0[off], f1 = p0h[off];
+                            for (uint32_t k = 1u; k < 5u; ++k) {
+                                f0 = static_cast<uint8_t>(
+                                    f0 ^ gf8_mul_rt(p0[k * stride_A + off], c8_vec[k]));
+                                f1 = static_cast<uint8_t>(
+                                    f1 ^ gf8_mul_rt(p0h[k * stride_A + off], c8_vec[k]));
+                            }
+                            const uint8_t m = gf8_mul_rt(f0, b0);
+                            const uint8_t r0 =
+                                static_cast<uint8_t>(m ^ gf8_mul_rt(f1, kNibble.a20[b1]));
+                            const uint8_t r1 = static_cast<uint8_t>(
+                                m ^ gf8_mul_rt(static_cast<uint8_t>(f0 ^ f1),
+                                               static_cast<uint8_t>(b0 ^ b1)));
                             d0[off] = acc_a ? static_cast<uint8_t>(d0[off] ^ r0) : r0;
                             d1[off] = acc_a ? static_cast<uint8_t>(d1[off] ^ r1) : r1;
                         }
@@ -1681,7 +1844,7 @@ static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_cm_d5_large_general(
     const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes) noexcept {
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
-    static constexpr size_t kSlab = 2048u;
+    static constexpr size_t kSlab = (sizeof(typename Ops::Vec) == 16u) ? 8192u : 2048u;
     for (size_t sl = 0u; sl < half; sl += kSlab) {
         const size_t sl_len = (half - sl > kSlab) ? kSlab : (half - sl);
         uint8_t* const d0 = dst + sl;
@@ -1729,7 +1892,8 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
 
     if (all_one) {
         // Class-outer, L1D-slab inner: hoists w16 LUTs ONCE per class, 0 stack buffers, 0 spills!
-        static constexpr size_t kSlab = 2048u;
+        static constexpr size_t kSlab =
+            (Ops::kLargeRegFile && sizeof(typename Ops::Vec) == 16u) ? 8192u : 2048u;
         for (size_t sl = 0u; sl < half; sl += kSlab) {
             const size_t sl_len = (half - sl > kSlab) ? kSlab : (half - sl);
             uint8_t* const d0 = dst + sl;

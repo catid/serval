@@ -1481,11 +1481,18 @@ void fwht_mod65535(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 void mul_mod65535_array(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 
-// Explicit Scalar (and x86 AVX2 / AVX-512) entry points (for differential testing & microbenchmarks).
+// Explicit Scalar (and x86 AVX2 / AVX-512, ARM64 NEON) entry points (for differential testing & microbenchmarks).
 void fwht_mod255_scalar(uint32_t* data, size_t n) noexcept;
 void fwht_mod65535_scalar(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 void mul_mod65535_array_scalar(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+void fwht_mod255_neon(uint32_t* data, size_t n) noexcept;
+void fwht_mod65535_neon(uint32_t* data, size_t n) noexcept;
+void mul_mod255_array_neon(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
+void mul_mod65535_array_neon(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 void fwht_mod255_avx2(uint32_t* data, size_t n) noexcept;

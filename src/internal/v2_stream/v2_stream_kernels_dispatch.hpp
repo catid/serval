@@ -119,6 +119,15 @@ SERVAL_V2_RESOLVE_FN(stream_mul_add_gf32_1src)
         }                                                                     \
         resolve_##FN(ISA)(__VA_ARGS__);                                       \
     } while (false)
+#elif defined(CHEETAH_RATELESS_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+# define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
+    do {                                                                      \
+        if (CHEETAH_LIKELY((ISA) == serval::IsaLevel::Neon)) {                \
+            FN##_neon(__VA_ARGS__);                                           \
+            return;                                                           \
+        }                                                                     \
+        resolve_##FN(ISA)(__VA_ARGS__);                                       \
+    } while (false)
 #else
 # define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
     do {                                                                      \
