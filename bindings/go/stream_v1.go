@@ -92,11 +92,32 @@ type StreamDecoderStats struct {
 	SingularHolds            uint64
 }
 
-// StreamEncoder is a Serval v1 causal sliding-window encoder.
-// Operations and Close are serialized by an internal mutex.
-type StreamEncoder struct {
+type streamEncoderState struct {
 	mu  sync.Mutex
 	raw *C.serval_stream_encoder_t
+}
+
+func (st *streamEncoderState) close() error {
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.raw == nil {
+		return nil
+	}
+	rc := C.serval_stream_encoder_destroy(st.raw)
+	if rc == C.SERVAL_STATUS_OK {
+		runtime.SetFinalizer(st, nil)
+		st.raw = nil
+	}
+	return checkStatus(rc)
+}
+
+// StreamEncoder is a Serval v1 causal sliding-window encoder.
+// Operations and Close are serialized by a shared internal state mutex so value copies never double-free.
+type StreamEncoder struct {
+	st *streamEncoderState
 }
 
 func NewStreamEncoder(cfg StreamConfig) (*StreamEncoder, error) {
@@ -105,54 +126,46 @@ func NewStreamEncoder(cfg StreamConfig) (*StreamEncoder, error) {
 	if err := checkStatus(C.serval_stream_encoder_create(&c, &raw)); err != nil {
 		return nil, err
 	}
-	e := &StreamEncoder{raw: raw}
-	runtime.SetFinalizer(e, (*StreamEncoder).Close)
-	return e, nil
+	st := &streamEncoderState{raw: raw}
+	runtime.SetFinalizer(st, (*streamEncoderState).close)
+	return &StreamEncoder{st: st}, nil
 }
 
 func NewStreamEncoderWithPool(cfg StreamConfig, pool *ThreadPool) (*StreamEncoder, error) {
 	c := cfg.toC()
 	var rawPool *C.serval_thread_pool_t
-	if pool != nil {
-		pool.mu.RLock()
-		defer pool.mu.RUnlock()
-		rawPool = pool.raw
+	var poolSt *threadPoolState
+	if pool != nil && pool.st != nil {
+		poolSt = pool.st
+		poolSt.mu.RLock()
+		defer poolSt.mu.RUnlock()
+		rawPool = poolSt.raw
 	}
 	var raw *C.serval_stream_encoder_t
 	rc := C.serval_stream_encoder_create_with_pool(&c, rawPool, &raw)
-	runtime.KeepAlive(pool)
+	runtime.KeepAlive(poolSt)
 	if err := checkStatus(rc); err != nil {
 		return nil, err
 	}
-	e := &StreamEncoder{raw: raw}
-	runtime.SetFinalizer(e, (*StreamEncoder).Close)
-	return e, nil
+	st := &streamEncoderState{raw: raw}
+	runtime.SetFinalizer(st, (*streamEncoderState).close)
+	return &StreamEncoder{st: st}, nil
 }
 
 func (e *StreamEncoder) Close() error {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return nil
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
-		return nil
-	}
-	rc := C.serval_stream_encoder_destroy(e.raw)
-	if rc == C.SERVAL_STATUS_OK {
-		runtime.SetFinalizer(e, nil)
-		e.raw = nil
-	}
-	return checkStatus(rc)
+	return e.st.close()
 }
 
 func (e *StreamEncoder) Reset(cfg *StreamConfig) error {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return ErrInvalidArgument
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return ErrInvalidArgument
 	}
 	var cPtr *C.serval_stream_config_t
@@ -160,51 +173,51 @@ func (e *StreamEncoder) Reset(cfg *StreamConfig) error {
 		c := cfg.toC()
 		cPtr = &c
 	}
-	rc := C.serval_stream_encoder_reset(e.raw, cPtr)
-	runtime.KeepAlive(e)
+	rc := C.serval_stream_encoder_reset(e.st.raw, cPtr)
+	runtime.KeepAlive(e.st)
 	return checkStatus(rc)
 }
 
 func (e *StreamEncoder) AddSourcePacket(seq uint64, data []byte) error {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return ErrInvalidArgument
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return ErrInvalidArgument
 	}
-	rc := C.serval_stream_encoder_add_source_packet(e.raw, C.uint64_t(seq), bytesPtr(data), C.size_t(len(data)))
-	runtime.KeepAlive(e)
+	rc := C.serval_stream_encoder_add_source_packet(e.st.raw, C.uint64_t(seq), bytesPtr(data), C.size_t(len(data)))
+	runtime.KeepAlive(e.st)
 	return checkStatus(rc)
 }
 
 func (e *StreamEncoder) AdvanceWindow(newWinStart uint64) error {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return ErrInvalidArgument
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return ErrInvalidArgument
 	}
-	rc := C.serval_stream_encoder_advance_window(e.raw, C.uint64_t(newWinStart))
-	runtime.KeepAlive(e)
+	rc := C.serval_stream_encoder_advance_window(e.st.raw, C.uint64_t(newWinStart))
+	runtime.KeepAlive(e.st)
 	return checkStatus(rc)
 }
 
 func (e *StreamEncoder) EmitRepairInto(dst []byte) (RepairHeader, error) {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return RepairHeader{}, ErrInvalidArgument
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return RepairHeader{}, ErrInvalidArgument
 	}
 	var cHdr C.serval_stream_repair_header_t
-	rc := C.serval_stream_encoder_emit_repair(e.raw, bytesPtr(dst), C.size_t(len(dst)), &cHdr)
-	runtime.KeepAlive(e)
+	rc := C.serval_stream_encoder_emit_repair(e.st.raw, bytesPtr(dst), C.size_t(len(dst)), &cHdr)
+	runtime.KeepAlive(e.st)
 	if err := checkStatus(rc); err != nil {
 		return RepairHeader{}, err
 	}
@@ -212,19 +225,19 @@ func (e *StreamEncoder) EmitRepairInto(dst []byte) (RepairHeader, error) {
 }
 
 func (e *StreamEncoder) EmitRepair() (RepairHeader, []byte, error) {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return RepairHeader{}, nil, ErrInvalidArgument
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return RepairHeader{}, nil, ErrInvalidArgument
 	}
-	wireBytes := int(C.serval_stream_encoder_repair_wire_bytes(e.raw))
+	wireBytes := int(C.serval_stream_encoder_repair_wire_bytes(e.st.raw))
 	buf := make([]byte, wireBytes)
 	var cHdr C.serval_stream_repair_header_t
-	rc := C.serval_stream_encoder_emit_repair(e.raw, bytesPtr(buf), C.size_t(len(buf)), &cHdr)
-	runtime.KeepAlive(e)
+	rc := C.serval_stream_encoder_emit_repair(e.st.raw, bytesPtr(buf), C.size_t(len(buf)), &cHdr)
+	runtime.KeepAlive(e.st)
 	if err := checkStatus(rc); err != nil {
 		return RepairHeader{}, nil, err
 	}
@@ -232,27 +245,27 @@ func (e *StreamEncoder) EmitRepair() (RepairHeader, []byte, error) {
 }
 
 func (e *StreamEncoder) EmitRepairBatch(count uint32) ([]RepairHeader, [][]byte, error) {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return nil, nil, ErrInvalidArgument
 	}
 	if count == 0 {
 		return nil, nil, nil
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return nil, nil, ErrInvalidArgument
 	}
-	stride := int(C.serval_stream_encoder_repair_wire_bytes(e.raw))
+	stride := int(C.serval_stream_encoder_repair_wire_bytes(e.st.raw))
 	if stride <= 0 || uint64(count) > uint64(maxBatchAllocBytes)/uint64(stride) {
 		return nil, nil, ErrInvalidSize
 	}
 	flat := make([]byte, int(count)*stride)
 	cHdrs := make([]C.serval_stream_repair_header_t, count)
 	rc := C.serval_go_emit_repair_batch_flat(
-		e.raw, C.uint32_t(count), bytesPtr(flat), C.size_t(stride), &cHdrs[0],
+		e.st.raw, C.uint32_t(count), bytesPtr(flat), C.size_t(stride), &cHdrs[0],
 	)
-	runtime.KeepAlive(e)
+	runtime.KeepAlive(e.st)
 	if err := checkStatus(rc); err != nil {
 		return nil, nil, err
 	}
@@ -267,7 +280,7 @@ func (e *StreamEncoder) EmitRepairBatch(count uint32) ([]RepairHeader, [][]byte,
 }
 
 func (e *StreamEncoder) EmitRepairBatchContiguous(count uint32, outData []byte, rowStride int) ([]RepairHeader, error) {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return nil, ErrInvalidArgument
 	}
 	if count == 0 {
@@ -276,12 +289,12 @@ func (e *StreamEncoder) EmitRepairBatchContiguous(count uint32, outData []byte, 
 	if rowStride < 0 {
 		return nil, ErrInvalidSize
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return nil, ErrInvalidArgument
 	}
-	wireBytes := int(C.serval_stream_encoder_repair_wire_bytes(e.raw))
+	wireBytes := int(C.serval_stream_encoder_repair_wire_bytes(e.st.raw))
 	effStride := rowStride
 	if effStride == 0 {
 		effStride = wireBytes
@@ -291,9 +304,9 @@ func (e *StreamEncoder) EmitRepairBatchContiguous(count uint32, outData []byte, 
 	}
 	cHdrs := make([]C.serval_stream_repair_header_t, count)
 	rc := C.serval_stream_encoder_emit_repair_batch_contiguous(
-		e.raw, C.uint32_t(count), bytesPtr(outData), C.size_t(len(outData)), C.size_t(rowStride), &cHdrs[0],
+		e.st.raw, C.uint32_t(count), bytesPtr(outData), C.size_t(len(outData)), C.size_t(rowStride), &cHdrs[0],
 	)
-	runtime.KeepAlive(e)
+	runtime.KeepAlive(e.st)
 	if err := checkStatus(rc); err != nil {
 		return nil, err
 	}
@@ -305,107 +318,107 @@ func (e *StreamEncoder) EmitRepairBatchContiguous(count uint32, outData []byte, 
 }
 
 func (e *StreamEncoder) PacketBytes() int {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return 0
 	}
-	v := int(C.serval_stream_encoder_packet_bytes(e.raw))
-	runtime.KeepAlive(e)
+	v := int(C.serval_stream_encoder_packet_bytes(e.st.raw))
+	runtime.KeepAlive(e.st)
 	return v
 }
 func (e *StreamEncoder) RepairWireBytes() int {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return 0
 	}
-	v := int(C.serval_stream_encoder_repair_wire_bytes(e.raw))
-	runtime.KeepAlive(e)
+	v := int(C.serval_stream_encoder_repair_wire_bytes(e.st.raw))
+	runtime.KeepAlive(e.st)
 	return v
 }
 func (e *StreamEncoder) WindowSize() uint32 {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return 0
 	}
-	v := uint32(C.serval_stream_encoder_window_size(e.raw))
-	runtime.KeepAlive(e)
+	v := uint32(C.serval_stream_encoder_window_size(e.st.raw))
+	runtime.KeepAlive(e.st)
 	return v
 }
 func (e *StreamEncoder) WindowStart() uint64 {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return 0
 	}
-	v := uint64(C.serval_stream_encoder_window_start(e.raw))
-	runtime.KeepAlive(e)
+	v := uint64(C.serval_stream_encoder_window_start(e.st.raw))
+	runtime.KeepAlive(e.st)
 	return v
 }
 func (e *StreamEncoder) WindowEndExclusive() uint64 {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return 0
 	}
-	v := uint64(C.serval_stream_encoder_window_end_exclusive(e.raw))
-	runtime.KeepAlive(e)
+	v := uint64(C.serval_stream_encoder_window_end_exclusive(e.st.raw))
+	runtime.KeepAlive(e.st)
 	return v
 }
 func (e *StreamEncoder) ActiveWindowCount() uint32 {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return 0
 	}
-	v := uint32(C.serval_stream_encoder_active_window_count(e.raw))
-	runtime.KeepAlive(e)
+	v := uint32(C.serval_stream_encoder_active_window_count(e.st.raw))
+	runtime.KeepAlive(e.st)
 	return v
 }
 func (e *StreamEncoder) NextRepairSeq() uint64 {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return 0
 	}
-	v := uint64(C.serval_stream_encoder_next_repair_seq(e.raw))
-	runtime.KeepAlive(e)
+	v := uint64(C.serval_stream_encoder_next_repair_seq(e.st.raw))
+	runtime.KeepAlive(e.st)
 	return v
 }
 func (e *StreamEncoder) NumThreads() uint32 {
-	if e == nil {
+	if e == nil || e.st == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.raw == nil {
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	if e.st.raw == nil {
 		return 0
 	}
-	v := uint32(C.serval_stream_encoder_num_threads(e.raw))
-	runtime.KeepAlive(e)
+	v := uint32(C.serval_stream_encoder_num_threads(e.st.raw))
+	runtime.KeepAlive(e.st)
 	return v
 }
 
@@ -443,14 +456,16 @@ func NewStreamDecoder(cfg StreamConfig) (*StreamDecoder, error) {
 func NewStreamDecoderWithPool(cfg StreamConfig, pool *ThreadPool) (*StreamDecoder, error) {
 	c := cfg.toC()
 	var rawPool *C.serval_thread_pool_t
-	if pool != nil {
-		pool.mu.RLock()
-		defer pool.mu.RUnlock()
-		rawPool = pool.raw
+	var poolSt *threadPoolState
+	if pool != nil && pool.st != nil {
+		poolSt = pool.st
+		poolSt.mu.RLock()
+		defer poolSt.mu.RUnlock()
+		rawPool = poolSt.raw
 	}
 	var raw *C.serval_stream_decoder_t
 	rc := C.serval_stream_decoder_create_with_pool(&c, nil, nil, rawPool, &raw)
-	runtime.KeepAlive(pool)
+	runtime.KeepAlive(poolSt)
 	if err := checkStatus(rc); err != nil {
 		return nil, err
 	}

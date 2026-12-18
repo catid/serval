@@ -3,7 +3,7 @@
 //
 // Serval v2 Variable-Length & Causal Multi-Tier UEP Streaming Profile
 // (SERVAL_WIRE_V2_STREAM_UEP = 101u, default-ON first-class profile).
-// Strictly baseline-ISA pure, zero hot-path heap allocations, < 2 KiB stack frames.
+// Strictly baseline-ISA pure, zero hot-path heap allocations, < 4 KiB stack frames.
 //
 // Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule
 // (`SERVAL_V2_LAW_UEP_GF8_SR_COHORT`):

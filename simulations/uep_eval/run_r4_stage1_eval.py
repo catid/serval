@@ -83,11 +83,30 @@ def load_and_audit_raw_eval_csv(
     """Fail-closed raw CSV loader verifying schema, per-row clean provenance, 4W<=5M, 0 backdated admissions,
     and per-seed chronological receipts across every individual seed run (`R44-P1-4`, `R44-P2-8`)."""
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
-        rdr = csv.DictReader(fh)
-        missing = SHARED_REQUIRED_RAW_COLS - set(rdr.fieldnames or ())
+        raw_rdr = csv.reader(fh, strict=True)
+        try:
+            raw_hdr = next(raw_rdr)
+        except StopIteration as exc:
+            raise RuntimeError(f"Empty raw CSV header: {csv_path}") from exc
+        header = [h.strip() for h in raw_hdr]
+        if not header or any(not h for h in header):
+            raise RuntimeError(f"Blank header column in raw CSV: {csv_path}")
+        if len(set(header)) != len(header):
+            dups = sorted(h for h in set(header) if header.count(h) > 1)
+            raise RuntimeError(f"Duplicate header column(s) {dups} in raw CSV: {csv_path}")
+        missing = SHARED_REQUIRED_RAW_COLS - set(header)
         if missing:
             raise RuntimeError(f"Missing required raw CSV columns in {csv_path}: {sorted(missing)}")
-        rows = list(rdr)
+        ncols = len(header)
+        rows = []
+        for lineno, raw_row in enumerate(raw_rdr, start=2):
+            if not raw_row:
+                continue
+            if len(raw_row) != ncols:
+                raise RuntimeError(
+                    f"Ragged row width at {csv_path}:{lineno}: got {len(raw_row)} columns, expected {ncols}"
+                )
+            rows.append({header[i]: raw_row[i] for i in range(ncols)})
     if not rows:
         raise RuntimeError(f"Empty raw CSV: {csv_path}")
     prov = validate_and_extract_dataset_provenance(rows, str(csv_path), expected_tuple=expected_prov)

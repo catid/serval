@@ -5,7 +5,7 @@
 
 Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regression & Release Gates):
   1. `--self-test`:
-       Runs 29 deterministic in-memory positive & negative self-tests proving seeded
+       Runs 36 deterministic in-memory positive & negative self-tests proving seeded
        instruction-count, paired-A/B throughput, M2-DEC stack-usage (> 2,048 B),
        .text/.rodata budget, 107-symbol SERVAL_1.0 ABI, strict `.gnu.version_d` section
        matching, banned 0x11B / block-fountain / exception / RTTI symbols, hot-path heap
@@ -57,6 +57,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -239,6 +240,63 @@ CANONICAL_CSV_INT_KEY_COLS: Dict[str, FrozenSet[str]] = {
     "serval_montecarlo.csv": frozenset({"K", "S", "threads"}),
 }
 
+# Decimal-valued percentage key columns canonicalized via exact finite Decimal parsing (PUB-P2-5).
+CANONICAL_CSV_DECIMAL_KEY_COLS: Dict[str, FrozenSet[str]] = {
+    "serval_stream_m2_progressive.csv": frozenset({"repair_rate_pct"}),
+    "serval_stream_m2_bursts.csv": frozenset({"repair_rate_pct"}),
+    "serval_mode2_vs_cauchy.csv": frozenset({"repair_rate_pct"}),
+    "serval_horizon.csv": frozenset({"loss_pct"}),
+    "serval_mode1_scaling.csv": frozenset({"loss_pct"}),
+    "serval_montecarlo.csv": frozenset({"loss_pct"}),
+}
+
+# Per-suite required non-empty columns in serval_v2_benchmarks.csv (PUB-P2-5).
+_V2_BLOCK_REQ_COLS: FrozenSet[str] = frozenset({
+    "suite", "isa", "K", "S", "loss",
+    "enc_gbs", "dec_gbs", "enc_p50_us", "dec_p50_us", "dec_p99_us",
+    "dec_cyc_per_pkt", "ws_bytes", "logical_ram_bytes", "ram_ratio", "verified",
+})
+V2_SUITE_REQUIRED_COLS: Dict[str, FrozenSet[str]] = {
+    "b32_heavy": _V2_BLOCK_REQ_COLS,
+    "cauchy32": _V2_BLOCK_REQ_COLS,
+    "cauchy_small": _V2_BLOCK_REQ_COLS,
+    "p32": _V2_BLOCK_REQ_COLS,
+    "pc": _V2_BLOCK_REQ_COLS,
+    "m2": frozenset({
+        "suite", "isa", "W", "S", "loss", "reorder",
+        "dec_gbs", "add_src_p50_ns", "add_rep_p50_ns", "enc_ws", "dec_ws", "verified",
+    }),
+    "r4": frozenset({
+        "suite", "isa", "W", "S", "cadence",
+        "combined_ns", "emit_p50_ns", "emit_p99_ns", "enc_ws", "verified",
+    }),
+    "t32": frozenset({
+        "suite", "isa", "W", "S", "burst",
+        "emit_p50_ns", "emit_p99_ns", "dec_rep_p50_ns", "enc_ws", "dec_ws", "verified",
+    }),
+    "t64": frozenset({
+        "suite", "isa", "W", "S", "burst",
+        "emit_p50_ns", "emit_p99_ns", "dec_rep_p50_ns", "enc_ws", "dec_ws", "verified",
+    }),
+}
+
+# Strict allowlist of bounded GCC/Clang `-fstack-usage` qualifiers (PUB-P1-3).
+# Standalone `dynamic` is unbounded per GCC documentation and MUST fail closed.
+ALLOWED_BOUNDED_SU_QUALIFIERS: FrozenSet[str] = frozenset({
+    "static",
+    "dynamic,bounded",
+})
+
+# Two-sided 95% Student's t critical values t_{0.975, df} for df = 1..30 (PUB-P2-13).
+STUDENT_T_975: Dict[int, float] = {
+    1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
+    6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
+    11: 2.2010, 12: 2.1788, 13: 2.1604, 14: 2.1448, 15: 2.1314,
+    16: 2.1199, 17: 2.1098, 18: 2.1009, 19: 2.0930, 20: 2.0860,
+    21: 2.0796, 22: 2.0739, 23: 2.0687, 24: 2.0639, 25: 2.0595,
+    26: 2.0555, 27: 2.0518, 28: 2.0484, 29: 2.0452, 30: 2.0423,
+}
+
 # Exact 16 historical non-primary portability single-point L99 spot-check groups in serval_v2_benchmarks.csv
 # (`(suite, isa, K, W, S, reorder, cadence, burst)`). Every other L99 group MUST provide >= 1 usable
 # reference loss in {5, 10, 50} covering the exact same throughput metric(s) (R44-P2-2).
@@ -261,32 +319,48 @@ HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS: FrozenSet[Tuple[str, ...]] = frozenset
     ("pc", "ssse3", "4096", "", "1408", "", "", ""),
 })
 
-CANONICAL_CSV_META_COLS: Dict[str, Tuple[str, ...]] = {
-    "serval_v2_benchmarks.csv": ("verified",),
-    "serval_stream_m2_progressive.csv": ("staggered_e", "verified"),
-    "serval_stream_m2_bursts.csv": ("status", "verified", "notes"),
+# Workload-defining invariant columns that MUST match exactly between baseline and candidate (PUB-P1-4).
+CANONICAL_CSV_WORKLOAD_COLS: Dict[str, Tuple[str, ...]] = {
+    "serval_v2_benchmarks.csv": (),
+    "serval_stream_m2_progressive.csv": ("staggered_e",),
+    "serval_stream_m2_bursts.csv": (),
     "serval_mode2_vs_cauchy.csv": (
-        "status",
-        "verified",
         "num_source_pkts",
         "num_repair_pkts",
         "recovered_pkts",
         "per_worker_source_pkts",
         "per_worker_repair_pkts",
         "per_worker_recovered_pkts",
-        "notes",
     ),
-    "serval_stream_m1_recovery.csv": ("tier", "regime", "verified"),
-    "serval_stream_m1_repair_gen.csv": ("start_coord", "tier", "batch_count", "fresh_count", "verified"),
-    "serval_stream_m1_setup.csv": ("file_bytes", "verified"),
+    "serval_stream_m1_recovery.csv": ("tier", "regime"),
+    "serval_stream_m1_repair_gen.csv": ("start_coord", "tier", "batch_count", "fresh_count"),
+    "serval_stream_m1_setup.csv": ("file_bytes",),
+    "serval_ttfr.csv": (),
+    "serval_diode.csv": ("tier", "regime", "timed_batches", "epoch_rebase_batches"),
+    "serval_horizon.csv": ("tier", "regime"),
+    "serval_mode1_scaling.csv": ("tier", "regime", "samples"),
+    "serval_scalar_portability.csv": (),
+    "next_wave_highlights.csv": (),
+    "wave_d_r2_highlights.csv": (),
+    "serval_montecarlo.csv": ("trials", "fail_at_K", "verified_trials"),
+}
+
+CANONICAL_CSV_META_COLS: Dict[str, Tuple[str, ...]] = {
+    "serval_v2_benchmarks.csv": ("verified",),
+    "serval_stream_m2_progressive.csv": ("verified",),
+    "serval_stream_m2_bursts.csv": ("status", "verified", "notes"),
+    "serval_mode2_vs_cauchy.csv": ("status", "verified", "notes"),
+    "serval_stream_m1_recovery.csv": ("verified",),
+    "serval_stream_m1_repair_gen.csv": ("verified",),
+    "serval_stream_m1_setup.csv": ("verified",),
     "serval_ttfr.csv": ("verified",),
-    "serval_diode.csv": ("status", "tier", "regime", "verified", "timed_batches", "epoch_rebase_batches", "notes"),
-    "serval_horizon.csv": ("tier", "regime", "verified"),
-    "serval_mode1_scaling.csv": ("horizon_start_id", "status", "tier", "regime", "samples", "verified", "notes"),
+    "serval_diode.csv": ("status", "verified", "notes"),
+    "serval_horizon.csv": ("verified",),
+    "serval_mode1_scaling.csv": ("horizon_start_id", "status", "verified", "notes"),
     "serval_scalar_portability.csv": ("verified",),
     "next_wave_highlights.csv": ("status", "verified", "notes"),
     "wave_d_r2_highlights.csv": ("secondary_metric", "verified", "details_json"),
-    "serval_montecarlo.csv": ("trials", "fail_at_K", "verified_trials"),
+    "serval_montecarlo.csv": (),
 }
 
 CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = (
@@ -480,8 +554,9 @@ def strip_if0_blocks(code: str) -> str:
             if if0_depth is None and m_if.group(1) == "if" and m_if.group(2).strip() == "0":
                 if0_depth = depth
         elif if0_depth is not None and depth == if0_depth and elif_else_re.match(line):
-            # Conservative: `#if 0 ... #else` restores active code on `#else`
-            if line.lstrip().startswith("#") and re.match(r"^\s*#\s*else\b", line):
+            # Conservative: `#if 0 ... #else` or `#elif <non-zero>` restores active code (PUB-P2-11)
+            m_elif = re.match(r"^\s*#\s*elif\b(.*)$", line)
+            if re.match(r"^\s*#\s*else\b", line) or (m_elif and m_elif.group(1).strip() != "0"):
                 if0_depth = None
                 out.append("\n" if line.endswith("\n") else "")
                 continue
@@ -534,6 +609,30 @@ def check_source_tree(repo_root: Path) -> List[str]:
     for tok in required_anchor_tokens:
         if tok not in agents_txt:
             raise GateFailure(f"AGENTS.md missing required Spec Anchor token: {tok!r}")
+    m_sec = re.search(
+        r"###\s+Repo Spec Anchor.*?(?=###\s+Mandatory Anti-Regression Rules)",
+        agents_txt,
+        re.DOTALL,
+    )
+    if not m_sec:
+        raise GateFailure("AGENTS.md missing structured '### Repo Spec Anchor' subsection before Mandatory Rules")
+    anchor_body = m_sec.group(0)
+    for clause in (
+        "0x11D",
+        "ARMv8.0-A",
+        "UEP",
+        "107",
+        "SERVAL_1.0",
+        "audit_isa.py --hooks-off --require-shared --check-linked-elfs",
+        "block-fountain",
+        "hot-path heap allocations",
+        "%zmm",
+        "results/*.csv",
+    ):
+        if clause not in anchor_body:
+            raise GateFailure(f"AGENTS.md Repo Spec Anchor subsection missing required clause: {clause!r}")
+    if "<= 5%" not in agents_txt or "L99 >= 0.70x" not in agents_txt:
+        raise GateFailure("AGENTS.md Mandatory Rules missing pinned <= 5% noise and L99 >= 0.70x floor clauses")
     notes.append("AGENTS.md Spec Anchor & 5 Mandatory Rules verified")
 
     inc_dir = repo_root / "include"
@@ -576,7 +675,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
             or rel.startswith("src/internal/core/fwht_")
             or rel.startswith("src/internal/v2_stream/")
         )
-        if is_hot_leaf and p.suffix == ".cpp":
+        if is_hot_leaf and p.suffix in (".cpp", ".hpp", ".h"):
             for label, pat in HOT_ALLOC_PATTERNS:
                 m_alloc = pat.search(code)
                 if m_alloc:
@@ -602,8 +701,27 @@ def check_source_tree(repo_root: Path) -> List[str]:
         m_tbl = re.search(r"constexpr\s+KernelTable\s+[a-zA-Z0-9_]+\s*\{([^}]*)\}", code, re.DOTALL)
         if not m_tbl:
             raise GateFailure(f"Missing constexpr KernelTable initializer in {rel}")
-        if re.search(r"\b(?:nullptr|NULL)\b", m_tbl.group(1)):
-            raise GateFailure(f"Nullptr slot binding inside KernelTable initializer in {rel}")
+        tbl_entries = [e.strip() for e in m_tbl.group(1).split(",") if e.strip()]
+        # Entry 0 = IsaLevel enum; entry 1 = string literal (stripped to blank by clean_cpp_source, so check >= len(kt_slots)+1)
+        # Re-extract raw entries with only comments stripped so the ISA name string slot stays visible.
+        raw_no_comments = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", p.read_text(encoding="utf-8"), flags=re.DOTALL))
+        m_raw_tbl = re.search(r"constexpr\s+KernelTable\s+[a-zA-Z0-9_]+\s*\{([^}]*)\}", raw_no_comments, re.DOTALL)
+        if not m_raw_tbl:
+            raise GateFailure(f"Missing raw constexpr KernelTable initializer in {rel}")
+        raw_entries = [e.strip() for e in m_raw_tbl.group(1).split(",") if e.strip()]
+        if len(raw_entries) != len(kt_slots) + 2:
+            raise GateFailure(
+                f"Incomplete KernelTable initializer in {rel}: got {len(raw_entries)} entries, expected {len(kt_slots) + 2}"
+            )
+        for slot_i, slot_expr in enumerate(raw_entries[2:]):
+            if (
+                re.search(r"\b(?:nullptr|NULL)\b", slot_expr)
+                or re.fullmatch(r"(?:\([^)]*\)\s*)*0[xX]?0*[uUlL]*", slot_expr)
+                or not re.fullmatch(r"&?[a-zA-Z_][a-zA-Z0-9_:]*", slot_expr)
+            ):
+                raise GateFailure(
+                    f"Nullptr slot (zero/invalid) binding at index {slot_i} ({slot_expr!r}) inside KernelTable initializer in {rel}"
+                )
 
     # 6. Verify 0 dead dispatch_* slots in v2_stream_kernels_dispatch.hpp
     v2_disp_hdr = repo_root / "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp"
@@ -626,26 +744,30 @@ def check_source_tree(repo_root: Path) -> List[str]:
         if not any(call_re.search(c) for c in non_disp_srcs):
             raise GateFailure(f"Dead v2_stream kernel dispatch slot with 0 production callers: {fn}")
 
-    # 7. Verify >= 1 non-test production caller in src/ for every documented engine & fastpath
-    all_src_cpp = "\n".join(
-        code for p, code in cleaned.items() if p.is_relative_to(src_dir) and p.suffix == ".cpp"
+    # 7. Verify >= 1 non-test, non-defining production caller in src/ for every documented engine & fastpath (PUB-P2-11)
+    src_cpp_by_name: Dict[str, str] = {
+        p.name: code for p, code in cleaned.items() if p.is_relative_to(src_dir) and p.suffix == ".cpp"
+    }
+    required_callers: Tuple[Tuple[str, re.Pattern[str], FrozenSet[str]], ...] = (
+        ("v1 StreamEncoder", re.compile(r"\bStreamEncoder\b"), frozenset({"stream_encoder.cpp"})),
+        ("v1 StreamDecoder", re.compile(r"\bStreamDecoder\b"), frozenset({"stream_decoder.cpp"})),
+        ("v2 M2-DEC create", re.compile(r"\bm2_decoder_create\s*\("), frozenset({"m2_dec.cpp"})),
+        ("v2 M2-DEC add_repair", re.compile(r"\bm2_decoder_add_repair\s*\("), frozenset({"m2_dec.cpp"})),
+        ("v2 R4/stream encoder_emit_repair", re.compile(r"\bencoder_emit_repair\s*\("), frozenset({"v2_stream_dispatch.cpp"})),
+        ("v2 R4 r4_encoder_emit_repair", re.compile(r"\br4_encoder_emit_repair\s*\("), frozenset({"r4_stream.cpp"})),
+        ("v2 T32 t32_encoder_emit_repair", re.compile(r"\bt32_encoder_emit_repair\s*\("), frozenset({"t32_stream.cpp"})),
+        ("v2 UEP uep_encoder_emit_repair", re.compile(r"\buep_encoder_emit_repair\s*\("), frozenset({"uep_stream.cpp"})),
+        ("v2 UEP uep_decoder_add_repair", re.compile(r"\buep_decoder_add_repair\s*\("), frozenset({"uep_stream.cpp"})),
+        ("v2 T64 t64_encoder_emit_repair", re.compile(r"\bt64_encoder_emit_repair\s*\("), frozenset({"t64_stream.cpp"})),
+        ("v2 planar SIMD dispatch_stream_mul_add_gf32_1src", re.compile(r"\bdispatch_stream_mul_add_gf32_1src\s*\("), frozenset({"v2_stream_dispatch.cpp"})),
+        ("v2 R4 moments r4_row_moments", re.compile(r"\br4_row_moments\s*\("), frozenset({"v2_primitives.cpp"})),
+        ("v1 GF32 row SIMD fastpath", re.compile(r"(?:\.|->)mac4_rows_gf32\b"), frozenset()),
     )
-    required_callers: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-        ("v1 StreamEncoder", re.compile(r"\bStreamEncoder\b")),
-        ("v1 StreamDecoder", re.compile(r"\bStreamDecoder\b")),
-        ("v2 M2-DEC create", re.compile(r"\bm2_decoder_create\s*\(")),
-        ("v2 M2-DEC add_repair", re.compile(r"\bm2_decoder_add_repair\s*\(")),
-        ("v2 R4/stream encoder_emit_repair", re.compile(r"\bencoder_emit_repair\s*\(")),
-        ("v2 T32 t32_encoder_emit_repair", re.compile(r"\bt32_encoder_emit_repair\s*\(")),
-        ("v2 UEP uep_encoder_emit_repair", re.compile(r"\buep_encoder_emit_repair\s*\(")),
-        ("v2 UEP uep_decoder_add_repair", re.compile(r"\buep_decoder_add_repair\s*\(")),
-        ("v2 T64 t64_encoder_emit_repair", re.compile(r"\bt64_encoder_emit_repair\s*\(")),
-        ("v2 planar SIMD packet_mul_add_gf32", re.compile(r"\bpacket_mul_add_gf32\s*\(")),
-        ("v2 R4 moments r4_row_moments", re.compile(r"\br4_row_moments\s*\(")),
-        ("v1 GF32 row SIMD fastpath", re.compile(r"(?:\.|->)mac4_rows_gf32\b")),
-    )
-    for label, pat in required_callers:
-        if not pat.search(all_src_cpp):
+    for label, pat, exclude_names in required_callers:
+        caller_corpus = "\n".join(
+            code for fname_k, code in src_cpp_by_name.items() if fname_k not in exclude_names
+        )
+        if not pat.search(caller_corpus):
             raise GateFailure(f"Documented engine/fastpath has 0 production callers in src/: {label}")
 
     notes.append(
@@ -661,21 +783,28 @@ def check_source_tree(repo_root: Path) -> List[str]:
 
 
 def parse_su_lines(su_text: str, source_label: str = "<su>") -> List[Tuple[str, int, str]]:
-    """Parse GCC/Clang `-fstack-usage` `.su` output into `(func_loc, frame_bytes, qualifier)`."""
+    """Parse GCC/Clang `-fstack-usage` `.su` output strictly into `(func_loc, frame_bytes, qualifier)` (PUB-P1-3)."""
     entries: List[Tuple[str, int, str]] = []
     for lineno, raw in enumerate(su_text.splitlines(), 1):
-        line = raw.strip()
-        if not line:
+        line = raw.rstrip("\r\n")
+        if not line.strip():
             continue
         parts = line.split("\t")
-        if len(parts) < 3:
+        if len(parts) != 3:
             raise GateFailure(f"Malformed .su entry at {source_label}:{lineno}: {raw!r}")
-        func_loc = parts[0]
-        try:
-            frame_bytes = int(parts[1].strip())
-        except ValueError as exc:
-            raise GateFailure(f"Invalid stack byte count at {source_label}:{lineno}: {parts[1]!r}") from exc
+        func_loc = parts[0].strip()
+        if not func_loc:
+            raise GateFailure(f"Empty function identifier in .su entry at {source_label}:{lineno}: {raw!r}")
+        size_tok = parts[1].strip()
+        if not re.fullmatch(r"\d+", size_tok):
+            raise GateFailure(f"Invalid/negative stack byte count at {source_label}:{lineno}: {parts[1]!r}")
+        frame_bytes = int(size_tok, 10)
         qual = parts[2].strip()
+        if qual not in ALLOWED_BOUNDED_SU_QUALIFIERS:
+            raise GateFailure(
+                f"Unbounded or unrecognized .su stack qualifier {qual!r} at {source_label}:{lineno} "
+                f"(allowed bounded qualifiers: {sorted(ALLOWED_BOUNDED_SU_QUALIFIERS)})"
+            )
         entries.append((func_loc, frame_bytes, qual))
     return entries
 
@@ -685,7 +814,7 @@ def check_m2_dec_stack_usage(
     max_bytes_exclusive: int = M2_DEC_MAX_STACK_BYTES_EXCLUSIVE,
     label: str = "M2-DEC",
 ) -> Tuple[int, str]:
-    """Fail closed if no `.su` file exists or any function has stack >= max_bytes_exclusive."""
+    """Fail closed if no `.su` file exists, any entry is unbounded/malformed, or any frame >= max_bytes_exclusive."""
     if not su_files:
         raise GateFailure(
             f"No {label} .su stack-usage file found in build directory (compile with -fstack-usage)"
@@ -697,8 +826,10 @@ def check_m2_dec_stack_usage(
         entries = parse_su_lines(su.read_text(encoding="utf-8", errors="replace"), str(su))
         for fn, b, qual in entries:
             total_fns += 1
-            if "unbounded" in qual:
+            if qual not in ALLOWED_BOUNDED_SU_QUALIFIERS:
                 raise GateFailure(f"Unbounded dynamic stack allocation in {label}: {fn} ({b} B, {qual})")
+            if b < 0:
+                raise GateFailure(f"Negative stack frame {b} B in {label}: {fn}")
             if b >= max_bytes_exclusive:
                 raise GateFailure(
                     f"{label} stack frame {b} B >= {max_bytes_exclusive} B limit (<= {max_bytes_exclusive - 1} B) in {fn}"
@@ -736,13 +867,20 @@ def check_section_budgets(
         raise GateFailure(f"ELF section map missing .text or .rodata: {secs}")
     text_b = secs[".text"]
     ro_b = secs[".rodata"]
+    if text_b <= 0 or ro_b <= 0:
+        raise GateFailure(f"Invalid non-positive candidate ELF section size: {secs}")
     if text_b > max_text:
         raise GateFailure(f"libserval.so .text {text_b} B exceeds budget {max_text} B")
     if ro_b > max_rodata:
         raise GateFailure(f"libserval.so .rodata {ro_b} B exceeds budget {max_rodata} B")
+    if baseline_secs is not None:
+        if ".text" not in baseline_secs or ".rodata" not in baseline_secs:
+            raise GateFailure(f"Baseline ELF section map missing .text or .rodata: {baseline_secs}")
+        b_text = baseline_secs[".text"]
+        b_ro = baseline_secs[".rodata"]
+        if b_text <= 0 or b_ro <= 0:
+            raise GateFailure(f"Invalid non-positive baseline ELF section size: {baseline_secs}")
     if baseline_secs is not None and not experimental_v2_on:
-        b_text = baseline_secs.get(".text", text_b)
-        b_ro = baseline_secs.get(".rodata", ro_b)
         if text_b - b_text > max_ep_growth_bytes:
             raise GateFailure(
                 f"EP-only build .text grew by +{text_b - b_text} B vs baseline ({b_text} -> {text_b} B) "
@@ -780,9 +918,12 @@ def parse_perf_stat_instructions_csv(perf_stderr: str) -> int:
             if val_s in ("<not supported>", "<not counted>", ""):
                 raise GateFailure(f"perf stat did not count instructions:u: {raw!r}")
             try:
-                return int(float(val_s))
+                cnt = int(float(val_s))
             except ValueError as exc:
                 raise GateFailure(f"Unparseable perf stat count in {raw!r}") from exc
+            if cnt <= 0:
+                raise GateFailure(f"Non-positive perf stat instruction count {cnt} in {raw!r}")
+            return cnt
     raise GateFailure(f"No instructions event found in perf stat output: {perf_stderr!r}")
 
 
@@ -791,6 +932,8 @@ def compare_instruction_counts(
     cand_insns: Dict[str, int],
     max_drift_pct: float = DEFAULT_MAX_INSN_DRIFT_PCT,
 ) -> List[str]:
+    if not base_insns:
+        raise GateFailure("Empty baseline instruction count map")
     notes: List[str] = []
     for key, b_val in sorted(base_insns.items()):
         if key not in cand_insns:
@@ -798,6 +941,8 @@ def compare_instruction_counts(
         c_val = cand_insns[key]
         if b_val <= 0:
             raise GateFailure(f"Invalid baseline instruction count {b_val} for {key!r}")
+        if c_val <= 0:
+            raise GateFailure(f"Invalid candidate instruction count {c_val} for {key!r}")
         drift_pct = 100.0 * (c_val - b_val) / float(b_val)
         if drift_pct > max_drift_pct:
             raise GateFailure(
@@ -830,37 +975,57 @@ def collect_ep_object_insns(build_dir: Path) -> Dict[str, int]:
     return out
 
 
+def _student_t_975(df: int) -> float:
+    if df <= 0:
+        raise GateFailure(f"Invalid degrees of freedom df={df}")
+    if df in STUDENT_T_975:
+        return STUDENT_T_975[df]
+    # Cornish-Fisher approximation for df > 30 (accurate to < 1e-4)
+    z = 1.959963984540054
+    return z + (z ** 3 + z) / (4.0 * df) + (5.0 * z ** 5 + 16.0 * z ** 3 + 3.0 * z) / (96.0 * df * df)
+
+
 def evaluate_paired_ab_samples(
     label: str,
     base_gbs: Sequence[float],
     cand_gbs: Sequence[float],
     max_regression_pct: float = DEFAULT_AB_MAX_REGRESSION_PCT,
 ) -> str:
-    """Evaluate paired ABBA throughput samples (`cand / base`) with 95% CI and median gate."""
+    """Evaluate paired ABBA throughput ratios (`cand_i / base_i`) with paired median/GM gate and 95% Student's t CI (PUB-P2-13)."""
     if len(base_gbs) != len(cand_gbs) or len(base_gbs) < 3:
         raise GateFailure(f"Paired A/B {label} requires >= 3 matched pairs, got {len(base_gbs)}")
+    ratios: List[float] = []
     log_ratios: List[float] = []
     for b, c in zip(base_gbs, cand_gbs):
-        if b <= 0.0 or c <= 0.0:
+        if not (math.isfinite(b) and math.isfinite(c)) or b <= 0.0 or c <= 0.0:
             raise GateFailure(f"Non-positive throughput sample in {label}: base={b}, cand={c}")
-        log_ratios.append(math.log(c / b))
+        r = c / b
+        ratios.append(r)
+        log_ratios.append(math.log(r))
     n = len(log_ratios)
+    df = n - 1
     mean_lr = statistics.mean(log_ratios)
     sd_lr = statistics.stdev(log_ratios) if n > 1 else 0.0
-    half_ci = 1.96 * sd_lr / math.sqrt(n)
-    med_b = statistics.median(base_gbs)
-    med_c = statistics.median(cand_gbs)
-    delta_med_pct = 100.0 * (med_c - med_b) / med_b
+    t_crit = _student_t_975(df)
+    half_ci = t_crit * sd_lr / math.sqrt(n)
+    med_ratio = statistics.median(ratios)
+    gm_ratio = math.exp(mean_lr)
+    paired_med_delta_pct = 100.0 * (med_ratio - 1.0)
+    paired_gm_delta_pct = 100.0 * (gm_ratio - 1.0)
     lcb_pct = 100.0 * (math.exp(mean_lr - half_ci) - 1.0)
     ucb_pct = 100.0 * (math.exp(mean_lr + half_ci) - 1.0)
-    if delta_med_pct < -max_regression_pct:
+    med_b = statistics.median(base_gbs)
+    med_c = statistics.median(cand_gbs)
+    if paired_med_delta_pct < -max_regression_pct or paired_gm_delta_pct < -max_regression_pct:
         raise GateFailure(
-            f"Paired A/B median regression on {label}: base={med_b:.4f} GB/s, cand={med_c:.4f} GB/s "
-            f"({delta_med_pct:+.2f}% < -{max_regression_pct:.2f}%, 95% CI [{lcb_pct:+.2f}%, {ucb_pct:+.2f}%])"
+            f"Paired A/B median regression on {label}: base_med={med_b:.4f} GB/s, cand_med={med_c:.4f} GB/s "
+            f"(paired_med={paired_med_delta_pct:+.2f}%, paired_gm={paired_gm_delta_pct:+.2f}% < -{max_regression_pct:.2f}%, "
+            f"95% t-CI[df={df}] [{lcb_pct:+.2f}%, {ucb_pct:+.2f}%])"
         )
     return (
         f"{label}: base_med={med_b:.4f} GB/s, cand_med={med_c:.4f} GB/s "
-        f"(delta={delta_med_pct:+.2f}%, 95% CI [{lcb_pct:+.2f}%, {ucb_pct:+.2f}%])"
+        f"(paired_med={paired_med_delta_pct:+.2f}%, paired_gm={paired_gm_delta_pct:+.2f}%, "
+        f"95% t-CI[df={df}] [{lcb_pct:+.2f}%, {ucb_pct:+.2f}%])"
     )
 
 
@@ -1062,8 +1227,15 @@ def _known_schema_columns(
     tput_cols: Tuple[str, ...],
 ) -> FrozenSet[str]:
     lat_cols_base = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
+    workload_cols = CANONICAL_CSV_WORKLOAD_COLS.get(fname, ())
     meta_cols = CANONICAL_CSV_META_COLS.get(fname, ())
-    return frozenset(key_cols) | frozenset(meta_cols) | frozenset(tput_cols) | frozenset(lat_cols_base)
+    return (
+        frozenset(key_cols)
+        | frozenset(workload_cols)
+        | frozenset(meta_cols)
+        | frozenset(tput_cols)
+        | frozenset(lat_cols_base)
+    )
 
 
 def load_csv_rows(
@@ -1126,6 +1298,21 @@ def load_csv_rows(
     return rows
 
 
+def _canonicalize_decimal_token(raw_val: str, ctx: str) -> str:
+    val = (raw_val or "").strip()
+    try:
+        dec = Decimal(val)
+    except InvalidOperation as exc:
+        raise GateFailure(f"Non-decimal key token {raw_val!r} at {ctx}") from exc
+    if not dec.is_finite() or dec < 0:
+        raise GateFailure(f"Invalid/non-finite decimal key token {raw_val!r} at {ctx}")
+    norm = dec.normalize()
+    s = format(norm, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
 def _canonicalize_key_token(fname: str, col: str, raw_val: str, row_idx: int) -> str:
     val = (raw_val or "").strip()
     if not val:
@@ -1133,6 +1320,15 @@ def _canonicalize_key_token(fname: str, col: str, raw_val: str, row_idx: int) ->
     if col in CANONICAL_CSV_INT_KEY_COLS.get(fname, frozenset()):
         if not re.match(r"^[+]?\d+$", val):
             raise GateFailure(f"Non-integer key token {col}={raw_val!r} at {fname} row {row_idx}")
+        return str(int(val, 10))
+    if col in CANONICAL_CSV_DECIMAL_KEY_COLS.get(fname, frozenset()):
+        return _canonicalize_decimal_token(val, f"{fname} row {row_idx} col {col}")
+    return val
+
+
+def _canonicalize_workload_value(fname: str, col: str, raw_val: str, row_idx: int) -> str:
+    val = (raw_val or "").strip()
+    if re.fullmatch(r"[+]?\d+", val):
         return str(int(val, 10))
     return val
 
@@ -1411,6 +1607,30 @@ def check_results_dir(
                 raise GateFailure(f"{fname} row {idx} ({rk}) has zero strictly positive throughput or latency metrics")
 
         if fname == "serval_v2_benchmarks.csv":
+            # Enforce registered v2 suites and complete per-suite required columns (PUB-P2-5),
+            # while allowing the dedicated loss-indexed blank-throughput diagnostic to run cleanly.
+            for r_idx, r in enumerate(rows, 1):
+                sname = (r.get("suite") or "").strip()
+                if sname not in V2_SUITE_REQUIRED_COLS:
+                    raise GateFailure(
+                        f"Unregistered v2 benchmark suite={sname!r} at {fname} row {r_idx} "
+                        f"(allowed: {sorted(V2_SUITE_REQUIRED_COLS)})"
+                    )
+                loss_chk = _canonicalize_key_token(fname, "loss", r.get("loss", ""), r_idx)
+                enc_chk = (r.get("enc_gbs") or "").strip()
+                dec_chk = (r.get("dec_gbs") or "").strip()
+                if loss_chk and not enc_chk and not dec_chk:
+                    raise GateFailure(
+                        f"Loss-indexed row {r_idx} (loss={loss_chk}) in {fname} missing both enc_gbs and dec_gbs"
+                    )
+                missing_suite_cols = sorted(
+                    c for c in V2_SUITE_REQUIRED_COLS[sname] if not (r.get(c) or "").strip()
+                )
+                if missing_suite_cols:
+                    raise GateFailure(
+                        f"Incomplete v2 suite={sname!r} row {r_idx} in {fname}: "
+                        f"missing required columns {missing_suite_cols}"
+                    )
             # Enforce L99 >= 0.70 * L_ref across all multi-point (suite, isa, K, W, S, reorder, cadence, burst)
             # loss curves (including decoder-only rows where enc_gbs is blank), pin reference-free L99 exemptions
             # strictly to HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS (R44-P2-2), and reject duplicate numeric losses
@@ -1524,6 +1744,14 @@ def compare_results_dirs(
                     f"Candidate altered row status on {k} in {fname}: base={st_b!r}, cand={st_c!r}"
                 )
 
+            for wcol in CANONICAL_CSV_WORKLOAD_COLS.get(fname, ()):
+                bw = _canonicalize_workload_value(fname, wcol, br.get(wcol, ""), row_i)
+                cw = _canonicalize_workload_value(fname, wcol, cr.get(wcol, ""), c_idx)
+                if bw != cw:
+                    raise GateFailure(
+                        f"Workload mismatch on {fname} row {k} column {wcol!r}: base={bw!r}, cand={cw!r}"
+                    )
+
             row_tput_cols, row_lat_cols = _row_metric_columns(fname, br, tput_cols, lat_cols_base, row_i)
             b_exp_zeros = _expected_zero_metric_columns(fname, br, row_i)
             c_exp_zeros = _expected_zero_metric_columns(fname, cr, c_idx)
@@ -1596,7 +1824,7 @@ def compare_results_dirs(
 
 
 # ---------------------------------------------------------------------------
-# 5. Deterministic 29-Case Self-Test Suite (`--self-test`)
+# 5. Deterministic 36-Case Self-Test Suite (`--self-test`)
 # ---------------------------------------------------------------------------
 
 
@@ -1684,16 +1912,15 @@ def run_self_tests(repo_root: Path) -> List[str]:
         k_sc.write_text(orig_ksc, encoding="utf-8")
         passed.append("07_nullptr_kernel_table_slot_rejected")
 
-        # Case 8: Seeded missing documented-engine production caller fails closed
-        saved_08 = {}
-        for cp in (fix / "src").rglob("*.cpp"):
-            txt08 = cp.read_text(encoding="utf-8")
-            if "t32_encoder_emit_repair" in txt08:
-                saved_08[cp] = txt08
-                cp.write_text(txt08.replace("t32_encoder_emit_repair", "t32_enc_renamed"), encoding="utf-8")
+        # Case 8: Seeded missing documented-engine production caller (keeping definition intact!) fails closed (PUB-P2-11)
+        v2_disp_cpp = fix / "src/internal/v2_stream/v2_stream_dispatch.cpp"
+        orig_v2_disp_cpp = v2_disp_cpp.read_text(encoding="utf-8")
+        v2_disp_cpp.write_text(
+            orig_v2_disp_cpp.replace("t32_encoder_emit_repair", "t32_enc_removed_call"),
+            encoding="utf-8",
+        )
         expect_gate_failure("08_missing_caller", lambda: check_source_tree(fix), "0 production callers")
-        for cp, txt08 in saved_08.items():
-            cp.write_text(txt08, encoding="utf-8")
+        v2_disp_cpp.write_text(orig_v2_disp_cpp, encoding="utf-8")
         passed.append("08_missing_documented_caller_rejected")
 
         # Case 9: Seeded M2-DEC stack frame > 2048 B and UEP stack >= 4096 B fail closed
@@ -1949,7 +2176,7 @@ def run_self_tests(repo_root: Path) -> List[str]:
             ("21d_emit_p99_inf", "emit_p99_ns", "inf", "Non-finite (NaN/Inf) latency metric emit_p99_ns"),
             ("21e_enc_p50_zero", "enc_p50_us", "0", "Non-positive latency metric enc_p50_us"),
             ("21f_dec_p50_neg", "dec_p50_us", "-1", "Non-positive latency metric dec_p50_us"),
-            ("21g_dec_p99_blank", "dec_p99_us", "", "Candidate blanked latency metric dec_p99_us"),
+            ("21g_dec_p99_blank", "dec_p99_us", "", "dec_p99_us"),
             ("21h_dec_p99_spike", "dec_p99_us", "9999999", "Latency regression in serval_v2_benchmarks.csv"),
         ):
             _mutate_csv_cell(cand_v2, lambda _r: True, col_name, bad_val)
@@ -1994,7 +2221,7 @@ def run_self_tests(repo_root: Path) -> List[str]:
         with cand_v2.open("r", encoding="utf-8", newline="") as fh:
             v2_fnames = list(next(csv.reader(fh)))
         orphan_row = {fn_k: "" for fn_k in v2_fnames}
-        orphan_row.update({"suite": "m2", "isa": "avx512_gfni", "W": "9999", "S": "1408", "loss": "99", "reorder": "0", "cadence": "10", "burst": "1", "dec_gbs": "2.5000", "verified": "1"})
+        orphan_row.update({"suite": "m2", "isa": "avx512_gfni", "W": "9999", "S": "1408", "loss": "99", "reorder": "0", "cadence": "10", "burst": "1", "dec_gbs": "2.5000", "add_src_p50_ns": "30.0", "add_rep_p50_ns": "1100.0", "enc_ws": "245952", "dec_ws": "1531008", "verified": "1"})
         cand_v2.write_text(
             orig_v2_csv + ",".join(orphan_row[fn_k] for fn_k in v2_fnames) + "\n",
             encoding="utf-8",
@@ -2175,7 +2402,9 @@ def run_self_tests(repo_root: Path) -> List[str]:
         non_primary_l99 = {fn_k: "" for fn_k in v2_fnames}
         non_primary_l99.update({
             "suite": "m2", "isa": "avx2", "W": "9999", "S": "1408", "loss": "99",
-            "reorder": "0", "cadence": "10", "burst": "1", "dec_gbs": "2.5000", "verified": "1",
+            "reorder": "0", "cadence": "10", "burst": "1", "dec_gbs": "2.5000",
+            "add_src_p50_ns": "30.0", "add_rep_p50_ns": "1100.0", "enc_ws": "245952", "dec_ws": "1531008",
+            "verified": "1",
         })
         cand_v2.write_text(
             orig_v2_csv + ",".join(non_primary_l99[fn_k] for fn_k in v2_fnames) + "\n",
@@ -2243,6 +2472,170 @@ def run_self_tests(repo_root: Path) -> List[str]:
             raise GateFailure(f"Failed to reject non-definition section heading: {(s_has, s_cnt)}")
         passed.append("29_exact_gnu_version_d_section_name_enforced")
 
+        # Case 30: PUB-P1-2 — Fail-closed upfront CLI dependency validation
+        expect_gate_failure(
+            "30a_cli_run_ab_no_check_build",
+            lambda: validate_cli_args(
+                _build_arg_parser().parse_args(
+                    ["--results-dir", str(cand_res), "--run-ab", "--require-pmu", "--baseline-build", "/nonexistent"]
+                )
+            ),
+            "require --check-build",
+        )
+        expect_gate_failure(
+            "30b_cli_run_ab_no_baseline",
+            lambda: validate_cli_args(
+                _build_arg_parser().parse_args(["--check-build", str(tmp), "--run-ab"])
+            ),
+            "require --baseline-build",
+        )
+        expect_gate_failure(
+            "30c_cli_require_pmu_no_baseline",
+            lambda: validate_cli_args(
+                _build_arg_parser().parse_args(["--check-build", str(tmp), "--require-pmu"])
+            ),
+            "require --baseline-build",
+        )
+        expect_gate_failure(
+            "30d_cli_ab_rounds_no_run_ab",
+            lambda: validate_cli_args(
+                _build_arg_parser().parse_args(
+                    ["--check-build", str(tmp), "--baseline-build", str(tmp), "--ab-rounds", "7"]
+                )
+            ),
+            "require --run-ab",
+        )
+        import contextlib, io
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc30 = main(["--results-dir", str(cand_res), "--run-ab", "--require-pmu", "--baseline-build", "/nonexistent"])
+        if rc30 == 0:
+            raise GateFailure("CLI main() silently succeeded with --run-ab/--baseline-build without --check-build")
+        passed.append("30_cli_flag_dependencies_fail_closed")
+
+        # Case 31: PUB-P1-3 — Reject standalone GCC dynamic, negative frame sizes, empty fn IDs, and unknown qualifiers
+        for tag31, su_body, substr31 in (
+            ("31a_standalone_dynamic", "uep_stream.cpp:10:1:fn\t64\tdynamic\n", "Unbounded or unrecognized"),
+            ("31b_negative_frame", "m2_dec.cpp:10:1:fn\t-1\tstatic\n", "Invalid/negative stack byte count"),
+            ("31c_unknown_qual", "m2_dec.cpp:10:1:fn\t64\tunknown\n", "Unbounded or unrecognized"),
+            ("31d_empty_fn", "\t64\tstatic\n", "Empty function identifier"),
+        ):
+            su_t = Path(tmp) / f"{tag31}.su"
+            su_t.write_text(su_body, encoding="utf-8")
+            expect_gate_failure(tag31, lambda p31=su_t: check_m2_dec_stack_usage([p31]), substr31)
+        passed.append("31_su_unbounded_dynamic_negative_and_unknown_rejected")
+
+        # Case 32: PUB-P1-4 — Workload-defining counter reduction (trials, staggered_e) fails closed in baseline comparison
+        mc_csv = cand_res / "serval_montecarlo.csv"
+        orig_mc = mc_csv.read_text(encoding="utf-8")
+        mc_lines = orig_mc.splitlines()
+        mc_hdr = mc_lines[0].split(",")
+        mc_row = mc_lines[1].split(",")
+        mc_row[mc_hdr.index("trials")] = "1"
+        mc_row[mc_hdr.index("verified_trials")] = "1"
+        mc_row[mc_hdr.index("wall_ms")] = "0.001"
+        mc_csv.write_text("\n".join([mc_lines[0], ",".join(mc_row)] + mc_lines[2:]) + "\n", encoding="utf-8")
+        expect_gate_failure(
+            "32a_mc_trials_reduced",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Workload mismatch",
+        )
+        mc_csv.write_text(orig_mc, encoding="utf-8")
+
+        prog_csv = cand_res / "serval_stream_m2_progressive.csv"
+        orig_prog = prog_csv.read_text(encoding="utf-8")
+        prog_lines = orig_prog.splitlines()
+        prog_hdr = prog_lines[0].split(",")
+        prog_row = prog_lines[1].split(",")
+        prog_row[prog_hdr.index("staggered_e")] = "1"
+        prog_csv.write_text("\n".join([prog_lines[0], ",".join(prog_row)] + prog_lines[2:]) + "\n", encoding="utf-8")
+        expect_gate_failure(
+            "32b_staggered_e_reduced",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Workload mismatch",
+        )
+        prog_csv.write_text(orig_prog, encoding="utf-8")
+        passed.append("32_workload_counter_reduction_rejected")
+
+        # Case 33: PUB-P2-5 — Duplicate noncanonical decimal keys (10.0 vs 10.00) and sparse/unknown v2 rows fail closed
+        dup_dec_row = prog_lines[1].split(",")
+        dup_dec_row[prog_hdr.index("repair_rate_pct")] = "10.00"
+        dup_dec_row[prog_hdr.index("add_src_gbps")] = "0.01"
+        prog_csv.write_text(orig_prog + ",".join(dup_dec_row) + "\n", encoding="utf-8")
+        expect_gate_failure("33a_dup_decimal_key", lambda: check_results_dir(cand_res), "Duplicate key row")
+        prog_csv.write_text(orig_prog, encoding="utf-8")
+
+        sparse_uep = [""] * len(v2_fnames)
+        sparse_uep[v2_fnames.index("suite")] = "uep"
+        sparse_uep[v2_fnames.index("isa")] = "avx512_gfni"
+        sparse_uep[v2_fnames.index("S")] = "1200"
+        sparse_uep[v2_fnames.index("enc_ws")] = "245952"
+        sparse_uep[v2_fnames.index("verified")] = "1"
+        cand_v2.write_text(orig_v2_csv + ",".join(sparse_uep) + "\n", encoding="utf-8")
+        expect_gate_failure("33b_unregistered_sparse_v2", lambda: check_results_dir(cand_res), "Unregistered v2 benchmark suite")
+
+        sparse_r4 = [""] * len(v2_fnames)
+        sparse_r4[v2_fnames.index("suite")] = "r4"
+        sparse_r4[v2_fnames.index("isa")] = "avx512_gfni"
+        sparse_r4[v2_fnames.index("W")] = "256"
+        sparse_r4[v2_fnames.index("S")] = "1408"
+        sparse_r4[v2_fnames.index("cadence")] = "4"
+        sparse_r4[v2_fnames.index("enc_ws")] = "245952"
+        sparse_r4[v2_fnames.index("verified")] = "1"
+        cand_v2.write_text(orig_v2_csv + ",".join(sparse_r4) + "\n", encoding="utf-8")
+        expect_gate_failure("33c_incomplete_r4_v2", lambda: check_results_dir(cand_res), "Incomplete v2 suite")
+        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+        passed.append("33_decimal_key_canon_and_v2_suite_completeness_enforced")
+
+        # Case 34: PUB-P2-11 — `#if 0 ... #elif 1`, literal `0` KernelTable slot, and `.hpp` hot-path allocation fail closed
+        r4_cpp.write_text(orig_r4 + "\n#if 0\nint ok = 0;\n#elif 1\nstatic constexpr unsigned kBad = 0x11Bu;\n#endif\n", encoding="utf-8")
+        expect_gate_failure("34a_elif1_0x11b", lambda: check_source_tree(fix), "0x11B")
+        r4_cpp.write_text(orig_r4, encoding="utf-8")
+
+        mut_ksc0 = re.sub(
+            r"(constexpr\s+KernelTable\s+kScalarKernelTable\s*\{[^,]+,[^,]+,\s*)([a-zA-Z0-9_:&]+)",
+            r"\g<1>0",
+            orig_ksc,
+            count=1,
+        )
+        k_sc.write_text(mut_ksc0, encoding="utf-8")
+        expect_gate_failure("34b_zero_kt_slot", lambda: check_source_tree(fix), "Nullptr slot (zero/invalid)")
+        k_sc.write_text(orig_ksc, encoding="utf-8")
+
+        uep_hpp = fix / "src/internal/v2_stream/uep_stream.hpp"
+        orig_uep_hpp = uep_hpp.read_text(encoding="utf-8")
+        uep_hpp.write_text(orig_uep_hpp + "\ninline void* bad_hdr_alloc() { return malloc(16); }\n", encoding="utf-8")
+        expect_gate_failure("34c_hpp_hot_alloc", lambda: check_source_tree(fix), "Hot-path allocation")
+        uep_hpp.write_text(orig_uep_hpp, encoding="utf-8")
+        passed.append("34_source_gate_elif_zero_slot_and_hpp_alloc_rejected")
+
+        # Case 35: PUB-P2-12 — Empty baseline_secs and zero candidate instruction count fail closed
+        expect_gate_failure(
+            "35a_empty_baseline_secs",
+            lambda: check_section_budgets({".text": 2500, ".rodata": 2000}, baseline_secs={}),
+            "Baseline ELF section map missing",
+        )
+        expect_gate_failure(
+            "35b_zero_cand_insns",
+            lambda: compare_instruction_counts({"target": 1000}, {"target": 0}),
+            "Invalid candidate instruction count",
+        )
+        expect_gate_failure(
+            "35c_zero_perf_stat",
+            lambda: parse_perf_stat_instructions_csv("0,,instructions:u,4123456,100.00,,\n"),
+            "Non-positive perf stat",
+        )
+        passed.append("35_missing_baseline_sections_and_zero_insns_rejected")
+
+        # Case 36: PUB-P2-13 — Paired A/B rejects paired-ratio regression even when marginal medians tie
+        expect_gate_failure(
+            "36_paired_ratio_regression_equal_marginal_medians",
+            lambda: evaluate_paired_ab_samples(
+                "r4", [90.0, 100.0, 110.0, 120.0, 130.0], [80.0, 140.0, 105.0, 110.0, 115.0], 2.0
+            ),
+            "Paired A/B median regression",
+        )
+        passed.append("36_paired_ratio_and_student_t_ci_enforced")
+
     return passed
 
 
@@ -2251,36 +2644,109 @@ def run_self_tests(repo_root: Path) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Serval fail-closed Spec-Anchor & Performance Gate")
-    ap.add_argument("--self-test", action="store_true", help="Run 29 positive & negative fail-closed self-tests")
+    ap.add_argument("--self-test", action="store_true", help="Run 36 positive & negative fail-closed self-tests")
     ap.add_argument("--check-source", nargs="?", const=".", metavar="REPO_ROOT", help="Audit source Spec Anchor")
     ap.add_argument("--check-build", metavar="BUILD_DIR", help="Audit hooks-off shared build, ABI, stack & sections")
     ap.add_argument("--baseline-build", metavar="BASE_BUILD_DIR", help="Baseline build for static/PMU insn & A/B parity")
     ap.add_argument("--run-ab", action="store_true", help="Run paired interleaved ABBA microbenchmark vs --baseline-build")
-    ap.add_argument("--ab-rounds", type=int, default=5, help="Paired ABBA rounds per suite (default: 5)")
-    ap.add_argument("--ab-cpu", type=int, default=58, help="CPU core to pin paired A/B runs via taskset (-1 to disable)")
-    ap.add_argument("--ab-max-regression-pct", type=float, default=DEFAULT_AB_MAX_REGRESSION_PCT)
-    ap.add_argument("--max-insn-drift-pct", type=float, default=DEFAULT_MAX_INSN_DRIFT_PCT)
-    ap.add_argument("--require-pmu", action="store_true", help="Fail closed if Linux PMU instructions:u is blocked")
+    ap.add_argument("--ab-rounds", type=int, default=None, help="Paired ABBA rounds per suite (default: 5; requires --run-ab)")
+    ap.add_argument("--ab-cpu", type=int, default=None, help="CPU core to pin paired A/B runs via taskset (-1 to disable; requires --run-ab)")
+    ap.add_argument("--ab-max-regression-pct", type=float, default=None, help=f"Max paired A/B regression %% (default: {DEFAULT_AB_MAX_REGRESSION_PCT}; requires --run-ab)")
+    ap.add_argument("--max-insn-drift-pct", type=float, default=None, help=f"Max static/PMU instruction drift %% (default: {DEFAULT_MAX_INSN_DRIFT_PCT}; requires --baseline-build)")
+    ap.add_argument("--require-pmu", action="store_true", help="Fail closed if Linux PMU instructions:u is blocked (requires --check-build & --baseline-build)")
     ap.add_argument("--results-dir", metavar="DIR", help="Validate canonical results/*.csv directory")
     ap.add_argument("--baseline-dir", metavar="DIR", help="Pinned baseline results/*.csv directory")
     ap.add_argument("--candidate-dir", metavar="DIR", help="Candidate results/*.csv directory")
     ap.add_argument("--max-noise-pct", type=float, default=FROZEN_MAX_NOISE_PCT)
+    return ap
+
+
+def validate_cli_args(args: argparse.Namespace) -> Tuple[int, int, float, float]:
+    """Fail-closed upfront validation of CLI option dependencies and numeric bounds (PUB-P1-2)."""
+    if not math.isfinite(args.max_noise_pct) or not (0.0 <= args.max_noise_pct <= FROZEN_MAX_NOISE_PCT):
+        raise GateFailure(
+            f"Invalid --max-noise-pct={args.max_noise_pct!r}: must be finite and within [0.0, {FROZEN_MAX_NOISE_PCT:.1f}]"
+        )
+    if (args.baseline_dir is None) != (args.candidate_dir is None):
+        raise GateFailure("Both --baseline-dir and --candidate-dir must be provided together")
+
+    build_dependent_used: List[str] = []
+    if args.baseline_build is not None:
+        build_dependent_used.append("--baseline-build")
+    if args.run_ab:
+        build_dependent_used.append("--run-ab")
+    if args.require_pmu:
+        build_dependent_used.append("--require-pmu")
+    if args.ab_rounds is not None:
+        build_dependent_used.append("--ab-rounds")
+    if args.ab_cpu is not None:
+        build_dependent_used.append("--ab-cpu")
+    if args.ab_max_regression_pct is not None:
+        build_dependent_used.append("--ab-max-regression-pct")
+    if args.max_insn_drift_pct is not None:
+        build_dependent_used.append("--max-insn-drift-pct")
+
+    if build_dependent_used and args.check_build is None:
+        raise GateFailure(
+            f"Build-specific option(s) {build_dependent_used} require --check-build"
+        )
+
+    baseline_dependent_used: List[str] = []
+    if args.run_ab:
+        baseline_dependent_used.append("--run-ab")
+    if args.require_pmu:
+        baseline_dependent_used.append("--require-pmu")
+    if args.ab_rounds is not None:
+        baseline_dependent_used.append("--ab-rounds")
+    if args.ab_cpu is not None:
+        baseline_dependent_used.append("--ab-cpu")
+    if args.ab_max_regression_pct is not None:
+        baseline_dependent_used.append("--ab-max-regression-pct")
+    if args.max_insn_drift_pct is not None:
+        baseline_dependent_used.append("--max-insn-drift-pct")
+
+    if baseline_dependent_used and args.baseline_build is None:
+        raise GateFailure(
+            f"Baseline-comparison option(s) {baseline_dependent_used} require --baseline-build"
+        )
+
+    ab_dependent_used: List[str] = []
+    if args.ab_rounds is not None:
+        ab_dependent_used.append("--ab-rounds")
+    if args.ab_cpu is not None:
+        ab_dependent_used.append("--ab-cpu")
+    if args.ab_max_regression_pct is not None:
+        ab_dependent_used.append("--ab-max-regression-pct")
+    if ab_dependent_used and not args.run_ab:
+        raise GateFailure(
+            f"A/B option(s) {ab_dependent_used} require --run-ab"
+        )
+
+    eff_ab_rounds = 5 if args.ab_rounds is None else args.ab_rounds
+    eff_ab_cpu = 58 if args.ab_cpu is None else args.ab_cpu
+    eff_ab_max_reg = DEFAULT_AB_MAX_REGRESSION_PCT if args.ab_max_regression_pct is None else args.ab_max_regression_pct
+    eff_max_insn = DEFAULT_MAX_INSN_DRIFT_PCT if args.max_insn_drift_pct is None else args.max_insn_drift_pct
+
+    if eff_ab_rounds < 3:
+        raise GateFailure(f"Invalid --ab-rounds={eff_ab_rounds!r}: must be >= 3")
+    if not math.isfinite(eff_max_insn) or eff_max_insn < 0.0:
+        raise GateFailure(f"Invalid --max-insn-drift-pct={eff_max_insn!r}")
+    if not math.isfinite(eff_ab_max_reg) or eff_ab_max_reg < 0.0:
+        raise GateFailure(f"Invalid --ab-max-regression-pct={eff_ab_max_reg!r}")
+    return eff_ab_rounds, eff_ab_cpu, eff_ab_max_reg, eff_max_insn
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = _build_arg_parser()
     args = ap.parse_args(argv)
 
     script_repo_root = Path(__file__).resolve().parent.parent
     ran_any = False
 
     try:
-        if not math.isfinite(args.max_noise_pct) or not (0.0 <= args.max_noise_pct <= FROZEN_MAX_NOISE_PCT):
-            raise GateFailure(
-                f"Invalid --max-noise-pct={args.max_noise_pct!r}: must be finite and within [0.0, {FROZEN_MAX_NOISE_PCT:.1f}]"
-            )
-        if not math.isfinite(args.max_insn_drift_pct) or args.max_insn_drift_pct < 0.0:
-            raise GateFailure(f"Invalid --max-insn-drift-pct={args.max_insn_drift_pct!r}")
-        if not math.isfinite(args.ab_max_regression_pct) or args.ab_max_regression_pct < 0.0:
-            raise GateFailure(f"Invalid --ab-max-regression-pct={args.ab_max_regression_pct!r}")
+        eff_ab_rounds, eff_ab_cpu, eff_ab_max_reg, eff_max_insn = validate_cli_args(args)
         if args.self_test:
             ran_any = True
             tests = run_self_tests(script_repo_root)
@@ -2298,8 +2764,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[PASS] --results-dir: {note}")
 
         if args.baseline_dir is not None or args.candidate_dir is not None:
-            if not args.baseline_dir or not args.candidate_dir:
-                raise GateFailure("Both --baseline-dir and --candidate-dir must be provided together")
             ran_any = True
             for note in compare_results_dirs(
                 Path(args.baseline_dir).resolve(),
@@ -2318,10 +2782,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 baseline_build=base_bdir,
                 require_pmu=args.require_pmu,
                 run_ab=args.run_ab,
-                ab_rounds=args.ab_rounds,
-                ab_cpu=args.ab_cpu,
-                max_insn_drift_pct=args.max_insn_drift_pct,
-                ab_max_regression_pct=args.ab_max_regression_pct,
+                ab_rounds=eff_ab_rounds,
+                ab_cpu=eff_ab_cpu,
+                max_insn_drift_pct=eff_max_insn,
+                ab_max_regression_pct=eff_ab_max_reg,
             ):
                 print(f"[PASS] --check-build: {note}")
 

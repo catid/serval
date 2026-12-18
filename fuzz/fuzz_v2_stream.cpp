@@ -1017,6 +1017,33 @@ void fuzz_uep_separate_tier(FuzzReader& r) {
     uint32_t next_ord = 0u;
     bool injected_corruption = false;
 
+    // PUB-P3-6: Bounded deterministic prefill when W > 64 so typed separate-tier UEP
+    // exercises Runs4 and AnchorMask48 descriptors (win_span > 64).
+    if (enc_opts.w > 64u && r.rem > 0u && (r.u8() & 1u) != 0u) {
+        const uint32_t prefill = 66u + (r.u8() % 32u);
+        const uint32_t high_stride = 2u + (r.u8() % 7u);
+        const uint32_t drop_mod = 11u + (r.u8() % 13u);
+        for (uint32_t p = 0u; p < prefill; ++p) {
+            const size_t len = (p % 5u == 0u) ? 0u : (1u + ((p * 19u) % enc_opts.packet_bytes));
+            const serval_uep_tier_t tier =
+                (p % high_stride == 0u) ? SERVAL_UEP_TIER_HIGH
+                                        : ((p % 3u == 0u) ? SERVAL_UEP_TIER_MID : SERVAL_UEP_TIER_LOW);
+            std::vector<uint8_t> pkt(len);
+            for (size_t i = 0u; i < len; ++i) {
+                pkt[i] = static_cast<uint8_t>((p * 29u + i * 7u) ^ 0x5Au);
+            }
+            const uint8_t* ptr = pkt.empty() ? nullptr : pkt.data();
+            if (serval_stream_v2_uep_encoder_add_source(enc, next_seq, tier, ptr, len) != SERVAL_STATUS_OK) {
+                std::abort();
+            }
+            truth[next_seq] = TruthEntry{tier, pkt};
+            if ((p % drop_mod) != 0u) {
+                (void)serval_stream_v2_uep_decoder_add_source(dec, next_seq, tier, ptr, len);
+            }
+            ++next_seq;
+        }
+    }
+
     const uint32_t steps = 4u + (r.u8() % 40u);
     for (uint32_t step = 0u; step < steps && r.rem > 0u; ++step) {
         const uint8_t op = r.u8() % 4u;

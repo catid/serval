@@ -33,7 +33,7 @@
 //   - 16-byte CRC-16/CCITT error-checked wire header carrying mode+law family, `epoch8`,
 //     `q_wire16`, `win_span`, and canonical `All` / `Mask64` / `Runs4` / `AnchorMask48`
 //     active support descriptors.
-//   - Zero hot-path heap allocations, baseline-ISA pure, < 2 KiB stack frames,
+//   - Zero hot-path heap allocations, baseline-ISA pure, < 4 KiB stack frames,
 //     First-class zero-copy serval_stream_v2_uep_* C99 ABI exports (107 SERVAL_1.0).
 
 #include <cstddef>

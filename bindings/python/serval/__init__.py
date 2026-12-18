@@ -3,7 +3,7 @@
 Supports:
   - v1 Mode 2 causal sliding-window streaming (StreamEncoder, StreamDecoder, ThreadPool,
     32B / M2-Var / F1 Short / F2 Relative framing)
-  - v2 streaming (StreamV2Encoder, StreamV2Decoder for R4, R4_D5, R6_ORTHO, M2-DEC, T32)
+  - v2 streaming (StreamV2Encoder, StreamV2Decoder, StreamUepEncoder, StreamUepDecoder for R4, R4_D5, R6_ORTHO, M2-DEC, T32, STREAM_UEP)
 """
 
 from __future__ import annotations

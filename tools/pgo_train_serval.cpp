@@ -651,49 +651,62 @@ void run_driver_a(bool smoke) {
         train_v2_tiny_stream(SERVAL_WIRE_V2_STREAM_T32, tier, 3u, smoke, tseed ^ 0x30u);
         {
             serval_v2_options_t uo{};
-            if (serval_stream_v2_uep_config_default(&uo, SERVAL_V2_LAW_UEP_GF8_SR_COHORT) == SERVAL_STATUS_OK) {
-                uo.w = 32u;
-                uo.packet_bytes = 256u;
-                uo.u_cap = 16u;
-                uo.v_max = 32u;
-                uo.reorder_capacity = 8u;
-                uo.isa = static_cast<uint32_t>(tier);
-                size_t ews = 0u, dws = 0u;
-                if (serval_stream_v2_encoder_workspace_bytes(&uo, &ews) == SERVAL_STATUS_OK &&
-                    serval_stream_v2_decoder_workspace_bytes(&uo, &dws) == SERVAL_STATUS_OK) {
-                    serval::Workspace ew(ews), dw(dws);
-                    serval_stream_v2_encoder_t* ue = nullptr;
-                    serval_stream_v2_decoder_t* ud = nullptr;
-                    if (serval_stream_v2_encoder_create(&uo, ew.data(), ews, &ue) == SERVAL_STATUS_OK &&
-                        serval_stream_v2_decoder_create(&uo, dw.data(), dws, &ud) == SERVAL_STATUS_OK) {
-                        uint8_t pkt[256]{}, wire[320]{}, rec[256]{};
-                        for (uint32_t s = 0u; s < 12u; ++s) {
-                            pkt[0] = static_cast<uint8_t>(s ^ tseed);
-                            const serval_uep_tier_t tr = (s < 4u) ? SERVAL_UEP_TIER_HIGH : SERVAL_UEP_TIER_LOW;
-                            (void)serval_stream_v2_uep_encoder_add_source(ue, s, tr, pkt, 192u);
-                            if (s != 1u && s != 6u) {
-                                (void)serval_stream_v2_uep_decoder_add_source(ud, s, tr, pkt, 192u);
-                            }
-                        }
-                        size_t wlen = 0u;
-                        if (serval_stream_v2_uep_encoder_emit_repair(
-                                ue, 0u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0u, 0u, wire, sizeof(wire), &wlen) == SERVAL_STATUS_OK) {
-                            (void)serval_stream_v2_uep_decoder_add_repair(ud, 0u, 11u, wire, wlen);
-                        }
-                        if (serval_stream_v2_uep_encoder_emit_repair(
-                                ue, 1u, SERVAL_UEP_DIRECTIVE_FULL, 0u, 0u, wire, sizeof(wire), &wlen) == SERVAL_STATUS_OK) {
-                            (void)serval_stream_v2_uep_decoder_add_repair(ud, 1u, 11u, wire, wlen);
-                        }
-                        uint64_t rseq = 0u;
-                        serval_uep_tier_t rtier = 0u;
-                        size_t rlen = 0u;
-                        while (serval_stream_v2_uep_decoder_pop_recovered(
-                                   ud, &rseq, &rtier, rec, sizeof(rec), &rlen) == SERVAL_STATUS_OK) {}
-                    }
-                    serval_stream_v2_encoder_destroy(ue);
-                    serval_stream_v2_decoder_destroy(ud);
+            PGO_CHECK(serval_stream_v2_uep_config_default(&uo, SERVAL_V2_LAW_UEP_GF8_SR_COHORT) == SERVAL_STATUS_OK);
+            uo.w = 32u;
+            uo.packet_bytes = 256u;
+            uo.u_cap = 16u;
+            uo.v_max = 32u;
+            uo.reorder_capacity = 8u;
+            uo.isa = static_cast<uint32_t>(tier);
+            size_t ews = 0u, dws = 0u;
+            PGO_CHECK(serval_stream_v2_encoder_workspace_bytes(&uo, &ews) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_decoder_workspace_bytes(&uo, &dws) == SERVAL_STATUS_OK);
+            serval::Workspace ew(ews), dw(dws);
+            serval_stream_v2_encoder_t* ue = nullptr;
+            serval_stream_v2_decoder_t* ud = nullptr;
+            PGO_CHECK(serval_stream_v2_encoder_create(&uo, ew.data(), ews, &ue) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_decoder_create(&uo, dw.data(), dws, &ud) == SERVAL_STATUS_OK);
+            uint8_t pkts[12][192]{};
+            uint8_t wire[320]{}, rec[256]{};
+            for (uint32_t s = 0u; s < 12u; ++s) {
+                for (size_t b = 0u; b < 192u; ++b) {
+                    pkts[s][b] = static_cast<uint8_t>((s * 31u + b) ^ tseed);
+                }
+                const serval_uep_tier_t tr = (s < 4u) ? SERVAL_UEP_TIER_HIGH : SERVAL_UEP_TIER_LOW;
+                PGO_CHECK(serval_stream_v2_uep_encoder_add_source(ue, s, tr, pkts[s], 192u) == SERVAL_STATUS_OK);
+                if (s != 1u && s != 6u) {
+                    PGO_CHECK(serval_stream_v2_uep_decoder_add_source(ud, s, tr, pkts[s], 192u) == SERVAL_STATUS_OK);
                 }
             }
+            size_t wlen = 0u;
+            PGO_CHECK(serval_stream_v2_uep_encoder_emit_repair(
+                          ue, 0u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0u, 0u, wire, sizeof(wire), &wlen) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_uep_decoder_add_repair(ud, 0u, 11u, wire, wlen) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_uep_encoder_emit_repair(
+                          ue, 1u, SERVAL_UEP_DIRECTIVE_FULL, 0u, 0u, wire, sizeof(wire), &wlen) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_uep_decoder_add_repair(ud, 1u, 11u, wire, wlen) == SERVAL_STATUS_OK);
+            bool got1 = false, got6 = false;
+            uint64_t rseq = 0u;
+            serval_uep_tier_t rtier = 0u;
+            size_t rlen = 0u;
+            while (serval_stream_v2_uep_decoder_pop_recovered(
+                       ud, &rseq, &rtier, rec, sizeof(rec), &rlen) == SERVAL_STATUS_OK) {
+                PGO_CHECK(rlen == 192u);
+                if (rseq == 1u) {
+                    PGO_CHECK(rtier == SERVAL_UEP_TIER_HIGH);
+                    PGO_CHECK(std::memcmp(rec, pkts[1], 192u) == 0);
+                    got1 = true;
+                } else if (rseq == 6u) {
+                    PGO_CHECK(rtier == SERVAL_UEP_TIER_LOW);
+                    PGO_CHECK(std::memcmp(rec, pkts[6], 192u) == 0);
+                    got6 = true;
+                } else {
+                    PGO_CHECK(false);
+                }
+            }
+            PGO_CHECK(got1 && got6);
+            serval_stream_v2_encoder_destroy(ue);
+            serval_stream_v2_decoder_destroy(ud);
         }
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
         if (is_v2_stream_leaf) {

@@ -51,7 +51,6 @@ foreach(_uep_tgt_pair IN ITEMS
         )
         target_compile_definitions("${_tgt}" PRIVATE
             ${CHEETAH_RATELESS_ISA_DEFINES}
-            SERVAL_ENABLE_EXPERIMENTAL_V2=1
         )
         if(CHEETAH_RATELESS_ARCH_X86_64)
             if(EXISTS "${CMAKE_SOURCE_DIR}/src/internal/kernels/kernels_ssse3.cpp")

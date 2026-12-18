@@ -1,4 +1,4 @@
-//! Safe Rust API for Serval v2 streaming FEC (`R4`, `R4_D5`, `R6_ORTHO`, `M2-DEC`, `T32`).
+//! Safe Rust API for Serval v2 streaming FEC (`R4`, `R4_D5`, `R6_ORTHO`, `M2-DEC`, `T32`, `STREAM_UEP`).
 
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::cell::Cell;
@@ -155,10 +155,41 @@ impl V2Options {
         self
     }
 
-    /// Set v2 option flags (`V2Flags`).
+    /// Set v2 option flags (`V2Flags`), replacing existing flags.
     pub fn with_flags(mut self, flags: V2Flags) -> Self {
         self.raw.flags = flags.0;
         self
+    }
+
+    /// Add v2 option flags (`V2Flags`) without clearing existing flags (such as `UEP_SEPARATE_TIER`).
+    pub fn with_flags_added(mut self, flags: V2Flags) -> Self {
+        self.raw.flags |= flags.0;
+        self
+    }
+
+    /// Configured option flags.
+    pub fn flags(&self) -> V2Flags {
+        V2Flags(self.raw.flags)
+    }
+
+    /// Set raw `attempt` selector (for `UepGf8SrCohort`, `6` selects `SR6` and `0`/`4` selects `SR4`).
+    pub fn with_attempt(mut self, attempt: u32) -> Self {
+        self.raw.attempt = attempt;
+        self
+    }
+
+    /// Select validated Jeff Reid self-reciprocal cohort degree (`4` for `SR4`, `6` for `SR6`).
+    pub fn with_uep_sr_degree(mut self, degree: u32) -> Result<Self> {
+        if self.raw.coding_law != sys::SERVAL_V2_LAW_UEP_GF8_SR_COHORT || !matches!(degree, 4 | 6) {
+            return Err(Error::InvalidArgument);
+        }
+        self.raw.attempt = degree;
+        Ok(self)
+    }
+
+    /// Configured `attempt` selector.
+    pub fn attempt(&self) -> u32 {
+        self.raw.attempt
     }
 
     /// Set decoder active pivot capacity `u_cap`.
@@ -710,7 +741,10 @@ pub struct StreamUepEncoder {
 impl StreamUepEncoder {
     /// Create a UEP streaming encoder backed by an owned 64B-aligned workspace.
     pub fn new(opts: &V2Options) -> Result<Self> {
-        if opts.raw.profile != sys::SERVAL_WIRE_V2_STREAM_UEP {
+        if opts.raw.profile != sys::SERVAL_WIRE_V2_STREAM_UEP
+            || (opts.raw.flags & sys::SERVAL_V2_FLAG_UEP_SEPARATE_TIER) == 0
+            || (opts.raw.flags & sys::SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0
+        {
             return Err(Error::InvalidArgument);
         }
         let max_wire = uep_repair_max_wire_bytes(opts)?;
@@ -791,7 +825,10 @@ pub struct StreamUepDecoder {
 impl StreamUepDecoder {
     /// Create a UEP streaming decoder backed by an owned 64B-aligned workspace.
     pub fn new(opts: &V2Options) -> Result<Self> {
-        if opts.raw.profile != sys::SERVAL_WIRE_V2_STREAM_UEP {
+        if opts.raw.profile != sys::SERVAL_WIRE_V2_STREAM_UEP
+            || (opts.raw.flags & sys::SERVAL_V2_FLAG_UEP_SEPARATE_TIER) == 0
+            || (opts.raw.flags & sys::SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0
+        {
             return Err(Error::InvalidArgument);
         }
         let inner = StreamV2Decoder::new(opts)?;

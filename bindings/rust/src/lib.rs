@@ -6,7 +6,8 @@
 //!   F1 Short / F2 Relative compact wire framing, callback or pull-FIFO recovery).
 //! - **v2 Unified Streaming (`StreamV2Encoder`, `StreamV2Decoder`)**: Opt-in linear-window
 //!   `R4` (`D=3` / `D=5`) & `R6` (`R6Ortho`) streaming over `M2-DEC`, plus 67-byte tiny burst
-//!   `T32` (`0..=64 B` variable-length payloads).
+//!   `T32` (`0..=64 B` variable-length payloads), and first-class multi-tier `STREAM_UEP`
+//!   (`StreamUepEncoder`, `StreamUepDecoder`).
 //!
 //! # Quick Start (v2 R4 Streaming)
 //! ```
@@ -969,6 +970,78 @@ mod tests {
                 enc.add_source(6, UepTier::High, &[0u8; 181]).unwrap_err(),
                 Error::InvalidSize
             );
+        }
+    }
+
+    #[test]
+    fn v2_uep_tier_flags_and_sr6_selector() {
+        // PUB-P2-7: Typed UEP constructors require UEP_SEPARATE_TIER and reject untiered/prefix-tier.
+        let untiered = V2Options::default_for(WireProfile::V2StreamUep).expect("untiered opts");
+        assert_eq!(StreamUepEncoder::new(&untiered).unwrap_err(), Error::InvalidArgument);
+        assert_eq!(StreamUepDecoder::new(&untiered).unwrap_err(), Error::InvalidArgument);
+        let _gen_enc = StreamV2Encoder::new(&untiered).expect("generic untiered uep");
+
+        let stripped = V2Options::default_uep(V2CodingLaw::UepGf8NormCauchy)
+            .expect("uep opts")
+            .with_flags(V2Flags::UEP_STRICT_KNOWN_CHECK);
+        assert_eq!(StreamUepEncoder::new(&stripped).unwrap_err(), Error::InvalidArgument);
+        assert_eq!(StreamUepDecoder::new(&stripped).unwrap_err(), Error::InvalidArgument);
+
+        let strict = V2Options::default_uep(V2CodingLaw::UepGf8NormCauchy)
+            .expect("uep opts")
+            .with_flags_added(V2Flags::UEP_STRICT_KNOWN_CHECK);
+        assert!(strict.flags().contains(V2Flags::UEP_SEPARATE_TIER));
+        assert!(strict.flags().contains(V2Flags::UEP_STRICT_KNOWN_CHECK));
+        assert_eq!(strict.with_uep_sr_degree(6).unwrap_err(), Error::InvalidArgument);
+        let _strict_enc = StreamUepEncoder::new(&strict).expect("strict separate-tier enc");
+
+        // PUB-P2-8: SR4 vs SR6 selection via with_uep_sr_degree independent of u_cap.
+        let sr4_base = V2Options::default_uep(V2CodingLaw::UepGf8SrCohort)
+            .expect("sr opts")
+            .with_window(24)
+            .with_packet_bytes(160);
+        assert_eq!(sr4_base.with_uep_sr_degree(5).unwrap_err(), Error::InvalidArgument);
+        let sr4_opts = sr4_base
+            .with_u_cap(64)
+            .with_v_max(64)
+            .with_uep_sr_degree(4)
+            .expect("sr4");
+        let sr6_opts = sr4_base
+            .with_u_cap(16)
+            .with_v_max(32)
+            .with_uep_sr_degree(6)
+            .expect("sr6");
+        assert_eq!(sr4_opts.attempt(), 4);
+        assert_eq!(sr6_opts.attempt(), 6);
+        assert!(
+            StreamV2Encoder::workspace_bytes(&sr6_opts).expect("ws6")
+                > StreamV2Encoder::workspace_bytes(&sr4_opts).expect("ws4")
+        );
+
+        let mut enc6 = StreamUepEncoder::new(&sr6_opts).expect("sr6 enc");
+        let mut dec6 = StreamUepDecoder::new(&sr6_opts).expect("sr6 dec");
+        let dropped = [0u64, 1, 3, 4, 6, 8];
+        let pkts: Vec<Vec<u8>> = (0..10u64)
+            .map(|s| make_packet(s, 100 + (s as usize) * 5, 0xB0u64 + s))
+            .collect();
+        for s in 0..10u64 {
+            let tr = if s < 3 { UepTier::High } else { UepTier::Low };
+            enc6.add_source(s, tr, &pkts[s as usize]).expect("sr6 enc add");
+            if !dropped.contains(&s) {
+                dec6.add_source(s, tr, &pkts[s as usize]).expect("sr6 dec add");
+            }
+        }
+        let mut got = std::collections::BTreeMap::new();
+        for r in 0..6u32 {
+            let wire = enc6.emit_repair(r, UepDirective::Full).expect("sr6 emit");
+            dec6.add_repair(r, 9, &wire).expect("sr6 add repair");
+            for (sq, _tr, pl) in dec6.drain_recovered().expect("sr6 drain") {
+                got.insert(sq, pl);
+            }
+        }
+        assert_eq!(got.len(), 6);
+        for &sq in &dropped {
+            assert_eq!(got.get(&sq).expect("missing sr6 pkt"), &pkts[sq as usize]);
         }
     }
 }

@@ -2960,13 +2960,135 @@ static inline void impl_stream_m2_patch_folded_d5(uint8_t* cache_base, uint8_t* 
 // ============================================================================
 
 template <typename Ops, bool Accumulate>
+static CHEETAH_NOINLINE void vec_mul_gf32_neon_pass1(
+    uint8_t* dp, size_t dq, const uint8_t* sp, size_t sq, size_t n, const Tw32Entry& tw) noexcept {
+    // ARM64 NEON Pass 1 (6 LUT pairs = 12 Q regs, <= 21 live Q regs -> 0 Q-register spills on Clang & GCC).
+    using V = typename Ops::Vec;
+    const size_t dq2 = dq * 2u, dq3 = dq * 3u;
+    const size_t sq2 = sq * 2u, sq3 = sq * 3u;
+    const auto l0 = lut_of<Ops>(tw.k[0]);
+    const auto l1 = lut_of<Ops>(tw.k[1]);
+    const auto l2 = lut_of<Ops>(tw.k[2]);
+    const auto l3 = lut_of<Ops>(tw.k[3]);
+    const auto l4 = lut_of<Ops>(tw.k[4]);
+    const auto l5 = lut_of<Ops>(tw.k[5]);
+    for (size_t off = 0u; off + Ops::kW <= n; off += Ops::kW) {
+        V p0, p1;
+        {
+            const auto s0 = Ops::split(Ops::loadu(sp + off));
+            const auto s1 = Ops::split(Ops::loadu(sp + sq2 + off));
+            const V m = Ops::mul_split(s0, l0);
+            p0 = Ops::madd_split(m, s1, l1);
+            p1 = Ops::madd_split(m, Ops::split_xor(s0, s1), l2);
+        }
+        V q0, q1;
+        {
+            const auto s2 = Ops::split(Ops::loadu(sp + sq + off));
+            const auto s3 = Ops::split(Ops::loadu(sp + sq3 + off));
+            const V m = Ops::mul_split(s2, l3);
+            q0 = Ops::madd_split(m, s3, l4);
+            q1 = Ops::madd_split(m, Ops::split_xor(s2, s3), l5);
+        }
+        if constexpr (Accumulate) {
+            Ops::storeu(dp + off, Ops::vxor3(Ops::loadu(dp + off), p0, q0));
+            Ops::storeu(dp + dq2 + off, Ops::vxor3(Ops::loadu(dp + dq2 + off), p1, q1));
+            Ops::storeu(dp + dq + off, Ops::vxor(Ops::loadu(dp + dq + off), p0));
+            Ops::storeu(dp + dq3 + off, Ops::vxor(Ops::loadu(dp + dq3 + off), p1));
+        } else {
+            Ops::storeu(dp + off, Ops::vxor(p0, q0));
+            Ops::storeu(dp + dq2 + off, Ops::vxor(p1, q1));
+            Ops::storeu(dp + dq + off, p0);
+            Ops::storeu(dp + dq3 + off, p1);
+        }
+    }
+}
+
+template <typename Ops>
+static CHEETAH_NOINLINE void vec_mul_gf32_neon_pass2(
+    uint8_t* dp, size_t dq, const uint8_t* sp, size_t sq, size_t n, const Tw32Entry& tw) noexcept {
+    // ARM64 NEON Pass 2 (3 LUT pairs = 6 Q regs, <= 15 live Q regs -> 0 Q-register spills on Clang & GCC).
+    using V = typename Ops::Vec;
+    const size_t dq3 = dq * 3u;
+    const size_t sq2 = sq * 2u, sq3 = sq * 3u;
+    const auto l6 = lut_of<Ops>(tw.k[6]);
+    const auto l7 = lut_of<Ops>(tw.k[7]);
+    const auto l8 = lut_of<Ops>(tw.k[8]);
+    for (size_t off = 0u; off + Ops::kW <= n; off += Ops::kW) {
+        const auto su0 = Ops::split(Ops::vxor(Ops::loadu(sp + off), Ops::loadu(sp + sq + off)));
+        const auto su1 = Ops::split(Ops::vxor(Ops::loadu(sp + sq2 + off), Ops::loadu(sp + sq3 + off)));
+        const V m = Ops::mul_split(su0, l6);
+        const V r0 = Ops::madd_split(m, su1, l7);
+        const V r1 = Ops::madd_split(m, Ops::split_xor(su0, su1), l8);
+        Ops::storeu(dp + dq + off, Ops::vxor(Ops::loadu(dp + dq + off), r0));
+        Ops::storeu(dp + dq3 + off, Ops::vxor(Ops::loadu(dp + dq3 + off), r1));
+    }
+}
+
+template <typename Ops, bool Accumulate>
 static CHEETAH_NOINLINE void vec_mul_gf32_hoisted_range(
     uint8_t* dp, const uint8_t* sp, size_t q, size_t n, const Tw32Entry& tw) noexcept {
-    // 32-reg ISAs (AVX-512, NEON): hoist all 9 LUT pairs (18 regs) ONCE per src/dst,
-    // 100% alias-safe (dp == sp), guard-page-safe __mmask64 tail (0 scalar bytes on AVX-512!).
-    using V = typename Ops::Vec;
+    // 32-reg ISAs:
+    //   - AVX-512 (kHasMaskedTail): hoist all 9 LUT pairs (18 ZMM regs) ONCE per src/dst,
+    //     100% alias-safe (dp == sp), guard-page-safe __mmask64 tail (0 scalar bytes).
+    //   - ARM64 NEON (!kHasMaskedTail): split 9 LUT pairs into 6+3 two-pass L1-slab sweeps
+    //     (PUB-P2-1) for 0 Q-register spills on both Clang-18/20 and GCC-13.
     const size_t q2 = q * 2u;
     const size_t q3 = q * 3u;
+    if constexpr (!Ops::kHasMaskedTail) {
+        const size_t vec_n = n & ~(Ops::kW - 1u);
+        if (vec_n > 0u) {
+            if (dp != sp) {
+                vec_mul_gf32_neon_pass1<Ops, Accumulate>(dp, q, sp, q, vec_n, tw);
+                vec_mul_gf32_neon_pass2<Ops>(dp, q, sp, q, vec_n, tw);
+            } else {
+                static constexpr size_t kTile = 256u;
+                alignas(16) uint8_t tmp[4u * kTile];
+                for (size_t off = 0u; off < vec_n; off += kTile) {
+                    const size_t chunk = (vec_n - off > kTile) ? kTile : (vec_n - off);
+                    vec_mul_gf32_neon_pass1<Ops, false>(tmp, kTile, sp + off, q, chunk, tw);
+                    vec_mul_gf32_neon_pass2<Ops>(tmp, kTile, sp + off, q, chunk, tw);
+                    if constexpr (Accumulate) {
+                        vec_xor_range<Ops>(dp + off, tmp, chunk);
+                        vec_xor_range<Ops>(dp + q + off, tmp + kTile, chunk);
+                        vec_xor_range<Ops>(dp + q2 + off, tmp + 2u * kTile, chunk);
+                        vec_xor_range<Ops>(dp + q3 + off, tmp + 3u * kTile, chunk);
+                    } else {
+                        std::memcpy(dp + off, tmp, chunk);
+                        std::memcpy(dp + q + off, tmp + kTile, chunk);
+                        std::memcpy(dp + q2 + off, tmp + 2u * kTile, chunk);
+                        std::memcpy(dp + q3 + off, tmp + 3u * kTile, chunk);
+                    }
+                }
+            }
+        }
+        for (size_t off = vec_n; off < n; ++off) {
+            const uint8_t v0 = sp[off], v2 = sp[q + off], v1 = sp[q2 + off], v3 = sp[q3 + off];
+            const uint8_t m0 = gf8_mul_rt(v0, tw.k[0]);
+            const uint8_t p0 = static_cast<uint8_t>(m0 ^ gf8_mul_rt(v1, tw.k[1]));
+            const uint8_t p1 = static_cast<uint8_t>(m0 ^ gf8_mul_rt(static_cast<uint8_t>(v0 ^ v1), tw.k[2]));
+            const uint8_t m1 = gf8_mul_rt(v2, tw.k[3]);
+            const uint8_t q0 = static_cast<uint8_t>(m1 ^ gf8_mul_rt(v3, tw.k[4]));
+            const uint8_t q1 = static_cast<uint8_t>(m1 ^ gf8_mul_rt(static_cast<uint8_t>(v2 ^ v3), tw.k[5]));
+            const uint8_t u0 = static_cast<uint8_t>(v0 ^ v2);
+            const uint8_t u1 = static_cast<uint8_t>(v1 ^ v3);
+            const uint8_t m2 = gf8_mul_rt(u0, tw.k[6]);
+            const uint8_t r0 = static_cast<uint8_t>(m2 ^ gf8_mul_rt(u1, tw.k[7]));
+            const uint8_t r1 = static_cast<uint8_t>(m2 ^ gf8_mul_rt(static_cast<uint8_t>(u0 ^ u1), tw.k[8]));
+            if constexpr (Accumulate) {
+                dp[off] ^= static_cast<uint8_t>(p0 ^ q0);
+                dp[q + off] ^= static_cast<uint8_t>(p0 ^ r0);
+                dp[q2 + off] ^= static_cast<uint8_t>(p1 ^ q1);
+                dp[q3 + off] ^= static_cast<uint8_t>(p1 ^ r1);
+            } else {
+                dp[off] = static_cast<uint8_t>(p0 ^ q0);
+                dp[q + off] = static_cast<uint8_t>(p0 ^ r0);
+                dp[q2 + off] = static_cast<uint8_t>(p1 ^ q1);
+                dp[q3 + off] = static_cast<uint8_t>(p1 ^ r1);
+            }
+        }
+        return;
+    } else {
+    using V = typename Ops::Vec;
     const auto l0 = lut_of<Ops>(tw.k[0]);
     const auto l1 = lut_of<Ops>(tw.k[1]);
     const auto l2 = lut_of<Ops>(tw.k[2]);
@@ -3074,6 +3196,7 @@ static CHEETAH_NOINLINE void vec_mul_gf32_hoisted_range(
                 dp[q3 + off] = static_cast<uint8_t>(p1 ^ r1);
             }
         }
+    }
     }
 }
 

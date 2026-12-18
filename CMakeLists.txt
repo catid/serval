@@ -914,7 +914,7 @@ if(CHEETAH_RATELESS_BUILD_EXAMPLES)
     endif()
 endif()
 
-if(SERVAL_ENABLE_EXPERIMENTAL_V2 AND CHEETAH_RATELESS_BUILD_BENCHMARKS AND
+if(CHEETAH_RATELESS_BUILD_BENCHMARKS AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/simulations/uep_eval/CMakeLists.txt")
     add_subdirectory(simulations/uep_eval)
 endif()

@@ -430,7 +430,7 @@ def parse_header_c_exports(header_path: Path) -> List[str]:
 
 
 def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
-    """Parse _serval_c_v1_exported_symbols (83), _serval_c_v2_exported_symbols (15),
+    """Parse _serval_c_v1_exported_symbols (83), _serval_c_v2_exported_symbols (24),
     and _serval_c_exported_symbols (107 union) in a single global source-order pass over
     set() and list(APPEND ...) statements, rejecting unknown tokens, missing lists, or
     duplicate entries before set() conversion."""

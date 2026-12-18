@@ -6,19 +6,25 @@ Reads exclusively from verified CSV artifacts under `simulations/uep_eval/result
   1. docs/charts/serval_uep_video_protection.png
   2. docs/charts/serval_uep_throughput.png
 
-Strict data-integrity gates:
-  - Rejects unverified rows (`verified != 1`), chronological/final wire-cap overshoots,
-    backdated events, or decoder errors across all live-video evaluation rows.
-  - Requires `verified_pkts > 0` on all Decode and SFU_Relay throughput rows.
-  - Raises explicit `ValueError` (never `assert`) on missing required series, duplicate points,
-    or non-finite metric values.
+Strict data-integrity gates (validated across ALL input rows before plot filtering):
+  - Rejects duplicate/blank headers, ragged rows, non-uniform/dirty provenance
+    (`git_sha`, `bin_sha256`), unverified rows (`verified != 1`), final or per-seed
+    wire-cap overshoots (`wire_ratio` / `max_seed_wire_ratio > 1.250001`),
+    chronological overshoots, backdated events, invalid `cells` counts, negative
+    `capacity_exceeded` (and any nonzero `capacity_exceeded` on `TL3_0B` or plotted
+    champion rows), or decoder errors across ALL live-video evaluation rows.
+  - Validates ALL rows in both multi-ISA and SFU throughput CSVs: finite positive
+    offered & wire throughput, non-negative CI, valid thread counts, uniform clean
+    provenance, and `verified_pkts > 0` on every `Decode` and `SFU_Relay` row.
+  - Raises explicit `ValueError` (never `assert`) on missing required series,
+    duplicate points, or non-finite metric values.
 """
 
 import argparse
 import csv
 import math
 import os
-import sys
+import re
 
 import matplotlib
 matplotlib.use("Agg")
@@ -30,6 +36,9 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
 DEFAULT_UEP_RESULTS_DIR = os.path.join(REPO_ROOT, "simulations", "uep_eval", "results")
 DEFAULT_OUT_DIR = os.path.join(REPO_ROOT, "docs", "charts")
+
+GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+BIN_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def load_strict_csv(path, required_cols):
@@ -72,7 +81,35 @@ def parse_finite_float(row, col, ctx):
 
 
 def parse_int(row, col, ctx):
-    return int(row[col])
+    try:
+        return int(row[col])
+    except ValueError as exc:
+        raise ValueError(f"{ctx}: non-integer value in '{col}': {row[col]!r}") from exc
+
+
+def validate_uniform_provenance(rows, label):
+    """Require valid clean git_sha and 64-hex bin_sha256 uniform across every row."""
+    seen = set()
+    for idx, r in enumerate(rows, start=1):
+        gsha = r["git_sha"]
+        bsha = r["bin_sha256"]
+        if not GIT_SHA_RE.fullmatch(gsha):
+            raise ValueError(f"{label} row {idx}: invalid/dirty git_sha={gsha!r}")
+        if not BIN_SHA_RE.fullmatch(bsha):
+            raise ValueError(f"{label} row {idx}: invalid bin_sha256={bsha!r}")
+        seen.add((gsha, bsha))
+    if len(seen) != 1:
+        raise ValueError(f"{label}: mixed provenance tuples across rows: {sorted(seen)}")
+    return next(iter(seen))
+
+
+def load_throughput_host_label(uep_dir):
+    host_path = os.path.join(uep_dir, "uep_throughput_host.txt")
+    if os.path.isfile(host_path):
+        txt = open(host_path, encoding="utf-8").read().strip()
+        if txt:
+            return txt
+    return "Zen 5 Threadripper PRO 9985WX"
 
 
 def apply_base_rc():
@@ -99,12 +136,13 @@ def apply_base_rc():
 def plot_video_protection(uep_dir, out_dir):
     csv_path = os.path.join(uep_dir, "r4_stage2_full_shootout_summary.csv")
     req_cols = [
-        "suite", "gop_mode", "arm", "wire_ratio", "max_seed_wire_ratio",
+        "suite", "gop_mode", "arm", "cells", "wire_ratio", "max_seed_wire_ratio",
         "overshoot_trials", "chrono_overshoot_trials", "backdated_events",
         "playable_l0_pct", "playable_all_pct", "freeze_ms_per_min",
-        "capacity_exceeded", "decoder_errors", "verified",
+        "capacity_exceeded", "decoder_errors", "verified", "git_sha", "bin_sha256",
     ]
     rows = load_strict_csv(csv_path, req_cols)
+    validate_uniform_provenance(rows, "r4_stage2_full_shootout_summary.csv")
 
     all_suites = [
         ("OPEN_tau50", "Open-Loop\n50 ms"),
@@ -123,33 +161,65 @@ def plot_video_protection(uep_dir, out_dir):
         ("E11_R4_Unified_Champion", "Serval v2 UEP (GF(2^32) Cauchy)", "#009988"),
         ("E11_R4_GF8_M1_Schur_Champion", "Serval v2 UEP (GF(2^8) Schur)", "#004488"),
     ]
+    plotted_arm_keys = {a[0] for a in arms}
 
+    # Validate EVERY row in the video summary CSV BEFORE filtering to TL3_0B (PUB-P2-17)
+    seen_all = set()
     lookup = {}
-    for r in rows:
-        if r["gop_mode"] != "TL3_0B":
-            continue
-        key = (r["suite"], r["arm"])
-        ctx = f"r4_stage2_full_shootout_summary.csv[{key}]"
+    suite_cells = {}
+    for idx, r in enumerate(rows, start=1):
+        full_key = (r["suite"], r["gop_mode"], r["arm"])
+        ctx = f"r4_stage2_full_shootout_summary.csv[row {idx}, {full_key}]"
+        if full_key in seen_all:
+            raise ValueError(f"{ctx}: duplicate (suite, gop_mode, arm) row")
+        seen_all.add(full_key)
+
         if parse_int(r, "verified", ctx) != 1:
             raise ValueError(f"{ctx}: unverified row")
+        cells = parse_int(r, "cells", ctx)
+        if cells <= 0:
+            raise ValueError(f"{ctx}: non-positive cells={cells}")
+        wr = parse_finite_float(r, "wire_ratio", ctx)
+        mswr = parse_finite_float(r, "max_seed_wire_ratio", ctx)
+        if wr <= 0.0 or wr > 1.250001:
+            raise ValueError(f"{ctx}: wire_ratio={wr} outside (0, 1.25]")
+        if mswr <= 0.0 or mswr > 1.250001:
+            raise ValueError(f"{ctx}: max_seed_wire_ratio={mswr} outside (0, 1.25]")
         if (parse_int(r, "overshoot_trials", ctx) != 0 or
                 parse_int(r, "chrono_overshoot_trials", ctx) != 0 or
                 parse_int(r, "backdated_events", ctx) != 0 or
                 parse_int(r, "decoder_errors", ctx) != 0):
             raise ValueError(f"{ctx}: failed wire-budget or decoder-error invariant")
-        if parse_finite_float(r, "max_seed_wire_ratio", ctx) > 1.250001:
-            raise ValueError(f"{ctx}: seed wire ratio exceeds 1.25x cap")
-        if key in lookup:
-            raise ValueError(f"{ctx}: duplicate (suite, arm) row for TL3_0B")
-        lookup[key] = (
-            parse_finite_float(r, "playable_l0_pct", ctx),
-            parse_finite_float(r, "freeze_ms_per_min", ctx) / 1000.0,
-        )
+        cap_ex = parse_int(r, "capacity_exceeded", ctx)
+        if cap_ex < 0:
+            raise ValueError(f"{ctx}: negative capacity_exceeded={cap_ex}")
+        if (r["gop_mode"] == "TL3_0B" or r["arm"] in plotted_arm_keys) and cap_ex != 0:
+            raise ValueError(f"{ctx}: nonzero capacity_exceeded={cap_ex} on TL3_0B/plotted arm")
+
+        l0 = parse_finite_float(r, "playable_l0_pct", ctx)
+        _all = parse_finite_float(r, "playable_all_pct", ctx)
+        frz = parse_finite_float(r, "freeze_ms_per_min", ctx)
+        if not (0.0 <= l0 <= 100.0) or not (0.0 <= _all <= 100.0) or frz < 0.0:
+            raise ValueError(f"{ctx}: out-of-range playout/freeze metrics ({l0}, {_all}, {frz})")
+
+        if r["gop_mode"] == "TL3_0B":
+            key = (r["suite"], r["arm"])
+            prev_c = suite_cells.get(r["suite"])
+            if prev_c is not None and prev_c != cells:
+                raise ValueError(f"{ctx}: inconsistent cells={cells} vs {prev_c} in suite {r['suite']}")
+            suite_cells[r["suite"]] = cells
+            lookup[key] = (l0, frz / 1000.0)
 
     for s_key, _ in all_suites:
         for a_key, _, _ in arms:
             if (s_key, a_key) not in lookup:
                 raise ValueError(f"Missing required video protection cell {(s_key, a_key)}")
+
+    open_cells = suite_cells["OPEN_tau50"]
+    closed_cell_set = {suite_cells[s_key] for s_key, _ in closed_suites}
+    if len(closed_cell_set) != 1:
+        raise ValueError(f"Inconsistent closed-loop cells counts: {closed_cell_set}")
+    closed_cells = next(iter(closed_cell_set))
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.4, 6.1), dpi=200)
     fig.suptitle(
@@ -222,10 +292,11 @@ def plot_video_protection(uep_dir, out_dir):
     )
     fig.text(
         0.5, 0.015,
-        "Source: simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv "
-        "(TL3_0B 3-layer temporal hierarchy, 96 channel/rate cells x 8 seeds = 768 runs/bar, "
-        "wire ratio <= 1.250000 incl. paid RTCP NACK/PLI).",
-        ha="center", va="bottom", fontsize=8.3, color="#475569",
+        f"Source: simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv "
+        f"(TL3_0B 3-layer hierarchy: Open-Loop {open_cells} cells x 8 seeds = {open_cells * 8:,} runs/bar; "
+        f"Closed-Loop {closed_cells} cells x 8 seeds = {closed_cells * 8:,} runs/bar; "
+        f"wire ratio <= 1.250000 incl. paid RTCP NACK/PLI).",
+        ha="center", va="bottom", fontsize=8.2, color="#475569",
     )
 
     fig.subplots_adjust(left=0.055, right=0.985, bottom=0.14, top=0.81, wspace=0.17)
@@ -236,6 +307,34 @@ def plot_video_protection(uep_dir, out_dir):
     return out_path
 
 
+def _validate_throughput_rows(rows, label, expected_isa=None):
+    """Validate EVERY row in a throughput CSV prior to series filtering (PUB-P2-17)."""
+    validate_uniform_provenance(rows, label)
+    seen = set()
+    for idx, r in enumerate(rows, start=1):
+        t = parse_int(r, "threads", f"{label}[row {idx}]")
+        key = (r["engine"], r["operation"], r["cache_regime"], t, r["isa"])
+        ctx = f"{label}[row {idx}, {key}]"
+        if key in seen:
+            raise ValueError(f"{ctx}: duplicate throughput row key")
+        seen.add(key)
+        if t <= 0:
+            raise ValueError(f"{ctx}: non-positive threads={t}")
+        if expected_isa is not None and r["isa"] != expected_isa:
+            raise ValueError(f"{ctx}: unexpected ISA {r['isa']!r} (expected {expected_isa!r})")
+        med = parse_finite_float(r, "offered_media_GBps", ctx)
+        mean = parse_finite_float(r, "mean_offered_GBps", ctx)
+        ci = parse_finite_float(r, "ci95_offered_GBps", ctx)
+        wire = parse_finite_float(r, "wire_GBps", ctx)
+        vpkts = parse_int(r, "verified_pkts", ctx)
+        if med <= 0.0 or mean <= 0.0 or wire <= 0.0 or ci < 0.0:
+            raise ValueError(f"{ctx}: invalid throughput/CI ({med}, {mean}, {ci}, {wire})")
+        if vpkts < 0:
+            raise ValueError(f"{ctx}: negative verified_pkts={vpkts}")
+        if r["operation"] in ("Decode", "SFU_Relay") and vpkts <= 0:
+            raise ValueError(f"{ctx}: {r['operation']} row has verified_pkts={vpkts} <= 0")
+
+
 def plot_uep_throughput(uep_dir, out_dir):
     isa_csv = os.path.join(uep_dir, "r4_stage3_multi_isa_sr_ab.csv")
     sfu_csv = os.path.join(uep_dir, "r4_stage1_sfu_multistream.csv")
@@ -243,10 +342,16 @@ def plot_uep_throughput(uep_dir, out_dir):
     req_cols = [
         "engine", "operation", "cache_regime", "threads",
         "offered_media_GBps", "mean_offered_GBps", "ci95_offered_GBps",
-        "wire_GBps", "verified_pkts", "isa",
+        "wire_GBps", "verified_pkts", "isa", "git_sha", "bin_sha256",
     ]
     isa_rows = load_strict_csv(isa_csv, req_cols)
     sfu_rows = load_strict_csv(sfu_csv, req_cols)
+
+    # Validate ALL rows in BOTH throughput CSVs before filtering to plotted series (PUB-P2-17)
+    _validate_throughput_rows(isa_rows, "r4_stage3_multi_isa_sr_ab.csv")
+    _validate_throughput_rows(sfu_rows, "r4_stage1_sfu_multistream.csv", expected_isa="Avx512Gfni")
+
+    host_label = load_throughput_host_label(uep_dir)
 
     isa_order = [
         ("Avx512Gfni", "AVX-512\n+GFNI"),
@@ -259,25 +364,15 @@ def plot_uep_throughput(uep_dir, out_dir):
     isa_engines = [
         ("V2_UEP_GF8_JeffReid_SR4", "UEP GF(2^8) SR4 (Self-Reciprocal)", "#004488"),
         ("V2_UEP_GF8_M1_Schur", "UEP GF(2^8) Norm-Cauchy (H-First)", "#009988"),
-        ("V2_UEP_GF32_M4", "UEP GF(2^32) Shifted Cauchy", "#E67E00"),
+        ("V2_UEP_GF32_M4", "UEP GF(2^32) 2-Tier EGS Cauchy", "#E67E00"),
         ("V2_UEP_GF16_M3", "UEP GF(2^16) Cauchy", "#8E44AD"),
     ]
 
     isa_map = {}
     for r in isa_rows:
-        ctx = f"r4_stage3_multi_isa_sr_ab.csv[{r['engine']},{r['isa']}]"
-        if r["operation"] != "Encode" or r["cache_regime"] != "L1_L2_warm":
+        if r["operation"] != "Encode" or r["cache_regime"] != "L1_L2_warm" or int(r["threads"]) != 1:
             continue
-        if parse_int(r, "threads", ctx) != 1:
-            continue
-        key = (r["engine"], r["isa"])
-        if key in isa_map:
-            raise ValueError(f"{ctx}: duplicate 1T L1_L2_warm Encode row")
-        val = parse_finite_float(r, "mean_offered_GBps", ctx)
-        ci = parse_finite_float(r, "ci95_offered_GBps", ctx)
-        if val <= 0.0 or ci < 0.0:
-            raise ValueError(f"{ctx}: invalid throughput/CI ({val}, {ci})")
-        isa_map[key] = (val, ci)
+        isa_map[(r["engine"], r["isa"])] = (float(r["mean_offered_GBps"]), float(r["ci95_offered_GBps"]))
 
     for eng, _, _ in isa_engines:
         for isa_key, _ in isa_order:
@@ -286,20 +381,8 @@ def plot_uep_throughput(uep_dir, out_dir):
 
     sfu_map = {}
     for r in sfu_rows:
-        t = parse_int(r, "threads", "r4_stage1_sfu_multistream.csv")
-        key = (r["engine"], r["operation"], r["cache_regime"], t)
-        ctx = f"r4_stage1_sfu_multistream.csv[{key}]"
-        if r["isa"] != "Avx512Gfni":
-            raise ValueError(f"{ctx}: unexpected ISA {r['isa']!r}")
-        if r["operation"] in ("Decode", "SFU_Relay") and parse_int(r, "verified_pkts", ctx) <= 0:
-            raise ValueError(f"{ctx}: Decode/SFU_Relay row has verified_pkts <= 0")
-        val = parse_finite_float(r, "mean_offered_GBps", ctx)
-        ci = parse_finite_float(r, "ci95_offered_GBps", ctx)
-        if val <= 0.0 or ci < 0.0:
-            raise ValueError(f"{ctx}: invalid throughput/CI ({val}, {ci})")
-        if key in sfu_map:
-            raise ValueError(f"{ctx}: duplicate key")
-        sfu_map[key] = (val, ci)
+        key = (r["engine"], r["operation"], r["cache_regime"], int(r["threads"]))
+        sfu_map[key] = (float(r["mean_offered_GBps"]), float(r["ci95_offered_GBps"]))
 
     thread_pts = [1, 2, 4, 8, 16]
     sfu_series = [
@@ -310,7 +393,7 @@ def plot_uep_throughput(uep_dir, out_dir):
         ("V2_UEP_GF8_JeffReid_SR4", "Encode", "Cold_SFU_32x",
          "GF(2^8) SR4 Encode (32 streams/core Cold)", "#117733", "--", "^"),
         ("V2_UEP_GF32_M4", "Encode", "L1_L2_warm",
-         "GF(2^32) Cauchy Encode (Warm)", "#E67E00", "-", "D"),
+         "GF(2^32) 2-Tier EGS Encode (Warm)", "#E67E00", "-", "D"),
         ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "L1_L2_warm",
          "GF(2^8) Schur Decode->Re-Encode Relay (Warm)", "#8E44AD", "-.", "P"),
         ("V2_UEP_GF8_JeffReid_SR4", "SFU_Relay", "Cold_SFU_32x",
@@ -332,9 +415,11 @@ def plot_uep_throughput(uep_dir, out_dir):
     w1 = 0.19
     offs1 = (np.arange(len(isa_engines)) - (len(isa_engines) - 1) / 2.0) * w1
 
+    max_y1 = 0.0
     for idx, (eng, label, color) in enumerate(isa_engines):
         means = [isa_map[(eng, k)][0] for k, _ in isa_order]
         cis = [isa_map[(eng, k)][1] for k, _ in isa_order]
+        max_y1 = max(max_y1, max(m + c for m, c in zip(means, cis)))
         ax1.bar(
             x1 + offs1[idx], means, width=w1 * 0.92, yerr=cis, capsize=2.2,
             error_kw=dict(lw=0.8, ecolor="#1F2937"),
@@ -343,44 +428,59 @@ def plot_uep_throughput(uep_dir, out_dir):
         if eng == "V2_UEP_GF8_JeffReid_SR4":
             for xi, v, c in zip(x1 + offs1[idx], means, cis):
                 ax1.text(
-                    xi, v + c + 0.25, f"{v:.1f}", ha="center", va="bottom",
+                    xi, v + c + max(0.25, max_y1 * 0.02), f"{v:.1f}", ha="center", va="bottom",
                     fontsize=7.7, fontweight="bold", color="#003366", zorder=5,
                 )
 
+    ylim1 = max(14.3, math.ceil((max_y1 * 1.15) / 2.0) * 2.0)
     ax1.set_title("(a) 1-Core UEP Encode Across 6 Backends (W = 128, Mean ± 95% CI)", pad=10)
     ax1.set_ylabel("Offered Media Throughput (GB/s)")
     ax1.set_xticks(x1)
     ax1.set_xticklabels([lbl for _, lbl in isa_order])
-    ax1.set_ylim(0.0, 14.3)
+    ax1.set_ylim(0.0, ylim1)
     ax1.yaxis.set_major_locator(ticker.MultipleLocator(2.0))
     ax1.grid(axis="y", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
-    ax1.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.6)
+    ax1.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.5)
 
     # Panel (b): 1..16-Core Multi-Stream Encode & SFU Relay Scaling
+    max_y2 = 0.0
     for eng, op, reg, label, color, ls, marker in sfu_series:
         ys = [sfu_map[(eng, op, reg, t)][0] for t in thread_pts]
         cis = [sfu_map[(eng, op, reg, t)][1] for t in thread_pts]
+        max_y2 = max(max_y2, max(y + c for y, c in zip(ys, cis)))
         ax2.errorbar(
             thread_pts, ys, yerr=cis, label=label, color=color, linestyle=ls,
             marker=marker, linewidth=2.1, markersize=5.8, capsize=2.6, zorder=4,
         )
 
-    # Endpoint annotations at 16T with vertical separation to guarantee zero overlap
-    end_annots = [
-        ("V2_UEP_GF8_JeffReid_SR4", "Encode", "L1_L2_warm", "#004488", (4, 3)),
-        ("V2_UEP_GF8_M1_Schur", "Encode", "L1_L2_warm", "#009988", (4, -2)),
-        ("V2_UEP_GF8_JeffReid_SR4", "Encode", "Cold_SFU_32x", "#117733", (4, 4)),
-        ("V2_UEP_GF32_M4", "Encode", "L1_L2_warm", "#B45309", (4, -6)),
-        ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "L1_L2_warm", "#6B21A8", (4, 2)),
-        ("V2_UEP_GF8_JeffReid_SR4", "SFU_Relay", "Cold_SFU_32x", "#991B1B", (4, -4)),
+    ylim2 = max(142.0, math.ceil((max_y2 * 1.12) / 20.0) * 20.0)
+    # Collision-free vertical placement for 16T endpoint annotations
+    end_specs = [
+        ("V2_UEP_GF8_JeffReid_SR4", "Encode", "L1_L2_warm", "#004488"),
+        ("V2_UEP_GF8_M1_Schur", "Encode", "L1_L2_warm", "#009988"),
+        ("V2_UEP_GF8_JeffReid_SR4", "Encode", "Cold_SFU_32x", "#117733"),
+        ("V2_UEP_GF32_M4", "Encode", "L1_L2_warm", "#B45309"),
+        ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "L1_L2_warm", "#6B21A8"),
+        ("V2_UEP_GF8_JeffReid_SR4", "SFU_Relay", "Cold_SFU_32x", "#991B1B"),
     ]
-    for eng, op, reg, color, xyoff in end_annots:
-        v16 = sfu_map[(eng, op, reg, 16)][0]
+    pts_16 = sorted(
+        [(sfu_map[(e, o, r, 16)][0], c) for e, o, r, c in end_specs],
+        key=lambda item: item[0],
+    )
+    min_gap = ylim2 * 0.048
+    placed_y = []
+    for y_raw, color in pts_16:
+        y_lbl = y_raw
+        if placed_y and y_lbl - placed_y[-1] < min_gap:
+            y_lbl = placed_y[-1] + min_gap
+        placed_y.append(y_lbl)
+    for (y_raw, color), y_lbl in zip(pts_16, placed_y):
         ax2.annotate(
-            f"{v16:.1f} GB/s", xy=(16, v16), xytext=xyoff, textcoords="offset points",
-            fontsize=8.0, fontweight="bold", color=color, va="center",
+            f"{y_raw:.1f} GB/s", xy=(16, y_raw), xytext=(16.8, y_lbl),
+            textcoords="data", fontsize=8.0, fontweight="bold", color=color, va="center",
+            arrowprops=dict(arrowstyle="-", color=color, lw=0.6, alpha=0.6) if abs(y_lbl - y_raw) > min_gap * 0.45 else None,
         )
 
     ax2.set_title("(b) 1–16 Core Multi-Stream & SFU Relay Scaling (AVX-512+GFNI)", pad=10)
@@ -389,19 +489,20 @@ def plot_uep_throughput(uep_dir, out_dir):
     ax2.set_xscale("log", base=2)
     ax2.set_xticks(thread_pts)
     ax2.set_xticklabels([f"{t}T" for t in thread_pts])
-    ax2.set_xlim(0.88, 22.5)
-    ax2.set_ylim(0.0, 142.0)
+    ax2.set_xlim(0.88, 25.0)
+    ax2.set_ylim(0.0, ylim2)
     ax2.yaxis.set_major_locator(ticker.MultipleLocator(20.0))
     ax2.grid(True, zorder=0)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
-    ax2.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.3)
+    ax2.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.2)
 
     fig.text(
         0.5, 0.015,
-        "Source: simulations/uep_eval/results/{r4_stage3_multi_isa_sr_ab,r4_stage1_sfu_multistream}.csv "
-        "(Zen 5 Threadripper PRO 9985WX, W = 128, packet_bytes = 1201, 25% repair rate, 100% memcmp-verified).",
-        ha="center", va="bottom", fontsize=8.3, color="#475569",
+        f"Source: simulations/uep_eval/results/{{r4_stage3_multi_isa_sr_ab,r4_stage1_sfu_multistream}}.csv "
+        f"({host_label}, W = 128, packet_bytes = 1201, 24+4 cohorts [3 pkts dropped] / 16+6 SR6, "
+        f"100% memcmp-verified on Decode & SFU_Relay).",
+        ha="center", va="bottom", fontsize=8.1, color="#475569",
     )
 
     fig.subplots_adjust(left=0.055, right=0.985, bottom=0.14, top=0.86, wspace=0.17)

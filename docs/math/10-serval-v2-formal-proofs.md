@@ -38,7 +38,7 @@ File: `proofs/serval_v2_bounds/ServalV2Bounds/MatrixPencil.lean`.
 Whenever an $`m \times m`$ linear matrix pencil $`A + X B`$ over a base field $`F`$ is evaluated at an extension element $`\theta \in L`$ whose minimal polynomial has degree $`D \gt m`$, the degree-$`\le m`$ polynomial $`\det(A + X B) \in F[X]`$ cannot vanish at $`\theta`$ unless it is identically zero in $`F[X]`$:
 
 ```math
-m < \deg(\mathrm{minpoly}_F(\theta)) \implies \Big(\det(A + \theta B) = 0 \iff \det(A + X B) = 0 \text{ in } F[X]\Big), \qquad f < \deg(\mathrm{minpoly}_F(\theta)) \implies \det(\theta I_f + T) \neq 0 \;\; \forall T \in F^{f \times f}.
+m \lt \deg(\mathrm{minpoly}_F(\theta)) \implies \Big(\det(A + \theta B) = 0 \iff \det(A + X B) = 0 \text{ in } F[X]\Big), \qquad f \lt \deg(\mathrm{minpoly}_F(\theta)) \implies \det(\theta I_f + T) \neq 0 \;\; \forall T \in F^{f \times f}.
 ```
 
 | # | Lean Declaration (`ServalV2Bounds.*`) | Result |

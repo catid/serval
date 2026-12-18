@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import operator
 import threading
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
@@ -22,6 +23,34 @@ from . import (
 from ._ffi import ServalUepDecoderStats, ServalV2Options
 
 
+def _check_uint(val: int, max_val: int) -> int:
+    if isinstance(val, bool):
+        raise ServalError(Status.INVALID_ARGUMENT)
+    try:
+        ival = operator.index(val)
+    except TypeError as exc:
+        raise ServalError(Status.INVALID_ARGUMENT) from exc
+    if ival < 0 or ival > max_val:
+        raise ServalError(Status.INVALID_ARGUMENT)
+    return ival
+
+
+def _u8(val: int) -> int:
+    return _check_uint(val, 0xFF)
+
+
+def _u16(val: int) -> int:
+    return _check_uint(val, 0xFFFF)
+
+
+def _u32(val: int) -> int:
+    return _check_uint(val, 0xFFFFFFFF)
+
+
+def _u64(val: int) -> int:
+    return _check_uint(val, 0xFFFFFFFFFFFFFFFF)
+
+
 class WireProfile(IntEnum):
     V1 = 0
     V2_STREAM_R4 = 1
@@ -31,7 +60,7 @@ class WireProfile(IntEnum):
 
 
 def wire_profile_name(profile: WireProfile) -> str:
-    return _cstr(_LIB.serval_wire_profile_name(int(profile)), "unknown")
+    return _cstr(_LIB.serval_wire_profile_name(_u32(profile)), "unknown")
 
 
 class V2CodingLaw(IntEnum):
@@ -103,6 +132,7 @@ class V2Options:
         v_max: Optional[int] = None,
         reorder_capacity: Optional[int] = None,
         pending_capacity: Optional[int] = None,
+        attempt: Optional[int] = None,
         session_epoch: Optional[int] = None,
         code_seed: Optional[bytes] = None,
         _raw_init: Optional[ServalV2Options] = None,
@@ -111,25 +141,27 @@ class V2Options:
             raw = _raw_init
         else:
             raw = ServalV2Options()
-            _check(_LIB.serval_stream_v2_config_default(ctypes.byref(raw), int(profile)))
+            _check(_LIB.serval_stream_v2_config_default(ctypes.byref(raw), _u32(profile)))
         if w is not None:
-            raw.w = int(w)
+            raw.w = _u32(w)
         if packet_bytes is not None:
-            raw.packet_bytes = int(packet_bytes)
+            raw.packet_bytes = _u32(packet_bytes)
         if coding_law is not None:
-            raw.coding_law = int(coding_law)
+            raw.coding_law = _u32(coding_law)
         if flags is not None:
-            raw.flags = int(flags)
+            raw.flags = _u32(flags)
         if u_cap is not None:
-            raw.u_cap = int(u_cap)
+            raw.u_cap = _u32(u_cap)
         if v_max is not None:
-            raw.v_max = int(v_max)
+            raw.v_max = _u32(v_max)
         if reorder_capacity is not None:
-            raw.reorder_capacity = int(reorder_capacity)
+            raw.reorder_capacity = _u32(reorder_capacity)
         if pending_capacity is not None:
-            raw.pending_capacity = int(pending_capacity)
+            raw.pending_capacity = _u32(pending_capacity)
+        if attempt is not None:
+            raw.attempt = _u32(attempt)
         if session_epoch is not None:
-            raw.session_epoch = int(session_epoch)
+            raw.session_epoch = _u64(session_epoch)
         if code_seed is not None:
             if len(code_seed) != 32:
                 raise ServalError(Status.INVALID_SIZE)
@@ -149,20 +181,41 @@ class V2Options:
         v_max: Optional[int] = None,
         reorder_capacity: Optional[int] = None,
         pending_capacity: Optional[int] = None,
+        attempt: Optional[int] = None,
+        sr_degree: Optional[int] = None,
         session_epoch: Optional[int] = None,
         code_seed: Optional[bytes] = None,
     ) -> "V2Options":
+        law_u32 = _u32(coding_law)
         raw = ServalV2Options()
-        _check(_LIB.serval_stream_v2_uep_config_default(ctypes.byref(raw), int(coding_law)))
+        _check(_LIB.serval_stream_v2_uep_config_default(ctypes.byref(raw), law_u32))
+        eff_flags: Optional[int] = None
+        if flags is not None:
+            fl_u32 = _u32(flags)
+            # Preserve UEP_SEPARATE_TIER when caller passes additive flags (e.g. UEP_STRICT_KNOWN_CHECK),
+            # unless caller explicitly selects UEP_PREFIX_TIER.
+            if (fl_u32 & int(V2Flags.UEP_PREFIX_TIER)) == 0:
+                eff_flags = int(raw.flags) | fl_u32
+            else:
+                eff_flags = fl_u32
+        eff_attempt = attempt
+        if sr_degree is not None:
+            deg_i = _u32(sr_degree)
+            if law_u32 != int(V2CodingLaw.UEP_GF8_SR_COHORT) or deg_i not in (4, 6):
+                raise ServalError(Status.INVALID_ARGUMENT)
+            if eff_attempt is not None and _u32(eff_attempt) != deg_i:
+                raise ServalError(Status.INVALID_ARGUMENT)
+            eff_attempt = deg_i
         return cls(
             WireProfile.V2_STREAM_UEP,
             w=w,
             packet_bytes=packet_bytes,
-            flags=flags,
+            flags=eff_flags,
             u_cap=u_cap,
             v_max=v_max,
             reorder_capacity=reorder_capacity,
             pending_capacity=pending_capacity,
+            attempt=eff_attempt,
             session_epoch=session_epoch,
             code_seed=code_seed,
             _raw_init=raw,
@@ -188,6 +241,10 @@ class V2Options:
     def flags(self) -> V2Flags:
         return V2Flags(int(self._raw.flags))
 
+    @property
+    def attempt(self) -> int:
+        return int(self._raw.attempt)
+
 
 def uep_pack_repair_ord(
     ord31: int,
@@ -195,10 +252,14 @@ def uep_pack_repair_ord(
     custom_span: int = 0,
     qwire_cap: int = 0,
 ) -> int:
+    ord_i = _u32(ord31)
+    dir_i = _u32(directive)
+    span_i = _u8(custom_span)
+    qcap_i = _u16(qwire_cap)
     out = ctypes.c_uint64(0)
     _check(
         _LIB.serval_stream_v2_uep_pack_repair_ord(
-            int(ord31), int(directive), int(custom_span), int(qwire_cap), ctypes.byref(out)
+            ord_i, dir_i, span_i, qcap_i, ctypes.byref(out)
         )
     )
     return int(out.value)
@@ -208,6 +269,14 @@ def uep_repair_max_wire_bytes(options: V2Options) -> int:
     out = ctypes.c_size_t(0)
     _check(_LIB.serval_stream_v2_uep_repair_max_wire_bytes(ctypes.byref(options._raw), ctypes.byref(out)))
     return int(out.value)
+
+
+def _validate_separate_tier_uep_options(options: V2Options) -> None:
+    if options.profile != WireProfile.V2_STREAM_UEP:
+        raise ServalError(Status.INVALID_ARGUMENT)
+    fl = int(options._raw.flags)
+    if (fl & int(V2Flags.UEP_SEPARATE_TIER)) == 0 or (fl & int(V2Flags.UEP_PREFIX_TIER)) != 0:
+        raise ServalError(Status.INVALID_ARGUMENT)
 
 
 class StreamV2Encoder(_NonCopyableHandle):
@@ -273,20 +342,20 @@ class StreamV2Encoder(_NonCopyableHandle):
         return ctypes.c_void_p(self._raw)
 
     def reset(self, session_epoch: int) -> None:
-        ep_i = int(session_epoch)
+        ep_i = _u64(session_epoch)
         with self._lock:
             raw_ptr = self._ptr()
             _check(_LIB.serval_stream_v2_encoder_reset(raw_ptr, ep_i))
 
     def add_source(self, seq: int, data: bytes | bytearray | memoryview) -> None:
-        seq_i = int(seq)
+        seq_i = _u64(seq)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
             raw_ptr = self._ptr()
             _check(_LIB.serval_stream_v2_encoder_add_source(raw_ptr, seq_i, ptr, n))
 
     def emit_repair_into(self, repair_ord: int, out_buf: bytearray | memoryview) -> int:
-        ord_i = int(repair_ord)
+        ord_i = _u64(repair_ord)
         ptr, cap, _k = _as_writable_buffer(out_buf)
         wr = ctypes.c_size_t(0)
         with self._lock:
@@ -299,13 +368,14 @@ class StreamV2Encoder(_NonCopyableHandle):
         return int(wr.value)
 
     def emit_repair(self, repair_ord: int) -> bytes:
+        ord_i = _u64(repair_ord)
         if self._opts.profile == WireProfile.V2_STREAM_UEP:
             cap = uep_repair_max_wire_bytes(self._opts)
         else:
             extra = 3 if self._opts.profile == WireProfile.V2_STREAM_T32 else 0
             cap = self._opts.packet_bytes + extra
         buf = bytearray(cap)
-        n = self.emit_repair_into(repair_ord, buf)
+        n = self.emit_repair_into(ord_i, buf)
         return bytes(buf[:n])
 
 
@@ -372,28 +442,28 @@ class StreamV2Decoder(_NonCopyableHandle):
         return ctypes.c_void_p(self._raw)
 
     def reset(self, session_epoch: int) -> None:
-        ep_i = int(session_epoch)
+        ep_i = _u64(session_epoch)
         with self._lock:
             raw_ptr = self._ptr()
             _check(_LIB.serval_stream_v2_decoder_reset(raw_ptr, ep_i))
 
     def try_add_source(self, seq: int, data: bytes | bytearray | memoryview) -> Status:
-        seq_i = int(seq)
+        seq_i = _u64(seq)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
             raw_ptr = self._ptr()
             return _check_ingest(_LIB.serval_stream_v2_decoder_add_source(raw_ptr, seq_i, ptr, n))
 
     def add_source(self, seq: int, data: bytes | bytearray | memoryview) -> None:
-        seq_i = int(seq)
+        seq_i = _u64(seq)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
             raw_ptr = self._ptr()
             _check(_LIB.serval_stream_v2_decoder_add_source(raw_ptr, seq_i, ptr, n))
 
     def try_add_repair(self, repair_ord: int, newest_seq: int, wire: bytes | bytearray | memoryview) -> Status:
-        ord_i = int(repair_ord)
-        newest_i = int(newest_seq)
+        ord_i = _u64(repair_ord)
+        newest_i = _u64(newest_seq)
         ptr, n, _k = _as_readable_buffer(wire)
         with self._lock:
             raw_ptr = self._ptr()
@@ -402,8 +472,8 @@ class StreamV2Decoder(_NonCopyableHandle):
             )
 
     def add_repair(self, repair_ord: int, newest_seq: int, wire: bytes | bytearray | memoryview) -> None:
-        ord_i = int(repair_ord)
-        newest_i = int(newest_seq)
+        ord_i = _u64(repair_ord)
+        newest_i = _u64(newest_seq)
         ptr, n, _k = _as_readable_buffer(wire)
         with self._lock:
             raw_ptr = self._ptr()
@@ -446,18 +516,15 @@ class StreamUepEncoder(StreamV2Encoder):
     """First-class zero-copy Unequal Error Protection (STREAM_UEP) streaming encoder."""
 
     def __init__(self, options: V2Options) -> None:
-        if options.profile != WireProfile.V2_STREAM_UEP:
-            raise ServalError(Status.INVALID_ARGUMENT)
+        _validate_separate_tier_uep_options(options)
         super().__init__(options)
         self._max_wire = uep_repair_max_wire_bytes(options)
 
     def add_source(  # type: ignore[override]
         self, seq: int, tier: UepTier | int, data: bytes | bytearray | memoryview
     ) -> None:
-        seq_i = int(seq)
-        tier_i = int(tier)
-        if tier_i < 0 or tier_i > 255:
-            raise ServalError(Status.INVALID_ARGUMENT)
+        seq_i = _u64(seq)
+        tier_i = _u8(tier)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
             raw_ptr = self._ptr()
@@ -472,12 +539,10 @@ class StreamUepEncoder(StreamV2Encoder):
         custom_span: int = 0,
         qwire_cap: int = 0,
     ) -> int:
-        ord_i = int(ord31)
-        dir_i = int(directive)
-        span_i = int(custom_span)
-        qcap_i = int(qwire_cap)
-        if ord_i < 0 or ord_i > 0xFFFFFFFF or dir_i < 0 or dir_i > 0xFFFFFFFF or span_i < 0 or span_i > 255 or qcap_i < 0 or qcap_i > 0xFFFF:
-            raise ServalError(Status.INVALID_ARGUMENT)
+        ord_i = _u32(ord31)
+        dir_i = _u32(directive)
+        span_i = _u8(custom_span)
+        qcap_i = _u16(qwire_cap)
         ptr, cap, _k = _as_writable_buffer(out_buf)
         wr = ctypes.c_size_t(0)
         with self._lock:
@@ -508,17 +573,14 @@ class StreamUepDecoder(StreamV2Decoder):
     """First-class zero-copy Unequal Error Protection (STREAM_UEP) streaming decoder."""
 
     def __init__(self, options: V2Options) -> None:
-        if options.profile != WireProfile.V2_STREAM_UEP:
-            raise ServalError(Status.INVALID_ARGUMENT)
+        _validate_separate_tier_uep_options(options)
         super().__init__(options)
 
     def try_add_source(  # type: ignore[override]
         self, seq: int, tier: UepTier | int, data: bytes | bytearray | memoryview
     ) -> Status:
-        seq_i = int(seq)
-        tier_i = int(tier)
-        if tier_i < 0 or tier_i > 255:
-            raise ServalError(Status.INVALID_ARGUMENT)
+        seq_i = _u64(seq)
+        tier_i = _u8(tier)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
             raw_ptr = self._ptr()
@@ -529,20 +591,16 @@ class StreamUepDecoder(StreamV2Decoder):
     def add_source(  # type: ignore[override]
         self, seq: int, tier: UepTier | int, data: bytes | bytearray | memoryview
     ) -> None:
-        seq_i = int(seq)
-        tier_i = int(tier)
-        if tier_i < 0 or tier_i > 255:
-            raise ServalError(Status.INVALID_ARGUMENT)
+        seq_i = _u64(seq)
+        tier_i = _u8(tier)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
             raw_ptr = self._ptr()
             _check(_LIB.serval_stream_v2_uep_decoder_add_source(raw_ptr, seq_i, tier_i, ptr, n))
 
     def try_add_repair(self, ord31: int, newest_seq: int, wire: bytes | bytearray | memoryview) -> Status:
-        ord_i = int(ord31)
-        newest_i = int(newest_seq)
-        if ord_i < 0 or ord_i > 0xFFFFFFFF:
-            raise ServalError(Status.INVALID_ARGUMENT)
+        ord_i = _u32(ord31)
+        newest_i = _u64(newest_seq)
         ptr, n, _k = _as_readable_buffer(wire)
         with self._lock:
             raw_ptr = self._ptr()
@@ -551,10 +609,8 @@ class StreamUepDecoder(StreamV2Decoder):
             )
 
     def add_repair(self, ord31: int, newest_seq: int, wire: bytes | bytearray | memoryview) -> None:
-        ord_i = int(ord31)
-        newest_i = int(newest_seq)
-        if ord_i < 0 or ord_i > 0xFFFFFFFF:
-            raise ServalError(Status.INVALID_ARGUMENT)
+        ord_i = _u32(ord31)
+        newest_i = _u64(newest_seq)
         ptr, n, _k = _as_readable_buffer(wire)
         with self._lock:
             raw_ptr = self._ptr()

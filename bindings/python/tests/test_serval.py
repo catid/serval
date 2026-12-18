@@ -586,5 +586,104 @@ class TestServal(unittest.TestCase):
         self.assertEqual(closed_err.exception.status, serval.Status.INVALID_ARGUMENT)
 
 
+    def test_v2_uep_bounds_flags_and_sr6(self) -> None:
+        # PUB-P2-6: No silent ctypes integer narrowing across native widths
+        with self.assertRaises(serval.ServalError):
+            serval.uep_pack_repair_ord(1 << 32, serval.UepDirective.HIGH_ONLY)
+        with self.assertRaises(serval.ServalError):
+            serval.uep_pack_repair_ord(-1, serval.UepDirective.HIGH_ONLY)
+        with self.assertRaises(serval.ServalError):
+            serval.uep_pack_repair_ord(0, serval.UepDirective.SCOPED_HIGH, custom_span=256)
+        with self.assertRaises(serval.ServalError):
+            serval.uep_pack_repair_ord(0, serval.UepDirective.SCOPED_HIGH, custom_span=-1)
+        with self.assertRaises(serval.ServalError):
+            serval.uep_pack_repair_ord(0, serval.UepDirective.SCOPED_HIGH, custom_span=8, qwire_cap=65536)
+        with self.assertRaises(serval.ServalError):
+            serval.V2Options.uep_default(packet_bytes=(1 << 32) + 1200)
+        with self.assertRaises(serval.ServalError):
+            serval.V2Options.uep_default(session_epoch=1 << 64)
+        with self.assertRaises(serval.ServalError):
+            serval.V2Options.uep_default(session_epoch=-1)
+        # Max valid boundary values pass conversion cleanly
+        packed_max = serval.uep_pack_repair_ord(
+            0x7FFFFFFF, serval.UepDirective.SCOPED_HIGH, custom_span=255, qwire_cap=65535
+        )
+        self.assertGreater(packed_max, 0)
+
+        # PUB-P2-7: uep_default preserves UEP_SEPARATE_TIER when adding independent flags;
+        # typed constructors reject untiered / prefix-tier options while generic API allows untiered.
+        strict_opts = serval.V2Options.uep_default(
+            serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY,
+            w=24,
+            packet_bytes=160,
+            flags=serval.V2Flags.UEP_STRICT_KNOWN_CHECK,
+        )
+        self.assertTrue(bool(strict_opts.flags & serval.V2Flags.UEP_SEPARATE_TIER))
+        self.assertTrue(bool(strict_opts.flags & serval.V2Flags.UEP_STRICT_KNOWN_CHECK))
+        with serval.StreamUepEncoder(strict_opts) as enc, serval.StreamUepDecoder(strict_opts) as dec:
+            with self.assertRaises(serval.ServalError):
+                enc.add_source(1 << 64, serval.UepTier.HIGH, b"x")
+            with self.assertRaises(serval.ServalError):
+                enc.add_source(-1, serval.UepTier.HIGH, b"x")
+            with self.assertRaises(serval.ServalError):
+                dec.add_source(1 << 64, serval.UepTier.HIGH, b"x")
+            with self.assertRaises(serval.ServalError):
+                dec.add_repair(1 << 32, 0, b"x")
+            with self.assertRaises(serval.ServalError):
+                dec.add_repair(0, 1 << 64, b"x")
+
+        untiered = serval.V2Options(serval.WireProfile.V2_STREAM_UEP, w=24, packet_bytes=160)
+        with self.assertRaises(serval.ServalError):
+            serval.StreamUepEncoder(untiered)
+        with self.assertRaises(serval.ServalError):
+            serval.StreamUepDecoder(untiered)
+        with serval.StreamV2Encoder(untiered):
+            pass
+
+        prefix_opts = serval.V2Options.uep_default(
+            serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY,
+            flags=serval.V2Flags.UEP_PREFIX_TIER,
+        )
+        with self.assertRaises(serval.ServalError):
+            serval.StreamUepEncoder(prefix_opts)
+        with self.assertRaises(serval.ServalError):
+            serval.StreamUepDecoder(prefix_opts)
+
+        # PUB-P2-8: SR4 vs SR6 selection via sr_degree independent of u_cap
+        with self.assertRaises(serval.ServalError):
+            serval.V2Options.uep_default(serval.V2CodingLaw.UEP_GF8_SR_COHORT, sr_degree=5)
+        with self.assertRaises(serval.ServalError):
+            serval.V2Options.uep_default(serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY, sr_degree=6)
+        sr4_opts = serval.V2Options.uep_default(
+            serval.V2CodingLaw.UEP_GF8_SR_COHORT, w=24, packet_bytes=160, u_cap=64, v_max=64, sr_degree=4
+        )
+        sr6_opts = serval.V2Options.uep_default(
+            serval.V2CodingLaw.UEP_GF8_SR_COHORT, w=24, packet_bytes=160, u_cap=16, v_max=32, sr_degree=6
+        )
+        self.assertEqual(sr4_opts.attempt, 4)
+        self.assertEqual(sr6_opts.attempt, 6)
+        self.assertGreater(
+            serval.StreamV2Encoder.workspace_bytes(sr6_opts),
+            serval.StreamV2Encoder.workspace_bytes(sr4_opts),
+        )
+        with serval.StreamUepEncoder(sr6_opts) as enc6, serval.StreamUepDecoder(sr6_opts) as dec6:
+            dropped = {0, 1, 3, 4, 6, 8}
+            pkts = [make_packet(s, 100 + s * 5, 0x90 + s) for s in range(10)]
+            for s in range(10):
+                tr = serval.UepTier.HIGH if s < 3 else serval.UepTier.LOW
+                enc6.add_source(s, tr, pkts[s])
+                if s not in dropped:
+                    dec6.add_source(s, tr, pkts[s])
+            got = {}
+            for r in range(6):
+                wire = enc6.emit_repair(r, directive=serval.UepDirective.FULL)
+                dec6.add_repair(r, 9, wire)
+                for sq, tr, pl in dec6.drain_recovered():
+                    got[sq] = pl
+            self.assertEqual(set(got.keys()), dropped)
+            for sq in dropped:
+                self.assertEqual(got[sq], pkts[sq])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2100,8 +2100,6 @@ TrialOutcome run_trial_ew_rs(
     return out;
 }
 
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
-
 struct V2UepPair {
     serval_v2_options_t eopts{};
     serval_v2_options_t dopts{};
@@ -3654,8 +3652,6 @@ TrialOutcome run_trial_r4_breakthrough(
     return out;
 }
 
-#endif  // SERVAL_ENABLE_EXPERIMENTAL_V2
-
 std::vector<TraceSpec> parse_trace_tsv(const std::string& path) {
     std::ifstream in(path);
     if (!in) {
@@ -3810,7 +3806,6 @@ int main(int argc, char** argv) {
                     cur = run_trial_ew_rs(tr, ch_cfg, j.arm, trial_seed);
                 } else if (j.arm.engine == "B4_H_Dup_Only") {
                     cur = run_trial_h_dup_only(tr, ch_cfg, j.arm, trial_seed);
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
                 } else if (j.arm.engine == "E1_S1B_v2_VarLen_EP" ||
                            j.arm.engine == "E2_V2_UEP_2Tier_EGS" ||
                            j.arm.engine == "E3_V2_UEP_3Tier_EGS" ||
@@ -3827,7 +3822,6 @@ int main(int argc, char** argv) {
                 } else if (j.arm.engine.rfind("R4_A", 0) == 0 ||
                            j.arm.engine.rfind("E11_R4_", 0) == 0) {
                     cur = run_trial_r4_breakthrough(tr, ch_cfg, j.arm, trial_seed);
-#endif
                 } else {
                     cur = run_trial_serval_v1(tr, ch_cfg, j.arm, trial_seed);
                 }

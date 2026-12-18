@@ -99,7 +99,8 @@ Available via `#include <serval.hpp>` (`namespace serval::v2`) and `#include <se
 
 ```cpp
 serval_v2_options_t opts{};
-serval_stream_v2_uep_config_default(&opts, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY, /*w=*/128, /*max_payload=*/1200);
+if (serval_stream_v2_uep_config_default(&opts, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) != SERVAL_STATUS_OK) return 1;
+opts.w = 128; opts.packet_bytes = 1200;
 // Allocate encoder/decoder workspaces via serval_stream_v2_{encoder,decoder}_workspace_bytes(&opts, &ws)...
 serval_stream_v2_uep_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, idr_pkt, idr_len);
 serval_stream_v2_uep_encoder_emit_repair(enc, ord, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0, 0, wire, cap, &wire_len);

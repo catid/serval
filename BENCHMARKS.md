@@ -457,7 +457,7 @@ Designed for sub-microsecond VoIP frames, haptics, and industrial/robotic teleme
 
 ## 6. Serval v2 Unequal Error Protection (`STREAM_UEP`) for Live Video & SFU Relays
 
-Measured on an idle **AMD Ryzen Threadripper PRO 9985WX** (`Zen 5`, `AVX-512+GFNI`, primitive RS `0x11D`, commit `483d87d95b01`, `100%` `memcmp`-verified; CSV artifacts under [`simulations/uep_eval/results/`](simulations/uep_eval/results/), plotted via `python3 -B -W error::UserWarning bench/scripts/plot_uep_benchmarks.py`). *Host provenance note:* Sections §2–§5 were measured on the 64-core Zen 5 Threadripper `9980X`, whereas all rows in §6 were measured on the Zen 5 Threadripper PRO `9985WX` under pinned physical cores.
+Measured on an idle **AMD Ryzen Threadripper PRO 9985WX** (`Zen 5`, `AVX-512+GFNI`, primitive RS `0x11D`, commit `483d87d95b01`, `100%` `memcmp`-verified on all video, decode, and SFU relay recovery rows; CSV artifacts under [`simulations/uep_eval/results/`](simulations/uep_eval/results/), plotted via `python3 -B -W error::UserWarning bench/scripts/plot_uep_benchmarks.py`). *Host provenance note:* Sections §2–§5 were measured on the 64-core Zen 5 Threadripper `9980X`, whereas all rows in §6 were measured on the Zen 5 Threadripper PRO `9985WX` under pinned physical cores.
 
 | Live 1080p60 3-Layer Video Protection (`1.25x` Wire Cap) | Multi-ISA 1-Core Encode & 1–16 Core SFU Scaling |
 | :---: | :---: |
@@ -465,14 +465,14 @@ Measured on an idle **AMD Ryzen Threadripper PRO 9985WX** (`Zen 5`, `AVX-512+GFN
 
 ### 6.1 1080p60 3-Layer Live Video Playout Under Strict `1.25×` Chronological Wire Cap
 
-Evaluated across `96` channel/bitrate cells × `8` seeds (`768` seeded streams per row in [`r4_stage2_full_shootout_summary.csv`](simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv), `TL3_0B` 3-layer temporal hierarchy) under a strictly monotonic wall-clock wire budget ($`4 W(t_k) \le 5 M(t_k)`$, charging all source packets, FEC parity, paid `16 B` `RTCP NACK`s, paid retransmissions, and paid `16 B` reference-frame `RTCP PLI`s with `0` chronological overshoots and `0` backdated events):
+Evaluated across `144` open-loop channel/bitrate cells × `8` seeds (`1,152` seeded runs per arm in `OPEN_tau50`) and `96` closed-loop cells × `8` seeds (`768` seeded runs per arm in `CLOSED_*`; [`r4_stage2_full_shootout_summary.csv`](simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv), `TL3_0B` 3-layer temporal hierarchy) under a strictly monotonic wall-clock wire budget ($`4 W(t_k) \le 5 M(t_k)`$, charging all source packets, FEC parity, paid `16 B` `RTCP NACK`s, paid retransmissions, and paid `16 B` reference-frame `RTCP PLI`s with `0` chronological overshoots and `0` backdated events):
 
-| Suite (`TL3_0B`, `768` Runs/Cell) | `Serval v2 R4` Equal Prot. (`L0` / `All` / Freeze) | `Serval v1 + NACK` (`L0` / `All` / Freeze) | `Expanding-Window RS` (`L0` / `All` / Freeze) | `Time-Paced EW-RS` (`L0` / `All` / Freeze) | **`STREAM_UEP` `GF(2^8)` Schur** (`L0` / `All` / Freeze) | **`STREAM_UEP` `GF(2^32)` Cauchy** (`L0` / `All` / Freeze) |
+| Suite (`TL3_0B`, `1,152` Open / `768` Closed Runs/Arm) | `Serval v2 R4` Equal Prot. (`L0` / `All` / Freeze) | `Serval v1 + NACK` (`L0` / `All` / Freeze) | `Expanding-Window RS` (`L0` / `All` / Freeze) | `Time-Paced EW-RS` (`L0` / `All` / Freeze) | **`STREAM_UEP` `GF(2^8)` Schur** (`L0` / `All` / Freeze) | **`STREAM_UEP` `GF(2^32)` Cauchy** (`L0` / `All` / Freeze) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`OPEN_tau50`** *(50 ms open-loop)* | 31.07% / 29.35% / 42.02 s | *(30.73% / 29.04% / 42.20 s\*)* | 44.08% / 41.82% / 34.43 s | **47.62% / 44.87% / 32.42 s** | 46.87% / 44.03% / 32.81 s | 46.66% / 43.83% / 32.94 s |
+| **`OPEN_tau50`** *(50 ms open-loop)* | 31.07% / 29.35% / 42.02 s | *(28.21% / 26.78% / 43.61 s\*)* | 44.08% / 41.82% / 34.43 s | **47.62% / 44.87% / 32.42 s** | 46.87% / 44.03% / 32.81 s | 46.66% / 43.83% / 32.94 s |
 | **`CLOSED_tau33_rtt60`** *(33 ms, 60 ms RTT)* | 85.14% / 80.37% / 10.82 s | 84.86% / 79.68% / 10.85 s | 89.88% / 84.98% / **7.61 s** | 89.75% / 85.05% / 7.97 s | **89.93% / 85.21%** / 7.71 s | **89.93%** / 85.21% / 7.72 s |
-| **`CLOSED_tau50_rtt20`** *(50 ms, 20 ms RTT)* | 85.66% / 81.58% / 10.15 s | 86.65% / 81.07% / 9.66 s | 89.86% / 85.94% / 7.62 s | **90.77% / 86.35%** / 7.13 s | 90.68% / 85.52% / 7.10 s | 90.72% / 85.55% / **7.09 s** |
-| **`CLOSED_tau50_rtt60`** *(50 ms, 60 ms RTT)* | 78.10% / 74.43% / 14.54 s | 78.00% / 73.79% / 14.62 s | 84.70% / 80.99% / 10.64 s | **86.09% / 81.88%** / 9.86 s | 85.91% / 81.62% / **9.85 s** | 85.95% / 81.59% / 9.86 s |
+| **`CLOSED_tau50_rtt20`** *(50 ms, 20 ms RTT)* | 85.66% / 81.58% / 10.15 s | 86.60% / 82.21% / 9.68 s | 89.86% / 85.94% / 7.62 s | **90.77% / 86.35%** / 7.13 s | 90.68% / 85.52% / 7.10 s | 90.72% / 85.55% / **7.09 s** |
+| **`CLOSED_tau50_rtt60`** *(50 ms, 60 ms RTT)* | 78.10% / 74.43% / 14.54 s | 76.83% / 73.40% / 15.20 s | 84.70% / 80.99% / 10.64 s | **86.09% / 81.88%** / 9.86 s | 85.91% / 81.62% / **9.85 s** | 85.95% / 81.59% / 9.86 s |
 | **`CLOSED_tau50_rtt120`** *(50 ms, 120 ms RTT)* | 77.44% / 73.81% / 14.92 s | 76.22% / 72.82% / 15.55 s | 84.19% / 80.49% / 10.95 s | **85.60% / 81.42%** / 10.15 s | 85.52% / 81.27% / **10.09 s** | 85.55% / 81.23% / **10.09 s** |
 | **`CLOSED_tau100_rtt60`** *(100 ms, 60 ms RTT)* | 79.53% / 76.43% / 13.52 s | 81.49% / 77.51% / 12.70 s | 86.61% / 82.85% / 9.52 s | 87.04% / 83.10% / 9.34 s | **87.75% / 83.48% / 8.55 s** | 87.59% / 83.32% / 8.65 s |
 
@@ -484,7 +484,7 @@ Evaluated across `96` channel/bitrate cells × `8` seeds (`768` seeded streams p
 
 ### 6.2 Multi-ISA `1T` Portability & `1–16` Core SFU Relay Throughput (`W = 128`, `1,201 B` Slot)
 
-Measured through the public `libserval.so` C99 ABI (`W = 128`, `packet_bytes = 1,201`, `U = 32, V = 128, reorder = 16`, `25%` repair rate; [`r4_stage3_multi_isa_sr_ab.csv`](simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv) and [`r4_stage1_sfu_multistream.csv`](simulations/uep_eval/results/r4_stage1_sfu_multistream.csv)). Self-reciprocal `SR4`/`SR6` polynomial constant-sharing and paired-vector SIMD recurrence scheduling are credited to **Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`**.
+Measured through the public `libserval.so` C99 ABI (`W = 128`, `packet_bytes = 1,201`, `U = 32, V = 128, reorder = 16`; `24` source + `4` repair cohorts with `3` packets dropped [`12.5%` packet / `~15.13%` weighted media-byte loss] for `SR4`, `Norm-Cauchy`, `GF16`, and `GF32`, and `16` source + `6` repair cohorts with `4` packets dropped for `SR6`; `100%` `memcmp`-verified on all `Decode` and `SFU_Relay` rows, while `Encode`-only rows time pure encoding with `verified_pkts = 0`; [`r4_stage3_multi_isa_sr_ab.csv`](simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv) and [`r4_stage1_sfu_multistream.csv`](simulations/uep_eval/results/r4_stage1_sfu_multistream.csv)). Self-reciprocal `SR4`/`SR6` polynomial constant-sharing and paired-vector SIMD recurrence scheduling are credited to **Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`**.
 
 **1-Core Multi-ISA UEP Encode Offered Media Throughput (`GB/s`, Mean ± 95% CI, `L1_L2_warm`):**
 
@@ -493,7 +493,7 @@ Measured through the public `libserval.so` C99 ABI (`W = 128`, `packet_bytes = 1
 | **`GF8_SR_COHORT` (`SR4`, 4-parity)** | **12.39 ± 0.13** | **10.00 ± 0.11** | **9.94 ± 0.14** | 6.24 ± 0.05 | 4.09 ± 0.02 | **0.883 ± 0.002** | `162.8 / 382.9 KiB` |
 | **`GF8_NORM_CAUCHY` (H-First Schur)** | 9.56 ± 0.12 | 9.14 ± 0.14 | 9.07 ± 0.10 | **6.79 ± 0.06** | **4.25 ± 0.22** | 0.827 ± 0.002 | `158.1 / 382.9 KiB` |
 | **`GF8_SR_COHORT` (`SR6`, 6-parity)** | 7.60 ± 0.08 | 6.39 ± 0.06 | 6.38 ± 0.07 | 4.97 ± 0.04 | 3.49 ± 0.02 | 0.651 ± 0.004 | `165.2 / 382.9 KiB` |
-| **`UEP_3TIER_EGS` (`GF(2^32)` Cauchy)** | 3.75 ± 0.03 | 3.04 ± 0.10 | 3.12 ± 0.08 | 2.45 ± 0.02 | 1.69 ± 0.01 | 0.393 ± 0.001 | `166.1 / 401.0 KiB` |
+| **`UEP_2TIER_EGS` (`GF(2^32)` Cauchy)** | 3.75 ± 0.03 | 3.04 ± 0.10 | 3.12 ± 0.08 | 2.45 ± 0.02 | 1.69 ± 0.01 | 0.393 ± 0.001 | `166.1 / 401.0 KiB` |
 | **`GF16_CAUCHY` (`GF(2^16)` Cauchy)** | 3.19 ± 0.03 | 3.01 ± 0.01 | 3.02 ± 0.01 | 2.61 ± 0.01 | 1.99 ± 0.03 | 0.572 ± 0.001 | `166.1 / 401.0 KiB` |
 
 **1–16 Core Multi-Stream Encode, Decode & True Decode-to-Re-Encode SFU Relay (`AVX-512+GFNI`, Mean `GB/s`):**
@@ -502,9 +502,9 @@ Measured through the public `libserval.so` C99 ABI (`W = 128`, `packet_bytes = 1
 |---|---|---:|---:|---:|---:|---:|---:|
 | **`GF8_SR_COHORT` (`SR4`) Encode** | `L1_L2_warm` (`1×`) | **11.96** | **17.02** | **34.19** | **68.07** | **127.28 ± 4.64** (`161.39`) | `1.66 / 2.45 us` |
 | **`GF8_NORM_CAUCHY` Encode** | `L1_L2_warm` (`1×`) | 9.37 | 12.83 | 25.72 | 50.92 | **96.85 ± 2.29** (`123.03`) | `2.13 / 4.07 us` |
-| **`UEP_3TIER_EGS` (`GF32`) Encode** | `L1_L2_warm` (`1×`) | 3.15 | 4.17 | 8.46 | 16.72 | **31.96 ± 1.22** (`40.18`) | `5.43 / 10.22 us` |
+| **`UEP_2TIER_EGS` (`GF32`) Encode** | `L1_L2_warm` (`1×`) | 3.15 | 4.17 | 8.46 | 16.72 | **31.96 ± 1.22** (`40.18`) | `5.43 / 10.22 us` |
 | **`GF8_SR_COHORT` (`SR4`) Encode** | `Cold_SFU_32x` (`32×` = `512` streams) | 4.25 | 7.61 | 14.00 | 22.68 | **38.87 ± 4.50** (`47.58`) | `3.16 / 7.98 us` |
-| **`GF8_NORM_CAUCHY` Decode** *(15% loss)* | `Cold_SFU_32x` (`32×` = `512` streams) | 1.91 | — | — | — | **25.37 ± 0.80** (`27.64`) | `10.66 / 35.10 us` |
+| **`GF8_NORM_CAUCHY` Decode** *(3/24 pkts, ~15.1% byte loss)* | `Cold_SFU_32x` (`32×` = `512` streams) | 1.91 | — | — | — | **25.37 ± 0.80** (`27.64`) | `10.66 / 35.10 us` |
 | **`GF8_NORM_CAUCHY` SFU Relay** *(Dec→Enc)* | `L1_L2_warm` (`1×`) | 1.36 | 2.63 | 5.40 | 10.23 | **22.01 ± 1.21** (`25.89`) | `9.65 / 18.99 us` |
 | **`GF8_SR_COHORT` (`SR4`) SFU Relay** *(Dec→Enc)* | `Cold_SFU_32x` (`32×` = `512` streams) | 1.62 | 2.07 | 4.75 | 7.70 | **13.96 ± 0.38** (`17.36`) | `14.26 / 40.46 us` |
 
@@ -537,7 +537,7 @@ No single erasure code dominates every point in the `(W, S, loss, latency, stand
 - **Primitive RS `0x11D` Base-Field Tower & Provenance:** The current repository uses the standard primitive Reed–Solomon **`0x11D`** ($`x^8 + x^4 + x^3 + x^2 + 1`$, generator `0x02`, Cantor-8 basis `{0x01, 0xD7, 0x4E, 0x0A, 0xC5, 0x48, 0x09, 0xFA}`, tower constants `alpha = 0x20`, `beta = 0x2000`, `gamma = 0x20000000`) across Serval v1 and Serval v2 (`R4`/`M2-DEC`/`STREAM_UEP`/`T32`/`T64`). Planar GFNI constant products use `VGF2P8AFFINEQB` directly over `0x11D` while dynamic GFNI products/inversions conjugate via the self-inverse Pascal involution `T = 0xFFAACC88F0A0C080`. ARM64 NEON uses deferred 2-step `0x1D` `PMULL.P8` reduction (cross-compiled and audited for `ARMv8.0-A`, `neoverse-v2` GB300, and `apple-m3`). Serval v2 streaming sweeps (§5) were measured directly on `0x11D` (`70152fc`, `0.997×` median parity vs. `0x11B`), while archived v1 streaming CSVs (§2–§4) come from the pre-migration `0x11B` idle-host sweeps (`4718188`/`f357118`).
 - **Compact v1 Streaming Wire Framing (Additive):** v1 repair headers shrink from 32 B to 8–14 B (`M2-Var`: 8 B GF16 / 9 B GF32 while `win_start < 2^32`), `StreamShortFrame` (2–9 B source, 6–8 B short GF16 repair for active span `≤ 256` and `win_start < 2^32`), and authenticated-transport-only `6/7 B` `M2-R` and `2 B / 5–7 B` `StreamRelativeFrame`. All goodput figures above count payload bytes only.
 - **Repair Padding & Frozen-Window Period:** Choosing `S` as a multiple of 4 (or even, for v1 GF16) gives 0-byte repair padding. A frozen GF16 window yields up to `32,768` distinct repairs before repeating (`StreamParityField::GF32` allows `8,388,608`).
-- **`107`-Export Pure-Streaming C99 ABI & Fuzzing / Sanitizer Verification:** [`include/serval/serval_c.h`](include/serval/serval_c.h) exposes **`107`** `SERVAL_C_API` functions (`16` common/ISA/thread-pool + `67` v1 streaming + `24` v2 streaming exports across `SERVAL_WIRE_V2_STREAM_R4`, `STREAM_T32`, `STREAM_UEP`, and experimental `STREAM_T64`); self-contained Python 3.9+, Rust 1.75+, and Go 1.21+ bindings under `bindings/{python,rust,go}/` wrap both v1 streaming and v2 `R4`/`R6`/`T32`/`STREAM_UEP`, while C99/C++20 callers invoke all `107` exports directly. `tests/audit_isa.py` verifies the exact `107`-symbol `@@SERVAL_1.0` export manifest, baseline ISA purity, ARM64 NEON portability, and Hooks-OFF symbol isolation. Four Clang-20 `libFuzzer` targets (`fuzz_headers`, `fuzz_stream`, `fuzz_v2_stream`, `fuzz_c_api`; see [fuzz/README.md](fuzz/README.md)) plus GCC/Clang Release, ASan+UBSan+LSan, and TSan suites verify memory safety and zero data races.
+- **`107`-Export Pure-Streaming C99 ABI & Fuzzing / Sanitizer Verification:** [`include/serval/serval_c.h`](include/serval/serval_c.h) exposes **`107`** `SERVAL_C_API` functions (`16` common/ISA/thread-pool + `67` v1 streaming + `24` v2 streaming exports across `SERVAL_WIRE_V2_STREAM_R4`, `STREAM_T32`, `STREAM_UEP`, and experimental `STREAM_T64`); self-contained Python 3.9+, Rust 1.77+, and Go 1.22+ bindings under `bindings/{python,rust,go}/` wrap both v1 streaming and v2 `R4`/`R6`/`T32`/`STREAM_UEP`, while C99/C++20 callers invoke all `107` exports directly. `tests/audit_isa.py` verifies the exact `107`-symbol `@@SERVAL_1.0` export manifest, baseline ISA purity, ARM64 NEON portability, and Hooks-OFF symbol isolation. Four Clang-20 `libFuzzer` targets (`fuzz_headers`, `fuzz_stream`, `fuzz_v2_stream`, `fuzz_c_api`; see [fuzz/README.md](fuzz/README.md)) plus GCC/Clang Release, ASan+UBSan+LSan, and TSan suites verify memory safety and zero data races.
 
 ---
 

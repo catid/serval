@@ -1,6 +1,6 @@
 // Package serval provides safe, idiomatic Go cgo bindings for Serval (SERVAL_1.0, 107 C99 exports):
 //   - v1 Mode 2: Zero-delay causal sliding-window streaming FEC (GF16/GF32, 1T/MT, compact framing)
-//   - v2 Stream: Linear-window R4/R4_D5/R6_ORTHO (M2-DEC) and 67-byte tiny burst T32 streaming FEC
+//   - v2 Stream: Linear-window R4/R4_D5/R6_ORTHO (M2-DEC), 67-byte tiny burst T32, and STREAM_UEP streaming FEC
 package serval
 
 //go:generate ./build_native.sh
@@ -103,10 +103,33 @@ func SetForcedISA(i ISA) error        { return checkStatus(C.serval_set_forced_i
 func ClearForcedISA()                 { C.serval_clear_forced_isa() }
 func HasForcedISA() bool              { return C.serval_has_forced_isa() != 0 }
 
-// ThreadPool is a reusable, intrusively reference-counted worker pool safe across goroutines.
-type ThreadPool struct {
+type threadPoolState struct {
 	mu  sync.RWMutex
 	raw *C.serval_thread_pool_t
+}
+
+func (st *threadPoolState) close() error {
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.raw == nil {
+		return nil
+	}
+	rc := C.serval_thread_pool_destroy(st.raw)
+	if rc == C.SERVAL_STATUS_OK {
+		runtime.SetFinalizer(st, nil)
+		st.raw = nil
+	}
+	return checkStatus(rc)
+}
+
+// ThreadPool is a reusable, intrusively reference-counted worker pool safe across goroutines.
+// Native ownership, synchronization, and GC finalization live in a shared heap state so
+// shallow value copies never double-free or race on Close.
+type ThreadPool struct {
+	st *threadPoolState
 }
 
 // NewThreadPool creates a shared thread pool (0/1 = 1T; 2..128 = MT).
@@ -115,39 +138,30 @@ func NewThreadPool(numThreads uint32) (*ThreadPool, error) {
 	if err := checkStatus(C.serval_thread_pool_create(C.uint32_t(numThreads), &raw)); err != nil {
 		return nil, err
 	}
-	p := &ThreadPool{raw: raw}
-	runtime.SetFinalizer(p, (*ThreadPool).Close)
-	return p, nil
+	st := &threadPoolState{raw: raw}
+	runtime.SetFinalizer(st, (*threadPoolState).close)
+	return &ThreadPool{st: st}, nil
 }
 
 // Close releases this reference to the thread pool. Attached handles retain their own reference.
 func (p *ThreadPool) Close() error {
-	if p == nil {
+	if p == nil || p.st == nil {
 		return nil
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.raw == nil {
-		return nil
-	}
-	rc := C.serval_thread_pool_destroy(p.raw)
-	if rc == C.SERVAL_STATUS_OK {
-		runtime.SetFinalizer(p, nil)
-		p.raw = nil
-	}
-	return checkStatus(rc)
+	return p.st.close()
 }
 
 func (p *ThreadPool) NumThreads() uint32 {
-	if p == nil {
+	if p == nil || p.st == nil {
 		return 0
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	st := p.st
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	if st.raw == nil {
 		return 0
 	}
-	n := uint32(C.serval_thread_pool_num_threads(p.raw))
-	runtime.KeepAlive(p)
+	n := uint32(C.serval_thread_pool_num_threads(st.raw))
+	runtime.KeepAlive(st)
 	return n
 }

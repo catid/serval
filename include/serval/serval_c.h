@@ -863,7 +863,10 @@ enum {
     SERVAL_UEP_TIER_LOW  = 2u  /* Discardable enhancement temporal layer (L2) / non-ref B-frames */
 };
 
-/* Per-repair scope & protection directives for SERVAL_WIRE_V2_STREAM_UEP */
+/* Per-repair scope & protection directives for SERVAL_WIRE_V2_STREAM_UEP.
+ * Note: When a HIGH / HIGH+MID / custom_span / qwire_cap eligibility filter matches
+ * zero active packets in the causal window, the encoder falls back to covering all
+ * active packets in the selected span (marking hdr_mode bit 3 = 0x08). */
 typedef uint32_t serval_uep_directive_t;
 enum {
     SERVAL_UEP_DIRECTIVE_DEFAULT          = 0u, /* Law default tier schedule */
