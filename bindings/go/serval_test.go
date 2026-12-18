@@ -700,3 +700,77 @@ func TestGoLifecycleHardeningConcurrencyCallbackAndBounds(t *testing.T) {
 		t.Fatal("StreamDecoder with non-capturing RecoverCallback was NOT finalized by GC (cgo.Handle cycle!)")
 	}
 }
+
+func TestCallbackOwnerSentinelAndPanickingHookCleanup(t *testing.T) {
+	cfg := DefaultStreamConfig()
+	cfg.PacketBytes = 64
+	cfg.WindowSize = 16
+
+	enc, err := NewStreamEncoder(cfg)
+	if err != nil {
+		t.Fatalf("NewStreamEncoder: %v", err)
+	}
+	defer enc.Close()
+
+	dec, err := NewStreamDecoder(cfg)
+	if err != nil {
+		t.Fatalf("NewStreamDecoder: %v", err)
+	}
+	defer dec.Close()
+
+	// (1) R42-P1-4a: Negative/zero sentinel owner IDs (-1, 0) must NEVER match isCallbackOwner().
+	dec.st.cbGID.Store(-1)
+	if dec.st.isCallbackOwner() {
+		t.Fatalf("isCallbackOwner matched -1 parse-failure sentinel")
+	}
+	dec.st.cbGID.Store(0)
+	if dec.st.isCallbackOwner() {
+		t.Fatalf("isCallbackOwner matched 0 idle sentinel")
+	}
+
+	// (2) R42-P1-4b: Even if SetCallbackPanicHandler hook itself panics, exitCallback MUST still run
+	//     (restoring cbDepth == 0 and cbGID == 0) and the panic MUST NOT unwind across cgo!
+	hookCalled := false
+	SetCallbackPanicHandler(func(r any) {
+		hookCalled = true
+		panic("nested-panic-inside-hook")
+	})
+	defer SetCallbackPanicHandler(func(any) {})
+
+	if err := dec.SetRecoverCallback(func(seq uint64, payload []byte) {
+		panic("primary-callback-panic")
+	}); err != nil {
+		t.Fatalf("SetRecoverCallback: %v", err)
+	}
+
+	p0 := make([]byte, 64)
+	p1 := make([]byte, 64)
+	p0[0] = 0x11
+	p1[0] = 0x22
+	if err := enc.AddSourcePacket(0, p0); err != nil {
+		t.Fatalf("enc.AddSourcePacket(0): %v", err)
+	}
+	if err := enc.AddSourcePacket(1, p1); err != nil {
+		t.Fatalf("enc.AddSourcePacket(1): %v", err)
+	}
+	if err := dec.AddSourcePacket(0, p0); err != nil {
+		t.Fatalf("dec.AddSourcePacket(0): %v", err)
+	}
+	hdr, rep, err := enc.EmitRepair()
+	if err != nil {
+		t.Fatalf("enc.EmitRepair: %v", err)
+	}
+	if err := dec.AddRepairPacket(hdr, rep); err != nil {
+		t.Fatalf("dec.AddRepairPacket: %v", err)
+	}
+	if !hookCalled {
+		t.Fatalf("expected callbackPanicHook to be invoked")
+	}
+	if dec.st.cbDepth != 0 || dec.st.cbGID.Load() != 0 {
+		t.Fatalf("stale callback state after panicking hook: cbDepth=%d cbGID=%d", dec.st.cbDepth, dec.st.cbGID.Load())
+	}
+	// Subsequent normal operations on dec must still acquire opMu and succeed cleanly!
+	if err := dec.Reset(&cfg); err != nil {
+		t.Fatalf("dec.Reset after panicking hook failed: %v", err)
+	}
+}

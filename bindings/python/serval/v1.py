@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import operator
 import threading
 import types
 from dataclasses import dataclass
@@ -461,18 +462,20 @@ class StreamEncoder(_NonCopyableHandle):
             return hdr, bytes(buf)
 
     def emit_repair_batch(self, count: int) -> tuple[list[RepairHeader], list[bytes]]:
-        if count <= 0:
+        count_i = operator.index(count)
+        if count_i <= 0:
             return [], []
         with self._lock:
-            wire = self.repair_wire_bytes
-            bufs = [(ctypes.c_uint8 * wire)() for _ in range(count)]
-            ptrs = (ctypes.c_void_p * count)(*(ctypes.addressof(b) for b in bufs))
-            caps = (ctypes.c_size_t * count)(*([wire] * count))
-            hdrs = (ServalStreamRepairHeader * count)()
+            raw_ptr = self._ptr()
+            wire = int(_LIB.serval_stream_encoder_repair_wire_bytes(raw_ptr))
+            bufs = [(ctypes.c_uint8 * wire)() for _ in range(count_i)]
+            ptrs = (ctypes.c_void_p * count_i)(*(ctypes.addressof(b) for b in bufs))
+            caps = (ctypes.c_size_t * count_i)(*([wire] * count_i))
+            hdrs = (ServalStreamRepairHeader * count_i)()
             _check(
-                _LIB.serval_stream_encoder_emit_repair_batch(self._ptr(), count, ptrs, caps, hdrs)
+                _LIB.serval_stream_encoder_emit_repair_batch(raw_ptr, count_i, ptrs, caps, hdrs)
             )
-        return [RepairHeader._from_c(hdrs[i]) for i in range(count)], [bytes(b) for b in bufs]
+        return [RepairHeader._from_c(hdrs[i]) for i in range(count_i)], [bytes(b) for b in bufs]
 
     def emit_repair_batch_contiguous(
         self, count: int, out_buf: bytearray | memoryview, row_stride: int = 0
@@ -627,12 +630,14 @@ class StreamDecoder(_NonCopyableHandle):
 
     @property
     def last_callback_error(self) -> Optional[BaseException]:
-        return self._pending_cb_exc
+        with self._lock:
+            return self._pending_cb_exc
 
     def pop_callback_error(self) -> Optional[BaseException]:
-        exc = self._pending_cb_exc
-        self._pending_cb_exc = None
-        return exc
+        with self._lock:
+            exc = self._pending_cb_exc
+            self._pending_cb_exc = None
+            return exc
 
     def reset(self, config: Optional[StreamConfig] = None) -> None:
         c = config._to_c() if config is not None else None

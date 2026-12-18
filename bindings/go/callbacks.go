@@ -53,29 +53,33 @@ func currentGoroutineID() int64 {
 	return id
 }
 
+func invokeCallbackPanicHookSafely(r any) {
+	defer func() {
+		_ = recover()
+	}()
+	if hook, ok := callbackPanicHook.Load().(func(any)); ok && hook != nil {
+		hook(r)
+	}
+}
+
 //export servalGoRecoverCallback
 func servalGoRecoverCallback(handleID C.uintptr_t, seq C.uint64_t, data *C.uint8_t, packetBytes C.size_t) {
-	var st *decoderState
-	var prevGID int64
-	defer func() {
-		if r := recover(); r != nil {
-			if hook, ok := callbackPanicHook.Load().(func(any)); ok && hook != nil {
-				hook(r)
-			}
-		}
-		if st != nil {
-			st.exitCallback(prevGID)
-		}
-	}()
 	h := cgo.Handle(handleID)
 	entry, ok := h.Value().(*callbackEntry)
 	if !ok || entry == nil || entry.cb == nil || data == nil {
 		return
 	}
-	st = entry.st
+	st := entry.st
+	var prevGID int64
 	if st != nil {
 		prevGID = st.enterCallback()
+		defer st.exitCallback(prevGID)
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			invokeCallbackPanicHookSafely(r)
+		}
+	}()
 	payload := unsafe.Slice((*byte)(unsafe.Pointer(data)), int(packetBytes))
 	entry.cb(uint64(seq), payload)
 }

@@ -324,8 +324,12 @@ def main() -> int:
             raise RuntimeError(f"Exact 4W<=5M violation on {r['arm_id']} {r['trace_id']}")
 
     all_rows = s1_rows + s2_rows
-    git_sha = s2_rows[0].get("git_sha", "unknown") if s2_rows else "unknown"
-    bin_sha = s2_rows[0].get("bin_sha256", "unavailable") if s2_rows else "unavailable"
+    git_shas = sorted({r.get("git_sha", "unknown") for r in all_rows})
+    bin_shas = sorted({r.get("bin_sha256", "unavailable") for r in all_rows})
+    if len(git_shas) != 1 or len(bin_shas) != 1 or git_shas[0] in ("", "unknown") or bin_shas[0] in ("", "unavailable"):
+        raise RuntimeError(f"Mismatched or missing Stage-1/Stage-2 provenance: git_shas={git_shas}, bin_shas={bin_shas}")
+    git_sha = git_shas[0]
+    bin_sha = bin_shas[0]
 
     grouped: Dict[Tuple[str, str, str], List[Dict[str, str]]] = defaultdict(list)
     for r in all_rows:
@@ -361,6 +365,8 @@ def main() -> int:
                 "freeze_pct": round(statistics.mean(float(r["freeze_pct"]) for r in rows), 3),
                 "pli_per_min": round(statistics.mean(float(r["pli_per_min"]) for r in rows), 2),
                 "nack_sent": sum(int(r["nack_sent"]) for r in rows),
+                "retx_sent": sum(int(r.get("retx_sent", "0")) for r in rows),
+                "retx_wire_bytes": sum(int(r.get("retx_wire_bytes", "0")) for r in rows),
                 "libserval_verified_pkts": sum(int(r["libserval_verified_pkts"]) for r in rows),
                 "sim_verified_pkts": sum(int(r["sim_verified_pkts"]) for r in rows),
                 "capacity_exceeded": sum(int(r.get("capacity_exceeded", "0")) for r in rows),

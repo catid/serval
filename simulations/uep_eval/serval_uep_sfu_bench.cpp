@@ -52,19 +52,35 @@ namespace {
 
 std::string compute_self_binary_sha256() {
     std::ifstream f("/proc/self/exe", std::ios::binary);
-    if (!f) return "unavailable";
+    if (!f) {
+        std::fprintf(stderr, "[FATAL] Failed to open /proc/self/exe for provenance hashing\n");
+        std::abort();
+    }
     std::vector<uint8_t> msg((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (msg.empty()) return "unavailable";
+    if (msg.empty()) {
+        std::fprintf(stderr, "[FATAL] Empty /proc/self/exe during provenance hashing\n");
+        std::abort();
+    }
 #if defined(__linux__)
     Dl_info dli{};
-    if (dladdr(reinterpret_cast<const void*>(&serval_abi_version), &dli) != 0 &&
-        dli.dli_fname != nullptr) {
-        std::ifstream sf(dli.dli_fname, std::ios::binary);
-        if (sf) {
-            static constexpr char kSep[] = "::libserval.so::";
-            msg.insert(msg.end(), kSep, kSep + sizeof(kSep) - 1u);
-            msg.insert(msg.end(), std::istreambuf_iterator<char>(sf), std::istreambuf_iterator<char>());
-        }
+    if (dladdr(reinterpret_cast<const void*>(&serval_abi_version), &dli) == 0 ||
+        dli.dli_fname == nullptr) {
+        std::fprintf(stderr, "[FATAL] dladdr(&serval_abi_version) failed for shared provenance hashing\n");
+        std::abort();
+    }
+    std::ifstream sf(dli.dli_fname, std::ios::binary);
+    if (!sf) {
+        std::fprintf(stderr, "[FATAL] Failed to open linked %s for provenance hashing\n", dli.dli_fname);
+        std::abort();
+    }
+    const size_t before_lib = msg.size();
+    static constexpr char kSep[] = "::libserval.so::";
+    msg.resize(before_lib + (sizeof(kSep) - 1u));
+    std::memcpy(msg.data() + before_lib, kSep, sizeof(kSep) - 1u);
+    msg.insert(msg.end(), std::istreambuf_iterator<char>(sf), std::istreambuf_iterator<char>());
+    if (msg.size() <= before_lib + sizeof(kSep) - 1u) {
+        std::fprintf(stderr, "[FATAL] Linked %s read 0 bytes during provenance hashing\n", dli.dli_fname);
+        std::abort();
     }
 #endif
 

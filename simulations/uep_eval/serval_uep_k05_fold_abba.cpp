@@ -555,6 +555,7 @@ __attribute__((noinline, target("avx512f,avx512bw,avx512vl,gfni"))) void legacy_
 
 void dispatch_legacy_fold(serval::IsaLevel isa, uint8_t* class_base, uint32_t d,
                           const uint8_t* rho_pows, size_t coded_bytes) noexcept {
+    (void)isa;
 #if defined(__x86_64__)
     switch (isa) {
         case serval::IsaLevel::Avx512Gfni: legacy_fold_avx512_gfni(class_base, d, rho_pows, coded_bytes); return;

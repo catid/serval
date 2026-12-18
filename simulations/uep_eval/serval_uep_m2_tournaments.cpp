@@ -73,6 +73,14 @@ std::atomic<bool> g_track_a_timed_region{false};
 std::atomic<uint64_t> g_track_a_timed_allocs{0};
 }  // namespace
 
+#if defined(__SANITIZE_THREAD__)
+#define SERVAL_UEP_HAS_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define SERVAL_UEP_HAS_TSAN 1
+#endif
+#endif
+#if !defined(SERVAL_UEP_HAS_TSAN)
 void* operator new(std::size_t sz) {
     if (g_track_a_timed_region.load(std::memory_order_relaxed)) {
         g_track_a_timed_allocs.fetch_add(1u, std::memory_order_relaxed);
@@ -105,6 +113,7 @@ void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+#endif
 
 namespace {
 
@@ -1815,16 +1824,17 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
                 }
             }
 
-            // Cross-check ALL 7 candidate solvers against D-1 (exact ok==ref_ok + memcmp==0 with 0xDE poisoning!)
-            for (int d = 2; d <= 8; ++d) {
+            // Cross-check ALL 8 candidate solvers (incl. separate-TU D2_Control_B_AA_Check!) against D-1!
+            for (int d = 2; d <= 9; ++d) {
                 std::memset(arena->out_slots, 0xDE, sizeof(arena->out_slots));
                 bool ok = false;
                 if (d == 2) ok = solve_d2_virtual_perm_rref(prob, *arena);
-                else if (d == 3) ok = solve_d3_schur_complement(prob, *arena);
-                else if (d == 4) ok = solve_d3_incremental_schur(prob, *arena);
-                else if (d == 5) ok = solve_d4_krylov_wiedemann(prob, *arena);
-                else if (d == 6) ok = solve_d4_wiedemann_bm(prob, *arena);
-                else if (d == 7) ok = solve_d5_direct_cauchy(prob, *arena);
+                else if (d == 3) ok = solve_d2_virtual_perm_rref_control_b(prob, *arena);
+                else if (d == 4) ok = solve_d3_schur_complement(prob, *arena);
+                else if (d == 5) ok = solve_d3_incremental_schur(prob, *arena);
+                else if (d == 6) ok = solve_d4_krylov_wiedemann(prob, *arena);
+                else if (d == 7) ok = solve_d4_wiedemann_bm(prob, *arena);
+                else if (d == 8) ok = solve_d5_direct_cauchy(prob, *arena);
                 else ok = solve_d5_plus_lazy_hybrid(prob, *arena, unsealed);
                 if (ok != ref_ok) {
                     fuzz_fail.store(true, std::memory_order_relaxed);
@@ -1936,7 +1946,7 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
                      static_cast<unsigned long long>(corrupt_reject_ok.load()));
         std::exit(1);
     }
-    std::printf("[Track M2-A] PASS: %llu / 100,000 Cartesian windows (0..16 erasures, M1 & Cauchy) + %llu / 2,000 C99 GF32/M1 corrupted-body recovery checks verified across all 8 solvers "
+    std::printf("[Track M2-A] PASS: %llu / 100,000 Cartesian windows (0..16 erasures, M1 & Cauchy) + %llu / 2,000 C99 GF32/M1 corrupted-body recovery checks verified across all 9 solvers (incl. separate-TU D2_Control_B) "
                 "(incl. %llu partial-support non-Cauchy staircase witnesses rejected identically)!\n",
                 static_cast<unsigned long long>(actual_fuzz_passed),
                 static_cast<unsigned long long>(corrupt_reject_ok.load()),
@@ -1975,9 +1985,9 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
 
     std::ofstream out(out_csv_path);
     out << "decoder,regime,n_cols,n_erased,var_len,unsealed,p50_us,p99_us,"
-           "dec_1t_offered_GBps,dec_1t_ci95_GBps,dec_1t_recovered_GBps,"
-           "sfu_16t_offered_GBps,sfu_16t_ci95_GBps,sfu_16t_recovered_GBps,"
-           "arena_bytes,early_h_events,borrow_or_fallback_events,fuzz_pass_count,aa_1t_delta_pct,aa_16t_delta_pct,git_sha,bin_sha256\n";
+           "dec_1t_offered_GBps,dec_1t_mean_GBps,dec_1t_ci95_GBps,dec_1t_recovered_GBps,"
+           "sfu_16t_offered_GBps,sfu_16t_mean_GBps,sfu_16t_ci95_GBps,sfu_16t_recovered_GBps,"
+           "arena_bytes,alloc_arena_bytes,early_h_events,borrow_or_fallback_events,fuzz_pass_count,aa_1t_delta_pct,aa_16t_delta_pct,git_sha,bin_sha256\n";
 
     std::vector<std::unique_ptr<DecArena>> thread_arenas(16u);
     (void)pool.run_timed(16u, [&](uint32_t tid) {
@@ -2157,20 +2167,25 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
 
         for (int a = 0; a < kNumArms; ++a) {
             const double med_1t = median_of(samples_1t[a]);
+            const double mean_1t = std::accumulate(samples_1t[a].begin(), samples_1t[a].end(), 0.0) /
+                                   static_cast<double>(samples_1t[a].size());
             const double ci_1t = ci95_halfwidth(samples_1t[a]);
             const double med_16t = median_of(samples_16t[a]);
+            const double mean_16t = std::accumulate(samples_16t[a].begin(), samples_16t[a].end(), 0.0) /
+                                    static_cast<double>(samples_16t[a].size());
             const double ci_16t = ci95_halfwidth(samples_16t[a]);
             const double rec_ratio = avg_erased_bytes / std::max(1.0, avg_cohort_bytes);
+            const size_t alloc_arena_b = sizeof(DecArena);
             const size_t arena_b = (a == 5 || a == 6)
-                                       ? sizeof(DecArena)
-                                       : (sizeof(DecArena) - sizeof(thread_arenas[0]->kry_rhs) -
+                                       ? alloc_arena_b
+                                       : (alloc_arena_b - sizeof(thread_arenas[0]->kry_rhs) -
                                           sizeof(thread_arenas[0]->kry_mat) - sizeof(thread_arenas[0]->kry_elim));
             out << dec_names[a] << "," << rg.name << "," << rg.n_cols << "," << rg.n_er << ","
                 << (rg.var_len ? 1 : 0) << "," << (rg.unsealed ? 1 : 0) << ","
                 << lat_us[a][kLatSamples / 2u] << "," << lat_us[a][static_cast<size_t>(kLatSamples * 0.99)] << ","
-                << med_1t << "," << ci_1t << "," << (med_1t * rec_ratio) << ","
-                << med_16t << "," << ci_16t << "," << (med_16t * rec_ratio) << ","
-                << arena_b << "," << early_h_cnt[a] << "," << fb_cnt[a] << ","
+                << med_1t << "," << mean_1t << "," << ci_1t << "," << (med_1t * rec_ratio) << ","
+                << med_16t << "," << mean_16t << "," << ci_16t << "," << (med_16t * rec_ratio) << ","
+                << arena_b << "," << alloc_arena_b << "," << early_h_cnt[a] << "," << fb_cnt[a] << ","
                 << actual_fuzz_passed << "," << aa_1t_pct << "," << aa_16t_pct << ","
                 << SERVAL_GIT_SHA << "," << bin_sha << "\n";
         }
@@ -3538,7 +3553,8 @@ void run_track_c_priority_map_tournament(
     out << "scheme,wire_bytes_per_rep,n_cohort,surviving_reps,interleaved_rec_pct,contiguous_rec_pct,"
            "decode_ns,desync_trials_executed,raw_desync_fa_pct,crc16_epoch8_desync_fa_pct,crc16_epoch32_desync_fa_pct,"
            "prod_16b_any_ep_hdr_accept_pct,prod_16b_same_ep8_hdr_accept_pct,"
-           "prod_16b_any_ep_fa_pct,prod_16b_same_ep8_fa_pct,git_sha,bin_sha256\n";
+           "prod_16b_any_ep_fa_pct,prod_16b_same_ep8_fa_pct,"
+           "prod_16b_any_ep_corrupt_pop_pct,prod_16b_same_ep8_corrupt_pop_pct,git_sha,bin_sha256\n";
 
     const char* scheme_names[6] = {
         "PM0_Contiguous_2B",
@@ -3593,10 +3609,14 @@ void run_track_c_priority_map_tournament(
         uint64_t prod16_same_ep8_hdr_acc;
         uint64_t prod16_any_fa;
         uint64_t prod16_same_ep8_fa;
+        uint64_t prod16_any_corrupt_pop;
+        uint64_t prod16_same_ep8_corrupt_pop;
         double prod16_any_hdr_accept_pct;
         double prod16_same_ep8_hdr_accept_pct;
         double prod16_any_fa_pct;
         double prod16_same_ep8_fa_pct;
+        double prod16_any_corrupt_pop_pct;
+        double prod16_same_ep8_corrupt_pop_pct;
     };
 
     std::vector<CellRow> rows(6u * 5u * 3u);
@@ -3607,7 +3627,7 @@ void run_track_c_priority_map_tournament(
 
         // Allocate one real production UEP decoder per worker thread (`SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY`,
         // `W=256`, `packet_bytes=64`) so EVERY desync header check runs through compiled `uep_decoder_add_repair`!
-        serval_v2_options_t do_opts{};
+        serval_v2_options_t do_opts{}, eo_solve{}, do_solve{};
         if (serval_stream_v2_config_default(&do_opts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK) std::exit(1);
         do_opts.role = SERVAL_V2_ROLE_DECODER;
         do_opts.w = 256u;
@@ -3617,12 +3637,127 @@ void run_track_c_priority_map_tournament(
         do_opts.v_max = 256u;
         do_opts.reorder_capacity = 16u;
         do_opts.session_epoch = 0x2026121700000000ULL;
-        size_t dws = 0u;
-        if (serval_stream_v2_decoder_workspace_bytes(&do_opts, &dws) != SERVAL_STATUS_OK) std::exit(1);
+
+        eo_solve = do_opts;
+        eo_solve.role = SERVAL_V2_ROLE_ENCODER;
+        eo_solve.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+        do_solve = do_opts;
+        do_solve.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+
+        size_t dws = 0u, ews_solve = 0u, dws_solve = 0u;
+        if (serval_stream_v2_decoder_workspace_bytes(&do_opts, &dws) != SERVAL_STATUS_OK ||
+            serval_stream_v2_encoder_workspace_bytes(&eo_solve, &ews_solve) != SERVAL_STATUS_OK ||
+            serval_stream_v2_decoder_workspace_bytes(&do_solve, &dws_solve) != SERVAL_STATUS_OK) {
+            std::exit(1);
+        }
         void* dbuf = std::aligned_alloc(64u, ((dws + 63u) / 64u) * 64u);
+        void* ebuf_a = std::aligned_alloc(64u, ((ews_solve + 63u) / 64u) * 64u);
+        void* ebuf_b = std::aligned_alloc(64u, ((ews_solve + 63u) / 64u) * 64u);
+        void* dbuf_solve = std::aligned_alloc(64u, ((dws_solve + 63u) / 64u) * 64u);
         std::memset(dbuf, 0, dws);
+        std::memset(ebuf_a, 0, ews_solve);
+        std::memset(ebuf_b, 0, ews_solve);
+        std::memset(dbuf_solve, 0, dws_solve);
         serval_stream_v2_decoder_t* prod_dec = nullptr;
-        if (serval_stream_v2_decoder_create(&do_opts, dbuf, dws, &prod_dec) != SERVAL_STATUS_OK) std::exit(1);
+        serval_stream_v2_encoder_t* prod_enc_a = nullptr;
+        serval_stream_v2_encoder_t* prod_enc_b = nullptr;
+        serval_stream_v2_decoder_t* prod_solve_dec = nullptr;
+        if (serval_stream_v2_decoder_create(&do_opts, dbuf, dws, &prod_dec) != SERVAL_STATUS_OK ||
+            serval_stream_v2_encoder_create(&eo_solve, ebuf_a, ews_solve, &prod_enc_a) != SERVAL_STATUS_OK ||
+            serval_stream_v2_encoder_create(&eo_solve, ebuf_b, ews_solve, &prod_enc_b) != SERVAL_STATUS_OK ||
+            serval_stream_v2_decoder_create(&do_solve, dbuf_solve, dws_solve, &prod_solve_dec) != SERVAL_STATUS_OK) {
+            std::exit(1);
+        }
+
+        // Run a real missing-source (`erased` H-packets left unadded in prod_solve_dec!) end-to-end UEP encode+decode
+        // trial through compiled serval_stream_v2_encoder_emit_repair + serval_stream_v2_decoder_add_repair +
+        // serval_stream_v2_decoder_pop_recovered! Returns {all_in_session_recovered, any_silent_corrupt_pop}.
+        auto run_missing_source_prod_solve = [&](const Mask256& ma,
+                                                 const Mask256& mb,
+                                                 uint32_t n_c,
+                                                 uint32_t ks,
+                                                 uint64_t s_a,
+                                                 uint64_t s_b,
+                                                 bool inject_b) -> std::pair<bool, bool> {
+            if (serval_stream_v2_encoder_reset(prod_enc_a, s_a) != SERVAL_STATUS_OK ||
+                serval_stream_v2_encoder_reset(prod_enc_b, s_b) != SERVAL_STATUS_OK ||
+                serval_stream_v2_decoder_reset(prod_solve_dec, s_a) != SERVAL_STATUS_OK) {
+                std::exit(1);
+            }
+            const uint32_t win_base = 256u - n_c;
+            uint8_t pkts_a[256][12]{};
+            uint8_t pkts_b[256][12]{};
+            std::vector<uint32_t> h_seqs_a;
+            for (uint32_t s = 0u; s < 256u; ++s) {
+                const bool in_win = (s >= win_base);
+                const bool is_h_a = in_win && ma.get(s - win_base);
+                const bool is_h_b = in_win && mb.get(s - win_base);
+                pkts_a[s][0] = is_h_a ? 0u : 2u;
+                pkts_b[s][0] = is_h_b ? 0u : 2u;
+                for (uint32_t b = 1u; b < 12u; ++b) {
+                    pkts_a[s][b] = static_cast<uint8_t>((s * 37u + b * 17u + (s_a & 0xFFu)) & 0xFFu);
+                    pkts_b[s][b] = static_cast<uint8_t>((s * 53u + b * 29u + 0xA5u + (s_b & 0xFFu)) & 0xFFu);
+                }
+                if (is_h_a) h_seqs_a.push_back(s);
+                if (serval_stream_v2_encoder_add_source(prod_enc_a, s, pkts_a[s], 12u) != SERVAL_STATUS_OK ||
+                    serval_stream_v2_encoder_add_source(prod_enc_b, s, pkts_b[s], 12u) != SERVAL_STATUS_OK) {
+                    std::exit(1);
+                }
+            }
+            const uint32_t n_erase = std::min<uint32_t>(ks, static_cast<uint32_t>(h_seqs_a.size()));
+            const size_t erase_off = h_seqs_a.size() - n_erase;
+            for (uint32_t s = 0u; s < 256u; ++s) {
+                bool erased = false;
+                for (uint32_t e = 0u; e < n_erase; ++e) {
+                    if (h_seqs_a[erase_off + e] == s) { erased = true; break; }
+                }
+                if (!erased) {
+                    if (serval_stream_v2_decoder_add_source(prod_solve_dec, s, pkts_a[s], 12u) != SERVAL_STATUS_OK) {
+                        std::exit(1);
+                    }
+                }
+            }
+            const uint8_t cspan = (n_c == 256u) ? 0u : static_cast<uint8_t>(n_c);
+            for (uint32_t r = 0u; r < ks; ++r) {
+                const bool use_b = inject_b && ((ks == 1u) ? true : (r >= 1u));
+                const uint64_t enc_ord =
+                    (5ULL << 56u) | (static_cast<uint64_t>(cspan) << 48u) | static_cast<uint64_t>(r);
+                uint8_t wbuf[64]{};
+                size_t wlen = 0u;
+                if (serval_stream_v2_encoder_emit_repair(
+                        use_b ? prod_enc_b : prod_enc_a, enc_ord, wbuf, sizeof(wbuf), &wlen) != SERVAL_STATUS_OK) {
+                    std::exit(1);
+                }
+                const serval_status_t dst =
+                    serval_stream_v2_decoder_add_repair(prod_solve_dec, r, 255ULL, wbuf, wlen);
+                if (!inject_b) {
+                    if (dst != SERVAL_STATUS_OK && dst != SERVAL_STATUS_DEPENDENT_REPAIR) {
+                        std::exit(1);
+                    }
+                } else {
+                    if (dst != SERVAL_STATUS_OK &&
+                        dst != SERVAL_STATUS_DEPENDENT_REPAIR &&
+                        dst != SERVAL_STATUS_INCONSISTENT_EQUATION &&
+                        dst != SERVAL_STATUS_INVALID_ARGUMENT) {
+                        std::exit(1);
+                    }
+                }
+            }
+            uint64_t pseq = 0u;
+            size_t plen_out = 0u;
+            uint8_t pout[64]{};
+            uint32_t exact_rec = 0u;
+            bool silent_corrupt = false;
+            while (serval_stream_v2_decoder_pop_recovered(
+                       prod_solve_dec, &pseq, pout, sizeof(pout), &plen_out) == SERVAL_STATUS_OK) {
+                if (pseq >= 256u || plen_out != 12u || std::memcmp(pout, pkts_a[pseq], 12u) != 0) {
+                    silent_corrupt = true;
+                } else {
+                    ++exact_rec;
+                }
+            }
+            return {exact_rec == n_erase && !silent_corrupt, silent_corrupt};
+        };
 
         while (true) {
             const uint32_t idx = next_cell.fetch_add(1u, std::memory_order_relaxed);
@@ -3703,10 +3838,23 @@ void run_track_c_priority_map_tournament(
             uint64_t raw_fa = 0u;
             uint64_t ep8_fa = 0u;
             uint64_t ep32_fa = 0u;
+            // Positive real missing-source end-to-end encode+decode verification on this (n_coh, k_surv) cell!
+            for (uint32_t vtr = 0u; vtr < 16u; ++vtr) {
+                const Mask256 vm = gen_mask(sc == 0);
+                const auto [all_ok, bad_pop] =
+                    run_missing_source_prod_solve(vm, vm, n_coh, k_surv, sess64_a, sess64_a, /*inject_b=*/false);
+                if (!all_ok || bad_pop) {
+                    std::fprintf(stderr, "[FATAL] Track M2-C positive missing-source UEP solve failed on cell %u!\n", idx);
+                    std::exit(1);
+                }
+            }
+
             uint64_t prod16_any_hdr_acc = 0u;
             uint64_t prod16_same_ep8_hdr_acc = 0u;
             uint64_t prod16_any_fa = 0u;
             uint64_t prod16_same_ep8_fa = 0u;
+            uint64_t prod16_any_corrupt_pop = 0u;
+            uint64_t prod16_same_ep8_corrupt_pop = 0u;
             for (uint32_t tr = 0u; tr < kDesyncTrialsPerCell; ++tr) {
                 const Mask256 m_a = gen_mask(sc == 0);
                 Mask256 m_b = gen_mask(sc == 0);
@@ -3765,19 +3913,25 @@ void run_track_c_priority_map_tournament(
                         ep32_frames_ok = false;
                     }
 
-                    // Production 16 B UEP header parsed directly by compiled `serval_stream_v2_decoder_add_repair`!
+                    // Production 16 B UEP header parsed directly by compiled `serval_stream_v2_decoder_add_repair`
+                    // with exact status assertion (`SERVAL_STATUS_DEPENDENT_REPAIR` vs `SERVAL_STATUS_INVALID_ARGUMENT`)!
                     uint8_t pkt_any[20]{};
                     Mask256 enc_sup_any{};
                     build_canonical_prod_uep_pkt20(
                         src_m, n_coh, SERVAL_V2_LAW_UEP_2TIER_EGS, src_sess_any, r, 255ULL, pkt_any, enc_sup_any);
                     const serval_status_t st_any =
                         serval_stream_v2_decoder_add_repair(prod_dec, r, 255ULL, pkt_any, sizeof(pkt_any));
+                    if (st_any != SERVAL_STATUS_DEPENDENT_REPAIR && st_any != SERVAL_STATUS_INVALID_ARGUMENT) {
+                        std::fprintf(stderr, "[FATAL] Unexpected native status in Track C st_any=%d!\n",
+                                     static_cast<int>(st_any));
+                        std::exit(1);
+                    }
                     if (!from_b && st_any != SERVAL_STATUS_DEPENDENT_REPAIR) {
                         std::fprintf(stderr, "[FATAL] In-session production UEP header rejected (st=%d)!\n",
                                      static_cast<int>(st_any));
                         std::exit(1);
                     }
-                    if (st_any == SERVAL_STATUS_INVALID_ARGUMENT || st_any == SERVAL_STATUS_INVALID_SIZE) {
+                    if (st_any == SERVAL_STATUS_INVALID_ARGUMENT) {
                         prod16_any_ok = false;
                     } else if (from_b && enc_sup_any != m_a) {
                         prod16_any_wrong_map = true;
@@ -3789,10 +3943,15 @@ void run_track_c_priority_map_tournament(
                         src_m, n_coh, SERVAL_V2_LAW_UEP_2TIER_EGS, src_sess_same, r, 255ULL, pkt_same, enc_sup_same);
                     const serval_status_t st_same =
                         serval_stream_v2_decoder_add_repair(prod_dec, r, 255ULL, pkt_same, sizeof(pkt_same));
+                    if (st_same != SERVAL_STATUS_DEPENDENT_REPAIR && st_same != SERVAL_STATUS_INVALID_ARGUMENT) {
+                        std::fprintf(stderr, "[FATAL] Unexpected native status in Track C st_same=%d!\n",
+                                     static_cast<int>(st_same));
+                        std::exit(1);
+                    }
                     if (!from_b && st_same != SERVAL_STATUS_DEPENDENT_REPAIR) {
                         std::exit(1);
                     }
-                    if (st_same == SERVAL_STATUS_INVALID_ARGUMENT || st_same == SERVAL_STATUS_INVALID_SIZE) {
+                    if (st_same == SERVAL_STATUS_INVALID_ARGUMENT) {
                         prod16_same_ok = false;
                     } else if (from_b && enc_sup_same != m_a) {
                         prod16_same_wrong_map = true;
@@ -3812,10 +3971,16 @@ void run_track_c_priority_map_tournament(
                 if (prod16_any_ok) {
                     ++prod16_any_hdr_acc;
                     if (prod16_any_wrong_map) ++prod16_any_fa;
+                    const auto [_, bad_pop] = run_missing_source_prod_solve(
+                        m_a, m_b, n_coh, k_surv, sess64_a, sess64_b_any, /*inject_b=*/true);
+                    if (bad_pop) ++prod16_any_corrupt_pop;
                 }
                 if (prod16_same_ok) {
                     ++prod16_same_ep8_hdr_acc;
                     if (prod16_same_wrong_map) ++prod16_same_ep8_fa;
+                    const auto [_, bad_pop] = run_missing_source_prod_solve(
+                        m_a, m_b, n_coh, k_surv, sess64_a, sess64_b_same_ep8, /*inject_b=*/true);
+                    if (bad_pop) ++prod16_same_ep8_corrupt_pop;
                 }
             }
 
@@ -3835,46 +4000,61 @@ void run_track_c_priority_map_tournament(
                 prod16_same_ep8_hdr_acc,
                 prod16_any_fa,
                 prod16_same_ep8_fa,
+                prod16_any_corrupt_pop,
+                prod16_same_ep8_corrupt_pop,
                 100.0 * static_cast<double>(prod16_any_hdr_acc) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(prod16_same_ep8_hdr_acc) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(prod16_any_fa) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(prod16_same_ep8_fa) / static_cast<double>(kDesyncTrialsPerCell),
+                100.0 * static_cast<double>(prod16_any_corrupt_pop) / static_cast<double>(kDesyncTrialsPerCell),
+                100.0 * static_cast<double>(prod16_same_ep8_corrupt_pop) / static_cast<double>(kDesyncTrialsPerCell),
             };
         }
 
         serval_stream_v2_decoder_destroy(prod_dec);
+        serval_stream_v2_encoder_destroy(prod_enc_a);
+        serval_stream_v2_encoder_destroy(prod_enc_b);
+        serval_stream_v2_decoder_destroy(prod_solve_dec);
         std::free(dbuf);
+        std::free(ebuf_a);
+        std::free(ebuf_b);
+        std::free(dbuf_solve);
         (void)sink;
     });
 
     uint64_t total_desync_per_scheme[6]{};
     uint64_t tot_any_hdr[6]{}, tot_same_hdr[6]{}, tot_any_fa[6]{}, tot_same_fa[6]{};
+    uint64_t tot_any_pop[6]{}, tot_same_pop[6]{};
     for (const auto& r : rows) {
         total_desync_per_scheme[r.sc] += r.desync_n;
         tot_any_hdr[r.sc] += r.prod16_any_hdr_acc;
         tot_same_hdr[r.sc] += r.prod16_same_ep8_hdr_acc;
         tot_any_fa[r.sc] += r.prod16_any_fa;
         tot_same_fa[r.sc] += r.prod16_same_ep8_fa;
+        tot_any_pop[r.sc] += r.prod16_any_corrupt_pop;
+        tot_same_pop[r.sc] += r.prod16_same_ep8_corrupt_pop;
         out << scheme_names[r.sc] << "," << r.plen << "," << r.n_coh << "," << r.k_surv << ","
             << r.inter_pct << "," << r.contig_pct << "," << r.decode_ns << "," << r.desync_n << ","
             << r.raw_fa_pct << "," << r.ep8_fa_pct << "," << r.ep32_fa_pct << ","
             << r.prod16_any_hdr_accept_pct << "," << r.prod16_same_ep8_hdr_accept_pct << ","
             << r.prod16_any_fa_pct << "," << r.prod16_same_ep8_fa_pct << ","
+            << r.prod16_any_corrupt_pop_pct << "," << r.prod16_same_ep8_corrupt_pop_pct << ","
             << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     }
     for (int sc = 0; sc < 6; ++sc) {
         const double denom = static_cast<double>(total_desync_per_scheme[sc]);
-        std::printf("[Track M2-C] %-28s %llu trials | prod16_any: hdr_acc=%llu (%.7f%%) wrong_map=%llu (%.7f%%) | prod16_same_ep8: hdr_acc=%llu (%.6f%%) wrong_map=%llu (%.6f%%)\n",
+        std::printf("[Track M2-C] %-28s %llu trials | prod16_any: hdr_acc=%llu wrong_sup=%llu corrupt_pop=%llu | prod16_same_ep8: hdr_acc=%llu (%.6f%%) wrong_sup=%llu (%.6f%%) corrupt_pop=%llu (%.6f%%)\n",
                     scheme_names[sc],
                     static_cast<unsigned long long>(total_desync_per_scheme[sc]),
                     static_cast<unsigned long long>(tot_any_hdr[sc]),
-                    100.0 * static_cast<double>(tot_any_hdr[sc]) / denom,
                     static_cast<unsigned long long>(tot_any_fa[sc]),
-                    100.0 * static_cast<double>(tot_any_fa[sc]) / denom,
+                    static_cast<unsigned long long>(tot_any_pop[sc]),
                     static_cast<unsigned long long>(tot_same_hdr[sc]),
                     100.0 * static_cast<double>(tot_same_hdr[sc]) / denom,
                     static_cast<unsigned long long>(tot_same_fa[sc]),
-                    100.0 * static_cast<double>(tot_same_fa[sc]) / denom);
+                    100.0 * static_cast<double>(tot_same_fa[sc]) / denom,
+                    static_cast<unsigned long long>(tot_same_pop[sc]),
+                    100.0 * static_cast<double>(tot_same_pop[sc]) / denom);
     }
 }
 

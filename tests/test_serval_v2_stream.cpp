@@ -7475,6 +7475,153 @@ void test_uep_round4_hardening_and_multilaw_fuzz() {
         }
     }
 
+    // 14. [R42-P1-1, R42-P1-2, R42-P2-1] Round-4.3 Transactional Repivot, Pre-Admission Frontier/Expiration Rollback & Fallback Non-H Scope!
+    {
+        const uint32_t r43_laws[] = {
+            SERVAL_V2_LAW_UEP_2TIER_EGS,
+            SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,
+        };
+        for (uint32_t law_id : r43_laws) {
+            // (a) R42-P1-1: Saturated u_cap=1 Stage-2 Full pivot leading on H (`H + L1 + L2 = p0`)
+            //     repivots onto L1 BEFORE forward elimination so incoming H-only singleton `H = p1`
+            //     recovers H directly instead of failing with SERVAL_STATUS_CAPACITY_EXCEEDED!
+            serval_v2_options_t eo{}, do_sat{};
+            CHECK(serval_stream_v2_config_default(&eo, SERVAL_WIRE_V2_STREAM_UEP) == SERVAL_STATUS_OK);
+            eo.role = SERVAL_V2_ROLE_ENCODER;
+            eo.w = 16u;
+            eo.packet_bytes = 64u;
+            eo.coding_law = law_id;
+            eo.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+            eo.session_epoch = 0x54311ULL + law_id;
+
+            do_sat = eo;
+            do_sat.role = SERVAL_V2_ROLE_DECODER;
+            do_sat.reorder_capacity = 0u;
+            do_sat.u_cap = 1u;
+            do_sat.v_max = 8u;  // u_cap == 1, v_max == 8 -> saturates on 1 pivot!
+
+            size_t ews = 0u, dws = 0u;
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&eo, &ews) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&do_sat, &dws) == SERVAL_STATUS_OK);
+            AlignedBuf ebuf(ews), dbuf(dws);
+            serval_stream_v2_encoder_t* enc = nullptr;
+            serval_stream_v2_decoder_t* dec = nullptr;
+            CHECK(serval_stream_v2_encoder_create(&eo, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&do_sat, dbuf.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+            // Packet 0 = H (tier 0), Packets 1, 2 = L (tier 2); all 3 erased!
+            // Full repair ord0 arrives FIRST -> binds {0, 1, 2} with var_is_h={0,0,0}, so seq 0 (H) is lead of pivot r=0!
+            std::vector<std::vector<uint8_t>> pkts(3u, std::vector<uint8_t>(32u));
+            for (uint32_t s = 0u; s < 3u; ++s) {
+                pkts[s][0] = (s == 0u) ? 0u : 2u;
+                for (uint32_t b = 1u; b < 32u; ++b) pkts[s][b] = static_cast<uint8_t>((s * 67u + b * 19u + 7u) & 0xFFu);
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, pkts[s].data(), 32u) == SERVAL_STATUS_OK);
+            }
+            const uint64_t ord_full = uep_make_repair_ord(0u, 3u);
+            const uint64_t ord_h = uep_make_repair_ord(2u, 1u);
+            uint8_t wf[256]{}, wh[256]{}, wh_bad[256]{};
+            size_t lf = 0u, lh = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_full, wf, sizeof(wf), &lf) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_h, wh, sizeof(wh), &lh) == SERVAL_STATUS_OK);
+
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_full, 2ULL, wf, lf) == SERVAL_STATUS_OK);
+            CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec)).active_pivots == 1u);
+
+            // First feed tampered H-only singleton -> must reject AND roll back Stage-2 repivot & var_is_h!
+            std::memcpy(wh_bad, wh, lh);
+            const size_t len_hi_off = (law_id == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) ? 17u : (16u + (lh - 16u) / 4u);
+            wh_bad[len_hi_off] ^= 0x55u;
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_h, 2ULL, wh_bad, lh) ==
+                  SERVAL_STATUS_INCONSISTENT_EQUATION);
+
+            // Now feed clean H-only singleton under u_used == u_cap == 1 -> MUST repivot r=0 onto L1 and recover seq 0!
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_h, 2ULL, wh, lh) == SERVAL_STATUS_OK);
+            uint64_t pseq = 999u;
+            size_t plen = 0u;
+            uint8_t pout[64]{};
+            CHECK(serval_stream_v2_decoder_pop_recovered(dec, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK);
+            CHECK(pseq == 0u && plen == 32u && std::memcmp(pout, pkts[0].data(), 32u) == 0);
+            // Supplying seq 2 now solves seq 1 from the repivoted residual L1 + L2 equation in r=0!
+            CHECK(serval_stream_v2_decoder_add_source(dec, 2ULL, pkts[2].data(), 32u) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_pop_recovered(dec, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK);
+            CHECK(pseq == 1u && plen == 32u && std::memcmp(pout, pkts[1].data(), 32u) == 0);
+
+            serval_stream_v2_encoder_destroy(enc);
+            serval_stream_v2_decoder_destroy(dec);
+
+            // (b) R42-P1-2: Rejected repair at newer sequence MUST NOT advance highest_seq_seen or project_expired_vars()!
+            serval_v2_options_t do_exp = eo;
+            do_exp.role = SERVAL_V2_ROLE_DECODER;
+            do_exp.reorder_capacity = 0u;
+            do_exp.u_cap = 8u;
+            do_exp.v_max = 16u;
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&eo, &ews) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&do_exp, &dws) == SERVAL_STATUS_OK);
+            AlignedBuf ebuf2(ews), dbuf2(dws);
+            CHECK(serval_stream_v2_encoder_create(&eo, ebuf2.ptr, ews, &enc) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&do_exp, dbuf2.ptr, dws, &dec) == SERVAL_STATUS_OK);
+
+            std::vector<std::vector<uint8_t>> epkts(22u, std::vector<uint8_t>(32u));
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                epkts[s][0] = 0u;
+                for (uint32_t b = 1u; b < 32u; ++b) epkts[s][b] = static_cast<uint8_t>((s * 31u + b * 11u + 3u) & 0xFFu);
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, epkts[s].data(), 32u) == SERVAL_STATUS_OK);
+                if (s >= 2u) {
+                    CHECK(serval_stream_v2_decoder_add_source(dec, s, epkts[s].data(), 32u) == SERVAL_STATUS_OK);
+                }
+            }
+            // Admit live 2-unknown pivot over {0, 1} at newest_seq = 3
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_full, wf, sizeof(wf), &lf) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_full, 3ULL, wf, lf) == SERVAL_STATUS_OK);
+            CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec)).active_pivots == 1u);
+
+            // Advance encoder only to seq = 20 (cand_min_keep = 20 - 16 = 4 > 1, so {0, 1} would expire if admitted!),
+            // leave seq 20 as 1 unknown (delivering 4..19 to enc only, Wait: max_jump = 16 -> newest_seq=19 is <= 3+16=19, cand_min_keep=19-16=3 > 1!)
+            for (uint32_t s = 4u; s <= 19u; ++s) {
+                epkts[s][0] = 0u;
+                for (uint32_t b = 1u; b < 32u; ++b) epkts[s][b] = static_cast<uint8_t>((s * 31u + b * 11u + 3u) & 0xFFu);
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, epkts[s].data(), 32u) == SERVAL_STATUS_OK);
+            }
+            // Emit scoped 1-packet singleton repair at newest_seq=19 (custom_span=1 -> covers only {19}!) and tamper len16_hi!
+            const uint64_t ord_new19 = uep_make_repair_ord(3u, 5u, 1u, 0u);
+            uint8_t w19[256]{};
+            size_t l19 = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_new19, w19, sizeof(w19), &l19) == SERVAL_STATUS_OK);
+            const size_t hi19 = (law_id == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) ? 17u : (16u + (l19 - 16u) / 4u);
+            w19[hi19] ^= 0x66u;
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_new19, 19ULL, w19, l19) ==
+                  SERVAL_STATUS_INCONSISTENT_EQUATION);
+
+            const auto st_after_rej = uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec));
+            CHECK(st_after_rej.projected_vars == 0u);
+            CHECK(st_after_rej.active_pivots == 1u);
+            CHECK(st_after_rej.active_vars == 2u);
+            // Supplying seq 0 MUST still succeed (NOT EXPIRED_UNRECOVERABLE!) and solve seq 1 from intact pivot {0, 1}!
+            CHECK(serval_stream_v2_decoder_add_source(dec, 0ULL, epkts[0].data(), 32u) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_pop_recovered(dec, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK);
+            CHECK(pseq == 1u && plen == 32u && std::memcmp(pout, epkts[1].data(), 32u) == 0);
+
+            // (c) R42-P2-1: Explicit H-only directive falling back to all-L window (0 known sources) MUST NOT mark L vars as H!
+            CHECK(serval_stream_v2_encoder_reset(enc, eo.session_epoch + 99ULL) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_reset(dec, eo.session_epoch + 99ULL) == SERVAL_STATUS_OK);
+            for (uint32_t s = 0u; s < 2u; ++s) {
+                epkts[s][0] = 2u;  // All L (tier 2), 0 H packets in window!
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, epkts[s].data(), 32u) == SERVAL_STATUS_OK);
+            }
+            uint8_t w_fb[256]{};
+            size_t l_fb = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_h, w_fb, sizeof(w_fb), &l_fb) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_h, 1ULL, w_fb, l_fb) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_source(dec, 0ULL, epkts[0].data(), 32u) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_pop_recovered(dec, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK);
+            CHECK(pseq == 1u && plen == 32u && std::memcmp(pout, epkts[1].data(), 32u) == 0);
+            CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec)).schur_h_early_recoveries == 0u);
+
+            serval_stream_v2_encoder_destroy(enc);
+            serval_stream_v2_decoder_destroy(dec);
+        }
+    }
+
     std::printf("[PASS] [W3-R4-UEP] Bijective/dyadic x_r, boundary matrix (1..16384B), P0-1..P0-9/B1..B16 transactional hardening, 2-Stage H-First Schur, GF16, Jeff Reid SR-RS cross-ISA bit-exactness & 400-trial multi-law fuzz verified!\n");
 #endif
 }

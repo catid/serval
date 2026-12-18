@@ -41,6 +41,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <map>
 #include <thread>
 #include <vector>
 
@@ -61,19 +62,35 @@ constexpr size_t kSlotBytes = 1204u;
 
 std::string compute_self_binary_sha256() {
     std::ifstream f("/proc/self/exe", std::ios::binary);
-    if (!f) return "unavailable";
+    if (!f) {
+        std::fprintf(stderr, "[FATAL] Failed to open /proc/self/exe for provenance hashing\n");
+        std::abort();
+    }
     std::vector<uint8_t> msg((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (msg.empty()) return "unavailable";
+    if (msg.empty()) {
+        std::fprintf(stderr, "[FATAL] Empty /proc/self/exe during provenance hashing\n");
+        std::abort();
+    }
 #if defined(__linux__)
     Dl_info dli{};
-    if (dladdr(reinterpret_cast<const void*>(&serval_abi_version), &dli) != 0 &&
-        dli.dli_fname != nullptr) {
-        std::ifstream sf(dli.dli_fname, std::ios::binary);
-        if (sf) {
-            static constexpr char kSep[] = "::libserval.so::";
-            msg.insert(msg.end(), kSep, kSep + sizeof(kSep) - 1u);
-            msg.insert(msg.end(), std::istreambuf_iterator<char>(sf), std::istreambuf_iterator<char>());
-        }
+    if (dladdr(reinterpret_cast<const void*>(&serval_abi_version), &dli) == 0 ||
+        dli.dli_fname == nullptr) {
+        std::fprintf(stderr, "[FATAL] dladdr(&serval_abi_version) failed for shared provenance hashing\n");
+        std::abort();
+    }
+    std::ifstream sf(dli.dli_fname, std::ios::binary);
+    if (!sf) {
+        std::fprintf(stderr, "[FATAL] Failed to open linked %s for provenance hashing\n", dli.dli_fname);
+        std::abort();
+    }
+    const size_t before_lib = msg.size();
+    static constexpr char kSep[] = "::libserval.so::";
+    msg.resize(before_lib + (sizeof(kSep) - 1u));
+    std::memcpy(msg.data() + before_lib, kSep, sizeof(kSep) - 1u);
+    msg.insert(msg.end(), std::istreambuf_iterator<char>(sf), std::istreambuf_iterator<char>());
+    if (msg.size() <= before_lib + sizeof(kSep) - 1u) {
+        std::fprintf(stderr, "[FATAL] Linked %s read 0 bytes during provenance hashing\n", dli.dli_fname);
+        std::abort();
     }
 #endif
 
@@ -274,6 +291,8 @@ struct TrialOutcome {
     double trace_dur_ms = 0.0;
     uint64_t pli_count = 0;
     uint64_t nack_sent_count = 0;
+    uint64_t retx_sent_count = 0;
+    uint64_t retx_wire_bytes = 0;
     uint64_t libserval_verified_pkts = 0;
     uint64_t sim_verified_pkts = 0;
     uint64_t capacity_exceeded_events = 0;
@@ -581,7 +600,7 @@ TrialOutcome run_trial_serval_v1(
             if (nack_handled[s] != 0u) continue;
             if (ft.pkt_tx_ms[s] > now_sender_ms) break;
             const double nack_tx_ms = gap_detect_ms[s];
-            if (nack_tx_ms >= 1e11 || ft.pkt_tier[s] != 0u) {
+            if (nack_tx_ms >= 1e11) {
                 nack_handled[s] = 1u;
                 continue;
             }
@@ -592,19 +611,23 @@ TrialOutcome run_trial_serval_v1(
                 std::abort();
             }
 
-            // Receiver only emits NACK if expected RTT arrival can beat playout deadline!
-            if (nack_tx_ms + arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) continue;
-
+            // R42-P1-7a: Receiver emits paid RTCP NACK strictly on observable seq gap (0 unseen tier/deadline peek)!
             const uint64_t rtcp_cost = 16u + arm.udp_ip_overhead_b;
             if (!can_spend_with_pli_headroom(rtcp_cost) || !budget.try_spend_extra(rtcp_cost)) continue;
             out.nack_sent_count += 1u;
 
             if (ch.drop_feedback(s, nack_tx_ms)) continue;
+            // Sender filters retransmission using sender-known transmit buffer tier & deadline!
+            if (ft.pkt_tier[s] != 0u || sender_rx_ms + 0.5 * arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) {
+                continue;
+            }
             const uint64_t retx_cost = pkt_src_wire_b[s];
             if (retx_cost == 0u) {
                 std::abort();
             }
             if (!can_spend_with_pli_headroom(retx_cost) || !budget.try_spend_extra(retx_cost)) continue;
+            out.retx_sent_count += 1u;
+            out.retx_wire_bytes += retx_cost;
 
             if (!ch.drop_retransmit(s, sender_rx_ms)) {
                 WireEvent rev{};
@@ -1129,20 +1152,17 @@ TrialOutcome run_trial_ew_rs(
     };
 
     struct ActiveCohort {
-        uint32_t cohort_id = 0u;
         uint32_t row_ord = 0u;
         uint16_t max_h_len = 0u;
         uint16_t max_all_len = 0u;
-        std::vector<uint32_t> cols;      // Strictly causal packet arrival order (0 future reorder lookahead!)
-        std::vector<uint8_t> col_is_h;   // 1 if tier==0
-        std::vector<EwWirePacket> rx_reps;
+        std::vector<uint32_t> cols;      // Contiguous [base_seq .. base_seq + n_cov - 1] at sender
+        std::vector<uint8_t> col_is_h;   // 1 if tier==0 (sender-only; serialized into wire h_desc!)
     };
 
+    std::vector<EwWirePacket> rx_wire_reps;  // Standalone receiver wire buffer (0 sender ActiveCohort metadata!)
     std::vector<uint8_t> unique_sim_verified(ft.total_src, 0u);
     uint64_t rep_seq_id = 0u;
-    uint32_t next_cohort_id = 1u;
     ActiveCohort coh{};
-    coh.cohort_id = next_cohort_id++;
 
     auto emit_ew_rep_causal = [&](ActiveCohort& c, bool h_only, double tx_ms) -> size_t {
         if (c.cols.empty() || c.row_ord >= 54u) return 0u;
@@ -1192,10 +1212,16 @@ TrialOutcome run_trial_ew_rs(
             return 0u;
         }
 
+        const uint32_t base_seq32 = c.cols.front();
+        for (size_t col_i = 0; col_i < c.cols.size(); ++col_i) {
+            if (c.cols[col_i] != base_seq32 + static_cast<uint32_t>(col_i)) {
+                std::abort();
+            }
+        }
         std::vector<uint8_t> wire(hdr_b + pay_b, 0u);
         wire[0] = 0xE2u;
         wire[1] = session_ep8;
-        std::memcpy(wire.data() + 2u, &c.cohort_id, 4u);
+        std::memcpy(wire.data() + 2u, &base_seq32, 4u);
         wire[6] = static_cast<uint8_t>(c.cols.size());
         wire[7] = static_cast<uint8_t>(c.row_ord);
         wire[8] = h_only ? 1u : 2u;
@@ -1221,15 +1247,26 @@ TrialOutcome run_trial_ew_rs(
             EwWirePacket wp{};
             wp.arr_ms = tx_ms + ch.jitter_repair_ms(rid);
             wp.wire = std::move(wire);
-            c.rx_reps.push_back(std::move(wp));
+            rx_wire_reps.push_back(std::move(wp));
         }
         c.row_ord += 1u;
         return wcost;
     };
 
-    auto decode_and_seal_cohort = [&](ActiveCohort& c) {
-        const uint32_t n_tot = static_cast<uint32_t>(c.cols.size());
+    // R42-P1-7a (ii): Standalone wire-only B4 cohort decoder — groups authenticated arrived repair packets
+    // strictly by wire `base_seq32` (`wire[2..5]`) and `n_cov` (`wire[6]`) with ZERO access to ActiveCohort!
+    auto decode_rx_cohort = [&](uint32_t base_seq, const std::vector<EwWirePacket>& cohort_reps) {
+        uint32_t n_tot = 0u;
+        for (const auto& wp : cohort_reps) {
+            if (wp.wire.size() >= 7u && wp.wire[6] > n_tot) {
+                n_tot = wp.wire[6];
+            }
+        }
         if (n_tot == 0u) return;
+        if (base_seq + n_tot > ft.total_src) {
+            out.decoder_errors += 1u;
+            return;
+        }
 
         struct EwEvent {
             double t;
@@ -1238,12 +1275,13 @@ TrialOutcome run_trial_ew_rs(
         };
         std::vector<EwEvent> evs;
         for (uint32_t col = 0; col < n_tot; ++col) {
-            if (pkt_rec_ms[c.cols[col]] < 1e11) {
-                evs.push_back({pkt_rec_ms[c.cols[col]], false, col});
+            const uint32_t gseq = base_seq + col;
+            if (pkt_rec_ms[gseq] < 1e11) {
+                evs.push_back({pkt_rec_ms[gseq], false, col});
             }
         }
-        for (uint32_t r = 0; r < c.rx_reps.size(); ++r) {
-            evs.push_back({c.rx_reps[r].arr_ms, true, r});
+        for (uint32_t r = 0; r < cohort_reps.size(); ++r) {
+            evs.push_back({cohort_reps[r].arr_ms, true, r});
         }
         std::stable_sort(evs.begin(), evs.end(), [](const EwEvent& a, const EwEvent& b) { return a.t < b.t; });
 
@@ -1267,9 +1305,13 @@ TrialOutcome run_trial_ew_rs(
                     if (nz == 1u) {
                         known[col] = true;
                         known_data[col] = piv_rhs[static_cast<size_t>(pr)];
-                        const uint32_t gseq = c.cols[col];
+                        const uint32_t gseq = base_seq + col;
+                        const uint16_t rec_len =
+                            static_cast<uint16_t>(known_data[col][0]) |
+                            (static_cast<uint16_t>(known_data[col][1]) << 8u);
                         const size_t check_b = 2u + static_cast<size_t>(ft.pkt_actual_len[gseq]);
-                        if (std::memcmp(known_data[col].data(), src_slots[gseq].data(), check_b) != 0) {
+                        if (rec_len != ft.pkt_actual_len[gseq] ||
+                            std::memcmp(known_data[col].data(), src_slots[gseq].data(), check_b) != 0) {
                             out.verified_ok = false;
                             out.decoder_errors += 1u;
                         } else if (unique_sim_verified[gseq] == 0u) {
@@ -1298,7 +1340,7 @@ TrialOutcome run_trial_ew_rs(
                 const uint32_t col = ev.idx;
                 if (known[col]) continue;
                 known[col] = true;
-                known_data[col] = src_slots[c.cols[col]];
+                known_data[col] = src_slots[base_seq + col];
                 for (size_t r2 = 0; r2 < piv_coeffs.size(); ++r2) {
                     const uint8_t cf = piv_coeffs[r2][col];
                     if (cf != 0u) {
@@ -1333,13 +1375,14 @@ TrialOutcome run_trial_ew_rs(
                 check_determined_rows(ev.t);
             } else {
                 // Parse & authenticate real EW-RS header + serialized H-support descriptor (0 sender-struct peek!)
-                const auto& wp = c.rx_reps[ev.idx];
+                const auto& wp = cohort_reps[ev.idx];
                 if (wp.wire.size() < 16u || wp.wire[0] != 0xE2u || wp.wire[1] != session_ep8) {
                     out.decoder_errors += 1u;
                     continue;
                 }
-                uint32_t rx_cid = 0u;
-                std::memcpy(&rx_cid, wp.wire.data() + 2u, 4u);
+                uint32_t rx_base_seq = 0u;
+                std::memcpy(&rx_base_seq, wp.wire.data() + 2u, 4u);
+                if (rx_base_seq != base_seq) { out.decoder_errors += 1u; continue; }
                 const uint32_t n_cov = wp.wire[6];
                 const uint32_t row_id = wp.wire[7];
                 const uint8_t scope = wp.wire[8];
@@ -1354,7 +1397,7 @@ TrialOutcome run_trial_ew_rs(
                     continue;
                 }
                 const size_t hdr_b = 14u + desc_b;
-                if (rx_cid != c.cohort_id || n_cov == 0u || n_cov > n_tot ||
+                if (rx_base_seq != base_seq || n_cov == 0u || n_cov > n_tot ||
                     pay_b > kSlotBytes || wp.wire.size() != hdr_b + pay_b || (scope != 1u && scope != 2u)) {
                     out.decoder_errors += 1u;
                     continue;
@@ -1436,14 +1479,8 @@ TrialOutcome run_trial_ew_rs(
             }
         }
     };
-    std::vector<ActiveCohort> sealed_cohorts;
-    sealed_cohorts.reserve(tr.frames.size() + 4u);
     auto seal_cohort = [&](ActiveCohort& c) {
-        if (!c.cols.empty()) {
-            sealed_cohorts.push_back(std::move(c));
-        }
         c = ActiveCohort{};
-        c.cohort_id = next_cohort_id++;
     };
 
     // Process strictly causally frame-by-frame and packet-by-packet!
@@ -1477,7 +1514,7 @@ TrialOutcome run_trial_ew_rs(
             if (ew_nack_handled[s] != 0u) continue;
             if (ft.pkt_tx_ms[s] > now_sender_ms) break;
             const double nack_tx_ms = gap_detect_ms[s];
-            if (nack_tx_ms >= 1e11 || ft.pkt_tier[s] != 0u) {
+            if (nack_tx_ms >= 1e11) {
                 ew_nack_handled[s] = 1u;
                 continue;
             }
@@ -1485,15 +1522,17 @@ TrialOutcome run_trial_ew_rs(
             if (sender_rx_ms > now_sender_ms) continue;
             ew_nack_handled[s] = 1u;
             if (nack_tx_ms < ft.pkt_tx_ms[s] || sender_rx_ms <= ft.pkt_tx_ms[s]) std::abort();
-            if (nack_tx_ms + arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) continue;
 
             const uint64_t rtcp_cost = 16u + arm.udp_ip_overhead_b;
             if (!budget.can_spend_extra(rtcp_cost + pli_headroom_b) || !budget.try_spend_extra(rtcp_cost)) continue;
             out.nack_sent_count += 1u;
             if (ch.drop_feedback(s, nack_tx_ms)) continue;
+            if (ft.pkt_tier[s] != 0u || sender_rx_ms + 0.5 * arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) continue;
 
             const uint64_t retx_cost = static_cast<uint64_t>(ft.pkt_actual_len[s]) + 2u + 8u + arm.udp_ip_overhead_b;
             if (!budget.can_spend_extra(retx_cost + pli_headroom_b) || !budget.try_spend_extra(retx_cost)) continue;
+            out.retx_sent_count += 1u;
+            out.retx_wire_bytes += retx_cost;
             if (!ch.drop_retransmit(s, sender_rx_ms)) {
                 const double arr = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
                 if (arr < pkt_rec_ms[s]) pkt_rec_ms[s] = arr;
@@ -1613,8 +1652,18 @@ TrialOutcome run_trial_ew_rs(
     }
     seal_cohort(coh);
     service_ew_nacks_up_to(ft.max_tx_ms + arm.tau_ms);
-    for (auto& sc : sealed_cohorts) {
-        decode_and_seal_cohort(sc);
+    std::map<uint32_t, std::vector<EwWirePacket>> rx_cohorts_by_base;
+    for (auto& wp : rx_wire_reps) {
+        if (wp.wire.size() < 16u || wp.wire[0] != 0xE2u || wp.wire[1] != session_ep8) {
+            out.decoder_errors += 1u;
+            continue;
+        }
+        uint32_t rx_base = 0u;
+        std::memcpy(&rx_base, wp.wire.data() + 2u, 4u);
+        rx_cohorts_by_base[rx_base].push_back(std::move(wp));
+    }
+    for (const auto& kv : rx_cohorts_by_base) {
+        decode_rx_cohort(kv.first, kv.second);
     }
 
     score_video_playout(tr, ft, pkt_rec_ms, ch, budget, arm, out);
@@ -1791,7 +1840,7 @@ TrialOutcome run_trial_v2_uep_single(
             if (nack_handled[s] != 0u) continue;
             if (ft.pkt_tx_ms[s] > now_sender_ms) break;
             const double nack_tx_ms = gap_detect_ms[s];
-            if (nack_tx_ms >= 1e11 || ft.pkt_tier[s] != 0u) {
+            if (nack_tx_ms >= 1e11) {
                 nack_handled[s] = 1u;
                 continue;
             }
@@ -1799,15 +1848,17 @@ TrialOutcome run_trial_v2_uep_single(
             if (sender_rx_ms > now_sender_ms) continue;
             nack_handled[s] = 1u;
             if (nack_tx_ms < ft.pkt_tx_ms[s] || sender_rx_ms <= ft.pkt_tx_ms[s]) std::abort();
-            if (nack_tx_ms + arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) continue;
 
             const uint64_t rtcp_cost = 16u + arm.udp_ip_overhead_b;
             if (!budget.can_spend_extra(rtcp_cost + pli_headroom_b) || !budget.try_spend_extra(rtcp_cost)) continue;
             out.nack_sent_count += 1u;
             if (ch.drop_feedback(s, nack_tx_ms)) continue;
+            if (ft.pkt_tier[s] != 0u || sender_rx_ms + 0.5 * arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) continue;
 
             const uint64_t retx_cost = static_cast<uint64_t>(ft.pkt_actual_len[s]) + per_src_hdr;
             if (!budget.can_spend_extra(retx_cost + pli_headroom_b) || !budget.try_spend_extra(retx_cost)) continue;
+            out.retx_sent_count += 1u;
+            out.retx_wire_bytes += retx_cost;
             if (!ch.drop_retransmit(s, sender_rx_ms)) {
                 UepRxEvent rev{};
                 rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
@@ -2480,7 +2531,7 @@ TrialOutcome run_trial_r4_breakthrough(
             if (nack_handled[s] != 0u) continue;
             if (ft.pkt_tx_ms[s] > now_sender_ms) break;
             const double nack_tx_ms = gap_detect_ms[s];
-            if (nack_tx_ms >= 1e11 || ft.pkt_tier[s] > max_nack_tier) {
+            if (nack_tx_ms >= 1e11) {
                 nack_handled[s] = 1u;
                 continue;
             }
@@ -2488,15 +2539,20 @@ TrialOutcome run_trial_r4_breakthrough(
             if (sender_rx_ms > now_sender_ms) continue;
             nack_handled[s] = 1u;
             if (nack_tx_ms < ft.pkt_tx_ms[s] || sender_rx_ms <= ft.pkt_tx_ms[s]) std::abort();
-            if (nack_tx_ms + arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) continue;
 
             const uint64_t rtcp_cost = 16u + arm.udp_ip_overhead_b;
             if (!budget.can_spend_extra(rtcp_cost + pli_headroom_b) || !budget.try_spend_extra(rtcp_cost)) continue;
             out.nack_sent_count += 1u;
             if (ch.drop_feedback(s, nack_tx_ms)) continue;
+            if (ft.pkt_tier[s] > max_nack_tier ||
+                sender_rx_ms + 0.5 * arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) {
+                continue;
+            }
 
             const uint64_t retx_cost = static_cast<uint64_t>(ft.pkt_actual_len[s]) + per_src_hdr;
             if (!budget.can_spend_extra(retx_cost + pli_headroom_b) || !budget.try_spend_extra(retx_cost)) continue;
+            out.retx_sent_count += 1u;
+            out.retx_wire_bytes += retx_cost;
             if (!ch.drop_retransmit(s, sender_rx_ms)) {
                 UepRxEvent rev{};
                 rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
@@ -3139,6 +3195,8 @@ int main(int argc, char** argv) {
                 agg.trace_dur_ms += cur.trace_dur_ms;
                 agg.pli_count += cur.pli_count;
                 agg.nack_sent_count += cur.nack_sent_count;
+                agg.retx_sent_count += cur.retx_sent_count;
+                agg.retx_wire_bytes += cur.retx_wire_bytes;
                 agg.libserval_verified_pkts += cur.libserval_verified_pkts;
                 agg.sim_verified_pkts += cur.sim_verified_pkts;
                 agg.capacity_exceeded_events += cur.capacity_exceeded_events;
@@ -3171,7 +3229,7 @@ int main(int argc, char** argv) {
             std::snprintf(
                 buf, sizeof(buf),
                 "%s,%s,%.3f,%.3f,%.1f,%d,%.1f,%s,%s,%s,%s,%s,%.2f,%.2f,%u,%llu,%llu,%.6f,%llu,"
-                "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.4f,%.2f,%llu,%llu,%llu,%llu,%llu,%llu,%d,%s,%s\n",
+                "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.4f,%.2f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%d,%s,%s\n",
                 j.arm.arm_id.c_str(),
                 j.arm.engine.c_str(),
                 j.arm.fec_overhead_ratio,
@@ -3202,6 +3260,8 @@ int main(int argc, char** argv) {
                 freeze_pct,
                 pli_per_min,
                 static_cast<unsigned long long>(agg.nack_sent_count),
+                static_cast<unsigned long long>(agg.retx_sent_count),
+                static_cast<unsigned long long>(agg.retx_wire_bytes),
                 static_cast<unsigned long long>(agg.libserval_verified_pkts),
                 static_cast<unsigned long long>(agg.sim_verified_pkts),
                 static_cast<unsigned long long>(tot_bit_exact),
@@ -3230,7 +3290,7 @@ int main(int argc, char** argv) {
     std::ofstream out(out_csv);
     out << "arm_id,engine,fec_overhead_ratio,alpha_mid,tau_ms,closed_loop_pli,rtt_ms,channel,trace_id,split,codec,gop_mode,psnr_y_db,bitrate_mbps,seeds,"
            "media_bytes,wire_bytes,wire_ratio,overshoot_trials,uncond_miss_all_pct,uncond_miss_h_pct,h_deliv_pct,full_deliv_pct,playable_l0_pct,playable_all_pct,"
-           "freeze_ms_per_min,dag_freeze_ms_per_min,freeze_pct,pli_per_min,nack_sent,libserval_verified_pkts,sim_verified_pkts,bit_exact_checks,capacity_exceeded,decoder_errors,verified,git_sha,bin_sha256\n";
+           "freeze_ms_per_min,dag_freeze_ms_per_min,freeze_pct,pli_per_min,nack_sent,retx_sent,retx_wire_bytes,libserval_verified_pkts,sim_verified_pkts,bit_exact_checks,capacity_exceeded,decoder_errors,verified,git_sha,bin_sha256\n";
     for (const auto& r : row_outputs) out << r;
     std::printf("[OK] Evaluated %zu jobs across %u threads (%s) — 0 overshoots, 0 decoder errors, 100%% memcmp verified (isa=%s, sha=%s, bin=%s)\n",
                 jobs.size(), num_threads, out_csv.c_str(), serval_active_isa_name(), SERVAL_GIT_SHA, bin_sha.c_str());

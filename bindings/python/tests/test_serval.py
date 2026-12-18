@@ -473,6 +473,25 @@ class TestServal(unittest.TestCase):
             self.assertIsInstance(popped, ValueError)
             self.assertIsNone(d1.last_callback_error)
 
+        # R42-P1-5: Stateful __index__ passed to emit_repair_batch() must be converted ONCE before self._ptr()!
+        e_batch = serval.StreamEncoder(cfg)
+        e_batch.add_source_packet(0, make_packet(0, 64, 5))
+
+        class StatefulClosingCount:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def __index__(self) -> int:
+                self.calls += 1
+                e_batch.close()
+                return 2
+
+        sc = StatefulClosingCount()
+        with self.assertRaises(serval.ServalError) as bctx:
+            e_batch.emit_repair_batch(sc)  # type: ignore[arg-type]
+        self.assertEqual(bctx.exception.status, serval.Status.INVALID_ARGUMENT)
+        self.assertEqual(sc.calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -825,9 +825,7 @@ def audit_shared_library(
         if len(cols) >= 3 and cols[1] in ("T", "W", "D", "R", "B", "V", "u", "i", "I", "A"):
             raw_sym = cols[2]
             sym = raw_sym.split("@")[0]
-            if cols[1] == "A" and sym == "SERVAL_1.0":
-                continue
-            if cols[1] == "A":
+            if cols[1] == "A" and raw_sym in ("SERVAL_1.0", "SERVAL_1.0@@SERVAL_1.0"):
                 continue
             if cols[1] in ("i", "I"):
                 non_serval.append(f"{cols[1]} {sym}")
@@ -853,7 +851,16 @@ def audit_shared_library(
     # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 98 exports)
     if so_path.is_file() and so_path.read_bytes()[:4] == b"\x7fELF":
         ver_info = run_cmd(["readelf", "-V", "-W", str(so_path)])
-        if ".gnu.version_d" not in ver_info or "Name: SERVAL_1.0" not in ver_info:
+        in_verdef = False
+        has_serval_verdef = False
+        for vline in ver_info.splitlines():
+            sline = vline.strip()
+            if sline.startswith("Version ") and " section " in sline:
+                in_verdef = ".gnu.version_d" in sline
+                continue
+            if in_verdef and re.search(r"\bName:\s+SERVAL_1\.0\b", sline):
+                has_serval_verdef = True
+        if not has_serval_verdef:
             errors.append(f"{so_path.name}: missing .gnu.version_d SERVAL_1.0 version definition")
         dynsyms = run_cmd(["readelf", "--dyn-syms", "-W", str(so_path)])
         versioned_serval: List[str] = []

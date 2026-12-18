@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
 #
-# Build-time git provenance stamp generator (appends `-dirty` when tracked working tree is modified).
+# Build-time git provenance stamp generator (appends `-dirty` when working tree has tracked or untracked edits).
 
 execute_process(
     COMMAND git rev-parse --short=12 HEAD
@@ -14,7 +14,7 @@ if(NOT _sha)
     set(_sha "unknown")
 else()
     execute_process(
-        COMMAND git status --porcelain
+        COMMAND git status --porcelain -uall
         WORKING_DIRECTORY "${SRC_DIR}"
         OUTPUT_VARIABLE _dirty
         OUTPUT_STRIP_TRAILING_WHITESPACE

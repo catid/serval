@@ -5,8 +5,8 @@
 
 Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regression & Release Gates):
   1. `--self-test`:
-       Runs 16 deterministic in-memory positive & negative self-tests proving seeded
-       instruction-count, paired-A/B throughput, M2-DEC stack-usage (>= 4096 B),
+       Runs 20 deterministic in-memory positive & negative self-tests proving seeded
+       instruction-count, paired-A/B throughput, M2-DEC stack-usage (> 2,048 B),
        .text/.rodata budget, 98-symbol SERVAL_1.0 ABI, banned 0x11B / block-fountain /
        exception / RTTI symbols, hot-path heap allocations, dead v2_stream kernel-dispatch
        slots, nullptr KernelTable bindings, missing documented-engine callers, deleted CSV
@@ -21,7 +21,7 @@ Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regres
   3. `--check-build <build_dir>` (and optional `--baseline-build <base_dir>`):
        - Invokes `tests/audit_isa.py --build-dir <build_dir> --hooks-off --require-shared --check-linked-elfs`
          and verifies `98/98` `SERVAL_1.0` exports.
-       - Enforces `-fstack-usage < 4,096 B` across every function in `*m2_dec*.su`.
+       - Enforces `-fstack-usage <= 2,048 B` across `*m2_dec*.su` and `< 4,096 B` across `*uep_stream*.su`.
        - Enforces `.text` and `.rodata` section budgets on `libserval.so` (and 0-byte EP growth
          vs `--baseline-build` when `SERVAL_ENABLE_EXPERIMENTAL_V2=OFF`).
        - Enforces user-space instruction parity on EP v1 & v2 (`R4`, `M2-DEC`, `T32`):
@@ -32,9 +32,10 @@ Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regres
        - Runs paired interleaved ABBA throughput comparison on `bench_serval_v2` (`r4`, `m2`, `t32`)
          when `--baseline-build` and `--run-ab` are supplied (`<= --ab-max-regression-pct`, 95% CI).
   4. `--results-dir <dir>` / `--baseline-dir <base> --candidate-dir <cand>`:
-       Validates canonical `results/*.csv` schemas, `100%` `verified == 1`, loss-cliff
-       non-collapse (`L99 >= 0.70 * L5` and `L99 >= 0.70 * L50`), ratchet-only row
-       preservation (`0` deleted rows), and `<= 5.0%` noise band vs pinned baseline CSVs.
+       Validates canonical `results/*.csv` schemas, `100%` `verified == 1`, strictly positive
+       populated latency cells (`> 0 ns`), multi-loss `L99` non-collapse (`L99 >= 0.70 * L_ref`
+       across all `L5`/`L10`/`L50` reference points, including decoder-only rows), ratchet-only
+       row preservation (`0` deleted rows), and finite `[0.0, 5.0]%` noise band vs baseline CSVs.
 """
 
 from __future__ import annotations
@@ -860,7 +861,7 @@ def check_results_dir(
             seen_keys.add(rk)
             lat_cols = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
             has_any_metric = False
-            for mc in (*tput_cols, *lat_cols):
+            for mc in tput_cols:
                 ms = (r.get(mc) or "").strip()
                 if ms:
                     try:
@@ -869,8 +870,22 @@ def check_results_dir(
                         raise GateFailure(f"Non-numeric metric {mc}={ms!r} at {fname} row {idx}") from exc
                     if not math.isfinite(mv):
                         raise GateFailure(f"Non-finite (NaN/Inf) metric {mc}={ms!r} at {fname} row {idx}")
+                    if mv < 0.0 or (lat_cols and mv <= 0.0):
+                        raise GateFailure(f"Non-positive throughput metric {mc}={ms!r} at {fname} row {idx}")
                     if mv > 0.0:
                         has_any_metric = True
+            for mc in lat_cols:
+                ms = (r.get(mc) or "").strip()
+                if ms:
+                    try:
+                        mv = float(ms)
+                    except ValueError as exc:
+                        raise GateFailure(f"Non-numeric latency metric {mc}={ms!r} at {fname} row {idx}") from exc
+                    if not math.isfinite(mv):
+                        raise GateFailure(f"Non-finite (NaN/Inf) latency metric {mc}={ms!r} at {fname} row {idx}")
+                    if mv <= 0.0:
+                        raise GateFailure(f"Non-positive latency metric {mc}={ms!r} at {fname} row {idx}")
+                    has_any_metric = True
             if lat_cols and not has_any_metric:
                 raise GateFailure(f"{fname} row {idx} ({rk}) has zero active throughput or latency metrics")
             st = (r.get("status") or "").strip()
@@ -882,21 +897,36 @@ def check_results_dir(
                 raise GateFailure(f"{fname} row {idx} (status={st or 'ok'!r}) has verified={r['verified']!r} != '1'")
 
         if fname == "serval_v2_benchmarks.csv":
-            # Enforce L99 >= 0.70 * L5 and L99 >= 0.70 * L50 across (suite, isa, K, S) loss curves
-            by_group: Dict[Tuple[str, str, str, str], Dict[int, Tuple[float, float]]] = {}
+            # Enforce L99 >= 0.70 * L_ref across all multi-point (suite, isa, K, W, S, reorder, cadence, burst)
+            # loss curves (including decoder-only rows where enc_gbs is blank).
+            by_group: Dict[Tuple[str, ...], Dict[int, Tuple[float, float]]] = {}
             for r in rows:
                 loss_s = (r.get("loss") or "").strip()
                 enc_s = (r.get("enc_gbs") or "").strip()
                 dec_s = (r.get("dec_gbs") or "").strip()
-                if not loss_s or not enc_s or not dec_s:
+                if not loss_s or (not enc_s and not dec_s):
                     continue
-                gkey = (r["suite"].strip(), r["isa"].strip(), (r.get("K") or "").strip(), r["S"].strip())
-                by_group.setdefault(gkey, {})[int(loss_s)] = (float(enc_s), float(dec_s))
+                gkey = (
+                    r["suite"].strip(),
+                    r["isa"].strip(),
+                    (r.get("K") or "").strip(),
+                    (r.get("W") or "").strip(),
+                    r["S"].strip(),
+                    (r.get("reorder") or "").strip(),
+                    (r.get("cadence") or "").strip(),
+                    (r.get("burst") or "").strip(),
+                )
+                by_group.setdefault(gkey, {})[int(loss_s)] = (
+                    float(enc_s) if enc_s else 0.0,
+                    float(dec_s) if dec_s else 0.0,
+                )
+            checked_loss_pairs = 0
             for gkey, lmap in by_group.items():
                 if 99 in lmap:
                     enc99, dec99 = lmap[99]
                     for ref_loss in (5, 10, 50):
                         if ref_loss in lmap:
+                            checked_loss_pairs += 1
                             enc_ref, dec_ref = lmap[ref_loss]
                             if enc_ref > 0 and enc99 < loss_cliff_min_ratio * enc_ref:
                                 raise GateFailure(
@@ -908,6 +938,8 @@ def check_results_dir(
                                     f"Decode loss cliff on {gkey}: L99={dec99:.4f} < "
                                     f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={dec_ref:.4f}"
                                 )
+            if checked_loss_pairs == 0:
+                raise GateFailure("serval_v2_benchmarks.csv contains 0 multi-loss L99 reference pairs")
     notes.append(f"Validated {len(CANONICAL_CSV_SPECS)} canonical CSVs ({total_rows} verified rows, 0 loss cliffs)")
     return notes
 
@@ -917,6 +949,10 @@ def compare_results_dirs(
     cand_dir: Path,
     max_noise_pct: float = FROZEN_MAX_NOISE_PCT,
 ) -> List[str]:
+    if not math.isfinite(max_noise_pct) or not (0.0 <= max_noise_pct <= FROZEN_MAX_NOISE_PCT):
+        raise GateFailure(
+            f"Invalid max_noise_pct={max_noise_pct!r}: must be finite and within [0.0, {FROZEN_MAX_NOISE_PCT:.1f}]"
+        )
     check_results_dir(base_dir)
     check_results_dir(cand_dir)
     compared_cells = 0
@@ -948,6 +984,11 @@ def compare_results_dirs(
                 if not math.isfinite(b_val) or not math.isfinite(c_val):
                     raise GateFailure(f"Non-finite metric {metric} on row {k} in {fname}: base={bs!r}, cand={cs!r}")
                 if b_val > 0.0:
+                    if c_val <= 0.0:
+                        raise GateFailure(
+                            f"Non-positive candidate throughput metric {metric} on row {k} in {fname}: "
+                            f"base={b_val:.4f}, cand={c_val:.4f}"
+                        )
                     floor = b_val * (1.0 - max_noise_pct / 100.0)
                     if c_val < floor:
                         reg_pct = 100.0 * (b_val - c_val) / b_val
@@ -968,6 +1009,11 @@ def compare_results_dirs(
                 c_val = float(cs)
                 if not math.isfinite(b_val) or not math.isfinite(c_val):
                     raise GateFailure(f"Non-finite latency metric {metric} on row {k} in {fname}: base={bs!r}, cand={cs!r}")
+                if b_val <= 0.0 or c_val <= 0.0:
+                    raise GateFailure(
+                        f"Non-positive latency metric {metric} on row {k} in {fname}: "
+                        f"base={b_val:.4f}, cand={c_val:.4f}"
+                    )
                 if b_val > 0.0:
                     ceil_val = b_val * (1.0 + max_noise_pct / 100.0)
                     if c_val > ceil_val:
@@ -984,7 +1030,7 @@ def compare_results_dirs(
 
 
 # ---------------------------------------------------------------------------
-# 5. Deterministic 16-Case Self-Test Suite (`--self-test`)
+# 5. Deterministic 20-Case Self-Test Suite (`--self-test`)
 # ---------------------------------------------------------------------------
 
 
@@ -1251,6 +1297,65 @@ def run_self_tests(repo_root: Path) -> List[str]:
         cand_v2.write_text(orig_v2_csv, encoding="utf-8")
         passed.append("18_r4_t32_latency_regression_rejected")
 
+        # Case 19: Nonpositive latency cells (0 and -1 ns) on canonical lines (r4, m2, t32) and decoder-only L99 cliff fail closed (R42-P0-1, R42-P2-8b)
+        comb_idx = hdr_cols.index("combined_ns")
+        decrep_idx = hdr_cols.index("dec_rep_p50_ns")
+        for tag, prefix, col_i, bad_val in (
+            ("19a_r4_emit_zero", "r4,avx512_gfni,", emit_idx, "0"),
+            ("19b_r4_comb_neg", "r4,avx512_gfni,", comb_idx, "-1"),
+            ("19c_m2_decrep_zero", "m2,avx512_gfni,", decrep_idx, "0"),
+        ):
+            bad_rows: List[str] = [v2_lines[0]]
+            did_mut = False
+            for ln in v2_lines[1:]:
+                if ln.startswith(prefix) and not did_mut:
+                    cols = ln.split(",")
+                    cols[col_i] = bad_val
+                    bad_rows.append(",".join(cols))
+                    did_mut = True
+                else:
+                    bad_rows.append(ln)
+            if not did_mut:
+                raise GateFailure(f"Failed to locate {prefix} row for {tag}")
+            cand_v2.write_text("\n".join(bad_rows) + "\n", encoding="utf-8")
+            expect_gate_failure(tag + "_check", lambda: check_results_dir(cand_res), "Non-positive latency metric")
+            expect_gate_failure(
+                tag + "_cmp",
+                lambda: compare_results_dirs(fix / "results", cand_res),
+                "Non-positive latency metric",
+            )
+        # Decoder-only m2 synthetic L99 loss cliff (< 0.70 * L10 with blank enc_gbs)
+        m2_ref_cols: Optional[List[str]] = None
+        for ln in v2_lines[1:]:
+            if ln.startswith("m2,avx512_gfni,,128,1408,10,0,"):
+                m2_ref_cols = ln.split(",")
+                break
+        if m2_ref_cols is None:
+            raise GateFailure("Failed to locate m2 L10 reference row for 19d")
+        loss_idx = hdr_cols.index("loss")
+        dec_idx = hdr_cols.index("dec_gbs")
+        m2_l99 = list(m2_ref_cols)
+        m2_l99[loss_idx] = "99"
+        m2_l99[dec_idx] = f"{float(m2_ref_cols[dec_idx]) * 0.50:.4f}"
+        cand_v2.write_text("\n".join(v2_lines + [",".join(m2_l99)]) + "\n", encoding="utf-8")
+        expect_gate_failure("19d_m2_deconly_cliff", lambda: check_results_dir(cand_res), "Decode loss cliff")
+        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+        passed.append("19_nonpositive_latency_and_deconly_cliff_rejected")
+
+        # Case 20: Unbounded or non-finite --max-noise-pct (6.0, -0.1, NaN, Inf) fails closed (R42-P1-3)
+        for tag, bad_noise in (
+            ("20a_noise_gt5", 6.0),
+            ("20b_noise_neg", -0.1),
+            ("20c_noise_nan", float("nan")),
+            ("20d_noise_inf", float("inf")),
+        ):
+            expect_gate_failure(
+                tag,
+                lambda bn=bad_noise: compare_results_dirs(fix / "results", cand_res, max_noise_pct=bn),
+                "Invalid max_noise_pct",
+            )
+        passed.append("20_invalid_max_noise_pct_rejected")
+
     return passed
 
 
@@ -1261,7 +1366,7 @@ def run_self_tests(repo_root: Path) -> List[str]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Serval fail-closed Spec-Anchor & Performance Gate")
-    ap.add_argument("--self-test", action="store_true", help="Run 16 positive & negative fail-closed self-tests")
+    ap.add_argument("--self-test", action="store_true", help="Run 20 positive & negative fail-closed self-tests")
     ap.add_argument("--check-source", nargs="?", const=".", metavar="REPO_ROOT", help="Audit source Spec Anchor")
     ap.add_argument("--check-build", metavar="BUILD_DIR", help="Audit hooks-off shared build, ABI, stack & sections")
     ap.add_argument("--baseline-build", metavar="BASE_BUILD_DIR", help="Baseline build for static/PMU insn & A/B parity")
@@ -1281,6 +1386,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ran_any = False
 
     try:
+        if not math.isfinite(args.max_noise_pct) or not (0.0 <= args.max_noise_pct <= FROZEN_MAX_NOISE_PCT):
+            raise GateFailure(
+                f"Invalid --max-noise-pct={args.max_noise_pct!r}: must be finite and within [0.0, {FROZEN_MAX_NOISE_PCT:.1f}]"
+            )
+        if not math.isfinite(args.max_insn_drift_pct) or args.max_insn_drift_pct < 0.0:
+            raise GateFailure(f"Invalid --max-insn-drift-pct={args.max_insn_drift_pct!r}")
+        if not math.isfinite(args.ab_max_regression_pct) or args.ab_max_regression_pct < 0.0:
+            raise GateFailure(f"Invalid --ab-max-regression-pct={args.ab_max_regression_pct!r}")
         if args.self_test:
             ran_any = True
             tests = run_self_tests(script_repo_root)

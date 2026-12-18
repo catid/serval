@@ -23,7 +23,7 @@ import statistics
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 STUDENT_T_975 = {
@@ -68,16 +68,32 @@ def sha256_file(p: str) -> str:
 
 
 def git_sha_dirty(repo_root: Path) -> str:
-    try:
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "--short=12", "HEAD"], cwd=repo_root, text=True
-        ).strip()
-        dirty = subprocess.check_output(
-            ["git", "status", "--porcelain"], cwd=repo_root, text=True
-        ).strip()
-        return f"{sha}-dirty" if dirty else sha
-    except Exception:
-        return "unknown"
+    sha = subprocess.check_output(
+        ["git", "rev-parse", "--short=12", "HEAD"], cwd=repo_root, text=True
+    ).strip()
+    dirty = subprocess.check_output(
+        ["git", "status", "--porcelain", "-uall"], cwd=repo_root, text=True
+    ).strip()
+    if not sha:
+        raise RuntimeError(f"Failed to resolve git HEAD in {repo_root}")
+    return f"{sha}-dirty" if dirty else sha
+
+
+def resolve_binary_git_sha(bin_path: str, fallback_root: Optional[Path] = None) -> str:
+    bdir = Path(bin_path).resolve().parent
+    cache = bdir / "CMakeCache.txt"
+    if cache.is_file():
+        for ln in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+                src = Path(ln.split("=", 1)[1].strip())
+                if src.is_dir():
+                    return git_sha_dirty(src)
+    for anc in [bdir, *bdir.parents]:
+        if (anc / ".git").exists():
+            return git_sha_dirty(anc)
+    if fallback_root is not None:
+        return git_sha_dirty(fallback_root)
+    raise RuntimeError(f"Unable to resolve source git repository for binary {bin_path}")
 
 
 def parse_kv_line(out: str) -> Dict[str, str]:
@@ -119,10 +135,12 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parents[2]
     results_dir = Path(__file__).resolve().parent / "results"
     k05_csv = results_dir / "r4_stage3_k05_abba.csv"
-    direct_tmp_csv = Path("/tmp/serval_r41_k05_direct_tmp.csv")
+    direct_tmp_csv = results_dir / ".r4_k05_direct_tmp.csv"
     sr_csv = results_dir / "r4_stage3_multi_isa_sr_ab.csv"
 
-    g_sha = git_sha_dirty(repo_root)
+    base_git_sha = resolve_binary_git_sha(args.base_bin)
+    cand_git_sha = resolve_binary_git_sha(args.cand_bin, repo_root)
+    g_sha = f"{base_git_sha}:{cand_git_sha}"
     base_sha256 = sha256_file(args.base_bin)
     cand_sha256 = sha256_file(args.cand_bin)
 
@@ -202,8 +220,8 @@ def main() -> int:
             gm_cb, _, _ = paired_geomean_and_ci95(base_comb, cand_comb)
             d_val = 3 if w <= 128 else 5
             # Exact production fold share (pp.L - pp.scan_steps) / pp.L from r4_get_profile_params!
-            prod_fold_shares = {64: 100.0 * 2.0 / 15.0, 128: 100.0 * 1.0 / 15.0,
-                                1024: 100.0 * 9.0 / 85.0, 4096: 100.0 * 19.0 / 255.0, 16384: 100.0 * 25.0 / 255.0}
+            prod_fold_shares = {64: 100.0 * 3.0 / 15.0, 128: 100.0 * 3.0 / 15.0,
+                                1024: 100.0 * 9.0 / 85.0, 4096: 100.0 * 26.0 / 255.0, 16384: 100.0 * 26.0 / 255.0}
             k05_rows.append({
                 "suite": "r4_encode",
                 "isa": isa,

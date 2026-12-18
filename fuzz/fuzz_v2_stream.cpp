@@ -459,6 +459,7 @@ void fuzz_uep(FuzzReader& r) {
     }
 
     std::map<uint64_t, std::vector<uint8_t>> truth;
+    std::map<uint64_t, uint8_t> known_in_dec;
     struct DeferredSrc {
         uint64_t seq;
         std::vector<uint8_t> data;
@@ -466,7 +467,23 @@ void fuzz_uep(FuzzReader& r) {
     std::vector<DeferredSrc> reorder_q;
     uint64_t next_src_seq = 0u;
     uint32_t next_rep_ord = 0u;
+    uint64_t dec_frontier = 0u;
+    bool has_dec_frontier = false;
     bool injected_corruption = false;
+
+    auto note_dec_known = [&](uint64_t s_seq, bool advances_frontier) {
+        known_in_dec[s_seq] = 1u;
+        if (advances_frontier && (!has_dec_frontier || s_seq > dec_frontier)) {
+            dec_frontier = s_seq;
+            has_dec_frontier = true;
+        }
+    };
+    auto note_dec_frontier = [&](uint64_t s_seq) {
+        if (!has_dec_frontier || s_seq > dec_frontier) {
+            dec_frontier = s_seq;
+            has_dec_frontier = true;
+        }
+    };
 
     std::vector<uint8_t> pkt(s_max);
     std::vector<uint8_t> wire(s_max + 96u);
@@ -504,6 +521,7 @@ void fuzz_uep(FuzzReader& r) {
             if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u && out[0] > 2u) {
                 std::abort();
             }
+            known_in_dec[rseq] = 1u;
             if (!injected_corruption) {
                 const auto it = truth.find(rseq);
                 if (it == truth.end() || it->second.size() != rlen ||
@@ -548,8 +566,9 @@ void fuzz_uep(FuzzReader& r) {
                 serval_status_t st = serval_stream_v2_decoder_add_source(dec, seq, pkt.data(), len);
                 if (st == SERVAL_STATUS_NEED_DRAIN) {
                     drain_dec();
-                    (void)serval_stream_v2_decoder_add_source(dec, seq, pkt.data(), len);
+                    st = serval_stream_v2_decoder_add_source(dec, seq, pkt.data(), len);
                 }
+                if (st == SERVAL_STATUS_OK) note_dec_known(seq, true);
                 drain_dec();
             } else if (act == 2u && reorder_q.size() < 8u) {
                 // Out-of-order source delivery queue (truth[rseq] invariant preserved!)
@@ -562,8 +581,9 @@ void fuzz_uep(FuzzReader& r) {
                 serval_status_t st = serval_stream_v2_decoder_add_source(dec, ds.seq, ds.data.data(), ds.data.size());
                 if (st == SERVAL_STATUS_NEED_DRAIN) {
                     drain_dec();
-                    (void)serval_stream_v2_decoder_add_source(dec, ds.seq, ds.data.data(), ds.data.size());
+                    st = serval_stream_v2_decoder_add_source(dec, ds.seq, ds.data.data(), ds.data.size());
                 }
+                if (st == SERVAL_STATUS_OK) note_dec_known(ds.seq, true);
                 drain_dec();
             }
         } else if (kind <= 4u) {
@@ -582,14 +602,113 @@ void fuzz_uep(FuzzReader& r) {
                     dec, dec_ord, next_src_seq - 1u, wire.data(), wbytes);
                 if (dst == SERVAL_STATUS_NEED_DRAIN) {
                     drain_dec();
-                    (void)serval_stream_v2_decoder_add_repair(
+                    dst = serval_stream_v2_decoder_add_repair(
                         dec, dec_ord, next_src_seq - 1u, wire.data(), wbytes);
+                }
+                if (dst == SERVAL_STATUS_OK || dst == SERVAL_STATUS_DEPENDENT_REPAIR) {
+                    note_dec_frontier(next_src_seq - 1u);
                 }
                 drain_dec();
             }
         } else if (kind == 5u) {
-            // [P1-8 / E13 / C1] Rejectable body corruption + forced clean follow-up recovery WITH
-            // byte-exact `truth[rseq]` shadow oracle ACTIVE (`injected_corruption` stays false!)!
+            // [R42-P1-6 / P1-8] (a) Exact per-field tier_off (GF8=18, GF16=17, GF32=16+2*(body_b/4)) +
+            // (b) Deterministic 2-erasure post-rejection recovery & delivery assertion when oracle is clean!
+            if (!injected_corruption && dec_opts.u_cap >= 2u && dec_opts.v_max >= 4u &&
+                (!has_dec_frontier || next_src_seq <= dec_frontier + w)) {
+                const uint64_t win_base = (next_src_seq > w) ? (next_src_seq - w) : 0u;
+                for (uint64_t ps = win_base; ps < next_src_seq; ++ps) {
+                    if (known_in_dec.find(ps) == known_in_dec.end()) {
+                        const auto it = truth.find(ps);
+                        if (it != truth.end()) {
+                            serval_status_t pst = serval_stream_v2_decoder_add_source(
+                                dec, ps, it->second.data(), it->second.size());
+                            if (pst == SERVAL_STATUS_NEED_DRAIN) {
+                                drain_dec();
+                                pst = serval_stream_v2_decoder_add_source(
+                                    dec, ps, it->second.data(), it->second.size());
+                            }
+                            if (pst == SERVAL_STATUS_OK) note_dec_known(ps, true);
+                            drain_dec();
+                        }
+                    }
+                }
+                reorder_q.clear();
+
+                const uint64_t m0 = next_src_seq++;
+                const uint64_t m1 = next_src_seq++;
+                for (uint64_t ms : {m0, m1}) {
+                    const size_t mlen = 1u + (r.u16() % s_max);
+                    r.bytes(pkt.data(), mlen);
+                    if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) {
+                        pkt[0] = static_cast<uint8_t>(pkt[0] % 3u);
+                    }
+                    truth[ms] = std::vector<uint8_t>(pkt.data(), pkt.data() + mlen);
+                    if (serval_stream_v2_encoder_add_source(enc, ms, pkt.data(), mlen) != SERVAL_STATUS_OK) {
+                        std::abort();
+                    }
+                }
+                if (law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT) {
+                    next_rep_ord = ((next_rep_ord + 11u) / 12u) * 12u;
+                } else if (law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) {
+                    next_rep_ord = ((next_rep_ord + 14u) / 15u) * 15u;
+                }
+                const uint64_t r0_ord = static_cast<uint64_t>(next_rep_ord++) | (3ULL << 56u);
+                const uint64_t r1_ord = static_cast<uint64_t>(next_rep_ord++) | (3ULL << 56u);
+                std::vector<uint8_t> w0_clean(wire.size()), w0_bad(wire.size()), w1_clean(wire.size());
+                size_t l0 = 0u, l1 = 0u;
+                if (serval_stream_v2_encoder_emit_repair(enc, r0_ord, w0_clean.data(), w0_clean.size(), &l0) !=
+                        SERVAL_STATUS_OK ||
+                    serval_stream_v2_encoder_emit_repair(enc, r1_ord, w1_clean.data(), w1_clean.size(), &l1) !=
+                        SERVAL_STATUS_OK ||
+                    l0 <= 16u) {
+                    std::abort();
+                }
+                serval_status_t st0 = serval_stream_v2_decoder_add_repair(dec, r0_ord, m1, w0_clean.data(), l0);
+                if (st0 == SERVAL_STATUS_NEED_DRAIN) {
+                    drain_dec();
+                    st0 = serval_stream_v2_decoder_add_repair(dec, r0_ord, m1, w0_clean.data(), l0);
+                }
+                if (st0 != SERVAL_STATUS_OK) std::abort();
+                note_dec_frontier(m1);
+
+                w0_bad = w0_clean;
+                const size_t body0 = l0 - 16u;
+                if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) {
+                    const size_t tier_off = is_gf8
+                                                ? 18u
+                                                : ((law == SERVAL_V2_LAW_UEP_GF16_CAUCHY) ? 17u
+                                                                                          : (16u + 2u * (body0 / 4u)));
+                    if (tier_off >= l0) std::abort();
+                    w0_bad[tier_off] ^= 0xFCu;
+                } else {
+                    w0_bad[16u] ^= 0x5Au;
+                }
+                if (serval_stream_v2_decoder_add_repair(dec, r0_ord, m1, w0_bad.data(), l0) !=
+                    SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                    std::abort();
+                }
+                drain_dec();
+                if (known_in_dec.count(m0) != 0u || known_in_dec.count(m1) != 0u) {
+                    std::abort();
+                }
+
+                serval_status_t st1 = serval_stream_v2_decoder_add_repair(dec, r1_ord, m1, w1_clean.data(), l1);
+                if (st1 == SERVAL_STATUS_NEED_DRAIN) {
+                    drain_dec();
+                    st1 = serval_stream_v2_decoder_add_repair(dec, r1_ord, m1, w1_clean.data(), l1);
+                }
+                if (st1 == SERVAL_STATUS_NEED_DRAIN) {
+                    drain_dec();
+                } else if (st1 != SERVAL_STATUS_OK) {
+                    std::abort();
+                }
+                drain_dec();
+                if (known_in_dec.count(m0) != 1u || known_in_dec.count(m1) != 1u) {
+                    std::abort();
+                }
+                continue;
+            }
+
             if (next_src_seq == 0u) continue;
             const uint32_t ord = next_rep_ord++;
             const uint64_t rep_ord = static_cast<uint64_t>(ord) | (3ULL << 56u);
@@ -599,25 +718,18 @@ void fuzz_uep(FuzzReader& r) {
                 wbytes > 18u) {
                 const uint8_t flip = static_cast<uint8_t>(0x40u | (1u + (r.u8() % 63u)));
                 const size_t body_b = wbytes - 16u;
-                // Corrupt len16 high byte when s_max <= 255 (plane 1 byte 0 in GF32/GF16, byte 1 in GF8)
-                // OR tier byte high bits (> 2) when PREFIX_TIER is enabled -> 100% algebraically invalid!
                 bool rejectable_flip = false;
-                if (s_max <= 255u) {
-                    if (is_gf8) {
-                        wire[17] ^= flip;
-                        rejectable_flip = true;
-                    } else if (law == SERVAL_V2_LAW_UEP_GF16_CAUCHY && (body_b % 2u == 0u) && (body_b / 2u >= 1u)) {
-                        wire[16u + (body_b / 2u)] ^= flip;
-                        rejectable_flip = true;
-                    } else if (!is_gf8 && law != SERVAL_V2_LAW_UEP_GF16_CAUCHY && (body_b % 4u == 0u) && (body_b / 4u >= 1u)) {
-                        wire[16u + (body_b / 4u)] ^= flip;
-                        rejectable_flip = true;
-                    }
+                if (s_max <= 255u && is_gf8) {
+                    wire[17] ^= flip;
+                    rejectable_flip = true;
                 } else if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) {
-                    const size_t tier_off = is_gf8 ? 18u : (16u + 2u * (body_b / ((law == SERVAL_V2_LAW_UEP_GF16_CAUCHY) ? 2u : 4u)));
+                    const size_t tier_off = is_gf8
+                                                ? 18u
+                                                : ((law == SERVAL_V2_LAW_UEP_GF16_CAUCHY) ? 17u
+                                                                                          : (16u + 2u * (body_b / 4u)));
                     if (tier_off < wbytes) {
                         wire[tier_off] ^= 0xFCu;
-                        rejectable_flip = true;
+                        rejectable_flip = is_gf8;
                     }
                 }
                 if (!rejectable_flip) {
@@ -628,12 +740,14 @@ void fuzz_uep(FuzzReader& r) {
                 serval_status_t dst = serval_stream_v2_decoder_add_repair(dec, rep_ord, ns, wire.data(), wbytes);
                 if (dst == SERVAL_STATUS_NEED_DRAIN) {
                     drain_dec();
-                    (void)serval_stream_v2_decoder_add_repair(dec, rep_ord, ns, wire.data(), wbytes);
+                    dst = serval_stream_v2_decoder_add_repair(dec, rep_ord, ns, wire.data(), wbytes);
+                }
+                if (dst == SERVAL_STATUS_OK) {
+                    injected_corruption = true;
+                    note_dec_frontier(ns);
                 }
                 drain_dec();
 
-                // Forced clean follow-up recovery (`P1-8`): emit & feed 2 clean repairs (triggering 2-strike
-                // eviction if the poisoned repair entered as a dormant pivot!) while shadow oracle checks memcmp==0!
                 for (uint32_t fu = 0u; fu < 2u; ++fu) {
                     const uint64_t clean_ord = static_cast<uint64_t>(next_rep_ord++) | (3ULL << 56u);
                     size_t cw = 0u;
@@ -642,7 +756,10 @@ void fuzz_uep(FuzzReader& r) {
                         serval_status_t cst = serval_stream_v2_decoder_add_repair(dec, clean_ord, ns, wire.data(), cw);
                         if (cst == SERVAL_STATUS_NEED_DRAIN) {
                             drain_dec();
-                            (void)serval_stream_v2_decoder_add_repair(dec, clean_ord, ns, wire.data(), cw);
+                            cst = serval_stream_v2_decoder_add_repair(dec, clean_ord, ns, wire.data(), cw);
+                        }
+                        if (cst == SERVAL_STATUS_OK || cst == SERVAL_STATUS_DEPENDENT_REPAIR) {
+                            note_dec_frontier(ns);
                         }
                         drain_dec();
                     }
@@ -689,12 +806,17 @@ void fuzz_uep(FuzzReader& r) {
                 std::abort();
             }
             const uint64_t keep_span = static_cast<uint64_t>(w) + dec_opts.reorder_capacity;
-            if (next_src_seq > keep_span + 1ULL) {
-                const uint64_t late_seq = (r.u8() % static_cast<uint32_t>(next_src_seq - keep_span - 1ULL));
-                const serval_status_t lst =
-                    serval_stream_v2_decoder_add_source(dec, late_seq, pkt.data(), len);
-                if (lst != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
-                    std::abort();
+            if (!injected_corruption && has_dec_frontier && dec_frontier > keep_span) {
+                const uint64_t exp_lim = dec_frontier - keep_span;
+                for (uint64_t cand = 0u; cand < exp_lim; ++cand) {
+                    if (known_in_dec.find(cand) == known_in_dec.end()) {
+                        const serval_status_t lst =
+                            serval_stream_v2_decoder_add_source(dec, cand, pkt.data(), len);
+                        if (lst != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
+                            std::abort();
+                        }
+                        break;
+                    }
                 }
             }
             drain_dec();
@@ -707,9 +829,12 @@ void fuzz_uep(FuzzReader& r) {
             cur_epoch = ep;
             next_src_seq = 0u;
             next_rep_ord = 0u;
+            dec_frontier = 0u;
+            has_dec_frontier = false;
             injected_corruption = false;
             reorder_q.clear();
             truth.clear();
+            known_in_dec.clear();
         }
     }
 

@@ -461,7 +461,11 @@ func NewStreamDecoderWithPool(cfg StreamConfig, pool *ThreadPool) (*StreamDecode
 
 func (st *decoderState) isCallbackOwner() bool {
 	owner := st.cbGID.Load()
-	return owner != 0 && owner == currentGoroutineID()
+	if owner <= 0 {
+		return false
+	}
+	gid := currentGoroutineID()
+	return gid > 0 && owner == gid
 }
 
 func (st *decoderState) enterCallback() int64 {
