@@ -742,7 +742,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
         rel = p.relative_to(repo_root).as_posix()
         active_with_strings = strip_if0_blocks(strip_comments_only(p.read_text(encoding="utf-8")))
         tbl_matches = list(
-            re.finditer(r"constexpr\s+KernelTable\s+[a-zA-Z0-9_]+\s*\{([^}]*)\}", active_with_strings, re.DOTALL)
+            re.finditer(r"constexpr\s+KernelTable\s+[a-zA-Z0-9_]+\s*(?:=\s*)?\{([^}]*)\}", active_with_strings, re.DOTALL)
         )
         if not tbl_matches:
             raise GateFailure(f"Missing constexpr KernelTable initializer in {rel}")
@@ -2711,6 +2711,11 @@ def run_self_tests(repo_root: Path) -> List[str]:
         ag_p.write_text(orig_ag.replace("0x11D", "0x11D0"), encoding="utf-8")
         expect_gate_failure("34e_anchor_word_boundary", lambda: check_source_tree(fix), "0x11D")
         ag_p.write_text(orig_ag, encoding="utf-8")
+
+        copy_init_ksc = orig_ksc + "\nconstexpr KernelTable kSecondaryCopyInit = { IsaLevel::Scalar, \"S\", nullptr };\n"
+        k_sc.write_text(copy_init_ksc, encoding="utf-8")
+        expect_gate_failure("34f_copy_list_init_kt", lambda: check_source_tree(fix), "Incomplete KernelTable")
+        k_sc.write_text(orig_ksc, encoding="utf-8")
         passed.append("34_source_gate_elif_zero_slot_and_hpp_alloc_rejected")
 
         # Case 35: PUB-P2-12 — Empty baseline_secs and zero candidate instruction count fail closed
