@@ -324,11 +324,15 @@ static_assert(kWireV2StreamUep == 101u, "UEP profile ID mismatch");
 namespace detail {
 [[nodiscard]] const char* wire_profile_name_impl(serval_wire_profile_t profile) noexcept;
 }  // namespace detail
+[[nodiscard]] inline constexpr uint32_t effective_uep_law(uint32_t coding_law) noexcept {
+    return (coding_law == SERVAL_V2_LAW_DEFAULT)
+               ? static_cast<uint32_t>(SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY)
+               : coding_law;
+}
+
 [[nodiscard]] serval_status_t stream_config_default(serval_v2_options_t* out_opts,
                                                     serval_wire_profile_t profile,
                                                     bool experimental_enabled) noexcept;
-[[nodiscard]] serval_status_t stream_uep_config_default(serval_v2_options_t* out_opts,
-                                                        serval_v2_coding_law_t coding_law) noexcept;
 [[nodiscard]] serval_status_t validate_stream_options(const serval_v2_options_t* opts,
                                                       uint32_t expected_role,
                                                       bool experimental_enabled) noexcept;

@@ -44,20 +44,62 @@ using UepDecoderStats = ::serval_uep_decoder_stats_t;
     return ::serval_stream_v2_config_default(&out_opts, profile);
 }
 
-[[nodiscard]] inline Status stream_uep_config_default(Options& out_opts, CodingLaw coding_law) noexcept {
-    return ::serval_stream_v2_uep_config_default(&out_opts, coding_law);
+[[nodiscard]] inline Status repair_max_wire_bytes(const Options& opts, size_t& out_wire_bytes) noexcept {
+    return ::serval_stream_v2_repair_max_wire_bytes(&opts, &out_wire_bytes);
 }
 
-[[nodiscard]] inline Status uep_pack_repair_ord(uint32_t ord31,
+[[nodiscard]] inline Status pack_uep_repair_ord(uint32_t ord31,
                                                 UepDirective directive,
                                                 uint8_t custom_span,
                                                 uint16_t qwire_cap,
                                                 uint64_t& out_repair_ord) noexcept {
-    return ::serval_stream_v2_uep_pack_repair_ord(ord31, directive, custom_span, qwire_cap, &out_repair_ord);
+    return ::serval_stream_v2_pack_uep_repair_ord(ord31, directive, custom_span, qwire_cap, &out_repair_ord);
 }
 
-[[nodiscard]] inline Status uep_repair_max_wire_bytes(const Options& opts, size_t& out_wire_bytes) noexcept {
-    return ::serval_stream_v2_uep_repair_max_wire_bytes(&opts, &out_wire_bytes);
+[[nodiscard]] inline Status encoder_add_source(serval_stream_v2_encoder_t* enc,
+                                               uint64_t seq,
+                                               const uint8_t* data,
+                                               size_t data_bytes,
+                                               UepTier tier = SERVAL_UEP_TIER_HIGH) noexcept {
+    return ::serval_stream_v2_encoder_add_source(enc, seq, tier, data, data_bytes);
+}
+
+[[nodiscard]] inline Status encoder_emit_repair(serval_stream_v2_encoder_t* enc,
+                                                uint64_t repair_ord,
+                                                uint8_t* out_wire,
+                                                size_t out_cap,
+                                                size_t& out_written) noexcept {
+    return ::serval_stream_v2_encoder_emit_repair(enc, repair_ord, out_wire, out_cap, &out_written);
+}
+
+[[nodiscard]] inline Status decoder_add_source(serval_stream_v2_decoder_t* dec,
+                                               uint64_t seq,
+                                               const uint8_t* data,
+                                               size_t data_bytes,
+                                               UepTier tier = SERVAL_UEP_TIER_HIGH) noexcept {
+    return ::serval_stream_v2_decoder_add_source(dec, seq, tier, data, data_bytes);
+}
+
+[[nodiscard]] inline Status decoder_add_repair(serval_stream_v2_decoder_t* dec,
+                                               uint64_t repair_ord,
+                                               uint64_t newest_seq,
+                                               const uint8_t* wire_data,
+                                               size_t wire_bytes) noexcept {
+    return ::serval_stream_v2_decoder_add_repair(dec, repair_ord, newest_seq, wire_data, wire_bytes);
+}
+
+[[nodiscard]] inline Status decoder_pop_recovered(serval_stream_v2_decoder_t* dec,
+                                                  uint64_t& out_seq,
+                                                  uint8_t* out_data,
+                                                  size_t out_cap,
+                                                  size_t& out_bytes,
+                                                  UepTier* out_tier = nullptr) noexcept {
+    return ::serval_stream_v2_decoder_pop_recovered(dec, &out_seq, out_tier, out_data, out_cap, &out_bytes);
+}
+
+[[nodiscard]] inline Status uep_decoder_stats(const serval_stream_v2_decoder_t* dec,
+                                              UepDecoderStats& out_stats) noexcept {
+    return ::serval_stream_v2_uep_decoder_stats(dec, &out_stats);
 }
 
 }  // namespace serval::v2

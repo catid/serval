@@ -357,26 +357,29 @@ func TestV2StreamingR4R6AndLazyHorizon(t *testing.T) {
 		got := map[uint64][]byte{}
 		drain := func() {
 			for {
-				s, d, ok, err := dec.PopRecovered()
+				rec, ok, err := dec.PopRecovered()
 				if err != nil {
 					t.Fatalf("PopRecovered: %v", err)
 				}
 				if !ok {
 					break
 				}
-				got[s] = d
+				if rec.Tier != UepTierHigh {
+					t.Fatalf("expected UepTierHigh on R4 recovery, got %d", rec.Tier)
+				}
+				got[rec.Seq] = rec.Payload
 			}
 		}
 
 		rOrd := uint64(0)
 		for seq := uint64(0); seq < n; seq++ {
 			pkts[seq] = makePacket(seq, 192, 0xABCD)
-			if err := enc.AddSource(seq, pkts[seq]); err != nil {
+			if err := enc.AddSource(seq, UepTierHigh, pkts[seq]); err != nil {
 				t.Fatalf("enc.AddSource: %v", err)
 			}
 			if !dropped[seq] {
 				for {
-					err := dec.AddSource(seq, pkts[seq])
+					err := dec.AddSource(seq, UepTierHigh, pkts[seq])
 					if err == nil {
 						break
 					}
@@ -479,11 +482,11 @@ func TestV2StreamingT32VariableLength67B(t *testing.T) {
 			ln = 37
 		}
 		pkts[seq] = makePacket(seq, ln, 0x732)
-		if err := enc.AddSource(seq, pkts[seq]); err != nil {
+		if err := enc.AddSource(seq, UepTierHigh, pkts[seq]); err != nil {
 			t.Fatalf("t32 enc.AddSource(%d): %v", seq, err)
 		}
 		if !dropped[seq] {
-			if err := dec.AddSource(seq, pkts[seq]); err != nil {
+			if err := dec.AddSource(seq, UepTierHigh, pkts[seq]); err != nil {
 				t.Fatalf("t32 dec.AddSource(%d): %v", seq, err)
 			}
 		}
@@ -497,14 +500,17 @@ func TestV2StreamingT32VariableLength67B(t *testing.T) {
 					t.Fatalf("t32 AddRepair: %v", err)
 				}
 				for {
-					s, d, ok, err := dec.PopRecovered()
+					rec, ok, err := dec.PopRecovered()
 					if err != nil {
 						t.Fatalf("t32 PopRecovered: %v", err)
 					}
 					if !ok {
 						break
 					}
-					got[s] = d
+					if rec.Tier != UepTierHigh {
+						t.Fatalf("expected UepTierHigh on T32 recovery, got %d", rec.Tier)
+					}
+					got[rec.Seq] = rec.Payload
 				}
 				rOrd++
 			}
@@ -622,8 +628,8 @@ func TestGoLifecycleHardeningConcurrencyCallbackAndBounds(t *testing.T) {
 				_ = v2d.Close()
 				_ = pool.Close()
 			} else {
-				_ = v2e.AddSource(0, []byte{1, 2, 3})
-				_, _, _, _ = v2d.PopRecovered()
+				_ = v2e.AddSource(0, UepTierHigh, []byte{1, 2, 3})
+				_, _, _ = v2d.PopRecovered()
 			}
 		}(g)
 	}
@@ -845,16 +851,32 @@ func TestStreamUepPrioritizedDecodeAndErrors(t *testing.T) {
 	if got := WireProfileName(WireV2StreamUEP); got != "V2_STREAM_UEP" {
 		t.Fatalf("WireProfileName(WireV2StreamUEP) = %q, want V2_STREAM_UEP", got)
 	}
-	if _, err := UepPackRepairOrd(1, UepDirectiveHighOnly, 3, 0); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("UepPackRepairOrd invalid customSpan err = %v, want ErrInvalidArgument", err)
+	if _, err := PackUepRepairOrd(1, UepDirectiveHighOnly, 3, 0); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("PackUepRepairOrd invalid customSpan err = %v, want ErrInvalidArgument", err)
+	}
+	r4Opts, err := DefaultV2Options(WireV2StreamR4)
+	if err != nil {
+		t.Fatalf("DefaultV2Options(R4): %v", err)
+	}
+	r4Opts.SetPacketBytes(192)
+	if mw, err := StreamV2RepairMaxWireBytes(r4Opts); err != nil || mw != 192 {
+		t.Fatalf("StreamV2RepairMaxWireBytes(R4) = (%d, %v), want (192, nil)", mw, err)
+	}
+	t32Opts, err := DefaultV2Options(WireV2StreamT32)
+	if err != nil {
+		t.Fatalf("DefaultV2Options(T32): %v", err)
+	}
+	if mw, err := StreamV2RepairMaxWireBytes(t32Opts); err != nil || mw != 67 {
+		t.Fatalf("StreamV2RepairMaxWireBytes(T32) = (%d, %v), want (67, nil)", mw, err)
 	}
 
-	laws := []V2CodingLaw{V2LawUepGf8NormCauchy, V2LawUep3TierEgs, V2LawUepGf8SrCohort}
+	laws := []V2CodingLaw{V2LawDefault, V2LawUepGf8NormCauchy, V2LawUep3TierEgs, V2LawUepGf8SrCohort}
 	for _, law := range laws {
-		opts, err := DefaultUepOptions(law)
+		opts, err := DefaultV2Options(WireV2StreamUEP)
 		if err != nil {
-			t.Fatalf("DefaultUepOptions(%d): %v", law, err)
+			t.Fatalf("DefaultV2Options(UEP): %v", err)
 		}
+		opts.SetCodingLaw(law)
 		opts.SetWindow(24)
 		opts.SetPacketBytes(192)
 		opts.SetUCap(12)
@@ -862,14 +884,14 @@ func TestStreamUepPrioritizedDecodeAndErrors(t *testing.T) {
 		opts.SetReorderCapacity(8)
 		opts.SetSessionEpoch(0x21)
 
-		enc, err := NewStreamUepEncoder(opts)
+		enc, err := NewStreamV2Encoder(opts)
 		if err != nil {
-			t.Fatalf("NewStreamUepEncoder(%d): %v", law, err)
+			t.Fatalf("NewStreamV2Encoder(%d): %v", law, err)
 		}
-		dec, err := NewStreamUepDecoder(opts)
+		dec, err := NewStreamV2Decoder(opts)
 		if err != nil {
 			_ = enc.Close()
-			t.Fatalf("NewStreamUepDecoder(%d): %v", law, err)
+			t.Fatalf("NewStreamV2Decoder(%d): %v", law, err)
 		}
 
 		tiers := []UepTier{UepTierHigh, UepTierHigh, UepTierMid, UepTierLow, UepTierLow, UepTierLow}
@@ -895,11 +917,15 @@ func TestStreamUepPrioritizedDecodeAndErrors(t *testing.T) {
 
 		if law != V2LawUepGf8SrCohort {
 			for r := uint32(0); r < 2; r++ {
-				w, err := enc.EmitRepair(r, UepDirectiveHighOnly, 0, 0)
+				ord, err := PackUepRepairOrd(r, UepDirectiveHighOnly, 0, 0)
+				if err != nil {
+					t.Fatalf("PackUepRepairOrd HIGH_ONLY(%d): %v", r, err)
+				}
+				w, err := enc.EmitRepair(ord)
 				if err != nil {
 					t.Fatalf("EmitRepair HIGH_ONLY(%d): %v", r, err)
 				}
-				if err := dec.AddRepair(r, 5, w); err != nil {
+				if err := dec.AddRepair(uint64(r), 5, w); err != nil {
 					t.Fatalf("AddRepair HIGH_ONLY(%d): %v", r, err)
 				}
 			}
@@ -920,11 +946,15 @@ func TestStreamUepPrioritizedDecodeAndErrors(t *testing.T) {
 			}
 
 			for r := uint32(2); r < 4; r++ {
-				w, err := enc.EmitRepair(r, UepDirectiveFull, 0, 0)
+				ord, err := PackUepRepairOrd(r, UepDirectiveFull, 0, 0)
+				if err != nil {
+					t.Fatalf("PackUepRepairOrd FULL(%d): %v", r, err)
+				}
+				w, err := enc.EmitRepair(ord)
 				if err != nil {
 					t.Fatalf("EmitRepair FULL(%d): %v", r, err)
 				}
-				if err := dec.AddRepair(r, 5, w); err != nil {
+				if err := dec.AddRepair(uint64(r), 5, w); err != nil {
 					t.Fatalf("AddRepair FULL(%d): %v", r, err)
 				}
 			}
@@ -944,13 +974,17 @@ func TestStreamUepPrioritizedDecodeAndErrors(t *testing.T) {
 				}
 			}
 		} else {
-			got := make(map[uint64]UepRecoveredPacket)
+			got := make(map[uint64]V2RecoveredPacket)
 			for r := uint32(0); r < 4; r++ {
-				w, err := enc.EmitRepair(r, UepDirectiveFull, 0, 0)
+				ord, err := PackUepRepairOrd(r, UepDirectiveFull, 0, 0)
+				if err != nil {
+					t.Fatalf("SR4 PackUepRepairOrd(%d): %v", r, err)
+				}
+				w, err := enc.EmitRepair(ord)
 				if err != nil {
 					t.Fatalf("SR4 EmitRepair(%d): %v", r, err)
 				}
-				if err := dec.AddRepair(r, 5, w); err != nil {
+				if err := dec.AddRepair(uint64(r), 5, w); err != nil {
 					t.Fatalf("SR4 AddRepair(%d): %v", r, err)
 				}
 				items, err := dec.DrainRecovered()
@@ -972,9 +1006,9 @@ func TestStreamUepPrioritizedDecodeAndErrors(t *testing.T) {
 			}
 		}
 
-		st, err := dec.Stats()
+		st, err := dec.UepStats()
 		if err != nil {
-			t.Fatalf("dec.Stats(): %v", err)
+			t.Fatalf("dec.UepStats(): %v", err)
 		}
 		if st.TotalRecoveries != 4 {
 			t.Fatalf("TotalRecoveries = %d, want 4", st.TotalRecoveries)
@@ -1014,7 +1048,7 @@ func TestHandleValueCopyConcurrentCloseAndFinalizer(t *testing.T) {
 	runtime.GC()
 	runtime.GC()
 	// encCopy must still be live after original outer wrapper was collected.
-	if err := encCopy.AddSource(0, make([]byte, 128)); err != nil {
+	if err := encCopy.AddSource(0, UepTierHigh, make([]byte, 128)); err != nil {
 		t.Fatalf("encCopy.AddSource after GC: %v", err)
 	}
 	encCopy2 := encCopy
@@ -1025,7 +1059,7 @@ func TestHandleValueCopyConcurrentCloseAndFinalizer(t *testing.T) {
 		go func() { defer wg.Done(); _ = encCopy2.Close() }()
 	}
 	wg.Wait()
-	if err := encCopy.AddSource(1, make([]byte, 128)); !errors.Is(err, ErrInvalidArgument) {
+	if err := encCopy.AddSource(1, UepTierHigh, make([]byte, 128)); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("closed encCopy err = %v, want ErrInvalidArgument", err)
 	}
 
@@ -1037,7 +1071,7 @@ func TestHandleValueCopyConcurrentCloseAndFinalizer(t *testing.T) {
 	dec = nil
 	runtime.GC()
 	runtime.GC()
-	if err := decCopy.AddSource(0, make([]byte, 128)); err != nil {
+	if err := decCopy.AddSource(0, UepTierHigh, make([]byte, 128)); err != nil {
 		t.Fatalf("decCopy.AddSource after GC: %v", err)
 	}
 	decCopy2 := decCopy
@@ -1047,7 +1081,7 @@ func TestHandleValueCopyConcurrentCloseAndFinalizer(t *testing.T) {
 		go func() { defer wg.Done(); _ = decCopy2.Close() }()
 	}
 	wg.Wait()
-	if err := decCopy.AddSource(1, make([]byte, 128)); !errors.Is(err, ErrInvalidArgument) {
+	if err := decCopy.AddSource(1, UepTierHigh, make([]byte, 128)); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("closed decCopy err = %v, want ErrInvalidArgument", err)
 	}
 
@@ -1097,58 +1131,112 @@ func TestHandleValueCopyConcurrentCloseAndFinalizer(t *testing.T) {
 }
 
 func TestV2UepTierFlagsAndSr6Selector(t *testing.T) {
-	// PUB-P2-7: Typed UEP constructors require V2FlagUepSeparateTier (reject untiered or prefix-tier).
-	untiered, err := DefaultV2Options(WireV2StreamUEP)
+	// Option A: Non-UEP profiles fail closed when tier != UepTierHigh (0) and on UepStats().
+	for _, prof := range []WireProfile{WireV2StreamR4, WireV2StreamT32} {
+		o, err := DefaultV2Options(prof)
+		if err != nil {
+			t.Fatalf("DefaultV2Options(%d): %v", prof, err)
+		}
+		if prof == WireV2StreamR4 {
+			o.SetPacketBytes(64)
+		}
+		pe, err := NewStreamV2Encoder(o)
+		if err != nil {
+			t.Fatalf("NewStreamV2Encoder(%d): %v", prof, err)
+		}
+		pd, err := NewStreamV2Decoder(o)
+		if err != nil {
+			_ = pe.Close()
+			t.Fatalf("NewStreamV2Decoder(%d): %v", prof, err)
+		}
+		if err := pe.AddSource(0, UepTierLow, make([]byte, 64)); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("non-UEP enc non-zero tier err = %v, want ErrInvalidArgument", err)
+		}
+		if err := pd.AddSource(0, UepTierMid, make([]byte, 64)); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("non-UEP dec non-zero tier err = %v, want ErrInvalidArgument", err)
+		}
+		if _, err := pd.UepStats(); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("non-UEP UepStats err = %v, want ErrInvalidArgument", err)
+		}
+		_ = pe.Close()
+		_ = pd.Close()
+	}
+
+	// Option A: Legacy UEP flags (1<<6, 1<<8) are rejected fail-closed; STRICT_KNOWN_CHECK is accepted.
+	for _, legacyFlag := range []V2Flags{V2Flags(1 << 6), V2Flags(1 << 8)} {
+		bad, err := DefaultV2Options(WireV2StreamUEP)
+		if err != nil {
+			t.Fatalf("DefaultV2Options(UEP): %v", err)
+		}
+		bad.SetFlags(legacyFlag)
+		if _, err := NewStreamV2Encoder(bad); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("legacy flag %x enc err = %v, want ErrInvalidArgument", legacyFlag, err)
+		}
+		if _, err := NewStreamV2Decoder(bad); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("legacy flag %x dec err = %v, want ErrInvalidArgument", legacyFlag, err)
+		}
+	}
+
+	strict, err := DefaultV2Options(WireV2StreamUEP)
 	if err != nil {
 		t.Fatalf("DefaultV2Options(UEP): %v", err)
 	}
-	if _, err := NewStreamUepEncoder(untiered); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("untiered NewStreamUepEncoder err = %v, want ErrInvalidArgument", err)
+	strict.AddFlags(V2FlagUepStrictKnownCheck)
+	if strict.Flags() != V2FlagUepStrictKnownCheck {
+		t.Fatalf("AddFlags unexpected bits: %v", strict.Flags())
 	}
-	if _, err := NewStreamUepDecoder(untiered); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("untiered NewStreamUepDecoder err = %v, want ErrInvalidArgument", err)
+	if err := strict.SetUepSrDegree(6); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("SetUepSrDegree on default law err = %v, want ErrInvalidArgument", err)
 	}
-	// Generic API still supports untiered STREAM_UEP.
-	genEnc, err := NewStreamV2Encoder(untiered)
+	eStrict, err := NewStreamV2Encoder(strict)
 	if err != nil {
-		t.Fatalf("generic untiered NewStreamV2Encoder: %v", err)
-	}
-	_ = genEnc.Close()
-
-	stripped, err := DefaultUepOptions(V2LawUepGf8NormCauchy)
-	if err != nil {
-		t.Fatalf("DefaultUepOptions: %v", err)
-	}
-	stripped.SetFlags(V2FlagUepStrictKnownCheck)
-	if _, err := NewStreamUepEncoder(stripped); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("stripped-flag NewStreamUepEncoder err = %v, want ErrInvalidArgument", err)
-	}
-	if _, err := NewStreamUepDecoder(stripped); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("stripped-flag NewStreamUepDecoder err = %v, want ErrInvalidArgument", err)
-	}
-
-	added, err := DefaultUepOptions(V2LawUepGf8NormCauchy)
-	if err != nil {
-		t.Fatalf("DefaultUepOptions: %v", err)
-	}
-	added.AddFlags(V2FlagUepStrictKnownCheck)
-	if (added.Flags() & (V2FlagUepSeparateTier | V2FlagUepStrictKnownCheck)) != (V2FlagUepSeparateTier | V2FlagUepStrictKnownCheck) {
-		t.Fatalf("AddFlags lost expected bits: %v", added.Flags())
-	}
-	if err := added.SetUepSrDegree(6); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("SetUepSrDegree on NormCauchy err = %v, want ErrInvalidArgument", err)
-	}
-	eStrict, err := NewStreamUepEncoder(added)
-	if err != nil {
-		t.Fatalf("strict NewStreamUepEncoder: %v", err)
+		t.Fatalf("strict NewStreamV2Encoder: %v", err)
 	}
 	_ = eStrict.Close()
 
-	// PUB-P2-8: SR4 vs SR6 selection via SetUepSrDegree / attempt independent of u_cap.
-	sr4Opts, err := DefaultUepOptions(V2LawUepGf8SrCohort)
+	// Interop: V2LawDefault on WireV2StreamUEP is wire-identical to V2LawUepGf8NormCauchy.
+	defOpts, _ := DefaultV2Options(WireV2StreamUEP)
+	defOpts.SetWindow(24)
+	defOpts.SetPacketBytes(160)
+	ncOpts := defOpts
+	ncOpts.SetCodingLaw(V2LawUepGf8NormCauchy)
+	eDef, err := NewStreamV2Encoder(defOpts)
 	if err != nil {
-		t.Fatalf("DefaultUepOptions(SR): %v", err)
+		t.Fatalf("NewStreamV2Encoder(DEFAULT): %v", err)
 	}
+	defer eDef.Close()
+	dNc, err := NewStreamV2Decoder(ncOpts)
+	if err != nil {
+		t.Fatalf("NewStreamV2Decoder(NC): %v", err)
+	}
+	defer dNc.Close()
+	p0 := makePacket(0, 77, 0xB1)
+	p1 := makePacket(1, 123, 0xB2)
+	_ = eDef.AddSource(0, UepTierHigh, p0)
+	_ = eDef.AddSource(1, UepTierLow, p1)
+	_ = dNc.AddSource(1, UepTierLow, p1)
+	ordH, err := PackUepRepairOrd(0, UepDirectiveHighOnly, 0, 0)
+	if err != nil {
+		t.Fatalf("PackUepRepairOrd: %v", err)
+	}
+	w0, err := eDef.EmitRepair(ordH)
+	if err != nil {
+		t.Fatalf("EmitRepair: %v", err)
+	}
+	if err := dNc.AddRepair(0, 1, w0); err != nil {
+		t.Fatalf("AddRepair: %v", err)
+	}
+	recs, err := dNc.DrainRecovered()
+	if err != nil || len(recs) != 1 || recs[0].Seq != 0 || recs[0].Tier != UepTierHigh || !bytes.Equal(recs[0].Payload, p0) {
+		t.Fatalf("LAW_DEFAULT <-> NORM_CAUCHY interop failed: recs=%+v err=%v", recs, err)
+	}
+
+	// PUB-P2-8: SR4 vs SR6 selection via SetUepSrDegree / attempt independent of u_cap.
+	sr4Opts, err := DefaultV2Options(WireV2StreamUEP)
+	if err != nil {
+		t.Fatalf("DefaultV2Options(UEP): %v", err)
+	}
+	sr4Opts.SetCodingLaw(V2LawUepGf8SrCohort)
 	sr4Opts.SetWindow(24)
 	sr4Opts.SetPacketBytes(160)
 	sr4Opts.SetUCap(64) // large u_cap, still SR4
@@ -1181,14 +1269,14 @@ func TestV2UepTierFlagsAndSr6Selector(t *testing.T) {
 		t.Fatalf("expected SR6 encoder workspace (%d) > SR4 (%d)", ws6, ws4)
 	}
 
-	enc6, err := NewStreamUepEncoder(sr6Opts)
+	enc6, err := NewStreamV2Encoder(sr6Opts)
 	if err != nil {
-		t.Fatalf("NewStreamUepEncoder(SR6): %v", err)
+		t.Fatalf("NewStreamV2Encoder(SR6): %v", err)
 	}
 	defer enc6.Close()
-	dec6, err := NewStreamUepDecoder(sr6Opts)
+	dec6, err := NewStreamV2Decoder(sr6Opts)
 	if err != nil {
-		t.Fatalf("NewStreamUepDecoder(SR6): %v", err)
+		t.Fatalf("NewStreamV2Decoder(SR6): %v", err)
 	}
 	defer dec6.Close()
 
@@ -1210,13 +1298,17 @@ func TestV2UepTierFlagsAndSr6Selector(t *testing.T) {
 			}
 		}
 	}
-	got := map[uint64]UepRecoveredPacket{}
+	got := map[uint64]V2RecoveredPacket{}
 	for r := uint32(0); r < 6; r++ {
-		wire, err := enc6.EmitRepair(r, UepDirectiveFull, 0, 0)
+		ord, err := PackUepRepairOrd(r, UepDirectiveFull, 0, 0)
+		if err != nil {
+			t.Fatalf("SR6 pack %d: %v", r, err)
+		}
+		wire, err := enc6.EmitRepair(ord)
 		if err != nil {
 			t.Fatalf("SR6 emit %d: %v", r, err)
 		}
-		if err := dec6.AddRepair(r, nSrc-1, wire); err != nil {
+		if err := dec6.AddRepair(uint64(r), nSrc-1, wire); err != nil {
 			t.Fatalf("SR6 dec repair %d: %v", r, err)
 		}
 		recs, err := dec6.DrainRecovered()

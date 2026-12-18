@@ -13,13 +13,13 @@ Live video, XR, and real-time media streams emit variable-length datagrams (`1..
 
 `SERVAL_WIRE_V2_STREAM_UEP` removes both fixed-size alignment padding and equal-rank coupling:
 
-1. **Zero-Padding Variable-Length Planar Slots:** Each source packet $`s`$ carries an unaligned payload $`D_s`$ of length $`\ell_s`$ ($`1 \le \ell_s \le S_{\max}`$ untiered, or $`0 \le \ell_s \le S_{\max}`$ with 1-byte priority tier $`\tau_s \in \{0, 1, 2\}`$ packed in one zero-copy pass via `SERVAL_V2_FLAG_UEP_SEPARATE_TIER` or caller-prefixed via `SERVAL_V2_FLAG_UEP_PREFIX_TIER`). The 2-byte little-endian length prefix stores the **logical length** $`L_s = 1 + \ell_s`$ in tiered mode (covering $`\tau_s`$ plus $`D_s`$) or $`L_s = \ell_s`$ in untiered mode, packing the logical byte vector
+1. **Zero-Padding Variable-Length Planar Slots:** Every `STREAM_UEP` source packet $`s`$ carries an unaligned payload $`D_s`$ of length $`0 \le \ell_s \le S_{\max} \le 16{,}383`$ alongside a 1-byte priority tier $`\tau_s \in \{0, 1, 2\}`$ (callers wanting uniform equal protection simply pass $`\tau_s = 0`$), packed in one zero-copy pass through the unified `serval_stream_v2_*` API. The 2-byte little-endian length prefix stores the **logical length** $`L_s = 1 + \ell_s`$ (covering $`\tau_s`$ plus $`D_s`$), packing the byte vector
 
 ```math
-B_s = \big[L_{s,\mathrm{lo}},\; L_{s,\mathrm{hi}},\; (\tau_s),\; D_s[0 \dots \ell_s - 1]\big], \qquad \lvert B_s \rvert = 2 + L_s,
+B_s = \big[L_{s,\mathrm{lo}},\; L_{s,\mathrm{hi}},\; \tau_s,\; D_s[0 \dots \ell_s - 1]\big], \qquad \lvert B_s \rvert = 2 + L_s = 3 + \ell_s,
 ```
 
-   across $`u \in \{1, 2, 4\}`$ tower byte planes ($`u = 1`$ for $`\mathbb{F}_{2^8}`$, $`u = 2`$ for $`\mathbb{F}_{2^{16}}`$, $`u = 4`$ for $`\mathbb{F}_{2^{32}}`$, using plane order $`(p_0, p_2, p_1, p_3)`$ on $`\mathbb{F}_{2^{32}}`$) and zeroing only up to the previous slot watermark. For example, an empty tiered `HIGH` packet ($`\ell_0 = 0, \tau_0 = 0`$) has logical length $`L_0 = 1`$ and exact 3-byte slot vector `B_0 = 01 00 00` ($`q_{\mathrm{wire}} = 3`$ on $`\mathbb{F}_{2^8}`$), which under `GF8_NORM_CAUCHY` row `0` (`session_epoch = 0x42`, `ord31 = 0`, `newest_seq = 0`, `W = 128`) emits the verified 19-byte repair packet `b4 42 03 00 01 00 00 00 00 00 00 00 00 00 17 c7 01 00 00`. A repair covering active support $`S_r`$ transmits only the active per-plane watermark
+   across $`u \in \{1, 2, 4\}`$ tower byte planes ($`u = 1`$ for $`\mathbb{F}_{2^8}`$, $`u = 2`$ for $`\mathbb{F}_{2^{16}}`$, $`u = 4`$ for $`\mathbb{F}_{2^{32}}`$, using plane order $`(p_0, p_2, p_1, p_3)`$ on $`\mathbb{F}_{2^{32}}`$) and zeroing only up to the previous slot watermark. For example, an empty `HIGH` packet ($`\ell_0 = 0, \tau_0 = 0`$) has logical length $`L_0 = 1`$ and exact 3-byte slot vector `B_0 = 01 00 00` ($`q_{\mathrm{wire}} = 3`$ on $`\mathbb{F}_{2^8}`$), which under `GF8_NORM_CAUCHY` row `0` (`session_epoch = 0x42`, `ord31 = 0`, `newest_seq = 0`, `W = 128`) emits the verified 19-byte repair packet `b4 42 03 00 01 00 00 00 00 00 00 00 00 00 17 c7 01 00 00`. A repair covering active support $`S_r`$ transmits only the active per-plane watermark
 
 ```math
 q_{\mathrm{wire}}(S_r) = \left\lceil \frac{2 + \max_{s \in S_r} L_s}{u} \right\rceil, \qquad \text{wire bytes} = 16 + u \cdot q_{\mathrm{wire}}(S_r),
@@ -126,12 +126,12 @@ Every `STREAM_UEP` repair packet begins with a self-contained 16-byte little-end
 
 | Bytes | Field | Description |
 | :---: | :--- | :--- |
-| `0` | `hdr_mode` | High nibble: law family (`0xA0` `GF32`, `0xB0` `GF8` Cauchy, `0xC0` `GF16`, `0xD0` `GF8` SR). Low nibble: bits `1..0` support descriptor (`0 = All`, `1 = Mask64`, `2 = Runs4`, `3 = AnchorMask48`); bit `2` (`0x04`) explicit all-`H` scope; bit `3` (`0x08`) non-`H`/fallback scope. |
+| `0` | `hdr_mode` | High nibble: law family (`0xA0` `GF32`, `0xB0` `GF8` Cauchy / `DEFAULT`, `0xC0` `GF16`, `0xD0` `GF8` SR). Low nibble: bits `1..0` support descriptor (`0 = All`, `1 = Mask64`, `2 = Runs4`, `3 = AnchorMask48`); bits `2` (`0x04`, explicit all-`H` scope) and `3` (`0x08`, non-`H`/fallback scope) are mutually exclusive (`0x00` and `0x0C` rejected fail-closed). |
 | `1` | `epoch8` | Low byte of `session_epoch` ($`\mathrm{session\_epoch} \mathbin{\&} \mathtt{0xFF}`$). |
 | `2..3` | `q_wire` | Active per-plane byte length (`uint16_t` LE); total packet length equals $`16 + u \cdot q_{\mathrm{wire}}`$. |
 | `4..5` | `win_span` | Active causal span $`w_r \in [1, W]`$ covering $`[\mathrm{newest\_seq} - w_r + 1,\, \mathrm{newest\_seq}]`$ (`uint16_t` LE). |
 | `6..13` | `mask_or_runs` | 64-bit little-endian canonical support descriptor: `0` for `All`; 64-bit membership bitmap for `Mask64` ($`w_r \le 64`$); up to four `[offset8, len8]` runs for `Runs4`; **`[offset8, span8, bitmap48]`** for `AnchorMask48` (byte `6` = `offset8`, byte `7` = `span8` $`\in \{1, \dots, 48\}`$ with `offset8 + span8 <= win_span`, bytes `8..13` = 48-bit LE `bitmap48` with bits `0` and `span8 - 1` set and all bits $`\ge \mathrm{span8}`$ clear). |
-| `14..15` | `crc16` | `CRC-16/CCITT-FALSE` (poly `0x1021`, init `0xFFFF`) over `hdr[0..13]` plus the 28-byte LE context `[coding_law(4B), session_epoch(8B), ord31(8B), newest_seq(8B)]`. |
+| `14..15` | `crc16` | `CRC-16/CCITT-FALSE` (poly `0x1021`, init `0xFFFF`) over `hdr[0..13]` plus the 28-byte LE context `[effective_coding_law(4B), session_epoch(8B), ord31(8B), newest_seq(8B)]` (where `SERVAL_V2_LAW_DEFAULT` resolves to `SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY = 12`). |
 
 **Verified `AnchorMask48` Wire Example (`GF8_NORM_CAUCHY`, `W = 128`, `session_epoch = 0x42`, `ord31 = 0`, `newest_seq = 79`):** With `win_span = 80` (`0x0050`) and 5 isolated `HIGH` packets at sequences `{40, 42, 44, 46, 48}` (exceeding `Runs4`'s 4-run limit, each carrying 2-byte payload `[seq, 0xA5]`, so $`L_s = 3`$ and $`q_{\mathrm{wire}} = 5`$), the encoder emits `AnchorMask48` with `offset8 = 40` (`0x28`), `span8 = 9` (`0x09`), and `bitmap48 = 0x0155` (bits `{0, 2, 4, 6, 8}`):
 

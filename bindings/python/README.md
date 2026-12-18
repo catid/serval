@@ -1,6 +1,6 @@
 # Serval Python Bindings (`bindings/python`)
 
-Zero-CMake, zero-runtime-dependency Python bindings (`serval`) for **Serval (`SERVAL_1.0`, 107 C99 exports)** covering v1 causal sliding-window streaming FEC and v2 streaming FEC (`R4`, `R4_D5`, `R6_ORTHO`, `M2-DEC`, `T32`, and `STREAM_UEP` Unequal Error Protection).
+Zero-CMake, zero-runtime-dependency Python bindings (`serval`) for **Serval (`SERVAL_1.0`, 101 C99 exports)** covering v1 causal sliding-window streaming FEC and v2 streaming FEC (`R4`, `R4_D5`, `R6_ORTHO`, `M2-DEC`, `T32`, and `STREAM_UEP` Unequal Error Protection).
 
 `pyproject.toml` lives strictly inside `bindings/python/`.
 

@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings for Serval (SERVAL_1.0, exact 107 C99 exports)."""
+"""Low-level ctypes bindings for Serval (SERVAL_1.0, exact 101 C99 exports)."""
 
 from __future__ import annotations
 
@@ -359,10 +359,17 @@ def load_library() -> ctypes.CDLL:
     lib.serval_stream_decoder_num_threads.restype = c_u32
 
     # 84-98: Serval v2 Streaming (R4/R6/T32)
+    # 84-101: Unified Serval v2 Streaming (R4 / R4_D5 / R6_ORTHO / M2-DEC / T32 / STREAM_UEP)
     lib.serval_wire_profile_name.argtypes = [c_u32]
     lib.serval_wire_profile_name.restype = c_charp
     lib.serval_stream_v2_config_default.argtypes = [p_v2, c_u32]
     lib.serval_stream_v2_config_default.restype = c_i32
+    lib.serval_stream_v2_repair_max_wire_bytes.argtypes = [p_v2, ctypes.POINTER(c_sz)]
+    lib.serval_stream_v2_repair_max_wire_bytes.restype = c_i32
+    lib.serval_stream_v2_pack_uep_repair_ord.argtypes = [
+        c_u32, c_u32, c_u8, ctypes.c_uint16, ctypes.POINTER(c_u64),
+    ]
+    lib.serval_stream_v2_pack_uep_repair_ord.restype = c_i32
     lib.serval_stream_v2_encoder_workspace_bytes.argtypes = [p_v2, ctypes.POINTER(c_sz)]
     lib.serval_stream_v2_encoder_workspace_bytes.restype = c_i32
     lib.serval_stream_v2_encoder_create.argtypes = [p_v2, c_vp, c_sz, ctypes.POINTER(c_vp)]
@@ -371,7 +378,7 @@ def load_library() -> ctypes.CDLL:
     lib.serval_stream_v2_encoder_reset.restype = c_i32
     lib.serval_stream_v2_encoder_destroy.argtypes = [c_vp]
     lib.serval_stream_v2_encoder_destroy.restype = None
-    lib.serval_stream_v2_encoder_add_source.argtypes = [c_vp, c_u64, c_vp, c_sz]
+    lib.serval_stream_v2_encoder_add_source.argtypes = [c_vp, c_u64, c_u8, c_vp, c_sz]
     lib.serval_stream_v2_encoder_add_source.restype = c_i32
     lib.serval_stream_v2_encoder_emit_repair.argtypes = [c_vp, c_u64, c_vp, c_sz, ctypes.POINTER(c_sz)]
     lib.serval_stream_v2_encoder_emit_repair.restype = c_i32
@@ -383,38 +390,14 @@ def load_library() -> ctypes.CDLL:
     lib.serval_stream_v2_decoder_reset.restype = c_i32
     lib.serval_stream_v2_decoder_destroy.argtypes = [c_vp]
     lib.serval_stream_v2_decoder_destroy.restype = None
-    lib.serval_stream_v2_decoder_add_source.argtypes = [c_vp, c_u64, c_vp, c_sz]
+    lib.serval_stream_v2_decoder_add_source.argtypes = [c_vp, c_u64, c_u8, c_vp, c_sz]
     lib.serval_stream_v2_decoder_add_source.restype = c_i32
     lib.serval_stream_v2_decoder_add_repair.argtypes = [c_vp, c_u64, c_u64, c_vp, c_sz]
     lib.serval_stream_v2_decoder_add_repair.restype = c_i32
     lib.serval_stream_v2_decoder_pop_recovered.argtypes = [
-        c_vp, ctypes.POINTER(c_u64), c_vp, c_sz, ctypes.POINTER(c_sz),
-    ]
-    lib.serval_stream_v2_decoder_pop_recovered.restype = c_i32
-
-    # 99-107: Serval v2 First-Class Unequal Error Protection (STREAM_UEP)
-    lib.serval_stream_v2_uep_config_default.argtypes = [p_v2, c_u32]
-    lib.serval_stream_v2_uep_config_default.restype = c_i32
-    lib.serval_stream_v2_uep_pack_repair_ord.argtypes = [
-        c_u32, c_u32, c_u8, ctypes.c_uint16, ctypes.POINTER(c_u64),
-    ]
-    lib.serval_stream_v2_uep_pack_repair_ord.restype = c_i32
-    lib.serval_stream_v2_uep_repair_max_wire_bytes.argtypes = [p_v2, ctypes.POINTER(c_sz)]
-    lib.serval_stream_v2_uep_repair_max_wire_bytes.restype = c_i32
-    lib.serval_stream_v2_uep_encoder_add_source.argtypes = [c_vp, c_u64, c_u8, c_vp, c_sz]
-    lib.serval_stream_v2_uep_encoder_add_source.restype = c_i32
-    lib.serval_stream_v2_uep_encoder_emit_repair.argtypes = [
-        c_vp, c_u32, c_u32, c_u8, ctypes.c_uint16, c_vp, c_sz, ctypes.POINTER(c_sz),
-    ]
-    lib.serval_stream_v2_uep_encoder_emit_repair.restype = c_i32
-    lib.serval_stream_v2_uep_decoder_add_source.argtypes = [c_vp, c_u64, c_u8, c_vp, c_sz]
-    lib.serval_stream_v2_uep_decoder_add_source.restype = c_i32
-    lib.serval_stream_v2_uep_decoder_add_repair.argtypes = [c_vp, c_u32, c_u64, c_vp, c_sz]
-    lib.serval_stream_v2_uep_decoder_add_repair.restype = c_i32
-    lib.serval_stream_v2_uep_decoder_pop_recovered.argtypes = [
         c_vp, ctypes.POINTER(c_u64), ctypes.POINTER(c_u8), c_vp, c_sz, ctypes.POINTER(c_sz),
     ]
-    lib.serval_stream_v2_uep_decoder_pop_recovered.restype = c_i32
+    lib.serval_stream_v2_decoder_pop_recovered.restype = c_i32
     lib.serval_stream_v2_uep_decoder_stats.argtypes = [c_vp, p_uep_st]
     lib.serval_stream_v2_uep_decoder_stats.restype = c_i32
 

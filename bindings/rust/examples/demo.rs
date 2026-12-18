@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serval::{
     active_isa_name, Error, StreamConfig, StreamDecoder, StreamEncoder, StreamV2Decoder,
-    StreamV2Encoder, ThreadPool, V2CodingLaw, V2Options, WireProfile,
+    StreamV2Encoder, ThreadPool, V2CodingLaw, UepTier, V2Options, WireProfile,
 };
 
 fn payload(seq: u64, len: usize) -> Vec<u8> {
@@ -82,11 +82,11 @@ fn demo_v2_r(label: &str, law: V2CodingLaw) -> serval::Result<()> {
 
     for seq in 0..32u64 {
         let p = payload(seq, 1408);
-        enc.add_source(seq, &p)?;
+        enc.add_source(seq, UepTier::High, &p)?;
         if dropped.contains(&seq) {
             truth.insert(seq, p);
         } else {
-            dec.add_source(seq, &p)?;
+            dec.add_source(seq, UepTier::High, &p)?;
         }
         if seq == 8 || seq == 22 || seq == 31 {
             for _ in 0..2 {
@@ -95,7 +95,7 @@ fn demo_v2_r(label: &str, law: V2CodingLaw) -> serval::Result<()> {
                     Ok(()) | Err(Error::DependentRepair) => {}
                     Err(e) => return Err(e),
                 }
-                for (rs, rd) in dec.drain_recovered()? {
+                for (rs, _rt, rd) in dec.drain_recovered()? {
                     got.insert(rs, rd);
                 }
                 r_ord += 1;
@@ -128,11 +128,11 @@ fn demo_v2_t32() -> serval::Result<()> {
     for seq in 0..20u64 {
         let len = ((seq * 11) % 65) as usize;
         let p = payload(seq, len);
-        enc.add_source(seq, &p)?;
+        enc.add_source(seq, UepTier::High, &p)?;
         if dropped.contains(&seq) {
             truth.insert(seq, p);
         } else {
-            dec.add_source(seq, &p)?;
+            dec.add_source(seq, UepTier::High, &p)?;
         }
         if seq == 4 || seq == 12 || seq == 19 {
             let wire = enc.emit_repair(r_ord)?;
@@ -141,7 +141,7 @@ fn demo_v2_t32() -> serval::Result<()> {
                 Ok(()) | Err(Error::DependentRepair) => {}
                 Err(e) => return Err(e),
             }
-            for (rs, rd) in dec.drain_recovered()? {
+            for (rs, _rt, rd) in dec.drain_recovered()? {
                 got.insert(rs, rd);
             }
             r_ord += 1;

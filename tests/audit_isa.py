@@ -430,8 +430,8 @@ def parse_header_c_exports(header_path: Path) -> List[str]:
 
 
 def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
-    """Parse _serval_c_v1_exported_symbols (83), _serval_c_v2_exported_symbols (24),
-    and _serval_c_exported_symbols (107 union) in a single global source-order pass over
+    """Parse _serval_c_v1_exported_symbols (83), _serval_c_v2_exported_symbols (18),
+    and _serval_c_exported_symbols (101 union) in a single global source-order pass over
     set() and list(APPEND ...) statements, rejecting unknown tokens, missing lists, or
     duplicate entries before set() conversion."""
     text = cmake_path.read_text(encoding="utf-8")
@@ -509,9 +509,9 @@ def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
             f"Expected exact 83 streaming v1 symbols in _serval_c_v1_exported_symbols "
             f"(found {len(v1_syms)}) in {cmake_path}"
         )
-    if len(v2_syms) != 24:
+    if len(v2_syms) != 18:
         raise RuntimeError(
-            f"Expected exact 24 v2 streaming symbols in _serval_c_v2_exported_symbols "
+            f"Expected exact 18 v2 streaming symbols in _serval_c_v2_exported_symbols "
             f"(found {len(v2_syms)}) in {cmake_path}"
         )
     if v1_syms & v2_syms:
@@ -520,11 +520,11 @@ def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
         )
 
     expected_union = v1_syms | v2_syms
-    if resolved != expected_union or len(resolved) != 107:
+    if resolved != expected_union or len(resolved) != 101:
         only_exp = sorted(expected_union - resolved)
         only_got = sorted(resolved - expected_union)
         raise RuntimeError(
-            f"_serval_c_exported_symbols must equal exact 107-symbol streaming v1|v2 union "
+            f"_serval_c_exported_symbols must equal exact 101-symbol streaming v1|v2 union "
             f"(found {len(resolved)}, missing={only_exp[:5]}, extra={only_got[:5]}) in {cmake_path}"
         )
     return sorted(resolved)
@@ -889,7 +889,7 @@ def audit_shared_library(
     if non_serval:
         errors.append(f"{so_path.name}: unexpected non-serval/IFUNC dynamic exports: {non_serval[:10]}")
 
-    # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 107 exports)
+    # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 101 exports)
     if so_path.is_file() and so_path.read_bytes()[:4] == b"\x7fELF":
         ver_info = run_cmd(["readelf", "-V", "-W", str(so_path)])
         has_serval_verdef, verdef_sec_count, bad_verdefs = parse_verdef_readelf_output(ver_info)

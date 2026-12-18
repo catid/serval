@@ -109,6 +109,7 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t t32_decoder_pop_recovered(T32Decoder* dec,
                                                         uint64_t* out_seq,
+                                                        serval_uep_tier_t* out_tier,
                                                         uint8_t* out_data,
                                                         size_t out_cap,
                                                         size_t* out_bytes) noexcept;

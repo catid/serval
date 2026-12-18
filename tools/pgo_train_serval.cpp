@@ -367,7 +367,7 @@ void train_v2_r4_m2(serval_isa_t isa,
         size_t rbytes = 0u;
         for (;;) {
             const serval_status_t st = serval_stream_v2_decoder_pop_recovered(
-                dec, &rseq, out_buf.data(), out_buf.size(), &rbytes);
+                dec, &rseq, nullptr, out_buf.data(), out_buf.size(), &rbytes);
             if (st == SERVAL_STATUS_NEED_MORE_PACKETS) break;
             PGO_CHECK_C_OK(st);
             PGO_CHECK(rbytes == S && rseq < total_srcs);
@@ -380,7 +380,7 @@ void train_v2_r4_m2(serval_isa_t isa,
         const uint8_t* ptr = src_flat.data() + static_cast<size_t>(s_idx) * S;
         serval_status_t st = SERVAL_STATUS_NEED_DRAIN;
         for (uint32_t tries = 0u; tries < 32u; ++tries) {
-            st = serval_stream_v2_decoder_add_source(dec, s_idx, ptr, S);
+            st = serval_stream_v2_decoder_add_source(dec, s_idx, SERVAL_UEP_TIER_HIGH, ptr, S);
             if (st != SERVAL_STATUS_NEED_DRAIN) break;
             drain_dec();
         }
@@ -402,7 +402,7 @@ void train_v2_r4_m2(serval_isa_t isa,
     uint32_t lost_since_rep = 0u;
     for (uint32_t seq = 0u; seq < total_srcs; ++seq) {
         const uint8_t* sp = src_flat.data() + static_cast<size_t>(seq) * S;
-        PGO_CHECK_C_OK(serval_stream_v2_encoder_add_source(enc, seq, sp, S));
+        PGO_CHECK_C_OK(serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, sp, S));
 
         const uint64_t r = splitmix64_next(rng) % 100u;
         if (r < loss_pct) {
@@ -464,7 +464,7 @@ void train_v2_r4_m2(serval_isa_t isa,
                 enc, rep_ord++, wire_buf.data(), wire_buf.size(), &written));
         }
         std::vector<uint8_t> extra_src(S, 0x3Cu);
-        PGO_CHECK_C_OK(serval_stream_v2_encoder_add_source(enc, total_srcs, extra_src.data(), S));
+        PGO_CHECK_C_OK(serval_stream_v2_encoder_add_source(enc, total_srcs, SERVAL_UEP_TIER_HIGH, extra_src.data(), S));
         size_t written = 0u;
         PGO_CHECK_C_OK(serval_stream_v2_encoder_emit_repair(
             enc, rep_ord++, wire_buf.data(), wire_buf.size(), &written));
@@ -550,13 +550,13 @@ void train_v2_tiny_stream(serval_wire_profile_t profile,
             const uint32_t run_ok = 6u;
             for (uint32_t k = 0u; k < run_ok && seq < total_srcs; ++k, ++seq) {
                 const uint8_t* sp = src_flat.data() + static_cast<size_t>(seq) * 64u;
-                PGO_CHECK_C_OK(serval_stream_v2_encoder_add_source(enc, seq, sp, src_lens[seq]));
-                PGO_CHECK_C_OK(serval_stream_v2_decoder_add_source(dec, seq, sp, src_lens[seq]));
+                PGO_CHECK_C_OK(serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, sp, src_lens[seq]));
+                PGO_CHECK_C_OK(serval_stream_v2_decoder_add_source(dec, seq, SERVAL_UEP_TIER_HIGH, sp, src_lens[seq]));
             }
             uint32_t dropped = 0u;
             for (uint32_t d = 0u; d < e && seq < total_srcs; ++d, ++seq) {
                 const uint8_t* sp = src_flat.data() + static_cast<size_t>(seq) * 64u;
-                PGO_CHECK_C_OK(serval_stream_v2_encoder_add_source(enc, seq, sp, src_lens[seq]));
+                PGO_CHECK_C_OK(serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, sp, src_lens[seq]));
                 ++dropped;
             }
             if (dropped > 0u) {
@@ -575,7 +575,7 @@ void train_v2_tiny_stream(serval_wire_profile_t profile,
                     uint64_t rseq = 0u;
                     size_t rbytes = 0u;
                     const serval_status_t st = serval_stream_v2_decoder_pop_recovered(
-                        dec, &rseq, out_buf, sizeof(out_buf), &rbytes);
+                        dec, &rseq, nullptr, out_buf, sizeof(out_buf), &rbytes);
                     if (st == SERVAL_STATUS_NEED_MORE_PACKETS) break;
                     PGO_CHECK_C_OK(st);
                     PGO_CHECK(rseq < total_srcs && rbytes == src_lens[rseq]);
@@ -651,7 +651,8 @@ void run_driver_a(bool smoke) {
         train_v2_tiny_stream(SERVAL_WIRE_V2_STREAM_T32, tier, 3u, smoke, tseed ^ 0x30u);
         {
             serval_v2_options_t uo{};
-            PGO_CHECK(serval_stream_v2_uep_config_default(&uo, SERVAL_V2_LAW_UEP_GF8_SR_COHORT) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_config_default(&uo, SERVAL_WIRE_V2_STREAM_UEP) == SERVAL_STATUS_OK);
+            uo.coding_law = SERVAL_V2_LAW_UEP_GF8_SR_COHORT;
             uo.w = 32u;
             uo.packet_bytes = 256u;
             uo.u_cap = 16u;
@@ -673,23 +674,24 @@ void run_driver_a(bool smoke) {
                     pkts[s][b] = static_cast<uint8_t>((s * 31u + b) ^ tseed);
                 }
                 const serval_uep_tier_t tr = (s < 4u) ? SERVAL_UEP_TIER_HIGH : SERVAL_UEP_TIER_LOW;
-                PGO_CHECK(serval_stream_v2_uep_encoder_add_source(ue, s, tr, pkts[s], 192u) == SERVAL_STATUS_OK);
+                PGO_CHECK(serval_stream_v2_encoder_add_source(ue, s, tr, pkts[s], 192u) == SERVAL_STATUS_OK);
                 if (s != 1u && s != 6u) {
-                    PGO_CHECK(serval_stream_v2_uep_decoder_add_source(ud, s, tr, pkts[s], 192u) == SERVAL_STATUS_OK);
+                    PGO_CHECK(serval_stream_v2_decoder_add_source(ud, s, tr, pkts[s], 192u) == SERVAL_STATUS_OK);
                 }
             }
             size_t wlen = 0u;
-            PGO_CHECK(serval_stream_v2_uep_encoder_emit_repair(
-                          ue, 0u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0u, 0u, wire, sizeof(wire), &wlen) == SERVAL_STATUS_OK);
-            PGO_CHECK(serval_stream_v2_uep_decoder_add_repair(ud, 0u, 11u, wire, wlen) == SERVAL_STATUS_OK);
-            PGO_CHECK(serval_stream_v2_uep_encoder_emit_repair(
-                          ue, 1u, SERVAL_UEP_DIRECTIVE_FULL, 0u, 0u, wire, sizeof(wire), &wlen) == SERVAL_STATUS_OK);
-            PGO_CHECK(serval_stream_v2_uep_decoder_add_repair(ud, 1u, 11u, wire, wlen) == SERVAL_STATUS_OK);
+            uint64_t ord_h = 0u, ord_f = 0u;
+            PGO_CHECK(serval_stream_v2_pack_uep_repair_ord(0u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0u, 0u, &ord_h) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_encoder_emit_repair(ue, ord_h, wire, sizeof(wire), &wlen) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_decoder_add_repair(ud, 0u, 11u, wire, wlen) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_pack_uep_repair_ord(1u, SERVAL_UEP_DIRECTIVE_FULL, 0u, 0u, &ord_f) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_encoder_emit_repair(ue, ord_f, wire, sizeof(wire), &wlen) == SERVAL_STATUS_OK);
+            PGO_CHECK(serval_stream_v2_decoder_add_repair(ud, 1u, 11u, wire, wlen) == SERVAL_STATUS_OK);
             bool got1 = false, got6 = false;
             uint64_t rseq = 0u;
             serval_uep_tier_t rtier = 0u;
             size_t rlen = 0u;
-            while (serval_stream_v2_uep_decoder_pop_recovered(
+            while (serval_stream_v2_decoder_pop_recovered(
                        ud, &rseq, &rtier, rec, sizeof(rec), &rlen) == SERVAL_STATUS_OK) {
                 PGO_CHECK(rlen == 192u);
                 if (rseq == 1u) {

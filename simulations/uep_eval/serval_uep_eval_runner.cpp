@@ -1181,7 +1181,7 @@ TrialOutcome run_trial_serval_v2_r4(
         uint64_t popped_seq = 0u;
         size_t out_b = 0u;
         while (serval_stream_v2_decoder_pop_recovered(
-                   dec, &popped_seq, rec_buf.data(), rec_buf.size(), &out_b) == SERVAL_STATUS_OK) {
+                   dec, &popped_seq, nullptr, rec_buf.data(), rec_buf.size(), &out_b) == SERVAL_STATUS_OK) {
             if (popped_seq < ft.total_src) {
                 if (out_b != kSlotBytes ||
                     std::memcmp(rec_buf.data(), src_slots[popped_seq].data(), kSlotBytes) != 0) {
@@ -1207,10 +1207,10 @@ TrialOutcome run_trial_serval_v2_r4(
             if (!ev.is_repair) {
                 if (ev.arr_ms < pkt_rec_ms[ev.src_seq]) pkt_rec_ms[ev.src_seq] = ev.arr_ms;
                 serval_status_t st =
-                    serval_stream_v2_decoder_add_source(dec, ev.src_seq, src_slots[ev.src_seq].data(), kSlotBytes);
+                    serval_stream_v2_decoder_add_source(dec, ev.src_seq, SERVAL_UEP_TIER_HIGH, src_slots[ev.src_seq].data(), kSlotBytes);
                 if (st == SERVAL_STATUS_NEED_DRAIN) {
                     drain_r4(ev.arr_ms);
-                    st = serval_stream_v2_decoder_add_source(dec, ev.src_seq, src_slots[ev.src_seq].data(), kSlotBytes);
+                    st = serval_stream_v2_decoder_add_source(dec, ev.src_seq, SERVAL_UEP_TIER_HIGH, src_slots[ev.src_seq].data(), kSlotBytes);
                 }
                 if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
                     st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
@@ -1257,7 +1257,7 @@ TrialOutcome run_trial_serval_v2_r4(
         for (uint32_t k = 0; k < n_pkts; ++k) {
             const uint32_t seq = p0 + k;
             advance_before_src(ft.pkt_tx_ms[seq]);
-            if (serval_stream_v2_encoder_add_source(enc, seq, src_slots[seq].data(), kSlotBytes) != SERVAL_STATUS_OK) {
+            if (serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, src_slots[seq].data(), kSlotBytes) != SERVAL_STATUS_OK) {
                 out.decoder_errors += 1u;
             }
             const size_t src_wire_b = static_cast<size_t>(ft.pkt_actual_len[seq]) + 2u + 8u + arm.udp_ip_overhead_b;
@@ -2199,26 +2199,19 @@ TrialOutcome run_trial_v2_uep_single(
 
     const bool is_ep_varlen = (arm.engine == "E1_S1B_v2_VarLen_EP");
     const uint32_t law =
-        is_ep_varlen ? SERVAL_V2_LAW_DEFAULT
-                     : ((arm.engine == "E3_V2_UEP_3Tier_EGS") ? SERVAL_V2_LAW_UEP_3TIER_EGS
-                                                              : SERVAL_V2_LAW_UEP_2TIER_EGS);
-    const uint32_t flags = is_ep_varlen ? 0u : static_cast<uint32_t>(SERVAL_V2_FLAG_UEP_PREFIX_TIER);
-    const uint32_t max_src_b = is_ep_varlen ? 1200u : 1201u;
+        (arm.engine == "E3_V2_UEP_3Tier_EGS") ? SERVAL_V2_LAW_UEP_3TIER_EGS
+                                             : SERVAL_V2_LAW_UEP_2TIER_EGS;
+    const uint32_t flags = 0u;
+    const uint32_t max_src_b = 1200u;
 
     std::vector<std::vector<uint8_t>> src_pkts(ft.total_src);
     std::vector<bool> sys_dropped(ft.total_src, false);
     std::vector<double> sys_arr_ms(ft.total_src, 1e12);
     for (uint32_t s = 0; s < ft.total_src; ++s) {
         const size_t pay_len = ft.pkt_actual_len[s];
-        const size_t tot_len = is_ep_varlen ? pay_len : (1u + pay_len);
-        src_pkts[s].resize(tot_len);
-        size_t off = 0u;
-        if (!is_ep_varlen) {
-            src_pkts[s][0] = ft.pkt_tier[s];
-            off = 1u;
-        }
+        src_pkts[s].resize(pay_len);
         SplitMix64 rng((seed ^ 0x10101010ULL) + s * 0x9E3779B97F4A7C15ULL);
-        for (size_t b = 0; b < pay_len; ++b) src_pkts[s][off + b] = static_cast<uint8_t>(rng.next() & 0xFFu);
+        for (size_t b = 0; b < pay_len; ++b) src_pkts[s][b] = static_cast<uint8_t>(rng.next() & 0xFFu);
 
         if (!use_legacy_idx_ablation) {
             sys_dropped[s] = ch.drop_source(s, ft.pkt_tx_ms[s]);
@@ -2280,8 +2273,9 @@ TrialOutcome run_trial_v2_uep_single(
     auto drain_uep = [&](double now_ms) {
         uint64_t pseq = 0u;
         size_t pbytes = 0u;
+        serval_uep_tier_t ptier = 0u;
         while (serval_stream_v2_decoder_pop_recovered(
-                   pair.dec, &pseq, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
+                   pair.dec, &pseq, &ptier, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
             if (pseq < ft.total_src) {
                 if (pbytes != src_pkts[pseq].size() ||
                     std::memcmp(rec_buf.data(), src_pkts[pseq].data(), pbytes) != 0) {
@@ -2307,12 +2301,13 @@ TrialOutcome run_trial_v2_uep_single(
 
             if (!ev.is_repair) {
                 if (ev.arr_ms < pkt_rec_ms[ev.src_seq]) pkt_rec_ms[ev.src_seq] = ev.arr_ms;
+                const serval_uep_tier_t tr = is_ep_varlen ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[ev.src_seq];
                 serval_status_t st = serval_stream_v2_decoder_add_source(
-                    pair.dec, ev.src_seq, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+                    pair.dec, ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
                 if (st == SERVAL_STATUS_NEED_DRAIN) {
                     drain_uep(ev.arr_ms);
                     st = serval_stream_v2_decoder_add_source(
-                        pair.dec, ev.src_seq, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+                        pair.dec, ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
                 }
                 if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
                     st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
@@ -2436,8 +2431,9 @@ TrialOutcome run_trial_v2_uep_single(
             advance_before_src(ft.pkt_tx_ms[seq]);
             if (ft.pkt_tier[seq] == 0u) ++h_in_frame;
 
+            const serval_uep_tier_t tr = is_ep_varlen ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[seq];
             if (serval_stream_v2_encoder_add_source(
-                    pair.enc, seq, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
+                    pair.enc, seq, tr, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
                 out.decoder_errors += 1u;
             }
             const size_t src_w = static_cast<size_t>(ft.pkt_actual_len[seq]) + per_src_hdr;
@@ -2670,24 +2666,18 @@ TrialOutcome run_trial_t10_framing(
             local_seq[s] = s1_to_global.size();
             s1_to_global.push_back(s);
         }
-        const size_t tot_len = is_twin ? ft.pkt_actual_len[s] : (1u + ft.pkt_actual_len[s]);
-        src_pkts[s].resize(tot_len);
-        size_t off = 0u;
-        if (!is_twin) {
-            src_pkts[s][0] = ft.pkt_tier[s];
-            off = 1u;
-        }
+        src_pkts[s].resize(ft.pkt_actual_len[s]);
         SplitMix64 rng((seed ^ 0x710710ULL) + s * 0x9E3779B97F4A7C15ULL);
-        for (size_t b = 0; b < ft.pkt_actual_len[s]; ++b) src_pkts[s][off + b] = static_cast<uint8_t>(rng.next() & 0xFFu);
+        for (size_t b = 0; b < ft.pkt_actual_len[s]; ++b) src_pkts[s][b] = static_cast<uint8_t>(rng.next() & 0xFFu);
     }
 
     V2UepPair p0_stream, p1_stream;
     if (is_twin) {
-        p0_stream.init(ft.causal_win_w, 1200u, SERVAL_V2_LAW_DEFAULT, 0u, seed ^ 0x1111ULL);
-        p1_stream.init(ft.causal_win_w, 1200u, SERVAL_V2_LAW_DEFAULT, 0u, seed ^ 0x2222ULL);
+        p0_stream.init(ft.causal_win_w, 1200u, SERVAL_V2_LAW_UEP_2TIER_EGS, 0u, seed ^ 0x1111ULL);
+        p1_stream.init(ft.causal_win_w, 1200u, SERVAL_V2_LAW_UEP_2TIER_EGS, 0u, seed ^ 0x2222ULL);
     } else {
-        p0_stream.init(ft.causal_win_w, 1201u, SERVAL_V2_LAW_UEP_2TIER_EGS, SERVAL_V2_FLAG_UEP_PREFIX_TIER, seed ^ 0x1111ULL);
-        p1_stream.init(ft.causal_win_w, 1001u, SERVAL_V2_LAW_UEP_2TIER_EGS, SERVAL_V2_FLAG_UEP_PREFIX_TIER, seed ^ 0x2222ULL);
+        p0_stream.init(ft.causal_win_w, 1200u, SERVAL_V2_LAW_UEP_2TIER_EGS, 0u, seed ^ 0x1111ULL);
+        p1_stream.init(ft.causal_win_w, 1000u, SERVAL_V2_LAW_UEP_2TIER_EGS, 0u, seed ^ 0x2222ULL);
     }
 
     CausalWireBudget budget{};
@@ -2745,7 +2735,7 @@ TrialOutcome run_trial_t10_framing(
                 uint64_t plseq = 0u;
                 size_t pbytes = 0u;
                 while (serval_stream_v2_decoder_pop_recovered(
-                           pr.dec, &plseq, rbuf.data(), rbuf.size(), &pbytes) == SERVAL_STATUS_OK) {
+                           pr.dec, &plseq, nullptr, rbuf.data(), rbuf.size(), &pbytes) == SERVAL_STATUS_OK) {
                     if (plseq < l2g.size()) {
                         const uint32_t gseq = l2g[plseq];
                         if (pbytes != src_pkts[gseq].size() ||
@@ -2763,12 +2753,13 @@ TrialOutcome run_trial_t10_framing(
 
             if (!ev.is_repair) {
                 if (ev.arr_ms < pkt_rec_ms[ev.g_seq]) pkt_rec_ms[ev.g_seq] = ev.arr_ms;
+                const serval_uep_tier_t tr = is_twin ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[ev.g_seq];
                 serval_status_t st = serval_stream_v2_decoder_add_source(
-                    pr.dec, local_seq[ev.g_seq], src_pkts[ev.g_seq].data(), src_pkts[ev.g_seq].size());
+                    pr.dec, local_seq[ev.g_seq], tr, src_pkts[ev.g_seq].data(), src_pkts[ev.g_seq].size());
                 if (st == SERVAL_STATUS_NEED_DRAIN) {
                     drain_dual(ev.arr_ms);
                     st = serval_stream_v2_decoder_add_source(
-                        pr.dec, local_seq[ev.g_seq], src_pkts[ev.g_seq].data(), src_pkts[ev.g_seq].size());
+                        pr.dec, local_seq[ev.g_seq], tr, src_pkts[ev.g_seq].data(), src_pkts[ev.g_seq].size());
                 }
                 if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
                     st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
@@ -2864,8 +2855,9 @@ TrialOutcome run_trial_t10_framing(
             advance_before_src(ft.pkt_tx_ms[seq]);
             const uint8_t sid = stream_id[seq];
             V2UepPair& pr = (sid == 0u) ? p0_stream : p1_stream;
+            const serval_uep_tier_t tr = is_twin ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[seq];
             if (serval_stream_v2_encoder_add_source(
-                    pr.enc, local_seq[seq], src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
+                    pr.enc, local_seq[seq], tr, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
                 out.decoder_errors += 1u;
             }
             if (sid == 0u) { last_lseq0 = static_cast<int64_t>(local_seq[seq]); ++s0_in_f; }
@@ -2980,8 +2972,8 @@ TrialOutcome run_trial_r4_breakthrough(
         feat.use_gf8_m1_schur
             ? SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY
             : (feat.ref_layer_3tier ? SERVAL_V2_LAW_UEP_3TIER_EGS : SERVAL_V2_LAW_UEP_2TIER_EGS);
-    const uint32_t flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
-    const uint32_t max_src_b = 1201u;
+    const uint32_t flags = 0u;
+    const uint32_t max_src_b = 1200u;
     const uint32_t max_w_cap = feat.use_gf8_m1_schur ? 240u : 256u;
     const uint32_t win_w = std::clamp<uint32_t>(std::max<uint32_t>(128u, ft.causal_win_w), 64u, max_w_cap);
 
@@ -2990,10 +2982,9 @@ TrialOutcome run_trial_r4_breakthrough(
     std::vector<double> sys_arr_ms(ft.total_src, 1e12);
     for (uint32_t s = 0; s < ft.total_src; ++s) {
         const size_t pay_len = ft.pkt_actual_len[s];
-        src_pkts[s].resize(1u + pay_len);
-        src_pkts[s][0] = ft.pkt_tier[s];
+        src_pkts[s].resize(pay_len);
         SplitMix64 rng((seed ^ 0x44114411ULL) + s * 0x9E3779B97F4A7C15ULL);
-        for (size_t b = 0; b < pay_len; ++b) src_pkts[s][1u + b] = static_cast<uint8_t>(rng.next() & 0xFFu);
+        for (size_t b = 0; b < pay_len; ++b) src_pkts[s][b] = static_cast<uint8_t>(rng.next() & 0xFFu);
 
         sys_dropped[s] = ch.drop_source(s, ft.pkt_tx_ms[s]);
         if (!sys_dropped[s]) sys_arr_ms[s] = ft.pkt_tx_ms[s] + ch.jitter_source_ms(s);
@@ -3088,8 +3079,9 @@ TrialOutcome run_trial_r4_breakthrough(
     auto drain_uep = [&](double now_ms) {
         uint64_t pseq = 0u;
         size_t pbytes = 0u;
+        serval_uep_tier_t ptier = 0u;
         while (serval_stream_v2_decoder_pop_recovered(
-                   pair.dec, &pseq, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
+                   pair.dec, &pseq, &ptier, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
             if (pseq < ft.total_src) {
                 if (pbytes != src_pkts[pseq].size() ||
                     std::memcmp(rec_buf.data(), src_pkts[pseq].data(), pbytes) != 0) {
@@ -3115,12 +3107,13 @@ TrialOutcome run_trial_r4_breakthrough(
 
             if (!ev.is_repair) {
                 if (ev.arr_ms < pkt_rec_ms[ev.src_seq]) pkt_rec_ms[ev.src_seq] = ev.arr_ms;
+                const serval_uep_tier_t tr = ft.pkt_tier[ev.src_seq];
                 serval_status_t st = serval_stream_v2_decoder_add_source(
-                    pair.dec, ev.src_seq, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+                    pair.dec, ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
                 if (st == SERVAL_STATUS_NEED_DRAIN) {
                     drain_uep(ev.arr_ms);
                     st = serval_stream_v2_decoder_add_source(
-                        pair.dec, ev.src_seq, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+                        pair.dec, ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
                 }
                 if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
                     st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
@@ -3317,7 +3310,7 @@ TrialOutcome run_trial_r4_breakthrough(
             advance_before_src(ft.pkt_tx_ms[seq]);
 
             if (serval_stream_v2_encoder_add_source(
-                    pair.enc, seq, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
+                    pair.enc, seq, ft.pkt_tier[seq], src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
                 out.decoder_errors += 1u;
             }
             const size_t src_w = static_cast<size_t>(ft.pkt_actual_len[seq]) + per_src_hdr;

@@ -80,7 +80,7 @@ def demo_v2_r(label: str, law: serval.V2CodingLaw) -> None:
                     except serval.ServalError as e:
                         if e.status != serval.Status.DEPENDENT_REPAIR:
                             raise
-                    for rs, rd in dec.drain_recovered():
+                    for rs, _tier, rd in dec.drain_recovered():
                         got[rs] = rd
                     r_ord += 1
         for d in dropped:
@@ -113,7 +113,7 @@ def demo_v2_t32() -> None:
                 except serval.ServalError as e:
                     if e.status != serval.Status.DEPENDENT_REPAIR:
                         raise
-                for rs, rd in dec.drain_recovered():
+                for rs, _tier, rd in dec.drain_recovered():
                     got[rs] = rd
                 r_ord += 1
         for d in dropped:

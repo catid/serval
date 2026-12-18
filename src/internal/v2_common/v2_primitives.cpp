@@ -725,28 +725,6 @@ serval_status_t stream_config_default(serval_v2_options_t* out_opts,
     return SERVAL_STATUS_OK;
 }
 
-serval_status_t stream_uep_config_default(serval_v2_options_t* out_opts,
-                                          serval_v2_coding_law_t coding_law) noexcept {
-    if (out_opts == nullptr) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (coding_law != SERVAL_V2_LAW_DEFAULT &&
-        coding_law != SERVAL_V2_LAW_UEP_2TIER_EGS &&
-        coding_law != SERVAL_V2_LAW_UEP_3TIER_EGS &&
-        coding_law != SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY &&
-        coding_law != SERVAL_V2_LAW_UEP_GF16_CAUCHY &&
-        coding_law != SERVAL_V2_LAW_UEP_GF8_SR_COHORT) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    const serval_status_t st = stream_config_default(out_opts, SERVAL_WIRE_V2_STREAM_UEP, true);
-    if (st != SERVAL_STATUS_OK) {
-        return st;
-    }
-    out_opts->coding_law = coding_law;
-    out_opts->flags = SERVAL_V2_FLAG_UEP_SEPARATE_TIER;
-    return SERVAL_STATUS_OK;
-}
-
 serval_status_t validate_stream_options(const serval_v2_options_t* opts,
                                         uint32_t expected_role,
                                         bool experimental_enabled) noexcept {
@@ -820,24 +798,17 @@ serval_status_t validate_stream_options(const serval_v2_options_t* opts,
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
     } else if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP) {
-        constexpr uint32_t kValidUepFlags =
-            SERVAL_V2_FLAG_UEP_PREFIX_TIER |
-            SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK |
-            SERVAL_V2_FLAG_UEP_SEPARATE_TIER;
+        constexpr uint32_t kValidUepFlags = SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK;
         if ((opts->flags & ~kValidUepFlags) != 0u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        if ((opts->flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u &&
-            (opts->flags & SERVAL_V2_FLAG_UEP_SEPARATE_TIER) != 0u) {
-            return SERVAL_STATUS_INVALID_ARGUMENT;
-        }
+        const uint32_t eff_law = effective_uep_law(opts->coding_law);
         const bool is_gf8_law =
-            (opts->coding_law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY ||
-             opts->coding_law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT);
-        if (opts->coding_law != SERVAL_V2_LAW_DEFAULT &&
-            opts->coding_law != SERVAL_V2_LAW_UEP_2TIER_EGS &&
-            opts->coding_law != SERVAL_V2_LAW_UEP_3TIER_EGS &&
-            opts->coding_law != SERVAL_V2_LAW_UEP_GF16_CAUCHY &&
+            (eff_law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY ||
+             eff_law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT);
+        if (eff_law != SERVAL_V2_LAW_UEP_2TIER_EGS &&
+            eff_law != SERVAL_V2_LAW_UEP_3TIER_EGS &&
+            eff_law != SERVAL_V2_LAW_UEP_GF16_CAUCHY &&
             !is_gf8_law) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
@@ -845,9 +816,8 @@ serval_status_t validate_stream_options(const serval_v2_options_t* opts,
         if (opts->w < 16u || opts->w > max_w) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        const uint32_t max_pkt =
-            ((opts->flags & SERVAL_V2_FLAG_UEP_SEPARATE_TIER) != 0u) ? 16383u : 16384u;
-        if (opts->packet_bytes == 0u || opts->packet_bytes > max_pkt) {
+        // Always tiered internally (+1 B tier byte -> slot max 16384 B).
+        if (opts->packet_bytes == 0u || opts->packet_bytes > 16383u) {
             return SERVAL_STATUS_INVALID_SIZE;
         }
         if (opts->u_cap == 0u || opts->u_cap > 256u ||

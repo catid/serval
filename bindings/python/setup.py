@@ -1,4 +1,4 @@
-"""Zero-CMake setuptools build for Serval (SERVAL_1.0, 107 C99 exports) Python bindings.
+"""Zero-CMake setuptools build for Serval (SERVAL_1.0, 101 C99 exports) Python bindings.
 
 Compiles Serval's C++20 core and per-TU SIMD leaves with strict baseline ISA isolation
 (-std=c++20 -fno-exceptions -fno-rtti -fno-lto) into serval/_libserval<ext>.
@@ -63,8 +63,8 @@ def parse_exported_c_symbols(serval_c_h: Path) -> list[str]:
     text = re.sub(r"(?m)^[ \t]*#[^\n]*", "", text)
     syms = re.findall(r"\bSERVAL_CALL\s+(serval_[A-Za-z0-9_]+)\s*\(", text)
     unique = sorted(set(syms))
-    if len(unique) != 107:
-        raise RuntimeError(f"Expected 107 SERVAL_1.0 symbols in {serval_c_h}, parsed {len(unique)}")
+    if len(unique) != 101:
+        raise RuntimeError(f"Expected 101 SERVAL_1.0 symbols in {serval_c_h}, parsed {len(unique)}")
     unique.extend(["serval_py_aligned_alloc", "serval_py_aligned_free"])
     return unique
 

@@ -370,16 +370,16 @@ struct EngineSpec {
 };
 
 static constexpr EngineSpec kEngines[] = {
-    {"V2_STREAM_R4",                      SERVAL_WIRE_V2_STREAM_R4,  SERVAL_V2_LAW_DEFAULT,            0u, 0u,                             true,  false, false, 24u, 4u, 3u},
-    {"V2_STREAM_R4_FullSlot1204",         SERVAL_WIRE_V2_STREAM_R4,  SERVAL_V2_LAW_DEFAULT,            0u, 0u,                             true,  true,  false, 24u, 4u, 3u},
-    {"V2_UEP_GF32_M4",                    SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_2TIER_EGS,      0u, SERVAL_V2_FLAG_UEP_PREFIX_TIER, false, false, true,  24u, 4u, 3u},
-    {"V2_UEP_GF16_M3",                    SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF16_CAUCHY,    0u, SERVAL_V2_FLAG_UEP_PREFIX_TIER, false, false, true,  24u, 4u, 3u},
-    {"V2_UEP_GF8_M1_Schur",               SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,0u, SERVAL_V2_FLAG_UEP_PREFIX_TIER, false, false, true,  24u, 4u, 3u},
-    {"V2_UEP_GF8_M1_Schur_FullScope",     SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,0u, SERVAL_V2_FLAG_UEP_PREFIX_TIER, false, false, false, 24u, 4u, 3u},
-    {"V2_UEP_GF8_JeffReid_SR4",           SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  4u, SERVAL_V2_FLAG_UEP_PREFIX_TIER, false, false, false, 24u, 4u, 3u},
-    {"V2_UEP_GF8_JeffReid_SR4_HFirst",    SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  4u, SERVAL_V2_FLAG_UEP_PREFIX_TIER, false, false, true,  24u, 4u, 3u},
-    {"V2_UEP_GF8_JeffReid_SR6",           SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  6u, SERVAL_V2_FLAG_UEP_PREFIX_TIER, false, false, false, 16u, 6u, 4u},
-    {"V2_UEP_GF8_JeffReid_SR6_MatchedK24",SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  6u, SERVAL_V2_FLAG_UEP_PREFIX_TIER, false, false, false, 24u, 4u, 3u},
+    {"V2_STREAM_R4",                      SERVAL_WIRE_V2_STREAM_R4,  SERVAL_V2_LAW_DEFAULT,            0u, 0u, true,  false, false, 24u, 4u, 3u},
+    {"V2_STREAM_R4_FullSlot1204",         SERVAL_WIRE_V2_STREAM_R4,  SERVAL_V2_LAW_DEFAULT,            0u, 0u, true,  true,  false, 24u, 4u, 3u},
+    {"V2_UEP_GF32_M4",                    SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_2TIER_EGS,      0u, 0u, false, false, true,  24u, 4u, 3u},
+    {"V2_UEP_GF16_M3",                    SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF16_CAUCHY,    0u, 0u, false, false, true,  24u, 4u, 3u},
+    {"V2_UEP_GF8_M1_Schur",               SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,0u, 0u, false, false, true,  24u, 4u, 3u},
+    {"V2_UEP_GF8_M1_Schur_FullScope",     SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,0u, 0u, false, false, false, 24u, 4u, 3u},
+    {"V2_UEP_GF8_JeffReid_SR4",           SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  4u, 0u, false, false, false, 24u, 4u, 3u},
+    {"V2_UEP_GF8_JeffReid_SR4_HFirst",    SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  4u, 0u, false, false, true,  24u, 4u, 3u},
+    {"V2_UEP_GF8_JeffReid_SR6",           SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  6u, 0u, false, false, false, 16u, 6u, 4u},
+    {"V2_UEP_GF8_JeffReid_SR6_MatchedK24",SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  6u, 0u, false, false, false, 24u, 4u, 3u},
 };
 static constexpr size_t kNumEngines = sizeof(kEngines) / sizeof(kEngines[0]);
 
@@ -437,7 +437,7 @@ struct StreamInstance {
             std::fprintf(stderr, "[FATAL] config_default failed for %s\n", spec.name);
             std::exit(1);
         }
-        const uint32_t max_pkt_b = spec.fixed_1204 ? 1204u : 1201u;
+        const uint32_t max_pkt_b = spec.fixed_1204 ? 1204u : 1200u;
         eo.role = SERVAL_V2_ROLE_ENCODER;
         eo.w = 128u;
         eo.packet_bytes = max_pkt_b;
@@ -508,12 +508,14 @@ struct StreamInstance {
 struct WorkerScratch {
     std::array<std::array<uint8_t, 1204>, 24> fixed_pkts{};
     std::array<std::vector<uint8_t>, 24> var_pkts{};
+    std::array<serval_uep_tier_t, 24> var_tiers{};
     std::array<std::array<uint8_t, 1408>, 6> rep_wires{};
     std::array<size_t, 6> rep_lens{};
     std::array<uint64_t, 6> rep_ords{};
     std::array<std::array<uint8_t, 1280>, 6> rec_slots{};
     std::array<const uint8_t*, 24> relay_ptrs{};
     std::array<size_t, 24> relay_lens{};
+    std::array<serval_uep_tier_t, 24> relay_tiers{};
     uint64_t wire_bytes_acc = 0u;
     uint64_t verified_pkts = 0u;
 
@@ -524,13 +526,13 @@ struct WorkerScratch {
             fixed_pkts[c].fill(0u);
             fixed_pkts[c][0] = static_cast<uint8_t>(len & 0xFFu);
             fixed_pkts[c][1] = static_cast<uint8_t>((len >> 8u) & 0xFFu);
-            const uint8_t tier = (c < 6u) ? 0u : ((c < 12u) ? 1u : 2u);
-            var_pkts[c].resize(1u + len);
-            var_pkts[c][0] = tier;
+            var_tiers[c] = (c < 6u) ? SERVAL_UEP_TIER_HIGH
+                                    : ((c < 12u) ? SERVAL_UEP_TIER_MID : SERVAL_UEP_TIER_LOW);
+            var_pkts[c].resize(len);
             for (uint16_t b = 0u; b < len; ++b) {
                 const uint8_t v = static_cast<uint8_t>(rng.next() & 0xFFu);
                 fixed_pkts[c][2u + b] = v;
-                var_pkts[c][1u + b] = v;
+                var_pkts[c][b] = v;
             }
         }
     }
@@ -576,7 +578,8 @@ void run_one_cohort(
         for (uint32_t c = 0u; c < K; ++c) {
             const uint8_t* ptr = spec.fixed_1204 ? ws.fixed_pkts[c].data() : ws.var_pkts[c].data();
             const size_t len = spec.fixed_1204 ? 1204u : ws.var_pkts[c].size();
-            if (serval_stream_v2_encoder_add_source(st.enc, base_seq + c, ptr, len) != SERVAL_STATUS_OK) {
+            const serval_uep_tier_t tier = spec.fixed_1204 ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ws.var_tiers[c];
+            if (serval_stream_v2_encoder_add_source(st.enc, base_seq + c, tier, ptr, len) != SERVAL_STATUS_OK) {
                 std::exit(1);
             }
             ws.wire_bytes_acc += static_cast<uint64_t>(spec.fixed_1204 ? 1204u : kVideoPktLens[c]) +
@@ -605,16 +608,18 @@ void run_one_cohort(
         uint32_t rec_slot_idx = 0u;
         auto drain_all = [&]() {
             uint64_t pseq = 0u;
+            serval_uep_tier_t ptier = 0u;
             size_t pbytes = 0u;
             while (rec_slot_idx < ws.rec_slots.size() &&
                    serval_stream_v2_decoder_pop_recovered(
-                       st.dec, &pseq, ws.rec_slots[rec_slot_idx].data(),
+                       st.dec, &pseq, &ptier, ws.rec_slots[rec_slot_idx].data(),
                        ws.rec_slots[rec_slot_idx].size(), &pbytes) == SERVAL_STATUS_OK) {
                 if (pseq >= base_seq && pseq < base_seq + K) {
                     const uint32_t c = static_cast<uint32_t>(pseq - base_seq);
                     const uint8_t* exp_ptr = spec.fixed_1204 ? ws.fixed_pkts[c].data() : ws.var_pkts[c].data();
                     const size_t exp_len = spec.fixed_1204 ? 1204u : ws.var_pkts[c].size();
-                    if (pbytes != exp_len ||
+                    const serval_uep_tier_t exp_t = spec.fixed_1204 ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ws.var_tiers[c];
+                    if (ptier != exp_t || pbytes != exp_len ||
                         std::memcmp(ws.rec_slots[rec_slot_idx].data(), exp_ptr, exp_len) != 0) {
                         std::fprintf(stderr, "[FATAL] SFU bench memcmp mismatch on %s seq=%llu!\n",
                                      spec.name, static_cast<unsigned long long>(pseq));
@@ -623,6 +628,7 @@ void run_one_cohort(
                     if (op_mode == 2) {
                         ws.relay_ptrs[c] = ws.rec_slots[rec_slot_idx].data();
                         ws.relay_lens[c] = pbytes;
+                        ws.relay_tiers[c] = ptier;
                     }
                     ++rec_slot_idx;
                     ws.verified_pkts += 1u;
@@ -646,10 +652,11 @@ void run_one_cohort(
             const uint32_t c = surv[si];
             const uint8_t* ptr = spec.fixed_1204 ? ws.fixed_pkts[c].data() : ws.var_pkts[c].data();
             const size_t len = spec.fixed_1204 ? 1204u : ws.var_pkts[c].size();
-            serval_status_t dst = serval_stream_v2_decoder_add_source(st.dec, base_seq + c, ptr, len);
+            const serval_uep_tier_t tier = spec.fixed_1204 ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ws.var_tiers[c];
+            serval_status_t dst = serval_stream_v2_decoder_add_source(st.dec, base_seq + c, tier, ptr, len);
             if (dst == SERVAL_STATUS_NEED_DRAIN) {
                 drain_all();
-                dst = serval_stream_v2_decoder_add_source(st.dec, base_seq + c, ptr, len);
+                dst = serval_stream_v2_decoder_add_source(st.dec, base_seq + c, tier, ptr, len);
             }
             if (dst != SERVAL_STATUS_OK && dst != SERVAL_STATUS_DUPLICATE_PACKET) std::exit(1);
             if (op_mode == 1) {
@@ -658,6 +665,7 @@ void run_one_cohort(
             } else {
                 ws.relay_ptrs[c] = ptr;
                 ws.relay_lens[c] = len;
+                ws.relay_tiers[c] = tier;
             }
             drain_all();
         }
@@ -691,7 +699,7 @@ void run_one_cohort(
             for (uint32_t c = 0u; c < K; ++c) {
                 if (ws.relay_ptrs[c] == nullptr ||
                     serval_stream_v2_encoder_add_source(
-                        st.egress_enc, base_seq + c, ws.relay_ptrs[c], ws.relay_lens[c]) != SERVAL_STATUS_OK) {
+                        st.egress_enc, base_seq + c, ws.relay_tiers[c], ws.relay_ptrs[c], ws.relay_lens[c]) != SERVAL_STATUS_OK) {
                     std::exit(1);
                 }
                 ws.wire_bytes_acc += static_cast<uint64_t>(spec.fixed_1204 ? 1204u : kVideoPktLens[c]) +

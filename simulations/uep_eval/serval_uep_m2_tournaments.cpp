@@ -1892,7 +1892,7 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
             eo.w = 32u;
             eo.packet_bytes = 250u;
             eo.coding_law = law;
-            eo.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+            eo.flags = 0u;
             eo.session_epoch = 0x880000ULL + tid * 10000u + tr;
             do_opts = eo;
             do_opts.role = SERVAL_V2_ROLE_DECODER;
@@ -1917,9 +1917,9 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
                 pkts[s].resize(len);
                 pkts[s][0] = (s < 4u) ? 0u : 2u;
                 for (size_t b = 1u; b < len; ++b) pkts[s][b] = static_cast<uint8_t>(rng.next() & 0xFFu);
-                (void)serval_stream_v2_encoder_add_source(enc, s, pkts[s].data(), len);
+                (void)serval_stream_v2_encoder_add_source(enc, s, pkts[s][0], pkts[s].data() + 1u, len - 1u);
                 if (s != d0 && s != d1) {
-                    (void)serval_stream_v2_decoder_add_source(dec, s, pkts[s].data(), len);
+                    (void)serval_stream_v2_decoder_add_source(dec, s, pkts[s][0], pkts[s].data() + 1u, len - 1u);
                 }
             }
             uint8_t r0[512]{}, r1[512]{}, r2[512]{}, r3[512]{};
@@ -1942,9 +1942,10 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
             size_t plen = 0u;
             uint8_t obuf[300]{};
             uint32_t rec_cnt = 0u;
-            while (serval_stream_v2_decoder_pop_recovered(dec, &pseq, obuf, sizeof(obuf), &plen) == SERVAL_STATUS_OK) {
-                if ((pseq != d0 && pseq != d1) || plen != pkts[pseq].size() ||
-                    std::memcmp(obuf, pkts[pseq].data(), plen) != 0) {
+            serval_uep_tier_t ptier = 0u;
+            while (serval_stream_v2_decoder_pop_recovered(dec, &pseq, &ptier, obuf, sizeof(obuf), &plen) == SERVAL_STATUS_OK) {
+                if ((pseq != d0 && pseq != d1) || ptier != pkts[pseq][0] || plen + 1u != pkts[pseq].size() ||
+                    std::memcmp(obuf, pkts[pseq].data() + 1u, plen) != 0) {
                     fuzz_fail.store(true);
                 }
                 ++rec_cnt;
@@ -2611,7 +2612,7 @@ void run_track_b_matrix_tournament(
             const double sec_e = pool.run_timed(1u, [&](uint32_t) {
                 for (uint32_t it = 0u; it < kBursts; ++it) {
                     for (uint32_t c = 0u; c < k_src; ++c) {
-                        if (serval_stream_v2_encoder_add_source(uenc, eseq++, srcs[c].data(), 1200u) != SERVAL_STATUS_OK) {
+                        if (serval_stream_v2_encoder_add_source(uenc, eseq++, SERVAL_UEP_TIER_HIGH, srcs[c].data(), 1200u) != SERVAL_STATUS_OK) {
                             std::exit(1);
                         }
                     }
@@ -2642,7 +2643,7 @@ void run_track_b_matrix_tournament(
         rord = 0u;
         for (uint32_t it = 0u; it < kBursts; ++it) {
             for (uint32_t c = 0u; c < k_src; ++c) {
-                (void)serval_stream_v2_encoder_add_source(uenc, eseq++, srcs[c].data(), 1200u);
+                (void)serval_stream_v2_encoder_add_source(uenc, eseq++, SERVAL_UEP_TIER_HIGH, srcs[c].data(), 1200u);
             }
             for (uint32_t r = 0u; r < r_par; ++r) {
                 const uint32_t ord_low = (law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY)
@@ -2665,7 +2666,7 @@ void run_track_b_matrix_tournament(
                         // Drop r_par spread-out packets per cohort!
                         const bool drop = (c < r_par * 2u) && ((c & 1u) == 1u);
                         if (!drop) {
-                            if (serval_stream_v2_decoder_add_source(udec, s, srcs[c].data(), 1200u) != SERVAL_STATUS_OK) {
+                            if (serval_stream_v2_decoder_add_source(udec, s, SERVAL_UEP_TIER_HIGH, srcs[c].data(), 1200u) != SERVAL_STATUS_OK) {
                                 std::exit(1);
                             }
                         }
@@ -2684,7 +2685,7 @@ void run_track_b_matrix_tournament(
                     size_t plen = 0u;
                     uint32_t popped = 0u;
                     while (serval_stream_v2_decoder_pop_recovered(
-                               udec, &pseq, out_pkt.data(), out_pkt.size(), &plen) == SERVAL_STATUS_OK) {
+                               udec, &pseq, nullptr, out_pkt.data(), out_pkt.size(), &plen) == SERVAL_STATUS_OK) {
                         const uint32_t c = static_cast<uint32_t>(pseq - base_s);
                         if (plen != 1200u || std::memcmp(out_pkt.data(), srcs[c].data(), 1200u) != 0) std::exit(1);
                         ++popped;
@@ -3693,14 +3694,12 @@ void run_track_c_priority_map_tournament(
         do_opts.u_cap = 16u;
         do_opts.v_max = 256u;
         do_opts.reorder_capacity = 16u;
-        do_opts.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+        do_opts.flags = 0u;
         do_opts.session_epoch = 0x2026121700000000ULL;
 
         eo_solve = do_opts;
         eo_solve.role = SERVAL_V2_ROLE_ENCODER;
-        eo_solve.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
         do_solve = do_opts;
-        do_solve.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
 
         size_t dws = 0u, ews_solve = 0u, dws_solve = 0u;
         if (serval_stream_v2_decoder_workspace_bytes(&do_opts, &dws) != SERVAL_STATUS_OK ||
@@ -3780,8 +3779,8 @@ void run_track_c_priority_map_tournament(
                     pkts_b[s][b] = static_cast<uint8_t>((s * 53u + b * 29u + 0xA5u + (s_b & 0xFFu)) & 0xFFu);
                 }
                 if (is_h_a) h_seqs_a[n_h_a++] = s;
-                if (serval_stream_v2_encoder_add_source(prod_enc_a, s, pkts_a[s], 12u) != SERVAL_STATUS_OK ||
-                    serval_stream_v2_encoder_add_source(prod_enc_b, s, pkts_b[s], 12u) != SERVAL_STATUS_OK) {
+                if (serval_stream_v2_encoder_add_source(prod_enc_a, s, pkts_a[s][0], pkts_a[s] + 1u, 11u) != SERVAL_STATUS_OK ||
+                    serval_stream_v2_encoder_add_source(prod_enc_b, s, pkts_b[s][0], pkts_b[s] + 1u, 11u) != SERVAL_STATUS_OK) {
                     std::exit(1);
                 }
             }
@@ -3826,7 +3825,7 @@ void run_track_c_priority_map_tournament(
                     if (erased_list[ei] == s) { erased = true; break; }
                 }
                 if (!erased) {
-                    if (serval_stream_v2_decoder_add_source(prod_solve_dec, s, pkts_a[s], 12u) != SERVAL_STATUS_OK) {
+                    if (serval_stream_v2_decoder_add_source(prod_solve_dec, s, pkts_a[s][0], pkts_a[s] + 1u, 11u) != SERVAL_STATUS_OK) {
                         std::exit(1);
                     }
                 }
@@ -3881,9 +3880,11 @@ void run_track_c_priority_map_tournament(
             uint32_t exact_rec = 0u;
             bool silent_corrupt = false;
             serval_status_t pop_st = SERVAL_STATUS_OK;
+            serval_uep_tier_t ptier_out = 0u;
             while ((pop_st = serval_stream_v2_decoder_pop_recovered(
-                        prod_solve_dec, &pseq, pout, sizeof(pout), &plen_out)) == SERVAL_STATUS_OK) {
-                if (pseq >= 256u || plen_out != 12u || std::memcmp(pout, pkts_a[pseq], 12u) != 0) {
+                        prod_solve_dec, &pseq, &ptier_out, pout, sizeof(pout), &plen_out)) == SERVAL_STATUS_OK) {
+                if (pseq >= 256u || ptier_out != pkts_a[pseq][0] || plen_out != 11u ||
+                    std::memcmp(pout, pkts_a[pseq] + 1u, 11u) != 0) {
                     silent_corrupt = true;
                 } else {
                     ++exact_rec;
@@ -3919,9 +3920,9 @@ void run_track_c_priority_map_tournament(
             // the `n_unk == 0` early-out (`SERVAL_STATUS_DEPENDENT_REPAIR`) without mutating RREF state!
             const uint64_t sess64_a = 0x2026121700000000ULL | (0x10000ULL + static_cast<uint64_t>(idx) * 9973ULL);
             if (serval_stream_v2_decoder_reset(prod_dec, sess64_a) != SERVAL_STATUS_OK) std::exit(1);
-            const uint8_t dummy_src[2] = {0x00u, 0x22u};  // Tier 0 (H) so explicit_h_only (0x04) matches known witness!
+            const uint8_t dummy_pay[1] = {0x22u};  // Tier 0 (H) + 1 B payload -> 2 B slot (q_wire=1 -> 4 B body)
             for (uint64_t s = 0ULL; s <= 255ULL; ++s) {
-                if (serval_stream_v2_decoder_add_source(prod_dec, s, dummy_src, sizeof(dummy_src)) != SERVAL_STATUS_OK) {
+                if (serval_stream_v2_decoder_add_source(prod_dec, s, SERVAL_UEP_TIER_HIGH, dummy_pay, sizeof(dummy_pay)) != SERVAL_STATUS_OK) {
                     std::exit(1);
                 }
             }

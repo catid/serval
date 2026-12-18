@@ -182,9 +182,9 @@ int main(void) {
     CHECK(opts.profile == SERVAL_WIRE_V2_STREAM_UEP);
     CHECK(opts.w == 128u && opts.packet_bytes == 1408u && opts.u_cap == 64u && opts.v_max == 128u);
 
-    /* 7b. Pure-C99 end-to-end UEP zero-copy tiered encode -> early H-only decode -> stats round-trip. */
+    /* 7b. Unified repair_max_wire_bytes across all v2 profiles + strict non-UEP tier rejection. */
     {
-        static uint8_t enc_slab[131072 + 128];
+        static uint8_t enc_slab[262144 + 128];
         static uint8_t dec_slab[262144 + 128];
         void* enc_ws_ptr = (void*)(((uintptr_t)enc_slab + 63u) & ~(uintptr_t)63u);
         void* dec_ws_ptr = (void*)(((uintptr_t)dec_slab + 63u) & ~(uintptr_t)63u);
@@ -192,64 +192,100 @@ int main(void) {
         uint64_t packed_ord = 0u, rseq = 0u;
         serval_uep_tier_t rtier = 99u;
         serval_uep_decoder_stats_t ustats;
+        serval_v2_options_t dec_opts;
         uint8_t src0[96], src1[80], src2[64], wire[256], out[96];
 
-        CHECK(serval_stream_v2_uep_config_default(NULL, SERVAL_V2_LAW_UEP_GF8_SR_COHORT) == SERVAL_STATUS_INVALID_ARGUMENT);
-        CHECK(serval_stream_v2_uep_config_default(&opts, SERVAL_V2_LAW_R4_D5) == SERVAL_STATUS_INVALID_ARGUMENT);
-        CHECK(serval_stream_v2_uep_config_default(&opts, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) == SERVAL_STATUS_OK);
+        /* repair_max_wire_bytes works on R4, T32, STREAM_UEP, and T64 (when enabled) */
+        CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_repair_max_wire_bytes(&opts, &max_wire) == SERVAL_STATUS_OK);
+        CHECK(max_wire == opts.packet_bytes);
+        CHECK(serval_stream_v2_repair_max_wire_bytes(&opts, (size_t*)&opts) == SERVAL_STATUS_INVALID_ARGUMENT);
+
+        CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T32) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_repair_max_wire_bytes(&opts, &max_wire) == SERVAL_STATUS_OK);
+        CHECK(max_wire == 67u);
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &enc_need) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dec_need) == SERVAL_STATUS_OK);
+        CHECK(enc_need <= 262144u && dec_need <= 262144u);
+        CHECK(serval_stream_v2_encoder_create(&opts, enc_ws_ptr, enc_need, &enc) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_create(&opts, dec_ws_ptr, dec_need, &dec) == SERVAL_STATUS_OK);
+        for (i = 0u; i < 64u; ++i) src2[i] = (uint8_t)(0x30u ^ i);
+        /* Non-zero tier MUST fail closed on non-UEP equal-protection profiles */
+        CHECK(serval_stream_v2_encoder_add_source(enc, 0u, SERVAL_UEP_TIER_MID, src2, 64u) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_v2_decoder_add_source(dec, 0u, SERVAL_UEP_TIER_LOW, src2, 64u) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_v2_encoder_add_source(enc, 0u, SERVAL_UEP_TIER_HIGH, src2, 64u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, 0u, wire, sizeof(wire), &wr) == SERVAL_STATUS_OK);
+        CHECK(wr == max_wire);
+        CHECK(serval_stream_v2_decoder_add_repair(dec, 0u, 0u, wire, wr) == SERVAL_STATUS_OK);
+        /* out_tier overlap rejected before mutation; valid out_tier writes 0 on non-UEP profiles */
+        CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, (serval_uep_tier_t*)&rseq, out, 64u, &rlen) == SERVAL_STATUS_INVALID_ARGUMENT);
+        rtier = 77u;
+        CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, &rtier, out, 64u, &rlen) == SERVAL_STATUS_OK);
+        CHECK(rseq == 0u && rtier == SERVAL_UEP_TIER_HIGH && rlen == 64u && memcmp(out, src2, 64u) == 0);
+        serval_stream_v2_encoder_destroy(enc);
+        serval_stream_v2_decoder_destroy(dec);
+
+        /* Pure-C99 end-to-end unified STREAM_UEP: LAW_DEFAULT enc <-> LAW_UEP_GF8_NORM_CAUCHY dec! */
+        CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_UEP) == SERVAL_STATUS_OK);
         CHECK(opts.profile == SERVAL_WIRE_V2_STREAM_UEP);
-        CHECK(opts.coding_law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY);
-        CHECK(opts.flags == SERVAL_V2_FLAG_UEP_SEPARATE_TIER);
+        CHECK(opts.coding_law == SERVAL_V2_LAW_DEFAULT);
+        CHECK(opts.flags == 0u);
         opts.w = 16u;
         opts.packet_bytes = 96u;
         opts.u_cap = 8u;
         opts.v_max = 16u;
         opts.reorder_capacity = 4u;
 
-        CHECK(serval_stream_v2_uep_pack_repair_ord(7u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0u, 0u, &packed_ord) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_uep_pack_repair_ord(7u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 4u, 0u, &packed_ord) == SERVAL_STATUS_INVALID_ARGUMENT);
-        CHECK(serval_stream_v2_uep_pack_repair_ord(0x80000000u, SERVAL_UEP_DIRECTIVE_FULL, 0u, 0u, &packed_ord) == SERVAL_STATUS_INVALID_ARGUMENT);
-        CHECK(serval_stream_v2_uep_repair_max_wire_bytes(&opts, &max_wire) == SERVAL_STATUS_OK);
+        /* Removed legacy tier flags (1<<6, 1<<8) MUST be rejected fail-closed */
+        opts.flags = (1u << 6);
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &enc_need) == SERVAL_STATUS_INVALID_ARGUMENT);
+        opts.flags = (1u << 8);
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &enc_need) == SERVAL_STATUS_INVALID_ARGUMENT);
+        opts.flags = 0u;
+
+        CHECK(serval_stream_v2_pack_uep_repair_ord(7u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0u, 0u, &packed_ord) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_pack_uep_repair_ord(7u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 4u, 0u, &packed_ord) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_v2_pack_uep_repair_ord(0x80000000u, SERVAL_UEP_DIRECTIVE_FULL, 0u, 0u, &packed_ord) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_v2_repair_max_wire_bytes(&opts, &max_wire) == SERVAL_STATUS_OK);
         CHECK(max_wire == 16u + 2u + 97u && max_wire <= sizeof(wire));
 
+        dec_opts = opts;
+        dec_opts.coding_law = SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY;
         CHECK(serval_stream_v2_encoder_workspace_bytes(&opts, &enc_need) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_decoder_workspace_bytes(&opts, &dec_need) == SERVAL_STATUS_OK);
-        CHECK(enc_need <= 131072u && dec_need <= 262144u);
+        CHECK(serval_stream_v2_decoder_workspace_bytes(&dec_opts, &dec_need) == SERVAL_STATUS_OK);
+        CHECK(enc_need <= 262144u && dec_need <= 262144u);
         CHECK(serval_stream_v2_encoder_create(&opts, enc_ws_ptr, enc_need, &enc) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_decoder_create(&opts, dec_ws_ptr, dec_need, &dec) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_create(&dec_opts, dec_ws_ptr, dec_need, &dec) == SERVAL_STATUS_OK);
 
         for (i = 0u; i < 96u; ++i) src0[i] = (uint8_t)(0xA0u ^ i);
         for (i = 0u; i < 80u; ++i) src1[i] = (uint8_t)(0x50u ^ i);
         for (i = 0u; i < 64u; ++i) src2[i] = (uint8_t)(0x30u ^ i);
 
-        /* Untiered add_source must be rejected on SEPARATE_TIER streams */
-        CHECK(serval_stream_v2_encoder_add_source(enc, 0u, src0, 96u) == SERVAL_STATUS_INVALID_ARGUMENT);
-        CHECK(serval_stream_v2_uep_encoder_add_source(enc, 0u, 3u, src0, 96u) == SERVAL_STATUS_INVALID_ARGUMENT);
-        CHECK(serval_stream_v2_uep_encoder_add_source(enc, 0u, SERVAL_UEP_TIER_HIGH, src0, 97u) == SERVAL_STATUS_INVALID_SIZE);
+        CHECK(serval_stream_v2_encoder_add_source(enc, 0u, 3u, src0, 96u) == SERVAL_STATUS_INVALID_ARGUMENT);
+        CHECK(serval_stream_v2_encoder_add_source(enc, 0u, SERVAL_UEP_TIER_HIGH, src0, 97u) == SERVAL_STATUS_INVALID_SIZE);
 
-        CHECK(serval_stream_v2_uep_encoder_add_source(enc, 0u, SERVAL_UEP_TIER_HIGH, src0, 96u) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_uep_encoder_add_source(enc, 1u, SERVAL_UEP_TIER_LOW,  src1, 80u) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_uep_encoder_add_source(enc, 2u, SERVAL_UEP_TIER_LOW,  src2, 64u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_add_source(enc, 0u, SERVAL_UEP_TIER_HIGH, src0, 96u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_add_source(enc, 1u, SERVAL_UEP_TIER_LOW,  src1, 80u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_add_source(enc, 2u, SERVAL_UEP_TIER_LOW,  src2, 64u) == SERVAL_STATUS_OK);
 
         /* Drop BOTH seq 0 (HIGH) and seq 1 (LOW), deliver only seq 2 (LOW) + 1 HIGH_ONLY repair! */
-        CHECK(serval_stream_v2_uep_decoder_add_source(dec, 2u, SERVAL_UEP_TIER_LOW, src2, 64u) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_uep_encoder_emit_repair(
-                  enc, 0u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0u, 0u, wire, sizeof(wire), &wr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_add_source(dec, 2u, SERVAL_UEP_TIER_LOW, src2, 64u) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_pack_uep_repair_ord(0u, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0u, 0u, &packed_ord) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, packed_ord, wire, sizeof(wire), &wr) == SERVAL_STATUS_OK);
         CHECK(wr <= max_wire);
-        CHECK(serval_stream_v2_uep_decoder_add_repair(dec, 0u, 2u, wire, wr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_add_repair(dec, 0u, 2u, wire, wr) == SERVAL_STATUS_OK);
 
         /* HIGH packet seq 0 recovers immediately even though LOW seq 1 is still lost! */
-        CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, out, sizeof(out), &rlen) == SERVAL_STATUS_INVALID_ARGUMENT);
-        CHECK(serval_stream_v2_uep_decoder_pop_recovered(dec, &rseq, &rtier, out, sizeof(out), &rlen) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, &rtier, out, sizeof(out), &rlen) == SERVAL_STATUS_OK);
         CHECK(rseq == 0u && rtier == SERVAL_UEP_TIER_HIGH && rlen == 96u && memcmp(out, src0, 96u) == 0);
-        CHECK(serval_stream_v2_uep_decoder_pop_recovered(dec, &rseq, &rtier, out, sizeof(out), &rlen) == SERVAL_STATUS_NEED_MORE_PACKETS);
+        CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, NULL, out, sizeof(out), &rlen) == SERVAL_STATUS_NEED_MORE_PACKETS);
 
-        /* Now emit 1 FULL repair -> recovers remaining LOW packet seq 1! */
-        CHECK(serval_stream_v2_uep_encoder_emit_repair(
-                  enc, 1u, SERVAL_UEP_DIRECTIVE_FULL, 0u, 0u, wire, sizeof(wire), &wr) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_uep_decoder_add_repair(dec, 1u, 2u, wire, wr) == SERVAL_STATUS_OK);
-        CHECK(serval_stream_v2_uep_decoder_pop_recovered(dec, &rseq, &rtier, out, sizeof(out), &rlen) == SERVAL_STATUS_OK);
-        CHECK(rseq == 1u && rtier == SERVAL_UEP_TIER_LOW && rlen == 80u && memcmp(out, src1, 80u) == 0);
+        /* Now emit 1 FULL repair (packed_ord accepted by decoder too!) + pop with out_tier=NULL! */
+        CHECK(serval_stream_v2_pack_uep_repair_ord(1u, SERVAL_UEP_DIRECTIVE_FULL, 0u, 0u, &packed_ord) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_encoder_emit_repair(enc, packed_ord, wire, sizeof(wire), &wr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_add_repair(dec, packed_ord, 2u, wire, wr) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_decoder_pop_recovered(dec, &rseq, NULL, out, sizeof(out), &rlen) == SERVAL_STATUS_OK);
+        CHECK(rseq == 1u && rlen == 80u && memcmp(out, src1, 80u) == 0);
 
         memset(&ustats, 0xFF, sizeof(ustats));
         CHECK(serval_stream_v2_uep_decoder_stats(dec, &ustats) == SERVAL_STATUS_OK);
@@ -263,6 +299,6 @@ int main(void) {
     serval_stream_v2_encoder_destroy(NULL);
     serval_stream_v2_decoder_destroy(NULL);
 
-    printf("SERVAL V2 C99 ABI TEST PASSED (sizeof=160, uep_stats=88, ISA_AUTO=UINT32_MAX, 5 statuses, 107-sym ABI)\n");
+    printf("SERVAL V2 C99 ABI TEST PASSED (sizeof=160, uep_stats=88, ISA_AUTO=UINT32_MAX, 5 statuses, 101-sym ABI)\n");
     return 0;
 }

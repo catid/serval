@@ -1,6 +1,6 @@
-//! Raw C99 FFI bindings for **Serval (`SERVAL_1.0`, exact 107 exported symbols)**.
+//! Raw C99 FFI bindings for **Serval (`SERVAL_1.0`, exact 101 exported symbols)**.
 //!
-//! Matches `include/serval/serval_c.h` verbatim (16 common/ISA/pool + 67 v1 streaming + 24 v2/UEP streaming).
+//! Matches `include/serval/serval_c.h` verbatim (16 common/ISA/pool + 67 v1 streaming + 18 unified v2 streaming).
 
 #![no_std]
 #![allow(non_camel_case_types)]
@@ -114,9 +114,7 @@ pub type serval_v2_flags_t = u32;
 pub const SERVAL_V2_FLAG_LAZY_FULL_SCAN: serval_v2_flags_t = 1 << 2;
 pub const SERVAL_V2_FLAG_REF_SHAKE128: serval_v2_flags_t = 1 << 3;
 pub const SERVAL_V2_FLAG_M2_LAZY_HORIZON: serval_v2_flags_t = 1 << 5;
-pub const SERVAL_V2_FLAG_UEP_PREFIX_TIER: serval_v2_flags_t = 1 << 6;
 pub const SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK: serval_v2_flags_t = 1 << 7;
-pub const SERVAL_V2_FLAG_UEP_SEPARATE_TIER: serval_v2_flags_t = 1 << 8;
 
 pub type serval_uep_tier_t = u8;
 pub const SERVAL_UEP_TIER_HIGH: serval_uep_tier_t = 0;
@@ -598,11 +596,22 @@ extern "C" {
     ) -> serval_status_t;
     pub fn serval_stream_decoder_num_threads(dec: *const serval_stream_decoder_t) -> u32;
 
-    // 84-98: Serval v2 Unified Streaming (R4/R6/T32)
+    // 84-101: Serval v2 Unified Streaming (R4/R6/T32/T64/STREAM_UEP)
     pub fn serval_wire_profile_name(profile: serval_wire_profile_t) -> *const c_char;
     pub fn serval_stream_v2_config_default(
         out_opts: *mut serval_v2_options_t,
         profile: serval_wire_profile_t,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_repair_max_wire_bytes(
+        opts: *const serval_v2_options_t,
+        out_wire_bytes: *mut usize,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_pack_uep_repair_ord(
+        ord31: u32,
+        directive: serval_uep_directive_t,
+        custom_span: u8,
+        qwire_cap: u16,
+        out_repair_ord: *mut u64,
     ) -> serval_status_t;
     pub fn serval_stream_v2_encoder_workspace_bytes(
         opts: *const serval_v2_options_t,
@@ -622,6 +631,7 @@ extern "C" {
     pub fn serval_stream_v2_encoder_add_source(
         enc: *mut serval_stream_v2_encoder_t,
         seq: u64,
+        tier: serval_uep_tier_t,
         data: *const u8,
         data_bytes: usize,
     ) -> serval_status_t;
@@ -650,6 +660,7 @@ extern "C" {
     pub fn serval_stream_v2_decoder_add_source(
         dec: *mut serval_stream_v2_decoder_t,
         seq: u64,
+        tier: serval_uep_tier_t,
         data: *const u8,
         data_bytes: usize,
     ) -> serval_status_t;
@@ -661,61 +672,6 @@ extern "C" {
         wire_bytes: usize,
     ) -> serval_status_t;
     pub fn serval_stream_v2_decoder_pop_recovered(
-        dec: *mut serval_stream_v2_decoder_t,
-        out_seq: *mut u64,
-        out_data: *mut u8,
-        out_cap: usize,
-        out_bytes: *mut usize,
-    ) -> serval_status_t;
-
-    // 99-107: Serval v2 First-Class Unequal Error Protection (STREAM_UEP)
-    pub fn serval_stream_v2_uep_config_default(
-        out_opts: *mut serval_v2_options_t,
-        coding_law: serval_v2_coding_law_t,
-    ) -> serval_status_t;
-    pub fn serval_stream_v2_uep_pack_repair_ord(
-        ord31: u32,
-        directive: serval_uep_directive_t,
-        custom_span: u8,
-        qwire_cap: u16,
-        out_repair_ord: *mut u64,
-    ) -> serval_status_t;
-    pub fn serval_stream_v2_uep_repair_max_wire_bytes(
-        opts: *const serval_v2_options_t,
-        out_wire_bytes: *mut usize,
-    ) -> serval_status_t;
-    pub fn serval_stream_v2_uep_encoder_add_source(
-        enc: *mut serval_stream_v2_encoder_t,
-        seq: u64,
-        tier: serval_uep_tier_t,
-        data: *const u8,
-        data_bytes: usize,
-    ) -> serval_status_t;
-    pub fn serval_stream_v2_uep_encoder_emit_repair(
-        enc: *mut serval_stream_v2_encoder_t,
-        ord31: u32,
-        directive: serval_uep_directive_t,
-        custom_span: u8,
-        qwire_cap: u16,
-        out_wire: *mut u8,
-        out_cap: usize,
-        out_written: *mut usize,
-    ) -> serval_status_t;
-    pub fn serval_stream_v2_uep_decoder_add_source(
-        dec: *mut serval_stream_v2_decoder_t,
-        seq: u64,
-        tier: serval_uep_tier_t,
-        data: *const u8,
-        data_bytes: usize,
-    ) -> serval_status_t;
-    pub fn serval_stream_v2_uep_decoder_add_repair(
-        dec: *mut serval_stream_v2_decoder_t,
-        ord31: u32,
-        newest_seq: u64,
-        wire_data: *const u8,
-        wire_bytes: usize,
-    ) -> serval_status_t;
-    pub fn serval_stream_v2_uep_decoder_pop_recovered(
         dec: *mut serval_stream_v2_decoder_t,
         out_seq: *mut u64,
         out_tier: *mut serval_uep_tier_t,

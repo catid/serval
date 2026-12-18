@@ -884,7 +884,7 @@ if(_cr_lib_sources)
     endif()
 endif()
 
-# The C ABI wraps v1 Mode 2 and v2 (R4/M2-DEC/T32/UEP + exp T64) streaming codecs (exact 107 exports).
+# The C ABI wraps v1 Mode 2 and unified v2 (R4/M2-DEC/T32/UEP + exp T64) streaming codecs (exact 101 exports).
 if(_cr_has_stream_impl)
     include(cmake/c_api.cmake OPTIONAL)
 elseif(SERVAL_BUILD_PYTHON_EXAMPLES OR SERVAL_BUILD_RUST_EXAMPLES OR SERVAL_BUILD_GO_EXAMPLES)

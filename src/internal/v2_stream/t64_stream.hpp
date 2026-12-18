@@ -96,6 +96,7 @@ void t64_decoder_destroy(T64Decoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t t64_decoder_pop_recovered(T64Decoder* dec,
                                                         uint64_t* out_seq,
+                                                        serval_uep_tier_t* out_tier,
                                                         uint8_t* out_data,
                                                         size_t out_cap,
                                                         size_t* out_bytes) noexcept;

@@ -2,7 +2,7 @@
 
 This document maps the implemented streaming algorithms and mathematical results of the [math_details.md](math_details.md) chapter suite (`docs/math/`, 5-minute overview in [math.md](math.md)) to their C++20/C99 realization: the public API, internal functions, SIMD kernels, wire structures, thresholds, tests, and data files. [math.md](math.md) and the [math_details.md](math_details.md) chapter suite (`docs/math/`) contain the mathematics; this file contains the implementation mapping and engineering details.
 
-**Namespaces.** The primary C++ namespace is `serval` (umbrella header `include/serval.hpp`). `cheetah_rateless` is an unconditional, permanent alias of `serval`. The legacy alias `cheetah` is defined only when both `CHEETAH_RS_H` and `SERVAL_NO_CHEETAH_ALIAS` are undefined; a translation unit that includes Cheetah-RS *after* Serval must define `SERVAL_NO_CHEETAH_ALIAS` (`include/cheetah_rateless/types.hpp`). The module headers `include/serval/{types,tower,dispatch,workspace,thread_pool,stream}.hpp` forward to the implementation headers under `include/cheetah_rateless/`, `include/serval/serval.hpp` forwards to the umbrella, `include/serval.hpp` (`namespace serval::v2`) exposes C++20 aliases over the v2 streaming C99 types/helpers, and `include/serval/serval_c.h` holds the `107`-symbol C99 ABI declarations. Paths below name the implementation headers, where the declarations live.
+**Namespaces.** The primary C++ namespace is `serval` (umbrella header `include/serval.hpp`). `cheetah_rateless` is an unconditional, permanent alias of `serval`. The legacy alias `cheetah` is defined only when both `CHEETAH_RS_H` and `SERVAL_NO_CHEETAH_ALIAS` are undefined; a translation unit that includes Cheetah-RS *after* Serval must define `SERVAL_NO_CHEETAH_ALIAS` (`include/cheetah_rateless/types.hpp`). The module headers `include/serval/{types,tower,dispatch,workspace,thread_pool,stream}.hpp` forward to the implementation headers under `include/cheetah_rateless/`, `include/serval/serval.hpp` forwards to the umbrella, `include/serval.hpp` (`namespace serval::v2`) exposes C++20 aliases over the v2 streaming C99 types/helpers, and `include/serval/serval_c.h` holds the `101`-symbol C99 ABI declarations. Paths below name the implementation headers, where the declarations live.
 
 ---
 
@@ -15,7 +15,7 @@ This document maps the implemented streaming algorithms and mathematical results
 5. [Calibration Data and Provenance](#5-calibration-data-and-provenance)
 6. [Source Layout Summary](#6-source-layout-summary)
 7. [Super-Block Folding, Tiny Windows & Short/Relative Frames](#7-super-block-folding-tiny-windows--shortrelative-frames)
-8. [Large-Burst v1 Streaming Upgrades, 107-Export C99 ABI & Governance](#8-large-burst-v1-streaming-upgrades-107-export-c99-abi--governance)
+8. [Large-Burst v1 Streaming Upgrades, 101-Export C99 ABI & Governance](#8-large-burst-v1-streaming-upgrades-101-export-c99-abi--governance)
 9. [Hot/Cold Working-Set Split & Blocked Basis Conversion](#9-hotcold-working-set-split--blocked-basis-conversion)
 10. [Serval v2 Streaming Engines and Kernel Map](#10-serval-v2-streaming-engines-and-kernel-map)
 
@@ -169,14 +169,14 @@ where `outer` covers admission buffers, the `ComponentTx` log, and the `Eviction
 
 | Path | Contents |
 | :--- | :--- |
-| `include/serval.hpp`, `include/serval/` | Public umbrella (`serval.hpp`, incl. `namespace serval::v2`) and per-module headers (C++20), plus the `107`-symbol C99 ABI header `serval_c.h` |
+| `include/serval.hpp`, `include/serval/` | Public umbrella (`serval.hpp`, incl. `namespace serval::v2`) and per-module headers (C++20), plus the `101`-symbol C99 ABI header `serval_c.h` |
 | `include/cheetah_rateless/` | Declarations: `types.hpp`, `tower.hpp`, `dispatch.hpp`, `workspace.hpp`, `thread_pool.hpp`, `stream.hpp` |
 | `src/internal/core/` | Tower tables, FWHTs, thresholds |
 | `src/internal/kernels/` | Eight SIMD/Scalar backends and runtime dispatch |
 | `src/internal/poly/` | Subproduct trees, sparse trees, locators, basis conversion |
 | `src/internal/stream/` | Serval v1 causal sliding-window encoder and decoder |
 | `src/internal/v2_common/`, `src/internal/v2_stream/` | Serval v2 streaming engines (`M2-DEC`, `R4`/`R6`, `T32`, `T64`, `STREAM_UEP`) and per-ISA streaming kernels |
-| `src/serval_c.cpp`, `src/serval_c_stream.cpp`, `src/serval_v2_c.cpp`, `cmake/c_api.cmake` | Pure-streaming C99 ABI implementation (`SERVAL_C_ABI_VERSION == 1`; exact **`107`** exported `serval_*` functions: `16` common/ISA/thread-pool + `67` v1 stream + `24` v2 streaming symbols) |
+| `src/serval_c.cpp`, `src/serval_c_stream.cpp`, `src/serval_v2_c.cpp`, `cmake/c_api.cmake` | Pure-streaming C99 ABI implementation (`SERVAL_C_ABI_VERSION == 1`; exact **`101`** exported `serval_*` functions: `16` common/ISA/thread-pool + `67` v1 stream + `18` unified v2 streaming symbols) |
 | `tests/`, `.github/workflows/ci.yml` | Unit, theorem, differential, adversarial, C99/C11 ABI tests, manifest-driven ELF/ABI/ARM64 auditor `tests/audit_isa.py`, and CI workflow `.github/workflows/ci.yml` |
 
 ---
@@ -216,7 +216,7 @@ and every chunk of the super-block shares the same final 16-point forward transf
 
 ---
 
-## 8. Large-Burst v1 Streaming Upgrades, 107-Export C99 ABI & Governance
+## 8. Large-Burst v1 Streaming Upgrades, 101-Export C99 ABI & Governance
 
 ### 8.1 v1 Decoder: `4B.2`, `4B.1` Three-Route Burst Solver & `4B.4` Global Rolling `Q_gamma`
 
@@ -230,13 +230,13 @@ Implemented in `src/internal/poly/locators.cpp` and `src/internal/stream/stream_
 | `4B.1` Route 3: GF16 factored $`V_{15} = V_8(\mathbb{F}_{2^{16}}) \times V_7(\mathbb{F}_{2^8})`$ | [§5.5.1 (2)](docs/math/07-mode2-causal-streaming.md#551-quotiented-log-domain-burst-weights-three-route-burst-solving-and-global-rolling-survivor-polynomials) | `stream_decoder.cpp:6583-6917` (`disjoint_halves` upper-half repairs; `256`-pt `ifft_gf16` → `128`-pt in-place `ifft_gf8`/`fft_gf8` → `256`-pt `fft_gf16` for `E >= 6,144` or scattered `E >= 2,048, K_x4 > 320`; counter `kDiagV8V7FactoredSolves` `:285`) |
 | `4B.4` Global rolling 16-row survivor polynomial $`Q_\gamma(X)`$ | [§5.5.1 (3)](docs/math/07-mode2-causal-streaming.md#551-quotiented-log-domain-burst-weights-three-route-burst-solving-and-global-rolling-survivor-polynomials) | `is_global_q_fold_config` (`stream_decoder.cpp:347`, `W >= 1,024` & `plane_stride <= 8192`, `chunk_cache_slots = 0`), `compute_s1_bank_count` (`:456`, target `{8, 16, 24}` halved under 1 MiB budget down to floor `4`, yielding $`M \in \{4, 6, 8, 12, 16, 24\}`$), `cancel_known_global_q_fold` (`:3664`, bitwise leaf reconciliation including damaged interior leaves with `>= 6` known rows, `s4_gamma0 ^ s4_u == 0` direct fallback, dead-lane `slot_q == 15` guard, `EvictionTx`-safe global-coord `IFFT4` leaf rollback/unpack/compare; counter `kDiagGlobalQFoldEvals` `:281`) |
 
-### 8.2 Pure-Streaming C99 ABI (`107/107` Exports) & ELF / CI Governance
+### 8.2 Pure-Streaming C99 ABI (`101/101` Exports) & ELF / CI Governance
 
-- **Pure-Streaming C99 ABI (`include/serval/serval_c.h`, `src/serval_c.cpp`, `src/serval_c_stream.cpp`, `src/serval_v2_c.cpp`, `cmake/c_api.cmake`):** Exports exactly **`107`** `SERVAL_C_API` functions verified 1-to-1 across header, sources, linker version script (`SERVAL_1.0`), and `tests/audit_isa.py`:
+- **Pure-Streaming C99 ABI (`include/serval/serval_c.h`, `src/serval_c.cpp`, `src/serval_c_stream.cpp`, `src/serval_v2_c.cpp`, `cmake/c_api.cmake`):** Exports exactly **`101`** `SERVAL_C_API` functions verified 1-to-1 across header, sources, linker version script (`SERVAL_1.0`), and `tests/audit_isa.py`:
   - *Common / ISA / Thread Pool (`16` symbols):* `serval_abi_version`, `serval_version_string`, `serval_status_string`, `serval_tier_name`, `serval_isa_*` (8 functions), `serval_has_forced_isa`, and `serval_thread_pool_{create,destroy,num_threads}`.
   - *Serval v1 Streaming (`67` symbols):* `serval_stream_config_default`, `serval_stream_{encoder,decoder}_*`, `serval_stream_repair_header_*`, `serval_stream_{compact,short,relative}_frame_*`, and `serval_stream_decoder_{set,get}_verify_wire_consistency`.
-  - *v2 Streaming (`24` symbols):* `serval_wire_profile_name`, `14` general `serval_stream_v2_*` functions covering `R4`/`R6`, `M2-DEC`, `T32`, experimental `T64`, and `STREAM_UEP`, plus `9` first-class zero-copy `serval_stream_v2_uep_*` functions (`config_default`, `pack_repair_ord`, `repair_max_wire_bytes`, `encoder_{add_source,emit_repair}`, `decoder_{add_source,add_repair,pop_recovered,stats}`).
-- **ELF Purity Auditor & Governance:** `tests/audit_isa.py` parses `CMakeLists.txt` + `cmake/*.cmake` to audit all `21/21` baseline TUs (`0 tzcnt`, `0 f3 0f bc`, `0` VEX/EVEX/BMI/SSSE3/SSE4/AVX/`.init_array`, permitting baseline x86-64 SSE/SSE2), all `15/15` x86-64 SIMD leaves (`0` `.text` COMDAT, `0` weak `FUNC`), `0` Hooks-OFF symbol leaks across `.o`/`.a`/`.so`, exact `107/107` `@@SERVAL_1.0` `libserval.so` exports, and `--arm64-obj` ARMv8.0-A NEON purity.
+  - *v2 Unified Streaming (`18` symbols):* `serval_wire_profile_name`, `14` unified `serval_stream_v2_*` functions covering `R4`/`R6`, `M2-DEC`, `T32`, experimental `T64`, and `STREAM_UEP` (with `tier` / `out_tier` folded directly into `add_source` and `pop_recovered`), plus `3` helper exports (`serval_stream_v2_repair_max_wire_bytes`, `serval_stream_v2_pack_uep_repair_ord`, `serval_stream_v2_uep_decoder_stats`).
+- **ELF Purity Auditor & Governance:** `tests/audit_isa.py` parses `CMakeLists.txt` + `cmake/*.cmake` to audit all `21/21` baseline TUs (`0 tzcnt`, `0 f3 0f bc`, `0` VEX/EVEX/BMI/SSSE3/SSE4/AVX/`.init_array`, permitting baseline x86-64 SSE/SSE2), all `15/15` x86-64 SIMD leaves (`0` `.text` COMDAT, `0` weak `FUNC`), `0` Hooks-OFF symbol leaks across `.o`/`.a`/`.so`, exact `101/101` `@@SERVAL_1.0` `libserval.so` exports, and `--arm64-obj` ARMv8.0-A NEON purity.
 
 ### 8.3 v1 Encoder: Polynomial-Domain Super-Block Pacing & Multi-Leaf Fusion (`src/internal/stream/stream_encoder.cpp`)
 
@@ -278,7 +278,7 @@ Implemented in `src/internal/poly/poly_trees.{hpp,cpp}` (`+0 B` scratch, bit-exa
 
 ## 10. Serval v2 Streaming Engines and Kernel Map
 
-This section maps the **Serval v2** streaming engines ([Ch. 9](docs/math/09-serval-v2-streaming.md), [Ch. 10](docs/math/10-serval-v2-formal-proofs.md) & [Ch. 11](docs/math/11-serval-v2-uep-streaming.md)) and their multi-ISA SIMD kernels (`107` C99 ABI exports total, with `tests/audit_isa.py --arm64-obj` auditing baseline AArch64 ELF objects for zero Crypto/SVE/DOTPROD/RCpc2/FP16 leaks).
+This section maps the **Serval v2** streaming engines ([Ch. 9](docs/math/09-serval-v2-streaming.md), [Ch. 10](docs/math/10-serval-v2-formal-proofs.md) & [Ch. 11](docs/math/11-serval-v2-uep-streaming.md)) and their multi-ISA SIMD kernels (`101` C99 ABI exports total, with `tests/audit_isa.py --arm64-obj` auditing baseline AArch64 ELF objects for zero Crypto/SVE/DOTPROD/RCpc2/FP16 leaks).
 
 ### 10.1 Streaming Engines (`M2-DEC`, `R4`/`R6`, `T32`/`T64`, `STREAM_UEP`)
 
@@ -288,7 +288,7 @@ This section maps the **Serval v2** streaming engines ([Ch. 9](docs/math/09-serv
 | `R4`/`R6` 2-bank physical cursor, fused `r_delay == 0` 1-pass `add_source` & lazy full-scan | [§9.3 (1)–(3)](docs/math/09-serval-v2-streaming.md#93-r4--r6-steady-state-linear-window-repair-law) | `v2_stream/r4_stream.cpp`: `r4_encoder_add_source`, `r_delay == 4` fused steady-state, outlined 1-pass zero-copy `r_delay == 0` steady-state (`stream_r4_add_src_r0_fused`), `r4_encoder_emit_repair`, lazy full-scan `SERVAL_V2_FLAG_LAZY_FULL_SCAN` |
 | `M2-DEC` rectangular $`\mathbb{F}_{2^{32}}`$ RREF, $`A`$-scaled folding hysteresis, `known_contig_end` & `+0 B` lazy replay horizon | [§9.2](docs/math/09-serval-v2-streaming.md#92-m2-dec-rectangular-gf232-sliding-window-decoder) | `v2_stream/m2_dec.cpp`: `known_contig_end` / `advance_known_contig_end`, $`A`$-scaled fold/unfold hysteresis `fold_thresh_x8 = (A * 72) / 17` / `unfold_thresh_x8 = (A * 104) / 17`, zero-SWAR `~0ULL` known-mask scan, `+0 B` `SERVAL_V2_FLAG_M2_LAZY_HORIZON` / `effective_lazy_horizon` / maturity replay, `m2_decoder_add_source` |
 | `T32` & `T64` factored shifted-Cauchy inverse fastpath & zero-roundtrip complete-burst commit | [§9.4](docs/math/09-serval-v2-streaming.md#94-t32-67-b--t64-tiny-variable-length-burst-codecs) | `v2_stream/t32_stream.cpp` (direct 0/1-unknown solve via `kT32ShiftT ^ min_body_z`, complete-burst direct commit) & `v2_stream/t64_stream.cpp` (direct 0/1-unknown solve via `(1ULL << 63) ^ min_body_z`, complete-burst direct commit) |
-| `STREAM_UEP` variable-length planar slots, 16 B `CRC-16/CCITT` framing, nested `HIGH`/`MID`/`LOW` EGS equations, Jeff Reid `SR4`/`SR6` RS cohorts & 2-stage H-first Schur RREF | [Ch. 11 (§11.1–§11.4)](docs/math/11-serval-v2-uep-streaming.md) | `v2_stream/uep_stream.{hpp,cpp}`: `kNormCauchy24x4` / `kNormCauchy15x240`, `kSrRem` (`g_4`, `g_6` — Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`), `uep_cauchy_coeff_gf{16,32}`, zero-copy `SERVAL_V2_FLAG_UEP_SEPARATE_TIER` (`pack_tiered_logical_to_slot` / `validate_and_unpack_tiered_slot`), `compute_uep_hdr_crc16`, 2-stage H-first Schur repivoting, `handle_indep_clash`, `project_expired_vars` |
+| `STREAM_UEP` variable-length planar slots, 16 B `CRC-16/CCITT` framing, nested `HIGH`/`MID`/`LOW` EGS equations, Jeff Reid `SR4`/`SR6` RS cohorts & 2-stage H-first Schur RREF | [Ch. 11 (§11.1–§11.4)](docs/math/11-serval-v2-uep-streaming.md) | `v2_stream/uep_stream.{hpp,cpp}`: `kNormCauchy24x4` / `kNormCauchy15x240`, `kSrRem` (`g_4`, `g_6` — Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`), `uep_cauchy_coeff_gf{16,32}`, always-tiered zero-copy slot packing (`pack_tiered_logical_to_slot` / `validate_and_unpack_tiered_slot`), `effective_uep_law`, `compute_uep_hdr_crc16`, 2-stage H-first Schur repivoting, `handle_indep_clash`, `project_expired_vars` |
 
 ### 10.2 Streaming Multi-ISA SIMD Kernels & Lean 4 Proof Suite
 

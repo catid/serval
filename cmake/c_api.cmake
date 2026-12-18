@@ -95,10 +95,10 @@ function(_serval_c_toml_escape value out_var)
 endfunction()
 
 # ============================================================================
-# Exact v1 Streaming (83) + v2 Streaming (24) = 107 Exported C ABI Symbol Manifest
+# Exact v1 Streaming (83) + Unified v2 Streaming (18) = 101 Exported C ABI Symbol Manifest
 #   - _serval_c_v1_exported_symbols: 16 common + 67 Mode 2 streaming = 83 v1
-#   - _serval_c_v2_exported_symbols: 24 additive Serval v2 + UEP streaming entry points
-#   - _serval_c_exported_symbols   : 107 union exported by serval_c & serval_shared
+#   - _serval_c_v2_exported_symbols: 18 unified Serval v2 streaming entry points
+#   - _serval_c_exported_symbols   : 101 union exported by serval_c & serval_shared
 # ============================================================================
 set(_serval_c_v1_exported_symbols
     serval_abi_version
@@ -186,10 +186,12 @@ set(_serval_c_v1_exported_symbols
     serval_stream_decoder_num_threads
 )
 
-# Serval v2 + UEP streaming additive exports (exact 24 symbols).
+# Unified Serval v2 streaming additive exports (exact 18 symbols).
 set(_serval_c_v2_exported_symbols
     serval_wire_profile_name
     serval_stream_v2_config_default
+    serval_stream_v2_repair_max_wire_bytes
+    serval_stream_v2_pack_uep_repair_ord
     serval_stream_v2_encoder_workspace_bytes
     serval_stream_v2_encoder_create
     serval_stream_v2_encoder_reset
@@ -203,14 +205,6 @@ set(_serval_c_v2_exported_symbols
     serval_stream_v2_decoder_add_source
     serval_stream_v2_decoder_add_repair
     serval_stream_v2_decoder_pop_recovered
-    serval_stream_v2_uep_config_default
-    serval_stream_v2_uep_pack_repair_ord
-    serval_stream_v2_uep_repair_max_wire_bytes
-    serval_stream_v2_uep_encoder_add_source
-    serval_stream_v2_uep_encoder_emit_repair
-    serval_stream_v2_uep_decoder_add_source
-    serval_stream_v2_uep_decoder_add_repair
-    serval_stream_v2_uep_decoder_pop_recovered
     serval_stream_v2_uep_decoder_stats
 )
 
@@ -222,7 +216,7 @@ set(_serval_c_active_exported_symbols ${_serval_c_exported_symbols})
 
 # Configure-time parity check: strip comments & preprocessor lines, validate EVERY
 # SERVAL_C_API declaration matches `SERVAL_CALL serval_*(...)`, enforce v1 streaming
-# count (83), and verify 1:1 equality with _serval_c_exported_symbols (107).
+# count (83), and verify 1:1 equality with _serval_c_exported_symbols (101).
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/serval/serval_c.h")
     message(FATAL_ERROR "Missing public C ABI header: ${CMAKE_CURRENT_SOURCE_DIR}/include/serval/serval_c.h")
 endif()
@@ -263,8 +257,8 @@ if(NOT _serval_c_hdr_api_len EQUAL _serval_c_hdr_call_len)
 endif()
 
 set(_serval_c_frozen_v1_symbol_count 83)
-set(_serval_c_frozen_v2_symbol_count 24)
-set(_serval_c_frozen_union_symbol_count 107)
+set(_serval_c_frozen_v2_symbol_count 18)
+set(_serval_c_frozen_union_symbol_count 101)
 
 # 1. Preserve immutable 83-symbol v1 streaming subset uniqueness & exact count check.
 set(_serval_c_v1_sorted ${_serval_c_v1_exported_symbols})
@@ -280,7 +274,7 @@ if(NOT _serval_c_v1_cnt EQUAL ${_serval_c_frozen_v1_symbol_count})
         "Frozen v1 C ABI subset must contain exact ${_serval_c_frozen_v1_symbol_count} symbols (found ${_serval_c_v1_cnt})")
 endif()
 
-# 2. Enforce exact 15-symbol v2 streaming subset uniqueness & count check.
+# 2. Enforce exact 18-symbol v2 streaming subset uniqueness & count check.
 set(_serval_c_v2_sorted ${_serval_c_v2_exported_symbols})
 list(SORT _serval_c_v2_sorted)
 set(_serval_c_v2_unique ${_serval_c_v2_sorted})
@@ -294,7 +288,7 @@ if(NOT _serval_c_v2_cnt EQUAL ${_serval_c_frozen_v2_symbol_count})
         "Serval v2 C ABI subset must contain exact ${_serval_c_frozen_v2_symbol_count} symbols (found ${_serval_c_v2_cnt})")
 endif()
 
-# 3. Enforce exact 107-symbol union uniqueness, count & 1:1 serval_c.h match.
+# 3. Enforce exact 101-symbol union uniqueness, count & 1:1 serval_c.h match.
 set(_serval_c_header_sorted ${_serval_c_header_symbols})
 set(_serval_c_manifest_sorted ${_serval_c_exported_symbols})
 list(SORT _serval_c_header_sorted)

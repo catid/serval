@@ -1,6 +1,6 @@
 # Serval Usage & Technical Reference
 
-Complete integration guide, C++20 examples, C99 ABI (`107` exports) and language bindings, compact wire framing, memory sizing, practical deployment tips, real-UDP simulation results, and codec-selection tradeoffs for **Serval** (`#include <serval.hpp>`, `namespace serval` and `namespace serval::v2`, plus `#include <serval/serval_c.h>` for the `107`-symbol C99 ABI). For the overview and headline benchmarks, see [README.md](../README.md); for full multi-ISA and 1–64-core benchmark data, see [BENCHMARKS.md](../BENCHMARKS.md).
+Complete integration guide, C++20 examples, C99 ABI (`101` exports) and language bindings, compact wire framing, memory sizing, practical deployment tips, real-UDP simulation results, and codec-selection tradeoffs for **Serval** (`#include <serval.hpp>`, `namespace serval` and `namespace serval::v2`, plus `#include <serval/serval_c.h>` for the `101`-symbol C99 ABI). For the overview and headline benchmarks, see [README.md](../README.md); for full multi-ISA and 1–64-core benchmark data, see [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## Contents
 
@@ -114,10 +114,10 @@ For sub-microsecond steady-state repair emission (`R4`/`R6` + `M2-DEC`), variabl
 
 - `SERVAL_WIRE_V2_STREAM_R4` (`1`): Rolling odd-DFT + 4/6-moment encoder (`W in {64, 128, 1024, 4096, 8192, 16384}`, fixed 4-byte-aligned `4 <= S <= 65,536`, `S % 4 == 0`) decoded by `M2-DEC` (`U x V` rectangular `GF(2^32)` RREF).
 - `SERVAL_WIRE_V2_STREAM_T32` (`2`): 67-byte shifted-Cauchy `GF(2^32)` codec for `0..64 B` variable-length packets (`W in {64, 128}`).
-- `SERVAL_WIRE_V2_STREAM_UEP` (`101`, default-ON): Unpadded variable-length (`0..16,383 B` tiered via `SERVAL_V2_FLAG_UEP_SEPARATE_TIER`, or `1..16,384 B` untiered) multi-tier UEP codec supporting `SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY` (`12`), `SERVAL_V2_LAW_UEP_GF8_SR_COHORT` (`14`, `SR4`/`SR6`), `SERVAL_V2_LAW_UEP_GF16_CAUCHY` (`13`), and `SERVAL_V2_LAW_UEP_{2,3}TIER_EGS` (`10`, `11`). Zero-copy C99 helpers (`serval_stream_v2_uep_*`) pack and unpack `(tier, payload)` directly without extra caller prefix buffers.
+- `SERVAL_WIRE_V2_STREAM_UEP` (`101`, default-ON): Always-tiered, unpadded variable-length (`0..16,383 B` + `tier in {0, 1, 2}`) UEP codec supporting `SERVAL_V2_LAW_DEFAULT` (alias of `SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY` `12`), `SERVAL_V2_LAW_UEP_GF8_SR_COHORT` (`14`, `SR4`/`SR6`), `SERVAL_V2_LAW_UEP_GF16_CAUCHY` (`13`), and `SERVAL_V2_LAW_UEP_{2,3}TIER_EGS` (`10`, `11`). Uses the same unified `serval_stream_v2_*` API as `R4`/`T32` (with `tier` folded directly into `add_source`/`pop_recovered`, plus `serval_stream_v2_pack_uep_repair_ord`, `serval_stream_v2_repair_max_wire_bytes`, and `serval_stream_v2_uep_decoder_stats`; non-UEP profiles fail closed if `tier != SERVAL_UEP_TIER_HIGH`).
 - `SERVAL_WIRE_V2_STREAM_T64` (`100`, experimental — `OFF` by default, requires `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`): 67-byte shifted-Cauchy tower `GF(2^64)` codec for `0..64 B` variable-length packets (`W = 64`).
 
-See [`tests/test_serval_v2_stream.cpp`](../tests/test_serval_v2_stream.cpp) and [`tests/test_serval_v2_abi_c99.c`](../tests/test_serval_v2_abi_c99.c) for end-to-end C++20 and C99 usage, plus `StreamUepEncoder` / `StreamUepDecoder` in [`bindings/python/`](../bindings/python/README.md), [`bindings/rust/`](../bindings/rust/README.md), and [`bindings/go/`](../bindings/go/README.md).
+See [`tests/test_serval_v2_stream.cpp`](../tests/test_serval_v2_stream.cpp) and [`tests/test_serval_v2_abi_c99.c`](../tests/test_serval_v2_abi_c99.c) for end-to-end C++20 and C99 usage, plus unified `StreamV2Encoder` / `StreamV2Decoder` in [`bindings/python/`](../bindings/python/README.md), [`bindings/rust/`](../bindings/rust/README.md), and [`bindings/go/`](../bindings/go/README.md).
 
 ---
 
@@ -139,7 +139,7 @@ See [`tests/test_serval_v2_stream.cpp`](../tests/test_serval_v2_stream.cpp) and 
 
 ## C99 ABI & Language Bindings (Python, Rust, Go)
 
-Self-contained zero-CMake bindings in [`bindings/python/`](../bindings/python/README.md), [`bindings/rust/`](../bindings/rust/README.md), and [`bindings/go/`](../bindings/go/README.md) wrap both v1 streaming and v2 (`R4`/`R6`/`T32`/`STREAM_UEP`), while optional standalone example wrappers live under `examples/{python,rust,go}/` and C99/C++20 callers directly access all **107** streaming-only ABI v1 exports (`SERVAL_C_ABI_VERSION == 1`: 16 common/ISA/thread-pool + 67 v1 streaming + 24 v2 streaming symbols). None of the bindings is required to build the core C++ library.
+Self-contained zero-CMake bindings in [`bindings/python/`](../bindings/python/README.md), [`bindings/rust/`](../bindings/rust/README.md), and [`bindings/go/`](../bindings/go/README.md) wrap both v1 streaming and v2 (`R4`/`R6`/`T32`/`STREAM_UEP`), while optional standalone example wrappers live under `examples/{python,rust,go}/` and C99/C++20 callers directly access all **101** streaming-only ABI v1 exports (`SERVAL_C_ABI_VERSION == 1`: 16 common/ISA/thread-pool + 67 v1 streaming + 18 unified v2 streaming symbols). None of the bindings is required to build the core C++ library.
 
 | Language | Location | Requirements | Try it |
 |---|---|---|---|
@@ -191,7 +191,7 @@ After a longer outage on an unauthenticated link, a relative header can silently
 - **v1 streaming repairs repeat if the window stops moving.** With the default `GF16` parity, a window whose start and end both stay fixed gets at most 32,768 distinct repairs before repeating. If you may send more than that (for example more than `2W` repairs on a stalled `W = 16,384` window), set `cfg.parity_field = StreamParityField::GF32`, which allows 8,388,608 distinct repairs.
 - **v1 wire consistency verification.** `StreamConfig::verify_wire_consistency` defaults to `false` (trusting authenticated transports and skipping redundant payload re-verification for known and duplicate packets while keeping header and bounds checks fail-closed). Set it to `true` on unauthenticated links to enable redundant payload re-verification against already-known packets.
 - **Occasional extra repair on overlapping bursts.** Recovery needs enough linearly independent repairs covering the lost packets. In an overlapping-burst stress test, about 2 in 100,000 trials waited for one additional covering repair (57 of 2,700,000; `0 / 2,700,000` with `+1` covering repair).
-- **Fuzzing & sanitizer verification.** Four Clang-20 `libFuzzer` targets (`fuzz_headers`, `fuzz_stream`, `fuzz_v2_stream`, `fuzz_c_api`) cover the header parsers, v1 streaming, v2 streaming (`R4`/`M2-DEC`/`STREAM_UEP`/`T32`/`T64`), and the `107`-symbol C99 ABI. Build them with Clang and `-DSERVAL_BUILD_FUZZERS=ON` (see [`fuzz/README.md`](../fuzz/README.md)). For vulnerability reporting, see [`SECURITY.md`](../SECURITY.md).
+- **Fuzzing & sanitizer verification.** Four Clang-20 `libFuzzer` targets (`fuzz_headers`, `fuzz_stream`, `fuzz_v2_stream`, `fuzz_c_api`) cover the header parsers, v1 streaming, v2 streaming (`R4`/`M2-DEC`/`STREAM_UEP`/`T32`/`T64`), and the `101`-symbol C99 ABI. Build them with Clang and `-DSERVAL_BUILD_FUZZERS=ON` (see [`fuzz/README.md`](../fuzz/README.md)). For vulnerability reporting, see [`SECURITY.md`](../SECURITY.md).
 
 ---
 

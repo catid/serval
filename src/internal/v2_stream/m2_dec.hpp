@@ -65,6 +65,7 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
                                                        uint64_t* out_seq,
+                                                       serval_uep_tier_t* out_tier,
                                                        uint8_t* out_data,
                                                        size_t out_cap,
                                                        size_t* out_bytes) noexcept;

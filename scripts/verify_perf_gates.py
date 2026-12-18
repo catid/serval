@@ -7,7 +7,7 @@ Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regres
   1. `--self-test`:
        Runs 36 deterministic in-memory positive & negative self-tests proving seeded
        instruction-count, paired-A/B throughput, M2-DEC stack-usage (> 2,048 B),
-       .text/.rodata budget, 107-symbol SERVAL_1.0 ABI, strict `.gnu.version_d` section
+       .text/.rodata budget, 101-symbol SERVAL_1.0 ABI, strict `.gnu.version_d` section
        matching, banned 0x11B / block-fountain / exception / RTTI symbols, hot-path heap
        allocations, dead v2_stream kernel-dispatch slots, nullptr KernelTable bindings,
        missing documented-engine callers, deleted CSV rows, duplicate/malformed CSV headers,
@@ -23,7 +23,7 @@ Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regres
        every documented engine & fastpath.
   3. `--check-build <build_dir>` (and optional `--baseline-build <base_dir>`):
        - Invokes `tests/audit_isa.py --build-dir <build_dir> --hooks-off --require-shared --check-linked-elfs`
-         and verifies `107/107` `SERVAL_1.0` exports.
+         and verifies `101/101` `SERVAL_1.0` exports.
        - Enforces `-fstack-usage <= 2,048 B` across `*m2_dec*.su` and `< 4,096 B` across `*uep_stream*.su`.
        - Enforces `.text` and `.rodata` section budgets on `libserval.so` (and 0-byte EP growth
          vs `--baseline-build` when `SERVAL_ENABLE_EXPERIMENTAL_V2=OFF`).
@@ -65,7 +65,7 @@ FROZEN_MAX_NOISE_PCT = 5.0
 FROZEN_LOSS_CLIFF_MIN_RATIO = 0.70
 M2_DEC_MAX_STACK_BYTES_EXCLUSIVE = 2049  # Tightened R4-K08 bound: <= 2048 B (<= 2 KiB)
 UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE = 4096  # Strictly < 4096 B (< 4 KiB) on uep_stream.cpp
-EXPECTED_ABI_EXPORTS = 107
+EXPECTED_ABI_EXPORTS = 101
 DEFAULT_TEXT_MAX_BYTES = 4_600_000
 DEFAULT_RODATA_MAX_BYTES = 320_000
 DEFAULT_MAX_INSN_DRIFT_PCT = 0.5
@@ -640,7 +640,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
         "Banned Regressions:",
         "Primary Floors:",
         "0x11D",
-        "107",
+        "101",
         "SERVAL_1.0",
         "### Mandatory Anti-Regression Rules",
         "1. **Machine-Checked Spec Anchor:**",
@@ -664,7 +664,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
         ("0x11D", r"\b0x11D\b"),
         ("ARMv8.0-A", r"\bARMv8\.0-A\b"),
         ("UEP", r"\bUEP\b"),
-        ("107", r"\b107\b"),
+        ("101", r"\b101\b"),
         ("SERVAL_1.0", r"\bSERVAL_1\.0\b"),
         ("audit_isa.py command", r"audit_isa\.py --hooks-off --require-shared --check-linked-elfs"),
         ("block-fountain", r"\bblock-fountain\b"),
@@ -2031,9 +2031,9 @@ def run_self_tests(repo_root: Path) -> List[str]:
         )
         passed.append("10_ep_section_growth_rejected")
 
-        # Case 11: Seeded ABI symbol export mismatch (106/107 or 108/108) fails closed
-        if parse_audit_isa_abi_count("PASS: libserval.so=107/107 exports") != 107:
-            raise GateFailure("Expected 107 exports")
+        # Case 11: Seeded ABI symbol export mismatch (100/101 or 102/102) fails closed
+        if parse_audit_isa_abi_count("PASS: libserval.so=101/101 exports") != 101:
+            raise GateFailure("Expected 101 exports")
         expect_gate_failure(
             "11_abi_99",
             lambda: parse_audit_isa_abi_count("PASS: libserval.so=99/99 exports"),
@@ -2700,7 +2700,7 @@ def run_self_tests(repo_root: Path) -> List[str]:
         uep_hpp.write_text(orig_uep_hpp + "\ninline void* bad_hdr_alloc() { return malloc(16); }\n", encoding="utf-8")
         expect_gate_failure("34c_hpp_hot_alloc", lambda: check_source_tree(fix), "Hot-path allocation")
         uep_hpp.write_text(orig_uep_hpp, encoding="utf-8")
-        # R2-P2-2: Valid table under #if 0 cannot shadow active nullptr table, and 1107/0x11D0 fail anchor check
+        # R2-P2-2: Valid table under #if 0 cannot shadow active nullptr table, and 1101/0x11D0 fail anchor check
         shadow_ksc = "#if 0\n" + orig_ksc + "\n#endif\n" + orig_ksc.replace("&scalar_xor_buf", "nullptr", 1)
         k_sc.write_text(shadow_ksc, encoding="utf-8")
         expect_gate_failure("34d_if0_shadow_kt", lambda: check_source_tree(fix), "Nullptr slot")

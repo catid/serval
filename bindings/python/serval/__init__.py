@@ -1,9 +1,9 @@
-"""Python bindings for Serval (SERVAL_1.0, 107 C99 exports) pure streaming FEC.
+"""Python bindings for Serval (SERVAL_1.0, 101 C99 exports) pure streaming FEC.
 
 Supports:
   - v1 Mode 2 causal sliding-window streaming (StreamEncoder, StreamDecoder, ThreadPool,
     32B / M2-Var / F1 Short / F2 Relative framing)
-  - v2 streaming (StreamV2Encoder, StreamV2Decoder, StreamUepEncoder, StreamUepDecoder for R4, R4_D5, R6_ORTHO, M2-DEC, T32, STREAM_UEP)
+  - v2 unified streaming (StreamV2Encoder, StreamV2Decoder for R4, R4_D5, R6_ORTHO, M2-DEC, T32, STREAM_UEP)
 """
 
 from __future__ import annotations
@@ -245,8 +245,6 @@ from .v1 import (  # noqa: E402
     repair_wire_bytes,
 )
 from .v2 import (  # noqa: E402
-    StreamUepDecoder,
-    StreamUepEncoder,
     StreamV2Decoder,
     StreamV2Encoder,
     UepDecoderStats,
@@ -256,8 +254,8 @@ from .v2 import (  # noqa: E402
     V2Flags,
     V2Options,
     WireProfile,
-    uep_pack_repair_ord,
-    uep_repair_max_wire_bytes,
+    pack_uep_repair_ord,
+    repair_max_wire_bytes,
     wire_profile_name,
 )
 
@@ -307,8 +305,6 @@ __all__ = [
     "UepTier",
     "UepDirective",
     "UepDecoderStats",
-    "uep_pack_repair_ord",
-    "uep_repair_max_wire_bytes",
-    "StreamUepEncoder",
-    "StreamUepDecoder",
+    "pack_uep_repair_ord",
+    "repair_max_wire_bytes",
 ]

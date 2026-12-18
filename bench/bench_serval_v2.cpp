@@ -477,7 +477,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
                 return false;
             }
             const serval_status_t pst = serval_stream_v2_decoder_pop_recovered(
-                dec, &out_seq, pop_buf, pkt_bytes, &out_bytes);
+                dec, &out_seq, nullptr, pop_buf, pkt_bytes, &out_bytes);
             if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) {
                 std::fprintf(stderr, "[ERROR] m2 clock_gettime monotonic error\n");
                 return false;
@@ -538,7 +538,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
         for (uint32_t tries = 0u; tries < 64u; ++tries) {
             uint64_t t0 = 0u, t1 = 0u, dt = 0u;
             if (!now_ns(&t0)) return false;
-            dst = serval_stream_v2_decoder_add_source(dec, seq, ptr, pkt_bytes);
+            dst = serval_stream_v2_decoder_add_source(dec, seq, SERVAL_UEP_TIER_HIGH, ptr, pkt_bytes);
             if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) return false;
             total_dec_ns += dt;
             call_total_dt += dt;
@@ -606,7 +606,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
     if (rc == 0) {
         for (uint32_t seq = 0u; seq < total_srcs; ++seq) {
             const uint8_t* ptr = src_pool + static_cast<size_t>(seq) * pkt_bytes;
-            if (serval_stream_v2_encoder_add_source(enc, seq, ptr, pkt_bytes) != SERVAL_STATUS_OK) {
+            if (serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, ptr, pkt_bytes) != SERVAL_STATUS_OK) {
                 std::fprintf(stderr, "[ERROR] m2 enc add_source failed at seq=%u\n", seq);
                 rc = 1;
                 break;
@@ -720,11 +720,11 @@ static int run_sweep_m2(const CliConfig& cfg) {
         } else {
             for (uint32_t i = 0u; rc == 0 && i < probe_n; ++i) {
                 const uint8_t* ptr = src_pool + static_cast<size_t>(i) * pkt_bytes;
-                if (serval_stream_v2_encoder_add_source(enc, i, ptr, pkt_bytes) != SERVAL_STATUS_OK) {
+                if (serval_stream_v2_encoder_add_source(enc, i, SERVAL_UEP_TIER_HIGH, ptr, pkt_bytes) != SERVAL_STATUS_OK) {
                     rc = 1;
                     break;
                 }
-                if (i > 0u && serval_stream_v2_decoder_add_source(dec, i, ptr, pkt_bytes) != SERVAL_STATUS_OK) {
+                if (i > 0u && serval_stream_v2_decoder_add_source(dec, i, SERVAL_UEP_TIER_HIGH, ptr, pkt_bytes) != SERVAL_STATUS_OK) {
                     rc = 1;
                     break;
                 }
@@ -740,7 +740,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
             if (rc == 0) {
                 uint64_t oseq = 0u;
                 size_t ob = 0u;
-                if (serval_stream_v2_decoder_pop_recovered(dec, &oseq, pop_buf, pkt_bytes, &ob) != SERVAL_STATUS_OK ||
+                if (serval_stream_v2_decoder_pop_recovered(dec, &oseq, nullptr, pop_buf, pkt_bytes, &ob) != SERVAL_STATUS_OK ||
                     oseq != 0u || ob != pkt_bytes ||
                     std::memcmp(pop_buf, src_pool, pkt_bytes) != 0) {
                     std::fprintf(stderr, "[ERROR] m2 0-loss verification probe recovery mismatch\n");
@@ -957,7 +957,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
     // 2. Warm steady-state fill of W sources
     for (uint32_t i = 0u; rc == 0 && i < cfg.w; ++i) {
         const uint8_t* src = pkt_src + (seq & 63u) * pkt_bytes;
-        if (serval_stream_v2_encoder_add_source(enc, seq, src, pkt_bytes) != SERVAL_STATUS_OK) {
+        if (serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, src, pkt_bytes) != SERVAL_STATUS_OK) {
             std::fprintf(stderr, "[ERROR] r4 warm add_source failed at seq=%llu\n",
                          static_cast<unsigned long long>(seq));
             rc = 1;
@@ -972,7 +972,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
             const uint8_t* src = pkt_src + (seq & 63u) * pkt_bytes;
             uint64_t t0 = 0u, t1 = 0u, dt = 0u;
             if (!now_ns(&t0)) { rc = 1; break; }
-            const serval_status_t ast = serval_stream_v2_encoder_add_source(enc, seq, src, pkt_bytes);
+            const serval_status_t ast = serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, src, pkt_bytes);
             if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
             if (ast != SERVAL_STATUS_OK) {
                 std::fprintf(stderr, "[ERROR] r4 timed add_source failed: %d\n", ast);
@@ -1052,7 +1052,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
                         uint64_t oseq = 0u;
                         size_t ob = 0u;
                         const serval_status_t pst = serval_stream_v2_decoder_pop_recovered(
-                            rx_dec, &oseq, pop_tmp, pkt_bytes, &ob);
+                            rx_dec, &oseq, nullptr, pop_tmp, pkt_bytes, &ob);
                         if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) {
                             if (out_cnt != nullptr) *out_cnt = cnt;
                             return true;
@@ -1092,7 +1092,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
                     for (uint32_t tries = 0u; tries < 64u; ++tries) {
                         uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                         if (!now_ns(&t0)) return false;
-                        st_rx = serval_stream_v2_decoder_add_source(rx_dec, s_idx, p, pkt_bytes);
+                        st_rx = serval_stream_v2_decoder_add_source(rx_dec, s_idx, SERVAL_UEP_TIER_HIGH, p, pkt_bytes);
                         if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) return false;
                         acc_dt += dt;
                         if (st_rx != SERVAL_STATUS_NEED_DRAIN) break;
@@ -1135,8 +1135,8 @@ static int run_sweep_r4(const CliConfig& cfg) {
 
                 for (uint32_t i = 0u; rc == 0 && i < cfg.w; ++i) {
                     fill_seq_unique_packet(tmp_pkt, pkt_bytes, cfg.seed, i);
-                    if (serval_stream_v2_encoder_add_source(enc, i, tmp_pkt, pkt_bytes) != SERVAL_STATUS_OK ||
-                        (cfg.verify && serval_stream_v2_encoder_add_source(ref_enc, i, tmp_pkt, pkt_bytes) != SERVAL_STATUS_OK)) {
+                    if (serval_stream_v2_encoder_add_source(enc, i, SERVAL_UEP_TIER_HIGH, tmp_pkt, pkt_bytes) != SERVAL_STATUS_OK ||
+                        (cfg.verify && serval_stream_v2_encoder_add_source(ref_enc, i, SERVAL_UEP_TIER_HIGH, tmp_pkt, pkt_bytes) != SERVAL_STATUS_OK)) {
                         std::fprintf(stderr, "[ERROR] r4 verify initial add_source(%u) failed\n", i);
                         rc = 1;
                         break;
@@ -1189,8 +1189,8 @@ static int run_sweep_r4(const CliConfig& cfg) {
                     for (uint32_t r = 0u; rc == 0 && r < ver_emits; ++r) {
                         for (uint32_t c_i = 0u; c_i < cadence; ++c_i) {
                             fill_seq_unique_packet(tmp_pkt, pkt_bytes, cfg.seed, vseq);
-                            if (serval_stream_v2_encoder_add_source(enc, vseq, tmp_pkt, pkt_bytes) != SERVAL_STATUS_OK ||
-                                serval_stream_v2_encoder_add_source(ref_enc, vseq, tmp_pkt, pkt_bytes) != SERVAL_STATUS_OK) {
+                            if (serval_stream_v2_encoder_add_source(enc, vseq, SERVAL_UEP_TIER_HIGH, tmp_pkt, pkt_bytes) != SERVAL_STATUS_OK ||
+                                serval_stream_v2_encoder_add_source(ref_enc, vseq, SERVAL_UEP_TIER_HIGH, tmp_pkt, pkt_bytes) != SERVAL_STATUS_OK) {
                                 std::fprintf(stderr, "[ERROR] r4 cadence verify add_source(%llu) failed\n",
                                              static_cast<unsigned long long>(vseq));
                                 rc = 1;
@@ -1408,12 +1408,12 @@ static int run_sweep_tiny(const CliConfig& cfg, serval_wire_profile_t profile, c
         auto dec_add_source_checked = [&](uint32_t s_idx, const uint8_t* p, size_t l) -> bool {
             serval_status_t st2 = SERVAL_STATUS_NEED_DRAIN;
             for (uint32_t tries = 0u; tries < 16u; ++tries) {
-                st2 = serval_stream_v2_decoder_add_source(dec, s_idx, p, l);
+                st2 = serval_stream_v2_decoder_add_source(dec, s_idx, SERVAL_UEP_TIER_HIGH, p, l);
                 if (st2 != SERVAL_STATUS_NEED_DRAIN) break;
                 uint64_t oseq = 0u;
                 size_t olen = 0u;
                 uint32_t drained = 0u;
-                while (serval_stream_v2_decoder_pop_recovered(dec, &oseq, out64, sizeof(out64), &olen) == SERVAL_STATUS_OK) {
+                while (serval_stream_v2_decoder_pop_recovered(dec, &oseq, nullptr, out64, sizeof(out64), &olen) == SERVAL_STATUS_OK) {
                     ++drained;
                 }
                 if (drained == 0u) return false;
@@ -1427,7 +1427,7 @@ static int run_sweep_tiny(const CliConfig& cfg, serval_wire_profile_t profile, c
                 const size_t l = src_lens[seq];
                 uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                 if (!now_ns(&t0)) { rc = 1; break; }
-                const serval_status_t st1 = serval_stream_v2_encoder_add_source(enc, seq, p, l);
+                const serval_status_t st1 = serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, p, l);
                 if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
                 if (st1 != SERVAL_STATUS_OK) {
                     std::fprintf(stderr, "[ERROR] t32 enc add_source(%u) failed: %d\n", seq, st1);
@@ -1452,7 +1452,7 @@ static int run_sweep_tiny(const CliConfig& cfg, serval_wire_profile_t profile, c
                 for (uint32_t m = 0u; m < 5u; ++m) {
                     if (l == kLenMix[m]) dropped_len_mask |= (1u << m);
                 }
-                if (serval_stream_v2_encoder_add_source(enc, seq, p, l) != SERVAL_STATUS_OK) {
+                if (serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, p, l) != SERVAL_STATUS_OK) {
                     std::fprintf(stderr, "[ERROR] t32 enc dropped add_source(%u) failed\n", seq);
                     rc = 1;
                     break;
@@ -1465,7 +1465,7 @@ static int run_sweep_tiny(const CliConfig& cfg, serval_wire_profile_t profile, c
             for (uint32_t j = 0u; j < 2u; ++j) {
                 const uint8_t* p = src_pool + static_cast<size_t>(seq) * 64u;
                 const size_t l = src_lens[seq];
-                if (serval_stream_v2_encoder_add_source(enc, seq, p, l) != SERVAL_STATUS_OK ||
+                if (serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, p, l) != SERVAL_STATUS_OK ||
                     !dec_add_source_checked(seq, p, l)) {
                     std::fprintf(stderr, "[ERROR] t32 post-drop add_source(%u) failed\n", seq);
                     rc = 1;
@@ -1487,7 +1487,7 @@ static int run_sweep_tiny(const CliConfig& cfg, serval_wire_profile_t profile, c
                     uint64_t t4 = 0u, t5 = 0u, dt_pop = 0u;
                     if (!now_ns(&t4)) return false;
                     const serval_status_t pst = serval_stream_v2_decoder_pop_recovered(
-                        dec, &out_seq, out64, sizeof(out64), &out_len);
+                        dec, &out_seq, nullptr, out64, sizeof(out64), &out_len);
                     if (!now_ns(&t5) || !checked_elapsed_ns(t4, t5, &dt_pop)) return false;
                     if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) {
                         if (out_drained != nullptr) *out_drained = cnt;

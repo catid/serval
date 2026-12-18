@@ -2894,7 +2894,7 @@ class TestWaveC4FullAbiCoverage(unittest.TestCase):
                 or s in ("serval_wire_profile_name", "serval_tier_name")
             }
             v1_exported = exported - v2_or_compat
-            self.assertEqual(len(exported), 107)
+            self.assertEqual(len(exported), 101)
             self.assertEqual(len(v1_exported), 82)
             self.assertEqual(v1_exported - declared, set())
             for sym in v1_exported:

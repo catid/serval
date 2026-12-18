@@ -133,12 +133,12 @@ func demoV2R(label string, law serval.V2CodingLaw) error {
 
 	for seq := uint64(0); seq < 32; seq++ {
 		p := makePayload(seq, 1408)
-		if err := enc.AddSource(seq, p); err != nil {
+		if err := enc.AddSource(seq, serval.UepTierHigh, p); err != nil {
 			return err
 		}
 		if dropped[seq] {
 			truth[seq] = p
-		} else if err := dec.AddSource(seq, p); err != nil {
+		} else if err := dec.AddSource(seq, serval.UepTierHigh, p); err != nil {
 			return err
 		}
 		if seq == 8 || seq == 22 || seq == 31 {
@@ -150,15 +150,12 @@ func demoV2R(label string, law serval.V2CodingLaw) error {
 				if err := dec.AddRepair(rOrd, seq, wire); err != nil && err != serval.ErrDependentRepair {
 					return err
 				}
-				for {
-					rs, rd, ok, err := dec.PopRecovered()
-					if err != nil {
-						return err
-					}
-					if !ok {
-						break
-					}
-					got[rs] = rd
+				recs, err := dec.DrainRecovered()
+				if err != nil {
+					return err
+				}
+				for _, rec := range recs {
+					got[rec.Seq] = rec.Payload
 				}
 				rOrd++
 			}
@@ -197,12 +194,12 @@ func demoV2T32() error {
 
 	for seq := uint64(0); seq < 20; seq++ {
 		p := makePayload(seq, int((seq*11)%65))
-		if err := enc.AddSource(seq, p); err != nil {
+		if err := enc.AddSource(seq, serval.UepTierHigh, p); err != nil {
 			return err
 		}
 		if dropped[seq] {
 			truth[seq] = p
-		} else if err := dec.AddSource(seq, p); err != nil {
+		} else if err := dec.AddSource(seq, serval.UepTierHigh, p); err != nil {
 			return err
 		}
 		if seq == 4 || seq == 12 || seq == 19 {
@@ -213,15 +210,12 @@ func demoV2T32() error {
 			if err := dec.AddRepair(rOrd, seq, wire); err != nil && err != serval.ErrDependentRepair {
 				return err
 			}
-			for {
-				rs, rd, ok, err := dec.PopRecovered()
-				if err != nil {
-					return err
-				}
-				if !ok {
-					break
-				}
-				got[rs] = rd
+			recs, err := dec.DrainRecovered()
+			if err != nil {
+				return err
+			}
+			for _, rec := range recs {
+				got[rec.Seq] = rec.Payload
 			}
 			rOrd++
 		}

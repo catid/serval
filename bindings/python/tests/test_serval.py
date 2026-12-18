@@ -215,7 +215,8 @@ class TestServal(unittest.TestCase):
                 r_ord = 0
 
                 def drain() -> None:
-                    for rs, rd in dec.drain_recovered():
+                    for rs, rtier, rd in dec.drain_recovered():
+                        self.assertEqual(rtier, serval.UepTier.HIGH)
                         got[rs] = rd
 
                 for seq in range(n):
@@ -294,7 +295,8 @@ class TestServal(unittest.TestCase):
                         except serval.ServalError as e:
                             if e.status != serval.Status.DEPENDENT_REPAIR:
                                 raise
-                        for rs, rd in dec.drain_recovered():
+                        for rs, rtier, rd in dec.drain_recovered():
+                            self.assertEqual(rtier, serval.UepTier.HIGH)
                             got[rs] = rd
                         r_ord += 1
 
@@ -377,7 +379,7 @@ class TestServal(unittest.TestCase):
             t1.join()
             t2.join()
 
-        # L5: On Linux ELF, verify _libserval.so exports exact 109 global text symbols (107 SERVAL_1.0 + 2 py helpers)
+        # L5: On Linux ELF, verify _libserval.so exports exact 103 global text symbols (101 SERVAL_1.0 + 2 py helpers)
         if sys.platform.startswith("linux"):
             so_path = _find_library_path()
             nm_out = subprocess.check_output(["nm", "-D", "--defined-only", str(so_path)], text=True)
@@ -388,7 +390,7 @@ class TestServal(unittest.TestCase):
             ]
             leaked_cpp = [s for s in exported_t if s.startswith("_Z")]
             self.assertEqual(leaked_cpp, [])
-            self.assertEqual(len(exported_t), 109)
+            self.assertEqual(len(exported_t), 103)
             ver_out = subprocess.check_output(["readelf", "-V", "-W", str(so_path)], text=True)
             self.assertIn(".gnu.version_d", ver_out)
             self.assertIn("Name: SERVAL_1.0", ver_out)
@@ -398,7 +400,7 @@ class TestServal(unittest.TestCase):
                 for ln in dyn_out.splitlines()
                 if len(ln.split()) >= 8 and ln.split()[6] != "UND" and ln.split()[3] == "FUNC"
             ]
-            self.assertEqual(len(ver_funcs), 109)
+            self.assertEqual(len(ver_funcs), 103)
             self.assertTrue(all(fn.endswith("@@SERVAL_1.0") for fn in ver_funcs))
 
     def test_l4_positive_statuses_and_l2_reentrant_arg_and_unraisable_callback(self) -> None:
@@ -420,7 +422,7 @@ class TestServal(unittest.TestCase):
             self.assertEqual(r4d.try_add_repair(1, 7, rep1), serval.Status.NEED_DRAIN)
             self.assertTrue(serval.Status.NEED_DRAIN.is_informational)
             rec = r4d.drain_recovered()
-            self.assertEqual(rec, [(7, pkts[7])])
+            self.assertEqual(rec, [(7, serval.UepTier.HIGH, pkts[7])])
             self.assertEqual(r4d.try_add_repair(1, 7, rep1), serval.Status.DEPENDENT_REPAIR)
             self.assertTrue(serval.Status.DEPENDENT_REPAIR.is_informational)
 
@@ -495,19 +497,29 @@ class TestServal(unittest.TestCase):
 
     def test_v2_uep_prioritized_recovery_and_errors(self) -> None:
         self.assertEqual(serval.wire_profile_name(serval.WireProfile.V2_STREAM_UEP), "V2_STREAM_UEP")
+        self.assertEqual(serval.repair_max_wire_bytes(serval.V2Options(serval.WireProfile.V2_STREAM_R4, packet_bytes=192)), 192)
+        self.assertEqual(serval.repair_max_wire_bytes(serval.V2Options(serval.WireProfile.V2_STREAM_T32)), 67)
         for law in (
+            serval.V2CodingLaw.DEFAULT,
             serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY,
             serval.V2CodingLaw.UEP_3TIER_EGS,
             serval.V2CodingLaw.UEP_GF8_SR_COHORT,
         ):
-            opts = serval.V2Options.uep_default(
-                law, w=24, packet_bytes=200, u_cap=12, v_max=24, reorder_capacity=8, session_epoch=9
+            opts = serval.V2Options(
+                serval.WireProfile.V2_STREAM_UEP,
+                w=24,
+                packet_bytes=200,
+                u_cap=12,
+                v_max=24,
+                reorder_capacity=8,
+                coding_law=law,
+                session_epoch=9,
             )
             self.assertEqual(opts.profile, serval.WireProfile.V2_STREAM_UEP)
             self.assertEqual(opts.coding_law, law)
-            self.assertTrue(bool(opts.flags & serval.V2Flags.UEP_SEPARATE_TIER))
+            self.assertGreater(serval.repair_max_wire_bytes(opts), 200)
 
-            with serval.StreamUepEncoder(opts) as enc, serval.StreamUepDecoder(opts) as dec:
+            with serval.StreamV2Encoder(opts) as enc, serval.StreamV2Decoder(opts) as dec:
                 tiers = [
                     serval.UepTier.HIGH,
                     serval.UepTier.HIGH,
@@ -527,9 +539,9 @@ class TestServal(unittest.TestCase):
                 # Drop seq 0 (HIGH), seq 1 (HIGH), seq 3 (LOW), seq 4 (LOW)
                 dropped = {0, 1, 3, 4}
                 for s in range(6):
-                    enc.add_source(s, tiers[s], pkts[s])
+                    enc.add_source(s, pkts[s], tier=tiers[s])
                     if s not in dropped:
-                        dec.add_source(s, tiers[s], pkts[s])
+                        dec.add_source(s, pkts[s], tier=tiers[s])
 
                 if law != serval.V2CodingLaw.UEP_GF8_SR_COHORT:
                     # 2 HIGH_ONLY repairs recover BOTH lost HIGH packets immediately while 2 LOW packets stay missing!
@@ -562,103 +574,148 @@ class TestServal(unittest.TestCase):
                     for sq in dropped:
                         self.assertEqual(got[sq], (tiers[sq], pkts[sq]))
 
-                st = dec.stats()
+                st = dec.uep_stats()
                 self.assertEqual(st.total_recoveries, 4)
 
                 # Negative validation checks
                 with self.assertRaises(serval.ServalError) as bad_tier:
-                    enc.add_source(6, 3, b"bad")
+                    enc.add_source(6, b"bad", tier=3)
                 self.assertEqual(bad_tier.exception.status, serval.Status.INVALID_ARGUMENT)
 
                 with self.assertRaises(serval.ServalError) as bad_sz:
-                    enc.add_source(6, serval.UepTier.HIGH, b"x" * 201)
+                    enc.add_source(6, b"x" * 201, tier=serval.UepTier.HIGH)
                 self.assertEqual(bad_sz.exception.status, serval.Status.INVALID_SIZE)
 
                 with self.assertRaises(serval.ServalError) as bad_ord:
-                    serval.uep_pack_repair_ord(1, serval.UepDirective.HIGH_ONLY, custom_span=5)
+                    serval.pack_uep_repair_ord(1, serval.UepDirective.HIGH_ONLY, custom_span=5)
                 self.assertEqual(bad_ord.exception.status, serval.Status.INVALID_ARGUMENT)
 
+        # Interop: V2CodingLaw.DEFAULT on V2_STREAM_UEP is wire-identical to UEP_GF8_NORM_CAUCHY
+        opts_def = serval.V2Options(
+            serval.WireProfile.V2_STREAM_UEP, w=24, packet_bytes=160, coding_law=serval.V2CodingLaw.DEFAULT
+        )
+        opts_nc = serval.V2Options(
+            serval.WireProfile.V2_STREAM_UEP, w=24, packet_bytes=160, coding_law=serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY
+        )
+        with serval.StreamV2Encoder(opts_def) as e_def, serval.StreamV2Decoder(opts_nc) as d_nc:
+            p0 = make_packet(0, 77, 0xA1)
+            p1 = make_packet(1, 123, 0xA2)
+            e_def.add_source(0, p0, tier=serval.UepTier.HIGH)
+            e_def.add_source(1, p1, tier=serval.UepTier.LOW)
+            d_nc.add_source(1, p1, tier=serval.UepTier.LOW)
+            w0 = e_def.emit_repair(0, directive=serval.UepDirective.HIGH_ONLY)
+            d_nc.add_repair(0, 1, w0)
+            self.assertEqual(d_nc.drain_recovered(), [(0, serval.UepTier.HIGH, p0)])
+
         # Closed-handle check
-        closed_enc = serval.StreamUepEncoder(serval.V2Options.uep_default())
+        closed_enc = serval.StreamV2Encoder(serval.V2Options(serval.WireProfile.V2_STREAM_UEP))
         closed_enc.close()
         with self.assertRaises(serval.ServalError) as closed_err:
-            closed_enc.add_source(0, serval.UepTier.HIGH, b"abc")
+            closed_enc.add_source(0, b"abc", tier=serval.UepTier.HIGH)
         self.assertEqual(closed_err.exception.status, serval.Status.INVALID_ARGUMENT)
-
 
     def test_v2_uep_bounds_flags_and_sr6(self) -> None:
         # PUB-P2-6: No silent ctypes integer narrowing across native widths
         with self.assertRaises(serval.ServalError):
-            serval.uep_pack_repair_ord(1 << 32, serval.UepDirective.HIGH_ONLY)
+            serval.pack_uep_repair_ord(1 << 32, serval.UepDirective.HIGH_ONLY)
         with self.assertRaises(serval.ServalError):
-            serval.uep_pack_repair_ord(-1, serval.UepDirective.HIGH_ONLY)
+            serval.pack_uep_repair_ord(-1, serval.UepDirective.HIGH_ONLY)
         with self.assertRaises(serval.ServalError):
-            serval.uep_pack_repair_ord(0, serval.UepDirective.SCOPED_HIGH, custom_span=256)
+            serval.pack_uep_repair_ord(0, serval.UepDirective.SCOPED_HIGH, custom_span=256)
         with self.assertRaises(serval.ServalError):
-            serval.uep_pack_repair_ord(0, serval.UepDirective.SCOPED_HIGH, custom_span=-1)
+            serval.pack_uep_repair_ord(0, serval.UepDirective.SCOPED_HIGH, custom_span=-1)
         with self.assertRaises(serval.ServalError):
-            serval.uep_pack_repair_ord(0, serval.UepDirective.SCOPED_HIGH, custom_span=8, qwire_cap=65536)
+            serval.pack_uep_repair_ord(0, serval.UepDirective.SCOPED_HIGH, custom_span=8, qwire_cap=65536)
         with self.assertRaises(serval.ServalError):
-            serval.V2Options.uep_default(packet_bytes=(1 << 32) + 1200)
+            serval.V2Options(serval.WireProfile.V2_STREAM_UEP, packet_bytes=(1 << 32) + 1200)
         with self.assertRaises(serval.ServalError):
-            serval.V2Options.uep_default(session_epoch=1 << 64)
+            serval.V2Options(serval.WireProfile.V2_STREAM_UEP, session_epoch=1 << 64)
         with self.assertRaises(serval.ServalError):
-            serval.V2Options.uep_default(session_epoch=-1)
+            serval.V2Options(serval.WireProfile.V2_STREAM_UEP, session_epoch=-1)
         # Max valid boundary values pass conversion cleanly
-        packed_max = serval.uep_pack_repair_ord(
+        packed_max = serval.pack_uep_repair_ord(
             0x7FFFFFFF, serval.UepDirective.SCOPED_HIGH, custom_span=255, qwire_cap=65535
         )
         self.assertGreater(packed_max, 0)
 
-        # PUB-P2-7: uep_default preserves UEP_SEPARATE_TIER when adding independent flags;
-        # typed constructors reject untiered / prefix-tier options while generic API allows untiered.
-        strict_opts = serval.V2Options.uep_default(
-            serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY,
+        # Option A: Non-UEP profiles fail closed when tier != HIGH (0)
+        for prof in (serval.WireProfile.V2_STREAM_R4, serval.WireProfile.V2_STREAM_T32):
+            p_opts = serval.V2Options(prof, packet_bytes=64) if prof == serval.WireProfile.V2_STREAM_R4 else serval.V2Options(prof)
+            with serval.StreamV2Encoder(p_opts) as pe, serval.StreamV2Decoder(p_opts) as pd:
+                with self.assertRaises(serval.ServalError) as e_err:
+                    pe.add_source(0, b"a" * 64, tier=serval.UepTier.LOW)
+                self.assertEqual(e_err.exception.status, serval.Status.INVALID_ARGUMENT)
+                with self.assertRaises(serval.ServalError) as d_err:
+                    pd.add_source(0, b"a" * 64, tier=serval.UepTier.MID)
+                self.assertEqual(d_err.exception.status, serval.Status.INVALID_ARGUMENT)
+                with self.assertRaises(serval.ServalError) as st_err:
+                    pd.uep_stats()
+                self.assertEqual(st_err.exception.status, serval.Status.INVALID_ARGUMENT)
+
+        # Option A: Removed legacy UEP flags (1<<6, 1<<8) are rejected fail-closed; STRICT_KNOWN_CHECK works
+        for removed_flag in (1 << 6, 1 << 8):
+            bad_opts = serval.V2Options(
+                serval.WireProfile.V2_STREAM_UEP,
+                w=24,
+                packet_bytes=160,
+                coding_law=serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY,
+                flags=removed_flag,
+            )
+            with self.assertRaises(serval.ServalError):
+                serval.StreamV2Encoder(bad_opts)
+            with self.assertRaises(serval.ServalError):
+                serval.StreamV2Decoder(bad_opts)
+
+        strict_opts = serval.V2Options(
+            serval.WireProfile.V2_STREAM_UEP,
             w=24,
             packet_bytes=160,
+            coding_law=serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY,
             flags=serval.V2Flags.UEP_STRICT_KNOWN_CHECK,
         )
-        self.assertTrue(bool(strict_opts.flags & serval.V2Flags.UEP_SEPARATE_TIER))
-        self.assertTrue(bool(strict_opts.flags & serval.V2Flags.UEP_STRICT_KNOWN_CHECK))
-        with serval.StreamUepEncoder(strict_opts) as enc, serval.StreamUepDecoder(strict_opts) as dec:
+        self.assertEqual(strict_opts.flags, serval.V2Flags.UEP_STRICT_KNOWN_CHECK)
+        with serval.StreamV2Encoder(strict_opts) as enc, serval.StreamV2Decoder(strict_opts) as dec:
             with self.assertRaises(serval.ServalError):
-                enc.add_source(1 << 64, serval.UepTier.HIGH, b"x")
+                enc.add_source(1 << 64, b"x", tier=serval.UepTier.HIGH)
             with self.assertRaises(serval.ServalError):
-                enc.add_source(-1, serval.UepTier.HIGH, b"x")
+                enc.add_source(-1, b"x", tier=serval.UepTier.HIGH)
             with self.assertRaises(serval.ServalError):
-                dec.add_source(1 << 64, serval.UepTier.HIGH, b"x")
+                dec.add_source(1 << 64, b"x", tier=serval.UepTier.HIGH)
             with self.assertRaises(serval.ServalError):
                 dec.add_repair(1 << 32, 0, b"x")
             with self.assertRaises(serval.ServalError):
                 dec.add_repair(0, 1 << 64, b"x")
 
-        untiered = serval.V2Options(serval.WireProfile.V2_STREAM_UEP, w=24, packet_bytes=160)
-        with self.assertRaises(serval.ServalError):
-            serval.StreamUepEncoder(untiered)
-        with self.assertRaises(serval.ServalError):
-            serval.StreamUepDecoder(untiered)
-        with serval.StreamV2Encoder(untiered):
-            pass
-
-        prefix_opts = serval.V2Options.uep_default(
-            serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY,
-            flags=serval.V2Flags.UEP_PREFIX_TIER,
-        )
-        with self.assertRaises(serval.ServalError):
-            serval.StreamUepEncoder(prefix_opts)
-        with self.assertRaises(serval.ServalError):
-            serval.StreamUepDecoder(prefix_opts)
-
         # PUB-P2-8: SR4 vs SR6 selection via sr_degree independent of u_cap
         with self.assertRaises(serval.ServalError):
-            serval.V2Options.uep_default(serval.V2CodingLaw.UEP_GF8_SR_COHORT, sr_degree=5)
+            serval.V2Options(
+                serval.WireProfile.V2_STREAM_UEP,
+                coding_law=serval.V2CodingLaw.UEP_GF8_SR_COHORT,
+                sr_degree=5,
+            )
         with self.assertRaises(serval.ServalError):
-            serval.V2Options.uep_default(serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY, sr_degree=6)
-        sr4_opts = serval.V2Options.uep_default(
-            serval.V2CodingLaw.UEP_GF8_SR_COHORT, w=24, packet_bytes=160, u_cap=64, v_max=64, sr_degree=4
+            serval.V2Options(
+                serval.WireProfile.V2_STREAM_UEP,
+                coding_law=serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY,
+                sr_degree=6,
+            )
+        sr4_opts = serval.V2Options(
+            serval.WireProfile.V2_STREAM_UEP,
+            w=24,
+            packet_bytes=160,
+            u_cap=64,
+            v_max=64,
+            coding_law=serval.V2CodingLaw.UEP_GF8_SR_COHORT,
+            sr_degree=4,
         )
-        sr6_opts = serval.V2Options.uep_default(
-            serval.V2CodingLaw.UEP_GF8_SR_COHORT, w=24, packet_bytes=160, u_cap=16, v_max=32, sr_degree=6
+        sr6_opts = serval.V2Options(
+            serval.WireProfile.V2_STREAM_UEP,
+            w=24,
+            packet_bytes=160,
+            u_cap=16,
+            v_max=32,
+            coding_law=serval.V2CodingLaw.UEP_GF8_SR_COHORT,
+            sr_degree=6,
         )
         self.assertEqual(sr4_opts.attempt, 4)
         self.assertEqual(sr6_opts.attempt, 6)
@@ -666,14 +723,14 @@ class TestServal(unittest.TestCase):
             serval.StreamV2Encoder.workspace_bytes(sr6_opts),
             serval.StreamV2Encoder.workspace_bytes(sr4_opts),
         )
-        with serval.StreamUepEncoder(sr6_opts) as enc6, serval.StreamUepDecoder(sr6_opts) as dec6:
+        with serval.StreamV2Encoder(sr6_opts) as enc6, serval.StreamV2Decoder(sr6_opts) as dec6:
             dropped = {0, 1, 3, 4, 6, 8}
             pkts = [make_packet(s, 100 + s * 5, 0x90 + s) for s in range(10)]
             for s in range(10):
                 tr = serval.UepTier.HIGH if s < 3 else serval.UepTier.LOW
-                enc6.add_source(s, tr, pkts[s])
+                enc6.add_source(s, pkts[s], tier=tr)
                 if s not in dropped:
-                    dec6.add_source(s, tr, pkts[s])
+                    dec6.add_source(s, pkts[s], tier=tr)
             got = {}
             for r in range(6):
                 wire = enc6.emit_repair(r, directive=serval.UepDirective.FULL)

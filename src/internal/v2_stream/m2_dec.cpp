@@ -4031,6 +4031,7 @@ serval_status_t m2_decoder_add_repair(M2Decoder* dec,
 
 serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
                                          uint64_t* out_seq,
+                                         serval_uep_tier_t* out_tier,
                                          uint8_t* out_data,
                                          size_t out_cap,
                                          size_t* out_bytes) noexcept {
@@ -4055,6 +4056,16 @@ serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
         spans_overlap(sp_data, sp_bytes) ||
         spans_overlap(sp_data, sp_ws)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (out_tier != nullptr) {
+        ByteSpan sp_tier{};
+        if (!make_span(out_tier, sizeof(*out_tier), sp_tier) ||
+            spans_overlap(sp_tier, sp_ws) ||
+            spans_overlap(sp_tier, sp_seq) ||
+            spans_overlap(sp_tier, sp_bytes) ||
+            spans_overlap(sp_tier, sp_data)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
     }
 
     if (dec->delivery_count == 0u) {
@@ -4100,6 +4111,9 @@ serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
     }
 
     std::memcpy(out_data, src_ptr, static_cast<size_t>(e.pkt_len));
+    if (out_tier != nullptr) {
+        *out_tier = SERVAL_UEP_TIER_HIGH;
+    }
     ++dec->delivery_head;
     --dec->delivery_count;
     if (dec->delivery_count == 0u) {

@@ -791,20 +791,20 @@ int main(int argc, char** argv) {
             const uint32_t scan_steps = pp.scan_steps;
             uint64_t seq = 0u;
             for (uint32_t s = 0u; s < std::min<uint32_t>(w, 256u); ++s) {
-                (void)serval_stream_v2_encoder_add_source(enc, seq++, src_pkt, sizeof(src_pkt));
+                (void)serval_stream_v2_encoder_add_source(enc, seq++, SERVAL_UEP_TIER_HIGH, src_pkt, sizeof(src_pkt));
             }
             const uint32_t cycles = (isa.level == serval::IsaLevel::Scalar) ? 4u : 20u;
             std::vector<double> fold_emits, nonfold_emits;
             uint32_t ord = 0u;
             // Warmup 1 cycle
             for (uint32_t j = 0u; j < L; ++j) {
-                if ((j & 3u) == 0u) (void)serval_stream_v2_encoder_add_source(enc, seq++, src_pkt, sizeof(src_pkt));
+                if ((j & 3u) == 0u) (void)serval_stream_v2_encoder_add_source(enc, seq++, SERVAL_UEP_TIER_HIGH, src_pkt, sizeof(src_pkt));
                 size_t rw = 0u;
                 (void)serval_stream_v2_encoder_emit_repair(enc, ord++, rep_wire, sizeof(rep_wire), &rw);
             }
             for (uint32_t cyc = 0u; cyc < cycles; ++cyc) {
                 for (uint32_t j = 0u; j < L; ++j) {
-                    if ((j & 3u) == 0u) (void)serval_stream_v2_encoder_add_source(enc, seq++, src_pkt, sizeof(src_pkt));
+                    if ((j & 3u) == 0u) (void)serval_stream_v2_encoder_add_source(enc, seq++, SERVAL_UEP_TIER_HIGH, src_pkt, sizeof(src_pkt));
                     const uint32_t step_j = ord % L;
                     size_t rw = 0u;
                     const auto t0 = std::chrono::steady_clock::now();

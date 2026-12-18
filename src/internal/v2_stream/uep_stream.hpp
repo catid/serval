@@ -5,10 +5,10 @@
 //
 // Serval v2 Variable-Length & Causal Multi-Tier UEP Streaming Profile
 // (SERVAL_WIRE_V2_STREAM_UEP = 101u, default-ON first-class C99/C++20 profile):
-//   - Standalone Variable-Length Datagrams (`SERVAL_V2_LAW_DEFAULT`):
-//       * Arbitrary `packet_bytes` (`S_max in [1 .. 16384]`, relaxing `S % 4 == 0`).
-//       * `add_source` accepts any `data_bytes in [1 .. S_max]`; `pop_recovered`
-//         restores exact original `actual_bytes`.
+//   - Always-Tiered Variable-Length Datagrams (`SERVAL_V2_LAW_DEFAULT` -> `GF8_NORM_CAUCHY`):
+//       * Arbitrary `packet_bytes` (`S_max in [1 .. 16383]`, relaxing `S % 4 == 0`).
+//       * `add_source` accepts `tier in [0..2]` and `data_bytes in [0 .. S_max]`;
+//         `pop_recovered` restores exact original `(seq, tier, payload, actual_bytes)`.
 //       * Internal 64B-aligned planar stride (`P % 64 == 0`), 64B-clamped active
 //         row watermarks, and unpadded wire repairs.
 //   - Causal Multi-Tier Expanding-Generator-Submatrix UEP Laws:
@@ -34,7 +34,7 @@
 //     `q_wire16`, `win_span`, and canonical `All` / `Mask64` / `Runs4` / `AnchorMask48`
 //     active support descriptors.
 //   - Zero hot-path heap allocations, baseline-ISA pure, < 4 KiB stack frames,
-//     First-class zero-copy serval_stream_v2_uep_* C99 ABI exports (107 SERVAL_1.0).
+//     Unified serval_stream_v2_* C99 ABI exports (101 SERVAL_1.0).
 
 #include <cstddef>
 #include <cstdint>
@@ -103,6 +103,7 @@ void uep_encoder_destroy(UepEncoder* enc) noexcept;
 
 [[nodiscard]] serval_status_t uep_encoder_add_source(UepEncoder* enc,
                                                      uint64_t seq,
+                                                     serval_uep_tier_t tier,
                                                      const uint8_t* data,
                                                      size_t data_bytes) noexcept;
 
@@ -125,6 +126,7 @@ void uep_decoder_destroy(UepDecoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t uep_decoder_add_source(UepDecoder* dec,
                                                      uint64_t seq,
+                                                     serval_uep_tier_t tier,
                                                      const uint8_t* data,
                                                      size_t data_bytes) noexcept;
 
@@ -136,6 +138,7 @@ void uep_decoder_destroy(UepDecoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
                                                         uint64_t* out_seq,
+                                                        serval_uep_tier_t* out_tier,
                                                         uint8_t* out_data,
                                                         size_t out_cap,
                                                         size_t* out_bytes) noexcept;
@@ -148,40 +151,6 @@ void uep_decoder_destroy(UepDecoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t uep_repair_max_wire_bytes(const serval_v2_options_t* opts,
                                                         size_t* out_wire_bytes) noexcept;
-
-[[nodiscard]] serval_status_t uep_encoder_add_source_tiered(UepEncoder* enc,
-                                                            uint64_t seq,
-                                                            serval_uep_tier_t tier,
-                                                            const uint8_t* data,
-                                                            size_t data_bytes) noexcept;
-
-[[nodiscard]] serval_status_t uep_encoder_emit_repair_typed(UepEncoder* enc,
-                                                            uint32_t ord31,
-                                                            serval_uep_directive_t directive,
-                                                            uint8_t custom_span,
-                                                            uint16_t qwire_cap,
-                                                            uint8_t* out_wire,
-                                                            size_t out_cap,
-                                                            size_t* out_written) noexcept;
-
-[[nodiscard]] serval_status_t uep_decoder_add_source_tiered(UepDecoder* dec,
-                                                            uint64_t seq,
-                                                            serval_uep_tier_t tier,
-                                                            const uint8_t* data,
-                                                            size_t data_bytes) noexcept;
-
-[[nodiscard]] serval_status_t uep_decoder_add_repair_typed(UepDecoder* dec,
-                                                           uint32_t ord31,
-                                                           uint64_t newest_seq,
-                                                           const uint8_t* wire_data,
-                                                           size_t wire_bytes) noexcept;
-
-[[nodiscard]] serval_status_t uep_decoder_pop_recovered_tiered(UepDecoder* dec,
-                                                               uint64_t* out_seq,
-                                                               serval_uep_tier_t* out_tier,
-                                                               uint8_t* out_data,
-                                                               size_t out_cap,
-                                                               size_t* out_bytes) noexcept;
 
 [[nodiscard]] serval_status_t uep_decoder_copy_stats(const UepDecoder* dec,
                                                      serval_uep_decoder_stats_t* out_stats) noexcept;

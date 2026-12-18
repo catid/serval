@@ -45,9 +45,7 @@ const (
 	V2FlagLazyFullScan        V2Flags = C.SERVAL_V2_FLAG_LAZY_FULL_SCAN
 	V2FlagRefShake128         V2Flags = C.SERVAL_V2_FLAG_REF_SHAKE128
 	V2FlagM2LazyHorizon       V2Flags = C.SERVAL_V2_FLAG_M2_LAZY_HORIZON
-	V2FlagUepPrefixTier       V2Flags = C.SERVAL_V2_FLAG_UEP_PREFIX_TIER
 	V2FlagUepStrictKnownCheck V2Flags = C.SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK
-	V2FlagUepSeparateTier     V2Flags = C.SERVAL_V2_FLAG_UEP_SEPARATE_TIER
 )
 
 type UepTier uint8
@@ -86,7 +84,7 @@ type UepDecoderStats struct {
 	PendingDeliveries     uint32
 }
 
-type UepRecoveredPacket struct {
+type V2RecoveredPacket struct {
 	Seq     uint64
 	Tier    UepTier
 	Payload []byte
@@ -106,18 +104,9 @@ func DefaultV2Options(profile WireProfile) (V2Options, error) {
 	return o, nil
 }
 
-func DefaultUepOptions(law V2CodingLaw) (V2Options, error) {
-	var o V2Options
-	rc := C.serval_stream_v2_uep_config_default(&o.raw, C.serval_v2_coding_law_t(law))
-	if err := checkStatus(rc); err != nil {
-		return V2Options{}, err
-	}
-	return o, nil
-}
-
-func UepPackRepairOrd(ord31 uint32, directive UepDirective, customSpan uint8, qwireCap uint16) (uint64, error) {
+func PackUepRepairOrd(ord31 uint32, directive UepDirective, customSpan uint8, qwireCap uint16) (uint64, error) {
 	var out C.uint64_t
-	rc := C.serval_stream_v2_uep_pack_repair_ord(
+	rc := C.serval_stream_v2_pack_uep_repair_ord(
 		C.uint32_t(ord31), C.serval_uep_directive_t(directive),
 		C.uint8_t(customSpan), C.uint16_t(qwireCap), &out,
 	)
@@ -127,9 +116,9 @@ func UepPackRepairOrd(ord31 uint32, directive UepDirective, customSpan uint8, qw
 	return uint64(out), nil
 }
 
-func UepRepairMaxWireBytes(opts V2Options) (int, error) {
+func StreamV2RepairMaxWireBytes(opts V2Options) (int, error) {
 	var n C.size_t
-	if err := checkStatus(C.serval_stream_v2_uep_repair_max_wire_bytes(&opts.raw, &n)); err != nil {
+	if err := checkStatus(C.serval_stream_v2_repair_max_wire_bytes(&opts.raw, &n)); err != nil {
 		return 0, err
 	}
 	return int(n), nil
@@ -152,7 +141,7 @@ func (o *V2Options) SetUepSrDegree(degree uint32) error {
 	o.raw.attempt = C.uint32_t(degree)
 	return nil
 }
-func (o *V2Options) SetSessionEpoch(epoch uint64)    { o.raw.session_epoch = C.uint64_t(epoch) }
+func (o *V2Options) SetSessionEpoch(epoch uint64) { o.raw.session_epoch = C.uint64_t(epoch) }
 func (o *V2Options) SetCodeSeed(seed [32]byte) {
 	for i := 0; i < 32; i++ {
 		o.raw.code_seed[i] = C.uint8_t(seed[i])
@@ -186,6 +175,7 @@ type streamV2EncoderState struct {
 	raw       *C.serval_stream_v2_encoder_t
 	workspace unsafe.Pointer
 	opts      V2Options
+	maxWire   int
 }
 
 func (st *streamV2EncoderState) close() error {
@@ -209,7 +199,7 @@ func (st *streamV2EncoderState) close() error {
 	return nil
 }
 
-// StreamV2Encoder is a Serval v2 streaming encoder (R4 / R4_D5 / R6_ORTHO / T32 / STREAM_UEP).
+// StreamV2Encoder is the unified Serval v2 streaming encoder (R4 / R4_D5 / R6_ORTHO / T32 / STREAM_UEP).
 // Native ownership, synchronization, and GC finalization live in a shared heap state so
 // shallow value copies never double-free or race on Close.
 type StreamV2Encoder struct {
@@ -218,6 +208,10 @@ type StreamV2Encoder struct {
 
 func NewStreamV2Encoder(opts V2Options) (*StreamV2Encoder, error) {
 	wsBytes, err := StreamV2EncoderWorkspaceBytes(opts)
+	if err != nil {
+		return nil, err
+	}
+	maxWire, err := StreamV2RepairMaxWireBytes(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +224,7 @@ func NewStreamV2Encoder(opts V2Options) (*StreamV2Encoder, error) {
 		C.serval_go_aligned_free(ws)
 		return nil, err
 	}
-	st := &streamV2EncoderState{raw: raw, workspace: ws, opts: opts}
+	st := &streamV2EncoderState{raw: raw, workspace: ws, opts: opts, maxWire: maxWire}
 	runtime.SetFinalizer(st, (*streamV2EncoderState).close)
 	return &StreamV2Encoder{st: st}, nil
 }
@@ -257,7 +251,9 @@ func (e *StreamV2Encoder) Reset(sessionEpoch uint64) error {
 	return checkStatus(rc)
 }
 
-func (e *StreamV2Encoder) AddSource(seq uint64, data []byte) error {
+// AddSource ingests a source packet. Pass UepTierHigh (0) on non-UEP profiles (R4/T32/T64);
+// STREAM_UEP accepts UepTierHigh/Mid/Low (0..2).
+func (e *StreamV2Encoder) AddSource(seq uint64, tier UepTier, data []byte) error {
 	if e == nil || e.st == nil {
 		return ErrInvalidArgument
 	}
@@ -267,7 +263,9 @@ func (e *StreamV2Encoder) AddSource(seq uint64, data []byte) error {
 	if st.raw == nil {
 		return ErrInvalidArgument
 	}
-	rc := C.serval_stream_v2_encoder_add_source(st.raw, C.uint64_t(seq), bytesPtr(data), C.size_t(len(data)))
+	rc := C.serval_stream_v2_encoder_add_source(
+		st.raw, C.uint64_t(seq), C.serval_uep_tier_t(tier), bytesPtr(data), C.size_t(len(data)),
+	)
 	runtime.KeepAlive(st)
 	return checkStatus(rc)
 }
@@ -297,18 +295,7 @@ func (e *StreamV2Encoder) EmitRepair(repairOrd uint64) ([]byte, error) {
 	if e == nil || e.st == nil {
 		return nil, ErrInvalidArgument
 	}
-	opts := e.st.opts
-	capBytes := int(opts.PacketBytes())
-	if opts.Profile() == WireV2StreamUEP {
-		mw, err := UepRepairMaxWireBytes(opts)
-		if err != nil {
-			return nil, err
-		}
-		capBytes = mw
-	} else if opts.Profile() == WireV2StreamT32 {
-		capBytes += 3
-	}
-	buf := make([]byte, capBytes)
+	buf := make([]byte, e.st.maxWire)
 	n, err := e.EmitRepairInto(repairOrd, buf)
 	if err != nil {
 		return nil, err
@@ -344,7 +331,7 @@ func (st *streamV2DecoderState) close() error {
 	return nil
 }
 
-// StreamV2Decoder is a Serval v2 streaming decoder (M2-DEC for R4/R6, T32, and STREAM_UEP).
+// StreamV2Decoder is the unified Serval v2 streaming decoder (M2-DEC for R4/R6, T32, and STREAM_UEP).
 // Native ownership, synchronization, and GC finalization live in a shared heap state so
 // shallow value copies never double-free or race on Close.
 type StreamV2Decoder struct {
@@ -392,7 +379,9 @@ func (d *StreamV2Decoder) Reset(sessionEpoch uint64) error {
 	return checkStatus(rc)
 }
 
-func (d *StreamV2Decoder) AddSource(seq uint64, data []byte) error {
+// AddSource ingests a received source packet. Pass UepTierHigh (0) on non-UEP profiles (R4/T32/T64);
+// STREAM_UEP accepts UepTierHigh/Mid/Low (0..2).
+func (d *StreamV2Decoder) AddSource(seq uint64, tier UepTier, data []byte) error {
 	if d == nil || d.st == nil {
 		return ErrInvalidArgument
 	}
@@ -402,7 +391,9 @@ func (d *StreamV2Decoder) AddSource(seq uint64, data []byte) error {
 	if st.raw == nil {
 		return ErrInvalidArgument
 	}
-	rc := C.serval_stream_v2_decoder_add_source(st.raw, C.uint64_t(seq), bytesPtr(data), C.size_t(len(data)))
+	rc := C.serval_stream_v2_decoder_add_source(
+		st.raw, C.uint64_t(seq), C.serval_uep_tier_t(tier), bytesPtr(data), C.size_t(len(data)),
+	)
 	runtime.KeepAlive(st)
 	return checkStatus(rc)
 }
@@ -424,212 +415,11 @@ func (d *StreamV2Decoder) AddRepair(repairOrd, newestSeq uint64, wire []byte) er
 	return checkStatus(rc)
 }
 
-func (d *StreamV2Decoder) PopRecoveredInto(dst []byte) (uint64, int, bool, error) {
+func (d *StreamV2Decoder) PopRecoveredInto(dst []byte) (uint64, UepTier, int, bool, error) {
 	if d == nil || d.st == nil {
-		return 0, 0, false, ErrInvalidArgument
-	}
-	st := d.st
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.raw == nil {
-		return 0, 0, false, ErrInvalidArgument
-	}
-	var seq C.uint64_t
-	var written C.size_t
-	rc := C.serval_stream_v2_decoder_pop_recovered(st.raw, &seq, bytesPtr(dst), C.size_t(len(dst)), &written)
-	runtime.KeepAlive(st)
-	if rc == C.SERVAL_STATUS_NEED_MORE_PACKETS {
-		return 0, 0, false, nil
-	}
-	if err := checkStatus(rc); err != nil {
-		return 0, 0, false, err
-	}
-	return uint64(seq), int(written), true, nil
-}
-
-func (d *StreamV2Decoder) PopRecovered() (uint64, []byte, bool, error) {
-	if d == nil || d.st == nil {
-		return 0, nil, false, ErrInvalidArgument
-	}
-	buf := make([]byte, d.st.opts.PacketBytes())
-	seq, n, ok, err := d.PopRecoveredInto(buf)
-	if !ok || err != nil {
-		return 0, nil, ok, err
-	}
-	return seq, buf[:n], true, nil
-}
-
-func validateSeparateTierUepOptions(opts V2Options) error {
-	if opts.Profile() != WireV2StreamUEP {
-		return ErrInvalidArgument
-	}
-	flags := opts.Flags()
-	if (flags&V2FlagUepSeparateTier) == 0 || (flags&V2FlagUepPrefixTier) != 0 {
-		return ErrInvalidArgument
-	}
-	return nil
-}
-
-// StreamUepEncoder is a first-class zero-copy Unequal Error Protection (STREAM_UEP) encoder.
-type StreamUepEncoder struct {
-	inner   *StreamV2Encoder
-	maxWire int
-}
-
-func NewStreamUepEncoder(opts V2Options) (*StreamUepEncoder, error) {
-	if err := validateSeparateTierUepOptions(opts); err != nil {
-		return nil, err
-	}
-	mw, err := UepRepairMaxWireBytes(opts)
-	if err != nil {
-		return nil, err
-	}
-	inner, err := NewStreamV2Encoder(opts)
-	if err != nil {
-		return nil, err
-	}
-	return &StreamUepEncoder{inner: inner, maxWire: mw}, nil
-}
-
-func (e *StreamUepEncoder) Close() error {
-	if e == nil || e.inner == nil {
-		return nil
-	}
-	return e.inner.Close()
-}
-
-func (e *StreamUepEncoder) Reset(sessionEpoch uint64) error {
-	if e == nil || e.inner == nil {
-		return ErrInvalidArgument
-	}
-	return e.inner.Reset(sessionEpoch)
-}
-
-func (e *StreamUepEncoder) AddSource(seq uint64, tier UepTier, data []byte) error {
-	if e == nil || e.inner == nil || e.inner.st == nil {
-		return ErrInvalidArgument
-	}
-	st := e.inner.st
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.raw == nil {
-		return ErrInvalidArgument
-	}
-	rc := C.serval_stream_v2_uep_encoder_add_source(
-		st.raw, C.uint64_t(seq), C.serval_uep_tier_t(tier), bytesPtr(data), C.size_t(len(data)),
-	)
-	runtime.KeepAlive(st)
-	return checkStatus(rc)
-}
-
-func (e *StreamUepEncoder) EmitRepairInto(
-	ord31 uint32, directive UepDirective, customSpan uint8, qwireCap uint16, dst []byte,
-) (int, error) {
-	if e == nil || e.inner == nil || e.inner.st == nil {
-		return 0, ErrInvalidArgument
-	}
-	st := e.inner.st
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.raw == nil {
-		return 0, ErrInvalidArgument
-	}
-	var written C.size_t
-	rc := C.serval_stream_v2_uep_encoder_emit_repair(
-		st.raw, C.uint32_t(ord31), C.serval_uep_directive_t(directive),
-		C.uint8_t(customSpan), C.uint16_t(qwireCap),
-		bytesPtr(dst), C.size_t(len(dst)), &written,
-	)
-	runtime.KeepAlive(st)
-	if err := checkStatus(rc); err != nil {
-		return 0, err
-	}
-	return int(written), nil
-}
-
-func (e *StreamUepEncoder) EmitRepair(
-	ord31 uint32, directive UepDirective, customSpan uint8, qwireCap uint16,
-) ([]byte, error) {
-	if e == nil || e.inner == nil || e.inner.st == nil {
-		return nil, ErrInvalidArgument
-	}
-	buf := make([]byte, e.maxWire)
-	n, err := e.EmitRepairInto(ord31, directive, customSpan, qwireCap, buf)
-	if err != nil {
-		return nil, err
-	}
-	return buf[:n], nil
-}
-
-// StreamUepDecoder is a first-class zero-copy Unequal Error Protection (STREAM_UEP) decoder.
-type StreamUepDecoder struct {
-	inner *StreamV2Decoder
-}
-
-func NewStreamUepDecoder(opts V2Options) (*StreamUepDecoder, error) {
-	if err := validateSeparateTierUepOptions(opts); err != nil {
-		return nil, err
-	}
-	inner, err := NewStreamV2Decoder(opts)
-	if err != nil {
-		return nil, err
-	}
-	return &StreamUepDecoder{inner: inner}, nil
-}
-
-func (d *StreamUepDecoder) Close() error {
-	if d == nil || d.inner == nil {
-		return nil
-	}
-	return d.inner.Close()
-}
-
-func (d *StreamUepDecoder) Reset(sessionEpoch uint64) error {
-	if d == nil || d.inner == nil {
-		return ErrInvalidArgument
-	}
-	return d.inner.Reset(sessionEpoch)
-}
-
-func (d *StreamUepDecoder) AddSource(seq uint64, tier UepTier, data []byte) error {
-	if d == nil || d.inner == nil || d.inner.st == nil {
-		return ErrInvalidArgument
-	}
-	st := d.inner.st
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.raw == nil {
-		return ErrInvalidArgument
-	}
-	rc := C.serval_stream_v2_uep_decoder_add_source(
-		st.raw, C.uint64_t(seq), C.serval_uep_tier_t(tier), bytesPtr(data), C.size_t(len(data)),
-	)
-	runtime.KeepAlive(st)
-	return checkStatus(rc)
-}
-
-func (d *StreamUepDecoder) AddRepair(ord31 uint32, newestSeq uint64, wire []byte) error {
-	if d == nil || d.inner == nil || d.inner.st == nil {
-		return ErrInvalidArgument
-	}
-	st := d.inner.st
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.raw == nil {
-		return ErrInvalidArgument
-	}
-	rc := C.serval_stream_v2_uep_decoder_add_repair(
-		st.raw, C.uint32_t(ord31), C.uint64_t(newestSeq), bytesPtr(wire), C.size_t(len(wire)),
-	)
-	runtime.KeepAlive(st)
-	return checkStatus(rc)
-}
-
-func (d *StreamUepDecoder) PopRecoveredInto(dst []byte) (uint64, UepTier, int, bool, error) {
-	if d == nil || d.inner == nil || d.inner.st == nil {
 		return 0, 0, 0, false, ErrInvalidArgument
 	}
-	st := d.inner.st
+	st := d.st
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.raw == nil {
@@ -638,7 +428,7 @@ func (d *StreamUepDecoder) PopRecoveredInto(dst []byte) (uint64, UepTier, int, b
 	var seq C.uint64_t
 	var tier C.serval_uep_tier_t
 	var written C.size_t
-	rc := C.serval_stream_v2_uep_decoder_pop_recovered(
+	rc := C.serval_stream_v2_decoder_pop_recovered(
 		st.raw, &seq, &tier, bytesPtr(dst), C.size_t(len(dst)), &written,
 	)
 	runtime.KeepAlive(st)
@@ -651,20 +441,20 @@ func (d *StreamUepDecoder) PopRecoveredInto(dst []byte) (uint64, UepTier, int, b
 	return uint64(seq), UepTier(tier), int(written), true, nil
 }
 
-func (d *StreamUepDecoder) PopRecovered() (UepRecoveredPacket, bool, error) {
-	if d == nil || d.inner == nil || d.inner.st == nil {
-		return UepRecoveredPacket{}, false, ErrInvalidArgument
+func (d *StreamV2Decoder) PopRecovered() (V2RecoveredPacket, bool, error) {
+	if d == nil || d.st == nil {
+		return V2RecoveredPacket{}, false, ErrInvalidArgument
 	}
-	buf := make([]byte, d.inner.st.opts.PacketBytes())
+	buf := make([]byte, d.st.opts.PacketBytes())
 	seq, tier, n, ok, err := d.PopRecoveredInto(buf)
 	if !ok || err != nil {
-		return UepRecoveredPacket{}, ok, err
+		return V2RecoveredPacket{}, ok, err
 	}
-	return UepRecoveredPacket{Seq: seq, Tier: tier, Payload: buf[:n]}, true, nil
+	return V2RecoveredPacket{Seq: seq, Tier: tier, Payload: buf[:n]}, true, nil
 }
 
-func (d *StreamUepDecoder) DrainRecovered() ([]UepRecoveredPacket, error) {
-	var out []UepRecoveredPacket
+func (d *StreamV2Decoder) DrainRecovered() ([]V2RecoveredPacket, error) {
+	var out []V2RecoveredPacket
 	for {
 		pkt, ok, err := d.PopRecovered()
 		if err != nil {
@@ -677,11 +467,11 @@ func (d *StreamUepDecoder) DrainRecovered() ([]UepRecoveredPacket, error) {
 	}
 }
 
-func (d *StreamUepDecoder) Stats() (UepDecoderStats, error) {
-	if d == nil || d.inner == nil || d.inner.st == nil {
+func (d *StreamV2Decoder) UepStats() (UepDecoderStats, error) {
+	if d == nil || d.st == nil {
 		return UepDecoderStats{}, ErrInvalidArgument
 	}
-	st := d.inner.st
+	st := d.st
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.raw == nil {

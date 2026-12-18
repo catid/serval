@@ -2,7 +2,7 @@
 
 **Zero-dependency sliding-window streaming erasure coding for lossy networks — sub-microsecond repair emission, microsecond burst recovery, and up to 221 GB/s streaming throughput.**
 
-Serval rebuilds lost packets on the fly without block-buffering delay, retransmissions, or backchannels behind `#include <serval.hpp>` and `#include <serval/serval_c.h>`. It delivers two complementary streaming FEC engines sharing a primitive Reed–Solomon binary tower (`0x11D`): **Serval v1 Causal Sliding-Window Streaming** (`StreamEncoder` / `StreamDecoder`, `W = 16..16,384`, exact subspace-Cauchy recovery across bursts far beyond `255` packets) and **Serval v2 Low-Latency & UEP Streaming** (`R4`/`R6` rolling DFT+moment encoders paired with the `M2-DEC` rectangular RREF decoder, `STREAM_UEP` variable-length multi-tier Unequal Error Protection for live video and SFU relays, plus `64 B` tiny-packet `T32` and exact-MDS `GF(2^64)` `T64` burst profiles for VoIP, gaming, telemetry, and QUIC/UDP). A single binary auto-dispatches at runtime across **6 x86-64 SIMD ISAs** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` *(cross-compiled)*, and portable `Scalar` C++20 (`-fno-exceptions -fno-rtti`, `0` hot-path allocations) with **C99 (`107` ABI exports)**, **Python**, **Rust**, and **Go** bindings.
+Serval rebuilds lost packets on the fly without block-buffering delay, retransmissions, or backchannels behind `#include <serval.hpp>` and `#include <serval/serval_c.h>`. It delivers two complementary streaming FEC engines sharing a primitive Reed–Solomon binary tower (`0x11D`): **Serval v1 Causal Sliding-Window Streaming** (`StreamEncoder` / `StreamDecoder`, `W = 16..16,384`, exact subspace-Cauchy recovery across bursts far beyond `255` packets) and **Serval v2 Low-Latency & UEP Streaming** (`R4`/`R6` rolling DFT+moment encoders paired with the `M2-DEC` rectangular RREF decoder, `STREAM_UEP` variable-length multi-tier Unequal Error Protection for live video and SFU relays, plus `64 B` tiny-packet `T32` and exact-MDS `GF(2^64)` `T64` burst profiles for VoIP, gaming, telemetry, and QUIC/UDP). A single binary auto-dispatches at runtime across **6 x86-64 SIMD ISAs** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` *(cross-compiled)*, and portable `Scalar` C++20 (`-fno-exceptions -fno-rtti`, `0` hot-path allocations) with **C99 (`101` ABI exports)**, **Python**, **Rust**, and **Go** bindings.
 
 ---
 
@@ -95,28 +95,30 @@ int main() {
 
 ### `Serval v2` Low-Latency & Multi-Tier UEP Streaming (`R4` / `M2-DEC` / `STREAM_UEP` / `T32`)
 
-Available via `#include <serval.hpp>` (`namespace serval::v2`) and `#include <serval/serval_c.h>` (`serval_stream_v2_*` and zero-copy `serval_stream_v2_uep_*`). `STREAM_UEP` protects variable-length packets across `HIGH` (keyframes/headers), `MID`, and `LOW` (leaf) priority tiers without alignment padding:
+Available via `#include <serval.hpp>` (`namespace serval::v2`) and `#include <serval/serval_c.h>` (unified `serval_stream_v2_*` API). `STREAM_UEP` protects variable-length packets (`0..16,383 B`) across `HIGH` (keyframes/headers), `MID`, and `LOW` (leaf) priority tiers without alignment padding (non-UEP profiles `R4`/`T32` pass `SERVAL_UEP_TIER_HIGH`):
 
 ```cpp
 serval_v2_options_t opts{};
-if (serval_stream_v2_uep_config_default(&opts, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) != SERVAL_STATUS_OK) return 1;
-opts.w = 128; opts.packet_bytes = 1200;
-// Allocate encoder/decoder workspaces via serval_stream_v2_{encoder,decoder}_workspace_bytes(&opts, &ws)...
-serval_stream_v2_uep_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, idr_pkt, idr_len);
-serval_stream_v2_uep_encoder_emit_repair(enc, ord, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0, 0, wire, cap, &wire_len);
-serval_stream_v2_uep_decoder_add_repair(dec, ord, newest_seq, wire, wire_len);
-while (serval_stream_v2_uep_decoder_pop_recovered(dec, &rx_seq, &rx_tier, out, out_cap, &out_len) == SERVAL_STATUS_OK) {}
+if (serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK) return 1;
+opts.w = 128; opts.packet_bytes = 1200; // default law: SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY
+// Allocate workspaces via serval_stream_v2_{encoder,decoder}_workspace_bytes(&opts, &ws)...
+serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, idr_pkt, idr_len);
+uint64_t repair_ord = 0;
+serval_stream_v2_pack_uep_repair_ord(ord, SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0, 0, &repair_ord);
+serval_stream_v2_encoder_emit_repair(enc, repair_ord, wire, cap, &wire_len);
+serval_stream_v2_decoder_add_repair(dec, ord, newest_seq, wire, wire_len);
+while (serval_stream_v2_decoder_pop_recovered(dec, &rx_seq, &rx_tier, out, out_cap, &out_len) == SERVAL_STATUS_OK) {}
 ```
 
 `R4`/`R6` + `M2-DEC` support `W in {64, 128, 1024, 4096, 8192, 16384}` (`4 <= S <= 65,536`, `S % 4 == 0`); `T32` supports variable `0..64 B` payloads; experimental `T64` is `OFF` by default (`-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`).
 
-Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`, `107` exports)**, compact packet-framing helpers, and real-UDP socket simulations: **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)**.
+Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`, `101` exports)**, compact packet-framing helpers, and real-UDP socket simulations: **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)**.
 
 ---
 
 ## Language Bindings (Rust, Go, Python)
 
-Zero-CMake, self-contained bindings for the full **`SERVAL_1.0`** C99 ABI (`107` exports: v1 causal sliding-window streaming + v2 `R4`/`R6`/`T32`/`STREAM_UEP`) live strictly under `bindings/{rust,go,python}/` (zero non-C/C++ manifests in the repository root):
+Zero-CMake, self-contained bindings for the full **`SERVAL_1.0`** C99 ABI (`101` exports: v1 causal sliding-window streaming + v2 `R4`/`R6`/`T32`/`STREAM_UEP`) live strictly under `bindings/{rust,go,python}/` (zero non-C/C++ manifests in the repository root):
 
 - **Rust ([bindings/rust/](bindings/rust/README.md))** — `serval-sys` (`cc`-built directly from C++20 sources with per-TU SIMD isolation) + safe `serval` crate:
   ```bash

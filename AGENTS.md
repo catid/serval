@@ -45,7 +45,7 @@ Do **not** declare a documentation update complete until this command exits `0` 
 
 ## 2. Build, ISA Isolation & Push Hygiene
 - **Non-interactive shell commands:** Always pass `-f` / `-rf` for `cp`/`mv`/`rm` and `-o BatchMode=yes` for `ssh`/`scp`.
-- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and verify per-TU SIMD isolation (`0` baseline SIMD leaks, `-fno-exceptions -fno-rtti -fno-lto`, `107` C99 ABI exports, `0` hot-path allocations). Keep PGO OFF by default.
+- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and verify per-TU SIMD isolation (`0` baseline SIMD leaks, `-fno-exceptions -fno-rtti -fno-lto`, `101` C99 ABI exports, `0` hot-path allocations). Keep PGO OFF by default.
 - **Forwarded SSH agent for GitHub push:** If the inherited `SSH_AUTH_SOCK` is stale, locate the live agent under `/tmp/ssh-*/agent.*`, validate with `ssh-add -l` and `ssh -o BatchMode=yes -T git@github.com`, and export it only for the push command.
 
 ## 3. Spec Fidelity, Performance Non-Regression & Release Gates
@@ -53,7 +53,7 @@ Do **not** declare a documentation update complete until this command exits `0` 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
 - **Core Invariants:** 100% pure streaming FEC (`v1` causal sliding-window + `v2` `M2-DEC`/`R4`/`R6`/`T32`/`UEP` over primitive RS `0x11D`, 8 ISAs incl. baseline `ARMv8.0-A` NEON); block-fountain modes live strictly in `Wirehair V3` (`archive/mode1-fountain` historical only).
 - **Banned Regressions:** Zero block-fountain reintroduction, zero hot-path heap allocations, zero `%zmm` or ARM64 Q-register spills in hot loops, zero SVE/Crypto-PMULL64/SHA3 leaks in baseline `ARMv8.0-A` NEON TUs, zero exceptions/RTTI/LTO.
-- **Primary Floors:** Streaming `1T` & `MT` encode/decode `>=` pinned `results/*.csv` `main` floors across `v1` streaming and `v2` `R4`/`T32`/`UEP`; exact `107`-symbol `SERVAL_1.0` C99 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
+- **Primary Floors:** Streaming `1T` & `MT` encode/decode `>=` pinned `results/*.csv` `main` floors across `v1` streaming and `v2` `R4`/`T32`/`UEP`; exact `101`-symbol `SERVAL_1.0` C99 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
 
 ### Mandatory Anti-Regression Rules (No Exceptions)
 1. **Machine-Checked Spec Anchor:** Keep the `Repo Spec Anchor` above synchronized in `AGENTS.md` (auto-loaded across `/compact` and all subagents) and mechanically enforced via `scripts/verify_perf_gates.py --check-source` (`0` banned symbols, `0` dead kernel-table slots, `>= 1` non-test production caller for every documented algorithm or fastpath). Never document an algorithm without verifying it is called in the compiled binary.

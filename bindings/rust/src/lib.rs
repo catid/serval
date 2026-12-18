@@ -1,17 +1,16 @@
-//! Safe, idiomatic Rust bindings for **Serval (`SERVAL_1.0`, 107 C99 exports)** pure streaming FEC.
+//! Safe, idiomatic Rust bindings for **Serval (`SERVAL_1.0`, 101 C99 exports)** pure streaming FEC.
 //!
 //! Supports:
 //! - **v1 Mode 2 (`StreamEncoder`, `StreamDecoder`)**: Zero-delay causal sliding-window streaming
 //!   FEC (`GF(2^16)` / `GF(2^32)`, `W = 16..=16,384`, `1T` & shared [`ThreadPool`] `MT`, M2-Var /
 //!   F1 Short / F2 Relative compact wire framing, callback or pull-FIFO recovery).
-//! - **v2 Unified Streaming (`StreamV2Encoder`, `StreamV2Decoder`)**: Opt-in linear-window
-//!   `R4` (`D=3` / `D=5`) & `R6` (`R6Ortho`) streaming over `M2-DEC`, plus 67-byte tiny burst
-//!   `T32` (`0..=64 B` variable-length payloads), and first-class multi-tier `STREAM_UEP`
-//!   (`StreamUepEncoder`, `StreamUepDecoder`).
+//! - **v2 Unified Streaming (`StreamV2Encoder`, `StreamV2Decoder`)**: Linear-window `R4` (`D=3` /
+//!   `D=5`) & `R6` (`R6Ortho`) streaming over `M2-DEC`, 67-byte tiny burst `T32` (`0..=64 B`), and
+//!   multi-tier Unequal Error Protection `STREAM_UEP` (`0..=16,383 B` variable-length payloads).
 //!
 //! # Quick Start (v2 R4 Streaming)
 //! ```
-//! use serval::{StreamV2Decoder, StreamV2Encoder, V2Options, WireProfile};
+//! use serval::{StreamV2Decoder, StreamV2Encoder, UepTier, V2Options, WireProfile};
 //!
 //! let opts = V2Options::default_for(WireProfile::V2StreamR4)?
 //!     .with_window(64)
@@ -22,9 +21,9 @@
 //! let mut pkt = vec![0u8; 128];
 //! for seq in 0..8u64 {
 //!     pkt.fill((seq as u8).wrapping_mul(17).wrapping_add(3));
-//!     enc.add_source(seq, &pkt)?;
+//!     enc.add_source(seq, UepTier::High, &pkt)?;
 //!     if seq != 3 {
-//!         dec.add_source(seq, &pkt)?;
+//!         dec.add_source(seq, UepTier::High, &pkt)?;
 //!     }
 //! }
 //! let repair = enc.emit_repair(0)?;
@@ -32,7 +31,8 @@
 //! let recovered = dec.drain_recovered()?;
 //! assert_eq!(recovered.len(), 1);
 //! assert_eq!(recovered[0].0, 3);
-//! assert_eq!(recovered[0].1, vec![(3u8).wrapping_mul(17).wrapping_add(3); 128]);
+//! assert_eq!(recovered[0].1, UepTier::High);
+//! assert_eq!(recovered[0].2, vec![(3u8).wrapping_mul(17).wrapping_add(3); 128]);
 //! # Ok::<(), serval::Error>(())
 //! ```
 
@@ -54,9 +54,8 @@ pub use v1::{
     StreamDecoder, StreamDecoderStats, StreamEncoder,
 };
 pub use v2::{
-    uep_pack_repair_ord, uep_repair_max_wire_bytes, StreamUepDecoder, StreamUepEncoder,
-    StreamV2Decoder, StreamV2Encoder, UepDecoderStats, UepDirective, UepTier, V2CodingLaw, V2Flags,
-    V2Options, WireProfile,
+    pack_uep_repair_ord, repair_max_wire_bytes, StreamV2Decoder, StreamV2Encoder, UepDecoderStats,
+    UepDirective, UepTier, V2CodingLaw, V2Flags, V2Options, WireProfile,
 };
 
 /// Convenience `Result` alias for Serval operations.
@@ -679,6 +678,7 @@ mod tests {
 
             assert!(StreamV2Encoder::workspace_bytes(&opts).expect("enc ws") > 0);
             assert!(StreamV2Decoder::workspace_bytes(&opts).expect("dec ws") > 0);
+            assert_eq!(repair_max_wire_bytes(&opts).expect("max wire"), 192);
 
             let mut enc = StreamV2Encoder::new(&opts).expect("v2 enc");
             let mut dec = StreamV2Decoder::new(&opts).expect("v2 dec");
@@ -690,13 +690,15 @@ mod tests {
             let mut r_ord = 0u64;
 
             for seq in 0..n {
-                enc.add_source(seq, &pkts[seq as usize]).expect("v2 enc add");
+                enc.add_source(seq, UepTier::High, &pkts[seq as usize])
+                    .expect("v2 enc add");
                 if !dropped.contains(&seq) {
                     loop {
-                        match dec.add_source(seq, &pkts[seq as usize]) {
+                        match dec.add_source(seq, UepTier::High, &pkts[seq as usize]) {
                             Ok(()) => break,
                             Err(Error::NeedDrain) => {
-                                for (rs, rd) in dec.drain_recovered().expect("drain") {
+                                for (rs, rt, rd) in dec.drain_recovered().expect("drain") {
+                                    assert_eq!(rt, UepTier::High);
                                     recovered.insert(rs, rd);
                                 }
                             }
@@ -712,14 +714,16 @@ mod tests {
                             match dec.add_repair(r_ord, seq, &wire) {
                                 Ok(()) | Err(Error::DependentRepair) => break,
                                 Err(Error::NeedDrain) => {
-                                    for (rs, rd) in dec.drain_recovered().expect("drain") {
+                                    for (rs, rt, rd) in dec.drain_recovered().expect("drain") {
+                                        assert_eq!(rt, UepTier::High);
                                         recovered.insert(rs, rd);
                                     }
                                 }
                                 Err(e) => panic!("unexpected v2 dec add_repair error: {e}"),
                             }
                         }
-                        for (rs, rd) in dec.drain_recovered().expect("drain") {
+                        for (rs, rt, rd) in dec.drain_recovered().expect("drain") {
+                            assert_eq!(rt, UepTier::High);
                             recovered.insert(rs, rd);
                         }
                         r_ord += 1;
@@ -734,14 +738,16 @@ mod tests {
                     match dec.add_repair(r_ord, n - 1, &wire) {
                         Ok(()) | Err(Error::DependentRepair) => break,
                         Err(Error::NeedDrain) => {
-                            for (rs, rd) in dec.drain_recovered().expect("drain") {
+                            for (rs, rt, rd) in dec.drain_recovered().expect("drain") {
+                                assert_eq!(rt, UepTier::High);
                                 recovered.insert(rs, rd);
                             }
                         }
                         Err(e) => panic!("eos flush failed: {e}"),
                     }
                 }
-                for (rs, rd) in dec.drain_recovered().expect("drain") {
+                for (rs, rt, rd) in dec.drain_recovered().expect("drain") {
+                    assert_eq!(rt, UepTier::High);
                     recovered.insert(rs, rd);
                 }
             }
@@ -756,8 +762,8 @@ mod tests {
             // Verify reset with a new session epoch works cleanly.
             enc.reset(2).expect("v2 enc reset");
             dec.reset(2).expect("v2 dec reset");
-            enc.add_source(0, &pkts[0]).expect("post-reset enc");
-            dec.add_source(0, &pkts[0]).expect("post-reset dec");
+            enc.add_source(0, UepTier::High, &pkts[0]).expect("post-reset enc");
+            dec.add_source(0, UepTier::High, &pkts[0]).expect("post-reset dec");
         }
     }
 
@@ -766,6 +772,7 @@ mod tests {
         let opts = V2Options::default_for(WireProfile::V2StreamT32)
             .expect("t32 default")
             .with_reorder_capacity(32);
+        assert_eq!(repair_max_wire_bytes(&opts).expect("t32 wire"), 67);
         let mut enc = StreamV2Encoder::new(&opts).expect("t32 enc");
         let mut dec = StreamV2Decoder::new(&opts).expect("t32 dec");
 
@@ -788,9 +795,11 @@ mod tests {
         let mut recovered = std::collections::BTreeMap::new();
         let mut r_ord = 0u64;
         for seq in 0..n {
-            enc.add_source(seq, &pkts[seq as usize]).expect("t32 enc add");
+            enc.add_source(seq, UepTier::High, &pkts[seq as usize])
+                .expect("t32 enc add");
             if !dropped.contains(&seq) {
-                dec.add_source(seq, &pkts[seq as usize]).expect("t32 dec add");
+                dec.add_source(seq, UepTier::High, &pkts[seq as usize])
+                    .expect("t32 dec add");
             }
             if seq == 2 || seq == 10 || seq == 24 || seq == n - 1 {
                 for _ in 0..2 {
@@ -800,7 +809,8 @@ mod tests {
                         Ok(()) | Err(Error::DependentRepair) => {}
                         Err(e) => panic!("t32 add_repair error: {e}"),
                     }
-                    for (rs, rd) in dec.drain_recovered().expect("t32 drain") {
+                    for (rs, rt, rd) in dec.drain_recovered().expect("t32 drain") {
+                        assert_eq!(rt, UepTier::High);
                         recovered.insert(rs, rd);
                     }
                     r_ord += 1;
@@ -831,7 +841,9 @@ mod tests {
 
         let pkts: Vec<Vec<u8>> = (0..8u64).map(|s| make_packet(s, 64, 0x44)).collect();
         for s in 0..8u64 {
-            r4_enc.add_source(s, &pkts[s as usize]).expect("enc src");
+            r4_enc
+                .add_source(s, UepTier::High, &pkts[s as usize])
+                .expect("enc src");
         }
         let rep0 = r4_enc.emit_repair(0).expect("rep0");
         let rep1 = r4_enc.emit_repair(1).expect("rep1");
@@ -843,7 +855,9 @@ mod tests {
         );
         for s in 0..7u64 {
             assert_eq!(
-                r4_dec.try_add_source(s, &pkts[s as usize]).expect("try src"),
+                r4_dec
+                    .try_add_source(s, UepTier::High, &pkts[s as usize])
+                    .expect("try src"),
                 IngestOutcome::Accepted
             );
         }
@@ -856,7 +870,8 @@ mod tests {
         let rec = r4_dec.drain_recovered().expect("drain");
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0].0, 7);
-        assert_eq!(rec[0].1, pkts[7]);
+        assert_eq!(rec[0].1, UepTier::High);
+        assert_eq!(rec[0].2, pkts[7]);
 
         // After draining, all 0..7 are known -> rep1 is linearly dependent -> DependentRepair (2)!
         let dep_out = r4_dec.try_add_repair(1, 7, &rep1).expect("try dependent");
@@ -865,7 +880,7 @@ mod tests {
         assert_eq!(dep_out.raw_code(), sys::SERVAL_STATUS_DEPENDENT_REPAIR);
         assert!(Error::DependentRepair.is_informational());
         assert_eq!(
-            r4_dec.try_add_source(0, &pkts[0]).unwrap_err(),
+            r4_dec.try_add_source(0, UepTier::High, &pkts[0]).unwrap_err(),
             Error::DuplicatePacket
         );
     }
@@ -874,25 +889,27 @@ mod tests {
     fn v2_uep_prioritized_recovery_and_errors() {
         assert_eq!(WireProfile::V2StreamUep.name(), "V2_STREAM_UEP");
         assert_eq!(
-            uep_pack_repair_ord(0x8000_0000, UepDirective::Full).unwrap_err(),
+            pack_uep_repair_ord(0x8000_0000, UepDirective::Full).unwrap_err(),
             Error::InvalidArgument
         );
 
         for law in [
+            V2CodingLaw::Default,
             V2CodingLaw::UepGf8NormCauchy,
             V2CodingLaw::Uep3TierEgs,
             V2CodingLaw::UepGf8SrCohort,
         ] {
-            let opts = V2Options::default_uep(law)
+            let opts = V2Options::default_for(WireProfile::V2StreamUep)
                 .expect("uep opts")
+                .with_coding_law(law)
                 .with_window(24)
                 .with_packet_bytes(180)
                 .with_u_cap(12)
                 .with_v_max(24)
                 .with_reorder_capacity(8)
                 .with_session_epoch(0x77);
-            let mut enc = StreamUepEncoder::new(&opts).expect("uep enc");
-            let mut dec = StreamUepDecoder::new(&opts).expect("uep dec");
+            let mut enc = StreamV2Encoder::new(&opts).expect("uep enc");
+            let mut dec = StreamV2Decoder::new(&opts).expect("uep dec");
 
             let tiers = [
                 UepTier::High,
@@ -922,10 +939,9 @@ mod tests {
 
             if law != V2CodingLaw::UepGf8SrCohort {
                 for r in 0..2u32 {
-                    let wire = enc
-                        .emit_repair(r, UepDirective::HighOnly)
-                        .expect("emit high_only");
-                    dec.add_repair(r, 5, &wire).expect("add high_only");
+                    let ord = pack_uep_repair_ord(r, UepDirective::HighOnly).expect("pack h");
+                    let wire = enc.emit_repair(ord).expect("emit high_only");
+                    dec.add_repair(u64::from(r), 5, &wire).expect("add high_only");
                 }
                 let early = dec.drain_recovered().expect("drain early");
                 assert_eq!(early.len(), 2);
@@ -936,8 +952,9 @@ mod tests {
                 }
 
                 for r in 2..4u32 {
-                    let wire = enc.emit_repair(r, UepDirective::Full).expect("emit full");
-                    dec.add_repair(r, 5, &wire).expect("add full");
+                    let ord = pack_uep_repair_ord(r, UepDirective::Full).expect("pack full");
+                    let wire = enc.emit_repair(ord).expect("emit full");
+                    dec.add_repair(u64::from(r), 5, &wire).expect("add full");
                 }
                 let late = dec.drain_recovered().expect("drain late");
                 assert_eq!(late.len(), 2);
@@ -949,8 +966,9 @@ mod tests {
             } else {
                 let mut got = std::collections::BTreeMap::new();
                 for r in 0..4u32 {
-                    let wire = enc.emit_repair(r, UepDirective::Full).expect("sr4 emit");
-                    dec.add_repair(r, 5, &wire).expect("sr4 add");
+                    let ord = pack_uep_repair_ord(r, UepDirective::Full).expect("sr4 pack");
+                    let wire = enc.emit_repair(ord).expect("sr4 emit");
+                    dec.add_repair(u64::from(r), 5, &wire).expect("sr4 add");
                     for (sq, tr, pl) in dec.drain_recovered().expect("sr4 drain") {
                         got.insert(sq, (tr, pl));
                     }
@@ -964,7 +982,7 @@ mod tests {
                 }
             }
 
-            let st = dec.stats().expect("uep stats");
+            let st = dec.uep_stats().expect("uep stats");
             assert_eq!(st.total_recoveries, 4);
             assert_eq!(
                 enc.add_source(6, UepTier::High, &[0u8; 181]).unwrap_err(),
@@ -975,29 +993,63 @@ mod tests {
 
     #[test]
     fn v2_uep_tier_flags_and_sr6_selector() {
-        // PUB-P2-7: Typed UEP constructors require UEP_SEPARATE_TIER and reject untiered/prefix-tier.
-        let untiered = V2Options::default_for(WireProfile::V2StreamUep).expect("untiered opts");
-        assert_eq!(StreamUepEncoder::new(&untiered).unwrap_err(), Error::InvalidArgument);
-        assert_eq!(StreamUepDecoder::new(&untiered).unwrap_err(), Error::InvalidArgument);
-        let _gen_enc = StreamV2Encoder::new(&untiered).expect("generic untiered uep");
+        // Option A: Non-UEP profiles reject non-High tiers and uep_stats() fail-closed.
+        for prof in [WireProfile::V2StreamR4, WireProfile::V2StreamT32] {
+            let mut o = V2Options::default_for(prof).expect("opts");
+            if prof == WireProfile::V2StreamR4 {
+                o = o.with_packet_bytes(64);
+            }
+            let mut pe = StreamV2Encoder::new(&o).expect("enc");
+            let mut pd = StreamV2Decoder::new(&o).expect("dec");
+            assert_eq!(
+                pe.add_source(0, UepTier::Low, &[0u8; 64]).unwrap_err(),
+                Error::InvalidArgument
+            );
+            assert_eq!(
+                pd.add_source(0, UepTier::Mid, &[0u8; 64]).unwrap_err(),
+                Error::InvalidArgument
+            );
+            assert_eq!(pd.uep_stats().unwrap_err(), Error::InvalidArgument);
+        }
 
-        let stripped = V2Options::default_uep(V2CodingLaw::UepGf8NormCauchy)
-            .expect("uep opts")
-            .with_flags(V2Flags::UEP_STRICT_KNOWN_CHECK);
-        assert_eq!(StreamUepEncoder::new(&stripped).unwrap_err(), Error::InvalidArgument);
-        assert_eq!(StreamUepDecoder::new(&stripped).unwrap_err(), Error::InvalidArgument);
+        // Option A: Legacy UEP flags (1<<6, 1<<8) are rejected fail-closed; STRICT_KNOWN_CHECK is accepted.
+        for raw_flag in [1u32 << 6, 1u32 << 8] {
+            let bad = V2Options::default_for(WireProfile::V2StreamUep)
+                .expect("uep opts")
+                .with_flags(V2Flags(raw_flag));
+            assert_eq!(StreamV2Encoder::new(&bad).unwrap_err(), Error::InvalidArgument);
+            assert_eq!(StreamV2Decoder::new(&bad).unwrap_err(), Error::InvalidArgument);
+        }
 
-        let strict = V2Options::default_uep(V2CodingLaw::UepGf8NormCauchy)
+        let strict = V2Options::default_for(WireProfile::V2StreamUep)
             .expect("uep opts")
             .with_flags_added(V2Flags::UEP_STRICT_KNOWN_CHECK);
-        assert!(strict.flags().contains(V2Flags::UEP_SEPARATE_TIER));
-        assert!(strict.flags().contains(V2Flags::UEP_STRICT_KNOWN_CHECK));
+        assert_eq!(strict.flags(), V2Flags::UEP_STRICT_KNOWN_CHECK);
         assert_eq!(strict.with_uep_sr_degree(6).unwrap_err(), Error::InvalidArgument);
-        let _strict_enc = StreamUepEncoder::new(&strict).expect("strict separate-tier enc");
+        let _strict_enc = StreamV2Encoder::new(&strict).expect("strict enc");
+
+        // Interop: V2CodingLaw::Default on V2StreamUep is wire-identical to UepGf8NormCauchy.
+        let def_opts = V2Options::default_for(WireProfile::V2StreamUep)
+            .expect("def opts")
+            .with_window(24)
+            .with_packet_bytes(160);
+        let nc_opts = def_opts.with_coding_law(V2CodingLaw::UepGf8NormCauchy);
+        let mut e_def = StreamV2Encoder::new(&def_opts).expect("e_def");
+        let mut d_nc = StreamV2Decoder::new(&nc_opts).expect("d_nc");
+        let p0 = make_packet(0, 77, 0xC1);
+        let p1 = make_packet(1, 123, 0xC2);
+        e_def.add_source(0, UepTier::High, &p0).expect("e0");
+        e_def.add_source(1, UepTier::Low, &p1).expect("e1");
+        d_nc.add_source(1, UepTier::Low, &p1).expect("d1");
+        let ord_h = pack_uep_repair_ord(0, UepDirective::HighOnly).expect("pack h");
+        let w0 = e_def.emit_repair(ord_h).expect("emit");
+        d_nc.add_repair(0, 1, &w0).expect("add");
+        assert_eq!(d_nc.drain_recovered().expect("drain"), vec![(0, UepTier::High, p0)]);
 
         // PUB-P2-8: SR4 vs SR6 selection via with_uep_sr_degree independent of u_cap.
-        let sr4_base = V2Options::default_uep(V2CodingLaw::UepGf8SrCohort)
+        let sr4_base = V2Options::default_for(WireProfile::V2StreamUep)
             .expect("sr opts")
+            .with_coding_law(V2CodingLaw::UepGf8SrCohort)
             .with_window(24)
             .with_packet_bytes(160);
         assert_eq!(sr4_base.with_uep_sr_degree(5).unwrap_err(), Error::InvalidArgument);
@@ -1018,8 +1070,8 @@ mod tests {
                 > StreamV2Encoder::workspace_bytes(&sr4_opts).expect("ws4")
         );
 
-        let mut enc6 = StreamUepEncoder::new(&sr6_opts).expect("sr6 enc");
-        let mut dec6 = StreamUepDecoder::new(&sr6_opts).expect("sr6 dec");
+        let mut enc6 = StreamV2Encoder::new(&sr6_opts).expect("sr6 enc");
+        let mut dec6 = StreamV2Decoder::new(&sr6_opts).expect("sr6 dec");
         let dropped = [0u64, 1, 3, 4, 6, 8];
         let pkts: Vec<Vec<u8>> = (0..10u64)
             .map(|s| make_packet(s, 100 + (s as usize) * 5, 0xB0u64 + s))
@@ -1033,8 +1085,9 @@ mod tests {
         }
         let mut got = std::collections::BTreeMap::new();
         for r in 0..6u32 {
-            let wire = enc6.emit_repair(r, UepDirective::Full).expect("sr6 emit");
-            dec6.add_repair(r, 9, &wire).expect("sr6 add repair");
+            let ord = pack_uep_repair_ord(r, UepDirective::Full).expect("sr6 pack");
+            let wire = enc6.emit_repair(ord).expect("sr6 emit");
+            dec6.add_repair(u64::from(r), 9, &wire).expect("sr6 add repair");
             for (sq, _tr, pl) in dec6.drain_recovered().expect("sr6 drain") {
                 got.insert(sq, pl);
             }
