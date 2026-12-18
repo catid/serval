@@ -853,15 +853,26 @@ def audit_shared_library(
         ver_info = run_cmd(["readelf", "-V", "-W", str(so_path)])
         in_verdef = False
         has_serval_verdef = False
+        bad_verdefs: List[str] = []
         for vline in ver_info.splitlines():
             sline = vline.strip()
             if sline.startswith("Version ") and " section " in sline:
                 in_verdef = ".gnu.version_d" in sline
                 continue
-            if in_verdef and re.search(r"\bName:\s+SERVAL_1\.0\b", sline):
-                has_serval_verdef = True
-        if not has_serval_verdef:
-            errors.append(f"{so_path.name}: missing .gnu.version_d SERVAL_1.0 version definition")
+            if in_verdef:
+                m_name = re.search(r"\bName:\s+(\S+)", sline)
+                if m_name:
+                    vname = m_name.group(1)
+                    is_base = bool(re.search(r"\bFlags:\s+BASE\b", sline))
+                    if vname == "SERVAL_1.0" and not is_base:
+                        has_serval_verdef = True
+                    elif not is_base:
+                        bad_verdefs.append(vname)
+        if not has_serval_verdef or bad_verdefs:
+            errors.append(
+                f"{so_path.name}: invalid .gnu.version_d version definitions "
+                f"(has_SERVAL_1.0={has_serval_verdef}, unexpected={bad_verdefs})"
+            )
         dynsyms = run_cmd(["readelf", "--dyn-syms", "-W", str(so_path)])
         versioned_serval: List[str] = []
         bad_ver_serval: List[str] = []

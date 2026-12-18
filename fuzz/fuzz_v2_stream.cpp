@@ -611,28 +611,48 @@ void fuzz_uep(FuzzReader& r) {
                 drain_dec();
             }
         } else if (kind == 5u) {
-            // [R42-P1-6 / P1-8] (a) Exact per-field tier_off (GF8=18, GF16=17, GF32=16+2*(body_b/4)) +
-            // (b) Deterministic 2-erasure post-rejection recovery & delivery assertion when oracle is clean!
-            if (!injected_corruption && dec_opts.u_cap >= 2u && dec_opts.v_max >= 4u &&
-                (!has_dec_frontier || next_src_seq <= dec_frontier + w)) {
+            // [R43-P1-3 / R42-P1-6] Run deterministic 2-erasure {m0, m1} corrupted-repair rejection +
+            // clean follow-up recovery & delivery check on an isolated clean decoder fixture (with verified
+            // step-by-step frontier & prefill admissions so legal W=16, reorder=0 jumps or saturated live
+            // pivots never cause a false abort!).
+            if (dec_opts.u_cap >= 2u && dec_opts.v_max >= 4u) {
+                serval_v2_options_t chk_opts = dec_opts;
+                chk_opts.session_epoch = cur_epoch;
+                size_t chk_ws_b = 0u;
+                if (serval_stream_v2_decoder_workspace_bytes(&chk_opts, &chk_ws_b) != SERVAL_STATUS_OK) {
+                    std::abort();
+                }
+                std::vector<uint8_t> chk_ws(chk_ws_b + 64u, 0u);
+                void* chk_ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(chk_ws.data()) + 63u) & ~uintptr_t{63u});
+                serval_stream_v2_decoder_t* chk_dec = nullptr;
+                if (serval_stream_v2_decoder_create(&chk_opts, chk_ptr, chk_ws_b, &chk_dec) != SERVAL_STATUS_OK) {
+                    std::abort();
+                }
+
+                // Walk frontier cleanly in <= w steps up to win_base, then prefill [win_base, next_src_seq)
                 const uint64_t win_base = (next_src_seq > w) ? (next_src_seq - w) : 0u;
-                for (uint64_t ps = win_base; ps < next_src_seq; ++ps) {
-                    if (known_in_dec.find(ps) == known_in_dec.end()) {
-                        const auto it = truth.find(ps);
-                        if (it != truth.end()) {
-                            serval_status_t pst = serval_stream_v2_decoder_add_source(
-                                dec, ps, it->second.data(), it->second.size());
-                            if (pst == SERVAL_STATUS_NEED_DRAIN) {
-                                drain_dec();
-                                pst = serval_stream_v2_decoder_add_source(
-                                    dec, ps, it->second.data(), it->second.size());
-                            }
-                            if (pst == SERVAL_STATUS_OK) note_dec_known(ps, true);
-                            drain_dec();
-                        }
+                bool prefill_ok = true;
+                for (uint64_t anchor = 0u; anchor < win_base; anchor += w) {
+                    const auto it = truth.find(anchor);
+                    if (it == truth.end() ||
+                        serval_stream_v2_decoder_add_source(
+                            chk_dec, anchor, it->second.data(), it->second.size()) != SERVAL_STATUS_OK) {
+                        prefill_ok = false;
+                        break;
                     }
                 }
-                reorder_q.clear();
+                for (uint64_t ps = win_base; prefill_ok && ps < next_src_seq; ++ps) {
+                    const auto it = truth.find(ps);
+                    if (it == truth.end() ||
+                        serval_stream_v2_decoder_add_source(
+                            chk_dec, ps, it->second.data(), it->second.size()) != SERVAL_STATUS_OK) {
+                        prefill_ok = false;
+                        break;
+                    }
+                }
+                if (!prefill_ok) {
+                    std::abort();
+                }
 
                 const uint64_t m0 = next_src_seq++;
                 const uint64_t m1 = next_src_seq++;
@@ -663,14 +683,10 @@ void fuzz_uep(FuzzReader& r) {
                     l0 <= 16u) {
                     std::abort();
                 }
-                serval_status_t st0 = serval_stream_v2_decoder_add_repair(dec, r0_ord, m1, w0_clean.data(), l0);
-                if (st0 == SERVAL_STATUS_NEED_DRAIN) {
-                    drain_dec();
-                    st0 = serval_stream_v2_decoder_add_repair(dec, r0_ord, m1, w0_clean.data(), l0);
-                }
-                if (st0 != SERVAL_STATUS_OK) std::abort();
-                note_dec_frontier(m1);
 
+                if (serval_stream_v2_decoder_add_repair(chk_dec, r0_ord, m1, w0_clean.data(), l0) != SERVAL_STATUS_OK) {
+                    std::abort();
+                }
                 w0_bad = w0_clean;
                 const size_t body0 = l0 - 16u;
                 if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) {
@@ -683,85 +699,131 @@ void fuzz_uep(FuzzReader& r) {
                 } else {
                     w0_bad[16u] ^= 0x5Au;
                 }
-                if (serval_stream_v2_decoder_add_repair(dec, r0_ord, m1, w0_bad.data(), l0) !=
+                if (serval_stream_v2_decoder_add_repair(chk_dec, r0_ord, m1, w0_bad.data(), l0) !=
                     SERVAL_STATUS_INCONSISTENT_EQUATION) {
                     std::abort();
                 }
-                drain_dec();
-                if (known_in_dec.count(m0) != 0u || known_in_dec.count(m1) != 0u) {
+                uint64_t cseq = 0u;
+                size_t clen = 0u;
+                if (serval_stream_v2_decoder_pop_recovered(chk_dec, &cseq, out.data(), out.size(), &clen) !=
+                    SERVAL_STATUS_NEED_MORE_PACKETS) {
                     std::abort();
                 }
-
-                serval_status_t st1 = serval_stream_v2_decoder_add_repair(dec, r1_ord, m1, w1_clean.data(), l1);
-                if (st1 == SERVAL_STATUS_NEED_DRAIN) {
-                    drain_dec();
-                    st1 = serval_stream_v2_decoder_add_repair(dec, r1_ord, m1, w1_clean.data(), l1);
-                }
-                if (st1 == SERVAL_STATUS_NEED_DRAIN) {
-                    drain_dec();
-                } else if (st1 != SERVAL_STATUS_OK) {
+                if (serval_stream_v2_decoder_add_repair(chk_dec, r1_ord, m1, w1_clean.data(), l1) != SERVAL_STATUS_OK) {
                     std::abort();
                 }
-                drain_dec();
-                if (known_in_dec.count(m0) != 1u || known_in_dec.count(m1) != 1u) {
+                uint32_t rec_mask = 0u;
+                while (serval_stream_v2_decoder_pop_recovered(
+                           chk_dec, &cseq, out.data(), out.size(), &clen) == SERVAL_STATUS_OK) {
+                    const auto it = truth.find(cseq);
+                    if (it == truth.end() || it->second.size() != clen ||
+                        std::memcmp(it->second.data(), out.data(), clen) != 0) {
+                        std::abort();
+                    }
+                    if (cseq == m0) rec_mask |= 1u;
+                    if (cseq == m1) rec_mask |= 2u;
+                }
+                if (rec_mask != 3u) {
                     std::abort();
                 }
-                continue;
+                serval_stream_v2_decoder_destroy(chk_dec);
             }
 
+            // [R43-P2-3] Live-decoder controlled dependent-equation (`n_unk == 0`, `custom_span = 1`) mutation across
+            // ALL fields (`GF8`, `GF16`, `GF32`) with guaranteed `INCONSISTENT_EQUATION` rejection & intact shadow oracle!
             if (next_src_seq == 0u) continue;
-            const uint32_t ord = next_rep_ord++;
-            const uint64_t rep_ord = static_cast<uint64_t>(ord) | (3ULL << 56u);
-            size_t wbytes = 0u;
-            if (serval_stream_v2_encoder_emit_repair(enc, rep_ord, wire.data(), wire.size(), &wbytes) ==
-                    SERVAL_STATUS_OK &&
-                wbytes > 18u) {
-                const uint8_t flip = static_cast<uint8_t>(0x40u | (1u + (r.u8() % 63u)));
-                const size_t body_b = wbytes - 16u;
-                bool rejectable_flip = false;
-                if (s_max <= 255u && is_gf8) {
-                    wire[17] ^= flip;
-                    rejectable_flip = true;
-                } else if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) {
-                    const size_t tier_off = is_gf8
-                                                ? 18u
-                                                : ((law == SERVAL_V2_LAW_UEP_GF16_CAUCHY) ? 17u
-                                                                                          : (16u + 2u * (body_b / 4u)));
-                    if (tier_off < wbytes) {
-                        wire[tier_off] ^= 0xFCu;
-                        rejectable_flip = is_gf8;
-                    }
-                }
-                if (!rejectable_flip) {
-                    injected_corruption = true;
-                    wire[16u + (r.u16() % body_b)] ^= flip;
-                }
-                const uint64_t ns = next_src_seq - 1u;
-                serval_status_t dst = serval_stream_v2_decoder_add_repair(dec, rep_ord, ns, wire.data(), wbytes);
-                if (dst == SERVAL_STATUS_NEED_DRAIN) {
-                    drain_dec();
-                    dst = serval_stream_v2_decoder_add_repair(dec, rep_ord, ns, wire.data(), wbytes);
-                }
-                if (dst == SERVAL_STATUS_OK) {
-                    injected_corruption = true;
-                    note_dec_frontier(ns);
-                }
-                drain_dec();
-
-                for (uint32_t fu = 0u; fu < 2u; ++fu) {
-                    const uint64_t clean_ord = static_cast<uint64_t>(next_rep_ord++) | (3ULL << 56u);
-                    size_t cw = 0u;
-                    if (serval_stream_v2_encoder_emit_repair(enc, clean_ord, wire.data(), wire.size(), &cw) ==
-                        SERVAL_STATUS_OK) {
-                        serval_status_t cst = serval_stream_v2_decoder_add_repair(dec, clean_ord, ns, wire.data(), cw);
-                        if (cst == SERVAL_STATUS_NEED_DRAIN) {
-                            drain_dec();
-                            cst = serval_stream_v2_decoder_add_repair(dec, clean_ord, ns, wire.data(), cw);
-                        }
-                        if (cst == SERVAL_STATUS_OK || cst == SERVAL_STATUS_DEPENDENT_REPAIR) {
-                            note_dec_frontier(ns);
-                        }
+            const uint64_t ns = next_src_seq - 1u;
+            const uint64_t max_jump = static_cast<uint64_t>(w) + 2ULL * dec_opts.reorder_capacity;
+            if (!has_dec_frontier || (ns > dec_frontier && (ns - dec_frontier) > max_jump)) {
+                uint64_t walk = has_dec_frontier ? dec_frontier : 0u;
+                while (walk < ns) {
+                    const uint64_t nxt = std::min<uint64_t>(ns, walk + w);
+                    const auto it_w = truth.find(nxt);
+                    if (it_w == truth.end()) break;
+                    serval_status_t wst =
+                        serval_stream_v2_decoder_add_source(dec, nxt, it_w->second.data(), it_w->second.size());
+                    if (wst == SERVAL_STATUS_NEED_DRAIN) {
                         drain_dec();
+                        wst = serval_stream_v2_decoder_add_source(dec, nxt, it_w->second.data(), it_w->second.size());
+                    }
+                    if (wst == SERVAL_STATUS_OK || wst == SERVAL_STATUS_DUPLICATE_PACKET) {
+                        note_dec_known(nxt, wst == SERVAL_STATUS_OK);
+                    }
+                    drain_dec();
+                    if (nxt == walk) break;
+                    walk = nxt;
+                }
+            }
+            if (known_in_dec.find(ns) == known_in_dec.end()) {
+                const auto it_ns = truth.find(ns);
+                if (it_ns != truth.end()) {
+                    serval_status_t nst =
+                        serval_stream_v2_decoder_add_source(dec, ns, it_ns->second.data(), it_ns->second.size());
+                    if (nst == SERVAL_STATUS_NEED_DRAIN) {
+                        drain_dec();
+                        nst = serval_stream_v2_decoder_add_source(dec, ns, it_ns->second.data(), it_ns->second.size());
+                    }
+                    if (nst == SERVAL_STATUS_OK || nst == SERVAL_STATUS_DUPLICATE_PACKET) {
+                        note_dec_known(ns, nst == SERVAL_STATUS_OK);
+                    }
+                    drain_dec();
+                }
+            }
+            if (known_in_dec.find(ns) != known_in_dec.end()) {
+                if (is_gf8) {
+                    next_rep_ord = ((next_rep_ord + 14u) / 15u) * 15u;
+                }
+                const uint32_t ord = next_rep_ord++;
+                const uint64_t rep_ord = static_cast<uint64_t>(ord) | (3ULL << 56u) | (1ULL << 48u);
+                size_t wbytes = 0u;
+                if (serval_stream_v2_encoder_emit_repair(enc, rep_ord, wire.data(), wire.size(), &wbytes) ==
+                        SERVAL_STATUS_OK &&
+                    wbytes > 16u) {
+                    const uint8_t flip = static_cast<uint8_t>(0x40u | (1u + (r.u8() % 63u)));
+                    const size_t body_b = wbytes - 16u;
+                    if (s_max <= 255u) {
+                        const size_t len_hi_off =
+                            is_gf8 ? 17u
+                                   : ((law == SERVAL_V2_LAW_UEP_GF16_CAUCHY) ? (16u + (body_b / 2u))
+                                                                             : (16u + (body_b / 4u)));
+                        wire[std::min(len_hi_off, wbytes - 1u)] ^= flip;
+                    } else if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) {
+                        const size_t tier_off =
+                            is_gf8 ? 18u
+                                   : ((law == SERVAL_V2_LAW_UEP_GF16_CAUCHY) ? 17u : (16u + 2u * (body_b / 4u)));
+                        wire[std::min(tier_off, wbytes - 1u)] ^= 0xFCu;
+                    } else {
+                        wire[16u + (r.u16() % body_b)] ^= flip;
+                    }
+                    const uint64_t stripped_ord = rep_ord & 0x7FFFFFFFULL;
+                    serval_status_t dst =
+                        serval_stream_v2_decoder_add_repair(dec, stripped_ord, ns, wire.data(), wbytes);
+                    if (dst == SERVAL_STATUS_NEED_DRAIN) {
+                        drain_dec();
+                        dst = serval_stream_v2_decoder_add_repair(dec, stripped_ord, ns, wire.data(), wbytes);
+                    }
+                    if (!injected_corruption && dst != SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                        std::abort();
+                    }
+                    drain_dec();
+
+                    for (uint32_t fu = 0u; fu < 2u; ++fu) {
+                        const uint64_t clean_ord = static_cast<uint64_t>(next_rep_ord++) | (3ULL << 56u);
+                        size_t cw = 0u;
+                        if (serval_stream_v2_encoder_emit_repair(enc, clean_ord, wire.data(), wire.size(), &cw) ==
+                            SERVAL_STATUS_OK) {
+                            serval_status_t cst =
+                                serval_stream_v2_decoder_add_repair(dec, clean_ord & 0x7FFFFFFFULL, ns, wire.data(), cw);
+                            if (cst == SERVAL_STATUS_NEED_DRAIN) {
+                                drain_dec();
+                                cst = serval_stream_v2_decoder_add_repair(
+                                    dec, clean_ord & 0x7FFFFFFFULL, ns, wire.data(), cw);
+                            }
+                            if (cst == SERVAL_STATUS_OK || cst == SERVAL_STATUS_DEPENDENT_REPAIR) {
+                                note_dec_frontier(ns);
+                            }
+                            drain_dec();
+                        }
                     }
                 }
             }

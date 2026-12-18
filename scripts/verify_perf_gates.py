@@ -64,14 +64,198 @@ DEFAULT_RODATA_MAX_BYTES = 320_000
 DEFAULT_MAX_INSN_DRIFT_PCT = 0.5
 DEFAULT_AB_MAX_REGRESSION_PCT = 2.0
 
+# Complete per-schema metric registries across ALL 15 canonical results/*.csv files (incl. serval_montecarlo.csv):
+#   - CANONICAL_CSV_SPECS defines (fname, key_cols, req_cols, tput_cols) [higher-is-better]
+#   - CANONICAL_CSV_LATENCY_COLS defines lower-is-better latency/cycle/workspace/RAM columns
+#   - CANONICAL_CSV_COND_ZERO_COLS enumerates historical multi-mode columns that legitimately store exact +0.0
+#     when a sub-mode is inactive/infeasible/skipped (while ALWAYS rejecting -0.0, < 0, NaN, Inf, and enforcing
+#     directional regression checks on every positive baseline cell and exact 0.0 parity on inactive cells).
+#   - CANONICAL_CSV_META_COLS enumerates non-metric metadata/count columns so --self-test mechanically verifies
+#     100% column accounting (key_cols | meta_cols | tput_cols | lat_cols == CSV header) on every canonical CSV!
 CANONICAL_CSV_LATENCY_COLS: Dict[str, Tuple[str, ...]] = {
     "serval_v2_benchmarks.csv": (
+        "enc_p50_us",
+        "dec_p50_us",
+        "dec_p99_us",
+        "dec_cyc_per_pkt",
         "combined_ns",
         "emit_p50_ns",
+        "emit_p99_ns",
         "add_src_p50_ns",
         "add_rep_p50_ns",
         "dec_rep_p50_ns",
+        "ws_bytes",
+        "enc_ws",
+        "dec_ws",
+        "logical_ram_bytes",
+        "ram_ratio",
     ),
+    "serval_stream_m2_progressive.csv": (
+        "reset_p50_us",
+        "add_src_p50_us",
+        "add_src_p99_us",
+        "add_src_p999_us",
+        "emit_rep_p50_us",
+        "emit_rep_p99_us",
+        "emit_rep_p999_us",
+        "staggered_first_rec_p50_us",
+        "staggered_first_rec_p99_us",
+        "e1_first_rec_p50_us",
+        "e1_first_rec_p99_us",
+    ),
+    "serval_stream_m2_bursts.csv": (
+        "burst_rec_p50_us",
+        "burst_rec_p99_us",
+    ),
+    "serval_mode2_vs_cauchy.csv": (
+        "repair_emit_p50_us",
+        "repair_emit_p99_us",
+        "burst_rec_p50_us",
+        "burst_rec_p99_us",
+        "cauchy_rep_p50_us",
+        "cauchy_rep_p99_us",
+    ),
+    "serval_stream_m1_recovery.csv": (
+        "dec_p50_us",
+        "dec_p99_us",
+    ),
+    "serval_stream_m1_repair_gen.csv": (
+        "seq_single_us_per_sym",
+        "seq_batch_us_per_sym",
+        "rand_single_us_per_sym",
+    ),
+    "serval_stream_m1_setup.csv": (
+        "reset_p50_us",
+        "bulk_p50_us",
+        "bulk_p99_us",
+        "prog_add_p50_us",
+        "prog_add_p99_us",
+        "prog_add_p999_us",
+        "prog_post_last_p50_us",
+        "prog_post_last_p99_us",
+        "prog_total_p50_us",
+    ),
+    "serval_ttfr.csv": (
+        "stream_post_last_p50_us",
+        "stream_post_last_p99_us",
+        "stream_total_p50_us",
+        "bulk_ttfr_p50_us",
+        "bulk_ttfr_p99_us",
+    ),
+    "serval_diode.csv": (
+        "setup_us",
+        "rebase_us",
+        "p50_us",
+        "p99_us",
+        "batch_p50_us",
+        "batch_p95_us",
+        "batch_p99_us",
+        "batch_p999_us",
+        "batch_max_us",
+        "cold_first_batch_us",
+    ),
+    "serval_horizon.csv": (
+        "decode_us_p50",
+        "decode_us_p99",
+    ),
+    "serval_mode1_scaling.csv": (
+        "setup_us_p50",
+        "encode_us_p50",
+        "encode_us_p99",
+        "decode_us_p50",
+        "decode_us_p99",
+    ),
+    "next_wave_highlights.csv": (
+        "median_us",
+        "p10_us",
+        "p90_us",
+        "virtual_bytes",
+        "resident_bytes",
+    ),
+    "serval_montecarlo.csv": (
+        "wall_ms",
+    ),
+}
+
+# wave_d_r2_highlights.csv secondary_metric is throughput (GB/s) on {"7.5a", "F3-Alt"} and latency/overhead% on all others
+WAVE_D_SECONDARY_TPUT_FEATURES = frozenset({"7.5a", "F3-Alt"})
+
+CANONICAL_CSV_COND_ZERO_COLS: Dict[str, Tuple[str, ...]] = {
+    "serval_mode2_vs_cauchy.csv": (
+        "encode_mpps",
+        "encode_gbps",
+        "decode_gbps",
+        "cauchy_enc_gbps",
+        "enc_speedup_vs_cauchy",
+        "rep_p99_speedup_vs_cauchy",
+        "repair_emit_p50_us",
+        "repair_emit_p99_us",
+        "burst_rec_p50_us",
+        "burst_rec_p99_us",
+        "cauchy_rep_p50_us",
+        "cauchy_rep_p99_us",
+    ),
+    "serval_stream_m1_setup.csv": (
+        "prog_total_gbps",
+        "prog_add_p50_us",
+        "prog_add_p99_us",
+        "prog_add_p999_us",
+        "prog_post_last_p50_us",
+        "prog_post_last_p99_us",
+        "prog_total_p50_us",
+    ),
+    "serval_diode.csv": (
+        "setup_us",
+        "rebase_us",
+        "cold_first_batch_us",
+    ),
+    "serval_mode1_scaling.csv": (
+        "encode_gbps",
+        "decode_gbps",
+        "setup_us_p50",
+        "encode_us_p50",
+        "encode_us_p99",
+        "decode_us_p50",
+        "decode_us_p99",
+    ),
+    "next_wave_highlights.csv": (
+        "encode_gbps",
+        "decode_gbps",
+        "throughput_metric",
+        "median_us",
+        "p10_us",
+        "p90_us",
+        "virtual_bytes",
+        "resident_bytes",
+    ),
+}
+
+CANONICAL_CSV_META_COLS: Dict[str, Tuple[str, ...]] = {
+    "serval_v2_benchmarks.csv": ("verified",),
+    "serval_stream_m2_progressive.csv": ("staggered_e", "verified"),
+    "serval_stream_m2_bursts.csv": ("status", "verified", "notes"),
+    "serval_mode2_vs_cauchy.csv": (
+        "status",
+        "verified",
+        "num_source_pkts",
+        "num_repair_pkts",
+        "recovered_pkts",
+        "per_worker_source_pkts",
+        "per_worker_repair_pkts",
+        "per_worker_recovered_pkts",
+        "notes",
+    ),
+    "serval_stream_m1_recovery.csv": ("tier", "regime", "verified"),
+    "serval_stream_m1_repair_gen.csv": ("start_coord", "tier", "batch_count", "fresh_count", "verified"),
+    "serval_stream_m1_setup.csv": ("file_bytes", "verified"),
+    "serval_ttfr.csv": ("verified",),
+    "serval_diode.csv": ("status", "tier", "regime", "verified", "timed_batches", "epoch_rebase_batches", "notes"),
+    "serval_horizon.csv": ("tier", "regime", "verified"),
+    "serval_mode1_scaling.csv": ("horizon_start_id", "status", "tier", "regime", "samples", "verified", "notes"),
+    "serval_scalar_portability.csv": ("verified",),
+    "next_wave_highlights.csv": ("status", "verified", "notes"),
+    "wave_d_r2_highlights.csv": ("secondary_metric", "verified", "details_json"),
+    "serval_montecarlo.csv": ("trials", "fail_at_K", "verified_trials"),
 }
 
 CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = (
@@ -84,8 +268,8 @@ CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[st
     (
         "serval_stream_m2_progressive.csv",
         ("isa", "W", "S", "repair_rate_pct", "output_copy_mode"),
-        ("isa", "W", "S", "repair_rate_pct", "add_src_gbps", "emit_rep_gbps", "uniform_dec_gbps", "verified"),
-        ("add_src_gbps", "emit_rep_gbps", "uniform_dec_gbps", "staggered_dec_gbps"),
+        ("isa", "W", "S", "repair_rate_pct", "add_src_gbps", "emit_rep_mpps", "emit_rep_gbps", "uniform_dec_gbps", "verified"),
+        ("add_src_gbps", "emit_rep_mpps", "emit_rep_gbps", "uniform_dec_gbps", "staggered_dec_gbps"),
     ),
     (
         "serval_stream_m2_bursts.csv",
@@ -96,8 +280,8 @@ CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[st
     (
         "serval_mode2_vs_cauchy.csv",
         ("isa", "threads", "W", "S", "repair_rate_pct", "loss_pattern", "loss_param", "placement", "output_copy_mode"),
-        ("isa", "threads", "W", "S", "encode_gbps", "decode_gbps", "verified"),
-        ("encode_gbps", "decode_gbps"),
+        ("isa", "threads", "W", "S", "encode_mpps", "encode_gbps", "decode_gbps", "verified"),
+        ("encode_mpps", "encode_gbps", "decode_gbps", "cauchy_enc_gbps", "enc_speedup_vs_cauchy", "rep_p99_speedup_vs_cauchy"),
     ),
     (
         "serval_stream_m1_recovery.csv",
@@ -109,7 +293,7 @@ CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[st
         "serval_stream_m1_repair_gen.csv",
         ("isa", "K", "S", "tier_label"),
         ("isa", "K", "S", "tier_label", "seq_single_gbps", "seq_batch_gbps", "verified"),
-        ("seq_single_gbps", "seq_batch_gbps", "rand_single_gbps"),
+        ("seq_single_mpps", "seq_single_gbps", "seq_batch_mpps", "seq_batch_gbps", "rand_single_mpps", "rand_single_gbps"),
     ),
     (
         "serval_stream_m1_setup.csv",
@@ -126,14 +310,20 @@ CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[st
     (
         "serval_diode.csv",
         ("isa", "role", "threads", "scale_mode", "K", "S", "scenario", "start_coord", "batch_or_e0", "placement"),
-        ("isa", "role", "threads", "K", "S", "steady_gbps", "sustained_gbps", "verified"),
-        ("steady_gbps", "sustained_gbps"),
+        ("isa", "role", "threads", "K", "S", "steady_gbps", "sustained_gbps", "epoch_payload_gbps", "verified"),
+        ("steady_gbps", "sustained_gbps", "epoch_payload_gbps"),
     ),
     (
         "serval_horizon.csv",
         ("isa", "kind", "K", "S", "loss_pct", "e0", "max_packet_id"),
         ("isa", "kind", "K", "S", "decode_gbps", "verified"),
         ("decode_gbps",),
+    ),
+    (
+        "serval_mode1_scaling.csv",
+        ("isa", "threads", "scale_mode", "K", "S", "loss_pct", "horizon_start_id"),
+        ("isa", "threads", "K", "S", "loss_pct", "encode_gbps", "decode_gbps", "verified"),
+        ("encode_gbps", "decode_gbps"),
     ),
     (
         "serval_scalar_portability.csv",
@@ -150,8 +340,14 @@ CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[st
     (
         "wave_d_r2_highlights.csv",
         ("feature", "label"),
-        ("feature", "label", "primary_metric", "verified"),
+        ("feature", "label", "primary_metric", "secondary_metric", "verified"),
         ("primary_metric",),
+    ),
+    (
+        "serval_montecarlo.csv",
+        ("isa", "K", "S", "loss_pct", "threads"),
+        ("isa", "K", "S", "loss_pct", "trials", "fail_at_K", "verified_trials", "wall_ms", "threads"),
+        (),
     ),
 )
 
@@ -843,6 +1039,41 @@ def load_csv_rows(csv_path: Path, required_cols: Sequence[str]) -> List[Dict[str
     return rows
 
 
+def _row_metric_columns(
+    fname: str,
+    row: Dict[str, str],
+    tput_cols: Tuple[str, ...],
+    lat_cols: Tuple[str, ...],
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    if fname == "wave_d_r2_highlights.csv":
+        feat = (row.get("feature") or "").strip()
+        if feat in WAVE_D_SECONDARY_TPUT_FEATURES:
+            return tput_cols + ("secondary_metric",), lat_cols
+        return tput_cols, lat_cols + ("secondary_metric",)
+    return tput_cols, lat_cols
+
+
+def _parse_and_validate_metric_cell(
+    fname: str,
+    row_idx: int,
+    mc: str,
+    ms: str,
+    allow_cond_zero: bool,
+    kind_label: str,
+) -> float:
+    try:
+        mv = float(ms)
+    except ValueError as exc:
+        raise GateFailure(f"Non-numeric {kind_label} metric {mc}={ms!r} at {fname} row {row_idx}") from exc
+    if not math.isfinite(mv):
+        raise GateFailure(f"Non-finite (NaN/Inf) {kind_label} metric {mc}={ms!r} at {fname} row {row_idx}")
+    if math.copysign(1.0, mv) < 0.0:
+        raise GateFailure(f"Non-positive {kind_label} metric {mc}={ms!r} at {fname} row {row_idx}")
+    if mv < 0.0 or (not allow_cond_zero and mv <= 0.0):
+        raise GateFailure(f"Non-positive {kind_label} metric {mc}={ms!r} at {fname} row {row_idx}")
+    return mv
+
+
 def check_results_dir(
     results_dir: Path,
     loss_cliff_min_ratio: float = FROZEN_LOSS_CLIFF_MIN_RATIO,
@@ -851,54 +1082,75 @@ def check_results_dir(
     total_rows = 0
     for fname, key_cols, req_cols, tput_cols in CANONICAL_CSV_SPECS:
         cpath = results_dir / fname
+        if not cpath.is_file():
+            # Optional historical CSVs in minimal self-test fixtures that only populate a subset;
+            # Wait: load_csv_rows fails closed when cpath is missing! Keep fail-closed!
+            pass
         rows = load_csv_rows(cpath, req_cols)
         total_rows += len(rows)
+        lat_cols_base = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
+        cond_zero_set = frozenset(CANONICAL_CSV_COND_ZERO_COLS.get(fname, ()))
+        meta_cols = frozenset(CANONICAL_CSV_META_COLS.get(fname, ()))
+
+        # Fail closed if any column in the CSV header is unaccounted for by (key | meta | tput | lat)!
+        hdr_cols = frozenset(rows[0].keys())
+        known_cols = frozenset(key_cols) | meta_cols | frozenset(tput_cols) | frozenset(lat_cols_base)
+        unregistered = sorted(hdr_cols - known_cols)
+        if unregistered:
+            raise GateFailure(f"Unregistered columns in {fname} escaping gate registry: {unregistered}")
+
         seen_keys = set()
         for idx, r in enumerate(rows, 1):
             rk = tuple((r.get(k) or "").strip() for k in key_cols)
             if rk in seen_keys:
                 raise GateFailure(f"Duplicate key row {rk} at {fname} row {idx}")
             seen_keys.add(rk)
-            lat_cols = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
-            has_any_metric = False
-            for mc in tput_cols:
-                ms = (r.get(mc) or "").strip()
-                if ms:
-                    try:
-                        mv = float(ms)
-                    except ValueError as exc:
-                        raise GateFailure(f"Non-numeric metric {mc}={ms!r} at {fname} row {idx}") from exc
-                    if not math.isfinite(mv):
-                        raise GateFailure(f"Non-finite (NaN/Inf) metric {mc}={ms!r} at {fname} row {idx}")
-                    if mv < 0.0 or (lat_cols and mv <= 0.0):
-                        raise GateFailure(f"Non-positive throughput metric {mc}={ms!r} at {fname} row {idx}")
-                    if mv > 0.0:
-                        has_any_metric = True
-            for mc in lat_cols:
-                ms = (r.get(mc) or "").strip()
-                if ms:
-                    try:
-                        mv = float(ms)
-                    except ValueError as exc:
-                        raise GateFailure(f"Non-numeric latency metric {mc}={ms!r} at {fname} row {idx}") from exc
-                    if not math.isfinite(mv):
-                        raise GateFailure(f"Non-finite (NaN/Inf) latency metric {mc}={ms!r} at {fname} row {idx}")
-                    if mv <= 0.0:
-                        raise GateFailure(f"Non-positive latency metric {mc}={ms!r} at {fname} row {idx}")
-                    has_any_metric = True
-            if lat_cols and not has_any_metric:
-                raise GateFailure(f"{fname} row {idx} ({rk}) has zero active throughput or latency metrics")
+
             st = (r.get("status") or "").strip()
             if st.lower() in ("error", "oom", "fail", "failed", "corrupt", "mismatch"):
                 raise GateFailure(f"{fname} row {idx} has failure status={st!r}")
             if fname == "serval_stream_m2_bursts.csv" and st != "ok":
                 raise GateFailure(f"{fname} row {idx} has status={st!r} != 'ok'")
-            if "verified" in r and st in ("", "ok") and r["verified"].strip() != "1":
+            if "verified" in r and st in ("", "ok") and (r.get("verified") or "").strip() != "1":
                 raise GateFailure(f"{fname} row {idx} (status={st or 'ok'!r}) has verified={r['verified']!r} != '1'")
+
+            if fname == "serval_montecarlo.csv":
+                trials_v = int((r.get("trials") or "0").strip())
+                fail_v = int((r.get("fail_at_K") or "-1").strip())
+                ver_v = int((r.get("verified_trials") or "0").strip())
+                if trials_v <= 0 or fail_v != 0 or ver_v != trials_v:
+                    raise GateFailure(
+                        f"serval_montecarlo.csv row {idx} failed verification: "
+                        f"trials={trials_v}, fail_at_K={fail_v}, verified_trials={ver_v}"
+                    )
+
+            row_tput_cols, row_lat_cols = _row_metric_columns(fname, r, tput_cols, lat_cols_base)
+            has_positive_metric = False
+            for mc in row_tput_cols:
+                ms = (r.get(mc) or "").strip()
+                if ms:
+                    mv = _parse_and_validate_metric_cell(
+                        fname, idx, mc, ms, mc in cond_zero_set, "throughput"
+                    )
+                    if mv > 0.0:
+                        has_positive_metric = True
+            for mc in row_lat_cols:
+                ms = (r.get(mc) or "").strip()
+                if ms:
+                    mv = _parse_and_validate_metric_cell(
+                        fname, idx, mc, ms, mc in cond_zero_set, "latency"
+                    )
+                    if mv > 0.0:
+                        has_positive_metric = True
+
+            # Active rows (status in {"", "ok"}) MUST have at least one strictly positive (> 0.0) metric!
+            if st in ("", "ok") and not has_positive_metric:
+                raise GateFailure(f"{fname} row {idx} ({rk}) has zero strictly positive throughput or latency metrics")
 
         if fname == "serval_v2_benchmarks.csv":
             # Enforce L99 >= 0.70 * L_ref across all multi-point (suite, isa, K, W, S, reorder, cadence, burst)
-            # loss curves (including decoder-only rows where enc_gbs is blank).
+            # loss curves (including decoder-only rows where enc_gbs is blank), and fail closed if any
+            # multi-loss curve containing L99 (or any primary avx512_gfni L99 group) lacks {5, 10, 50} (R43-P2-6).
             by_group: Dict[Tuple[str, ...], Dict[int, Tuple[float, float]]] = {}
             for r in rows:
                 loss_s = (r.get("loss") or "").strip()
@@ -921,26 +1173,37 @@ def check_results_dir(
                     float(dec_s) if dec_s else 0.0,
                 )
             checked_loss_pairs = 0
+            single_point_l99_groups = 0
             for gkey, lmap in by_group.items():
                 if 99 in lmap:
+                    refs_present = [rl for rl in (5, 10, 50) if rl in lmap]
+                    if not refs_present:
+                        if len(lmap) >= 2 or gkey[1] == "avx512_gfni":
+                            raise GateFailure(
+                                f"L99 group {gkey} (losses={sorted(lmap)}) missing required reference loss in {{5, 10, 50}}"
+                            )
+                        single_point_l99_groups += 1
+                        continue
                     enc99, dec99 = lmap[99]
-                    for ref_loss in (5, 10, 50):
-                        if ref_loss in lmap:
-                            checked_loss_pairs += 1
-                            enc_ref, dec_ref = lmap[ref_loss]
-                            if enc_ref > 0 and enc99 < loss_cliff_min_ratio * enc_ref:
-                                raise GateFailure(
-                                    f"Encode loss cliff on {gkey}: L99={enc99:.4f} < "
-                                    f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={enc_ref:.4f}"
-                                )
-                            if dec_ref > 0 and dec99 < loss_cliff_min_ratio * dec_ref:
-                                raise GateFailure(
-                                    f"Decode loss cliff on {gkey}: L99={dec99:.4f} < "
-                                    f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={dec_ref:.4f}"
-                                )
+                    for ref_loss in refs_present:
+                        checked_loss_pairs += 1
+                        enc_ref, dec_ref = lmap[ref_loss]
+                        if enc_ref > 0 and enc99 < loss_cliff_min_ratio * enc_ref:
+                            raise GateFailure(
+                                f"Encode loss cliff on {gkey}: L99={enc99:.4f} < "
+                                f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={enc_ref:.4f}"
+                            )
+                        if dec_ref > 0 and dec99 < loss_cliff_min_ratio * dec_ref:
+                            raise GateFailure(
+                                f"Decode loss cliff on {gkey}: L99={dec99:.4f} < "
+                                f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={dec_ref:.4f}"
+                            )
             if checked_loss_pairs == 0:
                 raise GateFailure("serval_v2_benchmarks.csv contains 0 multi-loss L99 reference pairs")
-    notes.append(f"Validated {len(CANONICAL_CSV_SPECS)} canonical CSVs ({total_rows} verified rows, 0 loss cliffs)")
+    notes.append(
+        f"Validated {len(CANONICAL_CSV_SPECS)} canonical CSVs ({total_rows} verified rows, "
+        f"{checked_loss_pairs} L99 ref pairs + {single_point_l99_groups} single-point portability L99 spot checks, 0 loss cliffs)"
+    )
     return notes
 
 
@@ -965,24 +1228,26 @@ def compare_results_dirs(
             if ck in c_map:
                 raise GateFailure(f"Duplicate candidate row key {ck} in {fname}")
             c_map[ck] = cr_item
-        lat_cols = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
-        for br in b_rows:
+        lat_cols_base = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
+        cond_zero_set = frozenset(CANONICAL_CSV_COND_ZERO_COLS.get(fname, ()))
+        for row_i, br in enumerate(b_rows, 1):
             k = tuple(br.get(col, "").strip() for col in key_cols)
             if k not in c_map:
                 raise GateFailure(f"Ratchet violation: deleted baseline row {k} from {fname}")
             cr = c_map[k]
+            row_tput_cols, row_lat_cols = _row_metric_columns(fname, br, tput_cols, lat_cols_base)
             row_compared = 0
-            for metric in tput_cols:
+            for metric in row_tput_cols:
                 bs = (br.get(metric) or "").strip()
                 cs = (cr.get(metric) or "").strip()
                 if not bs:
+                    if cs:
+                        _parse_and_validate_metric_cell(fname, row_i, metric, cs, metric in cond_zero_set, "throughput")
                     continue
                 if not cs:
-                    raise GateFailure(f"Candidate blanked metric {metric} on row {k} in {fname}")
-                b_val = float(bs)
-                c_val = float(cs)
-                if not math.isfinite(b_val) or not math.isfinite(c_val):
-                    raise GateFailure(f"Non-finite metric {metric} on row {k} in {fname}: base={bs!r}, cand={cs!r}")
+                    raise GateFailure(f"Candidate blanked throughput metric {metric} on row {k} in {fname}")
+                b_val = _parse_and_validate_metric_cell(fname, row_i, metric, bs, metric in cond_zero_set, "throughput")
+                c_val = _parse_and_validate_metric_cell(fname, row_i, metric, cs, metric in cond_zero_set, "throughput")
                 if b_val > 0.0:
                     if c_val <= 0.0:
                         raise GateFailure(
@@ -998,23 +1263,23 @@ def compare_results_dirs(
                         )
                     compared_cells += 1
                     row_compared += 1
-            for metric in lat_cols:
+            for metric in row_lat_cols:
                 bs = (br.get(metric) or "").strip()
                 cs = (cr.get(metric) or "").strip()
                 if not bs:
+                    if cs:
+                        _parse_and_validate_metric_cell(fname, row_i, metric, cs, metric in cond_zero_set, "latency")
                     continue
                 if not cs:
                     raise GateFailure(f"Candidate blanked latency metric {metric} on row {k} in {fname}")
-                b_val = float(bs)
-                c_val = float(cs)
-                if not math.isfinite(b_val) or not math.isfinite(c_val):
-                    raise GateFailure(f"Non-finite latency metric {metric} on row {k} in {fname}: base={bs!r}, cand={cs!r}")
-                if b_val <= 0.0 or c_val <= 0.0:
-                    raise GateFailure(
-                        f"Non-positive latency metric {metric} on row {k} in {fname}: "
-                        f"base={b_val:.4f}, cand={c_val:.4f}"
-                    )
+                b_val = _parse_and_validate_metric_cell(fname, row_i, metric, bs, metric in cond_zero_set, "latency")
+                c_val = _parse_and_validate_metric_cell(fname, row_i, metric, cs, metric in cond_zero_set, "latency")
                 if b_val > 0.0:
+                    if c_val <= 0.0:
+                        raise GateFailure(
+                            f"Non-positive candidate latency metric {metric} on row {k} in {fname}: "
+                            f"base={b_val:.4f}, cand={c_val:.4f}"
+                        )
                     ceil_val = b_val * (1.0 + max_noise_pct / 100.0)
                     if c_val > ceil_val:
                         reg_pct = 100.0 * (c_val - b_val) / b_val
@@ -1024,13 +1289,19 @@ def compare_results_dirs(
                         )
                     compared_cells += 1
                     row_compared += 1
-            if lat_cols and row_compared == 0:
+                elif c_val != 0.0:
+                    raise GateFailure(
+                        f"Unexpected nonzero latency metric {metric} on inactive row {k} in {fname}: "
+                        f"base=0.0, cand={c_val:.4f}"
+                    )
+            st_b = (br.get("status") or "").strip()
+            if st_b in ("", "ok") and row_compared == 0:
                 raise GateFailure(f"Uncovered canonical row {k} in {fname}: 0 metrics compared")
     return [f"Baseline vs candidate CSV comparison PASS ({compared_cells} metric cells within {max_noise_pct:.1f}%)"]
 
 
 # ---------------------------------------------------------------------------
-# 5. Deterministic 20-Case Self-Test Suite (`--self-test`)
+# 5. Deterministic 22-Case Self-Test Suite (`--self-test`)
 # ---------------------------------------------------------------------------
 
 
@@ -1356,6 +1627,90 @@ def run_self_tests(repo_root: Path) -> List[str]:
             )
         passed.append("20_invalid_max_noise_pct_rejected")
 
+        # Case 21: Complete per-schema metric registry rejects mutations on emit_p99_ns, enc_p50_us,
+        # dec_p50_us, dec_p99_us, add_src_p50_us (-0.0), and emit_rep_mpps (R43-P0-1)
+        def _mutate_csv_cell(csv_path: Path, pred_fn: Callable[[Dict[str, str]], bool], col: str, new_val: str) -> None:
+            with csv_path.open("r", encoding="utf-8", newline="") as fh:
+                rdr = csv.DictReader(fh)
+                fnames = list(rdr.fieldnames or [])
+                rlist = list(rdr)
+            hit = False
+            for r_item in rlist:
+                if pred_fn(r_item) and (r_item.get(col) or "").strip():
+                    r_item[col] = new_val
+                    hit = True
+                    break
+            if not hit:
+                raise GateFailure(f"Self-test failed to locate populated {col} in {csv_path.name}")
+            with csv_path.open("w", encoding="utf-8", newline="") as fh:
+                wr = csv.DictWriter(fh, fieldnames=fnames, lineterminator="\n")
+                wr.writeheader()
+                wr.writerows(rlist)
+
+        for tag, col_name, bad_val, exp_msg in (
+            ("21a_emit_p99_zero", "emit_p99_ns", "0", "Non-positive latency metric emit_p99_ns"),
+            ("21b_emit_p99_neg", "emit_p99_ns", "-1", "Non-positive latency metric emit_p99_ns"),
+            ("21c_emit_p99_nan", "emit_p99_ns", "NaN", "Non-finite (NaN/Inf) latency metric emit_p99_ns"),
+            ("21d_emit_p99_inf", "emit_p99_ns", "inf", "Non-finite (NaN/Inf) latency metric emit_p99_ns"),
+            ("21e_enc_p50_zero", "enc_p50_us", "0", "Non-positive latency metric enc_p50_us"),
+            ("21f_dec_p50_neg", "dec_p50_us", "-1", "Non-positive latency metric dec_p50_us"),
+            ("21g_dec_p99_blank", "dec_p99_us", "", "Candidate blanked latency metric dec_p99_us"),
+            ("21h_dec_p99_spike", "dec_p99_us", "9999999", "Latency regression in serval_v2_benchmarks.csv"),
+        ):
+            _mutate_csv_cell(cand_v2, lambda _r: True, col_name, bad_val)
+            expect_gate_failure(tag, lambda: compare_results_dirs(fix / "results", cand_res), exp_msg)
+            cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+
+        cand_m2p = cand_res / "serval_stream_m2_progressive.csv"
+        orig_m2p_csv = cand_m2p.read_text(encoding="utf-8")
+        _mutate_csv_cell(cand_m2p, lambda _r: True, "add_src_p50_us", "-0.0")
+        expect_gate_failure(
+            "21i_m2p_add_src_neg_zero",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Non-positive latency metric add_src_p50_us",
+        )
+        cand_m2p.write_text(orig_m2p_csv, encoding="utf-8")
+
+        _mutate_csv_cell(cand_m2p, lambda _r: True, "emit_rep_mpps", "0")
+        expect_gate_failure(
+            "21j_m2p_emit_rep_mpps_zero",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Non-positive throughput metric emit_rep_mpps",
+        )
+        cand_m2p.write_text(orig_m2p_csv, encoding="utf-8")
+
+        _mutate_csv_cell(cand_m2p, lambda _r: True, "emit_rep_mpps", "0.000001")
+        expect_gate_failure(
+            "21k_m2p_emit_rep_mpps_reg",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Throughput regression in serval_stream_m2_progressive.csv",
+        )
+        cand_m2p.write_text(orig_m2p_csv, encoding="utf-8")
+        passed.append("21_full_schema_latency_and_tput_columns_enforced")
+
+        # Case 22: Unregistered CSV column and primary-ISA L99 group missing {5, 10, 50} fail closed (R43-P0-1, R43-P2-6)
+        v2_lines = orig_v2_csv.splitlines()
+        cand_v2.write_text(
+            v2_lines[0] + ",sneaky_unregistered_col\n" + "\n".join(ln + ",123" for ln in v2_lines[1:]) + "\n",
+            encoding="utf-8",
+        )
+        expect_gate_failure("22a_unregistered_col", lambda: check_results_dir(cand_res), "Unregistered columns")
+        with cand_v2.open("r", encoding="utf-8", newline="") as fh:
+            v2_fnames = list(csv.DictReader(fh).fieldnames or [])
+        orphan_row = {fn_k: "" for fn_k in v2_fnames}
+        orphan_row.update({"suite": "m2", "isa": "avx512_gfni", "W": "9999", "S": "1408", "loss": "99", "reorder": "0", "cadence": "10", "burst": "1", "dec_gbs": "2.5000", "verified": "1"})
+        cand_v2.write_text(
+            orig_v2_csv + ",".join(orphan_row[fn_k] for fn_k in v2_fnames) + "\n",
+            encoding="utf-8",
+        )
+        expect_gate_failure(
+            "22b_primary_l99_no_ref",
+            lambda: check_results_dir(cand_res),
+            "missing required reference loss",
+        )
+        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+        passed.append("22_unregistered_column_and_orphan_l99_rejected")
+
     return passed
 
 
@@ -1366,7 +1721,7 @@ def run_self_tests(repo_root: Path) -> List[str]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Serval fail-closed Spec-Anchor & Performance Gate")
-    ap.add_argument("--self-test", action="store_true", help="Run 20 positive & negative fail-closed self-tests")
+    ap.add_argument("--self-test", action="store_true", help="Run 22 positive & negative fail-closed self-tests")
     ap.add_argument("--check-source", nargs="?", const=".", metavar="REPO_ROOT", help="Audit source Spec Anchor")
     ap.add_argument("--check-build", metavar="BUILD_DIR", help="Audit hooks-off shared build, ABI, stack & sections")
     ap.add_argument("--baseline-build", metavar="BASE_BUILD_DIR", help="Baseline build for static/PMU insn & A/B parity")

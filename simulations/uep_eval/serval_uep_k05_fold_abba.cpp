@@ -55,11 +55,32 @@ void pin_cpu(int cpu_id) noexcept {
 #endif
 }
 
+static bool is_valid_git_sha_stamp(const char* s) noexcept {
+    if (s == nullptr) return false;
+    for (int i = 0; i < 12; ++i) {
+        const char c = s[i];
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex) return false;
+    }
+    return s[12] == '\0' || std::strcmp(s + 12, "-dirty") == 0;
+}
+
 std::string self_exe_sha256() {
+    if (!is_valid_git_sha_stamp(SERVAL_GIT_SHA)) {
+        std::fprintf(stderr, "[FATAL] Invalid build-time SERVAL_GIT_SHA='%s' (must build from git checkout)\n",
+                     SERVAL_GIT_SHA);
+        std::abort();
+    }
     std::ifstream f("/proc/self/exe", std::ios::binary);
-    if (!f) return "unavailable";
+    if (!f) {
+        std::fprintf(stderr, "[FATAL] Failed to open /proc/self/exe for provenance hashing\n");
+        std::abort();
+    }
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (bytes.empty()) return "unavailable";
+    if (bytes.empty()) {
+        std::fprintf(stderr, "[FATAL] Empty /proc/self/exe during provenance hashing\n");
+        std::abort();
+    }
     uint8_t digest[32]{};
     serval::v2::sha256(bytes.data(), bytes.size(), digest);
     char hex[65]{};

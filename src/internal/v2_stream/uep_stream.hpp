@@ -83,6 +83,12 @@ struct UepDecoderStats {
 [[nodiscard]] uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq) noexcept;
 [[nodiscard]] uint8_t uep_test_sr_coeff_gf8(uint32_t sr_r, uint32_t row_label, uint32_t dist_from_newest) noexcept;
 [[nodiscard]] UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept;
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS)
+void uep_test_get_pivot_meta(const UepDecoder* dec,
+                             uint32_t row_r,
+                             uint8_t& out_is_xor,
+                             uint16_t& out_qsimd) noexcept;
+#endif
 
 [[nodiscard]] serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t* opts,
                                                           size_t* out_bytes) noexcept;

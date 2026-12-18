@@ -37,6 +37,42 @@ from run_r4_stage1_eval import (
 )
 from run_uep_eval import CHANNELS, export_traces_tsv, percentile
 
+REQUIRED_RAW_COLS = {
+    "arm_id", "engine", "channel", "gop_mode", "trace_id", "media_bytes", "wire_bytes", "wire_ratio",
+    "overshoot_trials", "chrono_overshoot_trials", "max_chrono_excess_bytes",
+    "nack_sent", "retx_sent", "retx_wire_bytes", "libserval_verified_pkts", "sim_verified_pkts",
+    "capacity_exceeded", "decoder_errors", "verified", "git_sha", "bin_sha256",
+}
+
+
+def load_and_audit_raw_csv(csv_path: Path) -> List[Dict[str, str]]:
+    with csv_path.open("r", encoding="utf-8") as fh:
+        rdr = csv.DictReader(fh)
+        missing = REQUIRED_RAW_COLS - set(rdr.fieldnames or ())
+        if missing:
+            raise RuntimeError(f"Missing required raw CSV columns in {csv_path}: {sorted(missing)}")
+        rows = list(rdr)
+    if not rows:
+        raise RuntimeError(f"Empty raw CSV: {csv_path}")
+    for r in rows:
+        if (
+            int(r["verified"]) != 1
+            or int(r["overshoot_trials"]) != 0
+            or int(r["chrono_overshoot_trials"]) != 0
+            or int(r["max_chrono_excess_bytes"]) != 0
+            or int(r["decoder_errors"]) != 0
+        ):
+            raise RuntimeError(
+                f"Audit failure in {csv_path} on {r['arm_id']} {r['trace_id']}: "
+                f"overshoots={r['overshoot_trials']}, chrono_overshoots={r['chrono_overshoot_trials']}, "
+                f"max_excess={r['max_chrono_excess_bytes']}, dec_errs={r['decoder_errors']}"
+            )
+        if int(r["wire_bytes"]) * 1000 > int(r["media_bytes"]) * 1250:
+            raise RuntimeError(f"Exact 4W<=5M violation in {csv_path} on {r['arm_id']} {r['trace_id']}")
+        if r["git_sha"] in ("", "unknown") or r["bin_sha256"] in ("", "unavailable"):
+            raise RuntimeError(f"Invalid provenance in {csv_path}: {r['git_sha']} / {r['bin_sha256']}")
+    return rows
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run Round-4.1 Stage-2 Video Recovery Breakthrough Shootout")
@@ -120,7 +156,7 @@ def main() -> int:
         print(f"[TUNE {args.prefix}] Symmetric 7-pt open+closed grid on tune_01_moonwalk: {best_alpha}")
 
         # Read tuned baseline alphas from Stage-1 raw CSV so sensitivity sweeps use exact tuned baseline alphas!
-        s1_rows = list(csv.DictReader((results_dir / args.stage1_raw).open("r", encoding="utf-8")))
+        s1_rows = load_and_audit_raw_csv(results_dir / args.stage1_raw)
         s1_alpha: Dict[str, float] = {}
         for r in s1_rows:
             s1_alpha[r["engine"]] = float(r["alpha_mid"])
@@ -206,11 +242,9 @@ def main() -> int:
                     ],
                     check=True,
                 )
-                g_rows = list(csv.DictReader(g_raw.open("r", encoding="utf-8")))
+                g_rows = load_and_audit_raw_csv(g_raw)
                 g_grp: Dict[Tuple[str, str, str], List[Dict[str, str]]] = defaultdict(list)
                 for r in g_rows:
-                    if int(r["verified"]) != 1 or int(r["overshoot_trials"]) != 0 or int(r["decoder_errors"]) != 0:
-                        raise RuntimeError(f"Generalization audit failure on {r['arm_id']}")
                     sp, arm_s = r["arm_id"].split("__", 1)
                     g_grp[(sp, r["channel"], arm_s)].append(r)
 
@@ -226,14 +260,18 @@ def main() -> int:
                             "cells": len(rlist),
                             "wire_ratio": round(tot_w / max(1, tot_m), 6),
                             "overshoot_trials": sum(int(x["overshoot_trials"]) for x in rlist),
+                            "chrono_overshoot_trials": sum(int(x["chrono_overshoot_trials"]) for x in rlist),
+                            "max_chrono_excess_bytes": max(int(x["max_chrono_excess_bytes"]) for x in rlist),
                             "playable_l0_pct": round(statistics.mean(float(x["playable_l0_pct"]) for x in rlist), 3),
                             "playable_all_pct": round(statistics.mean(float(x["playable_all_pct"]) for x in rlist), 3),
                             "freeze_ms_per_min": round(statistics.mean(float(x["freeze_ms_per_min"]) for x in rlist), 1),
                             "nack_sent": sum(int(x["nack_sent"]) for x in rlist),
-                            "capacity_exceeded": sum(int(x.get("capacity_exceeded", "0")) for x in rlist),
+                            "retx_sent": sum(int(x["retx_sent"]) for x in rlist),
+                            "retx_wire_bytes": sum(int(x["retx_wire_bytes"]) for x in rlist),
+                            "capacity_exceeded": sum(int(x["capacity_exceeded"]) for x in rlist),
                             "decoder_errors": sum(int(x["decoder_errors"]) for x in rlist),
-                            "git_sha": rlist[0].get("git_sha", "unknown"),
-                            "bin_sha256": rlist[0].get("bin_sha256", "unavailable"),
+                            "git_sha": rlist[0]["git_sha"],
+                            "bin_sha256": rlist[0]["bin_sha256"],
                         }
                     )
 
@@ -286,7 +324,7 @@ def main() -> int:
                 ],
                 check=True,
             )
-            u28_rows = list(csv.DictReader(u28_raw_csv.open("r", encoding="utf-8")))
+            u28_rows = load_and_audit_raw_csv(u28_raw_csv)
             u28_grp: Dict[Tuple[str, str], List[Dict[str, str]]] = defaultdict(list)
             for r in u28_rows:
                 sp, arm_s = r["arm_id"].split("__", 1)
@@ -302,13 +340,18 @@ def main() -> int:
                     "cells": len(rlist),
                     "wire_ratio": round(tot_w / max(1, tot_m), 6),
                     "overshoot_trials": sum(int(x["overshoot_trials"]) for x in rlist),
+                    "chrono_overshoot_trials": sum(int(x["chrono_overshoot_trials"]) for x in rlist),
+                    "max_chrono_excess_bytes": max(int(x["max_chrono_excess_bytes"]) for x in rlist),
                     "playable_l0_pct": round(statistics.mean(float(x["playable_l0_pct"]) for x in rlist), 4),
                     "playable_all_pct": round(statistics.mean(float(x["playable_all_pct"]) for x in rlist), 4),
                     "freeze_ms_per_min": round(statistics.mean(float(x["freeze_ms_per_min"]) for x in rlist), 2),
-                    "capacity_exceeded": sum(int(x.get("capacity_exceeded", "0")) for x in rlist),
+                    "nack_sent": sum(int(x["nack_sent"]) for x in rlist),
+                    "retx_sent": sum(int(x["retx_sent"]) for x in rlist),
+                    "retx_wire_bytes": sum(int(x["retx_wire_bytes"]) for x in rlist),
+                    "capacity_exceeded": sum(int(x["capacity_exceeded"]) for x in rlist),
                     "decoder_errors": sum(int(x["decoder_errors"]) for x in rlist),
-                    "git_sha": rlist[0].get("git_sha", "unknown"),
-                    "bin_sha256": rlist[0].get("bin_sha256", "unavailable"),
+                    "git_sha": rlist[0]["git_sha"],
+                    "bin_sha256": rlist[0]["bin_sha256"],
                 })
             with u28_sum_csv.open("w", encoding="utf-8", newline="") as ufh:
                 uw = csv.DictWriter(ufh, fieldnames=list(u28_out[0].keys()))
@@ -316,16 +359,11 @@ def main() -> int:
                 uw.writerows(u28_out)
             print(f"[OK] Wrote +28B IPv4/UDP framing sensitivity summary: {u28_sum_csv}")
 
-    s2_rows = list(csv.DictReader(s2_raw_csv.open("r", encoding="utf-8")))
-    for r in s2_rows:
-        if int(r["verified"]) != 1 or int(r["overshoot_trials"]) != 0 or int(r["decoder_errors"]) != 0:
-            raise RuntimeError(f"Stage-2 audit failure on {r['arm_id']} {r['trace_id']}")
-        if int(r["wire_bytes"]) * 1000 > int(r["media_bytes"]) * 1250:
-            raise RuntimeError(f"Exact 4W<=5M violation on {r['arm_id']} {r['trace_id']}")
+    s2_rows = load_and_audit_raw_csv(s2_raw_csv)
 
     all_rows = s1_rows + s2_rows
-    git_shas = sorted({r.get("git_sha", "unknown") for r in all_rows})
-    bin_shas = sorted({r.get("bin_sha256", "unavailable") for r in all_rows})
+    git_shas = sorted({r["git_sha"] for r in all_rows})
+    bin_shas = sorted({r["bin_sha256"] for r in all_rows})
     if len(git_shas) != 1 or len(bin_shas) != 1 or git_shas[0] in ("", "unknown") or bin_shas[0] in ("", "unavailable"):
         raise RuntimeError(f"Mismatched or missing Stage-1/Stage-2 provenance: git_shas={git_shas}, bin_shas={bin_shas}")
     git_sha = git_shas[0]
@@ -352,6 +390,8 @@ def main() -> int:
                 "wire_ratio": round(tot_wire / max(1, tot_media), 6),
                 "max_cell_wire_ratio": round(max(float(r["wire_ratio"]) for r in rows), 6),
                 "overshoot_trials": sum(int(r["overshoot_trials"]) for r in rows),
+                "chrono_overshoot_trials": sum(int(r["chrono_overshoot_trials"]) for r in rows),
+                "max_chrono_excess_bytes": max(int(r["max_chrono_excess_bytes"]) for r in rows),
                 "uncond_miss_h_mean_pct": round(statistics.mean(mh), 3),
                 "uncond_miss_h_p95_pct": round(percentile(mh, 0.95), 3),
                 "uncond_miss_h_p99_pct": round(percentile(mh, 0.99), 3),
@@ -365,11 +405,11 @@ def main() -> int:
                 "freeze_pct": round(statistics.mean(float(r["freeze_pct"]) for r in rows), 3),
                 "pli_per_min": round(statistics.mean(float(r["pli_per_min"]) for r in rows), 2),
                 "nack_sent": sum(int(r["nack_sent"]) for r in rows),
-                "retx_sent": sum(int(r.get("retx_sent", "0")) for r in rows),
-                "retx_wire_bytes": sum(int(r.get("retx_wire_bytes", "0")) for r in rows),
+                "retx_sent": sum(int(r["retx_sent"]) for r in rows),
+                "retx_wire_bytes": sum(int(r["retx_wire_bytes"]) for r in rows),
                 "libserval_verified_pkts": sum(int(r["libserval_verified_pkts"]) for r in rows),
                 "sim_verified_pkts": sum(int(r["sim_verified_pkts"]) for r in rows),
-                "capacity_exceeded": sum(int(r.get("capacity_exceeded", "0")) for r in rows),
+                "capacity_exceeded": sum(int(r["capacity_exceeded"]) for r in rows),
                 "decoder_errors": sum(int(r["decoder_errors"]) for r in rows),
                 "verified": 1,
                 "git_sha": git_sha,

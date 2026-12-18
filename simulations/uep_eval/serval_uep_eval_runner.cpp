@@ -51,6 +51,7 @@
 
 namespace {
 
+using serval_uep_eval::CausalNackScheduler;
 using serval_uep_eval::CausalWireBudget;
 using serval_uep_eval::ChannelConfig;
 using serval_uep_eval::ChannelKind;
@@ -60,7 +61,22 @@ using serval_uep_eval::compute_causal_gap_detect_ms;
 
 constexpr size_t kSlotBytes = 1204u;
 
+static bool is_valid_git_sha_stamp(const char* s) noexcept {
+    if (s == nullptr) return false;
+    for (int i = 0; i < 12; ++i) {
+        const char c = s[i];
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex) return false;
+    }
+    return s[12] == '\0' || std::strcmp(s + 12, "-dirty") == 0;
+}
+
 std::string compute_self_binary_sha256() {
+    if (!is_valid_git_sha_stamp(SERVAL_GIT_SHA)) {
+        std::fprintf(stderr, "[FATAL] Invalid build-time SERVAL_GIT_SHA='%s' (must build from git checkout)\n",
+                     SERVAL_GIT_SHA);
+        std::abort();
+    }
     std::ifstream f("/proc/self/exe", std::ios::binary);
     if (!f) {
         std::fprintf(stderr, "[FATAL] Failed to open /proc/self/exe for provenance hashing\n");
@@ -244,6 +260,7 @@ struct FrameSpec {
     uint32_t lookahead_frames = 0;
     std::vector<int32_t> parents;
     std::vector<uint16_t> pkt_sizes;
+    std::vector<uint16_t> orig_media_sizes;  // Optional unpadded original media sizes (`E6_T10_FourSlot_Pack`)
     std::vector<uint8_t> pkt_tiers;
 };
 
@@ -276,6 +293,8 @@ struct TrialOutcome {
     uint64_t media_payload_bytes = 0;
     uint64_t total_wire_bytes = 0;
     uint64_t overshoot_trials = 0;
+    uint64_t chrono_overshoot_trials = 0;
+    uint64_t max_chrono_excess_bytes = 0;
     uint64_t total_pkts = 0;
     uint64_t h_pkts = 0;
     uint64_t uncond_miss_all_pkts = 0;
@@ -309,6 +328,7 @@ struct FlattenedTrace {
     double mean_gap_ms = 1.0;
     std::vector<uint32_t> frame_first_pkt;
     std::vector<uint16_t> pkt_actual_len;
+    std::vector<uint16_t> pkt_orig_media_len;
     std::vector<uint8_t> pkt_tier;
     std::vector<uint32_t> pkt_frame_idx;
     std::vector<double> pkt_tx_ms;
@@ -320,6 +340,7 @@ FlattenedTrace flatten_trace(const TraceSpec& tr, const ArmParams& arm) {
     ft.dt_ms = 1000.0 / static_cast<double>(std::max(1u, tr.fps));
     ft.frame_first_pkt.resize(tr.frames.size(), 0u);
     ft.pkt_actual_len.reserve(tr.frames.size() * 8u);
+    ft.pkt_orig_media_len.reserve(tr.frames.size() * 8u);
     ft.pkt_tier.reserve(tr.frames.size() * 8u);
     ft.pkt_frame_idx.reserve(tr.frames.size() * 8u);
     ft.pkt_tx_ms.reserve(tr.frames.size() * 8u);
@@ -335,12 +356,15 @@ FlattenedTrace flatten_trace(const TraceSpec& tr, const ArmParams& arm) {
             const double pace_ms =
                 (static_cast<double>(k) / static_cast<double>(std::max<size_t>(1u, n_in_frame))) * (0.65 * ft.dt_ms);
             const double tx = base_tx_ms + pace_ms;
+            const uint16_t orig_m =
+                (k < fr.orig_media_sizes.size()) ? fr.orig_media_sizes[k] : fr.pkt_sizes[k];
             ft.pkt_actual_len.push_back(fr.pkt_sizes[k]);
+            ft.pkt_orig_media_len.push_back(orig_m);
             ft.pkt_tier.push_back(fr.pkt_tiers[k]);
             ft.pkt_frame_idx.push_back(static_cast<uint32_t>(fi));
             ft.pkt_tx_ms.push_back(tx);
             ft.pkt_deadline_ms.push_back(deadline_ms);
-            ft.total_media_bytes += fr.pkt_sizes[k];
+            ft.total_media_bytes += orig_m;
             if (tx > ft.max_tx_ms) ft.max_tx_ms = tx;
         }
     }
@@ -446,11 +470,11 @@ void score_video_playout(
         if (fr.frame_tier == 0u && playable) out.playable_l0_frames += 1u;
         if (playable) out.playable_all_frames += 1u;
 
-        // Paid event-driven RTCP PLI (`R4-H03`): charge 16B (+udp_ip_overhead) and check reverse-path feedback delivery!
+        // Paid event-driven RTCP PLI (`R4-H03`, `R43-P1-4`): debit chronologically at `deadline_ms` (checking `deadline_ms` & all `tau >= deadline_ms`)!
         if (arm.closed_loop_pli && fr.is_ref && !playable && !pli_pending &&
             (deadline_ms - last_pli_tx_ms) >= std::max(ft.dt_ms, 0.5 * arm.rtt_ms)) {
             const uint64_t pli_wire_b = 16u + arm.udp_ip_overhead_b;
-            if (budget.try_spend_extra(pli_wire_b)) {
+            if (budget.try_spend_extra_at(deadline_ms, pli_wire_b, 0u)) {
                 last_pli_tx_ms = deadline_ms;
                 out.pli_count += 1u;
                 if (!ch.drop_feedback(pli_fb_id++, deadline_ms)) {
@@ -480,8 +504,13 @@ void score_video_playout(
     }
 
     out.total_wire_bytes = budget.spent_wire_bytes;
+    out.max_chrono_excess_bytes = budget.compute_max_chronological_extra_excess_bytes();
     if (!budget.within_exact_ceiling()) {
         out.overshoot_trials += 1u;
+        out.verified_ok = false;
+    }
+    if (out.max_chrono_excess_bytes > 0u) {
+        out.chrono_overshoot_trials += 1u;
         out.verified_ok = false;
     }
     if (out.decoder_errors > 0u) {
@@ -556,7 +585,6 @@ TrialOutcome run_trial_serval_v1(
     uint64_t local_seq_offset = 0u;
     std::vector<uint32_t> pkt_epoch(ft.total_src, 1u);
     std::vector<size_t> pkt_src_wire_b(ft.total_src, 0u);
-    std::vector<uint8_t> nack_handled(ft.total_src, 0u);
 
     // P0-4: Pre-populate exact per-packet wire sizes BEFORE any causal NACK service so retx_cost > 0 always!
     {
@@ -584,8 +612,9 @@ TrialOutcome run_trial_serval_v1(
         }
     }
 
-    auto can_spend_with_pli_headroom = [&](uint64_t cost) noexcept -> bool {
-        return budget.can_spend_extra(cost + pli_headroom_b);
+    const uint64_t v1_tail_hdr_guard_const = 96ULL + 8ULL * (11ULL + arm.udp_ip_overhead_b);
+    auto v1_guard_at = [&](double t_ms) noexcept -> uint64_t {
+        return pli_headroom_b + ((t_ms < ft.max_tx_ms) ? v1_tail_hdr_guard_const : 0ULL);
     };
 
     const bool is_b2_family =
@@ -594,56 +623,33 @@ TrialOutcome run_trial_serval_v1(
         (arm.engine == "B5_NACK_FEC_Hybrid" || arm.engine == "B2_ZeroABI_v1_NACK") &&
         arm.closed_loop_pli && (arm.rtt_ms + 5.5 <= arm.tau_ms);
 
-    auto service_causal_nacks_up_to = [&](double now_sender_ms) {
-        if (!use_v1_nack) return;
-        for (uint32_t s = 0; s < ft.total_src; ++s) {
-            if (nack_handled[s] != 0u) continue;
-            if (ft.pkt_tx_ms[s] > now_sender_ms) break;
-            const double nack_tx_ms = gap_detect_ms[s];
-            if (nack_tx_ms >= 1e11) {
-                nack_handled[s] = 1u;
-                continue;
-            }
-            const double sender_rx_ms = nack_tx_ms + 0.5 * arm.rtt_ms;
-            if (sender_rx_ms > now_sender_ms) continue;
-            nack_handled[s] = 1u;
-            if (nack_tx_ms < ft.pkt_tx_ms[s] || sender_rx_ms <= ft.pkt_tx_ms[s]) {
-                std::abort();
-            }
+    CausalNackScheduler nack_sched(
+        use_v1_nack, ft.pkt_tx_ms, ft.pkt_tier, ft.pkt_deadline_ms, gap_detect_ms,
+        arm.rtt_ms, 16u + arm.udp_ip_overhead_b, /*max_nack_tier=*/0u);
 
-            // R42-P1-7a: Receiver emits paid RTCP NACK strictly on observable seq gap (0 unseen tier/deadline peek)!
-            const uint64_t rtcp_cost = 16u + arm.udp_ip_overhead_b;
-            if (!can_spend_with_pli_headroom(rtcp_cost) || !budget.try_spend_extra(rtcp_cost)) continue;
-            out.nack_sent_count += 1u;
-
-            if (ch.drop_feedback(s, nack_tx_ms)) continue;
-            // Sender filters retransmission using sender-known transmit buffer tier & deadline!
-            if (ft.pkt_tier[s] != 0u || sender_rx_ms + 0.5 * arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) {
-                continue;
-            }
-            const uint64_t retx_cost = pkt_src_wire_b[s];
-            if (retx_cost == 0u) {
-                std::abort();
-            }
-            if (!can_spend_with_pli_headroom(retx_cost) || !budget.try_spend_extra(retx_cost)) continue;
-            out.retx_sent_count += 1u;
-            out.retx_wire_bytes += retx_cost;
-
-            if (!ch.drop_retransmit(s, sender_rx_ms)) {
-                WireEvent rev{};
-                rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
-                rev.is_repair = false;
-                rev.src_seq = s;
-                rev.isolated_epoch = pkt_epoch[s];
-                rx_events.push_back(std::move(rev));
-            }
-        }
+    auto service_causal_nacks_up_to = [&](double now_ms) {
+        nack_sched.advance_up_to(
+            now_ms, budget, ch, v1_guard_at(now_ms),
+            out.nack_sent_count, out.retx_sent_count, out.retx_wire_bytes,
+            [&](uint32_t s) { return pkt_src_wire_b[s]; },
+            [&](uint32_t s, double sender_rx_ms) {
+                if (!ch.drop_retransmit(s, sender_rx_ms)) {
+                    WireEvent rev{};
+                    rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
+                    rev.is_repair = false;
+                    rev.src_seq = s;
+                    rev.isolated_epoch = pkt_epoch[s];
+                    rx_events.push_back(std::move(rev));
+                }
+            });
     };
 
     auto emit_one_v1_repair = [&](double tx_ms, uint32_t epoch_id, uint64_t seq_off) -> size_t {
+        service_causal_nacks_up_to(tx_ms);
+        const uint64_t guard_b = v1_guard_at(tx_ms);
         // Preflight exact worst-case v1 repair wire cost (rep_payload_bytes + 4B session + 13B short_frame + udp_ip)
         const size_t max_cost = rep_payload_bytes + 4u + 13u + arm.udp_ip_overhead_b;
-        if (!can_spend_with_pli_headroom(max_cost)) return 0u;
+        if (!budget.can_spend_extra_at(tx_ms, max_cost, guard_b)) return 0u;
 
         serval_stream_repair_header_t rh{};
         if (serval_stream_encoder_emit_repair(enc, rep_buf.data(), rep_buf.size(), &rh) != SERVAL_STATUS_OK) {
@@ -660,7 +666,7 @@ TrialOutcome run_trial_serval_v1(
         }
 
         const size_t wire_cost = rep_payload_bytes + 4u + hw + arm.udp_ip_overhead_b;
-        if (!budget.try_spend_extra(wire_cost)) return 0u;
+        if (!budget.try_spend_extra_at(tx_ms, wire_cost, guard_b)) return 0u;
 
         const uint64_t rid = rep_seq_id++;
         if (!ch.drop_repair(rid, tx_ms)) {
@@ -720,8 +726,7 @@ TrialOutcome run_trial_serval_v1(
                 static_cast<size_t>(ft.pkt_actual_len[seq]) + 2u + 4u + shw + arm.udp_ip_overhead_b;
             pkt_src_wire_b[seq] = src_wire_b;
 
-            budget.release_media(ft.pkt_actual_len[seq]);
-            budget.charge_mandatory_source(src_wire_b);
+            budget.release_source_at(ft.pkt_tx_ms[seq], ft.pkt_orig_media_len[seq], src_wire_b);
 
             if (!sys_dropped[seq]) {
                 WireEvent ev{};
@@ -737,8 +742,11 @@ TrialOutcome run_trial_serval_v1(
             if (is_b2_family && !emitted_mid_for_frame &&
                 h_in_frame > 0u && ft.pkt_tier[seq] == 0u && next_is_non_h) {
                 emitted_mid_for_frame = true;
-                const uint64_t avail_now = (budget.available_extra() > pli_headroom_b)
-                                               ? (budget.available_extra() - pli_headroom_b)
+                const double t_mid0 = ft.pkt_tx_ms[seq] + 0.05;
+                service_causal_nacks_up_to(t_mid0);
+                const uint64_t g_mid = v1_guard_at(t_mid0);
+                const uint64_t avail_now = (budget.available_extra_at(t_mid0) > g_mid)
+                                               ? (budget.available_extra_at(t_mid0) - g_mid)
                                                : 0u;
                 const uint64_t nack_res_mid = use_v1_nack
                                                   ? static_cast<uint64_t>(0.30 * static_cast<double>(avail_now))
@@ -749,7 +757,7 @@ TrialOutcome run_trial_serval_v1(
                 uint32_t step = 0u;
                 while (mid_spent < mid_target) {
                     const size_t c = emit_one_v1_repair(
-                        ft.pkt_tx_ms[seq] + 0.05 + 0.05 * step, isolated_epoch, local_seq_offset);
+                        t_mid0 + 0.05 * step, isolated_epoch, local_seq_offset);
                     if (c == 0u) break;
                     mid_spent += c;
                     ++step;
@@ -769,18 +777,22 @@ TrialOutcome run_trial_serval_v1(
             (arm.engine == "B0_Isolated_EP" && (((fi + 1u) % 4u == 0u) || (fi + 1u == tr.frames.size())));
 
         if (emit_now) {
-            const uint64_t avail_now = (budget.available_extra() > pli_headroom_b)
-                                           ? (budget.available_extra() - pli_headroom_b)
+            const uint64_t g_end = v1_guard_at(frame_end_tx);
+            const uint64_t avail_now = (budget.available_extra_at(frame_end_tx) > g_end)
+                                           ? (budget.available_extra_at(frame_end_tx) - g_end)
                                            : 0u;
             const uint64_t nack_reserve = use_v1_nack
                                               ? static_cast<uint64_t>(0.35 * static_cast<double>(avail_now))
                                               : 0u;
             uint32_t step = 0u;
-            while (budget.available_extra() > pli_headroom_b + nack_reserve) {
+            while (true) {
+                const double t_em = frame_end_tx + 0.05 * step;
+                service_causal_nacks_up_to(t_em);
+                const uint64_t g_em = v1_guard_at(t_em);
                 const size_t est_cost = rep_payload_bytes + 4u + 13u + arm.udp_ip_overhead_b;
-                if (budget.available_extra() < pli_headroom_b + nack_reserve + est_cost) break;
+                if (budget.available_extra_at(t_em) < g_em + nack_reserve + est_cost) break;
                 const size_t c = emit_one_v1_repair(
-                    frame_end_tx + 0.05 * step, isolated_epoch, local_seq_offset);
+                    t_em, isolated_epoch, local_seq_offset);
                 if (c == 0u) break;
                 ++step;
             }
@@ -924,6 +936,7 @@ TrialOutcome run_trial_serval_v2_r4(
 
     uint64_t repair_ord = 0u;
     const size_t one_rep_wire = kSlotBytes + 16u + arm.udp_ip_overhead_b;
+    const uint64_t r4_tail_guard_const = 96ULL + 8ULL * (10ULL + arm.udp_ip_overhead_b);
 
     for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
         const auto& fr = tr.frames[fi];
@@ -936,8 +949,7 @@ TrialOutcome run_trial_serval_v2_r4(
                 out.decoder_errors += 1u;
             }
             const size_t src_wire_b = static_cast<size_t>(ft.pkt_actual_len[seq]) + 2u + 8u + arm.udp_ip_overhead_b;
-            budget.release_media(ft.pkt_actual_len[seq]);
-            budget.charge_mandatory_source(src_wire_b);
+            budget.release_source_at(ft.pkt_tx_ms[seq], ft.pkt_orig_media_len[seq], src_wire_b);
 
             if (!sys_dropped[seq]) {
                 V2Event ev{};
@@ -951,15 +963,17 @@ TrialOutcome run_trial_serval_v2_r4(
         const uint64_t newest_seq = p0 + n_pkts - 1u;
         const double frame_end_tx = ft.pkt_tx_ms[static_cast<size_t>(newest_seq)] + 0.10;
         uint32_t step = 0u;
-        while (budget.can_spend_extra(one_rep_wire + pli_headroom_b)) {
+        while (true) {
+            const double tx_ms = frame_end_tx + 0.05 * step;
+            const uint64_t g_b = pli_headroom_b + ((tx_ms < ft.max_tx_ms) ? r4_tail_guard_const : 0ULL);
+            if (!budget.can_spend_extra_at(tx_ms, one_rep_wire, g_b)) break;
             std::array<uint8_t, kSlotBytes> rbuf{};
             size_t written = 0u;
             if (serval_stream_v2_encoder_emit_repair(enc, repair_ord, rbuf.data(), rbuf.size(), &written) !=
                 SERVAL_STATUS_OK) {
                 break;
             }
-            if (!budget.try_spend_extra(one_rep_wire)) break;
-            const double tx_ms = frame_end_tx + 0.05 * step;
+            if (!budget.try_spend_extra_at(tx_ms, one_rep_wire, g_b)) break;
             if (!ch.drop_repair(repair_ord, tx_ms)) {
                 V2Event ev{};
                 ev.arr_ms = tx_ms + ch.jitter_repair_ms(repair_ord);
@@ -1060,6 +1074,7 @@ TrialOutcome run_trial_h_dup_only(
 
     std::vector<double> pkt_rec_ms(ft.total_src, 1e12);
     uint64_t dup_id = 0u;
+    const uint64_t dup_tail_guard_const = 96ULL + 8ULL * (10ULL + arm.udp_ip_overhead_b);
 
     for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
         const auto& fr = tr.frames[fi];
@@ -1070,8 +1085,7 @@ TrialOutcome run_trial_h_dup_only(
         for (uint32_t k = 0; k < n_pkts; ++k) {
             const uint32_t seq = p0 + k;
             const size_t src_wire_b = static_cast<size_t>(ft.pkt_actual_len[seq]) + 2u + 8u + arm.udp_ip_overhead_b;
-            budget.release_media(ft.pkt_actual_len[seq]);
-            budget.charge_mandatory_source(src_wire_b);
+            budget.release_source_at(ft.pkt_tx_ms[seq], ft.pkt_orig_media_len[seq], src_wire_b);
             if (!ch.drop_source(seq, ft.pkt_tx_ms[seq])) {
                 pkt_rec_ms[seq] = ft.pkt_tx_ms[seq] + ch.jitter_source_ms(seq);
             }
@@ -1085,10 +1099,10 @@ TrialOutcome run_trial_h_dup_only(
             uint32_t pass = 0u;
             while (pass < 3u) {
                 const uint32_t seq = frame_h_seqs[hi];
-                const size_t dup_wire_b = static_cast<size_t>(ft.pkt_actual_len[seq]) + 2u + 8u + arm.udp_ip_overhead_b;
-                if (!budget.can_spend_extra(dup_wire_b + pli_headroom_b)) break;
-                if (!budget.try_spend_extra(dup_wire_b)) break;
                 const double tx_ms = base_dup_tx + 0.4 * static_cast<double>(hi) + 3.0 * static_cast<double>(pass);
+                const uint64_t g_b = pli_headroom_b + ((tx_ms < ft.max_tx_ms) ? dup_tail_guard_const : 0ULL);
+                const size_t dup_wire_b = static_cast<size_t>(ft.pkt_actual_len[seq]) + 2u + 8u + arm.udp_ip_overhead_b;
+                if (!budget.try_spend_extra_at(tx_ms, dup_wire_b, g_b)) break;
                 const uint64_t did = dup_id++;
                 if (!ch.drop_repair(did, tx_ms)) {
                     const double arr = tx_ms + ch.jitter_repair_ms(did);
@@ -1145,6 +1159,27 @@ TrialOutcome run_trial_ew_rs(
         (arm.closed_loop_pli ? (24ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL) +
         (arm.udp_ip_overhead_b > 0u ? (16ULL * arm.udp_ip_overhead_b) : 0ULL);
     const uint8_t session_ep8 = static_cast<uint8_t>((seed >> 8u) & 0xFFu);
+    const uint64_t ew_tail_guard_const = 96ULL + 8ULL * (10ULL + arm.udp_ip_overhead_b);
+    auto ew_guard_at = [&](double t_ms) noexcept -> uint64_t {
+        return pli_headroom_b + ((t_ms < ft.max_tx_ms) ? ew_tail_guard_const : 0ULL);
+    };
+
+    CausalNackScheduler ew_nack_sched(
+        use_ew_nack, ft.pkt_tx_ms, ft.pkt_tier, ft.pkt_deadline_ms, gap_detect_ms,
+        arm.rtt_ms, 16u + arm.udp_ip_overhead_b, /*max_nack_tier=*/0u);
+
+    auto service_ew_nacks_up_to = [&](double now_ms) {
+        ew_nack_sched.advance_up_to(
+            now_ms, budget, ch, ew_guard_at(now_ms),
+            out.nack_sent_count, out.retx_sent_count, out.retx_wire_bytes,
+            [&](uint32_t s) { return static_cast<uint64_t>(ft.pkt_actual_len[s]) + 2u + 8u + arm.udp_ip_overhead_b; },
+            [&](uint32_t s, double sender_rx_ms) {
+                if (!ch.drop_retransmit(s, sender_rx_ms)) {
+                    const double arr = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
+                    if (arr < pkt_rec_ms[s]) pkt_rec_ms[s] = arr;
+                }
+            });
+    };
 
     struct EwWirePacket {
         double arr_ms;
@@ -1208,7 +1243,8 @@ TrialOutcome run_trial_ew_rs(
         }
         const size_t hdr_b = 14u + h_desc.size();
         const size_t wcost = static_cast<size_t>(pay_b) + hdr_b + arm.udp_ip_overhead_b;
-        if (!budget.can_spend_extra(wcost + pli_headroom_b) || !budget.try_spend_extra(wcost)) {
+        service_ew_nacks_up_to(tx_ms);
+        if (!budget.try_spend_extra_at(tx_ms, wcost, ew_guard_at(tx_ms))) {
             return 0u;
         }
 
@@ -1493,51 +1529,18 @@ TrialOutcome run_trial_ew_rs(
             ? std::clamp<uint32_t>(
                   static_cast<uint32_t>(std::floor(std::max(ft.dt_ms, arm.tau_ms - 8.0) / ft.dt_ms)), 1u, 4u)
             : 4u;
-    std::vector<uint8_t> ew_nack_handled(ft.total_src, 0u);
     double ewma_frame_b = 12000.0;
     uint64_t deferred_h_budget = 0u;
     double deferred_h_origin_ms = 0.0;
 
-    auto current_ew_nack_res = [&]() noexcept -> uint64_t {
+    auto current_ew_nack_res = [&](double t_ms) noexcept -> uint64_t {
         if (!use_ew_nack) return 0u;
         const uint64_t pool_b = std::clamp<uint64_t>(
             static_cast<uint64_t>(0.70 * ewma_frame_b), 4u * 1220u, 24u * 1220u);
-        const uint64_t avail = (budget.available_extra() > pli_headroom_b)
-                                   ? (budget.available_extra() - pli_headroom_b)
-                                   : 0u;
+        const uint64_t g_b = ew_guard_at(t_ms);
+        const uint64_t av = budget.available_extra_at(t_ms);
+        const uint64_t avail = (av > g_b) ? (av - g_b) : 0u;
         return std::min<uint64_t>(pool_b, static_cast<uint64_t>(0.38 * static_cast<double>(avail)));
-    };
-
-    auto service_ew_nacks_up_to = [&](double now_sender_ms) {
-        if (!use_ew_nack) return;
-        for (uint32_t s = 0; s < ft.total_src; ++s) {
-            if (ew_nack_handled[s] != 0u) continue;
-            if (ft.pkt_tx_ms[s] > now_sender_ms) break;
-            const double nack_tx_ms = gap_detect_ms[s];
-            if (nack_tx_ms >= 1e11) {
-                ew_nack_handled[s] = 1u;
-                continue;
-            }
-            const double sender_rx_ms = nack_tx_ms + 0.5 * arm.rtt_ms;
-            if (sender_rx_ms > now_sender_ms) continue;
-            ew_nack_handled[s] = 1u;
-            if (nack_tx_ms < ft.pkt_tx_ms[s] || sender_rx_ms <= ft.pkt_tx_ms[s]) std::abort();
-
-            const uint64_t rtcp_cost = 16u + arm.udp_ip_overhead_b;
-            if (!budget.can_spend_extra(rtcp_cost + pli_headroom_b) || !budget.try_spend_extra(rtcp_cost)) continue;
-            out.nack_sent_count += 1u;
-            if (ch.drop_feedback(s, nack_tx_ms)) continue;
-            if (ft.pkt_tier[s] != 0u || sender_rx_ms + 0.5 * arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) continue;
-
-            const uint64_t retx_cost = static_cast<uint64_t>(ft.pkt_actual_len[s]) + 2u + 8u + arm.udp_ip_overhead_b;
-            if (!budget.can_spend_extra(retx_cost + pli_headroom_b) || !budget.try_spend_extra(retx_cost)) continue;
-            out.retx_sent_count += 1u;
-            out.retx_wire_bytes += retx_cost;
-            if (!ch.drop_retransmit(s, sender_rx_ms)) {
-                const double arr = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
-                if (arr < pkt_rec_ms[s]) pkt_rec_ms[s] = arr;
-            }
-        }
     };
 
     for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
@@ -1557,16 +1560,18 @@ TrialOutcome run_trial_ew_rs(
             service_ew_nacks_up_to(ft.pkt_tx_ms[seq]);
             // Sub-cohort split at 180 columns so giant IDRs (>190 pkts) never drop tail packets unprotected!
             if (coh.cols.size() >= 180u) {
-                const uint64_t nres = current_ew_nack_res();
-                const uint64_t avail = (budget.available_extra() > pli_headroom_b + nres)
-                                           ? (budget.available_extra() - pli_headroom_b - nres)
-                                           : 0u;
+                const double t_sub0 = ft.pkt_tx_ms[seq] - 0.02;
+                service_ew_nacks_up_to(t_sub0);
+                const uint64_t g_sub = ew_guard_at(t_sub0);
+                const uint64_t nres = current_ew_nack_res(t_sub0);
+                const uint64_t av_sub = budget.available_extra_at(t_sub0);
+                const uint64_t avail = (av_sub > g_sub + nres) ? (av_sub - g_sub - nres) : 0u;
                 const uint64_t sub_target =
                     static_cast<uint64_t>(std::llround(arm.alpha_mid * static_cast<double>(avail)));
                 uint64_t sp = 0u;
                 uint32_t step = 0u;
                 while (sp < sub_target) {
-                    const size_t c = emit_ew_rep_causal(coh, false, ft.pkt_tx_ms[seq] - 0.02 + 0.02 * step);
+                    const size_t c = emit_ew_rep_causal(coh, false, t_sub0 + 0.02 * step);
                     if (c == 0u) break;
                     sp += c;
                     ++step;
@@ -1575,9 +1580,9 @@ TrialOutcome run_trial_ew_rs(
                 seal_cohort(coh);
             }
 
+            service_ew_nacks_up_to(ft.pkt_tx_ms[seq]);
             const size_t src_wire_b = static_cast<size_t>(ft.pkt_actual_len[seq]) + 2u + 8u + arm.udp_ip_overhead_b;
-            budget.release_media(ft.pkt_actual_len[seq]);
-            budget.charge_mandatory_source(src_wire_b);
+            budget.release_source_at(ft.pkt_tx_ms[seq], ft.pkt_orig_media_len[seq], src_wire_b);
 
             const uint8_t is_h = (ft.pkt_tier[seq] == 0u) ? 1u : 0u;
             coh.cols.push_back(seq);
@@ -1589,10 +1594,12 @@ TrialOutcome run_trial_ew_rs(
             const bool next_is_non_h = (k + 1u == n_pkts) || (ft.pkt_tier[p0 + k + 1u] != 0u);
             if (!emitted_mid && h_in_frame > 0u && is_h != 0u && next_is_non_h) {
                 emitted_mid = true;
-                const uint64_t nres = current_ew_nack_res();
-                const uint64_t avail_now = (budget.available_extra() > pli_headroom_b + nres)
-                                               ? (budget.available_extra() - pli_headroom_b - nres)
-                                               : 0u;
+                const double t_mid0 = ft.pkt_tx_ms[seq] + 0.05;
+                service_ew_nacks_up_to(t_mid0);
+                const uint64_t g_mid = ew_guard_at(t_mid0);
+                const uint64_t nres = current_ew_nack_res(t_mid0);
+                const uint64_t av_mid = budget.available_extra_at(t_mid0);
+                const uint64_t avail_now = (av_mid > g_mid + nres) ? (av_mid - g_mid - nres) : 0u;
                 const uint64_t h_want =
                     static_cast<uint64_t>(std::llround(arm.alpha_mid * static_cast<double>(avail_now)));
                 const bool pace_h = is_paced_tau && !fr.is_idr && (arm.tau_ms >= ft.dt_ms + 11.0);
@@ -1600,12 +1607,12 @@ TrialOutcome run_trial_ew_rs(
                     pace_h ? static_cast<uint64_t>(0.60 * static_cast<double>(h_want)) : h_want;
                 if (pace_h && h_want > imm_want) {
                     deferred_h_budget += (h_want - imm_want);
-                    deferred_h_origin_ms = ft.pkt_tx_ms[seq] + 0.05;
+                    deferred_h_origin_ms = t_mid0;
                 }
                 uint64_t h_sp = 0u;
                 uint32_t step = 0u;
                 while (h_sp < imm_want) {
-                    const size_t c = emit_ew_rep_causal(coh, true, ft.pkt_tx_ms[seq] + 0.05 + 0.05 * step);
+                    const size_t c = emit_ew_rep_causal(coh, true, t_mid0 + 0.05 * step);
                     if (c == 0u) break;
                     h_sp += c;
                     ++step;
@@ -1626,8 +1633,10 @@ TrialOutcome run_trial_ew_rs(
             uint64_t dsp = 0u;
             uint32_t step = 0u;
             while (dsp < deferred_h_budget) {
-                if (budget.available_extra() <= pli_headroom_b + current_ew_nack_res()) break;
-                const size_t c = emit_ew_rep_causal(coh, true, t_gap + 0.04 * step);
+                const double t_em = t_gap + 0.04 * step;
+                service_ew_nacks_up_to(t_em);
+                if (budget.available_extra_at(t_em) <= ew_guard_at(t_em) + current_ew_nack_res(t_em)) break;
+                const size_t c = emit_ew_rep_causal(coh, true, t_em);
                 if (c == 0u) break;
                 dsp += c;
                 ++step;
@@ -1641,8 +1650,11 @@ TrialOutcome run_trial_ew_rs(
                                         ? std::max(end_tx, std::min(next_start_tx - 0.25, end_tx + 0.35 * ft.dt_ms))
                                         : end_tx;
             uint32_t step = 0u;
-            while (budget.available_extra() > pli_headroom_b + current_ew_nack_res()) {
-                const size_t c = emit_ew_rep_causal(coh, pure_h, flush_tx + 0.05 * step);
+            while (true) {
+                const double t_em = flush_tx + 0.05 * step;
+                service_ew_nacks_up_to(t_em);
+                if (budget.available_extra_at(t_em) <= ew_guard_at(t_em) + current_ew_nack_res(t_em)) break;
+                const size_t c = emit_ew_rep_causal(coh, pure_h, t_em);
                 if (c == 0u) break;
                 ++step;
             }
@@ -1824,9 +1836,12 @@ TrialOutcome run_trial_v2_uep_single(
     uint32_t leg_wi = 0u;
     uint32_t rep_counter = 0u;
     std::vector<uint8_t> rep_tmp(1600u);
-    std::vector<uint8_t> nack_handled(ft.total_src, 0u);
+    const uint64_t uep1_tail_guard_const = 96ULL + 8ULL * per_src_hdr;
+    auto uep1_guard_at = [&](double t_ms) noexcept -> uint64_t {
+        return pli_headroom_b + ((t_ms < ft.max_tx_ms) ? uep1_tail_guard_const : 0ULL);
+    };
 
-    const bool use_nack = (arm.engine == "E9_V2_UEP_NACK_Hybrid") && (arm.rtt_ms + 5.0 <= arm.tau_ms);
+    const bool use_nack = (arm.engine == "E9_V2_UEP_NACK_Hybrid") && arm.closed_loop_pli && (arm.rtt_ms + 5.0 <= arm.tau_ms);
     const bool use_shear = (arm.engine == "E5_T03_Shear_2plusU");
     const bool is_e10_family =
         (arm.engine == "E10_V2_UEP_ScopedH_9CD" || arm.engine == "E9_V2_UEP_NACK_Hybrid" ||
@@ -1834,42 +1849,29 @@ TrialOutcome run_trial_v2_uep_single(
     const uint32_t h_dir = is_e10_family ? 4u : 1u;
     const uint32_t dir_mask = use_mask3_ablation ? 0x3u : 0x7u;
 
-    auto service_causal_nacks_up_to = [&](double now_sender_ms) {
-        if (!use_nack) return;
-        for (uint32_t s = 0; s < ft.total_src; ++s) {
-            if (nack_handled[s] != 0u) continue;
-            if (ft.pkt_tx_ms[s] > now_sender_ms) break;
-            const double nack_tx_ms = gap_detect_ms[s];
-            if (nack_tx_ms >= 1e11) {
-                nack_handled[s] = 1u;
-                continue;
-            }
-            const double sender_rx_ms = nack_tx_ms + 0.5 * arm.rtt_ms;
-            if (sender_rx_ms > now_sender_ms) continue;
-            nack_handled[s] = 1u;
-            if (nack_tx_ms < ft.pkt_tx_ms[s] || sender_rx_ms <= ft.pkt_tx_ms[s]) std::abort();
+    CausalNackScheduler uep1_nack_sched(
+        use_nack, ft.pkt_tx_ms, ft.pkt_tier, ft.pkt_deadline_ms, gap_detect_ms,
+        arm.rtt_ms, 16u + arm.udp_ip_overhead_b, /*max_nack_tier=*/0u);
 
-            const uint64_t rtcp_cost = 16u + arm.udp_ip_overhead_b;
-            if (!budget.can_spend_extra(rtcp_cost + pli_headroom_b) || !budget.try_spend_extra(rtcp_cost)) continue;
-            out.nack_sent_count += 1u;
-            if (ch.drop_feedback(s, nack_tx_ms)) continue;
-            if (ft.pkt_tier[s] != 0u || sender_rx_ms + 0.5 * arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) continue;
-
-            const uint64_t retx_cost = static_cast<uint64_t>(ft.pkt_actual_len[s]) + per_src_hdr;
-            if (!budget.can_spend_extra(retx_cost + pli_headroom_b) || !budget.try_spend_extra(retx_cost)) continue;
-            out.retx_sent_count += 1u;
-            out.retx_wire_bytes += retx_cost;
-            if (!ch.drop_retransmit(s, sender_rx_ms)) {
-                UepRxEvent rev{};
-                rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
-                rev.is_repair = false;
-                rev.src_seq = s;
-                rx_events.push_back(std::move(rev));
-            }
-        }
+    auto service_causal_nacks_up_to = [&](double now_ms) {
+        uep1_nack_sched.advance_up_to(
+            now_ms, budget, ch, uep1_guard_at(now_ms),
+            out.nack_sent_count, out.retx_sent_count, out.retx_wire_bytes,
+            [&](uint32_t s) { return static_cast<uint64_t>(ft.pkt_actual_len[s]) + per_src_hdr; },
+            [&](uint32_t s, double sender_rx_ms) {
+                if (!ch.drop_retransmit(s, sender_rx_ms)) {
+                    UepRxEvent rev{};
+                    rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
+                    rev.is_repair = false;
+                    rev.src_seq = s;
+                    rx_events.push_back(std::move(rev));
+                }
+            });
     };
 
     auto emit_uep_rep = [&](uint32_t directive, uint8_t cspan, uint16_t qcap, uint64_t newest_seq, double tx_ms) -> size_t {
+        service_causal_nacks_up_to(tx_ms);
+        const uint64_t g_b = uep1_guard_at(tx_ms);
         const uint32_t ord31 = rep_counter;
         const uint64_t ord =
             (static_cast<uint64_t>(directive & dir_mask) << 56u) |
@@ -1888,7 +1890,7 @@ TrialOutcome run_trial_v2_uep_single(
             return 0u;
         }
         const size_t est_cost = need_rw + 8u + arm.udp_ip_overhead_b;
-        if (!budget.can_spend_extra(est_cost + pli_headroom_b)) {
+        if (!budget.can_spend_extra_at(tx_ms, est_cost, g_b)) {
             return 0u;
         }
         size_t rw = 0u;
@@ -1899,7 +1901,7 @@ TrialOutcome run_trial_v2_uep_single(
             return 0u;
         }
         const size_t wire_cost = rw + 8u + arm.udp_ip_overhead_b;
-        if (!budget.try_spend_extra(wire_cost)) {
+        if (!budget.try_spend_extra_at(tx_ms, wire_cost, g_b)) {
             return 0u;
         }
         rep_counter += 1u;
@@ -1944,8 +1946,7 @@ TrialOutcome run_trial_v2_uep_single(
                 out.decoder_errors += 1u;
             }
             const size_t src_w = static_cast<size_t>(ft.pkt_actual_len[seq]) + per_src_hdr;
-            budget.release_media(ft.pkt_actual_len[seq]);
-            budget.charge_mandatory_source(src_w);
+            budget.release_source_at(ft.pkt_tx_ms[seq], ft.pkt_orig_media_len[seq], src_w);
 
             bool dropped = false;
             double arr = 0.0;
@@ -1992,9 +1993,9 @@ TrialOutcome run_trial_v2_uep_single(
                 }
             }
 
-            const uint64_t avail_now = (budget.available_extra() > pli_headroom_b)
-                                           ? (budget.available_extra() - pli_headroom_b)
-                                           : 0u;
+            const uint64_t g_end = uep1_guard_at(frame_end_tx);
+            const uint64_t av_end = budget.available_extra_at(frame_end_tx);
+            const uint64_t avail_now = (av_end > g_end) ? (av_end - g_end) : 0u;
             const uint64_t nack_res =
                 use_nack
                     ? static_cast<uint64_t>(0.35 * static_cast<double>(avail_now))
@@ -2021,8 +2022,9 @@ TrialOutcome run_trial_v2_uep_single(
             }
 
             if (arm.engine == "E3_V2_UEP_3Tier_EGS" && fr.frame_tier == 1u) {
-                const uint64_t cur_avail = (budget.available_extra() > pli_headroom_b + nack_res)
-                                               ? (budget.available_extra() - pli_headroom_b - nack_res)
+                const uint64_t cur_av = budget.available_extra_at(frame_end_tx);
+                const uint64_t cur_avail = (cur_av > g_end + nack_res)
+                                               ? (cur_av - g_end - nack_res)
                                                : 0u;
                 const uint64_t hm_cap = cur_avail / 2u;
                 uint64_t hm_now = 0u;
@@ -2038,9 +2040,13 @@ TrialOutcome run_trial_v2_uep_single(
             const bool is_mixed = (h_in_frame > 0u && h_in_frame < n_pkts);
             if (is_mixed || ((fi + 1u) % 4u == 0u) || (fi + 1u == tr.frames.size())) {
                 uint32_t step = 0u;
-                while (budget.available_extra() > pli_headroom_b + nack_res) {
-                    const size_t c = emit_uep_rep(3u, 0u, 0u, newest_seq, frame_end_tx + 0.05 * step);
-                    if (c == 0u || budget.available_extra() < pli_headroom_b + nack_res) break;
+                while (true) {
+                    const double t_em = frame_end_tx + 0.05 * step;
+                    service_causal_nacks_up_to(t_em);
+                    const uint64_t g_em = uep1_guard_at(t_em);
+                    if (budget.available_extra_at(t_em) <= g_em + nack_res) break;
+                    const size_t c = emit_uep_rep(3u, 0u, 0u, newest_seq, t_em);
+                    if (c == 0u || budget.available_extra_at(t_em) < g_em + nack_res) break;
                     ++step;
                 }
             }
@@ -2120,55 +2126,45 @@ TrialOutcome run_trial_t10_framing(
     const ArmParams& arm,
     uint64_t seed) {
     if (arm.engine == "E6_T10_FourSlot_Pack") {
-        // Honest causal 4-subslot coalescing: compute exact original media bytes first so +8B subslot directory
-        // headers are charged AGAINST original media bytes inside CausalWireBudget (NEVER inflating media_bytes!)
-        uint64_t orig_media = 0u;
-        for (const auto& fr : tr.frames) {
-            for (uint16_t sz : fr.pkt_sizes) orig_media += sz;
-        }
+        // Honest causal 4-subslot coalescing: record exact unpadded original media bytes per coalesced packet
+        // (`orig_media_sizes`) so +8B subslot directory headers are charged chronologically against original
+        // media bytes inside CausalWireBudget (`0` whole-clip lookahead, `0` chronological excess!).
         TraceSpec packed_tr = tr;
-        uint64_t packed_media = 0u;
         for (auto& fr : packed_tr.frames) {
             std::vector<uint16_t> new_sz;
+            std::vector<uint16_t> new_orig_m;
             std::vector<uint8_t> new_tr;
             size_t i = 0u;
             while (i < fr.pkt_sizes.size()) {
                 if (fr.pkt_sizes[i] <= 296u) {
                     uint16_t sum_b = 8u;
+                    uint16_t orig_m = 0u;
                     const uint8_t t0 = fr.pkt_tiers[i];
                     uint32_t cnt = 0u;
                     while (i < fr.pkt_sizes.size() && cnt < 4u && fr.pkt_tiers[i] == t0 &&
                            fr.pkt_sizes[i] <= 296u && sum_b + fr.pkt_sizes[i] <= 1200u) {
                         sum_b = static_cast<uint16_t>(sum_b + fr.pkt_sizes[i]);
+                        orig_m = static_cast<uint16_t>(orig_m + fr.pkt_sizes[i]);
                         ++i;
                         ++cnt;
                     }
                     new_sz.push_back(sum_b);
+                    new_orig_m.push_back(orig_m);
                     new_tr.push_back(t0);
-                    packed_media += sum_b;
                 } else {
                     new_sz.push_back(fr.pkt_sizes[i]);
+                    new_orig_m.push_back(fr.pkt_sizes[i]);
                     new_tr.push_back(fr.pkt_tiers[i]);
-                    packed_media += fr.pkt_sizes[i];
                     ++i;
                 }
             }
             fr.pkt_sizes = std::move(new_sz);
+            fr.orig_media_sizes = std::move(new_orig_m);
             fr.pkt_tiers = std::move(new_tr);
         }
         ArmParams sub_arm = arm;
         sub_arm.engine = "E2_V2_UEP_2Tier_EGS";
-        // Scale sub_arm overhead down by orig_media / packed_media so spent_wire <= (1 + ratio) * orig_media!
-        const double scale = static_cast<double>(orig_media) / static_cast<double>(std::max<uint64_t>(1u, packed_media));
-        sub_arm.fec_overhead_ratio = std::max(0.02, (1.0 + arm.fec_overhead_ratio) * scale - 1.0 - 0.001);
-        TrialOutcome res = run_trial_v2_uep_single(packed_tr, ch_cfg, sub_arm, seed);
-        res.media_payload_bytes = orig_media;
-        const uint64_t num = static_cast<uint64_t>(std::llround((1.0 + arm.fec_overhead_ratio) * 1000.0));
-        if (res.total_wire_bytes * 1000ULL > orig_media * num) {
-            res.overshoot_trials += 1u;
-            res.verified_ok = false;
-        }
-        return res;
+        return run_trial_v2_uep_single(packed_tr, ch_cfg, sub_arm, seed);
     }
 
     TrialOutcome out{};
@@ -2234,11 +2230,16 @@ TrialOutcome run_trial_t10_framing(
     uint64_t global_rep_id = 0u;
     int64_t last_lseq0 = -1, last_lseq1 = -1;
     std::vector<uint8_t> rtmp(1600u);
+    const uint64_t dual_tail_guard_const = 96ULL + 8ULL * per_src_hdr;
+    auto dual_guard_at = [&](double t_ms) noexcept -> uint64_t {
+        return pli_headroom_b + ((t_ms < ft.max_tx_ms) ? dual_tail_guard_const : 0ULL);
+    };
 
     auto emit_dual_rep = [&](uint8_t sid, uint32_t dir, double tx_ms) -> size_t {
         V2UepPair& pr = (sid == 0u) ? p0_stream : p1_stream;
         const int64_t nseq = (sid == 0u) ? last_lseq0 : last_lseq1;
         if (nseq < 0) return 0u;
+        const uint64_t g_b = dual_guard_at(tx_ms);
         uint32_t& rc = (sid == 0u) ? rord0 : rord1;
         const uint32_t ord31 = rc;
         const uint64_t ord = (static_cast<uint64_t>(dir & 0x7u) << 56u) | static_cast<uint64_t>(ord31);
@@ -2250,7 +2251,7 @@ TrialOutcome run_trial_t10_framing(
             return 0u;
         }
         if (qst != SERVAL_STATUS_INVALID_SIZE || need_rw == 0u) return 0u;
-        if (!budget.can_spend_extra(need_rw + 9u + arm.udp_ip_overhead_b + pli_headroom_b)) return 0u;
+        if (!budget.can_spend_extra_at(tx_ms, need_rw + 9u + arm.udp_ip_overhead_b, g_b)) return 0u;
         size_t rw = 0u;
         const serval_status_t est =
             serval_stream_v2_encoder_emit_repair(pr.enc, ord, rtmp.data(), rtmp.size(), &rw);
@@ -2259,7 +2260,7 @@ TrialOutcome run_trial_t10_framing(
             return 0u;
         }
         const size_t wcost = rw + 9u + arm.udp_ip_overhead_b;
-        if (!budget.try_spend_extra(wcost)) {
+        if (!budget.try_spend_extra_at(tx_ms, wcost, g_b)) {
             return 0u;
         }
         rc += 1u;
@@ -2295,8 +2296,7 @@ TrialOutcome run_trial_t10_framing(
             else { last_lseq1 = static_cast<int64_t>(local_seq[seq]); ++s1_in_f; }
 
             const size_t src_w = static_cast<size_t>(ft.pkt_actual_len[seq]) + per_src_hdr;
-            budget.release_media(ft.pkt_actual_len[seq]);
-            budget.charge_mandatory_source(src_w);
+            budget.release_source_at(ft.pkt_tx_ms[seq], ft.pkt_orig_media_len[seq], src_w);
 
             if (!ch.drop_source(seq, ft.pkt_tx_ms[seq])) {
                 DualRxEvent ev{};
@@ -2311,9 +2311,9 @@ TrialOutcome run_trial_t10_framing(
         const double tx_end = ft.pkt_tx_ms[p0 + n_pkts - 1u] + 0.08;
         if (is_twin) {
             if (s0_in_f > 0u) {
-                const uint64_t avail = (budget.available_extra() > pli_headroom_b)
-                                           ? (budget.available_extra() - pli_headroom_b)
-                                           : 0u;
+                const uint64_t g_end = dual_guard_at(tx_end);
+                const uint64_t av_end = budget.available_extra_at(tx_end);
+                const uint64_t avail = (av_end > g_end) ? (av_end - g_end) : 0u;
                 const uint64_t h_want =
                     static_cast<uint64_t>(std::llround(arm.alpha_mid * static_cast<double>(avail)));
                 uint64_t h_sp = 0u;
@@ -2327,20 +2327,24 @@ TrialOutcome run_trial_t10_framing(
             }
             if (((fi + 1u) % 4u == 0u) || (fi + 1u == tr.frames.size())) {
                 uint32_t step = 0u;
-                while (budget.available_extra() > pli_headroom_b) {
+                while (true) {
+                    const double t_em = tx_end + 0.05 * step;
+                    if (budget.available_extra_at(t_em) <= dual_guard_at(t_em)) break;
                     const uint8_t target_sid = (last_lseq1 >= 0 && s1_in_f > 0u) ? 1u : 0u;
-                    if (emit_dual_rep(target_sid, 3u, tx_end + 0.05 * step) == 0u) break;
+                    if (emit_dual_rep(target_sid, 3u, t_em) == 0u) break;
                     ++step;
                 }
             }
         } else {
             const uint32_t dir = (fr.frame_tier == 0u) ? 4u : 3u;
             uint32_t step = 0u;
-            while (budget.available_extra() > pli_headroom_b) {
+            while (true) {
+                const double t_em = tx_end + 0.05 * step;
+                if (budget.available_extra_at(t_em) <= dual_guard_at(t_em)) break;
                 size_t c = 0u;
-                if (s1_in_f > 0u && ((rord1 <= rord0 / 2u) || s0_in_f == 0u)) c = emit_dual_rep(1u, dir, tx_end + 0.05 * step);
-                if (c == 0u && s0_in_f > 0u) c = emit_dual_rep(0u, dir, tx_end + 0.05 * step);
-                if (c == 0u && s1_in_f > 0u) c = emit_dual_rep(1u, dir, tx_end + 0.05 * step);
+                if (s1_in_f > 0u && ((rord1 <= rord0 / 2u) || s0_in_f == 0u)) c = emit_dual_rep(1u, dir, t_em);
+                if (c == 0u && s0_in_f > 0u) c = emit_dual_rep(0u, dir, t_em);
+                if (c == 0u && s1_in_f > 0u) c = emit_dual_rep(1u, dir, t_em);
                 if (c == 0u) break;
                 ++step;
             }
@@ -2505,7 +2509,6 @@ TrialOutcome run_trial_r4_breakthrough(
 
     uint32_t rep_counter = 0u;
     std::vector<uint8_t> rep_tmp(1600u);
-    std::vector<uint8_t> nack_handled(ft.total_src, 0u);
 
     // R4-A2 & E10: Exact ARQ slack gate s_arq = tau - RTT - 5.5 ms with causal running EWMA frame-size pool
     // (ZERO clip bitrate_mbps lookahead and ZERO ft.max_tx_ms end-of-trace lookahead!)
@@ -2513,54 +2516,40 @@ TrialOutcome run_trial_r4_breakthrough(
     const bool nack_active = feat.adaptive_rtt_nack && (arq_slack_ms > 0.0);
     const uint8_t max_nack_tier = (arq_slack_ms >= 16.0) ? 1u : 0u;  // L0 + L1 ref when slack >= 16 ms!
     double ewma_frame_bytes = 12000.0;
+    const uint64_t r4b_tail_guard_const = 96ULL + 8ULL * per_src_hdr;
+    auto r4b_guard_at = [&](double t_ms) noexcept -> uint64_t {
+        return pli_headroom_b + ((t_ms < ft.max_tx_ms) ? r4b_tail_guard_const : 0ULL);
+    };
 
-    auto current_nack_reserve = [&]() noexcept -> uint64_t {
+    auto current_nack_reserve = [&](double t_ms) noexcept -> uint64_t {
         if (!nack_active) return 0u;
         const double est_extra_per_frame = 0.23 * ewma_frame_bytes;
         const uint64_t causal_pool_b =
             std::clamp<uint64_t>(static_cast<uint64_t>(3.0 * est_extra_per_frame), 6u * 1220u, 28u * 1220u);
-        const uint64_t avail = (budget.available_extra() > pli_headroom_b)
-                                   ? (budget.available_extra() - pli_headroom_b)
-                                   : 0u;
+        const uint64_t g_b = r4b_guard_at(t_ms);
+        const uint64_t av = budget.available_extra_at(t_ms);
+        const uint64_t avail = (av > g_b) ? (av - g_b) : 0u;
         return std::min<uint64_t>(causal_pool_b, static_cast<uint64_t>(0.42 * static_cast<double>(avail)));
     };
 
-    auto service_causal_nacks_up_to = [&](double now_sender_ms) {
-        if (!nack_active) return;
-        for (uint32_t s = 0; s < ft.total_src; ++s) {
-            if (nack_handled[s] != 0u) continue;
-            if (ft.pkt_tx_ms[s] > now_sender_ms) break;
-            const double nack_tx_ms = gap_detect_ms[s];
-            if (nack_tx_ms >= 1e11) {
-                nack_handled[s] = 1u;
-                continue;
-            }
-            const double sender_rx_ms = nack_tx_ms + 0.5 * arm.rtt_ms;
-            if (sender_rx_ms > now_sender_ms) continue;
-            nack_handled[s] = 1u;
-            if (nack_tx_ms < ft.pkt_tx_ms[s] || sender_rx_ms <= ft.pkt_tx_ms[s]) std::abort();
+    CausalNackScheduler r4b_nack_sched(
+        nack_active, ft.pkt_tx_ms, ft.pkt_tier, ft.pkt_deadline_ms, gap_detect_ms,
+        arm.rtt_ms, 16u + arm.udp_ip_overhead_b, max_nack_tier);
 
-            const uint64_t rtcp_cost = 16u + arm.udp_ip_overhead_b;
-            if (!budget.can_spend_extra(rtcp_cost + pli_headroom_b) || !budget.try_spend_extra(rtcp_cost)) continue;
-            out.nack_sent_count += 1u;
-            if (ch.drop_feedback(s, nack_tx_ms)) continue;
-            if (ft.pkt_tier[s] > max_nack_tier ||
-                sender_rx_ms + 0.5 * arm.rtt_ms + 2.0 > ft.pkt_deadline_ms[s]) {
-                continue;
-            }
-
-            const uint64_t retx_cost = static_cast<uint64_t>(ft.pkt_actual_len[s]) + per_src_hdr;
-            if (!budget.can_spend_extra(retx_cost + pli_headroom_b) || !budget.try_spend_extra(retx_cost)) continue;
-            out.retx_sent_count += 1u;
-            out.retx_wire_bytes += retx_cost;
-            if (!ch.drop_retransmit(s, sender_rx_ms)) {
-                UepRxEvent rev{};
-                rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
-                rev.is_repair = false;
-                rev.src_seq = s;
-                rx_events.push_back(std::move(rev));
-            }
-        }
+    auto service_causal_nacks_up_to = [&](double now_ms) {
+        r4b_nack_sched.advance_up_to(
+            now_ms, budget, ch, r4b_guard_at(now_ms),
+            out.nack_sent_count, out.retx_sent_count, out.retx_wire_bytes,
+            [&](uint32_t s) { return static_cast<uint64_t>(ft.pkt_actual_len[s]) + per_src_hdr; },
+            [&](uint32_t s, double sender_rx_ms) {
+                if (!ch.drop_retransmit(s, sender_rx_ms)) {
+                    UepRxEvent rev{};
+                    rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
+                    rev.is_repair = false;
+                    rev.src_seq = s;
+                    rx_events.push_back(std::move(rev));
+                }
+            });
     };
 
     uint64_t last_m1_newest_seq = UINT64_MAX;
@@ -2568,6 +2557,9 @@ TrialOutcome run_trial_r4_breakthrough(
     uint64_t wire_rep_idx = 0u;
     auto emit_r4_rep = [&](uint32_t directive, uint8_t cspan, uint16_t qcap, uint64_t newest_seq,
                            double tx_ms, uint64_t extra_guard_b = 0u) -> size_t {
+        service_causal_nacks_up_to(tx_ms);
+        (void)extra_guard_b;
+        const uint64_t g_b = r4b_guard_at(tx_ms);
         // O10: On GF(2^8) M1 NormCauchy (15 rows per support), align the first repair at each new
         // `newest_seq` to `ord31 % 15 == 0` (Row0-XOR fast path) while advancing monotonically within
         // the same `newest_seq` so `A -> B -> A` gap pacing / varlen reinvestment never re-emits a
@@ -2613,7 +2605,7 @@ TrialOutcome run_trial_r4_breakthrough(
             return 0u;
         }
         const size_t est_cost = need_rw + 8u + arm.udp_ip_overhead_b;
-        if (!budget.can_spend_extra(est_cost + pli_headroom_b + extra_guard_b)) {
+        if (!budget.can_spend_extra_at(tx_ms, est_cost, g_b)) {
             return 0u;
         }
         size_t rw = 0u;
@@ -2624,7 +2616,7 @@ TrialOutcome run_trial_r4_breakthrough(
             return 0u;
         }
         const size_t wire_cost = rw + 8u + arm.udp_ip_overhead_b;
-        if (!budget.try_spend_extra(wire_cost)) {
+        if (!budget.try_spend_extra_at(tx_ms, wire_cost, g_b)) {
             return 0u;
         }
         if (feat.use_gf8_m1_schur) {
@@ -2653,10 +2645,11 @@ TrialOutcome run_trial_r4_breakthrough(
     auto try_reinvest_varlen_7class = [&](uint32_t base_tier_dir, uint8_t live_span, uint64_t newest_seq,
                                           double tx_ms, uint64_t nack_res, uint64_t extra_guard_b) -> size_t {
         if (!feat.varlen_7class_reinvest) return 0u;
-        const uint64_t tot_guard = pli_headroom_b + nack_res + extra_guard_b;
-        const uint64_t avail = (budget.available_extra() > tot_guard)
-                                   ? (budget.available_extra() - tot_guard)
-                                   : 0u;
+        (void)extra_guard_b;
+        service_causal_nacks_up_to(tx_ms);
+        const uint64_t tot_guard = r4b_guard_at(tx_ms) + nack_res;
+        const uint64_t av_now = budget.available_extra_at(tx_ms);
+        const uint64_t avail = (av_now > tot_guard) ? (av_now - tot_guard) : 0u;
         if (avail < 96u) return 0u;
         const uint8_t eff_span = (live_span > 0u) ? live_span : static_cast<uint8_t>(std::min<uint64_t>(newest_seq + 1ULL, win_w));
         const uint64_t w_start = newest_seq + 1ULL - eff_span;
@@ -2724,8 +2717,7 @@ TrialOutcome run_trial_r4_breakthrough(
                 out.decoder_errors += 1u;
             }
             const size_t src_w = static_cast<size_t>(ft.pkt_actual_len[seq]) + per_src_hdr;
-            budget.release_media(ft.pkt_actual_len[seq]);
-            budget.charge_mandatory_source(src_w);
+            budget.release_source_at(ft.pkt_tx_ms[seq], ft.pkt_orig_media_len[seq], src_w);
 
             if (!sys_dropped[seq]) {
                 UepRxEvent ev{};
@@ -2741,11 +2733,12 @@ TrialOutcome run_trial_r4_breakthrough(
                 ++intra_pkts_since_emit;
                 if (intra_pkts_since_emit >= sub_block_cap && (k + 20u < n_pkts)) {
                     const double tx_now = ft.pkt_tx_ms[seq] + 0.02;
-                    const uint64_t nres = current_nack_reserve();
+                    service_causal_nacks_up_to(tx_now);
+                    const uint64_t nres = current_nack_reserve(tx_now);
+                    const uint64_t g_now = r4b_guard_at(tx_now);
+                    const uint64_t av_now = budget.available_extra_at(tx_now);
                     const uint64_t chunk_avail =
-                        (budget.available_extra() > pli_headroom_b + nres + tail_hdr_guard)
-                            ? (budget.available_extra() - pli_headroom_b - nres - tail_hdr_guard)
-                            : 0u;
+                        (av_now > g_now + nres) ? (av_now - g_now - nres) : 0u;
                     const double chunk_share = fr.is_idr ? 1.00 : arm.alpha_mid;
                     const uint64_t chunk_target =
                         static_cast<uint64_t>(std::llround(chunk_share * static_cast<double>(chunk_avail)));
@@ -2771,11 +2764,12 @@ TrialOutcome run_trial_r4_breakthrough(
             if (is_mixed_frame && !emitted_mid_mixed && ft.pkt_tier[seq] == 0u && next_is_non_h) {
                 emitted_mid_mixed = true;
                 const double tx_mid = ft.pkt_tx_ms[seq] + 0.04;
-                const uint64_t nres = current_nack_reserve();
+                service_causal_nacks_up_to(tx_mid);
+                const uint64_t nres = current_nack_reserve(tx_mid);
+                const uint64_t g_mid = r4b_guard_at(tx_mid);
+                const uint64_t av_mid = budget.available_extra_at(tx_mid);
                 const uint64_t spendable =
-                    (budget.available_extra() > pli_headroom_b + nres + tail_hdr_guard)
-                        ? (budget.available_extra() - pli_headroom_b - nres - tail_hdr_guard)
-                        : 0u;
+                    (av_mid > g_mid + nres) ? (av_mid - g_mid - nres) : 0u;
                 const uint64_t h_target =
                     static_cast<uint64_t>(std::llround(arm.alpha_mid * static_cast<double>(spendable)));
                 const uint64_t imm_target =
@@ -2825,8 +2819,9 @@ TrialOutcome run_trial_r4_breakthrough(
             while (p_sp < paced_ref_budget[fi]) {
                 const bool in_gap_wave = (p_sp >= wave_a_cap) && (t_gap_leaf > frame_end_tx + 0.25);
                 const double t_em = in_gap_wave ? (t_gap_leaf + 0.03 * step) : (frame_end_tx - 0.03 + 0.03 * step);
-                const uint64_t nres = current_nack_reserve();
-                if (budget.available_extra() <= pli_headroom_b + nres + tail_hdr_guard) break;
+                service_causal_nacks_up_to(t_em);
+                const uint64_t nres = current_nack_reserve(t_em);
+                if (budget.available_extra_at(t_em) <= r4b_guard_at(t_em) + nres) break;
                 const uint8_t lsp =
                     feat.deadline_scoped_span
                         ? compute_live_deadline_span(newest_seq, win_w, t_em, ft.pkt_deadline_ms)
@@ -2838,11 +2833,12 @@ TrialOutcome run_trial_r4_breakthrough(
             }
         }
 
-        const uint64_t nres = current_nack_reserve();
+        service_causal_nacks_up_to(frame_end_tx);
+        const uint64_t nres = current_nack_reserve(frame_end_tx);
+        const uint64_t g_end_r4 = r4b_guard_at(frame_end_tx);
+        const uint64_t av_end_r4 = budget.available_extra_at(frame_end_tx);
         const uint64_t spendable =
-            (budget.available_extra() > pli_headroom_b + nres + tail_hdr_guard)
-                ? (budget.available_extra() - pli_headroom_b - nres - tail_hdr_guard)
-                : 0u;
+            (av_end_r4 > g_end_r4 + nres) ? (av_end_r4 - g_end_r4 - nres) : 0u;
 
         const bool is_pure_h_frame = (h_in_frame == n_pkts && n_pkts > 0u);
         const bool is_pure_m_ref_frame = (h_in_frame == 0u && m_in_frame > 0u && fr.is_ref);
@@ -2914,8 +2910,11 @@ TrialOutcome run_trial_r4_breakthrough(
             // Emit deadline-scoped `Full` (`directive = 7` / `3`) repairs + 7-class tail reinvestment!
             const double base_full_tx = (tight_leaf_flush && feat.cross_frame_pacing) ? t_gap_leaf : frame_end_tx;
             uint32_t step = 0u;
-            while (budget.available_extra() > pli_headroom_b + nres + tail_hdr_guard) {
+            while (true) {
                 const double t_em = base_full_tx + 0.04 * step;
+                service_causal_nacks_up_to(t_em);
+                const uint64_t nres_em = current_nack_reserve(t_em);
+                if (budget.available_extra_at(t_em) <= r4b_guard_at(t_em) + nres_em) break;
                 const uint8_t lsp =
                     feat.deadline_scoped_span
                         ? compute_live_deadline_span(newest_seq, win_w, t_em, ft.pkt_deadline_ms)
@@ -2929,7 +2928,8 @@ TrialOutcome run_trial_r4_breakthrough(
                 feat.deadline_scoped_span
                     ? compute_live_deadline_span(newest_seq, win_w, base_full_tx + 0.25, ft.pkt_deadline_ms)
                     : 0u;
-            (void)try_reinvest_varlen_7class(7u, tail_sp, newest_seq, base_full_tx + 0.25, nres, tail_hdr_guard);
+            (void)try_reinvest_varlen_7class(
+                7u, tail_sp, newest_seq, base_full_tx + 0.25, current_nack_reserve(base_full_tx + 0.25), tail_hdr_guard);
         }
         ewma_frame_bytes = 0.85 * ewma_frame_bytes + 0.15 * static_cast<double>(frame_media_released);
     }
@@ -3125,6 +3125,7 @@ int main(int argc, char** argv) {
     std::atomic<size_t> next_job{0u};
     std::atomic<bool> any_verify_fail{false};
     std::atomic<uint64_t> total_overshoot_trials{0u};
+    std::atomic<uint64_t> total_chrono_overshoot_trials{0u};
     std::atomic<uint64_t> total_dec_errors{0u};
 
     auto worker = [&]() {
@@ -3175,11 +3176,16 @@ int main(int argc, char** argv) {
 
                 if (!cur.verified_ok) any_verify_fail.store(true, std::memory_order_relaxed);
                 if (cur.overshoot_trials > 0u) total_overshoot_trials.fetch_add(cur.overshoot_trials, std::memory_order_relaxed);
+                if (cur.chrono_overshoot_trials > 0u) {
+                    total_chrono_overshoot_trials.fetch_add(cur.chrono_overshoot_trials, std::memory_order_relaxed);
+                }
                 if (cur.decoder_errors > 0u) total_dec_errors.fetch_add(cur.decoder_errors, std::memory_order_relaxed);
 
                 agg.media_payload_bytes += cur.media_payload_bytes;
                 agg.total_wire_bytes += cur.total_wire_bytes;
                 agg.overshoot_trials += cur.overshoot_trials;
+                agg.chrono_overshoot_trials += cur.chrono_overshoot_trials;
+                agg.max_chrono_excess_bytes = std::max(agg.max_chrono_excess_bytes, cur.max_chrono_excess_bytes);
                 agg.total_pkts += cur.total_pkts;
                 agg.h_pkts += cur.h_pkts;
                 agg.uncond_miss_all_pkts += cur.uncond_miss_all_pkts;
@@ -3225,10 +3231,10 @@ int main(int argc, char** argv) {
                 60000.0 * static_cast<double>(agg.pli_count) / std::max(1.0, agg.trace_dur_ms);
             const uint64_t tot_bit_exact = agg.libserval_verified_pkts + agg.sim_verified_pkts;
 
-            char buf[1536];
+            char buf[1600];
             std::snprintf(
                 buf, sizeof(buf),
-                "%s,%s,%.3f,%.3f,%.1f,%d,%.1f,%s,%s,%s,%s,%s,%.2f,%.2f,%u,%llu,%llu,%.6f,%llu,"
+                "%s,%s,%.3f,%.3f,%.1f,%d,%.1f,%s,%s,%s,%s,%s,%.2f,%.2f,%u,%llu,%llu,%.6f,%llu,%llu,%llu,"
                 "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.4f,%.2f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%d,%s,%s\n",
                 j.arm.arm_id.c_str(),
                 j.arm.engine.c_str(),
@@ -3249,6 +3255,8 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(agg.total_wire_bytes),
                 wire_ratio,
                 static_cast<unsigned long long>(agg.overshoot_trials),
+                static_cast<unsigned long long>(agg.chrono_overshoot_trials),
+                static_cast<unsigned long long>(agg.max_chrono_excess_bytes),
                 miss_all_pct,
                 miss_h_pct,
                 h_deliv_pct,
@@ -3281,18 +3289,19 @@ int main(int argc, char** argv) {
 
     if (any_verify_fail.load()) {
         std::fprintf(stderr,
-                     "[FATAL] Verification FAILED (overshoot_trials=%llu, decoder_errors=%llu)!\n",
+                     "[FATAL] Verification FAILED (overshoot_trials=%llu, chrono_overshoot_trials=%llu, decoder_errors=%llu)!\n",
                      static_cast<unsigned long long>(total_overshoot_trials.load()),
+                     static_cast<unsigned long long>(total_chrono_overshoot_trials.load()),
                      static_cast<unsigned long long>(total_dec_errors.load()));
         return 1;
     }
 
     std::ofstream out(out_csv);
     out << "arm_id,engine,fec_overhead_ratio,alpha_mid,tau_ms,closed_loop_pli,rtt_ms,channel,trace_id,split,codec,gop_mode,psnr_y_db,bitrate_mbps,seeds,"
-           "media_bytes,wire_bytes,wire_ratio,overshoot_trials,uncond_miss_all_pct,uncond_miss_h_pct,h_deliv_pct,full_deliv_pct,playable_l0_pct,playable_all_pct,"
+           "media_bytes,wire_bytes,wire_ratio,overshoot_trials,chrono_overshoot_trials,max_chrono_excess_bytes,uncond_miss_all_pct,uncond_miss_h_pct,h_deliv_pct,full_deliv_pct,playable_l0_pct,playable_all_pct,"
            "freeze_ms_per_min,dag_freeze_ms_per_min,freeze_pct,pli_per_min,nack_sent,retx_sent,retx_wire_bytes,libserval_verified_pkts,sim_verified_pkts,bit_exact_checks,capacity_exceeded,decoder_errors,verified,git_sha,bin_sha256\n";
     for (const auto& r : row_outputs) out << r;
-    std::printf("[OK] Evaluated %zu jobs across %u threads (%s) — 0 overshoots, 0 decoder errors, 100%% memcmp verified (isa=%s, sha=%s, bin=%s)\n",
+    std::printf("[OK] Evaluated %zu jobs across %u threads (%s) — 0 final & chronological overshoots, 0 decoder errors, 100%% memcmp verified (isa=%s, sha=%s, bin=%s)\n",
                 jobs.size(), num_threads, out_csv.c_str(), serval_active_isa_name(), SERVAL_GIT_SHA, bin_sha.c_str());
     return 0;
 }

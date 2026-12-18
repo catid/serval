@@ -415,7 +415,7 @@ func (e *StreamEncoder) NumThreads() uint32 {
 type decoderState struct {
 	opMu           sync.Mutex
 	cbGID          atomic.Int64
-	cbDepth        int
+	cbDepth        atomic.Int32
 	raw            *C.serval_stream_decoder_t
 	cbHandle       cgo.Handle
 	retiredHandles []cgo.Handle
@@ -468,22 +468,42 @@ func (st *decoderState) isCallbackOwner() bool {
 	return gid > 0 && owner == gid
 }
 
+// hasAmbiguousActiveCallback returns true when a callback is currently in flight (cbDepth > 0)
+// and goroutine-ID parsing failed (<= 0), in which case blocking on opMu.Lock() could deadlock
+// a synchronous reentrant callback or panic-hook call on the mutex-holding goroutine (R43-P2-2).
+func (st *decoderState) hasAmbiguousActiveCallback() bool {
+	if st.cbDepth.Load() <= 0 {
+		return false
+	}
+	owner := st.cbGID.Load()
+	if owner <= 0 {
+		return true
+	}
+	return currentGoroutineID() <= 0
+}
+
 func (st *decoderState) enterCallback() int64 {
 	gid := currentGoroutineID()
 	prev := st.cbGID.Swap(gid)
-	st.cbDepth++
+	st.cbDepth.Add(1)
 	return prev
 }
 
 func (st *decoderState) exitCallback(prev int64) {
-	if st.cbDepth > 0 {
-		st.cbDepth--
+	for {
+		cur := st.cbDepth.Load()
+		if cur <= 0 {
+			break
+		}
+		if st.cbDepth.CompareAndSwap(cur, cur-1) {
+			break
+		}
 	}
 	st.cbGID.Store(prev)
 }
 
 func (st *decoderState) flushRetiredLocked() {
-	if st.cbDepth == 0 && len(st.retiredHandles) > 0 {
+	if st.cbDepth.Load() == 0 && len(st.retiredHandles) > 0 {
 		for _, h := range st.retiredHandles {
 			if h != 0 {
 				h.Delete()
@@ -497,7 +517,7 @@ func (st *decoderState) retireHandleLocked(h cgo.Handle) {
 	if h == 0 {
 		return
 	}
-	if st.cbDepth > 0 {
+	if st.cbDepth.Load() > 0 {
 		st.retiredHandles = append(st.retiredHandles, h)
 	} else {
 		h.Delete()
@@ -517,6 +537,9 @@ func (d *StreamDecoder) beginExclusive(allowInCallback bool) (*decoderState, *C.
 			return nil, nil, false, true
 		}
 		return st, st.raw, true, true
+	}
+	if st.hasAmbiguousActiveCallback() {
+		return nil, nil, false, true
 	}
 	st.opMu.Lock()
 	if st.raw == nil {
@@ -538,7 +561,7 @@ func (d *StreamDecoder) Close() error {
 		return nil
 	}
 	st := d.st
-	if st.isCallbackOwner() {
+	if st.isCallbackOwner() || st.hasAmbiguousActiveCallback() {
 		return ErrInvalidArgument
 	}
 	st.opMu.Lock()
@@ -546,7 +569,7 @@ func (d *StreamDecoder) Close() error {
 	if st.raw == nil {
 		return nil
 	}
-	if st.cbDepth > 0 {
+	if st.cbDepth.Load() > 0 {
 		return ErrInvalidArgument
 	}
 	rc := C.serval_stream_decoder_destroy(st.raw)

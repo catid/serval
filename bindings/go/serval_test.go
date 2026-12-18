@@ -723,7 +723,22 @@ func TestCallbackOwnerSentinelAndPanickingHookCleanup(t *testing.T) {
 	if dec.st.isCallbackOwner() {
 		t.Fatalf("isCallbackOwner matched -1 parse-failure sentinel")
 	}
+	// R43-P2-2: With opMu held on the current goroutine, cbDepth=1, and cbGID=-1,
+	// reentrant Close / AddSourcePacket / Stats MUST return ErrInvalidArgument immediately instead of deadlocking!
+	dec.st.opMu.Lock()
+	dec.st.cbDepth.Store(1)
+	if err := dec.Close(); err != ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument on Close() under failed-GID callback, got %v", err)
+	}
+	if err := dec.AddSourcePacket(0, make([]byte, cfg.PacketBytes)); err != ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument on AddSourcePacket() under failed-GID callback, got %v", err)
+	}
+	if _, err := dec.Stats(); err != ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument on Stats() under failed-GID callback, got %v", err)
+	}
+	dec.st.cbDepth.Store(0)
 	dec.st.cbGID.Store(0)
+	dec.st.opMu.Unlock()
 	if dec.st.isCallbackOwner() {
 		t.Fatalf("isCallbackOwner matched 0 idle sentinel")
 	}
@@ -766,8 +781,8 @@ func TestCallbackOwnerSentinelAndPanickingHookCleanup(t *testing.T) {
 	if !hookCalled {
 		t.Fatalf("expected callbackPanicHook to be invoked")
 	}
-	if dec.st.cbDepth != 0 || dec.st.cbGID.Load() != 0 {
-		t.Fatalf("stale callback state after panicking hook: cbDepth=%d cbGID=%d", dec.st.cbDepth, dec.st.cbGID.Load())
+	if dec.st.cbDepth.Load() != 0 || dec.st.cbGID.Load() != 0 {
+		t.Fatalf("stale callback state after panicking hook: cbDepth=%d cbGID=%d", dec.st.cbDepth.Load(), dec.st.cbGID.Load())
 	}
 	// Subsequent normal operations on dec must still acquire opMu and succeed cleanly!
 	if err := dec.Reset(&cfg); err != nil {

@@ -394,23 +394,52 @@ def main() -> int:
             check=True,
         )
 
-    # 3. Audit every single raw row for strict causal wire ceiling & 0 decoder errors!
-    raw_rows = list(csv.DictReader(raw_csv.open("r", encoding="utf-8")))
+    # 3. Audit every single raw row for strict causal wire ceiling (final & chronological) & 0 decoder errors!
+    REQUIRED_RAW_COLS = {
+        "arm_id", "engine", "gop_mode", "trace_id", "media_bytes", "wire_bytes", "wire_ratio",
+        "overshoot_trials", "chrono_overshoot_trials", "max_chrono_excess_bytes",
+        "nack_sent", "retx_sent", "retx_wire_bytes", "libserval_verified_pkts", "sim_verified_pkts",
+        "capacity_exceeded", "decoder_errors", "verified", "git_sha", "bin_sha256",
+    }
+    with raw_csv.open("r", encoding="utf-8") as rfh:
+        rdr = csv.DictReader(rfh)
+        missing_cols = REQUIRED_RAW_COLS - set(rdr.fieldnames or ())
+        if missing_cols:
+            raise RuntimeError(f"Missing required raw CSV columns in {raw_csv}: {sorted(missing_cols)}")
+        raw_rows = list(rdr)
+    if not raw_rows:
+        raise RuntimeError(f"Empty raw CSV: {raw_csv}")
+
     max_wire_ratio = 0.0
     tot_overshoots = 0
+    tot_chrono_overshoots = 0
+    max_chrono_excess = 0
     tot_dec_errs = 0
     tot_cap_exc = 0
-    git_sha = raw_rows[0].get("git_sha", "unknown") if raw_rows else "unknown"
-    bin_sha = raw_rows[0].get("bin_sha256", "unavailable") if raw_rows else "unavailable"
+    git_sha = raw_rows[0]["git_sha"]
+    bin_sha = raw_rows[0]["bin_sha256"]
+    if git_sha in ("", "unknown") or bin_sha in ("", "unavailable"):
+        raise RuntimeError(f"Invalid provenance in {raw_csv}: git_sha={git_sha}, bin_sha256={bin_sha}")
     for r in raw_rows:
         wr = float(r["wire_ratio"])
         if wr > max_wire_ratio:
             max_wire_ratio = wr
         tot_overshoots += int(r["overshoot_trials"])
+        tot_chrono_overshoots += int(r["chrono_overshoot_trials"])
+        max_chrono_excess = max(max_chrono_excess, int(r["max_chrono_excess_bytes"]))
         tot_dec_errs += int(r["decoder_errors"])
-        tot_cap_exc += int(r.get("capacity_exceeded", "0"))
-        if int(r["verified"]) != 1 or int(r["overshoot_trials"]) != 0 or int(r["decoder_errors"]) != 0:
-            raise RuntimeError(f"Audit failure on row {r['arm_id']} {r['trace_id']}: wr={wr}")
+        tot_cap_exc += int(r["capacity_exceeded"])
+        if (
+            int(r["verified"]) != 1
+            or int(r["overshoot_trials"]) != 0
+            or int(r["chrono_overshoot_trials"]) != 0
+            or int(r["max_chrono_excess_bytes"]) != 0
+            or int(r["decoder_errors"]) != 0
+        ):
+            raise RuntimeError(
+                f"Audit failure on row {r['arm_id']} {r['trace_id']}: wr={wr}, "
+                f"chrono_overshoots={r['chrono_overshoot_trials']}, max_excess={r['max_chrono_excess_bytes']}"
+            )
         if int(r["wire_bytes"]) * 1000 > int(r["media_bytes"]) * 1250:
             raise RuntimeError(f"Exact 4W<=5M violation on {r['arm_id']} {r['trace_id']}")
 
@@ -435,6 +464,8 @@ def main() -> int:
                 "wire_ratio": round(tot_wire / max(1, tot_media), 6),
                 "max_cell_wire_ratio": round(max(float(r["wire_ratio"]) for r in rows), 6),
                 "overshoot_trials": sum(int(r["overshoot_trials"]) for r in rows),
+                "chrono_overshoot_trials": sum(int(r["chrono_overshoot_trials"]) for r in rows),
+                "max_chrono_excess_bytes": max(int(r["max_chrono_excess_bytes"]) for r in rows),
                 "uncond_miss_h_mean_pct": round(statistics.mean(mh), 3),
                 "uncond_miss_h_p95_pct": round(percentile(mh, 0.95), 3),
                 "uncond_miss_h_p99_pct": round(percentile(mh, 0.99), 3),
@@ -448,9 +479,11 @@ def main() -> int:
                 "freeze_pct": round(statistics.mean(float(r["freeze_pct"]) for r in rows), 3),
                 "pli_per_min": round(statistics.mean(float(r["pli_per_min"]) for r in rows), 2),
                 "nack_sent": sum(int(r["nack_sent"]) for r in rows),
+                "retx_sent": sum(int(r["retx_sent"]) for r in rows),
+                "retx_wire_bytes": sum(int(r["retx_wire_bytes"]) for r in rows),
                 "libserval_verified_pkts": sum(int(r["libserval_verified_pkts"]) for r in rows),
                 "sim_verified_pkts": sum(int(r["sim_verified_pkts"]) for r in rows),
-                "capacity_exceeded": sum(int(r.get("capacity_exceeded", "0")) for r in rows),
+                "capacity_exceeded": sum(int(r["capacity_exceeded"]) for r in rows),
                 "decoder_errors": sum(int(r["decoder_errors"]) for r in rows),
                 "verified": 1,
                 "git_sha": git_sha,
@@ -484,7 +517,8 @@ def main() -> int:
 
     print(
         f"[OK] {args.prefix} complete! rows={len(raw_rows)}, max_wire_ratio={max_wire_ratio:.6f} (<=1.250000), "
-        f"overshoots={tot_overshoots}, cap_exceeded={tot_cap_exc}, dec_errs={tot_dec_errs}"
+        f"overshoots={tot_overshoots}, chrono_overshoots={tot_chrono_overshoots}, max_chrono_excess={max_chrono_excess}, "
+        f"cap_exceeded={tot_cap_exc}, dec_errs={tot_dec_errs}"
     )
     return 0
 

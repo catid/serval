@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
-"""Round-4.1 Stage-3A Compiled-Library Paired ABBA Benchmarks (`E4`, `E8`, `E12`, `E14`, `O1..O5`):
-  1. Single-Binary Direct `R4-K05` Fold-Kernel ABBA (`serval_uep_k05_fold_abba`, 15 paired B-A-A-B
+"""Round-4.4 Stage-3A Compiled-Library Paired Benchmarks (`E4`, `E8`, `E12`, `E14`, `O1..O5`):
+  1. Single-Binary Direct `R4-K05` Fold-Kernel ABBA (`serval_uep_k05_fold_abba`, 15 paired 4-run B-A-A-B
      blocks with Student-t 95% CIs, zero cross-tree code-alignment confounding, plus split
      `fold_emit_ns` vs `nonfold_emit_ns` and `fold_share_pct`).
-  2. End-to-End `bench_serval_v2` 15-block pinned paired ABBA (`base` vs `cand` binaries) across
-     `r4` (`emit_p50_ns`, `emit_mean_ns`, `combined_ns`) and `m2` (`dec_gbs`), with Student-t 95% CIs
-     and SHA-256 binary provenance.
-  3. Multi-ISA Interleaved-ISA Paired ABBA Sweep of Jeff Reid Self-Reciprocal (`R4_SR` / `R6_SR`,
+  2. End-to-End `bench_serval_v2` 15 alternating 2-run (`BA`/`AB`) paired blocks (`7` full `B-A-A-B`
+     cycles + `B-A`, `base` vs `cand` binaries) across `r4` (`emit_p50_ns`, `emit_mean_ns`, `combined_ns`)
+     and `m2` (`dec_gbs`), with Student-t 95% CIs and digest-bound SHA-256 binary build provenance.
+  3. Multi-ISA Interleaved-ISA Paired Sweep of Jeff Reid Self-Reciprocal (`R4_SR` / `R6_SR`,
      Correspondence with Jeff Reid <jeffareid@jeffareid.net>) vs `M1_Schur`, `GF16_M3`, `GF32_M4`,
      and `STREAM_R4` across all 6 x86-64 ISAs (`1T` & `8T`, `L1_L2_warm` & `Cold_SFU_32x`).
 """
@@ -18,12 +18,14 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import json
 import math
+import re
 import statistics
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 
 STUDENT_T_975 = {
@@ -61,39 +63,39 @@ def paired_geomean_and_ci95(num_vals: List[float], den_vals: List[float]) -> Tup
 
 def sha256_file(p: str) -> str:
     h = hashlib.sha256()
+    nbytes = 0
     with open(p, "rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
+            nbytes += len(chunk)
+    if nbytes == 0:
+        raise RuntimeError(f"Empty binary file: {p}")
     return h.hexdigest()
 
 
-def git_sha_dirty(repo_root: Path) -> str:
-    sha = subprocess.check_output(
-        ["git", "rev-parse", "--short=12", "HEAD"], cwd=repo_root, text=True
-    ).strip()
-    dirty = subprocess.check_output(
-        ["git", "status", "--porcelain", "-uall"], cwd=repo_root, text=True
-    ).strip()
-    if not sha:
-        raise RuntimeError(f"Failed to resolve git HEAD in {repo_root}")
-    return f"{sha}-dirty" if dirty else sha
-
-
-def resolve_binary_git_sha(bin_path: str, fallback_root: Optional[Path] = None) -> str:
-    bdir = Path(bin_path).resolve().parent
-    cache = bdir / "CMakeCache.txt"
-    if cache.is_file():
-        for ln in cache.read_text(encoding="utf-8", errors="replace").splitlines():
-            if ln.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
-                src = Path(ln.split("=", 1)[1].strip())
-                if src.is_dir():
-                    return git_sha_dirty(src)
-    for anc in [bdir, *bdir.parents]:
-        if (anc / ".git").exists():
-            return git_sha_dirty(anc)
-    if fallback_root is not None:
-        return git_sha_dirty(fallback_root)
-    raise RuntimeError(f"Unable to resolve source git repository for binary {bin_path}")
+def resolve_digest_bound_provenance(bin_path: str, prov_path: str = "") -> Tuple[str, str]:
+    """Verify digest-bound `<bin>.provenance.json` manifest (`R43-P2-8`): no live-checkout or script-HEAD fallback."""
+    bpath = Path(bin_path).resolve()
+    if not bpath.is_file():
+        raise RuntimeError(f"Binary not found: {bpath}")
+    actual_sha256 = sha256_file(str(bpath))
+    mpath = Path(prov_path).resolve() if prov_path else Path(f"{bpath}.provenance.json")
+    if not mpath.is_file():
+        raise RuntimeError(
+            f"Missing digest-bound build provenance manifest {mpath} for external binary {bpath} "
+            f"(stamp at build time with stamp_binary_provenance.py)"
+        )
+    data = json.loads(mpath.read_text(encoding="utf-8"))
+    rec_sha256 = str(data.get("bin_sha256", "")).strip()
+    git_sha = str(data.get("git_sha", "")).strip()
+    if rec_sha256 != actual_sha256:
+        raise RuntimeError(
+            f"Digest mismatch for {bpath}: manifest {mpath} has bin_sha256={rec_sha256}, "
+            f"actual={actual_sha256}"
+        )
+    if not re.fullmatch(r"[0-9a-f]{12}(?:-dirty)?", git_sha):
+        raise RuntimeError(f"Invalid git_sha '{git_sha}' in provenance manifest {mpath}")
+    return (git_sha, actual_sha256)
 
 
 def parse_kv_line(out: str) -> Dict[str, str]:
@@ -122,27 +124,26 @@ def run_cmd_pinned(cpu: int, cmd: List[str]) -> Dict[str, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run Stage-3A Direct & End-to-End R4-K05 ABBA + Multi-ISA SR4/SR6 A/B")
-    ap.add_argument("--base-bin", default="/tmp/serval_r41_main_prod/bench_serval_v2")
-    ap.add_argument("--cand-bin", default="/tmp/serval_r41_exp_off_prod/bench_serval_v2")
-    ap.add_argument("--direct-fold-bin", default="/tmp/serval_r41_exp_on/serval_uep_k05_fold_abba")
-    ap.add_argument("--sfu-bin", default="/tmp/serval_r41_exp_on/serval_uep_sfu_bench")
+    ap.add_argument("--base-bin", default="/tmp/serval_r44_main_prod/bench_serval_v2")
+    ap.add_argument("--cand-bin", default="/tmp/serval_r44_exp_off_prod/bench_serval_v2")
+    ap.add_argument("--base-provenance", default="", help="Optional <base-bin>.provenance.json path")
+    ap.add_argument("--cand-provenance", default="", help="Optional <cand-bin>.provenance.json path")
+    ap.add_argument("--direct-fold-bin", default="/tmp/serval_r44_exp_on/serval_uep_k05_fold_abba")
+    ap.add_argument("--sfu-bin", default="/tmp/serval_r44_exp_on/serval_uep_sfu_bench")
     ap.add_argument("--abba-cpu", type=int, default=48)
     ap.add_argument("--base-cpu", type=int, default=48)
     ap.add_argument("--abba-blocks", type=int, default=15)
     ap.add_argument("--skip-sr-ab", action="store_true", help="Skip multi-ISA SR4/SR6 sweep if already up to date")
     args = ap.parse_args()
 
-    repo_root = Path(__file__).resolve().parents[2]
     results_dir = Path(__file__).resolve().parent / "results"
     k05_csv = results_dir / "r4_stage3_k05_abba.csv"
     direct_tmp_csv = results_dir / ".r4_k05_direct_tmp.csv"
     sr_csv = results_dir / "r4_stage3_multi_isa_sr_ab.csv"
 
-    base_git_sha = resolve_binary_git_sha(args.base_bin)
-    cand_git_sha = resolve_binary_git_sha(args.cand_bin, repo_root)
+    base_git_sha, base_sha256 = resolve_digest_bound_provenance(args.base_bin, args.base_provenance)
+    cand_git_sha, cand_sha256 = resolve_digest_bound_provenance(args.cand_bin, args.cand_provenance)
     g_sha = f"{base_git_sha}:{cand_git_sha}"
-    base_sha256 = sha256_file(args.base_bin)
-    cand_sha256 = sha256_file(args.cand_bin)
 
     # 1. Run Single-Binary Direct Fold-Kernel + Split Fold-vs-NonFold Emit ABBA (15 blocks)
     print(f"[Stage-3A] Running {args.abba_blocks}-block Single-Binary Direct Fold ABBA on CPU {args.abba_cpu}...")
@@ -187,7 +188,7 @@ def main() -> int:
     r4_ws = (64, 128, 1024, 4096, 16384)
     m2_ws = (128, 1024, 4096)
 
-    print(f"[Stage-3A] Running {args.abba_blocks}-block End-to-End bench_serval_v2 ABBA on CPU {args.abba_cpu}...")
+    print(f"[Stage-3A] Running {args.abba_blocks} alternating 2-run (BA/AB) paired blocks of End-to-End bench_serval_v2 on CPU {args.abba_cpu}...")
     for isa in isas:
         for w in r4_ws:
             rollovers = 30 if (isa == "scalar" and w >= 4096) else (80 if w <= 1024 else 45)
@@ -243,7 +244,7 @@ def main() -> int:
                 "git_sha": g_sha,
                 "bin_sha256": f"{base_sha256}:{cand_sha256}",
             })
-            print(f"  r4_encode   | {isa:11s} | W={w:5d} (d={d_val}) | emit_mean: {b_mn:7.1f} -> {c_mn:7.1f} ns ({b_mn/c_mn:.3f}x [{ci_lo:.3f}, {ci_hi:.3f}]) | combined: {b_cb/c_cb:.3f}x")
+            print(f"  r4_encode   | {isa:11s} | W={w:5d} (d={d_val}) | emit_mean: {b_mn:7.1f} -> {c_mn:7.1f} ns (geomean {gm_sp:.3f}x [{ci_lo:.3f}, {ci_hi:.3f}]) | combined geomean: {gm_cb:.3f}x")
 
         for w in m2_ws:
             if isa == "scalar" and w >= 4096:
@@ -285,7 +286,7 @@ def main() -> int:
                 "git_sha": g_sha,
                 "bin_sha256": f"{base_sha256}:{cand_sha256}",
             })
-            print(f"  m2_decode   | {isa:11s} | W={w:5d} (d={d_val}) | dec_gbs:   {bg:7.3f} -> {cg:7.3f} GB/s ({cg/bg:.3f}x [{ci_lo:.3f}, {ci_hi:.3f}])")
+            print(f"  m2_decode   | {isa:11s} | W={w:5d} (d={d_val}) | dec_gbs:   {bg:7.3f} -> {cg:7.3f} GB/s (geomean {gm_dec:.3f}x [{ci_lo:.3f}, {ci_hi:.3f}])")
 
     with k05_csv.open("w", encoding="utf-8", newline="") as fh:
         wtr = csv.DictWriter(fh, fieldnames=list(k05_rows[0].keys()))

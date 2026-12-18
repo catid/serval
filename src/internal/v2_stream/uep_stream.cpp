@@ -1108,6 +1108,21 @@ UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept {
     return s;
 }
 
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS)
+void uep_test_get_pivot_meta(const UepDecoder* dec,
+                             uint32_t row_r,
+                             uint8_t& out_is_xor,
+                             uint16_t& out_qsimd) noexcept {
+    if (dec == nullptr || dec->magic != kUepDecMagicTag || row_r >= dec->layout.u_cap) {
+        out_is_xor = 0u;
+        out_qsimd = 0u;
+        return;
+    }
+    out_is_xor = dec->piv_is_xor[row_r];
+    out_qsimd = dec->piv_qsimd[row_r];
+}
+#endif
+
 // ============================================================================
 // 5. Encoder Implementation
 // ============================================================================
@@ -1329,9 +1344,9 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
         }
     }
 
-    bool fell_back_non_h = false;
+    bool fell_back_any = false;
     if (n_elig == 0u) {
-        fell_back_non_h = (has_tier_filter && max_tier == 0u);
+        fell_back_any = (has_tier_filter || has_len_filter || scoped_single_h_run);
         for (uint32_t i = 0u; i < avail; ++i) elig[i] = 1u;
         n_elig = avail;
     }
@@ -1440,8 +1455,10 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
     }
 
     const UepFieldKind fk = enc->layout.fk;
+    const bool has_prefix_tier_enc = ((enc->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u);
+    const bool non_h_scope_enc = has_prefix_tier_enc && (max_tier > 0u || fell_back_any);
     const uint8_t hdr_mode = static_cast<uint8_t>(
-        field_kind_to_family(fk) | (fell_back_non_h ? kUepHdrFallbackNonH : 0u) | sub_mode);
+        field_kind_to_family(fk) | (non_h_scope_enc ? kUepHdrFallbackNonH : 0u) | sub_mode);
 
     uint16_t max_qwire = 0u;
     for (uint32_t i = 0u; i < active_cnt; ++i) {
@@ -1766,7 +1783,9 @@ void repivot_row_to_col(UepDecoder* dec, uint32_t pr, uint32_t nl) noexcept {
     dec->var_piv[nl] = static_cast<int32_t>(pr);
 }
 
-void project_expired_vars(UepDecoder* dec, uint64_t min_keep_seq) noexcept {
+void project_expired_vars(UepDecoder* dec,
+                          uint64_t min_keep_seq,
+                          const uint32_t* preserve_coeffs = nullptr) noexcept {
     const uint32_t U = dec->layout.u_cap;
     const uint32_t V = dec->layout.v_max;
     const size_t P = dec->layout.plane_stride;
@@ -1826,6 +1845,15 @@ void project_expired_vars(UepDecoder* dec, uint64_t min_keep_seq) noexcept {
         }
         free_var_entry(dec, v);
         dec->stats.projected_vars += 1u;
+    }
+
+    // R43-P1-2: Reclaim surviving live variables whose sole pivot reference disappeared with a cleared pivot!
+    for (uint32_t u = 0u; u < V; ++u) {
+        if (dec->var_used[u] != 0u && dec->var_piv[u] < 0 &&
+            (preserve_coeffs == nullptr || preserve_coeffs[u] == 0u) &&
+            !var_referenced_by_any_pivot(dec, u)) {
+            free_var_entry(dec, u);
+        }
     }
 }
 
@@ -1924,15 +1952,16 @@ void project_expired_vars(UepDecoder* dec, uint64_t min_keep_seq) noexcept {
                     uint16_t tmp_q = rec_qs;
                     ensure_slot_watermark(fk, dst_pl, P, tmp_q, clr_qs);
                 }
+                const uint8_t rec_tier = chk_tier ? extract_packed_slot_tier(fk, dst_pl, P) : 0u;
                 dec->ring_seq[rslot] = gseq;
                 dec->ring_qwire[rslot] = rec_qw;
                 dec->ring_qsimd[rslot] = rec_qs;
                 dec->ring_actual_len[rslot] = static_cast<uint16_t>(actual_b);
-                dec->ring_tier[rslot] = chk_tier ? extract_packed_slot_tier(fk, dst_pl, P) : 0u;
+                dec->ring_tier[rslot] = rec_tier;
                 dec->ring_state[rslot] = 1u;
                 enqueue_delivery(dec, gseq, rslot);
                 dec->stats.total_recoveries += 1u;
-                if (was_h != 0u || was_stage1 == 1u) {
+                if ((!chk_tier || rec_tier == 0u) && (was_h != 0u || was_stage1 == 1u)) {
                     dec->stats.schur_h_early_recoveries += 1u;
                 }
 
@@ -1961,20 +1990,39 @@ void project_expired_vars(UepDecoder* dec, uint64_t min_keep_seq) noexcept {
 [[nodiscard]] serval_status_t substitute_known_source_into_pivots(UepDecoder* dec,
                                                                   uint32_t var_idx,
                                                                   const uint8_t* src_planar,
-                                                                  uint16_t src_qsimd) noexcept {
+                                                                  uint16_t src_qsimd,
+                                                                  uint8_t src_tier = 0u) noexcept {
     const uint32_t U = dec->layout.u_cap;
     const uint32_t V = dec->layout.v_max;
     const size_t P = dec->layout.plane_stride;
     const UepFieldKind fk = dec->layout.fk;
 
+    bool demoted_stage1 = false;
     for (uint32_t r = 0u; r < U; ++r) {
         if (dec->piv_used[r] == 0u) continue;
         const uint32_t f = dec->piv_coeffs[r * V + var_idx];
         if (f != 0u) {
+            if (src_tier > 0u && dec->piv_stage[r] == 1u) {
+                dec->piv_stage[r] = 2u;
+                demoted_stage1 = true;
+            }
             uint8_t* pr_pl = dec->piv_planar + static_cast<size_t>(r) * dec->layout.slot_bytes;
             ensure_slot_watermark(fk, pr_pl, P, dec->piv_qsimd[r], src_qsimd);
             slot_mul_add_1(fk, *dec->kt, pr_pl, src_planar, P, f, src_qsimd);
             piv_set_coeff(dec, r, var_idx, 0u);
+        }
+    }
+    if (demoted_stage1) {
+        for (uint32_t u = 0u; u < V; ++u) {
+            if (u == var_idx || dec->var_used[u] == 0u || dec->var_is_h[u] == 0u) continue;
+            bool any_st1 = false;
+            for (uint32_t r = 0u; r < U; ++r) {
+                if (dec->piv_used[r] != 0u && dec->piv_stage[r] == 1u && dec->piv_coeffs[r * V + u] != 0u) {
+                    any_st1 = true;
+                    break;
+                }
+            }
+            if (!any_st1) dec->var_is_h[u] = 0u;
         }
     }
 
@@ -2305,7 +2353,7 @@ serval_status_t uep_decoder_add_source(UepDecoder* dec,
     const int32_t v_idx = find_var_slot(dec, seq);
     if (v_idx >= 0) {
         return substitute_known_source_into_pivots(
-            dec, static_cast<uint32_t>(v_idx), dst_pl, dec->ring_qsimd[sl]);
+            dec, static_cast<uint32_t>(v_idx), dst_pl, dec->ring_qsimd[sl], dec->ring_tier[sl]);
     }
     return SERVAL_STATUS_OK;
 }
@@ -2344,10 +2392,10 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     const uint8_t expected_family = field_kind_to_family(fk);
     const bool has_prefix_tier = ((dec->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u);
     const uint8_t hdr_mode = wire_data[0];
-    const bool fallback_non_h = ((hdr_mode & kUepHdrFallbackNonH) != 0u);
+    const bool non_h_scope = ((hdr_mode & kUepHdrFallbackNonH) != 0u);
     const uint8_t sub_mode = static_cast<uint8_t>(hdr_mode & 0x07u);
     if ((hdr_mode & 0xF0u) != expected_family || sub_mode > kUepSubAnchor48 ||
-        (fallback_non_h && (!has_prefix_tier || sub_mode != kUepSubAll))) {
+        (non_h_scope && !has_prefix_tier)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     const uint8_t epoch8 = wire_data[1];
@@ -2503,13 +2551,14 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         }
     }
 
-    auto commit_frontier = [&]() noexcept {
+    (void)new_vars_needed;
+    auto commit_frontier = [&](const uint32_t* preserve_coeffs = nullptr) noexcept {
         if (!dec->has_seen_any || newest_seq > dec->highest_seq_seen) {
             dec->highest_seq_seen = newest_seq;
             dec->has_seen_any = true;
         }
         if (cand_min_keep > 0u) {
-            project_expired_vars(dec, cand_min_keep);
+            project_expired_vars(dec, cand_min_keep, preserve_coeffs);
         }
     };
 
@@ -2546,18 +2595,6 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         dec->unk_coeffs[u] = is_xor_row_gf8 ? 1u : eval_active_coeff(unk_pos[u], dec->unk_seqs[u]);
     }
 
-    uint32_t expiring_vars = 0u;
-    if (cand_min_keep > 0u) {
-        for (uint32_t v = 0u; v < dec->layout.v_max; ++v) {
-            if (dec->var_used[v] != 0u && dec->var_seq[v] < cand_min_keep) ++expiring_vars;
-        }
-    }
-    const uint32_t surviving_vars =
-        (dec->active_vars_cnt > expiring_vars) ? (dec->active_vars_cnt - expiring_vars) : 0u;
-    if (surviving_vars + new_vars_needed > dec->layout.v_max) {
-        return SERVAL_STATUS_CAPACITY_EXCEEDED;
-    }
-
     const size_t P = dec->layout.plane_stride;
     const uint16_t base_qsimd = [&]() noexcept -> uint16_t {
         uint16_t q = static_cast<uint16_t>(round_qwire_to_qsimd(q_wire, P));
@@ -2568,6 +2605,30 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         return q;
     }();
     const uint8_t* body = wire_data + kUepWireHeaderBytes;
+
+    // R43-P2-4: Derive H-only scope strictly from CRC-16-authenticated wire hdr_mode (0 unauthenticated directive bits!),
+    // and conservatively treat all-window (`kUepSubAll`) equations with 0 known witnesses as Full stage so legacy unflagged
+    // all-L fallback inputs are never misclassified as H-only.
+    const bool is_h_scoped =
+        has_prefix_tier && !non_h_scope && !any_known_non_h && !(sub_mode == kUepSubAll && n_known == 0u);
+
+    const uint32_t U_all = dec->layout.u_cap;
+    const uint32_t V_all = dec->layout.v_max;
+    // Reuse dead workspace scratch (dec->newly_bound [512 B] & dec->active_seqs [2048 B], unused after coeff eval)
+    // so transactional snapshot adds +0 B workspace and +0 B stack frame (< 3 KiB .su)!
+    uint16_t* const orig_piv_qsimd = dec->newly_bound;
+    uint8_t* const snap_bytes = reinterpret_cast<uint8_t*>(dec->active_seqs);
+    uint8_t* const orig_piv_used = snap_bytes;
+    uint8_t* const strike_piv_used = snap_bytes + 256u;
+    uint8_t* const orig_piv_is_xor = snap_bytes + 512u;
+    for (uint32_t r = 0u; r < U_all; ++r) {
+        orig_piv_used[r] = dec->piv_used[r];
+        strike_piv_used[r] = dec->piv_used[r];
+        orig_piv_is_xor[r] = dec->piv_is_xor[r];
+        orig_piv_qsimd[r] = dec->piv_qsimd[r];
+    }
+    uint64_t evict_hide_mask[4]{};
+    bool has_hidden_evictions = false;
 
     for (uint32_t evict_attempt = 0u; evict_attempt < 2u; ++evict_attempt) {
         uint16_t cur_qsimd = base_qsimd;
@@ -2622,18 +2683,25 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             return SERVAL_STATUS_DEPENDENT_REPAIR;
         }
 
-        const uint32_t V = dec->layout.v_max;
-        const uint32_t U = dec->layout.u_cap;
-        const bool dir_non_h = (directive == 2u || directive == 3u || directive == 6u || directive == 7u);
-        const bool dir_explicit_h = (directive == 1u || directive == 4u || directive == 5u);
-        const bool law_default_h =
-            (directive == 0u) &&
-            ((dec->opts.coding_law == SERVAL_V2_LAW_UEP_3TIER_EGS)
-                 ? ((ord31 % 3u) == 0u)
-                 : (dec->opts.coding_law != SERVAL_V2_LAW_DEFAULT && ((ord31 & 1u) == 0u)));
-        const bool is_h_scoped =
-            has_prefix_tier && !fallback_non_h && !dir_non_h && !any_known_non_h &&
-            (dir_explicit_h || law_default_h);
+        // R43-P1-1 & R43-P2-4: Raw n_unk == 1 self-consistency precheck BEFORE touching any pivot!
+        // A malformed raw singleton fails on its own and NEVER attributes strikes or evicts valid pivots.
+        if (evict_attempt == 0u && n_unk == 1u) {
+            copy_slot_active(fk, dec->scratch_planar, dec->work_planar, P, cur_qsimd);
+            if (dec->unk_coeffs[0] != 1u) {
+                slot_scale_inplace(fk, *dec->kt, dec->scratch_planar, P, field_inv(fk, dec->unk_coeffs[0]), cur_qsimd);
+            }
+            size_t raw_actual_b = 0u;
+            if (!validate_and_unpack_slot(fk, dec->scratch_planar, P, cur_qsimd,
+                                          dec->opts.packet_bytes, has_prefix_tier,
+                                          nullptr, 0u, raw_actual_b) ||
+                (is_h_scoped && extract_packed_slot_tier(fk, dec->scratch_planar, P) != 0u)) {
+                dec->stats.inconsistent_rejected += 1u;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+        }
+
+        const uint32_t V = V_all;
+        const uint32_t U = U_all;
         std::memset(dec->work_coeffs, 0, static_cast<size_t>(V) * sizeof(uint32_t));
 
         uint32_t repiv_log[256];
@@ -2666,11 +2734,55 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                     dec->piv_stage[pr] = old_st;
                 }
             }
+            // R43-P2-1: Restore pre-repivot piv_is_xor flags and piv_qsimd watermarks on all non-hidden rows!
+            for (uint32_t r = 0u; r < U; ++r) {
+                if (((evict_hide_mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) {
+                    dec->piv_is_xor[r] = orig_piv_is_xor[r];
+                    dec->piv_qsimd[r] = orig_piv_qsimd[r];
+                }
+            }
             for (uint32_t k = 0u; k < n_promoted_h; ++k) {
                 const uint32_t pv = dec->promoted_h[k];
                 if (dec->var_used[pv] != 0u) dec->var_is_h[pv] = 0u;
             }
             n_promoted_h = 0u;
+        };
+
+        auto abort_all_tentative = [&](bool commit_first_strikes) noexcept {
+            rollback_tentative();
+            for (uint32_t r = 0u; r < U; ++r) {
+                const bool was_hidden = (((evict_hide_mask[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL);
+                dec->piv_used[r] = (commit_first_strikes && !has_hidden_evictions) ? strike_piv_used[r] : orig_piv_used[r];
+                dec->piv_is_xor[r] = orig_piv_is_xor[r];
+                dec->piv_qsimd[r] = orig_piv_qsimd[r];
+                if (was_hidden) {
+                    const int32_t ld = dec->piv_lead[r];
+                    if (ld >= 0 && static_cast<uint32_t>(ld) < V) {
+                        dec->var_piv[ld] = static_cast<int32_t>(r);
+                    }
+                }
+            }
+        };
+
+        auto commit_pending_evictions = [&](const uint32_t* preserve_coeffs) noexcept {
+            for (uint32_t r = 0u; r < U; ++r) {
+                if (((evict_hide_mask[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL) {
+                    dec->piv_used[r] = orig_piv_used[r];
+                    piv_clear_row(dec, r);
+                    dec->stats.poisoned_pivots_evicted += 1u;
+                } else if (dec->piv_used[r] != 0u) {
+                    dec->piv_used[r] = strike_piv_used[r];
+                }
+            }
+            if (has_hidden_evictions) {
+                for (uint32_t v = 0u; v < V; ++v) {
+                    if (dec->var_used[v] != 0u && dec->var_piv[v] < 0 &&
+                        (preserve_coeffs == nullptr || preserve_coeffs[v] == 0u) &&
+                        !var_referenced_by_any_pivot(dec, v)) {
+                        free_var_entry(dec, v);
+                    }
+                }
+            }
         };
 
         // R42-P1-2: Reversible pre-projection basis isolation — repivot any live-leading pivot row
@@ -2740,6 +2852,9 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         uint64_t elim_piv_mask[4]{};
         auto handle_indep_clash = [&](uint32_t extra_r, bool is_dep_clash = false) noexcept -> bool {
             rollback_tentative();
+            if (evict_attempt > 0u) {
+                return false;
+            }
             if (extra_r < U) {
                 elim_piv_mask[extra_r >> 6u] |= (uint64_t{1u} << (extra_r & 63u));
             }
@@ -2747,29 +2862,22 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             for (uint32_t r = 0u; r < U; ++r) {
                 if (dec->piv_used[r] == 0u) continue;
                 if (((elim_piv_mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
-                const uint8_t indep_state = static_cast<uint8_t>(dec->piv_used[r] & 0x0Fu);
-                const uint8_t dep_strikes = static_cast<uint8_t>(dec->piv_used[r] >> 4u);
+                const uint8_t indep_state = static_cast<uint8_t>(orig_piv_used[r] & 0x0Fu);
+                const uint8_t dep_strikes = static_cast<uint8_t>(orig_piv_used[r] >> 4u);
                 const bool should_evict = is_dep_clash ? (dep_strikes >= 1u) : (indep_state >= 2u);
                 if (should_evict) {
-                    piv_clear_row(dec, r);
-                    for (uint32_t v = 0u; v < V; ++v) {
-                        if (dec->var_used[v] != 0u && dec->var_piv[v] == static_cast<int32_t>(r)) {
-                            dec->var_piv[v] = -1;
-                        }
+                    evict_hide_mask[r >> 6u] |= (uint64_t{1u} << (r & 63u));
+                    dec->piv_used[r] = 0u;
+                    const int32_t ld = dec->piv_lead[r];
+                    if (ld >= 0 && static_cast<uint32_t>(ld) < V && dec->var_piv[ld] == static_cast<int32_t>(r)) {
+                        dec->var_piv[ld] = -1;
                     }
-                    dec->stats.poisoned_pivots_evicted += 1u;
+                    has_hidden_evictions = true;
                     evicted_any = true;
                 } else if (is_dep_clash) {
-                    dec->piv_used[r] = static_cast<uint8_t>(indep_state | 0x10u);
+                    strike_piv_used[r] = static_cast<uint8_t>(indep_state | 0x10u);
                 } else {
-                    dec->piv_used[r] = static_cast<uint8_t>((dep_strikes << 4u) | 0x02u);
-                }
-            }
-            if (evicted_any) {
-                for (uint32_t v = 0u; v < V; ++v) {
-                    if (dec->var_used[v] != 0u && dec->var_piv[v] < 0 && !var_referenced_by_any_pivot(dec, v)) {
-                        free_var_entry(dec, v);
-                    }
+                    strike_piv_used[r] = static_cast<uint8_t>((dep_strikes << 4u) | 0x02u);
                 }
             }
             return evicted_any;
@@ -2822,11 +2930,12 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                 if (handle_indep_clash(UINT32_MAX, /*is_dep_clash=*/true) && evict_attempt == 0u) {
                     continue;
                 }
-                rollback_tentative();
+                abort_all_tentative(/*commit_first_strikes=*/true);
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
-            commit_frontier();
+            commit_pending_evictions(nullptr);
+            commit_frontier(nullptr);
             dec->stats.dependent_repairs += 1u;
             return SERVAL_STATUS_DEPENDENT_REPAIR;
         }
@@ -2854,11 +2963,13 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             const bool chk_tier = has_prefix_tier;
             if (!validate_and_unpack_slot(fk, dec->work_planar, P, cur_qsimd,
                                           dec->opts.packet_bytes, chk_tier,
-                                          nullptr, 0u, actual_b)) {
+                                          nullptr, 0u, actual_b) ||
+                (is_h_scoped && chk_tier && was_h != 0u &&
+                 extract_packed_slot_tier(fk, dec->work_planar, P) != 0u)) {
                 if (handle_indep_clash(UINT32_MAX) && evict_attempt == 0u) {
                     continue;
                 }
-                rollback_tentative();
+                abort_all_tentative(/*commit_first_strikes=*/true);
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
@@ -2922,22 +3033,23 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                 continue;
             }
             if (singleton_clash) {
-                rollback_tentative();
+                abort_all_tentative(/*commit_first_strikes=*/true);
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
 
             if (dec->deliv_count >= dec->layout.deliv_cap) {
                 dec->stats.delivery_overflows += 1u;
-                rollback_tentative();
+                abort_all_tentative(/*commit_first_strikes=*/false);
                 return SERVAL_STATUS_NEED_DRAIN;
             }
             if (ring_slot_blocked_by_pin(dec, gseq)) {
-                rollback_tentative();
+                abort_all_tentative(/*commit_first_strikes=*/false);
                 return SERVAL_STATUS_NEED_DRAIN;
             }
 
-            commit_frontier();
+            commit_pending_evictions((lv_existing >= 0) ? dec->work_coeffs : nullptr);
+            commit_frontier((lv_existing >= 0) ? dec->work_coeffs : nullptr);
             const uint32_t rslot = static_cast<uint32_t>(gseq) & dec->layout.ring_mask;
             uint8_t* dst_pl = dec->ring_planar + static_cast<size_t>(rslot) * dec->layout.slot_bytes;
             const uint16_t clr_qs = std::max(rec_qs, dec->ring_qsimd[rslot]);
@@ -2946,36 +3058,50 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                 uint16_t tmp_q = rec_qs;
                 ensure_slot_watermark(fk, dst_pl, P, tmp_q, clr_qs);
             }
+            const uint8_t rec_tier = chk_tier ? extract_packed_slot_tier(fk, dst_pl, P) : 0u;
             dec->ring_seq[rslot] = gseq;
             dec->ring_qwire[rslot] = rec_qw;
             dec->ring_qsimd[rslot] = rec_qs;
             dec->ring_actual_len[rslot] = static_cast<uint16_t>(actual_b);
-            dec->ring_tier[rslot] = chk_tier ? extract_packed_slot_tier(fk, dst_pl, P) : 0u;
+            dec->ring_tier[rslot] = rec_tier;
             dec->ring_state[rslot] = 1u;
             enqueue_delivery(dec, gseq, rslot);
             dec->stats.total_recoveries += 1u;
-            if (was_h != 0u || is_h_scoped) {
+            if ((!chk_tier || rec_tier == 0u) && (was_h != 0u || is_h_scoped)) {
                 dec->stats.schur_h_early_recoveries += 1u;
             }
             if (lv_existing >= 0 && dec->var_used[lv_existing] != 0u) {
                 const serval_status_t sub_st = substitute_known_source_into_pivots(
-                    dec, static_cast<uint32_t>(lv_existing), dst_pl, rec_qs);
+                    dec, static_cast<uint32_t>(lv_existing), dst_pl, rec_qs, rec_tier);
                 if (sub_st != SERVAL_STATUS_OK) return sub_st;
             }
             return harvest_determined_variables(dec);
         }
 
-        // work_nnz >= 2: Verify post-expiration variable & pivot capacity BEFORE mutating state!
-        uint32_t cur_exp_vars = 0u;
-        if (cand_min_keep > 0u) {
-            for (uint32_t v = 0u; v < V; ++v) {
-                if (dec->var_used[v] != 0u && dec->var_seq[v] < cand_min_keep) ++cur_exp_vars;
+        // work_nnz >= 2: Verify exact post-expiration/post-GC variable & pivot capacity BEFORE mutating state!
+        // R43-P1-2: Count only non-expiring variables referenced by dec->work_coeffs or by a surviving non-expiring pivot!
+        uint32_t cur_surv_vars = 0u;
+        for (uint32_t v = 0u; v < V; ++v) {
+            if (dec->var_used[v] == 0u) continue;
+            if (cand_min_keep > 0u && dec->var_seq[v] < cand_min_keep) continue;
+            bool referenced = (dec->work_coeffs[v] != 0u);
+            if (!referenced) {
+                for (uint32_t r = 0u; r < U; ++r) {
+                    if (dec->piv_used[r] == 0u) continue;
+                    if (cand_min_keep > 0u && dec->piv_lead[r] >= 0 &&
+                        dec->var_seq[dec->piv_lead[r]] < cand_min_keep) {
+                        continue;
+                    }
+                    if (dec->piv_coeffs[r * V + v] != 0u) {
+                        referenced = true;
+                        break;
+                    }
+                }
             }
+            if (referenced) ++cur_surv_vars;
         }
-        const uint32_t cur_surv_vars =
-            (dec->active_vars_cnt > cur_exp_vars) ? (dec->active_vars_cnt - cur_exp_vars) : 0u;
         if (cur_surv_vars + n_new_unk > V) {
-            rollback_tentative();
+            abort_all_tentative(/*commit_first_strikes=*/false);
             return SERVAL_STATUS_CAPACITY_EXCEEDED;
         }
 
@@ -2988,7 +3114,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             }
         }
         if (free_pivs_after_exp == 0u) {
-            rollback_tentative();
+            abort_all_tentative(/*commit_first_strikes=*/false);
             return SERVAL_STATUS_CAPACITY_EXCEEDED;
         }
 
@@ -3068,7 +3194,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                                 retry_evict = true;
                                 break;
                             }
-                            rollback_tentative();
+                            abort_all_tentative(/*commit_first_strikes=*/true);
                             dec->stats.inconsistent_rejected += 1u;
                             return SERVAL_STATUS_INCONSISTENT_EQUATION;
                         }
@@ -3085,7 +3211,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                                 retry_evict = true;
                                 break;
                             }
-                            rollback_tentative();
+                            abort_all_tentative(/*commit_first_strikes=*/true);
                             dec->stats.inconsistent_rejected += 1u;
                             return SERVAL_STATUS_INCONSISTENT_EQUATION;
                         }
@@ -3097,8 +3223,9 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             continue;
         }
 
-        // All validation & capacity checks passed — commit frontier & expired-variable projection now!
-        commit_frontier();
+        // All validation & capacity checks passed — commit evictions, frontier & expired-variable projection now!
+        commit_pending_evictions(dec->work_coeffs);
+        commit_frontier(dec->work_coeffs);
 
         uint32_t lv = lead_is_new ? 0u : static_cast<uint32_t>(lead_existing);
         for (uint32_t j = 0u; j < n_new_unk; ++j) {

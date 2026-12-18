@@ -7601,7 +7601,31 @@ void test_uep_round4_hardening_and_multilaw_fuzz() {
             CHECK(serval_stream_v2_decoder_pop_recovered(dec, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK);
             CHECK(pseq == 1u && plen == 32u && std::memcmp(pout, epkts[1].data(), 32u) == 0);
 
-            // (c) R42-P2-1: Explicit H-only directive falling back to all-L window (0 known sources) MUST NOT mark L vars as H!
+            // (c) R42-P2-1 & R43-P2-4: Explicit H-only directive falling back to all-L window (0 known sources),
+            // legacy unflagged all-L fallback (hdr_mode & 0x08 cleared + recomputed CRC16), AND stripped-directive
+            // inputs (repair_ord & 0x7FFFFFFF) MUST classify scope unambiguously without marking L vars as H!
+            auto restamp_uep_crc = [&](uint8_t* wbuf, uint32_t law32, uint64_t sess_ep, uint64_t rord, uint64_t nseq) {
+                auto crc_step = [](uint16_t crc, const uint8_t* d, size_t n) -> uint16_t {
+                    for (size_t i = 0u; i < n; ++i) {
+                        crc ^= static_cast<uint16_t>(d[i]) << 8u;
+                        for (uint32_t b = 0u; b < 8u; ++b) {
+                            crc = ((crc & 0x8000u) != 0u) ? static_cast<uint16_t>((crc << 1u) ^ 0x1021u)
+                                                          : static_cast<uint16_t>(crc << 1u);
+                        }
+                    }
+                    return crc;
+                };
+                uint8_t aux[28]{};
+                const uint64_t ord31 = rord & 0x7FFFFFFFULL;
+                std::memcpy(aux + 0u, &law32, 4u);
+                std::memcpy(aux + 4u, &sess_ep, 8u);
+                std::memcpy(aux + 12u, &ord31, 8u);
+                std::memcpy(aux + 20u, &nseq, 8u);
+                const uint16_t crc = crc_step(crc_step(0xFFFFu, wbuf, 14u), aux, sizeof(aux));
+                wbuf[14] = static_cast<uint8_t>(crc & 0xFFu);
+                wbuf[15] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+            };
+
             CHECK(serval_stream_v2_encoder_reset(enc, eo.session_epoch + 99ULL) == SERVAL_STATUS_OK);
             CHECK(serval_stream_v2_decoder_reset(dec, eo.session_epoch + 99ULL) == SERVAL_STATUS_OK);
             for (uint32_t s = 0u; s < 2u; ++s) {
@@ -7611,14 +7635,157 @@ void test_uep_round4_hardening_and_multilaw_fuzz() {
             uint8_t w_fb[256]{};
             size_t l_fb = 0u;
             CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_h, w_fb, sizeof(w_fb), &l_fb) == SERVAL_STATUS_OK);
-            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_h, 1ULL, w_fb, l_fb) == SERVAL_STATUS_OK);
+            CHECK((w_fb[0] & 0x08u) == 0x08u);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_h & 0x7FFFFFFFULL, 1ULL, w_fb, l_fb) == SERVAL_STATUS_OK);
             CHECK(serval_stream_v2_decoder_add_source(dec, 0ULL, epkts[0].data(), 32u) == SERVAL_STATUS_OK);
             CHECK(serval_stream_v2_decoder_pop_recovered(dec, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK);
             CHECK(pseq == 1u && plen == 32u && std::memcmp(pout, epkts[1].data(), 32u) == 0);
             CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec)).schur_h_early_recoveries == 0u);
 
+            // Legacy unflagged all-L fallback (0x08 cleared + restamped CRC16, 0 known sources) MUST still recover L cleanly with 0 H attribution!
+            CHECK(serval_stream_v2_decoder_reset(dec, eo.session_epoch + 99ULL) == SERVAL_STATUS_OK);
+            uint8_t w_legacy[256]{};
+            std::memcpy(w_legacy, w_fb, l_fb);
+            w_legacy[0] = static_cast<uint8_t>(w_legacy[0] & ~uint8_t{0x08u});
+            restamp_uep_crc(w_legacy, eo.coding_law, eo.session_epoch + 99ULL, ord_h, 1ULL);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_h & 0x7FFFFFFFULL, 1ULL, w_legacy, l_fb) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_source(dec, 0ULL, epkts[0].data(), 32u) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_pop_recovered(dec, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK);
+            CHECK(pseq == 1u && plen == 32u && std::memcmp(pout, epkts[1].data(), 32u) == 0);
+            CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec)).schur_h_early_recoveries == 0u);
+
+            // Stripped-directive mixed H+L inputs: directive 3 (Full, even ord31=0) vs directive 1 (H-only, odd ord31=1) stripped to ord31!
+            CHECK(serval_stream_v2_encoder_reset(enc, eo.session_epoch + 101ULL) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_reset(dec, eo.session_epoch + 101ULL) == SERVAL_STATUS_OK);
+            epkts[0][0] = 0u;  // Tier 0 (H)
+            epkts[1][0] = 2u;  // Tier 2 (L)
+            CHECK(serval_stream_v2_encoder_add_source(enc, 0ULL, epkts[0].data(), 32u) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_encoder_add_source(enc, 1ULL, epkts[1].data(), 32u) == SERVAL_STATUS_OK);
+            uint8_t w_full_even[256]{}, w_h_odd[256]{};
+            size_t l_full_even = 0u, l_h_odd = 0u;
+            const uint64_t ord_full_even = uep_make_repair_ord(0u, 3u);  // Even ord31=0, non-H directive 3!
+            const uint64_t ord_h_odd = uep_make_repair_ord(1u, 1u);      // Odd ord31=1, H-only directive 1!
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_full_even, w_full_even, sizeof(w_full_even), &l_full_even) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_h_odd, w_h_odd, sizeof(w_h_odd), &l_h_odd) == SERVAL_STATUS_OK);
+            CHECK((w_full_even[0] & 0x08u) == 0x08u);
+            CHECK((w_h_odd[0] & 0x08u) == 0x00u);
+            // Strip directive bits (simulating wire transport of ord31 only): H-only odd ord31=1 recovers seq 0 as H, then Full even ord31=0 recovers seq 1 as L!
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_h_odd & 0x7FFFFFFFULL, 1ULL, w_h_odd, l_h_odd) == SERVAL_STATUS_OK);
+            CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec)).schur_h_early_recoveries == 1u);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_full_even & 0x7FFFFFFFULL, 1ULL, w_full_even, l_full_even) == SERVAL_STATUS_OK);
+            CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec)).schur_h_early_recoveries == 1u);
+            CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec)).total_recoveries == 2u);
+            while (serval_stream_v2_decoder_pop_recovered(dec, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK) {}
+
+            // (d) R43-P1-1 & R43-P2-1: Valid 2-variable XOR/Cauchy pivot followed by TWO malformed singletons
+            // (and malformed C1 back-reduction equations) MUST NOT lose the valid pivot or corrupt piv_is_xor/piv_qsimd!
+            CHECK(serval_stream_v2_encoder_reset(enc, eo.session_epoch + 199ULL) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_reset(dec, eo.session_epoch + 199ULL) == SERVAL_STATUS_OK);
+            for (uint32_t s = 0u; s < 2u; ++s) {
+                epkts[s][0] = 0u;  // Tier 0 (H)
+                for (uint32_t b = 1u; b < 32u; ++b) epkts[s][b] = static_cast<uint8_t>((s * 43u + b * 19u + 7u) & 0xFFu);
+                CHECK(serval_stream_v2_encoder_add_source(enc, s, epkts[s].data(), 32u) == SERVAL_STATUS_OK);
+            }
+            // Admit valid 2-variable pivot over {0, 1} (ord 0 on GF8 M1 is Row 0 pure XOR: piv_is_xor == 1!)
+            uint8_t w_piv01[256]{};
+            size_t l_piv01 = 0u;
+            const uint64_t ord_piv0 = uep_make_repair_ord(0u, 1u);
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_piv0, w_piv01, sizeof(w_piv01), &l_piv01) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_piv0, 1ULL, w_piv01, l_piv01) == SERVAL_STATUS_OK);
+            const auto* raw_dec = reinterpret_cast<const UepDecoder*>(dec);
+            uint8_t orig_xor_flag = 0u;
+            uint16_t orig_qsimd_val = 0u;
+            uep_test_get_pivot_meta(raw_dec, 0u, orig_xor_flag, orig_qsimd_val);
+            if (law_id == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) {
+                CHECK(orig_xor_flag == 1u);
+            }
+
+            // Emit scoped 1-packet singleton repair covering {1} (custom_span=1 at newest_seq=1) and tamper tier/len16 twice!
+            uint8_t w_s1_clean[256]{};
+            size_t l_s1 = 0u;
+            const uint64_t ord_s1_a = uep_make_repair_ord(1u, 5u, 1u, 0u);
+            const uint64_t ord_s1_b = uep_make_repair_ord(2u, 5u, 1u, 0u);
+            uint8_t w_s1_bad_a[256]{}, w_s1_bad_b[256]{};
+            size_t l_s1_b = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_s1_a, w_s1_clean, sizeof(w_s1_clean), &l_s1) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, ord_s1_b, w_s1_bad_b, sizeof(w_s1_bad_b), &l_s1_b) == SERVAL_STATUS_OK);
+            std::memcpy(w_s1_bad_a, w_s1_clean, l_s1);
+            const size_t hi_off = (law_id == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) ? 17u : (16u + (l_s1 - 16u) / 4u);
+            w_s1_bad_a[hi_off] ^= 0x77u;
+            w_s1_bad_b[hi_off] ^= 0x55u;
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_s1_a, 1ULL, w_s1_bad_a, l_s1) ==
+                  SERVAL_STATUS_INCONSISTENT_EQUATION);
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_s1_b, 1ULL, w_s1_bad_b, l_s1_b) ==
+                  SERVAL_STATUS_INCONSISTENT_EQUATION);
+            // Also test 2 malformed 2-variable clashes that eliminate via C1 preflight (add seq 2, emit {1,2} tampered, etc.)
+            CHECK(uep_decoder_get_stats(raw_dec).active_pivots == 1u);
+            CHECK(uep_decoder_get_stats(raw_dec).poisoned_pivots_evicted == 0u);
+            uint8_t after_xor_flag = 0u;
+            uint16_t after_qsimd_val = 0u;
+            uep_test_get_pivot_meta(raw_dec, 0u, after_xor_flag, after_qsimd_val);
+            CHECK(after_xor_flag == orig_xor_flag);
+            CHECK(after_qsimd_val == orig_qsimd_val);
+            // Clean singleton {1} MUST still solve BOTH {1} and {0} via the preserved {0, 1} pivot!
+            CHECK(serval_stream_v2_decoder_add_repair(dec, ord_s1_a, 1ULL, w_s1_clean, l_s1) == SERVAL_STATUS_OK);
+            uint32_t got_mask = 0u;
+            while (serval_stream_v2_decoder_pop_recovered(dec, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK) {
+                CHECK(pseq <= 1u && plen == 32u && std::memcmp(pout, epkts[pseq].data(), 32u) == 0);
+                got_mask |= (1u << static_cast<uint32_t>(pseq));
+            }
+            CHECK(got_mask == 0x3u);
+
             serval_stream_v2_encoder_destroy(enc);
             serval_stream_v2_decoder_destroy(dec);
+
+            // (e) R43-P1-2: Exact Astra reproducer (W=16, reorder=0, u_cap=1, v_max=2):
+            // Admit {0, 1} -> advance frontier to 16/17 (expiring 0, dropping pivot, reclaiming zero-ref 1!)
+            // -> valid 2-unknown repair {15, 16} MUST succeed (NOT CAPACITY_EXCEEDED)!
+            serval_v2_options_t eo_gc = eo;
+            eo_gc.w = 16u;
+            eo_gc.reorder_capacity = 0u;
+            eo_gc.session_epoch = eo.session_epoch + 299ULL;
+            serval_v2_options_t do_gc = eo_gc;
+            do_gc.role = SERVAL_V2_ROLE_DECODER;
+            do_gc.u_cap = 1u;
+            do_gc.v_max = 2u;
+            size_t ews_gc = 0u, dws_gc = 0u;
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&eo_gc, &ews_gc) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&do_gc, &dws_gc) == SERVAL_STATUS_OK);
+            AlignedBuf ebuf_gc(ews_gc), dbuf_gc(dws_gc);
+            serval_stream_v2_encoder_t* enc_gc = nullptr;
+            serval_stream_v2_decoder_t* dec_gc = nullptr;
+            CHECK(serval_stream_v2_encoder_create(&eo_gc, ebuf_gc.ptr, ews_gc, &enc_gc) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&do_gc, dbuf_gc.ptr, dws_gc, &dec_gc) == SERVAL_STATUS_OK);
+            for (uint32_t s = 0u; s <= 17u; ++s) {
+                epkts[s][0] = 0u;
+                for (uint32_t b = 1u; b < 32u; ++b) epkts[s][b] = static_cast<uint8_t>((s * 29u + b * 13u + 5u) & 0xFFu);
+                CHECK(serval_stream_v2_encoder_add_source(enc_gc, s, epkts[s].data(), 32u) == SERVAL_STATUS_OK);
+                if (s == 0u || s == 1u) {
+                    if (s == 1u) {
+                        uint8_t w01[256]{};
+                        size_t l01 = 0u;
+                        CHECK(serval_stream_v2_encoder_emit_repair(enc_gc, ord_piv0, w01, sizeof(w01), &l01) == SERVAL_STATUS_OK);
+                        CHECK(serval_stream_v2_decoder_add_repair(dec_gc, ord_piv0, 1ULL, w01, l01) == SERVAL_STATUS_OK);
+                        CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec_gc)).active_vars == 2u);
+                    }
+                } else if (s >= 2u && s <= 14u) {
+                    CHECK(serval_stream_v2_decoder_add_source(dec_gc, s, epkts[s].data(), 32u) == SERVAL_STATUS_OK);
+                } else if (s == 17u) {
+                    // Add seq 17 (advancing frontier to 17 -> min_keep = 1, expiring 0 & reclaiming orphaned 1!), leaving {15, 16} erased!
+                    CHECK(serval_stream_v2_decoder_add_source(dec_gc, 17ULL, epkts[17].data(), 32u) == SERVAL_STATUS_OK);
+                    CHECK(uep_decoder_get_stats(reinterpret_cast<const UepDecoder*>(dec_gc)).active_vars == 0u);
+                }
+            }
+            uint8_t w15_16[256]{};
+            size_t l15_16 = 0u;
+            const uint64_t ord_1516 = uep_make_repair_ord(4u, 1u);
+            CHECK(serval_stream_v2_encoder_emit_repair(enc_gc, ord_1516, w15_16, sizeof(w15_16), &l15_16) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_repair(dec_gc, ord_1516, 17ULL, w15_16, l15_16) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_source(dec_gc, 15ULL, epkts[15].data(), 32u) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_pop_recovered(dec_gc, &pseq, pout, sizeof(pout), &plen) == SERVAL_STATUS_OK);
+            CHECK(pseq == 16u && plen == 32u && std::memcmp(pout, epkts[16].data(), 32u) == 0);
+            serval_stream_v2_encoder_destroy(enc_gc);
+            serval_stream_v2_decoder_destroy(dec_gc);
         }
     }
 

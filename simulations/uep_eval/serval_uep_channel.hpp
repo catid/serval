@@ -10,7 +10,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace serval_uep_eval {
@@ -38,19 +40,29 @@ inline double stateless_unit(uint64_t seed, uint64_t domain, uint64_t id) noexce
     return static_cast<double>(stateless_hash64(seed, domain, id) >> 11u) * (1.0 / 9007199254740992.0);
 }
 
-// Strict integer permille causal wire budget:
-//   At fec_overhead_ratio = 0.250, overhead_num = 1250, overhead_den = 1000 (exact 5/4 => 4*W <= 5*M!).
-//   Optional repair / NACK / PLI transmissions succeed ONLY when cumulative wire bytes <= floor(M_released * num / den).
-//   NOTE: Because mandatory systematic headers on the very first tiny frame could transiently exceed 1.25x before
-//   enough media bytes accumulate, `try_spend_extra` blocks any extra emission until `spent + extra <= max_allowed`,
-//   guaranteeing `spent_wire_bytes * overhead_den <= released_media_bytes * overhead_num` at every repair emission
-//   and `0` overshoot trials at end of trace!
+// Strict integer permille chronological causal wire budget (`R4-H01`, `R43-P1-4`):
+//   At fec_overhead_ratio = 0.250, overhead_num = 1250, overhead_den = 1000 (exact 5/4 => 4*W(t) <= 5*M(t)!).
+//   Maintains a sorted chronological ledger `events_` of every mandatory source/media release (`is_extra = 0`)
+//   and every optional repair / duplicate / RTCP NACK / retransmission / RTCP PLI transmission (`is_extra = 1`).
+//   Optional transmissions at timestamp `t_ms` succeed ONLY when cumulative wire bytes satisfy
+//   `(W(tau) + reserve_b) * overhead_den <= M(tau) * overhead_num` at `tau = t_ms` AND at every already-recorded
+//   event timestamp `tau >= t_ms`, preventing future media releases from ever financing earlier feedback or repairs!
 struct CausalWireBudget {
+    struct LedgerEvent {
+        double t_ms = 0.0;
+        uint8_t is_extra = 0u;  // 0 = mandatory source+media release; 1 = optional extra wire spend
+        uint64_t media_b = 0u;
+        uint64_t wire_b = 0u;
+        uint64_t cum_media = 0u;
+        uint64_t cum_wire = 0u;
+    };
+
     uint64_t overhead_num = 1250u;
     uint64_t overhead_den = 1000u;
     uint64_t released_media_bytes = 0u;
     uint64_t spent_wire_bytes = 0u;
     uint64_t extra_spent_bytes = 0u;
+    std::vector<LedgerEvent> events_;
 
     void init(double fec_overhead_ratio) noexcept {
         overhead_num = static_cast<uint64_t>(std::llround((1.0 + fec_overhead_ratio) * 1000.0));
@@ -58,14 +70,72 @@ struct CausalWireBudget {
         released_media_bytes = 0u;
         spent_wire_bytes = 0u;
         extra_spent_bytes = 0u;
+        events_.clear();
+        events_.reserve(2048u);
     }
 
-    void release_media(uint64_t media_bytes) noexcept {
+    static bool event_less(double a_t, uint8_t a_ex, const LedgerEvent& b) noexcept {
+        if (a_t != b.t_ms) return a_t < b.t_ms;
+        return a_ex < b.is_extra;
+    }
+
+    size_t find_insert_pos(double t_ms, uint8_t is_extra) const noexcept {
+        if (events_.empty() || !event_less(t_ms, is_extra, events_.back())) {
+            return events_.size();
+        }
+        size_t lo = 0u;
+        size_t hi = events_.size();
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1u);
+            if (event_less(t_ms, is_extra, events_[mid])) {
+                hi = mid;
+            } else {
+                lo = mid + 1u;
+            }
+        }
+        return lo;
+    }
+
+    void insert_event(double t_ms, uint8_t is_extra, uint64_t media_b, uint64_t wire_b) {
+        const size_t pos = find_insert_pos(t_ms, is_extra);
+        const uint64_t prev_m = (pos > 0u) ? events_[pos - 1u].cum_media : 0u;
+        const uint64_t prev_w = (pos > 0u) ? events_[pos - 1u].cum_wire : 0u;
+        const LedgerEvent ev{t_ms, is_extra, media_b, wire_b, prev_m + media_b, prev_w + wire_b};
+        if (pos == events_.size()) {
+            events_.push_back(ev);
+        } else {
+            events_.insert(events_.begin() + static_cast<std::ptrdiff_t>(pos), ev);
+            for (size_t j = pos + 1u; j < events_.size(); ++j) {
+                events_[j].cum_media += media_b;
+                events_[j].cum_wire += wire_b;
+            }
+        }
+    }
+
+    void release_source_at(double t_ms, uint64_t media_bytes, uint64_t src_wire_bytes) {
         released_media_bytes += media_bytes;
+        spent_wire_bytes += src_wire_bytes;
+        insert_event(t_ms, 0u, media_bytes, src_wire_bytes);
     }
 
     uint64_t max_allowed_wire() const noexcept {
         return (released_media_bytes * overhead_num) / overhead_den;
+    }
+
+    uint64_t available_extra_at(double t_ms) const noexcept {
+        const size_t pos = find_insert_pos(t_ms, 1u);
+        const uint64_t base_m = (pos > 0u) ? events_[pos - 1u].cum_media : 0u;
+        const uint64_t base_w = (pos > 0u) ? events_[pos - 1u].cum_wire : 0u;
+        const uint64_t base_lim = (base_m * overhead_num) / overhead_den;
+        if (base_lim <= base_w) return 0u;
+        uint64_t min_avail = base_lim - base_w;
+        for (size_t j = pos; j < events_.size(); ++j) {
+            const uint64_t lim_j = (events_[j].cum_media * overhead_num) / overhead_den;
+            if (lim_j <= events_[j].cum_wire) return 0u;
+            const uint64_t av_j = lim_j - events_[j].cum_wire;
+            if (av_j < min_avail) min_avail = av_j;
+        }
+        return min_avail;
     }
 
     uint64_t available_extra() const noexcept {
@@ -73,21 +143,45 @@ struct CausalWireBudget {
         return (lim > spent_wire_bytes) ? (lim - spent_wire_bytes) : 0u;
     }
 
-    void charge_mandatory_source(uint64_t src_wire_bytes) noexcept {
-        spent_wire_bytes += src_wire_bytes;
+    bool can_spend_extra_at(double t_ms, uint64_t extra_bytes, uint64_t reserve_bytes = 0u) const noexcept {
+        const size_t pos = find_insert_pos(t_ms, 1u);
+        const uint64_t base_m = (pos > 0u) ? events_[pos - 1u].cum_media : 0u;
+        const uint64_t base_w = (pos > 0u) ? events_[pos - 1u].cum_wire : 0u;
+        if ((base_w + extra_bytes + reserve_bytes) * overhead_den > base_m * overhead_num) {
+            return false;
+        }
+        for (size_t j = pos; j < events_.size(); ++j) {
+            if ((events_[j].cum_wire + extra_bytes + reserve_bytes) * overhead_den >
+                events_[j].cum_media * overhead_num) {
+                return false;
+            }
+        }
+        return true;
     }
 
-    bool can_spend_extra(uint64_t extra_bytes) const noexcept {
-        return (spent_wire_bytes + extra_bytes) <= max_allowed_wire();
-    }
-
-    bool try_spend_extra(uint64_t extra_bytes) noexcept {
-        if (!can_spend_extra(extra_bytes)) {
+    bool try_spend_extra_at(double t_ms, uint64_t extra_bytes, uint64_t reserve_bytes = 0u) {
+        if (!can_spend_extra_at(t_ms, extra_bytes, reserve_bytes)) {
             return false;
         }
         spent_wire_bytes += extra_bytes;
         extra_spent_bytes += extra_bytes;
+        insert_event(t_ms, 1u, 0u, extra_bytes);
         return true;
+    }
+
+    uint64_t compute_max_chronological_extra_excess_bytes() const noexcept {
+        uint64_t max_excess = 0u;
+        bool seen_extra = false;
+        for (const auto& ev : events_) {
+            if (ev.is_extra != 0u) seen_extra = true;
+            if (!seen_extra) continue;
+            const uint64_t lim = (ev.cum_media * overhead_num) / overhead_den;
+            if (ev.cum_wire > lim) {
+                const uint64_t ex = ev.cum_wire - lim;
+                if (ex > max_excess) max_excess = ex;
+            }
+        }
+        return max_excess;
     }
 
     bool within_exact_ceiling() const noexcept {
@@ -307,5 +401,110 @@ inline std::vector<double> compute_causal_gap_detect_ms(
     }
     return nack_tx_ms;
 }
+
+// Two-stage chronological causal NACK scheduler (`R43-P1-4`):
+//   1. Receiver RTCP NACK feedback (`rtcp_cost_b`) is debited and reverse-channel-tested at its actual
+//      receiver transmission timestamp `nack_tx_ms` (`gap_detect_ms[s]`), NEVER deferred to `sender_rx_ms`!
+//   2. Surviving NACKs arrive at the sender at `sender_rx_ms = nack_tx_ms + 0.5 * rtt_ms`, where sender-side
+//      tier/deadline filtering and forward retransmission debiting (`retx_cost_b`) occur chronologically.
+class CausalNackScheduler {
+public:
+    struct SchedItem {
+        double t_ms = 0.0;
+        uint32_t seq = 0u;
+    };
+
+    CausalNackScheduler(
+        bool enabled,
+        const std::vector<double>& pkt_tx_ms,
+        const std::vector<uint8_t>& pkt_tier,
+        const std::vector<double>& pkt_deadline_ms,
+        const std::vector<double>& gap_detect_ms,
+        double rtt_ms,
+        uint64_t rtcp_cost_b,
+        uint8_t max_nack_tier)
+        : enabled_(enabled),
+          pkt_tier_(pkt_tier),
+          pkt_deadline_ms_(pkt_deadline_ms),
+          rtt_ms_(rtt_ms),
+          rtcp_cost_b_(rtcp_cost_b),
+          max_nack_tier_(max_nack_tier) {
+        if (!enabled_) return;
+        const size_t n = gap_detect_ms.size();
+        pending_tx_.reserve(n / 4u + 8u);
+        pending_rx_.reserve(n / 4u + 8u);
+        for (uint32_t s = 0u; s < static_cast<uint32_t>(n); ++s) {
+            const double t_tx = gap_detect_ms[s];
+            if (t_tx >= 1e11) continue;
+            if (t_tx <= pkt_tx_ms[s] || (t_tx + 0.5 * rtt_ms_) <= pkt_tx_ms[s]) {
+                std::abort();
+            }
+            pending_tx_.push_back({t_tx, s});
+        }
+        std::stable_sort(pending_tx_.begin(), pending_tx_.end(), [](const SchedItem& a, const SchedItem& b) {
+            if (a.t_ms != b.t_ms) return a.t_ms < b.t_ms;
+            return a.seq < b.seq;
+        });
+    }
+
+    template <typename CostFn, typename OnRetxFn>
+    void advance_up_to(
+        double now_ms,
+        CausalWireBudget& budget,
+        const CrnTimeChannel& ch,
+        uint64_t reserve_b,
+        uint64_t& nack_sent_count,
+        uint64_t& retx_sent_count,
+        uint64_t& retx_wire_bytes,
+        CostFn&& get_retx_cost,
+        OnRetxFn&& on_retx) {
+        if (!enabled_) return;
+        while (true) {
+            const bool has_tx = (tx_head_ < pending_tx_.size() && pending_tx_[tx_head_].t_ms <= now_ms);
+            const bool has_rx = (rx_head_ < pending_rx_.size() && pending_rx_[rx_head_].t_ms <= now_ms);
+            if (!has_tx && !has_rx) break;
+
+            if (has_tx && (!has_rx || pending_tx_[tx_head_].t_ms <= pending_rx_[rx_head_].t_ms)) {
+                const SchedItem item = pending_tx_[tx_head_++];
+                if (!budget.try_spend_extra_at(item.t_ms, rtcp_cost_b_, reserve_b)) {
+                    continue;
+                }
+                nack_sent_count += 1u;
+                if (ch.drop_feedback(item.seq, item.t_ms)) {
+                    continue;
+                }
+                pending_rx_.push_back({item.t_ms + 0.5 * rtt_ms_, item.seq});
+            } else {
+                const SchedItem item = pending_rx_[rx_head_++];
+                if (pkt_tier_[item.seq] > max_nack_tier_ ||
+                    (item.t_ms + 0.5 * rtt_ms_ + 2.0) > pkt_deadline_ms_[item.seq]) {
+                    continue;
+                }
+                const uint64_t retx_cost = static_cast<uint64_t>(get_retx_cost(item.seq));
+                if (retx_cost == 0u) {
+                    std::abort();
+                }
+                if (!budget.try_spend_extra_at(item.t_ms, retx_cost, reserve_b)) {
+                    continue;
+                }
+                retx_sent_count += 1u;
+                retx_wire_bytes += retx_cost;
+                on_retx(item.seq, item.t_ms);
+            }
+        }
+    }
+
+private:
+    bool enabled_ = false;
+    const std::vector<uint8_t>& pkt_tier_;
+    const std::vector<double>& pkt_deadline_ms_;
+    double rtt_ms_ = 60.0;
+    uint64_t rtcp_cost_b_ = 16u;
+    uint8_t max_nack_tier_ = 0u;
+    std::vector<SchedItem> pending_tx_;
+    std::vector<SchedItem> pending_rx_;
+    size_t tx_head_ = 0u;
+    size_t rx_head_ = 0u;
+};
 
 }  // namespace serval_uep_eval
