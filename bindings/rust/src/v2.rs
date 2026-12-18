@@ -7,7 +7,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use crate::{cstr_static, sys, Error, Isa, Result};
+use crate::{cstr_static, sys, Error, IngestOutcome, Isa, Result};
 
 const WORKSPACE_ALIGNMENT: usize = 64;
 
@@ -430,6 +430,39 @@ impl StreamV2Decoder {
     pub fn add_repair(&mut self, repair_ord: u64, newest_seq: u64, wire: &[u8]) -> Result<()> {
         // SAFETY: wire is borrowed only for this synchronous call.
         Error::from_raw(unsafe {
+            sys::serval_stream_v2_decoder_add_repair(
+                self.raw.as_ptr(),
+                repair_ord,
+                newest_seq,
+                wire.as_ptr(),
+                wire.len(),
+            )
+        })
+    }
+
+    /// Ingest a received source packet `seq`, mapping positive informational codes to [`IngestOutcome`].
+    pub fn try_add_source(&mut self, seq: u64, data: &[u8]) -> Result<IngestOutcome> {
+        let ptr = if data.is_empty() {
+            std::ptr::null()
+        } else {
+            data.as_ptr()
+        };
+        // SAFETY: data is borrowed only for this synchronous call.
+        IngestOutcome::from_raw(unsafe {
+            sys::serval_stream_v2_decoder_add_source(self.raw.as_ptr(), seq, ptr, data.len())
+        })
+    }
+
+    /// Ingest a received v2 repair packet, mapping positive informational statuses
+    /// (`NeedMorePackets`, `DependentRepair`, `NeedDrain`) to `Ok(IngestOutcome)` without raising `Err`.
+    pub fn try_add_repair(
+        &mut self,
+        repair_ord: u64,
+        newest_seq: u64,
+        wire: &[u8],
+    ) -> Result<IngestOutcome> {
+        // SAFETY: wire is borrowed only for this synchronous call.
+        IngestOutcome::from_raw(unsafe {
             sys::serval_stream_v2_decoder_add_repair(
                 self.raw.as_ptr(),
                 repair_ord,

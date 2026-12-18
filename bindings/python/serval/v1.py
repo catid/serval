@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import sys
 import threading
 import types
 from dataclasses import dataclass
@@ -19,7 +18,21 @@ from . import (
     _as_readable_buffer,
     _as_writable_buffer,
     _check,
+    _check_ingest,
 )
+
+
+class _UnraisableCallbackError:
+    """Triggers CPython's native UnraisableHookArgs construction via __del__ (never raising TypeError)."""
+
+    __slots__ = ("_exc",)
+
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+
+    def __del__(self) -> None:
+        if self._exc is not None:
+            raise self._exc
 from ._ffi import (
     RECOVER_CB_TYPE,
     SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES,
@@ -413,21 +426,26 @@ class StreamEncoder(_NonCopyableHandle):
         return ctypes.c_void_p(self._raw)
 
     def reset(self, config: Optional[StreamConfig] = None) -> None:
+        c = config._to_c() if config is not None else None
         with self._lock:
-            if config is None:
-                _check(_LIB.serval_stream_encoder_reset(self._ptr(), None))
+            raw_ptr = self._ptr()
+            if c is None:
+                _check(_LIB.serval_stream_encoder_reset(raw_ptr, None))
             else:
-                c = config._to_c()
-                _check(_LIB.serval_stream_encoder_reset(self._ptr(), ctypes.byref(c)))
+                _check(_LIB.serval_stream_encoder_reset(raw_ptr, ctypes.byref(c)))
 
     def add_source_packet(self, seq: int, data: bytes | bytearray | memoryview) -> None:
+        seq_i = int(seq)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
-            _check(_LIB.serval_stream_encoder_add_source_packet(self._ptr(), int(seq), ptr, n))
+            raw_ptr = self._ptr()
+            _check(_LIB.serval_stream_encoder_add_source_packet(raw_ptr, seq_i, ptr, n))
 
     def advance_window(self, new_win_start: int) -> None:
+        win_i = int(new_win_start)
         with self._lock:
-            _check(_LIB.serval_stream_encoder_advance_window(self._ptr(), int(new_win_start)))
+            raw_ptr = self._ptr()
+            _check(_LIB.serval_stream_encoder_advance_window(raw_ptr, win_i))
 
     def emit_repair_into(self, out_buf: bytearray | memoryview) -> RepairHeader:
         ptr, cap, _k = _as_writable_buffer(out_buf)
@@ -459,19 +477,22 @@ class StreamEncoder(_NonCopyableHandle):
     def emit_repair_batch_contiguous(
         self, count: int, out_buf: bytearray | memoryview, row_stride: int = 0
     ) -> list[RepairHeader]:
-        if count <= 0:
+        count_i = int(count)
+        stride_i = int(row_stride)
+        if count_i <= 0:
             return []
-        if row_stride < 0:
+        if stride_i < 0:
             raise ServalError(Status.INVALID_SIZE)
         ptr, cap, _k = _as_writable_buffer(out_buf)
-        hdrs = (ServalStreamRepairHeader * count)()
+        hdrs = (ServalStreamRepairHeader * count_i)()
         with self._lock:
+            raw_ptr = self._ptr()
             _check(
                 _LIB.serval_stream_encoder_emit_repair_batch_contiguous(
-                    self._ptr(), count, ptr, cap, int(row_stride), hdrs
+                    raw_ptr, count_i, ptr, cap, stride_i, hdrs
                 )
             )
-        return [RepairHeader._from_c(hdrs[i]) for i in range(count)]
+        return [RepairHeader._from_c(hdrs[i]) for i in range(count_i)]
 
     @property
     def packet_bytes(self) -> int:
@@ -523,6 +544,7 @@ class StreamDecoder(_NonCopyableHandle):
         self._cb_keepalive: Optional[object] = None
         self._cb_depth: int = 0
         self._retired_cbs: list[object] = []
+        self._pending_cb_exc: Optional[BaseException] = None
         cfg = (config or StreamConfig.default())._to_c()
         out = ctypes.c_void_p(0)
         if pool is not None:
@@ -586,17 +608,11 @@ class StreamDecoder(_NonCopyableHandle):
                     payload = ctypes.string_at(data_ptr, length)
                     callback(int(seq), payload)
                 except Exception as exc:
-                    # Never allow Python exceptions to propagate across the C callback boundary;
-                    # report through sys.unraisablehook so bugs are never silently lost.
-                    sys.unraisablehook(
-                        types.SimpleNamespace(
-                            exc_type=type(exc),
-                            exc_value=exc,
-                            exc_traceback=exc.__traceback__,
-                            err_msg="Exception ignored in Serval recover callback",
-                            object=callback,
-                        )
-                    )
+                    # Record on self._pending_cb_exc and dispatch an authentic UnraisableHookArgs
+                    # via CPython's native __del__ path (never passing SimpleNamespace to C unraisablehook).
+                    self._pending_cb_exc = exc
+                    trig = _UnraisableCallbackError(exc)
+                    del trig
                 finally:
                     self._cb_depth -= 1
                     if self._cb_depth == 0 and self._retired_cbs:
@@ -609,45 +625,75 @@ class StreamDecoder(_NonCopyableHandle):
             self._cb_keepalive = c_cb
             self._retire_callback_locked(old_cb)
 
+    @property
+    def last_callback_error(self) -> Optional[BaseException]:
+        return self._pending_cb_exc
+
+    def pop_callback_error(self) -> Optional[BaseException]:
+        exc = self._pending_cb_exc
+        self._pending_cb_exc = None
+        return exc
+
     def reset(self, config: Optional[StreamConfig] = None) -> None:
+        c = config._to_c() if config is not None else None
         with self._lock:
-            if config is None:
-                _check(_LIB.serval_stream_decoder_reset(self._ptr(), None, None, None))
+            raw_ptr = self._ptr()
+            if c is None:
+                _check(_LIB.serval_stream_decoder_reset(raw_ptr, None, None, None))
             else:
-                c = config._to_c()
-                _check(_LIB.serval_stream_decoder_reset(self._ptr(), ctypes.byref(c), None, None))
+                _check(_LIB.serval_stream_decoder_reset(raw_ptr, ctypes.byref(c), None, None))
             old_cb = self._cb_keepalive
             self._cb_keepalive = None
+            self._pending_cb_exc = None
             self._retire_callback_locked(old_cb)
 
     def set_verify_wire_consistency(self, enable: bool) -> None:
+        en_i = 1 if bool(enable) else 0
         with self._lock:
-            _check(_LIB.serval_stream_decoder_set_verify_wire_consistency(self._ptr(), 1 if enable else 0))
+            raw_ptr = self._ptr()
+            _check(_LIB.serval_stream_decoder_set_verify_wire_consistency(raw_ptr, en_i))
 
     @property
     def verify_wire_consistency(self) -> bool:
         with self._lock:
             return bool(_LIB.serval_stream_decoder_get_verify_wire_consistency(self._ptr()))
 
-    def add_source_packet(self, seq: int, data: bytes | bytearray | memoryview) -> None:
+    def try_add_source_packet(self, seq: int, data: bytes | bytearray | memoryview) -> Status:
+        seq_i = int(seq)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
-            _check(_LIB.serval_stream_decoder_add_source_packet(self._ptr(), int(seq), ptr, n))
+            raw_ptr = self._ptr()
+            return _check_ingest(_LIB.serval_stream_decoder_add_source_packet(raw_ptr, seq_i, ptr, n))
+
+    def add_source_packet(self, seq: int, data: bytes | bytearray | memoryview) -> None:
+        seq_i = int(seq)
+        ptr, n, _k = _as_readable_buffer(data)
+        with self._lock:
+            raw_ptr = self._ptr()
+            _check(_LIB.serval_stream_decoder_add_source_packet(raw_ptr, seq_i, ptr, n))
+
+    def try_add_repair_packet(self, header: RepairHeader, repair_data: bytes | bytearray | memoryview) -> Status:
+        c_hdr = header._to_c()
+        ptr, n, _k = _as_readable_buffer(repair_data)
+        with self._lock:
+            raw_ptr = self._ptr()
+            return _check_ingest(_LIB.serval_stream_decoder_add_repair_packet(raw_ptr, ctypes.byref(c_hdr), ptr, n))
 
     def add_repair_packet(self, header: RepairHeader, repair_data: bytes | bytearray | memoryview) -> None:
         c_hdr = header._to_c()
         ptr, n, _k = _as_readable_buffer(repair_data)
         with self._lock:
-            _check(_LIB.serval_stream_decoder_add_repair_packet(self._ptr(), ctypes.byref(c_hdr), ptr, n))
+            raw_ptr = self._ptr()
+            _check(_LIB.serval_stream_decoder_add_repair_packet(raw_ptr, ctypes.byref(c_hdr), ptr, n))
 
-    def add_repair_batch(
+    def try_add_repair_batch(
         self, headers: Sequence[RepairHeader], repairs: Sequence[bytes | bytearray | memoryview]
-    ) -> None:
+    ) -> Status:
         if len(headers) != len(repairs):
             raise ServalError(Status.INVALID_ARGUMENT)
         count = len(headers)
         if count == 0:
-            return
+            return Status.OK
         c_hdrs = (ServalStreamRepairHeader * count)(*(h._to_c() for h in headers))
         ptrs = (ctypes.c_void_p * count)()
         lens = (ctypes.c_size_t * count)()
@@ -658,24 +704,37 @@ class StreamDecoder(_NonCopyableHandle):
             lens[i] = n
             keep.append(k)
         with self._lock:
-            _check(_LIB.serval_stream_decoder_add_repair_batch(self._ptr(), c_hdrs, ptrs, lens, count))
+            raw_ptr = self._ptr()
+            return _check_ingest(_LIB.serval_stream_decoder_add_repair_batch(raw_ptr, c_hdrs, ptrs, lens, count))
 
-    def add_repair_batch_contiguous(
-        self, headers: Sequence[RepairHeader], repairs_data: bytes | bytearray | memoryview, row_stride: int = 0
+    def add_repair_batch(
+        self, headers: Sequence[RepairHeader], repairs: Sequence[bytes | bytearray | memoryview]
     ) -> None:
+        _check(int(self.try_add_repair_batch(headers, repairs)))
+
+    def try_add_repair_batch_contiguous(
+        self, headers: Sequence[RepairHeader], repairs_data: bytes | bytearray | memoryview, row_stride: int = 0
+    ) -> Status:
         count = len(headers)
+        stride_i = int(row_stride)
         if count == 0:
-            return
-        if row_stride < 0:
+            return Status.OK
+        if stride_i < 0:
             raise ServalError(Status.INVALID_SIZE)
         c_hdrs = (ServalStreamRepairHeader * count)(*(h._to_c() for h in headers))
         ptr, n, _k = _as_readable_buffer(repairs_data)
         with self._lock:
-            _check(
+            raw_ptr = self._ptr()
+            return _check_ingest(
                 _LIB.serval_stream_decoder_add_repair_batch_contiguous(
-                    self._ptr(), c_hdrs, ptr, n, int(row_stride), count
+                    raw_ptr, c_hdrs, ptr, n, stride_i, count
                 )
             )
+
+    def add_repair_batch_contiguous(
+        self, headers: Sequence[RepairHeader], repairs_data: bytes | bytearray | memoryview, row_stride: int = 0
+    ) -> None:
+        _check(int(self.try_add_repair_batch_contiguous(headers, repairs_data, row_stride)))
 
     @property
     def recovered_count(self) -> int:
@@ -705,17 +764,22 @@ class StreamDecoder(_NonCopyableHandle):
         return seq, bytes(buf[:n])
 
     def has_source_packet(self, seq: int) -> bool:
+        seq_i = int(seq)
         with self._lock:
-            return bool(_LIB.serval_stream_decoder_has_source_packet(self._ptr(), int(seq)))
+            raw_ptr = self._ptr()
+            return bool(_LIB.serval_stream_decoder_has_source_packet(raw_ptr, seq_i))
 
     def copy_source_packet(self, seq: int) -> bytes:
+        seq_i = int(seq)
         with self._lock:
-            buf = bytearray(self.packet_bytes)
+            raw_ptr = self._ptr()
+            pkt_b = int(_LIB.serval_stream_decoder_packet_bytes(raw_ptr))
+            buf = bytearray(pkt_b)
             ptr, cap, _k = _as_writable_buffer(buf)
             wr = ctypes.c_size_t(0)
             _check(
                 _LIB.serval_stream_decoder_copy_source_packet(
-                    self._ptr(), int(seq), ptr, cap, ctypes.byref(wr)
+                    raw_ptr, seq_i, ptr, cap, ctypes.byref(wr)
                 )
             )
         return bytes(buf[: int(wr.value)])

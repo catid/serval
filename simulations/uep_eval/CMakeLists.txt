@@ -31,7 +31,11 @@ foreach(_uep_tgt_pair IN ITEMS
     list(GET _pair_list 1 _src)
     list(GET _pair_list 2 _lnk)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
-        add_executable("${_tgt}" "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
+        set(_extra_srcs "")
+        if("${_tgt}" STREQUAL "serval_uep_m2_tournaments")
+            list(APPEND _extra_srcs "${CMAKE_CURRENT_SOURCE_DIR}/serval_uep_d2_ctrl_tu.cpp")
+        endif()
+        add_executable("${_tgt}" "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" ${_extra_srcs})
         add_dependencies("${_tgt}" serval_uep_gen_git_sha)
         set_target_properties("${_tgt}" PROPERTIES
             CXX_STANDARD 20
@@ -83,7 +87,7 @@ foreach(_uep_tgt_pair IN ITEMS
         if("${_lnk}" STREQUAL "STATIC")
             target_link_libraries("${_tgt}" PRIVATE serval::serval_c cheetah_rateless Threads::Threads)
         else()
-            target_link_libraries("${_tgt}" PRIVATE ${_uep_shared_lib} Threads::Threads)
+            target_link_libraries("${_tgt}" PRIVATE ${_uep_shared_lib} Threads::Threads ${CMAKE_DL_LIBS})
         endif()
     endif()
 endforeach()

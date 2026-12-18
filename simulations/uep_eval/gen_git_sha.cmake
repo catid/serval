@@ -14,7 +14,7 @@ if(NOT _sha)
     set(_sha "unknown")
 else()
     execute_process(
-        COMMAND git status --porcelain --untracked-files=no
+        COMMAND git status --porcelain
         WORKING_DIRECTORY "${SRC_DIR}"
         OUTPUT_VARIABLE _dirty
         OUTPUT_STRIP_TRAILING_WHITESPACE

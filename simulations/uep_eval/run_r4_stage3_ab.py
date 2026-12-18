@@ -46,17 +46,17 @@ def student_t_975(n: int) -> float:
     return 1.95996 + 2.372 / df
 
 
-def paired_ratio_ci95(num_vals: List[float], den_vals: List[float]) -> Tuple[float, float]:
-    """Return Student-t 95% CI (lo, hi) for geometric paired ratio `num / den`."""
+def paired_geomean_and_ci95(num_vals: List[float], den_vals: List[float]) -> Tuple[float, float, float]:
+    """Return geometric mean and Student-t 95% CI (geomean, lo, hi) for paired ratio `num / den` (`P1-3`)."""
     lrs = [math.log(max(1e-12, a) / max(1e-12, b)) for a, b in zip(num_vals, den_vals)]
     n = len(lrs)
     if n < 2:
         r = math.exp(lrs[0]) if n == 1 else 1.0
-        return (r, r)
+        return (r, r, r)
     mean_lr = statistics.mean(lrs)
     sd_lr = statistics.stdev(lrs)
     hw = student_t_975(n) * sd_lr / math.sqrt(n)
-    return (math.exp(mean_lr - hw), math.exp(mean_lr + hw))
+    return (math.exp(mean_lr), math.exp(mean_lr - hw), math.exp(mean_lr + hw))
 
 
 def sha256_file(p: str) -> str:
@@ -73,7 +73,7 @@ def git_sha_dirty(repo_root: Path) -> str:
             ["git", "rev-parse", "--short=12", "HEAD"], cwd=repo_root, text=True
         ).strip()
         dirty = subprocess.check_output(
-            ["git", "status", "--porcelain", "--untracked-files=no"], cwd=repo_root, text=True
+            ["git", "status", "--porcelain"], cwd=repo_root, text=True
         ).strip()
         return f"{sha}-dirty" if dirty else sha
     except Exception:
@@ -154,8 +154,8 @@ def main() -> int:
                 "ci95_hi_x": round(float(row["ci95_hi_x"]), 4),
                 "emit_mean_speedup_x": round(float(row["speedup_x"]), 4),
                 "combined_speedup_x": round(float(row["speedup_x"]), 4),
-                "fold_emit_ns": round(float(row["fold_emit_ns"]), 2),
-                "nonfold_emit_ns": round(float(row["nonfold_emit_ns"]), 2),
+                "fold_emit_ns": "" if row["suite"].startswith("o1_gf32_") else round(float(row["fold_emit_ns"]), 2),
+                "nonfold_emit_ns": "" if row["suite"].startswith("o1_gf32_") else round(float(row["nonfold_emit_ns"]), 2),
                 "fold_share_pct": round(float(row["fold_share_pct"]), 2),
                 "blocks": int(row["blocks"]),
                 "verified": int(row["verified"]),
@@ -198,8 +198,12 @@ def main() -> int:
             c_mn = statistics.median(cand_emit_mean)
             b_cb = statistics.median(base_comb)
             c_cb = statistics.median(cand_comb)
-            ci_lo, ci_hi = paired_ratio_ci95(base_emit_mean, cand_emit_mean)
+            gm_sp, ci_lo, ci_hi = paired_geomean_and_ci95(base_emit_mean, cand_emit_mean)
+            gm_cb, _, _ = paired_geomean_and_ci95(base_comb, cand_comb)
             d_val = 3 if w <= 128 else 5
+            # Exact production fold share (pp.L - pp.scan_steps) / pp.L from r4_get_profile_params!
+            prod_fold_shares = {64: 100.0 * 2.0 / 15.0, 128: 100.0 * 1.0 / 15.0,
+                                1024: 100.0 * 9.0 / 85.0, 4096: 100.0 * 19.0 / 255.0, 16384: 100.0 * 25.0 / 255.0}
             k05_rows.append({
                 "suite": "r4_encode",
                 "isa": isa,
@@ -208,18 +212,18 @@ def main() -> int:
                 "metric": "emit_mean_ns",
                 "base_median": round(b_mn, 2),
                 "cand_k05_median": round(c_mn, 2),
-                "speedup_x": round(b_mn / max(1e-6, c_mn), 4),
+                "speedup_x": round(gm_sp, 4),
                 "ci95_lo_x": round(ci_lo, 4),
                 "ci95_hi_x": round(ci_hi, 4),
-                "emit_mean_speedup_x": round(b_mn / max(1e-6, c_mn), 4),
-                "combined_speedup_x": round(b_cb / max(1e-6, c_cb), 4),
-                "fold_emit_ns": round(c_med, 2),
-                "nonfold_emit_ns": round(b_med, 2),
-                "fold_share_pct": round(100.0 / d_val, 2),
+                "emit_mean_speedup_x": round(gm_sp, 4),
+                "combined_speedup_x": round(gm_cb, 4),
+                "fold_emit_ns": "",
+                "nonfold_emit_ns": "",
+                "fold_share_pct": round(prod_fold_shares.get(w, 100.0 / d_val), 2),
                 "blocks": args.abba_blocks,
                 "verified": 1,
                 "git_sha": g_sha,
-                "bin_sha256": f"{base_sha256[:16]}:{cand_sha256[:16]}",
+                "bin_sha256": f"{base_sha256}:{cand_sha256}",
             })
             print(f"  r4_encode   | {isa:11s} | W={w:5d} (d={d_val}) | emit_mean: {b_mn:7.1f} -> {c_mn:7.1f} ns ({b_mn/c_mn:.3f}x [{ci_lo:.3f}, {ci_hi:.3f}]) | combined: {b_cb/c_cb:.3f}x")
 
@@ -240,7 +244,7 @@ def main() -> int:
                         cand_gbs.append(float(kv["dec_gbs"]))
             bg = statistics.median(base_gbs)
             cg = statistics.median(cand_gbs)
-            ci_lo, ci_hi = paired_ratio_ci95(cand_gbs, base_gbs)
+            gm_dec, ci_lo, ci_hi = paired_geomean_and_ci95(cand_gbs, base_gbs)
             d_val = 3 if w <= 128 else 5
             k05_rows.append({
                 "suite": "m2_decode_loss10",
@@ -250,18 +254,18 @@ def main() -> int:
                 "metric": "dec_gbs",
                 "base_median": round(bg, 4),
                 "cand_k05_median": round(cg, 4),
-                "speedup_x": round(cg / max(1e-9, bg), 4),
+                "speedup_x": round(gm_dec, 4),
                 "ci95_lo_x": round(ci_lo, 4),
                 "ci95_hi_x": round(ci_hi, 4),
-                "emit_mean_speedup_x": round(cg / max(1e-9, bg), 4),
-                "combined_speedup_x": round(cg / max(1e-9, bg), 4),
-                "fold_emit_ns": 0.0,
-                "nonfold_emit_ns": 0.0,
+                "emit_mean_speedup_x": round(gm_dec, 4),
+                "combined_speedup_x": round(gm_dec, 4),
+                "fold_emit_ns": "",
+                "nonfold_emit_ns": "",
                 "fold_share_pct": 0.0,
                 "blocks": args.abba_blocks,
                 "verified": 1,
                 "git_sha": g_sha,
-                "bin_sha256": f"{base_sha256[:16]}:{cand_sha256[:16]}",
+                "bin_sha256": f"{base_sha256}:{cand_sha256}",
             })
             print(f"  m2_decode   | {isa:11s} | W={w:5d} (d={d_val}) | dec_gbs:   {bg:7.3f} -> {cg:7.3f} GB/s ({cg/bg:.3f}x [{ci_lo:.3f}, {ci_hi:.3f}])")
 

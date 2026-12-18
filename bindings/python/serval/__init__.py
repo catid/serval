@@ -45,6 +45,10 @@ class Status(IntEnum):
     EXPIRED_UNRECOVERABLE = -11
     AUTH_REQUIRED = -12
 
+    @property
+    def is_informational(self) -> bool:
+        return int(self) > 0
+
 
 class Tier(IntEnum):
     INVALID = 0
@@ -124,6 +128,12 @@ class ServalError(RuntimeError):
 def _check(rc: int) -> None:
     if rc != Status.OK:
         raise ServalError(rc)
+
+
+def _check_ingest(rc: int) -> Status:
+    if rc >= 0:
+        return Status(rc)
+    raise ServalError(rc)
 
 
 def set_forced_isa(isa: Isa) -> None:

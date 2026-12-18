@@ -406,15 +406,15 @@ void fuzz_uep(FuzzReader& r) {
         std::abort();
     }
 
-    static constexpr uint32_t kLaws[5] = {
+    static constexpr uint32_t kLaws[6] = {
         SERVAL_V2_LAW_DEFAULT,
-        
         SERVAL_V2_LAW_UEP_2TIER_EGS,
+        SERVAL_V2_LAW_UEP_3TIER_EGS,
         SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,
         SERVAL_V2_LAW_UEP_GF16_CAUCHY,
         SERVAL_V2_LAW_UEP_GF8_SR_COHORT,
     };
-    const uint32_t law = kLaws[r.u8() % 5u];
+    const uint32_t law = kLaws[r.u8() % 6u];
     const bool is_gf8 =
         (law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY || law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT);
     static constexpr uint32_t kWindowsGf32[4] = {16u, 32u, 64u, 128u};
@@ -588,11 +588,8 @@ void fuzz_uep(FuzzReader& r) {
                 drain_dec();
             }
         } else if (kind == 5u) {
-            // [E13 / C1] Body-only 1-byte corruption on a valid repair (valid header CRC-16 preserved!).
-            // When is_gf8 && s_max <= 255 and we corrupt wire[17] (len16 high byte, identically 0x00 in every
-            // true source slot), any non-zero GF(2^8) multiple yields actual_len >= 256 > s_max -> 100% rejected
-            // & evicted by C1 so truth[rseq] bit-exact memcmp == 0 MUST hold! Otherwise mark injected_corruption
-            // and still enforce structural post-corruption bounds (1 <= rlen <= s_max, tier <= 2) in drain_dec().
+            // [P1-8 / E13 / C1] Rejectable body corruption + forced clean follow-up recovery WITH
+            // byte-exact `truth[rseq]` shadow oracle ACTIVE (`injected_corruption` stays false!)!
             if (next_src_seq == 0u) continue;
             const uint32_t ord = next_rep_ord++;
             const uint64_t rep_ord = static_cast<uint64_t>(ord) | (3ULL << 56u);
@@ -600,22 +597,56 @@ void fuzz_uep(FuzzReader& r) {
             if (serval_stream_v2_encoder_emit_repair(enc, rep_ord, wire.data(), wire.size(), &wbytes) ==
                     SERVAL_STATUS_OK &&
                 wbytes > 18u) {
-                const uint8_t flip = static_cast<uint8_t>(1u + (r.u8() % 255u));
-                if (is_gf8 && s_max <= 255u && (r.u8() & 1u) == 0u) {
-                    wire[17] ^= flip;
-                } else {
-                    injected_corruption = true;
-                    const size_t body_off = 16u + (r.u16() % (wbytes - 16u));
-                    wire[body_off] ^= flip;
+                const uint8_t flip = static_cast<uint8_t>(0x40u | (1u + (r.u8() % 63u)));
+                const size_t body_b = wbytes - 16u;
+                // Corrupt len16 high byte when s_max <= 255 (plane 1 byte 0 in GF32/GF16, byte 1 in GF8)
+                // OR tier byte high bits (> 2) when PREFIX_TIER is enabled -> 100% algebraically invalid!
+                bool rejectable_flip = false;
+                if (s_max <= 255u) {
+                    if (is_gf8) {
+                        wire[17] ^= flip;
+                        rejectable_flip = true;
+                    } else if (law == SERVAL_V2_LAW_UEP_GF16_CAUCHY && (body_b % 2u == 0u) && (body_b / 2u >= 1u)) {
+                        wire[16u + (body_b / 2u)] ^= flip;
+                        rejectable_flip = true;
+                    } else if (!is_gf8 && law != SERVAL_V2_LAW_UEP_GF16_CAUCHY && (body_b % 4u == 0u) && (body_b / 4u >= 1u)) {
+                        wire[16u + (body_b / 4u)] ^= flip;
+                        rejectable_flip = true;
+                    }
+                } else if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) {
+                    const size_t tier_off = is_gf8 ? 18u : (16u + 2u * (body_b / ((law == SERVAL_V2_LAW_UEP_GF16_CAUCHY) ? 2u : 4u)));
+                    if (tier_off < wbytes) {
+                        wire[tier_off] ^= 0xFCu;
+                        rejectable_flip = true;
+                    }
                 }
-                serval_status_t dst = serval_stream_v2_decoder_add_repair(
-                    dec, rep_ord, next_src_seq - 1u, wire.data(), wbytes);
+                if (!rejectable_flip) {
+                    injected_corruption = true;
+                    wire[16u + (r.u16() % body_b)] ^= flip;
+                }
+                const uint64_t ns = next_src_seq - 1u;
+                serval_status_t dst = serval_stream_v2_decoder_add_repair(dec, rep_ord, ns, wire.data(), wbytes);
                 if (dst == SERVAL_STATUS_NEED_DRAIN) {
                     drain_dec();
-                    (void)serval_stream_v2_decoder_add_repair(
-                        dec, rep_ord, next_src_seq - 1u, wire.data(), wbytes);
+                    (void)serval_stream_v2_decoder_add_repair(dec, rep_ord, ns, wire.data(), wbytes);
                 }
                 drain_dec();
+
+                // Forced clean follow-up recovery (`P1-8`): emit & feed 2 clean repairs (triggering 2-strike
+                // eviction if the poisoned repair entered as a dormant pivot!) while shadow oracle checks memcmp==0!
+                for (uint32_t fu = 0u; fu < 2u; ++fu) {
+                    const uint64_t clean_ord = static_cast<uint64_t>(next_rep_ord++) | (3ULL << 56u);
+                    size_t cw = 0u;
+                    if (serval_stream_v2_encoder_emit_repair(enc, clean_ord, wire.data(), wire.size(), &cw) ==
+                        SERVAL_STATUS_OK) {
+                        serval_status_t cst = serval_stream_v2_decoder_add_repair(dec, clean_ord, ns, wire.data(), cw);
+                        if (cst == SERVAL_STATUS_NEED_DRAIN) {
+                            drain_dec();
+                            (void)serval_stream_v2_decoder_add_repair(dec, clean_ord, ns, wire.data(), cw);
+                        }
+                        drain_dec();
+                    }
+                }
             }
         } else if (kind == 6u) {
             // [E13] Mutate valid repair header fields AND restamp valid header CRC-16 so parser & RREF
@@ -646,13 +677,26 @@ void fuzz_uep(FuzzReader& r) {
             (void)serval_stream_v2_decoder_add_repair(dec, ro, ns, wire.data(), wlen);
             drain_dec();
         } else if (kind == 8u) {
-            // Forward jump exceeding reorder capacity (testing late packet EXPIRED_UNRECOVERABLE + C2 jump cap)
-            const uint64_t big_jump = 1u + (r.u16() % (w * 4u + 64u));
+            // [P1-8 / C2] Explicit non-mutating illegal jump (> max_jump) AND late packet EXPIRED_UNRECOVERABLE
+            // assertions WITHOUT disabling the byte-exact shadow oracle!
             const size_t len = 1u + (r.u16() % s_max);
             r.bytes(pkt.data(), len);
             if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) pkt[0] = static_cast<uint8_t>(pkt[0] % 3u);
-            injected_corruption = true;
-            (void)serval_stream_v2_decoder_add_source(dec, next_src_seq + big_jump, pkt.data(), len);
+            const uint64_t max_jump = static_cast<uint64_t>(w) + 2ULL * dec_opts.reorder_capacity;
+            const uint64_t illegal_seq = next_src_seq + max_jump + 5ULL + (r.u8() % 64u);
+            if (serval_stream_v2_decoder_add_source(dec, illegal_seq, pkt.data(), len) !=
+                SERVAL_STATUS_INVALID_ARGUMENT) {
+                std::abort();
+            }
+            const uint64_t keep_span = static_cast<uint64_t>(w) + dec_opts.reorder_capacity;
+            if (next_src_seq > keep_span + 1ULL) {
+                const uint64_t late_seq = (r.u8() % static_cast<uint32_t>(next_src_seq - keep_span - 1ULL));
+                const serval_status_t lst =
+                    serval_stream_v2_decoder_add_source(dec, late_seq, pkt.data(), len);
+                if (lst != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
+                    std::abort();
+                }
+            }
             drain_dec();
         } else {
             const uint64_t ep = r.u16();

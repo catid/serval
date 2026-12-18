@@ -3,8 +3,10 @@ package serval
 import (
 	"bytes"
 	"encoding/binary"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 )
 
 func makePacket(seq uint64, n int, tag uint64) []byte {
@@ -628,4 +630,73 @@ func TestGoLifecycleHardeningConcurrencyCallbackAndBounds(t *testing.T) {
 	_ = v2e.Close()
 	_ = v2d.Close()
 	_ = pool.Close()
+
+	// P0-3: Multi-goroutine v1 StreamDecoder stress test concurrently hammering AddSourcePacket,
+	// AddRepairPacket, AddRepairBatch, PopRecovered, Reset, SetRecoverCallback, and Close!
+	for round := 0; round < 4; round++ {
+		cdec, err := NewStreamDecoder(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h0, r0, err := enc.EmitRepair()
+		if err != nil {
+			cdec.Close()
+			t.Fatal(err)
+		}
+		var dwg sync.WaitGroup
+		for g := 0; g < 12; g++ {
+			dwg.Add(1)
+			go func(id int) {
+				defer dwg.Done()
+				for it := 0; it < 40; it++ {
+					switch (id + it) % 6 {
+					case 0:
+						_ = cdec.AddSourcePacket(uint64(it%4), p0)
+					case 1:
+						_ = cdec.AddRepairPacket(h0, r0)
+					case 2:
+						_ = cdec.AddRepairBatch(hb, rb)
+					case 3:
+						_ = cdec.Reset(&cfg)
+					case 4:
+						_ = cdec.SetRecoverCallback(func(_ uint64, _ []byte) {})
+					case 5:
+						_, _, _, _ = cdec.PopRecovered()
+					}
+				}
+				if id == 11 {
+					_ = cdec.Close()
+				}
+			}(g)
+		}
+		dwg.Wait()
+		_ = cdec.Close()
+	}
+
+	// P1-4 (L7): Registering a non-capturing RecoverCallback must NOT root *StreamDecoder in cgo.Handle;
+	// dropping *StreamDecoder without explicit Close() must allow GC finalization to destroy native state!
+	var leakedState *decoderState
+	func() {
+		dgc, err := NewStreamDecoder(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leakedState = dgc.st
+		if err := dgc.SetRecoverCallback(func(_ uint64, _ []byte) {}); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	finalized := false
+	for attempt := 0; attempt < 40; attempt++ {
+		runtime.GC()
+		runtime.Gosched()
+		if leakedState.destroyCount.Load() > 0 {
+			finalized = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !finalized {
+		t.Fatal("StreamDecoder with non-capturing RecoverCallback was NOT finalized by GC (cgo.Handle cycle!)")
+	}
 }

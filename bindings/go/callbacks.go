@@ -7,20 +7,23 @@ package serval
 import "C"
 
 import (
+	"bytes"
+	"runtime"
 	"runtime/cgo"
+	"strconv"
 	"sync/atomic"
 	"unsafe"
 )
 
 // RecoverCallback is invoked synchronously in causal order when a v1 StreamDecoder recovers a packet.
 // payload is valid ONLY for the duration of the callback.
-// Note: If the callback closure captures its owning *StreamDecoder, call Close() explicitly when finished
-// (a registered cgo.Handle roots the closure until Close() or SetRecoverCallback(nil)).
+// Note: Non-capturing callbacks do NOT root *StreamDecoder against GC finalization; if the callback
+// closure explicitly captures its owning *StreamDecoder, call Close() or SetRecoverCallback(nil) when finished.
 type RecoverCallback func(seq uint64, payload []byte)
 
 type callbackEntry struct {
-	dec *StreamDecoder
-	cb  RecoverCallback
+	st *decoderState
+	cb RecoverCallback
 }
 
 var callbackPanicHook atomic.Value // stores func(any)
@@ -31,17 +34,37 @@ func SetCallbackPanicHandler(fn func(any)) {
 	callbackPanicHook.Store(fn)
 }
 
+func currentGoroutineID() int64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) || !bytes.HasPrefix(buf[:n], []byte(prefix)) {
+		return -1
+	}
+	s := buf[len(prefix):n]
+	end := bytes.IndexByte(s, ' ')
+	if end <= 0 {
+		return -1
+	}
+	id, err := strconv.ParseInt(string(s[:end]), 10, 64)
+	if err != nil {
+		return -1
+	}
+	return id
+}
+
 //export servalGoRecoverCallback
 func servalGoRecoverCallback(handleID C.uintptr_t, seq C.uint64_t, data *C.uint8_t, packetBytes C.size_t) {
-	var dec *StreamDecoder
+	var st *decoderState
+	var prevGID int64
 	defer func() {
 		if r := recover(); r != nil {
 			if hook, ok := callbackPanicHook.Load().(func(any)); ok && hook != nil {
 				hook(r)
 			}
 		}
-		if dec != nil {
-			dec.exitCallback()
+		if st != nil {
+			st.exitCallback(prevGID)
 		}
 	}()
 	h := cgo.Handle(handleID)
@@ -49,9 +72,9 @@ func servalGoRecoverCallback(handleID C.uintptr_t, seq C.uint64_t, data *C.uint8
 	if !ok || entry == nil || entry.cb == nil || data == nil {
 		return
 	}
-	dec = entry.dec
-	if dec != nil {
-		dec.enterCallback()
+	st = entry.st
+	if st != nil {
+		prevGID = st.enterCallback()
 	}
 	payload := unsafe.Slice((*byte)(unsafe.Pointer(data)), int(packetBytes))
 	entry.cb(uint64(seq), payload)

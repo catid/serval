@@ -146,6 +146,61 @@ impl Error {
     pub fn as_str(self) -> &'static str {
         status_string(self.raw_code())
     }
+
+    /// Returns `true` when this status is a positive informational streaming code (`> 0`).
+    pub fn is_informational(self) -> bool {
+        matches!(
+            self,
+            Self::NeedMorePackets | Self::DependentRepair | Self::NeedDrain
+        )
+    }
+}
+
+/// Non-error outcome returned by `try_add_*` packet-ingestion methods (`SERVAL_STATUS_OK` and `> 0` codes).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum IngestOutcome {
+    /// Packet accepted (`SERVAL_STATUS_OK`).
+    Accepted,
+    /// Packet accepted or staged; more packets are required (`SERVAL_STATUS_NEED_MORE_PACKETS`).
+    NeedMorePackets,
+    /// Repair packet was linearly dependent on already-known state (`SERVAL_STATUS_DEPENDENT_REPAIR`).
+    DependentRepair,
+    /// Recovered FIFO must be drained before ingesting this packet (`SERVAL_STATUS_NEED_DRAIN`).
+    NeedDrain,
+}
+
+impl IngestOutcome {
+    /// Convert a raw `serval_status_t` into `Result<IngestOutcome>`, mapping `0..=3` to `Ok(...)`
+    /// and negative error codes to `Err(Error)`.
+    pub fn from_raw(code: sys::serval_status_t) -> Result<Self> {
+        match code {
+            sys::SERVAL_STATUS_OK => Ok(Self::Accepted),
+            sys::SERVAL_STATUS_NEED_MORE_PACKETS => Ok(Self::NeedMorePackets),
+            sys::SERVAL_STATUS_DEPENDENT_REPAIR => Ok(Self::DependentRepair),
+            sys::SERVAL_STATUS_NEED_DRAIN => Ok(Self::NeedDrain),
+            other => Err(Error::from_raw(other).unwrap_err()),
+        }
+    }
+
+    /// Underlying raw `serval_status_t` integer code.
+    pub fn raw_code(self) -> sys::serval_status_t {
+        match self {
+            Self::Accepted => sys::SERVAL_STATUS_OK,
+            Self::NeedMorePackets => sys::SERVAL_STATUS_NEED_MORE_PACKETS,
+            Self::DependentRepair => sys::SERVAL_STATUS_DEPENDENT_REPAIR,
+            Self::NeedDrain => sys::SERVAL_STATUS_NEED_DRAIN,
+        }
+    }
+
+    /// Returns `true` if the packet returned `SERVAL_STATUS_OK`.
+    pub fn is_accepted(self) -> bool {
+        matches!(self, Self::Accepted)
+    }
+
+    /// Returns `true` if the caller must drain `pop_recovered` before re-submitting.
+    pub fn needs_drain(self) -> bool {
+        matches!(self, Self::NeedDrain)
+    }
 }
 
 impl fmt::Display for Error {
@@ -756,5 +811,59 @@ mod tests {
                 &pkts[d as usize]
             );
         }
+    }
+
+    #[test]
+    fn l4_ingest_outcome_all_positive_statuses() {
+        let r4_enc_opts = V2Options::default_for(WireProfile::V2StreamR4)
+            .expect("r4 enc opts")
+            .with_window(64)
+            .with_packet_bytes(64);
+        let r4_dec_opts = r4_enc_opts
+            .with_u_cap(2)
+            .with_v_max(4)
+            .with_reorder_capacity(16);
+        let mut r4_enc = StreamV2Encoder::new(&r4_enc_opts).expect("r4 enc");
+        let mut r4_dec = StreamV2Decoder::new(&r4_dec_opts).expect("r4 dec");
+
+        let pkts: Vec<Vec<u8>> = (0..8u64).map(|s| make_packet(s, 64, 0x44)).collect();
+        for s in 0..8u64 {
+            r4_enc.add_source(s, &pkts[s as usize]).expect("enc src");
+        }
+        let rep0 = r4_enc.emit_repair(0).expect("rep0");
+        let rep1 = r4_enc.emit_repair(1).expect("rep1");
+
+        // 8 unknowns > v_max=4 -> staged in deferral buffer -> NeedMorePackets (1)!
+        assert_eq!(
+            r4_dec.try_add_repair(0, 7, &rep0).expect("try deferred"),
+            IngestOutcome::NeedMorePackets
+        );
+        for s in 0..7u64 {
+            assert_eq!(
+                r4_dec.try_add_source(s, &pkts[s as usize]).expect("try src"),
+                IngestOutcome::Accepted
+            );
+        }
+        // Before draining recovered seq 7, M2-DEC has pending_deliveries == 1 -> NeedDrain (3)!
+        let drain_out = r4_dec.try_add_repair(1, 7, &rep1).expect("try need_drain");
+        assert!(drain_out.needs_drain());
+        assert_eq!(drain_out, IngestOutcome::NeedDrain);
+        assert_eq!(drain_out.raw_code(), sys::SERVAL_STATUS_NEED_DRAIN);
+
+        let rec = r4_dec.drain_recovered().expect("drain");
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].0, 7);
+        assert_eq!(rec[0].1, pkts[7]);
+
+        // After draining, all 0..7 are known -> rep1 is linearly dependent -> DependentRepair (2)!
+        let dep_out = r4_dec.try_add_repair(1, 7, &rep1).expect("try dependent");
+        assert!(!dep_out.is_accepted());
+        assert_eq!(dep_out, IngestOutcome::DependentRepair);
+        assert_eq!(dep_out.raw_code(), sys::SERVAL_STATUS_DEPENDENT_REPAIR);
+        assert!(Error::DependentRepair.is_informational());
+        assert_eq!(
+            r4_dec.try_add_source(0, &pkts[0]).unwrap_err(),
+            Error::DuplicatePacket
+        );
     }
 }

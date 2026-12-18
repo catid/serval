@@ -822,8 +822,13 @@ def audit_shared_library(
     non_serval: List[str] = []
     for line in nm_dyn.splitlines():
         cols = line.split()
-        if len(cols) >= 3 and cols[1] in ("T", "W", "D", "R", "B", "V", "u", "i", "I"):
-            sym = cols[2].split("@")[0]
+        if len(cols) >= 3 and cols[1] in ("T", "W", "D", "R", "B", "V", "u", "i", "I", "A"):
+            raw_sym = cols[2]
+            sym = raw_sym.split("@")[0]
+            if cols[1] == "A" and sym == "SERVAL_1.0":
+                continue
+            if cols[1] == "A":
+                continue
             if cols[1] in ("i", "I"):
                 non_serval.append(f"{cols[1]} {sym}")
                 continue
@@ -844,6 +849,36 @@ def audit_shared_library(
         )
     if non_serval:
         errors.append(f"{so_path.name}: unexpected non-serval/IFUNC dynamic exports: {non_serval[:10]}")
+
+    # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 98 exports)
+    if so_path.is_file() and so_path.read_bytes()[:4] == b"\x7fELF":
+        ver_info = run_cmd(["readelf", "-V", "-W", str(so_path)])
+        if ".gnu.version_d" not in ver_info or "Name: SERVAL_1.0" not in ver_info:
+            errors.append(f"{so_path.name}: missing .gnu.version_d SERVAL_1.0 version definition")
+        dynsyms = run_cmd(["readelf", "--dyn-syms", "-W", str(so_path)])
+        versioned_serval: List[str] = []
+        bad_ver_serval: List[str] = []
+        for line in dynsyms.splitlines():
+            parts = line.split()
+            if len(parts) < 8 or parts[6] == "UND":
+                continue
+            raw_name = parts[7]
+            base_name = raw_name.split("@")[0]
+            if base_name == "SERVAL_1.0" and parts[3] == "OBJECT":
+                continue
+            if base_name in IGNORED_LINKER_DYNSYMS:
+                continue
+            if base_name.startswith("serval_"):
+                if raw_name == f"{base_name}@@SERVAL_1.0" and parts[3] == "FUNC" and parts[4] == "GLOBAL":
+                    versioned_serval.append(base_name)
+                else:
+                    bad_ver_serval.append(raw_name)
+        versioned_serval.sort()
+        if bad_ver_serval or versioned_serval != header_exports:
+            errors.append(
+                f"{so_path.name}: @@SERVAL_1.0 versioned export mismatch "
+                f"(versioned={len(versioned_serval)}/{len(header_exports)}, bad={bad_ver_serval[:5]})"
+            )
 
     nm_undef = run_cmd(["nm", "-D", "-u", str(so_path)])
     bad_undef: List[str] = []

@@ -15,6 +15,7 @@ from . import (
     _as_readable_buffer,
     _as_writable_buffer,
     _check,
+    _check_ingest,
     _cstr,
 )
 from ._ffi import ServalV2Options
@@ -165,21 +166,27 @@ class StreamV2Encoder(_NonCopyableHandle):
         return ctypes.c_void_p(self._raw)
 
     def reset(self, session_epoch: int) -> None:
+        ep_i = int(session_epoch)
         with self._lock:
-            _check(_LIB.serval_stream_v2_encoder_reset(self._ptr(), int(session_epoch)))
+            raw_ptr = self._ptr()
+            _check(_LIB.serval_stream_v2_encoder_reset(raw_ptr, ep_i))
 
     def add_source(self, seq: int, data: bytes | bytearray | memoryview) -> None:
+        seq_i = int(seq)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
-            _check(_LIB.serval_stream_v2_encoder_add_source(self._ptr(), int(seq), ptr, n))
+            raw_ptr = self._ptr()
+            _check(_LIB.serval_stream_v2_encoder_add_source(raw_ptr, seq_i, ptr, n))
 
     def emit_repair_into(self, repair_ord: int, out_buf: bytearray | memoryview) -> int:
+        ord_i = int(repair_ord)
         ptr, cap, _k = _as_writable_buffer(out_buf)
         wr = ctypes.c_size_t(0)
         with self._lock:
+            raw_ptr = self._ptr()
             _check(
                 _LIB.serval_stream_v2_encoder_emit_repair(
-                    self._ptr(), int(repair_ord), ptr, cap, ctypes.byref(wr)
+                    raw_ptr, ord_i, ptr, cap, ctypes.byref(wr)
                 )
             )
         return int(wr.value)
@@ -254,21 +261,43 @@ class StreamV2Decoder(_NonCopyableHandle):
         return ctypes.c_void_p(self._raw)
 
     def reset(self, session_epoch: int) -> None:
+        ep_i = int(session_epoch)
         with self._lock:
-            _check(_LIB.serval_stream_v2_decoder_reset(self._ptr(), int(session_epoch)))
+            raw_ptr = self._ptr()
+            _check(_LIB.serval_stream_v2_decoder_reset(raw_ptr, ep_i))
 
-    def add_source(self, seq: int, data: bytes | bytearray | memoryview) -> None:
+    def try_add_source(self, seq: int, data: bytes | bytearray | memoryview) -> Status:
+        seq_i = int(seq)
         ptr, n, _k = _as_readable_buffer(data)
         with self._lock:
-            _check(_LIB.serval_stream_v2_decoder_add_source(self._ptr(), int(seq), ptr, n))
+            raw_ptr = self._ptr()
+            return _check_ingest(_LIB.serval_stream_v2_decoder_add_source(raw_ptr, seq_i, ptr, n))
 
-    def add_repair(self, repair_ord: int, newest_seq: int, wire: bytes | bytearray | memoryview) -> None:
+    def add_source(self, seq: int, data: bytes | bytearray | memoryview) -> None:
+        seq_i = int(seq)
+        ptr, n, _k = _as_readable_buffer(data)
+        with self._lock:
+            raw_ptr = self._ptr()
+            _check(_LIB.serval_stream_v2_decoder_add_source(raw_ptr, seq_i, ptr, n))
+
+    def try_add_repair(self, repair_ord: int, newest_seq: int, wire: bytes | bytearray | memoryview) -> Status:
+        ord_i = int(repair_ord)
+        newest_i = int(newest_seq)
         ptr, n, _k = _as_readable_buffer(wire)
         with self._lock:
+            raw_ptr = self._ptr()
+            return _check_ingest(
+                _LIB.serval_stream_v2_decoder_add_repair(raw_ptr, ord_i, newest_i, ptr, n)
+            )
+
+    def add_repair(self, repair_ord: int, newest_seq: int, wire: bytes | bytearray | memoryview) -> None:
+        ord_i = int(repair_ord)
+        newest_i = int(newest_seq)
+        ptr, n, _k = _as_readable_buffer(wire)
+        with self._lock:
+            raw_ptr = self._ptr()
             _check(
-                _LIB.serval_stream_v2_decoder_add_repair(
-                    self._ptr(), int(repair_ord), int(newest_seq), ptr, n
-                )
+                _LIB.serval_stream_v2_decoder_add_repair(raw_ptr, ord_i, newest_i, ptr, n)
             )
 
     def pop_recovered_into(self, out_buf: bytearray | memoryview) -> Optional[tuple[int, int]]:

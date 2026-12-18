@@ -81,6 +81,7 @@ struct UepDecoderStats {
 [[nodiscard]] uint32_t uep_test_cauchy_coeff_gf32(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
 [[nodiscard]] uint16_t uep_test_cauchy_coeff_gf16(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
 [[nodiscard]] uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq) noexcept;
+[[nodiscard]] uint8_t uep_test_sr_coeff_gf8(uint32_t sr_r, uint32_t row_label, uint32_t dist_from_newest) noexcept;
 [[nodiscard]] UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t* opts,

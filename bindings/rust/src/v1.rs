@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::slice;
 
-use crate::{sys, Error, Result, ThreadPool};
+use crate::{sys, Error, IngestOutcome, Result, ThreadPool};
 
 /// Finite field used for v1 Mode 2 streaming repair symbols.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -913,6 +913,86 @@ impl StreamDecoder {
             hdrs.iter().copied().map(RepairHeader::to_raw).collect();
         // SAFETY: raw_hdrs and repairs_data stay live across the call.
         Error::from_raw(unsafe {
+            sys::serval_stream_decoder_add_repair_batch_contiguous(
+                self.raw.as_ptr(),
+                raw_hdrs.as_ptr(),
+                repairs_data.as_ptr(),
+                repairs_data.len(),
+                row_stride,
+                count,
+            )
+        })
+    }
+
+    /// Ingest a source packet, returning positive informational codes via [`IngestOutcome`].
+    pub fn try_add_source_packet(&mut self, seq: u64, data: &[u8]) -> Result<IngestOutcome> {
+        // SAFETY: data is borrowed only for the duration of this call.
+        IngestOutcome::from_raw(unsafe {
+            sys::serval_stream_decoder_add_source_packet(
+                self.raw.as_ptr(),
+                seq,
+                data.as_ptr(),
+                data.len(),
+            )
+        })
+    }
+
+    /// Ingest a single repair packet, returning positive informational codes via [`IngestOutcome`].
+    pub fn try_add_repair_packet(
+        &mut self,
+        hdr: &RepairHeader,
+        repair_data: &[u8],
+    ) -> Result<IngestOutcome> {
+        let raw_hdr = hdr.to_raw();
+        // SAFETY: raw_hdr and repair_data are borrowed only for this call.
+        IngestOutcome::from_raw(unsafe {
+            sys::serval_stream_decoder_add_repair_packet(
+                self.raw.as_ptr(),
+                &raw_hdr,
+                repair_data.as_ptr(),
+                repair_data.len(),
+            )
+        })
+    }
+
+    /// Ingest a repair batch, returning positive informational codes via [`IngestOutcome`].
+    pub fn try_add_repair_batch(
+        &mut self,
+        hdrs: &[RepairHeader],
+        repairs: &[&[u8]],
+    ) -> Result<IngestOutcome> {
+        if hdrs.len() != repairs.len() {
+            return Err(Error::InvalidArgument);
+        }
+        let count = u32::try_from(hdrs.len()).map_err(|_| Error::InvalidSize)?;
+        let raw_hdrs: Vec<sys::serval_stream_repair_header_t> =
+            hdrs.iter().copied().map(RepairHeader::to_raw).collect();
+        let ptrs: Vec<*const u8> = repairs.iter().map(|s| s.as_ptr()).collect();
+        let lens: Vec<usize> = repairs.iter().map(|s| s.len()).collect();
+        // SAFETY: All slices stay live across the synchronous C call.
+        IngestOutcome::from_raw(unsafe {
+            sys::serval_stream_decoder_add_repair_batch(
+                self.raw.as_ptr(),
+                raw_hdrs.as_ptr(),
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                count,
+            )
+        })
+    }
+
+    /// Ingest a contiguous repair batch, returning positive informational codes via [`IngestOutcome`].
+    pub fn try_add_repair_batch_contiguous(
+        &mut self,
+        hdrs: &[RepairHeader],
+        repairs_data: &[u8],
+        row_stride: usize,
+    ) -> Result<IngestOutcome> {
+        let count = u32::try_from(hdrs.len()).map_err(|_| Error::InvalidSize)?;
+        let raw_hdrs: Vec<sys::serval_stream_repair_header_t> =
+            hdrs.iter().copied().map(RepairHeader::to_raw).collect();
+        // SAFETY: raw_hdrs and repairs_data stay live across the call.
+        IngestOutcome::from_raw(unsafe {
             sys::serval_stream_decoder_add_repair_batch_contiguous(
                 self.raw.as_ptr(),
                 raw_hdrs.as_ptr(),

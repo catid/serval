@@ -317,6 +317,8 @@ def calibrate_and_extract_trace(
     h_pkts = 0
     m_pkts = 0
     l_pkts = 0
+    ibbp_gop_anchors: List[int] = []
+    ibbp_max_disp = -1
 
     for send_idx, (disp_idx, fbytes, is_key) in enumerate(raw_frames):
         is_idr = is_key or (disp_idx % idr_period == 0)
@@ -358,24 +360,37 @@ def calibrate_and_extract_trace(
                 is_ref = True
                 parents = [disp_idx - 1]
         else:
+            # Strict decode-order causal anchor tracking (`P2-7`): every P/B frame references ONLY
+            # already-transmitted reference frames (`anc_send_idx < send_idx`, `anc_disp != disp_idx`).
             lookahead_frames = 2
-            if is_idr:
+            if is_idr or not ibbp_gop_anchors:
                 layer = "IDR"
                 tier = 0
                 is_ref = True
                 parents = []
-            elif rel % 3 == 0:
+                ibbp_gop_anchors = [disp_idx]
+                ibbp_max_disp = disp_idx
+            elif disp_idx > ibbp_max_disp:
                 layer = "P"
                 tier = 0
                 is_ref = True
-                parents = [disp_idx - 3]
+                prev_ancs = [a for a in ibbp_gop_anchors if a < disp_idx]
+                parents = [max(prev_ancs)] if prev_ancs else [ibbp_gop_anchors[-1]]
+                ibbp_gop_anchors.append(disp_idx)
+                ibbp_max_disp = disp_idx
             else:
                 layer = "B"
                 tier = 2
                 is_ref = False
-                prev_anchor = gop_base + (rel // 3) * 3
-                next_anchor = min(gop_base + idr_period - 1, prev_anchor + 3)
-                parents = [prev_anchor] if next_anchor >= len(raw_frames) else [prev_anchor, next_anchor]
+                prev_ancs = [a for a in ibbp_gop_anchors if a < disp_idx]
+                next_ancs = [a for a in ibbp_gop_anchors if a > disp_idx]
+                parents = []
+                if prev_ancs:
+                    parents.append(max(prev_ancs))
+                if next_ancs:
+                    parents.append(min(next_ancs))
+                if not parents:
+                    parents = [ibbp_gop_anchors[-1]]
 
         pkt_sizes: List[int] = []
         rem = fbytes

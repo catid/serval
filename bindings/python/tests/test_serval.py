@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import contextlib
+import io
+
 import copy
 import pickle
 import struct
@@ -386,6 +389,89 @@ class TestServal(unittest.TestCase):
             leaked_cpp = [s for s in exported_t if s.startswith("_Z")]
             self.assertEqual(leaked_cpp, [])
             self.assertEqual(len(exported_t), 100)
+            ver_out = subprocess.check_output(["readelf", "-V", "-W", str(so_path)], text=True)
+            self.assertIn(".gnu.version_d", ver_out)
+            self.assertIn("Name: SERVAL_1.0", ver_out)
+            dyn_out = subprocess.check_output(["readelf", "--dyn-syms", "-W", str(so_path)], text=True)
+            ver_funcs = [
+                ln.split()[7]
+                for ln in dyn_out.splitlines()
+                if len(ln.split()) >= 8 and ln.split()[6] != "UND" and ln.split()[3] == "FUNC"
+            ]
+            self.assertEqual(len(ver_funcs), 100)
+            self.assertTrue(all(fn.endswith("@@SERVAL_1.0") for fn in ver_funcs))
+
+    def test_l4_positive_statuses_and_l2_reentrant_arg_and_unraisable_callback(self) -> None:
+        r4_enc_opts = serval.V2Options(serval.WireProfile.V2_STREAM_R4, w=64, packet_bytes=64)
+        r4_dec_opts = serval.V2Options(
+            serval.WireProfile.V2_STREAM_R4, w=64, packet_bytes=64, u_cap=2, v_max=4, reorder_capacity=16
+        )
+        with serval.StreamV2Encoder(r4_enc_opts) as r4e, serval.StreamV2Decoder(r4_dec_opts) as r4d:
+            pkts = [make_packet(s, 64, 0x91) for s in range(8)]
+            for s, p in enumerate(pkts):
+                r4e.add_source(s, p)
+            rep0 = r4e.emit_repair(0)
+            rep1 = r4e.emit_repair(1)
+            self.assertEqual(r4d.try_add_repair(0, 7, rep0), serval.Status.NEED_MORE_PACKETS)
+            self.assertTrue(serval.Status.NEED_MORE_PACKETS.is_informational)
+            for s in range(7):
+                self.assertEqual(r4d.try_add_source(s, pkts[s]), serval.Status.OK)
+            # Before draining recovered seq 7, M2-DEC returns Status.NEED_DRAIN (3) without raising!
+            self.assertEqual(r4d.try_add_repair(1, 7, rep1), serval.Status.NEED_DRAIN)
+            self.assertTrue(serval.Status.NEED_DRAIN.is_informational)
+            rec = r4d.drain_recovered()
+            self.assertEqual(rec, [(7, pkts[7])])
+            self.assertEqual(r4d.try_add_repair(1, 7, rep1), serval.Status.DEPENDENT_REPAIR)
+            self.assertTrue(serval.Status.DEPENDENT_REPAIR.is_informational)
+
+        t32_opts = serval.V2Options(serval.WireProfile.V2_STREAM_T32)
+
+        d_reent = serval.StreamV2Decoder(t32_opts)
+
+        class ReentrantClosingSeq:
+            def __int__(self) -> int:
+                d_reent.close()
+                return 0
+
+        with self.assertRaises(serval.ServalError) as ctx:
+            d_reent.add_source(ReentrantClosingSeq(), b"abc")  # type: ignore[arg-type]
+        self.assertEqual(ctx.exception.status, serval.Status.INVALID_ARGUMENT)
+
+        cfg = serval.StreamConfig.default()
+        cfg.packet_bytes = 64
+        cfg.window_size = 32
+        with serval.StreamEncoder(cfg) as e1, serval.StreamDecoder(cfg) as d1:
+            p0 = make_packet(0, 64, 3)
+            p1 = make_packet(1, 64, 3)
+            e1.add_source_packet(0, p0)
+            e1.add_source_packet(1, p1)
+            d1.add_source_packet(0, p0)
+            h0, r0 = e1.emit_repair()
+
+            seen_unraisable: list[tuple[str, str]] = []
+            orig_hook = sys.unraisablehook
+
+            def checking_hook(args: object) -> None:
+                seen_unraisable.append((type(args).__name__, getattr(args, "exc_type").__name__))
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    sys.__unraisablehook__(args)
+
+            def bad_cb(seq: int, payload: bytes) -> None:
+                raise ValueError(f"cb-err-{seq}")
+
+            d1.set_recover_callback(bad_cb)
+            sys.unraisablehook = checking_hook
+            try:
+                self.assertEqual(d1.try_add_repair_packet(h0, r0), serval.Status.OK)
+            finally:
+                sys.unraisablehook = orig_hook
+
+            self.assertEqual(seen_unraisable, [("UnraisableHookArgs", "ValueError")])
+            self.assertIsInstance(d1.last_callback_error, ValueError)
+            popped = d1.pop_callback_error()
+            self.assertIsInstance(popped, ValueError)
+            self.assertIsNone(d1.last_callback_error)
 
 
 if __name__ == "__main__":

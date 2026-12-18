@@ -827,6 +827,7 @@ struct DecLayout {
     size_t off_ring_planar = 0u;
     size_t off_piv_planar = 0u;
     size_t off_work_planar = 0u;
+    size_t off_scratch_planar = 0u;
     size_t off_ring_seq = 0u;
     size_t off_ring_qwire = 0u;
     size_t off_ring_qsimd = 0u;
@@ -857,6 +858,7 @@ struct DecLayout {
     size_t off_unk_seqs = 0u;
     size_t off_unk_coeffs = 0u;
     size_t off_newly_bound = 0u;
+    size_t off_promoted_h = 0u;
     size_t off_deliv_seq = 0u;
     size_t total_bytes = 0u;
 };
@@ -916,6 +918,7 @@ struct UepDecoder {
     uint8_t* ring_planar = nullptr;
     uint8_t* piv_planar = nullptr;
     uint8_t* work_planar = nullptr;
+    uint8_t* scratch_planar = nullptr;
     uint64_t* ring_seq = nullptr;
     uint16_t* ring_qwire = nullptr;
     uint16_t* ring_qsimd = nullptr;
@@ -949,6 +952,7 @@ struct UepDecoder {
     uint64_t* unk_seqs = nullptr;
     uint32_t* unk_coeffs = nullptr;
     uint16_t* newly_bound = nullptr;
+    uint16_t* promoted_h = nullptr;
     uint64_t* deliv_seq = nullptr;
 };
 
@@ -1030,6 +1034,7 @@ namespace {
     if (!checked_mul_sz(out.ring_cap, out.slot_bytes, sz) || !bump(sz, out.off_ring_planar)) return false;
     if (!checked_mul_sz(out.u_cap, out.slot_bytes, sz) || !bump(sz, out.off_piv_planar)) return false;
     if (!bump(out.slot_bytes, out.off_work_planar)) return false;
+    if (!bump(out.slot_bytes, out.off_scratch_planar)) return false;
     if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint64_t), out.off_ring_seq)) return false;
     if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_ring_qwire)) return false;
     if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_ring_qsimd)) return false;
@@ -1063,6 +1068,7 @@ namespace {
     if (!bump(256u * sizeof(uint64_t), out.off_unk_seqs)) return false;
     if (!bump(256u * sizeof(uint32_t), out.off_unk_coeffs)) return false;
     if (!bump(256u * sizeof(uint16_t), out.off_newly_bound)) return false;
+    if (!bump(256u * sizeof(uint16_t), out.off_promoted_h)) return false;
     if (!bump(static_cast<size_t>(out.deliv_cap) * sizeof(uint64_t), out.off_deliv_seq)) return false;
     return align_up_64(cur, out.total_bytes);
 }
@@ -1083,6 +1089,13 @@ uint16_t uep_test_cauchy_coeff_gf16(uint64_t session_epoch, uint32_t ord31, uint
 
 uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq) noexcept {
     return uep_norm_cauchy_coeff_gf8(row_label, source_seq);
+}
+
+uint8_t uep_test_sr_coeff_gf8(uint32_t sr_r, uint32_t row_label, uint32_t dist_from_newest) noexcept {
+    if (dist_from_newest >= 240u) return 0u;
+    if (sr_r == 4u) return kSrRem.g4[row_label % 4u][dist_from_newest];
+    if (sr_r == 6u) return kSrRem.g6[row_label % 6u][dist_from_newest];
+    return 0u;
 }
 
 UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept {
@@ -1160,7 +1173,11 @@ serval_status_t uep_encoder_reset(UepEncoder* enc, uint64_t session_epoch) noexc
     enc->next_seq = 0u;
     enc->gf8_ctx_valid = false;
     enc->gf8_used_rows_mask = 0u;
+    enc->sr_cached_qwire = 0u;
     enc->sr_cache_ready = false;
+    for (uint8_t i = 0u; i < 6u; ++i) enc->sr_slot_map[i] = i;
+    // Preserve enc->ring_qsimd[] across reset(): ring_planar[] is not bulk-zeroed on reset,
+    // so ring_qsimd[slot] tracks the dirty physical byte watermark cleared on the next pack_logical_to_slot().
     std::memset(enc->ring_qwire, 0, static_cast<size_t>(enc->layout.ring_cap) * sizeof(uint16_t));
     std::memset(enc->ring_tier, 0, enc->layout.ring_cap);
     return SERVAL_STATUS_OK;
@@ -2109,6 +2126,7 @@ serval_status_t uep_decoder_create(const serval_v2_options_t* opts,
     dec->piv_planar = start_trivial_array<uint8_t>(base + lay.off_piv_planar,
                                                    static_cast<size_t>(lay.u_cap) * lay.slot_bytes);
     dec->work_planar = start_trivial_array<uint8_t>(base + lay.off_work_planar, lay.slot_bytes);
+    dec->scratch_planar = start_trivial_array<uint8_t>(base + lay.off_scratch_planar, lay.slot_bytes);
     dec->ring_seq = start_trivial_array<uint64_t>(base + lay.off_ring_seq, lay.ring_cap);
     dec->ring_qwire = start_trivial_array<uint16_t>(base + lay.off_ring_qwire, lay.ring_cap);
     dec->ring_qsimd = start_trivial_array<uint16_t>(base + lay.off_ring_qsimd, lay.ring_cap);
@@ -2144,6 +2162,7 @@ serval_status_t uep_decoder_create(const serval_v2_options_t* opts,
     dec->unk_seqs = start_trivial_array<uint64_t>(base + lay.off_unk_seqs, 256u);
     dec->unk_coeffs = start_trivial_array<uint32_t>(base + lay.off_unk_coeffs, 256u);
     dec->newly_bound = start_trivial_array<uint16_t>(base + lay.off_newly_bound, 256u);
+    dec->promoted_h = start_trivial_array<uint16_t>(base + lay.off_promoted_h, 256u);
     dec->deliv_seq = start_trivial_array<uint64_t>(base + lay.off_deliv_seq, lay.deliv_cap);
 
     for (uint32_t s = 0u; s < lay.ring_cap; ++s) dec->ring_var_slot[s] = -1;
@@ -2164,15 +2183,26 @@ serval_status_t uep_decoder_reset(UepDecoder* dec, uint64_t session_epoch) noexc
     dec->active_pivots_cnt = 0u;
     dec->deliv_head = 0u;
     dec->deliv_count = 0u;
+    // Preserve dec->ring_qsimd[] and dec->work_prev_qsimd across reset(): ring_planar[] and work_planar[]
+    // are not bulk-zeroed on reset, so their watermarks ensure shorter post-reset packets zero stale tail bytes.
     dec->stats = {};
+    std::memset(dec->ring_qwire, 0, static_cast<size_t>(dec->layout.ring_cap) * sizeof(uint16_t));
+    std::memset(dec->ring_actual_len, 0, static_cast<size_t>(dec->layout.ring_cap) * sizeof(uint16_t));
     std::memset(dec->ring_state, 0, dec->layout.ring_cap);
     std::memset(dec->ring_pinned, 0, dec->layout.ring_cap);
     std::memset(dec->ring_tier, 0, dec->layout.ring_cap);
     std::memset(dec->var_used, 0, dec->layout.v_max);
     std::memset(dec->var_is_h, 0, dec->layout.v_max);
-    std::memset(dec->piv_used, 0, dec->layout.u_cap);
-    std::memset(dec->piv_nnz, 0, static_cast<size_t>(dec->layout.u_cap) * sizeof(uint16_t));
+    std::memset(
+        dec->piv_coeffs,
+        0,
+        static_cast<size_t>(dec->layout.u_cap) * dec->layout.v_max * sizeof(uint32_t));
     std::memset(dec->piv_row_mask, 0, static_cast<size_t>(dec->layout.u_cap) * kMaxVWords * sizeof(uint64_t));
+    std::memset(dec->piv_nnz, 0, static_cast<size_t>(dec->layout.u_cap) * sizeof(uint16_t));
+    std::memset(dec->piv_qsimd, 0, static_cast<size_t>(dec->layout.u_cap) * sizeof(uint16_t));
+    std::memset(dec->piv_used, 0, dec->layout.u_cap);
+    std::memset(dec->piv_stage, 0, dec->layout.u_cap);
+    std::memset(dec->piv_is_xor, 0, dec->layout.u_cap);
     for (uint32_t s = 0u; s < dec->layout.ring_cap; ++s) dec->ring_var_slot[s] = -1;
     for (uint32_t v = 0u; v < dec->layout.v_max; ++v) dec->var_piv[v] = -1;
     for (uint32_t r = 0u; r < dec->layout.u_cap; ++r) dec->piv_lead[r] = -1;
@@ -2470,6 +2500,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                     dec->has_seen_any = true;
                     if (cand_min_keep > 0u) project_expired_vars(dec, cand_min_keep);
                 }
+                dec->stats.late_packets_dropped += 1u;
                 return SERVAL_STATUS_EXPIRED_UNRECOVERABLE;
             }
             if (ring_slot_blocked_by_pin(dec, s_seq)) {
@@ -2609,11 +2640,37 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         const bool has_prefix_tier = ((dec->opts.flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u);
         const bool dir_non_h = (directive == 2u || directive == 3u || directive == 6u || directive == 7u);
         const bool dir_explicit_h = (directive == 1u || directive == 4u || directive == 5u);
+        const bool law_default_h =
+            (directive == 0u) &&
+            ((dec->opts.coding_law == SERVAL_V2_LAW_UEP_3TIER_EGS)
+                 ? ((ord31 % 3u) == 0u)
+                 : (dec->opts.coding_law != SERVAL_V2_LAW_DEFAULT && ((ord31 & 1u) == 0u)));
         const bool is_h_scoped = has_prefix_tier && !dir_non_h && !any_known_non_h &&
-                                 ((sub_mode != kUepSubAll) || dir_explicit_h);
+                                 (dir_explicit_h || (law_default_h && (sub_mode != kUepSubAll)));
         std::memset(dec->work_coeffs, 0, static_cast<size_t>(V) * sizeof(uint32_t));
 
         uint32_t n_newly_bound = 0u;
+        uint32_t n_promoted_h = 0u;
+        auto rollback_new_vars = [&]() noexcept {
+            for (uint32_t k = 0u; k < n_promoted_h; ++k) {
+                const uint32_t pv = dec->promoted_h[k];
+                if (dec->var_used[pv] != 0u) dec->var_is_h[pv] = 0u;
+            }
+            n_promoted_h = 0u;
+            for (uint32_t k = 0u; k < n_newly_bound; ++k) {
+                free_var_entry(dec, dec->newly_bound[k]);
+            }
+            n_newly_bound = 0u;
+        };
+        auto commit_promoted_h = [&]() noexcept {
+            for (uint32_t k = 0u; k < n_promoted_h; ++k) {
+                const uint32_t pv = dec->promoted_h[k];
+                if (dec->var_used[pv] != 0u) {
+                    try_repivot_stage2_off_h(dec, pv);
+                }
+            }
+        };
+
         for (uint32_t i = 0u; i < n_unk; ++i) {
             const uint64_t s_seq = dec->unk_seqs[i];
             int32_t vi = find_var_slot(dec, s_seq);
@@ -2633,24 +2690,18 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                     }
                 }
                 if (vi < 0) {
-                    for (uint32_t k = 0u; k < n_newly_bound; ++k) free_var_entry(dec, dec->newly_bound[k]);
+                    rollback_new_vars();
                     return SERVAL_STATUS_CAPACITY_EXCEEDED;
                 }
             } else if (is_h_scoped && dec->var_is_h[vi] == 0u) {
                 dec->var_is_h[vi] = 1u;
-                try_repivot_stage2_off_h(dec, static_cast<uint32_t>(vi));
+                dec->promoted_h[n_promoted_h++] = static_cast<uint16_t>(vi);
             }
             dec->work_coeffs[vi] ^= dec->unk_coeffs[i];
         }
 
-        auto rollback_new_vars = [&]() noexcept {
-            for (uint32_t k = 0u; k < n_newly_bound; ++k) {
-                free_var_entry(dec, dec->newly_bound[k]);
-            }
-        };
-
         uint64_t elim_piv_mask[4]{};
-        auto handle_indep_clash = [&](uint32_t extra_r) noexcept -> bool {
+        auto handle_indep_clash = [&](uint32_t extra_r, bool is_dep_clash = false) noexcept -> bool {
             rollback_new_vars();
             if (extra_r < U) {
                 elim_piv_mask[extra_r >> 6u] |= (uint64_t{1u} << (extra_r & 63u));
@@ -2659,7 +2710,10 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             for (uint32_t r = 0u; r < U; ++r) {
                 if (dec->piv_used[r] == 0u) continue;
                 if (((elim_piv_mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
-                if (dec->piv_used[r] >= 2u) {
+                const uint8_t indep_state = static_cast<uint8_t>(dec->piv_used[r] & 0x0Fu);
+                const uint8_t dep_strikes = static_cast<uint8_t>(dec->piv_used[r] >> 4u);
+                const bool should_evict = is_dep_clash ? (dep_strikes >= 1u) : (indep_state >= 2u);
+                if (should_evict) {
                     piv_clear_row(dec, r);
                     for (uint32_t v = 0u; v < V; ++v) {
                         if (dec->var_used[v] != 0u && dec->var_piv[v] == static_cast<int32_t>(r)) {
@@ -2668,8 +2722,10 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                     }
                     dec->stats.poisoned_pivots_evicted += 1u;
                     evicted_any = true;
+                } else if (is_dep_clash) {
+                    dec->piv_used[r] = static_cast<uint8_t>(indep_state | 0x10u);
                 } else {
-                    dec->piv_used[r] = 2u;
+                    dec->piv_used[r] = static_cast<uint8_t>((dep_strikes << 4u) | 0x02u);
                 }
             }
             if (evicted_any) {
@@ -2715,11 +2771,15 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
 
         const int32_t lead_v = select_pivot_col_schur(dec, dec->work_coeffs, is_h_scoped);
         if (lead_v < 0) {
-            rollback_new_vars();
             if (!is_slot_all_zero(fk, dec->work_planar, P, cur_qsimd)) {
+                if (handle_indep_clash(UINT32_MAX, /*is_dep_clash=*/true) && evict_attempt == 0u) {
+                    continue;
+                }
+                rollback_new_vars();
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
+            rollback_new_vars();
             dec->stats.dependent_repairs += 1u;
             return SERVAL_STATUS_DEPENDENT_REPAIR;
         }
@@ -2747,9 +2807,67 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                 if (handle_indep_clash(UINT32_MAX) && evict_attempt == 0u) {
                     continue;
                 }
+                rollback_new_vars();
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
+            const uint16_t rec_qw = static_cast<uint16_t>((2u + actual_b + unit_b - 1u) / unit_b);
+            const uint16_t rec_qs = static_cast<uint16_t>(round_qwire_to_qsimd(rec_qw, P));
+
+            // C1 preflight: validate downstream pivots reduced to nnz <= 1 by substituting `lv`
+            // BEFORE writing `gseq` to ring_* or enqueuing delivery!
+            bool singleton_clash = false;
+            bool singleton_retry = false;
+            for (uint32_t r2 = 0u; r2 < U; ++r2) {
+                if (dec->piv_used[r2] == 0u) continue;
+                const uint32_t f2 = dec->piv_coeffs[r2 * V + lv];
+                if (f2 == 0u || dec->piv_nnz[r2] > 2u) continue;
+
+                uint16_t cand_qs = dec->piv_qsimd[r2];
+                copy_slot_active(fk, dec->scratch_planar,
+                                 dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes,
+                                 P, cand_qs);
+                ensure_slot_watermark(fk, dec->scratch_planar, P, cand_qs, rec_qs);
+                slot_mul_add_1(fk, *dec->kt, dec->scratch_planar, dec->work_planar, P, f2, rec_qs);
+
+                if (dec->piv_nnz[r2] == 1u) {
+                    if (!is_slot_all_zero(fk, dec->scratch_planar, P, cand_qs)) {
+                        singleton_clash = true;
+                        if (handle_indep_clash(r2) && evict_attempt == 0u) singleton_retry = true;
+                        break;
+                    }
+                } else {
+                    uint32_t sole_cf = 0u;
+                    for (uint32_t u = 0u; u < V; ++u) {
+                        if (u != lv && dec->piv_coeffs[r2 * V + u] != 0u) {
+                            sole_cf = dec->piv_coeffs[r2 * V + u];
+                            break;
+                        }
+                    }
+                    if (sole_cf != 0u) {
+                        if (sole_cf != 1u) {
+                            slot_scale_inplace(fk, *dec->kt, dec->scratch_planar, P, field_inv(fk, sole_cf), cand_qs);
+                        }
+                        size_t tmp_actual = 0u;
+                        if (!validate_and_unpack_slot(fk, dec->scratch_planar, P, cand_qs,
+                                                      dec->opts.packet_bytes, chk_tier,
+                                                      nullptr, 0u, tmp_actual)) {
+                            singleton_clash = true;
+                            if (handle_indep_clash(r2) && evict_attempt == 0u) singleton_retry = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (singleton_retry) {
+                continue;
+            }
+            if (singleton_clash) {
+                rollback_new_vars();
+                dec->stats.inconsistent_rejected += 1u;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+
             if (dec->deliv_count >= dec->layout.deliv_cap) {
                 dec->stats.delivery_overflows += 1u;
                 rollback_new_vars();
@@ -2761,8 +2879,6 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             }
 
             const uint8_t was_h = dec->var_is_h[lv];
-            const uint16_t rec_qw = static_cast<uint16_t>((2u + actual_b + unit_b - 1u) / unit_b);
-            const uint16_t rec_qs = static_cast<uint16_t>(round_qwire_to_qsimd(rec_qw, P));
             const uint32_t rslot = static_cast<uint32_t>(gseq) & dec->layout.ring_mask;
             uint8_t* dst_pl = dec->ring_planar + static_cast<size_t>(rslot) * dec->layout.slot_bytes;
             const uint16_t clr_qs = std::max(rec_qs, dec->ring_qsimd[rslot]);
@@ -2782,7 +2898,10 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             if (was_h != 0u || is_h_scoped) {
                 dec->stats.schur_h_early_recoveries += 1u;
             }
-            return substitute_known_source_into_pivots(dec, lv, dst_pl, rec_qs);
+            const serval_status_t sub_st = substitute_known_source_into_pivots(dec, lv, dst_pl, rec_qs);
+            commit_promoted_h();
+            if (sub_st != SERVAL_STATUS_OK) return sub_st;
+            return harvest_determined_variables(dec);
         }
 
         int32_t free_r = -1;
@@ -2914,6 +3033,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                 slot_mul_add_1(fk, *dec->kt, p2, nr_pl, P, f, cur_qsimd);
             }
         }
+        commit_promoted_h();
         break;
     }
 
@@ -3009,6 +3129,7 @@ uint32_t uep_test_cauchy_x_r(uint64_t, uint32_t) noexcept { return 0u; }
 uint32_t uep_test_cauchy_coeff_gf32(uint64_t, uint32_t, uint64_t) noexcept { return 0u; }
 uint16_t uep_test_cauchy_coeff_gf16(uint64_t, uint32_t, uint64_t) noexcept { return 0u; }
 uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t, uint64_t) noexcept { return 0u; }
+uint8_t uep_test_sr_coeff_gf8(uint32_t, uint32_t, uint32_t) noexcept { return 0u; }
 UepDecoderStats uep_decoder_get_stats(const UepDecoder*) noexcept { return {}; }
 
 serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t*, size_t* out_bytes) noexcept {

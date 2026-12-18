@@ -88,7 +88,10 @@ def main() -> int:
                             f"{eng}_open_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 0 60.0 {ch} {tid} {args.seeds} 100001\n"
                         )
                         tlines.append(
-                            f"{eng}_clos_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 1 60.0 {ch} {tid} {args.seeds} 100501\n"
+                            f"{eng}_clos60_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 1 60.0 {ch} {tid} {args.seeds} 100501\n"
+                        )
+                        tlines.append(
+                            f"{eng}_clos20_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 1 20.0 {ch} {tid} {args.seeds} 100901\n"
                         )
         tune_jobs.write_text("".join(tlines), encoding="utf-8")
         subprocess.run(
@@ -175,7 +178,7 @@ def main() -> int:
 
             for rev_ratio in (0.25, 1.00):
                 g_jobs = tdir / f"s2_gen_rev{int(round(rev_ratio*100))}.tsv"
-                g_raw = tdir / f"s2_gen_rev{int(round(rev_ratio*100))}.csv"
+                g_raw = results_dir / f"{args.prefix}_outage_gen_rev{int(round(rev_ratio*100)):03d}_raw.csv"
                 glines: List[str] = []
                 for eng, alp in gen_arms:
                     for ch in heldout_chs:

@@ -348,7 +348,7 @@ class ServalBuildExt(build_ext):
         link_cmd = [cxx, "-shared", "-fno-lto", "-o", str(out_path), *[str(o) for o in objs]]
         if sys.platform.startswith("linux"):
             ver_file = obj_dir / "serval_py.ver"
-            ver_lines = ["{", "  global:"] + [f"    {s};" for s in exported_syms] + ["  local:", "    *;", "};", ""]
+            ver_lines = ["SERVAL_1.0 {", "  global:"] + [f"    {s};" for s in exported_syms] + ["  local:", "    *;", "};", ""]
             ver_file.write_text("\n".join(ver_lines), encoding="utf-8")
             link_cmd.extend([
                 f"-Wl,--version-script={ver_file}",

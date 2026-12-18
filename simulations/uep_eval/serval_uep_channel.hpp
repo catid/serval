@@ -253,53 +253,59 @@ private:
     std::vector<uint8_t> rev_bad_tick_;
 };
 
-// Compute strictly causal receiver gap-detection timestamp for every dropped source packet (`E5`):
-//   Receiver detects `seq` is missing using ONLY receiver-observed arrival timestamps (`0` sender TX-time oracle!):
-//     (a) Any higher-numbered systematic packet `seq' > seq` arrives at the receiver (`min_{seq' > seq} sys_arr[seq']`), OR
-//     (b) Causal receiver inter-arrival timer armed from the last received packet `< seq`:
-//         `last_rx_arr_ms + (seq - last_rx_seq) * ewma_interarrival_ms + tail_timeout_ms`
-//         (never firing before at least one systematic packet has arrived!).
+// Receiver-arrival-driven chronological NACK gap detector (`P0-4` / `E5`):
+//   Processes ONLY observed receiver arrival timestamps (`obs_arr_ms[s] < 1e11` for received packets,
+//   `>= 1e11` for unreceived) in strict chronological receiver-clock order (`0` `sys_dropped` oracle
+//   and `0` `pkt_tx_ms` oracle!). Packet `u` is detected missing ONLY after a higher-numbered packet
+//   `s > u` actually arrives at the receiver at `t_witness` AND `u` remains absent past
+//   `t_detect = t_witness + reorder_holdoff_ms` (`obs_arr_ms[u] > t_detect`). Because `s > u` has
+//   `pkt_tx_ms[s] >= pkt_tx_ms[u]` and forward delay `>= 0`, `t_detect > pkt_tx_ms[u]` is guaranteed!
 inline std::vector<double> compute_causal_gap_detect_ms(
-    const std::vector<bool>& sys_dropped,
-    const std::vector<double>& sys_arr_ms,
-    double tail_timeout_ms = 3.0) {
-    const size_t n = sys_dropped.size();
-    std::vector<double> timer_detect(n, 1e12);
-    double last_rx_arr_ms = -1.0;
-    size_t last_rx_seq = 0u;
-    double ewma_gap_ms = 2.0;
+    const std::vector<double>& obs_arr_ms,
+    double reorder_holdoff_ms = 1.0) {
+    const size_t n = obs_arr_ms.size();
+    struct RxArrival {
+        double arr_ms;
+        size_t seq;
+    };
+    std::vector<RxArrival> arrivals;
+    arrivals.reserve(n);
+    for (size_t s = 0u; s < n; ++s) {
+        if (obs_arr_ms[s] < 1e11) {
+            arrivals.push_back({obs_arr_ms[s], s});
+        }
+    }
+    std::stable_sort(arrivals.begin(), arrivals.end(), [](const RxArrival& a, const RxArrival& b) {
+        return a.arr_ms < b.arr_ms;
+    });
 
-    for (size_t seq = 0u; seq < n; ++seq) {
-        if (!sys_dropped[seq]) {
-            const double arr = sys_arr_ms[seq];
-            if (last_rx_arr_ms >= 0.0 && seq > last_rx_seq) {
-                const double obs_gap =
-                    std::clamp((arr - last_rx_arr_ms) / static_cast<double>(seq - last_rx_seq), 0.20, 33.3);
-                ewma_gap_ms = 0.80 * ewma_gap_ms + 0.20 * obs_gap;
+    std::vector<uint8_t> seen_at_witness(n, 0u);
+    std::vector<double> witness_ms(n, 1e12);
+    size_t next_unwitnessed = 0u;
+    for (const auto& ev : arrivals) {
+        seen_at_witness[ev.seq] = 1u;
+        while (next_unwitnessed < ev.seq) {
+            if (seen_at_witness[next_unwitnessed] == 0u && witness_ms[next_unwitnessed] >= 1e11) {
+                witness_ms[next_unwitnessed] = ev.arr_ms;
             }
-            if (arr > last_rx_arr_ms) {
-                last_rx_arr_ms = arr;
-                last_rx_seq = seq;
-            }
-        } else if (last_rx_arr_ms >= 0.0) {
-            const double k_missing = static_cast<double>(seq - last_rx_seq);
-            timer_detect[seq] = last_rx_arr_ms + k_missing * ewma_gap_ms + tail_timeout_ms;
+            ++next_unwitnessed;
+        }
+        if (ev.seq >= next_unwitnessed) {
+            next_unwitnessed = ev.seq + 1u;
         }
     }
 
-    std::vector<double> detect_ms(n, 1e12);
-    double earliest_higher_arr = 1e12;
-    for (size_t i = n; i > 0u; --i) {
-        const size_t seq = i - 1u;
-        if (!sys_dropped[seq]) {
-            if (sys_arr_ms[seq] < earliest_higher_arr) {
-                earliest_higher_arr = sys_arr_ms[seq];
+    std::vector<double> nack_tx_ms(n, 1e12);
+    for (size_t u = 0u; u < n; ++u) {
+        if (witness_ms[u] < 1e11) {
+            const double t_detect = witness_ms[u] + reorder_holdoff_ms;
+            // At receiver clock `t_detect`, receiver checks ONLY whether `u` has arrived by `t_detect`!
+            if (obs_arr_ms[u] > t_detect) {
+                nack_tx_ms[u] = t_detect;
             }
-        } else {
-            detect_ms[seq] = std::min(earliest_higher_arr, timer_detect[seq]);
         }
     }
-    return detect_ms;
+    return nack_tx_ms;
 }
 
 }  // namespace serval_uep_eval

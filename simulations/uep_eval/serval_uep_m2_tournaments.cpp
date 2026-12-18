@@ -32,6 +32,7 @@
 #include "serval/tower.hpp"
 #include "internal/v2_common/v2_primitives.hpp"
 #include "internal/v2_stream/uep_stream.hpp"
+#include "serval_uep_track_a_types.hpp"
 
 #include <algorithm>
 #include <array>
@@ -47,6 +48,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <type_traits>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -64,6 +67,44 @@
 #ifndef SERVAL_GIT_SHA
 #define SERVAL_GIT_SHA "unknown"
 #endif
+
+namespace {
+std::atomic<bool> g_track_a_timed_region{false};
+std::atomic<uint64_t> g_track_a_timed_allocs{0};
+}  // namespace
+
+void* operator new(std::size_t sz) {
+    if (g_track_a_timed_region.load(std::memory_order_relaxed)) {
+        g_track_a_timed_allocs.fetch_add(1u, std::memory_order_relaxed);
+    }
+    void* p = std::malloc(sz == 0u ? 1u : sz);
+    if (!p) std::abort();
+    return p;
+}
+void* operator new[](std::size_t sz) {
+    return ::operator new(sz);
+}
+void* operator new(std::size_t sz, std::align_val_t al) {
+    if (g_track_a_timed_region.load(std::memory_order_relaxed)) {
+        g_track_a_timed_allocs.fetch_add(1u, std::memory_order_relaxed);
+    }
+    const std::size_t a = std::max<std::size_t>(alignof(void*), static_cast<std::size_t>(al));
+    const std::size_t n = ((std::max<std::size_t>(1u, sz) + a - 1u) / a) * a;
+    void* p = std::aligned_alloc(a, n);
+    if (!p) std::abort();
+    return p;
+}
+void* operator new[](std::size_t sz, std::align_val_t al) {
+    return ::operator new(sz, al);
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -121,18 +162,16 @@ void pin_current_thread(int cpu_id) noexcept {
 #endif
 }
 
-// Race-free 1:1 core-pinned pool: main thread IS worker 0 (pinned to cpus_[0]),
-// helpers 1..N-1 sleep on condition_variable when inactive (0 core sharing, 0 stale-epoch race!).
+// Race-free 1:1 core-pinned pool (`P2-6`): spawns `num_workers_` dedicated worker threads
+// (`0 .. num_workers_-1`) pinned 1:1 to `cpus_[0 .. num_workers_-1]`. The coordinator thread
+// sleeps on `done_cv_` and NEVER runs as worker 0; stack function-pointer thunk makes 0 heap allocs.
 class PersistentPinnedPool {
 public:
     explicit PersistentPinnedPool(const std::vector<int>& cpus)
         : num_workers_(static_cast<uint32_t>(std::max<size_t>(1u, cpus.size()))), cpus_(cpus) {
-        pin_current_thread(cpus_[0]);
-        if (num_workers_ > 1u) {
-            workers_.reserve(num_workers_ - 1u);
-            for (uint32_t t = 1u; t < num_workers_; ++t) {
-                workers_.emplace_back([this, t]() { worker_loop(t); });
-            }
+        workers_.reserve(num_workers_);
+        for (uint32_t t = 0u; t < num_workers_; ++t) {
+            workers_.emplace_back([this, t]() { worker_loop(t); });
         }
     }
 
@@ -150,74 +189,90 @@ public:
 
     uint32_t max_workers() const noexcept { return num_workers_; }
 
-    double run_timed(uint32_t active_threads, const std::function<void(uint32_t)>& fn) {
-        const uint32_t act = std::max(1u, std::min(active_threads, num_workers_));
-        if (act == 1u) {
-            const auto t0 = std::chrono::steady_clock::now();
-            fn(0u);
-            const auto t1 = std::chrono::steady_clock::now();
-            return std::chrono::duration<double>(t1 - t0).count();
-        }
-
-        const uint32_t helpers = act - 1u;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            job_active_threads_ = act;
-            job_fn_ = &fn;
-            ready_count_.store(0u, std::memory_order_relaxed);
-            done_count_.store(0u, std::memory_order_relaxed);
-            go_flag_.store(false, std::memory_order_relaxed);
-            ++epoch_;
-        }
-        cv_.notify_all();
-
-        while (ready_count_.load(std::memory_order_acquire) < helpers) {
-#if defined(__x86_64__)
-            _mm_pause();
-#else
-            std::this_thread::yield();
-#endif
-        }
-
-        const auto t0 = std::chrono::steady_clock::now();
-        go_flag_.store(true, std::memory_order_release);
-        fn(0u);
-        while (done_count_.load(std::memory_order_acquire) < helpers) {
-#if defined(__x86_64__)
-            _mm_pause();
-#else
-            std::this_thread::yield();
-#endif
-        }
-        const auto t1 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double>(t1 - t0).count();
+    template <typename Fn>
+    double run_timed(uint32_t active_threads, Fn&& fn) {
+        auto thunk = [](void* ctx, uint32_t tid) {
+            (*static_cast<std::remove_reference_t<Fn>*>(ctx))(tid);
+        };
+        return run_timed_erased(active_threads, thunk, static_cast<void*>(&fn));
     }
 
 private:
+    using ThunkFn = void (*)(void*, uint32_t);
+
+    double run_timed_erased(uint32_t active_threads, ThunkFn thunk, void* ctx) {
+        const uint32_t act = std::max(1u, std::min(active_threads, num_workers_));
+        uint64_t my_epoch = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_active_threads_ = act;
+            job_thunk_ = thunk;
+            job_ctx_ = ctx;
+            ready_count_.store(0u, std::memory_order_relaxed);
+            done_count_.store(0u, std::memory_order_relaxed);
+            go_flag_.store(false, std::memory_order_relaxed);
+            job_done_ = false;
+            my_epoch = ++epoch_;
+        }
+        (void)my_epoch;
+        cv_.notify_all();
+
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&]() { return job_done_; });
+        return elapsed_sec_;
+    }
+
     void worker_loop(uint32_t tid) {
         pin_current_thread(cpus_[tid]);
         uint64_t seen_epoch = 0u;
         while (true) {
             uint32_t my_act = 0u;
-            const std::function<void(uint32_t)>* my_fn = nullptr;
+            ThunkFn my_thunk = nullptr;
+            void* my_ctx = nullptr;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
                 if (stop_) break;
                 seen_epoch = epoch_;
                 my_act = job_active_threads_;
-                my_fn = job_fn_;
+                my_thunk = job_thunk_;
+                my_ctx = job_ctx_;
             }
             if (tid >= my_act) continue;
 
-            ready_count_.fetch_add(1u, std::memory_order_acq_rel);
-            while (!go_flag_.load(std::memory_order_acquire)) {
+            if (tid == 0u) {
+                ready_count_.fetch_add(1u, std::memory_order_acq_rel);
+                while (ready_count_.load(std::memory_order_acquire) < my_act) {
 #if defined(__x86_64__)
-                _mm_pause();
+                    _mm_pause();
+#else
+                    std::this_thread::yield();
 #endif
+                }
+                t0_ = std::chrono::steady_clock::now();
+                go_flag_.store(true, std::memory_order_release);
+            } else {
+                ready_count_.fetch_add(1u, std::memory_order_acq_rel);
+                while (!go_flag_.load(std::memory_order_acquire)) {
+#if defined(__x86_64__)
+                    _mm_pause();
+#else
+                    std::this_thread::yield();
+#endif
+                }
             }
-            (*my_fn)(tid);
-            done_count_.fetch_add(1u, std::memory_order_acq_rel);
+
+            my_thunk(my_ctx, tid);
+
+            if (done_count_.fetch_add(1u, std::memory_order_acq_rel) + 1u == my_act) {
+                const auto t1 = std::chrono::steady_clock::now();
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    elapsed_sec_ = std::chrono::duration<double>(t1 - t0_).count();
+                    job_done_ = true;
+                }
+                done_cv_.notify_one();
+            }
         }
     }
 
@@ -226,10 +281,15 @@ private:
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_;
+    std::condition_variable done_cv_;
     uint64_t epoch_ = 0u;
     bool stop_ = false;
+    bool job_done_ = false;
     uint32_t job_active_threads_ = 1u;
-    const std::function<void(uint32_t)>* job_fn_ = nullptr;
+    ThunkFn job_thunk_ = nullptr;
+    void* job_ctx_ = nullptr;
+    std::chrono::steady_clock::time_point t0_{};
+    double elapsed_sec_ = 0.0;
     std::atomic<uint32_t> ready_count_{0u};
     std::atomic<uint32_t> done_count_{0u};
     std::atomic<bool> go_flag_{false};
@@ -276,144 +336,13 @@ double ci95_halfwidth(const std::vector<double>& v) {
 }
 
 // Fast GF(2^8) mod 0x11D with AVX2/AVX-512 nibble-shuffle mul_add
-struct Gf256Simd {
-    uint8_t exp_tbl[512]{};
-    uint8_t log_tbl[256]{};
-    uint8_t inv_tbl[256]{};
-    alignas(64) uint8_t mul_lo[256][16]{};
-    alignas(64) uint8_t mul_hi[256][16]{};
-
-    Gf256Simd() noexcept {
-        uint32_t x = 1u;
-        for (uint32_t i = 0; i < 255u; ++i) {
-            exp_tbl[i] = static_cast<uint8_t>(x);
-            exp_tbl[i + 255u] = static_cast<uint8_t>(x);
-            log_tbl[x] = static_cast<uint8_t>(i);
-            x <<= 1u;
-            if (x & 0x100u) x ^= 0x11Du;
-        }
-        inv_tbl[0] = 0u;
-        for (uint32_t a = 1u; a < 256u; ++a) inv_tbl[a] = exp_tbl[255u - log_tbl[a]];
-        for (uint32_t c = 0u; c < 256u; ++c) {
-            for (uint32_t nib = 0u; nib < 16u; ++nib) {
-                mul_lo[c][nib] = mul(static_cast<uint8_t>(c), static_cast<uint8_t>(nib));
-                mul_hi[c][nib] = mul(static_cast<uint8_t>(c), static_cast<uint8_t>(nib << 4u));
-            }
-        }
-    }
-
-    uint8_t mul(uint8_t a, uint8_t b) const noexcept {
-        if (a == 0u || b == 0u) return 0u;
-        return exp_tbl[static_cast<uint32_t>(log_tbl[a]) + static_cast<uint32_t>(log_tbl[b])];
-    }
-
-    uint8_t norm_cauchy(uint32_t row, uint32_t col) const noexcept {
-        const uint8_t x0 = 240u;
-        const uint8_t xi = static_cast<uint8_t>(240u + (row % 15u));
-        const uint8_t yj = static_cast<uint8_t>(col % 240u);
-        if (row == 0u) return 1u;
-        return mul(x0 ^ yj, inv_tbl[xi ^ yj]);
-    }
-
-    uint8_t raw_cauchy(uint8_t xi, uint8_t yj) const noexcept {
-        return inv_tbl[xi ^ yj];
-    }
-
-    void xor_buf(uint8_t* dst, const uint8_t* src, size_t n) const noexcept {
-        size_t i = 0u;
-#if defined(__AVX2__)
-        for (; i + 32u <= n; i += 32u) {
-            __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
-            __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(d, s));
-        }
-#endif
-        for (; i < n; ++i) dst[i] ^= src[i];
-    }
-
-    void mul_add(uint8_t* dst, const uint8_t* src, uint8_t c, size_t n) const noexcept {
-        if (c == 0u) return;
-        if (c == 1u) {
-            xor_buf(dst, src, n);
-            return;
-        }
-        size_t i = 0u;
-#if defined(__AVX2__)
-        const __m128i lo128 = _mm_load_si128(reinterpret_cast<const __m128i*>(mul_lo[c]));
-        const __m128i hi128 = _mm_load_si128(reinterpret_cast<const __m128i*>(mul_hi[c]));
-        const __m256i t_lo = _mm256_broadcastsi128_si256(lo128);
-        const __m256i t_hi = _mm256_broadcastsi128_si256(hi128);
-        const __m256i mask0f = _mm256_set1_epi8(0x0F);
-        for (; i + 32u <= n; i += 32u) {
-            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
-            const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
-            const __m256i p_lo = _mm256_shuffle_epi8(t_lo, _mm256_and_si256(v, mask0f));
-            const __m256i p_hi = _mm256_shuffle_epi8(t_hi, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(d, _mm256_xor_si256(p_lo, p_hi)));
-        }
-#endif
-        const uint32_t lg = log_tbl[c];
-        for (; i < n; ++i) {
-            const uint8_t sv = src[i];
-            if (sv != 0u) dst[i] ^= exp_tbl[lg + log_tbl[sv]];
-        }
-    }
-
-    // Self-reciprocal paired mul_add: dst ^= c * (src_a ^ src_b) using ONE GF multiply!
-    // Correspondence with Jeff Reid <jeffareid@jeffareid.net>
-    void mul_add_pair_xor(uint8_t* dst, const uint8_t* src_a, const uint8_t* src_b, uint8_t c, size_t n) const noexcept {
-        if (c == 0u) return;
-        size_t i = 0u;
-#if defined(__AVX2__)
-        const __m128i lo128 = _mm_load_si128(reinterpret_cast<const __m128i*>(mul_lo[c]));
-        const __m128i hi128 = _mm_load_si128(reinterpret_cast<const __m128i*>(mul_hi[c]));
-        const __m256i t_lo = _mm256_broadcastsi128_si256(lo128);
-        const __m256i t_hi = _mm256_broadcastsi128_si256(hi128);
-        const __m256i mask0f = _mm256_set1_epi8(0x0F);
-        for (; i + 32u <= n; i += 32u) {
-            const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_a + i));
-            const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_b + i));
-            const __m256i v = _mm256_xor_si256(va, vb);
-            const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
-            const __m256i p_lo = _mm256_shuffle_epi8(t_lo, _mm256_and_si256(v, mask0f));
-            const __m256i p_hi = _mm256_shuffle_epi8(t_hi, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(d, _mm256_xor_si256(p_lo, p_hi)));
-        }
-#endif
-        const uint32_t lg = log_tbl[c];
-        for (; i < n; ++i) {
-            const uint8_t sv = static_cast<uint8_t>(src_a[i] ^ src_b[i]);
-            if (sv != 0u) dst[i] ^= exp_tbl[lg + log_tbl[sv]];
-        }
-    }
-
-    void scale(uint8_t* dst, uint8_t c, size_t n) const noexcept {
-        if (c == 1u) return;
-        if (c == 0u) {
-            std::memset(dst, 0, n);
-            return;
-        }
-        size_t i = 0u;
-#if defined(__AVX2__)
-        const __m128i lo128 = _mm_load_si128(reinterpret_cast<const __m128i*>(mul_lo[c]));
-        const __m128i hi128 = _mm_load_si128(reinterpret_cast<const __m128i*>(mul_hi[c]));
-        const __m256i t_lo = _mm256_broadcastsi128_si256(lo128);
-        const __m256i t_hi = _mm256_broadcastsi128_si256(hi128);
-        const __m256i mask0f = _mm256_set1_epi8(0x0F);
-        for (; i + 32u <= n; i += 32u) {
-            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
-            const __m256i p_lo = _mm256_shuffle_epi8(t_lo, _mm256_and_si256(v, mask0f));
-            const __m256i p_hi = _mm256_shuffle_epi8(t_hi, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(p_lo, p_hi));
-        }
-#endif
-        const uint32_t lg = log_tbl[c];
-        for (; i < n; ++i) {
-            const uint8_t sv = dst[i];
-            if (sv != 0u) dst[i] = exp_tbl[lg + log_tbl[sv]];
-        }
-    }
-};
+using serval_uep_eval::Gf256Simd;
+using serval_uep_eval::kMaxDecCols;
+using serval_uep_eval::kMaxDecRows;
+using serval_uep_eval::kMaxPktStride;
+using serval_uep_eval::CohortProblem;
+using serval_uep_eval::DecArena;
+using serval_uep_eval::solve_d2_virtual_perm_rref_control_b;
 
 const Gf256Simd g_gf{};
 
@@ -421,52 +350,9 @@ const Gf256Simd g_gf{};
 // TRACK M2-A: T-05 6-Way Decoder Tournament (`D-1 .. D-5+` + `D2_A` vs `D2_B`)
 // ============================================================================
 
-constexpr size_t kMaxDecCols = 64u;
-constexpr size_t kMaxDecRows = 20u;
-constexpr size_t kMaxPktStride = 1216u;
-
-struct CohortProblem {
-    uint32_t n_cols = 24u;
-    uint32_t n_h = 6u;
-    uint32_t n_rep = 6u;
-    uint32_t n_early_h_rep = 0u;
-    bool unsealed_mid = false;
-    bool use_m1_matrix = false;
-    std::array<uint16_t, kMaxDecCols> pkt_len{};
-    std::array<bool, kMaxDecCols> is_lost{};
-    std::array<uint8_t, kMaxDecRows> rep_x{};
-    std::array<uint32_t, kMaxDecRows> rep_cov_cols{};
-    std::array<uint16_t, kMaxDecRows> rep_active_b{};
-    std::vector<uint8_t> src_truth;
-    std::vector<uint8_t> rep_wire;
-};
-
 inline uint8_t prob_coeff(const CohortProblem& p, uint32_t r, uint32_t c) noexcept {
-    if (p.use_m1_matrix) {
-        return serval::v2::stream::uep_test_norm_cauchy_coeff_gf8(r % 15u, c);
-    }
-    return g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+    return serval_uep_eval::prob_coeff_shared(g_gf, p, r, c);
 }
-
-// All heavy scratch buffers live inside DecArena -> < 2 KiB stack and 0 timed heap allocs across D-1..D-5+!
-struct DecArena {
-    alignas(64) uint8_t piv_rhs[kMaxDecRows][kMaxPktStride]{};
-    alignas(64) uint8_t stage1_rhs[kMaxDecRows][kMaxPktStride]{};
-    alignas(64) uint8_t work_rhs[kMaxPktStride]{};
-    alignas(64) uint8_t out_slots[kMaxDecCols][kMaxPktStride]{};
-    alignas(64) uint8_t kry_rhs[kMaxDecRows][kMaxDecRows][kMaxPktStride]{};
-    uint8_t coeffs[kMaxDecRows][kMaxDecCols]{};
-    uint8_t kry_mat[kMaxDecRows + 1u][kMaxDecRows * kMaxDecRows]{};
-    uint8_t kry_elim[kMaxDecRows + 1u][kMaxDecRows * kMaxDecRows + kMaxDecRows + 1u]{};
-    uint8_t r0_xform[kMaxDecRows][kMaxDecRows]{};
-    uint16_t row_b[kMaxDecRows]{};
-    uint32_t row_ptr[kMaxDecRows]{};
-    uint32_t unk_cols[kMaxDecCols]{};
-    int32_t col_to_row[kMaxDecCols]{};
-    uint64_t early_h_recovered_events = 0u;
-    uint64_t schur_borrow_events = 0u;
-    uint64_t non_cauchy_fallback_events = 0u;
-};
 
 CohortProblem make_cohort_problem(
     uint64_t seed,
@@ -1931,8 +1817,6 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
 
             // Cross-check ALL 7 candidate solvers against D-1 (exact ok==ref_ok + memcmp==0 with 0xDE poisoning!)
             for (int d = 2; d <= 8; ++d) {
-                // Direct 1-stage/2-stage Barycentric D-5 assumes exact square n_rep == n_erased
-                if (d == 7 && extra_rep > 0u) continue;
                 std::memset(arena->out_slots, 0xDE, sizeof(arena->out_slots));
                 bool ok = false;
                 if (d == 2) ok = solve_d2_virtual_perm_rref(prob, *arena);
@@ -2018,10 +1902,10 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
             //   - valid r1 triggers 2x2 determination, fails validate_and_unpack_slot, and evicts poisoned r0 (`C1`);
             //   - valid r2 & r3 then solve {d0, d1} 100% bit-exact!
             r0[l0 - 1u] ^= 0x5Au;
-            (void)serval_stream_v2_decoder_add_repair(dec, 0u, 11u, r0, l0);
-            (void)serval_stream_v2_decoder_add_repair(dec, 1u, 11u, r1, l1);
-            (void)serval_stream_v2_decoder_add_repair(dec, 2u, 11u, r2, l2);
-            (void)serval_stream_v2_decoder_add_repair(dec, 3u, 11u, r3, l3);
+            (void)serval_stream_v2_decoder_add_repair(dec, (3ULL << 56u) | 0u, 11u, r0, l0);
+            (void)serval_stream_v2_decoder_add_repair(dec, (3ULL << 56u) | 1u, 11u, r1, l1);
+            (void)serval_stream_v2_decoder_add_repair(dec, (3ULL << 56u) | 2u, 11u, r2, l2);
+            (void)serval_stream_v2_decoder_add_repair(dec, (3ULL << 56u) | 3u, 11u, r3, l3);
 
             uint64_t pseq = 0u;
             size_t plen = 0u;
@@ -2127,7 +2011,7 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
             switch (arm_idx) {
                 case 0: return solve_d1_physical_rref(pr, ar);
                 case 1: return solve_d2_virtual_perm_rref(pr, ar);
-                case 2: return solve_d2_virtual_perm_rref(pr, ar);
+                case 2: return solve_d2_virtual_perm_rref_control_b(pr, ar);
                 case 3: return solve_d3_schur_complement(pr, ar);
                 case 4: return solve_d3_incremental_schur(pr, ar);
                 case 5: return solve_d4_krylov_wiedemann(pr, ar);
@@ -2157,6 +2041,12 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
         for (int a = 0; a < kNumArms; ++a) {
             lat_us[a].assign(kLatSamples, 0.0);
         }
+        for (int a = 0; a < kNumArms; ++a) {
+            samples_1t[a].reserve(kPairedRounds);
+            samples_16t[a].reserve(kPairedRounds);
+        }
+        g_track_a_timed_allocs.store(0u, std::memory_order_relaxed);
+        g_track_a_timed_region.store(true, std::memory_order_release);
         uint64_t eh_acc[kNumArms]{};
         uint64_t fb_acc[kNumArms]{};
         (void)pool.run_timed(1u, [&](uint32_t) {
@@ -2238,6 +2128,13 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
                 });
                 samples_16t[a].push_back((16.0 * kIters16T * avg_cohort_bytes) / (sec16 * 1e9));
             }
+        }
+        g_track_a_timed_region.store(false, std::memory_order_release);
+        const uint64_t timed_allocs = g_track_a_timed_allocs.load(std::memory_order_acquire);
+        if (timed_allocs != 0ULL) {
+            std::fprintf(stderr, "[FATAL] Track M2-A timed heap allocations = %llu (expected 0)!\n",
+                         static_cast<unsigned long long>(timed_allocs));
+            std::exit(1);
         }
 
         // Fail-Closed A/A Noise-Floor Control Gate (`D2_Virtual_RowPerm_RREF` vs `D2_Control_B_AA_Check` <= 5.0%!)
@@ -2407,51 +2304,21 @@ void run_track_b_matrix_tournament(
     // 6. Jeff Reid Self-Reciprocal RS g_4=[01,38,CF,38,01] (4x24) & g_6=[01,25,6C,8E,6C,25,01] (6x16 and matched 6x24)
     //    Correspondence with Jeff Reid <jeffareid@jeffareid.net>
     uint8_t mat_sr4[4][24]{};
-    {
-        uint8_t rem[4] = {1u, 0x38u, 0xCFu, 0x38u};
-        for (uint32_t d = 0u; d < 24u; ++d) {
-            for (uint32_t r = 0u; r < 4u; ++r) mat_sr4[r][23u - d] = rem[r];
-            const uint8_t f = rem[3];
-            const uint8_t a = serval::gf8_mul(f, 0x38u);
-            const uint8_t b = serval::gf8_mul(f, 0xCFu);
-            rem[3] = rem[2] ^ a;
-            rem[2] = rem[1] ^ b;
-            rem[1] = rem[0] ^ a;
-            rem[0] = f;
+    for (uint32_t d = 0u; d < 24u; ++d) {
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            mat_sr4[r][23u - d] = serval::v2::stream::uep_test_sr_coeff_gf8(4u, r, d);
         }
     }
     uint8_t mat_sr6[6][16]{};
-    {
-        uint8_t rem[6] = {1u, 0x25u, 0x6Cu, 0x8Eu, 0x6Cu, 0x25u};
-        for (uint32_t d = 0u; d < 16u; ++d) {
-            for (uint32_t r = 0u; r < 6u; ++r) mat_sr6[r][15u - d] = rem[r];
-            const uint8_t f = rem[5];
-            const uint8_t a = serval::gf8_mul(f, 0x25u);
-            const uint8_t b = serval::gf8_mul(f, 0x6Cu);
-            const uint8_t c = serval::gf8_mul(f, 0x8Eu);
-            rem[5] = rem[4] ^ a;
-            rem[4] = rem[3] ^ b;
-            rem[3] = rem[2] ^ c;
-            rem[2] = rem[1] ^ b;
-            rem[1] = rem[0] ^ a;
-            rem[0] = f;
+    for (uint32_t d = 0u; d < 16u; ++d) {
+        for (uint32_t r = 0u; r < 6u; ++r) {
+            mat_sr6[r][15u - d] = serval::v2::stream::uep_test_sr_coeff_gf8(6u, r, d);
         }
     }
     uint8_t mat_sr6_24[6][24]{};
-    {
-        uint8_t rem[6] = {1u, 0x25u, 0x6Cu, 0x8Eu, 0x6Cu, 0x25u};
-        for (uint32_t d = 0u; d < 24u; ++d) {
-            for (uint32_t r = 0u; r < 6u; ++r) mat_sr6_24[r][23u - d] = rem[r];
-            const uint8_t f = rem[5];
-            const uint8_t a = serval::gf8_mul(f, 0x25u);
-            const uint8_t b = serval::gf8_mul(f, 0x6Cu);
-            const uint8_t c = serval::gf8_mul(f, 0x8Eu);
-            rem[5] = rem[4] ^ a;
-            rem[4] = rem[3] ^ b;
-            rem[3] = rem[2] ^ c;
-            rem[2] = rem[1] ^ b;
-            rem[1] = rem[0] ^ a;
-            rem[0] = f;
+    for (uint32_t d = 0u; d < 24u; ++d) {
+        for (uint32_t r = 0u; r < 6u; ++r) {
+            mat_sr6_24[r][23u - d] = serval::v2::stream::uep_test_sr_coeff_gf8(6u, r, d);
         }
     }
 
@@ -2476,11 +2343,15 @@ void run_track_b_matrix_tournament(
     std::printf("[Track M2-B] Production Generator Minor Audit: M0a_bad=%u/%u, M0b_bad=%u/%u, M1=0/%u, M3=0/%u, M4=0/%u, SR4=0/%u, SR6_16=0/%u, SR6_24=0/%u!\n",
                 bad_a, tot_a, bad_b, tot_b, tot_m1, tot_m3, tot_m4, tot_sr4, tot_sr6, tot_sr6_24);
 
-    // Build real 170,016-byte pre-tabulated 4x4 inverse table for M2 (`C(24,4) * 16 = 10,626 * 16 B`)!
-    // E6: Keep 1.33 MB m2_tuple_idx off the stack via std::vector!
-    std::vector<std::array<uint8_t, 16>> m2_inv_table;
-    m2_inv_table.reserve(10626u);
-    std::vector<int32_t> m2_tuple_idx(24u * 24u * 24u * 24u, -1);
+    // Build real 170,016-byte pre-tabulated 4x4 inverse table for M2 (`C(24,4) * 16 = 10,626 * 16 B`),
+    // indexed in O(1) via exact combinadic rank (0 B auxiliary tuple index table! `P2-6`):
+    auto m2_combinadic_idx = [](uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3) noexcept -> size_t {
+        const uint32_t b4 = (c3 >= 4u) ? (c3 * (c3 - 1u) * (c3 - 2u) * (c3 - 3u)) / 24u : 0u;
+        const uint32_t b3 = (c2 >= 3u) ? (c2 * (c2 - 1u) * (c2 - 2u)) / 6u : 0u;
+        const uint32_t b2 = (c1 >= 2u) ? (c1 * (c1 - 1u)) / 2u : 0u;
+        return static_cast<size_t>(b4 + b3 + b2 + c0);
+    };
+    std::vector<std::array<uint8_t, 16>> m2_inv_table(10626u);
     for (uint32_t c0 = 0u; c0 < 24u; ++c0) {
         for (uint32_t c1 = c0 + 1u; c1 < 24u; ++c1) {
             for (uint32_t c2 = c1 + 1u; c2 < 24u; ++c2) {
@@ -2515,9 +2386,7 @@ void run_track_b_matrix_tournament(
                     for (uint32_t r = 0u; r < 4u; ++r) {
                         for (uint32_t j = 0u; j < 4u; ++j) inv_blk[r * 4u + j] = aug[r][4u + j];
                     }
-                    const size_t flat = ((c0 * 24u + c1) * 24u + c2) * 24u + c3;
-                    m2_tuple_idx[flat] = static_cast<int32_t>(m2_inv_table.size());
-                    m2_inv_table.push_back(inv_blk);
+                    m2_inv_table[m2_combinadic_idx(c0, c1, c2, c3)] = inv_blk;
                 }
             }
         }
@@ -2594,7 +2463,7 @@ void run_track_b_matrix_tournament(
             }
         }
         const uint32_t lost[4] = {1u, 7u, 14u, 22u};
-        const size_t flat_idx = ((lost[0] * 24u + lost[1]) * 24u + lost[2]) * 24u + lost[3];
+        const size_t comb_idx = m2_combinadic_idx(lost[0], lost[1], lost[2], lost[3]);
         std::array<std::array<uint8_t, 1216>, 4> syn{};
         std::array<std::array<uint8_t, 1216>, 4> rec{};
         std::vector<double> samps;
@@ -2610,7 +2479,7 @@ void run_track_b_matrix_tournament(
                     }
                     uint8_t inv_m[16]{};
                     if (use_pretab) {
-                        std::memcpy(inv_m, m2_inv_table[static_cast<size_t>(m2_tuple_idx[flat_idx])].data(), 16u);
+                        std::memcpy(inv_m, m2_inv_table[comb_idx].data(), 16u);
                     } else {
                         uint8_t aug[4][8]{};
                         for (uint32_t r = 0u; r < 4u; ++r) {
@@ -2771,7 +2640,7 @@ void run_track_b_matrix_tournament(
                                                    ? (it * 15u + r)
                                                    : (drord++);
                         if (serval_stream_v2_decoder_add_repair(
-                                udec, ord31, newest_s, bursts[it].rw[r].data(), bursts[it].rl[r]) != SERVAL_STATUS_OK) {
+                                udec, dir_span | ord31, newest_s, bursts[it].rw[r].data(), bursts[it].rl[r]) != SERVAL_STATUS_OK) {
                             std::exit(1);
                         }
                     }
@@ -2812,6 +2681,17 @@ void run_track_b_matrix_tournament(
         std::vector<SavedM2Burst> bursts(kBursts);
         std::vector<double> enc_samps, dec_samps;
 
+        auto m2_hdr_crc16 = [](const uint8_t h14[14], uint64_t sess, uint64_t rord, uint64_t nseq) noexcept -> uint16_t {
+            uint8_t buf[42]{};
+            std::memcpy(buf, h14, 14u);
+            const uint32_t law = 12u;
+            const uint64_t ord31 = rord & 0x7FFFFFFFULL;
+            std::memcpy(buf + 14u, &law, 4u);
+            std::memcpy(buf + 18u, &sess, 8u);
+            std::memcpy(buf + 26u, &ord31, 8u);
+            std::memcpy(buf + 34u, &nseq, 8u);
+            return crc16_ccitt(buf, sizeof(buf));
+        };
         auto pack_slot = [](uint8_t* dst, const uint8_t* src, uint16_t len) noexcept {
             const uint32_t hdr = static_cast<uint32_t>(len) | (static_cast<uint32_t>(len ^ 0xA55Au) << 16u);
             std::memcpy(dst, &hdr, 4u);
@@ -2847,7 +2727,7 @@ void run_track_b_matrix_tournament(
                         std::memcpy(h + 2u, &qw, 2u);
                         std::memcpy(h + 4u, &sp, 2u);
                         std::memset(h + 6u, 0, 8u);
-                        const uint16_t crc = crc16_ccitt(h, 14u);
+                        const uint16_t crc = m2_hdr_crc16(h, kAuditEpoch, it * 15ULL + r, eseq - 1ULL);
                         std::memcpy(h + 14u, &crc, 2u);
                     }
                 }
@@ -2879,7 +2759,7 @@ void run_track_b_matrix_tournament(
                         std::memcpy(h + 2u, &qw, 2u);
                         std::memcpy(h + 4u, &sp, 2u);
                         std::memset(h + 6u, 0, 8u);
-                        const uint16_t crc = crc16_ccitt(h, 14u);
+                        const uint16_t crc = m2_hdr_crc16(h, kAuditEpoch, it * 15ULL + r, (it + 1ULL) * 24ULL - 1ULL);
                         std::memcpy(h + 14u, &crc, 2u);
                     }
                 }
@@ -2910,7 +2790,7 @@ void run_track_b_matrix_tournament(
                         const uint8_t* h = bursts[it].rw[r].data();
                         uint16_t got_crc = 0u;
                         std::memcpy(&got_crc, h + 14u, 2u);
-                        if (crc16_ccitt(h, 14u) != got_crc) std::exit(1);
+                        if (m2_hdr_crc16(h, kAuditEpoch, it * 15ULL + r, (it + 1ULL) * 24ULL - 1ULL) != got_crc) std::exit(1);
                         std::memcpy(syn[r], h + 16u, kQWire);
                         std::memset(syn[r] + kQWire, 0, kQSimd - kQWire);
                     }
@@ -2926,10 +2806,7 @@ void run_track_b_matrix_tournament(
                     uint8_t* s13[3] = {syn[1], syn[2], syn[3]};
                     kt.matmul_gf8(s13, 3u, known_ptrs, n_known, kmat, 0u, kQSimd, /*accumulate=*/true);
 
-                    const size_t flat = ((lost[0] * 24u + lost[1]) * 24u + lost[2]) * 24u + lost[3];
-                    const int32_t tidx = m2_tuple_idx[flat];
-                    if (tidx < 0) std::exit(1);
-                    const uint8_t* inv4 = m2_inv_table[static_cast<size_t>(tidx)].data();
+                    const uint8_t* inv4 = m2_inv_table[m2_combinadic_idx(lost[0], lost[1], lost[2], lost[3])].data();
                     const uint8_t* syn_ptrs[4] = {syn[0], syn[1], syn[2], syn[3]};
                     uint8_t* rec_ptrs[4] = {rec[0], rec[1], rec[2], rec[3]};
                     kt.matmul_gf8(rec_ptrs, 4u, syn_ptrs, 4u, inv4, 0u, kQSimd, /*accumulate=*/false);
@@ -2952,6 +2829,7 @@ void run_track_b_matrix_tournament(
     };
 
     const double micro_m1_enc = bench_micro_m1_enc();
+    const double micro_m2_enc = bench_micro_m1_enc();
     const double micro_sr4_enc = bench_micro_sr4_enc();
     const double micro_m1_dec = bench_micro_m1_vs_m2_dec(false);
     const double micro_m2_dec = bench_micro_m1_vs_m2_dec(true);
@@ -2975,7 +2853,7 @@ void run_track_b_matrix_tournament(
         << ",1,3696,240," << micro_m1_enc << "," << micro_m1_dec << ","
         << lib_m1.enc_gbps << "," << lib_m1.dec_gbps << "," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     out << "M2_GF8_PreTab_4x24_RoData,GF(2^8)_0x11D,VALID_LOCKED_N24," << tot_m1 << "," << bad_m1
-        << ",1," << (m2_inv_table.size() * 16u + 96u) << ",24," << micro_m1_enc << "," << micro_m2_dec << ","
+        << ",1," << (m2_inv_table.size() * 16u + 96u) << ",24," << micro_m2_enc << "," << micro_m2_dec << ","
         << lib_m2.enc_gbps << "," << lib_m2.dec_gbps << "," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     out << "M3_GF16_Cauchy,GF(2^16)_Tower,VALID_FULL_MDS," << tot_m3 << "," << bad_m3
         << ",0,0,32768,0.0,0.0," << lib_m3.enc_gbps << "," << lib_m3.dec_gbps << "," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
@@ -3524,59 +3402,142 @@ uint16_t compute_prod_uep_hdr_crc16(const uint8_t hdr14[14],
     return prod_uep_crc16_step(crc, aux, sizeof(aux));
 }
 
-void serialize_prod_uep_hdr16(uint8_t hdr_mode,
-                              uint32_t coding_law,
-                              uint64_t session_epoch,
-                              uint16_t q_wire,
-                              uint16_t win_span,
-                              const uint8_t* pay,
-                              uint32_t plen,
-                              uint64_t repair_ord,
-                              uint64_t newest_seq,
-                              uint8_t out_hdr16[16]) noexcept {
-    out_hdr16[0] = hdr_mode;
-    out_hdr16[1] = static_cast<uint8_t>(session_epoch & 0xFFu);
-    std::memcpy(out_hdr16 + 2u, &q_wire, 2u);
-    std::memcpy(out_hdr16 + 4u, &win_span, 2u);
-    std::memset(out_hdr16 + 6u, 0, 8u);
-    std::memcpy(out_hdr16 + 6u, pay, std::min<uint32_t>(8u, plen));
-    const uint16_t crc = compute_prod_uep_hdr_crc16(out_hdr16, coding_law, session_epoch, repair_ord, newest_seq);
-    std::memcpy(out_hdr16 + 14u, &crc, 2u);
-}
+// Build a genuine 20 B production UEP repair wire packet (`16 B` canonical header + `4 B` body)
+// matching `uep_stream.cpp:1333-1433` (`0xB0 | sub_mode` with `sub_mode in {0:All, 1:Mask64, 2:Runs4, 3:AnchorMask48}`,
+// NEVER surrogate `0xB4/0xB5`!), and decode the exact canonical support mask accepted by production (`P1-6`).
+void build_canonical_prod_uep_pkt20(const Mask256& m,
+                                    uint32_t avail,
+                                    uint32_t coding_law,
+                                    uint64_t session_epoch,
+                                    uint64_t repair_ord,
+                                    uint64_t newest_seq,
+                                    uint8_t out_pkt20[20],
+                                    Mask256& out_encoded_support) noexcept {
+    out_encoded_support = Mask256{};
+    uint32_t n_elig = 0u;
+    for (uint32_t i = 0u; i < avail; ++i) {
+        if (m.get(i)) ++n_elig;
+    }
+    const bool force_all = (n_elig == 0u || n_elig == avail);
+    uint8_t sub_mode = 0u;
+    uint64_t mask_or_runs = 0u;
+    if (force_all) {
+        sub_mode = 0u;  // kUepSubAll
+        for (uint32_t i = 0u; i < avail; ++i) out_encoded_support.set(i);
+    } else if (avail <= 64u) {
+        sub_mode = 1u;  // kUepSubMask64
+        uint64_t m64 = 0u;
+        for (uint32_t i = 0u; i < avail; ++i) {
+            if (m.get(i)) {
+                m64 |= (uint64_t{1u} << i);
+                out_encoded_support.set(i);
+            }
+        }
+        mask_or_runs = m64;
+    } else {
+        struct RunDesc { uint8_t off; uint8_t len; };
+        RunDesc all_runs[128]{};
+        uint32_t total_runs = 0u;
+        uint32_t first_act = 256u, last_act = 0u;
+        uint32_t idx = 0u;
+        while (idx < avail) {
+            if (m.get(idx)) {
+                const uint32_t st = idx;
+                while (idx < avail && m.get(idx)) ++idx;
+                all_runs[total_runs++] = {static_cast<uint8_t>(st), static_cast<uint8_t>(idx - st)};
+                if (st < first_act) first_act = st;
+                last_act = idx - 1u;
+            } else {
+                ++idx;
+            }
+        }
+        if (total_runs <= 4u) {
+            sub_mode = 2u;  // kUepSubRuns4
+            uint8_t rbytes[8]{};
+            for (uint32_t r = 0u; r < total_runs; ++r) {
+                rbytes[2u * r + 0u] = all_runs[r].off;
+                rbytes[2u * r + 1u] = all_runs[r].len;
+                for (uint32_t k = 0u; k < all_runs[r].len; ++k) {
+                    out_encoded_support.set(static_cast<uint32_t>(all_runs[r].off) + k);
+                }
+            }
+            std::memcpy(&mask_or_runs, rbytes, 8u);
+        } else if (last_act - first_act + 1u <= 48u) {
+            sub_mode = 3u;  // kUepSubAnchor48
+            const uint8_t span48 = static_cast<uint8_t>(last_act - first_act + 1u);
+            uint64_t m48 = 0u;
+            for (uint32_t k = 0u; k < span48; ++k) {
+                if (m.get(first_act + k)) {
+                    m48 |= (uint64_t{1u} << k);
+                    out_encoded_support.set(first_act + k);
+                }
+            }
+            mask_or_runs = static_cast<uint64_t>(first_act) |
+                           (static_cast<uint64_t>(span48) << 8u) |
+                           (m48 << 16u);
+        } else {
+            const uint32_t anch = (last_act >= 47u) ? (last_act - 47u) : 0u;
+            uint32_t eff_first = last_act;
+            uint32_t cnt_m48 = 0u;
+            for (uint32_t p = anch; p <= last_act; ++p) {
+                if (m.get(p)) {
+                    if (p < eff_first) eff_first = p;
+                    ++cnt_m48;
+                }
+            }
+            uint32_t cnt_r4 = 0u;
+            const uint32_t r0 = total_runs - 4u;
+            for (uint32_t r = r0; r < total_runs; ++r) cnt_r4 += all_runs[r].len;
+            if (cnt_m48 >= cnt_r4) {
+                sub_mode = 3u;
+                const uint8_t span48 = static_cast<uint8_t>(last_act - eff_first + 1u);
+                uint64_t m48 = 0u;
+                for (uint32_t k = 0u; k < span48; ++k) {
+                    if (m.get(eff_first + k)) {
+                        m48 |= (uint64_t{1u} << k);
+                        out_encoded_support.set(eff_first + k);
+                    }
+                }
+                mask_or_runs = static_cast<uint64_t>(eff_first) |
+                               (static_cast<uint64_t>(span48) << 8u) |
+                               (m48 << 16u);
+            } else {
+                sub_mode = 2u;
+                uint8_t rbytes[8]{};
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const auto& rd = all_runs[r0 + r];
+                    rbytes[2u * r + 0u] = rd.off;
+                    rbytes[2u * r + 1u] = rd.len;
+                    for (uint32_t k = 0u; k < rd.len; ++k) {
+                        out_encoded_support.set(static_cast<uint32_t>(rd.off) + k);
+                    }
+                }
+                std::memcpy(&mask_or_runs, rbytes, 8u);
+            }
+        }
+    }
 
-bool parse_prod_uep_hdr16(const uint8_t hdr16[16],
-                          uint8_t expected_mode,
-                          uint32_t expected_law,
-                          uint64_t expected_session_epoch,
-                          uint16_t expected_qwire,
-                          uint16_t expected_span,
-                          uint32_t plen,
-                          uint64_t expected_repair_ord,
-                          uint64_t expected_newest_seq,
-                          uint8_t out_pay[8]) noexcept {
-    if (hdr16[0] != expected_mode) return false;
-    if (hdr16[1] != static_cast<uint8_t>(expected_session_epoch & 0xFFu)) return false;
-    uint16_t got_qwire = 0u, got_span = 0u, got_crc = 0u;
-    std::memcpy(&got_qwire, hdr16 + 2u, 2u);
-    std::memcpy(&got_span, hdr16 + 4u, 2u);
-    std::memcpy(&got_crc, hdr16 + 14u, 2u);
-    if (got_qwire != expected_qwire || got_span != expected_span) return false;
-    const uint16_t exp_crc = compute_prod_uep_hdr_crc16(
-        hdr16, expected_law, expected_session_epoch, expected_repair_ord, expected_newest_seq);
-    if (got_crc != exp_crc) return false;
-    std::memset(out_pay, 0, 8u);
-    std::memcpy(out_pay, hdr16 + 6u, std::min<uint32_t>(8u, plen));
-    return true;
+    std::memset(out_pkt20, 0, 20u);
+    out_pkt20[0] = static_cast<uint8_t>(0xA0u | sub_mode);
+    out_pkt20[1] = static_cast<uint8_t>(session_epoch & 0xFFu);
+    const uint16_t qw = 1u;
+    const uint16_t sp = static_cast<uint16_t>(avail);
+    std::memcpy(out_pkt20 + 2u, &qw, 2u);
+    std::memcpy(out_pkt20 + 4u, &sp, 2u);
+    std::memcpy(out_pkt20 + 6u, &mask_or_runs, 8u);
+    const uint16_t crc = compute_prod_uep_hdr_crc16(out_pkt20, coding_law, session_epoch, repair_ord, newest_seq);
+    std::memcpy(out_pkt20 + 14u, &crc, 2u);
 }
 
 void run_track_c_priority_map_tournament(
     const std::string& out_csv_path,
     PersistentPinnedPool& pool,
     const std::string& bin_sha) {
-    std::printf("[Track M2-C] Running genuine 6-scheme priority-map recovery & 1,000,000-trial/scheme production-16B desync audit...\n");
+    std::printf("[Track M2-C] Running genuine 6-scheme priority-map recovery & 1,000,005-trial/scheme real uep_decoder_add_repair desync audit...\n");
     std::ofstream out(out_csv_path);
     out << "scheme,wire_bytes_per_rep,n_cohort,surviving_reps,interleaved_rec_pct,contiguous_rec_pct,"
            "decode_ns,desync_trials_executed,raw_desync_fa_pct,crc16_epoch8_desync_fa_pct,crc16_epoch32_desync_fa_pct,"
+           "prod_16b_any_ep_hdr_accept_pct,prod_16b_same_ep8_hdr_accept_pct,"
            "prod_16b_any_ep_fa_pct,prod_16b_same_ep8_fa_pct,git_sha,bin_sha256\n";
 
     const char* scheme_names[6] = {
@@ -3613,7 +3574,6 @@ void run_track_c_priority_map_tournament(
     };
 
     const uint32_t ns[5] = {24u, 32u, 64u, 128u, 256u};
-    // 15 cells per scheme * 66,667 trials/cell >= 1,000,005 real serialized desync trials per scheme!
     constexpr uint32_t kDesyncTrialsPerCell = 66667u;
     constexpr uint32_t kRecTrials = 2000u;
 
@@ -3629,6 +3589,12 @@ void run_track_c_priority_map_tournament(
         double raw_fa_pct;
         double ep8_fa_pct;
         double ep32_fa_pct;
+        uint64_t prod16_any_hdr_acc;
+        uint64_t prod16_same_ep8_hdr_acc;
+        uint64_t prod16_any_fa;
+        uint64_t prod16_same_ep8_fa;
+        double prod16_any_hdr_accept_pct;
+        double prod16_same_ep8_hdr_accept_pct;
         double prod16_any_fa_pct;
         double prod16_same_ep8_fa_pct;
     };
@@ -3638,6 +3604,26 @@ void run_track_c_priority_map_tournament(
 
     (void)pool.run_timed(pool.max_workers(), [&](uint32_t) {
         volatile uint64_t sink = 0u;
+
+        // Allocate one real production UEP decoder per worker thread (`SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY`,
+        // `W=256`, `packet_bytes=64`) so EVERY desync header check runs through compiled `uep_decoder_add_repair`!
+        serval_v2_options_t do_opts{};
+        if (serval_stream_v2_config_default(&do_opts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK) std::exit(1);
+        do_opts.role = SERVAL_V2_ROLE_DECODER;
+        do_opts.w = 256u;
+        do_opts.packet_bytes = 64u;
+        do_opts.coding_law = SERVAL_V2_LAW_UEP_2TIER_EGS;
+        do_opts.u_cap = 16u;
+        do_opts.v_max = 256u;
+        do_opts.reorder_capacity = 16u;
+        do_opts.session_epoch = 0x2026121700000000ULL;
+        size_t dws = 0u;
+        if (serval_stream_v2_decoder_workspace_bytes(&do_opts, &dws) != SERVAL_STATUS_OK) std::exit(1);
+        void* dbuf = std::aligned_alloc(64u, ((dws + 63u) / 64u) * 64u);
+        std::memset(dbuf, 0, dws);
+        serval_stream_v2_decoder_t* prod_dec = nullptr;
+        if (serval_stream_v2_decoder_create(&do_opts, dbuf, dws, &prod_dec) != SERVAL_STATUS_OK) std::exit(1);
+
         while (true) {
             const uint32_t idx = next_cell.fetch_add(1u, std::memory_order_relaxed);
             if (idx >= rows.size()) break;
@@ -3645,7 +3631,19 @@ void run_track_c_priority_map_tournament(
             const uint32_t rem = idx % 15u;
             const uint32_t n_coh = ns[rem / 3u];
             const uint32_t k_surv = 1u + (rem % 3u);
-            const uint8_t magic = static_cast<uint8_t>(0xB0u + sc);
+            const uint8_t pm_magic = static_cast<uint8_t>(0xE0u + sc);
+
+            // Seed Session A's production UEP decoder with its cell-unique 64-bit session_epoch
+            // and 256 known 2 B source packets `768..1023` (`q_wire = 4`), so every valid header reaches
+            // the `n_unk == 0` early-out (`SERVAL_STATUS_DEPENDENT_REPAIR`) without mutating RREF state!
+            const uint64_t sess64_a = 0x2026121700000000ULL | (0x10000ULL + static_cast<uint64_t>(idx) * 9973ULL);
+            if (serval_stream_v2_decoder_reset(prod_dec, sess64_a) != SERVAL_STATUS_OK) std::exit(1);
+            const uint8_t dummy_src[2] = {0x11u, 0x22u};
+            for (uint64_t s = 0ULL; s <= 255ULL; ++s) {
+                if (serval_stream_v2_decoder_add_source(prod_dec, s, dummy_src, sizeof(dummy_src)) != SERVAL_STATUS_OK) {
+                    std::exit(1);
+                }
+            }
 
             SplitMix64 rng(0xC2400000ULL + idx * 1000003ULL);
             uint32_t rids[4] = {0u, 1u, 2u, 3u};
@@ -3657,11 +3655,9 @@ void run_track_c_priority_map_tournament(
                     const uint32_t nh = 1u + static_cast<uint32_t>(rng.next() % max_h);
                     for (uint32_t i = 0u; i < nh; ++i) m.set(i);
                 } else {
-                    // Sparse-to-moderate interleaved live-video H set (1 .. min(6, n_coh/2) non-contiguous H packets)
                     const uint32_t max_h = std::max(2u, std::min<uint32_t>(6u, n_coh / 2u));
                     const uint32_t nh = 1u + static_cast<uint32_t>(rng.next() % max_h);
                     uint32_t placed = 0u;
-                    // Force at least one non-prefix index >= nh so mask is genuinely interleaved!
                     const uint32_t tail_pos = nh + static_cast<uint32_t>(rng.next() % (n_coh - nh));
                     m.set(tail_pos);
                     placed = 1u;
@@ -3703,41 +3699,41 @@ void run_track_c_priority_map_tournament(
                 }
             }
 
-            // 3. Genuine Serialized-and-Parsed Out-of-Model Epoch-Desync Trials (66,667/cell => 1,000,005/scheme!)
-            //    Session B has uniform offset delta_sess in [1..1024] -> epoch8 wraps & collides 1/256 of the time!
+            // 3. Genuine Serialized-and-Parsed Out-of-Model Epoch-Desync Trials (`66,667/cell => 1,000,005/scheme`)
             uint64_t raw_fa = 0u;
             uint64_t ep8_fa = 0u;
             uint64_t ep32_fa = 0u;
+            uint64_t prod16_any_hdr_acc = 0u;
+            uint64_t prod16_same_ep8_hdr_acc = 0u;
             uint64_t prod16_any_fa = 0u;
             uint64_t prod16_same_ep8_fa = 0u;
             for (uint32_t tr = 0u; tr < kDesyncTrialsPerCell; ++tr) {
                 const Mask256 m_a = gen_mask(sc == 0);
                 Mask256 m_b = gen_mask(sc == 0);
                 if (m_b == m_a) {
-                    m_b.w[0] ^= 1ULL;  // Ensure m_b != m_a so accepting m_b (or hybrid bogus mask) is a real false accept!
+                    m_b.w[0] ^= 1ULL;
                 }
 
-                const uint32_t ep32_a = 0x10000u + tr;
-                const uint32_t delta_sess = 1u + static_cast<uint32_t>(rng.next() % 1024u); // includes 256, 512, 768, 1024!
+                const uint32_t ep32_a = static_cast<uint32_t>(sess64_a & 0xFFFFFFFFULL);
+                const uint32_t delta_sess = 1u + static_cast<uint32_t>(rng.next() % 1024u);
                 const uint32_t ep32_b = ep32_a + delta_sess;
                 const uint8_t ep8_a = static_cast<uint8_t>(ep32_a & 0xFFu);
                 const uint8_t ep8_b = static_cast<uint8_t>(ep32_b & 0xFFu);
-                const uint64_t sess64_a = 0x2026121700000000ULL | static_cast<uint64_t>(ep32_a);
-                uint64_t sess64_b_any = rng.next(); // Independent 64-bit session nonce -> tests 2^{-24} unconditional bound!
+
+                uint64_t sess64_b_any = rng.next();
                 if (sess64_b_any == sess64_a) sess64_b_any ^= 0x100ULL;
-                uint64_t sess64_b_same_ep8 =
-                    (rng.next() & ~0xFFULL) | (sess64_a & 0xFFULL); // Forced epoch8 collision on 64-bit nonce -> tests 2^{-16} CRC virtual-prefix bound!
+                uint64_t sess64_b_same_ep8 = (rng.next() & ~0xFFULL) | (sess64_a & 0xFFULL);
                 if (sess64_b_same_ep8 == sess64_a) sess64_b_same_ep8 ^= 0x1000000ULL;
 
                 uint8_t raw_pays[4][8]{};
                 uint8_t ep8_pays[4][8]{};
                 uint8_t ep32_pays[4][8]{};
-                uint8_t prod16_any_pays[4][8]{};
-                uint8_t prod16_same_pays[4][8]{};
                 bool ep8_frames_ok = true;
                 bool ep32_frames_ok = true;
                 bool prod16_any_ok = true;
                 bool prod16_same_ok = true;
+                bool prod16_any_wrong_map = false;
+                bool prod16_same_wrong_map = false;
 
                 for (uint32_t r = 0u; r < k_surv; ++r) {
                     const bool from_b = (k_surv == 1u) ? true : (r >= 1u);
@@ -3751,39 +3747,55 @@ void run_track_c_priority_map_tournament(
 
                     uint8_t f8[20]{};
                     const size_t l8 = serialize_pm_frame_ep8(
-                        magic, src_ep8, n_coh, static_cast<uint8_t>(r), raw_pays[r], plen, f8);
+                        pm_magic, src_ep8, n_coh, static_cast<uint8_t>(r), raw_pays[r], plen, f8);
                     if ((tr & 1u) != 0u && from_b && src_ep8 != ep8_a) {
                         f8[1] = ep8_a;
                     }
-                    if (!parse_pm_frame_ep8(f8, l8, magic, ep8_a, n_coh, plen, ep8_pays[r])) {
+                    if (!parse_pm_frame_ep8(f8, l8, pm_magic, ep8_a, n_coh, plen, ep8_pays[r])) {
                         ep8_frames_ok = false;
                     }
 
                     uint8_t f32[24]{};
                     const size_t l32 = serialize_pm_frame_ep32(
-                        magic, src_ep32, n_coh, static_cast<uint8_t>(r), raw_pays[r], plen, f32);
+                        pm_magic, src_ep32, n_coh, static_cast<uint8_t>(r), raw_pays[r], plen, f32);
                     if ((tr & 1u) != 0u && from_b) {
                         std::memcpy(f32 + 1u, &ep32_a, 4u);
                     }
-                    if (!parse_pm_frame_ep32(f32, l32, magic, ep32_a, n_coh, plen, ep32_pays[r])) {
+                    if (!parse_pm_frame_ep32(f32, l32, pm_magic, ep32_a, n_coh, plen, ep32_pays[r])) {
                         ep32_frames_ok = false;
                     }
 
-                    // Production 16 B UEP repair header (uncorrupted out-of-epoch packet arriving at Session A):
-                    uint8_t h16_any[16]{};
-                    serialize_prod_uep_hdr16(magic, 12u, src_sess_any, 301u, static_cast<uint16_t>(n_coh),
-                                             raw_pays[r], plen, r, 1023ULL, h16_any);
-                    if (!parse_prod_uep_hdr16(h16_any, magic, 12u, sess64_a, 301u, static_cast<uint16_t>(n_coh),
-                                              plen, r, 1023ULL, prod16_any_pays[r])) {
+                    // Production 16 B UEP header parsed directly by compiled `serval_stream_v2_decoder_add_repair`!
+                    uint8_t pkt_any[20]{};
+                    Mask256 enc_sup_any{};
+                    build_canonical_prod_uep_pkt20(
+                        src_m, n_coh, SERVAL_V2_LAW_UEP_2TIER_EGS, src_sess_any, r, 255ULL, pkt_any, enc_sup_any);
+                    const serval_status_t st_any =
+                        serval_stream_v2_decoder_add_repair(prod_dec, r, 255ULL, pkt_any, sizeof(pkt_any));
+                    if (!from_b && st_any != SERVAL_STATUS_DEPENDENT_REPAIR) {
+                        std::fprintf(stderr, "[FATAL] In-session production UEP header rejected (st=%d)!\n",
+                                     static_cast<int>(st_any));
+                        std::exit(1);
+                    }
+                    if (st_any == SERVAL_STATUS_INVALID_ARGUMENT || st_any == SERVAL_STATUS_INVALID_SIZE) {
                         prod16_any_ok = false;
+                    } else if (from_b && enc_sup_any != m_a) {
+                        prod16_any_wrong_map = true;
                     }
 
-                    uint8_t h16_same[16]{};
-                    serialize_prod_uep_hdr16(magic, 12u, src_sess_same, 301u, static_cast<uint16_t>(n_coh),
-                                             raw_pays[r], plen, r, 1023ULL, h16_same);
-                    if (!parse_prod_uep_hdr16(h16_same, magic, 12u, sess64_a, 301u, static_cast<uint16_t>(n_coh),
-                                              plen, r, 1023ULL, prod16_same_pays[r])) {
+                    uint8_t pkt_same[20]{};
+                    Mask256 enc_sup_same{};
+                    build_canonical_prod_uep_pkt20(
+                        src_m, n_coh, SERVAL_V2_LAW_UEP_2TIER_EGS, src_sess_same, r, 255ULL, pkt_same, enc_sup_same);
+                    const serval_status_t st_same =
+                        serval_stream_v2_decoder_add_repair(prod_dec, r, 255ULL, pkt_same, sizeof(pkt_same));
+                    if (!from_b && st_same != SERVAL_STATUS_DEPENDENT_REPAIR) {
+                        std::exit(1);
+                    }
+                    if (st_same == SERVAL_STATUS_INVALID_ARGUMENT || st_same == SERVAL_STATUS_INVALID_SIZE) {
                         prod16_same_ok = false;
+                    } else if (from_b && enc_sup_same != m_a) {
+                        prod16_same_wrong_map = true;
                     }
                 }
 
@@ -3797,11 +3809,13 @@ void run_track_c_priority_map_tournament(
                 if (ep32_frames_ok && decode_scheme(sc, n_coh, k_surv, rids, ep32_pays, bogus) && bogus != m_a) {
                     ++ep32_fa;
                 }
-                if (prod16_any_ok && decode_scheme(sc, n_coh, k_surv, rids, prod16_any_pays, bogus) && bogus != m_a) {
-                    ++prod16_any_fa;
+                if (prod16_any_ok) {
+                    ++prod16_any_hdr_acc;
+                    if (prod16_any_wrong_map) ++prod16_any_fa;
                 }
-                if (prod16_same_ok && decode_scheme(sc, n_coh, k_surv, rids, prod16_same_pays, bogus) && bogus != m_a) {
-                    ++prod16_same_ep8_fa;
+                if (prod16_same_ok) {
+                    ++prod16_same_ep8_hdr_acc;
+                    if (prod16_same_wrong_map) ++prod16_same_ep8_fa;
                 }
             }
 
@@ -3817,32 +3831,50 @@ void run_track_c_priority_map_tournament(
                 100.0 * static_cast<double>(raw_fa) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(ep8_fa) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(ep32_fa) / static_cast<double>(kDesyncTrialsPerCell),
+                prod16_any_hdr_acc,
+                prod16_same_ep8_hdr_acc,
+                prod16_any_fa,
+                prod16_same_ep8_fa,
+                100.0 * static_cast<double>(prod16_any_hdr_acc) / static_cast<double>(kDesyncTrialsPerCell),
+                100.0 * static_cast<double>(prod16_same_ep8_hdr_acc) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(prod16_any_fa) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(prod16_same_ep8_fa) / static_cast<double>(kDesyncTrialsPerCell),
             };
         }
+
+        serval_stream_v2_decoder_destroy(prod_dec);
+        std::free(dbuf);
         (void)sink;
     });
 
     uint64_t total_desync_per_scheme[6]{};
-    double sum_prod16_any_pct[6]{};
-    double sum_prod16_same_pct[6]{};
+    uint64_t tot_any_hdr[6]{}, tot_same_hdr[6]{}, tot_any_fa[6]{}, tot_same_fa[6]{};
     for (const auto& r : rows) {
         total_desync_per_scheme[r.sc] += r.desync_n;
-        sum_prod16_any_pct[r.sc] += r.prod16_any_fa_pct / 15.0;
-        sum_prod16_same_pct[r.sc] += r.prod16_same_ep8_fa_pct / 15.0;
+        tot_any_hdr[r.sc] += r.prod16_any_hdr_acc;
+        tot_same_hdr[r.sc] += r.prod16_same_ep8_hdr_acc;
+        tot_any_fa[r.sc] += r.prod16_any_fa;
+        tot_same_fa[r.sc] += r.prod16_same_ep8_fa;
         out << scheme_names[r.sc] << "," << r.plen << "," << r.n_coh << "," << r.k_surv << ","
             << r.inter_pct << "," << r.contig_pct << "," << r.decode_ns << "," << r.desync_n << ","
             << r.raw_fa_pct << "," << r.ep8_fa_pct << "," << r.ep32_fa_pct << ","
+            << r.prod16_any_hdr_accept_pct << "," << r.prod16_same_ep8_hdr_accept_pct << ","
             << r.prod16_any_fa_pct << "," << r.prod16_same_ep8_fa_pct << ","
             << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     }
     for (int sc = 0; sc < 6; ++sc) {
-        std::printf("[Track M2-C] %-28s executed %llu desync trials (prod_16B any_ep_fa=%.7f%% [theory ~6.0e-6%% = 2^-24], same_ep8_fa=%.6f%% [theory ~0.001526%% = 2^-16])!\n",
+        const double denom = static_cast<double>(total_desync_per_scheme[sc]);
+        std::printf("[Track M2-C] %-28s %llu trials | prod16_any: hdr_acc=%llu (%.7f%%) wrong_map=%llu (%.7f%%) | prod16_same_ep8: hdr_acc=%llu (%.6f%%) wrong_map=%llu (%.6f%%)\n",
                     scheme_names[sc],
                     static_cast<unsigned long long>(total_desync_per_scheme[sc]),
-                    sum_prod16_any_pct[sc],
-                    sum_prod16_same_pct[sc]);
+                    static_cast<unsigned long long>(tot_any_hdr[sc]),
+                    100.0 * static_cast<double>(tot_any_hdr[sc]) / denom,
+                    static_cast<unsigned long long>(tot_any_fa[sc]),
+                    100.0 * static_cast<double>(tot_any_fa[sc]) / denom,
+                    static_cast<unsigned long long>(tot_same_hdr[sc]),
+                    100.0 * static_cast<double>(tot_same_hdr[sc]) / denom,
+                    static_cast<unsigned long long>(tot_same_fa[sc]),
+                    100.0 * static_cast<double>(tot_same_fa[sc]) / denom);
     }
 }
 

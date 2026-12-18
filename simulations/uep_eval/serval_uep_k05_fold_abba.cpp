@@ -13,6 +13,7 @@
 
 #include "serval/serval_c.h"
 #include "internal/v2_common/v2_primitives.hpp"
+#include "internal/kernels/kernels.hpp"
 #include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
 
 #include <algorithm>
@@ -121,7 +122,12 @@ inline LegacyGf8Tables make_legacy_tables() noexcept {
 alignas(64) static const LegacyGf8Tables kLeg = make_legacy_tables();
 
 // 1. Pre-K05 Scalar (4-lookup d=3, 16-lookup d=5)
-__attribute__((noinline)) void legacy_fold_scalar(
+#if defined(__GNUC__) && defined(__x86_64__)
+__attribute__((noinline, target("no-sse")))
+#else
+__attribute__((noinline))
+#endif
+void legacy_fold_scalar(
     uint8_t* class_base, uint32_t d, const uint8_t* rho_pows, size_t coded_bytes) noexcept {
     uint8_t* const c0 = class_base;
     uint8_t* const c1 = class_base + coded_bytes;
@@ -594,7 +600,6 @@ PairedStats compute_paired_ns_stats(const std::vector<double>& base_ns, const st
     PairedStats s{};
     s.base_med = median_vec(base_ns);
     s.cand_med = median_vec(cand_ns);
-    s.speedup_x = s.base_med / std::max(1e-9, s.cand_med);
     std::vector<double> lr;
     lr.reserve(base_ns.size());
     for (size_t i = 0; i < base_ns.size(); ++i) {
@@ -605,6 +610,8 @@ PairedStats compute_paired_ns_stats(const std::vector<double>& base_ns, const st
     for (double x : lr) sq += (x - mean) * (x - mean);
     const double sd = (lr.size() > 1u) ? std::sqrt(sq / static_cast<double>(lr.size() - 1u)) : 0.0;
     const double hw = student_t_975(lr.size()) * sd / std::sqrt(static_cast<double>(lr.size()));
+    // P1-3: Pair geometric-mean block ratio point estimate directly with its Student-t 95% CI!
+    s.speedup_x = std::exp(mean);
     s.ci95_lo_x = std::exp(mean - hw);
     s.ci95_hi_x = std::exp(mean + hw);
     return s;
@@ -681,7 +688,6 @@ int main(int argc, char** argv) {
             const uint32_t d = (w <= 128u) ? 3u : 5u;
             const uint8_t* rp = (d == 3u) ? rho3 : rho5;
             const size_t cb = 1408u;
-            const uint32_t n_classes = (w <= 128u) ? 5u : ((w <= 1024u) ? 17u : 51u);
             const uint32_t inner_iters = (isa.level == serval::IsaLevel::Scalar) ? 400u : 2500u;
 
             for (size_t i = 0; i < d * cb; ++i) {
@@ -757,8 +763,10 @@ int main(int argc, char** argv) {
             alignas(64) uint8_t rep_wire[1536]{};
             for (size_t b = 0; b < sizeof(src_pkt); ++b) src_pkt[b] = static_cast<uint8_t>((b * 37u + 11u) & 0xFFu);
 
-            const uint32_t L = n_classes * d;  // 15, 85, or 255
-            const uint32_t scan_steps = n_classes * (d - 1u);
+            serval::v2::R4ProfileParams pp{};
+            if (!serval::v2::r4_get_profile_params(w, pp)) return 1;
+            const uint32_t L = pp.L;
+            const uint32_t scan_steps = pp.scan_steps;
             uint64_t seq = 0u;
             for (uint32_t s = 0u; s < std::min<uint32_t>(w, 256u); ++s) {
                 (void)serval_stream_v2_encoder_add_source(enc, seq++, src_pkt, sizeof(src_pkt));
@@ -804,6 +812,143 @@ int main(int argc, char** argv) {
             std::printf("  direct_fold | %-11s | W=%5u (d=%u) | fold: %7.1f -> %6.1f ns (%.3fx [%.3f, %.3f]) | fold_emit=%.0f ns vs nonfold=%.0f ns (fold_share=%.1f%%)\n",
                         isa.name, w, d, ps.base_med, ps.cand_med, ps.speedup_x, ps.ci95_lo_x, ps.ci95_hi_x,
                         fold_med, nonfold_med, fold_share);
+        }
+    }
+
+    // 3. Single-Binary Isolated Legacy-vs-New `O1` `GF(2^32)` Dot Kernel ABBA (`P2-4`):
+    //    Tests both `q_simd = 256 < plane_stride = 320` (variable-length cohort, pre-O1 chunked `kt.matmul_gf32`)
+    //    and `q_simd = 320 == plane_stride = 320` (full-MTU cohort, pre-O1 1-stripe `dispatch_stream_dot_gf32_1dst`
+    //    vs O1 2-stripe 128 B same-source `dispatch_stream_uep_dot_gf32_1dst`) across all 6 x86-64 ISAs (`K = 24`)!
+    {
+        constexpr uint32_t kCnt = 24u;
+        constexpr size_t kPlaneStride = 320u;
+        constexpr size_t kSlotBytes = 4u * kPlaneStride;
+        std::vector<uint8_t> src_arena(kCnt * kSlotBytes, 0u);
+        for (size_t i = 0u; i < src_arena.size(); ++i) {
+            src_arena[i] = static_cast<uint8_t>((i * 131u + 0x3Du) & 0xFFu);
+        }
+        const uint8_t* sptrs[kCnt]{};
+        uint32_t coeffs[kCnt]{};
+        for (uint32_t c = 0u; c < kCnt; ++c) {
+            sptrs[c] = src_arena.data() + static_cast<size_t>(c) * kSlotBytes;
+            coeffs[c] = 0x9E3779B9u ^ (c * 0x85EBCA6Bu + 0x10203041u);
+        }
+        alignas(64) uint8_t dst_leg[kSlotBytes]{};
+        alignas(64) uint8_t dst_o1[kSlotBytes]{};
+
+        auto legacy_o1_dot = [&](const serval::KernelTable& kt, serval::IsaLevel lv, uint8_t* dst_base, size_t q_simd) {
+            if (q_simd == kPlaneStride) {
+                serval::v2::stream::dispatch_stream_dot_gf32_1dst(
+                    lv, dst_base, sptrs, coeffs, kCnt, 4u * kPlaneStride, /*accumulate=*/false);
+                return;
+            }
+            uint8_t* d0 = dst_base;
+            uint8_t* d1 = dst_base + 2u * kPlaneStride;
+            uint8_t* d2 = dst_base + 1u * kPlaneStride;
+            uint8_t* d3 = dst_base + 3u * kPlaneStride;
+            serval::PlaneRows drows{};
+            drows.rows[0] = &d0;
+            drows.rows[1] = &d1;
+            drows.rows[2] = &d2;
+            drows.rows[3] = &d3;
+            const uint8_t* s0[16];
+            const uint8_t* s1[16];
+            const uint8_t* s2[16];
+            const uint8_t* s3[16];
+            for (uint32_t i0 = 0u; i0 < kCnt; i0 += 16u) {
+                const uint32_t n = (kCnt - i0 > 16u) ? 16u : (kCnt - i0);
+                for (uint32_t k = 0u; k < n; ++k) {
+                    const uint8_t* b = sptrs[i0 + k];
+                    s0[k] = b;
+                    s1[k] = b + 2u * kPlaneStride;
+                    s2[k] = b + 1u * kPlaneStride;
+                    s3[k] = b + 3u * kPlaneStride;
+                }
+                serval::ConstPlaneRows srows{};
+                srows.rows[0] = s0;
+                srows.rows[1] = s1;
+                srows.rows[2] = s2;
+                srows.rows[3] = s3;
+                kt.matmul_gf32(drows, 1u, srows, n, coeffs + i0, 0u, q_simd, i0 > 0u);
+            }
+        };
+
+        struct O1Case {
+            const char* suite;
+            size_t q_simd;
+        };
+        const O1Case o1_cases[2] = {
+            {"o1_gf32_dot_varlen",  256u},
+            {"o1_gf32_dot_fullmtu", 320u},
+        };
+
+        for (const auto& isa : isas) {
+            const serval::KernelTable& kt = serval::get_kernels_for_isa(isa.level);
+            for (const auto& oc : o1_cases) {
+                std::memset(dst_leg, 0xAA, sizeof(dst_leg));
+                std::memset(dst_o1, 0x55, sizeof(dst_o1));
+                legacy_o1_dot(kt, isa.level, dst_leg, oc.q_simd);
+                serval::v2::stream::dispatch_stream_uep_dot_gf32_1dst(
+                    isa.level, dst_o1, sptrs, coeffs, kCnt, kPlaneStride, oc.q_simd, /*accumulate=*/false);
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    if (std::memcmp(dst_leg + p * kPlaneStride, dst_o1 + p * kPlaneStride, oc.q_simd) != 0) {
+                        std::fprintf(stderr, "[FATAL] O1 GF32 dot mismatch on isa=%s suite=%s plane=%u!\n",
+                                     isa.name, oc.suite, p);
+                        return 1;
+                    }
+                }
+
+                const uint32_t iters = (isa.level == serval::IsaLevel::Scalar) ? 200u : 2500u;
+                for (uint32_t w_it = 0u; w_it < 64u; ++w_it) {
+                    legacy_o1_dot(kt, isa.level, dst_leg, oc.q_simd);
+                    serval::v2::stream::dispatch_stream_uep_dot_gf32_1dst(
+                        isa.level, dst_o1, sptrs, coeffs, kCnt, kPlaneStride, oc.q_simd, /*accumulate=*/false);
+                }
+
+                std::vector<double> b_blocks, c_blocks;
+                b_blocks.reserve(blocks);
+                c_blocks.reserve(blocks);
+                for (uint32_t blk = 0u; blk < blocks; ++blk) {
+                    auto t_leg = [&]() -> double {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (uint32_t it = 0u; it < iters; ++it) {
+                            legacy_o1_dot(kt, isa.level, dst_leg, oc.q_simd);
+                        }
+                        const auto t1 = std::chrono::steady_clock::now();
+                        return std::chrono::duration<double, std::nano>(t1 - t0).count() / iters;
+                    };
+                    auto t_cand = [&]() -> double {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (uint32_t it = 0u; it < iters; ++it) {
+                            serval::v2::stream::dispatch_stream_uep_dot_gf32_1dst(
+                                isa.level, dst_o1, sptrs, coeffs, kCnt, kPlaneStride, oc.q_simd, /*accumulate=*/false);
+                        }
+                        const auto t1 = std::chrono::steady_clock::now();
+                        return std::chrono::duration<double, std::nano>(t1 - t0).count() / iters;
+                    };
+                    double bv = 0.0, cv = 0.0;
+                    if ((blk & 1u) == 0u) {
+                        const double b1 = t_leg(), c1 = t_cand(), c2 = t_cand(), b2 = t_leg();
+                        bv = 0.5 * (b1 + b2);
+                        cv = 0.5 * (c1 + c2);
+                    } else {
+                        const double c1 = t_cand(), b1 = t_leg(), b2 = t_leg(), c2 = t_cand();
+                        bv = 0.5 * (b1 + b2);
+                        cv = 0.5 * (c1 + c2);
+                    }
+                    b_blocks.push_back(bv);
+                    c_blocks.push_back(cv);
+                }
+
+                const PairedStats ps = compute_paired_ns_stats(b_blocks, c_blocks);
+                out << oc.suite << "," << isa.name << "," << kCnt << "," << oc.q_simd << ",gf32_dot_ns,"
+                    << ps.base_med << "," << ps.cand_med << "," << ps.speedup_x << ","
+                    << ps.ci95_lo_x << "," << ps.ci95_hi_x << ",0.0,0.0,100.0,"
+                    << blocks << ",1," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
+                std::printf("  %-19s | %-11s | K=%2u q_simd=%3zu | %7.1f -> %6.1f ns (%.3fx [%.3f, %.3f])\n",
+                            oc.suite, isa.name, kCnt, oc.q_simd,
+                            ps.base_med, ps.cand_med, ps.speedup_x, ps.ci95_lo_x, ps.ci95_hi_x);
+            }
         }
     }
 

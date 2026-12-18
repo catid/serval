@@ -63,6 +63,16 @@ DEFAULT_RODATA_MAX_BYTES = 320_000
 DEFAULT_MAX_INSN_DRIFT_PCT = 0.5
 DEFAULT_AB_MAX_REGRESSION_PCT = 2.0
 
+CANONICAL_CSV_LATENCY_COLS: Dict[str, Tuple[str, ...]] = {
+    "serval_v2_benchmarks.csv": (
+        "combined_ns",
+        "emit_p50_ns",
+        "add_src_p50_ns",
+        "add_rep_p50_ns",
+        "dec_rep_p50_ns",
+    ),
+}
+
 CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = (
     (
         "serval_v2_benchmarks.csv",
@@ -461,7 +471,7 @@ def check_m2_dec_stack_usage(
                 raise GateFailure(f"Unbounded dynamic stack allocation in {label}: {fn} ({b} B, {qual})")
             if b >= max_bytes_exclusive:
                 raise GateFailure(
-                    f"{label} stack frame {b} B >= {max_bytes_exclusive} B limit (< 4 KiB) in {fn}"
+                    f"{label} stack frame {b} B >= {max_bytes_exclusive} B limit (<= {max_bytes_exclusive - 1} B) in {fn}"
                 )
             if b > worst_bytes:
                 worst_bytes = b
@@ -848,7 +858,9 @@ def check_results_dir(
             if rk in seen_keys:
                 raise GateFailure(f"Duplicate key row {rk} at {fname} row {idx}")
             seen_keys.add(rk)
-            for mc in tput_cols:
+            lat_cols = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
+            has_any_metric = False
+            for mc in (*tput_cols, *lat_cols):
                 ms = (r.get(mc) or "").strip()
                 if ms:
                     try:
@@ -857,6 +869,10 @@ def check_results_dir(
                         raise GateFailure(f"Non-numeric metric {mc}={ms!r} at {fname} row {idx}") from exc
                     if not math.isfinite(mv):
                         raise GateFailure(f"Non-finite (NaN/Inf) metric {mc}={ms!r} at {fname} row {idx}")
+                    if mv > 0.0:
+                        has_any_metric = True
+            if lat_cols and not has_any_metric:
+                raise GateFailure(f"{fname} row {idx} ({rk}) has zero active throughput or latency metrics")
             st = (r.get("status") or "").strip()
             if st.lower() in ("error", "oom", "fail", "failed", "corrupt", "mismatch"):
                 raise GateFailure(f"{fname} row {idx} has failure status={st!r}")
@@ -913,11 +929,13 @@ def compare_results_dirs(
             if ck in c_map:
                 raise GateFailure(f"Duplicate candidate row key {ck} in {fname}")
             c_map[ck] = cr_item
+        lat_cols = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
         for br in b_rows:
             k = tuple(br.get(col, "").strip() for col in key_cols)
             if k not in c_map:
                 raise GateFailure(f"Ratchet violation: deleted baseline row {k} from {fname}")
             cr = c_map[k]
+            row_compared = 0
             for metric in tput_cols:
                 bs = (br.get(metric) or "").strip()
                 cs = (cr.get(metric) or "").strip()
@@ -938,6 +956,30 @@ def compare_results_dirs(
                             f"base={b_val:.4f}, cand={c_val:.4f} (-{reg_pct:.2f}% > {max_noise_pct:.2f}%)"
                         )
                     compared_cells += 1
+                    row_compared += 1
+            for metric in lat_cols:
+                bs = (br.get(metric) or "").strip()
+                cs = (cr.get(metric) or "").strip()
+                if not bs:
+                    continue
+                if not cs:
+                    raise GateFailure(f"Candidate blanked latency metric {metric} on row {k} in {fname}")
+                b_val = float(bs)
+                c_val = float(cs)
+                if not math.isfinite(b_val) or not math.isfinite(c_val):
+                    raise GateFailure(f"Non-finite latency metric {metric} on row {k} in {fname}: base={bs!r}, cand={cs!r}")
+                if b_val > 0.0:
+                    ceil_val = b_val * (1.0 + max_noise_pct / 100.0)
+                    if c_val > ceil_val:
+                        reg_pct = 100.0 * (c_val - b_val) / b_val
+                        raise GateFailure(
+                            f"Latency regression in {fname} {k} {metric}: "
+                            f"base={b_val:.4f}, cand={c_val:.4f} (+{reg_pct:.2f}% > {max_noise_pct:.2f}%)"
+                        )
+                    compared_cells += 1
+                    row_compared += 1
+            if lat_cols and row_compared == 0:
+                raise GateFailure(f"Uncovered canonical row {k} in {fname}: 0 metrics compared")
     return [f"Baseline vs candidate CSV comparison PASS ({compared_cells} metric cells within {max_noise_pct:.1f}%)"]
 
 
@@ -1183,6 +1225,31 @@ def run_self_tests(repo_root: Path) -> List[str]:
         expect_gate_failure("17b_nan_csv_metric", lambda: check_results_dir(fix / "results"), "Non-finite")
         v2_csv.write_text(orig_v2_csv, encoding="utf-8")
         passed.append("17_duplicate_key_and_nan_csv_rejected")
+
+        # Case 18: Seeded R4/T32 latency regression (>5% emit_p50_ns on blank-enc_gbs row) fails closed (P0-5)
+        cand_v2 = cand_res / "serval_v2_benchmarks.csv"
+        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+        emit_idx = hdr_cols.index("emit_p50_ns")
+        lat_rows: List[str] = [v2_lines[0]]
+        lat_mutated = False
+        for ln in v2_lines[1:]:
+            if ln.startswith("r4,avx512_gfni,") and not lat_mutated:
+                cols = ln.split(",")
+                cols[emit_idx] = f"{float(cols[emit_idx]) * 1.12:.2f}"
+                lat_rows.append(",".join(cols))
+                lat_mutated = True
+            else:
+                lat_rows.append(ln)
+        if not lat_mutated:
+            raise GateFailure("Failed to locate r4 row for latency self-test")
+        cand_v2.write_text("\n".join(lat_rows) + "\n", encoding="utf-8")
+        expect_gate_failure(
+            "18_r4_latency_reg",
+            lambda: compare_results_dirs(fix / "results", cand_res),
+            "Latency regression",
+        )
+        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+        passed.append("18_r4_t32_latency_regression_rejected")
 
     return passed
 

@@ -159,12 +159,21 @@ def compute_gate_g_rows(
                     and (tfrz_hi <= 0.0)
                 )
 
-                # 3. Intersection-union one-sided Student-t (df=7) p-value for Holm-Bonferroni step-down
+                # 3. Valid Intersection-Union + Bonferroni-Disjunction one-sided Student-t (df=7) p-value (`P1-5`):
+                #    - Paired per-clip relative freeze margin `0.85 * b_frz_i - c_frz_i >= 0` (exact paired variance!)
+                #    - Valid 2-arm disjunction multiplicity bound `p_disj = min(1.0, 2.0 * min(p_l0_gain, p_frz_gain15))`
+                #    - Full float64 precision retained through Holm-Bonferroni step-down before CSV rounding!
+                common_clips = sorted(set(by_arm_frz[cand].keys()) & set(by_arm_frz[base].keys()))
+                diffs_rel_frz15 = [
+                    0.85 * statistics.mean(by_arm_frz[base][cl]) - statistics.mean(by_arm_frz[cand][cl])
+                    for cl in common_clips
+                ]
                 p_l0_gain = one_sided_t7_pvalue_geq(diffs_l0, 0.50)
-                p_frz_gain15 = one_sided_t7_pvalue_leq(diffs_frz, -0.15 * base_frz_mean)
+                p_frz_gain15 = one_sided_t7_pvalue_geq(diffs_rel_frz15, 0.0)
+                p_disj = min(1.0, 2.0 * min(p_l0_gain, p_frz_gain15))
                 p_all_noninf = one_sided_t7_pvalue_geq(diffs_all, -0.50)
                 p_frz_noninf = one_sided_t7_pvalue_leq(diffs_frz, 0.0)
-                p_conj = max(min(p_l0_gain, p_frz_gain15), p_all_noninf, p_frz_noninf)
+                p_conj = max(p_disj, p_all_noninf, p_frz_noninf)
 
                 gate_rows.append(
                     {
@@ -184,7 +193,8 @@ def compute_gate_g_rows(
                         "freeze_red_pct": round(frz_red_pct, 2),
                         "frz_t95_lo": round(tfrz_lo, 1),
                         "frz_t95_hi": round(tfrz_hi, 1),
-                        "p_conj_raw": round(p_conj, 6),
+                        "_p_conj_exact": p_conj,
+                        "p_conj_raw": p_conj,
                         "p_conj_holm": 1.0,
                         "gate_g_vs_base": ci_sec53_pass,
                         "gate_g_ci_sec53": ci_sec53_pass,
@@ -193,26 +203,30 @@ def compute_gate_g_rows(
                     }
                 )
 
-    # Apply Holm-Bonferroni step-down multiplicity correction separately within each (candidate, baseline_tier) family!
+    # Apply Holm-Bonferroni step-down multiplicity correction on full unrounded float64 p-values!
     by_family: Dict[Tuple[str, str], List[int]] = defaultdict(list)
     for idx, gr in enumerate(gate_rows):
         by_family[(str(gr["candidate"]), str(gr["baseline_tier"]))].append(idx)
 
     for (_cand, _tier), idxs in by_family.items():
         m = len(idxs)
-        sorted_idxs = sorted(idxs, key=lambda i: float(gate_rows[i]["p_conj_raw"]))
+        sorted_idxs = sorted(idxs, key=lambda i: float(gate_rows[i]["_p_conj_exact"]))
         running_max_adj = 0.0
         still_rejecting = True
         for rank, row_idx in enumerate(sorted_idxs):
-            raw_p = float(gate_rows[row_idx]["p_conj_raw"])
+            raw_p = float(gate_rows[row_idx]["_p_conj_exact"])
             adj_p = min(1.0, max(running_max_adj, raw_p * float(m - rank)))
             running_max_adj = adj_p
+            gate_rows[row_idx]["p_conj_raw"] = round(raw_p, 6)
             gate_rows[row_idx]["p_conj_holm"] = round(adj_p, 6)
             if still_rejecting and adj_p <= 0.025:
                 gate_rows[row_idx]["gate_g_holm"] = 1
             else:
                 still_rejecting = False
                 gate_rows[row_idx]["gate_g_holm"] = 0
+
+    for gr in gate_rows:
+        gr.pop("_p_conj_exact", None)
 
     return gate_rows
 
@@ -268,7 +282,10 @@ def main() -> int:
                             f"{eng}_open_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 0 60.0 {ch} {tid} {args.seeds} 100001\n"
                         )
                         tlines.append(
-                            f"{eng}_clos_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 1 60.0 {ch} {tid} {args.seeds} 100501\n"
+                            f"{eng}_clos60_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 1 60.0 {ch} {tid} {args.seeds} 100501\n"
+                        )
+                        tlines.append(
+                            f"{eng}_clos20_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 1 20.0 {ch} {tid} {args.seeds} 100901\n"
                         )
         tune_jobs.write_text("".join(tlines), encoding="utf-8")
         subprocess.run(
