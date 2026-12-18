@@ -731,7 +731,7 @@ inline void var_hash_remove(M2Decoder* dec, uint64_t seq, uint16_t v) noexcept {
     return kInvalidIdx;
 }
 
-inline void free_var_slot(M2Decoder* dec, uint16_t v) noexcept {
+CHEETAH_NOINLINE void free_var_slot(M2Decoder* dec, uint16_t v) noexcept {
     if (v >= dec->v_max) {
         return;
     }
@@ -844,10 +844,10 @@ inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch) noexcept 
     dec->stats = M2DecCounters{};
 }
 
-void unlink_pivot_row(M2Decoder* dec,
-                      uint32_t p,
-                      bool pin_for_delivery,
-                      bool gc_unreferenced_free) noexcept {
+CHEETAH_NOINLINE void unlink_pivot_row(M2Decoder* dec,
+                                       uint32_t p,
+                                       bool pin_for_delivery,
+                                       bool gc_unreferenced_free) noexcept {
     PivotMeta& pm = dec->piv_meta[p];
     const uint16_t pv = pm.piv_var;
     uint32_t* prow = rref_row_ptr(dec, p);
@@ -892,7 +892,7 @@ void unlink_pivot_row(M2Decoder* dec,
     }
 }
 
-void sort_deliveries_by_seq(M2Decoder* dec) noexcept {
+CHEETAH_NOINLINE void sort_deliveries_by_seq(M2Decoder* dec) noexcept {
     for (uint32_t i = 1u; i < dec->delivery_count; ++i) {
         const DeliveryEntry key = dec->delivery_q[i];
         uint32_t j = i;
@@ -920,7 +920,7 @@ void enqueue_delivery(M2Decoder* dec,
     ++dec->stats.total_recovered;
 }
 
-inline void harvest_one_determined_pivot(M2Decoder* dec, uint32_t p) noexcept {
+CHEETAH_NOINLINE void harvest_one_determined_pivot(M2Decoder* dec, uint32_t p) noexcept {
     PivotMeta& pm = dec->piv_meta[p];
     if (pm.valid == 0u || pm.free_nnz != 0u) {
         return;
@@ -931,6 +931,19 @@ inline void harvest_one_determined_pivot(M2Decoder* dec, uint32_t p) noexcept {
     unlink_pivot_row(dec, p, /*pin_for_delivery=*/true, /*gc_unreferenced_free=*/false);
     free_var_slot(dec, pv);
     enqueue_delivery(dec, seq, DeliverySlotKind::PivotRhs, static_cast<uint16_t>(p));
+}
+
+CHEETAH_NOINLINE void harvest_determined_mask(M2Decoder* dec, const uint64_t* det_mask) noexcept {
+    const uint32_t uw = dec->u_words;
+    for (uint32_t ui = 0u; ui < uw; ++ui) {
+        uint64_t dm = det_mask[ui];
+        const uint32_t p_base = ui << 6u;
+        while (dm != 0u) {
+            const uint32_t p = p_base + ctz64_baseline(dm);
+            dm &= (dm - 1ULL);
+            harvest_one_determined_pivot(dec, p);
+        }
+    }
 }
 
 // ============================================================================
@@ -1568,7 +1581,10 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
     }
 
     // Compact remaining unpaired singles in-place inside rem_seqs / add_seqs and flush in <= 32 chunks.
-    auto flush_unpaired = [&](uint64_t* seq_arr, uint32_t total_n, uint64_t paired_mask) noexcept {
+    for (int side = 0; side < 2; ++side) {
+        uint64_t* const seq_arr = (side == 0) ? rem_seqs : add_seqs;
+        const uint32_t total_n = (side == 0) ? rem_cnt : add_cnt;
+        const uint64_t paired_mask = (side == 0) ? rem_paired : add_paired;
         const uint64_t valid_m = (total_n >= 64u) ? ~0ULL : ((uint64_t{1u} << total_n) - 1ULL);
         uint64_t um = (~paired_mask) & valid_m;
         uint32_t un = 0u;
@@ -1584,9 +1600,7 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
             }
             cache_apply_patch_chunk(dec, q_r, seq_arr + si, stg.single_ptrs, sn);
         }
-    };
-    flush_unpaired(rem_seqs, rem_cnt, rem_paired);
-    flush_unpaired(add_seqs, add_cnt, add_paired);
+    }
     dec->cache_lo = win_start;
     dec->cache_hi = win_end;
 }
@@ -2506,15 +2520,7 @@ CHEETAH_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     }
 
     if (any_det) {
-        for (uint32_t ui = 0u; ui < u_words; ++ui) {
-            uint64_t dm = det_mask[ui];
-            const uint32_t p_base = ui << 6u;
-            while (dm != 0u) {
-                const uint32_t p = p_base + ctz64_baseline(dm);
-                dm &= (dm - 1ULL);
-                harvest_one_determined_pivot(dec, static_cast<uint16_t>(p));
-            }
-        }
+        harvest_determined_mask(dec, det_mask);
     }
 
     if (nnz_free == 1u) {
@@ -3747,15 +3753,7 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
             ring_store_if_not_older(dec, seq, data);
             free_var_slot(dec, v);
             if (any_det) {
-                for (uint32_t ui = 0u; ui < dec->u_words; ++ui) {
-                    uint64_t dm = det_mask[ui];
-                    const uint32_t p_base = ui << 6u;
-                    while (dm != 0u) {
-                        const uint32_t p = p_base + ctz64_baseline(dm);
-                        dm &= (dm - 1ULL);
-                        harvest_one_determined_pivot(dec, static_cast<uint16_t>(p));
-                    }
-                }
+                harvest_determined_mask(dec, det_mask);
             }
             if (dec->delivery_count > 1u) {
                 sort_deliveries_by_seq(dec);
@@ -4389,15 +4387,7 @@ uint32_t m2_decoder_project_expired(M2Decoder* dec) noexcept {
         }
 
         if (any_det) {
-            for (uint32_t ui = 0u; ui < u_words; ++ui) {
-                uint64_t dm = det_mask[ui];
-                const uint32_t p_base = ui << 6u;
-                while (dm != 0u) {
-                    const uint32_t q = p_base + ctz64_baseline(dm);
-                    dm &= (dm - 1ULL);
-                    harvest_one_determined_pivot(dec, static_cast<uint16_t>(q));
-                }
-            }
+            harvest_determined_mask(dec, det_mask);
         }
     }
 

@@ -2083,229 +2083,117 @@ static inline void impl_stream_r4_fold_class_gf8(uint8_t* class_base, uint32_t d
     const uint32_t d_lim = (d < 8u) ? d : 8u;
     using V = typename Ops::Vec;
 
-    // Specialized zero-spill in-register DFT for production d == 3 and d == 5!
-    if (d_lim == 5u) {
+    // Specialized zero-spill in-register Winograd/Rader reduced DFT for production d == 3 (4->1 mul) and d == 5 (16->5 mul)!
+    if (d_lim == 5u && ((rho_pows[1] ^ rho_pows[2] ^ rho_pows[3] ^ rho_pows[4]) == 1u)) {
         uint8_t* const c0 = class_base;
         uint8_t* const c1 = class_base + coded_bytes;
         uint8_t* const c2 = class_base + 2u * coded_bytes;
         uint8_t* const c3 = class_base + 3u * coded_bytes;
         uint8_t* const c4 = class_base + 4u * coded_bytes;
+        const uint8_t kA = static_cast<uint8_t>(rho_pows[1] ^ rho_pows[4]);
+        const uint8_t kB = rho_pows[2];
+        const uint8_t kC = static_cast<uint8_t>(rho_pows[1] ^ rho_pows[2]);
+        const uint8_t kD = static_cast<uint8_t>(rho_pows[4] ^ rho_pows[2]);
 
         size_t off = 0u;
         if constexpr (Ops::kLargeRegFile) {
-            // 32-reg ISAs (AVX-512, NEON): hoist all 4 LUT pairs (19/32 regs -> 0 spills!).
-            const auto lr1 = lut_of<Ops>(rho_pows[1]);
-            const auto lr2 = lut_of<Ops>(rho_pows[2]);
-            const auto lr3 = lut_of<Ops>(rho_pows[3]);
-            const auto lr4 = lut_of<Ops>(rho_pows[4]);
+            // 32-reg ISAs (AVX-512, NEON): hoist all 4 LUT pairs (<= 16/32 regs live -> 0 spills at -O2 & -O3!).
+            const auto lA = lut_of<Ops>(kA);
+            const auto lB = lut_of<Ops>(kB);
+            const auto lC = lut_of<Ops>(kC);
+            const auto lD = lut_of<Ops>(kD);
             for (; off + Ops::kW <= coded_bytes; off += Ops::kW) {
                 const V x0 = Ops::loadu(c0 + off);
-                V f0 = x0, f1 = x0, f2 = x0, f3 = x0, f4 = x0;
-                {
-                    const V x1 = Ops::loadu(c1 + off);
-                    const auto s = Ops::split(x1);
-                    f0 = Ops::vxor(f0, x1);
-                    f1 = Ops::madd_split(f1, s, lr1);
-                    f2 = Ops::madd_split(f2, s, lr2);
-                    f3 = Ops::madd_split(f3, s, lr3);
-                    f4 = Ops::madd_split(f4, s, lr4);
-                }
-                {
-                    const V x2 = Ops::loadu(c2 + off);
-                    const auto s = Ops::split(x2);
-                    f0 = Ops::vxor(f0, x2);
-                    f1 = Ops::madd_split(f1, s, lr2);
-                    f2 = Ops::madd_split(f2, s, lr4);
-                    f3 = Ops::madd_split(f3, s, lr1);
-                    f4 = Ops::madd_split(f4, s, lr3);
-                }
-                {
-                    const V x3 = Ops::loadu(c3 + off);
-                    const auto s = Ops::split(x3);
-                    f0 = Ops::vxor(f0, x3);
-                    f1 = Ops::madd_split(f1, s, lr3);
-                    f2 = Ops::madd_split(f2, s, lr1);
-                    f3 = Ops::madd_split(f3, s, lr4);
-                    f4 = Ops::madd_split(f4, s, lr2);
-                }
-                {
-                    const V x4 = Ops::loadu(c4 + off);
-                    const auto s = Ops::split(x4);
-                    f0 = Ops::vxor(f0, x4);
-                    f1 = Ops::madd_split(f1, s, lr4);
-                    f2 = Ops::madd_split(f2, s, lr3);
-                    f3 = Ops::madd_split(f3, s, lr2);
-                    f4 = Ops::madd_split(f4, s, lr1);
-                }
-                Ops::storeu(c0 + off, f0);
+                const V x1 = Ops::loadu(c1 + off);
+                const V x2 = Ops::loadu(c2 + off);
+                const V x3 = Ops::loadu(c3 + off);
+                const V x4 = Ops::loadu(c4 + off);
+                const V u1 = Ops::vxor(x1, x4);
+                const V u2 = Ops::vxor(x2, x3);
+                const V w = Ops::vxor(u1, u2);
+                Ops::storeu(c0 + off, Ops::vxor(x0, w));
+                const auto sw = Ops::split(w);
+                const V p0 = Ops::mul_split(sw, lA);
+                V t1 = Ops::madd_split(x0, sw, lB);
+                t1 = Ops::madd_split(t1, Ops::split(Ops::vxor(x3, x4)), lA);
+                const V f1 = Ops::madd_split(Ops::vxor(t1, x3), Ops::split(u1), lC);
+                const V f2 = Ops::madd_split(Ops::vxor(t1, x4), Ops::split(u2), lD);
                 Ops::storeu(c1 + off, f1);
                 Ops::storeu(c2 + off, f2);
-                Ops::storeu(c3 + off, f3);
-                Ops::storeu(c4 + off, f4);
+                Ops::storeu(c3 + off, Ops::vxor3(f2, p0, u1));
+                Ops::storeu(c4 + off, Ops::vxor3(f1, p0, u2));
             }
             if constexpr (Ops::kHasMaskedTail) {
                 if (off < coded_bytes) {
                     const auto mk = Ops::tail_mask(coded_bytes - off);
                     const V x0 = Ops::maskz_loadu(mk, c0 + off);
-                    V f0 = x0, f1 = x0, f2 = x0, f3 = x0, f4 = x0;
-                    {
-                        const V x1 = Ops::maskz_loadu(mk, c1 + off);
-                        const auto s = Ops::split(x1);
-                        f0 = Ops::vxor(f0, x1);
-                        f1 = Ops::madd_split(f1, s, lr1);
-                        f2 = Ops::madd_split(f2, s, lr2);
-                        f3 = Ops::madd_split(f3, s, lr3);
-                        f4 = Ops::madd_split(f4, s, lr4);
-                    }
-                    {
-                        const V x2 = Ops::maskz_loadu(mk, c2 + off);
-                        const auto s = Ops::split(x2);
-                        f0 = Ops::vxor(f0, x2);
-                        f1 = Ops::madd_split(f1, s, lr2);
-                        f2 = Ops::madd_split(f2, s, lr4);
-                        f3 = Ops::madd_split(f3, s, lr1);
-                        f4 = Ops::madd_split(f4, s, lr3);
-                    }
-                    {
-                        const V x3 = Ops::maskz_loadu(mk, c3 + off);
-                        const auto s = Ops::split(x3);
-                        f0 = Ops::vxor(f0, x3);
-                        f1 = Ops::madd_split(f1, s, lr3);
-                        f2 = Ops::madd_split(f2, s, lr1);
-                        f3 = Ops::madd_split(f3, s, lr4);
-                        f4 = Ops::madd_split(f4, s, lr2);
-                    }
-                    {
-                        const V x4 = Ops::maskz_loadu(mk, c4 + off);
-                        const auto s = Ops::split(x4);
-                        f0 = Ops::vxor(f0, x4);
-                        f1 = Ops::madd_split(f1, s, lr4);
-                        f2 = Ops::madd_split(f2, s, lr3);
-                        f3 = Ops::madd_split(f3, s, lr2);
-                        f4 = Ops::madd_split(f4, s, lr1);
-                    }
-                    Ops::mask_storeu(c0 + off, mk, f0);
+                    const V x1 = Ops::maskz_loadu(mk, c1 + off);
+                    const V x2 = Ops::maskz_loadu(mk, c2 + off);
+                    const V x3 = Ops::maskz_loadu(mk, c3 + off);
+                    const V x4 = Ops::maskz_loadu(mk, c4 + off);
+                    const V u1 = Ops::vxor(x1, x4);
+                    const V u2 = Ops::vxor(x2, x3);
+                    const V w = Ops::vxor(u1, u2);
+                    Ops::mask_storeu(c0 + off, mk, Ops::vxor(x0, w));
+                    const auto sw = Ops::split(w);
+                    const V p0 = Ops::mul_split(sw, lA);
+                    V t1 = Ops::madd_split(x0, sw, lB);
+                    t1 = Ops::madd_split(t1, Ops::split(Ops::vxor(x3, x4)), lA);
+                    const V f1 = Ops::madd_split(Ops::vxor(t1, x3), Ops::split(u1), lC);
+                    const V f2 = Ops::madd_split(Ops::vxor(t1, x4), Ops::split(u2), lD);
                     Ops::mask_storeu(c1 + off, mk, f1);
                     Ops::mask_storeu(c2 + off, mk, f2);
-                    Ops::mask_storeu(c3 + off, mk, f3);
-                    Ops::mask_storeu(c4 + off, mk, f4);
+                    Ops::mask_storeu(c3 + off, mk, Ops::vxor3(f2, p0, u1));
+                    Ops::mask_storeu(c4 + off, mk, Ops::vxor3(f1, p0, u2));
                 }
                 return;
             }
         } else {
-            // 16-reg ISAs (AVX2, SSSE3): L1D-hot 256B strip split into 2 LUT-pair passes
-            // Pass 1 hoists (lr1, lr2) = 4 regs across f0..f4 (14/16 regs, 0 spills!),
-            // Pass 2 hoists (lr3, lr4) = 4 regs across f1..f4 (13/16 regs, 0 spills!).
-            static constexpr size_t kStrip = 256u;
-            alignas(64) uint8_t t0[kStrip];
-            alignas(64) uint8_t t1[kStrip];
-            alignas(64) uint8_t t2[kStrip];
-            alignas(64) uint8_t t3[kStrip];
-            alignas(64) uint8_t t4[kStrip];
-            for (; off + Ops::kW <= coded_bytes; ) {
-                const size_t avail = coded_bytes - off;
-                const size_t strip_bytes = ((avail > kStrip ? kStrip : avail) / Ops::kW) * Ops::kW;
-                {
-                    const auto lr1 = lut_of<Ops>(rho_pows[1]);
-                    const auto lr2 = lut_of<Ops>(rho_pows[2]);
-                    for (size_t j = 0u; j < strip_bytes; j += Ops::kW) {
-                        const size_t p = off + j;
-                        const V x0 = Ops::loadu(c0 + p);
-                        V f0 = x0, f1 = x0, f2 = x0, f3 = x0, f4 = x0;
-                        {
-                            const V x1 = Ops::loadu(c1 + p);
-                            const auto s = Ops::split(x1);
-                            f0 = Ops::vxor(f0, x1);
-                            f1 = Ops::madd_split(f1, s, lr1);
-                            f2 = Ops::madd_split(f2, s, lr2);
-                        }
-                        {
-                            const V x2 = Ops::loadu(c2 + p);
-                            const auto s = Ops::split(x2);
-                            f0 = Ops::vxor(f0, x2);
-                            f1 = Ops::madd_split(f1, s, lr2);
-                            f3 = Ops::madd_split(f3, s, lr1);
-                        }
-                        {
-                            const V x3 = Ops::loadu(c3 + p);
-                            const auto s = Ops::split(x3);
-                            f0 = Ops::vxor(f0, x3);
-                            f2 = Ops::madd_split(f2, s, lr1);
-                            f4 = Ops::madd_split(f4, s, lr2);
-                        }
-                        {
-                            const V x4 = Ops::loadu(c4 + p);
-                            const auto s = Ops::split(x4);
-                            f0 = Ops::vxor(f0, x4);
-                            f3 = Ops::madd_split(f3, s, lr2);
-                            f4 = Ops::madd_split(f4, s, lr1);
-                        }
-                        Ops::storeu(t0 + j, f0);
-                        Ops::storeu(t1 + j, f1);
-                        Ops::storeu(t2 + j, f2);
-                        Ops::storeu(t3 + j, f3);
-                        Ops::storeu(t4 + j, f4);
-                    }
-                }
-                {
-                    const auto lr3 = lut_of<Ops>(rho_pows[3]);
-                    const auto lr4 = lut_of<Ops>(rho_pows[4]);
-                    for (size_t j = 0u; j < strip_bytes; j += Ops::kW) {
-                        const size_t p = off + j;
-                        V f1 = Ops::loadu(t1 + j);
-                        V f2 = Ops::loadu(t2 + j);
-                        V f3 = Ops::loadu(t3 + j);
-                        V f4 = Ops::loadu(t4 + j);
-                        {
-                            const auto s = Ops::split(Ops::loadu(c1 + p));
-                            f3 = Ops::madd_split(f3, s, lr3);
-                            f4 = Ops::madd_split(f4, s, lr4);
-                        }
-                        {
-                            const auto s = Ops::split(Ops::loadu(c2 + p));
-                            f2 = Ops::madd_split(f2, s, lr4);
-                            f4 = Ops::madd_split(f4, s, lr3);
-                        }
-                        {
-                            const auto s = Ops::split(Ops::loadu(c3 + p));
-                            f1 = Ops::madd_split(f1, s, lr3);
-                            f3 = Ops::madd_split(f3, s, lr4);
-                        }
-                        {
-                            const auto s = Ops::split(Ops::loadu(c4 + p));
-                            f1 = Ops::madd_split(f1, s, lr4);
-                            f2 = Ops::madd_split(f2, s, lr3);
-                        }
-                        Ops::storeu(c0 + p, Ops::loadu(t0 + j));
-                        Ops::storeu(c1 + p, f1);
-                        Ops::storeu(c2 + p, f2);
-                        Ops::storeu(c3 + p, f3);
-                        Ops::storeu(c4 + p, f4);
-                    }
-                }
-                off += strip_bytes;
+            // 16-reg ISAs (AVX2, SSSE3): single-pass zero-stack-buffer reduced DFT!
+            // Hoists only lA (2 regs), streaming lB/lC/lD from L1D-hot kNibble (<= 11/16 regs live -> 0 spills, 0B stack!).
+            const auto lA = lut_of<Ops>(kA);
+            for (; off + Ops::kW <= coded_bytes; off += Ops::kW) {
+                const V x0 = Ops::loadu(c0 + off);
+                const V x1 = Ops::loadu(c1 + off);
+                const V x2 = Ops::loadu(c2 + off);
+                const V x3 = Ops::loadu(c3 + off);
+                const V x4 = Ops::loadu(c4 + off);
+                const V u1 = Ops::vxor(x1, x4);
+                const V u2 = Ops::vxor(x2, x3);
+                const V w = Ops::vxor(u1, u2);
+                Ops::storeu(c0 + off, Ops::vxor(x0, w));
+                const auto sw = Ops::split(w);
+                const V p0 = Ops::mul_split(sw, lA);
+                V t1 = Ops::madd_split(x0, sw, lut_of<Ops>(kB));
+                t1 = Ops::madd_split(t1, Ops::split(Ops::vxor(x3, x4)), lA);
+                const V f1 = Ops::madd_split(Ops::vxor(t1, x3), Ops::split(u1), lut_of<Ops>(kC));
+                const V f2 = Ops::madd_split(Ops::vxor(t1, x4), Ops::split(u2), lut_of<Ops>(kD));
+                Ops::storeu(c1 + off, f1);
+                Ops::storeu(c2 + off, f2);
+                Ops::storeu(c3 + off, Ops::vxor3(f2, p0, u1));
+                Ops::storeu(c4 + off, Ops::vxor3(f1, p0, u2));
             }
         }
         for (; off < coded_bytes; ++off) {
-            uint8_t x[5];
-            for (uint32_t k = 0u; k < 5u; ++k) x[k] = class_base[k * coded_bytes + off];
-            for (uint32_t h = 0u; h < 5u; ++h) {
-                uint8_t fh = x[0];
-                uint32_t hk = h;
-                for (uint32_t k = 1u; k < 5u; ++k) {
-                    fh = static_cast<uint8_t>(fh ^ ((hk == 0u) ? x[k] : gf8_mul_rt(x[k], rho_pows[hk])));
-                    hk += h;
-                    if (hk >= 5u) hk -= 5u;
-                }
-                class_base[h * coded_bytes + off] = fh;
-            }
+            const uint8_t x0 = c0[off], x1 = c1[off], x2 = c2[off], x3 = c3[off], x4 = c4[off];
+            const uint8_t u1 = static_cast<uint8_t>(x1 ^ x4);
+            const uint8_t u2 = static_cast<uint8_t>(x2 ^ x3);
+            const uint8_t w = static_cast<uint8_t>(u1 ^ u2);
+            const uint8_t p0 = gf8_mul_rt(w, kA);
+            const uint8_t t1 = static_cast<uint8_t>(x0 ^ gf8_mul_rt(w, kB) ^ gf8_mul_rt(static_cast<uint8_t>(x3 ^ x4), kA));
+            const uint8_t f1 = static_cast<uint8_t>(t1 ^ x3 ^ gf8_mul_rt(u1, kC));
+            const uint8_t f2 = static_cast<uint8_t>(t1 ^ x4 ^ gf8_mul_rt(u2, kD));
+            c0[off] = static_cast<uint8_t>(x0 ^ w);
+            c1[off] = f1;
+            c2[off] = f2;
+            c3[off] = static_cast<uint8_t>(f2 ^ p0 ^ u1);
+            c4[off] = static_cast<uint8_t>(f1 ^ p0 ^ u2);
         }
         return;
     }
 
-    if (d_lim == 3u) {
+    if (d_lim == 3u && ((rho_pows[1] ^ rho_pows[2]) == 1u)) {
         const auto lr1 = lut_of<Ops>(rho_pows[1]);
-        const auto lr2 = lut_of<Ops>(rho_pows[2]);
         uint8_t* const c0 = class_base;
         uint8_t* const c1 = class_base + coded_bytes;
         uint8_t* const c2 = class_base + 2u * coded_bytes;
@@ -2314,11 +2202,11 @@ static inline void impl_stream_r4_fold_class_gf8(uint8_t* class_base, uint32_t d
             const V x0 = Ops::loadu(c0 + off);
             const V x1 = Ops::loadu(c1 + off);
             const V x2 = Ops::loadu(c2 + off);
-            const auto s1 = Ops::split(x1);
-            const auto s2 = Ops::split(x2);
-            Ops::storeu(c0 + off, Ops::vxor3(x0, x1, x2));
-            Ops::storeu(c1 + off, Ops::madd_split(Ops::madd_split(x0, s1, lr1), s2, lr2));
-            Ops::storeu(c2 + off, Ops::madd_split(Ops::madd_split(x0, s1, lr2), s2, lr1));
+            const V u = Ops::vxor(x1, x2);
+            const V f1 = Ops::madd_split(Ops::vxor(x0, x2), Ops::split(u), lr1);
+            Ops::storeu(c0 + off, Ops::vxor(x0, u));
+            Ops::storeu(c1 + off, f1);
+            Ops::storeu(c2 + off, Ops::vxor(f1, u));
         }
         if constexpr (Ops::kHasMaskedTail) {
             if (off < coded_bytes) {
@@ -2326,24 +2214,26 @@ static inline void impl_stream_r4_fold_class_gf8(uint8_t* class_base, uint32_t d
                 const V x0 = Ops::maskz_loadu(mk, c0 + off);
                 const V x1 = Ops::maskz_loadu(mk, c1 + off);
                 const V x2 = Ops::maskz_loadu(mk, c2 + off);
-                const auto s1 = Ops::split(x1);
-                const auto s2 = Ops::split(x2);
-                Ops::mask_storeu(c0 + off, mk, Ops::vxor3(x0, x1, x2));
-                Ops::mask_storeu(c1 + off, mk, Ops::madd_split(Ops::madd_split(x0, s1, lr1), s2, lr2));
-                Ops::mask_storeu(c2 + off, mk, Ops::madd_split(Ops::madd_split(x0, s1, lr2), s2, lr1));
+                const V u = Ops::vxor(x1, x2);
+                const V f1 = Ops::madd_split(Ops::vxor(x0, x2), Ops::split(u), lr1);
+                Ops::mask_storeu(c0 + off, mk, Ops::vxor(x0, u));
+                Ops::mask_storeu(c1 + off, mk, f1);
+                Ops::mask_storeu(c2 + off, mk, Ops::vxor(f1, u));
             }
             return;
         }
         for (; off < coded_bytes; ++off) {
             const uint8_t x0 = c0[off], x1 = c1[off], x2 = c2[off];
-            c0[off] = static_cast<uint8_t>(x0 ^ x1 ^ x2);
-            c1[off] = static_cast<uint8_t>(x0 ^ gf8_mul_rt(x1, rho_pows[1]) ^ gf8_mul_rt(x2, rho_pows[2]));
-            c2[off] = static_cast<uint8_t>(x0 ^ gf8_mul_rt(x1, rho_pows[2]) ^ gf8_mul_rt(x2, rho_pows[1]));
+            const uint8_t u = static_cast<uint8_t>(x1 ^ x2);
+            const uint8_t f1 = static_cast<uint8_t>(x0 ^ x2 ^ gf8_mul_rt(u, rho_pows[1]));
+            c0[off] = static_cast<uint8_t>(x0 ^ u);
+            c1[off] = f1;
+            c2[off] = static_cast<uint8_t>(f1 ^ u);
         }
         return;
     }
 
-    // Generic fallback for any other d in {2, 4, 6, 7, 8}
+    // Generic fallback for any other d <= 8 (or synthetic non-root-of-unity test inputs)
     impl_stream_r4_fold_class_gf8_generic<Ops>(class_base, d_lim, rho_pows, coded_bytes);
 }
 

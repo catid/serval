@@ -1639,6 +1639,89 @@ void stream_r4_fold_class_gf8_avx2_gfni(uint8_t* class_base,
     if (d <= 1u || coded_bytes == 0u) return;
     if (d > 8u) d = 8u;
 
+    if (d == 5u && ((rho_pows[1] ^ rho_pows[2] ^ rho_pows[3] ^ rho_pows[4]) == 1u)) {
+        uint8_t* const b0 = class_base + 0u * coded_bytes;
+        uint8_t* const b1 = class_base + 1u * coded_bytes;
+        uint8_t* const b2 = class_base + 2u * coded_bytes;
+        uint8_t* const b3 = class_base + 3u * coded_bytes;
+        uint8_t* const b4 = class_base + 4u * coded_bytes;
+        const uint8_t kA = static_cast<uint8_t>(rho_pows[1] ^ rho_pows[4]);
+        const uint8_t kB = rho_pows[2];
+        const uint8_t kC = static_cast<uint8_t>(rho_pows[1] ^ rho_pows[2]);
+        const uint8_t kD = static_cast<uint8_t>(rho_pows[4] ^ rho_pows[2]);
+        const __m256i mA = bcast_mat256(kA);
+        const __m256i mB = bcast_mat256(kB);
+        const __m256i mC = bcast_mat256(kC);
+        const __m256i mD = bcast_mat256(kD);
+
+        size_t off = 0u;
+        for (; off + 32u <= coded_bytes; off += 32u) {
+            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
+            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + off));
+            const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b2 + off));
+            const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b3 + off));
+            const __m256i x4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b4 + off));
+            const __m256i u1 = _mm256_xor_si256(x1, x4);
+            const __m256i u2 = _mm256_xor_si256(x2, x3);
+            const __m256i w = _mm256_xor_si256(u1, u2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(b0 + off), _mm256_xor_si256(x0, w));
+            const __m256i p0 = gfmul256(w, mA);
+            const __m256i t1 = _mm256_xor_si256(
+                _mm256_xor_si256(x0, gfmul256(w, mB)),
+                gfmul256(_mm256_xor_si256(x3, x4), mA));
+            const __m256i f1 = _mm256_xor_si256(_mm256_xor_si256(t1, x3), gfmul256(u1, mC));
+            const __m256i f2 = _mm256_xor_si256(_mm256_xor_si256(t1, x4), gfmul256(u2, mD));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(b1 + off), f1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(b2 + off), f2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(b3 + off), _mm256_xor_si256(_mm256_xor_si256(f2, p0), u1));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(b4 + off), _mm256_xor_si256(_mm256_xor_si256(f1, p0), u2));
+        }
+        for (; off < coded_bytes; ++off) {
+            const uint8_t x0 = b0[off], x1 = b1[off], x2 = b2[off], x3 = b3[off], x4 = b4[off];
+            const uint8_t u1 = static_cast<uint8_t>(x1 ^ x4);
+            const uint8_t u2 = static_cast<uint8_t>(x2 ^ x3);
+            const uint8_t w = static_cast<uint8_t>(u1 ^ u2);
+            const uint8_t p0 = avx2_gfni_gf8_mul_rt(w, kA);
+            const uint8_t t1 = static_cast<uint8_t>(
+                x0 ^ avx2_gfni_gf8_mul_rt(w, kB) ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(x3 ^ x4), kA));
+            const uint8_t f1 = static_cast<uint8_t>(t1 ^ x3 ^ avx2_gfni_gf8_mul_rt(u1, kC));
+            const uint8_t f2 = static_cast<uint8_t>(t1 ^ x4 ^ avx2_gfni_gf8_mul_rt(u2, kD));
+            b0[off] = static_cast<uint8_t>(x0 ^ w);
+            b1[off] = f1;
+            b2[off] = f2;
+            b3[off] = static_cast<uint8_t>(f2 ^ p0 ^ u1);
+            b4[off] = static_cast<uint8_t>(f1 ^ p0 ^ u2);
+        }
+        return;
+    }
+
+    if (d == 3u && ((rho_pows[1] ^ rho_pows[2]) == 1u)) {
+        uint8_t* const b0 = class_base + 0u * coded_bytes;
+        uint8_t* const b1 = class_base + 1u * coded_bytes;
+        uint8_t* const b2 = class_base + 2u * coded_bytes;
+        const __m256i r1 = bcast_mat256(static_cast<uint8_t>(rho_pows[1]));
+        size_t off = 0u;
+        for (; off + 32u <= coded_bytes; off += 32u) {
+            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
+            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + off));
+            const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b2 + off));
+            const __m256i u = _mm256_xor_si256(x1, x2);
+            const __m256i f1 = _mm256_xor_si256(_mm256_xor_si256(x0, x2), gfmul256(u, r1));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(b0 + off), _mm256_xor_si256(x0, u));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(b1 + off), f1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(b2 + off), _mm256_xor_si256(f1, u));
+        }
+        for (; off < coded_bytes; ++off) {
+            const uint8_t x0 = b0[off], x1 = b1[off], x2 = b2[off];
+            const uint8_t u = static_cast<uint8_t>(x1 ^ x2);
+            const uint8_t f1 = static_cast<uint8_t>(x0 ^ x2 ^ avx2_gfni_gf8_mul_rt(u, rho_pows[1]));
+            b0[off] = static_cast<uint8_t>(x0 ^ u);
+            b1[off] = f1;
+            b2[off] = static_cast<uint8_t>(f1 ^ u);
+        }
+        return;
+    }
+
     __m256i rv[8];
     for (uint32_t k = 0u; k < d; ++k) {
         rv[k] = bcast_mat256(static_cast<uint8_t>(rho_pows[k]));

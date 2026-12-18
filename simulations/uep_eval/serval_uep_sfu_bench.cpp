@@ -241,7 +241,7 @@ struct StreamInstance {
     uint64_t epoch = 0u;
     std::vector<PreEncodedCohort> pre_cohorts;
 
-    void init(const EngineSpec& spec, uint64_t ep) {
+    void init(const EngineSpec& spec, uint64_t ep, uint32_t forced_isa = SERVAL_V2_ISA_AUTO) {
         epoch = ep;
         serval_v2_options_t eo{}, do_opts{};
         if (serval_stream_v2_config_default(&eo, spec.profile) != SERVAL_STATUS_OK ||
@@ -253,6 +253,7 @@ struct StreamInstance {
         eo.role = SERVAL_V2_ROLE_ENCODER;
         eo.w = 128u;
         eo.packet_bytes = max_pkt_b;
+        eo.isa = forced_isa;
         eo.coding_law = spec.law;
         eo.attempt = spec.attempt;
         eo.flags = spec.flags;
@@ -448,10 +449,15 @@ int main(int argc, char** argv) {
     std::string out_csv = "r4_stage1_sfu_multistream.csv";
     int base_cpu = 32;
     uint32_t paired_rounds = 21u;
+    bool multi_isa_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--out-csv" && i + 1 < argc) out_csv = argv[++i];
+        else if (a == "--multi-isa-sr-ab" && i + 1 < argc) {
+            out_csv = argv[++i];
+            multi_isa_mode = true;
+        }
         else if (a == "--base-cpu" && i + 1 < argc) base_cpu = std::stoi(argv[++i]);
         else if (a == "--rounds" && i + 1 < argc) paired_rounds = static_cast<uint32_t>(std::stoul(argv[++i]));
     }
@@ -460,8 +466,28 @@ int main(int argc, char** argv) {
     const uint32_t max_t = static_cast<uint32_t>(std::min<size_t>(16u, cpus.size()));
     PersistentPinnedPool pool(std::vector<int>(cpus.begin(), cpus.begin() + max_t));
 
-    std::printf("[SFU Bench] Pinned %u persistent workers starting at CPU %d (ISA=%s, rounds=%u, sha=%s)\n",
-                max_t, cpus[0], serval_active_isa_name(), paired_rounds, SERVAL_GIT_SHA);
+    std::printf("[SFU Bench] Pinned %u persistent workers starting at CPU %d (host_ISA=%s, multi_isa=%d, rounds=%u, sha=%s)\n",
+                max_t, cpus[0], serval_active_isa_name(), multi_isa_mode ? 1 : 0, paired_rounds, SERVAL_GIT_SHA);
+
+    struct IsaEntry {
+        uint32_t code;
+        const char* name;
+    };
+    std::vector<IsaEntry> isa_list;
+    if (multi_isa_mode) {
+        // Multi-ISA Jeff Reid Self-Reciprocal (`R4_SR`/`R6_SR`, Correspondence with Jeff Reid <jeffareid@jeffareid.net>)
+        // vs Cauchy / Tower-Field A/B across all x86-64 dispatch tiers!
+        isa_list = {
+            {SERVAL_ISA_AVX512_GFNI, "Avx512Gfni"},
+            {SERVAL_ISA_AVX512,      "Avx512"},
+            {SERVAL_ISA_AVX2_GFNI,   "Avx2Gfni"},
+            {SERVAL_ISA_AVX2,        "Avx2"},
+            {SERVAL_ISA_SSSE3,       "Ssse3"},
+            {SERVAL_ISA_SCALAR,      "Scalar"},
+        };
+    } else {
+        isa_list = {{SERVAL_V2_ISA_AUTO, serval_active_isa_name()}};
+    }
 
     struct CacheRegime {
         const char* name;
@@ -487,6 +513,7 @@ int main(int argc, char** argv) {
         scratches[tid]->init_payloads(tid);
     });
 
+    for (const auto& isa_ent : isa_list) {
     // Measure 1T unperturbed latency (p50/p95/p99/p99.9 us/cohort) for each (engine, op, cache_regime)
     double lat_p50[kNumEngines][3][3]{};
     double lat_p95[kNumEngines][3][3]{};
@@ -494,6 +521,7 @@ int main(int argc, char** argv) {
     double lat_p999[kNumEngines][3][3]{};
 
     for (size_t cr_i = 0u; cr_i < 3u; ++cr_i) {
+        if (multi_isa_mode && cr_i == 1u) continue;  // L1_L2_warm & Cold_SFU_32x quadrants across all 6 ISAs
         const auto& cr = cache_regimes[cr_i];
 
         // Pre-compute media bytes per cohort for each engine
@@ -521,18 +549,19 @@ int main(int argc, char** argv) {
                 ws.streams.reserve(cr.streams_per_thread);
                 for (uint32_t s = 0u; s < cr.streams_per_thread; ++s) {
                     auto inst = std::make_unique<StreamInstance>();
-                    inst->init(sp, 0x770000ULL + ei * 1000u + s);
+                    inst->init(sp, 0x770000ULL + ei * 1000u + s, isa_ent.code);
                     ws.streams.push_back(std::move(inst));
                 }
                 enc_ws_b[ei] = ws.streams[0]->enc_ws_b;
                 dec_ws_b[ei] = ws.streams[0]->dec_ws_b;
             });
 
+            const uint32_t lat_iters = (isa_ent.code == SERVAL_ISA_SCALAR) ? 64u : 256u;
             for (int op = 0; op < 3; ++op) {
-                std::vector<double> lats(256u, 0.0);
+                std::vector<double> lats(lat_iters, 0.0);
                 (void)pool.run_timed(1u, [&](uint32_t tid) {
                     auto& ws = *scratches[tid];
-                    const uint32_t per_s = (256u + cr.streams_per_thread - 1u) / cr.streams_per_thread;
+                    const uint32_t per_s = (lat_iters + cr.streams_per_thread - 1u) / cr.streams_per_thread;
                     for (auto& st : ws.streams) {
                         st->reset();
                         if (op == 1) {
@@ -546,7 +575,7 @@ int main(int argc, char** argv) {
                             st->reset();
                         }
                     }
-                    for (uint32_t it = 0u; it < 256u; ++it) {
+                    for (uint32_t it = 0u; it < lat_iters; ++it) {
                         auto& st = *ws.streams[it % cr.streams_per_thread];
                         const uint32_t pidx = it / cr.streams_per_thread;
                         const auto s0 = std::chrono::steady_clock::now();
@@ -566,12 +595,13 @@ int main(int argc, char** argv) {
         // 2. Multi-Thread Scaling Sweep across T in {1, 2, 4, 8, 16} with Randomized Paired Interleaving!
         for (uint32_t tc : thread_counts) {
             if (tc > max_t) continue;
+            if (multi_isa_mode && tc != 1u && tc != 8u) continue;
             // Focus full T-sweep on L1_L2_warm & Cold_SFU_32x, and {1T, 16T} on LLC_warm_8x to keep runtime tight & exact
-            if (cr_i == 1u && tc != 1u && tc != 16u) continue;
+            if (!multi_isa_mode && cr_i == 1u && tc != 1u && tc != 16u) continue;
 
             for (int op = 0; op < 3; ++op) {
-                // Only run Encode + SFU_Relay across all T, and Decode-only at {1T, 16T} (since Decode-only requires pre-encoded ring)
-                if (op == 1 && tc != 1u && tc != 16u) continue;
+                // Only run Encode + SFU_Relay across all T, and Decode-only at {1T, 8T/16T}
+                if (!multi_isa_mode && op == 1 && tc != 1u && tc != 16u) continue;
 
                 std::vector<double> offered_samples[kNumEngines];
                 std::vector<double> wire_samples[kNumEngines];
@@ -581,8 +611,10 @@ int main(int argc, char** argv) {
                 std::vector<std::vector<std::vector<std::unique_ptr<StreamInstance>>>> worker_eng_streams(tc);
                 for (auto& we : worker_eng_streams) we.resize(kNumEngines);
 
+                const uint32_t eff_cohorts =
+                    (isa_ent.code == SERVAL_ISA_SCALAR) ? 24u : cr.cohorts_per_round;
                 const uint32_t per_stream_cohorts =
-                    (cr.cohorts_per_round + cr.streams_per_thread - 1u) / cr.streams_per_thread;
+                    (eff_cohorts + cr.streams_per_thread - 1u) / cr.streams_per_thread;
 
                 (void)pool.run_timed(tc, [&](uint32_t tid) {
                     auto& ws = *scratches[tid];
@@ -590,7 +622,7 @@ int main(int argc, char** argv) {
                         worker_eng_streams[tid][ei].reserve(cr.streams_per_thread);
                         for (uint32_t s = 0u; s < cr.streams_per_thread; ++s) {
                             auto inst = std::make_unique<StreamInstance>();
-                            inst->init(kEngines[ei], 0x990000ULL + tid * 10000u + ei * 100u + s);
+                            inst->init(kEngines[ei], 0x990000ULL + tid * 10000u + ei * 100u + s, isa_ent.code);
                             if (op == 1) {
                                 inst->pre_cohorts.resize(per_stream_cohorts);
                                 for (uint32_t c = 0u; c < per_stream_cohorts; ++c) {
@@ -636,7 +668,7 @@ int main(int argc, char** argv) {
                             for (auto& st : worker_eng_streams[tid][ei]) st->reset();
                         });
 
-                        const uint32_t cohorts_to_run = cr.cohorts_per_round;
+                        const uint32_t cohorts_to_run = eff_cohorts;
                         const double sec = pool.run_timed(tc, [&](uint32_t tid) {
                             auto& ws = *scratches[tid];
                             for (uint32_t it = 0u; it < cohorts_to_run; ++it) {
@@ -669,10 +701,11 @@ int main(int argc, char** argv) {
                         << med_off << "," << ci_off << "," << (med_off * rec_frac) << "," << med_wire << ","
                         << lat_p50[ei][op][cr_i] << "," << lat_p95[ei][op][cr_i] << ","
                         << lat_p99[ei][op][cr_i] << "," << lat_p999[ei][op][cr_i] << ","
-                        << total_verified[ei] << "," << serval_active_isa_name() << "," << SERVAL_GIT_SHA << "\n";
+                        << total_verified[ei] << "," << isa_ent.name << "," << SERVAL_GIT_SHA << "\n";
                 }
             }
         }
+    }
     }
 
     std::printf("[SFU Bench] Complete! Wrote %s\n", out_csv.c_str());
