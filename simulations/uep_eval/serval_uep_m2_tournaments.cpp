@@ -3445,8 +3445,8 @@ uint16_t compute_prod_uep_hdr_crc16(const uint8_t hdr14[14],
 }
 
 // Build a genuine 20 B production UEP repair wire packet (`16 B` canonical header + `4 B` body)
-// matching `uep_stream.cpp:1333-1433` (`0xB0 | sub_mode` with `sub_mode in {0:All, 1:Mask64, 2:Runs4, 3:AnchorMask48}`,
-// NEVER surrogate `0xB4/0xB5`!), and decode the exact canonical support mask accepted by production (`P1-6`).
+// matching `uep_stream.cpp` (`0xA0` GF32 family | `0x04/0x08` scope | `sub_mode in {0:All, 1:Mask64, 2:Runs4, 3:AnchorMask48}`),
+// and decode the exact canonical support mask accepted by production (`P1-6`).
 void build_canonical_prod_uep_pkt20(const Mask256& m,
                                     uint32_t avail,
                                     uint32_t coding_law,
@@ -3683,7 +3683,7 @@ void run_track_c_priority_map_tournament(
     (void)pool.run_timed(pool.max_workers(), [&](uint32_t) {
         volatile uint64_t sink = 0u;
 
-        // Allocate one real production UEP decoder per worker thread (`SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY`,
+        // Allocate one real production UEP decoder per worker thread (`SERVAL_V2_LAW_UEP_2TIER_EGS`,
         // `W=256`, `packet_bytes=64`) so EVERY desync header check runs through compiled `uep_decoder_add_repair`!
         serval_v2_options_t do_opts{}, eo_solve{}, do_solve{};
         if (serval_stream_v2_config_default(&do_opts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK) std::exit(1);

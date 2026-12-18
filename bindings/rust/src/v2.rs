@@ -148,31 +148,31 @@ pub enum UepDirective {
     /// Coding-law default tier schedule.
     #[default]
     Default,
-    /// Protect `High` (tier 0) packets only.
+    /// Protect `High` (tier 0) packets only (falls back to `H+M`, then `Full` if none active).
     HighOnly,
-    /// Protect `High` + `Mid` (tiers 0..=1) packets.
+    /// Protect `High` + `Mid` (tiers 0..=1) packets (falls back to `Full` if none active).
     HighMid,
     /// Protect `High` + `Mid` + `Low` (tiers 0..=2) full window.
     Full,
-    /// Scoped single latest contiguous `High` run.
+    /// Scoped single latest contiguous `High` run (falls back to `H+M`, then `Full` if none active).
     LatestHighRun,
-    /// Scoped `High` within `custom_span` and `qwire_cap`.
+    /// Scoped `High` within `custom_span` and `qwire_cap` (falls back to `H+M`, then `Full` if empty).
     ScopedHigh {
-        /// Active trailing window span (`1..=W`).
+        /// Trailing window span (`0` = full window `W`; otherwise `1..=W`).
         custom_span: u8,
         /// Optional wire-symbol cap (`0` = uncapped).
         qwire_cap: u16,
     },
-    /// Scoped `High` + `Mid` within `custom_span` and `qwire_cap`.
+    /// Scoped `High` + `Mid` within `custom_span` and `qwire_cap` (falls back to `Full` if empty).
     ScopedHighMid {
-        /// Active trailing window span (`1..=W`).
+        /// Trailing window span (`0` = full window `W`; otherwise `1..=W`).
         custom_span: u8,
         /// Optional wire-symbol cap (`0` = uncapped).
         qwire_cap: u16,
     },
     /// Scoped `Full` within `custom_span` and `qwire_cap`.
     ScopedFull {
-        /// Active trailing window span (`1..=W`).
+        /// Trailing window span (`0` = full window `W`; otherwise `1..=W`).
         custom_span: u8,
         /// Optional wire-symbol cap (`0` = uncapped).
         qwire_cap: u16,
@@ -724,8 +724,11 @@ impl StreamV2Decoder {
         let mut seq = 0u64;
         let mut tier_raw: sys::serval_uep_tier_t = 0;
         let mut written = 0usize;
+        // Keep a non-null pointer when `out` is empty so 0-byte T32/T64/UEP recoveries pop cleanly
+        // rather than triggering the C99 `out_data == NULL` non-consuming size probe.
+        let mut dummy = 0u8;
         let out_ptr = if out.is_empty() {
-            std::ptr::null_mut()
+            &mut dummy as *mut u8
         } else {
             out.as_mut_ptr()
         };

@@ -303,6 +303,15 @@ class TestServal(unittest.TestCase):
             for d in dropped:
                 self.assertEqual(got[d], pkts[d])
 
+        # S2-P2-1: Popping a 0-byte T32 recovery into a 0-capacity bytearray consumes it cleanly (not NULL probe).
+        with serval.StreamV2Encoder(opts) as e0, serval.StreamV2Decoder(opts) as d0:
+            e0.add_source(0, b"")
+            w0 = e0.emit_repair(0)
+            d0.add_repair(0, 0, w0)
+            res = d0.pop_recovered_into(bytearray())
+            self.assertEqual(res, (0, serval.UepTier.HIGH, 0))
+            self.assertIsNone(d0.pop_recovered())
+
     def test_lifecycle_hardening_copy_callback_concurrency_and_symbols(self) -> None:
         # L3: copy / deepcopy / pickle forbidden on all native handle wrappers
         cfg = serval.StreamConfig.default()
@@ -431,13 +440,20 @@ class TestServal(unittest.TestCase):
         d_reent = serval.StreamV2Decoder(t32_opts)
 
         class ReentrantClosingSeq:
-            def __int__(self) -> int:
+            def __init__(self) -> None:
+                self.closed_called = False
+
+            def __index__(self) -> int:
+                self.closed_called = True
                 d_reent.close()
                 return 0
 
+        rseq = ReentrantClosingSeq()
         with self.assertRaises(serval.ServalError) as ctx:
-            d_reent.add_source(ReentrantClosingSeq(), b"abc")  # type: ignore[arg-type]
+            d_reent.add_source(rseq, b"abc")  # type: ignore[arg-type]
         self.assertEqual(ctx.exception.status, serval.Status.INVALID_ARGUMENT)
+        self.assertTrue(rseq.closed_called)
+        self.assertIsNone(d_reent._raw)
 
         cfg = serval.StreamConfig.default()
         cfg.packet_bytes = 64
@@ -638,7 +654,8 @@ class TestServal(unittest.TestCase):
         )
         self.assertGreater(packed_max, 0)
 
-        # Option A: Non-UEP profiles fail closed when tier != HIGH (0)
+        # Option A + S2-P1-1: Non-UEP profiles fail closed when tier != HIGH (0) or UEP repair kwargs are passed,
+        # leaving encoder state unchanged; bool/float kwargs cannot bypass integer validation.
         for prof in (serval.WireProfile.V2_STREAM_R4, serval.WireProfile.V2_STREAM_T32):
             p_opts = serval.V2Options(prof, packet_bytes=64) if prof == serval.WireProfile.V2_STREAM_R4 else serval.V2Options(prof)
             with serval.StreamV2Encoder(p_opts) as pe, serval.StreamV2Decoder(p_opts) as pd:
@@ -651,6 +668,25 @@ class TestServal(unittest.TestCase):
                 with self.assertRaises(serval.ServalError) as st_err:
                     pd.uep_stats()
                 self.assertEqual(st_err.exception.status, serval.Status.INVALID_ARGUMENT)
+                pkt0 = make_packet(0, 64, 0x33)
+                pe.add_source(0, pkt0)
+                for bad_kw in (
+                    {"directive": serval.UepDirective.HIGH_ONLY},
+                    {"directive": serval.UepDirective.DEFAULT},
+                    {"custom_span": 4},
+                    {"qwire_cap": 32},
+                    {"custom_span": False},
+                    {"custom_span": 0.0},
+                    {"qwire_cap": False},
+                    {"qwire_cap": 0.0},
+                ):
+                    with self.assertRaises(serval.ServalError) as kw_err:
+                        pe.emit_repair(0, **bad_kw)  # type: ignore[arg-type]
+                    self.assertEqual(kw_err.exception.status, serval.Status.INVALID_ARGUMENT)
+                # Encoder frontier was NOT advanced by rejected UEP kwargs; ordinal 0 still emits and decodes!
+                w_ok = pe.emit_repair(0)
+                pd.add_repair(0, 0, w_ok)
+                self.assertEqual(pd.drain_recovered(), [(0, serval.UepTier.HIGH, pkt0)])
 
         # Option A: Removed legacy UEP flags (1<<6, 1<<8) are rejected fail-closed; STRICT_KNOWN_CHECK works
         for removed_flag in (1 << 6, 1 << 8):

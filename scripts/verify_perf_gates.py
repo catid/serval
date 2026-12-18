@@ -640,7 +640,6 @@ def check_source_tree(repo_root: Path) -> List[str]:
         "Banned Regressions:",
         "Primary Floors:",
         "0x11D",
-        "101",
         "SERVAL_1.0",
         "### Mandatory Anti-Regression Rules",
         "1. **Machine-Checked Spec Anchor:**",
@@ -664,7 +663,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
         ("0x11D", r"\b0x11D\b"),
         ("ARMv8.0-A", r"\bARMv8\.0-A\b"),
         ("UEP", r"\bUEP\b"),
-        ("101", r"\b101\b"),
+        ("101-symbol SERVAL_1.0 C99 ABI", r"\bexact\s+`?101`?-symbol\s+`?SERVAL_1\.0`?\s+C99\s+ABI\b"),
         ("SERVAL_1.0", r"\bSERVAL_1\.0\b"),
         ("audit_isa.py command", r"audit_isa\.py --hooks-off --require-shared --check-linked-elfs"),
         ("block-fountain", r"\bblock-fountain\b"),
@@ -2710,6 +2709,14 @@ def run_self_tests(repo_root: Path) -> List[str]:
         orig_ag = ag_p.read_text(encoding="utf-8")
         ag_p.write_text(orig_ag.replace("0x11D", "0x11D0"), encoding="utf-8")
         expect_gate_failure("34e_anchor_word_boundary", lambda: check_source_tree(fix), "0x11D")
+        ag_p.write_text(orig_ag, encoding="utf-8")
+
+        # S2-P2-2: Standalone 101 elsewhere in anchor must NOT satisfy the bound 101-symbol SERVAL_1.0 ABI clause
+        ag_p.write_text(
+            orig_ag.replace("`101`-symbol", "`107`-symbol").replace("`UEP`", "`UEP` (101)"),
+            encoding="utf-8",
+        )
+        expect_gate_failure("34g_anchor_abi_count_binding", lambda: check_source_tree(fix), "101-symbol SERVAL_1.0 C99 ABI")
         ag_p.write_text(orig_ag, encoding="utf-8")
 
         copy_init_ksc = orig_ksc + "\nconstexpr KernelTable kSecondaryCopyInit = { IsaLevel::Scalar, \"S\", nullptr };\n"

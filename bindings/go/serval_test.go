@@ -522,6 +522,35 @@ func TestV2StreamingT32VariableLength67B(t *testing.T) {
 			t.Fatalf("t32 recovered packet %d mismatch", d)
 		}
 	}
+
+	// S2-P2-1: PopRecoveredInto with nil or empty slice consumes 0-byte T32 recovery cleanly (not NULL probe).
+	e0, err := NewStreamV2Encoder(opts)
+	if err != nil {
+		t.Fatalf("NewStreamV2Encoder(T32 0B): %v", err)
+	}
+	defer e0.Close()
+	d0, err := NewStreamV2Decoder(opts)
+	if err != nil {
+		t.Fatalf("NewStreamV2Decoder(T32 0B): %v", err)
+	}
+	defer d0.Close()
+	if err := e0.AddSource(0, UepTierHigh, nil); err != nil {
+		t.Fatalf("e0.AddSource(0B): %v", err)
+	}
+	w0, err := e0.EmitRepair(0)
+	if err != nil {
+		t.Fatalf("e0.EmitRepair(0B): %v", err)
+	}
+	if err := d0.AddRepair(0, 0, w0); err != nil {
+		t.Fatalf("d0.AddRepair(0B): %v", err)
+	}
+	sq, tr, n0, ok, err := d0.PopRecoveredInto([]byte{})
+	if err != nil || !ok || sq != 0 || tr != UepTierHigh || n0 != 0 {
+		t.Fatalf("PopRecoveredInto(empty) = (%d, %d, %d, %v, %v), want (0, HIGH, 0, true, nil)", sq, tr, n0, ok, err)
+	}
+	if _, ok2, err2 := d0.PopRecovered(); err2 != nil || ok2 {
+		t.Fatalf("expected empty queue after 0B PopRecoveredInto, got ok=%v err=%v", ok2, err2)
+	}
 }
 
 func TestGoLifecycleHardeningConcurrencyCallbackAndBounds(t *testing.T) {

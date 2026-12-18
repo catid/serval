@@ -428,8 +428,15 @@ func (d *StreamV2Decoder) PopRecoveredInto(dst []byte) (uint64, UepTier, int, bo
 	var seq C.uint64_t
 	var tier C.serval_uep_tier_t
 	var written C.size_t
+	var dummy C.uint8_t
+	outPtr := bytesPtr(dst)
+	if len(dst) == 0 {
+		// Pass a non-null sentinel pointer with cap=0 so 0-byte T32/T64/UEP recoveries pop cleanly
+		// rather than triggering the C99 NULL out_data size-probe path.
+		outPtr = &dummy
+	}
 	rc := C.serval_stream_v2_decoder_pop_recovered(
-		st.raw, &seq, &tier, bytesPtr(dst), C.size_t(len(dst)), &written,
+		st.raw, &seq, &tier, outPtr, C.size_t(len(dst)), &written,
 	)
 	runtime.KeepAlive(st)
 	if rc == C.SERVAL_STATUS_NEED_MORE_PACKETS {

@@ -330,12 +330,17 @@ class StreamV2Encoder(_NonCopyableHandle):
         custom_span: int = 0,
         qwire_cap: int = 0,
     ) -> int:
-        if directive is not None or custom_span != 0 or qwire_cap != 0:
+        span_i = _u8(custom_span)
+        qcap_i = _u16(qwire_cap)
+        has_uep_kwargs = directive is not None or span_i != 0 or qcap_i != 0
+        if has_uep_kwargs:
+            if self._opts.profile != WireProfile.V2_STREAM_UEP:
+                raise ServalError(Status.INVALID_ARGUMENT)
             ord_i = pack_uep_repair_ord(
                 repair_ord,
                 UepDirective.DEFAULT if directive is None else directive,
-                custom_span,
-                qwire_cap,
+                span_i,
+                qcap_i,
             )
         else:
             ord_i = _u64(repair_ord)
@@ -504,6 +509,10 @@ class StreamV2Decoder(_NonCopyableHandle):
         self, out_buf: bytearray | memoryview
     ) -> Optional[tuple[int, UepTier, int]]:
         ptr, cap, _k = _as_writable_buffer(out_buf)
+        # Preserve a non-null pointer when cap == 0 so T32/T64/UEP pop 0-byte recoveries
+        # instead of treating out_data == NULL as a non-consuming size probe.
+        dummy = ctypes.c_uint8(0)
+        out_ptr = ctypes.cast(ctypes.byref(dummy), ctypes.c_void_p) if cap == 0 else ptr
         seq = ctypes.c_uint64(0)
         tier = ctypes.c_uint8(0)
         wr = ctypes.c_size_t(0)
@@ -512,7 +521,7 @@ class StreamV2Decoder(_NonCopyableHandle):
                 self._ptr(),
                 ctypes.byref(seq),
                 ctypes.byref(tier),
-                ptr,
+                out_ptr,
                 cap,
                 ctypes.byref(wr),
             )

@@ -358,7 +358,6 @@ def load_library() -> ctypes.CDLL:
     lib.serval_stream_decoder_num_threads.argtypes = [c_vp]
     lib.serval_stream_decoder_num_threads.restype = c_u32
 
-    # 84-98: Serval v2 Streaming (R4/R6/T32)
     # 84-101: Unified Serval v2 Streaming (R4 / R4_D5 / R6_ORTHO / M2-DEC / T32 / STREAM_UEP)
     lib.serval_wire_profile_name.argtypes = [c_u32]
     lib.serval_wire_profile_name.restype = c_charp

@@ -824,6 +824,16 @@ mod tests {
                 &pkts[d as usize]
             );
         }
+
+        // S2-P2-1: Popping a 0-byte T32 recovery into an empty slice consumes it cleanly (not NULL probe).
+        let mut e0 = StreamV2Encoder::new(&opts).expect("t32 0b enc");
+        let mut d0 = StreamV2Decoder::new(&opts).expect("t32 0b dec");
+        e0.add_source(0, UepTier::High, &[]).expect("0b src");
+        let w0 = e0.emit_repair(0).expect("0b rep");
+        d0.add_repair(0, 0, &w0).expect("0b add_rep");
+        let popped = d0.pop_recovered_into(&mut []).expect("0b pop_into");
+        assert_eq!(popped, Some((0, UepTier::High, 0)));
+        assert_eq!(d0.pop_recovered().expect("empty queue"), None);
     }
 
     #[test]

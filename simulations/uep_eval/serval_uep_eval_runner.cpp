@@ -2100,6 +2100,15 @@ TrialOutcome run_trial_ew_rs(
     return out;
 }
 
+static bool verify_uep_recovered_pkt(serval_uep_tier_t got_tier,
+                                     serval_uep_tier_t exp_tier,
+                                     const uint8_t* got_data,
+                                     size_t got_bytes,
+                                     const std::vector<uint8_t>& exp_data) noexcept {
+    if (got_tier != exp_tier || got_bytes != exp_data.size()) return false;
+    return got_bytes == 0u || std::memcmp(got_data, exp_data.data(), got_bytes) == 0;
+}
+
 struct V2UepPair {
     serval_v2_options_t eopts{};
     serval_v2_options_t dopts{};
@@ -2277,8 +2286,9 @@ TrialOutcome run_trial_v2_uep_single(
         while (serval_stream_v2_decoder_pop_recovered(
                    pair.dec, &pseq, &ptier, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
             if (pseq < ft.total_src) {
-                if (pbytes != src_pkts[pseq].size() ||
-                    std::memcmp(rec_buf.data(), src_pkts[pseq].data(), pbytes) != 0) {
+                const serval_uep_tier_t exp_tier =
+                    is_ep_varlen ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[pseq];
+                if (!verify_uep_recovered_pkt(ptier, exp_tier, rec_buf.data(), pbytes, src_pkts[pseq])) {
                     out.verified_ok = false;
                     out.decoder_errors += 1u;
                 } else if (unique_verified[pseq] == 0u) {
@@ -2734,12 +2744,14 @@ TrialOutcome run_trial_t10_framing(
             auto drain_dual = [&](double now_ms) {
                 uint64_t plseq = 0u;
                 size_t pbytes = 0u;
+                serval_uep_tier_t ptier = 0u;
                 while (serval_stream_v2_decoder_pop_recovered(
-                           pr.dec, &plseq, nullptr, rbuf.data(), rbuf.size(), &pbytes) == SERVAL_STATUS_OK) {
+                           pr.dec, &plseq, &ptier, rbuf.data(), rbuf.size(), &pbytes) == SERVAL_STATUS_OK) {
                     if (plseq < l2g.size()) {
                         const uint32_t gseq = l2g[plseq];
-                        if (pbytes != src_pkts[gseq].size() ||
-                            std::memcmp(rbuf.data(), src_pkts[gseq].data(), pbytes) != 0) {
+                        const serval_uep_tier_t exp_tier =
+                            is_twin ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[gseq];
+                        if (!verify_uep_recovered_pkt(ptier, exp_tier, rbuf.data(), pbytes, src_pkts[gseq])) {
                             out.verified_ok = false;
                             out.decoder_errors += 1u;
                         } else if (unique_verified[gseq] == 0u) {
@@ -3083,8 +3095,7 @@ TrialOutcome run_trial_r4_breakthrough(
         while (serval_stream_v2_decoder_pop_recovered(
                    pair.dec, &pseq, &ptier, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
             if (pseq < ft.total_src) {
-                if (pbytes != src_pkts[pseq].size() ||
-                    std::memcmp(rec_buf.data(), src_pkts[pseq].data(), pbytes) != 0) {
+                if (!verify_uep_recovered_pkt(ptier, ft.pkt_tier[pseq], rec_buf.data(), pbytes, src_pkts[pseq])) {
                     out.verified_ok = false;
                     out.decoder_errors += 1u;
                 } else if (unique_verified[pseq] == 0u) {
@@ -3694,6 +3705,15 @@ std::vector<TraceSpec> parse_trace_tsv(const std::string& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    {
+        // Self-check (S2-P1-2): tier mismatch alone must fail verification even when payload bytes match.
+        const std::vector<uint8_t> probe = {0x11u, 0x22u, 0x33u};
+        if (!verify_uep_recovered_pkt(SERVAL_UEP_TIER_HIGH, SERVAL_UEP_TIER_HIGH, probe.data(), probe.size(), probe) ||
+            verify_uep_recovered_pkt(SERVAL_UEP_TIER_LOW, SERVAL_UEP_TIER_HIGH, probe.data(), probe.size(), probe)) {
+            std::fprintf(stderr, "[FATAL] verify_uep_recovered_pkt tier self-check failed!\n");
+            return 2;
+        }
+    }
     std::string trace_tsv;
     std::string jobs_tsv;
     std::string out_csv;

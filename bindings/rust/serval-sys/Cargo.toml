@@ -6,7 +6,7 @@ rust-version = "1.77"
 license = "BSD-3-Clause"
 links = "serval"
 build = "build.rs"
-description = "Low-level C99 FFI bindings for Serval (SERVAL_1.0, 107 exports), compiled from source without CMake"
+description = "Low-level C99 FFI bindings for Serval (SERVAL_1.0, 101 exports), compiled from source without CMake"
 
 [build-dependencies]
 cc = "1"
