@@ -136,8 +136,9 @@ def apply_base_rc():
 def plot_video_protection(uep_dir, out_dir):
     csv_path = os.path.join(uep_dir, "r4_stage2_full_shootout_summary.csv")
     req_cols = [
-        "suite", "gop_mode", "arm", "cells", "wire_ratio", "max_seed_wire_ratio",
-        "overshoot_trials", "chrono_overshoot_trials", "backdated_events",
+        "suite", "gop_mode", "arm", "cells", "wire_ratio", "max_cell_wire_ratio",
+        "max_seed_wire_ratio", "overshoot_trials", "chrono_overshoot_trials",
+        "max_chrono_excess_bytes", "backdated_events",
         "playable_l0_pct", "playable_all_pct", "freeze_ms_per_min",
         "capacity_exceeded", "decoder_errors", "verified", "git_sha", "bin_sha256",
     ]
@@ -180,13 +181,17 @@ def plot_video_protection(uep_dir, out_dir):
         if cells <= 0:
             raise ValueError(f"{ctx}: non-positive cells={cells}")
         wr = parse_finite_float(r, "wire_ratio", ctx)
+        mcwr = parse_finite_float(r, "max_cell_wire_ratio", ctx)
         mswr = parse_finite_float(r, "max_seed_wire_ratio", ctx)
         if wr <= 0.0 or wr > 1.250001:
             raise ValueError(f"{ctx}: wire_ratio={wr} outside (0, 1.25]")
+        if mcwr <= 0.0 or mcwr > 1.250001:
+            raise ValueError(f"{ctx}: max_cell_wire_ratio={mcwr} outside (0, 1.25]")
         if mswr <= 0.0 or mswr > 1.250001:
             raise ValueError(f"{ctx}: max_seed_wire_ratio={mswr} outside (0, 1.25]")
         if (parse_int(r, "overshoot_trials", ctx) != 0 or
                 parse_int(r, "chrono_overshoot_trials", ctx) != 0 or
+                parse_int(r, "max_chrono_excess_bytes", ctx) != 0 or
                 parse_int(r, "backdated_events", ctx) != 0 or
                 parse_int(r, "decoder_errors", ctx) != 0):
             raise ValueError(f"{ctx}: failed wire-budget or decoder-error invariant")

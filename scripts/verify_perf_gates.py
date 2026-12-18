@@ -538,6 +538,49 @@ def strip_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
+
+def strip_comments_only(src: str) -> str:
+    """Strip C/C++ comments while preserving string/char literals and line numbers (R2-P2-2)."""
+    out: List[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
 def strip_if0_blocks(code: str) -> str:
     """Blank out `#if 0 ... #endif` blocks while keeping line numbers intact."""
     lines = code.splitlines(keepends=True)
@@ -617,20 +660,20 @@ def check_source_tree(repo_root: Path) -> List[str]:
     if not m_sec:
         raise GateFailure("AGENTS.md missing structured '### Repo Spec Anchor' subsection before Mandatory Rules")
     anchor_body = m_sec.group(0)
-    for clause in (
-        "0x11D",
-        "ARMv8.0-A",
-        "UEP",
-        "107",
-        "SERVAL_1.0",
-        "audit_isa.py --hooks-off --require-shared --check-linked-elfs",
-        "block-fountain",
-        "hot-path heap allocations",
-        "%zmm",
-        "results/*.csv",
+    for label_cl, pat_cl in (
+        ("0x11D", r"\b0x11D\b"),
+        ("ARMv8.0-A", r"\bARMv8\.0-A\b"),
+        ("UEP", r"\bUEP\b"),
+        ("107", r"\b107\b"),
+        ("SERVAL_1.0", r"\bSERVAL_1\.0\b"),
+        ("audit_isa.py command", r"audit_isa\.py --hooks-off --require-shared --check-linked-elfs"),
+        ("block-fountain", r"\bblock-fountain\b"),
+        ("hot-path heap allocations", r"hot-path heap allocations"),
+        ("%zmm", r"%zmm\b"),
+        ("results/*.csv", r"results/\*\.csv"),
     ):
-        if clause not in anchor_body:
-            raise GateFailure(f"AGENTS.md Repo Spec Anchor subsection missing required clause: {clause!r}")
+        if not re.search(pat_cl, anchor_body):
+            raise GateFailure(f"AGENTS.md Repo Spec Anchor subsection missing required clause: {label_cl!r}")
     if "<= 5%" not in agents_txt or "L99 >= 0.70x" not in agents_txt:
         raise GateFailure("AGENTS.md Mandatory Rules missing pinned <= 5% noise and L99 >= 0.70x floor clauses")
     notes.append("AGENTS.md Spec Anchor & 5 Mandatory Rules verified")
@@ -697,31 +740,27 @@ def check_source_tree(repo_root: Path) -> List[str]:
         raise GateFailure(f"Expected 8 ISA kernel TUs, found {len(isa_table_tus)}")
     for p in isa_table_tus:
         rel = p.relative_to(repo_root).as_posix()
-        code = cleaned[p]
-        m_tbl = re.search(r"constexpr\s+KernelTable\s+[a-zA-Z0-9_]+\s*\{([^}]*)\}", code, re.DOTALL)
-        if not m_tbl:
+        active_with_strings = strip_if0_blocks(strip_comments_only(p.read_text(encoding="utf-8")))
+        tbl_matches = list(
+            re.finditer(r"constexpr\s+KernelTable\s+[a-zA-Z0-9_]+\s*\{([^}]*)\}", active_with_strings, re.DOTALL)
+        )
+        if not tbl_matches:
             raise GateFailure(f"Missing constexpr KernelTable initializer in {rel}")
-        tbl_entries = [e.strip() for e in m_tbl.group(1).split(",") if e.strip()]
-        # Entry 0 = IsaLevel enum; entry 1 = string literal (stripped to blank by clean_cpp_source, so check >= len(kt_slots)+1)
-        # Re-extract raw entries with only comments stripped so the ISA name string slot stays visible.
-        raw_no_comments = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", p.read_text(encoding="utf-8"), flags=re.DOTALL))
-        m_raw_tbl = re.search(r"constexpr\s+KernelTable\s+[a-zA-Z0-9_]+\s*\{([^}]*)\}", raw_no_comments, re.DOTALL)
-        if not m_raw_tbl:
-            raise GateFailure(f"Missing raw constexpr KernelTable initializer in {rel}")
-        raw_entries = [e.strip() for e in m_raw_tbl.group(1).split(",") if e.strip()]
-        if len(raw_entries) != len(kt_slots) + 2:
-            raise GateFailure(
-                f"Incomplete KernelTable initializer in {rel}: got {len(raw_entries)} entries, expected {len(kt_slots) + 2}"
-            )
-        for slot_i, slot_expr in enumerate(raw_entries[2:]):
-            if (
-                re.search(r"\b(?:nullptr|NULL)\b", slot_expr)
-                or re.fullmatch(r"(?:\([^)]*\)\s*)*0[xX]?0*[uUlL]*", slot_expr)
-                or not re.fullmatch(r"&?[a-zA-Z_][a-zA-Z0-9_:]*", slot_expr)
-            ):
+        for m_tbl in tbl_matches:
+            raw_entries = [e.strip() for e in m_tbl.group(1).split(",") if e.strip()]
+            if len(raw_entries) != len(kt_slots) + 2:
                 raise GateFailure(
-                    f"Nullptr slot (zero/invalid) binding at index {slot_i} ({slot_expr!r}) inside KernelTable initializer in {rel}"
+                    f"Incomplete KernelTable initializer in {rel}: got {len(raw_entries)} entries, expected {len(kt_slots) + 2}"
                 )
+            for slot_i, slot_expr in enumerate(raw_entries[2:]):
+                if (
+                    re.search(r"\b(?:nullptr|NULL)\b", slot_expr)
+                    or re.fullmatch(r"(?:\([^)]*\)\s*)*0[xX]?0*[uUlL]*", slot_expr)
+                    or not re.fullmatch(r"&?[a-zA-Z_][a-zA-Z0-9_:]*", slot_expr)
+                ):
+                    raise GateFailure(
+                        f"Nullptr slot (zero/invalid) binding at index {slot_i} ({slot_expr!r}) inside KernelTable initializer in {rel}"
+                    )
 
     # 6. Verify 0 dead dispatch_* slots in v2_stream_kernels_dispatch.hpp
     v2_disp_hdr = repo_root / "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp"
@@ -1016,15 +1055,23 @@ def evaluate_paired_ab_samples(
     ucb_pct = 100.0 * (math.exp(mean_lr + half_ci) - 1.0)
     med_b = statistics.median(base_gbs)
     med_c = statistics.median(cand_gbs)
-    if paired_med_delta_pct < -max_regression_pct or paired_gm_delta_pct < -max_regression_pct:
+    marginal_med_delta_pct = 100.0 * (med_c - med_b) / med_b
+    tol_floor = -(max_regression_pct + 1e-9)
+    if (
+        paired_med_delta_pct < tol_floor
+        or paired_gm_delta_pct < tol_floor
+        or marginal_med_delta_pct < tol_floor
+    ):
         raise GateFailure(
             f"Paired A/B median regression on {label}: base_med={med_b:.4f} GB/s, cand_med={med_c:.4f} GB/s "
-            f"(paired_med={paired_med_delta_pct:+.2f}%, paired_gm={paired_gm_delta_pct:+.2f}% < -{max_regression_pct:.2f}%, "
+            f"(paired_med={paired_med_delta_pct:+.2f}%, paired_gm={paired_gm_delta_pct:+.2f}%, "
+            f"marginal_med={marginal_med_delta_pct:+.2f}% < -{max_regression_pct:.2f}%, "
             f"95% t-CI[df={df}] [{lcb_pct:+.2f}%, {ucb_pct:+.2f}%])"
         )
     return (
         f"{label}: base_med={med_b:.4f} GB/s, cand_med={med_c:.4f} GB/s "
         f"(paired_med={paired_med_delta_pct:+.2f}%, paired_gm={paired_gm_delta_pct:+.2f}%, "
+        f"marginal_med={marginal_med_delta_pct:+.2f}%, "
         f"95% t-CI[df={df}] [{lcb_pct:+.2f}%, {ucb_pct:+.2f}%])"
     )
 
@@ -1299,18 +1346,37 @@ def load_csv_rows(
 
 
 def _canonicalize_decimal_token(raw_val: str, ctx: str) -> str:
+    """Context-independent exact canonicalization of finite non-negative decimals (R2-P2-1)."""
     val = (raw_val or "").strip()
+    if not re.fullmatch(r"[+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", val):
+        raise GateFailure(f"Non-decimal key token {raw_val!r} at {ctx}")
     try:
         dec = Decimal(val)
     except InvalidOperation as exc:
         raise GateFailure(f"Non-decimal key token {raw_val!r} at {ctx}") from exc
     if not dec.is_finite() or dec < 0:
         raise GateFailure(f"Invalid/non-finite decimal key token {raw_val!r} at {ctx}")
-    norm = dec.normalize()
-    s = format(norm, "f")
-    if "." in s:
-        s = s.rstrip("0").rstrip(".")
-    return "0" if s in ("", "-0") else s
+    tup = dec.as_tuple()
+    if not isinstance(tup.exponent, int):
+        raise GateFailure(f"Non-finite decimal exponent {raw_val!r} at {ctx}")
+    digs = list(tup.digits)
+    exp = tup.exponent
+    while digs and digs[0] == 0:
+        digs.pop(0)
+    if not digs:
+        return "0"
+    while len(digs) > 1 and digs[-1] == 0:
+        digs.pop()
+        exp += 1
+    if exp < -1000 or exp > 1000 or len(digs) > 1000:
+        raise GateFailure(f"Out-of-range decimal key representation {raw_val!r} at {ctx}")
+    dstr = "".join(str(d) for d in digs)
+    if exp >= 0:
+        return dstr + ("0" * exp)
+    pos = len(dstr) + exp
+    if pos > 0:
+        return dstr[:pos] + "." + dstr[pos:]
+    return "0." + ("0" * (-pos)) + dstr
 
 
 def _canonicalize_key_token(fname: str, col: str, raw_val: str, row_idx: int) -> str:
@@ -2510,6 +2576,26 @@ def run_self_tests(repo_root: Path) -> List[str]:
             rc30 = main(["--results-dir", str(cand_res), "--run-ab", "--require-pmu", "--baseline-build", "/nonexistent"])
         if rc30 == 0:
             raise GateFailure("CLI main() silently succeeded with --run-ab/--baseline-build without --check-build")
+        expect_gate_failure(
+            "30e_cli_empty_baseline_build",
+            lambda: validate_cli_args(
+                _build_arg_parser().parse_args(
+                    ["--check-build", str(tmp), "--baseline-build", "", "--run-ab", "--require-pmu"]
+                )
+            ),
+            "requires a non-empty path",
+        )
+        expect_gate_failure(
+            "30f_cli_whitespace_check_build",
+            lambda: validate_cli_args(
+                _build_arg_parser().parse_args(["--check-build", "   "])
+            ),
+            "requires a non-empty path",
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc30e = main(["--check-build", str(tmp), "--baseline-build", "", "--run-ab", "--require-pmu"])
+        if rc30e == 0:
+            raise GateFailure("CLI main() accepted empty --baseline-build with --run-ab/--require-pmu")
         passed.append("30_cli_flag_dependencies_fail_closed")
 
         # Case 31: PUB-P1-3 — Reject standalone GCC dynamic, negative frame sizes, empty fn IDs, and unknown qualifiers
@@ -2584,6 +2670,14 @@ def run_self_tests(repo_root: Path) -> List[str]:
         cand_v2.write_text(orig_v2_csv + ",".join(sparse_r4) + "\n", encoding="utf-8")
         expect_gate_failure("33c_incomplete_r4_v2", lambda: check_results_dir(cand_res), "Incomplete v2 suite")
         cand_v2.write_text(orig_v2_csv, encoding="utf-8")
+        # R2-P2-1: Context-independent precision preservation and exponent bounds
+        if _canonicalize_decimal_token("10.0000000000000000000000000001", "test") == "10":
+            raise GateFailure("Context-rounded decimal canonicalization collapsed distinct key to 10")
+        expect_gate_failure(
+            "33d_extreme_decimal_exp",
+            lambda: _canonicalize_decimal_token("1e-1000030", "test"),
+            "Out-of-range decimal",
+        )
         passed.append("33_decimal_key_canon_and_v2_suite_completeness_enforced")
 
         # Case 34: PUB-P2-11 — `#if 0 ... #elif 1`, literal `0` KernelTable slot, and `.hpp` hot-path allocation fail closed
@@ -2606,6 +2700,17 @@ def run_self_tests(repo_root: Path) -> List[str]:
         uep_hpp.write_text(orig_uep_hpp + "\ninline void* bad_hdr_alloc() { return malloc(16); }\n", encoding="utf-8")
         expect_gate_failure("34c_hpp_hot_alloc", lambda: check_source_tree(fix), "Hot-path allocation")
         uep_hpp.write_text(orig_uep_hpp, encoding="utf-8")
+        # R2-P2-2: Valid table under #if 0 cannot shadow active nullptr table, and 1107/0x11D0 fail anchor check
+        shadow_ksc = "#if 0\n" + orig_ksc + "\n#endif\n" + orig_ksc.replace("&scalar_xor_buf", "nullptr", 1)
+        k_sc.write_text(shadow_ksc, encoding="utf-8")
+        expect_gate_failure("34d_if0_shadow_kt", lambda: check_source_tree(fix), "Nullptr slot")
+        k_sc.write_text(orig_ksc, encoding="utf-8")
+
+        ag_p = fix / "AGENTS.md"
+        orig_ag = ag_p.read_text(encoding="utf-8")
+        ag_p.write_text(orig_ag.replace("0x11D", "0x11D0"), encoding="utf-8")
+        expect_gate_failure("34e_anchor_word_boundary", lambda: check_source_tree(fix), "0x11D")
+        ag_p.write_text(orig_ag, encoding="utf-8")
         passed.append("34_source_gate_elif_zero_slot_and_hpp_alloc_rejected")
 
         # Case 35: PUB-P2-12 — Empty baseline_secs and zero candidate instruction count fail closed
@@ -2633,6 +2738,17 @@ def run_self_tests(repo_root: Path) -> List[str]:
                 "r4", [90.0, 100.0, 110.0, 120.0, 130.0], [80.0, 140.0, 105.0, 110.0, 115.0], 2.0
             ),
             "Paired A/B median regression",
+        )
+        # R2-P2-3: Monotonic marginal-median floor preserved AND exact 2.0% boundary accepted
+        expect_gate_failure(
+            "36b_marginal_median_monotonic_floor",
+            lambda: evaluate_paired_ab_samples(
+                "r4", [95.0, 96.0, 100.0, 101.0, 102.0], [95.0, 96.0, 97.0, 101.0, 102.0], 2.0
+            ),
+            "Paired A/B median regression",
+        )
+        evaluate_paired_ab_samples(
+            "r4", [100.0, 100.0, 100.0, 100.0, 100.0], [98.0, 98.0, 98.0, 98.0, 98.0], 2.0
         )
         passed.append("36_paired_ratio_and_student_t_ci_enforced")
 
@@ -2664,7 +2780,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def validate_cli_args(args: argparse.Namespace) -> Tuple[int, int, float, float]:
-    """Fail-closed upfront validation of CLI option dependencies and numeric bounds (PUB-P1-2)."""
+    """Fail-closed upfront validation of CLI option dependencies, non-empty paths, and numeric bounds (PUB-P1-2)."""
+    for opt_name, opt_val in (
+        ("--check-source", args.check_source),
+        ("--check-build", args.check_build),
+        ("--baseline-build", args.baseline_build),
+        ("--results-dir", args.results_dir),
+        ("--baseline-dir", args.baseline_dir),
+        ("--candidate-dir", args.candidate_dir),
+    ):
+        if opt_val is not None and not str(opt_val).strip():
+            raise GateFailure(f"Option {opt_name} requires a non-empty path (got {opt_val!r})")
     if not math.isfinite(args.max_noise_pct) or not (0.0 <= args.max_noise_pct <= FROZEN_MAX_NOISE_PCT):
         raise GateFailure(
             f"Invalid --max-noise-pct={args.max_noise_pct!r}: must be finite and within [0.0, {FROZEN_MAX_NOISE_PCT:.1f}]"
@@ -2775,7 +2901,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.check_build is not None:
             ran_any = True
             bdir = Path(args.check_build).resolve()
-            base_bdir = Path(args.baseline_build).resolve() if args.baseline_build else None
+            base_bdir = Path(args.baseline_build).resolve() if args.baseline_build is not None else None
             for note in check_build_dir(
                 script_repo_root,
                 bdir,

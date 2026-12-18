@@ -866,7 +866,8 @@ enum {
 /* Per-repair scope & protection directives for SERVAL_WIRE_V2_STREAM_UEP.
  * Note: When a HIGH / HIGH+MID / custom_span / qwire_cap eligibility filter matches
  * zero active packets in the causal window, the encoder falls back to covering all
- * active packets in the selected span (marking hdr_mode bit 3 = 0x08). */
+ * active packets in the selected span (marking hdr_mode bit 3 = 0x08 in tiered mode;
+ * untiered qwire_cap fallback leaves bit 3 clear). */
 typedef uint32_t serval_uep_directive_t;
 enum {
     SERVAL_UEP_DIRECTIVE_DEFAULT          = 0u, /* Law default tier schedule */
