@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import threading
 from enum import IntEnum, IntFlag
 from typing import Optional
 
@@ -10,6 +11,7 @@ from . import (
     _LIB,
     ServalError,
     Status,
+    _NonCopyableHandle,
     _as_readable_buffer,
     _as_writable_buffer,
     _check,
@@ -100,10 +102,11 @@ class V2Options:
         return int(self._raw.packet_bytes)
 
 
-class StreamV2Encoder:
+class StreamV2Encoder(_NonCopyableHandle):
     """Serval v2 streaming encoder backed by an owned 64-byte-aligned native workspace."""
 
     def __init__(self, options: V2Options) -> None:
+        self._lock = threading.RLock()
         self._raw: Optional[int] = None
         self._ws: Optional[int] = None
         self._opts = options
@@ -136,12 +139,13 @@ class StreamV2Encoder:
         return int(out.value)
 
     def close(self) -> None:
-        if self._raw:
-            _LIB.serval_stream_v2_encoder_destroy(ctypes.c_void_p(self._raw))
-            self._raw = None
-        if self._ws:
-            _LIB.serval_py_aligned_free(ctypes.c_void_p(self._ws))
-            self._ws = None
+        with self._lock:
+            if self._raw:
+                _LIB.serval_stream_v2_encoder_destroy(ctypes.c_void_p(self._raw))
+                self._raw = None
+            if self._ws:
+                _LIB.serval_py_aligned_free(ctypes.c_void_p(self._ws))
+                self._ws = None
 
     def __enter__(self) -> "StreamV2Encoder":
         return self
@@ -161,20 +165,23 @@ class StreamV2Encoder:
         return ctypes.c_void_p(self._raw)
 
     def reset(self, session_epoch: int) -> None:
-        _check(_LIB.serval_stream_v2_encoder_reset(self._ptr(), int(session_epoch)))
+        with self._lock:
+            _check(_LIB.serval_stream_v2_encoder_reset(self._ptr(), int(session_epoch)))
 
     def add_source(self, seq: int, data: bytes | bytearray | memoryview) -> None:
         ptr, n, _k = _as_readable_buffer(data)
-        _check(_LIB.serval_stream_v2_encoder_add_source(self._ptr(), int(seq), ptr, n))
+        with self._lock:
+            _check(_LIB.serval_stream_v2_encoder_add_source(self._ptr(), int(seq), ptr, n))
 
     def emit_repair_into(self, repair_ord: int, out_buf: bytearray | memoryview) -> int:
         ptr, cap, _k = _as_writable_buffer(out_buf)
         wr = ctypes.c_size_t(0)
-        _check(
-            _LIB.serval_stream_v2_encoder_emit_repair(
-                self._ptr(), int(repair_ord), ptr, cap, ctypes.byref(wr)
+        with self._lock:
+            _check(
+                _LIB.serval_stream_v2_encoder_emit_repair(
+                    self._ptr(), int(repair_ord), ptr, cap, ctypes.byref(wr)
+                )
             )
-        )
         return int(wr.value)
 
     def emit_repair(self, repair_ord: int) -> bytes:
@@ -184,10 +191,11 @@ class StreamV2Encoder:
         return bytes(buf[:n])
 
 
-class StreamV2Decoder:
+class StreamV2Decoder(_NonCopyableHandle):
     """Serval v2 streaming decoder (M2-DEC / T32) backed by a 64B-aligned native workspace."""
 
     def __init__(self, options: V2Options) -> None:
+        self._lock = threading.RLock()
         self._raw: Optional[int] = None
         self._ws: Optional[int] = None
         self._opts = options
@@ -220,12 +228,13 @@ class StreamV2Decoder:
         return int(out.value)
 
     def close(self) -> None:
-        if self._raw:
-            _LIB.serval_stream_v2_decoder_destroy(ctypes.c_void_p(self._raw))
-            self._raw = None
-        if self._ws:
-            _LIB.serval_py_aligned_free(ctypes.c_void_p(self._ws))
-            self._ws = None
+        with self._lock:
+            if self._raw:
+                _LIB.serval_stream_v2_decoder_destroy(ctypes.c_void_p(self._raw))
+                self._raw = None
+            if self._ws:
+                _LIB.serval_py_aligned_free(ctypes.c_void_p(self._ws))
+                self._ws = None
 
     def __enter__(self) -> "StreamV2Decoder":
         return self
@@ -245,27 +254,31 @@ class StreamV2Decoder:
         return ctypes.c_void_p(self._raw)
 
     def reset(self, session_epoch: int) -> None:
-        _check(_LIB.serval_stream_v2_decoder_reset(self._ptr(), int(session_epoch)))
+        with self._lock:
+            _check(_LIB.serval_stream_v2_decoder_reset(self._ptr(), int(session_epoch)))
 
     def add_source(self, seq: int, data: bytes | bytearray | memoryview) -> None:
         ptr, n, _k = _as_readable_buffer(data)
-        _check(_LIB.serval_stream_v2_decoder_add_source(self._ptr(), int(seq), ptr, n))
+        with self._lock:
+            _check(_LIB.serval_stream_v2_decoder_add_source(self._ptr(), int(seq), ptr, n))
 
     def add_repair(self, repair_ord: int, newest_seq: int, wire: bytes | bytearray | memoryview) -> None:
         ptr, n, _k = _as_readable_buffer(wire)
-        _check(
-            _LIB.serval_stream_v2_decoder_add_repair(
-                self._ptr(), int(repair_ord), int(newest_seq), ptr, n
+        with self._lock:
+            _check(
+                _LIB.serval_stream_v2_decoder_add_repair(
+                    self._ptr(), int(repair_ord), int(newest_seq), ptr, n
+                )
             )
-        )
 
     def pop_recovered_into(self, out_buf: bytearray | memoryview) -> Optional[tuple[int, int]]:
         ptr, cap, _k = _as_writable_buffer(out_buf)
         seq = ctypes.c_uint64(0)
         wr = ctypes.c_size_t(0)
-        rc = _LIB.serval_stream_v2_decoder_pop_recovered(
-            self._ptr(), ctypes.byref(seq), ptr, cap, ctypes.byref(wr)
-        )
+        with self._lock:
+            rc = _LIB.serval_stream_v2_decoder_pop_recovered(
+                self._ptr(), ctypes.byref(seq), ptr, cap, ctypes.byref(wr)
+            )
         if rc == Status.NEED_MORE_PACKETS:
             return None
         _check(rc)

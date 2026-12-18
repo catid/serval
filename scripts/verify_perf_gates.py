@@ -443,11 +443,12 @@ def parse_su_lines(su_text: str, source_label: str = "<su>") -> List[Tuple[str, 
 def check_m2_dec_stack_usage(
     su_files: Sequence[Path],
     max_bytes_exclusive: int = M2_DEC_MAX_STACK_BYTES_EXCLUSIVE,
+    label: str = "M2-DEC",
 ) -> Tuple[int, str]:
-    """Fail closed if no m2_dec `.su` file exists or any function has stack >= max_bytes_exclusive."""
+    """Fail closed if no `.su` file exists or any function has stack >= max_bytes_exclusive."""
     if not su_files:
         raise GateFailure(
-            "No *m2_dec*.su stack-usage file found in build directory (compile with -fstack-usage)"
+            f"No {label} .su stack-usage file found in build directory (compile with -fstack-usage)"
         )
     worst_bytes = -1
     worst_fn = ""
@@ -457,16 +458,16 @@ def check_m2_dec_stack_usage(
         for fn, b, qual in entries:
             total_fns += 1
             if "unbounded" in qual:
-                raise GateFailure(f"Unbounded dynamic stack allocation in M2-DEC: {fn} ({b} B, {qual})")
+                raise GateFailure(f"Unbounded dynamic stack allocation in {label}: {fn} ({b} B, {qual})")
             if b >= max_bytes_exclusive:
                 raise GateFailure(
-                    f"M2-DEC stack frame {b} B >= {max_bytes_exclusive} B limit (< 4 KiB) in {fn}"
+                    f"{label} stack frame {b} B >= {max_bytes_exclusive} B limit (< 4 KiB) in {fn}"
                 )
             if b > worst_bytes:
                 worst_bytes = b
                 worst_fn = fn
     if total_fns == 0:
-        raise GateFailure("M2-DEC .su file(s) contained 0 parsed functions")
+        raise GateFailure(f"{label} .su file(s) contained 0 parsed functions")
     return worst_bytes, worst_fn
 
 
@@ -716,7 +717,7 @@ def check_build_dir(
 
     uep_su_files = sorted(build_dir.rglob("*uep_stream*.su"))
     worst_uep_stack, _worst_uep_fn = check_m2_dec_stack_usage(
-        uep_su_files, UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE
+        uep_su_files, UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE, label="UEP-STREAM"
     )
     notes.append(
         f"UEP-STREAM stack frame max={worst_uep_stack} B < {UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE} B"
@@ -1058,13 +1059,13 @@ def run_self_tests(repo_root: Path) -> List[str]:
         uep_bad = Path(tmp) / "uep_stream_bad.su"
         uep_ok.write_text("uep_stream.cpp:1176:10:fn\t1824\tdynamic,bounded\n", encoding="utf-8")
         uep_bad.write_text("uep_stream.cpp:1176:10:fn\t4096\tstatic\n", encoding="utf-8")
-        wu, _ = check_m2_dec_stack_usage([uep_ok], UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE)
+        wu, _ = check_m2_dec_stack_usage([uep_ok], UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE, label="UEP-STREAM")
         if wu != 1824:
             raise GateFailure(f"Expected 1824, got {wu}")
         expect_gate_failure(
             "09b_uep_stack_4096",
-            lambda: check_m2_dec_stack_usage([uep_bad], UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE),
-            "4096 B",
+            lambda: check_m2_dec_stack_usage([uep_bad], UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE, label="UEP-STREAM"),
+            "UEP-STREAM stack frame 4096 B",
         )
         passed.append("09_m2_dec_2048_and_uep_4096_stack_bounds_enforced")
 

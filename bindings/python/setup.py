@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +56,19 @@ def filter_supported(cxx: str, flags: list[str]) -> list[str]:
     return [f for f in flags if supports_flags(cxx, [f])]
 
 
+def parse_exported_c_symbols(serval_c_h: Path) -> list[str]:
+    text = serval_c_h.read_text(encoding="utf-8")
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+    text = re.sub(r"//[^\r\n]*", "", text)
+    text = re.sub(r"(?m)^[ \t]*#[^\n]*", "", text)
+    syms = re.findall(r"\bSERVAL_CALL\s+(serval_[A-Za-z0-9_]+)\s*\(", text)
+    unique = sorted(set(syms))
+    if len(unique) != 98:
+        raise RuntimeError(f"Expected 98 SERVAL_1.0 symbols in {serval_c_h}, parsed {len(unique)}")
+    unique.extend(["serval_py_aligned_alloc", "serval_py_aligned_free"])
+    return unique
+
+
 class ServalBuildExt(build_ext):
     def build_extension(self, ext: Extension) -> None:
         if ext.name != "serval._libserval":
@@ -86,6 +100,9 @@ class ServalBuildExt(build_ext):
             f"-I{src_root / 'src'}",
             f"-I{src_root / 'src/internal'}",
         ]
+        common_flags.extend(
+            filter_supported(cxx, ["-fvisibility=hidden", "-fvisibility-inlines-hidden"])
+        )
 
         baseline_flags: list[str] = []
         core_defs: list[str] = []
@@ -327,9 +344,21 @@ class ServalBuildExt(build_ext):
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
             objs = list(ex.map(run_compile, compile_jobs))
 
+        exported_syms = parse_exported_c_symbols(src_root / "include/serval/serval_c.h")
         link_cmd = [cxx, "-shared", "-fno-lto", "-o", str(out_path), *[str(o) for o in objs]]
         if sys.platform.startswith("linux"):
-            link_cmd.append("-lpthread")
+            ver_file = obj_dir / "serval_py.ver"
+            ver_lines = ["{", "  global:"] + [f"    {s};" for s in exported_syms] + ["  local:", "    *;", "};", ""]
+            ver_file.write_text("\n".join(ver_lines), encoding="utf-8")
+            link_cmd.extend([
+                f"-Wl,--version-script={ver_file}",
+                "-Wl,--exclude-libs,ALL",
+                "-lpthread",
+            ])
+        elif sys.platform == "darwin":
+            exp_file = obj_dir / "serval_py.exp"
+            exp_file.write_text("".join(f"_{s}\n" for s in exported_syms), encoding="utf-8")
+            link_cmd.extend(["-Wl,-exported_symbols_list", f"-Wl,{exp_file}"])
         subprocess.run(link_cmd, check=True)
 
 

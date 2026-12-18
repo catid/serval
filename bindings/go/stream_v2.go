@@ -8,6 +8,7 @@ import "C"
 
 import (
 	"runtime"
+	"sync"
 	"unsafe"
 )
 
@@ -89,7 +90,9 @@ func StreamV2DecoderWorkspaceBytes(opts V2Options) (int, error) {
 }
 
 // StreamV2Encoder is a Serval v2 streaming encoder (R4 / R4_D5 / R6_ORTHO / T32).
+// Operations and Close are serialized by an internal mutex.
 type StreamV2Encoder struct {
+	mu        sync.Mutex
 	raw       *C.serval_stream_v2_encoder_t
 	workspace unsafe.Pointer
 	opts      V2Options
@@ -118,6 +121,8 @@ func (e *StreamV2Encoder) Close() error {
 	if e == nil {
 		return nil
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	runtime.SetFinalizer(e, nil)
 	if e.raw != nil {
 		C.serval_stream_v2_encoder_destroy(e.raw)
@@ -131,7 +136,12 @@ func (e *StreamV2Encoder) Close() error {
 }
 
 func (e *StreamV2Encoder) Reset(sessionEpoch uint64) error {
-	if e == nil || e.raw == nil {
+	if e == nil {
+		return ErrInvalidArgument
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.raw == nil {
 		return ErrInvalidArgument
 	}
 	rc := C.serval_stream_v2_encoder_reset(e.raw, C.uint64_t(sessionEpoch))
@@ -140,7 +150,12 @@ func (e *StreamV2Encoder) Reset(sessionEpoch uint64) error {
 }
 
 func (e *StreamV2Encoder) AddSource(seq uint64, data []byte) error {
-	if e == nil || e.raw == nil {
+	if e == nil {
+		return ErrInvalidArgument
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.raw == nil {
 		return ErrInvalidArgument
 	}
 	rc := C.serval_stream_v2_encoder_add_source(e.raw, C.uint64_t(seq), bytesPtr(data), C.size_t(len(data)))
@@ -149,7 +164,12 @@ func (e *StreamV2Encoder) AddSource(seq uint64, data []byte) error {
 }
 
 func (e *StreamV2Encoder) EmitRepairInto(repairOrd uint64, dst []byte) (int, error) {
-	if e == nil || e.raw == nil {
+	if e == nil {
+		return 0, ErrInvalidArgument
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.raw == nil {
 		return 0, ErrInvalidArgument
 	}
 	var written C.size_t
@@ -164,7 +184,7 @@ func (e *StreamV2Encoder) EmitRepairInto(repairOrd uint64, dst []byte) (int, err
 }
 
 func (e *StreamV2Encoder) EmitRepair(repairOrd uint64) ([]byte, error) {
-	if e == nil || e.raw == nil {
+	if e == nil {
 		return nil, ErrInvalidArgument
 	}
 	capBytes := int(e.opts.PacketBytes())
@@ -180,7 +200,9 @@ func (e *StreamV2Encoder) EmitRepair(repairOrd uint64) ([]byte, error) {
 }
 
 // StreamV2Decoder is a Serval v2 streaming decoder (M2-DEC for R4/R6 and T32).
+// Operations and Close are serialized by an internal mutex.
 type StreamV2Decoder struct {
+	mu        sync.Mutex
 	raw       *C.serval_stream_v2_decoder_t
 	workspace unsafe.Pointer
 	opts      V2Options
@@ -209,6 +231,8 @@ func (d *StreamV2Decoder) Close() error {
 	if d == nil {
 		return nil
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	runtime.SetFinalizer(d, nil)
 	if d.raw != nil {
 		C.serval_stream_v2_decoder_destroy(d.raw)
@@ -222,7 +246,12 @@ func (d *StreamV2Decoder) Close() error {
 }
 
 func (d *StreamV2Decoder) Reset(sessionEpoch uint64) error {
-	if d == nil || d.raw == nil {
+	if d == nil {
+		return ErrInvalidArgument
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.raw == nil {
 		return ErrInvalidArgument
 	}
 	rc := C.serval_stream_v2_decoder_reset(d.raw, C.uint64_t(sessionEpoch))
@@ -231,7 +260,12 @@ func (d *StreamV2Decoder) Reset(sessionEpoch uint64) error {
 }
 
 func (d *StreamV2Decoder) AddSource(seq uint64, data []byte) error {
-	if d == nil || d.raw == nil {
+	if d == nil {
+		return ErrInvalidArgument
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.raw == nil {
 		return ErrInvalidArgument
 	}
 	rc := C.serval_stream_v2_decoder_add_source(d.raw, C.uint64_t(seq), bytesPtr(data), C.size_t(len(data)))
@@ -240,7 +274,12 @@ func (d *StreamV2Decoder) AddSource(seq uint64, data []byte) error {
 }
 
 func (d *StreamV2Decoder) AddRepair(repairOrd, newestSeq uint64, wire []byte) error {
-	if d == nil || d.raw == nil {
+	if d == nil {
+		return ErrInvalidArgument
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.raw == nil {
 		return ErrInvalidArgument
 	}
 	rc := C.serval_stream_v2_decoder_add_repair(
@@ -251,7 +290,12 @@ func (d *StreamV2Decoder) AddRepair(repairOrd, newestSeq uint64, wire []byte) er
 }
 
 func (d *StreamV2Decoder) PopRecoveredInto(dst []byte) (uint64, int, bool, error) {
-	if d == nil || d.raw == nil {
+	if d == nil {
+		return 0, 0, false, ErrInvalidArgument
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.raw == nil {
 		return 0, 0, false, ErrInvalidArgument
 	}
 	var seq C.uint64_t
@@ -268,7 +312,7 @@ func (d *StreamV2Decoder) PopRecoveredInto(dst []byte) (uint64, int, bool, error
 }
 
 func (d *StreamV2Decoder) PopRecovered() (uint64, []byte, bool, error) {
-	if d == nil || d.raw == nil {
+	if d == nil {
 		return 0, nil, false, ErrInvalidArgument
 	}
 	buf := make([]byte, d.opts.PacketBytes())

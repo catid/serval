@@ -13,7 +13,9 @@
 #include "internal/v2_stream/r4_stream.hpp"
 #include "internal/v2_stream/t32_stream.hpp"
 #include "internal/v2_stream/t64_stream.hpp"
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
 #include "internal/v2_stream/uep_stream.hpp"
+#endif
 
 namespace {
 
@@ -152,13 +154,11 @@ serval_status_t encoder_reset(serval_stream_v2_encoder_t* enc, uint64_t session_
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-    if (magic == kUepEncMagicTag) {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (magic == kUepEncMagicTag) {
         return uep_encoder_reset(reinterpret_cast<UepEncoder*>(enc), session_epoch);
-#else
-        return SERVAL_STATUS_UNSUPPORTED;
-#endif
     }
+#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -175,8 +175,8 @@ void encoder_destroy(serval_stream_v2_encoder_t* enc) noexcept {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
         t64_encoder_destroy(reinterpret_cast<T64Encoder*>(enc));
 #endif
-    } else if (magic == kUepEncMagicTag) {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    } else if (magic == kUepEncMagicTag) {
         uep_encoder_destroy(reinterpret_cast<UepEncoder*>(enc));
 #endif
     }
@@ -203,13 +203,11 @@ serval_status_t encoder_add_source(serval_stream_v2_encoder_t* enc,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-    if (magic == kUepEncMagicTag) {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (magic == kUepEncMagicTag) {
         return uep_encoder_add_source(reinterpret_cast<UepEncoder*>(enc), seq, data, data_bytes);
-#else
-        return SERVAL_STATUS_UNSUPPORTED;
-#endif
     }
+#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -238,14 +236,12 @@ serval_status_t encoder_emit_repair(serval_stream_v2_encoder_t* enc,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-    if (magic == kUepEncMagicTag) {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (magic == kUepEncMagicTag) {
         return uep_encoder_emit_repair(
             reinterpret_cast<UepEncoder*>(enc), repair_ord, out_wire, out_cap, out_written);
-#else
-        return SERVAL_STATUS_UNSUPPORTED;
-#endif
     }
+#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -374,13 +370,11 @@ serval_status_t decoder_reset(serval_stream_v2_decoder_t* dec, uint64_t session_
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-    if (magic == kUepDecMagicTag) {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (magic == kUepDecMagicTag) {
         return uep_decoder_reset(reinterpret_cast<UepDecoder*>(dec), session_epoch);
-#else
-        return SERVAL_STATUS_UNSUPPORTED;
-#endif
     }
+#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -397,8 +391,8 @@ void decoder_destroy(serval_stream_v2_decoder_t* dec) noexcept {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
         t64_decoder_destroy(reinterpret_cast<T64Decoder*>(dec));
 #endif
-    } else if (magic == kUepDecMagicTag) {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    } else if (magic == kUepDecMagicTag) {
         uep_decoder_destroy(reinterpret_cast<UepDecoder*>(dec));
 #endif
     }
@@ -425,13 +419,11 @@ serval_status_t decoder_add_source(serval_stream_v2_decoder_t* dec,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-    if (magic == kUepDecMagicTag) {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (magic == kUepDecMagicTag) {
         return uep_decoder_add_source(reinterpret_cast<UepDecoder*>(dec), seq, data, data_bytes);
-#else
-        return SERVAL_STATUS_UNSUPPORTED;
-#endif
     }
+#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -460,14 +452,12 @@ serval_status_t decoder_add_repair(serval_stream_v2_decoder_t* dec,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-    if (magic == kUepDecMagicTag) {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (magic == kUepDecMagicTag) {
         return uep_decoder_add_repair(
             reinterpret_cast<UepDecoder*>(dec), repair_ord, newest_seq, wire_data, wire_bytes);
-#else
-        return SERVAL_STATUS_UNSUPPORTED;
-#endif
     }
+#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -496,14 +486,12 @@ serval_status_t decoder_pop_recovered(serval_stream_v2_decoder_t* dec,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-    if (magic == kUepDecMagicTag) {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+    if (magic == kUepDecMagicTag) {
         return uep_decoder_pop_recovered(
             reinterpret_cast<UepDecoder*>(dec), out_seq, out_data, out_cap, out_bytes);
-#else
-        return SERVAL_STATUS_UNSUPPORTED;
-#endif
     }
+#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 

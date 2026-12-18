@@ -56,6 +56,9 @@ struct UepDecoderStats {
     uint64_t early_out_zero_unknown = 0u;
     uint64_t dependent_repairs = 0u;
     uint64_t inconsistent_rejected = 0u;
+    uint64_t poisoned_pivots_evicted = 0u;
+    uint64_t late_packets_dropped = 0u;
+    uint64_t delivery_overflows = 0u;
     uint64_t projected_vars = 0u;
     uint64_t schur_h_early_recoveries = 0u;
     uint64_t total_recoveries = 0u;
@@ -75,6 +78,9 @@ struct UepDecoderStats {
 }
 
 [[nodiscard]] uint32_t uep_test_cauchy_x_r(uint64_t session_epoch, uint32_t ord31) noexcept;
+[[nodiscard]] uint32_t uep_test_cauchy_coeff_gf32(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
+[[nodiscard]] uint16_t uep_test_cauchy_coeff_gf16(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
+[[nodiscard]] uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq) noexcept;
 [[nodiscard]] UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t* opts,

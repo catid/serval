@@ -15,7 +15,10 @@ package serval
 */
 import "C"
 
-import "runtime"
+import (
+	"runtime"
+	"sync"
+)
 
 const (
 	ABIVersion                uint32 = C.SERVAL_C_ABI_VERSION
@@ -102,6 +105,7 @@ func HasForcedISA() bool              { return C.serval_has_forced_isa() != 0 }
 
 // ThreadPool is a reusable, intrusively reference-counted worker pool safe across goroutines.
 type ThreadPool struct {
+	mu  sync.RWMutex
 	raw *C.serval_thread_pool_t
 }
 
@@ -118,17 +122,29 @@ func NewThreadPool(numThreads uint32) (*ThreadPool, error) {
 
 // Close releases this reference to the thread pool. Attached handles retain their own reference.
 func (p *ThreadPool) Close() error {
-	if p == nil || p.raw == nil {
+	if p == nil {
 		return nil
 	}
-	runtime.SetFinalizer(p, nil)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.raw == nil {
+		return nil
+	}
 	rc := C.serval_thread_pool_destroy(p.raw)
-	p.raw = nil
+	if rc == C.SERVAL_STATUS_OK {
+		runtime.SetFinalizer(p, nil)
+		p.raw = nil
+	}
 	return checkStatus(rc)
 }
 
 func (p *ThreadPool) NumThreads() uint32 {
-	if p == nil || p.raw == nil {
+	if p == nil {
+		return 0
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.raw == nil {
 		return 0
 	}
 	n := uint32(C.serval_thread_pool_num_threads(p.raw))

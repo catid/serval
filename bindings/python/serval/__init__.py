@@ -9,6 +9,7 @@ Supports:
 from __future__ import annotations
 
 import ctypes
+import threading
 from enum import IntEnum
 from typing import Optional
 
@@ -169,19 +170,37 @@ def _as_writable_buffer(buf: bytearray | memoryview) -> tuple[ctypes.c_void_p, i
     return ctypes.c_void_p(ctypes.addressof(arr)), n, arr
 
 
-class ThreadPool:
+class _NonCopyableHandle:
+    """Forbids shallow/deep copying and pickling of native handle wrappers."""
+
+    def __copy__(self) -> "_NonCopyableHandle":
+        raise TypeError(f"cannot copy {type(self).__name__}")
+
+    def __deepcopy__(self, memo: object) -> "_NonCopyableHandle":
+        raise TypeError(f"cannot deepcopy {type(self).__name__}")
+
+    def __reduce__(self) -> object:
+        raise TypeError(f"cannot pickle {type(self).__name__}")
+
+
+class ThreadPool(_NonCopyableHandle):
     """Reusable, intrusively reference-counted thread pool (serval_thread_pool_t)."""
 
     def __init__(self, num_threads: int) -> None:
+        self._lock = threading.RLock()
         self._raw: Optional[int] = None
         out = ctypes.c_void_p(0)
         _check(_LIB.serval_thread_pool_create(int(num_threads), ctypes.byref(out)))
         self._raw = int(out.value or 0)
 
     def close(self) -> None:
-        if self._raw:
-            _LIB.serval_thread_pool_destroy(ctypes.c_void_p(self._raw))
-            self._raw = None
+        with self._lock:
+            if self._raw:
+                rc = _LIB.serval_thread_pool_destroy(ctypes.c_void_p(self._raw))
+                if rc == Status.OK:
+                    self._raw = None
+                else:
+                    _check(rc)
 
     def __enter__(self) -> "ThreadPool":
         return self
@@ -197,9 +216,10 @@ class ThreadPool:
 
     @property
     def num_threads(self) -> int:
-        if not self._raw:
-            return 0
-        return int(_LIB.serval_thread_pool_num_threads(ctypes.c_void_p(self._raw)))
+        with self._lock:
+            if not self._raw:
+                return 0
+            return int(_LIB.serval_thread_pool_num_threads(ctypes.c_void_p(self._raw)))
 
 
 from .v1 import (  # noqa: E402

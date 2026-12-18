@@ -85,13 +85,19 @@ int main(void) {
     CHECK(SERVAL_WIRE_V2_STREAM_R4 == 1u);
     CHECK(SERVAL_WIRE_V2_STREAM_T32 == 2u);
     CHECK(SERVAL_WIRE_V2_STREAM_T64 == 100u);
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     CHECK(SERVAL_WIRE_V2_STREAM_UEP == 101u);
+#endif
 
     CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V1), "V1") == 0);
     CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_STREAM_R4), "V2_STREAM_R4") == 0);
     CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_STREAM_T32), "V2_STREAM_T32") == 0);
     CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_STREAM_T64), "V2_STREAM_T64") == 0);
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     CHECK(strcmp(serval_wire_profile_name(SERVAL_WIRE_V2_STREAM_UEP), "V2_STREAM_UEP") == 0);
+#else
+    CHECK(strcmp(serval_wire_profile_name(101u), "UnknownProfile") == 0);
+#endif
     CHECK(strcmp(serval_wire_profile_name(3u), "UnknownProfile") == 0);
     CHECK(strcmp(serval_wire_profile_name(9999u), "UnknownProfile") == 0);
 
@@ -172,9 +178,11 @@ int main(void) {
     CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T64) == SERVAL_STATUS_OK);
     CHECK(opts.profile == SERVAL_WIRE_V2_STREAM_T64);
     CHECK(opts.w == 64u && opts.packet_bytes == 64u && opts.u_cap == 32u && opts.v_max == 64u);
+    CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_UEP) == SERVAL_STATUS_OK);
+    CHECK(opts.profile == SERVAL_WIRE_V2_STREAM_UEP);
 #else
     CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_T64) == SERVAL_STATUS_UNSUPPORTED);
-    CHECK(serval_stream_v2_config_default(&opts, SERVAL_WIRE_V2_STREAM_UEP) == SERVAL_STATUS_UNSUPPORTED);
+    CHECK(serval_stream_v2_config_default(&opts, 101u) == SERVAL_STATUS_UNSUPPORTED);
 #endif
 
     /* 8. NULL-safe destroy calls. */

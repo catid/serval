@@ -3,6 +3,7 @@ package serval
 import (
 	"bytes"
 	"encoding/binary"
+	"sync"
 	"testing"
 )
 
@@ -512,4 +513,119 @@ func TestV2StreamingT32VariableLength67B(t *testing.T) {
 			t.Fatalf("t32 recovered packet %d mismatch", d)
 		}
 	}
+}
+
+func TestGoLifecycleHardeningConcurrencyCallbackAndBounds(t *testing.T) {
+	// L8: Validate negative rowStride, short rowStride, and huge count without panic
+	cfg := DefaultStreamConfig()
+	cfg.PacketBytes = 128
+	cfg.WindowSize = 32
+	enc, err := NewStreamEncoder(cfg)
+	if err != nil {
+		t.Fatalf("NewStreamEncoder: %v", err)
+	}
+	defer enc.Close()
+	dec, err := NewStreamDecoder(cfg)
+	if err != nil {
+		t.Fatalf("NewStreamDecoder: %v", err)
+	}
+	defer dec.Close()
+
+	p0 := makePacket(0, 128, 11)
+	p1 := makePacket(1, 128, 11)
+	p2 := makePacket(2, 128, 11)
+	if err := enc.AddSourcePacket(0, p0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.EmitRepairBatchContiguous(1, make([]byte, 256), -1); err != ErrInvalidSize {
+		t.Fatalf("expected ErrInvalidSize for negative rowStride, got %v", err)
+	}
+	if _, err := enc.EmitRepairBatchContiguous(2, make([]byte, 256), 16); err != ErrInvalidSize {
+		t.Fatalf("expected ErrInvalidSize for small rowStride, got %v", err)
+	}
+	if _, _, err := enc.EmitRepairBatch(1 << 28); err != ErrInvalidSize {
+		t.Fatalf("expected ErrInvalidSize for huge count, got %v", err)
+	}
+	if err := dec.AddRepairBatchContiguous(make([]RepairHeader, 2), make([]byte, 64), -4); err != ErrInvalidSize {
+		t.Fatalf("expected ErrInvalidSize for negative decoder rowStride, got %v", err)
+	}
+
+	// L7: In-callback Close() refused cleanly without dropping finalizer/handle; in-callback SetRecoverCallback
+	// safely defers old handle deletion; callback panic surfaced via SetCallbackPanicHandler.
+	var caughtPanic any
+	SetCallbackPanicHandler(func(v any) { caughtPanic = v })
+	defer SetCallbackPanicHandler(nil)
+
+	_ = enc.AddSourcePacket(1, p1)
+	_ = enc.AddSourcePacket(2, p2)
+	_ = dec.AddSourcePacket(0, p0)
+	hb, rb, err := enc.EmitRepairBatch(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inCbCloseErr error
+	var secondSeqs []uint64
+	err = dec.SetRecoverCallback(func(seq uint64, _ []byte) {
+		inCbCloseErr = dec.Close()
+		_ = dec.SetRecoverCallback(func(s2 uint64, _ []byte) {
+			secondSeqs = append(secondSeqs, s2)
+			panic("boom-in-cb")
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.AddRepairBatch(hb, rb); err != nil {
+		t.Fatal(err)
+	}
+	if inCbCloseErr != ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument on in-callback Close, got %v", inCbCloseErr)
+	}
+	if len(secondSeqs) != 1 || secondSeqs[0] != 2 {
+		t.Fatalf("expected second callback on seq 2, got %v", secondSeqs)
+	}
+	if caughtPanic != "boom-in-cb" {
+		t.Fatalf("expected panic hook to receive boom-in-cb, got %v", caughtPanic)
+	}
+
+	// L6: Concurrent Close() across goroutines on ThreadPool, StreamEncoder, StreamV2Encoder, StreamV2Decoder
+	opts, err := DefaultV2Options(WireV2StreamT32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2e, err := NewStreamV2Encoder(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2d, err := NewStreamV2Decoder(opts)
+	if err != nil {
+		v2e.Close()
+		t.Fatal(err)
+	}
+	pool, err := NewThreadPool(2)
+	if err != nil {
+		v2e.Close()
+		v2d.Close()
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			_ = pool.NumThreads()
+			if id%2 == 0 {
+				_ = v2e.Close()
+				_ = v2d.Close()
+				_ = pool.Close()
+			} else {
+				_ = v2e.AddSource(0, []byte{1, 2, 3})
+				_, _, _, _ = v2d.PopRecovered()
+			}
+		}(g)
+	}
+	wg.Wait()
+	_ = v2e.Close()
+	_ = v2d.Close()
+	_ = pool.Close()
 }

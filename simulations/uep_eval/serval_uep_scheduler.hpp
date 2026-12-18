@@ -3,20 +3,19 @@
 //
 // Round-4 Stage-2 Causal Live-Video UEP Recovery Breakthroughs (`R4-A1 .. R4-A8`):
 //   - R4-A4 (`Intra-IDR Sub-Window Block-Pooled Streaming Parity`):
-//       Eliminates the 55.57% (9,357 / 16,839) IDR ring-eviction blind spot by partitioning
-//       oversized frames (`n_pkts > min(W - 32, 176)`) causally into `<= 176`-packet sub-windows
+//       Eliminates the IDR ring-eviction blind spot by partitioning oversized frames
+//       (`n_pkts > min(W - 68, 168)`) causally into `<= 168`-packet sub-windows
 //       and emitting pooled parity blocks before ring eviction — achieving 0% IDR eviction AND
 //       100% sub-block MDS burst pooling without wasting repairs on short prefixes!
 //   - R4-A1 (`Adaptive Burst-Aware Deadline-Scoped Stagger`):
-//       Zero-oracle online EWMA burst/loss estimator (frozen prior p0=0.10, b0=6.0 in open-loop;
-//       causal RTCP NACK/PLI rate update in closed-loop) + causal sender deadline-horizon scoping
-//       (`custom_span = live_unexpired_pkts(t_tx)`) so repairs NEVER waste degrees of freedom on
-//       already-expired frames, plus +1-frame cross-burst diagonal pacing across disposable L2 ticks!
+//       Causal sender deadline-horizon scoping (`custom_span = live_unexpired_pkts(t_tx)`) so repairs
+//       NEVER waste degrees of freedom on already-expired frames, plus pure tau-derived inter-frame
+//       gap pacing (`pace_imm_frac = 0.58` for `tau < 40 ms`, `0.64` for `tau >= 40 ms`, bridged into
+//       `min(next_frame_start_tx - 0.35, origin_tx + max(6.0, tau_ms - 8.0))`, zero hardcoded outage constants!).
 //   - R4-A2 (`Unified Adaptive E4+E9 RTT-Gated Ref-NACK + UEP`):
-//       Exact ARQ slack gate `s_arq = tau - RTT - 6.0 ms`:
-//         * When `s_arq > 0` (`50/20`, `100/60`): dynamically reserves `alpha_nack` share for causal
-//           gap-detected `H` (and `L1` ref when `s_arq >= 18 ms`) NACK retransmissions, spending any
-//           unclaimed NACK reserve rolling forward into proactive UEP repairs!
+//       Exact ARQ slack gate `s_arq = tau - RTT - 5.5 ms`:
+//         * When `s_arq > 0` (`50/20`, `100/60`): dynamically reserves causal running-EWMA pool for
+//           receiver-clock gap-detected `H` (and `L1` ref when `s_arq >= 16 ms`) NACK retransmissions!
 //         * When `s_arq <= 0` (`OPEN_tau50`, `33.3/60`, `50/60`, `50/120`): `0 B` stranded NACK reserve
 //           -> 100% proactive deadline-scoped UEP!
 //   - R4-A3 (`7-Class qwire_cap Variable-Length Reinvestment`):

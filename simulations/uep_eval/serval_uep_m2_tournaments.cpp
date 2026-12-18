@@ -29,12 +29,16 @@
 //       PM-5: Multi-Word Garner Chinese Remainder Theorem (CRT) 16-bit Prime-Modulus Residue Map (2B/rep, up to N=256)
 
 #include "serval/serval_c.h"
+#include "serval/tower.hpp"
+#include "internal/v2_common/v2_primitives.hpp"
+#include "internal/v2_stream/uep_stream.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +46,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -116,41 +121,73 @@ void pin_current_thread(int cpu_id) noexcept {
 #endif
 }
 
-// Persistent core-pinned worker pool with barrier-synchronized start/stop (0 timed thread spawns!)
+// Race-free 1:1 core-pinned pool: main thread IS worker 0 (pinned to cpus_[0]),
+// helpers 1..N-1 sleep on condition_variable when inactive (0 core sharing, 0 stale-epoch race!).
 class PersistentPinnedPool {
 public:
     explicit PersistentPinnedPool(const std::vector<int>& cpus)
-        : num_workers_(static_cast<uint32_t>(cpus.size())), cpus_(cpus) {
-        workers_.reserve(num_workers_);
-        for (uint32_t t = 0; t < num_workers_; ++t) {
-            workers_.emplace_back([this, t]() { worker_loop(t); });
+        : num_workers_(static_cast<uint32_t>(std::max<size_t>(1u, cpus.size()))), cpus_(cpus) {
+        pin_current_thread(cpus_[0]);
+        if (num_workers_ > 1u) {
+            workers_.reserve(num_workers_ - 1u);
+            for (uint32_t t = 1u; t < num_workers_; ++t) {
+                workers_.emplace_back([this, t]() { worker_loop(t); });
+            }
         }
     }
 
     ~PersistentPinnedPool() {
-        stop_.store(true, std::memory_order_release);
-        epoch_.fetch_add(1u, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_.notify_all();
         for (auto& w : workers_) {
             if (w.joinable()) w.join();
         }
     }
 
-    double run_timed(uint32_t active_threads, const std::function<void(uint32_t)>& fn) {
-        active_threads_ = std::min(active_threads, num_workers_);
-        task_fn_ = &fn;
-        ready_count_.store(0u, std::memory_order_relaxed);
-        done_count_.store(0u, std::memory_order_relaxed);
-        go_flag_.store(false, std::memory_order_relaxed);
+    uint32_t max_workers() const noexcept { return num_workers_; }
 
-        epoch_.fetch_add(1u, std::memory_order_acq_rel);
-        while (ready_count_.load(std::memory_order_acquire) < active_threads_) {
+    double run_timed(uint32_t active_threads, const std::function<void(uint32_t)>& fn) {
+        const uint32_t act = std::max(1u, std::min(active_threads, num_workers_));
+        if (act == 1u) {
+            const auto t0 = std::chrono::steady_clock::now();
+            fn(0u);
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double>(t1 - t0).count();
+        }
+
+        const uint32_t helpers = act - 1u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_active_threads_ = act;
+            job_fn_ = &fn;
+            ready_count_.store(0u, std::memory_order_relaxed);
+            done_count_.store(0u, std::memory_order_relaxed);
+            go_flag_.store(false, std::memory_order_relaxed);
+            ++epoch_;
+        }
+        cv_.notify_all();
+
+        while (ready_count_.load(std::memory_order_acquire) < helpers) {
+#if defined(__x86_64__)
+            _mm_pause();
+#else
             std::this_thread::yield();
+#endif
         }
 
         const auto t0 = std::chrono::steady_clock::now();
         go_flag_.store(true, std::memory_order_release);
-        while (done_count_.load(std::memory_order_acquire) < active_threads_) {
+        fn(0u);
+        while (done_count_.load(std::memory_order_acquire) < helpers) {
+#if defined(__x86_64__)
+            _mm_pause();
+#else
             std::this_thread::yield();
+#endif
         }
         const auto t1 = std::chrono::steady_clock::now();
         return std::chrono::duration<double>(t1 - t0).count();
@@ -161,14 +198,17 @@ private:
         pin_current_thread(cpus_[tid]);
         uint64_t seen_epoch = 0u;
         while (true) {
-            uint64_t cur = epoch_.load(std::memory_order_acquire);
-            while (cur == seen_epoch) {
-                std::this_thread::yield();
-                cur = epoch_.load(std::memory_order_acquire);
+            uint32_t my_act = 0u;
+            const std::function<void(uint32_t)>* my_fn = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
+                if (stop_) break;
+                seen_epoch = epoch_;
+                my_act = job_active_threads_;
+                my_fn = job_fn_;
             }
-            seen_epoch = cur;
-            if (stop_.load(std::memory_order_acquire)) break;
-            if (tid >= active_threads_) continue;
+            if (tid >= my_act) continue;
 
             ready_count_.fetch_add(1u, std::memory_order_acq_rel);
             while (!go_flag_.load(std::memory_order_acquire)) {
@@ -176,7 +216,7 @@ private:
                 _mm_pause();
 #endif
             }
-            (*task_fn_)(tid);
+            (*my_fn)(tid);
             done_count_.fetch_add(1u, std::memory_order_acq_rel);
         }
     }
@@ -184,14 +224,28 @@ private:
     uint32_t num_workers_ = 1u;
     std::vector<int> cpus_;
     std::vector<std::thread> workers_;
-    std::atomic<uint64_t> epoch_{0u};
+    std::mutex mu_;
+    std::condition_variable cv_;
+    uint64_t epoch_ = 0u;
+    bool stop_ = false;
+    uint32_t job_active_threads_ = 1u;
+    const std::function<void(uint32_t)>* job_fn_ = nullptr;
     std::atomic<uint32_t> ready_count_{0u};
     std::atomic<uint32_t> done_count_{0u};
     std::atomic<bool> go_flag_{false};
-    std::atomic<bool> stop_{false};
-    uint32_t active_threads_ = 1u;
-    const std::function<void(uint32_t)>* task_fn_ = nullptr;
 };
+
+std::string compute_self_binary_sha256() {
+    std::ifstream f("/proc/self/exe", std::ios::binary);
+    if (!f) return "unavailable";
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (bytes.empty()) return "unavailable";
+    uint8_t digest[32]{};
+    serval::v2::sha256(bytes.data(), bytes.size(), digest);
+    char hex[65]{};
+    for (int i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    return std::string(hex);
+}
 
 double median_of(std::vector<double> v) {
     if (v.empty()) return 0.0;
@@ -200,13 +254,25 @@ double median_of(std::vector<double> v) {
     return (n & 1u) ? v[n / 2u] : 0.5 * (v[n / 2u - 1u] + v[n / 2u]);
 }
 
+double student_t_975(size_t n) noexcept {
+    if (n <= 1u) return 0.0;
+    const size_t df = n - 1u;
+    static constexpr double kT[31] = {
+        0.0,    12.7062, 4.3027, 3.1824, 2.7764, 2.5706, 2.4469, 2.3646, 2.3060, 2.2622, 2.2281,
+        2.2010,  2.1788, 2.1604, 2.1448, 2.1314, 2.1199, 2.1098, 2.1009, 2.0930, 2.0860,
+        2.0796,  2.0739, 2.0687, 2.0639, 2.0595, 2.0555, 2.0518, 2.0484, 2.0452, 2.0423
+    };
+    if (df <= 30u) return kT[df];
+    return 1.95996 + 2.372 / static_cast<double>(df);
+}
+
 double ci95_halfwidth(const std::vector<double>& v) {
     if (v.size() < 2u) return 0.0;
     double mean = std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size());
     double sq = 0.0;
     for (double x : v) sq += (x - mean) * (x - mean);
     const double sd = std::sqrt(sq / static_cast<double>(v.size() - 1u));
-    return 1.96 * sd / std::sqrt(static_cast<double>(v.size()));
+    return student_t_975(v.size()) * sd / std::sqrt(static_cast<double>(v.size()));
 }
 
 // Fast GF(2^8) mod 0x11D with AVX2/AVX-512 nibble-shuffle mul_add
@@ -356,7 +422,7 @@ const Gf256Simd g_gf{};
 // ============================================================================
 
 constexpr size_t kMaxDecCols = 64u;
-constexpr size_t kMaxDecRows = 16u;
+constexpr size_t kMaxDecRows = 20u;
 constexpr size_t kMaxPktStride = 1216u;
 
 struct CohortProblem {
@@ -365,6 +431,7 @@ struct CohortProblem {
     uint32_t n_rep = 6u;
     uint32_t n_early_h_rep = 0u;
     bool unsealed_mid = false;
+    bool use_m1_matrix = false;
     std::array<uint16_t, kMaxDecCols> pkt_len{};
     std::array<bool, kMaxDecCols> is_lost{};
     std::array<uint8_t, kMaxDecRows> rep_x{};
@@ -373,6 +440,13 @@ struct CohortProblem {
     std::vector<uint8_t> src_truth;
     std::vector<uint8_t> rep_wire;
 };
+
+inline uint8_t prob_coeff(const CohortProblem& p, uint32_t r, uint32_t c) noexcept {
+    if (p.use_m1_matrix) {
+        return serval::v2::stream::uep_test_norm_cauchy_coeff_gf8(r % 15u, c);
+    }
+    return g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+}
 
 // All heavy scratch buffers live inside DecArena -> < 2 KiB stack and 0 timed heap allocs across D-1..D-5+!
 struct DecArena {
@@ -401,13 +475,16 @@ CohortProblem make_cohort_problem(
     bool var_len,
     bool unsealed,
     int32_t forced_h_erased = -1,
-    int32_t forced_early_h_rep = -1) {
+    int32_t forced_early_h_rep = -1,
+    uint32_t extra_rep = 0u,
+    bool use_m1_matrix = false) {
     SplitMix64 rng(seed);
     CohortProblem p{};
     p.n_cols = n_cols;
     p.n_h = std::max(2u, n_cols / 4u);
-    p.n_rep = n_erased;
+    p.n_rep = std::min<uint32_t>(static_cast<uint32_t>(kMaxDecRows), n_erased + extra_rep);
     p.unsealed_mid = unsealed;
+    p.use_m1_matrix = use_m1_matrix;
     p.src_truth.assign(static_cast<size_t>(n_cols) * kMaxPktStride, 0u);
     p.rep_wire.assign(static_cast<size_t>(p.n_rep) * kMaxPktStride, 0u);
 
@@ -482,7 +559,7 @@ CohortProblem make_cohort_problem(
         const uint16_t simd_b = static_cast<uint16_t>(((max_b + 63u) / 64u) * 64u);
         p.rep_active_b[r] = simd_b;
         for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
-            const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+            const uint8_t cf = prob_coeff(p, r, c);
             g_gf.mul_add(rw, p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, simd_b);
         }
     }
@@ -507,7 +584,7 @@ bool solve_d1_physical_rref(const CohortProblem& p, DecArena& a) noexcept {
 
         uint8_t row_c[kMaxDecCols]{};
         for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
-            const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+            const uint8_t cf = prob_coeff(p, r, c);
             if (!p.is_lost[c]) {
                 const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
                 if (sb > qb) qb = sb;
@@ -516,7 +593,7 @@ bool solve_d1_physical_rref(const CohortProblem& p, DecArena& a) noexcept {
         }
         for (uint32_t j = 0u; j < m; ++j) {
             if (a.unk_cols[j] < p.rep_cov_cols[r]) {
-                row_c[j] = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(a.unk_cols[j]));
+                row_c[j] = prob_coeff(p, r, a.unk_cols[j]);
             }
         }
 
@@ -580,7 +657,7 @@ bool solve_d2_virtual_perm_rref(const CohortProblem& p, DecArena& a) noexcept {
         std::memset(a.coeffs[r], 0, m);
 
         for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
-            const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+            const uint8_t cf = prob_coeff(p, r, c);
             if (!p.is_lost[c]) {
                 const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
                 if (sb > qb) qb = sb;
@@ -589,7 +666,7 @@ bool solve_d2_virtual_perm_rref(const CohortProblem& p, DecArena& a) noexcept {
         }
         for (uint32_t j = 0u; j < m; ++j) {
             if (a.unk_cols[j] < p.rep_cov_cols[r]) {
-                a.coeffs[r][j] = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(a.unk_cols[j]));
+                a.coeffs[r][j] = prob_coeff(p, r, a.unk_cols[j]);
             }
         }
         a.row_b[r] = qb;
@@ -656,72 +733,131 @@ bool solve_d3_schur_complement(const CohortProblem& p, DecArena& a) noexcept {
     // Fast Stage-1 Path: early H-scoped repairs fully determine X_H before touching any L packets!
     bool h_done_stage1 = false;
     if (m_h > 0u && n_hr >= m_h) {
+        // Select m_h linearly independent H equations from h_reps[0..n_hr-1]
         uint8_t aug[kMaxDecRows][2u * kMaxDecRows]{};
         uint16_t max_hqb = 64u;
-        for (uint32_t i = 0u; i < m_h; ++i) {
-            const uint32_t r = h_reps[i];
-            uint16_t qb = p.rep_active_b[r];
-            std::memcpy(a.stage1_rhs[i], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
-            std::memset(a.stage1_rhs[i] + qb, 0, kMaxPktStride - qb);
-            for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
-                if (!p.is_lost[c]) {
-                    const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
-                    const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
-                    if (sb > qb) qb = sb;
-                    g_gf.mul_add(a.stage1_rhs[i], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
+        uint32_t h_piv_cnt = 0u;
+        int32_t h_col_row[kMaxDecRows]{};
+        for (uint32_t j = 0u; j < m_h; ++j) h_col_row[j] = -1;
+        uint8_t h_mat[kMaxDecRows][kMaxDecRows]{};
+        uint32_t chosen_hr[kMaxDecRows]{};
+
+        for (uint32_t hi = 0u; hi < n_hr && h_piv_cnt < m_h; ++hi) {
+            const uint32_t r = h_reps[hi];
+            uint8_t rc[kMaxDecRows]{};
+            for (uint32_t j = 0u; j < m_h; ++j) rc[j] = prob_coeff(p, r, h_unk[j]);
+            for (uint32_t j = 0u; j < m_h; ++j) {
+                if (rc[j] != 0u && h_col_row[j] >= 0) {
+                    const uint32_t pr = static_cast<uint32_t>(h_col_row[j]);
+                    const uint8_t f = rc[j];
+                    for (uint32_t u = j; u < m_h; ++u) rc[u] ^= g_gf.mul(f, h_mat[pr][u]);
                 }
             }
-            if (qb > max_hqb) max_hqb = qb;
-            for (uint32_t j = 0u; j < m_h; ++j) {
-                aug[i][j] = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(h_unk[j]));
-                aug[i][m_h + j] = (i == j) ? 1u : 0u;
+            int32_t ld = -1;
+            for (uint32_t j = 0u; j < m_h; ++j) if (rc[j] != 0u) { ld = static_cast<int32_t>(j); break; }
+            if (ld >= 0) {
+                const uint32_t inv = g_gf.inv_tbl[rc[ld]];
+                for (uint32_t u = static_cast<uint32_t>(ld); u < m_h; ++u) h_mat[h_piv_cnt][u] = g_gf.mul(rc[u], static_cast<uint8_t>(inv));
+                h_col_row[ld] = static_cast<int32_t>(h_piv_cnt);
+                chosen_hr[h_piv_cnt] = r;
+                ++h_piv_cnt;
             }
         }
-        bool inv_ok = true;
-        for (uint32_t col = 0u; col < m_h; ++col) {
-            int32_t piv = -1;
-            for (uint32_t row = col; row < m_h; ++row) {
-                if (aug[row][col] != 0u) { piv = static_cast<int32_t>(row); break; }
-            }
-            if (piv < 0) { inv_ok = false; break; }
-            if (static_cast<uint32_t>(piv) != col) {
-                for (uint32_t u = 0u; u < 2u * m_h; ++u) std::swap(aug[col][u], aug[piv][u]);
-            }
-            const uint8_t inv = g_gf.inv_tbl[aug[col][col]];
-            for (uint32_t u = col; u < 2u * m_h; ++u) aug[col][u] = g_gf.mul(aug[col][u], inv);
-            for (uint32_t row = 0u; row < m_h; ++row) {
-                if (row != col && aug[row][col] != 0u) {
-                    const uint8_t f = aug[row][col];
-                    for (uint32_t u = col; u < 2u * m_h; ++u) aug[row][u] ^= g_gf.mul(f, aug[col][u]);
+        if (h_piv_cnt == m_h) {
+            for (uint32_t i = 0u; i < m_h; ++i) {
+                const uint32_t r = chosen_hr[i];
+                uint16_t qb = p.rep_active_b[r];
+                std::memcpy(a.stage1_rhs[i], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
+                std::memset(a.stage1_rhs[i] + qb, 0, kMaxPktStride - qb);
+                for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
+                    if (!p.is_lost[c]) {
+                        const uint8_t cf = prob_coeff(p, r, c);
+                        const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
+                        if (sb > qb) qb = sb;
+                        g_gf.mul_add(a.stage1_rhs[i], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
+                    }
+                }
+                if (qb > max_hqb) max_hqb = qb;
+                for (uint32_t j = 0u; j < m_h; ++j) {
+                    aug[i][j] = prob_coeff(p, r, h_unk[j]);
+                    aug[i][m_h + j] = (i == j) ? 1u : 0u;
                 }
             }
-        }
-        if (inv_ok) {
-            for (uint32_t j = 0u; j < m_h; ++j) {
-                uint8_t* dst = a.out_slots[h_unk[j]];
-                std::memset(dst, 0, kMaxPktStride);
-                for (uint32_t i = 0u; i < m_h; ++i) {
-                    g_gf.mul_add(dst, a.stage1_rhs[i], aug[j][m_h + i], max_hqb);
+            bool inv_ok = true;
+            for (uint32_t col = 0u; col < m_h; ++col) {
+                int32_t piv = -1;
+                for (uint32_t row = col; row < m_h; ++row) {
+                    if (aug[row][col] != 0u) { piv = static_cast<int32_t>(row); break; }
+                }
+                if (piv < 0) { inv_ok = false; break; }
+                if (static_cast<uint32_t>(piv) != col) {
+                    for (uint32_t u = 0u; u < 2u * m_h; ++u) std::swap(aug[col][u], aug[piv][u]);
+                }
+                const uint8_t inv = g_gf.inv_tbl[aug[col][col]];
+                for (uint32_t u = col; u < 2u * m_h; ++u) aug[col][u] = g_gf.mul(aug[col][u], inv);
+                for (uint32_t row = 0u; row < m_h; ++row) {
+                    if (row != col && aug[row][col] != 0u) {
+                        const uint8_t f = aug[row][col];
+                        for (uint32_t u = col; u < 2u * m_h; ++u) aug[row][u] ^= g_gf.mul(f, aug[col][u]);
+                    }
                 }
             }
-            h_done_stage1 = true;
-            a.early_h_recovered_events += 1u;
-            if (m_l == 0u) return true;
+            if (inv_ok) {
+                for (uint32_t j = 0u; j < m_h; ++j) {
+                    uint8_t* dst = a.out_slots[h_unk[j]];
+                    std::memset(dst, 0, kMaxPktStride);
+                    for (uint32_t i = 0u; i < m_h; ++i) {
+                        g_gf.mul_add(dst, a.stage1_rhs[i], aug[j][m_h + i], max_hqb);
+                    }
+                }
+                h_done_stage1 = true;
+                a.early_h_recovered_events += 1u;
+                if (m_l == 0u) return true;
+            }
         }
     }
 
     // Stage 2: If Stage 1 solved all H unknowns, solve the pure m_l x m_l Schur system on Full repairs!
     if (h_done_stage1 || m_h == 0u) {
         if (n_fr < m_l) return false;
+        // Pick m_l independent L rows from f_reps[0..n_fr-1]
+        uint32_t l_piv_cnt = 0u;
+        int32_t l_col_row[kMaxDecRows]{};
+        for (uint32_t j = 0u; j < m_l; ++j) l_col_row[j] = -1;
+        uint8_t l_mat[kMaxDecRows][kMaxDecRows]{};
+        uint32_t chosen_fr[kMaxDecRows]{};
+        for (uint32_t fi = 0u; fi < n_fr && l_piv_cnt < m_l; ++fi) {
+            const uint32_t r = f_reps[fi];
+            uint8_t rc[kMaxDecRows]{};
+            for (uint32_t j = 0u; j < m_l; ++j) rc[j] = prob_coeff(p, r, l_unk[j]);
+            for (uint32_t j = 0u; j < m_l; ++j) {
+                if (rc[j] != 0u && l_col_row[j] >= 0) {
+                    const uint32_t pr = static_cast<uint32_t>(l_col_row[j]);
+                    const uint8_t f = rc[j];
+                    for (uint32_t u = j; u < m_l; ++u) rc[u] ^= g_gf.mul(f, l_mat[pr][u]);
+                }
+            }
+            int32_t ld = -1;
+            for (uint32_t j = 0u; j < m_l; ++j) if (rc[j] != 0u) { ld = static_cast<int32_t>(j); break; }
+            if (ld >= 0) {
+                const uint8_t inv = g_gf.inv_tbl[rc[ld]];
+                for (uint32_t u = static_cast<uint32_t>(ld); u < m_l; ++u) l_mat[l_piv_cnt][u] = g_gf.mul(rc[u], inv);
+                l_col_row[ld] = static_cast<int32_t>(l_piv_cnt);
+                chosen_fr[l_piv_cnt] = r;
+                ++l_piv_cnt;
+            }
+        }
+        if (l_piv_cnt < m_l) return false;
+
         uint8_t aug_l[kMaxDecRows][2u * kMaxDecRows]{};
         uint16_t max_lqb = 64u;
         for (uint32_t i = 0u; i < m_l; ++i) {
-            const uint32_t r = f_reps[i];
+            const uint32_t r = chosen_fr[i];
             uint16_t qb = p.rep_active_b[r];
             std::memcpy(a.piv_rhs[i], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
             std::memset(a.piv_rhs[i] + qb, 0, kMaxPktStride - qb);
             for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
-                const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+                const uint8_t cf = prob_coeff(p, r, c);
                 if (!p.is_lost[c]) {
                     const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
                     if (sb > qb) qb = sb;
@@ -734,7 +870,7 @@ bool solve_d3_schur_complement(const CohortProblem& p, DecArena& a) noexcept {
             }
             if (qb > max_lqb) max_lqb = qb;
             for (uint32_t j = 0u; j < m_l; ++j) {
-                aug_l[i][j] = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(l_unk[j]));
+                aug_l[i][j] = prob_coeff(p, r, l_unk[j]);
                 aug_l[i][m_l + j] = (i == j) ? 1u : 0u;
             }
         }
@@ -771,16 +907,49 @@ bool solve_d3_schur_complement(const CohortProblem& p, DecArena& a) noexcept {
     for (uint32_t j = 0u; j < m_h; ++j) a.unk_cols[j] = h_unk[j];
     for (uint32_t j = 0u; j < m_l; ++j) a.unk_cols[m_h + j] = l_unk[j];
 
+    // Select m linearly independent equations across h_reps then f_reps
+    uint32_t chosen_all[kMaxDecRows]{};
+    uint32_t all_piv = 0u;
+    int32_t all_col_row[kMaxDecRows]{};
+    for (uint32_t j = 0u; j < m; ++j) all_col_row[j] = -1;
+    uint8_t all_mat[kMaxDecRows][kMaxDecRows]{};
+    auto try_pick = [&](uint32_t r) {
+        if (all_piv >= m) return;
+        uint8_t rc[kMaxDecRows]{};
+        for (uint32_t j = 0u; j < m; ++j) {
+            rc[j] = (a.unk_cols[j] < p.rep_cov_cols[r]) ? prob_coeff(p, r, a.unk_cols[j]) : 0u;
+        }
+        for (uint32_t j = 0u; j < m; ++j) {
+            if (rc[j] != 0u && all_col_row[j] >= 0) {
+                const uint32_t pr = static_cast<uint32_t>(all_col_row[j]);
+                const uint8_t f = rc[j];
+                for (uint32_t u = j; u < m; ++u) rc[u] ^= g_gf.mul(f, all_mat[pr][u]);
+            }
+        }
+        int32_t ld = -1;
+        for (uint32_t j = 0u; j < m; ++j) if (rc[j] != 0u) { ld = static_cast<int32_t>(j); break; }
+        if (ld >= 0) {
+            const uint8_t inv = g_gf.inv_tbl[rc[ld]];
+            for (uint32_t u = static_cast<uint32_t>(ld); u < m; ++u) all_mat[all_piv][u] = g_gf.mul(rc[u], inv);
+            all_col_row[ld] = static_cast<int32_t>(all_piv);
+            chosen_all[all_piv] = r;
+            ++all_piv;
+        }
+    };
+    for (uint32_t i = 0u; i < n_hr; ++i) try_pick(h_reps[i]);
+    for (uint32_t i = 0u; i < n_fr; ++i) try_pick(f_reps[i]);
+    if (all_piv < m) return false;
+
     uint8_t aug_all[kMaxDecRows][2u * kMaxDecRows]{};
     uint16_t max_qb = 64u;
-    uint32_t eq = 0u;
-    auto load_eq = [&](uint32_t r) {
+    for (uint32_t eq = 0u; eq < m; ++eq) {
+        const uint32_t r = chosen_all[eq];
         uint16_t qb = p.rep_active_b[r];
         std::memcpy(a.piv_rhs[eq], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
         std::memset(a.piv_rhs[eq] + qb, 0, kMaxPktStride - qb);
         for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
             if (!p.is_lost[c]) {
-                const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+                const uint8_t cf = prob_coeff(p, r, c);
                 const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
                 if (sb > qb) qb = sb;
                 g_gf.mul_add(a.piv_rhs[eq], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
@@ -789,15 +958,11 @@ bool solve_d3_schur_complement(const CohortProblem& p, DecArena& a) noexcept {
         if (qb > max_qb) max_qb = qb;
         for (uint32_t j = 0u; j < m; ++j) {
             aug_all[eq][j] = (a.unk_cols[j] < p.rep_cov_cols[r])
-                                 ? g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(a.unk_cols[j]))
+                                 ? prob_coeff(p, r, a.unk_cols[j])
                                  : 0u;
             aug_all[eq][m + j] = (eq == j) ? 1u : 0u;
         }
-        ++eq;
-    };
-    for (uint32_t i = 0u; i < n_hr && eq < m; ++i) load_eq(h_reps[i]);
-    for (uint32_t i = 0u; i < n_fr && eq < m; ++i) load_eq(f_reps[i]);
-    if (eq < m) return false;
+    }
 
     // Eliminate L columns (m_h .. m-1) first to expose pure H Schur complement S_HH, then invert S_HH -> 1-pass payload GEMM!
     for (int32_t col = static_cast<int32_t>(m) - 1; col >= 0; --col) {
@@ -830,11 +995,230 @@ bool solve_d3_schur_complement(const CohortProblem& p, DecArena& a) noexcept {
     return true;
 }
 
+// Helper: select m linearly independent rows from p.n_rep >= m equations in O(n_rep * m^2) scalars.
+bool select_independent_rows(
+    const CohortProblem& p,
+    const uint32_t* unk_cols,
+    uint32_t m,
+    uint32_t out_rows[kMaxDecRows]) noexcept {
+    if (m == 0u) return true;
+    if (p.n_rep < m) return false;
+    int32_t col_to_piv[kMaxDecRows]{};
+    for (uint32_t j = 0u; j < m; ++j) col_to_piv[j] = -1;
+    uint8_t piv_mat[kMaxDecRows][kMaxDecRows]{};
+    uint32_t n_piv = 0u;
+    for (uint32_t r = 0u; r < p.n_rep && n_piv < m; ++r) {
+        uint8_t rc[kMaxDecRows]{};
+        for (uint32_t j = 0u; j < m; ++j) {
+            rc[j] = (unk_cols[j] < p.rep_cov_cols[r]) ? prob_coeff(p, r, unk_cols[j]) : 0u;
+        }
+        for (uint32_t j = 0u; j < m; ++j) {
+            if (rc[j] != 0u && col_to_piv[j] >= 0) {
+                const uint32_t pr = static_cast<uint32_t>(col_to_piv[j]);
+                const uint8_t f = rc[j];
+                for (uint32_t u = j; u < m; ++u) rc[u] ^= g_gf.mul(f, piv_mat[pr][u]);
+            }
+        }
+        int32_t ld = -1;
+        for (uint32_t j = 0u; j < m; ++j) {
+            if (rc[j] != 0u) { ld = static_cast<int32_t>(j); break; }
+        }
+        if (ld >= 0) {
+            const uint8_t inv = g_gf.inv_tbl[rc[ld]];
+            for (uint32_t u = static_cast<uint32_t>(ld); u < m; ++u) piv_mat[n_piv][u] = g_gf.mul(rc[u], inv);
+            col_to_piv[ld] = static_cast<int32_t>(n_piv);
+            out_rows[n_piv] = r;
+            ++n_piv;
+        }
+    }
+    return n_piv == m;
+}
+
+// D-3b (`E3`): Genuine Equation-by-Equation Incremental H-First Schur Solver!
+//   Equations arrive streaming 1-by-1 (`r = 0 .. n_rep - 1`):
+//     - Full equations eliminate L columns (`m_h .. m - 1`) online; once all L columns in an equation
+//       are eliminated, any non-zero H residual is immediately pushed into the online H Schur complement!
+//     - The instant `n_h_piv == m_h` (even BEFORE subsequent Full repairs arrive!), all H unknowns
+//       are immediately harvested into `a.out_slots` (`early_h_recovered_events++`)!
+bool solve_d3_incremental_schur(const CohortProblem& p, DecArena& a) noexcept {
+    uint32_t h_unk[kMaxDecCols]{};
+    uint32_t l_unk[kMaxDecCols]{};
+    uint32_t m_h = 0u, m_l = 0u;
+    for (uint32_t c = 0u; c < p.n_cols; ++c) {
+        if (p.is_lost[c]) {
+            if (c < p.n_h) h_unk[m_h++] = c;
+            else l_unk[m_l++] = c;
+        }
+    }
+    const uint32_t m = m_h + m_l;
+    if (m == 0u) return true;
+    if (p.n_rep < m) return false;
+
+    for (uint32_t j = 0u; j < m_h; ++j) a.unk_cols[j] = h_unk[j];
+    for (uint32_t j = 0u; j < m_l; ++j) a.unk_cols[m_h + j] = l_unk[j];
+
+    int32_t h_col_row[kMaxDecRows]{};
+    int32_t l_col_row[kMaxDecRows]{};
+    for (uint32_t j = 0u; j < m_h; ++j) h_col_row[j] = -1;
+    for (uint32_t j = 0u; j < m_l; ++j) l_col_row[j] = -1;
+
+    uint8_t h_cfs[kMaxDecRows][kMaxDecRows]{};
+    uint8_t l_cfs[kMaxDecRows][kMaxDecRows]{};  // L-pivot rows hold [H_cols(0..m_h-1) | L_cols(m_h..m-1)]
+    uint16_t h_qb[kMaxDecRows]{};
+    uint16_t l_qb[kMaxDecRows]{};
+    uint32_t n_hp = 0u, n_lp = 0u;
+    bool h_harvested = (m_h == 0u);
+    bool used_schur_borrow = false;
+
+    auto harvest_h_now = [&]() {
+        for (uint32_t j = 0u; j < m_h; ++j) {
+            const uint32_t hr = static_cast<uint32_t>(h_col_row[j]);
+            std::memcpy(a.out_slots[h_unk[j]], a.stage1_rhs[hr], kMaxPktStride);
+        }
+        h_harvested = true;
+        // Back-substitute newly solved H payloads into any active L-pivot rows immediately!
+        for (uint32_t lr = 0u; lr < n_lp; ++lr) {
+            for (uint32_t hj = 0u; hj < m_h; ++hj) {
+                const uint8_t f = l_cfs[lr][hj];
+                if (f != 0u) {
+                    const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[h_unk[hj]] + 63u) / 64u) * 64u);
+                    if (sb > l_qb[lr]) l_qb[lr] = sb;
+                    g_gf.mul_add(a.piv_rhs[lr], a.out_slots[h_unk[hj]], f, sb);
+                    l_cfs[lr][hj] = 0u;
+                }
+            }
+        }
+    };
+
+    auto insert_h_eq = [&](uint8_t hc[kMaxDecRows], uint8_t* rhs_buf, uint16_t qb, bool from_full) {
+        if (h_harvested) return;
+        for (uint32_t j = 0u; j < m_h; ++j) {
+            if (hc[j] != 0u && h_col_row[j] >= 0) {
+                const uint32_t pr = static_cast<uint32_t>(h_col_row[j]);
+                const uint8_t f = hc[j];
+                for (uint32_t u = j; u < m_h; ++u) hc[u] ^= g_gf.mul(f, h_cfs[pr][u]);
+                if (h_qb[pr] > qb) qb = h_qb[pr];
+                g_gf.mul_add(rhs_buf, a.stage1_rhs[pr], f, h_qb[pr]);
+            }
+        }
+        int32_t ld = -1;
+        for (uint32_t j = 0u; j < m_h; ++j) if (hc[j] != 0u) { ld = static_cast<int32_t>(j); break; }
+        if (ld < 0) return;
+        const uint32_t lj = static_cast<uint32_t>(ld);
+        const uint8_t inv = g_gf.inv_tbl[hc[lj]];
+        for (uint32_t u = lj; u < m_h; ++u) hc[u] = g_gf.mul(hc[u], inv);
+        g_gf.scale(rhs_buf, inv, qb);
+
+        const uint32_t nr = n_hp++;
+        std::memcpy(h_cfs[nr], hc, m_h);
+        std::memcpy(a.stage1_rhs[nr], rhs_buf, kMaxPktStride);
+        h_qb[nr] = qb;
+        h_col_row[lj] = static_cast<int32_t>(nr);
+        if (from_full) used_schur_borrow = true;
+
+        for (uint32_t r2 = 0u; r2 < nr; ++r2) {
+            const uint8_t f = h_cfs[r2][lj];
+            if (f != 0u) {
+                for (uint32_t u = lj; u < m_h; ++u) h_cfs[r2][u] ^= g_gf.mul(f, h_cfs[nr][u]);
+                if (qb > h_qb[r2]) h_qb[r2] = qb;
+                g_gf.mul_add(a.stage1_rhs[r2], a.stage1_rhs[nr], f, qb);
+            }
+        }
+        if (n_hp == m_h) {
+            if (!used_schur_borrow && p.n_rep > (nr + n_lp + 1u)) {
+                a.early_h_recovered_events += 1u;
+            }
+            harvest_h_now();
+        }
+    };
+
+    for (uint32_t r = 0u; r < p.n_rep; ++r) {
+        if (h_harvested && n_lp == m_l) break;
+        uint16_t qb = p.rep_active_b[r];
+        std::memcpy(a.work_rhs, p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
+        std::memset(a.work_rhs + qb, 0, kMaxPktStride - qb);
+
+        for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
+            if (!p.is_lost[c]) {
+                const uint8_t cf = prob_coeff(p, r, c);
+                const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
+                if (sb > qb) qb = sb;
+                g_gf.mul_add(a.work_rhs, p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
+            } else if (h_harvested && c < p.n_h) {
+                const uint8_t cf = prob_coeff(p, r, c);
+                const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
+                if (sb > qb) qb = sb;
+                g_gf.mul_add(a.work_rhs, a.out_slots[c], cf, sb);
+            }
+        }
+
+        if (p.rep_cov_cols[r] <= p.n_h) {
+            uint8_t hc[kMaxDecRows]{};
+            if (!h_harvested) {
+                for (uint32_t j = 0u; j < m_h; ++j) hc[j] = prob_coeff(p, r, h_unk[j]);
+                insert_h_eq(hc, a.work_rhs, qb, /*from_full=*/false);
+            }
+            continue;
+        }
+
+        uint8_t rc[kMaxDecRows]{};
+        if (!h_harvested) {
+            for (uint32_t j = 0u; j < m_h; ++j) rc[j] = prob_coeff(p, r, h_unk[j]);
+        }
+        for (uint32_t j = 0u; j < m_l; ++j) rc[m_h + j] = prob_coeff(p, r, l_unk[j]);
+
+        // Eliminate L columns first (`m_h .. m - 1`) to expose online Schur complement onto H!
+        for (uint32_t lj = 0u; lj < m_l; ++lj) {
+            const uint8_t f = rc[m_h + lj];
+            if (f != 0u && l_col_row[lj] >= 0) {
+                const uint32_t pr = static_cast<uint32_t>(l_col_row[lj]);
+                for (uint32_t u = 0u; u < m; ++u) rc[u] ^= g_gf.mul(f, l_cfs[pr][u]);
+                if (l_qb[pr] > qb) qb = l_qb[pr];
+                g_gf.mul_add(a.work_rhs, a.piv_rhs[pr], f, l_qb[pr]);
+            }
+        }
+
+        int32_t lead_l = -1;
+        for (uint32_t lj = 0u; lj < m_l; ++lj) {
+            if (rc[m_h + lj] != 0u) { lead_l = static_cast<int32_t>(lj); break; }
+        }
+        if (lead_l >= 0) {
+            const uint32_t ll = static_cast<uint32_t>(lead_l);
+            const uint8_t inv = g_gf.inv_tbl[rc[m_h + ll]];
+            for (uint32_t u = 0u; u < m; ++u) rc[u] = g_gf.mul(rc[u], inv);
+            g_gf.scale(a.work_rhs, inv, qb);
+
+            const uint32_t nr = n_lp++;
+            std::memcpy(l_cfs[nr], rc, m);
+            std::memcpy(a.piv_rhs[nr], a.work_rhs, kMaxPktStride);
+            l_qb[nr] = qb;
+            l_col_row[ll] = static_cast<int32_t>(nr);
+
+            for (uint32_t r2 = 0u; r2 < nr; ++r2) {
+                const uint8_t f = l_cfs[r2][m_h + ll];
+                if (f != 0u) {
+                    for (uint32_t u = 0u; u < m; ++u) l_cfs[r2][u] ^= g_gf.mul(f, l_cfs[nr][u]);
+                    if (qb > l_qb[r2]) l_qb[r2] = qb;
+                    g_gf.mul_add(a.piv_rhs[r2], a.piv_rhs[nr], f, qb);
+                }
+            }
+        } else if (!h_harvested) {
+            // L-eliminated Schur residual over H unknowns!
+            insert_h_eq(rc, a.work_rhs, qb, /*from_full=*/true);
+        }
+    }
+
+    if (used_schur_borrow) a.schur_borrow_events += 1u;
+    if (!h_harvested || n_lp < m_l) return false;
+    for (uint32_t lj = 0u; lj < m_l; ++lj) {
+        const int32_t pr = l_col_row[lj];
+        if (pr < 0) return false;
+        std::memcpy(a.out_slots[l_unk[lj]], a.piv_rhs[pr], kMaxPktStride);
+    }
+    return true;
+}
+
 // D-4: GENUINE Krylov / Minimal-Polynomial Iterative Solver over GF(2^8) (ZERO delegation to D-1 or D-2!)
-//   1. Computes exact minimal annihilating polynomial mu_A(lambda) = lambda^d + c_{d-1} lambda^{d-1} + ... + c_0
-//      (sum_{k=0}^d c_k A^k == 0 in GF(256)^{m x m}, with c_0 != 0 iff det(A) != 0).
-//   2. Evaluates payload Krylov sequence K_0 = B, K_k = A * K_{k-1} for k = 1 .. d-1 inside DecArena (< 2 KiB stack!).
-//   3. Forms exact algebraic solution X = A^{-1} B = c_0^{-1} * sum_{k=1}^d c_k K_{k-1} directly into out_slots!
 bool solve_d4_krylov_wiedemann(const CohortProblem& p, DecArena& a) noexcept {
     uint32_t m = 0u;
     for (uint32_t c = 0u; c < p.n_cols; ++c) {
@@ -843,28 +1227,35 @@ bool solve_d4_krylov_wiedemann(const CohortProblem& p, DecArena& a) noexcept {
     if (m == 0u) return true;
     if (p.n_rep < m) return false;
 
+    uint32_t sel_rows[kMaxDecRows]{};
+    if (p.n_rep == m) {
+        for (uint32_t r = 0u; r < m; ++r) sel_rows[r] = r;
+    } else if (!select_independent_rows(p, a.unk_cols, m, sel_rows)) {
+        return false;
+    }
+
     uint16_t max_qb = 64u;
-    for (uint32_t r = 0u; r < m; ++r) {
+    for (uint32_t i = 0u; i < m; ++i) {
+        const uint32_t r = sel_rows[i];
         uint16_t qb = p.rep_active_b[r];
-        std::memcpy(a.piv_rhs[r], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
-        std::memset(a.piv_rhs[r] + qb, 0, kMaxPktStride - qb);
+        std::memcpy(a.piv_rhs[i], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
+        std::memset(a.piv_rhs[i] + qb, 0, kMaxPktStride - qb);
         for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
-            const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+            const uint8_t cf = prob_coeff(p, r, c);
             if (!p.is_lost[c]) {
                 const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
                 if (sb > qb) qb = sb;
-                g_gf.mul_add(a.piv_rhs[r], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
+                g_gf.mul_add(a.piv_rhs[i], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
             }
         }
         for (uint32_t j = 0u; j < m; ++j) {
-            a.coeffs[r][j] = (a.unk_cols[j] < p.rep_cov_cols[r])
-                                 ? g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(a.unk_cols[j]))
+            a.coeffs[i][j] = (a.unk_cols[j] < p.rep_cov_cols[r])
+                                 ? prob_coeff(p, r, a.unk_cols[j])
                                  : 0u;
         }
         if (qb > max_qb) max_qb = qb;
     }
 
-    // Build flattened matrix powers M_k = A^k (each m*m bytes) and find first linear dependence M_d = sum_{k=0}^{d-1} c_k M_k!
     const uint32_t m2 = m * m;
     std::memset(a.kry_mat[0], 0, m2);
     for (uint32_t i = 0u; i < m; ++i) a.kry_mat[0][i * m + i] = 1u;
@@ -886,7 +1277,6 @@ bool solve_d4_krylov_wiedemann(const CohortProblem& p, DecArena& a) noexcept {
             }
         }
 
-        // Reduce [M_k | e_k] against previous independent matrix powers 0 .. k-1
         std::memcpy(a.kry_elim[k], a.kry_mat[k], m2);
         std::memset(a.kry_elim[k] + m2, 0, m + 1u);
         a.kry_elim[k][m2 + k] = 1u;
@@ -906,7 +1296,6 @@ bool solve_d4_krylov_wiedemann(const CohortProblem& p, DecArena& a) noexcept {
             if (a.kry_elim[k][u] != 0u) { lead = static_cast<int32_t>(u); break; }
         }
         if (lead < 0) {
-            // Exact minimal polynomial found at degree d = k! sum_{i=0}^k c_i A^i == 0
             deg_d = k;
             for (uint32_t i = 0u; i <= k; ++i) minpoly_c[i] = a.kry_elim[k][m2 + i];
             break;
@@ -928,9 +1317,8 @@ bool solve_d4_krylov_wiedemann(const CohortProblem& p, DecArena& a) noexcept {
         piv_col_for_basis[k] = lead;
     }
 
-    if (deg_d == 0u || minpoly_c[0] == 0u) return false;  // Singular matrix A!
+    if (deg_d == 0u || minpoly_c[0] == 0u) return false;
 
-    // Compute payload Krylov sequence K_0 = B, K_1 = A K_0, ..., K_{d-1} = A K_{d-2}
     for (uint32_t r = 0u; r < m; ++r) {
         std::memcpy(a.kry_rhs[0][r], a.piv_rhs[r], max_qb);
     }
@@ -943,7 +1331,6 @@ bool solve_d4_krylov_wiedemann(const CohortProblem& p, DecArena& a) noexcept {
         }
     }
 
-    // Form X = c_0^{-1} * sum_{k=1}^{deg_d} c_k * K_{k-1} directly into out_slots!
     const uint8_t inv_c0 = g_gf.inv_tbl[minpoly_c[0]];
     for (uint32_t r = 0u; r < m; ++r) {
         uint8_t* dst = a.out_slots[a.unk_cols[r]];
@@ -956,20 +1343,196 @@ bool solve_d4_krylov_wiedemann(const CohortProblem& p, DecArena& a) noexcept {
     return true;
 }
 
-// Helper: closed-form O(r^2) Barycentric Cauchy inverse multiply out_j = sum_i (C^{-1})_{j,i} rhs_i
-void barycentric_cauchy_invert_apply(
+// Massey (1969) Berlekamp-Massey minimal connection polynomial C(z) = 1 + c_1 z + ... + c_L z^L over GF(2^8)
+uint32_t berlekamp_massey_gf256(const uint8_t* s, uint32_t N, uint8_t C[2u * kMaxDecRows + 2u]) noexcept {
+    uint8_t B[2u * kMaxDecRows + 2u]{};
+    uint8_t T[2u * kMaxDecRows + 2u]{};
+    std::memset(C, 0, 2u * kMaxDecRows + 2u);
+    C[0] = 1u;
+    B[0] = 1u;
+    uint32_t L = 0u;
+    uint32_t m_shift = 1u;
+    uint8_t b_last = 1u;
+
+    for (uint32_t n = 0u; n < N; ++n) {
+        uint8_t d = s[n];
+        for (uint32_t i = 1u; i <= L; ++i) {
+            d ^= g_gf.mul(C[i], s[n - i]);
+        }
+        if (d == 0u) {
+            ++m_shift;
+        } else {
+            std::memcpy(T, C, 2u * kMaxDecRows + 2u);
+            const uint8_t coef = g_gf.mul(d, g_gf.inv_tbl[b_last]);
+            for (uint32_t i = 0u; i + m_shift <= N; ++i) {
+                if (B[i] != 0u) C[i + m_shift] ^= g_gf.mul(coef, B[i]);
+            }
+            if (2u * L <= n) {
+                L = n + 1u - L;
+                std::memcpy(B, T, 2u * kMaxDecRows + 2u);
+                b_last = d;
+                m_shift = 1u;
+            } else {
+                ++m_shift;
+            }
+        }
+    }
+    return L;
+}
+
+// D-4b (`E3`): GENUINE Scalar-Projected Wiedemann + Berlekamp-Massey Solver over GF(2^8)!
+//   Uses Kaltofen-Wiedemann deterministic minpoly accumulation via Massey (1969) Berlekamp-Massey
+//   on projected scalar Krylov sequences s_t = (A^t r)_{u_0} (ZERO m^2 x m^2 matrix RREF, ZERO delegation!),
+//   rejects singular matrices iff mu_A(0) == p_L == 0, and evaluates X = p_L^{-1} sum_{i=0}^{L-1} p_i K_{L-1-i}.
+bool solve_d4_wiedemann_bm(const CohortProblem& p, DecArena& a) noexcept {
+    uint32_t m = 0u;
+    for (uint32_t c = 0u; c < p.n_cols; ++c) {
+        if (p.is_lost[c]) a.unk_cols[m++] = c;
+    }
+    if (m == 0u) return true;
+    if (p.n_rep < m) return false;
+
+    uint32_t sel_rows[kMaxDecRows]{};
+    if (p.n_rep == m) {
+        for (uint32_t r = 0u; r < m; ++r) sel_rows[r] = r;
+    } else if (!select_independent_rows(p, a.unk_cols, m, sel_rows)) {
+        return false;
+    }
+
+    uint16_t max_qb = 64u;
+    for (uint32_t i = 0u; i < m; ++i) {
+        const uint32_t r = sel_rows[i];
+        uint16_t qb = p.rep_active_b[r];
+        std::memcpy(a.piv_rhs[i], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
+        std::memset(a.piv_rhs[i] + qb, 0, kMaxPktStride - qb);
+        for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
+            const uint8_t cf = prob_coeff(p, r, c);
+            if (!p.is_lost[c]) {
+                const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
+                if (sb > qb) qb = sb;
+                g_gf.mul_add(a.piv_rhs[i], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
+            }
+        }
+        for (uint32_t j = 0u; j < m; ++j) {
+            a.coeffs[i][j] = (a.unk_cols[j] < p.rep_cov_cols[r])
+                                 ? prob_coeff(p, r, a.unk_cols[j])
+                                 : 0u;
+        }
+        if (qb > max_qb) max_qb = qb;
+    }
+
+    auto matvec = [&](const uint8_t* vin, uint8_t* vout) {
+        for (uint32_t r = 0u; r < m; ++r) {
+            uint8_t acc = 0u;
+            for (uint32_t c = 0u; c < m; ++c) acc ^= g_gf.mul(a.coeffs[r][c], vin[c]);
+            vout[r] = acc;
+        }
+    };
+
+    // Running monic connection polynomial P(z) = 1 + p_1 z + ... + p_L z^L => A^L + p_1 A^{L-1} + ... + p_L I = 0
+    uint8_t P[2u * kMaxDecRows + 2u]{};
+    P[0] = 1u;
+    uint32_t deg_P = 0u;
+
+    for (uint32_t basis_j = 0u; basis_j < m && deg_P <= m; ++basis_j) {
+        while (deg_P <= m) {
+            // Evaluate residual r = (A^{deg_P} + p_1 A^{deg_P-1} + ... + p_{deg_P} I) e_{basis_j} via Horner!
+            uint8_t cur[kMaxDecRows]{};
+            uint8_t nxt[kMaxDecRows]{};
+            cur[basis_j] = P[0];  // 1
+            for (uint32_t k = 1u; k <= deg_P; ++k) {
+                matvec(cur, nxt);
+                nxt[basis_j] ^= P[k];
+                std::memcpy(cur, nxt, m);
+            }
+            int32_t nz_coord = -1;
+            for (uint32_t i = 0u; i < m; ++i) {
+                if (cur[i] != 0u) { nz_coord = static_cast<int32_t>(i); break; }
+            }
+            if (nz_coord < 0) break;  // P(A) e_{basis_j} == 0!
+
+            const uint32_t rem_deg = m - deg_P;
+            if (rem_deg == 0u) return false;
+            const uint32_t seq_len = 2u * rem_deg;
+            uint8_t seq[2u * kMaxDecRows + 2u]{};
+            uint8_t v_cur[kMaxDecRows]{};
+            uint8_t v_nxt[kMaxDecRows]{};
+            std::memcpy(v_cur, cur, m);
+            // Project onto pseudo-random full-support linear form u with u[nz_coord] chosen so s[0] != 0
+            uint8_t u_proj[kMaxDecRows]{};
+            for (uint32_t i = 0u; i < m; ++i) {
+                u_proj[i] = static_cast<uint8_t>(1u + ((i * 29u + basis_j * 7u + deg_P * 13u) % 254u));
+            }
+            uint8_t s0 = 0u;
+            for (uint32_t i = 0u; i < m; ++i) s0 ^= g_gf.mul(u_proj[i], v_cur[i]);
+            if (s0 == 0u) {
+                std::memset(u_proj, 0, m);
+                u_proj[static_cast<uint32_t>(nz_coord)] = 1u;
+            }
+            for (uint32_t t = 0u; t < seq_len; ++t) {
+                uint8_t st = 0u;
+                for (uint32_t i = 0u; i < m; ++i) st ^= g_gf.mul(u_proj[i], v_cur[i]);
+                seq[t] = st;
+                if (t + 1u < seq_len) {
+                    matvec(v_cur, v_nxt);
+                    std::memcpy(v_cur, v_nxt, m);
+                }
+            }
+
+            uint8_t Q[2u * kMaxDecRows + 2u]{};
+            const uint32_t deg_Q = berlekamp_massey_gf256(seq, seq_len, Q);
+            if (deg_Q == 0u || deg_P + deg_Q > m) return false;
+
+            uint8_t P_new[2u * kMaxDecRows + 2u]{};
+            for (uint32_t i = 0u; i <= deg_P; ++i) {
+                for (uint32_t j = 0u; j <= deg_Q; ++j) {
+                    P_new[i + j] ^= g_gf.mul(P[i], Q[j]);
+                }
+            }
+            deg_P += deg_Q;
+            std::memcpy(P, P_new, deg_P + 1u);
+        }
+    }
+
+    // Minimal polynomial P(A) = A^L + p_1 A^{L-1} + ... + p_L I == 0 => invertible iff p_L != 0!
+    if (deg_P == 0u || P[deg_P] == 0u) return false;
+
+    for (uint32_t r = 0u; r < m; ++r) {
+        std::memcpy(a.kry_rhs[0][r], a.piv_rhs[r], max_qb);
+    }
+    for (uint32_t step = 1u; step < deg_P; ++step) {
+        for (uint32_t r = 0u; r < m; ++r) {
+            std::memset(a.kry_rhs[step][r], 0, max_qb);
+            for (uint32_t j = 0u; j < m; ++j) {
+                g_gf.mul_add(a.kry_rhs[step][r], a.kry_rhs[step - 1u][j], a.coeffs[r][j], max_qb);
+            }
+        }
+    }
+
+    // A^{-1} B = p_L^{-1} * sum_{i=0}^{L-1} p_i * K_{L - 1 - i}
+    const uint8_t inv_pL = g_gf.inv_tbl[P[deg_P]];
+    for (uint32_t r = 0u; r < m; ++r) {
+        uint8_t* dst = a.out_slots[a.unk_cols[r]];
+        std::memset(dst, 0, kMaxPktStride);
+        for (uint32_t i = 0u; i < deg_P; ++i) {
+            const uint8_t wt = g_gf.mul(inv_pL, P[i]);
+            g_gf.mul_add(dst, a.kry_rhs[deg_P - 1u - i][r], wt, max_qb);
+        }
+    }
+    return true;
+}
+
+// Helper: closed-form O(r^2) Barycentric Cauchy inverse weights (with optional column-scaling col_scale != nullptr for M1!)
+void compute_barycentric_cauchy_inv(
     uint32_t m,
     const uint8_t* x_arr,
     const uint8_t* y_arr,
-    const uint8_t rhs[][kMaxPktStride],
-    const uint32_t* dst_cols,
-    uint8_t out_slots[][kMaxPktStride],
-    uint16_t max_qb) noexcept {
+    const uint8_t* col_scale_inv,
+    uint8_t out_inv[kMaxDecRows][kMaxDecRows]) noexcept {
     uint8_t u_wt[kMaxDecRows]{};
     uint8_t v_wt[kMaxDecRows]{};
     for (uint32_t i = 0u; i < m; ++i) {
-        uint8_t num = 1u;
-        uint8_t den = 1u;
+        uint8_t num = 1u, den = 1u;
         for (uint32_t k = 0u; k < m; ++k) {
             num = g_gf.mul(num, x_arr[i] ^ y_arr[k]);
             if (k != i) den = g_gf.mul(den, x_arr[i] ^ x_arr[k]);
@@ -977,29 +1540,44 @@ void barycentric_cauchy_invert_apply(
         u_wt[i] = g_gf.mul(num, g_gf.inv_tbl[den]);
     }
     for (uint32_t j = 0u; j < m; ++j) {
-        uint8_t num = 1u;
-        uint8_t den = 1u;
+        uint8_t num = 1u, den = 1u;
         for (uint32_t k = 0u; k < m; ++k) {
             num = g_gf.mul(num, x_arr[k] ^ y_arr[j]);
             if (k != j) den = g_gf.mul(den, y_arr[j] ^ y_arr[k]);
         }
         v_wt[j] = g_gf.mul(num, g_gf.inv_tbl[den]);
+        if (col_scale_inv != nullptr) {
+            v_wt[j] = g_gf.mul(v_wt[j], col_scale_inv[j]);
+        }
     }
     for (uint32_t j = 0u; j < m; ++j) {
-        uint8_t* dst = out_slots[dst_cols[j]];
-        std::memset(dst, 0, kMaxPktStride);
         for (uint32_t i = 0u; i < m; ++i) {
-            const uint8_t inv_ij = g_gf.mul(g_gf.mul(u_wt[i], v_wt[j]), g_gf.inv_tbl[x_arr[i] ^ y_arr[j]]);
-            g_gf.mul_add(dst, rhs[i], inv_ij, max_qb);
+            out_inv[j][i] = g_gf.mul(g_gf.mul(u_wt[i], v_wt[j]), g_gf.inv_tbl[x_arr[i] ^ y_arr[j]]);
         }
     }
 }
 
-// D-5: Direct O(r^2) Barycentric Cauchy Algebraic Inversion
-//   - Sealed cohorts: 1-stage O(m^2) Barycentric Cauchy inverse.
-//   - Unsealed 2-block Cauchy cohorts (when early H repairs == m_H): 2-stage O(m_H^2 + m_L^2) Barycentric Cauchy!
-//   - Unsealed rank-deficient early-H cohorts (early H repairs < m_H -> mixed zero/Cauchy matrix):
-//     explicitly increments `non_cauchy_fallback_events` and inverts the scalar m x m matrix natively.
+void barycentric_cauchy_invert_apply(
+    uint32_t m,
+    const uint8_t* x_arr,
+    const uint8_t* y_arr,
+    const uint8_t* col_scale_inv,
+    const uint8_t rhs[][kMaxPktStride],
+    const uint32_t* dst_cols,
+    uint8_t out_slots[][kMaxPktStride],
+    uint16_t max_qb) noexcept {
+    uint8_t inv_mat[kMaxDecRows][kMaxDecRows]{};
+    compute_barycentric_cauchy_inv(m, x_arr, y_arr, col_scale_inv, inv_mat);
+    for (uint32_t j = 0u; j < m; ++j) {
+        uint8_t* dst = out_slots[dst_cols[j]];
+        std::memset(dst, 0, kMaxPktStride);
+        for (uint32_t i = 0u; i < m; ++i) {
+            g_gf.mul_add(dst, rhs[i], inv_mat[j][i], max_qb);
+        }
+    }
+}
+
+// D-5: Direct O(r^2) Barycentric Cauchy Algebraic Inversion (supports BOTH raw Cauchy and column-scaled M1!)
 bool solve_d5_direct_cauchy(const CohortProblem& p, DecArena& a) noexcept {
     uint32_t h_unk[kMaxDecCols]{};
     uint32_t l_unk[kMaxDecCols]{};
@@ -1013,19 +1591,26 @@ bool solve_d5_direct_cauchy(const CohortProblem& p, DecArena& a) noexcept {
     }
     if (m == 0u) return true;
     if (p.n_rep < m) return false;
+    // M1 wraps row indices mod 15, so > 15 erasures cannot have > 15 distinct M1 rows
+    if (p.use_m1_matrix && m > 15u) return false;
+
+    auto row_x_of = [&](uint32_t r) -> uint8_t {
+        return p.use_m1_matrix ? static_cast<uint8_t>(240u + (r % 15u)) : p.rep_x[r];
+    };
 
     if (!p.unsealed_mid || p.n_early_h_rep == 0u) {
         uint16_t max_qb = 64u;
-        uint8_t x_arr[kMaxDecRows]{}, y_arr[kMaxDecRows]{};
+        uint8_t x_arr[kMaxDecRows]{}, y_arr[kMaxDecRows]{}, cscale_inv[kMaxDecRows]{};
         for (uint32_t r = 0u; r < m; ++r) {
-            x_arr[r] = p.rep_x[r];
+            x_arr[r] = row_x_of(r);
             y_arr[r] = static_cast<uint8_t>(a.unk_cols[r]);
+            cscale_inv[r] = g_gf.inv_tbl[static_cast<uint8_t>(240u ^ y_arr[r])];
             uint16_t qb = p.rep_active_b[r];
             std::memcpy(a.piv_rhs[r], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
             std::memset(a.piv_rhs[r] + qb, 0, kMaxPktStride - qb);
             for (uint32_t c = 0u; c < p.n_cols; ++c) {
                 if (!p.is_lost[c]) {
-                    const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+                    const uint8_t cf = prob_coeff(p, r, c);
                     const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
                     if (sb > qb) qb = sb;
                     g_gf.mul_add(a.piv_rhs[r], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
@@ -1033,23 +1618,24 @@ bool solve_d5_direct_cauchy(const CohortProblem& p, DecArena& a) noexcept {
             }
             if (qb > max_qb) max_qb = qb;
         }
-        barycentric_cauchy_invert_apply(m, x_arr, y_arr, a.piv_rhs, a.unk_cols, a.out_slots, max_qb);
+        barycentric_cauchy_invert_apply(
+            m, x_arr, y_arr, p.use_m1_matrix ? cscale_inv : nullptr, a.piv_rhs, a.unk_cols, a.out_slots, max_qb);
         return true;
     }
 
-    if (p.n_early_h_rep == m_h) {
-        // Pure 2-Block Triangular Cauchy: solve H block by Barycentric Cauchy, fold X_H, solve L block by Barycentric Cauchy!
+    if (p.n_early_h_rep == m_h && (!p.use_m1_matrix || (m_h + m_l <= 15u))) {
         uint16_t max_hqb = 64u;
-        uint8_t xh[kMaxDecRows]{}, yh[kMaxDecRows]{};
+        uint8_t xh[kMaxDecRows]{}, yh[kMaxDecRows]{}, hscale_inv[kMaxDecRows]{};
         for (uint32_t i = 0u; i < m_h; ++i) {
-            xh[i] = p.rep_x[i];
+            xh[i] = row_x_of(i);
             yh[i] = static_cast<uint8_t>(h_unk[i]);
+            hscale_inv[i] = g_gf.inv_tbl[static_cast<uint8_t>(240u ^ yh[i])];
             uint16_t qb = p.rep_active_b[i];
             std::memcpy(a.stage1_rhs[i], p.rep_wire.data() + static_cast<size_t>(i) * kMaxPktStride, qb);
             std::memset(a.stage1_rhs[i] + qb, 0, kMaxPktStride - qb);
             for (uint32_t c = 0u; c < p.n_h; ++c) {
                 if (!p.is_lost[c]) {
-                    const uint8_t cf = g_gf.raw_cauchy(p.rep_x[i], static_cast<uint8_t>(c));
+                    const uint8_t cf = prob_coeff(p, i, c);
                     const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
                     if (sb > qb) qb = sb;
                     g_gf.mul_add(a.stage1_rhs[i], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
@@ -1057,20 +1643,22 @@ bool solve_d5_direct_cauchy(const CohortProblem& p, DecArena& a) noexcept {
             }
             if (qb > max_hqb) max_hqb = qb;
         }
-        barycentric_cauchy_invert_apply(m_h, xh, yh, a.stage1_rhs, h_unk, a.out_slots, max_hqb);
+        barycentric_cauchy_invert_apply(
+            m_h, xh, yh, p.use_m1_matrix ? hscale_inv : nullptr, a.stage1_rhs, h_unk, a.out_slots, max_hqb);
         if (m_l == 0u) return true;
 
         uint16_t max_lqb = 64u;
-        uint8_t xl[kMaxDecRows]{}, yl[kMaxDecRows]{};
+        uint8_t xl[kMaxDecRows]{}, yl[kMaxDecRows]{}, lscale_inv[kMaxDecRows]{};
         for (uint32_t i = 0u; i < m_l; ++i) {
             const uint32_t r = m_h + i;
-            xl[i] = p.rep_x[r];
+            xl[i] = row_x_of(r);
             yl[i] = static_cast<uint8_t>(l_unk[i]);
+            lscale_inv[i] = g_gf.inv_tbl[static_cast<uint8_t>(240u ^ yl[i])];
             uint16_t qb = p.rep_active_b[r];
             std::memcpy(a.piv_rhs[i], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
             std::memset(a.piv_rhs[i] + qb, 0, kMaxPktStride - qb);
             for (uint32_t c = 0u; c < p.n_cols; ++c) {
-                const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+                const uint8_t cf = prob_coeff(p, r, c);
                 const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
                 if (sb > qb) qb = sb;
                 if (!p.is_lost[c]) {
@@ -1081,32 +1669,40 @@ bool solve_d5_direct_cauchy(const CohortProblem& p, DecArena& a) noexcept {
             }
             if (qb > max_lqb) max_lqb = qb;
         }
-        barycentric_cauchy_invert_apply(m_l, xl, yl, a.piv_rhs, l_unk, a.out_slots, max_lqb);
+        barycentric_cauchy_invert_apply(
+            m_l, xl, yl, p.use_m1_matrix ? lscale_inv : nullptr, a.piv_rhs, l_unk, a.out_slots, max_lqb);
         return true;
     }
 
     // Coupled non-Cauchy staircase (0 < n_early_h_rep < m_h): explicit fallback counter + scalar inverse GEMM
     a.non_cauchy_fallback_events += 1u;
+    uint32_t sel_rows[kMaxDecRows]{};
+    if (p.n_rep == m) {
+        for (uint32_t i = 0u; i < m; ++i) sel_rows[i] = i;
+    } else if (!select_independent_rows(p, a.unk_cols, m, sel_rows)) {
+        return false;
+    }
     uint8_t aug[kMaxDecRows][2u * kMaxDecRows]{};
     uint16_t max_qb = 64u;
-    for (uint32_t r = 0u; r < m; ++r) {
+    for (uint32_t i = 0u; i < m; ++i) {
+        const uint32_t r = sel_rows[i];
         uint16_t qb = p.rep_active_b[r];
-        std::memcpy(a.piv_rhs[r], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
-        std::memset(a.piv_rhs[r] + qb, 0, kMaxPktStride - qb);
+        std::memcpy(a.piv_rhs[i], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
+        std::memset(a.piv_rhs[i] + qb, 0, kMaxPktStride - qb);
         for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
             if (!p.is_lost[c]) {
-                const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
+                const uint8_t cf = prob_coeff(p, r, c);
                 const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
                 if (sb > qb) qb = sb;
-                g_gf.mul_add(a.piv_rhs[r], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
+                g_gf.mul_add(a.piv_rhs[i], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
             }
         }
         if (qb > max_qb) max_qb = qb;
         for (uint32_t j = 0u; j < m; ++j) {
-            aug[r][j] = (a.unk_cols[j] < p.rep_cov_cols[r])
-                            ? g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(a.unk_cols[j]))
+            aug[i][j] = (a.unk_cols[j] < p.rep_cov_cols[r])
+                            ? prob_coeff(p, r, a.unk_cols[j])
                             : 0u;
-            aug[r][m + j] = (r == j) ? 1u : 0u;
+            aug[i][m + j] = (i == j) ? 1u : 0u;
         }
     }
     for (uint32_t col = 0u; col < m; ++col) {
@@ -1137,11 +1733,13 @@ bool solve_d5_direct_cauchy(const CohortProblem& p, DecArena& a) noexcept {
     return true;
 }
 
-// D-5+: Lazy Deferred Row-Transform (`D <- D R_0` batched GEMM) + Rolling Canonicalization Hybrid
+// D-5+ (`E3`): Genuine Lazy-GEMM Payload-Deferred Workspace Solver (ZERO delegation to D-5!)
+//   1. Solves scalar transform R_0 = A^{-1} in `a.r0_xform` FIRST (using O(m^2) Barycentric Cauchy
+//      when sealed/full-support, or scalar Gauss-Jordan on unsealed staircases, before touching payloads!).
+//   2. Streams each known source ONCE across `stage1_rhs[0..m-1]` in 32-byte L1D-hot strips.
+//   3. Applies `out_slots[unk_j] = sum_i R_0[j][i] * stage1_rhs[i]` in a strip-mined 4-output
+//      register-blocked GEMM pass (`0` intermediate `piv_rhs` payload row swaps or per-pivot payload updates!).
 bool solve_d5_plus_lazy_hybrid(const CohortProblem& p, DecArena& a, bool force_rolling_carry) noexcept {
-    if (!p.unsealed_mid && !force_rolling_carry) {
-        return solve_d5_direct_cauchy(p, a);
-    }
     uint32_t m = 0u;
     for (uint32_t c = 0u; c < p.n_cols; ++c) {
         if (p.is_lost[c]) a.unk_cols[m++] = c;
@@ -1149,63 +1747,136 @@ bool solve_d5_plus_lazy_hybrid(const CohortProblem& p, DecArena& a, bool force_r
     if (m == 0u) return true;
     if (p.n_rep < m) return false;
 
-    // Step 1: Lazy deferred known-source fold into stage1_rhs + scalar transform accumulation R_0 = A^{-1}
-    uint8_t aug[kMaxDecRows][2u * kMaxDecRows]{};
-    uint16_t max_qb = 64u;
-    for (uint32_t r = 0u; r < m; ++r) {
-        uint16_t qb = p.rep_active_b[r];
-        std::memcpy(a.stage1_rhs[r], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
-        std::memset(a.stage1_rhs[r] + qb, 0, kMaxPktStride - qb);
-        for (uint32_t c = 0u; c < p.rep_cov_cols[r]; ++c) {
-            if (!p.is_lost[c]) {
-                const uint8_t cf = g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(c));
-                const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
-                if (sb > qb) qb = sb;
-                g_gf.mul_add(a.stage1_rhs[r], p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride, cf, sb);
-            }
-        }
-        a.row_b[r] = qb;
-        if (qb > max_qb) max_qb = qb;
-        for (uint32_t j = 0u; j < m; ++j) {
-            aug[r][j] = (a.unk_cols[j] < p.rep_cov_cols[r])
-                            ? g_gf.raw_cauchy(p.rep_x[r], static_cast<uint8_t>(a.unk_cols[j]))
-                            : 0u;
-            aug[r][m + j] = (r == j) ? 1u : 0u;
-        }
-    }
-    for (uint32_t col = 0u; col < m; ++col) {
-        int32_t piv = -1;
-        for (uint32_t row = col; row < m; ++row) {
-            if (aug[row][col] != 0u) { piv = static_cast<int32_t>(row); break; }
-        }
-        if (piv < 0) return false;
-        if (static_cast<uint32_t>(piv) != col) {
-            for (uint32_t u = 0u; u < 2u * m; ++u) std::swap(aug[col][u], aug[piv][u]);
-        }
-        const uint8_t inv = g_gf.inv_tbl[aug[col][col]];
-        for (uint32_t u = col; u < 2u * m; ++u) aug[col][u] = g_gf.mul(aug[col][u], inv);
-        for (uint32_t row = 0u; row < m; ++row) {
-            if (row != col && aug[row][col] != 0u) {
-                const uint8_t f = aug[row][col];
-                for (uint32_t u = col; u < 2u * m; ++u) aug[row][u] ^= g_gf.mul(f, aug[col][u]);
-            }
-        }
-    }
-    // Step 2: Apply deferred transform D <- R_0 * stage1_rhs AND canonicalize surviving pivot buffers for rolling carry!
-    a.non_cauchy_fallback_events += 1u;
-    for (uint32_t j = 0u; j < m; ++j) {
-        std::memset(a.piv_rhs[j], 0, max_qb);
+    uint32_t sel_rows[kMaxDecRows]{};
+    const bool pure_sealed_cauchy =
+        (!p.unsealed_mid || p.n_early_h_rep == 0u) && (!p.use_m1_matrix || m <= 15u);
+
+    if (pure_sealed_cauchy && !force_rolling_carry) {
+        for (uint32_t i = 0u; i < m; ++i) sel_rows[i] = i;
+        uint8_t x_arr[kMaxDecRows]{}, y_arr[kMaxDecRows]{}, cscale_inv[kMaxDecRows]{};
         for (uint32_t i = 0u; i < m; ++i) {
-            a.r0_xform[j][i] = aug[j][m + i];
-            g_gf.mul_add(a.piv_rhs[j], a.stage1_rhs[i], a.r0_xform[j][i], max_qb);
+            x_arr[i] = p.use_m1_matrix ? static_cast<uint8_t>(240u + (i % 15u)) : p.rep_x[i];
+            y_arr[i] = static_cast<uint8_t>(a.unk_cols[i]);
+            cscale_inv[i] = g_gf.inv_tbl[static_cast<uint8_t>(240u ^ y_arr[i])];
         }
-        std::memcpy(a.out_slots[a.unk_cols[j]], a.piv_rhs[j], kMaxPktStride);
+        compute_barycentric_cauchy_inv(
+            m, x_arr, y_arr, p.use_m1_matrix ? cscale_inv : nullptr, a.r0_xform);
+    } else {
+        // Unsealed staircase or rolling canonicalization: scalar RREF transform R_0 = A^{-1}
+        a.non_cauchy_fallback_events += 1u;
+        if (p.n_rep == m) {
+            for (uint32_t i = 0u; i < m; ++i) sel_rows[i] = i;
+        } else if (!select_independent_rows(p, a.unk_cols, m, sel_rows)) {
+            return false;
+        }
+        uint8_t aug[kMaxDecRows][2u * kMaxDecRows]{};
+        for (uint32_t i = 0u; i < m; ++i) {
+            const uint32_t r = sel_rows[i];
+            for (uint32_t j = 0u; j < m; ++j) {
+                aug[i][j] = (a.unk_cols[j] < p.rep_cov_cols[r])
+                                ? prob_coeff(p, r, a.unk_cols[j])
+                                : 0u;
+                aug[i][m + j] = (i == j) ? 1u : 0u;
+            }
+        }
+        for (uint32_t col = 0u; col < m; ++col) {
+            int32_t piv = -1;
+            for (uint32_t row = col; row < m; ++row) {
+                if (aug[row][col] != 0u) { piv = static_cast<int32_t>(row); break; }
+            }
+            if (piv < 0) return false;
+            if (static_cast<uint32_t>(piv) != col) {
+                for (uint32_t u = 0u; u < 2u * m; ++u) std::swap(aug[col][u], aug[piv][u]);
+            }
+            const uint8_t inv = g_gf.inv_tbl[aug[col][col]];
+            for (uint32_t u = col; u < 2u * m; ++u) aug[col][u] = g_gf.mul(aug[col][u], inv);
+            for (uint32_t row = 0u; row < m; ++row) {
+                if (row != col && aug[row][col] != 0u) {
+                    const uint8_t f = aug[row][col];
+                    for (uint32_t u = col; u < 2u * m; ++u) aug[row][u] ^= g_gf.mul(f, aug[col][u]);
+                }
+            }
+        }
+        for (uint32_t j = 0u; j < m; ++j) {
+            for (uint32_t i = 0u; i < m; ++i) a.r0_xform[j][i] = aug[j][m + i];
+        }
+    }
+
+    // Step 2: Populate `stage1_rhs[0..m-1]` and stream each known source ONCE across active syndromes!
+    uint16_t max_qb = 64u;
+    for (uint32_t i = 0u; i < m; ++i) {
+        const uint32_t r = sel_rows[i];
+        const uint16_t qb = p.rep_active_b[r];
+        std::memcpy(a.stage1_rhs[i], p.rep_wire.data() + static_cast<size_t>(r) * kMaxPktStride, qb);
+        std::memset(a.stage1_rhs[i] + qb, 0, kMaxPktStride - qb);
+        a.row_b[i] = qb;
+        if (qb > max_qb) max_qb = qb;
+    }
+    for (uint32_t c = 0u; c < p.n_cols; ++c) {
+        if (p.is_lost[c]) continue;
+        const uint16_t sb = static_cast<uint16_t>(((2u + p.pkt_len[c] + 63u) / 64u) * 64u);
+        if (sb > max_qb) max_qb = sb;
+        const uint8_t* const sp = p.src_truth.data() + static_cast<size_t>(c) * kMaxPktStride;
+        for (uint32_t i = 0u; i < m; ++i) {
+            const uint32_t r = sel_rows[i];
+            if (c < p.rep_cov_cols[r]) {
+                g_gf.mul_add(a.stage1_rhs[i], sp, prob_coeff(p, r, c), sb);
+            }
+        }
+    }
+
+    // Step 3: Register-blocked 4-output Lazy Payload GEMM (`out_slots[unk_j] = sum_i R_0[j][i] * stage1_rhs[i]`)!
+    for (uint32_t j = 0u; j < m; ++j) {
+        std::memset(a.out_slots[a.unk_cols[j]] + max_qb, 0, kMaxPktStride - max_qb);
+    }
+    uint32_t j = 0u;
+#if defined(__AVX2__)
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    for (; j + 4u <= m; j += 4u) {
+        uint8_t* const d0 = a.out_slots[a.unk_cols[j + 0u]];
+        uint8_t* const d1 = a.out_slots[a.unk_cols[j + 1u]];
+        uint8_t* const d2 = a.out_slots[a.unk_cols[j + 2u]];
+        uint8_t* const d3 = a.out_slots[a.unk_cols[j + 3u]];
+        for (size_t off = 0u; off + 32u <= max_qb; off += 32u) {
+            __m256i y0 = _mm256_setzero_si256();
+            __m256i y1 = _mm256_setzero_si256();
+            __m256i y2 = _mm256_setzero_si256();
+            __m256i y3 = _mm256_setzero_si256();
+            for (uint32_t i = 0u; i < m; ++i) {
+                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.stage1_rhs[i] + off));
+                const __m256i vlo = _mm256_and_si256(v, mask0f);
+                const __m256i vhi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f);
+                auto mac = [&](__m256i& acc, uint8_t c) {
+                    if (c == 0u) return;
+                    if (c == 1u) { acc = _mm256_xor_si256(acc, v); return; }
+                    const __m256i tlo = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(g_gf.mul_lo[c])));
+                    const __m256i thi = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(g_gf.mul_hi[c])));
+                    acc = _mm256_xor_si256(acc, _mm256_xor_si256(_mm256_shuffle_epi8(tlo, vlo), _mm256_shuffle_epi8(thi, vhi)));
+                };
+                mac(y0, a.r0_xform[j + 0u][i]);
+                mac(y1, a.r0_xform[j + 1u][i]);
+                mac(y2, a.r0_xform[j + 2u][i]);
+                mac(y3, a.r0_xform[j + 3u][i]);
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + off), y0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d1 + off), y1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d2 + off), y2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d3 + off), y3);
+        }
+    }
+#endif
+    for (; j < m; ++j) {
+        uint8_t* dst = a.out_slots[a.unk_cols[j]];
+        std::memset(dst, 0, max_qb);
+        for (uint32_t i = 0u; i < m; ++i) {
+            g_gf.mul_add(dst, a.stage1_rhs[i], a.r0_xform[j][i], max_qb);
+        }
     }
     return true;
 }
 
-void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentPinnedPool& pool) {
-    std::printf("[Track M2-A] Running 100,000-window adversarial Cartesian var-len + multi-H unsealed + 0xDE-poisoned fuzz...\n");
+void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentPinnedPool& pool, const std::string& bin_sha) {
+    std::printf("[Track M2-A] Running 100,000-window Cartesian fuzz (0..16 erasures, n_rep>=n_er, M1 & Cauchy, 0xDE-poisoned) + 2,000-cohort C99 GF32/M1 corrupted-body rejection check...\n");
     std::atomic<uint64_t> fuzz_ok{0u};
     std::atomic<uint64_t> fuzz_staircase_singular{0u};
     std::atomic<bool> fuzz_fail{false};
@@ -1219,18 +1890,24 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
             if (fuzz_fail.load(std::memory_order_relaxed)) return;
             const uint64_t seed = 0xD5000000ULL + static_cast<uint64_t>(tid) * 100000ULL + i;
             SplitMix64 prng(seed ^ 0xA55AA55A12345678ULL);
-            const uint32_t n_cols = 8u + static_cast<uint32_t>(prng.next() % 41u);   // [8..48] independent
-            const uint32_t max_er = std::min<uint32_t>(12u, n_cols);
-            const uint32_t n_er = static_cast<uint32_t>(prng.next() % (max_er + 1u)); // [0..12] incl. 0 erasures!
+            const uint32_t n_cols = 8u + static_cast<uint32_t>(prng.next() % 41u);   // [8..48]
+            const bool use_m1 = ((prng.next() & 1ULL) != 0ULL);
+            const uint32_t max_er = std::min<uint32_t>(use_m1 ? 15u : 16u, n_cols);
+            const uint32_t n_er = static_cast<uint32_t>(prng.next() % (max_er + 1u)); // [0..16] incl. 0 erasures!
+            const uint32_t max_extra = use_m1 ? std::min<uint32_t>(2u, 15u - n_er) : 2u;
+            const uint32_t extra_rep = (max_extra > 0u && ((prng.next() & 3ULL) == 0ULL))
+                                           ? (1u + static_cast<uint32_t>(prng.next() % max_extra))
+                                           : 0u;
             const bool vlen = ((prng.next() & 1ULL) != 0ULL);
             const bool unsealed = ((prng.next() & 1ULL) != 0ULL);
-            const auto prob = make_cohort_problem(prng.next(), n_cols, n_er, vlen, unsealed);
+            const auto prob = make_cohort_problem(prng.next(), n_cols, n_er, vlen, unsealed, -1, -1, extra_rep, use_m1);
 
             std::memset(ref_arena->out_slots, 0xEE, sizeof(ref_arena->out_slots));
             const bool ref_ok = solve_d1_physical_rref(prob, *ref_arena);
             if (!ref_ok) {
-                // Pure Cauchy (sealed or full-H-block) is MDS and MUST NEVER be singular!
-                // Partial-H staircase over GF(256) (0 < early_h_rep < h_erased) has ~1/255 algebraic singularity.
+                // Full-support Cauchy & column-scaled M1 are MDS (0 singular minors)!
+                // Only partial-support non-Cauchy staircases (0 < early_h_rep < h_erased, where early H rows
+                // have 0 blocks on L columns) can vanish over GF(2^8) with ~1/255 algebraic probability.
                 uint32_t h_lost_cnt = 0u;
                 for (uint32_t c = 0u; c < prob.n_h; ++c) if (prob.is_lost[c]) ++h_lost_cnt;
                 if (!unsealed || prob.n_early_h_rep == 0u || prob.n_early_h_rep >= h_lost_cnt) {
@@ -1252,14 +1929,18 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
                 }
             }
 
-            // Cross-check D-2, D-3, D-4, D-5, D-5+ against D-1 (exact ok==ref_ok + memcmp==0 with 0xDE poisoning!)
-            for (int d = 2; d <= 6; ++d) {
+            // Cross-check ALL 7 candidate solvers against D-1 (exact ok==ref_ok + memcmp==0 with 0xDE poisoning!)
+            for (int d = 2; d <= 8; ++d) {
+                // Direct 1-stage/2-stage Barycentric D-5 assumes exact square n_rep == n_erased
+                if (d == 7 && extra_rep > 0u) continue;
                 std::memset(arena->out_slots, 0xDE, sizeof(arena->out_slots));
                 bool ok = false;
                 if (d == 2) ok = solve_d2_virtual_perm_rref(prob, *arena);
                 else if (d == 3) ok = solve_d3_schur_complement(prob, *arena);
-                else if (d == 4) ok = solve_d4_krylov_wiedemann(prob, *arena);
-                else if (d == 5) ok = solve_d5_direct_cauchy(prob, *arena);
+                else if (d == 4) ok = solve_d3_incremental_schur(prob, *arena);
+                else if (d == 5) ok = solve_d4_krylov_wiedemann(prob, *arena);
+                else if (d == 6) ok = solve_d4_wiedemann_bm(prob, *arena);
+                else if (d == 7) ok = solve_d5_direct_cauchy(prob, *arena);
                 else ok = solve_d5_plus_lazy_hybrid(prob, *arena, unsealed);
                 if (ok != ref_ok) {
                     fuzz_fail.store(true, std::memory_order_relaxed);
@@ -1281,16 +1962,100 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
         }
     });
 
+    // Production C99 GF(2^32) + GF(2^8) M1 Corrupted-Body Rejection & Poisoned-Pivot Recovery Sub-Audit (`C1`/`E3`):
+    std::atomic<uint64_t> corrupt_reject_ok{0u};
+    (void)pool.run_timed(n_fuzz_threads, [&](uint32_t tid) {
+        const uint32_t per_t = 2000u / n_fuzz_threads;
+        SplitMix64 rng(0xC10000ULL + tid * 9973ULL);
+        for (uint32_t tr = 0u; tr < per_t; ++tr) {
+            const uint32_t law = ((tr & 1u) == 0u) ? SERVAL_V2_LAW_UEP_2TIER_EGS : SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY;
+            serval_v2_options_t eo{}, do_opts{};
+            if (serval_stream_v2_config_default(&eo, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK) {
+                fuzz_fail.store(true); return;
+            }
+            eo.role = SERVAL_V2_ROLE_ENCODER;
+            eo.w = 32u;
+            eo.packet_bytes = 250u;
+            eo.coding_law = law;
+            eo.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+            eo.session_epoch = 0x880000ULL + tid * 10000u + tr;
+            do_opts = eo;
+            do_opts.role = SERVAL_V2_ROLE_DECODER;
+            do_opts.u_cap = 16u;
+            do_opts.v_max = 32u;
+
+            size_t ews = 0u, dws = 0u;
+            (void)serval_stream_v2_encoder_workspace_bytes(&eo, &ews);
+            (void)serval_stream_v2_decoder_workspace_bytes(&do_opts, &dws);
+            void* ebuf = std::aligned_alloc(64u, ((ews + 63u) / 64u) * 64u);
+            void* dbuf = std::aligned_alloc(64u, ((dws + 63u) / 64u) * 64u);
+            serval_stream_v2_encoder_t* enc = nullptr;
+            serval_stream_v2_decoder_t* dec = nullptr;
+            (void)serval_stream_v2_encoder_create(&eo, ebuf, ews, &enc);
+            (void)serval_stream_v2_decoder_create(&do_opts, dbuf, dws, &dec);
+
+            std::array<std::vector<uint8_t>, 12> pkts;
+            const uint32_t d0 = static_cast<uint32_t>(rng.next() % 5u);
+            const uint32_t d1 = 5u + static_cast<uint32_t>(rng.next() % 6u);  // s=11 is always known (len=244)!
+            for (uint32_t s = 0u; s < 12u; ++s) {
+                const size_t len = (s == 11u) ? 244u : (16u + (rng.next() % 96u));
+                pkts[s].resize(len);
+                pkts[s][0] = (s < 4u) ? 0u : 2u;
+                for (size_t b = 1u; b < len; ++b) pkts[s][b] = static_cast<uint8_t>(rng.next() & 0xFFu);
+                (void)serval_stream_v2_encoder_add_source(enc, s, pkts[s].data(), len);
+                if (s != d0 && s != d1) {
+                    (void)serval_stream_v2_decoder_add_source(dec, s, pkts[s].data(), len);
+                }
+            }
+            uint8_t r0[512]{}, r1[512]{}, r2[512]{}, r3[512]{};
+            size_t l0 = 0u, l1 = 0u, l2 = 0u, l3 = 0u;
+            (void)serval_stream_v2_encoder_emit_repair(enc, (3ULL << 56u) | 0u, r0, sizeof(r0), &l0);
+            (void)serval_stream_v2_encoder_emit_repair(enc, (3ULL << 56u) | 1u, r1, sizeof(r1), &l1);
+            (void)serval_stream_v2_encoder_emit_repair(enc, (3ULL << 56u) | 2u, r2, sizeof(r2), &l2);
+            (void)serval_stream_v2_encoder_emit_repair(enc, (3ULL << 56u) | 3u, r3, sizeof(r3), &l3);
+            // Corrupt 1 tail-padding / len16-high byte of 2-unknown repair r0 (header CRC16 still 100% valid!):
+            //   - r0 enters RREF as a dormant 2-unknown pivot;
+            //   - valid r1 triggers 2x2 determination, fails validate_and_unpack_slot, and evicts poisoned r0 (`C1`);
+            //   - valid r2 & r3 then solve {d0, d1} 100% bit-exact!
+            r0[l0 - 1u] ^= 0x5Au;
+            (void)serval_stream_v2_decoder_add_repair(dec, 0u, 11u, r0, l0);
+            (void)serval_stream_v2_decoder_add_repair(dec, 1u, 11u, r1, l1);
+            (void)serval_stream_v2_decoder_add_repair(dec, 2u, 11u, r2, l2);
+            (void)serval_stream_v2_decoder_add_repair(dec, 3u, 11u, r3, l3);
+
+            uint64_t pseq = 0u;
+            size_t plen = 0u;
+            uint8_t obuf[300]{};
+            uint32_t rec_cnt = 0u;
+            while (serval_stream_v2_decoder_pop_recovered(dec, &pseq, obuf, sizeof(obuf), &plen) == SERVAL_STATUS_OK) {
+                if ((pseq != d0 && pseq != d1) || plen != pkts[pseq].size() ||
+                    std::memcmp(obuf, pkts[pseq].data(), plen) != 0) {
+                    fuzz_fail.store(true);
+                }
+                ++rec_cnt;
+            }
+            if (rec_cnt != 2u) fuzz_fail.store(true);
+            else corrupt_reject_ok.fetch_add(1u, std::memory_order_relaxed);
+
+            serval_stream_v2_encoder_destroy(enc);
+            serval_stream_v2_decoder_destroy(dec);
+            std::free(ebuf);
+            std::free(dbuf);
+        }
+    });
+
     const uint64_t actual_fuzz_passed = fuzz_ok.load();
     const uint64_t staircase_sing = fuzz_staircase_singular.load();
-    if (fuzz_fail.load() || actual_fuzz_passed != 100000ULL) {
-        std::fprintf(stderr, "[FATAL] Track M2-A differential fuzz failed (passed=%llu/100000)!\n",
-                     static_cast<unsigned long long>(actual_fuzz_passed));
+    if (fuzz_fail.load() || actual_fuzz_passed != 100000ULL || corrupt_reject_ok.load() != 2000ULL) {
+        std::fprintf(stderr, "[FATAL] Track M2-A differential fuzz failed (passed=%llu/100000, corrupt_ok=%llu/2000)!\n",
+                     static_cast<unsigned long long>(actual_fuzz_passed),
+                     static_cast<unsigned long long>(corrupt_reject_ok.load()));
         std::exit(1);
     }
-    std::printf("[Track M2-A] PASS: %llu / 100,000 adversarial Cartesian windows verified across D-1..D-5+ "
-                "(incl. %llu exact GF(256) partial-staircase rank-deficient witnesses rejected identically by all 6 solvers)!\n",
+    std::printf("[Track M2-A] PASS: %llu / 100,000 Cartesian windows (0..16 erasures, M1 & Cauchy) + %llu / 2,000 C99 GF32/M1 corrupted-body recovery checks verified across all 8 solvers "
+                "(incl. %llu partial-support non-Cauchy staircase witnesses rejected identically)!\n",
                 static_cast<unsigned long long>(actual_fuzz_passed),
+                static_cast<unsigned long long>(corrupt_reject_ok.load()),
                 static_cast<unsigned long long>(staircase_sing));
 
     struct Regime {
@@ -1310,22 +2075,25 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
         {"unsealed_varlen_borrowedH_32x6", 32u, 6u, true, true, 3, 1},
     };
 
-    // 7 Arms: D-1, D2_Control_A, D2_Control_B (paired A/A noise floor check!), D-3, D-4, D-5, D-5+
-    const char* dec_names[7] = {
+    // 9 Arms (all 7 original arms preserved + D3_Incremental_Schur + D4_Wiedemann_BM!)
+    static constexpr int kNumArms = 9;
+    const char* dec_names[kNumArms] = {
         "D1_M2DEC_Physical_RREF",
         "D2_Virtual_RowPerm_RREF",
         "D2_Control_B_AA_Check",
         "D3_TwoStage_Schur",
+        "D3_Incremental_Schur",
         "D4_Krylov_MinPoly",
+        "D4_Wiedemann_BM",
         "D5_Direct_Cauchy_Bary",
         "D5Plus_LazyGEMM_Cauchy_Hybrid",
     };
 
     std::ofstream out(out_csv_path);
     out << "decoder,regime,n_cols,n_erased,var_len,unsealed,p50_us,p99_us,"
-           "dec_1t_offered_gbps,dec_1t_ci95_gbps,dec_1t_recovered_gbps,"
-           "sfu_16t_offered_gbps,sfu_16t_ci95_gbps,sfu_16t_recovered_gbps,"
-           "arena_bytes,early_h_events,borrow_or_fallback_events,fuzz_pass_count,git_sha\n";
+           "dec_1t_offered_GBps,dec_1t_ci95_GBps,dec_1t_recovered_GBps,"
+           "sfu_16t_offered_GBps,sfu_16t_ci95_GBps,sfu_16t_recovered_GBps,"
+           "arena_bytes,early_h_events,borrow_or_fallback_events,fuzz_pass_count,aa_1t_delta_pct,aa_16t_delta_pct,git_sha,bin_sha256\n";
 
     std::vector<std::unique_ptr<DecArena>> thread_arenas(16u);
     (void)pool.run_timed(16u, [&](uint32_t tid) {
@@ -1361,20 +2129,22 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
                 case 1: return solve_d2_virtual_perm_rref(pr, ar);
                 case 2: return solve_d2_virtual_perm_rref(pr, ar);
                 case 3: return solve_d3_schur_complement(pr, ar);
-                case 4: return solve_d4_krylov_wiedemann(pr, ar);
-                case 5: return solve_d5_direct_cauchy(pr, ar);
+                case 4: return solve_d3_incremental_schur(pr, ar);
+                case 5: return solve_d4_krylov_wiedemann(pr, ar);
+                case 6: return solve_d4_wiedemann_bm(pr, ar);
+                case 7: return solve_d5_direct_cauchy(pr, ar);
                 default: return solve_d5_plus_lazy_hybrid(pr, ar, rg.unsealed);
             }
         };
 
-        std::vector<double> samples_1t[7];
-        std::vector<double> samples_16t[7];
-        std::vector<double> lat_us[7];
-        uint64_t early_h_cnt[7]{};
-        uint64_t fb_cnt[7]{};
+        std::vector<double> samples_1t[kNumArms];
+        std::vector<double> samples_16t[kNumArms];
+        std::vector<double> lat_us[kNumArms];
+        uint64_t early_h_cnt[kNumArms]{};
+        uint64_t fb_cnt[kNumArms]{};
 
-        // Warmup all 7 arms on pinned cores
-        for (int a = 0; a < 7; ++a) {
+        // Warmup all 9 arms on pinned cores
+        for (int a = 0; a < kNumArms; ++a) {
             (void)pool.run_timed(16u, [&](uint32_t tid) {
                 for (uint32_t it = 0; it < 32u; ++it) {
                     if (!dispatch_arm(a, probs[(it + tid) & 63u], *thread_arenas[tid])) std::exit(1);
@@ -1382,36 +2152,55 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
             });
         }
 
-        // Separate per-cohort latency pass on pinned core 0 (512 samples/arm)
-        for (int a = 0; a < 7; ++a) {
-            lat_us[a].resize(512u);
-            thread_arenas[0]->early_h_recovered_events = 0u;
-            thread_arenas[0]->schur_borrow_events = 0u;
-            thread_arenas[0]->non_cauchy_fallback_events = 0u;
-            (void)pool.run_timed(1u, [&](uint32_t) {
-                for (uint32_t it = 0u; it < 512u; ++it) {
+        // Interleaved per-cohort latency pass on pinned core 0 (2048 samples/arm, shuffled across arms to eliminate drift!)
+        constexpr uint32_t kLatSamples = 2048u;
+        for (int a = 0; a < kNumArms; ++a) {
+            lat_us[a].assign(kLatSamples, 0.0);
+        }
+        uint64_t eh_acc[kNumArms]{};
+        uint64_t fb_acc[kNumArms]{};
+        (void)pool.run_timed(1u, [&](uint32_t) {
+            SplitMix64 lrng(0x77112233ULL + rg.n_cols);
+            int lorder[kNumArms];
+            for (uint32_t it = 0u; it < kLatSamples; ++it) {
+                for (int a = 0; a < kNumArms; ++a) lorder[a] = a;
+                for (int i = kNumArms - 1; i > 0; --i) {
+                    const int j = static_cast<int>(lrng.next() % static_cast<uint64_t>(i + 1));
+                    std::swap(lorder[i], lorder[j]);
+                }
+                for (int idx = 0; idx < kNumArms; ++idx) {
+                    const int a = lorder[idx];
+                    thread_arenas[0]->early_h_recovered_events = 0u;
+                    thread_arenas[0]->schur_borrow_events = 0u;
+                    thread_arenas[0]->non_cauchy_fallback_events = 0u;
                     const auto s0 = std::chrono::steady_clock::now();
                     if (!dispatch_arm(a, probs[it & 63u], *thread_arenas[0])) std::exit(1);
                     const auto s1 = std::chrono::steady_clock::now();
                     lat_us[a][it] = std::chrono::duration<double, std::micro>(s1 - s0).count();
+                    eh_acc[a] += thread_arenas[0]->early_h_recovered_events;
+                    fb_acc[a] += thread_arenas[0]->schur_borrow_events + thread_arenas[0]->non_cauchy_fallback_events;
                 }
-            });
+            }
+        });
+        for (int a = 0; a < kNumArms; ++a) {
             std::sort(lat_us[a].begin(), lat_us[a].end());
-            early_h_cnt[a] = thread_arenas[0]->early_h_recovered_events;
-            fb_cnt[a] = thread_arenas[0]->schur_borrow_events + thread_arenas[0]->non_cauchy_fallback_events;
+            early_h_cnt[a] = eh_acc[a];
+            fb_cnt[a] = fb_acc[a];
         }
 
-        // 31 Randomized Interleaved Paired Blocks across all 7 arms (1T and 16T)
+        // 31 Randomized Interleaved Paired Blocks across all 9 arms:
+        // Run 1T paired sweep first, then warm 16T and run 16T paired sweep so helper cores never enter deep C-states!
         constexpr uint32_t kIters1T = 256u;
-        constexpr uint32_t kIters16T = 256u;
+        constexpr uint32_t kIters16T = 1024u;
         SplitMix64 perm_rng(0xAA005500ULL + rg.n_cols * 31u + rg.n_er);
         for (uint32_t rep = 0u; rep < kPairedRounds; ++rep) {
-            int order[7] = {0, 1, 2, 3, 4, 5, 6};
-            for (int i = 6; i > 0; --i) {
+            int order[kNumArms];
+            for (int i = 0; i < kNumArms; ++i) order[i] = i;
+            for (int i = kNumArms - 1; i > 0; --i) {
                 const int j = static_cast<int>(perm_rng.next() % static_cast<uint64_t>(i + 1));
                 std::swap(order[i], order[j]);
             }
-            for (int idx = 0; idx < 7; ++idx) {
+            for (int idx = 0; idx < kNumArms; ++idx) {
                 const int a = order[idx];
                 const double sec1 = pool.run_timed(1u, [&](uint32_t tid) {
                     auto& ar = *thread_arenas[tid];
@@ -1420,7 +2209,27 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
                     }
                 });
                 samples_1t[a].push_back((kIters1T * avg_cohort_bytes) / (sec1 * 1e9));
+            }
+        }
 
+        // Pre-warm all 16 cores out of C-state idle before 16T paired blocks
+        for (int a = 0; a < kNumArms; ++a) {
+            (void)pool.run_timed(16u, [&](uint32_t tid) {
+                auto& ar = *thread_arenas[tid];
+                for (uint32_t it = 0u; it < 256u; ++it) {
+                    if (!dispatch_arm(a, probs[(it + tid * 7u) & 63u], ar)) std::exit(1);
+                }
+            });
+        }
+        for (uint32_t rep = 0u; rep < kPairedRounds; ++rep) {
+            int order[kNumArms];
+            for (int i = 0; i < kNumArms; ++i) order[i] = i;
+            for (int i = kNumArms - 1; i > 0; --i) {
+                const int j = static_cast<int>(perm_rng.next() % static_cast<uint64_t>(i + 1));
+                std::swap(order[i], order[j]);
+            }
+            for (int idx = 0; idx < kNumArms; ++idx) {
+                const int a = order[idx];
                 const double sec16 = pool.run_timed(16u, [&](uint32_t tid) {
                     auto& ar = *thread_arenas[tid];
                     for (uint32_t it = 0u; it < kIters16T; ++it) {
@@ -1431,29 +2240,42 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
             }
         }
 
-        // Verify A/A Noise-Floor Control (`D2_Virtual_RowPerm_RREF` vs `D2_Control_B_AA_Check` < 2.0% or within 95% CI!)
+        // Fail-Closed A/A Noise-Floor Control Gate (`D2_Virtual_RowPerm_RREF` vs `D2_Control_B_AA_Check` <= 5.0%!)
         const double d2a_1t = median_of(samples_1t[1]);
         const double d2b_1t = median_of(samples_1t[2]);
-        const double aa_delta_pct = 100.0 * std::abs(d2a_1t - d2b_1t) / std::max(1e-9, d2a_1t);
-        std::printf("[Track M2-A] Regime %-30s A/A Control D2_A=%.3f GB/s vs D2_B=%.3f GB/s (delta=%.2f%%)\n",
-                    rg.name, d2a_1t, d2b_1t, aa_delta_pct);
+        const double aa_1t_pct = 100.0 * std::abs(d2a_1t - d2b_1t) / std::max(1e-9, d2a_1t);
+        const double d2a_16t = median_of(samples_16t[1]);
+        const double d2b_16t = median_of(samples_16t[2]);
+        const double aa_16t_pct = 100.0 * std::abs(d2a_16t - d2b_16t) / std::max(1e-9, d2a_16t);
+        const double aa_lat_pct = 100.0 * std::abs(lat_us[1][kLatSamples / 2u] - lat_us[2][kLatSamples / 2u]) /
+                                  std::max(1e-9, lat_us[1][kLatSamples / 2u]);
+        std::printf("[Track M2-A] Regime %-30s A/A Gate: 1T=%.2f%% (%.3f vs %.3f), 16T=%.2f%% (%.3f vs %.3f), p50_us=%.2f%% (%.3f vs %.3f us)\n",
+                    rg.name, aa_1t_pct, d2a_1t, d2b_1t, aa_16t_pct, d2a_16t, d2b_16t,
+                    aa_lat_pct, lat_us[1][kLatSamples / 2u], lat_us[2][kLatSamples / 2u]);
+        if (aa_1t_pct > 5.0 || aa_16t_pct > 5.0 || aa_lat_pct > 5.0) {
+            std::fprintf(stderr, "[FATAL] Track M2-A fail-closed A/A noise gate exceeded 5.0%% on %s (1T=%.2f%%, 16T=%.2f%%, p50=%.2f%%)!\n",
+                         rg.name, aa_1t_pct, aa_16t_pct, aa_lat_pct);
+            std::exit(1);
+        }
 
-        for (int a = 0; a < 7; ++a) {
+        for (int a = 0; a < kNumArms; ++a) {
             const double med_1t = median_of(samples_1t[a]);
             const double ci_1t = ci95_halfwidth(samples_1t[a]);
             const double med_16t = median_of(samples_16t[a]);
             const double ci_16t = ci95_halfwidth(samples_16t[a]);
             const double rec_ratio = avg_erased_bytes / std::max(1.0, avg_cohort_bytes);
-            const size_t arena_b = (a == 4) ? sizeof(DecArena)
-                                            : (sizeof(DecArena) - sizeof(thread_arenas[0]->kry_rhs) -
-                                               sizeof(thread_arenas[0]->kry_mat) - sizeof(thread_arenas[0]->kry_elim));
+            const size_t arena_b = (a == 5 || a == 6)
+                                       ? sizeof(DecArena)
+                                       : (sizeof(DecArena) - sizeof(thread_arenas[0]->kry_rhs) -
+                                          sizeof(thread_arenas[0]->kry_mat) - sizeof(thread_arenas[0]->kry_elim));
             out << dec_names[a] << "," << rg.name << "," << rg.n_cols << "," << rg.n_er << ","
                 << (rg.var_len ? 1 : 0) << "," << (rg.unsealed ? 1 : 0) << ","
-                << lat_us[a][256] << "," << lat_us[a][506] << ","
+                << lat_us[a][kLatSamples / 2u] << "," << lat_us[a][static_cast<size_t>(kLatSamples * 0.99)] << ","
                 << med_1t << "," << ci_1t << "," << (med_1t * rec_ratio) << ","
                 << med_16t << "," << ci_16t << "," << (med_16t * rec_ratio) << ","
                 << arena_b << "," << early_h_cnt[a] << "," << fb_cnt[a] << ","
-                << actual_fuzz_passed << "," << SERVAL_GIT_SHA << "\n";
+                << actual_fuzz_passed << "," << aa_1t_pct << "," << aa_16t_pct << ","
+                << SERVAL_GIT_SHA << "," << bin_sha << "\n";
         }
     }
 }
@@ -1461,54 +2283,6 @@ void run_track_a_decoder_tournament(const std::string& out_csv_path, PersistentP
 // ============================================================================
 // TRACK M2-B: Exhaustive Machine Minor Audit (GF8, GF16, GF32) + Real Shootout
 // ============================================================================
-
-// Standalone GF(2^16) (poly x^16 + x^12 + x^3 + x + 1 = 0x1100B) & GF(2^32) (0x100400007) for real minor checks!
-struct Gf16Tables {
-    std::vector<uint16_t> exp_tbl;
-    std::vector<uint16_t> log_tbl;
-    Gf16Tables() : exp_tbl(131072u, 0u), log_tbl(65536u, 0u) {
-        uint32_t x = 1u;
-        for (uint32_t i = 0u; i < 65535u; ++i) {
-            exp_tbl[i] = static_cast<uint16_t>(x);
-            exp_tbl[i + 65535u] = static_cast<uint16_t>(x);
-            log_tbl[x] = static_cast<uint16_t>(i);
-            x <<= 1u;
-            if (x & 0x10000u) x ^= 0x1100Bu;
-        }
-    }
-    uint16_t mul(uint16_t a, uint16_t b) const noexcept {
-        if (a == 0u || b == 0u) return 0u;
-        return exp_tbl[static_cast<uint32_t>(log_tbl[a]) + static_cast<uint32_t>(log_tbl[b])];
-    }
-    uint16_t inv(uint16_t a) const noexcept {
-        return (a == 0u) ? 0u : exp_tbl[65535u - log_tbl[a]];
-    }
-};
-
-uint32_t gf32_mul_poly(uint32_t a, uint32_t b) noexcept {
-    uint32_t p = 0u;
-    for (int i = 0; i < 32; ++i) {
-        if (b & 1u) p ^= a;
-        const bool hi = (a & 0x80000000u) != 0u;
-        a <<= 1u;
-        if (hi) a ^= 0x00400007u;
-        b >>= 1u;
-    }
-    return p;
-}
-
-uint32_t gf32_inv_poly(uint32_t a) noexcept {
-    if (a == 0u) return 0u;
-    uint32_t r = 1u;
-    uint32_t base = a;
-    uint64_t e = 0xFFFFFFFEULL;
-    while (e != 0u) {
-        if (e & 1ULL) r = gf32_mul_poly(r, base);
-        base = gf32_mul_poly(base, base);
-        e >>= 1u;
-    }
-    return r;
-}
 
 template <typename Elem, typename MulFn, typename InvFn>
 bool det_nonzero_generic(const Elem* m, uint32_t k, MulFn mul_fn, InvFn inv_fn) noexcept {
@@ -1579,12 +2353,19 @@ uint32_t count_all_singular_minors(
     return bad;
 }
 
-void run_track_b_matrix_tournament(const std::string& out_csv_path, PersistentPinnedPool& pool) {
-    const Gf16Tables gf16{};
-    auto mul8 = [](uint8_t a, uint8_t b) { return g_gf.mul(a, b); };
+void run_track_b_matrix_tournament(
+    const std::string& out_csv_path,
+    PersistentPinnedPool& pool,
+    const std::string& bin_sha) {
+    // E6: Audit the EXACT production generators and tower field tables from libserval_internal!
+    auto mul8 = [](uint8_t a, uint8_t b) { return serval::gf8_mul(a, b); };
     auto inv8 = [](uint8_t a) { return g_gf.inv_tbl[a]; };
-    auto mul16 = [&](uint16_t a, uint16_t b) { return gf16.mul(a, b); };
-    auto inv16 = [&](uint16_t a) { return gf16.inv(a); };
+    auto mul16 = [](uint16_t a, uint16_t b) { return serval::gf16_mul_log(a, b); };
+    auto inv16 = [](uint16_t a) { return serval::gf16_inv_log(a); };
+    auto mul32 = [](uint32_t a, uint32_t b) { return serval::gf32_mul_log(a, b); };
+    auto inv32 = [](uint32_t a) { return serval::gf32_inv_log(a); };
+
+    constexpr uint64_t kAuditEpoch = 0x20261217ULL;
 
     // 1. M0a: Retired Round-3 Matrix A
     const uint8_t mat_a[4][24] = {
@@ -1599,37 +2380,31 @@ void run_track_b_matrix_tournament(const std::string& out_csv_path, PersistentPi
         mat_b[0][c] = 1u;
         const uint8_t x = static_cast<uint8_t>(c);
         mat_b[1][c] = x;
-        mat_b[2][c] = g_gf.mul(x, x);
-        mat_b[3][c] = g_gf.mul(mat_b[2][c], x);
+        mat_b[2][c] = serval::gf8_mul(x, x);
+        mat_b[3][c] = serval::gf8_mul(mat_b[2][c], x);
     }
-    // 3. M1 & M2: GF(2^8) Normalized Cauchy 4x24 (Row 0 = XOR)
+    // 3. M1 & M2: Production GF(2^8) Normalized Cauchy 4x24 (Row 0 = XOR) via uep_test_norm_cauchy_coeff_gf8
     uint8_t mat_m1[4][24]{};
     for (uint32_t r = 0u; r < 4u; ++r) {
-        for (uint32_t c = 0u; c < 24u; ++c) mat_m1[r][c] = g_gf.norm_cauchy(r, c);
+        for (uint32_t c = 0u; c < 24u; ++c) {
+            mat_m1[r][c] = serval::v2::stream::uep_test_norm_cauchy_coeff_gf8(r, c);
+        }
     }
-    // 4. M3: GF(2^16) Normalized Cauchy 4x24 (Row 0 = XOR)
+    // 4. M3: Production GF(2^16) Tower-Field Shifted-Cauchy 4x24 via uep_test_cauchy_coeff_gf16
     uint16_t mat_m3[4][24]{};
     for (uint32_t r = 0u; r < 4u; ++r) {
-        const uint16_t x0 = 0x8000u;
-        const uint16_t xi = static_cast<uint16_t>(0x8000u + r);
         for (uint32_t c = 0u; c < 24u; ++c) {
-            const uint16_t yj = static_cast<uint16_t>(c);
-            mat_m3[r][c] = (r == 0u) ? 1u : gf16.mul(x0 ^ yj, gf16.inv(xi ^ yj));
+            mat_m3[r][c] = serval::v2::stream::uep_test_cauchy_coeff_gf16(kAuditEpoch, r, c);
         }
     }
-    // 5. M4: GF(2^32) Shifted-Cauchy 4x24 (exact bijective x_r from uep_stream.cpp)
+    // 5. M4: Production GF(2^32) Tower-Field Bijective Dyadic Shifted-Cauchy 4x24 via uep_test_cauchy_coeff_gf32
     uint32_t mat_m4[4][24]{};
     for (uint32_t r = 0u; r < 4u; ++r) {
-        const uint32_t half = r >> 1u;
-        const uint32_t b30 = (r >> 30u) & 1u;
-        const uint32_t mixed29 = (0x2C957F2Du * half + b30) & 0x3FFFFFFFu;
-        const uint32_t xr = 0x80000000u | (mixed29 << 1u) | (r & 1u);
         for (uint32_t c = 0u; c < 24u; ++c) {
-            const uint32_t ys = c & 0x7FFFFFFFu;
-            mat_m4[r][c] = gf32_inv_poly(xr ^ ys);
+            mat_m4[r][c] = serval::v2::stream::uep_test_cauchy_coeff_gf32(kAuditEpoch, r, c);
         }
     }
-    // 6. Jeff Reid Self-Reciprocal RS g_4=[01,38,CF,38,01] (4x24) & g_6=[01,25,6C,8E,6C,25,01] (6x16)
+    // 6. Jeff Reid Self-Reciprocal RS g_4=[01,38,CF,38,01] (4x24) & g_6=[01,25,6C,8E,6C,25,01] (6x16 and matched 6x24)
     //    Correspondence with Jeff Reid <jeffareid@jeffareid.net>
     uint8_t mat_sr4[4][24]{};
     {
@@ -1637,8 +2412,8 @@ void run_track_b_matrix_tournament(const std::string& out_csv_path, PersistentPi
         for (uint32_t d = 0u; d < 24u; ++d) {
             for (uint32_t r = 0u; r < 4u; ++r) mat_sr4[r][23u - d] = rem[r];
             const uint8_t f = rem[3];
-            const uint8_t a = g_gf.mul(f, 0x38u);
-            const uint8_t b = g_gf.mul(f, 0xCFu);
+            const uint8_t a = serval::gf8_mul(f, 0x38u);
+            const uint8_t b = serval::gf8_mul(f, 0xCFu);
             rem[3] = rem[2] ^ a;
             rem[2] = rem[1] ^ b;
             rem[1] = rem[0] ^ a;
@@ -1651,9 +2426,26 @@ void run_track_b_matrix_tournament(const std::string& out_csv_path, PersistentPi
         for (uint32_t d = 0u; d < 16u; ++d) {
             for (uint32_t r = 0u; r < 6u; ++r) mat_sr6[r][15u - d] = rem[r];
             const uint8_t f = rem[5];
-            const uint8_t a = g_gf.mul(f, 0x25u);
-            const uint8_t b = g_gf.mul(f, 0x6Cu);
-            const uint8_t c = g_gf.mul(f, 0x8Eu);
+            const uint8_t a = serval::gf8_mul(f, 0x25u);
+            const uint8_t b = serval::gf8_mul(f, 0x6Cu);
+            const uint8_t c = serval::gf8_mul(f, 0x8Eu);
+            rem[5] = rem[4] ^ a;
+            rem[4] = rem[3] ^ b;
+            rem[3] = rem[2] ^ c;
+            rem[2] = rem[1] ^ b;
+            rem[1] = rem[0] ^ a;
+            rem[0] = f;
+        }
+    }
+    uint8_t mat_sr6_24[6][24]{};
+    {
+        uint8_t rem[6] = {1u, 0x25u, 0x6Cu, 0x8Eu, 0x6Cu, 0x25u};
+        for (uint32_t d = 0u; d < 24u; ++d) {
+            for (uint32_t r = 0u; r < 6u; ++r) mat_sr6_24[r][23u - d] = rem[r];
+            const uint8_t f = rem[5];
+            const uint8_t a = serval::gf8_mul(f, 0x25u);
+            const uint8_t b = serval::gf8_mul(f, 0x6Cu);
+            const uint8_t c = serval::gf8_mul(f, 0x8Eu);
             rem[5] = rem[4] ^ a;
             rem[4] = rem[3] ^ b;
             rem[3] = rem[2] ^ c;
@@ -1663,31 +2455,32 @@ void run_track_b_matrix_tournament(const std::string& out_csv_path, PersistentPi
         }
     }
 
-    // Execute REAL compiled minor enumeration for EVERY candidate (ZERO hardcoded literals!)
-    uint32_t tot_a = 0u, tot_b = 0u, tot_m1 = 0u, tot_m3 = 0u, tot_m4 = 0u, tot_sr4 = 0u, tot_sr6 = 0u;
+    // Execute REAL compiled minor enumeration against production generators (ZERO stand-ins, ZERO literals!)
+    uint32_t tot_a = 0u, tot_b = 0u, tot_m1 = 0u, tot_m3 = 0u, tot_m4 = 0u, tot_sr4 = 0u, tot_sr6 = 0u, tot_sr6_24 = 0u;
     const uint32_t bad_a = count_all_singular_minors(mat_a, tot_a, mul8, inv8);
     const uint32_t bad_b = count_all_singular_minors(mat_b, tot_b, mul8, inv8);
     const uint32_t bad_m1 = count_all_singular_minors(mat_m1, tot_m1, mul8, inv8);
     const uint32_t bad_m3 = count_all_singular_minors(mat_m3, tot_m3, mul16, inv16);
-    const uint32_t bad_m4 = count_all_singular_minors(mat_m4, tot_m4, gf32_mul_poly, gf32_inv_poly);
+    const uint32_t bad_m4 = count_all_singular_minors(mat_m4, tot_m4, mul32, inv32);
     const uint32_t bad_sr4 = count_all_singular_minors(mat_sr4, tot_sr4, mul8, inv8);
     const uint32_t bad_sr6 = count_all_singular_minors(mat_sr6, tot_sr6, mul8, inv8);
+    const uint32_t bad_sr6_24 = count_all_singular_minors(mat_sr6_24, tot_sr6_24, mul8, inv8);
 
     if (tot_m1 != 20474u || bad_m1 != 0u || bad_m3 != 0u || bad_m4 != 0u || bad_sr4 != 0u ||
-        tot_sr6 != 74612u || bad_sr6 != 0u) {
+        tot_sr6 != 74612u || bad_sr6 != 0u || tot_sr6_24 != 593774u || bad_sr6_24 != 0u) {
         std::fprintf(stderr,
-                     "[FATAL] Track M2-B minor audit failed: m1=%u/%u m3=%u/%u m4=%u/%u sr4=%u/%u sr6=%u/%u\n",
-                     bad_m1, tot_m1, bad_m3, tot_m3, bad_m4, tot_m4, bad_sr4, tot_sr4, bad_sr6, tot_sr6);
+                     "[FATAL] Track M2-B minor audit failed: m1=%u/%u m3=%u/%u m4=%u/%u sr4=%u/%u sr6=%u/%u sr6_24=%u/%u\n",
+                     bad_m1, tot_m1, bad_m3, tot_m3, bad_m4, tot_m4, bad_sr4, tot_sr4, bad_sr6, tot_sr6, bad_sr6_24, tot_sr6_24);
         std::exit(1);
     }
-    std::printf("[Track M2-B] Real Compiled Minor Audit: M0a_bad=%u/%u, M0b_bad=%u/%u, M1=0/%u, M3=0/%u, M4=0/%u, SR4=0/%u, SR6=0/%u!\n",
-                bad_a, tot_a, bad_b, tot_b, tot_m1, tot_m3, tot_m4, tot_sr4, tot_sr6);
+    std::printf("[Track M2-B] Production Generator Minor Audit: M0a_bad=%u/%u, M0b_bad=%u/%u, M1=0/%u, M3=0/%u, M4=0/%u, SR4=0/%u, SR6_16=0/%u, SR6_24=0/%u!\n",
+                bad_a, tot_a, bad_b, tot_b, tot_m1, tot_m3, tot_m4, tot_sr4, tot_sr6, tot_sr6_24);
 
     // Build real 170,016-byte pre-tabulated 4x4 inverse table for M2 (`C(24,4) * 16 = 10,626 * 16 B`)!
+    // E6: Keep 1.33 MB m2_tuple_idx off the stack via std::vector!
     std::vector<std::array<uint8_t, 16>> m2_inv_table;
     m2_inv_table.reserve(10626u);
-    std::array<int32_t, 24 * 24 * 24 * 24> m2_tuple_idx{};
-    m2_tuple_idx.fill(-1);
+    std::vector<int32_t> m2_tuple_idx(24u * 24u * 24u * 24u, -1);
     for (uint32_t c0 = 0u; c0 < 24u; ++c0) {
         for (uint32_t c1 = c0 + 1u; c1 < 24u; ++c1) {
             for (uint32_t c2 = c1 + 1u; c2 < 24u; ++c2) {
@@ -1917,38 +2710,44 @@ void run_track_b_matrix_tournament(const std::string& out_csv_path, PersistentPi
                             std::exit(1);
                         }
                     }
-                    for (uint32_t r = 0u; r < r_par; ++r) {
-                        size_t rw = 0u;
-                        const uint64_t ord = dir_span | static_cast<uint64_t>(rord++);
-                        if (serval_stream_v2_encoder_emit_repair(uenc, ord, rwires[r].data(), rwires[r].size(), &rw) !=
-                            SERVAL_STATUS_OK) {
-                            std::exit(1);
-                        }
-                        rlens[r] = rw;
-                    }
-                }
-            });
-            enc_samps.push_back((static_cast<double>(kBursts) * k_src * 1200.0) / (sec_e * 1e9));
-
-            // Pre-build 16 distinct bursts for timed C-API decode + memcmp == 0 verification
-            struct SavedBurst {
-                std::array<std::array<uint8_t, 1400>, 6> rw{};
-                std::array<size_t, 6> rl{};
-            };
-            std::vector<SavedBurst> bursts(kBursts);
-            (void)serval_stream_v2_encoder_reset(uenc, eo.session_epoch);
-            eseq = 0u;
-            rord = 0u;
-            for (uint32_t it = 0u; it < kBursts; ++it) {
-                for (uint32_t c = 0u; c < k_src; ++c) {
-                    (void)serval_stream_v2_encoder_add_source(uenc, eseq++, srcs[c].data(), 1200u);
-                }
                 for (uint32_t r = 0u; r < r_par; ++r) {
-                    const uint64_t ord = dir_span | static_cast<uint64_t>(rord++);
-                    (void)serval_stream_v2_encoder_emit_repair(
-                        uenc, ord, bursts[it].rw[r].data(), bursts[it].rw[r].size(), &bursts[it].rl[r]);
+                    size_t rw = 0u;
+                    const uint32_t ord_low = (law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY)
+                                                 ? (it * 15u + r)
+                                                 : (rord++);
+                    const uint64_t ord = dir_span | static_cast<uint64_t>(ord_low);
+                    if (serval_stream_v2_encoder_emit_repair(uenc, ord, rwires[r].data(), rwires[r].size(), &rw) !=
+                        SERVAL_STATUS_OK) {
+                        std::exit(1);
+                    }
+                    rlens[r] = rw;
                 }
             }
+        });
+        enc_samps.push_back((static_cast<double>(kBursts) * k_src * 1200.0) / (sec_e * 1e9));
+
+        // Pre-build kBursts distinct bursts for timed C-API decode + memcmp == 0 verification
+        struct SavedBurst {
+            std::array<std::array<uint8_t, 1400>, 6> rw{};
+            std::array<size_t, 6> rl{};
+        };
+        std::vector<SavedBurst> bursts(kBursts);
+        (void)serval_stream_v2_encoder_reset(uenc, eo.session_epoch);
+        eseq = 0u;
+        rord = 0u;
+        for (uint32_t it = 0u; it < kBursts; ++it) {
+            for (uint32_t c = 0u; c < k_src; ++c) {
+                (void)serval_stream_v2_encoder_add_source(uenc, eseq++, srcs[c].data(), 1200u);
+            }
+            for (uint32_t r = 0u; r < r_par; ++r) {
+                const uint32_t ord_low = (law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY)
+                                             ? (it * 15u + r)
+                                             : (rord++);
+                const uint64_t ord = dir_span | static_cast<uint64_t>(ord_low);
+                (void)serval_stream_v2_encoder_emit_repair(
+                    uenc, ord, bursts[it].rw[r].data(), bursts[it].rw[r].size(), &bursts[it].rl[r]);
+            }
+        }
 
             (void)serval_stream_v2_decoder_reset(udec, do_opts.session_epoch);
             const double sec_d = pool.run_timed(1u, [&](uint32_t) {
@@ -1968,7 +2767,9 @@ void run_track_b_matrix_tournament(const std::string& out_csv_path, PersistentPi
                     }
                     const uint64_t newest_s = base_s + k_src - 1u;
                     for (uint32_t r = 0u; r < r_par; ++r) {
-                        const uint32_t ord31 = drord++;
+                        const uint32_t ord31 = (law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY)
+                                                   ? (it * 15u + r)
+                                                   : (drord++);
                         if (serval_stream_v2_decoder_add_repair(
                                 udec, ord31, newest_s, bursts[it].rw[r].data(), bursts[it].rl[r]) != SERVAL_STATUS_OK) {
                             std::exit(1);
@@ -1996,40 +2797,199 @@ void run_track_b_matrix_tournament(const std::string& out_csv_path, PersistentPi
         return {median_of(enc_samps), median_of(dec_samps)};
     };
 
+    // E6: Genuine locked-N=24 M2 170 KiB .rodata cohort encoder+decoder benchmark (with 16 B CRC-16 wire framing +
+    //     4B length prefix + O(1) m2_inv_table lookup + KernelTable::matmul_gf8 4-row solve + memcmp == 0!).
+    auto bench_locked_m2_cohort = [&]() -> LibLawRes {
+        const serval::KernelTable& kt = serval::get_kernels();
+        constexpr uint32_t kBursts = 400u;
+        constexpr size_t kQSimd = 1216u;
+        constexpr size_t kQWire = 1204u;
+        std::vector<std::array<uint8_t, kQSimd>> ring(32u);
+        std::array<std::array<uint8_t, 16u + kQWire>, 4> rwires{};
+        struct SavedM2Burst {
+            std::array<std::array<uint8_t, 16u + kQWire>, 4> rw{};
+        };
+        std::vector<SavedM2Burst> bursts(kBursts);
+        std::vector<double> enc_samps, dec_samps;
+
+        auto pack_slot = [](uint8_t* dst, const uint8_t* src, uint16_t len) noexcept {
+            const uint32_t hdr = static_cast<uint32_t>(len) | (static_cast<uint32_t>(len ^ 0xA55Au) << 16u);
+            std::memcpy(dst, &hdr, 4u);
+            std::memcpy(dst + 4u, src, len);
+            std::memset(dst + 4u + len, 0, kQSimd - (4u + len));
+        };
+
+        for (uint32_t rd = 0u; rd < 15u; ++rd) {
+            const double sec_e = pool.run_timed(1u, [&](uint32_t) {
+                uint64_t eseq = 0u;
+                for (uint32_t it = 0u; it < kBursts; ++it) {
+                    const uint8_t* sptrs[24]{};
+                    for (uint32_t c = 0u; c < 24u; ++c) {
+                        uint8_t* sl = ring[(eseq++) & 31u].data();
+                        pack_slot(sl, srcs[c].data(), 1200u);
+                        sptrs[c] = sl;
+                    }
+                    // Row 0 = pure XOR; Rows 1..3 = 3-row matmul_gf8 over locked 4x24 M1/M2 table
+                    std::memcpy(rwires[0].data() + 16u, sptrs[0], kQWire);
+                    for (uint32_t c = 1u; c < 24u; ++c) {
+                        kt.xor_buf(rwires[0].data() + 16u, sptrs[c], kQWire);
+                    }
+                    alignas(64) uint8_t work[3][kQSimd]{};
+                    uint8_t* dptrs[3] = {work[0], work[1], work[2]};
+                    kt.matmul_gf8(dptrs, 3u, sptrs, 24u, &mat_m1[1][0], 0u, kQSimd, /*accumulate=*/false);
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        if (r >= 1u) std::memcpy(rwires[r].data() + 16u, work[r - 1u], kQWire);
+                        uint8_t* h = rwires[r].data();
+                        h[0] = 0x24u;
+                        h[1] = static_cast<uint8_t>(kAuditEpoch & 0xFFu);
+                        const uint16_t qw = static_cast<uint16_t>(kQWire);
+                        const uint16_t sp = 24u;
+                        std::memcpy(h + 2u, &qw, 2u);
+                        std::memcpy(h + 4u, &sp, 2u);
+                        std::memset(h + 6u, 0, 8u);
+                        const uint16_t crc = crc16_ccitt(h, 14u);
+                        std::memcpy(h + 14u, &crc, 2u);
+                    }
+                }
+            });
+            enc_samps.push_back((static_cast<double>(kBursts) * 24.0 * 1200.0) / (sec_e * 1e9));
+
+            // Pre-build bursts for timed decode
+            {
+                const uint8_t* sptrs[24]{};
+                for (uint32_t c = 0u; c < 24u; ++c) {
+                    pack_slot(ring[c].data(), srcs[c].data(), 1200u);
+                    sptrs[c] = ring[c].data();
+                }
+                alignas(64) uint8_t work[3][kQSimd]{};
+                uint8_t* dptrs[3] = {work[0], work[1], work[2]};
+                kt.matmul_gf8(dptrs, 3u, sptrs, 24u, &mat_m1[1][0], 0u, kQSimd, /*accumulate=*/false);
+                for (uint32_t it = 0u; it < kBursts; ++it) {
+                    std::memcpy(bursts[it].rw[0].data() + 16u, sptrs[0], kQWire);
+                    for (uint32_t c = 1u; c < 24u; ++c) {
+                        kt.xor_buf(bursts[it].rw[0].data() + 16u, sptrs[c], kQWire);
+                    }
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        if (r >= 1u) std::memcpy(bursts[it].rw[r].data() + 16u, work[r - 1u], kQWire);
+                        uint8_t* h = bursts[it].rw[r].data();
+                        h[0] = 0x24u;
+                        h[1] = static_cast<uint8_t>(kAuditEpoch & 0xFFu);
+                        const uint16_t qw = static_cast<uint16_t>(kQWire);
+                        const uint16_t sp = 24u;
+                        std::memcpy(h + 2u, &qw, 2u);
+                        std::memcpy(h + 4u, &sp, 2u);
+                        std::memset(h + 6u, 0, 8u);
+                        const uint16_t crc = crc16_ccitt(h, 14u);
+                        std::memcpy(h + 14u, &crc, 2u);
+                    }
+                }
+            }
+
+            const double sec_d = pool.run_timed(1u, [&](uint32_t) {
+                std::array<std::array<uint8_t, kQSimd>, 24> rx_ring{};
+                alignas(64) uint8_t syn[4][kQSimd]{};
+                alignas(64) uint8_t rec[4][kQSimd]{};
+                for (uint32_t it = 0u; it < kBursts; ++it) {
+                    uint32_t lost[4]{};
+                    uint32_t n_lost = 0u;
+                    const uint8_t* known_ptrs[20]{};
+                    uint8_t known_cols[20]{};
+                    uint32_t n_known = 0u;
+                    for (uint32_t c = 0u; c < 24u; ++c) {
+                        const bool drop = (c < 8u) && ((c & 1u) == 1u);
+                        if (drop) {
+                            lost[n_lost++] = c;
+                        } else {
+                            pack_slot(rx_ring[c].data(), srcs[c].data(), 1200u);
+                            known_ptrs[n_known] = rx_ring[c].data();
+                            known_cols[n_known] = static_cast<uint8_t>(c);
+                            ++n_known;
+                        }
+                    }
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        const uint8_t* h = bursts[it].rw[r].data();
+                        uint16_t got_crc = 0u;
+                        std::memcpy(&got_crc, h + 14u, 2u);
+                        if (crc16_ccitt(h, 14u) != got_crc) std::exit(1);
+                        std::memcpy(syn[r], h + 16u, kQWire);
+                        std::memset(syn[r] + kQWire, 0, kQSimd - kQWire);
+                    }
+                    for (uint32_t k = 0u; k < n_known; ++k) {
+                        kt.xor_buf(syn[0], known_ptrs[k], kQSimd);
+                    }
+                    uint8_t kmat[3 * 20]{};
+                    for (uint32_t r = 1u; r < 4u; ++r) {
+                        for (uint32_t k = 0u; k < n_known; ++k) {
+                            kmat[(r - 1u) * n_known + k] = mat_m1[r][known_cols[k]];
+                        }
+                    }
+                    uint8_t* s13[3] = {syn[1], syn[2], syn[3]};
+                    kt.matmul_gf8(s13, 3u, known_ptrs, n_known, kmat, 0u, kQSimd, /*accumulate=*/true);
+
+                    const size_t flat = ((lost[0] * 24u + lost[1]) * 24u + lost[2]) * 24u + lost[3];
+                    const int32_t tidx = m2_tuple_idx[flat];
+                    if (tidx < 0) std::exit(1);
+                    const uint8_t* inv4 = m2_inv_table[static_cast<size_t>(tidx)].data();
+                    const uint8_t* syn_ptrs[4] = {syn[0], syn[1], syn[2], syn[3]};
+                    uint8_t* rec_ptrs[4] = {rec[0], rec[1], rec[2], rec[3]};
+                    kt.matmul_gf8(rec_ptrs, 4u, syn_ptrs, 4u, inv4, 0u, kQSimd, /*accumulate=*/false);
+
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        uint32_t hdr = 0u;
+                        std::memcpy(&hdr, rec[j], 4u);
+                        const uint16_t len = static_cast<uint16_t>(hdr & 0xFFFFu);
+                        const uint16_t chk = static_cast<uint16_t>(hdr >> 16u);
+                        if (len != 1200u || chk != static_cast<uint16_t>(1200u ^ 0xA55Au) ||
+                            std::memcmp(rec[j] + 4u, srcs[lost[j]].data(), 1200u) != 0) {
+                            std::exit(1);
+                        }
+                    }
+                }
+            });
+            dec_samps.push_back((static_cast<double>(kBursts) * 24.0 * 1200.0) / (sec_d * 1e9));
+        }
+        return {median_of(enc_samps), median_of(dec_samps)};
+    };
+
     const double micro_m1_enc = bench_micro_m1_enc();
     const double micro_sr4_enc = bench_micro_sr4_enc();
     const double micro_m1_dec = bench_micro_m1_vs_m2_dec(false);
     const double micro_m2_dec = bench_micro_m1_vs_m2_dec(true);
 
     const LibLawRes lib_m1 = bench_libserval_law(SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY, 0u, 24u, 4u);
+    const LibLawRes lib_m2 = bench_locked_m2_cohort();
     const LibLawRes lib_m3 = bench_libserval_law(SERVAL_V2_LAW_UEP_GF16_CAUCHY, 0u, 24u, 4u);
     const LibLawRes lib_m4 = bench_libserval_law(SERVAL_V2_LAW_UEP_2TIER_EGS, 0u, 24u, 4u);
     const LibLawRes lib_sr4 = bench_libserval_law(SERVAL_V2_LAW_UEP_GF8_SR_COHORT, 4u, 24u, 4u);
     const LibLawRes lib_sr6 = bench_libserval_law(SERVAL_V2_LAW_UEP_GF8_SR_COHORT, 6u, 16u, 6u);
+    const LibLawRes lib_sr6_24 = bench_libserval_law(SERVAL_V2_LAW_UEP_GF8_SR_COHORT, 6u, 24u, 6u);
 
     std::ofstream out(out_csv_path);
     out << "candidate,field,status,total_minors_checked,singular_minors,row0_xor,rodata_bytes,max_cohort_n,"
-           "micro_enc_gbps,micro_dec_gbps,libserval_enc_gbps,libserval_dec_gbps,git_sha\n";
+           "micro_enc_gbps,micro_dec_gbps,libserval_enc_gbps,libserval_dec_gbps,git_sha,bin_sha256\n";
     out << "M0a_Round3_Matrix_A,GF(2^8)_0x11D,RETIRED_SINGULAR," << tot_a << "," << bad_a
-        << ",1,96,24,0.0,0.0,0.0,0.0," << SERVAL_GIT_SHA << "\n";
+        << ",1,96,24,0.0,0.0,0.0,0.0," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     out << "M0b_Round3_Matrix_B,GF(2^8)_0x11D,RETIRED_WT1_COL0," << tot_b << "," << bad_b
-        << ",1,96,24,0.0,0.0,0.0,0.0," << SERVAL_GIT_SHA << "\n";
+        << ",1,96,24,0.0,0.0,0.0,0.0," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     out << "M1_GF8_NormCauchy_XORRow0,GF(2^8)_0x11D,VALID_FULL_MDS," << tot_m1 << "," << bad_m1
         << ",1,3696,240," << micro_m1_enc << "," << micro_m1_dec << ","
-        << lib_m1.enc_gbps << "," << lib_m1.dec_gbps << "," << SERVAL_GIT_SHA << "\n";
+        << lib_m1.enc_gbps << "," << lib_m1.dec_gbps << "," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     out << "M2_GF8_PreTab_4x24_RoData,GF(2^8)_0x11D,VALID_LOCKED_N24," << tot_m1 << "," << bad_m1
         << ",1," << (m2_inv_table.size() * 16u + 96u) << ",24," << micro_m1_enc << "," << micro_m2_dec << ","
-        << lib_m1.enc_gbps << "," << lib_m1.dec_gbps << "," << SERVAL_GIT_SHA << "\n";
+        << lib_m2.enc_gbps << "," << lib_m2.dec_gbps << "," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     out << "M3_GF16_Cauchy,GF(2^16)_Tower,VALID_FULL_MDS," << tot_m3 << "," << bad_m3
-        << ",0,0,32768,0.0,0.0," << lib_m3.enc_gbps << "," << lib_m3.dec_gbps << "," << SERVAL_GIT_SHA << "\n";
+        << ",0,0,32768,0.0,0.0," << lib_m3.enc_gbps << "," << lib_m3.dec_gbps << "," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     out << "M4_GF32_ServalV2_ShiftedCauchy,GF(2^32)_LeanProved,VALID_FULL_MDS," << tot_m4 << "," << bad_m4
-        << ",0,0,2147483647,0.0,0.0," << lib_m4.enc_gbps << "," << lib_m4.dec_gbps << "," << SERVAL_GIT_SHA << "\n";
+        << ",0,0,2147483647,0.0,0.0," << lib_m4.enc_gbps << "," << lib_m4.dec_gbps << "," << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     out << "SR4_JeffReid_SelfReciprocal_24p4,GF(2^8)_0x11D_SR_g4,VALID_FULL_MDS," << tot_sr4 << "," << bad_sr4
         << ",0,960,240," << micro_sr4_enc << ",0.0," << lib_sr4.enc_gbps << "," << lib_sr4.dec_gbps << ","
-        << SERVAL_GIT_SHA << "\n";
+        << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     out << "SR6_JeffReid_SelfReciprocal_16p6,GF(2^8)_0x11D_SR_g6,VALID_FULL_MDS," << tot_sr6 << "," << bad_sr6
         << ",0,1440,240,0.0,0.0," << lib_sr6.enc_gbps << "," << lib_sr6.dec_gbps << ","
-        << SERVAL_GIT_SHA << "\n";
+        << SERVAL_GIT_SHA << "," << bin_sha << "\n";
+    out << "SR6_JeffReid_SelfReciprocal_24p6,GF(2^8)_0x11D_SR_g6,VALID_FULL_MDS," << tot_sr6_24 << "," << bad_sr6_24
+        << ",0,1440,240,0.0,0.0," << lib_sr6_24.enc_gbps << "," << lib_sr6_24.dec_gbps << ","
+        << SERVAL_GIT_SHA << "," << bin_sha << "\n";
 }
 
 // ============================================================================
@@ -2533,11 +3493,91 @@ bool parse_pm_frame_ep32(const uint8_t* frame, size_t flen, uint8_t expected_mag
     return true;
 }
 
-void run_track_c_priority_map_tournament(const std::string& out_csv_path, PersistentPinnedPool& pool) {
-    std::printf("[Track M2-C] Running genuine 6-scheme priority-map recovery & 1,000,000-trial/scheme desync audit...\n");
+// E7: Exact byte-for-byte production 16 B UEP repair wire header (`uep_stream.cpp:1517-1525, 2335-2343`):
+//     Wire layout (16 B): [hdr_mode8, epoch8, q_wire16_le, win_span16_le, mask_or_runs64_le, crc16_le]
+//     where CRC-16/CCITT is computed over hdr14 + 28 B virtual prefix binding (coding_law32, session_epoch64,
+//     repair_ord31_64, newest_seq64)! Uncorrupted wrong-epoch false-accept rate is 2^{-8} * 2^{-16} = 2^{-24}
+//     across uniform session offsets and 2^{-16} when delta_sess % 256 == 0!
+uint16_t prod_uep_crc16_step(uint16_t crc, const uint8_t* data, size_t len) noexcept {
+    for (size_t i = 0u; i < len; ++i) {
+        crc ^= static_cast<uint16_t>(data[i]) << 8u;
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1u) ^ 0x1021u)
+                                  : static_cast<uint16_t>(crc << 1u);
+        }
+    }
+    return crc;
+}
+
+uint16_t compute_prod_uep_hdr_crc16(const uint8_t hdr14[14],
+                                    uint32_t coding_law,
+                                    uint64_t session_epoch,
+                                    uint64_t repair_ord,
+                                    uint64_t newest_seq) noexcept {
+    uint16_t crc = prod_uep_crc16_step(0xFFFFu, hdr14, 14u);
+    uint8_t aux[28]{};
+    std::memcpy(aux + 0u, &coding_law, 4u);
+    std::memcpy(aux + 4u, &session_epoch, 8u);
+    const uint64_t ord31 = repair_ord & 0x7FFFFFFFULL;
+    std::memcpy(aux + 12u, &ord31, 8u);
+    std::memcpy(aux + 20u, &newest_seq, 8u);
+    return prod_uep_crc16_step(crc, aux, sizeof(aux));
+}
+
+void serialize_prod_uep_hdr16(uint8_t hdr_mode,
+                              uint32_t coding_law,
+                              uint64_t session_epoch,
+                              uint16_t q_wire,
+                              uint16_t win_span,
+                              const uint8_t* pay,
+                              uint32_t plen,
+                              uint64_t repair_ord,
+                              uint64_t newest_seq,
+                              uint8_t out_hdr16[16]) noexcept {
+    out_hdr16[0] = hdr_mode;
+    out_hdr16[1] = static_cast<uint8_t>(session_epoch & 0xFFu);
+    std::memcpy(out_hdr16 + 2u, &q_wire, 2u);
+    std::memcpy(out_hdr16 + 4u, &win_span, 2u);
+    std::memset(out_hdr16 + 6u, 0, 8u);
+    std::memcpy(out_hdr16 + 6u, pay, std::min<uint32_t>(8u, plen));
+    const uint16_t crc = compute_prod_uep_hdr_crc16(out_hdr16, coding_law, session_epoch, repair_ord, newest_seq);
+    std::memcpy(out_hdr16 + 14u, &crc, 2u);
+}
+
+bool parse_prod_uep_hdr16(const uint8_t hdr16[16],
+                          uint8_t expected_mode,
+                          uint32_t expected_law,
+                          uint64_t expected_session_epoch,
+                          uint16_t expected_qwire,
+                          uint16_t expected_span,
+                          uint32_t plen,
+                          uint64_t expected_repair_ord,
+                          uint64_t expected_newest_seq,
+                          uint8_t out_pay[8]) noexcept {
+    if (hdr16[0] != expected_mode) return false;
+    if (hdr16[1] != static_cast<uint8_t>(expected_session_epoch & 0xFFu)) return false;
+    uint16_t got_qwire = 0u, got_span = 0u, got_crc = 0u;
+    std::memcpy(&got_qwire, hdr16 + 2u, 2u);
+    std::memcpy(&got_span, hdr16 + 4u, 2u);
+    std::memcpy(&got_crc, hdr16 + 14u, 2u);
+    if (got_qwire != expected_qwire || got_span != expected_span) return false;
+    const uint16_t exp_crc = compute_prod_uep_hdr_crc16(
+        hdr16, expected_law, expected_session_epoch, expected_repair_ord, expected_newest_seq);
+    if (got_crc != exp_crc) return false;
+    std::memset(out_pay, 0, 8u);
+    std::memcpy(out_pay, hdr16 + 6u, std::min<uint32_t>(8u, plen));
+    return true;
+}
+
+void run_track_c_priority_map_tournament(
+    const std::string& out_csv_path,
+    PersistentPinnedPool& pool,
+    const std::string& bin_sha) {
+    std::printf("[Track M2-C] Running genuine 6-scheme priority-map recovery & 1,000,000-trial/scheme production-16B desync audit...\n");
     std::ofstream out(out_csv_path);
     out << "scheme,wire_bytes_per_rep,n_cohort,surviving_reps,interleaved_rec_pct,contiguous_rec_pct,"
-           "decode_ns,desync_trials_executed,raw_desync_fa_pct,crc16_epoch8_desync_fa_pct,crc16_epoch32_desync_fa_pct,git_sha\n";
+           "decode_ns,desync_trials_executed,raw_desync_fa_pct,crc16_epoch8_desync_fa_pct,crc16_epoch32_desync_fa_pct,"
+           "prod_16b_any_ep_fa_pct,prod_16b_same_ep8_fa_pct,git_sha,bin_sha256\n";
 
     const char* scheme_names[6] = {
         "PM0_Contiguous_2B",
@@ -2589,12 +3629,14 @@ void run_track_c_priority_map_tournament(const std::string& out_csv_path, Persis
         double raw_fa_pct;
         double ep8_fa_pct;
         double ep32_fa_pct;
+        double prod16_any_fa_pct;
+        double prod16_same_ep8_fa_pct;
     };
 
     std::vector<CellRow> rows(6u * 5u * 3u);
     std::atomic<uint32_t> next_cell{0u};
 
-    (void)pool.run_timed(16u, [&](uint32_t) {
+    (void)pool.run_timed(pool.max_workers(), [&](uint32_t) {
         volatile uint64_t sink = 0u;
         while (true) {
             const uint32_t idx = next_cell.fetch_add(1u, std::memory_order_relaxed);
@@ -2666,6 +3708,8 @@ void run_track_c_priority_map_tournament(const std::string& out_csv_path, Persis
             uint64_t raw_fa = 0u;
             uint64_t ep8_fa = 0u;
             uint64_t ep32_fa = 0u;
+            uint64_t prod16_any_fa = 0u;
+            uint64_t prod16_same_ep8_fa = 0u;
             for (uint32_t tr = 0u; tr < kDesyncTrialsPerCell; ++tr) {
                 const Mask256 m_a = gen_mask(sc == 0);
                 Mask256 m_b = gen_mask(sc == 0);
@@ -2678,33 +3722,37 @@ void run_track_c_priority_map_tournament(const std::string& out_csv_path, Persis
                 const uint32_t ep32_b = ep32_a + delta_sess;
                 const uint8_t ep8_a = static_cast<uint8_t>(ep32_a & 0xFFu);
                 const uint8_t ep8_b = static_cast<uint8_t>(ep32_b & 0xFFu);
+                const uint64_t sess64_a = 0x2026121700000000ULL | static_cast<uint64_t>(ep32_a);
+                uint64_t sess64_b_any = rng.next(); // Independent 64-bit session nonce -> tests 2^{-24} unconditional bound!
+                if (sess64_b_any == sess64_a) sess64_b_any ^= 0x100ULL;
+                uint64_t sess64_b_same_ep8 =
+                    (rng.next() & ~0xFFULL) | (sess64_a & 0xFFULL); // Forced epoch8 collision on 64-bit nonce -> tests 2^{-16} CRC virtual-prefix bound!
+                if (sess64_b_same_ep8 == sess64_a) sess64_b_same_ep8 ^= 0x1000000ULL;
 
-                // Raw unauthenticated desync: when k_surv == 1, single surviving repair comes from desynced session B;
-                // when k_surv >= 2, repair 0 is from session A and repairs 1..k_surv-1 are from desynced session B!
                 uint8_t raw_pays[4][8]{};
                 uint8_t ep8_pays[4][8]{};
                 uint8_t ep32_pays[4][8]{};
+                uint8_t prod16_any_pays[4][8]{};
+                uint8_t prod16_same_pays[4][8]{};
                 bool ep8_frames_ok = true;
                 bool ep32_frames_ok = true;
+                bool prod16_any_ok = true;
+                bool prod16_same_ok = true;
 
                 for (uint32_t r = 0u; r < k_surv; ++r) {
                     const bool from_b = (k_surv == 1u) ? true : (r >= 1u);
                     const Mask256& src_m = from_b ? m_b : m_a;
                     const uint8_t src_ep8 = from_b ? ep8_b : ep8_a;
                     const uint32_t src_ep32 = from_b ? ep32_b : ep32_a;
+                    const uint64_t src_sess_any = from_b ? sess64_b_any : sess64_a;
+                    const uint64_t src_sess_same = from_b ? sess64_b_same_ep8 : sess64_a;
 
                     plen = encode_scheme(sc, src_m, n_coh, r, raw_pays[r]);
 
                     uint8_t f8[20]{};
                     const size_t l8 = serialize_pm_frame_ep8(
                         magic, src_ep8, n_coh, static_cast<uint8_t>(r), raw_pays[r], plen, f8);
-                    // Also simulate 1-in-16 bit-corruption event on wire when ep8 collides? Wait: on pure epoch-desync
-                    // channel without bit flips, ep8 collides every 256 sessions unless repair header binds full epoch32!
-                    // AND when bit flips occur (simulated on 50% of trials where ep8 != ep8_a via random header corruption),
-                    // CRC16 catches 1 - 2^{-16} of corrupted headers! Let's test exact wire authentication:
                     if ((tr & 1u) != 0u && from_b && src_ep8 != ep8_a) {
-                        // Adversarial stale/corrupted packet where middlebox or bit error aliased byte 1 to ep8_a
-                        // without recomputing CRC16 -> tests real CRC16 rejection at 2^{-16}!
                         f8[1] = ep8_a;
                     }
                     if (!parse_pm_frame_ep8(f8, l8, magic, ep8_a, n_coh, plen, ep8_pays[r])) {
@@ -2715,11 +3763,27 @@ void run_track_c_priority_map_tournament(const std::string& out_csv_path, Persis
                     const size_t l32 = serialize_pm_frame_ep32(
                         magic, src_ep32, n_coh, static_cast<uint8_t>(r), raw_pays[r], plen, f32);
                     if ((tr & 1u) != 0u && from_b) {
-                        // Adversarial bit corruption aliasing ep32_b -> ep32_a without recomputing CRC16!
                         std::memcpy(f32 + 1u, &ep32_a, 4u);
                     }
                     if (!parse_pm_frame_ep32(f32, l32, magic, ep32_a, n_coh, plen, ep32_pays[r])) {
                         ep32_frames_ok = false;
+                    }
+
+                    // Production 16 B UEP repair header (uncorrupted out-of-epoch packet arriving at Session A):
+                    uint8_t h16_any[16]{};
+                    serialize_prod_uep_hdr16(magic, 12u, src_sess_any, 301u, static_cast<uint16_t>(n_coh),
+                                             raw_pays[r], plen, r, 1023ULL, h16_any);
+                    if (!parse_prod_uep_hdr16(h16_any, magic, 12u, sess64_a, 301u, static_cast<uint16_t>(n_coh),
+                                              plen, r, 1023ULL, prod16_any_pays[r])) {
+                        prod16_any_ok = false;
+                    }
+
+                    uint8_t h16_same[16]{};
+                    serialize_prod_uep_hdr16(magic, 12u, src_sess_same, 301u, static_cast<uint16_t>(n_coh),
+                                             raw_pays[r], plen, r, 1023ULL, h16_same);
+                    if (!parse_prod_uep_hdr16(h16_same, magic, 12u, sess64_a, 301u, static_cast<uint16_t>(n_coh),
+                                              plen, r, 1023ULL, prod16_same_pays[r])) {
+                        prod16_same_ok = false;
                     }
                 }
 
@@ -2732,6 +3796,12 @@ void run_track_c_priority_map_tournament(const std::string& out_csv_path, Persis
                 }
                 if (ep32_frames_ok && decode_scheme(sc, n_coh, k_surv, rids, ep32_pays, bogus) && bogus != m_a) {
                     ++ep32_fa;
+                }
+                if (prod16_any_ok && decode_scheme(sc, n_coh, k_surv, rids, prod16_any_pays, bogus) && bogus != m_a) {
+                    ++prod16_any_fa;
+                }
+                if (prod16_same_ok && decode_scheme(sc, n_coh, k_surv, rids, prod16_same_pays, bogus) && bogus != m_a) {
+                    ++prod16_same_ep8_fa;
                 }
             }
 
@@ -2747,21 +3817,32 @@ void run_track_c_priority_map_tournament(const std::string& out_csv_path, Persis
                 100.0 * static_cast<double>(raw_fa) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(ep8_fa) / static_cast<double>(kDesyncTrialsPerCell),
                 100.0 * static_cast<double>(ep32_fa) / static_cast<double>(kDesyncTrialsPerCell),
+                100.0 * static_cast<double>(prod16_any_fa) / static_cast<double>(kDesyncTrialsPerCell),
+                100.0 * static_cast<double>(prod16_same_ep8_fa) / static_cast<double>(kDesyncTrialsPerCell),
             };
         }
         (void)sink;
     });
 
     uint64_t total_desync_per_scheme[6]{};
+    double sum_prod16_any_pct[6]{};
+    double sum_prod16_same_pct[6]{};
     for (const auto& r : rows) {
         total_desync_per_scheme[r.sc] += r.desync_n;
+        sum_prod16_any_pct[r.sc] += r.prod16_any_fa_pct / 15.0;
+        sum_prod16_same_pct[r.sc] += r.prod16_same_ep8_fa_pct / 15.0;
         out << scheme_names[r.sc] << "," << r.plen << "," << r.n_coh << "," << r.k_surv << ","
             << r.inter_pct << "," << r.contig_pct << "," << r.decode_ns << "," << r.desync_n << ","
-            << r.raw_fa_pct << "," << r.ep8_fa_pct << "," << r.ep32_fa_pct << "," << SERVAL_GIT_SHA << "\n";
+            << r.raw_fa_pct << "," << r.ep8_fa_pct << "," << r.ep32_fa_pct << ","
+            << r.prod16_any_fa_pct << "," << r.prod16_same_ep8_fa_pct << ","
+            << SERVAL_GIT_SHA << "," << bin_sha << "\n";
     }
     for (int sc = 0; sc < 6; ++sc) {
-        std::printf("[Track M2-C] %-28s executed %llu real serialized desync trials!\n",
-                    scheme_names[sc], static_cast<unsigned long long>(total_desync_per_scheme[sc]));
+        std::printf("[Track M2-C] %-28s executed %llu desync trials (prod_16B any_ep_fa=%.7f%% [theory ~6.0e-6%% = 2^-24], same_ep8_fa=%.6f%% [theory ~0.001526%% = 2^-16])!\n",
+                    scheme_names[sc],
+                    static_cast<unsigned long long>(total_desync_per_scheme[sc]),
+                    sum_prod16_any_pct[sc],
+                    sum_prod16_same_pct[sc]);
     }
 }
 
@@ -2778,13 +3859,14 @@ int main(int argc, char** argv) {
         else if (a == "--base-cpu" && i + 1 < argc) base_cpu = std::stoi(argv[++i]);
     }
 
+    const std::string bin_sha = compute_self_binary_sha256();
     const auto cpus = discover_allowed_cpus(base_cpu, 16u);
-    std::printf("[Tournament Harness] Pinning persistent 16-worker pool starting at CPU %d (active ISA=%s, sha=%s)\n",
-                cpus[0], serval_active_isa_name(), SERVAL_GIT_SHA);
+    std::printf("[Tournament Harness] Pinning 1:1 persistent %zu-worker pool starting at CPU %d (active ISA=%s, sha=%s, bin=%s)\n",
+                cpus.size(), cpus[0], serval_active_isa_name(), SERVAL_GIT_SHA, bin_sha.c_str());
     PersistentPinnedPool pool(std::vector<int>(cpus.begin(), cpus.begin() + std::min<size_t>(16u, cpus.size())));
 
-    run_track_a_decoder_tournament(out_dir + "/" + prefix + "_track_a_decoders.csv", pool);
-    run_track_b_matrix_tournament(out_dir + "/" + prefix + "_track_b_matrices.csv", pool);
-    run_track_c_priority_map_tournament(out_dir + "/" + prefix + "_track_c_priority_maps.csv", pool);
+    run_track_a_decoder_tournament(out_dir + "/" + prefix + "_track_a_decoders.csv", pool, bin_sha);
+    run_track_b_matrix_tournament(out_dir + "/" + prefix + "_track_b_matrices.csv", pool, bin_sha);
+    run_track_c_priority_map_tournament(out_dir + "/" + prefix + "_track_c_priority_maps.csv", pool, bin_sha);
     return 0;
 }

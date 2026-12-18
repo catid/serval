@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
-"""Round-4 Stage-1 Honest Baseline & Round-3 Re-Evaluation Driver (ZERO Tracks Cut!).
+"""Round-4.1 Stage-1 Honest Baseline & Round-3 Re-Evaluation Driver (ZERO Tracks Cut!).
 
-Executes compiled `serval_uep_eval_runner` (with all Stage-1 F5..F13 & R4-H01..H05 fixes):
-  1. Unified 7-point alpha tuning strictly on `tune_01_moonwalk` across B2, B4, E2, E5, E7, E10.
+Closes Fable Pass-2 E1, E2, E5, E9, E10, E11, E12:
+  1. Symmetric 7-point alpha tuning strictly on `tune_01_moonwalk` across BOTH open-loop
+     and closed-loop tune cells with the exact same balanced Gate-G objective used in Stage 2,
+     covering B2, B2_NACK, B4_Tuned, B4_Paced_Tau, B4_NACK, E2, E5, E7, E10 (`E9`).
   2. Full held-out 8-clip evaluation across ALL 6 suites (`OPEN_tau50` across TL3_0B/IPPP/IBBP +
-     5 closed-loop `(tau, RTT)` suites) and ALL baseline + E1..E10 arms + 2x2 E10 ablation!
+     5 closed-loop `(tau, RTT)` suites) and ALL baseline + E1..E10 arms + 2x2 E10 ablation,
+     including `B4_EW_RS_Paced_Tau` (`E2`) and `B2_ZeroABI_v1_NACK` / `B4_EW_RS_NACK` (`E5`).
   3. Hard fail-closed assertion on `0` wire-budget overshoot trials (`wire_ratio <= 1.250000`)
-     and `0` decoder errors, plus clip-clustered t-distribution (df=7) & bootstrap 95% CIs
-     against BOTH `B1/B2` and `B3/B4` (`F12`).
+     and `0` decoder errors, plus literal §5.3 Student-t CI `Gate G` (`gate_g_ci_sec53`),
+     Holm-Bonferroni step-down multiplicity-corrected `gate_g_holm`, and point-estimate
+     `gate_g_point` (`E1`).
 """
 
 from __future__ import annotations
@@ -29,6 +33,58 @@ from typing import Dict, List, Sequence, Tuple
 from run_uep_eval import CHANNELS, export_traces_tsv, percentile
 
 T_CRIT_DF7_95 = 2.3646242515927844  # Exact two-sided 95% Student-t critical value for 8 clips (df = 7)
+UNIFIED_ALPHA_GRID: Tuple[float, ...] = (0.30, 0.45, 0.55, 0.65, 0.75, 0.85, 1.00)
+
+
+def student_t7_cdf(t_val: float) -> float:
+    """Exact closed-form Student-t CDF for df = 7 (machine-precision elementary form)."""
+    if math.isnan(t_val):
+        return 0.5
+    if math.isinf(t_val):
+        return 1.0 if t_val > 0.0 else 0.0
+    theta = math.atan(t_val / math.sqrt(7.0))
+    c = math.cos(theta)
+    s = math.sin(theta)
+    c2 = c * c
+    poly = 1.0 + (2.0 / 3.0) * c2 + (8.0 / 15.0) * c2 * c2
+    return min(1.0, max(0.0, 0.5 + (theta + s * c * poly) / math.pi))
+
+
+def one_sided_t7_pvalue_geq(diffs: Sequence[float], threshold: float) -> float:
+    """One-sided p-value for H0: mu <= threshold vs H1: mu > threshold (df = 7)."""
+    n = len(diffs)
+    obs = statistics.mean(diffs)
+    if n < 2:
+        return 0.0 if obs > threshold else 1.0
+    sd = statistics.stdev(diffs)
+    if sd <= 1e-12:
+        return 0.0 if obs >= threshold else 1.0
+    se = sd / math.sqrt(n)
+    t_stat = (obs - threshold) / se
+    return 1.0 - student_t7_cdf(t_stat)
+
+
+def one_sided_t7_pvalue_leq(diffs: Sequence[float], threshold: float) -> float:
+    """One-sided p-value for H0: mu >= threshold vs H1: mu < threshold (df = 7)."""
+    n = len(diffs)
+    obs = statistics.mean(diffs)
+    if n < 2:
+        return 0.0 if obs < threshold else 1.0
+    sd = statistics.stdev(diffs)
+    if sd <= 1e-12:
+        return 0.0 if obs <= threshold else 1.0
+    se = sd / math.sqrt(n)
+    t_stat = (threshold - obs) / se
+    return 1.0 - student_t7_cdf(t_stat)
+
+
+def unified_tune_objective(row: Dict[str, str]) -> float:
+    """Symmetric tune objective used identically across ALL baseline and R4/UEP arms (`E9`)."""
+    return (
+        float(row["playable_l0_pct"])
+        + 0.65 * float(row["playable_all_pct"])
+        - 0.60 * float(row["freeze_pct"])
+    )
 
 
 def cluster_stats_diff(
@@ -36,26 +92,134 @@ def cluster_stats_diff(
     by_clip_base: Dict[str, List[float]],
     iters: int = 4000,
     seed: int = 20261217,
-) -> Tuple[float, float, float, float, float]:
-    """Return `(mean_diff, t_ci_lo, t_ci_hi, boot_ci_lo, boot_ci_hi)` across 8 held-out clips."""
+) -> Tuple[float, float, float, float, float, List[float]]:
+    """Return `(mean_diff, t_ci_lo, t_ci_hi, boot_ci_lo, boot_ci_hi, clip_diffs)` across 8 held-out clips."""
     clips = sorted(set(by_clip_cand.keys()) & set(by_clip_base.keys()))
     diffs = [statistics.mean(by_clip_cand[c]) - statistics.mean(by_clip_base[c]) for c in clips]
     n = len(diffs)
     obs = statistics.mean(diffs)
     if n < 2:
-        return obs, obs, obs, obs, obs
+        return obs, obs, obs, obs, obs, diffs
     sd = statistics.stdev(diffs)
     half_t = T_CRIT_DF7_95 * sd / math.sqrt(n)
 
     rng = random.Random(seed)
     boots = [statistics.mean([diffs[rng.randrange(n)] for _ in range(n)]) for _ in range(iters)]
     boots.sort()
-    return obs, obs - half_t, obs + half_t, boots[int(0.025 * iters)], boots[int(0.975 * iters)]
+    return obs, obs - half_t, obs + half_t, boots[int(0.025 * iters)], boots[int(0.975 * iters)], diffs
+
+
+def compute_gate_g_rows(
+    all_rows: Sequence[Dict[str, str]],
+    suites_tl3: Sequence[str],
+    cand_predicate,
+) -> List[Dict[str, object]]:
+    """Compute literal §5.3 CI Gate G, Holm-Bonferroni step-down Gate G, and point-estimate Gate G (`E1`)."""
+    canonical_bases = ("B1_Rolling_EP", "B2_ZeroABI_v1_MidFrame", "B3_Serval_v2_R4", "B4_EW_RS_Tuned")
+    upgraded_bases = ("B4_EW_RS_Paced_Tau", "B2_ZeroABI_v1_NACK", "B4_EW_RS_NACK")
+
+    gate_rows: List[Dict[str, object]] = []
+    for sp in suites_tl3:
+        srows = [r for r in all_rows if r["arm_id"].startswith(f"{sp}__") and r["gop_mode"] == "TL3_0B"]
+        by_arm_l0: Dict[str, Dict[str, List[float]]] = defaultdict(lambda: defaultdict(list))
+        by_arm_all: Dict[str, Dict[str, List[float]]] = defaultdict(lambda: defaultdict(list))
+        by_arm_frz: Dict[str, Dict[str, List[float]]] = defaultdict(lambda: defaultdict(list))
+        for r in srows:
+            _, arm_s = r["arm_id"].split("__", 1)
+            clip = r["trace_id"].split("__", 1)[0]
+            by_arm_l0[arm_s][clip].append(float(r["playable_l0_pct"]))
+            by_arm_all[arm_s][clip].append(float(r["playable_all_pct"]))
+            by_arm_frz[arm_s][clip].append(float(r["freeze_ms_per_min"]))
+
+        for cand in sorted(by_arm_l0.keys()):
+            if not cand_predicate(cand):
+                continue
+            for base in canonical_bases + upgraded_bases:
+                if base not in by_arm_l0:
+                    continue
+                tier = "canonical_4" if base in canonical_bases else "upgraded_paced_nack"
+                dl0, tl0_lo, tl0_hi, bl0_lo, bl0_hi, diffs_l0 = cluster_stats_diff(by_arm_l0[cand], by_arm_l0[base])
+                dall, tall_lo, tall_hi, _ball_lo, _ball_hi, diffs_all = cluster_stats_diff(
+                    by_arm_all[cand], by_arm_all[base]
+                )
+                dfrz, tfrz_lo, tfrz_hi, _bfrz_lo, _bfrz_hi, diffs_frz = cluster_stats_diff(
+                    by_arm_frz[cand], by_arm_frz[base]
+                )
+                base_frz_mean = statistics.mean(statistics.mean(v) for v in by_arm_frz[base].values())
+                frz_red_pct = -100.0 * dfrz / max(1e-6, base_frz_mean)
+
+                # 1. Legacy point-estimate check (for transparent side-by-side comparison)
+                point_pass = int(((dl0 >= 0.50) or (frz_red_pct >= 15.0)) and (dall >= -0.50))
+
+                # 2. Exact literal §5.3 CI Gate G predicate (`E1`):
+                #    G(b) = [(L_b >= 0.50) or (C_b >= 15.0%)] and (A_b >= -0.50) and (F_b <= 0.0)
+                ci_sec53_pass = int(
+                    ((tl0_lo >= 0.50) or (frz_red_pct >= 15.0))
+                    and (tall_lo >= -0.50)
+                    and (tfrz_hi <= 0.0)
+                )
+
+                # 3. Intersection-union one-sided Student-t (df=7) p-value for Holm-Bonferroni step-down
+                p_l0_gain = one_sided_t7_pvalue_geq(diffs_l0, 0.50)
+                p_frz_gain15 = one_sided_t7_pvalue_leq(diffs_frz, -0.15 * base_frz_mean)
+                p_all_noninf = one_sided_t7_pvalue_geq(diffs_all, -0.50)
+                p_frz_noninf = one_sided_t7_pvalue_leq(diffs_frz, 0.0)
+                p_conj = max(min(p_l0_gain, p_frz_gain15), p_all_noninf, p_frz_noninf)
+
+                gate_rows.append(
+                    {
+                        "suite": sp,
+                        "candidate": cand,
+                        "baseline": base,
+                        "baseline_tier": tier,
+                        "delta_l0_pp": round(dl0, 3),
+                        "l0_t95_lo": round(tl0_lo, 3),
+                        "l0_t95_hi": round(tl0_hi, 3),
+                        "l0_boot95_lo": round(bl0_lo, 3),
+                        "l0_boot95_hi": round(bl0_hi, 3),
+                        "delta_all_pp": round(dall, 3),
+                        "all_t95_lo": round(tall_lo, 3),
+                        "all_t95_hi": round(tall_hi, 3),
+                        "delta_freeze_ms_min": round(dfrz, 1),
+                        "freeze_red_pct": round(frz_red_pct, 2),
+                        "frz_t95_lo": round(tfrz_lo, 1),
+                        "frz_t95_hi": round(tfrz_hi, 1),
+                        "p_conj_raw": round(p_conj, 6),
+                        "p_conj_holm": 1.0,
+                        "gate_g_vs_base": ci_sec53_pass,
+                        "gate_g_ci_sec53": ci_sec53_pass,
+                        "gate_g_holm": 0,
+                        "gate_g_point": point_pass,
+                    }
+                )
+
+    # Apply Holm-Bonferroni step-down multiplicity correction separately within each (candidate, baseline_tier) family!
+    by_family: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+    for idx, gr in enumerate(gate_rows):
+        by_family[(str(gr["candidate"]), str(gr["baseline_tier"]))].append(idx)
+
+    for (_cand, _tier), idxs in by_family.items():
+        m = len(idxs)
+        sorted_idxs = sorted(idxs, key=lambda i: float(gate_rows[i]["p_conj_raw"]))
+        running_max_adj = 0.0
+        still_rejecting = True
+        for rank, row_idx in enumerate(sorted_idxs):
+            raw_p = float(gate_rows[row_idx]["p_conj_raw"])
+            adj_p = min(1.0, max(running_max_adj, raw_p * float(m - rank)))
+            running_max_adj = adj_p
+            gate_rows[row_idx]["p_conj_holm"] = round(adj_p, 6)
+            if still_rejecting and adj_p <= 0.025:
+                gate_rows[row_idx]["gate_g_holm"] = 1
+            else:
+                still_rejecting = False
+                gate_rows[row_idx]["gate_g_holm"] = 0
+
+    return gate_rows
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run Round-4 Stage-1 Honest Evaluation Suite")
-    ap.add_argument("--build-dir", default="/tmp/serval_r4_exp_on_prod")
+    ap = argparse.ArgumentParser(description="Run Round-4.1 Stage-1 Honest Evaluation Suite")
+    ap.add_argument("--build-dir", default="/tmp/serval_r41_exp_on_prod")
     ap.add_argument("--seeds", type=int, default=8)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--prefix", default="r4_stage1")
@@ -71,10 +235,12 @@ def main() -> int:
     if not runner.exists():
         raise FileNotFoundError(f"Missing compiled runner: {runner}")
 
-    alpha_grid = (0.30, 0.45, 0.55, 0.65, 0.75, 0.85, 1.00)
     tunable_engines = (
         "B2_ZeroABI_v1_MidFrame",
+        "B2_ZeroABI_v1_NACK",
         "B4_EW_RS_Tuned",
+        "B4_EW_RS_Paced_Tau",
+        "B4_EW_RS_NACK",
         "E2_V2_UEP_2Tier_EGS",
         "E5_T03_Shear_2plusU",
         "E7_T10_Twin_Stream",
@@ -90,16 +256,19 @@ def main() -> int:
         eval_traces_all = [tid for tid, m in meta.items() if m["split"] == "eval"]
         eval_traces_tl3 = [tid for tid, m in meta.items() if m["split"] == "eval" and m["gop_mode"] == "TL3_0B"]
 
-        # 1. Unified Tuning Pass strictly on tune_01_moonwalk (0 held-out leakage!)
+        # 1. Symmetric Unified Tuning Pass strictly on tune_01_moonwalk (open + closed, identical grid & objective! E9)
         tune_jobs = tdir / "tune_jobs.tsv"
         tune_csv = results_dir / f"{args.prefix}_tune_grid.csv"
         tlines: List[str] = []
         for eng in tunable_engines:
-            for alp in alpha_grid:
+            for alp in UNIFIED_ALPHA_GRID:
                 for ch in CHANNELS:
                     for tid in tune_traces:
                         tlines.append(
-                            f"{eng}_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 0 60.0 {ch} {tid} {args.seeds * 2} 100001\n"
+                            f"{eng}_open_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 0 60.0 {ch} {tid} {args.seeds} 100001\n"
+                        )
+                        tlines.append(
+                            f"{eng}_clos_a{int(round(alp*100)):03d} {eng} 0.250 {alp:.2f} 50.0 1 60.0 {ch} {tid} {args.seeds} 100501\n"
                         )
         tune_jobs.write_text("".join(tlines), encoding="utf-8")
         subprocess.run(
@@ -117,8 +286,7 @@ def main() -> int:
         tscores: Dict[Tuple[str, float], List[float]] = defaultdict(list)
         with tune_csv.open("r", encoding="utf-8") as fh:
             for r in csv.DictReader(fh):
-                sc = float(r["playable_l0_pct"]) + 0.35 * float(r["playable_all_pct"]) - 0.5 * float(r["freeze_pct"])
-                tscores[(r["engine"], float(r["alpha_mid"]))].append(sc)
+                tscores[(r["engine"], float(r["alpha_mid"]))].append(unified_tune_objective(r))
 
         best_alpha: Dict[str, float] = {}
         for eng in tunable_engines:
@@ -126,9 +294,9 @@ def main() -> int:
                 (a for (e, a) in tscores if e == eng),
                 key=lambda a: statistics.mean(tscores[(eng, a)]),
             )
-        print(f"[TUNE {args.prefix}] Unified 7-pt grid on tune_01_moonwalk: {best_alpha}")
+        print(f"[TUNE {args.prefix}] Symmetric 7-pt open+closed grid on tune_01_moonwalk: {best_alpha}")
 
-        # 2. Full Held-Out 8-Clip Evaluation across ALL 6 Suites + 2x2 E10 Ablation
+        # 2. Full Held-Out 8-Clip Evaluation across ALL 6 Suites + 2x2 E10 Ablation + Paced/NACK Baselines
         eval_jobs = tdir / "eval_jobs.tsv"
         raw_csv = results_dir / f"{args.prefix}_eval_raw.csv"
         jlines: List[str] = []
@@ -139,6 +307,7 @@ def main() -> int:
             ("B2_ZeroABI_v1_MidFrame", "B2_ZeroABI_v1_MidFrame", best_alpha["B2_ZeroABI_v1_MidFrame"]),
             ("B3_Serval_v2_R4", "B3_Serval_v2_R4", 0.50),
             ("B4_EW_RS_Tuned", "B4_EW_RS_Tuned", best_alpha["B4_EW_RS_Tuned"]),
+            ("B4_EW_RS_Paced_Tau", "B4_EW_RS_Paced_Tau", best_alpha["B4_EW_RS_Paced_Tau"]),
             ("B4_H_Dup_Only", "B4_H_Dup_Only", 1.00),
             ("E1_S1B_v2_VarLen_EP", "E1_S1B_v2_VarLen_EP", 0.50),
             ("E2_V2_UEP_2Tier_EGS", "E2_V2_UEP_2Tier_EGS", best_alpha["E2_V2_UEP_2Tier_EGS"]),
@@ -157,7 +326,7 @@ def main() -> int:
                         f"OPEN_tau50__{arm_id} {eng} 0.250 {alp:.2f} 50.0 0 60.0 {ch} {tid} {args.seeds} 500001\n"
                     )
 
-        # 2x2 E10 Diagnostic Ablation on OPEN_tau50 TL3_0B (isolating & 0x7u mask fix vs CRN channel fix!)
+        # 2x2 E10 Diagnostic Ablation on OPEN_tau50 TL3_0B
         e10_alp = best_alpha["E10_V2_UEP_ScopedH_9CD"]
         for abl_id in ("E10_Abl_MaskBug_CRN", "E10_Abl_LegacyIdx_MaskBug", "E10_Abl_LegacyIdx_MaskFixed"):
             for ch in CHANNELS:
@@ -169,8 +338,11 @@ def main() -> int:
         closed_arms = (
             ("B1_Rolling_EP", "B1_Rolling_EP", 0.50),
             ("B2_ZeroABI_v1_MidFrame", "B2_ZeroABI_v1_MidFrame", best_alpha["B2_ZeroABI_v1_MidFrame"]),
+            ("B2_ZeroABI_v1_NACK", "B2_ZeroABI_v1_NACK", best_alpha["B2_ZeroABI_v1_NACK"]),
             ("B3_Serval_v2_R4", "B3_Serval_v2_R4", 0.50),
             ("B4_EW_RS_Tuned", "B4_EW_RS_Tuned", best_alpha["B4_EW_RS_Tuned"]),
+            ("B4_EW_RS_Paced_Tau", "B4_EW_RS_Paced_Tau", best_alpha["B4_EW_RS_Paced_Tau"]),
+            ("B4_EW_RS_NACK", "B4_EW_RS_NACK", best_alpha["B4_EW_RS_NACK"]),
             ("B5_NACK_FEC_Hybrid", "B5_NACK_FEC_Hybrid", 0.50),
             ("E1_S1B_v2_VarLen_EP", "E1_S1B_v2_VarLen_EP", 0.50),
             ("E2_V2_UEP_2Tier_EGS", "E2_V2_UEP_2Tier_EGS", best_alpha["E2_V2_UEP_2Tier_EGS"]),
@@ -210,12 +382,16 @@ def main() -> int:
     max_wire_ratio = 0.0
     tot_overshoots = 0
     tot_dec_errs = 0
+    tot_cap_exc = 0
+    git_sha = raw_rows[0].get("git_sha", "unknown") if raw_rows else "unknown"
+    bin_sha = raw_rows[0].get("bin_sha256", "unavailable") if raw_rows else "unavailable"
     for r in raw_rows:
         wr = float(r["wire_ratio"])
         if wr > max_wire_ratio:
             max_wire_ratio = wr
         tot_overshoots += int(r["overshoot_trials"])
         tot_dec_errs += int(r["decoder_errors"])
+        tot_cap_exc += int(r.get("capacity_exceeded", "0"))
         if int(r["verified"]) != 1 or int(r["overshoot_trials"]) != 0 or int(r["decoder_errors"]) != 0:
             raise RuntimeError(f"Audit failure on row {r['arm_id']} {r['trace_id']}: wr={wr}")
         if int(r["wire_bytes"]) * 1000 > int(r["media_bytes"]) * 1250:
@@ -257,8 +433,11 @@ def main() -> int:
                 "nack_sent": sum(int(r["nack_sent"]) for r in rows),
                 "libserval_verified_pkts": sum(int(r["libserval_verified_pkts"]) for r in rows),
                 "sim_verified_pkts": sum(int(r["sim_verified_pkts"]) for r in rows),
+                "capacity_exceeded": sum(int(r.get("capacity_exceeded", "0")) for r in rows),
                 "decoder_errors": sum(int(r["decoder_errors"]) for r in rows),
                 "verified": 1,
+                "git_sha": git_sha,
+                "bin_sha256": bin_sha,
             }
         )
 
@@ -267,7 +446,6 @@ def main() -> int:
         w.writeheader()
         w.writerows(sum_rows)
 
-    # 4. Conjunctive Gate G Audit across ALL 6 TL3_0B Suites vs BOTH B1/B2 AND B3/B4 (`F12`)!
     suites_tl3 = (
         "OPEN_tau50",
         "CLOSED_tau33_rtt60",
@@ -276,54 +454,10 @@ def main() -> int:
         "CLOSED_tau50_rtt120",
         "CLOSED_tau100_rtt60",
     )
-    gate_rows: List[Dict[str, object]] = []
-    for sp in suites_tl3:
-        srows = [r for r in raw_rows if r["arm_id"].startswith(f"{sp}__") and r["gop_mode"] == "TL3_0B"]
-        by_arm_l0: Dict[str, Dict[str, List[float]]] = defaultdict(lambda: defaultdict(list))
-        by_arm_all: Dict[str, Dict[str, List[float]]] = defaultdict(lambda: defaultdict(list))
-        by_arm_frz: Dict[str, Dict[str, List[float]]] = defaultdict(lambda: defaultdict(list))
-        for r in srows:
-            _, arm_s = r["arm_id"].split("__", 1)
-            clip = r["trace_id"].split("__", 1)[0]
-            by_arm_l0[arm_s][clip].append(float(r["playable_l0_pct"]))
-            by_arm_all[arm_s][clip].append(float(r["playable_all_pct"]))
-            by_arm_frz[arm_s][clip].append(float(r["freeze_ms_per_min"]))
-
-        for cand in sorted(by_arm_l0.keys()):
-            if not cand.startswith("E"):
-                continue
-            for base in ("B1_Rolling_EP", "B2_ZeroABI_v1_MidFrame", "B3_Serval_v2_R4", "B4_EW_RS_Tuned"):
-                if base not in by_arm_l0:
-                    continue
-                dl0, tl0_lo, tl0_hi, bl0_lo, bl0_hi = cluster_stats_diff(by_arm_l0[cand], by_arm_l0[base])
-                dall, tall_lo, tall_hi, ball_lo, ball_hi = cluster_stats_diff(by_arm_all[cand], by_arm_all[base])
-                dfrz, tfrz_lo, tfrz_hi, bfrz_lo, bfrz_hi = cluster_stats_diff(by_arm_frz[cand], by_arm_frz[base])
-                base_frz_mean = statistics.mean(
-                    statistics.mean(v) for v in by_arm_frz[base].values()
-                )
-                frz_red_pct = -100.0 * dfrz / max(1e-6, base_frz_mean)
-                pass_gain = (dl0 >= 0.50) or (frz_red_pct >= 15.0)
-                pass_noninf = (dall >= -0.50)
-                gate_rows.append(
-                    {
-                        "suite": sp,
-                        "candidate": cand,
-                        "baseline": base,
-                        "delta_l0_pp": round(dl0, 3),
-                        "l0_t95_lo": round(tl0_lo, 3),
-                        "l0_t95_hi": round(tl0_hi, 3),
-                        "l0_boot95_lo": round(bl0_lo, 3),
-                        "l0_boot95_hi": round(bl0_hi, 3),
-                        "delta_all_pp": round(dall, 3),
-                        "all_t95_lo": round(tall_lo, 3),
-                        "all_t95_hi": round(tall_hi, 3),
-                        "delta_freeze_ms_min": round(dfrz, 1),
-                        "freeze_red_pct": round(frz_red_pct, 2),
-                        "frz_t95_lo": round(tfrz_lo, 1),
-                        "frz_t95_hi": round(tfrz_hi, 1),
-                        "gate_g_vs_base": 1 if (pass_gain and pass_noninf) else 0,
-                    }
-                )
+    gate_rows = compute_gate_g_rows(raw_rows, suites_tl3, lambda c: c.startswith("E"))
+    for gr in gate_rows:
+        gr["git_sha"] = git_sha
+        gr["bin_sha256"] = bin_sha
 
     gate_csv = results_dir / f"{args.prefix}_gate_g_audit.csv"
     with gate_csv.open("w", encoding="utf-8", newline="") as fh:
@@ -333,7 +467,7 @@ def main() -> int:
 
     print(
         f"[OK] {args.prefix} complete! rows={len(raw_rows)}, max_wire_ratio={max_wire_ratio:.6f} (<=1.250000), "
-        f"overshoots={tot_overshoots}, dec_errs={tot_dec_errs}"
+        f"overshoots={tot_overshoots}, cap_exceeded={tot_cap_exc}, dec_errs={tot_dec_errs}"
     )
     return 0
 

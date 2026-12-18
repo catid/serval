@@ -99,7 +99,10 @@ enum class ChannelKind {
     Ge5B4,
     Ge10B6,
     Ge15B8,
+    Outage18ms,
     Outage25ms,
+    Outage32ms,
+    Outage45ms,
     Outage60ms,
     Outage150ms
 };
@@ -113,6 +116,8 @@ struct ChannelConfig {
     double outage_period_ms = 600.0;
     double bg_loss = 0.015;
     double max_jitter_ms = 4.0;
+    double rev_outage_ratio = 0.25;
+    double phase_jitter_frac = 0.08;
 };
 
 // Timestamp-keyed Common-Random-Numbers (CRN) Channel Trajectory (`0.05 ms` time resolution):
@@ -133,12 +138,18 @@ public:
         SplitMix64 rng(seed ^ 0xC4A99E1001ULL);
         if (cfg.outage_dur_ms > 0.0) {
             phase_ms_ = 50.0 + rng.next_unit() * std::max(50.0, cfg.outage_period_ms - 100.0);
+            const double rev_dur_ms = std::clamp(cfg.rev_outage_ratio, 0.0, 1.0) * cfg.outage_dur_ms;
+            const double max_cycle_jit = std::clamp(cfg.phase_jitter_frac, 0.0, 0.20) * cfg.outage_period_ms;
             for (size_t ti = 0u; ti < n_ticks; ++ti) {
-                const double t = static_cast<double>(ti) * kTickMs;
-                const double mod_t = std::fmod(t + phase_ms_, cfg.outage_period_ms);
-                fwd_bad_tick_[ti] = (mod_t < cfg.outage_dur_ms) ? 1u : 0u;
-                // Reverse path sees half-depth correlated outage or clean return outside deep outage
-                rev_bad_tick_[ti] = (mod_t < 0.25 * cfg.outage_dur_ms) ? 1u : 0u;
+                const double t = static_cast<double>(ti) * kTickMs + phase_ms_;
+                const uint64_t cyc = static_cast<uint64_t>(std::max(0.0, std::floor(t / cfg.outage_period_ms)));
+                const double cyc_jit =
+                    (stateless_unit(seed_, 0xC4A9ULL, cyc) * 2.0 - 1.0) * max_cycle_jit;
+                const double cyc_start = static_cast<double>(cyc) * cfg.outage_period_ms +
+                                         std::max(0.0, cyc_jit);
+                const double dt_in_cyc = t - cyc_start;
+                fwd_bad_tick_[ti] = (dt_in_cyc >= 0.0 && dt_in_cyc < cfg.outage_dur_ms) ? 1u : 0u;
+                rev_bad_tick_[ti] = (dt_in_cyc >= 0.0 && dt_in_cyc < rev_dur_ms) ? 1u : 0u;
             }
         } else {
             // Continuous-time 2-state Gilbert-Elliott discretized at kTickMs = 0.05 ms:
@@ -242,17 +253,40 @@ private:
     std::vector<uint8_t> rev_bad_tick_;
 };
 
-// Compute causal receiver gap-detection timestamp for every dropped source packet:
-//   Receiver detects `seq` is missing when EITHER:
+// Compute strictly causal receiver gap-detection timestamp for every dropped source packet (`E5`):
+//   Receiver detects `seq` is missing using ONLY receiver-observed arrival timestamps (`0` sender TX-time oracle!):
 //     (a) Any higher-numbered systematic packet `seq' > seq` arrives at the receiver (`min_{seq' > seq} sys_arr[seq']`), OR
-//     (b) Tail-of-talkspurt / frame timeout (`pkt_tx_ms[seq] + 3.0 ms` + mean 1-way jitter) fires when a burst drops the tail!
-//   Note: Zero instantaneous sender-side drop oracle!
+//     (b) Causal receiver inter-arrival timer armed from the last received packet `< seq`:
+//         `last_rx_arr_ms + (seq - last_rx_seq) * ewma_interarrival_ms + tail_timeout_ms`
+//         (never firing before at least one systematic packet has arrived!).
 inline std::vector<double> compute_causal_gap_detect_ms(
-    const std::vector<double>& pkt_tx_ms,
     const std::vector<bool>& sys_dropped,
     const std::vector<double>& sys_arr_ms,
     double tail_timeout_ms = 3.0) {
-    const size_t n = pkt_tx_ms.size();
+    const size_t n = sys_dropped.size();
+    std::vector<double> timer_detect(n, 1e12);
+    double last_rx_arr_ms = -1.0;
+    size_t last_rx_seq = 0u;
+    double ewma_gap_ms = 2.0;
+
+    for (size_t seq = 0u; seq < n; ++seq) {
+        if (!sys_dropped[seq]) {
+            const double arr = sys_arr_ms[seq];
+            if (last_rx_arr_ms >= 0.0 && seq > last_rx_seq) {
+                const double obs_gap =
+                    std::clamp((arr - last_rx_arr_ms) / static_cast<double>(seq - last_rx_seq), 0.20, 33.3);
+                ewma_gap_ms = 0.80 * ewma_gap_ms + 0.20 * obs_gap;
+            }
+            if (arr > last_rx_arr_ms) {
+                last_rx_arr_ms = arr;
+                last_rx_seq = seq;
+            }
+        } else if (last_rx_arr_ms >= 0.0) {
+            const double k_missing = static_cast<double>(seq - last_rx_seq);
+            timer_detect[seq] = last_rx_arr_ms + k_missing * ewma_gap_ms + tail_timeout_ms;
+        }
+    }
+
     std::vector<double> detect_ms(n, 1e12);
     double earliest_higher_arr = 1e12;
     for (size_t i = n; i > 0u; --i) {
@@ -262,8 +296,7 @@ inline std::vector<double> compute_causal_gap_detect_ms(
                 earliest_higher_arr = sys_arr_ms[seq];
             }
         } else {
-            const double timer_detect = pkt_tx_ms[seq] + tail_timeout_ms + 1.5;
-            detect_ms[seq] = std::min(earliest_higher_arr, timer_detect);
+            detect_ms[seq] = std::min(earliest_higher_arr, timer_detect[seq]);
         }
     }
     return detect_ms;

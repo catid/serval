@@ -459,6 +459,11 @@ void fuzz_uep(FuzzReader& r) {
     }
 
     std::map<uint64_t, std::vector<uint8_t>> truth;
+    struct DeferredSrc {
+        uint64_t seq;
+        std::vector<uint8_t> data;
+    };
+    std::vector<DeferredSrc> reorder_q;
     uint64_t next_src_seq = 0u;
     uint32_t next_rep_ord = 0u;
     bool injected_corruption = false;
@@ -467,25 +472,67 @@ void fuzz_uep(FuzzReader& r) {
     std::vector<uint8_t> wire(s_max + 96u);
     std::vector<uint8_t> out(s_max);
 
+    auto uep_hdr_crc16 = [&](const uint8_t* hdr14, uint64_t sess_ep, uint64_t rep_ord, uint64_t newest_s) -> uint16_t {
+        auto step = [](uint16_t crc, const uint8_t* d, size_t n) -> uint16_t {
+            for (size_t i = 0u; i < n; ++i) {
+                crc ^= static_cast<uint16_t>(d[i]) << 8u;
+                for (uint32_t b = 0u; b < 8u; ++b) {
+                    crc = ((crc & 0x8000u) != 0u) ? static_cast<uint16_t>((crc << 1u) ^ 0x1021u)
+                                                  : static_cast<uint16_t>(crc << 1u);
+                }
+            }
+            return crc;
+        };
+        uint8_t aux[28]{};
+        const uint32_t law32 = law;
+        const uint64_t ord31_64 = rep_ord & 0x7FFFFFFFULL;
+        std::memcpy(aux + 0u, &law32, 4u);
+        std::memcpy(aux + 4u, &sess_ep, 8u);
+        std::memcpy(aux + 12u, &ord31_64, 8u);
+        std::memcpy(aux + 20u, &newest_s, 8u);
+        return step(step(0xFFFFu, hdr14, 14u), aux, sizeof(aux));
+    };
+
     auto drain_dec = [&]() {
         uint64_t rseq = 0u;
         size_t rlen = 0u;
         while (serval_stream_v2_decoder_pop_recovered(
                    dec, &rseq, out.data(), out.size(), &rlen) == SERVAL_STATUS_OK) {
+            if (rlen == 0u || rlen > s_max) {
+                std::abort();
+            }
+            if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u && out[0] > 2u) {
+                std::abort();
+            }
             if (!injected_corruption) {
                 const auto it = truth.find(rseq);
                 if (it == truth.end() || it->second.size() != rlen ||
-                    (rlen > 0u && std::memcmp(it->second.data(), out.data(), rlen) != 0)) {
+                    std::memcmp(it->second.data(), out.data(), rlen) != 0) {
                     std::abort();
                 }
             }
         }
     };
 
+    uint64_t cur_epoch = epoch;
     const uint32_t steps = 1u + (r.u8() % 64u);
     for (uint32_t step = 0u; step < steps && r.rem > 0u; ++step) {
-        const uint8_t kind = r.u8() % 7u;
+        const uint8_t kind = r.u8() % 10u;
         if (kind <= 2u) {
+            // Optional bounded forward sequence jump (1..6) on encoder+decoder stream
+            if (kind == 2u && next_src_seq > 0u && (r.u8() & 7u) == 0u) {
+                const uint32_t jmp = 1u + (r.u8() % 5u);
+                for (uint32_t j = 0u; j < jmp; ++j) {
+                    const uint64_t jseq = next_src_seq++;
+                    const size_t jlen = 1u + (r.u16() % s_max);
+                    r.bytes(pkt.data(), jlen);
+                    if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) pkt[0] = static_cast<uint8_t>(pkt[0] % 3u);
+                    truth[jseq] = std::vector<uint8_t>(pkt.data(), pkt.data() + jlen);
+                    if (serval_stream_v2_encoder_add_source(enc, jseq, pkt.data(), jlen) != SERVAL_STATUS_OK) {
+                        std::abort();
+                    }
+                }
+            }
             const uint64_t seq = next_src_seq++;
             const size_t len = 1u + (r.u16() % s_max);
             r.bytes(pkt.data(), len);
@@ -496,11 +543,26 @@ void fuzz_uep(FuzzReader& r) {
             if (serval_stream_v2_encoder_add_source(enc, seq, pkt.data(), len) != SERVAL_STATUS_OK) {
                 std::abort();
             }
-            if ((r.u8() & 3u) != 0u) {
+            const uint8_t act = r.u8() & 7u;
+            if (act >= 3u) {
                 serval_status_t st = serval_stream_v2_decoder_add_source(dec, seq, pkt.data(), len);
                 if (st == SERVAL_STATUS_NEED_DRAIN) {
                     drain_dec();
                     (void)serval_stream_v2_decoder_add_source(dec, seq, pkt.data(), len);
+                }
+                drain_dec();
+            } else if (act == 2u && reorder_q.size() < 8u) {
+                // Out-of-order source delivery queue (truth[rseq] invariant preserved!)
+                reorder_q.push_back(DeferredSrc{seq, truth[seq]});
+            }
+            if (!reorder_q.empty() && (r.u8() & 1u) != 0u) {
+                const size_t pick = r.u8() % reorder_q.size();
+                const DeferredSrc ds = std::move(reorder_q[pick]);
+                reorder_q.erase(reorder_q.begin() + static_cast<std::ptrdiff_t>(pick));
+                serval_status_t st = serval_stream_v2_decoder_add_source(dec, ds.seq, ds.data.data(), ds.data.size());
+                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                    drain_dec();
+                    (void)serval_stream_v2_decoder_add_source(dec, ds.seq, ds.data.data(), ds.data.size());
                 }
                 drain_dec();
             }
@@ -515,16 +577,67 @@ void fuzz_uep(FuzzReader& r) {
             const serval_status_t est =
                 serval_stream_v2_encoder_emit_repair(enc, rep_ord, wire.data(), wire.size(), &wbytes);
             if (est == SERVAL_STATUS_OK && (r.u8() & 7u) != 0u) {
+                const uint64_t dec_ord = ((r.u8() & 1u) != 0u) ? rep_ord : (rep_ord & 0x7FFFFFFFULL);
                 serval_status_t dst = serval_stream_v2_decoder_add_repair(
-                    dec, rep_ord & 0x7FFFFFFFULL, next_src_seq - 1u, wire.data(), wbytes);
+                    dec, dec_ord, next_src_seq - 1u, wire.data(), wbytes);
                 if (dst == SERVAL_STATUS_NEED_DRAIN) {
                     drain_dec();
                     (void)serval_stream_v2_decoder_add_repair(
-                        dec, rep_ord & 0x7FFFFFFFULL, next_src_seq - 1u, wire.data(), wbytes);
+                        dec, dec_ord, next_src_seq - 1u, wire.data(), wbytes);
                 }
                 drain_dec();
             }
         } else if (kind == 5u) {
+            // [E13 / C1] Body-only 1-byte corruption on a valid repair (valid header CRC-16 preserved!).
+            // When is_gf8 && s_max <= 255 and we corrupt wire[17] (len16 high byte, identically 0x00 in every
+            // true source slot), any non-zero GF(2^8) multiple yields actual_len >= 256 > s_max -> 100% rejected
+            // & evicted by C1 so truth[rseq] bit-exact memcmp == 0 MUST hold! Otherwise mark injected_corruption
+            // and still enforce structural post-corruption bounds (1 <= rlen <= s_max, tier <= 2) in drain_dec().
+            if (next_src_seq == 0u) continue;
+            const uint32_t ord = next_rep_ord++;
+            const uint64_t rep_ord = static_cast<uint64_t>(ord) | (3ULL << 56u);
+            size_t wbytes = 0u;
+            if (serval_stream_v2_encoder_emit_repair(enc, rep_ord, wire.data(), wire.size(), &wbytes) ==
+                    SERVAL_STATUS_OK &&
+                wbytes > 18u) {
+                const uint8_t flip = static_cast<uint8_t>(1u + (r.u8() % 255u));
+                if (is_gf8 && s_max <= 255u && (r.u8() & 1u) == 0u) {
+                    wire[17] ^= flip;
+                } else {
+                    injected_corruption = true;
+                    const size_t body_off = 16u + (r.u16() % (wbytes - 16u));
+                    wire[body_off] ^= flip;
+                }
+                serval_status_t dst = serval_stream_v2_decoder_add_repair(
+                    dec, rep_ord, next_src_seq - 1u, wire.data(), wbytes);
+                if (dst == SERVAL_STATUS_NEED_DRAIN) {
+                    drain_dec();
+                    (void)serval_stream_v2_decoder_add_repair(
+                        dec, rep_ord, next_src_seq - 1u, wire.data(), wbytes);
+                }
+                drain_dec();
+            }
+        } else if (kind == 6u) {
+            // [E13] Mutate valid repair header fields AND restamp valid header CRC-16 so parser & RREF
+            // reach deep canonical-framing / matrix checks without waiting 65,536 tries for random CRC16!
+            if (next_src_seq == 0u) continue;
+            const uint32_t ord = next_rep_ord++;
+            const uint64_t rep_ord = static_cast<uint64_t>(ord) | (static_cast<uint64_t>(r.u8() & 7u) << 56u);
+            size_t wbytes = 0u;
+            if (serval_stream_v2_encoder_emit_repair(enc, rep_ord, wire.data(), wire.size(), &wbytes) ==
+                    SERVAL_STATUS_OK &&
+                wbytes >= 16u) {
+                injected_corruption = true;
+                const uint8_t hpos = r.u8() % 14u;
+                wire[hpos] ^= static_cast<uint8_t>(1u + (r.u8() % 255u));
+                const uint64_t ns = next_src_seq - 1u;
+                const uint16_t crc = uep_hdr_crc16(wire.data(), cur_epoch, rep_ord, ns);
+                wire[14] = static_cast<uint8_t>(crc & 0xFFu);
+                wire[15] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+                (void)serval_stream_v2_decoder_add_repair(dec, rep_ord, ns, wire.data(), wbytes);
+                drain_dec();
+            }
+        } else if (kind == 7u) {
             const size_t wlen = r.u16() % wire.size();
             r.bytes(wire.data(), wlen);
             const uint64_t ro = r.u16() | (static_cast<uint64_t>(r.u8()) << 56u);
@@ -532,15 +645,26 @@ void fuzz_uep(FuzzReader& r) {
             injected_corruption = true;
             (void)serval_stream_v2_decoder_add_repair(dec, ro, ns, wire.data(), wlen);
             drain_dec();
+        } else if (kind == 8u) {
+            // Forward jump exceeding reorder capacity (testing late packet EXPIRED_UNRECOVERABLE + C2 jump cap)
+            const uint64_t big_jump = 1u + (r.u16() % (w * 4u + 64u));
+            const size_t len = 1u + (r.u16() % s_max);
+            r.bytes(pkt.data(), len);
+            if ((flags & SERVAL_V2_FLAG_UEP_PREFIX_TIER) != 0u) pkt[0] = static_cast<uint8_t>(pkt[0] % 3u);
+            injected_corruption = true;
+            (void)serval_stream_v2_decoder_add_source(dec, next_src_seq + big_jump, pkt.data(), len);
+            drain_dec();
         } else {
             const uint64_t ep = r.u16();
             if (serval_stream_v2_encoder_reset(enc, ep) != SERVAL_STATUS_OK ||
                 serval_stream_v2_decoder_reset(dec, ep) != SERVAL_STATUS_OK) {
                 std::abort();
             }
+            cur_epoch = ep;
             next_src_seq = 0u;
             next_rep_ord = 0u;
             injected_corruption = false;
+            reorder_q.clear();
             truth.clear();
         }
     }

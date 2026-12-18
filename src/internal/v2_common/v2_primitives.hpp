@@ -318,6 +318,11 @@ SERVAL_NOINLINE void packet_mul_add_gf32(const serval::KernelTable& kt,
 // 6. Unified Options Defaults & Stream Validation
 // ============================================================================
 
+inline constexpr serval_wire_profile_t kWireV2StreamUep = 101u;
+#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
+static_assert(kWireV2StreamUep == SERVAL_WIRE_V2_STREAM_UEP, "UEP profile ID mismatch");
+#endif
+
 namespace detail {
 [[nodiscard]] const char* wire_profile_name_impl(serval_wire_profile_t profile) noexcept;
 }  // namespace detail

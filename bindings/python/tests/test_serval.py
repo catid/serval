@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import copy
+import pickle
 import struct
+import subprocess
+import sys
+import threading
 import unittest
 
 import serval
+from serval._ffi import _find_library_path
 
 
 def make_packet(seq: int, length: int, tag: int) -> bytes:
@@ -291,6 +297,95 @@ class TestServal(unittest.TestCase):
 
             for d in dropped:
                 self.assertEqual(got[d], pkts[d])
+
+    def test_lifecycle_hardening_copy_callback_concurrency_and_symbols(self) -> None:
+        # L3: copy / deepcopy / pickle forbidden on all native handle wrappers
+        cfg = serval.StreamConfig.default()
+        cfg.packet_bytes = 128
+        cfg.window_size = 32
+        opts = serval.V2Options(serval.WireProfile.V2_STREAM_T32)
+        with (
+            serval.ThreadPool(2) as pool,
+            serval.StreamEncoder(cfg) as e1,
+            serval.StreamDecoder(cfg) as d1,
+            serval.StreamV2Encoder(opts) as e2,
+            serval.StreamV2Decoder(opts) as d2,
+        ):
+            for obj in (pool, e1, d1, e2, d2):
+                with self.assertRaises(TypeError):
+                    copy.copy(obj)
+                with self.assertRaises(TypeError):
+                    copy.deepcopy(obj)
+                with self.assertRaises(TypeError):
+                    pickle.dumps(obj)
+
+            # L1: In-callback close() is refused cleanly without dropping handle or freeing trampoline,
+            # and in-callback set_recover_callback() safely retires the active trampoline!
+            in_cb_close_errs: list[serval.Status] = []
+            swapped_seqs: list[int] = []
+
+            def cb_second(seq: int, data: bytes) -> None:
+                swapped_seqs.append(seq)
+
+            def cb_first(seq: int, data: bytes) -> None:
+                try:
+                    d1.close()
+                except serval.ServalError as exc:
+                    if exc.status is not None:
+                        in_cb_close_errs.append(exc.status)
+                d1.set_recover_callback(cb_second)
+
+            d1.set_recover_callback(cb_first)
+            p0 = make_packet(0, 128, 1)
+            p1 = make_packet(1, 128, 1)
+            p2 = make_packet(2, 128, 1)
+            e1.add_source_packet(0, p0)
+            e1.add_source_packet(1, p1)
+            e1.add_source_packet(2, p2)
+            d1.add_source_packet(0, p0)
+            hb, rb = e1.emit_repair_batch(2)
+            d1.add_repair_batch(hb, rb)
+            self.assertEqual(in_cb_close_errs, [serval.Status.INVALID_ARGUMENT])
+            self.assertEqual(swapped_seqs, [2])
+            self.assertIsNotNone(d1._raw)
+
+        # L2: Concurrent worker threads racing against close() must never crash or UAF
+        for _ in range(8):
+            v2e = serval.StreamV2Encoder(opts)
+            payload = make_packet(0, 32, 9)
+            stop = threading.Event()
+
+            def spam() -> None:
+                s = 0
+                while not stop.is_set():
+                    try:
+                        v2e.add_source(s, payload)
+                        _ = v2e.emit_repair(s)
+                        s += 1
+                    except serval.ServalError:
+                        break
+
+            t1 = threading.Thread(target=spam)
+            t2 = threading.Thread(target=spam)
+            t1.start()
+            t2.start()
+            v2e.close()
+            stop.set()
+            t1.join()
+            t2.join()
+
+        # L5: On Linux ELF, verify _libserval.so exports exact 100 global text symbols (98 SERVAL_1.0 + 2 py helpers)
+        if sys.platform.startswith("linux"):
+            so_path = _find_library_path()
+            nm_out = subprocess.check_output(["nm", "-D", "--defined-only", str(so_path)], text=True)
+            exported_t = [
+                ln.split()[-1]
+                for ln in nm_out.splitlines()
+                if len(ln.split()) >= 3 and ln.split()[1] in ("T", "W")
+            ]
+            leaked_cpp = [s for s in exported_t if s.startswith("_Z")]
+            self.assertEqual(leaked_cpp, [])
+            self.assertEqual(len(exported_t), 100)
 
 
 if __name__ == "__main__":
