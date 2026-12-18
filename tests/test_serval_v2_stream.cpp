@@ -6257,10 +6257,6 @@ void test_wave3_round2_phase0_regressions() {
 
 void test_uep_varlen_and_multitier_experimental() {
     serval_v2_options_t eo{}, do_opts{};
-#if !SERVAL_ENABLE_EXPERIMENTAL_V2
-    CHECK(serval_stream_v2_config_default(&eo, 101u) == SERVAL_STATUS_UNSUPPORTED);
-    (void)do_opts;
-#else
     // A. Standalone v2 Variable-Length Datagrams across odd/non-multiple-of-4 S_max (S % 4 != 0!)
     const uint32_t odd_max_sizes[] = {1u, 3u, 63u, 513u, 923u, 987u, 1199u, 1200u, 1316u, 1408u};
     for (uint32_t smax : odd_max_sizes) {
@@ -6396,12 +6392,10 @@ void test_uep_varlen_and_multitier_experimental() {
 
     serval_stream_v2_encoder_destroy(enc);
     serval_stream_v2_decoder_destroy(dec);
-#endif
 }
 
 
 void test_uep_round4_hardening_and_multilaw_fuzz() {
-#if SERVAL_ENABLE_EXPERIMENTAL_V2
     using namespace serval::v2::stream;
 
     auto test_crc16 = [](const uint8_t hdr14[14],
@@ -8209,8 +8203,131 @@ void test_uep_round4_hardening_and_multilaw_fuzz() {
         }
     }
 
+
+    // 16. First-class zero-copy C99 UEP API (SEPARATE_TIER across all 5 laws, 0..333 B payloads,
+    //     and wire-level interoperability between SEPARATE_TIER encoder and PREFIX_TIER decoder).
+    {
+        const uint32_t laws[5] = {
+            SERVAL_V2_LAW_UEP_2TIER_EGS,
+            SERVAL_V2_LAW_UEP_3TIER_EGS,
+            SERVAL_V2_LAW_UEP_GF16_CAUCHY,
+            SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,
+            SERVAL_V2_LAW_UEP_GF8_SR_COHORT,
+        };
+        for (uint32_t law : laws) {
+            serval_v2_options_t eo_sep{}, do_sep{}, do_pfx{};
+            CHECK(serval_stream_v2_uep_config_default(&eo_sep, law) == SERVAL_STATUS_OK);
+            eo_sep.w = 24u;
+            eo_sep.packet_bytes = 333u;
+            eo_sep.u_cap = 12u;
+            eo_sep.v_max = 24u;
+            eo_sep.reorder_capacity = 4u;
+            eo_sep.session_epoch = 0x42u;
+            do_sep = eo_sep;
+
+            CHECK(serval_stream_v2_config_default(&do_pfx, SERVAL_WIRE_V2_STREAM_UEP) == SERVAL_STATUS_OK);
+            do_pfx.coding_law = law;
+            do_pfx.flags = SERVAL_V2_FLAG_UEP_PREFIX_TIER;
+            do_pfx.w = 24u;
+            do_pfx.packet_bytes = 334u;
+            do_pfx.u_cap = 12u;
+            do_pfx.v_max = 24u;
+            do_pfx.reorder_capacity = 4u;
+            do_pfx.session_epoch = 0x42u;
+
+            size_t ews = 0u, dws_sep = 0u, dws_pfx = 0u, max_wire = 0u;
+            CHECK(serval_stream_v2_uep_repair_max_wire_bytes(&eo_sep, &max_wire) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_encoder_workspace_bytes(&eo_sep, &ews) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&do_sep, &dws_sep) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_workspace_bytes(&do_pfx, &dws_pfx) == SERVAL_STATUS_OK);
+
+            serval::Workspace ew(ews), dw_sep(dws_sep), dw_pfx(dws_pfx);
+            serval_stream_v2_encoder_t* enc = nullptr;
+            serval_stream_v2_decoder_t* dec_sep = nullptr;
+            serval_stream_v2_decoder_t* dec_pfx = nullptr;
+            CHECK(serval_stream_v2_encoder_create(&eo_sep, ew.data(), ews, &enc) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&do_sep, dw_sep.data(), dws_sep, &dec_sep) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_create(&do_pfx, dw_pfx.data(), dws_pfx, &dec_pfx) == SERVAL_STATUS_OK);
+
+            std::vector<std::vector<uint8_t>> payloads(8);
+            const serval_uep_tier_t tiers[8] = {
+                SERVAL_UEP_TIER_HIGH, SERVAL_UEP_TIER_HIGH, SERVAL_UEP_TIER_MID, SERVAL_UEP_TIER_LOW,
+                SERVAL_UEP_TIER_LOW,  SERVAL_UEP_TIER_HIGH, SERVAL_UEP_TIER_MID, SERVAL_UEP_TIER_LOW,
+            };
+            const size_t lens[8] = {0u, 127u, 333u, 64u, 17u, 1u, 200u, 333u};
+            for (uint32_t s = 0u; s < 8u; ++s) {
+                payloads[s].resize(lens[s]);
+                for (size_t b = 0u; b < lens[s]; ++b) {
+                    payloads[s][b] = static_cast<uint8_t>((s * 37u + b * 13u + law) & 0xFFu);
+                }
+                const uint8_t* ptr = payloads[s].empty() ? nullptr : payloads[s].data();
+                CHECK(serval_stream_v2_uep_encoder_add_source(enc, s, tiers[s], ptr, lens[s]) == SERVAL_STATUS_OK);
+                if (s != 0u && s != 2u && s != 5u) {
+                    CHECK(serval_stream_v2_uep_decoder_add_source(dec_sep, s, tiers[s], ptr, lens[s]) == SERVAL_STATUS_OK);
+                    CHECK(serval_stream_v2_uep_decoder_add_source(dec_sep, s, tiers[s], ptr, lens[s]) == SERVAL_STATUS_DUPLICATE_PACKET);
+                    std::vector<uint8_t> pfx_pkt(1u + lens[s]);
+                    pfx_pkt[0] = tiers[s];
+                    if (lens[s] > 0u) std::memcpy(pfx_pkt.data() + 1u, ptr, lens[s]);
+                    CHECK(serval_stream_v2_decoder_add_source(dec_pfx, s, pfx_pkt.data(), pfx_pkt.size()) == SERVAL_STATUS_OK);
+                }
+            }
+
+            std::vector<uint8_t> wire(max_wire);
+            size_t wr = 0u;
+            for (uint32_t r = 0u; r < 2u; ++r) {
+                const serval_uep_directive_t dir = (law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT)
+                                                       ? SERVAL_UEP_DIRECTIVE_FULL
+                                                       : SERVAL_UEP_DIRECTIVE_HIGH_ONLY;
+                CHECK(serval_stream_v2_uep_encoder_emit_repair(
+                          enc, r, dir, 0u, 0u, wire.data(), wire.size(), &wr) == SERVAL_STATUS_OK);
+                CHECK(wr <= max_wire);
+                CHECK(serval_stream_v2_uep_decoder_add_repair(dec_sep, r, 7u, wire.data(), wr) == SERVAL_STATUS_OK);
+                CHECK(serval_stream_v2_decoder_add_repair(dec_pfx, r, 7u, wire.data(), wr) == SERVAL_STATUS_OK);
+            }
+            CHECK(serval_stream_v2_uep_encoder_emit_repair(
+                      enc, 2u, SERVAL_UEP_DIRECTIVE_FULL, 0u, 0u, wire.data(), wire.size(), &wr) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_uep_decoder_add_repair(dec_sep, 2u, 7u, wire.data(), wr) == SERVAL_STATUS_OK);
+            CHECK(serval_stream_v2_decoder_add_repair(dec_pfx, 2u, 7u, wire.data(), wr) == SERVAL_STATUS_OK);
+
+            uint32_t got_mask_sep = 0u, got_mask_pfx = 0u;
+            while (true) {
+                uint64_t rseq = 0u;
+                serval_uep_tier_t rtier = 99u;
+                size_t rlen = 0u;
+                std::vector<uint8_t> rbuf(333u);
+                const serval_status_t pst = serval_stream_v2_uep_decoder_pop_recovered(
+                    dec_sep, &rseq, &rtier, rbuf.data(), rbuf.size(), &rlen);
+                if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+                CHECK(pst == SERVAL_STATUS_OK);
+                CHECK(rseq < 8u && rtier == tiers[rseq] && rlen == lens[rseq]);
+                if (rlen > 0u) CHECK(std::memcmp(rbuf.data(), payloads[rseq].data(), rlen) == 0);
+                got_mask_sep |= (1u << rseq);
+            }
+            while (true) {
+                uint64_t rseq = 0u;
+                size_t rlen = 0u;
+                std::vector<uint8_t> rbuf(334u);
+                const serval_status_t pst = serval_stream_v2_decoder_pop_recovered(
+                    dec_pfx, &rseq, rbuf.data(), rbuf.size(), &rlen);
+                if (pst == SERVAL_STATUS_NEED_MORE_PACKETS) break;
+                CHECK(pst == SERVAL_STATUS_OK);
+                CHECK(rseq < 8u && rlen == 1u + lens[rseq] && rbuf[0] == tiers[rseq]);
+                if (lens[rseq] > 0u) CHECK(std::memcmp(rbuf.data() + 1u, payloads[rseq].data(), lens[rseq]) == 0);
+                got_mask_pfx |= (1u << rseq);
+            }
+            CHECK(got_mask_sep == ((1u << 0u) | (1u << 2u) | (1u << 5u)));
+            CHECK(got_mask_pfx == got_mask_sep);
+
+            serval_uep_decoder_stats_t st_out{};
+            CHECK(serval_stream_v2_uep_decoder_stats(dec_sep, &st_out) == SERVAL_STATUS_OK);
+            CHECK(st_out.total_recoveries == 3u);
+
+            serval_stream_v2_encoder_destroy(enc);
+            serval_stream_v2_decoder_destroy(dec_sep);
+            serval_stream_v2_decoder_destroy(dec_pfx);
+        }
+    }
     std::printf("[PASS] [W3-R4-UEP] Bijective/dyadic x_r, boundary matrix (1..16384B), P0-1..P0-9/B1..B16 transactional hardening, 2-Stage H-First Schur, GF16, Jeff Reid SR-RS cross-ISA bit-exactness & 400-trial multi-law fuzz verified!\n");
-#endif
 }
 
 int main() {

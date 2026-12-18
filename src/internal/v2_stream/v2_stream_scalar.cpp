@@ -1390,7 +1390,6 @@ void stream_mul_add_gf32_1src_scalar(uint8_t* const* dsts, uint32_t cnt,
     }
 }
 
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
 // Self-reciprocal polynomial constant-sharing & loop-inverted register-resident parity leaves:
 // Correspondence with Jeff Reid <jeffareid@jeffareid.net>
 void stream_uep_sr4_gf8_scalar(uint8_t* sr_cache, size_t slot_stride,
@@ -1581,6 +1580,5 @@ void stream_uep_dot_gf32_1dst_scalar(uint8_t* dst, const uint8_t* const* srcs,
         }
     }
 }
-#endif
 
 }  // namespace serval::v2::stream

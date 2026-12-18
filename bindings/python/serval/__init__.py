@@ -1,4 +1,4 @@
-"""Python bindings for Serval (SERVAL_1.0, 98 C99 exports) pure streaming FEC.
+"""Python bindings for Serval (SERVAL_1.0, 107 C99 exports) pure streaming FEC.
 
 Supports:
   - v1 Mode 2 causal sliding-window streaming (StreamEncoder, StreamDecoder, ThreadPool,
@@ -245,12 +245,19 @@ from .v1 import (  # noqa: E402
     repair_wire_bytes,
 )
 from .v2 import (  # noqa: E402
+    StreamUepDecoder,
+    StreamUepEncoder,
     StreamV2Decoder,
     StreamV2Encoder,
+    UepDecoderStats,
+    UepDirective,
+    UepTier,
     V2CodingLaw,
     V2Flags,
     V2Options,
     WireProfile,
+    uep_pack_repair_ord,
+    uep_repair_max_wire_bytes,
     wire_profile_name,
 )
 
@@ -297,4 +304,11 @@ __all__ = [
     "V2Options",
     "StreamV2Encoder",
     "StreamV2Decoder",
+    "UepTier",
+    "UepDirective",
+    "UepDecoderStats",
+    "uep_pack_repair_ord",
+    "uep_repair_max_wire_bytes",
+    "StreamUepEncoder",
+    "StreamUepDecoder",
 ]

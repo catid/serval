@@ -22,6 +22,8 @@ pub enum WireProfile {
     V2StreamT32,
     /// Experimental `T64` profile (requires compile-time `SERVAL_ENABLE_EXPERIMENTAL_V2`).
     V2StreamT64,
+    /// Serval v2 Unequal Error Protection & variable-length streaming (`STREAM_UEP`).
+    V2StreamUep,
 }
 
 impl WireProfile {
@@ -31,6 +33,7 @@ impl WireProfile {
             Self::V2StreamR4 => sys::SERVAL_WIRE_V2_STREAM_R4,
             Self::V2StreamT32 => sys::SERVAL_WIRE_V2_STREAM_T32,
             Self::V2StreamT64 => sys::SERVAL_WIRE_V2_STREAM_T64,
+            Self::V2StreamUep => sys::SERVAL_WIRE_V2_STREAM_UEP,
         }
     }
 
@@ -51,6 +54,16 @@ pub enum V2CodingLaw {
     R4D5,
     /// `R6` 6-moment witness law on `V2StreamR4`.
     R6Ortho,
+    /// 2-tier causal `GF(2^32)` shifted-Cauchy UEP on `V2StreamUep`.
+    Uep2TierEgs,
+    /// 3-tier causal `GF(2^32)` shifted-Cauchy UEP on `V2StreamUep`.
+    Uep3TierEgs,
+    /// `GF(2^8)` (`0x11D`) Row0-XOR NormCauchy + 2-stage H-first Schur UEP on `V2StreamUep`.
+    UepGf8NormCauchy,
+    /// `GF(2^16)` 2-plane Cauchy UEP on `V2StreamUep`.
+    UepGf16Cauchy,
+    /// `GF(2^8)` (`0x11D`) Jeff Reid self-reciprocal RS cohort UEP on `V2StreamUep`.
+    UepGf8SrCohort,
 }
 
 impl V2CodingLaw {
@@ -59,6 +72,11 @@ impl V2CodingLaw {
             Self::Default => sys::SERVAL_V2_LAW_DEFAULT,
             Self::R4D5 => sys::SERVAL_V2_LAW_R4_D5,
             Self::R6Ortho => sys::SERVAL_V2_LAW_R6_ORTHO,
+            Self::Uep2TierEgs => sys::SERVAL_V2_LAW_UEP_2TIER_EGS,
+            Self::Uep3TierEgs => sys::SERVAL_V2_LAW_UEP_3TIER_EGS,
+            Self::UepGf8NormCauchy => sys::SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,
+            Self::UepGf16Cauchy => sys::SERVAL_V2_LAW_UEP_GF16_CAUCHY,
+            Self::UepGf8SrCohort => sys::SERVAL_V2_LAW_UEP_GF8_SR_COHORT,
         }
     }
 }
@@ -76,6 +94,12 @@ impl V2Flags {
     pub const REF_SHAKE128: Self = Self(sys::SERVAL_V2_FLAG_REF_SHAKE128);
     /// Opt-in `M2-DEC` lazy reorder-horizon repair staging (`+0 B` workspace).
     pub const M2_LAZY_HORIZON: Self = Self(sys::SERVAL_V2_FLAG_M2_LAZY_HORIZON);
+    /// Caller prepends 1-byte priority tier `[0..2]` to source payloads on `V2StreamUep`.
+    pub const UEP_PREFIX_TIER: Self = Self(sys::SERVAL_V2_FLAG_UEP_PREFIX_TIER);
+    /// Verify all-known repair equations on `V2StreamUep` decoder.
+    pub const UEP_STRICT_KNOWN_CHECK: Self = Self(sys::SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK);
+    /// Pass priority tier via zero-copy [`StreamUepEncoder`] / [`StreamUepDecoder`].
+    pub const UEP_SEPARATE_TIER: Self = Self(sys::SERVAL_V2_FLAG_UEP_SEPARATE_TIER);
 
     /// Combine two flag masks.
     pub const fn union(self, other: Self) -> Self {
@@ -100,6 +124,15 @@ impl V2Options {
         let mut raw = sys::serval_v2_options_t::default();
         // SAFETY: raw is valid writable storage.
         let rc = unsafe { sys::serval_stream_v2_config_default(&mut raw, profile.to_raw()) };
+        Error::from_raw(rc)?;
+        Ok(Self { raw })
+    }
+
+    /// Populate validated `STREAM_UEP` defaults (`UEP_SEPARATE_TIER`) for `coding_law`.
+    pub fn default_uep(coding_law: V2CodingLaw) -> Result<Self> {
+        let mut raw = sys::serval_v2_options_t::default();
+        // SAFETY: raw is valid writable storage.
+        let rc = unsafe { sys::serval_stream_v2_uep_config_default(&mut raw, coding_law.to_raw()) };
         Error::from_raw(rc)?;
         Ok(Self { raw })
     }
@@ -303,14 +336,18 @@ impl StreamV2Encoder {
 
     /// Emit a v2 repair wire packet for `repair_ord` into a newly allocated `Vec<u8>`.
     pub fn emit_repair(&mut self, repair_ord: u64) -> Result<Vec<u8>> {
-        let extra = if self.opts.raw.profile == sys::SERVAL_WIRE_V2_STREAM_T32 {
-            3usize
+        let cap = if self.opts.raw.profile == sys::SERVAL_WIRE_V2_STREAM_UEP {
+            uep_repair_max_wire_bytes(&self.opts)?
         } else {
-            0usize
+            let extra = if self.opts.raw.profile == sys::SERVAL_WIRE_V2_STREAM_T32 {
+                3usize
+            } else {
+                0usize
+            };
+            (self.opts.raw.packet_bytes as usize)
+                .checked_add(extra)
+                .ok_or(Error::InvalidSize)?
         };
-        let cap = (self.opts.raw.packet_bytes as usize)
-            .checked_add(extra)
-            .ok_or(Error::InvalidSize)?;
         let mut out = vec![0u8; cap];
         let n = self.emit_repair_into(repair_ord, &mut out)?;
         out.truncate(n);
@@ -522,5 +559,399 @@ impl Drop for StreamV2Decoder {
         unsafe {
             sys::serval_stream_v2_decoder_destroy(self.raw.as_ptr());
         }
+    }
+}
+
+/// Source packet priority tier for `STREAM_UEP` (`0 = High`, `1 = Mid`, `2 = Low`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum UepTier {
+    /// Highest priority (IDR / keyframes / `L0` base temporal layer / critical headers).
+    High,
+    /// Medium priority (`L1` temporal layer / P-frames).
+    Mid,
+    /// Lowest priority (`L2` discardable enhancement layer / non-ref B-frames).
+    Low,
+}
+
+impl UepTier {
+    fn to_raw(self) -> sys::serval_uep_tier_t {
+        match self {
+            Self::High => sys::SERVAL_UEP_TIER_HIGH,
+            Self::Mid => sys::SERVAL_UEP_TIER_MID,
+            Self::Low => sys::SERVAL_UEP_TIER_LOW,
+        }
+    }
+
+    fn from_raw(raw: sys::serval_uep_tier_t) -> Result<Self> {
+        match raw {
+            sys::SERVAL_UEP_TIER_HIGH => Ok(Self::High),
+            sys::SERVAL_UEP_TIER_MID => Ok(Self::Mid),
+            sys::SERVAL_UEP_TIER_LOW => Ok(Self::Low),
+            _ => Err(Error::InternalError),
+        }
+    }
+}
+
+/// Repair scope & priority directive for `STREAM_UEP`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
+pub enum UepDirective {
+    /// Coding-law default tier schedule.
+    #[default]
+    Default,
+    /// Protect `High` (tier 0) packets only.
+    HighOnly,
+    /// Protect `High` + `Mid` (tiers 0..=1) packets.
+    HighMid,
+    /// Protect `High` + `Mid` + `Low` (tiers 0..=2) full window.
+    Full,
+    /// Scoped single latest contiguous `High` run.
+    LatestHighRun,
+    /// Scoped `High` within `custom_span` and `qwire_cap`.
+    ScopedHigh {
+        /// Active trailing window span (`1..=W`).
+        custom_span: u8,
+        /// Optional wire-symbol cap (`0` = uncapped).
+        qwire_cap: u16,
+    },
+    /// Scoped `High` + `Mid` within `custom_span` and `qwire_cap`.
+    ScopedHighMid {
+        /// Active trailing window span (`1..=W`).
+        custom_span: u8,
+        /// Optional wire-symbol cap (`0` = uncapped).
+        qwire_cap: u16,
+    },
+    /// Scoped `Full` within `custom_span` and `qwire_cap`.
+    ScopedFull {
+        /// Active trailing window span (`1..=W`).
+        custom_span: u8,
+        /// Optional wire-symbol cap (`0` = uncapped).
+        qwire_cap: u16,
+    },
+}
+
+impl UepDirective {
+    fn unpack(self) -> (sys::serval_uep_directive_t, u8, u16) {
+        match self {
+            Self::Default => (sys::SERVAL_UEP_DIRECTIVE_DEFAULT, 0, 0),
+            Self::HighOnly => (sys::SERVAL_UEP_DIRECTIVE_HIGH_ONLY, 0, 0),
+            Self::HighMid => (sys::SERVAL_UEP_DIRECTIVE_HIGH_MID, 0, 0),
+            Self::Full => (sys::SERVAL_UEP_DIRECTIVE_FULL, 0, 0),
+            Self::LatestHighRun => (sys::SERVAL_UEP_DIRECTIVE_LATEST_HIGH_RUN, 0, 0),
+            Self::ScopedHigh { custom_span, qwire_cap } => {
+                (sys::SERVAL_UEP_DIRECTIVE_SCOPED_HIGH, custom_span, qwire_cap)
+            }
+            Self::ScopedHighMid { custom_span, qwire_cap } => {
+                (sys::SERVAL_UEP_DIRECTIVE_SCOPED_HIGH_MID, custom_span, qwire_cap)
+            }
+            Self::ScopedFull { custom_span, qwire_cap } => {
+                (sys::SERVAL_UEP_DIRECTIVE_SCOPED_FULL, custom_span, qwire_cap)
+            }
+        }
+    }
+}
+
+/// Telemetry counters returned by [`StreamUepDecoder::stats`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub struct UepDecoderStats {
+    /// Repairs skipped immediately because all referenced source packets were already known.
+    pub early_out_zero_unknown: u64,
+    /// Repairs found linearly dependent on existing tableau pivots.
+    pub dependent_repairs: u64,
+    /// Equations rejected due to inconsistent payload or length/tier padding.
+    pub inconsistent_rejected: u64,
+    /// Tainted pivots evicted during transactional clash recovery.
+    pub poisoned_pivots_evicted: u64,
+    /// Late packets dropped past the sliding window + reorder horizon.
+    pub late_packets_dropped: u64,
+    /// Delivery queue saturation events.
+    pub delivery_overflows: u64,
+    /// Unrecovered expired variables projected out of the tableau.
+    pub projected_vars: u64,
+    /// Early `High`-tier recoveries unlocked by Stage-2 H-first Schur elimination.
+    pub schur_h_early_recoveries: u64,
+    /// Total source packets recovered by the UEP decoder.
+    pub total_recoveries: u64,
+    /// Currently active unknown variables in the tableau.
+    pub active_vars: u32,
+    /// Currently active independent pivot equations in the tableau.
+    pub active_pivots: u32,
+    /// Recovered packets currently waiting in the delivery queue.
+    pub pending_deliveries: u32,
+}
+
+/// Pack a validated 64-bit `repair_ord` word for `serval_stream_v2_encoder_emit_repair`.
+pub fn uep_pack_repair_ord(ord31: u32, directive: UepDirective) -> Result<u64> {
+    let (dir_raw, span, qcap) = directive.unpack();
+    let mut out = 0u64;
+    // SAFETY: out is valid writable storage.
+    let rc = unsafe {
+        sys::serval_stream_v2_uep_pack_repair_ord(ord31, dir_raw, span, qcap, &mut out)
+    };
+    Error::from_raw(rc)?;
+    Ok(out)
+}
+
+/// Query maximum wire repair packet size in bytes (`16 B` header + planar symbol payload).
+pub fn uep_repair_max_wire_bytes(opts: &V2Options) -> Result<usize> {
+    let mut bytes = 0usize;
+    // SAFETY: opts and bytes are disjoint valid pointers.
+    let rc = unsafe { sys::serval_stream_v2_uep_repair_max_wire_bytes(opts.as_raw(), &mut bytes) };
+    Error::from_raw(rc)?;
+    Ok(bytes)
+}
+
+/// First-class zero-copy Unequal Error Protection (`STREAM_UEP`) encoder (`Send`, `!Sync`).
+#[derive(Debug)]
+pub struct StreamUepEncoder {
+    inner: StreamV2Encoder,
+    max_wire: usize,
+}
+
+impl StreamUepEncoder {
+    /// Create a UEP streaming encoder backed by an owned 64B-aligned workspace.
+    pub fn new(opts: &V2Options) -> Result<Self> {
+        if opts.raw.profile != sys::SERVAL_WIRE_V2_STREAM_UEP {
+            return Err(Error::InvalidArgument);
+        }
+        let max_wire = uep_repair_max_wire_bytes(opts)?;
+        let inner = StreamV2Encoder::new(opts)?;
+        Ok(Self { inner, max_wire })
+    }
+
+    /// Options used to configure this encoder.
+    pub fn options(&self) -> V2Options {
+        self.inner.options()
+    }
+
+    /// Reset the encoder stream with a new `session_epoch`.
+    pub fn reset(&mut self, session_epoch: u64) -> Result<()> {
+        self.inner.reset(session_epoch)
+    }
+
+    /// Add contiguous 0-based source packet `seq` with priority `tier` (zero extra buffer copy).
+    pub fn add_source(&mut self, seq: u64, tier: UepTier, data: &[u8]) -> Result<()> {
+        let ptr = if data.is_empty() {
+            std::ptr::null()
+        } else {
+            data.as_ptr()
+        };
+        // SAFETY: self.inner.raw is valid and data is borrowed only for this synchronous call.
+        Error::from_raw(unsafe {
+            sys::serval_stream_v2_uep_encoder_add_source(
+                self.inner.raw.as_ptr(),
+                seq,
+                tier.to_raw(),
+                ptr,
+                data.len(),
+            )
+        })
+    }
+
+    /// Emit a UEP repair packet for `ord31` (`0..2^31`) with `directive` into a `Vec<u8>`.
+    pub fn emit_repair(&mut self, ord31: u32, directive: UepDirective) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; self.max_wire];
+        let n = self.emit_repair_into(ord31, directive, &mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// Emit a UEP repair packet directly into `out`, returning bytes written.
+    pub fn emit_repair_into(
+        &mut self,
+        ord31: u32,
+        directive: UepDirective,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let (dir_raw, span, qcap) = directive.unpack();
+        let mut written = 0usize;
+        // SAFETY: self.inner.raw, out, and written are valid disjoint storage.
+        let rc = unsafe {
+            sys::serval_stream_v2_uep_encoder_emit_repair(
+                self.inner.raw.as_ptr(),
+                ord31,
+                dir_raw,
+                span,
+                qcap,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut written,
+            )
+        };
+        Error::from_raw(rc)?;
+        Ok(written)
+    }
+}
+
+/// First-class zero-copy Unequal Error Protection (`STREAM_UEP`) decoder (`Send`, `!Sync`).
+#[derive(Debug)]
+pub struct StreamUepDecoder {
+    inner: StreamV2Decoder,
+}
+
+impl StreamUepDecoder {
+    /// Create a UEP streaming decoder backed by an owned 64B-aligned workspace.
+    pub fn new(opts: &V2Options) -> Result<Self> {
+        if opts.raw.profile != sys::SERVAL_WIRE_V2_STREAM_UEP {
+            return Err(Error::InvalidArgument);
+        }
+        let inner = StreamV2Decoder::new(opts)?;
+        Ok(Self { inner })
+    }
+
+    /// Options used to configure this decoder.
+    pub fn options(&self) -> V2Options {
+        self.inner.options()
+    }
+
+    /// Reset the decoder stream with a new `session_epoch`.
+    pub fn reset(&mut self, session_epoch: u64) -> Result<()> {
+        self.inner.reset(session_epoch)
+    }
+
+    /// Ingest a received source packet `seq` with priority `tier`.
+    pub fn add_source(&mut self, seq: u64, tier: UepTier, data: &[u8]) -> Result<()> {
+        let ptr = if data.is_empty() {
+            std::ptr::null()
+        } else {
+            data.as_ptr()
+        };
+        // SAFETY: self.inner.raw is valid and data is borrowed only for this synchronous call.
+        Error::from_raw(unsafe {
+            sys::serval_stream_v2_uep_decoder_add_source(
+                self.inner.raw.as_ptr(),
+                seq,
+                tier.to_raw(),
+                ptr,
+                data.len(),
+            )
+        })
+    }
+
+    /// Ingest a received source packet `seq`, mapping positive informational codes to [`IngestOutcome`].
+    pub fn try_add_source(
+        &mut self,
+        seq: u64,
+        tier: UepTier,
+        data: &[u8],
+    ) -> Result<IngestOutcome> {
+        let ptr = if data.is_empty() {
+            std::ptr::null()
+        } else {
+            data.as_ptr()
+        };
+        // SAFETY: self.inner.raw is valid and data is borrowed only for this synchronous call.
+        IngestOutcome::from_raw(unsafe {
+            sys::serval_stream_v2_uep_decoder_add_source(
+                self.inner.raw.as_ptr(),
+                seq,
+                tier.to_raw(),
+                ptr,
+                data.len(),
+            )
+        })
+    }
+
+    /// Ingest a received UEP repair packet emitted at `newest_seq` with 31-bit ordinal `ord31`.
+    pub fn add_repair(&mut self, ord31: u32, newest_seq: u64, wire: &[u8]) -> Result<()> {
+        // SAFETY: self.inner.raw is valid and wire is borrowed only for this synchronous call.
+        Error::from_raw(unsafe {
+            sys::serval_stream_v2_uep_decoder_add_repair(
+                self.inner.raw.as_ptr(),
+                ord31,
+                newest_seq,
+                wire.as_ptr(),
+                wire.len(),
+            )
+        })
+    }
+
+    /// Ingest a received UEP repair packet, mapping positive informational codes to [`IngestOutcome`].
+    pub fn try_add_repair(
+        &mut self,
+        ord31: u32,
+        newest_seq: u64,
+        wire: &[u8],
+    ) -> Result<IngestOutcome> {
+        // SAFETY: self.inner.raw is valid and wire is borrowed only for this synchronous call.
+        IngestOutcome::from_raw(unsafe {
+            sys::serval_stream_v2_uep_decoder_add_repair(
+                self.inner.raw.as_ptr(),
+                ord31,
+                newest_seq,
+                wire.as_ptr(),
+                wire.len(),
+            )
+        })
+    }
+
+    /// Pop the next recovered `(seq, tier, payload)` tuple into a `Vec<u8>`.
+    pub fn pop_recovered(&mut self) -> Result<Option<(u64, UepTier, Vec<u8>)>> {
+        let mut out = vec![0u8; self.inner.opts.raw.packet_bytes as usize];
+        match self.pop_recovered_into(&mut out)? {
+            Some((seq, tier, n)) => {
+                out.truncate(n);
+                Ok(Some((seq, tier, out)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Pop the next recovered source packet directly into `out`, returning `Ok(None)` when empty.
+    pub fn pop_recovered_into(&mut self, out: &mut [u8]) -> Result<Option<(u64, UepTier, usize)>> {
+        let mut seq = 0u64;
+        let mut tier_raw: sys::serval_uep_tier_t = 0;
+        let mut written = 0usize;
+        let out_ptr = if out.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            out.as_mut_ptr()
+        };
+        // SAFETY: seq, tier_raw, out, and written are valid disjoint storage.
+        let rc = unsafe {
+            sys::serval_stream_v2_uep_decoder_pop_recovered(
+                self.inner.raw.as_ptr(),
+                &mut seq,
+                &mut tier_raw,
+                out_ptr,
+                out.len(),
+                &mut written,
+            )
+        };
+        match rc {
+            sys::SERVAL_STATUS_OK => Ok(Some((seq, UepTier::from_raw(tier_raw)?, written))),
+            sys::SERVAL_STATUS_NEED_MORE_PACKETS => Ok(None),
+            other => Err(Error::from_raw(other).unwrap_err()),
+        }
+    }
+
+    /// Drain all currently recovered `(seq, tier, payload)` packets from the decoder queue.
+    pub fn drain_recovered(&mut self) -> Result<Vec<(u64, UepTier, Vec<u8>)>> {
+        let mut out = Vec::new();
+        while let Some(item) = self.pop_recovered()? {
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    /// Snapshot current UEP decoder telemetry counters.
+    pub fn stats(&self) -> Result<UepDecoderStats> {
+        let mut raw = sys::serval_uep_decoder_stats_t::default();
+        // SAFETY: self.inner.raw and raw are valid disjoint pointers.
+        let rc = unsafe { sys::serval_stream_v2_uep_decoder_stats(self.inner.raw.as_ptr(), &mut raw) };
+        Error::from_raw(rc)?;
+        Ok(UepDecoderStats {
+            early_out_zero_unknown: raw.early_out_zero_unknown,
+            dependent_repairs: raw.dependent_repairs,
+            inconsistent_rejected: raw.inconsistent_rejected,
+            poisoned_pivots_evicted: raw.poisoned_pivots_evicted,
+            late_packets_dropped: raw.late_packets_dropped,
+            delivery_overflows: raw.delivery_overflows,
+            projected_vars: raw.projected_vars,
+            schur_h_early_recoveries: raw.schur_h_early_recoveries,
+            total_recoveries: raw.total_recoveries,
+            active_vars: raw.active_vars,
+            active_pivots: raw.active_pivots,
+            pending_deliveries: raw.pending_deliveries,
+        })
     }
 }

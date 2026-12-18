@@ -377,7 +377,7 @@ class TestServal(unittest.TestCase):
             t1.join()
             t2.join()
 
-        # L5: On Linux ELF, verify _libserval.so exports exact 100 global text symbols (98 SERVAL_1.0 + 2 py helpers)
+        # L5: On Linux ELF, verify _libserval.so exports exact 109 global text symbols (107 SERVAL_1.0 + 2 py helpers)
         if sys.platform.startswith("linux"):
             so_path = _find_library_path()
             nm_out = subprocess.check_output(["nm", "-D", "--defined-only", str(so_path)], text=True)
@@ -388,7 +388,7 @@ class TestServal(unittest.TestCase):
             ]
             leaked_cpp = [s for s in exported_t if s.startswith("_Z")]
             self.assertEqual(leaked_cpp, [])
-            self.assertEqual(len(exported_t), 100)
+            self.assertEqual(len(exported_t), 109)
             ver_out = subprocess.check_output(["readelf", "-V", "-W", str(so_path)], text=True)
             self.assertIn(".gnu.version_d", ver_out)
             self.assertIn("Name: SERVAL_1.0", ver_out)
@@ -398,7 +398,7 @@ class TestServal(unittest.TestCase):
                 for ln in dyn_out.splitlines()
                 if len(ln.split()) >= 8 and ln.split()[6] != "UND" and ln.split()[3] == "FUNC"
             ]
-            self.assertEqual(len(ver_funcs), 100)
+            self.assertEqual(len(ver_funcs), 109)
             self.assertTrue(all(fn.endswith("@@SERVAL_1.0") for fn in ver_funcs))
 
     def test_l4_positive_statuses_and_l2_reentrant_arg_and_unraisable_callback(self) -> None:
@@ -491,6 +491,99 @@ class TestServal(unittest.TestCase):
             e_batch.emit_repair_batch(sc)  # type: ignore[arg-type]
         self.assertEqual(bctx.exception.status, serval.Status.INVALID_ARGUMENT)
         self.assertEqual(sc.calls, 1)
+
+
+    def test_v2_uep_prioritized_recovery_and_errors(self) -> None:
+        self.assertEqual(serval.wire_profile_name(serval.WireProfile.V2_STREAM_UEP), "V2_STREAM_UEP")
+        for law in (
+            serval.V2CodingLaw.UEP_GF8_NORM_CAUCHY,
+            serval.V2CodingLaw.UEP_3TIER_EGS,
+            serval.V2CodingLaw.UEP_GF8_SR_COHORT,
+        ):
+            opts = serval.V2Options.uep_default(
+                law, w=24, packet_bytes=200, u_cap=12, v_max=24, reorder_capacity=8, session_epoch=9
+            )
+            self.assertEqual(opts.profile, serval.WireProfile.V2_STREAM_UEP)
+            self.assertEqual(opts.coding_law, law)
+            self.assertTrue(bool(opts.flags & serval.V2Flags.UEP_SEPARATE_TIER))
+
+            with serval.StreamUepEncoder(opts) as enc, serval.StreamUepDecoder(opts) as dec:
+                tiers = [
+                    serval.UepTier.HIGH,
+                    serval.UepTier.HIGH,
+                    serval.UepTier.MID,
+                    serval.UepTier.LOW,
+                    serval.UepTier.LOW,
+                    serval.UepTier.LOW,
+                ]
+                pkts = [
+                    b"",  # 0-byte empty HIGH payload!
+                    make_packet(1, 200, 0x51),
+                    make_packet(2, 137, 0x52),
+                    make_packet(3, 64, 0x53),
+                    make_packet(4, 19, 0x54),
+                    make_packet(5, 200, 0x55),
+                ]
+                # Drop seq 0 (HIGH), seq 1 (HIGH), seq 3 (LOW), seq 4 (LOW)
+                dropped = {0, 1, 3, 4}
+                for s in range(6):
+                    enc.add_source(s, tiers[s], pkts[s])
+                    if s not in dropped:
+                        dec.add_source(s, tiers[s], pkts[s])
+
+                if law != serval.V2CodingLaw.UEP_GF8_SR_COHORT:
+                    # 2 HIGH_ONLY repairs recover BOTH lost HIGH packets immediately while 2 LOW packets stay missing!
+                    r0 = enc.emit_repair(0, directive=serval.UepDirective.HIGH_ONLY)
+                    r1 = enc.emit_repair(1, directive=serval.UepDirective.HIGH_ONLY)
+                    dec.add_repair(0, 5, r0)
+                    dec.add_repair(1, 5, r1)
+                    early = dict((sq, (tr, pl)) for sq, tr, pl in dec.drain_recovered())
+                    self.assertEqual(set(early.keys()), {0, 1})
+                    self.assertEqual(early[0], (serval.UepTier.HIGH, pkts[0]))
+                    self.assertEqual(early[1], (serval.UepTier.HIGH, pkts[1]))
+                    # Now 2 FULL repairs recover the remaining 2 LOW packets
+                    r2 = enc.emit_repair(2, directive=serval.UepDirective.FULL)
+                    r3 = enc.emit_repair(3, directive=serval.UepDirective.FULL)
+                    dec.add_repair(2, 5, r2)
+                    dec.add_repair(3, 5, r3)
+                    late = dict((sq, (tr, pl)) for sq, tr, pl in dec.drain_recovered())
+                    self.assertEqual(set(late.keys()), {3, 4})
+                    self.assertEqual(late[3], (serval.UepTier.LOW, pkts[3]))
+                    self.assertEqual(late[4], (serval.UepTier.LOW, pkts[4]))
+                else:
+                    # SR4 cohort (4 parity rows) recovers all 4 erasures cleanly
+                    got = {}
+                    for r in range(4):
+                        wire = enc.emit_repair(r, directive=serval.UepDirective.FULL)
+                        dec.add_repair(r, 5, wire)
+                        for sq, tr, pl in dec.drain_recovered():
+                            got[sq] = (tr, pl)
+                    self.assertEqual(set(got.keys()), dropped)
+                    for sq in dropped:
+                        self.assertEqual(got[sq], (tiers[sq], pkts[sq]))
+
+                st = dec.stats()
+                self.assertEqual(st.total_recoveries, 4)
+
+                # Negative validation checks
+                with self.assertRaises(serval.ServalError) as bad_tier:
+                    enc.add_source(6, 3, b"bad")
+                self.assertEqual(bad_tier.exception.status, serval.Status.INVALID_ARGUMENT)
+
+                with self.assertRaises(serval.ServalError) as bad_sz:
+                    enc.add_source(6, serval.UepTier.HIGH, b"x" * 201)
+                self.assertEqual(bad_sz.exception.status, serval.Status.INVALID_SIZE)
+
+                with self.assertRaises(serval.ServalError) as bad_ord:
+                    serval.uep_pack_repair_ord(1, serval.UepDirective.HIGH_ONLY, custom_span=5)
+                self.assertEqual(bad_ord.exception.status, serval.Status.INVALID_ARGUMENT)
+
+        # Closed-handle check
+        closed_enc = serval.StreamUepEncoder(serval.V2Options.uep_default())
+        closed_enc.close()
+        with self.assertRaises(serval.ServalError) as closed_err:
+            closed_enc.add_source(0, serval.UepTier.HIGH, b"abc")
+        self.assertEqual(closed_err.exception.status, serval.Status.INVALID_ARGUMENT)
 
 
 if __name__ == "__main__":

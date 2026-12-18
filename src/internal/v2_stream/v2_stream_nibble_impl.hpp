@@ -3137,11 +3137,7 @@ static inline void impl_stream_dot_gf32_1dst(uint8_t* dst, const uint8_t* const*
     }
     const size_t q = coded_bytes >> 2u;
 
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
-    if (Ops::kLargeRegFile && cnt <= 6u && q > 512u) {
-#else
     if constexpr (Ops::kLargeRegFile) {
-#endif
         // 32-reg ISAs (AVX-512, NEON) for small-cnt large-q slabs: k-outer L1D-slab hoisted-9-LUT sweep.
         static constexpr size_t kSlab = 1024u;
         for (size_t sl = 0u; sl < q; sl += kSlab) {
@@ -3452,7 +3448,6 @@ static inline void impl_stream_mul_add_gf32_1src(uint8_t* const* dsts, uint32_t 
     }
 }
 
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
 // Self-reciprocal polynomial constant-sharing & loop-inverted register-resident parity leaves:
 // Correspondence with Jeff Reid <jeffareid@jeffareid.net>
 template <typename Ops>
@@ -3718,6 +3713,29 @@ static inline void impl_stream_uep_dot_gf32_1dst(uint8_t* dst, const uint8_t* co
         return;
     }
 
+    if constexpr (Ops::kLargeRegFile && !Ops::kHasMaskedTail) {
+        // ARM64 NEON (32 Q-regs): k-outer L1D-slab hoisted-9-LUT sweep (0 Q-register spills).
+        static constexpr size_t kSlab = 1024u;
+        for (size_t sl = 0u; sl < q_simd; sl += kSlab) {
+            const size_t sl_len = (q_simd - sl > kSlab) ? kSlab : (q_simd - sl);
+            uint8_t* const dp = dst + sl;
+            bool acc_cur = accumulate;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint32_t c = coeffs[i];
+                if (c == 0u) continue;
+                vec_mul_gf32_c32_slab<Ops>(dp, srcs[i] + sl, ps, sl_len, c, acc_cur);
+                acc_cur = true;
+            }
+            if (!acc_cur) {
+                vec_zero_range<Ops>(dp, sl_len);
+                vec_zero_range<Ops>(dp + ps, sl_len);
+                vec_zero_range<Ops>(dp + ps2, sl_len);
+                vec_zero_range<Ops>(dp + ps3, sl_len);
+            }
+        }
+        return;
+    }
+
     using V = typename Ops::Vec;
     for (uint32_t i0 = 0u; i0 < cnt; i0 += 8u) {
         const uint32_t n_sub = (cnt - i0 > 8u) ? 8u : (cnt - i0);
@@ -3858,4 +3876,3 @@ static inline void impl_stream_uep_dot_gf32_1dst(uint8_t* dst, const uint8_t* co
         }
     }
 }
-#endif

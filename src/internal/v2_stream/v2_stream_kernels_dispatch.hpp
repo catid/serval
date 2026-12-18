@@ -100,11 +100,9 @@ SERVAL_V2_RESOLVE_FN(stream_m2_patch_pair_unfolded)
 SERVAL_V2_RESOLVE_FN(stream_m2_patch_folded_d5)
 SERVAL_V2_RESOLVE_FN(stream_dot_gf32_1dst)
 SERVAL_V2_RESOLVE_FN(stream_mul_add_gf32_1src)
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
 SERVAL_V2_RESOLVE_FN(stream_uep_sr4_gf8)
 SERVAL_V2_RESOLVE_FN(stream_uep_sr6_gf8)
 SERVAL_V2_RESOLVE_FN(stream_uep_dot_gf32_1dst)
-#endif
 
 #if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
 # define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
@@ -286,7 +284,6 @@ static inline void dispatch_stream_mul_add_gf32_1src(serval::IsaLevel isa,
     SERVAL_V2_DISPATCH_CALL(stream_mul_add_gf32_1src, isa, dsts, cnt, src, coeffs, coded_bytes, accumulate);
 }
 
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
 // Self-reciprocal polynomial constant-sharing & loop-inverted register-resident parity leaves:
 // Correspondence with Jeff Reid <jeffareid@jeffareid.net>
 static inline void dispatch_stream_uep_sr4_gf8(serval::IsaLevel isa,
@@ -310,7 +307,6 @@ static inline void dispatch_stream_uep_dot_gf32_1dst(serval::IsaLevel isa,
                                                      bool accumulate) noexcept {
     SERVAL_V2_DISPATCH_CALL(stream_uep_dot_gf32_1dst, isa, dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
 }
-#endif
 
 #undef SERVAL_V2_DISPATCH_CALL
 #undef SERVAL_V2_RESOLVE_FN

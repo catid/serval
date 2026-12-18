@@ -1,4 +1,4 @@
-"""Zero-CMake setuptools build for Serval (SERVAL_1.0, 98 C99 exports) Python bindings.
+"""Zero-CMake setuptools build for Serval (SERVAL_1.0, 107 C99 exports) Python bindings.
 
 Compiles Serval's C++20 core and per-TU SIMD leaves with strict baseline ISA isolation
 (-std=c++20 -fno-exceptions -fno-rtti -fno-lto) into serval/_libserval<ext>.
@@ -63,8 +63,8 @@ def parse_exported_c_symbols(serval_c_h: Path) -> list[str]:
     text = re.sub(r"(?m)^[ \t]*#[^\n]*", "", text)
     syms = re.findall(r"\bSERVAL_CALL\s+(serval_[A-Za-z0-9_]+)\s*\(", text)
     unique = sorted(set(syms))
-    if len(unique) != 98:
-        raise RuntimeError(f"Expected 98 SERVAL_1.0 symbols in {serval_c_h}, parsed {len(unique)}")
+    if len(unique) != 107:
+        raise RuntimeError(f"Expected 107 SERVAL_1.0 symbols in {serval_c_h}, parsed {len(unique)}")
     unique.extend(["serval_py_aligned_alloc", "serval_py_aligned_free"])
     return unique
 
@@ -248,6 +248,7 @@ class ServalBuildExt(build_ext):
                 ]
                 leaf_jobs.append(("avx2g_k", src_root / "src/internal/kernels/kernels_avx2_gfni.cpp", fl))
                 leaf_jobs.append(("avx2g_v2", src_root / "src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp", fl))
+                leaf_jobs.append(("avx2g_uep", src_root / "src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp", fl))
 
             if supports_flags(cxx, ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"]):
                 core_defs.extend([
@@ -293,6 +294,7 @@ class ServalBuildExt(build_ext):
                 ]
                 leaf_jobs.append(("avx512g_k", src_root / "src/internal/kernels/kernels_avx512_gfni.cpp", fl))
                 leaf_jobs.append(("avx512g_v2", src_root / "src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp", fl))
+                leaf_jobs.append(("avx512g_uep", src_root / "src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp", fl))
         elif arch in ("aarch64", "arm64"):
             baseline_flags = filter_supported(cxx, ["-march=armv8-a"])
             core_defs.extend(["-DCHEETAH_RATELESS_HAS_NEON=1", "-DCHEETAH_RATELESS_HAS_NEON_KERNELS=1"])
@@ -316,6 +318,7 @@ class ServalBuildExt(build_ext):
             src_root / "src/internal/v2_stream/r4_stream.cpp",
             src_root / "src/internal/v2_stream/t32_stream.cpp",
             src_root / "src/internal/v2_stream/t64_stream.cpp",
+            src_root / "src/internal/v2_stream/uep_stream.cpp",
             src_root / "src/internal/v2_stream/v2_stream_scalar.cpp",
             src_root / "src/internal/v2_stream/v2_stream_dispatch.cpp",
             src_root / "src/serval_c.cpp",

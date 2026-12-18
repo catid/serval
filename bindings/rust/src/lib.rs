@@ -1,4 +1,4 @@
-//! Safe, idiomatic Rust bindings for **Serval (`SERVAL_1.0`, 98 C99 exports)** pure streaming FEC.
+//! Safe, idiomatic Rust bindings for **Serval (`SERVAL_1.0`, 107 C99 exports)** pure streaming FEC.
 //!
 //! Supports:
 //! - **v1 Mode 2 (`StreamEncoder`, `StreamDecoder`)**: Zero-delay causal sliding-window streaming
@@ -53,7 +53,9 @@ pub use v1::{
     StreamDecoder, StreamDecoderStats, StreamEncoder,
 };
 pub use v2::{
-    StreamV2Decoder, StreamV2Encoder, V2CodingLaw, V2Flags, V2Options, WireProfile,
+    uep_pack_repair_ord, uep_repair_max_wire_bytes, StreamUepDecoder, StreamUepEncoder,
+    StreamV2Decoder, StreamV2Encoder, UepDecoderStats, UepDirective, UepTier, V2CodingLaw, V2Flags,
+    V2Options, WireProfile,
 };
 
 /// Convenience `Result` alias for Serval operations.
@@ -865,5 +867,108 @@ mod tests {
             r4_dec.try_add_source(0, &pkts[0]).unwrap_err(),
             Error::DuplicatePacket
         );
+    }
+
+    #[test]
+    fn v2_uep_prioritized_recovery_and_errors() {
+        assert_eq!(WireProfile::V2StreamUep.name(), "V2_STREAM_UEP");
+        assert_eq!(
+            uep_pack_repair_ord(0x8000_0000, UepDirective::Full).unwrap_err(),
+            Error::InvalidArgument
+        );
+
+        for law in [
+            V2CodingLaw::UepGf8NormCauchy,
+            V2CodingLaw::Uep3TierEgs,
+            V2CodingLaw::UepGf8SrCohort,
+        ] {
+            let opts = V2Options::default_uep(law)
+                .expect("uep opts")
+                .with_window(24)
+                .with_packet_bytes(180)
+                .with_u_cap(12)
+                .with_v_max(24)
+                .with_reorder_capacity(8)
+                .with_session_epoch(0x77);
+            let mut enc = StreamUepEncoder::new(&opts).expect("uep enc");
+            let mut dec = StreamUepDecoder::new(&opts).expect("uep dec");
+
+            let tiers = [
+                UepTier::High,
+                UepTier::High,
+                UepTier::Mid,
+                UepTier::Low,
+                UepTier::Low,
+                UepTier::Low,
+            ];
+            let pkts = [
+                Vec::new(),
+                make_packet(1, 180, 0x81),
+                make_packet(2, 99, 0x82),
+                make_packet(3, 64, 0x83),
+                make_packet(4, 17, 0x84),
+                make_packet(5, 180, 0x85),
+            ];
+            let dropped = [0u64, 1, 3, 4];
+            for s in 0..6u64 {
+                enc.add_source(s, tiers[s as usize], &pkts[s as usize])
+                    .expect("uep enc add");
+                if !dropped.contains(&s) {
+                    dec.add_source(s, tiers[s as usize], &pkts[s as usize])
+                        .expect("uep dec add");
+                }
+            }
+
+            if law != V2CodingLaw::UepGf8SrCohort {
+                for r in 0..2u32 {
+                    let wire = enc
+                        .emit_repair(r, UepDirective::HighOnly)
+                        .expect("emit high_only");
+                    dec.add_repair(r, 5, &wire).expect("add high_only");
+                }
+                let early = dec.drain_recovered().expect("drain early");
+                assert_eq!(early.len(), 2);
+                for (sq, tr, pl) in early {
+                    assert!(sq == 0 || sq == 1);
+                    assert_eq!(tr, UepTier::High);
+                    assert_eq!(pl, pkts[sq as usize]);
+                }
+
+                for r in 2..4u32 {
+                    let wire = enc.emit_repair(r, UepDirective::Full).expect("emit full");
+                    dec.add_repair(r, 5, &wire).expect("add full");
+                }
+                let late = dec.drain_recovered().expect("drain late");
+                assert_eq!(late.len(), 2);
+                for (sq, tr, pl) in late {
+                    assert!(sq == 3 || sq == 4);
+                    assert_eq!(tr, UepTier::Low);
+                    assert_eq!(pl, pkts[sq as usize]);
+                }
+            } else {
+                let mut got = std::collections::BTreeMap::new();
+                for r in 0..4u32 {
+                    let wire = enc.emit_repair(r, UepDirective::Full).expect("sr4 emit");
+                    dec.add_repair(r, 5, &wire).expect("sr4 add");
+                    for (sq, tr, pl) in dec.drain_recovered().expect("sr4 drain") {
+                        got.insert(sq, (tr, pl));
+                    }
+                }
+                assert_eq!(got.len(), 4);
+                for &sq in &dropped {
+                    assert_eq!(
+                        got.get(&sq).expect("missing sr4 pkt"),
+                        &(tiers[sq as usize], pkts[sq as usize].clone())
+                    );
+                }
+            }
+
+            let st = dec.stats().expect("uep stats");
+            assert_eq!(st.total_recoveries, 4);
+            assert_eq!(
+                enc.add_source(6, UepTier::High, &[0u8; 181]).unwrap_err(),
+                Error::InvalidSize
+            );
+        }
     }
 }

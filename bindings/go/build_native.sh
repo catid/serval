@@ -91,6 +91,7 @@ if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
         AVX2G_FL=(-march=x86-64 -mavx2 -mgfni -mvpclmulqdq -mno-avx512f -mno-fma -mno-f16c "${SIMD_NEG[@]}")
         LEAF_JOBS+=("avx2g_k|src/internal/kernels/kernels_avx2_gfni.cpp|-DCHEETAH_RATELESS_TU_AVX2_GFNI=1 -DCHEETAH_ENABLE_GFNI=1 ${AVX2G_FL[*]}")
         LEAF_JOBS+=("avx2g_v2|src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp|-DCHEETAH_RATELESS_TU_AVX2_GFNI=1 -DCHEETAH_ENABLE_GFNI=1 ${AVX2G_FL[*]}")
+        LEAF_JOBS+=("avx2g_uep|src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp|-DCHEETAH_RATELESS_TU_AVX2_GFNI=1 -DCHEETAH_ENABLE_GFNI=1 ${AVX2G_FL[*]}")
     fi
     if supports_flags -mavx512f -mavx512bw -mavx512vl -mavx512dq; then
         CORE_DEFS+=(-DCHEETAH_RATELESS_HAS_AVX512_KERNELS=1 -DCHEETAH_RATELESS_HAS_FWHT_AVX512=1)
@@ -104,6 +105,7 @@ if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
         AVX512G_FL=(-march=x86-64 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mgfni -mvpclmulqdq -mprefer-vector-width=512 -mno-avx512vbmi -mno-avx512vbmi2 "${SIMD_NEG[@]}")
         LEAF_JOBS+=("avx512g_k|src/internal/kernels/kernels_avx512_gfni.cpp|-DCHEETAH_RATELESS_TU_AVX512_GFNI=1 -DCHEETAH_ENABLE_GFNI=1 ${AVX512G_FL[*]}")
         LEAF_JOBS+=("avx512g_v2|src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp|-DCHEETAH_RATELESS_TU_AVX512_GFNI=1 -DCHEETAH_ENABLE_GFNI=1 ${AVX512G_FL[*]}")
+        LEAF_JOBS+=("avx512g_uep|src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp|-DCHEETAH_RATELESS_TU_AVX512_GFNI=1 -DCHEETAH_ENABLE_GFNI=1 ${AVX512G_FL[*]}")
     fi
 elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
     BASELINE_FLAGS+=(-march=armv8-a)
@@ -128,6 +130,7 @@ BASELINE_SOURCES=(
     src/internal/v2_stream/r4_stream.cpp
     src/internal/v2_stream/t32_stream.cpp
     src/internal/v2_stream/t64_stream.cpp
+    src/internal/v2_stream/uep_stream.cpp
     src/internal/v2_stream/v2_stream_scalar.cpp
     src/internal/v2_stream/v2_stream_dispatch.cpp
     src/serval_c.cpp

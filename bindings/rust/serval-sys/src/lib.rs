@@ -1,6 +1,6 @@
-//! Raw C99 FFI bindings for **Serval (`SERVAL_1.0`, exact 98 exported symbols)**.
+//! Raw C99 FFI bindings for **Serval (`SERVAL_1.0`, exact 107 exported symbols)**.
 //!
-//! Matches `include/serval/serval_c.h` verbatim (16 common/ISA/pool + 67 v1 streaming + 15 v2 streaming).
+//! Matches `include/serval/serval_c.h` verbatim (16 common/ISA/pool + 67 v1 streaming + 24 v2/UEP streaming).
 
 #![no_std]
 #![allow(non_camel_case_types)]
@@ -91,6 +91,7 @@ pub const SERVAL_WIRE_V1: serval_wire_profile_t = 0;
 pub const SERVAL_WIRE_V2_STREAM_R4: serval_wire_profile_t = 1;
 pub const SERVAL_WIRE_V2_STREAM_T32: serval_wire_profile_t = 2;
 pub const SERVAL_WIRE_V2_STREAM_T64: serval_wire_profile_t = 100;
+pub const SERVAL_WIRE_V2_STREAM_UEP: serval_wire_profile_t = 101;
 
 pub const SERVAL_V2_ISA_AUTO: u32 = u32::MAX;
 
@@ -103,11 +104,52 @@ pub type serval_v2_coding_law_t = u32;
 pub const SERVAL_V2_LAW_DEFAULT: serval_v2_coding_law_t = 0;
 pub const SERVAL_V2_LAW_R4_D5: serval_v2_coding_law_t = 2;
 pub const SERVAL_V2_LAW_R6_ORTHO: serval_v2_coding_law_t = 3;
+pub const SERVAL_V2_LAW_UEP_2TIER_EGS: serval_v2_coding_law_t = 10;
+pub const SERVAL_V2_LAW_UEP_3TIER_EGS: serval_v2_coding_law_t = 11;
+pub const SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY: serval_v2_coding_law_t = 12;
+pub const SERVAL_V2_LAW_UEP_GF16_CAUCHY: serval_v2_coding_law_t = 13;
+pub const SERVAL_V2_LAW_UEP_GF8_SR_COHORT: serval_v2_coding_law_t = 14;
 
 pub type serval_v2_flags_t = u32;
 pub const SERVAL_V2_FLAG_LAZY_FULL_SCAN: serval_v2_flags_t = 1 << 2;
 pub const SERVAL_V2_FLAG_REF_SHAKE128: serval_v2_flags_t = 1 << 3;
 pub const SERVAL_V2_FLAG_M2_LAZY_HORIZON: serval_v2_flags_t = 1 << 5;
+pub const SERVAL_V2_FLAG_UEP_PREFIX_TIER: serval_v2_flags_t = 1 << 6;
+pub const SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK: serval_v2_flags_t = 1 << 7;
+pub const SERVAL_V2_FLAG_UEP_SEPARATE_TIER: serval_v2_flags_t = 1 << 8;
+
+pub type serval_uep_tier_t = u8;
+pub const SERVAL_UEP_TIER_HIGH: serval_uep_tier_t = 0;
+pub const SERVAL_UEP_TIER_MID: serval_uep_tier_t = 1;
+pub const SERVAL_UEP_TIER_LOW: serval_uep_tier_t = 2;
+
+pub type serval_uep_directive_t = u32;
+pub const SERVAL_UEP_DIRECTIVE_DEFAULT: serval_uep_directive_t = 0;
+pub const SERVAL_UEP_DIRECTIVE_HIGH_ONLY: serval_uep_directive_t = 1;
+pub const SERVAL_UEP_DIRECTIVE_HIGH_MID: serval_uep_directive_t = 2;
+pub const SERVAL_UEP_DIRECTIVE_FULL: serval_uep_directive_t = 3;
+pub const SERVAL_UEP_DIRECTIVE_LATEST_HIGH_RUN: serval_uep_directive_t = 4;
+pub const SERVAL_UEP_DIRECTIVE_SCOPED_HIGH: serval_uep_directive_t = 5;
+pub const SERVAL_UEP_DIRECTIVE_SCOPED_HIGH_MID: serval_uep_directive_t = 6;
+pub const SERVAL_UEP_DIRECTIVE_SCOPED_FULL: serval_uep_directive_t = 7;
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub struct serval_uep_decoder_stats_t {
+    pub early_out_zero_unknown: u64,
+    pub dependent_repairs: u64,
+    pub inconsistent_rejected: u64,
+    pub poisoned_pivots_evicted: u64,
+    pub late_packets_dropped: u64,
+    pub delivery_overflows: u64,
+    pub projected_vars: u64,
+    pub schur_h_early_recoveries: u64,
+    pub total_recoveries: u64,
+    pub active_vars: u32,
+    pub active_pivots: u32,
+    pub pending_deliveries: u32,
+    pub reserved: u32,
+}
 
 #[repr(C)]
 pub struct serval_thread_pool_t {
@@ -249,6 +291,7 @@ const _: () = {
     assert!(core::mem::size_of::<serval_stream_compact_frame_t>() == 48);
     assert!(core::mem::size_of::<serval_stream_decoder_stats_t>() == 72);
     assert!(core::mem::size_of::<serval_v2_options_t>() == 160);
+    assert!(core::mem::size_of::<serval_uep_decoder_stats_t>() == 88);
     assert!(core::mem::offset_of!(serval_v2_options_t, k) == 16);
     assert!(core::mem::offset_of!(serval_v2_options_t, u_cap) == 32);
     assert!(core::mem::offset_of!(serval_v2_options_t, role) == 48);
@@ -623,5 +666,65 @@ extern "C" {
         out_data: *mut u8,
         out_cap: usize,
         out_bytes: *mut usize,
+    ) -> serval_status_t;
+
+    // 99-107: Serval v2 First-Class Unequal Error Protection (STREAM_UEP)
+    pub fn serval_stream_v2_uep_config_default(
+        out_opts: *mut serval_v2_options_t,
+        coding_law: serval_v2_coding_law_t,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_uep_pack_repair_ord(
+        ord31: u32,
+        directive: serval_uep_directive_t,
+        custom_span: u8,
+        qwire_cap: u16,
+        out_repair_ord: *mut u64,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_uep_repair_max_wire_bytes(
+        opts: *const serval_v2_options_t,
+        out_wire_bytes: *mut usize,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_uep_encoder_add_source(
+        enc: *mut serval_stream_v2_encoder_t,
+        seq: u64,
+        tier: serval_uep_tier_t,
+        data: *const u8,
+        data_bytes: usize,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_uep_encoder_emit_repair(
+        enc: *mut serval_stream_v2_encoder_t,
+        ord31: u32,
+        directive: serval_uep_directive_t,
+        custom_span: u8,
+        qwire_cap: u16,
+        out_wire: *mut u8,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_uep_decoder_add_source(
+        dec: *mut serval_stream_v2_decoder_t,
+        seq: u64,
+        tier: serval_uep_tier_t,
+        data: *const u8,
+        data_bytes: usize,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_uep_decoder_add_repair(
+        dec: *mut serval_stream_v2_decoder_t,
+        ord31: u32,
+        newest_seq: u64,
+        wire_data: *const u8,
+        wire_bytes: usize,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_uep_decoder_pop_recovered(
+        dec: *mut serval_stream_v2_decoder_t,
+        out_seq: *mut u64,
+        out_tier: *mut serval_uep_tier_t,
+        out_data: *mut u8,
+        out_cap: usize,
+        out_bytes: *mut usize,
+    ) -> serval_status_t;
+    pub fn serval_stream_v2_uep_decoder_stats(
+        dec: *const serval_stream_v2_decoder_t,
+        out_stats: *mut serval_uep_decoder_stats_t,
     ) -> serval_status_t;
 }

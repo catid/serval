@@ -1,13 +1,13 @@
 # Serval Usage & Technical Reference
 
-Complete integration guide, C++20 examples, C99 ABI (`98` exports) and language bindings, compact wire framing, memory sizing, practical deployment tips, real-UDP simulation results, and codec-selection tradeoffs for **Serval** (`#include <serval.hpp>`, `namespace serval` and `namespace serval::v2`, plus `#include <serval/serval_c.h>` for the `98`-symbol C99 ABI). For the overview and headline benchmarks, see [README.md](../README.md); for full multi-ISA and 1–64-core benchmark data, see [BENCHMARKS.md](../BENCHMARKS.md).
+Complete integration guide, C++20 examples, C99 ABI (`107` exports) and language bindings, compact wire framing, memory sizing, practical deployment tips, real-UDP simulation results, and codec-selection tradeoffs for **Serval** (`#include <serval.hpp>`, `namespace serval` and `namespace serval::v2`, plus `#include <serval/serval_c.h>` for the `107`-symbol C99 ABI). For the overview and headline benchmarks, see [README.md](../README.md); for full multi-ISA and 1–64-core benchmark data, see [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## Contents
 
 - [Streaming Profiles at a Glance](#streaming-profiles-at-a-glance)
 - [Building & CMake Integration](#building--cmake-integration)
 - [Example: Causal Sliding-Window Streaming](#example-causal-sliding-window-streaming)
-- [Serval v2 Streaming (`R4` / `M2-DEC` / `T32` / `T64`)](#serval-v2-streaming-r4--m2-dec--t32--t64)
+- [Serval v2 Streaming (`R4` / `M2-DEC` / `STREAM_UEP` / `T32` / `T64`)](#serval-v2-streaming-r4--m2-dec--stream_uep--t32--t64)
 - [API Notes: Memory, Errors, Threads & Namespace](#api-notes-memory-errors-threads--namespace)
 - [C99 ABI & Language Bindings (Python, Rust, Go)](#c99-abi--language-bindings-python-rust-go)
 - [Wire Packet Headers](#wire-packet-headers)
@@ -23,11 +23,11 @@ Complete integration guide, C++20 examples, C99 ABI (`98` exports) and language 
 
 Serval provides two complementary zero-delay sliding-window streaming FEC engines behind `#include <serval.hpp>` (C++20) and `#include <serval/serval_c.h>` (C99 ABI):
 
-| | **Serval v1 (`StreamEncoder` / `StreamDecoder`)** | **v2 `R4` / `R6` + `M2-DEC`** | **v2 `T32` / Experimental `T64`** |
-|---|---|---|---|
-| **Use it for** | General live video, large bursts/blackouts (`E > 255`), late-join streams, arbitrary `S >= 1` | Sub-microsecond steady-state repair emission (`380 ns..2.94 us`) & high-throughput `M2-DEC` decoding | Tiny `0..64 B` VoIP, game-state, telemetry & interactive RPC packets |
-| **How it works** | Origin-translated subspace-Cauchy chunk transforms (`GF16` default or `GF32`) + 3-stage causal decoder | Odd-order multiplicative DFT (`L = 15, 85, 255`) + `4`/`6` moving-origin polynomial moments + rectangular `GF(2^32)` RREF | Shifted-Cauchy weights over `GF(2^32)` (`T32`) or opt-in experimental exact-MDS `GF(2^64)` (`T64`) + 1-byte `GF(2^8)` variable-length marker (`67 B` repair) |
-| **Limits** | Window `W` from `16` to `16,384`; arbitrary bursts up to `W`; 64-bit sequence numbers | Windows `W in {64, 128, 1024, 4096, 8192, 16384}`; fixed 4-byte-aligned `4 <= S <= 65,536` (`S % 4 == 0`) | `W = 64` (and `128` for `T32`); variable `0..64 B` payloads; `< 38 KiB` total RAM at `W = 64` (`29.4 KiB` `T32` / `37.7 KiB` `T64`; `39.4 KiB` for `T32` at `W = 128`; `T64` requires `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`, `OFF` by default) |
+| | **Serval v1 (`StreamEncoder` / `StreamDecoder`)** | **v2 `R4` / `R6` + `M2-DEC`** | **v2 `STREAM_UEP` (Unequal Error Prot.)** | **v2 `T32` / Experimental `T64`** |
+|---|---|---|---|---|
+| **Use it for** | General live video, large bursts/blackouts (`E > 255`), late-join streams, arbitrary `S >= 1` | Sub-microsecond steady-state repair emission (`380 ns..2.94 us`) & high-throughput `M2-DEC` decoding | Multi-tier live video (`HIGH`/`MID`/`LOW`), variable-length media packets & SFU decode-to-re-encode relays | Tiny `0..64 B` VoIP, game-state, telemetry & interactive RPC packets |
+| **How it works** | Origin-translated subspace-Cauchy chunk transforms (`GF16` default or `GF32`) + 3-stage causal decoder | Odd-order multiplicative DFT (`L = 15, 85, 255`) + `4`/`6` moving-origin polynomial moments + rectangular `GF(2^32)` RREF | Unpadded variable-length planar slots + `GF(2^8)` `SR4`/`SR6` & Norm-Cauchy or `GF(2^16)`/`GF(2^32)` Cauchy + 2-stage H-first Schur RREF (`16 B` `CRC-16` header) | Shifted-Cauchy weights over `GF(2^32)` (`T32`) or opt-in experimental exact-MDS `GF(2^64)` (`T64`) + 1-byte `GF(2^8)` variable-length marker (`67 B` repair) |
+| **Limits** | Window `W` from `16` to `16,384`; arbitrary bursts up to `W`; 64-bit sequence numbers | Windows `W in {64, 128, 1024, 4096, 8192, 16384}`; fixed 4-byte-aligned `4 <= S <= 65,536` (`S % 4 == 0`) | `W <= 240` (`GF(2^8)`) or `W <= 256` (`GF(2^16)`/`GF(2^32)`); variable `0..16,383 B` tiered (`1..16,384 B` untiered) | `W = 64` (and `128` for `T32`); variable `0..64 B` payloads; `< 38 KiB` total RAM at `W = 64` (`T64` requires `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`, `OFF` by default) |
 
 One binary picks the best backend for the host CPU at runtime: `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`, `ARM64 NEON`, or portable C++ `Scalar`. Tests confirm that every x86 SIMD backend and the portable `Scalar` backend produce bit-identical bytes on the wire across arbitrary sender and receiver thread counts. (The ARM64 NEON backend is cross-compiled and ISA-audited across portable `ARMv8.0-A`, `neoverse-v2`, and `apple-m3`.)
 
@@ -108,15 +108,16 @@ int main() {
 
 ---
 
-## Serval v2 Streaming (`R4` / `M2-DEC` / `T32` / `T64`)
+## Serval v2 Streaming (`R4` / `M2-DEC` / `STREAM_UEP` / `T32` / `T64`)
 
-For sub-microsecond steady-state repair emission (`R4`/`R6` + `M2-DEC`) or tiny variable-length `0..64 B` packets (`T32`, or opt-in experimental exact-MDS `T64` with `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`, `OFF` by default), include `#include <serval.hpp>` (`namespace serval::v2`) in C++20 and call the `serval_stream_v2_*` C99 ABI functions declared in [`include/serval/serval_c.h`](../include/serval/serval_c.h):
+For sub-microsecond steady-state repair emission (`R4`/`R6` + `M2-DEC`), variable-length multi-tier Unequal Error Protection (`STREAM_UEP`), or tiny `0..64 B` packets (`T32`, or opt-in experimental exact-MDS `T64` with `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`), include `#include <serval.hpp>` (`namespace serval::v2`) in C++20 or `#include <serval/serval_c.h>` in C99:
 
-- `SERVAL_WIRE_V2_STREAM_R4` (`1`): Rolling odd-DFT + 4-moment encoder (`W in {64, 128, 1024, 4096, 8192, 16384}`, fixed 4-byte-aligned `4 <= S <= 65,536`, `S % 4 == 0`) decoded by `M2-DEC` (`U x V` rectangular `GF(2^32)` RREF).
+- `SERVAL_WIRE_V2_STREAM_R4` (`1`): Rolling odd-DFT + 4/6-moment encoder (`W in {64, 128, 1024, 4096, 8192, 16384}`, fixed 4-byte-aligned `4 <= S <= 65,536`, `S % 4 == 0`) decoded by `M2-DEC` (`U x V` rectangular `GF(2^32)` RREF).
 - `SERVAL_WIRE_V2_STREAM_T32` (`2`): 67-byte shifted-Cauchy `GF(2^32)` codec for `0..64 B` variable-length packets (`W in {64, 128}`).
+- `SERVAL_WIRE_V2_STREAM_UEP` (`101`, default-ON): Unpadded variable-length (`0..16,383 B` tiered via `SERVAL_V2_FLAG_UEP_SEPARATE_TIER`, or `1..16,384 B` untiered) multi-tier UEP codec supporting `SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY` (`12`), `SERVAL_V2_LAW_UEP_GF8_SR_COHORT` (`14`, `SR4`/`SR6`), `SERVAL_V2_LAW_UEP_GF16_CAUCHY` (`13`), and `SERVAL_V2_LAW_UEP_{2,3}TIER_EGS` (`10`, `11`). Zero-copy C99 helpers (`serval_stream_v2_uep_*`) pack and unpack `(tier, payload)` directly without extra caller prefix buffers.
 - `SERVAL_WIRE_V2_STREAM_T64` (`100`, experimental — `OFF` by default, requires `-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`): 67-byte shifted-Cauchy tower `GF(2^64)` codec for `0..64 B` variable-length packets (`W = 64`).
 
-See [`tests/test_serval_v2_stream.cpp`](../tests/test_serval_v2_stream.cpp) and [`tests/test_serval_v2_abi_c99.c`](../tests/test_serval_v2_abi_c99.c) for end-to-end C++20 and C99 usage.
+See [`tests/test_serval_v2_stream.cpp`](../tests/test_serval_v2_stream.cpp) and [`tests/test_serval_v2_abi_c99.c`](../tests/test_serval_v2_abi_c99.c) for end-to-end C++20 and C99 usage, plus `StreamUepEncoder` / `StreamUepDecoder` in [`bindings/python/`](../bindings/python/README.md), [`bindings/rust/`](../bindings/rust/README.md), and [`bindings/go/`](../bindings/go/README.md).
 
 ---
 
@@ -138,7 +139,7 @@ See [`tests/test_serval_v2_stream.cpp`](../tests/test_serval_v2_stream.cpp) and 
 
 ## C99 ABI & Language Bindings (Python, Rust, Go)
 
-The language bindings wrap the v1 streaming C99/C11 interface in [`include/serval/serval_c.h`](../include/serval/serval_c.h) (`82` v1 symbols in Python/Rust, `cgo`-safe v1 subset in Go), while C99 and C++20 callers directly access all **98** streaming-only ABI v1 exports (`SERVAL_C_ABI_VERSION == 1`: 16 common/ISA/thread-pool + 67 v1 streaming + 15 v2 streaming symbols). None of the bindings is required to build the core C++ library.
+Self-contained zero-CMake bindings in [`bindings/python/`](../bindings/python/README.md), [`bindings/rust/`](../bindings/rust/README.md), and [`bindings/go/`](../bindings/go/README.md) wrap both v1 streaming and v2 (`R4`/`R6`/`T32`/`STREAM_UEP`), while optional standalone example wrappers live under `examples/{python,rust,go}/` and C99/C++20 callers directly access all **107** streaming-only ABI v1 exports (`SERVAL_C_ABI_VERSION == 1`: 16 common/ISA/thread-pool + 67 v1 streaming + 24 v2 streaming symbols). None of the bindings is required to build the core C++ library.
 
 | Language | Location | Requirements | Try it |
 |---|---|---|---|
@@ -179,6 +180,7 @@ After a longer outage on an unauthenticated link, a relative header can silently
 
 - **Serval v1 decoder virtual reservation vs. resident RSS:** Virtual workspaces (`StreamDecoder::required_workspace_bytes` + scratch) reserve full-window blackout headroom — for 1,200-byte `GF16` packets, 1.7 MiB at `W = 128`, 11.65 MiB at `W = 1,024`, and 29.05 MiB at `W = 4,096`. Hot/cold workspace splitting leaves the blackout tail untouched and demand-paged during normal streaming, keeping steady-state resident RSS to **2.79 MiB** (`4.17x` virtual-to-resident ratio) at `W = 1,024` (`2.82 MiB` resident vs. `17.10 MiB` virtual = `6.07x` with `GF32`) and **10.63 MiB** (`2.73x` ratio) at `W = 4,096`.
 - **v2 `R4` + `M2-DEC` fixed workspace (`1,408 B` packets):** Encoder + decoder fit in deterministic caller-allocated workspaces — `0.23 MiB` enc / `1.46 MiB` dec at `W = 128`, `1.64 MiB` enc / `2.77 MiB` dec at `W = 1,024`, `6.24 MiB` enc / `7.17 MiB` dec at `W = 4,096`.
+- **v2 `STREAM_UEP` fixed workspace (`W = 128`, `U = 32, V = 128, R = 16`, `1,200 B` max payload):** Requires **`158.1–165.2 KiB`** encoder / **`382.9 KiB`** decoder workspace for `GF(2^8)` laws (`GF8_NORM_CAUCHY`, `GF8_SR_COHORT`) and **`166.1 KiB`** encoder / **`401.0 KiB`** decoder workspace for `GF(2^16)` / `GF(2^32)` Cauchy laws.
 - **v2 `T32` / `T64` tiny-packet workspace (`W = 64`, `S = 64 B`):** Total encoder + decoder footprint is **`29.4 KiB`** (`5.3 + 24.1 KiB`) for `T32` and **`37.7 KiB`** (`5.3 + 32.4 KiB`) for `T64`.
 
 ---
@@ -189,7 +191,7 @@ After a longer outage on an unauthenticated link, a relative header can silently
 - **v1 streaming repairs repeat if the window stops moving.** With the default `GF16` parity, a window whose start and end both stay fixed gets at most 32,768 distinct repairs before repeating. If you may send more than that (for example more than `2W` repairs on a stalled `W = 16,384` window), set `cfg.parity_field = StreamParityField::GF32`, which allows 8,388,608 distinct repairs.
 - **v1 wire consistency verification.** `StreamConfig::verify_wire_consistency` defaults to `false` (trusting authenticated transports and skipping redundant payload re-verification for known and duplicate packets while keeping header and bounds checks fail-closed). Set it to `true` on unauthenticated links to enable redundant payload re-verification against already-known packets.
 - **Occasional extra repair on overlapping bursts.** Recovery needs enough linearly independent repairs covering the lost packets. In an overlapping-burst stress test, about 2 in 100,000 trials waited for one additional covering repair (57 of 2,700,000; `0 / 2,700,000` with `+1` covering repair).
-- **Fuzzing & sanitizer verification.** Four Clang-20 `libFuzzer` targets (`fuzz_headers`, `fuzz_stream`, `fuzz_v2_stream`, `fuzz_c_api`) cover the header parsers, v1 streaming, v2 streaming (`R4`/`M2-DEC`/`T32`/`T64`), and the `98`-symbol C99 ABI. Build them with Clang and `-DSERVAL_BUILD_FUZZERS=ON` (see [`fuzz/README.md`](../fuzz/README.md)). For vulnerability reporting, see [`SECURITY.md`](../SECURITY.md).
+- **Fuzzing & sanitizer verification.** Four Clang-20 `libFuzzer` targets (`fuzz_headers`, `fuzz_stream`, `fuzz_v2_stream`, `fuzz_c_api`) cover the header parsers, v1 streaming, v2 streaming (`R4`/`M2-DEC`/`STREAM_UEP`/`T32`/`T64`), and the `107`-symbol C99 ABI. Build them with Clang and `-DSERVAL_BUILD_FUZZERS=ON` (see [`fuzz/README.md`](../fuzz/README.md)). For vulnerability reporting, see [`SECURITY.md`](../SECURITY.md).
 
 ---
 
@@ -213,7 +215,7 @@ In addition to in-memory benchmarks, [`simulations/README.md`](../simulations/RE
 
 ## When to Consider Alternatives
 
-Serval does not beat every library in every regime (see [BENCHMARKS.md §6](../BENCHMARKS.md#6-candid-engineering-tradeoffs-when-to-choose-another-library) for full evidence):
+Serval does not beat every library in every regime (see [BENCHMARKS.md §7](../BENCHMARKS.md#7-candid-engineering-tradeoffs-when-to-choose-another-library) for full evidence):
 
 - **Fixed-rate block codes (`catid/cheetah` or `catid/leopard`):** If your workload is block-oriented with fixed `(K, R)` redundancy known up front, [`catid/cheetah`](https://github.com/catid/cheetah) or [`catid/leopard`](https://github.com/catid/leopard) is purpose-built for block storage stripes.
 - **Rateless block fountains (`catid/wirehair`):** If you need a block fountain rather than a sliding-window stream, use [`catid/wirehair`](https://github.com/catid/wirehair).

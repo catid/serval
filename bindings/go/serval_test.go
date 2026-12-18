@@ -2,6 +2,7 @@ package serval
 
 import (
 	"bytes"
+	"errors"
 	"encoding/binary"
 	"runtime"
 	"sync"
@@ -837,5 +838,159 @@ func TestCallbackOwnerSentinelAndPanickingHookCleanup(t *testing.T) {
 	// Subsequent normal operations on dec must still acquire opMu and succeed cleanly!
 	if err := dec.Reset(&cfg); err != nil {
 		t.Fatalf("dec.Reset after panicking hook failed: %v", err)
+	}
+}
+
+func TestStreamUepPrioritizedDecodeAndErrors(t *testing.T) {
+	if got := WireProfileName(WireV2StreamUEP); got != "V2_STREAM_UEP" {
+		t.Fatalf("WireProfileName(WireV2StreamUEP) = %q, want V2_STREAM_UEP", got)
+	}
+	if _, err := UepPackRepairOrd(1, UepDirectiveHighOnly, 3, 0); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("UepPackRepairOrd invalid customSpan err = %v, want ErrInvalidArgument", err)
+	}
+
+	laws := []V2CodingLaw{V2LawUepGf8NormCauchy, V2LawUep3TierEgs, V2LawUepGf8SrCohort}
+	for _, law := range laws {
+		opts, err := DefaultUepOptions(law)
+		if err != nil {
+			t.Fatalf("DefaultUepOptions(%d): %v", law, err)
+		}
+		opts.SetWindow(24)
+		opts.SetPacketBytes(192)
+		opts.SetUCap(12)
+		opts.SetVMax(24)
+		opts.SetReorderCapacity(8)
+		opts.SetSessionEpoch(0x21)
+
+		enc, err := NewStreamUepEncoder(opts)
+		if err != nil {
+			t.Fatalf("NewStreamUepEncoder(%d): %v", law, err)
+		}
+		dec, err := NewStreamUepDecoder(opts)
+		if err != nil {
+			_ = enc.Close()
+			t.Fatalf("NewStreamUepDecoder(%d): %v", law, err)
+		}
+
+		tiers := []UepTier{UepTierHigh, UepTierHigh, UepTierMid, UepTierLow, UepTierLow, UepTierLow}
+		pkts := [][]byte{
+			{},
+			makePacket(1, 192, 0x61),
+			makePacket(2, 111, 0x62),
+			makePacket(3, 64, 0x63),
+			makePacket(4, 15, 0x64),
+			makePacket(5, 192, 0x65),
+		}
+		dropped := map[uint64]bool{0: true, 1: true, 3: true, 4: true}
+		for s := uint64(0); s < 6; s++ {
+			if err := enc.AddSource(s, tiers[s], pkts[s]); err != nil {
+				t.Fatalf("enc.AddSource(%d): %v", s, err)
+			}
+			if !dropped[s] {
+				if err := dec.AddSource(s, tiers[s], pkts[s]); err != nil {
+					t.Fatalf("dec.AddSource(%d): %v", s, err)
+				}
+			}
+		}
+
+		if law != V2LawUepGf8SrCohort {
+			for r := uint32(0); r < 2; r++ {
+				w, err := enc.EmitRepair(r, UepDirectiveHighOnly, 0, 0)
+				if err != nil {
+					t.Fatalf("EmitRepair HIGH_ONLY(%d): %v", r, err)
+				}
+				if err := dec.AddRepair(r, 5, w); err != nil {
+					t.Fatalf("AddRepair HIGH_ONLY(%d): %v", r, err)
+				}
+			}
+			early, err := dec.DrainRecovered()
+			if err != nil {
+				t.Fatalf("DrainRecovered early: %v", err)
+			}
+			if len(early) != 2 {
+				t.Fatalf("early len = %d, want 2", len(early))
+			}
+			for _, rec := range early {
+				if rec.Seq != 0 && rec.Seq != 1 {
+					t.Fatalf("unexpected early seq %d", rec.Seq)
+				}
+				if rec.Tier != UepTierHigh || !bytes.Equal(rec.Payload, pkts[rec.Seq]) {
+					t.Fatalf("early payload mismatch on seq %d", rec.Seq)
+				}
+			}
+
+			for r := uint32(2); r < 4; r++ {
+				w, err := enc.EmitRepair(r, UepDirectiveFull, 0, 0)
+				if err != nil {
+					t.Fatalf("EmitRepair FULL(%d): %v", r, err)
+				}
+				if err := dec.AddRepair(r, 5, w); err != nil {
+					t.Fatalf("AddRepair FULL(%d): %v", r, err)
+				}
+			}
+			late, err := dec.DrainRecovered()
+			if err != nil {
+				t.Fatalf("DrainRecovered late: %v", err)
+			}
+			if len(late) != 2 {
+				t.Fatalf("late len = %d, want 2", len(late))
+			}
+			for _, rec := range late {
+				if rec.Seq != 3 && rec.Seq != 4 {
+					t.Fatalf("unexpected late seq %d", rec.Seq)
+				}
+				if rec.Tier != UepTierLow || !bytes.Equal(rec.Payload, pkts[rec.Seq]) {
+					t.Fatalf("late payload mismatch on seq %d", rec.Seq)
+				}
+			}
+		} else {
+			got := make(map[uint64]UepRecoveredPacket)
+			for r := uint32(0); r < 4; r++ {
+				w, err := enc.EmitRepair(r, UepDirectiveFull, 0, 0)
+				if err != nil {
+					t.Fatalf("SR4 EmitRepair(%d): %v", r, err)
+				}
+				if err := dec.AddRepair(r, 5, w); err != nil {
+					t.Fatalf("SR4 AddRepair(%d): %v", r, err)
+				}
+				items, err := dec.DrainRecovered()
+				if err != nil {
+					t.Fatalf("SR4 DrainRecovered: %v", err)
+				}
+				for _, item := range items {
+					got[item.Seq] = item
+				}
+			}
+			if len(got) != 4 {
+				t.Fatalf("SR4 recovered %d packets, want 4", len(got))
+			}
+			for sq := range dropped {
+				item, ok := got[sq]
+				if !ok || item.Tier != tiers[sq] || !bytes.Equal(item.Payload, pkts[sq]) {
+					t.Fatalf("SR4 mismatch on seq %d", sq)
+				}
+			}
+		}
+
+		st, err := dec.Stats()
+		if err != nil {
+			t.Fatalf("dec.Stats(): %v", err)
+		}
+		if st.TotalRecoveries != 4 {
+			t.Fatalf("TotalRecoveries = %d, want 4", st.TotalRecoveries)
+		}
+
+		if err := enc.AddSource(6, UepTier(9), []byte("bad")); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("bad tier err = %v, want ErrInvalidArgument", err)
+		}
+		if err := enc.AddSource(6, UepTierHigh, make([]byte, 193)); !errors.Is(err, ErrInvalidSize) {
+			t.Fatalf("oversized err = %v, want ErrInvalidSize", err)
+		}
+
+		_ = enc.Close()
+		_ = dec.Close()
+		if err := enc.AddSource(6, UepTierHigh, []byte("closed")); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("closed enc err = %v, want ErrInvalidArgument", err)
+		}
 	}
 }

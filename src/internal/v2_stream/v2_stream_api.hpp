@@ -70,4 +70,50 @@ serval_status_t decoder_pop_recovered(serval_stream_v2_decoder_t* dec,
                                       size_t out_cap,
                                       size_t* out_bytes) noexcept;
 
+serval_status_t uep_pack_repair_ord_api(uint32_t ord31,
+                                        serval_uep_directive_t directive,
+                                        uint8_t custom_span,
+                                        uint16_t qwire_cap,
+                                        uint64_t* out_repair_ord) noexcept;
+
+serval_status_t uep_repair_max_wire_bytes_api(const serval_v2_options_t* opts,
+                                              size_t* out_wire_bytes) noexcept;
+
+serval_status_t uep_encoder_add_source_api(serval_stream_v2_encoder_t* enc,
+                                           uint64_t seq,
+                                           serval_uep_tier_t tier,
+                                           const uint8_t* data,
+                                           size_t data_bytes) noexcept;
+
+serval_status_t uep_encoder_emit_repair_api(serval_stream_v2_encoder_t* enc,
+                                            uint32_t ord31,
+                                            serval_uep_directive_t directive,
+                                            uint8_t custom_span,
+                                            uint16_t qwire_cap,
+                                            uint8_t* out_wire,
+                                            size_t out_cap,
+                                            size_t* out_written) noexcept;
+
+serval_status_t uep_decoder_add_source_api(serval_stream_v2_decoder_t* dec,
+                                           uint64_t seq,
+                                           serval_uep_tier_t tier,
+                                           const uint8_t* data,
+                                           size_t data_bytes) noexcept;
+
+serval_status_t uep_decoder_add_repair_api(serval_stream_v2_decoder_t* dec,
+                                           uint32_t ord31,
+                                           uint64_t newest_seq,
+                                           const uint8_t* wire_data,
+                                           size_t wire_bytes) noexcept;
+
+serval_status_t uep_decoder_pop_recovered_api(serval_stream_v2_decoder_t* dec,
+                                              uint64_t* out_seq,
+                                              serval_uep_tier_t* out_tier,
+                                              uint8_t* out_data,
+                                              size_t out_cap,
+                                              size_t* out_bytes) noexcept;
+
+serval_status_t uep_decoder_stats_api(const serval_stream_v2_decoder_t* dec,
+                                      serval_uep_decoder_stats_t* out_stats) noexcept;
+
 }  // namespace serval::v2::stream

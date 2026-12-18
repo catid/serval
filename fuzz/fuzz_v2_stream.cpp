@@ -394,7 +394,6 @@ void fuzz_t32(FuzzReader& r) noexcept {
 }
 
 
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
 void fuzz_uep(FuzzReader& r) {
     static AlignedWorkspace enc_ws;
     static AlignedWorkspace dec_ws;
@@ -953,7 +952,129 @@ void fuzz_uep(FuzzReader& r) {
     serval_stream_v2_encoder_destroy(enc);
     serval_stream_v2_decoder_destroy(dec);
 }
-#endif
+
+void fuzz_uep_separate_tier(FuzzReader& r) {
+    static AlignedWorkspace enc_ws;
+    static AlignedWorkspace dec_ws;
+
+    static constexpr uint32_t kLaws[6] = {
+        SERVAL_V2_LAW_DEFAULT,
+        SERVAL_V2_LAW_UEP_2TIER_EGS,
+        SERVAL_V2_LAW_UEP_3TIER_EGS,
+        SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,
+        SERVAL_V2_LAW_UEP_GF16_CAUCHY,
+        SERVAL_V2_LAW_UEP_GF8_SR_COHORT,
+    };
+    const uint32_t law = kLaws[r.u8() % 6u];
+    serval_v2_options_t enc_opts{};
+    if (serval_stream_v2_uep_config_default(&enc_opts, law) != SERVAL_STATUS_OK) {
+        std::abort();
+    }
+    const bool is_gf8 =
+        (law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY || law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT);
+    static constexpr uint32_t kWindowsGf32[4] = {16u, 32u, 64u, 128u};
+    static constexpr uint32_t kWindowsGf8[4] = {16u, 32u, 64u, 240u};
+    enc_opts.w = is_gf8 ? kWindowsGf8[r.u8() % 4u] : kWindowsGf32[r.u8() % 4u];
+    enc_opts.packet_bytes = 1u + (r.u16() % 320u);
+    enc_opts.session_epoch = r.u16();
+    if ((r.u8() & 1u) != 0u) {
+        enc_opts.flags |= SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK;
+    }
+    if (law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT && (r.u8() & 1u) != 0u) {
+        enc_opts.attempt = 6u;
+    }
+
+    serval_v2_options_t dec_opts = enc_opts;
+    dec_opts.u_cap = 4u + (r.u8() % 29u);
+    dec_opts.v_max = std::min<uint32_t>(256u, std::max<uint32_t>(dec_opts.u_cap, enc_opts.w));
+    dec_opts.reorder_capacity = r.u8() % 33u;
+
+    size_t enc_need = 0u, dec_need = 0u, max_wire = 0u;
+    if (serval_stream_v2_uep_repair_max_wire_bytes(&enc_opts, &max_wire) != SERVAL_STATUS_OK ||
+        serval_stream_v2_encoder_workspace_bytes(&enc_opts, &enc_need) != SERVAL_STATUS_OK ||
+        serval_stream_v2_decoder_workspace_bytes(&dec_opts, &dec_need) != SERVAL_STATUS_OK) {
+        return;
+    }
+    if (!enc_ws.ensure(enc_need) || !dec_ws.ensure(dec_need)) {
+        return;
+    }
+
+    serval_stream_v2_encoder_t* enc = nullptr;
+    serval_stream_v2_decoder_t* dec = nullptr;
+    if (serval_stream_v2_encoder_create(&enc_opts, enc_ws.ptr, enc_need, &enc) != SERVAL_STATUS_OK ||
+        serval_stream_v2_decoder_create(&dec_opts, dec_ws.ptr, dec_need, &dec) != SERVAL_STATUS_OK) {
+        return;
+    }
+
+    struct TruthEntry {
+        serval_uep_tier_t tier;
+        std::vector<uint8_t> payload;
+    };
+    std::map<uint64_t, TruthEntry> truth;
+    std::vector<uint8_t> wire(max_wire);
+    std::vector<uint8_t> out(enc_opts.packet_bytes);
+    uint64_t next_seq = 0u;
+    uint32_t next_ord = 0u;
+    bool injected_corruption = false;
+
+    const uint32_t steps = 4u + (r.u8() % 40u);
+    for (uint32_t step = 0u; step < steps && r.rem > 0u; ++step) {
+        const uint8_t op = r.u8() % 4u;
+        if (op <= 1u || next_seq == 0u) {
+            const size_t len = r.u16() % (enc_opts.packet_bytes + 1u);
+            const serval_uep_tier_t tier = static_cast<serval_uep_tier_t>(r.u8() % 3u);
+            std::vector<uint8_t> pkt(len);
+            for (size_t i = 0u; i < len; ++i) {
+                pkt[i] = static_cast<uint8_t>(r.u8() ^ static_cast<uint8_t>(next_seq * 17u + i));
+            }
+            const uint8_t* ptr = pkt.empty() ? nullptr : pkt.data();
+            if (serval_stream_v2_uep_encoder_add_source(enc, next_seq, tier, ptr, len) != SERVAL_STATUS_OK) {
+                std::abort();
+            }
+            truth[next_seq] = TruthEntry{tier, pkt};
+            if ((r.u8() & 3u) != 0u) {
+                (void)serval_stream_v2_uep_decoder_add_source(dec, next_seq, tier, ptr, len);
+            }
+            ++next_seq;
+        } else if (op == 2u) {
+            const serval_uep_directive_t dir = static_cast<serval_uep_directive_t>(r.u8() % 8u);
+            const uint8_t cspan = (dir >= 5u) ? static_cast<uint8_t>(1u + (r.u8() % 32u)) : 0u;
+            const uint16_t qcap = (dir >= 5u && (r.u8() & 1u) != 0u) ? static_cast<uint16_t>(16u + (r.u8() % 128u)) : 0u;
+            size_t wr = 0u;
+            if (serval_stream_v2_uep_encoder_emit_repair(
+                    enc, next_ord, dir, cspan, qcap, wire.data(), wire.size(), &wr) == SERVAL_STATUS_OK) {
+                if ((r.u8() % 16u) == 0u && wr > 0u) {
+                    wire[r.u16() % wr] ^= static_cast<uint8_t>(1u + (r.u8() % 255u));
+                    injected_corruption = true;
+                }
+                (void)serval_stream_v2_uep_decoder_add_repair(dec, next_ord, next_seq - 1u, wire.data(), wr);
+            }
+            ++next_ord;
+        }
+        while (true) {
+            uint64_t rseq = 0u;
+            serval_uep_tier_t rtier = 99u;
+            size_t rlen = 0u;
+            const serval_status_t pst = serval_stream_v2_uep_decoder_pop_recovered(
+                dec, &rseq, &rtier, out.data(), out.size(), &rlen);
+            if (pst != SERVAL_STATUS_OK) break;
+            if (!injected_corruption) {
+                auto it = truth.find(rseq);
+                if (it == truth.end() || it->second.tier != rtier || it->second.payload.size() != rlen ||
+                    (rlen > 0u && std::memcmp(out.data(), it->second.payload.data(), rlen) != 0)) {
+                    std::abort();
+                }
+            }
+        }
+    }
+
+    serval_uep_decoder_stats_t st_out{};
+    if (serval_stream_v2_uep_decoder_stats(dec, &st_out) != SERVAL_STATUS_OK) {
+        std::abort();
+    }
+    serval_stream_v2_encoder_destroy(enc);
+    serval_stream_v2_decoder_destroy(dec);
+}
 
 }  // namespace
 
@@ -965,21 +1086,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const uint8_t mode = r.u8();
     (void)serval_wire_profile_name(static_cast<serval_wire_profile_t>(mode));
     (void)serval_status_string(static_cast<serval_status_t>(static_cast<int8_t>(r.u8())));
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
-    const uint8_t sub = static_cast<uint8_t>(mode % 3u);
+    const uint8_t sub = static_cast<uint8_t>(mode & 3u);
     if (sub == 0u) {
         fuzz_r4(r);
     } else if (sub == 1u) {
         fuzz_t32(r);
-    } else {
+    } else if (sub == 2u) {
         fuzz_uep(r);
-    }
-#else
-    if ((mode & 1u) == 0u) {
-        fuzz_r4(r);
     } else {
-        fuzz_t32(r);
+        fuzz_uep_separate_tier(r);
     }
-#endif
     return 0;
 }

@@ -1,4 +1,4 @@
-// Package serval provides safe, idiomatic Go cgo bindings for Serval (SERVAL_1.0, 98 C99 exports):
+// Package serval provides safe, idiomatic Go cgo bindings for Serval (SERVAL_1.0, 107 C99 exports):
 //   - v1 Mode 2: Zero-delay causal sliding-window streaming FEC (GF16/GF32, 1T/MT, compact framing)
 //   - v2 Stream: Linear-window R4/R4_D5/R6_ORTHO (M2-DEC) and 67-byte tiny burst T32 streaming FEC
 package serval

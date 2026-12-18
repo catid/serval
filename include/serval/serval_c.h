@@ -10,7 +10,7 @@
  *                (serval_stream_encoder_t / serval_stream_decoder_t)
  *   - v2 Stream: Opt-in linear-window (R4/M2-DEC) & 67-byte tiny burst (T32/T64)
  *                streaming FEC (serval_stream_v2_encoder_t / serval_stream_v2_decoder_t)
- *                — exact 98-symbol pure-streaming C99 ABI surface.
+ *                — exact 107-symbol pure-streaming C99 ABI surface.
  *
  * ABI, Ownership & Concurrency Guarantees:
  *   1. Fixed-width ABI types: all enum-like parameters, returns, and struct
@@ -97,7 +97,7 @@ extern "C" {
 /* Pre-release 0.1.0 ABI reset notice: version 0.1.0 has not been formally    */
 /* distributed as a stable shared library. Stripping legacy block-fountain    */
 /* modes (archived on branch `archive/mode1-fountain`) intentionally resets   */
-/* the pre-release C99 ABI from 219 down to 98 pure-streaming exports         */
+/* the pre-release C99 ABI to 107 pure-streaming exports (v1 + v2 + UEP)      */
 /* (16 common/ISA/pool + 67 v1 Mode 2 streaming + 15 v2 streaming) while      */
 /* retaining SERVAL_C_ABI_VERSION == 1 / SOVERSION 1 prior to 1.0.0.          */
 /* ========================================================================== */
@@ -811,11 +811,8 @@ enum {
     SERVAL_WIRE_V1                      =   0u,
     SERVAL_WIRE_V2_STREAM_R4            =   1u,
     SERVAL_WIRE_V2_STREAM_T32           =   2u,
-    SERVAL_WIRE_V2_STREAM_T64           = 100u  /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
-    ,
-    SERVAL_WIRE_V2_STREAM_UEP           = 101u  /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
-#endif
+    SERVAL_WIRE_V2_STREAM_T64           = 100u, /* requires SERVAL_ENABLE_EXPERIMENTAL_V2 */
+    SERVAL_WIRE_V2_STREAM_UEP           = 101u  /* Unequal Error Protection & variable-length v2 stream */
 };
 
 /* v2 AUTO ISA sentinel (live SERVAL_ISA_SCALAR == 0 is explicit scalar, NOT auto) */
@@ -830,17 +827,14 @@ enum {
 
 typedef uint32_t serval_v2_coding_law_t;
 enum {
-    SERVAL_V2_LAW_DEFAULT  = 0u, /* R4 D=3 (default); T32 W=64 (default) */
-    SERVAL_V2_LAW_R4_D5         =  2u, /* selects D=5 9-slot sender queue on STREAM_R4 (1) */
-    SERVAL_V2_LAW_R6_ORTHO      =  3u  /* selects R6 6-moment witness law on STREAM_R4 (1) */
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
-    ,
-    SERVAL_V2_LAW_UEP_2TIER_EGS       = 10u, /* 2-tier causal GF(2^32) EGS UEP on STREAM_UEP (101) */
-    SERVAL_V2_LAW_UEP_3TIER_EGS       = 11u, /* 3-tier causal GF(2^32) EGS UEP on STREAM_UEP (101) */
-    SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY = 12u, /* experimental GF(2^8) 0x11D Row0-XOR NormCauchy + 2-stage Schur */
-    SERVAL_V2_LAW_UEP_GF16_CAUCHY     = 13u, /* experimental GF(2^16) Cauchy UEP on STREAM_UEP (101) */
-    SERVAL_V2_LAW_UEP_GF8_SR_COHORT   = 14u  /* experimental GF(2^8) 0x11D self-reciprocal RS cohort UEP */
-#endif
+    SERVAL_V2_LAW_DEFAULT             =  0u, /* R4 D=3; T32 W=64; STREAM_UEP varlen GF(2^32) */
+    SERVAL_V2_LAW_R4_D5               =  2u, /* selects D=5 9-slot sender queue on STREAM_R4 (1) */
+    SERVAL_V2_LAW_R6_ORTHO            =  3u, /* selects R6 6-moment witness law on STREAM_R4 (1) */
+    SERVAL_V2_LAW_UEP_2TIER_EGS       = 10u, /* 2-tier causal GF(2^32) shifted-Cauchy UEP on STREAM_UEP */
+    SERVAL_V2_LAW_UEP_3TIER_EGS       = 11u, /* 3-tier causal GF(2^32) shifted-Cauchy UEP on STREAM_UEP */
+    SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY = 12u, /* GF(2^8) 0x11D Row0-XOR NormCauchy + 2-stage H-first Schur */
+    SERVAL_V2_LAW_UEP_GF16_CAUCHY     = 13u, /* GF(2^16) 2-plane Cauchy UEP on STREAM_UEP */
+    SERVAL_V2_LAW_UEP_GF8_SR_COHORT   = 14u  /* GF(2^8) 0x11D Jeff Reid self-reciprocal RS cohort UEP */
 };
 
 typedef uint32_t serval_v2_flags_t;
@@ -855,13 +849,51 @@ enum {
      * underdetermined multi-hole staged repairs at talkspurt/stream EOS without more
      * source packets, send a repair covering the same/earlier endpoint or advancing
      * past the reorder horizon. */
-    SERVAL_V2_FLAG_M2_LAZY_HORIZON        = 1u << 5
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
-    ,
-    SERVAL_V2_FLAG_UEP_PREFIX_TIER        = 1u << 6,
-    SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK = 1u << 7
-#endif
+    SERVAL_V2_FLAG_M2_LAZY_HORIZON        = 1u << 5,
+    SERVAL_V2_FLAG_UEP_PREFIX_TIER        = 1u << 6, /* caller prepends 1-byte tier [0..2] to payload */
+    SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK = 1u << 7, /* verify all-known equations on UEP decoder */
+    SERVAL_V2_FLAG_UEP_SEPARATE_TIER      = 1u << 8  /* zero-copy tier param via serval_stream_v2_uep_* */
 };
+
+/* Priority tiers for SERVAL_WIRE_V2_STREAM_UEP (0 = highest priority, 2 = lowest) */
+typedef uint8_t serval_uep_tier_t;
+enum {
+    SERVAL_UEP_TIER_HIGH = 0u, /* Keyframes / IDR / L0 base temporal layer / critical headers */
+    SERVAL_UEP_TIER_MID  = 1u, /* Mid temporal layer (L1) / P-frames */
+    SERVAL_UEP_TIER_LOW  = 2u  /* Discardable enhancement temporal layer (L2) / non-ref B-frames */
+};
+
+/* Per-repair scope & protection directives for SERVAL_WIRE_V2_STREAM_UEP */
+typedef uint32_t serval_uep_directive_t;
+enum {
+    SERVAL_UEP_DIRECTIVE_DEFAULT          = 0u, /* Law default tier schedule */
+    SERVAL_UEP_DIRECTIVE_HIGH_ONLY        = 1u, /* Protect HIGH (tier 0) packets only */
+    SERVAL_UEP_DIRECTIVE_HIGH_MID         = 2u, /* Protect HIGH + MID (tiers 0..1) packets */
+    SERVAL_UEP_DIRECTIVE_FULL             = 3u, /* Protect HIGH + MID + LOW (tiers 0..2) full window */
+    SERVAL_UEP_DIRECTIVE_LATEST_HIGH_RUN  = 4u, /* Scoped single latest contiguous HIGH run */
+    SERVAL_UEP_DIRECTIVE_SCOPED_HIGH      = 5u, /* Scoped HIGH within custom_span & qwire_cap */
+    SERVAL_UEP_DIRECTIVE_SCOPED_HIGH_MID  = 6u, /* Scoped HIGH + MID within custom_span & qwire_cap */
+    SERVAL_UEP_DIRECTIVE_SCOPED_FULL      = 7u  /* Scoped FULL within custom_span & qwire_cap */
+};
+
+/* Fixed-width 88-byte UEP decoder telemetry record (-fshort-enums immune) */
+typedef struct serval_uep_decoder_stats {
+    uint64_t early_out_zero_unknown;
+    uint64_t dependent_repairs;
+    uint64_t inconsistent_rejected;
+    uint64_t poisoned_pivots_evicted;
+    uint64_t late_packets_dropped;
+    uint64_t delivery_overflows;
+    uint64_t projected_vars;
+    uint64_t schur_h_early_recoveries;
+    uint64_t total_recoveries;
+    uint32_t active_vars;
+    uint32_t active_pivots;
+    uint32_t pending_deliveries;
+    uint32_t reserved;
+} serval_uep_decoder_stats_t;
+
+typedef char serval_uep_c99_sizeof_stats[(sizeof(serval_uep_decoder_stats_t) == 88u) ? 1 : -1];
 
 typedef struct serval_stream_v2_encoder serval_stream_v2_encoder_t;
 typedef struct serval_stream_v2_decoder serval_stream_v2_decoder_t;
@@ -949,6 +981,57 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_decoder_pop_recovered(
     uint8_t* out_data,
     size_t out_cap,
     size_t* out_bytes);
+
+/* First-class zero-copy Unequal Error Protection (SERVAL_WIRE_V2_STREAM_UEP) C99 API */
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_uep_config_default(
+    serval_v2_options_t* out_opts,
+    serval_v2_coding_law_t coding_law);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_uep_pack_repair_ord(
+    uint32_t ord31,
+    serval_uep_directive_t directive,
+    uint8_t custom_span,
+    uint16_t qwire_cap,
+    uint64_t* out_repair_ord);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_uep_repair_max_wire_bytes(
+    const serval_v2_options_t* opts,
+    size_t* out_wire_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_uep_encoder_add_source(
+    serval_stream_v2_encoder_t* enc,
+    uint64_t seq,
+    serval_uep_tier_t tier,
+    const uint8_t* data,
+    size_t data_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_uep_encoder_emit_repair(
+    serval_stream_v2_encoder_t* enc,
+    uint32_t ord31,
+    serval_uep_directive_t directive,
+    uint8_t custom_span,
+    uint16_t qwire_cap,
+    uint8_t* out_wire,
+    size_t out_cap,
+    size_t* out_written);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_uep_decoder_add_source(
+    serval_stream_v2_decoder_t* dec,
+    uint64_t seq,
+    serval_uep_tier_t tier,
+    const uint8_t* data,
+    size_t data_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_uep_decoder_add_repair(
+    serval_stream_v2_decoder_t* dec,
+    uint32_t ord31,
+    uint64_t newest_seq,
+    const uint8_t* wire_data,
+    size_t wire_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_uep_decoder_pop_recovered(
+    serval_stream_v2_decoder_t* dec,
+    uint64_t* out_seq,
+    serval_uep_tier_t* out_tier,
+    uint8_t* out_data,
+    size_t out_cap,
+    size_t* out_bytes);
+SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_v2_uep_decoder_stats(
+    const serval_stream_v2_decoder_t* dec,
+    serval_uep_decoder_stats_t* out_stats);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings for Serval (SERVAL_1.0, exact 98 C99 exports)."""
+"""Low-level ctypes bindings for Serval (SERVAL_1.0, exact 107 C99 exports)."""
 
 from __future__ import annotations
 
@@ -104,9 +104,28 @@ assert ctypes.sizeof(ServalStreamConfig) == ctypes.sizeof(ctypes.c_size_t) + 32
 assert ctypes.sizeof(ServalStreamRepairHeader) == 32
 assert ctypes.sizeof(ServalStreamCompactFrame) == 48
 assert ctypes.sizeof(ServalStreamDecoderStats) == 72
+class ServalUepDecoderStats(ctypes.Structure):
+    _fields_ = [
+        ("early_out_zero_unknown", ctypes.c_uint64),
+        ("dependent_repairs", ctypes.c_uint64),
+        ("inconsistent_rejected", ctypes.c_uint64),
+        ("poisoned_pivots_evicted", ctypes.c_uint64),
+        ("late_packets_dropped", ctypes.c_uint64),
+        ("delivery_overflows", ctypes.c_uint64),
+        ("projected_vars", ctypes.c_uint64),
+        ("schur_h_early_recoveries", ctypes.c_uint64),
+        ("total_recoveries", ctypes.c_uint64),
+        ("active_vars", ctypes.c_uint32),
+        ("active_pivots", ctypes.c_uint32),
+        ("pending_deliveries", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
 assert ctypes.sizeof(ServalV2Options) == 160
 assert ServalV2Options.code_seed.offset == 96
 assert ServalV2Options.reserved.offset == 128
+assert ctypes.sizeof(ServalUepDecoderStats) == 88
 
 
 def _find_library_path() -> Path:
@@ -147,6 +166,7 @@ def load_library() -> ctypes.CDLL:
     p_frm = ctypes.POINTER(ServalStreamCompactFrame)
     p_st = ctypes.POINTER(ServalStreamDecoderStats)
     p_v2 = ctypes.POINTER(ServalV2Options)
+    p_uep_st = ctypes.POINTER(ServalUepDecoderStats)
 
     # 1-16: Common, ISA & Shared Thread Pool
     lib.serval_abi_version.argtypes = []
@@ -371,6 +391,32 @@ def load_library() -> ctypes.CDLL:
         c_vp, ctypes.POINTER(c_u64), c_vp, c_sz, ctypes.POINTER(c_sz),
     ]
     lib.serval_stream_v2_decoder_pop_recovered.restype = c_i32
+
+    # 99-107: Serval v2 First-Class Unequal Error Protection (STREAM_UEP)
+    lib.serval_stream_v2_uep_config_default.argtypes = [p_v2, c_u32]
+    lib.serval_stream_v2_uep_config_default.restype = c_i32
+    lib.serval_stream_v2_uep_pack_repair_ord.argtypes = [
+        c_u32, c_u32, c_u8, ctypes.c_uint16, ctypes.POINTER(c_u64),
+    ]
+    lib.serval_stream_v2_uep_pack_repair_ord.restype = c_i32
+    lib.serval_stream_v2_uep_repair_max_wire_bytes.argtypes = [p_v2, ctypes.POINTER(c_sz)]
+    lib.serval_stream_v2_uep_repair_max_wire_bytes.restype = c_i32
+    lib.serval_stream_v2_uep_encoder_add_source.argtypes = [c_vp, c_u64, c_u8, c_vp, c_sz]
+    lib.serval_stream_v2_uep_encoder_add_source.restype = c_i32
+    lib.serval_stream_v2_uep_encoder_emit_repair.argtypes = [
+        c_vp, c_u32, c_u32, c_u8, ctypes.c_uint16, c_vp, c_sz, ctypes.POINTER(c_sz),
+    ]
+    lib.serval_stream_v2_uep_encoder_emit_repair.restype = c_i32
+    lib.serval_stream_v2_uep_decoder_add_source.argtypes = [c_vp, c_u64, c_u8, c_vp, c_sz]
+    lib.serval_stream_v2_uep_decoder_add_source.restype = c_i32
+    lib.serval_stream_v2_uep_decoder_add_repair.argtypes = [c_vp, c_u32, c_u64, c_vp, c_sz]
+    lib.serval_stream_v2_uep_decoder_add_repair.restype = c_i32
+    lib.serval_stream_v2_uep_decoder_pop_recovered.argtypes = [
+        c_vp, ctypes.POINTER(c_u64), ctypes.POINTER(c_u8), c_vp, c_sz, ctypes.POINTER(c_sz),
+    ]
+    lib.serval_stream_v2_uep_decoder_pop_recovered.restype = c_i32
+    lib.serval_stream_v2_uep_decoder_stats.argtypes = [c_vp, p_uep_st]
+    lib.serval_stream_v2_uep_decoder_stats.restype = c_i32
 
     # Aligned allocator helper for v2 workspaces
     lib.serval_py_aligned_alloc.argtypes = [c_sz, c_sz]

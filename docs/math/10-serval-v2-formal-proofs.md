@@ -1,6 +1,6 @@
 # Chapter 10: Serval v2 Machine-Checked Lean 4 Formalization (27 Theorems)
 
-[← Ch. 9: Serval v2 Streaming](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
+[← Ch. 9: Serval v2 Streaming](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 11: Serval v2 UEP Streaming →](11-serval-v2-uep-streaming.md)
 
 > [!NOTE]
 > **What you'll learn in this chapter (§10.1–§10.4):** The complete 27-theorem Lean 4 formalization in **[proofs/serval_v2_bounds/](../../proofs/serval_v2_bounds/README.md)** (Lean + Mathlib `v4.35.0-rc2`, zero solution `sorry`s, standard axioms `propext`, `Quot.sound`, `Classical.choice`). Section **§10.3** (`ShiftedCauchy.lean`, 8 theorems) verifies the shifted-Cauchy trace-mismatch nonsingularity algebra behind `T32` ($`e \le 3`$) and critical `T64` ($`e = 4`$) staircase masks under explicit hypotheses (see §10.4 scope boundaries; `R4`/`M2-DEC` are not covered by Lean); Sections **§10.1–§10.2** (`RatelessMdsBound.lean` & `MatrixPencil.lean`, 19 theorems) are retained verbatim inside the standalone formal proof package.
@@ -90,4 +90,4 @@ Whenever $`P_M \ne 0`$ and $`\deg P_M \lt D`$, $`P_M(T) \ne 0`$ immediately; at 
 
 ---
 
-[← Ch. 9: Serval v2 Streaming](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
+[← Ch. 9: Serval v2 Streaming](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 11: Serval v2 UEP Streaming →](11-serval-v2-uep-streaming.md)

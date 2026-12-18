@@ -132,6 +132,7 @@ fn main() {
         "src/internal/v2_stream/r4_stream.cpp",
         "src/internal/v2_stream/t32_stream.cpp",
         "src/internal/v2_stream/t64_stream.cpp",
+        "src/internal/v2_stream/uep_stream.cpp",
         "src/internal/v2_stream/v2_stream_scalar.cpp",
         "src/internal/v2_stream/v2_stream_dispatch.cpp",
         "src/serval_c.cpp",
@@ -363,6 +364,7 @@ fn main() {
                 files: &[
                     "src/internal/kernels/kernels_avx2_gfni.cpp",
                     "src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp",
+                    "src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp",
                 ],
                 req_flags: &["-mavx2", "-mgfni", "-mvpclmulqdq"],
                 extra_flags: extra,
@@ -426,6 +428,7 @@ fn main() {
                 files: &[
                     "src/internal/kernels/kernels_avx512_gfni.cpp",
                     "src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp",
+                    "src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp",
                 ],
                 req_flags: &[
                     "-mavx512f",
@@ -493,6 +496,7 @@ fn main() {
                     files: &[
                         "src/internal/kernels/kernels_avx2_gfni.cpp",
                         "src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp",
+                    "src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp",
                     ],
                     req_flags: &["/clang:-mavx2", "/clang:-mgfni", "/clang:-mvpclmulqdq"],
                     extra_flags: wrap(&["-march=x86-64", "-mno-avx512f"]),
@@ -520,6 +524,7 @@ fn main() {
                     files: &[
                         "src/internal/kernels/kernels_avx512_gfni.cpp",
                         "src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp",
+                    "src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp",
                     ],
                     req_flags: &["/clang:-mavx512f", "/clang:-mavx512bw", "/clang:-mavx512vl", "/clang:-mavx512dq", "/clang:-mgfni", "/clang:-mvpclmulqdq"],
                     extra_flags: wrap(&["-march=x86-64"]),

@@ -13,9 +13,7 @@
 #include "internal/v2_stream/r4_stream.hpp"
 #include "internal/v2_stream/t32_stream.hpp"
 #include "internal/v2_stream/t64_stream.hpp"
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
 #include "internal/v2_stream/uep_stream.hpp"
-#endif
 
 namespace {
 
@@ -51,12 +49,12 @@ serval_status_t encoder_workspace_bytes(const serval_v2_options_t* opts,
     if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
         return t32_encoder_workspace_bytes(opts, out_bytes);
     }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP) {
+        return uep_encoder_workspace_bytes(opts, out_bytes);
+    }
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (opts->profile == SERVAL_WIRE_V2_STREAM_T64 && experimental_enabled) {
         return t64_encoder_workspace_bytes(opts, out_bytes);
-    }
-    if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP && experimental_enabled) {
-        return uep_encoder_workspace_bytes(opts, out_bytes);
     }
 #endif
     *out_bytes = 0u;
@@ -113,6 +111,15 @@ serval_status_t encoder_create(const serval_v2_options_t* opts,
         *out_enc = reinterpret_cast<serval_stream_v2_encoder_t*>(t32);
         return SERVAL_STATUS_OK;
     }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP) {
+        UepEncoder* uep = nullptr;
+        const serval_status_t cst = uep_encoder_create(opts, workspace, workspace_bytes, &uep);
+        if (cst != SERVAL_STATUS_OK) {
+            return cst;
+        }
+        *out_enc = reinterpret_cast<serval_stream_v2_encoder_t*>(uep);
+        return SERVAL_STATUS_OK;
+    }
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (opts->profile == SERVAL_WIRE_V2_STREAM_T64 && experimental_enabled) {
         T64Encoder* t64 = nullptr;
@@ -121,15 +128,6 @@ serval_status_t encoder_create(const serval_v2_options_t* opts,
             return cst;
         }
         *out_enc = reinterpret_cast<serval_stream_v2_encoder_t*>(t64);
-        return SERVAL_STATUS_OK;
-    }
-    if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP && experimental_enabled) {
-        UepEncoder* uep = nullptr;
-        const serval_status_t cst = uep_encoder_create(opts, workspace, workspace_bytes, &uep);
-        if (cst != SERVAL_STATUS_OK) {
-            return cst;
-        }
-        *out_enc = reinterpret_cast<serval_stream_v2_encoder_t*>(uep);
         return SERVAL_STATUS_OK;
     }
 #endif
@@ -154,11 +152,9 @@ serval_status_t encoder_reset(serval_stream_v2_encoder_t* enc, uint64_t session_
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (magic == kUepEncMagicTag) {
         return uep_encoder_reset(reinterpret_cast<UepEncoder*>(enc), session_epoch);
     }
-#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -175,10 +171,8 @@ void encoder_destroy(serval_stream_v2_encoder_t* enc) noexcept {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
         t64_encoder_destroy(reinterpret_cast<T64Encoder*>(enc));
 #endif
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     } else if (magic == kUepEncMagicTag) {
         uep_encoder_destroy(reinterpret_cast<UepEncoder*>(enc));
-#endif
     }
 }
 
@@ -203,11 +197,9 @@ serval_status_t encoder_add_source(serval_stream_v2_encoder_t* enc,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (magic == kUepEncMagicTag) {
         return uep_encoder_add_source(reinterpret_cast<UepEncoder*>(enc), seq, data, data_bytes);
     }
-#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -236,12 +228,10 @@ serval_status_t encoder_emit_repair(serval_stream_v2_encoder_t* enc,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (magic == kUepEncMagicTag) {
         return uep_encoder_emit_repair(
             reinterpret_cast<UepEncoder*>(enc), repair_ord, out_wire, out_cap, out_written);
     }
-#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -267,12 +257,12 @@ serval_status_t decoder_workspace_bytes(const serval_v2_options_t* opts,
     if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
         return t32_decoder_workspace_bytes(opts, out_bytes);
     }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP) {
+        return uep_decoder_workspace_bytes(opts, out_bytes);
+    }
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (opts->profile == SERVAL_WIRE_V2_STREAM_T64 && experimental_enabled) {
         return t64_decoder_workspace_bytes(opts, out_bytes);
-    }
-    if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP && experimental_enabled) {
-        return uep_decoder_workspace_bytes(opts, out_bytes);
     }
 #endif
     *out_bytes = 0u;
@@ -329,6 +319,15 @@ serval_status_t decoder_create(const serval_v2_options_t* opts,
         *out_dec = reinterpret_cast<serval_stream_v2_decoder_t*>(t32);
         return SERVAL_STATUS_OK;
     }
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP) {
+        UepDecoder* uep = nullptr;
+        const serval_status_t cst = uep_decoder_create(opts, workspace, workspace_bytes, &uep);
+        if (cst != SERVAL_STATUS_OK) {
+            return cst;
+        }
+        *out_dec = reinterpret_cast<serval_stream_v2_decoder_t*>(uep);
+        return SERVAL_STATUS_OK;
+    }
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (opts->profile == SERVAL_WIRE_V2_STREAM_T64 && experimental_enabled) {
         T64Decoder* t64 = nullptr;
@@ -337,15 +336,6 @@ serval_status_t decoder_create(const serval_v2_options_t* opts,
             return cst;
         }
         *out_dec = reinterpret_cast<serval_stream_v2_decoder_t*>(t64);
-        return SERVAL_STATUS_OK;
-    }
-    if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP && experimental_enabled) {
-        UepDecoder* uep = nullptr;
-        const serval_status_t cst = uep_decoder_create(opts, workspace, workspace_bytes, &uep);
-        if (cst != SERVAL_STATUS_OK) {
-            return cst;
-        }
-        *out_dec = reinterpret_cast<serval_stream_v2_decoder_t*>(uep);
         return SERVAL_STATUS_OK;
     }
 #endif
@@ -370,11 +360,9 @@ serval_status_t decoder_reset(serval_stream_v2_decoder_t* dec, uint64_t session_
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (magic == kUepDecMagicTag) {
         return uep_decoder_reset(reinterpret_cast<UepDecoder*>(dec), session_epoch);
     }
-#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -391,10 +379,8 @@ void decoder_destroy(serval_stream_v2_decoder_t* dec) noexcept {
 #if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
         t64_decoder_destroy(reinterpret_cast<T64Decoder*>(dec));
 #endif
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     } else if (magic == kUepDecMagicTag) {
         uep_decoder_destroy(reinterpret_cast<UepDecoder*>(dec));
-#endif
     }
 }
 
@@ -419,11 +405,9 @@ serval_status_t decoder_add_source(serval_stream_v2_decoder_t* dec,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (magic == kUepDecMagicTag) {
         return uep_decoder_add_source(reinterpret_cast<UepDecoder*>(dec), seq, data, data_bytes);
     }
-#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -452,12 +436,10 @@ serval_status_t decoder_add_repair(serval_stream_v2_decoder_t* dec,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (magic == kUepDecMagicTag) {
         return uep_decoder_add_repair(
             reinterpret_cast<UepDecoder*>(dec), repair_ord, newest_seq, wire_data, wire_bytes);
     }
-#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
@@ -486,13 +468,96 @@ serval_status_t decoder_pop_recovered(serval_stream_v2_decoder_t* dec,
         return SERVAL_STATUS_UNSUPPORTED;
 #endif
     }
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
     if (magic == kUepDecMagicTag) {
         return uep_decoder_pop_recovered(
             reinterpret_cast<UepDecoder*>(dec), out_seq, out_data, out_cap, out_bytes);
     }
-#endif
     return SERVAL_STATUS_INVALID_ARGUMENT;
+}
+
+
+serval_status_t uep_pack_repair_ord_api(uint32_t ord31,
+                                        serval_uep_directive_t directive,
+                                        uint8_t custom_span,
+                                        uint16_t qwire_cap,
+                                        uint64_t* out_repair_ord) noexcept {
+    return uep_pack_repair_ord_checked(ord31, directive, custom_span, qwire_cap, out_repair_ord);
+}
+
+serval_status_t uep_repair_max_wire_bytes_api(const serval_v2_options_t* opts,
+                                              size_t* out_wire_bytes) noexcept {
+    return uep_repair_max_wire_bytes(opts, out_wire_bytes);
+}
+
+serval_status_t uep_encoder_add_source_api(serval_stream_v2_encoder_t* enc,
+                                           uint64_t seq,
+                                           serval_uep_tier_t tier,
+                                           const uint8_t* data,
+                                           size_t data_bytes) noexcept {
+    if (enc == nullptr || read_handle_magic(enc) != kUepEncMagicTag) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    return uep_encoder_add_source_tiered(reinterpret_cast<UepEncoder*>(enc), seq, tier, data, data_bytes);
+}
+
+serval_status_t uep_encoder_emit_repair_api(serval_stream_v2_encoder_t* enc,
+                                            uint32_t ord31,
+                                            serval_uep_directive_t directive,
+                                            uint8_t custom_span,
+                                            uint16_t qwire_cap,
+                                            uint8_t* out_wire,
+                                            size_t out_cap,
+                                            size_t* out_written) noexcept {
+    if (enc == nullptr || read_handle_magic(enc) != kUepEncMagicTag) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    return uep_encoder_emit_repair_typed(
+        reinterpret_cast<UepEncoder*>(enc), ord31, directive, custom_span, qwire_cap,
+        out_wire, out_cap, out_written);
+}
+
+serval_status_t uep_decoder_add_source_api(serval_stream_v2_decoder_t* dec,
+                                           uint64_t seq,
+                                           serval_uep_tier_t tier,
+                                           const uint8_t* data,
+                                           size_t data_bytes) noexcept {
+    if (dec == nullptr || read_handle_magic(dec) != kUepDecMagicTag) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    return uep_decoder_add_source_tiered(reinterpret_cast<UepDecoder*>(dec), seq, tier, data, data_bytes);
+}
+
+serval_status_t uep_decoder_add_repair_api(serval_stream_v2_decoder_t* dec,
+                                           uint32_t ord31,
+                                           uint64_t newest_seq,
+                                           const uint8_t* wire_data,
+                                           size_t wire_bytes) noexcept {
+    if (dec == nullptr || read_handle_magic(dec) != kUepDecMagicTag) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    return uep_decoder_add_repair_typed(
+        reinterpret_cast<UepDecoder*>(dec), ord31, newest_seq, wire_data, wire_bytes);
+}
+
+serval_status_t uep_decoder_pop_recovered_api(serval_stream_v2_decoder_t* dec,
+                                              uint64_t* out_seq,
+                                              serval_uep_tier_t* out_tier,
+                                              uint8_t* out_data,
+                                              size_t out_cap,
+                                              size_t* out_bytes) noexcept {
+    if (dec == nullptr || read_handle_magic(dec) != kUepDecMagicTag) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    return uep_decoder_pop_recovered_tiered(
+        reinterpret_cast<UepDecoder*>(dec), out_seq, out_tier, out_data, out_cap, out_bytes);
+}
+
+serval_status_t uep_decoder_stats_api(const serval_stream_v2_decoder_t* dec,
+                                      serval_uep_decoder_stats_t* out_stats) noexcept {
+    if (dec == nullptr || read_handle_magic(dec) != kUepDecMagicTag) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    return uep_decoder_copy_stats(reinterpret_cast<const UepDecoder*>(dec), out_stats);
 }
 
 }  // namespace serval::v2::stream

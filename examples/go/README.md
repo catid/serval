@@ -1,6 +1,6 @@
 # Serval Go (`cgo`) Bindings & Examples
 
-Optional, zero-third-party-dependency Go (`cgo`) bindings and runnable example application wrapping Serval's pure-streaming C99/C11 FFI (`include/serval/serval_c.h`, ABI v1, `98` exports).
+Optional, zero-third-party-dependency Go (`cgo`) bindings and runnable example application wrapping Serval's pure-streaming C99/C11 FFI (`include/serval/serval_c.h`, ABI v1, `107` exports).
 
 - **Zero external Go modules:** `go.mod` uses pure Go standard library + `cgo` (zero `require` entries).
 - **Strictly optional:** The core CMake build never depends on Go unless you explicitly enable `-DSERVAL_BUILD_GO_EXAMPLES=ON`.

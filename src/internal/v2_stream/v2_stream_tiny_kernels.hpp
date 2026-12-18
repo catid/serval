@@ -103,8 +103,7 @@ namespace serval::v2::stream {
                                            const uint8_t* src, const uint32_t* coeffs,      \
                                            size_t coded_bytes, bool accumulate) noexcept;
 
-#if defined(SERVAL_ENABLE_EXPERIMENTAL_V2) && SERVAL_ENABLE_EXPERIMENTAL_V2
-# define SERVAL_V2_DECLARE_UEP_SR_LEAVES(SUFFIX)                                             \
+#define SERVAL_V2_DECLARE_UEP_SR_LEAVES(SUFFIX)                                              \
     void stream_uep_sr4_gf8_##SUFFIX(uint8_t* sr_cache, size_t slot_stride,                  \
                                      const uint8_t* const* srcs, uint32_t cnt,               \
                                      size_t coded_bytes) noexcept;                           \
@@ -115,9 +114,6 @@ namespace serval::v2::stream {
                                            const uint32_t* coeffs, uint32_t cnt,             \
                                            size_t plane_stride, size_t q_simd,               \
                                            bool accumulate) noexcept;
-#else
-# define SERVAL_V2_DECLARE_UEP_SR_LEAVES(SUFFIX)
-#endif
 
 #if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
 SERVAL_V2_DECLARE_STREAM_LEAVES(avx512_gfni)

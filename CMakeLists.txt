@@ -884,7 +884,7 @@ if(_cr_lib_sources)
     endif()
 endif()
 
-# The C ABI wraps v1 Mode 2 and v2 streaming codecs (exact 98 exports).
+# The C ABI wraps v1 Mode 2 and v2 (R4/M2-DEC/T32/UEP + exp T64) streaming codecs (exact 107 exports).
 if(_cr_has_stream_impl)
     include(cmake/c_api.cmake OPTIONAL)
 elseif(SERVAL_BUILD_PYTHON_EXAMPLES OR SERVAL_BUILD_RUST_EXAMPLES OR SERVAL_BUILD_GO_EXAMPLES)
@@ -1046,7 +1046,6 @@ if(NOT _serval_pgo_mode STREQUAL "OFF")
         # and are excluded from PGO instrumentation so GCC -Werror=missing-profile stays strict.
         list(REMOVE_ITEM _serval_pgo_sources
             src/internal/v2_stream/t64_stream.cpp
-            src/internal/v2_stream/uep_stream.cpp
         )
     endif()
     if(SERVAL_PGO_EXCLUDE_ZMM_LEAVES)

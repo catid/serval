@@ -85,6 +85,11 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
             src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp")
+        cheetah_rateless_add_sources(ISA AVX2_GFNI
+            src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp
+        )
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_avx512.cpp")
         cheetah_rateless_add_sources(ISA AVX512
             src/internal/v2_stream/v2_stream_avx512.cpp
@@ -93,6 +98,11 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp")
         cheetah_rateless_add_sources(ISA AVX512_GFNI
             src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp")
+        cheetah_rateless_add_sources(ISA AVX512_GFNI
+            src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp
         )
     endif()
 endif()
