@@ -18,7 +18,7 @@ For the underlying equations, proofs, wire layouts, and 27 machine-checked Lean 
 
 ## Where It's Useful
 
-Every measurement below is verified in **[BENCHMARKS.md](BENCHMARKS.md)** and **[simulations/README.md](simulations/README.md)** (CPU benchmarks run on one pinned AMD Threadripper 9980X core unless noted; channel simulations and idle-host loopback UDP tests run on the same host):
+Every measurement below is verified in **[BENCHMARKS.md](BENCHMARKS.md)** and **[simulations/README.md](simulations/README.md)** (CPU benchmarks run on one pinned AMD Threadripper 9980X core unless noted; hardware-independent video channel simulations run on a Threadripper PRO 9985WX, and UDP tests use real Linux loopback sockets on an idle host):
 - **Throughput (`GB/s`):** Gigabytes of live payload protected or rebuilt per second (billions of bytes per second).
 - **Latency (`ns` / `us` / `ms`, `p50` & `p99`):** Time to emit a recovery packet or heal a dropout — `p50` is the median time, and `p99` is the time that `99%` of measurements meet or beat.
 - **Memory (`KiB` / `MiB`) & Wire Budget:** Per-stream memory in binary kilobytes (`KiB`) or megabytes (`MiB`), and total bandwidth cap (such as `1.25x`, meaning `25%` extra budget for recovery and feedback).
