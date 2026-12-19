@@ -1305,8 +1305,8 @@ inline void for_each_set_in_range(const uint64_t* bits_arr,
     }
 }
 
-// Isolated NOINLINE paired-patch helper keeping both this frame and compute_known_window_sum < 4 KiB
-// per m2_dec.hpp's stack contract: overwrites rem_seqs/add_seqs in-place (pair_n <= ri, ai),
+// Isolated NOINLINE paired-patch executor keeping every m2_dec frame <= 2 KiB across -O2/-O3:
+// uses compact 256 B index arrays (pair_r/pair_a/single_code) without mutating rem_seqs/add_seqs,
 // chunks pairs in <= 32-pair batches, and unions folded/unfolded/single staging arrays.
 CHEETAH_NOINLINE void apply_paired_cache_patch_exec(M2Decoder* dec,
                                                     uint64_t q_r,
@@ -1627,8 +1627,7 @@ CHEETAH_NOINLINE void apply_paired_cache_patch(M2Decoder* dec,
         }
     }
 
-    // Two-pointer merge in-place: rem_seqs[0..pair_n-1] and add_seqs[0..pair_n-1] receive
-    // matched (s_rem, s_rem + W) pairs (safe since pair_n <= ri and pair_n <= ai!).
+    // Delegate pair/single classification and SIMD patching to isolated executor frame (<= 2 KiB stack).
     apply_paired_cache_patch_exec(dec, q_r, rem_seqs, rem_cnt, add_seqs, add_cnt);
     dec->cache_lo = win_start;
     dec->cache_hi = win_end;
@@ -1813,10 +1812,10 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
         dec->cache_mom_origin = 0u;
         uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L) * S;
 
-        const uint8_t* r_ptrs[128];
-        uint8_t r_bins[128];
-        uint16_t r_c16[128];
-        uint8_t r_z8[128];
+        const uint8_t* r_ptrs[64];
+        uint8_t r_bins[64];
+        uint16_t r_c16[64];
+        uint8_t r_z8[64];
         uint32_t r_cnt = 0u;
         uint16_t cur_stripe = 0u;
         bool have_stripe = false;
@@ -1881,7 +1880,7 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
             ++r_cnt;
             bit_set(dec->cache_bits, static_cast<uint32_t>(s) & bmask);
             ++cnt;
-            if (r_cnt == 128u) flush_linear();
+            if (r_cnt == 64u) flush_linear();
         };
 
         if (bits_valid) {
