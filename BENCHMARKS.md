@@ -2,16 +2,16 @@
 
 Comprehensive, reproducible head-to-head performance evaluation of **Serval** — pure streaming forward error correction (**Serval v1** Causal Sliding-Window Streaming FEC and **Serval v2** Low-Latency & UEP Streaming profiles `M2-DEC`, `R4`, `STREAM_UEP`, `T32`, and `T64`) — across **all 6 x86-64 SIMD CPU ISAs plus portable C++ `scalar`**, **1 to 64 physical cores** on an AMD Ryzen Threadripper 9980X, and **3 reference streaming competitor libraries** (`catid/siamese`, `catid/CauchyCaterpillar`, and `irtf-nwcrg/swif-codec`).
 
-Every single number in this document and its **4 publication charts** comes directly from measured CSV and JSON artifacts under [`results/`](results/), [`results/competitors/`](results/competitors/), and [`simulations/uep_eval/results/`](simulations/uep_eval/results/): the idle-host **primitive RS `0x11D`** Serval v2 streaming sweep (`2026-12-15`, commit `70152fc`, [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv); [§5](#5-serval-v2-sub-microsecond-causal-streaming-m2-dec-r4-t32--t64)), paired with the carried-forward idle-host fresh Siamese progressive baseline (`2026-12-15`, commit `78a878d`, [`results/competitors/siamese_progressive_fresh.csv`](results/competitors/siamese_progressive_fresh.csv)), the archived idle-host **pre-migration `0x11B`** v1 streaming & competitor sweeps (`2026-12-13T14:10:20Z`, commits `4718188` / `f357118`, Release build, test hooks compiled out, all 6 x86-64 SIMD ISAs running uniform `--full` across every multi-ISA streaming suite: [`results/serval_mode2_vs_cauchy.csv`](results/serval_mode2_vs_cauchy.csv), [`results/serval_stream_m2_progressive.csv`](results/serval_stream_m2_progressive.csv), [`results/serval_stream_m2_bursts.csv`](results/serval_stream_m2_bursts.csv), [`results/serval_scalar_portability.csv`](results/serval_scalar_portability.csv), [`results/next_wave_highlights.csv`](results/next_wave_highlights.csv), [`results/competitors/mode2_streaming.csv`](results/competitors/mode2_streaming.csv), and [`results/competitors/competitor_progressive_m2.csv`](results/competitors/competitor_progressive_m2.csv)), carried-forward `2026-12-12` idle-host streaming feature benchmarks ([`results/wave_d_r2_highlights.csv`](results/wave_d_r2_highlights.csv)), and pre-optimization baselines (`results/baseline_pre_opt/` in [§4.3](#43-before-vs-after-optimization-gains)). Every timed Serval streaming row (`504/504` executed rows in `serval_mode2_vs_cauchy.csv`, `20/20` progressive rows, `76/76` burst rows, `120/120` Serval v2 streaming rows across `M2-DEC`/`R4`/`T32`/`T64`, `5/5` scalar v1 streaming rows, plus the streaming feature rows in `wave_d_r2_highlights.csv` and `next_wave_highlights.csv`) passed bit-exact `memcmp` verification with **0 failures** (see [§1.3](#13-strict-fair-benchmarking-rules-no-strawmans) for per-suite verification rules and `SWiF-Codec` encode-only `verified = 0` probes). *(Tower provenance note: Serval v2 streaming benchmarks in §5 were measured directly on the current primitive RS `0x11D` tower [`70152fc`, `0.997×` median parity vs. `0x11B`]; archived v1 streaming CSVs in §2–§4 come from the pre-migration `0x11B` sweeps [`4718188`/`f357118`] prior to the `219 -> 98` pure-streaming ABI refactor.)*
+Every single number in this document and its **4 publication charts** comes directly from measured CSV and JSON artifacts under [`results/`](results/), [`results/competitors/`](results/competitors/), and [`simulations/uep_eval/results/`](simulations/uep_eval/results/): the idle-host **primitive RS `0x11D`** Serval v2 streaming sweep (`2026-12-15`, commit `70152fc`, [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv); [§5](#5-serval-v2-sub-microsecond-causal-streaming-m2-dec-r4-t32--t64)), paired with the carried-forward idle-host fresh Siamese progressive baseline (`2026-12-15`, commit `78a878d`, [`results/competitors/siamese_progressive_fresh.csv`](results/competitors/siamese_progressive_fresh.csv)), the archived idle-host **pre-migration `0x11B`** v1 streaming & competitor sweeps (`2026-12-13T14:10:20Z`, commits `4718188` / `f357118`, Release build, test hooks compiled out, all 6 x86-64 SIMD ISAs running uniform `--full` across every multi-ISA streaming suite: [`results/serval_mode2_vs_cauchy.csv`](results/serval_mode2_vs_cauchy.csv), [`results/serval_stream_m2_progressive.csv`](results/serval_stream_m2_progressive.csv), [`results/serval_stream_m2_bursts.csv`](results/serval_stream_m2_bursts.csv), [`results/serval_scalar_portability.csv`](results/serval_scalar_portability.csv), [`results/next_wave_highlights.csv`](results/next_wave_highlights.csv), [`results/competitors/mode2_streaming.csv`](results/competitors/mode2_streaming.csv), and [`results/competitors/competitor_progressive_m2.csv`](results/competitors/competitor_progressive_m2.csv)), carried-forward `2026-12-12` idle-host streaming feature benchmarks ([`results/wave_d_r2_highlights.csv`](results/wave_d_r2_highlights.csv)). Every timed Serval streaming row (`504/504` executed rows in `serval_mode2_vs_cauchy.csv`, `20/20` progressive rows, `76/76` burst rows, `120/120` Serval v2 streaming rows across `M2-DEC`/`R4`/`T32`/`T64`, `5/5` scalar v1 streaming rows, plus the streaming feature rows in `wave_d_r2_highlights.csv` and `next_wave_highlights.csv`) passed bit-exact `memcmp` verification with **0 failures** (see [§1.3](#13-strict-fair-benchmarking-rules-no-strawmans) for per-suite verification rules and `SWiF-Codec` encode-only `verified = 0` probes). *(Tower provenance note: Serval v2 streaming benchmarks in §5 were measured directly on the current primitive RS `0x11D` tower [`70152fc`, `0.997×` median parity vs. `0x11B`]; archived v1 streaming CSVs in §2–§4 come from the pre-migration `0x11B` sweeps [`4718188`/`f357118`] prior to the `219 -> 98` pure-streaming ABI refactor.)*
 
 ### Headline Results (AMD Ryzen Threadripper 9980X, 64 Physical Cores, `AVX-512+GFNI`)
 
 | Workload | Operating Point | 1-Core Result | 64-Core Result *(or 8T)* | Notes / Comparison |
 |---|---|---:|---:|---|
 | **Serval v1 Sliding Window (10% rep)** | `W = 1,024`, `S = 1,408 B` | **5.65 / 6.14 GB/s** (`3.83 us` p99) | **162.93** / 86.11 GB/s (`compact` canonical) | Beats Siamese on 1T enc, dec & emit p99 (`4.10 / 5.70`, `3.94 us`); `8T ccd_spread` **44.84 / 45.53 GB/s** |
-| **Serval v1 Wide Window (10% rep)** | `W = 4,096`, `S = 1,408 B` | **3.88 / 4.71 GB/s** (`10.10 us` p99) | **45.32 / 40.25 GB/s** (`NW-1` paired) | Beats Siamese **`2.69×` / `1.93×`** (1T) and **`3.74×` / `2.07×`** (64T); `25%` rep 64T **`4.97×` / `3.35×`** |
-| **Serval v1 Wide Burst Recovery** | `W = 4,096`, `E = 1,024` burst | **2.81 ms** burst recovery* (`1.71 / 2.36 GB/s`) | — | *Includes `1,024` tail repairs (timer from 1st covering repair); `W = 16K, E = 16,384` full blackout in **89.58 ms** ([§4.4](#44-wide-blackout-per-op-latency--hot-working-set-benchmarks)) |
-| **Serval v1 Hot Resident RSS & 64T (`NW-1`)** | `W = 1K..16K`, `1,200` / `1,408 B` | **2.79 / 11.65 MiB** (`4.17×` RSS cut; `GF32`: **6.07×**) | **220.98 / 176.52 GB/s** (`W = 1K, 10%`); `ptr_only`: **246.52 / 206.41** | Demand-paged cold tail (`+0 B` scratch HWM; `~16–32 KiB` `hot_prref` in `dec_ws`); `W = 16K` scales to `19.05 / 18.27 GB/s` (8T spread) |
+| **Serval v1 Wide Window (10% rep)** | `W = 4,096`, `S = 1,408 B` | **3.88 / 4.71 GB/s** (`10.10 us` p99) | **45.32 / 40.25 GB/s** (paired sweep) | Beats Siamese **`2.69×` / `1.93×`** (1T) and **`3.74×` / `2.07×`** (64T); `25%` rep 64T **`4.97×` / `3.35×`** |
+| **Serval v1 Wide Burst Recovery** | `W = 4,096`, `E = 1,024` burst | **2.81 ms** burst recovery* (`1.71 / 2.36 GB/s`) | — | *Includes `1,024` tail repairs (timer from 1st covering repair); `W = 16K, E = 16,384` full blackout in **89.58 ms** ([§4.3](#43-wide-blackout-per-op-latency--hot-working-set-benchmarks)) |
+| **Serval v1 Hot Resident RSS & 64T** | `W = 1K..16K`, `1,200` / `1,408 B` | **2.79 / 11.65 MiB** (resident vs. virtual; `GF32`: **2.82 / 17.10 MiB**) | **220.98 / 176.52 GB/s** (`W = 1K, 10%`); `ptr_only`: **246.52 / 206.41** | Demand-paged cold tail (`+0 B` scratch HWM; `~16–32 KiB` `hot_prref` in `dec_ws`); `W = 16K` scales to `19.05 / 18.27 GB/s` (8T spread) |
 | **Serval v2 Sliding-Window (`M2-DEC` & `R4`)** | `W = 128..16,384`, `S = 1,408 B` | **6.97 / 5.75 GB/s** `M2-DEC` (`AVX2+GFNI`: **6.67**; `AVX-512`: **6.44**); **380–691 ns** `R4` emit `p50` | — *(1T focus)* | `R4` emit **`2.71×–11.19×` faster** than fresh Siamese (`1.03–13.12 us`), **`37.68×` tighter `p99`** at `W = 4K` (`1.30` vs `49.05 us`), reaches `W = 8,192` in **`1.60 us`** & `W = 16,384` in **`2.94 us`** ([§5](#5-serval-v2-sub-microsecond-causal-streaming-m2-dec-r4-t32--t64)) |
 | **Serval v2 Tiny-Packet (`T32` & Experimental `T64`)** | `W = 64`, `S = 64 B`, `burst = 1..4` | **120 ns** (`T32`) / **141–160 ns** (`T64`) emit `p50` | — *(1T focus)* | Burst decode **`170–260 ns`** (`T32`, `29.4 KiB` RAM) and **`200–461 ns`** (exact-MDS `GF(2^64)` `T64`, `37.7 KiB` RAM) on `AVX-512+GFNI` (swept across 6 backends down to `Scalar` `1.43–2.88 us`; [§5.3](#53-t32--t64-64-byte-tiny-packet-streaming-w--64-s--64-b-1-core)) |
 | **Serval v2 Multi-Tier UEP (`STREAM_UEP`)** | `W = 128`, `1,200 B` 3-layer live video (`1.25×` cap) | **12.23 GB/s** `SR4` enc · **9.38 GB/s** `Norm-Cauchy` enc | **189.08 GB/s** enc (`16T`) · **30.32 GB/s** SFU relay (`16T`) | Cuts closed-loop video freeze duration **up to `37%`** vs equal-protection `R4` (`13.52 -> 8.55 s/min` on `100 ms / 60 ms RTT`; [§6](#6-serval-v2-unequal-error-protection-stream_uep-for-live-video--sfu-relays)) |
@@ -21,7 +21,7 @@ Every single number in this document and its **4 publication charts** comes dire
 1. [Test Environment, Methodology & Reproducibility](#1-test-environment-methodology--reproducibility)
 2. [Progressive Causal Streaming ("CauchyCaterpillar Mode", 1 Core)](#2-progressive-causal-streaming-cauchycaterpillar-mode-1-core)
 3. [Causal Sliding-Window Streaming vs. Competitors (`Siamese`, `CauchyCaterpillar`, `SWiF-Codec`)](#3-causal-sliding-window-streaming-vs-competitors-siamese-cauchycaterpillar-swif-codec)
-4. [Multi-ISA Scaling, 1–64-Core Threadripper Scaling & Streaming Algorithmic Upgrades](#4-multi-isa-scaling-164-core-threadripper-scaling--streaming-algorithmic-upgrades)
+4. [Multi-ISA Scaling, 1–64-Core Threadripper Scaling & Deep-Window Benchmarks](#4-multi-isa-scaling-164-core-threadripper-scaling--deep-window-benchmarks)
 5. [Serval v2 Sub-Microsecond Causal Streaming (`M2-DEC`, `R4`, `T32` & `T64`)](#5-serval-v2-sub-microsecond-causal-streaming-m2-dec-r4-t32--t64)
 6. [Serval v2 Unequal Error Protection (`STREAM_UEP`) for Live Video & SFU Relays](#6-serval-v2-unequal-error-protection-stream_uep-for-live-video--sfu-relays)
 7. [Candid Engineering Tradeoffs: When to Choose Another Library](#7-candid-engineering-tradeoffs-when-to-choose-another-library)
@@ -114,8 +114,9 @@ cmake -S bench/competitors -B build-competitors -DCMAKE_BUILD_TYPE=Release
 cmake --build build-competitors -j
 ./bench/competitors/scripts/run_all.sh --skip-build
 
-# 4. Regenerate both publication PNG charts in docs/charts/ directly from measured CSVs:
-python3 -B -O -W error::UserWarning bench/scripts/plot_benchmarks.py
+# 4. Regenerate all four publication PNG charts in docs/charts/ directly from measured CSVs:
+python3 -B -W error::UserWarning bench/scripts/plot_benchmarks.py
+python3 -B -W error::UserWarning bench/scripts/plot_uep_benchmarks.py
 ```
 
 ---
@@ -201,7 +202,7 @@ At `25%` repair (`S = 64 KiB`), Serval's encode speedup over Direct `O(W)` SIMD 
 
 ### 3.2 Contiguous Burst Recovery (`E = 32, 256, 1,024`, `S = 1,408 B`, 25% Repair, 1 Core)
 
-Contiguous link fades (Wi-Fi roaming, LEO satellite handover, micro-bursts in datacenter fabrics) drop `E` consecutive packets at once (canonical burst table sourced from [`results/serval_mode2_vs_cauchy.csv`](results/serval_mode2_vs_cauchy.csv) vs. [`results/competitors/mode2_streaming.csv`](results/competitors/mode2_streaming.csv); additional `E = 16` burst rows are archived in [`results/serval_stream_m2_bursts.csv`](results/serval_stream_m2_bursts.csv), and extreme blackouts up to `W = 16,384, E = 16,384` are measured in [§4.4](#44-wide-blackout-per-op-latency--hot-working-set-benchmarks)). `CauchyCaterpillar` stops at `W = 192` and `Siamese` has a hard compile-time cap of `E ≤ 255` simultaneous erasures (`kMaximumLossRecoveryCount = 255`):
+Contiguous link fades (Wi-Fi roaming, LEO satellite handover, micro-bursts in datacenter fabrics) drop `E` consecutive packets at once (canonical burst table sourced from [`results/serval_mode2_vs_cauchy.csv`](results/serval_mode2_vs_cauchy.csv) vs. [`results/competitors/mode2_streaming.csv`](results/competitors/mode2_streaming.csv); additional `E = 16` burst rows are archived in [`results/serval_stream_m2_bursts.csv`](results/serval_stream_m2_bursts.csv), and extreme blackouts up to `W = 16,384, E = 16,384` are measured in [§4.3](#43-wide-blackout-per-op-latency--hot-working-set-benchmarks)). `CauchyCaterpillar` stops at `W = 192` and `Siamese` has a hard compile-time cap of `E ≤ 255` simultaneous erasures (`kMaximumLossRecoveryCount = 255`):
 
 | Burst `E` | `W` | Serval `AVX-512+GFNI` (`Enc/Dec`, `Burst Rec p50`) | Serval `AVX2` (`Enc/Dec`, `Burst Rec p50`) | Siamese (`AVX2`) (`Enc/Dec`, `Burst Rec p50`) | CauchyCaterpillar (`AVX2`) | SWiF-Codec (RFC 8681) |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -219,7 +220,7 @@ Contiguous link fades (Wi-Fi roaming, LEO satellite handover, micro-bursts in da
 
 ---
 
-## 4. Multi-ISA Scaling, 1–64-Core Threadripper Scaling & Streaming Algorithmic Upgrades
+## 4. Multi-ISA Scaling, 1–64-Core Threadripper Scaling & Deep-Window Benchmarks
 
 ### 4.1 Complete 6-ISA SIMD Matrix + Portable C++ `scalar` Backend (1 Core, `Enc / Dec GB/s`)
 
@@ -245,7 +246,7 @@ Runtime CPUID dispatch automatically picks the highest-priority supported x86-64
 | 1,024 | 1,408 B | `r=25.0%_uniform_15` | 0.0610 | 0.0636 | 1 |
 | 1,024 | 1,408 B | `r=25.0%_burst_256` | 0.0434 | 0.0772 | 1 |
 
-> **ARM64 NEON Note:** Serval includes a complete `ARM64 NEON` streaming backend (`CHEETAH_RATELESS_HAS_NEON=1`, compiled to a portable ARMv8.0-A base ASIMD + `vmull_p8` `0x1D` baseline by default, with `-DCHEETAH_RATELESS_NEON_TARGET_SPECIFIC=ON` available for host-specific extensions such as `neoverse-v2` GB300 and `apple-m3`). This benchmark host is `x86_64`, so ARM64 NEON is cross-compile-verified and audited via `tests/audit_isa.py --arm64-obj` (no native ARM64 runtime benchmark record is included here).
+> **ARM64 NEON & Runtime `FEAT_SHA3` Note:** Serval ships a complete `51/51`-slot native `ARM64 NEON` SIMD streaming backend (`CHEETAH_RATELESS_HAS_NEON=1`): baseline translation units compile strictly to portable `ARMv8.0-A` Advanced SIMD + `vmull_p8` `0x1D` (`0` `PMULL64`, `SHA3`, or SVE leaks), while isolated `+sha3` kernel leaves (`EOR3` 3-way XOR) dispatch dynamically at runtime when `FEAT_SHA3` is detected (unified across Apple Silicon, AWS Graviton, and NVIDIA GB300 `neoverse-v2`). This benchmark host is `x86_64`, so ARM64 builds are cross-compiled, QEMU-tested, and ELF-audited via `tests/audit_isa.py` (no native ARM64 timing table is included in this `x86_64` report).
 
 ### 4.2 1 → 8 → 32 → 64-Core Threadripper Scaling (`AVX-512+GFNI` vs. Siamese)
 
@@ -261,7 +262,7 @@ Multi-stream v1 streaming reports both `compact` (contiguous CPUs `0..T-1`) and 
 | **Siamese** (`AVX2`, `copy_staged`) | `compact` | 4.10 / 5.70 | 23.41 / **31.32** | 78.90 / **101.59** | 127.83 / **132.87** |
 | **Siamese** (`AVX2`, `copy_staged`) | `ccd_spread` | *(1T compact)* | 30.14 / 40.98 | 90.58 / **126.16** | *(64T compact)* |
 
-**Dedicated Paired Multi-Core Sweep Across `W = 1,024..16,384` ([`results/next_wave_highlights.csv`](results/next_wave_highlights.csv), `NW-1_M2_Scale`, `Enc / Dec GB/s`):**
+**Dedicated Paired Multi-Core Sweep Across `W = 1,024..16,384` ([`results/next_wave_highlights.csv`](results/next_wave_highlights.csv), `Enc / Dec GB/s`):**
 
 Both codecs run identical isolated traces under identical pinning (`1T = CPU 8 [CCD 1]`, `8T compact = CPUs 8..15`, `8T ccd_spread = 1/CCD` with Core 0 free, `64T = CPUs 0..63`), with `copy_staged` default plus `64T` zero-copy `ptr_only`:
 
@@ -286,24 +287,12 @@ Both codecs run identical isolated traces under identical pinning (`1T = CPU 8 [
 
 At `W = 4,096` (`S = 1,408 B`), Serval sweeps every thread count and placement, beating Siamese on `64T` by **`3.74× / 2.07×`** at `10%` repair (`45.32 / 40.25` vs. `12.11 / 19.40 GB/s`) and **`4.97× / 3.35×`** at `25%` repair (`28.74 / 27.30` vs. `5.79 / 8.14 GB/s`); at `W = 16,384`, Siamese is `unsupported_W` while Serval scales to **`19.05 / 18.27 GB/s`** on `8T ccd_spread` and **`10.95 / 29.82 GB/s`** (`31.14 GB/s` `ptr_only`) on `64T`. At `W = 1,024`, Serval leads encode everywhere (`1.41×–1.77×` on `1,408 B`, peaking at **`220.98 GB/s`** `copy_staged` / **`246.52 GB/s`** `ptr_only` on `64T`) and `8T ccd_spread` decode on `1,408 B` (`45.85` vs. `42.56` at 10%, `23.95` vs. `19.36` at 25%), while Siamese retains the `64T compact` decode lead (`235.87` vs. `176.52 GB/s` at 10%; `102.77` vs. `84.70 GB/s` at 25%). On bulk `64 KiB` (`bench_rateless`), `8T ccd_spread` reaches `18.48 / 13.75 GB/s` vs. `4.53 / 3.75 GB/s` `compact`, directly exposing single-CCD L3/DRAM saturation.
 
-### 4.3 Before vs. After Optimization Gains
-
-Comparing the archived pre-optimization v1 streaming baseline ([`results/baseline_pre_opt/`](results/baseline_pre_opt/), captured when `AVX2+GFNI` was the top ISA, prior to Stage 3b three-route burst compression, global rolling `Q_gamma`, polynomial-domain pacing, hot/cold working-set compaction, and native `AVX-512+GFNI` leaf kernels) against final [`results/serval_mode2_vs_cauchy.csv`](results/serval_mode2_vs_cauchy.csv) (`1 Core, S = 1,408 B`):
-
-| Operating Point | Pre-Opt (`AVX2+GFNI`) | Final (`AVX2+GFNI`) | Same-ISA Speedup | Final (`AVX-512+GFNI`) | Total Speedup |
-|---|---:|---:|---:|---:|---:|
-| `W = 1,024`, 10% rep, `uniform (5%)` | 1.175 GB/s | 4.570 GB/s | **3.89×** | **6.138 GB/s** | **5.22×** |
-| `W = 1,024`, 10% rep, `burst (E = 256)` | 0.381 GB/s | 3.548 GB/s | **9.31×** | **4.868 GB/s** | **12.78×** |
-| `W = 4,096`, 10% rep, `burst (E = 1,024)` | 0.104 GB/s | 1.617 GB/s | **15.52×** | **2.385 GB/s** | **22.89×** |
-| `W = 4,096`, 25% rep, `burst (E = 1,024)` | 0.097 GB/s | 1.595 GB/s | **16.49×** | **2.365 GB/s** | **24.45×** |
-| `W = 16,384`, 10% rep, `uniform (5%)` | 0.191 GB/s | 0.982 GB/s | **5.15×** | **1.652 GB/s** | **8.66×** |
-| `W = 16,384`, 25% rep, `uniform (15%)` | 0.078 GB/s | 0.445 GB/s | **5.73×** | **0.818 GB/s** | **10.54×** |
-
-### 4.4 Wide Blackout, Per-Op Latency & Hot Working-Set Benchmarks
+<a id="44-wide-blackout-per-op-latency--hot-working-set-benchmarks"></a>
+### 4.3 Wide Blackout, Per-Op Latency & Hot Working-Set Benchmarks
 
 Archived from [`results/wave_d_r2_highlights.csv`](results/wave_d_r2_highlights.csv) and [`results/next_wave_highlights.csv`](results/next_wave_highlights.csv) (Release build, hooks OFF, `AVX-512+GFNI`, `100%` `memcmp`-verified):
 
-#### Wide & Full-Window Blackout Recovery (`4B.1 / 4B.2 / 4B.4`, `S = 1,408 B`, `verify_wire_consistency = false`, 1T)
+#### Wide & Full-Window Blackout Recovery (`S = 1,408 B`, `verify_wire_consistency = false`, 1T)
 
 | `W` | Burst `E` | Burst Recovery `p50` | Burst Recovery `p99` | Burst Payload Rate | Stream Decode Goodput |
 |---:|---:|---:|---:|---:|---:|
@@ -316,7 +305,7 @@ Archived from [`results/wave_d_r2_highlights.csv`](results/wave_d_r2_highlights.
 
 Serval recovers an entire **`W = 16,384, E = 16,384`** (`23.1 MB`) contiguous blackout in **`89.58 ms`** (`p50`, bit-exact `verified = 1`).
 
-#### v1 Streaming Encoder Per-Operation Latency Across Small, MTU & Bulk Payloads (`R2-2A-Enc-Surgical`, 1 Core)
+#### v1 Streaming Encoder Per-Operation Latency Across Small, MTU & Bulk Payloads (1 Core)
 
 Selected operating points (`30` of `48` rows; the remaining `18` rows at `S = 1,200 B` and `W = 512` are archived in `results/wave_d_r2_highlights.{json,csv}`):
 
@@ -338,11 +327,11 @@ Selected operating points (`30` of `48` rows; the remaining `18` rows at `S = 1,
 | 64 KiB | 1,024 | 24.04 GB/s | 72.85 / 639.05 us (`3.05 GB/s`) | 52.59 / 505.25 us (`1.69 GB/s`) |
 | 64 KiB | 4,096 | 23.31 GB/s | 180.51 / 1,090 us (`1.69 GB/s`) | 132.32 / 979.94 us (`0.88 GB/s`) |
 
-#### v1 `StreamDecoder` Hot Resident RSS (`NW-1`, `mmap` + `mincore()`, `11/11` Verified)
+#### v1 `StreamDecoder` Hot Resident RSS (`mmap` + `mincore()`, `11/11` Verified)
 
 Contiguous `kHotEqCap = 64` / `kHotPrrefCap = 64` hot persistent-RREF prefixes and bounded `hot_outer` / `kHotUnkCap = 128` transient scratch keep steady-state streaming inside a compact hot working set while leaving the full worst-case blackout cold tail untouched and demand-paged (`+0 B` v1 scratch HWM; `~16–32 KiB` `hot_prref` in `dec_ws`):
 
-| `W` | `S` | Parity Field & Loss | Workspace (`Res / Virt MiB`) | Scratch (`Res / Virt MiB`) | Total (`Res / Virt MiB`) | `% Resident` | RSS Reduction |
+| `W` | `S` | Parity Field & Loss | Workspace (`Res / Virt MiB`) | Scratch (`Res / Virt MiB`) | Total (`Res / Virt MiB`) | `% Resident` | Virt / Res Ratio |
 |---:|---:|---|---:|---:|---:|---:|---:|
 | 1,024 | 1,200 B | `GF16`, 10% rep / 5% drop | 2.74 / 6.36 | 0.05 / 5.29 | **2.79** / 11.65 | 23.97% | **4.17×** |
 | 1,024 | 1,200 B | `GF16`, 25% rep / 15% drop | 2.75 / 6.36 | 0.05 / 5.29 | **2.80** / 11.65 | 24.00% | **4.17×** |
@@ -356,9 +345,9 @@ Contiguous `kHotEqCap = 64` / `kHotPrrefCap = 64` hot persistent-RREF prefixes a
 | 4,096 | 1,408 B | `GF16`, 25% rep / 15% drop | 11.57 / 24.05 | 0.10 / 7.06 | **11.68** / 31.10 | 37.54% | **2.66×** |
 | 16,384 | 1,408 B | `GF16`, 10% rep / 5% drop | 45.36 / 92.33 | 0.25 / 15.82 | **45.61** / 108.15 | 42.17% | **2.37×** |
 
-#### Blocked `+0 B` In-Place Taylor / Lucas-Zeta Basis Conversion (`EXP-7`, `22/22` Verified, 1 Core)
+#### Blocked `+0 B` In-Place Taylor / Lucas-Zeta Basis Conversion (`22/22` Verified, 1 Core)
 
-Shared across the tower polynomial primitives, blocked in-place `c2m` (novel-to-monomial) and `m2c` (monomial-to-novel) basis transforms cut element XORs by `36.84%` at `N = 256` and `50.77%` at `N = 65,536` with SWAR 16-lane leaf kernels and `≥ 64 B` SIMD `xor_buf`:
+Shared across the tower polynomial primitives, blocked in-place `c2m` (novel-to-monomial) and `m2c` (monomial-to-novel) basis transforms use `36.84%` fewer element XORs than unblocked recursive sweeps at `N = 256` (`50.77%` fewer at `N = 65,536`) with SWAR 16-lane leaf kernels and `≥ 64 B` SIMD `xor_buf`:
 
 | Field | `N` | `c2m` `p50` (`M elems/s`) | `m2c` `p50` (`M elems/s`) |
 |---|---:|---:|---:|
@@ -459,9 +448,9 @@ Designed for sub-microsecond VoIP frames, haptics, and industrial/robotic teleme
 
 Throughput and SFU rows in §6.2 were measured on the same idle **64-core AMD Ryzen Threadripper 9980X** (`Zen 5`, `AVX-512+GFNI`, primitive RS `0x11D`, commit `dd8aced3c216`, `100%` `memcmp`-verified on all `Decode` and `SFU_Relay` recovery rows; CSV artifacts under [`simulations/uep_eval/results/`](simulations/uep_eval/results/), plotted via `python3 -B -W error::UserWarning bench/scripts/plot_uep_benchmarks.py`). Deterministic discrete-event live-video playout metrics in §6.1 ([`r4_stage2_full_shootout_summary.csv`](simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv)) are hardware-independent channel simulations verified `100%` bit-exact.
 
-| Live 1080p60 3-Layer Video Protection (`1.25x` Wire Cap) | Multi-ISA 1-Core Encode & 1–16 Core SFU Scaling |
-| :---: | :---: |
-| ![Serval v2 UEP Live Video Protection](docs/charts/serval_uep_video_protection.png) | ![Serval v2 UEP Streaming Throughput](docs/charts/serval_uep_throughput.png) |
+![Serval v2 UEP Live Video Protection](docs/charts/serval_uep_video_protection.png)
+
+![Serval v2 UEP Streaming Throughput](docs/charts/serval_uep_throughput.png)
 
 ### 6.1 1080p60 3-Layer Live Video Playout Under Strict `1.25×` Chronological Wire Cap
 
@@ -520,7 +509,7 @@ No single erasure code dominates every point in the `(W, S, loss, latency, stand
 
 ### Where Serval Excels
 
-- **Medium-to-Wide Causal Sliding Windows (`W = 256..16,384`), Low Hot RSS & Large Contiguous Bursts (`E > 255`):** `CauchyCaterpillar` caps at `W ≤ 192` and `Siamese` caps at `E ≤ 255` (`W ≤ 16,000`). On `AVX-512+GFNI` at `S = 1,408 B`, Serval v1 beats Siamese on **encode, decode, AND emit `p99`** across shared tested windows `W = 1,024` (`5.65 / 6.14 GB/s`, `3.83 us`) and `W = 4,096` (`3.88 / 4.71 GB/s`, `10.10 us`), beats Siamese on `E = 32` bursts on **encode, stream decode goodput, AND median burst recovery latency** (`31 / 113 / 403 us` at `W = 128, 1,024, 4,096`, `1.75×–1.94×` faster recovery; Siamese keeps emit `p99` at `W = 128, E = 32`: `1.032` vs. `1.272 us` [`1.23×`] at `25%` repair and `1.280` vs. `4.274 us` [`3.34×`] at `10%` repair), survives `E = 256` (`331 us`), `E = 1,024` (`2.81 ms`), and full-window `W = 16,384, E = 16,384` blackouts (`89.58 ms`), cuts steady-state decoder hot resident RSS **`2.37×–6.07×`** (`2.79 / 11.65 MiB` at `W = 1,024, 1,200 B` `GF16`), leads `64T` `W = 4,096` by **`3.74×–4.97×`** encode / **`2.07×–3.35×`** decode ([§4.2](#42-1--8--32--64-core-threadripper-scaling-avx-512gfni-vs-siamese)), and runs up to **`35.20×`** faster than Direct `O(W)` SIMD Cauchy at `W = 16,384, 64 KiB`.
+- **Medium-to-Wide Causal Sliding Windows (`W = 256..16,384`), Low Hot RSS & Large Contiguous Bursts (`E > 255`):** `CauchyCaterpillar` caps at `W ≤ 192` and `Siamese` caps at `E ≤ 255` (`W ≤ 16,000`). On `AVX-512+GFNI` at `S = 1,408 B`, Serval v1 beats Siamese on **encode, decode, AND emit `p99`** across shared tested windows `W = 1,024` (`5.65 / 6.14 GB/s`, `3.83 us`) and `W = 4,096` (`3.88 / 4.71 GB/s`, `10.10 us`), beats Siamese on `E = 32` bursts on **encode, stream decode goodput, AND median burst recovery latency** (`31 / 113 / 403 us` at `W = 128, 1,024, 4,096`, `1.75×–1.94×` faster recovery; Siamese keeps emit `p99` at `W = 128, E = 32`: `1.032` vs. `1.272 us` [`1.23×`] at `25%` repair and `1.280` vs. `4.274 us` [`3.34×`] at `10%` repair), survives `E = 256` (`331 us`), `E = 1,024` (`2.81 ms`), and full-window `W = 16,384, E = 16,384` blackouts (`89.58 ms`), holds steady-state decoder hot resident RSS at **`16.5%–42.2%`** of virtual reservation (`2.79 / 11.65 MiB` at `W = 1,024, 1,200 B` `GF16`), leads `64T` `W = 4,096` by **`3.74×–4.97×`** encode / **`2.07×–3.35×`** decode ([§4.2](#42-1--8--32--64-core-threadripper-scaling-avx-512gfni-vs-siamese)), and runs up to **`35.20×`** faster than Direct `O(W)` SIMD Cauchy at `W = 16,384, 64 KiB`.
 - **Sub-Microsecond Causal Streaming (`R4` / `M2-DEC` / `T32` / Experimental `T64`):** Opt-in Serval v2 profiles ([§5](#5-serval-v2-sub-microsecond-causal-streaming-m2-dec-r4-t32--t64), measured directly on primitive RS `0x11D`) deliver **`380–691 ns`** `R4` sliding-window repair emit (`2.71×–11.19×` faster on `AVX-512+GFNI` than fresh `AVX2` Siamese across `W = 128..4,096`, **`2.41×`** faster on matched non-GFNI `AVX2` at `W = 1,024`, `1.60 us` at `W = 8,192`, `2.94 us` at `W = 16,384`), **`6.97 / 5.75 / 4.13 / 2.99 GB/s`** `M2-DEC` decode (`W = 128 / 1,024 / 4,096 / 8,192`; `6.67 GB/s` on `AVX2+GFNI` and `6.44 GB/s` on non-GFNI `AVX-512`), and **`120–160 ns`** emit / **`170–461 ns`** burst decode on `AVX-512+GFNI` for `64 B` VoIP/telemetry tiny packets (`T32` / experimental exact-MDS `GF(2^64)` `T64`) in **`29.4–37.7 KiB`** total RAM.
 - **Multi-Tier Live-Video UEP & High-Density SFU Relays (`STREAM_UEP`):** Protects unpadded, always-tiered variable-length media packets (`0..16,383 B`; pass `HIGH` for uniform protection) in `158–166 KiB` encoder and `383–401 KiB` decoder workspaces (`W = 128`), scaling `SR4` UEP encoding to **`12.38 GB/s` (`1T`) / `189.08 GB/s` (`16T`)** and true decode-to-re-encode SFU relaying to **`30.32 GB/s` (`16T` warm) / `15.27 GB/s` (`16T` cold 512-stream)** while cutting interactive closed-loop video freeze duration by up to **`37%`** vs equal-protection `R4` ([§6](#6-serval-v2-unequal-error-protection-stream_uep-for-live-video--sfu-relays)).
 - **Zero-Dependency C++20 Single Library + `101`-Symbol Pure-Streaming C99 ABI:** Ships Serval v1 + Serval v2 streaming profiles, 8 ISA backends (`AVX-512+GFNI` through `SSSE3`, `ARM64 NEON`, and portable `Scalar`), zero third-party deps, `-fno-exceptions -fno-rtti -fno-lto`, zero hot-path heap allocations, compact wire framings (`6–14 B` `M2-Var`/`M2-R`/`StreamShortFrame`/`StreamRelativeFrame` + `16 B` `CRC-16` `STREAM_UEP`), machine-checked Lean 4 theorems (`proofs/serval_v2_bounds/`), **`101`** C99 ABI exports (`16` common + `67` v1 streaming + `18` unified v2 streaming), and Python / Rust / Go bindings covering both v1 and v2 (`R4`/`R6`/`T32`/`STREAM_UEP`).
@@ -532,7 +521,7 @@ No single erasure code dominates every point in the `(W, S, loss, latency, stand
 | **Fixed-rate block / RAID storage (`K, R` known upfront)** | **`catid/cheetah`** (or `catid/leopard` / `libisal`) | Serval is a pure causal sliding-window **streaming** library. If you protect static files or RAID stripes with fixed `(K, R)`, use a dedicated fixed-rate Reed–Solomon block codec such as `catid/cheetah`. |
 | **Rateless block fountain / file broadcast / RFC 6330** | **`catid/wirehair`** or **`cberner/raptorq`** | Serval no longer ships block-fountain modes. For standalone block-fountain file broadcast or strict IETF RFC 6330 compliance, use `catid/wirehair` or `cberner/raptorq`. |
 | **Small-window (`W ≤ 192`) uniform-loss decode & tiny footprint** | **`catid/CauchyCaterpillar`** | At `W = 128, S = 1,408 B`, CauchyCaterpillar delivers **`9.09 GB/s`** 10%-repair uniform decode (vs. Serval v1 `7.98 GB/s`, `8.05` `ptr_only`) with a minimal footprint (`W ≤ 192`; Serval leads encode `8.12` vs. `5.29 GB/s` and emit `p99` `1.60` vs. `2.38 us`). |
-| **Small-window (`W = 128`), `64 KiB W = 1,024`, or non-GFNI `W = 1,024` uniform decode/jitter, 64T `W = 1,024` compact decode ceiling, or smaller v1 virtual reservation** | **`catid/siamese`** | Siamese leads `W = 128` uniform decode (`9.57 / 6.04 GB/s` vs. Serval v1 `7.98 / 3.98 GB/s` and 25% emit `p99` `1.13` vs. `1.15 us`), `64 KiB, W = 1,024` uniform decode (`3.21` vs. `2.62 GB/s` @ 10%, `1.75` vs. `1.56 GB/s` @ 25%) and emit `p99` (`328.2` vs. `595.8 us` @ 10%, `297.7` vs. `487.2 us` @ 25%), non-GFNI `AVX2` v1 `W = 1,024` (`4.10 / 5.70` vs. Serval v1 `AVX2` `2.43 / 2.83 GB/s`), and 64T compact `W = 1,024` v1 decode (`132.87` vs. `86.11 GB/s`, `1.54×` canonical; `235.87` vs. `176.52 GB/s` paired [§4.2](#42-1--8--32--64-core-threadripper-scaling-avx-512gfni-vs-siamese) — though Serval leads 64T encode `162.93` vs. `127.83 GB/s` canonical / `220.98` vs. `135.09 GB/s` paired, `8T ccd_spread` encode & decode `44.84 / 45.53` vs. `30.14 / 40.98 GB/s`, `AVX-512+GFNI` 1T `S = 1,408 B` at shared tested `W = 1,024, 4,096` on encode, decode, AND emit `p99`, `64T` `W = 4,096` by `3.74×–4.97×` enc / `2.07×–3.35×` dec, and Serval v2 `R4` beats fresh `AVX2` Siamese emit by `2.71×–11.19×` on `AVX-512+GFNI` and `2.41×` on matched non-GFNI `AVX2` at `W = 1,024`), provided bursts never exceed `E = 255`. *(Note: `NW-1` cuts Serval v1's steady-state hot resident RSS to `2.79 MiB` out of `11.65 MiB` virtual at `W = 1,024, 1,200 B` `GF16`, [§4.4](#44-wide-blackout-per-op-latency--hot-working-set-benchmarks).)* |
+| **Small-window (`W = 128`), `64 KiB W = 1,024`, or non-GFNI `W = 1,024` uniform decode/jitter, 64T `W = 1,024` compact decode ceiling, or smaller v1 virtual reservation** | **`catid/siamese`** | Siamese leads `W = 128` uniform decode (`9.57 / 6.04 GB/s` vs. Serval v1 `7.98 / 3.98 GB/s` and 25% emit `p99` `1.13` vs. `1.15 us`), `64 KiB, W = 1,024` uniform decode (`3.21` vs. `2.62 GB/s` @ 10%, `1.75` vs. `1.56 GB/s` @ 25%) and emit `p99` (`328.2` vs. `595.8 us` @ 10%, `297.7` vs. `487.2 us` @ 25%), non-GFNI `AVX2` v1 `W = 1,024` (`4.10 / 5.70` vs. Serval v1 `AVX2` `2.43 / 2.83 GB/s`), and 64T compact `W = 1,024` v1 decode (`132.87` vs. `86.11 GB/s`, `1.54×` canonical; `235.87` vs. `176.52 GB/s` paired [§4.2](#42-1--8--32--64-core-threadripper-scaling-avx-512gfni-vs-siamese) — though Serval leads 64T encode `162.93` vs. `127.83 GB/s` canonical / `220.98` vs. `135.09 GB/s` paired, `8T ccd_spread` encode & decode `44.84 / 45.53` vs. `30.14 / 40.98 GB/s`, `AVX-512+GFNI` 1T `S = 1,408 B` at shared tested `W = 1,024, 4,096` on encode, decode, AND emit `p99`, `64T` `W = 4,096` by `3.74×–4.97×` enc / `2.07×–3.35×` dec, and Serval v2 `R4` beats fresh `AVX2` Siamese emit by `2.71×–11.19×` on `AVX-512+GFNI` and `2.41×` on matched non-GFNI `AVX2` at `W = 1,024`), provided bursts never exceed `E = 255`. *(Note: demand-paged hot/cold layout holds Serval v1's steady-state hot resident RSS at `2.79 MiB` out of `11.65 MiB` virtual at `W = 1,024, 1,200 B` `GF16`, [§4.3](#43-wide-blackout-per-op-latency--hot-working-set-benchmarks).)* |
 | **Pure open-loop 3-layer temporal video without ARQ backchannel** | **Time-paced mini-GOP Expanding-Window RS** | When ARQ/NACK feedback is completely absent on `TL3` hierarchical video (`OPEN_tau50`), spacing mini-GOP EW-RS parities across inter-frame gaps edges causal `STREAM_UEP` by `+0.75..+0.96 pp` `L0` (`47.62%` vs `46.87%`, and `+2.70..+3.51 pp` across held-out `18–45 ms` outages), whereas `STREAM_UEP` leads interactive `100 ms / 60 ms RTT` closed-loop video and `+9.74 pp` deep `IPPP` P-chains ([§6.1](#61-1080p60-3-layer-live-video-playout-under-strict-125-chronological-wire-cap)). |
 | **Strict IETF RFC 8681 wire interoperation** | **`irtf-nwcrg/swif-codec`** | RFC 8681 specifies PRNG-driven RLC equations over `GF(2^8)` / `GF(2)`; Serval's Cantor-tower Cauchy and rolling-periodic `R4`/`T32`/`T64`/`STREAM_UEP` equations are not wire-compatible with RFC 8681. |
 
