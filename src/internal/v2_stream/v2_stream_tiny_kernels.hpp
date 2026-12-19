@@ -50,11 +50,11 @@ namespace serval::v2::stream {
     void stream_m2_eval_cache_##SUFFIX(uint8_t* dst, const uint8_t* cache_base,             \
                                        uint32_t A, uint32_t d,                              \
                                        const uint8_t* c8_vec, const uint16_t* w16_vec,      \
-                                       size_t coded_bytes) noexcept;                        \
+                                       size_t coded_bytes, size_t cache_stride) noexcept;                        \
     void stream_m2_eval_cache_cm_d5_##SUFFIX(uint8_t* dst, const uint8_t* cache_base,       \
                                              uint32_t A, const uint8_t* c8_vec,             \
                                              const uint16_t* w16_vec,                       \
-                                             size_t coded_bytes) noexcept;                  \
+                                             size_t coded_bytes, size_t cache_stride) noexcept;                  \
     void stream_batch_mul_add_gf16_##SUFFIX(uint8_t* const* dsts,                           \
                                             const uint8_t* const* srcs,                     \
                                             const uint16_t* c16s, uint64_t init_mask,       \
@@ -64,7 +64,7 @@ namespace serval::v2::stream {
                                       uint32_t d, size_t coded_bytes) noexcept;             \
     void stream_r4_fold_class_gf8_##SUFFIX(uint8_t* class_base, uint32_t d,                 \
                                            const uint8_t* rho_pows,                         \
-                                           size_t coded_bytes) noexcept;                    \
+                                           size_t coded_bytes, size_t cache_stride) noexcept;                    \
     void stream_r4_add_src_fused_##SUFFIX(uint8_t* raw_p, uint8_t* mom_base,                \
                                           uint8_t* old_delay, uint8_t* new_delay,           \
                                           const uint8_t* data, uint8_t z_s,                 \
@@ -79,7 +79,7 @@ namespace serval::v2::stream {
                                           uint32_t m_mom, const uint8_t* const* srcs,       \
                                           const uint8_t* dst_bins, const uint16_t* c16s,    \
                                           const uint8_t* z8s, uint32_t cnt,                 \
-                                          size_t coded_bytes) noexcept;                     \
+                                          size_t coded_bytes, size_t cache_stride) noexcept;                     \
     void stream_m2_patch_pair_unfolded_##SUFFIX(uint8_t* cache_base, uint8_t* mom_base,     \
                                                 const uint8_t* const* srcs_a,               \
                                                 const uint8_t* const* srcs_b,               \
@@ -88,14 +88,14 @@ namespace serval::v2::stream {
                                                 const uint16_t* c16s_a,                     \
                                                 const uint16_t* c16s_b,                     \
                                                 const uint8_t* z8s, uint32_t pair_cnt,      \
-                                                size_t coded_bytes) noexcept;               \
+                                                size_t coded_bytes, size_t cache_stride) noexcept;               \
     void stream_m2_patch_folded_d5_##SUFFIX(uint8_t* cache_base, uint8_t* mom_base,         \
                                             const uint8_t* rho_pows,                        \
                                             const uint8_t* const* srcs,                     \
                                             const uint8_t* dst_as, const uint8_t* dst_ks,   \
                                             const uint16_t* c16s, const uint8_t* z8s,       \
                                             uint32_t pair_cnt, uint32_t total_cnt,          \
-                                            size_t coded_bytes) noexcept;                   \
+                                            size_t coded_bytes, size_t cache_stride) noexcept;                   \
     void stream_dot_gf32_1dst_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,            \
                                        const uint32_t* coeffs, uint32_t cnt,                \
                                        size_t coded_bytes, bool accumulate) noexcept;       \

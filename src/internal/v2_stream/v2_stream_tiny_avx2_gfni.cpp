@@ -1274,7 +1274,7 @@ void stream_m2_eval_cache_avx2_gfni(uint8_t* dst,
                                     uint32_t d,
                                     const uint8_t* c8_vec,
                                     const uint16_t* w16_vec,
-                                    size_t coded_bytes) noexcept {
+                                    size_t coded_bytes, size_t cache_stride) noexcept {
     if (coded_bytes == 0u || A == 0u) return;
     if (d == 0u) {
         std::memset(dst, 0, coded_bytes);
@@ -1285,7 +1285,7 @@ void stream_m2_eval_cache_avx2_gfni(uint8_t* dst,
         for (uint32_t a0 = 0u; a0 < A; a0 += 64u) {
             const uint32_t n = (A - a0 > 64u) ? 64u : (A - a0);
             for (uint32_t i = 0u; i < n; ++i) {
-                srcs[i] = cache_base + static_cast<size_t>(a0 + i) * coded_bytes;
+                srcs[i] = cache_base + static_cast<size_t>(a0 + i) * cache_stride;
             }
             stream_dot_gf16_1dst_avx2_gfni(dst, srcs, w16_vec + a0, n, coded_bytes, a0 > 0u);
         }
@@ -1293,7 +1293,7 @@ void stream_m2_eval_cache_avx2_gfni(uint8_t* dst,
     }
 
     const size_t half = coded_bytes >> 1u;
-    const size_t stride_A = static_cast<size_t>(A) * coded_bytes;
+    const size_t stride_A = static_cast<size_t>(A) * cache_stride;
     uint8_t* const dst_hi = dst + half;
     const uint32_t d_lim = (d < 8u) ? d : 8u;
 
@@ -1308,7 +1308,7 @@ void stream_m2_eval_cache_avx2_gfni(uint8_t* dst,
         __m256i a0 = _mm256_setzero_si256();
         __m256i a1 = _mm256_setzero_si256();
         for (uint32_t a = 0u; a < A; ++a) {
-            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes;
+            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride;
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
             const __m256i f0 = avx2_gfni_fold_d_ymm(base_a, stride_A, d_lim, c8_v, off);
@@ -1331,7 +1331,7 @@ void stream_m2_eval_cache_avx2_gfni(uint8_t* dst,
     for (; off < half; ++off) {
         uint8_t a0 = 0u, a1 = 0u;
         for (uint32_t a = 0u; a < A; ++a) {
-            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes;
+            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride;
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
             uint8_t f0 = base_a[off];
@@ -1356,14 +1356,14 @@ void stream_m2_eval_cache_cm_d5_avx2_gfni(uint8_t* dst,
                                           uint32_t A,
                                           const uint8_t* c8_vec,
                                           const uint16_t* w16_vec,
-                                          size_t coded_bytes) noexcept {
+                                          size_t coded_bytes, size_t cache_stride) noexcept {
     if (coded_bytes == 0u || A == 0u) return;
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
-    const size_t s1 = coded_bytes;
-    const size_t s2 = coded_bytes * 2u;
-    const size_t s3 = coded_bytes * 3u;
-    const size_t s4 = coded_bytes * 4u;
+    const size_t s1 = cache_stride;
+    const size_t s2 = cache_stride * 2u;
+    const size_t s3 = cache_stride * 3u;
+    const size_t s4 = cache_stride * 4u;
     const bool all_one = (c8_vec[1] == 1u && c8_vec[2] == 1u && c8_vec[3] == 1u && c8_vec[4] == 1u);
 
     const __m256i c8_1 = bcast_mat256(static_cast<uint8_t>(c8_vec[1]));
@@ -1375,7 +1375,7 @@ void stream_m2_eval_cache_cm_d5_avx2_gfni(uint8_t* dst,
     for (uint32_t a = 0u; a < A; ++a) {
         const uint16_t w = w16_vec[a];
         if (w == 0u) continue;
-        const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * coded_bytes;
+        const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * cache_stride;
         const uint8_t b0 = static_cast<uint8_t>(w & 0xFFu);
         const uint8_t b1 = static_cast<uint8_t>(w >> 8u);
         const __m256i vw0 = bcast_mat256(static_cast<uint8_t>(b0));
@@ -1480,8 +1480,8 @@ void stream_m2_eval_cache_cm_d5_avx2_gfni(uint8_t* dst,
             uint8_t f0 = p0[off];
             uint8_t f1 = p0[half + off];
             for (uint32_t k = 1u; k < 5u; ++k) {
-                f0 = static_cast<uint8_t>(f0 ^ avx2_gfni_gf8_mul_rt(p0[k * coded_bytes + off], c8_vec[k]));
-                f1 = static_cast<uint8_t>(f1 ^ avx2_gfni_gf8_mul_rt(p0[k * coded_bytes + half + off], c8_vec[k]));
+                f0 = static_cast<uint8_t>(f0 ^ avx2_gfni_gf8_mul_rt(p0[k * cache_stride + off], c8_vec[k]));
+                f1 = static_cast<uint8_t>(f1 ^ avx2_gfni_gf8_mul_rt(p0[k * cache_stride + half + off], c8_vec[k]));
             }
             const uint8_t m = avx2_gfni_gf8_mul_rt(f0, b0);
             const uint8_t r0 = static_cast<uint8_t>(m ^ avx2_gfni_gf8_mul_rt(f1, kAlpha.a20[b1]));
@@ -1635,16 +1635,16 @@ void stream_r4_add_d_gf8_avx2_gfni(uint8_t* bank_base,
 void stream_r4_fold_class_gf8_avx2_gfni(uint8_t* class_base,
                                         uint32_t d,
                                         const uint8_t* rho_pows,
-                                        size_t coded_bytes) noexcept {
+                                        size_t coded_bytes, size_t cache_stride) noexcept {
     if (d <= 1u || coded_bytes == 0u) return;
     if (d > 8u) d = 8u;
 
     if (d == 5u && ((rho_pows[1] ^ rho_pows[2] ^ rho_pows[3] ^ rho_pows[4]) == 1u)) {
-        uint8_t* const b0 = class_base + 0u * coded_bytes;
-        uint8_t* const b1 = class_base + 1u * coded_bytes;
-        uint8_t* const b2 = class_base + 2u * coded_bytes;
-        uint8_t* const b3 = class_base + 3u * coded_bytes;
-        uint8_t* const b4 = class_base + 4u * coded_bytes;
+        uint8_t* const b0 = class_base + 0u * cache_stride;
+        uint8_t* const b1 = class_base + 1u * cache_stride;
+        uint8_t* const b2 = class_base + 2u * cache_stride;
+        uint8_t* const b3 = class_base + 3u * cache_stride;
+        uint8_t* const b4 = class_base + 4u * cache_stride;
         const uint8_t kA = static_cast<uint8_t>(rho_pows[1] ^ rho_pows[4]);
         const uint8_t kB = rho_pows[2];
         const uint8_t kC = static_cast<uint8_t>(rho_pows[1] ^ rho_pows[2]);
@@ -1696,9 +1696,9 @@ void stream_r4_fold_class_gf8_avx2_gfni(uint8_t* class_base,
     }
 
     if (d == 3u && ((rho_pows[1] ^ rho_pows[2]) == 1u)) {
-        uint8_t* const b0 = class_base + 0u * coded_bytes;
-        uint8_t* const b1 = class_base + 1u * coded_bytes;
-        uint8_t* const b2 = class_base + 2u * coded_bytes;
+        uint8_t* const b0 = class_base + 0u * cache_stride;
+        uint8_t* const b1 = class_base + 1u * cache_stride;
+        uint8_t* const b2 = class_base + 2u * cache_stride;
         const __m256i r1 = bcast_mat256(static_cast<uint8_t>(rho_pows[1]));
         size_t off = 0u;
         for (; off + 32u <= coded_bytes; off += 32u) {
@@ -1732,7 +1732,7 @@ void stream_r4_fold_class_gf8_avx2_gfni(uint8_t* class_base,
         __m256i x[8];
         for (uint32_t k = 0u; k < d; ++k) {
             x[k] = _mm256_loadu_si256(
-                reinterpret_cast<const __m256i*>(class_base + static_cast<size_t>(k) * coded_bytes + off));
+                reinterpret_cast<const __m256i*>(class_base + static_cast<size_t>(k) * cache_stride + off));
         }
         for (uint32_t h = 0u; h < d; ++h) {
             __m256i fh = x[0];
@@ -1743,13 +1743,13 @@ void stream_r4_fold_class_gf8_avx2_gfni(uint8_t* class_base,
                 if (hk >= d) hk -= d;
             }
             _mm256_storeu_si256(
-                reinterpret_cast<__m256i*>(class_base + static_cast<size_t>(h) * coded_bytes + off), fh);
+                reinterpret_cast<__m256i*>(class_base + static_cast<size_t>(h) * cache_stride + off), fh);
         }
     }
     for (; off < coded_bytes; ++off) {
         uint8_t x[8];
         for (uint32_t k = 0u; k < d; ++k) {
-            x[k] = class_base[static_cast<size_t>(k) * coded_bytes + off];
+            x[k] = class_base[static_cast<size_t>(k) * cache_stride + off];
         }
         for (uint32_t h = 0u; h < d; ++h) {
             uint8_t fh = x[0];
@@ -1759,7 +1759,7 @@ void stream_r4_fold_class_gf8_avx2_gfni(uint8_t* class_base,
                 hk += h;
                 if (hk >= d) hk -= d;
             }
-            class_base[static_cast<size_t>(h) * coded_bytes + off] = fh;
+            class_base[static_cast<size_t>(h) * cache_stride + off] = fh;
         }
     }
 }
@@ -1916,18 +1916,21 @@ void stream_m2_rebuild_chunk_avx2_gfni(uint8_t* cache_base,
                                        const uint16_t* c16s,
                                        const uint8_t* z8s,
                                        uint32_t cnt,
-                                       size_t coded_bytes) noexcept {
+                                       size_t coded_bytes, size_t cache_stride) noexcept {
     if (cnt == 0u || coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
 
     if (m_mom == 4u) {
-        uint8_t* const m0 = mom_base + 0u * coded_bytes;
-        uint8_t* const m1 = mom_base + 1u * coded_bytes;
-        uint8_t* const m2 = mom_base + 2u * coded_bytes;
-        uint8_t* const m3 = mom_base + 3u * coded_bytes;
+        uint8_t* const m0 = mom_base + 0u * cache_stride;
+        uint8_t* const m1 = mom_base + 1u * cache_stride;
+        uint8_t* const m2 = mom_base + 2u * cache_stride;
+        uint8_t* const m3 = mom_base + 3u * cache_stride;
+        static constexpr size_t kRebuildStripHalf = 1024u;
+        for (size_t b = 0u; b < half; b += kRebuildStripHalf) {
+        const size_t strip_end = (half - b > kRebuildStripHalf) ? (b + kRebuildStripHalf) : half;
         for (uint32_t i = 0u; i < cnt; ++i) {
             const uint8_t* const src = srcs[i];
-            uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * coded_bytes;
+            uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * cache_stride;
             uint8_t* const bin1 = bin0 + half;
             const uint16_t c16 = c16s[i];
             const uint8_t b0 = static_cast<uint8_t>(c16 & 0xFFu);
@@ -1943,8 +1946,8 @@ void stream_m2_rebuild_chunk_avx2_gfni(uint8_t* cache_base,
             const __m256i vz2 = bcast_mat256(static_cast<uint8_t>(z2));
             const __m256i vz3 = bcast_mat256(static_cast<uint8_t>(z3));
 
-            size_t off = 0u;
-            for (; off + 32u <= half; off += 32u) {
+            size_t off = b;
+            for (; off + 32u <= strip_end; off += 32u) {
                 const size_t off_hi = half + off;
                 const __m256i s0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
                 const __m256i s1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off_hi));
@@ -1968,7 +1971,7 @@ void stream_m2_rebuild_chunk_avx2_gfni(uint8_t* cache_base,
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(m3 + off_hi), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(m3 + off_hi)), gfmul256(s1, vz3)));
                 }
             }
-            for (; off < half; ++off) {
+            for (; off < strip_end; ++off) {
                 const size_t off_hi = half + off;
                 const uint8_t s0 = src[off], s1 = src[off_hi];
                 const uint8_t mc = avx2_gfni_gf8_mul_rt(s0, b0);
@@ -1982,12 +1985,13 @@ void stream_m2_rebuild_chunk_avx2_gfni(uint8_t* cache_base,
                 }
             }
         }
+        }
         return;
     }
 
     for (uint32_t i = 0u; i < cnt; ++i) {
         const uint8_t* const src = srcs[i];
-        uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * coded_bytes;
+        uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * cache_stride;
         uint8_t* const bin1 = bin0 + half;
         const uint16_t c16 = c16s[i];
         const uint8_t b0 = static_cast<uint8_t>(c16 & 0xFFu);
@@ -2025,7 +2029,7 @@ void stream_m2_rebuild_chunk_avx2_gfni(uint8_t* cache_base,
             }
             if (z1 != 0u) {
                 for (uint32_t k = 1u; k < m_mom && k < 6u; ++k) {
-                    uint8_t* const mk_p = mom_base + static_cast<size_t>(k) * coded_bytes;
+                    uint8_t* const mk_p = mom_base + static_cast<size_t>(k) * cache_stride;
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(mk_p + off), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(mk_p + off)), gfmul256(s0, vz[k])));
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(mk_p + off_hi), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(mk_p + off_hi)), gfmul256(s1, vz[k])));
                 }
@@ -2043,7 +2047,7 @@ void stream_m2_rebuild_chunk_avx2_gfni(uint8_t* cache_base,
             }
             if (z1 != 0u) {
                 for (uint32_t k = 1u; k < m_mom && k < 6u; ++k) {
-                    uint8_t* const mk_p = mom_base + static_cast<size_t>(k) * coded_bytes;
+                    uint8_t* const mk_p = mom_base + static_cast<size_t>(k) * cache_stride;
                     mk_p[off] ^= avx2_gfni_gf8_mul_rt(s0, zp_arr[k]);
                     mk_p[off_hi] ^= avx2_gfni_gf8_mul_rt(s1, zp_arr[k]);
                 }
@@ -2066,21 +2070,21 @@ void stream_m2_patch_pair_unfolded_avx2_gfni(uint8_t* cache_base,
                                              const uint16_t* c16s_b,
                                              const uint8_t* z8s,
                                              uint32_t pair_cnt,
-                                             size_t coded_bytes) noexcept {
+                                             size_t coded_bytes, size_t cache_stride) noexcept {
     if (pair_cnt == 0u || coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
 
-    uint8_t* const m0 = mom_base + 0u * coded_bytes;
-    uint8_t* const m1 = mom_base + 1u * coded_bytes;
-    uint8_t* const m2 = mom_base + 2u * coded_bytes;
-    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+    uint8_t* const m0 = mom_base + 0u * cache_stride;
+    uint8_t* const m1 = mom_base + 1u * cache_stride;
+    uint8_t* const m2 = mom_base + 2u * cache_stride;
+    uint8_t* const m3 = mom_base + 3u * cache_stride;
 
     for (uint32_t i = 0u; i < pair_cnt; ++i) {
         const uint8_t* const sa = srcs_a[i];
         const uint8_t* const sb = srcs_b[i];
-        uint8_t* const ba0 = cache_base + static_cast<size_t>(dst_bins_a[i]) * coded_bytes;
+        uint8_t* const ba0 = cache_base + static_cast<size_t>(dst_bins_a[i]) * cache_stride;
         uint8_t* const ba1 = ba0 + half;
-        uint8_t* const bb0 = cache_base + static_cast<size_t>(dst_bins_b[i]) * coded_bytes;
+        uint8_t* const bb0 = cache_base + static_cast<size_t>(dst_bins_b[i]) * cache_stride;
         uint8_t* const bb1 = bb0 + half;
 
         const uint16_t ca = c16s_a[i];
@@ -2226,20 +2230,20 @@ void stream_m2_patch_folded_d5_avx2_gfni(uint8_t* cache_base,
                                          const uint8_t* z8s,
                                          uint32_t pair_cnt,
                                          uint32_t total_cnt,
-                                         size_t coded_bytes) noexcept {
+                                         size_t coded_bytes, size_t cache_stride) noexcept {
     if (total_cnt == 0u || coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
-    uint8_t* const m0 = mom_base + 0u * coded_bytes;
-    uint8_t* const m1 = mom_base + 1u * coded_bytes;
-    uint8_t* const m2 = mom_base + 2u * coded_bytes;
-    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+    uint8_t* const m0 = mom_base + 0u * cache_stride;
+    uint8_t* const m1 = mom_base + 1u * cache_stride;
+    uint8_t* const m2 = mom_base + 2u * cache_stride;
+    uint8_t* const m3 = mom_base + 3u * cache_stride;
 
     const uint32_t pair_end = pair_cnt * 2u;
     for (uint32_t i = 0u; i + 1u < pair_end && i + 1u < total_cnt; i += 2u) {
         const uint8_t* const sa = srcs[i];
         const uint8_t* const sb = srcs[i + 1u];
-        uint8_t* const cba = cache_base + static_cast<size_t>(dst_as[i]) * 5u * coded_bytes;
-        uint8_t* const cbb = cache_base + static_cast<size_t>(dst_as[i + 1u]) * 5u * coded_bytes;
+        uint8_t* const cba = cache_base + static_cast<size_t>(dst_as[i]) * 5u * cache_stride;
+        uint8_t* const cbb = cache_base + static_cast<size_t>(dst_as[i + 1u]) * 5u * cache_stride;
         const uint8_t ka = dst_ks[i];
         const uint8_t kb = dst_ks[i + 1u];
 
@@ -2283,7 +2287,7 @@ void stream_m2_patch_folded_d5_avx2_gfni(uint8_t* cache_base,
                 const __m256i mc = gfmul256(x0, va0);
                 const __m256i t0 = _mm256_xor_si256(mc, gfmul256(x1, va1a));
                 const __m256i t1 = _mm256_xor_si256(mc, gfmul256(_mm256_xor_si256(x0, x1), vas));
-                avx2_gfni_folded5_add_32b(cba, coded_bytes, off, off_hi, t0, t1, ka, rca1, rca2, rca3, rca4);
+                avx2_gfni_folded5_add_32b(cba, cache_stride, off, off_hi, t0, t1, ka, rca1, rca2, rca3, rca4);
             }
             const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sb + off));
             const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sb + off_hi));
@@ -2291,7 +2295,7 @@ void stream_m2_patch_folded_d5_avx2_gfni(uint8_t* cache_base,
                 const __m256i mc = gfmul256(y0, vb0);
                 const __m256i t0 = _mm256_xor_si256(mc, gfmul256(y1, vb1a));
                 const __m256i t1 = _mm256_xor_si256(mc, gfmul256(_mm256_xor_si256(y0, y1), vbs));
-                avx2_gfni_folded5_add_32b(cbb, coded_bytes, off, off_hi, t0, t1, kb, rcb1, rcb2, rcb3, rcb4);
+                avx2_gfni_folded5_add_32b(cbb, cache_stride, off, off_hi, t0, t1, kb, rcb1, rcb2, rcb3, rcb4);
             }
             const __m256i d0 = _mm256_xor_si256(x0, y0);
             const __m256i d1 = _mm256_xor_si256(x1, y1);
@@ -2313,14 +2317,14 @@ void stream_m2_patch_folded_d5_avx2_gfni(uint8_t* cache_base,
                 const uint8_t mc = avx2_gfni_gf8_mul_rt(x0, a_b0);
                 const uint8_t t0 = static_cast<uint8_t>(mc ^ avx2_gfni_gf8_mul_rt(x1, kAlpha.a20[a_b1]));
                 const uint8_t t1 = static_cast<uint8_t>(mc ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(x0 ^ x1), static_cast<uint8_t>(a_b0 ^ a_b1)));
-                avx2_gfni_folded5_add_1b(cba, coded_bytes, off, off_hi, t0, t1, ka, rho_pows);
+                avx2_gfni_folded5_add_1b(cba, cache_stride, off, off_hi, t0, t1, ka, rho_pows);
             }
             const uint8_t y0 = sb[off], y1 = sb[off_hi];
             {
                 const uint8_t mc = avx2_gfni_gf8_mul_rt(y0, b_b0);
                 const uint8_t t0 = static_cast<uint8_t>(mc ^ avx2_gfni_gf8_mul_rt(y1, kAlpha.a20[b_b1]));
                 const uint8_t t1 = static_cast<uint8_t>(mc ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(y0 ^ y1), static_cast<uint8_t>(b_b0 ^ b_b1)));
-                avx2_gfni_folded5_add_1b(cbb, coded_bytes, off, off_hi, t0, t1, kb, rho_pows);
+                avx2_gfni_folded5_add_1b(cbb, cache_stride, off, off_hi, t0, t1, kb, rho_pows);
             }
             const uint8_t d0 = static_cast<uint8_t>(x0 ^ y0);
             const uint8_t d1 = static_cast<uint8_t>(x1 ^ y1);
@@ -2335,7 +2339,7 @@ void stream_m2_patch_folded_d5_avx2_gfni(uint8_t* cache_base,
 
     for (uint32_t i = pair_end; i < total_cnt; ++i) {
         const uint8_t* const src = srcs[i];
-        uint8_t* const cb = cache_base + static_cast<size_t>(dst_as[i]) * 5u * coded_bytes;
+        uint8_t* const cb = cache_base + static_cast<size_t>(dst_as[i]) * 5u * cache_stride;
         const uint8_t k = dst_ks[i];
         const uint16_t c16 = c16s[i];
         const uint8_t b0 = static_cast<uint8_t>(c16 & 0xFFu);
@@ -2364,7 +2368,7 @@ void stream_m2_patch_folded_d5_avx2_gfni(uint8_t* cache_base,
             const __m256i mc = gfmul256(s0, vc0);
             const __m256i t0 = _mm256_xor_si256(mc, gfmul256(s1, vc1a));
             const __m256i t1 = _mm256_xor_si256(mc, gfmul256(_mm256_xor_si256(s0, s1), vcs));
-            avx2_gfni_folded5_add_32b(cb, coded_bytes, off, off_hi, t0, t1, k, rc1, rc2, rc3, rc4);
+            avx2_gfni_folded5_add_32b(cb, cache_stride, off, off_hi, t0, t1, k, rc1, rc2, rc3, rc4);
 
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(m0 + off), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(m0 + off)), s0));
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(m0 + off_hi), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(m0 + off_hi)), s1));
@@ -2383,7 +2387,7 @@ void stream_m2_patch_folded_d5_avx2_gfni(uint8_t* cache_base,
             const uint8_t mc = avx2_gfni_gf8_mul_rt(s0, b0);
             const uint8_t t0 = static_cast<uint8_t>(mc ^ avx2_gfni_gf8_mul_rt(s1, kAlpha.a20[b1]));
             const uint8_t t1 = static_cast<uint8_t>(mc ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(s0 ^ s1), static_cast<uint8_t>(b0 ^ b1)));
-            avx2_gfni_folded5_add_1b(cb, coded_bytes, off, off_hi, t0, t1, k, rho_pows);
+            avx2_gfni_folded5_add_1b(cb, cache_stride, off, off_hi, t0, t1, k, rho_pows);
             m0[off] ^= s0; m0[off_hi] ^= s1;
             if (z1 != 0u) {
                 m1[off] ^= avx2_gfni_gf8_mul_rt(s0, z1); m1[off_hi] ^= avx2_gfni_gf8_mul_rt(s1, z1);

@@ -218,16 +218,18 @@ static inline void dispatch_stream_m2_eval_cache(serval::IsaLevel isa,
                                                  uint8_t* dst, const uint8_t* cache_base,
                                                  uint32_t A, uint32_t d,
                                                  const uint8_t* c8_vec, const uint16_t* w16_vec,
-                                                 size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_CALL(stream_m2_eval_cache, isa, dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes);
+                                                 size_t coded_bytes, size_t cache_stride = 0u) noexcept {
+    if (cache_stride == 0u) cache_stride = coded_bytes;
+    SERVAL_V2_DISPATCH_CALL(stream_m2_eval_cache, isa, dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes, cache_stride);
 }
 
 static inline void dispatch_stream_m2_eval_cache_cm_d5(serval::IsaLevel isa,
                                                        uint8_t* dst, const uint8_t* cache_base,
                                                        uint32_t A, const uint8_t* c8_vec,
                                                        const uint16_t* w16_vec,
-                                                       size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_CALL(stream_m2_eval_cache_cm_d5, isa, dst, cache_base, A, c8_vec, w16_vec, coded_bytes);
+                                                       size_t coded_bytes, size_t cache_stride = 0u) noexcept {
+    if (cache_stride == 0u) cache_stride = coded_bytes;
+    SERVAL_V2_DISPATCH_CALL(stream_m2_eval_cache_cm_d5, isa, dst, cache_base, A, c8_vec, w16_vec, coded_bytes, cache_stride);
 }
 
 static inline void dispatch_stream_batch_mul_add_gf16(serval::IsaLevel isa,
@@ -248,8 +250,9 @@ static inline void dispatch_stream_r4_add_d_gf8(serval::IsaLevel isa,
 static inline void dispatch_stream_r4_fold_class_gf8(serval::IsaLevel isa,
                                                      uint8_t* class_base, uint32_t d,
                                                      const uint8_t* rho_pows,
-                                                     size_t coded_bytes) noexcept {
-    SERVAL_V2_DISPATCH_CALL(stream_r4_fold_class_gf8, isa, class_base, d, rho_pows, coded_bytes);
+                                                     size_t coded_bytes, size_t cache_stride = 0u) noexcept {
+    if (cache_stride == 0u) cache_stride = coded_bytes;
+    SERVAL_V2_DISPATCH_CALL(stream_r4_fold_class_gf8, isa, class_base, d, rho_pows, coded_bytes, cache_stride);
 }
 
 static inline void dispatch_stream_r4_add_src_fused(serval::IsaLevel isa,
@@ -277,9 +280,10 @@ static inline void dispatch_stream_m2_rebuild_chunk(serval::IsaLevel isa,
                                                     uint32_t m_mom, const uint8_t* const* srcs,
                                                     const uint8_t* dst_bins, const uint16_t* c16s,
                                                     const uint8_t* z8s, uint32_t cnt,
-                                                    size_t coded_bytes) noexcept {
+                                                    size_t coded_bytes, size_t cache_stride = 0u) noexcept {
+    if (cache_stride == 0u) cache_stride = coded_bytes;
     SERVAL_V2_DISPATCH_CALL(stream_m2_rebuild_chunk, isa, cache_base, mom_base, m_mom, srcs,
-                            dst_bins, c16s, z8s, cnt, coded_bytes);
+                            dst_bins, c16s, z8s, cnt, coded_bytes, cache_stride);
 }
 
 static inline void dispatch_stream_m2_patch_pair_unfolded(serval::IsaLevel isa,
@@ -291,9 +295,10 @@ static inline void dispatch_stream_m2_patch_pair_unfolded(serval::IsaLevel isa,
                                                           const uint16_t* c16s_a,
                                                           const uint16_t* c16s_b,
                                                           const uint8_t* z8s, uint32_t pair_cnt,
-                                                          size_t coded_bytes) noexcept {
+                                                          size_t coded_bytes, size_t cache_stride = 0u) noexcept {
+    if (cache_stride == 0u) cache_stride = coded_bytes;
     SERVAL_V2_DISPATCH_CALL(stream_m2_patch_pair_unfolded, isa, cache_base, mom_base, srcs_a, srcs_b,
-                            dst_bins_a, dst_bins_b, c16s_a, c16s_b, z8s, pair_cnt, coded_bytes);
+                            dst_bins_a, dst_bins_b, c16s_a, c16s_b, z8s, pair_cnt, coded_bytes, cache_stride);
 }
 
 static inline void dispatch_stream_m2_patch_folded_d5(serval::IsaLevel isa,
@@ -303,9 +308,10 @@ static inline void dispatch_stream_m2_patch_folded_d5(serval::IsaLevel isa,
                                                       const uint8_t* dst_as, const uint8_t* dst_ks,
                                                       const uint16_t* c16s, const uint8_t* z8s,
                                                       uint32_t pair_cnt, uint32_t total_cnt,
-                                                      size_t coded_bytes) noexcept {
+                                                      size_t coded_bytes, size_t cache_stride = 0u) noexcept {
+    if (cache_stride == 0u) cache_stride = coded_bytes;
     SERVAL_V2_DISPATCH_CALL(stream_m2_patch_folded_d5, isa, cache_base, mom_base, rho_pows, srcs,
-                            dst_as, dst_ks, c16s, z8s, pair_cnt, total_cnt, coded_bytes);
+                            dst_as, dst_ks, c16s, z8s, pair_cnt, total_cnt, coded_bytes, cache_stride);
 }
 
 static inline void dispatch_stream_dot_gf32_1dst(serval::IsaLevel isa,

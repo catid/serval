@@ -1498,9 +1498,9 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d5(uint8_t* dst,
                                                                 uint32_t A,
                                                                 const uint8_t* c8_vec,
                                                                 const uint16_t* w16_vec,
-                                                                size_t coded_bytes) noexcept {
+                                                                size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
-    const size_t stride_A = static_cast<size_t>(A) * coded_bytes;
+    const size_t stride_A = static_cast<size_t>(A) * cache_stride;
     const size_t s2 = stride_A * 2u;
     const size_t s3 = stride_A * 3u;
     const size_t s4 = stride_A * 4u;
@@ -1516,7 +1516,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d5(uint8_t* dst,
         __m512i a0_0 = _mm512_setzero_si512(), a1_0 = _mm512_setzero_si512();
         __m512i a0_1 = _mm512_setzero_si512(), a1_1 = _mm512_setzero_si512();
         const uint8_t* p_lo = cache_base + off;
-        for (uint32_t a = 0u; a < A; ++a, p_lo += coded_bytes) {
+        for (uint32_t a = 0u; a < A; ++a, p_lo += cache_stride) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
             const uint8_t* const p_hi = p_lo + half;
@@ -1559,7 +1559,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d5(uint8_t* dst,
         __m512i a0 = _mm512_setzero_si512();
         __m512i a1 = _mm512_setzero_si512();
         const uint8_t* p_lo = cache_base + off;
-        for (uint32_t a = 0u; a < A; ++a, p_lo += coded_bytes) {
+        for (uint32_t a = 0u; a < A; ++a, p_lo += cache_stride) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
             const uint8_t* const p_hi = p_lo + half;
@@ -1585,7 +1585,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d5(uint8_t* dst,
         __m512i a0 = _mm512_setzero_si512();
         __m512i a1 = _mm512_setzero_si512();
         for (uint32_t a = 0u; a < A; ++a) {
-            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes;
+            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride;
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
             const __m512i f0 = avx512_gfni_fold_d_zmm(base_a, stride_A, 5u, c8_vec, off, mk);
@@ -1611,7 +1611,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d1(uint8_t* dst,
                                                                 const uint8_t* cache_base,
                                                                 uint32_t A,
                                                                 const uint16_t* w16_vec,
-                                                                size_t coded_bytes) noexcept {
+                                                                size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
 
@@ -1624,7 +1624,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d1(uint8_t* dst,
         for (uint32_t a = 0u; a < A; ++a) {
             const uint16_t c = w16_vec[a];
             if (c == 0u) continue;
-            const uint8_t* const s0 = cache_base + static_cast<size_t>(a) * coded_bytes + off;
+            const uint8_t* const s0 = cache_base + static_cast<size_t>(a) * cache_stride + off;
             const uint8_t* const s1 = s0 + half;
             if (c == 1u) {
                 a0_0 = _mm512_xor_si512(a0_0, _mm512_loadu_si512(s0 + 0u));
@@ -1683,7 +1683,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d1(uint8_t* dst,
         for (uint32_t a = 0u; a < A; ++a) {
             const uint16_t c = w16_vec[a];
             if (c == 0u) continue;
-            const uint8_t* const s0 = cache_base + static_cast<size_t>(a) * coded_bytes + off;
+            const uint8_t* const s0 = cache_base + static_cast<size_t>(a) * cache_stride + off;
             const uint8_t* const s1 = s0 + half;
             if (c == 1u) {
                 a0_0 = _mm512_xor_si512(a0_0, _mm512_loadu_si512(s0 + 0u));
@@ -1732,7 +1732,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d1(uint8_t* dst,
         for (uint32_t a = 0u; a < A; ++a) {
             const uint16_t c = w16_vec[a];
             if (c == 0u) continue;
-            const uint8_t* const s0 = cache_base + static_cast<size_t>(a) * coded_bytes + off;
+            const uint8_t* const s0 = cache_base + static_cast<size_t>(a) * cache_stride + off;
             const __m512i v0 = _mm512_maskz_loadu_epi8(mk, s0);
             const __m512i v1 = _mm512_maskz_loadu_epi8(mk, s0 + half);
             if (c == 1u) {
@@ -1757,9 +1757,9 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d3(uint8_t* dst,
                                                                 uint32_t A,
                                                                 const uint8_t* c8_vec,
                                                                 const uint16_t* w16_vec,
-                                                                size_t coded_bytes) noexcept {
+                                                                size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
-    const size_t stride_A = static_cast<size_t>(A) * coded_bytes;
+    const size_t stride_A = static_cast<size_t>(A) * cache_stride;
     const size_t s2 = stride_A * 2u;
     uint8_t* const dst_hi = dst + half;
 
@@ -1771,7 +1771,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d3(uint8_t* dst,
         __m512i a0_0 = _mm512_setzero_si512(), a1_0 = _mm512_setzero_si512();
         __m512i a0_1 = _mm512_setzero_si512(), a1_1 = _mm512_setzero_si512();
         const uint8_t* p_lo = cache_base + off;
-        for (uint32_t a = 0u; a < A; ++a, p_lo += coded_bytes) {
+        for (uint32_t a = 0u; a < A; ++a, p_lo += cache_stride) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
             const uint8_t* const p_hi = p_lo + half;
@@ -1813,7 +1813,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d3(uint8_t* dst,
     if (off + 64u <= half) {
         __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
         const uint8_t* p_lo = cache_base + off;
-        for (uint32_t a = 0u; a < A; ++a, p_lo += coded_bytes) {
+        for (uint32_t a = 0u; a < A; ++a, p_lo += cache_stride) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
             const uint8_t* const p_hi = p_lo + half;
@@ -1839,7 +1839,7 @@ static CHEETAH_NOINLINE void avx512_gfni_eval_cache_d3(uint8_t* dst,
         const __mmask64 mk = avx512_gfni_tail_mask(half - off);
         __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
         for (uint32_t a = 0u; a < A; ++a) {
-            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes;
+            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride;
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
             const __m512i f0 = avx512_gfni_fold_d_zmm(base_a, stride_A, 3u, c8_vec, off, mk);
@@ -1866,27 +1866,27 @@ void stream_m2_eval_cache_avx512_gfni(uint8_t* dst,
                                       uint32_t d,
                                       const uint8_t* c8_vec,
                                       const uint16_t* w16_vec,
-                                      size_t coded_bytes) noexcept {
+                                      size_t coded_bytes, size_t cache_stride) noexcept {
     if (coded_bytes == 0u || A == 0u) return;
     if (d == 0u) {
         std::memset(dst, 0, coded_bytes);
         return;
     }
     if (d == 1u) {
-        avx512_gfni_eval_cache_d1(dst, cache_base, A, w16_vec, coded_bytes);
+        avx512_gfni_eval_cache_d1(dst, cache_base, A, w16_vec, coded_bytes, cache_stride);
         return;
     }
     if (d == 3u) {
-        avx512_gfni_eval_cache_d3(dst, cache_base, A, c8_vec, w16_vec, coded_bytes);
+        avx512_gfni_eval_cache_d3(dst, cache_base, A, c8_vec, w16_vec, coded_bytes, cache_stride);
         return;
     }
     if (d == 5u) {
-        avx512_gfni_eval_cache_d5(dst, cache_base, A, c8_vec, w16_vec, coded_bytes);
+        avx512_gfni_eval_cache_d5(dst, cache_base, A, c8_vec, w16_vec, coded_bytes, cache_stride);
         return;
     }
 
     const size_t half = coded_bytes >> 1u;
-    const size_t stride_A = static_cast<size_t>(A) * coded_bytes;
+    const size_t stride_A = static_cast<size_t>(A) * cache_stride;
     uint8_t* const dst_hi = dst + half;
     const uint32_t d_lim = (d < 8u) ? d : 8u;
 
@@ -1896,7 +1896,7 @@ void stream_m2_eval_cache_avx512_gfni(uint8_t* dst,
         __m512i a0 = _mm512_setzero_si512();
         __m512i a1 = _mm512_setzero_si512();
         for (uint32_t a = 0u; a < A; ++a) {
-            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes;
+            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride;
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
             const __m512i f0 = avx512_gfni_fold_d_zmm(base_a, stride_A, d_lim, c8_vec, off, mk);
@@ -1924,14 +1924,14 @@ void stream_m2_eval_cache_cm_d5_avx512_gfni(uint8_t* dst,
                                             uint32_t A,
                                             const uint8_t* c8_vec,
                                             const uint16_t* w16_vec,
-                                            size_t coded_bytes) noexcept {
+                                            size_t coded_bytes, size_t cache_stride) noexcept {
     if (coded_bytes == 0u || A == 0u) return;
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
-    const size_t s1 = coded_bytes;
-    const size_t s2 = coded_bytes * 2u;
-    const size_t s3 = coded_bytes * 3u;
-    const size_t s4 = coded_bytes * 4u;
+    const size_t s1 = cache_stride;
+    const size_t s2 = cache_stride * 2u;
+    const size_t s3 = cache_stride * 3u;
+    const size_t s4 = cache_stride * 4u;
     const bool all_one = (c8_vec[1] == 1u && c8_vec[2] == 1u && c8_vec[3] == 1u && c8_vec[4] == 1u);
 
     const __m512i c8_1 = bcast_mat512(static_cast<uint8_t>(c8_vec[1]));
@@ -1953,7 +1953,7 @@ void stream_m2_eval_cache_cm_d5_avx512_gfni(uint8_t* dst,
             if (w == 0u) continue;
             const uint8_t b0 = static_cast<uint8_t>(w & 0xFFu);
             const uint8_t b1 = static_cast<uint8_t>(w >> 8u);
-            nz_p[nz] = cache_base + static_cast<size_t>(a * 5u) * coded_bytes;
+            nz_p[nz] = cache_base + static_cast<size_t>(a * 5u) * cache_stride;
             nz_b0[nz] = b0;
             nz_b1a[nz] = kAlpha.a20[b1];
             nz_bs[nz] = static_cast<uint8_t>(b0 ^ b1);
@@ -2351,17 +2351,17 @@ void stream_r4_add_d_gf8_avx512_gfni(uint8_t* bank_base,
 void stream_r4_fold_class_gf8_avx512_gfni(uint8_t* class_base,
                                           uint32_t d,
                                           const uint8_t* rho_pows,
-                                          size_t coded_bytes) noexcept {
+                                          size_t coded_bytes, size_t cache_stride) noexcept {
     if (d <= 1u || coded_bytes == 0u) return;
     if (d > 8u) d = 8u;
 
     if (d == 5u && ((rho_pows[1] ^ rho_pows[2] ^ rho_pows[3] ^ rho_pows[4]) == 1u)) {
         // R4-K05: 5-multiply Winograd/Rader 5-point DFT over GF(2^8) (down from 16 vgf2p8affineqb, <=13 ZMMs -> 0 spills!)
-        uint8_t* const b0 = class_base + 0u * coded_bytes;
-        uint8_t* const b1 = class_base + 1u * coded_bytes;
-        uint8_t* const b2 = class_base + 2u * coded_bytes;
-        uint8_t* const b3 = class_base + 3u * coded_bytes;
-        uint8_t* const b4 = class_base + 4u * coded_bytes;
+        uint8_t* const b0 = class_base + 0u * cache_stride;
+        uint8_t* const b1 = class_base + 1u * cache_stride;
+        uint8_t* const b2 = class_base + 2u * cache_stride;
+        uint8_t* const b3 = class_base + 3u * cache_stride;
+        uint8_t* const b4 = class_base + 4u * cache_stride;
         const __m512i mA = bcast_mat512(static_cast<uint8_t>(rho_pows[1] ^ rho_pows[4]));
         const __m512i mB = bcast_mat512(static_cast<uint8_t>(rho_pows[2]));
         const __m512i mC = bcast_mat512(static_cast<uint8_t>(rho_pows[1] ^ rho_pows[2]));
@@ -2414,9 +2414,9 @@ void stream_r4_fold_class_gf8_avx512_gfni(uint8_t* class_base,
 
     if (d == 3u && ((rho_pows[1] ^ rho_pows[2]) == 1u)) {
         // R4-K05: 1-multiply 3-point DFT over GF(4) subset of GF(2^8) (down from 4 vgf2p8affineqb!)
-        uint8_t* const b0 = class_base + 0u * coded_bytes;
-        uint8_t* const b1 = class_base + 1u * coded_bytes;
-        uint8_t* const b2 = class_base + 2u * coded_bytes;
+        uint8_t* const b0 = class_base + 0u * cache_stride;
+        uint8_t* const b1 = class_base + 1u * cache_stride;
+        uint8_t* const b2 = class_base + 2u * cache_stride;
         const __m512i r1 = bcast_mat512(static_cast<uint8_t>(rho_pows[1]));
 
         size_t off = 0u;
@@ -2448,7 +2448,7 @@ void stream_r4_fold_class_gf8_avx512_gfni(uint8_t* class_base,
     for (size_t off = 0u; off < coded_bytes; ++off) {
         uint8_t x[8];
         for (uint32_t k = 0u; k < d; ++k) {
-            x[k] = class_base[static_cast<size_t>(k) * coded_bytes + off];
+            x[k] = class_base[static_cast<size_t>(k) * cache_stride + off];
         }
         for (uint32_t h = 0u; h < d; ++h) {
             uint8_t fh = x[0];
@@ -2458,7 +2458,7 @@ void stream_r4_fold_class_gf8_avx512_gfni(uint8_t* class_base,
                 hk += h;
                 if (hk >= d) hk -= d;
             }
-            class_base[static_cast<size_t>(h) * coded_bytes + off] = fh;
+            class_base[static_cast<size_t>(h) * cache_stride + off] = fh;
         }
     }
 }
@@ -2637,25 +2637,28 @@ void stream_m2_rebuild_chunk_avx512_gfni(uint8_t* cache_base,
                                          const uint16_t* c16s,
                                          const uint8_t* z8s,
                                          uint32_t cnt,
-                                         size_t coded_bytes) noexcept {
+                                         size_t coded_bytes, size_t cache_stride) noexcept {
     if (cnt == 0u || coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
 
     if (m_mom == 4u) {
-        uint8_t* const m0 = mom_base + 0u * coded_bytes;
-        uint8_t* const m1 = mom_base + 1u * coded_bytes;
-        uint8_t* const m2 = mom_base + 2u * coded_bytes;
-        uint8_t* const m3 = mom_base + 3u * coded_bytes;
+        uint8_t* const m0 = mom_base + 0u * cache_stride;
+        uint8_t* const m1 = mom_base + 1u * cache_stride;
+        uint8_t* const m2 = mom_base + 2u * cache_stride;
+        uint8_t* const m3 = mom_base + 3u * cache_stride;
         // 1-pass per-packet fused rebuild: reads each ring packet ONCE (crucial when ring_data is L3-cold!),
         // hoists all GF16/GF8 broadcasts once per packet, and updates L1D-hot moments m0..m3 (0 ZMM spills!).
+        static constexpr size_t kRebuildStripHalf = 1024u;
+        for (size_t b = 0u; b < half; b += kRebuildStripHalf) {
+        const size_t strip_end = (half - b > kRebuildStripHalf) ? (b + kRebuildStripHalf) : half;
         for (uint32_t i = 0u; i < cnt; ++i) {
             if (i + 2u < cnt) {
                 const uint8_t* const ns = srcs[i + 2u];
-                _mm_prefetch(reinterpret_cast<const char*>(ns), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(ns + half), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(ns + b), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(ns + half + b), _MM_HINT_T0);
             }
             const uint8_t* const src = srcs[i];
-            uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * coded_bytes;
+            uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * cache_stride;
             uint8_t* const bin1 = bin0 + half;
             const uint16_t c16 = c16s[i];
             const uint8_t b0 = static_cast<uint8_t>(c16 & 0xFFu);
@@ -2671,8 +2674,8 @@ void stream_m2_rebuild_chunk_avx512_gfni(uint8_t* cache_base,
             const __m512i vz2 = bcast_mat512(static_cast<uint8_t>(z2));
             const __m512i vz3 = bcast_mat512(static_cast<uint8_t>(z3));
 
-            size_t off = 0u;
-            for (; off + 64u <= half; off += 64u) {
+            size_t off = b;
+            for (; off + 64u <= strip_end; off += 64u) {
                 const size_t off_hi = half + off;
                 const __m512i s0 = _mm512_loadu_si512(src + off);
                 const __m512i s1 = _mm512_loadu_si512(src + off_hi);
@@ -2696,8 +2699,8 @@ void stream_m2_rebuild_chunk_avx512_gfni(uint8_t* cache_base,
                     _mm512_storeu_si512(m3 + off_hi, _mm512_xor_si512(_mm512_loadu_si512(m3 + off_hi), gfmul512(s1, vz3)));
                 }
             }
-            if (off < half) {
-                const __mmask64 mk = avx512_gfni_tail_mask(half - off);
+            if (off < strip_end) {
+                const __mmask64 mk = avx512_gfni_tail_mask(strip_end - off);
                 const size_t off_hi = half + off;
                 const __m512i s0 = _mm512_maskz_loadu_epi8(mk, src + off);
                 const __m512i s1 = _mm512_maskz_loadu_epi8(mk, src + off_hi);
@@ -2722,12 +2725,13 @@ void stream_m2_rebuild_chunk_avx512_gfni(uint8_t* cache_base,
                 }
             }
         }
+        }
         return;
     }
 
     for (uint32_t i = 0u; i < cnt; ++i) {
         const uint8_t* const src = srcs[i];
-        uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * coded_bytes;
+        uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * cache_stride;
         uint8_t* const bin1 = bin0 + half;
         const uint16_t c16 = c16s[i];
         const uint8_t b0 = static_cast<uint8_t>(c16 & 0xFFu);
@@ -2762,31 +2766,31 @@ void stream_m2_rebuild_chunk_avx512_gfni(uint8_t* cache_base,
             }
             if (z1 != 0u) {
                 if (m_mom > 1u) {
-                    uint8_t* const m1 = mom_base + 1u * coded_bytes;
+                    uint8_t* const m1 = mom_base + 1u * cache_stride;
                     const __m512i vz = bcast_mat512(static_cast<uint8_t>(z1));
                     _mm512_mask_storeu_epi8(m1 + off, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m1 + off), gfmul512(s0, vz)));
                     _mm512_mask_storeu_epi8(m1 + off_hi, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m1 + off_hi), gfmul512(s1, vz)));
                 }
                 if (m_mom > 2u) {
-                    uint8_t* const m2 = mom_base + 2u * coded_bytes;
+                    uint8_t* const m2 = mom_base + 2u * cache_stride;
                     const __m512i vz = bcast_mat512(static_cast<uint8_t>(z2));
                     _mm512_mask_storeu_epi8(m2 + off, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m2 + off), gfmul512(s0, vz)));
                     _mm512_mask_storeu_epi8(m2 + off_hi, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m2 + off_hi), gfmul512(s1, vz)));
                 }
                 if (m_mom > 3u) {
-                    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+                    uint8_t* const m3 = mom_base + 3u * cache_stride;
                     const __m512i vz = bcast_mat512(static_cast<uint8_t>(z3));
                     _mm512_mask_storeu_epi8(m3 + off, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m3 + off), gfmul512(s0, vz)));
                     _mm512_mask_storeu_epi8(m3 + off_hi, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m3 + off_hi), gfmul512(s1, vz)));
                 }
                 if (m_mom > 4u) {
-                    uint8_t* const m4 = mom_base + 4u * coded_bytes;
+                    uint8_t* const m4 = mom_base + 4u * cache_stride;
                     const __m512i vz = bcast_mat512(static_cast<uint8_t>(z4));
                     _mm512_mask_storeu_epi8(m4 + off, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m4 + off), gfmul512(s0, vz)));
                     _mm512_mask_storeu_epi8(m4 + off_hi, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m4 + off_hi), gfmul512(s1, vz)));
                 }
                 if (m_mom > 5u) {
-                    uint8_t* const m5 = mom_base + 5u * coded_bytes;
+                    uint8_t* const m5 = mom_base + 5u * cache_stride;
                     const __m512i vz = bcast_mat512(static_cast<uint8_t>(z5));
                     _mm512_mask_storeu_epi8(m5 + off, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m5 + off), gfmul512(s0, vz)));
                     _mm512_mask_storeu_epi8(m5 + off_hi, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m5 + off_hi), gfmul512(s1, vz)));
@@ -2810,25 +2814,28 @@ void stream_m2_patch_pair_unfolded_avx512_gfni(uint8_t* cache_base,
                                                const uint16_t* c16s_b,
                                                const uint8_t* z8s,
                                                uint32_t pair_cnt,
-                                               size_t coded_bytes) noexcept {
+                                               size_t coded_bytes, size_t cache_stride) noexcept {
     if (pair_cnt == 0u || coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
 
-    uint8_t* const m0 = mom_base + 0u * coded_bytes;
-    uint8_t* const m1 = mom_base + 1u * coded_bytes;
-    uint8_t* const m2 = mom_base + 2u * coded_bytes;
-    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+    uint8_t* const m0 = mom_base + 0u * cache_stride;
+    uint8_t* const m1 = mom_base + 1u * cache_stride;
+    uint8_t* const m2 = mom_base + 2u * cache_stride;
+    uint8_t* const m3 = mom_base + 3u * cache_stride;
 
+    static constexpr size_t kPatchStripHalf = 1024u;
+    for (size_t b = 0u; b < half; b += kPatchStripHalf) {
+    const size_t strip_end = (half - b > kPatchStripHalf) ? (b + kPatchStripHalf) : half;
     for (uint32_t i = 0u; i < pair_cnt; ++i) {
         if (i + 1u < pair_cnt) {
-            _mm_prefetch(reinterpret_cast<const char*>(srcs_a[i + 1u]), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(srcs_b[i + 1u]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(srcs_a[i + 1u] + b), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(srcs_b[i + 1u] + b), _MM_HINT_T0);
         }
         const uint8_t* const sa = srcs_a[i];
         const uint8_t* const sb = srcs_b[i];
-        uint8_t* const ba0 = cache_base + static_cast<size_t>(dst_bins_a[i]) * coded_bytes;
+        uint8_t* const ba0 = cache_base + static_cast<size_t>(dst_bins_a[i]) * cache_stride;
         uint8_t* const ba1 = ba0 + half;
-        uint8_t* const bb0 = cache_base + static_cast<size_t>(dst_bins_b[i]) * coded_bytes;
+        uint8_t* const bb0 = cache_base + static_cast<size_t>(dst_bins_b[i]) * cache_stride;
         uint8_t* const bb1 = bb0 + half;
 
         const uint16_t ca = c16s_a[i];
@@ -2852,8 +2859,8 @@ void stream_m2_patch_pair_unfolded_avx512_gfni(uint8_t* cache_base,
         const __m512i vz2 = bcast_mat512(static_cast<uint8_t>(z2));
         const __m512i vz3 = bcast_mat512(static_cast<uint8_t>(z3));
 
-        size_t off = 0u;
-        for (; off + 64u <= half; off += 64u) {
+        size_t off = b;
+        for (; off + 64u <= strip_end; off += 64u) {
             const size_t off_hi = half + off;
             const __m512i x0 = _mm512_loadu_si512(sa + off);
             const __m512i x1 = _mm512_loadu_si512(sa + off_hi);
@@ -2888,8 +2895,8 @@ void stream_m2_patch_pair_unfolded_avx512_gfni(uint8_t* cache_base,
                 _mm512_storeu_si512(m3 + off_hi, _mm512_xor_si512(_mm512_loadu_si512(m3 + off_hi), gfmul512(d1, vz3)));
             }
         }
-        if (off < half) {
-            const __mmask64 mk = avx512_gfni_tail_mask(half - off);
+        if (off < strip_end) {
+            const __mmask64 mk = avx512_gfni_tail_mask(strip_end - off);
             const size_t off_hi = half + off;
             const __m512i x0 = _mm512_maskz_loadu_epi8(mk, sa + off);
             const __m512i x1 = _mm512_maskz_loadu_epi8(mk, sa + off_hi);
@@ -2924,6 +2931,7 @@ void stream_m2_patch_pair_unfolded_avx512_gfni(uint8_t* cache_base,
                 _mm512_mask_storeu_epi8(m3 + off_hi, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m3 + off_hi), gfmul512(d1, vz3)));
             }
         }
+    }
     }
 }
 
@@ -3000,13 +3008,13 @@ static CHEETAH_NOINLINE void avx512_gfni_patch_folded_d5_one(
     uint8_t k,
     uint16_t c16,
     uint8_t z1,
-    size_t coded_bytes) noexcept {
+    size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
-    uint8_t* const cb = cache_base + static_cast<size_t>(a) * 5u * coded_bytes;
-    uint8_t* const m0 = mom_base + 0u * coded_bytes;
-    uint8_t* const m1 = mom_base + 1u * coded_bytes;
-    uint8_t* const m2 = mom_base + 2u * coded_bytes;
-    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+    uint8_t* const cb = cache_base + static_cast<size_t>(a) * 5u * cache_stride;
+    uint8_t* const m0 = mom_base + 0u * cache_stride;
+    uint8_t* const m1 = mom_base + 1u * cache_stride;
+    uint8_t* const m2 = mom_base + 2u * cache_stride;
+    uint8_t* const m3 = mom_base + 3u * cache_stride;
 
     const uint8_t b0 = static_cast<uint8_t>(c16 & 0xFFu);
     const uint8_t b1 = static_cast<uint8_t>(c16 >> 8u);
@@ -3033,7 +3041,7 @@ static CHEETAH_NOINLINE void avx512_gfni_patch_folded_d5_one(
         const __m512i mc = gfmul512(s0, vc0);
         const __m512i t0 = _mm512_xor_si512(mc, gfmul512(s1, vc1a));
         const __m512i t1 = _mm512_xor_si512(mc, gfmul512(_mm512_xor_si512(s0, s1), vcs));
-        avx512_gfni_folded5_add_full(cb, coded_bytes, off, off_hi, t0, t1, k, rc1, rc2, rc3, rc4);
+        avx512_gfni_folded5_add_full(cb, cache_stride, off, off_hi, t0, t1, k, rc1, rc2, rc3, rc4);
 
         _mm512_storeu_si512(m0 + off, _mm512_xor_si512(_mm512_loadu_si512(m0 + off), s0));
         _mm512_storeu_si512(m0 + off_hi, _mm512_xor_si512(_mm512_loadu_si512(m0 + off_hi), s1));
@@ -3054,7 +3062,7 @@ static CHEETAH_NOINLINE void avx512_gfni_patch_folded_d5_one(
         const __m512i mc = gfmul512(s0, vc0);
         const __m512i t0 = _mm512_xor_si512(mc, gfmul512(s1, vc1a));
         const __m512i t1 = _mm512_xor_si512(mc, gfmul512(_mm512_xor_si512(s0, s1), vcs));
-        avx512_gfni_folded5_add_tail(cb, coded_bytes, off, off_hi, mk, t0, t1, k, rc1, rc2, rc3, rc4);
+        avx512_gfni_folded5_add_tail(cb, cache_stride, off, off_hi, mk, t0, t1, k, rc1, rc2, rc3, rc4);
 
         _mm512_mask_storeu_epi8(m0 + off, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m0 + off), s0));
         _mm512_mask_storeu_epi8(m0 + off_hi, mk, _mm512_xor_si512(_mm512_maskz_loadu_epi8(mk, m0 + off_hi), s1));
@@ -3078,14 +3086,14 @@ static CHEETAH_NOINLINE void avx512_gfni_patch_folded_d5_pair(
     uint8_t aa, uint8_t ka, uint16_t ca,
     uint8_t ab, uint8_t kb, uint16_t cb_val,
     uint8_t z1,
-    size_t coded_bytes) noexcept {
+    size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
-    uint8_t* const cba = cache_base + static_cast<size_t>(aa) * 5u * coded_bytes;
-    uint8_t* const cbb = cache_base + static_cast<size_t>(ab) * 5u * coded_bytes;
-    uint8_t* const m0 = mom_base + 0u * coded_bytes;
-    uint8_t* const m1 = mom_base + 1u * coded_bytes;
-    uint8_t* const m2 = mom_base + 2u * coded_bytes;
-    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+    uint8_t* const cba = cache_base + static_cast<size_t>(aa) * 5u * cache_stride;
+    uint8_t* const cbb = cache_base + static_cast<size_t>(ab) * 5u * cache_stride;
+    uint8_t* const m0 = mom_base + 0u * cache_stride;
+    uint8_t* const m1 = mom_base + 1u * cache_stride;
+    uint8_t* const m2 = mom_base + 2u * cache_stride;
+    uint8_t* const m3 = mom_base + 3u * cache_stride;
 
     const uint8_t a_b0 = static_cast<uint8_t>(ca & 0xFFu);
     const uint8_t a_b1 = static_cast<uint8_t>(ca >> 8u);
@@ -3124,7 +3132,7 @@ static CHEETAH_NOINLINE void avx512_gfni_patch_folded_d5_pair(
             const __m512i mc = gfmul512(x0, va0);
             const __m512i t0 = _mm512_xor_si512(mc, gfmul512(x1, va1a));
             const __m512i t1 = _mm512_xor_si512(mc, gfmul512(_mm512_xor_si512(x0, x1), vas));
-            avx512_gfni_folded5_add_full(cba, coded_bytes, off, off_hi, t0, t1, ka, rca1, rca2, rca3, rca4);
+            avx512_gfni_folded5_add_full(cba, cache_stride, off, off_hi, t0, t1, ka, rca1, rca2, rca3, rca4);
         }
         const __m512i y0 = _mm512_loadu_si512(sb + off);
         const __m512i y1 = _mm512_loadu_si512(sb + off_hi);
@@ -3132,7 +3140,7 @@ static CHEETAH_NOINLINE void avx512_gfni_patch_folded_d5_pair(
             const __m512i mc = gfmul512(y0, vb0);
             const __m512i t0 = _mm512_xor_si512(mc, gfmul512(y1, vb1a));
             const __m512i t1 = _mm512_xor_si512(mc, gfmul512(_mm512_xor_si512(y0, y1), vbs));
-            avx512_gfni_folded5_add_full(cbb, coded_bytes, off, off_hi, t0, t1, kb, rcb1, rcb2, rcb3, rcb4);
+            avx512_gfni_folded5_add_full(cbb, cache_stride, off, off_hi, t0, t1, kb, rcb1, rcb2, rcb3, rcb4);
         }
         const __m512i d0 = _mm512_xor_si512(x0, y0);
         const __m512i d1 = _mm512_xor_si512(x1, y1);
@@ -3156,7 +3164,7 @@ static CHEETAH_NOINLINE void avx512_gfni_patch_folded_d5_pair(
             const __m512i mc = gfmul512(x0, va0);
             const __m512i t0 = _mm512_xor_si512(mc, gfmul512(x1, va1a));
             const __m512i t1 = _mm512_xor_si512(mc, gfmul512(_mm512_xor_si512(x0, x1), vas));
-            avx512_gfni_folded5_add_tail(cba, coded_bytes, off, off_hi, mk, t0, t1, ka, rca1, rca2, rca3, rca4);
+            avx512_gfni_folded5_add_tail(cba, cache_stride, off, off_hi, mk, t0, t1, ka, rca1, rca2, rca3, rca4);
         }
         const __m512i y0 = _mm512_maskz_loadu_epi8(mk, sb + off);
         const __m512i y1 = _mm512_maskz_loadu_epi8(mk, sb + off_hi);
@@ -3164,7 +3172,7 @@ static CHEETAH_NOINLINE void avx512_gfni_patch_folded_d5_pair(
             const __m512i mc = gfmul512(y0, vb0);
             const __m512i t0 = _mm512_xor_si512(mc, gfmul512(y1, vb1a));
             const __m512i t1 = _mm512_xor_si512(mc, gfmul512(_mm512_xor_si512(y0, y1), vbs));
-            avx512_gfni_folded5_add_tail(cbb, coded_bytes, off, off_hi, mk, t0, t1, kb, rcb1, rcb2, rcb3, rcb4);
+            avx512_gfni_folded5_add_tail(cbb, cache_stride, off, off_hi, mk, t0, t1, kb, rcb1, rcb2, rcb3, rcb4);
         }
         const __m512i d0 = _mm512_xor_si512(x0, y0);
         const __m512i d1 = _mm512_xor_si512(x1, y1);
@@ -3191,7 +3199,7 @@ void stream_m2_patch_folded_d5_avx512_gfni(uint8_t* cache_base,
                                            const uint8_t* z8s,
                                            uint32_t pair_cnt,
                                            uint32_t total_cnt,
-                                           size_t coded_bytes) noexcept {
+                                           size_t coded_bytes, size_t cache_stride) noexcept {
     if (total_cnt == 0u || coded_bytes == 0u) return;
     const uint32_t pair_end = pair_cnt * 2u;
     for (uint32_t i = 0u; i + 1u < pair_end && i + 1u < total_cnt; i += 2u) {
@@ -3203,7 +3211,7 @@ void stream_m2_patch_folded_d5_avx512_gfni(uint8_t* cache_base,
                                          srcs[i], srcs[i + 1u],
                                          dst_as[i], dst_ks[i], c16s[i],
                                          dst_as[i + 1u], dst_ks[i + 1u], c16s[i + 1u],
-                                         z8s[i], coded_bytes);
+                                         z8s[i], coded_bytes, cache_stride);
     }
     for (uint32_t i = pair_end; i < total_cnt; ++i) {
         if (i + 1u < total_cnt) {
@@ -3211,7 +3219,7 @@ void stream_m2_patch_folded_d5_avx512_gfni(uint8_t* cache_base,
         }
         avx512_gfni_patch_folded_d5_one(cache_base, mom_base, rho_pows,
                                         srcs[i], dst_as[i], dst_ks[i], c16s[i],
-                                        z8s[i], coded_bytes);
+                                        z8s[i], coded_bytes, cache_stride);
     }
 }
 

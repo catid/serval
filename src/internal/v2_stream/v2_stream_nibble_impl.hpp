@@ -1356,7 +1356,7 @@ static inline void impl_stream_dot_gf16_1dst(uint8_t* dst, const uint8_t* const*
 template <typename Ops>
 static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d1(uint8_t* dst, const uint8_t* cache_base,
                                                           uint32_t A, const uint16_t* w16_vec,
-                                                          size_t coded_bytes) noexcept {
+                                                          size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
     static constexpr size_t kSlab =
@@ -1373,7 +1373,7 @@ static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d1(uint8_t* dst, const ui
             for (uint32_t a = 0u; a < A; ++a) {
                 const uint16_t w = w16_vec[a];
                 if (w == 0u) continue;
-                const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes + sl;
+                const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride + sl;
                 if (w == 1u) {
                     if (acc_cur) {
                         vec_xor_range<Ops>(d0, base_a, sl_len);
@@ -1425,7 +1425,7 @@ static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d1(uint8_t* dst, const ui
         for (uint32_t a = 0u; a < A; ++a) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
-            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes + sl;
+            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride + sl;
             vec_mul_gf16_c16_range<Ops>(dst + sl, dst_hi + sl, base_a, base_a + half, w, sl_len, acc_cur);
             acc_cur = true;
         }
@@ -1440,19 +1440,19 @@ template <typename Ops>
 static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_base,
                                              uint32_t A, uint32_t d,
                                              const uint8_t* c8_vec, const uint16_t* w16_vec,
-                                             size_t coded_bytes) noexcept {
+                                             size_t coded_bytes, size_t cache_stride) noexcept {
     if (coded_bytes == 0u || A == 0u) return;
     if (d == 0u) {
         std::memset(dst, 0, coded_bytes);
         return;
     }
     if (d == 1u) {
-        impl_stream_m2_eval_cache_d1<Ops>(dst, cache_base, A, w16_vec, coded_bytes);
+        impl_stream_m2_eval_cache_d1<Ops>(dst, cache_base, A, w16_vec, coded_bytes, cache_stride);
         return;
     }
 
     const size_t half = coded_bytes >> 1u;
-    const size_t stride_A = static_cast<size_t>(A) * coded_bytes;
+    const size_t stride_A = static_cast<size_t>(A) * cache_stride;
     uint8_t* const dst_hi = dst + half;
     const uint32_t d_lim = (d < 8u) ? d : 8u;
 
@@ -1475,7 +1475,7 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
                 for (uint32_t a = 0u; a < A; ++a) {
                     const uint16_t w = w16_vec[a];
                     if (w == 0u) continue;
-                    const uint8_t* const p0 = cache_base + static_cast<size_t>(a) * coded_bytes + sl;
+                    const uint8_t* const p0 = cache_base + static_cast<size_t>(a) * cache_stride + sl;
                     const uint8_t* const p0h = p0 + half;
                     const bool acc_a = acc_cur;
                     acc_cur = true;
@@ -1606,7 +1606,7 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
                         const uint16_t w = w16_vec[a];
                         if (w == 0u) continue;
                         const uint8_t* const p0 =
-                            cache_base + static_cast<size_t>(a) * coded_bytes + sl;
+                            cache_base + static_cast<size_t>(a) * cache_stride + sl;
                         const uint8_t* const p0h = p0 + half;
                         const bool acc_a = acc_cur;
                         acc_cur = true;
@@ -1760,7 +1760,7 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
         for (uint32_t a = 0u; a < A; ++a) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
-            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes + sl;
+            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride + sl;
             std::memcpy(fold_lo, base_a, sl_len);
             std::memcpy(fold_hi, base_a + half, sl_len);
             for (uint32_t k = 1u; k < d_lim; ++k) {
@@ -1783,14 +1783,14 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
 template <typename Ops, bool Accumulate>
 static CHEETAH_NOINLINE void m2_eval_cache_cm_d5_class_general(
     uint8_t* d0, uint8_t* d1,
-    const uint8_t* p0, size_t half, size_t coded_bytes,
+    const uint8_t* p0, size_t half, size_t cache_stride,
     const uint8_t* c8_vec, uint16_t w, size_t sl_len) noexcept {
     // 32-reg ISAs (AVX-512, NEON): single-class fused d=5 fold+scale (14 hoisted LUT regs -> 0 spills!).
     using V = typename Ops::Vec;
-    const size_t s1 = coded_bytes;
-    const size_t s2 = coded_bytes * 2u;
-    const size_t s3 = coded_bytes * 3u;
-    const size_t s4 = coded_bytes * 4u;
+    const size_t s1 = cache_stride;
+    const size_t s2 = cache_stride * 2u;
+    const size_t s3 = cache_stride * 3u;
+    const size_t s4 = cache_stride * 4u;
     const uint8_t* const p0h = p0 + half;
     const auto lc1 = lut_of<Ops>(c8_vec[1]);
     const auto lc2 = lut_of<Ops>(c8_vec[2]);
@@ -1861,8 +1861,8 @@ static CHEETAH_NOINLINE void m2_eval_cache_cm_d5_class_general(
         for (; off < sl_len; ++off) {
             uint8_t f0 = p0[off], f1 = p0h[off];
             for (uint32_t k = 1u; k < 5u; ++k) {
-                f0 = static_cast<uint8_t>(f0 ^ gf8_mul_rt(p0[k * coded_bytes + off], c8_vec[k]));
-                f1 = static_cast<uint8_t>(f1 ^ gf8_mul_rt(p0h[k * coded_bytes + off], c8_vec[k]));
+                f0 = static_cast<uint8_t>(f0 ^ gf8_mul_rt(p0[k * cache_stride + off], c8_vec[k]));
+                f1 = static_cast<uint8_t>(f1 ^ gf8_mul_rt(p0h[k * cache_stride + off], c8_vec[k]));
             }
             const uint8_t m = gf8_mul_rt(f0, b0);
             const uint8_t r0 = static_cast<uint8_t>(m ^ gf8_mul_rt(f1, kNibble.a20[b1]));
@@ -1881,7 +1881,7 @@ static CHEETAH_NOINLINE void m2_eval_cache_cm_d5_class_general(
 template <typename Ops>
 static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_cm_d5_large_general(
     uint8_t* dst, const uint8_t* cache_base, uint32_t A,
-    const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes) noexcept {
+    const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
     static constexpr size_t kSlab =
@@ -1894,11 +1894,11 @@ static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_cm_d5_large_general(
         for (uint32_t a = 0u; a < A; ++a) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
-            const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * coded_bytes + sl;
+            const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * cache_stride + sl;
             if (acc_cur) {
-                m2_eval_cache_cm_d5_class_general<Ops, true>(d0, d1, p0, half, coded_bytes, c8_vec, w, sl_len);
+                m2_eval_cache_cm_d5_class_general<Ops, true>(d0, d1, p0, half, cache_stride, c8_vec, w, sl_len);
             } else {
-                m2_eval_cache_cm_d5_class_general<Ops, false>(d0, d1, p0, half, coded_bytes, c8_vec, w, sl_len);
+                m2_eval_cache_cm_d5_class_general<Ops, false>(d0, d1, p0, half, cache_stride, c8_vec, w, sl_len);
                 acc_cur = true;
             }
         }
@@ -1909,7 +1909,7 @@ template <typename Ops>
 static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* cache_base,
                                                    uint32_t A, const uint8_t* c8_vec,
                                                    const uint16_t* w16_vec,
-                                                   size_t coded_bytes) noexcept {
+                                                   size_t coded_bytes, size_t cache_stride) noexcept {
     if (coded_bytes == 0u || A == 0u) return;
     bool any_nz = false;
     for (uint32_t a = 0u; a < A; ++a) {
@@ -1924,10 +1924,10 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
     }
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
-    const size_t s1 = coded_bytes;
-    const size_t s2 = coded_bytes * 2u;
-    const size_t s3 = coded_bytes * 3u;
-    const size_t s4 = coded_bytes * 4u;
+    const size_t s1 = cache_stride;
+    const size_t s2 = cache_stride * 2u;
+    const size_t s3 = cache_stride * 3u;
+    const size_t s4 = cache_stride * 4u;
     const bool all_one = (c8_vec[1] == 1u && c8_vec[2] == 1u && c8_vec[3] == 1u && c8_vec[4] == 1u);
     using V = typename Ops::Vec;
 
@@ -1943,7 +1943,7 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
             for (uint32_t a = 0u; a < A; ++a) {
                 const uint16_t w = w16_vec[a];
                 if (w == 0u) continue;
-                const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * coded_bytes + sl;
+                const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * cache_stride + sl;
                 const uint8_t* const p0h = p0 + half;
                 const bool acc_a = acc_cur;
                 acc_cur = true;
@@ -2016,7 +2016,7 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
     }
 
     if constexpr (Ops::kLargeRegFile) {
-        impl_stream_m2_eval_cache_cm_d5_large_general<Ops>(dst, cache_base, A, c8_vec, w16_vec, coded_bytes);
+        impl_stream_m2_eval_cache_cm_d5_large_general<Ops>(dst, cache_base, A, c8_vec, w16_vec, coded_bytes, cache_stride);
         return;
     }
 
@@ -2034,7 +2034,7 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
         for (uint32_t a = 0u; a < A; ++a) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
-            const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * coded_bytes + sl;
+            const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * cache_stride + sl;
             const uint8_t* const p0h = p0 + half;
             {
                 const auto lc1 = lut_streamed_of<Ops>(c8_vec[1]);
@@ -2062,8 +2062,8 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
                 for (; off < sl_len; ++off) {
                     uint8_t f0 = p0[off], f1 = p0h[off];
                     for (uint32_t k = 1u; k < 5u; ++k) {
-                        f0 = static_cast<uint8_t>(f0 ^ gf8_mul_rt(p0[k * coded_bytes + off], c8_vec[k]));
-                        f1 = static_cast<uint8_t>(f1 ^ gf8_mul_rt(p0h[k * coded_bytes + off], c8_vec[k]));
+                        f0 = static_cast<uint8_t>(f0 ^ gf8_mul_rt(p0[k * cache_stride + off], c8_vec[k]));
+                        f1 = static_cast<uint8_t>(f1 ^ gf8_mul_rt(p0h[k * cache_stride + off], c8_vec[k]));
                     }
                     fold_lo[off] = f0;
                     fold_hi[off] = f1;
@@ -2233,18 +2233,18 @@ static inline void impl_stream_r4_add_d_gf8(uint8_t* bank_base, const uint8_t* s
 template <typename Ops>
 static CHEETAH_NOINLINE void impl_stream_r4_fold_class_gf8_generic(uint8_t* class_base, uint32_t d_lim,
                                                                    const uint8_t* rho_pows,
-                                                                   size_t coded_bytes) noexcept {
+                                                                   size_t coded_bytes, size_t cache_stride) noexcept {
     using V = typename Ops::Vec;
     size_t off = 0u;
     for (; off + Ops::kW <= coded_bytes; off += Ops::kW) {
         const V x0 = Ops::loadu(class_base + off);
-        const V x1 = (d_lim > 1u) ? Ops::loadu(class_base + 1u * coded_bytes + off) : Ops::zero();
-        const V x2 = (d_lim > 2u) ? Ops::loadu(class_base + 2u * coded_bytes + off) : Ops::zero();
-        const V x3 = (d_lim > 3u) ? Ops::loadu(class_base + 3u * coded_bytes + off) : Ops::zero();
-        const V x4 = (d_lim > 4u) ? Ops::loadu(class_base + 4u * coded_bytes + off) : Ops::zero();
-        const V x5 = (d_lim > 5u) ? Ops::loadu(class_base + 5u * coded_bytes + off) : Ops::zero();
-        const V x6 = (d_lim > 6u) ? Ops::loadu(class_base + 6u * coded_bytes + off) : Ops::zero();
-        const V x7 = (d_lim > 7u) ? Ops::loadu(class_base + 7u * coded_bytes + off) : Ops::zero();
+        const V x1 = (d_lim > 1u) ? Ops::loadu(class_base + 1u * cache_stride + off) : Ops::zero();
+        const V x2 = (d_lim > 2u) ? Ops::loadu(class_base + 2u * cache_stride + off) : Ops::zero();
+        const V x3 = (d_lim > 3u) ? Ops::loadu(class_base + 3u * cache_stride + off) : Ops::zero();
+        const V x4 = (d_lim > 4u) ? Ops::loadu(class_base + 4u * cache_stride + off) : Ops::zero();
+        const V x5 = (d_lim > 5u) ? Ops::loadu(class_base + 5u * cache_stride + off) : Ops::zero();
+        const V x6 = (d_lim > 6u) ? Ops::loadu(class_base + 6u * cache_stride + off) : Ops::zero();
+        const V x7 = (d_lim > 7u) ? Ops::loadu(class_base + 7u * cache_stride + off) : Ops::zero();
         for (uint32_t h = 0u; h < d_lim; ++h) {
             V fh = x0;
             uint32_t hk = h;
@@ -2261,12 +2261,12 @@ static CHEETAH_NOINLINE void impl_stream_r4_fold_class_gf8_generic(uint8_t* clas
             if (d_lim > 5u) step(x5);
             if (d_lim > 6u) step(x6);
             if (d_lim > 7u) step(x7);
-            Ops::storeu(class_base + static_cast<size_t>(h) * coded_bytes + off, fh);
+            Ops::storeu(class_base + static_cast<size_t>(h) * cache_stride + off, fh);
         }
     }
     for (; off < coded_bytes; ++off) {
         uint8_t x[8];
-        for (uint32_t k = 0u; k < d_lim; ++k) x[k] = class_base[static_cast<size_t>(k) * coded_bytes + off];
+        for (uint32_t k = 0u; k < d_lim; ++k) x[k] = class_base[static_cast<size_t>(k) * cache_stride + off];
         for (uint32_t h = 0u; h < d_lim; ++h) {
             uint8_t fh = x[0];
             uint32_t hk = h;
@@ -2275,7 +2275,7 @@ static CHEETAH_NOINLINE void impl_stream_r4_fold_class_gf8_generic(uint8_t* clas
                 hk += h;
                 if (hk >= d_lim) hk -= d_lim;
             }
-            class_base[static_cast<size_t>(h) * coded_bytes + off] = fh;
+            class_base[static_cast<size_t>(h) * cache_stride + off] = fh;
         }
     }
 }
@@ -2283,7 +2283,7 @@ static CHEETAH_NOINLINE void impl_stream_r4_fold_class_gf8_generic(uint8_t* clas
 template <typename Ops>
 static inline void impl_stream_r4_fold_class_gf8(uint8_t* class_base, uint32_t d,
                                                  const uint8_t* rho_pows,
-                                                 size_t coded_bytes) noexcept {
+                                                 size_t coded_bytes, size_t cache_stride) noexcept {
     if (d <= 1u || coded_bytes == 0u) return;
     const uint32_t d_lim = (d < 8u) ? d : 8u;
     using V = typename Ops::Vec;
@@ -2291,10 +2291,10 @@ static inline void impl_stream_r4_fold_class_gf8(uint8_t* class_base, uint32_t d
     // Specialized zero-spill in-register Winograd/Rader reduced DFT for production d == 3 (4->1 mul) and d == 5 (16->5 mul)!
     if (d_lim == 5u && ((rho_pows[1] ^ rho_pows[2] ^ rho_pows[3] ^ rho_pows[4]) == 1u)) {
         uint8_t* const c0 = class_base;
-        uint8_t* const c1 = class_base + coded_bytes;
-        uint8_t* const c2 = class_base + 2u * coded_bytes;
-        uint8_t* const c3 = class_base + 3u * coded_bytes;
-        uint8_t* const c4 = class_base + 4u * coded_bytes;
+        uint8_t* const c1 = class_base + cache_stride;
+        uint8_t* const c2 = class_base + 2u * cache_stride;
+        uint8_t* const c3 = class_base + 3u * cache_stride;
+        uint8_t* const c4 = class_base + 4u * cache_stride;
         const uint8_t kA = static_cast<uint8_t>(rho_pows[1] ^ rho_pows[4]);
         const uint8_t kB = rho_pows[2];
         const uint8_t kC = static_cast<uint8_t>(rho_pows[1] ^ rho_pows[2]);
@@ -2401,8 +2401,8 @@ static inline void impl_stream_r4_fold_class_gf8(uint8_t* class_base, uint32_t d
     if (d_lim == 3u && ((rho_pows[1] ^ rho_pows[2]) == 1u)) {
         const auto lr1 = lut_of<Ops>(rho_pows[1]);
         uint8_t* const c0 = class_base;
-        uint8_t* const c1 = class_base + coded_bytes;
-        uint8_t* const c2 = class_base + 2u * coded_bytes;
+        uint8_t* const c1 = class_base + cache_stride;
+        uint8_t* const c2 = class_base + 2u * cache_stride;
         size_t off = 0u;
         for (; off + Ops::kW <= coded_bytes; off += Ops::kW) {
             const V x0 = Ops::loadu(c0 + off);
@@ -2440,7 +2440,7 @@ static inline void impl_stream_r4_fold_class_gf8(uint8_t* class_base, uint32_t d
     }
 
     // Generic fallback for any other d <= 8 (or synthetic non-root-of-unity test inputs)
-    impl_stream_r4_fold_class_gf8_generic<Ops>(class_base, d_lim, rho_pows, coded_bytes);
+    impl_stream_r4_fold_class_gf8_generic<Ops>(class_base, d_lim, rho_pows, coded_bytes, cache_stride);
 }
 
 // ============================================================================
@@ -2663,7 +2663,7 @@ static inline void impl_stream_m2_rebuild_chunk(uint8_t* cache_base, uint8_t* mo
                                                 uint32_t m_mom, const uint8_t* const* srcs,
                                                 const uint8_t* dst_bins, const uint16_t* c16s,
                                                 const uint8_t* z8s, uint32_t cnt,
-                                                size_t coded_bytes) noexcept {
+                                                size_t coded_bytes, size_t cache_stride) noexcept {
     if (cnt == 0u || coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
     const uint32_t m_lim = (m_mom < 6u) ? m_mom : 6u;
@@ -2671,16 +2671,16 @@ static inline void impl_stream_m2_rebuild_chunk(uint8_t* cache_base, uint8_t* mo
 
     for (uint32_t i = 0u; i < cnt; ++i) {
         const uint8_t* const src = srcs[i];
-        uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * coded_bytes;
+        uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * cache_stride;
         const uint8_t z1 = z8s[i];
 
         if (m_lim == 4u && z1 != 0u) {
             const uint8_t z2 = gf8_mul_rt(z1, z1);
             const uint8_t z3 = gf8_mul_rt(z2, z1);
             uint8_t* const m0 = mom_base;
-            uint8_t* const m1 = mom_base + coded_bytes;
-            uint8_t* const m2 = mom_base + 2u * coded_bytes;
-            uint8_t* const m3 = mom_base + 3u * coded_bytes;
+            uint8_t* const m1 = mom_base + cache_stride;
+            uint8_t* const m2 = mom_base + 2u * cache_stride;
+            uint8_t* const m3 = mom_base + 3u * cache_stride;
 
             if constexpr (Ops::kLargeRegFile) {
                 // Fuse bin (c16) + m0..m3 (z1..z3) in ONE pass (12 LUT regs -> 0 spills!)
@@ -2783,7 +2783,7 @@ static inline void impl_stream_m2_rebuild_chunk(uint8_t* cache_base, uint8_t* mo
         if (z1 != 0u && m_lim > 1u) {
             uint8_t zp = z1;
             for (uint32_t k = 1u; k < m_lim; ++k) {
-                vec_mul_gf8_range<Ops>(mom_base + static_cast<size_t>(k) * coded_bytes,
+                vec_mul_gf8_range<Ops>(mom_base + static_cast<size_t>(k) * cache_stride,
                                        src, zp, coded_bytes, true);
                 zp = gf8_mul_rt(zp, z1);
             }
@@ -2796,9 +2796,9 @@ static CHEETAH_NOINLINE void m2_update_moments4_pair(uint8_t* mom_base,
                                                      const uint8_t* sa,
                                                      const uint8_t* sb,
                                                      uint8_t z1,
-                                                     size_t coded_bytes) noexcept {
+                                                     size_t coded_bytes, size_t cache_stride) noexcept {
     using V = typename Ops::Vec;
-    uint8_t* const m0 = mom_base + 0u * coded_bytes;
+    uint8_t* const m0 = mom_base + 0u * cache_stride;
     if (z1 == 0u) {
         size_t off = 0u;
         for (; off + Ops::kW <= coded_bytes; off += Ops::kW) {
@@ -2816,9 +2816,9 @@ static CHEETAH_NOINLINE void m2_update_moments4_pair(uint8_t* mom_base,
         }
         return;
     }
-    uint8_t* const m1 = mom_base + 1u * coded_bytes;
-    uint8_t* const m2 = mom_base + 2u * coded_bytes;
-    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+    uint8_t* const m1 = mom_base + 1u * cache_stride;
+    uint8_t* const m2 = mom_base + 2u * cache_stride;
+    uint8_t* const m3 = mom_base + 3u * cache_stride;
     const uint8_t z2 = gf8_mul_rt(z1, z1);
     const uint8_t z3 = gf8_mul_rt(z2, z1);
     const auto lz1 = lut_of<Ops>(z1);
@@ -2863,25 +2863,25 @@ static inline void impl_stream_m2_patch_pair_unfolded(uint8_t* cache_base, uint8
                                                       const uint16_t* c16s_a,
                                                       const uint16_t* c16s_b,
                                                       const uint8_t* z8s, uint32_t pair_cnt,
-                                                      size_t coded_bytes) noexcept {
+                                                      size_t coded_bytes, size_t cache_stride) noexcept {
     if (pair_cnt == 0u || coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
 
     for (uint32_t i = 0u; i < pair_cnt; ++i) {
         const uint8_t* const sa = srcs_a[i];
         const uint8_t* const sb = srcs_b[i];
-        uint8_t* const ba = cache_base + static_cast<size_t>(dst_bins_a[i]) * coded_bytes;
-        uint8_t* const bb = cache_base + static_cast<size_t>(dst_bins_b[i]) * coded_bytes;
+        uint8_t* const ba = cache_base + static_cast<size_t>(dst_bins_a[i]) * cache_stride;
+        uint8_t* const bb = cache_base + static_cast<size_t>(dst_bins_b[i]) * cache_stride;
         vec_mul_gf16_c16_range<Ops>(ba, ba + half, sa, sa + half, c16s_a[i], half, true);
         vec_mul_gf16_c16_range<Ops>(bb, bb + half, sb, sb + half, c16s_b[i], half, true);
-        m2_update_moments4_pair<Ops>(mom_base, sa, sb, z8s[i], coded_bytes);
+        m2_update_moments4_pair<Ops>(mom_base, sa, sb, z8s[i], coded_bytes, cache_stride);
     }
 }
 
 template <typename Ops>
 static inline void add_folded5_scaled(uint8_t* cb, const uint8_t* src, uint16_t c16,
                                       uint8_t k, const uint8_t* rho_pows,
-                                      size_t coded_bytes) noexcept {
+                                      size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
     const uint8_t b0 = static_cast<uint8_t>(c16 & 0xFFu);
     const uint8_t b1 = static_cast<uint8_t>(c16 >> 8u);
@@ -2889,10 +2889,10 @@ static inline void add_folded5_scaled(uint8_t* cb, const uint8_t* src, uint16_t 
     const auto l1 = lut_of<Ops>(kNibble.a20[b1]);
     const auto ls = lut_of<Ops>(static_cast<uint8_t>(b0 ^ b1));
     uint8_t* const c0 = cb;
-    uint8_t* const c1 = cb + coded_bytes;
-    uint8_t* const c2 = cb + 2u * coded_bytes;
-    uint8_t* const c3 = cb + 3u * coded_bytes;
-    uint8_t* const c4 = cb + 4u * coded_bytes;
+    uint8_t* const c1 = cb + cache_stride;
+    uint8_t* const c2 = cb + 2u * cache_stride;
+    uint8_t* const c3 = cb + 3u * cache_stride;
+    uint8_t* const c4 = cb + 4u * cache_stride;
     using V = typename Ops::Vec;
 
     if (k == 0u) {
@@ -3087,16 +3087,16 @@ template <typename Ops>
 static CHEETAH_NOINLINE void m2_update_moments4_single(uint8_t* mom_base,
                                                        const uint8_t* src,
                                                        uint8_t z1,
-                                                       size_t coded_bytes) noexcept {
+                                                       size_t coded_bytes, size_t cache_stride) noexcept {
     using V = typename Ops::Vec;
-    uint8_t* const m0 = mom_base + 0u * coded_bytes;
+    uint8_t* const m0 = mom_base + 0u * cache_stride;
     if (z1 == 0u) {
         vec_xor_range<Ops>(m0, src, coded_bytes);
         return;
     }
-    uint8_t* const m1 = mom_base + 1u * coded_bytes;
-    uint8_t* const m2 = mom_base + 2u * coded_bytes;
-    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+    uint8_t* const m1 = mom_base + 1u * cache_stride;
+    uint8_t* const m2 = mom_base + 2u * cache_stride;
+    uint8_t* const m3 = mom_base + 3u * cache_stride;
     const uint8_t z2 = gf8_mul_rt(z1, z1);
     const uint8_t z3 = gf8_mul_rt(z2, z1);
     const auto lz1 = lut_of<Ops>(z1);
@@ -3139,24 +3139,24 @@ static inline void impl_stream_m2_patch_folded_d5(uint8_t* cache_base, uint8_t* 
                                                   const uint8_t* dst_as, const uint8_t* dst_ks,
                                                   const uint16_t* c16s, const uint8_t* z8s,
                                                   uint32_t pair_cnt, uint32_t total_cnt,
-                                                  size_t coded_bytes) noexcept {
+                                                  size_t coded_bytes, size_t cache_stride) noexcept {
     if (total_cnt == 0u || coded_bytes == 0u) return;
 
     const uint32_t pair_end = pair_cnt * 2u;
     for (uint32_t i = 0u; i + 1u < pair_end && i + 1u < total_cnt; i += 2u) {
         const uint8_t* const sa = srcs[i];
         const uint8_t* const sb = srcs[i + 1u];
-        add_folded5_scaled<Ops>(cache_base + static_cast<size_t>(dst_as[i]) * 5u * coded_bytes,
-                                sa, c16s[i], dst_ks[i], rho_pows, coded_bytes);
-        add_folded5_scaled<Ops>(cache_base + static_cast<size_t>(dst_as[i + 1u]) * 5u * coded_bytes,
-                                sb, c16s[i + 1u], dst_ks[i + 1u], rho_pows, coded_bytes);
-        m2_update_moments4_pair<Ops>(mom_base, sa, sb, z8s[i], coded_bytes);
+        add_folded5_scaled<Ops>(cache_base + static_cast<size_t>(dst_as[i]) * 5u * cache_stride,
+                                sa, c16s[i], dst_ks[i], rho_pows, coded_bytes, cache_stride);
+        add_folded5_scaled<Ops>(cache_base + static_cast<size_t>(dst_as[i + 1u]) * 5u * cache_stride,
+                                sb, c16s[i + 1u], dst_ks[i + 1u], rho_pows, coded_bytes, cache_stride);
+        m2_update_moments4_pair<Ops>(mom_base, sa, sb, z8s[i], coded_bytes, cache_stride);
     }
     for (uint32_t i = pair_end; i < total_cnt; ++i) {
         const uint8_t* const src = srcs[i];
-        add_folded5_scaled<Ops>(cache_base + static_cast<size_t>(dst_as[i]) * 5u * coded_bytes,
-                                src, c16s[i], dst_ks[i], rho_pows, coded_bytes);
-        m2_update_moments4_single<Ops>(mom_base, src, z8s[i], coded_bytes);
+        add_folded5_scaled<Ops>(cache_base + static_cast<size_t>(dst_as[i]) * 5u * cache_stride,
+                                src, c16s[i], dst_ks[i], rho_pows, coded_bytes, cache_stride);
+        m2_update_moments4_single<Ops>(mom_base, src, z8s[i], coded_bytes, cache_stride);
     }
 }
 

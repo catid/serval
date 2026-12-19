@@ -3980,16 +3980,16 @@ void test_c2_stream_simd_kernels() {
         void (*tiny_dot_gf64_64b)(uint8_t*, const uint8_t* const*, const uint64_t*, uint32_t, bool) noexcept;
         void (*tiny_dot_gf64_64b_indexed)(uint8_t*, const uint8_t* const*, const uint8_t*, uint32_t, bool) noexcept;
         void (*stream_dot_gf16_1dst)(uint8_t*, const uint8_t* const*, const uint16_t*, uint32_t, size_t, bool) noexcept;
-        void (*stream_m2_eval_cache)(uint8_t*, const uint8_t*, uint32_t, uint32_t, const uint8_t*, const uint16_t*, size_t) noexcept;
-        void (*stream_m2_eval_cache_cm_d5)(uint8_t*, const uint8_t*, uint32_t, const uint8_t*, const uint16_t*, size_t) noexcept;
+        void (*stream_m2_eval_cache)(uint8_t*, const uint8_t*, uint32_t, uint32_t, const uint8_t*, const uint16_t*, size_t, size_t) noexcept;
+        void (*stream_m2_eval_cache_cm_d5)(uint8_t*, const uint8_t*, uint32_t, const uint8_t*, const uint16_t*, size_t, size_t) noexcept;
         void (*stream_batch_mul_add_gf16)(uint8_t* const*, const uint8_t* const*, const uint16_t*, uint64_t, uint32_t, size_t) noexcept;
         void (*stream_r4_add_d_gf8)(uint8_t*, const uint8_t*, const uint8_t*, uint32_t, uint32_t, size_t) noexcept;
-        void (*stream_r4_fold_class_gf8)(uint8_t*, uint32_t, const uint8_t*, size_t) noexcept;
+        void (*stream_r4_fold_class_gf8)(uint8_t*, uint32_t, const uint8_t*, size_t, size_t) noexcept;
         void (*stream_r4_add_src_fused)(uint8_t*, uint8_t*, uint8_t*, uint8_t*, const uint8_t*, uint8_t, uint16_t, uint16_t, size_t) noexcept;
         void (*stream_r4_add_src_r0_fused)(uint8_t*, uint8_t*, uint8_t*, uint8_t*, const uint8_t*, uint8_t, uint16_t, uint16_t, size_t) noexcept;
-        void (*stream_m2_rebuild_chunk)(uint8_t*, uint8_t*, uint32_t, const uint8_t* const*, const uint8_t*, const uint16_t*, const uint8_t*, uint32_t, size_t) noexcept;
-        void (*stream_m2_patch_pair_unfolded)(uint8_t*, uint8_t*, const uint8_t* const*, const uint8_t* const*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*, const uint8_t*, uint32_t, size_t) noexcept;
-        void (*stream_m2_patch_folded_d5)(uint8_t*, uint8_t*, const uint8_t*, const uint8_t* const*, const uint8_t*, const uint8_t*, const uint16_t*, const uint8_t*, uint32_t, uint32_t, size_t) noexcept;
+        void (*stream_m2_rebuild_chunk)(uint8_t*, uint8_t*, uint32_t, const uint8_t* const*, const uint8_t*, const uint16_t*, const uint8_t*, uint32_t, size_t, size_t) noexcept;
+        void (*stream_m2_patch_pair_unfolded)(uint8_t*, uint8_t*, const uint8_t* const*, const uint8_t* const*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*, const uint8_t*, uint32_t, size_t, size_t) noexcept;
+        void (*stream_m2_patch_folded_d5)(uint8_t*, uint8_t*, const uint8_t*, const uint8_t* const*, const uint8_t*, const uint8_t*, const uint16_t*, const uint8_t*, uint32_t, uint32_t, size_t, size_t) noexcept;
         void (*stream_dot_gf32_1dst)(uint8_t*, const uint8_t* const*, const uint32_t*, uint32_t, size_t, bool) noexcept;
         void (*stream_mul_add_gf32_1src)(uint8_t* const*, uint32_t, const uint8_t*, const uint32_t*, size_t, bool) noexcept;
         void (*stream_uep_sr4_gf8)(uint8_t*, size_t, const uint8_t* const*, uint32_t, size_t) noexcept;
@@ -4208,7 +4208,7 @@ void test_c2_stream_simd_kernels() {
             }
             std::vector<uint8_t> folded = cm_cache;
             for (uint32_t a = 0u; a < A; ++a) {
-                fn.stream_r4_fold_class_gf8(folded.data() + a * 5u * S, 5u, rho_pows, S);
+                fn.stream_r4_fold_class_gf8(folded.data() + a * 5u * S, 5u, rho_pows, S, S);
             }
             CHECK(folded == folded_ref);
             {
@@ -4224,12 +4224,12 @@ void test_c2_stream_simd_kernels() {
                     }
                 }
                 std::vector<uint8_t> f3_got = f3_in;
-                fn.stream_r4_fold_class_gf8(f3_got.data(), 3u, rho3_pows, S);
+                fn.stream_r4_fold_class_gf8(f3_got.data(), 3u, rho3_pows, S, S);
                 CHECK(f3_got == f3_ref);
             }
             std::vector<uint8_t> unfolded = folded;
             for (uint32_t a = 0u; a < A; ++a) {
-                fn.stream_r4_fold_class_gf8(unfolded.data() + a * 5u * S, 5u, rho_inv, S);
+                fn.stream_r4_fold_class_gf8(unfolded.data() + a * 5u * S, 5u, rho_inv, S, S);
             }
             CHECK(unfolded == cm_cache);
 
@@ -4247,21 +4247,21 @@ void test_c2_stream_simd_kernels() {
                     ref_gf16_mul_pkt(ref_cm.data(), fold_a.data(), w16[a], S, true);
                 }
                 std::vector<uint8_t> got_cm(S, 0xFFu);
-                fn.stream_m2_eval_cache_cm_d5(got_cm.data(), cm_cache.data(), A, c8, w16, S);
+                fn.stream_m2_eval_cache_cm_d5(got_cm.data(), cm_cache.data(), A, c8, w16, S, S);
                 CHECK(got_cm == ref_cm);
             }
             // Verify all-zero w16_vec clears dst on stream_m2_eval_cache_cm_d5!
             {
                 const uint16_t w16_zero[7]{};
                 std::vector<uint8_t> got_z(S, 0x99u), ref_z(S, 0u);
-                fn.stream_m2_eval_cache_cm_d5(got_z.data(), cm_cache.data(), A, rho_pows, w16_zero, S);
+                fn.stream_m2_eval_cache_cm_d5(got_z.data(), cm_cache.data(), A, rho_pows, w16_zero, S, S);
                 CHECK(got_z == ref_z);
             }
 
             {
                 std::vector<uint8_t> got_d0(S, 0xCCu), ref_d0(S, 0u);
                 uint8_t c8_dummy[1]{1u};
-                fn.stream_m2_eval_cache(got_d0.data(), cm_cache.data(), 1u, 0u, c8_dummy, w16, S);
+                fn.stream_m2_eval_cache(got_d0.data(), cm_cache.data(), 1u, 0u, c8_dummy, w16, S, S);
                 CHECK(got_d0 == ref_d0);
 
                 const uint32_t A_big = 85u;
@@ -4274,7 +4274,7 @@ void test_c2_stream_simd_kernels() {
                     ref_gf16_mul_pkt(ref_d1.data(), d1_cache.data() + static_cast<size_t>(a) * S, w16_big[a], S, true);
                 }
                 std::vector<uint8_t> got_d1(S, 0xEEu);
-                fn.stream_m2_eval_cache(got_d1.data(), d1_cache.data(), A_big, 1u, c8_dummy, w16_big, S);
+                fn.stream_m2_eval_cache(got_d1.data(), d1_cache.data(), A_big, 1u, c8_dummy, w16_big, S, S);
                 CHECK(got_d1 == ref_d1);
 
                 for (uint32_t d_eval : {3u, 5u}) {
@@ -4294,7 +4294,7 @@ void test_c2_stream_simd_kernels() {
                         ref_gf16_mul_pkt(ref_ev.data(), fa.data(), w16[a], S, true);
                     }
                     std::vector<uint8_t> got_ev(S, 0xDDu);
-                    fn.stream_m2_eval_cache(got_ev.data(), bm_cache.data(), A, d_eval, c8_ev, w16, S);
+                    fn.stream_m2_eval_cache(got_ev.data(), bm_cache.data(), A, d_eval, c8_ev, w16, S, S);
                     CHECK(got_ev == ref_ev);
                 }
             }
@@ -4418,13 +4418,13 @@ void test_c2_stream_simd_kernels() {
                 }
             }
             fn.stream_m2_patch_pair_unfolded(c_unfld.data(), c_unfld.data() + A * 5u * S,
-                                             pa_s, pb_s, pa_b, pb_b, pa_c, pb_c, pair_z8, 4u, S);
+                                             pa_s, pb_s, pa_b, pb_b, pa_c, pb_c, pair_z8, 4u, S, S);
             fn.stream_m2_rebuild_chunk(c_unfld.data(), c_unfld.data() + A * 5u * S, 4u,
-                                       p_srcs + 8u, p_bins + 8u, p_c16 + 8u, p_z8 + 8u, 2u, S);
+                                       p_srcs + 8u, p_bins + 8u, p_c16 + 8u, p_z8 + 8u, 2u, S, S);
             fn.stream_m2_patch_folded_d5(c_fold.data(), c_fold.data() + A * 5u * S, rho_pows,
-                                         p_srcs, p_as, p_ks, p_c16, p_z8, 4u, 10u, S);
+                                         p_srcs, p_as, p_ks, p_c16, p_z8, 4u, 10u, S, S);
             for (uint32_t a = 0u; a < A; ++a) {
-                fn.stream_r4_fold_class_gf8(c_fold.data() + a * 5u * S, 5u, rho_inv, S);
+                fn.stream_r4_fold_class_gf8(c_fold.data() + a * 5u * S, 5u, rho_inv, S, S);
             }
             CHECK(c_unfld == c_ref);
             CHECK(c_fold == c_ref);
@@ -4443,7 +4443,7 @@ void test_c2_stream_simd_kernels() {
                     }
                 }
                 fn.stream_m2_rebuild_chunk(rb_bins_got.data(), rb_mom_got.data(), mm,
-                                           p_srcs, p_bins, p_c16, p_z8, 4u, S);
+                                           p_srcs, p_bins, p_c16, p_z8, 4u, S, S);
                 CHECK(rb_bins_got == rb_bins_ref);
                 CHECK(rb_mom_got == rb_mom_ref);
             }
@@ -4554,6 +4554,89 @@ void test_c2_stream_simd_kernels() {
                 }
             }
         }
+        // (g) SV-3 padded cache_stride (CS = S + 192) + outer 1024 B half-plane strip boundary (S = 2180 -> half = 1090)
+        //     with 0xEE inter-slot canary verification across all 6 cache leaves!
+        for (size_t S_pad : {size_t{68}, size_t{2180}}) {
+            const size_t CS_pad = S_pad + 192u;
+            const uint32_t A_p = 4u;
+            const uint32_t slots_p = A_p * 5u + 6u;
+            std::vector<uint8_t> src_p(8u * S_pad);
+            for (auto& b : src_p) b = static_cast<uint8_t>(rng.next());
+            const uint8_t* sp_a[4] = {src_p.data(), src_p.data() + 2u * S_pad, src_p.data() + 4u * S_pad, src_p.data() + 6u * S_pad};
+            const uint8_t* sp_b[4] = {src_p.data() + S_pad, src_p.data() + 3u * S_pad, src_p.data() + 5u * S_pad, src_p.data() + 7u * S_pad};
+            const uint8_t* sp_all[7] = {sp_a[0], sp_b[0], sp_a[1], sp_b[1], sp_a[2], sp_b[2], sp_a[3]};
+            const uint8_t bins_a[3] = {0u, 7u, 19u};
+            const uint8_t bins_b[3] = {3u, 7u, 12u};
+            const uint8_t bins_s[1] = {15u};
+            const uint8_t as_f[7] = {0u, 0u, 1u, 1u, 3u, 2u, 3u};
+            const uint8_t ks_f[7] = {0u, 3u, 2u, 2u, 4u, 2u, 0u};
+            uint16_t ca[3], cb_arr[3], cf[7];
+            uint8_t zp[3], zf[7];
+            for (int i = 0; i < 3; ++i) {
+                ca[i] = static_cast<uint16_t>((rng.next() & 0xFFFFu) | 1u);
+                cb_arr[i] = static_cast<uint16_t>((rng.next() & 0xFFFFu) | 1u);
+                zp[i] = (i == 0) ? 0u : static_cast<uint8_t>(rng.next() | 1u);
+                cf[2 * i] = ca[i]; cf[2 * i + 1] = cb_arr[i];
+                zf[2 * i] = zp[i]; zf[2 * i + 1] = zp[i];
+            }
+            cf[6] = static_cast<uint16_t>((rng.next() & 0xFFFFu) | 1u);
+            zf[6] = static_cast<uint8_t>(rng.next() | 1u);
+
+            auto make_canary_cache = [&]() {
+                std::vector<uint8_t> buf(slots_p * CS_pad, 0xEEu);
+                for (uint32_t sl = 0u; sl < slots_p; ++sl) {
+                    std::memset(buf.data() + sl * CS_pad, 0, S_pad);
+                }
+                return buf;
+            };
+            auto check_canaries = [&](const std::vector<uint8_t>& buf) {
+                for (uint32_t sl = 0u; sl < slots_p; ++sl) {
+                    for (size_t g = S_pad; g < CS_pad; ++g) {
+                        if (buf[sl * CS_pad + g] != 0xEEu) return false;
+                    }
+                }
+                return true;
+            };
+
+            auto ref_u = make_canary_cache(), got_u = make_canary_cache(), got_f = make_canary_cache();
+            stream_m2_patch_pair_unfolded_scalar(ref_u.data(), ref_u.data() + 20u * CS_pad,
+                                                 sp_a, sp_b, bins_a, bins_b, ca, cb_arr, zp, 3u, S_pad, CS_pad);
+            stream_m2_rebuild_chunk_scalar(ref_u.data(), ref_u.data() + 20u * CS_pad, 4u,
+                                           sp_a + 3, bins_s, cf + 6, zf + 6, 1u, S_pad, CS_pad);
+
+            fn.stream_m2_patch_pair_unfolded(got_u.data(), got_u.data() + 20u * CS_pad,
+                                             sp_a, sp_b, bins_a, bins_b, ca, cb_arr, zp, 3u, S_pad, CS_pad);
+            fn.stream_m2_rebuild_chunk(got_u.data(), got_u.data() + 20u * CS_pad, 4u,
+                                       sp_a + 3, bins_s, cf + 6, zf + 6, 1u, S_pad, CS_pad);
+            CHECK(check_canaries(got_u) && got_u == ref_u);
+
+            fn.stream_m2_patch_folded_d5(got_f.data(), got_f.data() + 20u * CS_pad, rho_pows,
+                                         sp_all, as_f, ks_f, cf, zf, 3u, 7u, S_pad, CS_pad);
+            for (uint32_t a = 0u; a < A_p; ++a) {
+                fn.stream_r4_fold_class_gf8(got_f.data() + a * 5u * CS_pad, 5u, rho_inv, S_pad, CS_pad);
+            }
+            CHECK(check_canaries(got_f) && got_f == ref_u);
+
+            auto ref_m6 = make_canary_cache(), got_m6 = make_canary_cache();
+            const uint8_t rb_b[7] = {0u, 2u, 5u, 7u, 11u, 14u, 19u};
+            stream_m2_rebuild_chunk_scalar(ref_m6.data(), ref_m6.data() + 20u * CS_pad, 6u,
+                                           sp_all, rb_b, cf, zf, 7u, S_pad, CS_pad);
+            fn.stream_m2_rebuild_chunk(got_m6.data(), got_m6.data() + 20u * CS_pad, 6u,
+                                       sp_all, rb_b, cf, zf, 7u, S_pad, CS_pad);
+            CHECK(check_canaries(got_m6) && got_m6 == ref_m6);
+
+            uint16_t w16_p[4] = {0x1234u, 1u, 0u, 0xBEEFu};
+            std::vector<uint8_t> ref_out(S_pad), got_out(S_pad);
+            stream_m2_eval_cache_cm_d5_scalar(ref_out.data(), got_m6.data(), A_p, rho_pows, w16_p, S_pad, CS_pad);
+            fn.stream_m2_eval_cache_cm_d5(got_out.data(), got_m6.data(), A_p, rho_pows, w16_p, S_pad, CS_pad);
+            CHECK(got_out == ref_out);
+            for (uint32_t d_ev : {1u, 3u, 5u}) {
+                const uint8_t* cv = (d_ev == 3u) ? rho3_pows : rho_pows;
+                stream_m2_eval_cache_scalar(ref_out.data(), got_m6.data(), A_p, d_ev, cv, w16_p, S_pad, CS_pad);
+                fn.stream_m2_eval_cache(got_out.data(), got_m6.data(), A_p, d_ev, cv, w16_p, S_pad, CS_pad);
+                CHECK(got_out == ref_out);
+            }
+        }
         ++simd_suites_checked;
     };
 
@@ -4621,6 +4704,98 @@ void test_c2_stream_simd_kernels() {
     }
 #endif
 #undef SERVAL_MAKE_STREAM_SUITE
+
+
+    // 2b. SV-3 End-to-End S = 16,384 B (cache_stride = 16,576 B) Multi-ISA Parity
+    //     crossing cold rebuild, paired patches, bank transition (q_r: 0 -> 1), and folded/unfolded flips!
+    {
+        const uint32_t isas[] = {
+            SERVAL_ISA_SCALAR, SERVAL_ISA_SSSE3, SERVAL_ISA_AVX2,
+            SERVAL_ISA_AVX2_GFNI, SERVAL_ISA_AVX512, SERVAL_ISA_AVX512_GFNI, SERVAL_ISA_NEON,
+        };
+        const uint32_t W16 = 1024u;
+        const size_t S16 = 16384u;
+        const uint32_t N16 = 1120u;
+        std::vector<uint8_t> pkts16(static_cast<size_t>(N16) * S16);
+        for (uint32_t s = 0u; s < N16; ++s) fill_source_packet(s, 0x57316384ULL, pkts16.data() + static_cast<size_t>(s) * S16, S16);
+
+        serval_v2_options_t eopts{};
+        CHECK(serval_stream_v2_config_default(&eopts, SERVAL_WIRE_V2_STREAM_R4) == SERVAL_STATUS_OK);
+        eopts.w = W16;
+        eopts.packet_bytes = static_cast<uint32_t>(S16);
+        size_t ews = 0u, max_w = 0u;
+        CHECK(serval_stream_v2_encoder_workspace_bytes(&eopts, &ews) == SERVAL_STATUS_OK);
+        CHECK(serval_stream_v2_repair_max_wire_bytes(&eopts, &max_w) == SERVAL_STATUS_OK);
+        AlignedBuf ebuf(ews);
+        serval_stream_v2_encoder_t* enc = nullptr;
+        CHECK(serval_stream_v2_encoder_create(&eopts, ebuf.ptr, ews, &enc) == SERVAL_STATUS_OK);
+
+        struct RepRec { uint64_t ord; uint64_t newest; std::vector<uint8_t> wire; };
+        std::vector<RepRec> reps;
+        uint64_t next_ord = 0u;
+        auto is_hole16 = [](uint32_t s) {
+            return (s >= 1005u && s <= 1012u) || (s >= 1040u && s <= 1059u) || (s == 1095u);
+        };
+        for (uint32_t s = 0u; s < N16; ++s) {
+            CHECK(serval_stream_v2_encoder_add_source(enc, s, 0u, pkts16.data() + static_cast<size_t>(s) * S16, S16) == SERVAL_STATUS_OK);
+            if (s >= 1012u && ((s % 3u) == 0u || (s >= 1055u && s <= 1085u))) {
+                RepRec rr{next_ord++, s, std::vector<uint8_t>(max_w)};
+                size_t wr = 0u;
+                CHECK(serval_stream_v2_encoder_emit_repair(enc, rr.ord, rr.wire.data(), max_w, &wr) == SERVAL_STATUS_OK);
+                rr.wire.resize(wr);
+                reps.push_back(std::move(rr));
+            }
+        }
+        while (next_ord <= 88u) {
+            RepRec rr{next_ord++, N16 - 1u, std::vector<uint8_t>(max_w)};
+            size_t wr = 0u;
+            CHECK(serval_stream_v2_encoder_emit_repair(enc, rr.ord, rr.wire.data(), max_w, &wr) == SERVAL_STATUS_OK);
+            rr.wire.resize(wr);
+            reps.push_back(std::move(rr));
+        }
+        serval_stream_v2_encoder_destroy(enc);
+
+        for (uint32_t isa : isas) {
+            serval_v2_options_t dopts = eopts;
+            dopts.isa = isa;
+            size_t dws = 0u;
+            const serval_status_t st_ws = serval_stream_v2_decoder_workspace_bytes(&dopts, &dws);
+            if (st_ws == SERVAL_STATUS_UNSUPPORTED) continue;
+            CHECK(st_ws == SERVAL_STATUS_OK);
+            AlignedBuf dbuf(dws);
+            serval_stream_v2_decoder_t* dec = nullptr;
+            if (serval_stream_v2_decoder_create(&dopts, dbuf.ptr, dws, &dec) == SERVAL_STATUS_UNSUPPORTED) continue;
+            CHECK(dec != nullptr);
+
+            size_t ri = 0u;
+            uint32_t recovered_16k = 0u;
+            std::vector<uint8_t> out16(S16);
+            auto drain16 = [&]() {
+                uint64_t rseq = 0u;
+                size_t rlen = 0u;
+                while (serval_stream_v2_decoder_pop_recovered(dec, &rseq, nullptr, out16.data(), S16, &rlen) == SERVAL_STATUS_OK) {
+                    CHECK(rlen == S16 && rseq < N16 && is_hole16(static_cast<uint32_t>(rseq)));
+                    CHECK(std::memcmp(out16.data(), pkts16.data() + static_cast<size_t>(rseq) * S16, S16) == 0);
+                    ++recovered_16k;
+                }
+            };
+            for (uint32_t s = 0u; s < N16; ++s) {
+                if (!is_hole16(s)) {
+                    CHECK(serval_stream_v2_decoder_add_source(dec, s, 0u, pkts16.data() + static_cast<size_t>(s) * S16, S16) == SERVAL_STATUS_OK);
+                    drain16();
+                }
+                while (ri < reps.size() && reps[ri].newest == s) {
+                    const serval_status_t rst = serval_stream_v2_decoder_add_repair(
+                        dec, reps[ri].ord, reps[ri].newest, reps[ri].wire.data(), reps[ri].wire.size());
+                    CHECK(rst == SERVAL_STATUS_OK || rst == SERVAL_STATUS_DEPENDENT_REPAIR);
+                    drain16();
+                    ++ri;
+                }
+            }
+            CHECK(recovered_16k == 29u);
+            serval_stream_v2_decoder_destroy(dec);
+        }
+    }
 
     // 2. End-to-End W=1024 M2-DEC Multi-ISA Parity crossing bank transitions (q_r: 0 -> 1 -> 2)
     //    AND dynamic adaptive cache_folded mode flips (sparse L5 -> dense L25 -> sparse L5)!

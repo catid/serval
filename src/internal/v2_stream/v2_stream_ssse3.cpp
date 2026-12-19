@@ -129,11 +129,11 @@ void tiny_scale_gf64_64b_ssse3(uint8_t* dst, const uint8_t* src, uint64_t c64, b
 void stream_dot_gf16_1dst_ssse3(uint8_t* dst, const uint8_t* const* srcs, const uint16_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
     impl_stream_dot_gf16_1dst<Ssse3NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
-void stream_m2_eval_cache_ssse3(uint8_t* dst, const uint8_t* cache_base, uint32_t A, uint32_t d, const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes) noexcept {
-    impl_stream_m2_eval_cache<Ssse3NibbleOps>(dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes);
+void stream_m2_eval_cache_ssse3(uint8_t* dst, const uint8_t* cache_base, uint32_t A, uint32_t d, const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes, size_t cache_stride) noexcept {
+    impl_stream_m2_eval_cache<Ssse3NibbleOps>(dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes, cache_stride);
 }
-void stream_m2_eval_cache_cm_d5_ssse3(uint8_t* dst, const uint8_t* cache_base, uint32_t A, const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes) noexcept {
-    impl_stream_m2_eval_cache_cm_d5<Ssse3NibbleOps>(dst, cache_base, A, c8_vec, w16_vec, coded_bytes);
+void stream_m2_eval_cache_cm_d5_ssse3(uint8_t* dst, const uint8_t* cache_base, uint32_t A, const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes, size_t cache_stride) noexcept {
+    impl_stream_m2_eval_cache_cm_d5<Ssse3NibbleOps>(dst, cache_base, A, c8_vec, w16_vec, coded_bytes, cache_stride);
 }
 void stream_batch_mul_add_gf16_ssse3(uint8_t* const* dsts, const uint8_t* const* srcs, const uint16_t* c16s, uint64_t init_mask, uint32_t cnt, size_t coded_bytes) noexcept {
     impl_stream_batch_mul_add_gf16<Ssse3NibbleOps>(dsts, srcs, c16s, init_mask, cnt, coded_bytes);
@@ -141,8 +141,8 @@ void stream_batch_mul_add_gf16_ssse3(uint8_t* const* dsts, const uint8_t* const*
 void stream_r4_add_d_gf8_ssse3(uint8_t* bank_base, const uint8_t* src, const uint8_t* c8s, uint32_t init_mask, uint32_t d, size_t coded_bytes) noexcept {
     impl_stream_r4_add_d_gf8<Ssse3NibbleOps>(bank_base, src, c8s, init_mask, d, coded_bytes);
 }
-void stream_r4_fold_class_gf8_ssse3(uint8_t* class_base, uint32_t d, const uint8_t* rho_pows, size_t coded_bytes) noexcept {
-    impl_stream_r4_fold_class_gf8<Ssse3NibbleOps>(class_base, d, rho_pows, coded_bytes);
+void stream_r4_fold_class_gf8_ssse3(uint8_t* class_base, uint32_t d, const uint8_t* rho_pows, size_t coded_bytes, size_t cache_stride) noexcept {
+    impl_stream_r4_fold_class_gf8<Ssse3NibbleOps>(class_base, d, rho_pows, coded_bytes, cache_stride);
 }
 void stream_r4_add_src_fused_ssse3(uint8_t* raw_p, uint8_t* mom_base, uint8_t* old_delay, uint8_t* new_delay, const uint8_t* data, uint8_t z_s, uint16_t ev_c16, uint16_t in_c16, size_t coded_bytes) noexcept {
     impl_stream_r4_add_src_fused<Ssse3NibbleOps>(raw_p, mom_base, old_delay, new_delay, data, z_s, ev_c16, in_c16, coded_bytes);
@@ -150,14 +150,14 @@ void stream_r4_add_src_fused_ssse3(uint8_t* raw_p, uint8_t* mom_base, uint8_t* o
 void stream_r4_add_src_r0_fused_ssse3(uint8_t* raw_p, uint8_t* mom_base, uint8_t* ev_dst, uint8_t* in_dst, const uint8_t* data, uint8_t z_s, uint16_t ev_c16, uint16_t in_c16, size_t coded_bytes) noexcept {
     impl_stream_r4_add_src_r0_fused<Ssse3NibbleOps>(raw_p, mom_base, ev_dst, in_dst, data, z_s, ev_c16, in_c16, coded_bytes);
 }
-void stream_m2_rebuild_chunk_ssse3(uint8_t* cache_base, uint8_t* mom_base, uint32_t m_mom, const uint8_t* const* srcs, const uint8_t* dst_bins, const uint16_t* c16s, const uint8_t* z8s, uint32_t cnt, size_t coded_bytes) noexcept {
-    impl_stream_m2_rebuild_chunk<Ssse3NibbleOps>(cache_base, mom_base, m_mom, srcs, dst_bins, c16s, z8s, cnt, coded_bytes);
+void stream_m2_rebuild_chunk_ssse3(uint8_t* cache_base, uint8_t* mom_base, uint32_t m_mom, const uint8_t* const* srcs, const uint8_t* dst_bins, const uint16_t* c16s, const uint8_t* z8s, uint32_t cnt, size_t coded_bytes, size_t cache_stride) noexcept {
+    impl_stream_m2_rebuild_chunk<Ssse3NibbleOps>(cache_base, mom_base, m_mom, srcs, dst_bins, c16s, z8s, cnt, coded_bytes, cache_stride);
 }
-void stream_m2_patch_pair_unfolded_ssse3(uint8_t* cache_base, uint8_t* mom_base, const uint8_t* const* srcs_a, const uint8_t* const* srcs_b, const uint8_t* dst_bins_a, const uint8_t* dst_bins_b, const uint16_t* c16s_a, const uint16_t* c16s_b, const uint8_t* z8s, uint32_t pair_cnt, size_t coded_bytes) noexcept {
-    impl_stream_m2_patch_pair_unfolded<Ssse3NibbleOps>(cache_base, mom_base, srcs_a, srcs_b, dst_bins_a, dst_bins_b, c16s_a, c16s_b, z8s, pair_cnt, coded_bytes);
+void stream_m2_patch_pair_unfolded_ssse3(uint8_t* cache_base, uint8_t* mom_base, const uint8_t* const* srcs_a, const uint8_t* const* srcs_b, const uint8_t* dst_bins_a, const uint8_t* dst_bins_b, const uint16_t* c16s_a, const uint16_t* c16s_b, const uint8_t* z8s, uint32_t pair_cnt, size_t coded_bytes, size_t cache_stride) noexcept {
+    impl_stream_m2_patch_pair_unfolded<Ssse3NibbleOps>(cache_base, mom_base, srcs_a, srcs_b, dst_bins_a, dst_bins_b, c16s_a, c16s_b, z8s, pair_cnt, coded_bytes, cache_stride);
 }
-void stream_m2_patch_folded_d5_ssse3(uint8_t* cache_base, uint8_t* mom_base, const uint8_t* rho_pows, const uint8_t* const* srcs, const uint8_t* dst_as, const uint8_t* dst_ks, const uint16_t* c16s, const uint8_t* z8s, uint32_t pair_cnt, uint32_t total_cnt, size_t coded_bytes) noexcept {
-    impl_stream_m2_patch_folded_d5<Ssse3NibbleOps>(cache_base, mom_base, rho_pows, srcs, dst_as, dst_ks, c16s, z8s, pair_cnt, total_cnt, coded_bytes);
+void stream_m2_patch_folded_d5_ssse3(uint8_t* cache_base, uint8_t* mom_base, const uint8_t* rho_pows, const uint8_t* const* srcs, const uint8_t* dst_as, const uint8_t* dst_ks, const uint16_t* c16s, const uint8_t* z8s, uint32_t pair_cnt, uint32_t total_cnt, size_t coded_bytes, size_t cache_stride) noexcept {
+    impl_stream_m2_patch_folded_d5<Ssse3NibbleOps>(cache_base, mom_base, rho_pows, srcs, dst_as, dst_ks, c16s, z8s, pair_cnt, total_cnt, coded_bytes, cache_stride);
 }
 void stream_dot_gf32_1dst_ssse3(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
     impl_stream_dot_gf32_1dst<Ssse3NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);

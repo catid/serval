@@ -520,7 +520,7 @@ static inline void finish_gf64_8sym(uint8_t* dst,
 
 static inline void add_folded5_scaled_scalar(uint8_t* cb, const uint8_t* src, uint16_t c16,
                                              uint8_t k, const uint8_t* rho_pows,
-                                             size_t coded_bytes) noexcept {
+                                             size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
     const uint8_t b0 = static_cast<uint8_t>(c16 & 0xFFu);
     const uint8_t b1 = static_cast<uint8_t>(c16 >> 8u);
@@ -529,10 +529,10 @@ static inline void add_folded5_scaled_scalar(uint8_t* cb, const uint8_t* src, ui
     const uint8_t* const tws = kGf8Mul.row[static_cast<uint8_t>(b0 ^ b1)];
 
     uint8_t* const c0 = cb;
-    uint8_t* const c1 = cb + coded_bytes;
-    uint8_t* const c2 = cb + 2u * coded_bytes;
-    uint8_t* const c3 = cb + 3u * coded_bytes;
-    uint8_t* const c4 = cb + 4u * coded_bytes;
+    uint8_t* const c1 = cb + cache_stride;
+    uint8_t* const c2 = cb + 2u * cache_stride;
+    uint8_t* const c3 = cb + 3u * cache_stride;
+    uint8_t* const c4 = cb + 4u * cache_stride;
 
     if (k == 0u) {
         for (size_t off = 0u; off < half; ++off) {
@@ -770,7 +770,7 @@ void stream_dot_gf16_1dst_scalar(uint8_t* dst, const uint8_t* const* srcs,
 void stream_m2_eval_cache_scalar(uint8_t* dst, const uint8_t* cache_base,
                                  uint32_t A, uint32_t d,
                                  const uint8_t* c8_vec, const uint16_t* w16_vec,
-                                 size_t coded_bytes) noexcept {
+                                 size_t coded_bytes, size_t cache_stride) noexcept {
     if (coded_bytes == 0u || A == 0u) return;
     if (d == 0u) {
         std::memset(dst, 0, coded_bytes);
@@ -781,7 +781,7 @@ void stream_m2_eval_cache_scalar(uint8_t* dst, const uint8_t* cache_base,
         for (uint32_t a0 = 0u; a0 < A; a0 += 64u) {
             const uint32_t n = (A - a0 > 64u) ? 64u : (A - a0);
             for (uint32_t i = 0u; i < n; ++i) {
-                srcs[i] = cache_base + static_cast<size_t>(a0 + i) * coded_bytes;
+                srcs[i] = cache_base + static_cast<size_t>(a0 + i) * cache_stride;
             }
             stream_dot_gf16_1dst_scalar(dst, srcs, w16_vec + a0, n, coded_bytes, a0 > 0u);
         }
@@ -789,7 +789,7 @@ void stream_m2_eval_cache_scalar(uint8_t* dst, const uint8_t* cache_base,
     }
 
     const size_t half = coded_bytes >> 1u;
-    const size_t stride_A = static_cast<size_t>(A) * coded_bytes;
+    const size_t stride_A = static_cast<size_t>(A) * cache_stride;
     uint8_t* const dst_hi = dst + half;
     const uint32_t d_lim = (d < 8u) ? d : 8u;
     const uint8_t* tc[8];
@@ -799,7 +799,7 @@ void stream_m2_eval_cache_scalar(uint8_t* dst, const uint8_t* cache_base,
     for (uint32_t a = 0u; a < A; ++a) {
         const uint16_t w = w16_vec[a];
         if (w == 0u) continue;
-        const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * coded_bytes;
+        const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride;
         const uint8_t b0 = static_cast<uint8_t>(w & 0xFFu);
         const uint8_t b1 = static_cast<uint8_t>(w >> 8u);
         const uint8_t* const tw0 = kGf8Mul.row[b0];
@@ -838,14 +838,14 @@ void stream_m2_eval_cache_scalar(uint8_t* dst, const uint8_t* cache_base,
 void stream_m2_eval_cache_cm_d5_scalar(uint8_t* dst, const uint8_t* cache_base,
                                        uint32_t A, const uint8_t* c8_vec,
                                        const uint16_t* w16_vec,
-                                       size_t coded_bytes) noexcept {
+                                       size_t coded_bytes, size_t cache_stride) noexcept {
     if (coded_bytes == 0u || A == 0u) return;
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
-    const size_t s1 = coded_bytes;
-    const size_t s2 = coded_bytes * 2u;
-    const size_t s3 = coded_bytes * 3u;
-    const size_t s4 = coded_bytes * 4u;
+    const size_t s1 = cache_stride;
+    const size_t s2 = cache_stride * 2u;
+    const size_t s3 = cache_stride * 3u;
+    const size_t s4 = cache_stride * 4u;
     const bool all_one = (c8_vec[1] == 1u && c8_vec[2] == 1u && c8_vec[3] == 1u && c8_vec[4] == 1u);
 
     // 2-stage L1D-hot 512B/plane strip keeps GPR pressure <= 10 (0 GPR spills on x86-64!).
@@ -863,7 +863,7 @@ void stream_m2_eval_cache_cm_d5_scalar(uint8_t* dst, const uint8_t* cache_base,
         for (uint32_t a = 0u; a < A; ++a) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
-            const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * coded_bytes + sl;
+            const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * cache_stride + sl;
             const uint8_t* const p0h = p0 + half;
             if (all_one) {
                 size_t off = 0u;
@@ -931,7 +931,7 @@ void stream_r4_add_d_gf8_scalar(uint8_t* bank_base, const uint8_t* src,
 }
 
 void stream_r4_fold_class_gf8_scalar(uint8_t* class_base, uint32_t d,
-                                     const uint8_t* rho_pows, size_t coded_bytes) noexcept {
+                                     const uint8_t* rho_pows, size_t coded_bytes, size_t cache_stride) noexcept {
     if (d <= 1u || coded_bytes == 0u) return;
     const uint32_t d_lim = (d < 8u) ? d : 8u;
     if (d_lim == 5u && ((rho_pows[1] ^ rho_pows[2] ^ rho_pows[3] ^ rho_pows[4]) == 1u)) {
@@ -941,10 +941,10 @@ void stream_r4_fold_class_gf8_scalar(uint8_t* class_base, uint32_t d,
         const uint8_t* const tC = kGf8Mul.row[static_cast<uint8_t>(rho_pows[1] ^ rho_pows[2])];
         const uint8_t* const tD = kGf8Mul.row[static_cast<uint8_t>(rho_pows[4] ^ rho_pows[2])];
         uint8_t* const c0 = class_base;
-        uint8_t* const c1 = class_base + coded_bytes;
-        uint8_t* const c2 = class_base + 2u * coded_bytes;
-        uint8_t* const c3 = class_base + 3u * coded_bytes;
-        uint8_t* const c4 = class_base + 4u * coded_bytes;
+        uint8_t* const c1 = class_base + cache_stride;
+        uint8_t* const c2 = class_base + 2u * cache_stride;
+        uint8_t* const c3 = class_base + 3u * cache_stride;
+        uint8_t* const c4 = class_base + 4u * cache_stride;
         for (size_t off = 0u; off < coded_bytes; ++off) {
             const uint8_t x0 = c0[off], x1 = c1[off], x2 = c2[off], x3 = c3[off], x4 = c4[off];
             const uint8_t u1 = static_cast<uint8_t>(x1 ^ x4);
@@ -965,8 +965,8 @@ void stream_r4_fold_class_gf8_scalar(uint8_t* class_base, uint32_t d,
     if (d_lim == 3u && ((rho_pows[1] ^ rho_pows[2]) == 1u)) {
         // R4-K05: 1-multiply 3-point DFT over GF(4) subset of GF(2^8) (down from 4 multiplies, +7.8% m2_decode!)
         uint8_t* const c0 = class_base;
-        uint8_t* const c1 = class_base + coded_bytes;
-        uint8_t* const c2 = class_base + 2u * coded_bytes;
+        uint8_t* const c1 = class_base + cache_stride;
+        uint8_t* const c2 = class_base + 2u * cache_stride;
         const uint8_t* const t1 = kGf8Mul.row[rho_pows[1]];
         for (size_t off = 0u; off < coded_bytes; ++off) {
             const uint8_t x0 = c0[off], x1 = c1[off], x2 = c2[off];
@@ -980,7 +980,7 @@ void stream_r4_fold_class_gf8_scalar(uint8_t* class_base, uint32_t d,
     }
     for (size_t off = 0u; off < coded_bytes; ++off) {
         uint8_t x[8];
-        for (uint32_t k = 0u; k < d_lim; ++k) x[k] = class_base[static_cast<size_t>(k) * coded_bytes + off];
+        for (uint32_t k = 0u; k < d_lim; ++k) x[k] = class_base[static_cast<size_t>(k) * cache_stride + off];
         for (uint32_t h = 0u; h < d_lim; ++h) {
             uint8_t fh = x[0];
             uint32_t hk = h;
@@ -989,7 +989,7 @@ void stream_r4_fold_class_gf8_scalar(uint8_t* class_base, uint32_t d,
                 hk += h;
                 if (hk >= d_lim) hk -= d_lim;
             }
-            class_base[static_cast<size_t>(h) * coded_bytes + off] = fh;
+            class_base[static_cast<size_t>(h) * cache_stride + off] = fh;
         }
     }
 }
@@ -1083,14 +1083,14 @@ void stream_r4_add_src_r0_fused_scalar(uint8_t* raw_p, uint8_t* mom_base,
 void stream_m2_rebuild_chunk_scalar(uint8_t* cache_base, uint8_t* mom_base, uint32_t m_mom,
                                     const uint8_t* const* srcs, const uint8_t* dst_bins,
                                     const uint16_t* c16s, const uint8_t* z8s,
-                                    uint32_t cnt, size_t coded_bytes) noexcept {
+                                    uint32_t cnt, size_t coded_bytes, size_t cache_stride) noexcept {
     if (cnt == 0u || coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
     const uint32_t m_lim = (m_mom < 6u) ? m_mom : 6u;
 
     for (uint32_t i = 0u; i < cnt; ++i) {
         const uint8_t* const src = srcs[i];
-        uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * coded_bytes;
+        uint8_t* const bin0 = cache_base + static_cast<size_t>(dst_bins[i]) * cache_stride;
         uint8_t* const bin1 = bin0 + half;
         const uint16_t c16 = c16s[i];
         const uint8_t b0 = static_cast<uint8_t>(c16 & 0xFFu);
@@ -1107,9 +1107,9 @@ void stream_m2_rebuild_chunk_scalar(uint8_t* cache_base, uint8_t* mom_base, uint
             const uint8_t* const tz2 = kGf8Mul.row[z2];
             const uint8_t* const tz3 = kGf8Mul.row[z3];
             uint8_t* const m0 = mom_base;
-            uint8_t* const m1 = mom_base + coded_bytes;
-            uint8_t* const m2 = mom_base + 2u * coded_bytes;
-            uint8_t* const m3 = mom_base + 3u * coded_bytes;
+            uint8_t* const m1 = mom_base + cache_stride;
+            uint8_t* const m2 = mom_base + 2u * cache_stride;
+            uint8_t* const m3 = mom_base + 3u * cache_stride;
             for (size_t off = 0u; off < half; ++off) {
                 const size_t oh = half + off;
                 const uint8_t s0 = src[off], s1 = src[oh];
@@ -1144,7 +1144,7 @@ void stream_m2_rebuild_chunk_scalar(uint8_t* cache_base, uint8_t* mom_base, uint
             }
             if (z1 != 0u) {
                 for (uint32_t k = 1u; k < m_lim; ++k) {
-                    uint8_t* const mk = mom_base + static_cast<size_t>(k) * coded_bytes;
+                    uint8_t* const mk = mom_base + static_cast<size_t>(k) * cache_stride;
                     mk[off] ^= tz[k][s0];
                     mk[oh] ^= tz[k][s1];
                 }
@@ -1160,19 +1160,19 @@ void stream_m2_patch_pair_unfolded_scalar(uint8_t* cache_base, uint8_t* mom_base
                                           const uint8_t* dst_bins_b,
                                           const uint16_t* c16s_a, const uint16_t* c16s_b,
                                           const uint8_t* z8s, uint32_t pair_cnt,
-                                          size_t coded_bytes) noexcept {
+                                          size_t coded_bytes, size_t cache_stride) noexcept {
     if (pair_cnt == 0u || coded_bytes == 0u) return;
     const size_t half = coded_bytes >> 1u;
-    uint8_t* const m0 = mom_base + 0u * coded_bytes;
-    uint8_t* const m1 = mom_base + 1u * coded_bytes;
-    uint8_t* const m2 = mom_base + 2u * coded_bytes;
-    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+    uint8_t* const m0 = mom_base + 0u * cache_stride;
+    uint8_t* const m1 = mom_base + 1u * cache_stride;
+    uint8_t* const m2 = mom_base + 2u * cache_stride;
+    uint8_t* const m3 = mom_base + 3u * cache_stride;
 
     for (uint32_t i = 0u; i < pair_cnt; ++i) {
         const uint8_t* const sa = srcs_a[i];
         const uint8_t* const sb = srcs_b[i];
-        uint8_t* const ba = cache_base + static_cast<size_t>(dst_bins_a[i]) * coded_bytes;
-        uint8_t* const bb = cache_base + static_cast<size_t>(dst_bins_b[i]) * coded_bytes;
+        uint8_t* const ba = cache_base + static_cast<size_t>(dst_bins_a[i]) * cache_stride;
+        uint8_t* const bb = cache_base + static_cast<size_t>(dst_bins_b[i]) * cache_stride;
         scalar_mul_gf16_c16_range(ba, ba + half, sa, sa + half, c16s_a[i], half, true);
         scalar_mul_gf16_c16_range(bb, bb + half, sb, sb + half, c16s_b[i], half, true);
 
@@ -1206,21 +1206,21 @@ void stream_m2_patch_folded_d5_scalar(uint8_t* cache_base, uint8_t* mom_base,
                                       const uint8_t* dst_as, const uint8_t* dst_ks,
                                       const uint16_t* c16s, const uint8_t* z8s,
                                       uint32_t pair_cnt, uint32_t total_cnt,
-                                      size_t coded_bytes) noexcept {
+                                      size_t coded_bytes, size_t cache_stride) noexcept {
     if (total_cnt == 0u || coded_bytes == 0u) return;
-    uint8_t* const m0 = mom_base + 0u * coded_bytes;
-    uint8_t* const m1 = mom_base + 1u * coded_bytes;
-    uint8_t* const m2 = mom_base + 2u * coded_bytes;
-    uint8_t* const m3 = mom_base + 3u * coded_bytes;
+    uint8_t* const m0 = mom_base + 0u * cache_stride;
+    uint8_t* const m1 = mom_base + 1u * cache_stride;
+    uint8_t* const m2 = mom_base + 2u * cache_stride;
+    uint8_t* const m3 = mom_base + 3u * cache_stride;
 
     const uint32_t pair_end = pair_cnt * 2u;
     for (uint32_t i = 0u; i + 1u < pair_end && i + 1u < total_cnt; i += 2u) {
         const uint8_t* const sa = srcs[i];
         const uint8_t* const sb = srcs[i + 1u];
-        add_folded5_scaled_scalar(cache_base + static_cast<size_t>(dst_as[i]) * 5u * coded_bytes,
-                                  sa, c16s[i], dst_ks[i], rho_pows, coded_bytes);
-        add_folded5_scaled_scalar(cache_base + static_cast<size_t>(dst_as[i + 1u]) * 5u * coded_bytes,
-                                  sb, c16s[i + 1u], dst_ks[i + 1u], rho_pows, coded_bytes);
+        add_folded5_scaled_scalar(cache_base + static_cast<size_t>(dst_as[i]) * 5u * cache_stride,
+                                  sa, c16s[i], dst_ks[i], rho_pows, coded_bytes, cache_stride);
+        add_folded5_scaled_scalar(cache_base + static_cast<size_t>(dst_as[i + 1u]) * 5u * cache_stride,
+                                  sb, c16s[i + 1u], dst_ks[i + 1u], rho_pows, coded_bytes, cache_stride);
 
         const uint8_t z1 = z8s[i];
         if (z1 == 0u) {
@@ -1246,8 +1246,8 @@ void stream_m2_patch_folded_d5_scalar(uint8_t* cache_base, uint8_t* mom_base,
     }
     for (uint32_t i = pair_end; i < total_cnt; ++i) {
         const uint8_t* const src = srcs[i];
-        add_folded5_scaled_scalar(cache_base + static_cast<size_t>(dst_as[i]) * 5u * coded_bytes,
-                                  src, c16s[i], dst_ks[i], rho_pows, coded_bytes);
+        add_folded5_scaled_scalar(cache_base + static_cast<size_t>(dst_as[i]) * 5u * cache_stride,
+                                  src, c16s[i], dst_ks[i], rho_pows, coded_bytes, cache_stride);
         scalar_xor_range(m0, src, coded_bytes);
         const uint8_t z1 = z8s[i];
         if (z1 != 0u) {

@@ -486,7 +486,13 @@ namespace {
     if (!checked_mul_sz(u_cap, sizeof(PivotMeta), sz) || !alloc(sz, out.piv_meta_off)) return false;
     if (!checked_mul_sz(v_max, sizeof(VarMeta), sz) || !alloc(sz, out.var_meta_off)) return false;
 
-    if (!checked_mul_sz(cache_slots, coded_bytes, sz) || !alloc(sz, out.cache_off)) return false;
+    size_t cache_stride = 0u;
+    if (!checked_add_sz(coded_bytes,
+                        (coded_bytes >= 4096u && (coded_bytes & 511u) == 0u) ? size_t{192u} : size_t{0u},
+                        cache_stride) ||
+        !checked_mul_sz(cache_slots, cache_stride, sz) || !alloc(sz, out.cache_off)) {
+        return false;
+    }
     if (!checked_mul_sz(bit_words, sizeof(uint64_t), sz) || !alloc(sz, out.known_bits_off)) return false;
     if (!checked_mul_sz(bit_words, sizeof(uint64_t), sz) || !alloc(sz, out.cache_bits_off)) return false;
 
@@ -524,8 +530,12 @@ namespace {
     return dec->col_piv_mask + static_cast<size_t>(v) * static_cast<size_t>(dec->u_words);
 }
 
-[[nodiscard]] inline uint8_t* cache_slot_ptr(uint8_t* base, uint32_t idx, size_t coded_bytes) noexcept {
-    return base + static_cast<size_t>(idx) * coded_bytes;
+[[nodiscard]] inline constexpr size_t m2_cache_stride(size_t coded_bytes) noexcept {
+    return (coded_bytes >= 4096u && (coded_bytes & 511u) == 0u) ? (coded_bytes + 192u) : coded_bytes;
+}
+
+[[nodiscard]] inline uint8_t* cache_slot_ptr(uint8_t* base, uint32_t idx, size_t cache_stride) noexcept {
+    return base + static_cast<size_t>(idx) * cache_stride;
 }
 
 [[nodiscard]] inline uint8_t* scratch_slot_ptr(M2Decoder* dec, uint32_t idx) noexcept {
@@ -961,11 +971,12 @@ void shift_cache_moment_origin(M2Decoder* dec, uint16_t new_origin) noexcept {
     }
     const uint32_t L = dec->r4.L;
     const size_t S = dec->coded_bytes;
+    const size_t CS = m2_cache_stride(S);
     if (dec->m_mom == 4u) {
-        uint8_t* m0 = cache_slot_ptr(dec->cache_data, L + 0u, S);
-        uint8_t* m1 = cache_slot_ptr(dec->cache_data, L + 1u, S);
-        uint8_t* m2 = cache_slot_ptr(dec->cache_data, L + 2u, S);
-        uint8_t* m3 = cache_slot_ptr(dec->cache_data, L + 3u, S);
+        uint8_t* m0 = cache_slot_ptr(dec->cache_data, L + 0u, CS);
+        uint8_t* m1 = cache_slot_ptr(dec->cache_data, L + 1u, CS);
+        uint8_t* m2 = cache_slot_ptr(dec->cache_data, L + 2u, CS);
+        uint8_t* m3 = cache_slot_ptr(dec->cache_data, L + 3u, CS);
         uint8_t* tmp = scratch_slot_ptr(dec, 7u);
         const uint16_t d2 = serval::gf16_mul_log(delta, delta);
         packet_mul_add_gf16(*dec->kt, m1, m0, delta, S);
@@ -980,11 +991,11 @@ void shift_cache_moment_origin(M2Decoder* dec, uint16_t new_origin) noexcept {
             dpows[k] = serval::gf16_mul_log(dpows[k - 1u], delta);
         }
         for (int j = static_cast<int>(dec->m_mom) - 1; j >= 1; --j) {
-            uint8_t* mj = cache_slot_ptr(dec->cache_data, L + static_cast<uint32_t>(j), S);
+            uint8_t* mj = cache_slot_ptr(dec->cache_data, L + static_cast<uint32_t>(j), CS);
             for (int i = 0; i < j; ++i) {
                 if ((i & j) == i) {
                     packet_mul_add_gf16(*dec->kt, mj,
-                                        cache_slot_ptr(dec->cache_data, L + static_cast<uint32_t>(i), S),
+                                        cache_slot_ptr(dec->cache_data, L + static_cast<uint32_t>(i), CS),
                                         dpows[static_cast<uint32_t>(j - i)], S);
                 }
             }
@@ -999,9 +1010,10 @@ inline void set_cache_folded_mode(M2Decoder* dec, bool want_folded) noexcept {
     }
     const uint8_t* const rp = want_folded ? dec->rho_pows : dec->rho_inv_pows;
     const size_t S = dec->coded_bytes;
+    const size_t CS = m2_cache_stride(S);
     for (uint32_t a = 0u; a < dec->r4.A; ++a) {
-        uint8_t* const cls = dec->cache_data + static_cast<size_t>(a * 5u) * S;
-        dispatch_stream_r4_fold_class_gf8(dec->kt->isa, cls, 5u, rp, S);
+        uint8_t* const cls = dec->cache_data + static_cast<size_t>(a * 5u) * CS;
+        dispatch_stream_r4_fold_class_gf8(dec->kt->isa, cls, 5u, rp, S, CS);
     }
     dec->cache_folded = want_folded;
 }
@@ -1016,8 +1028,9 @@ void cache_patch_moments_only(M2Decoder* dec,
     const uint32_t m_mom = dec->m_mom;
     const uint32_t w_mask = dec->r4.w - 1u;
     uint8_t* mom_dsts[6];
+    const size_t CS = m2_cache_stride(S);
     for (uint32_t i = 0u; i < m_mom; ++i) {
-        mom_dsts[i] = cache_slot_ptr(dec->cache_data, L + i, S);
+        mom_dsts[i] = cache_slot_ptr(dec->cache_data, L + i, CS);
     }
     uint32_t j0 = 0u;
     while (j0 < cnt) {
@@ -1082,36 +1095,37 @@ void evaluate_cache_for_repair(M2Decoder* dec,
         }
         if (dec->cache_folded && A <= 64u) {
             const uint8_t* f_ptrs[64];
+            const size_t CS_f = m2_cache_stride(S);
             for (uint32_t a = 0u; a < A; ++a) {
-                f_ptrs[a] = cache_base + static_cast<size_t>(a * 5u + h_r) * S;
+                f_ptrs[a] = cache_base + static_cast<size_t>(a * 5u + h_r) * CS_f;
             }
             dispatch_stream_dot_gf16_1dst(dec->kt->isa, out_known_sum, f_ptrs, w16_all, A, S, /*accumulate=*/false);
         } else if (dec->cache_class_major) {
-            dispatch_stream_m2_eval_cache_cm_d5(dec->kt->isa, out_known_sum, cache_base, A, c8_vec, w16_all, S);
+            dispatch_stream_m2_eval_cache_cm_d5(dec->kt->isa, out_known_sum, cache_base, A, c8_vec, w16_all, S, m2_cache_stride(S));
         } else {
-            dispatch_stream_m2_eval_cache(dec->kt->isa, out_known_sum, cache_base, A, d, c8_vec, w16_all, S);
+            dispatch_stream_m2_eval_cache(dec->kt->isa, out_known_sum, cache_base, A, d, c8_vec, w16_all, S, m2_cache_stride(S));
         }
         used_fused = true;
     }
     if (!used_fused) {
-        // Fold 4 classes/batch (33.8 KiB total -> 100% L1D resident on Zen 5!)
+        const size_t CS_u = m2_cache_stride(S);
         for (uint32_t a0 = 0u; a0 < A; a0 += 4u) {
             const uint32_t chunk = (A - a0 > 4u) ? 4u : (A - a0);
             const uint8_t* fold_ptrs[4];
             if (d == 1u) {
                 for (uint32_t i = 0u; i < chunk; ++i) {
-                    fold_ptrs[i] = cache_base + static_cast<size_t>(a0 + i) * S;
+                    fold_ptrs[i] = cache_base + static_cast<size_t>(a0 + i) * CS_u;
                 }
             } else {
-                const uint8_t* slab_srcs[8];
-                for (uint32_t k = 0u; k < d; ++k) {
-                    slab_srcs[k] = cache_base + static_cast<size_t>(k * A + a0) * S;
-                }
-                uint8_t* fold_dst[1] = {scratch_slot_ptr(dec, 2u)};
-                dec->kt->matmul_gf8(fold_dst, 1u, slab_srcs, d, c8_vec, 0u,
-                                    static_cast<size_t>(chunk) * S, /*accumulate=*/false);
                 for (uint32_t i = 0u; i < chunk; ++i) {
-                    fold_ptrs[i] = scratch_slot_ptr(dec, 2u + i);
+                    const uint8_t* slab_srcs[8];
+                    for (uint32_t k = 0u; k < d; ++k) {
+                        slab_srcs[k] = cache_base + static_cast<size_t>(k * A + a0 + i) * CS_u;
+                    }
+                    uint8_t* fold_dst[1] = {scratch_slot_ptr(dec, 2u + i)};
+                    dec->kt->matmul_gf8(fold_dst, 1u, slab_srcs, d, c8_vec, 0u,
+                                        S, /*accumulate=*/false);
+                    fold_ptrs[i] = fold_dst[0];
                 }
             }
 
@@ -1149,8 +1163,9 @@ void evaluate_cache_for_repair(M2Decoder* dec,
         }
     }
     const uint8_t* mom_ptrs[6];
+    const size_t CS_m = m2_cache_stride(S);
     for (uint32_t i = 0u; i < dec->m_mom; ++i) {
-        mom_ptrs[i] = cache_base + static_cast<size_t>(L + i) * S;
+        mom_ptrs[i] = cache_base + static_cast<size_t>(L + i) * CS_m;
     }
     batch_matmul_gf32_1dst(*dec->kt, out_known_sum, mom_ptrs, dec->m_mom, a_prime, S,
                            /*accumulate=*/true);
@@ -1188,7 +1203,8 @@ void cache_apply_patch_chunk(M2Decoder* dec,
     }
 
     {
-        uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L) * S;
+        const size_t CS = m2_cache_stride(S);
+        uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L) * CS;
         const uint32_t A = dec->r4.A;
         auto run_fused_slice = [&](uint32_t j0, uint32_t run_n) noexcept {
             uint8_t dst_bins[64];
@@ -1233,10 +1249,10 @@ void cache_apply_patch_chunk(M2Decoder* dec,
             if (dec->cache_folded) {
                 dispatch_stream_m2_patch_folded_d5(dec->kt->isa, dec->cache_data, mom_base, dec->rho_pows,
                                                    ptrs + j0, dst_as, dst_ks, c16_arr, z8_arr,
-                                                   0u, run_n, S);
+                                                   0u, run_n, S, CS);
             } else {
                 dispatch_stream_m2_rebuild_chunk(dec->kt->isa, dec->cache_data, mom_base, m_mom,
-                                                 ptrs + j0, dst_bins, c16_arr, z8_arr, run_n, S);
+                                                 ptrs + j0, dst_bins, c16_arr, z8_arr, run_n, S, CS);
             }
         };
 
@@ -1325,7 +1341,7 @@ CHEETAH_NOINLINE void apply_paired_cache_patch_exec(M2Decoder* dec,
     const uint64_t w64 = static_cast<uint64_t>(dec->r4.w);
     const uint32_t b_q_p = r4_bank_base_freq(dec->r4, q_r);
     const auto& tbl_p = serval::gf16_log_exp_tables();
-    uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L_p) * S;
+    uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L_p) * m2_cache_stride(S);
 
     // Compact index-only pair/single lists (256 B total, zero ctz scans, overflow-safe, sorted order).
     uint8_t pair_r[64];
@@ -1448,7 +1464,7 @@ CHEETAH_NOINLINE void apply_paired_cache_patch_exec(M2Decoder* dec,
                 }
                 dispatch_stream_m2_patch_folded_d5(dec->kt->isa, dec->cache_data, mom_base, dec->rho_pows,
                                                    stg.f.srcs, stg.f.as, stg.f.ks, stg.f.c16,
-                                                   stg.f.z8, run_p, run_p * 2u, S);
+                                                   stg.f.z8, run_p, run_p * 2u, S, m2_cache_stride(S));
             } else {
                 for (uint32_t t = 0u; t < run_p; ++t) {
                     const uint64_t sa = rem_seqs[pair_r[pi + t]];
@@ -1480,7 +1496,7 @@ CHEETAH_NOINLINE void apply_paired_cache_patch_exec(M2Decoder* dec,
                                                        stg.u.srcs_a, stg.u.srcs_b,
                                                        stg.u.bins_a, stg.u.bins_b,
                                                        stg.u.c16_a, stg.u.c16_b,
-                                                       stg.u.z8, run_p, S);
+                                                       stg.u.z8, run_p, S, m2_cache_stride(S));
             }
             pi = pj;
         }
@@ -1740,7 +1756,7 @@ CHEETAH_NOINLINE void rebuild_cache_bank_transition(M2Decoder* dec,
     for (uint32_t bin = 0u; bin < L; ++bin) {
         const uint32_t off = (bin >= start_mod_L) ? (bin - start_mod_L) : (bin + L - start_mod_L);
         const uint32_t dst_slot = dec->cache_class_major ? ((bin % A) * 5u + (bin / A)) : bin;
-        uint8_t* const b_dst = cache_slot_ptr(dec->cache_data, dst_slot, S);
+        uint8_t* const b_dst = cache_slot_ptr(dec->cache_data, dst_slot, m2_cache_stride(S));
         if (scan_hi <= win_start || static_cast<uint64_t>(off) >= scan_hi - win_start) {
             std::memset(b_dst, 0, S);
             continue;
@@ -1812,9 +1828,9 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
     uint32_t cnt = 0u;
     {
         const auto rebuild_chunk_fn = resolve_stream_m2_rebuild_chunk(dec->kt->isa);
-        std::memset(dec->cache_data, 0, static_cast<size_t>(L + m_mom) * S);
+        std::memset(dec->cache_data, 0, static_cast<size_t>(L + m_mom) * m2_cache_stride(S));
         dec->cache_mom_origin = 0u;
-        uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L) * S;
+        uint8_t* const mom_base = dec->cache_data + static_cast<size_t>(L) * m2_cache_stride(S);
 
         const uint8_t* r_ptrs[64];
         uint8_t r_bins[64];
@@ -1830,7 +1846,7 @@ CHEETAH_NOINLINE void rebuild_cache_full(M2Decoder* dec,
                 shift_cache_moment_origin(dec, cur_stripe);
             }
             rebuild_chunk_fn(dec->cache_data, mom_base, m_mom,
-                             r_ptrs, r_bins, r_c16, r_z8, r_cnt, S);
+                             r_ptrs, r_bins, r_c16, r_z8, r_cnt, S, m2_cache_stride(S));
             r_cnt = 0u;
         };
 
@@ -3629,7 +3645,7 @@ serval_status_t m2_decoder_create(const serval_v2_options_t* opts,
     dec->piv_meta = start_trivial_array<PivotMeta>(base + layout.piv_meta_off, layout.u_cap);
     dec->var_meta = start_trivial_array<VarMeta>(base + layout.var_meta_off, layout.v_max);
     dec->cache_data = start_trivial_array<uint8_t>(
-        base + layout.cache_off, static_cast<size_t>(layout.cache_slots) * layout.coded_bytes);
+        base + layout.cache_off, static_cast<size_t>(layout.cache_slots) * m2_cache_stride(layout.coded_bytes));
     dec->known_bits = start_trivial_array<uint64_t>(base + layout.known_bits_off, layout.bit_words);
     dec->cache_bits = start_trivial_array<uint64_t>(base + layout.cache_bits_off, layout.bit_words);
     dec->scratch_pkt = start_trivial_array<uint8_t>(
