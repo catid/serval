@@ -12,7 +12,8 @@
 // Internal Preconditions (enforced by callers in v2_stream/*.cpp):
 //   - Disjointness (`__restrict` contract): dst must be disjoint from srcs[0..cnt-1] (and
 //     dsts[0..cnt-1] must be pairwise disjoint and disjoint from src in mul_add_1src),
-//     except tiny_scale_gf{32,64}_64b_* which explicitly supports in-place dst == src.
+//     except tiny_scale_gf{32,64}_64b_* (in-place dst == src) and stream_uep_dot_gf32_1dst_*
+//     (exact srcs[i] == dst self-alias folded before disjoint accumulation). Partial overlap is UB.
 //   - Planar GF(2^16) leaves: coded_bytes % 2 == 0 (layout [lo_half | hi_half]).
 //   - Planar GF(2^32) leaves: coded_bytes % 4 == 0 (layout [p0 | p2 | p1 | p3]).
 //   - 64-byte planar leaves (tiny_*_gf{32,64}_64b*): exact 64-byte buffers.

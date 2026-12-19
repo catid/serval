@@ -1271,7 +1271,7 @@ void stream_dot_gf32_1dst_scalar(uint8_t* dst, const uint8_t* const* srcs,
     const size_t q = coded_bytes >> 2u;
     const size_t q2 = q * 2u;
     const size_t q3 = q * 3u;
-    constexpr size_t kChunk = 512u;
+    constexpr size_t kChunk = 128u;
     alignas(64) uint8_t p0[kChunk], p1[kChunk], q0[kChunk], q1[kChunk], r0[kChunk], r1[kChunk];
     alignas(64) uint8_t u0[kChunk], u1[kChunk];
 
@@ -1346,7 +1346,7 @@ void stream_mul_add_gf32_1src_scalar(uint8_t* const* dsts, uint32_t cnt,
     const size_t q = coded_bytes >> 2u;
     const size_t q2 = q * 2u;
     const size_t q3 = q * 3u;
-    constexpr size_t kChunk = 512u;
+    constexpr size_t kChunk = 128u;
     alignas(64) uint8_t p0[kChunk], p1[kChunk], q0[kChunk], q1[kChunk], r0[kChunk], r1[kChunk];
     alignas(64) uint8_t u0[kChunk], u1[kChunk];
 

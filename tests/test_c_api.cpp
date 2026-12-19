@@ -4020,30 +4020,49 @@ void test_wave_c4_abi_and_perf_fixes() {
                         SERVAL_STATUS_OK);
             }
 
-            std::vector<uint8_t> rbuf(256u * rwire, 0u);
-            std::vector<uint8_t*> rptrs(256u);
-            std::vector<const uint8_t*> crptrs(256u);
-            std::vector<serval_stream_repair_header_t> rhdrs(256u);
-            for (uint32_t i = 0u; i < 256u; ++i) {
+            constexpr uint32_t kMaxBatchTest = 513u;
+            std::vector<uint8_t> rbuf(kMaxBatchTest * rwire, 0u);
+            std::vector<uint8_t*> rptrs(kMaxBatchTest);
+            std::vector<const uint8_t*> crptrs(kMaxBatchTest);
+            std::vector<serval_stream_repair_header_t> rhdrs(kMaxBatchTest);
+            for (uint32_t i = 0u; i < kMaxBatchTest; ++i) {
                 rptrs[i] = rbuf.data() + static_cast<size_t>(i) * rwire;
                 crptrs[i] = rptrs[i];
             }
             {
                 ScopedDenyAllocs deny;
-                for (uint32_t cnt : {1u, 4u, 16u, 64u, 256u, 16u, 256u}) {
+                for (uint32_t cnt : {1u, 4u, 16u, 64u, 256u, 257u, 258u, 512u, 513u, 16u, 257u}) {
+                    const uint64_t seq_before = serval_stream_encoder_next_repair_seq(senc.get());
                     CHECK(serval_stream_encoder_emit_repair_batch(
                               senc.get(), cnt, rptrs.data(), nullptr, rhdrs.data()) ==
                           SERVAL_STATUS_OK);
+                    CHECK(serval_stream_encoder_next_repair_seq(senc.get()) == seq_before + cnt);
+                    CHECK(rhdrs[cnt - 1u].repair_seq == seq_before + cnt - 1u);
                     CHECK(serval_stream_decoder_add_repair_batch(
                               sdec.get(), rhdrs.data(), crptrs.data(), nullptr, cnt) ==
                           SERVAL_STATUS_OK);
+
+                    const uint64_t cseq_before = serval_stream_encoder_next_repair_seq(senc.get());
                     CHECK(serval_stream_encoder_emit_repair_batch_contiguous(
                               senc.get(), cnt, rbuf.data(), cnt * rwire, rwire, rhdrs.data()) ==
                           SERVAL_STATUS_OK);
+                    CHECK(serval_stream_encoder_next_repair_seq(senc.get()) == cseq_before + cnt);
+                    CHECK(rhdrs[cnt - 1u].repair_seq == cseq_before + cnt - 1u);
                     CHECK(serval_stream_decoder_add_repair_batch_contiguous(
                               sdec.get(), rhdrs.data(), rbuf.data(), cnt * rwire, rwire, cnt) ==
                           SERVAL_STATUS_OK);
                 }
+                // Upfront validation across chunk boundary (corrupt header at index 257 of 258):
+                // MUST reject with INVALID_ARGUMENT before ingesting chunk 0 and with 0 allocs!
+                serval_stream_repair_header_t saved_h = rhdrs[257u];
+                rhdrs[257u].reserved = 1u;
+                CHECK(serval_stream_decoder_add_repair_batch(
+                          sdec.get(), rhdrs.data(), crptrs.data(), nullptr, 258u) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                CHECK(serval_stream_decoder_add_repair_batch_contiguous(
+                          sdec.get(), rhdrs.data(), rbuf.data(), 258u * rwire, rwire, 258u) ==
+                      SERVAL_STATUS_INVALID_ARGUMENT);
+                rhdrs[257u] = saved_h;
                 CHECK(deny.attempts() == 0u);
             }
             CHECK(serval_c_test_stream_encoder_ptrs_cleared(senc.get()) == 1);

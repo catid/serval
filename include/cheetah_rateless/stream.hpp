@@ -2147,6 +2147,9 @@ public:
                                            Workspace& scratch,
                                            ParallelForFn parallel_for = {}) noexcept;
 
+    // Non-mutating preflight of encoder readiness and UINT64_MAX sequence headroom for `count` repairs.
+    [[nodiscard]] Status preflight_emit_repair_batch_count(uint32_t count) const noexcept;
+
     [[nodiscard]] bool initialized() const noexcept { return impl_ != nullptr; }
     [[nodiscard]] const StreamConfig& config() const noexcept;
     [[nodiscard]] uint64_t window_start() const noexcept;
@@ -2354,6 +2357,10 @@ public:
                                           uint32_t count,
                                           Workspace& scratch,
                                           ParallelForFn parallel_for = {}) noexcept;
+
+    // Non-mutating upfront repair header validation matching add_repair_batch() preflight 1:1.
+    [[nodiscard]] Status validate_repair_batch_header(const RepairHeader& hdr,
+                                                      size_t repair_bytes) const noexcept;
 
     [[nodiscard]] bool initialized() const noexcept { return impl_ != nullptr; }
     [[nodiscard]] const StreamConfig& config() const noexcept;

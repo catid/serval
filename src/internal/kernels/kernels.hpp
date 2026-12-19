@@ -941,19 +941,78 @@ consteval bool verify_kernel_table_manifest() noexcept {
     return metadata_ok && order_ok && (slot_count == kKernelTableSlotCount);
 }
 
-#define SERVAL_DETAIL_KT_EXT_IS_SCALAR(slot) \
-    + ((kt.slot == &detail::scalar_##slot) ? size_t{1u} : size_t{0u})
+// Check whether slot pointer `fn` (whose own scalar counterpart is `own_scalar`)
+// matches ANY of the 51 `detail::scalar_*` entry points across the entire manifest.
+// Checking `fn == own_scalar` first short-circuits legitimate scalar-backed slots so
+// GCC 13 `-fsanitize=undefined` never evaluates `extern_scalar_a == extern_scalar_b`
+// on valid tables, while cross-slot scalar substitution (`kt.slot_a = &detail::scalar_slot_b`)
+// sets `cross_slot = true` (or fails GCC UBSan constant evaluation) and fails compilation.
+template <typename FnPtr>
+consteval bool slot_matches_any_ext_scalar_ce(FnPtr fn,
+                                              FnPtr own_ext_scalar,
+                                              bool has_own_ext,
+                                              bool& cross_slot) noexcept {
+    if (has_own_ext && fn == own_ext_scalar) {
+        return true;
+    }
+#define SERVAL_DETAIL_MATCH_ANY_SCALAR_CE(cand)                                       \
+    if constexpr (std::is_same_v<FnPtr, decltype(&detail::scalar_##cand)>) {          \
+        if ((!has_own_ext || fn != own_ext_scalar) && fn == &detail::scalar_##cand) { \
+            cross_slot = true;                                                        \
+            return true;                                                              \
+        }                                                                             \
+    }
+    SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_MATCH_ANY_SCALAR_CE)
+#undef SERVAL_DETAIL_MATCH_ANY_SCALAR_CE
+    return false;
+}
+
+template <typename FnPtr>
+constexpr bool is_any_scalar_table_fn(const KernelTable& scalar_kt, FnPtr fn) noexcept {
+#define SERVAL_DETAIL_MATCH_ANY_SCALAR_RT(cand)                              \
+    if constexpr (std::is_same_v<FnPtr, decltype(scalar_kt.cand)>) {         \
+        if (fn == scalar_kt.cand) {                                          \
+            return true;                                                     \
+        }                                                                    \
+    }
+    SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_DETAIL_MATCH_ANY_SCALAR_RT)
+#undef SERVAL_DETAIL_MATCH_ANY_SCALAR_RT
+    return false;
+}
+
+consteval size_t kernel_table_any_scalar_slot_count(const KernelTable& kt) noexcept {
+    bool cross_slot = false;
+    size_t count = 0u;
+#define SERVAL_DETAIL_ACCUM_CORE_SCALAR_SLOT(slot)                                        \
+    if (slot_matches_any_ext_scalar_ce(kt.slot, static_cast<decltype(kt.slot)>(nullptr),  \
+                                       false, cross_slot)) {                              \
+        ++count;                                                                          \
+    }
+#define SERVAL_DETAIL_ACCUM_EXT_SCALAR_SLOT(slot)                                         \
+    if (slot_matches_any_ext_scalar_ce(kt.slot, &detail::scalar_##slot,                   \
+                                       true, cross_slot)) {                               \
+        ++count;                                                                          \
+    }
+    SERVAL_KERNEL_TABLE_FOR_EACH_CORE_SLOT(SERVAL_DETAIL_ACCUM_CORE_SCALAR_SLOT)
+    SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_ACCUM_EXT_SCALAR_SLOT)
+#undef SERVAL_DETAIL_ACCUM_CORE_SCALAR_SLOT
+#undef SERVAL_DETAIL_ACCUM_EXT_SCALAR_SLOT
+    return cross_slot ? (kKernelTableSlotCount + 1u) : count;
+}
+
+consteval bool kernel_table_no_cross_slot_scalar(const KernelTable& kt) noexcept {
+    return kernel_table_any_scalar_slot_count(kt) <= kKernelTableSlotCount;
+}
 
 consteval bool kernel_table_slots_complete(const KernelTable& kt) noexcept {
     return (kt.name != nullptr) SERVAL_KERNEL_TABLE_FOR_EACH_CORE_SLOT(SERVAL_DETAIL_KT_CORE_NONNULL)
-        SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_KT_EXT_NONNULL);
+        SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_KT_EXT_NONNULL)
+        && kernel_table_no_cross_slot_scalar(kt);
 }
 
 consteval size_t kernel_table_ext_scalar_slot_count(const KernelTable& kt) noexcept {
-    return size_t{0u} SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_KT_EXT_IS_SCALAR);
+    return kernel_table_any_scalar_slot_count(kt);
 }
-
-#undef SERVAL_DETAIL_KT_EXT_IS_SCALAR
 
 #undef SERVAL_DETAIL_KT_BIND
 #undef SERVAL_DETAIL_KT_ADDR_EQ

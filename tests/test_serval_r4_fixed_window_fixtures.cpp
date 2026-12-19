@@ -15,12 +15,14 @@
 //      all three 25-hole witness masks on frozen W=1024 windows.
 
 #include "serval.hpp"
+#include "cheetah_rateless/workspace.hpp"
 #include "serval/serval_c.h"
 
 #include "internal/kernels/kernels.hpp"
 #include "internal/v2_common/v2_primitives.hpp"
 #include "internal/v2_stream/m2_dec.hpp"
 #include "internal/v2_stream/r4_stream.hpp"
+#include "internal/v2_stream/uep_stream.hpp"
 #include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
 
 #include <algorithm>
@@ -60,13 +62,13 @@ struct AlignedBuf {
 
     explicit AlignedBuf(size_t n) : bytes(n) {
         const size_t alloc_sz = ((n + 63u) / 64u) * 64u;
-        if (posix_memalign(&ptr, 64u, alloc_sz == 0u ? 64u : alloc_sz) != 0) {
-            ptr = nullptr;
-        } else {
-            std::memset(ptr, 0, alloc_sz == 0u ? 64u : alloc_sz);
+        const size_t req = (alloc_sz == 0u) ? 64u : alloc_sz;
+        ptr = serval::aligned_alloc_bytes(req, 64u);
+        if (ptr != nullptr) {
+            std::memset(ptr, 0, req);
         }
     }
-    ~AlignedBuf() { std::free(ptr); }
+    ~AlignedBuf() { serval::aligned_free_bytes(ptr); }
     AlignedBuf(const AlignedBuf&) = delete;
     AlignedBuf& operator=(const AlignedBuf&) = delete;
 };
@@ -931,12 +933,123 @@ void test_uep_and_t32_protocol_contract_fixtures() {
 }
 
 
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS)
+void test_uep_fused_dot_self_alias_all_isas() {
+    // P1-3 regression suite: exercise fused_dot_1dst_gf16 and fused_dot_1dst_gf8 exact dst == srcs[i]
+    // self-aliasing (including cnt=1, coeff=2, accumulate=false, q_simd=16, plane_stride=32 AND
+    // q_simd == plane_stride, accumulate=true, multi-alias cancellation, and mixed disjoint sources)
+    // across EVERY compiled KernelTable backend without violating matmul disjointness preconditions.
+    const serval::KernelTable& scalar_kt = serval::get_kernels_for_isa(serval::IsaLevel::Scalar);
+    const serval::IsaLevel isas[] = {
+        serval::IsaLevel::Scalar,
+        serval::IsaLevel::Ssse3,
+        serval::IsaLevel::Avx128,
+        serval::IsaLevel::Avx2,
+        serval::IsaLevel::Avx2Gfni,
+        serval::IsaLevel::Avx512,
+        serval::IsaLevel::Avx512Gfni,
+        serval::IsaLevel::Neon,
+    };
+    const size_t strides[] = {32u, 64u, 192u};
+    const size_t q_simds[] = {16u, 32u, 64u, 192u};
+
+    for (serval::IsaLevel req_isa : isas) {
+        const serval::KernelTable& kt = serval::get_kernels_for_isa(req_isa);
+        for (size_t ps : strides) {
+            for (size_t qs : q_simds) {
+                if (qs > ps) continue;
+                AlignedBuf init_dst(2u * ps), s_a(2u * ps), s_b(2u * ps);
+                AlignedBuf got(2u * ps), ref(2u * ps), clean_self(2u * ps);
+                auto* p_init = static_cast<uint8_t*>(init_dst.ptr);
+                auto* p_a = static_cast<uint8_t*>(s_a.ptr);
+                auto* p_b = static_cast<uint8_t*>(s_b.ptr);
+                auto* p_got = static_cast<uint8_t*>(got.ptr);
+                auto* p_ref = static_cast<uint8_t*>(ref.ptr);
+                auto* p_self = static_cast<uint8_t*>(clean_self.ptr);
+                for (size_t b = 0u; b < 2u * ps; ++b) {
+                    p_init[b] = static_cast<uint8_t>((b * 37u + 11u) ^ 0xA5u);
+                    p_a[b] = static_cast<uint8_t>((b * 53u + 7u) ^ 0x3Cu);
+                    p_b[b] = static_cast<uint8_t>((b * 97u + 23u) ^ 0x69u);
+                }
+
+                // 1) Minimal single-source self-alias (cnt=1, srcs[0]==dst, coeff=2 and 0x5A3C, acc=false/true)
+                for (uint16_t c16 : {uint16_t{0u}, uint16_t{1u}, uint16_t{2u}, uint16_t{0x5A3Cu}}) {
+                    for (bool acc : {false, true}) {
+                        std::memcpy(p_got, p_init, 2u * ps);
+                        std::memcpy(p_ref, p_init, 2u * ps);
+                        std::memcpy(p_self, p_init, 2u * ps);
+                        const uint8_t* alias_srcs[1] = {p_got};
+                        const uint8_t* disj_srcs[1] = {p_self};
+                        serval::v2::stream::uep_test_fused_dot_1dst_gf16(
+                            kt, p_got, alias_srcs, &c16, 1u, ps, qs, acc);
+                        serval::v2::stream::uep_test_fused_dot_1dst_gf16(
+                            scalar_kt, p_ref, disj_srcs, &c16, 1u, ps, qs, acc);
+                        CHECK(std::memcmp(p_got, p_ref, 2u * ps) == 0);
+                    }
+                }
+
+                // 2) Mixed multi-alias + disjoint sources in GF16
+                for (bool acc : {false, true}) {
+                    std::memcpy(p_got, p_init, 2u * ps);
+                    std::memcpy(p_ref, p_init, 2u * ps);
+                    std::memcpy(p_self, p_init, 2u * ps);
+                    const uint8_t* alias_srcs[4] = {p_got, p_a, p_got, p_b};
+                    const uint8_t* disj_srcs[4] = {p_self, p_a, p_self, p_b};
+                    const uint16_t c16s[4] = {0x1234u, 0xBEEFu, 0x1236u, 0x0042u};  // net self coeff = 2 (or 3 w/ acc)
+                    serval::v2::stream::uep_test_fused_dot_1dst_gf16(
+                        kt, p_got, alias_srcs, c16s, 4u, ps, qs, acc);
+                    serval::v2::stream::uep_test_fused_dot_1dst_gf16(
+                        scalar_kt, p_ref, disj_srcs, c16s, 4u, ps, qs, acc);
+                    CHECK(std::memcmp(p_got, p_ref, 2u * ps) == 0);
+                }
+
+                // 3) Minimal single-source & mixed self-alias in GF8 (both general and all_ones_xor)
+                for (uint8_t c8 : {uint8_t{0u}, uint8_t{1u}, uint8_t{2u}, uint8_t{0xB7u}}) {
+                    for (bool acc : {false, true}) {
+                        std::memcpy(p_got, p_init, ps);
+                        std::memcpy(p_ref, p_init, ps);
+                        std::memcpy(p_self, p_init, ps);
+                        const uint8_t* alias_srcs[1] = {p_got};
+                        const uint8_t* disj_srcs[1] = {p_self};
+                        serval::v2::stream::uep_test_fused_dot_1dst_gf8(
+                            kt, p_got, alias_srcs, &c8, 1u, qs, acc, false);
+                        serval::v2::stream::uep_test_fused_dot_1dst_gf8(
+                            scalar_kt, p_ref, disj_srcs, &c8, 1u, qs, acc, false);
+                        CHECK(std::memcmp(p_got, p_ref, ps) == 0);
+                    }
+                }
+                for (bool all_ones : {false, true}) {
+                    for (bool acc : {false, true}) {
+                        std::memcpy(p_got, p_init, ps);
+                        std::memcpy(p_ref, p_init, ps);
+                        std::memcpy(p_self, p_init, ps);
+                        const uint8_t* alias_srcs[3] = {p_got, p_a, p_b};
+                        const uint8_t* disj_srcs[3] = {p_self, p_a, p_b};
+                        const uint8_t c8s[3] = {all_ones ? uint8_t{1u} : uint8_t{2u},
+                                                all_ones ? uint8_t{1u} : uint8_t{0x53u},
+                                                all_ones ? uint8_t{1u} : uint8_t{0xCAu}};
+                        serval::v2::stream::uep_test_fused_dot_1dst_gf8(
+                            kt, p_got, alias_srcs, c8s, 3u, qs, acc, all_ones);
+                        serval::v2::stream::uep_test_fused_dot_1dst_gf8(
+                            scalar_kt, p_ref, disj_srcs, c8s, 3u, qs, acc, all_ones);
+                        CHECK(std::memcmp(p_got, p_ref, ps) == 0);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
 int main() {
     test_rank24_witnesses_nullspace_and_payloads();
     test_lag_horizon_admission_boundary();
     test_w128_five_hole_same_residue_fixture();
     test_public_v1_contiguous_batch_all_351_pairs();
     test_uep_and_t32_protocol_contract_fixtures();
+#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS)
+    test_uep_fused_dot_self_alias_all_isas();
+#endif
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED with %d errors\n", g_failures);

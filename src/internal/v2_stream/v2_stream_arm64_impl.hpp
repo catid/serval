@@ -493,6 +493,9 @@ static CHEETAH_FORCE_INLINE void arm64_pack_tw64_rt(uint64_t c64, Arm64Tw64Pad& 
     const Tw32Entry ea = make_tw32_rt(c0);
     const Tw32Entry eb = make_tw32_rt(gf32_mul_gamma_rt(c1));
     const Tw32Entry es = make_tw32_rt(c0 ^ c1);
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
     for (uint32_t m = 0u; m < 9u; ++m) {
         out.a.k[m] = ea.k[m];
         out.b.k[m] = eb.k[m];
@@ -537,16 +540,75 @@ static CHEETAH_NOINLINE void arm64_tiny_dot_gf64_64b(uint8_t* dst,
         arm64_tiny_scale_gf64_64b(dst, srcs[0], coeffs[0], accumulate);
         return;
     }
-    uint8x16_t L0 = vdupq_n_u8(0u), L1 = vdupq_n_u8(0u), L2 = vdupq_n_u8(0u), L3 = vdupq_n_u8(0u);
+    // 3-stage 4-accumulator Karatsuba schedule: keeps live Q-registers <= 23/32
+    // across baseline ARMv8.0-A NEON and NEON+SHA3 under GCC & Clang -O2/-O3 (0 Q-spills).
     uint8x16_t H0 = vdupq_n_u8(0u), H1 = vdupq_n_u8(0u), H2 = vdupq_n_u8(0u), H3 = vdupq_n_u8(0u);
-    Arm64Tw64Pad p{};
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint32_t c0 = static_cast<uint32_t>(coeffs[i]);
+        if (c0 == 0u) continue;
+        const uint8x16_t tw_a = arm64_make_tw32_vec_rt(c0);
+        const uint8_t* const sp = srcs[i];
+        const uint8x16_t a02 = vld1q_u8(sp + 0u);
+        const uint8x16_t a13 = vld1q_u8(sp + 16u);
+        arm64_gf32_mac8_pmull_vec(H0, H1, H2, H3,
+                                  vget_low_u8(a02), vget_low_u8(a13),
+                                  vget_high_u8(a02), vget_high_u8(a13), tw_a);
+        ARM64_PIN_VEC4(H0, H1, H2, H3);
+    }
+
+    uint8x16_t L0 = H0, L1 = H1, L2 = H2, L3 = H3;
+    ARM64_PIN_VEC4(L0, L1, L2, L3);
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint32_t c1 = static_cast<uint32_t>(coeffs[i] >> 32u);
+        if (c1 == 0u) continue;
+        const uint8x16_t tw_b = arm64_make_tw32_vec_rt(gf32_mul_gamma_rt(c1));
+        const uint8_t* const sp = srcs[i];
+        const uint8x16_t b02 = vld1q_u8(sp + 32u);
+        const uint8x16_t b13 = vld1q_u8(sp + 48u);
+        arm64_gf32_mac8_pmull_vec(L0, L1, L2, L3,
+                                  vget_low_u8(b02), vget_low_u8(b13),
+                                  vget_high_u8(b02), vget_high_u8(b13), tw_b);
+        ARM64_PIN_VEC4(L0, L1, L2, L3);
+    }
+
+    uint8x16_t lo0, lo1;
+    {
+        const uint8x16_t red_lo = vld1q_u8(kNibble.entry[0x1Du].lo);
+        const uint8x16_t red_hi = vld1q_u8(kNibble.entry[0x1Du].hi);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        lo0 = arm64_reduce_pmull_p8(L0, L2, red_lo, red_hi, mask_0f);
+        lo1 = arm64_reduce_pmull_p8(L1, L3, red_lo, red_hi, mask_0f);
+    }
+
     for (uint32_t i = 0u; i < cnt; ++i) {
         const uint64_t c = coeffs[i];
-        if (c == 0u) continue;
-        arm64_pack_tw64_rt(c, p);
-        arm64_gf64_mac_pkt_pmull_vec(L0, L1, L2, L3, H0, H1, H2, H3, srcs[i], p.a.k, p.b.k, p.s.k);
+        const uint32_t cs = static_cast<uint32_t>(c) ^ static_cast<uint32_t>(c >> 32u);
+        if (cs == 0u) continue;
+        const uint8x16_t tw_s = arm64_make_tw32_vec_rt(cs);
+        const uint8_t* const sp = srcs[i];
+        const uint8x16_t u02 = veorq_u8(vld1q_u8(sp + 0u), vld1q_u8(sp + 32u));
+        const uint8x16_t u13 = veorq_u8(vld1q_u8(sp + 16u), vld1q_u8(sp + 48u));
+        arm64_gf32_mac8_pmull_vec(H0, H1, H2, H3,
+                                  vget_low_u8(u02), vget_low_u8(u13),
+                                  vget_high_u8(u02), vget_high_u8(u13), tw_s);
+        ARM64_PIN_VEC4(H0, H1, H2, H3);
     }
-    arm64_finish_gf64_64b_pmull(dst, L0, L1, L2, L3, H0, H1, H2, H3, accumulate);
+
+    const uint8x16_t red_lo = vld1q_u8(kNibble.entry[0x1Du].lo);
+    const uint8x16_t red_hi = vld1q_u8(kNibble.entry[0x1Du].hi);
+    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+    uint8x16_t hi0 = arm64_reduce_pmull_p8(H0, H2, red_lo, red_hi, mask_0f);
+    uint8x16_t hi1 = arm64_reduce_pmull_p8(H1, H3, red_lo, red_hi, mask_0f);
+    if (accumulate) {
+        lo0 = veorq_u8(lo0, vld1q_u8(dst + 0u));
+        lo1 = veorq_u8(lo1, vld1q_u8(dst + 16u));
+        hi0 = veorq_u8(hi0, vld1q_u8(dst + 32u));
+        hi1 = veorq_u8(hi1, vld1q_u8(dst + 48u));
+    }
+    vst1q_u8(dst + 0u, lo0);
+    vst1q_u8(dst + 16u, lo1);
+    vst1q_u8(dst + 32u, hi0);
+    vst1q_u8(dst + 48u, hi1);
 }
 
 static CHEETAH_NOINLINE void arm64_tiny_dot_gf64_64b_indexed(uint8_t* dst,
@@ -780,7 +842,7 @@ static inline void arm64_stream_dot_gf32_1dst(uint8_t* dst,
         }
     }
 
-    static constexpr uint32_t kBatch = 64u;
+    static constexpr uint32_t kBatch = 32u;
     bool acc_cur = accumulate;
     bool any_written = false;
     for (uint32_t i0 = 0u, end = 0u; i0 < cnt; i0 = end) {

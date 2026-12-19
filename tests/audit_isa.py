@@ -934,6 +934,9 @@ def audit_shared_library(
     verbose: bool,
 ) -> int:
     if is_macho_file(so_path):
+        lc_mach = run_cmd(["otool", "-l", str(so_path)])
+        if "__mod_init_func" in lc_mach:
+            errors.append(f"{so_path.name}: forbidden __mod_init_func initializer in linked Mach-O library")
         nm_mach = run_cmd(["nm", "-gU", str(so_path)])
         defined_serval: List[str] = []
         non_serval: List[str] = []
@@ -990,6 +993,69 @@ def audit_shared_library(
         )
     if non_serval:
         errors.append(f"{so_path.name}: unexpected non-serval/IFUNC dynamic exports: {non_serval[:10]}")
+
+    # Enforce zero project static constructors on linked libserval.so:
+    # .ctors must be absent/0B, and .init_array must be absent or <= 8B pointing strictly to CRT frame_dummy.
+    if so_path.is_file() and so_path.read_bytes()[:4] == b"\x7fELF":
+        sec_so = run_cmd(["readelf", "-S", "-W", str(so_path)])
+        sec_re = re.compile(
+            r"^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)"
+        )
+        for sline in sec_so.splitlines():
+            sm = sec_re.match(sline)
+            if not sm:
+                continue
+            sname, _stype, svma_s, soff_s, ssz_s = sm.groups()
+            ssz = int(ssz_s, 16)
+            if sname == ".ctors" and ssz > 0:
+                errors.append(f"{so_path.name}: forbidden .ctors section of size {ssz} B")
+            elif sname == ".init_array" and ssz > 0:
+                # x86-64 CRT emits 1 entry (frame_dummy, 8 B); AArch64 CRT + libgcc outline-atomics
+                # emits up to 2 entries (frame_dummy + init_have_lse_atomics, <= 16 B).
+                allowed_crt_inits = {"frame_dummy", "init_have_lse_atomics"}
+                if (ssz % 8) != 0 or ssz > 16:
+                    errors.append(
+                        f"{so_path.name}: .init_array size {ssz} B exceeds toolchain CRT bound (project constructor leaked!)"
+                    )
+                else:
+                    svma = int(svma_s, 16)
+                    soff = int(soff_s, 16)
+                    raw_bytes = so_path.read_bytes()
+                    nm_all = run_cmd(["nm", "-n", str(so_path)])
+                    crt_addrs: Set[int] = set()
+                    has_symtab = False
+                    for nline in nm_all.splitlines():
+                        parts = nline.split()
+                        if len(parts) >= 3 and re.fullmatch(r"[0-9a-fA-F]+", parts[0]):
+                            has_symtab = True
+                            if parts[2].split("@")[0] in allowed_crt_inits:
+                                crt_addrs.add(int(parts[0], 16))
+                    if has_symtab:
+                        rel_out = run_cmd(["readelf", "-r", "-W", str(so_path)])
+                        rel_by_vma: Dict[int, int] = {}
+                        for rline in rel_out.splitlines():
+                            rparts = rline.split()
+                            if len(rparts) >= 4 and re.fullmatch(r"[0-9a-fA-F]+", rparts[0]):
+                                if "RELATIVE" in rparts[2]:
+                                    try:
+                                        rel_by_vma[int(rparts[0], 16)] = int(rparts[-1], 16)
+                                    except ValueError:
+                                        pass
+                        n_slots = ssz // 8
+                        for slot_idx in range(n_slots):
+                            slot_vma = svma + 8 * slot_idx
+                            slot_off = soff + 8 * slot_idx
+                            raw_ptr = (
+                                int.from_bytes(raw_bytes[slot_off : slot_off + 8], "little")
+                                if slot_off + 8 <= len(raw_bytes)
+                                else 0
+                            )
+                            target_addr = rel_by_vma.get(slot_vma, raw_ptr)
+                            if target_addr == 0 or target_addr not in crt_addrs:
+                                errors.append(
+                                    f"{so_path.name}: .init_array[{slot_idx}] target {hex(target_addr)} "
+                                    f"is not in toolchain CRT allowlist {sorted(hex(x) for x in crt_addrs)}"
+                                )
 
     # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 101 exports)
     if so_path.is_file() and so_path.read_bytes()[:4] == b"\x7fELF":
@@ -1476,7 +1542,7 @@ def run_audit(args: argparse.Namespace) -> int:
         f"baseline_TUs={len(seen_baseline_sources)}/{len(expected_baseline)} "
         f"({baseline_obj_count} objs, {base_detail}), "
         f"simd_leaves={simd_obj_count}/{len(expected_simd_for_arch)} (0 .text COMDAT, 0 weak FUNC), "
-        f"0 .init_array, {hooks_msg}, {abi_msg}{linked_msg}, {total_insns:,} insns scanned."
+        f"0 project .init_array (CRT-only), {hooks_msg}, {abi_msg}{linked_msg}, {total_insns:,} insns scanned."
     )
     return 0
 

@@ -627,66 +627,7 @@ static inline void impl_tiny_dot_gf32_64b_indexed(uint8_t* dst, const uint8_t* c
 }
 
 // GF(2^64) 64-byte planar: 8 planes of 8 B ([a0, a2, a1, a3 | b0, b2, b1, b3]).
-// Packs `Ops::kLanes16` packets (4 on AVX-512, 2 on AVX2, 1 on SSSE3/NEON) in parallel!
-template <typename Ops>
-static CHEETAH_FORCE_INLINE void gf64_mac_lanes(
-    typename Ops::Vec& L0, typename Ops::Vec& L1, typename Ops::Vec& L2, typename Ops::Vec& L3,
-    typename Ops::Vec& H0, typename Ops::Vec& H1, typename Ops::Vec& H2, typename Ops::Vec& H3,
-    const uint8_t* const* srcs, uint32_t rem,
-    const Tw32Entry tw_a[Ops::kLanes16],
-    const Tw32Entry tw_b[Ops::kLanes16],
-    const Tw32Entry tw_s[Ops::kLanes16]) noexcept {
-    using V = typename Ops::Vec;
-    V a0 = Ops::load_pkt_lanes8(srcs, rem, 0u);
-    V a2 = Ops::load_pkt_lanes8(srcs, rem, 8u);
-    V a1 = Ops::load_pkt_lanes8(srcs, rem, 16u);
-    V a3 = Ops::load_pkt_lanes8(srcs, rem, 24u);
-    {
-        V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-        gf32_mac_acc4_luts<Ops>(y0, y1, y2, y3, a0, a1, a2, a3, tw_a);
-        L0 = Ops::vxor(L0, y0); H0 = Ops::vxor(H0, y0);
-        L1 = Ops::vxor(L1, y1); H1 = Ops::vxor(H1, y1);
-        L2 = Ops::vxor(L2, y2); H2 = Ops::vxor(H2, y2);
-        L3 = Ops::vxor(L3, y3); H3 = Ops::vxor(H3, y3);
-    }
-
-    const V b0 = Ops::load_pkt_lanes8(srcs, rem, 32u);
-    const V b2 = Ops::load_pkt_lanes8(srcs, rem, 40u);
-    const V b1 = Ops::load_pkt_lanes8(srcs, rem, 48u);
-    const V b3 = Ops::load_pkt_lanes8(srcs, rem, 56u);
-    gf32_mac_acc4_luts<Ops>(L0, L1, L2, L3, b0, b1, b2, b3, tw_b);
-
-    a0 = Ops::vxor(a0, b0);
-    a1 = Ops::vxor(a1, b1);
-    a2 = Ops::vxor(a2, b2);
-    a3 = Ops::vxor(a3, b3);
-    gf32_mac_acc4_luts<Ops>(H0, H1, H2, H3, a0, a1, a2, a3, tw_s);
-}
-
-template <typename Ops>
-static inline void finish_gf64_64b_lanes(
-    uint8_t* dst,
-    typename Ops::Vec L0, typename Ops::Vec L1, typename Ops::Vec L2, typename Ops::Vec L3,
-    typename Ops::Vec H0, typename Ops::Vec H1, typename Ops::Vec H2, typename Ops::Vec H3,
-    bool accumulate) noexcept {
-    using V16 = typename Ops::Vec16;
-    V16 lo0 = Ops::pack_lo64(Ops::hsum_lanes16(L0), Ops::hsum_lanes16(L2));
-    V16 lo1 = Ops::pack_lo64(Ops::hsum_lanes16(L1), Ops::hsum_lanes16(L3));
-    V16 hi0 = Ops::pack_lo64(Ops::hsum_lanes16(H0), Ops::hsum_lanes16(H2));
-    V16 hi1 = Ops::pack_lo64(Ops::hsum_lanes16(H1), Ops::hsum_lanes16(H3));
-    if (accumulate) {
-        lo0 = Ops::vxor16(lo0, Ops::loadu16(dst + 0u));
-        lo1 = Ops::vxor16(lo1, Ops::loadu16(dst + 16u));
-        hi0 = Ops::vxor16(hi0, Ops::loadu16(dst + 32u));
-        hi1 = Ops::vxor16(hi1, Ops::loadu16(dst + 48u));
-    }
-    Ops::storeu16(dst + 0u, lo0);
-    Ops::storeu16(dst + 16u, lo1);
-    Ops::storeu16(dst + 32u, hi0);
-    Ops::storeu16(dst + 48u, hi1);
-}
-
-// Narrow-reg (16-reg AVX2/SSSE3) 4-accumulator GF(2^32) MAC over 8B lanes:
+// 4-accumulator GF(2^32) MAC over 8B lanes (packs `Ops::kLanes16` packets in parallel):
 // loads each pair of source planes fresh from L1D inside each Karatsuba phase
 // so peak live vector regs stays <= 11/16 (0 loop spills!).
 template <typename Ops>
@@ -698,44 +639,171 @@ static CHEETAH_FORCE_INLINE void gf32_mac_acc4_lanes8_narrow(
     const Tw32Entry tws[Ops::kLanes16]) noexcept {
     using V = typename Ops::Vec;
     uint8_t cs[Ops::kLanes16];
+    const Tw32Entry* twp = tws;
+    auto fence_tw = [&]() noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(twp));
+#endif
+    };
     auto load_plane = [&](size_t rel_off) noexcept -> V {
         const V v = Ops::load_pkt_lanes8(srcs, rem, base_off + rel_off);
         return xor_with_hi32 ? Ops::vxor(v, Ops::load_pkt_lanes8(srcs, rem, 32u + rel_off)) : v;
     };
     {
+        fence_tw();
         const auto s0 = Ops::split(load_plane(0u));
         const auto s1 = Ops::split(load_plane(16u));
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = tws[l].k[0];
+        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[0];
+        fence_tw();
         const V m = Ops::mul_split(s0, lut_lanes_of<Ops>(cs));
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = tws[l].k[1];
+        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[1];
+        fence_tw();
         const V p0 = Ops::madd_split(m, s1, lut_lanes_of<Ops>(cs));
         y0 = Ops::vxor(y0, p0);
         y2 = Ops::vxor(y2, p0);
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = tws[l].k[2];
+        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[2];
+        fence_tw();
         const V p1 = Ops::madd_split(m, Ops::split_xor(s0, s1), lut_lanes_of<Ops>(cs));
         y1 = Ops::vxor(y1, p1);
         y3 = Ops::vxor(y3, p1);
     }
     {
+        fence_tw();
         const auto s2 = Ops::split(load_plane(8u));
         const auto s3 = Ops::split(load_plane(24u));
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = tws[l].k[3];
+        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[3];
+        fence_tw();
         const V m = Ops::mul_split(s2, lut_lanes_of<Ops>(cs));
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = tws[l].k[4];
+        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[4];
+        fence_tw();
         y0 = Ops::madd_split(Ops::vxor(y0, m), s3, lut_lanes_of<Ops>(cs));
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = tws[l].k[5];
+        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[5];
+        fence_tw();
         y1 = Ops::madd_split(Ops::vxor(y1, m), Ops::split_xor(s2, s3), lut_lanes_of<Ops>(cs));
     }
     {
+        fence_tw();
         const auto su0 = Ops::split(Ops::vxor(load_plane(0u), load_plane(8u)));
         const auto su1 = Ops::split(Ops::vxor(load_plane(16u), load_plane(24u)));
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = tws[l].k[6];
+        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[6];
+        fence_tw();
         const V m = Ops::mul_split(su0, lut_lanes_of<Ops>(cs));
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = tws[l].k[7];
+        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[7];
+        fence_tw();
         y2 = Ops::madd_split(Ops::vxor(y2, m), su1, lut_lanes_of<Ops>(cs));
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = tws[l].k[8];
+        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[8];
+        fence_tw();
         y3 = Ops::madd_split(Ops::vxor(y3, m), Ops::split_xor(su0, su1), lut_lanes_of<Ops>(cs));
     }
+}
+
+template <typename Ops, int Phase>
+static CHEETAH_NOINLINE void tiny_dot_gf64_pass_coeffs(uint8_t out32[32],
+                                                       const uint8_t* const* srcs,
+                                                       const uint64_t* coeffs,
+                                                       uint32_t cnt) noexcept {
+    using V = typename Ops::Vec;
+    V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
+#endif
+    for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
+        const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
+        Tw32Entry tw[Ops::kLanes16];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+        for (uint32_t l = 0u; l < rem; ++l) {
+            const uint64_t c = coeffs[i + l];
+            if constexpr (Phase == 0) {
+                tw[l] = make_tw32_rt(static_cast<uint32_t>(c));
+            } else if constexpr (Phase == 1) {
+                tw[l] = make_tw32_rt(gf32_mul_gamma_rt(static_cast<uint32_t>(c >> 32u)));
+            } else {
+                tw[l] = make_tw32_rt(static_cast<uint32_t>(c) ^ static_cast<uint32_t>(c >> 32u));
+            }
+        }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+        for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
+        if constexpr (Ops::kLargeRegFile) {
+            auto ld = [&](size_t rel) noexcept -> V {
+                const V v = Ops::load_pkt_lanes8(srcs + i, rem, ((Phase == 1) ? 32u : 0u) + rel);
+                return (Phase == 2) ? Ops::vxor(v, Ops::load_pkt_lanes8(srcs + i, rem, 32u + rel)) : v;
+            };
+            gf32_mac_acc4_luts<Ops>(y0, y1, y2, y3, ld(0u), ld(16u), ld(8u), ld(24u), tw);
+        } else {
+            gf32_mac_acc4_lanes8_narrow<Ops>(
+                y0, y1, y2, y3, srcs + i, rem, (Phase == 1) ? 32u : 0u, (Phase == 2), tw);
+        }
+    }
+    Ops::storeu16(out32 + 0u, Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
+    Ops::storeu16(out32 + 16u, Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
+}
+
+template <typename Ops, int Phase>
+static CHEETAH_NOINLINE void tiny_dot_gf64_pass_indexed(uint8_t out32[32],
+                                                        const uint8_t* const* srcs,
+                                                        const uint8_t* z_idx,
+                                                        uint32_t cnt) noexcept {
+    using V = typename Ops::Vec;
+    V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
+#endif
+    for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
+        const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
+        Tw32Entry tw[Ops::kLanes16];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+        for (uint32_t l = 0u; l < rem; ++l) {
+            const Tw64Entry& e = kTinyTw.tw64[z_idx[i + l] & 127u];
+            if constexpr (Phase == 0) tw[l] = e.a;
+            else if constexpr (Phase == 1) tw[l] = e.b;
+            else tw[l] = e.s;
+        }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+        for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
+        if constexpr (Ops::kLargeRegFile) {
+            auto ld = [&](size_t rel) noexcept -> V {
+                const V v = Ops::load_pkt_lanes8(srcs + i, rem, ((Phase == 1) ? 32u : 0u) + rel);
+                return (Phase == 2) ? Ops::vxor(v, Ops::load_pkt_lanes8(srcs + i, rem, 32u + rel)) : v;
+            };
+            gf32_mac_acc4_luts<Ops>(y0, y1, y2, y3, ld(0u), ld(16u), ld(8u), ld(24u), tw);
+        } else {
+            gf32_mac_acc4_lanes8_narrow<Ops>(
+                y0, y1, y2, y3, srcs + i, rem, (Phase == 1) ? 32u : 0u, (Phase == 2), tw);
+        }
+    }
+    Ops::storeu16(out32 + 0u, Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
+    Ops::storeu16(out32 + 16u, Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
+}
+
+template <typename Ops>
+static inline void finish_tiny_gf64_from_passes(uint8_t* dst,
+                                                const uint8_t tmpA[32],
+                                                const uint8_t tmpB[32],
+                                                const uint8_t tmpS[32],
+                                                bool accumulate) noexcept {
+    using V16 = typename Ops::Vec16;
+    V16 lo0 = Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::loadu16(tmpB + 0u));
+    V16 lo1 = Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::loadu16(tmpB + 16u));
+    V16 hi0 = Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::loadu16(tmpS + 0u));
+    V16 hi1 = Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::loadu16(tmpS + 16u));
+    if (accumulate) {
+        lo0 = Ops::vxor16(lo0, Ops::loadu16(dst + 0u));
+        lo1 = Ops::vxor16(lo1, Ops::loadu16(dst + 16u));
+        hi0 = Ops::vxor16(hi0, Ops::loadu16(dst + 32u));
+        hi1 = Ops::vxor16(hi1, Ops::loadu16(dst + 48u));
+    }
+    Ops::storeu16(dst + 0u, lo0);
+    Ops::storeu16(dst + 16u, lo1);
+    Ops::storeu16(dst + 32u, hi0);
+    Ops::storeu16(dst + 48u, hi1);
 }
 
 template <typename Ops>
@@ -753,52 +821,14 @@ static inline void impl_tiny_scale_gf64_64b(uint8_t* dst, const uint8_t* src,
         }
         return;
     }
-    using V = typename Ops::Vec;
     const uint8_t* s_arr[1] = {src};
-    const uint32_t c0 = static_cast<uint32_t>(c64);
-    const uint32_t c1 = static_cast<uint32_t>(c64 >> 32u);
-    Tw32Entry tw_a[Ops::kLanes16]{}, tw_b[Ops::kLanes16]{}, tw_s[Ops::kLanes16]{};
-    tw_a[0] = make_tw32_rt(c0);
-    tw_b[0] = make_tw32_rt(gf32_mul_gamma_rt(c1));
-    tw_s[0] = make_tw32_rt(c0 ^ c1);
-    if constexpr (Ops::kLargeRegFile || Ops::kLanes16 >= 2u) {
-        V L0 = Ops::zero(), L1 = Ops::zero(), L2 = Ops::zero(), L3 = Ops::zero();
-        V H0 = Ops::zero(), H1 = Ops::zero(), H2 = Ops::zero(), H3 = Ops::zero();
-        gf64_mac_lanes<Ops>(L0, L1, L2, L3, H0, H1, H2, H3, s_arr, 1u, tw_a, tw_b, tw_s);
-        finish_gf64_64b_lanes<Ops>(dst, L0, L1, L2, L3, H0, H1, H2, H3, accumulate);
-        return;
-    }
-    using V16 = typename Ops::Vec16;
     alignas(16) uint8_t tmpA[32];
-    alignas(16) uint8_t tmpL[32];
-    {
-        V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-        gf32_mac_acc4_lanes8_narrow<Ops>(y0, y1, y2, y3, s_arr, 1u, 0u, false, tw_a);
-        Ops::storeu16(tmpA + 0u, Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
-        Ops::storeu16(tmpA + 16u, Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
-    }
-    {
-        V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-        gf32_mac_acc4_lanes8_narrow<Ops>(y0, y1, y2, y3, s_arr, 1u, 32u, false, tw_b);
-        Ops::storeu16(tmpL + 0u, Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2))));
-        Ops::storeu16(tmpL + 16u, Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3))));
-    }
-    V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-    gf32_mac_acc4_lanes8_narrow<Ops>(y0, y1, y2, y3, s_arr, 1u, 0u, true, tw_s);
-    V16 hi0 = Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
-    V16 hi1 = Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
-    V16 lo0 = Ops::loadu16(tmpL + 0u);
-    V16 lo1 = Ops::loadu16(tmpL + 16u);
-    if (accumulate) {
-        lo0 = Ops::vxor16(lo0, Ops::loadu16(dst + 0u));
-        lo1 = Ops::vxor16(lo1, Ops::loadu16(dst + 16u));
-        hi0 = Ops::vxor16(hi0, Ops::loadu16(dst + 32u));
-        hi1 = Ops::vxor16(hi1, Ops::loadu16(dst + 48u));
-    }
-    Ops::storeu16(dst + 0u, lo0);
-    Ops::storeu16(dst + 16u, lo1);
-    Ops::storeu16(dst + 32u, hi0);
-    Ops::storeu16(dst + 48u, hi1);
+    alignas(16) uint8_t tmpB[32];
+    alignas(16) uint8_t tmpS[32];
+    tiny_dot_gf64_pass_coeffs<Ops, 0>(tmpA, s_arr, &c64, 1u);
+    tiny_dot_gf64_pass_coeffs<Ops, 1>(tmpB, s_arr, &c64, 1u);
+    tiny_dot_gf64_pass_coeffs<Ops, 2>(tmpS, s_arr, &c64, 1u);
+    finish_tiny_gf64_from_passes<Ops>(dst, tmpA, tmpB, tmpS, accumulate);
 }
 
 template <typename Ops>
@@ -813,84 +843,13 @@ static inline void impl_tiny_dot_gf64_64b(uint8_t* dst, const uint8_t* const* sr
         impl_tiny_scale_gf64_64b<Ops>(dst, srcs[0], coeffs[0], accumulate);
         return;
     }
-    using V = typename Ops::Vec;
-    if constexpr (Ops::kLargeRegFile || Ops::kLanes16 >= 2u) {
-        V L0 = Ops::zero(), L1 = Ops::zero(), L2 = Ops::zero(), L3 = Ops::zero();
-        V H0 = Ops::zero(), H1 = Ops::zero(), H2 = Ops::zero(), H3 = Ops::zero();
-        for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-            const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-            Tw32Entry tw_a[Ops::kLanes16], tw_b[Ops::kLanes16], tw_s[Ops::kLanes16];
-            for (uint32_t l = 0u; l < rem; ++l) {
-                const uint64_t c = coeffs[i + l];
-                const uint32_t c0 = static_cast<uint32_t>(c);
-                const uint32_t c1 = static_cast<uint32_t>(c >> 32u);
-                tw_a[l] = make_tw32_rt(c0);
-                tw_b[l] = make_tw32_rt(gf32_mul_gamma_rt(c1));
-                tw_s[l] = make_tw32_rt(c0 ^ c1);
-            }
-            for (uint32_t l = rem; l < Ops::kLanes16; ++l) {
-                tw_a[l] = tw_a[0];
-                tw_b[l] = tw_b[0];
-                tw_s[l] = tw_s[0];
-            }
-            gf64_mac_lanes<Ops>(L0, L1, L2, L3, H0, H1, H2, H3, srcs + i, rem, tw_a, tw_b, tw_s);
-        }
-        finish_gf64_64b_lanes<Ops>(dst, L0, L1, L2, L3, H0, H1, H2, H3, accumulate);
-        return;
-    }
-    // Narrow-reg (16-reg AVX2/SSSE3): 3-pass 4-acc alias-safe Karatsuba (0 loop spills!).
-    using V16 = typename Ops::Vec16;
     alignas(16) uint8_t tmpA[32];
-    alignas(16) uint8_t tmpL[32];
-    {
-        V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-        for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-            const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-            Tw32Entry tw[Ops::kLanes16];
-            for (uint32_t l = 0u; l < rem; ++l) tw[l] = make_tw32_rt(static_cast<uint32_t>(coeffs[i + l]));
-            for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
-            gf32_mac_acc4_lanes8_narrow<Ops>(y0, y1, y2, y3, srcs + i, rem, 0u, false, tw);
-        }
-        Ops::storeu16(tmpA + 0u, Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
-        Ops::storeu16(tmpA + 16u, Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
-    }
-    {
-        V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-        for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-            const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-            Tw32Entry tw[Ops::kLanes16];
-            for (uint32_t l = 0u; l < rem; ++l) tw[l] = make_tw32_rt(gf32_mul_gamma_rt(static_cast<uint32_t>(coeffs[i + l] >> 32u)));
-            for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
-            gf32_mac_acc4_lanes8_narrow<Ops>(y0, y1, y2, y3, srcs + i, rem, 32u, false, tw);
-        }
-        Ops::storeu16(tmpL + 0u, Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2))));
-        Ops::storeu16(tmpL + 16u, Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3))));
-    }
-    V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-    for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-        const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-        Tw32Entry tw[Ops::kLanes16];
-        for (uint32_t l = 0u; l < rem; ++l) {
-            const uint64_t c = coeffs[i + l];
-            tw[l] = make_tw32_rt(static_cast<uint32_t>(c) ^ static_cast<uint32_t>(c >> 32u));
-        }
-        for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
-        gf32_mac_acc4_lanes8_narrow<Ops>(y0, y1, y2, y3, srcs + i, rem, 0u, true, tw);
-    }
-    V16 hi0 = Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
-    V16 hi1 = Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
-    V16 lo0 = Ops::loadu16(tmpL + 0u);
-    V16 lo1 = Ops::loadu16(tmpL + 16u);
-    if (accumulate) {
-        lo0 = Ops::vxor16(lo0, Ops::loadu16(dst + 0u));
-        lo1 = Ops::vxor16(lo1, Ops::loadu16(dst + 16u));
-        hi0 = Ops::vxor16(hi0, Ops::loadu16(dst + 32u));
-        hi1 = Ops::vxor16(hi1, Ops::loadu16(dst + 48u));
-    }
-    Ops::storeu16(dst + 0u, lo0);
-    Ops::storeu16(dst + 16u, lo1);
-    Ops::storeu16(dst + 32u, hi0);
-    Ops::storeu16(dst + 48u, hi1);
+    alignas(16) uint8_t tmpB[32];
+    alignas(16) uint8_t tmpS[32];
+    tiny_dot_gf64_pass_coeffs<Ops, 0>(tmpA, srcs, coeffs, cnt);
+    tiny_dot_gf64_pass_coeffs<Ops, 1>(tmpB, srcs, coeffs, cnt);
+    tiny_dot_gf64_pass_coeffs<Ops, 2>(tmpS, srcs, coeffs, cnt);
+    finish_tiny_gf64_from_passes<Ops>(dst, tmpA, tmpB, tmpS, accumulate);
 }
 
 template <typename Ops>
@@ -901,79 +860,13 @@ static inline void impl_tiny_dot_gf64_64b_indexed(uint8_t* dst, const uint8_t* c
         if (!accumulate) std::memset(dst, 0, 64u);
         return;
     }
-    using V = typename Ops::Vec;
-    if constexpr (Ops::kLargeRegFile || Ops::kLanes16 >= 2u) {
-        V L0 = Ops::zero(), L1 = Ops::zero(), L2 = Ops::zero(), L3 = Ops::zero();
-        V H0 = Ops::zero(), H1 = Ops::zero(), H2 = Ops::zero(), H3 = Ops::zero();
-        for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-            const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-            Tw32Entry tw_a[Ops::kLanes16], tw_b[Ops::kLanes16], tw_s[Ops::kLanes16];
-            for (uint32_t l = 0u; l < rem; ++l) {
-                const Tw64Entry& e = kTinyTw.tw64[z_idx[i + l] & 127u];
-                tw_a[l] = e.a;
-                tw_b[l] = e.b;
-                tw_s[l] = e.s;
-            }
-            for (uint32_t l = rem; l < Ops::kLanes16; ++l) {
-                tw_a[l] = tw_a[0];
-                tw_b[l] = tw_b[0];
-                tw_s[l] = tw_s[0];
-            }
-            gf64_mac_lanes<Ops>(L0, L1, L2, L3, H0, H1, H2, H3, srcs + i, rem, tw_a, tw_b, tw_s);
-        }
-        finish_gf64_64b_lanes<Ops>(dst, L0, L1, L2, L3, H0, H1, H2, H3, accumulate);
-        return;
-    }
-    // Narrow-reg (16-reg AVX2/SSSE3): 3-pass 4-acc alias-safe Karatsuba (0 loop spills!).
-    using V16 = typename Ops::Vec16;
     alignas(16) uint8_t tmpA[32];
-    alignas(16) uint8_t tmpL[32];
-    {
-        V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-        for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-            const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-            Tw32Entry tw[Ops::kLanes16];
-            for (uint32_t l = 0u; l < rem; ++l) tw[l] = kTinyTw.tw64[z_idx[i + l] & 127u].a;
-            for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
-            gf32_mac_acc4_lanes8_narrow<Ops>(y0, y1, y2, y3, srcs + i, rem, 0u, false, tw);
-        }
-        Ops::storeu16(tmpA + 0u, Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
-        Ops::storeu16(tmpA + 16u, Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
-    }
-    {
-        V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-        for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-            const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-            Tw32Entry tw[Ops::kLanes16];
-            for (uint32_t l = 0u; l < rem; ++l) tw[l] = kTinyTw.tw64[z_idx[i + l] & 127u].b;
-            for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
-            gf32_mac_acc4_lanes8_narrow<Ops>(y0, y1, y2, y3, srcs + i, rem, 32u, false, tw);
-        }
-        Ops::storeu16(tmpL + 0u, Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2))));
-        Ops::storeu16(tmpL + 16u, Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3))));
-    }
-    V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-    for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-        const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-        Tw32Entry tw[Ops::kLanes16];
-        for (uint32_t l = 0u; l < rem; ++l) tw[l] = kTinyTw.tw64[z_idx[i + l] & 127u].s;
-        for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
-        gf32_mac_acc4_lanes8_narrow<Ops>(y0, y1, y2, y3, srcs + i, rem, 0u, true, tw);
-    }
-    V16 hi0 = Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
-    V16 hi1 = Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
-    V16 lo0 = Ops::loadu16(tmpL + 0u);
-    V16 lo1 = Ops::loadu16(tmpL + 16u);
-    if (accumulate) {
-        lo0 = Ops::vxor16(lo0, Ops::loadu16(dst + 0u));
-        lo1 = Ops::vxor16(lo1, Ops::loadu16(dst + 16u));
-        hi0 = Ops::vxor16(hi0, Ops::loadu16(dst + 32u));
-        hi1 = Ops::vxor16(hi1, Ops::loadu16(dst + 48u));
-    }
-    Ops::storeu16(dst + 0u, lo0);
-    Ops::storeu16(dst + 16u, lo1);
-    Ops::storeu16(dst + 32u, hi0);
-    Ops::storeu16(dst + 48u, hi1);
+    alignas(16) uint8_t tmpB[32];
+    alignas(16) uint8_t tmpS[32];
+    tiny_dot_gf64_pass_indexed<Ops, 0>(tmpA, srcs, z_idx, cnt);
+    tiny_dot_gf64_pass_indexed<Ops, 1>(tmpB, srcs, z_idx, cnt);
+    tiny_dot_gf64_pass_indexed<Ops, 2>(tmpS, srcs, z_idx, cnt);
+    finish_tiny_gf64_from_passes<Ops>(dst, tmpA, tmpB, tmpS, accumulate);
 }
 
 // ============================================================================

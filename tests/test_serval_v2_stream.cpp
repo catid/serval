@@ -18,6 +18,7 @@
 //       8. Four m+1 structural orthogonality witnesses (R4 & R6 at W=128 & W=1024)
 
 #include "serval.hpp"
+#include "cheetah_rateless/workspace.hpp"
 #include "serval/serval_c.h"
 
 #include <algorithm>
@@ -60,14 +61,14 @@ struct AlignedBuf {
 
     explicit AlignedBuf(size_t n) : bytes(n) {
         const size_t alloc_sz = ((n + 63u) / 64u) * 64u;
-        if (posix_memalign(&ptr, 64u, alloc_sz == 0u ? 64u : alloc_sz) != 0) {
-            ptr = nullptr;
-        } else {
-            std::memset(ptr, 0, alloc_sz == 0u ? 64u : alloc_sz);
+        const size_t req = (alloc_sz == 0u) ? 64u : alloc_sz;
+        ptr = serval::aligned_alloc_bytes(req, 64u);
+        if (ptr != nullptr) {
+            std::memset(ptr, 0, req);
         }
     }
     ~AlignedBuf() {
-        std::free(ptr);
+        serval::aligned_free_bytes(ptr);
     }
     AlignedBuf(const AlignedBuf&) = delete;
     AlignedBuf& operator=(const AlignedBuf&) = delete;

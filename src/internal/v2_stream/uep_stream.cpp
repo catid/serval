@@ -724,15 +724,6 @@ void fused_dot_1dst_gf16(const serval::KernelTable& kt,
         }
         return;
     }
-    if (q_simd == plane_stride) {
-        dispatch_stream_dot_gf16_1dst(kt.isa, dst_base, srcs, coeffs, cnt, 2u * plane_stride, accumulate);
-        return;
-    }
-    uint8_t* d0 = dst_base;
-    uint8_t* d1 = dst_base + plane_stride;
-    serval::PlaneRows drows{};
-    drows.rows[0] = &d0;
-    drows.rows[1] = &d1;
     bool has_dst_alias = false;
     uint16_t dst_c16 = accumulate ? 1u : 0u;
     for (uint32_t i = 0u; i < cnt; ++i) {
@@ -741,18 +732,23 @@ void fused_dot_1dst_gf16(const serval::KernelTable& kt,
             dst_c16 ^= coeffs[i];
         }
     }
+    if (!has_dst_alias && q_simd == plane_stride) {
+        dispatch_stream_dot_gf16_1dst(kt.isa, dst_base, srcs, coeffs, cnt, 2u * plane_stride, accumulate);
+        return;
+    }
+    uint8_t* d0 = dst_base;
+    uint8_t* d1 = dst_base + plane_stride;
+    serval::PlaneRows drows{};
+    drows.rows[0] = &d0;
+    drows.rows[1] = &d1;
     bool acc_cur = accumulate;
     if (has_dst_alias) {
         if (dst_c16 == 0u) {
             acc_cur = false;
         } else {
             if (dst_c16 != 1u) {
-                const uint8_t* self0 = d0;
-                const uint8_t* self1 = d1;
-                serval::ConstPlaneRows self_rows{};
-                self_rows.rows[0] = &self0;
-                self_rows.rows[1] = &self1;
-                kt.matmul_gf16(drows, 1u, self_rows, 1u, &dst_c16, 0u, q_simd, false);
+                // Use in-place-safe scale_gf16 (kernels.hpp:332); matmul_gf16 requires disjoint src/dst.
+                kt.scale_gf16(d0, d1, d0, d1, dst_c16, q_simd);
             }
             acc_cur = true;
         }
@@ -845,8 +841,8 @@ void fused_dot_1dst_gf8(const serval::KernelTable& kt,
     bool acc_cur = false;
     if (dst_c8 != 0u) {
         if (dst_c8 != 1u) {
-            const uint8_t* self0 = d0;
-            kt.matmul_gf8(&d0, 1u, &self0, 1u, &dst_c8, 0u, q_simd, false);
+            // Use in-place-safe scale_gf8 (kernels.hpp:332); matmul_gf8 requires disjoint src/dst.
+            kt.scale_gf8(d0, d0, dst_c8, q_simd);
         }
         acc_cur = true;
     }
@@ -1288,6 +1284,28 @@ UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept {
 }
 
 #if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS)
+void uep_test_fused_dot_1dst_gf16(const serval::KernelTable& kt,
+                                  uint8_t* dst_base,
+                                  const uint8_t* const* srcs,
+                                  const uint16_t* coeffs,
+                                  uint32_t cnt,
+                                  size_t plane_stride,
+                                  size_t q_simd,
+                                  bool accumulate) noexcept {
+    fused_dot_1dst_gf16(kt, dst_base, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
+}
+
+void uep_test_fused_dot_1dst_gf8(const serval::KernelTable& kt,
+                                 uint8_t* dst_base,
+                                 const uint8_t* const* srcs,
+                                 const uint8_t* coeffs,
+                                 uint32_t cnt,
+                                 size_t q_simd,
+                                 bool accumulate,
+                                 bool all_ones_xor) noexcept {
+    fused_dot_1dst_gf8(kt, dst_base, srcs, coeffs, cnt, q_simd, accumulate, all_ones_xor);
+}
+
 void uep_test_get_pivot_meta(const UepDecoder* dec,
                              uint32_t row_r,
                              uint8_t& out_is_xor,

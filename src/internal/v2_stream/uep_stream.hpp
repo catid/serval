@@ -88,6 +88,22 @@ void uep_test_get_pivot_meta(const UepDecoder* dec,
                              uint32_t row_r,
                              uint8_t& out_is_xor,
                              uint16_t& out_qsimd) noexcept;
+void uep_test_fused_dot_1dst_gf16(const serval::KernelTable& kt,
+                                  uint8_t* dst_base,
+                                  const uint8_t* const* srcs,
+                                  const uint16_t* coeffs,
+                                  uint32_t cnt,
+                                  size_t plane_stride,
+                                  size_t q_simd,
+                                  bool accumulate) noexcept;
+void uep_test_fused_dot_1dst_gf8(const serval::KernelTable& kt,
+                                 uint8_t* dst_base,
+                                 const uint8_t* const* srcs,
+                                 const uint8_t* coeffs,
+                                 uint32_t cnt,
+                                 size_t q_simd,
+                                 bool accumulate,
+                                 bool all_ones_xor = false) noexcept;
 #endif
 
 [[nodiscard]] serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t* opts,

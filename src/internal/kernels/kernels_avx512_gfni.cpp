@@ -9939,6 +9939,9 @@ CHEETAH_NOINLINE void ev_sub_apply_gf8_r(uint8_t* dst,
                     b[r] = _mm512_loadu_si512(dst + doff + 64u);
                 }
             }
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
+#endif
             for (uint32_t e = 0u; e < n_ent; ++e) {
                 const uint8_t w = ws[e];
                 const uint8_t* base = src + static_cast<size_t>(rows[e] + l0) * src_stride + pos;
@@ -9977,6 +9980,9 @@ CHEETAH_NOINLINE void ev_sub_apply_gf8_r(uint8_t* dst,
                     a[r] = _mm512_maskz_loadu_epi8(mask, dst + static_cast<size_t>(l0 + r) * dst_stride + pos);
                 }
             }
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
+#endif
             for (uint32_t e = 0u; e < n_ent; ++e) {
                 const uint8_t w = ws[e];
                 const uint8_t* base = src + static_cast<size_t>(rows[e] + l0) * src_stride + pos;
@@ -10541,6 +10547,9 @@ CHEETAH_NOINLINE void ev_sub_gf32_hi8(PlaneSlab dst,
             const __m512i z = _mm512_setzero_si512();
             __m512i ha0 = z, ha1 = z, ha2 = z, ha3 = z;
             __m512i hb0 = z, hb1 = z, hb2 = z, hb3 = z;
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
+#endif
             for (uint32_t k = 0u; k < n_hi; ++k) {
                 const uint8_t w8 = hi_w[k];
                 const size_t o0 = static_cast<size_t>(hi_row_base[k] + row_lo + l0) * src.row_stride + pos;
@@ -10566,6 +10575,12 @@ CHEETAH_NOINLINE void ev_sub_gf32_hi8(PlaneSlab dst,
                     hb3 = _mm512_xor_si512(hb3, zmm_gfmul(_mm512_maskz_loadu_epi8(mask, src.p[3] + o1), vw));
                 }
             }
+            // Keep c32's 9 ZMM matrix broadcasts confined to the post-contraction MAC phase
+            // so Clang-18 LICM never holds 9 extra ZMMs live across the k contraction loop (0 spills).
+            const Coef32* c32_p = &c32;
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" : "+r"(c32_p));
+#endif
             const size_t d0 = static_cast<size_t>(l0) * dst.row_stride + pos;
             const size_t d1 = d0 + dst.row_stride;
             __m512i xa0 = first ? z : _mm512_maskz_loadu_epi8(mask, dst.p[0] + d0);
@@ -10577,7 +10592,7 @@ CHEETAH_NOINLINE void ev_sub_gf32_hi8(PlaneSlab dst,
             __m512i xb2 = first ? z : _mm512_maskz_loadu_epi8(mask, dst.p[2] + d1);
             __m512i xb3 = first ? z : _mm512_maskz_loadu_epi8(mask, dst.p[3] + d1);
             coef32_mac_dual_zmm(xa0, xa1, xa2, xa3, ha0, ha1, ha2, ha3, xb0, xb1, xb2, xb3, hb0,
-                                hb1, hb2, hb3, c32);
+                                hb1, hb2, hb3, *c32_p);
             _mm512_mask_storeu_epi8(dst.p[0] + d0, mask, xa0);
             _mm512_mask_storeu_epi8(dst.p[1] + d0, mask, xa1);
             _mm512_mask_storeu_epi8(dst.p[2] + d0, mask, xa2);

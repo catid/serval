@@ -7086,6 +7086,24 @@ Status StreamEncoder::emit_repair(uint8_t* out_data,
     return emit_repair_batch(1u, ptrs, out_hdr, scratch, parallel_for);
 }
 
+Status StreamEncoder::preflight_emit_repair_batch_count(uint32_t count) const noexcept {
+    if (impl_ == nullptr) {
+        return Status::InvalidArgument;
+    }
+    if (count == 0u) {
+        return Status::Ok;
+    }
+    const Impl& st = *impl_;
+    if (st.repair_exhausted ||
+        static_cast<uint64_t>(count - 1u) > std::numeric_limits<uint64_t>::max() - st.repair_seq) {
+        return Status::CapacityExceeded;
+    }
+    if (!st.has_started || st.win_start >= st.win_end) {
+        return Status::NeedMorePackets;
+    }
+    return Status::Ok;
+}
+
 Status StreamEncoder::emit_repair_batch(uint32_t count,
                                         uint8_t* const* out_data_ptrs,
                                         RepairHeader* out_hdrs,

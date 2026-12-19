@@ -38,7 +38,7 @@
 
 namespace serval {
 namespace {
-namespace neon_v80 {
+inline namespace neon_v80 {
 
 constexpr KernelTable kNeonKernelTable = {
     IsaLevel::Neon,

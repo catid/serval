@@ -39,7 +39,7 @@
 
 namespace serval {
 namespace {
-namespace neon_sha3 {
+inline namespace neon_sha3 {
 
 constexpr KernelTable kNeonKernelTable = {
     IsaLevel::Neon,

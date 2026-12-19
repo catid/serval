@@ -15698,6 +15698,17 @@ Status StreamDecoder::add_repair_packet(const RepairHeader& hdr,
     return impl->ingest_repair_batch_typed<uint16_t>(&hdr, &ptr, &bytes, 1u, scratch, parallel_for);
 }
 
+Status StreamDecoder::validate_repair_batch_header(const RepairHeader& hdr,
+                                                   size_t repair_bytes) const noexcept {
+    if (impl_ == nullptr || active_cb_slot_ != nullptr) {
+        return Status::InvalidArgument;
+    }
+    if (impl_->cfg.parity_field == StreamParityField::GF32) {
+        return impl_->validate_repair_header<uint32_t>(hdr, repair_bytes);
+    }
+    return impl_->validate_repair_header<uint16_t>(hdr, repair_bytes);
+}
+
 Status StreamDecoder::add_repair_batch(const RepairHeader* hdrs,
                                        const uint8_t* const* repair_ptrs,
                                        const size_t* repair_bytes_arr,

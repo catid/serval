@@ -3968,6 +3968,7 @@ CHEETAH_NOINLINE void gf16_r4_fwd_group(uint8_t* CHEETAH_RESTRICT p0_base,
     const size_t s3 = 3u * stride;
     const size_t full_len = len & ~size_t{63u};
     const size_t tail = len & size_t{63u};
+    const NibblePair* const tbl = kNibbleTbl.entry;
     if (full_len > 0u) {
         const __m512i mask_0f = _mm512_set1_epi8(0x0F);
         const LutZmm l1_0 = load_lut_zmm(t1.k0);
@@ -3976,9 +3977,6 @@ CHEETAH_NOINLINE void gf16_r4_fwd_group(uint8_t* CHEETAH_RESTRICT p0_base,
         const LutZmm l00_0 = load_lut_zmm(t00.k0);
         const LutZmm l00_1 = load_lut_zmm(t00.k1);
         const LutZmm l00_2 = load_lut_zmm(t00.k2);
-        const LutZmm l01_0 = load_lut_zmm(t01.k0);
-        const LutZmm l01_1 = load_lut_zmm(t01.k1);
-        const LutZmm l01_2 = load_lut_zmm(t01.k2);
         for (uint32_t j = 0u; j < count; ++j) {
             uint8_t* a0 = p0_base + static_cast<size_t>(j) * row_stride;
             uint8_t* b0 = p1_base + static_cast<size_t>(j) * row_stride;
@@ -4006,11 +4004,13 @@ CHEETAH_NOINLINE void gf16_r4_fwd_group(uint8_t* CHEETAH_RESTRICT p0_base,
                     gf16_bfly_fwd_lut_zmm(r1_0, r1_1, r3_0, r3_1, l1_0, l1_1, l1_2, mask_0f);
                 }
                 gf16_bfly_fwd_lut_zmm(r0_0, r0_1, r1_0, r1_1, l00_0, l00_1, l00_2, mask_0f);
-                gf16_bfly_fwd_lut_zmm(r2_0, r2_1, r3_0, r3_1, l01_0, l01_1, l01_2, mask_0f);
                 _mm512_storeu_si512(a0 + off, r0_0);
                 _mm512_storeu_si512(b0 + off, r0_1);
                 _mm512_storeu_si512(a0 + s1 + off, r1_0);
                 _mm512_storeu_si512(b0 + s1 + off, r1_1);
+                gf16_mac_streamed_zmm(r2_0, r2_1, r3_0, r3_1, tbl, t01.k0, t01.k1, t01.k2, mask_0f);
+                r3_0 = _mm512_xor_si512(r2_0, r3_0);
+                r3_1 = _mm512_xor_si512(r2_1, r3_1);
                 _mm512_storeu_si512(a0 + s2 + off, r2_0);
                 _mm512_storeu_si512(b0 + s2 + off, r2_1);
                 _mm512_storeu_si512(a0 + s3 + off, r3_0);
@@ -4027,9 +4027,6 @@ CHEETAH_NOINLINE void gf16_r4_fwd_group(uint8_t* CHEETAH_RESTRICT p0_base,
         const LutZmm l00_0 = load_lut_zmm(t00.k0);
         const LutZmm l00_1 = load_lut_zmm(t00.k1);
         const LutZmm l00_2 = load_lut_zmm(t00.k2);
-        const LutZmm l01_0 = load_lut_zmm(t01.k0);
-        const LutZmm l01_1 = load_lut_zmm(t01.k1);
-        const LutZmm l01_2 = load_lut_zmm(t01.k2);
         for (uint32_t j = 0u; j < count; ++j) {
             uint8_t* a0 = p0_base + static_cast<size_t>(j) * row_stride + full_len;
             uint8_t* b0 = p1_base + static_cast<size_t>(j) * row_stride + full_len;
@@ -4056,11 +4053,13 @@ CHEETAH_NOINLINE void gf16_r4_fwd_group(uint8_t* CHEETAH_RESTRICT p0_base,
                 gf16_bfly_fwd_lut_zmm(r1_0, r1_1, r3_0, r3_1, l1_0, l1_1, l1_2, mask_0f);
             }
             gf16_bfly_fwd_lut_zmm(r0_0, r0_1, r1_0, r1_1, l00_0, l00_1, l00_2, mask_0f);
-            gf16_bfly_fwd_lut_zmm(r2_0, r2_1, r3_0, r3_1, l01_0, l01_1, l01_2, mask_0f);
             _mm512_mask_storeu_epi8(a0, m, r0_0);
             _mm512_mask_storeu_epi8(b0, m, r0_1);
             _mm512_mask_storeu_epi8(a0 + s1, m, r1_0);
             _mm512_mask_storeu_epi8(b0 + s1, m, r1_1);
+            gf16_mac_streamed_zmm(r2_0, r2_1, r3_0, r3_1, tbl, t01.k0, t01.k1, t01.k2, mask_0f);
+            r3_0 = _mm512_xor_si512(r2_0, r3_0);
+            r3_1 = _mm512_xor_si512(r2_1, r3_1);
             _mm512_mask_storeu_epi8(a0 + s2, m, r2_0);
             _mm512_mask_storeu_epi8(b0 + s2, m, r2_1);
             _mm512_mask_storeu_epi8(a0 + s3, m, r3_0);
@@ -4084,6 +4083,7 @@ CHEETAH_NOINLINE void gf16_r4_inv_group(uint8_t* CHEETAH_RESTRICT p0_base,
     const size_t s3 = 3u * stride;
     const size_t full_len = len & ~size_t{63u};
     const size_t tail = len & size_t{63u};
+    const NibblePair* const tbl = kNibbleTbl.entry;
     if (full_len > 0u) {
         const __m512i mask_0f = _mm512_set1_epi8(0x0F);
         const LutZmm l1_0 = load_lut_zmm(t1.k0);
@@ -4092,9 +4092,6 @@ CHEETAH_NOINLINE void gf16_r4_inv_group(uint8_t* CHEETAH_RESTRICT p0_base,
         const LutZmm l00_0 = load_lut_zmm(t00.k0);
         const LutZmm l00_1 = load_lut_zmm(t00.k1);
         const LutZmm l00_2 = load_lut_zmm(t00.k2);
-        const LutZmm l01_0 = load_lut_zmm(t01.k0);
-        const LutZmm l01_1 = load_lut_zmm(t01.k1);
-        const LutZmm l01_2 = load_lut_zmm(t01.k2);
         for (uint32_t j = 0u; j < count; ++j) {
             uint8_t* a0 = p0_base + static_cast<size_t>(j) * row_stride;
             uint8_t* b0 = p1_base + static_cast<size_t>(j) * row_stride;
@@ -4103,12 +4100,12 @@ CHEETAH_NOINLINE void gf16_r4_inv_group(uint8_t* CHEETAH_RESTRICT p0_base,
                 __m512i r0_1 = _mm512_loadu_si512(b0 + off);
                 __m512i r1_0 = _mm512_loadu_si512(a0 + s1 + off);
                 __m512i r1_1 = _mm512_loadu_si512(b0 + s1 + off);
+                gf16_bfly_inv_lut_zmm(r0_0, r0_1, r1_0, r1_1, l00_0, l00_1, l00_2, mask_0f);
                 __m512i r2_0 = _mm512_loadu_si512(a0 + s2 + off);
                 __m512i r2_1 = _mm512_loadu_si512(b0 + s2 + off);
-                __m512i r3_0 = _mm512_loadu_si512(a0 + s3 + off);
-                __m512i r3_1 = _mm512_loadu_si512(b0 + s3 + off);
-                gf16_bfly_inv_lut_zmm(r0_0, r0_1, r1_0, r1_1, l00_0, l00_1, l00_2, mask_0f);
-                gf16_bfly_inv_lut_zmm(r2_0, r2_1, r3_0, r3_1, l01_0, l01_1, l01_2, mask_0f);
+                __m512i r3_0 = _mm512_xor_si512(r2_0, _mm512_loadu_si512(a0 + s3 + off));
+                __m512i r3_1 = _mm512_xor_si512(r2_1, _mm512_loadu_si512(b0 + s3 + off));
+                gf16_mac_streamed_zmm(r2_0, r2_1, r3_0, r3_1, tbl, t01.k0, t01.k1, t01.k2, mask_0f);
                 if constexpr (ZHi) {
                     r2_0 = _mm512_xor_si512(r0_0, r2_0);
                     r2_1 = _mm512_xor_si512(r0_1, r2_1);
@@ -4143,9 +4140,6 @@ CHEETAH_NOINLINE void gf16_r4_inv_group(uint8_t* CHEETAH_RESTRICT p0_base,
         const LutZmm l00_0 = load_lut_zmm(t00.k0);
         const LutZmm l00_1 = load_lut_zmm(t00.k1);
         const LutZmm l00_2 = load_lut_zmm(t00.k2);
-        const LutZmm l01_0 = load_lut_zmm(t01.k0);
-        const LutZmm l01_1 = load_lut_zmm(t01.k1);
-        const LutZmm l01_2 = load_lut_zmm(t01.k2);
         for (uint32_t j = 0u; j < count; ++j) {
             uint8_t* a0 = p0_base + static_cast<size_t>(j) * row_stride + full_len;
             uint8_t* b0 = p1_base + static_cast<size_t>(j) * row_stride + full_len;
@@ -4153,12 +4147,12 @@ CHEETAH_NOINLINE void gf16_r4_inv_group(uint8_t* CHEETAH_RESTRICT p0_base,
             __m512i r0_1 = _mm512_maskz_loadu_epi8(m, b0);
             __m512i r1_0 = _mm512_maskz_loadu_epi8(m, a0 + s1);
             __m512i r1_1 = _mm512_maskz_loadu_epi8(m, b0 + s1);
+            gf16_bfly_inv_lut_zmm(r0_0, r0_1, r1_0, r1_1, l00_0, l00_1, l00_2, mask_0f);
             __m512i r2_0 = _mm512_maskz_loadu_epi8(m, a0 + s2);
             __m512i r2_1 = _mm512_maskz_loadu_epi8(m, b0 + s2);
-            __m512i r3_0 = _mm512_maskz_loadu_epi8(m, a0 + s3);
-            __m512i r3_1 = _mm512_maskz_loadu_epi8(m, b0 + s3);
-            gf16_bfly_inv_lut_zmm(r0_0, r0_1, r1_0, r1_1, l00_0, l00_1, l00_2, mask_0f);
-            gf16_bfly_inv_lut_zmm(r2_0, r2_1, r3_0, r3_1, l01_0, l01_1, l01_2, mask_0f);
+            __m512i r3_0 = _mm512_xor_si512(r2_0, _mm512_maskz_loadu_epi8(m, a0 + s3));
+            __m512i r3_1 = _mm512_xor_si512(r2_1, _mm512_maskz_loadu_epi8(m, b0 + s3));
+            gf16_mac_streamed_zmm(r2_0, r2_1, r3_0, r3_1, tbl, t01.k0, t01.k1, t01.k2, mask_0f);
             if constexpr (ZHi) {
                 r2_0 = _mm512_xor_si512(r0_0, r2_0);
                 r2_1 = _mm512_xor_si512(r0_1, r2_1);

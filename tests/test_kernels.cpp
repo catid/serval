@@ -2914,12 +2914,14 @@ void verify_phase4b_dispatch_slots(const std::vector<const KernelTable*>& kernel
         do {                                                                                   \
             CHECK(kt->slot != nullptr);                                                        \
             ++checked_slots;                                                                   \
-            if (kt->slot == scalar.slot) {                                                     \
+            const bool any_scalar = detail::is_any_scalar_table_fn(scalar, kt->slot);          \
+            if (any_scalar) {                                                                  \
+                CHECK(kt->slot == scalar.slot);                                                \
                 ++scalar_slots;                                                                \
             }                                                                                  \
             if (require_native_simd && kt->isa != IsaLevel::Scalar &&                          \
                 !is_allowlisted_scalar_slot(kt->isa, #slot)) {                                 \
-                CHECK(kt->slot != scalar.slot);                                                \
+                CHECK(!any_scalar);                                                            \
             }                                                                                  \
         } while (false);
         SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_TEST_CHECK_SLOT)
@@ -2928,6 +2930,36 @@ void verify_phase4b_dispatch_slots(const std::vector<const KernelTable*>& kernel
         if (require_native_simd) {
             CHECK(scalar_slots <= max_scalar_slots_for_isa(kt->isa));
         }
+    }
+
+    // Negative fixture (P1-4): cross-slot scalar substitution (e.g. binding scalar_lch_ifft_1d_gf16
+    // into lch_fft_1d_gf16 or scalar.bfly_r2_inv_gf8 into bfly_r2_fwd_gf8) MUST be detected as a
+    // scalar entry point and rejected by both consteval and runtime classifiers.
+    {
+#if !defined(__GNUC__) || defined(__clang__)
+        constexpr auto verify_cross_slot_rejected_ce = []() consteval {
+            bool cross = false;
+            const bool own_ok = detail::slot_matches_any_ext_scalar_ce(
+                &detail::scalar_lch_fft_1d_gf16, &detail::scalar_lch_fft_1d_gf16, true, cross) && !cross;
+            bool cross_bad = false;
+            const bool sub_caught = detail::slot_matches_any_ext_scalar_ce(
+                &detail::scalar_lch_ifft_1d_gf16, &detail::scalar_lch_fft_1d_gf16, true, cross_bad) && cross_bad;
+            return own_ok && sub_caught;
+        };
+        static_assert(verify_cross_slot_rejected_ce(),
+                      "Cross-slot scalar function pointer substitution must fail consteval validation");
+#endif
+        KernelTable mutated = scalar;
+        mutated.isa = IsaLevel::Avx2;
+        mutated.lch_fft_1d_gf16 = scalar.lch_ifft_1d_gf16;
+        mutated.bfly_r2_fwd_gf8 = scalar.bfly_r2_inv_gf8;
+        CHECK(detail::is_any_scalar_table_fn(scalar, mutated.lch_fft_1d_gf16));
+        CHECK(mutated.lch_fft_1d_gf16 != scalar.lch_fft_1d_gf16);
+        CHECK(detail::is_any_scalar_table_fn(scalar, mutated.bfly_r2_fwd_gf8));
+        CHECK(mutated.bfly_r2_fwd_gf8 != scalar.bfly_r2_fwd_gf8);
+    }
+
+    for (const KernelTable* kt : kernels) {
 
         if (require_native_simd && kt->isa != IsaLevel::Scalar) {
             // Explicit BUG-08 non-regression checks: EVERY SIMD ISA (including SSSE3, AVX128, NEON)
