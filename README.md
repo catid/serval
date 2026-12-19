@@ -1,43 +1,42 @@
 # <img src="docs/logo.svg" alt="Serval logo" width="64" height="64" align="absmiddle">&nbsp; Serval — Real-Time Packet Recovery for Live Streams
 
-Imagine sending `1,000` live video, voice, or game packets per second over lossy UDP: waiting to fill a block delays every frame, and waiting for a retransmission costs a full network round-trip. **Serval** weaves lightweight recovery packets directly into a moving window of live traffic (`16` to `16,384` packets in flight) so receivers rebuild dropped packets and sudden blackouts on the fly in microseconds — with zero block-buffering delay and zero backchannel wait.
+Live video, voice, and multiplayer games cannot wait to fill a block of packets before sending them, and waiting for a resend costs a full round-trip network delay. For example, across a live stream of `1,000` UDP packets per second, **Serval** weaves lightweight recovery packets directly into a moving window of traffic (`16` to `16,384` packets in flight) so receivers rebuild everyday packet drops in microseconds — and thousand-packet outages in milliseconds — with zero block-buffering delay and zero backchannel wait.
 
 ---
 
 ## How It Works
 
-Block codes buffer `K` packets before computing parity, while naive sliding-window codes re-multiply all `W` recent packets from scratch (`O(W)` work) every time they send a repair. Serval removes both bottlenecks with three simple tricks:
+Traditional block codes pause to gather a batch of packets first, while naive sliding-window codes re-combine every recent packet from scratch whenever they build a recovery packet. Serval avoids both bottlenecks with three plain ideas:
 
-- **Update rolling summaries as packets slide by:** Instead of re-scanning thousands of old packets for every repair, Serval updates compact rolling state in sub-microsecond steps as new packets enter the window and old ones age out — or folds wide windows into pre-combined chunks so even a `16,384`-packet window runs dozens of times faster than direct `O(W)` matrix math.
-- **Solve VIP packets first inside the same bandwidth budget:** Losing a video keyframe freezes playback for a second, while losing a leaf frame barely shows. Serval tags variable-length packets (`0..16,383 B`) as `HIGH`, `MID`, or `LOW` priority with zero padding and solves the high-priority subset first, recovering keyframes early even when heavy loss leaves leaf packets underdetermined.
-- **Heal everyday drops in cache and big blackouts on demand:** Single-packet and short-burst drops resolve in nanoseconds to microseconds inside compact cache-resident workspaces, while thousand-packet blackouts touch cold backup pages only when an actual outage hits.
+- **Update rolling summaries on the sender:** Instead of re-scanning thousands of old packets for every repair, Serval updates compact rolling state in sub-microsecond steps as new packets enter the moving window and old ones age out — or folds wide windows into pre-combined chunks so even a `16,384`-packet window stays fast.
+- **Protect key packets first inside the same bandwidth budget:** Losing a video keyframe can freeze the picture, while losing a disposable enhancement frame barely shows. Serval tags variable-length packets (`0` to `16,383` bytes) as `HIGH`, `MID`, or `LOW` priority without padding and solves the important packets first, resuming playback even when heavy loss leaves some low-priority packets unrecovered.
+- **Remember earlier work on the receiver:** As recovery packets arrive, the receiver caches the decoding progress it has already made instead of starting over from scratch — finishing everyday drops in nanoseconds to microseconds inside a small active memory footprint, while touching larger backup buffers only during major outages.
 
-For exact equations, theorem proofs, wire formats, and the 27 machine-checked Lean 4 theorems, see **[math.md](math.md)** (~5-minute overview), **[math_details.md](math_details.md)** (`docs/math/`), **[code_math.md](code_math.md)**, and **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/)**.
+For the underlying equations, proofs, wire layouts, and 27 machine-checked Lean 4 theorems, see the short overview in **[math.md](math.md)**, the chapter index in **[math_details.md](math_details.md)** (`docs/math/`), **[code_math.md](code_math.md)**, and **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/)**.
 
 ---
 
 ## Where It's Useful
 
-Every comparison below is verified in **[BENCHMARKS.md](BENCHMARKS.md)** and **[simulations/README.md](simulations/README.md)** (`1` pinned AMD Threadripper 9980X core unless noted):
-- **Speed (`GB/s`):** How fast a CPU (`10^9 B/s`) protects or rebuilds live payload bytes.
-- **Latency (`ns` / `us`, `p50` & `p99`):** Sender time to emit one repair or receiver time to heal a burst (`p50` typical, `p99` worst 1-in-100 spike).
-- **Window (`W`) & Burst (`E`):** Active live packets in the rolling window (`W`), and consecutive lost packets healed in one dropout (`E`).
-- **Overhead / Wire Cap:** Extra repair bandwidth spent (`10%`, `25%`, or a strict `1.25x` total wire budget).
+Every measurement below is verified in **[BENCHMARKS.md](BENCHMARKS.md)** and **[simulations/README.md](simulations/README.md)** on one pinned AMD Threadripper 9980X CPU core unless noted:
+- **Throughput (`GB/s`):** Gigabytes of live payload protected or rebuilt per second (billions of bytes per second).
+- **Latency (`ns` / `us` / `ms`, `p50` & `p99`):** Time to emit a recovery packet or heal a dropout — `p50` is the median time, and `p99` is the time that `99%` of measurements meet or beat.
+- **Memory (`KiB` / `MiB`) & Wire Budget:** Per-stream memory in binary kilobytes (`KiB`) or megabytes (`MiB`), and total bandwidth cap (such as `1.25x`, meaning `25%` extra budget for recovery and feedback).
 
 ### 1. Live Video Calls, WebRTC & Cloud Gaming
-Dropping a `1080p60` reference frame stalls playback until a resend arrives. Compared to equal-protection sliding-window FEC ([`catid/siamese`](https://github.com/catid/siamese), WebRTC FlexFEC / RFC 8627-style uniform parity) and Expanding-Window Reed–Solomon (`EW-RS`), priority-tiered **`STREAM_UEP`** cuts interactive freeze time by **`28%–37%`** vs. equal-protection `R4` under a strict `1.25x` wire cap (**`13.52 -> 8.55 s/min`** at `100 ms` playout / `60 ms` RTT, beating `Time-Paced EW-RS` at `9.34 s/min`), while rolling `v2` `R4` emits `1,408 B` repairs in **`380–1,152 ns` `p50`** across `W = 128..4,096` (**`2.71x–11.19x` faster** than `AVX2` `Siamese`, and **`2.41x` faster** on matched `AVX2` at `W = 1,024`).
+Uniform protection like WebRTC FlexFEC (RFC 8627) treats every packet alike, so losing a keyframe stalls video across a round-trip network delay. Serval's **`STREAM_UEP`** protects reference frames first within a `1.25x` wire budget. In our `1080p60` simulation, playback suffered **`8.55` seconds of frozen video per minute**, beating time-paced expanding-window Reed–Solomon (`9.34`) and equal protection (`13.52`).
 
-### 2. High-Density Video Relays (SFUs) & Media Routers
-Media servers forward hundreds of rooms per box, so per-stream memory and CPU cost set room density. Compared to multi-stream [`catid/siamese`](https://github.com/catid/siamese), each `W = 128` tiered `STREAM_UEP` stream uses just **`158–166 KiB` encoder / `383–401 KiB` decoder** RAM (`0` hot-path allocations), scaling `SR4` encoding to **`12.38 GB/s` (`1` core) / `189.08 GB/s` (`16` cores)** and decode-to-re-encode SFU relaying to **`30.32 GB/s`** (`16` cores), while `64`-core `v1` streaming beats `Siamese` at `W = 4,096` (`1,408 B`) by **`3.74x–4.97x` encode** and **`2.07x–3.35x` decode**.
+### 2. High-Density Video Relays & Media Routers
+Selective Forwarding Units and media routers forward many live rooms on one server, so per-stream CPU and memory limit capacity. Serval keeps everyday decoding inside a compact active memory footprint with no allocations while streaming. Across `64` cores on `4,096`-packet streams (`1,408`-byte packets), Serval encodes **`3.74x` faster** and decodes **`2.07x` faster** than [`catid/siamese`](https://github.com/catid/siamese).
 
 ### 3. Voice Calls (VoIP), Multiplayer Games & Robotics
-High-rate Opus audio, `128 Hz` FPS ticks, and control loops send tiny `32–128 B` packets under tight `20 ms` deadlines. Compared to [`catid/CauchyCaterpillar`](https://github.com/catid/CauchyCaterpillar) (`W <= 192` cap) and [`catid/siamese`](https://github.com/catid/siamese), Serval's `T32` profile (`0..64 B`, `W = 64`) emits repairs in **`120 ns` `p50`** and rebuilds `1–3`-packet bursts in **`170–260 ns`** inside **`29.4 KiB` total RAM**, while over real Linux UDP sockets (`64 B` VoIP/FPS, `128 B` game state) stateless `short` framing beats **both** competitors on total UDP wire bytes and repair emit `p50`/`p99`.
+Voice calls, multiplayer games, and control loops send tiny `64` to `128`-byte packets under tight `20 ms` deadlines. Serval shrinks source headers to `2` to `9` bytes and heals drops immediately. Over real Linux UDP sockets, compact `short` framing beats both [`catid/siamese`](https://github.com/catid/siamese) and [`catid/CauchyCaterpillar`](https://github.com/catid/CauchyCaterpillar) on total wire bytes and `p50`/`p99` repair emission latency.
 
 ### 4. Drones, Satellites & One-Way Data Diodes
-Moving antennas hit tunnels or beam handovers that erase hundreds of packets in a row with no return channel. Compared to `Siamese` (`E <= 255` burst limit, `W <= 16,000`), `CauchyCaterpillar` (`W <= 192`), and RFC 8681 [`irtf-nwcrg/swif-codec`](https://github.com/irtf-nwcrg/swif-codec), Serval heals `32`-packet bursts (`1,408 B`) in **`31 us` `p50`** at `W = 128` (**`1.75x–1.94x` faster** than `Siamese` across `W = 128..4,096` and **`87x` faster** than scalar `SWiF-Codec`), and survives deep outages far past `E = 255` — healing `256`-packet bursts in **`331 us`**, `1,024`-packet bursts in **`2.81 ms`**, and full `16,384`-packet (`23.1 MB`) blackouts in **`89.58 ms`**.
+Moving antennas and one-way links hit beam handovers that erase long bursts of packets with no return channel. Serval heals `32`-packet dropouts (`1,408`-byte packets, `128`-packet window) in **`31 us` `p50`** — **`1.78x` faster** than [`catid/siamese`](https://github.com/catid/siamese) and **`88x` faster** than [`irtf-nwcrg/swif-codec`](https://github.com/irtf-nwcrg/swif-codec) — and recovers `1,024`-packet blackouts in **`2.81 ms`**, past `Siamese`'s `255`-packet burst limit.
 
 ### 5. Segment Tail Flushes & Heterogeneous Multicast
-When multicasting a shared burst of repair packets over a *frozen* window so receivers with different loss rates can each use whichever subset arrives, every repair subset must remain independent. Compared to fixed-block byte-field Reed–Solomon / Cauchy FEC (`<= 255` data packets per block), Serval's **`v1` causal sliding-window engine** (`emit_repair_batch_contiguous`) guarantees full independence across every repair subset up to **`W = 16,384` packets**, streaming `1,408 B` packets at **`8.12 / 7.98 GB/s`** (`W = 128`) and **`5.65 / 6.14 GB/s`** (`W = 1,024`, `3.83 us` `p99` emit).
+Multicasting extra recovery packets across a frozen window requires every arriving subset to work independently across diverse receivers. Unlike conventional byte-field Reed–Solomon blocks capped at `255` total encoding symbols (data plus repair), **`StreamEncoder::emit_repair_batch`** spans up to `16,384` packets — generating stationary `1,024`-packet-window repairs at **`1.19 GB/s`** versus **`0.57 GB/s`** for [`catid/siamese`](https://github.com/catid/siamese).
 
 ---
 
@@ -45,23 +44,23 @@ When multicasting a shared burst of repair packets over a *frozen* window so rec
 
 ![Serval Sliding-Window Streaming Across 6 CPU ISAs and vs External Competitors](docs/charts/mode2_isa_and_competitors.png)
 
-Across sliding windows from `W = 128` to `W = 16,384` (`1,408 B` packets, `25%` repair, `15%` loss on `1` pinned Threadripper 9980X core), Serval scales smoothly across six x86-64 SIMD generations (`27.62x` faster encode than direct `O(W)` SIMD Cauchy at `W = 16,384`) and continues past `CauchyCaterpillar`'s `192`-packet cap and `Siamese`'s `16,000`-packet / `255`-burst ceilings. See **[BENCHMARKS.md](BENCHMARKS.md)** for full `v1` & `v2` tables, UEP video & SFU charts, multi-core scaling, and candid guidance on small-window or non-GFNI points where `Siamese`, `CauchyCaterpillar`, or `Time-Paced EW-RS` leads.
+Across moving windows from `128` to `16,384` packets (`1,408`-byte packets, `25%` repair overhead, `15%` packet loss on one pinned Threadripper 9980X core), Serval scales smoothly across six x86-64 SIMD instruction sets (`27.62x` faster encode than direct full-window SIMD Cauchy math at `16,384` packets) and continues past `CauchyCaterpillar`'s `192`-packet window limit and `Siamese`'s `16,000`-packet window / `255`-packet burst ceilings. See **[BENCHMARKS.md](BENCHMARKS.md)** for full `v1` and `v2` tables, priority-video and relay charts, `64`-core scaling, and candid guidance on small-window or non-GFNI workloads where `Siamese`, `CauchyCaterpillar`, or time-paced expanding-window Reed–Solomon leads.
 
 ---
 
 ## Why Developers Pick It
 
 - **Permissive BSD-3-Clause license:** Clean open-source license ([License.md](License.md)) with zero external runtime dependencies.
-- **Fast out of the box on x86-64 & ARM64:** Automatic runtime CPU dispatch on Intel/AMD hosts, Apple Silicon, and Linux ARM64 servers — emitting bit-identical wire packets everywhere.
-- **Zero runtime allocations & compact framing:** Runs strictly inside caller-owned `Workspace` buffers (`0` hot-path heap allocations) with `2–9 B` compact VoIP/game headers and unpadded `0..16,383 B` tiered media packets.
-- **Continuous streams and frozen-window bursts in one library:** Rolling sub-microsecond `v2` profiles for live media & SFUs alongside causal `v1` sliding-window streaming for frozen-window multicast and `16,384`-packet blackouts.
+- **Fast out of the box on x86-64 & ARM64:** Automatic runtime CPU detection on Intel and AMD hosts, Apple Silicon, and Linux ARM64 servers — producing identical wire packets everywhere.
+- **No allocations while streaming:** Once caller-owned `Workspace` buffers are set up, steady-state encoding and decoding perform zero heap allocations, with compact `2` to `9`-byte source headers (`5` to `14`-byte repair headers) and unpadded `0` to `16,383`-byte tiered media packets.
+- **Continuous streams and frozen-window bursts in one library:** Rolling sub-microsecond `v2` profiles (`380` to `1,172 ns` `R4` repair emit across `128` to `4,096`-packet windows, `2.71x` to `11.19x` faster than `Siamese`) alongside causal `v1` sliding-window streaming for frozen-window multicast and `16,384`-packet blackouts.
 - **First-party language bindings:** Native C++20 (`<serval.hpp>`) and C99 (`<serval/serval_c.h>`) APIs plus self-contained **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, and **[Python](bindings/python/README.md)** packages.
 
 ---
 
 ## Quick Start
 
-Build and run the test suite (requires CMake 3.22+ and a C++20 compiler):
+Build and run the test suite (requires CMake 3.22+, a C++20 compiler, and a C compiler):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
@@ -112,12 +111,12 @@ int main() {
 }
 ```
 
-> **Continuous Streams (`v2`) vs. Frozen-Window Bursts (`v1`):** Use rolling **`v2`** (`serval_stream_v2_*` / `serval::v2`: `STREAM_UEP` for tiered variable-length video, `STREAM_R4` for fixed-size low-latency streams, `STREAM_T32` for `0..64 B` packets) when live traffic advances continuously within the `64`-packet reorder horizon. For multi-packet repair bursts on a *frozen* window endpoint (segment tail flushes, reorder lag `> 64`, or heterogeneous multicast), use **`v1` causal sliding-window streaming** (`StreamEncoder::emit_repair_batch_contiguous`) for full independence across every repair subset.
+> **Continuous Streams (`v2`) vs. Frozen-Window Bursts (`v1`):** Use rolling **`v2`** (`serval_stream_v2_*` / `serval::v2`: `STREAM_UEP` for tiered variable-length video, `STREAM_R4` for fixed-size low-latency streams, `STREAM_T32` for `0` to `64`-byte packets) when live traffic advances continuously with up to `64` packets of reordering (default reorder capacity is `64` for `STREAM_R4`, `32` for `STREAM_UEP`, and `16` for `STREAM_T32`). For multi-packet repair bursts on a *frozen* window endpoint (segment tail flushes, wider reordering, or heterogeneous multicast), use **`v1` causal sliding-window streaming** (`StreamEncoder::emit_repair_batch` in C++, `serval_stream_encoder_emit_repair_batch_contiguous` in C99) so every repair subset stays independent.
 
 ### Bindings & Documentation
 
 - **Bindings:** **[Rust](bindings/rust/README.md)** (`cd bindings/rust && cargo test --release`) · **[Go](bindings/go/README.md)** (`cd bindings/go && go generate ./... && go test -race ./...`) · **[Python](bindings/python/README.md)** (`cd bindings/python && python3 setup.py build_ext --inplace && python3 -B -m pytest -v`) · CMake `serval::serval`.
-- **Guides & Proofs:** **[BENCHMARKS.md](BENCHMARKS.md)** · **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)** · **[math.md](math.md)** · **[math_details.md](math_details.md)** · **[code_math.md](code_math.md)** · **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/)**.
+- **Guides & Proofs:** **[BENCHMARKS.md](BENCHMARKS.md)** · **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)** · **[math.md](math.md)** (short math overview) · **[math_details.md](math_details.md)** · **[Full Bibliography (Ch 8 §7)](docs/math/08-calibration-references-and-map.md#7-primary-literature-and-references)** · **[code_math.md](code_math.md)** · **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/)**.
 
 ---
 
@@ -130,7 +129,7 @@ Serval builds on the finite-field tower transforms of [`catid/cheetah`](https://
 - **Jeff Reid (`jeffareid@jeffareid.net`)** — Correspondence on self-reciprocal Reed–Solomon generator polynomials and paired-vector SIMD recurrence scheduling (`SR4`/`SR6` in `STREAM_UEP`).
 - **Christopher A. Taylor (`catid`)** — [Cheetah](https://github.com/catid/cheetah), [Siamese](https://github.com/catid/siamese), and [CauchyCaterpillar](https://github.com/catid/CauchyCaterpillar).
 
-Full bibliographic citations live in **[math.md](math.md)** and **[Ch 8 §7](docs/math/08-calibration-references-and-map.md#7-primary-literature-and-references)** (indexed via **[math_details.md](math_details.md)**).
+Full bibliographic citations live in **[Ch 8 §7](docs/math/08-calibration-references-and-map.md#7-primary-literature-and-references)** (indexed via **[math_details.md](math_details.md)**), alongside the short math overview in **[math.md](math.md)**.
 
 ## License
 
