@@ -761,6 +761,25 @@ static inline void arm64_stream_dot_gf32_1dst(uint8_t* dst,
         return;
     }
 
+    bool has_dst_alias = false;
+    uint32_t dst_c = accumulate ? 1u : 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (srcs[i] == dst) {
+            has_dst_alias = true;
+            dst_c ^= coeffs[i];
+        }
+    }
+    if (has_dst_alias) {
+        if (dst_c == 0u) {
+            accumulate = false;
+        } else {
+            if (dst_c != 1u) {
+                vec_mul_gf32_c32_slab<Arm64NibbleOps>(dst, dst, q, q, dst_c, false);
+            }
+            accumulate = true;
+        }
+    }
+
     static constexpr uint32_t kBatch = 64u;
     bool acc_cur = accumulate;
     bool any_written = false;
@@ -778,7 +797,7 @@ static inline void arm64_stream_dot_gf32_1dst(uint8_t* dst,
         const uint8_t* single_sp = nullptr;
         for (uint32_t i = i0; i < end; ++i) {
             const uint32_t c = coeffs[i];
-            if (c == 0u) continue;
+            if (c == 0u || srcs[i] == dst) continue;
             single_c = c;
             single_sp = srcs[i];
             if (c == 1u) {

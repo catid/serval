@@ -15,6 +15,7 @@ fi
 CXX="${CXX:-c++}"
 AR="${AR:-ar}"
 ARCH="$(uname -m)"
+OS="$(uname -s)"
 MAX_JOBS=12
 
 OUT_DIR="$SCRIPT_DIR/native"
@@ -106,15 +107,23 @@ if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
         LEAF_JOBS+=("avx512g_v2|src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp|-DCHEETAH_RATELESS_TU_AVX512_GFNI=1 -DCHEETAH_ENABLE_GFNI=1 ${AVX512G_FL[*]}")
     fi
 elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
-    BASELINE_FLAGS+=(-march=armv8-a)
+    ARM64_BASE_STR="-march=armv8-a"
+    ARM64_SHA3_FL=(-march=armv8-a+sha3)
+    if [[ "$OS" == "Darwin" ]]; then
+        BASELINE_FLAGS+=(-mcpu=generic -march=armv8-a)
+        ARM64_BASE_STR="-mcpu=generic -march=armv8-a"
+        ARM64_SHA3_FL=(-mcpu=generic -march=armv8-a+sha3)
+    else
+        BASELINE_FLAGS+=(-march=armv8-a)
+    fi
     CORE_DEFS+=(-DCHEETAH_RATELESS_HAS_NEON=1 -DCHEETAH_RATELESS_HAS_NEON_KERNELS=1 -DCHEETAH_RATELESS_HAS_FWHT_NEON=1)
-    LEAF_JOBS+=("neon_fwht|src/internal/core/fwht_neon.cpp|-DCHEETAH_RATELESS_TU_NEON=1 -march=armv8-a")
-    LEAF_JOBS+=("neon_k|src/internal/kernels/kernels_neon.cpp|-DCHEETAH_RATELESS_TU_NEON=1 -march=armv8-a")
-    LEAF_JOBS+=("neon_v2|src/internal/v2_stream/v2_stream_neon.cpp|-DCHEETAH_RATELESS_TU_NEON=1 -march=armv8-a")
-    if supports_flags -march=armv8-a+sha3; then
+    LEAF_JOBS+=("neon_fwht|src/internal/core/fwht_neon.cpp|-DCHEETAH_RATELESS_TU_NEON=1 ${ARM64_BASE_STR}")
+    LEAF_JOBS+=("neon_k|src/internal/kernels/kernels_neon.cpp|-DCHEETAH_RATELESS_TU_NEON=1 ${ARM64_BASE_STR}")
+    LEAF_JOBS+=("neon_v2|src/internal/v2_stream/v2_stream_neon.cpp|-DCHEETAH_RATELESS_TU_NEON=1 ${ARM64_BASE_STR}")
+    if supports_flags "${ARM64_SHA3_FL[@]}"; then
         CORE_DEFS+=(-DCHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS=1)
-        LEAF_JOBS+=("neon_sha3_k|src/internal/kernels/kernels_neon_sha3.cpp|-DCHEETAH_RATELESS_TU_NEON_SHA3=1 -march=armv8-a+sha3")
-        LEAF_JOBS+=("neon_sha3_v2|src/internal/v2_stream/v2_stream_neon_sha3.cpp|-DCHEETAH_RATELESS_TU_NEON_SHA3=1 -march=armv8-a+sha3")
+        LEAF_JOBS+=("neon_sha3_k|src/internal/kernels/kernels_neon_sha3.cpp|-DCHEETAH_RATELESS_TU_NEON_SHA3=1 ${ARM64_SHA3_FL[*]}")
+        LEAF_JOBS+=("neon_sha3_v2|src/internal/v2_stream/v2_stream_neon_sha3.cpp|-DCHEETAH_RATELESS_TU_NEON_SHA3=1 ${ARM64_SHA3_FL[*]}")
     fi
 fi
 
@@ -146,6 +155,9 @@ RUNNING=0
 PIDS=()
 
 wait_batch() {
+    if (( RUNNING == 0 )); then
+        return 0
+    fi
     for pid in "${PIDS[@]}"; do
         wait "$pid"
     done

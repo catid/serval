@@ -636,7 +636,18 @@ if(_serval_c_cmake_runtime_dirs)
     target_link_directories(serval_c INTERFACE ${_serval_c_cmake_runtime_dirs})
 endif()
 if(_serval_c_cmake_runtime_libs)
-    target_link_libraries(serval_c PRIVATE ${_serval_c_cmake_runtime_libs})
+    if(SERVAL_C_CXX_RUNTIME_LIBS)
+        target_link_libraries(serval_c PRIVATE ${_serval_c_cmake_runtime_libs})
+    else()
+        # In the build tree, project(... LANGUAGES C CXX) already propagates
+        # CMAKE_CXX_IMPLICIT_LINK_LIBRARIES to C-driver consumers and the C++
+        # driver supplies them implicitly; export them only for installed
+        # non-CXX-driver consumers (e.g. standalone `project(... LANGUAGES C)`),
+        # avoiding duplicate `-lc++` warnings on Apple ld.
+        target_link_libraries(serval_c PRIVATE
+            "$<INSTALL_INTERFACE:$<$<NOT:$<LINK_LANGUAGE:CXX>>:${_serval_c_cmake_runtime_libs}>>"
+        )
+    endif()
 endif()
 
 # ============================================================================

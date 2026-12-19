@@ -213,6 +213,7 @@ ARM64_SVE_REG_RE = re.compile(
 ARM64_CRYPTO_PMULL_RE = re.compile(r"\.(?:1q|2d)\b")
 ARM64_BASE_PMULL_RE = re.compile(r"\.8h\b")
 ARM64_FP16_VEC_RE = re.compile(r"\.[48]h\b")
+ARM64_FP16_SCALAR_RE = re.compile(r"\bh(?:[0-9]|[12][0-9]|3[01])\b")
 ARM64_FP16_BASE_CVT = frozenset({"fcvtl", "fcvtl2", "fcvtn", "fcvtn2"})
 ARM64_COMMENT_STRIP_RE = re.compile(r"<[^>]*>|//.*|;.*")
 ARM64_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]{2}(?:\s*[0-9a-fA-F]{2}){3}\s+([A-Za-z.<][A-Za-z0-9_.<>]*)(.*)$")
@@ -308,10 +309,9 @@ def audit_arm64_neon_object(
             mnem in ("pmull", "pmull2")
             and (ARM64_CRYPTO_PMULL_RE.search(operands) or not ARM64_BASE_PMULL_RE.search(operands))
         )
-        bad_fp16 = (
-            (mnem.startswith("f") or mnem in ("scvtf", "ucvtf"))
-            and mnem not in ARM64_FP16_BASE_CVT
-            and bool(ARM64_FP16_VEC_RE.search(operands))
+        bad_fp16 = (mnem.startswith("f") or mnem in ("scvtf", "ucvtf")) and (
+            (mnem not in ARM64_FP16_BASE_CVT and bool(ARM64_FP16_VEC_RE.search(operands)))
+            or (mnem != "fcvt" and bool(ARM64_FP16_SCALAR_RE.search(operands)))
         )
         bad_unknown = mnem in ("<unknown>", ".inst", ".word") or mnem.startswith("<")
         bad_mnem = bool(ARM64_FORBIDDEN_MNEMONIC_RE.match(mnem)) and not (
@@ -1054,10 +1054,9 @@ def audit_arm64_linked_elf(
             mnem in ("pmull", "pmull2")
             and (ARM64_CRYPTO_PMULL_RE.search(operands) or not ARM64_BASE_PMULL_RE.search(operands))
         )
-        bad_fp16 = (
-            (mnem.startswith("f") or mnem in ("scvtf", "ucvtf"))
-            and mnem not in ARM64_FP16_BASE_CVT
-            and bool(ARM64_FP16_VEC_RE.search(operands))
+        bad_fp16 = (mnem.startswith("f") or mnem in ("scvtf", "ucvtf")) and (
+            (mnem not in ARM64_FP16_BASE_CVT and bool(ARM64_FP16_VEC_RE.search(operands)))
+            or (mnem != "fcvt" and bool(ARM64_FP16_SCALAR_RE.search(operands)))
         )
         bad_unknown = mnem in ("<unknown>", ".inst", ".word") or mnem.startswith("<")
         bad_mnem = bool(ARM64_FORBIDDEN_MNEMONIC_RE.match(mnem)) and not (

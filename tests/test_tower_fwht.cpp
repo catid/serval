@@ -1023,6 +1023,15 @@ void test_fwht_and_locators() {
                 mul_mod65535_array_scalar(s16.data() + shift, s16.data(), len);
                 mul_mod65535_array(d16.data() + shift, d16.data(), len);
                 REQUIRE(s16 == d16);
+#if defined(__aarch64__) || defined(_M_ARM64)
+                if (host_has_neon) {
+                    auto n8 = init, n16 = init;
+                    mul_mod255_array_neon(n8.data() + shift, n8.data(), len);
+                    REQUIRE(s8 == n8);
+                    mul_mod65535_array_neon(n16.data() + shift, n16.data(), len);
+                    REQUIRE(s16 == n16);
+                }
+#endif
             }
             // Left-shifted overlap (dst = buf, rhs = buf + shift)
             {
@@ -1033,6 +1042,15 @@ void test_fwht_and_locators() {
                 mul_mod65535_array_scalar(s16.data(), s16.data() + shift, len);
                 mul_mod65535_array(d16.data(), d16.data() + shift, len);
                 REQUIRE(s16 == d16);
+#if defined(__aarch64__) || defined(_M_ARM64)
+                if (host_has_neon) {
+                    auto n8 = init, n16 = init;
+                    mul_mod255_array_neon(n8.data(), n8.data() + shift, len);
+                    REQUIRE(s8 == n8);
+                    mul_mod65535_array_neon(n16.data(), n16.data() + shift, len);
+                    REQUIRE(s16 == n16);
+                }
+#endif
             }
         }
     }

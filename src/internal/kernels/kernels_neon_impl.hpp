@@ -7966,38 +7966,200 @@ CHEETAH_FORCE_INLINE bool neon_slab2_valid(const ConstPlaneSlab& s) noexcept {
 }
 
 CHEETAH_FORCE_INLINE void neon_combine_lr_gf8(uint8_t* out,
-                                              const uint8_t* left,
-                                              const uint8_t* right,
+                                              const uint8_t* a,
+                                              const uint8_t* b,
                                               uint8_t w,
                                               size_t len) noexcept {
-    if (out != left) {
-        std::memcpy(out, left, len);
-    }
-    neon_mul_add_gf8(out, right, w, len);
+    neon_r2_lo_only_oop_gf8(out, a, b, w, len);
 }
 
-CHEETAH_FORCE_INLINE void neon_combine_lr_gf16(uint8_t* out0,
-                                               uint8_t* out1,
-                                               const uint8_t* l0,
-                                               const uint8_t* l1,
-                                               const uint8_t* r0,
-                                               const uint8_t* r1,
+CHEETAH_FORCE_INLINE void neon_combine_lr_gf16(uint8_t* o0,
+                                               uint8_t* o1,
+                                               const uint8_t* a0,
+                                               const uint8_t* a1,
+                                               const uint8_t* b0,
+                                               const uint8_t* b1,
                                                uint16_t w,
                                                size_t len) noexcept {
-    if (out0 != l0) std::memcpy(out0, l0, len);
-    if (out1 != l1) std::memcpy(out1, l1, len);
-    neon_mul_add_gf16(out0, out1, r0, r1, w, len);
+    neon_r2_lo_only_oop_gf16(o0, o1, a0, a1, b0, b1, w, len);
 }
 
 CHEETAH_FORCE_INLINE void neon_combine_lr_gf32(uint8_t* const out[4],
-                                               const uint8_t* const left[4],
-                                               const uint8_t* const right[4],
+                                               const uint8_t* const a[4],
+                                               const uint8_t* const b[4],
                                                uint32_t w,
                                                size_t len) noexcept {
-    for (uint32_t q = 0u; q < 4u; ++q) {
-        if (out[q] != left[q]) std::memcpy(out[q], left[q], len);
+    if (len == 0u) return;
+    if (w == 0u) {
+        for (uint32_t q = 0u; q < 4u; ++q) safe_copy(out[q], a[q], len);
+        return;
     }
-    neon_mul_add_gf32(out, right, w, len);
+    if ((w >> 8u) == 0u) {
+        const uint8_t w8 = static_cast<uint8_t>(w);
+        for (uint32_t q = 0u; q < 4u; ++q) neon_r2_lo_only_oop_gf8(out[q], a[q], b[q], w8, len);
+        return;
+    }
+    if ((w >> 16u) == 0u) {
+        const uint16_t w16 = static_cast<uint16_t>(w);
+        neon_r2_lo_only_oop_gf16(out[0], out[1], a[0], a[1], b[0], b[1], w16, len);
+        neon_r2_lo_only_oop_gf16(out[2], out[3], a[2], a[3], b[2], b[3], w16, len);
+        return;
+    }
+    const PlaneSlab dst_s{{out[0], out[1], out[2], out[3]}, 0u};
+    const NibblePair* tbl_base = kNibbleTbl.entry;
+    const LocalTw32 tw = make_local_tw32(w);
+    size_t i = 0u;
+    if (len >= 16u) {
+        const NeonTw16Tbl tm0 = neon_load_tw16(tbl_base, tw.m0);
+        const NeonTw16Tbl tm1 = neon_load_tw16(tbl_base, tw.m1);
+        const NeonTw16Tbl tm2 = neon_load_tw16(tbl_base, tw.m2);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; len - i >= 16u; i += 16u) {
+            const uint8x16_t h0 = vld1q_u8(b[0] + i);
+            const uint8x16_t h1 = vld1q_u8(b[1] + i);
+            const uint8x16_t h2 = vld1q_u8(b[2] + i);
+            const uint8x16_t h3 = vld1q_u8(b[3] + i);
+            uint8x16_t p0_0, p0_1;
+            neon_gf16_mul_hoisted(h0, h1, tm0, mask_0f, p0_0, p0_1);
+            uint8x16_t c0 = p0_0, c1 = p0_1, c2 = p0_0, c3 = p0_1;
+            neon_gf16_mac_hoisted(c0, c1, h2, h3, tm1, mask_0f);
+            vst1q_u8(dst_s.p[0] + i, veorq_u8(vld1q_u8(a[0] + i), c0));
+            vst1q_u8(dst_s.p[1] + i, veorq_u8(vld1q_u8(a[1] + i), c1));
+            neon_gf16_mac_hoisted(c2, c3, veorq_u8(h0, h2), veorq_u8(h1, h3), tm2, mask_0f);
+            vst1q_u8(dst_s.p[2] + i, veorq_u8(vld1q_u8(a[2] + i), c2));
+            vst1q_u8(dst_s.p[3] + i, veorq_u8(vld1q_u8(a[3] + i), c3));
+        }
+    }
+    for (; i < len; ++i) {
+        const uint32_t lv = local_gf32_pack4(a[0][i], a[1][i], a[2][i], a[3][i]);
+        const uint32_t hv = local_gf32_pack4(b[0][i], b[1][i], b[2][i], b[3][i]);
+        const uint32_t r = lv ^ gf32_mul_lut(hv, w);
+        out[0][i] = static_cast<uint8_t>(r & 0xFFu);
+        out[1][i] = static_cast<uint8_t>((r >> 8u) & 0xFFu);
+        out[2][i] = static_cast<uint8_t>((r >> 16u) & 0xFFu);
+        out[3][i] = static_cast<uint8_t>(r >> 24u);
+    }
+}
+
+CHEETAH_NOINLINE void neon_r4_leaf_gf8(uint8_t* out,
+                                       const uint8_t* r0,
+                                       const uint8_t* r1,
+                                       const uint8_t* r2,
+                                       const uint8_t* r3,
+                                       uint8_t w0,
+                                       uint8_t w1,
+                                       size_t len) noexcept {
+    const uint8_t w01 = gf8_mul_lut(w0, w1);
+    const NibblePair* tbl_base = kNibbleTbl.entry;
+    size_t i = 0u;
+    if (len >= 16u) {
+        const NeonTbl t0 = neon_load_tbl(tbl_base, w0);
+        const NeonTbl t1 = neon_load_tbl(tbl_base, w1);
+        const NeonTbl t01 = neon_load_tbl(tbl_base, w01);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; len - i >= 16u; i += 16u) {
+            uint8x16_t acc = vld1q_u8(r0 + i);
+            if (w0 == 1u) acc = veorq_u8(acc, vld1q_u8(r1 + i));
+            else if (w0 != 0u) acc = neon_gf_mul_xor_vec(acc, vld1q_u8(r1 + i), t0, mask_0f);
+            if (w1 == 1u) acc = veorq_u8(acc, vld1q_u8(r2 + i));
+            else if (w1 != 0u) acc = neon_gf_mul_xor_vec(acc, vld1q_u8(r2 + i), t1, mask_0f);
+            if (w01 == 1u) acc = veorq_u8(acc, vld1q_u8(r3 + i));
+            else if (w01 != 0u) acc = neon_gf_mul_xor_vec(acc, vld1q_u8(r3 + i), t01, mask_0f);
+            vst1q_u8(out + i, acc);
+        }
+    }
+    for (; i < len; ++i) {
+        uint8_t v = r0[i];
+        if (w0 != 0u) v = static_cast<uint8_t>(v ^ gf8_mul_lut(w0, r1[i]));
+        if (w1 != 0u) v = static_cast<uint8_t>(v ^ gf8_mul_lut(w1, r2[i]));
+        if (w01 != 0u) v = static_cast<uint8_t>(v ^ gf8_mul_lut(w01, r3[i]));
+        out[i] = v;
+    }
+}
+
+CHEETAH_NOINLINE void neon_r4_leaf_gf16(uint8_t* o0,
+                                        uint8_t* o1,
+                                        const ConstPlaneSlab& src,
+                                        uint32_t row_base,
+                                        uint16_t w0,
+                                        uint16_t w1,
+                                        size_t sb,
+                                        size_t len) noexcept {
+    const size_t o_r0 = static_cast<size_t>(row_base + 0u) * src.row_stride + sb;
+    const size_t o_r1 = static_cast<size_t>(row_base + 1u) * src.row_stride + sb;
+    const size_t o_r2 = static_cast<size_t>(row_base + 2u) * src.row_stride + sb;
+    const size_t o_r3 = static_cast<size_t>(row_base + 3u) * src.row_stride + sb;
+    if (((w0 | w1) >> 8u) == 0u) {
+        const uint8_t w0_8 = static_cast<uint8_t>(w0);
+        const uint8_t w1_8 = static_cast<uint8_t>(w1);
+        neon_r4_leaf_gf8(o0, src.p[0] + o_r0, src.p[0] + o_r1, src.p[0] + o_r2, src.p[0] + o_r3,
+                         w0_8, w1_8, len);
+        neon_r4_leaf_gf8(o1, src.p[1] + o_r0, src.p[1] + o_r1, src.p[1] + o_r2, src.p[1] + o_r3,
+                         w0_8, w1_8, len);
+        return;
+    }
+    const uint16_t w01 = gf16_mul_lut(w0, w1);
+    const NibblePair* tbl_base = kNibbleTbl.entry;
+    size_t i = 0u;
+    if (len >= 16u) {
+        const NeonTw16Tbl t0 = neon_load_tw16(tbl_base, make_local_tw16(w0));
+        const NeonTw16Tbl t1 = neon_load_tw16(tbl_base, make_local_tw16(w1));
+        const NeonTw16Tbl t01 = neon_load_tw16(tbl_base, make_local_tw16(w01));
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (; len - i >= 16u; i += 16u) {
+            uint8x16_t a0 = vld1q_u8(src.p[0] + o_r0 + i);
+            uint8x16_t a1 = vld1q_u8(src.p[1] + o_r0 + i);
+            if (w0 != 0u) {
+                neon_gf16_mac_hoisted(a0, a1, vld1q_u8(src.p[0] + o_r1 + i),
+                                      vld1q_u8(src.p[1] + o_r1 + i), t0, mask_0f);
+            }
+            if (w1 != 0u) {
+                neon_gf16_mac_hoisted(a0, a1, vld1q_u8(src.p[0] + o_r2 + i),
+                                      vld1q_u8(src.p[1] + o_r2 + i), t1, mask_0f);
+            }
+            if (w01 != 0u) {
+                neon_gf16_mac_hoisted(a0, a1, vld1q_u8(src.p[0] + o_r3 + i),
+                                      vld1q_u8(src.p[1] + o_r3 + i), t01, mask_0f);
+            }
+            vst1q_u8(o0 + i, a0);
+            vst1q_u8(o1 + i, a1);
+        }
+    }
+    for (; i < len; ++i) {
+        uint16_t v = local_gf16_pack(src.p[0][o_r0 + i], src.p[1][o_r0 + i]);
+        if (w0 != 0u) {
+            v = static_cast<uint16_t>(
+                v ^ gf16_mul_lut(local_gf16_pack(src.p[0][o_r1 + i], src.p[1][o_r1 + i]), w0));
+        }
+        if (w1 != 0u) {
+            v = static_cast<uint16_t>(
+                v ^ gf16_mul_lut(local_gf16_pack(src.p[0][o_r2 + i], src.p[1][o_r2 + i]), w1));
+        }
+        if (w01 != 0u) {
+            v = static_cast<uint16_t>(
+                v ^ gf16_mul_lut(local_gf16_pack(src.p[0][o_r3 + i], src.p[1][o_r3 + i]), w01));
+        }
+        o0[i] = local_gf16_lo(v);
+        o1[i] = local_gf16_hi(v);
+    }
+}
+
+CHEETAH_FORCE_INLINE void neon_r4_leaf_gf32(uint8_t* const out[4],
+                                            const ConstPlaneSlab& src,
+                                            uint32_t row_base,
+                                            uint32_t w0,
+                                            uint32_t w1,
+                                            size_t sb,
+                                            size_t len) noexcept {
+    const size_t o0 = static_cast<size_t>(row_base + 0u) * src.row_stride + sb;
+    const size_t o1 = static_cast<size_t>(row_base + 1u) * src.row_stride + sb;
+    const size_t o2 = static_cast<size_t>(row_base + 2u) * src.row_stride + sb;
+    const size_t o3 = static_cast<size_t>(row_base + 3u) * src.row_stride + sb;
+    const uint8_t* const p0[4] = {src.p[0] + o0, src.p[1] + o0, src.p[2] + o0, src.p[3] + o0};
+    const uint8_t* const p1[4] = {src.p[0] + o1, src.p[1] + o1, src.p[2] + o1, src.p[3] + o1};
+    const uint8_t* const p2[4] = {src.p[0] + o2, src.p[1] + o2, src.p[2] + o2, src.p[3] + o2};
+    const uint8_t* const p3[4] = {src.p[0] + o3, src.p[1] + o3, src.p[2] + o3, src.p[3] + o3};
+    neon_mac4_row_slice_gf32(out, p0, p1, p2, p3, 1u, w0, w1, gf32_mul_lut(w0, w1), len);
 }
 
 void neon_fold_r4_groups_gf8(uint8_t stk[22][kNeonEvalStripBytes],
@@ -8006,31 +8168,38 @@ void neon_fold_r4_groups_gf8(uint8_t stk[22][kNeonEvalStripBytes],
                              size_t src_stride,
                              uint32_t row_start,
                              uint32_t num_groups,
-                             uint32_t complete_dim,
-                             bool is_complete_pow2,
+                             uint32_t dim,
+                             bool write_out,
                              const uint8_t* tw,
                              size_t sb,
                              size_t len) noexcept {
-    alignas(16) uint8_t t0[kNeonEvalStripBytes];
-    alignas(16) uint8_t t1[kNeonEvalStripBytes];
+    alignas(32) uint8_t cur[kNeonEvalStripBytes];
+    alignas(32) uint8_t tmp[kNeonEvalStripBytes];
     for (uint32_t g = 0u; g < num_groups; ++g) {
-        const uint32_t r = row_start + (g << 2u);
-        const uint8_t* r0 = src + static_cast<size_t>(r) * src_stride + sb;
-        const uint8_t* r1 = src + static_cast<size_t>(r + 1u) * src_stride + sb;
-        const uint8_t* r2 = src + static_cast<size_t>(r + 2u) * src_stride + sb;
-        const uint8_t* r3 = src + static_cast<size_t>(r + 3u) * src_stride + sb;
-        neon_combine_lr_gf8(t0, r0, r1, tw[0], len);
-        neon_combine_lr_gf8(t1, r2, r3, tw[0], len);
-        neon_combine_lr_gf8(t0, t0, t1, tw[1], len);
-        const uint32_t tz = ctz32_local(g + 1u);
-        for (uint32_t lv = 0u; lv < tz; ++lv) {
-            neon_combine_lr_gf8(t1, stk[lv], t0, tw[2u + lv], len);
-            std::memcpy(t0, t1, len);
+        const uint32_t rb = row_start + (g << 2u);
+        const uint8_t* r0 = src + static_cast<size_t>(rb + 0u) * src_stride + sb;
+        const uint8_t* r1 = src + static_cast<size_t>(rb + 1u) * src_stride + sb;
+        const uint8_t* r2 = src + static_cast<size_t>(rb + 2u) * src_stride + sb;
+        const uint8_t* r3 = src + static_cast<size_t>(rb + 3u) * src_stride + sb;
+        uint8_t* leaf_dst = (write_out && dim == 2u) ? out : cur;
+        neon_r4_leaf_gf8(leaf_dst, r0, r1, r2, r3, tw[0], tw[1], len);
+        if (dim == 2u) {
+            if (!write_out) std::memcpy(stk[0], cur, len);
+            continue;
         }
-        if (is_complete_pow2 && (2u + tz == complete_dim)) {
-            std::memcpy(out, t0, len);
-        } else {
-            std::memcpy(stk[tz], t0, len);
+        uint32_t lv = 2u;
+        uint32_t gg = g;
+        while ((gg & 1u) != 0u) {
+            const uint32_t next_lv = lv + 1u;
+            const bool is_final = write_out && (next_lv == dim);
+            uint8_t* dst_p = is_final ? out : tmp;
+            neon_combine_lr_gf8(dst_p, stk[lv - 2u], cur, tw[lv], len);
+            if (!is_final) std::memcpy(cur, tmp, len);
+            gg >>= 1u;
+            lv = next_lv;
+        }
+        if (lv < dim) {
+            std::memcpy(stk[lv - 2u], cur, len);
         }
     }
 }
@@ -8061,40 +8230,45 @@ void neon_fold_pow2_strip_gf8(uint8_t stk[22][kNeonEvalStripBytes],
 void neon_fold_r4_groups_gf16(uint8_t stk[22][2][kNeonEvalStripBytes],
                               uint8_t* out0,
                               uint8_t* out1,
-                              ConstPlaneSlab src,
+                              const ConstPlaneSlab& src,
                               uint32_t row_start,
                               uint32_t num_groups,
-                              uint32_t complete_dim,
-                              bool is_complete_pow2,
+                              uint32_t dim,
+                              bool write_out,
                               const uint16_t* tw,
                               size_t sb,
                               size_t len) noexcept {
-    alignas(16) uint8_t t0[2][kNeonEvalStripBytes];
-    alignas(16) uint8_t t1[2][kNeonEvalStripBytes];
+    alignas(32) uint8_t cur[2][kNeonEvalStripBytes];
+    alignas(32) uint8_t tmp[2][kNeonEvalStripBytes];
     for (uint32_t g = 0u; g < num_groups; ++g) {
-        const uint32_t r = row_start + (g << 2u);
-        const size_t o0 = static_cast<size_t>(r) * src.row_stride + sb;
-        const size_t o1 = static_cast<size_t>(r + 1u) * src.row_stride + sb;
-        const size_t o2 = static_cast<size_t>(r + 2u) * src.row_stride + sb;
-        const size_t o3 = static_cast<size_t>(r + 3u) * src.row_stride + sb;
-        neon_combine_lr_gf16(t0[0], t0[1], src.p[0] + o0, src.p[1] + o0, src.p[0] + o1,
-                             src.p[1] + o1, tw[0], len);
-        neon_combine_lr_gf16(t1[0], t1[1], src.p[0] + o2, src.p[1] + o2, src.p[0] + o3,
-                             src.p[1] + o3, tw[0], len);
-        neon_combine_lr_gf16(t0[0], t0[1], t0[0], t0[1], t1[0], t1[1], tw[1], len);
-        const uint32_t tz = ctz32_local(g + 1u);
-        for (uint32_t lv = 0u; lv < tz; ++lv) {
-            neon_combine_lr_gf16(t1[0], t1[1], stk[lv][0], stk[lv][1], t0[0], t0[1], tw[2u + lv],
-                                 len);
-            std::memcpy(t0[0], t1[0], len);
-            std::memcpy(t0[1], t1[1], len);
+        const uint32_t rb = row_start + (g << 2u);
+        const bool direct = write_out && (dim == 2u);
+        neon_r4_leaf_gf16(direct ? out0 : cur[0], direct ? out1 : cur[1], src, rb, tw[0], tw[1], sb,
+                          len);
+        if (dim == 2u) {
+            if (!write_out) {
+                std::memcpy(stk[0][0], cur[0], len);
+                std::memcpy(stk[0][1], cur[1], len);
+            }
+            continue;
         }
-        if (is_complete_pow2 && (2u + tz == complete_dim)) {
-            std::memcpy(out0, t0[0], len);
-            std::memcpy(out1, t0[1], len);
-        } else {
-            std::memcpy(stk[tz][0], t0[0], len);
-            std::memcpy(stk[tz][1], t0[1], len);
+        uint32_t lv = 2u;
+        uint32_t gg = g;
+        while ((gg & 1u) != 0u) {
+            const uint32_t next_lv = lv + 1u;
+            const bool is_final = write_out && (next_lv == dim);
+            neon_combine_lr_gf16(is_final ? out0 : tmp[0], is_final ? out1 : tmp[1],
+                                 stk[lv - 2u][0], stk[lv - 2u][1], cur[0], cur[1], tw[lv], len);
+            if (!is_final) {
+                std::memcpy(cur[0], tmp[0], len);
+                std::memcpy(cur[1], tmp[1], len);
+            }
+            gg >>= 1u;
+            lv = next_lv;
+        }
+        if (lv < dim) {
+            std::memcpy(stk[lv - 2u][0], cur[0], len);
+            std::memcpy(stk[lv - 2u][1], cur[1], len);
         }
     }
 }
@@ -8102,23 +8276,23 @@ void neon_fold_r4_groups_gf16(uint8_t stk[22][2][kNeonEvalStripBytes],
 void neon_fold_pow2_strip_gf16(uint8_t stk[22][2][kNeonEvalStripBytes],
                                uint8_t* out0,
                                uint8_t* out1,
-                               ConstPlaneSlab src,
+                               const ConstPlaneSlab& src,
                                uint32_t row_start,
                                uint32_t dim,
                                const uint16_t* tw,
                                size_t sb,
                                size_t len) noexcept {
     if (dim == 0u) {
-        const size_t o0 = static_cast<size_t>(row_start) * src.row_stride + sb;
-        std::memcpy(out0, src.p[0] + o0, len);
-        std::memcpy(out1, src.p[1] + o0, len);
+        const size_t o = static_cast<size_t>(row_start) * src.row_stride + sb;
+        std::memcpy(out0, src.p[0] + o, len);
+        std::memcpy(out1, src.p[1] + o, len);
         return;
     }
     if (dim == 1u) {
         const size_t o0 = static_cast<size_t>(row_start) * src.row_stride + sb;
         const size_t o1 = static_cast<size_t>(row_start + 1u) * src.row_stride + sb;
-        neon_combine_lr_gf16(out0, out1, src.p[0] + o0, src.p[1] + o0, src.p[0] + o1,
-                             src.p[1] + o1, tw[0], len);
+        neon_combine_lr_gf16(out0, out1, src.p[0] + o0, src.p[1] + o0, src.p[0] + o1, src.p[1] + o1,
+                             tw[0], len);
         return;
     }
     neon_fold_r4_groups_gf16(stk, out0, out1, src, row_start, uint32_t{1u} << (dim - 2u), dim, true,
@@ -8127,66 +8301,68 @@ void neon_fold_pow2_strip_gf16(uint8_t stk[22][2][kNeonEvalStripBytes],
 
 void neon_fold_r4_groups_gf32(uint8_t stk[22][4][kNeonEvalStripBytes],
                               uint8_t* const out[4],
-                              ConstPlaneSlab src,
+                              const ConstPlaneSlab& src,
                               uint32_t row_start,
                               uint32_t num_groups,
-                              uint32_t complete_dim,
-                              bool is_complete_pow2,
+                              uint32_t dim,
+                              bool write_out,
                               const uint32_t* tw,
                               size_t sb,
                               size_t len) noexcept {
-    alignas(16) uint8_t t0[4][kNeonEvalStripBytes];
-    alignas(16) uint8_t t1[4][kNeonEvalStripBytes];
-    uint8_t* const pt0[4] = {t0[0], t0[1], t0[2], t0[3]};
-    uint8_t* const pt1[4] = {t1[0], t1[1], t1[2], t1[3]};
-    const uint8_t* const ct0[4] = {t0[0], t0[1], t0[2], t0[3]};
-    const uint8_t* const ct1[4] = {t1[0], t1[1], t1[2], t1[3]};
+    alignas(32) uint8_t cur[4][kNeonEvalStripBytes];
+    alignas(32) uint8_t tmp[4][kNeonEvalStripBytes];
+    uint8_t* const pcur[4] = {cur[0], cur[1], cur[2], cur[3]};
+    uint8_t* const ptmp[4] = {tmp[0], tmp[1], tmp[2], tmp[3]};
+    const uint8_t* const ccur[4] = {cur[0], cur[1], cur[2], cur[3]};
     for (uint32_t g = 0u; g < num_groups; ++g) {
-        const uint32_t r = row_start + (g << 2u);
-        const size_t o0 = static_cast<size_t>(r) * src.row_stride + sb;
-        const size_t o1 = static_cast<size_t>(r + 1u) * src.row_stride + sb;
-        const size_t o2 = static_cast<size_t>(r + 2u) * src.row_stride + sb;
-        const size_t o3 = static_cast<size_t>(r + 3u) * src.row_stride + sb;
-        const uint8_t* const pr0[4] = {src.p[0] + o0, src.p[1] + o0, src.p[2] + o0, src.p[3] + o0};
-        const uint8_t* const pr1[4] = {src.p[0] + o1, src.p[1] + o1, src.p[2] + o1, src.p[3] + o1};
-        const uint8_t* const pr2[4] = {src.p[0] + o2, src.p[1] + o2, src.p[2] + o2, src.p[3] + o2};
-        const uint8_t* const pr3[4] = {src.p[0] + o3, src.p[1] + o3, src.p[2] + o3, src.p[3] + o3};
-        neon_combine_lr_gf32(pt0, pr0, pr1, tw[0], len);
-        neon_combine_lr_gf32(pt1, pr2, pr3, tw[0], len);
-        neon_combine_lr_gf32(pt0, ct0, ct1, tw[1], len);
-        const uint32_t tz = ctz32_local(g + 1u);
-        for (uint32_t lv = 0u; lv < tz; ++lv) {
-            const uint8_t* const pstk[4] = {stk[lv][0], stk[lv][1], stk[lv][2], stk[lv][3]};
-            neon_combine_lr_gf32(pt1, pstk, ct0, tw[2u + lv], len);
-            for (uint32_t q = 0u; q < 4u; ++q) std::memcpy(t0[q], t1[q], len);
+        const uint32_t rb = row_start + (g << 2u);
+        const bool direct = write_out && (dim == 2u);
+        neon_r4_leaf_gf32(direct ? out : pcur, src, rb, tw[0], tw[1], sb, len);
+        if (dim == 2u) {
+            if (!write_out) {
+                for (uint32_t q = 0u; q < 4u; ++q) std::memcpy(stk[0][q], cur[q], len);
+            }
+            continue;
         }
-        if (is_complete_pow2 && (2u + tz == complete_dim)) {
-            for (uint32_t q = 0u; q < 4u; ++q) std::memcpy(out[q], t0[q], len);
-        } else {
-            for (uint32_t q = 0u; q < 4u; ++q) std::memcpy(stk[tz][q], t0[q], len);
+        uint32_t lv = 2u;
+        uint32_t gg = g;
+        while ((gg & 1u) != 0u) {
+            const uint32_t next_lv = lv + 1u;
+            const bool is_final = write_out && (next_lv == dim);
+            const uint8_t* const pstk[4] = {stk[lv - 2u][0], stk[lv - 2u][1], stk[lv - 2u][2],
+                                            stk[lv - 2u][3]};
+            neon_combine_lr_gf32(is_final ? out : ptmp, pstk, ccur, tw[lv], len);
+            if (!is_final) {
+                for (uint32_t q = 0u; q < 4u; ++q) std::memcpy(cur[q], tmp[q], len);
+            }
+            gg >>= 1u;
+            lv = next_lv;
+        }
+        if (lv < dim) {
+            for (uint32_t q = 0u; q < 4u; ++q) std::memcpy(stk[lv - 2u][q], cur[q], len);
         }
     }
 }
 
 void neon_fold_pow2_strip_gf32(uint8_t stk[22][4][kNeonEvalStripBytes],
                                uint8_t* const out[4],
-                               ConstPlaneSlab src,
+                               const ConstPlaneSlab& src,
                                uint32_t row_start,
                                uint32_t dim,
                                const uint32_t* tw,
                                size_t sb,
                                size_t len) noexcept {
     if (dim == 0u) {
-        const size_t o0 = static_cast<size_t>(row_start) * src.row_stride + sb;
-        for (uint32_t q = 0u; q < 4u; ++q) std::memcpy(out[q], src.p[q] + o0, len);
+        const size_t o = static_cast<size_t>(row_start) * src.row_stride + sb;
+        for (uint32_t q = 0u; q < 4u; ++q) std::memcpy(out[q], src.p[q] + o, len);
         return;
     }
     if (dim == 1u) {
         const size_t o0 = static_cast<size_t>(row_start) * src.row_stride + sb;
         const size_t o1 = static_cast<size_t>(row_start + 1u) * src.row_stride + sb;
-        const uint8_t* const pr0[4] = {src.p[0] + o0, src.p[1] + o0, src.p[2] + o0, src.p[3] + o0};
-        const uint8_t* const pr1[4] = {src.p[0] + o1, src.p[1] + o1, src.p[2] + o1, src.p[3] + o1};
-        neon_combine_lr_gf32(out, pr0, pr1, tw[0], len);
+        const uint8_t* const p0[4] = {src.p[0] + o0, src.p[1] + o0, src.p[2] + o0, src.p[3] + o0};
+        const uint8_t* const p1[4] = {src.p[0] + o1, src.p[1] + o1, src.p[2] + o1, src.p[3] + o1};
+        neon_combine_lr_gf32(out, p0, p1, tw[0], len);
         return;
     }
     neon_fold_r4_groups_gf32(stk, out, src, row_start, uint32_t{1u} << (dim - 2u), dim, true, tw,
@@ -8206,7 +8382,7 @@ CHEETAH_NOINLINE void neon_eval_point_gf8(uint8_t* dst,
     }
     const size_t nbytes = byte_end - byte_begin;
     if (log_n == 0u) {
-        std::memcpy(dst + byte_begin, src + byte_begin, nbytes);
+        safe_copy(dst + byte_begin, src + byte_begin, nbytes);
         return;
     }
     if (log_n == 1u) {
@@ -8314,8 +8490,8 @@ CHEETAH_NOINLINE void neon_eval_point_gf16(uint8_t* d0,
     }
     const size_t nbytes = byte_end - byte_begin;
     if (log_n == 0u) {
-        std::memcpy(d0 + byte_begin, src.p[0] + byte_begin, nbytes);
-        std::memcpy(d1 + byte_begin, src.p[1] + byte_begin, nbytes);
+        safe_copy(d0 + byte_begin, src.p[0] + byte_begin, nbytes);
+        safe_copy(d1 + byte_begin, src.p[1] + byte_begin, nbytes);
         return;
     }
     if (log_n == 1u) {
@@ -8449,7 +8625,7 @@ CHEETAH_NOINLINE void neon_eval_point_gf32(uint8_t* const dst[4],
     const size_t nbytes = byte_end - byte_begin;
     if (log_n == 0u) {
         for (uint32_t q = 0u; q < 4u; ++q) {
-            std::memcpy(d[q] + byte_begin, src.p[q] + byte_begin, nbytes);
+            safe_copy(d[q] + byte_begin, src.p[q] + byte_begin, nbytes);
         }
         return;
     }

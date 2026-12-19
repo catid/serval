@@ -215,8 +215,13 @@ uint32_t probe_host_caps() noexcept {
     caps |= kCapNeon;
     int has_sha3 = 0;
     size_t sz = sizeof(has_sha3);
-    if (sysctlbyname("hw.optional.armv8_2_sha3", &has_sha3, &sz, nullptr, 0) == 0 &&
-        has_sha3 != 0) {
+    int rc = sysctlbyname("hw.optional.arm.FEAT_SHA3", &has_sha3, &sz, nullptr, 0);
+    if (rc != 0) {
+        has_sha3 = 0;
+        sz = sizeof(has_sha3);
+        rc = sysctlbyname("hw.optional.armv8_2_sha3", &has_sha3, &sz, nullptr, 0);
+    }
+    if (rc == 0 && sz == sizeof(has_sha3) && has_sha3 == 1) {
         caps |= kCapNeonSha3;
     }
 # else

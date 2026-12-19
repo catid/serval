@@ -189,7 +189,12 @@ fn main() {
         }
         x86_baseline_flags = filter_supported(&root, is_msvc, &raw);
     } else if !is_msvc && target_arch == "aarch64" {
-        arm64_baseline_flags = filter_supported(&root, is_msvc, &["-march=armv8-a"]);
+        let raw_arm: &[&str] = if target_os == "macos" {
+            &["-mcpu=generic", "-march=armv8-a"]
+        } else {
+            &["-march=armv8-a"]
+        };
+        arm64_baseline_flags = filter_supported(&root, is_msvc, raw_arm);
     }
 
     struct LeafGroup {
@@ -451,7 +456,12 @@ fn main() {
             req_flags: &[],
             extra_flags: arm64_baseline_flags.clone(),
         });
-        if all_supported(&root, is_msvc, &["-march=armv8-a+sha3"]) {
+        let sha3_flags: &[&str] = if target_os == "macos" {
+            &["-mcpu=generic", "-march=armv8-a+sha3"]
+        } else {
+            &["-march=armv8-a+sha3"]
+        };
+        if all_supported(&root, is_msvc, sha3_flags) {
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_neon_sha3",
                 core_defs: &["CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS"],
@@ -460,7 +470,7 @@ fn main() {
                     "src/internal/kernels/kernels_neon_sha3.cpp",
                     "src/internal/v2_stream/v2_stream_neon_sha3.cpp",
                 ],
-                req_flags: &["-march=armv8-a+sha3"],
+                req_flags: sha3_flags,
                 extra_flags: Vec::new(),
             });
         }

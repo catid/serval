@@ -28,7 +28,7 @@ static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
 
 #define SERVAL_V2_SLOT_SCALAR(FN) (&FN##_scalar)
 
-#if defined(CHEETAH_RATELESS_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+#if defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)
 # define SERVAL_V2_SLOT_NEON(FN) (&FN##_neon)
 #else
 # define SERVAL_V2_SLOT_NEON(FN) SERVAL_V2_SLOT_SCALAR(FN)
@@ -144,6 +144,15 @@ SERVAL_V2_RESOLVE_FN(stream_mul_add_gf32_1src)
             } else {                                                          \
                 FN##_neon(__VA_ARGS__);                                       \
             }                                                                 \
+            return;                                                           \
+        }                                                                     \
+        resolve_##FN(ISA)(__VA_ARGS__);                                       \
+    } while (false)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)
+# define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
+    do {                                                                      \
+        if (CHEETAH_LIKELY((ISA) == serval::IsaLevel::Neon)) {                \
+            FN##_neon(__VA_ARGS__);                                           \
             return;                                                           \
         }                                                                     \
         resolve_##FN(ISA)(__VA_ARGS__);                                       \
