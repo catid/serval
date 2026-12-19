@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -183,8 +184,10 @@ FORBIDDEN_SHARED_UNDEF_SUBSTRINGS = (
 IGNORED_LINKER_DYNSYMS = frozenset({"_init", "_fini", "_edata", "_end", "__bss_start"})
 
 VALID_TIERS = frozenset({
-    "BASELINE", "SSSE3", "AVX128", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI", "NEON",
+    "BASELINE", "SSSE3", "AVX128", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI",
+    "NEON", "NEON_SHA3",
 })
+ARM64_SHA3_MNEMONICS = frozenset({"eor3", "bcax", "rax1", "xar"})
 
 
 # ARMv8.0-A baseline NEON forbidden extensions:
@@ -215,40 +218,51 @@ ARM64_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]{2}(?:\s*[0-9a-fA-F]
 
 
 def find_arm64_objdump() -> Optional[str]:
-    for cand in ("llvm-objdump-20", "llvm-objdump", "aarch64-linux-gnu-objdump"):
+    cands: List[str] = ["llvm-objdump-20", "llvm-objdump", "aarch64-linux-gnu-objdump"]
+    if platform.machine().lower() in ("aarch64", "arm64"):
+        cands.append("objdump")
+    for cand in cands:
         found = shutil.which(cand)
         if found:
             return found
     return None
 
 
-def audit_arm64_neon_object(obj_path: Path, errors: List[str], verbose: bool) -> int:
-    """Audit a single AArch64 baseline NEON ELF object for ARMv8.0-A purity,
-    zero SHA3/Crypto/PMULL/SVE/LSE extensions, zero .init_array, and zero COMDAT/weak FUNC."""
+def audit_arm64_neon_object(
+    obj_path: Path,
+    errors: List[str],
+    verbose: bool,
+    allow_sha3: bool = False,
+    is_simd_leaf: bool = True,
+) -> int:
+    """Audit a single AArch64 baseline/NEON/NEON_SHA3 ELF object for ARMv8.0-A (+ optional FEAT_SHA3)
+    purity, zero Crypto/PMULL64/SVE/LSE extensions, zero .init_array, and zero COMDAT/weak FUNC."""
+    tier_lbl = "NEON_SHA3" if allow_sha3 else ("NEON" if is_simd_leaf else "BASELINE")
     if not obj_path.is_file():
-        errors.append(f"Requested --arm64-obj does not exist: {obj_path}")
+        errors.append(f"Requested ARM64 object does not exist: {obj_path}")
         return 0
     hdr = run_cmd(["readelf", "-h", str(obj_path)])
     if "AArch64" not in hdr:
-        errors.append(f"Requested --arm64-obj is not an AArch64 ELF object: {obj_path}")
+        errors.append(f"Requested ARM64 object is not an AArch64 ELF object: {obj_path}")
         return 0
     sec = run_cmd(["readelf", "-W", "-S", str(obj_path)])
     if ".gnu.lto" in sec or ".llvm.lto" in sec:
-        errors.append(f"LTO IR section found in ARM64 NEON object: {obj_path}")
+        errors.append(f"LTO IR section found in ARM64 {tier_lbl} object: {obj_path}")
     if re.search(r"\.(?:init_array|ctors)\b", sec):
-        errors.append(f"Forbidden .init_array/.ctors section in ARM64 NEON object: {obj_path}")
-    grp = run_cmd(["readelf", "-W", "-g", str(obj_path)])
-    if re.search(r"COMDAT group section.*\n(?:[^\n]*\n)*?[^\n]*\.text", grp):
-        errors.append(f"Executable .text COMDAT group in ARM64 NEON object: {obj_path}")
-    syms = run_cmd(["readelf", "-W", "-s", str(obj_path)])
-    for line in syms.splitlines():
-        toks = line.split()
-        if len(toks) >= 8 and toks[3] == "FUNC" and toks[4] in ("WEAK", "UNIQUE") and toks[6] != "UND":
-            errors.append(f"Defined {toks[4]} FUNC '{toks[7]}' in ARM64 NEON object: {obj_path}")
+        errors.append(f"Forbidden .init_array/.ctors section in ARM64 {tier_lbl} object: {obj_path}")
+    if is_simd_leaf:
+        grp = run_cmd(["readelf", "-W", "-g", str(obj_path)])
+        if re.search(r"COMDAT group section.*\n(?:[^\n]*\n)*?[^\n]*\.text", grp):
+            errors.append(f"Executable .text COMDAT group in ARM64 {tier_lbl} object: {obj_path}")
+        syms = run_cmd(["readelf", "-W", "-s", str(obj_path)])
+        for line in syms.splitlines():
+            toks = line.split()
+            if len(toks) >= 8 and toks[3] == "FUNC" and toks[4] in ("WEAK", "UNIQUE") and toks[6] != "UND":
+                errors.append(f"Defined {toks[4]} FUNC '{toks[7]}' in ARM64 {tier_lbl} object: {obj_path}")
 
     od = find_arm64_objdump()
     if od is None:
-        errors.append("No AArch64 disassembler found (need llvm-objdump-20, llvm-objdump, or aarch64-linux-gnu-objdump)")
+        errors.append("No AArch64 disassembler found (need llvm-objdump-20, llvm-objdump, aarch64-linux-gnu-objdump, or native objdump)")
         return 0
     od_flag = "--show-all-symbols" if "llvm-objdump" in Path(od).name else "--special-syms"
     dis = run_cmd([od, "-d", od_flag, str(obj_path)])
@@ -289,19 +303,20 @@ def audit_arm64_neon_object(obj_path: Path, errors: List[str], verbose: bool) ->
             and bool(ARM64_FP16_VEC_RE.search(operands))
         )
         bad_unknown = mnem in ("<unknown>", ".inst", ".word") or mnem.startswith("<")
-        if bad_unknown or ARM64_FORBIDDEN_MNEMONIC_RE.match(mnem) or ARM64_SVE_REG_RE.search(operands) or bad_pmull or bad_fp16:
+        bad_mnem = bool(ARM64_FORBIDDEN_MNEMONIC_RE.match(mnem)) and not (
+            allow_sha3 and mnem in ARM64_SHA3_MNEMONICS
+        )
+        if bad_unknown or bad_mnem or ARM64_SVE_REG_RE.search(operands) or bad_pmull or bad_fp16:
             if bad_count < 10:
                 errors.append(
-                    f"ARMv8.0-A baseline violation in {obj_path} ({cur_fn}): '{mnem}{rest.rstrip()}'"
+                    f"ARM64 {tier_lbl} ISA violation in {obj_path} ({cur_fn}): '{mnem}{rest.rstrip()}'"
                 )
             bad_count += 1
     if insn_count == 0:
-        errors.append(f"ARM64 NEON object decoded 0 instructions: {obj_path}")
+        errors.append(f"ARM64 {tier_lbl} object decoded 0 instructions: {obj_path}")
     elif verbose:
-        print(
-            f"  [ARM64-NEON] {obj_path}: {insn_count:,} insns clean "
-            "(0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE)"
-        )
+        sha3_note = "FEAT_SHA3 allowed, 0 AES/SHA2/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE" if allow_sha3 else "0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE"
+        print(f"  [ARM64-{tier_lbl:9s}] {obj_path}: {insn_count:,} insns clean ({sha3_note})")
     return insn_count
 
 
@@ -953,7 +968,12 @@ def run_audit(args: argparse.Namespace) -> int:
 
     active_manifest = parse_tu_manifest(source_dir)
     expected_baseline = sorted(k for k, v in active_manifest.items() if v == "BASELINE")
-    expected_x86_simd = sorted(k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON"))
+    expected_x86_simd = sorted(
+        k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON", "NEON_SHA3")
+    )
+    expected_arm64_simd = sorted(
+        k for k, v in active_manifest.items() if v in ("NEON", "NEON_SHA3")
+    )
     min_baseline = 13
     min_x86_simd = 10
     if len(expected_baseline) < min_baseline:
@@ -976,6 +996,7 @@ def run_audit(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    is_arm64_build = "AArch64" in run_cmd(["readelf", "-h", str(objs[0])])
 
     errors: List[str] = []
     seen_baseline_sources: Set[str] = set()
@@ -1019,10 +1040,22 @@ def run_audit(args: argparse.Namespace) -> int:
         if tier is None:
             errors.append(f"Unclassified library object file (update CMake manifest): {obj} (rel={src_rel})")
             continue
-        if tier == "NEON":
-            errors.append(f"Unexpected NEON object in x86-64 build: {obj}")
-            continue
-        insns, _ = audit_object(obj, tier, errors, args.verbose)
+        if is_arm64_build:
+            if tier not in ("BASELINE", "NEON", "NEON_SHA3"):
+                errors.append(f"Unexpected x86-64 SIMD object ({tier}) in AArch64 build: {obj}")
+                continue
+            insns = audit_arm64_neon_object(
+                obj,
+                errors,
+                args.verbose,
+                allow_sha3=(tier == "NEON_SHA3"),
+                is_simd_leaf=(tier != "BASELINE"),
+            )
+        else:
+            if tier in ("NEON", "NEON_SHA3"):
+                errors.append(f"Unexpected {tier} object in x86-64 build: {obj}")
+                continue
+            insns, _ = audit_object(obj, tier, errors, args.verbose)
         total_insns += insns
         if tier == "BASELINE":
             baseline_obj_count += 1
@@ -1055,9 +1088,10 @@ def run_audit(args: argparse.Namespace) -> int:
     missing_baseline = sorted(set(expected_baseline) - seen_baseline_sources)
     if missing_baseline:
         errors.append(f"Missing expected baseline TUs in {build_dir}: {missing_baseline}")
-    missing_simd = sorted(set(expected_x86_simd) - seen_simd_sources)
+    expected_simd_for_arch = expected_arm64_simd if is_arm64_build else expected_x86_simd
+    missing_simd = sorted(set(expected_simd_for_arch) - seen_simd_sources)
     if missing_simd:
-        errors.append(f"Missing expected x86-64 SIMD leaf TUs in {build_dir}: {missing_simd}")
+        errors.append(f"Missing expected SIMD leaf TUs in {build_dir}: {missing_simd}")
 
     # Hooks-OFF check (explicit flag OR auto-detected from CMakeCache.txt)
     cache_hooks_off = detect_hooks_off_from_cache(build_dir)
@@ -1113,6 +1147,8 @@ def run_audit(args: argparse.Namespace) -> int:
         if not elf_p.is_file():
             errors.append(f"Requested --linked-elf does not exist: {elf_p}")
             continue
+        if is_arm64_build:
+            continue
         if not verify_x86_64_linked_elf(elf_p):
             errors.append(f"Requested --linked-elf is not an x86-64 linked ELF (ET_EXEC/ET_DYN): {elf_p}")
             continue
@@ -1128,11 +1164,17 @@ def run_audit(args: argparse.Namespace) -> int:
     hooks_msg = f"hooks_off=verified({hooks_checked_count} artifacts)" if check_hooks_off else "hooks_off=skipped(tests_enabled)"
     abi_msg = f"libserval.so={shared_export_count}/{len(expected_so_exports)} exports" if so_path is not None else "libserval.so=not_built"
     linked_msg = f", linked_elfs={linked_elfs_checked}" if linked_elfs_checked > 0 else ""
+    arch_lbl = "AArch64" if is_arm64_build else "x86-64"
+    base_detail = (
+        "0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE"
+        if is_arm64_build
+        else "0 tzcnt/f3-0f-bc, 0 VEX/EVEX/BMI/SIMD"
+    )
     print(
-        f"PASS: Serval x86-64 ELF ISA audit clean ({build_dir}) — "
+        f"PASS: Serval {arch_lbl} ELF ISA audit clean ({build_dir}) — "
         f"baseline_TUs={len(seen_baseline_sources)}/{len(expected_baseline)} "
-        f"({baseline_obj_count} objs, 0 tzcnt/f3-0f-bc, 0 VEX/EVEX/BMI/SIMD), "
-        f"simd_leaves={simd_obj_count}/{len(expected_x86_simd)} (0 .text COMDAT, 0 weak FUNC), "
+        f"({baseline_obj_count} objs, {base_detail}), "
+        f"simd_leaves={simd_obj_count}/{len(expected_simd_for_arch)} (0 .text COMDAT, 0 weak FUNC), "
         f"0 .init_array, {hooks_msg}, {abi_msg}{linked_msg}, {total_insns:,} insns scanned."
     )
     return 0
@@ -1190,44 +1232,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         help="Optional AArch64 baseline NEON ELF object (.o) to audit for ARMv8.0-A purity.",
     )
+    parser.add_argument(
+        "--arm64-sha3-obj",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional AArch64 NEON_SHA3 ELF object (.o) to audit for ARMv8.0-A + FEAT_SHA3 purity.",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Print per-object details.")
     args = parser.parse_args(argv)
 
     try:
         if args.build_dir is None:
-            if not args.arm64_obj:
-                parser.error("either --build-dir or --arm64-obj is required")
+            if not args.arm64_obj and not args.arm64_sha3_obj:
+                parser.error("either --build-dir, --arm64-obj, or --arm64-sha3-obj is required")
             arm_errors: List[str] = []
             arm_insns = 0
             for obj_p in args.arm64_obj:
-                arm_insns += audit_arm64_neon_object(obj_p.resolve(), arm_errors, args.verbose)
+                arm_insns += audit_arm64_neon_object(obj_p.resolve(), arm_errors, args.verbose, allow_sha3=False)
+            for obj_p in args.arm64_sha3_obj:
+                arm_insns += audit_arm64_neon_object(obj_p.resolve(), arm_errors, args.verbose, allow_sha3=True)
             if arm_errors:
                 print(f"FAIL: Serval ARM64 NEON audit found {len(arm_errors)} violation(s):", file=sys.stderr)
                 for err in arm_errors:
                     print(f"  - {err}", file=sys.stderr)
                 return 1
+            total_objs = len(args.arm64_obj) + len(args.arm64_sha3_obj)
             print(
-                f"PASS: Serval ARMv8.0-A baseline NEON audit clean "
-                f"({len(args.arm64_obj)} obj(s), 0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE, 0 COMDAT/weak/.init_array, "
+                f"PASS: Serval ARM64 NEON/NEON_SHA3 audit clean "
+                f"({total_objs} obj(s), 0 AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE, 0 COMDAT/weak/.init_array, "
                 f"{arm_insns:,} insns scanned)."
             )
             return 0
         rc = run_audit(args)
         if rc != 0:
             return rc
-        if args.arm64_obj:
+        if args.arm64_obj or args.arm64_sha3_obj:
             arm_errors = []
             arm_insns = 0
             for obj_p in args.arm64_obj:
-                arm_insns += audit_arm64_neon_object(obj_p.resolve(), arm_errors, args.verbose)
+                arm_insns += audit_arm64_neon_object(obj_p.resolve(), arm_errors, args.verbose, allow_sha3=False)
+            for obj_p in args.arm64_sha3_obj:
+                arm_insns += audit_arm64_neon_object(obj_p.resolve(), arm_errors, args.verbose, allow_sha3=True)
             if arm_errors:
                 print(f"FAIL: Serval ARM64 NEON audit found {len(arm_errors)} violation(s):", file=sys.stderr)
                 for err in arm_errors:
                     print(f"  - {err}", file=sys.stderr)
                 return 1
+            total_objs = len(args.arm64_obj) + len(args.arm64_sha3_obj)
             print(
-                f"PASS: Serval ARMv8.0-A baseline NEON audit clean "
-                f"({len(args.arm64_obj)} obj(s), 0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE, 0 COMDAT/weak/.init_array, "
+                f"PASS: Serval ARM64 NEON/NEON_SHA3 audit clean "
+                f"({total_objs} obj(s), 0 AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE, 0 COMDAT/weak/.init_array, "
                 f"{arm_insns:,} insns scanned)."
             )
         return 0
