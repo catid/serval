@@ -81,7 +81,12 @@ std::atomic<uint64_t> g_track_a_timed_allocs{0};
 #endif
 #endif
 #if !defined(SERVAL_UEP_HAS_TSAN)
-void* operator new(std::size_t sz) {
+#if defined(__GNUC__) || defined(__clang__)
+#define SERVAL_UEP_ALLOC_NOINLINE __attribute__((noinline))
+#else
+#define SERVAL_UEP_ALLOC_NOINLINE
+#endif
+SERVAL_UEP_ALLOC_NOINLINE void* operator new(std::size_t sz) {
     if (g_track_a_timed_region.load(std::memory_order_relaxed)) {
         g_track_a_timed_allocs.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -89,10 +94,10 @@ void* operator new(std::size_t sz) {
     if (!p) std::abort();
     return p;
 }
-void* operator new[](std::size_t sz) {
+SERVAL_UEP_ALLOC_NOINLINE void* operator new[](std::size_t sz) {
     return ::operator new(sz);
 }
-void* operator new(std::size_t sz, std::align_val_t al) {
+SERVAL_UEP_ALLOC_NOINLINE void* operator new(std::size_t sz, std::align_val_t al) {
     if (g_track_a_timed_region.load(std::memory_order_relaxed)) {
         g_track_a_timed_allocs.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -102,17 +107,17 @@ void* operator new(std::size_t sz, std::align_val_t al) {
     if (!p) std::abort();
     return p;
 }
-void* operator new[](std::size_t sz, std::align_val_t al) {
+SERVAL_UEP_ALLOC_NOINLINE void* operator new[](std::size_t sz, std::align_val_t al) {
     return ::operator new(sz, al);
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+SERVAL_UEP_ALLOC_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+SERVAL_UEP_ALLOC_NOINLINE void operator delete[](void* p) noexcept { std::free(p); }
+SERVAL_UEP_ALLOC_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+SERVAL_UEP_ALLOC_NOINLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+SERVAL_UEP_ALLOC_NOINLINE void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+SERVAL_UEP_ALLOC_NOINLINE void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+SERVAL_UEP_ALLOC_NOINLINE void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+SERVAL_UEP_ALLOC_NOINLINE void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 #endif
 
 namespace {

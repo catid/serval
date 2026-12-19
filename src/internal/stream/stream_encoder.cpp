@@ -2798,7 +2798,7 @@ struct StreamEncoder::Impl {
         bool ow = overwrite_first;
         uint32_t i = idx_lo;
         while (i < idx_hi) {
-            FoldPiece pieces[kStreamCosetSize];
+            FoldPiece pieces[kStreamCosetSize]{};
             uint32_t total_groups = 0u;
             const uint32_t p_cnt =
                 collect_chunk_superblock_run(i, idx_hi, use_zm_curlog4, pieces, &total_groups);
@@ -2851,7 +2851,7 @@ struct StreamEncoder::Impl {
         uint64_t cur = run_lo;
 
         while (cur < run_hi) {
-            FoldPiece pieces[kStreamCosetSize];
+            FoldPiece pieces[kStreamCosetSize]{};
             uint32_t chunk_idx[kStreamCosetSize];
             uint32_t p_cnt = 0u;
             uint32_t total_groups = 0u;
@@ -3003,7 +3003,7 @@ struct StreamEncoder::Impl {
         assert(slot + (total_groups << kStreamCosetLogSize) <= ring_cap);
 
         uint32_t idx = find_chunk_containing(run_lo);
-        FoldPiece pieces[kStreamCosetSize];
+        FoldPiece pieces[kStreamCosetSize]{};
         uint32_t chunk_idx[kStreamCosetSize];
         uint32_t p_cnt = 0u;
         uint64_t cur = run_lo;
@@ -3338,7 +3338,7 @@ struct StreamEncoder::Impl {
                 const uint32_t batch_chunk_lo = c_cur;
                 uint32_t b_cnt = 0u;
                 while (c_cur < num_chunks && b_cnt < desc_batch_cap) {
-                    FoldPiece pieces[kStreamCosetSize];
+                    FoldPiece pieces[kStreamCosetSize]{};
                     uint32_t total_groups = 0u;
                     const uint32_t p_cnt =
                         collect_chunk_superblock_run(c_cur, num_chunks, use_zm_curlog4, pieces, &total_groups);
@@ -3445,7 +3445,7 @@ struct StreamEncoder::Impl {
             const uint32_t run_start_i = i;
             const uint64_t run_blk = evict_entries[i].base & blk_mask;
             const uint32_t run_stash_row = evict_entries[i].stash_row;
-            FoldPiece pieces[kStreamCosetSize];
+            FoldPiece pieces[kStreamCosetSize]{};
             uint32_t p_cnt = 0u;
             uint32_t total_groups = 0u;
             uint32_t expected_stash_row = run_stash_row;
