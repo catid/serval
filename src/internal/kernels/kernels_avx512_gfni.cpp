@@ -4831,7 +4831,7 @@ CHEETAH_NOINLINE void gf32_r2_inv_group(const PlaneSlab* slab,
 }
 
 // GFNI fused R4 PhiLCH32 forward vector kernel (shared by in-place and out-of-place groups).
-template <Tw32Kind K1, bool StreamWideV1 = false>
+template <Tw32Kind K1, bool StreamWideV1 = true>
 CHEETAH_FORCE_INLINE void gfni_gf32_r4_fwd_vec(__m512i& r0_0, __m512i& r0_1, __m512i& r0_2,
                                                __m512i& r0_3, __m512i& r1_0, __m512i& r1_1,
                                                __m512i& r1_2, __m512i& r1_3, __m512i& r2_0,
@@ -4868,7 +4868,10 @@ CHEETAH_NOINLINE void gf32_r4_fwd_group(const PlaneSlab* slab,
                                         uint32_t count,
                                         const Tw32Bytes* tw,
                                         size_t len) noexcept {
-    const Tw32Vec v1 = bcast_tw32_kind<K1>(tw[0]);
+    constexpr bool kStreamWide =
+        (K1 == Tw32Kind::General || K1 == Tw32Kind::ImaginaryV || K1 == Tw32Kind::DiagonalV);
+    const __m512i z = _mm512_setzero_si512();
+    const Tw32Vec v1 = kStreamWide ? Tw32Vec{z, z, z, z, z, z, z, z, z} : bcast_tw32_kind<K1>(tw[0]);
     const size_t row_stride = slab->row_stride;
     const size_t s1 = stride;
     const size_t s2 = 2u * stride;

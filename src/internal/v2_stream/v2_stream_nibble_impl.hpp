@@ -732,21 +732,25 @@ static CHEETAH_NOINLINE void tiny_dot_gf64_pass_coeffs(uint8_t out32[32],
                 tw[l] = make_tw32_rt(static_cast<uint32_t>(c) ^ static_cast<uint32_t>(c >> 32u));
             }
         }
-        const uint8_t* sp_pad[Ops::kLanes16];
+        if constexpr (Ops::kLargeRegFile) {
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
 #endif
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) {
-            sp_pad[l] = (l < rem) ? srcs[i + l] : srcs[i];
-            if (l >= rem) tw[l] = Tw32Entry{};
-        }
-        if constexpr (Ops::kLargeRegFile) {
+            for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
             auto ld = [&](size_t rel) noexcept -> V {
-                const V v = Ops::load_pkt_lanes8(sp_pad, Ops::kLanes16, ((Phase == 1) ? 32u : 0u) + rel);
-                return (Phase == 2) ? Ops::vxor(v, Ops::load_pkt_lanes8(sp_pad, Ops::kLanes16, 32u + rel)) : v;
+                const V v = Ops::load_pkt_lanes8(srcs + i, rem, ((Phase == 1) ? 32u : 0u) + rel);
+                return (Phase == 2) ? Ops::vxor(v, Ops::load_pkt_lanes8(srcs + i, rem, 32u + rel)) : v;
             };
             gf32_mac_acc4_luts<Ops>(y0, y1, y2, y3, ld(0u), ld(16u), ld(8u), ld(24u), tw);
         } else {
+            const uint8_t* sp_pad[Ops::kLanes16];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+            for (uint32_t l = 0u; l < Ops::kLanes16; ++l) {
+                sp_pad[l] = (l < rem) ? srcs[i + l] : srcs[i];
+                if (l >= rem) tw[l] = Tw32Entry{};
+            }
             gf32_mac_acc4_lanes8_narrow<Ops>(
                 y0, y1, y2, y3, sp_pad, Ops::kLanes16, (Phase == 1) ? 32u : 0u, (Phase == 2), tw);
         }
@@ -777,21 +781,25 @@ static CHEETAH_NOINLINE void tiny_dot_gf64_pass_indexed(uint8_t out32[32],
             else if constexpr (Phase == 1) tw[l] = e.b;
             else tw[l] = e.s;
         }
-        const uint8_t* sp_pad[Ops::kLanes16];
+        if constexpr (Ops::kLargeRegFile) {
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable)
 #endif
-        for (uint32_t l = 0u; l < Ops::kLanes16; ++l) {
-            sp_pad[l] = (l < rem) ? srcs[i + l] : srcs[i];
-            if (l >= rem) tw[l] = Tw32Entry{};
-        }
-        if constexpr (Ops::kLargeRegFile) {
+            for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
             auto ld = [&](size_t rel) noexcept -> V {
-                const V v = Ops::load_pkt_lanes8(sp_pad, Ops::kLanes16, ((Phase == 1) ? 32u : 0u) + rel);
-                return (Phase == 2) ? Ops::vxor(v, Ops::load_pkt_lanes8(sp_pad, Ops::kLanes16, 32u + rel)) : v;
+                const V v = Ops::load_pkt_lanes8(srcs + i, rem, ((Phase == 1) ? 32u : 0u) + rel);
+                return (Phase == 2) ? Ops::vxor(v, Ops::load_pkt_lanes8(srcs + i, rem, 32u + rel)) : v;
             };
             gf32_mac_acc4_luts<Ops>(y0, y1, y2, y3, ld(0u), ld(16u), ld(8u), ld(24u), tw);
         } else {
+            const uint8_t* sp_pad[Ops::kLanes16];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+            for (uint32_t l = 0u; l < Ops::kLanes16; ++l) {
+                sp_pad[l] = (l < rem) ? srcs[i + l] : srcs[i];
+                if (l >= rem) tw[l] = Tw32Entry{};
+            }
             gf32_mac_acc4_lanes8_narrow<Ops>(
                 y0, y1, y2, y3, sp_pad, Ops::kLanes16, (Phase == 1) ? 32u : 0u, (Phase == 2), tw);
         }
