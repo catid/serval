@@ -4245,9 +4245,11 @@ CHEETAH_NOINLINE void avx128_matmul_gf16_panel(uint8_t* d0[Rows],
                 a1[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d1[r] + cur));
             }
         } else {
+            __m128i z = _mm_setzero_si128();
+            AVX128_PIN_XMM(z);
             for (int r = 0; r < Rows; ++r) {
-                a0[r] = _mm_setzero_si128();
-                a1[r] = _mm_setzero_si128();
+                a0[r] = z;
+                a1[r] = z;
             }
         }
         for (uint32_t ci = 0u; ci < num_active; ++ci) {
