@@ -14,7 +14,7 @@ Every single number in this document and its **4 publication charts** comes dire
 | **Serval v1 Hot Resident RSS & 64T (`NW-1`)** | `W = 1K..16K`, `1,200` / `1,408 B` | **2.79 / 11.65 MiB** (`4.17×` RSS cut; `GF32`: **6.07×**) | **220.98 / 176.52 GB/s** (`W = 1K, 10%`); `ptr_only`: **246.52 / 206.41** | Demand-paged cold tail (`+0 B` scratch HWM; `~16–32 KiB` `hot_prref` in `dec_ws`); `W = 16K` scales to `19.05 / 18.27 GB/s` (8T spread) |
 | **Serval v2 Sliding-Window (`M2-DEC` & `R4`)** | `W = 128..16,384`, `S = 1,408 B` | **6.97 / 5.75 GB/s** `M2-DEC` (`AVX2+GFNI`: **6.67**; `AVX-512`: **6.44**); **380–691 ns** `R4` emit `p50` | — *(1T focus)* | `R4` emit **`2.71×–11.19×` faster** than fresh Siamese (`1.03–13.12 us`), **`37.68×` tighter `p99`** at `W = 4K` (`1.30` vs `49.05 us`), reaches `W = 8,192` in **`1.60 us`** & `W = 16,384` in **`2.94 us`** ([§5](#5-serval-v2-sub-microsecond-causal-streaming-m2-dec-r4-t32--t64)) |
 | **Serval v2 Tiny-Packet (`T32` & Experimental `T64`)** | `W = 64`, `S = 64 B`, `burst = 1..4` | **120 ns** (`T32`) / **141–160 ns** (`T64`) emit `p50` | — *(1T focus)* | Burst decode **`170–260 ns`** (`T32`, `29.4 KiB` RAM) and **`200–461 ns`** (exact-MDS `GF(2^64)` `T64`, `37.7 KiB` RAM) on `AVX-512+GFNI` (swept across 6 backends down to `Scalar` `1.43–2.88 us`; [§5.3](#53-t32--t64-64-byte-tiny-packet-streaming-w--64-s--64-b-1-core)) |
-| **Serval v2 Multi-Tier UEP (`STREAM_UEP`, Zen 5 `9985WX`)** | `W = 128`, `1,200 B` 3-layer live video (`1.25×` cap) | **12.39 GB/s** `SR4` enc · **9.56 GB/s** `Norm-Cauchy` enc | **127.28 GB/s** enc (`16T`) · **22.01 GB/s** SFU relay (`16T`) | Cuts closed-loop video freeze duration **up to `37%`** vs equal-protection `R4` (`13.52 -> 8.55 s/min` on `100 ms / 60 ms RTT`; [§6](#6-serval-v2-unequal-error-protection-stream_uep-for-live-video--sfu-relays)) |
+| **Serval v2 Multi-Tier UEP (`STREAM_UEP`)** | `W = 128`, `1,200 B` 3-layer live video (`1.25×` cap) | **12.23 GB/s** `SR4` enc · **9.38 GB/s** `Norm-Cauchy` enc | **189.08 GB/s** enc (`16T`) · **30.32 GB/s** SFU relay (`16T`) | Cuts closed-loop video freeze duration **up to `37%`** vs equal-protection `R4` (`13.52 -> 8.55 s/min` on `100 ms / 60 ms RTT`; [§6](#6-serval-v2-unequal-error-protection-stream_uep-for-live-video--sfu-relays)) |
 
 ### Contents
 
@@ -457,7 +457,7 @@ Designed for sub-microsecond VoIP frames, haptics, and industrial/robotic teleme
 
 ## 6. Serval v2 Unequal Error Protection (`STREAM_UEP`) for Live Video & SFU Relays
 
-Measured on an idle **AMD Ryzen Threadripper PRO 9985WX** (`Zen 5`, `AVX-512+GFNI`, primitive RS `0x11D`, commit `483d87d95b01`, `100%` `memcmp`-verified on all video, decode, and SFU relay recovery rows; CSV artifacts under [`simulations/uep_eval/results/`](simulations/uep_eval/results/), plotted via `python3 -B -W error::UserWarning bench/scripts/plot_uep_benchmarks.py`). *Host provenance note:* Sections §2–§5 were measured on the 64-core Zen 5 Threadripper `9980X`, whereas all rows in §6 were measured on the Zen 5 Threadripper PRO `9985WX` under pinned physical cores.
+Throughput and SFU rows in §6.2 were measured on the same idle **64-core AMD Ryzen Threadripper 9980X** (`Zen 5`, `AVX-512+GFNI`, primitive RS `0x11D`, commit `dd8aced3c216`, `100%` `memcmp`-verified on all `Decode` and `SFU_Relay` recovery rows; CSV artifacts under [`simulations/uep_eval/results/`](simulations/uep_eval/results/), plotted via `python3 -B -W error::UserWarning bench/scripts/plot_uep_benchmarks.py`). Deterministic discrete-event live-video playout metrics in §6.1 ([`r4_stage2_full_shootout_summary.csv`](simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv)) are hardware-independent channel simulations verified `100%` bit-exact.
 
 | Live 1080p60 3-Layer Video Protection (`1.25x` Wire Cap) | Multi-ISA 1-Core Encode & 1–16 Core SFU Scaling |
 | :---: | :---: |
@@ -490,23 +490,27 @@ Measured through the public `libserval.so` C99 ABI (`W = 128`, `packet_bytes = 1
 
 | UEP Profile / Law (`SERVAL_WIRE_V2_STREAM_UEP`) | `AVX-512+GFNI` | `AVX-512` | `AVX2+GFNI` | `AVX2` | `SSSE3` | `Scalar` | Workspace (`Enc / Dec`) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`GF8_SR_COHORT` (`SR4`, 4-parity)** | **12.39 ± 0.13** | **10.00 ± 0.11** | **9.94 ± 0.14** | 6.24 ± 0.05 | 4.09 ± 0.02 | **0.883 ± 0.002** | `162.8 / 382.9 KiB` |
-| **`GF8_NORM_CAUCHY` (H-First Schur)** | 9.56 ± 0.12 | 9.14 ± 0.14 | 9.07 ± 0.10 | **6.79 ± 0.06** | **4.25 ± 0.22** | 0.827 ± 0.002 | `158.1 / 382.9 KiB` |
-| **`GF8_SR_COHORT` (`SR6`, 6-parity)** | 7.60 ± 0.08 | 6.39 ± 0.06 | 6.38 ± 0.07 | 4.97 ± 0.04 | 3.49 ± 0.02 | 0.651 ± 0.004 | `165.2 / 382.9 KiB` |
-| **`UEP_2TIER_EGS` (`GF(2^32)` Cauchy)** | 3.75 ± 0.03 | 3.04 ± 0.10 | 3.12 ± 0.08 | 2.45 ± 0.02 | 1.69 ± 0.01 | 0.393 ± 0.001 | `166.1 / 401.0 KiB` |
-| **`GF16_CAUCHY` (`GF(2^16)` Cauchy)** | 3.19 ± 0.03 | 3.01 ± 0.01 | 3.02 ± 0.01 | 2.61 ± 0.01 | 1.99 ± 0.03 | 0.572 ± 0.001 | `166.1 / 401.0 KiB` |
+| **`GF8_SR_COHORT` (`SR4`, 4-parity)** | **12.23 ± 0.11** | **9.77 ± 0.07** | **9.69 ± 0.05** | **6.03 ± 0.02** | **3.67 ± 0.01** | **0.960 ± 0.001** | `162.8 / 382.9 KiB` |
+| **`GF8_NORM_CAUCHY` (H-First Schur)** | 9.38 ± 0.07 | 7.68 ± 0.04 | 8.29 ± 0.05 | 5.49 ± 0.02 | 3.66 ± 0.01 | 0.791 ± 0.001 | `158.1 / 382.9 KiB` |
+| **`GF16_CAUCHY` (`GF(2^16)` Cauchy)** | 8.77 ± 0.08 | 7.46 ± 0.05 | 7.59 ± 0.04 | 5.30 ± 0.03 | 2.95 ± 0.01 | 0.663 ± 0.000 | `166.1 / 401.0 KiB` |
+| **`GF8_SR_COHORT` (`SR6`, 6-parity)** | 7.50 ± 0.05 | 6.10 ± 0.04 | 6.21 ± 0.04 | 4.77 ± 0.02 | 3.31 ± 0.01 | 0.724 ± 0.023 | `165.2 / 382.9 KiB` |
+| **`UEP_2TIER_EGS` (`GF(2^32)` Cauchy)** | 5.90 ± 0.03 | 4.39 ± 0.04 | 4.69 ± 0.03 | 3.25 ± 0.02 | 1.92 ± 0.00 | 0.416 ± 0.000 | `166.1 / 401.0 KiB` |
 
 **1–16 Core Multi-Stream Encode, Decode & True Decode-to-Re-Encode SFU Relay (`AVX-512+GFNI`, Mean `GB/s`):**
 
 | Engine / Operation | Cache Regime (`Streams/Core`) | `1T` | `2T` | `4T` | `8T` | `16T` (`Wire GB/s`) | `16T` `p50 / p99` |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **`GF8_SR_COHORT` (`SR4`) Encode** | `L1_L2_warm` (`1×`) | **11.96** | **17.02** | **34.19** | **68.07** | **127.28 ± 4.64** (`161.39`) | `1.66 / 2.45 us` |
-| **`GF8_NORM_CAUCHY` Encode** | `L1_L2_warm` (`1×`) | 9.37 | 12.83 | 25.72 | 50.92 | **96.85 ± 2.29** (`123.03`) | `2.13 / 4.07 us` |
-| **`UEP_2TIER_EGS` (`GF32`) Encode** | `L1_L2_warm` (`1×`) | 3.15 | 4.17 | 8.46 | 16.72 | **31.96 ± 1.22** (`40.18`) | `5.43 / 10.22 us` |
-| **`GF8_SR_COHORT` (`SR4`) Encode** | `Cold_SFU_32x` (`32×` = `512` streams) | 4.25 | 7.61 | 14.00 | 22.68 | **38.87 ± 4.50** (`47.58`) | `3.16 / 7.98 us` |
-| **`GF8_NORM_CAUCHY` Decode** *(3/24 pkts, ~15.1% byte loss)* | `Cold_SFU_32x` (`32×` = `512` streams) | 1.91 | — | — | — | **25.37 ± 0.80** (`27.64`) | `10.66 / 35.10 us` |
-| **`GF8_NORM_CAUCHY` SFU Relay** *(Dec→Enc)* | `L1_L2_warm` (`1×`) | 1.36 | 2.63 | 5.40 | 10.23 | **22.01 ± 1.21** (`25.89`) | `9.65 / 18.99 us` |
-| **`GF8_SR_COHORT` (`SR4`) SFU Relay** *(Dec→Enc)* | `Cold_SFU_32x` (`32×` = `512` streams) | 1.62 | 2.07 | 4.75 | 7.70 | **13.96 ± 0.38** (`17.36`) | `14.26 / 40.46 us` |
+| **`GF8_SR_COHORT` (`SR4`) Encode** | `L1_L2_warm` (`1×`) | **12.38** | **24.63** | **48.46** | **96.66** | **189.08 ± 3.87** (`241.07`) | `1.68 / 1.82 us` |
+| **`GF8_NORM_CAUCHY` Encode** | `L1_L2_warm` (`1×`) | 9.36 | 18.75 | 37.65 | 73.95 | **145.99 ± 1.64** (`184.75`) | `2.19 / 2.33 us` |
+| **`GF16_CAUCHY` Encode** | `L1_L2_warm` (`1×`) | 8.71 | 17.36 | 33.72 | 68.31 | **135.27 ± 1.80** (`171.15`) | `2.33 / 2.48 us` |
+| **`UEP_2TIER_EGS` (`GF32`) Encode** | `L1_L2_warm` (`1×`) | 5.87 | 11.75 | 23.24 | 46.34 | **91.80 ± 2.44** (`116.42`) | `3.41 / 3.60 us` |
+| **`GF8_NORM_CAUCHY` Encode** | `Cold_SFU_32x` (`32×` = `512` streams) | 6.44 | 9.72 | 15.84 | 20.81 | **34.69 ± 0.26** (`43.55`) | `4.41 / 10.00 us` |
+| **`GF8_SR_COHORT` (`SR4`) Encode** | `Cold_SFU_32x` (`32×` = `512` streams) | 7.59 | 10.99 | 15.62 | 19.02 | **37.47 ± 10.74** (`37.76`) | `4.29 / 10.28 us` |
+| **`GF8_NORM_CAUCHY` Decode** *(3/24 pkts, ~15.1% byte loss)* | `Cold_SFU_32x` (`32×` = `512` streams) | 3.10 | — | — | — | **27.22 ± 1.78** (`29.13`) | `10.82 / 14.54 us` |
+| **`GF8_SR_COHORT` (`SR4_HFirst`) SFU Relay** *(Dec→Enc)* | `L1_L2_warm` (`1×`) | **2.14** | **4.23** | **8.23** | **15.14** | **30.32 ± 0.34** (`37.90`) | `9.80 / 11.14 us` |
+| **`GF8_NORM_CAUCHY` SFU Relay** *(Dec→Enc)* | `L1_L2_warm` (`1×`) | 2.05 | 4.12 | 7.89 | 14.30 | **29.34 ± 0.46** (`36.34`) | `10.37 / 12.23 us` |
+| **`GF8_NORM_CAUCHY` SFU Relay** *(Dec→Enc)* | `Cold_SFU_32x` (`32×` = `512` streams) | 1.87 | 3.37 | 5.72 | 9.01 | **15.27 ± 0.18** (`19.33`) | `19.53 / 24.78 us` |
+| **`GF8_SR_COHORT` (`SR4`) SFU Relay** *(Dec→Enc)* | `Cold_SFU_32x` (`32×` = `512` streams) | 1.91 | 3.42 | 5.78 | 8.37 | **14.00 ± 0.18** (`17.73`) | `19.50 / 24.32 us` |
 
 ---
 
@@ -518,7 +522,7 @@ No single erasure code dominates every point in the `(W, S, loss, latency, stand
 
 - **Medium-to-Wide Causal Sliding Windows (`W = 256..16,384`), Low Hot RSS & Large Contiguous Bursts (`E > 255`):** `CauchyCaterpillar` caps at `W ≤ 192` and `Siamese` caps at `E ≤ 255` (`W ≤ 16,000`). On `AVX-512+GFNI` at `S = 1,408 B`, Serval v1 beats Siamese on **encode, decode, AND emit `p99`** across shared tested windows `W = 1,024` (`5.65 / 6.14 GB/s`, `3.83 us`) and `W = 4,096` (`3.88 / 4.71 GB/s`, `10.10 us`), beats Siamese on `E = 32` bursts on **encode, stream decode goodput, AND median burst recovery latency** (`31 / 113 / 403 us` at `W = 128, 1,024, 4,096`, `1.75×–1.94×` faster recovery; Siamese keeps emit `p99` at `W = 128, E = 32`: `1.032` vs. `1.272 us` [`1.23×`] at `25%` repair and `1.280` vs. `4.274 us` [`3.34×`] at `10%` repair), survives `E = 256` (`331 us`), `E = 1,024` (`2.81 ms`), and full-window `W = 16,384, E = 16,384` blackouts (`89.58 ms`), cuts steady-state decoder hot resident RSS **`2.37×–6.07×`** (`2.79 / 11.65 MiB` at `W = 1,024, 1,200 B` `GF16`), leads `64T` `W = 4,096` by **`3.74×–4.97×`** encode / **`2.07×–3.35×`** decode ([§4.2](#42-1--8--32--64-core-threadripper-scaling-avx-512gfni-vs-siamese)), and runs up to **`35.20×`** faster than Direct `O(W)` SIMD Cauchy at `W = 16,384, 64 KiB`.
 - **Sub-Microsecond Causal Streaming (`R4` / `M2-DEC` / `T32` / Experimental `T64`):** Opt-in Serval v2 profiles ([§5](#5-serval-v2-sub-microsecond-causal-streaming-m2-dec-r4-t32--t64), measured directly on primitive RS `0x11D`) deliver **`380–691 ns`** `R4` sliding-window repair emit (`2.71×–11.19×` faster on `AVX-512+GFNI` than fresh `AVX2` Siamese across `W = 128..4,096`, **`2.41×`** faster on matched non-GFNI `AVX2` at `W = 1,024`, `1.60 us` at `W = 8,192`, `2.94 us` at `W = 16,384`), **`6.97 / 5.75 / 4.13 / 2.99 GB/s`** `M2-DEC` decode (`W = 128 / 1,024 / 4,096 / 8,192`; `6.67 GB/s` on `AVX2+GFNI` and `6.44 GB/s` on non-GFNI `AVX-512`), and **`120–160 ns`** emit / **`170–461 ns`** burst decode on `AVX-512+GFNI` for `64 B` VoIP/telemetry tiny packets (`T32` / experimental exact-MDS `GF(2^64)` `T64`) in **`29.4–37.7 KiB`** total RAM.
-- **Multi-Tier Live-Video UEP & High-Density SFU Relays (`STREAM_UEP`):** Protects unpadded, always-tiered variable-length media packets (`0..16,383 B`; pass `HIGH` for uniform protection) in `158–166 KiB` encoder and `383–401 KiB` decoder workspaces (`W = 128`), scaling `SR4` UEP encoding to **`12.39 GB/s` (`1T`) / `127.28 GB/s` (`16T`)** and true decode-to-re-encode SFU relaying to **`22.01 GB/s` (`16T`)** while cutting interactive closed-loop video freeze duration by up to **`37%`** vs equal-protection `R4` ([§6](#6-serval-v2-unequal-error-protection-stream_uep-for-live-video--sfu-relays)).
+- **Multi-Tier Live-Video UEP & High-Density SFU Relays (`STREAM_UEP`):** Protects unpadded, always-tiered variable-length media packets (`0..16,383 B`; pass `HIGH` for uniform protection) in `158–166 KiB` encoder and `383–401 KiB` decoder workspaces (`W = 128`), scaling `SR4` UEP encoding to **`12.38 GB/s` (`1T`) / `189.08 GB/s` (`16T`)** and true decode-to-re-encode SFU relaying to **`30.32 GB/s` (`16T` warm) / `15.27 GB/s` (`16T` cold 512-stream)** while cutting interactive closed-loop video freeze duration by up to **`37%`** vs equal-protection `R4` ([§6](#6-serval-v2-unequal-error-protection-stream_uep-for-live-video--sfu-relays)).
 - **Zero-Dependency C++20 Single Library + `101`-Symbol Pure-Streaming C99 ABI:** Ships Serval v1 + Serval v2 streaming profiles, 8 ISA backends (`AVX-512+GFNI` through `SSSE3`, `ARM64 NEON`, and portable `Scalar`), zero third-party deps, `-fno-exceptions -fno-rtti -fno-lto`, zero hot-path heap allocations, compact wire framings (`6–14 B` `M2-Var`/`M2-R`/`StreamShortFrame`/`StreamRelativeFrame` + `16 B` `CRC-16` `STREAM_UEP`), machine-checked Lean 4 theorems (`proofs/serval_v2_bounds/`), **`101`** C99 ABI exports (`16` common + `67` v1 streaming + `18` unified v2 streaming), and Python / Rust / Go bindings covering both v1 and v2 (`R4`/`R6`/`T32`/`STREAM_UEP`).
 
 ### When to Choose Another Library Instead

@@ -17,10 +17,9 @@ Measured on an idle **64-core AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `1
 | **Sub-us `R4` Repair Emission (`W = 128..16,384`, `10%–25%` rep)** | **`380 ns` (`W = 128`) · `691 ns` (`W = 1K`) · `1.15 us` (`W = 4K`) (`1T`)** | **`2.71x–11.19x` faster** `p50` repair emit (**`37.7x` tighter `p99`** at `W = 4K`: `1.30 us` vs `49.1 us`) than `AVX2` Siamese (**`2.41x`** on matched `AVX2` at `W = 1K`); **`941 ns`** on non-GFNI `AVX-512` (`W = 1K`) |
 | **`M2-DEC` Streaming Decode (`W = 128..8,192`, `5%–25%` loss)** | **`6.97 GB/s` (`W = 128`) · `5.75 GB/s` (`W = 1K`) (`1T`)** | **`6.44 GB/s`** on non-GFNI `AVX-512` (`W = 128`); handles `R = 16` packet reordering at **`4.25 GB/s`** (`W = 128`) in **`1.46–2.77 MiB`** fixed workspace |
 | **Tiny-Packet `T32` & Exact-MDS `T64` (`W = 64`, `S = 64 B`)** | **`120–160 ns` emit · `170–461 ns` burst dec (`1T`)** | Recovers `1–3` (`T32`) or `1–4` (`T64`) packet bursts on `64 B` VoIP/game frames in **`29.4–37.7 KiB`** total encoder + decoder RAM |
-| **Multi-Tier UEP Video & SFU (`W = 128`, `1,200 B` 3-layer)** | **`12.39 / 127.3 GB/s` enc (`1T` / `16T`) · `22.0 GB/s` SFU (`16T`)** | **`STREAM_UEP`** (`SR4` / H-first Schur, Zen 5 `9985WX`*) cuts interactive video freeze duration by **up to `37%`** vs equal-protection `R4` (`13.5 -> 8.5 s/min`) under a `1.25x` wire cap |
+| **Multi-Tier UEP Video & SFU (`W = 128`, `1,200 B` 3-layer)** | **`12.38 / 189.1 GB/s` enc (`1T` / `16T`) · `30.3 GB/s` SFU (`16T`)** | **`STREAM_UEP`** (`SR4` / H-first Schur) cuts interactive video freeze duration by **up to `37%`** vs equal-protection `R4` (`13.5 -> 8.5 s/min`) under a `1.25x` wire cap |
 | **Burst & Blackout Recovery (`E = 32..1,024`)** | **`31 us` (`E = 32`) · `331 us` (`E = 256`) `1T` p50** | **`1.8x` faster** than Siamese (`55 us` at `E = 32`; Siamese caps at `E <= 255`); **`100%`** recovery across `2,048`-datagram blackouts (`1,280` source erasures) |
 
-*\*UEP video and SFU rows measured on Zen 5 Threadripper PRO 9985WX (`AVX-512+GFNI`); see [BENCHMARKS.md §6](BENCHMARKS.md#6-serval-v2-unequal-error-protection-stream_uep-for-live-video--sfu-relays) for full provenance and open-loop vs. closed-loop comparisons.*
 
 | Serval v2 Low-Latency Streaming (`M2-DEC`, `R4`, `T32` & `T64`) | Serval v1 Causal Sliding Window Across 6 ISAs & vs Competitors |
 | :---: | :---: |
