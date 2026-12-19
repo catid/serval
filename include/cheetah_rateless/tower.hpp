@@ -1497,6 +1497,11 @@ void fwht_mod255_avx512(uint32_t* data, size_t n) noexcept;
 void fwht_mod65535_avx512(uint32_t* data, size_t n) noexcept;
 void mul_mod255_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 void mul_mod65535_array_avx512(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+void fwht_mod255_neon(uint32_t* data, size_t n) noexcept;
+void fwht_mod65535_neon(uint32_t* data, size_t n) noexcept;
+void mul_mod255_array_neon(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
+void mul_mod65535_array_neon(uint32_t* dst, const uint32_t* rhs, size_t n) noexcept;
 #endif
 
 // Exact XOR-convolution over Z/255Z and Z/65535Z:

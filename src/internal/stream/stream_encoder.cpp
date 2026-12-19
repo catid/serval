@@ -62,11 +62,16 @@ inline constexpr size_t kFoldSlabBytesGf32 = 2048u;        // 16*4*M*2KB <= 512 
 // Plain baseline x86-64 BSF (0f bc, NO f3 rep-bsf / tzcnt encoding!) for nonzero x;
 // portable constexpr loop during constant evaluation or on non-x86 targets.
 [[nodiscard]] constexpr uint32_t bsf_u32_baseline(uint32_t x) noexcept {
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if !defined(_M_ARM64EC) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__x86_64__) || defined(__i386__))
     if (!std::is_constant_evaluated()) {
         uint32_t r = 0u;
         __asm__("{bsfl %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x));
         return r;
+    }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+    if (!std::is_constant_evaluated() && x != 0u) {
+        return static_cast<uint32_t>(__builtin_ctz(x));
     }
 #endif
     uint32_t r = 0u;
@@ -2433,7 +2438,8 @@ struct StreamEncoder::Impl {
         const uint32_t num_groups = desc.num_groups;
         const bool use_compact_matmul =
             (m_cnt >= 2u) && (num_groups >= 2u) &&
-            (kt.isa == IsaLevel::Avx512Gfni || kt.isa == IsaLevel::Avx2Gfni);
+            (kt.isa == IsaLevel::Avx512Gfni || kt.isa == IsaLevel::Avx2Gfni ||
+             kt.isa == IsaLevel::Neon);
 
         if (cfg.parity_field == StreamParityField::GF16) {
             const uint8_t* d0 = d_base[0];

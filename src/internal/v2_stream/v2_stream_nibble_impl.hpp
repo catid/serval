@@ -3088,35 +3088,36 @@ static CHEETAH_NOINLINE void vec_mul_gf32_hoisted_range(
 
     size_t off = 0u;
     for (; off + Ops::kW <= n; off += Ops::kW) {
+        V u0 = Ops::loadu(sp + off);
+        V u1 = Ops::loadu(sp + q2 + off);
         V p0, p1;
         {
-            const auto s0 = Ops::split(Ops::loadu(sp + off));
-            const auto s1 = Ops::split(Ops::loadu(sp + q2 + off));
+            const auto s0 = Ops::split(u0);
+            const auto s1 = Ops::split(u1);
             const V m = Ops::mul_split(s0, l0);
             p0 = Ops::madd_split(m, s1, l1);
             p1 = Ops::madd_split(m, Ops::split_xor(s0, s1), l2);
         }
-        V q0, q1;
         {
-            const auto s2 = Ops::split(Ops::loadu(sp + q + off));
-            const auto s3 = Ops::split(Ops::loadu(sp + q3 + off));
+            const V v2 = Ops::loadu(sp + q + off);
+            u0 = Ops::vxor(u0, v2);
+            const auto s2 = Ops::split(v2);
+            const V v3 = Ops::loadu(sp + q3 + off);
+            u1 = Ops::vxor(u1, v3);
+            const auto s3 = Ops::split(v3);
             const V m = Ops::mul_split(s2, l3);
-            q0 = Ops::madd_split(m, s3, l4);
-            q1 = Ops::madd_split(m, Ops::split_xor(s2, s3), l5);
+            const V q0 = Ops::madd_split(m, s3, l4);
+            Ops::storeu(dp + off, Accumulate ? Ops::vxor3(Ops::loadu(dp + off), p0, q0) : Ops::vxor(p0, q0));
+            const V q1 = Ops::madd_split(m, Ops::split_xor(s2, s3), l5);
+            Ops::storeu(dp + q2 + off, Accumulate ? Ops::vxor3(Ops::loadu(dp + q2 + off), p1, q1) : Ops::vxor(p1, q1));
         }
-        const V out0 = Accumulate ? Ops::vxor3(Ops::loadu(dp + off), p0, q0) : Ops::vxor(p0, q0);
-        const V out1 = Accumulate ? Ops::vxor3(Ops::loadu(dp + q2 + off), p1, q1) : Ops::vxor(p1, q1);
-        const V u0 = Ops::vxor(Ops::loadu(sp + off), Ops::loadu(sp + q + off));
-        const V u1 = Ops::vxor(Ops::loadu(sp + q2 + off), Ops::loadu(sp + q3 + off));
-        Ops::storeu(dp + off, out0);
-        Ops::storeu(dp + q2 + off, out1);
         {
             const auto su0 = Ops::split(u0);
             const auto su1 = Ops::split(u1);
             const V m = Ops::mul_split(su0, l6);
             const V r0 = Ops::madd_split(m, su1, l7);
-            const V r1 = Ops::madd_split(m, Ops::split_xor(su0, su1), l8);
             Ops::storeu(dp + q + off, Accumulate ? Ops::vxor3(Ops::loadu(dp + q + off), p0, r0) : Ops::vxor(p0, r0));
+            const V r1 = Ops::madd_split(m, Ops::split_xor(su0, su1), l8);
             Ops::storeu(dp + q3 + off, Accumulate ? Ops::vxor3(Ops::loadu(dp + q3 + off), p1, r1) : Ops::vxor(p1, r1));
         }
     }
