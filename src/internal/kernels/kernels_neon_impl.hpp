@@ -8,7 +8,8 @@
 // Everything inside the anonymous namespace has internal linkage per TU (zero COMDAT,
 // zero weak symbols, strictly 1 exported symbol per object file).
 
-#if !defined(SERVAL_NEON_KERNEL_NAME) || !defined(SERVAL_NEON_GET_KERNELS_FN)
+#if !defined(SERVAL_NEON_KERNEL_NAME) || !defined(SERVAL_NEON_GET_KERNELS_FN) || \
+    !defined(SERVAL_NEON_INTERNAL_NS)
 # error "kernels_neon_impl.hpp must be included via kernels_neon.cpp or kernels_neon_sha3.cpp"
 #endif
 
@@ -28,6 +29,7 @@
 namespace serval {
 
 namespace {
+inline namespace SERVAL_NEON_INTERNAL_NS {
 
 // ============================================================================
 // 0. Strictly Private Tables, NEON Primitives & Scalar Helpers (Zero COMDAT!)
@@ -7338,21 +7340,79 @@ constexpr bool verify_local_inv8_table() noexcept {
 }
 static_assert(verify_local_inv8_table(), "GF(2^8) 0x11D inverse table verification failed");
 
+CHEETAH_FORCE_INLINE void neon_load_deinterleave_u16(const uint8_t* p,
+                                                     uint8x16_t& lo,
+                                                     uint8x16_t& hi) noexcept {
+    const uint8x16_t r0 = vld1q_u8(p);
+    const uint8x16_t r1 = vld1q_u8(p + 16u);
 #if defined(__AARCH64EB__)
-inline constexpr int kNeU16Lo = 1;
-inline constexpr int kNeU16Hi = 0;
-inline constexpr int kNeU32B0 = 3;
-inline constexpr int kNeU32B1 = 2;
-inline constexpr int kNeU32B2 = 1;
-inline constexpr int kNeU32B3 = 0;
+    hi = vuzp1q_u8(r0, r1);
+    lo = vuzp2q_u8(r0, r1);
 #else
-inline constexpr int kNeU16Lo = 0;
-inline constexpr int kNeU16Hi = 1;
-inline constexpr int kNeU32B0 = 0;
-inline constexpr int kNeU32B1 = 1;
-inline constexpr int kNeU32B2 = 2;
-inline constexpr int kNeU32B3 = 3;
+    lo = vuzp1q_u8(r0, r1);
+    hi = vuzp2q_u8(r0, r1);
 #endif
+}
+
+CHEETAH_FORCE_INLINE void neon_store_interleave_u16(uint8_t* p,
+                                                    uint8x16_t lo,
+                                                    uint8x16_t hi) noexcept {
+#if defined(__AARCH64EB__)
+    vst1q_u8(p, vzip1q_u8(hi, lo));
+    vst1q_u8(p + 16u, vzip2q_u8(hi, lo));
+#else
+    vst1q_u8(p, vzip1q_u8(lo, hi));
+    vst1q_u8(p + 16u, vzip2q_u8(lo, hi));
+#endif
+}
+
+CHEETAH_FORCE_INLINE void neon_load_deinterleave_u32(const uint8_t* p,
+                                                     uint8x16_t& b0,
+                                                     uint8x16_t& b1,
+                                                     uint8x16_t& b2,
+                                                     uint8x16_t& b3) noexcept {
+    const uint8x16_t r0 = vld1q_u8(p);
+    const uint8x16_t r1 = vld1q_u8(p + 16u);
+    const uint8x16_t r2 = vld1q_u8(p + 32u);
+    const uint8x16_t r3 = vld1q_u8(p + 48u);
+    const uint8x16_t e01 = vuzp1q_u8(r0, r1);
+    const uint8x16_t o01 = vuzp2q_u8(r0, r1);
+    const uint8x16_t e23 = vuzp1q_u8(r2, r3);
+    const uint8x16_t o23 = vuzp2q_u8(r2, r3);
+#if defined(__AARCH64EB__)
+    b3 = vuzp1q_u8(e01, e23);
+    b1 = vuzp2q_u8(e01, e23);
+    b2 = vuzp1q_u8(o01, o23);
+    b0 = vuzp2q_u8(o01, o23);
+#else
+    b0 = vuzp1q_u8(e01, e23);
+    b2 = vuzp2q_u8(e01, e23);
+    b1 = vuzp1q_u8(o01, o23);
+    b3 = vuzp2q_u8(o01, o23);
+#endif
+}
+
+CHEETAH_FORCE_INLINE void neon_store_interleave_u32(uint8_t* p,
+                                                    uint8x16_t b0,
+                                                    uint8x16_t b1,
+                                                    uint8x16_t b2,
+                                                    uint8x16_t b3) noexcept {
+#if defined(__AARCH64EB__)
+    const uint16x8_t p01_lo = vreinterpretq_u16_u8(vzip1q_u8(b3, b2));
+    const uint16x8_t p23_lo = vreinterpretq_u16_u8(vzip1q_u8(b1, b0));
+    const uint16x8_t p01_hi = vreinterpretq_u16_u8(vzip2q_u8(b3, b2));
+    const uint16x8_t p23_hi = vreinterpretq_u16_u8(vzip2q_u8(b1, b0));
+#else
+    const uint16x8_t p01_lo = vreinterpretq_u16_u8(vzip1q_u8(b0, b1));
+    const uint16x8_t p23_lo = vreinterpretq_u16_u8(vzip1q_u8(b2, b3));
+    const uint16x8_t p01_hi = vreinterpretq_u16_u8(vzip2q_u8(b0, b1));
+    const uint16x8_t p23_hi = vreinterpretq_u16_u8(vzip2q_u8(b2, b3));
+#endif
+    vst1q_u8(p + 0u, vreinterpretq_u8_u16(vzip1q_u16(p01_lo, p23_lo)));
+    vst1q_u8(p + 16u, vreinterpretq_u8_u16(vzip2q_u16(p01_lo, p23_lo)));
+    vst1q_u8(p + 32u, vreinterpretq_u8_u16(vzip1q_u16(p01_hi, p23_hi)));
+    vst1q_u8(p + 48u, vreinterpretq_u8_u16(vzip2q_u16(p01_hi, p23_hi)));
+}
 
 CHEETAH_FORCE_INLINE void neon_pmull_pair_vec(uint8x16_t a,
                                               uint8x16_t b,
@@ -7421,6 +7481,28 @@ CHEETAH_FORCE_INLINE uint8x16_t neon_inv_gf8_vec(uint8x16_t x,
     return neon_xor3(veorq_u8(t0, t1), t2, t3);
 }
 
+// Low-register variant for GF(2^32) batch inverse: streams one 64-byte `uint8x16x4_t` bank
+// at a time from L1d cache (4 bank Q-regs live instead of 16, keeping total loop pressure <= 24/32 Q-regs).
+CHEETAH_FORCE_INLINE uint8x16_t neon_inv_gf8_streamed(uint8x16_t x,
+                                                      const uint8_t* inv8_base) noexcept {
+    const uint8_t* p0 = inv8_base;
+    NEON_PIN_PTR(p0);
+    uint8x16_t acc = vqtbl4q_u8(vld1q_u8_x4(p0), x);
+    NEON_PIN_VEC(acc);
+    const uint8_t* p1 = inv8_base + 64u;
+    NEON_PIN_PTR(p1);
+    acc = veorq_u8(acc, vqtbl4q_u8(vld1q_u8_x4(p1), veorq_u8(x, vdupq_n_u8(0x40u))));
+    NEON_PIN_VEC(acc);
+    const uint8_t* p2 = inv8_base + 128u;
+    NEON_PIN_PTR(p2);
+    acc = veorq_u8(acc, vqtbl4q_u8(vld1q_u8_x4(p2), veorq_u8(x, vdupq_n_u8(0x80u))));
+    NEON_PIN_VEC(acc);
+    const uint8_t* p3 = inv8_base + 192u;
+    NEON_PIN_PTR(p3);
+    acc = veorq_u8(acc, vqtbl4q_u8(vld1q_u8_x4(p3), veorq_u8(x, vdupq_n_u8(0xC0u))));
+    return acc;
+}
+
 CHEETAH_FORCE_INLINE void neon_inv_gf16_planes(uint8x16_t a0,
                                                uint8x16_t a1,
                                                const NeonInv8Banks& banks,
@@ -7434,6 +7516,23 @@ CHEETAH_FORCE_INLINE void neon_inv_gf16_planes(uint8x16_t a0,
     const uint8x16_t p = neon_var_mul_gf8(a0, d, red_lo, red_hi, mask_0f);
     const uint8x16_t norm = neon_gf_mul_xor_vec(p, a1, tbl_alpha_sq, mask_0f);
     const uint8x16_t n_inv = neon_inv_gf8_vec(norm, banks);
+    r0 = neon_var_mul_gf8(d, n_inv, red_lo, red_hi, mask_0f);
+    r1 = neon_var_mul_gf8(a1, n_inv, red_lo, red_hi, mask_0f);
+}
+
+CHEETAH_FORCE_INLINE void neon_inv_gf16_planes_streamed(uint8x16_t a0,
+                                                        uint8x16_t a1,
+                                                        const uint8_t* inv8_base,
+                                                        NeonTbl tbl_alpha_sq,
+                                                        uint8x16_t red_lo,
+                                                        uint8x16_t red_hi,
+                                                        uint8x16_t mask_0f,
+                                                        uint8x16_t& r0,
+                                                        uint8x16_t& r1) noexcept {
+    const uint8x16_t d = veorq_u8(a0, a1);
+    const uint8x16_t p = neon_var_mul_gf8(a0, d, red_lo, red_hi, mask_0f);
+    const uint8x16_t norm = neon_gf_mul_xor_vec(p, a1, tbl_alpha_sq, mask_0f);
+    const uint8x16_t n_inv = neon_inv_gf8_streamed(norm, inv8_base);
     r0 = neon_var_mul_gf8(d, n_inv, red_lo, red_hi, mask_0f);
     r1 = neon_var_mul_gf8(a1, n_inv, red_lo, red_hi, mask_0f);
 }
@@ -7452,42 +7551,35 @@ void neon_batch_inv_gf16(const uint16_t* in, uint16_t* out, size_t n) noexcept {
 
     size_t i = 0u;
     for (; n - i >= 16u; i += 16u) {
-        const uint8x16x2_t vin = vld2q_u8(reinterpret_cast<const uint8_t*>(in + i));
-        uint8x16x2_t vout;
-        neon_inv_gf16_planes(vin.val[kNeU16Lo], vin.val[kNeU16Hi], banks, tbl_alpha_sq, red_lo,
-                             red_hi, mask_0f, vout.val[kNeU16Lo], vout.val[kNeU16Hi]);
-        vst2q_u8(reinterpret_cast<uint8_t*>(out + i), vout);
+        uint8x16_t a0, a1, r0, r1;
+        neon_load_deinterleave_u16(reinterpret_cast<const uint8_t*>(in + i), a0, a1);
+        neon_inv_gf16_planes(a0, a1, banks, tbl_alpha_sq, red_lo, red_hi, mask_0f, r0, r1);
+        neon_store_interleave_u16(reinterpret_cast<uint8_t*>(out + i), r0, r1);
     }
     const size_t rem = n - i;
     if (rem > 0u) {
         alignas(16) uint16_t tail[16]{};
         std::memcpy(tail, in + i, rem * sizeof(uint16_t));
-        const uint8x16x2_t vin = vld2q_u8(reinterpret_cast<const uint8_t*>(tail));
-        uint8x16x2_t vout;
-        neon_inv_gf16_planes(vin.val[kNeU16Lo], vin.val[kNeU16Hi], banks, tbl_alpha_sq, red_lo,
-                             red_hi, mask_0f, vout.val[kNeU16Lo], vout.val[kNeU16Hi]);
-        vst2q_u8(reinterpret_cast<uint8_t*>(tail), vout);
+        uint8x16_t a0, a1, r0, r1;
+        neon_load_deinterleave_u16(reinterpret_cast<const uint8_t*>(tail), a0, a1);
+        neon_inv_gf16_planes(a0, a1, banks, tbl_alpha_sq, red_lo, red_hi, mask_0f, r0, r1);
+        neon_store_interleave_u16(reinterpret_cast<uint8_t*>(tail), r0, r1);
         std::memcpy(out + i, tail, rem * sizeof(uint16_t));
     }
 }
 
-CHEETAH_FORCE_INLINE void neon_inv_gf32_planes(uint8x16_t& b0,
-                                               uint8x16_t& b1,
-                                               uint8x16_t& b2,
-                                               uint8x16_t& b3,
-                                               const NeonInv8Banks& banks) noexcept {
-    const NibblePair* tbl_base = kNibbleTbl.entry;
-    const NeonTbl tbl_alpha = neon_load_tbl(tbl_base, kLocalAlpha);
-    const NeonTbl tbl_alpha_sq{vld1q_u8(kLocalInv1d.alpha_sq.lo),
-                               vld1q_u8(kLocalInv1d.alpha_sq.hi)};
-    const NeonTbl tbl_alpha2_sq{vld1q_u8(kLocalInv1d.alpha2_sq.lo),
-                                vld1q_u8(kLocalInv1d.alpha2_sq.hi)};
-    const NeonTbl tbl_alpha2pa_sq{vld1q_u8(kLocalInv1d.alpha2pa_sq.lo),
-                                  vld1q_u8(kLocalInv1d.alpha2pa_sq.hi)};
-    const uint8x16_t red_lo = vld1q_u8(tbl_base[0x1Du].lo);
-    const uint8x16_t red_hi = vld1q_u8(tbl_base[0x1Du].hi);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
-
+CHEETAH_FORCE_INLINE void neon_inv_gf32_planes_streamed(uint8x16_t& b0,
+                                                        uint8x16_t& b1,
+                                                        uint8x16_t& b2,
+                                                        uint8x16_t& b3,
+                                                        const uint8_t* inv8_base,
+                                                        NeonTbl tbl_alpha,
+                                                        NeonTbl tbl_alpha_sq,
+                                                        NeonTbl tbl_alpha2_sq,
+                                                        NeonTbl tbl_alpha2pa_sq,
+                                                        uint8x16_t red_lo,
+                                                        uint8x16_t red_hi,
+                                                        uint8x16_t mask_0f) noexcept {
     const uint8x16_t d0 = veorq_u8(b0, b2);
     const uint8x16_t d1 = veorq_u8(b1, b3);
     uint8x16_t p0, p1;
@@ -7498,7 +7590,7 @@ CHEETAH_FORCE_INLINE void neon_inv_gf32_planes(uint8x16_t& b0,
     n1 = neon_gf_mul_xor_vec(n1, b3, tbl_alpha2pa_sq, mask_0f);
 
     uint8x16_t i0, i1;
-    neon_inv_gf16_planes(n0, n1, banks, tbl_alpha_sq, red_lo, red_hi, mask_0f, i0, i1);
+    neon_inv_gf16_planes_streamed(n0, n1, inv8_base, tbl_alpha_sq, red_lo, red_hi, mask_0f, i0, i1);
 
     // R0 = D * I, R1 = A1 * I (share ai1 = alpha * i1 and si = i0 ^ i1 across both GF16 products).
     const uint8x16_t ai1 = neon_gf_mul_vec(i1, tbl_alpha, mask_0f);
@@ -7513,6 +7605,8 @@ CHEETAH_FORCE_INLINE void neon_inv_gf32_planes(uint8x16_t& b0,
         b1 = neon_reduce_pmull_p8(veorq_u8(m0_lo, m2_lo), veorq_u8(m0_hi, m2_hi), red_lo, red_hi,
                                   mask_0f);
     }
+    NEON_PIN_VEC(b0);
+    NEON_PIN_VEC(b1);
     {
         uint8x16_t m0_lo, m0_hi, m1_lo, m1_hi, m2_lo, m2_hi;
         neon_pmull_pair_vec(b2, i0, m0_lo, m0_hi);
@@ -7529,22 +7623,36 @@ void neon_batch_inv_gf32(const uint32_t* in, uint32_t* out, size_t n) noexcept {
     if (n == 0u || in == nullptr || out == nullptr) {
         return;
     }
-    const NeonInv8Banks banks = neon_load_inv8_banks();
+    const NibblePair* tbl_base = kNibbleTbl.entry;
+    const uint8_t* inv8_base = kLocalInv1d.inv8;
+    const NeonTbl tbl_alpha = neon_load_tbl(tbl_base, kLocalAlpha);
+    const NeonTbl tbl_alpha_sq{vld1q_u8(kLocalInv1d.alpha_sq.lo),
+                               vld1q_u8(kLocalInv1d.alpha_sq.hi)};
+    const NeonTbl tbl_alpha2_sq{vld1q_u8(kLocalInv1d.alpha2_sq.lo),
+                                vld1q_u8(kLocalInv1d.alpha2_sq.hi)};
+    const NeonTbl tbl_alpha2pa_sq{vld1q_u8(kLocalInv1d.alpha2pa_sq.lo),
+                                  vld1q_u8(kLocalInv1d.alpha2pa_sq.hi)};
+    const uint8x16_t red_lo = vld1q_u8(tbl_base[0x1Du].lo);
+    const uint8x16_t red_hi = vld1q_u8(tbl_base[0x1Du].hi);
+    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+
     size_t i = 0u;
     for (; n - i >= 16u; i += 16u) {
-        uint8x16x4_t v = vld4q_u8(reinterpret_cast<const uint8_t*>(in + i));
-        neon_inv_gf32_planes(v.val[kNeU32B0], v.val[kNeU32B1], v.val[kNeU32B2], v.val[kNeU32B3],
-                             banks);
-        vst4q_u8(reinterpret_cast<uint8_t*>(out + i), v);
+        uint8x16_t b0, b1, b2, b3;
+        neon_load_deinterleave_u32(reinterpret_cast<const uint8_t*>(in + i), b0, b1, b2, b3);
+        neon_inv_gf32_planes_streamed(b0, b1, b2, b3, inv8_base, tbl_alpha, tbl_alpha_sq,
+                                      tbl_alpha2_sq, tbl_alpha2pa_sq, red_lo, red_hi, mask_0f);
+        neon_store_interleave_u32(reinterpret_cast<uint8_t*>(out + i), b0, b1, b2, b3);
     }
     const size_t rem = n - i;
     if (rem > 0u) {
         alignas(16) uint32_t tail[16]{};
         std::memcpy(tail, in + i, rem * sizeof(uint32_t));
-        uint8x16x4_t v = vld4q_u8(reinterpret_cast<const uint8_t*>(tail));
-        neon_inv_gf32_planes(v.val[kNeU32B0], v.val[kNeU32B1], v.val[kNeU32B2], v.val[kNeU32B3],
-                             banks);
-        vst4q_u8(reinterpret_cast<uint8_t*>(tail), v);
+        uint8x16_t b0, b1, b2, b3;
+        neon_load_deinterleave_u32(reinterpret_cast<const uint8_t*>(tail), b0, b1, b2, b3);
+        neon_inv_gf32_planes_streamed(b0, b1, b2, b3, inv8_base, tbl_alpha, tbl_alpha_sq,
+                                      tbl_alpha2_sq, tbl_alpha2pa_sq, red_lo, red_hi, mask_0f);
+        neon_store_interleave_u32(reinterpret_cast<uint8_t*>(tail), b0, b1, b2, b3);
         std::memcpy(out + i, tail, rem * sizeof(uint32_t));
     }
 }
@@ -7587,13 +7695,12 @@ void neon_mul_vec_gf32(uint32_t* dst, const uint32_t* a, const uint32_t* b, size
 
     size_t i = 0u;
     for (; n - i >= 16u; i += 16u) {
-        uint8x16x4_t va = vld4q_u8(reinterpret_cast<const uint8_t*>(a + i));
-        const uint8x16x4_t vb = vld4q_u8(reinterpret_cast<const uint8_t*>(b + i));
-        neon_mul_vec_gf32_planes(va.val[kNeU32B0], va.val[kNeU32B1], va.val[kNeU32B2],
-                                 va.val[kNeU32B3], vb.val[kNeU32B0], vb.val[kNeU32B1],
-                                 vb.val[kNeU32B2], vb.val[kNeU32B3], tbl_alpha, tbl_alpha2, red_lo,
+        uint8x16_t a0, a1, a2, a3, b0, b1, b2, b3;
+        neon_load_deinterleave_u32(reinterpret_cast<const uint8_t*>(a + i), a0, a1, a2, a3);
+        neon_load_deinterleave_u32(reinterpret_cast<const uint8_t*>(b + i), b0, b1, b2, b3);
+        neon_mul_vec_gf32_planes(a0, a1, a2, a3, b0, b1, b2, b3, tbl_alpha, tbl_alpha2, red_lo,
                                  red_hi, mask_0f);
-        vst4q_u8(reinterpret_cast<uint8_t*>(dst + i), va);
+        neon_store_interleave_u32(reinterpret_cast<uint8_t*>(dst + i), a0, a1, a2, a3);
     }
     const size_t rem = n - i;
     if (rem > 0u) {
@@ -7601,13 +7708,12 @@ void neon_mul_vec_gf32(uint32_t* dst, const uint32_t* a, const uint32_t* b, size
         alignas(16) uint32_t tb[16]{};
         std::memcpy(ta, a + i, rem * sizeof(uint32_t));
         std::memcpy(tb, b + i, rem * sizeof(uint32_t));
-        uint8x16x4_t va = vld4q_u8(reinterpret_cast<const uint8_t*>(ta));
-        const uint8x16x4_t vb = vld4q_u8(reinterpret_cast<const uint8_t*>(tb));
-        neon_mul_vec_gf32_planes(va.val[kNeU32B0], va.val[kNeU32B1], va.val[kNeU32B2],
-                                 va.val[kNeU32B3], vb.val[kNeU32B0], vb.val[kNeU32B1],
-                                 vb.val[kNeU32B2], vb.val[kNeU32B3], tbl_alpha, tbl_alpha2, red_lo,
+        uint8x16_t a0, a1, a2, a3, b0, b1, b2, b3;
+        neon_load_deinterleave_u32(reinterpret_cast<const uint8_t*>(ta), a0, a1, a2, a3);
+        neon_load_deinterleave_u32(reinterpret_cast<const uint8_t*>(tb), b0, b1, b2, b3);
+        neon_mul_vec_gf32_planes(a0, a1, a2, a3, b0, b1, b2, b3, tbl_alpha, tbl_alpha2, red_lo,
                                  red_hi, mask_0f);
-        vst4q_u8(reinterpret_cast<uint8_t*>(ta), va);
+        neon_store_interleave_u32(reinterpret_cast<uint8_t*>(ta), a0, a1, a2, a3);
         std::memcpy(dst + i, ta, rem * sizeof(uint32_t));
     }
 }
@@ -7705,25 +7811,25 @@ CHEETAH_NOINLINE void neon_lch1d_large_stage(uint16_t* data,
         const NeonTw16Tbl tt = neon_load_tw16(tbl_base, make_local_tw16(tw));
         if (!inverse) {
             for (size_t off = 0u; off < half_bytes; off += 32u) {
-                uint8x16x2_t vx = vld2q_u8(xp + off);
-                uint8x16x2_t vy = vld2q_u8(yp + off);
-                neon_gf16_mac_hoisted(vx.val[kNeU16Lo], vx.val[kNeU16Hi], vy.val[kNeU16Lo],
-                                      vy.val[kNeU16Hi], tt, mask_0f);
-                vy.val[kNeU16Lo] = veorq_u8(vy.val[kNeU16Lo], vx.val[kNeU16Lo]);
-                vy.val[kNeU16Hi] = veorq_u8(vy.val[kNeU16Hi], vx.val[kNeU16Hi]);
-                vst2q_u8(xp + off, vx);
-                vst2q_u8(yp + off, vy);
+                uint8x16_t x0, x1, y0, y1;
+                neon_load_deinterleave_u16(xp + off, x0, x1);
+                neon_load_deinterleave_u16(yp + off, y0, y1);
+                neon_gf16_mac_hoisted(x0, x1, y0, y1, tt, mask_0f);
+                y0 = veorq_u8(y0, x0);
+                y1 = veorq_u8(y1, x1);
+                neon_store_interleave_u16(xp + off, x0, x1);
+                neon_store_interleave_u16(yp + off, y0, y1);
             }
         } else {
             for (size_t off = 0u; off < half_bytes; off += 32u) {
-                uint8x16x2_t vx = vld2q_u8(xp + off);
-                uint8x16x2_t vy = vld2q_u8(yp + off);
-                vy.val[kNeU16Lo] = veorq_u8(vy.val[kNeU16Lo], vx.val[kNeU16Lo]);
-                vy.val[kNeU16Hi] = veorq_u8(vy.val[kNeU16Hi], vx.val[kNeU16Hi]);
-                vst2q_u8(yp + off, vy);
-                neon_gf16_mac_hoisted(vx.val[kNeU16Lo], vx.val[kNeU16Hi], vy.val[kNeU16Lo],
-                                      vy.val[kNeU16Hi], tt, mask_0f);
-                vst2q_u8(xp + off, vx);
+                uint8x16_t x0, x1, y0_in, y1_in;
+                neon_load_deinterleave_u16(xp + off, x0, x1);
+                neon_load_deinterleave_u16(yp + off, y0_in, y1_in);
+                const uint8x16_t y0 = veorq_u8(y0_in, x0);
+                const uint8x16_t y1 = veorq_u8(y1_in, x1);
+                neon_store_interleave_u16(yp + off, y0, y1);
+                neon_gf16_mac_hoisted(x0, x1, y0, y1, tt, mask_0f);
+                neon_store_interleave_u16(xp + off, x0, x1);
             }
         }
     }
@@ -7750,27 +7856,32 @@ CHEETAH_NOINLINE void neon_lch1d_small_stages(uint16_t* data,
             }
         }
         uint8_t* p = reinterpret_cast<uint8_t*>(data + (static_cast<size_t>(k) << 4u));
-        uint8x16x2_t v = vld2q_u8(p);
+        uint8x16_t v0, v1;
+        neon_load_deinterleave_u16(p, v0, v1);
         if (!inverse) {
-            neon_lch1d_small_fwd_stage<3u>(v.val[kNeU16Lo], v.val[kNeU16Hi], wb[3], red_lo, red_hi,
-                                           mask_0f);
-            neon_lch1d_small_fwd_stage<2u>(v.val[kNeU16Lo], v.val[kNeU16Hi], wb[2], red_lo, red_hi,
-                                           mask_0f);
-            neon_lch1d_small_fwd_stage<1u>(v.val[kNeU16Lo], v.val[kNeU16Hi], wb[1], red_lo, red_hi,
-                                           mask_0f);
-            neon_lch1d_small_fwd_stage<0u>(v.val[kNeU16Lo], v.val[kNeU16Hi], wb[0], red_lo, red_hi,
-                                           mask_0f);
+            neon_lch1d_small_fwd_stage<3u>(v0, v1, wb[3], red_lo, red_hi, mask_0f);
+            NEON_PIN_VEC(v0);
+            NEON_PIN_VEC(v1);
+            neon_lch1d_small_fwd_stage<2u>(v0, v1, wb[2], red_lo, red_hi, mask_0f);
+            NEON_PIN_VEC(v0);
+            NEON_PIN_VEC(v1);
+            neon_lch1d_small_fwd_stage<1u>(v0, v1, wb[1], red_lo, red_hi, mask_0f);
+            NEON_PIN_VEC(v0);
+            NEON_PIN_VEC(v1);
+            neon_lch1d_small_fwd_stage<0u>(v0, v1, wb[0], red_lo, red_hi, mask_0f);
         } else {
-            neon_lch1d_small_inv_stage<0u>(v.val[kNeU16Lo], v.val[kNeU16Hi], wb[0], red_lo, red_hi,
-                                           mask_0f);
-            neon_lch1d_small_inv_stage<1u>(v.val[kNeU16Lo], v.val[kNeU16Hi], wb[1], red_lo, red_hi,
-                                           mask_0f);
-            neon_lch1d_small_inv_stage<2u>(v.val[kNeU16Lo], v.val[kNeU16Hi], wb[2], red_lo, red_hi,
-                                           mask_0f);
-            neon_lch1d_small_inv_stage<3u>(v.val[kNeU16Lo], v.val[kNeU16Hi], wb[3], red_lo, red_hi,
-                                           mask_0f);
+            neon_lch1d_small_inv_stage<0u>(v0, v1, wb[0], red_lo, red_hi, mask_0f);
+            NEON_PIN_VEC(v0);
+            NEON_PIN_VEC(v1);
+            neon_lch1d_small_inv_stage<1u>(v0, v1, wb[1], red_lo, red_hi, mask_0f);
+            NEON_PIN_VEC(v0);
+            NEON_PIN_VEC(v1);
+            neon_lch1d_small_inv_stage<2u>(v0, v1, wb[2], red_lo, red_hi, mask_0f);
+            NEON_PIN_VEC(v0);
+            NEON_PIN_VEC(v1);
+            neon_lch1d_small_inv_stage<3u>(v0, v1, wb[3], red_lo, red_hi, mask_0f);
         }
-        vst2q_u8(p, v);
+        neon_store_interleave_u16(p, v0, v1);
     }
 }
 
@@ -7786,21 +7897,19 @@ void neon_lch_fft_1d_gf16(uint16_t* data, uint32_t log_n, uint16_t shift) noexce
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         alignas(16) uint16_t pad[16]{};
         std::memcpy(pad, data, static_cast<size_t>(n) * sizeof(uint16_t));
-        uint8x16x2_t v = vld2q_u8(reinterpret_cast<const uint8_t*>(pad));
+        uint8x16_t v0, v1;
+        neon_load_deinterleave_u16(reinterpret_cast<const uint8_t*>(pad), v0, v1);
         if (log_n >= 3u) {
-            neon_lch1d_small_fwd_stage<2u>(v.val[kNeU16Lo], v.val[kNeU16Hi],
-                                           static_cast<uint16_t>(eval_s_32(2u, shift)), red_lo,
-                                           red_hi, mask_0f);
+            neon_lch1d_small_fwd_stage<2u>(v0, v1, static_cast<uint16_t>(eval_s_32(2u, shift)),
+                                           red_lo, red_hi, mask_0f);
         }
         if (log_n >= 2u) {
-            neon_lch1d_small_fwd_stage<1u>(v.val[kNeU16Lo], v.val[kNeU16Hi],
-                                           static_cast<uint16_t>(eval_s_32(1u, shift)), red_lo,
-                                           red_hi, mask_0f);
+            neon_lch1d_small_fwd_stage<1u>(v0, v1, static_cast<uint16_t>(eval_s_32(1u, shift)),
+                                           red_lo, red_hi, mask_0f);
         }
-        neon_lch1d_small_fwd_stage<0u>(v.val[kNeU16Lo], v.val[kNeU16Hi],
-                                       static_cast<uint16_t>(eval_s_32(0u, shift)), red_lo, red_hi,
-                                       mask_0f);
-        vst2q_u8(reinterpret_cast<uint8_t*>(pad), v);
+        neon_lch1d_small_fwd_stage<0u>(v0, v1, static_cast<uint16_t>(eval_s_32(0u, shift)), red_lo,
+                                       red_hi, mask_0f);
+        neon_store_interleave_u16(reinterpret_cast<uint8_t*>(pad), v0, v1);
         std::memcpy(data, pad, static_cast<size_t>(n) * sizeof(uint16_t));
         return;
     }
@@ -7822,21 +7931,19 @@ void neon_lch_ifft_1d_gf16(uint16_t* data, uint32_t log_n, uint16_t shift) noexc
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         alignas(16) uint16_t pad[16]{};
         std::memcpy(pad, data, static_cast<size_t>(n) * sizeof(uint16_t));
-        uint8x16x2_t v = vld2q_u8(reinterpret_cast<const uint8_t*>(pad));
-        neon_lch1d_small_inv_stage<0u>(v.val[kNeU16Lo], v.val[kNeU16Hi],
-                                       static_cast<uint16_t>(eval_s_32(0u, shift)), red_lo, red_hi,
-                                       mask_0f);
+        uint8x16_t v0, v1;
+        neon_load_deinterleave_u16(reinterpret_cast<const uint8_t*>(pad), v0, v1);
+        neon_lch1d_small_inv_stage<0u>(v0, v1, static_cast<uint16_t>(eval_s_32(0u, shift)), red_lo,
+                                       red_hi, mask_0f);
         if (log_n >= 2u) {
-            neon_lch1d_small_inv_stage<1u>(v.val[kNeU16Lo], v.val[kNeU16Hi],
-                                           static_cast<uint16_t>(eval_s_32(1u, shift)), red_lo,
-                                           red_hi, mask_0f);
+            neon_lch1d_small_inv_stage<1u>(v0, v1, static_cast<uint16_t>(eval_s_32(1u, shift)),
+                                           red_lo, red_hi, mask_0f);
         }
         if (log_n >= 3u) {
-            neon_lch1d_small_inv_stage<2u>(v.val[kNeU16Lo], v.val[kNeU16Hi],
-                                           static_cast<uint16_t>(eval_s_32(2u, shift)), red_lo,
-                                           red_hi, mask_0f);
+            neon_lch1d_small_inv_stage<2u>(v0, v1, static_cast<uint16_t>(eval_s_32(2u, shift)),
+                                           red_lo, red_hi, mask_0f);
         }
-        vst2q_u8(reinterpret_cast<uint8_t*>(pad), v);
+        neon_store_interleave_u16(reinterpret_cast<uint8_t*>(pad), v0, v1);
         std::memcpy(data, pad, static_cast<size_t>(n) * sizeof(uint16_t));
         return;
     }
@@ -8980,6 +9087,7 @@ static_assert(kNeonKernelTable.batch_inv_gf16 != &detail::scalar_batch_inv_gf16 
                   kNeonKernelTable.mac4_dual_rows_gf32 != &detail::scalar_mac4_dual_rows_gf32,
               "kNeonKernelTable must bind native ARM64 NEON SIMD across all 51 slots");
 
+}  // namespace SERVAL_NEON_INTERNAL_NS
 }  // namespace
 
 namespace detail {

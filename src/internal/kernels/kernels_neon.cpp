@@ -30,7 +30,9 @@
 
 #define SERVAL_NEON_KERNEL_NAME "NEON"
 #define SERVAL_NEON_GET_KERNELS_FN get_kernels_neon
+#define SERVAL_NEON_INTERNAL_NS neon_v80
 #include "kernels/kernels_neon_impl.hpp"
+#undef SERVAL_NEON_INTERNAL_NS
 #undef SERVAL_NEON_GET_KERNELS_FN
 #undef SERVAL_NEON_KERNEL_NAME
 

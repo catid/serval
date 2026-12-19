@@ -126,6 +126,17 @@ fn main() {
     for rel in baseline_sources {
         println!("cargo:rerun-if-changed={}", root.join(rel).display());
     }
+    for rel in [
+        "src/internal/kernels/kernels_neon_impl.hpp",
+        "src/internal/v2_stream/v2_stream_arm64_impl.hpp",
+        "src/internal/v2_stream/v2_stream_nibble_impl.hpp",
+        "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp",
+    ] {
+        let p = root.join(rel);
+        if p.is_file() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

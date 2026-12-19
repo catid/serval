@@ -68,9 +68,21 @@ static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
 # define SERVAL_V2_SLOT_AVX512_GFNI(FN) SERVAL_V2_SLOT_AVX2_GFNI(FN)
 #endif
 
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+# define SERVAL_V2_RESOLVE_SHA3_FASTPATH(FN, ISA)                                 \
+    do {                                                                          \
+        if ((ISA) == serval::IsaLevel::Neon && serval::detail::arm64_has_sha3()) { \
+            return &FN##_neon_sha3;                                               \
+        }                                                                         \
+    } while (false)
+#else
+# define SERVAL_V2_RESOLVE_SHA3_FASTPATH(FN, ISA) ((void)0)
+#endif
+
 #define SERVAL_V2_RESOLVE_FN(FN)                                                    \
     static inline decltype(&FN##_scalar) resolve_##FN(serval::IsaLevel isa) noexcept { \
         using Fn = decltype(&FN##_scalar);                                          \
+        SERVAL_V2_RESOLVE_SHA3_FASTPATH(FN, isa);                                   \
         static constexpr Fn kTable[8] = {                                           \
             SERVAL_V2_SLOT_SCALAR(FN),                                              \
             SERVAL_V2_SLOT_NEON(FN),                                                \

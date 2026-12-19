@@ -97,7 +97,7 @@ if(CHEETAH_RATELESS_ARCH_ARM64)
             src/internal/v2_stream/v2_stream_neon.cpp
         )
     endif()
-    if(_cr_has_arm64_sha3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_neon_sha3.cpp")
+    if(_cr_enable_arm64_sha3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_neon_sha3.cpp")
         cheetah_rateless_add_sources(ISA NEON_SHA3
             src/internal/v2_stream/v2_stream_neon_sha3.cpp
         )
@@ -149,7 +149,7 @@ if(CHEETAH_RATELESS_BUILD_TESTS AND BUILD_TESTING AND
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/kernels/kernels_neon.cpp")
             target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_NEON_KERNELS=1)
         endif()
-        if(_cr_has_arm64_sha3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_neon_sha3.cpp")
+        if(_cr_enable_arm64_sha3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/v2_stream/v2_stream_neon_sha3.cpp")
             target_compile_definitions(test_serval_v2_stream PRIVATE CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS=1)
         endif()
     endif()

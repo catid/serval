@@ -31,9 +31,11 @@
 #endif
 
 namespace {
+inline namespace v2_neon_v80 {
 
 #include "internal/v2_stream/v2_stream_arm64_impl.hpp"
 
+}  // namespace v2_neon_v80
 }  // namespace
 
 namespace serval::v2::stream {

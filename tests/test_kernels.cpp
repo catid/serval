@@ -2710,7 +2710,10 @@ void test_elementwise_1d_kernels(const std::vector<const KernelTable*>& kernels)
     for (uint32_t i = 65536u; i < all16.size(); ++i) all16[i] = static_cast<uint16_t>(rng.next16());
     std::vector<uint16_t> inv16_ref(65536u);
     for (uint32_t i = 0u; i < 65536u; ++i) inv16_ref[i] = gf16_inv(static_cast<uint16_t>(i));
-    const size_t tails16[] = {0u, 1u, 2u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 129u, 65536u};
+    const size_t tails16[] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u,
+        31u, 32u, 33u, 63u, 64u, 65u, 129u, 65536u,
+    };
     for (const KernelTable* kt : kernels) {
         CHECK(kt->batch_inv_gf16 != nullptr && kt->batch_inv_gf32 != nullptr);
         CHECK(kt->lch_fft_1d_gf16 != nullptr && kt->lch_ifft_1d_gf16 != nullptr);
@@ -2736,6 +2739,18 @@ void test_elementwise_1d_kernels(const std::vector<const KernelTable*>& kernels)
                 }
             }
         }
+        // Exact-sized heap buffers for n = 1..17 with mixed zero & non-zero lanes (ASan over-read check).
+        for (size_t n = 1u; n <= 17u; ++n) {
+            auto exact_in = std::make_unique<uint16_t[]>(n);
+            auto exact_out = std::make_unique<uint16_t[]>(n);
+            for (size_t i = 0u; i < n; ++i) {
+                exact_in[i] = ((i & 2u) == 0u) ? 0u : static_cast<uint16_t>((rng.next16() | 1u));
+            }
+            kt->batch_inv_gf16(exact_in.get(), exact_out.get(), n);
+            for (size_t i = 0u; i < n; ++i) {
+                CHECK(exact_out[i] == inv16_ref[exact_in[i]]);
+            }
+        }
     }
     // (2) batch_inv_gf32: random + subfield / imaginary / diagonal / zero / unit edge values.
     const size_t n32 = 4099u;
@@ -2759,7 +2774,10 @@ void test_elementwise_1d_kernels(const std::vector<const KernelTable*>& kernels)
         inv32_ref[i] = gf32_inv(in32[i]);
         CHECK(in32[i] == 0u || gf32_mul(in32[i], inv32_ref[i]) == 1u);
     }
-    const size_t tails32[] = {0u, 1u, 2u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 129u, 4096u, 4098u};
+    const size_t tails32[] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u,
+        31u, 32u, 33u, 63u, 64u, 65u, 129u, 4096u, 4098u,
+    };
     for (const KernelTable* kt : kernels) {
         for (size_t n : tails32) {
             std::vector<uint32_t> out(n32 + 4u, 0xDEADBEEFu);
@@ -2773,6 +2791,17 @@ void test_elementwise_1d_kernels(const std::vector<const KernelTable*>& kernels)
             for (size_t i = 0u; i < n32; ++i) {
                 const bool in_range = (i >= 1u && i < 1u + n);
                 CHECK(inplace[i] == (in_range ? inv32_ref[i] : in32[i]));
+            }
+        }
+        for (size_t n = 1u; n <= 17u; ++n) {
+            auto exact_in = std::make_unique<uint32_t[]>(n);
+            auto exact_out = std::make_unique<uint32_t[]>(n);
+            for (size_t i = 0u; i < n; ++i) {
+                exact_in[i] = ((i & 1u) == 0u) ? 0u : (rng.next32() | 1u);
+            }
+            kt->batch_inv_gf32(exact_in.get(), exact_out.get(), n);
+            for (size_t i = 0u; i < n; ++i) {
+                CHECK(exact_out[i] == gf32_inv(exact_in[i]));
             }
         }
     }
