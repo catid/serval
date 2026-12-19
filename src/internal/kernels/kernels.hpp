@@ -922,14 +922,21 @@ inline constexpr size_t kKernelTableSlotCount = 51u;
 
 namespace detail {
 
+// Declare all 36 core `detail::scalar_<slot>` entry points directly from their
+// exact `KernelTable` member function-pointer types so compile-time cross-slot
+// scalar classification covers all 51 slots (36 core + 15 extended).
+#define SERVAL_DETAIL_DECL_CORE_SCALAR_FN(slot) \
+    std::remove_pointer_t<decltype(KernelTable::slot)> scalar_##slot;
+SERVAL_KERNEL_TABLE_FOR_EACH_CORE_SLOT(SERVAL_DETAIL_DECL_CORE_SCALAR_FN)
+#undef SERVAL_DETAIL_DECL_CORE_SCALAR_FN
+
 #define SERVAL_DETAIL_KT_BIND(slot) , bind_##slot
 #define SERVAL_DETAIL_KT_ADDR_EQ(slot) && (&bind_##slot == &kt.slot)
 #define SERVAL_DETAIL_KT_COUNT(slot) + size_t{1u}
-#define SERVAL_DETAIL_KT_CORE_NONNULL(slot) && (kt.slot != nullptr)
-// Short-circuit `== &detail::scalar_<slot>` before `!= nullptr` so GCC 13 under
-// `-fsanitize=undefined` (which rejects `extern_fn != nullptr` in constant evaluation)
-// accepts explicit scalar bindings while still rejecting nullptr or omitted slots.
-#define SERVAL_DETAIL_KT_EXT_NONNULL(slot) \
+// Short-circuit `== &detail::scalar_<slot>` before `!= nullptr` across all 51 slots so
+// GCC 13 under `-fsanitize=undefined` (which rejects `extern_fn != nullptr` in constant
+// evaluation) accepts explicit scalar bindings while still rejecting nullptr/omitted slots.
+#define SERVAL_DETAIL_KT_SLOT_NONNULL(slot) \
     && ((kt.slot == &detail::scalar_##slot) || (kt.slot != nullptr))
 
 consteval bool verify_kernel_table_manifest() noexcept {
@@ -945,24 +952,23 @@ consteval bool verify_kernel_table_manifest() noexcept {
 // matches ANY of the 51 `detail::scalar_*` entry points across the entire manifest.
 // Checking `fn == own_scalar` first short-circuits legitimate scalar-backed slots so
 // GCC 13 `-fsanitize=undefined` never evaluates `extern_scalar_a == extern_scalar_b`
-// on valid tables, while cross-slot scalar substitution (`kt.slot_a = &detail::scalar_slot_b`)
-// sets `cross_slot = true` (or fails GCC UBSan constant evaluation) and fails compilation.
+// on valid tables, while ANY cross-slot scalar substitution (`kt.slot_a = &detail::scalar_slot_b`,
+// including core-to-core, ext-to-ext, or core-to-ext) sets `cross_slot = true` and fails compilation.
 template <typename FnPtr>
-consteval bool slot_matches_any_ext_scalar_ce(FnPtr fn,
-                                              FnPtr own_ext_scalar,
-                                              bool has_own_ext,
-                                              bool& cross_slot) noexcept {
-    if (has_own_ext && fn == own_ext_scalar) {
+consteval bool slot_matches_any_scalar_ce(FnPtr fn,
+                                          FnPtr own_scalar,
+                                          bool& cross_slot) noexcept {
+    if (fn == own_scalar) {
         return true;
     }
-#define SERVAL_DETAIL_MATCH_ANY_SCALAR_CE(cand)                                       \
-    if constexpr (std::is_same_v<FnPtr, decltype(&detail::scalar_##cand)>) {          \
-        if ((!has_own_ext || fn != own_ext_scalar) && fn == &detail::scalar_##cand) { \
-            cross_slot = true;                                                        \
-            return true;                                                              \
-        }                                                                             \
+#define SERVAL_DETAIL_MATCH_ANY_SCALAR_CE(cand)                                \
+    if constexpr (std::is_same_v<FnPtr, decltype(&detail::scalar_##cand)>) {   \
+        if (fn != own_scalar && fn == &detail::scalar_##cand) {                \
+            cross_slot = true;                                                 \
+            return true;                                                       \
+        }                                                                      \
     }
-    SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_MATCH_ANY_SCALAR_CE)
+    SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_DETAIL_MATCH_ANY_SCALAR_CE)
 #undef SERVAL_DETAIL_MATCH_ANY_SCALAR_CE
     return false;
 }
@@ -983,20 +989,12 @@ constexpr bool is_any_scalar_table_fn(const KernelTable& scalar_kt, FnPtr fn) no
 consteval size_t kernel_table_any_scalar_slot_count(const KernelTable& kt) noexcept {
     bool cross_slot = false;
     size_t count = 0u;
-#define SERVAL_DETAIL_ACCUM_CORE_SCALAR_SLOT(slot)                                        \
-    if (slot_matches_any_ext_scalar_ce(kt.slot, static_cast<decltype(kt.slot)>(nullptr),  \
-                                       false, cross_slot)) {                              \
-        ++count;                                                                          \
+#define SERVAL_DETAIL_ACCUM_ANY_SCALAR_SLOT(slot)                                  \
+    if (slot_matches_any_scalar_ce(kt.slot, &detail::scalar_##slot, cross_slot)) { \
+        ++count;                                                                   \
     }
-#define SERVAL_DETAIL_ACCUM_EXT_SCALAR_SLOT(slot)                                         \
-    if (slot_matches_any_ext_scalar_ce(kt.slot, &detail::scalar_##slot,                   \
-                                       true, cross_slot)) {                               \
-        ++count;                                                                          \
-    }
-    SERVAL_KERNEL_TABLE_FOR_EACH_CORE_SLOT(SERVAL_DETAIL_ACCUM_CORE_SCALAR_SLOT)
-    SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_ACCUM_EXT_SCALAR_SLOT)
-#undef SERVAL_DETAIL_ACCUM_CORE_SCALAR_SLOT
-#undef SERVAL_DETAIL_ACCUM_EXT_SCALAR_SLOT
+    SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_DETAIL_ACCUM_ANY_SCALAR_SLOT)
+#undef SERVAL_DETAIL_ACCUM_ANY_SCALAR_SLOT
     return cross_slot ? (kKernelTableSlotCount + 1u) : count;
 }
 
@@ -1005,8 +1003,7 @@ consteval bool kernel_table_no_cross_slot_scalar(const KernelTable& kt) noexcept
 }
 
 consteval bool kernel_table_slots_complete(const KernelTable& kt) noexcept {
-    return (kt.name != nullptr) SERVAL_KERNEL_TABLE_FOR_EACH_CORE_SLOT(SERVAL_DETAIL_KT_CORE_NONNULL)
-        SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_KT_EXT_NONNULL)
+    return (kt.name != nullptr) SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_DETAIL_KT_SLOT_NONNULL)
         && kernel_table_no_cross_slot_scalar(kt);
 }
 
@@ -1017,8 +1014,7 @@ consteval size_t kernel_table_ext_scalar_slot_count(const KernelTable& kt) noexc
 #undef SERVAL_DETAIL_KT_BIND
 #undef SERVAL_DETAIL_KT_ADDR_EQ
 #undef SERVAL_DETAIL_KT_COUNT
-#undef SERVAL_DETAIL_KT_CORE_NONNULL
-#undef SERVAL_DETAIL_KT_EXT_NONNULL
+#undef SERVAL_DETAIL_KT_SLOT_NONNULL
 
 static_assert(std::is_standard_layout_v<KernelTable>,
               "KernelTable must remain a standard-layout POD struct");

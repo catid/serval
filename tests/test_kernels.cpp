@@ -2937,17 +2937,27 @@ void verify_phase4b_dispatch_slots(const std::vector<const KernelTable*>& kernel
     // scalar entry point and rejected by both consteval and runtime classifiers.
     {
 #if !defined(__GNUC__) || defined(__clang__)
-        constexpr auto verify_cross_slot_rejected_ce = []() consteval {
-            bool cross = false;
-            const bool own_ok = detail::slot_matches_any_ext_scalar_ce(
-                &detail::scalar_lch_fft_1d_gf16, &detail::scalar_lch_fft_1d_gf16, true, cross) && !cross;
-            bool cross_bad = false;
-            const bool sub_caught = detail::slot_matches_any_ext_scalar_ce(
-                &detail::scalar_lch_ifft_1d_gf16, &detail::scalar_lch_fft_1d_gf16, true, cross_bad) && cross_bad;
-            return own_ok && sub_caught;
+#define SERVAL_TEST_BIND_SCALAR_SLOT_CE(slot) , &detail::scalar_##slot
+        constexpr KernelTable kFullScalarManifestCe{
+            IsaLevel::Scalar, "Scalar" SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_TEST_BIND_SCALAR_SLOT_CE)};
+#undef SERVAL_TEST_BIND_SCALAR_SLOT_CE
+        static_assert(detail::kernel_table_slots_complete(kFullScalarManifestCe),
+                      "Full 51-slot scalar manifest must pass kernel_table_slots_complete");
+        static_assert(detail::kernel_table_any_scalar_slot_count(kFullScalarManifestCe) ==
+                          kKernelTableSlotCount,
+                      "Full 51-slot scalar manifest must count all 51 scalar slots");
+        constexpr auto verify_cross_slot_rejected_ce = [](KernelTable base) consteval {
+            KernelTable bad_core = base;
+            bad_core.bfly_r2_fwd_gf8 = bad_core.bfly_r2_inv_gf8;
+            KernelTable bad_ext = base;
+            bad_ext.lch_fft_1d_gf16 = bad_ext.lch_ifft_1d_gf16;
+            return !detail::kernel_table_slots_complete(bad_core) &&
+                   !detail::kernel_table_no_cross_slot_scalar(bad_core) &&
+                   !detail::kernel_table_slots_complete(bad_ext) &&
+                   !detail::kernel_table_no_cross_slot_scalar(bad_ext);
         };
-        static_assert(verify_cross_slot_rejected_ce(),
-                      "Cross-slot scalar function pointer substitution must fail consteval validation");
+        static_assert(verify_cross_slot_rejected_ce(kFullScalarManifestCe),
+                      "Both core and ext cross-slot scalar substitutions must fail full-table consteval validation");
 #endif
         KernelTable mutated = scalar;
         mutated.isa = IsaLevel::Avx2;

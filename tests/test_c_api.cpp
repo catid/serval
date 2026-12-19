@@ -6,6 +6,7 @@
 // standard library (+ OS guard-page primitives for zero-OOB verification).
 
 #include "serval/serval_c.h"
+#include "cheetah_rateless/stream.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -4018,6 +4019,35 @@ void test_wave_c4_abi_and_perf_fixes() {
                 REQUIRE(serval_stream_decoder_add_source_packet(
                             sdec.get(), q, src.data() + q * scfg.packet_bytes, scfg.packet_bytes) ==
                         SERVAL_STATUS_OK);
+            }
+
+            // P1-A boundary proof: chunk stepper never wraps 32-bit base_i when count >= 0xFFFFFF01u.
+            {
+                constexpr auto check_high_u32_batch = [](uint32_t high_cnt, uint32_t cap,
+                                                         uint32_t expect_last_base,
+                                                         uint32_t expect_last_take) constexpr -> bool {
+                    uint64_t cur = 0xFFFFFE00ULL; // jump directly to final two chunks
+                    uint32_t b0 = 0u, t0 = 0u, b1 = 0u, t1 = 0u, b2 = 0u, t2 = 0u;
+                    if (!serval::detail::next_repair_batch_chunk(cur, high_cnt, cap, b0, t0)) return false;
+                    if (b0 != 0xFFFFFE00u || t0 != 256u) return false;
+                    if (!serval::detail::next_repair_batch_chunk(cur, high_cnt, cap, b1, t1)) return false;
+                    if (b1 != expect_last_base || t1 != expect_last_take) return false;
+                    if (serval::detail::next_repair_batch_chunk(cur, high_cnt, cap, b2, t2)) return false;
+                    return cur == static_cast<uint64_t>(high_cnt) && b2 == 0u && t2 == 0u;
+                };
+                static_assert(check_high_u32_batch(0xFFFFFF01u, 256u, 0xFFFFFF00u, 1u));
+                static_assert(check_high_u32_batch(0xFFFFFFFFu, 256u, 0xFFFFFF00u, 255u));
+                CHECK(check_high_u32_batch(0xFFFFFF01u, 256u, 0xFFFFFF00u, 1u));
+                CHECK(check_high_u32_batch(0xFFFFFFFFu, 256u, 256u * 0xFFFFFFu, 255u));
+
+                uint64_t full_cur = 0u;
+                uint64_t total_emitted = 0u;
+                uint32_t steps = 0u, bi = 0u, tk = 0u;
+                while (serval::detail::next_repair_batch_chunk(full_cur, 513u, 256u, bi, tk)) {
+                    total_emitted += tk;
+                    ++steps;
+                }
+                CHECK(steps == 3u && total_emitted == 513u && full_cur == 513u);
             }
 
             constexpr uint32_t kMaxBatchTest = 513u;

@@ -489,6 +489,15 @@ if(CHEETAH_RATELESS_ARCH_X86_64)
         if(CHEETAH_RATELESS_TUNE_FLAG)
             list(APPEND CHEETAH_RATELESS_AVX512_GFNI_FLAGS "${CHEETAH_RATELESS_TUNE_FLAG}")
         endif()
+        # Upstream Clang < 19 (LLVM 18) runtime-unrolls already-vectorized SIMD intrinsic loops by 8x
+        # (+7x remainder chain = 15 copies), inflating .text by +1.57 MB past the 4.60 MB budget.
+        # Suppressing only runtime loop unrolling preserves compile-time SROA small-loop full unrolling
+        # while keeping GCC and Clang >= 19 bit-identical.
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "19.0")
+            foreach(_cr_isa SSSE3 AVX128 AVX2 AVX2_GFNI AVX512 AVX512_GFNI)
+                list(APPEND CHEETAH_RATELESS_${_cr_isa}_FLAGS -mllvm -unroll-runtime=false)
+            endforeach()
+        endif()
         if(MSVC)
             # clang-cl: forward every GNU-style SIMD leaf option through /clang: (no /arch at all).
             # (BASELINE was already wrapped by _cr_compute_baseline_flags above.)

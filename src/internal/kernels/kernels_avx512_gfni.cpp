@@ -737,6 +737,7 @@ CHEETAH_FORCE_INLINE void gf32_mac_streamed_zmm(__m512i& x0,
 // Dual streamed GF(2^32) MAC sharing one tw: (xa += w*ya, xb += w*yb). Each of the 9 twiddle bytes is
 // broadcast once (vgf2p8mulb has no embedded-broadcast form) and reused for both row pairs:
 // 16 data + 3 broadcasts + <= 4 temps live, vs 2x the vpbroadcastb traffic of two separate MACs.
+template <Tw32Kind Kind = Tw32Kind::General>
 CHEETAH_FORCE_INLINE void gf32_mac_streamed_dual_zmm(__m512i& xa0, __m512i& xa1, __m512i& xa2,
                                                      __m512i& xa3, __m512i ya0, __m512i ya1,
                                                      __m512i ya2, __m512i ya3, __m512i& xb0,
@@ -744,8 +745,8 @@ CHEETAH_FORCE_INLINE void gf32_mac_streamed_dual_zmm(__m512i& xa0, __m512i& xa1,
                                                      __m512i yb0, __m512i yb1, __m512i yb2,
                                                      __m512i yb3, const Tw32Bytes* tw) noexcept {
     const uint8_t* tk = tw->k;
-    AVX512_ASM_BARRIER("+r"(tk));
-    {
+    if constexpr (Kind != Tw32Kind::ImaginaryV) {
+        AVX512_ASM_BARRIER("+r"(tk));
         const __m512i c0 = zmm_bcast8(tk[0]);
         const __m512i c1 = zmm_bcast8(tk[1]);
         const __m512i c2 = zmm_bcast8(tk[2]);
@@ -788,8 +789,8 @@ CHEETAH_FORCE_INLINE void gf32_mac_streamed_dual_zmm(__m512i& xa0, __m512i& xa1,
             xb1 = zmm_xor3(xb1, p0, p2);
         }
     }
-    AVX512_ASM_BARRIER("+r"(tk));
-    {
+    if constexpr (Kind != Tw32Kind::DiagonalV) {
+        AVX512_ASM_BARRIER("+r"(tk));
         const __m512i c6 = zmm_bcast8(tk[6]);
         const __m512i c7 = zmm_bcast8(tk[7]);
         const __m512i c8 = zmm_bcast8(tk[8]);
@@ -4830,7 +4831,7 @@ CHEETAH_NOINLINE void gf32_r2_inv_group(const PlaneSlab* slab,
 }
 
 // GFNI fused R4 PhiLCH32 forward vector kernel (shared by in-place and out-of-place groups).
-template <Tw32Kind K1>
+template <Tw32Kind K1, bool StreamWideV1 = false>
 CHEETAH_FORCE_INLINE void gfni_gf32_r4_fwd_vec(__m512i& r0_0, __m512i& r0_1, __m512i& r0_2,
                                                __m512i& r0_3, __m512i& r1_0, __m512i& r1_1,
                                                __m512i& r1_2, __m512i& r1_3, __m512i& r2_0,
@@ -4838,10 +4839,11 @@ CHEETAH_FORCE_INLINE void gfni_gf32_r4_fwd_vec(__m512i& r0_0, __m512i& r0_1, __m
                                                __m512i& r3_0, __m512i& r3_1, __m512i& r3_2,
                                                __m512i& r3_3, const Tw32Vec& v1,
                                                const Tw32Bytes* twl) noexcept {
-    if constexpr (K1 == Tw32Kind::General) {
-        // General: stream tw[0] (3 vpbroadcastb at a time, shared by both row pairs) instead of
-        // pinning 9 ZMMs (16 data + 9 hoisted + temps would exceed 32 ZMMs and spill).
-        gf32_mac_streamed_dual_zmm(r0_0, r0_1, r0_2, r0_3, r2_0, r2_1, r2_2, r2_3, r1_0, r1_1,
+    if constexpr (K1 == Tw32Kind::General ||
+                  (StreamWideV1 && (K1 == Tw32Kind::ImaginaryV || K1 == Tw32Kind::DiagonalV))) {
+        // Stream tw[0] (<= 3 vpbroadcastb live at a time, skipping zero blocks for ImaginaryV/DiagonalV)
+        // instead of pinning 6..9 ZMMs across 16 data ZMMs (0 ZMM spills across GCC & Clang).
+        gf32_mac_streamed_dual_zmm<K1>(r0_0, r0_1, r0_2, r0_3, r2_0, r2_1, r2_2, r2_3, r1_0, r1_1,
                                    r1_2, r1_3, r3_0, r3_1, r3_2, r3_3, &twl[0]);
         r2_0 = _mm512_xor_si512(r0_0, r2_0);
         r2_1 = _mm512_xor_si512(r0_1, r2_1);
@@ -4985,7 +4987,10 @@ CHEETAH_NOINLINE void gf32_r4_fwd_oop_group(const PlaneSlab* dst,
                                             const Tw32Bytes* tw,
                                             size_t sb,
                                             size_t len) noexcept {
-    const Tw32Vec v1 = bcast_tw32_kind<K1>(tw[0]);
+    constexpr bool kStreamWide =
+        (K1 == Tw32Kind::General || K1 == Tw32Kind::ImaginaryV || K1 == Tw32Kind::DiagonalV);
+    const __m512i z = _mm512_setzero_si512();
+    const Tw32Vec v1 = kStreamWide ? Tw32Vec{z, z, z, z, z, z, z, z, z} : bcast_tw32_kind<K1>(tw[0]);
     const size_t drs = dst->row_stride;
     const size_t srs = src->row_stride;
     const size_t dq1 = static_cast<size_t>(count) * drs;
@@ -5003,45 +5008,83 @@ CHEETAH_NOINLINE void gf32_r4_fwd_oop_group(const PlaneSlab* dst,
         uint8_t* d1 = dst->p[1] + static_cast<size_t>(j) * drs + sb;
         uint8_t* d2 = dst->p[2] + static_cast<size_t>(j) * drs + sb;
         uint8_t* d3 = dst->p[3] + static_cast<size_t>(j) * drs + sb;
-        for (size_t off = 0u; off <= len; off += 64u) {
-            const bool full = off < full_len;
-            if (!full && tail == 0u) break;
-            const __mmask64 mm = full ? ~__mmask64{0u} : m;
-            __m512i r0_0 = _mm512_maskz_loadu_epi8(mm, s0 + off);
-            __m512i r0_1 = _mm512_maskz_loadu_epi8(mm, s1 + off);
-            __m512i r0_2 = _mm512_maskz_loadu_epi8(mm, s2 + off);
-            __m512i r0_3 = _mm512_maskz_loadu_epi8(mm, s3 + off);
-            __m512i r1_0 = _mm512_maskz_loadu_epi8(mm, s0 + sq1 + off);
-            __m512i r1_1 = _mm512_maskz_loadu_epi8(mm, s1 + sq1 + off);
-            __m512i r1_2 = _mm512_maskz_loadu_epi8(mm, s2 + sq1 + off);
-            __m512i r1_3 = _mm512_maskz_loadu_epi8(mm, s3 + sq1 + off);
-            __m512i r2_0 = _mm512_maskz_loadu_epi8(mm, s0 + 2u * sq1 + off);
-            __m512i r2_1 = _mm512_maskz_loadu_epi8(mm, s1 + 2u * sq1 + off);
-            __m512i r2_2 = _mm512_maskz_loadu_epi8(mm, s2 + 2u * sq1 + off);
-            __m512i r2_3 = _mm512_maskz_loadu_epi8(mm, s3 + 2u * sq1 + off);
-            __m512i r3_0 = _mm512_maskz_loadu_epi8(mm, s0 + 3u * sq1 + off);
-            __m512i r3_1 = _mm512_maskz_loadu_epi8(mm, s1 + 3u * sq1 + off);
-            __m512i r3_2 = _mm512_maskz_loadu_epi8(mm, s2 + 3u * sq1 + off);
-            __m512i r3_3 = _mm512_maskz_loadu_epi8(mm, s3 + 3u * sq1 + off);
-            AVX512_ASM_BARRIER("+r"(tw_loop));
-            gfni_gf32_r4_fwd_vec<K1>(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, r2_0, r2_1,
-                                     r2_2, r2_3, r3_0, r3_1, r3_2, r3_3, v1, tw_loop);
-            _mm512_mask_storeu_epi8(d0 + off, mm, r0_0);
-            _mm512_mask_storeu_epi8(d1 + off, mm, r0_1);
-            _mm512_mask_storeu_epi8(d2 + off, mm, r0_2);
-            _mm512_mask_storeu_epi8(d3 + off, mm, r0_3);
-            _mm512_mask_storeu_epi8(d0 + dq1 + off, mm, r1_0);
-            _mm512_mask_storeu_epi8(d1 + dq1 + off, mm, r1_1);
-            _mm512_mask_storeu_epi8(d2 + dq1 + off, mm, r1_2);
-            _mm512_mask_storeu_epi8(d3 + dq1 + off, mm, r1_3);
-            _mm512_mask_storeu_epi8(d0 + 2u * dq1 + off, mm, r2_0);
-            _mm512_mask_storeu_epi8(d1 + 2u * dq1 + off, mm, r2_1);
-            _mm512_mask_storeu_epi8(d2 + 2u * dq1 + off, mm, r2_2);
-            _mm512_mask_storeu_epi8(d3 + 2u * dq1 + off, mm, r2_3);
-            _mm512_mask_storeu_epi8(d0 + 3u * dq1 + off, mm, r3_0);
-            _mm512_mask_storeu_epi8(d1 + 3u * dq1 + off, mm, r3_1);
-            _mm512_mask_storeu_epi8(d2 + 3u * dq1 + off, mm, r3_2);
-            _mm512_mask_storeu_epi8(d3 + 3u * dq1 + off, mm, r3_3);
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+        for (size_t off = 0u; off < full_len; off += 64u) {
+            __m512i r0_0 = _mm512_loadu_si512(s0 + off);
+            __m512i r0_1 = _mm512_loadu_si512(s1 + off);
+            __m512i r0_2 = _mm512_loadu_si512(s2 + off);
+            __m512i r0_3 = _mm512_loadu_si512(s3 + off);
+            __m512i r1_0 = _mm512_loadu_si512(s0 + sq1 + off);
+            __m512i r1_1 = _mm512_loadu_si512(s1 + sq1 + off);
+            __m512i r1_2 = _mm512_loadu_si512(s2 + sq1 + off);
+            __m512i r1_3 = _mm512_loadu_si512(s3 + sq1 + off);
+            __m512i r2_0 = _mm512_loadu_si512(s0 + 2u * sq1 + off);
+            __m512i r2_1 = _mm512_loadu_si512(s1 + 2u * sq1 + off);
+            __m512i r2_2 = _mm512_loadu_si512(s2 + 2u * sq1 + off);
+            __m512i r2_3 = _mm512_loadu_si512(s3 + 2u * sq1 + off);
+            __m512i r3_0 = _mm512_loadu_si512(s0 + 3u * sq1 + off);
+            __m512i r3_1 = _mm512_loadu_si512(s1 + 3u * sq1 + off);
+            __m512i r3_2 = _mm512_loadu_si512(s2 + 3u * sq1 + off);
+            __m512i r3_3 = _mm512_loadu_si512(s3 + 3u * sq1 + off);
+            AVX512_ASM_BARRIER("+r"(s0), "+r"(s1), "+r"(s2), "+r"(s3), "+r"(tw_loop));
+            gfni_gf32_r4_fwd_vec<K1, true>(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, r2_0,
+                                           r2_1, r2_2, r2_3, r3_0, r3_1, r3_2, r3_3, v1, tw_loop);
+            _mm512_storeu_si512(d0 + off, r0_0);
+            _mm512_storeu_si512(d1 + off, r0_1);
+            _mm512_storeu_si512(d2 + off, r0_2);
+            _mm512_storeu_si512(d3 + off, r0_3);
+            _mm512_storeu_si512(d0 + dq1 + off, r1_0);
+            _mm512_storeu_si512(d1 + dq1 + off, r1_1);
+            _mm512_storeu_si512(d2 + dq1 + off, r1_2);
+            _mm512_storeu_si512(d3 + dq1 + off, r1_3);
+            _mm512_storeu_si512(d0 + 2u * dq1 + off, r2_0);
+            _mm512_storeu_si512(d1 + 2u * dq1 + off, r2_1);
+            _mm512_storeu_si512(d2 + 2u * dq1 + off, r2_2);
+            _mm512_storeu_si512(d3 + 2u * dq1 + off, r2_3);
+            _mm512_storeu_si512(d0 + 3u * dq1 + off, r3_0);
+            _mm512_storeu_si512(d1 + 3u * dq1 + off, r3_1);
+            _mm512_storeu_si512(d2 + 3u * dq1 + off, r3_2);
+            _mm512_storeu_si512(d3 + 3u * dq1 + off, r3_3);
+        }
+        if (tail > 0u) {
+            const size_t off = full_len;
+            __m512i r0_0 = _mm512_maskz_loadu_epi8(m, s0 + off);
+            __m512i r0_1 = _mm512_maskz_loadu_epi8(m, s1 + off);
+            __m512i r0_2 = _mm512_maskz_loadu_epi8(m, s2 + off);
+            __m512i r0_3 = _mm512_maskz_loadu_epi8(m, s3 + off);
+            __m512i r1_0 = _mm512_maskz_loadu_epi8(m, s0 + sq1 + off);
+            __m512i r1_1 = _mm512_maskz_loadu_epi8(m, s1 + sq1 + off);
+            __m512i r1_2 = _mm512_maskz_loadu_epi8(m, s2 + sq1 + off);
+            __m512i r1_3 = _mm512_maskz_loadu_epi8(m, s3 + sq1 + off);
+            __m512i r2_0 = _mm512_maskz_loadu_epi8(m, s0 + 2u * sq1 + off);
+            __m512i r2_1 = _mm512_maskz_loadu_epi8(m, s1 + 2u * sq1 + off);
+            __m512i r2_2 = _mm512_maskz_loadu_epi8(m, s2 + 2u * sq1 + off);
+            __m512i r2_3 = _mm512_maskz_loadu_epi8(m, s3 + 2u * sq1 + off);
+            __m512i r3_0 = _mm512_maskz_loadu_epi8(m, s0 + 3u * sq1 + off);
+            __m512i r3_1 = _mm512_maskz_loadu_epi8(m, s1 + 3u * sq1 + off);
+            __m512i r3_2 = _mm512_maskz_loadu_epi8(m, s2 + 3u * sq1 + off);
+            __m512i r3_3 = _mm512_maskz_loadu_epi8(m, s3 + 3u * sq1 + off);
+            AVX512_ASM_BARRIER("+r"(s0), "+r"(s1), "+r"(s2), "+r"(s3), "+r"(tw_loop));
+            gfni_gf32_r4_fwd_vec<K1, true>(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, r2_0,
+                                           r2_1, r2_2, r2_3, r3_0, r3_1, r3_2, r3_3, v1, tw_loop);
+            _mm512_mask_storeu_epi8(d0 + off, m, r0_0);
+            _mm512_mask_storeu_epi8(d1 + off, m, r0_1);
+            _mm512_mask_storeu_epi8(d2 + off, m, r0_2);
+            _mm512_mask_storeu_epi8(d3 + off, m, r0_3);
+            _mm512_mask_storeu_epi8(d0 + dq1 + off, m, r1_0);
+            _mm512_mask_storeu_epi8(d1 + dq1 + off, m, r1_1);
+            _mm512_mask_storeu_epi8(d2 + dq1 + off, m, r1_2);
+            _mm512_mask_storeu_epi8(d3 + dq1 + off, m, r1_3);
+            _mm512_mask_storeu_epi8(d0 + 2u * dq1 + off, m, r2_0);
+            _mm512_mask_storeu_epi8(d1 + 2u * dq1 + off, m, r2_1);
+            _mm512_mask_storeu_epi8(d2 + 2u * dq1 + off, m, r2_2);
+            _mm512_mask_storeu_epi8(d3 + 2u * dq1 + off, m, r2_3);
+            _mm512_mask_storeu_epi8(d0 + 3u * dq1 + off, m, r3_0);
+            _mm512_mask_storeu_epi8(d1 + 3u * dq1 + off, m, r3_1);
+            _mm512_mask_storeu_epi8(d2 + 3u * dq1 + off, m, r3_2);
+            _mm512_mask_storeu_epi8(d3 + 3u * dq1 + off, m, r3_3);
         }
     }
 }

@@ -2021,6 +2021,31 @@ inline void stream_unpack_repair_wire_to_planes(const uint8_t* wire,
 //         return Status::InvalidArgument without mutating state or outputs.
 // ============================================================================
 
+namespace detail {
+
+// Overflow-safe 32-bit batch chunk stepper: advances in 64-bit space by actual `take`
+// so `count` near `UINT32_MAX` (e.g. `0xFFFFFF01u..0xFFFFFFFFu`) never wraps around.
+[[nodiscard]] constexpr bool next_repair_batch_chunk(uint64_t& cursor,
+                                                     uint32_t count,
+                                                     uint32_t chunk_cap,
+                                                     uint32_t& out_base,
+                                                     uint32_t& out_take) noexcept {
+    if (chunk_cap == 0u || cursor >= static_cast<uint64_t>(count)) {
+        out_base = 0u;
+        out_take = 0u;
+        return false;
+    }
+    const uint32_t base = static_cast<uint32_t>(cursor);
+    const uint32_t rem = count - base;
+    const uint32_t take = (rem < chunk_cap) ? rem : chunk_cap;
+    out_base = base;
+    out_take = take;
+    cursor += static_cast<uint64_t>(take);
+    return true;
+}
+
+} // namespace detail
+
 class StreamEncoder {
 public:
     StreamEncoder() noexcept = default;

@@ -62,6 +62,7 @@
 namespace serval {
 
 namespace {
+using namespace detail;
 
 constexpr uint32_t kMaxFftDim = 24u;
 
@@ -92,6 +93,8 @@ inline size_t choose_slab_bytes(uint32_t num_rows, uint32_t num_planes) noexcept
 // 1. Contiguous Vector Primitives
 // ============================================================================
 
+}  // namespace
+namespace detail {
 void scalar_xor_buf(uint8_t* dst, const uint8_t* src, size_t nbytes) noexcept {
     size_t i = 0u;
     for (; nbytes - i >= 8u; i += 8u) {
@@ -106,7 +109,11 @@ void scalar_xor_buf(uint8_t* dst, const uint8_t* src, size_t nbytes) noexcept {
         dst[i] = static_cast<uint8_t>(dst[i] ^ src[i]);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_apply_affine_gf8(uint8_t* dst,
                              const uint8_t* src,
                              uint64_t mat,
@@ -135,7 +142,11 @@ void scalar_apply_affine_gf8(uint8_t* dst,
         dst[i] = static_cast<uint8_t>(lo[x & 0x0Fu] ^ hi[x >> 4u]);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_scale_gf8(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbytes) noexcept {
     if (nbytes == 0u) {
         return;
@@ -158,7 +169,11 @@ void scalar_scale_gf8(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbytes
         dst[i] = static_cast<uint8_t>(lo[x & 0x0Fu] ^ hi[x >> 4u]);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_mul_add_gf8(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbytes) noexcept {
     if (nbytes == 0u || c == 0u) {
         return;
@@ -175,7 +190,11 @@ void scalar_mul_add_gf8(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbyt
         dst[i] = static_cast<uint8_t>(dst[i] ^ lo[x & 0x0Fu] ^ hi[x >> 4u]);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_scale_gf16(uint8_t* d0,
                        uint8_t* d1,
                        const uint8_t* s0,
@@ -219,7 +238,11 @@ void scalar_scale_gf16(uint8_t* d0,
         d1[i] = static_cast<uint8_t>(p0 ^ p2);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_mul_add_gf16(uint8_t* d0,
                          uint8_t* d1,
                          const uint8_t* s0,
@@ -258,7 +281,11 @@ void scalar_mul_add_gf16(uint8_t* d0,
         d1[i] = static_cast<uint8_t>(d1[i] ^ p0 ^ p2);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_scale_gf32(uint8_t* const d[4],
                        const uint8_t* const s[4],
                        uint32_t c,
@@ -298,7 +325,11 @@ void scalar_scale_gf32(uint8_t* const d[4],
         d[3][i] = gf32_byte(r, 3u);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_mul_add_gf32(uint8_t* const d[4],
                          const uint8_t* const s[4],
                          uint32_t c,
@@ -330,11 +361,15 @@ void scalar_mul_add_gf32(uint8_t* const d[4],
         d[3][i] = static_cast<uint8_t>(d[3][i] ^ gf32_byte(r, 3u));
     }
 }
+}  // namespace detail
+namespace {
 
 // ============================================================================
 // 2. Standalone Radix-2 LCH Butterflies
 // ============================================================================
 
+}  // namespace
+namespace detail {
 void scalar_bfly_r2_fwd_gf8(uint8_t* x, uint8_t* y, uint8_t w, size_t nbytes) noexcept {
     if (nbytes == 0u) return;
     if (w == 0u) {
@@ -359,7 +394,11 @@ void scalar_bfly_r2_fwd_gf8(uint8_t* x, uint8_t* y, uint8_t w, size_t nbytes) no
         y[i] = static_cast<uint8_t>(nx ^ yv);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_bfly_r2_inv_gf8(uint8_t* x, uint8_t* y, uint8_t w, size_t nbytes) noexcept {
     if (nbytes == 0u) return;
     if (w == 0u) {
@@ -385,7 +424,11 @@ void scalar_bfly_r2_inv_gf8(uint8_t* x, uint8_t* y, uint8_t w, size_t nbytes) no
         x[i] = static_cast<uint8_t>(ox ^ lo[ny & 0x0Fu] ^ hi[ny >> 4u]);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_bfly_r2_fwd_gf16(uint8_t* x0,
                              uint8_t* x1,
                              uint8_t* y0,
@@ -422,7 +465,11 @@ void scalar_bfly_r2_fwd_gf16(uint8_t* x0,
         y1[i] = static_cast<uint8_t>(nx1 ^ b1);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_bfly_r2_inv_gf16(uint8_t* x0,
                              uint8_t* x1,
                              uint8_t* y0,
@@ -459,7 +506,11 @@ void scalar_bfly_r2_inv_gf16(uint8_t* x0,
         x1[i] = static_cast<uint8_t>(ox1 ^ p0 ^ p2);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_bfly_r2_fwd_gf32(uint8_t* const x[4],
                              uint8_t* const y[4],
                              uint32_t w,
@@ -488,7 +539,11 @@ void scalar_bfly_r2_fwd_gf32(uint8_t* const x[4],
         }
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_bfly_r2_inv_gf32(uint8_t* const x[4],
                              uint8_t* const y[4],
                              uint32_t w,
@@ -516,6 +571,8 @@ void scalar_bfly_r2_inv_gf32(uint8_t* const x[4],
         }
     }
 }
+}  // namespace detail
+namespace {
 
 inline void safe_copy(uint8_t* dst, const uint8_t* src, size_t len) noexcept {
     if (dst != src && len > 0u) {
@@ -679,6 +736,8 @@ void scalar_bfly_r2_fwd_oop_gf32(uint8_t* const dx[4],
 // 3. L2-Tiled Dense / Cauchy Matrix-Matrix Multiply
 // ============================================================================
 
+}  // namespace
+namespace detail {
 void scalar_matmul_gf8(uint8_t* const* dsts,
                        uint32_t num_dst,
                        const uint8_t* const* srcs,
@@ -718,7 +777,11 @@ void scalar_matmul_gf8(uint8_t* const* dsts,
         }
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_matmul_gf16(PlaneRows dsts,
                         uint32_t num_dst,
                         ConstPlaneRows srcs,
@@ -760,7 +823,11 @@ void scalar_matmul_gf16(PlaneRows dsts,
         }
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_matmul_gf32(PlaneRows dsts,
                         uint32_t num_dst,
                         ConstPlaneRows srcs,
@@ -817,6 +884,8 @@ void scalar_matmul_gf32(PlaneRows dsts,
         }
     }
 }
+}  // namespace detail
+namespace {
 
 // ============================================================================
 // 4. Full LCH / PhiLCH Forward & Inverse Transforms (Slab-Tiled)
@@ -879,6 +948,8 @@ void scalar_ifft_gf8_slab(uint8_t* p0,
     }
 }
 
+}  // namespace
+namespace detail {
 void scalar_fft_gf8(uint8_t* p0,
                     size_t row_stride,
                     uint32_t log_n,
@@ -891,7 +962,11 @@ void scalar_fft_gf8(uint8_t* p0,
         scalar_fft_gf8_slab(p0, row_stride, log_n, shift, sb, min_sz(slab, byte_end - sb));
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_ifft_gf8(uint8_t* p0,
                      size_t row_stride,
                      uint32_t log_n,
@@ -904,6 +979,8 @@ void scalar_ifft_gf8(uint8_t* p0,
         scalar_ifft_gf8_slab(p0, row_stride, log_n, shift, sb, min_sz(slab, byte_end - sb));
     }
 }
+}  // namespace detail
+namespace {
 
 void scalar_fft_gf16_slab(PlaneSlab slab,
                           uint32_t log_n,
@@ -962,6 +1039,8 @@ void scalar_ifft_gf16_slab(PlaneSlab slab,
     }
 }
 
+}  // namespace
+namespace detail {
 void scalar_fft_gf16(PlaneSlab slab,
                      uint32_t log_n,
                      uint16_t shift,
@@ -973,7 +1052,11 @@ void scalar_fft_gf16(PlaneSlab slab,
         scalar_fft_gf16_slab(slab, log_n, shift, sb, min_sz(sb_step, byte_end - sb));
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_ifft_gf16(PlaneSlab slab,
                       uint32_t log_n,
                       uint16_t shift,
@@ -985,6 +1068,8 @@ void scalar_ifft_gf16(PlaneSlab slab,
         scalar_ifft_gf16_slab(slab, log_n, shift, sb, min_sz(sb_step, byte_end - sb));
     }
 }
+}  // namespace detail
+namespace {
 
 void scalar_fft_gf32_slab(PlaneSlab slab,
                           uint32_t log_n,
@@ -1043,6 +1128,8 @@ void scalar_ifft_gf32_slab(PlaneSlab slab,
     }
 }
 
+}  // namespace
+namespace detail {
 void scalar_fft_gf32(PlaneSlab slab,
                      uint32_t log_n,
                      uint32_t shift,
@@ -1054,7 +1141,11 @@ void scalar_fft_gf32(PlaneSlab slab,
         scalar_fft_gf32_slab(slab, log_n, shift, sb, min_sz(sb_step, byte_end - sb));
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_ifft_gf32(PlaneSlab slab,
                       uint32_t log_n,
                       uint32_t shift,
@@ -1066,6 +1157,8 @@ void scalar_ifft_gf32(PlaneSlab slab,
         scalar_ifft_gf32_slab(slab, log_n, shift, sb, min_sz(sb_step, byte_end - sb));
     }
 }
+}  // namespace detail
+namespace {
 
 // ============================================================================
 // 5. Input-Pruned Inverse LCH / PhiLCH Transforms
@@ -1127,6 +1220,8 @@ bool scalar_ifft_pruned_gf8_rec(uint8_t* p0,
     return true;
 }
 
+}  // namespace
+namespace detail {
 void scalar_ifft_pruned_gf8(uint8_t* p0,
                             size_t row_stride,
                             uint32_t log_n,
@@ -1153,6 +1248,8 @@ void scalar_ifft_pruned_gf8(uint8_t* p0,
         }
     }
 }
+}  // namespace detail
+namespace {
 
 bool scalar_ifft_pruned_gf16_rec(PlaneSlab slab,
                                  uint32_t cq,
@@ -1213,6 +1310,8 @@ bool scalar_ifft_pruned_gf16_rec(PlaneSlab slab,
     return true;
 }
 
+}  // namespace
+namespace detail {
 void scalar_ifft_pruned_gf16(PlaneSlab slab,
                              uint32_t log_n,
                              uint16_t shift,
@@ -1239,6 +1338,8 @@ void scalar_ifft_pruned_gf16(PlaneSlab slab,
         }
     }
 }
+}  // namespace detail
+namespace {
 
 bool scalar_ifft_pruned_gf32_rec(PlaneSlab slab,
                                  uint32_t cq,
@@ -1303,6 +1404,8 @@ bool scalar_ifft_pruned_gf32_rec(PlaneSlab slab,
     return true;
 }
 
+}  // namespace
+namespace detail {
 void scalar_ifft_pruned_gf32(PlaneSlab slab,
                              uint32_t log_n,
                              uint32_t shift,
@@ -1330,11 +1433,15 @@ void scalar_ifft_pruned_gf32(PlaneSlab slab,
         }
     }
 }
+}  // namespace detail
+namespace {
 
 // ============================================================================
 // 6a. w^1 Subtree-Skipping Aligned Sub-Coset Output-Pruned FFT
 // ============================================================================
 
+}  // namespace
+namespace detail {
 void scalar_fft_subcoset_gf8(uint8_t* dst,
                              size_t dst_stride,
                              const uint8_t* src,
@@ -1400,7 +1507,11 @@ void scalar_fft_subcoset_gf8(uint8_t* dst,
         scalar_fft_gf8_slab(dst, dst_stride, sub_log_n, cur_shift, sb, len);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_fft_subcoset_gf16(PlaneSlab dst,
                               ConstPlaneSlab src,
                               uint32_t log_n,
@@ -1467,7 +1578,11 @@ void scalar_fft_subcoset_gf16(PlaneSlab dst,
         scalar_fft_gf16_slab(dst, sub_log_n, cur_shift, sb, len);
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_fft_subcoset_gf32(PlaneSlab dst,
                               ConstPlaneSlab src,
                               uint32_t log_n,
@@ -1538,6 +1653,8 @@ void scalar_fft_subcoset_gf32(PlaneSlab dst,
         scalar_fft_gf32_slab(dst, sub_log_n, cur_shift, sb, len);
     }
 }
+}  // namespace detail
+namespace {
 
 // ============================================================================
 // 6b. w^1 Subtree-Skipping Arbitrary-Target Output-Pruned FFT
@@ -1633,6 +1750,8 @@ void scalar_fft_targets_gf8_rec(uint8_t* work,
                                hi_shift, mid, targets, tm, te, out_targets, sb, len);
 }
 
+}  // namespace
+namespace detail {
 void scalar_fft_targets_gf8(uint8_t* work,
                             size_t work_stride,
                             const uint8_t* src,
@@ -1710,6 +1829,8 @@ void scalar_fft_targets_gf8(uint8_t* work,
         }
     }
 }
+}  // namespace detail
+namespace {
 
 void scalar_fft_targets_gf16_rec(PlaneSlab work,
                                  uint32_t cq,
@@ -1784,6 +1905,8 @@ void scalar_fft_targets_gf16_rec(PlaneSlab work,
                                 out_targets, sb, len);
 }
 
+}  // namespace
+namespace detail {
 void scalar_fft_targets_gf16(PlaneSlab work,
                              ConstPlaneSlab src,
                              uint32_t log_n,
@@ -1867,6 +1990,8 @@ void scalar_fft_targets_gf16(PlaneSlab work,
         }
     }
 }
+}  // namespace detail
+namespace {
 
 void scalar_fft_targets_gf32_rec(PlaneSlab work,
                                  uint32_t cq,
@@ -1945,6 +2070,8 @@ void scalar_fft_targets_gf32_rec(PlaneSlab work,
                                 targets, tm, te, out_targets, sb, len);
 }
 
+}  // namespace
+namespace detail {
 void scalar_fft_targets_gf32(PlaneSlab work,
                              ConstPlaneSlab src,
                              uint32_t log_n,
@@ -2035,11 +2162,15 @@ void scalar_fft_targets_gf32(PlaneSlab work,
         }
     }
 }
+}  // namespace detail
+namespace {
 
 // ============================================================================
 // 7. Online Incremental IFFT Step (ctz(idx + 1) Tournament Tree)
 // ============================================================================
 
+}  // namespace
+namespace detail {
 void scalar_ifft_online_step_gf8(uint8_t* p0,
                                  size_t row_stride,
                                  uint32_t idx,
@@ -2068,7 +2199,11 @@ void scalar_ifft_online_step_gf8(uint8_t* p0,
         }
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_ifft_online_step_gf16(PlaneSlab slab,
                                   uint32_t idx,
                                   uint32_t max_levels,
@@ -2097,7 +2232,11 @@ void scalar_ifft_online_step_gf16(PlaneSlab slab,
         }
     }
 }
+}  // namespace detail
+namespace {
 
+}  // namespace
+namespace detail {
 void scalar_ifft_online_step_gf32(PlaneSlab slab,
                                   uint32_t idx,
                                   uint32_t max_levels,
@@ -2127,6 +2266,8 @@ void scalar_ifft_online_step_gf32(PlaneSlab slab,
         }
     }
 }
+}  // namespace detail
+namespace {
 
 // ============================================================================
 // 8. Zero-Multiply Cache-Oblivious Novel-Basis Formal Derivative (Any `len`)
@@ -2152,6 +2293,8 @@ void scalar_deriv_plane_rec(uint8_t* p0,
     scalar_deriv_plane_rec(p0 + static_cast<size_t>(half) * row_stride, row_stride, rem, sb, bytes);
 }
 
+}  // namespace
+namespace detail {
 void scalar_deriv_novel_plane(uint8_t* p0,
                               size_t row_stride,
                               uint32_t len,
@@ -2163,6 +2306,8 @@ void scalar_deriv_novel_plane(uint8_t* p0,
         scalar_deriv_plane_rec(p0, row_stride, len, sb, min_sz(sb_step, byte_end - sb));
     }
 }
+}  // namespace detail
+namespace {
 
 // ============================================================================
 // 9. Element-wise 1D Field Kernels (exact log/exp-table reference)
@@ -3648,6 +3793,28 @@ constexpr KernelTable kScalarKernelTable{
 
 static_assert(detail::kernel_table_slots_complete(kScalarKernelTable),
               "kScalarKernelTable must explicitly initialize all KernelTable slots");
+static_assert(detail::kernel_table_any_scalar_slot_count(kScalarKernelTable) == kKernelTableSlotCount,
+              "kScalarKernelTable must classify all 51 slots as scalar");
+
+consteval KernelTable make_bad_core_bfly_scalar_table_ce() noexcept {
+    KernelTable bad = kScalarKernelTable;
+    bad.bfly_r2_fwd_gf8 = bad.bfly_r2_inv_gf8;
+    return bad;
+}
+static_assert(!detail::kernel_table_no_cross_slot_scalar(make_bad_core_bfly_scalar_table_ce()),
+              "Core-slot cross-slot scalar substitution must fail kernel_table_no_cross_slot_scalar");
+static_assert(!detail::kernel_table_slots_complete(make_bad_core_bfly_scalar_table_ce()),
+              "Core-slot cross-slot scalar substitution must fail kernel_table_slots_complete");
+
+consteval KernelTable make_bad_ext_lch_scalar_table_ce() noexcept {
+    KernelTable bad = kScalarKernelTable;
+    bad.lch_fft_1d_gf16 = bad.lch_ifft_1d_gf16;
+    return bad;
+}
+static_assert(!detail::kernel_table_no_cross_slot_scalar(make_bad_ext_lch_scalar_table_ce()),
+              "Ext-slot cross-slot scalar substitution must fail kernel_table_no_cross_slot_scalar");
+static_assert(!detail::kernel_table_slots_complete(make_bad_ext_lch_scalar_table_ce()),
+              "Ext-slot cross-slot scalar substitution must fail kernel_table_slots_complete");
 
 }  // namespace
 

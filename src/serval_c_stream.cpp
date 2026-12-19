@@ -1382,9 +1382,10 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_encoder_emit_repair_batch
         return SERVAL_STATUS_INTERNAL_ERROR;
     }
     serval::RepairHeader* stage_hdrs = enc->hdrs_buf.data();
-    for (uint32_t base_i = 0u; base_i < count; base_i += chunk_cap) {
-        const uint32_t rem = count - base_i;
-        const uint32_t take = (rem < chunk_cap) ? rem : chunk_cap;
+    uint64_t batch_cursor = 0u;
+    uint32_t base_i = 0u;
+    uint32_t take = 0u;
+    while (serval::detail::next_repair_batch_chunk(batch_cursor, count, chunk_cap, base_i, take)) {
         enc->scratch.reset();
         const serval::Status st = enc->impl.emit_repair_batch(
             take, out_ptrs + base_i, stage_hdrs, enc->scratch, enc->parallel_for());
@@ -1458,9 +1459,10 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_encoder_emit_repair_batch
     serval::RepairHeader* stage_hdrs = enc->hdrs_buf.data();
     const uint32_t clear_n = (count < chunk_cap) ? count : chunk_cap;
     ScopedZeroArray<uint8_t*> clear_ptrs(ptrs, clear_n);
-    for (uint32_t base_i = 0u; base_i < count; base_i += chunk_cap) {
-        const uint32_t rem = count - base_i;
-        const uint32_t take = (rem < chunk_cap) ? rem : chunk_cap;
+    uint64_t batch_cursor = 0u;
+    uint32_t base_i = 0u;
+    uint32_t take = 0u;
+    while (serval::detail::next_repair_batch_chunk(batch_cursor, count, chunk_cap, base_i, take)) {
         for (uint32_t j = 0u; j < take; ++j) {
             ptrs[j] = out_data + static_cast<size_t>(base_i + j) * stride;
         }
@@ -1869,9 +1871,10 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_decoder_add_repair_batch(
         }
     }
     serval::RepairHeader* dst_hdrs = dec->hdrs_buf.data();
-    for (uint32_t base_i = 0u; base_i < count; base_i += chunk_cap) {
-        const uint32_t rem = count - base_i;
-        const uint32_t take = (rem < chunk_cap) ? rem : chunk_cap;
+    uint64_t batch_cursor = 0u;
+    uint32_t base_i = 0u;
+    uint32_t take = 0u;
+    while (serval::detail::next_repair_batch_chunk(batch_cursor, count, chunk_cap, base_i, take)) {
         for (uint32_t j = 0u; j < take; ++j) {
             dst_hdrs[j] = to_cpp_decoder_repair_header(hdrs[base_i + j]);
         }
@@ -1951,9 +1954,10 @@ SERVAL_C_API serval_status_t SERVAL_CALL serval_stream_decoder_add_repair_batch_
     for (uint32_t j = 0u; j < fill_n; ++j) {
         dst_lens[j] = wire;
     }
-    for (uint32_t base_i = 0u; base_i < count; base_i += chunk_cap) {
-        const uint32_t rem = count - base_i;
-        const uint32_t take = (rem < chunk_cap) ? rem : chunk_cap;
+    uint64_t batch_cursor = 0u;
+    uint32_t base_i = 0u;
+    uint32_t take = 0u;
+    while (serval::detail::next_repair_batch_chunk(batch_cursor, count, chunk_cap, base_i, take)) {
         for (uint32_t j = 0u; j < take; ++j) {
             dst_hdrs[j] = to_cpp_decoder_repair_header(hdrs[base_i + j]);
             dst_ptrs[j] = repairs_data + static_cast<size_t>(base_i + j) * stride;

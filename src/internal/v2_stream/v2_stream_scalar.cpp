@@ -284,7 +284,7 @@ static inline void scalar_mul_gf8_range(uint8_t* dst, const uint8_t* src, uint8_
     }
 }
 
-static inline void scalar_mul_gf16_range(uint8_t* d0, uint8_t* d1,
+static CHEETAH_NOINLINE void scalar_mul_gf16_range(uint8_t* d0, uint8_t* d1,
                                          const uint8_t* s0, const uint8_t* s1,
                                          uint8_t k0, uint8_t k1, uint8_t k2,
                                          size_t n, bool accumulate) noexcept {

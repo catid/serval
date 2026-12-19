@@ -1030,7 +1030,12 @@ def audit_shared_library(
                             has_symtab = True
                             if parts[2].split("@")[0] in allowed_crt_inits:
                                 crt_addrs.add(int(parts[0], 16))
-                    if has_symtab:
+                    if not has_symtab or not crt_addrs:
+                        errors.append(
+                            f"{so_path.name}: non-empty .init_array ({ssz} B) cannot be verified against CRT allowlist "
+                            f"(has_symtab={has_symtab}, crt_symbols={len(crt_addrs)}; stripped shared library rejected fail-closed)"
+                        )
+                    else:
                         rel_out = run_cmd(["readelf", "-r", "-W", str(so_path)])
                         rel_by_vma: Dict[int, int] = {}
                         for rline in rel_out.splitlines():
@@ -1606,10 +1611,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         help="Optional AArch64 NEON_SHA3 ELF object (.o) to audit for ARMv8.0-A + FEAT_SHA3 purity.",
     )
+    parser.add_argument("--self-test", action="store_true", help="Run internal negative/positive audit self-tests.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print per-object details.")
     args = parser.parse_args(argv)
 
     try:
+        if args.self_test:
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix="serval_audit_selftest_") as td:
+                td_p = Path(td)
+                src_c = td_p / "synth.c"
+                ver_map = td_p / "synth.map"
+                so_ok = td_p / "libsynth_ok.so"
+                so_ctor = td_p / "libsynth_ctor.so"
+                so_strip = td_p / "libsynth_ctor_stripped.so"
+                src_c.write_text(
+                    "#ifdef ADD_CTOR\n"
+                    "__attribute__((constructor)) static void bad_ctor(void) {}\n"
+                    "#endif\n"
+                    "int serval_abi_version(void) { return 1; }\n"
+                )
+                ver_map.write_text("SERVAL_1.0 { global: serval_abi_version; local: *; };\n")
+                subprocess.run(
+                    ["cc", "-shared", "-fPIC", str(src_c), f"-Wl,--version-script={ver_map}", "-o", str(so_ok)],
+                    check=True,
+                )
+                subprocess.run(
+                    ["cc", "-shared", "-fPIC", "-DADD_CTOR=1", str(src_c), f"-Wl,--version-script={ver_map}", "-o", str(so_ctor)],
+                    check=True,
+                )
+                subprocess.run(["strip", "--strip-all", str(so_ctor), "-o", str(so_strip)], check=True)
+                e_ok: List[str] = []
+                e_ctor: List[str] = []
+                e_strip: List[str] = []
+                audit_shared_library(so_ok, ["serval_abi_version"], e_ok, False)
+                audit_shared_library(so_ctor, ["serval_abi_version"], e_ctor, False)
+                audit_shared_library(so_strip, ["serval_abi_version"], e_strip, False)
+                if e_ok:
+                    raise RuntimeError(f"self-test CRT-only .so unexpectedly failed: {e_ok}")
+                if not any(".init_array" in x for x in e_ctor):
+                    raise RuntimeError(f"self-test unstripped constructor .so was not caught: {e_ctor}")
+                if not any(".init_array" in x for x in e_strip):
+                    raise RuntimeError(f"self-test stripped constructor .so failed open: {e_strip}")
+            print("PASS: audit_isa.py --self-test (CRT-only .so accepted; unstripped & stripped .init_array constructors rejected fail-closed).")
+            return 0
         if args.build_dir is None:
             if not args.arm64_obj and not args.arm64_sha3_obj:
                 parser.error("either --build-dir, --arm64-obj, or --arm64-sha3-obj is required")
