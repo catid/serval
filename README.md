@@ -111,6 +111,8 @@ while (serval_stream_v2_decoder_pop_recovered(dec, &rx_seq, &rx_tier, out, out_c
 
 `R4`/`R6` + `M2-DEC` support `W in {64, 128, 1024, 4096, 8192, 16384}` (`4 <= S <= 65,536`, `S % 4 == 0`); `T32` supports variable `0..64 B` payloads; experimental `T64` is `OFF` by default (`-DSERVAL_ENABLE_EXPERIMENTAL_V2=ON`).
 
+> **Continuous Streams vs. Fixed-Window / Heterogeneous Multicast:** Keep rolling `v2` (`R4` / `R6` / `STREAM_UEP` + `M2-DEC`) as the default for continuous low-latency streams where `newest_seq` advances with live traffic within `reorder_capacity` (default `64` packets). When emitting a multi-packet repair burst anchored to a *frozen* window endpoint — such as end-of-segment flushing, reorder lag beyond `64` packets, or heterogeneous multicast where receivers sample arbitrary subsets of one shared repair burst — use **`v1` causal sliding-window streaming** (`StreamEncoder::emit_repair_batch_contiguous` / `serval_stream_encoder_emit_repair_batch_contiguous`), whose shifted-Cauchy evaluation over $`\mathbb{F}_{2^{16}}`$ guarantees full MDS rank across every repair subset on a frozen window.
+
 Complete runnable programs, **C99 ABI (`include/serval/serval_c.h`, `101` exports)**, compact packet-framing helpers, and real-UDP socket simulations: **[docs/USAGE.md](docs/USAGE.md)** · **[examples/](examples/)** · **[simulations/README.md](simulations/README.md)**.
 
 ---

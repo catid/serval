@@ -1,0 +1,742 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// Regression & Guidance Verification Suite for Serval R4 Fixed-Window & v1 Batch Recovery:
+//   1. R4 W=1024 (L=85, B=24) fixed-window rank-24 witnesses (`kFirstMask` and `kSharedMask`),
+//      all 351 lost pairs via 2x27 left-nullspace H minors AND direct 25x25 GF(2^32) elimination,
+//      two-stream 1,024x1,408 B payload indistinguishability, and b=1..24 balanced schedules
+//      (including b=11 exclusive failure at ordinals (257, 342) == indices (11, 14) while its
+//      final-two deletion (ords[25], ords[26]) retains full rank 25).
+//   2. M2-DEC reorder-capacity lag admission boundary (lag <= 64 accepted, lag >= 65 expired).
+//   3. Valid W=128 (L=15, B=16, scale=257) 5-hole same-residue mod 15 fixture ({18, 33, 63, 93, 138}):
+//      sequential ordinals 195..225 (31 sends, 26 dependent) vs bank jump 195..198 + 240 (5 sends, 0 dependent).
+//   4. Public v1 contiguous batch API (`serval_stream_encoder_emit_repair_batch_contiguous` +
+//      `serval_stream_decoder_add_repair_batch`) recovering 351/351 (100%) 2-erasure pairs across
+//      all three 25-hole witness masks on frozen W=1024 windows.
+
+#include "serval.hpp"
+#include "serval/serval_c.h"
+
+#include "internal/kernels/kernels.hpp"
+#include "internal/v2_common/v2_primitives.hpp"
+#include "internal/v2_stream/m2_dec.hpp"
+#include "internal/v2_stream/r4_stream.hpp"
+#include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+using namespace serval;
+using namespace serval::v2;
+using namespace serval::v2::stream;
+
+inline constexpr uint32_t kWindow = 1024u;
+inline constexpr uint32_t kMoments = 4u;
+inline constexpr uint32_t kL = 85u;
+inline constexpr uint32_t kMaxHoles = 25u;
+inline constexpr uint32_t kGroupSends = 27u;
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                           \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            std::fprintf(stderr, "FAIL (%s:%d): %s\n", __FILE__, __LINE__, #cond);            \
+            ++g_failures;                                                                     \
+            return;                                                                           \
+        }                                                                                     \
+    } while (0)
+
+struct AlignedBuf {
+    void* ptr = nullptr;
+    size_t bytes = 0u;
+
+    explicit AlignedBuf(size_t n) : bytes(n) {
+        const size_t alloc_sz = ((n + 63u) / 64u) * 64u;
+        if (posix_memalign(&ptr, 64u, alloc_sz == 0u ? 64u : alloc_sz) != 0) {
+            ptr = nullptr;
+        } else {
+            std::memset(ptr, 0, alloc_sz == 0u ? 64u : alloc_sz);
+        }
+    }
+    ~AlignedBuf() { std::free(ptr); }
+    AlignedBuf(const AlignedBuf&) = delete;
+    AlignedBuf& operator=(const AlignedBuf&) = delete;
+};
+
+// Direct GF(2^32) Gaussian elimination rank and optional 1D right-nullspace vector.
+unsigned direct_gf32_rank(const std::vector<std::vector<uint32_t>>& mat_in,
+                          std::vector<uint32_t>* opt_nullvec = nullptr) noexcept {
+    if (mat_in.empty() || mat_in[0].empty()) return 0u;
+    auto a = mat_in;
+    const size_t rows = a.size();
+    const size_t cols = a[0].size();
+    unsigned rank = 0u;
+    std::vector<size_t> piv_cols;
+    piv_cols.reserve(cols);
+
+    for (size_t col = 0u; col < cols && rank < rows; ++col) {
+        size_t piv = rank;
+        while (piv < rows && a[piv][col] == 0u) ++piv;
+        if (piv == rows) continue;
+        std::swap(a[piv], a[rank]);
+        const uint32_t inv = gf32_inv(a[rank][col]);
+        for (size_t j = col; j < cols; ++j) {
+            a[rank][j] = gf32_mul(a[rank][j], inv);
+        }
+        for (size_t r = 0u; r < rows; ++r) {
+            if (r != rank && a[r][col] != 0u) {
+                const uint32_t f = a[r][col];
+                for (size_t j = col; j < cols; ++j) {
+                    a[r][j] ^= gf32_mul(f, a[rank][j]);
+                }
+            }
+        }
+        piv_cols.push_back(col);
+        ++rank;
+    }
+
+    if (opt_nullvec != nullptr && rank < cols) {
+        size_t free_c = cols;
+        for (size_t c = cols; c > 0u; --c) {
+            const size_t cand = c - 1u;
+            if (std::find(piv_cols.begin(), piv_cols.end(), cand) == piv_cols.end()) {
+                free_c = cand;
+                break;
+            }
+        }
+        opt_nullvec->assign(cols, 0u);
+        (*opt_nullvec)[free_c] = 1u;
+        for (size_t r = 0u; r < rank; ++r) {
+            (*opt_nullvec)[piv_cols[r]] = a[r][free_c];
+        }
+    }
+    return rank;
+}
+
+// Balanced b-bank schedule of 27 native R4 ordinals starting at base_ord.
+void build_balanced27_ordinals(uint64_t base_ord, uint32_t b, uint64_t out_ords27[kGroupSends]) noexcept {
+    uint32_t wr = 0u;
+    const uint32_t q_base = kGroupSends / b;
+    const uint32_t q_rem = kGroupSends % b;
+    for (uint32_t q = 0u; q < b; ++q) {
+        const uint32_t cnt = q_base + ((q < q_rem) ? 1u : 0u);
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            out_ords27[wr++] = base_ord + static_cast<uint64_t>(q) * kL + j;
+        }
+    }
+}
+
+// Hoisted R4 coefficient evaluation for R rows x C holes (cross-checked against r4_coeff).
+void eval_r4_matrix_fast(const R4ProfileParams& r4,
+                         const uint8_t code_seed[32],
+                         uint64_t session_epoch,
+                         bool ref_shake128,
+                         const uint64_t* ords,
+                         uint32_t n_rows,
+                         const uint64_t* holes,
+                         uint32_t n_cols,
+                         uint32_t out_mat[/*n_rows*/][kMaxHoles]) noexcept {
+    uint16_t y_pow[kMaxHoles][kMoments]{};
+    const auto& tbl = serval::gf16_log_exp_tables();
+    for (uint32_t c = 0u; c < n_cols; ++c) {
+        const uint16_t y = static_cast<uint16_t>(holes[c] & (kWindow - 1u));
+        y_pow[c][0] = 1u;
+        for (uint32_t m = 1u; m < kMoments; ++m) {
+            y_pow[c][m] = serval::gf16_mul_log(y_pow[c][m - 1u], y);
+        }
+    }
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        uint32_t a[6]{};
+        r4_row_moments(ref_shake128, kMoments, code_seed, session_epoch, ords[r], a);
+        const uint32_t freq = r4_freq(r4, ords[r]);
+        for (uint32_t c = 0u; c < n_cols; ++c) {
+            const uint32_t idx = static_cast<uint32_t>((static_cast<uint64_t>(freq) * (holes[c] % 65535ULL)) % 65535ULL);
+            uint32_t val = tbl.exp_table[idx];
+            for (uint32_t m = 0u; m < kMoments; ++m) {
+                val ^= gf32_mul_gf16(a[m], y_pow[c][m]);
+            }
+            out_mat[r][c] = val;
+        }
+    }
+}
+
+// Compute 2 x 27 left-nullspace H of a 27 x 25 matrix A (returns false if rank(A) < 25)
+// and test all 351 2x2 determinants of H. out_fail_pairs receives the exact failing pair count.
+bool certify_27x25_two_erasure_nullspace(const uint32_t A_in[kGroupSends][kMaxHoles],
+                                         uint32_t H_out[2][kGroupSends],
+                                         uint32_t& out_fail_pairs,
+                                         uint32_t* opt_first_fail_a = nullptr,
+                                         uint32_t* opt_first_fail_b = nullptr) noexcept {
+    out_fail_pairs = 351u;
+    uint32_t aug[kGroupSends][kMaxHoles + kGroupSends]{};
+    for (uint32_t r = 0u; r < kGroupSends; ++r) {
+        for (uint32_t c = 0u; c < kMaxHoles; ++c) {
+            aug[r][c] = A_in[r][c];
+        }
+        aug[r][kMaxHoles + r] = 1u;
+    }
+
+    for (uint32_t col = 0u; col < kMaxHoles; ++col) {
+        uint32_t piv = col;
+        while (piv < kGroupSends && aug[piv][col] == 0u) ++piv;
+        if (piv == kGroupSends) {
+            return false;
+        }
+        if (piv != col) {
+            for (uint32_t j = col; j < kMaxHoles + kGroupSends; ++j) {
+                const uint32_t tmp = aug[col][j];
+                aug[col][j] = aug[piv][j];
+                aug[piv][j] = tmp;
+            }
+        }
+        const uint32_t inv = gf32_inv(aug[col][col]);
+        for (uint32_t j = col; j < kMaxHoles + kGroupSends; ++j) {
+            aug[col][j] = gf32_mul(aug[col][j], inv);
+        }
+        for (uint32_t r = col + 1u; r < kGroupSends; ++r) {
+            const uint32_t f = aug[r][col];
+            if (f != 0u) {
+                for (uint32_t j = col; j < kMaxHoles + kGroupSends; ++j) {
+                    aug[r][j] ^= gf32_mul(f, aug[col][j]);
+                }
+            }
+        }
+    }
+
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        for (uint32_t j = 0u; j < kGroupSends; ++j) {
+            H_out[r][j] = aug[kMaxHoles + r][kMaxHoles + j];
+        }
+    }
+
+    uint32_t fails = 0u;
+    for (uint32_t i = 0u; i < kGroupSends; ++i) {
+        for (uint32_t j = i + 1u; j < kGroupSends; ++j) {
+            const uint32_t det2 = gf32_mul(H_out[0][i], H_out[1][j]) ^ gf32_mul(H_out[0][j], H_out[1][i]);
+            if (det2 == 0u) {
+                if (fails == 0u) {
+                    if (opt_first_fail_a) *opt_first_fail_a = i;
+                    if (opt_first_fail_b) *opt_first_fail_b = j;
+                }
+                ++fails;
+            }
+        }
+    }
+    out_fail_pairs = fails;
+    return (fails == 0u);
+}
+
+constexpr uint64_t kFirstMask[25] = {
+    5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    62, 460, 944
+};
+
+constexpr uint64_t kSharedMask[25] = {
+    3, 88, 134, 152, 173, 234, 237, 258, 322, 343, 407, 428, 492,
+    513, 577, 598, 662, 683, 768, 832, 853, 917, 938, 1002, 1023
+};
+
+constexpr uint64_t kDistinctSingularMask[25] = {
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    239, 480, 562
+};
+
+// ----------------------------------------------------------------------------
+// 1. R4 W=1024 Rank-24 Fixed-Window Witnesses, Nullspace H, Two-Stream Payloads & b=1..24 Schedules
+// ----------------------------------------------------------------------------
+void test_rank24_witnesses_nullspace_and_payloads() {
+    std::printf("[1/4] Verifying R4 W=1024 rank-24 witnesses (351 pairs, H minors + direct GE + 2-stream payloads)...\n");
+    constexpr size_t S = 1408u;
+
+    serval_v2_options_t enc_opts{};
+    CHECK(stream_config_default(&enc_opts, SERVAL_WIRE_V2_STREAM_R4, false) == SERVAL_STATUS_OK);
+    enc_opts.role = SERVAL_V2_ROLE_ENCODER;
+    enc_opts.w = kWindow;
+    enc_opts.packet_bytes = S;
+
+    R4ProfileParams r4_params{};
+    CHECK(r4_get_profile_params(kWindow, r4_params));
+    CHECK(r4_params.L == 85u && r4_params.B_period == 24u);
+
+    uint64_t bal12[kGroupSends]{};
+    build_balanced27_ordinals(0ULL, 12u, bal12);
+    CHECK(bal12[25] == 935ULL && bal12[26] == 936ULL);
+
+    const uint64_t* masks[2] = {kFirstMask, kSharedMask};
+    for (int m_idx = 0; m_idx < 2; ++m_idx) {
+        const uint64_t* holes = masks[m_idx];
+        uint32_t A_fast[kGroupSends][kMaxHoles]{};
+        eval_r4_matrix_fast(r4_params, enc_opts.code_seed, enc_opts.session_epoch, false,
+                            bal12, kGroupSends, holes, kMaxHoles, A_fast);
+
+        std::vector<std::vector<uint32_t>> A_vec(kGroupSends, std::vector<uint32_t>(kMaxHoles));
+        for (uint32_t r = 0u; r < kGroupSends; ++r) {
+            for (uint32_t c = 0u; c < kMaxHoles; ++c) {
+                const uint32_t ref_c = r4_coeff(false, kMoments, r4_params, enc_opts.code_seed,
+                                                enc_opts.session_epoch, bal12[r], holes[c]);
+                CHECK(A_fast[r][c] == ref_c);
+                A_vec[r][c] = ref_c;
+            }
+        }
+        CHECK(direct_gf32_rank(A_vec) == 25u);
+
+        uint32_t H[2][kGroupSends]{};
+        uint32_t fail_pairs = 0u;
+        uint32_t fa = 0u, fb = 0u;
+        const bool all_ok = certify_27x25_two_erasure_nullspace(A_fast, H, fail_pairs, &fa, &fb);
+        CHECK(!all_ok);
+        CHECK(fail_pairs == 1u);
+        CHECK(fa == 25u && fb == 26u);
+
+        // Verify H * A == 0 and rank(H) == 2
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            for (uint32_t c = 0u; c < kMaxHoles; ++c) {
+                uint32_t acc = 0u;
+                for (uint32_t k = 0u; k < kGroupSends; ++k) {
+                    acc ^= gf32_mul(H[r][k], A_fast[k][c]);
+                }
+                CHECK(acc == 0u);
+            }
+        }
+        std::vector<std::vector<uint32_t>> H_vec = {
+            std::vector<uint32_t>(H[0], H[0] + kGroupSends),
+            std::vector<uint32_t>(H[1], H[1] + kGroupSends)
+        };
+        CHECK(direct_gf32_rank(H_vec) == 2u);
+
+        // Exhaust all 351 lost pairs by BOTH 2x2 H minor AND direct 25x25 Gaussian elimination!
+        uint32_t direct_fails = 0u;
+        std::vector<uint32_t> kernel25;
+        for (uint32_t i = 0u; i < kGroupSends; ++i) {
+            for (uint32_t j = i + 1u; j < kGroupSends; ++j) {
+                const uint32_t det2 = gf32_mul(H[0][i], H[1][j]) ^ gf32_mul(H[0][j], H[1][i]);
+                std::vector<std::vector<uint32_t>> surv;
+                surv.reserve(25u);
+                for (uint32_t r = 0u; r < kGroupSends; ++r) {
+                    if (r != i && r != j) surv.push_back(A_vec[r]);
+                }
+                std::vector<uint32_t> nv;
+                const unsigned rk = direct_gf32_rank(surv, (i == 25u && j == 26u) ? &nv : nullptr);
+                if (det2 == 0u) {
+                    CHECK(rk == 24u);
+                    CHECK(i == 25u && j == 26u);
+                    kernel25 = nv;
+                    ++direct_fails;
+                } else {
+                    CHECK(rk == 25u);
+                }
+            }
+        }
+        CHECK(direct_fails == 1u);
+        CHECK(kernel25.size() == 25u);
+        for (uint32_t x : kernel25) {
+            CHECK(x != 0u);
+        }
+
+        if (m_idx == 0) {
+            CHECK(kernel25[0] == 0xf9f7c5d2u && kernel25[24] == 0x00000001u);
+            uint32_t dot25 = 0u, dot26 = 0u;
+            for (uint32_t c = 0u; c < 25u; ++c) {
+                dot25 ^= gf32_mul(A_fast[25][c], kernel25[c]);
+                dot26 ^= gf32_mul(A_fast[26][c], kernel25[c]);
+            }
+            CHECK(dot25 == 0xa1d7287cu && dot26 == 0x98f71f31u);
+        }
+
+        // Real encoder + M2 decoder two-stream indistinguishability test!
+        serval_v2_options_t dec_opts = enc_opts;
+        dec_opts.role = SERVAL_V2_ROLE_DECODER;
+        size_t enc_ws = 0u, dec_ws = 0u;
+        CHECK(r4_encoder_workspace_bytes(&enc_opts, &enc_ws) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_workspace_bytes(&dec_opts, &dec_ws) == SERVAL_STATUS_OK);
+        AlignedBuf ew0(enc_ws), ew1(enc_ws), dw(dec_ws);
+
+        R4Encoder* enc0 = nullptr;
+        R4Encoder* enc1 = nullptr;
+        M2Decoder* dec = nullptr;
+        CHECK(r4_encoder_create(&enc_opts, ew0.ptr, enc_ws, &enc0) == SERVAL_STATUS_OK);
+        CHECK(r4_encoder_create(&enc_opts, ew1.ptr, enc_ws, &enc1) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_create(&dec_opts, dw.ptr, dec_ws, &dec) == SERVAL_STATUS_OK);
+
+        std::vector<std::array<uint8_t, S>> src0(kWindow), src1(kWindow);
+        bool is_hole[kWindow]{};
+        int hole_pos[kWindow];
+        std::fill(std::begin(hole_pos), std::end(hole_pos), -1);
+        for (uint32_t c = 0u; c < 25u; ++c) {
+            is_hole[holes[c]] = true;
+            hole_pos[holes[c]] = static_cast<int>(c);
+        }
+        uint32_t prng = 0x12345678u + static_cast<uint32_t>(m_idx);
+        const serval::KernelTable* v2_kt = nullptr;
+        CHECK(resolve_v2_kernels(enc_opts.isa, v2_kt) == SERVAL_STATUS_OK);
+
+        for (uint32_t s = 0u; s < kWindow; ++s) {
+            for (size_t b = 0u; b < S; ++b) {
+                prng = prng * 1664525u + 1013904223u;
+                src0[s][b] = static_cast<uint8_t>(prng >> 24u);
+            }
+            src1[s] = src0[s];
+            if (is_hole[s]) {
+                std::array<uint8_t, S> base_mask{};
+                for (size_t b = 0u; b < S; ++b) base_mask[b] = static_cast<uint8_t>((b * 73u + 0x5Au) | 1u);
+                packet_mul_add_gf32(*v2_kt, src1[s].data(), base_mask.data(),
+                                    kernel25[static_cast<size_t>(hole_pos[s])], S);
+                CHECK(src1[s] != src0[s]);
+            }
+            CHECK(r4_encoder_add_source(enc0, s, src0[s].data(), S) == SERVAL_STATUS_OK);
+            CHECK(r4_encoder_add_source(enc1, s, src1[s].data(), S) == SERVAL_STATUS_OK);
+            if (!is_hole[s]) {
+                CHECK(src0[s] == src1[s]);
+                CHECK(m2_decoder_add_source(dec, s, src0[s].data(), S) == SERVAL_STATUS_OK);
+            }
+        }
+
+        std::vector<std::array<uint8_t, S>> rep0(kGroupSends), rep1(kGroupSends);
+        for (uint32_t r = 0u; r < kGroupSends; ++r) {
+            size_t w0 = 0u, w1 = 0u;
+            CHECK(r4_encoder_emit_repair(enc0, bal12[r], rep0[r].data(), S, &w0) == SERVAL_STATUS_OK && w0 == S);
+            CHECK(r4_encoder_emit_repair(enc1, bal12[r], rep1[r].data(), S, &w1) == SERVAL_STATUS_OK && w1 == S);
+            if (r < 25u) {
+                CHECK(rep0[r] == rep1[r]);
+            } else {
+                CHECK(rep0[r] != rep1[r]);
+            }
+        }
+
+        uint32_t dep_cnt = 0u;
+        for (uint32_t r = 0u; r < 25u; ++r) {
+            const serval_status_t st = m2_decoder_add_repair(dec, bal12[r], kWindow - 1u, rep0[r].data(), S);
+            CHECK(st == SERVAL_STATUS_OK || st == SERVAL_STATUS_DEPENDENT_REPAIR);
+            if (st == SERVAL_STATUS_DEPENDENT_REPAIR) ++dep_cnt;
+        }
+        const auto st_bad = m2_decoder_stats(dec);
+        CHECK(dep_cnt == 1u);
+        CHECK(st_bad.active_pivots == 24u);
+        CHECK(st_bad.pending_deliveries == 0u);
+        CHECK(st_bad.total_recovered == 0u);
+
+        CHECK(m2_decoder_reset(dec, 0ULL) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s < kWindow; ++s) {
+            if (!is_hole[s]) {
+                CHECK(m2_decoder_add_source(dec, s, src0[s].data(), S) == SERVAL_STATUS_OK);
+            }
+        }
+        uint32_t rec_good = 0u;
+        std::array<uint8_t, S> out_pkt{};
+        for (uint32_t r = 2u; r < kGroupSends; ++r) {
+            const serval_status_t st = m2_decoder_add_repair(dec, bal12[r], kWindow - 1u, rep0[r].data(), S);
+            CHECK(st == SERVAL_STATUS_OK || st == SERVAL_STATUS_DEPENDENT_REPAIR);
+            while (m2_decoder_stats(dec).pending_deliveries > 0u) {
+                uint64_t seq = 0u;
+                size_t len = 0u;
+                CHECK(m2_decoder_pop_recovered(dec, &seq, nullptr, out_pkt.data(), S, &len) == SERVAL_STATUS_OK);
+                CHECK(len == S && seq < kWindow && is_hole[seq]);
+                CHECK(out_pkt == src0[seq]);
+                ++rec_good;
+            }
+        }
+        CHECK(rec_good == 25u);
+
+        r4_encoder_destroy(enc0);
+        r4_encoder_destroy(enc1);
+        m2_decoder_destroy(dec);
+    }
+
+    // Verify kSharedMask defeats EVERY b = 1..12 balanced schedule, while b = 13..24 pass on kSharedMask!
+    for (uint32_t b = 1u; b <= 24u; ++b) {
+        uint64_t ords[kGroupSends]{};
+        build_balanced27_ordinals(0ULL, b, ords);
+        uint32_t A_b[kGroupSends][kMaxHoles]{};
+        eval_r4_matrix_fast(r4_params, enc_opts.code_seed, enc_opts.session_epoch, false,
+                            ords, kGroupSends, kSharedMask, kMaxHoles, A_b);
+        uint32_t H_b[2][kGroupSends]{};
+        uint32_t fails_b = 0u;
+        uint32_t fa_b = 0u, fb_b = 0u;
+        const bool ok_b = certify_27x25_two_erasure_nullspace(A_b, H_b, fails_b, &fa_b, &fb_b);
+        if (b <= 12u) {
+            CHECK(!ok_b && fails_b >= 1u);
+            if (b == 11u) {
+                // On b=11, failure occurs EXCLUSIVELY at indices (11, 14) == ordinals (257, 342),
+                // leaving the exact same 25 surviving rows as b=12 without {935, 936}; deleting
+                // b=11 final two ordinals (ords[25], ords[26]) retains full rank 25!
+                CHECK(fails_b == 1u);
+                CHECK(fa_b == 11u && fb_b == 14u);
+                CHECK(ords[11] == 257ULL && ords[14] == 342ULL);
+                std::vector<std::vector<uint32_t>> surv_tail25(25u, std::vector<uint32_t>(25u));
+                for (uint32_t r = 0u; r < 25u; ++r) {
+                    for (uint32_t c = 0u; c < 25u; ++c) {
+                        surv_tail25[r][c] = A_b[r][c];
+                    }
+                }
+                CHECK(direct_gf32_rank(surv_tail25) == 25u);
+            }
+        } else {
+            CHECK(ok_b && fails_b == 0u);
+        }
+    }
+
+    // Verify kDistinctSingularMask: consecutive ordinals 0..24 have rank 24, replacing 24 -> 2040 has rank 25!
+    {
+        std::vector<std::vector<uint32_t>> M_pref(25u, std::vector<uint32_t>(25u));
+        for (uint32_t r = 0u; r < 25u; ++r) {
+            for (uint32_t c = 0u; c < 25u; ++c) {
+                M_pref[r][c] = r4_coeff(false, kMoments, r4_params, enc_opts.code_seed,
+                                        enc_opts.session_epoch, r, kDistinctSingularMask[c]);
+            }
+        }
+        CHECK(direct_gf32_rank(M_pref) == 24u);
+        for (uint32_t c = 0u; c < 25u; ++c) {
+            M_pref[24][c] = r4_coeff(false, kMoments, r4_params, enc_opts.code_seed,
+                                     enc_opts.session_epoch, 2040ULL, kDistinctSingularMask[c]);
+        }
+        CHECK(direct_gf32_rank(M_pref) == 25u);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. M2 Reorder-Capacity Lag Admission Boundary (lag <= 64 vs lag >= 65)
+// ----------------------------------------------------------------------------
+void test_lag_horizon_admission_boundary() {
+    std::printf("[2/4] Verifying M2-DEC lag=64/65 reorder-capacity admission boundary...\n");
+    constexpr size_t S = 1408u;
+
+    serval_v2_options_t enc_opts{};
+    CHECK(stream_config_default(&enc_opts, SERVAL_WIRE_V2_STREAM_R4, false) == SERVAL_STATUS_OK);
+    enc_opts.role = SERVAL_V2_ROLE_ENCODER;
+    enc_opts.w = kWindow;
+    enc_opts.packet_bytes = S;
+    serval_v2_options_t dec_opts = enc_opts;
+    dec_opts.role = SERVAL_V2_ROLE_DECODER;
+
+    size_t enc_ws = 0u, dec_ws = 0u;
+    CHECK(r4_encoder_workspace_bytes(&enc_opts, &enc_ws) == SERVAL_STATUS_OK);
+    CHECK(m2_decoder_workspace_bytes(&dec_opts, &dec_ws) == SERVAL_STATUS_OK);
+    AlignedBuf ew(enc_ws), dw(dec_ws);
+    R4Encoder* enc = nullptr;
+    M2Decoder* dec = nullptr;
+    CHECK(r4_encoder_create(&enc_opts, ew.ptr, enc_ws, &enc) == SERVAL_STATUS_OK);
+    CHECK(m2_decoder_create(&dec_opts, dw.ptr, dec_ws, &dec) == SERVAL_STATUS_OK);
+
+    std::vector<std::array<uint8_t, S>> src(kWindow + 100u);
+    for (uint32_t s = 0u; s < src.size(); ++s) {
+        std::memset(src[s].data(), static_cast<int>((s * 37u + 11u) & 0xFFu), S);
+    }
+    bool is_hole[kWindow]{};
+    for (uint64_t h : kFirstMask) is_hole[h] = true;
+
+    for (uint32_t s = 0u; s < kWindow; ++s) {
+        CHECK(r4_encoder_add_source(enc, s, src[s].data(), S) == SERVAL_STATUS_OK);
+    }
+    uint64_t bal12[kGroupSends]{};
+    build_balanced27_ordinals(0ULL, 12u, bal12);
+    std::vector<std::array<uint8_t, S>> rep(kGroupSends);
+    for (uint32_t r = 0u; r < kGroupSends; ++r) {
+        size_t wr = 0u;
+        CHECK(r4_encoder_emit_repair(enc, bal12[r], rep[r].data(), S, &wr) == SERVAL_STATUS_OK && wr == S);
+    }
+
+    for (uint32_t lag : {0u, 1u, 32u, 63u, 64u, 65u, 90u}) {
+        CHECK(m2_decoder_reset(dec, 0ULL) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s < kWindow; ++s) {
+            if (!is_hole[s]) CHECK(m2_decoder_add_source(dec, s, src[s].data(), S) == SERVAL_STATUS_OK);
+        }
+        for (uint32_t s = kWindow; s < kWindow + lag; ++s) {
+            CHECK(m2_decoder_add_source(dec, s, src[s].data(), S) == SERVAL_STATUS_OK);
+        }
+        uint32_t expired = 0u, rec = 0u;
+        std::array<uint8_t, S> out_pkt{};
+        for (uint32_t r = 2u; r < kGroupSends; ++r) {
+            const serval_status_t st = m2_decoder_add_repair(dec, bal12[r], kWindow - 1u, rep[r].data(), S);
+            if (st == SERVAL_STATUS_EXPIRED_UNRECOVERABLE) ++expired;
+            while (m2_decoder_stats(dec).pending_deliveries > 0u) {
+                uint64_t seq = 0u;
+                size_t len = 0u;
+                CHECK(m2_decoder_pop_recovered(dec, &seq, nullptr, out_pkt.data(), S, &len) == SERVAL_STATUS_OK);
+                CHECK(out_pkt == src[seq]);
+                ++rec;
+            }
+        }
+        if (lag <= 64u) {
+            CHECK(expired == 0u && rec == 25u);
+        } else {
+            CHECK(expired == 25u && rec == 0u);
+        }
+    }
+    r4_encoder_destroy(enc);
+    m2_decoder_destroy(dec);
+}
+
+// ----------------------------------------------------------------------------
+// 3. Valid W=128 (L=15, B=16, scale=257) 5-Hole Same-Residue mod 15 Fixture
+// ----------------------------------------------------------------------------
+void test_w128_five_hole_same_residue_fixture() {
+    std::printf("[3/4] Verifying W=128 (L=15, B=16) 5-hole same-residue mod 15 fixture ({18, 33, 63, 93, 138})...\n");
+    constexpr size_t S = 1408u;
+
+    R4ProfileParams rp128{};
+    CHECK(r4_get_profile_params(128u, rp128));
+    CHECK(rp128.L == 15u && rp128.B_period == 16u && rp128.base_scale == 257u);
+
+    serval_v2_options_t e128{};
+    CHECK(stream_config_default(&e128, SERVAL_WIRE_V2_STREAM_R4, false) == SERVAL_STATUS_OK);
+    e128.role = SERVAL_V2_ROLE_ENCODER;
+    e128.w = 128u;
+    e128.packet_bytes = S;
+    serval_v2_options_t d128 = e128;
+    d128.role = SERVAL_V2_ROLE_DECODER;
+
+    size_t nw_e = 0u, nw_d = 0u;
+    CHECK(r4_encoder_workspace_bytes(&e128, &nw_e) == SERVAL_STATUS_OK);
+    CHECK(m2_decoder_workspace_bytes(&d128, &nw_d) == SERVAL_STATUS_OK);
+    AlignedBuf bw_e(nw_e), bw_d(nw_d);
+
+    std::vector<std::array<uint8_t, S>> src(140u);
+    for (uint32_t s = 0u; s < src.size(); ++s) {
+        std::memset(src[s].data(), static_cast<int>((s * 37u + 11u) & 0xFFu), S);
+    }
+
+    const uint32_t holes5[5] = {18u, 33u, 63u, 93u, 138u};
+    for (uint32_t h : holes5) {
+        CHECK((h % 15u) == 3u);
+    }
+
+    for (int jump_mode = 0; jump_mode < 2; ++jump_mode) {
+        R4Encoder* en = nullptr;
+        M2Decoder* de = nullptr;
+        CHECK(r4_encoder_create(&e128, bw_e.ptr, nw_e, &en) == SERVAL_STATUS_OK);
+        CHECK(m2_decoder_create(&d128, bw_d.ptr, nw_d, &de) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s <= 138u; ++s) {
+            CHECK(r4_encoder_add_source(en, s, src[s].data(), S) == SERVAL_STATUS_OK);
+            bool miss = false;
+            for (uint32_t h : holes5) if (h == s) miss = true;
+            if (!miss) CHECK(m2_decoder_add_source(de, s, src[s].data(), S) == SERVAL_STATUS_OK);
+        }
+        uint32_t sent = 0u, rec = 0u, dep = 0u;
+        std::array<uint8_t, S> wire{}, out_pkt{};
+        for (uint32_t k = 0u; rec < 5u && k < 40u; ++k) {
+            const uint64_t ord = (jump_mode == 0) ? (195ULL + k) : ((k < 4u) ? (195ULL + k) : 240ULL);
+            size_t wr = 0u;
+            CHECK(r4_encoder_emit_repair(en, ord, wire.data(), S, &wr) == SERVAL_STATUS_OK && wr == S);
+            ++sent;
+            const serval_status_t st = m2_decoder_add_repair(de, ord, 138ULL, wire.data(), S);
+            if (st == SERVAL_STATUS_DEPENDENT_REPAIR) ++dep;
+            while (m2_decoder_stats(de).pending_deliveries > 0u) {
+                uint64_t seq = 0u;
+                size_t len = 0u;
+                CHECK(m2_decoder_pop_recovered(de, &seq, nullptr, out_pkt.data(), S, &len) == SERVAL_STATUS_OK);
+                CHECK(out_pkt == src[seq]);
+                ++rec;
+            }
+        }
+        CHECK(rec == 5u);
+        if (jump_mode == 0) {
+            CHECK(sent == 31u && dep == 26u);
+        } else {
+            CHECK(sent == 5u && dep == 0u);
+        }
+        r4_encoder_destroy(en);
+        m2_decoder_destroy(de);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Public v1 Contiguous Batch API Across All 351/351 Pairs on Frozen W=1024 Witness Masks
+// ----------------------------------------------------------------------------
+void test_public_v1_contiguous_batch_all_351_pairs() {
+    std::printf("[4/4] Verifying public v1 contiguous batch API across all 351/351 pairs on all 3 witness masks...\n");
+    constexpr size_t S = 1408u;
+
+    serval_stream_config_t v1_cfg{};
+    serval_stream_config_default(&v1_cfg);
+    v1_cfg.window_size = kWindow;
+    v1_cfg.packet_bytes = S;
+    serval_stream_encoder_t* v1_enc = nullptr;
+    serval_stream_decoder_t* v1_dec = nullptr;
+    CHECK(serval_stream_encoder_create(&v1_cfg, &v1_enc) == SERVAL_STATUS_OK);
+    CHECK(serval_stream_decoder_create(&v1_cfg, nullptr, nullptr, &v1_dec) == SERVAL_STATUS_OK);
+
+    std::vector<std::array<uint8_t, S>> src(kWindow);
+    uint32_t prng = 0x9E3779B9u;
+    for (uint32_t s = 0u; s < kWindow; ++s) {
+        for (size_t b = 0u; b < S; ++b) {
+            prng = prng * 1664525u + 1013904223u;
+            src[s][b] = static_cast<uint8_t>(prng >> 24u);
+        }
+    }
+
+    const uint64_t* test_masks[3] = {kFirstMask, kSharedMask, kDistinctSingularMask};
+    for (int m_idx = 0; m_idx < 3; ++m_idx) {
+        const uint64_t* holes = test_masks[m_idx];
+        bool is_hole[kWindow]{};
+        for (uint32_t c = 0u; c < kMaxHoles; ++c) is_hole[holes[c]] = true;
+
+        CHECK(serval_stream_encoder_reset(v1_enc, &v1_cfg) == SERVAL_STATUS_OK);
+        for (uint32_t s = 0u; s < kWindow; ++s) {
+            CHECK(serval_stream_encoder_add_source_packet(v1_enc, s, src[s].data(), S) == SERVAL_STATUS_OK);
+        }
+        std::vector<uint8_t> v1_wire(kGroupSends * S);
+        serval_stream_repair_header_t v1_hdrs[kGroupSends]{};
+        CHECK(serval_stream_encoder_emit_repair_batch_contiguous(
+                  v1_enc, kGroupSends, v1_wire.data(), v1_wire.size(), S, v1_hdrs) == SERVAL_STATUS_OK);
+
+        for (uint32_t da = 0u; da < kGroupSends; ++da) {
+            for (uint32_t db = da + 1u; db < kGroupSends; ++db) {
+                CHECK(serval_stream_decoder_reset(v1_dec, &v1_cfg, nullptr, nullptr) == SERVAL_STATUS_OK);
+                for (uint32_t s = 0u; s < kWindow; ++s) {
+                    if (!is_hole[s]) {
+                        CHECK(serval_stream_decoder_add_source_packet(v1_dec, s, src[s].data(), S) == SERVAL_STATUS_OK);
+                    }
+                }
+                serval_stream_repair_header_t kept_h[kMaxHoles]{};
+                const uint8_t* kept_p[kMaxHoles]{};
+                uint32_t kp = 0u;
+                for (uint32_t i = 0u; i < kGroupSends; ++i) {
+                    if (i != da && i != db) {
+                        kept_h[kp] = v1_hdrs[i];
+                        kept_p[kp] = v1_wire.data() + i * S;
+                        ++kp;
+                    }
+                }
+                CHECK(kp == kMaxHoles);
+                CHECK(serval_stream_decoder_add_repair_batch(v1_dec, kept_h, kept_p, nullptr, kMaxHoles) == SERVAL_STATUS_OK);
+                uint32_t rec = 0u;
+                std::array<uint8_t, S> out_pkt{};
+                while (serval_stream_decoder_recovered_count(v1_dec) > 0u) {
+                    uint64_t seq = 0u;
+                    size_t len = 0u;
+                    CHECK(serval_stream_decoder_pop_recovered(v1_dec, &seq, out_pkt.data(), S, &len) == SERVAL_STATUS_OK);
+                    CHECK(len == S && seq < kWindow && is_hole[seq] && out_pkt == src[seq]);
+                    ++rec;
+                }
+                CHECK(rec == kMaxHoles);
+            }
+        }
+    }
+
+    serval_stream_encoder_destroy(v1_enc);
+    serval_stream_decoder_destroy(v1_dec);
+}
+
+} // namespace
+
+int main() {
+    test_rank24_witnesses_nullspace_and_payloads();
+    test_lag_horizon_admission_boundary();
+    test_w128_five_hole_same_residue_fixture();
+    test_public_v1_contiguous_batch_all_351_pairs();
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "FAILED with %d errors\n", g_failures);
+        return 1;
+    }
+    std::printf("ALL SERVAL R4 FIXED-WINDOW & V1 BATCH FIXTURE TESTS PASSED!\n");
+    return 0;
+}

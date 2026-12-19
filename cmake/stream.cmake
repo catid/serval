@@ -176,3 +176,26 @@ if(CHEETAH_RATELESS_BUILD_TESTS AND BUILD_TESTING AND
     target_link_libraries(test_serval_v2_stream PRIVATE serval_c cheetah_rateless Threads::Threads)
     add_test(NAME test_serval_v2_stream COMMAND test_serval_v2_stream)
 endif()
+
+if(CHEETAH_RATELESS_BUILD_TESTS AND BUILD_TESTING AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serval_r4_fixed_window_fixtures.cpp")
+    add_executable(test_serval_r4_fixed_window_fixtures tests/test_serval_r4_fixed_window_fixtures.cpp)
+    set_target_properties(test_serval_r4_fixed_window_fixtures PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_include_directories(test_serval_r4_fixed_window_fixtures PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_compile_definitions(test_serval_r4_fixed_window_fixtures PRIVATE
+        SERVAL_ENABLE_EXPERIMENTAL_V2=$<BOOL:${SERVAL_ENABLE_EXPERIMENTAL_V2}>
+    )
+    target_compile_options(test_serval_r4_fixed_window_fixtures PRIVATE
+        ${CHEETAH_RATELESS_COMMON_FLAGS}
+        ${CHEETAH_RATELESS_BASELINE_TARGET_FLAGS}
+    )
+    target_link_libraries(test_serval_r4_fixed_window_fixtures PRIVATE serval_c cheetah_rateless Threads::Threads)
+    add_test(NAME test_serval_r4_fixed_window_fixtures COMMAND test_serval_r4_fixed_window_fixtures)
+endif()
