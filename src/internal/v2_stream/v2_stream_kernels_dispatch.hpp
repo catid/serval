@@ -11,6 +11,10 @@
 #include "internal/cheetah_compiler.hpp"
 #include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
 
+namespace serval::detail {
+[[nodiscard]] bool arm64_has_sha3() noexcept;
+}  // namespace serval::detail
+
 namespace serval::v2::stream {
 
 static_assert(static_cast<uint32_t>(serval::IsaLevel::Scalar) == 0u);
@@ -24,7 +28,7 @@ static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
 
 #define SERVAL_V2_SLOT_SCALAR(FN) (&FN##_scalar)
 
-#if defined(CHEETAH_RATELESS_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+#if defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)
 # define SERVAL_V2_SLOT_NEON(FN) (&FN##_neon)
 #else
 # define SERVAL_V2_SLOT_NEON(FN) SERVAL_V2_SLOT_SCALAR(FN)
@@ -64,9 +68,21 @@ static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
 # define SERVAL_V2_SLOT_AVX512_GFNI(FN) SERVAL_V2_SLOT_AVX2_GFNI(FN)
 #endif
 
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+# define SERVAL_V2_RESOLVE_SHA3_FASTPATH(FN, ISA)                                 \
+    do {                                                                          \
+        if ((ISA) == serval::IsaLevel::Neon && serval::detail::arm64_has_sha3()) { \
+            return &FN##_neon_sha3;                                               \
+        }                                                                         \
+    } while (false)
+#else
+# define SERVAL_V2_RESOLVE_SHA3_FASTPATH(FN, ISA) ((void)0)
+#endif
+
 #define SERVAL_V2_RESOLVE_FN(FN)                                                    \
     static inline decltype(&FN##_scalar) resolve_##FN(serval::IsaLevel isa) noexcept { \
         using Fn = decltype(&FN##_scalar);                                          \
+        SERVAL_V2_RESOLVE_SHA3_FASTPATH(FN, isa);                                   \
         static constexpr Fn kTable[8] = {                                           \
             SERVAL_V2_SLOT_SCALAR(FN),                                              \
             SERVAL_V2_SLOT_NEON(FN),                                                \
@@ -118,6 +134,28 @@ SERVAL_V2_RESOLVE_FN(stream_uep_dot_gf32_1dst)
     do {                                                                      \
         if (CHEETAH_LIKELY((ISA) == serval::IsaLevel::Avx2Gfni)) {            \
             FN##_avx2_gfni(__VA_ARGS__);                                      \
+            return;                                                           \
+        }                                                                     \
+        resolve_##FN(ISA)(__VA_ARGS__);                                       \
+    } while (false)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+# define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
+    do {                                                                      \
+        if (CHEETAH_LIKELY((ISA) == serval::IsaLevel::Neon)) {                \
+            if (CHEETAH_LIKELY(serval::detail::arm64_has_sha3())) {           \
+                FN##_neon_sha3(__VA_ARGS__);                                  \
+            } else {                                                          \
+                FN##_neon(__VA_ARGS__);                                       \
+            }                                                                 \
+            return;                                                           \
+        }                                                                     \
+        resolve_##FN(ISA)(__VA_ARGS__);                                       \
+    } while (false)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)
+# define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
+    do {                                                                      \
+        if (CHEETAH_LIKELY((ISA) == serval::IsaLevel::Neon)) {                \
+            FN##_neon(__VA_ARGS__);                                           \
             return;                                                           \
         }                                                                     \
         resolve_##FN(ISA)(__VA_ARGS__);                                       \

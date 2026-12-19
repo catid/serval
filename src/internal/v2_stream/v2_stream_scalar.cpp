@@ -726,13 +726,35 @@ void stream_dot_gf16_1dst_scalar(uint8_t* dst, const uint8_t* const* srcs,
     }
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
+    if (cnt == 1u) {
+        scalar_mul_gf16_c16_range(dst, dst_hi, srcs[0], srcs[0] + half, coeffs[0], half, accumulate);
+        return;
+    }
+    bool has_dst_alias = false;
+    uint16_t dst_c = accumulate ? 1u : 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (srcs[i] == dst) {
+            has_dst_alias = true;
+            dst_c = static_cast<uint16_t>(dst_c ^ coeffs[i]);
+        }
+    }
+    if (has_dst_alias) {
+        if (dst_c == 0u) {
+            accumulate = false;
+        } else {
+            if (dst_c != 1u) {
+                scalar_mul_gf16_c16_range(dst, dst_hi, dst, dst_hi, dst_c, half, false);
+            }
+            accumulate = true;
+        }
+    }
     constexpr size_t kStrip = 4096u;
     for (size_t strip = 0u; strip < half; strip += kStrip) {
         const size_t len = (half - strip > kStrip) ? kStrip : (half - strip);
         bool initialized = accumulate;
         for (uint32_t i = 0u; i < cnt; ++i) {
             const uint16_t c = coeffs[i];
-            if (c == 0u) continue;
+            if (c == 0u || srcs[i] == dst) continue;
             scalar_mul_gf16_c16_range(dst + strip, dst_hi + strip,
                                       srcs[i] + strip, srcs[i] + half + strip,
                                       c, len, initialized);

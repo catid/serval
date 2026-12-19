@@ -797,7 +797,7 @@ void test_fwht_and_locators() {
         REQUIRE(mul_mod65535(canon_mod65535(static_cast<uint32_t>(n)), inv_pow2_mod65535(n)) == 1u);
     }
 
-    // 4c. Scalar vs AVX2 vs AVX-512 bit-exact parity for FWHT & mul_mod across all power-of-two sizes
+    // 4c. Scalar vs NEON / AVX2 / AVX-512 bit-exact parity for FWHT & mul_mod across all power-of-two sizes
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     const bool host_has_avx2 = isa_supported(IsaLevel::Avx2);
 # if defined(CHEETAH_RATELESS_HAS_FWHT_AVX512) && CHEETAH_RATELESS_HAS_FWHT_AVX512
@@ -807,6 +807,8 @@ void test_fwht_and_locators() {
     const bool run_fwht_avx512_native = false;
     const bool run_fwht_avx512_stub = true;
 # endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const bool host_has_neon = isa_supported(IsaLevel::Neon);
 #endif
     for (uint32_t k = 0u; k <= 8u; ++k) {
         const size_t n = size_t{1u} << k;
@@ -834,6 +836,11 @@ void test_fwht_and_locators() {
             fwht_mod255_avx512(a_z.data(), n);
             REQUIRE(a_s == a_z);
         }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (host_has_neon) {
+            fwht_mod255_neon(a_v.data(), n);
+            REQUIRE(a_s == a_v);
+        }
 #endif
         for (size_t i = 0u; i < n; ++i) {
             REQUIRE(a_s[i] < 255u);
@@ -847,6 +854,11 @@ void test_fwht_and_locators() {
         if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             mul_mod255_array_avx512(a_z.data(), b.data(), n);
             REQUIRE(a_s == a_z);
+        }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (host_has_neon) {
+            mul_mod255_array_neon(a_v.data(), b.data(), n);
+            REQUIRE(a_s == a_v);
         }
 #endif
     }
@@ -871,6 +883,11 @@ void test_fwht_and_locators() {
             fwht_mod65535_avx512(a_z.data(), n);
             REQUIRE(a_s == a_z);
         }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (host_has_neon) {
+            fwht_mod65535_neon(a_v.data(), n);
+            REQUIRE(a_s == a_v);
+        }
 #endif
         for (size_t i = 0u; i < n; ++i) {
             REQUIRE(a_s[i] < 65535u);
@@ -884,6 +901,11 @@ void test_fwht_and_locators() {
         if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             mul_mod65535_array_avx512(a_z.data(), b.data(), n);
             REQUIRE(a_s == a_z);
+        }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (host_has_neon) {
+            mul_mod65535_array_neon(a_v.data(), b.data(), n);
+            REQUIRE(a_s == a_v);
         }
 #endif
     }
@@ -905,6 +927,11 @@ void test_fwht_and_locators() {
             fwht_mod255_avx512(c8_z.data(), 256u);
             REQUIRE(c8_s == c8_z);
         }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (host_has_neon) {
+            fwht_mod255_neon(c8_v.data(), 256u);
+            REQUIRE(c8_s == c8_v);
+        }
 #endif
 
         // > 4096 tile test for mod-255 FWHT (size 8192)
@@ -922,6 +949,11 @@ void test_fwht_and_locators() {
             fwht_mod255_avx512(big8_z.data(), 8192u);
             REQUIRE(big8_s == big8_z);
         }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (host_has_neon) {
+            fwht_mod255_neon(big8_v.data(), 8192u);
+            REQUIRE(big8_s == big8_v);
+        }
 #endif
 
         std::vector<uint32_t> c16_s(65536u, 65534u), c16_v(65536u, 65534u), c16_z(65536u, 65534u);
@@ -936,6 +968,11 @@ void test_fwht_and_locators() {
         if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             fwht_mod65535_avx512(c16_z.data(), 65536u);
             REQUIRE(c16_s == c16_z);
+        }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (host_has_neon) {
+            fwht_mod65535_neon(c16_v.data(), 65536u);
+            REQUIRE(c16_s == c16_v);
         }
 #endif
     }
@@ -962,7 +999,60 @@ void test_fwht_and_locators() {
             REQUIRE(p8_s == p8_z);
             REQUIRE(p16_s == p16_z);
         }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (host_has_neon) {
+            mul_mod255_array_neon(p8_v.data(), p8_v.data(), len);
+            mul_mod65535_array_neon(p16_v.data(), p16_v.data(), len);
+            REQUIRE(p8_s == p8_v);
+            REQUIRE(p16_s == p16_v);
+        }
 #endif
+    }
+
+    // Shifted partial-overlap mul_mod*_array parity (left-shifted & right-shifted by 1..7 lanes)
+    for (size_t shift : {size_t{1}, size_t{3}, size_t{4}, size_t{7}}) {
+        for (size_t len : {size_t{5}, size_t{16}, size_t{19}, size_t{35}}) {
+            std::vector<uint32_t> init(len + shift);
+            for (size_t i = 0u; i < init.size(); ++i) init[i] = rng.next_u32();
+            // Right-shifted overlap (dst = buf + shift, rhs = buf)
+            {
+                auto s8 = init, d8 = init, s16 = init, d16 = init;
+                mul_mod255_array_scalar(s8.data() + shift, s8.data(), len);
+                mul_mod255_array(d8.data() + shift, d8.data(), len);
+                REQUIRE(s8 == d8);
+                mul_mod65535_array_scalar(s16.data() + shift, s16.data(), len);
+                mul_mod65535_array(d16.data() + shift, d16.data(), len);
+                REQUIRE(s16 == d16);
+#if defined(__aarch64__) || defined(_M_ARM64)
+                if (host_has_neon) {
+                    auto n8 = init, n16 = init;
+                    mul_mod255_array_neon(n8.data() + shift, n8.data(), len);
+                    REQUIRE(s8 == n8);
+                    mul_mod65535_array_neon(n16.data() + shift, n16.data(), len);
+                    REQUIRE(s16 == n16);
+                }
+#endif
+            }
+            // Left-shifted overlap (dst = buf, rhs = buf + shift)
+            {
+                auto s8 = init, d8 = init, s16 = init, d16 = init;
+                mul_mod255_array_scalar(s8.data(), s8.data() + shift, len);
+                mul_mod255_array(d8.data(), d8.data() + shift, len);
+                REQUIRE(s8 == d8);
+                mul_mod65535_array_scalar(s16.data(), s16.data() + shift, len);
+                mul_mod65535_array(d16.data(), d16.data() + shift, len);
+                REQUIRE(s16 == d16);
+#if defined(__aarch64__) || defined(_M_ARM64)
+                if (host_has_neon) {
+                    auto n8 = init, n16 = init;
+                    mul_mod255_array_neon(n8.data(), n8.data() + shift, len);
+                    REQUIRE(s8 == n8);
+                    mul_mod65535_array_neon(n16.data(), n16.data() + shift, len);
+                    REQUIRE(s16 == n16);
+                }
+#endif
+            }
+        }
     }
 
     // Large-size (32768, 131072) parity: mixed noncanonical inputs AND a nonzero impulse whose exact
@@ -1000,6 +1090,11 @@ void test_fwht_and_locators() {
                 if (modsel == 0) fwht_mod255_avx512(m_z.data(), n); else fwht_mod65535_avx512(m_z.data(), n);
                 REQUIRE(m_s == m_z);
             }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+            if (host_has_neon) {
+                if (modsel == 0) fwht_mod255_neon(m_v.data(), n); else fwht_mod65535_neon(m_v.data(), n);
+                REQUIRE(m_s == m_v);
+            }
 #endif
             // (b) Nonzero impulse (noncanonical value) vs closed form, across all backends.
             const size_t p = static_cast<size_t>(rng.next_u32()) & (n - 1u);
@@ -1020,6 +1115,11 @@ void test_fwht_and_locators() {
             if (run_fwht_avx512_native || run_fwht_avx512_stub) {
                 if (modsel == 0) fwht_mod255_avx512(i_z.data(), n); else fwht_mod65535_avx512(i_z.data(), n);
                 REQUIRE(i_s == i_z);
+            }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+            if (host_has_neon) {
+                if (modsel == 0) fwht_mod255_neon(i_v.data(), n); else fwht_mod65535_neon(i_v.data(), n);
+                REQUIRE(i_s == i_v);
             }
 #endif
             // Runtime dispatcher agrees with scalar on the impulse.
@@ -1047,6 +1147,12 @@ void test_fwht_and_locators() {
         if (run_fwht_avx512_native || run_fwht_avx512_stub) {
             fwht_mod255_avx512(copy.data(), 3u);
             fwht_mod65535_avx512(copy.data(), 3u);
+            REQUIRE(copy == guard);
+        }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (host_has_neon) {
+            fwht_mod255_neon(copy.data(), 3u);
+            fwht_mod65535_neon(copy.data(), 3u);
             REQUIRE(copy == guard);
         }
 #endif
@@ -1079,7 +1185,7 @@ void test_fwht_and_locators() {
 
     // 4d. Exact GF(2^8) locator L(x_m) & L'(x_l) vs brute-force product
     //     across Scalar & AVX2, all domain sizes 1..256, and zero/overlapping/disjoint shifts.
-    const std::array<IsaLevel, 2> test_isas = {IsaLevel::Scalar, IsaLevel::Avx2};
+    const std::array<IsaLevel, 3> test_isas = {IsaLevel::Scalar, IsaLevel::Neon, IsaLevel::Avx2};
     for (IsaLevel isa : test_isas) {
         if (!isa_supported(isa)) {
             continue;

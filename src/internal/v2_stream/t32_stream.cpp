@@ -146,6 +146,9 @@ inline void batch_matmul_gf32_64b_indexed(const serval::KernelTable& kt,
 }
 
 [[nodiscard]] inline uint32_t ctz64_baseline(uint64_t x) noexcept {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+    return (x == 0u) ? 64u : static_cast<uint32_t>(__builtin_ctzll(x));
+#else
     // Caller guarantees x != 0. Binary search compiles to baseline shifts/masks (zero TZCNT).
     uint32_t n = 0u;
     if ((x & 0x00000000FFFFFFFFULL) == 0u) { n += 32u; x >>= 32u; }
@@ -155,6 +158,7 @@ inline void batch_matmul_gf32_64b_indexed(const serval::KernelTable& kt,
     if ((x & 0x0000000000000003ULL) == 0u) { n += 2u;  x >>= 2u;  }
     if ((x & 0x0000000000000001ULL) == 0u) { n += 1u; }
     return n;
+#endif
 }
 
 [[nodiscard]] inline uint32_t bit128_first_set(const Bit128& b) noexcept {

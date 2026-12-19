@@ -96,6 +96,8 @@ constexpr size_t kSatMaxWsBytes =
     uint32_t r = 0u;
     __asm__("{bsfl %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x) : "cc");
     return r;
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+    return static_cast<uint32_t>(__builtin_ctz(x));
 #else
     uint32_t r = 0u;
     while ((x & 1u) == 0u) {
@@ -114,6 +116,8 @@ constexpr size_t kSatMaxWsBytes =
     uint64_t r = 0u;
     __asm__("{bsfq %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x) : "cc");
     return static_cast<uint32_t>(r);
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+    return static_cast<uint32_t>(__builtin_ctzll(x));
 #else
     uint32_t r = 0u;
     while ((x & uint64_t{1u}) == 0u) {
@@ -548,7 +552,7 @@ void lch_fft_scalar_gf16_impl(uint16_t* buf, uint32_t size, uint16_t shift) noex
     if (q >= 4u) {
         const KernelTable& kt = get_kernels();
         if (kt.lch_fft_1d_gf16 != &::serval::detail::scalar_lch_fft_1d_gf16) {
-            if (q >= 5u || kt.isa == IsaLevel::Avx2Gfni) {
+            if (q >= 5u || kt.isa == IsaLevel::Avx2Gfni || kt.isa == IsaLevel::Neon) {
                 kt.lch_fft_1d_gf16(buf, q, shift);
                 return;
             }
@@ -576,7 +580,7 @@ void lch_ifft_scalar_gf16_impl(uint16_t* buf, uint32_t size, uint16_t shift) noe
     if (q >= 4u) {
         const KernelTable& kt = get_kernels();
         if (kt.lch_ifft_1d_gf16 != &::serval::detail::scalar_lch_ifft_1d_gf16) {
-            if (q >= 5u || kt.isa == IsaLevel::Avx2Gfni) {
+            if (q >= 5u || kt.isa == IsaLevel::Avx2Gfni || kt.isa == IsaLevel::Neon) {
                 kt.lch_ifft_1d_gf16(buf, q, shift);
                 return;
             }

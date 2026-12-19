@@ -3341,18 +3341,40 @@ void stream_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
         return;
     }
 
+    bool has_dst_alias = false;
+    uint32_t dst_c = accumulate ? 1u : 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (srcs[i] == dst) {
+            has_dst_alias = true;
+            dst_c ^= coeffs[i];
+        }
+    }
+    if (has_dst_alias) {
+        if (dst_c == 0u) {
+            accumulate = false;
+        } else {
+            if (dst_c != 1u) {
+                avx512_gfni_scale_gf32_1src(dst, dst, dst_c, coded_bytes, false);
+            }
+            accumulate = true;
+        }
+    }
+
     const size_t q = coded_bytes >> 2u;
     const size_t q2 = q * 2u;
     const size_t q3 = q * 3u;
 
     // Precompute Karatsuba bytes once per source chunk of <= 32.
     Tw32Entry tw_buf[32];
+    uint32_t chunk_c[32];
 
     for (uint32_t base = 0u; base < cnt; base += 32u) {
         const uint32_t n = (cnt - base > 32u) ? 32u : (cnt - base);
         const bool acc_chunk = accumulate || (base > 0u);
         for (uint32_t i = 0u; i < n; ++i) {
-            tw_buf[i] = avx512_gfni_make_tw32(coeffs[base + i]);
+            const uint32_t c = (srcs[base + i] == dst) ? 0u : coeffs[base + i];
+            chunk_c[i] = c;
+            if (c != 0u) tw_buf[i] = avx512_gfni_make_tw32(c);
         }
 
         // 2x64B = 128B register-tiled delayed Karatsuba (single load of v0..v3 per 64B, 0 spills!).
@@ -3363,7 +3385,7 @@ void stream_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
             __m512i p0b = z, p1b = z, q0b = z, q1b = z, r0b = z, r1b = z;
 
             for (uint32_t i = 0u; i < n; ++i) {
-                if (coeffs[base + i] == 0u) continue;
+                if (chunk_c[i] == 0u) continue;
                 const uint8_t* const sp = srcs[base + i] + off;
                 const Tw32Entry& tw = tw_buf[i];
                 {
@@ -3442,7 +3464,7 @@ void stream_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
             __m512i p0 = z, p1 = z, q0 = z, q1 = z, r0 = z, r1 = z;
 
             for (uint32_t i = 0u; i < n; ++i) {
-                if (coeffs[base + i] == 0u) continue;
+                if (chunk_c[i] == 0u) continue;
                 const uint8_t* const sp = srcs[base + i] + off;
                 const Tw32Entry& tw = tw_buf[i];
                 const __m512i v0 = _mm512_loadu_si512(sp);
@@ -3488,7 +3510,7 @@ void stream_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
             __m512i p0 = z, p1 = z, q0 = z, q1 = z, r0 = z, r1 = z;
 
             for (uint32_t i = 0u; i < n; ++i) {
-                if (coeffs[base + i] == 0u) continue;
+                if (chunk_c[i] == 0u) continue;
                 const uint8_t* const sp = srcs[base + i] + off;
                 const Tw32Entry& tw = tw_buf[i];
                 const __m512i v0 = _mm512_maskz_loadu_epi8(mk, sp);

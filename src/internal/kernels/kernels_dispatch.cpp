@@ -86,6 +86,11 @@ const KernelTable& get_kernels_for_isa(IsaLevel isa) noexcept {
         case IsaLevel::Scalar:
             return detail::get_kernels_scalar();
         case IsaLevel::Neon:
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+            if (detail::arm64_has_sha3()) {
+                return detail::get_kernels_neon_sha3();
+            }
+#endif
 #if (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)
             if (isa_supported(IsaLevel::Neon)) {
                 return detail::get_kernels_neon();

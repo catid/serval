@@ -142,6 +142,17 @@ fn main() {
     for rel in baseline_sources {
         println!("cargo:rerun-if-changed={}", root.join(rel).display());
     }
+    for rel in [
+        "src/internal/kernels/kernels_neon_impl.hpp",
+        "src/internal/v2_stream/v2_stream_arm64_impl.hpp",
+        "src/internal/v2_stream/v2_stream_nibble_impl.hpp",
+        "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp",
+    ] {
+        let p = root.join(rel);
+        if p.is_file() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -194,7 +205,12 @@ fn main() {
         }
         x86_baseline_flags = filter_supported(&root, is_msvc, &raw);
     } else if !is_msvc && target_arch == "aarch64" {
-        arm64_baseline_flags = filter_supported(&root, is_msvc, &["-march=armv8-a"]);
+        let raw_arm: &[&str] = if target_os == "macos" {
+            &["-mcpu=generic", "-march=armv8-a"]
+        } else {
+            &["-march=armv8-a"]
+        };
+        arm64_baseline_flags = filter_supported(&root, is_msvc, raw_arm);
     }
 
     struct LeafGroup {
@@ -583,15 +599,37 @@ fn main() {
         core_global_defs.push("CHEETAH_RATELESS_HAS_NEON");
         leaves.push(LeafGroup {
             lib_name: "serval_isa_neon",
-            core_defs: &["CHEETAH_RATELESS_HAS_NEON_KERNELS"],
+            core_defs: &[
+                "CHEETAH_RATELESS_HAS_NEON_KERNELS",
+                "CHEETAH_RATELESS_HAS_FWHT_NEON",
+            ],
             tu_defs: &["CHEETAH_RATELESS_TU_NEON"],
             files: &[
+                "src/internal/core/fwht_neon.cpp",
                 "src/internal/kernels/kernels_neon.cpp",
                 "src/internal/v2_stream/v2_stream_neon.cpp",
             ],
             req_flags: &[],
             extra_flags: arm64_baseline_flags.clone(),
         });
+        let sha3_flags: &[&str] = if target_os == "macos" {
+            &["-mcpu=generic", "-march=armv8-a+sha3"]
+        } else {
+            &["-march=armv8-a+sha3"]
+        };
+        if all_supported(&root, is_msvc, sha3_flags) {
+            leaves.push(LeafGroup {
+                lib_name: "serval_isa_neon_sha3",
+                core_defs: &["CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS"],
+                tu_defs: &["CHEETAH_RATELESS_TU_NEON_SHA3"],
+                files: &[
+                    "src/internal/kernels/kernels_neon_sha3.cpp",
+                    "src/internal/v2_stream/v2_stream_neon_sha3.cpp",
+                ],
+                req_flags: sha3_flags,
+                extra_flags: Vec::new(),
+            });
+        }
     }
 
     // 1. Compile baseline core archive FIRST so GNU ld resolves references to leaf archives.

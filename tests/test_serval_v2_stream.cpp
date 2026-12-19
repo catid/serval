@@ -4146,6 +4146,29 @@ void test_c2_stream_simd_kernels() {
                 fn.stream_dot_gf16_1dst(got.data(), sptrs, c16s, 19u, S, acc);
                 CHECK(got == ref);
             }
+            // Exact-alias parity (srcs[i] == dst at late/duplicate/canceling positions across cnt = {1, 2, 4, 33, 65})
+            for (uint32_t acnt : {1u, 2u, 4u, 33u, 65u}) {
+                for (bool acc : {false, true}) {
+                    for (int mode = 0; mode < 2; ++mode) {
+                        std::vector<uint8_t> orig(S);
+                        for (auto& b : orig) b = static_cast<uint8_t>(rng.next());
+                        std::vector<uint8_t> got = orig;
+                        std::vector<uint8_t> ref = acc ? orig : std::vector<uint8_t>(S, 0u);
+                        const uint8_t* asrcs[65];
+                        uint16_t ac16[65];
+                        for (uint32_t i = 0u; i < acnt; ++i) {
+                            const bool alias_here = (i == acnt - 1u) || (mode == 1 && i == acnt / 2u);
+                            asrcs[i] = alias_here ? got.data() : sptrs[i % 20u];
+                            ac16[i] = (mode == 1 && alias_here)
+                                          ? uint16_t{0x35B7u}
+                                          : static_cast<uint16_t>((rng.next() & 0xFFFFu) | 1u);
+                            ref_gf16_mul_pkt(ref.data(), alias_here ? orig.data() : asrcs[i], ac16[i], S, true);
+                        }
+                        fn.stream_dot_gf16_1dst(got.data(), asrcs, ac16, acnt, S, acc);
+                        CHECK(got == ref);
+                    }
+                }
+            }
             {
                 const uint32_t bcnt = 70u;
                 std::vector<uint8_t> bdst_ref(bcnt * S, 0x91u);
@@ -4440,6 +4463,29 @@ void test_c2_stream_simd_kernels() {
                     CHECK(got32 == ref32);
                 }
             }
+            // Exact-alias parity (srcs[i] == dst at late/duplicate/kBatch>64 positions across cnt = {1, 2, 4, 33, 65})
+            for (uint32_t acnt : {1u, 2u, 4u, 33u, 65u}) {
+                for (bool acc : {false, true}) {
+                    for (int mode = 0; mode < 2; ++mode) {
+                        std::vector<uint8_t> orig32(S);
+                        for (auto& b : orig32) b = static_cast<uint8_t>(rng.next());
+                        std::vector<uint8_t> got32 = orig32;
+                        std::vector<uint8_t> ref32 = acc ? orig32 : std::vector<uint8_t>(S, 0u);
+                        const uint8_t* asrcs[65];
+                        uint32_t ac32[65];
+                        for (uint32_t i = 0u; i < acnt; ++i) {
+                            const bool alias_here = (i == acnt - 1u) || (mode == 1 && i == acnt / 2u);
+                            asrcs[i] = alias_here ? got32.data() : sptrs[i % 20u];
+                            ac32[i] = (mode == 1 && alias_here)
+                                          ? uint32_t{0x89ABCDEFu}
+                                          : (static_cast<uint32_t>(rng.next()) | 1u);
+                            ref_gf32_mul_pkt(ref32.data(), alias_here ? orig32.data() : asrcs[i], ac32[i], S, true);
+                        }
+                        fn.stream_dot_gf32_1dst(got32.data(), asrcs, ac32, acnt, S, acc);
+                        CHECK(got32 == ref32);
+                    }
+                }
+            }
             std::vector<uint8_t> dsts_ref(5u * S, 0x77u);
             std::vector<uint8_t> dsts_got = dsts_ref;
             uint8_t* dptrs[5];
@@ -4506,6 +4552,11 @@ void test_c2_stream_simd_kernels() {
 #if defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)
     if (serval::isa_supported(serval::IsaLevel::Neon)) {
         verify_suite(SERVAL_MAKE_STREAM_SUITE("neon", 0xC2A64001ULL, neon));
+    }
+#endif
+#if defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+    if (serval::isa_supported(serval::IsaLevel::Neon) && serval::detail::arm64_has_sha3()) {
+        verify_suite(SERVAL_MAKE_STREAM_SUITE("neon_sha3", 0xC2A64033ULL, neon_sha3));
     }
 #endif
 #undef SERVAL_MAKE_STREAM_SUITE

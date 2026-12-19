@@ -2568,6 +2568,9 @@ CHEETAH_NOINLINE void scalar_eval_subcoset_small_gf8_impl(uint8_t* dst,
                                                           uint32_t shortened_log_q,
                                                           size_t byte_begin,
                                                           size_t byte_end) noexcept {
+    if (log_n > 8u || sub_log_n > log_n) {
+        return;
+    }
     const uint32_t m = uint32_t{1u} << sub_log_n;
     if (log_n == sub_log_n) {
         const size_t nbytes = byte_end - byte_begin;
@@ -2583,7 +2586,7 @@ CHEETAH_NOINLINE void scalar_eval_subcoset_small_gf8_impl(uint8_t* dst,
     }
     uint8_t w_all[8]{};
     w_all[0] = z;
-    for (uint32_t s = 0u; s + 1u < log_n; ++s) {
+    for (uint32_t s = 0u; s + 1u < log_n && s + 1u < 8u; ++s) {
         w_all[s + 1u] = static_cast<uint8_t>(gf8_square(w_all[s]) ^ w_all[s]);
     }
     const bool use_shortened =
@@ -2674,6 +2677,9 @@ CHEETAH_NOINLINE void scalar_eval_subcoset_small_gf16_impl(PlaneSlab dst,
                                                            uint32_t shortened_log_q,
                                                            size_t byte_begin,
                                                            size_t byte_end) noexcept {
+    if (log_n > 16u || sub_log_n > log_n) {
+        return;
+    }
     const uint32_t m = uint32_t{1u} << sub_log_n;
     if (log_n == sub_log_n) {
         const size_t nbytes = byte_end - byte_begin;
@@ -2688,7 +2694,7 @@ CHEETAH_NOINLINE void scalar_eval_subcoset_small_gf16_impl(PlaneSlab dst,
     }
     uint16_t w_all[16]{};
     w_all[0] = z;
-    for (uint32_t s = 0u; s + 1u < log_n; ++s) {
+    for (uint32_t s = 0u; s + 1u < log_n && s + 1u < 16u; ++s) {
         w_all[s + 1u] = static_cast<uint16_t>(gf16_square(w_all[s]) ^ w_all[s]);
     }
     const bool use_shortened =
@@ -2786,6 +2792,9 @@ CHEETAH_NOINLINE void scalar_eval_subcoset_small_gf32_impl(PlaneSlab dst,
                                                            uint32_t shortened_log_q,
                                                            size_t byte_begin,
                                                            size_t byte_end) noexcept {
+    if (log_n > 24u || sub_log_n > log_n) {
+        return;
+    }
     const uint32_t m = uint32_t{1u} << sub_log_n;
     if (log_n == sub_log_n) {
         const size_t nbytes = byte_end - byte_begin;
@@ -2805,7 +2814,7 @@ CHEETAH_NOINLINE void scalar_eval_subcoset_small_gf32_impl(PlaneSlab dst,
     };
     uint32_t w_all[24]{};
     w_all[0] = z;
-    for (uint32_t s = 0u; s + 1u < log_n; ++s) {
+    for (uint32_t s = 0u; s + 1u < log_n && s + 1u < 24u; ++s) {
         w_all[s + 1u] = gf32_square(w_all[s]) ^ w_all[s];
     }
     const bool use_shortened =
