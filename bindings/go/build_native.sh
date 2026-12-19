@@ -107,9 +107,15 @@ if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
     fi
 elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
     BASELINE_FLAGS+=(-march=armv8-a)
-    CORE_DEFS+=(-DCHEETAH_RATELESS_HAS_NEON=1 -DCHEETAH_RATELESS_HAS_NEON_KERNELS=1)
+    CORE_DEFS+=(-DCHEETAH_RATELESS_HAS_NEON=1 -DCHEETAH_RATELESS_HAS_NEON_KERNELS=1 -DCHEETAH_RATELESS_HAS_FWHT_NEON=1)
+    LEAF_JOBS+=("neon_fwht|src/internal/core/fwht_neon.cpp|-DCHEETAH_RATELESS_TU_NEON=1 -march=armv8-a")
     LEAF_JOBS+=("neon_k|src/internal/kernels/kernels_neon.cpp|-DCHEETAH_RATELESS_TU_NEON=1 -march=armv8-a")
     LEAF_JOBS+=("neon_v2|src/internal/v2_stream/v2_stream_neon.cpp|-DCHEETAH_RATELESS_TU_NEON=1 -march=armv8-a")
+    if supports_flags -march=armv8-a+sha3; then
+        CORE_DEFS+=(-DCHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS=1)
+        LEAF_JOBS+=("neon_sha3_k|src/internal/kernels/kernels_neon_sha3.cpp|-DCHEETAH_RATELESS_TU_NEON_SHA3=1 -march=armv8-a+sha3")
+        LEAF_JOBS+=("neon_sha3_v2|src/internal/v2_stream/v2_stream_neon_sha3.cpp|-DCHEETAH_RATELESS_TU_NEON_SHA3=1 -march=armv8-a+sha3")
+    fi
 fi
 
 BASELINE_SOURCES=(

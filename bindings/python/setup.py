@@ -278,10 +278,26 @@ class ServalBuildExt(build_ext):
                 leaf_jobs.append(("avx512g_v2", src_root / "src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp", fl))
         elif arch in ("aarch64", "arm64"):
             baseline_flags = filter_supported(cxx, ["-march=armv8-a"])
-            core_defs.extend(["-DCHEETAH_RATELESS_HAS_NEON=1", "-DCHEETAH_RATELESS_HAS_NEON_KERNELS=1"])
+            core_defs.extend(
+                [
+                    "-DCHEETAH_RATELESS_HAS_NEON=1",
+                    "-DCHEETAH_RATELESS_HAS_NEON_KERNELS=1",
+                    "-DCHEETAH_RATELESS_HAS_FWHT_NEON=1",
+                ]
+            )
             fl = ["-DCHEETAH_RATELESS_TU_NEON=1", *baseline_flags]
+            leaf_jobs.append(("neon_fwht", src_root / "src/internal/core/fwht_neon.cpp", fl))
             leaf_jobs.append(("neon_k", src_root / "src/internal/kernels/kernels_neon.cpp", fl))
             leaf_jobs.append(("neon_v2", src_root / "src/internal/v2_stream/v2_stream_neon.cpp", fl))
+            if supports_flags(cxx, ["-march=armv8-a+sha3"]):
+                core_defs.append("-DCHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS=1")
+                fl_sha3 = ["-DCHEETAH_RATELESS_TU_NEON_SHA3=1", "-march=armv8-a+sha3"]
+                leaf_jobs.append(
+                    ("neon_sha3_k", src_root / "src/internal/kernels/kernels_neon_sha3.cpp", fl_sha3)
+                )
+                leaf_jobs.append(
+                    ("neon_sha3_v2", src_root / "src/internal/v2_stream/v2_stream_neon_sha3.cpp", fl_sha3)
+                )
 
         baseline_sources = [
             src_root / "src/workspace.cpp",

@@ -4505,6 +4505,11 @@ void test_c2_stream_simd_kernels() {
         verify_suite(SERVAL_MAKE_STREAM_SUITE("neon", 0xC2A64001ULL, neon));
     }
 #endif
+#if defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+    if (serval::isa_supported(serval::IsaLevel::Neon) && serval::detail::arm64_has_sha3()) {
+        verify_suite(SERVAL_MAKE_STREAM_SUITE("neon_sha3", 0xC2A64033ULL, neon_sha3));
+    }
+#endif
 #undef SERVAL_MAKE_STREAM_SUITE
 
     // 2. End-to-End W=1024 M2-DEC Multi-ISA Parity crossing bank transitions (q_r: 0 -> 1 -> 2)

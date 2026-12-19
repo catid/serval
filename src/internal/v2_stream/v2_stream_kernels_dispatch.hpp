@@ -11,6 +11,10 @@
 #include "internal/cheetah_compiler.hpp"
 #include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
 
+namespace serval::detail {
+[[nodiscard]] bool arm64_has_sha3() noexcept;
+}  // namespace serval::detail
+
 namespace serval::v2::stream {
 
 static_assert(static_cast<uint32_t>(serval::IsaLevel::Scalar) == 0u);
@@ -115,6 +119,19 @@ SERVAL_V2_RESOLVE_FN(stream_mul_add_gf32_1src)
     do {                                                                      \
         if (CHEETAH_LIKELY((ISA) == serval::IsaLevel::Avx2Gfni)) {            \
             FN##_avx2_gfni(__VA_ARGS__);                                      \
+            return;                                                           \
+        }                                                                     \
+        resolve_##FN(ISA)(__VA_ARGS__);                                       \
+    } while (false)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+# define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
+    do {                                                                      \
+        if (CHEETAH_LIKELY((ISA) == serval::IsaLevel::Neon)) {                \
+            if (CHEETAH_LIKELY(serval::detail::arm64_has_sha3())) {           \
+                FN##_neon_sha3(__VA_ARGS__);                                  \
+            } else {                                                          \
+                FN##_neon(__VA_ARGS__);                                       \
+            }                                                                 \
             return;                                                           \
         }                                                                     \
         resolve_##FN(ISA)(__VA_ARGS__);                                       \

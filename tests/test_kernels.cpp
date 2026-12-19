@@ -78,6 +78,27 @@ std::vector<const KernelTable*> collect_available_kernels() {
     return out;
 }
 
+std::vector<const KernelTable*> collect_all_testable_kernels() {
+    std::vector<const KernelTable*> out = collect_available_kernels();
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)
+    if (isa_supported(IsaLevel::Neon)) {
+        const KernelTable* base_neon = &detail::get_kernels_neon();
+        if (std::find(out.begin(), out.end(), base_neon) == out.end()) {
+            out.push_back(base_neon);
+        }
+#if defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+        if (detail::arm64_has_sha3()) {
+            const KernelTable* sha3_neon = &detail::get_kernels_neon_sha3();
+            if (std::find(out.begin(), out.end(), sha3_neon) == out.end()) {
+                out.push_back(sha3_neon);
+            }
+        }
+#endif
+    }
+#endif
+    return out;
+}
+
 // ============================================================================
 // Independent Brute-Force Algebraic Oracles
 // ============================================================================
@@ -2876,8 +2897,21 @@ void verify_phase4b_dispatch_slots(const std::vector<const KernelTable*>& kernel
                 CHECK(kt->eval_subcoset_small_gf16 != scalar.eval_subcoset_small_gf16);
                 CHECK(kt->eval_subcoset_small_gf32 != scalar.eval_subcoset_small_gf32);
             }
-            if (kt->isa == IsaLevel::Avx2Gfni || kt->isa == IsaLevel::Avx512Gfni) {
+            if (kt->isa == IsaLevel::Avx2Gfni || kt->isa == IsaLevel::Avx512Gfni ||
+                kt->isa == IsaLevel::Neon) {
                 CHECK(kt->mul_vec_gf32 != scalar.mul_vec_gf32);
+            }
+            if (kt->isa == IsaLevel::Neon) {
+                CHECK(kt->batch_inv_gf16 != scalar.batch_inv_gf16);
+                CHECK(kt->batch_inv_gf32 != scalar.batch_inv_gf32);
+                CHECK(kt->lch_fft_1d_gf16 != scalar.lch_fft_1d_gf16);
+                CHECK(kt->lch_ifft_1d_gf16 != scalar.lch_ifft_1d_gf16);
+                CHECK(kt->eval_point_gf8 != scalar.eval_point_gf8);
+                CHECK(kt->eval_point_gf16 != scalar.eval_point_gf16);
+                CHECK(kt->eval_point_gf32 != scalar.eval_point_gf32);
+                CHECK(kt->eval_subcoset_small_gf8 != scalar.eval_subcoset_small_gf8);
+                CHECK(kt->eval_subcoset_small_gf16 != scalar.eval_subcoset_small_gf16);
+                CHECK(kt->eval_subcoset_small_gf32 != scalar.eval_subcoset_small_gf32);
             }
         }
     }
@@ -4727,11 +4761,12 @@ void test_gf8_0x11d_exhaustive_cross_isa(const std::vector<const KernelTable*>& 
 }  // namespace
 
 int main() {
-    const auto kernels = collect_available_kernels();
-    CHECK(!kernels.empty());
+    const auto dispatch_kernels = collect_available_kernels();
+    const auto kernels = collect_all_testable_kernels();
+    CHECK(!dispatch_kernels.empty() && !kernels.empty());
     test_baseline_ctz_and_tower_helpers();
     test_gf8_0x11d_exhaustive_cross_isa(kernels);
-    test_dispatch(kernels);
+    test_dispatch(dispatch_kernels);
     test_affine_and_gf8_primitives(kernels);
     test_vector_and_r2_primitives(kernels);
     test_matmul(kernels);
