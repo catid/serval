@@ -230,14 +230,17 @@ serval_status_t encoder_add_source(serval_stream_v2_encoder_t* enc,
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     const uint64_t magic = read_handle_magic(enc);
+    if (CHEETAH_LIKELY(magic == kR4EncMagicTag)) {
+        if (CHEETAH_UNLIKELY(tier != SERVAL_UEP_TIER_HIGH)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        return r4_encoder_add_source(reinterpret_cast<R4Encoder*>(enc), seq, data, data_bytes);
+    }
     if (magic == kUepEncMagicTag) {
         return uep_encoder_add_source(reinterpret_cast<UepEncoder*>(enc), seq, tier, data, data_bytes);
     }
     if (tier != SERVAL_UEP_TIER_HIGH) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (magic == kR4EncMagicTag) {
-        return r4_encoder_add_source(reinterpret_cast<R4Encoder*>(enc), seq, data, data_bytes);
     }
     if (magic == kT32EncMagicTag) {
         return t32_encoder_add_source(reinterpret_cast<T32Encoder*>(enc), seq, data, data_bytes);
@@ -442,14 +445,17 @@ serval_status_t decoder_add_source(serval_stream_v2_decoder_t* dec,
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     const uint64_t magic = read_handle_magic(dec);
+    if (CHEETAH_LIKELY(magic == kM2DecMagicTag)) {
+        if (CHEETAH_UNLIKELY(tier != SERVAL_UEP_TIER_HIGH)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        return m2_decoder_add_source(reinterpret_cast<M2Decoder*>(dec), seq, data, data_bytes);
+    }
     if (magic == kUepDecMagicTag) {
         return uep_decoder_add_source(reinterpret_cast<UepDecoder*>(dec), seq, tier, data, data_bytes);
     }
     if (tier != SERVAL_UEP_TIER_HIGH) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (magic == kM2DecMagicTag) {
-        return m2_decoder_add_source(reinterpret_cast<M2Decoder*>(dec), seq, data, data_bytes);
     }
     if (magic == kT32DecMagicTag) {
         return t32_decoder_add_source(reinterpret_cast<T32Decoder*>(dec), seq, data, data_bytes);
