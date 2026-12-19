@@ -100,6 +100,15 @@ void stream_dot_gf32_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, co
 void stream_mul_add_gf32_1src_neon_sha3(uint8_t* const* dsts, uint32_t cnt, const uint8_t* src, const uint32_t* coeffs, size_t coded_bytes, bool accumulate) noexcept {
     impl_stream_mul_add_gf32_1src<Arm64NibbleOps>(dsts, cnt, src, coeffs, coded_bytes, accumulate);
 }
+void stream_uep_sr4_gf8_neon_sha3(uint8_t* sr_cache, size_t slot_stride, const uint8_t* const* srcs, uint32_t cnt, size_t coded_bytes) noexcept {
+    impl_stream_uep_sr4_gf8<Arm64NibbleOps>(sr_cache, slot_stride, srcs, cnt, coded_bytes);
+}
+void stream_uep_sr6_gf8_neon_sha3(uint8_t* sr_cache, size_t slot_stride, const uint8_t* const* srcs, uint32_t cnt, size_t coded_bytes) noexcept {
+    impl_stream_uep_sr6_gf8<Arm64NibbleOps>(sr_cache, slot_stride, srcs, cnt, coded_bytes);
+}
+void stream_uep_dot_gf32_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, size_t plane_stride, size_t q_simd, bool accumulate) noexcept {
+    impl_stream_uep_dot_gf32_1dst<Arm64NibbleOps>(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
+}
 
 }  // namespace serval::v2::stream
 

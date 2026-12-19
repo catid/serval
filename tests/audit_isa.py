@@ -251,24 +251,46 @@ def audit_arm64_neon_object(
     if not obj_path.is_file():
         errors.append(f"Requested ARM64 object does not exist: {obj_path}")
         return 0
-    hdr = run_cmd(["readelf", "-h", str(obj_path)])
-    if "AArch64" not in hdr:
-        errors.append(f"Requested ARM64 object is not an AArch64 ELF object: {obj_path}")
-        return 0
-    sec = run_cmd(["readelf", "-W", "-S", str(obj_path)])
-    if ".gnu.lto" in sec or ".llvm.lto" in sec:
-        errors.append(f"LTO IR section found in ARM64 {tier_lbl} object: {obj_path}")
-    if re.search(r"\.(?:init_array|ctors)\b", sec):
-        errors.append(f"Forbidden .init_array/.ctors section in ARM64 {tier_lbl} object: {obj_path}")
-    if is_simd_leaf:
-        grp = run_cmd(["readelf", "-W", "-g", str(obj_path)])
-        if re.search(r"COMDAT group section.*\n(?:[^\n]*\n)*?[^\n]*\.text", grp):
-            errors.append(f"Executable .text COMDAT group in ARM64 {tier_lbl} object: {obj_path}")
-        syms = run_cmd(["readelf", "-W", "-s", str(obj_path)])
-        for line in syms.splitlines():
-            toks = line.split()
-            if len(toks) >= 8 and toks[3] == "FUNC" and toks[4] in ("WEAK", "UNIQUE") and toks[6] != "UND":
-                errors.append(f"Defined {toks[4]} FUNC '{toks[7]}' in ARM64 {tier_lbl} object: {obj_path}")
+    is_macho = obj_path.read_bytes()[:4] in (
+        b"\xcf\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+    )
+    if is_macho:
+        hv = run_cmd(["otool", "-hv", str(obj_path)])
+        if "ARM64" not in hv:
+            errors.append(f"Requested ARM64 object is not an ARM64 Mach-O object: {obj_path}")
+            return 0
+        lc = run_cmd(["otool", "-l", str(obj_path)])
+        if "__LLVM" in lc and "__bitcode" in lc:
+            errors.append(f"Bitcode/LTO section found in ARM64 {tier_lbl} Mach-O object: {obj_path}")
+        if "__mod_init_func" in lc:
+            errors.append(f"Forbidden __mod_init_func initializer in ARM64 {tier_lbl} Mach-O object: {obj_path}")
+        if is_simd_leaf:
+            nm_m = run_cmd(["nm", "-m", str(obj_path)])
+            for line in nm_m.splitlines():
+                if "(__TEXT,__text)" in line and "weak external" in line:
+                    errors.append(f"Defined weak external __text symbol in ARM64 {tier_lbl} Mach-O object: {obj_path} ({line.strip()})")
+    else:
+        hdr = run_cmd(["readelf", "-h", str(obj_path)])
+        if "AArch64" not in hdr:
+            errors.append(f"Requested ARM64 object is not an AArch64 ELF object: {obj_path}")
+            return 0
+        sec = run_cmd(["readelf", "-W", "-S", str(obj_path)])
+        if ".gnu.lto" in sec or ".llvm.lto" in sec:
+            errors.append(f"LTO IR section found in ARM64 {tier_lbl} object: {obj_path}")
+        if re.search(r"\.(?:init_array|ctors)\b", sec):
+            errors.append(f"Forbidden .init_array/.ctors section in ARM64 {tier_lbl} object: {obj_path}")
+        if is_simd_leaf:
+            grp = run_cmd(["readelf", "-W", "-g", str(obj_path)])
+            if re.search(r"COMDAT group section.*\n(?:[^\n]*\n)*?[^\n]*\.text", grp):
+                errors.append(f"Executable .text COMDAT group in ARM64 {tier_lbl} object: {obj_path}")
+            syms = run_cmd(["readelf", "-W", "-s", str(obj_path)])
+            for line in syms.splitlines():
+                toks = line.split()
+                if len(toks) >= 8 and toks[3] == "FUNC" and toks[4] in ("WEAK", "UNIQUE") and toks[6] != "UND":
+                    errors.append(f"Defined {toks[4]} FUNC '{toks[7]}' in ARM64 {tier_lbl} object: {obj_path}")
 
     od = find_arm64_objdump()
     if od is None:
@@ -647,7 +669,19 @@ def verify_x86_64_linked_elf(path: Path) -> bool:
     return is_x86_64 and is_linked
 
 
+def is_macho_file(path: Path) -> bool:
+    return path.is_file() and path.read_bytes()[:4] in (
+        b"\xcf\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+    )
+
+
 def verify_arm64_linked_elf(path: Path) -> bool:
+    if is_macho_file(path):
+        hv = run_cmd(["otool", "-hv", str(path)])
+        return ("ARM64" in hv) and bool(re.search(r"\b(?:EXECUTE|DYLIB|BUNDLE)\b", hv))
     hdr = run_cmd(["readelf", "-h", str(path)])
     is_arm64 = "AArch64" in hdr
     is_linked = bool(re.search(r"^\s*Type:\s+(?:EXEC|DYN)\b", hdr, re.M))
@@ -899,6 +933,33 @@ def audit_shared_library(
     errors: List[str],
     verbose: bool,
 ) -> int:
+    if is_macho_file(so_path):
+        nm_mach = run_cmd(["nm", "-gU", str(so_path)])
+        defined_serval: List[str] = []
+        non_serval: List[str] = []
+        for line in nm_mach.splitlines():
+            cols = line.split()
+            if len(cols) >= 3 and cols[1] in ("T", "D", "S", "B"):
+                raw_sym = cols[2]
+                sym = raw_sym[1:] if raw_sym.startswith("_") else raw_sym
+                if sym in IGNORED_LINKER_DYNSYMS:
+                    continue
+                if cols[1] == "T" and sym.startswith("serval_"):
+                    defined_serval.append(sym)
+                else:
+                    non_serval.append(f"{cols[1]} {sym}")
+        defined_serval.sort()
+        if defined_serval != header_exports:
+            missing = sorted(set(header_exports) - set(defined_serval))
+            extra = sorted(set(defined_serval) - set(header_exports))
+            errors.append(
+                f"{so_path.name}: Mach-O export mismatch (got {len(defined_serval)}, expected {len(header_exports)}); "
+                f"missing={missing[:5]} extra={extra[:5]}"
+            )
+        if non_serval:
+            errors.append(f"{so_path.name}: unexpected non-serval Mach-O dynamic exports: {non_serval[:10]}")
+        return len(defined_serval)
+
     nm_dyn = run_cmd(["nm", "-D", "--defined-only", str(so_path)])
     defined_serval: List[str] = []
     non_serval: List[str] = []
@@ -1155,9 +1216,10 @@ def audit_arm64_linked_elf(
 
 
 def run_audit(args: argparse.Namespace) -> int:
-    for tool in ("objdump", "readelf", "nm"):
+    req_tools = ("otool", "nm") if sys.platform == "darwin" else ("objdump", "readelf", "nm")
+    for tool in req_tools:
         if shutil.which(tool) is None:
-            print(f"ERROR: required binutils tool '{tool}' not found on PATH", file=sys.stderr)
+            print(f"ERROR: required binary inspection tool '{tool}' not found on PATH", file=sys.stderr)
             return 2
 
     build_dir = args.build_dir.resolve()
@@ -1322,10 +1384,12 @@ def run_audit(args: argparse.Namespace) -> int:
     check_hooks_off = args.hooks_off or (cache_hooks_off is True)
     hooks_checked_count = 0
     so_path = find_artifact(build_dir, "libserval.so", args.config)
+    if so_path is None:
+        so_path = find_artifact(build_dir, "libserval.dylib", args.config)
     extra_linked_elfs: List[Path] = [Path(p).resolve() for p in (args.linked_elf or [])]
     if check_hooks_off:
         artifacts: List[Path] = list(objs)
-        for extra_name in ("libcheetah_rateless.a", "libserval.a", "libserval.so"):
+        for extra_name in ("libcheetah_rateless.a", "libserval.a", "libserval.so", "libserval.dylib"):
             p = find_artifact(build_dir, extra_name, args.config)
             if p is not None:
                 artifacts.append(p)

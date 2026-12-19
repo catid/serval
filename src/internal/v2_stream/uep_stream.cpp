@@ -733,18 +733,53 @@ void fused_dot_1dst_gf16(const serval::KernelTable& kt,
     serval::PlaneRows drows{};
     drows.rows[0] = &d0;
     drows.rows[1] = &d1;
+    bool has_dst_alias = false;
+    uint16_t dst_c16 = accumulate ? 1u : 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (srcs[i] == dst_base) {
+            has_dst_alias = true;
+            dst_c16 ^= coeffs[i];
+        }
+    }
+    bool acc_cur = accumulate;
+    if (has_dst_alias) {
+        if (dst_c16 == 0u) {
+            acc_cur = false;
+        } else {
+            if (dst_c16 != 1u) {
+                const uint8_t* self0 = d0;
+                const uint8_t* self1 = d1;
+                serval::ConstPlaneRows self_rows{};
+                self_rows.rows[0] = &self0;
+                self_rows.rows[1] = &self1;
+                kt.matmul_gf16(drows, 1u, self_rows, 1u, &dst_c16, 0u, q_simd, false);
+            }
+            acc_cur = true;
+        }
+    }
     const uint8_t* s0[16];
     const uint8_t* s1[16];
-    for (uint32_t i0 = 0u; i0 < cnt; i0 += 16u) {
-        const uint32_t n = (cnt - i0 > 16u) ? 16u : (cnt - i0);
-        for (uint32_t k = 0u; k < n; ++k) {
-            s0[k] = srcs[i0 + k];
-            s1[k] = srcs[i0 + k] + plane_stride;
+    uint16_t c_batch[16];
+    uint32_t idx = 0u;
+    while (idx < cnt) {
+        uint32_t n = 0u;
+        for (; idx < cnt && n < 16u; ++idx) {
+            if (has_dst_alias && srcs[idx] == dst_base) continue;
+            s0[n] = srcs[idx];
+            s1[n] = srcs[idx] + plane_stride;
+            c_batch[n] = coeffs[idx];
+            ++n;
         }
+        if (n == 0u) break;
         serval::ConstPlaneRows srows{};
         srows.rows[0] = s0;
         srows.rows[1] = s1;
-        kt.matmul_gf16(drows, 1u, srows, n, coeffs + i0, 0u, q_simd, accumulate || (i0 > 0u));
+        kt.matmul_gf16(drows, 1u, srows, n, c_batch, 0u, q_simd, acc_cur);
+        acc_cur = true;
+    }
+    if (!acc_cur) {
+        std::memset(d0, 0, q_simd);
+        std::memset(d1, 0, q_simd);
     }
 }
 
@@ -762,18 +797,75 @@ void fused_dot_1dst_gf8(const serval::KernelTable& kt,
         return;
     }
     if (all_ones_xor) {
-        uint32_t start = 0u;
-        if (!accumulate) {
-            std::memcpy(dst_base, srcs[0], q_simd);
-            start = 1u;
+        bool has_dst_alias = false;
+        uint32_t dst_one = accumulate ? 1u : 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (srcs[i] == dst_base) {
+                has_dst_alias = true;
+                dst_one ^= 1u;
+            }
         }
-        for (uint32_t i = start; i < cnt; ++i) {
-            kt.xor_buf(dst_base, srcs[i], q_simd);
+        if (!has_dst_alias) {
+            uint32_t start = 0u;
+            if (!accumulate) {
+                std::memcpy(dst_base, srcs[0], q_simd);
+                start = 1u;
+            }
+            for (uint32_t i = start; i < cnt; ++i) {
+                kt.xor_buf(dst_base, srcs[i], q_simd);
+            }
+            return;
         }
+        bool acc_cur = (dst_one != 0u);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (srcs[i] == dst_base) continue;
+            if (!acc_cur) {
+                std::memcpy(dst_base, srcs[i], q_simd);
+                acc_cur = true;
+            } else {
+                kt.xor_buf(dst_base, srcs[i], q_simd);
+            }
+        }
+        if (!acc_cur) std::memset(dst_base, 0, q_simd);
         return;
     }
     uint8_t* d0 = dst_base;
-    kt.matmul_gf8(&d0, 1u, srcs, cnt, coeffs, 0u, q_simd, accumulate);
+    bool has_dst_alias = false;
+    uint8_t dst_c8 = accumulate ? 1u : 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (srcs[i] == dst_base) {
+            has_dst_alias = true;
+            dst_c8 ^= coeffs[i];
+        }
+    }
+    if (!has_dst_alias) {
+        kt.matmul_gf8(&d0, 1u, srcs, cnt, coeffs, 0u, q_simd, accumulate);
+        return;
+    }
+    bool acc_cur = false;
+    if (dst_c8 != 0u) {
+        if (dst_c8 != 1u) {
+            const uint8_t* self0 = d0;
+            kt.matmul_gf8(&d0, 1u, &self0, 1u, &dst_c8, 0u, q_simd, false);
+        }
+        acc_cur = true;
+    }
+    const uint8_t* s_batch[16];
+    uint8_t c_batch[16];
+    uint32_t idx = 0u;
+    while (idx < cnt) {
+        uint32_t n = 0u;
+        for (; idx < cnt && n < 16u; ++idx) {
+            if (srcs[idx] == dst_base) continue;
+            s_batch[n] = srcs[idx];
+            c_batch[n] = coeffs[idx];
+            ++n;
+        }
+        if (n == 0u) break;
+        kt.matmul_gf8(&d0, 1u, s_batch, n, c_batch, 0u, q_simd, acc_cur);
+        acc_cur = true;
+    }
+    if (!acc_cur) std::memset(d0, 0, q_simd);
 }
 
 inline void slot_mul_add_1(UepFieldKind fk,

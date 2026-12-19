@@ -463,12 +463,38 @@ void stream_uep_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
         return;
     }
 
+    if (cnt > 1u) {
+        bool has_dst_alias = false;
+        uint32_t dst_c = accumulate ? 1u : 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (srcs[i] == dst) {
+                has_dst_alias = true;
+                dst_c ^= coeffs[i];
+            }
+        }
+        if (has_dst_alias) {
+            if (dst_c == 0u) {
+                accumulate = false;
+            } else {
+                if (dst_c != 1u) {
+                    const uint8_t* self_src = dst;
+                    stream_uep_dot_gf32_1dst_avx512_gfni(dst, &self_src, &dst_c, 1u, plane_stride, q_simd, false);
+                }
+                accumulate = true;
+            }
+        }
+    }
+
+    const bool skip_dst = (cnt > 1u);
     Tw32Entry tw_buf[32];
+    uint32_t chunk_c[32];
     for (uint32_t base = 0u; base < cnt; base += 32u) {
         const uint32_t n = (cnt - base > 32u) ? 32u : (cnt - base);
         const bool acc_chunk = accumulate || (base > 0u);
         for (uint32_t i = 0u; i < n; ++i) {
-            tw_buf[i] = avx512_gfni_make_tw32(coeffs[base + i]);
+            const uint32_t c = (skip_dst && srcs[base + i] == dst) ? 0u : coeffs[base + i];
+            chunk_c[i] = c;
+            if (c != 0u) tw_buf[i] = avx512_gfni_make_tw32(c);
         }
 
         size_t off = 0u;
@@ -477,7 +503,7 @@ void stream_uep_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
             __m512i p0a = z, p1a = z, q0a = z, q1a = z, r0a = z, r1a = z;
             __m512i p0b = z, p1b = z, q0b = z, q1b = z, r0b = z, r1b = z;
             for (uint32_t i = 0u; i < n; ++i) {
-                if (coeffs[base + i] == 0u) continue;
+                if (chunk_c[i] == 0u) continue;
                 const uint8_t* const sp = srcs[base + i] + off;
                 const Tw32Entry& tw = tw_buf[i];
                 {
@@ -554,7 +580,7 @@ void stream_uep_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
             const __m512i z = _mm512_setzero_si512();
             __m512i p0 = z, p1 = z, q0 = z, q1 = z, r0 = z, r1 = z;
             for (uint32_t i = 0u; i < n; ++i) {
-                if (coeffs[base + i] == 0u) continue;
+                if (chunk_c[i] == 0u) continue;
                 const uint8_t* const sp = srcs[base + i] + off;
                 const Tw32Entry& tw = tw_buf[i];
                 const __m512i v0 = _mm512_loadu_si512(sp);
@@ -598,7 +624,7 @@ void stream_uep_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
             const __m512i z = _mm512_setzero_si512();
             __m512i p0 = z, p1 = z, q0 = z, q1 = z, r0 = z, r1 = z;
             for (uint32_t i = 0u; i < n; ++i) {
-                if (coeffs[base + i] == 0u) continue;
+                if (chunk_c[i] == 0u) continue;
                 const uint8_t* const sp = srcs[base + i] + off;
                 const Tw32Entry& tw = tw_buf[i];
                 const __m512i v0 = _mm512_maskz_loadu_epi8(mk, sp);

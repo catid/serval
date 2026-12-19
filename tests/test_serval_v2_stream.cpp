@@ -3992,6 +3992,9 @@ void test_c2_stream_simd_kernels() {
         void (*stream_m2_patch_folded_d5)(uint8_t*, uint8_t*, const uint8_t*, const uint8_t* const*, const uint8_t*, const uint8_t*, const uint16_t*, const uint8_t*, uint32_t, uint32_t, size_t) noexcept;
         void (*stream_dot_gf32_1dst)(uint8_t*, const uint8_t* const*, const uint32_t*, uint32_t, size_t, bool) noexcept;
         void (*stream_mul_add_gf32_1src)(uint8_t* const*, uint32_t, const uint8_t*, const uint32_t*, size_t, bool) noexcept;
+        void (*stream_uep_sr4_gf8)(uint8_t*, size_t, const uint8_t* const*, uint32_t, size_t) noexcept;
+        void (*stream_uep_sr6_gf8)(uint8_t*, size_t, const uint8_t* const*, uint32_t, size_t) noexcept;
+        void (*stream_uep_dot_gf32_1dst)(uint8_t*, const uint8_t* const*, const uint32_t*, uint32_t, size_t, size_t, bool) noexcept;
     };
 
     auto ref_gf16_mul_pkt = [](uint8_t* dst, const uint8_t* src, uint16_t c16, size_t S, bool acc) {
@@ -4496,6 +4499,61 @@ void test_c2_stream_simd_kernels() {
             fn.stream_mul_add_gf32_1src(dptrs, 5u, sptrs[0], c32s, S, true);
             CHECK(dsts_got == dsts_ref);
         }
+
+        // (f) UEP SR4 / SR6 cross-ISA parity & strided stream_uep_dot_gf32_1dst exact-alias differential matrix
+        for (size_t cb : {size_t{0}, size_t{1}, size_t{15}, size_t{16}, size_t{17}, size_t{63}, size_t{64}, size_t{65}, size_t{131}}) {
+            std::vector<uint8_t> sr_pool(9u * (cb + 16u), 0x42u);
+            for (auto& b : sr_pool) b = static_cast<uint8_t>(rng.next());
+            const uint8_t* sr_srcs[9];
+            for (uint32_t i = 0u; i < 9u; ++i) sr_srcs[i] = sr_pool.data() + i * (cb + 16u);
+            const size_t stride = cb + 32u;
+            for (uint32_t cnt : {0u, 1u, 4u, 9u}) {
+                std::vector<uint8_t> ref4(4u * stride, 0xCCu), got4 = ref4;
+                std::vector<uint8_t> ref6(6u * stride, 0xDDu), got6 = ref6;
+                stream_uep_sr4_gf8_scalar(ref4.data(), stride, sr_srcs, cnt, cb);
+                fn.stream_uep_sr4_gf8(got4.data(), stride, sr_srcs, cnt, cb);
+                CHECK(got4 == ref4);
+                stream_uep_sr6_gf8_scalar(ref6.data(), stride, sr_srcs, cnt, cb);
+                fn.stream_uep_sr6_gf8(got6.data(), stride, sr_srcs, cnt, cb);
+                CHECK(got6 == ref6);
+            }
+        }
+        for (size_t q_simd : {size_t{1}, size_t{15}, size_t{16}, size_t{17}, size_t{31}, size_t{32}, size_t{33}, size_t{63}, size_t{64}, size_t{65}, size_t{127}, size_t{128}, size_t{131}}) {
+            const size_t ps = q_simd + 24u;  // strided partial-plane layout (q_simd < plane_stride) with guard bytes!
+            const size_t slot_bytes = 4u * ps;
+            std::vector<uint8_t> u_pool(20u * slot_bytes);
+            for (auto& b : u_pool) b = static_cast<uint8_t>(rng.next());
+            const uint8_t* uptrs[20];
+            for (uint32_t i = 0u; i < 20u; ++i) uptrs[i] = u_pool.data() + i * slot_bytes;
+            for (uint32_t acnt : {0u, 1u, 2u, 3u, 8u, 9u, 16u, 17u, 32u, 33u, 64u, 65u}) {
+                for (bool acc : {false, true}) {
+                    for (int mode = 0; mode < 4; ++mode) {
+                        std::vector<uint8_t> orig(slot_bytes);
+                        for (auto& b : orig) b = static_cast<uint8_t>(rng.next());
+                        std::vector<uint8_t> got = orig;
+                        std::vector<uint8_t> ref = orig;
+                        const uint8_t* g_srcs[65];
+                        const uint8_t* r_srcs[65];
+                        uint32_t ac32[65];
+                        for (uint32_t i = 0u; i < acnt; ++i) {
+                            bool alias_here = false;
+                            if (mode == 0) alias_here = (i == acnt - 1u);
+                            else if (mode == 1) alias_here = (i == 0u) || (i == acnt - 1u);
+                            else if (mode == 2) alias_here = (i == acnt / 2u) || (i == acnt - 1u);
+                            else alias_here = ((i & 7u) == 0u) || (i == acnt - 1u);
+                            g_srcs[i] = alias_here ? got.data() : uptrs[i % 20u];
+                            r_srcs[i] = alias_here ? orig.data() : uptrs[i % 20u];
+                            if (mode == 1 && alias_here) ac32[i] = 0x89ABCDEFu;  // canceling pair when 2 aliases!
+                            else if (mode == 2 && alias_here) ac32[i] = (i == acnt - 1u) ? 1u : 0u;
+                            else ac32[i] = static_cast<uint32_t>(rng.next());
+                        }
+                        stream_uep_dot_gf32_1dst_scalar(ref.data(), r_srcs, ac32, acnt, ps, q_simd, acc);
+                        fn.stream_uep_dot_gf32_1dst(got.data(), g_srcs, ac32, acnt, ps, q_simd, acc);
+                        CHECK(got == ref);
+                    }
+                }
+            }
+        }
         ++simd_suites_checked;
     };
 
@@ -4521,6 +4579,9 @@ void test_c2_stream_simd_kernels() {
         &stream_m2_patch_folded_d5_##SUF,                                  \
         &stream_dot_gf32_1dst_##SUF,                                       \
         &stream_mul_add_gf32_1src_##SUF,                                   \
+        &stream_uep_sr4_gf8_##SUF,                                         \
+        &stream_uep_sr6_gf8_##SUF,                                         \
+        &stream_uep_dot_gf32_1dst_##SUF,                                   \
     }
 
     verify_suite(SERVAL_MAKE_STREAM_SUITE("scalar", 0xC2000001ULL, scalar));

@@ -148,6 +148,8 @@ b7 42 05 00 50 00  28 09 55 01 00 00 00 00  55 3a  03 00 00 30 a5
 
 Binding `coding_law`, full 64-bit `session_epoch`, `ord31`, and `newest_seq` into `crc16` alongside `epoch8` reduces accidental cross-session header acceptance under random nonces to $`2^{-24} \approx 5.96 \times 10^{-8}`$, while RREF consistency and planar length/tier/padding checks reject stale support mismatches (`0` corrupted deliveries across `6,000,030` unconditional and `22,500` forced-CRC-collision trials). On untrusted public links, pair Serval with cryptographic transport authentication (`SRTP`, `DTLS 1.3`, or `QUIC` AEAD).
 
+**Ordinal Periodicity, Context-Local `GF8` Tracking & Scheduling-Hint Directives.** Three wire-contract invariants govern `repair_ord` across `STREAM_UEP` laws: (i) in `UEP_GF16_CAUCHY`, `ord14 = (ord31 & 0x7FFF) >> 1` with low-bit parity separation gives a deterministic **`32,768`-ordinal Cauchy row period** $`x(r + 32768) = x(r)`$ at fixed `session_epoch` (whereas `GF32` laws use the full $`31`$-bit domain), so callers emitting independent equations on an unchanged support should keep active `GF16` ordinals within a `32,768`-wide stride; (ii) `GF8` duplicate-row tracking (`15` Cauchy labels or `4`/`6` SR cohort rows) is scoped to the most recent `(newest_seq, hdr_mode, win_span, mask_or_runs)` context (`A -> B -> A` support transitions reset the single-context mask cleanly); and (iii) packed `repair_ord` bits `31..63` (`directive`, `custom_span`, `qwire_cap`) act strictly as **encoder-side scheduling hints** (with automatic non-empty support fallback), while `crc16` binds the canonical low `31`-bit `ord31` and encoded support descriptor.
+
 ---
 
 ## 11.5 Chronological Cumulative Wire-Budget Law for Interactive Video

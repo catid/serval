@@ -366,12 +366,38 @@ void stream_uep_dot_gf32_1dst_avx2_gfni(uint8_t* dst,
         return;
     }
 
+    if (cnt > 1u) {
+        bool has_dst_alias = false;
+        uint32_t dst_c = accumulate ? 1u : 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (srcs[i] == dst) {
+                has_dst_alias = true;
+                dst_c ^= coeffs[i];
+            }
+        }
+        if (has_dst_alias) {
+            if (dst_c == 0u) {
+                accumulate = false;
+            } else {
+                if (dst_c != 1u) {
+                    const uint8_t* self_src = dst;
+                    stream_uep_dot_gf32_1dst_avx2_gfni(dst, &self_src, &dst_c, 1u, plane_stride, q_simd, false);
+                }
+                accumulate = true;
+            }
+        }
+    }
+
+    const bool skip_dst = (cnt > 1u);
     Tw32Entry tw_buf[32];
+    uint32_t chunk_c[32];
     for (uint32_t base = 0u; base < cnt; base += 32u) {
         const uint32_t n = (cnt - base > 32u) ? 32u : (cnt - base);
         const bool acc_chunk = accumulate || (base > 0u);
         for (uint32_t i = 0u; i < n; ++i) {
-            tw_buf[i] = avx2_gfni_make_tw32(coeffs[base + i]);
+            const uint32_t c = (skip_dst && srcs[base + i] == dst) ? 0u : coeffs[base + i];
+            chunk_c[i] = c;
+            if (c != 0u) tw_buf[i] = avx2_gfni_make_tw32(c);
         }
 
         size_t off = 0u;
@@ -379,7 +405,7 @@ void stream_uep_dot_gf32_1dst_avx2_gfni(uint8_t* dst,
             const __m256i z = _mm256_setzero_si256();
             __m256i p0 = z, p1 = z, q0 = z, q1 = z, r0 = z, r1 = z;
             for (uint32_t i = 0u; i < n; ++i) {
-                if (coeffs[base + i] == 0u) continue;
+                if (chunk_c[i] == 0u) continue;
                 const uint8_t* const sp = srcs[base + i] + off;
                 const Tw32Entry& tw = tw_buf[i];
                 const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
@@ -424,7 +450,7 @@ void stream_uep_dot_gf32_1dst_avx2_gfni(uint8_t* dst,
             const __m128i z128 = _mm_setzero_si128();
             __m128i p0 = z128, p1 = z128, q0 = z128, q1 = z128, r0 = z128, r1 = z128;
             for (uint32_t i = 0u; i < n; ++i) {
-                if (coeffs[base + i] == 0u) continue;
+                if (chunk_c[i] == 0u) continue;
                 const uint8_t* const sp = srcs[base + i] + off;
                 const Tw32Entry& tw = tw_buf[i];
                 const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
@@ -469,7 +495,7 @@ void stream_uep_dot_gf32_1dst_avx2_gfni(uint8_t* dst,
         for (; off < q_simd; ++off) {
             uint8_t p0 = 0u, p1 = 0u, q0 = 0u, q1 = 0u, r0 = 0u, r1 = 0u;
             for (uint32_t i = 0u; i < n; ++i) {
-                if (coeffs[base + i] == 0u) continue;
+                if (chunk_c[i] == 0u) continue;
                 const uint8_t* const sp = srcs[base + i] + off;
                 const Tw32Entry& tw = tw_buf[i];
                 const uint8_t v0 = sp[0], v2 = sp[ps], v1 = sp[ps2], v3 = sp[ps3];

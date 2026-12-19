@@ -4064,6 +4064,29 @@ static inline void impl_stream_uep_dot_gf32_1dst(uint8_t* dst, const uint8_t* co
         }
         return;
     }
+    if (cnt == 1u) {
+        vec_mul_gf32_c32_slab<Ops>(dst, srcs[0], ps, q_simd, coeffs[0], accumulate);
+        return;
+    }
+
+    bool has_dst_alias = false;
+    uint32_t dst_c = accumulate ? 1u : 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (srcs[i] == dst) {
+            has_dst_alias = true;
+            dst_c ^= coeffs[i];
+        }
+    }
+    if (has_dst_alias) {
+        if (dst_c == 0u) {
+            accumulate = false;
+        } else {
+            if (dst_c != 1u) {
+                vec_mul_gf32_c32_slab<Ops>(dst, dst, ps, q_simd, dst_c, false);
+            }
+            accumulate = true;
+        }
+    }
 
     if constexpr (Ops::kLargeRegFile && !Ops::kHasMaskedTail) {
         // ARM64 NEON (32 Q-regs): k-outer L1D-slab hoisted-9-LUT sweep (0 Q-register spills).
@@ -4074,7 +4097,7 @@ static inline void impl_stream_uep_dot_gf32_1dst(uint8_t* dst, const uint8_t* co
             bool acc_cur = accumulate;
             for (uint32_t i = 0u; i < cnt; ++i) {
                 const uint32_t c = coeffs[i];
-                if (c == 0u) continue;
+                if (c == 0u || srcs[i] == dst) continue;
                 vec_mul_gf32_c32_slab<Ops>(dp, srcs[i] + sl, ps, sl_len, c, acc_cur);
                 acc_cur = true;
             }
@@ -4095,7 +4118,7 @@ static inline void impl_stream_uep_dot_gf32_1dst(uint8_t* dst, const uint8_t* co
         Tw32Entry tws[8];
         bool nonzero[8];
         for (uint32_t k = 0u; k < n_sub; ++k) {
-            const uint32_t c = coeffs[i0 + k];
+            const uint32_t c = (srcs[i0 + k] == dst) ? 0u : coeffs[i0 + k];
             nonzero[k] = (c != 0u);
             if (c != 0u) tws[k] = make_tw32_rt(c);
         }
