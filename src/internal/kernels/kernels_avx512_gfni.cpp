@@ -4884,13 +4884,6 @@ CHEETAH_NOINLINE void gf32_r4_fwd_group(const PlaneSlab* slab,
     // One loop-carried opaque twiddle base (tw_loop[0..2] at constant offsets) instead of three
     // separately barriered pointers: keeps GPR pressure low so no pointer reloads from the stack.
     const Tw32Bytes* tw_loop = tw;
-    auto do_vec = [&](__m512i& r0_0, __m512i& r0_1, __m512i& r0_2, __m512i& r0_3,
-                      __m512i& r1_0, __m512i& r1_1, __m512i& r1_2, __m512i& r1_3,
-                      __m512i& r2_0, __m512i& r2_1, __m512i& r2_2, __m512i& r2_3,
-                      __m512i& r3_0, __m512i& r3_1, __m512i& r3_2, __m512i& r3_3) noexcept {
-        gfni_gf32_r4_fwd_vec<K1>(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, r2_0, r2_1, r2_2,
-                                 r2_3, r3_0, r3_1, r3_2, r3_3, v1, tw_loop);
-    };
 
     for (uint32_t j = 0u; j < count; ++j) {
         const size_t jo = static_cast<size_t>(j) * row_stride;
@@ -4917,8 +4910,8 @@ CHEETAH_NOINLINE void gf32_r4_fwd_group(const PlaneSlab* slab,
             __m512i r3_2 = _mm512_loadu_si512(a2 + s3);
             __m512i r3_3 = _mm512_loadu_si512(a3 + s3);
             AVX512_ASM_BARRIER("+r"(a0), "+r"(a1), "+r"(a2), "+r"(a3), "+r"(tw_loop));
-            do_vec(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3,
-                   r2_0, r2_1, r2_2, r2_3, r3_0, r3_1, r3_2, r3_3);
+            gfni_gf32_r4_fwd_vec<K1>(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, r2_0, r2_1,
+                                     r2_2, r2_3, r3_0, r3_1, r3_2, r3_3, v1, tw_loop);
             _mm512_storeu_si512(a0, r0_0);
             _mm512_storeu_si512(a1, r0_1);
             _mm512_storeu_si512(a2, r0_2);
@@ -4959,8 +4952,8 @@ CHEETAH_NOINLINE void gf32_r4_fwd_group(const PlaneSlab* slab,
             __m512i r3_1 = _mm512_maskz_loadu_epi8(m, a1 + s3);
             __m512i r3_2 = _mm512_maskz_loadu_epi8(m, a2 + s3);
             __m512i r3_3 = _mm512_maskz_loadu_epi8(m, a3 + s3);
-            do_vec(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3,
-                   r2_0, r2_1, r2_2, r2_3, r3_0, r3_1, r3_2, r3_3);
+            gfni_gf32_r4_fwd_vec<K1>(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, r2_0, r2_1,
+                                     r2_2, r2_3, r3_0, r3_1, r3_2, r3_3, v1, tw_loop);
             _mm512_mask_storeu_epi8(a0, m, r0_0);
             _mm512_mask_storeu_epi8(a1, m, r0_1);
             _mm512_mask_storeu_epi8(a2, m, r0_2);
@@ -5094,13 +5087,41 @@ CHEETAH_NOINLINE void gf32_r4_fwd_oop_group(const PlaneSlab* dst,
 
 
 template <Tw32Kind K1>
+CHEETAH_FORCE_INLINE void gfni_gf32_r4_inv_vec(__m512i& r0_0, __m512i& r0_1, __m512i& r0_2,
+                                               __m512i& r0_3, __m512i& r1_0, __m512i& r1_1,
+                                               __m512i& r1_2, __m512i& r1_3, __m512i& r2_0,
+                                               __m512i& r2_1, __m512i& r2_2, __m512i& r2_3,
+                                               __m512i& r3_0, __m512i& r3_1, __m512i& r3_2,
+                                               __m512i& r3_3, const Tw32Vec& v1,
+                                               const Tw32Bytes* twl) noexcept {
+    gf32_bfly_inv_streamed_zmm(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, &twl[1]);
+    gf32_bfly_inv_streamed_zmm(r2_0, r2_1, r2_2, r2_3, r3_0, r3_1, r3_2, r3_3, &twl[2]);
+    if constexpr (K1 == Tw32Kind::General) {
+        r2_0 = _mm512_xor_si512(r0_0, r2_0);
+        r2_1 = _mm512_xor_si512(r0_1, r2_1);
+        r2_2 = _mm512_xor_si512(r0_2, r2_2);
+        r2_3 = _mm512_xor_si512(r0_3, r2_3);
+        r3_0 = _mm512_xor_si512(r1_0, r3_0);
+        r3_1 = _mm512_xor_si512(r1_1, r3_1);
+        r3_2 = _mm512_xor_si512(r1_2, r3_2);
+        r3_3 = _mm512_xor_si512(r1_3, r3_3);
+        gf32_mac_streamed_dual_zmm(r0_0, r0_1, r0_2, r0_3, r2_0, r2_1, r2_2, r2_3, r1_0, r1_1,
+                                   r1_2, r1_3, r3_0, r3_1, r3_2, r3_3, &twl[0]);
+    } else {
+        gf32_bfly_inv_kind_zmm<K1>(r0_0, r0_1, r0_2, r0_3, r2_0, r2_1, r2_2, r2_3, v1);
+        gf32_bfly_inv_kind_zmm<K1>(r1_0, r1_1, r1_2, r1_3, r3_0, r3_1, r3_2, r3_3, v1);
+    }
+}
+
+template <Tw32Kind K1>
 CHEETAH_NOINLINE void gf32_r4_inv_group(const PlaneSlab* slab,
                                         size_t boff,
                                         size_t stride,
                                         uint32_t count,
                                         const Tw32Bytes* tw,
                                         size_t len) noexcept {
-    const Tw32Vec v1 = bcast_tw32_kind<K1>(tw[0]);
+    const __m512i z = _mm512_setzero_si512();
+    const Tw32Vec v1 = (K1 == Tw32Kind::General) ? Tw32Vec{z, z, z, z, z, z, z, z, z} : bcast_tw32_kind<K1>(tw[0]);
     const size_t row_stride = slab->row_stride;
     const size_t s1 = stride;
     const size_t s2 = 2u * stride;
@@ -5113,28 +5134,6 @@ CHEETAH_NOINLINE void gf32_r4_inv_group(const PlaneSlab* slab,
     // One loop-carried opaque twiddle base (tw_loop[0..2] at constant offsets) instead of three
     // separately barriered pointers: keeps GPR pressure low so no pointer reloads from the stack.
     const Tw32Bytes* tw_loop = tw;
-    auto do_vec = [&](__m512i& r0_0, __m512i& r0_1, __m512i& r0_2, __m512i& r0_3,
-                      __m512i& r1_0, __m512i& r1_1, __m512i& r1_2, __m512i& r1_3,
-                      __m512i& r2_0, __m512i& r2_1, __m512i& r2_2, __m512i& r2_3,
-                      __m512i& r3_0, __m512i& r3_1, __m512i& r3_2, __m512i& r3_3) noexcept {
-        gf32_bfly_inv_streamed_zmm(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, &tw_loop[1]);
-        gf32_bfly_inv_streamed_zmm(r2_0, r2_1, r2_2, r2_3, r3_0, r3_1, r3_2, r3_3, &tw_loop[2]);
-        if constexpr (K1 == Tw32Kind::General) {
-            r2_0 = _mm512_xor_si512(r0_0, r2_0);
-            r2_1 = _mm512_xor_si512(r0_1, r2_1);
-            r2_2 = _mm512_xor_si512(r0_2, r2_2);
-            r2_3 = _mm512_xor_si512(r0_3, r2_3);
-            r3_0 = _mm512_xor_si512(r1_0, r3_0);
-            r3_1 = _mm512_xor_si512(r1_1, r3_1);
-            r3_2 = _mm512_xor_si512(r1_2, r3_2);
-            r3_3 = _mm512_xor_si512(r1_3, r3_3);
-            gf32_mac_streamed_dual_zmm(r0_0, r0_1, r0_2, r0_3, r2_0, r2_1, r2_2, r2_3, r1_0, r1_1,
-                                       r1_2, r1_3, r3_0, r3_1, r3_2, r3_3, &tw_loop[0]);
-        } else {
-            gf32_bfly_inv_kind_zmm<K1>(r0_0, r0_1, r0_2, r0_3, r2_0, r2_1, r2_2, r2_3, v1);
-            gf32_bfly_inv_kind_zmm<K1>(r1_0, r1_1, r1_2, r1_3, r3_0, r3_1, r3_2, r3_3, v1);
-        }
-    };
 
     for (uint32_t j = 0u; j < count; ++j) {
         const size_t jo = static_cast<size_t>(j) * row_stride;
@@ -5161,8 +5160,8 @@ CHEETAH_NOINLINE void gf32_r4_inv_group(const PlaneSlab* slab,
             __m512i r3_2 = _mm512_loadu_si512(a2 + s3);
             __m512i r3_3 = _mm512_loadu_si512(a3 + s3);
             AVX512_ASM_BARRIER("+r"(a0), "+r"(a1), "+r"(a2), "+r"(a3), "+r"(tw_loop));
-            do_vec(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3,
-                   r2_0, r2_1, r2_2, r2_3, r3_0, r3_1, r3_2, r3_3);
+            gfni_gf32_r4_inv_vec<K1>(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, r2_0, r2_1,
+                                     r2_2, r2_3, r3_0, r3_1, r3_2, r3_3, v1, tw_loop);
             _mm512_storeu_si512(a0, r0_0);
             _mm512_storeu_si512(a1, r0_1);
             _mm512_storeu_si512(a2, r0_2);
@@ -5203,8 +5202,8 @@ CHEETAH_NOINLINE void gf32_r4_inv_group(const PlaneSlab* slab,
             __m512i r3_1 = _mm512_maskz_loadu_epi8(m, a1 + s3);
             __m512i r3_2 = _mm512_maskz_loadu_epi8(m, a2 + s3);
             __m512i r3_3 = _mm512_maskz_loadu_epi8(m, a3 + s3);
-            do_vec(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3,
-                   r2_0, r2_1, r2_2, r2_3, r3_0, r3_1, r3_2, r3_3);
+            gfni_gf32_r4_inv_vec<K1>(r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3, r2_0, r2_1,
+                                     r2_2, r2_3, r3_0, r3_1, r3_2, r3_3, v1, tw_loop);
             _mm512_mask_storeu_epi8(a0, m, r0_0);
             _mm512_mask_storeu_epi8(a1, m, r0_1);
             _mm512_mask_storeu_epi8(a2, m, r0_2);
