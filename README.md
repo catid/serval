@@ -18,19 +18,19 @@ For the underlying equations, proofs, wire layouts, and 27 machine-checked Lean 
 
 ## Where It's Useful
 
-Every measurement below is verified in **[BENCHMARKS.md](BENCHMARKS.md)** and **[simulations/README.md](simulations/README.md)** on one pinned AMD Threadripper 9980X CPU core unless noted:
+Every measurement below is verified in **[BENCHMARKS.md](BENCHMARKS.md)** and **[simulations/README.md](simulations/README.md)** (CPU benchmarks run on one pinned AMD Threadripper 9980X core unless noted; channel simulations and idle-host loopback UDP tests run on the same host):
 - **Throughput (`GB/s`):** Gigabytes of live payload protected or rebuilt per second (billions of bytes per second).
 - **Latency (`ns` / `us` / `ms`, `p50` & `p99`):** Time to emit a recovery packet or heal a dropout — `p50` is the median time, and `p99` is the time that `99%` of measurements meet or beat.
 - **Memory (`KiB` / `MiB`) & Wire Budget:** Per-stream memory in binary kilobytes (`KiB`) or megabytes (`MiB`), and total bandwidth cap (such as `1.25x`, meaning `25%` extra budget for recovery and feedback).
 
 ### 1. Live Video Calls, WebRTC & Cloud Gaming
-Uniform protection like WebRTC FlexFEC (RFC 8627) treats every packet alike, so losing a keyframe stalls video across a round-trip network delay. Serval's **`STREAM_UEP`** protects reference frames first within a `1.25x` wire budget. In our `1080p60` simulation, playback suffered **`8.55` seconds of frozen video per minute**, beating time-paced expanding-window Reed–Solomon (`9.34`) and equal protection (`13.52`).
+Losing a keyframe can freeze the picture across a round-trip network delay until a replacement arrives. Serval's **`STREAM_UEP`** protects important video packets first within the same `1.25x` bandwidth budget. In our `1080p60` simulation, playback suffered **`8.55` seconds of frozen video per minute**, beating time-paced expanding-window Reed–Solomon (`9.34`) and equal protection (`13.52`).
 
 ### 2. High-Density Video Relays & Media Routers
 Selective Forwarding Units and media routers forward many live rooms on one server, so per-stream CPU and memory limit capacity. Serval keeps everyday decoding inside a compact active memory footprint with no allocations while streaming. Across `64` cores on `4,096`-packet streams (`1,408`-byte packets), Serval encodes **`3.74x` faster** and decodes **`2.07x` faster** than [`catid/siamese`](https://github.com/catid/siamese).
 
 ### 3. Voice Calls (VoIP), Multiplayer Games & Robotics
-Voice calls, multiplayer games, and control loops send tiny `64` to `128`-byte packets under tight `20 ms` deadlines. Serval shrinks source headers to `2` to `9` bytes and heals drops immediately. Over real Linux UDP sockets, compact `short` framing beats both [`catid/siamese`](https://github.com/catid/siamese) and [`catid/CauchyCaterpillar`](https://github.com/catid/CauchyCaterpillar) on total wire bytes and `p50`/`p99` repair emission latency.
+Voice calls, multiplayer games, and control loops send tiny `64` to `128`-byte packets under deadlines as short as `20 ms`. Serval shrinks source headers to `2` to `9` bytes and heals drops immediately. Over real Linux UDP sockets, compact `short` framing beats both [`catid/siamese`](https://github.com/catid/siamese) and [`catid/CauchyCaterpillar`](https://github.com/catid/CauchyCaterpillar) on total wire bytes and `p50`/`p99` repair emission latency.
 
 ### 4. Drones, Satellites & One-Way Data Diodes
 Moving antennas and one-way links hit beam handovers that erase long bursts of packets with no return channel. Serval heals `32`-packet dropouts (`1,408`-byte packets, `128`-packet window) in **`31 us` `p50`** — **`1.78x` faster** than [`catid/siamese`](https://github.com/catid/siamese) and **`88x` faster** than [`irtf-nwcrg/swif-codec`](https://github.com/irtf-nwcrg/swif-codec) — and recovers `1,024`-packet blackouts in **`2.81 ms`**, past `Siamese`'s `255`-packet burst limit.
