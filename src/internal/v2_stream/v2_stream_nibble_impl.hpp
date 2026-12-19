@@ -1575,10 +1575,16 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
             }
             return;
         }
-        if constexpr (sizeof(typename Ops::Vec) == 16u) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        static constexpr bool kHas32VecRegsForD5 = (sizeof(typename Ops::Vec) == 16u);
+#else
+        static constexpr bool kHas32VecRegsForD5 = (sizeof(typename Ops::Vec) == 64u);
+#endif
+        if constexpr (kHas32VecRegsForD5) {
             if (d_lim == 5u) {
-                // ARM64 32-reg NEON / NEON_SHA3: fused 1-pass d=5 fold+scale across stride_A banks
-                // (14 hoisted LUT regs -> 0 stack buffers, 0 memcpy, 0 Q-register spills!).
+                // 32-register SIMD (ARM64 NEON / NEON_SHA3 and x86-64 AVX-512BW): fused 1-pass
+                // bank-major d=5 fold+scale across stride_A banks (14 hoisted LUT regs -> 0 stack
+                // buffers, 0 memcpy, 0 Q/ZMM register spills!).
                 using V = typename Ops::Vec;
                 const size_t s1 = stride_A;
                 const size_t s2 = stride_A * 2u;
@@ -1629,6 +1635,8 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
                                 f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s4 + off)), lc4);
 #if defined(__aarch64__) && defined(__GNUC__) && !defined(_MSC_VER)
                                 asm volatile("" : "+w"(f0));
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(_MSC_VER)
+                                asm volatile("" : "+v"(f0));
 #endif
                                 f1 = Ops::loadu(p0h + off);
                                 f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s1 + off)), lc1);
@@ -1658,22 +1666,78 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
                                 }
                             }
                         }
-                        for (; off < sl_len; ++off) {
-                            uint8_t f0 = p0[off], f1 = p0h[off];
-                            for (uint32_t k = 1u; k < 5u; ++k) {
-                                f0 = static_cast<uint8_t>(
-                                    f0 ^ gf8_mul_rt(p0[k * stride_A + off], c8_vec[k]));
-                                f1 = static_cast<uint8_t>(
-                                    f1 ^ gf8_mul_rt(p0h[k * stride_A + off], c8_vec[k]));
+                        if constexpr (Ops::kHasMaskedTail) {
+                            if (off < sl_len) {
+                                const auto mk = Ops::tail_mask(sl_len - off);
+                                V f0, f1;
+                                if (all_one) {
+                                    f0 = Ops::vxor3(
+                                        Ops::vxor3(Ops::maskz_loadu(mk, p0 + off),
+                                                   Ops::maskz_loadu(mk, p0 + s1 + off),
+                                                   Ops::maskz_loadu(mk, p0 + s2 + off)),
+                                        Ops::maskz_loadu(mk, p0 + s3 + off),
+                                        Ops::maskz_loadu(mk, p0 + s4 + off));
+                                    f1 = Ops::vxor3(
+                                        Ops::vxor3(Ops::maskz_loadu(mk, p0h + off),
+                                                   Ops::maskz_loadu(mk, p0h + s1 + off),
+                                                   Ops::maskz_loadu(mk, p0h + s2 + off)),
+                                        Ops::maskz_loadu(mk, p0h + s3 + off),
+                                        Ops::maskz_loadu(mk, p0h + s4 + off));
+                                } else {
+                                    f0 = Ops::maskz_loadu(mk, p0 + off);
+                                    f0 = Ops::madd_split(f0, Ops::split(Ops::maskz_loadu(mk, p0 + s1 + off)), lc1);
+                                    f0 = Ops::madd_split(f0, Ops::split(Ops::maskz_loadu(mk, p0 + s2 + off)), lc2);
+                                    f0 = Ops::madd_split(f0, Ops::split(Ops::maskz_loadu(mk, p0 + s3 + off)), lc3);
+                                    f0 = Ops::madd_split(f0, Ops::split(Ops::maskz_loadu(mk, p0 + s4 + off)), lc4);
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(_MSC_VER)
+                                    asm volatile("" : "+v"(f0));
+#endif
+                                    f1 = Ops::maskz_loadu(mk, p0h + off);
+                                    f1 = Ops::madd_split(f1, Ops::split(Ops::maskz_loadu(mk, p0h + s1 + off)), lc1);
+                                    f1 = Ops::madd_split(f1, Ops::split(Ops::maskz_loadu(mk, p0h + s2 + off)), lc2);
+                                    f1 = Ops::madd_split(f1, Ops::split(Ops::maskz_loadu(mk, p0h + s3 + off)), lc3);
+                                    f1 = Ops::madd_split(f1, Ops::split(Ops::maskz_loadu(mk, p0h + s4 + off)), lc4);
+                                }
+                                if (w == 1u) {
+                                    Ops::mask_storeu(d0 + off, mk,
+                                                     acc_a ? Ops::vxor(Ops::maskz_loadu(mk, d0 + off), f0) : f0);
+                                    Ops::mask_storeu(d1 + off, mk,
+                                                     acc_a ? Ops::vxor(Ops::maskz_loadu(mk, d1 + off), f1) : f1);
+                                } else {
+                                    const auto sp0 = Ops::split(f0);
+                                    const auto sp1 = Ops::split(f1);
+                                    const auto sps = Ops::split_xor(sp0, sp1);
+                                    if (acc_a) {
+                                        V a0 = Ops::maskz_loadu(mk, d0 + off);
+                                        V a1 = Ops::maskz_loadu(mk, d1 + off);
+                                        Ops::madd_split_both(a0, a1, sp0, l0);
+                                        Ops::mask_storeu(d0 + off, mk, Ops::madd_split(a0, sp1, l1));
+                                        Ops::mask_storeu(d1 + off, mk, Ops::madd_split(a1, sps, l2));
+                                    } else {
+                                        const V m = Ops::mul_split(sp0, l0);
+                                        Ops::mask_storeu(d0 + off, mk, Ops::madd_split(m, sp1, l1));
+                                        Ops::mask_storeu(d1 + off, mk, Ops::madd_split(m, sps, l2));
+                                    }
+                                }
                             }
-                            const uint8_t m = gf8_mul_rt(f0, b0);
-                            const uint8_t r0 =
-                                static_cast<uint8_t>(m ^ gf8_mul_rt(f1, kNibble.a20[b1]));
-                            const uint8_t r1 = static_cast<uint8_t>(
-                                m ^ gf8_mul_rt(static_cast<uint8_t>(f0 ^ f1),
-                                               static_cast<uint8_t>(b0 ^ b1)));
-                            d0[off] = acc_a ? static_cast<uint8_t>(d0[off] ^ r0) : r0;
-                            d1[off] = acc_a ? static_cast<uint8_t>(d1[off] ^ r1) : r1;
+                        } else {
+                            for (; off < sl_len; ++off) {
+                                uint8_t f0 = p0[off], f1 = p0h[off];
+                                for (uint32_t k = 1u; k < 5u; ++k) {
+                                    f0 = static_cast<uint8_t>(
+                                        f0 ^ gf8_mul_rt(p0[k * stride_A + off], c8_vec[k]));
+                                    f1 = static_cast<uint8_t>(
+                                        f1 ^ gf8_mul_rt(p0h[k * stride_A + off], c8_vec[k]));
+                                }
+                                const uint8_t m = gf8_mul_rt(f0, b0);
+                                const uint8_t r0 =
+                                    static_cast<uint8_t>(m ^ gf8_mul_rt(f1, kNibble.a20[b1]));
+                                const uint8_t r1 = static_cast<uint8_t>(
+                                    m ^ gf8_mul_rt(static_cast<uint8_t>(f0 ^ f1),
+                                                   static_cast<uint8_t>(b0 ^ b1)));
+                                d0[off] = acc_a ? static_cast<uint8_t>(d0[off] ^ r0) : r0;
+                                d1[off] = acc_a ? static_cast<uint8_t>(d1[off] ^ r1) : r1;
+                            }
                         }
                     }
                     if (!acc_cur) {
