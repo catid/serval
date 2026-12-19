@@ -941,10 +941,19 @@ consteval bool verify_kernel_table_manifest() noexcept {
     return metadata_ok && order_ok && (slot_count == kKernelTableSlotCount);
 }
 
+#define SERVAL_DETAIL_KT_EXT_IS_SCALAR(slot) \
+    + ((kt.slot == &detail::scalar_##slot) ? size_t{1u} : size_t{0u})
+
 consteval bool kernel_table_slots_complete(const KernelTable& kt) noexcept {
     return (kt.name != nullptr) SERVAL_KERNEL_TABLE_FOR_EACH_CORE_SLOT(SERVAL_DETAIL_KT_CORE_NONNULL)
         SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_KT_EXT_NONNULL);
 }
+
+consteval size_t kernel_table_ext_scalar_slot_count(const KernelTable& kt) noexcept {
+    return size_t{0u} SERVAL_KERNEL_TABLE_FOR_EACH_EXT_SLOT(SERVAL_DETAIL_KT_EXT_IS_SCALAR);
+}
+
+#undef SERVAL_DETAIL_KT_EXT_IS_SCALAR
 
 #undef SERVAL_DETAIL_KT_BIND
 #undef SERVAL_DETAIL_KT_ADDR_EQ

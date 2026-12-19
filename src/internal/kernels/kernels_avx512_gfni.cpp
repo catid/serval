@@ -11065,6 +11065,8 @@ constexpr KernelTable kAvx512GfniKernelTable{
 
 static_assert(detail::kernel_table_slots_complete(kAvx512GfniKernelTable),
               "AVX512_GFNI KernelTable must bind all 51 slots");
+static_assert(detail::kernel_table_ext_scalar_slot_count(kAvx512GfniKernelTable) == 0u,
+              "kAvx512GfniKernelTable must bind 0 direct scalar slots across all 51 entries");
 
 }  // namespace
 

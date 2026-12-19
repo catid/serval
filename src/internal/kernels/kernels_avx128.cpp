@@ -7901,6 +7901,8 @@ constexpr KernelTable kAvx128KernelTable{
 
 static_assert(detail::kernel_table_slots_complete(kAvx128KernelTable),
               "kAvx128KernelTable must explicitly initialize all 51 KernelTable slots");
+static_assert(detail::kernel_table_ext_scalar_slot_count(kAvx128KernelTable) <= 11u,
+              "kAvx128KernelTable scalar-slot ratchet exceeded (max 11 direct scalar slots)");
 static_assert(kAvx128KernelTable.scale_rows_gf32 != &detail::scalar_scale_rows_gf32 &&
                   kAvx128KernelTable.mul_add_rows_gf32 != &detail::scalar_mul_add_rows_gf32 &&
                   kAvx128KernelTable.mac4_rows_gf32 != &detail::scalar_mac4_rows_gf32 &&

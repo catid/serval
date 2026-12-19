@@ -10547,6 +10547,8 @@ constexpr KernelTable kAvx2KernelTable{
 
 static_assert(detail::kernel_table_slots_complete(kAvx2KernelTable),
               "kAvx2KernelTable must explicitly bind all 51 KernelTable slots");
+static_assert(detail::kernel_table_ext_scalar_slot_count(kAvx2KernelTable) <= 5u,
+              "kAvx2KernelTable scalar-slot ratchet exceeded (max 5 direct scalar slots)");
 
 }  // namespace
 

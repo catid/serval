@@ -7629,6 +7629,8 @@ constexpr KernelTable kSsse3KernelTable{
 
 static_assert(detail::kernel_table_slots_complete(kSsse3KernelTable),
               "kSsse3KernelTable must explicitly initialize all 51 KernelTable slots");
+static_assert(detail::kernel_table_ext_scalar_slot_count(kSsse3KernelTable) <= 11u,
+              "kSsse3KernelTable scalar-slot ratchet exceeded (max 11 direct scalar slots)");
 static_assert(kSsse3KernelTable.scale_rows_gf32 != &detail::scalar_scale_rows_gf32 &&
                   kSsse3KernelTable.mul_add_rows_gf32 != &detail::scalar_mul_add_rows_gf32 &&
                   kSsse3KernelTable.mac4_rows_gf32 != &detail::scalar_mac4_rows_gf32 &&

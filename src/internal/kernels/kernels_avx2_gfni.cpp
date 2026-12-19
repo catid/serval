@@ -10109,6 +10109,8 @@ constexpr KernelTable kAvx2GfniKernelTable{
 
 static_assert(detail::kernel_table_slots_complete(kAvx2GfniKernelTable),
               "kAvx2GfniKernelTable must explicitly bind all 51 KernelTable slots");
+static_assert(detail::kernel_table_ext_scalar_slot_count(kAvx2GfniKernelTable) == 0u,
+              "kAvx2GfniKernelTable must bind 0 direct scalar slots across all 51 entries");
 
 }  // namespace
 

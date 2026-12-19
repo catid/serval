@@ -98,6 +98,8 @@ constexpr KernelTable kNeonKernelTable = {
 
 static_assert(detail::kernel_table_slots_complete(kNeonKernelTable),
               "kNeonKernelTable must explicitly initialize all 51 KernelTable slots");
+static_assert(detail::kernel_table_ext_scalar_slot_count(kNeonKernelTable) == 0u,
+              "kNeonKernelTable must bind 0 direct scalar slots across all 51 entries");
 static_assert(kNeonKernelTable.batch_inv_gf16 != &detail::scalar_batch_inv_gf16 &&
                   kNeonKernelTable.batch_inv_gf32 != &detail::scalar_batch_inv_gf32 &&
                   kNeonKernelTable.lch_fft_1d_gf16 != &detail::scalar_lch_fft_1d_gf16 &&

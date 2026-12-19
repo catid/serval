@@ -9237,6 +9237,8 @@ constexpr KernelTable kAvx512KernelTable{
 
 static_assert(detail::kernel_table_slots_complete(kAvx512KernelTable),
               "AVX512 KernelTable must bind all 51 slots");
+static_assert(detail::kernel_table_ext_scalar_slot_count(kAvx512KernelTable) <= 5u,
+              "kAvx512KernelTable scalar-slot ratchet exceeded (max 5 direct scalar slots)");
 
 }  // namespace
 

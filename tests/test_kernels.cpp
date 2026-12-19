@@ -2865,21 +2865,21 @@ void verify_phase4b_dispatch_slots(const std::vector<const KernelTable*>& kernel
     const KernelTable& scalar = detail::get_kernels_scalar();
     auto is_allowlisted_scalar_slot = [](IsaLevel isa, const char* slot_name) -> bool {
         if (isa == IsaLevel::Scalar) return true;
-        // Intentionally scalar-backed slots on non-GFNI backends:
-        const bool is_gfni = (isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx512Gfni);
-        if (!is_gfni &&
-            (std::strcmp(slot_name, "batch_inv_gf16") == 0 ||
-             std::strcmp(slot_name, "batch_inv_gf32") == 0 ||
-             std::strcmp(slot_name, "lch_fft_1d_gf16") == 0 ||
-             std::strcmp(slot_name, "lch_ifft_1d_gf16") == 0 ||
-             std::strcmp(slot_name, "mul_vec_gf32") == 0)) {
+        // AVX2_GFNI, AVX512_GFNI, NEON, and NEON_SHA3 bind 0 scalar slots (51/51 native SIMD):
+        if (isa == IsaLevel::Avx2Gfni || isa == IsaLevel::Avx512Gfni || isa == IsaLevel::Neon) {
+            return false;
+        }
+        // Intentionally scalar-backed 1D slots on non-GFNI x86 backends (SSSE3/AVX128/AVX2/AVX512):
+        if (std::strcmp(slot_name, "batch_inv_gf16") == 0 ||
+            std::strcmp(slot_name, "batch_inv_gf32") == 0 ||
+            std::strcmp(slot_name, "lch_fft_1d_gf16") == 0 ||
+            std::strcmp(slot_name, "lch_ifft_1d_gf16") == 0 ||
+            std::strcmp(slot_name, "mul_vec_gf32") == 0) {
             return true;
         }
-        // Intentionally scalar-backed W-1 slots on 128-bit backends (encoder checks identity
-        // and routes to native SIMD subcoset paths):
-        const bool is_128bit =
-            (isa == IsaLevel::Ssse3 || isa == IsaLevel::Avx128 || isa == IsaLevel::Neon);
-        if (is_128bit &&
+        // Intentionally scalar-backed W-1 slots on x86 128-bit backends (SSSE3/AVX128):
+        const bool is_x86_128bit = (isa == IsaLevel::Ssse3 || isa == IsaLevel::Avx128);
+        if (is_x86_128bit &&
             (std::strcmp(slot_name, "eval_point_gf8") == 0 ||
              std::strcmp(slot_name, "eval_point_gf16") == 0 ||
              std::strcmp(slot_name, "eval_point_gf32") == 0 ||
@@ -2891,14 +2891,32 @@ void verify_phase4b_dispatch_slots(const std::vector<const KernelTable*>& kernel
         return false;
     };
 
+    auto max_scalar_slots_for_isa = [](IsaLevel isa) -> size_t {
+        switch (isa) {
+        case IsaLevel::Scalar:     return kKernelTableSlotCount;
+        case IsaLevel::Ssse3:      return 11u;
+        case IsaLevel::Avx128:     return 11u;
+        case IsaLevel::Avx2:       return 5u;
+        case IsaLevel::Avx512:     return 5u;
+        case IsaLevel::Avx2Gfni:   return 0u;
+        case IsaLevel::Avx512Gfni: return 0u;
+        case IsaLevel::Neon:       return 0u;
+        default:                   return 0u;
+        }
+    };
+
     for (const KernelTable* kt : kernels) {
         CHECK(kt != nullptr);
         CHECK(kt->name != nullptr);
         size_t checked_slots = 0u;
+        size_t scalar_slots = 0u;
 #define SERVAL_TEST_CHECK_SLOT(slot)                                                           \
         do {                                                                                   \
             CHECK(kt->slot != nullptr);                                                        \
             ++checked_slots;                                                                   \
+            if (kt->slot == scalar.slot) {                                                     \
+                ++scalar_slots;                                                                \
+            }                                                                                  \
             if (require_native_simd && kt->isa != IsaLevel::Scalar &&                          \
                 !is_allowlisted_scalar_slot(kt->isa, #slot)) {                                 \
                 CHECK(kt->slot != scalar.slot);                                                \
@@ -2907,6 +2925,9 @@ void verify_phase4b_dispatch_slots(const std::vector<const KernelTable*>& kernel
         SERVAL_KERNEL_TABLE_FOR_EACH_SLOT(SERVAL_TEST_CHECK_SLOT)
 #undef SERVAL_TEST_CHECK_SLOT
         CHECK(checked_slots == kKernelTableSlotCount);
+        if (require_native_simd) {
+            CHECK(scalar_slots <= max_scalar_slots_for_isa(kt->isa));
+        }
 
         if (require_native_simd && kt->isa != IsaLevel::Scalar) {
             // Explicit BUG-08 non-regression checks: EVERY SIMD ISA (including SSSE3, AVX128, NEON)
