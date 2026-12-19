@@ -327,6 +327,10 @@ static CHEETAH_NOINLINE void arm64_tiny_scale_gf32_64b(uint8_t* dst,
     uint8x16_t y3_lo = vdupq_n_u8(0u), y3_hi = vdupq_n_u8(0u);
     arm64_gf32_mac16_pmull_vec(y0_lo, y0_hi, y1_lo, y1_hi, y2_lo, y2_hi, y3_lo, y3_hi,
                                v0, v1, v2, v3, tw_v);
+#if defined(__GNUC__) && !defined(__clang__)
+    asm volatile("" : "+w"(y0_lo), "+w"(y0_hi), "+w"(y1_lo), "+w"(y1_hi),
+                      "+w"(y2_lo), "+w"(y2_hi), "+w"(y3_lo), "+w"(y3_hi));
+#endif
     arm64_finish_gf32_64b_pmull(dst, y0_lo, y0_hi, y1_lo, y1_hi, y2_lo, y2_hi, y3_lo, y3_hi,
                                 accumulate);
 }

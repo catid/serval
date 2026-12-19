@@ -553,16 +553,20 @@ void stream_uep_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
                     }
                 }
             }
+            uint8_t* d_cur = dst + off;
+#if defined(__GNUC__) && !defined(__clang__)
+            asm volatile("" : "+r"(d_cur), "+v"(p0a), "+v"(p0b));
+#endif
             if (acc_chunk) {
-                _mm512_storeu_si512(dst + off, avx512_gfni_zmm_xor3(_mm512_loadu_si512(dst + off), p0a, q0a));
-                _mm512_storeu_si512(dst + ps + off, avx512_gfni_zmm_xor3(_mm512_loadu_si512(dst + ps + off), p0a, r0a));
-                _mm512_storeu_si512(dst + ps2 + off, avx512_gfni_zmm_xor3(_mm512_loadu_si512(dst + ps2 + off), p1a, q1a));
-                _mm512_storeu_si512(dst + ps3 + off, avx512_gfni_zmm_xor3(_mm512_loadu_si512(dst + ps3 + off), p1a, r1a));
+                _mm512_storeu_si512(d_cur, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur), p0a, q0a));
+                _mm512_storeu_si512(d_cur + ps, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + ps), p0a, r0a));
+                _mm512_storeu_si512(d_cur + ps2, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + ps2), p1a, q1a));
+                _mm512_storeu_si512(d_cur + ps3, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + ps3), p1a, r1a));
 
-                _mm512_storeu_si512(dst + off + 64u, avx512_gfni_zmm_xor3(_mm512_loadu_si512(dst + off + 64u), p0b, q0b));
-                _mm512_storeu_si512(dst + ps + off + 64u, avx512_gfni_zmm_xor3(_mm512_loadu_si512(dst + ps + off + 64u), p0b, r0b));
-                _mm512_storeu_si512(dst + ps2 + off + 64u, avx512_gfni_zmm_xor3(_mm512_loadu_si512(dst + ps2 + off + 64u), p1b, q1b));
-                _mm512_storeu_si512(dst + ps3 + off + 64u, avx512_gfni_zmm_xor3(_mm512_loadu_si512(dst + ps3 + off + 64u), p1b, r1b));
+                _mm512_storeu_si512(d_cur + 64u, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + 64u), p0b, q0b));
+                _mm512_storeu_si512(d_cur + ps + 64u, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + ps + 64u), p0b, r0b));
+                _mm512_storeu_si512(d_cur + ps2 + 64u, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + ps2 + 64u), p1b, q1b));
+                _mm512_storeu_si512(d_cur + ps3 + 64u, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + ps3 + 64u), p1b, r1b));
             } else {
                 _mm512_storeu_si512(dst + off, _mm512_xor_si512(p0a, q0a));
                 _mm512_storeu_si512(dst + ps + off, _mm512_xor_si512(p0a, r0a));
@@ -576,6 +580,9 @@ void stream_uep_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
             }
         }
 
+#if defined(__GNUC__) && !defined(__clang__)
+        asm volatile("" : "+r"(off));
+#endif
         if (off + 64u <= q_simd) {
             const __m512i z = _mm512_setzero_si512();
             __m512i p0 = z, p1 = z, q0 = z, q1 = z, r0 = z, r1 = z;
@@ -619,6 +626,9 @@ void stream_uep_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
             off += 64u;
         }
 
+#if defined(__GNUC__) && !defined(__clang__)
+        asm volatile("" : "+r"(off));
+#endif
         if (off < q_simd) {
             const __mmask64 mk = avx512_gfni_tail_mask(q_simd - off);
             const __m512i z = _mm512_setzero_si512();

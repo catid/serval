@@ -2421,6 +2421,27 @@ CHEETAH_FORCE_INLINE bool matmul_ptrs_l2_aliased(const uint8_t* p0,
     return (c01 + c12 + c23) >= 2u;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CHEETAH_GFNI512_LAMBDA_INLINE __attribute__((always_inline))
+#define GFNI512_UNROLL_4 _Pragma("GCC unroll 4")
+#else
+#define CHEETAH_GFNI512_LAMBDA_INLINE
+#define GFNI512_UNROLL_4
+#endif
+
+template <uint32_t V>
+struct GfniIdxTag {
+    static constexpr uint32_t value = V;
+};
+
+template <uint32_t I, uint32_t N, class Fn>
+CHEETAH_FORCE_INLINE void gfni_unroll_idx(Fn&& fn) noexcept {
+    if constexpr (I < N) {
+        fn(GfniIdxTag<I>{});
+        gfni_unroll_idx<I + 1u, N>(static_cast<Fn&&>(fn));
+    }
+}
+
 template <uint32_t NR>
 CHEETAH_NOINLINE void gfni512_matmul_gf8_tile(uint8_t* const* dsts_tile,
                                               const uint8_t* const* srcs_batch,
@@ -2429,6 +2450,8 @@ CHEETAH_NOINLINE void gfni512_matmul_gf8_tile(uint8_t* const* dsts_tile,
                                               size_t byte_begin,
                                               size_t byte_end,
                                               bool accum) noexcept {
+    static_assert(NR == 1u || NR == 2u || NR == 4u || NR == 8u || NR == 16u,
+                  "GF8 matmul tile is specialized for {2, 4, 8, 16} rows");
     constexpr size_t kTileBytes = 2048u;
     for (size_t sb = byte_begin; sb < byte_end;) {
         const size_t len = min_sz(kTileBytes, byte_end - sb);
@@ -2437,14 +2460,15 @@ CHEETAH_NOINLINE void gfni512_matmul_gf8_tile(uint8_t* const* dsts_tile,
             const size_t pos = sb + off;
             __m512i acc[NR];
             if (accum) {
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     acc[r] = _mm512_loadu_si512(dsts_tile[r] + pos);
-                }
+                });
             } else {
                 const __m512i z = _mm512_setzero_si512();
-                for (uint32_t r = 0u; r < NR; ++r) {
-                    acc[r] = z;
-                }
+                gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                    acc[idx.value] = z;
+                });
             }
             uint32_t j = 0u;
             for (; j + 1u < jb; j += 2u) {
@@ -2453,23 +2477,32 @@ CHEETAH_NOINLINE void gfni512_matmul_gf8_tile(uint8_t* const* dsts_tile,
                 const uint8_t* c0 = mt[j];
                 const uint8_t* c1 = mt[j + 1u];
                 AVX512_ASM_BARRIER("+r"(c0), "+r"(c1));
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     const __m512i p0 = zmm_gfmul(sv0, zmm_bcast8(c0[r]));
                     const __m512i p1 = zmm_gfmul(sv1, zmm_bcast8(c1[r]));
                     acc[r] = zmm_xor3(acc[r], p0, p1);
-                }
+                    if constexpr (NR == 16u && r == 7u) {
+                        AVX512_ASM_BARRIER("+v"(acc[r]));
+                    }
+                });
             }
             if (j < jb) {
                 const __m512i sv0 = _mm512_loadu_si512(srcs_batch[j] + pos);
                 const uint8_t* c0 = mt[j];
                 AVX512_ASM_BARRIER("+r"(c0));
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     acc[r] = _mm512_xor_si512(acc[r], zmm_gfmul(sv0, zmm_bcast8(c0[r])));
-                }
+                    if constexpr (NR == 16u && r == 7u) {
+                        AVX512_ASM_BARRIER("+v"(acc[r]));
+                    }
+                });
             }
-            for (uint32_t r = 0u; r < NR; ++r) {
+            gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                constexpr uint32_t r = idx.value;
                 _mm512_storeu_si512(dsts_tile[r] + pos, acc[r]);
-            }
+            });
         }
         const size_t rem = len - off;
         if (rem > 0u) {
@@ -2477,14 +2510,15 @@ CHEETAH_NOINLINE void gfni512_matmul_gf8_tile(uint8_t* const* dsts_tile,
             const __mmask64 m = tail_mask64(rem);
             __m512i acc[NR];
             if (accum) {
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     acc[r] = _mm512_maskz_loadu_epi8(m, dsts_tile[r] + pos);
-                }
+                });
             } else {
                 const __m512i z = _mm512_setzero_si512();
-                for (uint32_t r = 0u; r < NR; ++r) {
-                    acc[r] = z;
-                }
+                gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                    acc[idx.value] = z;
+                });
             }
             uint32_t j = 0u;
             for (; j + 1u < jb; j += 2u) {
@@ -2493,23 +2527,32 @@ CHEETAH_NOINLINE void gfni512_matmul_gf8_tile(uint8_t* const* dsts_tile,
                 const uint8_t* c0 = mt[j];
                 const uint8_t* c1 = mt[j + 1u];
                 AVX512_ASM_BARRIER("+r"(c0), "+r"(c1));
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     const __m512i p0 = zmm_gfmul(sv0, zmm_bcast8(c0[r]));
                     const __m512i p1 = zmm_gfmul(sv1, zmm_bcast8(c1[r]));
                     acc[r] = zmm_xor3(acc[r], p0, p1);
-                }
+                    if constexpr (NR == 16u && r == 7u) {
+                        AVX512_ASM_BARRIER("+v"(acc[r]));
+                    }
+                });
             }
             if (j < jb) {
                 const __m512i sv0 = _mm512_maskz_loadu_epi8(m, srcs_batch[j] + pos);
                 const uint8_t* c0 = mt[j];
                 AVX512_ASM_BARRIER("+r"(c0));
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     acc[r] = _mm512_xor_epi64(acc[r], zmm_gfmul(sv0, zmm_bcast8(c0[r])));
-                }
+                    if constexpr (NR == 16u && r == 7u) {
+                        AVX512_ASM_BARRIER("+v"(acc[r]));
+                    }
+                });
             }
-            for (uint32_t r = 0u; r < NR; ++r) {
+            gfni_unroll_idx<0u, NR>([&](auto idx) CHEETAH_GFNI512_LAMBDA_INLINE {
+                constexpr uint32_t r = idx.value;
                 _mm512_mask_storeu_epi8(dsts_tile[r] + pos, m, acc[r]);
-            }
+            });
         }
         sb += len;
     }
@@ -2545,6 +2588,9 @@ CHEETAH_NOINLINE void gfni512_matmul_gf8_aliased_packed(uint8_t* const* dsts,
                 uint8_t* dp[16];
                 uint8_t mt[kPackJb][16];
                 for (uint32_t r = 0u; r < 16u; ++r) {
+#if defined(__GNUC__) && !defined(__clang__)
+                    asm volatile("" : "+r"(r));
+#endif
                     dp[r] = dsts[r0 + r] + sb;
                     const uint8_t* mrow = mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
                     for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = mrow[j];
@@ -2555,6 +2601,9 @@ CHEETAH_NOINLINE void gfni512_matmul_gf8_aliased_packed(uint8_t* const* dsts,
                 uint8_t* dp[8];
                 uint8_t mt[kPackJb][8];
                 for (uint32_t r = 0u; r < 8u; ++r) {
+#if defined(__GNUC__) && !defined(__clang__)
+                    asm volatile("" : "+r"(r));
+#endif
                     dp[r] = dsts[r0 + r] + sb;
                     const uint8_t* mrow = mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
                     for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = mrow[j];
@@ -2790,6 +2839,7 @@ CHEETAH_NOINLINE void gfni512_matmul_gf16_tile_u(uint8_t* const (&d0)[NR],
                 }
             } else {
                 const __m512i z = _mm512_setzero_si512();
+                GFNI512_UNROLL_4
                 for (uint32_t r = 0u; r < NR; ++r) {
                     a0[r] = z;
                     a1[r] = z;
@@ -2805,6 +2855,7 @@ CHEETAH_NOINLINE void gfni512_matmul_gf16_tile_u(uint8_t* const (&d0)[NR],
                 const __m512i vs = _mm512_xor_si512(v0, v1);
                 const __m512i ws = _mm512_xor_si512(w0, w1);
                 const Tw16Bytes* cj = mt[j];
+                GFNI512_UNROLL_4
                 for (uint32_t r = 0u; r < NR; ++r) {
                     const Tw16Bytes* cr = &cj[r];
                     AVX512_ASM_BARRIER("+r"(cr));
@@ -2819,6 +2870,7 @@ CHEETAH_NOINLINE void gfni512_matmul_gf16_tile_u(uint8_t* const (&d0)[NR],
                     b1[r] = zmm_xor3(b1[r], q0, zmm_gfmul(ws, k2));
                 }
             }
+            GFNI512_UNROLL_4
             for (uint32_t r = 0u; r < NR; ++r) {
                 _mm512_storeu_si512(d0[r] + pos, a0[r]);
                 _mm512_storeu_si512(d1[r] + pos, a1[r]);
@@ -3197,35 +3249,51 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_c42(uint8_t* const (&dp)[NR][4],
             }
             for (uint32_t j = 0u; j < jb; ++j) {
                 const Tw32Bytes* cj = mt[j];
-                const __m512i v0 = _mm512_loadu_si512(sp[j][0] + pos);
-                const __m512i v1 = _mm512_loadu_si512(sp[j][1] + pos);
-                const __m512i v01 = _mm512_xor_si512(v0, v1);
-                for (uint32_t r = 0u; r < NR; ++r) {
-                    const uint8_t* tk = cj[r].k;
-                    AVX512_ASM_BARRIER("+r"(tk));
-                    const __m512i m = zmm_gfmul(v0, zmm_bcast8(tk[0]));
-                    p0[r] = zmm_xor3(p0[r], m, zmm_gfmul(v1, zmm_bcast8(tk[1])));
-                    p1[r] = zmm_xor3(p1[r], m, zmm_gfmul(v01, zmm_bcast8(tk[2])));
+                const uint8_t* s0p = sp[j][0] + pos;
+                const uint8_t* s1p = sp[j][1] + pos;
+                const uint8_t* s2p = sp[j][2] + pos;
+                const uint8_t* s3p = sp[j][3] + pos;
+                AVX512_ASM_BARRIER("+r"(s0p), "+r"(s1p), "+r"(s2p), "+r"(s3p));
+                {
+                    const __m512i v0 = _mm512_loadu_si512(s0p);
+                    const __m512i v1 = _mm512_loadu_si512(s1p);
+                    const __m512i v01 = _mm512_xor_si512(v0, v1);
+                    GFNI512_UNROLL_4
+                    for (uint32_t r = 0u; r < NR; ++r) {
+                        const uint8_t* tk = cj[r].k;
+                        AVX512_ASM_BARRIER("+r"(tk));
+                        const __m512i m = zmm_gfmul(v0, zmm_bcast8(tk[0]));
+                        p0[r] = zmm_xor3(p0[r], m, zmm_gfmul(v1, zmm_bcast8(tk[1])));
+                        p1[r] = zmm_xor3(p1[r], m, zmm_gfmul(v01, zmm_bcast8(tk[2])));
+                    }
                 }
-                const __m512i v2 = _mm512_loadu_si512(sp[j][2] + pos);
-                const __m512i v3 = _mm512_loadu_si512(sp[j][3] + pos);
-                const __m512i v23 = _mm512_xor_si512(v2, v3);
-                for (uint32_t r = 0u; r < NR; ++r) {
-                    const uint8_t* tk = cj[r].k;
-                    AVX512_ASM_BARRIER("+r"(tk));
-                    const __m512i m = zmm_gfmul(v2, zmm_bcast8(tk[3]));
-                    q0[r] = zmm_xor3(q0[r], m, zmm_gfmul(v3, zmm_bcast8(tk[4])));
-                    q1[r] = zmm_xor3(q1[r], m, zmm_gfmul(v23, zmm_bcast8(tk[5])));
+                AVX512_ASM_BARRIER("+v"(p0[0]), "+v"(p1[0]));
+                __m512i v2 = _mm512_loadu_si512(s2p);
+                __m512i v3 = _mm512_loadu_si512(s3p);
+                {
+                    const __m512i v23 = _mm512_xor_si512(v2, v3);
+                    GFNI512_UNROLL_4
+                    for (uint32_t r = 0u; r < NR; ++r) {
+                        const uint8_t* tk = cj[r].k;
+                        AVX512_ASM_BARRIER("+r"(tk));
+                        const __m512i m = zmm_gfmul(v2, zmm_bcast8(tk[3]));
+                        q0[r] = zmm_xor3(q0[r], m, zmm_gfmul(v3, zmm_bcast8(tk[4])));
+                        q1[r] = zmm_xor3(q1[r], m, zmm_gfmul(v23, zmm_bcast8(tk[5])));
+                    }
                 }
-                const __m512i u0 = _mm512_xor_si512(v0, v2);
-                const __m512i u1 = _mm512_xor_si512(v1, v3);
-                const __m512i u01 = _mm512_xor_si512(u0, u1);
-                for (uint32_t r = 0u; r < NR; ++r) {
-                    const uint8_t* tk = cj[r].k;
-                    AVX512_ASM_BARRIER("+r"(tk));
-                    const __m512i m = zmm_gfmul(u0, zmm_bcast8(tk[6]));
-                    r0[r] = zmm_xor3(r0[r], m, zmm_gfmul(u1, zmm_bcast8(tk[7])));
-                    r1[r] = zmm_xor3(r1[r], m, zmm_gfmul(u01, zmm_bcast8(tk[8])));
+                AVX512_ASM_BARRIER("+v"(q0[0]), "+v"(q1[0]), "+v"(v2), "+v"(v3));
+                {
+                    const __m512i u0 = _mm512_xor_si512(v2, _mm512_loadu_si512(s0p));
+                    const __m512i u1 = _mm512_xor_si512(v3, _mm512_loadu_si512(s1p));
+                    const __m512i u01 = _mm512_xor_si512(u0, u1);
+                    GFNI512_UNROLL_4
+                    for (uint32_t r = 0u; r < NR; ++r) {
+                        const uint8_t* tk = cj[r].k;
+                        AVX512_ASM_BARRIER("+r"(tk));
+                        const __m512i m = zmm_gfmul(u0, zmm_bcast8(tk[6]));
+                        r0[r] = zmm_xor3(r0[r], m, zmm_gfmul(u1, zmm_bcast8(tk[7])));
+                        r1[r] = zmm_xor3(r1[r], m, zmm_gfmul(u01, zmm_bcast8(tk[8])));
+                    }
                 }
             }
             if (accum) {
@@ -3261,35 +3329,51 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_c42(uint8_t* const (&dp)[NR][4],
             }
             for (uint32_t j = 0u; j < jb; ++j) {
                 const Tw32Bytes* cj = mt[j];
-                const __m512i v0 = _mm512_maskz_loadu_epi8(m_tail, sp[j][0] + pos);
-                const __m512i v1 = _mm512_maskz_loadu_epi8(m_tail, sp[j][1] + pos);
-                const __m512i v01 = _mm512_xor_si512(v0, v1);
-                for (uint32_t r = 0u; r < NR; ++r) {
-                    const uint8_t* tk = cj[r].k;
-                    AVX512_ASM_BARRIER("+r"(tk));
-                    const __m512i m = zmm_gfmul(v0, zmm_bcast8(tk[0]));
-                    p0[r] = zmm_xor3(p0[r], m, zmm_gfmul(v1, zmm_bcast8(tk[1])));
-                    p1[r] = zmm_xor3(p1[r], m, zmm_gfmul(v01, zmm_bcast8(tk[2])));
+                const uint8_t* s0p = sp[j][0] + pos;
+                const uint8_t* s1p = sp[j][1] + pos;
+                const uint8_t* s2p = sp[j][2] + pos;
+                const uint8_t* s3p = sp[j][3] + pos;
+                AVX512_ASM_BARRIER("+r"(s0p), "+r"(s1p), "+r"(s2p), "+r"(s3p));
+                {
+                    const __m512i v0 = _mm512_maskz_loadu_epi8(m_tail, s0p);
+                    const __m512i v1 = _mm512_maskz_loadu_epi8(m_tail, s1p);
+                    const __m512i v01 = _mm512_xor_si512(v0, v1);
+                    GFNI512_UNROLL_4
+                    for (uint32_t r = 0u; r < NR; ++r) {
+                        const uint8_t* tk = cj[r].k;
+                        AVX512_ASM_BARRIER("+r"(tk));
+                        const __m512i m = zmm_gfmul(v0, zmm_bcast8(tk[0]));
+                        p0[r] = zmm_xor3(p0[r], m, zmm_gfmul(v1, zmm_bcast8(tk[1])));
+                        p1[r] = zmm_xor3(p1[r], m, zmm_gfmul(v01, zmm_bcast8(tk[2])));
+                    }
                 }
-                const __m512i v2 = _mm512_maskz_loadu_epi8(m_tail, sp[j][2] + pos);
-                const __m512i v3 = _mm512_maskz_loadu_epi8(m_tail, sp[j][3] + pos);
-                const __m512i v23 = _mm512_xor_si512(v2, v3);
-                for (uint32_t r = 0u; r < NR; ++r) {
-                    const uint8_t* tk = cj[r].k;
-                    AVX512_ASM_BARRIER("+r"(tk));
-                    const __m512i m = zmm_gfmul(v2, zmm_bcast8(tk[3]));
-                    q0[r] = zmm_xor3(q0[r], m, zmm_gfmul(v3, zmm_bcast8(tk[4])));
-                    q1[r] = zmm_xor3(q1[r], m, zmm_gfmul(v23, zmm_bcast8(tk[5])));
+                AVX512_ASM_BARRIER("+v"(p0[0]), "+v"(p1[0]));
+                __m512i v2 = _mm512_maskz_loadu_epi8(m_tail, s2p);
+                __m512i v3 = _mm512_maskz_loadu_epi8(m_tail, s3p);
+                {
+                    const __m512i v23 = _mm512_xor_si512(v2, v3);
+                    GFNI512_UNROLL_4
+                    for (uint32_t r = 0u; r < NR; ++r) {
+                        const uint8_t* tk = cj[r].k;
+                        AVX512_ASM_BARRIER("+r"(tk));
+                        const __m512i m = zmm_gfmul(v2, zmm_bcast8(tk[3]));
+                        q0[r] = zmm_xor3(q0[r], m, zmm_gfmul(v3, zmm_bcast8(tk[4])));
+                        q1[r] = zmm_xor3(q1[r], m, zmm_gfmul(v23, zmm_bcast8(tk[5])));
+                    }
                 }
-                const __m512i u0 = _mm512_xor_si512(v0, v2);
-                const __m512i u1 = _mm512_xor_si512(v1, v3);
-                const __m512i u01 = _mm512_xor_si512(u0, u1);
-                for (uint32_t r = 0u; r < NR; ++r) {
-                    const uint8_t* tk = cj[r].k;
-                    AVX512_ASM_BARRIER("+r"(tk));
-                    const __m512i m = zmm_gfmul(u0, zmm_bcast8(tk[6]));
-                    r0[r] = zmm_xor3(r0[r], m, zmm_gfmul(u1, zmm_bcast8(tk[7])));
-                    r1[r] = zmm_xor3(r1[r], m, zmm_gfmul(u01, zmm_bcast8(tk[8])));
+                AVX512_ASM_BARRIER("+v"(q0[0]), "+v"(q1[0]), "+v"(v2), "+v"(v3));
+                {
+                    const __m512i u0 = _mm512_xor_si512(v2, _mm512_maskz_loadu_epi8(m_tail, s0p));
+                    const __m512i u1 = _mm512_xor_si512(v3, _mm512_maskz_loadu_epi8(m_tail, s1p));
+                    const __m512i u01 = _mm512_xor_si512(u0, u1);
+                    GFNI512_UNROLL_4
+                    for (uint32_t r = 0u; r < NR; ++r) {
+                        const uint8_t* tk = cj[r].k;
+                        AVX512_ASM_BARRIER("+r"(tk));
+                        const __m512i m = zmm_gfmul(u0, zmm_bcast8(tk[6]));
+                        r0[r] = zmm_xor3(r0[r], m, zmm_gfmul(u1, zmm_bcast8(tk[7])));
+                        r1[r] = zmm_xor3(r1[r], m, zmm_gfmul(u01, zmm_bcast8(tk[8])));
+                    }
                 }
             }
             if (accum) {
@@ -3338,6 +3422,7 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_2x2(uint8_t* const (&dp)[2][4],
             __m512i a0[2], a1[2], a2[2], a3[2];
             __m512i b0[2], b1[2], b2[2], b3[2];
             if (accum) {
+                GFNI512_UNROLL_4
                 for (uint32_t r = 0u; r < 2u; ++r) {
                     a0[r] = _mm512_loadu_si512(dp[r][0] + pos);
                     a1[r] = _mm512_loadu_si512(dp[r][1] + pos);
@@ -3350,6 +3435,7 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_2x2(uint8_t* const (&dp)[2][4],
                 }
             } else {
                 const __m512i z = _mm512_setzero_si512();
+                GFNI512_UNROLL_4
                 for (uint32_t r = 0u; r < 2u; ++r) {
                     a0[r] = z; a1[r] = z; a2[r] = z; a3[r] = z;
                     b0[r] = z; b1[r] = z; b2[r] = z; b3[r] = z;
@@ -3362,6 +3448,7 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_2x2(uint8_t* const (&dp)[2][4],
                 const __m512i vb0 = _mm512_loadu_si512(spj[0] + pos + 64u);
                 const __m512i vb1 = _mm512_loadu_si512(spj[1] + pos + 64u);
                 const Tw32Bytes* cj = mt[j];
+                GFNI512_UNROLL_4
                 for (uint32_t r = 0u; r < 2u; ++r) {
                     const uint8_t* tk = cj[r].k;
                     AVX512_ASM_BARRIER("+r"(tk));
@@ -3394,6 +3481,7 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_2x2(uint8_t* const (&dp)[2][4],
                 const __m512i va3 = _mm512_loadu_si512(spj[3] + pos);
                 const __m512i vb2 = _mm512_loadu_si512(spj[2] + pos + 64u);
                 const __m512i vb3 = _mm512_loadu_si512(spj[3] + pos + 64u);
+                GFNI512_UNROLL_4
                 for (uint32_t r = 0u; r < 2u; ++r) {
                     const uint8_t* tk = cj[r].k;
                     AVX512_ASM_BARRIER("+r"(tk));
@@ -3417,6 +3505,7 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_2x2(uint8_t* const (&dp)[2][4],
                 const __m512i ua1 = _mm512_xor_si512(va1, va3);
                 const __m512i ub0 = _mm512_xor_si512(vb0, vb2);
                 const __m512i ub1 = _mm512_xor_si512(vb1, vb3);
+                GFNI512_UNROLL_4
                 for (uint32_t r = 0u; r < 2u; ++r) {
                     const uint8_t* tk = cj[r].k;
                     AVX512_ASM_BARRIER("+r"(tk));
@@ -3437,7 +3526,8 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_2x2(uint8_t* const (&dp)[2][4],
                     }
                 }
             }
-            for (uint32_t r = 0u; r < 2u; ++r) {
+            GFNI512_UNROLL_4
+                for (uint32_t r = 0u; r < 2u; ++r) {
                 _mm512_storeu_si512(dp[r][0] + pos, a0[r]);
                 _mm512_storeu_si512(dp[r][1] + pos, a1[r]);
                 _mm512_storeu_si512(dp[r][2] + pos, a2[r]);
@@ -3467,6 +3557,7 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_2x2(uint8_t* const (&dp)[2][4],
                 const __m512i u0 = _mm512_xor_si512(v0, v2);
                 const __m512i u1 = _mm512_xor_si512(v1, v3);
                 const __m512i u01 = _mm512_xor_si512(u0, u1);
+                GFNI512_UNROLL_4
                 for (uint32_t r = 0u; r < 2u; ++r) {
                     const uint8_t* tk = cj[r].k;
                     AVX512_ASM_BARRIER("+r"(tk));
@@ -3489,7 +3580,8 @@ CHEETAH_NOINLINE void gfni512_matmul_gf32_tile_2x2(uint8_t* const (&dp)[2][4],
                     }
                 }
             }
-            for (uint32_t r = 0u; r < 2u; ++r) {
+            GFNI512_UNROLL_4
+                for (uint32_t r = 0u; r < 2u; ++r) {
                 __m512i y0 = _mm512_xor_si512(p0[r], q0[r]);
                 __m512i y1 = _mm512_xor_si512(p1[r], q1[r]);
                 __m512i y2 = _mm512_xor_si512(p0[r], r0[r]);
@@ -3793,7 +3885,13 @@ void gfni512_matmul_gf32(PlaneRows dsts,
         const uint32_t jb = min_u32(kMatmulSrcBatch, num_src - cb);
         const bool accum = accumulate || (cb > 0u);
         const uint8_t* sp[kMatmulSrcBatch][4];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
         for (uint32_t j = 0u; j < jb; ++j) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
             for (uint32_t q = 0u; q < 4u; ++q) {
                 sp[j][q] = pr_const(srcs, q, cb + j);
             }
@@ -3803,8 +3901,14 @@ void gfni512_matmul_gf32(PlaneRows dsts,
             uint8_t* dp[4][4];
             Tw32Bytes mt[kMatmulSrcBatch][4];
             for (uint32_t r = 0u; r < 4u; ++r) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t q = 0u; q < 4u; ++q) dp[r][q] = pr_mut(dsts, q, r0 + r);
                 const uint32_t* mrow = mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = make_tw32_bytes(mrow[j]);
             }
             gfni512_matmul_gf32_tile_c42<4u>(dp, sp, jb, mt, byte_begin, byte_end, accum);
@@ -3813,8 +3917,14 @@ void gfni512_matmul_gf32(PlaneRows dsts,
             uint8_t* dp[3][4];
             Tw32Bytes mt[kMatmulSrcBatch][3];
             for (uint32_t r = 0u; r < 3u; ++r) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t q = 0u; q < 4u; ++q) dp[r][q] = pr_mut(dsts, q, r0 + r);
                 const uint32_t* mrow = mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = make_tw32_bytes(mrow[j]);
             }
             gfni512_matmul_gf32_tile_c42<3u>(dp, sp, jb, mt, byte_begin, byte_end, accum);
@@ -3824,8 +3934,14 @@ void gfni512_matmul_gf32(PlaneRows dsts,
             uint8_t* dp[2][4];
             Tw32Bytes mt[kMatmulSrcBatch][2];
             for (uint32_t r = 0u; r < 2u; ++r) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t q = 0u; q < 4u; ++q) dp[r][q] = pr_mut(dsts, q, r0 + r);
                 const uint32_t* mrow = mat_row_major + static_cast<size_t>(r0 + r) * num_src + cb;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t j = 0u; j < jb; ++j) mt[j][r] = make_tw32_bytes(mrow[j]);
             }
             gfni512_matmul_gf32_tile_2x2(dp, sp, jb, mt, byte_begin, byte_end, accum);
@@ -3834,8 +3950,14 @@ void gfni512_matmul_gf32(PlaneRows dsts,
         if (r0 < num_dst) {
             uint8_t* dp[1][4];
             Tw32Bytes mt[kMatmulSrcBatch][1];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
             for (uint32_t q = 0u; q < 4u; ++q) dp[0][q] = pr_mut(dsts, q, r0);
             const uint32_t* mrow = mat_row_major + static_cast<size_t>(r0) * num_src + cb;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
             for (uint32_t j = 0u; j < jb; ++j) mt[j][0] = make_tw32_bytes(mrow[j]);
             gfni512_matmul_gf32_tile_1x2_c42(dp, sp, jb, mt, byte_begin, byte_end, accum);
         }
@@ -3874,7 +3996,7 @@ CHEETAH_NOINLINE void gf8_r8_fwd_group(uint8_t* CHEETAH_RESTRICT base,
     const __m512i vw03 = zmm_bcast8(w03);
 
     auto do_1x = [&](__m512i& a0, __m512i& a1, __m512i& a2, __m512i& a3,
-                     __m512i& a4, __m512i& a5, __m512i& a6, __m512i& a7) noexcept {
+                     __m512i& a4, __m512i& a5, __m512i& a6, __m512i& a7) CHEETAH_GFNI512_LAMBDA_INLINE {
         if constexpr (ZTop) {
             a4 = _mm512_xor_si512(a4, a0);
             a5 = _mm512_xor_si512(a5, a1);
@@ -3972,7 +4094,7 @@ CHEETAH_NOINLINE void gf8_r8_inv_group(uint8_t* CHEETAH_RESTRICT base,
     const __m512i vw03 = zmm_bcast8(w03);
 
     auto do_1x = [&](__m512i& a0, __m512i& a1, __m512i& a2, __m512i& a3,
-                     __m512i& a4, __m512i& a5, __m512i& a6, __m512i& a7) noexcept {
+                     __m512i& a4, __m512i& a5, __m512i& a6, __m512i& a7) CHEETAH_GFNI512_LAMBDA_INLINE {
         gf8_bfly_inv_zmm(a0, a1, vw00);
         gf8_bfly_inv_zmm(a2, a3, vw01);
         gf8_bfly_inv_zmm(a4, a5, vw02);
@@ -4390,7 +4512,7 @@ CHEETAH_NOINLINE void gf16_r4_fwd_group(uint8_t* CHEETAH_RESTRICT p0_base,
     const __m512i v01_k2 = zmm_bcast8(tw[2].k2);
 
     auto do_vec = [&](__m512i& r0_0, __m512i& r0_1, __m512i& r1_0, __m512i& r1_1,
-                      __m512i& r2_0, __m512i& r2_1, __m512i& r3_0, __m512i& r3_1) noexcept {
+                      __m512i& r2_0, __m512i& r2_1, __m512i& r3_0, __m512i& r3_1) CHEETAH_GFNI512_LAMBDA_INLINE {
         if constexpr (ZHi) {
             r2_0 = _mm512_xor_si512(r0_0, r2_0);
             r2_1 = _mm512_xor_si512(r0_1, r2_1);
@@ -4481,7 +4603,7 @@ CHEETAH_NOINLINE void gf16_r4_inv_group(uint8_t* CHEETAH_RESTRICT p0_base,
     const __m512i v01_k2 = zmm_bcast8(tw[2].k2);
 
     auto do_vec = [&](__m512i& r0_0, __m512i& r0_1, __m512i& r1_0, __m512i& r1_1,
-                      __m512i& r2_0, __m512i& r2_1, __m512i& r3_0, __m512i& r3_1) noexcept {
+                      __m512i& r2_0, __m512i& r2_1, __m512i& r3_0, __m512i& r3_1) CHEETAH_GFNI512_LAMBDA_INLINE {
         gf16_bfly_inv_zmm(r0_0, r0_1, r1_0, r1_1, v00_k0, v00_k1, v00_k2);
         gf16_bfly_inv_zmm(r2_0, r2_1, r3_0, r3_1, v01_k0, v01_k1, v01_k2);
         if constexpr (ZHi) {
@@ -5421,7 +5543,7 @@ CHEETAH_NOINLINE void gf8_r8_fwd_oop_group(uint8_t* dst_base,
     const __m512i vw03 = zmm_bcast8(w03);
 
     auto do_1x = [&](__m512i& a0, __m512i& a1, __m512i& a2, __m512i& a3,
-                     __m512i& a4, __m512i& a5, __m512i& a6, __m512i& a7) noexcept {
+                     __m512i& a4, __m512i& a5, __m512i& a6, __m512i& a7) CHEETAH_GFNI512_LAMBDA_INLINE {
         if constexpr (ZTop) {
             a4 = _mm512_xor_si512(a4, a0);
             a5 = _mm512_xor_si512(a5, a1);
@@ -5597,7 +5719,7 @@ CHEETAH_NOINLINE void gf16_r4_fwd_oop_group(uint8_t* dst_p0,
     const __m512i v01_k2 = zmm_bcast8(tw[2].k2);
 
     auto do_vec = [&](__m512i& r0_0, __m512i& r0_1, __m512i& r1_0, __m512i& r1_1,
-                      __m512i& r2_0, __m512i& r2_1, __m512i& r3_0, __m512i& r3_1) noexcept {
+                      __m512i& r2_0, __m512i& r2_1, __m512i& r3_0, __m512i& r3_1) CHEETAH_GFNI512_LAMBDA_INLINE {
         if constexpr (ZHi) {
             r2_0 = _mm512_xor_si512(r0_0, r2_0);
             r2_1 = _mm512_xor_si512(r0_1, r2_1);
@@ -9293,7 +9415,7 @@ CHEETAH_NOINLINE void gfni512_mac4_dual16_rows_gf32(PlaneSlab dst,
                 const size_t os1 = os0 + srcs[s]->row_stride;
                 const bool live0 = ((a0 | a1) != 0u);
                 const bool live1 = ((a2 | a3) != 0u);
-                auto load2r = [&](uint32_t q) noexcept -> __m512i {
+                auto load2r = [&](uint32_t q) CHEETAH_GFNI512_LAMBDA_INLINE {
                     const uint8_t* pq = srcs[s]->p[q];
                     const __m256i lo =
                         live0 ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pq + os0))
@@ -9654,10 +9776,13 @@ template <class F, uint32_t R>
 CHEETAH_FORCE_INLINE void ev_combine(EvBlk<F::P, R>& b,
                                      const EvBlk<F::P, R>& s,
                                      const typename F::K& k) noexcept {
+    GFNI512_UNROLL_4
     for (uint32_t r = 0u; r < R; ++r) {
         __m512i x[F::P];
+        GFNI512_UNROLL_4
         for (uint32_t q = 0u; q < F::P; ++q) x[q] = s.v[r][q];
         F::mac(x, b.v[r], k);
+        GFNI512_UNROLL_4
         for (uint32_t q = 0u; q < F::P; ++q) b.v[r][q] = x[q];
     }
 }
@@ -9716,6 +9841,66 @@ struct EvShort {
 };
 
 template <class F>
+CHEETAH_NOINLINE void ev_short_climb_point(const EvBlk<F::P, 1>* stk,
+                                           EvBlk<F::P, 1>& cur,
+                                           uint32_t lv_begin,
+                                           uint32_t lv_end,
+                                           const typename F::K* kl) noexcept {
+    EvBlk<F::P, 1> acc{};
+    std::memcpy(&acc, &cur, sizeof(acc));
+    for (uint32_t lv = lv_begin; lv < lv_end; ++lv) {
+        ev_combine<F, 1>(acc, stk[lv], kl[lv]);
+    }
+    std::memcpy(&cur, &acc, sizeof(cur));
+}
+
+template <class F>
+CHEETAH_NOINLINE void ev_short_finish_point(EvBlk<F::P, 1>& out,
+                                            const EvBlk<F::P, 1>& a_tot,
+                                            const EvBlk<F::P, 1>& a_tail,
+                                            const EvBlk<F::P, 1>& b_tail,
+                                            const typename F::K& alpha,
+                                            const typename F::K& gamma) noexcept {
+    __m512i x[F::P];
+    __m512i at[F::P];
+    GFNI512_UNROLL_4
+    for (uint32_t q = 0u; q < F::P; ++q) {
+        x[q] = _mm512_setzero_si512();
+        at[q] = a_tot.v[0][q];
+    }
+    F::mac(x, at, alpha);
+    __m512i y[F::P];
+    GFNI512_UNROLL_4
+    for (uint32_t q = 0u; q < F::P; ++q) {
+        y[q] = _mm512_xor_si512(b_tail.v[0][q], a_tail.v[0][q]);
+    }
+    F::mac(x, y, gamma);
+    GFNI512_UNROLL_4
+    for (uint32_t q = 0u; q < F::P; ++q) out.v[0][q] = x[q];
+}
+
+template <class F>
+CHEETAH_NOINLINE void ev_short_fold_point_gf32(EvBlk<F::P, 1>* stk,
+                                               EvBlk<F::P, 1>& out,
+                                               const EvSrc<F::P>& s,
+                                               const EvShort<F>& sh,
+                                               const typename F::K* kl,
+                                               size_t sb,
+                                               __mmask64 mask) noexcept {
+    const uint32_t h = uint32_t{1u} << sh.p;
+    const uint32_t qn = uint32_t{1u} << sh.q;
+    EvBlk<F::P, 1> a_tail{};
+    EvBlk<F::P, 1> a_tot{};
+    EvBlk<F::P, 1> b_tail{};
+    ev_fold_point<F>(stk, a_tail, s, 0u, h - qn, false, kl, sb, mask);
+    ev_fold_point<F>(stk, a_tail, s, h - qn, qn, true, kl, sb, mask);
+    std::memcpy(&a_tot, &a_tail, sizeof(a_tot));
+    ev_short_climb_point<F>(stk, a_tot, sh.q, sh.p, kl);
+    ev_fold_point<F>(stk, b_tail, s, 2u * h - qn, qn, true, kl, sb, mask);
+    ev_short_finish_point<F>(out, a_tot, a_tail, b_tail, sh.alpha, sh.gamma);
+}
+
+template <class F>
 CHEETAH_FORCE_INLINE void ev_short_fold_point(EvBlk<F::P, 1>* stk,
                                               EvBlk<F::P, 1>& out,
                                               const EvSrc<F::P>& s,
@@ -9723,22 +9908,28 @@ CHEETAH_FORCE_INLINE void ev_short_fold_point(EvBlk<F::P, 1>* stk,
                                               const typename F::K* kl,
                                               size_t sb,
                                               __mmask64 mask) noexcept {
+    if constexpr (F::P > 2u) {
+        ev_short_fold_point_gf32<F>(stk, out, s, sh, kl, sb, mask);
+        return;
+    }
     const uint32_t h = uint32_t{1u} << sh.p;
     const uint32_t qn = uint32_t{1u} << sh.q;
     EvBlk<F::P, 1> a_tail{}, a_tot, b_tail{};
     ev_fold_point<F>(stk, a_tail, s, 0u, h - qn, false, kl, sb, mask);
     ev_fold_point<F>(stk, a_tail, s, h - qn, qn, true, kl, sb, mask);
+    ev_fold_point<F>(stk, b_tail, s, 2u * h - qn, qn, true, kl, sb, mask);
     a_tot = a_tail;
     for (uint32_t lv = sh.q; lv < sh.p; ++lv) ev_combine<F, 1>(a_tot, stk[lv], kl[lv]);
-    ev_fold_point<F>(stk, b_tail, s, 2u * h - qn, qn, true, kl, sb, mask);
     __m512i x[F::P];
     __m512i y[F::P];
+    GFNI512_UNROLL_4
     for (uint32_t q = 0u; q < F::P; ++q) {
         x[q] = _mm512_setzero_si512();
         y[q] = _mm512_xor_si512(b_tail.v[0][q], a_tail.v[0][q]);
     }
     F::mac(x, a_tot.v[0], sh.alpha);
     F::mac(x, y, sh.gamma);
+    GFNI512_UNROLL_4
     for (uint32_t q = 0u; q < F::P; ++q) out.v[0][q] = x[q];
 }
 
@@ -10278,7 +10469,7 @@ CHEETAH_NOINLINE void ev_sub_gf16_hi8_r2(uint8_t* dst0,
             }
             const size_t d0 = static_cast<size_t>(l0) * dst_stride + pos;
             const size_t d1 = d0 + dst_stride;
-            auto finish = [&](size_t doff, __m512i x0a, __m512i x1a, __m512i x0b, __m512i x1b) noexcept {
+            auto finish = [&](size_t doff, __m512i x0a, __m512i x1a, __m512i x0b, __m512i x1b) CHEETAH_GFNI512_LAMBDA_INLINE {
                 __m512i o0a, o1a, o0b, o1b;
                 if (w16_is_1) {
                     o0a = x0a; o1a = x1a; o0b = x0b; o1b = x1b;
@@ -10336,7 +10527,7 @@ CHEETAH_NOINLINE void ev_sub_gf16_hi8_r2(uint8_t* dst0,
             }
             const size_t d0 = static_cast<size_t>(l0) * dst_stride + pos;
             const size_t d1 = d0 + dst_stride;
-            auto finish_pt = [&](size_t doff, __m512i x0a, __m512i x1a, __m512i x0b, __m512i x1b) noexcept {
+            auto finish_pt = [&](size_t doff, __m512i x0a, __m512i x1a, __m512i x0b, __m512i x1b) CHEETAH_GFNI512_LAMBDA_INLINE {
                 __m512i o0a, o1a, o0b, o1b;
                 if (w16_is_1) {
                     o0a = x0a; o1a = x1a; o0b = x0b; o1b = x1b;
@@ -10386,7 +10577,7 @@ CHEETAH_NOINLINE void ev_sub_gf16_hi8_r2(uint8_t* dst0,
             }
             const size_t d0 = static_cast<size_t>(l0) * dst_stride + pos;
             const size_t d1 = d0 + dst_stride;
-            auto finish1 = [&](size_t doff, __m512i x0, __m512i x1) noexcept {
+            auto finish1 = [&](size_t doff, __m512i x0, __m512i x1) CHEETAH_GFNI512_LAMBDA_INLINE {
                 __m512i o0, o1;
                 if (w16_is_1) {
                     o0 = x0; o1 = x1;
@@ -10807,8 +10998,16 @@ void gfni512_eval_subcoset_small_gf16(PlaneSlab dst,
     // Wide DRAM-resident strides (> 4 KiB, >= 2 KiB range, K >= 1024): linear group-by-group
     // streaming reads DRAM sequentially at peak bandwidth (~29.6 GB/s) with 0 B stack buffer and
     // keeps dst[0..m-1] hot in L2 (<= 1 MiB for slab_step = 32 KiB).
+    uint8_t* dp0 = dst.p[0];
+    uint8_t* dp1 = dst.p[1];
+    size_t drs = dst.row_stride;
+    const uint8_t* sp0 = src.p[0];
+    const uint8_t* sp1 = src.p[1];
+    size_t srs = src.row_stride;
+    AVX512_ASM_BARRIER("+r"(dp0), "+r"(dp1), "+r"(drs));
+    AVX512_ASM_BARRIER("+r"(sp0), "+r"(sp1), "+r"(srs));
     const bool use_seq_stream =
-        (src.row_stride > 4096u) && ((byte_end - byte_begin) >= 2048u) && (log_n >= 10u);
+        (srs > 4096u) && ((byte_end - byte_begin) >= 2048u) && (log_n >= 10u);
 
     constexpr size_t kSlab = 1024u;
     if (!use_shortened && !use_seq_stream && log_n > 8u) {
@@ -10858,12 +11057,12 @@ void gfni512_eval_subcoset_small_gf16(PlaneSlab dst,
             const size_t len = min_sz(kSlab, byte_end - sb);
             bool first = true;
             for (uint32_t li = 0u; li < n_lo; ++li) {
-                ev_sub_gf16_hi8_r2(dst.p[0], dst.p[1], dst.row_stride, src.p[0], src.p[1],
-                                   src.row_stride, hi_row_base, hi_w, n_hi, lo_row_off[li],
+                ev_sub_gf16_hi8_r2(dp0, dp1, drs, sp0, sp1,
+                                   srs, hi_row_base, hi_w, n_hi, lo_row_off[li],
                                    lo_w[li], m, first, sb, len);
                 first = false;
             }
-            fft_gf16_slab(dst, sub_log_n, z, sb, len);
+            fft_gf16_slab(PlaneSlab{{dp0, dp1, nullptr, nullptr}, drs}, sub_log_n, z, sb, len);
             sb += len;
         }
         return;
@@ -10884,11 +11083,11 @@ void gfni512_eval_subcoset_small_gf16(PlaneSlab dst,
         if (cached) {
             if (n0 > 0u) {
                 if (use_seq_stream) {
-                    ev_sub_gf16_seq_stream(dst.p[0], dst.p[1], dst.row_stride, src.p[0], src.p[1],
-                                           src.row_stride, rows, ws, n0, m, true, sb, len);
+                    ev_sub_gf16_seq_stream(dp0, dp1, drs, sp0, sp1,
+                                           srs, rows, ws, n0, m, true, sb, len);
                 } else {
-                    ev_sub_apply_gf16(dst.p[0], dst.p[1], dst.row_stride, src.p[0], src.p[1],
-                                      src.row_stride, rows, ws, n0, m, true, sb, len);
+                    ev_sub_apply_gf16(dp0, dp1, drs, sp0, sp1,
+                                      srs, rows, ws, n0, m, true, sb, len);
                 }
                 first = false;
             }
@@ -10898,12 +11097,12 @@ void gfni512_eval_subcoset_small_gf16(PlaneSlab dst,
                 const uint32_t nc = gen.fill(rows, ws, kChunk);
                 if (nc > 0u) {
                     if (use_seq_stream) {
-                        ev_sub_gf16_seq_stream(dst.p[0], dst.p[1], dst.row_stride, src.p[0],
-                                               src.p[1], src.row_stride, rows, ws, nc, m, first,
+                        ev_sub_gf16_seq_stream(dp0, dp1, drs, sp0,
+                                               sp1, srs, rows, ws, nc, m, first,
                                                sb, len);
                     } else {
-                        ev_sub_apply_gf16(dst.p[0], dst.p[1], dst.row_stride, src.p[0], src.p[1],
-                                          src.row_stride, rows, ws, nc, m, first, sb, len);
+                        ev_sub_apply_gf16(dp0, dp1, drs, sp0, sp1,
+                                          srs, rows, ws, nc, m, first, sb, len);
                     }
                     first = false;
                 }
@@ -10911,15 +11110,15 @@ void gfni512_eval_subcoset_small_gf16(PlaneSlab dst,
         }
         if (first) {
             for (uint32_t l = 0u; l < m; ++l) {
-                const size_t doff = static_cast<size_t>(l) * dst.row_stride + sb;
-                std::memset(dst.p[0] + doff, 0, len);
-                std::memset(dst.p[1] + doff, 0, len);
+                const size_t doff = static_cast<size_t>(l) * drs + sb;
+                std::memset(dp0 + doff, 0, len);
+                std::memset(dp1 + doff, 0, len);
             }
         } else {
             // Run final m-point FFT in L1D-friendly 1 KiB sub-slabs so dst stays L1D-hot.
             for (size_t fb = sb; fb < sb + len;) {
                 const size_t flen = min_sz(kSlab, sb + len - fb);
-                fft_gf16_slab(dst, sub_log_n, z, fb, flen);
+                fft_gf16_slab(PlaneSlab{{dp0, dp1, nullptr, nullptr}, drs}, sub_log_n, z, fb, flen);
                 fb += flen;
             }
         }
