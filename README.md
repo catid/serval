@@ -4,6 +4,8 @@ Live video, voice, and multiplayer games cannot wait to fill a block of packets 
 
 ---
 
+![Serval streaming FEC animation: priority and standard packets flow through a sliding window with inline rolling repairs recovering burst losses in-flight](docs/charts/serval_stream_demo.gif)
+
 ## How It Works
 
 Traditional block codes pause to gather a batch of packets first, while naive sliding-window codes re-combine every recent packet from scratch whenever they build a recovery packet. Serval avoids both bottlenecks with three plain ideas:
