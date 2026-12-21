@@ -708,7 +708,7 @@ inline void divmod_r4_L(uint64_t x, uint32_t L, uint64_t& q, uint32_t& r) noexce
     return static_cast<uint32_t>(seq % static_cast<uint64_t>(rcap));
 }
 
-[[nodiscard]] inline bool ring_has_seq(const M2Decoder* dec, uint64_t seq, uint32_t& out_slot) noexcept {
+[[nodiscard]] SERVAL_FORCE_INLINE bool ring_has_seq(const M2Decoder* dec, uint64_t seq, uint32_t& out_slot) noexcept {
     const uint32_t slot = ring_slot_fast(dec, seq);
     out_slot = slot;
     const RingTag& tag = dec->ring_tags[slot];
@@ -2691,7 +2691,7 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
 // Core Bitset-Driven Transactional Equation Insertion into Rectangular Full-RREF
 // ============================================================================
 
-[[nodiscard]] SERVAL_NOINLINE bool prevalidate_insert_varlen_framing(
+[[nodiscard]] SERVAL_NOINLINE_NOVEC bool prevalidate_insert_varlen_framing(
     M2Decoder* dec,
     uint16_t v_new,
     uint32_t nnz_free,
@@ -2744,7 +2744,7 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
     }
 }
 
-[[nodiscard]] SERVAL_NOINLINE bool prevalidate_insert_varlen_framing(
+[[nodiscard]] SERVAL_NOINLINE_NOVEC bool prevalidate_insert_varlen_framing(
     M2Decoder* dec,
     uint16_t v_new,
     uint32_t nnz_free,
@@ -3097,7 +3097,8 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
 
     // Transactional pre-commit framing validation for any newly determined variable or back-reduced pivot
     // when !exact_fixed_framing (outlined SERVAL_NOINLINE to keep insert_reduced_equation_tx L1I-tight!).
-    if (SERVAL_UNLIKELY(!dec->exact_fixed_framing && !already_validated)) {
+    if (SERVAL_UNLIKELY(!dec->exact_fixed_framing && !already_validated &&
+                        (nnz_free == 1u || dec->var_meta[v_new].ref_count > 0u))) {
         if (SERVAL_UNLIKELY(!prevalidate_insert_varlen_framing(
                 dec, v_new, nnz_free, inv_piv, u_words, v_words,
                 work_row, work_mask, other_mask, down_stg.ptrs, down_stg.c32,
@@ -3240,10 +3241,10 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
     uint64_t* maybe_gc_mask = acquire_v_scratch(dec, 3u, maybe_gc_mask_stk, v_words);
     bool any_maybe_gc = false;
 
-    // Gate panel deferral to large active pivot counts (>= 32): for small/medium loss bursts
+    // Gate panel deferral to large active pivot counts (>= 96): for small/medium loss bursts
     // (W=128..1024, L=5%..25%, V2_STREAM_R4), immediate batched 1src elimination keeps in_rhs hot
     // in L1D and avoids panel flush overhead on downward reduction & handle_late_source_var!
-    const bool use_panel_defer = (dec->panel_count > 0u) || (dec->active_pivots >= 192u && nnz_free > 1u);
+    const bool use_panel_defer = (dec->panel_count > 0u) || (dec->active_pivots >= 96u && nnz_free > 1u);
     if (SERVAL_UNLIKELY(use_panel_defer && any_elim && dec->panel_count >= 8u)) {
         flush_m2_panel(dec, nullptr);
     }
@@ -4385,24 +4386,18 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
         return;
     }
     const uint64_t s_end = seq + 1u;
-    if (!dec->has_any_event || s_end > dec->high_end) {
-        if (dec->obs_reorder_lag > 0u && ((seq & 63ULL) == 0ULL)) {
-            --dec->obs_reorder_lag;
-        }
-        return;
-    }
-    if (s_end < dec->high_end) {
-        const uint64_t lag = dec->high_end - s_end;
-        const uint32_t j_cap = dec->opts.reorder_capacity;
-        if (lag <= static_cast<uint64_t>(j_cap)) {
-            const uint32_t max_h = (j_cap < 32u) ? j_cap : 32u;
-            const uint8_t capped = static_cast<uint8_t>(
-                (lag < static_cast<uint64_t>(max_h)) ? lag : static_cast<uint64_t>(max_h));
-            if (capped > dec->obs_reorder_lag) {
-                dec->obs_reorder_lag = capped;
-            }
-        }
-    }
+    const uint64_t he = dec->high_end;
+    const uint32_t cur = dec->obs_reorder_lag;
+    const uint32_t dec_val = (cur > 0u && ((seq & 63ULL) == 0ULL)) ? (cur - 1u) : cur;
+    const uint64_t lag = (s_end < he) ? (he - s_end) : 0u;
+    const uint32_t j_cap = dec->opts.reorder_capacity;
+    const uint32_t max_h = (j_cap < 32u) ? j_cap : 32u;
+    const uint32_t capped =
+        (lag <= static_cast<uint64_t>(j_cap))
+            ? static_cast<uint32_t>((lag < static_cast<uint64_t>(max_h)) ? lag : static_cast<uint64_t>(max_h))
+            : 0u;
+    const uint32_t inc_val = (capped > cur) ? capped : cur;
+    dec->obs_reorder_lag = static_cast<uint8_t>((s_end > he) ? dec_val : inc_val);
 }
 
 [[nodiscard]] inline uint32_t effective_lazy_horizon(const M2Decoder* dec) noexcept {
@@ -4479,12 +4474,24 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
                     exclude_seq >= word_lo && (exclude_seq - word_lo) < 64ULL) {
                     miss_bits &= ~(1ULL << static_cast<uint32_t>(exclude_seq - word_lo));
                 }
-                while (miss_bits != 0u) {
-                    ++missing;
-                    if (missing >= stop_after) {
-                        return stop_after;
+                if (miss_bits != 0u) {
+                    if (stop_after <= 2u) {
+                        if (stop_after == 1u || (miss_bits & (miss_bits - 1ULL)) != 0u) {
+                            return stop_after;
+                        }
+                        if (++missing >= stop_after) {
+                            return stop_after;
+                        }
+                    } else {
+                        uint64_t pc = miss_bits - ((miss_bits >> 1u) & 0x5555555555555555ULL);
+                        pc = (pc & 0x3333333333333333ULL) + ((pc >> 2u) & 0x3333333333333333ULL);
+                        const uint32_t cnt = static_cast<uint32_t>(
+                            (((pc + (pc >> 4u)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56u);
+                        missing += cnt;
+                        if (missing >= stop_after) {
+                            return stop_after;
+                        }
                     }
-                    miss_bits &= (miss_bits - 1ULL);
                 }
                 end = word_lo;
                 continue;
@@ -4500,12 +4507,24 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
                 const uint32_t ex_b = lo_b + static_cast<uint32_t>(exclude_seq - chunk_lo);
                 miss_bits &= ~(1ULL << ex_b);
             }
-            while (miss_bits != 0u) {
-                ++missing;
-                if (missing >= stop_after) {
-                    return stop_after;
+            if (miss_bits != 0u) {
+                if (stop_after <= 2u) {
+                    if (stop_after == 1u || (miss_bits & (miss_bits - 1ULL)) != 0u) {
+                        return stop_after;
+                    }
+                    if (++missing >= stop_after) {
+                        return stop_after;
+                    }
+                } else {
+                    uint64_t pc = miss_bits - ((miss_bits >> 1u) & 0x5555555555555555ULL);
+                    pc = (pc & 0x3333333333333333ULL) + ((pc >> 2u) & 0x3333333333333333ULL);
+                    const uint32_t cnt = static_cast<uint32_t>(
+                        (((pc + (pc >> 4u)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56u);
+                    missing += cnt;
+                    if (missing >= stop_after) {
+                        return stop_after;
+                    }
                 }
-                miss_bits &= (miss_bits - 1ULL);
             }
             end = chunk_lo;
         }
@@ -4545,9 +4564,37 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
         const uint64_t tail_lo =
             (w_end > static_cast<uint64_t>(h)) ? (w_end - static_cast<uint64_t>(h)) : 0u;
         const uint64_t t_lo = (tail_lo > w_start) ? tail_lo : w_start;
-        const uint32_t tail_miss = count_missing_in_range(dec, t_lo, w_end, 2u);
-        if (tail_miss == 0u) {
-            return true;
+        uint32_t tail_miss = 0u;
+        const uint64_t t_len = w_end - t_lo;
+        if (SERVAL_LIKELY(t_len > 0u && t_len <= 32u && w_end <= dec->bit_hi &&
+                          (dec->bit_hi <= static_cast<uint64_t>(dec->bit_cap) ||
+                           t_lo >= dec->bit_hi - static_cast<uint64_t>(dec->bit_cap)))) {
+            const uint32_t bmask = dec->bit_mask;
+            const uint32_t lo_pos = static_cast<uint32_t>(t_lo) & bmask;
+            const uint32_t wi = lo_pos >> 6u;
+            const uint32_t bit = lo_pos & 63u;
+            const uint32_t len32 = static_cast<uint32_t>(t_len);
+            uint64_t miss_w = 0ULL;
+            if (SERVAL_LIKELY(bit + len32 <= 64u)) {
+                const uint64_t m = ((uint64_t{1u} << len32) - 1ULL) << bit;
+                miss_w = (~dec->known_bits[wi]) & m;
+            } else {
+                const uint32_t lo_cnt = 64u - bit;
+                const uint32_t hi_cnt = len32 - lo_cnt;
+                const uint32_t wi2 = (wi + 1u) & (static_cast<uint32_t>(dec->bit_words) - 1u);
+                const uint64_t m_lo = (~dec->known_bits[wi]) >> bit;
+                const uint64_t m_hi = (~dec->known_bits[wi2]) & ((uint64_t{1u} << hi_cnt) - 1ULL);
+                miss_w = m_lo | (m_hi << lo_cnt);
+            }
+            if (miss_w == 0ULL) {
+                return true;
+            }
+            tail_miss = ((miss_w & (miss_w - 1ULL)) == 0ULL) ? 1u : 2u;
+        } else {
+            tail_miss = count_missing_in_range(dec, t_lo, w_end, 2u);
+            if (tail_miss == 0u) {
+                return true;
+            }
         }
         if (tail_miss == 1u && count_missing_in_range(dec, w_start, t_lo, 1u) == 0u) {
             return true;
@@ -4573,17 +4620,22 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
 // Identify staged (`valid == 2u`) horizon slots belonging to a determined repair subset
 // (either staged-only or active_pivots + staged covering <= equations missing sources) so
 // solvable multi-equation sets solve immediately at EOS without flushing underdetermined sets.
-[[nodiscard]] SERVAL_NOINLINE uint64_t horizon_determined_mask(M2Decoder* dec) noexcept {
+[[nodiscard]] SERVAL_NOINLINE uint64_t horizon_determined_mask(
+    M2Decoder* dec,
+    uint64_t cached_core_lo = 0u,
+    uint64_t cached_core_hi = 0u,
+    uint32_t cached_core_miss = 0u,
+    bool has_cached_core = false) noexcept {
     if (dec->horizon_staged_count == 0u ||
         (dec->horizon_staged_count == 1u && dec->active_pivots == 0u)) {
         return 0ULL;
     }
-    struct StagedSpan {
-        uint64_t lo;
-        uint64_t hi;
-        uint32_t q;
+    const uint64_t w_u64 = static_cast<uint64_t>(dec->r4.w);
+    auto span_lo = [w_u64](uint64_t hi) noexcept -> uint64_t {
+        return (hi > w_u64) ? (hi - w_u64) : 0u;
     };
-    StagedSpan spans[64];
+    uint64_t span_hi[64];
+    uint8_t span_q[64];
     uint32_t n = 0u;
     uint64_t dm = dec->def_active_mask;
     while (dm != 0u) {
@@ -4592,23 +4644,27 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
         if (dec->def_tags[q].valid != 2u) {
             continue;
         }
-        const uint64_t n_seq = dec->def_tags[q].newest_seq;
-        const uint64_t hi = n_seq + 1u;
-        const uint64_t lo =
-            (hi > static_cast<uint64_t>(dec->r4.w)) ? (hi - static_cast<uint64_t>(dec->r4.w)) : 0u;
-        spans[n++] = StagedSpan{lo, hi, q};
+        span_hi[n] = dec->def_tags[q].newest_seq + 1u;
+        span_q[n] = static_cast<uint8_t>(q);
+        ++n;
     }
     if (n == 0u) {
         return 0ULL;
     }
     for (uint32_t i = 1u; i < n; ++i) {
-        const StagedSpan key = spans[i];
+        const uint64_t key_hi = span_hi[i];
+        const uint8_t key_q = span_q[i];
         uint32_t j = i;
-        while (j > 0u && spans[j - 1u].hi > key.hi) {
-            spans[j] = spans[j - 1u];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+        while (j > 0u && span_hi[j - 1u] > key_hi) {
+            span_hi[j] = span_hi[j - 1u];
+            span_q[j] = span_q[j - 1u];
             --j;
         }
-        spans[j] = key;
+        span_hi[j] = key_hi;
+        span_q[j] = key_q;
     }
 
     auto check_determined = [&](uint64_t u_lo, uint64_t u_hi, uint32_t eq_staged, uint32_t total_miss) noexcept -> bool {
@@ -4619,10 +4675,12 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
         if (dec->active_pivots == 0u || total_miss > e_max) {
             return false;
         }
+        const uint32_t vw_det = dec->v_hi_words;
+        const uint32_t uw_det = dec->u_hi_words;
         uint64_t out_mask_stk[kMaxVWords];
-        uint64_t* out_mask = acquire_v_scratch(dec, 4u, out_mask_stk);
+        uint64_t* out_mask = acquire_v_scratch(dec, 4u, out_mask_stk, vw_det);
         uint32_t outside_vars = 0u;
-        for (uint32_t wi = 0u; wi < dec->v_words; ++wi) {
+        for (uint32_t wi = 0u; wi < vw_det; ++wi) {
             uint64_t vm = dec->active_var_mask[wi];
             const uint32_t base = wi << 6u;
             while (vm != 0u) {
@@ -4639,7 +4697,7 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
             return true;
         }
         uint32_t in_pivots = 0u;
-        for (uint32_t ui = 0u; ui < dec->u_words; ++ui) {
+        for (uint32_t ui = 0u; ui < uw_det; ++ui) {
             uint64_t pm = dec->active_piv_mask[ui];
             const uint32_t p_base = ui << 6u;
             while (pm != 0u) {
@@ -4652,7 +4710,7 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
                 const uint64_t* rmask =
                     dec->row_free_mask + static_cast<size_t>(p) * static_cast<size_t>(dec->v_words);
                 bool touches_out = false;
-                for (uint32_t wi = 0u; wi < dec->v_words; ++wi) {
+                for (uint32_t wi = 0u; wi < vw_det; ++wi) {
                     if ((rmask[wi] & out_mask[wi]) != 0u) {
                         touches_out = true;
                         break;
@@ -4667,22 +4725,35 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
     };
 
     for (uint32_t j = 0u; j < n; ++j) {
-        if (j > 0u &&
-            (spans[j].lo == spans[j - 1u].lo ||
-             count_missing_in_range(dec, spans[j - 1u].lo, spans[j].lo, 1u) == 0u)) {
-            continue;
+        const uint64_t u_lo = span_lo(span_hi[j]);
+        if (j > 0u) {
+            const uint64_t prev_lo = span_lo(span_hi[j - 1u]);
+            if (u_lo == prev_lo || count_missing_in_range(dec, prev_lo, u_lo, 1u) == 0u) {
+                continue;
+            }
         }
-        const uint64_t u_lo = spans[j].lo;
         const uint32_t e_max_all = dec->active_pivots + (n - j);
         uint64_t prev_hi = u_lo;
         uint32_t running_miss = 0u;
         for (uint32_t m = j + 1u; m <= n; ++m) {
-            if (m < n && spans[m].hi == spans[m - 1u].hi) {
+            if (m < n && span_hi[m] == span_hi[m - 1u]) {
                 continue;
             }
-            const uint64_t u_hi = spans[m - 1u].hi;
+            const uint64_t u_hi = span_hi[m - 1u];
             if (running_miss <= e_max_all && u_hi > prev_hi) {
-                running_miss += count_missing_in_range(dec, prev_hi, u_hi, (e_max_all + 1u) - running_miss);
+                if (has_cached_core && prev_hi <= cached_core_lo && u_hi >= cached_core_hi) {
+                    if (cached_core_lo > prev_hi) {
+                        running_miss += count_missing_in_range(
+                            dec, prev_hi, cached_core_lo, (e_max_all + 1u) - running_miss);
+                    }
+                    running_miss += cached_core_miss;
+                    if (running_miss <= e_max_all && u_hi > cached_core_hi) {
+                        running_miss += count_missing_in_range(
+                            dec, cached_core_hi, u_hi, (e_max_all + 1u) - running_miss);
+                    }
+                } else {
+                    running_miss += count_missing_in_range(dec, prev_hi, u_hi, (e_max_all + 1u) - running_miss);
+                }
                 prev_hi = u_hi;
             }
             if (running_miss > e_max_all) {
@@ -4691,7 +4762,7 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
             if (check_determined(u_lo, u_hi, m - j, running_miss)) {
                 uint64_t mask = 0ULL;
                 for (uint32_t i = j; i < m; ++i) {
-                    mask |= (1ULL << spans[i].q);
+                    mask |= (1ULL << static_cast<uint32_t>(span_q[i]));
                 }
                 return mask;
             }
@@ -4808,6 +4879,8 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
             uint32_t best_q = kInvalidIdx;
             uint64_t best_nseq = 0u;
             uint64_t best_rord = 0u;
+            uint64_t min_w_end = std::numeric_limits<uint64_t>::max();
+            uint64_t max_w_end = 0u;
             bool any_covered = (arrived_src_seq == std::numeric_limits<uint64_t>::max());
             uint64_t dm = dec->def_active_mask;
             while (dm != 0u) {
@@ -4819,6 +4892,8 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
                 const uint64_t n_seq = dec->def_tags[q].newest_seq;
                 const uint64_t r_ord = dec->def_tags[q].repair_ord;
                 const uint64_t w_end = n_seq + 1u;
+                if (w_end < min_w_end) min_w_end = w_end;
+                if (w_end > max_w_end) max_w_end = w_end;
                 const uint64_t w_start =
                     (w_end > static_cast<uint64_t>(dec->r4.w)) ? (w_end - static_cast<uint64_t>(dec->r4.w)) : 0u;
                 const bool in_win =
@@ -4840,7 +4915,24 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
             }
             if (best_q == kInvalidIdx && !pop_one_oldest_horizon && h > 0u && any_covered &&
                 (dec->horizon_staged_count >= 2u || dec->active_pivots > 0u)) {
-                uint64_t det_m = horizon_determined_mask(dec);
+                // Exact core-intersection pruning: every subset union [u_lo, u_hi) of staged spans
+                // contains [core_lo, min_w_end) and has capacity <= active_pivots + horizon_staged_count.
+                // If the core intersection already exceeds that bound, no subset can be determined!
+                const uint64_t core_lo = (max_w_end > static_cast<uint64_t>(dec->r4.w))
+                                             ? (max_w_end - static_cast<uint64_t>(dec->r4.w))
+                                             : 0u;
+                const uint32_t e_max_global =
+                    static_cast<uint32_t>(dec->active_pivots) + static_cast<uint32_t>(dec->horizon_staged_count);
+                uint64_t det_m = 0ULL;
+                if (core_lo >= min_w_end) {
+                    det_m = horizon_determined_mask(dec);
+                } else {
+                    const uint32_t core_miss =
+                        count_missing_in_range(dec, core_lo, min_w_end, e_max_global + 1u);
+                    if (core_miss <= e_max_global) {
+                        det_m = horizon_determined_mask(dec, core_lo, min_w_end, core_miss, true);
+                    }
+                }
                 while (det_m != 0u) {
                     const uint32_t q = ctz64_baseline(det_m);
                     det_m &= (det_m - 1ULL);
@@ -4862,13 +4954,13 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
                 if (st == SERVAL_STATUS_CAPACITY_EXCEEDED) {
                     dec->def_tags[best_q].valid = 1u;
                     --dec->horizon_staged_count;
-                    cap_demoted_mask |= (1ULL << best_q);
+                            cap_demoted_mask |= (1ULL << best_q);
                 } else {
                     dec->def_tags[best_q].valid = 0u;
                     dec->def_active_mask &= ~(1ULL << best_q);
                     --dec->deferred_count;
                     --dec->horizon_staged_count;
-                    inc_sat_u32(dec->stats.horizon_replayed);
+                            inc_sat_u32(dec->stats.horizon_replayed);
                     if (st == SERVAL_STATUS_INCONSISTENT_EQUATION) {
                         if (dec->deferred_count > 0u) {
                             dec->deferred_replay_pending = true;
@@ -5130,12 +5222,69 @@ bool m2_decoder_is_fast_empty(const M2Decoder* dec) noexcept {
 
 namespace {
 
+[[nodiscard]] SERVAL_NOINLINE_NOVEC bool prevalidate_late_source_varlen(
+    M2Decoder* dec,
+    const uint64_t* cm,
+    uint32_t uw_late,
+    uint16_t v,
+    const uint8_t* data,
+    uint8_t** dst_ptrs,
+    uint32_t* coeffs,
+    bool& out_pre_applied_det) noexcept {
+    uint32_t det_cnt = 0u;
+    uint32_t chunks_applied = 0u;
+    uint32_t cur_chunk_first_p = 0u;
+    auto apply_and_check = [&]() noexcept -> bool {
+        batch_matmul_gf32_1src(*dec->kt, dst_ptrs, det_cnt, data, coeffs, dec->coded_bytes, true);
+        for (uint32_t di = 0u; di < det_cnt; ++di) {
+            if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, dst_ptrs[di]))) {
+                batch_matmul_gf32_1src(*dec->kt, dst_ptrs, det_cnt, data, coeffs, dec->coded_bytes, true);
+                if (chunks_applied > 0u) {
+                    undo_preapplied_det_pivots(dec, cm, uw_late, v, data, cur_chunk_first_p);
+                }
+                return false;
+            }
+        }
+        ++chunks_applied;
+        det_cnt = 0u;
+        return true;
+    };
+    for (uint32_t ui = 0u; ui < uw_late; ++ui) {
+        uint64_t pm = cm[ui];
+        const uint32_t p_base = ui << 6u;
+        while (pm != 0u) {
+            const uint32_t p = p_base + ctz64_baseline(pm);
+            pm &= (pm - 1ULL);
+            if (dec->piv_meta[p].free_nnz != 1u) {
+                continue;
+            }
+            if (det_cnt == 0u) {
+                cur_chunk_first_p = p;
+            }
+            dst_ptrs[det_cnt] = rhs_slot_ptr(dec, p);
+            coeffs[det_cnt] = rref_row_ptr(dec, p)[v];
+            if (++det_cnt == 64u) {
+                if (SERVAL_UNLIKELY(!apply_and_check())) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (det_cnt > 0u) {
+        if (SERVAL_UNLIKELY(!apply_and_check())) {
+            return false;
+        }
+    }
+    out_pre_applied_det = (chunks_applied > 0u);
+    return true;
+}
+
 [[nodiscard]] SERVAL_NOINLINE serval_status_t handle_late_source_var(
     M2Decoder* dec,
     uint64_t seq,
     const uint8_t* data,
     uint16_t v) noexcept {
-    if (dec->panel_count > 0u) {
+    if (SERVAL_UNLIKELY(dec->panel_count > 0u)) {
         flush_m2_panel(dec);
     }
     const auto st_v = static_cast<VarState>(dec->var_meta[v].state);
@@ -5146,53 +5295,11 @@ namespace {
         uint32_t coeffs[64];
         bool late_pre_applied_det = false;
         if (SERVAL_UNLIKELY(!dec->exact_fixed_framing)) {
-            uint32_t det_cnt = 0u;
-            uint32_t chunks_applied = 0u;
-            uint32_t cur_chunk_first_p = 0u;
-            auto apply_and_check = [&]() noexcept -> bool {
-                batch_matmul_gf32_1src(*dec->kt, dst_ptrs, det_cnt, data, coeffs, dec->coded_bytes, true);
-                for (uint32_t di = 0u; di < det_cnt; ++di) {
-                    if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, dst_ptrs[di]))) {
-                        batch_matmul_gf32_1src(*dec->kt, dst_ptrs, det_cnt, data, coeffs, dec->coded_bytes, true);
-                        if (chunks_applied > 0u) {
-                            undo_preapplied_det_pivots(dec, cm, uw_late, v, data, cur_chunk_first_p);
-                        }
-                        return false;
-                    }
-                }
-                ++chunks_applied;
-                det_cnt = 0u;
-                return true;
-            };
-            for (uint32_t ui = 0u; ui < uw_late; ++ui) {
-                uint64_t pm = cm[ui];
-                const uint32_t p_base = ui << 6u;
-                while (pm != 0u) {
-                    const uint32_t p = p_base + ctz64_baseline(pm);
-                    pm &= (pm - 1ULL);
-                    if (dec->piv_meta[p].free_nnz != 1u) {
-                        continue;
-                    }
-                    if (det_cnt == 0u) {
-                        cur_chunk_first_p = p;
-                    }
-                    dst_ptrs[det_cnt] = rhs_slot_ptr(dec, p);
-                    coeffs[det_cnt] = rref_row_ptr(dec, p)[v];
-                    if (++det_cnt == 64u) {
-                        if (SERVAL_UNLIKELY(!apply_and_check())) {
-                            ++dec->stats.inconsistent_rejected;
-                            return SERVAL_STATUS_INCONSISTENT_EQUATION;
-                        }
-                    }
-                }
+            if (SERVAL_UNLIKELY(!prevalidate_late_source_varlen(
+                    dec, cm, uw_late, v, data, dst_ptrs, coeffs, late_pre_applied_det))) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
-            if (det_cnt > 0u) {
-                if (SERVAL_UNLIKELY(!apply_and_check())) {
-                    ++dec->stats.inconsistent_rejected;
-                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
-                }
-            }
-            late_pre_applied_det = (chunks_applied > 0u);
         }
 
         observe_source_reorder_lag(dec, seq);
@@ -5553,22 +5660,6 @@ serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
         return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
 
-    if (SERVAL_LIKELY((dec->active_vars | dec->horizon_staged_count | dec->deferred_count) == 0u)) {
-        if (SERVAL_UNLIKELY(dec->high_end > static_cast<uint64_t>(dec->ring_cap) &&
-                            seq < dec->high_end - static_cast<uint64_t>(dec->ring_cap))) {
-            out_fast_empty = true;
-            return SERVAL_STATUS_EXPIRED_UNRECOVERABLE;
-        }
-        observe_source_reorder_lag(dec, seq);
-        ring_store_at_slot(dec, seq, rslot, data);
-        if (SERVAL_LIKELY(seq + 1u > dec->high_end)) {
-            dec->has_any_event = true;
-            dec->high_end = seq + 1u;
-        }
-        out_fast_empty = true;
-        return SERVAL_STATUS_OK;
-    }
-
     if (SERVAL_UNLIKELY(dec->horizon_staged_count > 0u)) {
         const uint8_t prev_staged = dec->horizon_staged_count;
         const serval_status_t pre_st = replay_endangered_before_source(dec, seq, rslot);
@@ -5588,11 +5679,13 @@ serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
         }
     }
 
-    const uint16_t v = find_var(dec, seq);
-    if (SERVAL_UNLIKELY(v != kInvalidIdx)) {
-        const serval_status_t lst = handle_late_source_var(dec, seq, data, v);
-        out_fast_empty = m2_fast_empty_state(dec);
-        return lst;
+    if (SERVAL_UNLIKELY(dec->active_vars != 0u && seq < dec->high_end)) {
+        const uint16_t v = find_var(dec, seq);
+        if (v != kInvalidIdx) {
+            const serval_status_t lst = handle_late_source_var(dec, seq, data, v);
+            out_fast_empty = m2_fast_empty_state(dec);
+            return lst;
+        }
     }
 
     if (SERVAL_UNLIKELY(dec->high_end > static_cast<uint64_t>(dec->ring_cap) &&
@@ -5603,9 +5696,11 @@ serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
 
     observe_source_reorder_lag(dec, seq);
     ring_store_at_slot(dec, seq, rslot, data);
-    if (SERVAL_LIKELY(seq + 1u > dec->high_end)) {
+    {
+        const uint64_t s_end = seq + 1u;
+        const uint64_t cur_end = dec->high_end;
         dec->has_any_event = true;
-        dec->high_end = seq + 1u;
+        dec->high_end = (s_end > cur_end) ? s_end : cur_end;
     }
     if (SERVAL_UNLIKELY(dec->active_vars > 0u &&
                         dec->high_end > static_cast<uint64_t>(dec->ring_cap) &&
@@ -5621,7 +5716,7 @@ serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
         }
         return SERVAL_STATUS_OK;
     }
-    out_fast_empty = m2_fast_empty_state(dec);
+    out_fast_empty = (dec->delivery_count == 0u);
     return SERVAL_STATUS_OK;
 }
 

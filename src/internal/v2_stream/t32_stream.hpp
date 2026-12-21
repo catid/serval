@@ -130,7 +130,7 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
                                                           uint64_t newest_seq,
                                                           const uint8_t* wire_data,
                                                           size_t wire_bytes,
-                                                          bool skip_overlap_check = false) noexcept;
+                                                          bool prevalidated = false) noexcept;
 
 [[nodiscard]] serval_status_t t32_decoder_peek_recovered(const T32Decoder* dec,
                                                          serval_packet_t* out_pkt) noexcept;

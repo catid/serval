@@ -1512,8 +1512,9 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
             known_srcs[known_cnt] = rbody + static_cast<size_t>(cur_rslot) * kT32BodyBytes;
             known_z[known_cnt] = static_cast<uint8_t>(z);
             ++known_cnt;
-            const uint8_t fmask = static_cast<uint8_t>(-static_cast<int8_t>(rm.flag != 0u));
-            stage_marker = static_cast<uint8_t>(stage_marker ^ (kTinyTables.marker_inv_gf8[z] & fmask));
+            if (rm.flag != 0u) {
+                stage_marker = static_cast<uint8_t>(stage_marker ^ kTinyTables.marker_inv_gf8[z]);
+            }
             continue;
         }
         const uint8_t c8 = kTinyTables.marker_inv_gf8[z];
@@ -2515,7 +2516,6 @@ SERVAL_FORCE_INLINE serval_status_t t32_encoder_emit_repair_impl(T32Encoder* enc
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
     } else if (SERVAL_UNLIKELY(repair_ord == std::numeric_limits<uint64_t>::max())) {
-        *out_written = 0u;
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (SERVAL_UNLIKELY(enc->t_count == 0u)) {
@@ -3185,13 +3185,13 @@ SERVAL_FORCE_INLINE serval_status_t t32_decoder_add_repair_wire_impl(T32Decoder*
                                                                      uint64_t newest_seq,
                                                                      const uint8_t* wire_data,
                                                                      size_t wire_bytes,
-                                                                     bool skip_overlap_check) noexcept {
-    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kT32DecMagicTag ||
-                        wire_data == nullptr ||
-                        newest_seq == std::numeric_limits<uint64_t>::max())) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (!skip_overlap_check) {
+                                                                     bool prevalidated) noexcept {
+    if (!prevalidated) {
+        if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kT32DecMagicTag ||
+                            wire_data == nullptr ||
+                            newest_seq == std::numeric_limits<uint64_t>::max())) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
         if (SERVAL_UNLIKELY(wire_bytes != kT32WireBytes)) {
             return SERVAL_STATUS_INVALID_SIZE;
         }
@@ -3223,8 +3223,8 @@ serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
                                             uint64_t newest_seq,
                                             const uint8_t* wire_data,
                                             size_t wire_bytes,
-                                            bool skip_overlap_check) noexcept {
-    return t32_decoder_add_repair_wire_impl(dec, newest_seq, wire_data, wire_bytes, skip_overlap_check);
+                                            bool prevalidated) noexcept {
+    return t32_decoder_add_repair_wire_impl(dec, newest_seq, wire_data, wire_bytes, prevalidated);
 }
 
 serval_status_t t32_decoder_flush(T32Decoder* dec) noexcept {

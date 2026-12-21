@@ -59,7 +59,8 @@ void r4_encoder_destroy(R4Encoder* enc) noexcept;
 [[nodiscard]] serval_status_t r4_encoder_add_source(R4Encoder* enc,
                                                     uint64_t seq,
                                                     const uint8_t* data,
-                                                    size_t data_bytes) noexcept;
+                                                    size_t data_bytes,
+                                                    bool prevalidated = false) noexcept;
 
 [[nodiscard]] serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
                                                      uint64_t repair_ord,
@@ -72,7 +73,8 @@ void r4_encoder_destroy(R4Encoder* enc) noexcept;
     uint64_t seq,
     const uint8_t* raw_data,
     size_t raw_bytes,
-    bool write_len_header) noexcept;
+    bool write_len_header,
+    bool prevalidated = false) noexcept;
 
 [[nodiscard]] serval_status_t r4_encoder_emit_cauchy_overflow(
     R4Encoder* enc,

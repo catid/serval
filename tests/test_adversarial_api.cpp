@@ -210,6 +210,29 @@ void test_overlap_sequence_and_malformed_wire() {
         CHECK(serval_encoder_add_source(enc, msg, sizeof(msg), SERVAL_HIGH, nullptr) == SERVAL_OK);
         CHECK(serval_encoder_emit_repair(enc, nullptr, wire, sizeof(wire), &frame) == SERVAL_OK);
 
+        // R11-A1: Tiny doubly-invalid (workspace overlap + wrong length) must return SERVAL_INVALID
+        // on both callback-free and callback-enabled decoders, while bytes == 0 returns SERVAL_SIZE.
+        void* dbuf_t = alloc_aligned64(plan.decoder_workspace_bytes);
+        serval_decoder_t* dec_t = nullptr;
+        CHECK(serval_decoder_create(&params, nullptr, dbuf_t, plan.decoder_workspace_bytes, &dec_t) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec_t, static_cast<const uint8_t*>(dbuf_t), 0u) == SERVAL_SIZE);
+        CHECK(serval_decoder_add_repair(dec_t, static_cast<const uint8_t*>(dbuf_t), 12u) == SERVAL_INVALID);
+        CHECK(serval_decoder_add_repair(dec_t, wire, 12u) == SERVAL_SIZE);
+        serval_decoder_destroy(dec_t);
+        serval_decoder_limits_t tlim{};
+        serval_decoder_limits_default(&tlim);
+        tlim.on_recovered = [](void*, serval_packet_t, const uint8_t*) noexcept {};
+        serval_plan_t plan_cb{};
+        CHECK(serval_plan(&params, &tlim, &plan_cb) == SERVAL_OK);
+        void* dbuf_cb = alloc_aligned64(plan_cb.decoder_workspace_bytes);
+        CHECK(serval_decoder_create(&params, &tlim, dbuf_cb, plan_cb.decoder_workspace_bytes, &dec_t) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec_t, static_cast<const uint8_t*>(dbuf_cb), 0u) == SERVAL_SIZE);
+        CHECK(serval_decoder_add_repair(dec_t, static_cast<const uint8_t*>(dbuf_cb), 12u) == SERVAL_INVALID);
+        CHECK(serval_decoder_add_repair(dec_t, wire, 12u) == SERVAL_SIZE);
+        serval_decoder_destroy(dec_t);
+        std::free(dbuf_cb);
+        std::free(dbuf_t);
+
         serval_encoder_destroy(enc);
         std::free(ebuf);
     }

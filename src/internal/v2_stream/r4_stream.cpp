@@ -1138,13 +1138,16 @@ void r4_encoder_destroy(R4Encoder* enc) noexcept {
 serval_status_t r4_encoder_add_source(R4Encoder* enc,
                                       uint64_t seq,
                                       const uint8_t* data,
-                                      size_t data_bytes) noexcept {
-    if (enc == nullptr || enc->magic != kR4EncMagic ||
-        data == nullptr || seq == std::numeric_limits<uint64_t>::max()) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (data_bytes != static_cast<size_t>(enc->opts.packet_bytes)) {
-        return SERVAL_STATUS_INVALID_SIZE;
+                                      size_t data_bytes,
+                                      bool prevalidated) noexcept {
+    if (!prevalidated) {
+        if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kR4EncMagic ||
+                            data == nullptr || seq == std::numeric_limits<uint64_t>::max())) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        if (SERVAL_UNLIKELY(data_bytes != static_cast<size_t>(enc->opts.packet_bytes))) {
+            return SERVAL_STATUS_INVALID_SIZE;
+        }
     }
 
 
@@ -1585,17 +1588,9 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
     }
 
     // Consume L1D-hot moments + delay_slot + D-FIFO BEFORE streaming nxt_bank scan/fold through L1D!
-    // 1. Apply transposed scalar map + ONE batched matmul_gf32 for all m_mom shifted moments (accum=false).
-    uint32_t a_prime[6]{};
-    eval_shifted_moment_coeffs(tbl, a_coef, enc->m_mom, enc->moment_origin, a_prime);
-    const uint8_t* mom_ptrs[6];
-    for (uint32_t i = 0u; i < enc->m_mom; ++i) {
-        mom_ptrs[i] = moment_slot(enc, i);
-    }
-    batch_matmul_gf32_1dst(*enc->kt, out_wire, mom_ptrs, enc->m_mom, a_prime, S, /*accumulate=*/false);
-
-    // 2. Gather live A folded cur_bank bins + live L1D-hot D-FIFO slots + valid delay_ring[0..3]
-    //    directly into ONE GF16 dot-product (ZERO D-FIFO bank drains on emit_repair!).
+    // 1. Gather live A folded cur_bank bins + live L1D-hot D-FIFO slots + valid delay_ring[0..3],
+    //    write the m_mom shifted GF(2^32) moment combination directly into out_wire (overwrite),
+    //    and accumulate the single fused GF(2^16) bin dot-product into out_wire.
     const uint8_t* gf16_srcs[64];
     uint16_t gf16_w[64];
     uint32_t cnt16 = 0u;
@@ -1635,6 +1630,15 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
             ++cnt16;
         }
     }
+
+    uint32_t a_prime[6]{};
+    eval_shifted_moment_coeffs(tbl, a_coef, enc->m_mom, enc->moment_origin, a_prime);
+    const uint8_t* mom_ptrs[6];
+    for (uint32_t i = 0u; i < enc->m_mom; ++i) {
+        mom_ptrs[i] = moment_slot(enc, i);
+    }
+
+    batch_matmul_gf32_1dst(*enc->kt, out_wire, mom_ptrs, enc->m_mom, a_prime, S, /*accumulate=*/false);
     uint8_t* out_dst[1] = {out_wire};
     if (cnt16 > 0u) {
         batch_matmul_gf16(*enc->kt, out_dst, 1u, gf16_srcs, cnt16, gf16_w, S, /*accumulate=*/true);
@@ -1707,19 +1711,22 @@ serval_status_t r4_encoder_add_source_framed(R4Encoder* enc,
                                              uint64_t seq,
                                              const uint8_t* raw_data,
                                              size_t raw_bytes,
-                                             bool write_len_header) noexcept {
-    if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kR4EncMagic ||
-                        (raw_bytes > 0u && raw_data == nullptr) ||
-                        seq == std::numeric_limits<uint64_t>::max())) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
+                                             bool write_len_header,
+                                             bool prevalidated) noexcept {
     const size_t hdr_b = write_len_header ? 4u : 0u;
     const size_t S = enc->coded_bytes;
-    if (SERVAL_UNLIKELY(hdr_b > S || raw_bytes > (S - hdr_b) ||
-                        raw_bytes > static_cast<size_t>(enc->opts.max_source_bytes) ||
-                        (!write_len_header && enc->opts.fixed_size != 0u &&
-                         raw_bytes != static_cast<size_t>(enc->opts.max_source_bytes)))) {
-        return SERVAL_STATUS_INVALID_SIZE;
+    if (!prevalidated) {
+        if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kR4EncMagic ||
+                            (raw_bytes > 0u && raw_data == nullptr) ||
+                            seq == std::numeric_limits<uint64_t>::max())) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        if (SERVAL_UNLIKELY(hdr_b > S || raw_bytes > (S - hdr_b) ||
+                            raw_bytes > static_cast<size_t>(enc->opts.max_source_bytes) ||
+                            (!write_len_header && enc->opts.fixed_size != 0u &&
+                             raw_bytes != static_cast<size_t>(enc->opts.max_source_bytes)))) {
+            return SERVAL_STATUS_INVALID_SIZE;
+        }
     }
     if (enc->t_count == 0u) {
         if (seq != 0u) return SERVAL_STATUS_INVALID_ARGUMENT;
@@ -1761,7 +1768,7 @@ serval_status_t r4_encoder_add_source_framed(R4Encoder* enc,
     // Mode 2A has 8 allocated scratch slots (slot 7 is strictly free during add_source).
     uint8_t* const framed_tmp = scratch_slot(enc, 7u);
     write_framed(framed_tmp);
-    return r4_encoder_add_source(enc, seq, framed_tmp, S);
+    return r4_encoder_add_source(enc, seq, framed_tmp, S, true);
 }
 
 serval_status_t r4_encoder_emit_cauchy_batch(R4Encoder* enc,
