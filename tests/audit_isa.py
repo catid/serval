@@ -1044,7 +1044,7 @@ def _interval_overlap_mask(lo: int, hi: int, r_lo: int, r_hi: int) -> int:
     return ((1 << (ov_hi - ov_lo)) - 1) << (ov_lo - r_lo)
 
 
-def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str) -> List[str]:
+def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str, *, check_cold_call_innermost: bool = True) -> List[str]:
     """Return list of hot-loop vector register stack-spill diagnostics (empty if clean)."""
     findings: List[str] = []
     cur_func: Optional[str] = None
@@ -1222,7 +1222,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
             if lb not in idom:
                 latches_by_header.setdefault(hb, []).append(lb)
 
-        nat_loops: List[Tuple[int, int, Set[int]]] = []
+        nat_loops: List[Tuple[int, int, Set[int], int, List[int], Set[int]]] = []
         for hb in sorted(latches_by_header.keys()):
             latches = latches_by_header[hb]
             loop_bbs: Set[int] = {hb}
@@ -1255,7 +1255,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                 loop_nodes.update(range(st, en))
             lo_addr = fn_insns[bb_ranges[hb][0]][0]
             hi_addr = max(fn_insns[bb_ranges[lb][1] - 1][0] for lb in latches)
-            nat_loops.append((lo_addr, hi_addr, loop_nodes))
+            nat_loops.append((lo_addr, hi_addr, loop_nodes, hb, latches, loop_bbs))
         if not nat_loops:
             return
 
@@ -1327,7 +1327,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                         return True
             return False
 
-        def _reaching_simd_writes(r_idx: int, r_sl: SlotKey, r_bytes: int) -> List[Tuple[SlotKey, int, int, str, str]]:
+        def _reaching_simd_writes(r_idx: int, r_sl: SlotKey, r_bytes: int, block_nodes: Optional[Set[int]] = None) -> List[Tuple[SlotKey, int, int, str, str]]:
             reached_by_widx: Dict[int, Tuple[SlotKey, int, int, str, str]] = {}
 
             # 1. Exact byte-interval bitmask dataflow for all fixed-width slots (constant-disp AND indexed!)
@@ -1355,6 +1355,8 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                     stk: List[Tuple[int, int]] = [(p_idx, init_mask) for p_idx in preds[r_idx]]
                     while stk:
                         u, m = stk.pop()
+                        if block_nodes and u in block_nodes:
+                            continue
                         prev_m = seen_mask.get(u, 0)
                         new_m = m & ~prev_m
                         if new_m == 0:
@@ -1385,6 +1387,8 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                 stack = list(preds[r_idx])
                 while stack:
                     u = stack.pop()
+                    if block_nodes and u in block_nodes:
+                        continue
                     if u in vis:
                         continue
                     vis.add(u)
@@ -1417,14 +1421,39 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                         fn_reads.append((idx, a, mn, ops, ov))
 
         seen: Set[Tuple[int, str]] = set()
-        for lo, hi, loop_nodes in nat_loops:
-            has_call = any(
-                (arch == "x86_64" and fn_insns[ni][1].lower() in ("call", "callq"))
-                or (arch == "arm64" and fn_insns[ni][1].lower() in ("bl", "blr"))
-                for ni in loop_nodes
-            )
-            if has_call:
-                continue
+        def _is_call_insn(ni: int) -> bool:
+            mn_l = fn_insns[ni][1].lower()
+            if arch == "x86_64":
+                return mn_l in ("call", "callq")
+            return mn_l in ("bl", "blr")
+
+        all_loop_node_sets = [ln for _, _, ln, _, _, _ in nat_loops]
+        for lo, hi, loop_nodes, hb, latches, loop_bbs in nat_loops:
+            loop_call_nodes: Set[int] = {ni for ni in loop_nodes if _is_call_insn(ni)}
+            if loop_call_nodes:
+                is_innermost = not any(other < loop_nodes for other in all_loop_node_sets)
+                if not (check_cold_call_innermost and is_innermost):
+                    continue
+                call_bbs: Set[int] = {bb_of_insn[ni] for ni in loop_call_nodes}
+                # In innermost SIMD leaf loops, only exempt a loop if EVERY iteration must
+                # execute a call (no call-free cycle from header to any latch inside loop_bbs).
+                # A cold-branch call (e.g. coeff==0 memset) leaves a call-free hot cycle and
+                # MUST NOT mask hot-path SIMD spills!
+                has_call_free_cycle = False
+                if hb not in call_bbs:
+                    cf_vis: Set[int] = {hb}
+                    cf_stk: List[int] = [hb]
+                    while cf_stk:
+                        u_bb = cf_stk.pop()
+                        if u_bb in latches:
+                            has_call_free_cycle = True
+                            break
+                        for v_bb in bb_succs[u_bb]:
+                            if v_bb in loop_bbs and v_bb not in call_bbs and v_bb not in cf_vis:
+                                cf_vis.add(v_bb)
+                                cf_stk.append(v_bb)
+                if not has_call_free_cycle:
+                    continue
             spilled: Set[SlotKey] = set()
             reached_outer_writes: List[Tuple[SlotKey, int, str, str]] = []
             loop_reads: List[Tuple[int, int, str, str, List[SlotKey]]] = []
@@ -1436,7 +1465,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                     SPILL_ARM64_QREG_RE.search(ops) or SPILL_ARM64_ZREG_RE.search(ops) or SPILL_ARM64_PREG_RE.search(ops)
                 )
                 for r_sl, r_bytes in r_specs:
-                    rw_hits = _reaching_simd_writes(idx, r_sl, r_bytes)
+                    rw_hits = _reaching_simd_writes(idx, r_sl, r_bytes, block_nodes=loop_call_nodes or None)
                     for w_sl, w_idx, aw, mnw, opsw in rw_hits:
                         if arch == "x86_64" and (not r_is_vec) and (w_idx not in loop_nodes) and _is_x86_trivial_non_simd_copy(fn_insns, preds, w_idx, opsw):
                             continue
@@ -1496,10 +1525,10 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
     flush_fn()
     return findings
 
-def audit_simd_hot_loop_spills(obj_path: Path, arch: str, errors: List[str]) -> None:
+def audit_simd_hot_loop_spills(obj_path: Path, arch: str, errors: List[str], *, is_simd_leaf: bool = True) -> None:
     objdump_bin = (find_arm64_objdump() or "objdump") if arch == "arm64" else (shutil.which("objdump") or "objdump")
     asm = run_cmd([objdump_bin, "-d", "-r", "-C", str(obj_path)])
-    for sp in detect_hot_loop_simd_spills_in_asm(asm, obj_path.name, arch):
+    for sp in detect_hot_loop_simd_spills_in_asm(asm, obj_path.name, arch, check_cold_call_innermost=is_simd_leaf):
         errors.append(f"Hot-loop SIMD vector stack spill: {sp}")
 
 
@@ -2481,13 +2510,13 @@ def run_audit(args: argparse.Namespace) -> int:
                 allow_sha3=(tier == "NEON_SHA3"),
                 is_simd_leaf=(tier != "BASELINE"),
             )
-            audit_simd_hot_loop_spills(obj, "arm64", errors)
+            audit_simd_hot_loop_spills(obj, "arm64", errors, is_simd_leaf=(tier != "BASELINE"))
         else:
             if tier in ("NEON", "NEON_SHA3"):
                 errors.append(f"Unexpected {tier} object in x86-64 build: {obj}")
                 continue
             insns, _ = audit_object(obj, tier, errors, args.verbose)
-            audit_simd_hot_loop_spills(obj, "x86_64", errors)
+            audit_simd_hot_loop_spills(obj, "x86_64", errors, is_simd_leaf=(tier != "BASELINE"))
         total_insns += insns
         rel_obj_parts = obj.relative_to(build_dir).parts
         if len(rel_obj_parts) >= 2 and rel_obj_parts[0] == "CMakeFiles" and rel_obj_parts[1].endswith(".dir"):
@@ -3071,6 +3100,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 if not detect_hot_loop_simd_spills_in_asm(computed_punpcklqdq_spill_asm, "pack_bad.o", "x86_64"):
                     raise RuntimeError("computed_punpcklqdq_spill_asm (computed SIMD vpunpcklqdq) failed open!")
+                # R8-P0-4: A cold-branch call inside a natural loop must NOT hide hot-path SIMD spills!
+                cold_call_hot_spill_asm = (
+                    "0000000000000000 <kern_cold_call_hot_spill>:\n"
+                    "   0: c5 fd 7f 44 24 40     vmovdqa %ymm0,0x40(%rsp)\n"
+                    "  10: 48 85 f6              test   %rsi,%rsi\n"
+                    "  13: 74 13                 je     28 <kern_cold_call_hot_spill+0x28>\n"
+                    "  15: c5 fd 6f 44 24 40     vmovdqa 0x40(%rsp),%ymm1\n"
+                    "  1b: c5 f5 ef c9           vpxor  %ymm1,%ymm1,%ymm1\n"
+                    "  1f: 48 ff c8              dec    %rax\n"
+                    "  22: 75 ec                 jne    10 <kern_cold_call_hot_spill+0x10>\n"
+                    "  24: c3                    ret\n"
+                    "  28: e8 00 00 00 00        call   2d <kern_cold_call_hot_spill+0x2d>\n"
+                    "  2d: eb f0                 jmp    1f <kern_cold_call_hot_spill+0x1f>\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(cold_call_hot_spill_asm, "cold_call_bad.o", "x86_64"):
+                    raise RuntimeError("cold_call_hot_spill_asm (cold-branch call hiding hot-path spill) failed open!")
+                # Positive counterpart: every-iteration call-clobber save/restore across call must remain clean.
+                every_iter_call_save_asm = (
+                    "0000000000000000 <kern_every_iter_call_ok>:\n"
+                    "  10: c5 fd 7f 44 24 40     vmovdqa %ymm0,0x40(%rsp)\n"
+                    "  16: e8 00 00 00 00        call   1b <kern_every_iter_call_ok+0x1b>\n"
+                    "  1b: c5 fd 6f 44 24 40     vmovdqa 0x40(%rsp),%ymm0\n"
+                    "  21: 48 ff c8              dec    %rax\n"
+                    "  24: 75 ea                 jne    10 <kern_every_iter_call_ok+0x10>\n"
+                    "  26: c3                    ret\n"
+                )
+                if detect_hot_loop_simd_spills_in_asm(every_iter_call_save_asm, "call_save_ok.o", "x86_64"):
+                    raise RuntimeError("every_iter_call_save_asm (legitimate call-clobber save) false-positived!")
                 gpr_punpcklqdq_clean_asm = (
                     "0000000000000000 <kern_gpr_pack_ok>:\n"
                     "   0: c4 e1 f9 6e c0        vmovq  %rax,%xmm0\n"

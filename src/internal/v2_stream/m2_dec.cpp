@@ -2749,10 +2749,7 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
 
     const auto& tbl = *dec->gf16_tbl;
     struct {
-        union {
-            const uint8_t* ptrs[64];
-            uint8_t* dsts[64];
-        };
+        uint8_t* ptrs[64];
         uint32_t c32[64];
     } down_stg;
 
@@ -2948,7 +2945,7 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
             if (dec->panel_count > 0u) {
                 flush_m2_panel(dec);
             }
-            uint8_t** const det_ptrs = down_stg.dsts;
+            uint8_t** const det_ptrs = down_stg.ptrs;
             uint32_t* const det_facs = down_stg.c32;
             uint32_t det_cnt = 0u;
             uint32_t chunks_applied = 0u;
@@ -3212,7 +3209,7 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
     bool any_panel_rhs = false;
 
     if (any_elim) {
-        uint8_t** const up_ptrs = down_stg.dsts;
+        uint8_t** const up_ptrs = down_stg.ptrs;
         uint32_t* const up_c32 = down_stg.c32;
         uint32_t up_cnt = 0u;
         for (uint32_t ui = 0u; ui < u_words; ++ui) {

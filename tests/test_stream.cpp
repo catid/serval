@@ -2991,6 +2991,274 @@ static void test_wave4_r3_engine_regressions() {
     std::printf("[PASS] Wave 4 R3 engine regressions (R2-P0-1, R2-P0-2 + 6 engine P1s)\n");
 }
 
+void test_wave4_r8_uep_regressions() {
+    using namespace serval::v2::stream;
+
+    auto make_uep_opts = [](uint64_t epoch, uint32_t w, uint32_t u_cap, uint32_t v_max,
+                            uint32_t reorder_cap, bool is_dec) noexcept {
+        InternalStreamOptions o{};
+        o.role = is_dec ? SERVAL_V2_ROLE_DECODER : SERVAL_V2_ROLE_ENCODER;
+        o.isa = SERVAL_V2_ISA_AUTO;
+        o.profile = SERVAL_WIRE_V2_STREAM_UEP;
+        o.coding_law = SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY;
+        o.session_epoch = epoch;
+        o.w = w;
+        o.packet_bytes = 64u;
+        o.max_source_bytes = 64u;
+        o.u_cap = u_cap;
+        o.v_max = v_max;
+        o.reorder_capacity = reorder_cap;
+        o.pending_capacity = 0u;
+        return o;
+    };
+    auto emit_scope = [](UepEncoder* enc, serval_scope_t scope, uint8_t* out, size_t cap, size_t* wr) noexcept {
+        serval_request_t req{};
+        req.scope = scope;
+        req.span = 0u;
+        return uep_encoder_emit_request(enc, &req, out, cap, wr);
+    };
+
+    // 1. R8-P0-2: W=160 (15x240 GF8), missing LOW packets 1 & 2, all others HIGH known.
+    // Endpoint 3: ALL + HIGH_ONLY; Endpoint 4: 14x HIGH_ONLY + 1x ALL -> MUST recover both LOW packets (rank 2),
+    // and 16th repair at Endpoint 4 MUST promote cleanly to GF(2^32).
+    {
+        const InternalStreamOptions eopts = make_uep_opts(0x8801u, 160u, 16u, 32u, 0u, false);
+        const InternalStreamOptions dopts = make_uep_opts(0x8801u, 160u, 16u, 32u, 0u, true);
+
+        size_t ews = 0u, dws = 0u;
+        CHECK(uep_encoder_workspace_bytes(&eopts, &ews) == SERVAL_OK);
+        CHECK(uep_decoder_workspace_bytes(&dopts, &dws) == SERVAL_OK);
+        void* eb = alloc_aligned64(ews);
+        void* db = alloc_aligned64(dws);
+        UepEncoder* enc = nullptr;
+        UepDecoder* dec = nullptr;
+        CHECK(uep_encoder_create(&eopts, eb, ews, &enc) == SERVAL_OK);
+        CHECK(uep_decoder_create(&dopts, db, dws, &dec) == SERVAL_OK);
+
+        uint8_t pkts[4][64]{};
+        const serval_uep_tier_t tiers[4] = {
+            SERVAL_UEP_TIER_HIGH, SERVAL_UEP_TIER_LOW, SERVAL_UEP_TIER_LOW, SERVAL_UEP_TIER_HIGH
+        };
+        for (uint32_t s = 0u; s < 4u; ++s) fill_payload(pkts[s], 64u, s, 81u);
+
+        uint8_t rep_all_e3[256]{}, rep_all_e4[256]{}, rep_tmp[256]{};
+        size_t wr_all_e3 = 0u, wr_all_e4 = 0u, wr_tmp = 0u;
+
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            CHECK(uep_encoder_add_source(enc, s, tiers[s], pkts[s], 64u) == SERVAL_OK);
+        }
+        CHECK(emit_scope(enc, SERVAL_ALL, rep_all_e3, sizeof(rep_all_e3), &wr_all_e3) == SERVAL_OK);
+        CHECK(emit_scope(enc, SERVAL_HIGH_ONLY, rep_tmp, sizeof(rep_tmp), &wr_tmp) == SERVAL_OK);
+
+        CHECK(uep_encoder_add_source(enc, 3u, tiers[3], pkts[3], 64u) == SERVAL_OK);
+        for (uint32_t k = 0u; k < 14u; ++k) {
+            CHECK(emit_scope(enc, SERVAL_HIGH_ONLY, rep_tmp, sizeof(rep_tmp), &wr_tmp) == SERVAL_OK);
+        }
+        CHECK(emit_scope(enc, SERVAL_ALL, rep_all_e4, sizeof(rep_all_e4), &wr_all_e4) == SERVAL_OK);
+        // 16th repair at endpoint 4 must promote cleanly to GF(2^32) (0xA0-family header byte).
+        CHECK(emit_scope(enc, SERVAL_ALL, rep_tmp, sizeof(rep_tmp), &wr_tmp) == SERVAL_OK);
+        CHECK((rep_tmp[0] & 0xF0u) == 0xA0u);
+
+        CHECK(uep_decoder_add_source(dec, 0u, tiers[0], pkts[0], 64u) == SERVAL_OK);
+        CHECK(uep_decoder_add_source(dec, 3u, tiers[3], pkts[3], 64u) == SERVAL_OK);
+        CHECK(uep_decoder_add_repair_wire(dec, rep_all_e3, wr_all_e3) == SERVAL_OK);
+        CHECK(uep_decoder_add_repair_wire(dec, rep_all_e4, wr_all_e4) == SERVAL_OK);
+
+        bool got1 = false, got2 = false;
+        uint64_t rseq = 0u;
+        serval_uep_tier_t rtier = SERVAL_UEP_TIER_HIGH;
+        uint8_t out[64]{};
+        size_t ob = 0u;
+        while (uep_decoder_pop_recovered(dec, &rseq, &rtier, out, sizeof(out), &ob) == SERVAL_OK) {
+            CHECK(ob == 64u && (rseq == 1u || rseq == 2u) && rtier == SERVAL_UEP_TIER_LOW);
+            CHECK(std::memcmp(out, pkts[rseq], 64u) == 0);
+            if (rseq == 1u) got1 = true;
+            if (rseq == 2u) got2 = true;
+        }
+        CHECK(got1 && got2);
+        uep_encoder_destroy(enc);
+        uep_decoder_destroy(dec);
+        std::free(eb);
+        std::free(db);
+    }
+
+    // 2a. R8-P0-3 counterexample 1: W=128 (64x192 GF8), ALL at ep 64, lose LOW 64 & 65,
+    // ALL at ep 128, 62x HIGH_ONLY at ep 129..190, ALL at ep 191 -> MUST recover both LOW 64 & 65 (rank 2).
+    {
+        const InternalStreamOptions eopts = make_uep_opts(0x8802u, 128u, 16u, 32u, 0u, false);
+        const InternalStreamOptions dopts = make_uep_opts(0x8802u, 128u, 16u, 32u, 0u, true);
+
+        size_t ews = 0u, dws = 0u;
+        CHECK(uep_encoder_workspace_bytes(&eopts, &ews) == SERVAL_OK);
+        CHECK(uep_decoder_workspace_bytes(&dopts, &dws) == SERVAL_OK);
+        void* eb = alloc_aligned64(ews);
+        void* db = alloc_aligned64(dws);
+        UepEncoder* enc = nullptr;
+        UepDecoder* dec = nullptr;
+        CHECK(uep_encoder_create(&eopts, eb, ews, &enc) == SERVAL_OK);
+        CHECK(uep_decoder_create(&dopts, db, dws, &dec) == SERVAL_OK);
+
+        uint8_t pkt[64]{}, rep128[256]{}, rep191[256]{}, rep_tmp[256]{};
+        size_t wr128 = 0u, wr191 = 0u, wr_tmp = 0u;
+
+        for (uint32_t s = 0u; s < 191u; ++s) {
+            fill_payload(pkt, 64u, s, 82u);
+            const serval_uep_tier_t t = (s == 64u || s == 65u) ? SERVAL_UEP_TIER_LOW : SERVAL_UEP_TIER_HIGH;
+            CHECK(uep_encoder_add_source(enc, s, t, pkt, 64u) == SERVAL_OK);
+            const uint32_t ep = s + 1u;
+            if (s != 64u && s != 65u) {
+                CHECK(uep_decoder_add_source(dec, s, t, pkt, 64u) == SERVAL_OK);
+            }
+            if (ep == 64u) {
+                CHECK(emit_scope(enc, SERVAL_ALL, rep_tmp, sizeof(rep_tmp), &wr_tmp) == SERVAL_OK);
+            } else if (ep == 128u) {
+                CHECK(emit_scope(enc, SERVAL_ALL, rep128, sizeof(rep128), &wr128) == SERVAL_OK);
+                CHECK(uep_decoder_add_repair_wire(dec, rep128, wr128) == SERVAL_OK);
+            } else if (ep >= 129u && ep <= 190u) {
+                CHECK(emit_scope(enc, SERVAL_HIGH_ONLY, rep_tmp, sizeof(rep_tmp), &wr_tmp) == SERVAL_OK);
+            } else if (ep == 191u) {
+                CHECK(emit_scope(enc, SERVAL_ALL, rep191, sizeof(rep191), &wr191) == SERVAL_OK);
+                CHECK(uep_decoder_add_repair_wire(dec, rep191, wr191) == SERVAL_OK);
+            }
+        }
+
+        bool got64 = false, got65 = false;
+        uint64_t rseq = 0u;
+        serval_uep_tier_t rtier = SERVAL_UEP_TIER_HIGH;
+        uint8_t out[64]{}, exp[64]{};
+        size_t ob = 0u;
+        while (uep_decoder_pop_recovered(dec, &rseq, &rtier, out, sizeof(out), &ob) == SERVAL_OK) {
+            CHECK(ob == 64u && (rseq == 64u || rseq == 65u) && rtier == SERVAL_UEP_TIER_LOW);
+            fill_payload(exp, 64u, static_cast<uint32_t>(rseq), 82u);
+            CHECK(std::memcmp(out, exp, 64u) == 0);
+            if (rseq == 64u) got64 = true;
+            if (rseq == 65u) got65 = true;
+        }
+        CHECK(got64 && got65);
+        uep_encoder_destroy(enc);
+        uep_decoder_destroy(dec);
+        std::free(eb);
+        std::free(db);
+    }
+
+    // 2b. R8-P0-3 counterexample 2: W=128 unfiltered traffic — ALL at ep 64, lose sources 64..127 (64 losses),
+    // ALL at every ep 128..191 (64 repairs) -> MUST achieve full rank 64/64 and recover ALL 64 lost packets!
+    {
+        const InternalStreamOptions eopts = make_uep_opts(0x8803u, 128u, 64u, 128u, 0u, false);
+        const InternalStreamOptions dopts = make_uep_opts(0x8803u, 128u, 64u, 128u, 0u, true);
+
+        size_t ews = 0u, dws = 0u;
+        CHECK(uep_encoder_workspace_bytes(&eopts, &ews) == SERVAL_OK);
+        CHECK(uep_decoder_workspace_bytes(&dopts, &dws) == SERVAL_OK);
+        void* eb = alloc_aligned64(ews);
+        void* db = alloc_aligned64(dws);
+        UepEncoder* enc = nullptr;
+        UepDecoder* dec = nullptr;
+        CHECK(uep_encoder_create(&eopts, eb, ews, &enc) == SERVAL_OK);
+        CHECK(uep_decoder_create(&dopts, db, dws, &dec) == SERVAL_OK);
+
+        uint8_t pkt[64]{}, rep_tmp[256]{};
+        uint32_t reps_fed = 0u;
+
+        for (uint32_t s = 0u; s < 191u; ++s) {
+            fill_payload(pkt, 64u, s, 83u);
+            CHECK(uep_encoder_add_source(enc, s, SERVAL_UEP_TIER_HIGH, pkt, 64u) == SERVAL_OK);
+            if (s < 64u || s >= 128u) {
+                CHECK(uep_decoder_add_source(dec, s, SERVAL_UEP_TIER_HIGH, pkt, 64u) == SERVAL_OK);
+            }
+            const uint32_t ep = s + 1u;
+            size_t wr = 0u;
+            if (ep == 64u) {
+                CHECK(emit_scope(enc, SERVAL_ALL, rep_tmp, sizeof(rep_tmp), &wr) == SERVAL_OK);
+            } else if (ep >= 128u && ep <= 191u) {
+                CHECK(emit_scope(enc, SERVAL_ALL, rep_tmp, sizeof(rep_tmp), &wr) == SERVAL_OK);
+                CHECK(uep_decoder_add_repair_wire(dec, rep_tmp, wr) == SERVAL_OK);
+                ++reps_fed;
+            }
+        }
+        CHECK(reps_fed == 64u);
+
+        uint32_t rec_cnt = 0u;
+        bool seen_rec[64]{};
+        uint64_t rseq = 0u;
+        serval_uep_tier_t rtier = SERVAL_UEP_TIER_HIGH;
+        uint8_t out[64]{}, exp[64]{};
+        size_t ob = 0u;
+        while (uep_decoder_pop_recovered(dec, &rseq, &rtier, out, sizeof(out), &ob) == SERVAL_OK) {
+            CHECK(ob == 64u && rseq >= 64u && rseq < 128u);
+            fill_payload(exp, 64u, static_cast<uint32_t>(rseq), 83u);
+            CHECK(std::memcmp(out, exp, 64u) == 0);
+            CHECK(!seen_rec[rseq - 64u]);
+            seen_rec[rseq - 64u] = true;
+            ++rec_cnt;
+        }
+        CHECK(rec_cnt == 64u);
+        uep_encoder_destroy(enc);
+        uep_decoder_destroy(dec);
+        std::free(eb);
+        std::free(db);
+    }
+
+    // 3. R8-P1-1: W=16, reorder_capacity=0 — recover & retain pinned source 0, leave source 1 missing,
+    // advance systematic frontier to 17 (retention floor = 1), pop source 0 (unpinning without immediate
+    // invalidation), then ingest delayed boundary repair [0, 2) -> MUST recover still-in-range source 1!
+    {
+        const InternalStreamOptions eopts = make_uep_opts(0x8804u, 16u, 16u, 32u, 0u, false);
+        const InternalStreamOptions dopts = make_uep_opts(0x8804u, 16u, 16u, 32u, 0u, true);
+
+        size_t ews = 0u, dws = 0u;
+        CHECK(uep_encoder_workspace_bytes(&eopts, &ews) == SERVAL_OK);
+        CHECK(uep_decoder_workspace_bytes(&dopts, &dws) == SERVAL_OK);
+        void* eb = alloc_aligned64(ews);
+        void* db = alloc_aligned64(dws);
+        UepEncoder* enc = nullptr;
+        UepDecoder* dec = nullptr;
+        CHECK(uep_encoder_create(&eopts, eb, ews, &enc) == SERVAL_OK);
+        CHECK(uep_decoder_create(&dopts, db, dws, &dec) == SERVAL_OK);
+
+        uint8_t pkts[18][64]{};
+        for (uint32_t s = 0u; s < 18u; ++s) fill_payload(pkts[s], 64u, s, 84u);
+
+        uint8_t rep0[256]{}, rep01[256]{};
+        size_t wr0 = 0u, wr01 = 0u;
+        CHECK(uep_encoder_add_source(enc, 0u, SERVAL_UEP_TIER_HIGH, pkts[0], 64u) == SERVAL_OK);
+        CHECK(emit_scope(enc, SERVAL_ALL, rep0, sizeof(rep0), &wr0) == SERVAL_OK);
+        CHECK(uep_encoder_add_source(enc, 1u, SERVAL_UEP_TIER_HIGH, pkts[1], 64u) == SERVAL_OK);
+        CHECK(emit_scope(enc, SERVAL_ALL, rep01, sizeof(rep01), &wr01) == SERVAL_OK);
+
+        // Recover source 0 (remains pinned in delivery queue!), leave source 1 missing.
+        CHECK(uep_decoder_add_repair_wire(dec, rep0, wr0) == SERVAL_OK);
+        // Advance systematic frontier to 17 (keep_span = 16 -> purge floor = 1 while source 0 is pinned).
+        for (uint32_t s = 2u; s <= 17u; ++s) {
+            CHECK(uep_decoder_add_source(dec, s, SERVAL_UEP_TIER_HIGH, pkts[s], 64u) == SERVAL_OK);
+        }
+        // Pop source 0 (unpins slot 0; lazy purge must keep slot 0 intact until next frontier purge).
+        uint64_t rseq = 0u;
+        serval_uep_tier_t rtier = SERVAL_UEP_TIER_HIGH;
+        uint8_t out[64]{};
+        size_t ob = 0u;
+        CHECK(uep_decoder_pop_recovered(dec, &rseq, &rtier, out, sizeof(out), &ob) == SERVAL_OK);
+        CHECK(rseq == 0u && ob == 64u && std::memcmp(out, pkts[0], 64u) == 0);
+
+        // Delayed boundary repair covering [0, 2) must recover still-in-range source 1!
+        CHECK(uep_decoder_add_repair_wire(dec, rep01, wr01) == SERVAL_OK);
+        CHECK(uep_decoder_pop_recovered(dec, &rseq, &rtier, out, sizeof(out), &ob) == SERVAL_OK);
+        CHECK(rseq == 1u && ob == 64u && std::memcmp(out, pkts[1], 64u) == 0);
+
+        // Next frontier advance (seq 18 -> floor 2) must now lazily purge unpinned stale source 0.
+        uint8_t pkt18[64]{};
+        fill_payload(pkt18, 64u, 18u, 84u);
+        CHECK(uep_decoder_add_source(dec, 18u, SERVAL_UEP_TIER_HIGH, pkt18, 64u) == SERVAL_OK);
+
+        uep_encoder_destroy(enc);
+        uep_decoder_destroy(dec);
+        std::free(eb);
+        std::free(db);
+    }
+
+    std::printf("[PASS] Wave 4 R8 UEP regressions (R8-P0-2, R8-P0-3 x2, R8-P1-1)\n");
+}
+
 int main() {
     test_variable_length_protected_framing();
     test_tiny_continuous_10k_blackout_and_6hole_nullspace();
@@ -3001,6 +3269,7 @@ int main() {
     test_wave4_tri_review_regressions();
     test_wave4_r2_engine_regressions();
     test_wave4_r3_engine_regressions();
+    test_wave4_r8_uep_regressions();
     std::printf("ALL STREAM TESTS PASSED!\n");
     return 0;
 }

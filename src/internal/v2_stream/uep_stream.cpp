@@ -1121,15 +1121,14 @@ struct UepEncoder {
     uint32_t next_gf32_ord31 = 0u;
     uint32_t gf16_cursor = 0u;
     uint32_t endpoint_gf16_emits = 0u;
-    uint32_t gf8_cursor = 1u;
+    uint32_t gf8_cursor = 0u;
     uint32_t endpoint_gf32_emits = 0u;
     uint32_t endpoint_auto_start = 0u;
     uint32_t sched_turn = 0u;
     uint64_t endpoint_gf8_used = 0ULL;
-    uint64_t gf8_last_row0_end = 0u;
+    uint64_t gf8_label_base = 0u;
     uint16_t ord_dirty_l1 = 0u;
     bool tail_mode = false;
-    bool gf8_has_row0 = false;
     bool endpoint_has_explicit_ord = false;
     bool endpoint_dirty = false;
 
@@ -1153,6 +1152,7 @@ struct UepEncoder {
     uint8_t* coeffs8 = nullptr;
     uint64_t* ord_used = nullptr;
     uint64_t ord_dirty_l2[16]{};
+    uint16_t gf8_label_rel[64]{};
 };
 
 struct UepDecoder {
@@ -1595,14 +1595,14 @@ serval_status_t uep_encoder_reset(UepEncoder* enc, uint64_t session_epoch) noexc
     enc->next_ord31 = 0u;
     enc->next_gf32_ord31 = 0u;
     enc->gf16_cursor = 0u;
-    enc->gf8_cursor = 1u;
+    enc->gf8_cursor = 0u;
     enc->endpoint_gf32_emits = 0u;
     enc->endpoint_gf16_emits = 0u;
     enc->endpoint_auto_start = 0u;
     enc->sched_turn = 0u;
     enc->endpoint_gf8_used = 0u;
-    enc->gf8_last_row0_end = 0u;
-    enc->gf8_has_row0 = false;
+    enc->gf8_label_base = 0u;
+    std::memset(enc->gf8_label_rel, 0, sizeof(enc->gf8_label_rel));
     enc->endpoint_has_explicit_ord = false;
     enc->endpoint_dirty = false;
     enc->tail_mode = false;
@@ -2027,14 +2027,26 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
     // explicit uep_encoder_emit_repair lazily materializes prior auto emits into ord_used.
     if (wire_fk == UepFieldKind::Gf8Cauchy) {
         const uint32_t gf8_lim = uep_gf8_row_limit(enc->opts.w);
-        enc->endpoint_gf8_used |= (uint64_t{1u} << gf8_row_label);
-        if (gf8_row_label == 0u) {
-            enc->gf8_has_row0 = true;
-            if (newest_seq + 1u > enc->gf8_last_row0_end) {
-                enc->gf8_last_row0_end = newest_seq + 1u;
+        const uint64_t lbl_bit = uint64_t{1u} << gf8_row_label;
+        enc->endpoint_gf8_used |= lbl_bit;
+        const uint64_t excl_end = newest_seq + 1u;
+        if (SERVAL_LIKELY(excl_end > enc->gf8_label_base)) {
+            if (SERVAL_UNLIKELY(excl_end - enc->gf8_label_base > 65535u)) {
+                const uint64_t new_base = (excl_end > 256u) ? (excl_end - 256u) : 0u;
+                const uint64_t shift = new_base - enc->gf8_label_base;
+                for (uint32_t m = 0u; m < 64u; ++m) {
+                    const uint64_t r = enc->gf8_label_rel[m];
+                    enc->gf8_label_rel[m] = (r > shift) ? static_cast<uint16_t>(r - shift) : 0u;
+                }
+                enc->gf8_label_base = new_base;
             }
-        } else if (gf8_row_label == enc->gf8_cursor) {
-            enc->gf8_cursor = (gf8_row_label + 1u >= gf8_lim) ? 1u : (gf8_row_label + 1u);
+            const uint16_t rel = static_cast<uint16_t>(excl_end - enc->gf8_label_base);
+            if (rel > enc->gf8_label_rel[gf8_row_label]) {
+                enc->gf8_label_rel[gf8_row_label] = rel;
+            }
+        }
+        if (!from_auto_request && gf8_row_label == enc->gf8_cursor) {
+            enc->gf8_cursor = (gf8_row_label + 1u >= gf8_lim) ? 0u : (gf8_row_label + 1u);
         }
     } else if (wire_fk == UepFieldKind::Gf16) {
         const uint32_t ord15 = wire_ord16 & 0x7FFFu;
@@ -2147,6 +2159,7 @@ serval_status_t uep_encoder_emit_request(UepEncoder* enc,
     uint32_t ord31 = 0u;
     const uint32_t gf8_lim = uep_gf8_row_limit(enc->opts.w);
     uint32_t chosen_gf8_row = gf8_lim + 1u;
+    bool used_row0_fastpath = false;
 
     if (is_gf8_cauchy) {
         const uint64_t gf8_full_mask =
@@ -2184,23 +2197,52 @@ serval_status_t uep_encoder_emit_request(UepEncoder* enc,
                 }
                 if (!any_h) eff_multi_tier = true;
             }
-            // Disjoint-support Row-0 pure-XOR fastpath: preserves full rank on overlapping
-            // advancing 1-repair/endpoint sliding windows (S-2), while giving every disjoint
-            // cohort/window Row-0 pure-XOR zero-multiply encode & decode!
-            const bool row0_disjoint = (!enc->gf8_has_row0 || win_start >= enc->gf8_last_row0_end);
-            if (eff_multi_tier && row0_disjoint && (enc->endpoint_gf8_used & 1ULL) == 0ULL) {
+            // Full-period R_max (64 or 15) GF(2^8) row scheduler with per-label last-endpoint
+            // tracking: takes Row 0 (pure XOR) on multi-tier windows strictly disjoint from all
+            // prior Row-0 windows, otherwise selects an unused strictly-disjoint label in cyclic
+            // order (deferring Row 0 on HIGH-only requests while nonzero disjoint labels remain),
+            // and falls back to the oldest-ending (LRU) unused label across ALL 0..(gf8_lim-1).
+            auto is_label_disjoint = [&](uint32_t m) noexcept -> bool {
+                const uint16_t r = enc->gf8_label_rel[m];
+                return (r == 0u) || (win_start >= enc->gf8_label_base + static_cast<uint64_t>(r));
+            };
+            if (eff_multi_tier && (enc->endpoint_gf8_used & 1ULL) == 0ULL && is_label_disjoint(0u)) {
                 chosen_gf8_row = 0u;
+                used_row0_fastpath = true;
             } else {
-                uint32_t cur = enc->gf8_cursor;
-                if (cur == 0u || cur >= gf8_lim) cur = 1u;
-                uint32_t chosen = 0u;
-                const uint32_t nz_cnt = gf8_lim - 1u;
-                for (uint32_t step = 0u; step < nz_cnt; ++step) {
+                const uint32_t cur = (enc->gf8_cursor < gf8_lim) ? enc->gf8_cursor : 0u;
+                uint32_t chosen = gf8_lim;
+                // Pass 1: strictly disjoint unused label (deferring Row 0 on HIGH-only requests).
+                for (uint32_t step = 0u; step < gf8_lim; ++step) {
                     uint32_t cand = cur + step;
-                    if (cand >= gf8_lim) cand -= nz_cnt;
-                    if ((enc->endpoint_gf8_used & (uint64_t{1u} << cand)) == 0ULL) {
+                    if (cand >= gf8_lim) cand -= gf8_lim;
+                    if (!eff_multi_tier && cand == 0u) continue;
+                    if ((enc->endpoint_gf8_used & (uint64_t{1u} << cand)) == 0ULL &&
+                        is_label_disjoint(cand)) {
                         chosen = cand;
                         break;
+                    }
+                }
+                if (chosen == gf8_lim && !eff_multi_tier &&
+                    (enc->endpoint_gf8_used & 1ULL) == 0ULL && is_label_disjoint(0u)) {
+                    chosen = 0u;
+                }
+                // Pass 2: all unused labels overlap an earlier window with the same label ->
+                // choose the oldest-ending unused label across ALL 0..(gf8_lim-1) (cyclic tie-break).
+                if (chosen == gf8_lim) {
+                    uint64_t best_end = ~uint64_t{0u};
+                    for (uint32_t step = 0u; step < gf8_lim; ++step) {
+                        uint32_t cand = cur + step;
+                        if (cand >= gf8_lim) cand -= gf8_lim;
+                        if ((enc->endpoint_gf8_used & (uint64_t{1u} << cand)) == 0ULL) {
+                            const uint16_t r = enc->gf8_label_rel[cand];
+                            const uint64_t cend =
+                                (r == 0u) ? 0u : (enc->gf8_label_base + static_cast<uint64_t>(r));
+                            if (chosen == gf8_lim || cend < best_end) {
+                                chosen = cand;
+                                best_end = cend;
+                            }
+                        }
                     }
                 }
                 chosen_gf8_row = chosen;
@@ -2257,8 +2299,10 @@ serval_status_t uep_encoder_emit_request(UepEncoder* enc,
         if (scope == SERVAL_NORMAL) {
             ++enc->sched_turn;
         }
-        if (is_gf8_cauchy && !force_gf32_tail && chosen_gf8_row > 0u && chosen_gf8_row < gf8_lim) {
-            enc->gf8_cursor = (chosen_gf8_row + 1u >= gf8_lim) ? 1u : (chosen_gf8_row + 1u);
+        if (is_gf8_cauchy && !force_gf32_tail && chosen_gf8_row < gf8_lim) {
+            if (!used_row0_fastpath || chosen_gf8_row == enc->gf8_cursor) {
+                enc->gf8_cursor = (chosen_gf8_row + 1u >= gf8_lim) ? 0u : (chosen_gf8_row + 1u);
+            }
         } else if (is_gf8_cauchy && force_gf32_tail) {
             enc->next_gf32_ord31 = (ord31 + 1u) & 0xFFFFu;
         } else if (is_gf16) {
@@ -2484,9 +2528,7 @@ inline void purge_unpinned_stale_ring_below(UepDecoder* dec, uint64_t floor_seq)
 inline void unpin_ring_slot(UepDecoder* dec, uint32_t rsl) noexcept {
     dec->ring_pinned[rsl] = 0u;
     if (SERVAL_UNLIKELY(dec->ring_state[rsl] != 0u && dec->ring_seq[rsl] < dec->purged_floor)) {
-        dec->ring_state[rsl] = 0u;
-        dec->ring_qwire[rsl] = 0u;
-        dec->ring_actual_len[rsl] = 0u;
+        dec->purged_floor = dec->ring_seq[rsl];
     }
 }
 
