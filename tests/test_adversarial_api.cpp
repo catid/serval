@@ -210,7 +210,7 @@ void test_overlap_sequence_and_malformed_wire() {
         CHECK(serval_encoder_add_source(enc, msg, sizeof(msg), SERVAL_HIGH, nullptr) == SERVAL_OK);
         CHECK(serval_encoder_emit_repair(enc, nullptr, wire, sizeof(wire), &frame) == SERVAL_OK);
 
-        // R11-A1: Tiny doubly-invalid (workspace overlap + wrong length) must return SERVAL_INVALID
+        // R11-A2: Tiny doubly-invalid (workspace overlap + wrong length) must return SERVAL_INVALID
         // on both callback-free and callback-enabled decoders, while bytes == 0 returns SERVAL_SIZE.
         void* dbuf_t = alloc_aligned64(plan.decoder_workspace_bytes);
         serval_decoder_t* dec_t = nullptr;

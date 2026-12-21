@@ -4954,13 +4954,13 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
                 if (st == SERVAL_STATUS_CAPACITY_EXCEEDED) {
                     dec->def_tags[best_q].valid = 1u;
                     --dec->horizon_staged_count;
-                            cap_demoted_mask |= (1ULL << best_q);
+                    cap_demoted_mask |= (1ULL << best_q);
                 } else {
                     dec->def_tags[best_q].valid = 0u;
                     dec->def_active_mask &= ~(1ULL << best_q);
                     --dec->deferred_count;
                     --dec->horizon_staged_count;
-                            inc_sat_u32(dec->stats.horizon_replayed);
+                    inc_sat_u32(dec->stats.horizon_replayed);
                     if (st == SERVAL_STATUS_INCONSISTENT_EQUATION) {
                         if (dec->deferred_count > 0u) {
                             dec->deferred_replay_pending = true;

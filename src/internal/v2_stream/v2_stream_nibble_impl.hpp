@@ -2132,27 +2132,7 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
                 const uint8_t c3 = c8_vec[3];
                 const uint8_t c4 = c8_vec[4];
                 size_t off = 0u;
-                if constexpr (Ops::kLargeRegFile) {
-                    const auto lc3 = lut_of<Ops>(c3);
-                    const auto lc4 = lut_of<Ops>(c4);
-                    for (; off + Ops::kW <= sl_len; off += Ops::kW) {
-                        V f0 = Ops::loadu(p0 + off);
-                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s1 + off)), lc1);
-                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s2 + off)), lc2);
-                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s3 + off)), lc3);
-                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s4 + off)), lc4);
-                        Ops::storeu(fl_ptr + off, f0);
-                    }
-                    off = 0u;
-                    for (; off + Ops::kW <= sl_len; off += Ops::kW) {
-                        V f1 = Ops::loadu(p0h + off);
-                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s1 + off)), lc1);
-                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s2 + off)), lc2);
-                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s3 + off)), lc3);
-                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s4 + off)), lc4);
-                        Ops::storeu(fh_ptr + off, f1);
-                    }
-                } else if constexpr (Ops::kW >= 32u) {
+                if constexpr (Ops::kW >= 32u) {
                     const auto lc3 = lut_of<Ops>(c3);
                     for (; off + Ops::kW <= sl_len; off += Ops::kW) {
                         V f0 = Ops::loadu(p0 + off);

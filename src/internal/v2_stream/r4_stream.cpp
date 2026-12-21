@@ -1714,20 +1714,21 @@ serval_status_t r4_encoder_add_source_framed(R4Encoder* enc,
                                              bool write_len_header,
                                              bool prevalidated) noexcept {
     const size_t hdr_b = write_len_header ? 4u : 0u;
-    const size_t S = enc->coded_bytes;
     if (!prevalidated) {
         if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kR4EncMagic ||
                             (raw_bytes > 0u && raw_data == nullptr) ||
                             seq == std::numeric_limits<uint64_t>::max())) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        if (SERVAL_UNLIKELY(hdr_b > S || raw_bytes > (S - hdr_b) ||
+        const size_t S_chk = enc->coded_bytes;
+        if (SERVAL_UNLIKELY(hdr_b > S_chk || raw_bytes > (S_chk - hdr_b) ||
                             raw_bytes > static_cast<size_t>(enc->opts.max_source_bytes) ||
                             (!write_len_header && enc->opts.fixed_size != 0u &&
                              raw_bytes != static_cast<size_t>(enc->opts.max_source_bytes)))) {
             return SERVAL_STATUS_INVALID_SIZE;
         }
     }
+    const size_t S = enc->coded_bytes;
     if (enc->t_count == 0u) {
         if (seq != 0u) return SERVAL_STATUS_INVALID_ARGUMENT;
         enc->base_seq = 0u;
