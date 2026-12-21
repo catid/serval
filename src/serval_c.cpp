@@ -1462,22 +1462,6 @@ SERVAL_NOINLINE serval_status_t decoder_add_source_slow(
         return SERVAL_SIZE;
     }
 
-    if (SERVAL_LIKELY(!dec->has_callback && dec->kind == BackendKind::General)) {
-        const serval_status_t st = dec->needs_general_framing
-            ? m2_decoder_add_source_framed(dec->m2, seq, data, bytes, dec->write_varlen_hdr, dec->m2_fast_empty)
-            : m2_decoder_add_source_fast(dec->m2, seq, data, dec->m2_fast_empty);
-        if (SERVAL_LIKELY(st >= 0)) {
-            const uint64_t s_end = seq + 1u;
-            const uint64_t cur_end = dec->high_end_seen;
-            dec->high_end_seen = (s_end > cur_end) ? s_end : cur_end;
-            dec->has_any_seen = true;
-        }
-        if (SERVAL_UNLIKELY(st == SERVAL_EXPIRED)) {
-            ++dec->expired_count;
-        }
-        return st;
-    }
-
     auto ingest_once = [&]() noexcept -> serval_status_t {
         if (dec->kind == BackendKind::Tiny) {
             return t32_decoder_add_source(dec->t32, seq, data, bytes);
@@ -1538,6 +1522,34 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
             return SERVAL_SIZE;
         }
         const serval_status_t st = m2_decoder_add_source_fast(dec->m2, seq, data, dec->m2_fast_empty);
+        if (SERVAL_LIKELY(st >= 0)) {
+            const uint64_t s_end = seq + 1u;
+            const uint64_t cur_end = dec->high_end_seen;
+            dec->high_end_seen = (s_end > cur_end) ? s_end : cur_end;
+            dec->has_any_seen = true;
+        }
+        if (SERVAL_UNLIKELY(st == SERVAL_EXPIRED)) {
+            ++dec->expired_count;
+        }
+        return st;
+    }
+    if (SERVAL_LIKELY(dec->kind == BackendKind::General && !dec->has_callback)) {
+        if (SERVAL_UNLIKELY(priority != SERVAL_HIGH)) {
+            return (priority > SERVAL_LOW) ? SERVAL_INVALID : SERVAL_UNSUPPORTED;
+        }
+        if (SERVAL_UNLIKELY(bytes > 0u &&
+                            (data == nullptr || bad_or_ws_overlap(dec->ws_addr, dec->ws_end, data, bytes)))) {
+            return SERVAL_INVALID;
+        }
+        if (dec->is_fixed) {
+            if (SERVAL_UNLIKELY(bytes != static_cast<size_t>(dec->max_packet_bytes))) {
+                return SERVAL_SIZE;
+            }
+        } else if (SERVAL_UNLIKELY(bytes > static_cast<size_t>(dec->max_packet_bytes))) {
+            return SERVAL_SIZE;
+        }
+        const serval_status_t st =
+            m2_decoder_add_source_framed(dec->m2, seq, data, bytes, dec->write_varlen_hdr, dec->m2_fast_empty, true);
         if (SERVAL_LIKELY(st >= 0)) {
             const uint64_t s_end = seq + 1u;
             const uint64_t cur_end = dec->high_end_seen;

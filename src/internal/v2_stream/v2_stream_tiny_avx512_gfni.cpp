@@ -262,6 +262,31 @@ static constexpr TinyTwiddleTables kTinyTw = make_tiny_twiddles_ce();
 static_assert(gf8_mul_ce(0x20u, 0x20u) == 0x74u);
 static_assert(gf32_mul_ce(0x80000000u ^ 42u, gf32_inv_ce(0x80000000u ^ 42u)) == 1u);
 
+struct Gf8PowTbl {
+    uint8_t p2[256];
+    uint8_t p3[256];
+    uint8_t p4[256];
+    uint8_t p5[256];
+};
+
+static consteval Gf8PowTbl make_gf8_pow_ce() noexcept {
+    Gf8PowTbl t{};
+    for (uint32_t x = 0u; x < 256u; ++x) {
+        const uint8_t z1 = static_cast<uint8_t>(x);
+        const uint8_t z2 = gf8_mul_ce(z1, z1);
+        const uint8_t z3 = gf8_mul_ce(z2, z1);
+        const uint8_t z4 = gf8_mul_ce(z3, z1);
+        const uint8_t z5 = gf8_mul_ce(z4, z1);
+        t.p2[x] = z2;
+        t.p3[x] = z3;
+        t.p4[x] = z4;
+        t.p5[x] = z5;
+    }
+    return t;
+}
+
+static constexpr Gf8PowTbl kGf8Pow = make_gf8_pow_ce();
+
 static SERVAL_FORCE_INLINE uint8_t avx512_gfni_gf8_mul_rt(uint8_t a, uint8_t b) noexcept {
     if (a == 0u || b == 0u) return 0u;
     return kGf8Ce.exp[static_cast<uint32_t>(kGf8Ce.log[a]) + static_cast<uint32_t>(kGf8Ce.log[b])];
@@ -1908,8 +1933,8 @@ static SERVAL_FORCE_INLINE void stream_r4_add_src_fused_avx512_gfni_impl(
     uint8_t* const m3 = mom_base + 3u * coded_bytes;
 
     const uint8_t z1 = z_s;
-    const uint8_t z2 = avx512_gfni_gf8_mul_rt(z1, z1);
-    const uint8_t z3 = avx512_gfni_gf8_mul_rt(z2, z1);
+    const uint8_t z2 = kGf8Pow.p2[z1];
+    const uint8_t z3 = kGf8Pow.p3[z1];
     const __m512i vz1 = bcast_mat512(static_cast<uint8_t>(z1));
     const __m512i vz2 = bcast_mat512(static_cast<uint8_t>(z2));
     const __m512i vz3 = bcast_mat512(static_cast<uint8_t>(z3));
@@ -2089,8 +2114,8 @@ void stream_m2_rebuild_chunk_avx512_gfni(uint8_t* cache_base,
             const __m512i vcs = bcast_mat512(static_cast<uint8_t>(b0 ^ b1));
 
             const uint8_t z1 = z8s[i];
-            const uint8_t z2 = avx512_gfni_gf8_mul_rt(z1, z1);
-            const uint8_t z3 = avx512_gfni_gf8_mul_rt(z2, z1);
+            const uint8_t z2 = kGf8Pow.p2[z1];
+            const uint8_t z3 = kGf8Pow.p3[z1];
             const __m512i vz1 = bcast_mat512(static_cast<uint8_t>(z1));
             const __m512i vz2 = bcast_mat512(static_cast<uint8_t>(z2));
             const __m512i vz3 = bcast_mat512(static_cast<uint8_t>(z3));
@@ -2162,10 +2187,10 @@ void stream_m2_rebuild_chunk_avx512_gfni(uint8_t* cache_base,
         const __m512i vcs = bcast_mat512(static_cast<uint8_t>(b0 ^ b1));
 
         const uint8_t z1 = z8s[i];
-        const uint8_t z2 = avx512_gfni_gf8_mul_rt(z1, z1);
-        const uint8_t z3 = avx512_gfni_gf8_mul_rt(z2, z1);
-        const uint8_t z4 = avx512_gfni_gf8_mul_rt(z3, z1);
-        const uint8_t z5 = avx512_gfni_gf8_mul_rt(z4, z1);
+        const uint8_t z2 = kGf8Pow.p2[z1];
+        const uint8_t z3 = kGf8Pow.p3[z1];
+        const uint8_t z4 = kGf8Pow.p4[z1];
+        const uint8_t z5 = kGf8Pow.p5[z1];
         for (size_t off = 0u; off < half; off += 64u) {
             const __mmask64 mk = avx512_gfni_tail_mask(half - off);
             const size_t off_hi = half + off;
@@ -2274,8 +2299,8 @@ void stream_m2_patch_pair_unfolded_avx512_gfni(uint8_t* cache_base,
         const __m512i vbs = bcast_mat512(static_cast<uint8_t>(bb0c ^ bb1c));
 
         const uint8_t z1 = z8s[i];
-        const uint8_t z2 = avx512_gfni_gf8_mul_rt(z1, z1);
-        const uint8_t z3 = avx512_gfni_gf8_mul_rt(z2, z1);
+        const uint8_t z2 = kGf8Pow.p2[z1];
+        const uint8_t z3 = kGf8Pow.p3[z1];
         const __m512i vz1 = bcast_mat512(static_cast<uint8_t>(z1));
         const __m512i vz2 = bcast_mat512(static_cast<uint8_t>(z2));
         const __m512i vz3 = bcast_mat512(static_cast<uint8_t>(z3));
@@ -2448,8 +2473,8 @@ static SERVAL_NOINLINE void avx512_gfni_patch_folded_d5_one(
     const __m512i rc3 = bcast_mat512(static_cast<uint8_t>(rho_pows[(3u * k) % 5u]));
     const __m512i rc4 = bcast_mat512(static_cast<uint8_t>(rho_pows[(4u * k) % 5u]));
 
-    const uint8_t z2 = avx512_gfni_gf8_mul_rt(z1, z1);
-    const uint8_t z3 = avx512_gfni_gf8_mul_rt(z2, z1);
+    const uint8_t z2 = kGf8Pow.p2[z1];
+    const uint8_t z3 = kGf8Pow.p3[z1];
     const __m512i vz1 = bcast_mat512(static_cast<uint8_t>(z1));
     const __m512i vz2 = bcast_mat512(static_cast<uint8_t>(z2));
     const __m512i vz3 = bcast_mat512(static_cast<uint8_t>(z3));
@@ -2538,8 +2563,8 @@ static SERVAL_NOINLINE void avx512_gfni_patch_folded_d5_pair(
     const __m512i rcb3 = bcast_mat512(static_cast<uint8_t>(rho_pows[(3u * kb) % 5u]));
     const __m512i rcb4 = bcast_mat512(static_cast<uint8_t>(rho_pows[(4u * kb) % 5u]));
 
-    const uint8_t z2 = avx512_gfni_gf8_mul_rt(z1, z1);
-    const uint8_t z3 = avx512_gfni_gf8_mul_rt(z2, z1);
+    const uint8_t z2 = kGf8Pow.p2[z1];
+    const uint8_t z3 = kGf8Pow.p3[z1];
     const __m512i vz1 = bcast_mat512(static_cast<uint8_t>(z1));
     const __m512i vz2 = bcast_mat512(static_cast<uint8_t>(z2));
     const __m512i vz3 = bcast_mat512(static_cast<uint8_t>(z3));

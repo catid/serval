@@ -318,13 +318,17 @@ static serval_status_t b_decoder_create(const serval_stream_params_t* params,
 }
 
 static serval_status_t b_encoder_reset(serval_encoder_t* enc, uint64_t epoch) {
-    const serval_status_t st = g_bapi.fn_enc_reset(enc, epoch);
-    return g_bapi.is_legacy ? map_leg_status(st) : st;
+    if (!g_bapi.is_legacy) [[likely]] {
+        return serval_encoder_reset(enc, epoch);
+    }
+    return map_leg_status(g_bapi.fn_enc_reset(enc, epoch));
 }
 
 static serval_status_t b_decoder_reset(serval_decoder_t* dec, uint64_t epoch) {
-    const serval_status_t st = g_bapi.fn_dec_reset(dec, epoch);
-    return g_bapi.is_legacy ? map_leg_status(st) : st;
+    if (!g_bapi.is_legacy) [[likely]] {
+        return serval_decoder_reset(dec, epoch);
+    }
+    return map_leg_status(g_bapi.fn_dec_reset(dec, epoch));
 }
 
 static inline serval_status_t b_encoder_add_source(serval_encoder_t* enc,
@@ -332,8 +336,8 @@ static inline serval_status_t b_encoder_add_source(serval_encoder_t* enc,
                                                    const uint8_t* data,
                                                    size_t bytes,
                                                    serval_priority_t pri) {
-    if (!g_bapi.is_legacy) {
-        return g_bapi.mod_enc_add_source(enc, data, bytes, pri, nullptr);
+    if (!g_bapi.is_legacy) [[likely]] {
+        return serval_encoder_add_source(enc, data, bytes, pri, nullptr);
     }
     return map_leg_status(g_bapi.leg_enc_add_source(enc, seq, pri, data, bytes));
 }
@@ -343,8 +347,8 @@ static inline serval_status_t b_encoder_emit_repair(serval_encoder_t* enc,
                                                     uint8_t* dst,
                                                     size_t cap,
                                                     serval_frame_t* out_frame) {
-    if (!g_bapi.is_legacy) {
-        return g_bapi.mod_enc_emit_repair(enc, req, dst, cap, out_frame);
+    if (!g_bapi.is_legacy) [[likely]] {
+        return serval_encoder_emit_repair(enc, req, dst, cap, out_frame);
     }
     LegacyFrameV0 lf{};
     const serval_status_t st = map_leg_status(g_bapi.leg_enc_emit_repair(enc, *req, dst, cap, &lf));
@@ -360,8 +364,8 @@ static inline serval_status_t b_decoder_add_source(serval_decoder_t* dec,
                                                    const uint8_t* data,
                                                    size_t bytes,
                                                    serval_priority_t pri) {
-    if (!g_bapi.is_legacy) {
-        return g_bapi.mod_dec_add_source(dec, seq, data, bytes, pri);
+    if (!g_bapi.is_legacy) [[likely]] {
+        return serval_decoder_add_source(dec, seq, data, bytes, pri);
     }
     return map_leg_status(g_bapi.leg_dec_add_source(dec, seq, pri, data, bytes));
 }
@@ -370,8 +374,8 @@ static inline serval_status_t b_decoder_add_repair(serval_decoder_t* dec,
                                                    uint64_t end,
                                                    const uint8_t* wire,
                                                    size_t bytes) {
-    if (!g_bapi.is_legacy) {
-        return g_bapi.mod_dec_add_repair(dec, wire, bytes);
+    if (!g_bapi.is_legacy) [[likely]] {
+        return serval_decoder_add_repair(dec, wire, bytes);
     }
     return map_leg_status(g_bapi.leg_dec_add_repair(dec, end, wire, bytes));
 }
@@ -380,8 +384,8 @@ static inline serval_status_t b_decoder_pop_recovered(serval_decoder_t* dec,
                                                       uint8_t* dst,
                                                       size_t cap,
                                                       serval_packet_t* out_pkt) {
-    if (!g_bapi.is_legacy) {
-        return g_bapi.mod_dec_pop_recovered(dec, dst, cap, out_pkt);
+    if (!g_bapi.is_legacy) [[likely]] {
+        return serval_decoder_pop_recovered(dec, dst, cap, out_pkt);
     }
     LegacyPacketV0 lp{};
     const serval_status_t st = map_leg_status(g_bapi.leg_dec_pop_recovered(dec, dst, cap, &lp));

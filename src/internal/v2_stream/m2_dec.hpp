@@ -88,7 +88,8 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept;
                                                            const uint8_t* raw_data,
                                                            size_t raw_bytes,
                                                            bool write_len_header,
-                                                           bool& out_fast_empty) noexcept;
+                                                           bool& out_fast_empty,
+                                                           bool prevalidated = false) noexcept;
 
 [[nodiscard]] serval_status_t m2_decoder_peek_packet(const M2Decoder* dec,
                                                      serval_packet_t* out_pkt) noexcept;

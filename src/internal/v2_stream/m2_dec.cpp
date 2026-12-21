@@ -533,8 +533,9 @@ namespace {
     if (!checked_mul_sz(bit_words, sizeof(uint64_t), sz) || !alloc(sz, out.cache_bits_off)) return false;
 
     if (!checked_mul_sz(8u, coded_bytes, sz) || !alloc(sz, out.scratch_pkt_off)) return false;
+    const size_t panel_u32_cnt = (u_cap >= 96u) ? (static_cast<size_t>(u_cap) * 8u) : 0u;
     const size_t scalar_u32_cnt =
-        static_cast<size_t>(v_max) * 4u + static_cast<size_t>(u_cap) * 8u;
+        static_cast<size_t>(v_max) * 4u + panel_u32_cnt;
     if (!checked_mul_sz(scalar_u32_cnt, sizeof(uint32_t), sz) ||
         !alloc(sz, out.scalar_scratch_off)) return false;
     const size_t dirty_u64_cnt =
@@ -2892,6 +2893,107 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
     return true;
 }
 
+SERVAL_NOINLINE void reduce_work_row_with_panel(M2Decoder* dec,
+                                                uint32_t* work_row,
+                                                uint64_t* work_mask,
+                                                uint8_t* in_rhs,
+                                                uint32_t u_words,
+                                                uint32_t v_words,
+                                                uint8_t** down_ptrs,
+                                                uint32_t* down_c32) noexcept {
+    const size_t S = dec->coded_bytes;
+    const auto& tbl = *dec->gf16_tbl;
+    const uint32_t b_pan = dec->panel_count;
+    const uint16_t* const ppivs = panel_pivs_ptr(dec);
+    const uint64_t* const pdirty = panel_dirty_mask_ptr(dec);
+    const uint32_t* const pfacs = panel_facs_ptr(dec);
+    uint32_t acc_panel[8]{};
+    uint32_t piv_cnt = 0u;
+
+    for (uint32_t ui = 0u; ui < u_words; ++ui) {
+        uint64_t pm = dec->active_piv_mask[ui];
+        const uint32_t p_base = ui << 6u;
+        while (pm != 0u) {
+            const uint32_t p = p_base + ctz64_baseline(pm);
+            pm &= (pm - 1ULL);
+            const uint16_t pv = dec->piv_meta[p].piv_var;
+            if (!bit_test(work_mask, pv)) {
+                continue;
+            }
+            const uint32_t c = work_row[pv];
+            bit_clear(work_mask, pv);
+            work_row[pv] = 0u;
+
+            const Gf32MulPrecomp mul_c(c, tbl);
+            bool is_panel_piv = false;
+            for (uint32_t m = 0u; m < b_pan; ++m) {
+                if (p == ppivs[m]) {
+                    acc_panel[m] ^= c;
+                    is_panel_piv = true;
+                    break;
+                }
+            }
+            if (bit_test(pdirty, p)) {
+                const uint32_t* const fp = pfacs + static_cast<size_t>(p) * 8u;
+                for (uint32_t m = 0u; m < b_pan; ++m) {
+                    const uint32_t fm = fp[m];
+                    if (fm != 0u) {
+                        acc_panel[m] ^= mul_c.mul(fm);
+                    }
+                }
+            }
+            if (!is_panel_piv) {
+                down_ptrs[piv_cnt] = rhs_slot_ptr(dec, p);
+                down_c32[piv_cnt] = c;
+                if (++piv_cnt == 64u) {
+                    batch_matmul_gf32_1dst(*dec->kt, in_rhs, down_ptrs, piv_cnt,
+                                           down_c32, S, /*accumulate=*/true);
+                    piv_cnt = 0u;
+                }
+            }
+
+            const uint32_t* prow = rref_row_ptr(dec, p);
+            const uint64_t* rmask =
+                dec->row_free_mask + static_cast<size_t>(p) * static_cast<size_t>(dec->v_words);
+            for (uint32_t wi = 0u; wi < v_words; ++wi) {
+                uint64_t rw = rmask[wi];
+                const uint32_t v_base = wi << 6u;
+                while (rw != 0u) {
+                    const uint32_t v = v_base + ctz64_baseline(rw);
+                    rw &= (rw - 1ULL);
+                    const uint32_t prod = mul_c.mul(prow[v]);
+                    if (bit_test(work_mask, v)) {
+                        const uint32_t nv = work_row[v] ^ prod;
+                        work_row[v] = nv;
+                        if (nv == 0u) {
+                            bit_clear(work_mask, v);
+                        }
+                    } else {
+                        work_row[v] = prod;
+                        bit_set(work_mask, v);
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t m = 0u; m < b_pan; ++m) {
+        if (acc_panel[m] != 0u) {
+            down_ptrs[piv_cnt] = rhs_slot_ptr(dec, ppivs[m]);
+            down_c32[piv_cnt] = acc_panel[m];
+            if (++piv_cnt == 64u) {
+                batch_matmul_gf32_1dst(*dec->kt, in_rhs, down_ptrs, piv_cnt,
+                                       down_c32, S, /*accumulate=*/true);
+                piv_cnt = 0u;
+            }
+        }
+    }
+    if (piv_cnt > 0u) {
+        batch_matmul_gf32_1dst(*dec->kt, in_rhs, down_ptrs, piv_cnt, down_c32, S,
+                               /*accumulate=*/true);
+    }
+}
+
 [[nodiscard]] serval_status_t insert_reduced_equation_tx(M2Decoder* dec,
                                                          const uint32_t* in_row,
                                                          const uint64_t* in_mask,
@@ -2927,46 +3029,21 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
     if (!already_reduced && dec->active_pivots > 0u) {
         uint32_t piv_cnt = 0u;
         const uint32_t b_pan = dec->panel_count;
-        const uint16_t* const ppivs = panel_pivs_ptr(dec);
-        const uint64_t* const pdirty = panel_dirty_mask_ptr(dec);
-        const uint32_t* const pfacs = panel_facs_ptr(dec);
-        uint32_t acc_panel[8]{};
-
-        for (uint32_t ui = 0u; ui < u_words; ++ui) {
-            uint64_t pm = dec->active_piv_mask[ui];
-            const uint32_t p_base = ui << 6u;
-            while (pm != 0u) {
-                const uint32_t p = p_base + ctz64_baseline(pm);
-                pm &= (pm - 1ULL);
-                const uint16_t pv = dec->piv_meta[p].piv_var;
-                if (!bit_test(work_mask, pv)) {
-                    continue;
-                }
-                const uint32_t c = work_row[pv];
-                bit_clear(work_mask, pv);
-                work_row[pv] = 0u;
-
-                const Gf32MulPrecomp mul_c(c, tbl);
-                bool is_panel_piv = false;
-                if (SERVAL_UNLIKELY(b_pan > 0u)) {
-                    for (uint32_t m = 0u; m < b_pan; ++m) {
-                        if (p == ppivs[m]) {
-                            acc_panel[m] ^= c;
-                            is_panel_piv = true;
-                            break;
-                        }
+        if (SERVAL_LIKELY(b_pan == 0u)) {
+            for (uint32_t ui = 0u; ui < u_words; ++ui) {
+                uint64_t pm = dec->active_piv_mask[ui];
+                const uint32_t p_base = ui << 6u;
+                while (pm != 0u) {
+                    const uint32_t p = p_base + ctz64_baseline(pm);
+                    pm &= (pm - 1ULL);
+                    const uint16_t pv = dec->piv_meta[p].piv_var;
+                    if (!bit_test(work_mask, pv)) {
+                        continue;
                     }
-                    if (bit_test(pdirty, p)) {
-                        const uint32_t* const fp = pfacs + static_cast<size_t>(p) * 8u;
-                        for (uint32_t m = 0u; m < b_pan; ++m) {
-                            const uint32_t fm = fp[m];
-                            if (fm != 0u) {
-                                acc_panel[m] ^= mul_c.mul(fm);
-                            }
-                        }
-                    }
-                }
-                if (!is_panel_piv) {
+                    const uint32_t c = work_row[pv];
+                    bit_clear(work_mask, pv);
+                    work_row[pv] = 0u;
+
                     down_stg.ptrs[piv_cnt] = rhs_slot_ptr(dec, p);
                     down_stg.c32[piv_cnt] = c;
                     if (++piv_cnt == 64u) {
@@ -2974,50 +3051,39 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
                                                down_stg.c32, S, /*accumulate=*/true);
                         piv_cnt = 0u;
                     }
-                }
 
-                const uint32_t* prow = rref_row_ptr(dec, p);
-                const uint64_t* rmask =
-                    dec->row_free_mask + static_cast<size_t>(p) * static_cast<size_t>(dec->v_words);
-                for (uint32_t wi = 0u; wi < v_words; ++wi) {
-                    uint64_t rw = rmask[wi];
-                    const uint32_t v_base = wi << 6u;
-                    while (rw != 0u) {
-                        const uint32_t v = v_base + ctz64_baseline(rw);
-                        rw &= (rw - 1ULL);
-                        const uint32_t prod = mul_c.mul(prow[v]);
-                        if (bit_test(work_mask, v)) {
-                            const uint32_t nv = work_row[v] ^ prod;
-                            work_row[v] = nv;
-                            if (nv == 0u) {
-                                bit_clear(work_mask, v);
+                    const Gf32MulPrecomp mul_c(c, tbl);
+                    const uint32_t* prow = rref_row_ptr(dec, p);
+                    const uint64_t* rmask =
+                        dec->row_free_mask + static_cast<size_t>(p) * static_cast<size_t>(dec->v_words);
+                    for (uint32_t wi = 0u; wi < v_words; ++wi) {
+                        uint64_t rw = rmask[wi];
+                        const uint32_t v_base = wi << 6u;
+                        while (rw != 0u) {
+                            const uint32_t v = v_base + ctz64_baseline(rw);
+                            rw &= (rw - 1ULL);
+                            const uint32_t prod = mul_c.mul(prow[v]);
+                            if (bit_test(work_mask, v)) {
+                                const uint32_t nv = work_row[v] ^ prod;
+                                work_row[v] = nv;
+                                if (nv == 0u) {
+                                    bit_clear(work_mask, v);
+                                }
+                            } else {
+                                work_row[v] = prod;
+                                bit_set(work_mask, v);
                             }
-                        } else {
-                            work_row[v] = prod;
-                            bit_set(work_mask, v);
                         }
                     }
                 }
             }
-        }
-
-        if (SERVAL_UNLIKELY(b_pan > 0u)) {
-          for (uint32_t m = 0u; m < b_pan; ++m) {
-            if (acc_panel[m] != 0u) {
-                down_stg.ptrs[piv_cnt] = rhs_slot_ptr(dec, ppivs[m]);
-                down_stg.c32[piv_cnt] = acc_panel[m];
-                if (++piv_cnt == 64u) {
-                    batch_matmul_gf32_1dst(*dec->kt, in_rhs, down_stg.ptrs, piv_cnt,
-                                           down_stg.c32, S, /*accumulate=*/true);
-                    piv_cnt = 0u;
-                }
+            if (piv_cnt > 0u) {
+                batch_matmul_gf32_1dst(*dec->kt, in_rhs, down_stg.ptrs, piv_cnt, down_stg.c32, S,
+                                       /*accumulate=*/true);
             }
-          }
-        }
-
-        if (piv_cnt > 0u) {
-            batch_matmul_gf32_1dst(*dec->kt, in_rhs, down_stg.ptrs, piv_cnt, down_stg.c32, S,
-                                   /*accumulate=*/true);
+        } else {
+            reduce_work_row_with_panel(dec, work_row, work_mask, in_rhs, u_words, v_words,
+                                       down_stg.ptrs, down_stg.c32);
         }
     }
 
@@ -3249,8 +3315,8 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
         flush_m2_panel(dec, nullptr);
     }
     const uint32_t col_b = dec->panel_count;
-    uint64_t* const pdirty = panel_dirty_mask_ptr(dec);
-    uint32_t* const pfacs = panel_facs_ptr(dec);
+    uint64_t* const pdirty = SERVAL_UNLIKELY(use_panel_defer) ? panel_dirty_mask_ptr(dec) : nullptr;
+    uint32_t* const pfacs = SERVAL_UNLIKELY(use_panel_defer) ? panel_facs_ptr(dec) : nullptr;
     bool any_panel_rhs = false;
 
     if (any_elim) {
@@ -3405,7 +3471,7 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
     return SERVAL_STATUS_OK;
 }
 
-void cancel_known_cauchy_window(M2Decoder* dec,
+SERVAL_NOINLINE void cancel_known_cauchy_window(M2Decoder* dec,
                                 uint32_t cauchy_k,
                                 uint64_t win_start,
                                 uint64_t win_end,
@@ -4388,6 +4454,9 @@ inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
     const uint64_t s_end = seq + 1u;
     const uint64_t he = dec->high_end;
     const uint32_t cur = dec->obs_reorder_lag;
+    if (SERVAL_LIKELY(cur == 0u && s_end > he)) {
+        return;
+    }
     const uint32_t dec_val = (cur > 0u && ((seq & 63ULL) == 0ULL)) ? (cur - 1u) : cur;
     const uint64_t lag = (s_end < he) ? (he - s_end) : 0u;
     const uint32_t j_cap = dec->opts.reorder_capacity;
@@ -5078,7 +5147,8 @@ serval_status_t m2_decoder_create(const InternalStreamOptions* opts,
         base + layout.scratch_pkt_off, size_t{8u} * layout.coded_bytes);
     dec->scalar_scratch = start_trivial_array<uint32_t>(
         base + layout.scalar_scratch_off,
-        static_cast<size_t>(layout.v_max) * 4u + static_cast<size_t>(layout.u_cap) * 8u);
+        static_cast<size_t>(layout.v_max) * 4u +
+            ((layout.u_cap >= 96u) ? (static_cast<size_t>(layout.u_cap) * 8u) : 0u));
     dec->panel_dirty_mask = start_trivial_array<uint64_t>(
         base + layout.panel_dirty_off,
         static_cast<size_t>(layout.u_words) + static_cast<size_t>(layout.u_cap));
@@ -5739,19 +5809,22 @@ serval_status_t m2_decoder_add_source_framed(M2Decoder* dec,
                                              const uint8_t* raw_data,
                                              size_t raw_bytes,
                                              bool write_len_header,
-                                             bool& out_fast_empty) noexcept {
-    if (SERVAL_UNLIKELY(seq == std::numeric_limits<uint64_t>::max())) {
-        out_fast_empty = m2_fast_empty_state(dec);
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
+                                             bool& out_fast_empty,
+                                             bool prevalidated) noexcept {
     const size_t hdr_b = write_len_header ? 4u : 0u;
     const size_t S = dec->coded_bytes;
-    if (SERVAL_UNLIKELY(hdr_b > S || raw_bytes > (S - hdr_b) ||
-                        raw_bytes > static_cast<size_t>(dec->opts.max_source_bytes) ||
-                        (!write_len_header && dec->opts.fixed_size != 0u &&
-                         raw_bytes != static_cast<size_t>(dec->opts.max_source_bytes)))) {
-        out_fast_empty = m2_fast_empty_state(dec);
-        return SERVAL_STATUS_INVALID_SIZE;
+    if (!prevalidated) {
+        if (SERVAL_UNLIKELY(seq == std::numeric_limits<uint64_t>::max())) {
+            out_fast_empty = m2_fast_empty_state(dec);
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        if (SERVAL_UNLIKELY(hdr_b > S || raw_bytes > (S - hdr_b) ||
+                            raw_bytes > static_cast<size_t>(dec->opts.max_source_bytes) ||
+                            (!write_len_header && dec->opts.fixed_size != 0u &&
+                             raw_bytes != static_cast<size_t>(dec->opts.max_source_bytes)))) {
+            out_fast_empty = m2_fast_empty_state(dec);
+            return SERVAL_STATUS_INVALID_SIZE;
+        }
     }
 
     if (SERVAL_LIKELY((dec->delivery_count |

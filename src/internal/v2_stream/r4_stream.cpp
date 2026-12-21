@@ -1588,9 +1588,17 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
     }
 
     // Consume L1D-hot moments + delay_slot + D-FIFO BEFORE streaming nxt_bank scan/fold through L1D!
-    // 1. Gather live A folded cur_bank bins + live L1D-hot D-FIFO slots + valid delay_ring[0..3],
-    //    write the m_mom shifted GF(2^32) moment combination directly into out_wire (overwrite),
-    //    and accumulate the single fused GF(2^16) bin dot-product into out_wire.
+    // 1. Apply transposed scalar map + ONE batched matmul_gf32 for all m_mom shifted moments (accum=false).
+    uint32_t a_prime[6]{};
+    eval_shifted_moment_coeffs(tbl, a_coef, enc->m_mom, enc->moment_origin, a_prime);
+    const uint8_t* mom_ptrs[6];
+    for (uint32_t i = 0u; i < enc->m_mom; ++i) {
+        mom_ptrs[i] = moment_slot(enc, i);
+    }
+    batch_matmul_gf32_1dst(*enc->kt, out_wire, mom_ptrs, enc->m_mom, a_prime, S, /*accumulate=*/false);
+
+    // 2. Gather live A folded cur_bank bins + live L1D-hot D-FIFO slots + valid delay_ring[0..3]
+    //    directly into ONE GF16 dot-product (ZERO D-FIFO bank drains on emit_repair!).
     const uint8_t* gf16_srcs[64];
     uint16_t gf16_w[64];
     uint32_t cnt16 = 0u;
@@ -1630,15 +1638,6 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
             ++cnt16;
         }
     }
-
-    uint32_t a_prime[6]{};
-    eval_shifted_moment_coeffs(tbl, a_coef, enc->m_mom, enc->moment_origin, a_prime);
-    const uint8_t* mom_ptrs[6];
-    for (uint32_t i = 0u; i < enc->m_mom; ++i) {
-        mom_ptrs[i] = moment_slot(enc, i);
-    }
-
-    batch_matmul_gf32_1dst(*enc->kt, out_wire, mom_ptrs, enc->m_mom, a_prime, S, /*accumulate=*/false);
     uint8_t* out_dst[1] = {out_wire};
     if (cnt16 > 0u) {
         batch_matmul_gf16(*enc->kt, out_dst, 1u, gf16_srcs, cnt16, gf16_w, S, /*accumulate=*/true);
