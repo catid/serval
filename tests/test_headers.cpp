@@ -405,17 +405,20 @@ void test_r4_borrowed_decoder_reentrancy_and_self_destroy() {
     probe_lim.on_recovered = [](void*, serval::Packet, const uint8_t*) noexcept {};
     CHECK(serval::make_plan(params, plan, &probe_lim) == SERVAL_OK);
 
-    // 1. Borrowed Decoder reentrancy: init/move/reset/add_*/flush/undersized add_repair_batch all rejected!
+    // 1. Borrowed Decoder reentrancy: destroy/init/move/reset/add_*/flush/undersized add_repair_batch all rejected!
     {
         auto ws_raw = make_aligned_ws(plan.decoder_workspace_bytes);
         std::span<std::byte> ws(ws_raw.get(), plan.decoder_workspace_bytes);
-        serval::Decoder dec;
+        serval::Decoder* dec_ptr = nullptr;
         uint32_t hits = 0u;
         auto cb = [&](serval::Packet pkt, std::span<const uint8_t> data) noexcept {
             ++hits;
             CHECK(pkt.seq == 0u && data.size() == sizeof(msg));
             CHECK(std::memcmp(data.data(), msg, sizeof(msg)) == 0);
+            serval::Decoder& dec = *dec_ptr;
             serval::DecoderLimits inner_lim{};
+            dec.destroy();
+            CHECK(static_cast<bool>(dec));
             CHECK(dec.init(params, ws, &inner_lim) == SERVAL_INVALID);
             CHECK(dec.init(params, &inner_lim) == SERVAL_INVALID);
             serval::Decoder moved(std::move(dec));
@@ -432,36 +435,45 @@ void test_r4_borrowed_decoder_reentrancy_and_self_destroy() {
             size_t consumed = 99u;
             CHECK(dec.add_repair_batch(rsp, consumed, short_st) == SERVAL_INVALID);
             CHECK(consumed == 0u);
-            // Payload buffer must remain intact after rejected reinit/move attempts!
+            // Payload buffer must remain intact after rejected destroy/reinit/move attempts!
             CHECK(std::memcmp(data.data(), msg, sizeof(msg)) == 0);
         };
         serval::DecoderLimits lim{};
         serval::bind_recovered_callback(lim, cb);
-        CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
-        CHECK(dec.add_repair({wire, frame->bytes}) == SERVAL_OK);
-        CHECK(hits == 1u);
-        // After callback returns, reinit and move must work again.
-        CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
-        // Destroy before scope exit so bound callable `cb` strictly outlives `dec`.
-        dec.destroy();
+        // Nested scope guarantees `dec` is literally destroyed before bound callable `cb`.
+        {
+            serval::Decoder dec;
+            dec_ptr = &dec;
+            CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
+            CHECK(dec.add_repair({wire, frame->bytes}) == SERVAL_OK);
+            CHECK(hits == 1u);
+            // After callback returns, destroy and reinit must work again.
+            CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
+            dec.destroy();
+            CHECK(!static_cast<bool>(dec));
+        }
     }
 
     // 1b. Borrowed Decoder reentrancy when invoked directly via C API `serval_decoder_add_repair(dec.raw(), ...)`:
-    // bypasses C++ ActiveGuard yet must still reject init/move/undersized batch/reentrant C++ calls!
+    // bypasses C++ ActiveGuard yet must still reject destroy(); init()/move/undersized batch/reentrant C++ calls!
     {
         auto ws_raw = make_aligned_ws(plan.decoder_workspace_bytes);
         std::span<std::byte> ws(ws_raw.get(), plan.decoder_workspace_bytes);
         auto idle_ws_raw = make_aligned_ws(plan.decoder_workspace_bytes);
         std::span<std::byte> idle_ws(idle_ws_raw.get(), plan.decoder_workspace_bytes);
-        serval::Decoder dec;
         serval::Decoder idle_dec(params, idle_ws);
         CHECK(idle_dec);
+        serval::Decoder* dec_ptr = nullptr;
         uint32_t hits = 0u;
         auto cb = [&](serval::Packet pkt, std::span<const uint8_t> data) noexcept {
             ++hits;
             CHECK(pkt.seq == 0u && data.size() == sizeof(msg));
             CHECK(std::memcmp(data.data(), msg, sizeof(msg)) == 0);
+            serval::Decoder& dec = *dec_ptr;
             serval::DecoderLimits inner_lim{};
+            // Calling destroy() followed by init() during direct C raw() callback must NOT bypass the probe!
+            dec.destroy();
+            CHECK(static_cast<bool>(dec));
             CHECK(dec.init(params, ws, &inner_lim) == SERVAL_INVALID);
             CHECK(dec.init(params, &inner_lim) == SERVAL_INVALID);
             serval::Decoder moved(std::move(dec));
@@ -484,11 +496,16 @@ void test_r4_borrowed_decoder_reentrancy_and_self_destroy() {
         };
         serval::DecoderLimits lim{};
         serval::bind_recovered_callback(lim, cb);
-        CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
-        CHECK(serval_decoder_add_repair(dec.raw(), wire, frame->bytes) == SERVAL_OK);
-        CHECK(hits == 1u);
-        CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
-        dec.destroy();
+        {
+            serval::Decoder dec;
+            dec_ptr = &dec;
+            CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
+            CHECK(serval_decoder_add_repair(dec.raw(), wire, frame->bytes) == SERVAL_OK);
+            CHECK(hits == 1u);
+            CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
+            dec.destroy();
+            CHECK(!static_cast<bool>(dec));
+        }
     }
 
     // 2. Moving a borrowed Decoder BEFORE callback runs must remain completely valid (0 dangling pointers).

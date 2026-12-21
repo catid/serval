@@ -659,23 +659,24 @@ def _x86_mem_access_width(low_mnem: str, ops: str, is_kill: bool) -> int:
             return 1
         if low_mnem.startswith(("vpbroadcastw", "vpextrw", "pextrw", "vpinsrw", "pinsrw")):
             return 2
+        if low_mnem.startswith((
+            "vpbroadcastq", "vbroadcastsd", "vmovddup", "movddup", "vmovq", "movq", "vmovsd", "movsd",
+            "vmovhps", "vmovlps", "vmovhpd", "vmovlpd", "vpextrq", "pextrq", "vpinsrq", "pinsrq",
+        )):
+            return 8
         if (
             low_mnem.startswith((
                 "vpbroadcastd", "vbroadcastss", "vmovd", "movd", "vmovss", "movss",
                 "vextractps", "extractps", "vpextrd", "pextrd", "vpinsrd", "pinsrd",
             ))
-            and not low_mnem.startswith(("vmovdq", "movdq"))
+            and not low_mnem.startswith(("vmovdq", "movdq", "vmovddup", "movddup"))
         ):
             return 4
-        if low_mnem.startswith((
-            "vpbroadcastq", "vbroadcastsd", "vmovq", "movq", "vmovsd", "movsd",
-            "vmovhps", "vmovlps", "vmovhpd", "vmovlpd", "vpextrq", "pextrq", "vpinsrq", "pinsrq",
-        )):
-            return 8
-        if "{1to" in lo_ops:
-            if low_mnem.endswith(("q", "sd")) or "64" in low_mnem:
-                return 8
-            return 4
+        m_bcast = re.search(r"\{1to(\d+)\}", lo_ops)
+        if m_bcast:
+            bcast_n = int(m_bcast.group(1))
+            vec_bytes = 64 if "zmm" in lo_ops else (32 if "ymm" in lo_ops else 16)
+            return max(1, vec_bytes // bcast_n) if bcast_n > 0 else 8
         if low_mnem.startswith((
             "vbroadcasti128", "vbroadcastf128", "vbroadcasti32x4", "vbroadcasti64x2",
             "vbroadcastf32x4", "vbroadcastf64x2",
@@ -817,21 +818,25 @@ def _trace_x86_reg_trivial(
                 return True
             src_reg = vec_srcs[0]
             continue
-        # GPR/mem lane insert into XMM: trace base vector reg (if distinct from GPR/mem operand)
+        # GPR/mem lane insert into XMM: trace base vector reg (including implicit dst_reg in legacy 2-op SSE!)
         if lm.startswith(("vpinsrq", "pinsrq", "vpinsrd", "pinsrd", "vpinsrw", "pinsrw", "vpinsrb", "pinsrb")):
             vec_srcs = [r for r in (_x86_reg_num(p) for p in src_parts) if r is not None]
+            if not lm.startswith("v") and dst_reg not in vec_srcs:
+                vec_srcs.append(dst_reg)
             if not vec_srcs:
-                return True
+                return False
             return all(
                 _trace_x86_reg_trivial(fn_insns, preds, cur, r, w_ops, depth + 1, set(vis), check_start=False)
                 for r in vec_srcs
             )
-        # Lane-pack / extract / shuffle forwarding: MUST trace ALL source vector regs back to GPR/mem/zero!
+        # Lane-pack / extract / shuffle forwarding: MUST trace ALL source vector regs (incl. legacy 2-op implicit dst!)
         if lm in (
             "vpunpcklqdq", "punpcklqdq", "punpckhqdq", "vpunpckhqdq",
             "pshufd", "vpshufd", "movhlps", "vmovhlps", "movlhps", "vmovlhps",
         ):
             vec_srcs = [r for r in (_x86_reg_num(p) for p in src_parts) if r is not None]
+            if (not lm.startswith("v")) and lm != "pshufd" and dst_reg not in vec_srcs:
+                vec_srcs.append(dst_reg)
             if not vec_srcs:
                 return False
             if len(vec_srcs) == 1:
@@ -1246,9 +1251,10 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
         if not nat_loops:
             return
 
-        # Pass 1: Record ALL SIMD-written stack slots function-wide with exact byte intervals [disp, disp+w).
+        # Pass 1: Record ALL SIMD-written stack slots function-wide with exact byte intervals [disp, disp+w)
+        # keyed by address family (base, idx_reg, scale) so BOTH constant-disp and indexed slots get byte accuracy.
         fn_writes_by_slot: Dict[SlotKey, List[Tuple[int, int, str, str, int]]] = {}
-        fn_const_writes_by_base: Dict[str, List[Tuple[int, int, int, int, str, str, SlotKey]]] = {}
+        fn_interval_writes_by_fam: Dict[Tuple[str, str, int], List[Tuple[int, int, int, int, str, str, SlotKey]]] = {}
         fn_write_insns: List[Tuple[int, int, str, str, List[SlotKey]]] = []
         for idx, (a, mn, ops) in enumerate(fn_insns):
             if arch == "x86_64":
@@ -1257,8 +1263,9 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                     sl, w_bytes = w_res
                     fn_write_insns.append((idx, a, mn, ops, [sl]))
                     fn_writes_by_slot.setdefault(sl, []).append((idx, a, mn, ops, w_bytes))
-                    if not sl[2] and w_bytes > 0:
-                        fn_const_writes_by_base.setdefault(sl[0], []).append((sl[1], w_bytes, idx, a, mn, ops, sl))
+                    if w_bytes > 0:
+                        fam = (sl[0], sl[2], sl[3])
+                        fn_interval_writes_by_fam.setdefault(fam, []).append((sl[1], w_bytes, idx, a, mn, ops, sl))
             else:
                 w_arm = _extract_arm64_q_stack_write(mn, ops, allow_fp=uses_fp)
                 if w_arm is not None:
@@ -1266,38 +1273,42 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                     fn_write_insns.append((idx, a, mn, ops, sls))
                     for sl, w_bytes in w_arm:
                         fn_writes_by_slot.setdefault(sl, []).append((idx, a, mn, ops, w_bytes))
-                        if not sl[2] and w_bytes > 0:
-                            fn_const_writes_by_base.setdefault(sl[0], []).append((sl[1], w_bytes, idx, a, mn, ops, sl))
+                        if w_bytes > 0:
+                            fam = (sl[0], sl[2], sl[3])
+                            fn_interval_writes_by_fam.setdefault(fam, []).append((sl[1], w_bytes, idx, a, mn, ops, sl))
 
         if not fn_writes_by_slot:
             return
 
         # Pass 1b: Record non-SIMD pure stack stores (scalar kills) with exact byte intervals [disp, disp+w).
         fn_kills_by_slot: Dict[SlotKey, Set[int]] = {}
-        fn_const_kills_by_base: Dict[str, List[Tuple[int, int, int]]] = {}
+        fn_interval_kills_by_fam: Dict[Tuple[str, str, int], List[Tuple[int, int, int]]] = {}
         for idx, (_, mn, ops) in enumerate(fn_insns):
             if arch == "x86_64":
                 k_res = _extract_x86_scalar_stack_kill(mn, ops, allow_rbp=uses_fp)
                 if k_res is not None:
                     k_sl, k_bytes = k_res
                     fn_kills_by_slot.setdefault(k_sl, set()).add(idx)
-                    if not k_sl[2] and k_bytes > 0:
-                        fn_const_kills_by_base.setdefault(k_sl[0], []).append((k_sl[1], k_bytes, idx))
+                    if k_bytes > 0:
+                        fam = (k_sl[0], k_sl[2], k_sl[3])
+                        fn_interval_kills_by_fam.setdefault(fam, []).append((k_sl[1], k_bytes, idx))
             else:
                 k_arm = _extract_arm64_scalar_stack_kill(mn, ops, allow_fp=uses_fp)
                 if k_arm:
                     for k_sl, k_bytes in k_arm:
                         fn_kills_by_slot.setdefault(k_sl, set()).add(idx)
-                        if not k_sl[2] and k_bytes > 0:
-                            fn_const_kills_by_base.setdefault(k_sl[0], []).append((k_sl[1], k_bytes, idx))
+                        if k_bytes > 0:
+                            fam = (k_sl[0], k_sl[2], k_sl[3])
+                            fn_interval_kills_by_fam.setdefault(fam, []).append((k_sl[1], k_bytes, idx))
 
         def _has_overlapping_simd_write(r_sl: SlotKey, r_bytes: int) -> bool:
             if r_sl in fn_writes_by_slot:
                 return True
-            if (not r_sl[2]) and r_bytes > 0:
+            if r_bytes > 0:
                 r_lo = r_sl[1]
                 r_hi = r_lo + r_bytes
-                for w_disp, w_bytes, *_ in fn_const_writes_by_base.get(r_sl[0], ()):
+                fam = (r_sl[0], r_sl[2], r_sl[3])
+                for w_disp, w_bytes, *_ in fn_interval_writes_by_fam.get(fam, ()):
                     if r_lo < w_disp + w_bytes and w_disp < r_hi:
                         return True
             return False
@@ -1305,12 +1316,13 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
         def _reaching_simd_writes(r_idx: int, r_sl: SlotKey, r_bytes: int) -> List[Tuple[SlotKey, int, int, str, str]]:
             reached_by_widx: Dict[int, Tuple[SlotKey, int, int, str, str]] = {}
 
-            # 1. Exact byte-interval bitmask dataflow for constant-displacement slots
-            if (not r_sl[2]) and r_bytes > 0:
+            # 1. Exact byte-interval bitmask dataflow for all fixed-width slots (constant-disp AND indexed!)
+            if r_bytes > 0:
                 r_lo = r_sl[1]
                 r_hi = r_lo + r_bytes
+                fam = (r_sl[0], r_sl[2], r_sl[3])
                 w_map: Dict[int, Tuple[int, SlotKey, int, str, str]] = {}
-                for w_disp, w_bytes, w_idx, aw, mnw, opsw, w_sl in fn_const_writes_by_base.get(r_sl[0], ()):
+                for w_disp, w_bytes, w_idx, aw, mnw, opsw, w_sl in fn_interval_writes_by_fam.get(fam, ()):
                     wm = _interval_overlap_mask(w_disp, w_disp + w_bytes, r_lo, r_hi)
                     if wm:
                         if w_idx in w_map:
@@ -1320,7 +1332,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                             w_map[w_idx] = (wm, w_sl, aw, mnw, opsw)
                 if w_map:
                     k_map: Dict[int, int] = {}
-                    for k_disp, k_bytes, k_idx in fn_const_kills_by_base.get(r_sl[0], ()):
+                    for k_disp, k_bytes, k_idx in fn_interval_kills_by_fam.get(fam, ()):
                         km = _interval_overlap_mask(k_disp, k_disp + k_bytes, r_lo, r_hi)
                         if km:
                             k_map[k_idx] = k_map.get(k_idx, 0) | km
@@ -1346,11 +1358,11 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                                 if new_m & ~seen_mask.get(p_idx, 0):
                                     stk.append((p_idx, new_m))
 
-            # 2. Exact SlotKey fallback for indexed slots or variable-length SVE (w_bytes == 0 / r_bytes == 0)
+            # 2. Exact SlotKey fallback strictly for variable-length SVE slots (w_bytes == 0 / r_bytes == 0)
             exact_writes = [
                 (w_idx, aw, mnw, opsw)
                 for (w_idx, aw, mnw, opsw, w_bytes) in fn_writes_by_slot.get(r_sl, ())
-                if r_sl[2] or r_bytes <= 0 or w_bytes <= 0
+                if r_bytes <= 0 or w_bytes <= 0
             ]
             if exact_writes:
                 target_w = {w_idx: (r_sl, aw, mnw, opsw) for w_idx, aw, mnw, opsw in exact_writes}
@@ -2984,7 +2996,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "   8: f1000442              subs   x2, x2, #0x1\n"
                     "   c: 54ffffc1              b.ne   4 <neon_reloc_tailcall+0x4>\n"
                     "  10: d65f03c0              ret\n"
-                    "  20: 14000000              b      20 <neon_reloc_tailcall+0x20>\n"
+                    "  20: 14000001              b      24 <neon_reloc_tailcall+0x24>\n"
                     "\t\t\t20: R_AARCH64_JUMP26\tmemset\n"
                     "  24: 17fffff9              b      8 <neon_reloc_tailcall+0x8>\n"
                     "  2c: 3d8013f2              str    q18, [sp, #64]\n"
@@ -2993,6 +3005,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 if not detect_hot_loop_simd_spills_in_asm(arm64_reloc_tailcall_ool_spill_asm, "arm_reloc_bad.o", "arm64"):
                     raise RuntimeError("arm64_reloc_tailcall_ool_spill_asm (unresolved JUMP26 tail-call) failed open!")
+                # Verify fixture genuinely requires JUMP26 handling (without reloc, 0x20->0x24->0x8 breaks dominance!)
+                arm64_no_reloc_asm = arm64_reloc_tailcall_ool_spill_asm.replace("\t\t\t20: R_AARCH64_JUMP26\tmemset\n", "")
+                if detect_hot_loop_simd_spills_in_asm(arm64_no_reloc_asm, "arm_noreloc_check.o", "arm64"):
+                    raise RuntimeError("arm64_reloc_tailcall_ool_spill_asm did not exercise JUMP26 dominance restoration!")
                 # R4-P1-2: 1-byte scalar store only kills its 1 byte, NOT the remaining 7 bytes of an 8-byte broadcast!
                 partial_byte_kill_bcast_spill_asm = (
                     "0000000000000000 <kern_partial_kill>:\n"
@@ -3054,6 +3070,65 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 if detect_hot_loop_simd_spills_in_asm(gpr_punpcklqdq_clean_asm, "pack_ok.o", "x86_64"):
                     raise RuntimeError("gpr_punpcklqdq_clean_asm falsely flagged GPR pointer-pair pack!")
+                # R5-B1 P1-1: vmovddup (8B) and GFNI {1to8} (8B) catching upper-4B SIMD write [0x44,0x48)
+                vmovddup_upper_spill_asm = (
+                    "0000000000000000 <kern_vmovddup_upper>:\n"
+                    "   0: c5 f9 7e 44 24 44     vmovd  %xmm0,0x44(%rsp)\n"
+                    "  10: c5 fb 12 4c 24 40     vmovddup 0x40(%rsp),%xmm1\n"
+                    "  16: 48 ff c8              dec    %rax\n"
+                    "  19: 75 f5                 jne    10 <kern_vmovddup_upper+0x10>\n"
+                    "  1b: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(vmovddup_upper_spill_asm, "vmovddup_bad.o", "x86_64"):
+                    raise RuntimeError("vmovddup_upper_spill_asm (8B vmovddup vs [0x44,0x48)) failed open!")
+                gfni_bcast8_upper_spill_asm = (
+                    "0000000000000000 <kern_gfni_1to8_upper>:\n"
+                    "   0: c5 f9 7e 44 24 44     vmovd  %xmm0,0x44(%rsp)\n"
+                    "  10: 62 f3 fd 58 ce 4c 24 08 00 vgf2p8affineqb $0x0,0x40(%rsp){1to8},%zmm0,%zmm1\n"
+                    "  19: 48 ff c8              dec    %rax\n"
+                    "  1c: 75 f2                 jne    10 <kern_gfni_1to8_upper+0x10>\n"
+                    "  1e: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(gfni_bcast8_upper_spill_asm, "gfni_1to8_bad.o", "x86_64"):
+                    raise RuntimeError("gfni_bcast8_upper_spill_asm (GFNI {1to8}=8B vs [0x44,0x48)) failed open!")
+                # R5-B1 P1-2: Indexed slot 1-byte scalar overwrite must NOT kill remaining 7 bytes of 8B broadcast!
+                indexed_partial_kill_spill_asm = (
+                    "0000000000000000 <kern_idx_partial_kill>:\n"
+                    "   0: c5 fd 7f 44 14 40     vmovdqa %ymm0,0x40(%rsp,%rdx,1)\n"
+                    "   6: c6 44 14 40 00        movb   $0x0,0x40(%rsp,%rdx,1)\n"
+                    "  10: c4 e2 7d 59 4c 14 40  vpbroadcastq 0x40(%rsp,%rdx,1),%ymm1\n"
+                    "  17: 48 ff c8              dec    %rax\n"
+                    "  1a: 75 f4                 jne    10 <kern_idx_partial_kill+0x10>\n"
+                    "  1c: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(indexed_partial_kill_spill_asm, "idx_pkill_bad.o", "x86_64"):
+                    raise RuntimeError("indexed_partial_kill_spill_asm (indexed 1B kill masking 8B bcast) failed open!")
+                # R5-B1 P1-3: Legacy 2-operand pinsrw / punpcklqdq must trace implicit destination vector input!
+                legacy_pinsrw_spill_asm = (
+                    "0000000000000000 <kern_legacy_pinsrw>:\n"
+                    "   0: c4 e3 e9 ce c0 00     vgf2p8affineqb $0x0,%xmm0,%xmm2,%xmm0\n"
+                    "   6: 66 0f c4 c0 07        pinsrw $0x7,%eax,%xmm0\n"
+                    "   b: 66 0f 7f 44 24 40     movdqa %xmm0,0x40(%rsp)\n"
+                    "  11: 48 8b 44 24 40        mov    0x40(%rsp),%rax\n"
+                    "  16: 48 ff c9              dec    %rcx\n"
+                    "  19: 75 f6                 jne    11 <kern_legacy_pinsrw+0x11>\n"
+                    "  1b: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(legacy_pinsrw_spill_asm, "pinsrw_bad.o", "x86_64"):
+                    raise RuntimeError("legacy_pinsrw_spill_asm (2-op pinsrw implicit dst) failed open!")
+                legacy_punpcklqdq_spill_asm = (
+                    "0000000000000000 <kern_legacy_punpck>:\n"
+                    "   0: c4 e3 e9 ce c0 00     vgf2p8affineqb $0x0,%xmm0,%xmm2,%xmm0\n"
+                    "   6: 66 48 0f 6e c8        movq   %rax,%xmm1\n"
+                    "   b: 66 0f 6c c1           punpcklqdq %xmm1,%xmm0\n"
+                    "   f: 66 0f 7f 44 24 40     movdqa %xmm0,0x40(%rsp)\n"
+                    "  15: 48 8b 44 24 40        mov    0x40(%rsp),%rax\n"
+                    "  1a: 48 ff c9              dec    %rcx\n"
+                    "  1d: 75 f6                 jne    15 <kern_legacy_punpck+0x15>\n"
+                    "  1f: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(legacy_punpcklqdq_spill_asm, "punpck_bad.o", "x86_64"):
+                    raise RuntimeError("legacy_punpcklqdq_spill_asm (2-op punpcklqdq implicit dst) failed open!")
 
                 bad_hdr.write_text("\n".join(f"SERVAL_API void SERVAL_CALL {s}(void);" for s in (live_hdr[:-1] + ["serval_stream_v2_encoder_create"])))
                 _expect_rt_err("legacy_v2_export", lambda: parse_header_c_exports(bad_hdr))

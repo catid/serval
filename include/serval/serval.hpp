@@ -475,7 +475,7 @@ public:
 
     Decoder& operator=(Decoder&& other) noexcept {
         if (this != &other && !is_in_callback() && !other.is_in_callback()) {
-            destroy();
+            destroy_unchecked();
             arena_ = std::move(other.arena_);
             borrowed_ws_ = std::exchange(other.borrowed_ws_, std::span<std::byte>{});
             handle_ = std::exchange(other.handle_, nullptr);
@@ -489,7 +489,7 @@ public:
             g->destroyed = true;
         }
         active_guard_ = nullptr;
-        destroy();
+        destroy_unchecked();
     }
 
     [[nodiscard]] static Status create(const StreamParams& params,
@@ -503,7 +503,7 @@ public:
         if (is_in_callback()) {
             return SERVAL_INVALID;
         }
-        destroy();
+        destroy_unchecked();
         Plan pl{};
         const Status pst = serval_plan(&params, limits, &pl);
         if (pst != SERVAL_OK) {
@@ -530,7 +530,7 @@ public:
         if (is_in_callback()) {
             return SERVAL_INVALID;
         }
-        destroy();
+        destroy_unchecked();
         status_ = serval_decoder_create(&params, limits, workspace.data(), workspace.size(), &handle_);
         if (status_ == SERVAL_OK) {
             borrowed_ws_ = workspace;
@@ -539,13 +539,10 @@ public:
     }
 
     void destroy() noexcept {
-        if (handle_ != nullptr) {
-            serval_decoder_destroy(handle_);
-            handle_ = nullptr;
+        if (arena_.data() == nullptr && is_in_callback()) {
+            return;
         }
-        borrowed_ws_ = std::span<std::byte>{};
-        arena_.release();
-        status_ = SERVAL_INVALID;
+        destroy_unchecked();
     }
 
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
@@ -665,6 +662,16 @@ private:
             }
         }
     };
+
+    void destroy_unchecked() noexcept {
+        if (handle_ != nullptr) {
+            serval_decoder_destroy(handle_);
+            handle_ = nullptr;
+        }
+        borrowed_ws_ = std::span<std::byte>{};
+        arena_.release();
+        status_ = SERVAL_INVALID;
+    }
 
     [[nodiscard]] bool is_in_callback_fast() const noexcept {
         return arena_.in_callback() || active_depth_ > 0u;

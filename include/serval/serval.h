@@ -15,10 +15,11 @@
  *      SERVAL_DEPENDENT, SERVAL_EXPIRED) indicates that an input packet WAS accepted/processed
  *      and MUST NOT be retried. SERVAL_DRAIN and SERVAL_EMPTY guarantee non-consumption /
  *      non-emission; other negative statuses indicate an error and non-consumption except
- *      General-mode deferred-repair replay SERVAL_INCONSISTENT, where the triggering source
- *      or repair was committed before a previously deferred repair failed replay (retrying
- *      that item may return SERVAL_DUPLICATE, SERVAL_INCONSISTENT, or SERVAL_DRAIN depending
- *      on remaining deferred repairs or pending deliveries).
+ *      General-mode deferred-repair replay SERVAL_INCONSISTENT, which can occur either before
+ *      (pre-commit) or after (post-commit) committing the triggering source or repair when a
+ *      previously deferred repair fails replay — the triggering item may already have been
+ *      committed (retrying it may return SERVAL_DUPLICATE, SERVAL_INCONSISTENT, SERVAL_DRAIN,
+ *      or ingest it if pre-commit).
  *   2. Backpressure & Callback Delivery: When serval_decoder_limits_t::on_recovered is non-NULL,
  *      solved packets are popped into internal callback-scratch memory and delivered synchronously
  *      to `on_recovered` so SERVAL_DRAIN never occurs. `payload` is borrowed scratch memory valid
@@ -410,9 +411,10 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
  * Ingest a self-describing repair packet `wire[0..bytes)`.
  * Returns >= 0 (SERVAL_OK / DEFERRED / DUPLICATE / DEPENDENT / EXPIRED) if consumed, or < 0
  * (including SERVAL_DRAIN when pending deliveries must be drained first) on error / non-consumption
- * (except General-mode deferred-repair replay SERVAL_INCONSISTENT, where the triggering repair was
- * committed before a previously deferred repair failed replay; retrying it may return
- * SERVAL_DUPLICATE, SERVAL_INCONSISTENT, or SERVAL_DRAIN depending on decoder state).
+ * (except General-mode deferred-repair replay SERVAL_INCONSISTENT, which can occur either
+ * pre-commit or post-commit when a previously deferred repair fails replay, so the triggering
+ * repair may already have been committed; retrying it may return SERVAL_DUPLICATE,
+ * SERVAL_INCONSISTENT, SERVAL_DRAIN, or ingest it if pre-commit).
  */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
     serval_decoder_t *dec,
@@ -425,9 +427,10 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
  * the exact prefix count (`0..count`) of repairs returning a nonnegative status (>= 0) in
  * `*out_consumed`. The failing item at `repairs[*out_consumed]` is excluded from `*out_consumed`
  * and remains unconsumed except for General-mode deferred-repair replay SERVAL_INCONSISTENT,
- * where that triggering repair was committed before a previously deferred repair failed replay
- * (retrying it may return SERVAL_DUPLICATE, SERVAL_INCONSISTENT, or SERVAL_DRAIN depending on
- * remaining deferred repairs or pending deliveries).
+ * which can occur either pre-commit or post-commit when a previously deferred repair fails replay:
+ * both cases leave `repairs[*out_consumed]` outside `*out_consumed`, and that triggering repair
+ * may already have been committed (retrying it may return SERVAL_DUPLICATE, SERVAL_INCONSISTENT,
+ * SERVAL_DRAIN, or ingest it if pre-commit).
  */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair_batch(
     serval_decoder_t *dec,
