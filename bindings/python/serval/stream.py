@@ -304,10 +304,15 @@ class ServalError(RuntimeError):
         code: int,
         required_bytes: Optional[int] = None,
         done: Optional[int] = None,
+        *,
+        frames: tuple[Frame, ...] = (),
+        outcomes: tuple[Outcome, ...] = (),
     ) -> None:
         self.code = int(code)
         self.required_bytes = required_bytes
         self.done = done
+        self.frames = frames
+        self.outcomes = outcomes
         try:
             self.status: Optional[Status] = Status(self.code)
         except ValueError:
@@ -590,10 +595,16 @@ class Encoder:
                     Frame(int(cframes[i].end), int(cframes[i].bytes), int(cframes[i].flags))
                     for i in range(done_val)
                 ]
+                req_bytes: Optional[int] = None
+                if rc == Status.SIZE and done_val < count:
+                    need_b = int(cframes[done_val].bytes)
+                    if need_b > 0:
+                        req_bytes = need_b
         finally:
             for p in reversed(pins):
                 p.release()
-        _check(rc, done=done_val)
+        if rc != Status.OK:
+            raise ServalError(rc, required_bytes=req_bytes, done=done_val, frames=tuple(out))
         return out
 
 
@@ -687,7 +698,7 @@ class Decoder:
             for p in reversed(pins):
                 p.release()
         if rc < 0:
-            raise ServalError(rc, done=done_val)
+            raise ServalError(rc, done=done_val, outcomes=tuple(out))
         return out
 
     def peek_recovered(self) -> Optional[Packet]:

@@ -11,7 +11,7 @@
 //   - Wire repair (exact 67 B):
 //       [0..1]   2 B BE compact header: 0x8000 | ((repair_ord & 0x7F) << 8) | ((newest_seq + 1) & 0xFF)
 //       [2..65] 64 B GF(2^32) shifted-Cauchy body: sum c32[(x_r ^ y_s) & 127] * body(s)
-//       [66]     1 B GF(2^8) flag marker: XOR_{flag(s)==1} invAES(0x80 ^ x_r ^ y_s)
+//       [66]     1 B GF(2^8) flag marker: XOR_{flag(s)==1} invGF8_0x11D(0x80 ^ x_r ^ y_s)
 //   - Joint transactional GF(2^32) body + 8-eq GF(2) flag RREF preflight (contradictions,
 //     0x01 padding validation, and capacity checked BEFORE committing either system).
 //   - Continuous 128-repair used-label horizon across moving and frozen windows (never silently
@@ -123,8 +123,11 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
 
 [[nodiscard]] T32DecStats t32_decoder_stats(const T32Decoder* dec) noexcept;
 
-// Existentially project any active variable strictly older than ring horizon (`seq < high_end - ring_cap`)
-// out of BOTH the GF(2^32) body RREF and the GF(2) flag RREF, returning projected count.
+// Unwraps 8-bit `end_lo8` relative to `opts.source_id` before any packet is observed
+// (`newest_seq in [source_id .. source_id + 127]`) and within `[-127, +128]` of `high_end`
+// once anchored. Late-joining at `seq >= 128` or across an outage `> 128` packets requires
+// re-anchoring via `t32_decoder_add_source` (or calling `t32_decoder_add_repair` with
+// explicit 64-bit `newest_seq`).
 [[nodiscard]] serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
                                                           const uint8_t* wire_data,
                                                           size_t wire_bytes) noexcept;
@@ -134,6 +137,8 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t t32_decoder_flush(T32Decoder* dec) noexcept;
 
+// Existentially project any active variable strictly older than ring horizon (`seq < high_end - ring_cap`)
+// out of BOTH the GF(2^32) body RREF and the GF(2) flag RREF, returning projected count.
 [[nodiscard]] uint32_t t32_decoder_project_expired(T32Decoder* dec) noexcept;
 
 }  // namespace serval::v2::stream

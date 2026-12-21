@@ -178,6 +178,99 @@ void test_cpp_raii_priority_and_borrowed_workspace() {
 
 }  // namespace
 
+
+void test_cpp_raii_reentrancy_self_move_and_zero_byte_priority() {
+    // 1. Self-move, repeated peek_recovered, and 0-byte Priority metadata preservation
+    {
+        serval::StreamParams params{};
+        params.window_packets = 32u;
+        params.max_packet_bytes = 256u;
+        params.mode = SERVAL_MODE_PRIORITY;
+
+        serval::Encoder enc(params);
+        serval::Decoder dec(params);
+        CHECK(enc && dec);
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wself-move"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wself-move"
+#endif
+        enc = std::move(enc);
+        dec = std::move(dec);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+        CHECK(enc && dec);
+
+        CHECK(enc.add_source(std::span<const uint8_t>{}, SERVAL_MED) == SERVAL_OK);
+        uint8_t wire[512]{};
+        const auto frame = enc.try_emit_repair(wire);
+        CHECK(frame.has_value());
+        CHECK(dec.add_repair({wire, frame->bytes}) == SERVAL_OK);
+
+        const auto p1 = dec.peek();
+        const auto p2 = dec.peek();
+        CHECK(p1.has_value() && p2.has_value());
+        CHECK(p1->seq == 0u && p1->bytes == 0u && p1->priority == SERVAL_MED);
+        CHECK(p2->seq == p1->seq && p2->bytes == p1->bytes && p2->priority == p1->priority);
+
+        const auto popped = dec.pop(std::span<uint8_t>{});
+        CHECK(popped.has_value() && popped->seq == 0u && popped->bytes == 0u && popped->priority == SERVAL_MED);
+        CHECK(!dec.peek().has_value());
+    }
+
+    // 2. bind_recovered_callback + reentrant add_repair/reset rejection + deferred Decoder::destroy()
+    {
+        serval::StreamParams params{};
+        params.window_packets = 32u;
+        params.max_packet_bytes = 128u;
+        serval::Encoder enc(params);
+        CHECK(enc);
+
+        const uint8_t msg[16] = "reentrant-raii!";
+        CHECK(enc.add_source(msg) == SERVAL_OK);
+        uint8_t wire[256]{};
+        const auto frame = enc.try_emit_repair(wire);
+        CHECK(frame.has_value());
+
+        struct ReentrantHandler {
+            serval::Decoder* dec = nullptr;
+            const uint8_t* wire_ptr = nullptr;
+            size_t wire_len = 0u;
+            uint32_t fired = 0u;
+            serval::Status nested_repair = SERVAL_OK;
+            serval::Status nested_reset = SERVAL_OK;
+
+            void operator()(serval::Packet pkt, std::span<const uint8_t> payload) noexcept {
+                ++fired;
+                CHECK(pkt.seq == 0u && payload.size() == 16u);
+                nested_repair = dec->add_repair({wire_ptr, wire_len});
+                nested_reset = dec->reset(99u);
+                dec->destroy();
+            }
+        } handler;
+
+        serval::DecoderLimits lim{};
+        serval::bind_recovered_callback(lim, handler);
+        serval::Decoder dec(params, lim);
+        CHECK(dec);
+        handler.dec = &dec;
+        handler.wire_ptr = wire;
+        handler.wire_len = frame->bytes;
+
+        CHECK(dec.add_repair({wire, frame->bytes}) == SERVAL_INVALID);
+        CHECK(handler.fired == 1u);
+        CHECK(handler.nested_repair == SERVAL_INVALID);
+        CHECK(handler.nested_reset == SERVAL_INVALID);
+        CHECK(!static_cast<bool>(dec));
+    }
+}
+
 int main() {
     CHECK(serval::version() != nullptr && serval::version()[0] != 0);
     CHECK(serval::isa_supported(SERVAL_SCALAR));
@@ -186,6 +279,7 @@ int main() {
 
     test_cpp_raii_general_move_zero_byte_and_batch();
     test_cpp_raii_priority_and_borrowed_workspace();
+    test_cpp_raii_reentrancy_self_move_and_zero_byte_priority();
 
     std::printf("ALL HEADER & C++20 RAII TESTS PASSED!\n");
     return 0;

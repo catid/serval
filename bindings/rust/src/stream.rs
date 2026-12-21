@@ -208,7 +208,7 @@ impl Error {
         Self::from_status_with_done(st, None, Some(done))
     }
 
-    fn from_status_with_done(
+    pub(crate) fn from_status_with_done(
         st: ffi::serval_status_t,
         required: Option<usize>,
         done: Option<usize>,
@@ -584,13 +584,14 @@ impl Encoder {
     }
 
     /// Emit up to `dst_slices.len()` self-describing repair packets into scatter-gather buffers
-    /// without hot-path heap allocation for batches `<= 64`.
+    /// with zero hot-path heap allocation across all batch sizes.
     pub fn emit_repair_batch(
         &mut self,
         dst_slices: &mut [&mut [u8]],
         mut out_frames: Option<&mut [Frame]>,
         request: Request,
     ) -> Result<usize> {
+        const CHUNK: usize = 64;
         let count = dst_slices.len();
         if let Some(ref frames) = out_frames {
             if frames.len() < count {
@@ -601,66 +602,80 @@ impl Encoder {
             return Ok(0);
         }
         let raw_req = request.to_raw();
-        let fptr = match out_frames {
-            Some(ref mut frames) => frames.as_mut_ptr().cast::<ffi::serval_frame_t>(),
-            None => core::ptr::null_mut(),
-        };
-        let mut emitted = 0usize;
+        let mut total_emitted = 0usize;
+        let mut stack_spans = [ffi::serval_mut_span_t {
+            data: core::ptr::null_mut(),
+            bytes: 0,
+        }; CHUNK];
+        let mut stack_frames = [ffi::serval_frame_t {
+            end: 0,
+            bytes: 0,
+            flags: 0,
+        }; CHUNK];
+        let mut sentinel_byte = 0u8;
 
-        let st = if count <= 64 {
-            let mut stack_spans = [ffi::serval_mut_span_t {
-                data: core::ptr::null_mut(),
-                bytes: 0,
-            }; 64];
-            for (i, sl) in dst_slices.iter_mut().enumerate() {
+        let mut base = 0usize;
+        while base < count {
+            let chunk = (count - base).min(CHUNK);
+            for i in 0..chunk {
+                let sl = &mut dst_slices[base + i];
                 stack_spans[i] = ffi::serval_mut_span_t {
                     data: if sl.is_empty() {
-                        core::ptr::null_mut()
+                        &mut sentinel_byte as *mut u8
                     } else {
                         sl.as_mut_ptr()
                     },
                     bytes: sl.len(),
                 };
             }
-            unsafe {
+            let fptr = match out_frames {
+                Some(ref mut frames) => unsafe {
+                    frames.as_mut_ptr().add(base).cast::<ffi::serval_frame_t>()
+                },
+                None => {
+                    stack_frames[..chunk].fill(ffi::serval_frame_t {
+                        end: 0,
+                        bytes: 0,
+                        flags: 0,
+                    });
+                    stack_frames.as_mut_ptr()
+                }
+            };
+            let mut chunk_emitted = 0usize;
+            let st = unsafe {
                 ffi::serval_encoder_emit_repair_batch(
                     self.handle.as_ptr(),
                     &raw_req,
                     stack_spans.as_ptr(),
-                    count,
+                    chunk,
                     fptr,
-                    &mut emitted,
+                    &mut chunk_emitted,
                 )
+            };
+            total_emitted += chunk_emitted;
+            if st == ffi::SERVAL_OK {
+                base += chunk;
+                continue;
             }
-        } else {
-            let mut heap_spans = Vec::with_capacity(count);
-            for sl in dst_slices.iter_mut() {
-                heap_spans.push(ffi::serval_mut_span_t {
-                    data: if sl.is_empty() {
-                        core::ptr::null_mut()
-                    } else {
-                        sl.as_mut_ptr()
-                    },
-                    bytes: sl.len(),
-                });
+            if st == ffi::SERVAL_EMPTY && total_emitted == 0 {
+                return Ok(0);
             }
-            unsafe {
-                ffi::serval_encoder_emit_repair_batch(
-                    self.handle.as_ptr(),
-                    &raw_req,
-                    heap_spans.as_ptr(),
-                    count,
-                    fptr,
-                    &mut emitted,
-                )
-            }
-        };
-
-        match st {
-            ffi::SERVAL_OK => Ok(emitted),
-            ffi::SERVAL_EMPTY if emitted == 0 => Ok(0),
-            other => Err(Error::from_batch_status(other, emitted)),
+            let req = if st == ffi::SERVAL_SIZE && chunk_emitted < chunk {
+                let req_b = match out_frames {
+                    Some(ref frames) => frames[base + chunk_emitted].bytes,
+                    None => stack_frames[chunk_emitted].bytes,
+                };
+                if req_b > 0 {
+                    Some(req_b as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            return Err(Error::from_status_with_done(st, req, Some(total_emitted)));
         }
+        Ok(total_emitted)
     }
 }
 
@@ -758,14 +773,16 @@ impl Decoder {
         map_outcome(st)
     }
 
-    /// Ingest up to `repairs.len()` self-describing repair slices without hot-path heap allocation
-    /// for batches `<= 64`. On negative status (e.g. `ErrorKind::Drain`), returns `Err(e)` with
-    /// `e.batch_done() == Some(consumed)`.
+    /// Ingest up to `repairs.len()` self-describing repair slices with zero hot-path heap allocation
+    /// across all batch sizes (chunked in 256-repair windows so Schechter `e <= 256` pure-Cauchy
+    /// bursts execute in a single C batch call). On negative status (e.g. `ErrorKind::Drain`),
+    /// returns `Err(e)` with `e.batch_done() == Some(consumed)`.
     pub fn add_repair_batch(
         &mut self,
         repairs: &[&[u8]],
         mut out_outcomes: Option<&mut [Outcome]>,
     ) -> Result<usize> {
+        const CHUNK: usize = 256;
         let count = repairs.len();
         if let Some(ref outs) = out_outcomes {
             if outs.len() < count {
@@ -775,15 +792,18 @@ impl Decoder {
         if count == 0 {
             return Ok(0);
         }
-        let mut consumed = 0usize;
+        let mut total_consumed = 0usize;
+        let mut stack_spans = [ffi::serval_span_t {
+            data: core::ptr::null(),
+            bytes: 0,
+        }; CHUNK];
+        let mut stack_sts = [ffi::SERVAL_INVALID; CHUNK];
 
-        if count <= 64 {
-            let mut stack_spans = [ffi::serval_span_t {
-                data: core::ptr::null(),
-                bytes: 0,
-            }; 64];
-            let mut stack_sts = [ffi::SERVAL_INVALID; 64];
-            for (i, sl) in repairs.iter().enumerate() {
+        let mut base = 0usize;
+        while base < count {
+            let chunk = (count - base).min(CHUNK);
+            for i in 0..chunk {
+                let sl = repairs[base + i];
                 stack_spans[i] = ffi::serval_span_t {
                     data: if sl.is_empty() {
                         core::ptr::null()
@@ -794,71 +814,34 @@ impl Decoder {
                 };
             }
             let st_ptr = if out_outcomes.is_some() {
+                stack_sts[..chunk].fill(ffi::SERVAL_INVALID);
                 stack_sts.as_mut_ptr()
             } else {
                 core::ptr::null_mut()
             };
+            let mut chunk_consumed = 0usize;
             let st = unsafe {
                 ffi::serval_decoder_add_repair_batch(
                     self.handle.as_ptr(),
                     stack_spans.as_ptr(),
-                    count,
+                    chunk,
                     st_ptr,
-                    &mut consumed,
+                    &mut chunk_consumed,
                 )
             };
             if let Some(ref mut outs) = out_outcomes {
-                for i in 0..consumed {
-                    outs[i] = map_outcome(stack_sts[i])?;
+                for i in 0..chunk_consumed {
+                    outs[base + i] = map_outcome(stack_sts[i])?;
                 }
             }
+            total_consumed += chunk_consumed;
             if st == ffi::SERVAL_OK {
-                Ok(consumed)
-            } else {
-                Err(Error::from_batch_status(st, consumed))
+                base += chunk;
+                continue;
             }
-        } else {
-            let mut heap_spans = Vec::with_capacity(count);
-            for sl in repairs.iter() {
-                heap_spans.push(ffi::serval_span_t {
-                    data: if sl.is_empty() {
-                        core::ptr::null()
-                    } else {
-                        sl.as_ptr()
-                    },
-                    bytes: sl.len(),
-                });
-            }
-            let mut heap_sts = if out_outcomes.is_some() {
-                vec![ffi::SERVAL_INVALID; count]
-            } else {
-                Vec::new()
-            };
-            let st_ptr = if out_outcomes.is_some() {
-                heap_sts.as_mut_ptr()
-            } else {
-                core::ptr::null_mut()
-            };
-            let st = unsafe {
-                ffi::serval_decoder_add_repair_batch(
-                    self.handle.as_ptr(),
-                    heap_spans.as_ptr(),
-                    count,
-                    st_ptr,
-                    &mut consumed,
-                )
-            };
-            if let Some(ref mut outs) = out_outcomes {
-                for i in 0..consumed {
-                    outs[i] = map_outcome(heap_sts[i])?;
-                }
-            }
-            if st == ffi::SERVAL_OK {
-                Ok(consumed)
-            } else {
-                Err(Error::from_batch_status(st, consumed))
-            }
+            return Err(Error::from_batch_status(st, total_consumed));
         }
+        Ok(total_consumed)
     }
 
     pub fn peek_recovered(&self) -> Result<Option<Packet>> {

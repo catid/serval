@@ -7,18 +7,57 @@ package serval
 import "C"
 
 import (
+	"math"
 	"runtime"
 	"sync"
 	"unsafe"
 )
 
 const (
-	encBatchChunk = 64
-	decBatchChunk = 256
+	encBatchChunk      = 64
+	decBatchChunkFast  = 256
+	decBatchChunkLarge = 64
+	decLargeSlotThresh = 2048
 )
 
 func alignUp64(n int) int {
 	return (n + 63) &^ 63
+}
+
+func alignUp64Checked(n uint64) (uint64, bool) {
+	if n > uint64(math.MaxInt)-63 {
+		return 0, false
+	}
+	return (n + 63) &^ 63, true
+}
+
+func checkedBatchLayout(capN int, slot int, meta1Size uintptr, meta2Size uintptr) (int, int, int, bool) {
+	if capN <= 0 || slot <= 0 {
+		return 0, 0, 0, false
+	}
+	uCap := uint64(capN)
+	uSlot := uint64(slot)
+	m1 := uCap * uint64(meta1Size)
+	off2, ok := alignUp64Checked(m1)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	m2 := uCap * uint64(meta2Size)
+	if off2 > uint64(math.MaxInt)-m2 {
+		return 0, 0, 0, false
+	}
+	offPay, ok := alignUp64Checked(off2 + m2)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	if uSlot > (uint64(math.MaxInt)-offPay)/uCap {
+		return 0, 0, 0, false
+	}
+	total, ok := alignUp64Checked(offPay + uCap*uSlot)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	return int(off2), int(offPay), int(total), true
 }
 
 type encoderInner struct {
@@ -39,33 +78,33 @@ type encoderInner struct {
 	cPayloads *C.uint8_t
 }
 
-func (in *encoderInner) ensureBatch(count int) bool {
-	if count <= in.batchCap {
-		return true
+func (in *encoderInner) initBatchArena() bool {
+	slot64, ok := alignUp64Checked(uint64(in.maxRepair))
+	if !ok {
+		return false
 	}
-	slot := alignUp64(in.maxRepair)
+	slot := int(slot64)
 	if slot < 64 {
 		slot = 64
 	}
 	capN := encBatchChunk
-	if count > capN {
-		capN = count
+	offFrames, offPayloads, total, ok := checkedBatchLayout(
+		capN,
+		slot,
+		unsafe.Sizeof(C.serval_mut_span_t{}),
+		unsafe.Sizeof(C.serval_frame_t{}),
+	)
+	if !ok {
+		return false
 	}
-	offSpans := 0
-	offFrames := alignUp64(offSpans + capN*int(unsafe.Sizeof(C.serval_mut_span_t{})))
-	offPayloads := alignUp64(offFrames + capN*int(unsafe.Sizeof(C.serval_frame_t{})))
-	total := alignUp64(offPayloads + capN*slot)
 	mem := C.serval_go_aligned_alloc(C.SERVAL_ALIGNMENT_BYTES, C.size_t(total))
 	if mem == nil {
 		return false
 	}
-	if in.batchMem != nil {
-		C.serval_go_aligned_free(in.batchMem)
-	}
 	in.batchMem = mem
 	in.batchCap = capN
 	in.batchSlot = slot
-	in.cMutSpans = (*C.serval_mut_span_t)(unsafe.Add(mem, offSpans))
+	in.cMutSpans = (*C.serval_mut_span_t)(mem)
 	in.cFrames = (*C.serval_frame_t)(unsafe.Add(mem, offFrames))
 	in.cPayloads = (*C.uint8_t)(unsafe.Add(mem, offPayloads))
 	return true
@@ -136,6 +175,11 @@ func NewEncoderWithISA(params StreamParams, isa ISA) (*Encoder, error) {
 		reqScrat:  (*C.serval_request_t)(unsafe.Add(ws, scOff+64)),
 		seqScrat:  (*C.uint64_t)(unsafe.Add(ws, scOff+128)),
 		szScrat:   (*C.size_t)(unsafe.Add(ws, scOff+192)),
+	}
+	if !in.initBatchArena() {
+		C.serval_encoder_destroy(h)
+		C.serval_go_aligned_free(ws)
+		return nil, ErrNoMemory
 	}
 	runtime.SetFinalizer(in, (*encoderInner).close)
 	return &Encoder{inner: in}, nil
@@ -254,13 +298,9 @@ func (e *Encoder) EmitRepairBatch(dsts [][]byte, frames []Frame, request Request
 		in.mu.Unlock()
 		return 0, ErrInvalid
 	}
-	want := len(dsts)
-	if want > encBatchChunk {
-		want = encBatchChunk
-	}
-	if !in.ensureBatch(want) {
+	if in.batchMem == nil || in.batchCap <= 0 {
 		in.mu.Unlock()
-		return 0, ErrNoMemory
+		return 0, ErrInvalid
 	}
 	var reqPtr *C.serval_request_t
 	if request != (Request{}) {
@@ -342,42 +382,36 @@ type decoderInner struct {
 	cPayloads *C.uint8_t
 }
 
-func (in *decoderInner) ensureBatch(count int, maxLen int) bool {
-	slot := alignUp64(in.maxRepair)
-	if alignUp64(maxLen) > slot {
-		slot = alignUp64(maxLen)
+func (in *decoderInner) initBatchArena() bool {
+	slot64, ok := alignUp64Checked(uint64(in.maxRepair))
+	if !ok {
+		return false
 	}
+	slot := int(slot64)
 	if slot < 64 {
 		slot = 64
 	}
-	if count <= in.batchCap && slot <= in.batchSlot {
-		return true
+	capN := decBatchChunkFast
+	if in.maxRepair > decLargeSlotThresh {
+		capN = decBatchChunkLarge
 	}
-	capN := in.batchCap
-	if capN < 64 {
-		capN = 64
+	offSts, offPayloads, total, ok := checkedBatchLayout(
+		capN,
+		slot,
+		unsafe.Sizeof(C.serval_span_t{}),
+		unsafe.Sizeof(C.serval_status_t(0)),
+	)
+	if !ok {
+		return false
 	}
-	if count > capN {
-		capN = count
-	}
-	if slot < in.batchSlot {
-		slot = in.batchSlot
-	}
-	offSpans := 0
-	offSts := alignUp64(offSpans + capN*int(unsafe.Sizeof(C.serval_span_t{})))
-	offPayloads := alignUp64(offSts + capN*int(unsafe.Sizeof(C.serval_status_t(0))))
-	total := alignUp64(offPayloads + capN*slot)
 	mem := C.serval_go_aligned_alloc(C.SERVAL_ALIGNMENT_BYTES, C.size_t(total))
 	if mem == nil {
 		return false
 	}
-	if in.batchMem != nil {
-		C.serval_go_aligned_free(in.batchMem)
-	}
 	in.batchMem = mem
 	in.batchCap = capN
 	in.batchSlot = slot
-	in.cSpans = (*C.serval_span_t)(unsafe.Add(mem, offSpans))
+	in.cSpans = (*C.serval_span_t)(mem)
 	in.cStatuses = (*C.serval_status_t)(unsafe.Add(mem, offSts))
 	in.cPayloads = (*C.uint8_t)(unsafe.Add(mem, offPayloads))
 	return true
@@ -455,6 +489,11 @@ func NewDecoder(params StreamParams, limits *DecoderLimits) (*Decoder, error) {
 		pktScrat:  (*C.serval_packet_t)(unsafe.Add(ws, scOff)),
 		stScrat:   (*C.serval_stats_t)(unsafe.Add(ws, scOff+64)),
 		szScrat:   (*C.size_t)(unsafe.Add(ws, scOff+128)),
+	}
+	if !in.initBatchArena() {
+		C.serval_decoder_destroy(h)
+		C.serval_go_aligned_free(ws)
+		return nil, ErrNoMemory
 	}
 	runtime.SetFinalizer(in, (*decoderInner).close)
 	return &Decoder{inner: in}, nil
@@ -553,26 +592,31 @@ func (d *Decoder) AddRepairBatch(repairs [][]byte, outcomes []Outcome) (int, err
 		return 0, ErrInvalid
 	}
 
+	if in.batchMem == nil || in.batchCap <= 0 {
+		in.mu.Unlock()
+		return 0, ErrInvalid
+	}
+	spans := unsafe.Slice(in.cSpans, in.batchCap)
+	sts := unsafe.Slice(in.cStatuses, in.batchCap)
+	var stPtr *C.serval_status_t
+	if len(outcomes) > 0 {
+		stPtr = in.cStatuses
+	}
+
 	total := 0
-	for base := 0; base < len(repairs); base += decBatchChunk {
+	for base := 0; base < len(repairs); {
 		chunk := len(repairs) - base
-		if chunk > decBatchChunk {
-			chunk = decBatchChunk
+		if chunk > in.batchCap {
+			chunk = in.batchCap
 		}
-		maxLen := 0
-		for k := 0; k < chunk; k++ {
-			if len(repairs[base+k]) > maxLen {
-				maxLen = len(repairs[base+k])
-			}
-		}
-		if !in.ensureBatch(chunk, maxLen) {
-			in.mu.Unlock()
-			return total, ErrNoMemory
-		}
-		spans := unsafe.Slice(in.cSpans, in.batchCap)
-		sts := unsafe.Slice(in.cStatuses, in.batchCap)
+		oversizedIdx := -1
 		for k := 0; k < chunk; k++ {
 			w := repairs[base+k]
+			if len(w) > in.maxRepair {
+				oversizedIdx = k
+				chunk = k
+				break
+			}
 			if len(w) == 0 {
 				spans[k] = C.serval_span_t{data: nil, bytes: 0}
 			} else {
@@ -585,30 +629,34 @@ func (d *Decoder) AddRepairBatch(repairs [][]byte, outcomes []Outcome) (int, err
 			}
 			sts[k] = C.SERVAL_INVALID
 		}
-		var stPtr *C.serval_status_t
-		if len(outcomes) > 0 {
-			stPtr = in.cStatuses
-		}
-		*in.szScrat = 0
-		st := C.serval_decoder_add_repair_batch(
-			in.handle,
-			in.cSpans,
-			C.size_t(chunk),
-			stPtr,
-			in.szScrat,
-		)
-		consumed := int(*in.szScrat)
-		if len(outcomes) > 0 {
-			for k := 0; k < consumed; k++ {
-				outcomes[base+k] = Outcome(sts[k])
+		if chunk > 0 {
+			*in.szScrat = 0
+			st := C.serval_decoder_add_repair_batch(
+				in.handle,
+				in.cSpans,
+				C.size_t(chunk),
+				stPtr,
+				in.szScrat,
+			)
+			consumed := int(*in.szScrat)
+			if len(outcomes) > 0 {
+				for k := 0; k < consumed; k++ {
+					outcomes[base+k] = Outcome(sts[k])
+				}
+			}
+			total += consumed
+			if st < 0 {
+				in.mu.Unlock()
+				runtime.KeepAlive(in)
+				return total, Error(st)
 			}
 		}
-		total += consumed
-		if st < 0 {
+		if oversizedIdx >= 0 {
 			in.mu.Unlock()
 			runtime.KeepAlive(in)
-			return total, Error(st)
+			return total, ErrSize
 		}
+		base += chunk
 	}
 	in.mu.Unlock()
 	runtime.KeepAlive(in)

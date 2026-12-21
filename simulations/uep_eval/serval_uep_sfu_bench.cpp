@@ -782,10 +782,10 @@ int main(int argc, char** argv) {
             {SERVAL_AVX512,      "Avx512"},
             {SERVAL_AVX2_GFNI,   "Avx2Gfni"},
             {SERVAL_AVX2,        "Avx2"},
-            {SERVAL_AVX128,      "Avx128"},
             {SERVAL_SSSE3,       "Ssse3"},
             {SERVAL_NEON,        "Neon"},
             {SERVAL_SCALAR,      "Scalar"},
+            {SERVAL_AVX128,      "Avx128"},
         };
         for (const auto& ie : cands) {
             if (serval_isa_supported(ie.code)) {

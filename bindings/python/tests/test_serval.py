@@ -9,7 +9,7 @@ import weakref
 import pytest
 
 import serval
-from serval.stream import _PinnedBuffer
+from serval.stream import _USE_FAST_CPYTHON_PYBUF, _PinnedBuffer
 
 
 def test_introspection() -> None:
@@ -85,7 +85,7 @@ def test_tiny_automatic_67b_framing() -> None:
         fr = enc.emit_repair_into(wire)
         assert fr.bytes == 67 and fr.end == 1
         assert dec.add_repair(bytes(wire)) == serval.Outcome.ACCEPTED
-        out = bytearray(64)
+        out = bytearray(128)
         pkt = dec.pop_recovered_into(out)
         assert pkt is not None and pkt.seq == 0 and bytes(out[: pkt.bytes]) == msg
 
@@ -177,6 +177,10 @@ def test_s10_code_seed_byte_length_and_buffer_fallback() -> None:
         _PinnedBuffer(b"immutable", writable=True, force_fallback=True)
 
 
+@pytest.mark.skipif(
+    not _USE_FAST_CPYTHON_PYBUF,
+    reason="CPython PyObject_GetBuffer zero-copy fastpath inactive on fallback runtimes",
+)
 def test_zero_payload_copy_on_immutable_bytes_and_readonly_memoryview() -> None:
     params = serval.StreamParams(
         window_packets=64,
@@ -257,6 +261,9 @@ def test_batch_partial_done_close_release_and_int_validation() -> None:
             )
         assert exc_emit.value.code == serval.Status.SIZE
         assert exc_emit.value.done == 1
+        assert exc_emit.value.required_bytes == max_rep
+        assert len(exc_emit.value.frames) == 1
+        assert exc_emit.value.frames[0].bytes == max_rep
 
         # Partial done==1 when 2nd repair wire buffer is corrupt/truncated
         good_dsts = [bytearray(max_rep), bytearray(max_rep)]
@@ -266,6 +273,7 @@ def test_batch_partial_done_close_release_and_int_validation() -> None:
             dec2.add_repair_batch([good_dsts[0][: frs[0].bytes], b"bad"])
         assert exc_add_sz.value.code == serval.Status.SIZE
         assert exc_add_sz.value.done == 1
+        assert exc_add_sz.value.outcomes == (serval.Outcome.ACCEPTED,)
 
         bad_wire = bytearray(good_dsts[1][: frs[1].bytes])
         bad_wire[0] |= 0xC0
@@ -361,3 +369,58 @@ def test_strict_enum_type_checking_and_concurrent_handle_safety() -> None:
     assert errs == []
     assert all(c >= 15 for c in ok_counts), f"Expected >= 15 successful ops/thread, got {ok_counts}"
     assert sum(ok_counts) >= 120
+
+
+def test_priority_varlen_size_required_and_partial_drain_outcomes() -> None:
+    pparams = serval.StreamParams(
+        window_packets=64,
+        max_packet_bytes=512,
+        mode=serval.Mode.PRIORITY,
+    )
+    pmax = pparams.max_repair_bytes()
+    with serval.Encoder(pparams) as penc:
+        penc.add_source(b"H" * 120, serval.Priority.HIGH)
+        penc.add_source(b"L" * 300, serval.Priority.LOW)
+        with pytest.raises(serval.ServalError) as exc_p:
+            penc.emit_repair_batch_into(
+                [bytearray(pmax), bytearray(12)],
+                serval.Request(scope=serval.Scope.HIGH_ONLY),
+            )
+        assert exc_p.value.status == serval.Status.SIZE
+        assert exc_p.value.done == 1
+        assert len(exc_p.value.frames) == 1
+        assert exc_p.value.frames[0].bytes > 20
+        assert exc_p.value.required_bytes == exc_p.value.frames[0].bytes
+
+    tparams = serval.StreamParams(window_packets=64, max_packet_bytes=128)
+    tlim = serval.DecoderLimits(max_active_erasures=8)
+    tmax = tparams.plan(tlim).max_repair_bytes
+    with serval.Encoder(tparams) as tenc, serval.Decoder(tparams, tlim) as tdec:
+        repairs: list[bytes] = []
+        for s in range(24):
+            tenc.add_source(bytes([s, 0x42, 0x99]))
+            w = bytearray(tmax)
+            fr = tenc.emit_repair_into(w, serval.Request(scope=serval.Scope.TAIL))
+            repairs.append(bytes(w[: fr.bytes]))
+
+        out = bytearray(128)
+        toff = 0
+        drained = 0
+        drain_hits = 0
+        while toff < len(repairs):
+            try:
+                step_out = tdec.add_repair_batch(repairs[toff:])
+                toff += len(step_out)
+                assert all(o == serval.Outcome.ACCEPTED for o in step_out)
+            except serval.ServalError as exc_d:
+                assert exc_d.status == serval.Status.DRAIN
+                assert exc_d.done is not None and exc_d.done > 0
+                assert len(exc_d.outcomes) == exc_d.done
+                assert all(o == serval.Outcome.ACCEPTED for o in exc_d.outcomes)
+                drain_hits += 1
+                toff += exc_d.done
+                while tdec.pop_recovered_into(out) is not None:
+                    drained += 1
+        while tdec.pop_recovered_into(out) is not None:
+            drained += 1
+        assert drain_hits >= 2 and drained == 24

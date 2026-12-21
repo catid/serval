@@ -110,10 +110,12 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept;
 // `(newest_seq, repair_ord)` order (e.g., at end-of-stream / talkspurt flush).
 [[nodiscard]] serval_status_t m2_decoder_flush_horizon(M2Decoder* dec) noexcept;
 
-// S-20: Closed-form O(e^2) Schechter pure-Cauchy frozen/tail burst solver.
-// Returns true iff the batch [0..count) matched an exact e x e Cauchy burst (e >= 8) and
-// completed deterministically with `out_status` (SERVAL_OK or SERVAL_INCONSISTENT); returns
-// false with zero state mutation when the caller should fall back to sequential add_repair.
+// S-20: Closed-form Schechter pure-Cauchy frozen/tail burst solver:
+//   O(e^2) scalar weight synthesis + O(e * K * S) known-source cancellation + O(e^2 * S) inverse GEMM.
+// Returns true with `out_status = SERVAL_STATUS_OK` iff the batch [0..count) matched an admissible
+// e x e Cauchy burst (e >= 32, common endpoint, distinct Cauchy ordinals, empty active solver, and
+// valid recovered framing across all e outputs); otherwise returns false with zero state mutation so
+// the caller falls back to sequential add_repair.
 [[nodiscard]] bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
                                                const serval_span_t* repairs,
                                                size_t count,

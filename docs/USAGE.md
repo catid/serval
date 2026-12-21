@@ -28,15 +28,15 @@ target_link_libraries(my_app PRIVATE serval::serval)
 Serval separates peer-shared wire parameters (`serval_stream_params_t` / `serval::StreamParams`) from local receiver memory limits and SIMD overrides (`serval_decoder_limits_t` / `serval::DecoderLimits`):
 
 - **Zero-initialization defaults (`0 = auto`):** Zero-initializing `serval_stream_params_t` (or calling `serval_stream_params_default(&params)`) selects `window_packets = 128`, `max_packet_bytes = 1408`, `mode = SERVAL_MODE_AUTO`, and `framing = SERVAL_VARLEN`. Zero-initializing `serval_decoder_limits_t` selects mode-appropriate `max_active_erasures`, `reorder_packets`, `pending_repairs`, and `isa = SERVAL_AUTO` (pass `SERVAL_NONE` to request an explicit `0` for `reorder_packets` or `pending_repairs`).
-- **Single sizing & validation call:** `serval_plan(&params, &limits, &plan)` validates configuration and returns resolved limits plus exact 64-byte-aligned `encoder_workspace_bytes`, `decoder_workspace_bytes`, and `max_repair_bytes`.
-- **Status sign & backpressure rule:** Every `serval_status_t >= 0` (`SERVAL_OK`, `SERVAL_DEFERRED`, `SERVAL_DUPLICATE`, `SERVAL_DEPENDENT`, `SERVAL_EXPIRED`) means the input packet **was consumed** (do not retry). Every `serval_status_t < 0` (`SERVAL_EMPTY = -9`, `SERVAL_DRAIN = -10`, or negative error codes) means no packet was emitted/popped or the input packet **was not consumed**. When `limits.on_recovered == NULL` and the internal delivery ring fills, `add_source` / `add_repair` returns `SERVAL_DRAIN` (`-10`): drain queued packets via `serval_decoder_pop_recovered()` and retry the unconsumed packet, or set `limits.on_recovered` for immediate zero-bounce callback delivery.
+- **Single sizing & validation call:** `serval_plan(&params, &limits, &plan)` validates configuration and returns resolved limits, exact 64-byte-aligned `encoder_workspace_bytes` and `decoder_workspace_bytes` (allocate separate 64-byte-aligned workspaces for each encoder and decoder handle), and exact wire buffer capacity `max_repair_bytes` (unpadded wire length, e.g., `67 B` in `SERVAL_MODE_TINY`).
+- **Status sign & backpressure rule:** Every `serval_status_t >= 0` (`SERVAL_OK`, `SERVAL_DEFERRED`, `SERVAL_DUPLICATE`, `SERVAL_DEPENDENT`, `SERVAL_EXPIRED`) means the input packet **was consumed** (do not retry). Every `serval_status_t < 0` (`SERVAL_EMPTY = -9`, `SERVAL_DRAIN = -10`, or negative error codes) means no packet was emitted/popped or the input packet **was not consumed**. When `limits.on_recovered == NULL` and the internal delivery ring fills, `add_source` / `add_repair` returns `SERVAL_DRAIN` (`-10`): drain queued packets via `serval_decoder_pop_recovered()` and retry the unconsumed packet, or set `limits.on_recovered` for synchronous callback delivery via an internal borrowed callback-scratch buffer (`payload` valid for the duration of the callback).
 
 | Mode & Workload | Selection Rule (`serval_stream_params_t`) | Behavior |
 | :--- | :--- | :--- |
 | **1. Tiered live video & SFU media relays (`0..16,383 B`, `W = 16..256`)** | `mode = SERVAL_MODE_PRIORITY` (auto `PRIORITY_8` for `W <= 176`, `PRIORITY_16` for `177..256`), or explicit `SERVAL_MODE_PRIORITY_8` (`W <= 224`) / `SERVAL_MODE_PRIORITY_16` (`W <= 256`) | Tags packets `SERVAL_HIGH`, `SERVAL_MED`, or `SERVAL_LOW` without padding (`20 B` self-describing `CRC-16/CCITT`-protected header + active wire watermark), solves `SERVAL_HIGH` first via H-first Schur RREF, uses `64 x 192` (`W <= 128`) or `15 x 240` (`129 <= W <= 224`) Row-0-XOR `GF(2^8)` normalized Cauchy with lossless `GF(2^8) -> GF(2^32)` promotion on `SERVAL_TAIL` or endpoint row exhaustion, and uses `GF(2^16)` Cauchy (`32,768` ordinals/endpoint) in `PRIORITY_16`. |
-| **2. Tiny real-time packets (`0..64 B` VoIP / games / control, `W <= 128`)** | `mode = SERVAL_MODE_TINY`, or `SERVAL_MODE_AUTO` with `max_packet_bytes = 1..64` and `window_packets = 1..128` | Selects self-describing `67`-byte shifted-Cauchy framing (`110 ns` emit, `160–270 ns` per-repair ingest `p50` at `W = 64` in `30.6 KiB` caller workspace). Keep `framing = SERVAL_VARLEN` for `0..max_packet_bytes` lengths (`SERVAL_FIXED_SIZE` requires exact `max_packet_bytes` inputs). |
+| **2. Tiny real-time packets (`0..64 B` VoIP / games / control, `W <= 128`)** | `mode = SERVAL_MODE_TINY`, or `SERVAL_MODE_AUTO` with `max_packet_bytes = 1..64` and `window_packets = 1..128` | Selects self-describing `67`-byte shifted-Cauchy framing (`110 ns` emit, `160–270 ns` per-repair ingest `p50` at `W = 64` in `30.625 KiB` caller workspace). Keep `framing = SERVAL_VARLEN` for `0..max_packet_bytes` lengths (`SERVAL_FIXED_SIZE` requires exact `max_packet_bytes` inputs). |
 | **3a. Variable-length general streams (`0..65,536 B`, `W = 1..16,384`)** | `mode = SERVAL_MODE_GENERAL` (or `SERVAL_MODE_AUTO` with `S_max > 64` or `W > 128`), `framing = SERVAL_VARLEN` | Prepends a 4-byte length frame internally (`8 + coded_bytes` self-describing wire B), emits rolling `R4` repairs across all nine power-of-two profile windows (`64..16384`), and overflows seamlessly to `GF(2^32)` Cauchy equations (`SERVAL_TAIL` for stationary bursts). |
-| **3b. Fixed-size 4-byte-aligned general streams (`S % 4 == 0`)** | `mode = SERVAL_MODE_GENERAL` (or `AUTO`), `framing = SERVAL_FIXED_SIZE`, `max_packet_bytes = S` | Fast fixed-size path (`fast_general_fixed`): skips the internal length-framing copy (`8 + S` self-describing wire B). |
+| **3b. Fixed-size 4-byte-aligned general streams (`S % 4 == 0`)** | `mode = SERVAL_MODE_GENERAL` (or `SERVAL_MODE_AUTO` when `S > 64` or `W > 128`), `framing = SERVAL_FIXED_SIZE`, `max_packet_bytes = S` | Fast fixed-size path (`fast_general_fixed`, when `limits.on_recovered == NULL`): skips the internal length-framing copy (`8 + S` self-describing wire B; for `S <= 64` and `W <= 128`, `SERVAL_MODE_AUTO` selects `SERVAL_MODE_TINY` unless `SERVAL_MODE_GENERAL` is set explicitly). |
 
 ---
 
@@ -98,7 +98,7 @@ int main() {
     }
     size_t emitted = 0u, consumed = 0u;
     const serval::Request tail_req{SERVAL_TAIL, 0u, 0u};
-    if (enc.emit_repair_batch(dst_spans, emitted, frames, &tail_req) != SERVAL_OK || emitted != 6u) return 1;
+    if (enc.emit_repair_batch(dst_spans, frames, emitted, &tail_req) != SERVAL_OK || emitted != 6u) return 1;
 
     serval::Span rx_spans[6]{};
     for (size_t r = 0u; r < 6u; ++r) {
@@ -107,7 +107,7 @@ int main() {
     if (dec.add_repair_batch(rx_spans, consumed) != SERVAL_OK || consumed != 6u) return 1;
 
     unsigned recovered = 0u;
-    while (auto out_pkt = dec.pop_recovered(rx)) {
+    while (auto out_pkt = dec.pop(rx)) {
         if (rx[0] != static_cast<uint8_t>(out_pkt->seq)) return 1;
         ++recovered;
     }
@@ -145,7 +145,7 @@ int main() {
         enc.add_source(leaf_slice, SERVAL_LOW) != SERVAL_OK) return 1;
 
     const serval::Request hi_req{SERVAL_HIGH_ONLY, 0u, 0u};
-    auto fr = enc.emit_repair(wire, &hi_req);
+    auto fr = enc.try_emit_repair(wire, &hi_req);
     if (!fr) return 1;
 
     // Even when packet 0 (HIGH) and packet 2 (LOW) are both dropped, one HIGH_ONLY
@@ -153,10 +153,10 @@ int main() {
     if (dec.add_source(1u, mid_p_slice, SERVAL_MED) < 0) return 1;
     if (dec.add_repair({wire.data(), fr->bytes}) < 0) return 1;
 
-    auto peek = dec.peek_recovered();
+    auto peek = dec.peek();
     if (!peek || peek->seq != 0u || peek->priority != SERVAL_HIGH) return 1;
 
-    auto out_pkt = dec.pop_recovered(rx);
+    auto out_pkt = dec.pop(rx);
     if (!out_pkt || out_pkt->seq != 0u || out_pkt->bytes != idr_slice.size() ||
         std::memcmp(rx.data(), idr_slice.data(), idr_slice.size()) != 0) return 1;
     return 0;

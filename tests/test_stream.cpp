@@ -2104,6 +2104,494 @@ void test_wave4_tri_review_regressions() {
 
 }  // namespace
 
+
+void test_wave4_r2_engine_regressions() {
+    // 1. E-01: Sparse M2 reset (<= 64 active pivots) clears prow[piv_var] cleanly across epochs.
+    {
+        serval_stream_params_t params{};
+        serval_stream_params_default(&params);
+        params.window_packets = 64u;
+        params.max_packet_bytes = 128u;
+        serval_plan_t plan{};
+        CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+
+        void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64(plan.decoder_workspace_bytes);
+        serval_encoder_t* enc = nullptr;
+        serval_decoder_t* dec = nullptr;
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, nullptr, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+        // Epoch 0: leave 3 unresolved erasures with 2 active pivots (<= 64 -> triggers sparse reset path!), then reset.
+        uint8_t pkt[128]{};
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            fill_payload(pkt, sizeof(pkt), s, 1u);
+            CHECK(serval_encoder_add_source(enc, pkt, sizeof(pkt), SERVAL_HIGH, nullptr) == SERVAL_OK);
+            if (s >= 3u) {
+                CHECK(serval_decoder_add_source(dec, s, pkt, sizeof(pkt), SERVAL_HIGH) == SERVAL_OK);
+            }
+        }
+        std::vector<uint8_t> wire(plan.max_repair_bytes);
+        serval_frame_t fr{};
+        for (int r = 0; r < 2; ++r) {
+            CHECK(serval_encoder_emit_repair(enc, nullptr, wire.data(), wire.size(), &fr) == SERVAL_OK);
+            CHECK(serval_decoder_add_repair(dec, wire.data(), fr.bytes) == SERVAL_OK);
+        }
+
+        // Sparse reset into Epoch 1, then lose 3 packets overlapping variable indices 0..2 and recover all 3!
+        CHECK(serval_encoder_reset(enc, 1u) == SERVAL_OK);
+        CHECK(serval_decoder_reset(dec, 1u) == SERVAL_OK);
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            fill_payload(pkt, sizeof(pkt), 100u + s, 2u);
+            CHECK(serval_encoder_add_source(enc, pkt, sizeof(pkt), SERVAL_HIGH, nullptr) == SERVAL_OK);
+            if (s >= 3u) {
+                CHECK(serval_decoder_add_source(dec, s, pkt, sizeof(pkt), SERVAL_HIGH) == SERVAL_OK);
+            }
+        }
+        for (int r = 0; r < 3; ++r) {
+            CHECK(serval_encoder_emit_repair(enc, nullptr, wire.data(), wire.size(), &fr) == SERVAL_OK);
+            CHECK(serval_decoder_add_repair(dec, wire.data(), fr.bytes) == SERVAL_OK);
+        }
+        uint32_t rec_mask = 0u;
+        for (int k = 0; k < 3; ++k) {
+            uint8_t got[128]{}, exp[128]{};
+            serval_packet_t rp{};
+            CHECK(serval_decoder_pop_recovered(dec, got, sizeof(got), &rp) == SERVAL_OK);
+            CHECK(rp.seq < 3u && rp.bytes == 128u);
+            fill_payload(exp, sizeof(exp), 100u + rp.seq, 2u);
+            CHECK(std::memcmp(got, exp, 128u) == 0);
+            rec_mask |= (1u << rp.seq);
+        }
+        CHECK(rec_mask == 0x7u);
+
+        serval_encoder_destroy(enc);
+        serval_decoder_destroy(dec);
+        std::free(ebuf);
+        std::free(dbuf);
+    }
+
+    // 2. E-02 & E-03: Schechter e=32 Cauchy batch R4 cache eviction + failed varlen batch zero-mutation fallback.
+    {
+        // E-02: Build R4 cache on W=128, advance ring far enough with e=32 Cauchy batch + sources to evict cached ring slots,
+        // then verify subsequent rolling R4 repair recovers a single erasure without stale cache corruption!
+        serval_stream_params_t params{};
+        serval_stream_params_default(&params);
+        params.window_packets = 128u;
+        params.max_packet_bytes = 128u;
+        serval_plan_t plan{};
+        CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+
+        void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64(plan.decoder_workspace_bytes);
+        serval_encoder_t* enc = nullptr;
+        serval_decoder_t* dec = nullptr;
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, nullptr, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+        uint8_t pkt[128]{};
+        // Step A: Warm R4 cache at seq 0..127 (drop seq 0, recover via rolling R4 repair -> dec->cache_valid = true!)
+        for (uint32_t s = 0u; s < 128u; ++s) {
+            fill_payload(pkt, sizeof(pkt), s, 3u);
+            CHECK(serval_encoder_add_source(enc, pkt, sizeof(pkt), SERVAL_HIGH, nullptr) == SERVAL_OK);
+            if (s != 0u) {
+                CHECK(serval_decoder_add_source(dec, s, pkt, sizeof(pkt), SERVAL_HIGH) == SERVAL_OK);
+            }
+        }
+        std::vector<uint8_t> r4_wire(plan.max_repair_bytes);
+        serval_frame_t r4_fr{};
+        CHECK(serval_encoder_emit_repair(enc, nullptr, r4_wire.data(), r4_wire.size(), &r4_fr) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec, r4_wire.data(), r4_fr.bytes) == SERVAL_OK);
+        serval_packet_t rp{};
+        CHECK(serval_decoder_pop_recovered(dec, pkt, sizeof(pkt), &rp) == SERVAL_OK && rp.seq == 0u);
+
+        // Step B: Advance stream by 360 packets so ring wraps (ring_cap = 128 + 64 + 128 = 320), dropping last 32 packets
+        // and recovering them via Schechter e=32 pure-Cauchy batch (evicting cached slots from Step A!).
+        for (uint32_t s = 128u; s < 488u; ++s) {
+            fill_payload(pkt, sizeof(pkt), s, 3u);
+            CHECK(serval_encoder_add_source(enc, pkt, sizeof(pkt), SERVAL_HIGH, nullptr) == SERVAL_OK);
+            if (s < 456u) {
+                CHECK(serval_decoder_add_source(dec, s, pkt, sizeof(pkt), SERVAL_HIGH) == SERVAL_OK);
+            }
+        }
+        std::vector<uint8_t> batch_slab(32u * plan.max_repair_bytes);
+        serval_mut_span_t tx_spans[32]{};
+        serval_frame_t tx_frames[32]{};
+        serval_span_t rx_spans[32]{};
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            tx_spans[i] = {batch_slab.data() + i * plan.max_repair_bytes, plan.max_repair_bytes};
+        }
+        size_t emitted = 0u, consumed = 0u;
+        // Note: on General encoder, SERVAL_TAIL latches tail_mode; to keep rolling R4 active afterward,
+        // emit 32 rolling or use a second parallel encoder for the Cauchy burst!
+        void* ebuf2 = alloc_aligned64(plan.encoder_workspace_bytes);
+        serval_encoder_t* enc2 = nullptr;
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf2, plan.encoder_workspace_bytes, &enc2) == SERVAL_OK);
+        for (uint32_t s = 0u; s < 488u; ++s) {
+            fill_payload(pkt, sizeof(pkt), s, 3u);
+            CHECK(serval_encoder_add_source(enc2, pkt, sizeof(pkt), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        }
+        const serval_request_t tail_req{SERVAL_TAIL, 0u, 0u};
+        CHECK(serval_encoder_emit_repair_batch(enc2, &tail_req, tx_spans, 32u, tx_frames, &emitted) == SERVAL_OK);
+        CHECK(emitted == 32u);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            rx_spans[i] = {tx_spans[i].data, tx_frames[i].bytes};
+        }
+        CHECK(serval_decoder_add_repair_batch(dec, rx_spans, 32u, nullptr, &consumed) == SERVAL_OK);
+        CHECK(consumed == 32u);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            uint8_t exp[128]{};
+            CHECK(serval_decoder_pop_recovered(dec, pkt, sizeof(pkt), &rp) == SERVAL_OK);
+            fill_payload(exp, sizeof(exp), rp.seq, 3u);
+            CHECK(std::memcmp(pkt, exp, 128u) == 0);
+        }
+
+        // Step C: Now drop seq 488 and recover via rolling R4 repair from enc (fails if Step B left stale cache_valid!).
+        fill_payload(pkt, sizeof(pkt), 488u, 3u);
+        CHECK(serval_encoder_add_source(enc, pkt, sizeof(pkt), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_emit_repair(enc, nullptr, r4_wire.data(), r4_wire.size(), &r4_fr) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec, r4_wire.data(), r4_fr.bytes) == SERVAL_OK);
+        uint8_t exp488[128]{};
+        fill_payload(exp488, sizeof(exp488), 488u, 3u);
+        CHECK(serval_decoder_pop_recovered(dec, pkt, sizeof(pkt), &rp) == SERVAL_OK);
+        CHECK(rp.seq == 488u && std::memcmp(pkt, exp488, 128u) == 0);
+
+        serval_encoder_destroy(enc2);
+        serval_encoder_destroy(enc);
+        serval_decoder_destroy(dec);
+        std::free(ebuf2);
+        std::free(ebuf);
+        std::free(dbuf);
+
+        // E-03: Varlen S=132 encoder vs S=129 decoder (both coded_bytes=136): 32nd unknown has len=131 > 129,
+        // so Schechter Cauchy batch rejects cleanly without corrupting occupied ring slots, and sequential fallback rejects inconsistent!
+        serval_stream_params_t p_enc = params, p_dec = params;
+        p_enc.window_packets = 64u;
+        p_enc.max_packet_bytes = 132u;
+        p_dec.window_packets = 64u;
+        p_dec.max_packet_bytes = 129u;
+        serval_plan_t pl_enc{}, pl_dec{};
+        CHECK(serval_plan(&p_enc, nullptr, &pl_enc) == SERVAL_OK);
+        CHECK(serval_plan(&p_dec, nullptr, &pl_dec) == SERVAL_OK);
+        CHECK(pl_enc.max_repair_bytes == pl_dec.max_repair_bytes);
+
+        void* eb3 = alloc_aligned64(pl_enc.encoder_workspace_bytes);
+        void* db3 = alloc_aligned64(pl_dec.decoder_workspace_bytes);
+        serval_encoder_t* enc3 = nullptr;
+        serval_decoder_t* dec3 = nullptr;
+        CHECK(serval_encoder_create(&p_enc, SERVAL_AUTO, eb3, pl_enc.encoder_workspace_bytes, &enc3) == SERVAL_OK);
+        CHECK(serval_decoder_create(&p_dec, nullptr, db3, pl_dec.decoder_workspace_bytes, &dec3) == SERVAL_OK);
+
+        uint8_t vpkt[132]{};
+        for (uint32_t s = 0u; s < 64u; ++s) {
+            const size_t slen = (s == 63u) ? 131u : 120u;
+            fill_payload(vpkt, slen, s, 4u);
+            CHECK(serval_encoder_add_source(enc3, vpkt, slen, SERVAL_HIGH, nullptr) == SERVAL_OK);
+            if (s < 32u) {
+                CHECK(serval_decoder_add_source(dec3, s, vpkt, slen, SERVAL_HIGH) == SERVAL_OK);
+            }
+        }
+        std::vector<uint8_t> bslab3(32u * pl_enc.max_repair_bytes);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            tx_spans[i] = {bslab3.data() + i * pl_enc.max_repair_bytes, pl_enc.max_repair_bytes};
+        }
+        CHECK(serval_encoder_emit_repair_batch(enc3, &tail_req, tx_spans, 32u, tx_frames, &emitted) == SERVAL_OK);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            rx_spans[i] = {tx_spans[i].data, tx_frames[i].bytes};
+        }
+        serval_status_t bst3[32]{};
+        const serval_status_t st3 = serval_decoder_add_repair_batch(dec3, rx_spans, 32u, bst3, &consumed);
+        CHECK(st3 == SERVAL_INCONSISTENT);
+        CHECK(serval_decoder_peek_recovered(dec3, &rp) == SERVAL_EMPTY);
+
+        serval_encoder_destroy(enc3);
+        serval_decoder_destroy(dec3);
+        std::free(eb3);
+        std::free(db3);
+    }
+
+    // 3. E-04, E-13, E-14, E-15: Priority UEP GF(2^8) W<=224 & W+2Q<=240 guards, mixed explicit/auto promotion,
+    //    65,536 promoted ordinal exhaustion, fixed-size forged short length rejection, and pop clearing ring_state.
+    {
+        // E-14: Explicit PRIORITY_8 rejects W=225 and W=200 with pending=24 (200 + 48 = 248 > 240);
+        //       auto PRIORITY promotes W=200 to PRIORITY_16.
+        serval_stream_params_t p8{};
+        serval_stream_params_default(&p8);
+        p8.mode = SERVAL_MODE_PRIORITY_8;
+        p8.max_packet_bytes = 128u;
+        p8.window_packets = 225u;
+        serval_plan_t pl8{};
+        CHECK(serval_plan(&p8, nullptr, &pl8) == SERVAL_INVALID);
+
+        p8.window_packets = 200u;
+        serval_decoder_limits_t l8{};
+        serval_decoder_limits_default(&l8);
+        l8.pending_repairs = 24u;
+        CHECK(serval_plan(&p8, &l8, &pl8) == SERVAL_INVALID);
+        l8.pending_repairs = 16u;  // 200 + 32 = 232 <= 240 -> OK!
+        CHECK(serval_plan(&p8, &l8, &pl8) == SERVAL_OK && pl8.resolved_mode == SERVAL_MODE_PRIORITY_8);
+
+        p8.mode = SERVAL_MODE_PRIORITY;
+        l8.pending_repairs = 24u;
+        CHECK(serval_plan(&p8, &l8, &pl8) == SERVAL_OK && pl8.resolved_mode == SERVAL_MODE_PRIORITY_16);
+
+        // E-04 & E-13: Mixed explicit SERVAL_TAIL + automatic GF(2^8)->GF(2^32) promotion share canonical 0..65535 ordinals
+        //              (recovering a full 16-packet window), and the 65,537th promoted repair returns SERVAL_EXHAUSTED!
+        serval_stream_params_t pm{};
+        serval_stream_params_default(&pm);
+        pm.mode = SERVAL_MODE_PRIORITY_8;
+        pm.window_packets = 16u;
+        pm.max_packet_bytes = 64u;
+        CHECK(serval_plan(&pm, nullptr, &pl8) == SERVAL_OK);
+        void* ebm = alloc_aligned64(pl8.encoder_workspace_bytes);
+        void* dbm = alloc_aligned64(pl8.decoder_workspace_bytes);
+        serval_encoder_t* encm = nullptr;
+        serval_decoder_t* decm = nullptr;
+        CHECK(serval_encoder_create(&pm, SERVAL_AUTO, ebm, pl8.encoder_workspace_bytes, &encm) == SERVAL_OK);
+        CHECK(serval_decoder_create(&pm, nullptr, dbm, pl8.decoder_workspace_bytes, &decm) == SERVAL_OK);
+
+        uint8_t upkt[64]{};
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            fill_payload(upkt, sizeof(upkt), s, 5u);
+            CHECK(serval_encoder_add_source(encm, upkt, sizeof(upkt), (s < 4u) ? SERVAL_HIGH : SERVAL_LOW, nullptr) == SERVAL_OK);
+        }
+        std::vector<uint8_t> uwire(pl8.max_repair_bytes);
+        serval_frame_t ufr{};
+        const serval_request_t tail_req{SERVAL_TAIL, 0u, 0u};
+        const serval_request_t all_req{SERVAL_ALL, 0u, 0u};
+        // Exhaust all 64 GF(2^8) rows first, then emit 14 auto-promoted GF(2^32) rows (ordinals 0..13) + 2 explicit SERVAL_TAIL rows (ordinals 14..15)!
+        std::vector<std::vector<uint8_t>> mixed_promoted;
+        for (int k = 0; k < 64; ++k) {
+            CHECK(serval_encoder_emit_repair(encm, &all_req, uwire.data(), uwire.size(), &ufr) == SERVAL_OK);
+        }
+        for (int k = 0; k < 14; ++k) {
+            CHECK(serval_encoder_emit_repair(encm, &all_req, uwire.data(), uwire.size(), &ufr) == SERVAL_OK);
+            mixed_promoted.emplace_back(uwire.data(), uwire.data() + ufr.bytes);
+        }
+        for (int k = 0; k < 2; ++k) {
+            CHECK(serval_encoder_emit_repair(encm, &tail_req, uwire.data(), uwire.size(), &ufr) == SERVAL_OK);
+            mixed_promoted.emplace_back(uwire.data(), uwire.data() + ufr.bytes);
+        }
+        // Feed ONLY the 16 mixed explicit+auto promoted GF(2^32) repairs: if ordinals collided at 0, rank would be 14 < 16!
+        for (const auto& mw : mixed_promoted) {
+            CHECK(serval_decoder_add_repair(decm, mw.data(), mw.size()) == SERVAL_OK);
+        }
+        uint32_t popped_cnt = 0u;
+        serval_packet_t upk{};
+        while (serval_decoder_pop_recovered(decm, upkt, sizeof(upkt), &upk) == SERVAL_OK) {
+            ++popped_cnt;
+        }
+        CHECK(popped_cnt == 16u);
+        CHECK(serval_decoder_peek_recovered(decm, &upk) == SERVAL_EMPTY);
+
+        // Exhaust remaining (65536 - 16) = 65520 promoted ordinals at this endpoint (64B tiny window -> ~4 ms), then assert SERVAL_EXHAUSTED!
+        for (uint32_t k = 16u; k < 65536u; ++k) {
+            CHECK(serval_encoder_emit_repair(encm, &all_req, uwire.data(), uwire.size(), &ufr) == SERVAL_OK);
+        }
+        CHECK(serval_encoder_emit_repair(encm, &all_req, uwire.data(), uwire.size(), &ufr) == SERVAL_EXHAUSTED);
+        CHECK(serval_encoder_emit_repair(encm, &tail_req, uwire.data(), uwire.size(), &ufr) == SERVAL_EXHAUSTED);
+
+        serval_encoder_destroy(encm);
+        serval_decoder_destroy(decm);
+        std::free(ebm);
+        std::free(dbm);
+
+        // E-15: Fixed-size Priority UEP decoder rejects valid-CRC short varlen repair (actual_b < max_packet_bytes)!
+        serval_stream_params_t p_var = pm, p_fix = pm;
+        p_var.framing = SERVAL_VARLEN;
+        p_fix.framing = SERVAL_FIXED_SIZE;
+        serval_plan_t pl_var{}, pl_fix{};
+        CHECK(serval_plan(&p_var, nullptr, &pl_var) == SERVAL_OK);
+        CHECK(serval_plan(&p_fix, nullptr, &pl_fix) == SERVAL_OK);
+        void* ebv = alloc_aligned64(pl_var.encoder_workspace_bytes);
+        void* dbf = alloc_aligned64(pl_fix.decoder_workspace_bytes);
+        serval_encoder_t* enc_v = nullptr;
+        serval_decoder_t* dec_f = nullptr;
+        CHECK(serval_encoder_create(&p_var, SERVAL_AUTO, ebv, pl_var.encoder_workspace_bytes, &enc_v) == SERVAL_OK);
+        CHECK(serval_decoder_create(&p_fix, nullptr, dbf, pl_fix.decoder_workspace_bytes, &dec_f) == SERVAL_OK);
+
+        CHECK(serval_encoder_add_source(enc_v, upkt, 32u, SERVAL_HIGH, nullptr) == SERVAL_OK);  // 32 B < 64 B!
+        CHECK(serval_encoder_emit_repair(enc_v, &all_req, uwire.data(), uwire.size(), &ufr) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec_f, uwire.data(), ufr.bytes) == SERVAL_INCONSISTENT);
+        CHECK(serval_decoder_peek_recovered(dec_f, &upk) == SERVAL_EMPTY);
+
+        serval_encoder_destroy(enc_v);
+        serval_decoder_destroy(dec_f);
+        std::free(ebv);
+        std::free(dbf);
+    }
+
+    // 4. E-05, E-06, E-07, E-17: Empty T32 emit -> SERVAL_EMPTY, T32 & UEP unanchored source_id anchoring,
+    //    and T32 deterministic-flag (max_source_bytes < 64) new singleton preflight under full delivery queue!
+    {
+        using namespace serval::v2;
+        using namespace serval::v2::stream;
+
+        // E-06 & E-07: Empty T32 encoder returns SERVAL_EMPTY; unanchored T32 decoder with source_id = 285
+        //              rejects end_lo8 below source_id (seq 280) and anchors cleanly to seq 300!
+        InternalStreamOptions topts{};
+        topts.role = SERVAL_V2_ROLE_ENCODER;
+        topts.isa = SERVAL_V2_ISA_AUTO;
+        topts.profile = SERVAL_WIRE_V2_STREAM_T32;
+        topts.coding_law = SERVAL_V2_LAW_DEFAULT;
+        topts.w = 16u;
+        topts.packet_bytes = 64u;
+        topts.max_source_bytes = 48u;  // < 64 -> deterministic flag_bit == 0 (exercises E-17 too!)
+        topts.fixed_size = 0u;
+        topts.u_cap = 16u;
+        topts.v_max = 32u;
+        topts.reorder_capacity = 8u;
+        topts.pending_capacity = 8u;
+
+        size_t te_ws = 0u, td_ws = 0u;
+        CHECK(t32_encoder_workspace_bytes(&topts, &te_ws) == SERVAL_OK);
+        InternalStreamOptions td_opts = topts;
+        td_opts.role = SERVAL_V2_ROLE_DECODER;
+        td_opts.source_id = 285u;
+        CHECK(t32_decoder_workspace_bytes(&td_opts, &td_ws) == SERVAL_OK);
+
+        void* te_buf = alloc_aligned64(te_ws);
+        void* td_buf = alloc_aligned64(td_ws);
+        T32Encoder* tenc = nullptr;
+        T32Decoder* tdec = nullptr;
+        CHECK(t32_encoder_create(&topts, te_buf, te_ws, &tenc) == SERVAL_OK);
+        CHECK(t32_decoder_create(&td_opts, td_buf, td_ws, &tdec) == SERVAL_OK);
+
+        uint8_t twire_under[67]{}, twire_ok[67]{}, tpkt[48]{};
+        size_t twr = 99u;
+        // E-06: 0 sources added -> SERVAL_EMPTY
+        CHECK(t32_encoder_emit_repair(tenc, 0u, twire_ok, sizeof(twire_ok), &twr) == SERVAL_EMPTY);
+        CHECK(twr == 0u);
+
+        for (uint32_t s = 0u; s <= 300u; ++s) {
+            fill_payload(tpkt, sizeof(tpkt), s, 6u);
+            CHECK(t32_encoder_add_source(tenc, s, tpkt, sizeof(tpkt)) == SERVAL_OK);
+            if (s == 280u) {
+                CHECK(t32_encoder_emit_repair(tenc, 0u, twire_under, sizeof(twire_under), &twr) == SERVAL_OK);
+            }
+            if (s == 300u) {
+                CHECK(t32_encoder_emit_repair(tenc, 1u, twire_ok, sizeof(twire_ok), &twr) == SERVAL_OK);
+            }
+        }
+        // E-07: Repair at seq 280 (win_end=281 < source_id=285) rejected when unanchored!
+        CHECK(t32_decoder_add_repair_wire(tdec, twire_under, 67u) == SERVAL_INCONSISTENT);
+        // Repair at seq 300 (win_end=301 in [285..413]) anchors cleanly before any source is observed!
+        CHECK(t32_decoder_add_repair_wire(tdec, twire_ok, 67u) == SERVAL_OK);
+        for (uint32_t s = 285u; s < 300u; ++s) {
+            fill_payload(tpkt, sizeof(tpkt), s, 6u);
+            CHECK(t32_decoder_add_source(tdec, s, tpkt, sizeof(tpkt)) == SERVAL_OK);
+        }
+        uint64_t rseq = 0u;
+        serval_uep_tier_t rtier = SERVAL_UEP_TIER_HIGH;
+        uint8_t tout[64]{}, texp[48]{};
+        size_t tbytes = 0u;
+        CHECK(t32_decoder_pop_recovered(tdec, &rseq, &rtier, tout, sizeof(tout), &tbytes) == SERVAL_OK);
+        fill_payload(texp, sizeof(texp), 300u, 6u);
+        CHECK(rseq == 300u && tbytes == 48u && std::memcmp(tout, texp, 48u) == 0);
+
+        // E-17: Fill T32 delivery queue completely (deliv_cap = u_cap + 1 = 17 for u_cap = 16), then send a new
+        //       singleton repair with max_source_bytes = 48 < 64 (deterministic flag -> stage_flag_is_solved = true):
+        //       preflight must return SERVAL_DRAIN cleanly with zero partial mutation, and succeed after 1 pop!
+        CHECK(t32_encoder_reset(tenc, 9u) == SERVAL_OK);
+        td_opts.source_id = 0u;
+        t32_decoder_destroy(tdec);
+        CHECK(t32_decoder_create(&td_opts, td_buf, td_ws, &tdec) == SERVAL_OK);
+        // Recover 17 singletons one-by-one without popping to saturate deliv_cap (u_cap + 1 = 17), then test the 18th!
+        uint8_t held_wire[67]{};
+        bool hit_drain = false;
+        uint32_t drain_seq = 0u;
+        for (uint32_t s = 0u; s < 40u; ++s) {
+            fill_payload(tpkt, sizeof(tpkt), s, 7u);
+            CHECK(t32_encoder_add_source(tenc, s, tpkt, sizeof(tpkt)) == SERVAL_OK);
+            CHECK(t32_encoder_emit_repair(tenc, s, held_wire, sizeof(held_wire), &twr) == SERVAL_OK);
+            const serval_status_t st = t32_decoder_add_repair_wire(tdec, held_wire, 67u);
+            if (st == SERVAL_DRAIN) {
+                hit_drain = true;
+                drain_seq = s;
+                break;
+            }
+            CHECK(st == SERVAL_OK);
+        }
+        CHECK(hit_drain);
+        // Pop 1 packet, then retry held_wire -> must succeed and eventually pop drain_seq intact!
+        CHECK(t32_decoder_pop_recovered(tdec, &rseq, &rtier, tout, sizeof(tout), &tbytes) == SERVAL_OK);
+        CHECK(rseq == 0u);
+        CHECK(t32_decoder_add_repair_wire(tdec, held_wire, 67u) == SERVAL_OK);
+        uint32_t total_t32_drained = 1u;
+        uint64_t last_t32_seq = 0u;
+        while (t32_decoder_pop_recovered(tdec, &rseq, &rtier, tout, sizeof(tout), &tbytes) == SERVAL_OK) {
+            fill_payload(texp, sizeof(texp), rseq, 7u);
+            CHECK(tbytes == 48u && std::memcmp(tout, texp, 48u) == 0);
+            last_t32_seq = rseq;
+            ++total_t32_drained;
+        }
+        CHECK(total_t32_drained == drain_seq + 1u && last_t32_seq == drain_seq);
+
+        t32_encoder_destroy(tenc);
+        t32_decoder_destroy(tdec);
+        std::free(te_buf);
+        std::free(td_buf);
+
+        // E-05: Unanchored UEP decoder with source_id = 485 rejects end_lo16 below source_id (seq 480)
+        //       and anchors cleanly to seq 500!
+        InternalStreamOptions uopts{};
+        uopts.role = SERVAL_V2_ROLE_ENCODER;
+        uopts.isa = SERVAL_V2_ISA_AUTO;
+        uopts.profile = SERVAL_WIRE_V2_STREAM_UEP;
+        uopts.coding_law = SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY;
+        uopts.w = 16u;
+        uopts.max_source_bytes = 64u;
+        uopts.packet_bytes = 64u;
+        uopts.u_cap = 16u;
+        uopts.v_max = 32u;
+        uopts.reorder_capacity = 8u;
+        uopts.pending_capacity = 8u;
+
+        size_t ue_ws = 0u, ud_ws = 0u;
+        CHECK(uep_encoder_workspace_bytes(&uopts, &ue_ws) == SERVAL_OK);
+        InternalStreamOptions ud_opts = uopts;
+        ud_opts.role = SERVAL_V2_ROLE_DECODER;
+        ud_opts.source_id = 485u;
+        CHECK(uep_decoder_workspace_bytes(&ud_opts, &ud_ws) == SERVAL_OK);
+        void* ue_buf = alloc_aligned64(ue_ws);
+        void* ud_buf = alloc_aligned64(ud_ws);
+        UepEncoder* uenc = nullptr;
+        UepDecoder* udec = nullptr;
+        CHECK(uep_encoder_create(&uopts, ue_buf, ue_ws, &uenc) == SERVAL_OK);
+        CHECK(uep_decoder_create(&ud_opts, ud_buf, ud_ws, &udec) == SERVAL_OK);
+
+        uint8_t uwire_under[256]{}, uwire_ok[256]{}, upayload[64]{};
+        size_t uwr_under = 0u, uwr_ok = 0u;
+        for (uint32_t s = 0u; s <= 500u; ++s) {
+            fill_payload(upayload, sizeof(upayload), s, 8u);
+            CHECK(uep_encoder_add_source(uenc, s, SERVAL_UEP_TIER_HIGH, upayload, sizeof(upayload)) == SERVAL_OK);
+            if (s == 480u) {
+                CHECK(uep_encoder_emit_repair(uenc, 0u, uwire_under, sizeof(uwire_under), &uwr_under) == SERVAL_OK);
+            }
+            if (s == 500u) {
+                CHECK(uep_encoder_emit_repair(uenc, 1u, uwire_ok, sizeof(uwire_ok), &uwr_ok) == SERVAL_OK);
+            }
+        }
+        CHECK(uep_decoder_add_repair_wire(udec, uwire_under, uwr_under) == SERVAL_INCONSISTENT);
+        CHECK(uep_decoder_add_repair_wire(udec, uwire_ok, uwr_ok) == SERVAL_OK);
+        for (uint32_t s = 485u; s < 500u; ++s) {
+            fill_payload(upayload, sizeof(upayload), s, 8u);
+            CHECK(uep_decoder_add_source(udec, s, SERVAL_UEP_TIER_HIGH, upayload, sizeof(upayload)) == SERVAL_OK);
+        }
+        uint8_t uout[64]{}, uexp[64]{};
+        size_t ubytes = 0u;
+        CHECK(uep_decoder_pop_recovered(udec, &rseq, &rtier, uout, sizeof(uout), &ubytes) == SERVAL_OK);
+        fill_payload(uexp, sizeof(uexp), 500u, 8u);
+        CHECK(rseq == 500u && ubytes == 64u && std::memcmp(uout, uexp, 64u) == 0);
+
+        uep_encoder_destroy(uenc);
+        uep_decoder_destroy(udec);
+        std::free(ue_buf);
+        std::free(ud_buf);
+    }
+
+    std::printf("[PASS] Wave 4 R2 engine regressions (E-01..E-17)\n");
+}
+
 int main() {
     test_variable_length_protected_framing();
     test_tiny_continuous_10k_blackout_and_6hole_nullspace();
@@ -2112,6 +2600,7 @@ int main() {
     test_reorder_deferred_replay_and_flush();
     test_r2_audit_regressions();
     test_wave4_tri_review_regressions();
+    test_wave4_r2_engine_regressions();
     std::printf("ALL STREAM TESTS PASSED!\n");
     return 0;
 }

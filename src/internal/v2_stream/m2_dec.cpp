@@ -175,6 +175,8 @@ struct M2Layout {
     size_t cache_bits_off = 0u;
     size_t scratch_pkt_off = 0u;
     size_t scalar_scratch_off = 0u;
+    size_t panel_dirty_off = 0u;
+    size_t batch_ptrs_off = 0u;
     size_t delivery_off = 0u;
     size_t wide_masks_off = 0u;
     size_t total_bytes = 0u;
@@ -381,7 +383,7 @@ struct alignas(64) M2Decoder {
     uint16_t* var_hash = nullptr;       // hash_cap
     PivotMeta* piv_meta = nullptr;
     VarMeta* var_meta = nullptr;
-    uint32_t* scalar_scratch = nullptr; // 4 * v_max u32
+    uint32_t* scalar_scratch = nullptr; // (4 * v_max + 8 * u_cap) u32
     uint64_t* active_piv_mask = nullptr;
     uint64_t* free_piv_mask = nullptr;
     uint64_t* active_var_mask = nullptr;
@@ -428,8 +430,11 @@ struct alignas(64) M2Decoder {
     size_t workspace_bytes = 0u;
     uint8_t* def_data = nullptr;
     DeferredTag* def_tags = nullptr;
+    uint64_t* panel_dirty_mask = nullptr;   // (u_words + u_cap) u64
+    const uint8_t** batch_synd_ptrs = nullptr; // u_cap pointers
     uint64_t def_active_mask = 0u;
     uint64_t magic = 0u;
+    uint16_t panel_pivs[8]{};
 };
 static_assert(offsetof(M2Decoder, min_active_seq_valid) < 128u,
               "M2Decoder add_source & pop_packet hot fields must reside in cache lines 0..1");
@@ -529,10 +534,15 @@ namespace {
 
     if (!checked_mul_sz(8u, coded_bytes, sz) || !alloc(sz, out.scratch_pkt_off)) return false;
     const size_t scalar_u32_cnt =
-        static_cast<size_t>(v_max) * 4u + static_cast<size_t>(u_words) * 2u +
-        static_cast<size_t>(u_cap) * 8u + 4u;
+        static_cast<size_t>(v_max) * 4u + static_cast<size_t>(u_cap) * 8u;
     if (!checked_mul_sz(scalar_u32_cnt, sizeof(uint32_t), sz) ||
         !alloc(sz, out.scalar_scratch_off)) return false;
+    const size_t dirty_u64_cnt =
+        static_cast<size_t>(u_words) + static_cast<size_t>(u_cap);
+    if (!checked_mul_sz(dirty_u64_cnt, sizeof(uint64_t), sz) ||
+        !alloc(sz, out.panel_dirty_off)) return false;
+    if (!checked_mul_sz(static_cast<size_t>(u_cap), sizeof(const uint8_t*), sz) ||
+        !alloc(sz, out.batch_ptrs_off)) return false;
     if (!checked_mul_sz(static_cast<size_t>(u_cap) + 1u, sizeof(DeliveryEntry), sz) ||
         !alloc(sz, out.delivery_off)) return false;
 
@@ -583,18 +593,15 @@ namespace {
 }
 
 [[nodiscard]] inline uint64_t* panel_dirty_mask_ptr(M2Decoder* dec) noexcept {
-    return reinterpret_cast<uint64_t*>(dec->scalar_scratch + static_cast<size_t>(4u) * dec->v_max);
+    return dec->panel_dirty_mask;
 }
 
 [[nodiscard]] inline uint32_t* panel_facs_ptr(M2Decoder* dec) noexcept {
-    return dec->scalar_scratch + static_cast<size_t>(4u) * dec->v_max +
-           static_cast<size_t>(2u) * dec->u_words;
+    return dec->scalar_scratch + static_cast<size_t>(4u) * dec->v_max;
 }
 
 [[nodiscard]] inline uint16_t* panel_pivs_ptr(M2Decoder* dec) noexcept {
-    return reinterpret_cast<uint16_t*>(
-        dec->scalar_scratch + static_cast<size_t>(4u) * dec->v_max +
-        static_cast<size_t>(2u) * dec->u_words + static_cast<size_t>(8u) * dec->u_cap);
+    return dec->panel_pivs;
 }
 
 [[nodiscard]] inline uint64_t* acquire_u_scratch(M2Decoder* dec,
@@ -735,6 +742,10 @@ inline void ring_store_at_slot(M2Decoder* dec, uint64_t seq, uint32_t slot, cons
     // If an older occupant is being evicted from ring_tags[slot] while still inside
     // [bit_hi - bit_cap, bit_hi), clear its bit in known_bits to preserve exact 1-to-1 sync!
     if (tag.valid != 0u && tag.seq < seq) {
+        if (dec->cache_valid && tag.seq >= dec->cache_lo && tag.seq < dec->cache_hi &&
+            bit_test(dec->cache_bits, static_cast<uint32_t>(tag.seq) & dec->bit_mask)) {
+            dec->cache_valid = false;
+        }
         if (dec->bit_hi <= static_cast<uint64_t>(dec->bit_cap) ||
             tag.seq >= dec->bit_hi - static_cast<uint64_t>(dec->bit_cap)) {
             bit_clear(dec->known_bits, static_cast<uint32_t>(tag.seq) & dec->bit_mask);
@@ -772,6 +783,10 @@ inline void ring_store_framed_at_slot(M2Decoder* dec,
         advance_known_bits_horizon(dec, seq + 1u);
     }
     if (tag.valid != 0u && tag.seq < seq) {
+        if (dec->cache_valid && tag.seq >= dec->cache_lo && tag.seq < dec->cache_hi &&
+            bit_test(dec->cache_bits, static_cast<uint32_t>(tag.seq) & dec->bit_mask)) {
+            dec->cache_valid = false;
+        }
         if (dec->bit_hi <= static_cast<uint64_t>(dec->bit_cap) ||
             tag.seq >= dec->bit_hi - static_cast<uint64_t>(dec->bit_cap)) {
             bit_clear(dec->known_bits, static_cast<uint32_t>(tag.seq) & dec->bit_mask);
@@ -996,6 +1011,10 @@ inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool init
                 pm &= (pm - 1ULL);
                 uint64_t* rmask = row_mask_ptr(dec, p);
                 uint32_t* prow = rref_row_ptr(dec, p);
+                const uint16_t pv = dec->piv_meta[p].piv_var;
+                if (pv < dec->v_max) {
+                    prow[pv] = 0u;
+                }
                 for (uint32_t wi = 0u; wi < dec->v_hi_words; ++wi) {
                     uint64_t rw = rmask[wi];
                     rmask[wi] = 0u;
@@ -1139,6 +1158,9 @@ SERVAL_NOINLINE void unlink_pivot_row(M2Decoder* dec,
 }
 
 SERVAL_NOINLINE void flush_m2_panel(M2Decoder* dec, const uint8_t* extra_src = nullptr) noexcept {
+    if (dec->panel_count >= 8u && extra_src != nullptr) {
+        flush_m2_panel(dec, nullptr);
+    }
     const uint32_t b = dec->panel_count;
     const uint32_t b_tot = b + ((extra_src != nullptr) ? 1u : 0u);
     if (b_tot == 0u) {
@@ -2948,6 +2970,9 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     uint64_t* maybe_gc_mask = acquire_v_scratch(dec, 3u, maybe_gc_mask_stk, v_words);
     bool any_maybe_gc = false;
 
+    if (any_elim && dec->panel_count >= 8u) {
+        flush_m2_panel(dec, nullptr);
+    }
     const uint32_t col_b = dec->panel_count;
     uint64_t* const pdirty = panel_dirty_mask_ptr(dec);
     uint32_t* const pfacs = panel_facs_ptr(dec);
@@ -3205,7 +3230,7 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
     uint32_t expirable_vars = 0u;
     if (SERVAL_UNLIKELY(dec->active_vars > 0u && cand_expire_floor > 0u &&
                         (!dec->min_active_seq_valid || dec->min_active_var_seq < cand_expire_floor))) {
-        for (uint32_t wi = 0u; wi < dec->v_words; ++wi) {
+        for (uint32_t wi = 0u; wi < dec->v_hi_words; ++wi) {
             uint64_t aw = dec->active_var_mask[wi];
             const uint32_t base = wi << 6u;
             while (aw != 0u) {
@@ -3428,11 +3453,9 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
         return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
 
-    if (SERVAL_UNLIKELY(expirable_vars > 0u)) {
-        (void)project_expired_below(dec, cand_expire_floor);
-    }
-
     // S-20: O(1 + S) direct zero-copy single-erasure fastpath when active_pivots == 0!
+    // Validate variable-length framing BEFORE committing project_expired_below so a rejected
+    // single-erasure equation never mutates active solver state (E-11).
     if (SERVAL_LIKELY(total_unknowns == 1u && dec->active_pivots == 0u)) {
         const uint32_t mp = miss_packed[0];
         const uint64_t s = win_start + static_cast<uint64_t>(mp & 0xFFFFu);
@@ -3471,7 +3494,17 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
                 if (s >= dec->bit_hi) {
                     advance_known_bits_horizon(dec, s + 1u);
                 }
+                if (existing_v != kInvalidIdx) {
+                    free_var_slot(dec, existing_v);
+                }
+                if (SERVAL_UNLIKELY(expirable_vars > 0u)) {
+                    (void)project_expired_below(dec, cand_expire_floor);
+                }
                 if (rtag.valid != 0u && rtag.seq < s) {
+                    if (dec->cache_valid && rtag.seq >= dec->cache_lo && rtag.seq < dec->cache_hi &&
+                        bit_test(dec->cache_bits, static_cast<uint32_t>(rtag.seq) & dec->bit_mask)) {
+                        dec->cache_valid = false;
+                    }
                     if (dec->bit_hi <= static_cast<uint64_t>(dec->bit_cap) ||
                         rtag.seq >= dec->bit_hi - static_cast<uint64_t>(dec->bit_cap)) {
                         bit_clear(dec->known_bits, static_cast<uint32_t>(rtag.seq) & dec->bit_mask);
@@ -3494,9 +3527,6 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
                         }
                     }
                 }
-                if (existing_v != kInvalidIdx) {
-                    free_var_slot(dec, existing_v);
-                }
                 enqueue_delivery(dec, s, DeliverySlotKind::Ring, static_cast<uint16_t>(rslot));
             } else {
                 uint8_t* const norm_rhs = scratch_slot_ptr(dec, 1u);
@@ -3505,10 +3535,13 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
                     ++dec->stats.inconsistent_rejected;
                     return SERVAL_STATUS_INCONSISTENT_EQUATION;
                 }
-                ring_store_if_not_older(dec, s, norm_rhs);
                 if (existing_v != kInvalidIdx) {
                     free_var_slot(dec, existing_v);
                 }
+                if (SERVAL_UNLIKELY(expirable_vars > 0u)) {
+                    (void)project_expired_below(dec, cand_expire_floor);
+                }
+                ring_store_if_not_older(dec, s, norm_rhs);
                 dec->transient_pinned = true;
                 enqueue_delivery(dec, s, DeliverySlotKind::TransientScratch, 1u);
             }
@@ -3521,6 +3554,10 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
             }
             return SERVAL_STATUS_OK;
         }
+    }
+
+    if (SERVAL_UNLIKELY(expirable_vars > 0u)) {
+        (void)project_expired_below(dec, cand_expire_floor);
     }
 
     uint32_t* in_row = dec->scalar_scratch;
@@ -4341,8 +4378,12 @@ serval_status_t m2_decoder_create(const InternalStreamOptions* opts,
         base + layout.scratch_pkt_off, size_t{8u} * layout.coded_bytes);
     dec->scalar_scratch = start_trivial_array<uint32_t>(
         base + layout.scalar_scratch_off,
-        static_cast<size_t>(layout.v_max) * 4u + static_cast<size_t>(layout.u_words) * 2u +
-            static_cast<size_t>(layout.u_cap) * 8u + 4u);
+        static_cast<size_t>(layout.v_max) * 4u + static_cast<size_t>(layout.u_cap) * 8u);
+    dec->panel_dirty_mask = start_trivial_array<uint64_t>(
+        base + layout.panel_dirty_off,
+        static_cast<size_t>(layout.u_words) + static_cast<size_t>(layout.u_cap));
+    dec->batch_synd_ptrs = start_trivial_array<const uint8_t*>(
+        base + layout.batch_ptrs_off, layout.u_cap);
     dec->delivery_q = start_trivial_array<DeliveryEntry>(
         base + layout.delivery_off, static_cast<size_t>(layout.u_cap) + 1u);
 
@@ -4899,7 +4940,10 @@ serval_status_t m2_decoder_add_source_framed(M2Decoder* dec,
     }
     const size_t hdr_b = write_len_header ? 4u : 0u;
     const size_t S = dec->coded_bytes;
-    if (SERVAL_UNLIKELY(hdr_b + raw_bytes > S)) {
+    if (SERVAL_UNLIKELY(hdr_b > S || raw_bytes > (S - hdr_b) ||
+                        raw_bytes > static_cast<size_t>(dec->opts.max_source_bytes) ||
+                        (!write_len_header && dec->opts.fixed_size != 0u &&
+                         raw_bytes != static_cast<size_t>(dec->opts.max_source_bytes)))) {
         out_fast_empty = m2_fast_empty_state(dec);
         return SERVAL_STATUS_INVALID_SIZE;
     }
@@ -5519,10 +5563,9 @@ SERVAL_NOINLINE bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
     uint32_t* const y_vec = dec->scalar_scratch + dec->v_max;
     uint32_t* const u_vec = dec->scalar_scratch + static_cast<size_t>(2u) * dec->v_max;
     uint32_t* const v_vec = dec->scalar_scratch + static_cast<size_t>(3u) * dec->v_max;
-    uint64_t* const miss_seqs = reinterpret_cast<uint64_t*>(panel_facs_ptr(dec));
-    uint32_t* const inv_row = panel_facs_ptr(dec) + static_cast<size_t>(2u) * e;
-    const uint8_t** const synd_ptrs =
-        reinterpret_cast<const uint8_t**>(panel_facs_ptr(dec) + static_cast<size_t>(4u) * e);
+    uint64_t* const miss_seqs = dec->panel_dirty_mask + dec->u_words;
+    uint32_t* const inv_row = panel_facs_ptr(dec);
+    const uint8_t** const synd_ptrs = dec->batch_synd_ptrs;
 
     uint64_t win_end = 0u;
     for (uint32_t r = 0u; r < e; ++r) {
@@ -5540,17 +5583,18 @@ SERVAL_NOINLINE bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
         const uint32_t ord31 = static_cast<uint32_t>(raw & 0x7FFFFFFFULL);
         uint64_t cand_end = 0u;
         if (!has_any_seen) {
-            if (end32 == 0u) return false;
-            cand_end = static_cast<uint64_t>(end32);
+            cand_end = (end32 == 0u) ? (uint64_t{1u} << 32u) : static_cast<uint64_t>(end32);
         } else {
-            const uint32_t ref_lo = static_cast<uint32_t>(high_end_seen & 0xFFFFFFFFULL);
-            const uint32_t udelta = end32 - ref_lo;
-            if (udelta <= 0x80000000u) {
-                cand_end = high_end_seen + static_cast<uint64_t>(udelta);
-            } else {
-                const uint64_t back = static_cast<uint64_t>(0u - udelta);
+            const int64_t sdelta = static_cast<int64_t>(static_cast<int32_t>(
+                end32 - static_cast<uint32_t>(high_end_seen & 0xFFFFFFFFULL)));
+            if (sdelta < 0) {
+                const uint64_t back = static_cast<uint64_t>(-sdelta);
                 if (high_end_seen <= back) return false;
                 cand_end = high_end_seen - back;
+            } else {
+                const uint64_t fwd = static_cast<uint64_t>(sdelta);
+                if (std::numeric_limits<uint64_t>::max() - high_end_seen < fwd) return false;
+                cand_end = high_end_seen + fwd;
             }
             if (cand_end == 0u) return false;
         }
@@ -5673,21 +5717,43 @@ SERVAL_NOINLINE bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
         u_vec[j] = serval::gf32_mul_log_with_tables(gj, serval::gf32_inv_log_with_tables(bj, tbl), tbl);
     }
 
-    // Step 3: Direct 8-lookup tower Cauchy inverse rows + single-pass 1-dst GEMM into ring slots!
-    for (uint32_t j = 0u; j < e; ++j) {
-        const uint64_t sj = miss_seqs[j];
+    // Step 3: Direct 8-lookup tower Cauchy inverse rows + single-pass 1-dst GEMM!
+    // E-03: Never overwrite a live occupied ring slot before ALL e recovered frames pass
+    // variable-length/padded framing validation (preserving zero-mutation fallback on failure!).
+    auto build_inv_row = [&](uint32_t j, uint64_t sj) noexcept {
         const Gf32MulPrecomp mul_uj(u_vec[j], tbl);
         for (uint32_t r = 0u; r < e; ++r) {
             const uint32_t inv_d = cauchy_coeff_gf32(tbl, x_vec[r] & 0x7FFFFFFFu, sj);
             const uint32_t uv = mul_uj.mul(v_vec[r]);
             inv_row[r] = serval::gf32_mul_log_with_tables(uv, inv_d, tbl);
         }
+    };
 
+    bool any_occupied_varlen = false;
+    uint8_t* const val_scratch = scratch_slot_ptr(dec, 0u);
+    for (uint32_t j = 0u; j < e; ++j) {
+        const uint64_t sj = miss_seqs[j];
+        build_inv_row(j, sj);
         const uint32_t rslot = ring_slot_fast(dec, sj);
-        uint8_t* const dst_j = ring_slot_ptr(dec, rslot);
+        const bool occupied = !dec->exact_fixed_framing && (dec->ring_tags[rslot].valid != 0u);
+        if (occupied) {
+            any_occupied_varlen = true;
+        }
+        uint8_t* const dst_j = occupied ? val_scratch : ring_slot_ptr(dec, rslot);
         dispatch_stream_dot_gf32_1dst(dec->kt->isa, dst_j, synd_ptrs, inv_row, e, S, /*accumulate=*/false);
         if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, dst_j))) {
             return false;
+        }
+    }
+    if (SERVAL_UNLIKELY(any_occupied_varlen)) {
+        for (uint32_t j = 0u; j < e; ++j) {
+            const uint64_t sj = miss_seqs[j];
+            const uint32_t rslot = ring_slot_fast(dec, sj);
+            if (dec->ring_tags[rslot].valid != 0u) {
+                build_inv_row(j, sj);
+                dispatch_stream_dot_gf32_1dst(
+                    dec->kt->isa, ring_slot_ptr(dec, rslot), synd_ptrs, inv_row, e, S, /*accumulate=*/false);
+            }
         }
     }
 
@@ -5699,6 +5765,10 @@ SERVAL_NOINLINE bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
         const uint32_t rslot = ring_slot_fast(dec, sj);
         RingTag& rtag = dec->ring_tags[rslot];
         if (rtag.valid != 0u && rtag.seq < sj) {
+            if (dec->cache_valid && rtag.seq >= dec->cache_lo && rtag.seq < dec->cache_hi &&
+                bit_test(dec->cache_bits, static_cast<uint32_t>(rtag.seq) & dec->bit_mask)) {
+                dec->cache_valid = false;
+            }
             if (dec->bit_hi <= static_cast<uint64_t>(dec->bit_cap) ||
                 rtag.seq >= dec->bit_hi - static_cast<uint64_t>(dec->bit_cap)) {
                 bit_clear(dec->known_bits, static_cast<uint32_t>(rtag.seq) & dec->bit_mask);

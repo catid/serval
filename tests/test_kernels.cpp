@@ -417,11 +417,155 @@ void test_19_v2_stream_dispatch_leaves(const std::vector<IsaLevel>& isas) {
 
 }  // namespace
 
+
+void test_r2_misaligned_tails_nr8_and_zero_cache(const std::vector<IsaLevel>& isas) {
+    SplitMix64 rng(0xB105B106ULL);
+    const KernelTable& ref_kt = get_kernels_for_isa(IsaLevel::Scalar);
+
+    // 1. Misaligned pointers (+1, +3, +17), non-multiple lengths, zero/unit coeffs, and 8-row matmul_gf8/matmul_gf16
+    const size_t lens[] = {1u, 15u, 16u, 17u, 31u, 32u, 33u, 34u, 63u, 64u, 65u, 68u};
+    const size_t misaligns[] = {1u, 3u, 17u};
+    for (size_t mis : misaligns) {
+        for (size_t len : lens) {
+            constexpr uint32_t ND = 8u, NS = 9u;
+            const size_t stride = 256u;
+            std::vector<uint8_t> src_buf(NS * stride * 4u + 64u);
+            std::vector<uint8_t> ref_buf(ND * stride * 4u + 64u);
+            std::vector<uint8_t> got_buf(ND * stride * 4u + 64u);
+            fill_rand(src_buf.data(), src_buf.size(), rng);
+            fill_rand(ref_buf.data(), ref_buf.size(), rng);
+
+            const uint8_t* s8[NS];
+            const uint8_t* s16_0[NS], *s16_1[NS];
+            for (uint32_t s = 0u; s < NS; ++s) {
+                s8[s] = src_buf.data() + mis + s * stride * 2u;
+                s16_0[s] = s8[s];
+                s16_1[s] = s8[s] + stride;
+            }
+
+            uint8_t mat8[ND * NS];
+            uint16_t mat16[ND * NS];
+            for (uint32_t k = 0u; k < ND * NS; ++k) {
+                // Deliberately include 0 and 1 coefficients alongside random field elements
+                if ((k % 7u) == 0u) {
+                    mat8[k] = 0u;
+                    mat16[k] = 0u;
+                } else if ((k % 7u) == 1u) {
+                    mat8[k] = 1u;
+                    mat16[k] = 1u;
+                } else {
+                    mat8[k] = rng.next8();
+                    mat16[k] = rng.next16();
+                }
+            }
+
+            for (IsaLevel isa : isas) {
+                const KernelTable& kt = get_kernels_for_isa(isa);
+                for (bool acc : {false, true}) {
+                    std::vector<uint8_t> r_cur = ref_buf;
+                    got_buf = ref_buf;
+                    uint8_t* r8[ND], *g8[ND];
+                    uint8_t* r16_0[ND], *r16_1[ND], *g16_0[ND], *g16_1[ND];
+                    for (uint32_t d = 0u; d < ND; ++d) {
+                        r8[d] = r_cur.data() + mis + d * stride * 2u;
+                        g8[d] = got_buf.data() + mis + d * stride * 2u;
+                        r16_0[d] = r8[d];
+                        r16_1[d] = r8[d] + stride;
+                        g16_0[d] = g8[d];
+                        g16_1[d] = g8[d] + stride;
+                    }
+                    ref_kt.matmul_gf8(r8, ND, s8, NS, mat8, 0u, len, acc);
+                    kt.matmul_gf8(g8, ND, s8, NS, mat8, 0u, len, acc);
+                    CHECK(r_cur == got_buf);
+
+                    r_cur = ref_buf;
+                    got_buf = ref_buf;
+                    ref_kt.matmul_gf16(make_plane_rows2(r16_0, r16_1), ND,
+                                       make_const_plane_rows2(s16_0, s16_1), NS,
+                                       mat16, 0u, len, acc);
+                    kt.matmul_gf16(make_plane_rows2(g16_0, g16_1), ND,
+                                   make_const_plane_rows2(s16_0, s16_1), NS,
+                                   mat16, 0u, len, acc);
+                    CHECK(r_cur == got_buf);
+                }
+
+                // Zero and unit coefficients across scale/mul_add GF8, GF16, GF32 on misaligned spans
+                for (uint32_t special : {0u, 1u}) {
+                    std::vector<uint8_t> r_sp = ref_buf;
+                    got_buf = ref_buf;
+                    ref_kt.scale_gf8(r_sp.data() + mis, src_buf.data() + mis, static_cast<uint8_t>(special), len);
+                    kt.scale_gf8(got_buf.data() + mis, src_buf.data() + mis, static_cast<uint8_t>(special), len);
+                    CHECK(r_sp == got_buf);
+
+                    ref_kt.mul_add_gf8(r_sp.data() + mis, src_buf.data() + mis + stride, static_cast<uint8_t>(special), len);
+                    kt.mul_add_gf8(got_buf.data() + mis, src_buf.data() + mis + stride, static_cast<uint8_t>(special), len);
+                    CHECK(r_sp == got_buf);
+
+                    uint8_t* rd4[4], *gd4[4];
+                    const uint8_t* sp4[4];
+                    for (int p = 0; p < 4; ++p) {
+                        rd4[p] = r_sp.data() + mis + p * stride;
+                        gd4[p] = got_buf.data() + mis + p * stride;
+                        sp4[p] = src_buf.data() + mis + p * stride;
+                    }
+                    ref_kt.scale_gf32(rd4, sp4, special, len);
+                    kt.scale_gf32(gd4, sp4, special, len);
+                    CHECK(r_sp == got_buf);
+                    ref_kt.mul_add_gf32(rd4, sp4, special, len);
+                    kt.mul_add_gf32(gd4, sp4, special, len);
+                    CHECK(r_sp == got_buf);
+                }
+            }
+        }
+    }
+
+    // 2. stream_dot_gf16_1dst & stream_dot_gf32_1dst across cnt in {0, 1, 2, 31, 32, 33} + B1-06 d==0 / A==0 zero-fill
+    constexpr size_t CB = 128u;
+    std::vector<uint8_t> slab(36u * CB);
+    fill_rand(slab.data(), slab.size(), rng);
+    const uint8_t* srcs[36];
+    uint16_t c16[36];
+    uint32_t c32[36];
+    for (uint32_t i = 0u; i < 36u; ++i) {
+        srcs[i] = slab.data() + i * CB;
+        c16[i] = (i == 1u) ? 0u : ((i == 2u) ? 1u : rng.next16());
+        c32[i] = (i == 1u) ? 0u : ((i == 2u) ? 1u : rng.next32());
+    }
+    const uint32_t cnts[] = {0u, 1u, 2u, 31u, 32u, 33u};
+    for (IsaLevel isa : isas) {
+        for (uint32_t cnt : cnts) {
+            for (bool acc : {false, true}) {
+                std::vector<uint8_t> r_dst(CB, 0xCCu), g_dst(CB, 0xCCu);
+                dispatch_stream_dot_gf16_1dst(IsaLevel::Scalar, r_dst.data(), srcs, c16, cnt, CB, acc);
+                dispatch_stream_dot_gf16_1dst(isa, g_dst.data(), srcs, c16, cnt, CB, acc);
+                CHECK(r_dst == g_dst);
+
+                std::fill(r_dst.begin(), r_dst.end(), 0x33u);
+                std::fill(g_dst.begin(), g_dst.end(), 0x33u);
+                dispatch_stream_dot_gf32_1dst(IsaLevel::Scalar, r_dst.data(), srcs, c32, cnt, CB, acc);
+                dispatch_stream_dot_gf32_1dst(isa, g_dst.data(), srcs, c32, cnt, CB, acc);
+                CHECK(r_dst == g_dst);
+            }
+        }
+
+        // B1-06: stream_m2_eval_cache zero-fills dst when d == 0 or A == 0 across all ISAs!
+        const uint8_t zc8[4] = {1u, 2u, 3u, 4u};
+        const uint16_t zc16[4] = {5u, 6u, 7u, 8u};
+        std::vector<uint8_t> dst_d0(CB, 0xEEu), dst_a0(CB, 0xFFu), zeros(CB, 0u);
+        dispatch_stream_m2_eval_cache(isa, dst_d0.data(), slab.data(), 4u, 0u, zc8, zc16, CB);
+        dispatch_stream_m2_eval_cache(isa, dst_a0.data(), slab.data(), 0u, 5u, zc8, zc16, CB);
+        CHECK(dst_d0 == zeros);
+        CHECK(dst_a0 == zeros);
+    }
+    std::printf("[PASS] R2 misaligned spans, NR=8 matmul, cnt={0,1,2,31,32,33}, and B1-06 empty-cache zero-fill\n");
+}
+
 int main() {
     const auto isas = supported_isas();
     CHECK(!isas.empty());
     test_9_slot_kernel_table(isas);
     test_19_v2_stream_dispatch_leaves(isas);
+    test_r2_misaligned_tails_nr8_and_zero_cache(isas);
     std::printf("ALL KERNEL TESTS PASSED!\n");
     return 0;
 }

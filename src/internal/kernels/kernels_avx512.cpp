@@ -28,7 +28,7 @@
 #endif
 
 // Reject every x86 extension that probe_host_caps() never checks for the Avx512 tier (it requires
-// only SSE..SSE4.2/POPCNT/PCLMUL/AVX/AVX2/FMA/BMI1/BMI2/F16C/AVX-512F+CD+BW+VL+DQ), so the
+// only SSE..SSE4.2/POPCNT/AVX/AVX2/FMA/BMI1/BMI2/F16C/AVX-512F+CD+BW+VL+DQ), so the
 // compiler can never auto-emit an instruction that a dispatched-to host might lack. Applies to
 // native MSVC too (/arch:AVX10.x defines __AVX10_VER__, /feature:APX defines __APX_F__).
 #if defined(__AVX512VBMI__) || defined(__AVX512VBMI2__) || defined(__AVX512VNNI__) || \
@@ -62,8 +62,8 @@
 # error "src/internal/kernels/kernels_avx512.cpp: unprobed ISA extension enabled (only the Avx512 tier set is allowed)"
 #endif
 
-#if defined(__GFNI__) || defined(__VPCLMULQDQ__) || defined(SERVAL_TU_AVX512_GFNI)
-# error "src/internal/kernels/kernels_avx512.cpp must NOT be compiled with -mgfni or -mvpclmulqdq"
+#if defined(__GFNI__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(SERVAL_TU_AVX512_GFNI)
+# error "src/internal/kernels/kernels_avx512.cpp must NOT be compiled with -mgfni, -mpclmul, or -mvpclmulqdq"
 #endif
 
 #if defined(_MSC_VER) && !defined(__clang__)

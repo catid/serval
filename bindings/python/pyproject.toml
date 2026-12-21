@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "serval"
 version = "1.0.0"
-description = "Python bindings for Serval (SERVAL_1.0, 22 C99 exports) unified streaming erasure coding"
+description = "Python bindings for Serval (SERVAL_1.0, 21 C99 exports) unified streaming erasure coding"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "BSD-3-Clause" }

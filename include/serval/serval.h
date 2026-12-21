@@ -16,15 +16,24 @@
  *      and MUST NOT be retried. Every status < 0 (including SERVAL_EMPTY and SERVAL_DRAIN)
  *      indicates that no packet was produced/popped or the input packet was NOT consumed.
  *   2. Backpressure & Callback Delivery: When serval_decoder_limits_t::on_recovered is non-NULL,
- *      solved packets are delivered synchronously to the callback and SERVAL_DRAIN never occurs.
+ *      solved packets are popped into internal callback-scratch memory and delivered synchronously
+ *      to `on_recovered` so SERVAL_DRAIN never occurs. `payload` is borrowed scratch memory valid
+ *      only during the callback invocation; `on_recovered` MUST NOT throw (`noexcept` in C++17+)
+ *      and MUST NOT mutate or destroy the active decoder (`SERVAL_INVALID` on reentrant calls).
  *      When on_recovered is NULL, recovered packets accumulate in the bounded internal ring; if
  *      the ring fills, add_source / add_repair returns SERVAL_DRAIN (< 0) without consuming the
  *      input packet — drain via serval_decoder_pop_recovered() and retry the unconsumed packet.
- *   3. Self-Describing Repair Frames & Non-Cryptographic Integrity: Repair frames carry their own
- *      causal window endpoint metadata (8 B tagged header in General, 67 B total in Tiny, 20 B
- *      CRC-16/CCITT header in Priority). Header checks and CRC-16 guard against accidental
- *      corruption and misframing only; run over an authenticated transport (DTLS / QUIC / SRTP /
- *      WireGuard AEAD) on untrusted networks.
+ *   3. Self-Describing Repair Frames, Endpoint Horizon & Non-Cryptographic Integrity: Repair
+ *      frames transmit modular exclusive window endpoints (`end_lo32` in 8 B General headers,
+ *      `end_lo16` in 20 B Priority CRC-16/CCITT headers, `end_lo8` in 67 B Tiny frames). Fresh
+ *      decoders bootstrap at sequence 0 (`win_end in [1, 2^32]` General, `[1, 2^15]` Priority,
+ *      `[1, 128]` Tiny) and unwrap subsequent repairs relative to the observed receive frontier
+ *      (`[-2^31, +2^31 - 1]` General, `[-2^15, +2^15 - 1]` Priority, `[-127, +128]` Tiny);
+ *      late-joining an in-progress stream beyond the unanchored horizon or after a blackout
+ *      exceeding half the endpoint modulus requires ingesting at least one source packet via
+ *      serval_decoder_add_source() to anchor the 64-bit sequence frontier. Header tags and
+ *      CRC-16 guard against accidental misframing/bitrot only; run over an authenticated
+ *      transport (DTLS / QUIC / SRTP / WireGuard AEAD) on untrusted networks.
  *   4. Zero Hot-Path Allocations & Workspace Sizing: Call serval_plan() once to resolve all
  *      defaults and query exact 64-byte-aligned workspace sizes. Note that General M2-DEC scales
  *      quadratically in max_active_erasures U (O(U * V * 4 + (W + U) * S) bytes; e.g., U = 256
@@ -57,6 +66,12 @@
 # define SERVAL_CALL __cdecl
 #else
 # define SERVAL_CALL
+#endif
+
+#if defined(__cplusplus) && (__cplusplus >= 201703L)
+# define SERVAL_NOEXCEPT_FN noexcept
+#else
+# define SERVAL_NOEXCEPT_FN
 #endif
 
 #ifdef __cplusplus
@@ -177,11 +192,16 @@ typedef struct {
     uint32_t max_source_bytes;
 } serval_request_t;
 
-/* Optional immediate zero-copy callback invoked as each erased source packet is recovered. */
+/*
+ * Optional synchronous callback invoked from internal callback-scratch storage as each erased
+ * source packet is recovered. Must not throw (`noexcept` in C++17+), `payload[0..packet.bytes)`
+ * is valid only during the callback call, and mutating/destroying the same decoder inside
+ * `on_recovered` is prohibited.
+ */
 typedef void (SERVAL_CALL *serval_recovered_fn)(
     void *user_context,
     serval_packet_t packet,
-    const uint8_t *payload);
+    const uint8_t *payload) SERVAL_NOEXCEPT_FN;
 
 /* Peer-shared stream wire contract ({0}-initializing selects W=128, S=1408, AUTO, VARLEN). */
 typedef struct {
@@ -261,6 +281,8 @@ static inline SERVAL_MAYBE_UNUSED void serval_decoder_limits_default(serval_deco
         return;
     }
     memset(limits, 0, sizeof(*limits));
+    limits->on_recovered = NULL;
+    limits->user_context = NULL;
 }
 
 /* Introspection (4) */
@@ -350,7 +372,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
 
 /*
  * Initialize a decoder in caller-provided 64-byte-aligned `workspace` (`>= plan.decoder_workspace_bytes`).
- * `limits` may be NULL for mode defaults. Always sets `*out_dec = NULL` on error.
+ * `limits` may be NULL for mode defaults.
+ * Always sets `*out_dec = NULL` on error (when `out_dec` is a valid non-overlapping pointer).
  */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_create(
     const serval_stream_params_t *params,

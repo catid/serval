@@ -37,11 +37,351 @@
 # endif
 # include <windows.h>
 #else
+# include <dlfcn.h>
 # include <pthread.h>
 # include <time.h>
 #endif
 
 namespace {
+
+// ============================================================================
+// Cross-ABI LD_PRELOAD Runtime Dispatch (HEAD SERVAL_1.0 + Baseline d0fb1c58)
+//   Keeps direct DT_NEEDED link to libserval.so via serval_version() while
+//   resolving signature-changed entry points via dlsym(RTLD_DEFAULT, ...) so
+//   verify_perf_gates.py --baseline-build drives BOTH libraries identically!
+// ============================================================================
+
+struct LegacyOptionsV0 {
+    uint64_t epoch;
+    uint32_t window_packets;
+    uint32_t max_packet_bytes;
+    uint32_t max_active_erasures;
+    uint32_t reorder_packets;
+    uint32_t pending_repairs;
+    uint32_t isa;
+    uint32_t enable_priority;
+    uint32_t fixed_size;
+    uint8_t code_seed[32];
+};
+
+struct LegacyFrameV0 {
+    uint64_t end;
+    size_t bytes;
+};
+
+struct LegacyPacketV0 {
+    uint64_t seq;
+    size_t bytes;
+    serval_priority_t priority;
+};
+
+struct BenchServalDispatch {
+    bool is_legacy;
+
+    serval_isa_t (SERVAL_CALL *fn_active_isa)(void);
+    int32_t (SERVAL_CALL *fn_isa_supported)(serval_isa_t);
+    const char* (SERVAL_CALL *fn_status_string)(serval_status_t);
+    serval_status_t (SERVAL_CALL *fn_enc_reset)(serval_encoder_t*, uint64_t);
+    serval_status_t (SERVAL_CALL *fn_dec_reset)(serval_decoder_t*, uint64_t);
+
+    // Modern HEAD entry points
+    serval_status_t (SERVAL_CALL *mod_plan)(
+        const serval_stream_params_t*, const serval_decoder_limits_t*, serval_plan_t*);
+    serval_status_t (SERVAL_CALL *mod_enc_create)(
+        const serval_stream_params_t*, serval_isa_t, void*, size_t, serval_encoder_t**);
+    serval_status_t (SERVAL_CALL *mod_dec_create)(
+        const serval_stream_params_t*, const serval_decoder_limits_t*, void*, size_t, serval_decoder_t**);
+    serval_status_t (SERVAL_CALL *mod_enc_add_source)(
+        serval_encoder_t*, const uint8_t*, size_t, serval_priority_t, uint64_t*);
+    serval_status_t (SERVAL_CALL *mod_enc_emit_repair)(
+        serval_encoder_t*, const serval_request_t*, uint8_t*, size_t, serval_frame_t*);
+    serval_status_t (SERVAL_CALL *mod_dec_add_source)(
+        serval_decoder_t*, uint64_t, const uint8_t*, size_t, serval_priority_t);
+    serval_status_t (SERVAL_CALL *mod_dec_add_repair)(
+        serval_decoder_t*, const uint8_t*, size_t);
+    serval_status_t (SERVAL_CALL *mod_dec_pop_recovered)(
+        serval_decoder_t*, uint8_t*, size_t, serval_packet_t*);
+
+    // Legacy d0fb1c58 entry points
+    serval_status_t (SERVAL_CALL *leg_enc_ws_bytes)(const LegacyOptionsV0*, size_t*);
+    serval_status_t (SERVAL_CALL *leg_dec_ws_bytes)(const LegacyOptionsV0*, size_t*);
+    serval_status_t (SERVAL_CALL *leg_rep_max_bytes)(const LegacyOptionsV0*, size_t*);
+    serval_status_t (SERVAL_CALL *leg_enc_create)(
+        const LegacyOptionsV0*, void*, size_t, serval_encoder_t**);
+    serval_status_t (SERVAL_CALL *leg_dec_create)(
+        const LegacyOptionsV0*, void*, size_t, serval_decoder_t**);
+    serval_status_t (SERVAL_CALL *leg_enc_add_source)(
+        serval_encoder_t*, uint64_t, serval_priority_t, const uint8_t*, size_t);
+    serval_status_t (SERVAL_CALL *leg_enc_emit_repair)(
+        serval_encoder_t*, serval_request_t, uint8_t*, size_t, LegacyFrameV0*);
+    serval_status_t (SERVAL_CALL *leg_dec_add_source)(
+        serval_decoder_t*, uint64_t, serval_priority_t, const uint8_t*, size_t);
+    serval_status_t (SERVAL_CALL *leg_dec_add_repair)(
+        serval_decoder_t*, uint64_t, const uint8_t*, size_t);
+    serval_status_t (SERVAL_CALL *leg_dec_pop_recovered)(
+        serval_decoder_t*, uint8_t*, size_t, LegacyPacketV0*);
+};
+
+static BenchServalDispatch g_bapi{};
+
+template <typename FnPtr>
+static bool resolve_sym(FnPtr* out, const char* name) {
+#if defined(_WIN32)
+    (void)out;
+    (void)name;
+    return false;
+#else
+    void* p = dlsym(RTLD_DEFAULT, name);
+    if (p == nullptr) return false;
+    std::memcpy(out, &p, sizeof(p));
+    return true;
+#endif
+}
+
+static bool init_bench_serval_api() {
+#if defined(_WIN32)
+    g_bapi.is_legacy = false;
+    g_bapi.fn_active_isa = &serval_active_isa;
+    g_bapi.fn_isa_supported = &serval_isa_supported;
+    g_bapi.fn_status_string = &serval_status_string;
+    g_bapi.fn_enc_reset = &serval_encoder_reset;
+    g_bapi.fn_dec_reset = &serval_decoder_reset;
+    g_bapi.mod_plan = &serval_plan;
+    g_bapi.mod_enc_create = &serval_encoder_create;
+    g_bapi.mod_dec_create = &serval_decoder_create;
+    g_bapi.mod_enc_add_source = &serval_encoder_add_source;
+    g_bapi.mod_enc_emit_repair = &serval_encoder_emit_repair;
+    g_bapi.mod_dec_add_source = &serval_decoder_add_source;
+    g_bapi.mod_dec_add_repair = &serval_decoder_add_repair;
+    g_bapi.mod_dec_pop_recovered = &serval_decoder_pop_recovered;
+    return true;
+#else
+    if (!resolve_sym(&g_bapi.fn_active_isa, "serval_active_isa") ||
+        !resolve_sym(&g_bapi.fn_isa_supported, "serval_isa_supported") ||
+        !resolve_sym(&g_bapi.fn_status_string, "serval_status_string") ||
+        !resolve_sym(&g_bapi.fn_enc_reset, "serval_encoder_reset") ||
+        !resolve_sym(&g_bapi.fn_dec_reset, "serval_decoder_reset")) {
+        return false;
+    }
+    if (resolve_sym(&g_bapi.mod_plan, "serval_plan")) {
+        g_bapi.is_legacy = false;
+        return resolve_sym(&g_bapi.mod_enc_create, "serval_encoder_create") &&
+               resolve_sym(&g_bapi.mod_dec_create, "serval_decoder_create") &&
+               resolve_sym(&g_bapi.mod_enc_add_source, "serval_encoder_add_source") &&
+               resolve_sym(&g_bapi.mod_enc_emit_repair, "serval_encoder_emit_repair") &&
+               resolve_sym(&g_bapi.mod_dec_add_source, "serval_decoder_add_source") &&
+               resolve_sym(&g_bapi.mod_dec_add_repair, "serval_decoder_add_repair") &&
+               resolve_sym(&g_bapi.mod_dec_pop_recovered, "serval_decoder_pop_recovered");
+    }
+    g_bapi.is_legacy = true;
+    return resolve_sym(&g_bapi.leg_enc_ws_bytes, "serval_encoder_workspace_bytes") &&
+           resolve_sym(&g_bapi.leg_dec_ws_bytes, "serval_decoder_workspace_bytes") &&
+           resolve_sym(&g_bapi.leg_rep_max_bytes, "serval_repair_max_bytes") &&
+           resolve_sym(&g_bapi.leg_enc_create, "serval_encoder_create") &&
+           resolve_sym(&g_bapi.leg_dec_create, "serval_decoder_create") &&
+           resolve_sym(&g_bapi.leg_enc_add_source, "serval_encoder_add_source") &&
+           resolve_sym(&g_bapi.leg_enc_emit_repair, "serval_encoder_emit_repair") &&
+           resolve_sym(&g_bapi.leg_dec_add_source, "serval_decoder_add_source") &&
+           resolve_sym(&g_bapi.leg_dec_add_repair, "serval_decoder_add_repair") &&
+           resolve_sym(&g_bapi.leg_dec_pop_recovered, "serval_decoder_pop_recovered");
+#endif
+}
+
+static serval_status_t map_leg_status(serval_status_t st) {
+    switch (st) {
+        case 0: return SERVAL_OK;
+        case 1: return SERVAL_EMPTY;
+        case 2: return SERVAL_DRAIN;
+        case 3: return SERVAL_DEFERRED;
+        case 4: return SERVAL_DUPLICATE;
+        case 5: return SERVAL_DEPENDENT;
+        case 6: return SERVAL_EXPIRED;
+        default: return st;
+    }
+}
+
+static serval_status_t unmap_leg_status(serval_status_t st) {
+    switch (st) {
+        case SERVAL_EMPTY: return 1;
+        case SERVAL_DRAIN: return 2;
+        case SERVAL_DEFERRED: return 3;
+        case SERVAL_DUPLICATE: return 4;
+        case SERVAL_DEPENDENT: return 5;
+        case SERVAL_EXPIRED: return 6;
+        default: return st;
+    }
+}
+
+static uint32_t to_leg_isa(serval_isa_t isa) {
+    return (isa == SERVAL_AUTO) ? UINT32_MAX : (static_cast<uint32_t>(isa) - 1u);
+}
+
+static void make_leg_options(const serval_stream_params_t* params,
+                             const serval_decoder_limits_t* limits,
+                             serval_isa_t isa_override,
+                             LegacyOptionsV0* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->epoch = params->epoch;
+    out->window_packets = params->window_packets;
+    out->max_packet_bytes = params->max_packet_bytes;
+    out->max_active_erasures = (limits != nullptr) ? limits->max_active_erasures : 0u;
+    if (limits == nullptr || limits->reorder_packets == 0u) {
+        out->reorder_packets = UINT32_MAX;
+    } else if (limits->reorder_packets == SERVAL_NONE) {
+        out->reorder_packets = 0u;
+    } else {
+        out->reorder_packets = limits->reorder_packets;
+    }
+    if (limits == nullptr || limits->pending_repairs == 0u) {
+        out->pending_repairs = UINT32_MAX;
+    } else if (limits->pending_repairs == SERVAL_NONE) {
+        out->pending_repairs = 0u;
+    } else {
+        out->pending_repairs = limits->pending_repairs;
+    }
+    out->isa = to_leg_isa(isa_override);
+    out->enable_priority = (params->mode == SERVAL_MODE_PRIORITY) ? 1u : 0u;
+    out->fixed_size = (params->framing == SERVAL_FIXED_SIZE) ? 1u : 0u;
+    std::memcpy(out->code_seed, params->code_seed, 32u);
+}
+
+static const char* b_status_string(serval_status_t st) {
+    return g_bapi.fn_status_string(g_bapi.is_legacy ? unmap_leg_status(st) : st);
+}
+
+static serval_isa_t b_active_isa() {
+    const uint32_t raw = static_cast<uint32_t>(g_bapi.fn_active_isa());
+    return static_cast<serval_isa_t>(g_bapi.is_legacy ? (raw + 1u) : raw);
+}
+
+static int32_t b_isa_supported(serval_isa_t isa) {
+    return g_bapi.fn_isa_supported(
+        static_cast<serval_isa_t>(g_bapi.is_legacy ? to_leg_isa(isa) : static_cast<uint32_t>(isa)));
+}
+
+static serval_status_t b_plan(const serval_stream_params_t* params,
+                              const serval_decoder_limits_t* limits,
+                              serval_plan_t* out_plan) {
+    if (!g_bapi.is_legacy) {
+        return g_bapi.mod_plan(params, limits, out_plan);
+    }
+    std::memset(out_plan, 0, sizeof(*out_plan));
+    const serval_isa_t req_isa = (limits != nullptr) ? limits->isa : static_cast<serval_isa_t>(SERVAL_AUTO);
+    LegacyOptionsV0 lo{};
+    make_leg_options(params, limits, req_isa, &lo);
+    serval_status_t st = map_leg_status(g_bapi.leg_enc_ws_bytes(&lo, &out_plan->encoder_workspace_bytes));
+    if (st != SERVAL_OK) return st;
+    st = map_leg_status(g_bapi.leg_dec_ws_bytes(&lo, &out_plan->decoder_workspace_bytes));
+    if (st != SERVAL_OK) return st;
+    st = map_leg_status(g_bapi.leg_rep_max_bytes(&lo, &out_plan->max_repair_bytes));
+    if (st != SERVAL_OK) return st;
+    out_plan->resolved_mode = params->mode;
+    out_plan->resolved_isa = (req_isa == SERVAL_AUTO) ? b_active_isa() : req_isa;
+    return SERVAL_OK;
+}
+
+static serval_status_t b_encoder_create(const serval_stream_params_t* params,
+                                        serval_isa_t isa,
+                                        void* ws,
+                                        size_t ws_bytes,
+                                        serval_encoder_t** out_enc) {
+    if (!g_bapi.is_legacy) {
+        return g_bapi.mod_enc_create(params, isa, ws, ws_bytes, out_enc);
+    }
+    LegacyOptionsV0 lo{};
+    make_leg_options(params, nullptr, isa, &lo);
+    return map_leg_status(g_bapi.leg_enc_create(&lo, ws, ws_bytes, out_enc));
+}
+
+static serval_status_t b_decoder_create(const serval_stream_params_t* params,
+                                        const serval_decoder_limits_t* limits,
+                                        void* ws,
+                                        size_t ws_bytes,
+                                        serval_decoder_t** out_dec) {
+    if (!g_bapi.is_legacy) {
+        return g_bapi.mod_dec_create(params, limits, ws, ws_bytes, out_dec);
+    }
+    const serval_isa_t req_isa = (limits != nullptr) ? limits->isa : static_cast<serval_isa_t>(SERVAL_AUTO);
+    LegacyOptionsV0 lo{};
+    make_leg_options(params, limits, req_isa, &lo);
+    return map_leg_status(g_bapi.leg_dec_create(&lo, ws, ws_bytes, out_dec));
+}
+
+static serval_status_t b_encoder_reset(serval_encoder_t* enc, uint64_t epoch) {
+    const serval_status_t st = g_bapi.fn_enc_reset(enc, epoch);
+    return g_bapi.is_legacy ? map_leg_status(st) : st;
+}
+
+static serval_status_t b_decoder_reset(serval_decoder_t* dec, uint64_t epoch) {
+    const serval_status_t st = g_bapi.fn_dec_reset(dec, epoch);
+    return g_bapi.is_legacy ? map_leg_status(st) : st;
+}
+
+static inline serval_status_t b_encoder_add_source(serval_encoder_t* enc,
+                                                   uint64_t seq,
+                                                   const uint8_t* data,
+                                                   size_t bytes,
+                                                   serval_priority_t pri) {
+    if (!g_bapi.is_legacy) {
+        return g_bapi.mod_enc_add_source(enc, data, bytes, pri, nullptr);
+    }
+    return map_leg_status(g_bapi.leg_enc_add_source(enc, seq, pri, data, bytes));
+}
+
+static inline serval_status_t b_encoder_emit_repair(serval_encoder_t* enc,
+                                                    const serval_request_t* req,
+                                                    uint8_t* dst,
+                                                    size_t cap,
+                                                    serval_frame_t* out_frame) {
+    if (!g_bapi.is_legacy) {
+        return g_bapi.mod_enc_emit_repair(enc, req, dst, cap, out_frame);
+    }
+    LegacyFrameV0 lf{};
+    const serval_status_t st = map_leg_status(g_bapi.leg_enc_emit_repair(enc, *req, dst, cap, &lf));
+    if (out_frame != nullptr) {
+        out_frame->end = lf.end;
+        out_frame->bytes = static_cast<uint32_t>(lf.bytes);
+    }
+    return st;
+}
+
+static inline serval_status_t b_decoder_add_source(serval_decoder_t* dec,
+                                                   uint64_t seq,
+                                                   const uint8_t* data,
+                                                   size_t bytes,
+                                                   serval_priority_t pri) {
+    if (!g_bapi.is_legacy) {
+        return g_bapi.mod_dec_add_source(dec, seq, data, bytes, pri);
+    }
+    return map_leg_status(g_bapi.leg_dec_add_source(dec, seq, pri, data, bytes));
+}
+
+static inline serval_status_t b_decoder_add_repair(serval_decoder_t* dec,
+                                                   uint64_t end,
+                                                   const uint8_t* wire,
+                                                   size_t bytes) {
+    if (!g_bapi.is_legacy) {
+        return g_bapi.mod_dec_add_repair(dec, wire, bytes);
+    }
+    return map_leg_status(g_bapi.leg_dec_add_repair(dec, end, wire, bytes));
+}
+
+static inline serval_status_t b_decoder_pop_recovered(serval_decoder_t* dec,
+                                                      uint8_t* dst,
+                                                      size_t cap,
+                                                      serval_packet_t* out_pkt) {
+    if (!g_bapi.is_legacy) {
+        return g_bapi.mod_dec_pop_recovered(dec, dst, cap, out_pkt);
+    }
+    LegacyPacketV0 lp{};
+    const serval_status_t st = map_leg_status(g_bapi.leg_dec_pop_recovered(dec, dst, cap, &lp));
+    if (out_pkt != nullptr) {
+        out_pkt->seq = lp.seq;
+        out_pkt->bytes = static_cast<uint32_t>(lp.bytes);
+        out_pkt->priority = lp.priority;
+    }
+    return st;
+}
 
 // ============================================================================
 // Baseline Utilities (Zero STL Templates -> Zero COMDAT / Zero Weak FUNC)
@@ -681,10 +1021,10 @@ static void m2_mt_worker_run(void* raw_arg) {
         const uint64_t st_seed = (cfg.seed ^ UINT64_C(0x1111) ^ tid_salt) +
                                  static_cast<uint64_t>(st_i) * UINT64_C(0x94D049BB133111EB);
         make_code_seed(eo.code_seed, st_seed);
-        if (serval_encoder_create(&eo, ctx->dec_limits.isa,
+        if (b_encoder_create(&eo, ctx->dec_limits.isa,
                                   enc_ws_all + static_cast<size_t>(st_i) * ctx->enc_ws_bytes,
                                   ctx->enc_ws_bytes, &encs[st_i]) != SERVAL_OK ||
-            serval_decoder_create(&eo, &ctx->dec_limits,
+            b_decoder_create(&eo, &ctx->dec_limits,
                                   dec_ws_all + static_cast<size_t>(st_i) * ctx->dec_ws_bytes,
                                   ctx->dec_ws_bytes, &decs[st_i]) != SERVAL_OK) {
             rc = 1;
@@ -723,8 +1063,8 @@ static void m2_mt_worker_run(void* raw_arg) {
 
         for (uint32_t st_i = 0u; st_i < spt; ++st_i) {
             const uint64_t ep_id = static_cast<uint64_t>(pass_idx) * static_cast<uint64_t>(spt) + st_i + 1u;
-            if (serval_encoder_reset(encs[st_i], ep_id) != SERVAL_OK ||
-                serval_decoder_reset(decs[st_i], ep_id) != SERVAL_OK) {
+            if (b_encoder_reset(encs[st_i], ep_id) != SERVAL_OK ||
+                b_decoder_reset(decs[st_i], ep_id) != SERVAL_OK) {
                 rc = 1;
                 break;
             }
@@ -750,7 +1090,7 @@ static void m2_mt_worker_run(void* raw_arg) {
             uint8_t* rf = rec_all + static_cast<size_t>(st_i) * total_srcs;
             for (;;) {
                 serval_packet_t pkt{};
-                const serval_status_t pst = serval_decoder_pop_recovered(decs[st_i], scratch_pop, pkt_bytes, &pkt);
+                const serval_status_t pst = b_decoder_pop_recovered(decs[st_i], scratch_pop, pkt_bytes, &pkt);
                 if (pst == SERVAL_EMPTY) {
                     if (out_cnt) *out_cnt = cnt;
                     return true;
@@ -777,7 +1117,7 @@ static void m2_mt_worker_run(void* raw_arg) {
             uint8_t* rf = rec_all + static_cast<size_t>(st_i) * total_srcs;
             serval_status_t dst = SERVAL_DRAIN;
             for (uint32_t tries = 0u; tries < 64u; ++tries) {
-                dst = serval_decoder_add_source(decs[st_i], dseq, ptr, pkt_bytes, SERVAL_HIGH);
+                dst = b_decoder_add_source(decs[st_i], dseq, ptr, pkt_bytes, SERVAL_HIGH);
                 if (dst != SERVAL_DRAIN) break;
                 uint32_t dr = 0u;
                 if (!pregen_drain(st_i, &dr) || dr == 0u) return false;
@@ -797,14 +1137,14 @@ static void m2_mt_worker_run(void* raw_arg) {
             uint8_t* wdst = rep_pool + static_cast<size_t>(rslot) * wire_slot_stride;
             const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
             serval_frame_t frame{};
-            if (serval_encoder_emit_repair(encs[st_i], &req, wdst, wire_slot_stride, &frame) != SERVAL_OK ||
+            if (b_encoder_emit_repair(encs[st_i], &req, wdst, wire_slot_stride, &frame) != SERVAL_OK ||
                 frame.bytes != wire_bytes_len) {
                 return false;
             }
 
             serval_status_t rst = SERVAL_DRAIN;
             for (uint32_t tries = 0u; tries < 64u; ++tries) {
-                rst = serval_decoder_add_repair(decs[st_i], wdst, wire_bytes_len);
+                rst = b_decoder_add_repair(decs[st_i], static_cast<uint64_t>(newest_seq) + 1u, wdst, wire_bytes_len);
                 if (rst != SERVAL_DRAIN) break;
                 uint32_t dr = 0u;
                 if (!pregen_drain(st_i, &dr) || dr == 0u) return false;
@@ -818,7 +1158,7 @@ static void m2_mt_worker_run(void* raw_arg) {
         for (uint32_t st_i = 0u; rc == 0 && st_i < spt; ++st_i) {
             for (uint32_t seq = 0u; seq < total_srcs; ++seq) {
                 const uint8_t* ptr = src_pool + static_cast<size_t>(seq) * pkt_bytes;
-                if (serval_encoder_add_source(encs[st_i], ptr, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) {
+                if (b_encoder_add_source(encs[st_i], seq, ptr, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
                     rc = 1;
                     break;
                 }
@@ -895,7 +1235,7 @@ static void m2_mt_worker_run(void* raw_arg) {
         size_t max_ev_len = 0u;
         for (uint32_t st_i = 0u; rc == 0 && st_i < spt; ++st_i) {
             const uint64_t ep_id = static_cast<uint64_t>(pass_idx) * static_cast<uint64_t>(spt) + st_i + 1u;
-            if (serval_decoder_reset(decs[st_i], ep_id) != SERVAL_OK) {
+            if (b_decoder_reset(decs[st_i], ep_id) != SERVAL_OK) {
                 rc = 1;
                 break;
             }
@@ -930,7 +1270,7 @@ static void m2_mt_worker_run(void* raw_arg) {
                 serval_packet_t pkt{};
                 uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                 if (!now_ns(&t0)) return false;
-                const serval_status_t pst = serval_decoder_pop_recovered(decs[st_i], pdst, pkt_bytes, &pkt);
+                const serval_status_t pst = b_decoder_pop_recovered(decs[st_i], pdst, pkt_bytes, &pkt);
                 if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) return false;
                 pass_dec_ns += dt;
                 if (pst == SERVAL_EMPTY) {
@@ -960,7 +1300,7 @@ static void m2_mt_worker_run(void* raw_arg) {
                     for (uint32_t tries = 0u; tries < 64u; ++tries) {
                         uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                         if (!now_ns(&t0)) { rc = 1; break; }
-                        dst = serval_decoder_add_source(decs[st_i], ev.seq_or_newest, ptr, pkt_bytes, SERVAL_HIGH);
+                        dst = b_decoder_add_source(decs[st_i], ev.seq_or_newest, ptr, pkt_bytes, SERVAL_HIGH);
                         if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
                         pass_dec_ns += dt;
                         call_dt += dt;
@@ -981,7 +1321,7 @@ static void m2_mt_worker_run(void* raw_arg) {
                     for (uint32_t tries = 0u; tries < 64u; ++tries) {
                         uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                         if (!now_ns(&t0)) { rc = 1; break; }
-                        rst = serval_decoder_add_repair(decs[st_i], wptr, wire_bytes_len);
+                        rst = b_decoder_add_repair(decs[st_i], static_cast<uint64_t>(ev.seq_or_newest) + 1u, wptr, wire_bytes_len);
                         if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
                         pass_dec_ns += dt;
                         call_dt += dt;
@@ -1064,22 +1404,22 @@ static void m2_mt_worker_run(void* raw_arg) {
     // Post-timing 1-loss probe if --loss 0 & verify enabled
     if (rc == 0 && cfg.verify && ctx->total_lost == 0u && ctx->verified_checks == 0u) {
         const uint32_t probe_n = (cfg.w < 16u) ? cfg.w : 16u;
-        if (serval_encoder_reset(encs[0], 777u) != SERVAL_OK ||
-            serval_decoder_reset(decs[0], 777u) != SERVAL_OK) {
+        if (b_encoder_reset(encs[0], 777u) != SERVAL_OK ||
+            b_decoder_reset(decs[0], 777u) != SERVAL_OK) {
             rc = 1;
         } else {
             for (uint32_t i = 0u; rc == 0 && i < probe_n; ++i) {
                 const uint8_t* ptr = src_pool + static_cast<size_t>(i) * pkt_bytes;
-                if (serval_encoder_add_source(encs[0], ptr, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) { rc = 1; break; }
-                if (i > 0u && serval_decoder_add_source(decs[0], i, ptr, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) { rc = 1; break; }
+                if (b_encoder_add_source(encs[0], i, ptr, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) { rc = 1; break; }
+                if (i > 0u && b_decoder_add_source(decs[0], i, ptr, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) { rc = 1; break; }
             }
             const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
             serval_frame_t frame{};
             serval_packet_t pkt{};
             if (rc == 0 &&
-                (serval_encoder_emit_repair(encs[0], &req, rep_pool, wire_slot_stride, &frame) != SERVAL_OK ||
-                 serval_decoder_add_repair(decs[0], rep_pool, frame.bytes) != SERVAL_OK ||
-                 serval_decoder_pop_recovered(decs[0], scratch_pop, pkt_bytes, &pkt) != SERVAL_OK ||
+                (b_encoder_emit_repair(encs[0], &req, rep_pool, wire_slot_stride, &frame) != SERVAL_OK ||
+                 b_decoder_add_repair(decs[0], frame.end, rep_pool, frame.bytes) != SERVAL_OK ||
+                 b_decoder_pop_recovered(decs[0], scratch_pop, pkt_bytes, &pkt) != SERVAL_OK ||
                  pkt.seq != 0u || pkt.bytes != pkt_bytes ||
                  std::memcmp(scratch_pop, src_pool, pkt_bytes) != 0)) {
                 rc = 1;
@@ -1265,10 +1605,10 @@ static int run_sweep_m2(const CliConfig& cfg) {
         dec_limits.reorder_packets = (cfg.reorder < 32u) ? 32u : cfg.reorder;
     }
 
-    const serval_status_t st = serval_plan(&params, &dec_limits, &plan);
+    const serval_status_t st = b_plan(&params, &dec_limits, &plan);
     if (st != SERVAL_OK) {
-        std::fprintf(stderr, "[ERROR] m2 serval_plan(W=%u,S=%u) failed: %d (%s)\n",
-                     cfg.w, cfg.s, st, serval_status_string(st));
+        std::fprintf(stderr, "[ERROR] m2 b_plan(W=%u,S=%u) failed: %d (%s)\n",
+                     cfg.w, cfg.s, st, b_status_string(st));
         return 1;
     }
     const size_t enc_ws_bytes = plan.encoder_workspace_bytes;
@@ -1333,8 +1673,8 @@ static int run_sweep_m2(const CliConfig& cfg) {
     uint32_t delivered_sources = 0u;
     uint32_t reorder_inversions = 0u;
 
-    if (serval_encoder_create(&params, dec_limits.isa, enc_ws, enc_ws_bytes, &enc) != SERVAL_OK ||
-        serval_decoder_create(&params, &dec_limits, dec_ws, dec_ws_bytes, &dec) != SERVAL_OK) {
+    if (b_encoder_create(&params, dec_limits.isa, enc_ws, enc_ws_bytes, &enc) != SERVAL_OK ||
+        b_decoder_create(&params, &dec_limits, dec_ws, dec_ws_bytes, &dec) != SERVAL_OK) {
         std::fprintf(stderr, "[ERROR] m2 create failed\n");
         rc = 1;
     }
@@ -1362,7 +1702,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
                 std::fprintf(stderr, "[ERROR] m2 clock_gettime failed\n");
                 return false;
             }
-            const serval_status_t pst = serval_decoder_pop_recovered(
+            const serval_status_t pst = b_decoder_pop_recovered(
                 dec, pop_buf, pkt_bytes, &pkt);
             const uint64_t out_seq = pkt.seq;
             const size_t out_bytes = pkt.bytes;
@@ -1377,7 +1717,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
             }
             if (pst != SERVAL_OK) {
                 std::fprintf(stderr, "[ERROR] m2 pop_recovered failed: %d (%s)\n",
-                             pst, serval_status_string(pst));
+                             pst, b_status_string(pst));
                 return false;
             }
             if (n_pop >= max_src_samples) {
@@ -1428,7 +1768,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
         for (uint32_t tries = 0u; tries < 64u; ++tries) {
             uint64_t t0 = 0u, t1 = 0u, dt = 0u;
             if (!now_ns(&t0)) return false;
-            dst = serval_decoder_add_source(dec, seq, ptr, pkt_bytes, SERVAL_HIGH);
+            dst = b_decoder_add_source(dec, seq, ptr, pkt_bytes, SERVAL_HIGH);
             if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) return false;
             total_dec_ns += dt;
             call_total_dt += dt;
@@ -1451,7 +1791,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
         }
         if (dst != SERVAL_OK && dst != SERVAL_DUPLICATE) {
             std::fprintf(stderr, "[ERROR] m2 add_source(seq=%llu) failed: %d (%s)\n",
-                         static_cast<unsigned long long>(seq), dst, serval_status_string(dst));
+                         static_cast<unsigned long long>(seq), dst, b_status_string(dst));
             return false;
         }
         if (n_add_src >= max_src_samples) {
@@ -1462,14 +1802,14 @@ static int run_sweep_m2(const CliConfig& cfg) {
         return drain_recovered(nullptr);
     };
 
-    auto feed_repair_to_dec = [&](uint64_t rord, uint64_t /*newest_seq*/,
+    auto feed_repair_to_dec = [&](uint64_t rord, uint64_t newest_seq,
                                   const uint8_t* buf, size_t len, bool record_sample) -> bool {
         uint64_t call_total_dt = 0u;
         serval_status_t rst = SERVAL_DRAIN;
         for (uint32_t tries = 0u; tries < 64u; ++tries) {
             uint64_t t0 = 0u, t1 = 0u, dt = 0u;
             if (!now_ns(&t0)) return false;
-            rst = serval_decoder_add_repair(dec, buf, len);
+            rst = b_decoder_add_repair(dec, newest_seq + 1u, buf, len);
             if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) return false;
             total_dec_ns += dt;
             call_total_dt += dt;
@@ -1486,7 +1826,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
         }
         if (rst != SERVAL_OK && rst != SERVAL_DEPENDENT && rst != SERVAL_DEFERRED) {
             std::fprintf(stderr, "[ERROR] m2 add_repair(ord=%llu) failed: %d (%s)\n",
-                         static_cast<unsigned long long>(rord), rst, serval_status_string(rst));
+                         static_cast<unsigned long long>(rord), rst, b_status_string(rst));
             return false;
         }
         if (record_sample) {
@@ -1508,8 +1848,8 @@ static int run_sweep_m2(const CliConfig& cfg) {
     for (uint32_t pass_idx = 0u; rc == 0 && pass_idx < warmup_passes + timed_passes; ++pass_idx) {
         const bool is_timed_pass = (pass_idx >= warmup_passes);
         if (pass_idx > 0u) {
-            if (serval_encoder_reset(enc, static_cast<uint64_t>(pass_idx) + 1u) != SERVAL_OK ||
-                serval_decoder_reset(dec, static_cast<uint64_t>(pass_idx) + 1u) != SERVAL_OK) {
+            if (b_encoder_reset(enc, static_cast<uint64_t>(pass_idx) + 1u) != SERVAL_OK ||
+                b_decoder_reset(dec, static_cast<uint64_t>(pass_idx) + 1u) != SERVAL_OK) {
                 std::fprintf(stderr, "[ERROR] m2 pass reset failed\n");
                 rc = 1;
                 break;
@@ -1538,7 +1878,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
         rng_reord = (cfg.seed + pass_idx * UINT64_C(0x9E3779B97F4A7C15)) ^ UINT64_C(0xD00DFEED87654321);
         for (uint32_t seq = 0u; seq < total_srcs; ++seq) {
             const uint8_t* ptr = src_pool + static_cast<size_t>(seq) * pkt_bytes;
-            if (serval_encoder_add_source(enc, ptr, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) {
+            if (b_encoder_add_source(enc, seq, ptr, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
                 std::fprintf(stderr, "[ERROR] m2 enc add_source failed at seq=%u\n", seq);
                 rc = 1;
                 break;
@@ -1598,7 +1938,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
                 for (uint32_t b = 0u; b < bursts && repair_ord < max_repairs; ++b) {
                     const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
                     serval_frame_t frame{};
-                    if (serval_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &frame) != SERVAL_OK ||
+                    if (b_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &frame) != SERVAL_OK ||
                         frame.bytes != pkt_bytes + 8u) {
                         std::fprintf(stderr, "[ERROR] m2 emit_repair failed at ord=%llu\n",
                                      static_cast<unsigned long long>(repair_ord));
@@ -1632,7 +1972,7 @@ static int run_sweep_m2(const CliConfig& cfg) {
         for (uint32_t k = 0u; rc == 0 && lost_recovered < total_lost && k < max_tail_repairs && repair_ord < max_repairs; ++k) {
             const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
             serval_frame_t frame{};
-            if (serval_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &frame) != SERVAL_OK ||
+            if (b_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &frame) != SERVAL_OK ||
                 frame.bytes != pkt_bytes + 8u) {
                 std::fprintf(stderr, "[ERROR] m2 tail emit_repair failed at ord=%llu\n",
                              static_cast<unsigned long long>(repair_ord));
@@ -1680,18 +2020,18 @@ static int run_sweep_m2(const CliConfig& cfg) {
     // recovery check so verified=1 ALWAYS proves >= 1 bit-exact memcmp!
     if (rc == 0 && cfg.verify && total_lost == 0u && verified_checks == 0u) {
         const uint32_t probe_n = (cfg.w < 16u) ? cfg.w : 16u;
-        if (serval_encoder_reset(enc, 777u) != SERVAL_OK ||
-            serval_decoder_reset(dec, 777u) != SERVAL_OK) {
+        if (b_encoder_reset(enc, 777u) != SERVAL_OK ||
+            b_decoder_reset(dec, 777u) != SERVAL_OK) {
             std::fprintf(stderr, "[ERROR] m2 0-loss verification probe reset failed\n");
             rc = 1;
         } else {
             for (uint32_t i = 0u; rc == 0 && i < probe_n; ++i) {
                 const uint8_t* ptr = src_pool + static_cast<size_t>(i) * pkt_bytes;
-                if (serval_encoder_add_source(enc, ptr, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) {
+                if (b_encoder_add_source(enc, i, ptr, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
                     rc = 1;
                     break;
                 }
-                if (i > 0u && serval_decoder_add_source(dec, i, ptr, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
+                if (i > 0u && b_decoder_add_source(dec, i, ptr, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
                     rc = 1;
                     break;
                 }
@@ -1699,15 +2039,15 @@ static int run_sweep_m2(const CliConfig& cfg) {
             const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
             serval_frame_t frame{};
             if (rc == 0 &&
-                (serval_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &frame) != SERVAL_OK ||
+                (b_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &frame) != SERVAL_OK ||
                  frame.bytes != pkt_bytes + 8u ||
-                 serval_decoder_add_repair(dec, wire_buf, frame.bytes) != SERVAL_OK)) {
+                 b_decoder_add_repair(dec, frame.end, wire_buf, frame.bytes) != SERVAL_OK)) {
                 std::fprintf(stderr, "[ERROR] m2 0-loss verification probe repair failed\n");
                 rc = 1;
             }
             if (rc == 0) {
                 serval_packet_t pkt{};
-                if (serval_decoder_pop_recovered(dec, pop_buf, pkt_bytes, &pkt) != SERVAL_OK ||
+                if (b_decoder_pop_recovered(dec, pop_buf, pkt_bytes, &pkt) != SERVAL_OK ||
                     pkt.seq != 0u || pkt.bytes != pkt_bytes ||
                     std::memcmp(pop_buf, src_pool, pkt_bytes) != 0) {
                     std::fprintf(stderr, "[ERROR] m2 0-loss verification probe recovery mismatch\n");
@@ -1958,12 +2298,18 @@ static bool ref_r4_verify_frame(const RefR4Math* m,
         hdr_raw = (hdr_raw << 8u) | static_cast<uint64_t>(actual_wire[i]);
     }
     const bool hdr_is_cauchy = ((hdr_raw >> 63u) != 0u);
-    const uint32_t hdr_end32 = static_cast<uint32_t>((hdr_raw >> 31u) & 0xFFFFFFFFULL);
-    const uint32_t hdr_ord31 = static_cast<uint32_t>(hdr_raw & 0x7FFFFFFFULL);
-    if (hdr_is_cauchy ||
-        hdr_end32 != static_cast<uint32_t>(next_seq & 0xFFFFFFFFULL) ||
-        hdr_ord31 != static_cast<uint32_t>(repair_ord & 0x7FFFFFFFULL)) {
-        return false;
+    if (g_bapi.is_legacy) {
+        if (hdr_is_cauchy || (hdr_raw & 0x7FFFFFFFFFFFFFFFULL) != repair_ord) {
+            return false;
+        }
+    } else {
+        const uint32_t hdr_end32 = static_cast<uint32_t>((hdr_raw >> 31u) & 0xFFFFFFFFULL);
+        const uint32_t hdr_ord31 = static_cast<uint32_t>(hdr_raw & 0x7FFFFFFFULL);
+        if (hdr_is_cauchy ||
+            hdr_end32 != static_cast<uint32_t>(next_seq & 0xFFFFFFFFULL) ||
+            hdr_ord31 != static_cast<uint32_t>(repair_ord & 0x7FFFFFFFULL)) {
+            return false;
+        }
     }
 
     uint32_t L = 0u, B_period = 0u, base_scale = 0u;
@@ -2145,7 +2491,7 @@ static void r4_mt_worker_run(void* raw_arg) {
         serval_stream_params_t eo = ctx->params;
         make_code_seed(eo.code_seed, (cfg.seed ^ UINT64_C(0x2222) ^ tid_salt) +
                                      static_cast<uint64_t>(st_i) * UINT64_C(0x94D049BB133111EB));
-        if (serval_encoder_create(&eo, ctx->isa,
+        if (b_encoder_create(&eo, ctx->isa,
                                   enc_ws_all + static_cast<size_t>(st_i) * ctx->enc_ws_bytes,
                                   ctx->enc_ws_bytes, &encs[st_i]) != SERVAL_OK) {
             rc = 1;
@@ -2153,7 +2499,7 @@ static void r4_mt_worker_run(void* raw_arg) {
         }
         for (uint32_t i = 0u; i < cfg.w; ++i) {
             const uint8_t* src = pkt_src + (seqs[st_i] & 63u) * pkt_bytes;
-            if (serval_encoder_add_source(encs[st_i], src, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) {
+            if (b_encoder_add_source(encs[st_i], seqs[st_i], src, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
                 rc = 1;
                 break;
             }
@@ -2167,7 +2513,7 @@ static void r4_mt_worker_run(void* raw_arg) {
         for (uint32_t st_i = 0u; rc == 0 && st_i < spt; ++st_i) {
             for (uint32_t c_i = 0u; c_i < cadence; ++c_i) {
                 const uint8_t* src = pkt_src + (seqs[st_i] & 63u) * pkt_bytes;
-                if (serval_encoder_add_source(encs[st_i], src, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) {
+                if (b_encoder_add_source(encs[st_i], seqs[st_i], src, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
                     rc = 1;
                     break;
                 }
@@ -2176,7 +2522,7 @@ static void r4_mt_worker_run(void* raw_arg) {
             if (rc != 0) break;
             const serval_request_t wreq{SERVAL_NORMAL, 0u, 0u};
             serval_frame_t wframe{};
-            if (serval_encoder_emit_repair(encs[st_i], &wreq, wire_buf, pkt_bytes + 64u, &wframe) != SERVAL_OK) {
+            if (b_encoder_emit_repair(encs[st_i], &wreq, wire_buf, pkt_bytes + 64u, &wframe) != SERVAL_OK) {
                 rc = 1;
                 break;
             }
@@ -2205,7 +2551,7 @@ static void r4_mt_worker_run(void* raw_arg) {
                 const uint8_t* src = pkt_src + (seqs[st_i] & 63u) * pkt_bytes;
                 uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                 if (!now_ns(&t0)) { rc = 1; break; }
-                const serval_status_t ast = serval_encoder_add_source(encs[st_i], src, pkt_bytes, SERVAL_HIGH, nullptr);
+                const serval_status_t ast = b_encoder_add_source(encs[st_i], seqs[st_i], src, pkt_bytes, SERVAL_HIGH);
                 if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt) || ast != SERVAL_OK) { rc = 1; break; }
                 ctx->add_sum_ns += static_cast<double>(dt);
                 if ((ctx->add_total_cnt % add_stride) == 0u && ctx->n_add_samples < ctx->max_add_samples) {
@@ -2219,7 +2565,7 @@ static void r4_mt_worker_run(void* raw_arg) {
             serval_frame_t frame{};
             uint64_t t0 = 0u, t1 = 0u, dt = 0u;
             if (!now_ns(&t0)) { rc = 1; break; }
-            const serval_status_t est = serval_encoder_emit_repair(encs[st_i], &req, wire_buf, pkt_bytes + 64u, &frame);
+            const serval_status_t est = b_encoder_emit_repair(encs[st_i], &req, wire_buf, pkt_bytes + 64u, &frame);
             if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt) || est != SERVAL_OK || frame.bytes != pkt_bytes + 8u) {
                 rc = 1;
                 break;
@@ -2243,7 +2589,7 @@ static void r4_mt_worker_run(void* raw_arg) {
         serval_decoder_limits_default(&rx_lim);
         rx_lim.isa = ctx->isa;
         serval_plan_t rx_plan{};
-        if (serval_plan(&rx_params, &rx_lim, &rx_plan) != SERVAL_OK) {
+        if (b_plan(&rx_params, &rx_lim, &rx_plan) != SERVAL_OK) {
             rc = 1;
         } else {
             const size_t rx_ws_bytes = rx_plan.decoder_workspace_bytes;
@@ -2251,23 +2597,23 @@ static void r4_mt_worker_run(void* raw_arg) {
             uint8_t* pop_tmp = alloc_aligned_64(pkt_bytes + 64u);
             serval_decoder_t* rx_dec = nullptr;
             if (!rx_ws || !pop_tmp ||
-                serval_encoder_reset(encs[0], 99u) != SERVAL_OK ||
-                serval_decoder_create(&rx_params, &rx_lim, rx_ws, rx_ws_bytes, &rx_dec) != SERVAL_OK ||
-                serval_decoder_reset(rx_dec, 99u) != SERVAL_OK) {
+                b_encoder_reset(encs[0], 99u) != SERVAL_OK ||
+                b_decoder_create(&rx_params, &rx_lim, rx_ws, rx_ws_bytes, &rx_dec) != SERVAL_OK ||
+                b_decoder_reset(rx_dec, 99u) != SERVAL_OK) {
                 rc = 1;
             } else {
                 for (uint32_t i = 0u; rc == 0 && i < cfg.w; ++i) {
                     const uint8_t* src = pkt_src + (i & 63u) * pkt_bytes;
-                    if (serval_encoder_add_source(encs[0], src, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) { rc = 1; break; }
-                    if (i > 0u && serval_decoder_add_source(rx_dec, i, src, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) { rc = 1; break; }
+                    if (b_encoder_add_source(encs[0], i, src, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) { rc = 1; break; }
+                    if (i > 0u && b_decoder_add_source(rx_dec, i, src, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) { rc = 1; break; }
                 }
                 const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
                 serval_frame_t f1{};
                 serval_packet_t pkt{};
                 if (rc == 0 &&
-                    (serval_encoder_emit_repair(encs[0], &req, wire_buf, pkt_bytes + 64u, &f1) != SERVAL_OK ||
-                     serval_decoder_add_repair(rx_dec, wire_buf, f1.bytes) != SERVAL_OK ||
-                     serval_decoder_pop_recovered(rx_dec, pop_tmp, pkt_bytes, &pkt) != SERVAL_OK ||
+                    (b_encoder_emit_repair(encs[0], &req, wire_buf, pkt_bytes + 64u, &f1) != SERVAL_OK ||
+                     b_decoder_add_repair(rx_dec, f1.end, wire_buf, f1.bytes) != SERVAL_OK ||
+                     b_decoder_pop_recovered(rx_dec, pop_tmp, pkt_bytes, &pkt) != SERVAL_OK ||
                      pkt.seq != 0u || pkt.bytes != pkt_bytes ||
                      std::memcmp(pop_tmp, pkt_src, pkt_bytes) != 0)) {
                     rc = 1;
@@ -2407,10 +2753,10 @@ static int run_sweep_r4(const CliConfig& cfg) {
     make_code_seed(params.code_seed, cfg.seed ^ UINT64_C(0x2222));
     lim.isa = static_cast<serval_isa_t>(cfg.isa);
 
-    const serval_status_t st = serval_plan(&params, &lim, &plan);
+    const serval_status_t st = b_plan(&params, &lim, &plan);
     if (st != SERVAL_OK) {
         std::fprintf(stderr, "[ERROR] r4 serval_plan failed: %d (%s)\n",
-                     st, serval_status_string(st));
+                     st, b_status_string(st));
         return 1;
     }
     const size_t enc_ws_bytes = plan.encoder_workspace_bytes;
@@ -2486,7 +2832,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
     double emit_sum_ns = 0.0;
     uint64_t seq = 0u;
 
-    if (rc == 0 && serval_encoder_create(&params, lim.isa, enc_ws, enc_ws_bytes, &enc) != SERVAL_OK) {
+    if (rc == 0 && b_encoder_create(&params, lim.isa, enc_ws, enc_ws_bytes, &enc) != SERVAL_OK) {
         std::fprintf(stderr, "[ERROR] r4 encoder_create failed\n");
         rc = 1;
     }
@@ -2494,7 +2840,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
     // 2. Warm steady-state fill of W sources
     for (uint32_t i = 0u; rc == 0 && i < cfg.w; ++i) {
         const uint8_t* src = pkt_src + (seq & 63u) * pkt_bytes;
-        if (serval_encoder_add_source(enc, src, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) {
+        if (b_encoder_add_source(enc, seq, src, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
             std::fprintf(stderr, "[ERROR] r4 warm add_source failed at seq=%llu\n",
                          static_cast<unsigned long long>(seq));
             rc = 1;
@@ -2508,7 +2854,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
     for (uint32_t we = 0u; rc == 0 && we < warmup_emits; ++we) {
         for (uint32_t c_i = 0u; c_i < cadence; ++c_i) {
             const uint8_t* src = pkt_src + (seq & 63u) * pkt_bytes;
-            if (serval_encoder_add_source(enc, src, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) {
+            if (b_encoder_add_source(enc, seq, src, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
                 rc = 1;
                 break;
             }
@@ -2517,7 +2863,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
         if (rc != 0) break;
         const serval_request_t wreq{SERVAL_NORMAL, 0u, 0u};
         serval_frame_t wframe{};
-        if (serval_encoder_emit_repair(enc, &wreq, wire_buf, pkt_bytes + 64u, &wframe) != SERVAL_OK) {
+        if (b_encoder_emit_repair(enc, &wreq, wire_buf, pkt_bytes + 64u, &wframe) != SERVAL_OK) {
             rc = 1;
             break;
         }
@@ -2529,7 +2875,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
             const uint8_t* src = pkt_src + (seq & 63u) * pkt_bytes;
             uint64_t t0 = 0u, t1 = 0u, dt = 0u;
             if (!now_ns(&t0)) { rc = 1; break; }
-            const serval_status_t ast = serval_encoder_add_source(enc, src, pkt_bytes, SERVAL_HIGH, nullptr);
+            const serval_status_t ast = b_encoder_add_source(enc, seq, src, pkt_bytes, SERVAL_HIGH);
             if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
             if (ast != SERVAL_OK) {
                 std::fprintf(stderr, "[ERROR] r4 timed add_source failed: %d\n", ast);
@@ -2548,7 +2894,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
         serval_frame_t frame{};
         uint64_t t0 = 0u, t1 = 0u, dt = 0u;
         if (!now_ns(&t0)) { rc = 1; break; }
-        const serval_status_t est = serval_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &frame);
+        const serval_status_t est = b_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &frame);
         if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
         if (est != SERVAL_OK || frame.bytes != pkt_bytes + 8u) {
             std::fprintf(stderr, "[ERROR] r4 emit_repair failed at e=%u (st=%d written=%u)\n",
@@ -2580,15 +2926,15 @@ static int run_sweep_r4(const CliConfig& cfg) {
             serval_decoder_t* rx_dec = nullptr;
             if ((cfg.verify && (!ref_math || !ref_ring)) ||
                 !rx_ws || !pop_tmp || !tmp_pkt || !expect_pkt || !rx_popped ||
-                serval_decoder_create(&params, &lim, rx_ws, rx_ws_bytes, &rx_dec) != SERVAL_OK) {
+                b_decoder_create(&params, &lim, rx_ws, rx_ws_bytes, &rx_dec) != SERVAL_OK) {
                 std::fprintf(stderr, "[ERROR] r4 verify alloc/create failed\n");
                 rc = 1;
             } else {
                 if (cfg.verify) {
                     ref_r4_init_tables(ref_math);
                 }
-                if (serval_encoder_reset(enc, 99u) != SERVAL_OK ||
-                    serval_decoder_reset(rx_dec, 99u) != SERVAL_OK) {
+                if (b_encoder_reset(enc, 99u) != SERVAL_OK ||
+                    b_decoder_reset(rx_dec, 99u) != SERVAL_OK) {
                     std::fprintf(stderr, "[ERROR] r4 verify reset failed\n");
                     rc = 1;
                 }
@@ -2597,7 +2943,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
                     uint32_t cnt = 0u;
                     for (uint32_t iter = 0u; iter <= cfg.w; ++iter) {
                         serval_packet_t pkt{};
-                        const serval_status_t pst = serval_decoder_pop_recovered(
+                        const serval_status_t pst = b_decoder_pop_recovered(
                             rx_dec, pop_tmp, pkt_bytes, &pkt);
                         const uint64_t oseq = pkt.seq;
                         const size_t ob = pkt.bytes;
@@ -2640,7 +2986,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
                     for (uint32_t tries = 0u; tries < 64u; ++tries) {
                         uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                         if (!now_ns(&t0)) return false;
-                        st_rx = serval_decoder_add_source(rx_dec, s_idx, p, pkt_bytes, SERVAL_HIGH);
+                        st_rx = b_decoder_add_source(rx_dec, s_idx, p, pkt_bytes, SERVAL_HIGH);
                         if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) return false;
                         acc_dt += dt;
                         if (st_rx != SERVAL_DRAIN) break;
@@ -2650,24 +2996,24 @@ static int run_sweep_r4(const CliConfig& cfg) {
                     // Strictly require OK (never count DUPLICATE_PACKET in late_rx_samples!)
                     if (st_rx != SERVAL_OK) {
                         std::fprintf(stderr, "[ERROR] r4 rx add_source(%u) failed: %d (%s)\n",
-                                     s_idx, st_rx, serval_status_string(st_rx));
+                                     s_idx, st_rx, b_status_string(st_rx));
                         return false;
                     }
                     if (out_dt != nullptr) *out_dt = acc_dt;
                     return drain_rx(nullptr);
                 };
 
-                auto rx_add_repair_checked = [&](uint64_t rord, uint64_t /*nseq*/, const uint8_t* buf, size_t len) -> bool {
+                auto rx_add_repair_checked = [&](uint64_t rord, uint64_t nseq, const uint8_t* buf, size_t len) -> bool {
                     serval_status_t rst = SERVAL_DRAIN;
                     for (uint32_t tries = 0u; tries < 64u; ++tries) {
-                        rst = serval_decoder_add_repair(rx_dec, buf, len);
+                        rst = b_decoder_add_repair(rx_dec, nseq + 1u, buf, len);
                         if (rst != SERVAL_DRAIN) break;
                         uint32_t drained = 0u;
                         if (!drain_rx(&drained) || drained == 0u) return false;
                     }
                     if (rst != SERVAL_OK && rst != SERVAL_DEPENDENT && rst != SERVAL_DEFERRED) {
                         std::fprintf(stderr, "[ERROR] r4 rx add_repair(%llu) failed: %d (%s)\n",
-                                     static_cast<unsigned long long>(rord), rst, serval_status_string(rst));
+                                     static_cast<unsigned long long>(rord), rst, b_status_string(rst));
                         return false;
                     }
                     return drain_rx(nullptr);
@@ -2683,7 +3029,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
 
                 for (uint32_t i = 0u; rc == 0 && i < cfg.w; ++i) {
                     fill_seq_unique_packet(tmp_pkt, pkt_bytes, cfg.seed, i);
-                    if (serval_encoder_add_source(enc, tmp_pkt, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) {
+                    if (b_encoder_add_source(enc, i, tmp_pkt, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
                         std::fprintf(stderr, "[ERROR] r4 verify initial add_source(%u) failed\n", i);
                         rc = 1;
                         break;
@@ -2704,7 +3050,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
                 for (uint32_t k = 0u; rc == 0 && k < 2u; ++k) {
                     const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
                     serval_frame_t f1{};
-                    if (serval_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &f1) != SERVAL_OK ||
+                    if (b_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &f1) != SERVAL_OK ||
                         f1.bytes != pkt_bytes + 8u || f1.end != cfg.w) {
                         rc = 1;
                         break;
@@ -2741,7 +3087,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
                     for (uint32_t r = 0u; rc == 0 && r < ver_emits; ++r) {
                         for (uint32_t c_i = 0u; c_i < cadence; ++c_i) {
                             fill_seq_unique_packet(tmp_pkt, pkt_bytes, cfg.seed, vseq);
-                            if (serval_encoder_add_source(enc, tmp_pkt, pkt_bytes, SERVAL_HIGH, nullptr) != SERVAL_OK) {
+                            if (b_encoder_add_source(enc, vseq, tmp_pkt, pkt_bytes, SERVAL_HIGH) != SERVAL_OK) {
                                 std::fprintf(stderr, "[ERROR] r4 cadence verify add_source(%llu) failed\n",
                                              static_cast<unsigned long long>(vseq));
                                 rc = 1;
@@ -2754,7 +3100,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
                         if (rc != 0) break;
                         const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
                         serval_frame_t f1{};
-                        if (serval_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &f1) != SERVAL_OK ||
+                        if (b_encoder_emit_repair(enc, &req, wire_buf, pkt_bytes + 64u, &f1) != SERVAL_OK ||
                             f1.bytes != pkt_bytes + 8u || f1.end != vseq) {
                             std::fprintf(stderr, "[ERROR] r4 cadence emit_repair failed at r=%u\n", r);
                             rc = 1;
@@ -2922,8 +3268,8 @@ static void tiny_worker_run(void* raw_arg) {
         make_code_seed(eo.code_seed, st_seed);
         uint8_t* ew = enc_ws_all + static_cast<size_t>(st_i) * ctx->enc_ws_bytes;
         uint8_t* dw = dec_ws_all + static_cast<size_t>(st_i) * ctx->dec_ws_bytes;
-        if (serval_encoder_create(&eo, ctx->dec_limits.isa, ew, ctx->enc_ws_bytes, &encs[st_i]) != SERVAL_OK ||
-            serval_decoder_create(&eo, &ctx->dec_limits, dw, ctx->dec_ws_bytes, &decs[st_i]) != SERVAL_OK) {
+        if (b_encoder_create(&eo, ctx->dec_limits.isa, ew, ctx->enc_ws_bytes, &encs[st_i]) != SERVAL_OK ||
+            b_decoder_create(&eo, &ctx->dec_limits, dw, ctx->dec_ws_bytes, &decs[st_i]) != SERVAL_OK) {
             std::fprintf(stderr, "[ERROR] t32 stream %u create failed\n", st_i);
             rc = 1;
             break;
@@ -2962,8 +3308,8 @@ static void tiny_worker_run(void* raw_arg) {
         for (uint32_t st_i = 0u; st_i < spt; ++st_i) {
             rords[st_i] = 0u;
             const uint64_t epoch_id = static_cast<uint64_t>(ep) * static_cast<uint64_t>(spt) + st_i + 1u;
-            if (serval_encoder_reset(encs[st_i], epoch_id) != SERVAL_OK ||
-                serval_decoder_reset(decs[st_i], epoch_id) != SERVAL_OK) {
+            if (b_encoder_reset(encs[st_i], epoch_id) != SERVAL_OK ||
+                b_decoder_reset(decs[st_i], epoch_id) != SERVAL_OK) {
                 std::fprintf(stderr, "[ERROR] t32 reset failed on ep=%u st=%u\n", ep, st_i);
                 rc = 1;
                 break;
@@ -2981,11 +3327,11 @@ static void tiny_worker_run(void* raw_arg) {
                 auto dec_add_source_checked = [&](uint32_t s_idx, const uint8_t* p, size_t l) -> bool {
                     serval_status_t st2 = SERVAL_DRAIN;
                     for (uint32_t tries = 0u; tries < 16u; ++tries) {
-                        st2 = serval_decoder_add_source(dec, s_idx, p, l, SERVAL_HIGH);
+                        st2 = b_decoder_add_source(dec, s_idx, p, l, SERVAL_HIGH);
                         if (st2 != SERVAL_DRAIN) break;
                         serval_packet_t dpkt{};
                         uint32_t drained = 0u;
-                        while (serval_decoder_pop_recovered(dec, out64, sizeof(out64), &dpkt) == SERVAL_OK) {
+                        while (b_decoder_pop_recovered(dec, out64, sizeof(out64), &dpkt) == SERVAL_OK) {
                             ++drained;
                         }
                         if (drained == 0u) return false;
@@ -2998,7 +3344,7 @@ static void tiny_worker_run(void* raw_arg) {
                     const size_t l = src_lens[seq];
                     uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                     if (!now_ns(&t0)) { rc = 1; break; }
-                    const serval_status_t st1 = serval_encoder_add_source(enc, p, l, SERVAL_HIGH, nullptr);
+                    const serval_status_t st1 = b_encoder_add_source(enc, seq, p, l, SERVAL_HIGH);
                     if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
                     if (st1 != SERVAL_OK) { rc = 1; break; }
                     if (is_timed_ep) {
@@ -3021,7 +3367,7 @@ static void tiny_worker_run(void* raw_arg) {
                     }
                     uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                     if (!now_ns(&t0)) { rc = 1; break; }
-                    const serval_status_t st1 = serval_encoder_add_source(enc, p, l, SERVAL_HIGH, nullptr);
+                    const serval_status_t st1 = b_encoder_add_source(enc, seq, p, l, SERVAL_HIGH);
                     if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
                     if (st1 != SERVAL_OK) { rc = 1; break; }
                     if (is_timed_ep) {
@@ -3037,7 +3383,7 @@ static void tiny_worker_run(void* raw_arg) {
                     const size_t l = src_lens[seq];
                     uint64_t t0 = 0u, t1 = 0u, dt = 0u;
                     if (!now_ns(&t0)) { rc = 1; break; }
-                    const serval_status_t st1 = serval_encoder_add_source(enc, p, l, SERVAL_HIGH, nullptr);
+                    const serval_status_t st1 = b_encoder_add_source(enc, seq, p, l, SERVAL_HIGH);
                     if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
                     if (st1 != SERVAL_OK) { rc = 1; break; }
                     if (is_timed_ep) {
@@ -3057,7 +3403,7 @@ static void tiny_worker_run(void* raw_arg) {
                         serval_packet_t pkt{};
                         uint64_t tp0 = 0u, tp1 = 0u, dtp = 0u;
                         if (!now_ns(&tp0)) return false;
-                        const serval_status_t pst = serval_decoder_pop_recovered(
+                        const serval_status_t pst = b_decoder_pop_recovered(
                             dec, out64, sizeof(out64), &pkt);
                         if (!now_ns(&tp1) || !checked_elapsed_ns(tp0, tp1, &dtp)) return false;
                         if (pst == SERVAL_EMPTY) {
@@ -3090,7 +3436,7 @@ static void tiny_worker_run(void* raw_arg) {
                     serval_frame_t frame{};
                     uint64_t t0 = 0u, t1 = 0u, dt_emit = 0u;
                     if (!now_ns(&t0)) { rc = 1; break; }
-                    const serval_status_t est = serval_encoder_emit_repair(enc, &req, wire67, sizeof(wire67), &frame);
+                    const serval_status_t est = b_encoder_emit_repair(enc, &req, wire67, sizeof(wire67), &frame);
                     if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt_emit)) { rc = 1; break; }
                     if (est != SERVAL_OK || frame.bytes != 67u) { rc = 1; break; }
                     if (is_timed_ep) {
@@ -3103,7 +3449,7 @@ static void tiny_worker_run(void* raw_arg) {
                     for (uint32_t tries = 0u; tries < 16u; ++tries) {
                         uint64_t t2 = 0u, t3 = 0u, dt_r = 0u;
                         if (!now_ns(&t2)) { rc = 1; break; }
-                        dst = serval_decoder_add_repair(dec, wire67, frame.bytes);
+                        dst = b_decoder_add_repair(dec, frame.end, wire67, frame.bytes);
                         if (!now_ns(&t3) || !checked_elapsed_ns(t2, t3, &dt_r)) { rc = 1; break; }
                         dec_rep_dt += dt_r;
                         if (dst != SERVAL_DRAIN) break;
@@ -3183,7 +3529,7 @@ static int run_sweep_tiny(const CliConfig& cfg, const char* suite_name) {
     make_code_seed(params.code_seed, cfg.seed ^ UINT64_C(0x3333));
     dec_limits.isa = static_cast<serval_isa_t>(cfg.isa);
 
-    const serval_status_t pst = serval_plan(&params, &dec_limits, &plan);
+    const serval_status_t pst = b_plan(&params, &dec_limits, &plan);
     if (pst == SERVAL_UNSUPPORTED) {
         std::fprintf(stderr, "[UNSUPPORTED] suite=%s is not supported in this configuration\n",
                      suite_name);
@@ -3327,7 +3673,7 @@ static void print_usage(const char* prog) {
     std::fprintf(stderr,
         "Usage: %s --suite <m2|r4|t32|all> [options]\n"
         "  --isa <auto|avx512_gfni|avx512|avx2_gfni|avx2|avx128|ssse3|neon|scalar>\n"
-        "  --w <u32>          Window size (m2/r4: 64|128|1024|4096|8192|16384; t32: 1..128)\n"
+        "  --w <u32>          Window size (m2/r4: 64|128|256|512|1024|2048|4096|8192|16384; t32: 1..128)\n"
         "  --s <u32>          Packet bytes (m2/r4: 4..65536 mult of 4; t32: 64)\n"
         "  --loss <u32>       Loss percentage (0..100)\n"
         "  --reorder <u32>    Reorder jitter window for m2 (0..32)\n"
@@ -3350,6 +3696,10 @@ static void print_usage(const char* prog) {
 int main(int argc, char** argv) {
     if (serval_version() == nullptr || serval_version()[0] == '\0') {
         std::fprintf(stderr, "[FATAL] serval_version() returned empty string\n");
+        return 1;
+    }
+    if (!init_bench_serval_api()) {
+        std::fprintf(stderr, "[FATAL] failed to resolve libserval entry points via dlsym\n");
         return 1;
     }
 
@@ -3452,18 +3802,18 @@ int main(int argc, char** argv) {
     }
 
     if (cfg.isa == SERVAL_AUTO) {
-        const serval_isa_t active = serval_active_isa();
-        if (serval_isa_supported(active) == 0) {
-            std::fprintf(stderr, "[FATAL] serval_active_isa()=%u (%s) reported unsupported\n",
-                         static_cast<unsigned>(active), canonical_isa_name(serval_active_isa()));
+        const serval_isa_t active = b_active_isa();
+        if (b_isa_supported(active) == 0) {
+            std::fprintf(stderr, "[FATAL] b_active_isa()=%u (%s) reported unsupported\n",
+                         static_cast<unsigned>(active), canonical_isa_name(b_active_isa()));
             return 1;
         }
         cfg.isa = active;
         cfg.isa_name = canonical_isa_name(active);
     } else {
-        if (serval_isa_supported(static_cast<serval_isa_t>(cfg.isa)) == 0) {
+        if (b_isa_supported(static_cast<serval_isa_t>(cfg.isa)) == 0) {
             std::fprintf(stderr, "[UNSUPPORTED] requested --isa %s is not supported on this host (active=%s)\n",
-                         cfg.isa_name, canonical_isa_name(serval_active_isa()));
+                         cfg.isa_name, canonical_isa_name(b_active_isa()));
             return 3;
         }
     }

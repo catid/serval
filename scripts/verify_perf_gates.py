@@ -476,7 +476,7 @@ def _load_audit_isa_module(repo_root: Path):
 
 
 def check_source_tree(repo_root: Path) -> List[str]:
-    """Verify AGENTS.md Spec Anchor, 22-symbol manifest, banned symbols, zero hot allocs, and callers."""
+    """Verify AGENTS.md Spec Anchor, 21-symbol manifest, banned symbols, zero hot allocs, and callers."""
     notes: List[str] = []
     agents_md = repo_root / "AGENTS.md"
     if not agents_md.is_file():
@@ -550,7 +550,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
             c_syms = audit_mod.parse_cmake_c_manifest(repo_root / "cmake" / "c_api.cmake")
             m_syms = audit_mod.parse_version_script_manifest(src_dir / "serval.map")
         except RuntimeError as exc:
-            raise GateFailure(f"SERVAL_1.0 22-symbol manifest check failed: {exc}") from exc
+            raise GateFailure(f"SERVAL_1.0 {EXPECTED_ABI_EXPORTS}-symbol manifest check failed: {exc}") from exc
         if not (len(h_syms) == EXPECTED_ABI_EXPORTS and h_syms == c_syms == m_syms):
             raise GateFailure(
                 f"SERVAL_1.0 manifest mismatch across serval.h ({len(h_syms)}), "
@@ -2752,7 +2752,7 @@ def run_self_tests(repo_root: Path) -> List[str]:
         v2_csv.write_text(orig_v2_csv, encoding="utf-8")
         passed.append("16_csv_schema_integrity_and_numeric_key_canon_enforced")
 
-        # Case 17: Strict `.gnu.version_d`, CLI dependency validation, `.su` dynamic qualifier rejection, and AGENTS.md 22-symbol anchor binding
+        # Case 17: Strict `.gnu.version_d`, CLI dependency validation, `.su` dynamic qualifier rejection, and AGENTS.md 21-symbol anchor binding
         audit_mod = _load_audit_isa_module(repo_root)
         if audit_mod is None:
             raise GateFailure("Could not load tests/audit_isa.py")

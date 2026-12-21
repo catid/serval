@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != refs/heads/main }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-and-test:
@@ -79,7 +79,7 @@ jobs:
         run: cmake --build build -j
 
       - name: Run Full CTest Suite
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --no-tests=error --output-on-failure
 
       - name: Run C99 & C++20 Examples
         if: ${{ matrix.run_examples }}
@@ -307,7 +307,7 @@ jobs:
               -DSERVAL_BUILD_BENCHMARKS=OFF \
               -DSERVAL_WARNINGS_AS_ERRORS=ON
             cmake --build build-san -j
-            setarch x86_64 -R ctest --test-dir build-san --output-on-failure -j2
+            setarch x86_64 -R ctest --test-dir build-san --no-tests=error --output-on-failure -j2
           else
             cmake -S . -B build-san \
               -DCMAKE_BUILD_TYPE=Debug \
@@ -321,7 +321,7 @@ jobs:
               -DSERVAL_BUILD_BENCHMARKS=OFF \
               -DSERVAL_WARNINGS_AS_ERRORS=ON
             cmake --build build-san -j
-            ctest --test-dir build-san --output-on-failure -j2
+            ctest --test-dir build-san --no-tests=error --output-on-failure -j2
           fi
 
   libfuzzer-smoke:
@@ -361,7 +361,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: [ 3.10, 3.12, 3.13 ]
+        python-version: [ '3.10', '3.12', '3.13' ]
 
     runs-on: ubuntu-24.04
     name: Python Bindings (${{ matrix.python-version }} vs Hooks-OFF libserval.so)
@@ -388,14 +388,16 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python -B tests/audit_isa.py \
             --build-dir build-hooks-off --hooks-off --require-shared
 
-      - name: Run Python Unit Suite (-B -W error)
+      - name: Build CPython Fastpath & Run Pytest Suite (-B -W error)
         working-directory: bindings/python
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           SERVAL_LIB_PATH: ${{ github.workspace }}/build-hooks-off/libserval.so
         run: |
           set -euo pipefail
-          python -B -W error -m unittest discover -s tests -v
+          python -m pip install --upgrade pip pytest setuptools
+          python setup.py build_ext --inplace
+          python -B -W error -m pytest -v tests
 
   bindings-rust:
     strategy:

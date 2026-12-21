@@ -378,7 +378,7 @@ bool r4_get_profile_params(uint32_t w, R4ProfileParams& out) noexcept {
         case 256u:
         case 512u:
         case 1024u:
-        case 2048u:
+        case 2048u:  // 85 * 24 = 2040 freq rows (+4 moments = 2044 rolling ceiling; complemented by Cauchy overflow)
             out.w = w;
             out.L = 85u;
             out.A = 17u;
@@ -711,8 +711,11 @@ serval_status_t validate_stream_options(const InternalStreamOptions* opts,
             !is_gf8_law) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        const uint32_t max_w = is_gf8_law ? 240u : 256u;
+        const uint32_t max_w = is_gf8_law ? 224u : 256u;
         if (opts->w < 16u || opts->w > max_w) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        if (is_gf8_law && (opts->w + 2u * opts->pending_capacity > 240u)) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
         if (opts->packet_bytes == 0u || opts->packet_bytes > 16383u) {

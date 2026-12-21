@@ -564,8 +564,8 @@ void stream_m2_eval_cache_scalar(uint8_t* dst, const uint8_t* cache_base,
                                  uint32_t A, uint32_t d,
                                  const uint8_t* c8_vec, const uint16_t* w16_vec,
                                  size_t coded_bytes, size_t cache_stride) noexcept {
-    if (coded_bytes == 0u || A == 0u) return;
-    if (d == 0u) {
+    if (coded_bytes == 0u) return;
+    if (d == 0u || A == 0u) {
         std::memset(dst, 0, coded_bytes);
         return;
     }
@@ -632,7 +632,11 @@ void stream_m2_eval_cache_cm_d5_scalar(uint8_t* dst, const uint8_t* cache_base,
                                        uint32_t A, const uint8_t* c8_vec,
                                        const uint16_t* w16_vec,
                                        size_t coded_bytes, size_t cache_stride) noexcept {
-    if (coded_bytes == 0u || A == 0u) return;
+    if (coded_bytes == 0u) return;
+    if (A == 0u) {
+        std::memset(dst, 0, coded_bytes);
+        return;
+    }
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
     const size_t s1 = cache_stride;

@@ -65,10 +65,10 @@ DEFAULT_GROUPS: Tuple[str, ...] = (
     "m2_dec",
     "r4_sender",
     "t32_tiny",
-    "v1_nonreg",
 )
 
 OPTIONAL_GROUPS: Tuple[str, ...] = (
+    "v1_nonreg",
     "siamese_comp",
 )
 
@@ -1352,6 +1352,26 @@ REQUIRED_V2_SCHEMA: Dict[str, Dict[str, str]] = {
     },
 }
 
+OPTIONAL_V2_SCHEMA: Dict[str, Dict[str, str]] = {
+    "m2": {
+        "threads": "int",
+        "cache_regime": "str",
+        "streams_per_thread": "int",
+    },
+    "r4": {
+        "threads": "int",
+        "cache_regime": "str",
+        "streams_per_thread": "int",
+        "agg_gbs": "float",
+    },
+    "t32": {
+        "threads": "int",
+        "cache_regime": "str",
+        "streams_per_thread": "int",
+        "agg_gbs": "float",
+    },
+}
+
 GROUP_TO_V2_SUITE: Dict[str, str] = {
     "m2_dec": "m2",
     "r4_sender": "r4",
@@ -1421,10 +1441,11 @@ def parse_and_validate_v2_output(
         raw_kv[k] = v
 
     schema = REQUIRED_V2_SCHEMA[expected_suite]
+    opt_schema = OPTIONAL_V2_SCHEMA.get(expected_suite, {})
     missing = [k for k in schema.keys() if k not in raw_kv]
     if missing:
         return None, f"missing required keys for suite={expected_suite}: {', '.join(missing)}"
-    extra = [k for k in raw_kv.keys() if k not in schema]
+    extra = [k for k in raw_kv.keys() if k not in schema and k not in opt_schema]
     if extra:
         return None, f"unexpected extra keys for suite={expected_suite}: {', '.join(extra)}"
 
@@ -1434,6 +1455,14 @@ def parse_and_validate_v2_output(
         if not ok:
             return None, f"invalid {kind} value for {k}={raw_kv[k]!r}"
         parsed[k] = val
+    for k, kind in opt_schema.items():
+        if k in raw_kv:
+            ok, val = _parse_typed_value(raw_kv[k], kind)
+            if not ok:
+                return None, f"invalid {kind} value for {k}={raw_kv[k]!r}"
+            parsed[k] = val
+    if "threads" in parsed and parsed["threads"] != case.threads:
+        return None, f"threads mismatch: got {parsed['threads']}, expected {case.threads}"
 
     if parsed["suite"] != expected_suite:
         return None, f"suite mismatch: got {parsed['suite']!r}, expected {expected_suite!r}"
@@ -1694,6 +1723,7 @@ def build_microscope_cases(
     selected_groups: Sequence[str],
     reps_override: Optional[int] = None,
     rollovers_override: Optional[int] = None,
+    include_legacy_r4_laws: bool = False,
 ) -> List[ServalBenchCase]:
     cases: List[ServalBenchCase] = []
     wanted = set(selected_groups)
@@ -1752,7 +1782,8 @@ def build_microscope_cases(
             ("avx2_gfni", R4_ANCHOR_CADENCES),
             ("scalar", R4_ANCHOR_CADENCES),
         ):
-            for law in ("default", "r4_d5", "lazy_full_scan"):
+            r4_laws = ("default", "r4_d5", "lazy_full_scan") if include_legacy_r4_laws else ("default",)
+            for law in r4_laws:
                 for cad in cad_list:
                     cases.append(
                         ServalBenchCase(
@@ -2361,7 +2392,16 @@ def run_self_test() -> int:
     _expect_raises(RuntimeError, lambda: resolve_affinity_cpus(synth_topo, "mt_no_cpu0", 64), "under-sized mt must fail")
 
     # 5. Strict bench_serval_v2 parser + ALL R3 cross-field negative checks
-    cases = build_microscope_cases(ALL_GROUPS)
+    default_cases = build_microscope_cases(DEFAULT_GROUPS)
+    _require(
+        all(c.params.get("law", "default") == "default" for c in default_cases if c.group == "r4_sender"),
+        "default live R4 cases must only request --law default",
+    )
+    _require(
+        all(c.group != "v1_nonreg" for c in default_cases),
+        "default live groups must not include retired v1_nonreg",
+    )
+    cases = build_microscope_cases(ALL_GROUPS, include_legacy_r4_laws=True)
     by_id = {c.case_id: c for c in cases}
 
     s_m2 = (
@@ -2453,6 +2493,9 @@ def run_self_test() -> int:
     )
     p_t32, e_t32 = parse_and_validate_v2_output(s_t32, by_id["t32_W64_S64_e3_avx512_gfni"])
     _require(e_t32 is None and p_t32 is not None and p_t32["emits"] == 600, f"t32 err: {e_t32}")
+    s_t32_live = s_t32.replace("burst=3 ", "burst=3 threads=1 cache_regime=L1_L2_warm streams_per_thread=1 ").replace("verified=1", "agg_gbs=0.3500 verified=1")
+    p_t32_live, e_t32_live = parse_and_validate_v2_output(s_t32_live, by_id["t32_W64_S64_e3_avx512_gfni"])
+    _require(e_t32_live is None and p_t32_live is not None and p_t32_live["threads"] == 1, f"live t32 err: {e_t32_live}")
     _, e_t32_smoke = parse_and_validate_v2_output(
         s_t32.replace("emits=600 t32_wire_bytes_emitted=40200", "emits=60 t32_wire_bytes_emitted=4020"),
         by_id["t32_W64_S64_e3_avx512_gfni"],

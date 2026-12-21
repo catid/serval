@@ -152,6 +152,29 @@ int main(){return 0;}
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
 
+fn msvc_supports_gfni(root: &Path, arch_flag: &str) -> bool {
+    let probe_src = "#include <immintrin.h>\nint main(){ __m128i x = _mm_setzero_si128(); x = _mm_gf2p8affine_epi64_epi8(x, x, 0); return _mm_cvtsi128_si32(x); }\n";
+    let Ok(out_dir) = env::var("OUT_DIR") else {
+        return false;
+    };
+    let probe_file = PathBuf::from(&out_dir).join("msvc_gfni_probe.cpp");
+    let probe_obj = PathBuf::from(&out_dir).join("msvc_gfni_probe.obj");
+    if fs::write(&probe_file, probe_src).is_err() {
+        return false;
+    }
+    let compiler = base_cpp_build(root, true).get_compiler();
+    let status = Command::new(compiler.path())
+        .args(["/nologo", "/c", "/std:c++20", arch_flag])
+        .arg(&probe_file)
+        .arg(format!("/Fo{}", probe_obj.display()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = fs::remove_file(&probe_file);
+    let _ = fs::remove_file(&probe_obj);
+    status.map(|s| s.success()).unwrap_or(false)
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=SERVAL_SRC_DIR");
 
@@ -256,6 +279,11 @@ fn main() {
                 "-mno-vpclmulqdq",
             ],
         );
+        let tune_flag: Option<String> = ["-mtune=znver5", "-mtune=znver4", "-mtune=znver3", "-mtune=generic"]
+            .into_iter()
+            .find(|f| all_supported(&root, is_msvc, &[f]))
+            .map(str::to_string);
+
         let clang18_unroll: Vec<String> = if is_clang && is_non_apple_clang_lt19(compiler.path()) {
             vec!["-mllvm".to_string(), "-unroll-runtime=false".to_string()]
         } else {
@@ -264,6 +292,9 @@ fn main() {
 
         let mk_extra = |base: &[&str]| -> Vec<String> {
             let mut v = filter_supported(&root, is_msvc, base);
+            if let Some(ref tf) = tune_flag {
+                v.push(tf.clone());
+            }
             v.extend(simd_neg.iter().cloned());
             v.extend(clang18_unroll.iter().cloned());
             v
@@ -428,6 +459,66 @@ fn main() {
                 req_flags: &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni"],
                 extra_flags: extra,
             });
+        }
+    } else if is_msvc && target_arch == "x86_64" {
+        core_global_defs.push("SERVAL_HAS_X86_SIMD");
+        leaves.push(LeafGroup {
+            lib_name: "serval_isa_ssse3",
+            tier: "SSSE3",
+            core_defs: &["SERVAL_HAS_SSSE3_KERNELS"],
+            tu_defs: &["SERVAL_TU_SSSE3"],
+            req_flags: &[],
+            extra_flags: Vec::new(),
+        });
+        if all_supported(&root, is_msvc, &["/arch:AVX"]) {
+            leaves.push(LeafGroup {
+                lib_name: "serval_isa_avx128",
+                tier: "AVX128",
+                core_defs: &["SERVAL_HAS_AVX128_KERNELS"],
+                tu_defs: &["SERVAL_TU_AVX128"],
+                req_flags: &["/arch:AVX"],
+                extra_flags: Vec::new(),
+            });
+        }
+        if all_supported(&root, is_msvc, &["/arch:AVX2"]) {
+            leaves.push(LeafGroup {
+                lib_name: "serval_isa_avx2",
+                tier: "AVX2",
+                core_defs: &["SERVAL_HAS_AVX2_KERNELS"],
+                tu_defs: &["SERVAL_TU_AVX2"],
+                req_flags: &["/arch:AVX2"],
+                extra_flags: Vec::new(),
+            });
+            if msvc_supports_gfni(&root, "/arch:AVX2") {
+                leaves.push(LeafGroup {
+                    lib_name: "serval_isa_avx2_gfni",
+                    tier: "AVX2_GFNI",
+                    core_defs: &["SERVAL_HAS_AVX2_GFNI_KERNELS"],
+                    tu_defs: &["SERVAL_TU_AVX2_GFNI", "SERVAL_ENABLE_GFNI"],
+                    req_flags: &["/arch:AVX2"],
+                    extra_flags: Vec::new(),
+                });
+            }
+        }
+        if all_supported(&root, is_msvc, &["/arch:AVX512"]) {
+            leaves.push(LeafGroup {
+                lib_name: "serval_isa_avx512",
+                tier: "AVX512",
+                core_defs: &["SERVAL_HAS_AVX512_KERNELS"],
+                tu_defs: &["SERVAL_TU_AVX512"],
+                req_flags: &["/arch:AVX512"],
+                extra_flags: Vec::new(),
+            });
+            if msvc_supports_gfni(&root, "/arch:AVX512") {
+                leaves.push(LeafGroup {
+                    lib_name: "serval_isa_avx512_gfni",
+                    tier: "AVX512_GFNI",
+                    core_defs: &["SERVAL_HAS_AVX512_GFNI_KERNELS"],
+                    tu_defs: &["SERVAL_TU_AVX512_GFNI", "SERVAL_ENABLE_GFNI"],
+                    req_flags: &["/arch:AVX512"],
+                    extra_flags: Vec::new(),
+                });
+            }
         }
     } else if target_arch == "aarch64" {
         if is_msvc {

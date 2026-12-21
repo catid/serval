@@ -2056,6 +2056,11 @@ TrialOutcome run_trial_v2_uep_single(
             out.capacity_exceeded_events += 1u;
             return 0u;
         }
+        if (qst < 0 && qst != SERVAL_SIZE && qst != SERVAL_EXHAUSTED && qst != SERVAL_EMPTY) {
+            std::fprintf(stderr, "[FATAL] serval_uep_eval_runner unexpected emit_packed query error: %d\n",
+                         static_cast<int>(qst));
+            std::abort();
+        }
         if (qst != SERVAL_SIZE || need_rw == 0u) {
             return 0u;
         }
@@ -2645,7 +2650,7 @@ TrialOutcome run_trial_r4_breakthrough(
     const R4SchedulerFeatures feat = features_for_r4_engine(arm.engine);
 
     const uint32_t max_src_b = 1200u;
-    const uint32_t max_w_cap = feat.use_gf8_m1_schur ? 240u : 256u;
+    const uint32_t max_w_cap = feat.use_gf8_m1_schur ? 224u : 256u;
     const uint32_t win_w = std::clamp<uint32_t>(std::max<uint32_t>(128u, ft.causal_win_w), 64u, max_w_cap);
 
     std::vector<std::vector<uint8_t>> src_pkts(ft.total_src);
@@ -2812,19 +2817,19 @@ TrialOutcome run_trial_r4_breakthrough(
         const double eff_tx = std::max(tx_ms, budget.last_event_time_ms());
         const uint64_t g_b = r4b_guard_at(eff_tx);
         uint32_t cand_counter = rep_counter;
-        uint8_t eff_cspan = cspan;
+        uint8_t eff_cspan = (cspan > win_w) ? static_cast<uint8_t>(win_w) : cspan;
         uint32_t eff_dir = directive;
         if (feat.use_gf8_m1_schur) {
             if (newest_seq == last_m1_newest_seq && m1_emits_at_newest >= 15u) {
                 const uint32_t epoch_step = m1_emits_at_newest / 15u;
                 const uint32_t base_sp =
-                    (cspan > 0u) ? static_cast<uint32_t>(cspan)
-                                 : static_cast<uint32_t>(std::min<uint64_t>(newest_seq + 1ULL, std::min<uint32_t>(win_w, 240u)));
+                    (eff_cspan > 0u) ? static_cast<uint32_t>(eff_cspan)
+                                     : static_cast<uint32_t>(std::min<uint64_t>(newest_seq + 1ULL, std::min<uint32_t>(win_w, 224u)));
                 const uint32_t shrink = 16u * epoch_step;
                 if (base_sp <= shrink + 8u) {
                     return 0u;
                 }
-                eff_cspan = static_cast<uint8_t>(std::min<uint32_t>(240u, base_sp - shrink));
+                eff_cspan = static_cast<uint8_t>(std::min<uint32_t>(win_w, base_sp - shrink));
                 if (eff_dir == 4u) eff_dir = 5u;
                 else if (eff_dir == 3u || eff_dir == 0u) eff_dir = 7u;
             }
@@ -2841,6 +2846,11 @@ TrialOutcome run_trial_r4_breakthrough(
         if (qst == SERVAL_CAPACITY) {
             out.capacity_exceeded_events += 1u;
             return 0u;
+        }
+        if (qst < 0 && qst != SERVAL_SIZE && qst != SERVAL_EXHAUSTED && qst != SERVAL_EMPTY) {
+            std::fprintf(stderr, "[FATAL] serval_uep_eval_runner unexpected emit_packed query error: %d\n",
+                         static_cast<int>(qst));
+            std::abort();
         }
         if (qst != SERVAL_SIZE || need_rw == 0u) {
             return 0u;

@@ -30,7 +30,7 @@
 // defines only __AVX__ among these.
 #if defined(__SSE4A__) || defined(__3dNOW__) || defined(__3dNOW_A__) || defined(__ABM__) ||      \
     ((defined(__x86_64__) || defined(_M_X64)) && defined(__LAHF_SAHF__)) ||                      \
-    defined(__VPCLMULQDQ__) || defined(__AES__) || defined(__VAES__) || defined(__KL__) ||       \
+    defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(__AES__) || defined(__VAES__) || defined(__KL__) || \
     defined(__WIDEKL__) || defined(__SHA__) || defined(__SHA512__) || defined(__SM3__) ||        \
     defined(__SM4__) || defined(__BMI__) || defined(__BMI2__) || defined(__LZCNT__) ||           \
     defined(__TBM__) || defined(__MOVBE__) || defined(__ADX__) || defined(__RDRND__) ||          \
@@ -63,7 +63,7 @@
     defined(__PUSH2POP2__) || defined(__PPX__) || defined(__NDD__) || defined(__CCMP__) ||       \
     defined(__NF__) || defined(__ZU__) ||                                                        \
     defined(__CF__) || (defined(__AVX10_VER__) && __AVX10_VER__ > 0)
-# error "src/internal/kernels/kernels_avx128.cpp forbids every ISA extension beyond AVX (128-bit VEX) + SSE4.2/POPCNT/PCLMUL/XSAVE (no AVX2, FMA, F16C, BMI, LZCNT, AES, SHA, GFNI, AVX-512, ...)"
+# error "src/internal/kernels/kernels_avx128.cpp forbids every ISA extension beyond AVX (128-bit VEX) + SSE4.2/POPCNT/XSAVE (no PCLMUL, AVX2, FMA, F16C, BMI, LZCNT, AES, SHA, GFNI, AVX-512, ...)"
 #endif
 #endif
 
@@ -88,6 +88,13 @@
 namespace serval {
 
 namespace {
+#if defined(__GNUC__) || defined(__clang__)
+# define SERVAL_LOC_LAMBDA_INLINE __attribute__((always_inline))
+#elif defined(_MSC_VER)
+# define SERVAL_LOC_LAMBDA_INLINE [[msvc::forceinline]]
+#else
+# define SERVAL_LOC_LAMBDA_INLINE
+#endif
 
 
 
@@ -933,19 +940,26 @@ SERVAL_NOINLINE void avx128_matmul_gf8_panel(uint8_t* const* dsts,
                                               size_t offset,
                                               size_t len,
                                               bool accumulate) noexcept {
+    static_assert(Rows >= 1 && Rows <= 4);
+    auto unroll_r = []<typename Fn>(Fn&& fn) SERVAL_LOC_LAMBDA_INLINE {
+        fn.template operator()<0>();
+        if constexpr (Rows >= 2) fn.template operator()<1>();
+        if constexpr (Rows >= 3) fn.template operator()<2>();
+        if constexpr (Rows >= 4) fn.template operator()<3>();
+    };
     const __m128i mask_0f = _mm_set1_epi8(0x0F);
     size_t pos = 0u;
     for (; len - pos >= 16u; pos += 16u) {
         const size_t cur = offset + pos;
         __m128i acc[Rows];
         if (accumulate) {
-            for (int r = 0; r < Rows; ++r) {
+            unroll_r([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                 acc[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dsts[r] + cur));
-            }
+            });
         } else {
-            for (int r = 0; r < Rows; ++r) {
+            unroll_r([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                 acc[r] = _mm_setzero_si128();
-            }
+            });
         }
         for (uint32_t ci = 0u; ci < num_active; ++ci) {
             const MatmulGf8BatchCol<Rows>& mc = cols[ci];
@@ -953,18 +967,18 @@ SERVAL_NOINLINE void avx128_matmul_gf8_panel(uint8_t* const* dsts,
             const __m128i lo_n = _mm_and_si128(x, mask_0f);
             const __m128i hi_n = _mm_and_si128(_mm_srli_epi16(x, 4), mask_0f);
             if (mc.all_ge2 != 0u) {
-                for (int r = 0; r < Rows; ++r) {
+                unroll_r([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                     const NibblePair* entry = mc.tbl[r];
                     AVX128_PIN_PTR(entry);
                     const __m128i lo_tbl = load_16b_aligned(entry->lo);
                     const __m128i hi_tbl = load_16b_aligned(entry->hi);
                     acc[r] = _mm_xor_si128(acc[r], _mm_shuffle_epi8(lo_tbl, lo_n));
                     acc[r] = _mm_xor_si128(acc[r], _mm_shuffle_epi8(hi_tbl, hi_n));
-                }
+                });
             } else {
-                for (int r = 0; r < Rows; ++r) {
+                unroll_r([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                     const uint8_t c = mc.c[r];
-                    if (c == 0u) continue;
+                    if (c == 0u) return;
                     if (c == 1u) {
                         acc[r] = _mm_xor_si128(acc[r], x);
                     } else {
@@ -975,12 +989,12 @@ SERVAL_NOINLINE void avx128_matmul_gf8_panel(uint8_t* const* dsts,
                         acc[r] = _mm_xor_si128(acc[r], _mm_shuffle_epi8(lo_tbl, lo_n));
                         acc[r] = _mm_xor_si128(acc[r], _mm_shuffle_epi8(hi_tbl, hi_n));
                     }
-                }
+                });
             }
         }
-        for (int r = 0; r < Rows; ++r) {
+        unroll_r([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
             _mm_storeu_si128(reinterpret_cast<__m128i*>(dsts[r] + cur), acc[r]);
-        }
+        });
     }
     AVX128_NO_VEC_LOOP
     for (; pos < len; ++pos) {
@@ -1129,22 +1143,29 @@ SERVAL_NOINLINE void avx128_matmul_gf16_panel(uint8_t* d0[Rows],
     const NibblePair* tbl_base = kNibbleTbl.entry;
     const __m128i mask_0f = _mm_set1_epi8(0x0F);
     size_t pos = 0u;
+    static_assert(Rows >= 1 && Rows <= 4);
+    auto unroll_r16 = []<typename Fn>(Fn&& fn) SERVAL_LOC_LAMBDA_INLINE {
+        fn.template operator()<0>();
+        if constexpr (Rows >= 2) fn.template operator()<1>();
+        if constexpr (Rows >= 3) fn.template operator()<2>();
+        if constexpr (Rows >= 4) fn.template operator()<3>();
+    };
     for (; len - pos >= 16u; pos += 16u) {
         const size_t cur = offset + pos;
         __m128i a0[Rows];
         __m128i a1[Rows];
         if (accumulate) {
-            for (int r = 0; r < Rows; ++r) {
+            unroll_r16([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                 a0[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d0[r] + cur));
                 a1[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d1[r] + cur));
-            }
+            });
         } else {
             __m128i z = _mm_setzero_si128();
             AVX128_PIN_XMM(z);
-            for (int r = 0; r < Rows; ++r) {
+            unroll_r16([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                 a0[r] = z;
                 a1[r] = z;
-            }
+            });
         }
         for (uint32_t ci = 0u; ci < num_active; ++ci) {
             const MatmulGf16BatchCol<Rows>& mc = cols[ci];
@@ -1157,9 +1178,9 @@ SERVAL_NOINLINE void avx128_matmul_gf16_panel(uint8_t* d0[Rows],
                 __m128i hi = _mm_and_si128(_mm_srli_epi16(x0, 4), mask_0f);
                 AVX128_PIN_XMM(lo);
                 AVX128_PIN_XMM(hi);
-                for (int r = 0; r < Rows; ++r) {
+                unroll_r16([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                     const uint8_t k0 = mc.k0[r];
-                    if (k0 == 0u) continue;
+                    if (k0 == 0u) return;
                     const NibblePair* e0 = &tbl_base[k0];
                     AVX128_PIN_PTR(e0);
                     if (mc.is_sub[r] != 0u) {
@@ -1183,7 +1204,7 @@ SERVAL_NOINLINE void avx128_matmul_gf16_panel(uint8_t* d0[Rows],
                     }
                     AVX128_PIN_XMM(a0[r]);
                     AVX128_PIN_XMM(a1[r]);
-                }
+                });
             }
             {
                 const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp1));
@@ -1191,10 +1212,10 @@ SERVAL_NOINLINE void avx128_matmul_gf16_panel(uint8_t* d0[Rows],
                 __m128i hi = _mm_and_si128(_mm_srli_epi16(x1, 4), mask_0f);
                 AVX128_PIN_XMM(lo);
                 AVX128_PIN_XMM(hi);
-                for (int r = 0; r < Rows; ++r) {
+                unroll_r16([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                     if (mc.is_sub[r] != 0u) {
                         const uint8_t k0 = mc.k0[r];
-                        if (k0 == 0u) continue;
+                        if (k0 == 0u) return;
                         const NibblePair* e0 = &tbl_base[k0];
                         AVX128_PIN_PTR(e0);
                         a1[r] =
@@ -1213,7 +1234,7 @@ SERVAL_NOINLINE void avx128_matmul_gf16_panel(uint8_t* d0[Rows],
                             _mm_xor_si128(a0[r], _mm_shuffle_epi8(load_16b_aligned(e1->hi), hi));
                         AVX128_PIN_XMM(a0[r]);
                     }
-                }
+                });
             }
             if (mc.any_k2 != 0u) {
                 const __m128i x01 =
@@ -1223,23 +1244,23 @@ SERVAL_NOINLINE void avx128_matmul_gf16_panel(uint8_t* d0[Rows],
                 __m128i hi = _mm_and_si128(_mm_srli_epi16(x01, 4), mask_0f);
                 AVX128_PIN_XMM(lo);
                 AVX128_PIN_XMM(hi);
-                for (int r = 0; r < Rows; ++r) {
-                    if (mc.is_sub[r] != 0u) continue;
+                unroll_r16([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
+                    if (mc.is_sub[r] != 0u) return;
                     const uint8_t k2 = mc.k2[r];
-                    if (k2 == 0u) continue;
+                    if (k2 == 0u) return;
                     const NibblePair* e2 = &tbl_base[k2];
                     AVX128_PIN_PTR(e2);
                     a1[r] = _mm_xor_si128(a1[r], _mm_shuffle_epi8(load_16b_aligned(e2->lo), lo));
                     AVX128_PIN_PTR(e2);
                     a1[r] = _mm_xor_si128(a1[r], _mm_shuffle_epi8(load_16b_aligned(e2->hi), hi));
                     AVX128_PIN_XMM(a1[r]);
-                }
+                });
             }
         }
-        for (int r = 0; r < Rows; ++r) {
+        unroll_r16([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
             _mm_storeu_si128(reinterpret_cast<__m128i*>(d0[r] + cur), a0[r]);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(d1[r] + cur), a1[r]);
-        }
+        });
     }
     AVX128_NO_VEC_LOOP
     for (; pos < len; ++pos) {

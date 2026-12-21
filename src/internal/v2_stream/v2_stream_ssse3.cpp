@@ -9,8 +9,8 @@
 
 #if defined(SERVAL_HAS_SSSE3_KERNELS) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 
-#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__GFNI__)
-# error "v2_stream_ssse3.cpp must NOT be compiled with SSE4/AVX/AVX2/AVX-512/GFNI"
+#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__GFNI__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__)
+# error "v2_stream_ssse3.cpp must NOT be compiled with SSE4/PCLMUL/AVX/AVX2/AVX-512/GFNI"
 #endif
 
 #include <cstring>

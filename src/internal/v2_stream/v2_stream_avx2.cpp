@@ -9,8 +9,8 @@
 
 #if defined(SERVAL_HAS_AVX2_KERNELS) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 
-#if defined(__AVX512F__) || defined(__GFNI__) || defined(__VPCLMULQDQ__) || defined(SERVAL_TU_AVX2_GFNI)
-# error "v2_stream_avx2.cpp must NOT be compiled with AVX-512, GFNI, or VPCLMULQDQ"
+#if defined(__AVX512F__) || defined(__GFNI__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(SERVAL_TU_AVX2_GFNI)
+# error "v2_stream_avx2.cpp must NOT be compiled with AVX-512, GFNI, or PCLMUL/VPCLMULQDQ"
 #endif
 
 #include <cstring>

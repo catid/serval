@@ -124,7 +124,7 @@ func TestIntrospectionAndRegimes(t *testing.T) {
 	if oc, err := tdec.AddRepair(twire[:tf.Bytes]); err != nil || oc != OutcomeAccepted {
 		t.Fatalf("Tiny AddRepair: %v %v", oc, err)
 	}
-	tp, ok, err := tdec.PopRecovered(out[:64])
+	tp, ok, err := tdec.PopRecovered(out)
 	if err != nil || !ok || !bytes.Equal(out[:tp.Bytes], msg) {
 		t.Fatalf("Tiny PopRecovered: %+v %v %v", tp, ok, err)
 	}
@@ -267,5 +267,242 @@ func TestShallowCopySharedOwnershipAndPeekTier(t *testing.T) {
 	}
 	if _, err := encCopy.AddSource(lo, PriorityLow); err != ErrInvalid {
 		t.Fatalf("expected ErrInvalid after Close on encCopy, got %v", err)
+	}
+}
+
+func TestZeroAllocBatchOversizedGuardAndPartialDrain(t *testing.T) {
+	params := DefaultStreamParams()
+	params.WindowPackets = 512
+	params.MaxPacketBytes = 128
+	params.Framing = FramingFixedSize
+	lim := DecoderLimits{MaxActiveErasures: 512}
+	pl, err := params.Plan(&lim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxRep := pl.MaxRepairBytes
+
+	enc, err := NewEncoder(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	dec, err := NewDecoder(params, &lim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+
+	encMem0 := enc.inner.batchMem
+	decMem0 := dec.inner.batchMem
+	decSlot0 := dec.inner.batchSlot
+	if encMem0 == nil || decMem0 == nil {
+		t.Fatal("expected preallocated native batch arenas on NewEncoder/NewDecoder")
+	}
+
+	txBufs := make([][]byte, 257)
+	rxBufs := make([][]byte, 257)
+	for i := range txBufs {
+		txBufs[i] = make([]byte, maxRep)
+	}
+	frames := make([]Frame, 257)
+	outcomes := make([]Outcome, 257)
+	src := bytes.Repeat([]byte{0x5A}, 128)
+	out := make([]byte, 128)
+
+	for _, batchN := range []int{64, 65, 256, 257} {
+		if err := enc.Reset(uint64(batchN)); err != nil {
+			t.Fatal(err)
+		}
+		if err := dec.Reset(uint64(batchN)); err != nil {
+			t.Fatal(err)
+		}
+		for s := 0; s < batchN+8; s++ {
+			src[0] = byte(s)
+			src[1] = byte(s >> 8)
+			if _, err := enc.AddSource(src, PriorityHigh); err != nil {
+				t.Fatal(err)
+			}
+			if s >= batchN {
+				if _, err := dec.AddSource(uint64(s), src, PriorityHigh); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		emitAllocs := testing.AllocsPerRun(5, func() {
+			n, err := enc.EmitRepairBatch(txBufs[:batchN], frames[:batchN], Request{Scope: ScopeTail})
+			if err != nil || n != batchN {
+				t.Fatalf("EmitRepairBatch(%d): n=%d err=%v", batchN, n, err)
+			}
+		})
+		if emitAllocs != 0 {
+			t.Fatalf("EmitRepairBatch(%d) allocated %v Go heap objects", batchN, emitAllocs)
+		}
+		if enc.inner.batchMem != encMem0 {
+			t.Fatalf("EmitRepairBatch(%d) reallocated native batchMem", batchN)
+		}
+
+		for i := 0; i < batchN; i++ {
+			rxBufs[i] = txBufs[i][:frames[i].Bytes]
+		}
+
+		addAllocs := testing.AllocsPerRun(5, func() {
+			if err := dec.Reset(uint64(batchN)); err != nil {
+				t.Fatal(err)
+			}
+			for s := batchN; s < batchN+8; s++ {
+				src[0] = byte(s)
+				src[1] = byte(s >> 8)
+				if _, err := dec.AddSource(uint64(s), src, PriorityHigh); err != nil {
+					t.Fatal(err)
+				}
+			}
+			off := 0
+			popped := 0
+			for off < batchN {
+				n, err := dec.AddRepairBatch(rxBufs[off:batchN], outcomes[off:batchN])
+				off += n
+				if err == ErrDrain {
+					for {
+						_, ok, perr := dec.PopRecovered(out)
+						if perr != nil {
+							t.Fatal(perr)
+						}
+						if !ok {
+							break
+						}
+						popped++
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("AddRepairBatch(%d): off=%d err=%v", batchN, off, err)
+				}
+			}
+			for {
+				_, ok, perr := dec.PopRecovered(out)
+				if perr != nil {
+					t.Fatal(perr)
+				}
+				if !ok {
+					break
+				}
+				popped++
+			}
+			if popped != batchN {
+				t.Fatalf("batchN=%d popped=%d", batchN, popped)
+			}
+		})
+		if addAllocs != 0 {
+			t.Fatalf("AddRepairBatch(%d) allocated %v Go heap objects", batchN, addAllocs)
+		}
+		if dec.inner.batchMem != decMem0 || dec.inner.batchSlot != decSlot0 {
+			t.Fatalf("AddRepairBatch(%d) reallocated native batchMem", batchN)
+		}
+	}
+
+	// B-03: Oversized untrusted wire slice rejects with ErrSize after consuming valid prefix and 0 native reallocs
+	if err := enc.Reset(777); err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.Reset(777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.AddSource(src, PriorityHigh); err != nil {
+		t.Fatal(err)
+	}
+	fr0, err := enc.EmitRepair(txBufs[0], Request{Scope: ScopeTail})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hugeBogus := make([]byte, 1<<20)
+	var twoOut [2]Outcome
+	cons, err := dec.AddRepairBatch([][]byte{txBufs[0][:fr0.Bytes], hugeBogus}, twoOut[:])
+	if err != ErrSize || cons != 1 || twoOut[0] != OutcomeAccepted {
+		t.Fatalf("oversized wire guard: cons=%d err=%v out=%v", cons, err, twoOut)
+	}
+	if dec.inner.batchMem != decMem0 || dec.inner.batchSlot != decSlot0 {
+		t.Fatal("oversized wire slice triggered native batchMem reallocation!")
+	}
+
+	// C1-11: Explicit ErrDrain partial-batch resume on General u_cap=8 (deliv_cap=9 < 24)
+	tparams := DefaultStreamParams()
+	tparams.WindowPackets = 64
+	tparams.MaxPacketBytes = 128
+	tlim := DecoderLimits{MaxActiveErasures: 8}
+	tpl, err := tparams.Plan(&tlim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenc, err := NewEncoder(tparams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tenc.Close()
+	tdec, err := NewDecoder(tparams, &tlim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tdec.Close()
+
+	tbatch := make([][]byte, 24)
+	for s := 0; s < 24; s++ {
+		msg := []byte{byte(s), 0xAB, 0xCD}
+		if _, err := tenc.AddSource(msg, PriorityHigh); err != nil {
+			t.Fatal(err)
+		}
+		if s > 0 {
+			prev := []byte{byte(s - 1), 0xAB, 0xCD}
+			// Do NOT feed sources to tdec? Wait: if 0 sources fed, each repair at s=0..23 has s+1 unknowns!
+			_ = prev
+		}
+		w := make([]byte, tpl.MaxRepairBytes)
+		tf, err := tenc.EmitRepair(w, Request{Scope: ScopeTail})
+		if err != nil {
+			t.Fatalf("general emit %d: %+v %v", s, tf, err)
+		}
+		tbatch[s] = w[:tf.Bytes]
+	}
+	toff := 0
+	drained := 0
+	drainHits := 0
+	for toff < len(tbatch) {
+		cstep, terr := tdec.AddRepairBatch(tbatch[toff:], nil)
+		toff += cstep
+		if terr == ErrDrain {
+			drainHits++
+			if cstep <= 0 {
+				t.Fatalf("expected forward progress before ErrDrain, got cstep=%d", cstep)
+			}
+			for {
+				_, ok, perr := tdec.PopRecovered(out)
+				if perr != nil {
+					t.Fatal(perr)
+				}
+				if !ok {
+					break
+				}
+				drained++
+			}
+			continue
+		}
+		if terr != nil {
+			t.Fatalf("unexpected AddRepairBatch err at toff=%d: %v", toff, terr)
+		}
+	}
+	for {
+		_, ok, perr := tdec.PopRecovered(out)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if !ok {
+			break
+		}
+		drained++
+	}
+	if drainHits < 2 || drained != 24 {
+		t.Fatalf("expected >=2 ErrDrain hits and 24 drained packets, got hits=%d drained=%d", drainHits, drained)
 	}
 }

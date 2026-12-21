@@ -449,9 +449,13 @@ SPILL_INSN_RE = re.compile(
 SPILL_INSN_NOHEX_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z][a-zA-Z0-9_.]*)\s+(.*)$")
 SPILL_X86_BR_RE = re.compile(r"(?:^|[\s,])(?:0x)?([0-9a-fA-F]+)\s+<")
 SPILL_ARM64_BR_RE = re.compile(r"(?:^|[\s,])(?:0x)?([0-9a-fA-F]+)\s*<")
-SPILL_X86_ATT_SLOT_RE = re.compile(r"(-?0x[0-9a-fA-F]+|-?\d+)?\(\s*(%rsp|%rbp)\s*\)")
+SPILL_X86_VEC_REG_RE = re.compile(r"(?:^|[^a-zA-Z0-9_])%?[xyz]mm\d+\b", re.IGNORECASE)
+SPILL_X86_ATT_SLOT_RE = re.compile(
+    r"(-?0x[0-9a-fA-F]+|-?\d+)?\(\s*(%rsp|%rbp)(?:\s*,\s*%[a-zA-Z0-9]+(?:\s*,\s*[1248])?)?\s*\)"
+)
 SPILL_X86_INTEL_SLOT_RE = re.compile(
-    r"\[\s*(rsp|rbp)\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?\s*\]", re.IGNORECASE
+    r"\[\s*(rsp|rbp)(?:\s*\+\s*[a-zA-Z0-9]+(?:\s*\*\s*[1248])?)?\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?\s*\]",
+    re.IGNORECASE,
 )
 SPILL_ARM64_SLOT_RE = re.compile(
     r"\[\s*(sp|x29|fp)\s*(?:,\s*#?(-?0x[0-9a-fA-F]+|-?\d+)(\s*,\s*mul\s+vl)?)?\s*\]",
@@ -476,10 +480,10 @@ def _fn_uses_frame_ptr(arch: str, fn_insns: Sequence[Tuple[int, str, str]]) -> b
             lm = mnem.lower()
             if lm == "enter":
                 return True
-            if lm in ("mov", "movq", "lea", "leaq"):
-                if re.search(r"%rsp\b.*,\s*%rbp\s*$", ops, re.IGNORECASE):
+            if lm in ("mov", "movq"):
+                if re.search(r"^\s*%rsp\s*,\s*%rbp\s*$", ops, re.IGNORECASE):
                     return True
-                if re.search(r"^\s*rbp\s*,.*\brsp\b", ops, re.IGNORECASE):
+                if re.search(r"^\s*rbp\s*,\s*rsp\s*$", ops, re.IGNORECASE):
                     return True
         return False
     for _, mnem, ops in fn_insns:
@@ -490,13 +494,39 @@ def _fn_uses_frame_ptr(arch: str, fn_insns: Sequence[Tuple[int, str, str]]) -> b
     return False
 
 
-def _extract_zmm_stack_access(
+def _split_top_level_operands(ops: str) -> List[str]:
+    parts: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    for ch in ops:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]" and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return parts
+
+
+X86_VEC_STORE_PREFIXES = (
+    "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
+    "movdqa", "movdqu", "movaps", "movups", "movapd", "movupd",
+    "vextracti", "vextractf", "vpcompress", "vcompress",
+)
+
+
+def _extract_x86_simd_stack_access(
     mnem: str, ops: str, allow_rbp: bool
 ) -> Optional[Tuple[str, Tuple[str, int]]]:
-    if "zmm" not in ops.lower():
+    if not SPILL_X86_VEC_REG_RE.search(ops):
         return None
     low_mnem = mnem.lower()
-    if low_mnem.startswith("vpbroadcast"):
+    if low_mnem.startswith(("vpbroadcast", "vbroadcast")):
         return None
     att_m = SPILL_X86_ATT_SLOT_RE.search(ops)
     if att_m:
@@ -504,12 +534,9 @@ def _extract_zmm_stack_access(
         if base == "rbp" and not allow_rbp:
             return None
         disp = _parse_spill_offset(att_m.group(1))
-        parts = [p.strip() for p in ops.split(",")]
-        if SPILL_X86_ATT_SLOT_RE.search(parts[-1]):
-            if low_mnem.startswith((
-                "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
-                "vextracti", "vextractf", "vpcompress", "vcompress",
-            )):
+        parts = _split_top_level_operands(ops)
+        if parts and SPILL_X86_ATT_SLOT_RE.search(parts[-1]):
+            if low_mnem.startswith(X86_VEC_STORE_PREFIXES):
                 return ("W", (base, disp))
             return None
         return ("R", (base, disp))
@@ -520,12 +547,9 @@ def _extract_zmm_stack_access(
             return None
         sign = intel_m.group(2) or "+"
         disp = _parse_spill_offset(intel_m.group(3), sign)
-        parts = [p.strip() for p in ops.split(",")]
-        if SPILL_X86_INTEL_SLOT_RE.search(parts[0]):
-            if low_mnem.startswith((
-                "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
-                "vextracti", "vextractf", "vpcompress", "vcompress",
-            )):
+        parts = _split_top_level_operands(ops)
+        if parts and SPILL_X86_INTEL_SLOT_RE.search(parts[0]):
+            if low_mnem.startswith(X86_VEC_STORE_PREFIXES):
                 return ("W", (base, disp))
             return None
         return ("R", (base, disp))
@@ -597,8 +621,55 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                         tgt = int(m.group(1), 16)
                         if f_start <= tgt < addr:
                             loops.append((tgt, addr))
+        idx_by_addr = {a: idx for idx, (a, _, _) in enumerate(fn_insns)}
+
+        def _is_natural_loop(lo_a: int, hi_a: int) -> bool:
+            i_lo = idx_by_addr.get(lo_a)
+            i_hi = idx_by_addr.get(hi_a)
+            if i_lo is None or i_hi is None:
+                return True
+            q = [i_lo]
+            vis = {i_lo}
+            while q:
+                cur = q.pop()
+                if cur == i_hi:
+                    return True
+                _, mn_c, ops_c = fn_insns[cur]
+                lm_c = mn_c.lower()
+                if lm_c in ("ret", "retq", "ud2"):
+                    continue
+                if (arch == "x86_64" and lm_c == "jmp") or (arch != "x86_64" and lm_c == "b"):
+                    br_re = SPILL_X86_BR_RE if arch == "x86_64" else SPILL_ARM64_BR_RE
+                    m_c = br_re.search(ops_c) if not ops_c.startswith("*") else None
+                    if m_c:
+                        ti = idx_by_addr.get(int(m_c.group(1), 16))
+                        if ti is not None and i_lo <= ti <= i_hi and ti not in vis:
+                            vis.add(ti)
+                            q.append(ti)
+                    continue
+                br_re = SPILL_X86_BR_RE if arch == "x86_64" else SPILL_ARM64_BR_RE
+                if (arch == "x86_64" and lm_c.startswith("j") and lm_c != "jmpq") or (
+                    arch != "x86_64" and (lm_c.startswith("b.") or lm_c in ("cbz", "cbnz", "tbz", "tbnz"))
+                ):
+                    m_c = br_re.search(ops_c) if not ops_c.startswith("*") else None
+                    if m_c:
+                        ti = idx_by_addr.get(int(m_c.group(1), 16))
+                        if ti is not None and i_lo <= ti <= i_hi and ti not in vis:
+                            vis.add(ti)
+                            q.append(ti)
+                if cur + 1 <= i_hi and (cur + 1) not in vis:
+                    vis.add(cur + 1)
+                    q.append(cur + 1)
+            return False
+
+        nat_loops = [(lo_a, hi_a) for lo_a, hi_a in set(loops) if _is_natural_loop(lo_a, hi_a)]
+        inner_loops = [
+            (lo_a, hi_a)
+            for lo_a, hi_a in nat_loops
+            if not any((lo2, hi2) != (lo_a, hi_a) and lo_a <= lo2 and hi2 <= hi_a for lo2, hi2 in nat_loops)
+        ]
         seen: Set[Tuple[int, str]] = set()
-        for lo, hi in loops:
+        for lo, hi in sorted(inner_loops):
             has_call = any(
                 (arch == "x86_64" and mn.lower() in ("call", "callq"))
                 or (arch == "arm64" and mn.lower() in ("bl", "blr"))
@@ -614,7 +685,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                 if not (lo <= a <= hi):
                     continue
                 if arch == "x86_64":
-                    acc = _extract_zmm_stack_access(mn, ops, allow_rbp=uses_fp)
+                    acc = _extract_x86_simd_stack_access(mn, ops, allow_rbp=uses_fp)
                     if acc is not None:
                         rw, sl = acc
                         (w_slots if rw == "W" else r_slots).add(sl)
@@ -932,6 +1003,8 @@ def check_instruction(tier: str, raw: List[int], mnem: str, code: str) -> Option
         return f"forbidden BMI/LZCNT instruction '{mnem}'"
     if MISC_NON_BASELINE_RE.match(mnem):
         return f"forbidden non-baseline extension '{mnem}'"
+    if PCLMUL_RE.match(mnem):
+        return f"forbidden PCLMUL/VPCLMULQDQ instruction '{mnem}' in {tier} TU"
     if FORBIDDEN_EXTENDED_SIMD_RE.match(mnem):
         return f"forbidden unauthorized SIMD extension '{mnem}' in {tier} TU"
 
@@ -989,8 +1062,6 @@ def check_instruction(tier: str, raw: List[int], mnem: str, code: str) -> Option
         # Register-source vbroadcastss/vbroadcastsd requires AVX2; AVX1 only supports memory source.
         if mnem in ("vbroadcastss", "vbroadcastsd") and "(" not in code:
             return f"forbidden AVX2 register-source '{mnem}' in AVX128 TU"
-        if PCLMUL_RE.match(mnem) and (has_ymm or is_evex):
-            return "forbidden VPCLMULQDQ in AVX128 TU"
         return None
 
     if tier == "AVX2":
@@ -998,8 +1069,7 @@ def check_instruction(tier: str, raw: List[int], mnem: str, code: str) -> Option
             return "forbidden EVEX instruction in AVX2 TU"
         if GFNI_RE.match(mnem) or FMA_F16C_RE.match(mnem):
             return f"forbidden GFNI/FMA/F16C instruction in AVX2 TU ('{mnem}')"
-        if PCLMUL_RE.match(mnem) and (has_ymm or is_evex):
-            return "forbidden 256-bit/EVEX vpclmulqdq in AVX2 TU"
+        # PCLMUL/VPCLMULQDQ is unconditionally rejected across all x86 tiers above.
         # Note: CPUID gates AVX2+ on has_bmi1 (src/serval_cpuid.cpp) and Clang -mtune=znver5
         # emits `rep bsf` (f3 [66] [REX] 0f bc, disassembled as tzcnt) in AVX2+ leaf TUs.
         return None
@@ -1014,9 +1084,7 @@ def check_instruction(tier: str, raw: List[int], mnem: str, code: str) -> Option
     if tier == "AVX512":
         if GFNI_RE.match(mnem):
             return f"forbidden GFNI instruction in AVX512 TU ('{mnem}')"
-        # Both 256/512-bit AND EVEX.128 vpclmulqdq require VPCLMULQDQ (only VEX.128 is PCLMULQDQ).
-        if PCLMUL_RE.match(mnem) and (has_ymm or is_evex):
-            return "forbidden VPCLMULQDQ (wide or EVEX.128) in AVX512 TU"
+        # PCLMUL/VPCLMULQDQ is unconditionally rejected across all x86 tiers above.
         return None
 
     if tier == "AVX512_GFNI":
@@ -1537,8 +1605,18 @@ def run_audit(args: argparse.Namespace) -> int:
         for k, v in active_manifest.items()
         if v == "NEON" or (v == "NEON_SHA3" and arm64_expect_sha3)
     )
+    for req_avx128 in (
+        "src/internal/kernels/kernels_avx128.cpp",
+        "src/internal/v2_stream/v2_stream_avx128.cpp",
+    ):
+        if active_manifest.get(req_avx128) != "AVX128":
+            print(
+                f"ERROR: required AVX128 TU {req_avx128} missing or misclassified in CMake manifest: {active_manifest.get(req_avx128)!r}",
+                file=sys.stderr,
+            )
+            return 2
     min_baseline = 11
-    min_x86_simd = 13
+    min_x86_simd = 14
     if len(expected_baseline) < min_baseline:
         print(
             f"ERROR: expected >={min_baseline} baseline TUs in CMake manifest, parsed {len(expected_baseline)}: {expected_baseline}",
@@ -1564,6 +1642,7 @@ def run_audit(args: argparse.Namespace) -> int:
     errors: List[str] = []
     seen_baseline_sources: Set[str] = set()
     seen_simd_sources: Set[str] = set()
+    seen_sources_by_target: Dict[str, Set[str]] = {}
     simd_objs_by_tier: Dict[str, List[Path]] = {}
     baseline_obj_count = 0
     simd_obj_count = 0
@@ -1640,9 +1719,12 @@ def run_audit(args: argparse.Namespace) -> int:
                 errors.append(f"Unexpected {tier} object in x86-64 build: {obj}")
                 continue
             insns, _ = audit_object(obj, tier, errors, args.verbose)
-            if tier in ("AVX512", "AVX512_GFNI"):
+            if tier != "BASELINE":
                 audit_simd_hot_loop_spills(obj, "x86_64", errors)
         total_insns += insns
+        rel_obj_parts = obj.relative_to(build_dir).parts
+        if len(rel_obj_parts) >= 2 and rel_obj_parts[0] == "CMakeFiles" and rel_obj_parts[1].endswith(".dir"):
+            seen_sources_by_target.setdefault(rel_obj_parts[1], set()).add(src_rel)
         if tier == "BASELINE":
             baseline_obj_count += 1
             seen_baseline_sources.add(src_rel)
@@ -1688,6 +1770,16 @@ def run_audit(args: argparse.Namespace) -> int:
     missing_simd = sorted(set(expected_simd_for_arch) - seen_simd_sources)
     if missing_simd:
         errors.append(f"Missing expected SIMD leaf TUs in {build_dir}: {missing_simd}")
+
+    expected_target_sources = set(expected_baseline) | set(expected_simd_for_arch)
+    required_target_dirs = ["serval.dir"]
+    if args.require_shared or (build_dir / "CMakeFiles" / "serval_shared.dir").is_dir():
+        required_target_dirs.append("serval_shared.dir")
+    for tdir in required_target_dirs:
+        t_seen = seen_sources_by_target.get(tdir, set())
+        t_missing = sorted(expected_target_sources - t_seen)
+        if t_missing:
+            errors.append(f"Target {tdir} missing {len(t_missing)} expected TU(s): {t_missing}")
 
     # Hooks-OFF check (explicit flag OR auto-detected from CMakeCache.txt)
     cache_hooks_off = detect_hooks_off_from_cache(build_dir)
@@ -1956,10 +2048,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "  1c: 54 ff ff a1           b.ne   10 <neon_spill+0x10>\n"
                     "  20: d6 5f 03 c0           ret\n"
                 )
+                zmm_idx_spill_asm = (
+                    "0000000000000000 <kern_idx_spill>:\n"
+                    "  10: 62 f3 dd 48 50 6c 14 06 vpternlogq $0x96,0x180(%rsp,%r10,1),%zmm4,%zmm5\n"
+                    "  1a: 62 f1 fd 48 7f 6c 14 06 vmovdqa64 %zmm5,0x180(%rsp,%r10,1)\n"
+                    "  24: 48 ff c8              dec    %rax\n"
+                    "  27: 75 e7                 jne    10 <kern_idx_spill+0x10>\n"
+                    "  29: c3                    ret\n"
+                )
+                xmm_spill_asm = (
+                    "0000000000000000 <kern_xmm_spill>:\n"
+                    "  10: c5 f9 7f 44 24 10     vmovdqa %xmm0,0x10(%rsp)\n"
+                    "  16: c5 f1 ef 4c 24 10     vpxor  0x10(%rsp),%xmm1,%xmm1\n"
+                    "  1c: 48 ff c8              dec    %rax\n"
+                    "  1f: 75 ef                 jne    10 <kern_xmm_spill+0x10>\n"
+                    "  21: c3                    ret\n"
+                )
                 if detect_hot_loop_simd_spills_in_asm(zmm_clean_asm, "zmm_ok.o", "x86_64"):
                     raise RuntimeError("zmm_clean_asm falsely flagged as spill")
                 if not detect_hot_loop_simd_spills_in_asm(zmm_spill_asm, "zmm_bad.o", "x86_64"):
                     raise RuntimeError("zmm_spill_asm failed open!")
+                if not detect_hot_loop_simd_spills_in_asm(zmm_idx_spill_asm, "zmm_idx_bad.o", "x86_64"):
+                    raise RuntimeError("zmm_idx_spill_asm (indexed %rsp) failed open!")
+                if not detect_hot_loop_simd_spills_in_asm(xmm_spill_asm, "xmm_bad.o", "x86_64"):
+                    raise RuntimeError("xmm_spill_asm (16-reg XMM) failed open!")
+                for x_tier in ("BASELINE", "SSSE3", "AVX128", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI"):
+                    if check_instruction(x_tier, [0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00], "pclmulqdq", "pclmulqdq $0x0,%xmm1,%xmm0") is None:
+                        raise RuntimeError(f"check_instruction({x_tier}) failed open on pclmulqdq!")
+                    if check_instruction(x_tier, [0xC4, 0xE3, 0x79, 0x44, 0xC1, 0x00], "vpclmulqdq", "vpclmulqdq $0x0,%xmm1,%xmm0,%xmm0") is None:
+                        raise RuntimeError(f"check_instruction({x_tier}) failed open on vpclmulqdq!")
                 if detect_hot_loop_simd_spills_in_asm(arm_clean_asm, "arm_ok.o", "arm64"):
                     raise RuntimeError("arm_clean_asm falsely flagged as spill")
                 if not detect_hot_loop_simd_spills_in_asm(arm_spill_asm, "arm_bad.o", "arm64"):

@@ -7,12 +7,12 @@
  *
  * Zero-exception, zero-RTTI C++20 RAII interface for Unified Serval Streaming FEC (21 C99 exports):
  *   - Arena Modes: Supports both owning 64-byte-aligned RAII workspaces (`Encoder(params)`,
- *     `Decoder(params, &limits)`) and zero-heap caller-borrowed `std::span<std::byte>` workspaces.
+ *     `Decoder(params, limits)`) and zero-heap caller-borrowed `std::span<std::byte>` workspaces.
  *   - Status & Backpressure Contract: Every `Status >= 0` (`SERVAL_OK`, `DEFERRED`, `DUPLICATE`,
  *     `DEPENDENT`, `EXPIRED`) indicates the input packet WAS consumed (do not retry). Every
  *     `Status < 0` (`SERVAL_EMPTY`, `SERVAL_DRAIN`, errors) indicates no packet was produced/popped
  *     or the input was NOT consumed (`SERVAL_DRAIN`: drain via `pop_recovered()` and retry, or set
- *     `DecoderLimits::on_recovered` for synchronous zero-bounce callback delivery).
+ *     `DecoderLimits::on_recovered` for synchronous callback-scratch delivery).
  *   - Self-Describing Frames & Transport Security: `Encoder::add_source()` auto-assigns monotonic
  *     0-based sequence numbers, and `Decoder::add_repair(wire)` decodes self-describing repair frames.
  *     Header tags and Priority CRC-16/CCITT guard against accidental misframing/bitrot only — run
@@ -31,6 +31,7 @@
 #endif
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 namespace serval {
@@ -70,14 +71,35 @@ using Stats         = serval_stats_t;
 
 [[nodiscard]] inline StreamParams default_stream_params() noexcept {
     StreamParams p{};
-    serval_stream_params_default(&p);
+    p.window_packets = 128u;
+    p.max_packet_bytes = 1408u;
     return p;
 }
 
 [[nodiscard]] inline DecoderLimits default_decoder_limits() noexcept {
     DecoderLimits l{};
-    serval_decoder_limits_default(&l);
+    l.on_recovered = nullptr;
+    l.user_context = nullptr;
     return l;
+}
+
+/*
+ * Bind a nonthrowing C++20 callable `void(Packet, std::span<const uint8_t>) noexcept` into
+ * `limits.on_recovered` and `limits.user_context` (compile-time checked via `is_nothrow_invocable`).
+ */
+template <typename Fn>
+inline void bind_recovered_callback(DecoderLimits& limits, Fn& fn) noexcept {
+    static_assert(std::is_nothrow_invocable_r_v<void, Fn&, Packet, std::span<const uint8_t>>,
+                  "serval::bind_recovered_callback requires a noexcept callable(Packet, span<const uint8_t>)");
+    limits.on_recovered = [](void* ctx, Packet pkt, const uint8_t* data) noexcept {
+        auto* f = static_cast<Fn*>(ctx);
+        const std::span<const uint8_t> sp =
+            (data != nullptr && pkt.bytes > 0u)
+                ? std::span<const uint8_t>(data, pkt.bytes)
+                : std::span<const uint8_t>{};
+        (*f)(pkt, sp);
+    };
+    limits.user_context = static_cast<void*>(std::addressof(fn));
 }
 
 [[nodiscard]] inline Status make_plan(const StreamParams& params,
@@ -317,13 +339,16 @@ public:
     Decoder(const Decoder&) = delete;
     Decoder& operator=(const Decoder&) = delete;
 
-    Decoder(Decoder&& other) noexcept
-        : arena_(std::move(other.arena_)),
-          handle_(std::exchange(other.handle_, nullptr)),
-          status_(std::exchange(other.status_, SERVAL_INVALID)) {}
+    Decoder(Decoder&& other) noexcept {
+        if (other.active_depth_ == 0u) {
+            arena_ = std::move(other.arena_);
+            handle_ = std::exchange(other.handle_, nullptr);
+            status_ = std::exchange(other.status_, SERVAL_INVALID);
+        }
+    }
 
     Decoder& operator=(Decoder&& other) noexcept {
-        if (this != &other) {
+        if (this != &other && active_depth_ == 0u && other.active_depth_ == 0u) {
             destroy();
             arena_ = std::move(other.arena_);
             handle_ = std::exchange(other.handle_, nullptr);
@@ -344,6 +369,9 @@ public:
 
     [[nodiscard]] Status init(const StreamParams& params,
                               const DecoderLimits* limits = nullptr) noexcept {
+        if (active_depth_ > 0u) {
+            return SERVAL_INVALID;
+        }
         destroy();
         Plan pl{};
         const Status pst = serval_plan(&params, limits, &pl);
@@ -365,12 +393,23 @@ public:
     [[nodiscard]] Status init(const StreamParams& params,
                               std::span<std::byte> workspace,
                               const DecoderLimits* limits = nullptr) noexcept {
+        if (active_depth_ > 0u) {
+            return SERVAL_INVALID;
+        }
         destroy();
         status_ = serval_decoder_create(&params, limits, workspace.data(), workspace.size(), &handle_);
         return status_;
     }
 
     void destroy() noexcept {
+        if (active_depth_ > 0u) {
+            pending_destroy_ = true;
+            if (handle_ != nullptr) {
+                serval_decoder_destroy(handle_);
+            }
+            return;
+        }
+        pending_destroy_ = false;
         if (handle_ != nullptr) {
             serval_decoder_destroy(handle_);
             handle_ = nullptr;
@@ -384,29 +423,60 @@ public:
     [[nodiscard]] serval_decoder_t* raw() const noexcept { return handle_; }
 
     [[nodiscard]] Status reset(uint64_t epoch = 0u) noexcept {
+        if (active_depth_ > 0u) {
+            return SERVAL_INVALID;
+        }
         return serval_decoder_reset(handle_, epoch);
     }
 
     [[nodiscard]] Status add_source(uint64_t seq,
                                     std::span<const uint8_t> payload,
                                     Priority priority = SERVAL_HIGH) noexcept {
-        return serval_decoder_add_source(handle_, seq, payload.data(), payload.size(), priority);
+        if (active_depth_ > 0u) {
+            return SERVAL_INVALID;
+        }
+        ++active_depth_;
+        const Status st = serval_decoder_add_source(handle_, seq, payload.data(), payload.size(), priority);
+        --active_depth_;
+        if (pending_destroy_ && active_depth_ == 0u) {
+            destroy();
+        }
+        return st;
     }
 
     [[nodiscard]] Status add_repair(std::span<const uint8_t> wire) noexcept {
-        return serval_decoder_add_repair(handle_, wire.data(), wire.size());
+        if (active_depth_ > 0u) {
+            return SERVAL_INVALID;
+        }
+        ++active_depth_;
+        const Status st = serval_decoder_add_repair(handle_, wire.data(), wire.size());
+        --active_depth_;
+        if (pending_destroy_ && active_depth_ == 0u) {
+            destroy();
+        }
+        return st;
     }
 
     [[nodiscard]] Status add_repair_batch(std::span<const Span> repairs,
                                           size_t& out_consumed,
                                           std::span<Status> out_statuses = {}) noexcept {
+        if (active_depth_ > 0u) {
+            out_consumed = 0u;
+            return SERVAL_INVALID;
+        }
         if (!out_statuses.empty() && out_statuses.size() < repairs.size()) {
             out_consumed = 0u;
             return SERVAL_SIZE;
         }
         Status* st_ptr = out_statuses.empty() ? nullptr : out_statuses.data();
-        return serval_decoder_add_repair_batch(
+        ++active_depth_;
+        const Status st = serval_decoder_add_repair_batch(
             handle_, repairs.data(), repairs.size(), st_ptr, &out_consumed);
+        --active_depth_;
+        if (pending_destroy_ && active_depth_ == 0u) {
+            destroy();
+        }
+        return st;
     }
 
     [[nodiscard]] Status peek_recovered(Packet& out_packet) const noexcept {
@@ -443,7 +513,16 @@ public:
     }
 
     [[nodiscard]] Status flush() noexcept {
-        return serval_decoder_flush(handle_);
+        if (active_depth_ > 0u) {
+            return SERVAL_INVALID;
+        }
+        ++active_depth_;
+        const Status st = serval_decoder_flush(handle_);
+        --active_depth_;
+        if (pending_destroy_ && active_depth_ == 0u) {
+            destroy();
+        }
+        return st;
     }
 
     [[nodiscard]] Status stats(Stats& out_stats) const noexcept {
@@ -454,6 +533,8 @@ private:
     detail::AlignedArena arena_{};
     serval_decoder_t* handle_ = nullptr;
     Status status_ = SERVAL_INVALID;
+    uint32_t active_depth_ = 0u;
+    bool pending_destroy_ = false;
 };
 
 }  // namespace serval

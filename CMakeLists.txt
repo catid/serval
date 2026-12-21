@@ -1019,11 +1019,29 @@ if(SERVAL_INSTALL)
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/serval
     )
     set(_serval_pc "${CMAKE_CURRENT_BINARY_DIR}/serval.pc")
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set(_serval_pc_prefix "${CMAKE_INSTALL_PREFIX}")
+        set(_serval_pc_libdir "${CMAKE_INSTALL_FULL_LIBDIR}")
+    else()
+        file(RELATIVE_PATH _serval_pc_rel "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
+        string(REGEX REPLACE "/+$" "" _serval_pc_rel "${_serval_pc_rel}")
+        if(_serval_pc_rel STREQUAL "")
+            set(_serval_pc_prefix "\${pcfiledir}")
+        else()
+            set(_serval_pc_prefix "\${pcfiledir}/${_serval_pc_rel}")
+        endif()
+        set(_serval_pc_libdir "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(_serval_pc_includedir "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
+    else()
+        set(_serval_pc_includedir "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+    endif()
     file(WRITE "${_serval_pc}"
-"prefix=${CMAKE_INSTALL_PREFIX}
+"prefix=${_serval_pc_prefix}
 exec_prefix=\${prefix}
-libdir=\${prefix}/${CMAKE_INSTALL_LIBDIR}
-includedir=\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}
+libdir=${_serval_pc_libdir}
+includedir=${_serval_pc_includedir}
 
 Name: serval
 Description: ${PROJECT_DESCRIPTION}

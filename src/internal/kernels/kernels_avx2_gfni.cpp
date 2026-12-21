@@ -10,8 +10,8 @@
 # error "src/internal/kernels/kernels_avx2_gfni.cpp must be compiled with -mavx2 -mgfni"
 #endif
 
-#if defined(__AVX512F__) || defined(__AVX512VL__)
-# error "src/internal/kernels/kernels_avx2_gfni.cpp must NOT be compiled with EVEX/AVX-512"
+#if defined(__AVX512F__) || defined(__AVX512VL__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__)
+# error "src/internal/kernels/kernels_avx2_gfni.cpp must NOT be compiled with EVEX/AVX-512 or PCLMUL/VPCLMULQDQ"
 #endif
 
 #include "internal/kernels/kernels.hpp"
@@ -43,6 +43,13 @@
 namespace serval {
 
 namespace {
+#if defined(__GNUC__) || defined(__clang__)
+# define SERVAL_LOC_LAMBDA_INLINE __attribute__((always_inline))
+#elif defined(_MSC_VER)
+# define SERVAL_LOC_LAMBDA_INLINE [[msvc::forceinline]]
+#else
+# define SERVAL_LOC_LAMBDA_INLINE
+#endif
 
 constexpr Gf8Tables kLocGf8Tables = kGf8Tables;
 
@@ -646,49 +653,6 @@ SERVAL_NOINLINE void gfni_mul_add_gf32(uint8_t* const d[4],
 // ============================================================================
 
 // Exact bounded 1..15 byte XMM tail staging (zero OOB reads/writes, zero memcpy@PLT).
-GFNI_HOT_INLINE __m128i matmul_load_tail16(const uint8_t* p, size_t rem) noexcept {
-    alignas(16) uint8_t tmp[16]{};
-    size_t k = 0u;
-    if (rem >= 8u) {
-        std::memcpy(tmp, p, 8u);
-        k = 8u;
-    }
-    if (rem - k >= 4u) {
-        std::memcpy(tmp + k, p + k, 4u);
-        k += 4u;
-    }
-    if (rem - k >= 2u) {
-        std::memcpy(tmp + k, p + k, 2u);
-        k += 2u;
-    }
-    if (k < rem) {
-        tmp[k] = p[k];
-    }
-    return _mm_load_si128(reinterpret_cast<const __m128i*>(tmp));
-}
-
-GFNI_HOT_INLINE void matmul_store_tail16(uint8_t* p, __m128i v, size_t rem) noexcept {
-    alignas(16) uint8_t tmp[16];
-    _mm_store_si128(reinterpret_cast<__m128i*>(tmp), v);
-    size_t k = 0u;
-    if (rem >= 8u) {
-        std::memcpy(p, tmp, 8u);
-        k = 8u;
-    }
-    if (rem - k >= 4u) {
-        std::memcpy(p + k, tmp + k, 4u);
-        k += 4u;
-    }
-    if (rem - k >= 2u) {
-        std::memcpy(p + k, tmp + k, 2u);
-        k += 2u;
-    }
-    if (k < rem) {
-        p[k] = tmp[k];
-    }
-}
-
-// Inline AVX2 micro-panel packer (zero memcpy@PLT / ERMS startup overhead on 256B-512B panels).
 template <size_t kBytes>
 GFNI_HOT_INLINE void matmul_pack_copy_fixed(uint8_t* SERVAL_RESTRICT dst,
                                             const uint8_t* SERVAL_RESTRICT src) noexcept {
@@ -749,39 +713,48 @@ SERVAL_NOINLINE void gfni_matmul_gf8_tile(uint8_t* const* dsts,
                                            size_t len,
                                            bool acc) noexcept {
     static_assert(NR == 1u || NR == 2u || NR == 4u || NR == 8u);
+    auto unroll_nr = []<typename Fn>(Fn&& fn) SERVAL_LOC_LAMBDA_INLINE {
+        fn.template operator()<0u>();
+        if constexpr (NR >= 2u) fn.template operator()<1u>();
+        if constexpr (NR >= 4u) { fn.template operator()<2u>(); fn.template operator()<3u>(); }
+        if constexpr (NR >= 8u) {
+            fn.template operator()<4u>(); fn.template operator()<5u>();
+            fn.template operator()<6u>(); fn.template operator()<7u>();
+        }
+    };
     size_t off = 0u;
     if constexpr (NR == 4u) {
         // 64B (full cache line) unroll: 8 acc YMMs + 2 src + 2 temps = 12 YMMs, halves broadcasts!
         for (; len - off >= 64u; off += 64u) {
             __m256i a0[4], a1[4];
-            for (uint32_t r = 0u; r < 4u; ++r) {
+            unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
                 a0[r] = acc ? vload(dsts[r] + sb + off) : _mm256_setzero_si256();
                 a1[r] = acc ? vload(dsts[r] + sb + off + 32u) : _mm256_setzero_si256();
-            }
+            });
             const uint8_t* mp = mt;
             for (uint32_t c = 0u; c < nsrc; ++c) {
                 SERVAL_ASM_KEEP("+r"(mp));
                 const uint8_t* sp = srcs[c] + sb + off;
                 const __m256i sv0 = vload(sp);
                 const __m256i sv1 = vload(sp + 32u);
-                for (uint32_t r = 0u; r < 4u; ++r) {
+                unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
                     const __m256i vk = vbcast8(mp[r]);
                     a0[r] = vxor(a0[r], vgfmul(sv0, vk));
                     a1[r] = vxor(a1[r], vgfmul(sv1, vk));
-                }
+                });
                 mp += 4u;
             }
-            for (uint32_t r = 0u; r < 4u; ++r) {
+            unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
                 vstore(dsts[r] + sb + off, a0[r]);
                 vstore(dsts[r] + sb + off + 32u, a1[r]);
-            }
+            });
         }
     }
     for (; len - off >= 32u; off += 32u) {
         __m256i a[NR];
-        for (uint32_t r = 0u; r < NR; ++r) {
+        unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
             a[r] = acc ? vload(dsts[r] + sb + off) : _mm256_setzero_si256();
-        }
+        });
         const uint8_t* mp = mt;
         if constexpr (NR <= 4u) {
             uint32_t c = 0u;
@@ -789,71 +762,71 @@ SERVAL_NOINLINE void gfni_matmul_gf8_tile(uint8_t* const* dsts,
                 SERVAL_ASM_KEEP("+r"(mp));
                 const __m256i sv0 = vload(srcs[c + 0u] + sb + off);
                 const __m256i sv1 = vload(srcs[c + 1u] + sb + off);
-                for (uint32_t r = 0u; r < NR; ++r) {
+                unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
                     const __m256i p0 = vgfmul(sv0, vbcast8(mp[r]));
                     const __m256i p1 = vgfmul(sv1, vbcast8(mp[NR + r]));
                     a[r] = vxor(a[r], vxor(p0, p1));
-                }
+                });
                 mp += 2u * NR;
             }
             if (c < nsrc) {
                 SERVAL_ASM_KEEP("+r"(mp));
                 const __m256i sv = vload(srcs[c] + sb + off);
-                for (uint32_t r = 0u; r < NR; ++r) {
+                unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
                     a[r] = vxor(a[r], vgfmul(sv, vbcast8(mp[r])));
-                }
+                });
             }
         } else {
             for (uint32_t c = 0u; c < nsrc; ++c) {
                 SERVAL_ASM_KEEP("+r"(mp));
                 const __m256i sv = vload(srcs[c] + sb + off);
-                for (uint32_t r = 0u; r < NR; ++r) {
+                unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
                     a[r] = vxor(a[r], vgfmul(sv, vbcast8(mp[r])));
-                }
+                });
                 mp += NR;
             }
         }
-        for (uint32_t r = 0u; r < NR; ++r) {
+        unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
             vstore(dsts[r] + sb + off, a[r]);
-        }
+        });
     }
     if (len - off >= 16u) {
         __m128i a[NR];
-        for (uint32_t r = 0u; r < NR; ++r) {
+        unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
             a[r] = acc ? vload128(dsts[r] + sb + off) : _mm_setzero_si128();
-        }
+        });
         const uint8_t* mp = mt;
         for (uint32_t c = 0u; c < nsrc; ++c) {
             SERVAL_ASM_KEEP("+r"(mp));
             const __m128i sv = vload128(srcs[c] + sb + off);
-            for (uint32_t r = 0u; r < NR; ++r) {
+            unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
                 a[r] = vxor128(a[r], vgfmul128(sv, vbcast8_128(mp[r])));
-            }
+            });
             mp += NR;
         }
-        for (uint32_t r = 0u; r < NR; ++r) {
+        unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
             vstore128(dsts[r] + sb + off, a[r]);
-        }
+        });
         off += 16u;
     }
-    const size_t rem = len - off;
-    if (rem > 0u) {
-        __m128i a[NR];
-        for (uint32_t r = 0u; r < NR; ++r) {
-            a[r] = acc ? matmul_load_tail16(dsts[r] + sb + off, rem) : _mm_setzero_si128();
-        }
+    GFNI_NOVEC_LOOP
+    for (; off < len; ++off) {
+        uint8_t a_sc[NR];
+        unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
+            a_sc[r] = acc ? dsts[r][sb + off] : 0u;
+        });
         const uint8_t* mp = mt;
+        GFNI_NOVEC_LOOP
         for (uint32_t c = 0u; c < nsrc; ++c) {
-            SERVAL_ASM_KEEP("+r"(mp));
-            const __m128i sv = matmul_load_tail16(srcs[c] + sb + off, rem);
-            for (uint32_t r = 0u; r < NR; ++r) {
-                a[r] = vxor128(a[r], vgfmul128(sv, vbcast8_128(mp[r])));
-            }
+            const uint8_t sv = srcs[c][sb + off];
+            unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
+                a_sc[r] = static_cast<uint8_t>(a_sc[r] ^ gf8_mul(sv, mp[r]));
+            });
             mp += NR;
         }
-        for (uint32_t r = 0u; r < NR; ++r) {
-            matmul_store_tail16(dsts[r] + sb + off, a[r], rem);
-        }
+        unroll_nr([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
+            dsts[r][sb + off] = a_sc[r];
+        });
     }
 }
 
@@ -866,15 +839,11 @@ SERVAL_NOINLINE void gfni_matmul_gf8_m1_wide(uint8_t* SERVAL_RESTRICT dst,
                                               size_t byte_end,
                                               bool accumulate) noexcept {
     size_t off = byte_begin;
-    for (; byte_end - off >= 256u; off += 256u) {
+    for (; byte_end - off >= 128u; off += 128u) {
         __m256i a0 = accumulate ? vload(dst + off + 0u) : _mm256_setzero_si256();
         __m256i a1 = accumulate ? vload(dst + off + 32u) : _mm256_setzero_si256();
         __m256i a2 = accumulate ? vload(dst + off + 64u) : _mm256_setzero_si256();
         __m256i a3 = accumulate ? vload(dst + off + 96u) : _mm256_setzero_si256();
-        __m256i a4 = accumulate ? vload(dst + off + 128u) : _mm256_setzero_si256();
-        __m256i a5 = accumulate ? vload(dst + off + 160u) : _mm256_setzero_si256();
-        __m256i a6 = accumulate ? vload(dst + off + 192u) : _mm256_setzero_si256();
-        __m256i a7 = accumulate ? vload(dst + off + 224u) : _mm256_setzero_si256();
         for (uint32_t c = 0u; c < num_src; ++c) {
             const uint8_t w = mat_rm[c];
             if (w == 0u) continue;
@@ -884,30 +853,18 @@ SERVAL_NOINLINE void gfni_matmul_gf8_m1_wide(uint8_t* SERVAL_RESTRICT dst,
                 a1 = vxor(a1, vload(sp + 32u));
                 a2 = vxor(a2, vload(sp + 64u));
                 a3 = vxor(a3, vload(sp + 96u));
-                a4 = vxor(a4, vload(sp + 128u));
-                a5 = vxor(a5, vload(sp + 160u));
-                a6 = vxor(a6, vload(sp + 192u));
-                a7 = vxor(a7, vload(sp + 224u));
             } else {
                 const __m256i vk = vbcast8(w);
                 a0 = vxor(a0, vgfmul(vload(sp + 0u), vk));
                 a1 = vxor(a1, vgfmul(vload(sp + 32u), vk));
                 a2 = vxor(a2, vgfmul(vload(sp + 64u), vk));
                 a3 = vxor(a3, vgfmul(vload(sp + 96u), vk));
-                a4 = vxor(a4, vgfmul(vload(sp + 128u), vk));
-                a5 = vxor(a5, vgfmul(vload(sp + 160u), vk));
-                a6 = vxor(a6, vgfmul(vload(sp + 192u), vk));
-                a7 = vxor(a7, vgfmul(vload(sp + 224u), vk));
             }
         }
         vstore(dst + off + 0u, a0);
         vstore(dst + off + 32u, a1);
         vstore(dst + off + 64u, a2);
         vstore(dst + off + 96u, a3);
-        vstore(dst + off + 128u, a4);
-        vstore(dst + off + 160u, a5);
-        vstore(dst + off + 192u, a6);
-        vstore(dst + off + 224u, a7);
     }
     if (off < byte_end) {
         uint8_t* dp[1] = {dst};
@@ -1135,7 +1092,13 @@ void gfni_matmul_gf8(uint8_t* const* dsts,
         const bool acc = accumulate || (cb > 0u);
         uint32_t r = 0u;
         while (num_dst - r >= 8u) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#endif
             for (uint32_t c = 0u; c < cn; ++c) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#endif
                 for (uint32_t k = 0u; k < 8u; ++k) {
                     mt[c * 8u + k] = mat_rm[static_cast<size_t>(r + k) * num_src + cb + c];
                 }
@@ -1148,7 +1111,13 @@ void gfni_matmul_gf8(uint8_t* const* dsts,
             r += 8u;
         }
         while (num_dst - r >= 4u) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#endif
             for (uint32_t c = 0u; c < cn; ++c) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#endif
                 for (uint32_t k = 0u; k < 4u; ++k) {
                     mt[c * 4u + k] = mat_rm[static_cast<size_t>(r + k) * num_src + cb + c];
                 }
@@ -1248,10 +1217,17 @@ SERVAL_NOINLINE void gfni_matmul_gf16_tile(uint8_t* const* d0,
             vstore(d1[1] + off + 32u, ah1b);
         }
     }
+    static_assert(NR >= 1u && NR <= 4u);
+    auto unroll_nr16 = []<typename Fn>(Fn&& fn) SERVAL_LOC_LAMBDA_INLINE {
+        fn.template operator()<0u>();
+        if constexpr (NR >= 2u) fn.template operator()<1u>();
+        if constexpr (NR >= 3u) fn.template operator()<2u>();
+        if constexpr (NR >= 4u) fn.template operator()<3u>();
+    };
     for (; len - off >= 32u; off += 32u) {
         __m256i al[NR];
         __m256i ah[NR];
-        for (uint32_t r = 0u; r < NR; ++r) {
+        unroll_nr16([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
             if (acc) {
                 al[r] = vload(d0[r] + off);
                 ah[r] = vload(d1[r] + off);
@@ -1259,29 +1235,29 @@ SERVAL_NOINLINE void gfni_matmul_gf16_tile(uint8_t* const* d0,
                 al[r] = _mm256_setzero_si256();
                 ah[r] = _mm256_setzero_si256();
             }
-        }
+        });
         const LocTw16* mp = mt;
         for (uint32_t c = 0u; c < nsrc; ++c) {
             SERVAL_ASM_KEEP("+r"(mp));
             const __m256i v0 = vload(s0[c] + off);
             const __m256i v1 = vload(s1[c] + off);
             const __m256i vx = vxor(v0, v1);
-            for (uint32_t r = 0u; r < NR; ++r) {
+            unroll_nr16([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
                 const __m256i p0 = vgfmul(v0, vbcast8(mp[r].k0));
                 al[r] = vxor(al[r], vxor(p0, vgfmul(v1, vbcast8(mp[r].k1))));
                 ah[r] = vxor(ah[r], vxor(p0, vgfmul(vx, vbcast8(mp[r].k2))));
-            }
+            });
             mp += NR;
         }
-        for (uint32_t r = 0u; r < NR; ++r) {
+        unroll_nr16([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
             vstore(d0[r] + off, al[r]);
             vstore(d1[r] + off, ah[r]);
-        }
+        });
     }
     if (len - off >= 16u) {
         __m128i al[NR];
         __m128i ah[NR];
-        for (uint32_t r = 0u; r < NR; ++r) {
+        unroll_nr16([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
             if (acc) {
                 al[r] = vload128(d0[r] + off);
                 ah[r] = vload128(d1[r] + off);
@@ -1289,56 +1265,51 @@ SERVAL_NOINLINE void gfni_matmul_gf16_tile(uint8_t* const* d0,
                 al[r] = _mm_setzero_si128();
                 ah[r] = _mm_setzero_si128();
             }
-        }
+        });
         const LocTw16* mp = mt;
         for (uint32_t c = 0u; c < nsrc; ++c) {
             SERVAL_ASM_KEEP("+r"(mp));
             const __m128i v0 = vload128(s0[c] + off);
             const __m128i v1 = vload128(s1[c] + off);
             const __m128i vx = vxor128(v0, v1);
-            for (uint32_t r = 0u; r < NR; ++r) {
+            unroll_nr16([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
                 const __m128i p0 = vgfmul128(v0, vbcast8_128(mp[r].k0));
                 al[r] = vxor128(al[r], vxor128(p0, vgfmul128(v1, vbcast8_128(mp[r].k1))));
                 ah[r] = vxor128(ah[r], vxor128(p0, vgfmul128(vx, vbcast8_128(mp[r].k2))));
-            }
+            });
             mp += NR;
         }
-        for (uint32_t r = 0u; r < NR; ++r) {
+        unroll_nr16([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
             vstore128(d0[r] + off, al[r]);
             vstore128(d1[r] + off, ah[r]);
-        }
+        });
         off += 16u;
     }
-    const size_t rem = len - off;
-    if (rem > 0u) {
-        __m128i al[NR];
-        __m128i ah[NR];
-        for (uint32_t r = 0u; r < NR; ++r) {
-            if (acc) {
-                al[r] = matmul_load_tail16(d0[r] + off, rem);
-                ah[r] = matmul_load_tail16(d1[r] + off, rem);
-            } else {
-                al[r] = _mm_setzero_si128();
-                ah[r] = _mm_setzero_si128();
-            }
-        }
+    GFNI_NOVEC_LOOP
+    for (; off < len; ++off) {
+        uint8_t al_sc[NR];
+        uint8_t ah_sc[NR];
+        unroll_nr16([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
+            al_sc[r] = acc ? d0[r][off] : 0u;
+            ah_sc[r] = acc ? d1[r][off] : 0u;
+        });
         const LocTw16* mp = mt;
+        GFNI_NOVEC_LOOP
         for (uint32_t c = 0u; c < nsrc; ++c) {
-            SERVAL_ASM_KEEP("+r"(mp));
-            const __m128i v0 = matmul_load_tail16(s0[c] + off, rem);
-            const __m128i v1 = matmul_load_tail16(s1[c] + off, rem);
-            const __m128i vx = vxor128(v0, v1);
-            for (uint32_t r = 0u; r < NR; ++r) {
-                const __m128i p0 = vgfmul128(v0, vbcast8_128(mp[r].k0));
-                al[r] = vxor128(al[r], vxor128(p0, vgfmul128(v1, vbcast8_128(mp[r].k1))));
-                ah[r] = vxor128(ah[r], vxor128(p0, vgfmul128(vx, vbcast8_128(mp[r].k2))));
-            }
+            const uint8_t v0 = s0[c][off];
+            const uint8_t v1 = s1[c][off];
+            const uint8_t vx = static_cast<uint8_t>(v0 ^ v1);
+            unroll_nr16([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
+                const uint8_t p0 = gf8_mul(v0, mp[r].k0);
+                al_sc[r] = static_cast<uint8_t>(al_sc[r] ^ p0 ^ gf8_mul(v1, mp[r].k1));
+                ah_sc[r] = static_cast<uint8_t>(ah_sc[r] ^ p0 ^ gf8_mul(vx, mp[r].k2));
+            });
             mp += NR;
         }
-        for (uint32_t r = 0u; r < NR; ++r) {
-            matmul_store_tail16(d0[r] + off, al[r], rem);
-            matmul_store_tail16(d1[r] + off, ah[r], rem);
-        }
+        unroll_nr16([&]<uint32_t r>() SERVAL_LOC_LAMBDA_INLINE {
+            d0[r][off] = al_sc[r];
+            d1[r][off] = ah_sc[r];
+        });
     }
 }
 

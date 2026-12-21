@@ -19,8 +19,8 @@
 #if !defined(__AVX2__)
 # error "src/internal/kernels/kernels_avx2.cpp must be compiled with -mavx2"
 #endif
-#if defined(__GFNI__) || defined(__AVX512F__)
-# error "src/internal/kernels/kernels_avx2.cpp forbids GFNI and AVX-512 instructions"
+#if defined(__GFNI__) || defined(__AVX512F__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__)
+# error "src/internal/kernels/kernels_avx2.cpp forbids GFNI, PCLMUL/VPCLMULQDQ, and AVX-512 instructions"
 #endif
 
 #include "internal/kernels/kernels.hpp"
@@ -38,6 +38,13 @@
 namespace serval {
 
 namespace {
+#if defined(__GNUC__) || defined(__clang__)
+# define SERVAL_LOC_LAMBDA_INLINE __attribute__((always_inline))
+#elif defined(_MSC_VER)
+# define SERVAL_LOC_LAMBDA_INLINE [[msvc::forceinline]]
+#else
+# define SERVAL_LOC_LAMBDA_INLINE
+#endif
 
 
 
@@ -1131,25 +1138,32 @@ SERVAL_NOINLINE void avx2_matmul_gf8_tile(uint8_t* const dsts[Rows],
     const NibblePair* tbl_base = kNibbleTbl.entry;
     const __m256i mask_0f = _mm256_set1_epi8(0x0F);
     size_t pos = 0u;
+    static_assert(Rows >= 1 && Rows <= 4);
+    auto unroll_r = []<typename Fn>(Fn&& fn) SERVAL_LOC_LAMBDA_INLINE {
+        fn.template operator()<0>();
+        if constexpr (Rows >= 2) fn.template operator()<1>();
+        if constexpr (Rows >= 3) fn.template operator()<2>();
+        if constexpr (Rows >= 4) fn.template operator()<3>();
+    };
     for (; len - pos >= 32u; pos += 32u) {
         __m256i acc[Rows];
         if (accumulate) {
-            for (int r = 0; r < Rows; ++r) {
+            unroll_r([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                 acc[r] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[r] + pos));
-            }
+            });
         } else {
-            for (int r = 0; r < Rows; ++r) {
+            unroll_r([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                 acc[r] = _mm256_setzero_si256();
-            }
+            });
         }
         for (uint32_t j = 0u; j < num_cols; ++j) {
             const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[j] + pos));
             const __m256i lo_n = _mm256_and_si256(x, mask_0f);
             const __m256i hi_n = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
             const uint8_t* mc = mat_col + static_cast<size_t>(j) * static_cast<size_t>(Rows);
-            for (int r = 0; r < Rows; ++r) {
+            unroll_r([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
                 const uint8_t c = mc[r];
-                if (c == 0u) continue;
+                if (c == 0u) return;
                 if (c == 1u) {
                     acc[r] = _mm256_xor_si256(acc[r], x);
                 } else {
@@ -1160,11 +1174,11 @@ SERVAL_NOINLINE void avx2_matmul_gf8_tile(uint8_t* const dsts[Rows],
                     acc[r] = _mm256_xor_si256(acc[r], _mm256_shuffle_epi8(lo_tbl, lo_n));
                     acc[r] = _mm256_xor_si256(acc[r], _mm256_shuffle_epi8(hi_tbl, hi_n));
                 }
-            }
+            });
         }
-        for (int r = 0; r < Rows; ++r) {
+        unroll_r([&]<int r>() SERVAL_LOC_LAMBDA_INLINE {
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[r] + pos), acc[r]);
-        }
+        });
     }
     if (len - pos >= 16u) {
         const __m128i mask_0f_128 = _mm_set1_epi8(0x0F);

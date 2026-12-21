@@ -22,7 +22,10 @@ namespace v2 { struct LegacyUserType2 { int z = 9; }; }
 #include <cstdlib>
 #include <cstring>
 
+bool verify_serval_hpp_second_tu_odr() noexcept;
+
 int main() {
+    if (!verify_serval_hpp_second_tu_odr()) return 1;
     cheetah::CustomCodec cc{};
     v1::LegacyUserType u1{};
     v2::LegacyUserType2 u2{};

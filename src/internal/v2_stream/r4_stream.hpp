@@ -19,11 +19,12 @@
 //     repair_ord != UINT64_MAX) after create/reset. The Mode 2A ceil(W / scan_steps) incremental
 //     scan bound (<= 14 for W <= 1024, 18 for W = 4096, 36 for W = 8192, 72 for W = 16384) applies to consecutive
 //     sequential repair_ord emissions (non-contiguous ordinal jumps perform catch-up or rebuild).
-//   - Wide-window (W in {4096, 8192, 16384}, L = 255) equal-residue rank bound: for any erasure
-//     set sharing a single residue mod L, shifting the characteristic-2 polynomial origin preserves
-//     the 4-moment span, so repairs across B distinct bank base frequencies achieve rank at most
-//     4 + B on that residue class (arbitrary > 4 equal-residue bursts are closed by GF(2^32) Cauchy
-//     overflow / SERVAL_TAIL rows).
+//   - Wide-window equal-residue rank bound: for any erasure set sharing a single residue mod L that is
+//     jointly covered by every selected rolling repair row (common-support hypothesis), shifting the
+//     characteristic-2 polynomial origin preserves the 4-moment span, so repairs across B distinct bank
+//     base frequencies achieve rank at most 4 + B on that residue class (and at W = 2048, L = 85 * B = 24
+//     yields 2040 frequency rows + 4 moments = 2044 fixed-window rolling rank; arbitrary > 4 equal-residue
+//     bursts and full-window W = 2048 bursts are closed by GF(2^32) Cauchy overflow / SERVAL_TAIL rows).
 
 #include <cstddef>
 #include <cstdint>

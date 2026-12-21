@@ -13,6 +13,9 @@
 #include <immintrin.h>
 
 #if defined(SERVAL_HAS_AVX2_GFNI_KERNELS)
+#if defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(__AVX512F__)
+# error "AVX2+GFNI stream TU forbids PCLMUL/VPCLMULQDQ and AVX-512"
+#endif
 
 namespace {
 
@@ -834,6 +837,9 @@ void stream_dot_gf16_1dst_avx2_gfni(uint8_t* dst,
             __m256i a0_1 = acc_cur ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + off + 32u)) : _mm256_setzero_si256();
             __m256i a1_1 = acc_cur ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst_hi + off + 32u)) : _mm256_setzero_si256();
 
+#if defined(__clang__)
+            _Pragma("clang loop unroll(disable)")
+#endif
             for (uint32_t i = 0u; i < n_act; ++i) {
                 const uint8_t* const s0 = act_s[i] + off;
                 const uint8_t* const s1 = s0 + half;
@@ -1127,8 +1133,8 @@ void stream_m2_eval_cache_avx2_gfni(uint8_t* dst,
                                     const uint8_t* c8_vec,
                                     const uint16_t* w16_vec,
                                     size_t coded_bytes, size_t cache_stride) noexcept {
-    if (coded_bytes == 0u || A == 0u) return;
-    if (d == 0u) {
+    if (coded_bytes == 0u) return;
+    if (d == 0u || A == 0u) {
         std::memset(dst, 0, coded_bytes);
         return;
     }
@@ -1267,7 +1273,11 @@ void stream_m2_eval_cache_cm_d5_avx2_gfni(uint8_t* dst,
                                           const uint8_t* c8_vec,
                                           const uint16_t* w16_vec,
                                           size_t coded_bytes, size_t cache_stride) noexcept {
-    if (coded_bytes == 0u || A == 0u) return;
+    if (coded_bytes == 0u) return;
+    if (A == 0u) {
+        std::memset(dst, 0, coded_bytes);
+        return;
+    }
     const size_t half = coded_bytes >> 1u;
     uint8_t* const dst_hi = dst + half;
     if (half < 32u) {

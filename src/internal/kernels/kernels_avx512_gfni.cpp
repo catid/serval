@@ -25,7 +25,7 @@
 #endif
 
 // Reject every x86 extension that probe_host_caps() never checks for the Avx512Gfni tier (it requires
-// only SSE..SSE4.2/POPCNT/PCLMUL/AVX/AVX2/FMA/BMI1/BMI2/F16C/AVX-512F+CD+BW+VL+DQ + GFNI + VPCLMULQDQ), so the
+// only SSE..SSE4.2/POPCNT/AVX/AVX2/FMA/BMI1/BMI2/F16C/AVX-512F+CD+BW+VL+DQ + GFNI), so the
 // compiler can never auto-emit an instruction that a dispatched-to host might lack. Applies to
 // native MSVC too (/arch:AVX10.x defines __AVX10_VER__, /feature:APX defines __APX_F__).
 #if defined(__AVX512VBMI__) || defined(__AVX512VBMI2__) || defined(__AVX512VNNI__) || \
@@ -55,7 +55,7 @@
     defined(__XSAVEOPT__) || defined(__XSAVES__) || defined(__AVX10_VER__) || defined(__EGPR__) || \
     defined(__PUSH2POP2__) || defined(__PPX__) || defined(__NDD__) || defined(__CCMP__) || \
     defined(__NF__) || defined(__ZU__) || defined(__CF__) || defined(__3dNOW__) || \
-    defined(__3dNOW_A__)
+    defined(__3dNOW_A__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__)
 # error "src/internal/kernels/kernels_avx512_gfni.cpp: unprobed ISA extension enabled (only the Avx512Gfni tier set is allowed)"
 #endif
 
@@ -236,9 +236,15 @@ inline constexpr LocalTowerTables kLocalTower = make_local_tower_tables();
     if (x == 0u) {
         return 32u;
     }
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0ul;
+    _BitScanForward(&idx, static_cast<unsigned long>(x));
+    return static_cast<uint32_t>(idx);
+#else
     uint32_t r = 0u;
     __asm__("{bsfl %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x) : "cc");
     return r;
+#endif
 }
 // ============================================================================
 
@@ -1347,38 +1353,38 @@ SERVAL_NOINLINE void gfni512_matmul_gf16_tile(uint8_t* const (&d0)[NR],
             __m512i a0[NR];
             __m512i a1[NR];
             if (accum) {
-                GFNI512_UNROLL_4
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) SERVAL_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     a0[r] = _mm512_loadu_si512(d0[r] + pos);
                     a1[r] = _mm512_loadu_si512(d1[r] + pos);
-                }
+                });
             } else {
                 const __m512i z = _mm512_setzero_si512();
-                GFNI512_UNROLL_4
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) SERVAL_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     a0[r] = z;
                     a1[r] = z;
-                }
+                });
             }
             for (uint32_t j = 0u; j < jb; ++j) {
                 const __m512i v0 = _mm512_loadu_si512(s0[j] + pos);
                 const __m512i v1 = _mm512_loadu_si512(s1[j] + pos);
                 const __m512i vs = _mm512_xor_si512(v0, v1);
                 const Tw16Bytes* cj = mt[j];
-                GFNI512_UNROLL_4
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) SERVAL_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     const Tw16Bytes* cr = &cj[r];
                     AVX512_ASM_BARRIER("+r"(cr));
                     const __m512i p0 = zmm_gfmul(v0, zmm_bcast8(cr->k0));
                     a0[r] = zmm_xor3(a0[r], p0, zmm_gfmul(v1, zmm_bcast8(cr->k1)));
                     a1[r] = zmm_xor3(a1[r], p0, zmm_gfmul(vs, zmm_bcast8(cr->k2)));
-                }
+                });
             }
-            GFNI512_UNROLL_4
-            for (uint32_t r = 0u; r < NR; ++r) {
+            gfni_unroll_idx<0u, NR>([&](auto idx) SERVAL_GFNI512_LAMBDA_INLINE {
+                constexpr uint32_t r = idx.value;
                 _mm512_storeu_si512(d0[r] + pos, a0[r]);
                 _mm512_storeu_si512(d1[r] + pos, a1[r]);
-            }
+            });
         }
         const size_t rem = len - off;
         if (rem > 0u) {
@@ -1387,38 +1393,38 @@ SERVAL_NOINLINE void gfni512_matmul_gf16_tile(uint8_t* const (&d0)[NR],
             __m512i a0[NR];
             __m512i a1[NR];
             if (accum) {
-                GFNI512_UNROLL_4
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) SERVAL_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     a0[r] = _mm512_maskz_loadu_epi8(m, d0[r] + pos);
                     a1[r] = _mm512_maskz_loadu_epi8(m, d1[r] + pos);
-                }
+                });
             } else {
                 const __m512i z = _mm512_setzero_si512();
-                GFNI512_UNROLL_4
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) SERVAL_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     a0[r] = z;
                     a1[r] = z;
-                }
+                });
             }
             for (uint32_t j = 0u; j < jb; ++j) {
                 const __m512i v0 = _mm512_maskz_loadu_epi8(m, s0[j] + pos);
                 const __m512i v1 = _mm512_maskz_loadu_epi8(m, s1[j] + pos);
                 const __m512i vs = _mm512_xor_si512(v0, v1);
                 const Tw16Bytes* cj = mt[j];
-                GFNI512_UNROLL_4
-                for (uint32_t r = 0u; r < NR; ++r) {
+                gfni_unroll_idx<0u, NR>([&](auto idx) SERVAL_GFNI512_LAMBDA_INLINE {
+                    constexpr uint32_t r = idx.value;
                     const Tw16Bytes* cr = &cj[r];
                     AVX512_ASM_BARRIER("+r"(cr));
                     const __m512i p0 = zmm_gfmul(v0, zmm_bcast8(cr->k0));
                     a0[r] = zmm_xor3(a0[r], p0, zmm_gfmul(v1, zmm_bcast8(cr->k1)));
                     a1[r] = zmm_xor3(a1[r], p0, zmm_gfmul(vs, zmm_bcast8(cr->k2)));
-                }
+                });
             }
-            GFNI512_UNROLL_4
-            for (uint32_t r = 0u; r < NR; ++r) {
+            gfni_unroll_idx<0u, NR>([&](auto idx) SERVAL_GFNI512_LAMBDA_INLINE {
+                constexpr uint32_t r = idx.value;
                 _mm512_mask_storeu_epi8(d0[r] + pos, m, a0[r]);
                 _mm512_mask_storeu_epi8(d1[r] + pos, m, a1[r]);
-            }
+            });
         }
         sb += len;
     }

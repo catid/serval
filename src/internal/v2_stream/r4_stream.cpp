@@ -1585,9 +1585,9 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
     }
 
     // Consume L1D-hot moments + delay_slot + D-FIFO BEFORE streaming nxt_bank scan/fold through L1D!
-    // 1. Gather live A folded cur_bank bins + live L1D-hot D-FIFO slots + valid delay_ring[0..3]
-    //    into ONE GF16 dot-product, staging the m_mom GF(2^32) moments in 64B-aligned L1D scratch_slot(0)
-    //    when out_wire is unaligned (e.g. dst + 8 B wire header) so out_wire is written ONCE (0 split RMWs!).
+    // 1. Gather live A folded cur_bank bins + live L1D-hot D-FIFO slots + valid delay_ring[0..3],
+    //    write the m_mom shifted GF(2^32) moment combination directly into out_wire (overwrite),
+    //    and accumulate the single fused GF(2^16) bin dot-product into out_wire.
     const uint8_t* gf16_srcs[64];
     uint16_t gf16_w[64];
     uint32_t cnt16 = 0u;
@@ -1716,7 +1716,10 @@ serval_status_t r4_encoder_add_source_framed(R4Encoder* enc,
     }
     const size_t hdr_b = write_len_header ? 4u : 0u;
     const size_t S = enc->coded_bytes;
-    if (SERVAL_UNLIKELY(hdr_b + raw_bytes > S)) {
+    if (SERVAL_UNLIKELY(hdr_b > S || raw_bytes > (S - hdr_b) ||
+                        raw_bytes > static_cast<size_t>(enc->opts.max_source_bytes) ||
+                        (!write_len_header && enc->opts.fixed_size != 0u &&
+                         raw_bytes != static_cast<size_t>(enc->opts.max_source_bytes)))) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
     if (enc->t_count == 0u) {
@@ -1775,6 +1778,25 @@ serval_status_t r4_encoder_emit_cauchy_batch(R4Encoder* enc,
     }
     if (batch_count == 1u) {
         return r4_encoder_emit_cauchy_overflow(enc, cauchy_ks[0], out_bodies[0], enc->coded_bytes);
+    }
+    ByteSpan sp_ws{};
+    if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    for (uint32_t r = 0u; r < batch_count; ++r) {
+        ByteSpan sp_r{};
+        if (out_bodies[r] == nullptr ||
+            !make_span(out_bodies[r], enc->coded_bytes, sp_r) ||
+            spans_overlap(sp_ws, sp_r)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        for (uint32_t prev = 0u; prev < r; ++prev) {
+            ByteSpan sp_prev{};
+            (void)make_span(out_bodies[prev], enc->coded_bytes, sp_prev);
+            if (spans_overlap(sp_prev, sp_r)) {
+                return SERVAL_STATUS_INVALID_ARGUMENT;
+            }
+        }
     }
     if (enc->t_count == 0u) {
         return SERVAL_STATUS_NEED_MORE_PACKETS;

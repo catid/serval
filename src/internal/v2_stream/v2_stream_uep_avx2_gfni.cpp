@@ -14,6 +14,9 @@
 #include <immintrin.h>
 
 #if defined(SERVAL_HAS_AVX2_GFNI_KERNELS)
+#if defined(__PCLMUL__) || defined(__VPCLMULQDQ__) || defined(__AVX512F__)
+# error "AVX2+GFNI stream TU forbids PCLMUL/VPCLMULQDQ and AVX-512"
+#endif
 
 namespace {
 

@@ -692,6 +692,10 @@ inline void copy_active_flag_rows(uint64_t* dst,
                                                const Bit128& stage_rhs,
                                                uint32_t v,
                                                uint8_t& out_flag) noexcept {
+    if (dec->opts.max_source_bytes < kT32BodyBytes || dec->opts.fixed_size != 0u) {
+        out_flag = (dec->opts.fixed_size != 0u && dec->opts.max_source_bytes == kT32BodyBytes) ? 1u : 0u;
+        return true;
+    }
     if ((dec->var_meta[v].flags & kVarActive) != 0u &&
         (dec->var_meta[v].flags & kVarFlagSolved) != 0u) {
         out_flag = ((dec->var_meta[v].flags & kVarFlagVal) != 0u) ? 1u : 0u;
@@ -2159,10 +2163,6 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
     }
 
     // Commit staged flag RREF (sparse copy!).
-    if (flag_unk_cnt == 0u && stage_marker != 0u) {
-        ++dec->stats.inconsistent_rejected;
-        return SERVAL_STATUS_INCONSISTENT_EQUATION;
-    }
     if (flag_unk_cnt > 0u) {
         copy_active_flag_rows(dec->flag_mat, dec->stage_flag_mat, dec->flag_row_words, stage_flag_active);
         dec->flag_active = stage_flag_active;
@@ -2505,17 +2505,20 @@ serval_status_t t32_encoder_emit_repair(T32Encoder* enc,
         spans_overlap(sp_wr, sp_ws)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
+    *out_written = 0u;
+    if (enc->t_count == 0u) {
+        return SERVAL_STATUS_NEED_MORE_PACKETS;
+    }
     if (out_cap < kT32WireBytes) {
         *out_written = kT32WireBytes;
         return SERVAL_STATUS_INVALID_SIZE;
     }
-
     const uint32_t lbl = static_cast<uint32_t>(repair_ord & 127u);
     if (enc->endpoint_emits >= 128u || bit128_test(enc->endpoint_labels, lbl)) {
         return SERVAL_STATUS_EXHAUSTED;
     }
 
-    const uint64_t win_end = (enc->t_count == 0u) ? 0u : enc->next_seq;
+    const uint64_t win_end = enc->next_seq;
     t32_pack_header(repair_ord, win_end, out_wire);
     uint8_t marker = 0u;
 
@@ -2570,10 +2573,7 @@ serval_status_t t32_encoder_emit_next_repair(T32Encoder* enc,
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (enc->t_count == 0u) {
-        return SERVAL_STATUS_NEED_MORE_PACKETS;
-    }
-    if (enc->endpoint_emits >= 128u) {
-        return SERVAL_STATUS_EXHAUSTED;
+        return t32_encoder_emit_repair(enc, 0u, out_wire, out_cap, out_written);
     }
     return t32_encoder_emit_repair(enc, enc->next_repair_ord, out_wire, out_cap, out_written);
 }
@@ -3174,16 +3174,33 @@ serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
     const uint8_t end_lo8 = wire_data[1];
     uint64_t win_end = 0u;
     if (!dec->has_any_event) {
-        win_end = (end_lo8 == 0u) ? 256ULL : static_cast<uint64_t>(end_lo8);
+        const uint64_t base_end = dec->opts.source_id;
+        const uint32_t udelta =
+            static_cast<uint32_t>(static_cast<uint8_t>(end_lo8 - static_cast<uint8_t>(base_end & 0xFFu)));
+        const uint64_t fwd = (udelta == 0u) ? 256ULL : static_cast<uint64_t>(udelta);
+        if (fwd > 128ULL || std::numeric_limits<uint64_t>::max() - base_end < fwd) {
+            ++dec->stats.inconsistent_rejected;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
+        win_end = base_end + fwd;
     } else {
         const uint64_t ref_end = dec->high_end;
         const uint32_t udelta =
             static_cast<uint32_t>(static_cast<uint8_t>(end_lo8 - static_cast<uint8_t>(ref_end & 0xFFu)));
-        if (udelta <= 160u) {
-            win_end = ref_end + static_cast<uint64_t>(udelta);
+        if (udelta <= 128u) {
+            const uint64_t fwd = static_cast<uint64_t>(udelta);
+            if (std::numeric_limits<uint64_t>::max() - ref_end < fwd) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+            win_end = ref_end + fwd;
         } else {
             const uint64_t back = static_cast<uint64_t>(256u - udelta);
-            win_end = (ref_end > back) ? (ref_end - back) : (ref_end + static_cast<uint64_t>(udelta));
+            if (ref_end <= back) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+            win_end = ref_end - back;
         }
     }
     const uint64_t newest_seq = win_end - 1u;
@@ -3289,6 +3306,12 @@ serval_status_t t32_decoder_pop_recovered(T32Decoder* dec,
 serval_status_t t32_decoder_peek_recovered(const T32Decoder* dec,
                                            serval_packet_t* out_pkt) noexcept {
     if (dec == nullptr || dec->magic != kT32DecMagicTag || out_pkt == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_ws{}, sp_pkt{};
+    if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
+        !make_span(out_pkt, sizeof(*out_pkt), sp_pkt) ||
+        spans_overlap(sp_ws, sp_pkt)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (dec->deliv_count == 0u) {

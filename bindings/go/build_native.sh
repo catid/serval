@@ -101,6 +101,14 @@ if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
         fi
     done
 
+    TUNE_FL=()
+    for tf in -mtune=znver5 -mtune=znver4 -mtune=znver3 -mtune=generic; do
+        if supports_flags "$tf"; then
+            TUNE_FL=("$tf")
+            break
+        fi
+    done
+
     CLANG18_FL=()
     if is_non_apple_clang_lt19 && supports_flags -mllvm -unroll-runtime=false; then
         CLANG18_FL=(-mllvm -unroll-runtime=false)
@@ -108,13 +116,13 @@ if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
 
     if supports_flags -mssse3; then
         CORE_DEFS+=(-DSERVAL_HAS_SSSE3_KERNELS=1)
-        SSSE3_FL=(-march=x86-64 -mssse3 -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2 -mno-avx512f -mno-gfni -mno-popcnt -mno-fma -mno-f16c ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
+        SSSE3_FL=(-march=x86-64 -mssse3 -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2 -mno-avx512f -mno-gfni -mno-popcnt -mno-fma -mno-f16c ${TUNE_FL[@]+"${TUNE_FL[@]}"} ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
         supports_flags -mno-sse2avx && SSSE3_FL+=(-mno-sse2avx)
         add_tier_jobs "SSSE3" "-DSERVAL_TU_SSSE3=1 ${SSSE3_FL[*]}"
     fi
     if supports_flags -mavx -mssse3; then
         CORE_DEFS+=(-DSERVAL_HAS_AVX128_KERNELS=1)
-        AVX128_FL=(-march=x86-64 -mavx -mssse3 -mno-avx2 -mno-avx512f -mno-gfni -mno-fma -mno-f16c ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
+        AVX128_FL=(-march=x86-64 -mavx -mssse3 -mno-avx2 -mno-avx512f -mno-gfni -mno-fma -mno-f16c ${TUNE_FL[@]+"${TUNE_FL[@]}"} ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
         supports_flags -mprefer-vector-width=128 && AVX128_FL+=(-mprefer-vector-width=128)
         if supports_flags -fno-tree-loop-vectorize; then
             AVX128_FL+=(-fno-tree-loop-vectorize -fno-tree-slp-vectorize)
@@ -125,23 +133,23 @@ if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
     fi
     if supports_flags -mavx2 -mssse3; then
         CORE_DEFS+=(-DSERVAL_HAS_AVX2_KERNELS=1)
-        AVX2_FL=(-march=x86-64 -mavx2 -mssse3 -mno-gfni -mno-avx512f -mno-fma -mno-f16c ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
+        AVX2_FL=(-march=x86-64 -mavx2 -mssse3 -mno-gfni -mno-avx512f -mno-fma -mno-f16c ${TUNE_FL[@]+"${TUNE_FL[@]}"} ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
         add_tier_jobs "AVX2" "-DSERVAL_TU_AVX2=1 ${AVX2_FL[*]}"
     fi
     if supports_flags -mavx2 -mgfni; then
         CORE_DEFS+=(-DSERVAL_HAS_AVX2_GFNI_KERNELS=1)
-        AVX2G_FL=(-march=x86-64 -mavx2 -mgfni -mno-avx512f -mno-fma -mno-f16c ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
+        AVX2G_FL=(-march=x86-64 -mavx2 -mgfni -mno-avx512f -mno-fma -mno-f16c ${TUNE_FL[@]+"${TUNE_FL[@]}"} ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
         add_tier_jobs "AVX2_GFNI" "-DSERVAL_TU_AVX2_GFNI=1 -DSERVAL_ENABLE_GFNI=1 ${AVX2G_FL[*]}"
     fi
     if supports_flags -mavx512f -mavx512bw -mavx512vl -mavx512dq; then
         CORE_DEFS+=(-DSERVAL_HAS_AVX512_KERNELS=1)
-        AVX512_FL=(-march=x86-64 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mno-gfni -mno-avx512vbmi -mno-avx512vbmi2 ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
+        AVX512_FL=(-march=x86-64 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mno-gfni -mno-avx512vbmi -mno-avx512vbmi2 ${TUNE_FL[@]+"${TUNE_FL[@]}"} ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
         supports_flags -mprefer-vector-width=512 && AVX512_FL+=(-mprefer-vector-width=512)
         add_tier_jobs "AVX512" "-DSERVAL_TU_AVX512=1 ${AVX512_FL[*]}"
     fi
     if supports_flags -mavx512f -mavx512bw -mavx512vl -mavx512dq -mgfni; then
         CORE_DEFS+=(-DSERVAL_HAS_AVX512_GFNI_KERNELS=1)
-        AVX512G_FL=(-march=x86-64 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mgfni -mno-avx512vbmi -mno-avx512vbmi2 ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
+        AVX512G_FL=(-march=x86-64 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mgfni -mno-avx512vbmi -mno-avx512vbmi2 ${TUNE_FL[@]+"${TUNE_FL[@]}"} ${SIMD_NEG[@]+"${SIMD_NEG[@]}"} ${CLANG18_FL[@]+"${CLANG18_FL[@]}"})
         supports_flags -mprefer-vector-width=512 && AVX512G_FL+=(-mprefer-vector-width=512)
         add_tier_jobs "AVX512_GFNI" "-DSERVAL_TU_AVX512_GFNI=1 -DSERVAL_ENABLE_GFNI=1 ${AVX512G_FL[*]}"
     fi

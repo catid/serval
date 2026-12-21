@@ -53,6 +53,17 @@ struct ResolvedConfig {
     bool needs_general_framing = false;
 };
 
+[[nodiscard]] inline bool raw_overlaps_span_safe(const void* ptr,
+                                                  size_t len,
+                                                  const ByteSpan& sp) noexcept {
+    if (ptr == nullptr || len == 0u || sp.lo >= sp.hi) {
+        return false;
+    }
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    const size_t safe_len = std::min<size_t>(len, std::numeric_limits<uintptr_t>::max() - p);
+    return (p < sp.hi) && (sp.lo < p + safe_len);
+}
+
 [[nodiscard]] inline bool bad_or_ws_overlap(uintptr_t ws_addr,
                                              uintptr_t ws_end,
                                              const void* ptr,
@@ -95,10 +106,7 @@ struct ResolvedConfig {
     const uint32_t ord31 = static_cast<uint32_t>(wire_be64 & 0x7FFFFFFFULL);
     out_tagged_id = (out_is_cauchy ? (uint64_t{1u} << 63u) : 0ULL) | static_cast<uint64_t>(ord31);
     if (!has_any_event) {
-        if (end_lo32 == 0u) {
-            return false;
-        }
-        out_win_end = static_cast<uint64_t>(end_lo32);
+        out_win_end = (end_lo32 == 0u) ? (uint64_t{1u} << 32u) : static_cast<uint64_t>(end_lo32);
         return true;
     }
     const int64_t sdelta = static_cast<int64_t>(static_cast<int32_t>(
@@ -314,7 +322,7 @@ struct ResolvedConfig {
 }  // namespace
 
 struct alignas(64) serval_encoder {
-    // Hot Cache Line 0 (64 B): every field touched on General fixed/varlen add_source & emit_repair
+    // Hot Cache Lines 0..1: fields touched on General fixed/varlen add_source & emit_repair
     uint64_t magic = 0u;
     R4Encoder* r4 = nullptr;
     size_t coded_bytes = 0u;
@@ -363,6 +371,7 @@ struct alignas(64) serval_decoder {
     bool is_priority = false;
     bool is_fixed = false;
     bool has_callback = false;
+    bool in_callback = false;
 
     // Cold Cache Line 1+
     T32Decoder* t32 = nullptr;
@@ -376,6 +385,7 @@ struct alignas(64) serval_decoder {
     uint64_t expired_count = 0u;
     uint64_t extra_inconsistent = 0u;
     serval_stream_params_t params{};
+    bool deferred_destroy = false;
 };
 
 namespace {
@@ -500,7 +510,14 @@ SERVAL_NOINLINE serval_status_t drain_recovered_to_callback(serval_decoder_t* de
             pop_recovered_internal(dec, dec->cb_scratch, dec->max_packet_bytes, &pkt);
         if (pst == SERVAL_OK) {
             ++dec->callback_delivered;
+            dec->in_callback = true;
             dec->on_recovered(dec->user_context, pkt, dec->cb_scratch);
+            dec->in_callback = false;
+            if (SERVAL_UNLIKELY(dec->deferred_destroy)) {
+                dec->deferred_destroy = false;
+                serval_decoder_destroy(dec);
+                return SERVAL_INVALID;
+            }
             continue;
         }
         if (pst == SERVAL_EMPTY) {
@@ -645,17 +662,12 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_create(
             return SERVAL_INVALID;
         }
     }
+    if (raw_overlaps_span_safe(workspace, workspace_bytes, sp_out)) {
+        return SERVAL_INVALID;
+    }
     *out_enc = nullptr;
     if (params == nullptr) {
         return SERVAL_INVALID;
-    }
-    if (workspace != nullptr) {
-        const uintptr_t wb = reinterpret_cast<uintptr_t>(workspace);
-        const size_t safe_len = std::min<size_t>(workspace_bytes, std::numeric_limits<uintptr_t>::max() - wb);
-        ByteSpan sp_ws_safe{wb, wb + safe_len};
-        if (spans_overlap(sp_ws_safe, sp_out)) {
-            return SERVAL_INVALID;
-        }
     }
     if (workspace == nullptr || !make_span(workspace, workspace_bytes, sp_ws) ||
         spans_overlap(sp_ws, sp_p)) {
@@ -1007,40 +1019,64 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
     size_t count,
     serval_frame_t* out_frames,
     size_t* out_emitted) {
-    if (enc == nullptr || enc->magic != kUnifiedEncMagic || out_emitted == nullptr) {
+    ByteSpan sp_ws{}, sp_done{}, sp_sp{}, sp_fr{}, sp_req{};
+    if (out_emitted == nullptr || !make_span(out_emitted, sizeof(*out_emitted), sp_done)) {
+        return SERVAL_INVALID;
+    }
+    if (request != nullptr) {
+        if (!make_span(request, sizeof(*request), sp_req) || spans_overlap(sp_req, sp_done)) {
+            return SERVAL_INVALID;
+        }
+    }
+    if (enc == nullptr || enc->magic != kUnifiedEncMagic) {
+        *out_emitted = 0u;
+        return SERVAL_INVALID;
+    }
+    if (!make_span(enc->ws_base, enc->ws_bytes, sp_ws) || spans_overlap(sp_ws, sp_done)) {
+        return SERVAL_INVALID;
+    }
+    if (request != nullptr && spans_overlap(sp_ws, sp_req)) {
+        *out_emitted = 0u;
         return SERVAL_INVALID;
     }
     if (count > 0u && dst_spans == nullptr) {
+        *out_emitted = 0u;
         return SERVAL_INVALID;
     }
     size_t spans_bytes = 0u, frames_bytes = 0u;
     if (!checked_mul_sz(count, sizeof(serval_mut_span_t), spans_bytes)) {
+        if (!raw_overlaps_span_safe(dst_spans, std::numeric_limits<size_t>::max(), sp_done)) {
+            *out_emitted = 0u;
+        }
         return SERVAL_INVALID;
     }
-    if (out_frames != nullptr && !checked_mul_sz(count, sizeof(serval_frame_t), frames_bytes)) {
+    if (raw_overlaps_span_safe(dst_spans, spans_bytes, sp_done)) {
         return SERVAL_INVALID;
     }
-    ByteSpan sp_ws{}, sp_done{}, sp_sp{}, sp_fr{}, sp_req{};
-    if (!make_span(enc->ws_base, enc->ws_bytes, sp_ws) ||
-        !make_span(out_emitted, sizeof(*out_emitted), sp_done) ||
-        !make_span(dst_spans, spans_bytes, sp_sp) ||
-        spans_overlap(sp_ws, sp_done) ||
-        spans_overlap(sp_ws, sp_sp) ||
-        spans_overlap(sp_done, sp_sp)) {
+    if (!make_span(dst_spans, spans_bytes, sp_sp) || spans_overlap(sp_ws, sp_sp)) {
+        *out_emitted = 0u;
         return SERVAL_INVALID;
     }
     if (out_frames != nullptr) {
+        if (!checked_mul_sz(count, sizeof(serval_frame_t), frames_bytes)) {
+            if (!raw_overlaps_span_safe(out_frames, std::numeric_limits<size_t>::max(), sp_done)) {
+                *out_emitted = 0u;
+            }
+            return SERVAL_INVALID;
+        }
+        if (raw_overlaps_span_safe(out_frames, frames_bytes, sp_done)) {
+            return SERVAL_INVALID;
+        }
         if (!make_span(out_frames, frames_bytes, sp_fr) ||
             spans_overlap(sp_ws, sp_fr) ||
-            spans_overlap(sp_done, sp_fr) ||
             spans_overlap(sp_sp, sp_fr)) {
+            *out_emitted = 0u;
             return SERVAL_INVALID;
         }
     }
-    if (request != nullptr) {
-        if (!make_span(request, sizeof(*request), sp_req) ||
-            spans_overlap(sp_ws, sp_req) ||
-            spans_overlap(sp_done, sp_req)) {
+    // Verify sp_done is disjoint from every dst_spans[i] BEFORE writing *out_emitted = 0 (A-05)!
+    for (size_t i = 0u; i < count; ++i) {
+        if (raw_overlaps_span_safe(dst_spans[i].data, dst_spans[i].bytes, sp_done)) {
             return SERVAL_INVALID;
         }
     }
@@ -1049,7 +1085,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
         return SERVAL_OK;
     }
 
-    // Validate all destination spans up-front for pointer validity and metadata non-overlap!
+    // Validate all destination spans up-front for pointer validity, metadata non-overlap,
+    // and full-batch pairwise destination non-overlap across chunks (A-04)!
     for (size_t i = 0u; i < count; ++i) {
         if (dst_spans[i].bytes > 0u && dst_spans[i].data == nullptr) {
             return SERVAL_INVALID;
@@ -1057,11 +1094,19 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
         ByteSpan di{};
         if (!make_span(dst_spans[i].data, dst_spans[i].bytes, di) ||
             spans_overlap(sp_ws, di) ||
-            spans_overlap(sp_done, di) ||
             spans_overlap(sp_sp, di) ||
             (out_frames != nullptr && spans_overlap(sp_fr, di)) ||
             (request != nullptr && spans_overlap(sp_req, di))) {
             return SERVAL_INVALID;
+        }
+        if (di.lo < di.hi) {
+            for (size_t prev = 0u; prev < i; ++prev) {
+                ByteSpan dp{};
+                (void)make_span(dst_spans[prev].data, dst_spans[prev].bytes, dp);
+                if (spans_overlap(dp, di)) {
+                    return SERVAL_INVALID;
+                }
+            }
         }
     }
 
@@ -1208,17 +1253,12 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_create(
             return SERVAL_INVALID;
         }
     }
+    if (raw_overlaps_span_safe(workspace, workspace_bytes, sp_out)) {
+        return SERVAL_INVALID;
+    }
     *out_dec = nullptr;
     if (params == nullptr) {
         return SERVAL_INVALID;
-    }
-    if (workspace != nullptr) {
-        const uintptr_t wb = reinterpret_cast<uintptr_t>(workspace);
-        const size_t safe_len = std::min<size_t>(workspace_bytes, std::numeric_limits<uintptr_t>::max() - wb);
-        ByteSpan sp_ws_safe{wb, wb + safe_len};
-        if (spans_overlap(sp_ws_safe, sp_out)) {
-            return SERVAL_INVALID;
-        }
     }
     if (workspace == nullptr || !make_span(workspace, workspace_bytes, sp_ws) ||
         spans_overlap(sp_ws, sp_p) ||
@@ -1294,6 +1334,10 @@ SERVAL_API void SERVAL_CALL serval_decoder_destroy(serval_decoder_t* dec) {
     if (dec == nullptr || dec->magic != kUnifiedDecMagic) {
         return;
     }
+    if (SERVAL_UNLIKELY(dec->in_callback)) {
+        dec->deferred_destroy = true;
+        return;
+    }
     if (dec->kind == BackendKind::General) {
         m2_decoder_destroy(dec->m2);
     } else if (dec->kind == BackendKind::Tiny) {
@@ -1309,7 +1353,7 @@ SERVAL_API void SERVAL_CALL serval_decoder_destroy(serval_decoder_t* dec) {
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_reset(
     serval_decoder_t* dec,
     uint64_t epoch) {
-    if (dec == nullptr || dec->magic != kUnifiedDecMagic) {
+    if (dec == nullptr || dec->magic != kUnifiedDecMagic || dec->in_callback) {
         return SERVAL_INVALID;
     }
     serval_status_t st = SERVAL_INVALID;
@@ -1338,7 +1382,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
     const uint8_t* data,
     size_t bytes,
     serval_priority_t priority) {
-    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic)) {
+    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic ||
+                        dec->in_callback || seq == std::numeric_limits<uint64_t>::max())) {
         return SERVAL_INVALID;
     }
     if (SERVAL_LIKELY(dec->fast_general_fixed)) {
@@ -1399,7 +1444,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
     };
 
     serval_status_t st = ingest_once();
-    if (dec->has_callback && st == SERVAL_DRAIN) {
+    for (uint32_t tries = 0u; dec->has_callback && st == SERVAL_DRAIN && tries < 4096u; ++tries) {
         const serval_status_t dst = drain_recovered_to_callback(dec);
         if (dst != SERVAL_OK) return dst;
         st = ingest_once();
@@ -1424,7 +1469,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
     serval_decoder_t* dec,
     const uint8_t* wire,
     size_t bytes) {
-    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic || wire == nullptr)) {
+    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic ||
+                        dec->in_callback || wire == nullptr)) {
         return SERVAL_INVALID;
     }
     if (SERVAL_LIKELY(dec->fast_general_fixed)) {
@@ -1491,7 +1537,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
     };
 
     serval_status_t st = ingest_once();
-    if (dec->has_callback && st == SERVAL_DRAIN) {
+    for (uint32_t tries = 0u; dec->has_callback && st == SERVAL_DRAIN && tries < 4096u; ++tries) {
         const serval_status_t dst = drain_recovered_to_callback(dec);
         if (dst != SERVAL_OK) return dst;
         st = ingest_once();
@@ -1517,37 +1563,69 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair_batch(
     size_t count,
     serval_status_t* out_statuses,
     size_t* out_consumed) {
-    if (dec == nullptr || dec->magic != kUnifiedDecMagic || out_consumed == nullptr) {
+    ByteSpan sp_ws{}, sp_cons{}, sp_rep{}, sp_sts{};
+    if (out_consumed == nullptr || !make_span(out_consumed, sizeof(*out_consumed), sp_cons)) {
+        return SERVAL_INVALID;
+    }
+    if (dec == nullptr || dec->magic != kUnifiedDecMagic) {
+        *out_consumed = 0u;
+        return SERVAL_INVALID;
+    }
+    if (!make_span(dec->ws_base, dec->ws_bytes, sp_ws) || spans_overlap(sp_ws, sp_cons)) {
+        return SERVAL_INVALID;
+    }
+    if (dec->in_callback) {
+        *out_consumed = 0u;
         return SERVAL_INVALID;
     }
     if (count > 0u && repairs == nullptr) {
+        *out_consumed = 0u;
         return SERVAL_INVALID;
     }
     size_t rep_bytes = 0u, st_bytes = 0u;
     if (!checked_mul_sz(count, sizeof(serval_span_t), rep_bytes)) {
+        if (!raw_overlaps_span_safe(repairs, std::numeric_limits<size_t>::max(), sp_cons)) {
+            *out_consumed = 0u;
+        }
         return SERVAL_INVALID;
     }
-    if (out_statuses != nullptr && !checked_mul_sz(count, sizeof(serval_status_t), st_bytes)) {
+    if (raw_overlaps_span_safe(repairs, rep_bytes, sp_cons)) {
         return SERVAL_INVALID;
     }
-    ByteSpan sp_ws{}, sp_cons{}, sp_rep{}, sp_sts{};
-    if (!make_span(dec->ws_base, dec->ws_bytes, sp_ws) ||
-        !make_span(out_consumed, sizeof(*out_consumed), sp_cons) ||
-        !make_span(repairs, rep_bytes, sp_rep) ||
-        spans_overlap(sp_ws, sp_cons) ||
-        spans_overlap(sp_ws, sp_rep) ||
-        spans_overlap(sp_cons, sp_rep)) {
+    if (!make_span(repairs, rep_bytes, sp_rep) || spans_overlap(sp_ws, sp_rep)) {
+        *out_consumed = 0u;
         return SERVAL_INVALID;
     }
     if (out_statuses != nullptr) {
+        if (!checked_mul_sz(count, sizeof(serval_status_t), st_bytes)) {
+            if (!raw_overlaps_span_safe(out_statuses, std::numeric_limits<size_t>::max(), sp_cons)) {
+                *out_consumed = 0u;
+            }
+            return SERVAL_INVALID;
+        }
+        if (raw_overlaps_span_safe(out_statuses, st_bytes, sp_cons)) {
+            return SERVAL_INVALID;
+        }
         if (!make_span(out_statuses, st_bytes, sp_sts) ||
             spans_overlap(sp_ws, sp_sts) ||
-            spans_overlap(sp_cons, sp_sts) ||
             spans_overlap(sp_rep, sp_sts)) {
+            *out_consumed = 0u;
+            return SERVAL_INVALID;
+        }
+    }
+    // Verify sp_cons (and sp_sts, if present) is disjoint from every repairs[i] BEFORE writing
+    // *out_consumed = 0 or any out_statuses[i], preventing input payload corruption (A-05)!
+    for (size_t i = 0u; i < count; ++i) {
+        if (raw_overlaps_span_safe(repairs[i].data, repairs[i].bytes, sp_cons)) {
             return SERVAL_INVALID;
         }
     }
     *out_consumed = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        if (out_statuses != nullptr && raw_overlaps_span_safe(repairs[i].data, repairs[i].bytes, sp_sts)) {
+            return SERVAL_INVALID;
+        }
+    }
     if (count == 0u) {
         return SERVAL_OK;
     }
@@ -1598,9 +1676,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair_batch(
         if (repairs[i].data != nullptr && repairs[i].bytes > 0u) {
             ByteSpan ri{};
             if (!make_span(repairs[i].data, repairs[i].bytes, ri) ||
-                spans_overlap(sp_ws, ri) ||
-                spans_overlap(sp_cons, ri) ||
-                (out_statuses != nullptr && spans_overlap(sp_sts, ri))) {
+                spans_overlap(sp_ws, ri)) {
                 if (out_statuses != nullptr) {
                     out_statuses[i] = SERVAL_INVALID;
                 }
@@ -1650,7 +1726,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_pop_recovered(
     uint8_t* dst,
     size_t capacity,
     serval_packet_t* out_packet) {
-    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic || out_packet == nullptr)) {
+    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic ||
+                        dec->in_callback || out_packet == nullptr)) {
         return SERVAL_INVALID;
     }
     if (SERVAL_UNLIKELY(capacity > 0u && dst == nullptr)) {
@@ -1682,7 +1759,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_pop_recovered(
 
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_flush(
     serval_decoder_t* dec) {
-    if (dec == nullptr || dec->magic != kUnifiedDecMagic) {
+    if (dec == nullptr || dec->magic != kUnifiedDecMagic || dec->in_callback) {
         return SERVAL_INVALID;
     }
     auto flush_once = [&]() noexcept -> serval_status_t {
@@ -1698,7 +1775,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_flush(
     };
 
     serval_status_t st = flush_once();
-    if (dec->has_callback && st == SERVAL_DRAIN) {
+    for (uint32_t tries = 0u; dec->has_callback && st == SERVAL_DRAIN && tries < 4096u; ++tries) {
         const serval_status_t dst = drain_recovered_to_callback(dec);
         if (dst != SERVAL_OK) return dst;
         st = flush_once();

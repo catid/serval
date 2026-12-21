@@ -186,6 +186,10 @@ class ServalBuildExt(build_ext):
                     "-mno-cx16",
                 ],
             )
+            tune_flags = filter_supported(
+                cxx,
+                ["-mtune=znver5", "-mtune=znver4", "-mtune=znver3", "-mtune=generic"],
+            )[:1]
             clang18_flags = (
                 ["-mllvm", "-unroll-runtime=false"]
                 if is_non_apple_clang_lt19(cxx)
@@ -224,6 +228,7 @@ class ServalBuildExt(build_ext):
                             "-mno-sse2avx",
                         ],
                     ),
+                    *tune_flags,
                     *simd_neg,
                     *clang18_flags,
                 ]
@@ -259,6 +264,7 @@ class ServalBuildExt(build_ext):
                         ],
                     ),
                     *vec_off,
+                    *tune_flags,
                     *simd_neg,
                     *clang18_flags,
                 ]
@@ -286,6 +292,7 @@ class ServalBuildExt(build_ext):
                             "-mno-f16c",
                         ],
                     ),
+                    *tune_flags,
                     *simd_neg,
                     *clang18_flags,
                 ]
@@ -313,6 +320,7 @@ class ServalBuildExt(build_ext):
                             "-mno-f16c",
                         ],
                     ),
+                    *tune_flags,
                     *simd_neg,
                     *clang18_flags,
                 ]
@@ -336,6 +344,7 @@ class ServalBuildExt(build_ext):
                             "-mno-avx512vbmi2",
                         ],
                     ),
+                    *tune_flags,
                     *simd_neg,
                     *clang18_flags,
                 ]
@@ -359,6 +368,7 @@ class ServalBuildExt(build_ext):
                         cxx,
                         ["-mprefer-vector-width=512", "-mno-avx512vbmi", "-mno-avx512vbmi2"],
                     ),
+                    *tune_flags,
                     *simd_neg,
                     *clang18_flags,
                 ]

@@ -109,11 +109,11 @@ void test_null_alignment_invalid_options_and_s11_out_zeroing() {
     CHECK(serval_encoder_create(nullptr, SERVAL_AUTO, raw_e, ews, &enc) == SERVAL_INVALID && enc == nullptr);
     serval_encoder_t** overlap_out_e = reinterpret_cast<serval_encoder_t**>(raw_e);
     *overlap_out_e = sentinel_e;
-    CHECK(serval_encoder_create(&params, SERVAL_AUTO, raw_e, ews, overlap_out_e) == SERVAL_INVALID && *overlap_out_e == nullptr);
+    CHECK(serval_encoder_create(&params, SERVAL_AUTO, raw_e, ews, overlap_out_e) == SERVAL_INVALID && *overlap_out_e == sentinel_e);
 
     serval_decoder_t** overlap_out_d = reinterpret_cast<serval_decoder_t**>(raw_d);
     *overlap_out_d = sentinel_d;
-    CHECK(serval_decoder_create(&params, nullptr, raw_d, dws, overlap_out_d) == SERVAL_INVALID && *overlap_out_d == nullptr);
+    CHECK(serval_decoder_create(&params, nullptr, raw_d, dws, overlap_out_d) == SERVAL_INVALID && *overlap_out_d == sentinel_d);
 
     CHECK(serval_encoder_create(&params, SERVAL_AUTO, raw_e, ews, nullptr) == SERVAL_INVALID);
     CHECK(serval_decoder_create(&params, nullptr, raw_d, dws, nullptr) == SERVAL_INVALID);

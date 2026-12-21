@@ -1,3 +1,5 @@
+#pragma once
+
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
@@ -7,9 +9,10 @@
 //     planar strides, and active per-support wire watermarks.
 //   - Finite-field generator families:
 //       * `SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY`: Row-0-XOR Normalized Cauchy over GF(2^8) (0x11D)
-//         using a 64 x 192 split for `W <= 128` (`W + 2Q <= 192`) and 15 x 240 for `129 <= W <= 224`
-//         (`W + 2Q <= 240`), rotating non-zero row cursor across endpoints, 2-stage H-first Schur
-//         RREF decoding, and automatic lossless GF(2^8) -> GF(2^32) tail/overflow promotion.
+//         using a 64 x 192 split for `16 <= W <= 128` and 15 x 240 for `129 <= W <= 224`
+//         (with `W + 2Q <= 240`), rotating row cursor `0..R_max-1` across endpoints, 2-stage H-first
+//         Schur RREF decoding, and automatic lossless GF(2^8) -> GF(2^32) tail/overflow promotion
+//         (up to 65,536 promoted GF(2^32) repairs per endpoint).
 //       * `SERVAL_V2_LAW_UEP_GF16_CAUCHY`: 2-plane GF(2^16) Cauchy (`W <= 256`, 32,768 rows/endpoint).
 //       * `SERVAL_V2_LAW_UEP_2TIER_EGS` / `SERVAL_V2_LAW_UEP_3TIER_EGS`: 4-plane GF(2^32) EGS Cauchy.
 //   - Self-describing 20-byte CRC-16/CCITT-protected wire header (`kUepWireHeaderBytes = 20`)
@@ -63,7 +66,7 @@ struct UepDecoderStats {
 [[nodiscard]] uint32_t uep_test_cauchy_x_r(uint64_t session_epoch, uint32_t ord31) noexcept;
 [[nodiscard]] uint32_t uep_test_cauchy_coeff_gf32(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
 [[nodiscard]] uint16_t uep_test_cauchy_coeff_gf16(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
-[[nodiscard]] uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq) noexcept;
+[[nodiscard]] uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq, uint32_t w) noexcept;
 [[nodiscard]] UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept;
 #if defined(SERVAL_ENABLE_TEST_HOOKS)
 void uep_test_get_pivot_meta(const UepDecoder* dec,
@@ -156,6 +159,11 @@ void uep_decoder_destroy(UepDecoder* dec) noexcept;
 
 [[nodiscard]] uint64_t uep_encoder_source_count(const UepEncoder* enc) noexcept;
 
+// Unwraps 16-bit `end_lo16` relative to `opts.source_id` before any packet is observed
+// (`newest_seq in [source_id .. source_id + 32767]`) and within `[-32768, +32767]` of
+// `highest_seq_seen + 1` once anchored. Late-joining at `seq >= 32768` or across an
+// outage `>= 32768` packets requires re-anchoring via `uep_decoder_add_source` (or calling
+// `uep_decoder_add_repair` with explicit 64-bit `newest_seq`).
 [[nodiscard]] serval_status_t uep_decoder_add_repair_wire(UepDecoder* dec,
                                                           const uint8_t* wire_data,
                                                           size_t wire_bytes) noexcept;

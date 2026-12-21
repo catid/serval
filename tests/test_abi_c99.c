@@ -88,6 +88,39 @@ static void verify_abi_layouts_and_zero_init(void) {
     CHECK_C(serval_plan(&zparams, &zlim, &zplan) == SERVAL_OK);
     CHECK_C(zplan.reorder_packets == 0u);
     CHECK_C(zplan.pending_repairs == 0u);
+
+    /* Pointer-width-aware layout checks for limits, plan, and spans + A-10 explicit NULL defaults */
+    CHECK_C(sizeof(serval_span_t) == 2u * sizeof(void *));
+    CHECK_C(sizeof(serval_mut_span_t) == 2u * sizeof(void *));
+    CHECK_C(offsetof(serval_span_t, data) == 0u);
+    CHECK_C(offsetof(serval_span_t, bytes) == sizeof(void *));
+    CHECK_C(offsetof(serval_decoder_limits_t, max_active_erasures) == 0u);
+    CHECK_C(offsetof(serval_decoder_limits_t, reorder_packets) == 4u);
+    CHECK_C(offsetof(serval_decoder_limits_t, pending_repairs) == 8u);
+    if (sizeof(void *) == 8u) {
+        CHECK_C(offsetof(serval_decoder_limits_t, on_recovered) == 16u);
+        CHECK_C(offsetof(serval_decoder_limits_t, user_context) == 24u);
+        CHECK_C(sizeof(serval_decoder_limits_t) == 32u);
+        CHECK_C(offsetof(serval_plan_t, encoder_workspace_bytes) == 0u);
+        CHECK_C(offsetof(serval_plan_t, decoder_workspace_bytes) == 8u);
+        CHECK_C(offsetof(serval_plan_t, max_repair_bytes) == 16u);
+        CHECK_C(sizeof(serval_plan_t) == 56u);
+    } else if (sizeof(void *) == 4u) {
+        CHECK_C(offsetof(serval_decoder_limits_t, on_recovered) == 16u);
+        CHECK_C(offsetof(serval_decoder_limits_t, user_context) == 20u);
+        CHECK_C(sizeof(serval_decoder_limits_t) == 24u);
+        CHECK_C(offsetof(serval_plan_t, encoder_workspace_bytes) == 0u);
+        CHECK_C(offsetof(serval_plan_t, decoder_workspace_bytes) == 4u);
+        CHECK_C(offsetof(serval_plan_t, max_repair_bytes) == 8u);
+        CHECK_C(sizeof(serval_plan_t) == 44u);
+    }
+    memset(&zlim, 0xFF, sizeof(zlim));
+    serval_decoder_limits_default(&zlim);
+    CHECK_C(zlim.max_active_erasures == 0u);
+    CHECK_C(zlim.reorder_packets == 0u);
+    CHECK_C(zlim.pending_repairs == 0u);
+    CHECK_C(zlim.on_recovered == NULL);
+    CHECK_C(zlim.user_context == NULL);
 }
 
 struct CallbackAccumulator {

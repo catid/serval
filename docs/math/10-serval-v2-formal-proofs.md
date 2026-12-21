@@ -71,7 +71,7 @@ For an $`e \times e`$ masked shifted-Cauchy matrix $`G_{i, j} = M_{i, j}(T + x_i
 
 File: [`proofs/serval_v2_bounds/ServalV2Bounds/HybridRollingCauchy.lean`](../../proofs/serval_v2_bounds/ServalV2Bounds/HybridRollingCauchy.lean).
 
-Formalizes the algebraic design of unified Serval's General streaming engine ([Ch. 2 §2.2](09-serval-v2-streaming.md#22-top-bit-separated-gf232-cauchy-overflow--sticky-serval_tail)):
+Formalizes the algebraic design of unified Serval's General streaming engine ([Ch. 2 §2.2](09-serval-v2-streaming.md#22-equal-residue-r4-rank-bound-top-bit-gf232-cauchy-overflow--sticky-serval_tail)):
 
 1. **Naive Mixed Rolling+Cauchy 2-Erasure Singularity (`naive_mixed_rolling_cauchy_two_erasure_singularity`, Theorem 28):** In characteristic 2 with $`x + y_0 \ne 0`$ and $`x + y_1 \ne 0`$, combining one rolling row $`(a, b)`$ with one Cauchy overflow row $`((x + y_0)^{-1}, (x + y_1)^{-1})`$ produces a singular $`2 \times 2`$ matrix if and only if the Möbius pole equation
 
