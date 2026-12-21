@@ -450,6 +450,14 @@ SPILL_INSN_RE = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+(?:(?:[0-9a-fA-F]{8}\s+)|(?:[0-9a-fA-F]{2}\s+)+)\s*([a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*))?$"
 )
 SPILL_INSN_NOHEX_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*))?$")
+SPILL_RELOC_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+(R_(?:X86_64|AARCH64)_[A-Z0-9_]+)\s+(.*)$"
+)
+SPILL_EXT_BRANCH_RELOCS = frozenset({
+    "R_X86_64_PLT32", "R_X86_64_PC32", "R_X86_64_PC64",
+    "R_X86_64_GOTPCREL", "R_X86_64_GOTPCRELX", "R_X86_64_REX_GOTPCRELX",
+    "R_AARCH64_JUMP26", "R_AARCH64_CALL26", "R_AARCH64_CONDBR19", "R_AARCH64_TSTBR14",
+})
 SPILL_X86_BR_RE = re.compile(r"(?:^|[\s,])(?:0x)?([0-9a-fA-F]+)\s+<")
 SPILL_ARM64_BR_RE = re.compile(r"(?:^|[\s,])(?:0x)?([0-9a-fA-F]+)\s*<")
 SPILL_X86_VEC_REG_RE = re.compile(r"(?:^|[^a-zA-Z0-9_])%?[xyz]mm\d+\b", re.IGNORECASE)
@@ -621,6 +629,227 @@ def _x86_reg_num(tok: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+_X86_GPR8_RE = re.compile(
+    r"(?:^|[^a-zA-Z0-9_])%?(?:[abcd][hl]|sil|dil|bpl|spl|r(?:[89]|1[0-5])b)\b",
+    re.IGNORECASE,
+)
+_X86_GPR16_RE = re.compile(
+    r"(?:^|[^a-zA-Z0-9_])%?(?:[abcd]x|si|di|bp|sp|r(?:[89]|1[0-5])w)\b",
+    re.IGNORECASE,
+)
+_X86_GPR32_RE = re.compile(
+    r"(?:^|[^a-zA-Z0-9_])%?(?:e(?:[abcd]x|si|di|bp|sp)|r(?:[89]|1[0-5])d)\b",
+    re.IGNORECASE,
+)
+_X86_GPR64_RE = re.compile(
+    r"(?:^|[^a-zA-Z0-9_])%?(?:r(?:[abcd]x|si|di|bp|sp|[89]|1[0-5]))\b",
+    re.IGNORECASE,
+)
+_X86_SUFFIXED_SCALAR_STEMS = (
+    "mov", "add", "sub", "xor", "and", "or", "cmp", "test", "adc", "sbb",
+    "inc", "dec", "not", "neg", "shl", "shr", "sal", "sar", "rol", "ror",
+    "bt", "bts", "btr", "btc", "push", "pop", "xchg", "xadd", "cmpxchg",
+)
+
+
+def _x86_mem_access_width(low_mnem: str, ops: str, is_kill: bool) -> int:
+    lo_ops = ops.lower()
+    if SPILL_X86_VEC_REG_RE.search(ops):
+        if low_mnem.startswith(("vpbroadcastb", "vpextrb", "pextrb", "vpinsrb", "pinsrb")):
+            return 1
+        if low_mnem.startswith(("vpbroadcastw", "vpextrw", "pextrw", "vpinsrw", "pinsrw")):
+            return 2
+        if (
+            low_mnem.startswith((
+                "vpbroadcastd", "vbroadcastss", "vmovd", "movd", "vmovss", "movss",
+                "vextractps", "extractps", "vpextrd", "pextrd", "vpinsrd", "pinsrd",
+            ))
+            and not low_mnem.startswith(("vmovdq", "movdq"))
+        ):
+            return 4
+        if low_mnem.startswith((
+            "vpbroadcastq", "vbroadcastsd", "vmovq", "movq", "vmovsd", "movsd",
+            "vmovhps", "vmovlps", "vmovhpd", "vmovlpd", "vpextrq", "pextrq", "vpinsrq", "pinsrq",
+        )):
+            return 8
+        if "{1to" in lo_ops:
+            if low_mnem.endswith(("q", "sd")) or "64" in low_mnem:
+                return 8
+            return 4
+        if low_mnem.startswith((
+            "vbroadcasti128", "vbroadcastf128", "vbroadcasti32x4", "vbroadcasti64x2",
+            "vbroadcastf32x4", "vbroadcastf64x2",
+            "vextracti128", "vextractf128", "vextracti32x4", "vextracti64x2",
+            "vextractf32x4", "vextractf64x2",
+        )):
+            return 16
+        if low_mnem.startswith((
+            "vbroadcasti32x8", "vbroadcasti64x4", "vbroadcastf32x8", "vbroadcastf64x4",
+            "vextracti32x8", "vextracti64x4", "vextractf32x8", "vextractf64x4",
+        )):
+            return 32
+        if low_mnem.startswith(("vpmovzxbw", "vpmovsxbw", "pmovzxbw", "pmovsxbw")):
+            return 32 if "zmm" in lo_ops else (16 if "ymm" in lo_ops else 8)
+        if low_mnem.startswith(("vpmovzxbd", "vpmovsxbd", "pmovzxbd", "pmovsxbd")):
+            return 16 if "zmm" in lo_ops else (8 if "ymm" in lo_ops else 4)
+        if low_mnem.startswith(("vpmovzxbq", "vpmovsxbq", "pmovzxbq", "pmovsxbq")):
+            return 8 if "zmm" in lo_ops else (4 if "ymm" in lo_ops else 2)
+        if low_mnem.startswith(("vpmovzxwd", "vpmovsxwd", "pmovzxwd", "pmovsxwd")):
+            return 32 if "zmm" in lo_ops else (16 if "ymm" in lo_ops else 8)
+        if low_mnem.startswith(("vpmovzxwq", "vpmovsxwq", "pmovzxwq", "pmovsxwq")):
+            return 16 if "zmm" in lo_ops else (8 if "ymm" in lo_ops else 4)
+        if low_mnem.startswith(("vpmovzxdq", "vpmovsxdq", "pmovzxdq", "pmovsxdq")):
+            return 32 if "zmm" in lo_ops else (16 if "ymm" in lo_ops else 8)
+        if "zmm" in lo_ops:
+            return 64
+        if "ymm" in lo_ops:
+            return 32
+        return 16
+
+    if low_mnem in ("movzbl", "movsbl", "movzbw", "movsbw", "movzbq", "movsbq"):
+        return 1
+    if low_mnem in ("movzwl", "movswl", "movzwq", "movswq"):
+        return 2
+    if low_mnem == "movslq":
+        return 4
+    if low_mnem.startswith("set"):
+        return 1
+
+    if "zmmword ptr" in lo_ops:
+        return 64
+    if "ymmword ptr" in lo_ops:
+        return 32
+    if "xmmword ptr" in lo_ops:
+        return 16
+    if "qword ptr" in lo_ops:
+        return 8
+    if "dword ptr" in lo_ops:
+        return 4
+    if "word ptr" in lo_ops:
+        return 2
+    if "byte ptr" in lo_ops:
+        return 1
+
+    # Inspect non-memory GPR operand width (unambiguous for unsuffixed AT&T and Intel scalar ops).
+    non_mem_ops = [
+        pt for pt in _split_top_level_operands(ops)
+        if not SPILL_X86_ATT_SLOT_RE.search(pt) and not SPILL_X86_INTEL_SLOT_RE.search(pt)
+    ]
+    for pt in non_mem_ops:
+        if _X86_GPR8_RE.search(pt):
+            return 1
+        if _X86_GPR16_RE.search(pt):
+            return 2
+        if _X86_GPR32_RE.search(pt):
+            return 4
+        if _X86_GPR64_RE.search(pt):
+            return 8
+
+    # Explicit AT&T immediate-to-memory suffixes (e.g. movb $0, 0x40(%rsp); cmpq $1, 0x40(%rsp)).
+    if len(low_mnem) >= 3 and low_mnem[-1] in ("b", "w", "l", "q"):
+        stem = low_mnem[:-1]
+        if stem in _X86_SUFFIXED_SCALAR_STEMS:
+            return {"b": 1, "w": 2, "l": 4, "q": 8}[low_mnem[-1]]
+
+    return 1 if is_kill else 8
+
+
+def _trace_x86_reg_trivial(
+    fn_insns: Sequence[Tuple[int, str, str]],
+    preds: Sequence[Sequence[int]],
+    start_idx: int,
+    target_reg: int,
+    w_ops: str,
+    depth: int = 0,
+    vis: Optional[Set[Tuple[int, int]]] = None,
+    check_start: bool = False,
+) -> bool:
+    """Return True iff target_reg at start_idx provably originates from zero, GPR, or plain memory load on ALL paths."""
+    if depth > 5:
+        return False
+    if vis is None:
+        vis = set()
+    cur = start_idx
+    src_reg = target_reg
+    inspect_cur = check_start
+    for _ in range(48):
+        if not inspect_cur:
+            ps = preds[cur]
+            if not ps:
+                return False
+            if len(ps) > 1:
+                if len(ps) > 4:
+                    return False
+                return all(
+                    _trace_x86_reg_trivial(fn_insns, preds, p, src_reg, w_ops, depth + 1, set(vis), check_start=True)
+                    for p in ps
+                )
+            cur = ps[0]
+        inspect_cur = False
+        key = (cur, src_reg)
+        if key in vis:
+            return False
+        vis.add(key)
+        _, mn, ops = fn_insns[cur]
+        lm = mn.lower()
+        parts = _split_top_level_operands(ops)
+        if not parts:
+            continue
+        is_att = "%" in ops
+        att_dst = _x86_reg_num(parts[-1]) if is_att else None
+        intel_dst = _x86_reg_num(parts[0]) if not is_att else None
+        dst_reg = att_dst if att_dst is not None else intel_dst
+        if dst_reg != src_reg:
+            continue
+        src_parts = parts[:-1] if is_att else parts[1:]
+        # Zero idiom: pxor/vpxor/xorps/vxorps/xorpd/vxorpd with identical source regs
+        if lm in ("pxor", "vpxor", "vpxord", "vpxorq", "xorps", "vxorps", "xorpd", "vxorpd"):
+            src_regs = [_x86_reg_num(p) for p in src_parts]
+            if len(src_regs) >= 2 and all(r == src_regs[0] and r is not None for r in src_regs):
+                return True
+            if len(src_regs) == 1 and src_regs[0] == dst_reg:
+                return True
+            return False
+        # GPR/mem-to-XMM move (if copying from another XMM reg, keep tracing provenance!)
+        if lm.startswith(("vmovq", "movq", "vmovd", "movd")) and not lm.startswith(("vmovdq", "movdq")):
+            vec_srcs = [r for r in (_x86_reg_num(p) for p in src_parts) if r is not None]
+            if not vec_srcs:
+                return True
+            src_reg = vec_srcs[0]
+            continue
+        # GPR/mem lane insert into XMM: trace base vector reg (if distinct from GPR/mem operand)
+        if lm.startswith(("vpinsrq", "pinsrq", "vpinsrd", "pinsrd", "vpinsrw", "pinsrw", "vpinsrb", "pinsrb")):
+            vec_srcs = [r for r in (_x86_reg_num(p) for p in src_parts) if r is not None]
+            if not vec_srcs:
+                return True
+            return all(
+                _trace_x86_reg_trivial(fn_insns, preds, cur, r, w_ops, depth + 1, set(vis), check_start=False)
+                for r in vec_srcs
+            )
+        # Lane-pack / extract / shuffle forwarding: MUST trace ALL source vector regs back to GPR/mem/zero!
+        if lm in (
+            "vpunpcklqdq", "punpcklqdq", "punpckhqdq", "vpunpckhqdq",
+            "pshufd", "vpshufd", "movhlps", "vmovhlps", "movlhps", "vmovlhps",
+        ):
+            vec_srcs = [r for r in (_x86_reg_num(p) for p in src_parts) if r is not None]
+            if not vec_srcs:
+                return False
+            if len(vec_srcs) == 1:
+                src_reg = vec_srcs[0]
+                continue
+            return all(
+                _trace_x86_reg_trivial(fn_insns, preds, cur, r, w_ops, depth + 1, set(vis), check_start=False)
+                for r in vec_srcs
+            )
+        # Plain memory load into vector reg (16B/32B struct memcpy) or 64-bit pointer-array offset add (vpaddq)
+        if lm.startswith(("vmovdqa", "vmovdqu", "vmovaps", "vmovups", "movdqa", "movdqu", "movaps", "movups")) and ("(" in ops or "[" in ops):
+            return True
+        if lm in ("vpaddq", "paddq") and ("(" in w_ops or "[" in w_ops) and (",8)" in w_ops or "*8" in w_ops):
+            return True
+        return False
+    return False
+
+
 def _is_x86_trivial_non_simd_copy(
     fn_insns: Sequence[Tuple[int, str, str]],
     preds: Sequence[Sequence[int]],
@@ -631,60 +860,18 @@ def _is_x86_trivial_non_simd_copy(
     w_parts = _split_top_level_operands(w_ops)
     if not w_parts:
         return False
-    # Source register is first operand in AT&T (or last in Intel)
     src_reg = _x86_reg_num(w_parts[0])
     if src_reg is None:
         src_reg = _x86_reg_num(w_parts[-1])
     if src_reg is None:
         return False
-    cur = w_idx
-    for _ in range(28):
-        ps = preds[cur]
-        if len(ps) != 1:
-            return False
-        cur = ps[0]
-        _, mn, ops = fn_insns[cur]
-        lm = mn.lower()
-        parts = _split_top_level_operands(ops)
-        if not parts:
-            continue
-        # Check if this instruction writes to src_reg (dest is last operand in AT&T, first in Intel)
-        att_dst = _x86_reg_num(parts[-1]) if "%" in ops else None
-        intel_dst = _x86_reg_num(parts[0]) if "%" not in ops else None
-        dst_reg = att_dst if att_dst is not None else intel_dst
-        if dst_reg != src_reg:
-            continue
-        # Zero idiom: pxor/vpxor/xorps/vxorps/xorpd/vxorpd with identical source regs
-        if lm in ("pxor", "vpxor", "vpxord", "vpxorq", "xorps", "vxorps", "xorpd", "vxorpd"):
-            src_regs = [_x86_reg_num(p) for p in (parts[:-1] if "%" in ops else parts[1:])]
-            if len(src_regs) >= 2 and all(r == src_regs[0] and r is not None for r in src_regs):
-                return True
-            if len(src_regs) == 1 and src_regs[0] == dst_reg:
-                return True
-            return False
-        # GPR-to-XMM move/pack (e.g., vmovq %rax, %xmm25; vpinsrq $1, %rdx, %xmm4, %xmm4)
-        if lm.startswith(("vmovq", "movq", "vmovd", "movd", "vpinsrq", "pinsrq", "vpinsrd", "pinsrd", "vpunpcklqdq", "punpcklqdq")) and not lm.startswith(("vmovdq", "movdq")):
-            return True
-        # Lane-extract / shuffle forwarding (e.g., movdqa 0x190(%rdi),%xmm1 -> pshufd $0xee,%xmm1,%xmm2 -> movq %xmm2,0x10(%rsp))
-        if lm in ("pshufd", "vpshufd", "punpckhqdq", "vpunpckhqdq", "movhlps", "vmovhlps"):
-            src_cands = [_x86_reg_num(p) for p in (parts[:-1] if "%" in ops else parts[1:])]
-            src_cands = [r for r in src_cands if r is not None]
-            if src_cands:
-                src_reg = src_cands[0]
-                continue
-        # Plain memory load into vector reg (16B/32B struct memcpy) or 64-bit pointer-array offset add (vpaddq)
-        if lm.startswith(("vmovdqa", "vmovdqu", "vmovaps", "vmovups", "movdqa", "movdqu", "movaps", "movups")) and ("(" in ops or "[" in ops):
-            return True
-        if lm in ("vpaddq", "paddq") and ("(" in w_ops or "[" in w_ops) and (",8)" in w_ops or "*8" in w_ops):
-            return True
-        return False
-    return False
+    return _trace_x86_reg_trivial(fn_insns, preds, w_idx, src_reg, w_ops, depth=0)
 
 
 def _extract_x86_scalar_stack_kill(
     mnem: str, ops: str, allow_rbp: bool
-) -> Optional[SlotKey]:
-    """Return stack slot overwritten by a non-SIMD pure store (kills earlier SIMD writes to that slot)."""
+) -> Optional[Tuple[SlotKey, int]]:
+    """Return (slot, byte_width) overwritten by a non-SIMD pure store (kills earlier SIMD writes to those bytes)."""
     if SPILL_X86_VEC_REG_RE.search(ops):
         return None
     low_mnem = mnem.lower()
@@ -694,24 +881,66 @@ def _extract_x86_scalar_stack_kill(
     if res is None:
         return None
     slot, is_dest = res
-    return slot if is_dest else None
+    if not is_dest:
+        return None
+    return (slot, _x86_mem_access_width(low_mnem, ops, is_kill=True))
+
+
+def _arm64_mem_access_width(low_mnem: str, ops: str, is_kill: bool) -> int:
+    if low_mnem in ("strb", "sturb", "ldrb", "ldurb", "ldrsb", "ldursb"):
+        return 1
+    if low_mnem in ("strh", "sturh", "ldrh", "ldurh", "ldrsh", "ldursh"):
+        return 2
+    if low_mnem in ("ldrsw", "ldursw"):
+        return 4
+    non_bracket = re.sub(r"\[[^\]]*\]", "", ops).lower()
+    if low_mnem == "ld1r":
+        if re.search(r"\.(?:16|8)b\b", non_bracket):
+            return 1
+        if re.search(r"\.(?:8|4)h\b", non_bracket):
+            return 2
+        if re.search(r"\.(?:4|2)s\b", non_bracket):
+            return 4
+        if re.search(r"\.2d\b", non_bracket):
+            return 8
+        return 16
+    if low_mnem == "ld1":
+        return 16
+    if SPILL_ARM64_QREG_RE.search(non_bracket):
+        return 16
+    if SPILL_ARM64_ZREG_RE.search(non_bracket) or SPILL_ARM64_PREG_RE.search(non_bracket):
+        return 0
+    is_pair = low_mnem in ("stp", "ldp")
+    if re.search(r"\b(?:x(?:[0-9]|[12][0-9]|30|zr)|d(?:[0-9]|[12][0-9]|3[01]))\b", non_bracket):
+        return 16 if is_pair else 8
+    if re.search(r"\b(?:w(?:[0-9]|[12][0-9]|30|zr)|s(?:[0-9]|[12][0-9]|3[01]))\b", non_bracket):
+        return 8 if is_pair else 4
+    if re.search(r"\bh(?:[0-9]|[12][0-9]|3[01])\b", non_bracket):
+        return 2
+    if re.search(r"\bb(?:[0-9]|[12][0-9]|3[01])\b", non_bracket):
+        return 1
+    return 1 if is_kill else 8
 
 
 def _extract_arm64_scalar_stack_kill(
     mnem: str, ops: str, allow_fp: bool
-) -> Optional[List[SlotKey]]:
+) -> Optional[List[Tuple[SlotKey, int]]]:
     low_mnem = mnem.lower()
-    if low_mnem not in ("str", "stur", "stp", "strb", "strh"):
+    if low_mnem not in ("str", "stur", "stp", "strb", "sturb", "strh", "sturh"):
         return None
     if SPILL_ARM64_QREG_RE.search(ops) or SPILL_ARM64_ZREG_RE.search(ops) or SPILL_ARM64_PREG_RE.search(ops):
         return None
-    return _extract_arm64_stack_slots(mnem, ops, allow_fp)
+    slots = _extract_arm64_stack_slots(mnem, ops, allow_fp)
+    if not slots:
+        return None
+    width = _arm64_mem_access_width(low_mnem, ops, is_kill=True)
+    return [(sl, width) for sl in slots]
 
 
 def _extract_x86_any_stack_read(
     mnem: str, ops: str, allow_rbp: bool
-) -> Optional[SlotKey]:
-    """Extract ANY stack read (SIMD, broadcast, or scalar) regardless of consumer register class."""
+) -> Optional[Tuple[SlotKey, int]]:
+    """Extract ANY stack read (SIMD, broadcast, or scalar) with exact byte width."""
     low_mnem = mnem.lower()
     if low_mnem.startswith(X86_NON_READ_PREFIXES):
         return None
@@ -723,7 +952,7 @@ def _extract_x86_any_stack_read(
         # Pure writes (mov/vmov/set/etc.) do not read the slot; RMW ALU ops (xor/add/or/and/...) do.
         if low_mnem.startswith(X86_PURE_STORE_PREFIXES) and not low_mnem.startswith(("movs", "cmov")):
             return None
-    return slot
+    return (slot, _x86_mem_access_width(low_mnem, ops, is_kill=False))
 
 
 def _extract_arm64_stack_slots(
@@ -774,15 +1003,32 @@ def _extract_arm64_q_stack_write(
 
 def _extract_arm64_any_stack_read(
     mnem: str, ops: str, allow_fp: bool
-) -> Optional[List[SlotKey]]:
+) -> Optional[List[Tuple[SlotKey, int]]]:
     low_mnem = mnem.lower()
-    if low_mnem not in ("ldr", "ldur", "ldp", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrsw", "ld1", "ld1r"):
+    if low_mnem not in (
+        "ldr", "ldur", "ldp",
+        "ldrb", "ldurb", "ldrh", "ldurh",
+        "ldrsb", "ldursb", "ldrsh", "ldursh", "ldrsw", "ldursw",
+        "ld1", "ld1r",
+    ):
         return None
     has_q = bool(SPILL_ARM64_QREG_RE.search(ops))
     has_z = bool(SPILL_ARM64_ZREG_RE.search(ops))
     has_p = (not has_z) and (not has_q) and low_mnem == "ldr" and bool(SPILL_ARM64_PREG_RE.search(ops))
     is_pair_q = has_q and low_mnem == "ldp" and len(SPILL_ARM64_QREG_RE.findall(ops)) >= 2
-    return _extract_arm64_stack_slots(mnem, ops, allow_fp, is_pair_q=is_pair_q, is_p=has_p, is_z=has_z)
+    slots = _extract_arm64_stack_slots(mnem, ops, allow_fp, is_pair_q=is_pair_q, is_p=has_p, is_z=has_z)
+    if not slots:
+        return None
+    width = 16 if has_q else _arm64_mem_access_width(low_mnem, ops, is_kill=False)
+    return [(sl, width) for sl in slots]
+
+
+def _interval_overlap_mask(lo: int, hi: int, r_lo: int, r_hi: int) -> int:
+    ov_lo = max(lo, r_lo)
+    ov_hi = min(hi, r_hi)
+    if ov_lo >= ov_hi:
+        return 0
+    return ((1 << (ov_hi - ov_lo)) - 1) << (ov_lo - r_lo)
 
 
 def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str) -> List[str]:
@@ -790,6 +1036,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
     findings: List[str] = []
     cur_func: Optional[str] = None
     fn_insns: List[Tuple[int, str, str]] = []
+    fn_ext_branch_reloc: Set[int] = set()
 
     def flush_fn() -> None:
         if not cur_func or not fn_insns:
@@ -798,7 +1045,8 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
         uses_fp = _fn_uses_frame_ptr(arch, fn_insns)
         idx_by_addr = {a: idx for idx, (a, _, _) in enumerate(fn_insns)}
 
-        # Build exact instruction-level CFG so out-of-line loop blocks are captured.
+        # Build exact relocation-aware instruction-level CFG so unresolved .o tail-calls
+        # (e.g. `jmp <next_insn>` + R_X86_64_PLT32 memset-0x4) never forge false local edges.
         succs: List[List[int]] = [[] for _ in range(n_insns)]
         preds: List[List[int]] = [[] for _ in range(n_insns)]
         back_edges: List[Tuple[int, int]] = []  # (header_idx, latch_idx)
@@ -811,6 +1059,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
             lm = mnem.lower()
             eff_lm = lm
             eff_ops = ops
+            has_ext_reloc = i in fn_ext_branch_reloc
             if arch == "x86_64" and lm in ("rep", "repz", "repe", "repne", "repnz", "bnd", "notrack"):
                 toks = ops.split(None, 1)
                 if toks:
@@ -820,7 +1069,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                 if eff_lm in ("ret", "retq", "retn", "ud2", "hlt", "int3"):
                     continue
                 if eff_lm in ("jmp", "jmpq"):
-                    if not eff_ops.startswith("*"):
+                    if (not has_ext_reloc) and (not eff_ops.startswith("*")):
                         m = SPILL_X86_BR_RE.search(eff_ops)
                         if m:
                             ti = idx_by_addr.get(int(m.group(1), 16))
@@ -829,7 +1078,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                                 if ti < i:
                                     back_edges.append((ti, i))
                     continue
-                if (eff_lm.startswith("j") or eff_lm in ("loop", "loope", "loopne", "loopz", "loopnz")) and not eff_ops.startswith("*"):
+                if (not has_ext_reloc) and (eff_lm.startswith("j") or eff_lm in ("loop", "loope", "loopne", "loopz", "loopnz")) and not eff_ops.startswith("*"):
                     m = SPILL_X86_BR_RE.search(eff_ops)
                     if m:
                         ti = idx_by_addr.get(int(m.group(1), 16))
@@ -843,15 +1092,16 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                 if eff_lm in ("ret", "retaa", "retab", "udf", "brk", "br"):
                     continue
                 if eff_lm == "b":
-                    m = SPILL_ARM64_BR_RE.search(eff_ops)
-                    if m:
-                        ti = idx_by_addr.get(int(m.group(1), 16))
-                        if ti is not None:
-                            _add_edge(i, ti)
-                            if ti < i:
-                                back_edges.append((ti, i))
+                    if not has_ext_reloc:
+                        m = SPILL_ARM64_BR_RE.search(eff_ops)
+                        if m:
+                            ti = idx_by_addr.get(int(m.group(1), 16))
+                            if ti is not None:
+                                _add_edge(i, ti)
+                                if ti < i:
+                                    back_edges.append((ti, i))
                     continue
-                if eff_lm.startswith("b.") or eff_lm in ("cbz", "cbnz", "tbz", "tbnz"):
+                if (not has_ext_reloc) and (eff_lm.startswith("b.") or eff_lm in ("cbz", "cbnz", "tbz", "tbnz")):
                     m = SPILL_ARM64_BR_RE.search(eff_ops)
                     if m:
                         ti = idx_by_addr.get(int(m.group(1), 16))
@@ -974,7 +1224,6 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                     if p_bb not in loop_bbs:
                         loop_bbs.add(p_bb)
                         stk_bb.append(p_bb)
-            # For unreachable fallback, verify hb reaches at least one latch within loop_bbs
             if hb not in idom:
                 fwd_bb: Set[int] = {hb}
                 fstk = [hb]
@@ -997,9 +1246,9 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
         if not nat_loops:
             return
 
-        # Pass 1: Record ALL SIMD-written stack slots function-wide (with byte width for constant offsets).
-        fn_writes_by_slot: Dict[SlotKey, List[Tuple[int, int, str, str]]] = {}
-        fn_const_writes_by_base: Dict[str, List[Tuple[int, int, SlotKey]]] = {}  # base -> [(disp, width, slot)]
+        # Pass 1: Record ALL SIMD-written stack slots function-wide with exact byte intervals [disp, disp+w).
+        fn_writes_by_slot: Dict[SlotKey, List[Tuple[int, int, str, str, int]]] = {}
+        fn_const_writes_by_base: Dict[str, List[Tuple[int, int, int, int, str, str, SlotKey]]] = {}
         fn_write_insns: List[Tuple[int, int, str, str, List[SlotKey]]] = []
         for idx, (a, mn, ops) in enumerate(fn_insns):
             if arch == "x86_64":
@@ -1007,91 +1256,139 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                 if w_res is not None:
                     sl, w_bytes = w_res
                     fn_write_insns.append((idx, a, mn, ops, [sl]))
-                    fn_writes_by_slot.setdefault(sl, []).append((idx, a, mn, ops))
+                    fn_writes_by_slot.setdefault(sl, []).append((idx, a, mn, ops, w_bytes))
                     if not sl[2] and w_bytes > 0:
-                        fn_const_writes_by_base.setdefault(sl[0], []).append((sl[1], w_bytes, sl))
+                        fn_const_writes_by_base.setdefault(sl[0], []).append((sl[1], w_bytes, idx, a, mn, ops, sl))
             else:
                 w_arm = _extract_arm64_q_stack_write(mn, ops, allow_fp=uses_fp)
                 if w_arm is not None:
                     sls = [sl for sl, _ in w_arm]
                     fn_write_insns.append((idx, a, mn, ops, sls))
                     for sl, w_bytes in w_arm:
-                        fn_writes_by_slot.setdefault(sl, []).append((idx, a, mn, ops))
+                        fn_writes_by_slot.setdefault(sl, []).append((idx, a, mn, ops, w_bytes))
                         if not sl[2] and w_bytes > 0:
-                            fn_const_writes_by_base.setdefault(sl[0], []).append((sl[1], w_bytes, sl))
+                            fn_const_writes_by_base.setdefault(sl[0], []).append((sl[1], w_bytes, idx, a, mn, ops, sl))
 
         if not fn_writes_by_slot:
             return
 
-        def _matching_written_slots(r_sl: SlotKey) -> List[SlotKey]:
-            hits: List[SlotKey] = []
-            if r_sl in fn_writes_by_slot:
-                hits.append(r_sl)
-            if not r_sl[2]:
-                for w_disp, w_bytes, w_sl in fn_const_writes_by_base.get(r_sl[0], ()):
-                    if w_sl != r_sl and w_disp <= r_sl[1] < w_disp + w_bytes:
-                        if w_sl not in hits:
-                            hits.append(w_sl)
-            return hits
-
-        # Pass 1b: Record non-SIMD pure stack stores (scalar kills) so stack-slot coloring reuse
-        # across disjoint live ranges does not false-positive when checking consumer-agnostic reads.
+        # Pass 1b: Record non-SIMD pure stack stores (scalar kills) with exact byte intervals [disp, disp+w).
         fn_kills_by_slot: Dict[SlotKey, Set[int]] = {}
+        fn_const_kills_by_base: Dict[str, List[Tuple[int, int, int]]] = {}
         for idx, (_, mn, ops) in enumerate(fn_insns):
             if arch == "x86_64":
-                k_sl = _extract_x86_scalar_stack_kill(mn, ops, allow_rbp=uses_fp)
-                if k_sl is not None:
+                k_res = _extract_x86_scalar_stack_kill(mn, ops, allow_rbp=uses_fp)
+                if k_res is not None:
+                    k_sl, k_bytes = k_res
                     fn_kills_by_slot.setdefault(k_sl, set()).add(idx)
+                    if not k_sl[2] and k_bytes > 0:
+                        fn_const_kills_by_base.setdefault(k_sl[0], []).append((k_sl[1], k_bytes, idx))
             else:
-                k_sls = _extract_arm64_scalar_stack_kill(mn, ops, allow_fp=uses_fp)
-                if k_sls:
-                    for k_sl in k_sls:
+                k_arm = _extract_arm64_scalar_stack_kill(mn, ops, allow_fp=uses_fp)
+                if k_arm:
+                    for k_sl, k_bytes in k_arm:
                         fn_kills_by_slot.setdefault(k_sl, set()).add(idx)
+                        if not k_sl[2] and k_bytes > 0:
+                            fn_const_kills_by_base.setdefault(k_sl[0], []).append((k_sl[1], k_bytes, idx))
 
-        def _reaching_simd_writes(r_idx: int, r_sl: SlotKey, cand_slots: Sequence[SlotKey]) -> List[Tuple[SlotKey, int, int, str, str]]:
-            kills = fn_kills_by_slot.get(r_sl, set())
-            target_writes: Dict[int, Tuple[SlotKey, int, str, str]] = {}
-            for w_sl in cand_slots:
-                for w_idx, aw, mnw, opsw in fn_writes_by_slot[w_sl]:
-                    target_writes[w_idx] = (w_sl, aw, mnw, opsw)
-            vis: Set[int] = set()
-            stack = list(preds[r_idx])
-            reached: List[Tuple[SlotKey, int, int, str, str]] = []
-            while stack:
-                u = stack.pop()
-                if u in vis:
-                    continue
-                vis.add(u)
-                if u in target_writes:
-                    w_sl, aw, mnw, opsw = target_writes[u]
-                    reached.append((w_sl, u, aw, mnw, opsw))
-                    continue
-                if u in kills:
-                    continue
-                for p_idx in preds[u]:
-                    if p_idx not in vis:
-                        stack.append(p_idx)
-            return reached
+        def _has_overlapping_simd_write(r_sl: SlotKey, r_bytes: int) -> bool:
+            if r_sl in fn_writes_by_slot:
+                return True
+            if (not r_sl[2]) and r_bytes > 0:
+                r_lo = r_sl[1]
+                r_hi = r_lo + r_bytes
+                for w_disp, w_bytes, *_ in fn_const_writes_by_base.get(r_sl[0], ()):
+                    if r_lo < w_disp + w_bytes and w_disp < r_hi:
+                        return True
+            return False
 
-        # Pass 2: Record ALL stack reads (regardless of consumer register class) that target a SIMD-written slot.
-        fn_reads: List[Tuple[int, int, str, str, List[Tuple[SlotKey, List[SlotKey]]]]] = []
+        def _reaching_simd_writes(r_idx: int, r_sl: SlotKey, r_bytes: int) -> List[Tuple[SlotKey, int, int, str, str]]:
+            reached_by_widx: Dict[int, Tuple[SlotKey, int, int, str, str]] = {}
+
+            # 1. Exact byte-interval bitmask dataflow for constant-displacement slots
+            if (not r_sl[2]) and r_bytes > 0:
+                r_lo = r_sl[1]
+                r_hi = r_lo + r_bytes
+                w_map: Dict[int, Tuple[int, SlotKey, int, str, str]] = {}
+                for w_disp, w_bytes, w_idx, aw, mnw, opsw, w_sl in fn_const_writes_by_base.get(r_sl[0], ()):
+                    wm = _interval_overlap_mask(w_disp, w_disp + w_bytes, r_lo, r_hi)
+                    if wm:
+                        if w_idx in w_map:
+                            prev_wm, prev_sl, prev_aw, prev_mn, prev_ops = w_map[w_idx]
+                            w_map[w_idx] = (prev_wm | wm, prev_sl, prev_aw, prev_mn, prev_ops)
+                        else:
+                            w_map[w_idx] = (wm, w_sl, aw, mnw, opsw)
+                if w_map:
+                    k_map: Dict[int, int] = {}
+                    for k_disp, k_bytes, k_idx in fn_const_kills_by_base.get(r_sl[0], ()):
+                        km = _interval_overlap_mask(k_disp, k_disp + k_bytes, r_lo, r_hi)
+                        if km:
+                            k_map[k_idx] = k_map.get(k_idx, 0) | km
+                    init_mask = (1 << r_bytes) - 1
+                    seen_mask: Dict[int, int] = {}
+                    stk: List[Tuple[int, int]] = [(p_idx, init_mask) for p_idx in preds[r_idx]]
+                    while stk:
+                        u, m = stk.pop()
+                        prev_m = seen_mask.get(u, 0)
+                        new_m = m & ~prev_m
+                        if new_m == 0:
+                            continue
+                        seen_mask[u] = prev_m | new_m
+                        if u in w_map:
+                            w_mask, w_sl, aw, mnw, opsw = w_map[u]
+                            if new_m & w_mask:
+                                reached_by_widx[u] = (w_sl, u, aw, mnw, opsw)
+                                new_m &= ~w_mask
+                        if u in k_map:
+                            new_m &= ~k_map[u]
+                        if new_m:
+                            for p_idx in preds[u]:
+                                if new_m & ~seen_mask.get(p_idx, 0):
+                                    stk.append((p_idx, new_m))
+
+            # 2. Exact SlotKey fallback for indexed slots or variable-length SVE (w_bytes == 0 / r_bytes == 0)
+            exact_writes = [
+                (w_idx, aw, mnw, opsw)
+                for (w_idx, aw, mnw, opsw, w_bytes) in fn_writes_by_slot.get(r_sl, ())
+                if r_sl[2] or r_bytes <= 0 or w_bytes <= 0
+            ]
+            if exact_writes:
+                target_w = {w_idx: (r_sl, aw, mnw, opsw) for w_idx, aw, mnw, opsw in exact_writes}
+                kills = fn_kills_by_slot.get(r_sl, set())
+                vis: Set[int] = set()
+                stack = list(preds[r_idx])
+                while stack:
+                    u = stack.pop()
+                    if u in vis:
+                        continue
+                    vis.add(u)
+                    if u in target_w:
+                        w_sl, aw, mnw, opsw = target_w[u]
+                        reached_by_widx[u] = (w_sl, u, aw, mnw, opsw)
+                        continue
+                    if u in kills:
+                        continue
+                    for p_idx in preds[u]:
+                        if p_idx not in vis:
+                            stack.append(p_idx)
+
+            return list(reached_by_widx.values())
+
+        # Pass 2: Record ALL stack reads (regardless of consumer register class) overlapping a SIMD-written interval.
+        fn_reads: List[Tuple[int, int, str, str, List[Tuple[SlotKey, int]]]] = []
         for idx, (a, mn, ops) in enumerate(fn_insns):
             if arch == "x86_64":
-                r_sl = _extract_x86_any_stack_read(mn, ops, allow_rbp=uses_fp)
-                if r_sl is not None:
-                    matched = _matching_written_slots(r_sl)
-                    if matched:
-                        fn_reads.append((idx, a, mn, ops, [(r_sl, matched)]))
+                r_res = _extract_x86_any_stack_read(mn, ops, allow_rbp=uses_fp)
+                if r_res is not None:
+                    r_sl, r_bytes = r_res
+                    if _has_overlapping_simd_write(r_sl, r_bytes):
+                        fn_reads.append((idx, a, mn, ops, [(r_sl, r_bytes)]))
             else:
-                r_sls = _extract_arm64_any_stack_read(mn, ops, allow_fp=uses_fp)
-                if r_sls:
-                    pairs: List[Tuple[SlotKey, List[SlotKey]]] = []
-                    for r_sl in r_sls:
-                        m_sls = _matching_written_slots(r_sl)
-                        if m_sls:
-                            pairs.append((r_sl, m_sls))
-                    if pairs:
-                        fn_reads.append((idx, a, mn, ops, pairs))
+                r_arm = _extract_arm64_any_stack_read(mn, ops, allow_fp=uses_fp)
+                if r_arm:
+                    ov = [(r_sl, r_bytes) for r_sl, r_bytes in r_arm if _has_overlapping_simd_write(r_sl, r_bytes)]
+                    if ov:
+                        fn_reads.append((idx, a, mn, ops, ov))
 
         seen: Set[Tuple[int, str]] = set()
         for lo, hi, loop_nodes in nat_loops:
@@ -1105,15 +1402,15 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
             spilled: Set[SlotKey] = set()
             reached_outer_writes: List[Tuple[SlotKey, int, str, str]] = []
             loop_reads: List[Tuple[int, int, str, str, List[SlotKey]]] = []
-            for idx, a, mn, ops, pairs in fn_reads:
+            for idx, a, mn, ops, r_specs in fn_reads:
                 if idx not in loop_nodes:
                     continue
                 hit_slots: List[SlotKey] = []
                 r_is_vec = bool(SPILL_X86_VEC_REG_RE.search(ops)) if arch == "x86_64" else bool(
                     SPILL_ARM64_QREG_RE.search(ops) or SPILL_ARM64_ZREG_RE.search(ops) or SPILL_ARM64_PREG_RE.search(ops)
                 )
-                for r_sl, m_sls in pairs:
-                    rw_hits = _reaching_simd_writes(idx, r_sl, m_sls)
+                for r_sl, r_bytes in r_specs:
+                    rw_hits = _reaching_simd_writes(idx, r_sl, r_bytes)
                     for w_sl, w_idx, aw, mnw, opsw in rw_hits:
                         if arch == "x86_64" and (not r_is_vec) and (w_idx not in loop_nodes) and _is_x86_trivial_non_simd_copy(fn_insns, preds, w_idx, opsw):
                             continue
@@ -1160,6 +1457,12 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
             flush_fn()
             cur_func = fh.group(2)
             fn_insns = []
+            fn_ext_branch_reloc = set()
+            continue
+        rm = SPILL_RELOC_RE.match(line)
+        if rm and cur_func is not None:
+            if fn_insns and rm.group(2) in SPILL_EXT_BRANCH_RELOCS:
+                fn_ext_branch_reloc.add(len(fn_insns) - 1)
             continue
         im = SPILL_INSN_RE.match(line) or SPILL_INSN_NOHEX_RE.match(line)
         if im and cur_func is not None:
@@ -1169,7 +1472,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
 
 def audit_simd_hot_loop_spills(obj_path: Path, arch: str, errors: List[str]) -> None:
     objdump_bin = (find_arm64_objdump() or "objdump") if arch == "arm64" else (shutil.which("objdump") or "objdump")
-    asm = run_cmd([objdump_bin, "-d", "-C", str(obj_path)])
+    asm = run_cmd([objdump_bin, "-d", "-r", "-C", str(obj_path)])
     for sp in detect_hot_loop_simd_spills_in_asm(asm, obj_path.name, arch):
         errors.append(f"Hot-loop SIMD vector stack spill: {sp}")
 
@@ -2654,6 +2957,103 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 if not detect_hot_loop_simd_spills_in_asm(prehdr_computed_scalar_spill_asm, "prehdr_sc_bad.o", "x86_64"):
                     raise RuntimeError("prehdr_computed_scalar_spill_asm failed open!")
+                # R4-P1-1: Unresolved .o tail-call relocation (e.g. `jmp <next_insn>` + R_X86_64_PLT32 memset-0x4)
+                # must terminate the tail-call block instead of creating a fake fallthrough path bypassing loop header.
+                reloc_tailcall_ool_spill_asm = (
+                    "0000000000000000 <kern_reloc_tailcall>:\n"
+                    "   0: 48 85 ff              test   %rdi,%rdi\n"
+                    "   3: 74 2b                 je     30 <kern_reloc_tailcall+0x30>\n"
+                    "  10: 48 85 f6              test   %rsi,%rsi\n"
+                    "  13: 75 2b                 jne    40 <kern_reloc_tailcall+0x40>\n"
+                    "  15: 48 ff c9              dec    %rcx\n"
+                    "  18: 75 f6                 jne    10 <kern_reloc_tailcall+0x10>\n"
+                    "  1a: c3                    ret\n"
+                    "  30: e9 00 00 00 00        jmp    35 <kern_reloc_tailcall+0x35>\n"
+                    "\t\t\t31: R_X86_64_PLT32\tmemset-0x4\n"
+                    "  35: eb de                 jmp    15 <kern_reloc_tailcall+0x15>\n"
+                    "  40: c5 fd 7f 44 24 40     vmovdqa %ymm0,0x40(%rsp)\n"
+                    "  46: c5 fd 6f 4c 24 40     vmovdqa 0x40(%rsp),%ymm1\n"
+                    "  4c: eb c7                 jmp    15 <kern_reloc_tailcall+0x15>\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(reloc_tailcall_ool_spill_asm, "reloc_bad.o", "x86_64"):
+                    raise RuntimeError("reloc_tailcall_ool_spill_asm (unresolved PLT32 tail-call) failed open!")
+                arm64_reloc_tailcall_ool_spill_asm = (
+                    "0000000000000000 <neon_reloc_tailcall>:\n"
+                    "   0: b4000100              cbz    x0, 20 <neon_reloc_tailcall+0x20>\n"
+                    "   4: b5000141              cbnz   x1, 2c <neon_reloc_tailcall+0x2c>\n"
+                    "   8: f1000442              subs   x2, x2, #0x1\n"
+                    "   c: 54ffffc1              b.ne   4 <neon_reloc_tailcall+0x4>\n"
+                    "  10: d65f03c0              ret\n"
+                    "  20: 14000000              b      20 <neon_reloc_tailcall+0x20>\n"
+                    "\t\t\t20: R_AARCH64_JUMP26\tmemset\n"
+                    "  24: 17fffff9              b      8 <neon_reloc_tailcall+0x8>\n"
+                    "  2c: 3d8013f2              str    q18, [sp, #64]\n"
+                    "  30: 3dc013f2              ldr    q18, [sp, #64]\n"
+                    "  34: 17fffff5              b      8 <neon_reloc_tailcall+0x8>\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(arm64_reloc_tailcall_ool_spill_asm, "arm_reloc_bad.o", "arm64"):
+                    raise RuntimeError("arm64_reloc_tailcall_ool_spill_asm (unresolved JUMP26 tail-call) failed open!")
+                # R4-P1-2: 1-byte scalar store only kills its 1 byte, NOT the remaining 7 bytes of an 8-byte broadcast!
+                partial_byte_kill_bcast_spill_asm = (
+                    "0000000000000000 <kern_partial_kill>:\n"
+                    "   0: c5 fd 7f 44 24 40     vmovdqa %ymm0,0x40(%rsp)\n"
+                    "   6: c6 44 24 40 00        movb   $0x0,0x40(%rsp)\n"
+                    "  10: c4 e2 7d 59 4c 24 40  vpbroadcastq 0x40(%rsp),%ymm1\n"
+                    "  17: 48 ff c8              dec    %rax\n"
+                    "  1a: 75 f4                 jne    10 <kern_partial_kill+0x10>\n"
+                    "  1c: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(partial_byte_kill_bcast_spill_asm, "partial_kill_bad.o", "x86_64"):
+                    raise RuntimeError("partial_byte_kill_bcast_spill_asm (1B scalar kill masking 8B broadcast) failed open!")
+                # R4-P1-2: Overlapping read starting BEFORE SIMD-written interval ([0x40,0x48) vs [0x44,0x48))
+                overlap_before_start_spill_asm = (
+                    "0000000000000000 <kern_overlap_before>:\n"
+                    "   0: c4 e3 e9 ce c0 00     vgf2p8affineqb $0x0,%xmm0,%xmm2,%xmm0\n"
+                    "   6: c5 f9 7e 44 24 44     vmovd  %xmm0,0x44(%rsp)\n"
+                    "  10: 48 8b 44 24 40        mov    0x40(%rsp),%rax\n"
+                    "  15: 48 ff c9              dec    %rcx\n"
+                    "  18: 75 f6                 jne    10 <kern_overlap_before+0x10>\n"
+                    "  1a: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(overlap_before_start_spill_asm, "ov_before_bad.o", "x86_64"):
+                    raise RuntimeError("overlap_before_start_spill_asm (read starting before SIMD interval) failed open!")
+                # R4-P1-2: ARM64 ldurb reading from a Q-written stack slot
+                arm64_ldurb_spill_asm = (
+                    "0000000000000000 <neon_ldurb_spill>:\n"
+                    "   0: 3d8013f2              str    q18, [sp, #64]\n"
+                    "  10: 384433e8              ldurb  w8, [sp, #67]\n"
+                    "  14: f1000400              subs   x0, x0, #0x1\n"
+                    "  18: 54ffffc1              b.ne   10 <neon_ldurb_spill+0x10>\n"
+                    "  1c: d65f03c0              ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(arm64_ldurb_spill_asm, "arm_ldurb_bad.o", "arm64"):
+                    raise RuntimeError("arm64_ldurb_spill_asm (ARM64 ldurb reading Q slot) failed open!")
+                # R4-P1-2: Computed SIMD pack via vpunpcklqdq must NOT be exempted as a trivial GPR copy
+                computed_punpcklqdq_spill_asm = (
+                    "0000000000000000 <kern_computed_pack>:\n"
+                    "   0: c4 e3 e9 ce c0 00     vgf2p8affineqb $0x0,%xmm0,%xmm2,%xmm0\n"
+                    "   6: c5 f9 6c c1           vpunpcklqdq %xmm1,%xmm0,%xmm0\n"
+                    "   a: c5 f9 7f 44 24 40     vmovdqa %xmm0,0x40(%rsp)\n"
+                    "  10: 48 8b 44 24 40        mov    0x40(%rsp),%rax\n"
+                    "  15: 48 ff c9              dec    %rcx\n"
+                    "  18: 75 f6                 jne    10 <kern_computed_pack+0x10>\n"
+                    "  1a: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(computed_punpcklqdq_spill_asm, "pack_bad.o", "x86_64"):
+                    raise RuntimeError("computed_punpcklqdq_spill_asm (computed SIMD vpunpcklqdq) failed open!")
+                gpr_punpcklqdq_clean_asm = (
+                    "0000000000000000 <kern_gpr_pack_ok>:\n"
+                    "   0: c4 e1 f9 6e c0        vmovq  %rax,%xmm0\n"
+                    "   5: c4 e1 f9 6e ca        vmovq  %rdx,%xmm1\n"
+                    "   a: c5 f9 6c c1           vpunpcklqdq %xmm1,%xmm0,%xmm0\n"
+                    "   e: c5 f9 7f 44 24 40     vmovdqa %xmm0,0x40(%rsp)\n"
+                    "  14: 48 8b 74 24 40        mov    0x40(%rsp),%rsi\n"
+                    "  19: 48 ff c9              dec    %rcx\n"
+                    "  1c: 75 f6                 jne    14 <kern_gpr_pack_ok+0x14>\n"
+                    "  1e: c3                    ret\n"
+                )
+                if detect_hot_loop_simd_spills_in_asm(gpr_punpcklqdq_clean_asm, "pack_ok.o", "x86_64"):
+                    raise RuntimeError("gpr_punpcklqdq_clean_asm falsely flagged GPR pointer-pair pack!")
 
                 bad_hdr.write_text("\n".join(f"SERVAL_API void SERVAL_CALL {s}(void);" for s in (live_hdr[:-1] + ["serval_stream_v2_encoder_create"])))
                 _expect_rt_err("legacy_v2_export", lambda: parse_header_c_exports(bad_hdr))

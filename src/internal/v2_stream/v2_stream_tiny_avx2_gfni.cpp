@@ -2491,6 +2491,72 @@ void stream_dot_gf32_1dst_avx2_gfni(uint8_t* dst,
     }
 }
 
+template <bool Accumulate>
+static SERVAL_NOINLINE void avx2_gfni_gf32_1src_tail_1dst(
+    uint8_t* d0,
+    const uint8_t* s0,
+    const uint8_t* k9,
+    size_t q,
+    size_t rem) noexcept {
+    if (rem == 0u) return;
+    const size_t q2 = q * 2u;
+    const size_t q3 = q * 3u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+    do {
+#if defined(__GNUC__) && !defined(_MSC_VER)
+        // Prevent LICM from hoisting all 9 broadcast matrices simultaneously (>16 XMMs with v0..v3, p0..p1).
+        asm volatile("" : "+r"(k9));
+#endif
+        const __m128i v0 = _mm_cvtsi32_si128(static_cast<int>(s0[0]));
+        const __m128i v2 = _mm_cvtsi32_si128(static_cast<int>(s0[q]));
+        const __m128i v1 = _mm_cvtsi32_si128(static_cast<int>(s0[q2]));
+        const __m128i v3 = _mm_cvtsi32_si128(static_cast<int>(s0[q3]));
+        const __m128i mp = gfmul128(v0, bcast_mat128(k9[0]));
+        const __m128i p0 = _mm_xor_si128(mp, gfmul128(v1, bcast_mat128(k9[1])));
+        const __m128i p1 = _mm_xor_si128(mp, gfmul128(_mm_xor_si128(v0, v1), bcast_mat128(k9[2])));
+        {
+            const __m128i mq = gfmul128(v2, bcast_mat128(k9[3]));
+            const uint8_t y0 = static_cast<uint8_t>(_mm_cvtsi128_si32(
+                _mm_xor_si128(p0, _mm_xor_si128(mq, gfmul128(v3, bcast_mat128(k9[4]))))));
+            if constexpr (Accumulate) {
+                d0[0] ^= y0;
+            } else {
+                d0[0] = y0;
+            }
+            const uint8_t y1 = static_cast<uint8_t>(_mm_cvtsi128_si32(
+                _mm_xor_si128(p1, _mm_xor_si128(mq, gfmul128(_mm_xor_si128(v2, v3), bcast_mat128(k9[5]))))));
+            if constexpr (Accumulate) {
+                d0[q2] ^= y1;
+            } else {
+                d0[q2] = y1;
+            }
+        }
+        {
+            const __m128i u0 = _mm_xor_si128(v0, v2);
+            const __m128i u1 = _mm_xor_si128(v1, v3);
+            const __m128i mr = gfmul128(u0, bcast_mat128(k9[6]));
+            const uint8_t y2 = static_cast<uint8_t>(_mm_cvtsi128_si32(
+                _mm_xor_si128(p0, _mm_xor_si128(mr, gfmul128(u1, bcast_mat128(k9[7]))))));
+            if constexpr (Accumulate) {
+                d0[q] ^= y2;
+            } else {
+                d0[q] = y2;
+            }
+            const uint8_t y3 = static_cast<uint8_t>(_mm_cvtsi128_si32(
+                _mm_xor_si128(p1, _mm_xor_si128(mr, gfmul128(_mm_xor_si128(u0, u1), bcast_mat128(k9[8]))))));
+            if constexpr (Accumulate) {
+                d0[q3] ^= y3;
+            } else {
+                d0[q3] = y3;
+            }
+        }
+        ++s0;
+        ++d0;
+    } while (--rem != 0u);
+}
+
 void stream_mul_add_gf32_1src_avx2_gfni(uint8_t* const* dsts,
                                         uint32_t cnt,
                                         const uint8_t* src,
@@ -2589,36 +2655,24 @@ void stream_mul_add_gf32_1src_avx2_gfni(uint8_t* const* dsts,
                 }
             }
         }
-        for (; off < q; ++off) {
-            const uint8_t v0 = src[off], v2 = src[q + off], v1 = src[q2 + off], v3 = src[q3 + off];
-            const uint8_t u0 = static_cast<uint8_t>(v0 ^ v2), u1 = static_cast<uint8_t>(v1 ^ v3);
+        if (off < q) {
+            const size_t rem = q - off;
+            const uint8_t* const s0 = src + off;
             for (uint32_t i = 0u; i < n; ++i) {
-                uint8_t* const dp = dsts[base + i] + off;
-                const uint32_t c = coeffs[base + i];
-                if (c == 0u) {
+                uint8_t* const d0 = dsts[base + i] + off;
+                if (coeffs[base + i] == 0u) {
                     if (!accumulate) {
-                        dp[0] = 0u; dp[q] = 0u; dp[q2] = 0u; dp[q3] = 0u;
+                        std::memset(d0, 0, rem);
+                        std::memset(d0 + q, 0, rem);
+                        std::memset(d0 + q2, 0, rem);
+                        std::memset(d0 + q3, 0, rem);
                     }
                     continue;
                 }
-                const Tw32Entry& tw = tw_buf[i];
-                const uint8_t mp = avx2_gfni_gf8_mul_rt(v0, tw.k[0]);
-                const uint8_t p0 = static_cast<uint8_t>(mp ^ avx2_gfni_gf8_mul_rt(v1, tw.k[1]));
-                const uint8_t p1 = static_cast<uint8_t>(mp ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(v0 ^ v1), tw.k[2]));
-                const uint8_t mq = avx2_gfni_gf8_mul_rt(v2, tw.k[3]);
-                const uint8_t q0 = static_cast<uint8_t>(mq ^ avx2_gfni_gf8_mul_rt(v3, tw.k[4]));
-                const uint8_t q1 = static_cast<uint8_t>(mq ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(v2 ^ v3), tw.k[5]));
-                const uint8_t mr = avx2_gfni_gf8_mul_rt(u0, tw.k[6]);
-                const uint8_t r0 = static_cast<uint8_t>(mr ^ avx2_gfni_gf8_mul_rt(u1, tw.k[7]));
-                const uint8_t r1 = static_cast<uint8_t>(mr ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(u0 ^ u1), tw.k[8]));
-                const uint8_t y0 = static_cast<uint8_t>(p0 ^ q0);
-                const uint8_t y2 = static_cast<uint8_t>(p0 ^ r0);
-                const uint8_t y1 = static_cast<uint8_t>(p1 ^ q1);
-                const uint8_t y3 = static_cast<uint8_t>(p1 ^ r1);
                 if (accumulate) {
-                    dp[0] ^= y0; dp[q] ^= y2; dp[q2] ^= y1; dp[q3] ^= y3;
+                    avx2_gfni_gf32_1src_tail_1dst<true>(d0, s0, tw_buf[i].k, q, rem);
                 } else {
-                    dp[0] = y0; dp[q] = y2; dp[q2] = y1; dp[q3] = y3;
+                    avx2_gfni_gf32_1src_tail_1dst<false>(d0, s0, tw_buf[i].k, q, rem);
                 }
             }
         }

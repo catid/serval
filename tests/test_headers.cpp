@@ -442,6 +442,53 @@ void test_r4_borrowed_decoder_reentrancy_and_self_destroy() {
         CHECK(hits == 1u);
         // After callback returns, reinit and move must work again.
         CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
+        // Destroy before scope exit so bound callable `cb` strictly outlives `dec`.
+        dec.destroy();
+    }
+
+    // 1b. Borrowed Decoder reentrancy when invoked directly via C API `serval_decoder_add_repair(dec.raw(), ...)`:
+    // bypasses C++ ActiveGuard yet must still reject init/move/undersized batch/reentrant C++ calls!
+    {
+        auto ws_raw = make_aligned_ws(plan.decoder_workspace_bytes);
+        std::span<std::byte> ws(ws_raw.get(), plan.decoder_workspace_bytes);
+        auto idle_ws_raw = make_aligned_ws(plan.decoder_workspace_bytes);
+        std::span<std::byte> idle_ws(idle_ws_raw.get(), plan.decoder_workspace_bytes);
+        serval::Decoder dec;
+        serval::Decoder idle_dec(params, idle_ws);
+        CHECK(idle_dec);
+        uint32_t hits = 0u;
+        auto cb = [&](serval::Packet pkt, std::span<const uint8_t> data) noexcept {
+            ++hits;
+            CHECK(pkt.seq == 0u && data.size() == sizeof(msg));
+            CHECK(std::memcmp(data.data(), msg, sizeof(msg)) == 0);
+            serval::DecoderLimits inner_lim{};
+            CHECK(dec.init(params, ws, &inner_lim) == SERVAL_INVALID);
+            CHECK(dec.init(params, &inner_lim) == SERVAL_INVALID);
+            serval::Decoder moved(std::move(dec));
+            CHECK(!moved && static_cast<bool>(dec));
+            serval::Decoder assign_dst;
+            assign_dst = std::move(dec);
+            CHECK(!assign_dst && static_cast<bool>(dec));
+            dec = std::move(idle_dec);
+            CHECK(static_cast<bool>(dec) && static_cast<bool>(idle_dec));
+            CHECK(dec.reset() == SERVAL_INVALID);
+            CHECK(dec.add_source(1u, msg) == SERVAL_INVALID);
+            CHECK(dec.add_repair({wire, frame->bytes}) == SERVAL_INVALID);
+            CHECK(dec.flush() == SERVAL_INVALID);
+            serval::Span rsp[2] = {{wire, frame->bytes}, {wire, frame->bytes}};
+            serval::Status short_st[1]{};
+            size_t consumed = 99u;
+            CHECK(dec.add_repair_batch(rsp, consumed, short_st) == SERVAL_INVALID);
+            CHECK(consumed == 0u);
+            CHECK(std::memcmp(data.data(), msg, sizeof(msg)) == 0);
+        };
+        serval::DecoderLimits lim{};
+        serval::bind_recovered_callback(lim, cb);
+        CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec.raw(), wire, frame->bytes) == SERVAL_OK);
+        CHECK(hits == 1u);
+        CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
+        dec.destroy();
     }
 
     // 2. Moving a borrowed Decoder BEFORE callback runs must remain completely valid (0 dangling pointers).

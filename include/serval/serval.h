@@ -16,7 +16,9 @@
  *      and MUST NOT be retried. SERVAL_DRAIN and SERVAL_EMPTY guarantee non-consumption /
  *      non-emission; other negative statuses indicate an error and non-consumption except
  *      General-mode deferred-repair replay SERVAL_INCONSISTENT, where the triggering source
- *      or repair was committed before a previously deferred repair failed replay.
+ *      or repair was committed before a previously deferred repair failed replay (retrying
+ *      that item may return SERVAL_DUPLICATE, SERVAL_INCONSISTENT, or SERVAL_DRAIN depending
+ *      on remaining deferred repairs or pending deliveries).
  *   2. Backpressure & Callback Delivery: When serval_decoder_limits_t::on_recovered is non-NULL,
  *      solved packets are popped into internal callback-scratch memory and delivered synchronously
  *      to `on_recovered` so SERVAL_DRAIN never occurs. `payload` is borrowed scratch memory valid
@@ -407,7 +409,10 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
 /*
  * Ingest a self-describing repair packet `wire[0..bytes)`.
  * Returns >= 0 (SERVAL_OK / DEFERRED / DUPLICATE / DEPENDENT / EXPIRED) if consumed, or < 0
- * (including SERVAL_DRAIN when the delivery queue is full) if NOT consumed.
+ * (including SERVAL_DRAIN when pending deliveries must be drained first) on error / non-consumption
+ * (except General-mode deferred-repair replay SERVAL_INCONSISTENT, where the triggering repair was
+ * committed before a previously deferred repair failed replay; retrying it may return
+ * SERVAL_DUPLICATE, SERVAL_INCONSISTENT, or SERVAL_DRAIN depending on decoder state).
  */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
     serval_decoder_t *dec,
@@ -417,7 +422,12 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
 /*
  * Ingest up to `count` self-describing repair packets from scatter-gather `repairs[0..count)`.
  * `out_statuses` is optional (may be NULL). Stops at the first negative status (< 0), storing
- * the exact consumed prefix count (`0..count`) in `*out_consumed`.
+ * the exact prefix count (`0..count`) of repairs returning a nonnegative status (>= 0) in
+ * `*out_consumed`. The failing item at `repairs[*out_consumed]` is excluded from `*out_consumed`
+ * and remains unconsumed except for General-mode deferred-repair replay SERVAL_INCONSISTENT,
+ * where that triggering repair was committed before a previously deferred repair failed replay
+ * (retrying it may return SERVAL_DUPLICATE, SERVAL_INCONSISTENT, or SERVAL_DRAIN depending on
+ * remaining deferred repairs or pending deliveries).
  */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair_batch(
     serval_decoder_t *dec,

@@ -553,7 +553,7 @@ public:
     [[nodiscard]] serval_decoder_t* raw() const noexcept { return handle_; }
 
     [[nodiscard]] Status reset(uint64_t epoch = 0u) noexcept {
-        if (is_in_callback()) {
+        if (is_in_callback_fast()) {
             return SERVAL_INVALID;
         }
         return serval_decoder_reset(handle_, epoch);
@@ -562,7 +562,7 @@ public:
     [[nodiscard]] Status add_source(uint64_t seq,
                                     std::span<const uint8_t> payload,
                                     Priority priority = SERVAL_HIGH) noexcept {
-        if (is_in_callback()) {
+        if (is_in_callback_fast()) {
             return SERVAL_INVALID;
         }
         ActiveGuard guard(this);
@@ -570,7 +570,7 @@ public:
     }
 
     [[nodiscard]] Status add_repair(std::span<const uint8_t> wire) noexcept {
-        if (is_in_callback()) {
+        if (is_in_callback_fast()) {
             return SERVAL_INVALID;
         }
         ActiveGuard guard(this);
@@ -637,7 +637,7 @@ public:
     }
 
     [[nodiscard]] Status flush() noexcept {
-        if (is_in_callback()) {
+        if (is_in_callback_fast()) {
             return SERVAL_INVALID;
         }
         ActiveGuard guard(this);
@@ -666,8 +666,22 @@ private:
         }
     };
 
-    [[nodiscard]] bool is_in_callback() const noexcept {
+    [[nodiscard]] bool is_in_callback_fast() const noexcept {
         return arena_.in_callback() || active_depth_ > 0u;
+    }
+
+    [[nodiscard]] bool is_in_callback() const noexcept {
+        if (is_in_callback_fast()) {
+            return true;
+        }
+        if (handle_ != nullptr && arena_.data() == nullptr) {
+            // Borrowed workspace: query C core authoritative `dec->in_callback` flag without
+            // mutating state or allocating so direct C calls via `dec.raw()` are also guarded.
+            size_t probe_consumed = 0u;
+            return serval_decoder_add_repair_batch(
+                       handle_, nullptr, 0u, nullptr, &probe_consumed) == SERVAL_INVALID;
+        }
+        return false;
     }
 
     detail::AlignedArena arena_{};
