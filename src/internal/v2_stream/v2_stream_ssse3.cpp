@@ -160,6 +160,22 @@ void stream_uep_dot_gf32_1dst_ssse3(uint8_t* dst, const uint8_t* const* srcs, co
     impl_stream_uep_dot_gf32_1dst<Ssse3NibbleOps>(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
 }
 
+void stream_deinterleave2_ssse3(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
+                                const uint8_t* SERVAL_RESTRICT src, size_t n_pairs) noexcept {
+    const __m128i shuf = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    size_t k = 0u;
+    for (; k + 16u <= n_pairs; k += 16u) {
+        const __m128i s0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2u * k)), shuf);
+        const __m128i s1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2u * k + 16u)), shuf);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + k), _mm_unpacklo_epi64(s0, s1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p1 + k), _mm_unpackhi_epi64(s0, s1));
+    }
+    for (; k < n_pairs; ++k) {
+        p0[k] = src[2u * k];
+        p1[k] = src[2u * k + 1u];
+    }
+}
+
 }  // namespace serval::v2::stream
 
 #endif

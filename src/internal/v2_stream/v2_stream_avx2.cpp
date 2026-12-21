@@ -177,6 +177,34 @@ void stream_uep_dot_gf32_1dst_avx2(uint8_t* dst, const uint8_t* const* srcs, con
     impl_stream_uep_dot_gf32_1dst<Avx2NibbleOps>(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
 }
 
+void stream_deinterleave2_avx2(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
+                               const uint8_t* SERVAL_RESTRICT src, size_t n_pairs) noexcept {
+    const __m256i shuf = _mm256_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    size_t k = 0u;
+    for (; k + 32u <= n_pairs; k += 32u) {
+        const __m256i s0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 2u * k)), shuf);
+        const __m256i s1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 2u * k + 32u)), shuf);
+        const __m256i ev = _mm256_permute4x64_epi64(_mm256_unpacklo_epi64(s0, s1), 0xD8);
+        const __m256i od = _mm256_permute4x64_epi64(_mm256_unpackhi_epi64(s0, s1), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + k), ev);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + k), od);
+    }
+    if (k + 16u <= n_pairs) {
+        const __m256i s0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 2u * k)), shuf);
+        const __m128i lo = _mm256_castsi256_si128(s0);
+        const __m128i hi = _mm256_extracti128_si256(s0, 1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + k), _mm_unpacklo_epi64(lo, hi));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p1 + k), _mm_unpackhi_epi64(lo, hi));
+        k += 16u;
+    }
+    for (; k < n_pairs; ++k) {
+        p0[k] = src[2u * k];
+        p1[k] = src[2u * k + 1u];
+    }
+}
+
 }  // namespace serval::v2::stream
 
 #endif

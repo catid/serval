@@ -113,7 +113,8 @@ void uep_encoder_destroy(UepEncoder* enc) noexcept;
                                                      uint64_t seq,
                                                      serval_uep_tier_t tier,
                                                      const uint8_t* data,
-                                                     size_t data_bytes) noexcept;
+                                                     size_t data_bytes,
+                                                     bool skip_overlap_check = false) noexcept;
 
 [[nodiscard]] serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
                                                       uint64_t repair_ord,
@@ -155,7 +156,8 @@ void uep_decoder_destroy(UepDecoder* dec) noexcept;
                                                        const serval_request_t* req,
                                                        uint8_t* out_wire,
                                                        size_t out_cap,
-                                                       size_t* out_written) noexcept;
+                                                       size_t* out_written,
+                                                       bool skip_overlap_check = false) noexcept;
 
 [[nodiscard]] uint64_t uep_encoder_source_count(const UepEncoder* enc) noexcept;
 

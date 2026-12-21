@@ -1019,6 +1019,118 @@ inline void ssse3_matmul_gf8_run_panel(uint8_t* const* dsts,
     }
 }
 
+SERVAL_NOINLINE void ssse3_matmul_gf8_m1(uint8_t* SERVAL_RESTRICT dst_base,
+                                         const uint8_t* const* srcs,
+                                         uint32_t num_src,
+                                         const uint8_t* coeffs,
+                                         size_t byte_begin,
+                                         size_t byte_end,
+                                         bool accumulate) noexcept {
+    constexpr size_t kTile = 2048u;
+    const NibblePair* tbl_base = kNibbleTbl.entry;
+    const __m128i mask_0f = _mm_set1_epi8(0x0F);
+    for (size_t sb = byte_begin; sb < byte_end;) {
+        const size_t len = min_sz(kTile, byte_end - sb);
+        uint8_t* const dp = dst_base + sb;
+        bool wrote = accumulate;
+        for (uint32_t j = 0u; j < num_src; ++j) {
+            const uint8_t c = coeffs[j];
+            if (c == 0u) continue;
+            const uint8_t* const sp = srcs[j] + sb;
+            size_t pos = 0u;
+            if (c == 1u) {
+                if (!wrote) {
+                    std::memcpy(dp, sp, len);
+                } else {
+                    for (; pos + 32u <= len; pos += 32u) {
+                        const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos));
+                        const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos + 16u));
+                        const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + pos));
+                        const __m128i d1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + pos + 16u));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos), _mm_xor_si128(d0, x0));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos + 16u), _mm_xor_si128(d1, x1));
+                    }
+                    for (; pos + 16u <= len; pos += 16u) {
+                        const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos));
+                        const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + pos));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos), _mm_xor_si128(d0, x0));
+                    }
+                    for (; pos < len; ++pos) dp[pos] ^= sp[pos];
+                }
+                wrote = true;
+                continue;
+            }
+            const NibblePair* entry = &tbl_base[c];
+            SSSE3_PIN_PTR(entry);
+            const __m128i lo_tbl = load_16b_aligned(entry->lo);
+            const __m128i hi_tbl = load_16b_aligned(entry->hi);
+            if (!wrote) {
+                for (; pos + 32u <= len; pos += 32u) {
+                    const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos));
+                    const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos + 16u));
+                    const __m128i lo0 = _mm_and_si128(x0, mask_0f);
+                    const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(x0, 4), mask_0f);
+                    const __m128i lo1 = _mm_and_si128(x1, mask_0f);
+                    const __m128i hi1 = _mm_and_si128(_mm_srli_epi16(x1, 4), mask_0f);
+                    const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, lo0),
+                                                     _mm_shuffle_epi8(hi_tbl, hi0));
+                    const __m128i p1 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, lo1),
+                                                     _mm_shuffle_epi8(hi_tbl, hi1));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos), p0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos + 16u), p1);
+                }
+                for (; pos + 16u <= len; pos += 16u) {
+                    const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos));
+                    const __m128i lo0 = _mm_and_si128(x0, mask_0f);
+                    const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(x0, 4), mask_0f);
+                    const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, lo0),
+                                                     _mm_shuffle_epi8(hi_tbl, hi0));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos), p0);
+                }
+                for (; pos < len; ++pos) {
+                    const uint8_t x = sp[pos];
+                    dp[pos] = static_cast<uint8_t>(entry->lo[x & 0x0Fu] ^ entry->hi[x >> 4u]);
+                }
+                wrote = true;
+            } else {
+                for (; pos + 32u <= len; pos += 32u) {
+                    const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos));
+                    const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos + 16u));
+                    const __m128i lo0 = _mm_and_si128(x0, mask_0f);
+                    const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(x0, 4), mask_0f);
+                    const __m128i lo1 = _mm_and_si128(x1, mask_0f);
+                    const __m128i hi1 = _mm_and_si128(_mm_srli_epi16(x1, 4), mask_0f);
+                    const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, lo0),
+                                                     _mm_shuffle_epi8(hi_tbl, hi0));
+                    const __m128i p1 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, lo1),
+                                                     _mm_shuffle_epi8(hi_tbl, hi1));
+                    const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + pos));
+                    const __m128i d1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + pos + 16u));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos), _mm_xor_si128(d0, p0));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos + 16u), _mm_xor_si128(d1, p1));
+                }
+                for (; pos + 16u <= len; pos += 16u) {
+                    const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos));
+                    const __m128i lo0 = _mm_and_si128(x0, mask_0f);
+                    const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(x0, 4), mask_0f);
+                    const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, lo0),
+                                                     _mm_shuffle_epi8(hi_tbl, hi0));
+                    const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + pos));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos), _mm_xor_si128(d0, p0));
+                }
+                for (; pos < len; ++pos) {
+                    const uint8_t x = sp[pos];
+                    dp[pos] = static_cast<uint8_t>(dp[pos] ^ entry->lo[x & 0x0Fu] ^ entry->hi[x >> 4u]);
+                }
+            }
+        }
+        if (!wrote) {
+            std::memset(dp, 0, len);
+        }
+        sb += len;
+    }
+}
+
 void ssse3_matmul_gf8(uint8_t* const* dsts,
                       uint32_t num_dst,
                       const uint8_t* const* srcs,
@@ -1035,6 +1147,10 @@ void ssse3_matmul_gf8(uint8_t* const* dsts,
                 std::memset(dsts[r] + byte_begin, 0, nbytes);
             }
         }
+        return;
+    }
+    if (num_dst == 1u) {
+        ssse3_matmul_gf8_m1(dsts[0], srcs, num_src, mat_row_major, byte_begin, byte_end, accumulate);
         return;
     }
     constexpr size_t kL2Slab = 4096u;

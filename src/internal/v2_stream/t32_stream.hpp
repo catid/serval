@@ -87,7 +87,8 @@ void t32_encoder_destroy(T32Encoder* enc) noexcept;
 [[nodiscard]] serval_status_t t32_encoder_emit_next_repair(T32Encoder* enc,
                                                            uint8_t* out_wire,
                                                            size_t out_cap,
-                                                           size_t* out_written) noexcept;
+                                                           size_t* out_written,
+                                                           bool skip_overlap_check = false) noexcept;
 
 [[nodiscard]] uint64_t t32_encoder_source_count(const T32Encoder* enc) noexcept;
 
@@ -128,7 +129,8 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
 [[nodiscard]] serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
                                                           uint64_t newest_seq,
                                                           const uint8_t* wire_data,
-                                                          size_t wire_bytes) noexcept;
+                                                          size_t wire_bytes,
+                                                          bool skip_overlap_check = false) noexcept;
 
 [[nodiscard]] serval_status_t t32_decoder_peek_recovered(const T32Decoder* dec,
                                                          serval_packet_t* out_pkt) noexcept;

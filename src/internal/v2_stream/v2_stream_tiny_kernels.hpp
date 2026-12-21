@@ -149,4 +149,18 @@ SERVAL_V2_DECLARE_UEP_SR_LEAVES(scalar)
 #undef SERVAL_V2_DECLARE_UEP_SR_LEAVES
 #undef SERVAL_V2_DECLARE_STREAM_LEAVES
 
+
+#if defined(SERVAL_HAS_SSSE3_KERNELS)
+void stream_deinterleave2_ssse3(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
+                                const uint8_t* SERVAL_RESTRICT src, size_t n_pairs) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX2_KERNELS)
+void stream_deinterleave2_avx2(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
+                               const uint8_t* SERVAL_RESTRICT src, size_t n_pairs) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX512_KERNELS)
+void stream_deinterleave2_avx512(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
+                                 const uint8_t* SERVAL_RESTRICT src, size_t n_pairs) noexcept;
+#endif
+
 }  // namespace serval::v2::stream

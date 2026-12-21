@@ -1288,6 +1288,138 @@ inline void avx2_matmul_gf8_run_panel(uint8_t* const* dsts,
     avx2_matmul_gf8_tile<Rows>(dp, asp, mc, ac, len, acc_this);
 }
 
+SERVAL_NOINLINE void avx2_matmul_gf8_m1(uint8_t* SERVAL_RESTRICT dst_base,
+                                        const uint8_t* const* srcs,
+                                        uint32_t num_src,
+                                        const uint8_t* coeffs,
+                                        size_t byte_begin,
+                                        size_t byte_end,
+                                        bool accumulate) noexcept {
+    constexpr size_t kTile = 2048u;
+    const NibblePair* tbl_base = kNibbleTbl.entry;
+    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+    const __m128i mask_0f_128 = _mm_set1_epi8(0x0F);
+    for (size_t sb = byte_begin; sb < byte_end;) {
+        const size_t len = min_sz(kTile, byte_end - sb);
+        uint8_t* const dp = dst_base + sb;
+        bool wrote = accumulate;
+        for (uint32_t j = 0u; j < num_src; ++j) {
+            const uint8_t c = coeffs[j];
+            if (c == 0u) continue;
+            const uint8_t* const sp = srcs[j] + sb;
+            size_t pos = 0u;
+            if (c == 1u) {
+                if (!wrote) {
+                    std::memcpy(dp, sp, len);
+                } else {
+                    for (; pos + 64u <= len; pos += 64u) {
+                        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+                        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos + 32u));
+                        const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + pos));
+                        const __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + pos + 32u));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), _mm256_xor_si256(d0, x0));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos + 32u), _mm256_xor_si256(d1, x1));
+                    }
+                    for (; pos + 32u <= len; pos += 32u) {
+                        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+                        const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + pos));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), _mm256_xor_si256(d0, x0));
+                    }
+                    for (; pos < len; ++pos) dp[pos] ^= sp[pos];
+                }
+                wrote = true;
+                continue;
+            }
+            const NibblePair* entry = &tbl_base[c];
+            AVX2_PIN_PTR(entry);
+            const __m256i lo_tbl = _mm256_broadcastsi128_si256(load_16b_aligned(entry->lo));
+            const __m256i hi_tbl = _mm256_broadcastsi128_si256(load_16b_aligned(entry->hi));
+            if (!wrote) {
+                for (; pos + 64u <= len; pos += 64u) {
+                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+                    const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos + 32u));
+                    const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
+                    const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                    const __m256i lo1 = _mm256_and_si256(x1, mask_0f);
+                    const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+                    const __m256i p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_tbl, lo0),
+                                                        _mm256_shuffle_epi8(hi_tbl, hi0));
+                    const __m256i p1 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_tbl, lo1),
+                                                        _mm256_shuffle_epi8(hi_tbl, hi1));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), p0);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos + 32u), p1);
+                }
+                for (; pos + 32u <= len; pos += 32u) {
+                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+                    const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
+                    const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                    const __m256i p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_tbl, lo0),
+                                                        _mm256_shuffle_epi8(hi_tbl, hi0));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), p0);
+                }
+                if (len - pos >= 16u) {
+                    const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos));
+                    const __m128i lo0 = _mm_and_si128(x0, mask_0f_128);
+                    const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(x0, 4), mask_0f_128);
+                    const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(_mm256_castsi256_si128(lo_tbl), lo0),
+                                                     _mm_shuffle_epi8(_mm256_castsi256_si128(hi_tbl), hi0));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos), p0);
+                    pos += 16u;
+                }
+                for (; pos < len; ++pos) {
+                    const uint8_t x = sp[pos];
+                    dp[pos] = static_cast<uint8_t>(entry->lo[x & 0x0Fu] ^ entry->hi[x >> 4u]);
+                }
+                wrote = true;
+            } else {
+                for (; pos + 64u <= len; pos += 64u) {
+                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+                    const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos + 32u));
+                    const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
+                    const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                    const __m256i lo1 = _mm256_and_si256(x1, mask_0f);
+                    const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+                    const __m256i p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_tbl, lo0),
+                                                        _mm256_shuffle_epi8(hi_tbl, hi0));
+                    const __m256i p1 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_tbl, lo1),
+                                                        _mm256_shuffle_epi8(hi_tbl, hi1));
+                    const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + pos));
+                    const __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + pos + 32u));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), _mm256_xor_si256(d0, p0));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos + 32u), _mm256_xor_si256(d1, p1));
+                }
+                for (; pos + 32u <= len; pos += 32u) {
+                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+                    const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
+                    const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                    const __m256i p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_tbl, lo0),
+                                                        _mm256_shuffle_epi8(hi_tbl, hi0));
+                    const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + pos));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), _mm256_xor_si256(d0, p0));
+                }
+                if (len - pos >= 16u) {
+                    const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + pos));
+                    const __m128i lo0 = _mm_and_si128(x0, mask_0f_128);
+                    const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(x0, 4), mask_0f_128);
+                    const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(_mm256_castsi256_si128(lo_tbl), lo0),
+                                                     _mm_shuffle_epi8(_mm256_castsi256_si128(hi_tbl), hi0));
+                    const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + pos));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + pos), _mm_xor_si128(d0, p0));
+                    pos += 16u;
+                }
+                for (; pos < len; ++pos) {
+                    const uint8_t x = sp[pos];
+                    dp[pos] = static_cast<uint8_t>(dp[pos] ^ entry->lo[x & 0x0Fu] ^ entry->hi[x >> 4u]);
+                }
+            }
+        }
+        if (!wrote) {
+            std::memset(dp, 0, len);
+        }
+        sb += len;
+    }
+}
+
 void avx2_matmul_gf8(uint8_t* const* dsts,
                      uint32_t num_dst,
                      const uint8_t* const* srcs,
@@ -1304,6 +1436,10 @@ void avx2_matmul_gf8(uint8_t* const* dsts,
                 std::memset(dsts[r] + byte_begin, 0, nbytes);
             }
         }
+        return;
+    }
+    if (num_dst == 1u) {
+        avx2_matmul_gf8_m1(dsts[0], srcs, num_src, mat_row_major, byte_begin, byte_end, accumulate);
         return;
     }
     constexpr size_t kSlab = 512u;

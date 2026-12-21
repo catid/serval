@@ -199,6 +199,42 @@ void stream_uep_dot_gf32_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs, c
     impl_stream_uep_dot_gf32_1dst<Avx512NibbleOps>(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
 }
 
+void stream_deinterleave2_avx512(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
+                                 const uint8_t* SERVAL_RESTRICT src, size_t n_pairs) noexcept {
+    const __m128i sh16 = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    const __m512i shuf = _mm512_broadcast_i32x4(sh16);
+    const __m512i idx_ev = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m512i idx_od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+    size_t k = 0u;
+    for (; k + 64u <= n_pairs; k += 64u) {
+        const __m512i s0 = _mm512_shuffle_epi8(_mm512_loadu_si512(src + 2u * k), shuf);
+        const __m512i s1 = _mm512_shuffle_epi8(_mm512_loadu_si512(src + 2u * k + 64u), shuf);
+        _mm512_storeu_si512(p0 + k, _mm512_permutex2var_epi64(s0, idx_ev, s1));
+        _mm512_storeu_si512(p1 + k, _mm512_permutex2var_epi64(s0, idx_od, s1));
+    }
+    if (k + 32u <= n_pairs) {
+        const __m512i s0 = _mm512_shuffle_epi8(_mm512_loadu_si512(src + 2u * k), shuf);
+        const __m512i ev = _mm512_permutexvar_epi64(idx_ev, s0);
+        const __m512i od = _mm512_permutexvar_epi64(idx_od, s0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + k), _mm512_castsi512_si256(ev));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + k), _mm512_castsi512_si256(od));
+        k += 32u;
+    }
+    if (k + 16u <= n_pairs) {
+        const __m256i sh256 = _mm512_castsi512_si256(shuf);
+        const __m256i s0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 2u * k)), sh256);
+        const __m128i lo = _mm256_castsi256_si128(s0);
+        const __m128i hi = _mm256_extracti128_si256(s0, 1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + k), _mm_unpacklo_epi64(lo, hi));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p1 + k), _mm_unpackhi_epi64(lo, hi));
+        k += 16u;
+    }
+    for (; k < n_pairs; ++k) {
+        p0[k] = src[2u * k];
+        p1[k] = src[2u * k + 1u];
+    }
+}
+
 }  // namespace serval::v2::stream
 
 #endif

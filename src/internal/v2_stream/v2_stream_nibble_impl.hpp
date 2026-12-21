@@ -740,9 +740,11 @@ static inline void impl_tiny_dot_gf32_64b(uint8_t* dst, const uint8_t* const* sr
         if (!accumulate) nibble_zero64<Ops>(dst);
         return;
     }
-    if (cnt == 1u) {
-        impl_tiny_scale_gf32_64b<Ops>(dst, srcs[0], coeffs[0], accumulate);
-        return;
+    if constexpr (Ops::kLargeRegFile || Ops::kLanes16 > 1u) {
+        if (cnt == 1u) {
+            impl_tiny_scale_gf32_64b<Ops>(dst, srcs[0], coeffs[0], accumulate);
+            return;
+        }
     }
     using V = typename Ops::Vec;
     V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
