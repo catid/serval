@@ -551,7 +551,7 @@ SERVAL_NOINLINE void pack_tiered_logical_to_slot(UepFieldKind fk,
                                  const uint8_t* payload,
                                  uint16_t payload_len,
                                  uint16_t& out_qwire,
-                                 serval::IsaLevel isa = serval::IsaLevel::Scalar) noexcept {
+                                 serval::IsaLevel isa) noexcept {
     const uint16_t actual_len = static_cast<uint16_t>(1u + payload_len);
     const size_t total_logical = 2u + static_cast<size_t>(actual_len);
     if (fk == UepFieldKind::Gf32) {
@@ -4536,7 +4536,7 @@ serval_status_t uep_decoder_add_source(UepDecoder* dec,
         uint16_t tmp_qw = 0u;
         pack_tiered_logical_to_slot(
             dec->layout.fk, dec->work_planar, dec->layout.plane_stride,
-            dec->work_prev_qsimd, tier, data, static_cast<uint16_t>(data_bytes), tmp_qw);
+            dec->work_prev_qsimd, tier, data, static_cast<uint16_t>(data_bytes), tmp_qw, dec->kt->isa);
         const uint16_t eqs = dec->ring_qsimd[existing_slot];
         const uint8_t* eslot =
             dec->ring_planar + static_cast<size_t>(existing_slot) * dec->layout.slot_bytes;
@@ -4589,7 +4589,7 @@ serval_status_t uep_decoder_add_source(UepDecoder* dec,
     uint16_t qw = 0u;
     pack_tiered_logical_to_slot(
         dec->layout.fk, dst_pl, dec->layout.plane_stride, dec->ring_qsimd[sl],
-        tier, data, static_cast<uint16_t>(data_bytes), qw);
+        tier, data, static_cast<uint16_t>(data_bytes), qw, dec->kt->isa);
     dec->ring_seq[sl] = seq;
     dec->ring_qwire[sl] = qw;
     dec->ring_actual_len[sl] = static_cast<uint16_t>(1u + data_bytes);

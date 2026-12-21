@@ -899,6 +899,84 @@ void test_r2_audit_regressions() {
         std::free(dbuf);
     }
 
+    // 1b. Opus-5.6 regression: m2_decoder_flush_horizon projects expired unknowns (< high_end - (W + reorder))
+    //     when high_end < ring_cap and immediately replays capacity-deferred repairs into the freed pivot slots!
+    {
+        TestStreamSetup opts;
+        test_setup_default(&opts);
+        opts.window_packets = 64u;
+        opts.max_packet_bytes = 68u;
+        opts.fixed_size = 1u;
+        opts.max_active_erasures = 2u;
+        opts.pending_repairs = 8u;
+        opts.reorder_packets = 4u;
+
+        size_t ews = 0u, dws = 0u, max_rep = 0u;
+        CHECK(test_enc_ws_bytes(&opts, &ews) == SERVAL_OK);
+        CHECK(test_dec_ws_bytes(&opts, &dws) == SERVAL_OK);
+        CHECK(test_rep_max_bytes(&opts, &max_rep) == SERVAL_OK);
+        void* ebuf = alloc_aligned64(ews);
+        void* dbuf = alloc_aligned64(dws);
+        serval_encoder_t* enc = nullptr;
+        serval_decoder_t* dec = nullptr;
+        CHECK(test_enc_create(&opts, ebuf, ews, &enc) == SERVAL_OK);
+        CHECK(test_dec_create(&opts, dbuf, dws, &dec) == SERVAL_OK);
+
+        uint8_t src[72][68]{};
+        uint8_t rep0[128]{}, rep1[128]{}, rep67a[128]{}, rep67b[128]{};
+        serval_frame_t f0{}, f1{}, f67a{}, f67b{};
+        for (uint64_t s = 0u; s < 71u; ++s) {
+            for (size_t i = 0u; i < 68u; ++i) {
+                src[s][i] = static_cast<uint8_t>((s * 41u + i * 19u + 7u) & 0xFFu);
+            }
+            CHECK(serval_encoder_add_source(enc, src[s], 68u, SERVAL_HIGH, nullptr) == SERVAL_OK);
+            if (s == 2u) {
+                CHECK(serval_encoder_emit_repair(enc, tmp_req(serval_request_t{SERVAL_NORMAL, 0u, 0u}), rep0, sizeof(rep0), &f0) == SERVAL_OK);
+                CHECK(serval_encoder_emit_repair(enc, tmp_req(serval_request_t{SERVAL_NORMAL, 0u, 0u}), rep1, sizeof(rep1), &f1) == SERVAL_OK);
+            } else if (s == 66u) {
+                CHECK(serval_encoder_emit_repair(enc, tmp_req(serval_request_t{SERVAL_TAIL, 0u, 0u}), rep67a, sizeof(rep67a), &f67a) == SERVAL_OK);
+                CHECK(serval_encoder_emit_repair(enc, tmp_req(serval_request_t{SERVAL_TAIL, 0u, 0u}), rep67b, sizeof(rep67b), &f67b) == SERVAL_OK);
+            }
+        }
+        // Drop {0, 1, 2} so rep0 & rep1 occupy 2/2 pivot slots & 3/4 variable slots (u_cap=2, v_max=4).
+        CHECK(serval_decoder_add_repair(dec, rep0, f0.bytes) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec, rep1, f1.bytes) == SERVAL_OK);
+        // Feed sources 3..64 (dropping {65, 66}); high_end=65.
+        for (uint64_t s = 3u; s <= 64u; ++s) {
+            CHECK(serval_decoder_add_source(dec, s, src[s], 68u, SERVAL_HIGH) == SERVAL_OK);
+        }
+        // Feed rep67a & rep67b (end=67 > high_end=65, missing {65, 66}): {0,1,2} are not yet expired
+        // (67 <= W+reorder=68), so 3 + 2 > v_max=4 triggers capacity deferral (valid == 1u)!
+        CHECK(serval_decoder_add_repair(dec, rep67a, f67a.bytes) == SERVAL_DEFERRED);
+        CHECK(serval_decoder_add_repair(dec, rep67b, f67b.bytes) == SERVAL_DEFERRED);
+        // Advance sources 67..70 (high_end=71 < ring_cap=128): add_source does not ring-evict {0,1,2},
+        // so rep67a/b remain capacity-deferred until flush projects expired vars < 71 - 68 = 3!
+        for (uint64_t s = 67u; s <= 70u; ++s) {
+            CHECK(serval_decoder_add_source(dec, s, src[s], 68u, SERVAL_HIGH) == SERVAL_OK);
+        }
+        serval_stats_t pre_st{};
+        CHECK(serval_decoder_stats(dec, &pre_st) == SERVAL_OK && pre_st.deferred == 2u && pre_st.recovered == 0u);
+        const serval_status_t fl_st = serval_decoder_flush(dec);
+        CHECK(fl_st == SERVAL_OK || fl_st == SERVAL_DRAIN);
+        uint8_t out[68]{};
+        serval_packet_t pkt{};
+        bool got65 = false, got66 = false;
+        for (int tries = 0; tries < 4; ++tries) {
+            while (serval_decoder_pop_recovered(dec, out, sizeof(out), &pkt) == SERVAL_OK) {
+                if (pkt.seq == 65u) { CHECK(pkt.bytes == 68u && std::memcmp(out, src[65], 68u) == 0); got65 = true; }
+                if (pkt.seq == 66u) { CHECK(pkt.bytes == 68u && std::memcmp(out, src[66], 68u) == 0); got66 = true; }
+            }
+            if (got65 && got66) break;
+            (void)serval_decoder_flush(dec);
+        }
+        CHECK(got65 && got66);
+
+        serval_encoder_destroy(enc);
+        serval_decoder_destroy(dec);
+        std::free(ebuf);
+        std::free(dbuf);
+    }
+
     // 2. P1-B1 (General cauchy_next reset per endpoint), P0-B2 (FIXED_PADDED padding validation), & P1-03 (General tail sizing non-sticky)
     {
         TestStreamSetup opts;

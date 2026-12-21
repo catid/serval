@@ -6053,10 +6053,24 @@ serval_status_t m2_decoder_flush_horizon(M2Decoder* dec) noexcept {
     if (fst != SERVAL_STATUS_OK) {
         return fst;
     }
+    if (dec->delivery_count > 0u && dec->deferred_count > 0u) {
+        dec->deferred_replay_pending = true;
+    }
     if (dec->delivery_count == 0u && dec->has_any_event && dec->active_vars > 0u) {
         const uint64_t w_span = static_cast<uint64_t>(dec->r4.w) + dec->opts.reorder_capacity;
         if (dec->high_end > w_span) {
-            (void)project_expired_below(dec, dec->high_end - w_span);
+            const uint32_t projected = project_expired_below(dec, dec->high_end - w_span);
+            if (projected > 0u && dec->deferred_count > 0u) {
+                if (dec->delivery_count == 0u) {
+                    const serval_status_t rst = replay_deferred_repairs(dec, 0u, false);
+                    if (rst != SERVAL_STATUS_OK) {
+                        return rst;
+                    }
+                }
+                if (dec->delivery_count > 0u && dec->deferred_count > 0u) {
+                    dec->deferred_replay_pending = true;
+                }
+            }
         }
     }
     return SERVAL_STATUS_OK;
