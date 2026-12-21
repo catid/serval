@@ -694,24 +694,26 @@ static SERVAL_FORCE_INLINE void gf32_mac_acc4_strided_narrow(
 #if defined(__GNUC__) || defined(__clang__)
     asm volatile("" : "+r"(sp), "+r"(twp));
 #endif
-    // 3-phase register-tight schedule for 16-reg x86 (<= 13/16 live XMM/YMM regs, 6 loads, 0 spills @ -O2/-O3!):
+    // 3-phase 4-load register-tight schedule for 16-reg x86 (<= 14/16 live XMM/YMM regs, 4 loads, 0 spills):
+    V u0 = Ops::loadu(sp);
+    V u1 = Ops::loadu(sp + s2);
     {
-        const V v0 = Ops::loadu(sp);
-        const V v1 = Ops::loadu(sp + s2);
-        V m = Ops::mul_split(Ops::split(v0), lut_streamed_of<Ops>(twp->k[0]));
-        const V p0 = Ops::madd_split(m, Ops::split(v1), lut_streamed_of<Ops>(twp->k[1]));
+        V m = Ops::mul_split(Ops::split(u0), lut_streamed_of<Ops>(twp->k[0]));
+        const V p0 = Ops::madd_split(m, Ops::split(u1), lut_streamed_of<Ops>(twp->k[1]));
         y0 = Ops::vxor(y0, p0);
         y2 = Ops::vxor(y2, p0);
-        const V p1 = Ops::madd_split(m, Ops::split(Ops::vxor(v0, v1)), lut_streamed_of<Ops>(twp->k[2]));
+        const V p1 = Ops::madd_split(m, Ops::split(Ops::vxor(u0, u1)), lut_streamed_of<Ops>(twp->k[2]));
         y1 = Ops::vxor(y1, p1);
         y3 = Ops::vxor(y3, p1);
     }
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-    asm volatile("" : "+x"(y0), "+x"(y1), "+x"(y2), "+x"(y3), "+r"(sp), "+r"(twp));
+    asm volatile("" : "+x"(y0), "+x"(y1), "+x"(y2), "+x"(y3), "+x"(u0), "+x"(u1), "+r"(sp), "+r"(twp));
 #endif
-    V v2 = Ops::loadu(sp + s1);
-    V v3 = Ops::loadu(sp + s3);
     {
+        const V v2 = Ops::loadu(sp + s1);
+        const V v3 = Ops::loadu(sp + s3);
+        u0 = Ops::vxor(u0, v2);
+        u1 = Ops::vxor(u1, v3);
         const V m = Ops::mul_split(Ops::split(v2), lut_streamed_of<Ops>(twp->k[3]));
         y0 = Ops::vxor(y0, m);
         y1 = Ops::vxor(y1, m);
@@ -719,11 +721,9 @@ static SERVAL_FORCE_INLINE void gf32_mac_acc4_strided_narrow(
         y1 = Ops::madd_split(y1, Ops::split(Ops::vxor(v2, v3)), lut_streamed_of<Ops>(twp->k[5]));
     }
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-    asm volatile("" : "+x"(y0), "+x"(y1), "+x"(v2), "+x"(v3), "+r"(sp), "+r"(twp));
+    asm volatile("" : "+x"(y0), "+x"(y1), "+x"(y2), "+x"(y3), "+x"(u0), "+x"(u1), "+r"(twp));
 #endif
     {
-        const V u0 = Ops::vxor(Ops::loadu(sp), v2);
-        const V u1 = Ops::vxor(Ops::loadu(sp + s2), v3);
         const V m = Ops::mul_split(Ops::split(u0), lut_streamed_of<Ops>(twp->k[6]));
         y2 = Ops::vxor(y2, m);
         y3 = Ops::vxor(y3, m);
@@ -2132,7 +2132,27 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
                 const uint8_t c3 = c8_vec[3];
                 const uint8_t c4 = c8_vec[4];
                 size_t off = 0u;
-                if constexpr (Ops::kW >= 32u) {
+                if constexpr (Ops::kLargeRegFile) {
+                    const auto lc3 = lut_of<Ops>(c3);
+                    const auto lc4 = lut_of<Ops>(c4);
+                    for (; off + Ops::kW <= sl_len; off += Ops::kW) {
+                        V f0 = Ops::loadu(p0 + off);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s1 + off)), lc1);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s2 + off)), lc2);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s3 + off)), lc3);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s4 + off)), lc4);
+                        Ops::storeu(fl_ptr + off, f0);
+                    }
+                    off = 0u;
+                    for (; off + Ops::kW <= sl_len; off += Ops::kW) {
+                        V f1 = Ops::loadu(p0h + off);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s1 + off)), lc1);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s2 + off)), lc2);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s3 + off)), lc3);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s4 + off)), lc4);
+                        Ops::storeu(fh_ptr + off, f1);
+                    }
+                } else if constexpr (Ops::kW >= 32u) {
                     const auto lc3 = lut_of<Ops>(c3);
                     for (; off + Ops::kW <= sl_len; off += Ops::kW) {
                         V f0 = Ops::loadu(p0 + off);
@@ -3587,9 +3607,9 @@ static SERVAL_NOINLINE void vec_mul_gf32_hoisted_range(
 }
 
 template <typename Ops>
-static SERVAL_NOINLINE void vec_mul_gf32_c32_slab(uint8_t* dp, const uint8_t* sp,
-                                         size_t q, size_t n, uint32_t c,
-                                         bool accumulate) noexcept {
+static SERVAL_FORCE_INLINE void vec_mul_gf32_c32_slab_impl(uint8_t* dp, const uint8_t* sp,
+                                                           size_t q, size_t n, uint32_t c,
+                                                           bool accumulate) noexcept {
     if (c == 0u) {
         if (!accumulate) {
             vec_zero_range<Ops>(dp, n);
@@ -3633,6 +3653,20 @@ static SERVAL_NOINLINE void vec_mul_gf32_c32_slab(uint8_t* dp, const uint8_t* sp
     } else {
         vec_mul_gf32_hoisted_range<Ops, false>(dp, sp, q, n, tw);
     }
+}
+
+template <typename Ops>
+static SERVAL_NOINLINE void vec_mul_gf32_c32_slab_noinline(uint8_t* dp, const uint8_t* sp,
+                                                           size_t q, size_t n, uint32_t c,
+                                                           bool accumulate) noexcept {
+    vec_mul_gf32_c32_slab_impl<Ops>(dp, sp, q, n, c, accumulate);
+}
+
+template <typename Ops>
+static inline void vec_mul_gf32_c32_slab(uint8_t* dp, const uint8_t* sp,
+                                         size_t q, size_t n, uint32_t c,
+                                         bool accumulate) noexcept {
+    vec_mul_gf32_c32_slab_noinline<Ops>(dp, sp, q, n, c, accumulate);
 }
 
 template <typename Ops>
@@ -3842,6 +3876,17 @@ static inline void impl_stream_dot_gf32_1dst(uint8_t* dst, const uint8_t* const*
 }
 
 template <typename Ops>
+static inline void vec_mul_gf32_c32_slab_mul_add(uint8_t* dp, const uint8_t* sp,
+                                                 size_t q, size_t n, uint32_t c,
+                                                 bool accumulate) noexcept {
+    if constexpr (Ops::kLargeRegFile) {
+        vec_mul_gf32_c32_slab_impl<Ops>(dp, sp, q, n, c, accumulate);
+    } else {
+        vec_mul_gf32_c32_slab_noinline<Ops>(dp, sp, q, n, c, accumulate);
+    }
+}
+
+template <typename Ops>
 static inline void impl_stream_mul_add_gf32_1src(uint8_t* const* dsts, uint32_t cnt,
                                                  const uint8_t* src, const uint32_t* coeffs,
                                                  size_t coded_bytes, bool accumulate) noexcept {
@@ -3859,7 +3904,7 @@ static inline void impl_stream_mul_add_gf32_1src(uint8_t* const* dsts, uint32_t 
                 if (k + 1u < cnt) {
                     Ops::prefetch_r(dsts[k + 1u] + sl);
                 }
-                vec_mul_gf32_c32_slab<Ops>(dsts[k] + sl, sp, q, sl_len, coeffs[k], accumulate);
+                vec_mul_gf32_c32_slab_mul_add<Ops>(dsts[k] + sl, sp, q, sl_len, coeffs[k], accumulate);
             }
         }
         return;

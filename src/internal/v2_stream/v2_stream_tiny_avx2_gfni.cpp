@@ -275,9 +275,14 @@ static consteval Gf8PowTbl make_gf8_pow_ce() noexcept {
 
 static constexpr Gf8PowTbl kGf8Pow = make_gf8_pow_ce();
 
-static inline uint8_t avx2_gfni_gf8_mul_rt(uint8_t a, uint8_t b) noexcept {
+static inline uint8_t avx2_gfni_gf8_mul_scalar(uint8_t a, uint8_t b) noexcept {
     if (a == 0u || b == 0u) return 0u;
     return kGf8Ce.exp[static_cast<uint32_t>(kGf8Ce.log[a]) + static_cast<uint32_t>(kGf8Ce.log[b])];
+}
+
+static inline uint8_t avx2_gfni_gf8_mul_rt(uint8_t a, uint8_t b) noexcept {
+    const __m128i va = _mm_cvtsi32_si128(static_cast<int>(a));
+    return static_cast<uint8_t>(_mm_cvtsi128_si32(gfmul128(va, bcast_mat128(b))));
 }
 
 static inline uint16_t avx2_gfni_gf16_mul_beta(uint16_t x) noexcept {
@@ -1027,14 +1032,14 @@ static SERVAL_NOINLINE void stream_m2_eval_cache_tail_scalar(
             uint8_t f0 = base_a[off];
             uint8_t f1 = base_a[half + off];
             for (uint32_t k = 1u; k < d_lim; ++k) {
-                f0 = static_cast<uint8_t>(f0 ^ avx2_gfni_gf8_mul_rt(base_a[static_cast<size_t>(k) * stride_bin + off], c8_vec[k]));
-                f1 = static_cast<uint8_t>(f1 ^ avx2_gfni_gf8_mul_rt(base_a[static_cast<size_t>(k) * stride_bin + half + off], c8_vec[k]));
+                f0 = static_cast<uint8_t>(f0 ^ avx2_gfni_gf8_mul_scalar(base_a[static_cast<size_t>(k) * stride_bin + off], c8_vec[k]));
+                f1 = static_cast<uint8_t>(f1 ^ avx2_gfni_gf8_mul_scalar(base_a[static_cast<size_t>(k) * stride_bin + half + off], c8_vec[k]));
             }
             const uint8_t b0 = static_cast<uint8_t>(w & 0xFFu);
             const uint8_t b1 = static_cast<uint8_t>(w >> 8u);
-            const uint8_t m = avx2_gfni_gf8_mul_rt(f0, b0);
-            a0 = static_cast<uint8_t>(a0 ^ m ^ avx2_gfni_gf8_mul_rt(f1, kAlpha.a20[b1]));
-            a1 = static_cast<uint8_t>(a1 ^ m ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(f0 ^ f1), static_cast<uint8_t>(b0 ^ b1)));
+            const uint8_t m = avx2_gfni_gf8_mul_scalar(f0, b0);
+            a0 = static_cast<uint8_t>(a0 ^ m ^ avx2_gfni_gf8_mul_scalar(f1, kAlpha.a20[b1]));
+            a1 = static_cast<uint8_t>(a1 ^ m ^ avx2_gfni_gf8_mul_scalar(static_cast<uint8_t>(f0 ^ f1), static_cast<uint8_t>(b0 ^ b1)));
         }
         dst[off] = a0;
         dst_hi[off] = a1;
@@ -1701,7 +1706,7 @@ static SERVAL_NOINLINE void stream_r4_fold_class_gf8_generic_avx2_gfni(
             uint8_t fh = x[0];
             uint32_t hk = h;
             for (uint32_t k = 1u; k < d; ++k) {
-                fh = static_cast<uint8_t>(fh ^ ((hk == 0u) ? x[k] : avx2_gfni_gf8_mul_rt(x[k], rho_pows[hk])));
+                fh = static_cast<uint8_t>(fh ^ ((hk == 0u) ? x[k] : avx2_gfni_gf8_mul_scalar(x[k], rho_pows[hk])));
                 hk += h;
                 if (hk >= d) hk -= d;
             }
@@ -2001,7 +2006,7 @@ static SERVAL_NOINLINE void stream_m2_rebuild_chunk_generic_avx2_gfni(
         if (z1 != 0u) {
             uint8_t zp = 1u;
             for (uint32_t k = 1u; k < m_mom && k < 6u; ++k) {
-                zp = avx2_gfni_gf8_mul_rt(zp, z1);
+                zp = avx2_gfni_gf8_mul_scalar(zp, z1);
                 uint8_t* const mk_p = mom_base + static_cast<size_t>(k) * cache_stride;
                 const __m256i vz = bcast_mat256(zp);
                 size_t off = 0u;
@@ -2010,7 +2015,7 @@ static SERVAL_NOINLINE void stream_m2_rebuild_chunk_generic_avx2_gfni(
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(mk_p + off),
                         _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(mk_p + off)), gfmul256(s, vz)));
                 }
-                for (; off < coded_bytes; ++off) mk_p[off] ^= avx2_gfni_gf8_mul_rt(src[off], zp);
+                for (; off < coded_bytes; ++off) mk_p[off] ^= avx2_gfni_gf8_mul_scalar(src[off], zp);
             }
         }
     }
@@ -2111,14 +2116,14 @@ void stream_m2_rebuild_chunk_avx2_gfni(uint8_t* cache_base,
                     for (; off < strip_end; ++off) {
                         const size_t off_hi = half + off;
                         const uint8_t s0 = src[off], s1 = src[off_hi];
-                        const uint8_t mc = avx2_gfni_gf8_mul_rt(s0, b0);
-                        bin0[off] = static_cast<uint8_t>(bin0[off] ^ mc ^ avx2_gfni_gf8_mul_rt(s1, b1a));
-                        bin1[off] = static_cast<uint8_t>(bin1[off] ^ mc ^ avx2_gfni_gf8_mul_rt(static_cast<uint8_t>(s0 ^ s1), bs));
+                        const uint8_t mc = avx2_gfni_gf8_mul_scalar(s0, b0);
+                        bin0[off] = static_cast<uint8_t>(bin0[off] ^ mc ^ avx2_gfni_gf8_mul_scalar(s1, b1a));
+                        bin1[off] = static_cast<uint8_t>(bin1[off] ^ mc ^ avx2_gfni_gf8_mul_scalar(static_cast<uint8_t>(s0 ^ s1), bs));
                         m0[off] ^= s0; m0[off_hi] ^= s1;
                         if (z1 != 0u) {
-                            m1[off] ^= avx2_gfni_gf8_mul_rt(s0, z1); m1[off_hi] ^= avx2_gfni_gf8_mul_rt(s1, z1);
-                            m2[off] ^= avx2_gfni_gf8_mul_rt(s0, z2); m2[off_hi] ^= avx2_gfni_gf8_mul_rt(s1, z2);
-                            m3[off] ^= avx2_gfni_gf8_mul_rt(s0, z3); m3[off_hi] ^= avx2_gfni_gf8_mul_rt(s1, z3);
+                            m1[off] ^= avx2_gfni_gf8_mul_scalar(s0, z1); m1[off_hi] ^= avx2_gfni_gf8_mul_scalar(s1, z1);
+                            m2[off] ^= avx2_gfni_gf8_mul_scalar(s0, z2); m2[off_hi] ^= avx2_gfni_gf8_mul_scalar(s1, z2);
+                            m3[off] ^= avx2_gfni_gf8_mul_scalar(s0, z3); m3[off_hi] ^= avx2_gfni_gf8_mul_scalar(s1, z3);
                         }
                     }
                 }

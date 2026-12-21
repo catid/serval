@@ -43,7 +43,7 @@ struct Ssse3NibbleOps {
     }
     static SERVAL_FORCE_INLINE Lut load_lut_streamed(const uint8_t* lo, const uint8_t* hi) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+r"(lo), "+r"(hi));
+        asm("" : "+r"(lo), "+r"(hi));
 #endif
         return load_lut(lo, hi);
     }

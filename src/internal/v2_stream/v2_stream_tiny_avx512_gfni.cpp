@@ -288,8 +288,8 @@ static consteval Gf8PowTbl make_gf8_pow_ce() noexcept {
 static constexpr Gf8PowTbl kGf8Pow = make_gf8_pow_ce();
 
 static SERVAL_FORCE_INLINE uint8_t avx512_gfni_gf8_mul_rt(uint8_t a, uint8_t b) noexcept {
-    if (a == 0u || b == 0u) return 0u;
-    return kGf8Ce.exp[static_cast<uint32_t>(kGf8Ce.log[a]) + static_cast<uint32_t>(kGf8Ce.log[b])];
+    const __m128i va = _mm_cvtsi32_si128(static_cast<int>(a));
+    return static_cast<uint8_t>(_mm_cvtsi128_si32(gfmul128(va, bcast_mat128(b))));
 }
 
 static SERVAL_FORCE_INLINE uint16_t avx512_gfni_gf16_mul_beta(uint16_t x) noexcept {

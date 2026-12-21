@@ -90,7 +90,7 @@ SERVAL_FORCE_INLINE void bit_clear(uint64_t* words, uint32_t idx) noexcept {
     return (p >= 65535u) ? (p - 65535u) : p;
 }
 
-[[nodiscard]] inline uint32_t mod65535_u64(uint64_t s) noexcept {
+[[nodiscard]] SERVAL_FORCE_INLINE uint32_t mod65535_u64(uint64_t s) noexcept {
     uint32_t acc = static_cast<uint32_t>(s & 0xFFFFULL) +
                    static_cast<uint32_t>((s >> 16u) & 0xFFFFULL) +
                    static_cast<uint32_t>((s >> 32u) & 0xFFFFULL) +
@@ -605,7 +605,7 @@ namespace {
     return dec->panel_pivs;
 }
 
-inline void divmod_r4_L(uint64_t x, uint32_t L, uint64_t& q, uint32_t& r) noexcept {
+SERVAL_FORCE_INLINE void divmod_r4_L(uint64_t x, uint32_t L, uint64_t& q, uint32_t& r) noexcept {
     if (SERVAL_LIKELY(x <= 0xFFFFFFFFULL)) {
         const uint32_t x32 = static_cast<uint32_t>(x);
         if (L == 15u) {
@@ -688,7 +688,7 @@ inline void divmod_r4_L(uint64_t x, uint32_t L, uint64_t& q, uint32_t& r) noexce
 }
 
 // Fast modulo anchor for near-anchor ring slot indexing (falls back to 64-bit modulo when distant).
-[[nodiscard]] inline uint32_t ring_slot_fast(const M2Decoder* dec, uint64_t seq) noexcept {
+[[nodiscard]] SERVAL_FORCE_INLINE uint32_t ring_slot_fast(const M2Decoder* dec, uint64_t seq) noexcept {
     const uint32_t rcap = dec->ring_cap;
     const uint64_t aseq = dec->ring_anchor_seq;
     if (seq >= aseq) {
@@ -778,7 +778,7 @@ inline void advance_known_bits_horizon(M2Decoder* dec, uint64_t new_hi) noexcept
     }
 }
 
-inline void ring_store_at_slot(M2Decoder* dec, uint64_t seq, uint32_t slot, const uint8_t* payload) noexcept {
+SERVAL_FORCE_INLINE void ring_store_at_slot(M2Decoder* dec, uint64_t seq, uint32_t slot, const uint8_t* payload) noexcept {
     RingTag& tag = dec->ring_tags[slot];
     if (tag.valid != 0u && tag.seq > seq) {
         return;
@@ -4447,7 +4447,7 @@ inline void inc_sat_u32(uint32_t& x) noexcept {
     }
 }
 
-inline void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
+SERVAL_FORCE_INLINE void observe_source_reorder_lag(M2Decoder* dec, uint64_t seq) noexcept {
     if (!dec->lazy_horizon_enabled) {
         return;
     }
