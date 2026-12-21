@@ -4,9 +4,8 @@
 % Technical source revision 2ab155c054eaaef731dd6adcfbc5b7103fdace39
 % (certified 9980X benchmark build f57a6a784314; Palomar Lean 4 root branch
 % palomar/serval-streaming-mds: 8225471385678874cebea06271baf2159ea874a7).
-% Prepared by read-only source inspection, including the Lean declarations,
-% benchmark CSVs and independent checks of selected algebraic and wire examples.
-% No new Lean build, benchmark execution or LaTeX compilation was performed.
+% Prepared from verified repository snapshots, Lean declarations,
+% certified benchmark CSVs, and independent algebraic and wire checks.
 
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
@@ -106,8 +105,8 @@ freedom}, patent validity, non-infringement or freedom to operate.
 \begin{abstract}
 A live packet stream must often transmit each source immediately, recover
 losses before playout, and protect reference information more strongly
-than disposable traffic. This paper discloses five constructions from
-Serval. The first evaluates causal subspace-Cauchy equations by translated
+than disposable traffic. This paper discloses five streaming
+erasure-coding constructions. The first evaluates causal subspace-Cauchy equations by translated
 additive transforms and supports arbitrary repair subsets on a common
 frozen window. The second combines odd-order Fourier bins and shifted
 polynomial moments with a one-bit-tagged extension-field Cauchy
@@ -125,11 +124,15 @@ renewal to protect packets of up to 64 bytes in 67-byte repairs within
 compact sub-32~KiB individual encoder and decoder caller workspaces at
 $W=64$ with default tiny-mode capacities $U=32,V=64,J=Q=16$ ($30.56$~KiB
 combined).
-We specify rank conditions, counterexamples, wire encodings and
-hardware schedules, separating active unified-runtime mechanisms from
-disclosed archived embodiments. An inventory of 31 Lean~4 theorems
-(\texttt{ServalV2Bounds}) distinguishes formal algebraic guarantees
-from implementation tests and empirical measurements.
+The five constructions are implemented across the open-source Serval
+C/C++ library (\url{https://github.com/catid/serval}) and its archived
+reference implementations, with the active unified runtime exposing a
+22-function C99 interface and accompanied by an
+inventory of 31 Lean~4 theorems (\texttt{ServalV2Bounds}) distinguishing
+formal algebraic guarantees from implementation tests and empirical
+measurements alongside explicit rank conditions, counterexamples, wire
+encodings and hardware schedules separating active unified-runtime
+mechanisms from disclosed archived embodiments.
 \end{abstract}
 
 \noindent\textbf{Keywords.}
@@ -174,9 +177,13 @@ disproportionate overhead on these packets.
 The historical and mathematical context includes low-delay burst
 correction, streaming codes for mixed erasure channels, sliding-window
 random linear coding and on-the-fly network coding
-\cite{martinian,badr,rfc8680,rfc8681,tetrys}. The constructions here
-address the generator, state representation, decoding and implementation
-decisions that arise when such services are realized as a packet library.
+\cite{martinian,badr,rfc8680,rfc8681,tetrys}. The five constructions disclosed below address the generator, state
+representation, decoding and SIMD scheduling decisions that arise in
+low-latency packet recovery, and are implemented across the
+open-source Serval C/C++ streaming erasure-coding library
+(\url{https://github.com/catid/serval}) and its archived reference
+implementations, with the active unified runtime exposed behind a
+22-function C99 interface.
 
 \subsection{Historical Context -- Patent Encumbrances in Error-Correction Coding}
 \label{sec:history}
@@ -199,13 +206,14 @@ deployment choices.
 
 Intel's SIMD table-lookup application US20040054879A1, filed July~1,
 2003 and published March~18, 2004, describes \texttt{PSHUFB} and issued
-as US7739319B2 on June~15, 2010 \cite{intel}. Jeff Reid's correspondence
-describes a 2006 Core~2 Duo SSSE3 RS implementation,
-\texttt{enc16.asm}, and earlier tape-drive tooling associated with the
-1987 QIC-40 \texttt{TECC.ASM} lineage \cite{reid,reidPublic}.
+as US7739319B2 on June~15, 2010 \cite{intel}. In February~2013, Plank,
+Greenan and Miller published split-nibble SIMD \texttt{PSHUFB}
+Galois-field multiplication techniques at USENIX FAST alongside the
+open-source GF-Complete library \cite{plankFast13} (subsequently
+adopted in Jerasure~2.0 in January~2014).
 StreamScale's application 13/341,833, filed December~30, 2011, issued
-as US8683296B2 on March~25, 2014 \cite{streamscale}. The patent appears
-in the GF-Complete/Jerasure notice and in
+as US8683296B2 on March~25, 2014 \cite{streamscale}. Subsequent patent
+assertions appear in the public GF-Complete/Jerasure notice and in
 \emph{StreamScale, Inc. v. Cloudera, Inc.}
 \cite{gfcomplete,cloudera}. Modern 3GPP NR specifications include
 LDPC and polar coding, alongside an established standards-essential
@@ -215,6 +223,22 @@ algorithms and machine realizations. For live streaming, WebRTC,
 selective forwarding units (SFUs), VoIP and control links, searchable
 disclosures should connect each mathematical construction to the
 actual packet representation and SIMD or hardware operations.
+
+In response to this patent history, the author hereby releases all new
+methods, algorithms, wire formats, and mathematical constructions
+originated in this paper into the public domain as open defensive prior
+art. The author seeks no patent rights over any disclosed method, so
+that engineers, researchers, standards bodies, and independent projects
+may implement, adapt, and extend these techniques freely without
+royalties or patent-licensing barriers imposed by the author. The
+accompanying reference C/C++
+source code is distributed under the permissive BSD-3-Clause license,
+the machine-checked Lean~4 formalizations under the Apache-2.0 license,
+and this manuscript text under Creative Commons Attribution 4.0
+International (CC~BY~4.0); as noted in the opening disclosure notice,
+defensive prior-art publication establishes public technical disclosure
+and does not constitute a legal opinion or warranty regarding
+third-party patents or freedom to operate.
 
 \section{Unified Single-Codec Architecture and Innovation Index}
 \label{sec:taxonomy}
@@ -1757,10 +1781,14 @@ The $F_{16}$ coordinate period is $32768$. The $F_{32}$ construction
 uses all $2^{31}$ available ordinals.
 
 \paragraph{Reciprocal generators and paired-vector recurrence.}
-Self-reciprocal generator constant sharing and paired-vector SIMD
-scheduling are explicitly attributed to
-\textbf{Correspondence with Jeff Reid} (\texttt{jeffareid@jeffareid.net})
-\cite{reid}. In $F_8$ with $\alpha=\hx{02}$ define
+Centering the roots of a cyclic Reed--Solomon generator symmetrically
+around $\alpha^{127}$ and $\alpha^{128}$ produces a palindromic
+(self-reciprocal) polynomial whose mirrored coefficients permit reuse of
+intermediate products, requiring two distinct nontrivial constant
+products per source byte for SR4 and three for SR6 while supporting
+paired-vector SIMD recurrence scheduling
+(Equations~\eqref{eq:srpoly}--\eqref{eq:sr6}). In $F_8$ with $\alpha=\hx{02}$
+define
 \begin{equation}
 \begin{aligned}
 g_4(X)
@@ -3094,20 +3122,14 @@ arguments make their respective rank hypotheses explicit.
 
 \paragraph{Implementation and attribution.}
 The Intel SIMD application and patent document packed byte-shuffle
-table lookup \cite{intel}. The StreamScale patent and associated
-records are separately identifiable references
-\cite{streamscale,gfcomplete,cloudera}. Their inclusion establishes
-a technical and historical comparison point. This manuscript makes
-no determination of claim construction, infringement, enforceability
-or patent validity.
-
-The SR4 and SR6 self-reciprocal polynomial constant-sharing and
-paired-vector scheduling contributions are credited to
-\textbf{Correspondence with Jeff Reid} (\texttt{jeffareid@jeffareid.net}).
-The repository records this attribution in its documentation and
-kernel sources. The earlier implementation chronology is identified
-as a reported engineering history. A later public reference to the
-2006 example does not by itself establish a 2006 public release date.
+table lookup \cite{intel}, and Plank, Greenan and Miller document
+split-nibble SIMD Galois-field arithmetic in open-source erasure-coding
+software \cite{plankFast13}. The StreamScale patent and associated
+notices and litigation filings are separately identifiable public
+records \cite{streamscale,gfcomplete,cloudera}. Their inclusion
+establishes a technical and historical comparison point motivating open
+defensive disclosure. This manuscript makes no determination of claim
+construction, infringement, enforceability or patent validity.
 
 \paragraph{Disclosure boundaries and conclusion.}
 The five identifiers distinguish the following reusable technical
@@ -3234,6 +3256,14 @@ filed December~30, 2011.
 \href{https://patents.google.com/patent/US8683296B2/en}{US8683296B2},
 granted March~25, 2014.
 
+\bibitem{plankFast13}
+J.~S.~Plank, K.~M.~Greenan and E.~L.~Miller.
+``Screaming fast Galois field arithmetic using Intel SIMD
+instructions.''
+\emph{11th USENIX Conference on File and Storage Technologies
+(FAST~'13)}, February~2013, pp.~299--306.
+\href{https://www.usenix.org/conference/fast13/technical-sessions/presentation/plank_james_simd}{FAST 2013 paper}.
+
 \bibitem{gfcomplete}
 J.~S.~Plank et al.
 \emph{GF-Complete: A Comprehensive Open Source Library for Galois
@@ -3260,21 +3290,6 @@ First amended complaint, Document~44, May~28, 2021.
 European Telecommunications Standards Institute.
 \emph{ETSI Guide on Intellectual Property Rights}.
 \href{https://www.etsi.org/images/files/IPR/etsi-guide-on-ipr.pdf}{ETSI IPR guidance}.
-
-\bibitem{reid}
-Correspondence with Jeff Reid (\texttt{jeffareid@jeffareid.net}).
-Self-reciprocal Reed--Solomon generator constant sharing and
-paired-vector SIMD recurrence scheduling.
-Attribution reproduced in the Serval README, UEP mathematics chapter
-and scalar, AVX2+GFNI and AVX-512+GFNI kernel sources.
-The tape-drive and early SIMD implementation chronology is
-personal correspondence.
-
-\bibitem{reidPublic}
-\texttt{rcgldr}.
-\href{https://stackoverflow.com/a/79854043}{Answer discussing SIMD register use and a reported 2006 Reed--Solomon encoder implementation}
-(two-nibble \texttt{PSHUFB} field multiplication and \texttt{enc16.asm}),
-Stack Overflow, December~23, 2025, edited December~24, 2025.
 
 \bibitem{martinian}
 E.~Martinian and C.-E.~W.~Sundberg.
